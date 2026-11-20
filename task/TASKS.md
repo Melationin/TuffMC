@@ -4353,3 +4353,44 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 未跑真实 26.1 服务端差分，结论仅到「源码对照 + C++ 回归」。
 
 实现提交：`45dd189`。
+
+
+## 2026-11-21 生物生成 S-2：SpawnPlacements 与 mobsAt 判定层
+
+**范围**
+
+按 `docs/spawn/mob_spawning_plan.md` 阶段 S-2 交付位置判定、逐方块 `isValidSpawn`、26.1 光照规则、55 种生物的 `SpawnPlacements` 谓词、结构运行期查询与 `mobsAt` 三级回退；未领取 S-3 运行期生成。天气/月相/dimension_type JSON 等缺前置项显式 TODO。
+
+**源码依据**
+
+- `SpawnPlacementTypes.java`、`SpawnPlacements.java` 静态块、`NaturalSpawner.java:64-367`、`BlockBehaviour.java:550-551,959-960`、`Blocks.java` 的 `isValidSpawn` 覆盖与 `leavesProperties`。
+- `EntityType.java:1409-1416`（isBlockDangerous）、`NodeEvaluator.isBurningBlock`、`Monster.java:86-119`、各动物/水生/下界生物的 `check*SpawnRules`。
+- `ChunkGenerator.getMobsAt`、`StructureManager`、`NetherFortressStructure.FORTRESS_ENEMIES`、`WeightedList`。
+
+**改动文件**
+
+- 新增 `include/redstone/worldgen/spawn_placement.hpp`、`src/worldgen/spawn_placement.cpp`、`include/redstone/worldgen/mobs_at.hpp`、`src/worldgen/mobs_at.cpp`、`tests/mob_spawning_placement_tests.cpp`。
+- `worldgen/structure.hpp`/`structure.cpp`：`ChunkStructureData` 提升为公共类型与查询助手；`noise_chunk_generator.cpp` 改用公共类型（opaque 缓存不变）。
+- `engine.hpp`：`seaLevel`/`thundering`/`surfaceSlimeSpawnChance` 可设置状态位；`noise_router.cpp`：补 MISC→PIG 替换。
+- `worldgen.hpp`、`CMakeLists.txt`：源文件与 `mob_spawning_placement` 测试目标。
+
+**测试与构建**
+
+- Release 构建通过；完整 CTest **67/67 通过**；`mob_spawning_placement` 0.17 s。
+- P-01～P-07 全部为确定性硬断言：位置类型/世界边界、危险方块与免疫、主世界/下界/末地光照、动物与水生边界、Bat/Slime、下界与末地生物、mobsAt 三级优先级与 WeightedList 抽样。
+- 注册表 55 条与 S-1 白名单双向一致，每条 rule 非空且无 placeholder。
+
+**与测试规划的偏差**
+
+- 26.1 全部树叶（`leavesProperties` 与 cherry/pale_oak）都是 `ocelotOrParrot`，不是「树叶一律拒刷」；已按源码实现并写入文档。
+- `FIREFLY_BUSH` 无显式覆盖，靠 noCollision 使默认规则为 false，未特判。
+- 雷暴与沼泽月相用显式状态位（`World::thundering` 默认 false、`surfaceSlimeSpawnChance` 默认 0.5）代替未实现的天气/时间线。
+
+**明确没有做**
+
+- 天气系统、月相/时间线、`NoiseGeneratorSettings.seaLevel` 接线、dimension_type JSON、自定义世界边界、`StructureManager` 的按需结构生成与其余查询。
+- `PotentialCalculator`/`LocalMobCapCalculator`/`SpawnState` 与运行期 `NaturalSpawner`（S-4）。
+- `Mob::checkSpawnRules` 与 `SpawnPlacements` 谓词尚未合并（S-4 在 createMob 前调用）。
+- 未跑真实 26.1 服务端差分。
+
+实现提交：`d055462`。
