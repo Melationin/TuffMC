@@ -17,6 +17,7 @@
 #include "redstone/worldgen/noise_chunk.hpp"
 #include "redstone/worldgen/noise_chunk_generator.hpp"
 #include "redstone/worldgen/mobs_at.hpp"
+#include "redstone/worldgen/natural_spawner.hpp"
 #include "redstone/worldgen/noise_router.hpp"
 #include "redstone/worldgen/proto_chunk.hpp"
 #include "redstone/worldgen/random_source.hpp"

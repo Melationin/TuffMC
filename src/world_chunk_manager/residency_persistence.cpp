@@ -86,9 +86,50 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
                             : loaded.blockEntityError;
     return false;
   }
+  // 生成期实体标签（S-3：`ProtoChunk::entities()` -> `LifecycleLoadedChunk::entities`）
+  // 与磁盘实体记录（`entityRecords`）走同一条**主线程**物化路径：这里先做结构校验，
+  // 再把它们并入 `entityRecords`，由下面的统一循环调用 `decodeEntityNbt` 建实体。
+  // 同一区块同时携带两者时**合并**（重复 UUID 会被下面的检查显式拒绝），绝不丢任何一侧。
   if (!loaded.entities.empty()) {
-    errors_[position] = "terrain-only T-4b-1 refuses chunk with saved entities";
-    return false;
+    loaded.entityRecords.reserve(loaded.entityRecords.size() +
+                                 loaded.entities.size());
+    for (const nbt::Tag &tag : loaded.entities) {
+      if (tag.type != 10) {
+        errors_[position] = "generated entity tag must be TAG_Compound";
+        return false;
+      }
+      const nbt::Tag *uuidTag = tag.get("UUID");
+      if (uuidTag == nullptr || uuidTag->type != 11 ||
+          uuidTag->ints.size() != 4) {
+        errors_[position] = "generated entity tag UUID must be IntArray[4]";
+        return false;
+      }
+      const nbt::Tag *posTag = tag.get("Pos");
+      if (posTag == nullptr || posTag->type != 9 ||
+          posTag->list.size() != 3) {
+        errors_[position] = "generated entity tag is missing Pos[3]";
+        return false;
+      }
+      std::array<double, 3> entityPos{};
+      for (int axis = 0; axis < 3; ++axis) {
+        const nbt::Tag &component =
+            posTag->list[static_cast<std::size_t>(axis)];
+        if ((component.type != 5 && component.type != 6) ||
+            !std::isfinite(component.real)) {
+          errors_[position] =
+              "generated entity Pos component is not a finite number";
+          return false;
+        }
+        entityPos[static_cast<std::size_t>(axis)] = component.real;
+      }
+      entity_codec::GeneralEntityData record;
+      record.tag = tag;
+      record.uuid = {uuidTag->ints[0], uuidTag->ints[1], uuidTag->ints[2],
+                     uuidTag->ints[3]};
+      record.pos = entityPos;
+      loaded.entityRecords.emplace_back(std::move(record));
+    }
+    loaded.entities.clear();
   }
   EntityChunkDataResult entityData =
       loaded.entityData.value_or(EntityChunkDataResult{});

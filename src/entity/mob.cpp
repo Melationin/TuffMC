@@ -182,6 +182,11 @@ void Mob::checkDespawn(World &world) {
 }
 
 void Mob::finalizeSpawn(World &world, EntitySpawnReason reason) {
+  // 26.1 `Mob.finalizeSpawn` 的随机源是 `level.getRandom()`，运行期对应 `World::random`。
+  finalizeSpawn(world.random, reason);
+}
+
+void Mob::finalizeSpawn(Random &random, EntitySpawnReason reason) {
   spawnReason_ = reason;
   // 源码对照 `Mob.finalizeSpawn`（`Mob.java:1071-1083`）：
   // follow_range 的随机加成是三角分布 `random.triangle(0.0, 0.11485000000000001)`，
@@ -189,13 +194,13 @@ void Mob::finalizeSpawn(World &world, EntitySpawnReason reason) {
   AttributeInstance &followRange = attributes_.ensure(AttributeId::FollowRange);
   if (!followRange.hasModifier(kRandomSpawnBonusId)) {
     const double triangle =
-        (world.random.nextDouble() - world.random.nextDouble()) *
+        (random.nextDouble() - random.nextDouble()) *
         0.11485000000000001;
     followRange.addPermanentModifier(AttributeModifier{
         std::string(kRandomSpawnBonusId), triangle,
         AttributeOp::AddMultipliedBase, true});
   }
-  setLeftHanded(world.random.nextFloat() < 0.05f);
+  setLeftHanded(random.nextFloat() < 0.05f);
   // TODO(S-5): SpawnGroupData（幼体概率、羊/马/兔/狼群系变体、蜘蛛/鸡骑士、难度装备）
   // 尚未实现；本函数当前只做原版 `Mob.finalizeSpawn` 的基类部分。
 }
@@ -210,6 +215,10 @@ void Mob::clampHeadRotationToBody() {
 
 std::shared_ptr<Mob> createMob(World &world, std::string_view typeId) {
   (void)world;
+  return createMob(typeId);
+}
+
+std::shared_ptr<Mob> createMob(std::string_view typeId) {
   const std::string normalized = canonicalName(std::string(typeId));
   if (!isSupportedMobType(normalized)) {
     // 实体层没有日志设施；这是一条「数据包/存档里出现了 S-1 不支持的实体」的显式记录，

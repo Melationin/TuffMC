@@ -36,6 +36,9 @@ public:
   int height() const noexcept override { return settings_.height; }
   int chunkMinY() const noexcept override { return levelMinY_; }
   int chunkHeight() const noexcept override { return levelHeight_; }
+  // 对应 `NoiseBasedChunkGenerator.getSeaLevel()` = `settings.seaLevel()`：
+  // S-3 的生成期刷怪谓词（Turtle 等）通过 `WorldGenRegion::seaLevel()` 读取它。
+  int seaLevel() const noexcept override { return settings_.seaLevel; }
 
   const NoiseGeneratorSettings &settings() const noexcept { return settings_; }
   const BiomeSource &biomeSource() const noexcept { return *biomeSource_; }
@@ -62,6 +65,8 @@ public:
                     std::int64_t worldSeed) override;
   void applyBiomeDecoration(WorldGenRegion &region, ProtoChunk &chunk,
                             std::int64_t worldSeed) override;
+  void spawnOriginalMobs(WorldGenRegion &region, ProtoChunk &chunk,
+                         std::int64_t worldSeed) override;
 
   // 按 26.1 `getBaseHeight` / `iterateNoiseColumn`（单个 1×1 cell 列的 `NoiseChunk::forColumn`）
   // 查询指定 `(x, z)` 处满足高度图谓词的最大 `firstAvailable` Y 值（即最高命中方块 y+1，未命中返回 `minY`）。

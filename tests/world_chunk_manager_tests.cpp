@@ -703,13 +703,17 @@ void testDynamicChunksAreRejected() {
                      a->state == ChunkResidencyState::Failed &&
                      b->state == ChunkResidencyState::Failed;
             }),
-            "block-entity/entity chunks are explicitly rejected");
+            "block-entity chunks and malformed entity tags are explicitly "
+            "rejected");
     require(!world.isChunkLoaded(blockEntity.x, blockEntity.z) &&
                 !world.isChunkLoaded(entity.x, entity.z),
             "rejected dynamic chunks never create World air chunks");
+    // S-3 起 `loaded.entities` 不再是「一律拒绝」：带完整 UUID/Pos 的生成期标签会在
+    // 主线程物化（G-05），而这里夹具里的 entity 标签只有 id/x，缺少 UUID/Pos，
+    // 因此仍然被**显式**拒绝，只是诊断信息换成了结构校验原因。
     require(manager.managedStatus(blockEntity)->error.find("block entities") !=
                 std::string::npos &&
-                manager.managedStatus(entity)->error.find("entities") !=
+                manager.managedStatus(entity)->error.find("entity") !=
                     std::string::npos,
             "dynamic rejection names the unsupported persistent data");
     manager.setForced(blockEntity, false);

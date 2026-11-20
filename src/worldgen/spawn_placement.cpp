@@ -5,13 +5,20 @@
 #include "redstone/entity/mob.hpp"
 #include "redstone/redstone.hpp"
 #include "redstone/shapes.hpp"
+#include "redstone/worldgen/chunk_generator.hpp"
 #include "redstone/worldgen/noise_router.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace redstone {
+// S-3 的生成期判定统一使用 worldgen 的区域视图；不写全局 `using namespace`，
+// 只引入这一个类型名，避免判定代码里反复出现限定名。
+using worldgen::WorldGenRegion;
+
 namespace {
 
 // 26.1 的方块标签查询：优先使用世界级（数据包可重载）快照，未命中时回退到编译期内置快照，
@@ -414,8 +421,14 @@ bool isCollisionShapeFullBlock(World &world, Pos pos, const BlockState &state) {
   return stateCollisionKindId(state.id()) == BlockCollisionKind::FullCube;
 }
 
-bool stateIsValidSpawn(const BlockState &state, World &world, Pos pos,
-                       const EntityType &type) {
+namespace {
+// BlockStateBase.isValidSpawn 的逐方块覆盖（Blocks.never / Blocks.always /
+// ICE / MAGMA_BLOCK / 树叶）。返回 `std::nullopt` 表示没有显式覆盖，
+// 调用方需按默认规则（faceSturdy(UP) && lightEmission < 14）判定。
+// 抽出成共用函数是为了让 World（运行期）与 WorldGenRegion（生成期）两条路径
+// 共用同一份 26.1 逐方块表，避免出现第二份会漂移的副本。
+std::optional<bool> explicitIsValidSpawn(const BlockState &state,
+                                         const EntityType &type) {
   const Block &block = state.block();
   // Blocks.never（逐一对照 26.1 Blocks.java 的 .isValidSpawn(Blocks::never)）：
   // BEDROCK / GLASS / MOVING_PISTON / BARRIER / CHORUS_FLOWER / SCAFFOLDING /
@@ -444,8 +457,31 @@ bool stateIsValidSpawn(const BlockState &state, World &world, Pos pos,
   // ocelotOrParrot：因此 26.1 中「全部树叶」都只允许豹猫与鹦鹉，不是「一律拒绝」。
   if (block.isLeaves())
     return type.name == "minecraft:ocelot" || type.name == "minecraft:parrot";
+  return std::nullopt;
+}
+} // namespace
+
+bool stateIsValidSpawn(const BlockState &state, World &world, Pos pos,
+                       const EntityType &type) {
+  if (const std::optional<bool> explicitValue =
+          explicitIsValidSpawn(state, type))
+    return *explicitValue;
   // 默认规则（BlockBehaviour.java:959-960）。
   if (!faceSturdy(world, pos, state, Direction::Up))
+    return false;
+  return lightPropertiesOf(state).emission < 14;
+}
+
+bool stateIsValidSpawnInRegion(const WorldGenRegion &region, Pos pos,
+                               const BlockState &state, const EntityType &type) {
+  (void)region;
+  (void)pos;
+  if (const std::optional<bool> explicitValue =
+          explicitIsValidSpawn(state, type))
+    return *explicitValue;
+  // 生成期不存在 MOVING_PISTON：位置敏感的动态支撑形状退化为静态形状判定，
+  // 与本仓库世界生成期其它 `faceSturdy` 调用点保持一致。
+  if (!faceSturdy(state, Direction::Up))
     return false;
   return lightPropertiesOf(state).emission < 14;
 }
@@ -527,6 +563,138 @@ Pos adjustSpawnPosition(World &world, Pos pos, const EntityType &type) {
   return stateBlocksMotion(world.getBlock(below)) ? pos : below;
 }
 
+// ---------------------------------------------------------------------------
+// 生成期（WorldGenRegion）判定入口（S-3）
+// ---------------------------------------------------------------------------
+namespace {
+
+// 对应 `Level.getFluidState(pos)`（含 26.1 SimpleWaterloggedBlock 分支），区域版。
+FluidState spawnRegionFluidState(const WorldGenRegion &region, Pos pos) {
+  const BlockState state = region.getBlock(pos);
+  if (state.isAir())
+    return FluidState{};
+  if (waterloggedOf(state))
+    return FluidState(Fluids::water(), 8, false);
+  return fluidStateOf(state);
+}
+
+// 26.1 BlockBehaviour.isSignalSource 的覆写清单，区域版。
+// 与 `isSignalSourceForSpawning(World&, state)` 的唯一区别是不再经由
+// `isRedstoneSignalSource(World&, ...)`（它需要 world.wireShouldSignal() 调试开关）；
+// 26.1 的 `RedStoneWireBlock.isSignalSource` 恒为 true，因此这里直接返回 true。
+bool isSignalSourceForSpawningInRegion(const BlockState &state) {
+  const Block &block = state.block();
+  return block.is(Blocks::JUKEBOX) || block.is(Blocks::LIGHTNING_ROD) ||
+         block.is(Blocks::SCULK_SENSOR) || block.is(Blocks::REDSTONE_WIRE) ||
+         block.is(Blocks::REDSTONE_BLOCK) ||
+         block.is(Blocks::REDSTONE_TORCH) ||
+         block.is(Blocks::REDSTONE_WALL_TORCH) ||
+         block.is(Blocks::REPEATER) || block.is(Blocks::COMPARATOR) ||
+         block.is(Blocks::OBSERVER) || block.is(Blocks::LEVER) ||
+         block.is(Blocks::DAYLIGHT_DETECTOR) ||
+         block.is(Blocks::DETECTOR_RAIL) || block.is(Blocks::LECTERN) ||
+         block.is(Blocks::TARGET) || block.is(Blocks::TRAPPED_CHEST) ||
+         block.is(Blocks::TRIPWIRE_HOOK) || block.isPressurePlate() ||
+         block.isButton();
+}
+
+bool isCollisionShapeFullBlockInRegion(const BlockState &state) {
+  // 生成期没有 MOVING_PISTON（它的全碰撞是位置敏感的），直接走编译期形状分类。
+  return stateCollisionKindId(state.id()) == BlockCollisionKind::FullCube;
+}
+
+// 生成期方块标签：worker 上没有数据包级别（World）的标签快照，只能使用
+// 编译期内置的 26.1 BlockTags 快照。已知差异记录在 docs/spawn 的 S-3 章节。
+// TODO(S-4): 若数据包方块标签需要影响生成期刷怪，必须把标签快照做成可跨线程只读
+// 传递的不可变对象，由主线程在启动 worker 前交给 `WorldGenRegion`。
+bool regionBlockTagged(const BlockState &state, std::string_view tag) {
+  return blockHasTag(state, tag).value_or(false);
+}
+
+bool regionBelowHasTag(const WorldGenRegion &region, Pos pos,
+                       std::string_view tag) {
+  return regionBlockTagged(region.getBlock(Pos{pos.x, pos.y - 1, pos.z}), tag);
+}
+
+bool regionBrightEnoughToSpawn(const WorldGenRegion &region,
+                               EntitySpawnReason reason, Pos pos) {
+  // Animal.isBrightEnoughToSpawn = getRawBrightness(pos, 0) > 8。
+  return entitySpawnReasonIgnoresLightRequirements(reason) ||
+         region.maxLocalRawBrightness(pos, 0) > 8;
+}
+
+bool isValidEmptySpawnBlockInRegion(const WorldGenRegion &region, Pos pos,
+                                    const BlockState &state,
+                                    const FluidState &fluid,
+                                    const EntityType &type) {
+  if (isCollisionShapeFullBlockInRegion(state))
+    return false;
+  if (isSignalSourceForSpawningInRegion(state))
+    return false;
+  if (!fluid.isEmpty())
+    return false;
+  if (regionBlockTagged(state, "minecraft:prevent_mob_spawning_inside"))
+    return false;
+  return !entityTypeIsBlockDangerous(type, state);
+}
+
+} // namespace
+
+bool isSpawnPositionOkInRegion(const WorldGenRegion &region, Pos pos,
+                               const EntityType &type) {
+  // 与 World 版本逐分支同构，只把数据源换成区域读取。
+  const SpawnPlacementType placement =
+      SpawnPlacements::instance().placementType(type);
+  if (placement == SpawnPlacementType::NoRestrictions)
+    return true;
+  if (placement == SpawnPlacementType::InWater) {
+    if (!isWithinWorldBorder(pos))
+      return false;
+    const Pos above{pos.x, pos.y + 1, pos.z};
+    return fluidHasTag(spawnRegionFluidState(region, pos).getType(),
+                       FluidTag::Water) &&
+           !isRedstoneConductor(region.getBlock(above));
+  }
+  if (placement == SpawnPlacementType::InLava) {
+    return isWithinWorldBorder(pos) &&
+           fluidHasTag(spawnRegionFluidState(region, pos).getType(),
+                       FluidTag::Lava);
+  }
+  if (placement == SpawnPlacementType::OnGround) {
+    if (!isWithinWorldBorder(pos))
+      return false;
+    const Pos above{pos.x, pos.y + 1, pos.z};
+    const Pos below{pos.x, pos.y - 1, pos.z};
+    const BlockState belowState = region.getBlock(below);
+    if (!stateIsValidSpawnInRegion(region, below, belowState, type))
+      return false;
+    return isValidEmptySpawnBlockInRegion(
+               region, pos, region.getBlock(pos),
+               spawnRegionFluidState(region, pos), type) &&
+           isValidEmptySpawnBlockInRegion(
+               region, above, region.getBlock(above),
+               spawnRegionFluidState(region, above), type);
+  }
+  return false;
+}
+
+Pos adjustSpawnPositionInRegion(const WorldGenRegion &region, Pos pos,
+                                const EntityType &type) {
+  if (SpawnPlacements::instance().placementType(type) !=
+      SpawnPlacementType::OnGround)
+    return pos;
+  const Pos below{pos.x, pos.y - 1, pos.z};
+  return stateBlocksMotion(region.getBlock(below)) ? pos : below;
+}
+
+bool spawnCheckSpawnRulesInRegion(
+    const EntityType &type, const WorldGenRegion &region,
+    const worldgen::WorldgenRegistries *registries, EntitySpawnReason reason,
+    Pos pos, Random &random) {
+  return SpawnPlacements::instance().checkSpawnRulesInRegion(
+      type, region, registries, reason, pos, random);
+}
+
 bool isDarkEnoughToSpawn(World &world, Pos pos, Random &random) {
   if (skyLightAt(world, pos) > random.nextInt(32))
     return false;
@@ -605,8 +773,12 @@ SpawnPlacements::SpawnPlacements() {
   const auto add = [this](std::string_view id, SpawnPlacementType placement,
                           SpawnRule rule,
                           HeightmapType heightmap =
-                              HeightmapType::MotionBlockingNoLeaves) {
-    entries_.push_back(SpawnPlacementEntry{id, placement, heightmap, rule, false});
+                              HeightmapType::MotionBlockingNoLeaves,
+                          SpawnRegionRule regionRule =
+                              SpawnRegionRule::Unavailable,
+                          std::string_view spawnableTag = {}) {
+    entries_.push_back(SpawnPlacementEntry{id, placement, heightmap, rule, false,
+                                           regionRule, spawnableTag});
   };
   const SpawnPlacementType ground = SpawnPlacementType::OnGround;
   const SpawnPlacementType water = SpawnPlacementType::InWater;
@@ -620,7 +792,9 @@ SpawnPlacements::SpawnPlacements() {
          EntitySpawnReason s, Pos p, Random &) {
         return belowHasTag(w, p, "minecraft:armadillo_spawnable_on") &&
                brightEnoughToSpawn(w, s, p);
-      });
+      },
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:armadillo_spawnable_on");
   add("minecraft:axolotl", water, ruleAxolotl);
   add("minecraft:bat", ground, ruleBat);
   add("minecraft:blaze", ground, checkAnyLightMonsterSpawnRules);
@@ -630,14 +804,24 @@ SpawnPlacements::SpawnPlacements() {
          EntitySpawnReason s, Pos p, Random &) {
         return belowHasTag(w, p, "minecraft:camels_spawnable_on") &&
                brightEnoughToSpawn(w, s, p);
-      });
-  add("minecraft:cat", ground, ruleAnimal);
-  add("minecraft:chicken", ground, ruleAnimal);
+      },
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:camels_spawnable_on");
+  add("minecraft:cat", ground, ruleAnimal,
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  add("minecraft:chicken", ground, ruleAnimal,
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
   add("minecraft:cod", water, ruleSurfaceWaterAnimal);
-  add("minecraft:cow", ground, ruleAnimal);
+  add("minecraft:cow", ground, ruleAnimal,
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
   add("minecraft:creeper", ground, checkMonsterSpawnRules);
   add("minecraft:dolphin", water, ruleSurfaceWaterAnimal);
-  add("minecraft:donkey", ground, ruleAnimal);
+  add("minecraft:donkey", ground, ruleAnimal,
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
   add("minecraft:drowned", water, ruleDrowned);
   add("minecraft:enderman", ground, checkMonsterSpawnRules);
   add("minecraft:fox", none,
@@ -645,13 +829,17 @@ SpawnPlacements::SpawnPlacements() {
          EntitySpawnReason s, Pos p, Random &) {
         return belowHasTag(w, p, "minecraft:foxes_spawnable_on") &&
                brightEnoughToSpawn(w, s, p);
-      });
+      },
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:foxes_spawnable_on");
   add("minecraft:frog", ground,
       [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
          EntitySpawnReason s, Pos p, Random &) {
         return belowHasTag(w, p, "minecraft:frogs_spawnable_on") &&
                brightEnoughToSpawn(w, s, p);
-      });
+      },
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:frogs_spawnable_on");
   add("minecraft:ghast", ground, ruleGhast);
   add("minecraft:glow_squid", water, ruleGlowSquid);
   add("minecraft:goat", ground,
@@ -659,18 +847,29 @@ SpawnPlacements::SpawnPlacements() {
          EntitySpawnReason s, Pos p, Random &) {
         return belowHasTag(w, p, "minecraft:goats_spawnable_on") &&
                brightEnoughToSpawn(w, s, p);
-      });
+      },
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:goats_spawnable_on");
   add("minecraft:guardian", water, ruleGuardian);
   add("minecraft:hoglin", ground, rulePiglin);
-  add("minecraft:horse", ground, ruleAnimal);
+  add("minecraft:horse", ground, ruleAnimal,
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
   add("minecraft:husk", ground, checkSurfaceMonstersSpawnRules);
-  add("minecraft:llama", ground, ruleAnimal);
+  add("minecraft:llama", ground, ruleAnimal,
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
   add("minecraft:magma_cube", ground, ruleMagmaCube);
-  add("minecraft:mooshroom", ground, ruleMushroomCow);
+  add("minecraft:mooshroom", ground, ruleMushroomCow,
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:mooshrooms_spawnable_on");
   add("minecraft:nautilus", water, ruleNautilus);
   // 26.1 把 Ocelot / Parrot 的 heightmap 显式注册为 MOTION_BLOCKING（含树叶）。
-  add("minecraft:ocelot", ground, ruleOcelot, HeightmapType::MotionBlocking);
-  add("minecraft:panda", none, ruleAnimal);
+  add("minecraft:ocelot", ground, ruleOcelot, HeightmapType::MotionBlocking,
+      SpawnRegionRule::Ocelot);
+  add("minecraft:panda", none, ruleAnimal,
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
   add("minecraft:parched", ground, checkSurfaceMonstersSpawnRules);
   add("minecraft:parrot", ground,
       [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
@@ -678,28 +877,38 @@ SpawnPlacements::SpawnPlacements() {
         return belowHasTag(w, p, "minecraft:parrots_spawnable_on") &&
                brightEnoughToSpawn(w, s, p);
       },
-      HeightmapType::MotionBlocking);
-  add("minecraft:pig", ground, ruleAnimal);
+      HeightmapType::MotionBlocking, SpawnRegionRule::TagAndBrightness,
+      "minecraft:parrots_spawnable_on");
+  add("minecraft:pig", ground, ruleAnimal,
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
   add("minecraft:piglin", ground, rulePiglin);
   add("minecraft:pillager", ground, rulePatrollingMonster);
-  add("minecraft:polar_bear", ground, rulePolarBear);
+  add("minecraft:polar_bear", ground, rulePolarBear,
+      HeightmapType::MotionBlockingNoLeaves, SpawnRegionRule::PolarBear);
   add("minecraft:pufferfish", water, ruleSurfaceWaterAnimal);
   add("minecraft:rabbit", ground,
       [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
          EntitySpawnReason s, Pos p, Random &) {
         return belowHasTag(w, p, "minecraft:rabbits_spawnable_on") &&
                brightEnoughToSpawn(w, s, p);
-      });
+      },
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:rabbits_spawnable_on");
   add("minecraft:salmon", water, ruleSurfaceWaterAnimal);
-  add("minecraft:sheep", ground, ruleAnimal);
+  add("minecraft:sheep", ground, ruleAnimal,
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
   add("minecraft:skeleton", ground, checkMonsterSpawnRules);
   add("minecraft:slime", ground, ruleSlime);
   add("minecraft:spider", ground, checkMonsterSpawnRules);
   add("minecraft:squid", water, ruleSurfaceWaterAnimal);
   add("minecraft:stray", ground, ruleStray);
-  add("minecraft:strider", SpawnPlacementType::InLava, ruleStrider);
+  add("minecraft:strider", SpawnPlacementType::InLava, ruleStrider,
+      HeightmapType::MotionBlockingNoLeaves, SpawnRegionRule::Strider);
   add("minecraft:tropical_fish", water, ruleTropicalFish);
-  add("minecraft:turtle", ground, ruleTurtle);
+  add("minecraft:turtle", ground, ruleTurtle,
+      HeightmapType::MotionBlockingNoLeaves, SpawnRegionRule::Turtle);
   add("minecraft:witch", ground, checkMonsterSpawnRules);
   add("minecraft:wither_skeleton", ground, checkMonsterSpawnRules);
   add("minecraft:wolf", ground,
@@ -707,7 +916,9 @@ SpawnPlacements::SpawnPlacements() {
          EntitySpawnReason s, Pos p, Random &) {
         return belowHasTag(w, p, "minecraft:wolves_spawnable_on") &&
                brightEnoughToSpawn(w, s, p);
-      });
+      },
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:wolves_spawnable_on");
   add("minecraft:zombie", ground, checkMonsterSpawnRules);
   add("minecraft:zombie_horse", ground, checkMonsterSpawnRules);
   add("minecraft:zombie_villager", ground, checkMonsterSpawnRules);
@@ -758,6 +969,62 @@ bool SpawnPlacements::checkSpawnRules(
 bool SpawnPlacements::checkSpawnRules(const EntityType &type, World &world,
                                       EntitySpawnReason reason, Pos pos) const {
   return checkSpawnRules(type, world, nullptr, reason, pos, world.random);
+}
+
+bool SpawnPlacements::checkSpawnRulesInRegion(
+    const EntityType &type, const worldgen::WorldGenRegion &region,
+    const worldgen::WorldgenRegistries *registries, EntitySpawnReason reason,
+    Pos pos, Random &random) const {
+  const SpawnPlacementEntry *entry = find(type.name);
+  // 原版 `SpawnPlacements.checkSpawnRules` 的 `data == null` 分支返回 true。
+  if (entry == nullptr)
+    return true;
+  switch (entry->regionRule) {
+  case SpawnRegionRule::AlwaysTrue:
+    return true;
+  case SpawnRegionRule::Unavailable:
+    // 依赖 World 运行期状态（难度/光照引擎/结构管理器/数据包方块标签）的谓词在
+    // 生成期不可用：显式拒绝，绝不返回 true 越权刷怪。26.1 自带的 CREATURE 表
+    // 只含动物类谓词，因此正常资产不会走到这里（数据包例外）。
+    return false;
+  case SpawnRegionRule::TagAndBrightness:
+    return regionBelowHasTag(region, pos, entry->spawnableTag) &&
+           regionBrightEnoughToSpawn(region, reason, pos);
+  case SpawnRegionRule::TagOnly:
+    return regionBelowHasTag(region, pos, entry->spawnableTag);
+  case SpawnRegionRule::PolarBear: {
+    const bool alternateBiome =
+        registries != nullptr &&
+        registries->biomeMatches(
+            region.getBiome(pos),
+            "#minecraft:polar_bears_spawn_on_alternate_blocks");
+    const bool brightEnough = regionBrightEnoughToSpawn(region, reason, pos);
+    return alternateBiome
+               ? brightEnough &&
+                     regionBelowHasTag(
+                         region, pos,
+                         "minecraft:polar_bears_spawnable_on_alternate")
+               : brightEnough &&
+                     regionBelowHasTag(region, pos,
+                                       "minecraft:animals_spawnable_on");
+  }
+  case SpawnRegionRule::Turtle:
+    return pos.y < region.seaLevel() + 4 &&
+           regionBelowHasTag(region, pos, "minecraft:sand") &&
+           regionBrightEnoughToSpawn(region, reason, pos);
+  case SpawnRegionRule::Strider: {
+    Pos checkPos = pos;
+    do {
+      checkPos.y += 1;
+    } while (checkPos.y < region.maxY() &&
+             fluidHasTag(spawnRegionFluidState(region, checkPos).getType(),
+                         FluidTag::Lava));
+    return region.getBlock(checkPos).isAir();
+  }
+  case SpawnRegionRule::Ocelot:
+    return random.nextInt(3) != 0;
+  }
+  return false;
 }
 
 bool spawnCheckSpawnRules(const EntityType &type, World &world,

@@ -1,9 +1,65 @@
 #include "engine/internal.hpp"
 
+#include "redstone/entity_codec.hpp"
 #include "redstone/light/chunk_input.hpp"
 #include "redstone/worldgen/biome_source.hpp"
 
+#include <iostream>
+#include <set>
+#include <span>
+#include <string>
+#include <vector>
+
 namespace redstone {
+namespace {
+
+// 生成期实体标签 -> 主线程实体对象。对应 26.1 `ChunkStatusTasks.postLoadProtoChunk`
+//（`ChunkStatusTasks.java:200-205`）里的
+// `EntityType.loadEntitiesRecursive(entities, level, EntitySpawnReason.LOAD)`。
+//
+// 只在主线程调用（`World::installGeneratedProtoChunk` / `WorldChunkManager::installLoaded`）：
+// worker 只产出 `nbt::Tag`。这里负责「结构校验 + 反序列化」，注册进 `World` 由调用方在
+// 区块安装之后完成，失败时返回 false 并带出原因（绝不静默丢弃实体）。
+bool decodeGeneratedEntityTags(World &world, std::span<const nbt::Tag> tags,
+                               std::vector<std::shared_ptr<Entity>> &out,
+                               std::string &error) {
+  std::set<std::array<std::int32_t, 4>> seenUuids;
+  for (const nbt::Tag &tag : tags) {
+    if (tag.type != 10) {
+      error = "generated entity tag must be TAG_Compound";
+      return false;
+    }
+    const nbt::Tag *uuidTag = tag.get("UUID");
+    if (uuidTag == nullptr || uuidTag->type != 11 ||
+        uuidTag->ints.size() != 4) {
+      error = "generated entity tag UUID must be IntArray[4]";
+      return false;
+    }
+    const std::array<std::int32_t, 4> uuid{
+        uuidTag->ints[0], uuidTag->ints[1], uuidTag->ints[2], uuidTag->ints[3]};
+    if (uuid == std::array<std::int32_t, 4>{}) {
+      error = "generated entity has a zero UUID";
+      return false;
+    }
+    // 生成 worker 用线程本地 PRNG 分配 UUID；主线程注册前必须重新确认全局唯一，
+    // 与 `World::addEntityWithId` 的重复检查保持同一判据。
+    if (!seenUuids.insert(uuid).second || world.hasEntityUuid(uuid)) {
+      error = "generated entity UUID collides with an existing entity";
+      return false;
+    }
+    entity_codec::DecodedGeneralEntity decoded =
+        entity_codec::decodeEntityNbt(world, tag);
+    if (decoded.status != entity_codec::DecodeStatus::Ok || !decoded.entity) {
+      error = "generated entity cannot be materialized: " + decoded.detail;
+      return false;
+    }
+    out.push_back(std::move(decoded.entity));
+  }
+  return true;
+}
+
+} // namespace
+
 World::World(int minY, int maxY, int maxNeighborUpdates)
     : chunkMap_(std::make_unique<ChunkMap>(this)), minY_(minY), maxY_(maxY),
       maxUpdates_(maxNeighborUpdates),
@@ -454,6 +510,21 @@ bool World::installGeneratedProtoChunk(
   if (fromExternal)
     holder->setProto(std::move(protoPtr));
 
+  // 生成期实体（S-3）：中心 `ProtoChunk::entities()` 里的纯 NBT 标签由主线程物化进
+  // `World`（对应 26.1 `postLoadProtoChunk` -> `addWorldGenChunkEntities`）。
+  // 先在晋升**之前**解码：失败就不安装，避免留下半成品区块。
+  std::vector<std::shared_ptr<Entity>> generatedEntities;
+  std::string entityError;
+  if (const std::shared_ptr<worldgen::ProtoChunk> proto = holder->protoShared();
+      proto != nullptr && !proto->entities().empty()) {
+    if (!decodeGeneratedEntityTags(*this, proto->entities(), generatedEntities,
+                                   entityError)) {
+      std::cerr << "redstone: generated chunk (" << pos.x << "," << pos.z
+                << ") entity materialization failed: " << entityError << '\n';
+      return false;
+    }
+  }
+
   std::vector<Pos> postProcessingPositions;
   auto chunk = holder->promoteProtoToWorld(
       minY_, maxY_, &postProcessingPositions);
@@ -463,6 +534,13 @@ bool World::installGeneratedProtoChunk(
   chunk->loaded = true;
   if (chunk->randomTickingSectionMask != 0)
     addRandomTickingChunk(*chunk, key);
+  // 区块已经进入 `World`：按 26.1 `postLoadProtoChunk` 的时机把生成期实体整棵骑乘树
+  // 注册进来。`addEntity` 负责分配运行时 id、校验 UUID 唯一性并建立空间索引。
+  for (const std::shared_ptr<Entity> &entity : generatedEntities) {
+    if (!entity || entity->isRemoved())
+      continue;
+    entity_codec::addEntityTreeToWorld(*this, entity);
+  }
   ChunkCacheSlot &slot =
       blockReadCache_.chunks[(key * 0x9E3779B97F4A7C15ull) >> 58];
   slot.key = key;

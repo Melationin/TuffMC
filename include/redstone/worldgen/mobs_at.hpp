@@ -23,6 +23,10 @@ namespace redstone {
 class Random;
 class World;
 
+namespace worldgen {
+class RandomSource;
+} // namespace worldgen
+
 // 对应 26.1 WeightedList<MobSpawnSettings.SpawnerData>：
 //   * totalWeight == 0 -> isEmpty()（getRandom 返回 nullopt，绝不除以 0）；
 //   * getRandom(random) = random.nextInt(totalWeight)，再按条目权重累减定位。
@@ -46,6 +50,10 @@ public:
   bool contains(const worldgen::MobSpawnerData &entry) const;
   // 对应 WeightedList.getRandom(RandomSource)。
   std::optional<worldgen::MobSpawnerData> getRandom(Random &random) const;
+  // 生成期（S-3）的同一抽样：世界生成使用 `worldgen::RandomSource`（`WorldgenRandom`），
+  // 与运行期的 `redstone::Random` 是两套随机源，不能互相替代。
+  std::optional<worldgen::MobSpawnerData>
+  getRandom(worldgen::RandomSource &random) const;
 
 private:
   std::vector<worldgen::MobSpawnerData> entries_;

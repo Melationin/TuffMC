@@ -110,6 +110,9 @@ public:
   /// 对应 `Mob.finalizeSpawn`：记录生成原因、5% 左手、追随范围三角分布加成。
   /// 返回 void：26.1 的 `SpawnGroupData` 汇总属于 S-4（群体生成）范围内的后续工作。
   void finalizeSpawn(World &world, EntitySpawnReason reason);
+  /// 不依赖 `World` 的重载：对应 26.1 `finalizeSpawn` 里的 `level.getRandom()`。
+  /// 世界生成 worker 用它在生成期随机源上推进，绝不读取主线程的 `World::random`（S-3）。
+  void finalizeSpawn(Random &random, EntitySpawnReason reason);
 
   void setPersistenceRequired() noexcept { persistenceRequired = true; }
   bool isPersistenceRequired() const noexcept { return persistenceRequired; }
@@ -145,5 +148,10 @@ private:
 /// 不属于 Mob 或不在 S-1 支持表内的类型返回 `nullptr`，并向 stderr 记录一行原因
 ///（实体层没有日志框架，且该路径只应出现在数据包/存档越界场景）。
 std::shared_ptr<Mob> createMob(World &world, std::string_view typeId);
+
+/// 不依赖 `World` 的通用工厂（S-3 世界生成 worker 使用）。
+/// 语义与 `World` 版本完全相同：只按类型构造**本地**实例，不注册进任何世界容器。
+/// 调用方拿到实例后要么立刻 `encodeEntityNbt` 成标签，要么丢弃；绝不把它留在全局表里。
+std::shared_ptr<Mob> createMob(std::string_view typeId);
 
 } // namespace redstone

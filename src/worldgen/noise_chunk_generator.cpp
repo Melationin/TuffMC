@@ -2,8 +2,11 @@
 
 #include "redstone/engine.hpp"
 #include "redstone/worldgen/jigsaw.hpp"
+#include "redstone/worldgen/natural_spawner.hpp"
+#include "redstone/worldgen/random_source.hpp"
 
 #include <algorithm>
+#include <iostream>
 #include <set>
 #include <stdexcept>
 
@@ -690,6 +693,55 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
       }
     }
   }
+}
+
+void NoiseBasedChunkGenerator::spawnOriginalMobs(WorldGenRegion &region,
+                                                  ProtoChunk &chunk,
+                                                  std::int64_t worldSeed) {
+  // 源码对照 `NoiseBasedChunkGenerator.java:490-498`（`ChunkStatus.SPAWN` 的生成器入口）。
+  (void)chunk;
+  if (settings_.disableMobGeneration)
+    return;
+  const SpawnContext context = spawnContext();
+  // 26.1 在 `NaturalSpawner.spawnMobsForChunkGeneration` 里检查 `SPAWN_MOBS`；
+  // 这里提前返回与「先进循环再判断」在可观察行为上等价（都不消耗随机数），
+  // 但让主线程开关的语义更直白。
+  if (!context.spawnMobs)
+    return;
+
+  const ChunkTicketPos center = region.centerPos();
+  const int minBlockX = center.x * 16;
+  const int minBlockZ = center.z * 16;
+  // 群系取点：`center.getWorldPosition().atY(worldGenRegion.getMaxY())`。
+  // 必须走 `WorldGenRegion::getBiome`（BiomeManager 3D 抖动），不是 Quart 直查。
+  const std::string_view biome =
+      region.getBiome(Pos{minBlockX, region.maxY(), minBlockZ});
+  const BiomeSpawnSettings *biomeSettings =
+      registries_.findBiomeSpawnSettings(biome);
+  if (biomeSettings == nullptr) {
+    // 原版群系必然在注册表里；缺失说明资产/注册表不一致，按「无刷怪表」保守处理
+    //（不伪造空表以外的语义，也不静默生成）。
+    std::cerr << "redstone: chunk-generation spawn skipped: unknown biome "
+              << biome << '\n';
+    return;
+  }
+
+  // 光照可用性诊断：asyncWorldGenLight=true 时 Light 阶段只投递工作，SPAWN 阶段
+  // 读不到本区块光照（亮度按未照明=0 处理，亮度门槛规则 fail-closed）。
+  // TODO(S-3-followup): 默认异步光照下这里没有任何 CREATURE 产出。修复方向是把 SPAWN
+  // 推迟到主线程光照发布之后，或在生成期同步算光；两者都要改动光照/调度时序，
+  // 因此本阶段只做可观察的 fail-closed（计数 + 一次日志），不伪造亮度。
+  noteChunkGenerationSpawnLightAvailability(region.hasLightData());
+
+  // 26.1：`new WorldgenRandom(new LegacyRandomSource(generateUniqueSeed()))` 后
+  // `setDecorationSeed(seed, minBlockX, minBlockZ)`。setDecorationSeed 会用 worldSeed
+  // 重新播种并按区块坐标派生，因此初始种子不影响结果；这里显式用 legacy(0) 起步，
+  // 使同一 (worldSeed, minBlockX, minBlockZ) 的结果完全可复现。
+  WorldgenRandom random = WorldgenRandom::legacy(0);
+  (void)worldgen_random::setDecorationSeed(random, worldSeed, minBlockX,
+                                           minBlockZ);
+  spawnMobsForChunkGeneration(region, &registries_, *biomeSettings, center,
+                              random, context.spawnMobs);
 }
 
 void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,

@@ -30,6 +30,7 @@ class World;
 
 namespace worldgen {
 class WorldgenRegistries;
+class WorldGenRegion;
 } // namespace worldgen
 
 // 对应 26.1 EntitySpawnReason（定义在 entity/mob.hpp）。此处前置声明，
@@ -136,6 +137,29 @@ using SpawnRule = bool (*)(const EntityType &type, World &world,
                            const worldgen::WorldgenRegistries *registries,
                            EntitySpawnReason reason, Pos pos, Random &random);
 
+// 生成期（`WorldGenRegion`）谓词形态（S-3）。世界生成 worker 没有 `World`，
+// 因此 26.1 的逐品种谓词在这里被参数化为「形态 + 脚下标签」，由 S-2 的**同一张**
+// 注册表驱动，避免出现第二份逐品种表（两份表必然漂移）。
+//
+// `Unavailable` 表示该谓词依赖运行期 World 状态（难度 / 光照引擎 / 结构管理器），
+// 在生成期**显式拒绝**而不是返回 true：26.1 的区块生成期只抽 `MobCategory.CREATURE`，
+// 而 26.1 自带的 CREATURE 表只包含动物类谓词（见实现文件的登记）。数据包若把怪物
+// 放进 CREATURE，该条目在生成期会被保守拒绝并记录一次，不会越权刷怪。
+enum class SpawnRegionRule : std::uint8_t {
+  Unavailable = 0,
+  // 对应 `Animal.checkAnimalSpawnRules` / `MushroomCow` / Armadillo / Camel / Fox /
+  // Frog / Goat / Parrot / Rabbit / Wolf 等：脚下 ∈ 标签 && getRawBrightness(pos, 0) > 8。
+  TagAndBrightness,
+  // 对应 `Axolotl`：只查脚下标签（26.1 CREATURE 表中不出现，登记以备数据包）。
+  TagOnly,
+  PolarBear,
+  Turtle,
+  Strider,
+  Ocelot,
+  // 未注册类型（原版 `data == null` 分支恒真）。
+  AlwaysTrue,
+};
+
 struct SpawnPlacementEntry {
   std::string_view typeId;
   SpawnPlacementType placementType = SpawnPlacementType::OnGround;
@@ -145,6 +169,10 @@ struct SpawnPlacementEntry {
   // true = 26.1 的逐品种谓词尚未移植，登记的是保守基线 checkMobSpawnRules（脚下方块
   // isValidSpawn），并在实现文件里带 TODO(S-5)。测试与文档据此逐条列出未移植项。
   bool placeholder = false;
+  // 生成期（worker）等价形态；`Unavailable` 表示生成期不可用（显式拒绝）。
+  SpawnRegionRule regionRule = SpawnRegionRule::Unavailable;
+  // `TagAndBrightness` / `TagOnly` 的脚下方块标签（26.1 `BlockTags` 名）。
+  std::string_view spawnableTag{};
 };
 
 class SpawnPlacements {
@@ -170,6 +198,13 @@ public:
                        const worldgen::WorldgenRegistries *registries,
                        EntitySpawnReason reason, Pos pos,
                        Random &random) const;
+  // 生成期（worker）版本：在只读 `WorldGenRegion` 上执行同一张注册表的 regionRule 形态。
+  // 生成期没有 `World`（因此没有难度/光照引擎/数据包方块标签），语义边界见实现文件。
+  bool checkSpawnRulesInRegion(const EntityType &type,
+                               const worldgen::WorldGenRegion &region,
+                               const worldgen::WorldgenRegistries *registries,
+                               EntitySpawnReason reason, Pos pos,
+                               Random &random) const;
   // 便捷重载：使用 World::random（对应 NaturalSpawner 使用 level.random）。
   bool checkSpawnRules(const EntityType &type, World &world,
                        EntitySpawnReason reason, Pos pos) const;
@@ -190,6 +225,21 @@ bool spawnCheckSpawnRules(const EntityType &type, World &world,
 
 // 对应 SpawnPlacements.getHeightmapType：未注册类型返回 MOTION_BLOCKING_NO_LEAVES。
 HeightmapType spawnHeightmapType(const EntityType &type);
+
+// ---- 生成期（WorldGenRegion）判定入口（S-3）----
+//
+// 与上面的 World 版本一一对应，区别只在数据源：方块/流体/群系/光照全部经区域读取，
+// 因此可以在并行生成 worker 上安全调用。生成期不存在 MOVING_PISTON，所以位置敏感的
+// 动态形状（faceSturdy(World&,...) / collisionShape(World&,...)）退化为静态形状，
+// 与原版 WorldGenRegion 在生成期的可观察行为一致。
+bool isSpawnPositionOkInRegion(const worldgen::WorldGenRegion &region, Pos pos,
+                               const EntityType &type);
+Pos adjustSpawnPositionInRegion(const worldgen::WorldGenRegion &region, Pos pos,
+                                const EntityType &type);
+bool spawnCheckSpawnRulesInRegion(
+    const EntityType &type, const worldgen::WorldGenRegion &region,
+    const worldgen::WorldgenRegistries *registries, EntitySpawnReason reason,
+    Pos pos, Random &random);
 
 // 对应 Mob.getMaxSpawnClusterSize()：默认 4；26.1 的覆写值见实现
 // （Ghast / Pillager = 1、马/驴/羊驼 = 6、鱼/狼 = 8）。S-4 在单点位簇循环里使用它。

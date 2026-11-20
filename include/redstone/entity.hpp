@@ -26,6 +26,10 @@ std::vector<ItemStack> blockDrops(const BlockState &state);
 std::string blockItem(const BlockState &state);
 bool isReplaceable(const BlockState &state);
 bool isAirState(const BlockState &state);
+// 生成符合 RFC 4122 v4 且非全零的 128 位实体 UUID（拆成 4 个 int32，匹配原版 NBT 的 UUID 整数数组）。
+// 线程安全：每个线程持有独立 PRNG。公开到实体层是因为世界生成 worker 在构造生成期实体时
+// 必须给出可持久化的 UUID，而该路径不允许触碰 `World`（见 docs/spawn 的 S-3 章节）。
+std::array<std::int32_t, 4> generateEntityUuid();
 
 /// 原版伤害类型枚举，决定护甲减伤、无敌免疫、实体受击反馈及死亡消息语义。
 enum class DamageKind {

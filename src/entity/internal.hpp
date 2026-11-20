@@ -23,27 +23,8 @@ inline bool isWaterFluidState(const FluidState &fs) {
   return !fs.isEmpty() && fs.getType().isSame(Fluids::water());
 }
 
-// 生成符合 RFC 4122 v4 规范且非全零的 128 位实体 UUID（拆分为 4 个 int32_t），
-// 以匹配原版 NBT 中的 UUID 整数数组格式并保证实体全局标识唯一。
-inline std::array<std::int32_t, 4> generateEntityUuid() {
-  static thread_local std::mt19937_64 generator([] {
-    std::random_device device;
-    std::seed_seq seed{device(), device(), device(), device()};
-    return std::mt19937_64(seed);
-  }());
-  std::uint64_t high = 0;
-  std::uint64_t low = 0;
-  do {
-    high = generator();
-    low = generator();
-    high = (high & 0xFFFFFFFFFFFF0FFFull) | 0x0000000000004000ull;
-    low = (low & 0x3FFFFFFFFFFFFFFFull) | 0x8000000000000000ull;
-  } while (high == 0 && low == 0);
-  return {static_cast<std::int32_t>(high >> 32),
-          static_cast<std::int32_t>(high),
-          static_cast<std::int32_t>(low >> 32),
-          static_cast<std::int32_t>(low)};
-}
+// `generateEntityUuid` 已上移到实体层（`redstone/entity.hpp`）：世界生成 worker 也需要
+// 在不持有 `World` 的情况下为生成期实体分配可持久化 UUID。`entity.hpp` 已由本头文件包含。
 
 constexpr double EPS = 1.0e-7;
 // 预计算原版爆炸射线遍历的 1352 个固定步进向量（16x16x16 立方体外壳各格点归一化后乘以 0.3），

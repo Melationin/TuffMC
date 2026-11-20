@@ -1,5 +1,7 @@
 #include "redstone/worldgen/mobs_at.hpp"
 
+#include "redstone/worldgen/random_source.hpp"
+
 #include "redstone/chunk_map.hpp"
 #include "redstone/engine.hpp"
 
@@ -52,18 +54,36 @@ bool WeightedSpawnList::contains(const worldgen::MobSpawnerData &entry) const {
                       }) != entries_.end();
 }
 
+namespace {
+// 两种随机源（运行期 `redstone::Random` 与生成期 `worldgen::RandomSource`）共用
+// 同一个「权重累减」抽样算法，避免两份实现漂移。
+template <typename NextInt>
 std::optional<worldgen::MobSpawnerData>
-WeightedSpawnList::getRandom(Random &random) const {
-  if (totalWeight_ == 0)
+sampleWeighted(const std::vector<worldgen::MobSpawnerData> &entries,
+               int totalWeight, NextInt &&nextInt) {
+  if (totalWeight == 0)
     return std::nullopt;
-  int selection = random.nextInt(totalWeight_);
-  for (const worldgen::MobSpawnerData &entry : entries_) {
+  int selection = nextInt(totalWeight);
+  for (const worldgen::MobSpawnerData &entry : entries) {
     selection -= entry.weight;
     if (selection < 0)
       return entry;
   }
-  // 只有权重全为 0 时会走到这里，而那种情况 totalWeight_ == 0 已在上面返回。
+  // 只有权重全为 0 时会走到这里，而那种情况 totalWeight == 0 已在上面返回。
   return std::nullopt;
+}
+} // namespace
+
+std::optional<worldgen::MobSpawnerData>
+WeightedSpawnList::getRandom(Random &random) const {
+  return sampleWeighted(entries_, totalWeight_,
+                        [&random](int bound) { return random.nextInt(bound); });
+}
+
+std::optional<worldgen::MobSpawnerData>
+WeightedSpawnList::getRandom(worldgen::RandomSource &random) const {
+  return sampleWeighted(entries_, totalWeight_,
+                        [&random](int bound) { return random.nextInt(bound); });
 }
 
 std::optional<worldgen::StructureStart>

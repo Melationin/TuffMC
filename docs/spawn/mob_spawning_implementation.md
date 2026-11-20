@@ -762,3 +762,260 @@ cd build && ctest --output-on-failure                     # 67/67 通过（约 4
 
 结果：mob_spawning_placement 已加入 CMakeLists.txt 的测试名列表并注入 assets/worldgen26_1；
 测试总数由 66 增至 67。本阶段没有改 PLAN.md 与 task/TASKS.md。
+
+
+---
+
+# 生物生成 S-3 实施记录（区块生成期 SPAWN 阶段）
+
+> **状态**：S-3 已实现（含一条**当前架构限制**：默认 asyncWorldGenLight=true 时
+> 生成期拿不到本区块光照，亮度门槛规则 fail-closed 不刷怪，见第 4 节第 1 条）。
+> 本文只描述 **当前已实现边界**；S-4 及以后的目标不写成已完成。
+> **依据**：只读 26.1 Java 源码 /home/zhddsj/cpp/net/minecraft、导出数据包
+> assets/worldgen26_1。
+> **结论分级**（同 AGENTS.md 第 2 节最后一条）：
+> - 「源码对照」= 逐方法/逐公式对照 26.1 Java 源码，但未与原版服务端做运行时差分；
+> - 「C++ 回归」= 由 worldgen_spawn_stage / chunk_generation / worldgen_scheduler /
+>   world_chunk_manager CTest 断言覆盖；
+> - 「未做差分」= 没有跑过真实 26.1 服务端对照，**不能**声称原版等价。
+
+## 1. S-3 交付边界一览
+
+| 子项 | 交付 | 覆盖级别 |
+|---|---|---|
+| 1. SpawnContext 主线程开关 | ChunkGenerator::setSpawnContext/spawnContext（原子打包），server_worlds 用 gameRules.spawnMobs + DimensionTypeSpec::hasCeiling 注入 | 源码对照 + C++ 回归（G-01） |
+| 2. WorldGenRegion 生成期能力 | addFreshEntity / getBiome（BiomeManager 3D 抖动）/ getTopNonCollidingPos / noCollision / containsAnyLiquid / 区域光照读取 | 源码对照 + C++ 回归（G-01/G-03） |
+| 3. NoiseBasedChunkGenerator::spawnOriginalMobs | disableMobGeneration / spawnMobs 门控、(minBlockX, maxY, minBlockZ) 群系取点、setDecorationSeed | 源码对照 + C++ 回归（G-01/G-02） |
+| 4. NaturalSpawner::spawnMobsForChunkGeneration | 权重抽样、count、4 次尝试与漂移（含 Java continue 语义）、坐标夹紧、CHUNK_GENERATION 规则、finalizeSpawn、UUID、NBT 编码 | 源码对照 + C++ 回归（G-02/G-04） |
+| 5. 生成期谓词层 | SpawnPlacements 注册表新增 regionRule/spawnableTag；checkSpawnRulesInRegion / isSpawnPositionOkInRegion / adjustSpawnPositionInRegion | 源码对照 + C++ 回归（G-02/G-03） |
+| 6. 主线程物化 | World::installGeneratedProtoChunk 读取 outEntities 并 decodeEntityNbt；WorldChunkManager::installLoaded 合并 loaded.entities 与 entityRecords | 源码对照 + C++ 回归（G-05） |
+| 7. 测试 | tests/worldgen_spawn_stage_tests.cpp（CTest worldgen_spawn_stage） | C++ 回归（G-01~G-05） |
+| 8. 文档 | 本节 | — |
+
+## 2. 逐项实现说明
+
+### 2.1 SpawnContext：生成期开关由主线程显式提供（子项 1）
+
+include/redstone/worldgen/chunk_generator.hpp：
+
+```cpp
+struct SpawnContext {
+  bool spawnMobs = true;    // GameRules.SPAWN_MOBS（minecraft:spawn_mobs）
+  bool hasCeiling = false;  // DimensionType.hasCeiling()
+  int seaLevel = 63;        // LevelReader.getSeaLevel()（NoiseGeneratorSettings.seaLevel）
+};
+```
+
+- ChunkGenerator::setSpawnContext 把两个 bool 打包进一个 std::atomic<std::uint32_t>，
+  spawnContext() 读取快照并把 seaLevel()（虚函数，NoiseBasedChunkGenerator 覆盖为
+  settings.seaLevel）填进快照。worker 只在 Spawn 阶段读取一次，绝无全局变量。
+- executeChunkGenerationStep 在 case Spawn 里先 region.setSpawnContext(generator.spawnContext())
+  再调用生成器；WorldGenRegion::seaLevel() 供 Turtle 等海平面谓词使用。
+- 主线程注入点：src/server_worlds.cpp 创建生成器后立即
+  generator->setSpawnContext({gameRules.spawnMobs, stem.type.hasCeiling, ...})。
+  **未注入时**默认 spawnMobs=true / hasCeiling=false（S-2 之前没有生成器实现
+  spawnOriginalMobs，行为不变）。
+- disableMobGeneration 来自 NoiseGeneratorSettings（26.1 NoiseBasedChunkGenerator.java:491），
+  不进入 SpawnContext。
+
+### 2.2 WorldGenRegion 生成期能力（子项 2）
+
+include/redstone/worldgen/chunk_generator.hpp + src/worldgen/chunk_generator.cpp：
+
+| 接口 | 26.1 对照 | 要点 |
+|---|---|---|
+| addFreshEntity(nbt::Tag, std::string*) | WorldGenRegion.addFreshEntity | 只接受 TAG_Compound、已注册 id、有限 Pos[3]、UUID IntArray[4] 非零；(x,z) 必须落在**中心区块**，y 必须在建造高度内；只 push_back 到中心 ProtoChunk::entities()，**不触碰 World**。拒绝时返回 false 并带出原因 |
+| getBiome(Pos) | LevelReader.getBiome -> BiomeManager.getBiome | 每次调用构造 BiomeManager(obfuscateSeed(seed))，reader 走区域 quart 群系（getNoiseBiome，要求 Biomes 状态）。**不是** Quart 直查：与 getNoiseBiome(QuartPos.fromBlock(pos)) 结果可以不同 |
+| getTopNonCollidingPos(type,x,z) | NaturalSpawner.getTopNonCollidingPos | getHeight(SpawnPlacements.getHeightmapType(type), x, z) + 1（本仓库 getHeight 返回 highestTaken，原版此处要 firstAvailable）；hasCeiling 时先向下扫到第一个空气、再向下穿过空气到第一个实心；最后 adjustSpawnPositionInRegion |
+| noCollision(Aabb) | CollisionGetter.noBlockCollision + BlockCollisions | 与 World::noCollision 相同的 ±1 格外壳与静态 collisionShape；生成期不存在 MOVING_PISTON，因此没有动态形状分支；**不查实体**（原版 WorldGenRegion.getEntities() 恒空） |
+| containsAnyLiquid(Aabb) | LevelReader.containsAnyLiquid | floor(min)..ceil(max) 逐格取流体，等价 Mob.checkSpawnObstruction 的一半 |
+| skyBrightness / blockBrightness / maxLocalRawBrightness | Level.getBrightness / getMaxLocalRawBrightness | 先读中心区块区段的持久化光照层（磁盘恢复），再读 Light 阶段内联算出的 PrecomputedChunkLight；都没有时按原版「未照明 = 0」处理，hasLightData() 用于区分「真的 0」与「没有数据」。getSkyDarken() 在原版 WorldGenRegion 恒 0 |
+
+### 2.3 NoiseBasedChunkGenerator::spawnOriginalMobs（子项 3）
+
+src/worldgen/noise_chunk_generator.cpp，逐行对照 NoiseBasedChunkGenerator.java:490-498：
+
+1. settings_.disableMobGeneration 为真 -> 返回；
+2. spawnContext().spawnMobs 为假 -> 返回（26.1 在 spawnMobsForChunkGeneration 内检查同一规则）；
+3. 群系取点 region.getBiome(Pos{minBlockX, region.maxY(), minBlockZ})，
+   经 WorldgenRegistries::findBiomeSpawnSettings 取表；未知群系显式记录并禁刷（fail-closed）；
+4. WorldgenRandom::legacy(0) + worldgen_random::setDecorationSeed(random, worldSeed, minBlockX, minBlockZ)。
+   setDecorationSeed 内部先 setSeed(worldSeed) 再按 (minBlockX, minBlockZ) 派生，
+   因此初始种子不影响结果：同一 (worldSeed, chunkX, chunkZ) **完全可复现**（G-02 稳定性断言）。
+5. 调用 spawnMobsForChunkGeneration(region, &registries_, *settings, center, random, spawnMobs)。
+
+### 2.4 NaturalSpawner::spawnMobsForChunkGeneration（子项 4）
+
+新文件 include/redstone/worldgen/natural_spawner.hpp、src/worldgen/natural_spawner.cpp
+（S-4 会在同一模块上扩展运行期实现）。严格对照 NaturalSpawner.java:369-449：
+
+- while (random.nextFloat() < settings.creatureSpawnProbability)；
+- 从 settings.spawns(MobCategory::Creature) 经 WeightedSpawnList 加权抽样
+  （总权重 0 == 空表，S-2 语义）；
+- count = minCount + random.nextInt(1 + maxCount - minCount)；
+- 初始 x/z 在区块内；每只最多 4 次尝试：
+  - getTopNonCollidingPos -> canSummon + isSpawnPositionOkInRegion；
+  - fx = clamp(x, xo + width, xo + 16 - width)、fz 同理；
+  - noCollision(spawnAabb(fx, y, fz))、checkSpawnRulesInRegion(CHUNK_GENERATION)；
+    任一失败 -> **continue 跳过尾部漂移**（Java continue 语义，逐字保留）；
+  - 创建本地 Mob（createMob(typeId)，不依赖 World）、snapTo(fx, y, fz, random*360, 0)；
+  - PathfinderMob.checkSpawnRules 的区域等价（Animal.getWalkTargetValue）+
+    checkSpawnObstruction 的区域等价（!containsAnyLiquid(boundingBox)）；
+  - finalizeSpawn(ruleRandom, ChunkGeneration)、分配 UUID、encodeEntityNbt -> addFreshEntity；
+  - 循环体末尾按源码漂移：x += nextInt(5)-nextInt(5)，随后 z 漂移 +
+    「越界就从 startX/startZ 重抖」的 for 循环（update 表达式重抖 z）。
+- **两条随机流**：几何循环用 worldgen::RandomSource（WorldgenRandom），谓词/终结用
+  redstone::Random（种子来自 random.nextLong()）。原版谓词读 level.getRandom()
+  （区块级 RandomState fork），本仓库没有该 fork；这是**允许的随机序列差异**，
+  几何与概率规则不变。
+- 未注册/未支持的刷怪类型：显式 stderr 记录（每进程最多 8 行）并跳过，绝不生成占位实体。
+
+### 2.5 生成期谓词层（子项 5）
+
+SpawnPlacements 的 55 条注册项新增两个字段：SpawnRegionRule regionRule +
+std::string_view spawnableTag。26.1 CREATURE 表可达的谓词全部登记为真实形态：
+
+| 形态 | 26.1 对照 | 生成期实现 |
+|---|---|---|
+| TagAndBrightness | Animal.checkAnimalSpawnRules 及 Armadillo/Camel/Fox/Frog/Goat/Parrot/Rabbit/Wolf 的逐品种版本 | 脚下标签（编译期 26.1 BlockTags 快照）&& maxLocalRawBrightness(pos, 0) > 8 |
+| PolarBear | PolarBear | 先查 #minecraft:polar_bears_spawn_on_alternate_blocks 群系标签（registries），否则回退 Animal |
+| Turtle | Turtle | y < seaLevel + 4 && 脚下 minecraft:sand && 亮度 |
+| Strider | Strider | 向上穿过岩浆后必须为空气 |
+| Ocelot | Ocelot | random.nextInt(3) != 0 |
+| Unavailable | 依赖 World 运行期状态（难度/光照引擎/结构管理器/数据包标签）的谓词 | **显式拒绝**（fail-closed），26.1 自带资产不会走到这里 |
+
+isSpawnPositionOkInRegion / adjustSpawnPositionInRegion 与 World 版本逐分支同构，
+只把数据源换成区域读取；stateIsValidSpawn 的逐方块表被抽成共用的
+explicitIsValidSpawn(state, type)，两条路径共用同一份 26.1 列表（不复制第二份）。
+
+### 2.6 主线程物化（子项 6）
+
+**World::installGeneratedProtoChunk**（src/engine/chunk_storage.cpp）：
+
+1. 晋升前读取 holder->protoShared()->entities()，由 decodeGeneratedEntityTags 做结构校验
+   （compound / UUID 非零 / 区内不重复 / 不与 World::hasEntityUuid 冲突）并
+   decodeEntityNbt 物化；失败 -> stderr 明确报错并返回 false（不安装半成品区块）；
+2. promoteProtoToWorld 安装区块；
+3. 安装完成后 entity_codec::addEntityTreeToWorld 注册整棵骑乘树，对应 26.1
+   ChunkStatusTasks.postLoadProtoChunk -> ServerLevel.addWorldGenChunkEntities。
+
+**WorldChunkManager::installLoaded**（src/world_chunk_manager/residency_persistence.cpp）：
+删除旧的「!loaded.entities.empty() 一律拒绝」，改为把生成期标签**合并**进
+loaded.entityRecords（结构校验后），随后与磁盘实体走同一条主线程 decodeEntityNbt 路径；
+重复 UUID 由既有检查显式拒绝（不丢任何一侧）。entityRecords 路径本身未改动。
+
+实体注册后即可走 S-1 的 World::snapshotChunkItemEntities -> 卸载写 entities/*.mca ->
+重载恢复（G-05）。
+
+### 2.7 测试（子项 7）
+
+tests/worldgen_spawn_stage_tests.cpp（CTest worldgen_spawn_stage，参数
+assets/worldgen26_1 + scratch 目录）：
+
+- **G-01**：disableMobGeneration=true 与 spawnMobs=false 各生成 4 个区块 -> entities() 恒空；
+  另加 **async 光照**的确定性断言：asyncWorldGenLight=true 下 8x8 区块 entities() 恒 0，
+  且 chunkGenerationSpawnWithoutLightCount() == 64（缺光照路径可观察，不静默）。
+- **G-02**：真实 overworld 生成器生成 8x8=64 个区块（内联光照），断言
+  - 至少 32 个区块的群系有非空 CREATURE 表、总产出 > 0
+    （实测：55 个区块有表、5 个区块有产出、共 7 只）；
+  - 每个实体的类型都在**该区块生成期群系**（BiomeManager，与生成器取点一致）的 CREATURE 表内；
+  - 同 seed 用全新 pipeline 重生成一个有产出的区块，类型/坐标/朝向逐项一致（不锁 UUID）。
+- **G-03**：对 G-02 的每个实体断言
+  - (x, z) 夹紧在 [xo + w, xo + 16 - w] 且方块坐标属于中心区块（0 越界写邻居）；
+  - 用生成后的区块**独立复核** spawnAabb 与地形无碰撞（不复用 region.noCollision），
+    且脚下是可支撑方块；
+  - hasCeiling=true 的合成列（天花板/空腔/薄平台/地面）返回值 y=20，严格低于天花板底面 51；
+    关闭 hasCeiling 的对照返回 128（heightmap 首可用 Y）。
+- **G-04**：WorldGenScheduler 8 线程、10 轮、每轮 16 个目标 + 4 个「取消后立即重提」，
+  断言 0 失败、观察到取消、所有已完成 proto 的实体都在**自己区块**内且类型受支持
+  （实测 19 只通过校验）。
+- **G-05**：
+  - World::installGeneratedProtoChunk：生成一个带初始生物的区块 -> 安装 ->
+    World::entities 中的 Mob 数量/类型与标签一致 -> snapshotChunkItemEntities 可序列化；
+  - WorldChunkManager（真实 region 目录 + RegionEntityStore + 真实生成器，
+    asyncWorldGenLight=false）：installLoaded 物化 -> 撤票卸载写盘 -> 重新加载，
+    断言 Mob 数量与类型完全恢复（实测区块 (3,2) 往返恢复 2 只）。
+  - 说明：forced 票会让 ring 1/2 的区块也达到 FULL 并被安装，因此计数严格按
+    「方块坐标属于目标区块」过滤，避免把邻居区块的生成期生物算进来。
+
+## 3. 并行安全边界（证据）
+
+- **worker 写域**：NaturalSpawner::spawnMobsForChunkGeneration 只经
+  WorldGenRegion::addFreshEntity 写中心 ProtoChunk::entities()；addFreshEntity 对
+  (x,z) 所属区块与中心区块做硬校验，跨块直接拒绝。G-03/G-04 对所有产出逐条断言
+  「方块坐标属于该实体所在区块」，即 0 越界写邻居。
+- **不触碰主线程容器**：生成路径不构造/注册 World 实体，函数签名里没有 World；
+  createMob(typeId) / finalizeSpawn(Random&, reason) 是不依赖 World 的新重载，
+  World 版本改为委托它们。实体在 worker 上只是本地 shared_ptr<Mob>，编码成
+  nbt::Tag 后即丢弃。
+- **开关快照**：SpawnContext 两个 bool 打包进单个原子字，worker 读不到撕裂组合；
+  WorldGenRegion 内是 worker 本地副本。
+- **调度契约不变**：ChunkPyramid 的 Spawn（waitRadius=1 / waitStatus=Biomes / writeRadius=0）
+  与 Light -> Spawn -> Full 内联链未改；没有为 SPAWN 新增锁或跨 3x3 写锁。
+- **UUID**：worker 用 generateEntityUuid()（线程本地 PRNG）写入标签；主线程注册前重新做
+  「区内去重 + World::hasEntityUuid」校验，冲突显式失败（与 addEntityWithId 判据一致）。
+- **诊断**：缺光照路径有原子计数 + 一次 stderr；实体编码/添加失败有速率限制的显式日志。
+
+## 4. 明确没做的部分（含影响与 TODO 位置）
+
+1. **默认异步光照下生成期不刷怪（当前架构限制，最重要的未做项）**。
+   asyncWorldGenLight=true（服务端默认）时 Light 阶段只投递 LightService 工作、不内联计算，
+   SPAWN 阶段读不到本区块光照；区域亮度因此按「未照明 = 0」处理，
+   getRawBrightness > 8 一类规则 fail-closed。
+   影响：**默认配置下区块生成期不会产出 CREATURE**；G-01 用确定性断言固定这一行为，
+   G-02/G-03/G-05 的「真实产出」使用 asyncWorldGenLight=false。
+   位置：natural_spawner.hpp 的 noteChunkGenerationSpawnLightAvailability 注释、
+   noise_chunk_generator.cpp 的 spawnOriginalMobs。
+   TODO：把 SPAWN 推迟到主线程光照发布之后，或在生成期同步算光（两者都会改变光照/调度
+   时序，属于光照阶段与 S-6 的协同工作，本阶段不擅自改）。
+2. **worker 看不到数据包级方块标签**：regionBlockTagged 只用编译期 26.1 BlockTags
+   快照；World::hasBlockTag 的数据包覆盖在生成期不可见。
+   影响：自定义数据包改 animals_spawnable_on 等标签不会影响生成期刷怪。
+   位置：src/worldgen/spawn_placement.cpp 的 regionBlockTagged。
+3. **PathfinderMob.checkSpawnRules 只在生成期实现**：S-1 的 Mob::checkSpawnRules 仍是
+   基类默认 true；生成期另实现了 Animal.getWalkTargetValue >= 0 的等价判定。
+   S-4 需要把同一判定搬到 Mob 层，否则运行期刷怪与生成期会分叉。
+   位置：src/worldgen/natural_spawner.cpp 的 pathfinderCheckSpawnRulesInRegion。
+4. **EntityType.spawnDimensionsScale 未进入 S-0 元数据表**：spawnDimensionsScale(type)
+   目前硬编码 slime / magma_cube = 4.0F，其余 1.0F（源码只有这两条覆写）。
+   TODO(S-4) 把它并入 EntityType 元数据表。位置：src/worldgen/natural_spawner.cpp。
+5. **生成期只覆盖 26.1 CREATURE 表可达的谓词形态**：数据包若把怪物等 Unavailable
+   类型的实体放进群系 creature 列表，生成期会保守拒绝并记录，不会越权刷怪
+   （运行期 S-4 不受影响）。位置：spawn_placement.hpp 的 SpawnRegionRule::Unavailable 注释。
+6. **随机流差异**：原版谓词读 WorldGenRegion 的区块级 RandomState fork
+   （worldgen_region_random），本仓库用 random.nextLong() 派生独立流。
+   影响：刷怪逐次序列与原版不同；几何、概率、夹紧、规则完全一致（规划允许）。
+7. **结构 spawn_overrides 不参与 SPAWN**：26.1 spawnMobsForChunkGeneration 本身也不查
+   结构覆盖（只用群系表），因此不构成偏差。
+8. **未做真实 26.1 服务端差分**：所有结论都是「源码对照 + C++ 回归」，不是原版等价证明。
+
+## 5. 留给 S-4 / S-6 的接口
+
+- **S-4（运行期 NaturalSpawner）**：
+  - NaturalSpawner 模块（worldgen/natural_spawner.{hpp,cpp}）可直接扩展
+    createState / spawnForChunk；本阶段的 spawnMobsForChunkGeneration 与
+    getTopNonCollidingPos / spawnAabb 已可复用；
+  - WeightedSpawnList::getRandom(worldgen::RandomSource&) 与 redstone::Random 两个重载；
+  - SpawnPlacements 的 regionRule/spawnableTag 表：运行期仍走 World 版本，
+    regionRule 只在没有 World 的生成期使用；
+  - SpawnContext：WorldChunkManager 在游戏规则变化时应重新
+    generator->setSpawnContext(...)（当前只在 server_worlds 启动时注入一次）。
+- **S-6（验收/性能）**：
+  - 生成期实体的世界生成吞吐影响（本阶段未测；扫描/碰撞/编码都在 worker 上）；
+  - 若 S-6 决定修复第 4 节第 1 条，需要重测 worldgen_spawn_stage 的 async 断言
+    （计数应从 64 变为 0）。
+
+## 6. 验证
+
+```bash
+cmake --build build -j8                                  # Release，零新增警告
+./build/worldgen_spawn_stage_tests assets/worldgen26_1 /tmp/spawn-stage-scratch
+cd build && ctest --output-on-failure                    # 68/68 通过
+```
+
+- `worldgen_spawn_stage`：G-01~G-05 全部通过（8 线程并发，约 13 s）。
+- 既有 worldgen / chunk_generation / worldgen_scheduler / mob_spawning*   / entity_codec / world_chunk_manager 无回归（全量 68/68）。
+- 唯一修改的既有测试是 `tests/world_chunk_manager_tests.cpp` 的
+  `testDynamicChunksAreRejected`：旧断言要求「带 `entities` 的区块一律拒绝」，
+  与 S-3 的物化要求冲突；现在仍拒绝**结构非法**的实体标签（缺少 UUID/Pos），
+  只把期望的诊断字符串改成了新的结构校验原因。

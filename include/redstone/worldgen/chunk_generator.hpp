@@ -10,6 +10,7 @@
 #include "redstone/worldgen/chunk_status.hpp"
 #include "redstone/worldgen/proto_chunk.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -23,9 +24,25 @@
 namespace redstone {
 class LightService;
 class World;
+struct Aabb;
+struct EntityType;
 } // namespace redstone
 
 namespace redstone::worldgen {
+
+// 生成期刷怪开关上下文（S-3）。对应 26.1 两个**主线程**状态：
+//   * `GameRules.SPAWN_MOBS`（`minecraft:spawn_mobs`）——关闭时区块生成期完全不刷怪；
+//   * `DimensionType.hasCeiling()`——`getTopNonCollidingPos` 需要从天花板向下扫空气。
+// `seaLevel` 只是 `LevelReader.getSeaLevel()` 的快照（NoiseGeneratorSettings.seaLevel），
+// 供海平面相关的刷怪谓词（Turtle 等）读取。
+//
+// 之所以做成显式快照而不是全局变量：worker 只允许读主线程在派发前写入的不可变值，
+// 两个 bool 打包进一个 `atomic<uint32>`，避免生成期间读到撕裂的组合状态。
+struct SpawnContext {
+  bool spawnMobs = true;
+  bool hasCeiling = false;
+  int seaLevel = 63;
+};
 
 // 生成期光照工作项（对齐 26.1 `InitializeLight` 注册几何 → `Light` 请求首次计算的两段式交接）。
 // 存在原因：`LightService::submitChunk` / `requestChunkCompute` 只在主线程调用，而生成本身跑在
@@ -123,7 +140,46 @@ public:
   std::string_view getNoiseBiome(int quartX, int quartY, int quartZ) const;
   int getHeight(HeightmapType type, int x, int z) const;
 
+  // ---- S-3 区块生成期刷怪能力（对齐 26.1 `WorldGenRegion` / `LevelReader`）----
+  //
+  // 并行安全边界：以下查询只读区域内方块/群系/光照；唯一的写入口
+  // `addFreshEntity` 只向**中心** `ProtoChunk::entities()` 追加纯 NBT 标签，
+  // 绝不触碰 `World::entities` 或任何主线程容器（生成期还没有实体注册）。
+  void setSpawnContext(const SpawnContext &context) noexcept {
+    spawnContext_ = context;
+  }
+  const SpawnContext &spawnContext() const noexcept { return spawnContext_; }
+  int seaLevel() const noexcept { return spawnContext_.seaLevel; }
+
+  BlockState getBlock(Pos pos) const {
+    return getBlockState(pos.x, pos.y, pos.z);
+  }
+  // 对应 `LevelReader.getBiome(pos)` -> `BiomeManager.getBiome`：3D 抖动（不是 Quart 直查）。
+  std::string_view getBiome(Pos pos) const;
+  // 对应 `WorldGenRegion.addFreshEntity(Entity)`：只接受落在中心区块、Y 在建造高度内、
+  // 结构合法的实体标签；否则返回 false 并通过 `error` 说明原因（绝不静默丢弃）。
+  bool addFreshEntity(nbt::Tag tag, std::string *error = nullptr);
+  // 对应 `NaturalSpawner.getTopNonCollidingPos`：高度图取首可用 Y，`hasCeiling` 时向下
+  // 穿过空气/实心，最后交给 `SpawnPlacements.getPlacementType(...).adjustSpawnPosition`。
+  Pos getTopNonCollidingPos(const EntityType &type, int x, int z) const;
+  // 对应 `CollisionGetter.noCollision(AABB)` 的方块部分（不含实体与世界边界）：
+  // 生成期没有实体注册，原版 `WorldGenRegion.getEntities()` 也恒为空。
+  bool noCollision(const Aabb &box) const;
+  // 对应 `LevelReader.containsAnyLiquid(AABB)`（`Mob.checkSpawnObstruction` 的一半）。
+  bool containsAnyLiquid(const Aabb &box) const;
+
+  // 生成期光照读取：优先用中心 ProtoChunk 区段上的持久化光照层（磁盘恢复的区块），
+  // 其次用 `Light` 阶段内联算出的 `PrecomputedChunkLight`。两者都没有时按原版
+  // 「未照明区块读到 0」处理，并可用 `hasLightData()` 区分「真的 0」与「没有数据」。
+  int skyBrightness(Pos pos) const;
+  int blockBrightness(Pos pos) const;
+  int maxLocalRawBrightness(Pos pos, int skyDarkening) const;
+  int maxLocalRawBrightness(Pos pos) const { return maxLocalRawBrightness(pos, 0); }
+  bool hasLightData() const;
+
 private:
+  std::optional<int> lightAt(LightLayer layer, Pos pos) const;
+
   const ChunkStep &step_;
   ProtoChunk &center_;
   std::vector<BaseChunk *> cache_;
@@ -131,6 +187,8 @@ private:
   int radius_ = 0;
   int stride_ = 1;
   std::int64_t worldSeed_ = 0;
+  // worker 本地快照：由 `executeChunkGenerationStep` 在 `Spawn` 阶段从生成器拷入。
+  SpawnContext spawnContext_{};
 };
 
 // 世界生成器接口（对齐 26.1 `ChunkGenerator`）：按 `ChunkStatus` 阶段拆分地形、群系、雕刻、结构与装饰入口。
@@ -145,6 +203,22 @@ public:
   // 下界/末地生成深度 128，但区块仍是 16 段（0..255），128 以上为空气。
   virtual int chunkMinY() const noexcept { return minY(); }
   virtual int chunkHeight() const noexcept { return height(); }
+  // 对应 `ChunkGenerator.getSeaLevel()`（`NoiseBasedChunkGenerator` 返回
+  // `settings.seaLevel()`）。海平面参与刷怪谓词（例如 Turtle 的 `y < seaLevel + 4`）。
+  virtual int seaLevel() const noexcept { return 63; }
+
+  // 生成期刷怪上下文（主线程显式设置；worker 只读快照）。两个 bool 打包进一个原子字，
+  // 避免生成期间读到撕裂组合。`seaLevel` 从虚函数取值，不参与原子打包。
+  void setSpawnContext(const SpawnContext &context) noexcept {
+    const std::uint32_t packed =
+        (context.spawnMobs ? 1u : 0u) | (context.hasCeiling ? 2u : 0u);
+    spawnContext_.store(packed, std::memory_order_release);
+  }
+  SpawnContext spawnContext() const noexcept {
+    const std::uint32_t packed =
+        spawnContext_.load(std::memory_order_acquire);
+    return SpawnContext{(packed & 1u) != 0u, (packed & 2u) != 0u, seaLevel()};
+  }
 
   virtual void createStructures(ProtoChunk &chunk, std::int64_t worldSeed) {
     (void)chunk;
@@ -190,6 +264,12 @@ public:
     (void)chunk;
     (void)worldSeed;
   }
+
+private:
+  // 默认 `spawn_mobs=true`、`hasCeiling=false`（内置主世界）。维度/规则由主线程通过
+  // `setSpawnContext` 覆盖；从未设置过的生成器行为与 S-0 之前完全一致（不刷怪由
+  // 各生成器的 `spawnOriginalMobs` 空实现保证）。
+  std::atomic<std::uint32_t> spawnContext_{1u};
 };
 
 // 阶段 G-0 驱动器：严格按 `ChunkPyramid::generationPyramid()` 递归满足邻域依赖，

@@ -5,10 +5,14 @@
 #include "redstone/light/chunk_input.hpp"
 #include "redstone/light/initial_chunk_lighter.hpp"
 #include "redstone/light/service.hpp"
+#include "redstone/shapes.hpp"
+#include "redstone/worldgen/biome_source.hpp"
+#include "redstone/worldgen/spawn_placement.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace redstone::worldgen {
@@ -193,6 +197,215 @@ std::string_view WorldGenRegion::getNoiseBiome(int quartX, int quartY,
 int WorldGenRegion::getHeight(HeightmapType type, int x, int z) const {
   return chunkHeight(getChunk(x >> 4, z >> 4, ChunkStatusId::Empty), type, x,
                      z);
+}
+
+std::string_view WorldGenRegion::getBiome(Pos pos) const {
+  // 对应 `LevelReader.getBiome(pos)` -> `BiomeManager.getBiome(pos)`：
+  // 26.1 的群系读取是「3D 抖动」（按 obfuscateSeed 的 8 角点 FiddledDistance），
+  // 因此这里绝不能退化成 `getNoiseBiome(QuartPos.fromBlock(pos))` 的直接 Quart 查询。
+  // `BiomeManager` 每次构造只做一次种子混淆（8 字节 SHA-256），无状态、可并发。
+  // TODO(S-0 遗留/S-4): `obfuscateSeed` 每次调用做一次 8 字节 SHA-256；生成期只在
+  // 每个 SPAWN 区块取一次中心群系，量级可接受。若 S-4 热路径需要，可在区域里缓存。
+  const BiomeManager manager(BiomeManager::obfuscateSeed(worldSeed_));
+  const BiomeManager::NoiseBiomeReader reader =
+      [this](int quartX, int quartY, int quartZ) {
+        return getNoiseBiome(quartX, quartY, quartZ);
+      };
+  return manager.getBiome(pos.x, pos.y, pos.z, reader);
+}
+
+bool WorldGenRegion::addFreshEntity(nbt::Tag tag, std::string *error) {
+  const auto fail = [error](std::string message) {
+    if (error != nullptr)
+      *error = std::move(message);
+    return false;
+  };
+  // 结构合法性：compound + id 已注册 + Pos[3] 有限 + UUID IntArray[4] 非零。
+  // 这些字段正是主线程 `decodeEntityNbt` 物化所必需的，提前拒绝比让安装阶段
+  // 整块失败更安全（绝不静默丢弃：返回 false 并带出原因）。
+  if (tag.type != 10)
+    return fail("generation-time entity tag must be TAG_Compound");
+  const nbt::Tag *id = tag.get("id");
+  if (id == nullptr || id->type != 8 || id->text.empty())
+    return fail("generation-time entity tag is missing a string id");
+  const EntityType *type = entityType(id->text);
+  if (type == nullptr)
+    return fail("generation-time entity tag has unregistered type " + id->text);
+  const nbt::Tag *posTag = tag.get("Pos");
+  if (posTag == nullptr || posTag->type != 9 || posTag->list.size() != 3)
+    return fail("generation-time entity tag is missing Pos[3]");
+  double coordinates[3] = {0.0, 0.0, 0.0};
+  for (int axis = 0; axis < 3; ++axis) {
+    const nbt::Tag &component = posTag->list[static_cast<std::size_t>(axis)];
+    if ((component.type != 5 && component.type != 6) ||
+        !std::isfinite(component.real))
+      return fail("generation-time entity Pos component is not a finite number");
+    coordinates[axis] = component.real;
+  }
+  const int chunkX =
+      static_cast<int>(std::floor(coordinates[0])) >> 4;
+  const int chunkZ =
+      static_cast<int>(std::floor(coordinates[2])) >> 4;
+  // 26.1 `spawnMobsForChunkGeneration` 把 (fx, fz) 夹紧在中心区块内，因此这里必须
+  // 拒绝任何跨块写入：邻居区块属于其它 worker 的独占写域（writeRadius = 0）。
+  if (chunkX != center_.pos().x || chunkZ != center_.pos().z)
+    return fail("generation-time entity must fall inside the center chunk (" +
+                std::to_string(center_.pos().x) + "," +
+                std::to_string(center_.pos().z) + "), got block (" +
+                std::to_string(static_cast<int>(std::floor(coordinates[0]))) +
+                "," +
+                std::to_string(static_cast<int>(std::floor(coordinates[2]))) +
+                ")");
+  if (coordinates[1] < static_cast<double>(center_.minY()) ||
+      coordinates[1] >= static_cast<double>(center_.maxY()))
+    return fail("generation-time entity Y is outside the build height");
+  const nbt::Tag *uuid = tag.get("UUID");
+  if (uuid == nullptr || uuid->type != 11 || uuid->ints.size() != 4)
+    return fail("generation-time entity tag UUID must be IntArray[4]");
+  if (uuid->ints[0] == 0 && uuid->ints[1] == 0 && uuid->ints[2] == 0 &&
+      uuid->ints[3] == 0)
+    return fail("generation-time entity tag has a zero UUID");
+  center_.entities().push_back(std::move(tag));
+  return true;
+}
+
+Pos WorldGenRegion::getTopNonCollidingPos(const EntityType &type, int x,
+                                          int z) const {
+  // 源码对照 `NaturalSpawner.getTopNonCollidingPos`（`NaturalSpawner.java:451-465`）。
+  // 注意 `WorldGenRegion::getHeight` 在本仓库返回「最高占用方块 Y」（`chunkHeight`
+  // = firstAvailable - 1），而原版此处要的是 `ChunkAccess.getHeight` + 1 —— 两者相同。
+  const int firstAvailable =
+      getHeight(SpawnPlacements::instance().heightmapType(type), x, z) + 1;
+  Pos pos{x, firstAvailable, z};
+  if (spawnContext_.hasCeiling) {
+    // 先向下越过实心天花板：直到第一个空气格。
+    do {
+      pos.y -= 1;
+    } while (pos.y > minY() && !getBlock(pos).isAir());
+    // 再向下穿过空气，直到踩到天花板下方的第一个非空气格。
+    do {
+      pos.y -= 1;
+    } while (pos.y > minY() && getBlock(pos).isAir());
+  }
+  return adjustSpawnPositionInRegion(*this, pos, type);
+}
+
+bool WorldGenRegion::noCollision(const Aabb &box) const {
+  // 源码对照 `CollisionGetter.noBlockCollision(null, aabb)` + `BlockCollisions`：
+  // 原版游标在 AABB 的整数格上再向外扩 1 格（oversized 形状如墙会伸进相邻格）。
+  // 生成期没有 MOVING_PISTON（动态形状），因此静态 `collisionShape(state)` 足够。
+  constexpr double kEpsilon = 1.0e-7;
+  const int x0 = static_cast<int>(std::floor(box.minX - kEpsilon)) - 1;
+  const int y0 = static_cast<int>(std::floor(box.minY - kEpsilon)) - 1;
+  const int z0 = static_cast<int>(std::floor(box.minZ - kEpsilon)) - 1;
+  const int x1 = static_cast<int>(std::floor(box.maxX + kEpsilon)) + 1;
+  const int y1 = static_cast<int>(std::floor(box.maxY + kEpsilon)) + 1;
+  const int z1 = static_cast<int>(std::floor(box.maxZ + kEpsilon)) + 1;
+  const int yClamped0 = std::max(y0, minY());
+  const int yClamped1 = std::min(y1, maxY() - 1);
+  if (yClamped0 > yClamped1)
+    return true;
+  for (int y = yClamped0; y <= yClamped1; ++y) {
+    for (int z = z0; z <= z1; ++z) {
+      for (int x = x0; x <= x1; ++x) {
+        const BlockState state = getBlockState(x, y, z);
+        const VoxelShape &shape = collisionShape(state);
+        if (shape.empty())
+          continue;
+        for (const ShapeBox &part : shape) {
+          const double px0 = part.x0 / 16.0 + x;
+          const double py0 = part.y0 / 16.0 + y;
+          const double pz0 = part.z0 / 16.0 + z;
+          const double px1 = part.x1 / 16.0 + x;
+          const double py1 = part.y1 / 16.0 + y;
+          const double pz1 = part.z1 / 16.0 + z;
+          if (px1 > box.minX && px0 < box.maxX && py1 > box.minY &&
+              py0 < box.maxY && pz1 > box.minZ && pz0 < box.maxZ)
+            return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool WorldGenRegion::containsAnyLiquid(const Aabb &box) const {
+  // 源码对照 `LevelReader.containsAnyLiquid(AABB)`：闭开区间逐格取流体状态。
+  const int x0 = static_cast<int>(std::floor(box.minX));
+  const int x1 = static_cast<int>(std::ceil(box.maxX));
+  const int y0 = std::max(static_cast<int>(std::floor(box.minY)), minY());
+  const int y1 = std::min(static_cast<int>(std::ceil(box.maxY)), maxY());
+  const int z0 = static_cast<int>(std::floor(box.minZ));
+  const int z1 = static_cast<int>(std::ceil(box.maxZ));
+  for (int y = y0; y < y1; ++y)
+    for (int z = z0; z < z1; ++z)
+      for (int x = x0; x < x1; ++x)
+        if (!getFluidState(x, y, z).isEmpty())
+          return true;
+  return false;
+}
+
+std::optional<int> WorldGenRegion::lightAt(LightLayer layer, Pos pos) const {
+  // TODO(S-3-followup): 默认 `asyncWorldGenLight=true` 时两处数据源都为空（Light 阶段
+  // 只投递给主线程 LightService），返回 nullopt -> 调用方按原版「未照明 = 0」处理。
+  // 这是当前架构限制，见 docs/spawn/mob_spawning_implementation.md 的 S-3 未实现项第 1 条。
+  if (center_.isOutsideBuildHeight(pos.y))
+    return std::nullopt;
+  const int sectionY = pos.y >> 4;
+  const int sectionIndex = sectionY - center_.minSectionY();
+  if (sectionIndex < 0 || sectionIndex >= center_.sectionCount())
+    return std::nullopt;
+  const ProtoChunkSection &section = center_.section(sectionIndex);
+  const LightLayerStorage &storage =
+      layer == LightLayer::Sky ? section.skyLight : section.blockLight;
+  if (storage) {
+    // 与引擎 `readNibbleLight` 相同的半字节索引：(y, z, x) 打包，偶数低位/奇数高位。
+    const std::size_t index =
+        lightIndex(pos.x & 15, pos.y & 15, pos.z & 15);
+    const auto &bytes = *storage;
+    return static_cast<int>(
+        (bytes[index >> 1] >> ((index & 1u) * 4u)) & 15u);
+  }
+  const std::shared_ptr<const PrecomputedChunkLight> precomputed =
+      center_.precomputedLight();
+  if (precomputed && precomputed->isLightOn) {
+    // `blockLayers` / `skyLayers` 的长度为 blockSectionCount + 2，
+    // 下标 = sectionY - (minBlockSectionY - 1)（上下各一个缓冲区段）。
+    const auto &layers =
+        layer == LightLayer::Sky ? precomputed->skyLayers
+                                 : precomputed->blockLayers;
+    const std::size_t layerIndex = static_cast<std::size_t>(
+        sectionY - (center_.minSectionY() - 1));
+    if (layerIndex < layers.size())
+      return static_cast<int>(
+          layers[layerIndex].get(pos.x & 15, pos.y & 15, pos.z & 15));
+  }
+  return std::nullopt;
+}
+
+int WorldGenRegion::skyBrightness(Pos pos) const {
+  return lightAt(LightLayer::Sky, pos).value_or(0);
+}
+
+int WorldGenRegion::blockBrightness(Pos pos) const {
+  return lightAt(LightLayer::Block, pos).value_or(0);
+}
+
+int WorldGenRegion::maxLocalRawBrightness(Pos pos, int skyDarkening) const {
+  // 对应 `Level.getRawBrightness` -> `LevelReader.getMaxLocalRawBrightness`。
+  // `WorldGenRegion.getSkyDarken()` 在原版恒为 0；调用方仍可显式传入暗化量。
+  return std::max(blockBrightness(pos), skyBrightness(pos) - skyDarkening);
+}
+
+bool WorldGenRegion::hasLightData() const {
+  if (const std::shared_ptr<const PrecomputedChunkLight> precomputed =
+          center_.precomputedLight();
+      precomputed && precomputed->isLightOn)
+    return true;
+  for (const ProtoChunkSection &section : center_.sections())
+    if (section.blockLight || section.skyLight)
+      return true;
+  return false;
 }
 
 ChunkGenerationPipeline::ChunkGenerationPipeline(
@@ -495,6 +708,9 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
     }
     break;
   case ChunkStatusId::Spawn:
+    // 生成期刷怪开关必须由主线程显式提供（`ChunkGenerator::setSpawnContext`），
+    // 这里把不可变快照交给 worker 本地的 `WorldGenRegion`，绝不读取全局状态。
+    region.setSpawnContext(generator.spawnContext());
     generator.spawnOriginalMobs(region, proto, worldSeed);
     break;
   case ChunkStatusId::Full:

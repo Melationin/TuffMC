@@ -1,6 +1,27 @@
 #include "entity/internal.hpp"
 
+#include <random>
+
 namespace redstone {
+std::array<std::int32_t, 4> generateEntityUuid() {
+  static thread_local std::mt19937_64 generator([] {
+    std::random_device device;
+    std::seed_seq seed{device(), device(), device(), device()};
+    return std::mt19937_64(seed);
+  }());
+  std::uint64_t high = 0;
+  std::uint64_t low = 0;
+  do {
+    high = generator();
+    low = generator();
+    high = (high & 0xFFFFFFFFFFFF0FFFull) | 0x0000000000004000ull;
+    low = (low & 0x3FFFFFFFFFFFFFFFull) | 0x8000000000000000ull;
+  } while (high == 0 && low == 0);
+  return {static_cast<std::int32_t>(high >> 32),
+          static_cast<std::int32_t>(high),
+          static_cast<std::int32_t>(low >> 32),
+          static_cast<std::int32_t>(low)};
+}
 int World::allocateEntityId() { return nextEntityId++; }
 bool World::hasEntityUuid(
     const std::array<std::int32_t, 4> &uuid) const {

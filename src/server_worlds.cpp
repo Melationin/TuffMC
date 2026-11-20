@@ -99,6 +99,15 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
       if (!level->generator) {
         std::cerr << "WORLDGEN unsupported dimension " << stem.id
                   << ": missing chunks will not be generated" << std::endl;
+      } else {
+        // S-3：生成期刷怪开关必须由主线程显式交给生成器（worker 只读快照）。
+        // spawnMobs 来自 game_rules.dat / 旧 level.dat 的 minecraft:spawn_mobs；
+        // hasCeiling 来自维度类型（下界 true）。`disableMobGeneration` 由
+        // NoiseGeneratorSettings 自己携带，不需要在这里传。
+        worldgen::SpawnContext spawnContext;
+        spawnContext.spawnMobs = set.metadata_.gameRules.spawnMobs;
+        spawnContext.hasCeiling = stem.type.hasCeiling;
+        level->generator->setSpawnContext(spawnContext);
       }
     }
     level->world->setGameTime(set.metadata_.gameTime);
