@@ -27,6 +27,12 @@ namespace picojson {
 class value;
 }
 
+namespace redstone {
+// 结构缓存挂在 BaseChunk::structureStartsRaw() 的不透明指针上；此处只前置声明，
+// 避免世界生成头反向包含区块存储头（chunk_section.hpp）。
+class BaseChunk;
+} // namespace redstone
+
 namespace redstone::worldgen {
 
 class BiomeSource;
@@ -202,6 +208,36 @@ struct StructureStart {
   bool isValid() const noexcept { return !pieces.empty(); }
   BoundingBox calculateBoundingBox() const noexcept;
 };
+
+// 对应 26.1 ChunkAccess.structureStarts / structureReferences：StructureManager 的底层容器。
+// 它原本匿名在 src/worldgen/noise_chunk_generator.cpp 中；提升为公共类型后，
+// ProtoChunk 与 WorldChunk 仍共享同一个 opaque 缓存（BaseChunk::structureStartsRaw()，
+// 晋升时只做一次深拷贝，不复制几何），而运行期结构查询（StructureManager.getStructureAt
+// 与 NaturalSpawner.mobsAt）可以按真实类型只读访问，不需要「永远返回空」的镜像实现。
+struct ChunkStructureData {
+  // 键是结构资源 ID（minecraft:fortress 等），与 StructureStart::structureId 一致。
+  std::map<std::string, StructureStart, std::less<>> starts;
+  // 键是结构资源 ID，值是「本区块引用了哪些区块的结构起点」（StructureReferences）。
+  // 对应 26.1 StructureStart 的 references 语义：只有在被引用区块里读取起点，
+  // 才能避免把邻区结构误判为落在本区块。
+  std::map<std::string, std::vector<ChunkTicketPos>, std::less<>> references;
+};
+
+// 与 BaseChunk::OpaqueUniquePtr 完全等价的删除器类型（见 chunk_section.hpp）。
+using ChunkStructureDataPtr = std::unique_ptr<void, void (*)(void *)>;
+
+void deleteChunkStructureData(void *ptr) noexcept;
+// 取得（必要时创建）区块的结构缓存，对应 ChunkAccess.getStartForStructure 的写入前置
+// 与结构生成期的 ensureChunkStructureData。
+ChunkStructureData &chunkStructureData(redstone::BaseChunk &chunk);
+// 只读查询；区块没有结构缓存时返回 nullptr（绝不创建）。
+const ChunkStructureData *findChunkStructureData(const redstone::BaseChunk &chunk);
+// 写入结构起点，对应 StructureManager.setStartForStructure。
+// 无效起点（无 pieces，即 StructureStart.INVALID_START）与原版一样不写入。
+bool setStructureStart(redstone::BaseChunk &chunk, StructureStart start);
+// 追加结构引用，对应 StructureManager.addReferenceForStructure；重复引用按原版 LongSet 去重。
+void addStructureReference(redstone::BaseChunk &chunk, std::string_view structureId,
+                           ChunkTicketPos source);
 
 // 对齐 `Beardifier.java`：使用 24×24×24 预计算高斯核与快速平方根倒数 (`6910469410427058090LL`)
 // 调整结构件周围地形密度。

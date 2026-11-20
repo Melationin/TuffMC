@@ -609,6 +609,21 @@ public:
   static constexpr int kSpawnDistanceBlock = 128;
   static constexpr int kMinSpawnDistance = 24;
 
+  // === S-2：刷怪位置判定所需的维度/天气状态 ===
+  // 对应 LevelReader.getSeaLevel()：26.1 由 NoiseGeneratorSettings.seaLevel 提供（内置维度 63）。
+  // TODO(S-3): 尚未从 NoiseGeneratorSettings / level.dat 接线，由调用方（server_worlds）显式设置。
+  int seaLevel = 63;
+  void setSeaLevel(int value) noexcept { seaLevel = value; }
+  // 对应 Level.isThundering()。26.1 的天气系统（降雨/雷暴）尚未实现，
+  // 因此 Monster.isDarkEnoughToSpawn 的雷暴分支默认走 false（源码对照点已注明）；
+  // 本字段是可显式设置的运行时状态，天气系统落地后在此接线即可，不需要改谓词代码。
+  bool thundering = false;
+  void setThundering(bool value) noexcept { thundering = value; }
+  // 对应 26.1 EnvironmentAttributes.SURFACE_SLIME_SPAWN_CHANCE：沼泽地表史莱姆生成概率。
+  // 原版由 moon phase 时间线调制为 MOON_BRIGHTNESS_PER_PHASE[phase] * 0.5F（0.0..0.5）。
+  // TODO(S-5): 月相/时间线（Timelines.MOON）未实现，这里保存可配置的当前值，默认满月 0.5。
+  float surfaceSlimeSpawnChance = 0.5f;
+
   void setDifficulty(Difficulty value) noexcept { difficulty = value; }
   // `skyDarken` 的合法区间是 0..15（15 - skyLightLevel）。
   void setSkyDarken(int value) noexcept {

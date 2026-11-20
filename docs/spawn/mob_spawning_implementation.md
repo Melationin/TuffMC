@@ -504,3 +504,261 @@ cd build && ctest --output-on-failure                   # 66/66 通过（约 39 
   上限统计（`LocalMobCapCalculator`）需要在本类的
   `requiresCustomPersistence()` / `isPersistenceRequired()` 之上跳过持久化/骑乘/拴绳生物
   （S-1 只交付了 despawn 豁免，未接入上限计数）。
+
+
+---
+
+# 生物生成 S-2 实施记录（SpawnPlacements 与 mobsAt 判定层）
+
+> **状态**：S-2 已实现。本文只描述 **当前已实现边界**；S-3 及以后的目标不写成已完成。
+> **依据**：只读 26.1 Java 源码 /home/zhddsj/cpp/net/minecraft、导出数据包 assets/worldgen26_1。
+> **结论分级**（同 AGENTS.md 第 2 节最后一条）：
+> - 「源码对照」= 逐方法/逐公式对照 26.1 Java 源码，但未与原版服务端做运行时差分；
+> - 「C++ 回归」= 由 mob_spawning_placement CTest 硬断言覆盖；
+> - 「未做差分」= 没有跑过真实 26.1 服务端对照，**不能**声称原版等价。
+
+## 1. S-2 交付边界一览
+
+| 子项 | 交付 | 覆盖级别 |
+|---|---|---|
+| 1. SpawnPlacementType 与位置判定 | include/redstone/worldgen/spawn_placement.hpp + src/worldgen/spawn_placement.cpp | 源码对照 + C++ 回归（P-01） |
+| 2. isValidEmptySpawnBlock / isValidSpawn | 同上（默认规则 + Blocks.java 逐项覆盖 + isBlockDangerous + isBurningBlock） | 源码对照 + C++ 回归（P-01/P-02） |
+| 3. 光照规则 | Monster.isDarkEnoughToSpawn / checkMonsterSpawnRules / checkAnyLightMonsterSpawnRules / checkSurfaceMonstersSpawnRules | 源码对照 + C++ 回归（P-03） |
+| 4. 结构运行期查询 | worldgen/structure.hpp 的 ChunkStructureData + structureAt / structureWithPieceAt | 源码对照 + C++ 回归（P-07） |
+| 5. mobsAt 三级回退 | include/redstone/worldgen/mobs_at.hpp + src/worldgen/mobs_at.cpp | 源码对照 + C++ 回归（P-07） |
+| 6. WeightedList 抽样语义 | WeightedSpawnList（总权重 0 == 空表）+ MISC->PIG 构造器替换 | 源码对照 + C++ 回归（P-07） |
+| 7. SpawnPlacements 注册表 | 55 条与 S-1 白名单一一对应的真实谓词（无 placeholder 条目） | 源码对照 + C++ 回归（注册表一致性断言） |
+| 8. 测试 | tests/mob_spawning_placement_tests.cpp（CTest 目标 mob_spawning_placement） | C++ 回归 |
+
+仿真语义零改动：本阶段没有改任何方块/流体/光照/红石/实体更新顺序，只新增只读查询与判定函数。
+唯一的既有代码语义变化是 noise_router 解析阶段补上了 26.1 的 MISC->PIG 替换（S-0 遗留 TODO），
+以及 World 新增三个可显式设置的状态位（见 2.2）。
+
+## 2. 逐项实现说明
+
+### 2.1 SpawnPlacementType 与 isValidSpawn / isValidEmptySpawnBlock（子项 1~2）
+
+文件：include/redstone/worldgen/spawn_placement.hpp、src/worldgen/spawn_placement.cpp。
+
+**SpawnPlacementType**（SpawnPlacementType.java / SpawnPlacementTypes.java）：
+
+| 取值 | 26.1 判定 | C++ 实现要点 |
+|---|---|---|
+| NO_RESTRICTIONS | true | 恒真，连世界边界都不检查（与原版 lambda 一致） |
+| IN_WATER | getFluidState(pos).is(WATER) && !above.isRedstoneConductor | 用 spawnFluidStateAt（含含水宿主）+ 既有 isRedstoneConductor |
+| IN_LAVA | getFluidState(pos).is(LAVA) | 同上 |
+| ON_GROUND | below.isValidSpawn && 空位(pos) && 空位(above) | 见下 |
+
+- 世界边界：WorldBorder.isWithinBounds，默认中心 (0,0)、尺寸 59999968 -> 左闭右开 [-29999984, 29999984)。
+  自定义世界边界未建模（World 没有 border 状态），函数注释已注明。
+- spawnFluidStateAt：在既有 fluidStateOf 之上补 26.1 SimpleWaterloggedBlock 分支（waterlogged=true 返回水源），
+  既有 fluidStateOf 的含水分支仍是 TODO(F-5)，本阶段不改它以免影响流体计划刻语义。
+- adjustSpawnPosition：只有 ON_GROUND 有实现，BlockState.isPathfindable(PathComputationType.LAND)
+  的默认实现是 !blocksMotion()，这里直接用既有 stateBlocksMotion(state)。
+- isValidEmptySpawnBlock 严格按 NaturalSpawner.java:360-367 的四步顺序：
+  满碰撞 -> isSignalSource -> 非空流体 -> PREVENT_MOB_SPAWNING_INSIDE 标签 -> !isBlockDangerous。
+  - 满碰撞用 isCollisionShapeFullBlock：schema 状态走编译期 stateCollisionKindId（FullCube），
+    MOVING_PISTON 走位置敏感动态形状（与 BlockStateBase.isCollisionShapeFullBlock 同语义）。
+  - isSignalSource：26.1 的 BlockBehaviour.isSignalSource 有 17 处覆写（压力板、按钮、阳光探测器、
+    探测铁轨、中继器/比较器、唱片机、讲台、拉杆、避雷针、观察者、红石块、红石火把、红石线、
+    幽匿感测体、标靶、陷阱箱、绊线钩）。既有 isRedstoneSignalSource 覆盖 14 种，
+    因此 spawn 侧补了一个 isSignalSourceForSpawning：额外认 JUKEBOX / LIGHTNING_ROD /
+    SCULK_SENSOR，并让红石线无条件为真（既有函数受 wireShouldSignal 调试开关影响，
+    而 26.1 的 RedStoneWireBlock.isSignalSource 恒为 true）。P-02 对这三点有硬断言。
+  - 标签查询优先 World::hasBlockTag（数据包可重载），未命中回退 blockHasTag 编译期内置快照。
+- stateIsValidSpawn（对应 BlockStateBase.isValidSpawn）：
+  - 默认规则：faceSturdy(world,pos,state,UP) && lightPropertiesOf(state).emission < 14；
+  - Blocks.never：BEDROCK、GLASS、MOVING_PISTON、BARRIER、CHORUS_FLOWER、SCAFFOLDING、
+    TINTED_GLASS、16 色染色玻璃、8 种铜格栅、全部 21 种活板门（含 IRON_TRAPDOOR 与铜活板门）；
+  - Blocks.always：SOUL_SAND、CARVED_PUMPKIN、JACK_O_LANTERN、REDSTONE_LAMP、MUD；
+  - ICE / FROSTED_ICE 只允许 polar_bear；MAGMA_BLOCK 只允许 fireImmune；
+  - 全部树叶（block.isLeaves()）只允许 ocelot / parrot（见 3.1 的修正说明）。
+- isBurningBlock（NodeEvaluator.java:99-105）：FIRE 标签（fire/soul_fire）、LAVA、MAGMA_BLOCK、
+  点燃的营火（CAMPFIRE/SOUL_CAMPFIRE 且 lit=true）、LAVA_CAULDRON。
+- entityTypeIsBlockDangerous（EntityType.java:1409-1416）：immuneTo 命中返回 false
+  （用 S-0 的 EntityType::isImmuneToBlock）；否则 !fireImmune && isBurningBlock 或
+  wither_rose / sweet_berry_bush / cactus / powder_snow。
+
+### 2.2 光照规则（子项 3）
+
+- isDarkEnoughToSpawn 逐行对照 Monster.java:86-99：
+  1. getBrightness(SKY,pos) > nextInt(32) -> 拒绝；
+  2. monsterSpawnBlockLightLimit < 15 且 getBrightness(BLOCK,pos) > limit -> 拒绝；
+  3. brightness = isThundering() ? getMaxLocalRawBrightness(pos, 10) : getMaxLocalRawBrightness(pos)，
+     与 monsterSpawnLightTest().sample(random) 比较。
+- 亮度读取：skyBrightness/blockBrightness 缺失光照数据时按 0 处理（原版未照明区块读到 0），
+  绝不合成另一层；maxLocalRawBrightness 复用 S-0 实现。
+- **天气**：26.1 天气系统（降雨/雷暴）尚未实现，World 新增 `thundering` 状态位（默认 false），
+  雷暴分支读取它。没有任何「假装天气在跑」的代码：谓词行为与状态位严格一致，
+  天气系统落地后只需驱动该状态位。
+- **Sea level**：World 新增 `seaLevel`（默认 63），对应 LevelReader.getSeaLevel()。
+  真实值来自 NoiseGeneratorSettings.seaLevel，TODO(S-3) 由 server_worlds 接线。
+- **沼泽史莱姆概率**：World 新增 `surfaceSlimeSpawnChance`（默认 0.5 = 满月），对应
+  EnvironmentAttributes.SURFACE_SLIME_SPAWN_CHANCE（26.1 由月相时间线调制为
+  MOON_BRIGHTNESS_PER_PHASE * 0.5，即 0.0..0.5）。TODO(S-5) 月相/时间线未实现。
+- checkMonsterSpawnRules / checkAnyLightMonsterSpawnRules / checkSurfaceMonstersSpawnRules
+  与 Monster.java:101-119 一一对应（含 PEACEFUL 与 isSpawner/ignoresLightRequirements 分支）。
+- canSeeSky = getBrightness(SKY,pos) >= 15；canSeeSkyFromBelowWater 按 LevelReader.java:90-107
+  逐格向下扫描（光衰减 > 0 且非液体则失败）。
+
+### 2.3 结构运行期查询与 mobsAt（子项 4~6）
+
+- **ChunkStructureData 提升为公共类型**（worldgen/structure.hpp）：
+  原先匿名在 src/worldgen/noise_chunk_generator.cpp 的 `struct ChunkStructureData { starts; references; }`
+  现在是 worldgen::ChunkStructureData；BaseChunk::structureStartsRaw() 的 opaque 缓存不变，
+  Proto -> World 晋升仍是一次 cloneChunkStructureDataRaw 深拷贝，没有第二份几何、没有镜像表。
+  新增写入入口 chunkStructureData / findChunkStructureData / setStructureStart /
+  addStructureReference（对应 ChunkAccess.getStartForStructure / setStartForStructure /
+  addReferenceForStructure），供结构生成与测试夹具共用。
+- **structureAt / structureWithPieceAt**（mobs_at.cpp）对应 StructureManager.getStructureAt /
+  getStructureWithPieceAt：以 pos 所在区块的 references 为入口，在被引用区块的 starts 里匹配
+  并集包围盒（StructureStart::calculateBoundingBox，含 terrainAdjustment 的 +12 inflate）
+  或任一 piece 包围盒。返回 StructureStart 副本（区块可能随后卸载，裸指针不安全）。
+- **structureSpawnOverrideAt** 对应 ChunkGenerator.getMobsAt 的结构部分：按 references 的
+  结构 ID（std::map 有序，保证确定性）查 StructureSpawnSettings::overrideFor(category)，
+  再按 override->boundingBox（piece / full）匹配。nullptr == 无覆盖 == 回退群系。
+- **isInNetherFortressBounds** 对应 NaturalSpawner.java:337-345：MONSTER + 脚下方块为
+  minecraft:nether_bricks + structureAt(pos, "minecraft:fortress") 有效。
+- **fortressEnemies()** 是 NetherFortressStructure.FORTRESS_ENEMIES 的硬编码表
+  （blaze 2..3 w10 / zombified_piglin 4..4 w5 / wither_skeleton 5..5 w8 / skeleton 5..5 w2 /
+  magma_cube 4..4 w3）。
+- **mobsAt** 三级顺序与 NaturalSpawner.mobsAt 完全一致：要塞特判 -> 结构覆盖 -> 群系表。
+  biome 参数为空时用 World::getBiome(pos)（3D 抖动，S-0 已接）。返回 WeightedSpawnList；
+  空表表示禁刷（ancient_city / trial_chambers 的显式空覆盖），回退已在函数内部完成。
+  群系不在注册表中时返回空表（原版会 fail-fast 崩溃；这里取保守的禁刷结果，绝不伪造表）。
+- **WeightedSpawnList** 对应 WeightedList：totalWeight = 所有条目权重之和；totalWeight == 0
+  即 isEmpty（即使 entries 非空），getRandom 返回 nullopt（绝不除以 0）；否则
+  selection = random.nextInt(totalWeight) 后按权重累减定位。contains 按 26.1 SpawnerData
+  record 的 type/minCount/maxCount 三字段比较。
+- **MISC -> PIG**：26.1 MobSpawnSettings.SpawnerData 构造器会把 MISC 类别实体替换成 PIG。
+  该替换在 noise_router.cpp 的 parseMobSpawnerData 中完成（解析期，与 Java 构造器时机一致），
+  S-0 文档里的 TODO 已关闭。
+
+### 2.4 SpawnPlacements 注册表（子项 7）
+
+- 55 条注册项与 S-1 的 supportedMobTypeIds() 一一对应（测试用双向集合断言 + 条目数断言）。
+- 逐品种谓词全部真实移植，没有任何 placeholder 条目；未注册类型按原版返回
+  NO_RESTRICTIONS / MOTION_BLOCKING_NO_LEAVES / 规则 true。
+- 谓词清单（源码对照对象）：
+  - Animal / MushroomCow / Armadillo / Camel / Frog / Goat / Wolf / Rabbit / Fox / Parrot /
+    PolarBear / Turtle：脚下方块标签 + rawBrightness > 8（MushroomCow 用 mooshrooms_spawnable_on）；
+    Turtle 额外要求 y < seaLevel + 4 且脚下 sand；PolarBear 在
+    polar_bears_spawn_on_alternate_blocks 群系改用 alternate 标签。
+  - WaterAnimal / AgeableWaterCreature（cod/salmon/pufferfish/dolphin/squid）：seaLevel-13..seaLevel
+    + 脚下水 + 上方 water 方块；Nautilus 用 seaLevel-25..seaLevel-5。
+  - Axolotl（axolotls_spawnable_on）、GlowSquid（y <= seaLevel-33 + rawBrightness 0 + 水）、
+    Guardian（1/20 或看不到天空 + 非和平 + 水）、Drowned（水 + 怪物光照 + 15/40 概率分支）。
+  - Bat（WORLD_SURFACE 以下 + 1/2 + nextInt(4) 光照 + bats_spawnable_on + Mob 基线）。
+  - Slime（非和平；沼泽 50<y<70 的 surfaceSlimeSpawnChance 与 nextInt(8) 光照；史莱姆区块 y<40）。
+  - Ghast（1/20）、MagmaCube（仅非和平）、Strider（岩浆面上方为空气）、
+    Piglin/Hoglin/ZombifiedPiglin（禁下界疣块，后两者含非和平）。
+  - Monster 系列：zombie/skeleton/spider/creeper/enderman/witch/wither_skeleton/zombie_villager/
+    zombie_horse/bogged；blaze/zoglin 类走 checkAnyLight；husk/parched 走 checkSurfaceMonsters；
+    pillager 走 PatrollingMonster（方块光 > 8 拒绝）；stray 走「粉雪柱之上可露天」。
+  - Ocelot（nextInt(3) != 0）与 Parrot 的 heightmap 是 MOTION_BLOCKING，其余 NO_LEAVES。
+- spawnClusterSize 对应 Mob.getMaxSpawnClusterSize：默认 4；Ghast/Pillager/HappyGhast = 1、
+  马/驴/羊驼 = 6、鱼/狼 = 8（P-06 用它断言 Ghast 簇上限 1）。
+- 调用边界：Mob::checkSpawnRules 仍是 S-1 的「恒 true」默认；S-2 的谓词通过
+  SpawnPlacements::checkSpawnRules 调用，S-4 应在创建 Mob 前用它判定（与 NaturalSpawner
+  调用顺序一致），不要塞进 Mob 虚函数以免同一判定跑两遍。
+
+### 2.5 测试（子项 8）
+
+文件：tests/mob_spawning_placement_tests.cpp（CTest 目标 mob_spawning_placement，参数
+assets/worldgen26_1）。夹具全部是内存微型世界 + 可控持久化光照（LightMap 按 Anvil 半字节格式
+写入 PersistedChunkLight，经 World::setChunkPersistedLight 生效），不伪造合成亮度。
+断言与 docs/spawn/mob_spawning_testing_plan.md 2.3 节逐条对应，另外每条用例都同时包含正例与反例。
+
+## 3. 与测试规划的差异（以源码为准的修正）
+
+1. **树叶不是「一律拒绝」**。测试规划 P-01 写「树叶拒绝」，但 26.1 的 Blocks.leavesProperties
+   与 CHERRY_LEAVES / PALE_OAK_LEAVES 的显式覆盖都是 Blocks::ocelotOrParrot：
+   即**全部树叶**只允许 ocelot / parrot，其它生物拒绝。本实现按源码登记全部树叶，
+   P-02 用 fox/ocelot 的免疫与危险判定交叉验证。
+2. **FIREFLY_BUSH 没有显式 isValidSpawn 覆盖**。它在 26.1 靠 noCollision 让默认规则
+   （isFaceSturdy(UP)）返回 false；本实现不额外特判，行为等价（isValidSpawn 返回 false）。
+3. **雷暴分支**：26.1 的 isThundering 来自天气系统，本仓库尚未实现。World 新增可显式设置的
+   thundering 状态位（默认 false），谓词直接读取它；P-03 用「开启后大样本必有一次通过」断言分支
+   真实存在，没有把雷暴写成恒 true/false 的两套代码。
+4. **沼泽史莱姆概率**：26.1 走 EnvironmentAttributes.SURFACE_SLIME_SPAWN_CHANCE（月相时间线，
+   0.0..0.5）。本仓库没有环境属性/时间线，World 保存可配置的 surfaceSlimeSpawnChance
+   （默认 0.5 = 满月）；P-05 分别验证 1.0 恒过、0.0 恒拒、y=50/70 边界，没有硬编码常量。
+5. **Ghast 簇上限**：Mob.getMaxSpawnClusterSize 在 S-1 是统一 4；S-2 新增 spawnClusterSize
+   映射 26.1 的覆写值（Ghast/Pillager = 1、马 6、鱼/狼 8），P-06 硬断言 1。
+6. **要塞数据包表与 FORTRESS_ENEMIES 权重恰好一致**：26.1 fortress spawn_overrides 的
+   5 条条目与 FORTRESS_ENEMIES 的 min/max/weight 完全相同，因此「要塞特判是否生效」不能靠
+   表内容区分。P-07 用「两段 piece 的并集包围盒」构造只命中 full 包围盒、不命中任何 piece 的坐标：
+   有下界砖时返回 FORTRESS_ENEMIES（含 blaze），无下界砖时回退 nether_wastes（含 ghast、无 blaze），
+   从而真正区分两条路径。
+7. **海平面与世界边界**：seaLevel 与默认世界边界（±29999984）由 World 状态提供；
+   自定义世界边界与 dimension_type JSON 仍未建模（见 4）。
+8. 测试规划把 P-01~P-07 归入 mob_spawning 目标；本实现按任务要求拆成独立目标
+   mob_spawning_placement，便于单点定位。mob_spawning（S-1 的 E-01..E-05）保持不变。
+
+## 4. 明确没做的部分（含影响与 TODO 位置）
+
+1. **天气系统**（降雨/雷暴强度、skyDarken 随时间推进）：World::thundering 只能由调用方设置。
+   影响：雷暴刷怪分支默认走 false；P-03 只能验证状态位接通。位置：include/redstone/engine.hpp
+   的 thundering 注释与 src/worldgen/spawn_placement.cpp 的 isDarkEnoughToSpawn。
+2. **月相/时间线**（Timelines.MOON 调制 SURFACE_SLIME_SPAWN_CHANCE）：World 只保存当前概率。
+   影响：沼泽地表史莱姆的「按月相变化」不会自动发生。位置：engine.hpp 的
+   surfaceSlimeSpawnChance 注释。
+3. **NoiseGeneratorSettings.seaLevel -> World::seaLevel 的接线**：TODO(S-3)，
+   默认 63 只对内置主世界维度成立（下界/末地的 sea level 语义需随维度设置）。
+   位置：engine.hpp 的 seaLevel 注释。
+4. **dimension_type JSON 解析**（monster_spawn_light_level / monster_spawn_block_light_limit）：
+   仍是 S-0 的缺口，自定义维度必须显式构造 MonsterSettings。
+5. **自定义世界边界**：isWithinWorldBorder 使用内置默认边界常量，World 没有 border 状态。
+   影响：数据包/命令设置的世界边界不会生效。位置：spawn_placement.cpp 的 isWithinWorldBorder。
+6. **结构管理器未建模的部分**：
+   - startsForStructure 只按「本区块 references 指向的区块」查找，没有实现
+     fillStartsForStructure 的 SectionPos 变体与 structureCheck 的磁盘校验；
+   - 未实现 StructureCheck / ChunkStatus.STRUCTURE_STARTS 的按需生成（结构缺失时直接按
+     「无结构」处理，不会现生成结构再判定）；
+   - hasAnyStructureAt / checkStructurePresence 等其它 StructureManager 接口未移植。
+   影响：S-4 只能看到已经生成并保存下来的结构；S-3 必须在结构生成之后调用 mobsAt。
+7. **PotentialCalculator / LocalMobCapCalculator / SpawnState**：属于 S-4，未在本阶段实现；
+   mobsAt 只负责返回权重表。
+8. **Mob.checkSpawnRules 虚函数未与 SpawnPlacements 合并**：S-1 的默认 true 保持不变，
+   由 S-4 在创建 Mob 之前调用 SpawnPlacements（与 NaturalSpawner 一致）。
+   影响：直接 createMob 然后调用 checkSpawnRules 不会应用逐品种谓词。
+9. **生物群系标签的 registries 为空分支**：SpawnRule 的 registries 参数可为 nullptr
+   （例如只拿到 World 的调用点）；此时 Slime 的沼泽分支、PolarBear 的 alternate 分支、
+   TropicalFish 的任意高度分支按「不属于该标签」处理，各分支处已注明。S-4 必须传入
+   WorldgenRegistries 才能得到完整语义。
+10. **未做真实 26.1 服务端差分**：S-2 的所有结论都是「源码对照 + C++ 回归」，不是原版等价证明；
+    没有跑官方服务端对比刷怪结果。
+
+## 5. 留给 S-3 / S-4 的接口
+
+- **S-3（区块生成期 SPAWN）**：
+  - SpawnPlacements::instance().placementType(type) / heightmapType(type)（
+    getTopNonCollidingPos 需要 heightmap 类型）；
+  - adjustSpawnPosition(world, pos, type)；
+  - isSpawnPositionOk(world, pos, type)、spawnCheckSpawnRules(type, world, registries,
+    EntitySpawnReason::ChunkGeneration, pos, random)；
+  - spawnHeightmapType(type)；
+  - isSlimeChunk(worldSeed, chunkX, chunkZ)；
+  - World::height(HeightmapType, x, z)（对应 getHeight）、World::seaLevel；
+  - worldgen::chunkStructureData(chunk) / setStructureStart / addStructureReference（结构生成写入）。
+- **S-4（运行期 NaturalSpawner）**：
+  - mobsAt(world, registries, category, pos, biome)、WeightedSpawnList::getRandom；
+  - structureAt / structureWithPieceAt / isInNetherFortressBounds / fortressEnemies；
+  - isDarkEnoughToSpawn、checkMonsterSpawnRules 等谓词（SpawnState 的额外测试之外还可用）；
+  - spawnClusterSize(type)（单点位簇上限）、SpawnPlacements::checkSpawnRules、
+    isSpawnPositionOk；
+  - World::thundering / seaLevel / surfaceSlimeSpawnChance / skyDarken；
+  - 结构查询只读已生成区块：S-4 应在 EntityTicking 区块上调用，且不要缓存 StructureStart 指针。
+- **S-5（未来）**：谓词表已经 100% 覆盖 55 种白名单，没有 placeholder 需要补齐；
+  仍需补的是天气/月相/世界边界/结构按需生成这些「上游状态系统」。
+
+## 6. 验证
+
+```bash
+cmake --build build -j8                                   # Release，零新增警告
+./build/mob_spawning_placement_tests assets/worldgen26_1  # P-01..P-07，< 0.3 s
+cd build && ctest --output-on-failure                     # 67/67 通过（约 40 s）
+```
+
+结果：mob_spawning_placement 已加入 CMakeLists.txt 的测试名列表并注入 assets/worldgen26_1；
+测试总数由 66 增至 67。本阶段没有改 PLAN.md 与 task/TASKS.md。

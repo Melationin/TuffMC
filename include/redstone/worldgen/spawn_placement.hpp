@@ -1,0 +1,198 @@
+#pragma once
+// 26.1 生物生成位置判定层（S-2）。逐条对照的 Java 源码：
+//   * world/entity/SpawnPlacementType.java / SpawnPlacementTypes.java
+//   * world/level/NaturalSpawner.java:360-367（isValidEmptySpawnBlock）
+//   * world/level/block/state/BlockBehaviour.java:550-551, 959-960（isValidSpawn 默认规则）
+//   * world/level/block/Blocks.java 的逐方块 isValidSpawn 覆盖
+//   * world/entity/EntityType.java:1409-1416（isBlockDangerous）
+//   * world/level/pathfinder/NodeEvaluator.java:99-105（isBurningBlock）
+//   * world/entity/monster/*.java 与 world/entity/animal/*.java 的静态 spawn 谓词
+//
+// 本层只做判定，不生成实体、不改动任何方块/流体/光照/红石状态：
+// 碰撞、方块标签、流体、光照与红石查询全部经既有 World / BlockState API 完成。
+// 未移植的逐品种谓词显式登记为保守基线并带 placeholder 标记（见实现文件与文档），
+// 绝不静默返回 true。
+
+#include "redstone/block.hpp"
+#include "redstone/engine_types.hpp"
+#include "redstone/fluid.hpp"
+#include "redstone/heightmap.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+namespace redstone {
+
+class Random;
+class World;
+
+namespace worldgen {
+class WorldgenRegistries;
+} // namespace worldgen
+
+// 对应 26.1 EntitySpawnReason（定义在 entity/mob.hpp）。此处前置声明，
+// 让判定层不必反向包含实体层头文件；底层类型必须与 mob.hpp 一致。
+enum class EntitySpawnReason : std::uint8_t;
+
+// 对应 26.1 SpawnPlacementType：四种位置约束（SpawnPlacementTypes.NO_RESTRICTIONS /
+// IN_WATER / IN_LAVA / ON_GROUND）。
+enum class SpawnPlacementType : std::uint8_t {
+  NoRestrictions = 0,
+  InWater = 1,
+  InLava = 2,
+  OnGround = 3,
+};
+
+std::string_view spawnPlacementTypeName(SpawnPlacementType type) noexcept;
+std::optional<SpawnPlacementType>
+spawnPlacementTypeFromName(std::string_view name) noexcept;
+
+// 对应 WorldBorder.isWithinBounds(BlockPos)：内置默认世界边界（中心 0，尺寸 59999968），
+// 即 x/z 都落在 [-29999984, 29999984) 内。自定义世界边界尚未建模（World 没有 border 状态）。
+bool isWithinWorldBorder(Pos pos) noexcept;
+
+// 对应 Level.getFluidState(pos)：在既有 fluidStateOf 之上补 26.1 SimpleWaterloggedBlock 分支
+// （含水宿主方块返回水源状态）。既有 fluidStateOf 的含水分支仍是 TODO(F-5)，本函数不修改它，
+// 避免影响流体计划刻语义。
+FluidState spawnFluidStateAt(World &world, Pos pos);
+
+// 对应 BlockAndLightGetter.canSeeSky / LevelReader.canSeeSkyFromBelowWater。
+bool canSeeSky(World &world, Pos pos);
+bool canSeeSkyFromBelowWater(World &world, Pos pos);
+
+// 对应 Level.getBrightness(LightLayer, pos)。没有光照数据（区块未照明）时原版读到 0，
+// 这里显式按 0 处理，不用合成值冒充。
+int skyLightAt(World &world, Pos pos);
+int blockLightAt(World &world, Pos pos);
+
+// 对应 BlockStateBase.isCollisionShapeFullBlock(level, pos)（MOVING_PISTON 走动态形状）。
+bool isCollisionShapeFullBlock(World &world, Pos pos, const BlockState &state);
+
+// 对应 BlockStateBase.isValidSpawn(level, pos, type)（BlockBehaviour.java:550-551）：
+// 默认 isFaceSturdy(UP) && lightEmission < 14，并按 Blocks.java 的逐方块覆盖修正。
+bool stateIsValidSpawn(const BlockState &state, World &world, Pos pos,
+                       const EntityType &type);
+
+// 对应 NodeEvaluator.isBurningBlock：FIRE 标签、LAVA、MAGMA_BLOCK、点燃的营火、LAVA_CAULDRON。
+bool isBurningBlock(const BlockState &state);
+
+// 对应 EntityType.isBlockDangerous：immuneTo 命中返回 false；否则非 fireImmune 且
+// isBurningBlock，或 wither_rose / sweet_berry_bush / cactus / powder_snow。
+bool entityTypeIsBlockDangerous(const EntityType &type, const BlockState &state);
+
+// 对应 NaturalSpawner.isValidEmptySpawnBlock。
+bool isValidEmptySpawnBlock(World &world, Pos pos, const BlockState &state,
+                            const FluidState &fluid, const EntityType &type);
+
+// 对应 SpawnPlacements.isSpawnPositionOk（按注册的 SpawnPlacementType 分派）。
+bool isSpawnPositionOk(World &world, Pos pos, const EntityType &type);
+
+// 对应 SpawnPlacementType.adjustSpawnPosition：仅 ON_GROUND 有实现（下方可寻路则下移一格）。
+Pos adjustSpawnPosition(World &world, Pos pos, const EntityType &type);
+
+// 对应 26.1 WorldgenRandom.seedSlimeChunk(chunkX, chunkZ, seed, 987234911L).nextInt(10) == 0：
+// 史莱姆区块判定（S-3 的区块生成期生成与 S-4 的运行期刷怪共用）。
+bool isSlimeChunk(std::int64_t worldSeed, int chunkX, int chunkZ);
+
+// ---- 26.1 光照规则（Monster.java:86-119）----
+
+// Monster.isDarkEnoughToSpawn：SKY > nextInt(32) 拒绝；BLOCK > limit 拒绝（limit < 15 时）；
+// 否则比较 maxLocalRawBrightness(pos[, 10]) <= monsterSpawnLightTest.sample(random)。
+// 雷暴分支读取 World::thundering（天气系统未实现时恒 false，见 engine.hpp 注释）。
+bool isDarkEnoughToSpawn(World &world, Pos pos, Random &random);
+
+// Monster.checkMobSpawnRules：非 SPAWNER 时必须脚下方块 isValidSpawn。
+bool checkMobSpawnRules(const EntityType &type, World &world,
+                        EntitySpawnReason reason, Pos pos);
+// Monster.checkMonsterSpawnRules / checkAnyLightMonsterSpawnRules /
+// checkSurfaceMonstersSpawnRules。
+bool checkMonsterSpawnRules(const EntityType &type, World &world,
+                            const worldgen::WorldgenRegistries *registries,
+                            EntitySpawnReason reason, Pos pos, Random &random);
+bool checkAnyLightMonsterSpawnRules(const EntityType &type, World &world,
+                                    const worldgen::WorldgenRegistries *registries,
+                                    EntitySpawnReason reason, Pos pos,
+                                    Random &random);
+bool checkSurfaceMonstersSpawnRules(const EntityType &type, World &world,
+                                    const worldgen::WorldgenRegistries *registries,
+                                    EntitySpawnReason reason, Pos pos,
+                                    Random &random);
+
+// 对应 Animal.checkAnimalSpawnRules：脚下方块在 animals_spawnable_on 标签、且
+// getRawBrightness(pos, 0) > 8（TRIAL_SPAWNER 忽略光照需求）。
+bool checkAnimalSpawnRules(const EntityType &type, World &world,
+                           const worldgen::WorldgenRegistries *registries,
+                           EntitySpawnReason reason, Pos pos, Random &random);
+
+// ---- SpawnPlacements 注册表（对应 Entity/SpawnPlacements.java 的 DATA_BY_TYPE）----
+
+// 逐品种谓词的统一签名：26.1 的 SpawnPredicate.test(EntityType, ServerLevelAccessor,
+// EntitySpawnReason, BlockPos, RandomSource)。
+// registries 只在需要生物群系标签的谓词里使用（Slime / PolarBear / TropicalFish）；
+// 为空表示调用方没有世界生成注册表，此时这些谓词只走不依赖标签的分支（各分支上方已注明）。
+using SpawnRule = bool (*)(const EntityType &type, World &world,
+                           const worldgen::WorldgenRegistries *registries,
+                           EntitySpawnReason reason, Pos pos, Random &random);
+
+struct SpawnPlacementEntry {
+  std::string_view typeId;
+  SpawnPlacementType placementType = SpawnPlacementType::OnGround;
+  // 默认 MOTION_BLOCKING_NO_LEAVES；Parrot / Ocelot 在 26.1 注册为 MOTION_BLOCKING。
+  HeightmapType heightmap = HeightmapType::MotionBlockingNoLeaves;
+  SpawnRule rule = nullptr;
+  // true = 26.1 的逐品种谓词尚未移植，登记的是保守基线 checkMobSpawnRules（脚下方块
+  // isValidSpawn），并在实现文件里带 TODO(S-5)。测试与文档据此逐条列出未移植项。
+  bool placeholder = false;
+};
+
+class SpawnPlacements {
+public:
+  static const SpawnPlacements &instance();
+
+  // 未注册类型按原版默认：NO_RESTRICTIONS / MOTION_BLOCKING_NO_LEAVES / 规则恒真。
+  const SpawnPlacementEntry *find(std::string_view typeId) const;
+  const SpawnPlacementEntry *find(const EntityType &type) const {
+    return find(type.name);
+  }
+  SpawnPlacementType placementType(const EntityType &type) const;
+  HeightmapType heightmapType(const EntityType &type) const;
+  // 原版方法名的等价别名（SpawnPlacements.getPlacementType / getHeightmapType）。
+  SpawnPlacementType getPlacementType(const EntityType &type) const {
+    return placementType(type);
+  }
+  HeightmapType getHeightmapType(const EntityType &type) const {
+    return heightmapType(type);
+  }
+  // 对应 SpawnPlacements.checkSpawnRules：未注册类型返回 true（原版 data == null 分支）。
+  bool checkSpawnRules(const EntityType &type, World &world,
+                       const worldgen::WorldgenRegistries *registries,
+                       EntitySpawnReason reason, Pos pos,
+                       Random &random) const;
+  // 便捷重载：使用 World::random（对应 NaturalSpawner 使用 level.random）。
+  bool checkSpawnRules(const EntityType &type, World &world,
+                       EntitySpawnReason reason, Pos pos) const;
+
+  const std::vector<SpawnPlacementEntry> &entries() const noexcept {
+    return entries_;
+  }
+
+private:
+  SpawnPlacements();
+  std::vector<SpawnPlacementEntry> entries_;
+};
+
+// 自由函数版本（避免调用点反复写 SpawnPlacements::instance()）。
+bool spawnCheckSpawnRules(const EntityType &type, World &world,
+                          const worldgen::WorldgenRegistries *registries,
+                          EntitySpawnReason reason, Pos pos, Random &random);
+
+// 对应 SpawnPlacements.getHeightmapType：未注册类型返回 MOTION_BLOCKING_NO_LEAVES。
+HeightmapType spawnHeightmapType(const EntityType &type);
+
+// 对应 Mob.getMaxSpawnClusterSize()：默认 4；26.1 的覆写值见实现
+// （Ghast / Pillager = 1、马/驴/羊驼 = 6、鱼/狼 = 8）。S-4 在单点位簇循环里使用它。
+int spawnClusterSize(const EntityType &type);
+
+} // namespace redstone

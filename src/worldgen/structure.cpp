@@ -1,6 +1,7 @@
 #include "redstone/worldgen/structure.hpp"
 
 #include "picojson.h"
+#include "redstone/chunk_section.hpp"
 #include "redstone/worldgen/biome_source.hpp"
 #include "redstone/worldgen/noise_router.hpp"
 
@@ -901,6 +902,49 @@ StructureSetDefinition parseStructureSetJson(const picojson::value &v,
                              "' in " + std::string(id));
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// 区块结构缓存（对应 26.1 ChunkAccess.structureStarts / structureReferences）
+//
+// 缓存本体仍由 BaseChunk::structureStartsRaw() 的 opaque 指针独占持有：ProtoChunk 晋升为
+// WorldChunk 时由 chunk_map.cpp / residency_persistence.cpp 调用 cloneChunkStructureDataRaw
+// 做一次深拷贝，因此这里既不复制几何，也不新增镜像表。
+// ---------------------------------------------------------------------------
+void deleteChunkStructureData(void *ptr) noexcept {
+  delete static_cast<ChunkStructureData *>(ptr);
+}
+
+ChunkStructureData &chunkStructureData(redstone::BaseChunk &chunk) {
+  if (void *cached = chunk.structureStartsRaw())
+    return *static_cast<ChunkStructureData *>(cached);
+  auto *data = new ChunkStructureData();
+  chunk.setStructureStartsRaw(
+      redstone::BaseChunk::OpaqueUniquePtr(data, &deleteChunkStructureData));
+  return *data;
+}
+
+const ChunkStructureData *
+findChunkStructureData(const redstone::BaseChunk &chunk) {
+  return static_cast<const ChunkStructureData *>(chunk.structureStartsRaw());
+}
+
+bool setStructureStart(redstone::BaseChunk &chunk, StructureStart start) {
+  if (!start.isValid())
+    return false;
+  const std::string id = start.structureId;
+  if (id.empty())
+    return false;
+  // 原版 setStartForStructure 以 Structure 对象为键；本实现以资源 ID 为键，两者一一对应。
+  chunkStructureData(chunk).starts[id] = std::move(start);
+  return true;
+}
+
+void addStructureReference(redstone::BaseChunk &chunk, std::string_view structureId,
+                           ChunkTicketPos source) {
+  auto &refs = chunkStructureData(chunk).references[std::string(structureId)];
+  if (std::find(refs.begin(), refs.end(), source) == refs.end())
+    refs.push_back(source);
 }
 
 } // namespace redstone::worldgen

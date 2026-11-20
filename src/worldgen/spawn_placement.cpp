@@ -1,0 +1,792 @@
+#include "redstone/worldgen/spawn_placement.hpp"
+
+#include "redstone/block_tags.hpp"
+#include "redstone/engine.hpp"
+#include "redstone/entity/mob.hpp"
+#include "redstone/redstone.hpp"
+#include "redstone/shapes.hpp"
+#include "redstone/worldgen/noise_router.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <string>
+
+namespace redstone {
+namespace {
+
+// 26.1 的方块标签查询：优先使用世界级（数据包可重载）快照，未命中时回退到编译期内置快照，
+// 与 Java 把 BlockTags 当作可被数据包替换的注册表标签一致。
+bool blockTagged(World &world, const BlockState &state, std::string_view tag) {
+  if (const auto custom = world.hasBlockTag(state, tag))
+    return *custom;
+  return blockHasTag(state, tag).value_or(false);
+}
+
+bool belowHasTag(World &world, Pos pos, std::string_view tag) {
+  return blockTagged(world, world.getBlock(Pos{pos.x, pos.y - 1, pos.z}), tag);
+}
+
+bool biomeHasTag(const worldgen::WorldgenRegistries *registries,
+                 std::string_view biome, std::string_view tag) {
+  return registries != nullptr && registries->biomeMatches(biome, tag);
+}
+
+bool isCopperGrate(const Block &block) {
+  return block.is(Blocks::COPPER_GRATE) || block.is(Blocks::EXPOSED_COPPER_GRATE) ||
+         block.is(Blocks::WEATHERED_COPPER_GRATE) ||
+         block.is(Blocks::OXIDIZED_COPPER_GRATE) ||
+         block.is(Blocks::WAXED_COPPER_GRATE) ||
+         block.is(Blocks::WAXED_EXPOSED_COPPER_GRATE) ||
+         block.is(Blocks::WAXED_WEATHERED_COPPER_GRATE) ||
+         block.is(Blocks::WAXED_OXIDIZED_COPPER_GRATE);
+}
+
+// Blocks.registerStainedGlass(...) 对全部 16 色统一设置 isValidSpawn(Blocks::never)。
+bool isStainedGlass(const Block &block) {
+  return block.is(Blocks::WHITE_STAINED_GLASS) ||
+         block.is(Blocks::ORANGE_STAINED_GLASS) ||
+         block.is(Blocks::MAGENTA_STAINED_GLASS) ||
+         block.is(Blocks::LIGHT_BLUE_STAINED_GLASS) ||
+         block.is(Blocks::YELLOW_STAINED_GLASS) ||
+         block.is(Blocks::LIME_STAINED_GLASS) ||
+         block.is(Blocks::PINK_STAINED_GLASS) ||
+         block.is(Blocks::GRAY_STAINED_GLASS) ||
+         block.is(Blocks::LIGHT_GRAY_STAINED_GLASS) ||
+         block.is(Blocks::CYAN_STAINED_GLASS) ||
+         block.is(Blocks::PURPLE_STAINED_GLASS) ||
+         block.is(Blocks::BLUE_STAINED_GLASS) ||
+         block.is(Blocks::BROWN_STAINED_GLASS) ||
+         block.is(Blocks::GREEN_STAINED_GLASS) ||
+         block.is(Blocks::RED_STAINED_GLASS) ||
+         block.is(Blocks::BLACK_STAINED_GLASS);
+}
+
+bool brightEnoughToSpawn(World &world, EntitySpawnReason reason, Pos pos) {
+  // Animal.isBrightEnoughToSpawn = getRawBrightness(pos, 0) > 8。
+  return entitySpawnReasonIgnoresLightRequirements(reason) ||
+         world.maxLocalRawBrightness(pos, 0) > 8;
+}
+
+bool isSpawnerReason(EntitySpawnReason reason) {
+  return entitySpawnReasonIsSpawner(reason);
+}
+
+// 26.1 BlockBehaviour.isSignalSource 的全部覆写方（grep 'boolean isSignalSource'）：
+// 压力板 / 按钮 / 阳光探测器 / 探测铁轨 / 二极管（中继器+比较器）/ 唱片机 / 讲台 / 拉杆 /
+// 避雷针 / 观察者 / PoweredBlock（红石块）/ 红石火把 / 红石线 / 幽匿感测体 / 标靶 /
+// 陷阱箱 / 绊线钩。既有 isRedstoneSignalSource 覆盖了其中 14 种，
+// 未收录 JUKEBOX / LIGHTNING_ROD / SCULK_SENSOR 三种；红石线在该函数里还受
+// wireShouldSignal 调试开关影响，而 26.1 的 RedStoneWireBlock.isSignalSource 恒为 true。
+// 刷怪判定必须与 Java 完全一致，因此这里补齐这三项与红石线的无条件分支。
+bool isSignalSourceForSpawning(const World &world, const BlockState &state) {
+  const Block &block = state.block();
+  if (block.is(Blocks::JUKEBOX) || block.is(Blocks::LIGHTNING_ROD) ||
+      block.is(Blocks::SCULK_SENSOR))
+    return true;
+  if (block.is(Blocks::REDSTONE_WIRE))
+    return true;
+  return isRedstoneSignalSource(world, state);
+}
+
+// ---- 26.1 逐品种谓词（SpawnPlacements.java 静态块的逐条移植）----
+
+bool ruleAnimal(const EntityType &, World &world,
+                const worldgen::WorldgenRegistries *, EntitySpawnReason reason,
+                Pos pos, Random &) {
+  return belowHasTag(world, pos, "minecraft:animals_spawnable_on") &&
+         brightEnoughToSpawn(world, reason, pos);
+}
+
+bool ruleMushroomCow(const EntityType &, World &world,
+                     const worldgen::WorldgenRegistries *,
+                     EntitySpawnReason reason, Pos pos, Random &) {
+  return belowHasTag(world, pos, "minecraft:mooshrooms_spawnable_on") &&
+         brightEnoughToSpawn(world, reason, pos);
+}
+
+// WaterAnimal.checkSurfaceWaterAnimalSpawnRules 与
+// AgeableWaterCreature.checkSurfaceAgeableWaterCreatureSpawnRules 在 26.1 完全一致。
+bool ruleSurfaceWaterAnimal(const EntityType &, World &world,
+                            const worldgen::WorldgenRegistries *,
+                            EntitySpawnReason, Pos pos, Random &) {
+  const int minSpawnLevel = world.seaLevel - 13;
+  const Pos above{pos.x, pos.y + 1, pos.z};
+  return pos.y >= minSpawnLevel && pos.y <= world.seaLevel &&
+         fluidHasTag(spawnFluidStateAt(world, Pos{pos.x, pos.y - 1, pos.z})
+                         .getType(),
+                     FluidTag::Water) &&
+         world.getBlock(above).is(Blocks::WATER);
+}
+
+bool ruleNautilus(const EntityType &, World &world,
+                  const worldgen::WorldgenRegistries *, EntitySpawnReason,
+                  Pos pos, Random &) {
+  const int minSpawnLevel = world.seaLevel - 25;
+  const Pos above{pos.x, pos.y + 1, pos.z};
+  return pos.y >= minSpawnLevel && pos.y <= world.seaLevel - 5 &&
+         fluidHasTag(spawnFluidStateAt(world, Pos{pos.x, pos.y - 1, pos.z})
+                         .getType(),
+                     FluidTag::Water) &&
+         world.getBlock(above).is(Blocks::WATER);
+}
+
+bool ruleAxolotl(const EntityType &, World &world,
+                 const worldgen::WorldgenRegistries *, EntitySpawnReason,
+                 Pos pos, Random &) {
+  return belowHasTag(world, pos, "minecraft:axolotls_spawnable_on");
+}
+
+bool ruleGlowSquid(const EntityType &, World &world,
+                   const worldgen::WorldgenRegistries *, EntitySpawnReason,
+                   Pos pos, Random &) {
+  return pos.y <= world.seaLevel - 33 &&
+         world.maxLocalRawBrightness(pos, 0) == 0 &&
+         world.getBlock(pos).is(Blocks::WATER);
+}
+
+bool ruleGuardian(const EntityType &, World &world,
+                  const worldgen::WorldgenRegistries *, EntitySpawnReason reason,
+                  Pos pos, Random &random) {
+  return (random.nextInt(20) == 0 || !canSeeSkyFromBelowWater(world, pos)) &&
+         world.difficulty != Difficulty::Peaceful &&
+         (isSpawnerReason(reason) ||
+          fluidHasTag(spawnFluidStateAt(world, pos).getType(), FluidTag::Water)) &&
+         fluidHasTag(spawnFluidStateAt(world, Pos{pos.x, pos.y - 1, pos.z})
+                         .getType(),
+                     FluidTag::Water);
+}
+
+bool ruleDrowned(const EntityType &, World &world,
+                 const worldgen::WorldgenRegistries *registries,
+                 EntitySpawnReason reason, Pos pos, Random &random) {
+  const bool waterBelow =
+      fluidHasTag(spawnFluidStateAt(world, Pos{pos.x, pos.y - 1, pos.z})
+                      .getType(),
+                  FluidTag::Water);
+  if (!waterBelow && !isSpawnerReason(reason))
+    return false;
+  const bool canMonsterSpawn =
+      world.difficulty != Difficulty::Peaceful &&
+      (entitySpawnReasonIgnoresLightRequirements(reason) ||
+       isDarkEnoughToSpawn(world, pos, random)) &&
+      (isSpawnerReason(reason) ||
+       fluidHasTag(spawnFluidStateAt(world, pos).getType(), FluidTag::Water));
+  if (!canMonsterSpawn ||
+      (!isSpawnerReason(reason) && reason != EntitySpawnReason::Reinforcement)) {
+    // registries 为空时无法判断 MORE_FREQUENT_DROWNED_SPAWNS，按「不属于该标签」处理，
+    // 走原版的下界深水分支。
+    if (registries != nullptr &&
+        biomeHasTag(registries, world.getBiome(pos),
+                    "#minecraft:more_frequent_drowned_spawns"))
+      return random.nextInt(15) == 0 && canMonsterSpawn;
+    return random.nextInt(40) == 0 && pos.y < world.seaLevel - 5 &&
+           canMonsterSpawn;
+  }
+  return true;
+}
+
+bool ruleBat(const EntityType &type, World &world,
+             const worldgen::WorldgenRegistries *, EntitySpawnReason reason,
+             Pos pos, Random &random) {
+  if (pos.y >= world.height(HeightmapType::WorldSurface, pos.x, pos.z))
+    return false;
+  // 26.1 是 random.nextBoolean()；本仓库的 Random 没有独立 nextBoolean，
+  // 这里用等价的均匀 1 位抽样（不锁定随机序列，见 docs/entities.md）。
+  if (random.nextInt(2) != 0)
+    return false;
+  if (world.maxLocalRawBrightness(pos) > random.nextInt(4))
+    return false;
+  if (!belowHasTag(world, pos, "minecraft:bats_spawnable_on"))
+    return false;
+  return checkMobSpawnRules(type, world, reason, pos);
+}
+
+bool ruleSlime(const EntityType &type, World &world,
+               const worldgen::WorldgenRegistries *registries,
+               EntitySpawnReason reason, Pos pos, Random &random) {
+  if (world.difficulty == Difficulty::Peaceful)
+    return false;
+  if (isSpawnerReason(reason))
+    return checkMobSpawnRules(type, world, reason, pos);
+  // Slime.checkSlimeSpawnRules：沼泽/红树林沼泽 50 < y < 70 的月相概率分支。
+  // surfaceSlimeSpawnChance 对应 EnvironmentAttributes.SURFACE_SLIME_SPAWN_CHANCE
+  // （26.1 由月相时间线调制为 0.0..0.5，TODO(S-5) 见 engine.hpp）。
+  if (registries != nullptr &&
+      biomeHasTag(registries, world.getBiome(pos),
+                  "#minecraft:allows_surface_slime_spawns") &&
+      pos.y > 50 && pos.y < 70) {
+    if (random.nextFloat() < world.surfaceSlimeSpawnChance &&
+        world.maxLocalRawBrightness(pos) <= random.nextInt(8))
+      return checkMobSpawnRules(type, world, reason, pos);
+  }
+  // 26.1 的 WorldGenLevel 分支：ServerLevel 实现 WorldGenLevel，运行期同样生效。
+  const bool slimeChunk = isSlimeChunk(static_cast<std::int64_t>(world.seed),
+                                       pos.x >> 4, pos.z >> 4);
+  if (random.nextInt(10) == 0 && slimeChunk && pos.y < 40)
+    return checkMobSpawnRules(type, world, reason, pos);
+  return false;
+}
+
+bool ruleGhast(const EntityType &type, World &world,
+               const worldgen::WorldgenRegistries *, EntitySpawnReason reason,
+               Pos pos, Random &random) {
+  return world.difficulty != Difficulty::Peaceful &&
+         random.nextInt(20) == 0 &&
+         checkMobSpawnRules(type, world, reason, pos);
+}
+
+bool ruleMagmaCube(const EntityType &, World &world,
+                   const worldgen::WorldgenRegistries *, EntitySpawnReason,
+                   Pos, Random &) {
+  return world.difficulty != Difficulty::Peaceful;
+}
+
+bool ruleStrider(const EntityType &, World &world,
+                 const worldgen::WorldgenRegistries *, EntitySpawnReason, Pos pos,
+                 Random &) {
+  Pos checkPos = pos;
+  do {
+    checkPos.y += 1;
+  } while (fluidHasTag(spawnFluidStateAt(world, checkPos).getType(),
+                       FluidTag::Lava));
+  return world.getBlock(checkPos).isAir();
+}
+
+bool ruleZombifiedPiglin(const EntityType &, World &world,
+                         const worldgen::WorldgenRegistries *,
+                         EntitySpawnReason, Pos pos, Random &) {
+  return world.difficulty != Difficulty::Peaceful &&
+         !world.getBlock(Pos{pos.x, pos.y - 1, pos.z})
+              .is(Blocks::NETHER_WART_BLOCK);
+}
+
+bool rulePiglin(const EntityType &, World &world,
+                const worldgen::WorldgenRegistries *, EntitySpawnReason, Pos pos,
+                Random &) {
+  return !world.getBlock(Pos{pos.x, pos.y - 1, pos.z})
+              .is(Blocks::NETHER_WART_BLOCK);
+}
+
+bool ruleOcelot(const EntityType &, World &, const worldgen::WorldgenRegistries *,
+                EntitySpawnReason, Pos, Random &random) {
+  return random.nextInt(3) != 0;
+}
+
+bool rulePolarBear(const EntityType &type, World &world,
+                   const worldgen::WorldgenRegistries *registries,
+                   EntitySpawnReason reason, Pos pos, Random &random) {
+  if (registries != nullptr &&
+      biomeHasTag(registries, world.getBiome(pos),
+                  "#minecraft:polar_bears_spawn_on_alternate_blocks"))
+    return brightEnoughToSpawn(world, reason, pos) &&
+           belowHasTag(world, pos,
+                       "minecraft:polar_bears_spawnable_on_alternate");
+  return ruleAnimal(type, world, registries, reason, pos, random);
+}
+
+bool ruleTurtle(const EntityType &, World &world,
+                const worldgen::WorldgenRegistries *, EntitySpawnReason reason,
+                Pos pos, Random &) {
+  return pos.y < world.seaLevel + 4 &&
+         belowHasTag(world, pos, "minecraft:sand") &&
+         brightEnoughToSpawn(world, reason, pos);
+}
+
+bool ruleTropicalFish(const EntityType &type, World &world,
+                      const worldgen::WorldgenRegistries *registries,
+                      EntitySpawnReason reason, Pos pos, Random &random) {
+  if (!fluidHasTag(spawnFluidStateAt(world, Pos{pos.x, pos.y - 1, pos.z})
+                       .getType(),
+                   FluidTag::Water) ||
+      !world.getBlock(Pos{pos.x, pos.y + 1, pos.z}).is(Blocks::WATER))
+    return false;
+  return (registries != nullptr &&
+          biomeHasTag(registries, world.getBiome(pos),
+                      "#minecraft:allows_tropical_fish_spawns_at_any_height")) ||
+         ruleSurfaceWaterAnimal(type, world, registries, reason, pos, random);
+}
+
+// 注：SKELETON_HORSE 不在 S-1 的 55 种白名单内，故不登记（谓词表与白名单严格一致）。
+
+bool ruleStray(const EntityType &type, World &world,
+               const worldgen::WorldgenRegistries *registries,
+               EntitySpawnReason reason, Pos pos, Random &random) {
+  Pos checkSkyPos = pos;
+  do {
+    checkSkyPos.y += 1;
+  } while (world.getBlock(checkSkyPos).is(Blocks::POWDER_SNOW));
+  return checkMonsterSpawnRules(type, world, registries, reason, pos, random) &&
+         (isSpawnerReason(reason) ||
+          canSeeSky(world, Pos{checkSkyPos.x, checkSkyPos.y - 1, checkSkyPos.z}));
+}
+
+bool rulePatrollingMonster(const EntityType &type, World &world,
+                           const worldgen::WorldgenRegistries *registries,
+                           EntitySpawnReason reason, Pos pos, Random &random) {
+  return blockLightAt(world, pos) > 8
+             ? false
+             : checkAnyLightMonsterSpawnRules(type, world, registries, reason,
+                                              pos, random);
+}
+
+} // namespace
+
+std::string_view spawnPlacementTypeName(SpawnPlacementType type) noexcept {
+  switch (type) {
+  case SpawnPlacementType::NoRestrictions:
+    return "no_restrictions";
+  case SpawnPlacementType::InWater:
+    return "in_water";
+  case SpawnPlacementType::InLava:
+    return "in_lava";
+  case SpawnPlacementType::OnGround:
+    return "on_ground";
+  }
+  return "on_ground";
+}
+
+std::optional<SpawnPlacementType>
+spawnPlacementTypeFromName(std::string_view name) noexcept {
+  if (name == "no_restrictions")
+    return SpawnPlacementType::NoRestrictions;
+  if (name == "in_water")
+    return SpawnPlacementType::InWater;
+  if (name == "in_lava")
+    return SpawnPlacementType::InLava;
+  if (name == "on_ground")
+    return SpawnPlacementType::OnGround;
+  return std::nullopt;
+}
+
+bool isWithinWorldBorder(Pos pos) noexcept {
+  // 26.1 WorldBorder 默认中心 (0,0)、尺寸 59999968 -> min = -29999984，max = +29999984，
+  // isWithinBounds 使用左闭右开区间。
+  constexpr int kHalf = 29999984;
+  return pos.x >= -kHalf && pos.x < kHalf && pos.z >= -kHalf && pos.z < kHalf;
+}
+
+FluidState spawnFluidStateAt(World &world, Pos pos) {
+  const BlockState state = world.getBlock(pos);
+  if (state.isAir())
+    return FluidState{};
+  // SimpleWaterloggedBlock.getFluidState：waterlogged=true 时返回水源流体。
+  if (waterloggedOf(state))
+    return FluidState(Fluids::water(), 8, false);
+  return fluidStateOf(state);
+}
+
+bool canSeeSky(World &world, Pos pos) {
+  // BlockAndLightGetter.canSeeSky = getBrightness(LightLayer.SKY, pos) >= 15。
+  return skyLightAt(world, pos) >= 15;
+}
+
+bool canSeeSkyFromBelowWater(World &world, Pos pos) {
+  if (pos.y >= world.seaLevel)
+    return canSeeSky(world, pos);
+  const Pos scanPoint{pos.x, world.seaLevel, pos.z};
+  if (!canSeeSky(world, scanPoint))
+    return false;
+  for (Pos p{scanPoint.x, scanPoint.y - 1, scanPoint.z}; p.y > pos.y; p.y -= 1) {
+    const BlockState state = world.getBlock(p);
+    if (lightPropertiesOf(state).dampening > 0 && !state.block().isLiquid())
+      return false;
+  }
+  return true;
+}
+
+int skyLightAt(World &world, Pos pos) {
+  return world.skyBrightness(pos).value_or(0);
+}
+
+int blockLightAt(World &world, Pos pos) {
+  return world.blockBrightness(pos).value_or(0);
+}
+
+bool isCollisionShapeFullBlock(World &world, Pos pos, const BlockState &state) {
+  if (state.is(Blocks::MOVING_PISTON)) {
+    // 移动活塞的碰撞形状是位置敏感的（读取 PistonMovingBlockEntity 的推进进度）。
+    const VoxelShape shape = collisionShape(world, pos, state);
+    return shape.size() == 1 && shape.front().x0 <= 0.0 &&
+           shape.front().y0 <= 0.0 && shape.front().z0 <= 0.0 &&
+           shape.front().x1 >= 16.0 && shape.front().y1 >= 16.0 &&
+           shape.front().z1 >= 16.0;
+  }
+  return stateCollisionKindId(state.id()) == BlockCollisionKind::FullCube;
+}
+
+bool stateIsValidSpawn(const BlockState &state, World &world, Pos pos,
+                       const EntityType &type) {
+  const Block &block = state.block();
+  // Blocks.never（逐一对照 26.1 Blocks.java 的 .isValidSpawn(Blocks::never)）：
+  // BEDROCK / GLASS / MOVING_PISTON / BARRIER / CHORUS_FLOWER / SCAFFOLDING /
+  // TINTED_GLASS / 全部 16 色染色玻璃 / 全部 8 种铜格栅 / 全部 21 种活板门
+  // （含 IRON_TRAPDOOR 与 8 种铜活板门）。
+  // 注：FIREFLY_BUSH 在 26.1 没有显式覆盖，它靠 noCollision 让默认规则返回 false
+  // （这里同样走默认分支，不额外特判）。
+  if (block.is(Blocks::BEDROCK) || block.is(Blocks::GLASS) ||
+      block.is(Blocks::MOVING_PISTON) || block.is(Blocks::BARRIER) ||
+      block.is(Blocks::CHORUS_FLOWER) || block.is(Blocks::SCAFFOLDING) ||
+      block.is(Blocks::TINTED_GLASS) || isCopperGrate(block) ||
+      isStainedGlass(block) || block.isTrapdoor())
+    return false;
+  // Blocks.always：SOUL_SAND / CARVED_PUMPKIN / JACK_O_LANTERN / REDSTONE_LAMP / MUD。
+  if (block.is(Blocks::SOUL_SAND) || block.is(Blocks::CARVED_PUMPKIN) ||
+      block.is(Blocks::JACK_O_LANTERN) || block.is(Blocks::REDSTONE_LAMP) ||
+      block.is(Blocks::MUD))
+    return true;
+  // ICE / FROSTED_ICE：只允许 polar_bear。
+  if (block.is(Blocks::ICE) || block.is(Blocks::FROSTED_ICE))
+    return type.name == "minecraft:polar_bear";
+  // MAGMA_BLOCK：只允许 fireImmune。
+  if (block.is(Blocks::MAGMA_BLOCK))
+    return type.fireImmune;
+  // Blocks.leavesProperties 与 CHERRY_LEAVES / PALE_OAK_LEAVES 的显式覆盖都是
+  // ocelotOrParrot：因此 26.1 中「全部树叶」都只允许豹猫与鹦鹉，不是「一律拒绝」。
+  if (block.isLeaves())
+    return type.name == "minecraft:ocelot" || type.name == "minecraft:parrot";
+  // 默认规则（BlockBehaviour.java:959-960）。
+  if (!faceSturdy(world, pos, state, Direction::Up))
+    return false;
+  return lightPropertiesOf(state).emission < 14;
+}
+
+bool isBurningBlock(const BlockState &state) {
+  // NodeEvaluator.isBurningBlock：BlockTags.FIRE || LAVA || MAGMA_BLOCK ||
+  // CampfireBlock.isLitCampfire || LAVA_CAULDRON。
+  if (blockHasTag(state, "minecraft:fire").value_or(false))
+    return true;
+  const Block &block = state.block();
+  if (block.is(Blocks::LAVA) || block.is(Blocks::MAGMA_BLOCK) ||
+      block.is(Blocks::LAVA_CAULDRON))
+    return true;
+  if (block.is(Blocks::CAMPFIRE) || block.is(Blocks::SOUL_CAMPFIRE))
+    return litOf(state);
+  return false;
+}
+
+bool entityTypeIsBlockDangerous(const EntityType &type,
+                                const BlockState &state) {
+  if (!type.immuneTo.empty() && type.isImmuneToBlock(state.name()))
+    return false;
+  if (!type.fireImmune && isBurningBlock(state))
+    return true;
+  return state.is(Blocks::WITHER_ROSE) || state.is(Blocks::SWEET_BERRY_BUSH) ||
+         state.is(Blocks::CACTUS) || state.is(Blocks::POWDER_SNOW);
+}
+
+bool isValidEmptySpawnBlock(World &world, Pos pos, const BlockState &state,
+                            const FluidState &fluid, const EntityType &type) {
+  if (isCollisionShapeFullBlock(world, pos, state))
+    return false;
+  if (isSignalSourceForSpawning(world, state))
+    return false;
+  if (!fluid.isEmpty())
+    return false;
+  if (blockTagged(world, state, "minecraft:prevent_mob_spawning_inside"))
+    return false;
+  return !entityTypeIsBlockDangerous(type, state);
+}
+
+bool isSpawnPositionOk(World &world, Pos pos, const EntityType &type) {
+  switch (SpawnPlacements::instance().placementType(type)) {
+  case SpawnPlacementType::NoRestrictions:
+    return true;
+  case SpawnPlacementType::InWater: {
+    if (!isWithinWorldBorder(pos))
+      return false;
+    const Pos above{pos.x, pos.y + 1, pos.z};
+    return fluidHasTag(spawnFluidStateAt(world, pos).getType(), FluidTag::Water) &&
+           !isRedstoneConductor(world.getBlock(above));
+  }
+  case SpawnPlacementType::InLava:
+    return isWithinWorldBorder(pos) &&
+           fluidHasTag(spawnFluidStateAt(world, pos).getType(), FluidTag::Lava);
+  case SpawnPlacementType::OnGround: {
+    if (!isWithinWorldBorder(pos))
+      return false;
+    const Pos above{pos.x, pos.y + 1, pos.z};
+    const Pos below{pos.x, pos.y - 1, pos.z};
+    const BlockState belowState = world.getBlock(below);
+    if (!stateIsValidSpawn(belowState, world, below, type))
+      return false;
+    return isValidEmptySpawnBlock(world, pos, world.getBlock(pos),
+                                 spawnFluidStateAt(world, pos), type) &&
+           isValidEmptySpawnBlock(world, above, world.getBlock(above),
+                                 spawnFluidStateAt(world, above), type);
+  }
+  }
+  return false;
+}
+
+Pos adjustSpawnPosition(World &world, Pos pos, const EntityType &type) {
+  if (SpawnPlacements::instance().placementType(type) !=
+      SpawnPlacementType::OnGround)
+    return pos;
+  const Pos below{pos.x, pos.y - 1, pos.z};
+  // BlockState.isPathfindable(PathComputationType.LAND) 的默认实现是 !blocksMotion()。
+  return stateBlocksMotion(world.getBlock(below)) ? pos : below;
+}
+
+bool isDarkEnoughToSpawn(World &world, Pos pos, Random &random) {
+  if (skyLightAt(world, pos) > random.nextInt(32))
+    return false;
+  const int blockLightLimit =
+      world.dimension().monsterSettings.monsterSpawnBlockLightLimit;
+  if (blockLightLimit < 15 && blockLightAt(world, pos) > blockLightLimit)
+    return false;
+  const int brightness =
+      world.thundering ? world.maxLocalRawBrightness(pos, 10)
+                       : world.maxLocalRawBrightness(pos);
+  return brightness <=
+         world.dimension().monsterSettings.monsterSpawnLightTest.sample(random);
+}
+
+bool checkMobSpawnRules(const EntityType &type, World &world,
+                        EntitySpawnReason reason, Pos pos) {
+  const Pos below{pos.x, pos.y - 1, pos.z};
+  return isSpawnerReason(reason) ||
+         stateIsValidSpawn(world.getBlock(below), world, below, type);
+}
+
+bool checkMonsterSpawnRules(const EntityType &type, World &world,
+                            const worldgen::WorldgenRegistries *,
+                            EntitySpawnReason reason, Pos pos, Random &random) {
+  return world.difficulty != Difficulty::Peaceful &&
+         (entitySpawnReasonIgnoresLightRequirements(reason) ||
+          isDarkEnoughToSpawn(world, pos, random)) &&
+         checkMobSpawnRules(type, world, reason, pos);
+}
+
+bool checkAnyLightMonsterSpawnRules(
+    const EntityType &type, World &world, const worldgen::WorldgenRegistries *,
+    EntitySpawnReason reason, Pos pos, Random &) {
+  return world.difficulty != Difficulty::Peaceful &&
+         checkMobSpawnRules(type, world, reason, pos);
+}
+
+bool checkSurfaceMonstersSpawnRules(
+    const EntityType &type, World &world,
+    const worldgen::WorldgenRegistries *registries, EntitySpawnReason reason,
+    Pos pos, Random &random) {
+  return checkMonsterSpawnRules(type, world, registries, reason, pos, random) &&
+         (isSpawnerReason(reason) || canSeeSky(world, pos));
+}
+
+bool checkAnimalSpawnRules(const EntityType &, World &world,
+                           const worldgen::WorldgenRegistries *,
+                           EntitySpawnReason reason, Pos pos, Random &) {
+  return belowHasTag(world, pos, "minecraft:animals_spawnable_on") &&
+         brightEnoughToSpawn(world, reason, pos);
+}
+
+bool isSlimeChunk(std::int64_t worldSeed, int chunkX, int chunkZ) {
+  // 26.1 WorldgenRandom.seedSlimeChunk(x, z, seed, 987234911L)：
+  //   seed + x*x*4987142 + x*5947611 + z*z*4392871L + z*389711 ^ salt
+  // Java 的 ^ 优先级低于 +，因此整体为 (seed + t1 + t2 + t3 + t4) ^ salt；
+  // 其中 t1/t2/t4 是 int 运算（按 32 位回绕），t3 因 4392871L 而提升为 long。
+  const auto wrap32 = [](std::uint32_t v) {
+    return static_cast<std::int64_t>(static_cast<std::int32_t>(v));
+  };
+  const std::uint32_t x = static_cast<std::uint32_t>(chunkX);
+  const std::uint32_t z = static_cast<std::uint32_t>(chunkZ);
+  const std::int64_t t1 = wrap32(x * x * 4987142u);
+  const std::int64_t t2 = wrap32(x * 5947611u);
+  const std::int64_t t3 = wrap32(z * z) * 4392871LL;
+  const std::int64_t t4 = wrap32(z * 389711u);
+  const std::int64_t mixed =
+      (worldSeed + t1 + t2 + t3 + t4) ^ static_cast<std::int64_t>(987234911LL);
+  Random random(mixed);
+  return random.nextInt(10) == 0;
+}
+
+// ---- SpawnPlacements 注册表 ----
+
+SpawnPlacements::SpawnPlacements() {
+  const auto add = [this](std::string_view id, SpawnPlacementType placement,
+                          SpawnRule rule,
+                          HeightmapType heightmap =
+                              HeightmapType::MotionBlockingNoLeaves) {
+    entries_.push_back(SpawnPlacementEntry{id, placement, heightmap, rule, false});
+  };
+  const SpawnPlacementType ground = SpawnPlacementType::OnGround;
+  const SpawnPlacementType water = SpawnPlacementType::InWater;
+  const SpawnPlacementType none = SpawnPlacementType::NoRestrictions;
+
+  // 26.1 SpawnPlacements 静态块中落在 S-1 白名单（55 种）内的全部注册项。
+  // 逐品种谓词全部已移植，因此没有 placeholder 条目；未实现项若出现，
+  // 必须显式登记 checkMobSpawnRules 基线并标 placeholder=true（见头文件说明）。
+  add("minecraft:armadillo", ground,
+      [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
+         EntitySpawnReason s, Pos p, Random &) {
+        return belowHasTag(w, p, "minecraft:armadillo_spawnable_on") &&
+               brightEnoughToSpawn(w, s, p);
+      });
+  add("minecraft:axolotl", water, ruleAxolotl);
+  add("minecraft:bat", ground, ruleBat);
+  add("minecraft:blaze", ground, checkAnyLightMonsterSpawnRules);
+  add("minecraft:bogged", ground, checkMonsterSpawnRules);
+  add("minecraft:camel", ground,
+      [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
+         EntitySpawnReason s, Pos p, Random &) {
+        return belowHasTag(w, p, "minecraft:camels_spawnable_on") &&
+               brightEnoughToSpawn(w, s, p);
+      });
+  add("minecraft:cat", ground, ruleAnimal);
+  add("minecraft:chicken", ground, ruleAnimal);
+  add("minecraft:cod", water, ruleSurfaceWaterAnimal);
+  add("minecraft:cow", ground, ruleAnimal);
+  add("minecraft:creeper", ground, checkMonsterSpawnRules);
+  add("minecraft:dolphin", water, ruleSurfaceWaterAnimal);
+  add("minecraft:donkey", ground, ruleAnimal);
+  add("minecraft:drowned", water, ruleDrowned);
+  add("minecraft:enderman", ground, checkMonsterSpawnRules);
+  add("minecraft:fox", none,
+      [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
+         EntitySpawnReason s, Pos p, Random &) {
+        return belowHasTag(w, p, "minecraft:foxes_spawnable_on") &&
+               brightEnoughToSpawn(w, s, p);
+      });
+  add("minecraft:frog", ground,
+      [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
+         EntitySpawnReason s, Pos p, Random &) {
+        return belowHasTag(w, p, "minecraft:frogs_spawnable_on") &&
+               brightEnoughToSpawn(w, s, p);
+      });
+  add("minecraft:ghast", ground, ruleGhast);
+  add("minecraft:glow_squid", water, ruleGlowSquid);
+  add("minecraft:goat", ground,
+      [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
+         EntitySpawnReason s, Pos p, Random &) {
+        return belowHasTag(w, p, "minecraft:goats_spawnable_on") &&
+               brightEnoughToSpawn(w, s, p);
+      });
+  add("minecraft:guardian", water, ruleGuardian);
+  add("minecraft:hoglin", ground, rulePiglin);
+  add("minecraft:horse", ground, ruleAnimal);
+  add("minecraft:husk", ground, checkSurfaceMonstersSpawnRules);
+  add("minecraft:llama", ground, ruleAnimal);
+  add("minecraft:magma_cube", ground, ruleMagmaCube);
+  add("minecraft:mooshroom", ground, ruleMushroomCow);
+  add("minecraft:nautilus", water, ruleNautilus);
+  // 26.1 把 Ocelot / Parrot 的 heightmap 显式注册为 MOTION_BLOCKING（含树叶）。
+  add("minecraft:ocelot", ground, ruleOcelot, HeightmapType::MotionBlocking);
+  add("minecraft:panda", none, ruleAnimal);
+  add("minecraft:parched", ground, checkSurfaceMonstersSpawnRules);
+  add("minecraft:parrot", ground,
+      [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
+         EntitySpawnReason s, Pos p, Random &) {
+        return belowHasTag(w, p, "minecraft:parrots_spawnable_on") &&
+               brightEnoughToSpawn(w, s, p);
+      },
+      HeightmapType::MotionBlocking);
+  add("minecraft:pig", ground, ruleAnimal);
+  add("minecraft:piglin", ground, rulePiglin);
+  add("minecraft:pillager", ground, rulePatrollingMonster);
+  add("minecraft:polar_bear", ground, rulePolarBear);
+  add("minecraft:pufferfish", water, ruleSurfaceWaterAnimal);
+  add("minecraft:rabbit", ground,
+      [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
+         EntitySpawnReason s, Pos p, Random &) {
+        return belowHasTag(w, p, "minecraft:rabbits_spawnable_on") &&
+               brightEnoughToSpawn(w, s, p);
+      });
+  add("minecraft:salmon", water, ruleSurfaceWaterAnimal);
+  add("minecraft:sheep", ground, ruleAnimal);
+  add("minecraft:skeleton", ground, checkMonsterSpawnRules);
+  add("minecraft:slime", ground, ruleSlime);
+  add("minecraft:spider", ground, checkMonsterSpawnRules);
+  add("minecraft:squid", water, ruleSurfaceWaterAnimal);
+  add("minecraft:stray", ground, ruleStray);
+  add("minecraft:strider", SpawnPlacementType::InLava, ruleStrider);
+  add("minecraft:tropical_fish", water, ruleTropicalFish);
+  add("minecraft:turtle", ground, ruleTurtle);
+  add("minecraft:witch", ground, checkMonsterSpawnRules);
+  add("minecraft:wither_skeleton", ground, checkMonsterSpawnRules);
+  add("minecraft:wolf", ground,
+      [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
+         EntitySpawnReason s, Pos p, Random &) {
+        return belowHasTag(w, p, "minecraft:wolves_spawnable_on") &&
+               brightEnoughToSpawn(w, s, p);
+      });
+  add("minecraft:zombie", ground, checkMonsterSpawnRules);
+  add("minecraft:zombie_horse", ground, checkMonsterSpawnRules);
+  add("minecraft:zombie_villager", ground, checkMonsterSpawnRules);
+  add("minecraft:zombified_piglin", ground, ruleZombifiedPiglin);
+  std::sort(entries_.begin(), entries_.end(),
+            [](const SpawnPlacementEntry &a, const SpawnPlacementEntry &b) {
+              return a.typeId < b.typeId;
+            });
+}
+
+const SpawnPlacements &SpawnPlacements::instance() {
+  static const SpawnPlacements kInstance;
+  return kInstance;
+}
+
+const SpawnPlacementEntry *
+SpawnPlacements::find(std::string_view typeId) const {
+  const auto it = std::lower_bound(
+      entries_.begin(), entries_.end(), typeId,
+      [](const SpawnPlacementEntry &entry, std::string_view value) {
+        return entry.typeId < value;
+      });
+  if (it == entries_.end() || it->typeId != typeId)
+    return nullptr;
+  return &*it;
+}
+
+SpawnPlacementType SpawnPlacements::placementType(const EntityType &type) const {
+  const SpawnPlacementEntry *entry = find(type.name);
+  return entry ? entry->placementType : SpawnPlacementType::NoRestrictions;
+}
+
+HeightmapType SpawnPlacements::heightmapType(const EntityType &type) const {
+  const SpawnPlacementEntry *entry = find(type.name);
+  return entry ? entry->heightmap : HeightmapType::MotionBlockingNoLeaves;
+}
+
+bool SpawnPlacements::checkSpawnRules(
+    const EntityType &type, World &world,
+    const worldgen::WorldgenRegistries *registries, EntitySpawnReason reason,
+    Pos pos, Random &random) const {
+  const SpawnPlacementEntry *entry = find(type.name);
+  if (entry == nullptr || entry->rule == nullptr)
+    return true;
+  return entry->rule(type, world, registries, reason, pos, random);
+}
+
+bool SpawnPlacements::checkSpawnRules(const EntityType &type, World &world,
+                                      EntitySpawnReason reason, Pos pos) const {
+  return checkSpawnRules(type, world, nullptr, reason, pos, world.random);
+}
+
+bool spawnCheckSpawnRules(const EntityType &type, World &world,
+                          const worldgen::WorldgenRegistries *registries,
+                          EntitySpawnReason reason, Pos pos, Random &random) {
+  return SpawnPlacements::instance().checkSpawnRules(type, world, registries,
+                                                     reason, pos, random);
+}
+
+HeightmapType spawnHeightmapType(const EntityType &type) {
+  return SpawnPlacements::instance().heightmapType(type);
+}
+
+int spawnClusterSize(const EntityType &type) {
+  // 26.1 Mob.getMaxSpawnClusterSize 默认 4（Mob.java:803），以下为各品种覆写值：
+  // Ghast.java:156 / Pillager.java:152 / HappyGhast.java:234 -> 1；
+  // AbstractHorse.java:384 -> 6；AbstractFish.java:59 / Wolf.java:543 -> 8
+  //（AbstractSchoolingFish 取 getMaxSchoolSize，热带鱼群体上限同为 8）。
+  if (type.name == "minecraft:ghast" || type.name == "minecraft:pillager" ||
+      type.name == "minecraft:happy_ghast")
+    return 1;
+  if (type.name == "minecraft:horse" || type.name == "minecraft:donkey" ||
+      type.name == "minecraft:llama" || type.name == "minecraft:trader_llama")
+    return 6;
+  if (type.name == "minecraft:cod" || type.name == "minecraft:salmon" ||
+      type.name == "minecraft:pufferfish" ||
+      type.name == "minecraft:tropical_fish" || type.name == "minecraft:wolf")
+    return 8;
+  return 4;
+}
+
+} // namespace redstone

@@ -10,31 +10,11 @@
 namespace redstone::worldgen {
 namespace {
 
-struct ChunkStructureData {
-  std::map<std::string, StructureStart, std::less<>> starts;
-  std::map<std::string, std::vector<ChunkTicketPos>, std::less<>> references;
-};
-
-void deleteChunkStructureData(void *ptr) {
-  delete static_cast<ChunkStructureData *>(ptr);
-}
+// 结构缓存类型 ChunkStructureData 已提升到 worldgen/structure.hpp（S-2），
+// Proto/World 继续共享同一个 opaque 缓存，本文件只负责噪声生成侧的读写。
 
 void deleteNoiseChunk(void *ptr) {
   delete static_cast<NoiseChunk *>(ptr);
-}
-
-ChunkStructureData &ensureChunkStructureData(BaseChunk &chunk) {
-  if (void *cached = chunk.structureStartsRaw()) {
-    return *static_cast<ChunkStructureData *>(cached);
-  }
-  auto *data = new ChunkStructureData();
-  chunk.setStructureStartsRaw(
-      BaseChunk::OpaqueUniquePtr(data, &deleteChunkStructureData));
-  return *data;
-}
-
-const ChunkStructureData *findChunkStructureData(const BaseChunk &chunk) {
-  return static_cast<const ChunkStructureData *>(chunk.structureStartsRaw());
 }
 
 int floorDivInt(int a, int b) noexcept {
@@ -201,7 +181,7 @@ NoiseBasedChunkGenerator::structureStartsAt(ChunkTicketPos chunkPos,
 
 void NoiseBasedChunkGenerator::createStructures(ProtoChunk &chunk,
                                                 std::int64_t worldSeed) {
-  ChunkStructureData &chunkData = ensureChunkStructureData(chunk);
+  ChunkStructureData &chunkData = chunkStructureData(chunk);
   const auto starts = structureStartsAt(chunk.pos(), worldSeed);
   for (const auto &[structId, start] : *starts) {
     if (start.isValid() && !chunkData.starts.contains(structId))
@@ -214,7 +194,7 @@ void NoiseBasedChunkGenerator::createReferences(WorldGenRegion &region,
   const ChunkTicketPos center = chunk.pos();
   const int bx0 = center.x << 4;
   const int bz0 = center.z << 4;
-  ChunkStructureData &targetData = ensureChunkStructureData(chunk);
+  ChunkStructureData &targetData = chunkStructureData(chunk);
   const std::int64_t worldSeed = region.seed();
 
   for (int sx = center.x - 8; sx <= center.x + 8; ++sx) {

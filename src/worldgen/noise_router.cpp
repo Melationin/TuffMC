@@ -282,6 +282,12 @@ MobSpawnerData parseMobSpawnerData(const picojson::value &v,
   data.minCount = asInt(requireField(obj, "minCount", ctx), ctx);
   data.maxCount = asInt(requireField(obj, "maxCount", ctx), ctx);
   data.weight = asInt(requireField(obj, "weight", ctx), ctx);
+  // 26.1 MobSpawnSettings.SpawnerData 构造器：
+  //   type = type.getCategory() == MobCategory.MISC ? EntityType.PIG : type;
+  // 放在解析处与 Java 在 record 构造器里完成替换的时机一致（S-0 遗留 TODO）。
+  if (const EntityType *resolved = entityType(data.entityType);
+      resolved != nullptr && resolved->category == MobCategory::Misc)
+    data.entityType = "minecraft:pig";
   return data;
 }
 
