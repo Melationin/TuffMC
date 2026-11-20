@@ -76,6 +76,16 @@ struct FallingBlockEntityData {
   int fallDamageMax = 40;
 };
 
+/// S-1 通用生物记录：I/O 线程只持有原始实体标签（含 @`Passengers` 与 Mob 专属字段），
+/// 保证后台线程不构造/解码 @`Entity`；主线程 @`installLoaded` 时才 @`decodeEntityNbt` 物化。
+/// 之所以选择保留完整 tag 而不是再发明一套扁平字段：生物的可持久化字段集合会随 S-5 扩展，
+/// 每次扩展都改扁平结构会破坏既有存档；保留 tag 同时让未知字段在写入后原样保留。
+struct GeneralEntityData {
+  nbt::Tag tag;
+  std::array<std::int32_t, 4> uuid{};
+  std::array<double, 3> pos{};
+};
+
 /// 普通矿车的轻量持久化快照。
 struct MinecartEntityData {
   std::array<std::int32_t, 4> uuid{};
@@ -92,7 +102,7 @@ struct MinecartEntityData {
 using EntityUuid = std::array<std::int32_t, 4>;
 using EntityPayload =
     std::variant<ItemEntityData, TntEntityData, FallingBlockEntityData,
-                 MinecartEntityData>;
+                 MinecartEntityData, GeneralEntityData>;
 
 // 每条记录对应单一的有序紧凑载荷（`std::variant`）。此处刻意不再按类型维护第二份分类型数组，
 // 以避免破坏 NBT 中实体的原始排列顺序并防止双写不同步；需要特定类型的消费方应在本地自行投影筛选。
@@ -105,6 +115,7 @@ struct EntityRecord {
       : payload(std::move(value)) {}
   explicit EntityRecord(MinecartEntityData value)
       : payload(std::move(value)) {}
+  explicit EntityRecord(GeneralEntityData value) : payload(std::move(value)) {}
 };
 
 EntityUuid recordUuid(const EntityRecord &record);

@@ -1,5 +1,6 @@
 #include "redstone/entity_codec.hpp"
 #include "redstone/block.hpp"
+#include "redstone/entity/mob.hpp"
 #include <algorithm>
 
 #include <cmath>
@@ -754,6 +755,47 @@ DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
       result.records.emplace_back(std::move(entity));
       continue;
     }
+    if (id && isSupportedMobType(id->text)) {
+      // S-1：受支持生物保留完整实体标签，后台线程只做「UUID/坐标/类型」这类与
+      // 实体类无关的硬校验；字段白名单与真正的物化留给主线程 decodeEntityNbt，
+      // 因此未知字段会在安装阶段显式失败，而不是在后台被静默丢弃。
+      GeneralEntityData entity;
+      const nbt::Tag *uuid = required(entry, "UUID", 11);
+      const nbt::Tag *pos = required(entry, "Pos", 9);
+      if (!uuid || uuid->ints.size() != 4) {
+        result.status = DecodeStatus::Unsupported;
+        result.detail = "mob entity UUID must be IntArray[4]";
+        return result;
+      }
+      if (!finiteDoubleList(pos, 3)) {
+        result.status = DecodeStatus::Unsupported;
+        result.detail = "mob entity has missing or invalid Pos";
+        return result;
+      }
+      for (std::size_t i = 0; i < 4; ++i)
+        entity.uuid[i] = uuid->ints[i];
+      for (std::size_t i = 0; i < 3; ++i)
+        entity.pos[i] = pos->list[i].real;
+      if (entity.uuid == EntityUuid{}) {
+        result.status = DecodeStatus::Unsupported;
+        result.detail = "mob entity UUID is zero";
+        return result;
+      }
+      if (floorDiv16(entity.pos[0]) != result.chunkX ||
+          floorDiv16(entity.pos[2]) != result.chunkZ) {
+        result.status = DecodeStatus::Unsupported;
+        result.detail = "mob entity position is outside its entity chunk";
+        return result;
+      }
+      if (!uuids.insert(entity.uuid).second) {
+        result.status = DecodeStatus::Unsupported;
+        result.detail = "duplicate entity UUID";
+        return result;
+      }
+      entity.tag = entry;
+      result.records.emplace_back(std::move(entity));
+      continue;
+    }
     ItemEntityData item;
     if (!decodeItem(entry, result.chunkX, result.chunkZ, item, error)) {
       result.status = DecodeStatus::Unsupported;
@@ -1034,7 +1076,23 @@ bool patchEntitySequence(nbt::RootTag &root,
             tag = encodeTntEntity(value, error);
           else if constexpr (std::is_same_v<T, FallingBlockEntityData>)
             tag = encodeFallingBlockEntity(value, error);
-          else
+          else if constexpr (std::is_same_v<T, GeneralEntityData>) {
+            tag = value.tag;
+            const nbt::Tag *tagId = field(tag, "id");
+            const nbt::Tag *tagUuid = required(tag, "UUID", 11);
+            if (tag.type != 10 || !tagId || tagId->type != 8 ||
+                !isSupportedMobType(tagId->text)) {
+              error = "general entity record has unsupported id";
+            } else if (!tagUuid || tagUuid->ints.size() != 4 ||
+                       tagUuid->ints[0] != value.uuid[0] ||
+                       tagUuid->ints[1] != value.uuid[1] ||
+                       tagUuid->ints[2] != value.uuid[2] ||
+                       tagUuid->ints[3] != value.uuid[3]) {
+              error = "general entity record UUID disagrees with its tag";
+            }
+            if (!error.empty())
+              tag = nbt::Tag{};
+          } else
             tag = encodeMinecartEntity(value, error);
           uuid = value.uuid;
           pos = value.pos;

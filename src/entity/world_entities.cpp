@@ -576,6 +576,31 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
       result.records.emplace_back(std::move(record));
       continue;
     }
+    // S-1：已支持的生物在**主线程**用 `encodeEntityNbt` 生成完整实体标签（含 Passengers），
+    // I/O 线程只搬运 `nbt::Tag`，不在后台构造 Entity。
+    if (isSupportedMobType(entity->typeName())) {
+      if (entity->uuid == entity_codec::EntityUuid{}) {
+        result.hasUnsupported = true;
+        result.detail = "mob entity has no persistable UUID";
+        return result;
+      }
+      // 乘客随载具的 Passengers 一起保存；若在此重复记录会把同一 UUID 写两次。
+      if (entity->isPassenger())
+        continue;
+      std::string error;
+      nbt::Tag tag = entity_codec::encodeEntityNbt(*entity, error);
+      if (tag.type == 0) {
+        result.hasUnsupported = true;
+        result.detail = "mob entity is not safely encodable: " + error;
+        return result;
+      }
+      entity_codec::GeneralEntityData record;
+      record.uuid = entity->uuid;
+      record.pos = {entity->position.x, entity->position.y, entity->position.z};
+      record.tag = std::move(tag);
+      result.records.emplace_back(std::move(record));
+      continue;
+    }
     const auto *item = dynamic_cast<const ItemEntity *>(entity);
     if (!item) {
       result.hasUnsupported = true;
@@ -642,6 +667,12 @@ void World::tickEntities() {
   auto snapshot = entities;
   for (auto &entity : snapshot) {
     if (!entity || entity->isRemoved())
+      continue;
+    // 源码对照 `ServerLevel.java:420-421`：`entityTickList.forEach` 在
+    // `tickNonPassenger` 之前先对每个实体（含乘客）执行 `checkDespawn`。
+    // 这里的阶段顺序不变：方块刻/流体刻已经在更早的阶段完成，实体刻仍是本阶段的唯一条目。
+    entity->checkDespawn(*this);
+    if (entity->isRemoved())
       continue;
     if (entity->isPassenger())
       continue;

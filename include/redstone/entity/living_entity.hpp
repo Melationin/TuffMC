@@ -130,6 +130,15 @@ public:
   void setSpeed(float value) noexcept { speed_ = value; }
   float speed() const noexcept { return speed_; }
 
+  /// 对应 `LivingEntity.isEffectiveAi`：`Mob` 在 `NoAI` 时返回 false，
+  /// 从而跳过 `serverAiStep`（与 26.1 一致：`NoAI` 生物不推进 `noActionTime`）。
+  virtual bool isEffectiveAi() const { return true; }
+  /// 对应 `Entity.getYHeadRot` / `LivingEntity.getYHeadRot`：
+  /// 头部朝向独立于躯干 `yaw`，由 `ClientboundRotateHeadPacket` 同步。
+  float getYHeadRot() const noexcept { return yHeadRot; }
+  void setYHeadRot(float value) noexcept { yHeadRot = value; }
+  float getYHeadRotO() const noexcept { return yHeadRotO; }
+
   bool isSleeping() const { return sleepingPos().has_value(); }
   std::optional<Pos> sleepingPos() const {
     return entityData_.get<std::optional<Pos>>(kDataSleepingPosId);
@@ -174,6 +183,9 @@ public:
   float yya = 0.0f;
   float zza = 0.0f;
   int noJumpDelay = 0;
+  /// 对应 `LivingEntity.yHeadRot` / `yHeadRotO`；构造与载入时对齐到 `yaw`。
+  float yHeadRot = 0.0f;
+  float yHeadRotO = 0.0f;
 
 protected:
   void onSyncedDataUpdated(std::uint8_t id) override;

@@ -369,6 +369,8 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
   std::vector<std::pair<EntityUuid, Vec3>> entityPositions;
   entityPositions.reserve(loaded.entityRecords.size());
   std::set<EntityUuid> entityUuids;
+  // 单个 GeneralEntityData 的骑乘树：root 进 storedEntities，乘客按 root 之后的顺序紧随其后。
+  std::vector<std::shared_ptr<Entity>> treePassengers;
   for (const entity_codec::EntityRecord &record : loaded.entityRecords) {
     std::shared_ptr<Entity> entity;
     EntityUuid uuid{};
@@ -438,7 +440,8 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
                 decoded.fallDamagePerDistance;
             falling->fallDamageMax = decoded.fallDamageMax;
             entity = std::move(falling);
-          } else {
+          } else if constexpr (std::is_same_v<
+                                   T, entity_codec::MinecartEntityData>) {
             auto minecart = std::make_shared<Minecart>(world_, position);
             minecart->setDeltaMovement(
                 Vec3{decoded.motion[0], decoded.motion[1], decoded.motion[2]});
@@ -450,6 +453,26 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
             minecart->flipped = decoded.flipped;
             minecart->firstTick = decoded.firstTick;
             entity = std::move(minecart);
+          } else if constexpr (std::is_same_v<
+                                   T, entity_codec::GeneralEntityData>) {
+            // S-1：生物标签的物化必须发生在主线程（installLoaded 由 drain() 调用），
+            // I/O 线程只搬运 nbt::Tag。decodeEntityNbt 同时会把 Passengers 递归建成骑乘树。
+            entity_codec::DecodedGeneralEntity general =
+                entity_codec::decodeEntityNbt(world_, decoded.tag);
+            if (general.status != entity_codec::DecodeStatus::Ok ||
+                !general.entity) {
+              errors_[loaded.position] =
+                  "persisted entity cannot be materialized: " + general.detail;
+              return;
+            }
+            uuid = general.entity->uuid;
+            position = general.entity->position;
+            entity = general.entity;
+            treePassengers.clear();
+            for (const auto &owned : general.entities) {
+              if (owned && owned != entity)
+                treePassengers.push_back(owned);
+            }
           }
         },
         record.payload);
@@ -463,6 +486,9 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     entity->uuid = uuid;
     entityPositions.emplace_back(uuid, position);
     storedEntities.push_back(std::move(entity));
+    for (auto &passenger : treePassengers)
+      storedEntities.push_back(std::move(passenger));
+    treePassengers.clear();
   }
 
   // 加载生命周期由 ChunkLifecycleController 分配；Proto -> World 晋升时保持不变。

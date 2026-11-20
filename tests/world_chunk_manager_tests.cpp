@@ -5151,6 +5151,182 @@ void testPlayerMoveDoesNotBlockChunkSaves() {
 
 } // namespace
 
+
+// E-04：含 Mob 的区块经受管撤票卸载 -> 实体区存盘 -> 重载恢复。
+// 复用 FakeStore / FakeEntityStore 夹具，但走完整 NBT 字节（patchEntitySequence ->
+// encodeEntityChunk -> FakeEntityStore -> decodeEntityChunk -> installLoaded）。
+void testMobEntityStoreLifecycle() {
+  auto terrain = std::make_shared<FakeStore>();
+  auto entities = std::make_shared<FakeEntityStore>();
+  const ChunkTicketPos position{-121, 83};
+  terrain->setPayload(position, makeChunkNbt(position));
+  const double baseX = position.x * 16.0;
+  const double baseZ = position.z * 16.0;
+
+  World source(-64, 320);
+  source.loadChunk(position.x, position.z);
+  auto cow = createMob(source, "minecraft:cow");
+  require(cow != nullptr, "create cow");
+  cow->setPos({baseX + 3.5, 2.0, baseZ + 3.5});
+  cow->setHealth(9.0f);
+  cow->setPersistenceRequired();
+  cow->setNoAi(true);
+  cow->setLeftHanded(true);
+  cow->setCustomName(std::string(R"({"text":"Bessie"})"));
+  cow->noActionTime = 123;
+  source.addEntity(cow);
+  const auto chicken = createMob(source, "minecraft:chicken");
+  require(chicken != nullptr, "create chicken");
+  chicken->setPos({baseX + 3.5, 2.0, baseZ + 3.5});
+  chicken->setPersistenceRequired();
+  source.addEntity(chicken);
+  require(chicken->startRiding(*cow, true, false), "chicken rides cow");
+  auto zombie = createMob(source, "minecraft:zombie");
+  require(zombie != nullptr, "create zombie");
+  zombie->setPos({baseX + 6.5, 2.0, baseZ + 6.5});
+  zombie->yaw = 90.0f;
+  zombie->setYHeadRot(90.0f);
+  zombie->setHealth(12.0f);
+  source.addEntity(zombie);
+
+  const auto snapshot =
+      source.snapshotChunkItemEntities(position.x, position.z);
+  require(!snapshot.hasUnsupported, snapshot.detail);
+  require(snapshot.records.size() == 2,
+          "passenger must be nested, got " +
+              std::to_string(snapshot.records.size()));
+  require(std::holds_alternative<entity_codec::GeneralEntityData>(
+              snapshot.records[0].payload) &&
+              std::holds_alternative<entity_codec::GeneralEntityData>(
+                  snapshot.records[1].payload),
+          "mob records must be general entity records");
+  std::string error;
+  nbt::RootTag entityRoot =
+      entity_codec::emptyEntityRoot(position.x, position.z);
+  require(entity_codec::patchEntitySequence(entityRoot, snapshot.records,
+                                            error),
+          error);
+  entities->setPayload(position, entity_codec::encodeEntityChunk(entityRoot));
+
+  // 不受支持的实体必须继续被快照显式拒绝（不静默丢弃）。
+  {
+    World probe(-64, 320);
+    probe.loadChunk(position.x, position.z);
+    auto stand = std::make_shared<ArmorStand>(
+        probe, Vec3{baseX + 8.5, 2.0, baseZ + 8.5});
+    probe.addEntity(stand);
+    const auto rejected = probe.snapshotChunkItemEntities(position.x, position.z);
+    require(rejected.hasUnsupported,
+            "armor stand must still block managed entity persistence");
+  }
+
+  World world(-64, 320);
+  {
+    WorldChunkManager manager(world, terrain, 2, 10, knownEmptyEntityData,
+                              entities);
+    manager.setForced(position, true);
+    const auto rngBefore = [&] {
+      auto probe = world.random;
+      return probe.nextLong();
+    }();
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(position.x, position.z) &&
+                     world.entities.size() == 3;
+            }),
+            "mob chunk installs with its passenger");
+    const auto rngAfter = [&] {
+      auto probe = world.random;
+      return probe.nextLong();
+    }();
+    require(rngBefore == rngAfter,
+            "managed mob load must not consume World random");
+
+    Mob *loadedCow = nullptr;
+    Mob *loadedZombie = nullptr;
+    for (const auto &entity : world.entities) {
+      if (auto *mob = dynamic_cast<Mob *>(entity.get())) {
+        if (mob->typeName() == "minecraft:cow")
+          loadedCow = mob;
+        if (mob->typeName() == "minecraft:zombie")
+          loadedZombie = mob;
+      }
+    }
+    require(loadedCow && loadedZombie, "both mobs materialized");
+    require(loadedCow->isPersistenceRequired() && loadedCow->isNoAi() &&
+                loadedCow->isLeftHanded(),
+            "cow persistent flags survive the store");
+    require(loadedCow->noActionTime == 123, "cow noActionTime survives");
+    require(std::abs(loadedCow->health() - 9.0f) < 1e-6, "cow health survives");
+    require(loadedCow->customName() ==
+                std::optional<std::string>(R"({"text":"Bessie"})"),
+            "cow custom name survives");
+    require(loadedCow->getPassengers().size() == 1,
+            "riding tree survives the store");
+    require(loadedZombie->yaw == 90.0f &&
+                loadedZombie->getYHeadRot() == 90.0f,
+            "zombie rotation survives");
+    require(std::abs(loadedZombie->health() - 12.0f) < 1e-6,
+            "zombie health survives");
+
+    // 撤票卸载：若 managedChunkPersistenceState 仍拒绝 Mob，这里会失败。
+    manager.setForced(position, false);
+    require(waitManager(manager, [&] {
+              return !world.isChunkLoaded(position.x, position.z);
+            }),
+            "mob chunk unloads (persistence gate accepts mobs)");
+    manager.serverTick(true, true);
+    require(waitManager(manager, [&] {
+              const auto payload = entities->payload(position);
+              if (!payload)
+                return false;
+              const auto decoded = entity_codec::decodeEntityChunk(*payload);
+              return decoded.status == entity_codec::DecodeStatus::Ok &&
+                     decoded.records.size() == 2;
+            }),
+            "mob entity payload is written back");
+    const auto saved =
+        entity_codec::decodeEntityChunk(*entities->payload(position));
+    require(saved.status == entity_codec::DecodeStatus::Ok &&
+                std::holds_alternative<entity_codec::GeneralEntityData>(
+                    saved.records[0].payload) &&
+                std::holds_alternative<entity_codec::GeneralEntityData>(
+                    saved.records[1].payload),
+            "saved entity payload keeps mob records");
+
+    manager.setForced(position, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(position.x, position.z) &&
+                     world.entities.size() == 3;
+            }),
+            "mob chunk reloads after save");
+    Mob *reloadedCow = nullptr;
+    Mob *reloadedZombie = nullptr;
+    for (const auto &entity : world.entities) {
+      if (auto *mob = dynamic_cast<Mob *>(entity.get())) {
+        if (mob->typeName() == "minecraft:cow")
+          reloadedCow = mob;
+        if (mob->typeName() == "minecraft:zombie")
+          reloadedZombie = mob;
+      }
+    }
+    require(reloadedCow && reloadedZombie, "mobs reload");
+    require(reloadedCow->isPersistenceRequired() && reloadedCow->isNoAi() &&
+                reloadedCow->isLeftHanded() &&
+                reloadedCow->noActionTime == 123,
+            "reloaded cow keeps flags and noActionTime");
+    require(reloadedCow->getPassengers().size() == 1,
+            "reloaded cow keeps its passenger");
+    require(std::abs(reloadedZombie->health() - 12.0f) < 1e-6,
+            "reloaded zombie keeps health");
+    require(world.chunkEntityOrderForTest(position.x, position.z).size() == 2,
+            "reloaded chunk keeps two top-level mob records");
+    require(manager.close().complete, "mob manager closes");
+  }
+  std::cout << "mob_entity install=1 rng_unchanged=1 unload=1 save=1 "
+               "reload=1 passenger=1"
+            << std::endl;
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc == 3 && std::string(argv[1]) == "compact") {
@@ -5211,6 +5387,7 @@ int main(int argc, char **argv) {
     testInjectedStorePistonProgressMarksDirty();
     testLifecycleHistoryReclaimed();
     testTntAndItemShareEntityStoreLifecycle();
+    testMobEntityStoreLifecycle();
     testFallingBlockEntityStoreLifecycle();
     testUnsupportedFallingBlockDoesNotOverwrite();
     testMinecartEntityStoreLifecycle();

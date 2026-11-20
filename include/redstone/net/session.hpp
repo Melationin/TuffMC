@@ -34,6 +34,20 @@ struct ProtocolData {
 };
 using Uuid = std::array<std::uint8_t, 16>;
 Uuid offlineUuid(std::string_view name);
+// 把实体持久化 UUID（4 个 int32：msb 高/低、lsb 高/低）展开成协议的 16 字节大端形式。
+// 原版 `UUIDUtil.STREAM_CODEC` 就是按这个顺序写 4 个 int；`add_entity` 必须使用
+// 实体的真实持久化 UUID（玩家仍使用离线 UUID）。
+inline Uuid uuidFromWords(const std::array<std::int32_t, 4> &words) {
+  Uuid out{};
+  for (std::size_t i = 0; i < 4; ++i) {
+    const std::uint32_t word = static_cast<std::uint32_t>(words[i]);
+    out[i * 4 + 0] = static_cast<std::uint8_t>(word >> 24);
+    out[i * 4 + 1] = static_cast<std::uint8_t>(word >> 16);
+    out[i * 4 + 2] = static_cast<std::uint8_t>(word >> 8);
+    out[i * 4 + 3] = static_cast<std::uint8_t>(word);
+  }
+  return out;
+}
 // 客户端连接所处的协议生命周期阶段。
 enum class Phase { Handshake, Status, Login, Configuration, Play, Closed };
 // 协议层区块视野上限仍固定为 10；服务端加载票源视距则在 TicketSourceManager 中独立校验（2..32）。
@@ -151,6 +165,9 @@ private:
     std::uint64_t lastMotionRevision = 0;
     std::uint64_t lastDataRevision = 0;
     std::uint8_t yRot = 0, xRot = 0;
+    /// `ServerEntity.lastSentYHeadRot`：单独跟踪头部朝向，
+    /// 只有量化后的角度变化 >= 1 才发送 `rotate_head`。
+    std::uint8_t yHeadRot = 0;
     std::vector<int> lastPassengerIds;
     int tickCount = 0;
     int teleportDelay = 0;

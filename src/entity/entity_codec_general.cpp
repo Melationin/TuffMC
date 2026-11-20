@@ -293,8 +293,9 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
       typeId == "minecraft:end_crystal" ||
       typeId == "minecraft:experience_orb" ||
       typeId == "minecraft:armor_stand" || isSupportedBoat;
-  if (!isKnownNonAi) {
-    // TODO: Stage E-5 Mob AI entity persistence is not implemented yet.
+  // S-1：受支持生物不再落入 Stage E-5 的 Unsupported 分支；类型白名单与通用工厂
+  // createMob 使用同一张表（supportedMobTypeIds），因此「能存」与「能物化」不会分叉。
+  if (!isKnownNonAi && !isSupportedMobType(typeId)) {
     error = "unsupported entity type for codec: " + typeId;
     return {};
   }
@@ -445,6 +446,35 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
     }
     if (hasAnyEq)
       addTag(tag, "equipment", std::move(eq));
+  } else if (const auto *mob = dynamic_cast<const Mob *>(&entity)) {
+    // 源码对照 `Mob.addAdditionalSaveData`（26.1 `Mob.java:373-395`）的已建模子集。
+    addTag(tag, "Health", realTag(5, mob->health()));
+    addTag(tag, "PersistenceRequired",
+           intTag(1, mob->isPersistenceRequired() ? 1 : 0));
+    addTag(tag, "NoAI", intTag(1, mob->isNoAi() ? 1 : 0));
+    addTag(tag, "LeftHanded", intTag(1, mob->isLeftHanded() ? 1 : 0));
+    addTag(tag, "CanPickUpLoot", intTag(1, mob->canPickUpLoot() ? 1 : 0));
+    // 原版 26.1 `addAdditionalSaveData` 不保存 noActionTime；本实现按 S-1 任务要求
+    // 额外持久化它（原版读取存档时会忽略未知字段），偏差已记入 docs S-1「未实现/偏差」。
+    addTag(tag, "NoActionTime",
+           intTag(2, std::clamp(mob->noActionTime, -32768, 32767)));
+    // 拴绳只保存布尔标记：S-1 没有绳的物理连接，保存一个假的行位置只会丢失真实语义。
+    if (mob->isLeashed())
+      addTag(tag, "Leashed", intTag(1, 1));
+    if (const auto &name = mob->customName(); name.has_value())
+      addTag(tag, "CustomName", strTag(*name));
+    if (mob->isCustomNameVisible())
+      addTag(tag, "CustomNameVisible", intTag(1, 1));
+    if (const auto *living = dynamic_cast<const LivingEntity *>(mob)) {
+      const ItemStack &main = living->getItemBySlot(EquipmentSlot::MainHand);
+      const ItemStack &off = living->getItemBySlot(EquipmentSlot::OffHand);
+      // TODO(S-5): equipment/attributes/brain/leash 行位置/掉落表未持久化；
+      // 非空装备会让存档丢失可观察行为，因此这里显式拒绝而不是静默丢弃。
+      if (!main.empty() || !off.empty()) {
+        error = "mob entity equipment persistence is not implemented";
+        return {};
+      }
+    }
   }
 
   const auto passengers = entity.getPassengers();
@@ -781,8 +811,58 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
       }
     }
     ent = std::move(e);
+  } else if (isSupportedMobType(typeId)) {
+    // 未知字段显式拒绝：生物存档在 S-5 之前只建模了下面这一组字段，静默丢弃
+    // Attributes/equipment/Brain/DeathLootTable 会让载入后的行为与原版不一致。
+    static const std::set<std::string> allowed{
+        "id", "UUID", "Pos", "Motion", "Rotation", "Health", "OnGround",
+        "Fire", "fall_distance", "Air", "PortalCooldown", "Invulnerable",
+        "NoGravity", "Silent", "Invisible", "CustomName",
+        "CustomNameVisible", "PersistenceRequired", "NoAI", "LeftHanded",
+        "NoActionTime", "CanPickUpLoot", "Leashed", "Passengers"};
+    for (const auto &[name, value] : tag.compound) {
+      (void)value;
+      if (!allowed.contains(name)) {
+        out.status = DecodeStatus::Unsupported;
+        out.detail = "unsupported mob field: " + name;
+        return out;
+      }
+    }
+    std::shared_ptr<Mob> mob = createMob(world, typeId);
+    if (!mob) {
+      out.status = DecodeStatus::Unsupported;
+      out.detail = "unsupported mob type: " + typeId;
+      return out;
+    }
+    mob->setSpawnReason(EntitySpawnReason::Load);
+    if (auto health = realField(tag, "Health"))
+      mob->setHealth(static_cast<float>(*health));
+    if (auto p = integerField(tag, "PersistenceRequired"))
+      mob->persistenceRequired = *p != 0;
+    if (auto n = integerField(tag, "NoAI"))
+      mob->setNoAi(*n != 0);
+    if (auto l = integerField(tag, "LeftHanded"))
+      mob->setLeftHanded(*l != 0);
+    if (auto c = integerField(tag, "CanPickUpLoot"))
+      mob->setCanPickUpLoot(*c != 0);
+    if (auto a = integerField(tag, "NoActionTime"))
+      mob->noActionTime = static_cast<int>(*a);
+    if (auto le = integerField(tag, "Leashed"))
+      mob->setLeashed(*le != 0);
+    if (const nbt::Tag *name = field(tag, "CustomName")) {
+      if (name->type != 8) {
+        out.status = DecodeStatus::Corrupt;
+        out.detail = "mob CustomName must be TAG_String";
+        return out;
+      }
+      mob->setCustomName(name->text);
+    }
+    if (auto v = integerField(tag, "CustomNameVisible"))
+      mob->setCustomNameVisible(*v != 0);
+    ent = std::move(mob);
   } else {
-    // TODO: Stage E-5 Mob AI entity decoding is not implemented yet.
+    // TODO(S-5): 其余 AI 生物（未进入 supportedMobTypeIds 的品种）仍显式拒绝，
+    // 避免把无法物化的实体静默丢弃。
     out.status = DecodeStatus::Unsupported;
     out.detail = "unsupported entity type: " + typeId;
     return out;
@@ -792,6 +872,11 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
   ent->deltaMovement = motion;
   ent->yaw = yaw;
   ent->pitch = pitch;
+  // 源码对照 `Entity.load`：载入时 `setYHeadRot(getYRot())` / `setYBodyRot(getYRot())`。
+  // 本实现只有头部朝向需要恢复，否则 `NoAI` 生物载入后头部会停留在默认 0° 并被
+  // `rotate_head` 误判为「朝向变化」。
+  if (auto *living = dynamic_cast<LivingEntity *>(ent.get()))
+    living->setYHeadRot(yaw);
   if (const nbt::Tag *u = field(tag, "UUID")) {
     if (u->type != 11 || u->ints.size() != 4) {
       out.status = DecodeStatus::Corrupt;

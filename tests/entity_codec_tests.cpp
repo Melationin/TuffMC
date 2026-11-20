@@ -686,7 +686,8 @@ void testGeneralStageE6Codec() {
                   (std::array<std::int32_t, 4>{99, 98, 97, 96}),
           "restored ThrownEnderpearl owner UUID mismatch");
 
-  // Unmodeled Stage E-5 AI mob must be rejected cleanly with Unsupported.
+  // S-1：受支持生物（zombie 在 supportedMobTypeIds 内）现在必须解码成 Mob；
+  // 未建模的实体 id 仍必须显式 Unsupported（S-5 之前的 AI 生物不在白名单里）。
   nbt::Tag zombieTag;
   zombieTag.type = 10;
   nbt::Tag zId;
@@ -704,8 +705,14 @@ void testGeneralStageE6Codec() {
   }
   add(zombieTag, "Pos", std::move(zPos));
   DecodedGeneralEntity zResult = decodeEntityNbt(world, zombieTag);
-  require(zResult.status == DecodeStatus::Unsupported,
-          "Stage E-5 zombie must be rejected with Unsupported");
+  require(zResult.status == DecodeStatus::Ok && zResult.entity &&
+              dynamic_cast<Mob *>(zResult.entity.get()) != nullptr,
+          "S-1 zombie must decode as Mob: " + zResult.detail);
+  nbt::Tag unmodeledTag = zombieTag;
+  unmodeledTag.compound.at("id").text = "minecraft:area_effect_cloud";
+  require(decodeEntityNbt(world, unmodeledTag).status ==
+              DecodeStatus::Unsupported,
+          "unmodeled entity must be rejected with Unsupported");
 
   // Player entities must not be serialized into chunk entity lists.
   auto player = std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 4.5}, "P");

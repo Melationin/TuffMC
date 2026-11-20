@@ -524,6 +524,11 @@ void Session::sendEntityDataValues(
     case EntityDataSerializer::String:
       values.string(std::get<std::string>(entry.value));
       break;
+    case EntityDataSerializer::Component:
+      // `ComponentSerialization.STREAM_CODEC` 在网络上是 NBT 文本组件；本实现的
+      // `EntityDataValue` 用 JSON 文本承载，与 OptionalComponent 共用一个编码器。
+      nbtText(values, std::get<std::string>(entry.value));
+      break;
     case EntityDataSerializer::OptionalComponent: {
       const auto &opt = std::get<std::optional<std::string>>(entry.value);
       values.bool_(opt.has_value());
@@ -583,6 +588,82 @@ void Session::sendEntityDataValues(
     case EntityDataSerializer::Pose:
       values.varInt(static_cast<int>(std::get<Pose>(entry.value)));
       break;
+    case EntityDataSerializer::VillagerData: {
+      // `VillagerData.STREAM_CODEC` = holderRegistry(VILLAGER_TYPE) +
+      // holderRegistry(VILLAGER_PROFESSION) + VAR_INT(level)。
+      const auto &villager = std::get<VillagerDataValue>(entry.value);
+      values.varInt(villager.type);
+      values.varInt(villager.profession);
+      values.varInt(villager.level);
+      break;
+    }
+    // 26.1 的变体/皮肤/状态类序列化器全部是 `ByteBufCodecs.holderRegistry` 或
+    // idMapper，线上格式统一为 varInt 注册表/枚举 id；本实现的 `EntityDataValue` 用
+    // int 承载该 id，因此在协议层逐个显式列出，避免任何分支落入 default 静默跳过。
+    case EntityDataSerializer::CatVariant:
+    case EntityDataSerializer::CatSoundVariant:
+    case EntityDataSerializer::CowVariant:
+    case EntityDataSerializer::CowSoundVariant:
+    case EntityDataSerializer::WolfVariant:
+    case EntityDataSerializer::WolfSoundVariant:
+    case EntityDataSerializer::FrogVariant:
+    case EntityDataSerializer::PigVariant:
+    case EntityDataSerializer::PigSoundVariant:
+    case EntityDataSerializer::ChickenVariant:
+    case EntityDataSerializer::ChickenSoundVariant:
+    case EntityDataSerializer::ZombieNautilusVariant:
+    case EntityDataSerializer::PaintingVariant:
+    case EntityDataSerializer::SnifferState:
+    case EntityDataSerializer::ArmadilloState:
+    case EntityDataSerializer::CopperGolemState:
+    case EntityDataSerializer::WeatheringCopperState:
+      values.varInt(std::get<int>(entry.value));
+      break;
+    case EntityDataSerializer::OptionalGlobalPos: {
+      // `GlobalPos.STREAM_CODEC` = ResourceKey<DIMENSION>(varInt) + BlockPos。
+      const auto &global = std::get<std::optional<GlobalPosValue>>(entry.value);
+      values.bool_(global.has_value());
+      if (global.has_value()) {
+        values.varInt(global->dimension);
+        values.position(global->pos);
+      }
+      break;
+    }
+    case EntityDataSerializer::Quaternion: {
+      // `ByteBufCodecs.QUATERNIONF`：x/y/z/w 四个 float。
+      const auto &q = std::get<Quaternionf>(entry.value);
+      values.f32(q.x);
+      values.f32(q.y);
+      values.f32(q.z);
+      values.f32(q.w);
+      break;
+    }
+    case EntityDataSerializer::ResolvableProfile: {
+      // `ResolvableProfile.STREAM_CODEC` = either(GAME_PROFILE, Partial) + PlayerSkin.Patch。
+      // 本实现只产生 Partial 形式（可选名字/可选 UUID + 空 properties + 无皮肤补丁）。
+      const auto &profile = std::get<ProfileValue>(entry.value);
+      values.bool_(false); // Partial 分支。
+      values.bool_(profile.name.has_value());
+      if (profile.name.has_value())
+        values.string(*profile.name);
+      values.bool_(profile.id.has_value());
+      if (profile.id.has_value())
+        for (std::int32_t word : *profile.id)
+          values.i32(word);
+      values.varInt(0); // GAME_PROFILE_PROPERTIES: 空表。
+      values.bool_(false); // skin patch: body。
+      values.bool_(false); // skin patch: cape。
+      values.bool_(false); // skin patch: elytra。
+      values.bool_(false); // skin patch: model。
+      break;
+    }
+    case EntityDataSerializer::Particle:
+    case EntityDataSerializer::Particles:
+      // 粒子载荷是 `ParticleOptions` 的变体（每个粒子类型自带不同附加字段），
+      // `EntityDataValue` 无法无损承载。显式抛错而不是发送半截数据包。
+      // TODO(S-5)：接入粒子注册表后按 `ParticleTypes.STREAM_CODEC` 编码。
+      throw ProtocolError(
+          "EntityDataSerializer Particle/Particles is not encodable");
     case EntityDataSerializer::HumanoidArm:
       values.varInt(std::get<int>(entry.value));
       break;
@@ -594,7 +675,8 @@ void Session::sendEntityDataValues(
       break;
     }
     default:
-      throw ProtocolError("unsupported EntityDataSerializer in tracking");
+      throw ProtocolError("unsupported EntityDataSerializer in tracking: " +
+                          std::to_string(static_cast<int>(entry.serializer)));
     }
   }
   values.u8(255);
@@ -636,9 +718,10 @@ void Session::sendTakeItemEntity(int collectorId, int targetId, int amount) {
 
 void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
   const auto *player = dynamic_cast<const ServerPlayer *>(&e);
-  const Uuid entityUuid =
-      player ? offlineUuid(player->username)
-             : offlineUuid("entity_" + std::to_string(e.id));
+  // 非玩家实体使用真实的持久化 UUID（存档里就是它）；玩家仍沿用离线 UUID，
+  // 因为 26.1 客户端要求玩家档案 UUID 与登录名一致。
+  const Uuid entityUuid = player ? offlineUuid(player->username)
+                                 : uuidFromWords(e.uuid);
   if (player && !knownPlayerInfo_.contains(e.id)) {
     Writer info;
     info.u8(0x0D); // ADD_PLAYER | UPDATE_GAME_MODE | UPDATE_LISTED
@@ -679,6 +762,8 @@ void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
   tracked.lastMotionRevision = e.motionRevision;
   tracked.yRot = packDegrees(e.yaw);
   tracked.xRot = packDegrees(e.pitch);
+  if (const auto *living = dynamic_cast<const LivingEntity *>(&e))
+    tracked.yHeadRot = packDegrees(living->getYHeadRot());
   tracked.tickCount = 0;
   tracked.teleportDelay = 0;
   tracked.wasOnGround = e.onGround;
@@ -778,6 +863,19 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
     if (sentRotation) {
       tracked.yRot = yRot;
       tracked.xRot = xRot;
+    }
+    // 源码对照 `ServerEntity.sendChanges`（`ServerEntity.java:210-214`）：
+    // 头部朝向的独立跟踪与位置/朝向更新处于同一个 updateInterval 门控块内，
+    // 量化角变化 >= 1 才发送 `rotate_head`。
+    if (const auto *living = dynamic_cast<const LivingEntity *>(&e)) {
+      const std::uint8_t headRot = packDegrees(living->getYHeadRot());
+      if (std::abs(int(headRot) - int(tracked.yHeadRot)) >= 1) {
+        Writer out;
+        out.varInt(e.id);
+        out.u8(headRot);
+        send("rotate_head", std::move(out));
+        tracked.yHeadRot = headRot;
+      }
     }
     if (dirty) {
       sendEntityDataValues(e.id, dirtyData);

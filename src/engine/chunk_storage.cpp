@@ -556,10 +556,13 @@ bool World::managedChunkPersistenceState(int x, int z,
   const std::uint64_t key = chunkKey(x, z);
   if (entityCountsByChunk_.contains(key)) {
     for (const Entity *entity : entitiesInSectionRange(x, x, z, z)) {
+      const bool supportedMob =
+          dynamic_cast<const Mob *>(entity) != nullptr &&
+          isSupportedMobType(entity->typeName());
       if (!dynamic_cast<const ItemEntity *>(entity) &&
           !dynamic_cast<const PrimedTnt *>(entity) &&
           !dynamic_cast<const FallingBlockEntity *>(entity) &&
-          !dynamic_cast<const Minecart *>(entity)) {
+          !dynamic_cast<const Minecart *>(entity) && !supportedMob) {
         reason =
             "chunk contains an entity type outside supported persistence";
         return true;

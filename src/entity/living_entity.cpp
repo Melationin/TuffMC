@@ -201,6 +201,10 @@ LivingEntity::LivingEntity(std::string_view typeId) : Entity(std::string(typeId)
   entityData_.define(kDataSleepingPosId, EntityDataSerializer::OptionalBlockPos,
                      std::optional<Pos>{});
   setHealth(maxHealth());
+  // 26.1 `LivingEntity` 构造器把 `yHeadRot` 初始化为 `getYRot()`；本实现的
+  // `Entity` 构造时 `yaw` 固定为 0（原版在此处还会随机一次 yaw，属于客户端表现），
+  // 因此这里等价地把头部朝向对齐到当前 `yaw`。
+  yHeadRot = yaw;
 }
 
 void LivingEntity::onSyncedDataUpdated(std::uint8_t id) {
@@ -361,6 +365,9 @@ void LivingEntity::baseTick(World &world) {
     --lastHurtByPlayerMemoryTime_;
 
   tickEffects(world);
+  // 源码对照 `LivingEntity.tick`：`this.yHeadRotO = this.yHeadRot` 在每刻末尾推进，
+  // 供 `getYHeadRot(partialTick)` 插值；服务端清除/同步只需要当前值。
+  yHeadRotO = yHeadRot;
 }
 
 void LivingEntity::tickDeath(World &world) {
@@ -446,12 +453,14 @@ void LivingEntity::aiStep(World &world) {
     m.y = 0.0;
   deltaMovement = m;
 
-  // TODO: Stage E-5 Mob::serverAiStep (GoalSelector / Brain / PathNavigation).
   if (!isAlive()) {
     jumping = false;
     xxa = 0.0f;
     zza = 0.0f;
-  } else {
+  } else if (isEffectiveAi()) {
+    // TODO(S-5): Stage E-5 Mob::serverAiStep (GoalSelector / Brain / PathNavigation)。
+    // 26.1 `LivingEntity.aiStep` 只在 `isEffectiveAi()` 为真时推进服务端 AI；
+    // `Mob` 在 `NoAI` 时覆盖该判定为假，因此这里必须保留门控。
     serverAiStep(world);
   }
 

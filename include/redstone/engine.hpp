@@ -444,6 +444,13 @@ public:
   // 刷怪专用的非旁观者玩家视图（`ChunkMap.playerIsCloseEnoughForSpawning` 排除旁观者，
   // 局域上限 `LocalMobCapCalculator` 同样只看非旁观者玩家）。
   std::vector<Entity *> nonSpectatorPlayers() const;
+  /// 对应 `EntityGetter.getNearestPlayer(Entity, double)` + `EntitySelector.NO_SPECTATORS`：
+  /// 返回 XZ 欧氏距离平方最近的非旁观者玩家；`maxDistance < 0` 表示不设上限（原版 -1.0）。
+  /// `Mob::checkDespawn` 依赖它复刻「128/64 格即时清除 + 32 格 noActionTime 归零」。
+  Entity *getNearestPlayer(const Entity &source, double maxDistance) const;
+  /// 对应 `LevelReader.containsAnyLiquid(AABB)`：按 AABB 覆盖的全部整数格遍历，
+  /// 任意格子的流体状态非空即返回 true。用于 `Mob::checkSpawnObstruction`。
+  bool containsAnyLiquid(const Aabb &box) const;
   // 对应 `DistanceManager.getNaturalSpawnChunkCount()`：所有玩家（含旁观者）周围
   // Chebyshev 区块距离 `<= 8` 的区块并集大小（`NaturalSpawner.SPAWN_DISTANCE_CHUNK`）。
   int spawnableChunkCount() const;

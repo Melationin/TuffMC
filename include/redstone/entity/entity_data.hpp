@@ -116,6 +116,39 @@ struct Vector3f {
 
 using EntityUuid = std::array<std::int32_t, 4>;
 
+/// `EntityDataSerializer::Quaternion` 的载荷（`ByteBufCodecs.QUATERNIONF`：4 个 float）。
+struct Quaternionf {
+  float x = 0.0f;
+  float y = 0.0f;
+  float z = 0.0f;
+  float w = 1.0f;
+  bool operator==(const Quaternionf &) const = default;
+};
+
+/// 对应 `VillagerData.STREAM_CODEC`：type/profession 是注册表 holder（varInt id），
+/// level 是普通 varInt。
+struct VillagerDataValue {
+  int type = 0;
+  int profession = 0;
+  int level = 1;
+  bool operator==(const VillagerDataValue &) const = default;
+};
+
+/// 对应 `GlobalPos.STREAM_CODEC`：维度注册表 varInt + BlockPos。
+struct GlobalPosValue {
+  int dimension = 0;
+  Pos pos{};
+  bool operator==(const GlobalPosValue &) const = default;
+};
+
+/// 对应 `ResolvableProfile.Partial.STREAM_CODEC` 的可表示子集：
+/// 可选名字 + 可选 UUID + 空 properties（26.1 网络编码的 GameProfile 形式本实现不产生）。
+struct ProfileValue {
+  std::optional<std::string> name;
+  std::optional<EntityUuid> id;
+  bool operator==(const ProfileValue &) const = default;
+};
+
 /// 所有受支持的同步实体元数据值类型的统一变体，避免堆分配与虚函数表开销。
 using EntityDataValue = std::variant<
     std::int8_t,                // Byte（字节）
@@ -135,7 +168,11 @@ using EntityDataValue = std::variant<
     std::optional<BlockState>,  // OptionalBlockState（可选方块状态）
     std::optional<std::uint32_t>, // OptionalUnsignedInt（可选无符号整数）
     Pose,                       // Pose（实体姿态）
-    Vector3f>;                  // Vector3（三维浮点向量）
+    Vector3f,                   // Vector3（三维浮点向量）
+    Quaternionf,                // Quaternion（四元数）
+    VillagerDataValue,          // VillagerData（村民类型/职业/等级）
+    std::optional<GlobalPosValue>, // OptionalGlobalPos（可选全局坐标）
+    ProfileValue>;              // ResolvableProfile（可解析游戏档案）
 
 /// 单条打包后的实体同步元数据项，供网络包编码器直接消费。
 struct EntityDataEntry {

@@ -444,6 +444,45 @@ std::vector<Entity *> World::nonSpectatorPlayers() const {
   return out;
 }
 
+Entity *World::getNearestPlayer(const Entity &source,
+                                double maxDistance) const {
+  // 源码对照 `EntityGetter.java:75-105`：距离基准是实体坐标（脚部），谓词为
+  // `EntitySelector.NO_SPECTATORS`（不排除创造模式，与 `filterOutCreative=false` 一致）。
+  double best = -1.0;
+  Entity *result = nullptr;
+  for (const auto &entity : entities) {
+    if (!entity || entity->isRemoved() || !entity->isPlayer())
+      continue;
+    const auto *living = static_cast<const LivingEntity *>(entity.get());
+    if (living->isSpectator())
+      continue;
+    const double distance = entity->distanceToSqr(source.position);
+    if ((maxDistance < 0.0 || distance < maxDistance * maxDistance) &&
+        (best == -1.0 || distance < best)) {
+      best = distance;
+      result = entity.get();
+    }
+  }
+  return result;
+}
+
+bool World::containsAnyLiquid(const Aabb &box) const {
+  // 源码对照 `LevelReader.containsAnyLiquid`：`floor(min)` 到 `ceil(max)`（左闭右开），
+  // 逐一读取方块状态的流体；不把「无区块数据」当作液体（getBlock 返回空气）。
+  const int x0 = static_cast<int>(std::floor(box.minX));
+  const int x1 = static_cast<int>(std::ceil(box.maxX));
+  const int y0 = static_cast<int>(std::floor(box.minY));
+  const int y1 = static_cast<int>(std::ceil(box.maxY));
+  const int z0 = static_cast<int>(std::floor(box.minZ));
+  const int z1 = static_cast<int>(std::ceil(box.maxZ));
+  for (int x = x0; x < x1; ++x)
+    for (int y = y0; y < y1; ++y)
+      for (int z = z0; z < z1; ++z)
+        if (!fluidStateOf(getBlock({x, y, z})).isEmpty())
+          return true;
+  return false;
+}
+
 int World::spawnableChunkCount() const {
   // 对应 `DistanceManager.naturalSpawnChunkCounter`：该 `ChunkTracker` 的源节点是
   // 「化整到区块坐标后存在玩家（含旁观者）的区块」，等级按切比雪夫距离 +1 传播，

@@ -189,6 +189,9 @@ public:
   }
   virtual bool isAlive() const { return !isRemoved(); }
   virtual bool isLiving() const { return false; }
+  /// 对应 `Entity.checkDespawn`：基类为空实现，`Mob` 覆盖为原版清除规则。
+  /// `ServerLevel.tick` 在每个实体的 tick 之前调用它（`ServerLevel.java:420-421`）。
+  virtual void checkDespawn(World &world) { (void)world; }
   bool isPlayer() const noexcept { return isPlayer_; }
   virtual bool isMinecart() const { return false; }
   virtual bool isItemEntity() const { return false; }
@@ -621,4 +624,5 @@ public:
 #include "redstone/entity/projectiles.hpp"
 #include "redstone/entity/vehicles.hpp"
 #include "redstone/entity/living_entity.hpp"
+#include "redstone/entity/mob.hpp"
 #include "redstone/entity/player.hpp"
