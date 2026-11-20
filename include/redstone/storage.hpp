@@ -34,6 +34,15 @@ struct WorldGameRules {
   bool waterSourceConversion = true;
   bool lavaSourceConversion = false;
   int randomTickSpeed = 3;
+  // 26.1 `GameRules.SPAWN_MOBS` / `GameRules.SPAWN_MONSTERS`（键名
+  // `minecraft:spawn_mobs` / `minecraft:spawn_monsters`，默认均为 true）。
+  // 二者是 S-3/S-4 的刷怪总开关：
+  //   * `spawnMobs` 关闭时 `ServerChunkCache.tickChunks` 得到空的刷怪类别表（全类别停刷），
+  //     同时区块生成期 `spawnMobsForChunkGeneration` 直接返回；
+  //   * `spawnMonsters` 关闭时只门控敌对类别（`ServerChunkCache.spawnEnemies`），
+  //     动物/环境/水生类别不受影响。
+  bool spawnMobs = true;
+  bool spawnMonsters = true;
 };
 
 // 表示单个世界时钟的运行时状态（总刻数、子刻小数进度、倍率与暂停标志）。
@@ -136,9 +145,25 @@ struct WorldDataPackSelection {
 };
 WorldDataPackSelection selectWorldDataPacks(const std::filesystem::path &worldDir,
                                             const nbt::RootTag &levelRoot);
+// 26.1 命名空间 game_rules SavedData 的固定路径：<worldDir>/data/minecraft/game_rules.dat
+//（对齐 `LevelDatToSavedDataFileFix` 抽取出的 `FileRelation.DATA.forFile("minecraft/game_rules.dat")`）。
+std::filesystem::path gameRulesPath(const std::filesystem::path &worldDir);
 // 仅读取已存在的 26.1 命名空间 game_rules SavedData（game_rules.dat）。
 // 文件缺失时返回原版默认值；文件存在但格式畸形时报错。
 WorldGameRules loadWorldGameRules(const std::filesystem::path &path);
+// 旧存档兼容读取：把 `level.dat` 内联规则（`Data.game_rules`，或 filefix 之前的
+// `Data.GameRules`）按 `GameRuleRegistryFix` 的语义映射到 26.1 键名。
+// 未建模的规则键一律忽略（TODO: 随规则实现逐条补齐），已建模键取值非法时报错。
+WorldGameRules loadWorldGameRulesFromLevel(const nbt::RootTag &levelRoot);
+// 文件存在时读取该文件；缺失时回退到 `legacyLevelRoot` 的内联规则；两者都没有则用默认值。
+// 这正是 `LevelDatToSavedDataFileFix` 的只读等价路径。
+WorldGameRules loadWorldGameRules(const std::filesystem::path &path,
+                                  const nbt::RootTag &legacyLevelRoot);
+// 写回 `game_rules.dat`：保留文件中所有未建模的规则键与 SavedData 顶层未知字段，
+// 只覆盖已建模规则的取值；文件不存在时按 26.1 默认封包（DataVersion 4786）新建。
+// 与 saveWorldMetadata 相同，采用“同目录独占临时文件 + 重命名”替换，失败不破坏原文件。
+void saveWorldGameRules(const std::filesystem::path &worldDir,
+                        const WorldGameRules &rules);
 // 控制 Anvil 世界导入时的垂直范围、非完整区块策略及区块坐标过滤条件。
 struct AnvilLoadOptions {
   int minY = -64;

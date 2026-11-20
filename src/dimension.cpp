@@ -56,6 +56,8 @@ const DimensionTypeSpec &overworldDimensionType() {
       .waterEvaporates = false,
       .fastLava = false,
       .defaultClock = "minecraft:overworld",
+      // DimensionTypes.OVERWORLD: new MonsterSettings(UniformInt.of(0, 7), 0)
+      .monsterSettings = {MonsterSpawnLightTest::uniformBetween(0, 7), 0},
   };
   return spec;
 }
@@ -75,6 +77,8 @@ const DimensionTypeSpec &overworldCavesDimensionType() {
       .waterEvaporates = false,
       .fastLava = false,
       .defaultClock = "minecraft:overworld",
+      // DimensionTypes.OVERWORLD_CAVES: new MonsterSettings(UniformInt.of(0, 7), 0)
+      .monsterSettings = {MonsterSpawnLightTest::uniformBetween(0, 7), 0},
   };
   return spec;
 }
@@ -94,6 +98,8 @@ const DimensionTypeSpec &netherDimensionType() {
       .waterEvaporates = true,
       .fastLava = true,
       .defaultClock = "",
+      // DimensionTypes.THE_NETHER: new MonsterSettings(ConstantInt.of(7), 15)
+      .monsterSettings = {MonsterSpawnLightTest::constant(7), 15},
   };
   return spec;
 }
@@ -113,6 +119,8 @@ const DimensionTypeSpec &endDimensionType() {
       .waterEvaporates = false,
       .fastLava = false,
       .defaultClock = "minecraft:the_end",
+      // DimensionTypes.THE_END: new MonsterSettings(ConstantInt.of(15), 0)
+      .monsterSettings = {MonsterSpawnLightTest::constant(15), 0},
   };
   return spec;
 }

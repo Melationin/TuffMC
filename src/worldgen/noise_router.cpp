@@ -274,6 +274,100 @@ SurfaceRuleSourcePtr parseSurfaceRule(const picojson::value &v,
                            std::string(ctx));
 }
 
+MobSpawnerData parseMobSpawnerData(const picojson::value &v,
+                                   std::string_view ctx) {
+  const auto &obj = asObject(v, ctx);
+  MobSpawnerData data;
+  data.entityType = normalizeId(asString(requireField(obj, "type", ctx), ctx));
+  data.minCount = asInt(requireField(obj, "minCount", ctx), ctx);
+  data.maxCount = asInt(requireField(obj, "maxCount", ctx), ctx);
+  data.weight = asInt(requireField(obj, "weight", ctx), ctx);
+  return data;
+}
+
+std::vector<MobSpawnerData>
+parseWeightedSpawnerList(const picojson::value &v, std::string_view ctx) {
+  if (!v.is<picojson::array>())
+    throw std::runtime_error("Expected spawner array in " + std::string(ctx));
+  std::vector<MobSpawnerData> out;
+  for (const auto &el : v.get<picojson::array>())
+    out.push_back(parseMobSpawnerData(el, ctx));
+  return out;
+}
+
+// 26.1 `MobSpawnSettings.CODEC`：`spawners` 是 `Codec.simpleMap(MobCategory.CODEC, ...)`，
+// 因此键只接受 8 个类别的序列化名；未知类别在原版会直接解码失败，这里同样抛错而不是静默丢弃。
+BiomeSpawnSettings parseBiomeSpawnSettings(const picojson::value &v,
+                                           std::string_view ctx) {
+  BiomeSpawnSettings settings;
+  const auto &obj = asObject(v, ctx);
+  // `creature_spawn_probability` 是 `optionalFieldOf`（默认 0.1F）；
+  // `spawners` / `spawn_costs` 是 `fieldOf`，缺失即解码失败，这里同样报错。
+  if (const auto it = obj.find("creature_spawn_probability"); it != obj.end()) {
+    settings.creatureSpawnProbability =
+        static_cast<float>(asNumber(it->second, ctx));
+  }
+  const auto &spawnersObj =
+      asObject(requireField(obj, "spawners", ctx), std::string(ctx) + ".spawners");
+  for (const auto &[rawCategory, list] : spawnersObj) {
+    const auto category = mobCategoryFromName(rawCategory);
+    if (!category) {
+      throw std::runtime_error("Unknown mob category '" + rawCategory +
+                               "' in " + std::string(ctx));
+    }
+    settings.spawners[mobCategoryIndex(*category)] = parseWeightedSpawnerList(
+        list, std::string(ctx) + ".spawners." + rawCategory);
+  }
+  const auto &spawnCostsObj = asObject(requireField(obj, "spawn_costs", ctx),
+                                       std::string(ctx) + ".spawn_costs");
+  for (const auto &[rawType, costValue] : spawnCostsObj) {
+    const auto &costObj = asObject(costValue, ctx);
+    MobSpawnCost cost;
+    cost.energyBudget =
+        asNumber(requireField(costObj, "energy_budget", ctx), ctx);
+    cost.charge = asNumber(requireField(costObj, "charge", ctx), ctx);
+    settings.spawnCosts.emplace(normalizeId(rawType), cost);
+  }
+  return settings;
+}
+
+// 26.1 `StructureSpawnOverride.CODEC`：`bounding_box` 只接受 `piece` / `full`。
+StructureSpawnSettings parseStructureSpawnSettings(const picojson::value &v,
+                                                   std::string_view ctx) {
+  StructureSpawnSettings settings;
+  const auto &obj = asObject(v, ctx);
+  // `Structure.StructureSettings.CODEC` 用 `fieldOf("spawn_overrides")`，缺失即解码失败；
+  // 空对象 `{}` 表示「所有类别都无覆盖 -> 回退群系表」。
+  const auto &overridesObj = asObject(
+      requireField(obj, "spawn_overrides", ctx),
+      std::string(ctx) + ".spawn_overrides");
+  for (const auto &[rawCategory, overrideValue] : overridesObj) {
+    const auto category = mobCategoryFromName(rawCategory);
+    if (!category) {
+      throw std::runtime_error("Unknown mob category '" + rawCategory +
+                               "' in " + std::string(ctx) +
+                               ".spawn_overrides");
+    }
+    const std::string sub = std::string(ctx) + ".spawn_overrides." + rawCategory;
+    const auto &overrideObj = asObject(overrideValue, sub);
+    StructureSpawnOverride override;
+    const std::string &box =
+        asString(requireField(overrideObj, "bounding_box", sub), sub);
+    if (box == "piece") {
+      override.boundingBox = StructureSpawnBoundingBox::Piece;
+    } else if (box == "full") {
+      override.boundingBox = StructureSpawnBoundingBox::Structure;
+    } else {
+      throw std::runtime_error("Unknown structure spawn bounding_box '" + box +
+                               "' in " + sub);
+    }
+    override.spawns =
+        parseWeightedSpawnerList(requireField(overrideObj, "spawns", sub), sub);
+    settings.overrides[mobCategoryIndex(*category)] = std::move(override);
+  }
+  return settings;
+}
+
 BiomeClimateProperties parseBiomeClimate(const picojson::value &v,
                                          std::string_view ctx) {
   const auto &obj = asObject(v, ctx);
@@ -675,6 +769,7 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
       const std::string id = jsonStemId(biomeDir, entry.path());
       const picojson::value root = parseJsonFile(entry.path());
       reg.biomeClimates_.emplace(id, parseBiomeClimate(root, id));
+      reg.biomeSpawns_.emplace(id, parseBiomeSpawnSettings(root, id));
 
       BiomeGenerationSettings bgi;
       if (root.is<picojson::object>()) {
@@ -863,6 +958,7 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
   });
   loadJsonDir("structure", [&](const std::string &id, const picojson::value &v) {
     reg.structures_.emplace(id, parseStructureDefinitionJson(v, id));
+    reg.structureSpawns_.emplace(id, parseStructureSpawnSettings(v, id));
   });
   loadJsonDir("structure_set", [&](const std::string &id, const picojson::value &v) {
     reg.structureSets_.emplace(id, parseStructureSetJson(v, id));
@@ -892,7 +988,9 @@ WorldgenRegistries::WorldgenRegistries(const WorldgenRegistries &other)
       templatePools_(other.templatePools_),
       templateCache_(other.templateCache_),
       placedFeatures_(other.placedFeatures_),
-      configuredFeatures_(other.configuredFeatures_) {
+      configuredFeatures_(other.configuredFeatures_),
+      biomeSpawns_(other.biomeSpawns_),
+      structureSpawns_(other.structureSpawns_) {
   rebuildLookupIndices();
 }
 
@@ -914,6 +1012,8 @@ WorldgenRegistries::operator=(const WorldgenRegistries &other) {
   templateCache_ = other.templateCache_;
   placedFeatures_ = other.placedFeatures_;
   configuredFeatures_ = other.configuredFeatures_;
+  biomeSpawns_ = other.biomeSpawns_;
+  structureSpawns_ = other.structureSpawns_;
   rebuildLookupIndices();
   return *this;
 }
@@ -945,6 +1045,8 @@ void WorldgenRegistries::rebuildLookupIndices() {
   indexMap(templatePools_, templatePoolIdx_);
   indexPtrMap(placedFeatures_, placedFeatureIdx_);
   indexPtrMap(configuredFeatures_, configuredFeatureIdx_);
+  indexMap(biomeSpawns_, biomeSpawnIdx_);
+  indexMap(structureSpawns_, structureSpawnIdx_);
 
   // 预解析所有 BiomeGenerationSettings 中的 carver 指针，消除 applyCarvers 内的字符串查找
   for (auto &[biomeKey, gen] : biomeGenerations_) {
@@ -978,9 +1080,11 @@ void WorldgenRegistries::rebuildLookupIndices() {
 
   biomeClimatesById_.assign(biomeNames_.size(), nullptr);
   biomeGenerationsById_.assign(biomeNames_.size(), nullptr);
+  biomeSpawnsById_.assign(biomeNames_.size(), nullptr);
   for (std::size_t i = 0; i < biomeNames_.size(); ++i) {
     biomeClimatesById_[i] = findPtrInHash(biomeClimateIdx_, biomeNames_[i]);
     biomeGenerationsById_[i] = findPtrInHash(biomeGenerationIdx_, biomeNames_[i]);
+    biomeSpawnsById_[i] = findPtrInHash(biomeSpawnIdx_, biomeNames_[i]);
   }
 
   biomeTagStrideWords_ = (biomeNames_.size() + 63u) / 64u;
@@ -1062,6 +1166,16 @@ WorldgenRegistries::findPlacedFeature(std::string_view id) const {
 const ConfiguredFeature *
 WorldgenRegistries::findConfiguredFeature(std::string_view id) const {
   return findPtrInHash(configuredFeatureIdx_, id);
+}
+
+const BiomeSpawnSettings *
+WorldgenRegistries::findBiomeSpawnSettings(std::string_view id) const {
+  return findPtrInHash(biomeSpawnIdx_, id);
+}
+
+const StructureSpawnSettings *
+WorldgenRegistries::findStructureSpawnSettings(std::string_view id) const {
+  return findPtrInHash(structureSpawnIdx_, id);
 }
 
 std::uint16_t

@@ -27,6 +27,7 @@
 #include "redstone/flat_hash_map.hpp"
 #include "redstone/heightmap.hpp"
 #include "redstone/light.hpp"
+#include "redstone/mob_category.hpp"
 #include "redstone/poi.hpp"
 
 namespace redstone {
@@ -157,6 +158,49 @@ enum class Pose : std::uint8_t {
   Shooting = 16,
   Inhaling = 17,
 };
+// 对应 26.1 `net.minecraft.world.Difficulty`：数值即协议/存档 id。
+// 刷怪相关语义：`PEACEFUL` 下敌对生物不刷新且现存敌对生物立即清除（S-1 的 `checkDespawn`）。
+enum class Difficulty : std::uint8_t {
+  Peaceful = 0,
+  Easy = 1,
+  Normal = 2,
+  Hard = 3,
+};
+
+// 对应 `Difficulty.byId`（`ByIdMap.continuous(..., OutOfBoundsStrategy.WRAP)`）：
+// 越界 id 按 4 取模回绕，而不是饱和或抛错。
+constexpr Difficulty difficultyFromId(int id) noexcept {
+  const int wrapped = ((id % 4) + 4) % 4;
+  return static_cast<Difficulty>(static_cast<std::uint8_t>(wrapped));
+}
+
+constexpr std::string_view difficultyName(Difficulty difficulty) noexcept {
+  switch (difficulty) {
+  case Difficulty::Peaceful:
+    return "peaceful";
+  case Difficulty::Easy:
+    return "easy";
+  case Difficulty::Normal:
+    return "normal";
+  case Difficulty::Hard:
+    return "hard";
+  }
+  return "normal";
+}
+
+constexpr std::optional<Difficulty>
+difficultyFromName(std::string_view name) noexcept {
+  if (name == "peaceful")
+    return Difficulty::Peaceful;
+  if (name == "easy")
+    return Difficulty::Easy;
+  if (name == "normal")
+    return Difficulty::Normal;
+  if (name == "hard")
+    return Difficulty::Hard;
+  return std::nullopt;
+}
+
 Pose poseFromId(int id);
 // 实体碰撞箱尺寸与眼高（对应原版 `EntityDimensions`，支持按幼年/缩放比例缩放或固定尺寸）。
 struct EntityDimensions {
@@ -205,6 +249,34 @@ struct EntityType {
   int protocolId = -1;
   bool canSerialize = true;
   bool canSummon = true;
+  // --- 26.1 `EntityType` 刷怪元数据（S-0）---
+  // 之所以追加在 11 个既有字段之后并全部给默认值，是为了让 `entity_type_registry.cpp` 中
+  // 现有的 157 行位置聚合初始化保持原位（避免逐行错位），真实取值由该文件里按注册顺序
+  // 排列的 `kEntitySpawnMetadata` 表统一填充（见 `applyEntitySpawnMetadata`）。
+  // 对应 `EntityType.Builder` 的 `category` / `canSpawnFarFromPlayer` /
+  // `allowedInPeaceful` / `immuneTo` 四个字段。
+  MobCategory category = MobCategory::Misc;
+  // 默认值语义见 `Builder` 构造器：`category == CREATURE || category == MISC`。
+  bool canSpawnFarFromPlayer = false;
+  // 对应 `Builder.allowedInPeaceful`（默认 true，`.notInPeaceful()` 置 false）。
+  bool allowedInPeaceful = true;
+  // 对应 `ImmutableSet<Block> immuneTo`。保存方块资源 ID 而非方块注册表指针，
+  // 以避免静态初始化顺序依赖；26.1 每个 `EntityType` 最多登记一个免疫方块。
+  // `{}` 的默认成员初始化器同时抑制 `-Wmissing-field-initializers`：157 行位置聚合初始化
+  // 只写到前 11 个字段，缺少显式初始化器的成员会逐行触发该警告。
+  std::vector<std::string> immuneTo{};
+
+  // 对应 `EntityType.isImmuneTo(BlockState)` 的方块成员判定部分（不含 `fireImmune` 与
+  // `isBurningBlock` 分支——那两条属于 S-2 的 `SpawnPlacements` 谓词）。
+  bool isImmuneToBlock(std::string_view blockId) const {
+    const std::string normalized = canonicalName(std::string(blockId));
+    for (const std::string &entry : immuneTo) {
+      if (entry == normalized)
+        return true;
+    }
+    return false;
+  }
+
   EntityDimensions dimensions() const {
     return {width, height, eyeHeight, false};
   }

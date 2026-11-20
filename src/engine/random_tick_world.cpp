@@ -1,5 +1,9 @@
 #include "engine/internal.hpp"
 
+#include "redstone/entity/living_entity.hpp"
+
+#include <set>
+
 namespace redstone {
 namespace {
 int readNibbleLight(const std::optional<std::array<std::uint8_t, 2048>> &layer,
@@ -321,6 +325,46 @@ static std::optional<int> readWorldBrightness(const LightService *lightService,
   return std::nullopt;
 }
 
+// 单层（天空光 / 方块光）亮度读取，对应 `Level.getBrightness(LightLayer, BlockPos)`。
+// 与 `readWorldBrightness` 共用同一套数据来源与缺省语义，但绝不合成另一层：
+// 没有对应层数据时返回 `std::nullopt`，绝不返回 `max(block, sky)` 冒充。
+template <class ChunkPtr>
+static std::optional<int>
+readWorldLayerBrightness(const LightService *lightService, ChunkPtr chunk, Pos pos,
+                         int cx, int cz, int minY, int maxY, LightLayer layer) {
+  if (!chunk)
+    return std::nullopt;
+  if (lightService) {
+    const auto view = lightService->latestLayerChunk(layer, cx, cz);
+    if (view) {
+      if (pos.y >= maxY)
+        return layer == LightLayer::Sky && view->skyLightEnabled ? 15 : 0;
+      if (pos.y < minY)
+        return 0;
+      return view->lightValue(layer, pos.x, pos.y, pos.z);
+    }
+  }
+  if (chunk->persistedLight && chunk->persistedLight->isLightOn) {
+    if (pos.y >= maxY)
+      return layer == LightLayer::Sky ? 15 : 0;
+    if (pos.y < minY)
+      return 0;
+    const int syRel = (pos.y >> 4) - (minY >> 4);
+    if (syRel < 0 ||
+        syRel >= static_cast<int>(chunk->persistedLightSectionIndex.size()))
+      return 0;
+    const int secIdx =
+        chunk->persistedLightSectionIndex[static_cast<std::size_t>(syRel)];
+    if (secIdx < 0)
+      return 0;
+    const PersistedLightSection &sec =
+        chunk->persistedLight->sections[static_cast<std::size_t>(secIdx)];
+    return layer == LightLayer::Sky ? readNibbleLight(sec.skyLight, pos)
+                                    : readNibbleLight(sec.blockLight, pos);
+  }
+  return std::nullopt;
+}
+
 std::optional<int> World::rawBrightness(Pos pos) const {
   const int cx = chunkIndex(pos.x);
   const int cz = chunkIndex(pos.z);
@@ -333,6 +377,121 @@ std::optional<int> World::blockBrightness(Pos pos) const {
   const int cz = chunkIndex(pos.z);
   return readWorldBrightness(lightService_.get(), chunkAt(cx, cz), pos, cx, cz,
                              minY_, maxY_, true);
+}
+
+std::optional<int> World::skyBrightness(Pos pos) const {
+  const int cx = chunkIndex(pos.x);
+  const int cz = chunkIndex(pos.z);
+  return readWorldLayerBrightness(lightService_.get(), chunkAt(cx, cz), pos, cx,
+                                  cz, minY_, maxY_, LightLayer::Sky);
+}
+
+int World::maxLocalRawBrightness(Pos pos, int skyDarkening) const {
+  // 对应 `LevelReader.getMaxLocalRawBrightness` 的世界边界短路：
+  // 水平坐标越界（`>= 30000000` 或 `< -30000000`）时原版直接返回 15。
+  if (pos.x < -30000000 || pos.z < -30000000 || pos.x >= 30000000 ||
+      pos.z >= 30000000)
+    return 15;
+  const auto block = blockBrightness(pos);
+  // 区块未加载 / 无光照数据：原版读到的方块光为 0，天空光也为 0。
+  if (!block)
+    return 0;
+  const int darkening = std::max(0, skyDarkening);
+  const auto sky = skyBrightness(pos);
+  const int effectiveSky = sky ? std::max(0, *sky - darkening) : 0;
+  return std::max(*block, effectiveSky);
+}
+
+namespace {
+int spawnChunkCoordOf(double blockCoordinate) {
+  return static_cast<int>(std::floor(blockCoordinate / 16.0));
+}
+
+// 对应 `ChunkMap.euclideanDistanceSquared`：区块中心取 `chunkX * 16 + 8`，
+// 判定 `< 128 * 128 = 16384.0`（严格小于，127.9 纳入、128.1 排除）。
+bool isWithinSpawnDistance(double playerX, double playerZ, int chunkX,
+                           int chunkZ) {
+  const double centerX = static_cast<double>(chunkX * 16 + 8);
+  const double centerZ = static_cast<double>(chunkZ * 16 + 8);
+  const double dx = centerX - playerX;
+  const double dz = centerZ - playerZ;
+  const double limit = static_cast<double>(World::kSpawnDistanceBlock) *
+                       static_cast<double>(World::kSpawnDistanceBlock);
+  return dx * dx + dz * dz < limit;
+}
+} // namespace
+
+std::vector<Entity *> World::players() const {
+  std::vector<Entity *> out;
+  for (const auto &entity : entities) {
+    if (!entity || entity->isRemoved() || !entity->isPlayer())
+      continue;
+    out.push_back(entity.get());
+  }
+  return out;
+}
+
+std::vector<Entity *> World::nonSpectatorPlayers() const {
+  std::vector<Entity *> out;
+  for (const auto &entity : entities) {
+    if (!entity || entity->isRemoved() || !entity->isPlayer())
+      continue;
+    const auto *living = static_cast<const LivingEntity *>(entity.get());
+    if (living->isSpectator())
+      continue;
+    out.push_back(entity.get());
+  }
+  return out;
+}
+
+int World::spawnableChunkCount() const {
+  // 对应 `DistanceManager.naturalSpawnChunkCounter`：该 `ChunkTracker` 的源节点是
+  // 「化整到区块坐标后存在玩家（含旁观者）的区块」，等级按切比雪夫距离 +1 传播，
+  // 只有等级 `<= 8` 的节点保留在 `chunks` 中，因此计数就是 17x17 方块并集大小。
+  std::set<std::pair<int, int>> chunks;
+  for (const auto &entity : entities) {
+    if (!entity || entity->isRemoved() || !entity->isPlayer())
+      continue;
+    const int playerChunkX = spawnChunkCoordOf(entity->position.x);
+    const int playerChunkZ = spawnChunkCoordOf(entity->position.z);
+    for (int dx = -kSpawnDistanceChunk; dx <= kSpawnDistanceChunk; ++dx)
+      for (int dz = -kSpawnDistanceChunk; dz <= kSpawnDistanceChunk; ++dz)
+        chunks.emplace(playerChunkX + dx, playerChunkZ + dz);
+  }
+  // TODO(S-4): 复用跨刻缓冲区，避免每刻构造 `std::set`。
+  return static_cast<int>(chunks.size());
+}
+
+std::vector<std::pair<int, int>> World::collectSpawningChunks() const {
+  // 对应 `ChunkMap.collectSpawningChunks`：候选区块集合来自 `getSpawnCandidateChunks`，
+  // 先要求 holder 的 `getTickingChunk()` 非空，再过滤 `anyPlayerCloseEnoughForSpawningInternal` ——
+  // 即存在 `!isSpectator()` 且 XZ 欧氏距离 `< 128` 的玩家。
+  // 本层用 `isChunkLoaded` 表达"数据已驻留"，`EntityTicking` 门控由 S-4 的票据层
+  // 在调用前施加（TODO(S-4)：接入 `TicketSourceManager` 的 entityTicking 判定）。
+  std::set<std::pair<int, int>> chunks;
+  for (const auto &entity : entities) {
+    if (!entity || entity->isRemoved() || !entity->isPlayer())
+      continue;
+    const auto *living = static_cast<const LivingEntity *>(entity.get());
+    if (living->isSpectator())
+      continue;
+    const double playerX = entity->position.x;
+    const double playerZ = entity->position.z;
+    const int playerChunkX = spawnChunkCoordOf(playerX);
+    const int playerChunkZ = spawnChunkCoordOf(playerZ);
+    for (int dx = -kSpawnDistanceChunk; dx <= kSpawnDistanceChunk; ++dx) {
+      for (int dz = -kSpawnDistanceChunk; dz <= kSpawnDistanceChunk; ++dz) {
+        const int chunkX = playerChunkX + dx;
+        const int chunkZ = playerChunkZ + dz;
+        if (!isChunkLoaded(chunkX, chunkZ))
+          continue;
+        if (isWithinSpawnDistance(playerX, playerZ, chunkX, chunkZ))
+          chunks.emplace(chunkX, chunkZ);
+      }
+    }
+  }
+  // TODO(S-4): 复用跨刻缓冲区并交给 `level.random` 洗牌（原版此处不排序）。
+  return {chunks.begin(), chunks.end()};
 }
 
 std::uint16_t World::sectionTickingBlockCountForTest(int chunkX, int sectionY,

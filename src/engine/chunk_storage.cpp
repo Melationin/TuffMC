@@ -1,6 +1,7 @@
 #include "engine/internal.hpp"
 
 #include "redstone/light/chunk_input.hpp"
+#include "redstone/worldgen/biome_source.hpp"
 
 namespace redstone {
 World::World(int minY, int maxY, int maxNeighborUpdates)
@@ -204,6 +205,9 @@ World::World(World &&other) noexcept
       fireSpreadPlayerPositions(std::move(other.fireSpreadPlayerPositions)),
       randomTickSpeed(other.randomTickSpeed),
       traceUpdates(other.traceUpdates),
+      difficulty(other.difficulty),
+      worldSpawn(other.worldSpawn),
+      skyDarken(other.skyDarken),
       randomTickStats(other.randomTickStats),
       blockTags_(std::move(other.blockTags_)),
       blockTagRevision_(other.blockTagRevision_),
@@ -1098,6 +1102,20 @@ std::string_view World::getNoiseBiome(int quartX, int quartY, int quartZ) const 
   if (idx >= biomes->palette.size())
     return "minecraft:plains";
   return biomes->palette[idx];
+}
+
+std::string_view World::getBiome(Pos pos) const {
+  // 对应 `Level.getBiome(BlockPos)` -> `BiomeManager.getBiome`：以 8 角点抖动距离最小者
+  // 选取 `4x4x4` Quart 网格上的噪声群系，而不是直接取 `pos >> 2` 的那一格。
+  // 抖动种子由世界种子的 SHA-256 前 8 字节派生（`BiomeManager.obfuscateSeed`）。
+  // TODO(S-4): getBiome 会进入每刻热路径；届时应把 `obfuscateSeed` 的结果缓存到
+  // `setSeed`（当前每次调用做一次 8 字节 SHA-256，冷路径可接受）。
+  const worldgen::BiomeManager biomeManager(worldgen::BiomeManager::obfuscateSeed(
+      static_cast<std::int64_t>(seed)));
+  return biomeManager.getBiome(
+      pos.x, pos.y, pos.z, [this](int quartX, int quartY, int quartZ) {
+        return getNoiseBiome(quartX, quartY, quartZ);
+      });
 }
 
 void World::setSectionBiomes(int chunkX, int sectionY, int chunkZ,

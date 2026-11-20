@@ -437,6 +437,21 @@ public:
   };
   void queuePortalTransfer(const Entity &entity, Pos entryPos);
   std::vector<PendingPortalTransfer> takePendingPortalTransfers();
+  // === S-0：玩家视图与候选刷怪区块枚举 ===
+  // 对应 `ServerLevel.players()`：世界里全部服务端玩家实体（含旁观者）。
+  // 返回裸指针以保证零分配；顺序与 `World::entities` 的插入顺序一致。
+  std::vector<Entity *> players() const;
+  // 刷怪专用的非旁观者玩家视图（`ChunkMap.playerIsCloseEnoughForSpawning` 排除旁观者，
+  // 局域上限 `LocalMobCapCalculator` 同样只看非旁观者玩家）。
+  std::vector<Entity *> nonSpectatorPlayers() const;
+  // 对应 `DistanceManager.getNaturalSpawnChunkCount()`：所有玩家（含旁观者）周围
+  // Chebyshev 区块距离 `<= 8` 的区块并集大小（`NaturalSpawner.SPAWN_DISTANCE_CHUNK`）。
+  int spawnableChunkCount() const;
+  // 对应 `ChunkMap.collectSpawningChunks`：候选集内仅保留存在「非旁观者玩家，且
+  // 区块中心 (`chunkX*16+8`, `chunkZ*16+8`) 到该玩家 XZ 欧氏距离 `< 128`」的区块。
+  // 结果按 (x, z) 升序排序以保证确定性（原版随后会用 `level.random` 洗牌）。
+  std::vector<std::pair<int, int>> collectSpawningChunks() const;
+
   // 对应 `EntitySectionStorage.getEntities`：仅访问与包围盒重叠的区段，结果保持区段内部插入顺序。
   std::vector<Entity *> entitiesIn(const Aabb &box) const;
   // 按位平面掩码（`EntitySectionFlag`）就地访问重叠区段内的匹配实体，回调返回 false 可提前中止。
@@ -570,6 +585,32 @@ public:
   std::vector<Vec3> fireSpreadPlayerPositions;
   int randomTickSpeed = 3;
   bool traceUpdates = false;
+  // === S-0：运行期自然刷怪（`NaturalSpawner` / `Mob.checkDespawn`）的世界级前置状态 ===
+  // 对应 `Level.getDifficulty()` / `LevelData.getDifficulty()`。
+  Difficulty difficulty = Difficulty::Normal;
+  // 对应 `LevelData.getSpawnPos()`（`level.dat` 的 `SpawnX/SpawnY/SpawnZ`）。
+  // TODO: 尚未把 `level.dat` 的出生点接线到 `World`（需要 server_worlds 层传入），
+  // 当前为原版全新世界的默认值；S-4 的「出生点 24 格禁刷圈」依赖该字段被正确设置。
+  Pos worldSpawn{0, 64, 0};
+  // 对应 `Level.getSkyDarken()`（0..15）。26.1 由 `EnvironmentAttributes.SKY_LIGHT_LEVEL`
+  // 派生：`skyDarken = (int)(15 - skyLightLevel)`。本仓库尚未实现环境属性/时间/天气，
+  // 因此这里是可显式设置、可逐刻推进的运行时状态；按时间与天气自动更新属于 TODO
+  // （见 docs/spawn/mob_spawning_implementation.md）。
+  int skyDarken = 0;
+  // 对应 `NaturalSpawner.SPAWN_DISTANCE_CHUNK` / `SPAWN_DISTANCE_BLOCK` / `MIN_SPAWN_DISTANCE`。
+  static constexpr int kSpawnDistanceChunk = 8;
+  static constexpr int kSpawnDistanceBlock = 128;
+  static constexpr int kMinSpawnDistance = 24;
+
+  void setDifficulty(Difficulty value) noexcept { difficulty = value; }
+  // `skyDarken` 的合法区间是 0..15（15 - skyLightLevel）。
+  void setSkyDarken(int value) noexcept {
+    skyDarken = value < 0 ? 0 : (value > 15 ? 15 : value);
+  }
+  // 逐刻推进天空光衰减。原版的推进来源（时间/天气）尚未实现，
+  // 因此这里只做状态推进，供夹具与后续环境属性系统调用。
+  void advanceSkyDarken(int delta) noexcept { setSkyDarken(skyDarken + delta); }
+  void setWorldSpawn(Pos pos) noexcept { worldSpawn = pos; }
   bool anyPlayerCloseEnoughForFireSpread(Pos pos) const;
   struct RandomTickStats {
     std::uint64_t chunksVisited = 0;
@@ -587,7 +628,20 @@ public:
   RandomTickStats randomTickStats;
   // 从已发布的 `LightService` 快照或持久化区块光照数据中读取局部原始总亮度 `max(block, sky)` 与方块光 `LightLayer::BLOCK`。
   std::optional<int> rawBrightness(Pos pos) const;
+  // 独立的单层读取（对应 `Level.getBrightness(LightLayer, BlockPos)`）：
+  // `blockBrightness` 只读方块光，`skyBrightness` 只读天空光。二者绝不返回合成值，
+  // 缺失光照数据时返回 `std::nullopt`（`rawBrightness` 才是 `max(block, sky)` 的合成查询）。
   std::optional<int> blockBrightness(Pos pos) const;
+  std::optional<int> skyBrightness(Pos pos) const;
+  // 对应 `LevelReader.getMaxLocalRawBrightness(pos, skyDarkening)`：
+  // `max(blockLight, skyLight - skyDarkening)`；水平坐标超出 ±30000000 时返回 15。
+  int maxLocalRawBrightness(Pos pos, int skyDarkening) const;
+  int maxLocalRawBrightness(Pos pos) const {
+    return maxLocalRawBrightness(pos, skyDarken);
+  }
+  // 对应 `Level.getBiome(BlockPos)` -> `BiomeManager.getBiome`：把方块坐标经 8 角点
+  // 抖动插值映射回 4x4x4 Quart 网格的噪声群系（3D 缩放语义，不是直接查 Quart）。
+  std::string_view getBiome(Pos pos) const;
   std::uint16_t sectionTickingBlockCountForTest(int chunkX, int sectionY,
                                                 int chunkZ) const;
   std::uint8_t sectionStorageBitsForTest(int chunkX, int sectionY,

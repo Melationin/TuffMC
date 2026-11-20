@@ -938,6 +938,104 @@ WorldMetadata::findDimension(std::string_view id) const {
 std::filesystem::path defaultRegionDirectory(const std::filesystem::path &worldDir) {
   return dimensionRegionDirectory(worldDir, "minecraft:overworld");
 }
+namespace {
+
+// `GameRuleRegistryFix` 把旧存档的规则值当成字符串读取：
+// `Boolean.parseBoolean(oldValue.asString(""))`，因此除 "true" 外一律为 false。
+// 少数手工存档会把布尔规则直接写成字节，这里同样接受。
+bool readLegacyRuleBool(const Tag &rules,
+                        std::initializer_list<const char *> names,
+                        bool &value) {
+  for (const char *name : names) {
+    const Tag *tag = rules.get(name);
+    if (!tag)
+      continue;
+    if (tag->type == 8) {
+      value = tag->text == "true";
+      return true;
+    }
+    if (tag->type == 1) {
+      if (tag->number != 0 && tag->number != 1)
+        throw nbt::Error(std::string("invalid legacy game rule ") + name);
+      value = tag->number != 0;
+      return true;
+    }
+    throw nbt::Error(std::string("invalid legacy game rule ") + name);
+  }
+  return false;
+}
+
+bool readLegacyRuleInt(const Tag &rules,
+                       std::initializer_list<const char *> names, int &value,
+                       int minValue) {
+  for (const char *name : names) {
+    const Tag *tag = rules.get(name);
+    if (!tag)
+      continue;
+    if (tag->type == 3) {
+      value = std::max(minValue, static_cast<int>(tag->number));
+      return true;
+    }
+    if (tag->type == 8) {
+      // `GameRuleRegistryFix.convertInteger` 的等价实现：旧存档把整数规则也存成字符串。
+      // 解析失败视为存档畸形并报错（原版会保留旧字符串，导致随后 `Codec.INT` 解码失败）。
+      try {
+        value = std::max(minValue, std::stoi(tag->text));
+      } catch (const std::exception &) {
+        throw nbt::Error(std::string("invalid legacy game rule ") + name);
+      }
+      return true;
+    }
+    throw nbt::Error(std::string("invalid legacy game rule ") + name);
+  }
+  return false;
+}
+
+} // namespace
+
+std::filesystem::path gameRulesPath(const std::filesystem::path &worldDir) {
+  return worldDir / "data" / "minecraft" / "game_rules.dat";
+}
+
+WorldGameRules loadWorldGameRulesFromLevel(const nbt::RootTag &levelRoot) {
+  WorldGameRules result;
+  const Tag *data = levelRoot.value.get("Data");
+  if (!data || data->type != 10)
+    return result;
+  // 26.1 filefix 之后的内联键是 `game_rules`（键名已命名空间化）；filefix 之前是 `GameRules`。
+  const Tag *rules = data->get("game_rules");
+  if (!rules || rules->type != 10)
+    rules = data->get("GameRules");
+  if (!rules || rules->type != 10)
+    return result;
+  (void)readLegacyRuleBool(*rules, {"minecraft:advance_time", "doDaylightCycle"},
+                           result.advanceTime);
+  (void)readLegacyRuleBool(*rules, {"minecraft:tnt_explodes", "tntExplodes"},
+                           result.tntExplodes);
+  (void)readLegacyRuleBool(
+      *rules, {"minecraft:water_source_conversion", "waterSourceConversion"},
+      result.waterSourceConversion);
+  (void)readLegacyRuleBool(
+      *rules, {"minecraft:lava_source_conversion", "lavaSourceConversion"},
+      result.lavaSourceConversion);
+  (void)readLegacyRuleInt(*rules,
+                          {"minecraft:random_tick_speed", "randomTickSpeed"},
+                          result.randomTickSpeed, 0);
+  (void)readLegacyRuleBool(*rules, {"minecraft:spawn_mobs", "doMobSpawning"},
+                           result.spawnMobs);
+  (void)readLegacyRuleBool(*rules,
+                           {"minecraft:spawn_monsters", "spawnMonsters"},
+                           result.spawnMonsters);
+  return result;
+}
+
+WorldGameRules loadWorldGameRules(const std::filesystem::path &path,
+                                 const nbt::RootTag &legacyLevelRoot) {
+  if (std::filesystem::exists(path))
+    return loadWorldGameRules(path);
+  return loadWorldGameRulesFromLevel(legacyLevelRoot);
+}
+
 WorldGameRules loadWorldGameRules(const std::filesystem::path &path) {
   WorldGameRules result;
   if (!std::filesystem::exists(path))
@@ -961,6 +1059,8 @@ WorldGameRules loadWorldGameRules(const std::filesystem::path &path) {
            result.waterSourceConversion);
   readBool("minecraft:lava_source_conversion",
            result.lavaSourceConversion);
+  readBool("minecraft:spawn_mobs", result.spawnMobs);
+  readBool("minecraft:spawn_monsters", result.spawnMonsters);
   if (const Tag *tickSpeed = data.get("minecraft:random_tick_speed")) {
     if (tickSpeed->type != 3 || tickSpeed->number < 0)
       throw nbt::Error("invalid game rule minecraft:random_tick_speed");
@@ -997,8 +1097,7 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
   }
   if (result.dimensions.empty())
     result.dimensions = discoverFallbackDimensions(worldDir);
-  result.gameRules = loadWorldGameRules(
-      worldDir / "data" / "minecraft" / "game_rules.dat");
+  result.gameRules = loadWorldGameRules(gameRulesPath(worldDir), root);
   result.worldClocks =
       WorldClocks::load(worldDir / "data" / "minecraft" / "world_clocks.dat");
   return result;
@@ -1589,6 +1688,58 @@ Tag makeStringTag(std::string s) {
   return t;
 }
 } // namespace
+
+namespace {
+nbt::RootTag emptyGameRulesDocument() {
+  nbt::RootTag root;
+  root.name.clear();
+  root.value.type = 10;
+  nbt::Tag version;
+  version.type = 3;
+  version.number = 4786;
+  root.value.compound["DataVersion"] = version;
+  root.value.compoundOrder.push_back("DataVersion");
+  nbt::Tag data;
+  data.type = 10;
+  root.value.compound["data"] = std::move(data);
+  root.value.compoundOrder.push_back("data");
+  return root;
+}
+} // namespace
+
+void saveWorldGameRules(const std::filesystem::path &worldDir,
+                        const WorldGameRules &rules) {
+  const std::filesystem::path path = gameRulesPath(worldDir);
+  if (!path.parent_path().empty())
+    std::filesystem::create_directories(path.parent_path());
+  nbt::RootTag document;
+  if (std::filesystem::exists(path)) {
+    const auto bytes = file(path);
+    const bool gzip =
+        bytes.size() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+    document = nbt::parseRoot(gzip ? nbt::decompress(bytes, 31) : bytes);
+    if (integer(document.value, "DataVersion") != 4786)
+      throw nbt::Error(
+          "unsupported game_rules DataVersion (expected 26.1: 4786)");
+  } else {
+    document = emptyGameRulesDocument();
+  }
+  auto &data = const_cast<Tag &>(required(document.value, "data", 10));
+  const auto writeBool = [&data](const char *name, bool value) {
+    setCompoundField(data, name, makeByteTag(value ? 1 : 0));
+  };
+  writeBool("minecraft:advance_time", rules.advanceTime);
+  writeBool("minecraft:tnt_explodes", rules.tntExplodes);
+  writeBool("minecraft:water_source_conversion", rules.waterSourceConversion);
+  writeBool("minecraft:lava_source_conversion", rules.lavaSourceConversion);
+  setCompoundField(data, "minecraft:random_tick_speed",
+                   makeIntTag(rules.randomTickSpeed));
+  writeBool("minecraft:spawn_mobs", rules.spawnMobs);
+  writeBool("minecraft:spawn_monsters", rules.spawnMonsters);
+  // game_rules.dat 是 SavedData：未建模的规则键与顶层未知字段原样保留，
+  // 因此这里只覆盖已建模键，不做整体重写。
+  replaceWithGzip(path, nbt::compress(nbt::writeRoot(document), 31));
+}
 
 bool ensureWorldDirectory(const std::filesystem::path &worldDir,
                           std::int64_t seed) {

@@ -14,6 +14,58 @@ inline constexpr int kDimensionYSize = (1 << 12) - 32; // 对应 BlockPos.PACKED
 inline constexpr int kDimensionMaxY = (kDimensionYSize >> 1) - 1;
 inline constexpr int kDimensionMinY = kDimensionMaxY - kDimensionYSize + 1;
 
+// 对应 26.1 `DimensionType.MonsterSettings#monsterSpawnLightTest` 的 `IntProvider` 取值。
+// 26.1 数据里该字段只有两种形态：
+//   * `UniformInt(min_inclusive, max_inclusive)` —— 主世界 / overworld_caves：0..7
+//   * `ConstantInt(value)`                     —— 下界：7；末地：15
+// 之所以只建模这两种形态而不引入通用 `IntProvider` 抽象，是因为
+// `DimensionType.MonsterSettings.CODEC` 的取值空间就是 `IntProviders.codec(0, 15)`，
+// 而 26.1 的全部内置维度都只用这两个 provider。
+struct MonsterSpawnLightTest {
+  // true 表示 `UniformInt`，false 表示 `ConstantInt`。
+  bool uniform = false;
+  int minInclusive = 0;
+  int maxInclusive = 0;
+
+  static constexpr MonsterSpawnLightTest uniformBetween(int minInclusive,
+                                                        int maxInclusive) {
+    return MonsterSpawnLightTest{true, minInclusive, maxInclusive};
+  }
+  static constexpr MonsterSpawnLightTest constant(int value) {
+    return MonsterSpawnLightTest{false, value, value};
+  }
+
+  // 对应 `IntProvider.sample(RandomSource)`：
+  // `UniformInt.sample` = `Mth.randomBetweenInclusive` = `nextInt(max - min + 1) + min`，
+  // `ConstantInt.sample` 恒为常量。以模板参数接收随机源，避免 dimension.hpp
+  // 反向依赖 engine_types.hpp 中的 `Random`。
+  template <class RandomT> int sample(RandomT &random) const {
+    if (!uniform || maxInclusive <= minInclusive)
+      return minInclusive;
+    return random.nextInt(maxInclusive - minInclusive + 1) + minInclusive;
+  }
+
+  // 对应 `IntProvider.maxInclusive()`：`UniformInt` 返回 `max_inclusive`，
+  // `ConstantInt` 返回其常量值（此处 `minInclusive == maxInclusive == value`）。
+  constexpr int maxValue() const noexcept {
+    return uniform ? maxInclusive : minInclusive;
+  }
+  friend bool operator==(const MonsterSpawnLightTest &,
+                         const MonsterSpawnLightTest &) = default;
+};
+
+// 对应 26.1 `DimensionType.MonsterSettings`：
+//   * `monsterSpawnLightTest`        —— 局部原始亮度上界（`Monster.isDarkEnoughToSpawn`）
+//   * `monsterSpawnBlockLightLimit`  —— 方块光硬上限（`< 15` 时才参与判定）
+// 26.1 内置值：主世界 `UniformInt(0, 7)/0`、下界 `ConstantInt(7)/15`、末地 `ConstantInt(15)/0`。
+struct MonsterSettings {
+  MonsterSpawnLightTest monsterSpawnLightTest;
+  int monsterSpawnBlockLightLimit = 0;
+
+  friend bool operator==(const MonsterSettings &,
+                         const MonsterSettings &) = default;
+};
+
 // 对齐原版 26.1 `net.minecraft.world.level.dimension.DimensionType`。
 // 集中保存维度的纵向边界、光照与环境规则，使核心模拟、存档读写与传送逻辑无需硬编码维度分支。
 struct DimensionTypeSpec {
@@ -30,6 +82,12 @@ struct DimensionTypeSpec {
   bool waterEvaporates = false;
   bool fastLava = false;
   std::string defaultClock = "minecraft:overworld";
+  // 26.1 `DimensionType.monsterSettings`。`DimensionType.MonsterSettings.CODEC` 是
+  // `dimension_type` JSON 的 `monster_spawn_light_level` / `monster_spawn_block_light_limit`
+  // 两个必填字段；本仓库尚无 `dimension_type` JSON 解析器（见 docs/spawn/
+  // mob_spawning_implementation.md 的 TODO），因此内置维度直接在下面四个
+  // `*DimensionType()` 常量里给出，自定义维度只能由调用方显式设置。
+  MonsterSettings monsterSettings;
 
   constexpr int maxY() const noexcept { return minY + height; }
   constexpr int sectionCount() const noexcept { return height >> 4; }

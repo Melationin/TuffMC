@@ -1,4 +1,4 @@
-﻿# 路线图
+# 路线图
 
 目标形态见 [AGENTS.md](AGENTS.md) 第 1 节。本文件只定义任务顺序与验收口径；**进度不写在这里**，进度只写在 [task/TASKS.md](task/TASKS.md)。
 
@@ -105,6 +105,36 @@
 - **G-2 生物群系源**：`BiomeSource` / 多层噪声 / 生物群系放置。
 - **G-3 地表规则与结构**：`SurfaceRules`、`StructurePlacement`、特征放置。
 - **G-4 种子差分**：同一 seed 下逐区块与原版对照。
+
+## 阶段 7 — 生物生成
+
+依据 [生物生成规划](docs/spawn/mob_spawning_plan.md) 与 [生物生成测试规划](docs/spawn/mob_spawning_testing_plan.md)，按 S-0 → S-4 交付核心链路（元数据 → `Mob` 基类/持久化/协议 → `SpawnPlacements`/`mobsAt` → 区块生成期 `SPAWN` → 运行期 `NaturalSpawner` + `checkDespawn`），S-5 独立后置，S-6 做综合验收。兼容性口径仍按 `AGENTS.md` 第 2 节区分源码对照、C++ CTest、原版离线探针与真实 26.1 服务端差分；未跑真实差分不得声称原版等价。
+
+- **S-0 元数据、配置与世界查询前置**
+  新增 `MobCategory` 8 分类与参数表；`EntityType` 补 `category`、`canSpawnFarFromPlayer`、`allowedInPeaceful`、`immuneTo`；`WorldgenRegistries` 解析群系 `spawners`/`spawn_costs`/`creature_spawn_probability` 与结构 `spawn_overrides`；`WorldGameRules` 增 `spawn_mobs`/`spawn_monsters`（`game_rules.dat` 读写，并兼容旧 `level.dat` 内联规则）；`DimensionTypeSpec` 增 `MonsterSettings`；`World` 补 `Difficulty`、`worldSpawn`、`skyDarken`、独立天空/方块亮度查询、`getBiome(Pos)` 与候选区块/非旁观者玩家视图。
+  依据 `MobCategory.java:6-59`、`MobSpawnSettings.java`、`NaturalSpawner.java`、`ServerChunkCache.java:320-429`、`DistanceManager.java:113-190`、`GameRules.java`、`DimensionType.java`。执行 M-01…M-04。
+
+- **S-1 `Mob` 基类、生物持久化与协议同步**
+  新增 `Mob : LivingEntity`（`persistenceRequired`、`noActionTime`、`spawnReason`、`leftHanded`，`checkDespawn`/`checkSpawnRules`/`checkSpawnObstruction`/`getMaxSpawnClusterSize`/`removeWhenFarAway`/`finalizeSpawn`）；补齐 `entity_codec_general.cpp` 的通用 `Mob` NBT 编解码并解除 `World::managedChunkPersistenceState` / `WorldChunkManager::installLoaded` 对已支持 `Mob` 与 `loaded.entities` 的拒绝；补齐 `Session::sendEntityDataValues` 的生物 `EntityDataSerializer`、真实 UUID 与 `rotate_head`。
+  依据 `Mob.java:658-808`、`EntityType.java`、`SynchedEntityData.java`、`ClientboundSetEntityDataPacket`、`ChunkStatusTasks.java` 的 `postLoadProtoChunk`。执行 E-01…E-05。AI（寻路/攻击/繁殖）与冷门变体显式 `// TODO`，不静默假装已实现。
+
+- **S-2 `SpawnPlacements` 与 `mobsAt` 判定层**
+  实现 `PlacementType`（`ON_GROUND`/`IN_WATER`/`IN_LAVA`/`NO_RESTRICTIONS`）、`isValidEmptySpawnBlock`（含 `PREVENT_MOB_SPAWNING_INSIDE`、`isBlockDangerous`）与 `BlockState::isValidSpawn`；接入 `StructureManager` 运行期包围盒查询与下界要塞 `NETHER_BRICKS` 特判；注册核心 `SpawnPlacements` 谓词表（`Monster`/`Animal`/`WaterAnimal`/`Axolotl`/`GlowSquid`/`Guardian`/`Drowned`/`Bat`/`Slime`/`Ghast`/`MagmaCube`/`Strider`/`ZombifiedPiglin`/`Piglin`/`Hoglin`/`Enderman`）。
+  依据 `SpawnPlacements.java`、`NaturalSpawner.java:64-367`、`BlockState.java`、`BlockTags.java`、`StructureSpawnOverride`。执行 P-01…P-07；未移植谓词 `// TODO` 并登记，不越权刷怪。
+
+- **S-3 区块生成期生物生成（`SPAWN` 阶段）**
+  `WorldGenRegion` 增线程安全 `addFreshEntity(nbt::Tag)`（只写中心 `ProtoChunk::entities()`）与 `getTopNonCollidingPos`/`noCollision`；实现 `NoiseBasedChunkGenerator::spawnOriginalMobs` 与 `NaturalSpawner::spawnMobsForChunkGeneration`（群系取点、几何循环、4 次游走、坐标夹紧、`CHUNK_GENERATION`）；主线程经 `promoteProtoToWorld`/`installGeneratedProtoChunk`/`installLoaded` 物化实体。
+  依据 `ChunkPyramid.java:38`、`ChunkStatusTasks.java:159-203`、`NoiseBasedChunkGenerator.java:490-498`、`NaturalSpawner.java:369-449`。执行 G-01…G-05；并行 worker 不得写 `World::entities`，保持 `writeRadius=0`。
+
+- **S-4 运行期自然刷怪与清除**
+  实现 `PotentialCalculator`、`LocalMobCapCalculator`、`SpawnState` 与 `NaturalSpawner` 的 `createState`/`getFilteredSpawningCategories`/`spawnForChunk`/`spawnCategoryFor{Chunk,Position}`；在 `World::tick` 的既有顺序（方块刻/流体刻 → `tickChunks` → 区块广播 → 方块事件 → `tickEntities`）中接入，`Mob::tick` 前执行 `checkDespawn`。
+  依据 `ServerChunkCache.java:320-429`、`ChunkMap.java:931-1025`、`NaturalSpawner.java`、`LocalMobCapCalculator.java`、`PotentialCalculator.java`。执行 N-01…N-07；无玩家场景零刷怪开销、候选列表与 `SpawnState` 跨刻复用；不改变既有红石/流体更新顺序。
+
+- **S-5 `CustomSpawner` 与 `finalizeSpawn` 细化（独立后置）**
+  `PhantomSpawner`、`PatrolSpawner`、`CatSpawner`、`VillageSiege`、`WanderingTraderSpawner` 与幼体概率、群系变体、装备、史莱姆尺寸。不阻塞 S-0～S-4；在对应 `GameRules` 与 AI 依赖到位前保持 `// TODO`。
+
+- **S-6 综合验收与性能复核**
+  按 [测试规划](docs/spawn/mob_spawning_testing_plan.md#3-ctest-目标拆分与性能门槛) 跑全量 CTest 与 10× 并发压测；在 WSL2 记录世界生成吞吐（含 `SPAWN`）与运行期 `World::tick` 基线，核对无玩家场景 0 回归、1 玩家稳态单刻开销目标 < 0.3 ms；将实测值与缺口写回 `task/TASKS.md`。不锁随机序列、不强求逐格一致，验收以硬不变量 + 统计收敛为准。
 
 ## 说明
 

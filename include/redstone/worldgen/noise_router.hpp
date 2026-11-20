@@ -14,6 +14,7 @@
 #include "redstone/worldgen/noise.hpp"
 #include "redstone/worldgen/random_source.hpp"
 #include "redstone/worldgen/structure.hpp"
+#include "redstone/mob_category.hpp"
 
 #include <array>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -103,6 +105,71 @@ struct NoiseGeneratorSettings {
   SurfaceRuleSourcePtr surfaceRule;
 };
 
+// 对应 26.1 `MobSpawnSettings.SpawnerData`：加权刷怪表中的一个条目
+//（`WeightedList<MobSpawnSettings.SpawnerData>` 的元素）。JSON 形态为扁平对象：
+// `{"type": "...", "minCount": n, "maxCount": m, "weight": w}`
+//（`Weighted.codec(MapCodec)` 把 `data` 与 `weight` 摊平到同一对象）。
+struct MobSpawnerData {
+  std::string entityType;
+  int minCount = 1;
+  int maxCount = 1;
+  int weight = 0;
+};
+
+// 对应 26.1 `MobSpawnSettings.MobSpawnCost`：势能电荷模型的每实体参数。
+struct MobSpawnCost {
+  double energyBudget = 0.0;
+  double charge = 0.0;
+};
+
+// 对应 26.1 `MobSpawnSettings` 中由群系 JSON 提供的部分
+//（`spawners` / `spawn_costs` / `creature_spawn_probability`），按群系 id 索引。
+// `spawners` 的下标是 `MobCategory` 整数值，顺序同 `MobCategory.java`；
+// 缺省类别在资产中总是显式给出空数组，因此这里无需区分「缺失」与「空表」。
+struct BiomeSpawnSettings {
+  std::array<std::vector<MobSpawnerData>, kMobCategoryCount> spawners;
+  // 键为实体资源 ID（`minecraft:enderman` 等）；只有配置了势能预算的群系才非空。
+  std::map<std::string, MobSpawnCost, std::less<>> spawnCosts;
+  // 字段缺省时取 `MobSpawnSettings.DEFAULT_CREATURE_SPAWN_PROBABILITY = 0.1F`。
+  float creatureSpawnProbability = 0.1f;
+
+  const std::vector<MobSpawnerData> &spawns(MobCategory category) const {
+    return spawners[mobCategoryIndex(category)];
+  }
+  const MobSpawnCost *spawnCost(std::string_view entityType) const {
+    const auto it = spawnCosts.find(entityType);
+    return it == spawnCosts.end() ? nullptr : &it->second;
+  }
+};
+
+// 对应 26.1 `StructureSpawnOverride.BoundingBoxType`：`piece` 匹配单个结构片段包围盒，
+// `full` 匹配整个结构包围盒。
+enum class StructureSpawnBoundingBox : std::uint8_t { Piece, Structure };
+
+constexpr std::string_view
+structureSpawnBoundingBoxName(StructureSpawnBoundingBox box) noexcept {
+  return box == StructureSpawnBoundingBox::Piece ? "piece" : "full";
+}
+
+// 对应 26.1 `StructureSpawnOverride`（`bounding_box` + `spawns`）。
+struct StructureSpawnOverride {
+  StructureSpawnBoundingBox boundingBox = StructureSpawnBoundingBox::Piece;
+  std::vector<MobSpawnerData> spawns;
+};
+
+// 对应 26.1 `StructureSpawnSettings`：结构可对 8 个类别分别给出覆盖表。
+// 之所以用 `std::optional` 而不是「空 vector」，是为了区分原版中的两种语义：
+//   * `nullopt`  —— 该类别无覆盖，`mobsAt` 回退到目标坐标的生物群系表；
+//   * 空 vector —— 该类别被显式覆盖为「禁止刷怪」（`ancient_city` / `trial_chambers` 全 8 类空表）。
+struct StructureSpawnSettings {
+  std::array<std::optional<StructureSpawnOverride>, kMobCategoryCount> overrides;
+
+  const StructureSpawnOverride *overrideFor(MobCategory category) const {
+    const auto &slot = overrides[mobCategoryIndex(category)];
+    return slot ? &*slot : nullptr;
+  }
+};
+
 struct BiomeGenerationSettings {
   std::vector<std::string> carvers;
   std::array<std::vector<std::string>, 11> features;
@@ -140,6 +207,15 @@ public:
   }
   const PlacedFeature *findPlacedFeature(std::string_view id) const;
   const ConfiguredFeature *findConfiguredFeature(std::string_view id) const;
+  // 26.1 `MobSpawnSettings` / `StructureSpawnSettings` 查询（S-0）。
+  // S-2 的 `mobsAt` / S-3 的区块生成期生成 / S-4 的 `PotentialCalculator` 直接使用这些指针。
+  const BiomeSpawnSettings *findBiomeSpawnSettings(std::string_view biomeId) const;
+  const BiomeSpawnSettings *
+  biomeSpawnSettingsById(std::uint16_t id) const noexcept {
+    return id < biomeSpawnsById_.size() ? biomeSpawnsById_[id] : nullptr;
+  }
+  const StructureSpawnSettings *
+  findStructureSpawnSettings(std::string_view structureId) const;
   bool biomeMatches(std::string_view biomeId,
                     std::string_view biomeOrTagSelector) const;
 
@@ -219,6 +295,14 @@ public:
   configuredFeatures() const {
     return configuredFeatures_;
   }
+  const std::map<std::string, BiomeSpawnSettings, std::less<>> &
+  biomeSpawnSettings() const {
+    return biomeSpawns_;
+  }
+  const std::map<std::string, StructureSpawnSettings, std::less<>> &
+  structureSpawnSettings() const {
+    return structureSpawns_;
+  }
 
 private:
   template <class T>
@@ -241,6 +325,8 @@ private:
   std::shared_ptr<const StructureTemplateCache> templateCache_;
   std::map<std::string, PlacedFeaturePtr, std::less<>> placedFeatures_;
   std::map<std::string, ConfiguredFeaturePtr, std::less<>> configuredFeatures_;
+  std::map<std::string, BiomeSpawnSettings, std::less<>> biomeSpawns_;
+  std::map<std::string, StructureSpawnSettings, std::less<>> structureSpawns_;
 
   StringHashMap<const NoiseParameters *> noiseIdx_;
   StringHashMap<const DensityNodePtr *> densityFunctionIdx_;
@@ -255,11 +341,14 @@ private:
   StringHashMap<const StructureTemplatePool *> templatePoolIdx_;
   StringHashMap<const PlacedFeature *> placedFeatureIdx_;
   StringHashMap<const ConfiguredFeature *> configuredFeatureIdx_;
+  StringHashMap<const BiomeSpawnSettings *> biomeSpawnIdx_;
+  StringHashMap<const StructureSpawnSettings *> structureSpawnIdx_;
 
   std::vector<std::string_view> biomeNames_;
   StringHashMap<std::uint16_t> biomeIdByName_;
   std::vector<const BiomeClimateProperties *> biomeClimatesById_;
   std::vector<const BiomeGenerationSettings *> biomeGenerationsById_;
+  std::vector<const BiomeSpawnSettings *> biomeSpawnsById_;
   std::size_t biomeTagStrideWords_ = 0;
   StringHashMap<std::vector<std::uint64_t>> biomeTagMasks_;
 };
