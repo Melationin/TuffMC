@@ -4310,3 +4310,46 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 未跑真实 26.1 服务端差分；结论仅到「源码对照 + C++ 回归」。
 
 实现提交：`a017fe3`。
+
+
+## 2026-11-21 生物生成 S-1：Mob 基类、持久化与协议同步
+
+**范围**
+
+按 `docs/spawn/mob_spawning_plan.md` 阶段 S-1 交付统一 `Mob` 骨架、清除规则、生物 NBT 持久化、受管区块存盘/重载与 775 协议同步；未领取 S-2 及以后。AI、逐品种 `DefaultAttributes`、装备/属性/Brain/掉落表、粒子序列化与拴绳物理显式 `// TODO(S-5)`。
+
+**源码依据**
+
+- `Mob.java:667-690`（checkDespawn）、`Mob.java:780-815`（checkSpawnRules/checkSpawnObstruction/getMaxSpawnClusterSize）、`Mob.java:1071-1083`（finalizeSpawn）、`Mob.java:373-395`（addAdditionalSaveData）。
+- `ServerLevel.java:420-421`（每实体 tick 前 checkDespawn）、`EntitySpawnReason.java`、`EntitySelector.NO_SPECTATORS`。
+- `EntityDataSerializers` 26.1 导出 `assets/protocol775/entity_data_serializers.tsv`（43 项）、`ServerEntity.java` rotate_head 门控。
+
+**改动文件**
+
+- 新增 `include/redstone/entity/mob.hpp`、`src/entity/mob.cpp`、`tests/mob_spawning_tests.cpp`。
+- `entity.hpp`/`living_entity.hpp`/`living_entity.cpp`：`Entity::checkDespawn` 虚函数、`yHeadRot`、`isEffectiveAi` 门控。
+- `world_entities.cpp`：tick 前清除、生物快照；`chunk_storage.cpp`：受支持 Mob 放行；`residency_persistence.cpp`：主线程物化与乘客树。
+- `entity_codec.hpp`/`entity_codec.cpp`/`entity_codec_general.cpp`：`GeneralEntityData` + Mob 编解码（未知字段显式拒绝）。
+- `session.hpp`/`session_tracking.cpp`：序列化器补齐、真实持久化 UUID、`rotate_head`。
+- 测试扩展：`entity_codec_tests.cpp`（zombie 改判 Mob、未建模实体仍 Unsupported）、`world_chunk_manager_tests.cpp`（E-04）。
+
+**测试与构建**
+
+- Release 构建通过；完整 CTest **66/66 通过**（新增 `mob_spawning`）。
+- E-01：PEACEFUL、128/64 格瞬清、32 格 noActionTime 归零、200 只 64 格外 1000 刻统计清除 139、30 格对照组 0、tickEntities 集成。
+- E-02：持久化/骑乘/拴绳在 208 格 1000 刻 0 清除，无豁免对照必须清除。
+- E-03：cow/zombie/glow_squid/zombified_piglin 往返、骑乘树、GeneralEntityData 与 item 混排、未支持显式 Unsupported。
+- E-04：含 cow+passenger+zombie 的受管区块撤票卸载写回、重载数量与属性一致；ArmorStand 仍显式阻断。
+- E-05：43 个序列化器 id/名称对账、add_entity 使用真实 UUID、set_entity_data/rotate_head/remove_entities 严格解帧、零 ProtocolError。
+- 支持集合由资产派生（55 种），测试双向断言，防止手工漏项。
+
+**明确没有做**
+
+- AI（sensing/goal/target/navigation/move/look/jump/customServerAiStep）未实现，生物只推进重力/碰撞/流体/伤害。
+- 逐品种生命值/攻击力未移植（全部 20 HP）；`finalizeSpawn` 的 SpawnGroupData、装备、掉落表未做。
+- 生物 NBT 只建模白名单字段；真实原版存档中的 Attributes/ArmorItems/Brain 等会被显式拒绝（不静默降级）。
+- `NoActionTime` 为便于往返额外持久化，原版不保存该字段（已注明偏差）。
+- `Particle`/`Particles` 序列化器显式抛错；`ResolvableProfile` 仅 Partial 形式。
+- 未跑真实 26.1 服务端差分，结论仅到「源码对照 + C++ 回归」。
+
+实现提交：`45dd189`。
