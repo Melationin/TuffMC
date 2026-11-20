@@ -4270,3 +4270,43 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 未把 @BT@templatePools_@BT@ 存储改为 node_hash_map（lookup 已走索引，无运行时收益）。
 - 未修复 @BT@chunk_generation@BT@ 的既有时序竞态。
 - 未提交 commit。
+
+
+## 2026-11-21 生物生成 S-0：元数据、配置与世界查询
+
+**范围**
+
+按 `docs/spawn/mob_spawning_plan.md` 阶段 S-0 交付刷怪基础设施：8 类 `MobCategory`、157 种 `EntityType` 的 category/canSpawnFarFromPlayer/allowedInPeaceful/immuneTo、群系 `spawners`/`spawn_costs`/`creature_spawn_probability` 与结构 `spawn_overrides` 解析、`spawn_mobs`/`spawn_monsters` 规则与 `game_rules.dat` 读写、维度 `MonsterSettings`，以及 `World` 的难度/出生点/天空暗化/双层亮度/`getBiome(Pos)`/玩家视图/候选刷怪区块查询。未领取 S-1 及以后。
+
+**源码依据**
+
+- `MobCategory.java:6-59`、`EntityType.java` 全部 157 条 `register(...)`、`MobSpawnSettings.java:26-42`、`StructureSpawnOverride.java`。
+- `DimensionTypes.java:56/77/113/144`（MonsterSettings）、`Monster.java:86-119`（`isDarkEnoughToSpawn`/`checkMonsterSpawnRules`）。
+- `GameRules.java:77-78`、`GameRuleRegistryFix.java:62-63`、`LevelDatToSavedDataFileFix.java:71,92`。
+- `NaturalSpawner.java:64`（MAGIC_NUMBER）、`DistanceManager.java:162-164,200-252`、`ChunkMap.java:931-943,1001-1008,1019-1025`、`BiomeManager.java`。
+
+**改动文件**
+
+- 新增 `include/redstone/mob_category.hpp`、`tests/mob_spawning_metadata_tests.cpp`、`docs/spawn/mob_spawning_implementation.md`。
+- `include/redstone/engine_types.hpp`、`src/entity/entity_type_registry.cpp`：EntityType 末尾 4 字段 + 157 行并行元数据表（长度不符抛异常）。
+- `include/redstone/worldgen/noise_router.hpp`、`src/worldgen/noise_router.cpp`：刷怪表解析与按名称/稠密 id 查询；`nullopt` 表示无结构覆盖，空表表示显式禁刷。
+- `include/redstone/storage.hpp`、`src/storage.cpp`：两条规则、`game_rules.dat` 保留未知字段写回、旧 `level.dat` 内联规则只读回退。
+- `include/redstone/dimension.hpp`、`src/dimension.cpp`：`MonsterSpawnLightTest`/`MonsterSettings` 与四个内置维度。
+- `include/redstone/engine.hpp`、`src/engine/random_tick_world.cpp`、`src/engine/chunk_storage.cpp`：世界前置查询。
+- `CMakeLists.txt`：注册 `mob_spawning_metadata` 并传 `assets/worldgen26_1`。
+
+**测试与构建**
+
+- Release 构建通过（本次改动文件 0 新增警告）；`mob_spawning_metadata` 0.07 s 通过，覆盖 M-01～M-04。
+- 独立复跑完整 CTest：**65/65 通过**（基线 64/64，新增一项）。
+- 额外硬断言：`collectSpawningChunks` 排除未加载区块（`(1,0)` 负对照）、旁观者只计入 `spawnableChunkCount` 不产生候选、独立天空/方块光查询不等于合成值、`UniformInt(0,7)` 覆盖全部 8 个取值。
+
+**明确没有做**
+
+- `SpawnerData` 的 MISC→PIG 替换、`WeightedList` 总权重 0 判定（S-4 抽样时补）。
+- `dimension_type` JSON 解析器（仓库本无，assets 无该目录）；自定义维度需调用方显式构造 `MonsterSettings`。
+- `level.dat` 的 `SpawnX/Y/Z` 未接线到 `World::worldSpawn`；`skyDarken` 尚无时间/天气自动推进。
+- `collectSpawningChunks` 的 EntityTicking 票据门控与跨刻缓冲复用留给 S-4；`getBiome` 的 `obfuscateSeed` 未缓存。
+- 未跑真实 26.1 服务端差分；结论仅到「源码对照 + C++ 回归」。
+
+实现提交：`a017fe3`。
