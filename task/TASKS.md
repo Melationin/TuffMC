@@ -4512,3 +4512,33 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 静态表 JAR 对拍（可选项）未做。
 
 实现提交：`05ad5d1`。
+
+
+## 2026-11-21 S-3b：区块生成期光照默认改为同步
+
+**范围**
+
+按用户决定把 `asyncWorldGenLight` 默认从 true 改为 false，使 `Light` 阶段在生成 worker 内联算光，`SPAWN` 阶段默认能读到本区块亮度并产出 CREATURE；显式 async 模式保留但按原语义 fail-closed。
+
+**改动文件**
+
+- `include/redstone/chunk_map.hpp`、`server_worlds.hpp`、`world_chunk_manager.hpp`、`worldgen/chunk_generator.hpp`：默认值与注释改为同步。
+- `src/net/server_main.cpp`：默认同步；新增 `--async-worldgen-light`，保留 `--sync-worldgen-light` 作兼容确认。
+- `benchmarks/worldgen_throughput_benchmark.cpp`：默认同步，新增 `--async-light`；`--light`/`--fly-bench` 要求显式 `--async-light`。
+- `tests/chunk_generation_tests.cpp`（默认断言改为 false）、`tests/worldgen_scheduler_tests.cpp`（异步用例显式开启）、`tests/world_chunk_manager_tests.cpp`（并行 CTest 下等待 I/O 的正确性超时从 5/8 s 放宽到 30 s，standalone 仍 <1 s）。
+- `PLAN.md` 的 S-3b 条目改为「默认路径已解决」；`docs/spawn/mob_spawning_implementation.md` 的 S-3/S-6 边界同步更新。
+
+**验证**
+
+- 默认基准 `--spawn-mobs`（size 8）：`entities=2 entity_chunks=1 no_light_chunks=0`，证明默认配置下 SPAWN 真的读到光照并产出生物。
+- 显式 `--async-light`：`entities=0 entity_chunks=0 no_light_chunks=64`，fail-closed 行为保留且可观察。
+- 完整 CTest 在默认切换后连续两次 **69/69 通过**（首次切换时 `world_chunk_manager` 在 `-j24` 下因 CPU 饥饿超时，放宽纯等待超时后稳定；未改任何断言语义）。
+- 生成期吞吐与运行期开销的 S-6 数据仍以显式 `--sync-light` 记录，未被本次默认切换重测；默认模式等价于该同步路径。
+
+**明确没有做**
+
+- 显式 async 模式下仍没有延迟 SPAWN（把 SPAWN 推迟到光照发布之后）；该路径继续 fail-closed。
+- 未重跑 S-6 的 12 组吞吐 A/B；默认切换不改变同步路径代码，只是把它设为默认。
+- 未做真实 26.1 服务端差分。
+
+实现提交：`b55e58f`。
