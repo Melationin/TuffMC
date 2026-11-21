@@ -4474,3 +4474,41 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 未跑真实 26.1 服务端差分；S-3b（异步光照下区块生成期不产出）仍未修复。
 
 实现提交：`d98798c`。
+
+
+## 2026-11-21 生物生成 S-6：综合验收与性能复核
+
+**范围**
+
+按 `docs/spawn/mob_spawning_testing_plan.md` 第 3 节验收 S-0～S-4 已实现子集：全量 CTest、7 目标 10× 压测、世界生成吞吐 A/B（SPAWN 开/关）、运行期刷怪单刻开销；S-5 与 S-3b 不在本任务内。
+
+**源码/基准依据**
+
+- `ServerChunkCache.java:320-430`、`NaturalSpawner.java`、`PotentialCalculator.java`、`LocalMobCapCalculator.java`（S-4 已对照）。
+- 吞吐基准使用固定资产 `assets/worldgen26_1`、固定 seed `849201745213`、size 30 × 24 线程、Release + jemalloc。
+- 运行期基准使用 N-01 暗室平板（7 区块、1 非旁观者玩家、预热到 MONSTER 全局上限）。
+
+**改动文件**
+
+- `benchmarks/worldgen_throughput_benchmark.cpp`：新增 `--spawn-mobs` / `--no-spawn-mobs` / `--sync-light`；计时窗口外打印 `entities/entity_chunks/no_light_chunks`。默认不传开关时行为不变。
+- 新增 `benchmarks/natural_spawn_benchmark.cpp`（1 玩家稳态 + 无玩家零开销硬断言）；`CMakeLists.txt` 注册。
+- `docs/spawn/mob_spawning_implementation.md`：S-6 章节（环境、逐组数据、门槛结论、已知缺口、结论分级）。
+
+**实测结果**
+
+- 世界生成 A/B（sync-light，12 组交错 × 900 区块）：A（spawn 关）wall 中位 4122.7 ms、cpu 中位 96880.8 ms；B（spawn 开）wall 中位 3926.1 ms、cpu 中位 92327.4 ms；B 相对 A 中位 wall −4.77%、cpu −4.70%、吞吐 +4.99%，10/12 组 B 更快。单组 g10 −5.90% 已照实记录；run-to-run 极差 ±15%，SPAWN 工作量低于基准分辨率，**不能据此声称 SPAWN 零成本**。
+- 默认 async 光照对照（6 组 × 900 区块）：`--spawn-mobs` 全部 `entities=0`、`no_light_chunks=900/900`，S-3b 缺口可观察。
+- 运行期（1000 刻 ×3）：mean 69.81/73.02/69.27 µs，median 65.29/68.56/65.73 µs，P95 101.76–108.47 µs，均值/中位/P95 均 < 0.3 ms；单刻 max 519–750 µs（成簇刷出 tick）单独记录未剔除。无玩家 mean 13.5–15.8 ns，`state_builds/candidates/chunks_visited/spawned` 全 0。
+- 完整 CTest **69/69 通过**（45.43 s，受用户外部负载影响）；7 目标连续 10 轮 **10/10 全绿**（17.5–21.1 s/轮），无重跑。
+- 另一台负载下独立复验：`natural_spawn_benchmark` PASS（1 玩家 mean 80.8 µs / median 75.3 / P95 115.9；无玩家 14 ns），7 目标 1 轮 7/7。
+
+**明确没有做 / 边界**
+
+- **S-3b 未修复**：默认 async 光照下区块生成期 `SPAWN` 不产出 CREATURE；S-6 只是把该事实固定为可观察数据。
+- **S-5 未做**：CustomSpawner、幼体/群系变体/装备/DifficultyInstance、逐品种属性与 AI。
+- **真实 26.1 服务端差分未做**：所有结论为源码对照 + C++ 回归 + 本机基准，不能声称原版等价。
+- `--sync-light` 是为验收引入的显式模式，不是服务端默认；默认仍是 async。
+- `createState` 的 FULL、EntityTicking、WorldBorder 仍为近似；运行期基准为单维度、无网络/存档/光照服务的 C++ 夹具。
+- 静态表 JAR 对拍（可选项）未做。
+
+实现提交：`05ad5d1`。
