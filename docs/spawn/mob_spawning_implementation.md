@@ -1019,3 +1019,283 @@ cd build && ctest --output-on-failure                    # 68/68 通过
   `testDynamicChunksAreRejected`：旧断言要求「带 `entities` 的区块一律拒绝」，
   与 S-3 的物化要求冲突；现在仍拒绝**结构非法**的实体标签（缺少 UUID/Pos），
   只把期望的诊断字符串改成了新的结构校验原因。
+
+
+---
+
+# 生物生成 S-4 实施记录（运行期自然刷怪与清除）
+
+> **状态**：S-4 已实现。本文只描述 **当前已实现边界**；S-5 的目标不写成已完成。
+> **依据**：只读 26.1 Java 源码 /home/zhddsj/cpp/net/minecraft 与导出数据包
+> assets/worldgen26_1。
+> **结论分级**（同 AGENTS.md 第 2 节最后一条）：
+> - 「源码对照」= 逐方法/逐公式对照 26.1 Java 源码，但未与原版服务端做运行时差分；
+> - 「C++ 回归」= 由 natural_spawner CTest 硬断言/统计收敛覆盖；
+> - 「未做差分」= 没有跑过真实 26.1 服务端对照，**不能**声称原版等价。
+
+## 1. S-4 交付边界一览
+
+| 子项 | 交付 | 覆盖级别 |
+|---|---|---|
+| 1. PotentialCalculator | addCharge / getPotentialEnergyChange（同点 +INF、乘新 charge） | 源码对照 + C++ 回归（N-03） |
+| 2. LocalMobCapCalculator | 每非旁观者玩家 128 格 XZ 内同类计数、任一未满即可刷、无玩家不刷 | 源码对照 + C++ 回归（N-02） |
+| 3. SpawnState | 全局/局域上限、rough biome spawn cost、afterSpawn 电荷/计数 | 源码对照 + C++ 回归（N-01/N-03/N-04） |
+| 4. createState | 单遍 World::entities、跳过持久化/骑乘/拴绳与 MISC、Quart 直查 rough biome | 源码对照 + C++ 回归（N-01/N-03） |
+| 5. getFilteredSpawningCategories | friendlies/enemies/persistent(%400)/MISC 过滤 + 全局上限 | 源码对照 + C++ 回归（N-04） |
+| 6. spawnForChunk / spawnCategoryFor{Chunk,Position} | 3 组漂移、24 格圈、最近玩家、mobsAt、SpawnPlacements、簇上限 | 源码对照 + C++ 回归（N-01/N-05） |
+| 7. World::tick 接入 | tickChunks 最前面（随机刻之前）、无玩家零分配提前返回、候选洗牌 | 源码对照 + C++ 回归（N-06） |
+| 8. 运行期光照门控 | LightService 未发布光照的区块跳过并计数；离线缺失按 0 | 源码对照 + C++ 回归（N-07） |
+| 9. 可观察统计 | World::naturalSpawnStats（ticks/stateBuilds/candidates/spawned/skipped*/分类计数） | C++ 回归 |
+| 10. 规则接线 | World::spawnMobs / spawnMonsters / spawnRegistries，由 server_worlds 注入 | 源码对照 |
+| 11. 测试 | tests/natural_spawner_tests.cpp（CTest natural_spawner，N-01~N-07） | C++ 回归 |
+| 12. 文档 | 本节 | — |
+
+性能实测（本机 WSL2，Release）：
+- 无玩家：每刻自然刷怪段 **13~17 ns**（1000 刻平均），0 次 SpawnState、0 次候选收集；
+- 1 玩家、暗室平板达到全局上限后的稳态：每刻刷怪段 **约 81~99 µs**（60 刻平均），
+  仍远低于 S-6 的 0.3 ms 目标，但这是 C++ 夹具数据，不是与原版的性能对跑。
+
+## 2. 逐项实现说明
+
+### 2.1 PotentialCalculator（子项 1）
+
+文件：include/redstone/worldgen/natural_spawner.hpp、src/worldgen/natural_spawner.cpp。
+逐行对照 world/level/PotentialCalculator.java：
+
+- addCharge(pos, charge) 仅在 charge != 0.0 时记录 PointCharge；
+- getPotentialEnergyChange(pos, charge) 在 charge == 0.0 时直接返回 0.0；
+- 否则对全部点电荷累加 charge_i / sqrt(distSqr)，distSqr 为 BlockPos 整数坐标差平方和；
+  同一点（distSqr == 0）的单项为 +INF（Double.POSITIVE_INFINITY），最后整体乘以
+  新的 charge。因此同点永远超出任何有限 energyBudget，而 0 电荷查询恒为 0。
+- 容器为 std::vector<PointCharge>，clear() 保留容量，供跨刻复用。
+
+### 2.2 LocalMobCapCalculator（子项 2）
+
+逐行对照 world/level/LocalMobCapCalculator.java：
+
+- reset(world) 快照当前全部非旁观者玩家（ServerPlayer::isSpectator），并清空/保留
+  每玩家 8 类计数 vector；玩家快照与计数容量跨刻复用。
+- addMob(chunkX, chunkZ, category)：对每个「区块中心 (cx*16+8, cz*16+8) 到玩家
+  XZ 欧氏距离平方 < 16384.0」的非旁观者玩家计数 +1，与
+  ChunkMap.playerIsCloseEnoughForSpawning 同一判据（127.9 纳入、128.1 排除），
+  并排除旁观者。
+- canSpawn(category, chunk)：附近任一非旁观者玩家该类别计数 <
+  MobCategory.max 即 true；附近没有非旁观者玩家返回 false。
+
+**与原版的差异（已在头文件注释）**：原版用 playersNearChunk 缓存每个区块的
+附近玩家列表；本实现每次按玩家快照 O(P) 现算，不维护区块到玩家的缓存。
+这样稳态 tick 不新增容器状态；在线玩家数为个位数时开销可忽略，S-6 会实测。
+
+### 2.3 SpawnState 与 createState（子项 3~4）
+
+SpawnState 字段与 NaturalSpawner.SpawnState 对齐：spawnableChunkCount、8 类计数、
+PotentialCalculator、LocalMobCapCalculator、lastCheckedPos/lastCheckedType/lastCharge。
+
+- **createState / createStateInto**：单遍遍历 World::entities。
+  1. Mob 且（isPersistenceRequired() || requiresCustomPersistence()）→ 跳过；
+  2. category == MISC → 跳过；
+  3. 实体位置所属区块未加载 → 跳过（对应 getFullChunk 未命中时回调不执行，
+     此时既不计电荷、也不计局域/全局计数）；
+  4. rough biome = **World::getNoiseBiome** 的 Quart 直查，而不是 getBiome(Pos)
+     （后者是 BiomeManager 3D 抖动，两者可以不同）。取点按 ChunkAccess.getNoiseBiome
+     的语义复现：Y 取 pos.y >> 2，X/Z 用 (pos >> 2) & 3 再加回目标区块 quart 原点，
+     因此与「区块对象内的局部坐标」一致；
+  5. 该群系为该实体类型配置了 spawn_costs → addCharge；
+  6. 实体是 Mob → LocalMobCapCalculator.addMob（原版只对 Mob 计局域上限）；
+  7. 8 类计数 +1。
+- SpawnState 以引用持有 LocalMobCapCalculator（原版按值持有），用于跨刻复用；
+  调用方必须保证 calculator 生命周期覆盖 state（World 的 scratch 与测试均满足）。
+
+**canSpawn(type, pos, chunkX, chunkZ)**：用目标区块的 rough biome 查 spawnCost；
+没有配置则 charge=0、直接允许；否则校验潜在能量变化 <= energyBudget，并缓存
+lastCheckedPos/lastCheckedType/lastCharge 供 afterSpawn 复用（对应源码的三个字段）。
+
+**afterSpawn(mob, chunkX, chunkZ)**：
+- 位置/类型与上次 canSpawn 相同则复用 charge，否则重新按目标区块 rough biome 计算；
+- addCharge(mob.blockPosition(), charge)；
+- 8 类计数 +1；
+- LocalMobCapCalculator.addMob(**mob 自身所在区块**的 ChunkPos.containing(pos), category)。
+
+**canSpawnForCategoryGlobal**：count < max * spawnableChunkCount / 289（严格小于，
+与 S-0 的 mobCategoryWithinGlobalCap 等价但按源码写法）。MISC 的 max=-1 自然恒 false。
+
+**canSpawnForCategoryLocal**：委托 LocalMobCapCalculator.canSpawn。
+
+### 2.4 类别过滤（子项 5）
+
+getFilteredSpawningCategories 逐字复刻 NaturalSpawner.getFilteredSpawningCategories：
+
+- 遍历 MobCategory.values() 但排除 MISC；
+- (spawnFriendlies || !isFriendly) && (spawnEnemies || isFriendly) &&
+  (spawnPersistent || !isPersistent) && canSpawnForCategoryGlobal；
+- World::tickNaturalSpawning 传参：spawnFriendlies = true；
+  spawnEnemies = difficulty != Peaceful && spawnMobs && spawnMonsters
+  （对应 ServerLevel.isSpawningMonsters + ServerChunkCache.spawnEnemies）；
+  spawnPersistent = gameTime % 400 == 0。
+- 输出型重载复用调用方 vector。
+
+### 2.5 刷怪调用链（子项 6）
+
+严格对照 NaturalSpawner.java:64-367：
+
+- **spawnForChunk**：对每个类别先 canSpawnForCategoryLocal(category, chunkPos)，
+  再 spawnCategoryForChunk。
+- **spawnCategoryForChunk**：getRandomPosWithin（x/z 区块内 nextInt(16)，top =
+  WORLD_SURFACE 高度图 firstAvailable + 1，y = randomBetweenInclusive(minY, top)）；
+  y >= minY + 1 才继续。
+- **spawnCategoryForPosition**：
+  - 目标区块的起始方块为红石导体（这里用位置敏感的 isCollisionShapeFullBlock 表达，
+    MOVING_PISTON 走动态形状）时整段跳过；
+  - 3 组；每组 x/z 从 start 开始，max = ceil(nextFloat() * 4)；
+  - 每次 nextInt(6) - nextInt(6) 漂移，pos=(x, yStart, z)；
+  - 最近非旁观者玩家（距离基准 (x+0.5, yStart, z+0.5)，不设上限）；
+  - isRightDistanceToPlayerAndSpawnPoint：distSqr <= 576 拒绝；世界出生点方块中心
+    (x+0.5, y+0.5, z+0.5) 到 (x+0.5, yStart, z+0.5) 的距离 < 24 拒绝；目标区块
+    就是本区块，或 canSpawnEntitiesInChunk（entityTickPositionReady + 默认世界边界）；
+  - 首次需要时 getRandomSpawnMobAt：WATER_AMBIENT 在
+    #minecraft:reduced_water_ambient_spawns 群系下 nextFloat() < 0.98 拒刷；否则
+    mobsAt(...).getRandom(world.random)（结构覆盖优先级沿用 S-2）；
+  - isValidSpawnPostitionForType：MISC 拒绝；非 canSpawnFarFromPlayer 且
+    distSqr > despawnDistance^2 拒绝；canSummon 与 mobsAt(...).contains 拒绝；
+    SpawnPlacements.isSpawnPositionOk / checkSpawnRules(NATURAL) /
+    World::noCollision(spawnAabb(x+0.5, y, z+0.5)) 拒绝；
+  - SpawnState.canSpawn（对应 extraTest）；
+  - createMob（失败即整段 return，与原版 getMobForSpawn 返回 null 一致）；
+  - snapTo(x+0.5, yStart, z+0.5, nextFloat()*360, 0)；
+  - isValidPositionForMob：远距离 + removeWhenFarAway，或
+    mob.checkSpawnRules + mob.checkSpawnObstruction；
+  - finalizeSpawn(world, NATURAL)、world.addEntity、state.afterSpawn；
+  - clusterSize >= spawnClusterSize(type) 时 return；isMaxGroupSizeReached(groupSize)
+    时 break。
+- 复用 S-3 的 spawnAabb / spawnDimensionsScale / getTopNonCollidingPos 语义；
+  运行期新增 World 版 getTopNonCollidingPos（高度图 +1、hasCeiling 两段下扫、
+  adjustSpawnPosition），没有伪造 WorldGenRegion。
+
+### 2.6 World::tick 接入与阶段序（子项 7）
+
+- World::tickChunks() 的**最前面**调用 tickNaturalSpawning()，位置对应
+  ServerChunkCache.tickChunks 的 tickSpawningChunks 先于 forEachBlockTickingChunk。
+  因此它也在「randomTickSpeed <= 0 或无随机刻区块」的提前返回之前，阶段序保持：
+  方块刻 → 流体刻 → tickChunks（先刷怪、后随机刻）→ 区块广播 → 方块事件 → tickEntities。
+- tickEntities 中的 Mob::checkDespawn 未改动、未重复接入。
+- 无玩家 / spawnMobs=false / spawnRegistries==nullptr 时直接计数并返回，
+  不创建 scratch、不建 SpawnState、不收集候选区块（N-06 断言 0 次）。
+- 有玩家时：spawnableChunkCountInto（复用 key vector + sort/unique，含旁观者）→
+  createStateInto（复用 SpawnState / LocalMobCapCalculator）→ 类别过滤（复用 vector）
+  → collectSpawningChunksInto（复用 vector）→ Util.shuffle 等价洗牌
+  （i 从 size 递减，swapTo = random.nextInt(i)）→ 逐块 canSpawnEntitiesInChunk /
+  光照门控 / spawnForChunk。
+- World::naturalSpawnStats 记录 ticks、skippedNoPlayers、skippedDisabled、
+  skippedNoRegistries、stateBuilds、spawnableChunkCount、candidates、categories、
+  chunksVisited、chunksSpawned、skippedNoLight、skippedNotEntityTicking、spawned、
+  每类别 spawn 计数与 lastTickNs。
+- 规则注入：World::spawnMobs / spawnMonsters / spawnRegistries 由
+  ServerWorldSet::open 从 WorldGameRules 与 worldgenRegistries_ 注入一次；
+  运行期绝不重读 game_rules.dat。
+
+### 2.7 运行期光照（子项 8）
+
+- 谓词层（S-2）在 skyBrightness/blockBrightness 无数据时返回 nullopt，并按 0 处理
+  （fail-closed：暗环境允许怪物规则，绝不伪造亮度）。
+- spawnChunkLightPublished：
+  - 未启用 LightService（离线/同步夹具）：返回 true，缺失亮度按「未照明 = 0」继续；
+  - 启用 LightService：只有 chunkStatus.loaded && complete 才允许刷怪；
+    尚未发布光照的区块被跳过并计入 skippedNoLight（N-07 的 paused 阶段可观察）。
+- 刷怪路径绝不同步等待光照、不扫描区段；N-07 的等待只发生在测试夹具显式
+  flushAndWait 时。
+
+### 2.8 测试（子项 11）
+
+文件：tests/natural_spawner_tests.cpp（CTest natural_spawner，参数 assets/worldgen26_1）。
+全部为真实行为断言；随机部分用同夹具多刻统计收敛，不锁随机序列。
+
+- **N-01 全局上限**：7 个暗室平板区块 + 1 名玩家（spawnableChunkCount=289，上限 70）。
+  跑 200 刻后 MONSTER 达到 70（允许原版单批余量 +4：类别上限每刻只在过滤时检查一次，
+  单区块一次 spawnCategoryForPosition 还能再出一簇），随后 60 刻 0 新增；
+  预置 70 只后 100 刻 0 新增；70 只持久化怪不占上限，普通怪仍能刷出。
+- **N-02 多人局域上限**：A(8.5)/B(208.5)/旁观者(408.5)。A 旁 70 只后 A 专属区域
+  （距 B >=128 的 x<80）0 新增，B 旁 61 只，旁观者区域 0。并直接断言
+  SpawnState.canSpawnForCategoryLocal 对 A 满/B 空/旁观者-only 的三种结果。
+- **N-03 势能电荷**：纯计算同点 +INF、距离 1 能量 0.49、距离 4 能量 0.1225、0 电荷
+  短路；soul_sand_valley 下 createState 记录现存 enderman 的 0.7 charge，同点/距离 2
+  拒绝、距离 4 恢复；afterSpawn 追加电荷后同点再次拒绝；plains（无 spawn_costs）
+  同点允许。
+- **N-04 门控**：类别表断言 CREATURE 只在 spawnPersistent=true 出现、spawnEnemies=false
+  时无 MONSTER；PEACEFUL 与 spawnMonsters=false 各跑 100 刻 MONSTER 0 刷出；
+  spawnMobs=false 跑 20 刻 0 刷出且 stateBuilds=0；草地 + 持久化天空光夹具下
+  逐刻断言只有 gameTime%400==0 的那一 tick 允许 CREATURE，并取得 12 只产出。
+- **N-05 禁刷圈**：仅 24 格内区块跑 300 刻 0 刷出；加载 28 格外区块后恢复；
+  世界出生点 24 格内跑 300 刻 0 刷出，移走出生点后恢复；
+  entityTickPositionReady 排除区块 (2,0) 时 skippedNotEntityTicking>0 且该区块 0 只。
+- **N-06 阶段序与零开销**：randomTickSpeed=0（随机刻提前返回路径）下仍能刷怪，
+  新增 Mob 在同一 tick 的 tickEntities 中 tickCount==1、noActionTime>=1
+  （证明刷怪先于实体刻）；无玩家 1000 刻 stateBuilds=0、candidates=0、spawned=0，
+  刷怪段平均 13~17 ns/刻。
+- **N-07 异步光照**：startPausedForTesting 的 LightService + 14x14 石制暗室。
+  光照未发布时 5 刻 skippedNoLight>0 且 0 刷出；resume + flush 后暗室 sky/block
+  light 均为 0，跑 200 刻产出 79 只（含暗室内部）；四角火把 + 重算光照后，
+  暗室体积内 40 刻 0 新增。屋顶露天表面的史莱姆属于原版 slime chunk + y<40
+  规则（该谓词不做光照检查），不作为「火把停刷」判据。
+
+运行结果：
+
+    cmake --build build -j8
+    ./build/natural_spawner_tests assets/worldgen26_1     # 0.56 s，N-01..N-07 全部通过
+    cd build && ctest --output-on-failure                 # 69/69 通过（约 56 s）
+
+natural_spawner 已加入 CMakeLists.txt 的测试名单并注入 assets/worldgen26_1，
+仓库测试总数由 68 增至 69。
+
+## 3. 明确没做的部分（含影响与 TODO 位置）
+
+1. **inhabitedTime / tickThunder**：26.1 tickSpawningChunk 在刷怪前做
+   chunk.incrementInhabitedTime(timeDiff) 与 tickThunder(chunk)；本仓库没有
+   inhabitedTime 与天气系统，因此跳过这两步（src/worldgen/natural_spawner.cpp 的
+   tick 循环处 TODO(S-6)）。影响：刷怪与雷暴/居住时间的耦合尚未建模。
+2. **spawnMobs=false 时不构建 SpawnState**：原版仍会 createState 再得到空类别表；
+   这里直接提前返回（无任何可观察刷怪差异）。影响：若 S-6 需要 lastSpawnState
+   诊断，需要把这条捷径改回原版顺序。
+3. **createState 的 FULL 状态门控**：当前用 isChunkLoaded 代表「FULL 已安装」，
+   未区分生成中/仅数据驻留的区块（TODO(S-6)）。
+4. **LocalMobCapCalculator 未缓存区块->玩家列表**：O(P) 现算（见 2.2）。
+5. **spawnChunkLightPublished 的离线语义**：未启用 LightService 时返回 true，
+   由 S-2 的「未照明 = 0」兜底；只有启用 LightService 时才把未发布区块视为不可刷。
+6. **EntityTicking 门控是近似**：用 World::entityTickPositionReady 钩子表达
+   DistanceManager.inEntityTickingRange + entityManager.canPositionTick，
+   WorldBorder 用内置默认边界（两块角点检查），没有自定义世界边界。
+7. **getMaxSpawnClusterSize 走 S-2 的 spawnClusterSize 表**：S-1 的 Mob 虚函数仍
+   统一返回 4；TODO(S-5) 把逐品种覆写并回 Mob，避免两张表分叉。
+8. **finalizeSpawn 缺少 DifficultyInstance**：原版传
+   level.getCurrentDifficultyAt(mob.blockPosition())，本仓库 finalizeSpawn 只用
+   world.random（TODO(S-5)）。影响：难度驱动的装备/属性等尚未生效。
+9. **loadLevel 的 worldSpawn 未接线**：S-0 遗留；出生点 24 格圈以 (0,64,0) 为准。
+10. **天气/月相/skyDarken 自动推进**：S-2 遗留；thundering 只是可设置状态位。
+11. **结构按需生成**：mobsAt 只看已生成并保存的结构（S-2 遗留），不触发结构生成。
+12. **Mob AI**：S-1 遗留；刷出的生物只受重力/碰撞/流体/伤害与 checkDespawn 影响，
+    不会漫步/攻击/繁殖。本阶段的测试只统计生成与清除，不依赖 AI。
+13. **没有跑真实 26.1 服务端差分**：N-01~N-07 全部是「源码对照 + C++ 回归」，
+    不是原版等价证明；随机序列、屋頂史莱姆等细节没有与原版逐格对拍。
+
+## 4. 留给 S-5 / S-6 的接口
+
+- **S-5（CustomSpawner / finalizeSpawn 细化）**：
+  - World::spawnMobs / spawnMonsters / spawnRegistries 已是运行期唯一开关来源；
+  - SpawnState::mobCategoryCounts() / canSpawnForCategory{Global,Local} 可用于
+    CustomSpawner 的额外配额判断；
+  - spawnClusterSize(type) 与 Mob::getMaxSpawnClusterSize() 需要合并；
+  - Mob::finalizeSpawn(World&, EntitySpawnReason) 是 DifficultyInstance 的接入点。
+- **S-6（验收/性能）**：
+  - World::naturalSpawnStats 提供 ticks/stateBuilds/candidates/chunksSpawned/
+    skippedNoLight/skippedNotEntityTicking/spawned/分类计数/lastTickNs；
+  - World::tickNaturalSpawning() 可单独调用（测试/基准），无玩家时零分配；
+  - 待实测：1 玩家稳态单刻 < 0.3 ms、无玩家 0 回归、10x 并发压测；
+  - 若修复第 3 节的 FULL 门控/inhabitedTime/天气，需要同步更新 N-06/N-07 夹具。
+
+## 5. 验证
+
+    cmake --build build -j24
+    ./build/natural_spawner_tests assets/worldgen26_1
+    cd build && ctest --output-on-failure
+
+本阶段只修改了运行期刷怪相关新增路径与 server_worlds 的开关注入；既有红石、流体、
+随机刻、光照、实体刻顺序未改变（全量 CTest 69/69 通过作为回归证据）。

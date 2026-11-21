@@ -1,6 +1,9 @@
 #include "redstone/worldgen/natural_spawner.hpp"
 
+#include "redstone/engine.hpp"
 #include "redstone/entity.hpp"
+#include "redstone/entity/living_entity.hpp"
+#include "redstone/light/service.hpp"
 #include "redstone/entity/mob.hpp"
 #include "redstone/entity_codec.hpp"
 #include "redstone/worldgen/chunk_generator.hpp"
@@ -9,11 +12,16 @@
 #include "redstone/worldgen/spawn_placement.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace redstone::worldgen {
 namespace {
@@ -237,4 +245,656 @@ std::size_t spawnMobsForChunkGeneration(
   return spawned;
 }
 
+
+// ===========================================================================
+// S-4：运行期自然刷怪（World 版）
+// ===========================================================================
+namespace {
+
+// 对应 Entity.blockPosition()：脚部坐标向下取整。
+Pos blockPositionOf(const Entity &entity) {
+  return Pos{static_cast<int>(std::floor(entity.position.x)),
+             static_cast<int>(std::floor(entity.position.y)),
+             static_cast<int>(std::floor(entity.position.z))};
+}
+
+// 对应 NaturalSpawner.getRoughBiome(pos, chunk)：
+//   chunk.getNoiseBiome(QuartPos.fromBlock(x), QuartPos.fromBlock(y), QuartPos.fromBlock(z))
+// ChunkAccess.getNoiseBiome 只按 Y 取区段、按 (quart & 3) 取区段内局部坐标，
+// 与 chunk 的 x/z 原点无关；因此这里把目标区块自身的 quart 原点加回局部坐标，
+// 用 World::getNoiseBiome（Quart 直查）复现同一取点。绝不能换成 getBiome(Pos)
+//（那是 BiomeManager 的 3D 抖动，结果可以不同）。
+std::string_view roughBiomeAt(World &world, Pos pos, int chunkX, int chunkZ) {
+  const int quartY = pos.y >> 2; // QuartPos.fromBlock：负数向下取整
+  const int localQuartX = (pos.x >> 2) & 3;
+  const int localQuartZ = (pos.z >> 2) & 3;
+  return world.getNoiseBiome(chunkX * 4 + localQuartX, quartY,
+                             chunkZ * 4 + localQuartZ);
+}
+
+// 对应 MobSpawnSettings.getMobSpawnCost(type)：群系未配置势能预算时返回 nullptr。
+const MobSpawnCost *spawnCostAt(World &world,
+                                const WorldgenRegistries &registries, Pos pos,
+                                int chunkX, int chunkZ,
+                                std::string_view entityType) {
+  const BiomeSpawnSettings *settings =
+      registries.findBiomeSpawnSettings(roughBiomeAt(world, pos, chunkX, chunkZ));
+  return settings ? settings->spawnCost(entityType) : nullptr;
+}
+
+// 对应 ChunkMap.playerIsCloseEnoughForSpawning：非旁观者、区块中心 XZ 欧氏
+// 距离平方 < 16384.0（严格小于；127.9 纳入、128.1 排除）。
+bool playerCloseEnoughForSpawning(const Entity &player, int chunkX,
+                                  int chunkZ) {
+  const auto *living = static_cast<const LivingEntity *>(&player);
+  if (living->isSpectator())
+    return false;
+  const double centerX = static_cast<double>(chunkX * 16 + 8);
+  const double centerZ = static_cast<double>(chunkZ * 16 + 8);
+  const double dx = centerX - player.position.x;
+  const double dz = centerZ - player.position.z;
+  return dx * dx + dz * dz < 16384.0;
+}
+
+// 对应 Level.getNearestPlayer(x, y, z, -1.0, false)：最近的非旁观者玩家。
+Entity *nearestPlayerAt(World &world, double x, double y, double z) {
+  const Vec3 target{x, y, z};
+  double best = -1.0;
+  Entity *result = nullptr;
+  for (const auto &entity : world.entities) {
+    if (!entity || entity->isRemoved() || !entity->isPlayer())
+      continue;
+    const auto *living = static_cast<const LivingEntity *>(entity.get());
+    if (living->isSpectator())
+      continue;
+    const double distance = entity->distanceToSqr(target);
+    if (best < 0.0 || distance < best) {
+      best = distance;
+      result = entity.get();
+    }
+  }
+  return result;
+}
+
+// 对应 NaturalSpawner.getRandomSpawnMobAt：
+// WATER_AMBIENT 在 reduced_water_ambient_spawns 标签群系有 0.98 拒刷。
+std::optional<MobSpawnerData>
+getRandomSpawnMobAt(World &world, const WorldgenRegistries &registries,
+                    MobCategory category, Pos pos) {
+  const std::string_view biome = world.getBiome(pos);
+  if (category == MobCategory::WaterAmbient &&
+      registries.biomeMatches(biome,
+                              "#minecraft:reduced_water_ambient_spawns") &&
+      world.random.nextFloat() < 0.98f)
+    return std::nullopt;
+  return mobsAt(world, registries, category, pos, biome)
+      .getRandom(world.random);
+}
+
+// 对应 NaturalSpawner.canSpawnMobAt：结构/群系表必须仍包含被抽中的条目。
+bool canSpawnMobAt(World &world, const WorldgenRegistries &registries,
+                   MobCategory category, const MobSpawnerData &spawnerData,
+                   Pos pos) {
+  return mobsAt(world, registries, category, pos, {}).contains(spawnerData);
+}
+
+// 对应 NaturalSpawner.isValidSpawnPostitionForType（源码拼写如此）。
+bool isValidSpawnPositionForType(World &world,
+                                 const WorldgenRegistries &registries,
+                                 MobCategory category,
+                                 const MobSpawnerData &currentSpawnData,
+                                 Pos pos, double nearestPlayerDistanceSqr) {
+  const EntityType *type = entityType(currentSpawnData.entityType);
+  if (type == nullptr) {
+    // 26.1 的注册表必然包含刷怪表里的类型；数据包越界时显式拒绝（fail-closed），
+    // 绝不生成占位实体。
+    logGenerationSpawnIssue("skipping unsupported spawner type " +
+                            currentSpawnData.entityType);
+    return false;
+  }
+  if (type->category == MobCategory::Misc)
+    return false;
+  const MobCategorySettings &settings = mobCategorySettings(type->category);
+  const double despawnDistance = static_cast<double>(settings.despawnDistance);
+  if (!type->canSpawnFarFromPlayer &&
+      nearestPlayerDistanceSqr > despawnDistance * despawnDistance)
+    return false;
+  if (!type->canSummon ||
+      !canSpawnMobAt(world, registries, category, currentSpawnData, pos))
+    return false;
+  if (!isSpawnPositionOk(world, pos, *type))
+    return false;
+  if (!spawnCheckSpawnRules(*type, world, &registries,
+                            EntitySpawnReason::Natural, pos, world.random))
+    return false;
+  return world.noCollision(spawnAabb(*type, pos.x + 0.5,
+                                     static_cast<double>(pos.y),
+                                     pos.z + 0.5));
+}
+
+// 对应 NaturalSpawner.isValidPositionForMob。
+bool isValidPositionForMob(World &world, Mob &mob,
+                           double nearestPlayerDistanceSqr) {
+  const MobCategorySettings &settings = mobCategorySettings(mob.type().category);
+  const double despawnDistance = static_cast<double>(settings.despawnDistance);
+  if (nearestPlayerDistanceSqr > despawnDistance * despawnDistance &&
+      mob.removeWhenFarAway(nearestPlayerDistanceSqr))
+    return false;
+  return mob.checkSpawnRules(world, EntitySpawnReason::Natural) &&
+         mob.checkSpawnObstruction(world);
+}
+
+} // namespace
+
+void PotentialCalculator::addCharge(Pos pos, double charge) {
+  if (charge != 0.0)
+    charges_.push_back(PointCharge{pos, charge});
+}
+
+double PotentialCalculator::PointCharge::potentialChange(Pos other) const {
+  // 对应 PotentialCalculator.PointCharge.getPotentialChange：
+  // BlockPos.distSqr 是整数坐标差平方和；同点返回 +INF（与源码一致）。
+  const double dx = static_cast<double>(pos.x) - static_cast<double>(other.x);
+  const double dy = static_cast<double>(pos.y) - static_cast<double>(other.y);
+  const double dz = static_cast<double>(pos.z) - static_cast<double>(other.z);
+  const double distSqr = dx * dx + dy * dy + dz * dz;
+  if (distSqr == 0.0)
+    return std::numeric_limits<double>::infinity();
+  return charge / std::sqrt(distSqr);
+}
+
+double PotentialCalculator::getPotentialEnergyChange(Pos pos,
+                                                     double charge) const {
+  if (charge == 0.0)
+    return 0.0;
+  double potentialChange = 0.0;
+  for (const PointCharge &point : charges_)
+    potentialChange += point.potentialChange(pos);
+  return potentialChange * charge;
+}
+
+void LocalMobCapCalculator::reset(World &world) {
+  world_ = &world;
+  players_.clear();
+  counts_.clear();
+  for (const auto &entity : world.entities) {
+    if (!entity || entity->isRemoved() || !entity->isPlayer())
+      continue;
+    const auto *living = static_cast<const LivingEntity *>(entity.get());
+    if (living->isSpectator())
+      continue;
+    players_.push_back(entity.get());
+    counts_.emplace_back();
+    counts_.back().fill(0);
+  }
+}
+
+void LocalMobCapCalculator::addMob(int chunkX, int chunkZ,
+                                   MobCategory category) {
+  for (std::size_t i = 0; i < players_.size(); ++i) {
+    const Entity *player = players_[i];
+    if (!player || player->isRemoved())
+      continue;
+    if (!playerCloseEnoughForSpawning(*player, chunkX, chunkZ))
+      continue;
+    counts_[i][mobCategoryIndex(category)] += 1;
+  }
+}
+
+bool LocalMobCapCalculator::canSpawn(MobCategory category, int chunkX,
+                                     int chunkZ) const {
+  for (std::size_t i = 0; i < players_.size(); ++i) {
+    const Entity *player = players_[i];
+    if (!player || player->isRemoved())
+      continue;
+    if (!playerCloseEnoughForSpawning(*player, chunkX, chunkZ))
+      continue;
+    const int count = counts_[i][mobCategoryIndex(category)];
+    if (count < mobCategorySettings(category).maxInstancesPerChunk)
+      return true;
+  }
+  return false;
+}
+
+int LocalMobCapCalculator::mobCount(std::size_t playerIndex,
+                                    MobCategory category) const {
+  if (playerIndex >= counts_.size())
+    return 0;
+  return counts_[playerIndex][mobCategoryIndex(category)];
+}
+
+void SpawnState::reset(World &world, const WorldgenRegistries &registries,
+                       int spawnableChunkCount,
+                       LocalMobCapCalculator &localMobCap) {
+  world_ = &world;
+  registries_ = &registries;
+  spawnableChunkCount_ = spawnableChunkCount;
+  mobCategoryCounts_.fill(0);
+  spawnPotential_.clear();
+  localMobCap_ = &localMobCap;
+  lastCheckedPos_.reset();
+  lastCheckedType_ = nullptr;
+  lastCharge_ = 0.0;
+}
+
+void SpawnState::clear() noexcept {
+  mobCategoryCounts_.fill(0);
+  spawnPotential_.clear();
+  lastCheckedPos_.reset();
+  lastCheckedType_ = nullptr;
+  lastCharge_ = 0.0;
+}
+
+void SpawnState::recordCharge(Pos pos, double charge) {
+  spawnPotential_.addCharge(pos, charge);
+}
+
+void SpawnState::recordEntityCount(MobCategory category) {
+  mobCategoryCounts_[mobCategoryIndex(category)] += 1;
+}
+
+bool SpawnState::canSpawn(const EntityType &type, Pos testPos, int chunkX,
+                          int chunkZ) {
+  lastCheckedPos_ = testPos;
+  lastCheckedType_ = &type;
+  const MobSpawnCost *mobSpawnCost =
+      spawnCostAt(*world_, *registries_, testPos, chunkX, chunkZ, type.name);
+  if (mobSpawnCost == nullptr) {
+    lastCharge_ = 0.0;
+    return true;
+  }
+  lastCharge_ = mobSpawnCost->charge;
+  const double energyChange =
+      spawnPotential_.getPotentialEnergyChange(testPos, mobSpawnCost->charge);
+  return energyChange <= mobSpawnCost->energyBudget;
+}
+
+void SpawnState::afterSpawn(Mob &mob, int chunkX, int chunkZ) {
+  const EntityType &type = mob.type();
+  const Pos pos = blockPositionOf(mob);
+  double charge = 0.0;
+  if (lastCheckedPos_ && *lastCheckedPos_ == pos && lastCheckedType_ == &type) {
+    charge = lastCharge_;
+  } else if (const MobSpawnCost *mobSpawnCost = spawnCostAt(
+                 *world_, *registries_, pos, chunkX, chunkZ, type.name)) {
+    charge = mobSpawnCost->charge;
+  }
+  spawnPotential_.addCharge(pos, charge);
+  const MobCategory category = type.category;
+  mobCategoryCounts_[mobCategoryIndex(category)] += 1;
+  // 对应 LocalMobCapCalculator.addMob(ChunkPos.containing(mob.blockPosition()), category)。
+  localMobCap_->addMob(pos.x >> 4, pos.z >> 4, category);
+}
+
+bool SpawnState::canSpawnForCategoryGlobal(MobCategory category) const {
+  const int maxMobCount = mobCategorySettings(category).maxInstancesPerChunk *
+                          spawnableChunkCount_ / kMobSpawnMagicNumber;
+  return mobCategoryCounts_[mobCategoryIndex(category)] < maxMobCount;
+}
+
+bool SpawnState::canSpawnForCategoryLocal(MobCategory category, int chunkX,
+                                          int chunkZ) const {
+  return localMobCap_ && localMobCap_->canSpawn(category, chunkX, chunkZ);
+}
+
+void createStateInto(SpawnState &state, World &world, int spawnableChunkCount,
+                     const WorldgenRegistries &registries,
+                     LocalMobCapCalculator &localMobCapCalculator) {
+  state.reset(world, registries, spawnableChunkCount, localMobCapCalculator);
+  localMobCapCalculator.reset(world);
+  for (const auto &entityPtr : world.entities) {
+    Entity *entity = entityPtr.get();
+    if (!entity || entity->isRemoved())
+      continue;
+    Mob *mob = dynamic_cast<Mob *>(entity);
+    if (mob != nullptr &&
+        (mob->isPersistenceRequired() || mob->requiresCustomPersistence()))
+      continue;
+    const MobCategory category = entity->type().category;
+    if (category == MobCategory::Misc)
+      continue;
+    const Pos pos = blockPositionOf(*entity);
+    const int chunkX = pos.x >> 4;
+    const int chunkZ = pos.z >> 4;
+    // 对应 NaturalSpawner.ChunkGetter.query + getFullChunk：区块不在 FULL 状态时
+    // 原版回调不会执行，因此该实体既不计电荷、也不计局域/全局数量。
+    // TODO(S-6): 这里用 isChunkLoaded 代表“FULL 已安装”；若后续引入
+    // 生成中的 proto 区块被挂入 World，需要换成真正的 FULL 状态查询。
+    if (!world.isChunkLoaded(chunkX, chunkZ))
+      continue;
+    if (const MobSpawnCost *mobSpawnCost = spawnCostAt(
+            world, registries, pos, chunkX, chunkZ, entity->typeName()))
+      state.recordCharge(pos, mobSpawnCost->charge);
+    if (mob != nullptr)
+      localMobCapCalculator.addMob(chunkX, chunkZ, category);
+    state.recordEntityCount(category);
+  }
+}
+
+SpawnState createState(World &world, int spawnableChunkCount,
+                       const WorldgenRegistries &registries,
+                       LocalMobCapCalculator &localMobCapCalculator) {
+  SpawnState state;
+  createStateInto(state, world, spawnableChunkCount, registries,
+                  localMobCapCalculator);
+  return state;
+}
+
+void getFilteredSpawningCategories(const SpawnState &state, bool spawnFriendlies,
+                                   bool spawnEnemies, bool spawnPersistent,
+                                   std::vector<MobCategory> &out) {
+  out.clear();
+  for (const MobCategory category : kMobCategories) {
+    if (category == MobCategory::Misc)
+      continue;
+    const MobCategorySettings &settings = mobCategorySettings(category);
+    if ((spawnFriendlies || !settings.friendly) &&
+        (spawnEnemies || settings.friendly) &&
+        (spawnPersistent || !settings.persistent) &&
+        state.canSpawnForCategoryGlobal(category))
+      out.push_back(category);
+  }
+}
+
+std::vector<MobCategory>
+getFilteredSpawningCategories(const SpawnState &state, bool spawnFriendlies,
+                              bool spawnEnemies, bool spawnPersistent) {
+  std::vector<MobCategory> out;
+  getFilteredSpawningCategories(state, spawnFriendlies, spawnEnemies,
+                                spawnPersistent, out);
+  return out;
+}
+
+Pos getRandomPosWithin(World &world, int chunkX, int chunkZ) {
+  // 源码对照 NaturalSpawner.getRandomPosWithin（NaturalSpawner.java:347-357）。
+  // World::height 返回 highestTaken，原版 ChunkAccess.getHeight 返回 firstAvailable
+  //（= highestTaken + 1），因此这里先 +1 得到 firstAvailable，再 +1 得到 topEmptyY。
+  const int x = chunkX * 16 + world.random.nextInt(16);
+  const int z = chunkZ * 16 + world.random.nextInt(16);
+  const int firstAvailable = world.height(HeightmapType::WorldSurface, x, z) + 1;
+  const int topEmptyY = firstAvailable + 1;
+  const int range = topEmptyY - world.minY() + 1;
+  const int y = range <= 0 ? world.minY()
+                           : world.minY() + world.random.nextInt(range);
+  return Pos{x, y, z};
+}
+
+Pos getTopNonCollidingPos(World &world, const EntityType &type, int x, int z) {
+  // 源码对照 NaturalSpawner.getTopNonCollidingPos（NaturalSpawner.java:451-465）。
+  const int firstAvailable =
+      world.height(SpawnPlacements::instance().heightmapType(type), x, z) + 1;
+  Pos pos{x, firstAvailable, z};
+  if (world.dimension().hasCeiling) {
+    // 原版第一段没有 minY 保护；这里补上同样的下界保护，避免越界读取。
+    do {
+      pos.y -= 1;
+    } while (pos.y > world.minY() && !world.getBlock(pos).isAir());
+    do {
+      pos.y -= 1;
+    } while (pos.y > world.minY() && world.getBlock(pos).isAir());
+  }
+  return adjustSpawnPosition(world, pos, type);
+}
+
+bool canSpawnEntitiesInChunk(World &world, int chunkX, int chunkZ) {
+  if (!world.isChunkLoaded(chunkX, chunkZ))
+    return false;
+  const Pos anchor{chunkX * 16, world.minY(), chunkZ * 16};
+  if (world.entityTickPositionReady && !world.entityTickPositionReady(anchor))
+    return false;
+  // WorldBorder.isWithinBounds(ChunkPos)：本仓库只有内置默认边界，覆盖区块的两个角。
+  return isWithinWorldBorder(anchor) &&
+         isWithinWorldBorder(
+             Pos{chunkX * 16 + 15, world.maxY() - 1, chunkZ * 16 + 15});
+}
+
+bool isRightDistanceToPlayerAndSpawnPoint(World &world, int chunkX, int chunkZ,
+                                          Pos pos,
+                                          double nearestPlayerDistanceSqr) {
+  if (nearestPlayerDistanceSqr <= 576.0)
+    return false;
+  // RespawnData.pos().closerToCenterThan(Vec3(pos.x + 0.5, pos.y, pos.z + 0.5), 24.0)：
+  // BlockPos.distToCenterSqr 使用出生点方块中心 (x+0.5, y+0.5, z+0.5)。
+  const double spawnX = static_cast<double>(world.worldSpawn.x) + 0.5;
+  const double spawnY = static_cast<double>(world.worldSpawn.y) + 0.5;
+  const double spawnZ = static_cast<double>(world.worldSpawn.z) + 0.5;
+  const double dx = spawnX - (static_cast<double>(pos.x) + 0.5);
+  const double dy = spawnY - static_cast<double>(pos.y);
+  const double dz = spawnZ - (static_cast<double>(pos.z) + 0.5);
+  if (dx * dx + dy * dy + dz * dz < 576.0)
+    return false;
+  const int posChunkX = pos.x >> 4;
+  const int posChunkZ = pos.z >> 4;
+  return (posChunkX == chunkX && posChunkZ == chunkZ) ||
+         canSpawnEntitiesInChunk(world, posChunkX, posChunkZ);
+}
+
+bool spawnChunkLightPublished(const World &world, int chunkX, int chunkZ) {
+  if (!world.isChunkLoaded(chunkX, chunkZ))
+    return false;
+  const LightService *service = world.lightService();
+  if (service == nullptr)
+    return true; // 无异步光照：缺失亮度按 0 继续（S-2 语义）
+  const LightService::ChunkStatus status = service->chunkStatus(chunkX, chunkZ);
+  return status.loaded && status.complete;
+}
+
+void spawnCategoryForChunk(World &world, MobCategory category, int chunkX,
+                           int chunkZ, SpawnState &state,
+                           const WorldgenRegistries &registries) {
+  const Pos start = getRandomPosWithin(world, chunkX, chunkZ);
+  if (start.y >= world.minY() + 1)
+    spawnCategoryForPosition(world, category, chunkX, chunkZ, start, state,
+                             registries);
+}
+
+void spawnForChunk(World &world, int chunkX, int chunkZ, SpawnState &state,
+                   const std::vector<MobCategory> &spawningCategories,
+                   const WorldgenRegistries &registries) {
+  for (const MobCategory category : spawningCategories) {
+    if (state.canSpawnForCategoryLocal(category, chunkX, chunkZ))
+      spawnCategoryForChunk(world, category, chunkX, chunkZ, state, registries);
+  }
+}
+
+void spawnCategoryForPosition(World &world, MobCategory category, int chunkX,
+                              int chunkZ, Pos start, SpawnState &state,
+                              const WorldgenRegistries &registries) {
+  // 严格对照 NaturalSpawner.spawnCategoryForPosition（NaturalSpawner.java:154-235）。
+  // 目标区块的起始方块是红石导体时整段跳过（原版 chunk.getBlockState(start)）。
+  const BlockState startState = world.getBlock(start);
+  if (isCollisionShapeFullBlock(world, start, startState))
+    return;
+  const int yStart = start.y;
+  int clusterSize = 0;
+  std::optional<MobSpawnerData> currentSpawnData;
+  Pos pos{};
+  for (int groupCount = 0; groupCount < 3; ++groupCount) {
+    int x = start.x;
+    int z = start.z;
+    currentSpawnData.reset();
+    // 对应 int max = Mth.ceil(level.random.nextFloat() * 4.0F)；
+    int max = static_cast<int>(
+        std::ceil(static_cast<double>(world.random.nextFloat()) * 4.0f));
+    int groupSize = 0;
+    for (int ll = 0; ll < max; ++ll) {
+      x += world.random.nextInt(6) - world.random.nextInt(6);
+      z += world.random.nextInt(6) - world.random.nextInt(6);
+      pos = Pos{x, yStart, z};
+      const double xx = static_cast<double>(x) + 0.5;
+      const double zz = static_cast<double>(z) + 0.5;
+      Entity *nearestPlayer = nearestPlayerAt(world, xx, yStart, zz);
+      if (nearestPlayer == nullptr)
+        continue;
+      const double nearestPlayerDistanceSqr = nearestPlayer->distanceToSqr(
+          Vec3{xx, static_cast<double>(yStart), zz});
+      if (!isRightDistanceToPlayerAndSpawnPoint(
+              world, chunkX, chunkZ, pos, nearestPlayerDistanceSqr))
+        continue;
+      if (!currentSpawnData.has_value()) {
+        const std::optional<MobSpawnerData> nextSpawnData =
+            getRandomSpawnMobAt(world, registries, category, pos);
+        if (!nextSpawnData.has_value())
+          break;
+        currentSpawnData = *nextSpawnData;
+        // 对应 max = minCount + nextInt(1 + maxCount - minCount)。
+        max = currentSpawnData->minCount +
+              world.random.nextInt(1 + currentSpawnData->maxCount -
+                                   currentSpawnData->minCount);
+      }
+      const EntityType *type = entityType(currentSpawnData->entityType);
+      if (type == nullptr) {
+        logGenerationSpawnIssue("skipping unsupported spawner type " +
+                                currentSpawnData->entityType);
+        continue;
+      }
+      if (!isValidSpawnPositionForType(world, registries, category,
+                                       *currentSpawnData, pos,
+                                       nearestPlayerDistanceSqr))
+        continue;
+      // 对应 extraTest.test(type, pos, chunk)（SpawnState::canSpawn）。
+      if (!state.canSpawn(*type, pos, chunkX, chunkZ))
+        continue;
+      std::shared_ptr<Mob> mob = createMob(world, type->name);
+      if (!mob)
+        return;
+      snapMobTo(*mob, xx, static_cast<double>(yStart), zz,
+                world.random.nextFloat() * 360.0f);
+      if (!isValidPositionForMob(world, *mob, nearestPlayerDistanceSqr))
+        continue;
+      // TODO(S-5): 原版传入 level.getCurrentDifficultyAt(mob.blockPosition())；
+      // 本仓库的 finalizeSpawn 尚未模型 DifficultyInstance。
+      mob->finalizeSpawn(world, EntitySpawnReason::Natural);
+      ++clusterSize;
+      ++groupSize;
+      world.addEntity(mob);
+      state.afterSpawn(*mob, chunkX, chunkZ);
+      // 对应 mob.getMaxSpawnClusterSize()：S-1 的 Mob 虚函数仍统一返回 4，
+      // 逐品种覆写值（Ghast=1、马=6、鱼=8 等）由 S-2 的 spawnClusterSize 表提供。
+      // TODO(S-5)：把 spawnClusterSize 并回 Mob 虚函数，避免两张表长期分叉。
+      if (clusterSize >= spawnClusterSize(*type))
+        return;
+      if (mob->isMaxGroupSizeReached(groupSize))
+        break;
+    }
+  }
+}
+
+void NaturalSpawnScratch::clear() noexcept {
+  chunkKeys.clear();
+  candidates.clear();
+  categories.clear();
+  state.clear();
+}
+
 } // namespace redstone::worldgen
+
+// ===========================================================================
+// World::tickNaturalSpawning：对应 ServerChunkCache.tickChunks 的刷怪段。
+// 无玩家 / spawnMobs 关闭 / 无注册表时提前返回，绝不构建 SpawnState 或候选列表。
+// ===========================================================================
+void redstone::World::tickNaturalSpawning() {
+  const auto startTime = std::chrono::steady_clock::now();
+  NaturalSpawnStats &stats = naturalSpawnStats;
+  ++stats.ticks;
+  bool hasNonSpectatorPlayer = false;
+  for (const auto &entity : entities) {
+    if (!entity || entity->isRemoved() || !entity->isPlayer())
+      continue;
+    if (static_cast<const LivingEntity *>(entity.get())->isSpectator())
+      continue;
+    hasNonSpectatorPlayer = true;
+    break;
+  }
+  if (!hasNonSpectatorPlayer) {
+    ++stats.skippedNoPlayers;
+    stats.lastTickNs = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - startTime)
+            .count());
+    return;
+  }
+  if (!spawnMobs) {
+    // 原版仍会构建 SpawnState 再得到空类别表；这里直接跳过（无可观察刷怪差异），
+    // 避免在规则关闭时白付 O(E) 遍历。
+    ++stats.skippedDisabled;
+    stats.lastTickNs = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - startTime)
+            .count());
+    return;
+  }
+  if (spawnRegistries == nullptr) {
+    ++stats.skippedNoRegistries;
+    stats.lastTickNs = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - startTime)
+            .count());
+    return;
+  }
+  if (!naturalSpawnScratch_)
+    naturalSpawnScratch_ = std::make_unique<worldgen::NaturalSpawnScratch>();
+  worldgen::NaturalSpawnScratch &scratch = *naturalSpawnScratch_;
+
+  // 对应 tickChunks 的 naturalSpawnCount。
+  const int chunkCount = spawnableChunkCountInto(scratch.chunkKeys);
+  stats.spawnableChunkCount = static_cast<std::uint64_t>(chunkCount);
+
+  const bool spawnEnemies =
+      difficulty != Difficulty::Peaceful && spawnMobs && spawnMonsters;
+  // 对应 this.level.getGameTime() % 400L == 0L（tickChunks 在 +1 之后调用，
+  // 与 World::time_ 的当前刻一致）。
+  const bool spawnPersistent = (gameTime() % 400) == 0;
+
+  worldgen::createStateInto(scratch.state, *this, chunkCount, *spawnRegistries,
+                            scratch.localCap);
+  ++stats.stateBuilds;
+  worldgen::getFilteredSpawningCategories(scratch.state, true, spawnEnemies,
+                                          spawnPersistent, scratch.categories);
+  stats.categories = static_cast<std::uint64_t>(scratch.categories.size());
+
+  collectSpawningChunksInto(scratch.candidates);
+  stats.candidates = static_cast<std::uint64_t>(scratch.candidates.size());
+  // 对应 Util.shuffle(spawningChunks, level.getRandom())。
+  for (std::size_t i = scratch.candidates.size(); i > 1; --i) {
+    const auto swapTo =
+        static_cast<std::size_t>(random.nextInt(static_cast<int>(i)));
+    std::swap(scratch.candidates[i - 1], scratch.candidates[swapTo]);
+  }
+
+  for (const auto &[chunkX, chunkZ] : scratch.candidates) {
+    // TODO(S-6): 26.1 tickSpawningChunk 在这里先做 chunk.incrementInhabitedTime
+    // 与 tickThunder；本仓库尚未模型 inhabitedTime 与天气，因此不伪造这两步。
+    // 对应 tickSpawningChunk 的 canSpawnEntitiesInChunk（票据/边界门控）。
+    if (!worldgen::canSpawnEntitiesInChunk(*this, chunkX, chunkZ)) {
+      ++stats.skippedNotEntityTicking;
+      continue;
+    }
+    // S-4 的光照门控：未发布光照的区块不刷、不崩溃、不计为成功（N-07）。
+    if (!worldgen::spawnChunkLightPublished(*this, chunkX, chunkZ)) {
+      ++stats.skippedNoLight;
+      continue;
+    }
+    ++stats.chunksVisited;
+    if (scratch.categories.empty())
+      continue;
+    const std::array<int, kMobCategoryCount> before =
+        scratch.state.mobCategoryCounts();
+    worldgen::spawnForChunk(*this, chunkX, chunkZ, scratch.state,
+                            scratch.categories, *spawnRegistries);
+    ++stats.chunksSpawned;
+    const std::array<int, kMobCategoryCount> &after =
+        scratch.state.mobCategoryCounts();
+    for (std::size_t category = 0; category < kMobCategoryCount; ++category) {
+      const int delta = after[category] - before[category];
+      if (delta <= 0)
+        continue;
+      stats.spawned += static_cast<std::uint64_t>(delta);
+      stats.categorySpawns[category] += static_cast<std::uint64_t>(delta);
+    }
+  }
+  stats.lastTickNs = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - startTime)
+          .count());
+}

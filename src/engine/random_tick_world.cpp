@@ -484,36 +484,65 @@ bool World::containsAnyLiquid(const Aabb &box) const {
 }
 
 int World::spawnableChunkCount() const {
-  // 对应 `DistanceManager.naturalSpawnChunkCounter`：该 `ChunkTracker` 的源节点是
+  std::vector<std::uint64_t> keys;
+  return spawnableChunkCountInto(keys);
+}
+
+int World::spawnableChunkCountInto(std::vector<std::uint64_t> &keys) const {
+  // 对应 DistanceManager.naturalSpawnChunkCounter：该 ChunkTracker 的源节点是
   // 「化整到区块坐标后存在玩家（含旁观者）的区块」，等级按切比雪夫距离 +1 传播，
-  // 只有等级 `<= 8` 的节点保留在 `chunks` 中，因此计数就是 17x17 方块并集大小。
-  std::set<std::pair<int, int>> chunks;
+  // 只有等级 <= 8 的节点保留在 chunks 中，因此计数就是 17x17 方块并集大小。
+  // 这里用可复用键列表 + 排序去重替代每刻构造 std::set（S-0 遗留 TODO）。
+  keys.clear();
+  std::size_t playerCount = 0;
   for (const auto &entity : entities) {
     if (!entity || entity->isRemoved() || !entity->isPlayer())
       continue;
+    ++playerCount;
     const int playerChunkX = spawnChunkCoordOf(entity->position.x);
     const int playerChunkZ = spawnChunkCoordOf(entity->position.z);
+    keys.reserve(keys.size() +
+                 static_cast<std::size_t>((2 * kSpawnDistanceChunk + 1) *
+                                          (2 * kSpawnDistanceChunk + 1)));
     for (int dx = -kSpawnDistanceChunk; dx <= kSpawnDistanceChunk; ++dx)
-      for (int dz = -kSpawnDistanceChunk; dz <= kSpawnDistanceChunk; ++dz)
-        chunks.emplace(playerChunkX + dx, playerChunkZ + dz);
+      for (int dz = -kSpawnDistanceChunk; dz <= kSpawnDistanceChunk; ++dz) {
+        const int chunkX = playerChunkX + dx;
+        const int chunkZ = playerChunkZ + dz;
+        keys.push_back(
+            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(chunkX))
+             << 32) |
+            static_cast<std::uint32_t>(chunkZ));
+      }
   }
-  // TODO(S-4): 复用跨刻缓冲区，避免每刻构造 `std::set`。
-  return static_cast<int>(chunks.size());
+  if (playerCount == 0)
+    return 0;
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  return static_cast<int>(keys.size());
 }
 
 std::vector<std::pair<int, int>> World::collectSpawningChunks() const {
-  // 对应 `ChunkMap.collectSpawningChunks`：候选区块集合来自 `getSpawnCandidateChunks`，
-  // 先要求 holder 的 `getTickingChunk()` 非空，再过滤 `anyPlayerCloseEnoughForSpawningInternal` ——
-  // 即存在 `!isSpectator()` 且 XZ 欧氏距离 `< 128` 的玩家。
-  // 本层用 `isChunkLoaded` 表达"数据已驻留"，`EntityTicking` 门控由 S-4 的票据层
-  // 在调用前施加（TODO(S-4)：接入 `TicketSourceManager` 的 entityTicking 判定）。
-  std::set<std::pair<int, int>> chunks;
+  std::vector<std::pair<int, int>> out;
+  collectSpawningChunksInto(out);
+  return out;
+}
+
+void World::collectSpawningChunksInto(
+    std::vector<std::pair<int, int>> &out) const {
+  // 对应 ChunkMap.collectSpawningChunks：候选区块集合来自 getSpawnCandidateChunks，
+  // 先要求 holder 的 getTickingChunk() 非空，再过滤 anyPlayerCloseEnoughForSpawningInternal ——
+  // 即存在 !isSpectator() 且 XZ 欧氏距离 < 128 的玩家。
+  // 本层用 isChunkLoaded 表达“数据已驻留”，EntityTicking 门控由 S-4 的票据层
+  // 在消费者侧施加（worldgen::canSpawnEntitiesInChunk 的 entityTickPositionReady）。
+  out.clear();
+  std::size_t playerCount = 0;
   for (const auto &entity : entities) {
     if (!entity || entity->isRemoved() || !entity->isPlayer())
       continue;
     const auto *living = static_cast<const LivingEntity *>(entity.get());
     if (living->isSpectator())
       continue;
+    ++playerCount;
     const double playerX = entity->position.x;
     const double playerZ = entity->position.z;
     const int playerChunkX = spawnChunkCoordOf(playerX);
@@ -525,12 +554,16 @@ std::vector<std::pair<int, int>> World::collectSpawningChunks() const {
         if (!isChunkLoaded(chunkX, chunkZ))
           continue;
         if (isWithinSpawnDistance(playerX, playerZ, chunkX, chunkZ))
-          chunks.emplace(chunkX, chunkZ);
+          out.emplace_back(chunkX, chunkZ);
       }
     }
   }
-  // TODO(S-4): 复用跨刻缓冲区并交给 `level.random` 洗牌（原版此处不排序）。
-  return {chunks.begin(), chunks.end()};
+  if (playerCount == 0)
+    return;
+  // 原版此处不排序（随后用 level.random 洗牌）；排序只是为了去重并
+  // 使单测的集合断言确定，洗牌后顺序仍由随机源决定。
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
 }
 
 std::uint16_t World::sectionTickingBlockCountForTest(int chunkX, int sectionY,
@@ -669,6 +702,10 @@ void World::tickRandomChunkSection(int chunkX, int sectionBaseY, int chunkZ,
 }
 
 void World::tickChunks() {
+  // S-4：对应 ServerChunkCache.tickChunks 的 tickSpawningChunks，必须在
+  // forEachBlockTickingChunk（随机刻）之前执行。因此它也在下面的
+  // 提前返回之前：无随机刻区块（或 randomTickSpeed == 0）时仍然会刷怪。
+  tickNaturalSpawning();
   // TODO: weather/precipitation/ice-and-snow and remaining chunk-tick systems
   // are absent (requires biomes, climate, and weather state).
   if (randomTickSpeed <= 0 || randomTickingChunks_.empty())

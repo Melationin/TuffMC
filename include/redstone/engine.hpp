@@ -6,11 +6,19 @@
 #include "redstone/chunk_section.hpp"
 #include "redstone/engine_types.hpp"
 #include "redstone/light/chunk_input.hpp"
+#include "redstone/mob_category.hpp"
 #include "redstone/periodic_cleanup.hpp"
 #include <bit>
 #include <type_traits>
 
 namespace redstone {
+
+namespace worldgen {
+class WorldgenRegistries;
+// S-4 运行期刷怪的跨刻复用容器（定义在 worldgen/natural_spawner.hpp）。
+struct NaturalSpawnScratch;
+} // namespace worldgen
+
 // 实体区段位平面分类标记：用于在 `EntitySectionBucket` 中按类别在位运算层面快速筛选实体。
 enum class EntitySectionFlag : std::uint8_t {
   Active = 1 << 0,
@@ -623,6 +631,43 @@ public:
   // 原版由 moon phase 时间线调制为 MOON_BRIGHTNESS_PER_PHASE[phase] * 0.5F（0.0..0.5）。
   // TODO(S-5): 月相/时间线（Timelines.MOON）未实现，这里保存可配置的当前值，默认满月 0.5。
   float surfaceSlimeSpawnChance = 0.5f;
+  // === S-4：运行期自然刷怪（NaturalSpawner）===
+  // 对应 GameRules.SPAWN_MOBS / GameRules.SPAWN_MONSTERS 的运行期快照。
+  // 由 ServerWorldSet::open 从 WorldGameRules 注入一次；运行期绝不重读
+  // game_rules.dat（规则变化时由调用方重新赋值）。
+  bool spawnMobs = true;
+  bool spawnMonsters = true;
+  // 刷怪表来源（群系 spawners / spawn_costs、结构 spawn_overrides）。
+  // nullptr 表示调用方未挂载世界生成注册表，此时运行期不刷怪
+  // （写入 skippedNoRegistries 统计，不静默成功）。由 server_worlds 注入。
+  const worldgen::WorldgenRegistries *spawnRegistries = nullptr;
+  // 对应 ServerChunkCache.tickChunks 的刷怪段统计（naturalSpawnCount +
+  // tickSpawningChunks）。仅用于测试/S-6 诊断；模拟逻辑从不读取它。
+  struct NaturalSpawnStats {
+    std::uint64_t ticks = 0;
+    std::uint64_t skippedNoPlayers = 0;
+    std::uint64_t skippedDisabled = 0;
+    std::uint64_t skippedNoRegistries = 0;
+    std::uint64_t stateBuilds = 0;
+    std::uint64_t spawnableChunkCount = 0;
+    std::uint64_t candidates = 0;
+    // 当前 tick 通过过滤的刷怪类别数（对应 spawningCategories.size()）。
+    std::uint64_t categories = 0;
+    std::uint64_t chunksVisited = 0;
+    std::uint64_t chunksSpawned = 0;
+    std::uint64_t skippedNoLight = 0;
+    std::uint64_t skippedNotEntityTicking = 0;
+    std::uint64_t spawned = 0;
+    std::array<std::uint64_t, kMobCategoryCount> categorySpawns{};
+    std::uint64_t lastTickNs = 0;
+    void reset() { *this = {}; }
+  };
+  NaturalSpawnStats naturalSpawnStats;
+  // 对应 ServerChunkCache.tickChunks 的 tickSpawningChunks 段：
+  // 无玩家/规则关闭时零分配提前返回；否则复用 scratch 容器构建
+  // SpawnState、洗牌候选区块并逐块刷怪。World::tick() 经
+  // tickChunks() 自动调用，位于随机刻之前。
+  void tickNaturalSpawning();
 
   void setDifficulty(Difficulty value) noexcept { difficulty = value; }
   // `skyDarken` 的合法区间是 0..15（15 - skyLightLevel）。
@@ -794,6 +839,13 @@ private:
                                  int sectionIdx, bool sectionTicking);
   void reconcilePoiFromChunk(int cx, int cz, const Chunk &chunk);
   void tickChunks();
+  // S-4：DistanceManager.getNaturalSpawnChunkCount 的零分配版本（复用 keys）。
+  int spawnableChunkCountInto(std::vector<std::uint64_t> &keys) const;
+  // S-4：ChunkMap.collectSpawningChunks 的复用缓冲版本（输出按 (x,z) 升序）。
+  void collectSpawningChunksInto(std::vector<std::pair<int, int>> &out) const;
+  // 跨刻复用的刷怪容器（候选区块、类别表、SpawnState、
+  // LocalMobCapCalculator）；懒初始化，无玩家时永不分配。
+  std::unique_ptr<worldgen::NaturalSpawnScratch> naturalSpawnScratch_;
   void tickSparseRandomTickHit(int chunkX, int sectionBaseY, int chunkZ,
                                Section &section, int nth,
                                RandomTickAccess &access);

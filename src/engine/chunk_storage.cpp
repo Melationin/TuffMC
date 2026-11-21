@@ -3,6 +3,9 @@
 #include "redstone/entity_codec.hpp"
 #include "redstone/light/chunk_input.hpp"
 #include "redstone/worldgen/biome_source.hpp"
+// S-4：World 的 naturalSpawnScratch_ 是指向未完整类型的 unique_ptr，
+// 析构函数在本编译单元定义，因此必须在这里看到完整定义。
+#include "redstone/worldgen/natural_spawner.hpp"
 
 #include <iostream>
 #include <set>
@@ -264,6 +267,16 @@ World::World(World &&other) noexcept
       difficulty(other.difficulty),
       worldSpawn(other.worldSpawn),
       skyDarken(other.skyDarken),
+      // S-2/S-4 运行期状态必须随 World 一起迁移；
+      // naturalSpawnScratch_ 故意不迁移（内部持有指向旧 World
+      // 的 Entity*/World* 坐标缓存，不能跨实例复用），新实例会懒创建。
+      seaLevel(other.seaLevel),
+      thundering(other.thundering),
+      surfaceSlimeSpawnChance(other.surfaceSlimeSpawnChance),
+      spawnMobs(other.spawnMobs),
+      spawnMonsters(other.spawnMonsters),
+      spawnRegistries(other.spawnRegistries),
+      naturalSpawnStats(other.naturalSpawnStats),
       randomTickStats(other.randomTickStats),
       blockTags_(std::move(other.blockTags_)),
       blockTagRevision_(other.blockTagRevision_),

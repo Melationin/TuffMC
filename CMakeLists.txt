@@ -334,7 +334,7 @@ if(BUILD_TESTING)
       --faces "${CMAKE_CURRENT_SOURCE_DIR}/assets/light26_1/block_light_faces.tsv"
       --faces-source "${CMAKE_CURRENT_SOURCE_DIR}/src/light_occlusion.inc")
   endif()
-  foreach(name dimension poi portal engine chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity item piston storage litematic allocator shapes client_inventory command fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage mob_spawning_metadata mob_spawning mob_spawning_placement redstone_components containers item_registry item_use entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt)
+  foreach(name dimension poi portal engine chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity item piston storage litematic allocator shapes client_inventory command fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner mob_spawning_metadata mob_spawning mob_spawning_placement redstone_components containers item_registry item_use entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}_tests.cpp")
       add_executable(${name}_tests tests/${name}_tests.cpp)
       target_link_libraries(${name}_tests PRIVATE redstone_core redstone_allocator)
@@ -397,6 +397,13 @@ if(BUILD_TESTING)
                  "${CMAKE_CURRENT_SOURCE_DIR}/assets/worldgen26_1"
                  "${CMAKE_CURRENT_BINARY_DIR}/worldgen-spawn-stage-scratch")
         set_tests_properties(${name} PROPERTIES TIMEOUT 600)
+      elseif(name STREQUAL "natural_spawner")
+        # S-4: N-01..N-07 need the 26.1 worldgen registries (biome spawners,
+        # spawn_costs and structure spawn_overrides) plus a real LightService
+        # fixture for N-07, but not the protocol export.
+        add_test(NAME ${name} COMMAND ${name}_tests
+                 "${CMAKE_CURRENT_SOURCE_DIR}/assets/worldgen26_1")
+        set_tests_properties(${name} PROPERTIES TIMEOUT 120)
       elseif(name STREQUAL "mob_spawning")
         # S-1: E-01..E-05 need the 26.1 worldgen spawn tables and the
         # protocol 775 packet/serializer registry export.
