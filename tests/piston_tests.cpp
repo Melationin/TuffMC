@@ -1,5 +1,5 @@
-#include "redstone/entity.hpp"
-#include "redstone/piston.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/block/entity/piston.hpp"
 #include <cmath>
 #include <iostream>
 #include <stdexcept>

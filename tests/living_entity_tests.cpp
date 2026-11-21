@@ -1,5 +1,5 @@
-#include "redstone/engine.hpp"
-#include "redstone/entity.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/entity.hpp"
 
 #include <cassert>
 #include <cmath>

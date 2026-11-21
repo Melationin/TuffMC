@@ -1,7 +1,7 @@
-#include "redstone/engine.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/entity_codec.hpp"
-#include "redstone/region.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/entity_codec.hpp"
+#include "redstone/world/chunk/region.hpp"
 
 #include <cmath>
 #include <filesystem>

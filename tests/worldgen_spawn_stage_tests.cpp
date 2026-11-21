@@ -6,12 +6,12 @@
 // LightService，SPAWN 不阻塞等待完整光照，而是通过 WorldGenRegion::lightAt
 // 的零开销垂直天空柱估算亮度，因此默认路径直接产出 CREATURE；--sync-worldgen-light
 // （asyncWorldGenLight=false）走内联预计算光照，同样保持可用。
-#include "redstone/engine.hpp"
-#include "redstone/entity/mob.hpp"
-#include "redstone/light/service.hpp"
-#include "redstone/shapes.hpp"
-#include "redstone/world_chunk_manager.hpp"
-#include "redstone/worldgen.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/mob.hpp"
+#include "redstone/world/light/service.hpp"
+#include "redstone/core/shapes.hpp"
+#include "redstone/world/level/world_chunk_manager.hpp"
+#include "redstone/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
 #include <array>

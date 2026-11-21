@@ -1,9 +1,9 @@
-#include "redstone/engine.hpp"
+#include "redstone/world/level/engine.hpp"
 #ifdef REDSTONE_HAVE_PROTOCOL
-#include "redstone/net/wire.hpp"
+#include "redstone/network/wire.hpp"
 #endif
-#include "redstone/worldgen.hpp"
-#include "redstone/world_chunk_manager.hpp"
+#include "redstone/world/levelgen/worldgen.hpp"
+#include "redstone/world/level/world_chunk_manager.hpp"
 
 #include <array>
 #include <bit>

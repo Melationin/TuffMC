@@ -1,6 +1,6 @@
-#include "redstone/nbt.hpp"
-#include "redstone/net/wire.hpp"
-#include "redstone/piston.hpp"
+#include "redstone/core/nbt.hpp"
+#include "redstone/network/wire.hpp"
+#include "redstone/world/block/entity/piston.hpp"
 #include <bit>
 #include <cassert>
 #include <cstdlib>

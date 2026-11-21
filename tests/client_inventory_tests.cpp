@@ -1,4 +1,4 @@
-#include "../src/client_inventory.hpp"
+#include "../src/client/client_inventory.hpp"
 #include <cassert>
 #include <climits>
 using namespace redstone;

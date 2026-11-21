@@ -1,4 +1,4 @@
-#include "redstone/terrain_codec.hpp"
+#include "redstone/world/chunk/terrain_codec.hpp"
 
 #include <algorithm>
 #include <array>

@@ -1,5 +1,5 @@
-#include "redstone/chunk_lifecycle.hpp"
-#include "redstone/worldgen/proto_chunk.hpp"
+#include "redstone/world/level/chunk_lifecycle.hpp"
+#include "redstone/world/levelgen/proto_chunk.hpp"
 
 #include <algorithm>
 #include <array>

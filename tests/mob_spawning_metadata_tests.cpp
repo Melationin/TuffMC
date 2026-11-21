@@ -1,10 +1,10 @@
-#include "redstone/engine.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/entity/player.hpp"
-#include "redstone/mob_category.hpp"
-#include "redstone/nbt.hpp"
-#include "redstone/storage.hpp"
-#include "redstone/worldgen.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/player.hpp"
+#include "redstone/world/entity/mob_category.hpp"
+#include "redstone/core/nbt.hpp"
+#include "redstone/world/chunk/storage.hpp"
+#include "redstone/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
 #include <array>

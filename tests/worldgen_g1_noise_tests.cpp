@@ -1,5 +1,5 @@
-#include "redstone/worldgen/noise.hpp"
-#include "redstone/worldgen/random_source.hpp"
+#include "redstone/world/levelgen/noise.hpp"
+#include "redstone/world/levelgen/random_source.hpp"
 
 #include <bit>
 #include <cstdint>

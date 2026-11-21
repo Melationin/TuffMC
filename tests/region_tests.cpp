@@ -1,5 +1,5 @@
-#include "redstone/region.hpp"
-#include "redstone/nbt.hpp"
+#include "redstone/world/chunk/region.hpp"
+#include "redstone/core/nbt.hpp"
 
 #include <algorithm>
 #include <array>

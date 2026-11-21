@@ -1,5 +1,5 @@
-#include "redstone/net/outbox.hpp"
-#include "redstone/net/tick_timing.hpp"
+#include "redstone/network/outbox.hpp"
+#include "redstone/network/tick_timing.hpp"
 #include <cassert>
 #include <limits>
 #include <thread>

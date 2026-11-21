@@ -1,8 +1,8 @@
-#include "redstone/dimension.hpp"
-#include "redstone/engine.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/item_use.hpp"
-#include "redstone/random_tick.hpp"
+#include "redstone/world/level/dimension.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/item/item_use.hpp"
+#include "redstone/world/block/random_tick.hpp"
 
 #include <cassert>
 #include <iostream>

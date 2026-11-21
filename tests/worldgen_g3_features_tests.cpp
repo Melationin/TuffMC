@@ -1,6 +1,6 @@
-#include "redstone/engine.hpp"
-#include "redstone/light/service.hpp"
-#include "redstone/worldgen.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/light/service.hpp"
+#include "redstone/world/levelgen/worldgen.hpp"
 
 #include <cassert>
 #include <cstdint>

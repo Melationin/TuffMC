@@ -11,10 +11,10 @@
 //   * --sync-light：在生成 worker 内联算光（config.asyncWorldGenLight=false），
 //     用于对比同步算光的吞吐与实体产出。
 
-#include "redstone/allocator.hpp"
-#include "redstone/dimension.hpp"
-#include "redstone/engine.hpp"
-#include "redstone/worldgen.hpp"
+#include "redstone/core/allocator.hpp"
+#include "redstone/world/level/dimension.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
 #include <array>

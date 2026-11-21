@@ -1,5 +1,5 @@
-#include "redstone/engine.hpp"
-#include "redstone/fluid.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/fluid/fluid.hpp"
 
 #include <iostream>
 #include <stdexcept>

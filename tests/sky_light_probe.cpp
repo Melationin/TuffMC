@@ -1,5 +1,5 @@
-#include "redstone/engine.hpp"
-#include "redstone/light.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/light/light.hpp"
 
 #include <iostream>
 #include <sstream>

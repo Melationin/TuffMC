@@ -1,5 +1,5 @@
-#include "redstone/net/session.hpp"
-#include "redstone/piston.hpp"
+#include "redstone/network/session.hpp"
+#include "redstone/world/block/entity/piston.hpp"
 #include <cassert>
 #include <chrono>
 #include <cstdlib>

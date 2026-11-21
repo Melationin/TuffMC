@@ -1,9 +1,9 @@
-#include "redstone/periodic_cleanup.hpp"
+#include "redstone/core/periodic_cleanup.hpp"
 
-#include "redstone/engine.hpp"
-#include "redstone/light.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/light/light.hpp"
 
-#include "../src/light/spsc_ring.hpp"
+#include "../src/world/light/spsc_ring.hpp"
 
 #include <atomic>
 #include <cassert>

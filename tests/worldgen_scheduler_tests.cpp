@@ -1,7 +1,7 @@
-#include "redstone/engine.hpp"
-#include "redstone/light/chunk_input.hpp"
-#include "redstone/terrain_codec.hpp"
-#include "redstone/worldgen.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/light/chunk_input.hpp"
+#include "redstone/world/chunk/terrain_codec.hpp"
+#include "redstone/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
 #include <array>

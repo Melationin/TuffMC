@@ -1,9 +1,9 @@
-#include "redstone/engine.hpp"
-#include "redstone/light/service.hpp"
-#include "redstone/nbt.hpp"
-#include "redstone/region.hpp"
-#include "redstone/terrain_codec.hpp"
-#include "redstone/worldgen.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/light/service.hpp"
+#include "redstone/core/nbt.hpp"
+#include "redstone/world/chunk/region.hpp"
+#include "redstone/world/chunk/terrain_codec.hpp"
+#include "redstone/world/levelgen/worldgen.hpp"
 
 #include <cassert>
 #include <filesystem>

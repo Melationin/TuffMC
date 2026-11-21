@@ -1,4 +1,4 @@
-#include "redstone/net/session.hpp"
+#include "redstone/network/session.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cmath>

@@ -1,10 +1,10 @@
-#include "redstone/containers.hpp"
-#include "redstone/engine.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/fluid.hpp"
-#include "redstone/litematic.hpp"
-#include "redstone/redstone.hpp"
-#include "redstone/storage.hpp"
+#include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/fluid/fluid.hpp"
+#include "redstone/world/chunk/litematic.hpp"
+#include "redstone/world/block/redstone.hpp"
+#include "redstone/world/chunk/storage.hpp"
 #include <cassert>
 #include <iostream>
 

@@ -1,7 +1,7 @@
-#include "redstone/allocator.hpp"
-#include "redstone/engine.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/storage.hpp"
+#include "redstone/core/allocator.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/chunk/storage.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cmath>

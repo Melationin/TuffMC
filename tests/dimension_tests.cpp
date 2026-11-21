@@ -1,9 +1,9 @@
-#include "redstone/dimension.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/light/service.hpp"
-#include "redstone/nbt.hpp"
-#include "redstone/server_worlds.hpp"
-#include "redstone/storage.hpp"
+#include "redstone/world/level/dimension.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/light/service.hpp"
+#include "redstone/core/nbt.hpp"
+#include "redstone/world/level/server_worlds.hpp"
+#include "redstone/world/chunk/storage.hpp"
 #include <cassert>
 #include <chrono>
 #include <cmath>

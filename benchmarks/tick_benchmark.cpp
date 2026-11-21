@@ -1,9 +1,9 @@
 // Offline litematic workload; fingerprints are diagnostic, not a proof of
 // parity.
-#include "redstone/allocator.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/litematic.hpp"
-#include "redstone/piston.hpp"
+#include "redstone/core/allocator.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/chunk/litematic.hpp"
+#include "redstone/world/block/entity/piston.hpp"
 #include <algorithm>
 #include <bit>
 #include <charconv>

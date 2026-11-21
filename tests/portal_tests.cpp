@@ -1,12 +1,12 @@
-#include "redstone/portal.hpp"
+#include "redstone/world/level/portal.hpp"
 
-#include "redstone/nbt.hpp"
-#include "redstone/poi.hpp"
-#include "redstone/region.hpp"
-#include "redstone/server_worlds.hpp"
-#include "redstone/shapes.hpp"
-#include "redstone/tickets.hpp"
-#include "redstone/world_chunk_manager.hpp"
+#include "redstone/core/nbt.hpp"
+#include "redstone/world/level/poi.hpp"
+#include "redstone/world/chunk/region.hpp"
+#include "redstone/world/level/server_worlds.hpp"
+#include "redstone/core/shapes.hpp"
+#include "redstone/world/level/tickets.hpp"
+#include "redstone/world/level/world_chunk_manager.hpp"
 
 #include <cassert>
 #include <chrono>

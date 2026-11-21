@@ -1,9 +1,9 @@
-#include "redstone/containers.hpp"
-#include "redstone/engine.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/nbt.hpp"
-#include "redstone/redstone.hpp"
-#include "redstone/world_chunk_manager.hpp"
+#include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/core/nbt.hpp"
+#include "redstone/world/block/redstone.hpp"
+#include "redstone/world/level/world_chunk_manager.hpp"
 
 #include <cassert>
 #include <chrono>

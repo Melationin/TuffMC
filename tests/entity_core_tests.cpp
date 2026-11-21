@@ -1,8 +1,8 @@
-#include "redstone/engine.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/entity/living_entity.hpp"
-#include "redstone/entity/player.hpp"
-#include "redstone/entity/vehicles.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/living_entity.hpp"
+#include "redstone/world/entity/player.hpp"
+#include "redstone/world/entity/vehicles.hpp"
 
 #include <cassert>
 #include <cmath>

@@ -9,11 +9,11 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASICS_TSV = ROOT / "assets/block26_1/block_basics.tsv"
 STATES_TSV = ROOT / "assets/block26_1/block_state_basics.tsv"
 PROTOCOL_STATES_TSV = ROOT / "assets/protocol775/block_states.tsv"
-BLOCKS_CPP = ROOT / "src/blocks.cpp"
+BLOCKS_CPP = ROOT / "src/world/block/blocks.cpp"
 
-DECL_INC = ROOT / "include/redstone/blocks_decl.inc"
-REG_INC = ROOT / "src/blocks_registry.inc"
-SHAPES_INC = ROOT / "src/block_shapes.inc"
+DECL_INC = ROOT / "include/redstone/world/block/blocks_decl.inc"
+REG_INC = ROOT / "src/generated/blocks_registry.inc"
+SHAPES_INC = ROOT / "src/generated/block_shapes.inc"
 
 FLAG_MAP = {
     "air_like": 0,

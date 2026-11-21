@@ -1,6 +1,6 @@
-#include "redstone/engine.hpp"
-#include "redstone/heightmap.hpp"
-#include "redstone/storage.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/chunk/heightmap.hpp"
+#include "redstone/world/chunk/storage.hpp"
 
 #include <iostream>
 #include <map>

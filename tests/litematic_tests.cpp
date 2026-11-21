@@ -1,5 +1,5 @@
-#include "redstone/entity.hpp"
-#include "redstone/litematic.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/chunk/litematic.hpp"
 #include <cassert>
 #include <iostream>
 

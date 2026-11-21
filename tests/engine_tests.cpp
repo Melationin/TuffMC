@@ -1,8 +1,8 @@
-#include "redstone/engine.hpp"
-#include "redstone/block_tags.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/random_tick.hpp"
-#include "redstone/shapes.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/block/block_tags.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/block/random_tick.hpp"
+#include "redstone/core/shapes.hpp"
 #include <algorithm>
 #include <cassert>
 #include <chrono>

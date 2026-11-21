@@ -27,7 +27,7 @@ if(NOT ZLIB_FOUND)
   add_library(ZLIB::ZLIB ALIAS zlibstatic)
   target_include_directories(zlibstatic PUBLIC "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
 endif()
-add_library(redstone_allocator OBJECT src/allocator.cpp)
+add_library(redstone_allocator OBJECT src/core/allocator.cpp)
 target_include_directories(redstone_allocator PUBLIC include)
 if(REDSTONE_ALLOCATOR STREQUAL "jemalloc")
   find_path(JEMALLOC_INCLUDE_DIR jemalloc/jemalloc.h)
@@ -48,108 +48,108 @@ elseif(NOT REDSTONE_ALLOCATOR STREQUAL "system")
   message(FATAL_ERROR "Unknown allocator: ${REDSTONE_ALLOCATOR}")
 endif()
 add_library(redstone_core
-  src/state.cpp
-  src/chunk_section.cpp
-  src/blocks.cpp
-  src/block_tags.cpp
-  src/items.cpp
-  src/item_tags.cpp
-  src/item_use.cpp
-  src/random_tick.cpp
-  src/fluid.cpp
-  src/fluid_flow.cpp
-  src/light/optical.cpp
-  src/light/chunk_input.cpp
-  src/light/initial_chunk_lighter.cpp
-  src/light/snapshot.cpp
-  src/light/common.cpp
-  src/light/block_light_engine.cpp
-  src/light/sky_light_engine.cpp
-  src/light/service.cpp
-  src/periodic_cleanup.cpp
-  src/dimension.cpp
-  src/poi.cpp
-  src/portal.cpp
-  src/server_worlds.cpp
-  src/tickets.cpp
-  src/heightmap.cpp
-  src/engine/types.cpp
-  src/engine/level_ticks.cpp
-  src/engine/chunk_storage.cpp
-  src/chunk_map.cpp
-  src/engine/block_updates.cpp
-  src/engine/random_tick_world.cpp
-  src/engine/block_behaviours.cpp
-  src/entity/entity_type_registry.cpp
-  src/entity/entity_data.cpp
-  src/entity/entity_base.cpp
-  src/entity/inside_block_effects.cpp
-  src/entity/simple_entities.cpp
-  src/entity/projectiles.cpp
-  src/entity/vehicles_boat.cpp
-  src/entity/decorative_entities.cpp
-  src/entity/living_entity.cpp
-  src/entity/mob.cpp
-  src/entity/armor_stand.cpp
-  src/entity/minecart.cpp
-  src/entity/player.cpp
-  src/entity/entity_codec_general.cpp
-  src/entity/world_entities.cpp
-  src/entity/explosion.cpp
-  src/rail.cpp
-  src/piston.cpp
-  src/containers.cpp
-  src/redstone/signal.cpp
-  src/redstone/wire.cpp
-  src/redstone/torch.cpp
-  src/redstone/diode.cpp
-  src/redstone/controls.cpp
-  src/redstone/consumers.cpp
-  src/shapes.cpp
-  src/nbt.cpp
-  src/storage.cpp
-  src/region.cpp
-  src/terrain_codec.cpp
-  src/entity_codec.cpp
-  src/chunk_lifecycle.cpp
-  src/world_chunk_manager/lifecycle.cpp
-  src/world_chunk_manager/residency_persistence.cpp
-  src/worldgen/chunk_status.cpp
-  src/worldgen/proto_chunk.cpp
-  src/worldgen/chunk_generator.cpp
-  src/worldgen/generator_factory.cpp
-  src/worldgen/worldgen_scheduler.cpp
-  src/worldgen/random_source.cpp
-  src/worldgen/noise.cpp
-  src/worldgen/density_function.cpp
-  src/worldgen/noise_router.cpp
-  src/worldgen/climate.cpp
-  src/worldgen/biome_source.cpp
-  src/worldgen/aquifer.cpp
-  src/worldgen/noise_chunk.cpp
-  src/worldgen/surface_rules.cpp
-  src/worldgen/value_providers.cpp
-  src/worldgen/carver.cpp
-  src/worldgen/structure.cpp
-  src/worldgen/jigsaw.cpp
-  src/worldgen/feature.cpp
-  src/worldgen/feature_extra.cpp
-  src/worldgen/tree_feature.cpp
-  src/worldgen/noise_chunk_generator.cpp
-  src/worldgen/spawn_placement.cpp
-  src/worldgen/mobs_at.cpp
-  src/worldgen/natural_spawner.cpp
-  src/worldgen/custom_spawners.cpp
-  src/litematic.cpp
-  src/command.cpp
+  src/world/block/state.cpp
+  src/world/chunk/chunk_section.cpp
+  src/world/block/blocks.cpp
+  src/world/block/block_tags.cpp
+  src/world/item/items.cpp
+  src/world/item/item_tags.cpp
+  src/world/item/item_use.cpp
+  src/world/block/random_tick.cpp
+  src/world/fluid/fluid.cpp
+  src/world/fluid/fluid_flow.cpp
+  src/world/light/optical.cpp
+  src/world/light/chunk_input.cpp
+  src/world/light/initial_chunk_lighter.cpp
+  src/world/light/snapshot.cpp
+  src/world/light/common.cpp
+  src/world/light/block_light_engine.cpp
+  src/world/light/sky_light_engine.cpp
+  src/world/light/service.cpp
+  src/core/periodic_cleanup.cpp
+  src/world/level/dimension.cpp
+  src/world/level/poi.cpp
+  src/world/level/portal.cpp
+  src/world/level/server_worlds.cpp
+  src/world/level/tickets.cpp
+  src/world/chunk/heightmap.cpp
+  src/world/level/types.cpp
+  src/world/level/level_ticks.cpp
+  src/world/level/chunk_storage.cpp
+  src/world/level/chunk_map.cpp
+  src/world/level/block_updates.cpp
+  src/world/level/random_tick_world.cpp
+  src/world/block/block_behaviours.cpp
+  src/world/entity/entity_type_registry.cpp
+  src/world/entity/entity_data.cpp
+  src/world/entity/entity_base.cpp
+  src/world/entity/inside_block_effects.cpp
+  src/world/entity/simple_entities.cpp
+  src/world/entity/projectiles.cpp
+  src/world/entity/vehicles_boat.cpp
+  src/world/entity/decorative_entities.cpp
+  src/world/entity/living_entity.cpp
+  src/world/entity/mob.cpp
+  src/world/entity/armor_stand.cpp
+  src/world/entity/minecart.cpp
+  src/world/entity/player.cpp
+  src/world/entity/entity_codec_general.cpp
+  src/world/entity/world_entities.cpp
+  src/world/entity/explosion.cpp
+  src/world/block/rail.cpp
+  src/world/block/entity/piston.cpp
+  src/world/block/entity/containers.cpp
+  src/world/block/redstone/signal.cpp
+  src/world/block/redstone/wire.cpp
+  src/world/block/redstone/torch.cpp
+  src/world/block/redstone/diode.cpp
+  src/world/block/redstone/controls.cpp
+  src/world/block/redstone/consumers.cpp
+  src/core/shapes.cpp
+  src/core/nbt.cpp
+  src/world/chunk/storage.cpp
+  src/world/chunk/region.cpp
+  src/world/chunk/terrain_codec.cpp
+  src/world/entity/entity_codec.cpp
+  src/world/level/chunk_lifecycle.cpp
+  src/world/level/chunk_manager/lifecycle.cpp
+  src/world/level/chunk_manager/residency_persistence.cpp
+  src/world/levelgen/chunk_status.cpp
+  src/world/levelgen/proto_chunk.cpp
+  src/world/levelgen/chunk_generator.cpp
+  src/world/levelgen/generator_factory.cpp
+  src/world/levelgen/worldgen_scheduler.cpp
+  src/world/levelgen/random_source.cpp
+  src/world/levelgen/noise.cpp
+  src/world/levelgen/density_function.cpp
+  src/world/levelgen/noise_router.cpp
+  src/world/levelgen/climate.cpp
+  src/world/levelgen/biome_source.cpp
+  src/world/levelgen/aquifer.cpp
+  src/world/levelgen/noise_chunk.cpp
+  src/world/levelgen/surface_rules.cpp
+  src/world/levelgen/value_providers.cpp
+  src/world/levelgen/carver.cpp
+  src/world/levelgen/structure.cpp
+  src/world/levelgen/jigsaw.cpp
+  src/world/levelgen/feature.cpp
+  src/world/levelgen/feature_extra.cpp
+  src/world/levelgen/tree_feature.cpp
+  src/world/levelgen/noise_chunk_generator.cpp
+  src/world/level/spawning/spawn_placement.cpp
+  src/world/level/spawning/mobs_at.cpp
+  src/world/level/spawning/natural_spawner.cpp
+  src/world/level/spawning/custom_spawners.cpp
+  src/world/chunk/litematic.cpp
+  src/commands/command.cpp
   vendor/lz4/lz4.c
   vendor/lz4/xxhash.c)
-set_source_files_properties(src/light/optical.cpp PROPERTIES
-  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/light_metadata.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/light_occlusion.inc")
-set_source_files_properties(src/items.cpp PROPERTIES
-  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/redstone/items_decl.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/items_registry.inc")
-set_source_files_properties(src/item_tags.cpp PROPERTIES
-  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/item_tags.inc")
+set_source_files_properties(src/world/light/optical.cpp PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_metadata.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_occlusion.inc")
+set_source_files_properties(src/world/item/items.cpp PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/redstone/world/item/items_decl.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/generated/items_registry.inc")
+set_source_files_properties(src/world/item/item_tags.cpp PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/item_tags.inc")
 target_include_directories(redstone_core PUBLIC include vendor PRIVATE src)
 target_include_directories(redstone_core PUBLIC vendor/lz4)
 target_compile_definitions(redstone_core PRIVATE REDSTONE_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
@@ -179,7 +179,7 @@ if(REDSTONE_BUILD_BENCHMARKS)
   add_executable(natural_spawn_benchmark benchmarks/natural_spawn_benchmark.cpp)
   target_link_libraries(natural_spawn_benchmark PRIVATE redstone_core redstone_allocator)
   if(REDSTONE_BENCHMARK_COUNT_ALLOCATIONS)
-    add_library(redstone_counted_allocator OBJECT src/allocator.cpp)
+    add_library(redstone_counted_allocator OBJECT src/core/allocator.cpp)
     target_include_directories(redstone_counted_allocator PUBLIC include)
     target_compile_definitions(redstone_counted_allocator PUBLIC REDSTONE_COUNT_ALLOCATIONS)
     if(REDSTONE_ALLOCATOR STREQUAL "jemalloc")
@@ -198,7 +198,8 @@ if(REDSTONE_BUILD_BENCHMARKS)
 endif()
 option(REDSTONE_BUILD_CLIENT "Build the lightweight Windows OpenGL debug client" ON)
 if(WIN32 AND REDSTONE_BUILD_CLIENT)
-  add_executable(redstone_client WIN32 src/client_win32.cpp)
+  add_executable(redstone_client WIN32 src/client/client_win32.cpp)
+  target_include_directories(redstone_client PRIVATE src)
   target_compile_definitions(redstone_client PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN REDSTONE_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
   target_link_libraries(redstone_client PRIVATE redstone_core redstone_allocator opengl32 gdi32 user32 shell32 ole32 windowscodecs)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/textures/block")
@@ -215,10 +216,10 @@ include(CTest)
 option(REDSTONE_BUILD_VANILLA_SERVER "Build the optional protocol 775 native server" OFF)
 if(REDSTONE_BUILD_VANILLA_SERVER)
   add_library(redstone_protocol
-    src/net/wire.cpp
-    src/net/session.cpp
-    src/net/session_interaction.cpp
-    src/net/session_tracking.cpp)
+    src/network/wire.cpp
+    src/network/session.cpp
+    src/network/session_interaction.cpp
+    src/network/session_tracking.cpp)
   target_include_directories(redstone_protocol PRIVATE src)
   target_link_libraries(redstone_protocol PUBLIC redstone_core)
   if(MSVC)
@@ -226,7 +227,7 @@ if(REDSTONE_BUILD_VANILLA_SERVER)
   else()
     target_compile_options(redstone_protocol PRIVATE -Wall -Wextra -Wpedantic)
   endif()
-  add_executable(redstone_vanilla_server src/net/server_main.cpp)
+  add_executable(redstone_vanilla_server src/network/server_main.cpp)
   target_link_libraries(redstone_vanilla_server PRIVATE redstone_protocol redstone_allocator)
   target_compile_definitions(redstone_vanilla_server PRIVATE REDSTONE_PROTOCOL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775" REDSTONE_ALLOCATOR_NAME="${REDSTONE_ALLOCATOR}")
   if(WIN32)
@@ -336,9 +337,9 @@ if(BUILD_TESTING)
       --tsv "${CMAKE_CURRENT_SOURCE_DIR}/assets/light26_1/block_light.tsv"
       --names "${CMAKE_CURRENT_SOURCE_DIR}/assets/light26_1/block_names.txt"
       --manifest "${CMAKE_CURRENT_SOURCE_DIR}/assets/light26_1/manifest.json"
-      --source "${CMAKE_CURRENT_SOURCE_DIR}/src/light_metadata.inc"
+      --source "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_metadata.inc"
       --faces "${CMAKE_CURRENT_SOURCE_DIR}/assets/light26_1/block_light_faces.tsv"
-      --faces-source "${CMAKE_CURRENT_SOURCE_DIR}/src/light_occlusion.inc")
+      --faces-source "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_occlusion.inc")
   endif()
   foreach(name dimension poi portal engine fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity item piston storage litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement redstone_components containers item_registry item_use entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}_tests.cpp")

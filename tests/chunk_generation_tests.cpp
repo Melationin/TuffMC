@@ -1,8 +1,8 @@
-#include "redstone/engine.hpp"
-#include "redstone/light/service.hpp"
-#include "redstone/world_chunk_manager.hpp"
-#include "redstone/worldgen.hpp"
-#include "redstone/worldgen/chunk_generator.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/light/service.hpp"
+#include "redstone/world/level/world_chunk_manager.hpp"
+#include "redstone/world/levelgen/worldgen.hpp"
+#include "redstone/world/levelgen/chunk_generator.hpp"
 
 #include <atomic>
 #include <chrono>

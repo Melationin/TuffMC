@@ -1,6 +1,6 @@
-#include "redstone/piston.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/storage.hpp"
+#include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/chunk/storage.hpp"
 #include <algorithm>
 #include <cassert>
 #include <bit>

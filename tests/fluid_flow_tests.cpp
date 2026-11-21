@@ -1,9 +1,9 @@
-#include "redstone/engine.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/piston.hpp"
-#include "redstone/shapes.hpp"
-#include "redstone/fluid.hpp"
-#include "redstone/fluid_flow.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/block/entity/piston.hpp"
+#include "redstone/core/shapes.hpp"
+#include "redstone/world/fluid/fluid.hpp"
+#include "redstone/world/fluid/fluid_flow.hpp"
 
 #include <algorithm>
 #include <iostream>

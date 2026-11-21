@@ -32,9 +32,9 @@ ENTITY_TYPE_JAVA = JAVA_ROOT / "world/entity/EntityType.java"
 COMPOSTER_JAVA = JAVA_ROOT / "world/level/block/ComposterBlock.java"
 FUEL_JAVA = JAVA_ROOT / "world/level/block/entity/FuelValues.java"
 
-DECL_INC = ROOT / "include/redstone/items_decl.inc"
-REG_INC = ROOT / "src/items_registry.inc"
-TAGS_INC = ROOT / "src/item_tags.inc"
+DECL_INC = ROOT / "include/redstone/world/item/items_decl.inc"
+REG_INC = ROOT / "src/generated/items_registry.inc"
+TAGS_INC = ROOT / "src/generated/item_tags.inc"
 
 
 def c_str(s: str) -> str:

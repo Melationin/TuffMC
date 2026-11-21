@@ -11,7 +11,7 @@ if ($actualJarSha1 -ne $expectedJarSha1) {
 }
 
 $names = Join-Path $root 'assets/light26_1/block_names.txt'
-$source = Get-Content -Raw (Join-Path $root 'src/blocks_registry.inc')
+$source = Get-Content -Raw (Join-Path $root 'src/generated/blocks_registry.inc')
 $matches = [regex]::Matches(
   $source,
   'const\s+Block\s+[A-Za-z0-9_]+\s*\{\s*"(minecraft:[^"]+)"')

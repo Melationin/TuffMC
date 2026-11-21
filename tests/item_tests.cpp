@@ -1,7 +1,7 @@
-#include "redstone/containers.hpp"
-#include "redstone/item.hpp"
-#include "redstone/item_tags.hpp"
-#include "redstone/item_use.hpp"
+#include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/item/item.hpp"
+#include "redstone/world/item/item_tags.hpp"
+#include "redstone/world/item/item_use.hpp"
 
 #include <algorithm>
 #include <cassert>

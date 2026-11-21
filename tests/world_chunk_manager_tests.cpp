@@ -1,7 +1,7 @@
-#include "redstone/entity.hpp"
-#include "redstone/piston.hpp"
-#include "redstone/storage.hpp"
-#include "redstone/world_chunk_manager.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/chunk/storage.hpp"
+#include "redstone/world/level/world_chunk_manager.hpp"
 
 #include <algorithm>
 #include <chrono>

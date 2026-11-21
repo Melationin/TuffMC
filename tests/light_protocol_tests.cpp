@@ -1,5 +1,5 @@
-#include "redstone/net/session.hpp"
-#include "redstone/hash.hpp"
+#include "redstone/network/session.hpp"
+#include "redstone/core/hash.hpp"
 
 #include <algorithm>
 #include <array>

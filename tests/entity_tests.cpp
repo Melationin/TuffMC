@@ -1,9 +1,9 @@
-#include "redstone/entity.hpp"
-#include "redstone/item.hpp"
-#include "redstone/piston.hpp"
-#include "redstone/redstone.hpp"
-#include "redstone/shapes.hpp"
-#include "redstone/storage.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/item/item.hpp"
+#include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/block/redstone.hpp"
+#include "redstone/core/shapes.hpp"
+#include "redstone/world/chunk/storage.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cmath>

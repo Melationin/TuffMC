@@ -2,21 +2,21 @@
 // 口径遵循 docs/spawn/mob_spawning_testing_plan.md 第 1 节：
 //   * 硬不变量（禁刷/上限/24 格圈/门控）用确定性断言；
 //   * 随机行为用「同夹具多刻统计收敛」验证，不锁随机序列。
-#include "redstone/engine.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/entity/mob.hpp"
-#include "redstone/entity/player.hpp"
-#include "redstone/light/service.hpp"
-#include "redstone/light/snapshot.hpp"
-#include "redstone/worldgen.hpp"
-#include "redstone/worldgen/mobs_at.hpp"
-#include "redstone/worldgen/proto_chunk.hpp"
-#include "redstone/worldgen/spawn_placement.hpp"
-#include "redstone/worldgen/structure.hpp"
-#include "redstone/terrain_codec.hpp"
-#include "redstone/region.hpp"
-#include "redstone/world_chunk_manager.hpp"
-#include "redstone/server_worlds.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/player.hpp"
+#include "redstone/world/light/service.hpp"
+#include "redstone/world/light/snapshot.hpp"
+#include "redstone/world/levelgen/worldgen.hpp"
+#include "redstone/world/level/spawning/mobs_at.hpp"
+#include "redstone/world/levelgen/proto_chunk.hpp"
+#include "redstone/world/level/spawning/spawn_placement.hpp"
+#include "redstone/world/levelgen/structure.hpp"
+#include "redstone/world/chunk/terrain_codec.hpp"
+#include "redstone/world/chunk/region.hpp"
+#include "redstone/world/level/world_chunk_manager.hpp"
+#include "redstone/world/level/server_worlds.hpp"
 
 #include <algorithm>
 #include <array>

@@ -1,6 +1,6 @@
-#include "redstone/worldgen/cubic_spline.hpp"
-#include "redstone/worldgen/density_function.hpp"
-#include "redstone/worldgen/noise_router.hpp"
+#include "redstone/world/levelgen/cubic_spline.hpp"
+#include "redstone/world/levelgen/density_function.hpp"
+#include "redstone/world/levelgen/noise_router.hpp"
 
 #include <array>
 #include <bit>

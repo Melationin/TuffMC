@@ -1,6 +1,6 @@
-#include "redstone/engine.hpp"
-#include "redstone/fluid.hpp"
-#include "redstone/fluid_flow.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/fluid/fluid.hpp"
+#include "redstone/world/fluid/fluid_flow.hpp"
 
 #include <iostream>
 #include <stdexcept>

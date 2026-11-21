@@ -1,10 +1,10 @@
-#include "redstone/command.hpp"
-#include "redstone/engine.hpp"
-#include "redstone/random_tick.hpp"
-#include "redstone/server_worlds.hpp"
-#include "redstone/storage.hpp"
+#include "redstone/commands/command.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/block/random_tick.hpp"
+#include "redstone/world/level/server_worlds.hpp"
+#include "redstone/world/chunk/storage.hpp"
 #ifdef REDSTONE_HAVE_PROTOCOL
-#include "redstone/net/session.hpp"
+#include "redstone/network/session.hpp"
 #endif
 
 #include <algorithm>

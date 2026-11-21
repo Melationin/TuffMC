@@ -1,6 +1,6 @@
-#include "redstone/engine.hpp"
-#include "redstone/worldgen.hpp"
-#include "redstone/worldgen/noise_chunk_generator.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/levelgen/worldgen.hpp"
+#include "redstone/world/levelgen/noise_chunk_generator.hpp"
 
 #include <atomic>
 #include <cassert>

@@ -1,6 +1,6 @@
-#include "redstone/command.hpp"
-#include "redstone/net/session.hpp"
-#include "redstone/storage.hpp"
+#include "redstone/commands/command.hpp"
+#include "redstone/network/session.hpp"
+#include "redstone/world/chunk/storage.hpp"
 #include <array>
 #include <chrono>
 #include <cassert>

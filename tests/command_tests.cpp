@@ -1,11 +1,11 @@
 // /tick and its command skeleton. The dispatcher, the tick rate manager and the
 // clientbound command tree are checked against the vanilla TickCommand /
 // ServerTickRateManager behaviour this simulator mirrors.
-#include "redstone/command.hpp"
-#include "redstone/engine.hpp"
-#include "redstone/entity/mob.hpp"
-#include "redstone/net/wire.hpp"
-#include "redstone/storage.hpp"
+#include "redstone/commands/command.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/mob.hpp"
+#include "redstone/network/wire.hpp"
+#include "redstone/world/chunk/storage.hpp"
 #include <cassert>
 #include <algorithm>
 #include <cmath>

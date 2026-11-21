@@ -1,5 +1,5 @@
-#include "redstone/storage.hpp"
-#include "redstone/tick_rate.hpp"
+#include "redstone/world/chunk/storage.hpp"
+#include "redstone/core/tick_rate.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>

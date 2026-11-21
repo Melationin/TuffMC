@@ -14,12 +14,12 @@
 // 「未照明 = 0」处理（S-2 语义），因此暗室可以直接刷怪。
 //
 // 所有输出都是实测值；未达标时只打印 FAIL 与数值，绝不为达标调整夹具或跳过计时。
-#include "redstone/block.hpp"
-#include "redstone/engine.hpp"
-#include "redstone/entity.hpp"
-#include "redstone/entity/mob.hpp"
-#include "redstone/entity/player.hpp"
-#include "redstone/worldgen.hpp"
+#include "redstone/world/block/block.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/player.hpp"
+#include "redstone/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
 #include <array>

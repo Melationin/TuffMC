@@ -1,7 +1,7 @@
-#include "redstone/engine.hpp"
-#include "redstone/piston.hpp"
-#include "redstone/redstone.hpp"
-#include "redstone/shapes.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/block/redstone.hpp"
+#include "redstone/core/shapes.hpp"
 
 #include <cassert>
 #include <iostream>

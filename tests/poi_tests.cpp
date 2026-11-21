@@ -1,11 +1,11 @@
-#include "redstone/poi.hpp"
+#include "redstone/world/level/poi.hpp"
 
-#include "redstone/block.hpp"
-#include "redstone/engine.hpp"
-#include "redstone/nbt.hpp"
-#include "redstone/region.hpp"
-#include "redstone/storage.hpp"
-#include "redstone/world_chunk_manager.hpp"
+#include "redstone/world/block/block.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/core/nbt.hpp"
+#include "redstone/world/chunk/region.hpp"
+#include "redstone/world/chunk/storage.hpp"
+#include "redstone/world/level/world_chunk_manager.hpp"
 
 #include <cassert>
 #include <chrono>

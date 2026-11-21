@@ -1,4 +1,4 @@
-#include "redstone/shapes.hpp"
+#include "redstone/core/shapes.hpp"
 #include <iostream>
 #include <stdexcept>
 using namespace redstone;
