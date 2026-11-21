@@ -90,8 +90,24 @@ void ItemEntity::mergeWithNeighbours(World &world) {
         return !isRemoved();
       });
 }
-// TODO: ItemEntity.playerTouch pickup, Thrower/Owner tracking, ItemStack
-// components, and item.onDestroyed effects require a player/inventory model.
+void ItemEntity::playerTouch(World &world, ServerPlayer &player) {
+  if (pickupDelay != 0 || item.empty())
+    return;
+  if (owner.has_value() && *owner != player.uuid)
+    return;
+  const int originalCount = item.count;
+  int accepted = originalCount;
+  if (player.onItemPickup)
+    accepted = std::clamp(player.onItemPickup(item), 0, originalCount);
+  if (accepted <= 0)
+    return;
+  if (world.entityTakenObserver)
+    world.entityTakenObserver(player.id, id, accepted);
+  item.count -= accepted;
+  if (item.count <= 0)
+    discard();
+}
+// TODO: item.onDestroyed container-item spill (e.g. shulker box / bundle) on destruction.
 void ItemEntity::tick(World &world) {
   if (item.empty()) {
     discard();
@@ -177,6 +193,28 @@ PrimedTnt::PrimedTnt(World &, Vec3 pos, Vec3 motion)
 void PrimedTnt::syncDataFields() {
   entityData_.set(kDataFuseId, fuse);
   entityData_.set(kDataBlockStateId, blockState);
+}
+void PrimedTnt::setOwner(const LivingEntity *owner) {
+  if (owner) {
+    ownerId_ = owner->id;
+    ownerUuid_ = owner->uuid;
+  } else {
+    ownerId_ = 0;
+    ownerUuid_.reset();
+  }
+}
+LivingEntity *PrimedTnt::getOwner(World &world) const {
+  if (ownerId_ == 0 && !ownerUuid_.has_value())
+    return nullptr;
+  for (const auto &entity : world.entities) {
+    if (!entity || entity->isRemoved())
+      continue;
+    if ((ownerId_ != 0 && entity->id == ownerId_) ||
+        (ownerUuid_.has_value() && entity->uuid == *ownerUuid_)) {
+      return dynamic_cast<LivingEntity *>(entity.get());
+    }
+  }
+  return nullptr;
 }
 void PrimedTnt::tick(World &world) {
   handlePortal(world);
@@ -383,7 +421,7 @@ void FallingBlockEntity::tick(World &world) {
       if (!cancelDrop) {
         bool mayReplace = isReplaceable(current);
         bool wouldContinueFalling =
-            isFree(world.getBlock(pos.relative(Direction::Down))) &&
+            isFree(world, world.getBlock(pos.relative(Direction::Down))) &&
             (!isConcrete || !stuckInWater);
         bool wouldSurvive =
             canSurvive(world, pos, blockState) && !wouldContinueFalling;

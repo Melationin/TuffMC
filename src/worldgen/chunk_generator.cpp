@@ -62,10 +62,12 @@ void copySnapshotLayerToOptional(const LightSectionSnapshot *secSnap,
 WorldGenRegion::WorldGenRegion(
     const ChunkStep &step, ProtoChunk &center,
     std::vector<BaseChunk *> squareCache, int radius, std::int64_t worldSeed,
-    std::vector<std::shared_ptr<BaseChunk>> pinnedChunks)
+    std::vector<std::shared_ptr<BaseChunk>> pinnedChunks,
+    bool skyLightEnabled, std::shared_ptr<const LightOpticalTable> optical)
     : step_(step), center_(center), cache_(std::move(squareCache)),
       pinned_(std::move(pinnedChunks)), radius_(radius),
-      stride_(radius * 2 + 1), worldSeed_(worldSeed) {
+      stride_(radius * 2 + 1), worldSeed_(worldSeed),
+      skyLightEnabled_(skyLightEnabled), optical_(std::move(optical)) {
   const std::size_t expected = static_cast<std::size_t>(stride_) * stride_;
   if (cache_.size() != expected) {
     throw std::invalid_argument(
@@ -190,8 +192,14 @@ std::string_view WorldGenRegion::getNoiseBiome(int quartX, int quartY,
                                                int quartZ) const {
   const int cx = quartX >> 2;
   const int cz = quartZ >> 2;
-  return getChunk(cx, cz, ChunkStatusId::Biomes)
-      .getNoiseBiome(quartX, quartY, quartZ);
+  BaseChunk *chunk = getChunkIfAllowed(cx, cz, ChunkStatusId::Biomes);
+  if (chunk != nullptr)
+    return chunk->getNoiseBiome(quartX, quartY, quartZ);
+  // 角落/边缘邻居未加载到 Biomes 时回退到中心区块对应边界 quart，避免抛 std::out_of_range。
+  const int minQx = center_.pos().x * 4;
+  const int minQz = center_.pos().z * 4;
+  return center_.getNoiseBiome(std::clamp(quartX, minQx, minQx + 3), quartY,
+                               std::clamp(quartZ, minQz, minQz + 3));
 }
 
 int WorldGenRegion::getHeight(HeightmapType type, int x, int z) const {
@@ -308,7 +316,17 @@ bool WorldGenRegion::noCollision(const Aabb &box) const {
   for (int y = yClamped0; y <= yClamped1; ++y) {
     for (int z = z0; z <= z1; ++z) {
       for (int x = x0; x <= x1; ++x) {
-        const BlockState state = getBlockState(x, y, z);
+        BaseChunk *chunk =
+            getChunkIfAllowed(x >> 4, z >> 4, ChunkStatusId::Empty);
+        if (chunk == nullptr)
+          continue;
+        BlockState state;
+        if (chunk->isWorldChunk() && chunk->resizeMutex != nullptr) {
+          std::shared_lock<std::shared_mutex> lock(*chunk->resizeMutex);
+          state = chunk->getBlockState(x, y, z);
+        } else {
+          state = chunk->getBlockState(x, y, z);
+        }
         const VoxelShape &shape = collisionShape(state);
         if (shape.empty())
           continue;
@@ -346,42 +364,107 @@ bool WorldGenRegion::containsAnyLiquid(const Aabb &box) const {
 }
 
 std::optional<int> WorldGenRegion::lightAt(LightLayer layer, Pos pos) const {
-  // 显式 `asyncWorldGenLight=true` 时两处数据源都为空（Light 阶段只投递给主线程
-  // LightService），返回 nullopt -> 调用方按原版「未照明 = 0」处理。
-  // 默认已在 S-3b 改为同步算光，因此正常路径能读到本区块光照；显式 async 的限制见
-  // docs/spawn/mob_spawning_implementation.md 的 S-3 未实现项第 1 条。
   if (center_.isOutsideBuildHeight(pos.y))
     return std::nullopt;
-  const int sectionY = pos.y >> 4;
-  const int sectionIndex = sectionY - center_.minSectionY();
-  if (sectionIndex < 0 || sectionIndex >= center_.sectionCount())
+  BaseChunk *targetBase =
+      getChunkIfAllowed(pos.x >> 4, pos.z >> 4, ChunkStatusId::Empty);
+  if (targetBase == nullptr)
     return std::nullopt;
-  const ProtoChunkSection &section = center_.section(sectionIndex);
-  const LightLayerStorage &storage =
-      layer == LightLayer::Sky ? section.skyLight : section.blockLight;
-  if (storage) {
-    // 与引擎 `readNibbleLight` 相同的半字节索引：(y, z, x) 打包，偶数低位/奇数高位。
-    const std::size_t index =
-        lightIndex(pos.x & 15, pos.y & 15, pos.z & 15);
-    const auto &bytes = *storage;
-    return static_cast<int>(
-        (bytes[index >> 1] >> ((index & 1u) * 4u)) & 15u);
+
+  if (targetBase->isProtoChunk()) {
+    const auto &proto = static_cast<const ProtoChunk &>(*targetBase);
+    const int sectionY = pos.y >> 4;
+    const int sectionIndex = sectionY - proto.minSectionY();
+    if (sectionIndex < 0 || sectionIndex >= proto.sectionCount())
+      return std::nullopt;
+    if (proto.isLightCorrect()) {
+      const ProtoChunkSection &section = proto.section(sectionIndex);
+      const LightLayerStorage &storage =
+          layer == LightLayer::Sky ? section.skyLight : section.blockLight;
+      if (storage) {
+        // 与引擎 `readNibbleLight` 相同的半字节索引：(y, z, x) 打包，偶数低位/奇数高位。
+        const std::size_t index =
+            lightIndex(pos.x & 15, pos.y & 15, pos.z & 15);
+        const auto &bytes = *storage;
+        return static_cast<int>(
+            (bytes[index >> 1] >> ((index & 1u) * 4u)) & 15u);
+      }
+    }
+    const std::shared_ptr<const PrecomputedChunkLight> precomputed =
+        proto.precomputedLight();
+    if (precomputed && precomputed->isLightOn) {
+      // `blockLayers` / `skyLayers` 的长度为 blockSectionCount + 2，
+      // 下标 = sectionY - (minBlockSectionY - 1)（上下各一个缓冲区段）。
+      const auto &layers =
+          layer == LightLayer::Sky ? precomputed->skyLayers
+                                   : precomputed->blockLayers;
+      const std::size_t layerIndex = static_cast<std::size_t>(
+          sectionY - (proto.minSectionY() - 1));
+      if (layerIndex < layers.size())
+        return static_cast<int>(
+            layers[layerIndex].get(pos.x & 15, pos.y & 15, pos.z & 15));
+    }
   }
-  const std::shared_ptr<const PrecomputedChunkLight> precomputed =
-      center_.precomputedLight();
-  if (precomputed && precomputed->isLightOn) {
-    // `blockLayers` / `skyLayers` 的长度为 blockSectionCount + 2，
-    // 下标 = sectionY - (minBlockSectionY - 1)（上下各一个缓冲区段）。
-    const auto &layers =
-        layer == LightLayer::Sky ? precomputed->skyLayers
-                                 : precomputed->blockLayers;
-    const std::size_t layerIndex = static_cast<std::size_t>(
-        sectionY - (center_.minSectionY() - 1));
-    if (layerIndex < layers.size())
-      return static_cast<int>(
-          layers[layerIndex].get(pos.x & 15, pos.y & 15, pos.z & 15));
+
+  // 异步光照模式下实时光照尚未发布：不等待 LightService，使用零开销垂直天空柱
+  // 亮度估算。方块光保守返回 0；无天空光维度（Nether 等）直接返回 0。
+  if (layer == LightLayer::Block || !skyLightEnabled_)
+    return 0;
+
+  const int minChunkY = targetBase->minY();
+  const int maxChunkY = targetBase->maxY();
+  const int topY = std::clamp(
+      getHeight(HeightmapType::WorldSurface, pos.x, pos.z), minChunkY - 1,
+      maxChunkY - 1);
+  if (pos.y > topY)
+    return 15;
+
+  int sky = 15;
+  const LightOpticalTable *opt = optical_.get();
+  auto attenuationOf = [opt](const BlockState &state) noexcept -> int {
+    const BlockLightProperties &props =
+        opt != nullptr ? (*opt)[opt->classForState(state.id())].properties
+                       : lightPropertiesOf(state);
+    return props.supported ? static_cast<int>(props.dampening) : 15;
+  };
+
+  if (targetBase->isProtoChunk()) {
+    const auto &proto = static_cast<const ProtoChunk &>(*targetBase);
+    const int lx = pos.x & 15;
+    const int lz = pos.z & 15;
+    const int minSecY = proto.minSectionY();
+    for (int y = topY; y >= pos.y;) {
+      const int secIdx = (y >> 4) - minSecY;
+      const ProtoChunkSection &sec = proto.section(secIdx);
+      if (sec.hasOnlyAir()) {
+        y = (y & ~15) - 1;
+        continue;
+      }
+      const BlockState state = sec.getBlockState(lx, y & 15, lz);
+      --y;
+      if (state.isAir())
+        continue;
+      const int dampening = attenuationOf(state);
+      if (dampening > 0) {
+        sky -= dampening;
+        if (sky <= 0)
+          return 0;
+      }
+    }
+  } else {
+    for (int y = topY; y >= pos.y; --y) {
+      const BlockState state = getBlockState(pos.x, y, pos.z);
+      if (state.isAir())
+        continue;
+      const int dampening = attenuationOf(state);
+      if (dampening > 0) {
+        sky -= dampening;
+        if (sky <= 0)
+          return 0;
+      }
+    }
   }
-  return std::nullopt;
+  return std::max(0, sky);
 }
 
 int WorldGenRegion::skyBrightness(Pos pos) const {
@@ -403,9 +486,11 @@ bool WorldGenRegion::hasLightData() const {
           center_.precomputedLight();
       precomputed && precomputed->isLightOn)
     return true;
-  for (const ProtoChunkSection &section : center_.sections())
-    if (section.blockLight || section.skyLight)
-      return true;
+  if (center_.isLightCorrect()) {
+    for (const ProtoChunkSection &section : center_.sections())
+      if (section.blockLight || section.skyLight)
+        return true;
+  }
   return false;
 }
 
@@ -540,8 +625,12 @@ void ChunkGenerationPipeline::advanceOneStep(ChunkTicketPos pos,
     }
   }
 
+  const SpawnContext spawnCtx = generator_.spawnContext();
+  const bool skyEnabled =
+      lightContext_ ? lightContext_->skyLightEnabled() : spawnCtx.skyLightEnabled;
+  auto optical = lightContext_ ? lightContext_->get() : nullptr;
   WorldGenRegion region(step, proto, std::move(squareCache), radius,
-                        worldSeed_);
+                        worldSeed_, {}, skyEnabled, std::move(optical));
   std::shared_ptr<const BaseChunk> handle;
   if (auto it = chunks_.find(pos); it != chunks_.end())
     handle = it->second;
@@ -708,12 +797,21 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
       proto.setLightCorrect(false);
     }
     break;
-  case ChunkStatusId::Spawn:
+  case ChunkStatusId::Spawn: {
     // 生成期刷怪开关必须由主线程显式提供（`ChunkGenerator::setSpawnContext`），
     // 这里把不可变快照交给 worker 本地的 `WorldGenRegion`，绝不读取全局状态。
-    region.setSpawnContext(generator.spawnContext());
+    const SpawnContext spawnCtx = generator.spawnContext();
+    region.setSpawnContext(spawnCtx);
+    if (lightContext != nullptr) {
+      region.setSkyLightEnabled(lightContext->skyLightEnabled());
+      if (auto optical = lightContext->get())
+        region.setOpticalTable(std::move(optical));
+    } else {
+      region.setSkyLightEnabled(spawnCtx.skyLightEnabled);
+    }
     generator.spawnOriginalMobs(region, proto, worldSeed);
     break;
+  }
   case ChunkStatusId::Full:
     proto.primeHeightmaps(ChunkStatus::full().heightmapsAfter());
     proto.flushDirtyHeightmaps();

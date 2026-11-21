@@ -23,6 +23,7 @@
 #include "redstone/storage.hpp"
 #include "redstone/tickets.hpp"
 #include "redstone/world_chunk_manager.hpp"
+#include "redstone/worldgen/chunk_generator.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -554,6 +555,7 @@ public:
       world->entityRemovedObserver = {};
       world->explosionObserver = {};
       world->fallingBlockLandObserver = {};
+      world->weatherEventObserver = {};
     }
     for (WorldChunkManager *manager : managers_) {
       manager->managedChunkInstalled = {};
@@ -585,9 +587,9 @@ int runServer(int argc, char **argv) {
     std::string bindHost = "127.0.0.1";
     bool worldgenDisabled = false;
     bool lightingDisabled = false;
-    // S-3b：默认同步算光，区块生成期 SPAWN 才能读到亮度；
-    // --async-worldgen-light 显式恢复异步投递。
-    bool asyncWorldGenLight = false;
+    // S-3b：默认异步投递光照，SPAWN 使用零开销天空柱亮度估算；
+    // --sync-worldgen-light 改为生成期同步内联算光，--async-worldgen-light 显式确认异步。
+    bool asyncWorldGenLight = true;
     bool saveOnlyOnUnload = true;
     std::string requestedDimension;
     std::vector<std::filesystem::path> blockTagPacks;
@@ -646,11 +648,11 @@ int runServer(int argc, char **argv) {
         continue;
       }
       if (arg == "--sync-worldgen-light") {
-        // 保留旧开关名：默认已是同步模式，这里显式确认。
         asyncWorldGenLight = false;
         continue;
       }
       if (arg == "--async-worldgen-light") {
+        // 默认已是异步模式，这里显式确认。
         asyncWorldGenLight = true;
         continue;
       }
@@ -1278,6 +1280,11 @@ int runServer(int argc, char **argv) {
                            originZ + 0.5};
         }
       }
+      worldSet->setWorldSpawn(
+          Pos{static_cast<int>(std::floor(options.spawn.x)),
+              static_cast<int>(std::floor(options.spawn.y)),
+              static_cast<int>(std::floor(options.spawn.z))},
+          "minecraft:overworld");
       std::cout << "TICKETED_SPAWN x=" << options.spawn.x
                 << " y=" << options.spawn.y << " z=" << options.spawn.z
                 << " view_distance=" << options.viewDistance << std::endl;
@@ -1397,6 +1404,14 @@ int runServer(int argc, char **argv) {
             writer.submit(c, c->session.takeOutputItems());
           }
       };
+      targetWorld.weatherEventObserver =
+          [&, wp](std::uint8_t event, float param, bool dimensionOnly) {
+            for (auto &c : connections)
+              if (!c->dead && (!dimensionOnly || &c->session.world() == wp)) {
+                c->session.sendGameEvent(event, param);
+                writer.submit(c, c->session.takeOutputItems());
+              }
+          };
       targetWorld.explosionObserver = [&, wp](Vec3 center, float radius,
                                               int blockCount) {
         for (auto &c : connections)
@@ -1437,17 +1452,83 @@ int runServer(int argc, char **argv) {
     // always available; /time is added when the ticketed world owns clocks.
     command::Dispatcher commands;
     command::registerTickCommand(commands);
+    command::registerDifficultyCommand(commands);
+    command::registerGameRuleCommand(commands);
+    command::registerGameModeCommand(commands);
+    command::registerSummonCommand(commands);
+    command::registerWeatherCommand(commands);
     TickRateManager tickRate;
     command::Context commandContext;
     commandContext.ticks = &tickRate;
+    commandContext.world = &world;
+    commandContext.weatherChanged = [&](int clearTime, int rainTime,
+                                        bool isRaining, bool isThundering) {
+      if (worldSet) {
+        if (auto *ow = worldSet->overworld(); ow && ow->world) {
+          ow->world->setWeatherParameters(clearTime, rainTime, isRaining,
+                                          isThundering);
+          setWorldMetadataWeather(worldSet->metadata(),
+                                  ow->world->clearWeatherTime,
+                                  ow->world->rainTime, ow->world->thunderTime,
+                                  ow->world->raining, ow->world->thundering);
+        }
+      } else {
+        world.setWeatherParameters(clearTime, rainTime, isRaining,
+                                   isThundering);
+      }
+    };
+    commandContext.difficultyChanged = [&](Difficulty d) {
+      if (worldSet) {
+        worldSet->setDifficulty(d);
+      } else {
+        world.setDifficulty(d);
+      }
+      const bool locked = worldSet ? worldSet->metadata().difficultyLocked : false;
+      for (auto &c : connections)
+        if (!c->dead && !c->session.closed()) {
+          c->session.sendDifficulty(d, locked);
+          writer.submit(c, c->session.takeOutputItems());
+        }
+    };
     if (worldSet) {
       command::registerTimeCommand(commands);
-      commandContext.world = &world;
       commandContext.worldClocks = &worldSet->metadata().worldClocks;
+      commandContext.gameRules = &worldSet->metadata().gameRules;
       commandContext.worldClockChanged = [&](BuiltinWorldClock clock) {
+        worldSet->syncSkyDarken();
         for (auto &c : connections)
           if (!c->dead && !c->session.closed()) {
             c->session.sendWorldClockUpdate(clock);
+            writer.submit(c, c->session.takeOutputItems());
+          }
+      };
+      commandContext.gameRulesChanged = [&]() {
+        const auto &rules = worldSet->metadata().gameRules;
+        for (const auto &level : worldSet->levels()) {
+          if (!level || !level->world)
+            continue;
+          level->world->tntExplodes = rules.tntExplodes;
+          level->world->advanceWeather = rules.advanceWeather;
+          level->world->maxSnowAccumulationHeight =
+              rules.maxSnowAccumulationHeight;
+          level->world->waterSourceConversion = rules.waterSourceConversion;
+          level->world->lavaSourceConversion = rules.lavaSourceConversion;
+          level->world->randomTickSpeed = rules.randomTickSpeed;
+          level->world->spawnMobs = rules.spawnMobs;
+          level->world->spawnMonsters = rules.spawnMonsters;
+          level->world->spawnPatrols = rules.spawnPatrols;
+          level->world->spawnPhantoms = rules.spawnPhantoms;
+          level->world->spawnWanderingTraders = rules.spawnWanderingTraders;
+          if (level->generator) {
+            auto ctx = level->generator->spawnContext();
+            ctx.spawnMobs = rules.spawnMobs;
+            level->generator->setSpawnContext(ctx);
+          }
+        }
+        for (auto &c : connections)
+          if (!c->dead && !c->session.closed()) {
+            c->session.setWorldClockSource(worldSet->metadata().worldClocks,
+                                           rules.advanceTime);
             writer.submit(c, c->session.takeOutputItems());
           }
       };
@@ -1529,6 +1610,8 @@ int runServer(int argc, char **argv) {
           command::Source source;
           source.permissionLevel = 4;
           source.name = "Server";
+          source.world = &world;
+          source.position = options.spawn;
           if (commands.run(line, source, commandContext) < 0) {
             std::cout << "Unknown or incomplete command: " << line << std::endl;
             continue;

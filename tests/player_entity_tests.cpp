@@ -127,6 +127,38 @@ void testItemAndXpPickup() {
   assert(item->isRemoved());
   assert(orb->isRemoved());
   assert(taken.size() == 2);
+
+  // ItemEntity Owner UUID restricts pickup to matching player UUID only.
+  auto ownerA = std::make_shared<ServerPlayer>(world, Vec3{6.5, 64.0, 6.5}, "A");
+  auto otherB = std::make_shared<ServerPlayer>(world, Vec3{6.5, 64.0, 6.5}, "B");
+  int pickedA = 0;
+  int pickedB = 0;
+  ownerA->onItemPickup = [&](const ItemStack &s) {
+    pickedA += s.count;
+    return s.count;
+  };
+  otherB->onItemPickup = [&](const ItemStack &s) {
+    pickedB += s.count;
+    return s.count;
+  };
+  world.addEntity(otherB);
+  auto ownedItem = std::make_shared<ItemEntity>(
+      world, Vec3{6.5, 64.0, 6.5}, itemStack("minecraft:diamond", 3));
+  ownedItem->pickupDelay = 0;
+  const EntityUuid targetUuid{11, 22, 33, 44};
+  ownerA->uuid = targetUuid;
+  ownedItem->setTarget(targetUuid);
+  world.addEntity(ownedItem);
+
+  world.tick();
+  assert(pickedB == 0);
+  assert(!ownedItem->isRemoved());
+
+  world.addEntity(ownerA);
+  world.tick();
+  assert(pickedA == 3);
+  assert(pickedB == 0);
+  assert(ownedItem->isRemoved());
 }
 
 void testPistonPushAndRidingDetectorRail() {
@@ -167,8 +199,11 @@ void testBedSleepSkipsNight() {
 
   int skippedCount = 0;
   world.nightSkippedObserver = [&]() { ++skippedCount; };
+  player->timeSinceRest = 80000;
+  assert(player->timeSinceRest == 80000);
   assert(player->sleepInBedAt(world, {3, 64, 3}));
   assert(player->isSleeping());
+  assert(player->timeSinceRest == 0);
   for (int i = 0; i < ServerPlayer::kSleepDurationTicks; ++i)
     world.tick();
   assert(skippedCount == 1);

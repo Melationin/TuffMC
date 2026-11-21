@@ -646,6 +646,8 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
     record.age = item->age;
     record.pickupDelay = item->pickupDelay;
     record.health = item->health;
+    record.thrower = item->thrower;
+    record.owner = item->owner;
     record.itemId = item->item.id;
     record.itemCount = item->item.count;
     result.records.emplace_back(std::move(record));

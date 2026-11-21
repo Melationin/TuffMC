@@ -2,6 +2,8 @@
 // clientbound command tree are checked against the vanilla TickCommand /
 // ServerTickRateManager behaviour this simulator mirrors.
 #include "redstone/command.hpp"
+#include "redstone/engine.hpp"
+#include "redstone/entity/mob.hpp"
 #include "redstone/net/wire.hpp"
 #include "redstone/storage.hpp"
 #include <cassert>
@@ -736,6 +738,59 @@ void messagesCarryTranslateKeys() {
   require(source.messages[0].args.empty(), "the line has no arguments");
   require(!source.messages[0].failure, "it is a success message");
 }
+
+void difficultyGameRuleGameModeSummonCommands() {
+  Dispatcher dispatcher;
+  registerDifficultyCommand(dispatcher);
+  registerGameRuleCommand(dispatcher);
+  registerGameModeCommand(dispatcher);
+  registerSummonCommand(dispatcher);
+
+  World world(-64, 320);
+  world.loadChunk(0, 0);
+  WorldGameRules rules;
+  Context ctx;
+  ctx.world = &world;
+  ctx.gameRules = &rules;
+
+  Source adminSrc;
+  adminSrc.permissionLevel = 2;
+  adminSrc.name = "Admin";
+  adminSrc.world = &world;
+  adminSrc.position = {4.5, 64.0, 4.5};
+  int observedMode = -1;
+  adminSrc.setGameMode = [&](int mode) { observedMode = mode; };
+
+  require(dispatcher.run("difficulty hard", adminSrc, ctx) ==
+              static_cast<int>(Difficulty::Hard),
+          "difficulty hard executes");
+  require(world.difficulty == Difficulty::Hard, "world difficulty updated");
+  require(dispatcher.run("difficulty", adminSrc, ctx) ==
+              static_cast<int>(Difficulty::Hard),
+          "difficulty query returns hard");
+
+  require(dispatcher.run("gamerule spawn_mobs false", adminSrc, ctx) == 0,
+          "gamerule spawn_mobs false executes");
+  require(!rules.spawnMobs && !world.spawnMobs, "spawn_mobs disabled");
+  require(dispatcher.run("gamerule spawn_mobs", adminSrc, ctx) == 0,
+          "gamerule spawn_mobs query returns 0");
+  require(dispatcher.run("gamerule spawn_mobs true", adminSrc, ctx) == 1,
+          "gamerule spawn_mobs true executes");
+  require(rules.spawnMobs && world.spawnMobs, "spawn_mobs enabled");
+
+  require(dispatcher.run("gamemode spectator", adminSrc, ctx) == 1,
+          "gamemode spectator executes");
+  require(observedMode == 3, "gamemode spectator sets mode 3");
+  require(dispatcher.run("gamemode survival", adminSrc, ctx) == 1,
+          "gamemode survival executes");
+  require(observedMode == 0, "gamemode survival sets mode 0");
+
+  require(dispatcher.run("summon minecraft:cow 5 64 5", adminSrc, ctx) == 1,
+          "summon cow with coords executes");
+  require(dispatcher.run("summon zombie", adminSrc, ctx) == 1,
+          "summon zombie at source position executes");
+  require(world.entities.size() == 2, "both summoned mobs added to world");
+}
 } // namespace
 
 int main() {
@@ -752,6 +807,7 @@ int main() {
     timeCommandTreeEncoding();
 #endif
     messagesCarryTranslateKeys();
+    difficultyGameRuleGameModeSummonCommands();
     std::cout << "command tests passed\n";
     return 0;
   } catch (const std::exception &e) {

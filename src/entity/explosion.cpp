@@ -1,7 +1,19 @@
 #include "entity/internal.hpp"
+#include "redstone/random_tick.hpp"
 
 namespace redstone {
 namespace {
+LivingEntity *indirectExplosionSource(World &world, Entity *source) {
+  if (!source)
+    return nullptr;
+  if (auto *tnt = dynamic_cast<PrimedTnt *>(source))
+    return tnt->getOwner(world);
+  if (auto *living = dynamic_cast<LivingEntity *>(source))
+    return living;
+  if (auto *proj = dynamic_cast<Projectile *>(source))
+    return dynamic_cast<LivingEntity *>(proj->getOwner(world));
+  return nullptr;
+}
 double seenPercent(World &world, Vec3 center, Entity &entity) {
   Aabb bb = entity.boundingBox();
   double xs = 1.0 / ((bb.maxX - bb.minX) * 2.0 + 1.0);
@@ -49,14 +61,18 @@ void addExplosionStack(std::vector<ExplosionStack> &stacks,
 }
 } // namespace
 
-void World::explode(Entity *source, Vec3 center, float radius, bool fire) {
-  (void)source; // Direct/indirect source identity only affects player credit.
+void World::explode(Entity *source, Vec3 center, float radius, bool fire,
+                    const DamageSource *damageSource) {
   // ServerExplosion.calculateExplodedPositions. The Java HashSet iteration
   // order is deliberately not reproduced (see docs/compatibility.md): positions
   // are deduplicated with a hash set and then sorted, reproducing the previous
   // ordered-set order without one tree node per ray step.
-  // TODO: Util.shuffle(targetBlocks, random), source damage attribution,
-  // block-entity explosion hooks, and fire creation.
+  // TODO: generic block-entity explosion hooks.
+  const DamageSource effectiveDamageSource =
+      damageSource ? *damageSource
+                   : DamageSource::fromKind(DamageKind::Explosion,
+                                            indirectExplosionSource(*this, source),
+                                            source, center);
   std::vector<Pos> &toBlow = explosionTargets_;
   toBlow.clear();
   ++explosionStats.explosions;
@@ -134,11 +150,10 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire) {
       }
       if (!prevAir || prevFluid)
         remainingPower -= prevResistance;
-      // Lithium "skip air": air positions are never destroyed by
-      // interactWithBlocks, and fire/counting are not modelled here. Later
-      // steps are strictly weaker, so only the first step inside a block
-      // can add it: repeated same-block steps only produced duplicates.
-      if (!sameBlock && remainingPower > 0 && !prevAir) {
+      // Lithium "skip air": when fire == false, air positions are never
+      // destroyed by interactWithBlocks. When fire == true, air positions must
+      // enter toBlow so createFire can ignite above solid-render blocks.
+      if (!sameBlock && remainingPower > 0 && (!prevAir || fire)) {
         ++explosionStats.candidates;
         toBlow.push_back({blockX, blockY, blockZ});
       }
@@ -160,7 +175,8 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire) {
               std::floor(center.z + doubleRadius + 1.0) + 1.0};
     auto candidates = entitiesIn(area);
     for (Entity *entity : candidates) {
-      if (!entity || entity->isRemoved() || entity->ignoreExplosion(*this))
+      if (!entity || entity == source || entity->isRemoved() ||
+          entity->ignoreExplosion(*this))
         continue;
       double dist = std::sqrt(entity->distanceToSqr(center)) / doubleRadius;
       if (dist > 1.0)
@@ -174,7 +190,7 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire) {
       float damage =
           static_cast<float>((power * power + power) / 2.0 * 7.0 * doubleRadius +
                              1.0);
-      entity->hurt(*this, DamageKind::Explosion, damage);
+      entity->hurtServer(*this, effectiveDamageSource, damage);
       if (entity->isRemoved())
         continue;
       double knockbackPower = (1.0 - dist) * exposure;
@@ -182,9 +198,6 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire) {
     }
   }
   // ServerExplosion.interactWithBlocks.
-  // TODO: TRIGGER_BLOCK explosions (e.g. wind charges) toggle unpowered
-  // fence gates without destroying them; this simulator only models the TNT
-  // destructive explosion mode here.
   // calculateExplodedPositions yields a set: sort and deduplicate instead of
   // paying a tree node per ray step.
   std::sort(toBlow.begin(), toBlow.end());
@@ -211,8 +224,12 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire) {
   for (const auto &entry : stacks)
     spawnItem(entry.pos, entry.stack.id, entry.stack.count);
   if (fire) {
-    // TODO: BaseFireBlock needs a registered fire block before explosion fire
-    // can be reproduced. Vanilla TNT passes fire=false.
+    for (const Pos pos : toBlow) {
+      if (random.nextInt(3) == 0 && getBlock(pos).isAir() &&
+          isSolidRenderState(getBlock(pos.relative(Direction::Down)))) {
+        setBlock(pos, firePlacementState(*this, pos), 3);
+      }
+    }
   }
   if (explosionObserver)
     explosionObserver(center, radius, static_cast<int>(toBlow.size()));

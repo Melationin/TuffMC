@@ -207,9 +207,32 @@ inline bool isFaceSturdyUpApprox(const BlockState &s) noexcept {
   return feature_detail::blockMatchesFaceSturdyUp(s);
 }
 
-bool canSurvivePlacement(const WorldGenRegion &region, const BlockState &state,
-                         Pos pos) {
-  const BlockState below = safeGetBlockState(region, pos.x, pos.y - 1, pos.z);
+class ConstWorldGenRegionAccess final : public FeatureBlockAccess {
+public:
+  explicit ConstWorldGenRegionAccess(const WorldGenRegion &region) noexcept
+      : region_(region) {}
+  int minY() const noexcept override { return region_.minY(); }
+  int maxY() const noexcept override { return region_.maxY(); }
+  BlockState getBlockState(int x, int y, int z) const noexcept override {
+    return feature_detail::regionGetBlockState(region_, x, y, z);
+  }
+  FluidState getFluidState(int x, int y, int z) const noexcept override {
+    return feature_detail::regionGetFluidState(region_, x, y, z);
+  }
+  int getHeight(HeightmapType type, int x, int z) const noexcept override {
+    return feature_detail::regionGetHeight(region_, type, x, z);
+  }
+  bool setBlockState(int, int, int, const BlockState &, int) override {
+    return false;
+  }
+
+private:
+  const WorldGenRegion &region_;
+};
+
+bool canSurvivePlacement(const FeatureBlockAccess &region,
+                         const BlockState &state, Pos pos) {
+  const BlockState below = region.getBlockState(pos.x, pos.y - 1, pos.z);
   if (state.is(Blocks::SUGAR_CANE)) {
     if (below.is(Blocks::SUGAR_CANE))
       return true;
@@ -220,8 +243,7 @@ bool canSurvivePlacement(const WorldGenRegion &region, const BlockState &state,
     for (Direction d : {Direction::North, Direction::South, Direction::West,
                         Direction::East}) {
       const Pos adj = pos.relative(d);
-      if (safeGetFluidState(region, adj.x, adj.y - 1, adj.z)
-              .is(Fluids::water())) {
+      if (region.getFluidState(adj.x, adj.y - 1, adj.z).is(Fluids::water())) {
         return true;
       }
     }
@@ -262,6 +284,12 @@ bool canSurvivePlacement(const WorldGenRegion &region, const BlockState &state,
                 .value_or(false);
   }
   return !below.isAir();
+}
+
+bool canSurvivePlacement(const WorldGenRegion &region, const BlockState &state,
+                         Pos pos) {
+  ConstWorldGenRegionAccess access(region);
+  return canSurvivePlacement(access, state, pos);
 }
 
 bool biomeShouldFreeze(const WorldgenRegistries &reg, std::string_view biomeId,
@@ -745,7 +773,7 @@ bool placeOreCore(const ConfiguredFeature &feat, WorldGenRegion &region,
 
 } // namespace
 
-bool BlockPredicate::test(const WorldGenRegion &region, Pos pos) const {
+bool BlockPredicate::test(const FeatureBlockAccess &region, Pos pos) const {
   const Pos p{pos.x + offset.x, pos.y + offset.y, pos.z + offset.z};
   switch (kind) {
   case Kind::AlwaysTrue:
@@ -763,18 +791,18 @@ bool BlockPredicate::test(const WorldGenRegion &region, Pos pos) const {
   case Kind::Not:
     return children.empty() ? false : !children.front().test(region, pos);
   case Kind::MatchingBlocks: {
-    const BlockState s = safeGetBlockState(region, p.x, p.y, p.z);
+    const BlockState s = region.getBlockState(p.x, p.y, p.z);
     for (const auto &id : ids)
       if (s.nameView() == id)
         return true;
     return false;
   }
   case Kind::MatchingBlockTag: {
-    const BlockState s = safeGetBlockState(region, p.x, p.y, p.z);
+    const BlockState s = region.getBlockState(p.x, p.y, p.z);
     return blockHasTag(s, tag).value_or(false);
   }
   case Kind::MatchingFluids: {
-    const FluidState fs = safeGetFluidState(region, p.x, p.y, p.z);
+    const FluidState fs = region.getFluidState(p.x, p.y, p.z);
     const std::string_view fname = fs.getType().name();
     for (const auto &id : ids)
       if (fname == id)
@@ -782,15 +810,15 @@ bool BlockPredicate::test(const WorldGenRegion &region, Pos pos) const {
     return false;
   }
   case Kind::HasSturdyFace: {
-    const BlockState s = safeGetBlockState(region, p.x, p.y, p.z);
+    const BlockState s = region.getBlockState(p.x, p.y, p.z);
     return isFaceSturdyUpApprox(s);
   }
   case Kind::Solid: {
-    const BlockState s = safeGetBlockState(region, p.x, p.y, p.z);
+    const BlockState s = region.getBlockState(p.x, p.y, p.z);
     return !s.isAir() && !s.block().isLiquid() && s.block().metadata().conductor;
   }
   case Kind::Replaceable: {
-    const BlockState s = safeGetBlockState(region, p.x, p.y, p.z);
+    const BlockState s = region.getBlockState(p.x, p.y, p.z);
     return s.isAir() || s.block().metadata().replaceable;
   }
   case Kind::WouldSurvive:
@@ -798,9 +826,14 @@ bool BlockPredicate::test(const WorldGenRegion &region, Pos pos) const {
   case Kind::InsideWorldBounds:
     return p.y >= region.minY() && p.y < region.maxY();
   case Kind::Unobstructed:
-    return safeGetBlockState(region, p.x, p.y, p.z).isAir();
+    return region.getBlockState(p.x, p.y, p.z).isAir();
   }
   return false;
+}
+
+bool BlockPredicate::test(const WorldGenRegion &region, Pos pos) const {
+  ConstWorldGenRegionAccess access(region);
+  return test(access, pos);
 }
 
 BlockState BlockStateProvider::getState(RandomSource &rng, Pos pos) const {
@@ -900,7 +933,7 @@ BlockState BlockStateProvider::getState(RandomSource &rng, Pos pos) const {
 }
 
 std::optional<BlockState>
-BlockStateProvider::getOptionalState(const WorldGenRegion &region,
+BlockStateProvider::getOptionalState(const FeatureBlockAccess &region,
                                      RandomSource &rng, Pos pos) const {
   if (kind == Kind::RuleBased) {
     for (const auto &r : rules) {
@@ -914,6 +947,13 @@ BlockStateProvider::getOptionalState(const WorldGenRegion &region,
     return std::nullopt;
   }
   return getState(rng, pos);
+}
+
+std::optional<BlockState>
+BlockStateProvider::getOptionalState(const WorldGenRegion &region,
+                                     RandomSource &rng, Pos pos) const {
+  ConstWorldGenRegionAccess access(region);
+  return getOptionalState(access, rng, pos);
 }
 
 namespace {

@@ -350,7 +350,6 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
   }
   // TODO: reproduce dirty/client notifications, POI, and generic block-entity
   // pre-removal/creation for supported entity blocks.
-  // The opt-in L-1 light handoff is below; propagation remains TODO(L-2a/L-2b).
   if (!old.sameBlock(state) && old.is(Blocks::MOVING_PISTON)) {
     if (!(flags & 256))
       pistonPreRemoveSideEffects(*this, p);

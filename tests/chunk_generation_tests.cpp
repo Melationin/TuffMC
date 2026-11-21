@@ -74,6 +74,27 @@ struct MemoryStore final : RawChunkStore {
   int writes = 0;
 };
 
+struct MemoryEntityStore final : RawEntityStore {
+  StoreReadResult readEntities(const ChunkTicketPos &position) override {
+    std::lock_guard lock(mutex);
+    const auto found = payloads.find(position);
+    if (found == payloads.end())
+      return {StoreReadStatus::Missing, {}, "entity store is empty"};
+    return {StoreReadStatus::Found, found->second, {}};
+  }
+
+  StoreWriteResult writeEntities(const ChunkTicketPos &position,
+                                 std::span<const std::uint8_t> nbt,
+                                 int) override {
+    std::lock_guard lock(mutex);
+    payloads[position].assign(nbt.begin(), nbt.end());
+    return {true, false, {}};
+  }
+
+  mutable std::mutex mutex;
+  std::map<ChunkTicketPos, std::vector<std::uint8_t>> payloads;
+};
+
 // 确定性的最小生成器：地表以上放金块、记录一个计划刻，并按需放置水源后处理。
 // 只用来证明“票等级 -> 生成 -> 安装 -> 可模拟 -> 落盘”的接线，不冒充 26.1 地形。
 class TestGenerator final : public worldgen::ChunkGenerator {
@@ -683,7 +704,8 @@ void testRealGeneratorInstall(const std::filesystem::path &assets) {
           worldgen::MultiNoiseBiomeSource::createOverworld()));
   World world;
   auto store = std::make_shared<MemoryStore>();
-  WorldChunkManager manager(world, store, 2, 4, emptyEntityProbe, {},
+  auto entityStore = std::make_shared<MemoryEntityStore>();
+  WorldChunkManager manager(world, store, 2, 4, emptyEntityProbe, entityStore,
                             generator);
   manager.setSaveOnlyOnUnload(false);
   manager.setGenerationThreadsForTest(4);
@@ -731,8 +753,8 @@ void testAsyncWorldGenLightAndSaveOnlyOnUnload() {
   auto generator = std::make_shared<TestGenerator>(false);
   WorldChunkManager manager(world, store, 2, 4, emptyEntityProbe, {},
                             generator);
-  require(!manager.asyncWorldGenLight(),
-            "asyncWorldGenLight defaults to false (S-3b: SPAWN needs generation light)");
+  require(manager.asyncWorldGenLight(),
+          "asyncWorldGenLight defaults to true (S-3b: SPAWN uses sky-column fallback)");
   require(manager.saveOnlyOnUnload(), "saveOnlyOnUnload defaults to true");
   manager.setAutosaveLimitsForTest({64, 8, 32,
                                     std::chrono::milliseconds{5},

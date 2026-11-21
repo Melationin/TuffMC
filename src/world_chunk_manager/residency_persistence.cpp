@@ -242,29 +242,37 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       chunk.persistedLight = std::move(persisted);
       chunk.refreshPersistedLightIndex(minSecY, count);
     }
-  } else if (loaded.prebuiltSections && loaded.prebuiltBiomes) {
-    // 生成路径：区段存储已经在 ProtoChunk 里按最终位宽构建好，直接 move 进来。
-    for (int i = 0; i < loaded.prebuiltSectionCount; ++i) {
-      const int sectionY = loaded.prebuiltMinSectionY + i;
-      const int baseY = sectionY * 16;
-      if (baseY < world_.minY() || baseY + 15 >= world_.maxY()) {
-        errors_[position] = "generated section Y is outside World height";
-        return false;
+  } else {
+    if (loaded.structuresTag.has_value()) {
+      worldgen::ChunkStructureData parsed =
+          worldgen::decodeChunkStructureDataTag(*loaded.structuresTag);
+      if (!parsed.starts.empty() || !parsed.references.empty())
+        worldgen::chunkStructureData(chunk) = std::move(parsed);
+    }
+    if (loaded.prebuiltSections && loaded.prebuiltBiomes) {
+      // 生成路径：区段存储已经在 ProtoChunk 里按最终位宽构建好，直接 move 进来。
+      for (int i = 0; i < loaded.prebuiltSectionCount; ++i) {
+        const int sectionY = loaded.prebuiltMinSectionY + i;
+        const int baseY = sectionY * 16;
+        if (baseY < world_.minY() || baseY + 15 >= world_.maxY()) {
+          errors_[position] = "generated section Y is outside World height";
+          return false;
+        }
+        const int sectionIndex = world_.sectionIndex(baseY);
+        if (sectionIndex < 0 || sectionIndex >= world_.sectionCount()) {
+          errors_[position] = "generated section cannot map into World storage";
+          return false;
+        }
+        const std::size_t index = static_cast<std::size_t>(sectionIndex);
+        World::Section &section = chunk.sections[index];
+        section = std::move((*loaded.prebuiltSections)[static_cast<std::size_t>(i)]);
+        // 光照的权威数据在 LightService 里，World 区段不保留原型携带的层。
+        section.blockLight.reset();
+        section.skyLight.reset();
+        chunk.biomeSections[index] =
+            std::move((*loaded.prebuiltBiomes)[static_cast<std::size_t>(i)]);
+        writableSections.insert(sectionY);
       }
-      const int sectionIndex = world_.sectionIndex(baseY);
-      if (sectionIndex < 0 || sectionIndex >= world_.sectionCount()) {
-        errors_[position] = "generated section cannot map into World storage";
-        return false;
-      }
-      const std::size_t index = static_cast<std::size_t>(sectionIndex);
-      World::Section &section = chunk.sections[index];
-      section = std::move((*loaded.prebuiltSections)[static_cast<std::size_t>(i)]);
-      // 光照的权威数据在 LightService 里，World 区段不保留原型携带的层。
-      section.blockLight.reset();
-      section.skyLight.reset();
-      chunk.biomeSections[index] =
-          std::move((*loaded.prebuiltBiomes)[static_cast<std::size_t>(i)]);
-      writableSections.insert(sectionY);
     }
   }
 
@@ -439,6 +447,8 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
             item->age = decoded.age;
             item->pickupDelay = decoded.pickupDelay;
             item->health = decoded.health;
+            item->thrower = decoded.thrower;
+            item->owner = decoded.owner;
             entity = std::move(item);
           } else if constexpr (std::is_same_v<T,
                                               entity_codec::TntEntityData>) {
@@ -527,8 +537,17 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     entity->uuid = uuid;
     entityPositions.emplace_back(uuid, position);
     storedEntities.push_back(std::move(entity));
-    for (auto &passenger : treePassengers)
+    for (auto &passenger : treePassengers) {
+      if (!passenger || passenger->uuid == EntityUuid{} ||
+          !entityUuids.insert(passenger->uuid).second ||
+          world_.hasEntityUuid(passenger->uuid)) {
+        errors_[loaded.position] =
+            "duplicate or zero persisted passenger entity UUID";
+        return false;
+      }
+      entityPositions.emplace_back(passenger->uuid, passenger->position);
       storedEntities.push_back(std::move(passenger));
+    }
     treePassengers.clear();
   }
 

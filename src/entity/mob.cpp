@@ -94,6 +94,187 @@ bool isSlimeType(std::string_view id) {
   return id == "minecraft:slime" || id == "minecraft:magma_cube";
 }
 
+bool hasSlot16BabyData(std::string_view id) {
+  // AgeableMob (incl. Animal, AbstractVillager, AgeableWaterCreature,
+  // AbstractNautilus, Strider, Hoglin, Turtle, Tadpole, etc.) + Zombie family.
+  // Piglin extends AbstractPiglin so its DATA_BABY_ID is slot 17 (slot 16 is
+  // DATA_IMMUNE_TO_ZOMBIFICATION).
+  return isAgeableMobType(id) || isZombieFamilyMobType(id) ||
+         id == "minecraft:zombified_piglin" ||
+         id == "minecraft:dolphin" || id == "minecraft:squid" ||
+         id == "minecraft:glow_squid" || id == "minecraft:nautilus" ||
+         id == "minecraft:zombie_nautilus" ||
+         id == "minecraft:wandering_trader" ||
+         id == "minecraft:villager" || id == "minecraft:bee" ||
+         id == "minecraft:mule" || id == "minecraft:sniffer" ||
+         id == "minecraft:tadpole" || id == "minecraft:skeleton_horse" ||
+         id == "minecraft:happy_ghast" || id == "minecraft:camel_husk";
+}
+
+struct SpeciesDefaultAttributes {
+  double maxHealth = 20.0;
+  double movementSpeed = 0.7;
+  double followRange = 16.0;
+  double attackDamage = 2.0;
+  double armor = 0.0;
+  double stepHeight = 0.6;
+};
+
+SpeciesDefaultAttributes defaultAttributesFor(std::string_view id) {
+  // Matches 26.1 DefaultAttributes.java / each entity's createAttributes().
+  if (id == "minecraft:allay")
+    return {20.0, 0.1, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:armadillo")
+    return {12.0, 0.14, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:axolotl")
+    return {14.0, 1.0, 16.0, 2.0, 0.0, 1.0};
+  if (id == "minecraft:bat")
+    return {6.0, 0.7, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:bee")
+    return {10.0, 0.3, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:blaze")
+    return {20.0, 0.23, 48.0, 6.0, 0.0, 0.6};
+  if (id == "minecraft:bogged" || id == "minecraft:parched")
+    return {16.0, 0.25, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:breeze")
+    return {30.0, 0.63, 24.0, 3.0, 0.0, 0.6};
+  if (id == "minecraft:camel" || id == "minecraft:camel_husk")
+    return {32.0, 0.09, 16.0, 2.0, 0.0, 1.5};
+  if (id == "minecraft:cat" || id == "minecraft:ocelot")
+    return {10.0, 0.3, 16.0, 3.0, 0.0, 0.6};
+  if (id == "minecraft:cave_spider")
+    return {12.0, 0.3, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:chicken")
+    return {4.0, 0.25, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:cod" || id == "minecraft:salmon" ||
+      id == "minecraft:tropical_fish" || id == "minecraft:pufferfish")
+    return {3.0, 0.7, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:cow" || id == "minecraft:mooshroom")
+    return {10.0, 0.2, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:creaking")
+    return {1.0, 0.4, 32.0, 3.0, 0.0, 1.0625};
+  if (id == "minecraft:creeper")
+    return {20.0, 0.25, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:dolphin")
+    return {10.0, 1.2, 16.0, 3.0, 0.0, 0.6};
+  if (id == "minecraft:donkey" || id == "minecraft:mule" ||
+      id == "minecraft:llama" || id == "minecraft:trader_llama")
+    return {53.0, 0.175, 16.0, 2.0, 0.0, 1.0};
+  if (id == "minecraft:drowned")
+    return {20.0, 0.23, 35.0, 3.0, 2.0, 1.0};
+  if (id == "minecraft:elder_guardian")
+    return {80.0, 0.3, 16.0, 8.0, 0.0, 0.6};
+  if (id == "minecraft:ender_dragon")
+    return {200.0, 0.7, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:enderman")
+    return {40.0, 0.3, 64.0, 7.0, 0.0, 1.0};
+  if (id == "minecraft:endermite")
+    return {8.0, 0.25, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:evoker")
+    return {24.0, 0.5, 12.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:fox")
+    return {10.0, 0.3, 32.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:frog")
+    return {10.0, 1.0, 16.0, 10.0, 0.0, 1.0};
+  if (id == "minecraft:ghast")
+    return {10.0, 0.7, 100.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:happy_ghast")
+    return {20.0, 0.05, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:giant")
+    return {100.0, 0.5, 16.0, 50.0, 0.0, 0.6};
+  if (id == "minecraft:glow_squid" || id == "minecraft:squid")
+    return {10.0, 0.7, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:goat")
+    return {10.0, 0.2, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:guardian")
+    return {30.0, 0.5, 16.0, 6.0, 0.0, 0.6};
+  if (id == "minecraft:hoglin" || id == "minecraft:zoglin")
+    return {40.0, 0.3, 16.0, 6.0, 0.0, 0.6};
+  if (id == "minecraft:horse")
+    return {53.0, 0.225, 16.0, 2.0, 0.0, 1.0};
+  if (id == "minecraft:husk" || id == "minecraft:zombie" ||
+      id == "minecraft:zombie_villager")
+    return {20.0, 0.23, 35.0, 3.0, 2.0, 0.6};
+  if (id == "minecraft:illusioner")
+    return {32.0, 0.5, 18.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:iron_golem")
+    return {100.0, 0.25, 16.0, 15.0, 0.0, 1.0};
+  if (id == "minecraft:magma_cube")
+    return {1.0, 0.3, 16.0, 1.0, 3.0, 0.6};
+  if (id == "minecraft:mooshroom")
+    return {10.0, 0.2, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:nautilus")
+    return {15.0, 1.0, 16.0, 3.0, 0.0, 0.6};
+  if (id == "minecraft:zombie_nautilus")
+    return {15.0, 1.1, 16.0, 3.0, 0.0, 0.6};
+  if (id == "minecraft:panda")
+    return {20.0, 0.15, 16.0, 6.0, 0.0, 0.6};
+  if (id == "minecraft:parrot")
+    return {6.0, 0.2, 16.0, 3.0, 0.0, 0.6};
+  if (id == "minecraft:phantom")
+    return {20.0, 0.7, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:pig")
+    return {10.0, 0.25, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:piglin")
+    return {16.0, 0.35, 16.0, 5.0, 0.0, 0.6};
+  if (id == "minecraft:piglin_brute")
+    return {50.0, 0.35, 12.0, 7.0, 0.0, 0.6};
+  if (id == "minecraft:pillager")
+    return {24.0, 0.35, 32.0, 5.0, 0.0, 0.6};
+  if (id == "minecraft:polar_bear")
+    return {30.0, 0.25, 20.0, 6.0, 0.0, 0.6};
+  if (id == "minecraft:rabbit")
+    return {3.0, 0.3, 16.0, 3.0, 0.0, 0.6};
+  if (id == "minecraft:ravager")
+    return {100.0, 0.3, 32.0, 12.0, 0.0, 1.0};
+  if (id == "minecraft:sheep")
+    return {8.0, 0.23, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:shulker")
+    return {30.0, 0.7, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:silverfish")
+    return {8.0, 0.25, 16.0, 1.0, 0.0, 0.6};
+  if (id == "minecraft:skeleton" || id == "minecraft:stray" ||
+      id == "minecraft:wither_skeleton")
+    return {20.0, 0.25, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:skeleton_horse")
+    return {15.0, 0.2, 16.0, 2.0, 0.0, 1.0};
+  if (id == "minecraft:slime")
+    return {1.0, 0.3, 16.0, 1.0, 0.0, 0.6};
+  if (id == "minecraft:sniffer")
+    return {14.0, 0.1, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:snow_golem")
+    return {4.0, 0.2, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:spider")
+    return {16.0, 0.3, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:strider")
+    return {20.0, 0.175, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:tadpole")
+    return {6.0, 1.0, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:turtle")
+    return {30.0, 0.25, 16.0, 2.0, 0.0, 1.0};
+  if (id == "minecraft:vex")
+    return {14.0, 0.7, 16.0, 4.0, 0.0, 0.6};
+  if (id == "minecraft:villager")
+    return {20.0, 0.5, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:vindicator")
+    return {24.0, 0.35, 12.0, 5.0, 0.0, 0.6};
+  if (id == "minecraft:wandering_trader")
+    return {20.0, 0.7, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:warden")
+    return {500.0, 0.3, 24.0, 30.0, 0.0, 0.6};
+  if (id == "minecraft:witch")
+    return {26.0, 0.25, 16.0, 2.0, 0.0, 0.6};
+  if (id == "minecraft:wither")
+    return {300.0, 0.6, 40.0, 2.0, 4.0, 0.6};
+  if (id == "minecraft:wolf")
+    return {8.0, 0.3, 16.0, 4.0, 0.0, 0.6};
+  if (id == "minecraft:zombie_horse")
+    return {25.0, 0.225, 16.0, 2.0, 0.0, 1.0};
+  if (id == "minecraft:zombified_piglin")
+    return {20.0, 0.23, 35.0, 5.0, 2.0, 0.6};
+  return {};
+}
+
 // 对应 Entity.snapTo(x, y, z, yRot, xRot)：写入位置与朝向，并让头部朝向与躯干一致。
 // 运行期 setPos 会刷新包围盒与区段索引，因此调用方必须在 addEntity 之前/之后
 // 保证实体已在目标位置。
@@ -164,11 +345,41 @@ bool isZombieFamilyMobType(std::string_view typeId) {
 Mob::Mob(std::string_view typeId) : LivingEntity(typeId) {
   entityData_.define(kDataMobFlagsId, EntityDataSerializer::Byte,
                      std::int8_t{0});
+  const std::string &id = typeName();
+  if (isSlimeType(id)) {
+    entityData_.define(kDataSizeId, EntityDataSerializer::Int, 1);
+  } else if (id == "minecraft:piglin") {
+    entityData_.define(kDataPiglinImmuneId, EntityDataSerializer::Boolean,
+                       false);
+    entityData_.define(kDataPiglinBabyId, EntityDataSerializer::Boolean, false);
+  } else if (hasSlot16BabyData(id)) {
+    entityData_.define(kDataBabyId, EntityDataSerializer::Boolean, false);
+  }
+
+  const SpeciesDefaultAttributes defaults = defaultAttributesFor(id);
   attributes_.ensure(AttributeId::FollowRange);
-  // TODO(S-5): 26.1 的逐品种 DefaultAttributes（Cow=10 HP、Zombie=20 HP、
-  // Ghast=10 HP 等）尚未移植；当前全部品种沿用 LivingEntity 的通用默认值 20 HP，
-  // 这不影响存档往返与清除规则，但与原版生命值/攻击力数值不一致。
-  // Slime/MagmaCube 的尺寸相关生命/速度/攻击在 setSize 中按源码设置。
+  attributes_.setBaseValue(AttributeId::FollowRange, defaults.followRange);
+  attributes_.setBaseValue(AttributeId::MaxHealth, defaults.maxHealth);
+  attributes_.setBaseValue(AttributeId::MovementSpeed, defaults.movementSpeed);
+  attributes_.setBaseValue(AttributeId::AttackDamage, defaults.attackDamage);
+  if (defaults.armor != 0.0)
+    attributes_.setBaseValue(AttributeId::Armor, defaults.armor);
+  if (defaults.stepHeight != 0.6)
+    attributes_.setBaseValue(AttributeId::StepHeight, defaults.stepHeight);
+  setHealth(maxHealth());
+}
+
+bool Mob::canBreatheUnderwater() const {
+  const std::string &id = typeName();
+  // TODO: dolphin air-breathing AI
+  return id == "minecraft:cod" || id == "minecraft:salmon" ||
+         id == "minecraft:pufferfish" || id == "minecraft:tropical_fish" ||
+         id == "minecraft:squid" || id == "minecraft:glow_squid" ||
+         id == "minecraft:axolotl" || id == "minecraft:guardian" ||
+         id == "minecraft:elder_guardian" || id == "minecraft:drowned" ||
+         id == "minecraft:turtle" || id == "minecraft:dolphin" ||
+         id == "minecraft:tadpole" || id == "minecraft:nautilus" ||
+         id == "minecraft:zombie_nautilus";
 }
 
 bool Mob::isEffectiveAi() const { return LivingEntity::isEffectiveAi() && !noAi; }
@@ -189,8 +400,14 @@ EntityDimensions Mob::getDimensions(Pose pose) const {
 void Mob::setAge(int newAge) {
   const bool wasBaby = isBaby();
   age = newAge;
-  if (wasBaby != isBaby())
+  const bool nowBaby = isBaby();
+  if (wasBaby != nowBaby)
     refreshDimensions();
+  if (typeName() == "minecraft:piglin") {
+    entityData_.set(kDataPiglinBabyId, nowBaby);
+  } else if (!isSlimeType(typeName()) && hasSlot16BabyData(typeName())) {
+    entityData_.set(kDataBabyId, nowBaby);
+  }
 }
 
 void Mob::setBaby(bool baby) { setAge(baby ? kBabyStartAge : 0); }
@@ -198,6 +415,8 @@ void Mob::setBaby(bool baby) { setAge(baby ? kBabyStartAge : 0); }
 void Mob::setSize(int newSize, bool updateHealth) {
   const int actual = std::clamp(newSize, 1, 127);
   size = actual;
+  if (isSlimeType(typeName()))
+    entityData_.set(kDataSizeId, actual);
   refreshDimensions();
   attributes_.setBaseValue(AttributeId::MaxHealth,
                            static_cast<double>(actual) * actual);
@@ -246,6 +465,13 @@ void Mob::syncDataFields() {
   if (leftHanded)
     flags |= kMobFlagLeftHanded;
   entityData_.set(kDataMobFlagsId, flags);
+  if (isSlimeType(typeName())) {
+    entityData_.set(kDataSizeId, size);
+  } else if (typeName() == "minecraft:piglin") {
+    entityData_.set(kDataPiglinBabyId, isBaby());
+  } else if (hasSlot16BabyData(typeName())) {
+    entityData_.set(kDataBabyId, isBaby());
+  }
 }
 
 bool Mob::requiresCustomPersistence() const {
@@ -254,6 +480,22 @@ bool Mob::requiresCustomPersistence() const {
 
 bool Mob::removeWhenFarAway(double distSqr) const {
   (void)distSqr;
+  const std::string &id = typeName();
+  // Cat / Ocelot: 26.1 returns !isTame() && tickCount > 2400 (or !isTrusting()).
+  if (id == "minecraft:cat" || id == "minecraft:ocelot")
+    return !isPersistenceRequired() && tickCount > 2400;
+  // Passive creatures, wandering trader (uses despawnDelay), golems & bosses.
+  if (type().category == MobCategory::Creature)
+    return false;
+  if (id == "minecraft:wandering_trader" || id == "minecraft:iron_golem" ||
+      id == "minecraft:snow_golem" || id == "minecraft:shulker" ||
+      id == "minecraft:elder_guardian" || id == "minecraft:ender_dragon" ||
+      id == "minecraft:wither" || id == "minecraft:warden" ||
+      id == "minecraft:allay" || id == "minecraft:camel" ||
+      id == "minecraft:sniffer" || id == "minecraft:armadillo" ||
+      id == "minecraft:villager") {
+    return false;
+  }
   return true;
 }
 
@@ -416,7 +658,8 @@ SpawnGroupData Mob::finalizeSpawn(World &world, SpawnGroupData groupData,
       if (std::shared_ptr<Mob> skeleton =
               createMob(world, "minecraft:skeleton")) {
         snapTo(*skeleton, position.x, position.y, position.z, yaw);
-        skeleton->finalizeSpawn(world, SpawnGroupData{}, reason);
+        skeleton->finalizeSpawn(world, SpawnGroupData{},
+                                EntitySpawnReason::Jockey);
         world.addEntity(skeleton);
         skeleton->startRiding(*this, false, false);
       }
@@ -448,8 +691,8 @@ SpawnGroupData Mob::finalizeSpawn(World &world, SpawnGroupData groupData,
         snapTo(*chicken, position.x, position.y, position.z, yaw);
         chicken->finalizeSpawn(world, SpawnGroupData{},
                                EntitySpawnReason::Jockey);
-        startRiding(*chicken, false, false);
         world.addEntity(chicken);
+        startRiding(*chicken, false, false);
       }
     }
   }

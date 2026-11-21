@@ -206,8 +206,11 @@ inline bool canSurvive(World &world, Pos pos, const BlockState &state) {
     return railCanSurvive(world, pos, state);
   return true;
 }
-inline bool isFree(const BlockState &state) {
-  return air(state) || isReplaceable(state);
+inline bool isFree(const World &world, const BlockState &state) {
+  return air(state) ||
+         world.hasBlockTag(state, "minecraft:fire").value_or(false) ||
+         isLiquidBlock(state) || state.block().metadata().replaceable ||
+         isReplaceable(state);
 }
 // 复用的线程局部碰撞箱查询缓冲：对齐原版 Level.noCollision，避免每次调用反复分配内存。
 inline std::vector<ShapeBox> &scratchBoxes() {

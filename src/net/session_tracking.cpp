@@ -683,12 +683,40 @@ void Session::sendEntityDataValues(
   send("set_entity_data", std::move(values));
 }
 
+void Session::sendEntityEquipment(const LivingEntity &living,
+                                  TrackedEntity &tracked, bool initial) {
+  std::vector<std::size_t> slots;
+  slots.reserve(static_cast<std::size_t>(EquipmentSlot::Count));
+  for (std::size_t i = 0; i < static_cast<std::size_t>(EquipmentSlot::Count);
+       ++i) {
+    const ItemStack &current =
+        living.getItemBySlot(static_cast<EquipmentSlot>(i));
+    if (initial ? !current.empty() : (current != tracked.lastEquipment[i]))
+      slots.push_back(i);
+  }
+  if (slots.empty())
+    return;
+  Writer out;
+  out.varInt(living.id);
+  for (std::size_t k = 0; k < slots.size(); ++k) {
+    const std::size_t slotIdx = slots[k];
+    const ItemStack &current =
+        living.getItemBySlot(static_cast<EquipmentSlot>(slotIdx));
+    const bool shouldContinue = (k + 1) < slots.size();
+    out.u8(static_cast<std::uint8_t>(slotIdx) |
+           (shouldContinue ? static_cast<std::uint8_t>(0x80u) : 0u));
+    stack(out, current);
+    tracked.lastEquipment[slotIdx] = current;
+  }
+  send("set_equipment", std::move(out));
+}
+
 void Session::sendPassengers(const Entity &e, TrackedEntity &tracked) {
   std::vector<int> passengerIds;
   const auto passengers = e.getPassengers();
   passengerIds.reserve(passengers.size());
   for (const auto &p : passengers) {
-    if (p)
+    if (p && !p->isRemoved() && p->id > 0)
       passengerIds.push_back(p->id);
   }
   if (passengerIds == tracked.lastPassengerIds)
@@ -755,6 +783,8 @@ void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
   sendEntityDataValues(e.id, initialValues);
   tracked.lastDataRevision = e.entityData().revision();
   send("bundle_delimiter");
+  if (const auto *living = dynamic_cast<const LivingEntity *>(&e))
+    sendEntityEquipment(*living, tracked, true);
   sendPassengers(e, tracked);
 
   tracked.base = e.position;
@@ -881,6 +911,8 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       sendEntityDataValues(e.id, dirtyData);
       tracked.lastDataRevision = e.entityData().revision();
     }
+    if (const auto *living = dynamic_cast<const LivingEntity *>(&e))
+      sendEntityEquipment(*living, tracked, false);
   }
   ++tracked.tickCount;
 }
@@ -971,6 +1003,12 @@ void Session::entityAdded(const Entity &entity) {
     if (inserted) {
       sendEntitySpawn(entity, tracked->second);
       tracked->second.lastSeenGeneration = syncGeneration_;
+    }
+    if (const auto vehicle = entity.getVehicle(); vehicle && vehicle->id > 0) {
+      if (auto it = trackedEntities_.find(vehicle->id);
+          it != trackedEntities_.end()) {
+        sendPassengers(*vehicle, it->second);
+      }
     }
   } catch (const ProtocolError &) {
     disconnect("Unsupported entity state for protocol 775");

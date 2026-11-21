@@ -170,8 +170,8 @@ bool fluidHasTag(const Fluid &fluid, FluidTag tag);
 
 const Fluid *findFluidByName(std::string_view name);
 
-// 对应 `BlockBehaviour.getFluidState` 的注册表子集：液体方块解码其 `level` 属性，非液体方块返回 `minecraft:empty`。
-// TODO: 含水宿主方块（waterlogged hosts）返回其宿主流体状态；该部分属于任务 F-5。
+// 对应 `BlockBehaviour.getFluidState` 的注册表子集：液体方块解码其 `level` 属性，
+// 含水宿主方块（`waterlogged=true`）及固有水生植物/气泡柱返回满格水源，其余返回 `minecraft:empty`。
 FluidState fluidStateOf(const BlockState &state);
 
 // 需要完整 `Fluid` 类型定义的内联访问器。

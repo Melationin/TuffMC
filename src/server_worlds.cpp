@@ -58,6 +58,38 @@ std::uint64_t deriveDimensionSeed(std::uint64_t worldSeed,
   return worldSeed ^ fnv1a64(normalized);
 }
 
+float overworldBaseSkyLightLevelForTicks(std::int64_t totalTicks) noexcept {
+  // 26.1 Timelines.OVERWORLD_DAY (period = 24000):
+  //   SKY_LIGHT_LEVEL base = 15.0F, FloatModifier.MULTIPLY keyframes:
+  //     133 -> 1.0F, 11867 -> 1.0F, 13670 -> 0.26666668F, 22330 -> 0.26666668F
+  constexpr std::int64_t kPeriod = 24000;
+  constexpr float kNightMultiplier = 0.26666668f;
+  std::int64_t t = totalTicks % kPeriod;
+  if (t < 0)
+    t += kPeriod;
+  float mult = 1.0f;
+  if (t >= 133 && t <= 11867) {
+    mult = 1.0f;
+  } else if (t > 11867 && t < 13670) {
+    const float alpha = static_cast<float>(t - 11867) /
+                        static_cast<float>(13670 - 11867);
+    mult = 1.0f + (kNightMultiplier - 1.0f) * alpha;
+  } else if (t >= 13670 && t <= 22330) {
+    mult = kNightMultiplier;
+  } else {
+    const std::int64_t elapsed = (t > 22330) ? (t - 22330) : (kPeriod - 22330 + t);
+    const float alpha =
+        static_cast<float>(elapsed) / static_cast<float>(kPeriod + 133 - 22330);
+    mult = kNightMultiplier + (1.0f - kNightMultiplier) * alpha;
+  }
+  return 15.0f * mult;
+}
+
+int overworldSkyDarkenForTicks(std::int64_t totalTicks) noexcept {
+  const float skyLightLevel = overworldBaseSkyLightLevelForTicks(totalTicks);
+  return std::clamp(static_cast<int>(15.0f - skyLightLevel), 0, 11);
+}
+
 ServerWorldSet::~ServerWorldSet() noexcept = default;
 
 ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
@@ -107,11 +139,29 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
         worldgen::SpawnContext spawnContext;
         spawnContext.spawnMobs = set.metadata_.gameRules.spawnMobs;
         spawnContext.hasCeiling = stem.type.hasCeiling;
+        spawnContext.skyLightEnabled = stem.type.hasSkyLight;
         level->generator->setSpawnContext(spawnContext);
       }
     }
     level->world->setGameTime(set.metadata_.gameTime);
+    level->world->setDifficulty(set.metadata_.difficulty);
+    level->world->setWorldSpawn(set.metadata_.spawnPos);
+    level->world->setWorldSpawnDimension(set.metadata_.spawnDimension);
+    level->world->setSeaLevel(stem.id == "minecraft:the_nether"
+                                  ? 32
+                                  : (stem.id == "minecraft:the_end" ? 0 : 63));
     level->world->tntExplodes = set.metadata_.gameRules.tntExplodes;
+    level->world->advanceWeather = set.metadata_.gameRules.advanceWeather;
+    level->world->maxSnowAccumulationHeight =
+        set.metadata_.gameRules.maxSnowAccumulationHeight;
+    if (level->world->canHaveWeather()) {
+      level->world->clearWeatherTime = set.metadata_.clearWeatherTime;
+      level->world->rainTime = set.metadata_.rainTime;
+      level->world->thunderTime = set.metadata_.thunderTime;
+      level->world->raining = set.metadata_.raining;
+      level->world->thundering = set.metadata_.thundering;
+      level->world->prepareWeather();
+    }
     level->world->waterSourceConversion =
         set.metadata_.gameRules.waterSourceConversion;
     level->world->lavaSourceConversion =
@@ -172,6 +222,7 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     }
     set.levels_.push_back(std::move(level));
   }
+  set.syncSkyDarken();
   return set;
 }
 
@@ -211,11 +262,48 @@ void ServerWorldSet::enableLighting(LightWorkerOptions options) {
   }
 }
 
+void ServerWorldSet::syncSkyDarken() {
+  const std::int64_t overworldTicks =
+      metadata_.worldClocks.state(BuiltinWorldClock::Overworld).totalTicks;
+  const float overworldBase = overworldBaseSkyLightLevelForTicks(overworldTicks);
+  for (const auto &level : levels_) {
+    if (!level || !level->world)
+      continue;
+    if (level->stem.id == "minecraft:overworld") {
+      level->world->setBaseSkyLightLevel(overworldBase);
+    } else if (level->stem.id == "minecraft:the_nether") {
+      level->world->setBaseSkyLightLevel(4.0f);
+    } else {
+      level->world->setBaseSkyLightLevel(15.0f);
+    }
+    level->world->updateSkyBrightness();
+  }
+}
+
+void ServerWorldSet::setDifficulty(Difficulty difficulty) {
+  setWorldMetadataDifficulty(metadata_, difficulty);
+  for (const auto &level : levels_) {
+    if (level && level->world)
+      level->world->setDifficulty(difficulty);
+  }
+}
+
+void ServerWorldSet::setWorldSpawn(Pos pos, std::string_view dimensionId) {
+  setWorldMetadataSpawn(metadata_, pos, dimensionId);
+  for (const auto &level : levels_) {
+    if (level && level->world) {
+      level->world->setWorldSpawn(metadata_.spawnPos);
+      level->world->setWorldSpawnDimension(metadata_.spawnDimension);
+    }
+  }
+}
+
 void ServerWorldSet::tick(bool runsNormally, bool tickChunks) {
   const auto tickStart = std::chrono::steady_clock::now();
   // Vanilla MinecraftServer.tickChildren advances WorldClocks once per server
   // tick rather than once per ServerLevel.
   metadata_.worldClocks.tick(runsNormally, metadata_.gameRules.advanceTime);
+  syncSkyDarken();
   const std::int64_t preTickTime = metadata_.gameTime;
   const std::int64_t nextTime =
       (runsNormally && tickChunks) ? (preTickTime + 1) : preTickTime;
@@ -237,6 +325,13 @@ void ServerWorldSet::tick(bool runsNormally, bool tickChunks) {
   }
   processPendingPortalTransfers(*this);
   metadata_.gameTime = nextTime;
+  if (const DimensionLevel *ow = overworld(); ow && ow->world) {
+    metadata_.clearWeatherTime = ow->world->clearWeatherTime;
+    metadata_.rainTime = ow->world->rainTime;
+    metadata_.thunderTime = ow->world->thunderTime;
+    metadata_.raining = ow->world->raining;
+    metadata_.thundering = ow->world->thundering;
+  }
   if (runsNormally && tickChunks && cleanupManager_) {
     const double elapsedMs =
         std::chrono::duration<double, std::milli>(
@@ -260,6 +355,11 @@ void ServerWorldSet::pumpAll() {
 void ServerWorldSet::saveMetadataAndTickets() {
   if (worldDir_.empty())
     return;
+  if (const DimensionLevel *ow = overworld(); ow && ow->world) {
+    setWorldMetadataWeather(metadata_, ow->world->clearWeatherTime,
+                            ow->world->rainTime, ow->world->thunderTime,
+                            ow->world->raining, ow->world->thundering);
+  }
   setWorldMetadataTime(metadata_, metadata_.gameTime);
   saveWorldMetadata(worldDir_, metadata_);
   (void)metadata_.worldClocks.saveIfDirty(

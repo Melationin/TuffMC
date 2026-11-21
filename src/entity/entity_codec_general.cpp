@@ -332,6 +332,14 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
     addTag(tag, "Health", intTag(2, item->health));
     addTag(tag, "Age", intTag(2, item->age));
     addTag(tag, "PickupDelay", intTag(2, item->pickupDelay));
+    if (item->thrower.has_value())
+      addTag(tag, "Thrower",
+             makeIntArray({(*item->thrower)[0], (*item->thrower)[1],
+                           (*item->thrower)[2], (*item->thrower)[3]}));
+    if (item->owner.has_value())
+      addTag(tag, "Owner",
+             makeIntArray({(*item->owner)[0], (*item->owner)[1],
+                           (*item->owner)[2], (*item->owner)[3]}));
     addTag(tag, "Item", encodeItemStackTag(item->item));
   } else if (const auto *tnt = dynamic_cast<const PrimedTnt *>(&entity)) {
     addTag(tag, "fuse", intTag(2, tnt->fuse));
@@ -477,16 +485,18 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
       addTag(tag, "CustomName", strTag(*name));
     if (mob->isCustomNameVisible())
       addTag(tag, "CustomNameVisible", intTag(1, 1));
-    if (const auto *living = dynamic_cast<const LivingEntity *>(mob)) {
-      const ItemStack &main = living->getItemBySlot(EquipmentSlot::MainHand);
-      const ItemStack &off = living->getItemBySlot(EquipmentSlot::OffHand);
-      // TODO(S-5): equipment/attributes/brain/leash 行位置/掉落表未持久化；
-      // 非空装备会让存档丢失可观察行为，因此这里显式拒绝而不是静默丢弃。
-      if (!main.empty() || !off.empty()) {
-        error = "mob entity equipment persistence is not implemented";
-        return {};
+    nbt::Tag eq;
+    eq.type = 10;
+    bool hasAnyEq = false;
+    for (const auto &[slot, key] : kEquipmentSlotNames) {
+      const ItemStack &s = mob->getItemBySlot(slot);
+      if (!s.empty()) {
+        addTag(eq, key, encodeItemStackTag(s));
+        hasAnyEq = true;
       }
     }
+    if (hasAnyEq)
+      addTag(tag, "equipment", std::move(eq));
   }
 
   const auto passengers = entity.getPassengers();
@@ -573,6 +583,24 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
       e->pickupDelay = static_cast<int>(*pd);
     if (auto h = integerField(tag, "Health"))
       e->health = static_cast<int>(*h);
+    if (const nbt::Tag *th = field(tag, "Thrower")) {
+      if (th->type != 11 || th->ints.size() != 4) {
+        out.status = DecodeStatus::Corrupt;
+        out.detail = "item entity Thrower must be IntArray[4]";
+        return out;
+      }
+      e->thrower = std::array<std::int32_t, 4>{th->ints[0], th->ints[1],
+                                               th->ints[2], th->ints[3]};
+    }
+    if (const nbt::Tag *ow = field(tag, "Owner")) {
+      if (ow->type != 11 || ow->ints.size() != 4) {
+        out.status = DecodeStatus::Corrupt;
+        out.detail = "item entity Owner must be IntArray[4]";
+        return out;
+      }
+      e->owner = std::array<std::int32_t, 4>{ow->ints[0], ow->ints[1],
+                                             ow->ints[2], ow->ints[3]};
+    }
     ent = std::move(e);
   } else if (typeId == "minecraft:tnt") {
     auto e = std::make_shared<PrimedTnt>(world, pos, motion);
@@ -832,7 +860,7 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
         "NoGravity", "Silent", "Invisible", "CustomName",
         "CustomNameVisible", "PersistenceRequired", "NoAI", "LeftHanded",
         "NoActionTime", "CanPickUpLoot", "Leashed", "Passengers",
-        "Age", "IsBaby", "Size", "DespawnDelay"};
+        "Age", "IsBaby", "Size", "DespawnDelay", "equipment"};
     for (const auto &[name, value] : tag.compound) {
       (void)value;
       if (!allowed.contains(name)) {
@@ -881,6 +909,24 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
     }
     if (auto v = integerField(tag, "CustomNameVisible"))
       mob->setCustomNameVisible(*v != 0);
+    if (const nbt::Tag *eq = field(tag, "equipment")) {
+      if (eq->type != 10) {
+        out.status = DecodeStatus::Corrupt;
+        out.detail = "mob equipment must be TAG_Compound";
+        return out;
+      }
+      for (const auto &[slot, key] : kEquipmentSlotNames) {
+        if (const nbt::Tag *st = field(*eq, key)) {
+          ItemStack stack;
+          if (!decodeItemStackTag(*st, stack)) {
+            out.status = DecodeStatus::Corrupt;
+            out.detail = std::string("invalid mob equipment item for ") + key;
+            return out;
+          }
+          mob->setItemSlot(slot, std::move(stack));
+        }
+      }
+    }
     ent = std::move(mob);
   } else {
     // TODO(S-5): 其余 AI 生物（未进入 supportedMobTypeIds 的品种）仍显式拒绝，

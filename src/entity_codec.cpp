@@ -147,8 +147,8 @@ bool decodeItem(const nbt::Tag &entity, std::int32_t chunkX,
   }
   static const std::set<std::string> allowed{
       "id", "UUID", "Pos", "Motion", "Rotation", "Health", "Age",
-      "PickupDelay", "Item", "OnGround", "Fire", "fall_distance", "Air",
-      "PortalCooldown", "Invulnerable"};
+      "PickupDelay", "Thrower", "Owner", "Item", "OnGround", "Fire",
+      "fall_distance", "Air", "PortalCooldown", "Invulnerable"};
   for (const auto &[name, value] : entity.compound) {
     (void)value;
     if (!allowed.contains(name)) {
@@ -205,6 +205,22 @@ bool decodeItem(const nbt::Tag &entity, std::int32_t chunkX,
   out.health = static_cast<int>(health->number);
   out.age = static_cast<int>(age->number);
   out.pickupDelay = static_cast<int>(pickup->number);
+  if (const nbt::Tag *thrower = field(entity, "Thrower")) {
+    if (thrower->type != 11 || thrower->ints.size() != 4) {
+      error = "item entity Thrower must be IntArray[4]";
+      return false;
+    }
+    out.thrower = std::array<std::int32_t, 4>{
+        thrower->ints[0], thrower->ints[1], thrower->ints[2], thrower->ints[3]};
+  }
+  if (const nbt::Tag *owner = field(entity, "Owner")) {
+    if (owner->type != 11 || owner->ints.size() != 4) {
+      error = "item entity Owner must be IntArray[4]";
+      return false;
+    }
+    out.owner = std::array<std::int32_t, 4>{owner->ints[0], owner->ints[1],
+                                            owner->ints[2], owner->ints[3]};
+  }
   if ((onGround->number != 0 && onGround->number != 1) ||
       air->number != 300 || portal->number != 0 ||
       invulnerable->number != 0 || !std::isfinite(fall->real)) {
@@ -880,6 +896,18 @@ nbt::Tag encodeItemEntity(const ItemEntityData &item,
   add(entity, "Health", integerTag(2, normalized.health));
   add(entity, "Age", integerTag(2, normalized.age));
   add(entity, "PickupDelay", integerTag(2, normalized.pickupDelay));
+  if (normalized.thrower.has_value()) {
+    nbt::Tag throwerTag;
+    throwerTag.type = 11;
+    throwerTag.ints.assign(normalized.thrower->begin(), normalized.thrower->end());
+    add(entity, "Thrower", std::move(throwerTag));
+  }
+  if (normalized.owner.has_value()) {
+    nbt::Tag ownerTag;
+    ownerTag.type = 11;
+    ownerTag.ints.assign(normalized.owner->begin(), normalized.owner->end());
+    add(entity, "Owner", std::move(ownerTag));
+  }
   nbt::Tag stack;
   stack.type = 10;
   add(stack, "id", stringTag(normalized.itemId));

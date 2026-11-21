@@ -150,7 +150,7 @@ public:
 
   bool isAffectedByFluids() const { return true; }
   bool isSensitiveToWater() const { return false; }
-  bool canBreatheUnderwater() const { return false; }
+  virtual bool canBreatheUnderwater() const { return false; }
   bool isInvertedHealAndHarm() const { return false; }
   virtual float getWaterSlowDown() const { return 0.8f; }
   virtual double getFluidJumpThreshold() const {
@@ -166,8 +166,8 @@ public:
 
   bool hurt(World &world, DamageKind kind, float amount) override;
   /// 服务端伤害入口，使用完整的 `DamageSource` 语义（与 `Entity::hurt` 区分以兼容原版 26.1）。
-  virtual bool hurtServer(World &world, const DamageSource &source,
-                          float amount);
+  bool hurtServer(World &world, const DamageSource &source,
+                  float amount) override;
   virtual void knockback(World &world, double power, double xd, double zd);
   bool causeFallDamage(World &world, double distance, float damageMultiplier,
                        DamageKind kind) override;

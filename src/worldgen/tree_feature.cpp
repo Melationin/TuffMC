@@ -1,6 +1,8 @@
 #include "redstone/worldgen/feature.hpp"
 
+#include "picojson.h"
 #include "redstone/block_tags.hpp"
+#include "redstone/engine.hpp"
 #include "redstone/hash.hpp"
 #include "redstone/worldgen/chunk_generator.hpp"
 #include "redstone/worldgen/noise_chunk_generator.hpp"
@@ -10,7 +12,10 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -25,6 +30,96 @@ using feature_detail::regionGetBlockState;
 using feature_detail::regionGetFluidState;
 using feature_detail::regionGetHeight;
 using feature_detail::regionSetBlockState;
+
+inline BlockState regionGetBlockState(const FeatureBlockAccess &access, int x,
+                                      int y, int z) noexcept {
+  return access.getBlockState(x, y, z);
+}
+inline FluidState regionGetFluidState(const FeatureBlockAccess &access, int x,
+                                      int y, int z) noexcept {
+  return access.getFluidState(x, y, z);
+}
+inline int regionGetHeight(const FeatureBlockAccess &access, HeightmapType type,
+                           int x, int z) noexcept {
+  return access.getHeight(type, x, z);
+}
+inline bool regionSetBlockState(FeatureBlockAccess &access, int x, int y, int z,
+                                const BlockState &state, int flags = 2) {
+  return access.setBlockState(x, y, z, state, flags);
+}
+
+class WorldGenRegionAccess final : public FeatureBlockAccess {
+public:
+  explicit WorldGenRegionAccess(WorldGenRegion &region) noexcept
+      : region_(region) {}
+  int minY() const noexcept override { return region_.minY(); }
+  int maxY() const noexcept override { return region_.maxY(); }
+  BlockState getBlockState(int x, int y, int z) const noexcept override {
+    return feature_detail::regionGetBlockState(region_, x, y, z);
+  }
+  FluidState getFluidState(int x, int y, int z) const noexcept override {
+    return feature_detail::regionGetFluidState(region_, x, y, z);
+  }
+  int getHeight(HeightmapType type, int x, int z) const noexcept override {
+    return feature_detail::regionGetHeight(region_, type, x, z);
+  }
+  bool setBlockState(int x, int y, int z, const BlockState &state,
+                     int flags) override {
+    return feature_detail::regionSetBlockState(region_, x, y, z, state, flags);
+  }
+  WorldGenRegion *asWorldGenRegion() noexcept override { return &region_; }
+
+private:
+  WorldGenRegion &region_;
+};
+
+class LiveWorldFeatureAccess final : public FeatureBlockAccess {
+public:
+  explicit LiveWorldFeatureAccess(World &world) noexcept : world_(world) {}
+  int minY() const noexcept override { return world_.minY(); }
+  int maxY() const noexcept override { return world_.maxY(); }
+  BlockState getBlockState(int x, int y, int z) const noexcept override {
+    return world_.getBlock({x, y, z});
+  }
+  FluidState getFluidState(int x, int y, int z) const noexcept override {
+    return fluidStateOf(world_.getBlock({x, y, z}));
+  }
+  int getHeight(HeightmapType type, int x, int z) const noexcept override {
+    return world_.getHeight(type, x, z);
+  }
+  bool setBlockState(int x, int y, int z, const BlockState &state,
+                     int flags) override {
+    return world_.isLoaded({x, y, z}) && world_.setBlock({x, y, z}, state, flags);
+  }
+
+private:
+  World &world_;
+};
+
+class EngineRandomSourceAdapter final : public RandomSource {
+public:
+  explicit EngineRandomSourceAdapter(Random &rng) noexcept : rng_(rng) {}
+  PositionalRandomFactory forkPositional() override {
+    return PositionalRandomFactory::legacy(rng_.nextLong());
+  }
+  void setSeed(std::int64_t seed) override {
+    rng_.setSeed(seed);
+    gaussian_.reset();
+  }
+  std::int32_t nextInt() override { return rng_.nextInt(); }
+  std::int32_t nextInt(std::int32_t bound) override {
+    return rng_.nextInt(bound);
+  }
+  std::int64_t nextLong() override { return rng_.nextLong(); }
+  bool nextBoolean() override { return rng_.nextInt() < 0; }
+  float nextFloat() override { return rng_.nextFloat(); }
+  double nextDouble() override { return rng_.nextDouble(); }
+  double nextGaussian() override { return gaussian_.nextGaussian(*this); }
+
+private:
+  Random &rng_;
+  MarsagliaPolarGaussian gaussian_;
+};
 
 constexpr double kPi = 3.14159265358979323846;
 
@@ -155,14 +250,14 @@ bool matchesHolderSet(const BlockState &s, std::string_view tag,
   return false;
 }
 
-bool validTreePos(const WorldGenRegion &region, Pos p) {
+bool validTreePos(const FeatureBlockAccess &region, Pos p) {
   const BlockState s = regionGetBlockState(region, p.x, p.y, p.z);
   return s.isAir() ||
          blockHasTag(s, "minecraft:replaceable_by_trees").value_or(false);
 }
 
 bool trunkValidTreePos(const ConfiguredFeature::TreeConfig &cfg,
-                       const WorldGenRegion &region, Pos p) {
+                       const FeatureBlockAccess &region, Pos p) {
   if (validTreePos(region, p))
     return true;
   if (!cfg.trunkCanGrowThroughTag.empty() ||
@@ -175,24 +270,24 @@ bool trunkValidTreePos(const ConfiguredFeature::TreeConfig &cfg,
 }
 
 bool isTrunkFree(const ConfiguredFeature::TreeConfig &cfg,
-                 const WorldGenRegion &region, Pos p) {
+                 const FeatureBlockAccess &region, Pos p) {
   if (trunkValidTreePos(cfg, region, p))
     return true;
   const BlockState s = regionGetBlockState(region, p.x, p.y, p.z);
   return blockHasTag(s, "minecraft:logs").value_or(false);
 }
 
-bool isVineAt(const WorldGenRegion &region, Pos p) {
+bool isVineAt(const FeatureBlockAccess &region, Pos p) {
   return regionGetBlockState(region, p.x, p.y, p.z).is(Blocks::VINE);
 }
 
-bool isAirOrLeavesAt(const WorldGenRegion &region, Pos p) {
+bool isAirOrLeavesAt(const FeatureBlockAccess &region, Pos p) {
   const BlockState s = regionGetBlockState(region, p.x, p.y, p.z);
   return s.isAir() || blockHasTag(s, "minecraft:leaves").value_or(false);
 }
 
 void placeBelowTrunkBlock(const ConfiguredFeature::TreeConfig &cfg,
-                          WorldGenRegion &region, PosSet &trunks,
+                          FeatureBlockAccess &region, PosSet &trunks,
                           RandomSource &rng, Pos pos) {
   std::optional<BlockState> st;
   if (cfg.belowTrunkProvider) {
@@ -207,7 +302,7 @@ void placeBelowTrunkBlock(const ConfiguredFeature::TreeConfig &cfg,
 }
 
 bool placeTreeLog(const ConfiguredFeature::TreeConfig &cfg,
-                  WorldGenRegion &region, PosSet &trunks, RandomSource &rng,
+                  FeatureBlockAccess &region, PosSet &trunks, RandomSource &rng,
                   Pos pos,
                   std::optional<std::string_view> axisOverride = std::nullopt) {
   if (!trunkValidTreePos(cfg, region, pos))
@@ -222,7 +317,7 @@ bool placeTreeLog(const ConfiguredFeature::TreeConfig &cfg,
 }
 
 void placeTreeLogIfFree(const ConfiguredFeature::TreeConfig &cfg,
-                        WorldGenRegion &region, PosSet &trunks,
+                        FeatureBlockAccess &region, PosSet &trunks,
                         RandomSource &rng, Pos pos) {
   if (isTrunkFree(cfg, region, pos))
     placeTreeLog(cfg, region, trunks, rng, pos);
@@ -246,7 +341,7 @@ int featureSizeAtHeight(const ConfiguredFeature::TreeConfig &cfg,
 }
 
 int getMaxFreeTreeHeight(const ConfiguredFeature::TreeConfig &cfg,
-                         const WorldGenRegion &region, int maxTreeHeight,
+                         const FeatureBlockAccess &region, int maxTreeHeight,
                          Pos treePos) {
   for (int y = 0; y <= maxTreeHeight + 1; ++y) {
     const int r = featureSizeAtHeight(cfg, maxTreeHeight, y);
@@ -268,14 +363,14 @@ int getMaxFreeTreeHeight(const ConfiguredFeature::TreeConfig &cfg,
 // ============================================================================
 
 bool canPlaceMangroveRoot(const ConfiguredFeature::RootPlacerConfig &rp,
-                          const WorldGenRegion &region, Pos pos) {
+                          const FeatureBlockAccess &region, Pos pos) {
   if (validTreePos(region, pos))
     return true;
   const BlockState s = regionGetBlockState(region, pos.x, pos.y, pos.z);
   return matchesHolderSet(s, rp.canGrowThroughTag, rp.canGrowThroughIds);
 }
 
-BlockState potentiallyWaterlogged(const WorldGenRegion &region, Pos pos,
+BlockState potentiallyWaterlogged(const FeatureBlockAccess &region, Pos pos,
                                   BlockState state) {
   if (state.hasProperty("waterlogged")) {
     const FluidState fs = regionGetFluidState(region, pos.x, pos.y, pos.z);
@@ -305,7 +400,7 @@ std::vector<Pos> potentialMangroveRootPositions(
 }
 
 bool simulateMangroveRoots(const ConfiguredFeature::RootPlacerConfig &rp,
-                           const WorldGenRegion &region, RandomSource &rng,
+                           const FeatureBlockAccess &region, RandomSource &rng,
                            Pos rootPos, Direction dir, Pos rootOrigin,
                            std::vector<Pos> &rootPositions, int layer) {
   if (layer == rp.maxRootLength ||
@@ -326,7 +421,7 @@ bool simulateMangroveRoots(const ConfiguredFeature::RootPlacerConfig &rp,
 }
 
 bool placeMangroveRoots(const ConfiguredFeature::RootPlacerConfig &rp,
-                        WorldGenRegion &region, PosSet &roots,
+                        FeatureBlockAccess &region, PosSet &roots,
                         RandomSource &rng, Pos origin, Pos trunkOrigin) {
   std::vector<Pos> rootPositions;
   Pos columnPos = origin;
@@ -406,7 +501,7 @@ std::string_view fancyLogAxis(Pos startPos, Pos blockPos) noexcept {
 }
 
 bool fancyMakeLimb(const ConfiguredFeature::TreeConfig &cfg,
-                   WorldGenRegion &region, PosSet &trunks, RandomSource &rng,
+                   FeatureBlockAccess &region, PosSet &trunks, RandomSource &rng,
                    Pos startPos, Pos endPos, bool doPlace) {
   if (!doPlace && startPos.x == endPos.x && startPos.y == endPos.y &&
       startPos.z == endPos.z) {
@@ -440,8 +535,9 @@ bool fancyMakeLimb(const ConfiguredFeature::TreeConfig &cfg,
 }
 
 std::vector<FoliageAttachment>
-placeFancyTrunk(const ConfiguredFeature::TreeConfig &cfg, WorldGenRegion &region,
-                PosSet &trunks, RandomSource &rng, int treeHeight, Pos origin) {
+placeFancyTrunk(const ConfiguredFeature::TreeConfig &cfg,
+                FeatureBlockAccess &region, PosSet &trunks, RandomSource &rng,
+                int treeHeight, Pos origin) {
   const int height = treeHeight + 2;
   const int trunkHeight = floorDouble(static_cast<double>(height) * 0.618);
   placeBelowTrunkBlock(cfg, region, trunks, rng,
@@ -515,7 +611,7 @@ placeFancyTrunk(const ConfiguredFeature::TreeConfig &cfg, WorldGenRegion &region
 
 std::vector<FoliageAttachment>
 placeCherryTrunk(const ConfiguredFeature::TreeConfig &cfg,
-                 WorldGenRegion &region, PosSet &trunks, RandomSource &rng,
+                 FeatureBlockAccess &region, PosSet &trunks, RandomSource &rng,
                  int treeHeight, Pos origin) {
   placeBelowTrunkBlock(cfg, region, trunks, rng,
                        origin.relative(Direction::Down));
@@ -595,7 +691,7 @@ placeCherryTrunk(const ConfiguredFeature::TreeConfig &cfg,
 
 std::vector<FoliageAttachment>
 placeUpwardsBranchingTrunk(const ConfiguredFeature::TreeConfig &cfg,
-                           WorldGenRegion &region, PosSet &trunks,
+                           FeatureBlockAccess &region, PosSet &trunks,
                            RandomSource &rng, int treeHeight, Pos origin) {
   std::vector<FoliageAttachment> attachments;
   for (int hPos = 0; hPos < treeHeight; ++hPos) {
@@ -642,7 +738,7 @@ placeUpwardsBranchingTrunk(const ConfiguredFeature::TreeConfig &cfg,
 }
 
 std::vector<FoliageAttachment>
-placeTrunk(const ConfiguredFeature::TreeConfig &cfg, WorldGenRegion &region,
+placeTrunk(const ConfiguredFeature::TreeConfig &cfg, FeatureBlockAccess &region,
            PosSet &trunks, RandomSource &rng, int treeHeight, Pos origin) {
   const std::string &tp = cfg.trunkPlacerType;
   if (tp == "minecraft:fancy_trunk_placer")
@@ -829,7 +925,7 @@ placeTrunk(const ConfiguredFeature::TreeConfig &cfg, WorldGenRegion &region,
 // ============================================================================
 
 bool tryPlaceLeaf(const ConfiguredFeature::TreeConfig &cfg,
-                  WorldGenRegion &region, PosSet &foliage, RandomSource &rng,
+                  FeatureBlockAccess &region, PosSet &foliage, RandomSource &rng,
                   Pos pos) {
   const BlockState cur = regionGetBlockState(region, pos.x, pos.y, pos.z);
   const bool isPersistent =
@@ -851,7 +947,7 @@ bool tryPlaceLeaf(const ConfiguredFeature::TreeConfig &cfg,
 
 template <typename SkipFn>
 void placeLeavesRow(const ConfiguredFeature::TreeConfig &cfg,
-                    WorldGenRegion &region, PosSet &foliage, RandomSource &rng,
+                    FeatureBlockAccess &region, PosSet &foliage, RandomSource &rng,
                     Pos origin, int currentRadius, int y, bool doubleTrunk,
                     SkipFn &&shouldSkip) {
   const int off = doubleTrunk ? 1 : 0;
@@ -870,7 +966,7 @@ int absMinCoord(int d, bool doubleTrunk) noexcept {
 }
 
 void placeLeavesWithHanging(const ConfiguredFeature::TreeConfig &cfg,
-                            WorldGenRegion &region, PosSet &foliage,
+                            FeatureBlockAccess &region, PosSet &foliage,
                             RandomSource &rng, Pos origin, int currentRadius,
                             int y, bool doubleTrunk, float hangChance,
                             float hangExtChance) {
@@ -923,7 +1019,7 @@ void placeLeavesWithHanging(const ConfiguredFeature::TreeConfig &cfg,
 }
 
 void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
-                                WorldGenRegion &region, PosSet &foliage,
+                                FeatureBlockAccess &region, PosSet &foliage,
                                 RandomSource &rng,
                                 const FoliageAttachment &att, int foliageHeight,
                                 int leafRadius) {
@@ -1158,7 +1254,7 @@ template <typename T> void javaUtilShuffle(std::vector<T> &vec, RandomSource &rn
 
 void runTreeDecorators(
     const std::vector<ConfiguredFeature::TreeDecoratorConfig> &decorators,
-    WorldGenRegion &region, const NoiseBasedChunkGenerator *generator,
+    FeatureBlockAccess &region, const NoiseBasedChunkGenerator *generator,
     std::int64_t worldSeed, RandomSource &rng, PosSet &trunks, PosSet &foliage,
     PosSet &roots, PosSet &decorations) {
   if (decorators.empty())
@@ -1415,12 +1511,13 @@ void runTreeDecorators(
       const Pos origin = *std::min_element(
           logsList.begin(), logsList.end(),
           [](Pos a, Pos b) { return a.y < b.y; });
-      if (rng.nextFloat() < dec.groundProbability && generator != nullptr) {
+      if (rng.nextFloat() < dec.groundProbability && generator != nullptr &&
+          region.asWorldGenRegion() != nullptr) {
         if (const ConfiguredFeature *cf =
                 generator->registries().findConfiguredFeature(
                     "minecraft:pale_moss_patch")) {
-          (void)cf->place(region, *generator, worldSeed, rng,
-                          origin.relative(Direction::Up));
+          (void)cf->place(*region.asWorldGenRegion(), *generator, worldSeed,
+                          rng, origin.relative(Direction::Up));
         }
       }
       for (const Pos &pos : logsList) {
@@ -1490,7 +1587,7 @@ void runTreeDecorators(
   }
 }
 
-void updateTreeLeaves(WorldGenRegion &region, int minX, int minY, int minZ,
+void updateTreeLeaves(FeatureBlockAccess &region, int minX, int minY, int minZ,
                       int maxX, int maxY, int maxZ, const PosSet &trunks,
                       const PosSet &decorations, const PosSet &roots) {
   const int spanX = maxX - minX + 1;
@@ -1575,8 +1672,8 @@ void updateTreeLeaves(WorldGenRegion &region, int minX, int minY, int minZ,
   }
 }
 
-void placeWeepingVinesColumn(WorldGenRegion &region, RandomSource &rng, Pos start,
-                             int length, int minAge, int maxAge) {
+void placeWeepingVinesColumn(FeatureBlockAccess &region, RandomSource &rng,
+                             Pos start, int length, int minAge, int maxAge) {
   Pos cur = start;
   for (int i = 0; i <= length; ++i) {
     if (regionGetBlockState(region, cur.x, cur.y, cur.z).isAir()) {
@@ -1597,12 +1694,11 @@ void placeWeepingVinesColumn(WorldGenRegion &region, RandomSource &rng, Pos star
   }
 }
 
-} // namespace
-
-bool placeTreeFeature(const ConfiguredFeature::TreeConfig &cfg,
-                      WorldGenRegion &region,
-                      const NoiseBasedChunkGenerator &generator,
-                      std::int64_t worldSeed, RandomSource &rng, Pos origin) {
+bool placeTreeFeatureImpl(const ConfiguredFeature::TreeConfig &cfg,
+                          FeatureBlockAccess &region,
+                          const NoiseBasedChunkGenerator *generator,
+                          std::int64_t worldSeed, RandomSource &rng,
+                          Pos origin) {
   const int treeHeight = cfg.baseHeight + rng.nextInt(cfg.heightRandA + 1) +
                          rng.nextInt(cfg.heightRandB + 1);
   int foliageHeight = cfg.foliageHeight;
@@ -1663,7 +1759,7 @@ bool placeTreeFeature(const ConfiguredFeature::TreeConfig &cfg,
   if (trunks.empty() && foliage.empty())
     return false;
 
-  runTreeDecorators(cfg.decorators, region, &generator, worldSeed, rng, trunks,
+  runTreeDecorators(cfg.decorators, region, generator, worldSeed, rng, trunks,
                     foliage, roots, decorations);
 
   int bMinX = std::numeric_limits<int>::max(), bMinY = bMinX, bMinZ = bMinX;
@@ -1690,9 +1786,9 @@ bool placeTreeFeature(const ConfiguredFeature::TreeConfig &cfg,
   return false;
 }
 
-bool placeFallenTreeFeature(const ConfiguredFeature::FallenTreeConfig &cfg,
-                            WorldGenRegion &region, RandomSource &rng,
-                            Pos origin) {
+bool placeFallenTreeFeatureImpl(const ConfiguredFeature::FallenTreeConfig &cfg,
+                                FeatureBlockAccess &region, RandomSource &rng,
+                                Pos origin) {
   auto placeLogBlock = [&](Pos pos,
                            std::optional<std::string_view> axis) -> Pos {
     BlockState st = cfg.trunkProvider.getState(rng, pos);
@@ -1749,6 +1845,271 @@ bool placeFallenTreeFeature(const ConfiguredFeature::FallenTreeConfig &cfg,
                       dummyEmpty, dummyEmpty, dummyEmpty);
   }
   return true;
+}
+
+struct TreeGrowerSpec {
+  float secondaryChance = 0.0f;
+  std::string_view megaTree;
+  std::string_view secondaryMegaTree;
+  std::string_view tree;
+  std::string_view secondaryTree;
+  std::string_view flowers;
+  std::string_view secondaryFlowers;
+};
+
+const TreeGrowerSpec *findTreeGrowerSpec(const Block &block) noexcept {
+  static constexpr TreeGrowerSpec kOak{
+      0.1f,
+      {},
+      {},
+      "minecraft:oak",
+      "minecraft:fancy_oak",
+      "minecraft:oak_bees_005",
+      "minecraft:fancy_oak_bees_005"};
+  static constexpr TreeGrowerSpec kSpruce{
+      0.5f,
+      "minecraft:mega_spruce",
+      "minecraft:mega_pine",
+      "minecraft:spruce",
+      {},
+      {},
+      {}};
+  static constexpr TreeGrowerSpec kMangrove{
+      0.85f, {}, {}, "minecraft:mangrove", "minecraft:tall_mangrove", {}, {}};
+  static constexpr TreeGrowerSpec kAzalea{
+      0.0f, {}, {}, "minecraft:azalea_tree", {}, {}, {}};
+  static constexpr TreeGrowerSpec kBirch{
+      0.0f, {}, {}, "minecraft:birch", {}, "minecraft:birch_bees_005", {}};
+  static constexpr TreeGrowerSpec kJungle{
+      0.0f, "minecraft:mega_jungle_tree", {}, "minecraft:jungle_tree_no_vine",
+      {},   {},                           {}};
+  static constexpr TreeGrowerSpec kAcacia{
+      0.0f, {}, {}, "minecraft:acacia", {}, {}, {}};
+  static constexpr TreeGrowerSpec kCherry{
+      0.0f, {}, {}, "minecraft:cherry", {}, "minecraft:cherry_bees_005", {}};
+  static constexpr TreeGrowerSpec kDarkOak{
+      0.0f, "minecraft:dark_oak", {}, {}, {}, {}, {}};
+  static constexpr TreeGrowerSpec kPaleOak{
+      0.0f, "minecraft:pale_oak_bonemeal", {}, {}, {}, {}, {}};
+
+  if (&block == &Blocks::OAK_SAPLING)
+    return &kOak;
+  if (&block == &Blocks::SPRUCE_SAPLING)
+    return &kSpruce;
+  if (&block == &Blocks::BIRCH_SAPLING)
+    return &kBirch;
+  if (&block == &Blocks::JUNGLE_SAPLING)
+    return &kJungle;
+  if (&block == &Blocks::ACACIA_SAPLING)
+    return &kAcacia;
+  if (&block == &Blocks::DARK_OAK_SAPLING)
+    return &kDarkOak;
+  if (&block == &Blocks::MANGROVE_PROPAGULE)
+    return &kMangrove;
+  if (&block == &Blocks::CHERRY_SAPLING)
+    return &kCherry;
+  if (&block == &Blocks::PALE_OAK_SAPLING)
+    return &kPaleOak;
+  if (&block == &Blocks::AZALEA || &block == &Blocks::FLOWERING_AZALEA)
+    return &kAzalea;
+  return nullptr;
+}
+
+std::filesystem::path findConfiguredFeatureDir() {
+  namespace fs = std::filesystem;
+  const std::array<fs::path, 4> candidates{
+      fs::path("assets/worldgen26_1/configured_feature"),
+      fs::path("../assets/worldgen26_1/configured_feature"),
+      fs::path("../../assets/worldgen26_1/configured_feature"),
+#ifdef REDSTONE_ASSET_DIR
+      fs::path(REDSTONE_ASSET_DIR) / "worldgen26_1" / "configured_feature",
+#else
+      fs::path(),
+#endif
+  };
+  std::error_code ec;
+  for (const auto &dir : candidates) {
+    if (!dir.empty() && fs::is_directory(dir, ec))
+      return dir;
+  }
+  return {};
+}
+
+const ConfiguredFeature *resolveTreeConfiguredFeature(const World &world,
+                                                      std::string_view id) {
+  if (id.empty())
+    return nullptr;
+  if (world.spawnRegistries != nullptr)
+    return world.spawnRegistries->findConfiguredFeature(id);
+
+  static std::mutex cacheMutex;
+  static std::unordered_map<std::string, ConfiguredFeaturePtr> cache;
+  std::lock_guard<std::mutex> lock(cacheMutex);
+  const std::string key(id);
+  if (const auto it = cache.find(key); it != cache.end())
+    return it->second.get();
+
+  static const std::filesystem::path featureDir = findConfiguredFeatureDir();
+  if (featureDir.empty())
+    return nullptr;
+  std::string_view rel = id;
+  if (rel.rfind("minecraft:", 0) == 0)
+    rel.remove_prefix(10);
+  const std::filesystem::path jsonPath =
+      featureDir / (std::string(rel) + ".json");
+  std::ifstream in(jsonPath, std::ios::binary);
+  if (!in.is_open())
+    return nullptr;
+  picojson::value parsed;
+  const std::string err = picojson::parse(parsed, in);
+  if (!err.empty())
+    return nullptr;
+  ConfiguredFeaturePtr feat = parseConfiguredFeatureJson(parsed, id);
+  const ConfiguredFeature *ptr = feat.get();
+  cache.emplace(key, std::move(feat));
+  return ptr;
+}
+
+bool isTwoByTwoSapling(const BlockState &state, const World &world, Pos pos,
+                       int ox, int oz) {
+  const Block &block = state.block();
+  return world.getBlock({pos.x + ox, pos.y, pos.z + oz}).is(block) &&
+         world.getBlock({pos.x + ox + 1, pos.y, pos.z + oz}).is(block) &&
+         world.getBlock({pos.x + ox, pos.y, pos.z + oz + 1}).is(block) &&
+         world.getBlock({pos.x + ox + 1, pos.y, pos.z + oz + 1}).is(block);
+}
+
+bool hasFlowersNearSapling(const World &world, Pos pos) {
+  for (int y = pos.y - 1; y <= pos.y + 1; ++y) {
+    for (int z = pos.z - 2; z <= pos.z + 2; ++z) {
+      for (int x = pos.x - 2; x <= pos.x + 2; ++x) {
+        if (world.hasBlockTag(world.getBlock({x, y, z}), "minecraft:flowers")
+                .value_or(false)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+std::string_view chooseMegaFeatureId(const TreeGrowerSpec &spec,
+                                     Random &random) {
+  if (!spec.secondaryMegaTree.empty() &&
+      random.nextFloat() < spec.secondaryChance) {
+    return spec.secondaryMegaTree;
+  }
+  return spec.megaTree;
+}
+
+std::string_view chooseTreeFeatureId(const TreeGrowerSpec &spec, Random &random,
+                                     bool hasFlowers) {
+  if (random.nextFloat() < spec.secondaryChance) {
+    if (hasFlowers && !spec.secondaryFlowers.empty())
+      return spec.secondaryFlowers;
+    if (!spec.secondaryTree.empty())
+      return spec.secondaryTree;
+  }
+  return (hasFlowers && !spec.flowers.empty()) ? spec.flowers : spec.tree;
+}
+
+} // namespace
+
+bool placeTreeFeature(const ConfiguredFeature::TreeConfig &cfg,
+                      WorldGenRegion &region,
+                      const NoiseBasedChunkGenerator &generator,
+                      std::int64_t worldSeed, RandomSource &rng, Pos origin) {
+  WorldGenRegionAccess access(region);
+  return placeTreeFeatureImpl(cfg, access, &generator, worldSeed, rng, origin);
+}
+
+bool placeTreeFeature(const ConfiguredFeature::TreeConfig &cfg,
+                      FeatureBlockAccess &access, RandomSource &rng,
+                      Pos origin) {
+  return placeTreeFeatureImpl(cfg, access, nullptr, 0, rng, origin);
+}
+
+bool placeFallenTreeFeature(const ConfiguredFeature::FallenTreeConfig &cfg,
+                            WorldGenRegion &region, RandomSource &rng,
+                            Pos origin) {
+  WorldGenRegionAccess access(region);
+  return placeFallenTreeFeatureImpl(cfg, access, rng, origin);
+}
+
+std::optional<int> saplingTreeMinimumHeight(const World &world,
+                                            const BlockState &state) {
+  const TreeGrowerSpec *spec = findTreeGrowerSpec(state.block());
+  if (!spec || spec->tree.empty())
+    return std::nullopt;
+  const ConfiguredFeature *cf = resolveTreeConfiguredFeature(world, spec->tree);
+  if (!cf || cf->kind != ConfiguredFeature::Kind::Tree)
+    return std::nullopt;
+  return cf->tree.baseHeight;
+}
+
+std::optional<bool> growSaplingTreeInWorld(World &world, Pos pos,
+                                           const BlockState &state,
+                                           Random &random) {
+  const TreeGrowerSpec *spec = findTreeGrowerSpec(state.block());
+  if (!spec)
+    return std::nullopt;
+  LiveWorldFeatureAccess access(world);
+  EngineRandomSourceAdapter rngAdapter(random);
+
+  const std::string_view megaId = chooseMegaFeatureId(*spec, random);
+  if (!megaId.empty()) {
+    const ConfiguredFeature *megaFeature =
+        resolveTreeConfiguredFeature(world, megaId);
+    if (!megaFeature)
+      return std::nullopt;
+    if (megaFeature->kind == ConfiguredFeature::Kind::Tree) {
+      for (int dx = 0; dx >= -1; --dx) {
+        for (int dz = 0; dz >= -1; --dz) {
+          if (isTwoByTwoSapling(state, world, pos, dx, dz)) {
+            const BlockState air = Blocks::AIR.defaultState();
+            const Pos p00{pos.x + dx, pos.y, pos.z + dz};
+            const Pos p10{pos.x + dx + 1, pos.y, pos.z + dz};
+            const Pos p01{pos.x + dx, pos.y, pos.z + dz + 1};
+            const Pos p11{pos.x + dx + 1, pos.y, pos.z + dz + 1};
+            world.setBlock(p00, air, 260);
+            world.setBlock(p10, air, 260);
+            world.setBlock(p01, air, 260);
+            world.setBlock(p11, air, 260);
+            if (placeTreeFeatureImpl(megaFeature->tree, access, nullptr, 0,
+                                     rngAdapter, p00)) {
+              return true;
+            }
+            world.setBlock(p00, state, 260);
+            world.setBlock(p10, state, 260);
+            world.setBlock(p01, state, 260);
+            world.setBlock(p11, state, 260);
+            return false;
+          }
+        }
+      }
+    }
+  }
+
+  const std::string_view featureId =
+      chooseTreeFeatureId(*spec, random, hasFlowersNearSapling(world, pos));
+  if (featureId.empty())
+    return false;
+  const ConfiguredFeature *feature =
+      resolveTreeConfiguredFeature(world, featureId);
+  if (!feature)
+    return std::nullopt;
+  if (feature->kind != ConfiguredFeature::Kind::Tree)
+    return false;
+
+  const FluidState fs = fluidStateOf(world.getBlock(pos));
+  const BlockState emptyBlock = fs.getType().createLegacyBlock(fs);
+  world.setBlock(pos, emptyBlock, 260);
+  if (placeTreeFeatureImpl(feature->tree, access, nullptr, 0, rngAdapter,
+                           pos)) {
+    return true;
+  }
+  world.setBlock(pos, state, 260);
+  return false;
 }
 
 bool placeHugeMushroomFeature(bool isRed,
@@ -1920,7 +2281,8 @@ bool placeHugeFungusFeature(const ConfiguredFeature::HugeFungusConfig &cfg,
             int gh = worldgen_math::randomBetweenInclusive(rng, 1, 5);
             if (rng.nextInt(7) == 0)
               gh *= 2;
-            placeWeepingVinesColumn(region, rng, belowPos, gh, 23, 25);
+            WorldGenRegionAccess vineAccess(region);
+            placeWeepingVinesColumn(vineAccess, rng, belowPos, gh, 23, 25);
           }
         };
         auto placeHatBlock = [&](float decorP, float hatP, float vineP) {

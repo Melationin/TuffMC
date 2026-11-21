@@ -1,6 +1,7 @@
 #pragma once
 // 服务端指令系统接口：实现类似 Brigadier 的指令节点树、解析/执行/补全分发器，
 // 并定义 /tick 与 /time 等内置指令依赖的上下文与权限执行源。
+#include "redstone/engine_types.hpp"
 #include "redstone/tick_rate.hpp"
 #include <array>
 #include <cstdint>
@@ -14,6 +15,7 @@
 namespace redstone {
 class World;
 class WorldClocks;
+struct WorldGameRules;
 enum class BuiltinWorldClock : std::uint8_t;
 }
 namespace redstone::command {
@@ -32,8 +34,13 @@ struct Context {
   TickRateManager *ticks = nullptr;
   World *world = nullptr;
   WorldClocks *worldClocks = nullptr;
+  WorldGameRules *gameRules = nullptr;
   // 对应 ServerClockManager.modifyClock：仅广播发生变更的单一世界时钟。
   std::function<void(BuiltinWorldClock)> worldClockChanged;
+  std::function<void(Difficulty)> difficultyChanged;
+  std::function<void()> gameRulesChanged;
+  std::function<void(int clearTime, int rainTime, bool raining, bool thundering)>
+      weatherChanged;
   std::int64_t averageTickTimeNanos = 0;
   // 对应 MinecraftServer.tickTimesNanos：长度为 100 的环形计时样本数组，启动时清零。
   std::array<std::int64_t, 100> tickTimes{};
@@ -43,6 +50,9 @@ struct Source {
   // 权限等级：0 全员，2 游戏管理员，3 管理员，4 服主（对应 Commands.LEVEL_*）。
   int permissionLevel = 0;
   std::string name;
+  World *world = nullptr;
+  Vec3 position{0.0, 64.0, 0.0};
+  std::function<void(int)> setGameMode;
   std::vector<Message> messages;
   void success(std::string key, std::vector<std::string> args = {},
                bool broadcast = false);
@@ -116,4 +126,9 @@ private:
 // 注册受支持的指令树。registerTimeCommand 为可选显式注册，因为旧版离线投影场景没有 WorldClocks 宿主。
 void registerTickCommand(Dispatcher &);
 void registerTimeCommand(Dispatcher &);
+void registerDifficultyCommand(Dispatcher &);
+void registerGameRuleCommand(Dispatcher &);
+void registerGameModeCommand(Dispatcher &);
+void registerSummonCommand(Dispatcher &);
+void registerWeatherCommand(Dispatcher &);
 } // namespace redstone::command

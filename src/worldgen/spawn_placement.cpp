@@ -195,7 +195,9 @@ bool ruleDrowned(const EntityType &, World &world,
 bool ruleBat(const EntityType &type, World &world,
              const worldgen::WorldgenRegistries *, EntitySpawnReason reason,
              Pos pos, Random &random) {
-  if (pos.y >= world.height(HeightmapType::WorldSurface, pos.x, pos.z))
+  // 26.1 Bat.checkBatSpawnRules checks pos.getY() >= level.getHeightmapPos(WORLD_SURFACE, pos).getY()
+  // where getHeightmapPos returns firstAvailable = world.height(WorldSurface) + 1.
+  if (pos.y >= world.height(HeightmapType::WorldSurface, pos.x, pos.z) + 1)
     return false;
   // 26.1 是 random.nextBoolean()；本仓库的 Random 没有独立 nextBoolean，
   // 这里用等价的均匀 1 位抽样（不锁定随机序列，见 docs/entities.md）。

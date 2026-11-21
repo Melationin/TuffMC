@@ -576,6 +576,8 @@ void CustomSpawnerSet::tick(World &world, bool spawnEnemies) {
 // World::tickCustomSpawners：对应 ServerLevel.tickCustomSpawners
 // ===========================================================================
 void redstone::World::tickCustomSpawners(bool spawnEnemies) {
+  if (!customSpawnersEnabled || dimensionId_ != "minecraft:overworld")
+    return;
   const auto start = std::chrono::steady_clock::now();
   worldgen::CustomSpawnerStats &stats = customSpawners_.stats;
   ++stats.ticks;

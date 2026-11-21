@@ -6,14 +6,11 @@
 #include <cmath>
 
 namespace redstone {
-namespace {
 
 bool isBedBlock(const BlockState &state) {
   const std::string_view name = state.name();
   return name.size() > 4 && name.substr(name.size() - 4) == "_bed";
 }
-
-} // namespace
 
 void PlayerFoodData::add(int nutrition, float saturation) {
   foodLevel = std::clamp(foodLevel + nutrition, 0, 20);
@@ -203,19 +200,7 @@ void ServerPlayer::touchNearbyEntities(World &world) {
     if (!e || e->isRemoved())
       continue;
     if (auto *item = dynamic_cast<ItemEntity *>(e)) {
-      if (item->pickupDelay != 0 || item->item.empty())
-        continue;
-      const int originalCount = item->item.count;
-      int accepted = originalCount;
-      if (onItemPickup)
-        accepted = std::clamp(onItemPickup(item->item), 0, originalCount);
-      if (accepted <= 0)
-        continue;
-      if (world.entityTakenObserver)
-        world.entityTakenObserver(id, item->id, accepted);
-      item->item.count -= accepted;
-      if (item->item.count <= 0)
-        item->discard();
+      item->playerTouch(world, *this);
     } else if (auto *xp = dynamic_cast<ExperienceOrb *>(e)) {
       if (takeXpDelay > 0 || xp->xpValue <= 0)
         continue;

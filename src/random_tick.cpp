@@ -67,26 +67,7 @@ Direction counterClockwise(Direction d) {
 }
 
 bool fireCanBurn(const BlockState &state) {
-  if (state.hasProperty("waterlogged") &&
-      state.getView("waterlogged") == "true")
-    return false;
-  const Block &b = state.block();
-  // FireBlock.bootStrap(): every block registered with igniteOdds > 0 also has
-  // metadata().ignitedByLava == true OR is an explicit plant/wool/wood/etc.
-  if (b.metadata().ignitedByLava)
-    return true;
-  return &b == &Blocks::DRIED_KELP_BLOCK || &b == &Blocks::SCAFFOLDING ||
-         &b == &Blocks::LECTERN || &b == &Blocks::COMPOSTER ||
-         &b == &Blocks::SWEET_BERRY_BUSH || &b == &Blocks::BEEHIVE ||
-         &b == &Blocks::BEE_NEST || &b == &Blocks::AZALEA_LEAVES ||
-         &b == &Blocks::FLOWERING_AZALEA_LEAVES || &b == &Blocks::CAVE_VINES ||
-         &b == &Blocks::CAVE_VINES_PLANT || &b == &Blocks::SPORE_BLOSSOM ||
-         &b == &Blocks::AZALEA || &b == &Blocks::FLOWERING_AZALEA ||
-         &b == &Blocks::BIG_DRIPLEAF || &b == &Blocks::BIG_DRIPLEAF_STEM ||
-         &b == &Blocks::SMALL_DRIPLEAF || &b == &Blocks::HANGING_ROOTS ||
-         &b == &Blocks::GLOW_LICHEN || &b == &Blocks::FIREFLY_BUSH ||
-         &b == &Blocks::BUSH || &b == &Blocks::PALE_MOSS_BLOCK ||
-         &b == &Blocks::PALE_MOSS_CARPET || &b == &Blocks::PALE_HANGING_MOSS;
+  return fireFlammability(state).ignite > 0;
 }
 
 BlockState transferProperties(const BlockState &from, const Block &toBlock) {
@@ -195,12 +176,16 @@ RandomTickResult mushroomRandomTick(RandomTickAccess &level, Pos pos,
   return RandomTickResult::Applied;
 }
 
-RandomTickResult leavesRandomTick(RandomTickAccess &, Pos,
-                                  const BlockState &state, Random &) {
+RandomTickResult leavesRandomTick(RandomTickAccess &level, Pos pos,
+                                  const BlockState &state, Random &random) {
   if (state.getView("distance") != "7" || state.getView("persistent") != "false")
     return RandomTickResult::Applied;
-  // TODO: LeavesBlock.randomTick drops resources before removing the block.
-  return RandomTickResult::Unsupported;
+  // Drops match 26.1 blocks/*_leaves.json for empty-tool decay; generic JSON
+  // LootTable evaluation remains a separate TODO.
+  if (!level.dropBlockResources(pos, state, random))
+    return RandomTickResult::Unsupported;
+  level.removeBlock(pos, false);
+  return RandomTickResult::Applied;
 }
 
 RandomTickResult advanceTree(RandomTickAccess &level, Pos pos,
@@ -242,14 +227,19 @@ RandomTickResult mangrovePropaguleRandomTick(RandomTickAccess &level, Pos pos,
 // Snow, Ice, Lava, Redstone Ore, Dried Ghast
 // ---------------------------------------------------------------------------
 RandomTickResult snowLayerRandomTick(RandomTickAccess &level, Pos pos,
-                                     const BlockState &, Random &) {
+                                     const BlockState &state, Random &random) {
   const auto blockLight = level.blockBrightness(pos);
   if (!blockLight)
     return RandomTickResult::Unsupported;
   if (*blockLight <= 11)
     return RandomTickResult::Applied;
-  // TODO: SnowLayerBlock.randomTick drops snowball loot before removing.
-  return RandomTickResult::Unsupported;
+  // Per 26.1 snow.json + Block.getDrops(null THIS_ENTITY), melting without a
+  // breaking entity fails the entity_properties("this", {}) condition and
+  // yields 0 drops; generic JSON LootTable evaluation remains a separate TODO.
+  if (!level.dropBlockResources(pos, state, random))
+    return RandomTickResult::Unsupported;
+  level.removeBlock(pos, false);
+  return RandomTickResult::Applied;
 }
 
 RandomTickResult iceRandomTick(RandomTickAccess &level, Pos pos,
@@ -951,11 +941,8 @@ RandomTickResult farmlandRandomTick(RandomTickAccess &level, Pos pos,
     return RandomTickResult::Applied;
   }
   const auto raining = level.isRainingAt(pos.relative(Direction::Up));
-  if (!raining) {
-    // TODO: FarmlandBlock.randomTick requires weather / biome precipitation
-    // when not near water.
+  if (!raining)
     return RandomTickResult::Unsupported;
-  }
   if (*raining) {
     if (moisture < 7)
       level.setBlock(pos, state.with("moisture", "7"), 2);
@@ -1230,7 +1217,342 @@ RandomTickResult weatheringCopperRandomTick(RandomTickAccess &level, Pos pos,
     level.setBlockAndUpdate(pos, transferProperties(state, *own->next));
   return RandomTickResult::Applied;
 }
+RandomTickResult netherPortalRandomTick(RandomTickAccess &level, Pos pos,
+                                        const BlockState &, Random &random) {
+  const auto spawned = level.trySpawnNetherPortalPiglin(pos, random);
+  return spawned ? RandomTickResult::Applied : RandomTickResult::Unsupported;
+}
+
+bool chorusAllNeighborsEmpty(const RandomTickAccess &level, Pos pos,
+                             std::optional<Direction> ignore) {
+  for (Direction dir : kHorizontalDirections) {
+    if ((!ignore || dir != *ignore) && !level.getBlock(pos.relative(dir)).isAir())
+      return false;
+  }
+  return true;
+}
+
+BlockState chorusPlantStateWithConnections(const RandomTickAccess &level,
+                                           Pos pos) {
+  const BlockState down = level.getBlock(pos.relative(Direction::Down));
+  const BlockState up = level.getBlock(pos.relative(Direction::Up));
+  const BlockState north = level.getBlock(pos.relative(Direction::North));
+  const BlockState east = level.getBlock(pos.relative(Direction::East));
+  const BlockState south = level.getBlock(pos.relative(Direction::South));
+  const BlockState west = level.getBlock(pos.relative(Direction::West));
+  auto isConn = [](const BlockState &s) {
+    return s.is(Blocks::CHORUS_PLANT) || s.is(Blocks::CHORUS_FLOWER);
+  };
+  const bool downConn =
+      isConn(down) ||
+      level.hasBlockTag(down, "minecraft:supports_chorus_plant").value_or(false);
+  return Blocks::CHORUS_PLANT.defaultState()
+      .with("down", downConn ? "true" : "false")
+      .with("up", isConn(up) ? "true" : "false")
+      .with("north", isConn(north) ? "true" : "false")
+      .with("east", isConn(east) ? "true" : "false")
+      .with("south", isConn(south) ? "true" : "false")
+      .with("west", isConn(west) ? "true" : "false");
+}
+
+RandomTickResult chorusFlowerRandomTick(RandomTickAccess &level, Pos pos,
+                                        const BlockState &state,
+                                        Random &random) {
+  const Pos above = pos.relative(Direction::Up);
+  if (!level.getBlock(above).isAir() || above.y > level.maxBlockY())
+    return RandomTickResult::Applied;
+  const int currentAge = parseIntView(state.getView("age"), 5);
+  if (currentAge >= 5)
+    return RandomTickResult::Applied;
+
+  bool growUpwards = false;
+  bool pillarOnSupportBlock = false;
+  const BlockState belowState = level.getBlock(pos.relative(Direction::Down));
+  const auto supportsBelow =
+      level.hasBlockTag(belowState, "minecraft:supports_chorus_flower");
+  if (!supportsBelow)
+    return RandomTickResult::Unsupported;
+  if (*supportsBelow) {
+    growUpwards = true;
+  } else if (belowState.is(Blocks::CHORUS_PLANT)) {
+    int height = 1;
+    for (int i = 0; i < 4; ++i) {
+      const BlockState testState =
+          level.getBlock({pos.x, pos.y - (height + 1), pos.z});
+      if (!testState.is(Blocks::CHORUS_PLANT)) {
+        if (level.hasBlockTag(testState, "minecraft:supports_chorus_flower")
+                .value_or(false)) {
+          pillarOnSupportBlock = true;
+        }
+        break;
+      }
+      ++height;
+    }
+    if (height < 2 ||
+        height <= random.nextInt(pillarOnSupportBlock ? 5 : 4)) {
+      growUpwards = true;
+    }
+  } else if (belowState.isAir()) {
+    growUpwards = true;
+  }
+
+  if (growUpwards && chorusAllNeighborsEmpty(level, above, std::nullopt) &&
+      level.getBlock({pos.x, pos.y + 2, pos.z}).isAir()) {
+    level.setBlock(pos, chorusPlantStateWithConnections(level, pos), 2);
+    level.setBlock(
+        above,
+        Blocks::CHORUS_FLOWER.defaultState().with("age", intDigitView(currentAge)),
+        2);
+  } else if (currentAge < 4) {
+    int numBranchAttempts = random.nextInt(4);
+    if (pillarOnSupportBlock)
+      ++numBranchAttempts;
+    bool createdBranch = false;
+    for (int i = 0; i < numBranchAttempts; ++i) {
+      const Direction direction =
+          kHorizontalDirections[static_cast<std::size_t>(random.nextInt(4))];
+      const Pos target = pos.relative(direction);
+      if (level.getBlock(target).isAir() &&
+          level.getBlock(target.relative(Direction::Down)).isAir() &&
+          chorusAllNeighborsEmpty(level, target, opposite(direction))) {
+        level.setBlock(target,
+                       Blocks::CHORUS_FLOWER.defaultState().with(
+                           "age", intDigitView(currentAge + 1)),
+                       2);
+        createdBranch = true;
+      }
+    }
+    if (createdBranch) {
+      level.setBlock(pos, chorusPlantStateWithConnections(level, pos), 2);
+    } else {
+      level.setBlock(pos, Blocks::CHORUS_FLOWER.defaultState().with("age", "5"),
+                     2);
+    }
+  } else {
+    level.setBlock(pos, Blocks::CHORUS_FLOWER.defaultState().with("age", "5"),
+                   2);
+  }
+  return RandomTickResult::Applied;
+}
 } // namespace
+
+FireOdds fireFlammability(const BlockState &state) {
+  if (state.hasProperty("waterlogged") &&
+      state.getView("waterlogged") == "true") {
+    return {};
+  }
+  static const phmap::flat_hash_map<const Block *, FireOdds> kTable = {
+      {&Blocks::OAK_PLANKS, {5, 20}},
+      {&Blocks::SPRUCE_PLANKS, {5, 20}},
+      {&Blocks::BIRCH_PLANKS, {5, 20}},
+      {&Blocks::JUNGLE_PLANKS, {5, 20}},
+      {&Blocks::ACACIA_PLANKS, {5, 20}},
+      {&Blocks::CHERRY_PLANKS, {5, 20}},
+      {&Blocks::DARK_OAK_PLANKS, {5, 20}},
+      {&Blocks::PALE_OAK_PLANKS, {5, 20}},
+      {&Blocks::MANGROVE_PLANKS, {5, 20}},
+      {&Blocks::BAMBOO_PLANKS, {5, 20}},
+      {&Blocks::BAMBOO_MOSAIC, {5, 20}},
+      {&Blocks::OAK_SLAB, {5, 20}},
+      {&Blocks::SPRUCE_SLAB, {5, 20}},
+      {&Blocks::BIRCH_SLAB, {5, 20}},
+      {&Blocks::JUNGLE_SLAB, {5, 20}},
+      {&Blocks::ACACIA_SLAB, {5, 20}},
+      {&Blocks::CHERRY_SLAB, {5, 20}},
+      {&Blocks::DARK_OAK_SLAB, {5, 20}},
+      {&Blocks::PALE_OAK_SLAB, {5, 20}},
+      {&Blocks::MANGROVE_SLAB, {5, 20}},
+      {&Blocks::BAMBOO_SLAB, {5, 20}},
+      {&Blocks::BAMBOO_MOSAIC_SLAB, {5, 20}},
+      {&Blocks::OAK_FENCE_GATE, {5, 20}},
+      {&Blocks::SPRUCE_FENCE_GATE, {5, 20}},
+      {&Blocks::BIRCH_FENCE_GATE, {5, 20}},
+      {&Blocks::JUNGLE_FENCE_GATE, {5, 20}},
+      {&Blocks::ACACIA_FENCE_GATE, {5, 20}},
+      {&Blocks::CHERRY_FENCE_GATE, {5, 20}},
+      {&Blocks::DARK_OAK_FENCE_GATE, {5, 20}},
+      {&Blocks::PALE_OAK_FENCE_GATE, {5, 20}},
+      {&Blocks::MANGROVE_FENCE_GATE, {5, 20}},
+      {&Blocks::BAMBOO_FENCE_GATE, {5, 20}},
+      {&Blocks::OAK_FENCE, {5, 20}},
+      {&Blocks::SPRUCE_FENCE, {5, 20}},
+      {&Blocks::BIRCH_FENCE, {5, 20}},
+      {&Blocks::JUNGLE_FENCE, {5, 20}},
+      {&Blocks::ACACIA_FENCE, {5, 20}},
+      {&Blocks::CHERRY_FENCE, {5, 20}},
+      {&Blocks::DARK_OAK_FENCE, {5, 20}},
+      {&Blocks::PALE_OAK_FENCE, {5, 20}},
+      {&Blocks::MANGROVE_FENCE, {5, 20}},
+      {&Blocks::BAMBOO_FENCE, {5, 20}},
+      {&Blocks::OAK_STAIRS, {5, 20}},
+      {&Blocks::BIRCH_STAIRS, {5, 20}},
+      {&Blocks::SPRUCE_STAIRS, {5, 20}},
+      {&Blocks::JUNGLE_STAIRS, {5, 20}},
+      {&Blocks::ACACIA_STAIRS, {5, 20}},
+      {&Blocks::CHERRY_STAIRS, {5, 20}},
+      {&Blocks::DARK_OAK_STAIRS, {5, 20}},
+      {&Blocks::PALE_OAK_STAIRS, {5, 20}},
+      {&Blocks::MANGROVE_STAIRS, {5, 20}},
+      {&Blocks::BAMBOO_STAIRS, {5, 20}},
+      {&Blocks::BAMBOO_MOSAIC_STAIRS, {5, 20}},
+      {&Blocks::OAK_LOG, {5, 5}},
+      {&Blocks::SPRUCE_LOG, {5, 5}},
+      {&Blocks::BIRCH_LOG, {5, 5}},
+      {&Blocks::JUNGLE_LOG, {5, 5}},
+      {&Blocks::ACACIA_LOG, {5, 5}},
+      {&Blocks::CHERRY_LOG, {5, 5}},
+      {&Blocks::PALE_OAK_LOG, {5, 5}},
+      {&Blocks::DARK_OAK_LOG, {5, 5}},
+      {&Blocks::MANGROVE_LOG, {5, 5}},
+      {&Blocks::BAMBOO_BLOCK, {5, 5}},
+      {&Blocks::STRIPPED_OAK_LOG, {5, 5}},
+      {&Blocks::STRIPPED_SPRUCE_LOG, {5, 5}},
+      {&Blocks::STRIPPED_BIRCH_LOG, {5, 5}},
+      {&Blocks::STRIPPED_JUNGLE_LOG, {5, 5}},
+      {&Blocks::STRIPPED_ACACIA_LOG, {5, 5}},
+      {&Blocks::STRIPPED_CHERRY_LOG, {5, 5}},
+      {&Blocks::STRIPPED_DARK_OAK_LOG, {5, 5}},
+      {&Blocks::STRIPPED_PALE_OAK_LOG, {5, 5}},
+      {&Blocks::STRIPPED_MANGROVE_LOG, {5, 5}},
+      {&Blocks::STRIPPED_BAMBOO_BLOCK, {5, 5}},
+      {&Blocks::STRIPPED_OAK_WOOD, {5, 5}},
+      {&Blocks::STRIPPED_SPRUCE_WOOD, {5, 5}},
+      {&Blocks::STRIPPED_BIRCH_WOOD, {5, 5}},
+      {&Blocks::STRIPPED_JUNGLE_WOOD, {5, 5}},
+      {&Blocks::STRIPPED_ACACIA_WOOD, {5, 5}},
+      {&Blocks::STRIPPED_CHERRY_WOOD, {5, 5}},
+      {&Blocks::STRIPPED_DARK_OAK_WOOD, {5, 5}},
+      {&Blocks::STRIPPED_PALE_OAK_WOOD, {5, 5}},
+      {&Blocks::STRIPPED_MANGROVE_WOOD, {5, 5}},
+      {&Blocks::OAK_WOOD, {5, 5}},
+      {&Blocks::SPRUCE_WOOD, {5, 5}},
+      {&Blocks::BIRCH_WOOD, {5, 5}},
+      {&Blocks::JUNGLE_WOOD, {5, 5}},
+      {&Blocks::ACACIA_WOOD, {5, 5}},
+      {&Blocks::CHERRY_WOOD, {5, 5}},
+      {&Blocks::PALE_OAK_WOOD, {5, 5}},
+      {&Blocks::DARK_OAK_WOOD, {5, 5}},
+      {&Blocks::MANGROVE_WOOD, {5, 5}},
+      {&Blocks::MANGROVE_ROOTS, {5, 20}},
+      {&Blocks::OAK_LEAVES, {30, 60}},
+      {&Blocks::SPRUCE_LEAVES, {30, 60}},
+      {&Blocks::BIRCH_LEAVES, {30, 60}},
+      {&Blocks::JUNGLE_LEAVES, {30, 60}},
+      {&Blocks::ACACIA_LEAVES, {30, 60}},
+      {&Blocks::CHERRY_LEAVES, {30, 60}},
+      {&Blocks::DARK_OAK_LEAVES, {30, 60}},
+      {&Blocks::PALE_OAK_LEAVES, {30, 60}},
+      {&Blocks::MANGROVE_LEAVES, {30, 60}},
+      {&Blocks::BOOKSHELF, {30, 20}},
+      {&Blocks::TNT, {15, 100}},
+      {&Blocks::SHORT_GRASS, {60, 100}},
+      {&Blocks::FERN, {60, 100}},
+      {&Blocks::DEAD_BUSH, {60, 100}},
+      {&Blocks::SHORT_DRY_GRASS, {60, 100}},
+      {&Blocks::TALL_DRY_GRASS, {60, 100}},
+      {&Blocks::SUNFLOWER, {60, 100}},
+      {&Blocks::LILAC, {60, 100}},
+      {&Blocks::ROSE_BUSH, {60, 100}},
+      {&Blocks::PEONY, {60, 100}},
+      {&Blocks::TALL_GRASS, {60, 100}},
+      {&Blocks::LARGE_FERN, {60, 100}},
+      {&Blocks::DANDELION, {60, 100}},
+      {&Blocks::GOLDEN_DANDELION, {60, 100}},
+      {&Blocks::POPPY, {60, 100}},
+      {&Blocks::OPEN_EYEBLOSSOM, {60, 100}},
+      {&Blocks::CLOSED_EYEBLOSSOM, {60, 100}},
+      {&Blocks::BLUE_ORCHID, {60, 100}},
+      {&Blocks::ALLIUM, {60, 100}},
+      {&Blocks::AZURE_BLUET, {60, 100}},
+      {&Blocks::RED_TULIP, {60, 100}},
+      {&Blocks::ORANGE_TULIP, {60, 100}},
+      {&Blocks::WHITE_TULIP, {60, 100}},
+      {&Blocks::PINK_TULIP, {60, 100}},
+      {&Blocks::OXEYE_DAISY, {60, 100}},
+      {&Blocks::CORNFLOWER, {60, 100}},
+      {&Blocks::LILY_OF_THE_VALLEY, {60, 100}},
+      {&Blocks::TORCHFLOWER, {60, 100}},
+      {&Blocks::PITCHER_PLANT, {60, 100}},
+      {&Blocks::WITHER_ROSE, {60, 100}},
+      {&Blocks::PINK_PETALS, {60, 100}},
+      {&Blocks::WILDFLOWERS, {60, 100}},
+      {&Blocks::LEAF_LITTER, {60, 100}},
+      {&Blocks::CACTUS_FLOWER, {60, 100}},
+      {&Blocks::WHITE_WOOL, {30, 60}},
+      {&Blocks::ORANGE_WOOL, {30, 60}},
+      {&Blocks::MAGENTA_WOOL, {30, 60}},
+      {&Blocks::LIGHT_BLUE_WOOL, {30, 60}},
+      {&Blocks::YELLOW_WOOL, {30, 60}},
+      {&Blocks::LIME_WOOL, {30, 60}},
+      {&Blocks::PINK_WOOL, {30, 60}},
+      {&Blocks::GRAY_WOOL, {30, 60}},
+      {&Blocks::LIGHT_GRAY_WOOL, {30, 60}},
+      {&Blocks::CYAN_WOOL, {30, 60}},
+      {&Blocks::PURPLE_WOOL, {30, 60}},
+      {&Blocks::BLUE_WOOL, {30, 60}},
+      {&Blocks::BROWN_WOOL, {30, 60}},
+      {&Blocks::GREEN_WOOL, {30, 60}},
+      {&Blocks::RED_WOOL, {30, 60}},
+      {&Blocks::BLACK_WOOL, {30, 60}},
+      {&Blocks::VINE, {15, 100}},
+      {&Blocks::COAL_BLOCK, {5, 5}},
+      {&Blocks::HAY_BLOCK, {60, 20}},
+      {&Blocks::TARGET, {15, 20}},
+      {&Blocks::WHITE_CARPET, {60, 20}},
+      {&Blocks::ORANGE_CARPET, {60, 20}},
+      {&Blocks::MAGENTA_CARPET, {60, 20}},
+      {&Blocks::LIGHT_BLUE_CARPET, {60, 20}},
+      {&Blocks::YELLOW_CARPET, {60, 20}},
+      {&Blocks::LIME_CARPET, {60, 20}},
+      {&Blocks::PINK_CARPET, {60, 20}},
+      {&Blocks::GRAY_CARPET, {60, 20}},
+      {&Blocks::LIGHT_GRAY_CARPET, {60, 20}},
+      {&Blocks::CYAN_CARPET, {60, 20}},
+      {&Blocks::PURPLE_CARPET, {60, 20}},
+      {&Blocks::BLUE_CARPET, {60, 20}},
+      {&Blocks::BROWN_CARPET, {60, 20}},
+      {&Blocks::GREEN_CARPET, {60, 20}},
+      {&Blocks::RED_CARPET, {60, 20}},
+      {&Blocks::BLACK_CARPET, {60, 20}},
+      {&Blocks::PALE_MOSS_BLOCK, {5, 100}},
+      {&Blocks::PALE_MOSS_CARPET, {5, 100}},
+      {&Blocks::PALE_HANGING_MOSS, {5, 100}},
+      {&Blocks::DRIED_KELP_BLOCK, {30, 60}},
+      {&Blocks::BAMBOO, {60, 60}},
+      {&Blocks::SCAFFOLDING, {60, 60}},
+      {&Blocks::LECTERN, {30, 20}},
+      {&Blocks::COMPOSTER, {5, 20}},
+      {&Blocks::SWEET_BERRY_BUSH, {60, 100}},
+      {&Blocks::BEEHIVE, {5, 20}},
+      {&Blocks::BEE_NEST, {30, 20}},
+      {&Blocks::AZALEA_LEAVES, {30, 60}},
+      {&Blocks::FLOWERING_AZALEA_LEAVES, {30, 60}},
+      {&Blocks::CAVE_VINES, {15, 60}},
+      {&Blocks::CAVE_VINES_PLANT, {15, 60}},
+      {&Blocks::SPORE_BLOSSOM, {60, 100}},
+      {&Blocks::AZALEA, {30, 60}},
+      {&Blocks::FLOWERING_AZALEA, {30, 60}},
+      {&Blocks::BIG_DRIPLEAF, {60, 100}},
+      {&Blocks::BIG_DRIPLEAF_STEM, {60, 100}},
+      {&Blocks::SMALL_DRIPLEAF, {60, 100}},
+      {&Blocks::HANGING_ROOTS, {30, 60}},
+      {&Blocks::GLOW_LICHEN, {15, 100}},
+      {&Blocks::FIREFLY_BUSH, {60, 100}},
+      {&Blocks::BUSH, {60, 100}},
+      {&Blocks::ACACIA_SHELF, {30, 20}},
+      {&Blocks::BAMBOO_SHELF, {30, 20}},
+      {&Blocks::BIRCH_SHELF, {30, 20}},
+      {&Blocks::CHERRY_SHELF, {30, 20}},
+      {&Blocks::DARK_OAK_SHELF, {30, 20}},
+      {&Blocks::JUNGLE_SHELF, {30, 20}},
+      {&Blocks::MANGROVE_SHELF, {30, 20}},
+      {&Blocks::OAK_SHELF, {30, 20}},
+      {&Blocks::PALE_OAK_SHELF, {30, 20}},
+      {&Blocks::SPRUCE_SHELF, {30, 20}},
+  };
+  const auto it = kTable.find(&state.block());
+  return it == kTable.end() ? FireOdds{} : it->second;
+}
 
 BlockState baseFireStateForPlacement(const RandomTickAccess &level, Pos pos) {
   const Pos belowPos = pos.relative(Direction::Down);
@@ -1358,13 +1680,15 @@ void bindRandomTickBehaviour(Block &block) {
     block.behaviours_.randomTick = &redstoneOreRandomTick;
   } else if (&block == &Blocks::DRIED_GHAST) {
     block.behaviours_.randomTick = &driedGhastRandomTick;
+  } else if (&block == &Blocks::NETHER_PORTAL) {
+    block.behaviours_.randomTick = &netherPortalRandomTick;
+  } else if (&block == &Blocks::CHORUS_FLOWER) {
+    block.behaviours_.randomTick = &chorusFlowerRandomTick;
   } else if (const auto *copper = findCopperStage(block);
              copper && copper->next) {
     block.behaviours_.randomTick = &weatheringCopperRandomTick;
   }
   // TODO: TURTLE_EGG (EntityType.TURTLE + EnvironmentAttributes),
-  // NETHER_PORTAL (Difficulty + ZOMBIFIED_PIGLIN spawn + EnvironmentAttributes),
-  // CHORUS_FLOWER (ChorusPlantBlock.getStateWithConnections),
   // OPEN/CLOSED_EYEBLOSSOM & POTTED_*_EYEBLOSSOM (EnvironmentAttributes).
 }
 } // namespace detail

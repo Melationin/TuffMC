@@ -1,0 +1,483 @@
+#include "redstone/command.hpp"
+#include "redstone/engine.hpp"
+#include "redstone/random_tick.hpp"
+#include "redstone/server_worlds.hpp"
+#include "redstone/storage.hpp"
+#ifdef REDSTONE_HAVE_PROTOCOL
+#include "redstone/net/session.hpp"
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace redstone;
+
+namespace {
+
+void require(bool cond, const char *msg) {
+  if (!cond)
+    throw std::runtime_error(msg);
+}
+
+void setChunkUniformBiome(World &world, int chunkX, int chunkZ,
+                          std::string_view biomeId) {
+  for (int sy = world.minY() >> 4; sy < (world.maxY() >> 4); ++sy) {
+    auto biomes = std::make_shared<SectionBiomes>();
+    biomes->palette.emplace_back(biomeId);
+    biomes->indices.fill(0);
+    world.setSectionBiomes(chunkX, sy, chunkZ, std::move(biomes));
+  }
+}
+
+void testFreshWorldStaysClear() {
+  World world(-64, 320);
+  require(!world.raining && !world.thundering, "fresh world is not raining/thundering");
+  require(world.rainLevel == 0.0f && world.thunderLevel == 0.0f,
+          "fresh world levels start at 0");
+  require(!world.isRaining() && !world.isThundering(),
+          "fresh world isRaining/isThundering false");
+
+  for (int i = 0; i < 100; ++i) {
+    world.tick();
+    require(!world.raining && !world.isRaining(),
+            "fresh world does not spontaneously start raining on early ticks");
+    require(world.rainTime >= 11900,
+            "fresh world rolls RAIN_DELAY >= 12000 on tick 1");
+    require(world.thunderTime >= 11900,
+            "fresh world rolls THUNDER_DELAY >= 12000 on tick 1");
+  }
+}
+
+void testWeatherTransitionsSkyDarkenAndDimensions() {
+  World world(-64, 320);
+  std::vector<std::tuple<std::uint8_t, float, bool>> emitted;
+  world.weatherEventObserver = [&](std::uint8_t event, float param,
+                                   bool dimOnly) {
+    emitted.emplace_back(event, param, dimOnly);
+  };
+
+  // Clear -> Rain: ramps +0.01f per tick; isRaining() flips once rainLevel > 0.2.
+  world.setWeatherParameters(0, 6000, true, false);
+  for (int i = 1; i <= 25; ++i) {
+    world.tick();
+    const float expected = std::min(1.0f, 0.01f * static_cast<float>(i));
+    require(std::abs(world.rainLevel - expected) < 1e-5f,
+            "rainLevel ramps by 0.01f/tick");
+    require(world.thunderLevel == 0.0f, "thunderLevel stays 0 during rain");
+  }
+  require(world.isRaining(), "isRaining() becomes true when rainLevel > 0.2");
+  require(!world.isThundering(), "not thundering during rain");
+
+  // Ramp to full rain (1.0f) and verify 26.1 skyDarken attenuation:
+  // skyLight = 15 + 0.3125 * (4 - 15) = 11.5625 => skyDarken = (int)(15 - 11.5625) = 3.
+  for (int i = 26; i <= 100; ++i)
+    world.tick();
+  require(std::abs(world.rainLevel - 1.0f) < 1e-5f, "rainLevel reaches 1.0");
+  require(world.skyDarken == 3, "full rain at noon gives skyDarken == 3");
+
+  // Check emitted events include START_RAINING (1) and RAIN_LEVEL_CHANGE (7).
+  const bool hasStartRain = std::any_of(emitted.begin(), emitted.end(),
+                                        [](const auto &e) {
+                                          return std::get<0>(e) == 1;
+                                        });
+  const bool hasRainLevel = std::any_of(emitted.begin(), emitted.end(),
+                                        [](const auto &e) {
+                                          return std::get<0>(e) == 7;
+                                        });
+  require(hasStartRain && hasRainLevel,
+          "weather transitions emit START_RAINING(1) and RAIN_LEVEL_CHANGE(7)");
+
+  // Rain -> Thunder: thunderLevel ramps +0.01f/tick up to 1.0 => skyDarken = 5.
+  world.setWeatherParameters(0, 6000, true, true);
+  for (int i = 1; i <= 100; ++i)
+    world.tick();
+  require(std::abs(world.thunderLevel - 1.0f) < 1e-5f,
+          "thunderLevel reaches 1.0");
+  require(world.isThundering(), "isThundering() true at full thunder");
+  require(world.skyDarken == 5, "full thunder at noon gives skyDarken == 5");
+  const bool hasThunderLevel = std::any_of(emitted.begin(), emitted.end(),
+                                           [](const auto &e) {
+                                             return std::get<0>(e) == 8;
+                                           });
+  require(hasThunderLevel, "thunder emits THUNDER_LEVEL_CHANGE(8)");
+
+  // Thunder -> Clear: ramps down -0.01f/tick, emits STOP_RAINING (2).
+  emitted.clear();
+  world.setWeatherParameters(6000, 0, false, false);
+  for (int i = 1; i <= 101; ++i)
+    world.tick();
+  require(world.rainLevel == 0.0f && world.thunderLevel == 0.0f,
+          "clear ramps both levels back to 0");
+  require(!world.isRaining() && !world.isThundering(),
+          "clear ends rain and thunder");
+  require(world.skyDarken == 0, "clear at noon restores skyDarken == 0");
+  const bool hasStopRain = std::any_of(emitted.begin(), emitted.end(),
+                                       [](const auto &e) {
+                                         return std::get<0>(e) == 2;
+                                       });
+  require(hasStopRain, "rain end emits STOP_RAINING(2)");
+
+  // Nether & End ignore weather cycle.
+  World nether(netherDimensionType(), 100000, "minecraft:the_nether");
+  nether.setWeatherParameters(0, 6000, true, true);
+  for (int i = 0; i < 50; ++i)
+    nether.tick();
+  require(!nether.canHaveWeather() && !nether.isRaining() &&
+              !nether.isThundering(),
+          "Nether ignores weather");
+  require(nether.rainLevel == 0.0f && nether.thunderLevel == 0.0f,
+          "Nether keeps rain/thunder levels at 0");
+
+  World end(endDimensionType(), 100000, "minecraft:the_end");
+  end.setWeatherParameters(0, 6000, true, true);
+  for (int i = 0; i < 50; ++i)
+    end.tick();
+  require(!end.canHaveWeather() && !end.isRaining() && !end.isThundering(),
+          "End ignores weather");
+  require(end.rainLevel == 0.0f && end.thunderLevel == 0.0f,
+          "End keeps rain/thunder levels at 0");
+}
+
+void testIsRainingAtAndFarmland() {
+  World world(-64, 320);
+  world.loadChunk(0, 0);
+  world.loadChunk(1, 0);
+  world.loadChunk(2, 0);
+  setChunkUniformBiome(world, 0, 0, "minecraft:plains");
+  setChunkUniformBiome(world, 1, 0, "minecraft:desert");
+  setChunkUniformBiome(world, 2, 0, "minecraft:snowy_plains");
+
+  const Pos plainsSoil{4, 63, 4};
+  const Pos plainsRoofSoil{8, 63, 4};
+  const Pos desertSoil{20, 63, 4};
+  const Pos snowySoil{36, 63, 4};
+  const BlockState dryFarm =
+      Blocks::FARMLAND.defaultState().with("moisture", "0");
+
+  world.setBlock(plainsSoil, dryFarm, 0);
+  world.setBlock(plainsRoofSoil, dryFarm, 0);
+  world.setBlock({8, 70, 4}, Blocks::STONE.defaultState(), 0); // roof
+  world.setBlock(desertSoil, dryFarm, 0);
+  world.setBlock(snowySoil, dryFarm, 0);
+
+  // When clear: isRainingAt is false everywhere.
+  require(!world.isRainingAt(plainsSoil.relative(Direction::Up)),
+          "not raining when clear");
+
+  // Start rain immediately.
+  world.setWeatherParameters(0, 6000, true, false);
+  world.setRainLevel(1.0f);
+  require(world.isRainingAt(plainsSoil.relative(Direction::Up)),
+          "plains open sky is raining");
+  require(!world.isRainingAt(plainsRoofSoil.relative(Direction::Up)),
+          "under roof is not raining");
+  require(!world.isRainingAt(desertSoil.relative(Direction::Up)),
+          "desert biome has no rain");
+  require(!world.isRainingAt(snowySoil.relative(Direction::Up)),
+          "snowy_plains precipitates snow, not rain");
+  require(world.precipitationAt(snowySoil.relative(Direction::Up)) ==
+              Precipitation::Snow,
+          "snowy_plains precipitationAt returns Snow");
+
+  // Farmland randomTick behavior via World::tick with high randomTickSpeed.
+  world.randomTickSpeed = 4096;
+  for (int i = 0; i < 40; ++i)
+    world.tick();
+
+  require(world.getBlock(plainsSoil).getView("moisture") == "7",
+          "farmland under rain hydrates to moisture=7");
+  require(world.getBlock(plainsRoofSoil).is(Blocks::DIRT),
+          "farmland under roof dries to dirt without water");
+  require(world.getBlock(desertSoil).is(Blocks::DIRT),
+          "farmland in desert dries to dirt without water");
+}
+
+void testTickPrecipitationIceSnowAndCauldron() {
+  World world(-64, 320);
+  world.loadChunk(0, 0);
+  setChunkUniformBiome(world, 0, 0, "minecraft:snowy_plains");
+
+  // 1) Ice freezing when clear (requires cold biome + non-surrounded water source + blockLight < 10).
+  // Put stone anchor beside water so it is not surrounded on all 4 horizontal sides.
+  world.setBlock({2, 62, 2}, Blocks::STONE.defaultState(), 0);
+  world.setBlock({3, 62, 2}, Blocks::WATER.defaultState().with("level", "0"), 0);
+
+  // With lighting enabled and a torch nearby, blockLight >= 10 prevents freezing.
+  world.setBlock({3, 62, 3}, Blocks::TORCH.defaultState(), 0);
+  world.enableLighting();
+  world.lightService()->waitIdleForTesting();
+  world.lightService()->drainPublished();
+  require(world.blockBrightness({3, 62, 2}).value_or(0) >= 10,
+          "torch raises adjacent water block light >= 10");
+  world.tickPrecipitation({3, 0, 2});
+  require(world.getBlock({3, 62, 2}).is(Blocks::WATER),
+          "water with blockLight >= 10 does not freeze");
+
+  // Remove torch -> blockLight drops < 10 -> water freezes to ICE even when clear.
+  world.setBlock({3, 62, 3}, Blocks::AIR.defaultState(), 3);
+  world.drainLightPublications();
+  world.lightService()->waitIdleForTesting();
+  world.lightService()->drainPublished();
+  require(world.blockBrightness({3, 62, 2}).value_or(15) < 10,
+          "water blockLight drops < 10 after torch removal");
+  world.tickPrecipitation({3, 0, 2});
+  require(world.getBlock({3, 62, 2}).is(Blocks::ICE),
+          "exposed cold-biome water source freezes to ICE");
+
+  // 2) Snow accumulation while raining up to min(maxSnowAccumulationHeight, 8).
+  world.setBlock({6, 62, 6}, Blocks::STONE.defaultState(), 0);
+  world.setWeatherParameters(0, 6000, true, false);
+  world.setRainLevel(1.0f);
+  world.maxSnowAccumulationHeight = 3;
+
+  for (int step = 1; step <= 5; ++step) {
+    world.tickPrecipitation({6, 0, 6});
+    const BlockState snow = world.getBlock({6, 63, 6});
+    require(snow.is(Blocks::SNOW), "snow placed on stone during rain");
+    const int expectedLayers = std::min(step, 3);
+    require(snow.getView("layers") == std::to_string(expectedLayers),
+            "snow layers accumulate up to maxSnowAccumulationHeight");
+  }
+
+  // 3) Cauldron precipitation fill in temperate rain biome.
+  world.loadChunk(1, 0);
+  setChunkUniformBiome(world, 1, 0, "minecraft:plains");
+  world.setBlock({20, 62, 4}, Blocks::CAULDRON.defaultState(), 0);
+  for (int i = 0; i < 400; ++i) {
+    world.tickPrecipitation({20, 0, 4});
+    if (world.getBlock({20, 62, 4}).is(Blocks::WATER_CAULDRON))
+      break;
+  }
+  require(world.getBlock({20, 62, 4}).is(Blocks::WATER_CAULDRON),
+          "cauldron fills with water under rain precipitation");
+}
+
+void testLevelDatWeatherPersistence(const std::filesystem::path &scratchRoot) {
+  const std::filesystem::path dir = scratchRoot / "weather_persist";
+  std::filesystem::remove_all(dir);
+  require(ensureWorldDirectory(dir, 12345LL), "fresh world created");
+
+  {
+    WorldMetadata meta = loadWorldMetadata(dir);
+    setWorldMetadataWeather(meta, 123, 456, 789, true, true);
+    meta.gameRules.advanceWeather = false;
+    meta.gameRules.maxSnowAccumulationHeight = 5;
+    saveWorldGameRules(dir, meta.gameRules);
+    saveWorldMetadata(dir, meta);
+  }
+  {
+    const WorldMetadata loaded = loadWorldMetadata(dir);
+    require(loaded.clearWeatherTime == 123, "clearWeatherTime round-trips");
+    require(loaded.rainTime == 456, "rainTime round-trips");
+    require(loaded.thunderTime == 789, "thunderTime round-trips");
+    require(loaded.raining == true, "raining round-trips");
+    require(loaded.thundering == true, "thundering round-trips");
+    require(loaded.gameRules.advanceWeather == false,
+            "advance_weather gamerule round-trips");
+    require(loaded.gameRules.maxSnowAccumulationHeight == 5,
+            "max_snow_accumulation_height gamerule round-trips");
+  }
+
+  // ServerWorldSet::open applies metadata weather & prepares rain/thunder levels,
+  // ticks, and saves updated state back to level.dat.
+  {
+    ServerWorldOptions opts;
+    opts.withChunkManagers = false;
+    ServerWorldSet worlds = ServerWorldSet::open(dir, opts);
+    DimensionLevel *ow = worlds.overworld();
+    require(ow && ow->world, "overworld opened");
+    require(ow->world->raining && ow->world->thundering,
+            "ServerWorldSet applies raining/thundering");
+    require(ow->world->rainLevel == 1.0f && ow->world->thunderLevel == 1.0f,
+            "ServerWorldSet prepareWeather sets levels to 1.0f when loaded raining/thundering");
+    require(!ow->world->advanceWeather &&
+                ow->world->maxSnowAccumulationHeight == 5,
+            "ServerWorldSet applies weather gamerules");
+
+    ow->world->setWeatherParameters(50, 0, false, false);
+    ow->world->advanceWeather = true;
+    worlds.tick(true, true);
+    worlds.saveMetadataAndTickets();
+  }
+  {
+    const WorldMetadata reloaded = loadWorldMetadata(dir);
+    require(reloaded.clearWeatherTime == 49,
+            "ServerWorldSet saves decremented clearWeatherTime");
+    require(!reloaded.raining && !reloaded.thundering,
+            "ServerWorldSet saves cleared weather flags");
+  }
+  std::filesystem::remove_all(dir);
+}
+
+void testWeatherAndGameruleCommands(const std::filesystem::path &protocolDir) {
+  command::Dispatcher dispatcher;
+  command::registerWeatherCommand(dispatcher);
+  command::registerGameRuleCommand(dispatcher);
+
+  World world(-64, 320);
+  WorldGameRules rules;
+  command::Context ctx;
+  ctx.world = &world;
+  ctx.gameRules = &rules;
+
+  command::Source admin;
+  admin.permissionLevel = 2;
+  admin.name = "Admin";
+  admin.world = &world;
+
+  require(dispatcher.run("weather rain 10s", admin, ctx) == 200,
+          "/weather rain 10s returns 200 ticks");
+  require(world.raining && !world.thundering && world.rainTime == 200 &&
+              world.clearWeatherTime == 0,
+          "/weather rain 10s sets rain state");
+
+  require(dispatcher.run("weather thunder 50", admin, ctx) == 50,
+          "/weather thunder 50 returns 50");
+  require(world.raining && world.thundering && world.rainTime == 50 &&
+              world.thunderTime == 50,
+          "/weather thunder 50 sets thunder state");
+
+  require(dispatcher.run("weather clear 100", admin, ctx) == 100,
+          "/weather clear 100 returns 100");
+  require(!world.raining && !world.thundering && world.clearWeatherTime == 100,
+          "/weather clear 100 sets clear state");
+
+  require(dispatcher.run("weather rain", admin, ctx) >= 12000,
+          "/weather rain default samples RAIN_DURATION >= 12000");
+  require(world.raining, "/weather rain default enables rain");
+
+  require(dispatcher.run("gamerule advance_weather false", admin, ctx) == 0,
+          "/gamerule advance_weather false executes");
+  require(!rules.advanceWeather && !world.advanceWeather,
+          "advance_weather disabled on rules and world");
+  require(dispatcher.run("gamerule max_snow_accumulation_height 4", admin, ctx) == 4,
+          "/gamerule max_snow_accumulation_height 4 executes");
+  require(rules.maxSnowAccumulationHeight == 4 &&
+              world.maxSnowAccumulationHeight == 4,
+          "max_snow_accumulation_height updated to 4");
+
+#ifdef REDSTONE_HAVE_PROTOCOL
+  if (!protocolDir.empty() && std::filesystem::exists(protocolDir)) {
+    const net::ProtocolData protoData(protocolDir);
+    const int gameEventId = protoData.packet("play", "clientbound", "game_event");
+
+    World netWorld(-64, 320);
+    netWorld.setWeatherParameters(0, 6000, true, true);
+    netWorld.setRainLevel(0.75f);
+    netWorld.setThunderLevel(1.0f);
+
+    net::ServerOptions opts;
+    opts.chunks = {{0, 0}};
+    net::Session session(netWorld, protoData, opts);
+    session.attachCommands(&dispatcher, &ctx);
+
+    netWorld.weatherEventObserver = [&](std::uint8_t ev, float param, bool) {
+      session.sendGameEvent(ev, param);
+    };
+
+    // Perform handshake -> login -> config -> play.
+    auto sendPacket = [&](int id, const net::Writer &payload) {
+      session.receive(net::frame(id, payload.data));
+    };
+    {
+      net::Writer w;
+      w.varInt(775);
+      w.string("localhost");
+      w.i16(25565);
+      w.varInt(2);
+      sendPacket(0, w);
+    }
+    {
+      net::Writer w;
+      w.string("WeatherTester");
+      w.raw(net::Uuid{});
+      sendPacket(0, w);
+    }
+    (void)session.takeOutput();
+    session.receive(net::frame(3, {}));
+    (void)session.takeOutput();
+    {
+      net::Writer w;
+      w.varInt(0);
+      sendPacket(7, w);
+    }
+    (void)session.takeOutput();
+    session.receive(net::frame(3, {}));
+    const auto joinPackets = session.takeOutput();
+
+    std::vector<std::pair<std::uint8_t, float>> joinEvents;
+    for (const auto &framed : joinPackets) {
+      net::Bytes copy = framed;
+      auto body = net::popFrame(copy);
+      require(body.has_value(), "valid join frame");
+      net::Reader r(*body);
+      if (r.varInt() == gameEventId) {
+        const auto ev = r.u8();
+        const float p = r.f32();
+        joinEvents.emplace_back(ev, p);
+      }
+    }
+    const auto hasEvent = [&](std::uint8_t ev) {
+      return std::any_of(joinEvents.begin(), joinEvents.end(),
+                         [&](const auto &pair) { return pair.first == ev; });
+    };
+    require(hasEvent(1) && hasEvent(7) && hasEvent(8),
+            "join sends START_RAINING(1), RAIN_LEVEL_CHANGE(7), THUNDER_LEVEL_CHANGE(8)");
+
+    // Tick weather down to clear -> emits STOP_RAINING(2), RAIN_LEVEL_CHANGE(7), THUNDER_LEVEL_CHANGE(8).
+    netWorld.setWeatherParameters(6000, 0, false, false);
+    std::vector<std::uint8_t> tickEvents;
+    for (int i = 0; i < 80; ++i) {
+      netWorld.tick();
+      for (const auto &framed : session.takeOutput()) {
+        net::Bytes copy = framed;
+        auto body = net::popFrame(copy);
+        if (!body)
+          continue;
+        net::Reader r(*body);
+        if (r.varInt() == gameEventId)
+          tickEvents.push_back(r.u8());
+      }
+    }
+    require(std::find(tickEvents.begin(), tickEvents.end(), 2) !=
+                    tickEvents.end() &&
+                std::find(tickEvents.begin(), tickEvents.end(), 7) !=
+                    tickEvents.end() &&
+                std::find(tickEvents.begin(), tickEvents.end(), 8) !=
+                    tickEvents.end(),
+            "weather transition emits STOP_RAINING(2), RAIN_LEVEL_CHANGE(7), THUNDER_LEVEL_CHANGE(8)");
+  }
+#else
+  (void)protocolDir;
+#endif
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  try {
+    const std::filesystem::path protocolDir =
+        argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path{};
+    const std::filesystem::path scratchDir =
+        argc > 2 ? std::filesystem::path(argv[2])
+                 : std::filesystem::temp_directory_path() / "redstone-weather-tests";
+    testFreshWorldStaysClear();
+    testWeatherTransitionsSkyDarkenAndDimensions();
+    testIsRainingAtAndFarmland();
+    testTickPrecipitationIceSnowAndCauldron();
+    testLevelDatWeatherPersistence(scratchDir);
+    testWeatherAndGameruleCommands(protocolDir);
+    std::cout << "weather tests passed\n";
+    return 0;
+  } catch (const std::exception &e) {
+    std::cerr << "weather test failed: " << e.what() << '\n';
+    return 1;
+  }
+}

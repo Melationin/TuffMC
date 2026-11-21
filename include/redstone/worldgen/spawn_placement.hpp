@@ -54,9 +54,7 @@ spawnPlacementTypeFromName(std::string_view name) noexcept;
 // 即 x/z 都落在 [-29999984, 29999984) 内。自定义世界边界尚未建模（World 没有 border 状态）。
 bool isWithinWorldBorder(Pos pos) noexcept;
 
-// 对应 Level.getFluidState(pos)：在既有 fluidStateOf 之上补 26.1 SimpleWaterloggedBlock 分支
-// （含水宿主方块返回水源状态）。既有 fluidStateOf 的含水分支仍是 TODO(F-5)，本函数不修改它，
-// 避免影响流体计划刻语义。
+// 对应 Level.getFluidState(pos)：读取位置处的流体状态（含水宿主方块返回水源状态）。
 FluidState spawnFluidStateAt(World &world, Pos pos);
 
 // 对应 BlockAndLightGetter.canSeeSky / LevelReader.canSeeSkyFromBelowWater。

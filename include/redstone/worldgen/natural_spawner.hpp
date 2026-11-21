@@ -73,16 +73,14 @@ std::size_t spawnMobsForChunkGeneration(WorldGenRegion &region,
 
 // ---- 生成期刷怪诊断（S-3）----
 //
-// 显式开启 `asyncWorldGenLight = true` 时，`Light` 阶段只把光照工作投递给主线程的
-// `LightService`，`SPAWN` 阶段拿不到本区块光照（默认已改为 false，见 S-3b）。此时区域亮度按原版「未照明区块
-// 读到 0」处理，依赖亮度门槛的 CREATURE 规则（Animal 的 `getRawBrightness > 8`）
-// 会 fail-closed 不刷怪。这条路径必须**可观察**，不能表现为静默的 0：
+// `asyncWorldGenLight = true`（默认）时，`Light` 阶段只把光照工作投递给主线程的
+// `LightService`，`SPAWN` 不阻塞等待完整光照，而是由 `WorldGenRegion::lightAt`
+// 使用零开销垂直天空柱亮度估算；`asyncWorldGenLight = false`（`--sync-worldgen-light`）
+// 时读内联预计算光照。
 //   * `noteChunkGenerationSpawnLightAvailability(available)` 在每个走到 `SPAWN`
 //     的区块上调用一次（`NoiseBasedChunkGenerator::spawnOriginalMobs`）；
-//   * `chunkGenerationSpawnWithoutLightCount()` 返回「缺光照」的区块计数；
-//   * 首次缺光照会打印一行 `spawn skipped: light unavailable ...`。
-// 与 S-4/光照阶段后续修复的接口：把 SPAWN 推迟到主线程光照发布之后，或在生成期
-// 同步算光（见 docs/spawn/mob_spawning_implementation.md 的 S-3 未实现项）。
+//   * `chunkGenerationSpawnWithoutLightCount()` 返回「未持有完整生成期光照、
+//     走天空柱回退」的区块计数。
 void noteChunkGenerationSpawnLightAvailability(bool available);
 std::uint64_t chunkGenerationSpawnWithoutLightCount() noexcept;
 void resetChunkGenerationSpawnDiagnosticsForTest() noexcept;

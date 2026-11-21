@@ -102,6 +102,12 @@ public:
   /// 对应 `Mob.DATA_MOB_FLAGS_ID`（26.1 为 15；ArmorStand/ServerPlayer 的 15 号槽属于
   /// 各自独立的类层级，与本类不冲突）。
   static constexpr std::uint8_t kDataMobFlagsId = 15;
+  /// 对应 26.1 `AgeableMob.DATA_BABY_ID` / `Zombie.DATA_BABY_ID` / `Slime.ID_SIZE`（均为槽 16；
+  /// `AbstractPiglin` 槽 16 为 `DATA_IMMUNE_TO_ZOMBIFICATION`，`Piglin.DATA_BABY_ID` 为槽 17）。
+  static constexpr std::uint8_t kDataBabyId = 16;
+  static constexpr std::uint8_t kDataSizeId = 16;
+  static constexpr std::uint8_t kDataPiglinImmuneId = 16;
+  static constexpr std::uint8_t kDataPiglinBabyId = 17;
   static constexpr std::int8_t kMobFlagNoAi = 1;
   static constexpr std::int8_t kMobFlagLeftHanded = 2;
   /// 对应 `Mob.DATA_MOB_FLAGS_ID` 的 aggressive 位：S-1 无目标选择器，暂不置位。
@@ -114,6 +120,7 @@ public:
 
   explicit Mob(std::string_view typeId);
 
+  bool canBreatheUnderwater() const override;
   void tick(World &world) override;
   void serverAiStep(World &world) override;
   bool isEffectiveAi() const override;

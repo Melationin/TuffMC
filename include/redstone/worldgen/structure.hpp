@@ -238,6 +238,13 @@ bool setStructureStart(redstone::BaseChunk &chunk, StructureStart start);
 // 追加结构引用，对应 StructureManager.addReferenceForStructure；重复引用按原版 LongSet 去重。
 void addStructureReference(redstone::BaseChunk &chunk, std::string_view structureId,
                            ChunkTicketPos source);
+// 序列化/反序列化区块 `"structures"` NBT 复合标签（`starts` + `References`），
+// 供 ProtoChunk、WorldChunkManager 与离线 Anvil 导入共用。
+nbt::Tag encodeChunkStructureDataTag(
+    const ChunkStructureData *data,
+    const std::map<std::string, std::vector<std::int64_t>, std::less<>>
+        *legacyReferences = nullptr);
+ChunkStructureData decodeChunkStructureDataTag(const nbt::Tag &structuresTag);
 
 // 对齐 `Beardifier.java`：使用 24×24×24 预计算高斯核与快速平方根倒数 (`6910469410427058090LL`)
 // 调整结构件周围地形密度。

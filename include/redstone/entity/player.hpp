@@ -107,5 +107,7 @@ public:
 
 /// 当世界中至少存在一名存活的非旁观者玩家，且所有非旁观者玩家的 `sleepCounter` 均达到 `ServerPlayer::kSleepDurationTicks` 时返回 `true`。
 bool allPlayersSleptThroughNight(const World &world);
+/// 判断方块状态是否为床方块（`*_bed`）。
+bool isBedBlock(const BlockState &state);
 
 } // namespace redstone

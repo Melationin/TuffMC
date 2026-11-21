@@ -481,9 +481,9 @@ private:
   int lastKeepRadius_ = 15;
   bool keepCentersSyncedWithScheduler_ = false;
   std::atomic<int> generationThreads_{0};
-  // S-3b：默认改为生成期同步算光，使 SPAWN 阶段能读到本区块光照。
-  // 显式开启 async 时仍可恢复旧的“只投递 LightService”模式（SPAWN 会 fail-closed）。
-  bool asyncWorldGenLight_ = false;
+  // S-3b：默认异步投递光照给 LightService，SPAWN 阶段使用零开销天空柱亮度估算；
+  // 显式关闭 async 时改为生成 worker 同步内联算光。
+  bool asyncWorldGenLight_ = true;
   bool saveOnlyOnUnload_ = true;
   ChunkGenerationStats lastGenerationStats_;
 };

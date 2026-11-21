@@ -240,6 +240,9 @@ void Session::useItemOn(Reader &in) {
   } else if (canInteract(clicked) && !sneaking_ &&
              containerKindForState(old).has_value()) {
     openContainerScreen(clicked, old);
+  } else if (canInteract(clicked) && !sneaking_ && isBedBlock(old)) {
+    if (playerEntity_)
+      (void)playerEntity_->sleepInBedAt(*world_, clicked);
   } else if (canInteract(clicked) && tryItemUseOn(clicked)) {
     // Handled via 26.1 Item::useOn (Axe, Shovel, Hoe, Honeycomb, FlintAndSteel,
     // FireCharge, BoneMeal, Minecart, ArmorStand, ItemFrame, EndCrystal,

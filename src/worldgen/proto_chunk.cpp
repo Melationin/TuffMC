@@ -1,6 +1,7 @@
 #include "redstone/worldgen/proto_chunk.hpp"
 
 #include "redstone/engine.hpp"
+#include "redstone/worldgen/structure.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -874,23 +875,10 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
   }
   addCompoundField(root.value, "Heightmaps", std::move(hmTag));
 
-  nbt::Tag structuresTag;
-  structuresTag.type = 10;
-  nbt::Tag startsTag;
-  startsTag.type = 10;
-  addCompoundField(structuresTag, "starts", std::move(startsTag));
-  nbt::Tag refsTag;
-  refsTag.type = 10;
-  for (const auto &[id, longs] : chunk.allStructureReferences()) {
-    nbt::Tag arr;
-    arr.type = 12;
-    arr.longs.reserve(longs.size());
-    for (std::int64_t packedPos : longs)
-      arr.longs.push_back(packedPos);
-    addCompoundField(refsTag, id, std::move(arr));
-  }
-  addCompoundField(structuresTag, "References", std::move(refsTag));
-  addCompoundField(root.value, "structures", std::move(structuresTag));
+  addCompoundField(
+      root.value, "structures",
+      encodeChunkStructureDataTag(findChunkStructureData(chunk),
+                                  &chunk.allStructureReferences()));
   return root;
 }
 
@@ -994,6 +982,9 @@ decodeProtoChunkFromDecoded(const terrain::DecodedChunk &decoded, int minY,
         }
       }
     }
+    ChunkStructureData parsed = decodeChunkStructureDataTag(*structures);
+    if (!parsed.starts.empty() || !parsed.references.empty())
+      chunkStructureData(chunk) = std::move(parsed);
   }
   return std::optional<ProtoChunk>(std::move(chunk));
 }

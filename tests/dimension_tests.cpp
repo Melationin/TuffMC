@@ -367,6 +367,31 @@ void testNetherHasNoSkyLightAndMultiWorldIndependence() {
   assert(end->world->gameTime() == 502);
   assert(worlds.metadata().worldClocks.state(BuiltinWorldClock::Overworld).totalTicks ==
          initialClock + 2);
+
+  // Per-dimension seaLevel, difficulty, worldSpawn, and Overworld clock skyDarken.
+  assert(ow->world->seaLevel == 63);
+  assert(nether->world->seaLevel == 32);
+  assert(end->world->seaLevel == 0);
+  worlds.setDifficulty(Difficulty::Hard);
+  assert(worlds.metadata().difficulty == Difficulty::Hard);
+  assert(ow->world->difficulty == Difficulty::Hard);
+  assert(nether->world->difficulty == Difficulty::Hard);
+  assert(end->world->difficulty == Difficulty::Hard);
+  worlds.setWorldSpawn(Pos{12, 70, -8}, "minecraft:overworld");
+  assert(ow->world->worldSpawn == (Pos{12, 70, -8}));
+  assert(ow->world->worldSpawnDimension() == "minecraft:overworld");
+  WorldClockState clockState =
+      worlds.metadata().worldClocks.state(BuiltinWorldClock::Overworld);
+  clockState.totalTicks = 18000;
+  worlds.metadata().worldClocks.setClock(BuiltinWorldClock::Overworld,
+                                         clockState);
+  worlds.syncSkyDarken();
+  assert(ow->world->skyDarken == 11);
+  clockState.totalTicks = 6000;
+  worlds.metadata().worldClocks.setClock(BuiltinWorldClock::Overworld,
+                                         clockState);
+  worlds.syncSkyDarken();
+  assert(ow->world->skyDarken == 0);
 }
 
 void testRealWorldMasterFixtureIfPresent() {

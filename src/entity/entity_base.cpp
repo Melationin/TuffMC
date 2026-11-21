@@ -40,11 +40,10 @@ std::vector<ItemStack> blockDrops(const BlockState &state) {
                       : std::vector<ItemStack>{itemStack(item, 1)};
 }
 bool isReplaceable(const BlockState &state) {
-  return air(state) || state.is(Blocks::WATER) || state.is(Blocks::LAVA) ||
-         state.is(Blocks::SHORT_GRASS) || state.is(Blocks::FERN) ||
-         state.is(Blocks::DEAD_BUSH) || state.is(Blocks::BUSH) ||
-         state.is(Blocks::SHORT_DRY_GRASS) || state.is(Blocks::TALL_DRY_GRASS) ||
-         state.is(Blocks::SEAGRASS) || state.is(Blocks::TALL_SEAGRASS);
+  if (state.is(Blocks::SNOW))
+    return propertyValue(state, PropertyKind::Layers, 1) == 1;
+  return air(state) || isLiquidBlock(state) ||
+         state.block().metadata().replaceable;
 }
 bool isAirState(const BlockState &state) { return air(state); }
 
@@ -144,6 +143,9 @@ void Entity::discard() {
 }
 bool Entity::fireImmune() const { return type_->fireImmune; }
 bool Entity::hurt(World &, DamageKind, float) { return false; }
+bool Entity::hurtServer(World &world, const DamageSource &source, float amount) {
+  return hurt(world, source.kind, amount);
+}
 bool Entity::causeFallDamage(World &, double, float, DamageKind) {
   return false;
 }

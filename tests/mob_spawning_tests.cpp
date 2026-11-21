@@ -2,6 +2,7 @@
 #include "redstone/entity.hpp"
 #include "redstone/entity/player.hpp"
 #include "redstone/entity_codec.hpp"
+#include "redstone/item.hpp"
 #include "redstone/mob_category.hpp"
 #include "redstone/nbt.hpp"
 #include "redstone/worldgen.hpp"
@@ -897,7 +898,246 @@ void testProtocolSync(const std::filesystem::path &protocolDir) {
   require(removedSeen, "remove_entities must name the despawned mob");
   std::cout << "mob_spawning e05_protocol=1 serializers=7" << std::endl;
 }
+
+void testProtocolEquipmentBabyAndJockey(const std::filesystem::path &protocolDir) {
+  const ProtocolData data(protocolDir);
+  World world(-64, 320);
+  world.loadChunk(0, 0);
+  ServerOptions opts;
+  opts.chunks = {{0, 0}};
+  opts.spawn = {8.5, 64.0, 8.5};
+  Session session(world, data, opts);
+  join(session);
+  session.tick();
+  (void)drainFrames(session);
+
+  // 1. Baby cow (slot 16 Boolean) + sized slime (slot 16 Int) + mob equipment (set_equipment).
+  const auto babyCow = createMob(world, "minecraft:cow");
+  babyCow->setPos({4.5, 64.0, 4.5});
+  babyCow->setBaby(true);
+  babyCow->setItemSlot(EquipmentSlot::MainHand, itemStack("minecraft:diamond_sword", 1));
+  babyCow->setItemSlot(EquipmentSlot::Head, itemStack("minecraft:iron_helmet", 1));
+  world.addEntity(babyCow);
+
+  const auto slime = createMob(world, "minecraft:slime");
+  slime->setPos({6.5, 64.0, 6.5});
+  slime->setSize(4, true);
+  world.addEntity(slime);
+
+  // 2. Chicken jockey via entityAdded: even if startRiding ran before addEntity(jockey),
+  // set_passengers must NEVER send entity id 0, and sends valid zombie->id once added.
+  const auto chicken = createMob(world, "minecraft:chicken");
+  chicken->setPos({7.5, 64.0, 7.5});
+  const auto jockeyZombie = createMob(world, "minecraft:zombie");
+  jockeyZombie->setPos({7.5, 64.0, 7.5});
+  jockeyZombie->setBaby(true);
+  jockeyZombie->startRiding(*chicken, false, false);
+  world.addEntity(chicken);
+  session.entityAdded(*chicken);
+  world.addEntity(jockeyZombie);
+  session.entityAdded(*jockeyZombie);
+
+  session.broadcastEntities();
+
+  std::vector<Bytes> frames;
+  (void)drainFrames(session, &frames);
+
+  const int setDataId = data.packet("play", "clientbound", "set_entity_data");
+  const int setEquipId = data.packet("play", "clientbound", "set_equipment");
+  const int setPassengersId = data.packet("play", "clientbound", "set_passengers");
+
+  bool babyCowSlot16Seen = false;
+  bool slimeSizeSlot16Seen = false;
+  bool cowEquipmentSeen = false;
+  bool validJockeyPassengersSeen = false;
+
+  for (const Bytes &body : frames) {
+    Reader in(body);
+    const int pktId = in.varInt();
+    if (pktId == setDataId) {
+      const int eid = in.varInt();
+      for (;;) {
+        const std::uint8_t field = in.u8();
+        if (field == 255)
+          break;
+        const int ser = in.varInt();
+        if (ser == static_cast<int>(EntityDataSerializer::Byte))
+          (void)in.u8();
+        else if (ser == static_cast<int>(EntityDataSerializer::Int)) {
+          const int val = in.varInt();
+          if (eid == slime->id && field == Mob::kDataSizeId) {
+            require(val == 4, "slime slot 16 ID_SIZE must be 4");
+            slimeSizeSlot16Seen = true;
+          }
+        } else if (ser == static_cast<int>(EntityDataSerializer::Float)) {
+          (void)in.f32();
+        } else if (ser == static_cast<int>(EntityDataSerializer::Boolean)) {
+          const bool val = in.bool_();
+          if (eid == babyCow->id && field == Mob::kDataBabyId) {
+            require(val, "baby cow slot 16 DATA_BABY_ID must be true");
+            babyCowSlot16Seen = true;
+          }
+        } else {
+          in.raw(in.remaining());
+          break;
+        }
+      }
+    } else if (pktId == setEquipId) {
+      const int eid = in.varInt();
+      if (eid == babyCow->id) {
+        std::vector<int> slots;
+        for (;;) {
+          const std::uint8_t sb = in.u8();
+          slots.push_back(sb & 0x7f);
+          const int count = in.varInt();
+          if (count > 0) {
+            (void)in.varInt(); // item id
+            (void)in.varInt(); // add components
+            (void)in.varInt(); // remove components
+          }
+          if ((sb & 0x80u) == 0)
+            break;
+        }
+        require(in.empty(), "set_equipment must be fully consumed");
+        require(slots.size() == 2 && slots[0] == 0 && slots[1] == 5,
+                "set_equipment must encode MainHand(0) and Head(5)");
+        cowEquipmentSeen = true;
+      } else {
+        in.raw(in.remaining());
+      }
+    } else if (pktId == setPassengersId) {
+      const int vehicleId = in.varInt();
+      const int pCount = in.varInt();
+      for (int i = 0; i < pCount; ++i) {
+        const int pid = in.varInt();
+        require(pid > 0, "set_passengers must NEVER send entity id 0");
+        if (vehicleId == chicken->id && pid == jockeyZombie->id)
+          validJockeyPassengersSeen = true;
+      }
+      require(in.empty(), "set_passengers must be fully consumed");
+    } else {
+      in.raw(in.remaining());
+    }
+  }
+  require(babyCowSlot16Seen, "baby cow slot 16 must reach the wire");
+  require(slimeSizeSlot16Seen, "slime size slot 16 must reach the wire");
+  require(cowEquipmentSeen, "mob set_equipment packet must reach the wire");
+  require(validJockeyPassengersSeen,
+          "chicken jockey set_passengers must carry valid non-zero zombie id");
+  std::cout << "mob_spawning protocol_slot16_equip_jockey=1" << std::endl;
+}
 #endif // REDSTONE_HAVE_PROTOCOL
+
+void testAquaticSurvivalAndCategoryDespawn() {
+  // 1. Aquatic mobs survive >400 ticks underwater without drowning; zombie drowns.
+  {
+    World world(-64, 320);
+    world.loadChunk(0, 0);
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z) {
+        world.rawSetBlock(Pos{x, 60, z}, Blocks::STONE.defaultState());
+        for (int y = 61; y <= 65; ++y)
+          world.rawSetBlock(Pos{x, y, z}, Blocks::WATER.defaultState());
+      }
+    const char *aquaticIds[] = {
+        "minecraft:cod",       "minecraft:salmon",
+        "minecraft:squid",     "minecraft:glow_squid",
+        "minecraft:axolotl",   "minecraft:guardian",
+        "minecraft:drowned",   "minecraft:turtle",
+        "minecraft:dolphin",   "minecraft:nautilus",
+    };
+    std::vector<std::shared_ptr<Mob>> aquaticMobs;
+    for (int i = 0; i < 10; ++i) {
+      auto mob = spawnMob(world, aquaticIds[i], {2.5 + i, 62.0, 4.5});
+      mob->setNoAi(true);
+      mob->setNoGravity(true);
+      aquaticMobs.push_back(mob);
+    }
+    auto zombie = spawnMob(world, "minecraft:zombie", {4.5, 62.0, 8.5});
+    zombie->setNoAi(true);
+    zombie->setNoGravity(true);
+
+    for (int t = 0; t < 420; ++t)
+      world.tickEntities();
+
+    for (const auto &mob : aquaticMobs) {
+      require(!mob->isRemoved() && mob->health() == mob->maxHealth(),
+              "aquatic mob must survive >400 ticks underwater: " +
+                  mob->typeName());
+    }
+    require(zombie->isRemoved() || zombie->health() < zombie->maxHealth(),
+            "non-aquatic zombie must drown underwater");
+  }
+
+  // 2. Creature / WanderingTrader / Golems do NOT despawn >128m; Cat follows 2400t rule.
+  {
+    World world(-64, 320);
+    spawnPlayer(world, {8.5, 64, 8.5});
+    world.setDifficulty(Difficulty::Normal);
+    const Vec3 farPos{208.5, 64.0, 8.5};
+    const auto cow = spawnMob(world, "minecraft:cow", farPos);
+    const auto trader = spawnMob(world, "minecraft:wandering_trader", farPos);
+    const auto catEarly = spawnMob(world, "minecraft:cat", farPos);
+    const auto catLate = spawnMob(world, "minecraft:cat", farPos);
+    catLate->tickCount = 2401;
+    const auto zombie = spawnMob(world, "minecraft:zombie", farPos);
+    const auto cod = spawnMob(world, "minecraft:cod", {80.5, 64.0, 8.5});
+
+    cow->noActionTime = 2000;
+    trader->noActionTime = 2000;
+    for (int i = 0; i < 200; ++i) {
+      cow->checkDespawn(world);
+      trader->checkDespawn(world);
+      catEarly->checkDespawn(world);
+    }
+    catLate->checkDespawn(world);
+    zombie->checkDespawn(world);
+    cod->checkDespawn(world);
+
+    require(!cow->isRemoved(), "cow (Creature) must never despawn >128m");
+    require(!trader->isRemoved(), "wandering_trader must not despawn via removeWhenFarAway");
+    require(!catEarly->isRemoved(), "cat with tickCount <= 2400 must not despawn");
+    require(catLate->isRemoved(), "non-persistent cat with tickCount > 2400 must despawn >128m");
+    require(zombie->isRemoved(), "zombie (Monster) must despawn >128m");
+    require(cod->isRemoved(), "cod (WaterAmbient) must despawn >64m");
+  }
+
+  // 3. DefaultAttributes + slot 16 + Mob equipment NBT round-trip.
+  {
+    World world(-64, 320);
+    const auto cow = createMob(world, "minecraft:cow");
+    const auto chicken = createMob(world, "minecraft:chicken");
+    const auto enderman = createMob(world, "minecraft:enderman");
+    const auto ghast = createMob(world, "minecraft:ghast");
+    require(cow->maxHealth() == 10.0f && cow->health() == 10.0f, "cow 10 HP");
+    require(chicken->maxHealth() == 4.0f && chicken->health() == 4.0f, "chicken 4 HP");
+    require(enderman->maxHealth() == 40.0f && enderman->health() == 40.0f, "enderman 40 HP");
+    require(ghast->maxHealth() == 10.0f && ghast->health() == 10.0f, "ghast 10 HP");
+
+    const auto piglin = createMob(world, "minecraft:piglin");
+    piglin->setBaby(true);
+    require(piglin->entityData().get<bool>(Mob::kDataPiglinBabyId),
+            "piglin DATA_BABY_ID at slot 17");
+
+    auto skeleton = createMob(world, "minecraft:skeleton");
+    skeleton->uuid = {71, 72, 73, 74};
+    skeleton->setPos({4.5, 64.0, 4.5});
+    skeleton->setItemSlot(EquipmentSlot::MainHand, itemStack("minecraft:bow", 1));
+    skeleton->setItemSlot(EquipmentSlot::Head, itemStack("minecraft:golden_helmet", 1));
+    std::string error;
+    const nbt::Tag tag = encodeEntityNbt(*skeleton, error);
+    require(tag.type == 10, "mob with equipment must encode: " + error);
+    const DecodedGeneralEntity decoded = decodeEntityNbt(world, tag);
+    require(decoded.status == DecodeStatus::Ok && decoded.entity,
+            "mob with equipment must decode: " + decoded.detail);
+    const auto *restored = dynamic_cast<const Mob *>(decoded.entity.get());
+    require(restored != nullptr &&
+                restored->getItemBySlot(EquipmentSlot::MainHand).id == "minecraft:bow" &&
+                restored->getItemBySlot(EquipmentSlot::Head).id == "minecraft:golden_helmet",
+            "mob equipment must round-trip through NBT");
+  }
+  std::cout << "mob_spawning aquatic_despawn_attributes_equipment=1" << std::endl;
+}
 
 } // namespace
 
@@ -925,10 +1165,12 @@ int main(int argc, char **argv) {
     testGeneralEntityRecord();
     testUnsupportedPaths();
     testFactoryUsesEntityTypeMetadata();
+    testAquaticSurvivalAndCategoryDespawn();
 #ifdef REDSTONE_HAVE_PROTOCOL
     require(argc >= 3, "protocol775 asset directory is required");
     testSerializerRegistryMatchesAssets(argv[2]);
     testProtocolSync(argv[2]);
+    testProtocolEquipmentBabyAndJockey(argv[2]);
 #else
     std::cout << "mob_spawning protocol_skipped=1" << std::endl;
 #endif

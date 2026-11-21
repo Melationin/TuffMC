@@ -195,6 +195,7 @@ struct LifecycleLoadedChunk {
   std::vector<Pos> postProcessingPositions;
   // 仅用于测试夹具的原始实体标签列表；受管在线加载使用 `entityRecords`。
   std::vector<nbt::Tag> entities;
+  std::optional<nbt::Tag> structuresTag;
   // 与 World::ChunkMap 共享同一 ChunkHolder 的生成期直交入口；存在时安装直接从
   // ProtoChunk 零重扫晋升，不必再经由 PackedBlockStates / heightmaps->prime。
   std::shared_ptr<worldgen::ProtoChunk> generatedProto;

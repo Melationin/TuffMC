@@ -1177,6 +1177,7 @@ private:
     result.loaded.entityRecords = std::move(entityRecords);
     result.loaded.entitySlotPresent = entitySlotPresent;
     result.loaded.entities = std::move(decoded.entities);
+    result.loaded.structuresTag = std::move(decoded.structuresTag);
     post(std::move(result));
   }
 

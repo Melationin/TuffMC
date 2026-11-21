@@ -22,8 +22,11 @@ makeNoiseGenerator(const WorldgenRegistries &registries,
                              std::string(settingsId) + "' for dimension " +
                              std::string(dimensionId));
   }
-  return std::make_shared<NoiseBasedChunkGenerator>(
+  auto gen = std::make_shared<NoiseBasedChunkGenerator>(
       registries, *settings, std::move(biomeSource), type.minY, type.height);
+  gen->setSpawnContext(
+      SpawnContext{true, type.hasCeiling, gen->seaLevel(), type.hasSkyLight});
+  return gen;
 }
 
 } // namespace

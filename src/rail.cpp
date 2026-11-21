@@ -419,9 +419,7 @@ bool findPoweredRailSignal(World &world, Pos pos, const BlockState &state,
   return sameRailWithPower({x, y, z}) ||
          (checkBelow && sameRailWithPower({x, y - 1, z}));
 }
-// TODO: comparator/output-signal updates (updateNeighbourForOutputSignal) and
-// analog output from command-block/container minecarts. Only the digital 15
-// signal and its 20-tick pressed recheck are modeled.
+// TODO: analog output from command_block_minecart in getAnalogOutputSignal.
 void detectorCheckPressed(World &world, Pos pos, const BlockState &state) {
   if (!railCanSurvive(world, pos, state))
     return;
@@ -448,6 +446,7 @@ void detectorCheckPressed(World &world, Pos pos, const BlockState &state) {
   }
   if (shouldBePressed)
     world.scheduleTick(pos, state.name(), 20);
+  world.updateNeighbourForOutputSignal(pos, state.block());
 }
 void poweredUpdateState(World &world, Pos pos, const BlockState &state) {
   bool powered = poweredOf(state);
@@ -550,9 +549,6 @@ std::pair<Pos, Pos> railExits(RailShape shape) {
 bool railCanSurvive(World &world, Pos pos, const BlockState &) {
   return fullSupport(world, pos.relative(Direction::Down));
 }
-// TODO: waterlogged rails should schedule a water tick through
-// ScheduledTickAccess; fluid ticks are excluded from this project, so the
-// property is preserved without draining/flow.
 void railOnPlace(World &world, Pos pos, const BlockState &state,
                  const BlockState &oldState, bool movedByPiston) {
   if (sameRailType(oldState, state))

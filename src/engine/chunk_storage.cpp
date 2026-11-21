@@ -56,6 +56,16 @@ bool decodeGeneratedEntityTags(World &world, std::span<const nbt::Tag> tags,
       error = "generated entity cannot be materialized: " + decoded.detail;
       return false;
     }
+    for (const auto &owned : decoded.entities) {
+      if (!owned || owned == decoded.entity)
+        continue;
+      if (owned->uuid == std::array<std::int32_t, 4>{} ||
+          !seenUuids.insert(owned->uuid).second ||
+          world.hasEntityUuid(owned->uuid)) {
+        error = "generated passenger entity has zero or duplicate UUID";
+        return false;
+      }
+    }
     out.push_back(std::move(decoded.entity));
   }
   return true;
@@ -188,8 +198,18 @@ void World::setDimension(DimensionTypeSpec dimension,
   if (dimension_.id.empty())
     dimension_.id = resolvedId;
   dimensionId_ = resolvedId;
+  customSpawnersEnabled = (resolvedId == "minecraft:overworld");
   waterEvaporates = dimension_.waterEvaporates;
   fastLava = dimension_.fastLava;
+  baseSkyLightLevel_ =
+      (!dimension_.hasSkyLight && dimension_.hasCeiling) ? 4.0f : 15.0f;
+  if (!canHaveWeather()) {
+    oRainLevel = 0.0f;
+    rainLevel = 0.0f;
+    oThunderLevel = 0.0f;
+    thunderLevel = 0.0f;
+  }
+  updateSkyBrightness();
 }
 World::~World() {
   disableLighting();
@@ -214,6 +234,7 @@ World::World(World &&other) noexcept
       entityRemovedObserver(std::move(other.entityRemovedObserver)),
       entityTakenObserver(std::move(other.entityTakenObserver)),
       nightSkippedObserver(std::move(other.nightSkippedObserver)),
+      weatherEventObserver(std::move(other.weatherEventObserver)),
       explosionObserver(std::move(other.explosionObserver)),
       unsupportedRandomTickObserver(
           std::move(other.unsupportedRandomTickObserver)),
@@ -271,10 +292,24 @@ World::World(World &&other) noexcept
       // naturalSpawnScratch_ 故意不迁移（内部持有指向旧 World
       // 的 Entity*/World* 坐标缓存，不能跨实例复用），新实例会懒创建。
       seaLevel(other.seaLevel),
+      clearWeatherTime(other.clearWeatherTime),
+      raining(other.raining),
+      rainTime(other.rainTime),
       thundering(other.thundering),
+      thunderTime(other.thunderTime),
+      oRainLevel(other.oRainLevel),
+      rainLevel(other.rainLevel),
+      oThunderLevel(other.oThunderLevel),
+      thunderLevel(other.thunderLevel),
+      advanceWeather(other.advanceWeather),
+      maxSnowAccumulationHeight(other.maxSnowAccumulationHeight),
       surfaceSlimeSpawnChance(other.surfaceSlimeSpawnChance),
       spawnMobs(other.spawnMobs),
       spawnMonsters(other.spawnMonsters),
+      spawnPatrols(other.spawnPatrols),
+      spawnPhantoms(other.spawnPhantoms),
+      spawnWanderingTraders(other.spawnWanderingTraders),
+      customSpawnersEnabled(other.customSpawnersEnabled),
       spawnRegistries(other.spawnRegistries),
       naturalSpawnStats(other.naturalSpawnStats),
       randomTickStats(other.randomTickStats),
@@ -284,7 +319,10 @@ World::World(World &&other) noexcept
       chunkMap_(std::move(other.chunkMap_)),
       randomTickingChunks_(std::move(other.randomTickingChunks_)),
       randomTickChunkScratch_(std::move(other.randomTickChunkScratch_)),
+      precipitationChunkScratch_(std::move(other.precipitationChunkScratch_)),
       randomTickingDirty_(other.randomTickingDirty_),
+      baseSkyLightLevel_(other.baseSkyLightLevel_),
+      lastUpdatedSkyDarken_(other.lastUpdatedSkyDarken_),
       randValue_(other.randValue_),
       entitySections_(std::move(other.entitySections_)),
       entityCountsByChunk_(std::move(other.entityCountsByChunk_)),
@@ -296,6 +334,7 @@ World::World(World &&other) noexcept
       updateCount_(other.updateCount_),
       dimension_(std::move(other.dimension_)),
       dimensionId_(std::move(other.dimensionId_)),
+      worldSpawnDimension_(std::move(other.worldSpawnDimension_)),
       handlingTick_(other.handlingTick_),
       insideFluidTick_(other.insideFluidTick_),
       fluidDispatches_(other.fluidDispatches_),

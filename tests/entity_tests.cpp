@@ -1,5 +1,7 @@
 #include "redstone/entity.hpp"
+#include "redstone/item.hpp"
 #include "redstone/piston.hpp"
+#include "redstone/redstone.hpp"
 #include "redstone/shapes.hpp"
 #include "redstone/storage.hpp"
 #include <algorithm>
@@ -632,6 +634,160 @@ void detectorRail() {
   require(world.getBlock({0, 64, 0}).get("powered") == "false",
           "detector rail releases when the minecart leaves");
 }
+void detectorRailComparatorUpdate() {
+  World world = floorWorld();
+  const Pos railPos{0, 64, 0};
+  const Pos compPos{1, 64, 0};
+  world.setBlock(railPos,
+                 Blocks::DETECTOR_RAIL.defaultState().with("shape", "north_south"),
+                 3);
+  const BlockState comp = comparatorPlacementState(Direction::East);
+  world.setBlock(compPos, comp, 3);
+  diodeSetPlacedBy(world, compPos, comp);
+  run(world, 3);
+  require(world.comparatorOutput(compPos) == 0 &&
+              world.getBlock(compPos).getView("powered") == "false",
+          "comparator starts unpowered beside empty detector rail");
+
+  auto cart = std::make_shared<MinecartChest>(world, Vec3{0.5, 64.0625, 0.5});
+  cart->setContainerItem(0, itemStack("minecraft:stone", 64));
+  world.addEntity(cart);
+  // Tick 1: cart presses detector rail -> updateNeighbourForOutputSignal
+  // schedules comparator; Tick 3: comparator updates its analog output.
+  run(world, 4);
+  require(world.getBlock(railPos).getView("powered") == "true",
+          "detector rail powers with chest minecart");
+  require(world.comparatorOutput(compPos) > 0 &&
+              world.getBlock(compPos).getView("powered") == "true",
+          "comparator updates via updateNeighbourForOutputSignal on cart enter");
+  const int initialSignal = world.comparatorOutput(compPos);
+
+  // Fill more slots while resting on the already-powered detector rail:
+  // the 20-tick recheck still fires updateNeighbourForOutputSignal.
+  for (int slot = 1; slot < 14; ++slot)
+    cart->setContainerItem(slot, itemStack("minecraft:stone", 64));
+  run(world, 24);
+  require(world.comparatorOutput(compPos) > initialSignal,
+          "comparator updates on 20-tick detector recheck when cart fill rises");
+
+  // Removing the chest minecart drops detector rail & comparator back to 0.
+  world.removeEntity(cart);
+  run(world, 24);
+  require(world.getBlock(railPos).getView("powered") == "false",
+          "detector rail unpowers when chest minecart leaves");
+  require(world.comparatorOutput(compPos) == 0 &&
+              world.getBlock(compPos).getView("powered") == "false",
+          "comparator clears via updateNeighbourForOutputSignal on cart leave");
+}
+
+void fallingBlockIntoFireAndReplaceables() {
+  auto verifyReplaces = [](const BlockState &fallingBlock,
+                           const BlockState &supportBelow,
+                           const BlockState &occupant) {
+    World world = floorWorld();
+    world.rawSetBlock({0, 63, 0}, supportBelow);
+    world.rawSetBlock({0, 64, 0}, occupant);
+    world.setBlock({0, 65, 0}, fallingBlock, 3);
+    run(world, 20);
+    require(world.getBlock({0, 65, 0}).isAir(),
+            "falling block leaves its starting cell");
+    require(world.getBlock({0, 64, 0}).sameBlock(fallingBlock),
+            "falling block falls into and replaces free block");
+    require(world.entities.empty(), "landed falling block entity is discarded");
+  };
+
+  verifyReplaces(Blocks::SAND.defaultState(), Blocks::SMOOTH_STONE.defaultState(),
+                 Blocks::FIRE.defaultState());
+  verifyReplaces(Blocks::GRAVEL.defaultState(), Blocks::SOUL_SOIL.defaultState(),
+                 Blocks::SOUL_FIRE.defaultState());
+  verifyReplaces(Blocks::SAND.defaultState(), Blocks::GRASS_BLOCK.defaultState(),
+                 Blocks::SHORT_GRASS.defaultState());
+
+  // FallingBlockEntity falling from above passes through FIRE at y=65 without
+  // landing on top of it, and lands at y=64 on solid floor.
+  World world = floorWorld();
+  world.rawSetBlock({0, 63, 0}, Blocks::SMOOTH_STONE.defaultState());
+  world.rawSetBlock({0, 65, 0}, Blocks::FIRE.defaultState());
+  FallingBlockEntity::fall(world, {0, 68, 0}, Blocks::SAND.defaultState());
+  run(world, 30);
+  require(world.getBlock({0, 64, 0}).is(Blocks::SAND),
+          "falling block passes through FIRE and lands on floor below");
+}
+
+void explosionFireAndSourceAttribution() {
+  // 1. Fire creation: fire=true spawns FIRE on solid-render blocks and
+  //    SOUL_FIRE on soul_fire_base_blocks, never on GLASS (non-solid-render).
+  {
+    World world = floorWorld();
+    world.setSeed(777);
+    world.rawSetBlock({1, 63, 1}, Blocks::GLASS.defaultState());
+    world.rawSetBlock({-1, 63, 0}, Blocks::SOUL_SAND.defaultState());
+    world.explode(nullptr, {0.5, 64.5, 0.5}, 4.0f, true);
+    int fireCount = 0;
+    for (int x = -6; x <= 6; ++x)
+      for (int y = 58; y <= 70; ++y)
+        for (int z = -6; z <= 6; ++z) {
+          const BlockState st = world.getBlock({x, y, z});
+          if (st.is(Blocks::FIRE) || st.is(Blocks::SOUL_FIRE))
+            ++fireCount;
+        }
+    require(fireCount > 0, "explosion with fire=true creates fire blocks");
+    require(!world.getBlock({1, 64, 1}).is(Blocks::FIRE),
+            "explosion fire is not placed on non-solid-render glass");
+  }
+
+  // 2. Source damage attribution: PrimedTnt with owner attributes directEntity
+  //    to PrimedTnt and causingEntity to owner; LivingEntity attributes both to
+  //    itself.
+  {
+    struct RecordingMob final : public LivingEntity {
+      RecordingMob() : LivingEntity("minecraft:zombie") {}
+      std::optional<DamageSource> lastSource;
+      bool hurtServer(World &world, const DamageSource &source,
+                      float amount) override {
+        lastSource = source;
+        return LivingEntity::hurtServer(world, source, amount);
+      }
+    };
+
+    World world = floorWorld();
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{10.0, 64.0, 10.0},
+                                                 "Bomber");
+    world.addEntity(player);
+    auto target = std::make_shared<RecordingMob>();
+    target->setPos({1.5, 64.0, 0.5});
+    world.addEntity(target);
+
+    auto tnt = std::make_shared<PrimedTnt>(world, Vec3{0.5, 64.0, 0.5});
+    tnt->fuse = 1;
+    tnt->setOwner(player.get());
+    world.addEntity(tnt);
+    run(world, 1);
+
+    require(target->lastSource.has_value(),
+            "TNT explosion invokes hurtServer with DamageSource");
+    require(target->lastSource->kind == DamageKind::Explosion &&
+                target->lastSource->isExplosion,
+            "TNT explosion DamageSource has Explosion kind/flag");
+    require(target->lastSource->directEntity == tnt.get(),
+            "TNT explosion directEntity is the PrimedTnt");
+    require(target->lastSource->causingEntity == player.get(),
+            "TNT explosion causingEntity is the TNT owner");
+
+    auto creeper = std::make_shared<RecordingMob>();
+    creeper->setPos({-5.0, 64.0, -5.0});
+    world.addEntity(creeper);
+    auto victim2 = std::make_shared<RecordingMob>();
+    victim2->setPos({-4.0, 64.0, -5.0});
+    world.addEntity(victim2);
+    world.explode(creeper.get(), {-5.0, 64.0, -5.0}, 3.0f, false);
+    require(victim2->lastSource.has_value() &&
+                victim2->lastSource->directEntity == creeper.get() &&
+                victim2->lastSource->causingEntity == creeper.get(),
+            "LivingEntity explosion source sets directEntity and causingEntity");
+  }
+}
+
 void railSupport() {
   World world;
   world.loadChunk(0, 0);
@@ -1038,6 +1194,9 @@ int main() {
     ascendingRail();
     railBlockMetadata();
     detectorRail();
+    detectorRailComparatorUpdate();
+    fallingBlockIntoFireAndReplaceables();
+    explosionFireAndSourceAttribution();
     railSupport();
     railCurve();
     railPistonSupport();

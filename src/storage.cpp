@@ -2,6 +2,7 @@
 #include "redstone/containers.hpp"
 #include "redstone/entity.hpp"
 #include "redstone/piston.hpp"
+#include "redstone/worldgen/structure.hpp"
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -236,6 +237,7 @@ struct AnvilChunkSink {
       onSection;
   std::function<void(int cx, int cz, PersistedChunkLight &&light)>
       onPersistedLight;
+  std::function<void(int cx, int cz, const Tag &structures)> onStructures;
 };
 void decodeAnvilChunk(AnvilChunkSink &sink, const Tag &root, int cx, int cz) {
   if (integer(root, "xPos") != cx || integer(root, "zPos") != cz)
@@ -331,6 +333,12 @@ void decodeAnvilChunk(AnvilChunkSink &sink, const Tag &root, int cx, int cz) {
   }
   if (isLightOn && sink.onPersistedLight)
     sink.onPersistedLight(cx, cz, std::move(persistedLight));
+  if (sink.onStructures) {
+    if (const Tag *structures = root.get("structures");
+        structures && structures->type == 10) {
+      sink.onStructures(cx, cz, *structures);
+    }
+  }
   for (auto [name, fluid] :
        {std::pair{"block_ticks", false}, std::pair{"fluid_ticks", true}})
     if (auto ts = root.get(name)) {
@@ -400,6 +408,14 @@ void importEntity(World &world, const Tag &tag) {
     entity->age = shortOr(tag, "Age", 0);
     entity->pickupDelay = shortOr(tag, "PickupDelay", 0);
     entity->health = shortOr(tag, "Health", 5);
+    if (auto th = tag.get("Thrower");
+        th && th->type == 11 && th->ints.size() == 4)
+      entity->thrower = std::array<std::int32_t, 4>{
+          th->ints[0], th->ints[1], th->ints[2], th->ints[3]};
+    if (auto ow = tag.get("Owner");
+        ow && ow->type == 11 && ow->ints.size() == 4)
+      entity->owner = std::array<std::int32_t, 4>{
+          ow->ints[0], ow->ints[1], ow->ints[2], ow->ints[3]};
     applyRotation(*entity, tag);
     world.addEntity(entity);
     return;
@@ -1010,6 +1026,16 @@ WorldGameRules loadWorldGameRulesFromLevel(const nbt::RootTag &levelRoot) {
     return result;
   (void)readLegacyRuleBool(*rules, {"minecraft:advance_time", "doDaylightCycle"},
                            result.advanceTime);
+  (void)readLegacyRuleBool(*rules,
+                           {"minecraft:advance_weather", "doWeatherCycle"},
+                           result.advanceWeather);
+  if (readLegacyRuleInt(
+          *rules,
+          {"minecraft:max_snow_accumulation_height", "snowAccumulationHeight"},
+          result.maxSnowAccumulationHeight, 0)) {
+    result.maxSnowAccumulationHeight =
+        std::min(result.maxSnowAccumulationHeight, 8);
+  }
   (void)readLegacyRuleBool(*rules, {"minecraft:tnt_explodes", "tntExplodes"},
                            result.tntExplodes);
   (void)readLegacyRuleBool(
@@ -1066,6 +1092,15 @@ WorldGameRules loadWorldGameRules(const std::filesystem::path &path) {
     value = tag->number != 0;
   };
   readBool("minecraft:advance_time", result.advanceTime);
+  readBool("minecraft:advance_weather", result.advanceWeather);
+  if (const Tag *snowHeight =
+          data.get("minecraft:max_snow_accumulation_height")) {
+    if (snowHeight->type != 3 || snowHeight->number < 0 ||
+        snowHeight->number > 8)
+      throw nbt::Error(
+          "invalid game rule minecraft:max_snow_accumulation_height");
+    result.maxSnowAccumulationHeight = static_cast<int>(snowHeight->number);
+  }
   readBool("minecraft:tnt_explodes", result.tntExplodes);
   readBool("minecraft:water_source_conversion",
            result.waterSourceConversion);
@@ -1095,6 +1130,53 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
   if (integer(dataTag, "DataVersion") != 4786)
     throw nbt::Error("unsupported world DataVersion (expected 26.1: 4786)");
   result.gameTime = required(dataTag, "Time", 4).number;
+  if (const Tag *ds = dataTag.get("difficulty_settings");
+      ds && ds->type == 10) {
+    if (const Tag *diff = ds->get("difficulty"); diff && diff->type == 8) {
+      if (diff->text == "peaceful")
+        result.difficulty = Difficulty::Peaceful;
+      else if (diff->text == "easy")
+        result.difficulty = Difficulty::Easy;
+      else if (diff->text == "hard")
+        result.difficulty = Difficulty::Hard;
+      else
+        result.difficulty = Difficulty::Normal;
+    }
+    if (const Tag *locked = ds->get("locked"); locked && locked->type == 1)
+      result.difficultyLocked = locked->number != 0;
+  } else if (const Tag *legacyDiff = dataTag.get("Difficulty");
+             legacyDiff && legacyDiff->type >= 1 && legacyDiff->type <= 3) {
+    const int id = std::clamp<int>(static_cast<int>(legacyDiff->number), 0, 3);
+    result.difficulty = static_cast<Difficulty>(id);
+    if (const Tag *locked = dataTag.get("DifficultyLocked");
+        locked && locked->type == 1)
+      result.difficultyLocked = locked->number != 0;
+  }
+  if (const Tag *spawnTag = dataTag.get("spawn");
+      spawnTag && spawnTag->type == 10) {
+    if (const Tag *posTag = spawnTag->get("pos");
+        posTag && posTag->type == 11 && posTag->ints.size() == 3) {
+      result.spawnPos =
+          Pos{posTag->ints[0], posTag->ints[1], posTag->ints[2]};
+    }
+    if (const Tag *dimTag = spawnTag->get("dimension");
+        dimTag && dimTag->type == 8 && !dimTag->text.empty()) {
+      result.spawnDimension = normalizeDimensionId(dimTag->text);
+    }
+  } else {
+    const Tag *sx = dataTag.get("SpawnX");
+    const Tag *sy = dataTag.get("SpawnY");
+    const Tag *sz = dataTag.get("SpawnZ");
+    if (sx && sy && sz && sx->type == 3 && sy->type == 3 && sz->type == 3) {
+      result.spawnPos = Pos{static_cast<int>(sx->number),
+                            static_cast<int>(sy->number),
+                            static_cast<int>(sz->number)};
+    }
+    if (const Tag *dimTag = dataTag.get("SpawnDimension");
+        dimTag && dimTag->type == 8 && !dimTag->text.empty()) {
+      result.spawnDimension = normalizeDimensionId(dimTag->text);
+    }
+  }
   const auto settingsPath =
       worldDir / "data" / "minecraft" / "world_gen_settings.dat";
   if (std::filesystem::exists(settingsPath)) {
@@ -1110,6 +1192,30 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
     result.seed = required(*settings, "seed", 4).number;
     if (const Tag *dims = settings->get("dimensions"))
       result.dimensions = parseDimensionsCompound(*dims);
+  }
+  result.clearWeatherTime = intOr(dataTag, "clearWeatherTime", 0);
+  result.rainTime = intOr(dataTag, "rainTime", 0);
+  result.thunderTime = intOr(dataTag, "thunderTime", 0);
+  result.raining = boolOr(dataTag, "raining", false);
+  result.thundering = boolOr(dataTag, "thundering", false);
+  const bool hasLevelWeather =
+      dataTag.get("clearWeatherTime") || dataTag.get("rainTime") ||
+      dataTag.get("thunderTime") || dataTag.get("raining") ||
+      dataTag.get("thundering");
+  const auto weatherPath = worldDir / "data" / "minecraft" / "weather.dat";
+  if (!hasLevelWeather && std::filesystem::exists(weatherPath)) {
+    const auto bytes = file(weatherPath);
+    const bool gzip = bytes.size() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+    auto weatherRoot =
+        nbt::parseRoot(gzip ? nbt::decompress(bytes, 31) : bytes);
+    if (integer(weatherRoot.value, "DataVersion") != 4786)
+      throw nbt::Error("unsupported weather DataVersion (expected 26.1: 4786)");
+    const Tag &wData = required(weatherRoot.value, "data", 10);
+    result.clearWeatherTime = intOr(wData, "clear_weather_time", 0);
+    result.rainTime = intOr(wData, "rain_time", 0);
+    result.thunderTime = intOr(wData, "thunder_time", 0);
+    result.raining = boolOr(wData, "raining", false);
+    result.thundering = boolOr(wData, "thundering", false);
   }
   if (result.dimensions.empty())
     result.dimensions = discoverFallbackDimensions(worldDir);
@@ -1170,6 +1276,115 @@ void setWorldMetadataTime(WorldMetadata &metadata, std::int64_t gameTime) {
     throw nbt::Error("level.dat Data.Time is missing");
   time->number = gameTime;
   metadata.gameTime = gameTime;
+}
+
+void setWorldMetadataDifficulty(WorldMetadata &metadata,
+                                Difficulty difficulty) {
+  metadata.difficulty = difficulty;
+  Tag *data = metadata.levelRoot.value.get("Data");
+  if (!data || data->type != 10)
+    return;
+  Tag ds;
+  ds.type = 10;
+  if (const Tag *existing = data->get("difficulty_settings");
+      existing && existing->type == 10) {
+    ds = *existing;
+  }
+  Tag diffTag;
+  diffTag.type = 8;
+  switch (difficulty) {
+  case Difficulty::Peaceful:
+    diffTag.text = "peaceful";
+    break;
+  case Difficulty::Easy:
+    diffTag.text = "easy";
+    break;
+  case Difficulty::Normal:
+    diffTag.text = "normal";
+    break;
+  case Difficulty::Hard:
+    diffTag.text = "hard";
+    break;
+  }
+  setCompoundField(ds, "difficulty", std::move(diffTag));
+  if (!ds.get("locked")) {
+    Tag lockedTag;
+    lockedTag.type = 1;
+    lockedTag.number = metadata.difficultyLocked ? 1 : 0;
+    setCompoundField(ds, "locked", std::move(lockedTag));
+  }
+  setCompoundField(*data, "difficulty_settings", std::move(ds));
+}
+
+void setWorldMetadataSpawn(WorldMetadata &metadata, Pos pos,
+                           std::string_view dimensionId) {
+  metadata.spawnPos = pos;
+  metadata.spawnDimension = dimensionId.empty()
+                                ? std::string("minecraft:overworld")
+                                : normalizeDimensionId(dimensionId);
+  Tag *data = metadata.levelRoot.value.get("Data");
+  if (!data || data->type != 10)
+    return;
+  Tag spawnTag;
+  spawnTag.type = 10;
+  if (const Tag *existing = data->get("spawn");
+      existing && existing->type == 10) {
+    spawnTag = *existing;
+  }
+  Tag posTag;
+  posTag.type = 11;
+  posTag.ints = {pos.x, pos.y, pos.z};
+  setCompoundField(spawnTag, "pos", std::move(posTag));
+  Tag dimTag;
+  dimTag.type = 8;
+  dimTag.text = metadata.spawnDimension;
+  setCompoundField(spawnTag, "dimension", std::move(dimTag));
+  if (!spawnTag.get("yaw")) {
+    Tag yawTag;
+    yawTag.type = 5;
+    yawTag.real = 0.0;
+    setCompoundField(spawnTag, "yaw", std::move(yawTag));
+  }
+  if (!spawnTag.get("pitch")) {
+    Tag pitchTag;
+    pitchTag.type = 5;
+    pitchTag.real = 0.0;
+    setCompoundField(spawnTag, "pitch", std::move(pitchTag));
+  }
+  setCompoundField(*data, "spawn", std::move(spawnTag));
+}
+
+void setWorldMetadataWeather(WorldMetadata &metadata, int clearWeatherTime,
+                             int rainTime, int thunderTime, bool raining,
+                             bool thundering) {
+  metadata.clearWeatherTime = clearWeatherTime;
+  metadata.rainTime = rainTime;
+  metadata.thunderTime = thunderTime;
+  metadata.raining = raining;
+  metadata.thundering = thundering;
+  Tag *data = metadata.levelRoot.value.get("Data");
+  if (!data || data->type != 10)
+    return;
+  Tag clearTag;
+  clearTag.type = 3;
+  clearTag.number = clearWeatherTime;
+  setCompoundField(*data, "clearWeatherTime", std::move(clearTag));
+  Tag rainTimeTag;
+  rainTimeTag.type = 3;
+  rainTimeTag.number = rainTime;
+  setCompoundField(*data, "rainTime", std::move(rainTimeTag));
+  Tag thunderTimeTag;
+  thunderTimeTag.type = 3;
+  thunderTimeTag.number = thunderTime;
+  setCompoundField(*data, "thunderTime", std::move(thunderTimeTag));
+  Tag rainingTag;
+  rainingTag.type = 1;
+  rainingTag.number = raining ? 1 : 0;
+  setCompoundField(*data, "raining", std::move(rainingTag));
+  Tag thunderingTag;
+  thunderingTag.type = 1;
+  thunderingTag.number = thundering ? 1 : 0;
+  setCompoundField(*data, "thundering", std::move(thunderingTag));
 }
 
 namespace {
@@ -1520,6 +1735,15 @@ loadAnvilWorldInto(const std::filesystem::path &worldDir,
           [&](int cx, int cz, PersistedChunkLight &&light) {
             world.setChunkPersistedLight(cx, cz, std::move(light));
           },
+      .onStructures =
+          [&](int cx, int cz, const Tag &structures) {
+            if (WorldChunk *wc = world.chunkMap().findWorldChunk(cx, cz)) {
+              worldgen::ChunkStructureData parsed =
+                  worldgen::decodeChunkStructureDataTag(structures);
+              if (!parsed.starts.empty() || !parsed.references.empty())
+                worldgen::chunkStructureData(*wc) = std::move(parsed);
+            }
+          },
   };
   readAnvilRegionsWithEntities(regionDir, options, sink);
   summary.skippedNonFullChunks = sink.skippedNonFullChunks;
@@ -1745,6 +1969,10 @@ void saveWorldGameRules(const std::filesystem::path &worldDir,
     setCompoundField(data, name, makeByteTag(value ? 1 : 0));
   };
   writeBool("minecraft:advance_time", rules.advanceTime);
+  writeBool("minecraft:advance_weather", rules.advanceWeather);
+  setCompoundField(
+      data, "minecraft:max_snow_accumulation_height",
+      makeIntTag(std::clamp(rules.maxSnowAccumulationHeight, 0, 8)));
   writeBool("minecraft:tnt_explodes", rules.tntExplodes);
   writeBool("minecraft:water_source_conversion", rules.waterSourceConversion);
   writeBool("minecraft:lava_source_conversion", rules.lavaSourceConversion);
@@ -1781,6 +2009,11 @@ bool ensureWorldDirectory(const std::filesystem::path &worldDir,
   Tag data = makeCompoundTag();
   setTag(data, "DataVersion", makeIntTag(4786));
   setTag(data, "Time", makeLongTag(0));
+  setTag(data, "clearWeatherTime", makeIntTag(0));
+  setTag(data, "rainTime", makeIntTag(0));
+  setTag(data, "thunderTime", makeIntTag(0));
+  setTag(data, "raining", makeByteTag(0));
+  setTag(data, "thundering", makeByteTag(0));
   const std::string levelName = worldDir.filename().empty()
                                     ? std::string("world")
                                     : worldDir.filename().string();

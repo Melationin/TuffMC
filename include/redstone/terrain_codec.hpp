@@ -109,6 +109,7 @@ struct DecodedChunk {
   std::string blockEntityError;
   std::vector<nbt::Tag> blockEntities;
   std::vector<nbt::Tag> entities;
+  std::optional<nbt::Tag> structuresTag;
   nbt::RootTag root;
 };
 

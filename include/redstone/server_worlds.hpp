@@ -48,9 +48,9 @@ struct ServerWorldOptions {
   std::filesystem::path worldgenDirectory;
   // 世界生成工作线程数；0 = 自动（hardware_concurrency/2 夹在 1..8）。
   int worldgenThreads = 0;
-  // S-3b：默认同步算光，保证区块生成期 SPAWN 有光照可读；
-  // 显式设为 true 可恢复旧的异步投递模式。
-  bool asyncWorldGenLight = false;
+  // S-3b：默认异步投递光照（SPAWN 阶段使用零开销垂直天空柱亮度估算）；
+  // 显式设为 false（--sync-worldgen-light）可改为生成期同步内联算光。
+  bool asyncWorldGenLight = true;
   bool saveOnlyOnUnload = true;
 };
 
@@ -96,6 +96,10 @@ public:
   void enableLighting(LightWorkerOptions options = {});
   // 推进一次服务端全局刻：更新 WorldClocks、同步各维度 gameTime、驱动区块或世界刻，并结算跨维度传送门转移。
   void tick(bool runsNormally = true, bool tickChunks = true);
+  // 按 26.1 Overworld 时钟时间线（Timelines.OVERWORLD_DAY）刷新各维度的 skyDarken。
+  void syncSkyDarken();
+  void setDifficulty(Difficulty difficulty);
+  void setWorldSpawn(Pos pos, std::string_view dimensionId = "minecraft:overworld");
   // 排空所有维度区块管理器的异步完成队列与光照发布队列，确保加载/光照结果及时生效。
   void pumpAll();
   // 关服存盘流程：关闭并刷盘所有维度区块管理器，随后保存全局元数据、世界时钟与加载票。
@@ -121,5 +125,10 @@ private:
 // 基于共享的世界主种子，确定性地为指定维度派生各自的 RNG 种子（主世界直接沿用 worldSeed）。
 std::uint64_t deriveDimensionSeed(std::uint64_t worldSeed,
                                   std::string_view dimensionId);
+// 按 26.1 `Timelines.OVERWORLD_DAY` 的 `SKY_LIGHT_LEVEL` 关键帧计算基础天空光（4.0..15.0）。
+float overworldBaseSkyLightLevelForTicks(std::int64_t totalTicks) noexcept;
+// 按 26.1 `Timelines.OVERWORLD_DAY` 的 `SKY_LIGHT_LEVEL` 关键帧与
+// `Level.updateSkyBrightness` 公式计算 Overworld 的 `skyDarken`（0..11）。
+int overworldSkyDarkenForTicks(std::int64_t totalTicks) noexcept;
 
 } // namespace redstone

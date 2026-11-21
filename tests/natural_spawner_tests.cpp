@@ -9,12 +9,22 @@
 #include "redstone/light/service.hpp"
 #include "redstone/light/snapshot.hpp"
 #include "redstone/worldgen.hpp"
+#include "redstone/worldgen/mobs_at.hpp"
+#include "redstone/worldgen/proto_chunk.hpp"
+#include "redstone/worldgen/spawn_placement.hpp"
+#include "redstone/worldgen/structure.hpp"
+#include "redstone/terrain_codec.hpp"
+#include "redstone/region.hpp"
+#include "redstone/world_chunk_manager.hpp"
+#include "redstone/server_worlds.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -943,6 +953,204 @@ void testN07AsyncLight() {
             << fixture.world.naturalSpawnStats.spawned << std::endl;
 }
 
+void testBugFixesAndStructurePersistence() {
+  // 1. getRandomPosWithin: never exceeds highestTaken + 1.
+  {
+    World world(-64, 320);
+    buildPlatform(world, 0, 0, 63, Blocks::STONE);
+    const int highest = world.height(HeightmapType::WorldSurface, 4, 4);
+    require(highest == 63, "highestTaken must be 63");
+    for (int i = 0; i < 400; ++i) {
+      const Pos p = getRandomPosWithin(world, 0, 0);
+      require(p.y >= world.minY() && p.y <= 64,
+              "getRandomPosWithin must stay within [minY, highestTaken + 1]");
+    }
+  }
+
+  // 2. spawnCategoryForPosition: isRedstoneConductor vs non-conductor full block (OAK_LEAVES).
+  {
+    World world(-64, 320);
+    world.spawnPatrols = false;
+    world.spawnPhantoms = false;
+    world.spawnWanderingTraders = false;
+    world.spawnRegistries = gRegistries;
+    world.setDifficulty(Difficulty::Normal);
+    prepareChunks(world, {{2, 0}}, 63, Blocks::STONE, "minecraft:plains");
+    world.rawSetBlock(Pos{40, 64, 8}, Blocks::OAK_LEAVES.defaultState());
+    world.rawSetBlock(Pos{40, 65, 8}, Blocks::STONE.defaultState());
+    spawnPlayer(world, {8.5, 64.0, 8.5});
+    LocalMobCapCalculator localCap;
+    SpawnState state = createState(world, 289, *gRegistries, localCap);
+    // Starting on OAK_LEAVES (not a redstone conductor) is NOT skipped, while STONE IS skipped.
+    require(!isRedstoneConductor(Blocks::OAK_LEAVES.defaultState()),
+            "oak_leaves must not be a redstone conductor");
+    require(isRedstoneConductor(Blocks::STONE.defaultState()),
+            "stone must be a redstone conductor");
+    spawnCategoryForPosition(world, MobCategory::Monster, 2, 0, Pos{40, 65, 8},
+                             state, *gRegistries);
+    require(countMobsByCategory(world, MobCategory::Monster) == 0,
+            "redstone conductor start position must skip spawning");
+  }
+
+  // 3. isRightDistanceToPlayerAndSpawnPoint: Nether ignores Overworld worldSpawn 24-block exclusion.
+  {
+    World nether(netherDimensionType(), 1000000, "minecraft:the_nether");
+    nether.setWorldSpawn(Pos{0, 64, 0});
+    nether.setWorldSpawnDimension("minecraft:overworld");
+    require(isRightDistanceToPlayerAndSpawnPoint(nether, 0, 0, Pos{0, 64, 0},
+                                                 1000.0),
+            "Nether must not apply Overworld worldSpawn 24-block exclusion");
+    World overworld(-64, 320);
+    overworld.setWorldSpawn(Pos{0, 64, 0});
+    overworld.setWorldSpawnDimension("minecraft:overworld");
+    require(!isRightDistanceToPlayerAndSpawnPoint(overworld, 0, 0, Pos{0, 64, 0},
+                                                  1000.0),
+            "Overworld must apply worldSpawn 24-block exclusion");
+  }
+
+  // 4. Bat heightmap off-by-1: SHORT_GRASS at y=63 (WorldSurface=63 -> firstAvailable=64) allows y=63.
+  {
+    World world(-64, 320);
+    buildPlatform(world, 0, 0, 62, Blocks::STONE);
+    world.rawSetBlock(Pos{4, 63, 4}, Blocks::SHORT_GRASS.defaultState());
+    world.primeHeightmaps(0, 0);
+    require(world.height(HeightmapType::WorldSurface, 4, 4) == 63,
+            "WorldSurface highestTaken is 63");
+    int passedAt63 = 0;
+    for (int i = 0; i < 200; ++i) {
+      if (SpawnPlacements::instance().checkSpawnRules(
+              *entityType("minecraft:bat"), world, gRegistries,
+              EntitySpawnReason::Natural, Pos{4, 63, 4}, world.random)) {
+        ++passedAt63;
+      }
+      require(!SpawnPlacements::instance().checkSpawnRules(
+                  *entityType("minecraft:bat"), world, gRegistries,
+                  EntitySpawnReason::Natural, Pos{4, 64, 4}, world.random),
+              "Bat at y == firstAvailable (64) must fail");
+    }
+    require(passedAt63 > 0, "Bat at y == highestTaken (63 < firstAvailable 64) must pass");
+  }
+
+  // 5. parseMobSpawnerData weight/count validation via WorldgenRegistries::loadFromDirectory.
+  {
+    namespace fs = std::filesystem;
+    const fs::path wgDir = fs::current_path() / "spawner-bounds-scratch";
+    fs::remove_all(wgDir);
+    fs::create_directories(wgDir / "biome");
+    {
+      std::ofstream out(wgDir / "biome" / "bounds_test.json");
+      out << R"({
+        "has_precipitation": false,
+        "temperature": 0.5,
+        "downfall": 0.5,
+        "spawners": {
+          "monster": [{"type": "minecraft:zombie", "weight": 10, "minCount": 4, "maxCount": 2}]
+        },
+        "spawn_costs": {}
+      })";
+    }
+    const WorldgenRegistries reg = WorldgenRegistries::loadFromDirectory(wgDir);
+    const BiomeSpawnSettings *bs =
+        reg.findBiomeSpawnSettings("minecraft:bounds_test");
+    require(bs != nullptr, "bounds_test biome loaded");
+    const auto &monsters = bs->spawns(MobCategory::Monster);
+    require(monsters.size() == 1 && monsters[0].minCount == 4 &&
+                monsters[0].maxCount == 4,
+            "parseMobSpawnerData must clamp maxCount >= minCount");
+
+    {
+      std::ofstream out(wgDir / "biome" / "bounds_test.json");
+      out << R"({
+        "has_precipitation": false,
+        "temperature": 0.5,
+        "downfall": 0.5,
+        "spawners": {
+          "monster": [{"type": "minecraft:zombie", "weight": -1, "minCount": 1, "maxCount": 2}]
+        },
+        "spawn_costs": {}
+      })";
+    }
+    bool threw = false;
+    try {
+      (void)WorldgenRegistries::loadFromDirectory(wgDir);
+    } catch (const std::exception &) {
+      threw = true;
+    }
+    require(threw, "parseMobSpawnerData must reject negative weight");
+    fs::remove_all(wgDir);
+  }
+
+  // 6. ChunkStructureData .mca save/reload round-trip preserving fortress & swamp_hut mobsAt.
+  {
+    namespace fs = std::filesystem;
+    const fs::path regionDir = fs::current_path() / "structure-roundtrip-scratch";
+    fs::remove_all(regionDir);
+    fs::create_directories(regionDir);
+
+    ProtoChunk proto(ChunkTicketPos{0, 0}, -64, 384);
+    proto.setPersistedStatus(ChunkStatusId::Full);
+    for (int i = 0; i < proto.sectionCount(); ++i)
+      proto.section(i).setSectionY(static_cast<std::int8_t>(proto.minSectionY() + i));
+    proto.setBlockState(4, 64, 4, Blocks::NETHER_BRICKS.defaultState());
+
+    StructureStart fortress;
+    fortress.structureId = "minecraft:fortress";
+    fortress.chunkPos = {0, 0};
+    StructurePiece piece;
+    piece.boundingBox = BoundingBox{0, 60, 0, 15, 80, 15};
+    piece.templateId = "minecraft:fortress_corridor";
+    fortress.pieces.push_back(piece);
+    setStructureStart(proto, fortress);
+    addStructureReference(proto, "minecraft:fortress", ChunkTicketPos{0, 0});
+
+    StructureStart hut;
+    hut.structureId = "minecraft:swamp_hut";
+    hut.chunkPos = {0, 0};
+    StructurePiece hutPiece;
+    hutPiece.boundingBox = BoundingBox{2, 64, 2, 10, 72, 10};
+    hut.pieces.push_back(hutPiece);
+    setStructureStart(proto, hut);
+    addStructureReference(proto, "minecraft:swamp_hut", ChunkTicketPos{0, 0});
+
+    const nbt::RootTag root = encodeProtoChunkToNbt(proto, 0);
+    const std::vector<std::uint8_t> nbtBytes = terrain::encodeChunkNbt(root);
+    const region::WriteResult wr = region::writeChunkNbt(regionDir, 0, 0, nbtBytes, 1);
+    require(wr.wrote, "region writeChunkNbt must succeed");
+
+    World reloaded(-64, 320);
+    {
+      WorldChunkManager manager(reloaded, regionDir, 4, 4);
+      manager.setForced(ChunkTicketPos{0, 0}, true);
+      for (int i = 0; i < 100 && !reloaded.isChunkLoaded(0, 0); ++i) {
+        manager.serverTick(false, false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      require(reloaded.isChunkLoaded(0, 0),
+              "chunk (0,0) must load via WorldChunkManager");
+
+      const WeightedSpawnList list = mobsAt(
+          reloaded, *gRegistries, MobCategory::Monster, Pos{4, 65, 4},
+          "minecraft:nether_wastes");
+      require(list.contains(MobSpawnerData{"minecraft:blaze", 2, 3, 10}),
+              "reloaded fortress chunk must preserve mobsAt(blaze)");
+      require(
+          structureWithPieceAt(reloaded, Pos{5, 66, 5}, "minecraft:swamp_hut")
+              .has_value(),
+          "reloaded swamp_hut chunk must preserve piece bounding box");
+    }
+    fs::remove_all(regionDir);
+  }
+
+  // 7. skyDarken day/night computation from Overworld WorldClock.
+  {
+    require(overworldSkyDarkenForTicks(1000) == 0, "day skyDarken == 0");
+    require(overworldSkyDarkenForTicks(6000) == 0, "noon skyDarken == 0");
+    require(overworldSkyDarkenForTicks(13000) >= 5, "night skyDarken >= 5");
+    require(overworldSkyDarkenForTicks(18000) == 11, "midnight skyDarken == 11");
+  }
+  std::cout << "[Pass2-regressions] all regressions passed" << std::endl;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -964,6 +1172,7 @@ int main(int argc, char **argv) {
     testN05Rings();
     testN06OrderAndNoPlayer();
     testN07AsyncLight();
+    testBugFixesAndStructurePersistence();
     std::cout << "natural spawner tests passed" << std::endl;
     return 0;
   } catch (const std::exception &error) {

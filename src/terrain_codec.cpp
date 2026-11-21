@@ -1094,6 +1094,10 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
     }
     result.entities.assign(entities->list.begin(), entities->list.end());
   }
+  if (const nbt::Tag *structures = field(root, "structures");
+      structures && structures->type == 10) {
+    result.structuresTag = *structures;
+  }
   result.status = DecodeStatus::Ok;
   return result;
 }

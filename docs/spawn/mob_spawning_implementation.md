@@ -768,9 +768,11 @@ cd build && ctest --output-on-failure                     # 67/67 通过（约 4
 
 # 生物生成 S-3 实施记录（区块生成期 SPAWN 阶段）
 
-> **状态**：S-3 已实现。**默认配置已在 S-3b 中改为同步生成光照**
-> （asyncWorldGenLight=false），因此区块生成期 SPAWN 默认能读到亮度并产出 CREATURE；
-> 显式开启 asyncWorldGenLight=true 时仍会因拿不到本区块光照而 fail-closed（见第 4 节第 1 条）。
+> **状态**：S-3 已实现。**默认配置在 S-3b 更新后已恢复异步光照**
+> （`asyncWorldGenLight = true`），`SPAWN` 阶段通过 `WorldGenRegion::lightAt` 的零开销垂直
+> 天空柱亮度估算获取天空光（露天/短草=15、薄树叶>8、石顶洞穴=0、`!skyLightEnabled`=0），
+> 不阻塞等待 `LightService` 即可正常产出 CREATURE；`--sync-worldgen-light` / `--sync-light`
+> （`asyncWorldGenLight = false`）仍保留生成期同步内联算光。
 > 本文只描述 **当前已实现边界**；S-4 及以后的目标不写成已完成。
 > **依据**：只读 26.1 Java 源码 /home/zhddsj/cpp/net/minecraft、导出数据包
 > assets/worldgen26_1。
@@ -830,7 +832,7 @@ include/redstone/worldgen/chunk_generator.hpp + src/worldgen/chunk_generator.cpp
 | getTopNonCollidingPos(type,x,z) | NaturalSpawner.getTopNonCollidingPos | getHeight(SpawnPlacements.getHeightmapType(type), x, z) + 1（本仓库 getHeight 返回 highestTaken，原版此处要 firstAvailable）；hasCeiling 时先向下扫到第一个空气、再向下穿过空气到第一个实心；最后 adjustSpawnPositionInRegion |
 | noCollision(Aabb) | CollisionGetter.noBlockCollision + BlockCollisions | 与 World::noCollision 相同的 ±1 格外壳与静态 collisionShape；生成期不存在 MOVING_PISTON，因此没有动态形状分支；**不查实体**（原版 WorldGenRegion.getEntities() 恒空） |
 | containsAnyLiquid(Aabb) | LevelReader.containsAnyLiquid | floor(min)..ceil(max) 逐格取流体，等价 Mob.checkSpawnObstruction 的一半 |
-| skyBrightness / blockBrightness / maxLocalRawBrightness | Level.getBrightness / getMaxLocalRawBrightness | 先读中心区块区段的持久化光照层（磁盘恢复），再读 Light 阶段内联算出的 PrecomputedChunkLight；都没有时按原版「未照明 = 0」处理，hasLightData() 用于区分「真的 0」与「没有数据」。getSkyDarken() 在原版 WorldGenRegion 恒 0 |
+| skyBrightness / blockBrightness / maxLocalRawBrightness | Level.getBrightness / getMaxLocalRawBrightness | 优先读中心区块 `isLightCorrect()` 区段持久化光照层或 `PrecomputedChunkLight`；均未就绪时（默认 `asyncWorldGenLight=true`）方块光返回 0，天空光在 `!skyLightEnabled` 返回 0，否则用 `WorldSurface` 高度图与垂直方块光学衰减（`LightOpticalTable`/`lightPropertiesOf`）零开销估算天空柱亮度。`hasLightData()` 仍表示是否持有完整生成期光照 |
 
 ### 2.3 NoiseBasedChunkGenerator::spawnOriginalMobs（子项 3）
 
@@ -914,8 +916,11 @@ tests/worldgen_spawn_stage_tests.cpp（CTest worldgen_spawn_stage，参数
 assets/worldgen26_1 + scratch 目录）：
 
 - **G-01**：disableMobGeneration=true 与 spawnMobs=false 各生成 4 个区块 -> entities() 恒空；
-  另加 **async 光照**的确定性断言：asyncWorldGenLight=true 下 8x8 区块 entities() 恒 0，
-  且 chunkGenerationSpawnWithoutLightCount() == 64（缺光照路径可观察，不静默）。
+  默认 **async 光照**（`asyncWorldGenLight=true`）下 8x8 区块不计算完整光照（`precomputedLight()==null`、
+  `chunkGenerationSpawnWithoutLightCount()==64`），但通过天空柱亮度估算正常产出 CREATURE（`entities > 0`）；
+  显式 `--sync-worldgen-light`（`asyncWorldGenLight=false`）同样产出 CREATURE 且 `chunkGenerationSpawnWithoutLightCount()==0`；
+  另新增 `testSkyColumnLightFallback()` 覆盖露天草地/短草/蒲公英（15）、3 层薄树叶（12）、石顶洞穴（0 且地下 0 动物）、
+  `skyLightEnabled=false`（0）及真实预计算光照优先路径。
 - **G-02**：真实 overworld 生成器生成 8x8=64 个区块（内联光照），断言
   - 至少 32 个区块的群系有非空 CREATURE 表、总产出 > 0
     （实测：55 个区块有表、5 个区块有产出、共 7 只）；
@@ -959,17 +964,16 @@ assets/worldgen26_1 + scratch 目录）：
 
 ## 4. 明确没做的部分（含影响与 TODO 位置）
 
-1. **显式异步光照下生成期不刷怪（S-3b 已把默认改为同步，本项仅剩显式 async）**。
-   显式 asyncWorldGenLight=true 时 Light 阶段只投递 LightService 工作、不内联计算，
-   SPAWN 阶段读不到本区块光照；区域亮度因此按「未照明 = 0」处理，
-   getRawBrightness > 8 一类规则 fail-closed。
-   影响：**显式开启 async 时区块生成期不会产出 CREATURE**；G-01 用确定性断言固定这一行为，
-   G-02/G-03/G-05 的「真实产出」使用 asyncWorldGenLight=false。
-   默认值已在 S-3b 改为 false（同步算光），因此服务端默认能产出 CREATURE。
-   位置：natural_spawner.hpp 的 noteChunkGenerationSpawnLightAvailability 注释、
-   noise_chunk_generator.cpp 的 spawnOriginalMobs。
-   TODO：把 SPAWN 推迟到主线程光照发布之后，或在生成期同步算光（两者都会改变光照/调度
-   时序，属于光照阶段与 S-6 的协同工作，本阶段不擅自改）。
+1. **异步光照下的生成期天空光为垂直天空柱近似（S-3b 已恢复默认 `asyncWorldGenLight=true`）**。
+   默认 `asyncWorldGenLight=true` 时 `Light` 阶段只把工作投递给主线程 `LightService`，
+   `SPAWN` 不等待完整 3D 光照传播，而是由 `WorldGenRegion::lightAt` 对 `LightLayer::Sky`
+   执行基于 `WorldSurface` 高度图与垂直方块光学衰减的天空柱估算（`LightLayer::Block` 返回 0，
+   `!skyLightEnabled` 返回 0）。
+   影响：**默认异步模式下主世界 SPAWN 可正常产出 CREATURE**（露天/短草=15、薄树叶>8、石顶洞穴=0），
+   但**忽略横向透光与方块光源**（例如侧面洞口漏进的火把/岩浆光或横向天空光在异步生成期不可见）；
+   若需完整 3D 初始光照，可使用 `--sync-worldgen-light`（`asyncWorldGenLight=false`）。
+   位置：`WorldGenRegion::lightAt`（`src/worldgen/chunk_generator.cpp`）、
+   `natural_spawner.hpp`、`noise_chunk_generator.cpp`。
 2. **worker 看不到数据包级方块标签**：regionBlockTagged 只用编译期 26.1 BlockTags
    快照；World::hasBlockTag 的数据包覆盖在生成期不可见。
    影响：自定义数据包改 animals_spawnable_on 等标签不会影响生成期刷怪。
@@ -1591,12 +1595,11 @@ done
 
 ## 5. 已知缺口（S-6 验收不改变这些事实）
 
-1. **S-3b 已按默认配置切换解决（不再把异步光照作为默认）**：默认
-   `asyncWorldGenLight=false`，Light 阶段在生成 worker 内联算光，区块生成期 `SPAWN`
-   能读到亮度并产出 CREATURE。**显式**开启 `asyncWorldGenLight=true`（服务端
-   `--async-worldgen-light`、基准 `--async-light`）时仍会 fail-closed，2.4 节用 6 组 ×
-   900 区块 `entities=0 / no_light_chunks=900` 固定这一显式模式的行为。把 SPAWN 推迟到
-   光照发布之后仍未实现（不是当前默认路径）。
+1. **S-3b 后续已落地（`asyncWorldGenLight=true` 恢复为默认 + 垂直天空柱估算）**：
+   默认配置已恢复 `asyncWorldGenLight=true`，`WorldGenRegion::lightAt` 在无真实光照时
+   使用垂直天空柱亮度估算使 `SPAWN` 正常产出 CREATURE（横向漏光与方块光忽略，可用
+   `--sync-worldgen-light` / `--sync-light` 切换回生成期同步算光）。上文 2.4 与结论表
+   保留的是 S-6 当时的历史采集数据（改造前显式 async 曾产出 0 实体）。
 2. **S-5 未做**：`CustomSpawner`（`PhantomSpawner` / `PatrolSpawner` / `CatSpawner` /
    `VillageSiege` / `WanderingTraderSpawner`）、幼体概率、群系变体、装备、
    `DifficultyInstance` 驱动、`Mob` 逐品种簇上限合并、`DefaultAttributes`、AI 全部仍未实现。

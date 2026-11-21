@@ -27,6 +27,11 @@ namespace picojson {
 class value;
 }
 
+namespace redstone {
+class Random;
+class World;
+} // namespace redstone
+
 namespace redstone::worldgen {
 
 class NoiseBasedChunkGenerator;
@@ -36,6 +41,21 @@ struct ConfiguredFeature;
 struct PlacedFeature;
 using ConfiguredFeaturePtr = std::shared_ptr<const ConfiguredFeature>;
 using PlacedFeaturePtr = std::shared_ptr<const PlacedFeature>;
+
+/// Abstract block/height/fluid read-write surface shared between `WorldGenRegion`
+/// (chunk generation) and live `World` (runtime `TreeGrower` placement).
+class FeatureBlockAccess {
+public:
+  virtual ~FeatureBlockAccess() = default;
+  virtual int minY() const noexcept = 0;
+  virtual int maxY() const noexcept = 0;
+  virtual BlockState getBlockState(int x, int y, int z) const noexcept = 0;
+  virtual FluidState getFluidState(int x, int y, int z) const noexcept = 0;
+  virtual int getHeight(HeightmapType type, int x, int z) const noexcept = 0;
+  virtual bool setBlockState(int x, int y, int z, const BlockState &state,
+                             int flags) = 0;
+  virtual WorldGenRegion *asWorldGenRegion() noexcept { return nullptr; }
+};
 
 struct BlockPredicate {
   enum class Kind : std::uint8_t {
@@ -63,6 +83,7 @@ struct BlockPredicate {
   std::vector<BlockPredicate> children;
 
   bool test(const WorldGenRegion &region, Pos pos) const;
+  bool test(const FeatureBlockAccess &access, Pos pos) const;
 };
 
 struct BlockStateProvider {
@@ -111,6 +132,8 @@ struct BlockStateProvider {
 
   BlockState getState(RandomSource &rng, Pos pos) const;
   std::optional<BlockState> getOptionalState(const WorldGenRegion &region,
+                                             RandomSource &rng, Pos pos) const;
+  std::optional<BlockState> getOptionalState(const FeatureBlockAccess &access,
                                              RandomSource &rng, Pos pos) const;
 };
 
@@ -647,6 +670,17 @@ bool placeTreeFeature(const ConfiguredFeature::TreeConfig &cfg,
                       WorldGenRegion &region,
                       const NoiseBasedChunkGenerator &generator,
                       std::int64_t worldSeed, RandomSource &rng, Pos origin);
+bool placeTreeFeature(const ConfiguredFeature::TreeConfig &cfg,
+                      FeatureBlockAccess &access, RandomSource &rng,
+                      Pos origin);
+
+// 26.1 `TreeGrower` live-`World` integration (reuses `World::spawnRegistries`
+// when attached, or lazily loads/caches `assets/worldgen26_1/configured_feature`).
+std::optional<bool> growSaplingTreeInWorld(World &world, Pos pos,
+                                           const BlockState &state,
+                                           Random &random);
+std::optional<int> saplingTreeMinimumHeight(const World &world,
+                                            const BlockState &state);
 bool placeFallenTreeFeature(const ConfiguredFeature::FallenTreeConfig &cfg,
                             WorldGenRegion &region, RandomSource &rng,
                             Pos origin);

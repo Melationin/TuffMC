@@ -30,6 +30,8 @@ struct SavedTickData {
 // 封装当前模拟核心依赖的原版游戏规则子集，避免业务层直接耦合 game_rules.dat 的 NBT 结构。
 struct WorldGameRules {
   bool advanceTime = true;
+  bool advanceWeather = true;
+  int maxSnowAccumulationHeight = 1;
   bool tntExplodes = true;
   bool waterSourceConversion = true;
   bool lavaSourceConversion = false;
@@ -86,6 +88,15 @@ private:
 struct WorldMetadata {
   std::int64_t gameTime = 0;
   std::int64_t seed = 0;
+  Difficulty difficulty = Difficulty::Normal;
+  bool difficultyLocked = false;
+  Pos spawnPos{0, 64, 0};
+  std::string spawnDimension = "minecraft:overworld";
+  int clearWeatherTime = 0;
+  int rainTime = 0;
+  int thunderTime = 0;
+  bool raining = false;
+  bool thundering = false;
   WorldGameRules gameRules;
   WorldClocks worldClocks;
   std::vector<DimensionStem> dimensions;
@@ -99,6 +110,12 @@ struct WorldMetadata {
 // saveWorldMetadata 通过“临时 gzip 文件 + 重命名”写入，若原文件存在则保留为 level.dat_old，
 // 任何失败都不会破坏现有的 level.dat。
 void setWorldMetadataTime(WorldMetadata &metadata, std::int64_t gameTime);
+void setWorldMetadataDifficulty(WorldMetadata &metadata, Difficulty difficulty);
+void setWorldMetadataSpawn(WorldMetadata &metadata, Pos pos,
+                           std::string_view dimensionId = "minecraft:overworld");
+void setWorldMetadataWeather(WorldMetadata &metadata, int clearWeatherTime,
+                             int rainTime, int thunderTime, bool raining,
+                             bool thundering);
 void saveWorldMetadata(const std::filesystem::path &worldDir,
                        const WorldMetadata &metadata);
 // 若世界目录尚未包含 `level.dat`，初始化一份最小可用的 26.1 存档目录

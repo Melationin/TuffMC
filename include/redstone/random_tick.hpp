@@ -79,8 +79,29 @@ public:
   virtual bool spreadVinesEnabled() const { return true; }
   virtual bool waterEvaporates() const { return false; }
   virtual std::optional<bool> isRainingAt(Pos) const { return std::nullopt; }
+  // 对应 `NetherPortalBlock.randomTick` 在过界/困难度/玩家距离满足时生成僵尸猪灵。
+  // 无实体/维度宿主时返回 `std::nullopt`。
+  virtual std::optional<bool> trySpawnNetherPortalPiglin(Pos, Random &) {
+    return std::nullopt;
+  }
+  // 对应 `Block.dropResources(state, level, pos)`（无工具/无挖掘实体，如树叶枯萎、积雪融化）。
+  // 返回 `false` 表示当前宿主不支持实体掉落。
+  virtual bool dropBlockResources(Pos, const BlockState &, Random &) {
+    return false;
+  }
 };
+
+struct FireOdds {
+  int ignite = 0;
+  int burn = 0;
+};
+
+// 对应 26.1 `FireBlock.bootStrap()` 的可燃表（含水状态下均返回 `{0, 0}`）。
+FireOdds fireFlammability(const BlockState &state);
 
 // 根据周围可燃方块朝向计算在 `pos` 放置普通火（`minecraft:fire`）时的初始附着状态。
 BlockState baseFireStateForPlacement(const RandomTickAccess &level, Pos pos);
+bool isSolidRenderState(const BlockState &state);
+BlockState firePlacementState(World &world, Pos pos);
+BlockState fireStateWithAge(World &world, Pos pos, int age);
 } // namespace redstone

@@ -359,8 +359,9 @@ void WorldChunkManager::pumpGeneratedLightWork() {
     return;
   LightService *light = world_.lightingEnabled() ? world_.lightService() : nullptr;
   if (generatedLightContext_)
-    generatedLightContext_->set(light ? light->opticalTable() : nullptr,
-                                light ? light->skyLightEnabled() : true);
+    generatedLightContext_->set(
+        light ? light->opticalTable() : nullptr,
+        light ? light->skyLightEnabled() : world_.dimension().hasSkyLight);
   std::vector<worldgen::GeneratedLightWork> works =
       generatedLightQueue_->drain();
   if (light == nullptr) {
@@ -1256,8 +1257,9 @@ worldgen::WorldGenScheduler *WorldChunkManager::ensureWorldGenScheduler() {
     generatedLightContext_ = std::make_shared<worldgen::LightOpticalContext>();
   LightService *light =
       world_.lightingEnabled() ? world_.lightService() : nullptr;
-  generatedLightContext_->set(light ? light->opticalTable() : nullptr,
-                              light ? light->skyLightEnabled() : true);
+  generatedLightContext_->set(
+      light ? light->opticalTable() : nullptr,
+      light ? light->skyLightEnabled() : world_.dimension().hasSkyLight);
 
   worldgen::WorldGenSchedulerConfig config;
   int threads = generationThreads_.load(std::memory_order_relaxed);

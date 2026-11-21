@@ -1,4 +1,7 @@
 #include "engine/internal.hpp"
+#include "redstone/random_tick.hpp"
+
+#include <algorithm>
 
 namespace redstone {
 namespace detail {
@@ -278,17 +281,86 @@ struct WorldBehaviours {
     return state;
   }
 
+  static int parseFireAge(const BlockState &state) {
+    int age = 0;
+    for (char c : state.getView("age")) {
+      if (c < '0' || c > '9')
+        return 0;
+      age = age * 10 + (c - '0');
+    }
+    return std::clamp(age, 0, 15);
+  }
+
+  static bool fireIsValidLocation(World &world, Pos p) {
+    for (Direction d : {Direction::Down, Direction::Up, Direction::North,
+                        Direction::South, Direction::West, Direction::East}) {
+      if (fireFlammability(world.getBlock(p.relative(d))).ignite > 0)
+        return true;
+    }
+    return false;
+  }
+
   static bool fireCanSurvive(World &world, Pos p) {
     const Pos below = p.relative(Direction::Down);
     const BlockState belowState = world.getBlock(below);
     if (faceSturdy(world, below, belowState, Direction::Up, SupportType::Full))
       return true;
+    return fireIsValidLocation(world, p);
+  }
+
+  static bool fireIsNearRain(const World &world, Pos pos) {
+    return world.isRainingAt(pos) ||
+           world.isRainingAt(pos.relative(Direction::West)) ||
+           world.isRainingAt(pos.relative(Direction::East)) ||
+           world.isRainingAt(pos.relative(Direction::North)) ||
+           world.isRainingAt(pos.relative(Direction::South));
+  }
+
+  static std::string_view fireInfiniburnTag(std::string_view dimensionId) {
+    if (dimensionId == "minecraft:the_nether")
+      return "minecraft:infiniburn_nether";
+    if (dimensionId == "minecraft:the_end")
+      return "minecraft:infiniburn_end";
+    return "minecraft:infiniburn_overworld";
+  }
+
+  static bool biomeHasIncreasedFireBurnout(std::string_view biomeId) {
+    return biomeId == "minecraft:bamboo_jungle" ||
+           biomeId == "minecraft:frozen_peaks" ||
+           biomeId == "minecraft:jagged_peaks" ||
+           biomeId == "minecraft:jungle" ||
+           biomeId == "minecraft:mangrove_swamp" ||
+           biomeId == "minecraft:mushroom_fields" ||
+           biomeId == "minecraft:snowy_slopes" ||
+           biomeId == "minecraft:swamp";
+  }
+
+  static int fireIgniteOddsAt(const World &world, Pos pos) {
+    if (!world.getBlock(pos).isAir())
+      return 0;
+    int odds = 0;
     for (Direction d : {Direction::Down, Direction::Up, Direction::North,
                         Direction::South, Direction::West, Direction::East}) {
-      if (world.getBlock(p.relative(d)).block().metadata().ignitedByLava)
-        return true;
+      odds = std::max(fireFlammability(world.getBlock(pos.relative(d))).ignite,
+                      odds);
     }
-    return false;
+    return odds;
+  }
+
+  static void fireCheckBurnOut(World &world, Pos pos, int chance, int age) {
+    const int odds = fireFlammability(world.getBlock(pos)).burn;
+    if (chance > 0 && world.random.nextInt(chance) < odds) {
+      const BlockState oldState = world.getBlock(pos);
+      if (world.random.nextInt(age + 10) < 5 && !world.isRainingAt(pos)) {
+        const int newAge = std::min(age + world.random.nextInt(5) / 4, 15);
+        world.setBlock(pos, fireStateWithAge(world, pos, newAge), 3);
+      } else {
+        world.removeBlock(pos, false);
+      }
+      if (oldState.is(Blocks::TNT) && world.tntExplodes) {
+        world.spawnPrimedTnt({pos.x + 0.5, double(pos.y), pos.z + 0.5}, 80);
+      }
+    }
   }
 
   static bool soulFireCanSurvive(World &world, Pos p) {
@@ -299,33 +371,173 @@ struct WorldBehaviours {
 
   static void fireOnPlace(World &world, Pos p, const BlockState &state,
                           const BlockState &oldState, bool) {
-    if (oldState.sameBlock(state))
-      return;
-    if (isInPortalDimension(world)) {
-      if (auto shape =
-              PortalShape::findEmptyPortalShape(world, p, PortalAxis::X);
-          shape.has_value()) {
-        shape->createPortalBlocks(world);
-        return;
+    if (!oldState.sameBlock(state)) {
+      if (isInPortalDimension(world)) {
+        if (auto shape =
+                PortalShape::findEmptyPortalShape(world, p, PortalAxis::X);
+            shape.has_value()) {
+          shape->createPortalBlocks(world);
+          return;
+        }
       }
+      const bool survives = state.is(Blocks::SOUL_FIRE)
+                                ? soulFireCanSurvive(world, p)
+                                : fireCanSurvive(world, p);
+      if (!survives)
+        world.removeBlock(p, false);
     }
-    const bool survives = state.is(Blocks::SOUL_FIRE)
-                              ? soulFireCanSurvive(world, p)
-                              : fireCanSurvive(world, p);
-    if (!survives)
-      world.removeBlock(p, false);
+    if (state.is(Blocks::FIRE)) {
+      world.scheduleTick(p, state.block(), 30 + world.random.nextInt(10));
+    }
   }
 
   static BlockState fireUpdateShape(World &world, Pos p,
                                     const BlockState &state, Direction, Pos,
                                     const BlockState &) {
-    return fireCanSurvive(world, p) ? state : airState();
+    return fireCanSurvive(world, p)
+               ? fireStateWithAge(world, p, parseFireAge(state))
+               : airState();
+  }
+
+  static void fireTick(World &world, Pos pos, const BlockState &initialState) {
+    world.scheduleTick(pos, initialState.block(),
+                       30 + world.random.nextInt(10));
+    if (!world.anyPlayerCloseEnoughForFireSpread(pos))
+      return;
+    if (!fireCanSurvive(world, pos))
+      world.removeBlock(pos, false);
+
+    const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
+    const bool infiniBurn =
+        world.hasBlockTag(belowState, fireInfiniburnTag(world.dimension().id))
+            .value_or(false);
+    const int age = parseFireAge(initialState);
+    if (!infiniBurn && world.isRaining() && fireIsNearRain(world, pos) &&
+        world.random.nextFloat() < 0.2f + static_cast<float>(age) * 0.03f) {
+      world.removeBlock(pos, false);
+      return;
+    }
+
+    const int newAge = std::min(15, age + world.random.nextInt(3) / 2);
+    if (age != newAge) {
+      world.setBlock(pos, initialState.with("age", std::to_string(newAge)), 260);
+    }
+
+    if (!infiniBurn) {
+      if (!fireIsValidLocation(world, pos)) {
+        const Pos below = pos.relative(Direction::Down);
+        if (!faceSturdy(world, below, world.getBlock(below), Direction::Up,
+                        SupportType::Full) ||
+            age > 3) {
+          world.removeBlock(pos, false);
+        }
+        return;
+      }
+      if (age == 15 && world.random.nextInt(4) == 0 &&
+          fireFlammability(world.getBlock(pos.relative(Direction::Down)))
+                  .ignite <= 0) {
+        world.removeBlock(pos, false);
+        return;
+      }
+    }
+
+    const bool increasedBurnout =
+        biomeHasIncreasedFireBurnout(world.getBiome(pos));
+    const int extra = increasedBurnout ? -50 : 0;
+    fireCheckBurnOut(world, pos.relative(Direction::East), 300 + extra, age);
+    fireCheckBurnOut(world, pos.relative(Direction::West), 300 + extra, age);
+    fireCheckBurnOut(world, pos.relative(Direction::Down), 250 + extra, age);
+    fireCheckBurnOut(world, pos.relative(Direction::Up), 250 + extra, age);
+    fireCheckBurnOut(world, pos.relative(Direction::North), 300 + extra, age);
+    fireCheckBurnOut(world, pos.relative(Direction::South), 300 + extra, age);
+
+    const int diffId = static_cast<int>(world.difficulty);
+    const bool raining = world.isRaining();
+    for (int xx = -1; xx <= 1; ++xx) {
+      for (int zz = -1; zz <= 1; ++zz) {
+        for (int yy = -1; yy <= 4; ++yy) {
+          if (xx == 0 && yy == 0 && zz == 0)
+            continue;
+          int rate = 100;
+          if (yy > 1)
+            rate += (yy - 1) * 100;
+          const Pos testPos{pos.x + xx, pos.y + yy, pos.z + zz};
+          const int igniteOdds = fireIgniteOddsAt(world, testPos);
+          if (igniteOdds > 0) {
+            int odds = (igniteOdds + 40 + diffId * 7) / (age + 30);
+            if (increasedBurnout)
+              odds /= 2;
+            if (odds > 0 && world.random.nextInt(rate) <= odds &&
+                (!raining || !fireIsNearRain(world, testPos))) {
+              const int spreadAge =
+                  std::min(15, age + world.random.nextInt(5) / 4);
+              world.setBlock(testPos, fireStateWithAge(world, testPos, spreadAge),
+                             3);
+            }
+          }
+        }
+      }
+    }
   }
 
   static BlockState soulFireUpdateShape(World &world, Pos p,
                                         const BlockState &state, Direction, Pos,
                                         const BlockState &) {
     return soulFireCanSurvive(world, p) ? state : airState();
+  }
+
+  static bool chorusPlantCanSurvive(World &world, Pos pos) {
+    const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
+    const bool blockAboveOrBelow =
+        !world.getBlock(pos.relative(Direction::Up)).isAir() &&
+        !belowState.isAir();
+    for (Direction d :
+         {Direction::North, Direction::East, Direction::South, Direction::West}) {
+      const Pos neighborPos = pos.relative(d);
+      const BlockState neighborState = world.getBlock(neighborPos);
+      if (neighborState.is(Blocks::CHORUS_PLANT)) {
+        if (blockAboveOrBelow)
+          return false;
+        const BlockState below =
+            world.getBlock(neighborPos.relative(Direction::Down));
+        if (below.is(Blocks::CHORUS_PLANT) ||
+            world.hasBlockTag(below, "minecraft:supports_chorus_plant")
+                .value_or(false)) {
+          return true;
+        }
+      }
+    }
+    return belowState.is(Blocks::CHORUS_PLANT) ||
+           world.hasBlockTag(belowState, "minecraft:supports_chorus_plant")
+               .value_or(false);
+  }
+
+  static BlockState chorusPlantUpdateShape(World &world, Pos p,
+                                           const BlockState &state,
+                                           Direction dirToNeighbor, Pos,
+                                           const BlockState &neighborState) {
+    if (!chorusPlantCanSurvive(world, p)) {
+      world.scheduleTick(p, Blocks::CHORUS_PLANT.name(), 1);
+      return state;
+    }
+    const bool connect =
+        neighborState.is(Blocks::CHORUS_PLANT) ||
+        neighborState.is(Blocks::CHORUS_FLOWER) ||
+        (dirToNeighbor == Direction::Down &&
+         world.hasBlockTag(neighborState, "minecraft:supports_chorus_plant")
+             .value_or(false));
+    const std::string propName = directionName(dirToNeighbor);
+    return state.hasProperty(propName)
+               ? state.with(propName, connect ? "true" : "false")
+               : state;
+  }
+
+  static void chorusPlantTick(World &world, Pos pos, const BlockState &) {
+    if (!chorusPlantCanSurvive(world, pos)) {
+      for (const auto &drop : blockDrops(world.getBlock(pos)))
+        world.spawnItem(pos, drop.id, drop.count);
+      world.removeBlock(pos, false);
+    }
   }
 
   static BlockState netherPortalUpdateShape(World &world, Pos p,
@@ -392,10 +604,16 @@ struct WorldBehaviours {
       world.setBlock(pos, s.with("lit", "false"), 2);
   }
 
+  static bool fallingBlockIsFree(const World &world, const BlockState &state) {
+    return state.isAir() ||
+           world.hasBlockTag(state, "minecraft:fire").value_or(false) ||
+           isLiquidBlock(state) || state.block().metadata().replaceable ||
+           isReplaceable(state);
+  }
+
   static void fallingBlockTick(World &world, Pos pos, const BlockState &s) {
-    // TODO: FIRE tags and replaceable blocks outside the implemented registry.
     if (pos.y >= world.minY_ &&
-        isReplaceable(world.getBlock(pos.relative(Direction::Down))))
+        fallingBlockIsFree(world, world.getBlock(pos.relative(Direction::Down))))
       FallingBlockEntity::fall(world, pos, s);
   }
 
@@ -512,14 +730,15 @@ void bindBlockBehaviours(Block &block) {
   } else if (&block == &Blocks::FIRE) {
     b.onPlace = &WorldBehaviours::fireOnPlace;
     b.updateShape = &WorldBehaviours::fireUpdateShape;
-    // TODO: FireBlock flammable tick/spread & burn-out remain unimplemented.
+    b.tick = &WorldBehaviours::fireTick;
   } else if (&block == &Blocks::SOUL_FIRE) {
     b.onPlace = &WorldBehaviours::fireOnPlace;
     b.updateShape = &WorldBehaviours::soulFireUpdateShape;
   } else if (&block == &Blocks::NETHER_PORTAL) {
     b.updateShape = &WorldBehaviours::netherPortalUpdateShape;
-    // TODO: NetherPortalBlock::randomTick ZombifiedPiglin spawning remains
-    // unimplemented (no mob entity implementation yet).
+  } else if (&block == &Blocks::CHORUS_PLANT) {
+    b.updateShape = &WorldBehaviours::chorusPlantUpdateShape;
+    b.tick = &WorldBehaviours::chorusPlantTick;
   } else if (block.isFenceGate()) {
     b.neighborChanged = &WorldBehaviours::fenceGateNeighborChanged;
     b.updateShape = &WorldBehaviours::fenceGateUpdateShape;

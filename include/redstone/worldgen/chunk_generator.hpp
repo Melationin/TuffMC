@@ -42,6 +42,7 @@ struct SpawnContext {
   bool spawnMobs = true;
   bool hasCeiling = false;
   int seaLevel = 63;
+  bool skyLightEnabled = true;
 };
 
 // 生成期光照工作项（对齐 26.1 `InitializeLight` 注册几何 → `Light` 请求首次计算的两段式交接）。
@@ -117,7 +118,9 @@ public:
   WorldGenRegion(const ChunkStep &step, ProtoChunk &center,
                  std::vector<BaseChunk *> squareCache, int radius,
                  std::int64_t worldSeed,
-                 std::vector<std::shared_ptr<BaseChunk>> pinnedChunks = {});
+                 std::vector<std::shared_ptr<BaseChunk>> pinnedChunks = {},
+                 bool skyLightEnabled = true,
+                 std::shared_ptr<const LightOpticalTable> optical = {});
 
   ChunkTicketPos centerPos() const noexcept { return center_.pos(); }
   const ChunkStep &generatingStep() const noexcept { return step_; }
@@ -150,6 +153,11 @@ public:
   }
   const SpawnContext &spawnContext() const noexcept { return spawnContext_; }
   int seaLevel() const noexcept { return spawnContext_.seaLevel; }
+  void setSkyLightEnabled(bool enabled) noexcept { skyLightEnabled_ = enabled; }
+  bool skyLightEnabled() const noexcept { return skyLightEnabled_; }
+  void setOpticalTable(std::shared_ptr<const LightOpticalTable> optical) noexcept {
+    optical_ = std::move(optical);
+  }
 
   BlockState getBlock(Pos pos) const {
     return getBlockState(pos.x, pos.y, pos.z);
@@ -168,9 +176,11 @@ public:
   // 对应 `LevelReader.containsAnyLiquid(AABB)`（`Mob.checkSpawnObstruction` 的一半）。
   bool containsAnyLiquid(const Aabb &box) const;
 
-  // 生成期光照读取：优先用中心 ProtoChunk 区段上的持久化光照层（磁盘恢复的区块），
-  // 其次用 `Light` 阶段内联算出的 `PrecomputedChunkLight`。两者都没有时按原版
-  // 「未照明区块读到 0」处理，并可用 `hasLightData()` 区分「真的 0」与「没有数据」。
+  // 生成期光照读取：优先用中心 ProtoChunk 区段上的持久化光照层（当 `isLightCorrect()`
+  // 时）或 `Light` 阶段内联算出的 `PrecomputedChunkLight`。两者都没有时（例如默认
+  // `asyncWorldGenLight=true` 下不阻塞等待 `LightService`）：方块光返回 0，天空光在
+  // `!skyLightEnabled` 时返回 0，否则用 `WorldSurface` 高度图与垂直方块光学衰减
+  // 零开销估算天空柱亮度。可用 `hasLightData()` 区分是否已持有完整生成期光照。
   int skyBrightness(Pos pos) const;
   int blockBrightness(Pos pos) const;
   int maxLocalRawBrightness(Pos pos, int skyDarkening) const;
@@ -189,6 +199,8 @@ private:
   std::int64_t worldSeed_ = 0;
   // worker 本地快照：由 `executeChunkGenerationStep` 在 `Spawn` 阶段从生成器拷入。
   SpawnContext spawnContext_{};
+  bool skyLightEnabled_ = true;
+  std::shared_ptr<const LightOpticalTable> optical_;
 };
 
 // 世界生成器接口（对齐 26.1 `ChunkGenerator`）：按 `ChunkStatus` 阶段拆分地形、群系、雕刻、结构与装饰入口。
@@ -207,17 +219,19 @@ public:
   // `settings.seaLevel()`）。海平面参与刷怪谓词（例如 Turtle 的 `y < seaLevel + 4`）。
   virtual int seaLevel() const noexcept { return 63; }
 
-  // 生成期刷怪上下文（主线程显式设置；worker 只读快照）。两个 bool 打包进一个原子字，
+  // 生成期刷怪上下文（主线程显式设置；worker 只读快照）。三个 bool 打包进一个原子字，
   // 避免生成期间读到撕裂组合。`seaLevel` 从虚函数取值，不参与原子打包。
   void setSpawnContext(const SpawnContext &context) noexcept {
     const std::uint32_t packed =
-        (context.spawnMobs ? 1u : 0u) | (context.hasCeiling ? 2u : 0u);
+        (context.spawnMobs ? 1u : 0u) | (context.hasCeiling ? 2u : 0u) |
+        (context.skyLightEnabled ? 4u : 0u);
     spawnContext_.store(packed, std::memory_order_release);
   }
   SpawnContext spawnContext() const noexcept {
     const std::uint32_t packed =
         spawnContext_.load(std::memory_order_acquire);
-    return SpawnContext{(packed & 1u) != 0u, (packed & 2u) != 0u, seaLevel()};
+    return SpawnContext{(packed & 1u) != 0u, (packed & 2u) != 0u, seaLevel(),
+                        (packed & 4u) != 0u};
   }
 
   virtual void createStructures(ProtoChunk &chunk, std::int64_t worldSeed) {
@@ -266,10 +280,10 @@ public:
   }
 
 private:
-  // 默认 `spawn_mobs=true`、`hasCeiling=false`（内置主世界）。维度/规则由主线程通过
-  // `setSpawnContext` 覆盖；从未设置过的生成器行为与 S-0 之前完全一致（不刷怪由
-  // 各生成器的 `spawnOriginalMobs` 空实现保证）。
-  std::atomic<std::uint32_t> spawnContext_{1u};
+  // 默认 `spawn_mobs=true`、`hasCeiling=false`、`skyLightEnabled=true`（内置主世界）。
+  // 维度/规则由主线程通过 `setSpawnContext` 覆盖；从未设置过的生成器行为与 S-0 之前
+  // 完全一致（不刷怪由各生成器的 `spawnOriginalMobs` 空实现保证）。
+  std::atomic<std::uint32_t> spawnContext_{5u};
 };
 
 // 阶段 G-0 驱动器：严格按 `ChunkPyramid::generationPyramid()` 递归满足邻域依赖，
@@ -288,7 +302,7 @@ public:
                           World *residentWorld = nullptr,
                           std::shared_ptr<LightOpticalContext> lightContext = {},
                           GeneratedLightQueue *lightQueue = nullptr,
-                          bool asyncWorldGenLight = false);
+                          bool asyncWorldGenLight = true);
 
   // 确保目标区块达到 `targetStatus`（若已在更高阶段则直接返回）。
   // 使用 `LOADING_PYRAMID` 当区块已在磁盘处于较后阶段时可跳过前面已固化的邻域递归。
@@ -317,7 +331,7 @@ private:
   World *residentWorld_ = nullptr;
   std::shared_ptr<LightOpticalContext> lightContext_;
   GeneratedLightQueue *lightQueue_ = nullptr;
-  bool asyncWorldGenLight_ = false;
+  bool asyncWorldGenLight_ = true;
   std::map<ChunkTicketPos, std::shared_ptr<BaseChunk>> chunks_;
   std::map<ChunkTicketPos, bool> startedLoadedFromStore_;
   Stats stats_;
@@ -332,7 +346,7 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
                                 LightOpticalContext *lightContext,
                                 GeneratedLightQueue *lightQueue,
                                 std::shared_ptr<const BaseChunk> chunkHandle = {},
-                                bool asyncWorldGenLight = false);
+                                bool asyncWorldGenLight = true);
 
 // 将到达 `Full` 的 `ProtoChunk` 零拷贝/紧凑写入运行态 `World` 并调度后处理流体刻。
 // 从光照引擎的最新快照刷新 ProtoChunk 的光照层（晋升/存档前调用）。

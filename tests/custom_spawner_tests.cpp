@@ -853,6 +853,30 @@ void testFinalizeSpawn() {
             << std::endl;
 }
 
+void testOverworldOnlyGating() {
+  for (const char *dimId : {"minecraft:the_nether", "minecraft:the_end"}) {
+    DimensionTypeSpec spec = (std::string_view(dimId) == "minecraft:the_nether")
+                                 ? netherDimensionType()
+                                 : endDimensionType();
+    World world(spec, 1000000, dimId);
+    world.spawnRegistries = gRegistries;
+    world.setDifficulty(Difficulty::Normal);
+    world.skyDarken = 11;
+    prepareArea(world, 0, 0, 0, 0, 69, Blocks::STONE);
+    auto player = spawnPlayer(world, {8.5, 70.0, 8.5});
+    player->timeSinceRest = 1000000;
+    resetTimers(world);
+    runTicks(world, 5);
+    require(world.customSpawners().stats.ticks == 0,
+            std::string("custom spawners must be gated off in ") + dimId);
+    require(countMobs(world, "minecraft:phantom") == 0,
+            std::string("no phantom in ") + dimId);
+    require(countMobs(world, "minecraft:wandering_trader") == 0,
+            std::string("no wandering trader in ") + dimId);
+  }
+  std::cout << "[S5-gating] Overworld-only CustomSpawner gating ok" << std::endl;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -872,6 +896,7 @@ int main(int argc, char **argv) {
     testPhantom();
     testCatAndSiege();
     testFinalizeSpawn();
+    testOverworldOnlyGating();
     std::cout << "custom spawner tests passed" << std::endl;
     return 0;
   } catch (const std::exception &error) {

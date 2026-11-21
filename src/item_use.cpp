@@ -5,6 +5,7 @@
 #include "redstone/item_tags.hpp"
 #include "redstone/random_tick.hpp"
 #include "redstone/shapes.hpp"
+#include "redstone/worldgen/feature.hpp"
 
 #include <algorithm>
 #include <array>
@@ -398,6 +399,89 @@ copperOxidationChain() {
   return pairs;
 }
 
+bool isSaplingBlock(const Block &block) {
+  return &block == &Blocks::OAK_SAPLING || &block == &Blocks::SPRUCE_SAPLING ||
+         &block == &Blocks::BIRCH_SAPLING || &block == &Blocks::JUNGLE_SAPLING ||
+         &block == &Blocks::ACACIA_SAPLING ||
+         &block == &Blocks::DARK_OAK_SAPLING ||
+         &block == &Blocks::CHERRY_SAPLING ||
+         &block == &Blocks::PALE_OAK_SAPLING ||
+         &block == &Blocks::MANGROVE_PROPAGULE;
+}
+
+bool isInsideWorldY(const World &world, int y) noexcept {
+  return y >= world.minY() && y < world.maxY();
+}
+
+int parseIntProp(const BlockState &state, std::string_view key, int fallback) {
+  int val = 0;
+  const std::string_view view = state.getView(key);
+  if (view.empty())
+    return fallback;
+  for (char c : view) {
+    if (c < '0' || c > '9')
+      return fallback;
+    val = val * 10 + (c - '0');
+  }
+  return val;
+}
+
+bool tryBoneMealGrowingPlant(World &world, Pos pos, const BlockState &state,
+                             const Block &headBlock, const Block &bodyBlock,
+                             Direction growthDir, bool inWater,
+                             bool netherVines) {
+  Pos headPos = pos;
+  if (state.is(bodyBlock)) {
+    while (true) {
+      const Pos nextPos = headPos.relative(growthDir);
+      if (!isInsideWorldY(world, nextPos.y))
+        return false;
+      const BlockState nextState = world.getBlock(nextPos);
+      if (nextState.is(headBlock)) {
+        headPos = nextPos;
+        break;
+      }
+      if (!nextState.is(bodyBlock))
+        return false;
+      headPos = nextPos;
+    }
+  }
+  const BlockState headState = world.getBlock(headPos);
+  if (!headState.is(headBlock))
+    return false;
+  auto canGrowInto = [&](const BlockState &s) {
+    return inWater ? s.is(Blocks::WATER) : isAirState(s);
+  };
+  Pos forwardPos = headPos.relative(growthDir);
+  if (!isInsideWorldY(world, forwardPos.y) ||
+      !canGrowInto(world.getBlock(forwardPos))) {
+    return false;
+  }
+  int blocksToGrow = 1;
+  if (netherVines) {
+    double prob = 1.0;
+    blocksToGrow = 0;
+    while (world.random.nextDouble() < prob) {
+      ++blocksToGrow;
+      prob *= 0.826;
+    }
+  }
+  int nextAge = std::min(parseIntProp(headState, "age", 0) + 1, 25);
+  Pos prevHeadPos = headPos;
+  bool grewAny = false;
+  for (int i = 0; i < blocksToGrow && isInsideWorldY(world, forwardPos.y) &&
+                  canGrowInto(world.getBlock(forwardPos));
+       ++i) {
+    world.setBlock(prevHeadPos, bodyBlock.defaultState(), 3);
+    world.setBlock(forwardPos, headState.with("age", std::to_string(nextAge)), 3);
+    prevHeadPos = forwardPos;
+    forwardPos = forwardPos.relative(growthDir);
+    nextAge = std::min(nextAge + 1, 25);
+    grewAny = true;
+  }
+  return grewAny || blocksToGrow == 0;
+}
+
 bool tryBoneMealCrop(World &world, Pos pos) {
   const BlockState state = world.getBlock(pos);
   // Support basic vanilla BonemealableBlock crops currently registered.
@@ -442,8 +526,64 @@ bool tryBoneMealCrop(World &world, Pos pos) {
       return true;
     }
   }
-  // TODO: Sapling TreeGrower, MossBlock spread, CaveVines/Kelp growth,
-  // GrassBlock bonemeal vegetation generation require WorldGen/TreeGrower.
+  if (state.is(Blocks::MANGROVE_PROPAGULE) &&
+      state.getView("hanging") == "true") {
+    const int age = parseIntProp(state, "age", 4);
+    if (age >= 4)
+      return false;
+    world.setBlock(pos, state.with("age", std::to_string(age + 1)), 2);
+    return true;
+  }
+  if (isSaplingBlock(state.block())) {
+    const int minHeight =
+        worldgen::saplingTreeMinimumHeight(world, state).value_or(0);
+    if (!isInsideWorldY(world, pos.y + minHeight))
+      return false;
+    if (world.random.nextFloat() < 0.45f) {
+      if (state.getView("stage") == "0") {
+        world.setBlock(pos, state.with("stage", "1"), 260);
+      } else {
+        (void)worldgen::growSaplingTreeInWorld(world, pos, state, world.random);
+      }
+    }
+    return true;
+  }
+  if (state.is(Blocks::AZALEA) || state.is(Blocks::FLOWERING_AZALEA)) {
+    const int minHeight =
+        worldgen::saplingTreeMinimumHeight(world, state).value_or(0);
+    if (!isInsideWorldY(world, pos.y + minHeight + 2) ||
+        !fluidStateOf(world.getBlock(pos.relative(Direction::Up))).isEmpty()) {
+      return false;
+    }
+    if (world.random.nextFloat() < 0.45f) {
+      (void)worldgen::growSaplingTreeInWorld(world, pos, state, world.random);
+    }
+    return true;
+  }
+  if (state.is(Blocks::CAVE_VINES) || state.is(Blocks::CAVE_VINES_PLANT)) {
+    if (state.getView("berries") == "true")
+      return false;
+    world.setBlock(pos, state.with("berries", "true"), 2);
+    return true;
+  }
+  if (state.is(Blocks::KELP) || state.is(Blocks::KELP_PLANT)) {
+    return tryBoneMealGrowingPlant(world, pos, state, Blocks::KELP,
+                                   Blocks::KELP_PLANT, Direction::Up, true,
+                                   false);
+  }
+  if (state.is(Blocks::WEEPING_VINES) || state.is(Blocks::WEEPING_VINES_PLANT)) {
+    return tryBoneMealGrowingPlant(world, pos, state, Blocks::WEEPING_VINES,
+                                   Blocks::WEEPING_VINES_PLANT, Direction::Down,
+                                   false, true);
+  }
+  if (state.is(Blocks::TWISTING_VINES) ||
+      state.is(Blocks::TWISTING_VINES_PLANT)) {
+    return tryBoneMealGrowingPlant(world, pos, state, Blocks::TWISTING_VINES,
+                                   Blocks::TWISTING_VINES_PLANT, Direction::Up,
+                                   false, true);
+  }
+  // TODO: MossBlock/PaleMossBlock spread, GrassBlock/Nylium vegetation
+  // generation, SeaPickle/RootedDirt/TallFlower/BigDripleaf bonemeal.
   return false;
 }
 

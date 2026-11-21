@@ -796,10 +796,13 @@ Vec3 fluidFlow(World &world, Pos pos, const FluidState &state) {
     // direction==UP branch of the Java method is unreachable from the horizontal
     // loop that calls it.
     const auto isSolidFace = [&](Pos p, Direction direction) {
-      if (fluidStateOf(world.getBlock(p)).getType().isSame(self))
+      const BlockState blockState = world.getBlock(p);
+      if (fluidStateOf(blockState).getType().isSame(self))
         return false;
-      // TODO: IceBlock is not registered; when it is, it returns false here.
-      return faceSturdy(world, p, world.getBlock(p), direction);
+      // FlowingFluid.isSolidFace: IceBlock (ICE and FrostedIceBlock) never blocks.
+      if (blockState.is(Blocks::ICE) || blockState.is(Blocks::FROSTED_ICE))
+        return false;
+      return faceSturdy(world, p, blockState, direction);
     };
     for (Direction direction : {Direction::North, Direction::South,
                                 Direction::West, Direction::East}) {

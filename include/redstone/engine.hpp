@@ -14,6 +14,11 @@
 
 namespace redstone {
 
+struct DamageSource;
+
+// 对应 26.1 `Biome.Precipitation`。
+enum class Precipitation : std::uint8_t { None = 0, Rain = 1, Snow = 2 };
+
 namespace worldgen {
 class WorldgenRegistries;
 // S-4 运行期刷怪的跨刻复用容器（定义在 worldgen/natural_spawner.hpp）。
@@ -337,6 +342,8 @@ public:
   std::function<void(int collectorId, int targetId, int amount)>
       entityTakenObserver;
   std::function<void()> nightSkippedObserver;
+  std::function<void(std::uint8_t event, float param, bool dimensionOnly)>
+      weatherEventObserver;
   std::function<void(Vec3, float, int)> explosionObserver;
   std::function<void(Pos, BlockState, bool isFluid)> unsupportedRandomTickObserver;
   // 可选安装的 `WorldChunkManager` 脏标钩子：每次实际改变状态的写入（含嵌套 `setBlock`）都会汇报前后状态。
@@ -564,9 +571,10 @@ public:
   void spawnMinecart(Vec3 pos);
   // 对应 `TntBlock.prime` 后接 `Level.removeBlock(pos, false)`。
   bool primeTntBlock(Pos pos);
-  // 对应原版 `ServerExplosion`：包含 TNT 威力、伤害计算与方块破坏交互。
-  // `source` 可为空；仅在计算击退过滤时需要直接伤害源实体身份。
-  void explode(Entity *source, Vec3 center, float radius, bool fire);
+  // 对应原版 `ServerExplosion`：包含 TNT 威力、伤害计算、火焰生成、方块破坏与来源伤害归因。
+  // `source` 与 `damageSource` 均可为空；未显式传入 `damageSource` 时按 `Explosion.getDefaultDamageSource` 推导直接/间接来源实体。
+  void explode(Entity *source, Vec3 center, float radius, bool fire,
+               const DamageSource *damageSource = nullptr);
   void explodeTriggerBlock(Entity *source, Vec3 center, float radius);
   // `ServerExplosion.calculateExplodedPositions` 的工作计数器（按 `World` 生命周期累计）。
   // 模拟逻辑本身从不读取这些计数器；它们仅用于测试夹具量化单次爆炸实际触发了多少次方块探测、
@@ -623,11 +631,55 @@ public:
   // TODO(S-3): 尚未从 NoiseGeneratorSettings / level.dat 接线，由调用方（server_worlds）显式设置。
   int seaLevel = 63;
   void setSeaLevel(int value) noexcept { seaLevel = value; }
-  // 对应 Level.isThundering()。26.1 的天气系统（降雨/雷暴）尚未实现，
-  // 因此 Monster.isDarkEnoughToSpawn 的雷暴分支默认走 false（源码对照点已注明）；
-  // 本字段是可显式设置的运行时状态，天气系统落地后在此接线即可，不需要改谓词代码。
+  // 对应 26.1 `WeatherData`（持久化天气计时与状态）及 `Level` 运行时平滑强度。
+  int clearWeatherTime = 0;
+  bool raining = false;
+  int rainTime = 0;
+  // 对应 Level.isThundering() / WeatherData.isThundering()。
   bool thundering = false;
+  int thunderTime = 0;
+  float oRainLevel = 0.0f;
+  float rainLevel = 0.0f;
+  float oThunderLevel = 0.0f;
+  float thunderLevel = 0.0f;
+  // 对应 26.1 `GameRules.ADVANCE_WEATHER` 与 `GameRules.MAX_SNOW_ACCUMULATION_HEIGHT`。
+  bool advanceWeather = true;
+  int maxSnowAccumulationHeight = 1;
+
+  bool canHaveWeather() const noexcept;
+  float getRainLevel(float partial = 1.0f) const noexcept {
+    return oRainLevel + partial * (rainLevel - oRainLevel);
+  }
+  float getThunderLevel(float partial = 1.0f) const noexcept {
+    return (oThunderLevel + partial * (thunderLevel - oThunderLevel)) *
+           getRainLevel(partial);
+  }
+  void setRainLevel(float value) noexcept;
+  void setThunderLevel(float value) noexcept;
+  bool isRaining() const noexcept {
+    return canHaveWeather() && static_cast<double>(getRainLevel(1.0f)) > 0.2;
+  }
+  bool isThundering() const noexcept {
+    return canHaveWeather() && static_cast<double>(getThunderLevel(1.0f)) > 0.9;
+  }
+  void setWeatherParameters(int clearTime, int rainTimeVal, bool isRainingVal,
+                            bool isThunderingVal) noexcept;
+  void prepareWeather() noexcept;
+  void resetWeatherCycle() noexcept;
+  void advanceWeatherCycle();
   void setThundering(bool value) noexcept { thundering = value; }
+  void setBaseSkyLightLevel(float value) noexcept {
+    baseSkyLightLevel_ = value < 0.0f ? 0.0f : (value > 15.0f ? 15.0f : value);
+  }
+  float baseSkyLightLevel() const noexcept { return baseSkyLightLevel_; }
+  void updateSkyBrightness() noexcept;
+  int getHeight(HeightmapType type, int blockX, int blockZ) const;
+  bool canSeeSky(Pos pos) const;
+  Precipitation precipitationAt(Pos pos) const;
+  bool isRainingAt(Pos pos) const {
+    return precipitationAt(pos) == Precipitation::Rain;
+  }
+  void tickPrecipitation(Pos pos);
   // 对应 26.1 EnvironmentAttributes.SURFACE_SLIME_SPAWN_CHANCE：沼泽地表史莱姆生成概率。
   // 原版由 moon phase 时间线调制为 MOON_BRIGHTNESS_PER_PHASE[phase] * 0.5F（0.0..0.5）。
   // TODO(S-5): 月相/时间线（Timelines.MOON）未实现，这里保存可配置的当前值，默认满月 0.5。
@@ -643,6 +695,8 @@ public:
   bool spawnPatrols = true;
   bool spawnPhantoms = true;
   bool spawnWanderingTraders = true;
+  // S-5：CustomSpawnerSet 在原版只挂载在 minecraft:overworld（由 setDimension 维护）。
+  bool customSpawnersEnabled = true;
   // 刷怪表来源（群系 spawners / spawn_costs、结构 spawn_overrides）。
   // nullptr 表示调用方未挂载世界生成注册表，此时运行期不刷怪
   // （写入 skippedNoRegistries 统计，不静默成功）。由 server_worlds 注入。
@@ -700,11 +754,21 @@ public:
   // `skyDarken` 的合法区间是 0..15（15 - skyLightLevel）。
   void setSkyDarken(int value) noexcept {
     skyDarken = value < 0 ? 0 : (value > 15 ? 15 : value);
+    baseSkyLightLevel_ = 15.0f - static_cast<float>(skyDarken);
+    lastUpdatedSkyDarken_ = skyDarken;
   }
   // 逐刻推进天空光衰减。原版的推进来源（时间/天气）尚未实现，
   // 因此这里只做状态推进，供夹具与后续环境属性系统调用。
   void advanceSkyDarken(int delta) noexcept { setSkyDarken(skyDarken + delta); }
   void setWorldSpawn(Pos pos) noexcept { worldSpawn = pos; }
+  const std::string &worldSpawnDimension() const noexcept {
+    return worldSpawnDimension_;
+  }
+  void setWorldSpawnDimension(std::string_view dimensionId) {
+    worldSpawnDimension_ = dimensionId.empty()
+                               ? std::string("minecraft:overworld")
+                               : normalizeDimensionId(dimensionId);
+  }
   bool anyPlayerCloseEnoughForFireSpread(Pos pos) const;
   struct RandomTickStats {
     std::uint64_t chunksVisited = 0;
@@ -856,7 +920,10 @@ private:
   // 同时借助 `Chunk::randomTickIndex` 支持 O(1) swap-and-pop 增删。
   std::vector<TickingChunkEntry> randomTickingChunks_;
   std::vector<TickingChunkEntry> randomTickChunkScratch_;
+  std::vector<TickingChunkEntry> precipitationChunkScratch_;
   bool randomTickingDirty_ = false;
+  float baseSkyLightLevel_ = 15.0f;
+  int lastUpdatedSkyDarken_ = 0;
   std::uint32_t randValue_ = 0x61c88647u;
   int nextRandomBlockIndex();
   const Section *loadedSectionAt(Pos p) const;
@@ -905,6 +972,7 @@ private:
   int minY_, maxY_, maxUpdates_, updateCount_ = 0;
   DimensionTypeSpec dimension_ = overworldDimensionType();
   std::string dimensionId_ = "minecraft:overworld";
+  std::string worldSpawnDimension_ = "minecraft:overworld";
   bool handlingTick_ = false;
   bool insideFluidTick_ = false;
   std::uint64_t fluidDispatches_ = 0, fluidWrites_ = 0;

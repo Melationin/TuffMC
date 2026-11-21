@@ -947,4 +947,178 @@ void addStructureReference(redstone::BaseChunk &chunk, std::string_view structur
     refs.push_back(source);
 }
 
+nbt::Tag encodeChunkStructureDataTag(
+    const ChunkStructureData *data,
+    const std::map<std::string, std::vector<std::int64_t>, std::less<>>
+        *legacyReferences) {
+  auto addField = [](nbt::Tag &compound, std::string name, nbt::Tag value) {
+    compound.compoundOrder.push_back(name);
+    compound.compound.emplace(std::move(name), std::move(value));
+  };
+  auto makeInt = [](std::int32_t v) {
+    nbt::Tag t;
+    t.type = 3;
+    t.number = v;
+    return t;
+  };
+  auto makeStr = [](std::string s) {
+    nbt::Tag t;
+    t.type = 8;
+    t.text = std::move(s);
+    return t;
+  };
+  auto makeBb = [](const BoundingBox &bb) {
+    nbt::Tag t;
+    t.type = 11;
+    t.ints = {bb.minX, bb.minY, bb.minZ, bb.maxX, bb.maxY, bb.maxZ};
+    return t;
+  };
+
+  nbt::Tag structuresTag;
+  structuresTag.type = 10;
+
+  nbt::Tag startsTag;
+  startsTag.type = 10;
+  if (data != nullptr) {
+    for (const auto &[id, start] : data->starts) {
+      if (!start.isValid())
+        continue;
+      nbt::Tag entry;
+      entry.type = 10;
+      addField(entry, "id",
+               makeStr(start.structureId.empty() ? id : start.structureId));
+      addField(entry, "ChunkX", makeInt(start.chunkPos.x));
+      addField(entry, "ChunkZ", makeInt(start.chunkPos.z));
+      addField(entry, "references", makeInt(start.references));
+      addField(entry, "BB", makeBb(start.calculateBoundingBox()));
+
+      nbt::Tag children;
+      children.type = 9;
+      children.listElementType = 10;
+      children.list.reserve(start.pieces.size());
+      for (const StructurePiece &piece : start.pieces) {
+        nbt::Tag child;
+        child.type = 10;
+        addField(child, "id",
+                 makeStr(piece.templateId.empty() ? "redstone:piece"
+                                                  : piece.templateId));
+        addField(child, "BB", makeBb(piece.boundingBox));
+        children.list.push_back(std::move(child));
+      }
+      addField(entry, "Children", std::move(children));
+      addField(startsTag, id, std::move(entry));
+    }
+  }
+  addField(structuresTag, "starts", std::move(startsTag));
+
+  std::map<std::string, std::vector<std::int64_t>, std::less<>> mergedRefs;
+  if (legacyReferences != nullptr) {
+    for (const auto &[id, longs] : *legacyReferences) {
+      auto &dst = mergedRefs[id];
+      for (std::int64_t packed : longs) {
+        if (std::find(dst.begin(), dst.end(), packed) == dst.end())
+          dst.push_back(packed);
+      }
+    }
+  }
+  if (data != nullptr) {
+    for (const auto &[id, positions] : data->references) {
+      auto &dst = mergedRefs[id];
+      for (const ChunkTicketPos &pos : positions) {
+        const std::int64_t packed = static_cast<std::int64_t>(
+            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.z))
+             << 32) |
+            static_cast<std::uint32_t>(pos.x));
+        if (std::find(dst.begin(), dst.end(), packed) == dst.end())
+          dst.push_back(packed);
+      }
+    }
+  }
+
+  nbt::Tag refsTag;
+  refsTag.type = 10;
+  for (const auto &[id, longs] : mergedRefs) {
+    nbt::Tag arr;
+    arr.type = 12;
+    arr.longs = longs;
+    addField(refsTag, id, std::move(arr));
+  }
+  addField(structuresTag, "References", std::move(refsTag));
+  return structuresTag;
+}
+
+ChunkStructureData decodeChunkStructureDataTag(const nbt::Tag &structuresTag) {
+  ChunkStructureData out;
+  if (structuresTag.type != 10)
+    return out;
+  auto readBb = [](const nbt::Tag *tag, BoundingBox &bb) -> bool {
+    if (!tag || tag->type != 11 || tag->ints.size() != 6)
+      return false;
+    bb = BoundingBox{tag->ints[0], tag->ints[1], tag->ints[2],
+                     tag->ints[3], tag->ints[4], tag->ints[5]};
+    return true;
+  };
+  if (const nbt::Tag *startsTag = structuresTag.get("starts");
+      startsTag && startsTag->type == 10) {
+    for (const auto &[key, entry] : startsTag->compound) {
+      if (entry.type != 10)
+        continue;
+      const nbt::Tag *idTag = entry.get("id");
+      std::string id = (idTag && idTag->type == 8) ? idTag->text : key;
+      if (id.empty() || id == "INVALID")
+        continue;
+      StructureStart start;
+      start.structureId = id;
+      if (const nbt::Tag *cx = entry.get("ChunkX"); cx && cx->type == 3)
+        start.chunkPos.x = static_cast<int>(cx->number);
+      if (const nbt::Tag *cz = entry.get("ChunkZ"); cz && cz->type == 3)
+        start.chunkPos.z = static_cast<int>(cz->number);
+      if (const nbt::Tag *refs = entry.get("references"); refs && refs->type == 3)
+        start.references = static_cast<int>(refs->number);
+      if (const nbt::Tag *children = entry.get("Children");
+          children && children->type == 9) {
+        for (const nbt::Tag &child : children->list) {
+          if (child.type != 10)
+            continue;
+          BoundingBox bb{};
+          if (!readBb(child.get("BB"), bb))
+            continue;
+          StructurePiece piece;
+          piece.boundingBox = bb;
+          if (const nbt::Tag *pid = child.get("id"); pid && pid->type == 8)
+            piece.templateId = pid->text;
+          start.pieces.push_back(std::move(piece));
+        }
+      }
+      if (start.pieces.empty()) {
+        BoundingBox bb{};
+        if (readBb(entry.get("BB"), bb)) {
+          StructurePiece piece;
+          piece.boundingBox = bb;
+          start.pieces.push_back(std::move(piece));
+        }
+      }
+      if (start.isValid())
+        out.starts[key] = std::move(start);
+    }
+  }
+  if (const nbt::Tag *refsTag = structuresTag.get("References");
+      refsTag && refsTag->type == 10) {
+    for (const auto &[key, arrTag] : refsTag->compound) {
+      if (arrTag.type != 12)
+        continue;
+      auto &dst = out.references[key];
+      for (std::int64_t packed : arrTag.longs) {
+        const ChunkTicketPos pos{
+            static_cast<std::int32_t>(static_cast<std::uint32_t>(packed)),
+            static_cast<std::int32_t>(static_cast<std::uint32_t>(
+                static_cast<std::uint64_t>(packed) >> 32))};
+        if (std::find(dst.begin(), dst.end(), pos) == dst.end())
+          dst.push_back(pos);
+      }
+    }
+  }
+  return out;
+}
+
 } // namespace redstone::worldgen

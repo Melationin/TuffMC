@@ -36,8 +36,8 @@ StageScheduleSpec scheduleSpecForStage(ChunkStatusId stage, bool loadingPath) no
     return stage == ChunkStatusId::Light ? StageScheduleSpec{true, 1, ChunkStatusId::InitializeLight, 0} : StageScheduleSpec{};
   switch (stage) {
   case ChunkStatusId::Noise:
-  case ChunkStatusId::Surface:
-  case ChunkStatusId::Spawn:    return {true, 1, ChunkStatusId::Biomes, 0};
+  case ChunkStatusId::Surface:  return {true, 1, ChunkStatusId::Biomes, 0};
+  case ChunkStatusId::Spawn:    return {true, 1, ChunkStatusId::InitializeLight, 0};
   case ChunkStatusId::Features: return {true, 1, ChunkStatusId::Carvers, 1};
   case ChunkStatusId::Light:    return {true, 1, ChunkStatusId::InitializeLight, 0};
   default:                      return {};
@@ -834,7 +834,12 @@ void WorldGenScheduler::runSingleStage(ChunkHolder &holder, ChunkStatusId nextSt
       }
     }
   }
-  WorldGenRegion region(step, *proto, std::move(squareCache), radius, worldSeed_, std::move(pinned));
+  const SpawnContext spawnCtx = generator_.spawnContext();
+  const bool skyEnabled =
+      lightContext_ ? lightContext_->skyLightEnabled() : spawnCtx.skyLightEnabled;
+  auto optical = lightContext_ ? lightContext_->get() : nullptr;
+  WorldGenRegion region(step, *proto, std::move(squareCache), radius, worldSeed_,
+                        std::move(pinned), skyEnabled, std::move(optical));
   executeChunkGenerationStep(generator_, region, *proto, nextStage, worldSeed_, lightContext_.get(),
                              lightQueue_, chunkMap_->world() == nullptr ? centerShared : nullptr,
                              config_.asyncWorldGenLight);

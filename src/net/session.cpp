@@ -539,7 +539,7 @@ void Session::writeCommonPlayerSpawnInfo(Writer &out, const std::string &dimId,
   out.varInt(dimTypeRegistryId);
   out.string(dimId);
   out.i64(hashedSeed);
-  out.u8(1);
+  out.u8(static_cast<std::uint8_t>(gameMode_));
   out.u8(255);
   out.bool_(false);
   out.bool_(isFlat);
@@ -633,6 +633,11 @@ void Session::join() {
     sendTickingStep(*commandContext_->ticks);
   }
   refreshChunkView();
+  if (world_->isRaining()) {
+    sendGameEvent(1, 0.0f);
+    sendGameEvent(7, world_->getRainLevel(1.0f));
+    sendGameEvent(8, world_->getThunderLevel(1.0f));
+  }
   out = {};
   out.u8(13);
   out.f32(0);
@@ -749,6 +754,11 @@ void Session::switchDimension(World &targetWorld, const DimensionStem &stem,
           availableChunks_.emplace(cx0 + dx, cz0 + dz);
   }
   refreshChunkView();
+  if (world_->isRaining()) {
+    sendGameEvent(1, 0.0f);
+    sendGameEvent(7, world_->getRainLevel(1.0f));
+    sendGameEvent(8, world_->getThunderLevel(1.0f));
+  }
   out = {};
   out.u8(13);
   out.f32(0);
@@ -951,9 +961,19 @@ void Session::play(int id, Reader &in) {
     containerClick(in);
   } else if (is("container_close")) {
     containerClose(in);
+  } else if (is("player_command")) {
+    const int eid = in.varInt();
+    const int action = in.varInt();
+    const int dataVal = in.varInt();
+    (void)eid;
+    (void)dataVal;
+    if (!in.empty())
+      throw ProtocolError("invalid player command");
+    if (action == 0 && playerEntity_)
+      playerEntity_->stopSleeping();
   } else if (is("client_tick_end") || is("player_loaded") ||
              is("player_abilities") || is("client_information") ||
-             is("custom_payload") || is("swing") || is("player_command") ||
+             is("custom_payload") || is("swing") ||
              is("chat_session_update") || is("pong")) {
     // These packets do not modify this creative editor's simulated blocks.
     // TODO: player actions, chat/session state and sprint.
@@ -997,6 +1017,9 @@ void Session::runCommand(std::string_view line) {
   command::Source source;
   source.permissionLevel = options_.commandPermissionLevel;
   source.name = username_;
+  source.world = world_;
+  source.position = position_;
+  source.setGameMode = [this](int mode) { setGameMode(mode); };
   if (commands_->run(line, source, *commandContext_) < 0) {
     // The client parses against the exported tree before sending, so this is a
     // malformed or unknown line: brigadier would answer with a syntax error.
@@ -1081,6 +1104,44 @@ void Session::sendTickingStep(const TickRateManager &ticks) {
   Writer out;
   out.varInt(ticks.frozenTicksToRun());
   send("ticking_step", out);
+}
+void Session::sendDifficulty(Difficulty difficulty, bool locked) {
+  if (phase_ != Phase::Play)
+    return;
+  Writer out;
+  out.varInt(static_cast<int>(difficulty));
+  out.bool_(locked);
+  send("change_difficulty", out);
+}
+void Session::sendGameEvent(std::uint8_t event, float param) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  Writer out;
+  out.u8(event);
+  out.f32(param);
+  send("game_event", std::move(out));
+}
+void Session::setGameMode(int mode) {
+  if (mode != 0 && mode != 1 && mode != 3)
+    return;
+  gameMode_ = mode;
+  if (playerEntity_) {
+    playerEntity_->creative = (mode == 1);
+    playerEntity_->setSpectator(mode == 3);
+    playerEntity_->noPhysics = (mode == 3);
+  }
+  if (phase_ != Phase::Play)
+    return;
+  Writer event;
+  event.u8(3);
+  event.f32(static_cast<float>(mode));
+  send("game_event", event);
+  Writer abilities;
+  const std::uint8_t flags = (mode == 1) ? 0x0F : ((mode == 3) ? 0x07 : 0x00);
+  abilities.u8(flags);
+  abilities.f32(0.05f);
+  abilities.f32(0.1f);
+  send("player_abilities", abilities);
 }
 
 void Session::tick() {

@@ -46,6 +46,12 @@ NoiseBasedChunkGenerator::NoiseBasedChunkGenerator(
   }
   featuresPerStep_ =
       buildFeaturesPerStep(registries_, biomeSource_->possibleBiomes());
+  const bool isNether = settings_.defaultBlockState.is(Blocks::NETHERRACK);
+  const bool isEnd =
+      dynamic_cast<const TheEndBiomeSource *>(biomeSource_.get()) != nullptr;
+  if (isNether || isEnd) {
+    setSpawnContext(SpawnContext{true, isNether, settings_.seaLevel, false});
+  }
 }
 
 NoiseBasedChunkGenerator::~NoiseBasedChunkGenerator() = default;
@@ -712,10 +718,10 @@ void NoiseBasedChunkGenerator::spawnOriginalMobs(WorldGenRegion &region,
   const ChunkTicketPos center = region.centerPos();
   const int minBlockX = center.x * 16;
   const int minBlockZ = center.z * 16;
-  // 群系取点：`center.getWorldPosition().atY(worldGenRegion.getMaxY())`。
+  // 群系取点：`center.getWorldPosition().atY(worldGenRegion.getMaxY())`（26.1 inclusive maxY）。
   // 必须走 `WorldGenRegion::getBiome`（BiomeManager 3D 抖动），不是 Quart 直查。
   const std::string_view biome =
-      region.getBiome(Pos{minBlockX, region.maxY(), minBlockZ});
+      region.getBiome(Pos{minBlockX, region.maxY() - 1, minBlockZ});
   const BiomeSpawnSettings *biomeSettings =
       registries_.findBiomeSpawnSettings(biome);
   if (biomeSettings == nullptr) {
@@ -726,11 +732,9 @@ void NoiseBasedChunkGenerator::spawnOriginalMobs(WorldGenRegion &region,
     return;
   }
 
-  // 光照可用性诊断：asyncWorldGenLight=true 时 Light 阶段只投递工作，SPAWN 阶段
-  // 读不到本区块光照（亮度按未照明=0 处理，亮度门槛规则 fail-closed）。
-  // TODO(S-3-followup): 默认异步光照下这里没有任何 CREATURE 产出。修复方向是把 SPAWN
-  // 推迟到主线程光照发布之后，或在生成期同步算光；两者都要改动光照/调度时序，
-  // 因此本阶段只做可观察的 fail-closed（计数 + 一次日志），不伪造亮度。
+  // 光照可用性诊断：asyncWorldGenLight=true（默认）时 Light 阶段只把工作投递给
+  // LightService，SPAWN 不阻塞等待，而是由 WorldGenRegion::lightAt 走零开销垂直
+  // 天空柱亮度估算；这里记录未持有完整生成期光照的区块数。
   noteChunkGenerationSpawnLightAvailability(region.hasLightData());
 
   // 26.1：`new WorldgenRandom(new LegacyRandomSource(generateUniqueSeed()))` 后

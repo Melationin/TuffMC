@@ -39,6 +39,8 @@ struct ItemEntityData {
   int age = 0;
   int pickupDelay = 0;
   int health = 5;
+  std::optional<std::array<std::int32_t, 4>> thrower;
+  std::optional<std::array<std::int32_t, 4>> owner;
   std::string itemId;
   int itemCount = 0;
 };

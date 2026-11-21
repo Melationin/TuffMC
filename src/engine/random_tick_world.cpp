@@ -1,7 +1,14 @@
 #include "engine/internal.hpp"
 
 #include "redstone/entity/living_entity.hpp"
+#include "redstone/entity/mob.hpp"
+#include "redstone/worldgen/climate.hpp"
+#include "redstone/worldgen/feature.hpp"
+#include "redstone/worldgen/noise_router.hpp"
+#include "redstone/worldgen/spawn_placement.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <set>
 
 namespace redstone {
@@ -130,9 +137,9 @@ public:
     world_.setBlock(pos, state, flags, 512);
   }
 
-  std::optional<bool> growSaplingTree(Pos, BlockState, Random &) override {
-    // TODO: TreeGrower / world generation is not implemented yet.
-    return std::nullopt;
+  std::optional<bool> growSaplingTree(Pos pos, BlockState state,
+                                      Random &random) override {
+    return worldgen::growSaplingTreeInWorld(world_, pos, state, random);
   }
 
   std::optional<bool> canMushroomSurvive(Pos pos,
@@ -205,9 +212,133 @@ public:
   }
   bool spreadVinesEnabled() const override { return world_.spreadVines; }
   bool waterEvaporates() const override { return world_.waterEvaporates; }
-  std::optional<bool> isRainingAt(Pos) const override {
-    // TODO: weather and biome precipitation are not implemented yet.
-    return std::nullopt;
+  std::optional<bool> isRainingAt(Pos pos) const override {
+    return world_.isRainingAt(pos);
+  }
+
+  std::optional<bool> trySpawnNetherPortalPiglin(Pos pos,
+                                                 Random &random) override {
+    if (world_.difficulty == Difficulty::Peaceful || !world_.spawnMobs ||
+        !world_.spawnMonsters) {
+      return false;
+    }
+    // 26.1 EnvironmentAttributes.NETHER_PORTAL_SPAWNS_PIGLINS: true in
+    // OVERWORLD / OVERWORLD_CAVES, false by default in NETHER / END.
+    const std::string &dimId = world_.dimension().id;
+    if (dimId != "minecraft:overworld" && dimId != "minecraft:overworld_caves")
+      return false;
+    if (random.nextInt(2000) >= static_cast<int>(world_.difficulty))
+      return false;
+    const int chunkX = pos.x >> 4;
+    const int chunkZ = pos.z >> 4;
+    bool playerNearby = false;
+    for (const auto &entity : world_.entities) {
+      if (!entity || entity->isRemoved() || !entity->isPlayer())
+        continue;
+      const auto *living = static_cast<const LivingEntity *>(entity.get());
+      if (living->isSpectator())
+        continue;
+      const double centerX = static_cast<double>(chunkX * 16 + 8);
+      const double centerZ = static_cast<double>(chunkZ * 16 + 8);
+      const double dx = centerX - entity->position.x;
+      const double dz = centerZ - entity->position.z;
+      const double limit = static_cast<double>(World::kSpawnDistanceBlock) *
+                           static_cast<double>(World::kSpawnDistanceBlock);
+      if (dx * dx + dz * dz < limit) {
+        playerNearby = true;
+        break;
+      }
+    }
+    if (!playerNearby)
+      return false;
+
+    Pos floorPos = pos;
+    while (floorPos.y > world_.minY() &&
+           world_.getBlock(floorPos).is(Blocks::NETHER_PORTAL)) {
+      floorPos = floorPos.relative(Direction::Down);
+    }
+    const EntityType *piglinType = entityType("minecraft:zombified_piglin");
+    if (!piglinType)
+      return false;
+    if (!stateIsValidSpawn(world_.getBlock(floorPos), world_, floorPos,
+                           *piglinType)) {
+      return false;
+    }
+    std::shared_ptr<Mob> mob = createMob(world_, "minecraft:zombified_piglin");
+    if (!mob)
+      return false;
+    const Pos spawnPos = floorPos.relative(Direction::Up);
+    float yaw = std::fmod(random.nextFloat() * 360.0f, 360.0f);
+    if (yaw >= 180.0f)
+      yaw -= 360.0f;
+    if (yaw < -180.0f)
+      yaw += 360.0f;
+    mob->setPos(static_cast<double>(spawnPos.x) + 0.5,
+                static_cast<double>(spawnPos.y),
+                static_cast<double>(spawnPos.z) + 0.5);
+    mob->yaw = yaw;
+    mob->oldYaw = yaw;
+    mob->pitch = 0.0f;
+    mob->oldPitch = 0.0f;
+    mob->setYHeadRot(yaw);
+    mob->finalizeSpawn(world_, EntitySpawnReason::Structure);
+    mob->setPortalCooldown();
+    if (auto vehicle = mob->getVehicle())
+      vehicle->setPortalCooldown();
+    world_.addEntity(mob);
+    return true;
+  }
+
+  bool dropBlockResources(Pos pos, const BlockState &state,
+                          Random &random) override {
+    if (state.is(Blocks::SNOW)) {
+      // Verified against 26.1 snow.json: pool requires entity_properties
+      // ("this", {}), which fails when Block.getDrops runs with null
+      // THIS_ENTITY during melt, yielding 0 drops.
+      return true;
+    }
+    if (!state.block().isLeaves())
+      return false;
+
+    const Block &b = state.block();
+    std::string_view saplingId;
+    float saplingChance = 0.05f;
+    bool hasApple = false;
+    if (&b == &Blocks::OAK_LEAVES) {
+      saplingId = "minecraft:oak_sapling";
+      hasApple = true;
+    } else if (&b == &Blocks::SPRUCE_LEAVES) {
+      saplingId = "minecraft:spruce_sapling";
+    } else if (&b == &Blocks::BIRCH_LEAVES) {
+      saplingId = "minecraft:birch_sapling";
+    } else if (&b == &Blocks::JUNGLE_LEAVES) {
+      saplingId = "minecraft:jungle_sapling";
+      saplingChance = 0.025f;
+    } else if (&b == &Blocks::ACACIA_LEAVES) {
+      saplingId = "minecraft:acacia_sapling";
+    } else if (&b == &Blocks::CHERRY_LEAVES) {
+      saplingId = "minecraft:cherry_sapling";
+    } else if (&b == &Blocks::DARK_OAK_LEAVES) {
+      saplingId = "minecraft:dark_oak_sapling";
+      hasApple = true;
+    } else if (&b == &Blocks::PALE_OAK_LEAVES) {
+      saplingId = "minecraft:pale_oak_sapling";
+    } else if (&b == &Blocks::MANGROVE_LEAVES) {
+      // 26.1 mangrove_leaves.json drops only sticks (no propagule).
+      saplingChance = 0.0f;
+    } else if (&b == &Blocks::AZALEA_LEAVES) {
+      saplingId = "minecraft:azalea";
+    } else if (&b == &Blocks::FLOWERING_AZALEA_LEAVES) {
+      saplingId = "minecraft:flowering_azalea";
+    }
+
+    if (!saplingId.empty() && random.nextFloat() < saplingChance)
+      world_.spawnItem(pos, std::string(saplingId), 1);
+    if (random.nextFloat() < 0.02f)
+      world_.spawnItem(pos, "minecraft:stick", 1 + random.nextInt(2));
+    if (hasApple && random.nextFloat() < 0.005f)
+      world_.spawnItem(pos, "minecraft:apple", 1);
+    return true;
   }
 
 private:
@@ -701,19 +832,443 @@ void World::tickRandomChunkSection(int chunkX, int sectionBaseY, int chunkZ,
                              access);
 }
 
+namespace {
+int sampleUniformInt(Random &random, int minInclusive, int maxInclusive) {
+  return minInclusive + random.nextInt(maxInclusive - minInclusive + 1);
+}
+
+worldgen::BiomeClimateProperties fallbackBiomeClimate(std::string_view biomeId) {
+  if (biomeId == "minecraft:desert" || biomeId == "minecraft:savanna" ||
+      biomeId == "minecraft:savanna_plateau" ||
+      biomeId == "minecraft:windswept_savanna" ||
+      biomeId == "minecraft:badlands" ||
+      biomeId == "minecraft:eroded_badlands" ||
+      biomeId == "minecraft:wooded_badlands" ||
+      biomeId == "minecraft:the_nether" ||
+      biomeId == "minecraft:nether_wastes" ||
+      biomeId == "minecraft:soul_sand_valley" ||
+      biomeId == "minecraft:crimson_forest" ||
+      biomeId == "minecraft:warped_forest" ||
+      biomeId == "minecraft:basalt_deltas") {
+    return worldgen::BiomeClimateProperties{
+        false, 2.0f, worldgen::BiomeTemperatureModifier::None, 0.0f};
+  }
+  if (biomeId == "minecraft:the_end" || biomeId == "minecraft:end_highlands" ||
+      biomeId == "minecraft:end_midlands" ||
+      biomeId == "minecraft:small_end_islands" ||
+      biomeId == "minecraft:end_barrens" || biomeId == "minecraft:the_void") {
+    return worldgen::BiomeClimateProperties{
+        false, 0.5f, worldgen::BiomeTemperatureModifier::None, 0.5f};
+  }
+  if (biomeId == "minecraft:frozen_ocean" ||
+      biomeId == "minecraft:deep_frozen_ocean") {
+    return worldgen::BiomeClimateProperties{
+        true, 0.0f, worldgen::BiomeTemperatureModifier::Frozen, 0.5f};
+  }
+  if (biomeId == "minecraft:snowy_plains" || biomeId == "minecraft:ice_spikes" ||
+      biomeId == "minecraft:frozen_river") {
+    return worldgen::BiomeClimateProperties{
+        true, 0.0f, worldgen::BiomeTemperatureModifier::None, 0.5f};
+  }
+  if (biomeId == "minecraft:snowy_taiga") {
+    return worldgen::BiomeClimateProperties{
+        true, -0.5f, worldgen::BiomeTemperatureModifier::None, 0.4f};
+  }
+  if (biomeId == "minecraft:snowy_beach") {
+    return worldgen::BiomeClimateProperties{
+        true, 0.05f, worldgen::BiomeTemperatureModifier::None, 0.3f};
+  }
+  if (biomeId == "minecraft:snowy_slopes") {
+    return worldgen::BiomeClimateProperties{
+        true, -0.3f, worldgen::BiomeTemperatureModifier::None, 0.9f};
+  }
+  if (biomeId == "minecraft:jagged_peaks" ||
+      biomeId == "minecraft:frozen_peaks") {
+    return worldgen::BiomeClimateProperties{
+        true, -0.7f, worldgen::BiomeTemperatureModifier::None, 0.9f};
+  }
+  if (biomeId == "minecraft:grove") {
+    return worldgen::BiomeClimateProperties{
+        true, -0.2f, worldgen::BiomeTemperatureModifier::None, 0.8f};
+  }
+  if (biomeId == "minecraft:taiga") {
+    return worldgen::BiomeClimateProperties{
+        true, 0.25f, worldgen::BiomeTemperatureModifier::None, 0.8f};
+  }
+  if (biomeId == "minecraft:windswept_hills" ||
+      biomeId == "minecraft:windswept_gravelly_hills" ||
+      biomeId == "minecraft:windswept_forest" ||
+      biomeId == "minecraft:stony_shore") {
+    return worldgen::BiomeClimateProperties{
+        true, 0.2f, worldgen::BiomeTemperatureModifier::None, 0.3f};
+  }
+  return worldgen::BiomeClimateProperties{
+      true, 0.8f, worldgen::BiomeTemperatureModifier::None, 0.4f};
+}
+
+worldgen::BiomeClimateProperties
+resolveBiomeClimate(const World &world, Pos pos) {
+  const std::string_view biomeId = world.getBiome(pos);
+  if (world.spawnRegistries != nullptr) {
+    if (const auto *found = world.spawnRegistries->findBiomeClimate(biomeId))
+      return *found;
+  }
+  return fallbackBiomeClimate(biomeId);
+}
+
+Precipitation precipitationForClimate(const worldgen::BiomeClimateProperties &c,
+                                      Pos pos, int seaLevel) noexcept {
+  if (!c.hasPrecipitation)
+    return Precipitation::None;
+  return c.coldEnoughToSnow(pos.x, pos.y, pos.z, seaLevel)
+             ? Precipitation::Snow
+             : Precipitation::Rain;
+}
+} // namespace
+
+bool World::canHaveWeather() const noexcept {
+  return dimension_.hasSkyLight && !dimension_.hasCeiling &&
+         dimensionId_ != "minecraft:the_end";
+}
+
+void World::setRainLevel(float value) noexcept {
+  const float clamped = std::clamp(value, 0.0f, 1.0f);
+  oRainLevel = clamped;
+  rainLevel = clamped;
+}
+
+void World::setThunderLevel(float value) noexcept {
+  const float clamped = std::clamp(value, 0.0f, 1.0f);
+  oThunderLevel = clamped;
+  thunderLevel = clamped;
+}
+
+void World::setWeatherParameters(int clearTime, int rainTimeVal,
+                                 bool isRainingVal,
+                                 bool isThunderingVal) noexcept {
+  clearWeatherTime = clearTime;
+  rainTime = rainTimeVal;
+  thunderTime = rainTimeVal; // MinecraftServer.setWeatherParameters sets both.
+  raining = isRainingVal;
+  thundering = isThunderingVal;
+}
+
+void World::prepareWeather() noexcept {
+  if (!canHaveWeather()) {
+    oRainLevel = 0.0f;
+    rainLevel = 0.0f;
+    oThunderLevel = 0.0f;
+    thunderLevel = 0.0f;
+    return;
+  }
+  if (raining) {
+    oRainLevel = 1.0f;
+    rainLevel = 1.0f;
+    if (thundering) {
+      oThunderLevel = 1.0f;
+      thunderLevel = 1.0f;
+    } else {
+      oThunderLevel = 0.0f;
+      thunderLevel = 0.0f;
+    }
+  } else {
+    oRainLevel = 0.0f;
+    rainLevel = 0.0f;
+    oThunderLevel = 0.0f;
+    thunderLevel = 0.0f;
+  }
+}
+
+void World::resetWeatherCycle() noexcept {
+  rainTime = 0;
+  raining = false;
+  thunderTime = 0;
+  thundering = false;
+}
+
+void World::advanceWeatherCycle() {
+  const bool wasRaining = isRaining();
+  if (canHaveWeather()) {
+    if (advanceWeather) {
+      int clearTime = clearWeatherTime;
+      int tTime = thunderTime;
+      int rTime = rainTime;
+      bool isThunderingFlag = thundering;
+      bool isRainingFlag = raining;
+      if (clearTime > 0) {
+        --clearTime;
+        tTime = isThunderingFlag ? 0 : 1;
+        rTime = isRainingFlag ? 0 : 1;
+        isThunderingFlag = false;
+        isRainingFlag = false;
+      } else {
+        if (tTime > 0) {
+          if (--tTime == 0)
+            isThunderingFlag = !isThunderingFlag;
+        } else if (isThunderingFlag) {
+          tTime = sampleUniformInt(random, 3600, 15600);
+        } else {
+          tTime = sampleUniformInt(random, 12000, 180000);
+        }
+
+        if (rTime > 0) {
+          if (--rTime == 0)
+            isRainingFlag = !isRainingFlag;
+        } else if (isRainingFlag) {
+          rTime = sampleUniformInt(random, 12000, 24000);
+        } else {
+          rTime = sampleUniformInt(random, 12000, 180000);
+        }
+      }
+      thunderTime = tTime;
+      rainTime = rTime;
+      clearWeatherTime = clearTime;
+      thundering = isThunderingFlag;
+      raining = isRainingFlag;
+    }
+
+    oThunderLevel = thunderLevel;
+    thunderLevel += thundering ? 0.01f : -0.01f;
+    thunderLevel = std::clamp(thunderLevel, 0.0f, 1.0f);
+
+    oRainLevel = rainLevel;
+    rainLevel += raining ? 0.01f : -0.01f;
+    rainLevel = std::clamp(rainLevel, 0.0f, 1.0f);
+  }
+
+  if (weatherEventObserver) {
+    if (oRainLevel != rainLevel)
+      weatherEventObserver(7, rainLevel, true); // RAIN_LEVEL_CHANGE
+    if (oThunderLevel != thunderLevel)
+      weatherEventObserver(8, thunderLevel, true); // THUNDER_LEVEL_CHANGE
+    if (wasRaining != isRaining()) {
+      // ClientboundGameEventPacket: START_RAINING = 1, STOP_RAINING = 2.
+      weatherEventObserver(wasRaining ? 2 : 1, 0.0f, false);
+      weatherEventObserver(7, rainLevel, false);
+      weatherEventObserver(8, thunderLevel, false);
+    }
+  }
+}
+
+void World::updateSkyBrightness() noexcept {
+  if (skyDarken != lastUpdatedSkyDarken_) {
+    const int clamped = skyDarken < 0 ? 0 : (skyDarken > 15 ? 15 : skyDarken);
+    baseSkyLightLevel_ = 15.0f - static_cast<float>(clamped);
+  }
+  float skyLight = baseSkyLightLevel_;
+  if (canHaveWeather()) {
+    const float thunder = getThunderLevel(1.0f);
+    const float rain = getRainLevel(1.0f) - thunder;
+    if (rain > 0.0f) {
+      const float rainValue = skyLight + 0.3125f * (4.0f - skyLight);
+      skyLight += rain * (rainValue - skyLight);
+    }
+    if (thunder > 0.0f) {
+      const float thunderValue = skyLight + 0.52734375f * (4.0f - skyLight);
+      skyLight += thunder * (thunderValue - skyLight);
+    }
+  }
+  skyDarken = std::clamp(static_cast<int>(15.0f - skyLight), 0, 15);
+  lastUpdatedSkyDarken_ = skyDarken;
+}
+
+int World::getHeight(HeightmapType type, int blockX, int blockZ) const {
+  if (blockX >= -30000000 && blockZ >= -30000000 && blockX < 30000000 &&
+      blockZ < 30000000) {
+    if (isChunkLoaded(chunkIndex(blockX), chunkIndex(blockZ)))
+      return height(type, blockX, blockZ) + 1;
+    return minY_;
+  }
+  return seaLevel + 1;
+}
+
+bool World::canSeeSky(Pos pos) const {
+  if (const auto sky = skyBrightness(pos))
+    return *sky >= 15;
+  return dimension_.hasSkyLight &&
+         getHeight(HeightmapType::MotionBlocking, pos.x, pos.z) <= pos.y;
+}
+
+Precipitation World::precipitationAt(Pos pos) const {
+  if (!isRaining())
+    return Precipitation::None;
+  if (!canSeeSky(pos))
+    return Precipitation::None;
+  if (getHeight(HeightmapType::MotionBlocking, pos.x, pos.z) > pos.y)
+    return Precipitation::None;
+  const worldgen::BiomeClimateProperties climate =
+      resolveBiomeClimate(*this, pos);
+  return precipitationForClimate(climate, pos, seaLevel);
+}
+
+void World::tickPrecipitation(Pos pos) {
+  const int topY = getHeight(HeightmapType::MotionBlocking, pos.x, pos.z);
+  const Pos topPos{pos.x, topY, pos.z};
+  const Pos belowPos{pos.x, topY - 1, pos.z};
+  if (!isChunkLoaded(chunkIndex(topPos.x), chunkIndex(topPos.z)))
+    return;
+
+  const worldgen::BiomeClimateProperties climate =
+      resolveBiomeClimate(*this, topPos);
+
+  // Biome.shouldFreeze(level, belowPos, true)
+  if (!climate.warmEnoughToRain(belowPos.x, belowPos.y, belowPos.z, seaLevel) &&
+      belowPos.y >= minY_ && belowPos.y < maxY_ &&
+      blockBrightness(belowPos).value_or(0) < 10) {
+    const BlockState belowState = getBlock(belowPos);
+    const FluidState belowFluid = fluidStateOf(belowState);
+    if (belowState.is(Blocks::WATER) && belowFluid.isSource()) {
+      const auto isWaterAt = [this](Pos p) {
+        return fluidHasTag(fluidStateOf(getBlock(p)).getType(),
+                           FluidTag::Water);
+      };
+      const bool surroundedByWater =
+          isWaterAt(belowPos.relative(Direction::West)) &&
+          isWaterAt(belowPos.relative(Direction::East)) &&
+          isWaterAt(belowPos.relative(Direction::North)) &&
+          isWaterAt(belowPos.relative(Direction::South));
+      if (!surroundedByWater)
+        setBlock(belowPos, Blocks::ICE.defaultState(), 3);
+    }
+  }
+
+  if (!isRaining())
+    return;
+
+  // Snow accumulation (ServerLevel.tickPrecipitation + Biome.shouldSnow)
+  if (maxSnowAccumulationHeight > 0 &&
+      precipitationForClimate(climate, topPos, seaLevel) ==
+          Precipitation::Snow &&
+      topPos.y >= minY_ && topPos.y < maxY_ &&
+      blockBrightness(topPos).value_or(0) < 10) {
+    const BlockState topState = getBlock(topPos);
+    if (topState.isAir() || topState.is(Blocks::SNOW)) {
+      const Pos snowSupportPos = topPos.relative(Direction::Down);
+      bool canSurvive = false;
+      if (snowSupportPos.y >= minY_) {
+        const BlockState supportState = getBlock(snowSupportPos);
+        if (!hasBlockTag(supportState, "minecraft:cannot_support_snow_layer")
+                 .value_or(false)) {
+          canSurvive =
+              hasBlockTag(supportState, "minecraft:support_override_snow_layer")
+                  .value_or(false) ||
+              faceSturdy(*this, snowSupportPos, supportState, Direction::Up,
+                         SupportType::Full) ||
+              (supportState.is(Blocks::SNOW) &&
+               supportState.getView("layers") == "8");
+        }
+      }
+      if (canSurvive) {
+        if (topState.is(Blocks::SNOW)) {
+          int currentLayers = 1;
+          const std::string_view lv = topState.getView("layers");
+          if (lv.size() == 1 && lv[0] >= '1' && lv[0] <= '8')
+            currentLayers = lv[0] - '0';
+          const int limit = std::min(maxSnowAccumulationHeight, 8);
+          if (currentLayers < limit) {
+            const char digit[2] = {static_cast<char>('0' + currentLayers + 1),
+                                   '\0'};
+            setBlock(topPos, topState.with("layers", digit), 3);
+          }
+        } else {
+          setBlock(topPos, Blocks::SNOW.defaultState(), 3);
+        }
+      }
+    }
+  }
+
+  // Cauldron precipitation fill (ServerLevel.tickPrecipitation ->
+  // CauldronBlock / LayeredCauldronBlock.handlePrecipitation)
+  const worldgen::BiomeClimateProperties belowClimate =
+      resolveBiomeClimate(*this, belowPos);
+  const Precipitation belowPrecip =
+      precipitationForClimate(belowClimate, belowPos, seaLevel);
+  if (belowPrecip != Precipitation::None && belowPos.y >= minY_ &&
+      belowPos.y < maxY_) {
+    const BlockState belowState = getBlock(belowPos);
+    const auto shouldFill = [&](Precipitation p) {
+      if (p == Precipitation::Rain)
+        return random.nextFloat() < 0.05f;
+      if (p == Precipitation::Snow)
+        return random.nextFloat() < 0.1f;
+      return false;
+    };
+    if (belowState.is(Blocks::CAULDRON)) {
+      if (shouldFill(belowPrecip)) {
+        if (belowPrecip == Precipitation::Rain)
+          setBlock(belowPos, Blocks::WATER_CAULDRON.defaultState(), 3);
+        else if (belowPrecip == Precipitation::Snow)
+          setBlock(belowPos, Blocks::POWDER_SNOW_CAULDRON.defaultState(), 3);
+      }
+    } else if ((belowState.is(Blocks::WATER_CAULDRON) &&
+                belowPrecip == Precipitation::Rain) ||
+               (belowState.is(Blocks::POWDER_SNOW_CAULDRON) &&
+                belowPrecip == Precipitation::Snow)) {
+      const std::string_view lv = belowState.getView("level");
+      int level = 1;
+      if (lv.size() == 1 && lv[0] >= '1' && lv[0] <= '3')
+        level = lv[0] - '0';
+      if (level < 3 && shouldFill(belowPrecip)) {
+        const char digit[2] = {static_cast<char>('0' + level + 1), '\0'};
+        setBlock(belowPos, belowState.with("level", digit), 3);
+      }
+    }
+  }
+}
+
 void World::tickChunks() {
   // S-4：对应 ServerChunkCache.tickChunks 的 tickSpawningChunks，必须在
   // forEachBlockTickingChunk（随机刻）之前执行。因此它也在下面的
   // 提前返回之前：无随机刻区块（或 randomTickSpeed == 0）时仍然会刷怪。
   tickNaturalSpawning();
-  // TODO: weather/precipitation/ice-and-snow and remaining chunk-tick systems
-  // are absent (requires biomes, climate, and weather state).
+  if (canHaveWeather() &&
+      (randomTickSpeed > 0 || (isRaining() && isThundering()))) {
+    precipitationChunkScratch_.clear();
+    for (const auto &[key, chunk] : chunkMap_->worldIndex()) {
+      if (!chunk || !chunk->loaded)
+        continue;
+      const int cx = static_cast<int>(key >> 32);
+      const int cz = static_cast<int>(static_cast<std::uint32_t>(key));
+      precipitationChunkScratch_.push_back(TickingChunkEntry{key, chunk, cx, cz});
+    }
+    if (precipitationChunkScratch_.size() > 1) {
+      std::sort(precipitationChunkScratch_.begin(),
+                precipitationChunkScratch_.end(),
+                [](const TickingChunkEntry &a, const TickingChunkEntry &b) {
+                  return a.key < b.key;
+                });
+    }
+    const bool checkThunder = isRaining() && isThundering();
+    for (const TickingChunkEntry &entry : precipitationChunkScratch_) {
+      if (checkThunder &&
+          (!entityTickPositionReady ||
+           entityTickPositionReady(Pos{entry.x * 16, minY_, entry.z * 16}))) {
+        if (random.nextInt(100000) == 0) {
+          // TODO: LightningBolt entity & skeleton trap spawning.
+        }
+      }
+      if (randomTickSpeed > 0 &&
+          (!blockTickPositionReady ||
+           blockTickPositionReady(Pos{entry.x * 16, minY_, entry.z * 16}))) {
+        for (int i = 0; i < randomTickSpeed; ++i) {
+          if (random.nextInt(48) == 0) {
+            const int blockIdx = nextRandomBlockIndex();
+            tickPrecipitation(Pos{entry.x * 16 + (blockIdx & 15),
+                                  (blockIdx >> 8) & 15,
+                                  entry.z * 16 + ((blockIdx >> 4) & 15)});
+          }
+        }
+      }
+    }
+  }
   if (randomTickSpeed <= 0 || randomTickingChunks_.empty()) {
     // S-5：对应 ServerChunkCache.tickChunks 的 customSpawners 段。它不在
     // forEachBlockTickingChunk 的提前返回内，所以 randomTickSpeed == 0
-    // 或没有可随机刻区块时仍必须执行（仅受 spawnMobs 总开关约束）。
-    tickCustomSpawners(difficulty != Difficulty::Peaceful && spawnMobs &&
-                       spawnMonsters);
+    // 或没有可随机刻区块时仍必须执行（仅限 Overworld 且受 spawnMobs 约束）。
+    if (customSpawnersEnabled && dimensionId_ == "minecraft:overworld") {
+      tickCustomSpawners(difficulty != Difficulty::Peaceful && spawnMobs &&
+                         spawnMonsters);
+    }
     return;
   }
   if (randomTickingDirty_) {
@@ -753,12 +1308,13 @@ void World::tickChunks() {
                              randomTickSpeed, access);
     }
   }
-  // S-5：customSpawners 位于随机刻（forEachBlockTickingChunk）之后。
-  tickCustomSpawners(difficulty != Difficulty::Peaceful && spawnMobs &&
-                     spawnMonsters);
+  // S-5：customSpawners 位于随机刻（forEachBlockTickingChunk）之后，仅限 Overworld。
+  if (customSpawnersEnabled && dimensionId_ == "minecraft:overworld") {
+    tickCustomSpawners(difficulty != Difficulty::Peaceful && spawnMobs &&
+                       spawnMonsters);
+  }
 }
 
-// TODO: weather, biomes, and the remaining world systems are absent.
 void World::tick() {
   const auto worldTickStart = std::chrono::steady_clock::now();
   struct TickLightGuard {
@@ -770,6 +1326,8 @@ void World::tick() {
   };
   inWorldTick_ = true;
   TickLightGuard tickLightGuard{*this};
+  advanceWeatherCycle();
+  updateSkyBrightness();
   ++time_;
   handlingTick_ = true;
   // ServerLevel.tick: blockTicks.tick(gameTime, 65536, this::tickBlock).
@@ -825,5 +1383,24 @@ void World::tick() {
             .count();
     cleanup_.manager->advanceTick(elapsedMs);
   }
+}
+
+bool isSolidRenderState(const BlockState &state) {
+  const BlockLightProperties &lp = lightPropertiesOf(state);
+  return lp.supported && lp.canOcclude && lp.dampening == 15;
+}
+
+BlockState firePlacementState(World &world, Pos pos) {
+  WorldRandomTickAccess access(world);
+  return baseFireStateForPlacement(access, pos);
+}
+
+BlockState fireStateWithAge(World &world, Pos pos, int age) {
+  BlockState placed = firePlacementState(world, pos);
+  if (placed.is(Blocks::FIRE)) {
+    const int clamped = std::clamp(age, 0, 15);
+    return placed.with("age", std::to_string(clamped));
+  }
+  return placed;
 }
 } // namespace redstone

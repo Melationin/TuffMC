@@ -358,6 +358,24 @@ void flowVector() {
   require(falling.isFalling(), "level 8 decodes as falling");
   const Vec3 down = fluidFlow(world, pos, falling);
   require(down.y < 0.0, "a falling fluid with a blocked face flows downward");
+
+  // FlowingFluid.isSolidFace: IceBlock (ICE and FROSTED_ICE) returns false even
+  // though its face is sturdy; PACKED_ICE is not an IceBlock subclass so it
+  // still blocks.
+  World iceWorld;
+  flatFloor(iceWorld);
+  iceWorld.rawSetBlock(pos, waterLevel(8));
+  iceWorld.rawSetBlock({1, 64, 0}, Blocks::ICE.defaultState());
+  require(std::abs(fluidFlow(iceWorld, pos, falling).y) < 1e-9,
+          "falling fluid adjacent to ICE has no downward isSolidFace pull");
+  iceWorld.rawSetBlock({1, 64, 0}, Blocks::AIR.defaultState());
+  iceWorld.rawSetBlock({1, 65, 0}, Blocks::FROSTED_ICE.defaultState());
+  require(std::abs(fluidFlow(iceWorld, pos, falling).y) < 1e-9,
+          "falling fluid adjacent+up to FROSTED_ICE has no downward pull");
+  iceWorld.rawSetBlock({1, 65, 0}, Blocks::AIR.defaultState());
+  iceWorld.rawSetBlock({1, 64, 0}, Blocks::PACKED_ICE.defaultState());
+  require(fluidFlow(iceWorld, pos, falling).y < 0.0,
+          "PACKED_ICE is not an IceBlock subclass and still counts as solid face");
 }
 
 // 9. Queries are side-effect free.

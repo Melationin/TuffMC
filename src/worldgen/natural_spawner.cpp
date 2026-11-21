@@ -97,10 +97,7 @@ void noteChunkGenerationSpawnLightAvailability(bool available) {
   if (available)
     return;
   gSpawnWithoutLight.fetch_add(1, std::memory_order_relaxed);
-  if (!gSpawnWithoutLightLogged.exchange(true, std::memory_order_relaxed))
-    std::cerr << "redstone: chunk-generation spawn skipped: light unavailable "
-                 "for this chunk (async worldgen light); brightness-gated "
-                 "CREATURE rules fail closed\n";
+  (void)gSpawnWithoutLightLogged;
 }
 
 std::uint64_t chunkGenerationSpawnWithoutLightCount() noexcept {
@@ -614,11 +611,10 @@ getFilteredSpawningCategories(const SpawnState &state, bool spawnFriendlies,
 Pos getRandomPosWithin(World &world, int chunkX, int chunkZ) {
   // 源码对照 NaturalSpawner.getRandomPosWithin（NaturalSpawner.java:347-357）。
   // World::height 返回 highestTaken，原版 ChunkAccess.getHeight 返回 firstAvailable
-  //（= highestTaken + 1），因此这里先 +1 得到 firstAvailable，再 +1 得到 topEmptyY。
+  //（= highestTaken + 1），因此 topEmptyY 就是 highestTaken + 1。
   const int x = chunkX * 16 + world.random.nextInt(16);
   const int z = chunkZ * 16 + world.random.nextInt(16);
-  const int firstAvailable = world.height(HeightmapType::WorldSurface, x, z) + 1;
-  const int topEmptyY = firstAvailable + 1;
+  const int topEmptyY = world.height(HeightmapType::WorldSurface, x, z) + 1;
   const int range = topEmptyY - world.minY() + 1;
   const int y = range <= 0 ? world.minY()
                            : world.minY() + world.random.nextInt(range);
@@ -660,15 +656,17 @@ bool isRightDistanceToPlayerAndSpawnPoint(World &world, int chunkX, int chunkZ,
   if (nearestPlayerDistanceSqr <= 576.0)
     return false;
   // RespawnData.pos().closerToCenterThan(Vec3(pos.x + 0.5, pos.y, pos.z + 0.5), 24.0)：
-  // BlockPos.distToCenterSqr 使用出生点方块中心 (x+0.5, y+0.5, z+0.5)。
-  const double spawnX = static_cast<double>(world.worldSpawn.x) + 0.5;
-  const double spawnY = static_cast<double>(world.worldSpawn.y) + 0.5;
-  const double spawnZ = static_cast<double>(world.worldSpawn.z) + 0.5;
-  const double dx = spawnX - (static_cast<double>(pos.x) + 0.5);
-  const double dy = spawnY - static_cast<double>(pos.y);
-  const double dz = spawnZ - (static_cast<double>(pos.z) + 0.5);
-  if (dx * dx + dy * dy + dz * dz < 576.0)
-    return false;
+  // 仅当当前维度就是世界出生点所在维度（默认 minecraft:overworld）时适用，不跨维度误杀 Nether/End。
+  if (world.dimensionId() == world.worldSpawnDimension()) {
+    const double spawnX = static_cast<double>(world.worldSpawn.x) + 0.5;
+    const double spawnY = static_cast<double>(world.worldSpawn.y) + 0.5;
+    const double spawnZ = static_cast<double>(world.worldSpawn.z) + 0.5;
+    const double dx = spawnX - (static_cast<double>(pos.x) + 0.5);
+    const double dy = spawnY - static_cast<double>(pos.y);
+    const double dz = spawnZ - (static_cast<double>(pos.z) + 0.5);
+    if (dx * dx + dy * dy + dz * dz < 576.0)
+      return false;
+  }
   const int posChunkX = pos.x >> 4;
   const int posChunkZ = pos.z >> 4;
   return (posChunkX == chunkX && posChunkZ == chunkZ) ||
@@ -707,9 +705,9 @@ void spawnCategoryForPosition(World &world, MobCategory category, int chunkX,
                               int chunkZ, Pos start, SpawnState &state,
                               const WorldgenRegistries &registries) {
   // 严格对照 NaturalSpawner.spawnCategoryForPosition（NaturalSpawner.java:154-235）。
-  // 目标区块的起始方块是红石导体时整段跳过（原版 chunk.getBlockState(start)）。
+  // 目标区块的起始方块是红石导体时整段跳过（原版 blockState.isRedstoneConductor）。
   const BlockState startState = world.getBlock(start);
-  if (isCollisionShapeFullBlock(world, start, startState))
+  if (isRedstoneConductor(startState))
     return;
   const int yStart = start.y;
   int clusterSize = 0;

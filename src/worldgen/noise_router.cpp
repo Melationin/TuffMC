@@ -282,6 +282,12 @@ MobSpawnerData parseMobSpawnerData(const picojson::value &v,
   data.minCount = asInt(requireField(obj, "minCount", ctx), ctx);
   data.maxCount = asInt(requireField(obj, "maxCount", ctx), ctx);
   data.weight = asInt(requireField(obj, "weight", ctx), ctx);
+  if (data.weight < 0)
+    throw std::runtime_error("Negative spawner weight in " + std::string(ctx));
+  if (data.minCount < 1)
+    data.minCount = 1;
+  if (data.maxCount < data.minCount)
+    data.maxCount = data.minCount;
   // 26.1 MobSpawnSettings.SpawnerData 构造器：
   //   type = type.getCategory() == MobCategory.MISC ? EntityType.PIG : type;
   // 放在解析处与 Java 在 record 构造器里完成替换的时机一致（S-0 遗留 TODO）。

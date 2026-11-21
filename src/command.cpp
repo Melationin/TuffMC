@@ -1,4 +1,7 @@
 #include "redstone/command.hpp"
+#include "redstone/engine.hpp"
+#include "redstone/entity.hpp"
+#include "redstone/entity/mob.hpp"
 #include "redstone/storage.hpp"
 #include <algorithm>
 #include <bit>
@@ -816,5 +819,355 @@ void registerTimeCommand(Dispatcher &dispatcher) {
                           {"minecraft:the_end", 1}};
   clock.suggestions = {"minecraft:overworld", "minecraft:the_end"};
   addClockActions(clock);
+}
+
+namespace {
+
+const char *difficultyKey(Difficulty d) {
+  switch (d) {
+  case Difficulty::Peaceful:
+    return "peaceful";
+  case Difficulty::Easy:
+    return "easy";
+  case Difficulty::Normal:
+    return "normal";
+  case Difficulty::Hard:
+    return "hard";
+  }
+  return "normal";
+}
+
+int setDifficultyCmd(const Context &context, Source &source, Difficulty d) {
+  if (context.difficultyChanged) {
+    context.difficultyChanged(d);
+  } else if (context.world) {
+    context.world->setDifficulty(d);
+  } else {
+    source.failure("commands.difficulty.failure");
+    return 0;
+  }
+  source.success("commands.difficulty.success", {difficultyKey(d)}, true);
+  return static_cast<int>(d);
+}
+
+int summonAt(const Context &context, Source &source, const std::string &entityId,
+             Vec3 pos) {
+  World *targetWorld = source.world ? source.world : context.world;
+  if (!targetWorld) {
+    source.failure("commands.summon.failed");
+    return 0;
+  }
+  if (isSupportedMobType(entityId)) {
+    std::shared_ptr<Mob> mob = createMob(*targetWorld, entityId);
+    if (!mob) {
+      source.failure("commands.summon.failed");
+      return 0;
+    }
+    mob->setPos(pos);
+    mob->setYHeadRot(0.0f);
+    mob->finalizeSpawn(*targetWorld, SpawnGroupData{},
+                       EntitySpawnReason::Command);
+    targetWorld->addEntity(mob);
+    source.success("commands.summon.success", {entityId}, true);
+    return 1;
+  }
+  if (entityId == "minecraft:tnt") {
+    auto tnt = std::make_shared<PrimedTnt>(*targetWorld, pos);
+    targetWorld->addEntity(tnt);
+    source.success("commands.summon.success", {entityId}, true);
+    return 1;
+  }
+  if (entityId == "minecraft:armor_stand") {
+    auto stand = std::make_shared<ArmorStand>(*targetWorld, pos);
+    targetWorld->addEntity(stand);
+    source.success("commands.summon.success", {entityId}, true);
+    return 1;
+  }
+  if (entityId == "minecraft:minecart") {
+    auto cart = std::make_shared<Minecart>(*targetWorld, pos);
+    targetWorld->addEntity(cart);
+    source.success("commands.summon.success", {entityId}, true);
+    return 1;
+  }
+  source.failure("commands.summon.failed");
+  return 0;
+}
+
+} // namespace
+
+void registerDifficultyCommand(Dispatcher &dispatcher) {
+  Node &diff = literal(dispatcher.root(), "difficulty");
+  diff.requirement = [](const Source &source) {
+    return source.permissionLevel >= 2;
+  };
+  diff.executes = [](const Context &context, Source &source, const auto &) {
+    if (!context.world) {
+      source.failure("commands.difficulty.failure");
+      return 0;
+    }
+    const Difficulty d = context.world->difficulty;
+    source.success("commands.difficulty.query", {difficultyKey(d)});
+    return static_cast<int>(d);
+  };
+  const struct {
+    const char *name;
+    Difficulty value;
+  } kDiffs[] = {
+      {"peaceful", Difficulty::Peaceful},
+      {"easy", Difficulty::Easy},
+      {"normal", Difficulty::Normal},
+      {"hard", Difficulty::Hard},
+  };
+  for (const auto &entry : kDiffs) {
+    literal(diff, entry.name).executes =
+        [val = entry.value](const Context &context, Source &source,
+                            const auto &) {
+          return setDifficultyCmd(context, source, val);
+        };
+  }
+}
+
+void registerGameRuleCommand(Dispatcher &dispatcher) {
+  Node &rule = literal(dispatcher.root(), "gamerule");
+  rule.requirement = [](const Source &source) {
+    return source.permissionLevel >= 2;
+  };
+  const auto addBoolRule =
+      [&](const char *name, bool WorldGameRules::*rulesField,
+          bool World::*worldField) {
+        Node &node = literal(rule, name);
+        node.executes = [name, rulesField, worldField](
+                            const Context &context, Source &source,
+                            const auto &) {
+          bool cur = true;
+          if (context.gameRules)
+            cur = context.gameRules->*rulesField;
+          else if (context.world && worldField != nullptr)
+            cur = context.world->*worldField;
+          source.success("commands.gamerule.query",
+                         {name, cur ? "true" : "false"});
+          return cur ? 1 : 0;
+        };
+        for (const bool bval : {true, false}) {
+          literal(node, bval ? "true" : "false").executes =
+              [name, rulesField, worldField, bval](
+                  const Context &context, Source &source, const auto &) {
+                if (context.gameRules)
+                  context.gameRules->*rulesField = bval;
+                if (context.world && worldField != nullptr)
+                  context.world->*worldField = bval;
+                if (context.gameRulesChanged)
+                  context.gameRulesChanged();
+                source.success("commands.gamerule.set",
+                               {name, bval ? "true" : "false"}, true);
+                return bval ? 1 : 0;
+              };
+        }
+      };
+
+  addBoolRule("spawn_mobs", &WorldGameRules::spawnMobs, &World::spawnMobs);
+  addBoolRule("spawn_monsters", &WorldGameRules::spawnMonsters,
+              &World::spawnMonsters);
+  addBoolRule("spawn_patrols", &WorldGameRules::spawnPatrols,
+              &World::spawnPatrols);
+  addBoolRule("spawn_phantoms", &WorldGameRules::spawnPhantoms,
+              &World::spawnPhantoms);
+  addBoolRule("spawn_wandering_traders",
+              &WorldGameRules::spawnWanderingTraders,
+              &World::spawnWanderingTraders);
+  addBoolRule("advance_time", &WorldGameRules::advanceTime, nullptr);
+  addBoolRule("advance_weather", &WorldGameRules::advanceWeather,
+              &World::advanceWeather);
+  addBoolRule("tnt_explodes", &WorldGameRules::tntExplodes,
+              &World::tntExplodes);
+  addBoolRule("water_source_conversion",
+              &WorldGameRules::waterSourceConversion,
+              &World::waterSourceConversion);
+  addBoolRule("lava_source_conversion", &WorldGameRules::lavaSourceConversion,
+              &World::lavaSourceConversion);
+
+  const auto addIntRule = [&](const char *name, int WorldGameRules::*rulesField,
+                              int World::*worldField, int minVal, int maxVal,
+                              int fallback,
+                              std::initializer_list<const char *> sugs) {
+    Node &node = literal(rule, name);
+    node.executes = [name, rulesField, worldField, fallback](
+                        const Context &context, Source &source, const auto &) {
+      int cur = fallback;
+      if (context.gameRules)
+        cur = context.gameRules->*rulesField;
+      else if (context.world && worldField != nullptr)
+        cur = context.world->*worldField;
+      source.success("commands.gamerule.query", {name, std::to_string(cur)});
+      return cur;
+    };
+    Node &valNode =
+        argument(node, "value", Node::ArgumentKind::Float, minVal, maxVal);
+    for (const char *s : sugs)
+      valNode.suggestions.emplace_back(s);
+    valNode.executes = [name, rulesField, worldField, minVal, maxVal](
+                           const Context &context, Source &source,
+                           const auto &values) {
+      const int val =
+          std::clamp(static_cast<int>(values.at("value")), minVal, maxVal);
+      if (context.gameRules)
+        context.gameRules->*rulesField = val;
+      if (context.world && worldField != nullptr)
+        context.world->*worldField = val;
+      if (context.gameRulesChanged)
+        context.gameRulesChanged();
+      source.success("commands.gamerule.set", {name, std::to_string(val)}, true);
+      return val;
+    };
+  };
+
+  addIntRule("random_tick_speed", &WorldGameRules::randomTickSpeed,
+             &World::randomTickSpeed, 0, 4096, 3, {"3", "0"});
+  addIntRule("max_snow_accumulation_height",
+             &WorldGameRules::maxSnowAccumulationHeight,
+             &World::maxSnowAccumulationHeight, 0, 8, 1, {"1", "0", "8"});
+}
+
+void registerGameModeCommand(Dispatcher &dispatcher) {
+  Node &gm = literal(dispatcher.root(), "gamemode");
+  gm.requirement = [](const Source &source) {
+    return source.permissionLevel >= 2;
+  };
+  const struct {
+    const char *name;
+    int mode;
+  } kModes[] = {
+      {"survival", 0},
+      {"creative", 1},
+      {"spectator", 3},
+  };
+  for (const auto &entry : kModes) {
+    literal(gm, entry.name).executes =
+        [name = entry.name, mode = entry.mode](
+            const Context &, Source &source, const auto &) {
+          if (!source.setGameMode) {
+            source.failure("commands.gamemode.failed");
+            return 0;
+          }
+          source.setGameMode(mode);
+          source.success("commands.gamemode.success.self",
+                         {std::string("gameMode.") + name}, true);
+          return 1;
+        };
+  }
+}
+
+void registerSummonCommand(Dispatcher &dispatcher) {
+  Node &summon = literal(dispatcher.root(), "summon");
+  summon.requirement = [](const Source &source) {
+    return source.permissionLevel >= 2;
+  };
+  Node &entity =
+      argument(summon, "entity", Node::ArgumentKind::Identifier, 0);
+  for (std::string_view mobId : supportedMobTypeIds())
+    entity.suggestions.emplace_back(mobId);
+  entity.suggestions.emplace_back("minecraft:tnt");
+  entity.suggestions.emplace_back("minecraft:armor_stand");
+  entity.suggestions.emplace_back("minecraft:minecart");
+  entity.executesWithStrings =
+      [](const Context &context, Source &source, const auto &,
+         const auto &strings) {
+        return summonAt(context, source, strings.at("entity"), source.position);
+      };
+  constexpr double kMinCoord = -30000000.0;
+  constexpr double kMaxCoord = 30000000.0;
+  Node &x = argument(entity, "x", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
+  Node &y = argument(x, "y", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
+  Node &z = argument(y, "z", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
+  z.executesWithStrings =
+      [](const Context &context, Source &source, const auto &values,
+         const auto &strings) {
+        return summonAt(context, source, strings.at("entity"),
+                        Vec3{values.at("x"), values.at("y"), values.at("z")});
+      };
+}
+
+namespace {
+enum class WeatherCmdKind { Clear, Rain, Thunder };
+
+int setWeatherCmd(const Context &context, Source &source, WeatherCmdKind kind,
+                  int duration) {
+  World *target = context.world ? context.world : source.world;
+  if (!target && !context.weatherChanged) {
+    source.failure("commands.weather.failed");
+    return 0;
+  }
+  const auto sampleBetween = [&](int minInclusive, int maxInclusive) {
+    if (target)
+      return minInclusive + target->random.nextInt(maxInclusive - minInclusive + 1);
+    Random fallback;
+    return minInclusive + fallback.nextInt(maxInclusive - minInclusive + 1);
+  };
+  int resolved = duration;
+  int clearTime = 0;
+  int rainTime = 0;
+  bool isRaining = false;
+  bool isThundering = false;
+  const char *key = "commands.weather.set.clear";
+  switch (kind) {
+  case WeatherCmdKind::Clear:
+    if (resolved < 0)
+      resolved = sampleBetween(12000, 180000);
+    clearTime = resolved;
+    break;
+  case WeatherCmdKind::Rain:
+    if (resolved < 0)
+      resolved = sampleBetween(12000, 24000);
+    rainTime = resolved;
+    isRaining = true;
+    key = "commands.weather.set.rain";
+    break;
+  case WeatherCmdKind::Thunder:
+    if (resolved < 0)
+      resolved = sampleBetween(3600, 15600);
+    rainTime = resolved;
+    isRaining = true;
+    isThundering = true;
+    key = "commands.weather.set.thunder";
+    break;
+  }
+  if (context.weatherChanged) {
+    context.weatherChanged(clearTime, rainTime, isRaining, isThundering);
+  } else {
+    target->setWeatherParameters(clearTime, rainTime, isRaining, isThundering);
+  }
+  source.success(key, {}, true);
+  return resolved;
+}
+} // namespace
+
+void registerWeatherCommand(Dispatcher &dispatcher) {
+  Node &weather = literal(dispatcher.root(), "weather");
+  weather.requirement = [](const Source &source) {
+    return source.permissionLevel >= 2;
+  };
+  const struct {
+    const char *name;
+    WeatherCmdKind kind;
+  } kModes[] = {
+      {"clear", WeatherCmdKind::Clear},
+      {"rain", WeatherCmdKind::Rain},
+      {"thunder", WeatherCmdKind::Thunder},
+  };
+  for (const auto &entry : kModes) {
+    Node &modeNode = literal(weather, entry.name);
+    modeNode.executes = [kind = entry.kind](const Context &context,
+                                            Source &source, const auto &) {
+      return setWeatherCmd(context, source, kind, -1);
+    };
+    Node &durNode = argument(modeNode, "duration", Node::ArgumentKind::Time, 1);
+    durNode.suggestions = {"1t", "1s", "1d"};
+    durNode.executes = [kind = entry.kind](const Context &context,
+                                           Source &source,
+                                           const auto &values) {
+      return setWeatherCmd(context, source, kind,
+                           static_cast<int>(values.at("duration")));
+    };
+  }
 }
 } // namespace redstone::command

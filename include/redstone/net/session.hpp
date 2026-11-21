@@ -139,6 +139,10 @@ public:
   // 发送 ClientboundTickingStatePacket / ClientboundTickingStepPacket 同步服务端 tick 速率/步进状态。
   void sendTickingState(const TickRateManager &);
   void sendTickingStep(const TickRateManager &);
+  void sendDifficulty(Difficulty difficulty, bool locked = false);
+  void sendGameEvent(std::uint8_t event, float param);
+  void setGameMode(int mode);
+  int gameMode() const noexcept { return gameMode_; }
   // 发送单条指令反馈消息（ClientboundSystemChatPacket）。
   void sendCommandMessage(const command::Message &);
   std::vector<Bytes> takeOutput();
@@ -169,6 +173,8 @@ private:
     /// 只有量化后的角度变化 >= 1 才发送 `rotate_head`。
     std::uint8_t yHeadRot = 0;
     std::vector<int> lastPassengerIds;
+    std::array<ItemStack, static_cast<std::size_t>(EquipmentSlot::Count)>
+        lastEquipment{};
     int tickCount = 0;
     int teleportDelay = 0;
     std::uint64_t lastSeenGeneration = 0;
@@ -205,6 +211,8 @@ private:
   void sendEntityChanges(const Entity &, TrackedEntity &);
   void sendEntityDataValues(int entityId,
                             std::span<const EntityDataEntry> entries);
+  void sendEntityEquipment(const LivingEntity &, TrackedEntity &,
+                           bool initial);
   void sendPassengers(const Entity &, TrackedEntity &);
   // 仅刷新可用区块集合；Play 阶段的视野数据包必须由 join() 在强制登录包之后发送，
   // 绝不能在配置完成阶段提前触发。
@@ -246,6 +254,7 @@ private:
   bool awaitingKnownPacks_ = false, finishSent_ = false,
        teleportPending_ = true;
   bool sneaking_ = false;
+  int gameMode_ = 1;
   std::uint64_t configuredBlockTagRevision_ = 0;
   Bytes input_;
   std::vector<OutPacket> output_;

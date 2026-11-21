@@ -464,8 +464,61 @@ void testRoundTrip() {
               item.motion == std::array<double, 3>{0.125, 0.0, -0.125} &&
               item.age == 17 && item.pickupDelay == 200 &&
               item.health == 5 && item.itemId == "minecraft:stone" &&
-              item.itemCount == 3,
+              item.itemCount == 3 && !item.thrower.has_value() &&
+              !item.owner.has_value(),
           "official item fields round-trip");
+
+  // Thrower and Owner UUID round-trip through ItemEntityData chunk codec.
+  ItemEntityData owned = itemFixture({5, 6, 7, 8}, -13.5);
+  owned.thrower = std::array<std::int32_t, 4>{101, 102, 103, 104};
+  owned.owner = std::array<std::int32_t, 4>{201, 202, 203, 204};
+  nbt::RootTag ownedRoot = entity_codec::emptyEntityRoot(-1, -1);
+  std::string ownedErr;
+  const std::array ownedRecords{EntityRecord{owned}};
+  require(patchEntitySequence(ownedRoot, ownedRecords, ownedErr), ownedErr);
+  const DecodedEntityChunk ownedDecoded =
+      decodeEntityChunk(encodeEntityChunk(ownedRoot));
+  const auto ownedItems = project<ItemEntityData>(ownedDecoded);
+  require(ownedDecoded.status == DecodeStatus::Ok && ownedItems.size() == 1 &&
+              ownedItems[0].thrower == owned.thrower &&
+              ownedItems[0].owner == owned.owner,
+          "item Thrower and Owner UUIDs round-trip in ItemEntityData");
+
+  // Thrower and Owner UUID round-trip through general entity NBT codec & snapshot.
+  {
+    World itemWorld;
+    itemWorld.loadChunk(0, 0);
+    auto itemEnt = std::make_shared<ItemEntity>(
+        itemWorld, Vec3{4.5, 64.0, 4.5}, itemStack("minecraft:diamond", 2));
+    itemEnt->uuid = {301, 302, 303, 304};
+    itemEnt->thrower = std::array<std::int32_t, 4>{401, 402, 403, 404};
+    itemEnt->owner = std::array<std::int32_t, 4>{501, 502, 503, 504};
+    itemWorld.addEntity(itemEnt);
+
+    const auto snap = itemWorld.snapshotChunkItemEntities(0, 0);
+    require(!snap.hasUnsupported && snap.records.size() == 1, snap.detail);
+    const auto *snapItem = std::get_if<ItemEntityData>(&snap.records[0].payload);
+    require(snapItem && snapItem->thrower == itemEnt->thrower &&
+                snapItem->owner == itemEnt->owner,
+            "snapshotChunkItemEntities preserves Thrower and Owner");
+
+    std::string genErr;
+    const std::vector<const Entity *> roots{itemEnt.get()};
+    const auto genBytes = encodeGeneralEntityChunk(0, 0, roots, genErr);
+    require(!genBytes.empty(), "encodeGeneralEntityChunk item failed: " + genErr);
+    World restoredWorld;
+    restoredWorld.loadChunk(0, 0);
+    const auto genDecoded = decodeGeneralEntityChunk(restoredWorld, genBytes);
+    require(genDecoded.status == DecodeStatus::Ok &&
+                genDecoded.roots.size() == 1,
+            genDecoded.detail);
+    const auto *restoredItem =
+        dynamic_cast<const ItemEntity *>(genDecoded.roots[0].get());
+    require(restoredItem && restoredItem->thrower == itemEnt->thrower &&
+                restoredItem->owner == itemEnt->owner,
+            "general entity codec preserves ItemEntity Thrower and Owner");
+  }
+
   std::string error;
   require(patchEntityItems(root, {}, {}, error) && error.empty(),
           "empty entity snapshot patches");
@@ -474,10 +527,15 @@ void testRoundTrip() {
 }
 void testRejections() {
   nbt::RootTag unknown = fixture();
-  add(unknown.value.compound["Entities"].list[0], "Owner", number(11, 0));
+  add(unknown.value.compound["Entities"].list[0], "UnknownField", number(11, 0));
   require(decodeEntityChunk(encodeEntityChunk(unknown)).status ==
               DecodeStatus::Unsupported,
           "unknown entity fields are rejected");
+  nbt::RootTag badOwner = fixture();
+  add(badOwner.value.compound["Entities"].list[0], "Owner", number(11, 0));
+  require(decodeEntityChunk(encodeEntityChunk(badOwner)).status ==
+              DecodeStatus::Unsupported,
+          "malformed item Owner UUID array is rejected");
   nbt::RootTag nondefault = fixture();
   nondefault.value.compound["Entities"].list[0].compound["Air"].number = 299;
   require(decodeEntityChunk(encodeEntityChunk(nondefault)).status ==

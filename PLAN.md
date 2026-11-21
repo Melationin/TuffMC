@@ -126,8 +126,8 @@
   `WorldGenRegion` 增线程安全 `addFreshEntity(nbt::Tag)`（只写中心 `ProtoChunk::entities()`）与 `getTopNonCollidingPos`/`noCollision`；实现 `NoiseBasedChunkGenerator::spawnOriginalMobs` 与 `NaturalSpawner::spawnMobsForChunkGeneration`（群系取点、几何循环、4 次游走、坐标夹紧、`CHUNK_GENERATION`）；主线程经 `promoteProtoToWorld`/`installGeneratedProtoChunk`/`installLoaded` 物化实体。
   依据 `ChunkPyramid.java:38`、`ChunkStatusTasks.java:159-203`、`NoiseBasedChunkGenerator.java:490-498`、`NaturalSpawner.java:369-449`。执行 G-01…G-05；并行 worker 不得写 `World::entities`，保持 `writeRadius=0`。
 
-- **S-3b 区块生成期 SPAWN 的光照前置（默认路径已解决）**
-  默认 `asyncWorldGenLight` 已改为 `false`：`Light` 阶段在生成 worker 内联算光，`SPAWN` 能读到本区块亮度，区块生成期默认产出 CREATURE。显式开启 async（服务端 `--async-worldgen-light`、基准 `--async-light`）时 `SPAWN` 仍读不到光照、亮度门槛规则 fail-closed，`worldgen_spawn_stage` 有可观察计数与日志；把 SPAWN 推迟到主线程光照发布之后仍属后续工作，未完成前不得声称显式 async 模式可用。
+- **S-3b 区块生成期 SPAWN 的光照前置（天空柱亮度回退 + 默认恢复异步光照）**
+  恢复 `asyncWorldGenLight = true` 为服务端/调度器/管线默认（`Light` 阶段异步投递给 `LightService`，不阻塞生成 worker；`--sync-worldgen-light` / `--sync-light` 仍保留内联算光）。在 `WorldGenRegion::lightAt` 中：已有真实光照（`isLightCorrect()` 区段或 `PrecomputedChunkLight`）直接返回精确值；未计算时，`Block` 返回 `0`，`Sky` 在 `!skyLightEnabled`（Nether/End 关闭天空光时）返回 `0`，否则读取 `WorldSurface` 高度图并自顶向下按方块光学衰减（`LightOpticalTable` / `lightPropertiesOf`）做零开销垂直天空柱估算（露天草地/短草=15、薄树叶>8、石顶洞穴=0）。`SPAWN` 在默认异步模式下正常产出 `CREATURE` 生物，无需等待完整光照计算。
 
 - **S-4 运行期自然刷怪与清除**
   实现 `PotentialCalculator`、`LocalMobCapCalculator`、`SpawnState` 与 `NaturalSpawner` 的 `createState`/`getFilteredSpawningCategories`/`spawnForChunk`/`spawnCategoryFor{Chunk,Position}`；在 `World::tick` 的既有顺序（方块刻/流体刻 → `tickChunks` → 区块广播 → 方块事件 → `tickEntities`）中接入，`Mob::tick` 前执行 `checkDespawn`。

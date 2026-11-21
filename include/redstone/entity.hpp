@@ -57,6 +57,10 @@ enum class DamageKind {
   GenericKill
 };
 
+struct DamageSource;
+class LivingEntity;
+class ServerPlayer;
+
 /// 实体移动发起方类型，用于区分自身位移与活塞/潜影盒等外部推动，决定粘滞减速与推挤限幅逻辑。
 enum class MoverType : std::uint8_t {
   Self = 0,
@@ -181,6 +185,7 @@ public:
   virtual void tick(World &world) = 0;
   virtual bool fireImmune() const;
   virtual bool hurt(World &world, DamageKind kind, float damage);
+  virtual bool hurtServer(World &world, const DamageSource &source, float damage);
   virtual bool causeFallDamage(World &world, double fallDistance,
                                float damageMultiplier, DamageKind kind);
   virtual void checkFallDamage(World &world, double ya, bool onGroundNow);
@@ -553,6 +558,11 @@ public:
   void tick(World &world) override;
   bool fireImmune() const override;
   bool hurt(World &world, DamageKind kind, float damage) override;
+  void playerTouch(World &world, ServerPlayer &player);
+  void setThrower(const Entity *e) {
+    thrower = e ? std::optional<EntityUuid>{e->uuid} : std::nullopt;
+  }
+  void setTarget(std::optional<EntityUuid> target) { owner = target; }
   bool isItemEntity() const override { return true; }
   bool isPickable() const override { return true; }
   double getBlockPosBelowOffset() const override { return 0.999999; }
@@ -563,6 +573,8 @@ public:
   int pickupDelay = 0;
   int health = 5;
   float bobOffs = 0;
+  std::optional<EntityUuid> thrower;
+  std::optional<EntityUuid> owner;
 
 private:
   void setFluidMovement(double multiplier);
@@ -584,12 +596,22 @@ public:
   bool fireImmune() const override { return true; }
   bool isPickable() const override { return !isRemoved(); }
   void syncDataFields() override;
+  void setOwner(const LivingEntity *owner);
+  void setOwnerUuid(std::optional<EntityUuid> id) { ownerUuid_ = id; }
+  const std::optional<EntityUuid> &ownerUuid() const noexcept {
+    return ownerUuid_;
+  }
+  LivingEntity *getOwner(World &world) const;
 
   static constexpr int defaultFuse = 80;
   int fuse = defaultFuse;
   float explosionPower = 4.0f;
   BlockState blockState = defaultState("tnt");
   bool usedPortal = false;
+
+private:
+  int ownerId_ = 0;
+  std::optional<EntityUuid> ownerUuid_;
 };
 
 /// 下落方块实体（`minecraft:falling_block`），用于沙子、砾石、混凝土粉末、铁砧等方块的重力下落与落地放置/掉落。
