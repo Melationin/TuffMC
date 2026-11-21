@@ -4542,3 +4542,49 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 未做真实 26.1 服务端差分。
 
 实现提交：`b55e58f`。
+
+
+## 2026-11-21 生物生成 S-5：CustomSpawner 与 finalizeSpawn 细化
+
+**范围**
+
+按 `docs/spawn/mob_spawning_plan.md` 阶段 S-5 交付主世界 `CustomSpawner`（流浪商人/巡逻队/幻翼/猫/村庄围攻）与 `finalizeSpawn` 细化（幼体/史莱姆尺寸/蜘蛛骑士/鸡骑士/NBT 往返）；VillageSiege 明确未实现。未做 AI、群系变体、难度装备与真实 26.1 差分。
+
+**源码依据**
+
+- `ServerLevel.java:475-485`、`ServerChunkCache.java:372-411`、`WanderingTraderSpawner.java`、`PatrolSpawner.java`、`PhantomSpawner.java`、`CatSpawner.java`、`VillageSiege.java`。
+- `GameRules.java`（SPAWN_PATROLS / SPAWN_PHANTOMS / SPAWN_WANDERING_TRADERS）、`GameRuleRegistryFix`（doPatrolSpawning / doInsomnia / doTraderSpawning）。
+- `Mob.finalizeSpawn` 与 `AgeableMob`/`Zombie`/`Spider`/`Slime`/`MagmaCube` 覆写、`DifficultyInstance.java:44-63`。
+
+**改动文件**
+
+- 新增 `include/redstone/worldgen/custom_spawners.hpp`、`src/worldgen/custom_spawners.cpp`、`tests/custom_spawner_tests.cpp`。
+- 规则与 tick：`storage.hpp`/`storage.cpp`、`engine.hpp`、`server_worlds.cpp`、`random_tick_world.cpp`（随机刻之后；提前 return 分支也执行）。
+- finalizeSpawn：`entity/mob.hpp`/`mob.cpp`、`entity_codec_general.cpp`、`entity/player.hpp`/`player.cpp`（`timeSinceRest` 受限替代）、`engine_types.hpp`（`DifficultyInstance` 基础下界）。
+- 谓词/构建：`worldgen/spawn_placement.cpp`（phantom/trader 类型）、`CMakeLists.txt`（源文件、测试目标、重型测试的 `PROCESSORS` 槽位）。
+- 既有测试适配：`tests/natural_spawner_tests.cpp`（关闭 CustomSpawner；N-02 A 侧范围改为 x<64）、`tests/mob_spawning_tests.cpp`（支持表 55→58）。
+- 文档：`docs/spawn/mob_spawning_implementation.md` S-5 章节。
+
+**实现要点**
+
+- 三个新规则默认 true，`game_rules.dat` 读写保留未知字段，旧 `level.dat` 映射；World 注入运行期字段。
+- `World::tickCustomSpawners(spawnEnemies)` 位于随机刻之后；`spawnMobs` 为总开关；`CustomSpawnerStats` 记录计时/尝试/成功/逐原因拒绝/lastTickNs。
+- WanderingTrader：1200/24000/spawnChance 25（上限 75）、1/10 gate、Meeting POI、48 格搜索、1 商人 + 2 羊驼、despawnDelay 48000。
+- Patrol：12000+rand(1200)、白天、1/5、24–47 格、2–5 名掠夺者、`spawnEnemies`/和平拒绝。
+- Phantom：(60+rand60)×20、skyDarken/天空暴露/难度/`timeSinceRest` 72000 阈值、1–4 只、玩家上方。
+- Cat：1200 周期，已占用床 POI 32 格受限替代 + swamp_hut 真实判定；VillageSiege 只计数/一次性日志，不生成僵尸。
+- finalizeSpawn：`SpawnGroupData`（provided/isBaby/babyChance/groupSize/canSpawnJockey），AgeableMob 5%、Zombie 5% 幼体 + 0.25% 鸡骑士、Spider 1% 骷髅骑士、Slime/MagmaCube 尺寸 1/2/4 与生命/速度/攻击/护甲同步、逐品种幼体碰撞箱；`Age/IsBaby/Size/DespawnDelay` NBT 往返。自然刷怪与生成期循环现在跨组成员传递 `SpawnGroupData`。
+
+**测试与构建**
+
+- Release 构建通过；`custom_spawner` 0.1 s 通过（规则持久化/门控、三类 spawner、Cat/VillageSiege、finalizeSpawn 统计收敛与 NBT 往返）。
+- 完整 CTest **70/70**（`ctest -j8` 与串行均稳定通过；`ctest -j24` 在本机 24 逻辑核上偶发 worldgen/网络等待超时，属测试过订阅，已在文档记录）。
+- 既有 N-01～N-07、E-01～E-05、worldgen/natural spawner 全部通过。
+
+**明确没有做**
+
+- VillageSiege 状态机、wandering_trader SavedData、巡逻队长旗帜与 AI、`CAN_PILLAGER_PATROL_SPAWN` 环境属性、Cat 的村庄 DistanceTracker。
+- `DifficultyInstance` 的 inhabitedTime/月相；群系变体与难度装备（装备持久化仍显式拒绝）；Spider 药水效果、Zombie `canBreakDoors`、逐品种幼体尺寸复核、customSpawner 状态存档。
+- 未做真实 26.1 服务端差分；结论为源码对照 + C++ 回归。
+
+实现提交：`792c5ff`；默认同步生成光照提交：`b55e58f`。
