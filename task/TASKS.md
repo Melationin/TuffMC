@@ -4434,3 +4434,43 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 未跑真实 26.1 服务端差分；生成期刷怪吞吐未测（S-6）。
 
 实现提交：`c65d90f`。
+
+
+## 2026-11-21 生物生成 S-4：运行期自然刷怪与清除
+
+**范围**
+
+按 `docs/spawn/mob_spawning_plan.md` 阶段 S-4 交付运行期 `NaturalSpawner`（全局/局域上限、势能电荷、结构/群系刷怪表、24 格禁刷圈、400 tick 周期、难度/规则门控）并接入 `World::tickChunks` 的随机刻之前；`checkDespawn` 已由 S-1 接入 `tickEntities`，本阶段未改其顺序。S-5 的 `CustomSpawner` 未领取。
+
+**源码依据**
+
+- `NaturalSpawner.java:64-367,449-543`、`PotentialCalculator.java`、`LocalMobCapCalculator.java`、`ServerChunkCache.java:320-430`、`ChunkMap.java:931-1025`、`ServerLevel.java:1865-1869`、`MobCategory.java`、`Util.shuffle`。
+
+**改动文件**
+
+- `include/redstone/worldgen/natural_spawner.hpp`、`src/worldgen/natural_spawner.cpp`：运行期 API 与 `World::tickNaturalSpawning`。
+- `include/redstone/engine.hpp`：`spawnMobs`/`spawnMonsters`/`spawnRegistries`、`NaturalSpawnStats`、scratch 与复用缓冲接口。
+- `src/engine/random_tick_world.cpp`：`tickChunks` 最前面刷怪；候选/计数改为复用缓冲。
+- `src/engine/chunk_storage.cpp`：移动构造迁移运行期状态并析构 scratch；`src/server_worlds.cpp`：注入规则与注册表。
+- 新增 `tests/natural_spawner_tests.cpp`（CTest `natural_spawner`）；`CMakeLists.txt`、`docs/spawn/mob_spawning_implementation.md`。
+
+**测试与构建**
+
+- Release 构建通过；完整 CTest **69/69 通过**；`natural_spawner` 0.56–0.80 s，重复 10 次一致。
+- N-01：暗室 200 tick 收敛到 71（上限 70 + 单批簇余量 4 内），随后 60 tick 不增长；预置 70 只 0 新增；持久化怪不占上限。
+- N-02：A 满 70 后 A 区 0 新增、B 区新增 61、旁观者区 0。
+- N-03：同点 +INF、近距压制、拉远恢复；soul_sand_valley 与 plains 对照。
+- N-04：CREATURE 仅在 `gameTime%400==0` 产出；PEACEFUL / `spawnMonsters=false` / `spawnMobs=false` 门控。
+- N-05：玩家/世界出生点 24 格圈恒 0；28+ 格恢复；非 EntityTicking 区块跳过并计数。
+- N-06：同 tick 新增 Mob 已 tick、`randomTickSpeed=0` 仍刷怪、无玩家 1000 tick 0 state/0 候选（约 14 ns/tick）。
+- N-07：异步光照未发布区块跳过并计数、不崩溃；发布后暗室刷怪；插火把后暗室体积停刷。
+- 性能（C++ 夹具）：1 玩家达上限稳态 81–99 µs/tick，低于 0.3 ms 目标；无玩家 13–17 ns/tick。
+
+**明确没有做 / 已知限制**
+
+- `inhabitedTime`/`tickThunder`、天气/月相/`skyDarken` 自动推进、`DifficultyInstance` 传参、`Mob` 逐品种簇上限合并未做。
+- `createState` 用 `isChunkLoaded` 近似 FULL；EntityTicking 用 `entityTickPositionReady` + 默认世界边界近似；`LocalMobCapCalculator` 不缓存区块→玩家列表（O(P) 现算）。
+- 运行期光照门控依赖 `LightService` 已发布；离线/同步夹具缺失亮度仍按未照明=0（S-2 语义）。
+- 未跑真实 26.1 服务端差分；S-3b（异步光照下区块生成期不产出）仍未修复。
+
+实现提交：`d98798c`。
