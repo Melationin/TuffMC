@@ -4394,3 +4394,43 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 未跑真实 26.1 服务端差分。
 
 实现提交：`d055462`。
+
+
+## 2026-11-21 生物生成 S-3：区块生成期 SPAWN
+
+**范围**
+
+按 `docs/spawn/mob_spawning_plan.md` 阶段 S-3 交付 `WorldGenRegion` 生成期能力、`NoiseBasedChunkGenerator::spawnOriginalMobs`、`NaturalSpawner::spawnMobsForChunkGeneration` 与主线程物化；未领取运行期 `NaturalSpawner`（S-4）。
+
+**源码依据**
+
+- `NoiseBasedChunkGenerator.java:490-498`、`NaturalSpawner.java:369-465`、`ChunkStatusTasks.java:159-203`、`WorldGenRegion.java`、`ChunkGenerator.getMobsAt`、`Heightmap`、`SpawnPlacements`。
+- 并行安全边界：`writeRadius=0`、`Light -> Spawn -> Full` 内联链、worker 不碰 `World::entities`。
+
+**改动文件**
+
+- 新增 `include/redstone/worldgen/natural_spawner.hpp`、`src/worldgen/natural_spawner.cpp`、`tests/worldgen_spawn_stage_tests.cpp`。
+- `worldgen/chunk_generator.hpp/.cpp`：`SpawnContext`（原子打包）、`WorldGenRegion` 的 `addFreshEntity`/`getBiome`/`getTopNonCollidingPos`/`noCollision`/`containsAnyLiquid`/区域亮度。
+- `noise_chunk_generator.hpp/.cpp`：`seaLevel()` 与 `spawnOriginalMobs`（门控、群系取点、`setDecorationSeed`）。
+- `spawn_placement.hpp/.cpp`、`mobs_at.hpp/.cpp`：区域版判定入口、`WeightedSpawnList::getRandom(RandomSource&)`。
+- `entity/mob.hpp/.cpp`、`entity.hpp`、`world_entities.cpp`、`internal.hpp`：无 `World` 的 `createMob`/`finalizeSpawn` 重载与公开 `generateEntityUuid()`。
+- `engine/chunk_storage.cpp`：`installGeneratedProtoChunk` 解码并注册生成期实体；`world_chunk_manager/residency_persistence.cpp`：`installLoaded` 合并生成期标签；`server_worlds.cpp`：启动注入 `SpawnContext`。
+- `CMakeLists.txt`、`docs/spawn/mob_spawning_implementation.md`；`tests/world_chunk_manager_tests.cpp` 的旧「一律拒绝 entities」断言改为「拒绝结构非法标签」。
+
+**测试与构建**
+
+- Release 构建通过；完整 CTest **68/68 通过**（`worldgen_spawn_stage` 17.7 s）。
+- G-01：`disableMobGeneration` / `spawn_mobs=false` 时实体恒空；async 光照下 8×8 区块实体为 0、缺光照计数 64，并有一次性日志。
+- G-02：64 区块内联光照下 5 个区块产出 7 只 CREATURE，类型均在对应群系 CREATURE 表内；同 seed 重生成坐标/朝向/类型一致。
+- G-03：坐标夹紧在中心区块、AABB 0 碰撞、脚下可支撑；`hasCeiling` 合成列取严格低于天花板的 Y。
+- G-04：8 线程 ×10 轮（含取消/重提）0 失败、0 越界写邻居。
+- G-05：`installGeneratedProtoChunk` 与 `WorldChunkManager` 撤票卸载/重载均恢复实体数量与类型。
+
+**明确没有做 / 已知限制**
+
+- **默认 `asyncWorldGenLight=true` 下 `SPAWN` 读不到本区块光照，区块生成期不产出 CREATURE**；当前只做可观察 fail-closed（计数 + 日志 + async 测试），已在 `PLAN.md` 登记 S-3b。修复需把 SPAWN 推迟到光照发布之后或生成期同步算光。
+- worker 只使用编译期方块标签快照，不读数据包级标签；`Mob::checkSpawnRules` 尚未与 `SpawnPlacements` 合并（S-4）。
+- `EntityType.spawnDimensionsScale` 仍硬编码 slime/magma_cube=4；谓词随机流用派生种子，非 `worldgen_region_random`。
+- 未跑真实 26.1 服务端差分；生成期刷怪吞吐未测（S-6）。
+
+实现提交：`c65d90f`。
