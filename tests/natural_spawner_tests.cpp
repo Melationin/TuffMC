@@ -191,6 +191,10 @@ void testN01GlobalCap() {
   // (a) 暗室平板：持续 tick 到上限后停刷。
   {
     World world(-64, 320);
+    // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+    world.spawnPatrols = false;
+    world.spawnPhantoms = false;
+    world.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     std::vector<std::pair<int, int>> chunks;
@@ -235,6 +239,10 @@ void testN01GlobalCap() {
   // (b) 预置满上限：0 新增。
   {
     World world(-64, 320);
+    // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+    world.spawnPatrols = false;
+    world.spawnPhantoms = false;
+    world.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     std::vector<std::pair<int, int>> chunks;
@@ -259,6 +267,10 @@ void testN01GlobalCap() {
   // (c) 持久化怪不计入全局上限。
   {
     World world(-64, 320);
+    // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+    world.spawnPatrols = false;
+    world.spawnPhantoms = false;
+    world.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     std::vector<std::pair<int, int>> chunks;
@@ -292,6 +304,10 @@ void testN01GlobalCap() {
 // ===========================================================================
 void testN02LocalCap() {
   World world(-64, 320);
+  // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+  world.spawnPatrols = false;
+  world.spawnPhantoms = false;
+  world.spawnWanderingTraders = false;
   world.spawnRegistries = gRegistries;
   world.setDifficulty(Difficulty::Normal);
   std::vector<std::pair<int, int>> chunks;
@@ -326,9 +342,11 @@ void testN02LocalCap() {
 
   world.naturalSpawnStats.reset();
   runTicks(world, 200);
-  // 「A 旁」只统计距 B >= 128 的 A 专属区域（x < 80，即区块 0..4）：
-  // 位于两名玩家 128 格交集内的区块按原版规则只要 B 未满就可以刷怪。
-  const std::size_t newNearA = countMobsInXRange(world, 0.0, 80.0) - 70;
+  // 「A 旁」只统计 A 专属且不会被 overlap 区块漂移污染的 x < 64。
+  // 区块 0..3 的中心距 B > 128（A 专属，且 A 满额），区块 4 也 A 专属；
+  // 区块 5 起进入 A/B 128 格交集（B 未满即可刷怪），其 spawnCategoryForPosition
+  // 的组内漂移最多把 x=80 的起点降到 65，因此 x < 64 不会计入 overlap 漂移。
+  const std::size_t newNearA = countMobsInXRange(world, 0.0, 64.0) - 70;
   const std::size_t newNearB = countMobsInXRange(world, 160.0, 400.0);
   const std::size_t newNearC = countMobsInXRange(world, 400.0, 600.0);
   require(newNearA == 0,
@@ -368,6 +386,10 @@ void testN03Potential() {
   // (b) 灵魂沙峡谷群系：createState 记录现存 enderman 的电荷。
   {
     World world(-64, 320);
+    // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+    world.spawnPatrols = false;
+    world.spawnPhantoms = false;
+    world.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     std::vector<std::pair<int, int>> chunks = {{2, 2}};
@@ -406,6 +428,10 @@ void testN03Potential() {
   // (c) 无 spawn_costs 的群系（plains）不受势能预算限制。
   {
     World world(-64, 320);
+    // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+    world.spawnPatrols = false;
+    world.spawnPhantoms = false;
+    world.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     std::vector<std::pair<int, int>> chunks = {{2, 2}};
     prepareChunks(world, chunks, -63, Blocks::STONE, "minecraft:plains");
@@ -435,6 +461,10 @@ bool categoryIncluded(const std::vector<MobCategory> &categories,
 
 void testN04CategoryGating() {
   World world(-64, 320);
+  // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+  world.spawnPatrols = false;
+  world.spawnPhantoms = false;
+  world.spawnWanderingTraders = false;
   world.spawnRegistries = gRegistries;
   world.setDifficulty(Difficulty::Normal);
   prepareChunks(world, {{0, 0}}, -63, Blocks::STONE, "minecraft:plains");
@@ -482,6 +512,10 @@ void testN04CategoryGating() {
 
 void testN04RuleAndDifficultyGates() {
   World world(-64, 320);
+  // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+  world.spawnPatrols = false;
+  world.spawnPhantoms = false;
+  world.spawnWanderingTraders = false;
   world.spawnRegistries = gRegistries;
   std::vector<std::pair<int, int>> chunks;
   for (int chunkX = 0; chunkX <= 6; ++chunkX)
@@ -525,6 +559,10 @@ void testN04RuleAndDifficultyGates() {
 
 void testN04CreaturePeriod() {
   World world(-64, 320);
+  // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+  world.spawnPatrols = false;
+  world.spawnPhantoms = false;
+  world.spawnWanderingTraders = false;
   world.spawnRegistries = gRegistries;
   world.setDifficulty(Difficulty::Normal);
   std::vector<std::pair<int, int>> chunks;
@@ -585,6 +623,10 @@ void testN05Rings() {
   // (a) 玩家 24 格内恒不刷；加载 28 格外区块后恢复。
   {
     World world(-64, 320);
+    // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+    world.spawnPatrols = false;
+    world.spawnPhantoms = false;
+    world.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     prepareChunks(world, {{0, 0}}, -63, Blocks::STONE, "minecraft:plains");
@@ -604,6 +646,10 @@ void testN05Rings() {
   // (b) 世界出生点 24 格内不刷；移走后恢复。
   {
     World world(-64, 320);
+    // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+    world.spawnPatrols = false;
+    world.spawnPhantoms = false;
+    world.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     prepareChunks(world, {{2, 0}}, -63, Blocks::STONE, "minecraft:plains");
@@ -622,6 +668,10 @@ void testN05Rings() {
   // (c) 非 EntityTicking 区块不刷（entityTickPositionReady 的票据等价物）。
   {
     World world(-64, 320);
+    // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+    world.spawnPatrols = false;
+    world.spawnPhantoms = false;
+    world.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     std::vector<std::pair<int, int>> chunks;
@@ -653,6 +703,10 @@ void testN06OrderAndNoPlayer() {
   // (a) 刷怪在 tickChunks 最前面：同一 tick 内新增的 Mob 已被 tickEntities 推进。
   {
     World world(-64, 320);
+    // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+    world.spawnPatrols = false;
+    world.spawnPhantoms = false;
+    world.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     std::vector<std::pair<int, int>> chunks;
@@ -692,6 +746,10 @@ void testN06OrderAndNoPlayer() {
   // (b) 无玩家：0 次候选、0 次 state 构建、0 刷出。
   {
     World world(-64, 320);
+    // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
+    world.spawnPatrols = false;
+    world.spawnPhantoms = false;
+    world.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     prepareChunks(world, {{0, 0}}, -63, Blocks::STONE, "minecraft:plains");

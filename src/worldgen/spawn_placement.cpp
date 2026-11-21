@@ -882,6 +882,11 @@ SpawnPlacements::SpawnPlacements() {
   add("minecraft:pig", ground, ruleAnimal,
       HeightmapType::MotionBlockingNoLeaves,
       SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  add("minecraft:phantom", none,
+      [](const EntityType &t, World &w, const worldgen::WorldgenRegistries *,
+         EntitySpawnReason s, Pos p, Random &) {
+        return checkMobSpawnRules(t, w, s, p);
+      });
   add("minecraft:piglin", ground, rulePiglin);
   add("minecraft:pillager", ground, rulePatrollingMonster);
   add("minecraft:polar_bear", ground, rulePolarBear,
@@ -906,9 +911,17 @@ SpawnPlacements::SpawnPlacements() {
   add("minecraft:stray", ground, ruleStray);
   add("minecraft:strider", SpawnPlacementType::InLava, ruleStrider,
       HeightmapType::MotionBlockingNoLeaves, SpawnRegionRule::Strider);
+  add("minecraft:trader_llama", none, ruleAnimal,
+      HeightmapType::MotionBlockingNoLeaves,
+      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
   add("minecraft:tropical_fish", water, ruleTropicalFish);
   add("minecraft:turtle", ground, ruleTurtle,
       HeightmapType::MotionBlockingNoLeaves, SpawnRegionRule::Turtle);
+  add("minecraft:wandering_trader", ground,
+      [](const EntityType &t, World &w, const worldgen::WorldgenRegistries *,
+         EntitySpawnReason s, Pos p, Random &) {
+        return checkMobSpawnRules(t, w, s, p);
+      });
   add("minecraft:witch", ground, checkMonsterSpawnRules);
   add("minecraft:wither_skeleton", ground, checkMonsterSpawnRules);
   add("minecraft:wolf", ground,

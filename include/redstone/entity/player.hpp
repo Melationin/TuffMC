@@ -92,6 +92,10 @@ public:
   bool spectator = false;
   bool mayBuild = true;
   int sleepCounter = 0;
+  // S-5：TIME_SINCE_REST 统计的受限替代（本仓库没有 stats 系统）。
+  // 语义对照 ServerPlayer.tick 的 awardStat(Stats.TIME_SINCE_REST)：
+  // 非睡眠状态每 tick +1，startSleeping 归零。
+  std::int64_t timeSinceRest = 0;
   int totalExperience = 0;
   int experienceLevel = 0;
   int takeXpDelay = 0;

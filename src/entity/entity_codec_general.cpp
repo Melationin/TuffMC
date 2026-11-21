@@ -458,6 +458,18 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
     // 额外持久化它（原版读取存档时会忽略未知字段），偏差已记入 docs S-1「未实现/偏差」。
     addTag(tag, "NoActionTime",
            intTag(2, std::clamp(mob->noActionTime, -32768, 32767)));
+    // S-5：AgeableMob.age / Zombie.IsBaby 的等价持久化。原版 AgeableMob 存 Age，
+    // Zombie 存 IsBaby；这里两者都写，读取端按品种取用。
+    if (mob->getAge() != 0)
+      addTag(tag, "Age", intTag(3, mob->getAge()));
+    if (mob->isBaby() && isZombieFamilyMobType(mob->typeName()))
+      addTag(tag, "IsBaby", intTag(1, 1));
+    // Slime.size：原版存 Size，读取时 +1；这里直接存实际尺寸并在读取端直接使用。
+    if (mob->typeName() == "minecraft:slime" ||
+        mob->typeName() == "minecraft:magma_cube")
+      addTag(tag, "Size", intTag(3, mob->getSize()));
+    if (mob->getDespawnDelay() != 0)
+      addTag(tag, "DespawnDelay", intTag(3, mob->getDespawnDelay()));
     // 拴绳只保存布尔标记：S-1 没有绳的物理连接，保存一个假的行位置只会丢失真实语义。
     if (mob->isLeashed())
       addTag(tag, "Leashed", intTag(1, 1));
@@ -819,7 +831,8 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
         "Fire", "fall_distance", "Air", "PortalCooldown", "Invulnerable",
         "NoGravity", "Silent", "Invisible", "CustomName",
         "CustomNameVisible", "PersistenceRequired", "NoAI", "LeftHanded",
-        "NoActionTime", "CanPickUpLoot", "Leashed", "Passengers"};
+        "NoActionTime", "CanPickUpLoot", "Leashed", "Passengers",
+        "Age", "IsBaby", "Size", "DespawnDelay"};
     for (const auto &[name, value] : tag.compound) {
       (void)value;
       if (!allowed.contains(name)) {
@@ -835,6 +848,15 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
       return out;
     }
     mob->setSpawnReason(EntitySpawnReason::Load);
+    // 先恢复尺寸/年龄，再恢复 Health（Health 会被 maxHealth 钳制）。
+    if (auto size = integerField(tag, "Size"))
+      mob->setSize(static_cast<int>(*size), true);
+    if (auto age = integerField(tag, "Age"))
+      mob->setAge(static_cast<int>(*age));
+    else if (auto baby = integerField(tag, "IsBaby"))
+      mob->setBaby(*baby != 0);
+    if (auto delay = integerField(tag, "DespawnDelay"))
+      mob->setDespawnDelay(static_cast<int>(*delay));
     if (auto health = realField(tag, "Health"))
       mob->setHealth(static_cast<float>(*health));
     if (auto p = integerField(tag, "PersistenceRequired"))

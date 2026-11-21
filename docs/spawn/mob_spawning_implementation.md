@@ -1631,3 +1631,329 @@ done
 | 69/69 全量回归、10/10 轮 7 目标压测 | **C++ 回归** |
 | 与原版 26.1 等价 | **未验证**（未做真实服务端差分） |
 | 默认配置下区块生成期刷怪可用 | **不可用**（S-3b，见 2.4） |
+
+
+---
+
+# 生物生成 S-5 实施记录（CustomSpawner 与 finalizeSpawn 细化）
+
+> **状态**：S-5 已实现（VillageSiege 为显式未实现）。本文只描述 **当前已实现边界**；
+> 未实现项逐条列出，不写成已完成。
+> **依据**：只读 26.1 Java 源码 /home/zhddsj/cpp/net/minecraft 与导出数据包
+> assets/worldgen26_1。
+> **结论分级**（同 AGENTS.md 第 2 节最后一条）：
+> - 「源码对照」= 逐方法/逐公式对照 26.1 Java 源码，但未与原版服务端做运行时差分；
+> - 「C++ 回归」= 由 custom_spawner / natural_spawner CTest 硬断言或统计收敛覆盖；
+> - 「未做差分」= 没有跑过真实 26.1 服务端对照，**不能**声称原版等价。
+
+## 1. S-5 交付边界一览
+
+| 子项 | 交付 | 覆盖级别 |
+|---|---|---|
+| 1. 三个 GameRule | WorldGameRules::spawnPatrols/spawnPhantoms/spawnWanderingTraders + game_rules.dat 读写 + 旧 level.dat 映射 | 源码对照 + C++ 回归 |
+| 2. World 运行期字段与注入 | spawnPatrols/spawnPhantoms/spawnWanderingTraders，由 ServerWorldSet::open 注入 | 源码对照 |
+| 3. World::tickCustomSpawners | 位于 tickChunks 随机刻之后；randomTickSpeed==0 的提前返回路径也执行；spawnMobs 总门控 | 源码对照 + C++ 回归 |
+| 4. 可观察统计 | CustomSpawnerStats（计时/尝试/成功/逐原因拒绝/最后耗时） | C++ 回归 |
+| 5. WanderingTraderSpawner | 1200/24000/25 计时、1/10 gate、meeting POI、48 格位置搜索、1 商人 + 2 羊驼、despawn 48000 | 源码对照 + C++ 回归 |
+| 6. PatrolSpawner | 12000+rand(1200) 周期、白天、1/5 概率、24..47 格、2..5 格掠夺者、难度组大小 | 源码对照 + C++ 回归 |
+| 7. PhantomSpawner | (60+rand60)*20 周期、skyDarken/天空暴露/难度/TIME_SINCE_REST 72000 阈值、1..4 只、夜间上方 20..34 格 | 源码对照 + C++ 回归 |
+| 8. CatSpawner | 1200 周期、8..31 格、村庄（已占用床 POI）与 swamp_hut 两条真实判定 | 源码对照 + C++ 回归（村庄路径） |
+| 9. VillageSiege | 显式未实现：计数 + 每进程一次日志，绝不生成僵尸 | C++ 回归（负断言） |
+| 10. SpawnGroupData | 值类型 + provided 位；AgeableMob 5%、Zombie 5% 幼体、组大小自增 | 源码对照 + C++ 回归 |
+| 11. Slime/MagmaCube 尺寸 | 1 << nextInt(3)（+0.5*special 加成）、尺寸/生命/速度/攻击/护甲/碰撞箱同步 | 源码对照 + C++ 回归 |
+| 12. Spider 1% 骷髅骑士 | 蜘蛛 finalizeSpawn 生成并骑乘 skeleton，真实进入 World | 源码对照 + C++ 回归 |
+| 13. Zombie 0.25% 鸡骑士 | 5% 幼体 * 5% 骑乘（先找附近未被骑乘的鸡，再新建鸡） | 源码对照 + C++ 回归 |
+| 14. 幼体尺寸与存档 | 逐品种幼体碰撞箱；Age/IsBaby/Size/DespawnDelay NBT 往返 | 源码对照 + C++ 回归 |
+| 15. 测试 | 新增 tests/custom_spawner_tests.cpp（CTest custom_spawner） | C++ 回归 |
+| 16. 文档 | 本节 | — |
+
+改动文件：
+
+- include/redstone/storage.hpp、src/storage.cpp：三个规则键与旧存档映射。
+- include/redstone/engine_types.hpp：DifficultyInstance（受限实现）。
+- include/redstone/engine.hpp：World 规则字段、customSpawners()、tickCustomSpawners、currentDifficultyAt。
+- include/redstone/worldgen/custom_spawners.hpp、src/worldgen/custom_spawners.cpp：五个 CustomSpawner 与统计。
+- src/engine/random_tick_world.cpp：tickChunks 在随机刻之后（含提前返回路径）调用。
+- include/redstone/entity/mob.hpp、src/entity/mob.cpp：SpawnGroupData、finalizeSpawn 分派、幼体/尺寸/骑士/despawn 计时。
+- src/entity/entity_codec_general.cpp：Age/IsBaby/Size/DespawnDelay 持久化。
+- include/redstone/entity/player.hpp、src/entity/player.cpp：timeSinceRest（stats 的受限替代）。
+- src/worldgen/spawn_placement.cpp：phantom/trader_llama/wandering_trader 的 26.1 注册项。
+- src/server_worlds.cpp：三个规则注入。
+- CMakeLists.txt：新增源文件与 custom_spawner CTest。
+- tests/custom_spawner_tests.cpp（新增）；tests/natural_spawner_tests.cpp、tests/mob_spawning_tests.cpp（S-5 适配）。
+
+## 2. 逐项实现说明
+
+### 2.1 三个 GameRule（子项 1~2）
+
+源码对照 GameRules.java 与 GameRuleRegistryFix.java:62-63：
+
+- 键名 minecraft:spawn_patrols / minecraft:spawn_phantoms /
+  minecraft:spawn_wandering_traders，默认 true。
+- game_rules.dat 读取：与既有规则相同的严格布尔校验（非 0/1 报错）。
+- 写回：只覆盖三个已建模键；未知规则键与顶层未知字段原样保留。
+- 旧 level.dat 兼容：doPatrolSpawning -> spawn_patrols、
+  doInsomnia -> spawn_phantoms、doTraderSpawning -> spawn_wandering_traders
+  （GameRuleRegistryFix 的 renameAndFixField 映射）。
+- ServerWorldSet::open 把三值注入 World；运行期绝不重读 game_rules.dat。
+
+### 2.2 World::tickCustomSpawners（子项 3~4）
+
+- 对应 ServerLevel.tickCustomSpawners（ServerLevel.java:475-485）与
+  ServerChunkCache.tickChunks（ServerChunkCache.java:372-411）：
+  customSpawners 段在 forEachBlockTickingChunk（随机刻）之后。
+- 因此 randomTickSpeed <= 0 或 randomTickingChunks_ 为空的提前返回分支里也先调用
+  tickCustomSpawners，再 return；正常路径在随机刻循环结束后调用。
+- spawnMobs=false 时整段跳过（并计数 skippedSpawnMobsDisabled），与
+  ServerChunkCache 只在 doMobSpawning 为真时调用一致。
+- spawnEnemies 由调用方按 difficulty != Peaceful && spawnMobs && spawnMonsters
+  计算（ServerLevel.isSpawningMonsters）。
+- 统计字段：ticks/skippedSpawnMobsDisabled/lastTickNs，以及每个 spawner 的
+  计时、尝试、成功与逐原因拒绝计数。模拟逻辑从不读取统计。
+
+### 2.3 WanderingTraderSpawner（子项 5）
+
+逐行对照 WanderingTraderSpawner.java：
+
+- tickDelay 初始 1200；归零后重置 1200，spawnDelay -= 1200；
+  spawnDelay 归零后重置 24000，spawnChance = clamp(chance + 25, 25, 75)，
+  以 nextInt(100) <= chance 判定；成功后 spawnChance 回落 25。
+- spawn()：任意存活玩家（原版 getRandomPlayer 不过滤旁观者）；无玩家返回 true
+  （计时照常推进，但不生成实体）；nextInt(10) != 0 返回 false。
+- referencePos = 玩家 48 格内最近的 Meeting POI（PoiStorage::findFirst），否则玩家位置。
+- findSpawnPositionNear：10 次在 reference ±48 内取 MOTION_BLOCKING_NO_LEAVES
+  高度 + isSpawnPositionOk。
+- hasEnoughSpace：spawnPos..spawnPos.offset(1,2,1) 的碰撞形状必须全为空
+  （用 shapes.hpp 的位置敏感 collisionShape）。
+- 群系标签 without_wandering_trader_spawns 拒绝。若 World::spawnRegistries 为空
+  （离线夹具），该标签无法判定，按不拒绝处理；生产路径由 server_worlds 始终注入
+  注册表，因此不会静默跳过真实数据包判定。
+- 生成 1 名 wandering_trader + 两次 tryToSpawnLlamaFor（半径 4），
+  羊驼 setLeashed(true)（只持久化布尔标记）；商人 setDespawnDelay(48000)。
+- despawn 计时在 Mob::tick 中逐刻递减，归零 discard。
+
+### 2.4 PatrolSpawner（子项 6）
+
+逐行对照 PatrolSpawner.java：
+
+- nextTick 归零后 += 12000 + nextInt(1200)；只在 spawnEnemies &&
+  spawn_patrols 时运行。
+- isBrightOutside = !dimension.hasFixedTime && skyDarken < 4。
+- nextInt(5) != 0 拒绝；随机选玩家后再判旁观者。
+- isCloseToVillage 用受限替代（见 2.10）；x/z = (24+nextInt(24)) * ±1。
+- hasChunksAt(spawnPos ±10) 用 chunksLoadedAround（逐区块 isChunkLoaded）。
+- groupSize = ceil(effectiveDifficulty) + 1（受限 DifficultyInstance）。
+- 每个成员：isValidEmptySpawnBlock + blockLight <= 8 +
+  checkAnyLightMonsterSpawnRules，createMob(pillager)、finalizeSpawn(PATROL)、
+  addEntity；队长只保留 TODO（旗帜/巡逻目标）。
+- 位置漂移：每生成一个成员后 x/z += nextInt(5)-nextInt(5)。
+
+### 2.5 PhantomSpawner（子项 7）
+
+逐行对照 PhantomSpawner.java：
+
+- nextTick 归零后 += (60 + nextInt(60)) * 20。
+- spawnEnemies && spawn_phantoms && (skyDarken >= 5 || !hasSkyLight)。
+- 每个存活玩家：非旁观者；有天空光时要求 y >= seaLevel && canSeeSky；
+  currentDifficultyAt(pos).isHarderThan(nextFloat()*3)；
+  value = clamp(timeSinceRest, 1, INT_MAX)，nextInt(value) >= 72000 才继续。
+- spawnPos = 玩家上方 20+nextInt(15)、水平 ±10；
+  isValidEmptySpawnBlock(phantom)；groupSize = 1 + nextInt(difficulty.id + 1)；
+  逐只 createMob(phantom)、snapTo、finalizeSpawn(共享 groupData)、addEntity。
+
+### 2.6 CatSpawner（子项 8）
+
+逐行对照 CatSpawner.java：
+
+- 每 1200 tick 尝试一次，不读取 spawnEnemies/规则（原版行为）。
+- random player；spawnPos = 玩家 ±(8..31)；hasChunksAt ±10。
+- SpawnPlacements.isSpawnPositionOk(CAT)。
+- 村庄分支：isCloseToVillage(spawnPos, 2) -> 已占用 HOME POI 48 格计数 > 4
+  且附近猫 < 5 -> spawnCat(makePersistent=false)。
+- 小屋分支：structureWithPieceAt(spawnPos, minecraft:swamp_hut)（26.1
+  StructureTags.CATS_SPAWN_IN 中本仓库会真实生成的结构）且 16 格内无猫
+  -> spawnCat(makePersistent=true)。
+- 两者都不满足时只计数，不生成。
+
+### 2.7 VillageSiege（子项 9，显式未实现）
+
+原版依赖：isBrightOutside、clockManager 的 ROLL_VILLAGE_SIEGE 时间标记、
+村庄 DistanceTracker、20 只僵尸状态机。本仓库没有 clock 时间线与村庄
+DistanceTracker，因此：
+
+- VillageSiege::tick 只在 spawnEnemies 时递增 villageSiegeTicks /
+  villageSiegeUnimplemented，并每进程输出一次 stderr。
+- **绝不生成任何僵尸**；custom_spawner 测试对此做负断言。
+
+### 2.8 SpawnGroupData 与 finalizeSpawn（子项 10）
+
+- SpawnGroupData 为值类型：provided（对应原版 null）、isBaby、shouldSpawnBaby、
+  babySpawnChance（默认 0.05）、groupSize、canSpawnJockey、isZombieGroup。
+- Mob::finalizeSpawn 新增两个重载：
+  - SpawnGroupData finalizeSpawn(World&, SpawnGroupData, EntitySpawnReason)
+    —— 运行期，使用 World::currentDifficultyAt 并允许生成骑士乘客；
+  - SpawnGroupData finalizeSpawn(Random&, float specialMultiplier,
+    SpawnGroupData, EntitySpawnReason) —— 世界生成 worker / 无 World 夹具。
+- 原 void finalizeSpawn(World&, reason) 与 void finalizeSpawn(Random&, reason)
+  保留，转发到新重载（空组数据、special=0）。
+- 分派（源码对照）：
+  - AgeableMob（26 种）：groupData 为 null 时新建 5% 组数据；仅
+    groupSize > 0 时按 babySpawnChance 判定幼体；groupSize++；然后 Mob 基类。
+  - Zombie 家族（zombie/drowned/husk/zombie_villager）：先 Mob 基类，再
+    canPickUpLoot（55%*special，非 CONVERSION），再新建 ZombieGroupData
+    （5% 幼体），幼体时执行鸡骑士逻辑。
+  - Slime/MagmaCube：sizeScale = nextInt(3)，<2 且 nextFloat < 0.5*special 时 +1；
+    size = 1 << sizeScale；setSize(size, true)；然后 Mob 基类。
+  - Spider：Mob 基类；World 重载里 nextInt(100)==0 时生成 skeleton 并
+    startRiding，addEntity 后真实进入 World。
+  - 其余类型：仅 Mob 基类（追随范围三角分布 + 5% 左手）。
+
+### 2.9 Slime/MagmaCube 尺寸与幼体尺寸（子项 11、14）
+
+- Mob::setSize：clamp 1..127；refreshDimensions；MAX_HEALTH = size*size；
+  MOVEMENT_SPEED = 0.2+0.1*size；ATTACK_DAMAGE = size；magma_cube 额外
+  ARMOR = size*3；updateHealth 时 setHealth(maxHealth())。
+- Mob::getDimensions：slime/magma 先按 size 缩放；幼体按品种表缩放；
+  最后乘 Scale 属性（LivingEntity.getScale）。
+- 幼体表：axolotl/chicken/cow/mooshroom/fox/horse/donkey/zombie_horse/
+  llama/trader_llama/panda/rabbit/turtle/zombie 家族使用源码固定值；
+  其余 Animal 使用 LivingEntity.getAgeScale 的 0.5（已注明 TODO 逐品种复核）。
+
+### 2.10 timeSinceRest（stats 的受限替代）
+
+- 26.1 PhantomSpawner 读取 ServerStatsCounter 的 Stats.TIME_SINCE_REST，
+  本仓库没有 stats 系统。因此：
+  - ServerPlayer::timeSinceRest 在非睡眠状态每 tick +1（对应
+    ServerPlayer.tick 的 awardStat(TIME_SINCE_REST)）；
+  - ServerPlayer::sleepInBedAt 成功时归零（对应 startSleeping 的 resetStat）。
+- 这是 **stats 的受限替代**，不是完整统计系统；文档与代码注释都显式标注。
+
+### 2.11 测试（子项 15）
+
+新增 tests/custom_spawner_tests.cpp（CTest custom_spawner，参数
+assets/worldgen26_1）。全部为真实行为断言：
+
+- 规则持久化：saveWorldGameRules/loadWorldGameRules 对三个新键往返；
+  旧 level.dat 的 doPatrolSpawning/doInsomnia/doTraderSpawning 映射为 26.1 键。
+- 规则门控：spawnMobs=false 时整段跳过（ticks=1、skippedSpawnMobsDisabled=1、
+  所有计时器不推进、0 产出）；三个规则分别关闭时对应 attempts=0 且 0 产出；
+  randomTickSpeed=0 且无可随机刻区块时幻翼仍通过 tickChunks 提前返回路径生成。
+- WanderingTrader：计时初值 1200/24000/25；meeting POI 作为 reference（±48 轴距）；
+  1 商人 + 2 羊驼；羊驼 isLeashed；despawnDelay=48000 且归零后 discard；
+  无玩家计数；无合法位置计数。
+- Patrol：首次尝试后 nextTick 落在 [12000,13200)，其后 50 tick 不再尝试；
+  Easy/Normal/Hard 各 400 次强制尝试，成功率 0.1925/0.2325/0.21（1/5 收敛），
+  组大小分别 2/3/4（ceil(effective)+1），均在 2..5 且位置在玩家附近；
+  spawnEnemies=false 与 PEACEFUL 0 产出。
+- Phantom：TIME_SINCE_REST=72000 时 0 产出且 rejection>0；=1000000 时
+  组大小 1..4、上浮 20..34 格、水平 ±10；白天 skyDarken=0 拒绝；
+  玩家 y < seaLevel 拒绝；入睡归零、醒来每 tick +1。
+- Cat/VillageSiege：无村庄不生成并计数；5x5 已占用床 POI 网格下生成猫且
+  位置在 8..31 格环内；VillageSiege 计数 >0 且僵尸恒为 0。
+- finalizeSpawn：AgeableMob 5%（2000 次 -> 60..140）；groupSize==0 不生成幼体；
+  babySpawnChance 1.0/0.0 强制；Slime 尺寸仅 1/2/4 且生命/最大生命/宽度同步；
+  Zombie 6000 次幼体 5%（200..400）与鸡骑士 0.25%（1..80）；
+  Spider 3000 次骷髅骑士 1%（5..80）；幼体鸡/牛碰撞箱；
+  Age/IsBaby/Size 的 NBT 编解码往返。
+
+运行结果：
+
+    cmake --build build -j8
+    ./build/custom_spawner_tests assets/worldgen26_1   # 0.1 s
+    cd build && ctest --output-on-failure              # 70/70 通过（约 46 s）
+
+CTest 总数由 69 增至 70。
+
+### 2.12 既有测试的 S-5 适配
+
+- tests/mob_spawning_tests.cpp：supportedMobTypeIds 由资产集 55 条变为
+  58 条（新增 phantom / trader_llama / wandering_trader），断言改为
+  assetTypes.size() + 3 并逐个检查三个新类型。
+- tests/natural_spawner_tests.cpp：
+  - 所有 NaturalSpawner 夹具显式关闭 spawnPatrols/spawnPhantoms/
+    spawnWanderingTraders，避免 S-5 的 CustomSpawner 污染 N-01..N-07 的计数；
+  - N-02 的 A 侧统计范围由 x < 80 改为 x < 64。原因：区块 5 起进入 A/B
+    128 格交集（B 未满即可刷怪），而 spawnCategoryForPosition 的组内漂移
+    最多把 x=80 的起点降到 65；原测试的 x<80 假设会被 overlap 区块漂移污染。
+    这是测试夹具鲁棒性修正，不改变 NaturalSpawner 语义。
+
+## 3. 明确没做的部分（含影响与 TODO 位置）
+
+1. **VillageSiege**：显式未实现。影响：夜间村庄不会发生僵尸围攻。
+   位置：src/worldgen/custom_spawners.cpp 的 VillageSiege::tick。
+2. **流浪商人 SavedData**：wandering_trader.dat 的 spawn_delay/spawn_chance
+   未持久化，重启后回到 24000/25。位置：custom_spawners.hpp 类注释。
+3. **巡逻队长旗帜与 AI 巡逻**：Raid.getOminousBannerInstance、findPatrolTarget、
+   PatrollingMonster 的 patrol_target/patrolling 字段未建模；装备持久化会拒绝
+   非空主/副手，因此不能伪造旗帜。位置：PatrolSpawner::spawnPatrolMember。
+4. **CAN_PILLAGER_PATROL_SPAWN 环境属性**：本仓库没有环境属性系统，按 26.1
+   主世界默认值 true 继续。影响：自定义维度/数据包无法关闭巡逻。
+5. **DifficultyInstance 是受限实现**：effectiveDifficulty = 基础难度 * 0.75，
+   没有 inhabitedTime、全局时间与月相项。影响：Slime special 倍率、巡逻组大小、
+   幻翼难度门槛只取源码下界；Hard 实际可到 4.5（组大小 5）的情况未覆盖。
+6. **CatSpawner 村庄判定**：用「32 格内存在已占用村庄 POI」替代 PoiManager 的
+   sectionsToVillage（village DistanceTracker）；仅 swamp_hut 参与 CATS_SPAWN_IN。
+   影响：远离村庄中心的猫生成距离与原版可能不同；其他 CATS_SPAWN_IN 结构
+   （若数据包自定义）不会生成猫。位置：isCloseToVillage 与 CatSpawner::tick。
+7. **finalizeSpawn 的群系变体**：羊颜色、马/驴/骆驼变体、兔/狼/青蛙/牛/猪/鸡
+   变体、猫/豹猫变体、僵尸村民职业等需要 EntityDataSerializer / 注册表 / 群系
+   标签；本阶段不生成任何变体数据，也不默认写入错误变体。位置：
+   mob.cpp 的 finalizeSpawn 分派（仅 TODO 注释，没有伪造字段）。
+8. **难度驱动装备**：Zombie.populateDefaultEquipmentSlots/Enchantments、
+   Drowned 的 nautilus shell/trident、Husk 的 camel_husk 均未实现；
+   装备持久化当前直接拒绝非空手，避免存盘丢失。位置：mob.cpp。
+9. **Spider 随机药水效果**：HARD + 10%*special 的 SpiderEffectsGroupData 未实现
+   （不消耗随机数，与源码 RNG 序列有差异）。位置：mob.cpp spider 分支。
+10. **Zombie canBreakDoors 字段**：没有寻路，字段未建模；为保持随机消耗与源码
+    一致，仍执行一次 nextFloat。位置：mob.cpp zombie 分支。
+11. **幼体尺寸逐品种核对**：仅对源码显式覆写 BABY_DIMENSIONS 的品种填了固定值，
+    其余默认 0.5；TODO(S-5) 在 babyDimensionsFor 中。
+12. **getMaxSpawnClusterSize 双表**：S-1 的 Mob 虚函数仍返回 4，运行期使用 S-2 的
+    spawnClusterSize 表；S-5 未合并（沿用 S-4 的 TODO）。
+13. **customSpawner 状态未存档**：nextTick/spawnDelay/spawnChance 均在内存中。
+14. **没有跑真实 26.1 服务端差分**：以上全部是「源码对照 + C++ 回归」，
+    不是原版等价证明。随机序列、巡逻队长、村庄距离图等细节未与原版逐项对拍。
+
+## 4. 留给 S-6 / 后续阶段的接口
+
+- **运行期调用**：
+  - World::tickCustomSpawners(bool spawnEnemies)（已在 tickChunks 接入）；
+  - World::customSpawners() 暴露五个 spawner 与 CustomSpawnerStats；
+  - 各 spawner 的 set*ForTesting 钩子只改计时/概率状态，不绕过真实判定。
+- **finalizeSpawn**：
+  - Mob::finalizeSpawn(World&, SpawnGroupData, EntitySpawnReason)；
+  - Mob::finalizeSpawn(Random&, float specialMultiplier, SpawnGroupData, reason)
+    供世界生成 worker 使用；
+  - World::currentDifficultyAt(Pos) 是 DifficultyInstance 的唯一接入点；
+  - Mob::setAge/setBaby/setSize/getDespawnDelay/setDespawnDelay。
+- **规则**：WorldGameRules 三个新键由 ServerWorldSet::open 注入
+  World::spawnPatrols/spawnPhantoms/spawnWanderingTraders。
+- **后续若实现村庄 DistanceTracker / clock 时间标记**：
+  - 把 isCloseToVillage 换成真正的 sectionsToVillage；
+  - 在 VillageSiege::tick 里接入 ROLL_VILLAGE_SIEGE 与 20 僵尸状态机；
+  - 把 CAN_PILLAGER_PATROL_SPAWN 接到环境属性系统。
+- **后续若实现装备/变体注册表**：
+  - 先扩展 entity_codec 的 equipment 持久化（当前显式拒绝）；
+  - 再在 finalizeSpawn 中填 populateDefaultEquipmentSlots / 变体数据，
+    并同步更新 custom_spawner 测试的巡逻队长/装备断言。
+
+## 5. 验证
+
+    cmake --build build -j8
+    ./build/custom_spawner_tests assets/worldgen26_1
+    cd build && ctest --output-on-failure
+
+结果：Release 构建通过；custom_spawner 0.09 s 通过；完整 CTest 70/70 通过
+（约 46 s）。既有红石/流体/光照/随机刻/实体刻顺序未改变；本次只新增
+customSpawners 段（位于随机刻之后）与 finalizeSpawn 的品种细化。
+
+### 追加（评审后的组数据接线与验证口径）
+
+- `NaturalSpawner::spawnCategoryForPosition` 与生成期
+  `spawnMobsForChunkGeneration` 现在跨组成员传递 `SpawnGroupData`：
+  `AgeableMob` 的 5% 幼体（要求 `groupSize > 0`）在自然刷怪与区块生成期都会生效。
+  生成期没有 `World` 难度，`specialMultiplier` 固定取 `1.0F`（Normal），与运行期
+  `World::currentDifficultyAt` 的差异仍属未实现项，不声称与原版逐值一致。
+- 全量 CTest 以 `ctest -j8` 或串行运行验证为 70/70；`ctest -j24` 在本机 24 逻辑核上会把
+  世界生成与网络测试过订阅，偶发 I/O / backpressure 等待超时（standalone 与 `-j8` 稳定），
+  属于测试调度的资源竞争，不是模拟语义失败。测试代码本身的正确性断言语义未放宽。

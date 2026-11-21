@@ -122,6 +122,11 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     // spawn_mobs 关闭时全类别停刷（与区块生成期 SpawnContext 同源）。
     level->world->spawnMobs = set.metadata_.gameRules.spawnMobs;
     level->world->spawnMonsters = set.metadata_.gameRules.spawnMonsters;
+    // S-5：三个 CustomSpawner 规则的运行期快照。
+    level->world->spawnPatrols = set.metadata_.gameRules.spawnPatrols;
+    level->world->spawnPhantoms = set.metadata_.gameRules.spawnPhantoms;
+    level->world->spawnWanderingTraders =
+        set.metadata_.gameRules.spawnWanderingTraders;
     // S-4：群系 spawners / spawn_costs 与结构 spawn_overrides 的只读来源。
     // 生命周期由 ServerWorldSet 的 shared_ptr 持有；未挂载 --worldgen 时为 nullptr，
     // 运行期据此跳过刷怪并计数。

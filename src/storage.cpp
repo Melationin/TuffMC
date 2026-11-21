@@ -1026,6 +1026,18 @@ WorldGameRules loadWorldGameRulesFromLevel(const nbt::RootTag &levelRoot) {
   (void)readLegacyRuleBool(*rules,
                            {"minecraft:spawn_monsters", "spawnMonsters"},
                            result.spawnMonsters);
+  // GameRuleRegistryFix：doPatrolSpawning -> minecraft:spawn_patrols、
+  // doInsomnia -> minecraft:spawn_phantoms、doTraderSpawning ->
+  // minecraft:spawn_wandering_traders。
+  (void)readLegacyRuleBool(*rules,
+                           {"minecraft:spawn_patrols", "doPatrolSpawning"},
+                           result.spawnPatrols);
+  (void)readLegacyRuleBool(*rules,
+                           {"minecraft:spawn_phantoms", "doInsomnia"},
+                           result.spawnPhantoms);
+  (void)readLegacyRuleBool(
+      *rules, {"minecraft:spawn_wandering_traders", "doTraderSpawning"},
+      result.spawnWanderingTraders);
   return result;
 }
 
@@ -1061,6 +1073,10 @@ WorldGameRules loadWorldGameRules(const std::filesystem::path &path) {
            result.lavaSourceConversion);
   readBool("minecraft:spawn_mobs", result.spawnMobs);
   readBool("minecraft:spawn_monsters", result.spawnMonsters);
+  readBool("minecraft:spawn_patrols", result.spawnPatrols);
+  readBool("minecraft:spawn_phantoms", result.spawnPhantoms);
+  readBool("minecraft:spawn_wandering_traders",
+           result.spawnWanderingTraders);
   if (const Tag *tickSpeed = data.get("minecraft:random_tick_speed")) {
     if (tickSpeed->type != 3 || tickSpeed->number < 0)
       throw nbt::Error("invalid game rule minecraft:random_tick_speed");
@@ -1736,6 +1752,10 @@ void saveWorldGameRules(const std::filesystem::path &worldDir,
                    makeIntTag(rules.randomTickSpeed));
   writeBool("minecraft:spawn_mobs", rules.spawnMobs);
   writeBool("minecraft:spawn_monsters", rules.spawnMonsters);
+  writeBool("minecraft:spawn_patrols", rules.spawnPatrols);
+  writeBool("minecraft:spawn_phantoms", rules.spawnPhantoms);
+  writeBool("minecraft:spawn_wandering_traders",
+            rules.spawnWanderingTraders);
   // game_rules.dat 是 SavedData：未建模的规则键与顶层未知字段原样保留，
   // 因此这里只覆盖已建模键，不做整体重写。
   replaceWithGzip(path, nbt::compress(nbt::writeRoot(document), 31));

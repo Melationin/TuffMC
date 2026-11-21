@@ -180,6 +180,8 @@ std::size_t spawnMobsForChunkGeneration(
     const int startX = x;
     const int startZ = z;
 
+    // 对应 NaturalSpawner.spawnMobsForChunkGeneration 的 groupSpawnData = null。
+    SpawnGroupData groupData;
     for (int index = 0; index < count; ++index) {
       bool success = false;
       for (int attempt = 0; !success && attempt < 4; ++attempt) {
@@ -213,7 +215,11 @@ std::size_t spawnMobsForChunkGeneration(
           // `checkSpawnObstruction` 只剩 `!containsAnyLiquid(boundingBox)`。
           if (pathfinderCheckSpawnRulesInRegion(region, anchor) &&
               !region.containsAnyLiquid(mob->boundingBox())) {
-            mob->finalizeSpawn(ruleRandom, EntitySpawnReason::ChunkGeneration);
+            // 生成 worker 没有 World difficulty；specialMultiplier 取 1.0F
+            // （Normal 基准），与运行期使用 World::currentDifficultyAt 的差异记录在
+            // docs S-5“未实现项”。
+            groupData = mob->finalizeSpawn(
+                ruleRandom, 1.0f, groupData, EntitySpawnReason::ChunkGeneration);
             // 生成期实体必须先有可持久化 UUID：主线程安装时 `addEntity` 只对
             // 全零 UUID 重新分配，而 `decodeEntityNbt` 会保留标签里的值。
             mob->uuid = generateEntityUuid();
@@ -713,6 +719,9 @@ void spawnCategoryForPosition(World &world, MobCategory category, int chunkX,
     int x = start.x;
     int z = start.z;
     currentSpawnData.reset();
+    // 对应 NaturalSpawner.spawnCategoryForPosition 的 groupData = null；
+    // AgeableMob 的 5% 幼体判定要求同一组内 groupSize > 0，因此必须跨成员传递。
+    SpawnGroupData groupData;
     // 对应 int max = Mth.ceil(level.random.nextFloat() * 4.0F)；
     int max = static_cast<int>(
         std::ceil(static_cast<double>(world.random.nextFloat()) * 4.0f));
@@ -762,9 +771,11 @@ void spawnCategoryForPosition(World &world, MobCategory category, int chunkX,
                 world.random.nextFloat() * 360.0f);
       if (!isValidPositionForMob(world, *mob, nearestPlayerDistanceSqr))
         continue;
-      // TODO(S-5): 原版传入 level.getCurrentDifficultyAt(mob.blockPosition())；
-      // 本仓库的 finalizeSpawn 尚未模型 DifficultyInstance。
-      mob->finalizeSpawn(world, EntitySpawnReason::Natural);
+      // 原版传 level.getCurrentDifficultyAt(mob.blockPosition())；本仓库的
+      // DifficultyInstance 只保留基础难度 * 0.75（见 engine_types.hpp），
+      // 区域/局部难度与月相仍是 TODO(S-5)。
+      groupData = mob->finalizeSpawn(world, groupData,
+                                     EntitySpawnReason::Natural);
       ++clusterSize;
       ++groupSize;
       world.addEntity(mob);

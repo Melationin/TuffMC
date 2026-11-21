@@ -73,11 +73,20 @@ void testSupportedTypesCoverAssets(const std::filesystem::path &worldgenDir) {
         for (const auto &spawn : overrideEntry->spawns)
           assetTypes.insert(spawn.entityType);
   }
+  // S-5：custom spawner 额外生成 phantom / trader_llama / wandering_trader，
+  // 这三者不在群系刷怪表里，因此支持表为资产集 + 3。
   require(assetTypes.size() == 55,
           "assets must expose 55 spawnable mob types, got " +
               std::to_string(assetTypes.size()));
-  require(supportedMobTypeIds().size() == assetTypes.size(),
-          "supportedMobTypeIds must have exactly the asset set size");
+  require(supportedMobTypeIds().size() == assetTypes.size() + 3,
+          "supportedMobTypeIds must be the asset set plus the three S-5 "
+          "custom-spawner types");
+  for (const char *extra : {"minecraft:phantom",
+                            "minecraft:trader_llama",
+                            "minecraft:wandering_trader"}) {
+    require(isSupportedMobType(extra),
+            std::string("S-5 custom spawner type missing: ") + extra);
+  }
   for (const std::string &typeId : assetTypes) {
     require(isSupportedMobType(typeId),
             "assets spawn type is missing from supportedMobTypeIds: " +

@@ -43,6 +43,12 @@ struct WorldGameRules {
   //     动物/环境/水生类别不受影响。
   bool spawnMobs = true;
   bool spawnMonsters = true;
+  // 26.1 GameRules.SPAWN_PATROLS / SPAWN_PHANTOMS / SPAWN_WANDERING_TRADERS，默认均为 true。
+  // 三者只门控 S-5 的 CustomSpawner；spawnMobs 仍是最高层开关（ServerChunkCache 只在
+  // doMobSpawning 为真时调用 tickCustomSpawners）。
+  bool spawnPatrols = true;
+  bool spawnPhantoms = true;
+  bool spawnWanderingTraders = true;
 };
 
 // 表示单个世界时钟的运行时状态（总刻数、子刻小数进度、倍率与暂停标志）。

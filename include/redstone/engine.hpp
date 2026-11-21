@@ -8,6 +8,7 @@
 #include "redstone/light/chunk_input.hpp"
 #include "redstone/mob_category.hpp"
 #include "redstone/periodic_cleanup.hpp"
+#include "redstone/worldgen/custom_spawners.hpp"
 #include <bit>
 #include <type_traits>
 
@@ -637,6 +638,11 @@ public:
   // game_rules.dat（规则变化时由调用方重新赋值）。
   bool spawnMobs = true;
   bool spawnMonsters = true;
+  // S-5：GameRules.SPAWN_PATROLS / SPAWN_PHANTOMS / SPAWN_WANDERING_TRADERS 的运行期快照。
+  // 由 ServerWorldSet::open 从 WorldGameRules 注入一次，运行期绝不重读 game_rules.dat。
+  bool spawnPatrols = true;
+  bool spawnPhantoms = true;
+  bool spawnWanderingTraders = true;
   // 刷怪表来源（群系 spawners / spawn_costs、结构 spawn_overrides）。
   // nullptr 表示调用方未挂载世界生成注册表，此时运行期不刷怪
   // （写入 skippedNoRegistries 统计，不静默成功）。由 server_worlds 注入。
@@ -668,6 +674,27 @@ public:
   // SpawnState、洗牌候选区块并逐块刷怪。World::tick() 经
   // tickChunks() 自动调用，位于随机刻之前。
   void tickNaturalSpawning();
+  // S-5：对应 ServerLevel.tickCustomSpawners。位于 tickChunks 的随机刻之后；
+  // spawnMobs 关闭时整段跳过（ServerChunkCache 只在 doMobSpawning 为真时调用）。
+  // spawnEnemies = difficulty != Peaceful && spawnMobs && spawnMonsters。
+  void tickCustomSpawners(bool spawnEnemies);
+  worldgen::CustomSpawnerSet &customSpawners() noexcept {
+    return customSpawners_;
+  }
+  const worldgen::CustomSpawnerSet &customSpawners() const noexcept {
+    return customSpawners_;
+  }
+  // 对应 Level.getCurrentDifficultyAt(pos) 的受限实现（见 DifficultyInstance 注释）。
+  DifficultyInstance currentDifficultyAt(Pos pos) const noexcept {
+    (void)pos; // TODO(S-5): 局部难度需要 inhabitedTime / 月相，当前按基础难度计算。
+    DifficultyInstance result;
+    result.base = difficulty;
+    result.effectiveDifficulty =
+        difficulty == Difficulty::Peaceful
+            ? 0.0f
+            : static_cast<float>(static_cast<int>(difficulty)) * 0.75f;
+    return result;
+  }
 
   void setDifficulty(Difficulty value) noexcept { difficulty = value; }
   // `skyDarken` 的合法区间是 0..15（15 - skyLightLevel）。
@@ -846,6 +873,8 @@ private:
   // 跨刻复用的刷怪容器（候选区块、类别表、SpawnState、
   // LocalMobCapCalculator）；懒初始化，无玩家时永不分配。
   std::unique_ptr<worldgen::NaturalSpawnScratch> naturalSpawnScratch_;
+  // S-5 的五个 CustomSpawner 与可观察统计；按值持有，无堆分配。
+  worldgen::CustomSpawnerSet customSpawners_;
   void tickSparseRandomTickHit(int chunkX, int sectionBaseY, int chunkZ,
                                Section &section, int nth,
                                RandomTickAccess &access);

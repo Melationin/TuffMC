@@ -708,8 +708,14 @@ void World::tickChunks() {
   tickNaturalSpawning();
   // TODO: weather/precipitation/ice-and-snow and remaining chunk-tick systems
   // are absent (requires biomes, climate, and weather state).
-  if (randomTickSpeed <= 0 || randomTickingChunks_.empty())
+  if (randomTickSpeed <= 0 || randomTickingChunks_.empty()) {
+    // S-5：对应 ServerChunkCache.tickChunks 的 customSpawners 段。它不在
+    // forEachBlockTickingChunk 的提前返回内，所以 randomTickSpeed == 0
+    // 或没有可随机刻区块时仍必须执行（仅受 spawnMobs 总开关约束）。
+    tickCustomSpawners(difficulty != Difficulty::Peaceful && spawnMobs &&
+                       spawnMonsters);
     return;
+  }
   if (randomTickingDirty_) {
     std::sort(randomTickingChunks_.begin(), randomTickingChunks_.end(),
               [](const TickingChunkEntry &a, const TickingChunkEntry &b) {
@@ -747,6 +753,9 @@ void World::tickChunks() {
                              randomTickSpeed, access);
     }
   }
+  // S-5：customSpawners 位于随机刻（forEachBlockTickingChunk）之后。
+  tickCustomSpawners(difficulty != Difficulty::Peaceful && spawnMobs &&
+                     spawnMonsters);
 }
 
 // TODO: weather, biomes, and the remaining world systems are absent.

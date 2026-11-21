@@ -54,6 +54,31 @@ constexpr bool entitySpawnReasonIgnoresLightRequirements(
   return reason == EntitySpawnReason::TrialSpawner;
 }
 
+/// S-5：`SpawnGroupData` 的统一 C++ 形态。26.1 的 Java 版本是多态接口
+/// （AgeableMobGroupData / ZombieGroupData / SpiderEffectsGroupData），本实现只用
+/// 一个值类型并保留 `provided` 位区分「原版 null」与「已有组数据」。
+///
+/// 语义（源码对照 `AgeableMob.AgeableMobGroupData` / `Zombie.ZombieGroupData`）：
+///   * 幼体只在组内已有成员（groupSize > 0）后按 babySpawnChance（默认 5%）判定；
+///   * 僵尸使用自己的组数据：每个僵尸独立 5% 幼体、幼体再 5% 尝试鸡骑士；
+///   * 组大小每次 finalizeSpawn 自增 1。
+struct SpawnGroupData {
+  bool provided = false;      // false = 原版传入 null
+  bool isBaby = false;        // 僵尸组数据显式携带的幼体标记
+  bool shouldSpawnBaby = true;
+  float babySpawnChance = 0.05f;
+  int groupSize = 0;
+  bool canSpawnJockey = true;
+  bool isZombieGroup = false; // Zombie.ZombieGroupData 的等价标记
+
+  void increaseGroupSizeByOne() noexcept { ++groupSize; }
+};
+
+/// S-5：SpawnGroupData 的仓库内默认值（AgeableMob 的 5% 幼体概率）。
+constexpr SpawnGroupData defaultAgeableGroupData() {
+  return SpawnGroupData{true, false, true, 0.05f, 0, true, false};
+}
+
 /// S-1 受支持的生物类型（资源 ID）。覆盖 `assets/worldgen26_1` 中全部出现在群系
 /// `spawners` 与结构 `spawn_overrides` 里的 50 种生物；不在表内的实体在通用工厂里被显式拒绝，
 /// 不会退化成「什么都能装」的通用实体。
@@ -61,6 +86,11 @@ const std::vector<std::string_view> &supportedMobTypeIds();
 
 /// 判断资源 ID（可省略 `minecraft:` 前缀）是否是 S-1 受支持的生物类型。
 bool isSupportedMobType(std::string_view typeId);
+
+/// S-5：是否走 `AgeableMob.finalizeSpawn`（5% 幼体 + 通用幼体尺寸）。
+bool isAgeableMobType(std::string_view typeId);
+/// S-5：是否走 `Zombie.finalizeSpawn`（5% 幼体 + 0.25% 鸡骑士）。
+bool isZombieFamilyMobType(std::string_view typeId);
 
 /// 对应原版 26.1 `net.minecraft.world.entity.Mob` 的通用骨架。
 ///
@@ -87,6 +117,8 @@ public:
   void tick(World &world) override;
   void serverAiStep(World &world) override;
   bool isEffectiveAi() const override;
+  /// 幼体/史莱姆尺寸统一在这里缩放；`refreshDimensions()` 在 setAge/setSize 后调用。
+  EntityDimensions getDimensions(Pose pose) const override;
   void syncDataFields() override;
 
   /// 对应 `Mob.checkDespawn`（26.1 `Mob.java:667-690`）。
@@ -108,11 +140,22 @@ public:
   virtual bool checkSpawnObstruction(World &world) const;
 
   /// 对应 `Mob.finalizeSpawn`：记录生成原因、5% 左手、追随范围三角分布加成。
-  /// 返回 void：26.1 的 `SpawnGroupData` 汇总属于 S-4（群体生成）范围内的后续工作。
+  /// 兼容重载：内部用当前难度与空组数据调用下面的 S-5 版本。
   void finalizeSpawn(World &world, EntitySpawnReason reason);
   /// 不依赖 `World` 的重载：对应 26.1 `finalizeSpawn` 里的 `level.getRandom()`。
   /// 世界生成 worker 用它在生成期随机源上推进，绝不读取主线程的 `World::random`（S-3）。
   void finalizeSpawn(Random &random, EntitySpawnReason reason);
+  /// S-5：可接收/返回组数据的运行期版本（`level.getCurrentDifficultyAt` 由 World 提供）。
+  /// 会按实体类型分派 AgeableMob / Slime / Spider / Zombie 的 finalizeSpawn；
+  /// 蜘蛛骑士与鸡骑士会通过 `world.addEntity` 把乘客真实放进世界（对应原版
+  /// addFreshEntityWithPassengers 的可观察结果）。
+  SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
+                               EntitySpawnReason reason);
+  /// S-5：世界生成 worker / 无 World 夹具的版本。
+  /// 只做尺寸/幼体/左手/追随范围；骑士需要 World，因此这里不生成乘客。
+  SpawnGroupData finalizeSpawn(Random &random, float specialMultiplier,
+                               SpawnGroupData groupData,
+                               EntitySpawnReason reason);
 
   void setPersistenceRequired() noexcept { persistenceRequired = true; }
   bool isPersistenceRequired() const noexcept { return persistenceRequired; }
@@ -135,6 +178,22 @@ public:
 
   bool persistenceRequired = false;
   int noActionTime = 0;
+  // 对应 AgeableMob.age（负值 = 幼体）与 Slime.size。
+  int age = 0;
+  int size = 1;
+  // 对应 WanderingTrader.despawnDelay；仅该品种使用，0 表示不计时。
+  int despawnDelay = 0;
+
+  int getAge() const noexcept { return age; }
+  /// 对应 AgeableMob.setAge：跨过 0 时刷新幼体标记与碰撞箱。
+  void setAge(int newAge);
+  bool isBaby() const noexcept { return age < 0; }
+  void setBaby(bool baby);
+  int getSize() const noexcept { return size; }
+  /// 对应 Slime.setSize(size, updateHealth)：同步尺寸、生命与岩浆怪的护甲。
+  void setSize(int newSize, bool updateHealth);
+  int getDespawnDelay() const noexcept { return despawnDelay; }
+  void setDespawnDelay(int value) noexcept { despawnDelay = value; }
 
 private:
   EntitySpawnReason spawnReason_ = EntitySpawnReason::Natural;

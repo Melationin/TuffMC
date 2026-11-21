@@ -166,6 +166,8 @@ bool ServerPlayer::sleepInBedAt(World &world, Pos bedPos) {
   if (!isBedBlock(state))
     return false;
   setSleepingPos(bedPos);
+  // 对应 ServerPlayer.startSleeping：resetStat(TIME_SINCE_REST)。
+  timeSinceRest = 0;
   setPose(Pose::Sleeping);
   refreshDimensions();
   setPos({bedPos.x + 0.5, bedPos.y + 0.6875, bedPos.z + 0.5});
@@ -266,6 +268,9 @@ void ServerPlayer::tick(World &world) {
   baseTick(world);
   if (!creative && !spectator && isAlive())
     foodData.tick(world, *this);
+
+  if (!isSleeping())
+    ++timeSinceRest;
 
   if (isSleeping()) {
     ++sleepCounter;

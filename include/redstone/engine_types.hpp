@@ -201,6 +201,32 @@ difficultyFromName(std::string_view name) noexcept {
   return std::nullopt;
 }
 
+// S-5：DifficultyInstance 的受限实现。26.1 的 effectiveDifficulty 由
+// base * (0.75 + 全局时间项 + 局部居住时间项) 计算；本仓库没有
+// chunk.inhabitedTime 与月相，因此只保留“基础难度 * 0.75”这一下界：
+// Easy=0.75 / Normal=1.5 / Hard=2.25 / Peaceful=0。
+// TODO(S-5)：接入 inhabitedTime 与 moonBrightness 后，
+// calculateDifficulty 需要完整复刻 DifficultyInstance.java:44-63。
+struct DifficultyInstance {
+  Difficulty base = Difficulty::Normal;
+  float effectiveDifficulty = 1.5f;
+
+  Difficulty difficulty() const noexcept { return base; }
+  float getEffectiveDifficulty() const noexcept { return effectiveDifficulty; }
+  bool isHard() const noexcept { return effectiveDifficulty >= 3.0f; }
+  bool isHarderThan(float requiredDifficulty) const noexcept {
+    return effectiveDifficulty > requiredDifficulty;
+  }
+  // DifficultyInstance.getSpecialMultiplier：<2 为 0，>4 为 1，否则线性。
+  float getSpecialMultiplier() const noexcept {
+    if (effectiveDifficulty < 2.0f)
+      return 0.0f;
+    if (effectiveDifficulty > 4.0f)
+      return 1.0f;
+    return (effectiveDifficulty - 2.0f) / 2.0f;
+  }
+};
+
 Pose poseFromId(int id);
 // 实体碰撞箱尺寸与眼高（对应原版 `EntityDimensions`，支持按幼年/缩放比例缩放或固定尺寸）。
 struct EntityDimensions {
