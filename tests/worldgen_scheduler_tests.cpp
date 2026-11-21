@@ -1402,7 +1402,8 @@ void testAsyncWorldGenLightNonBlocking(const WorldgenRegistries &reg) {
 
   WorldGenSchedulerConfig cfg;
   cfg.threadCount = 4;
-  assert(cfg.asyncWorldGenLight);
+  // S-3b 起默认是同步光照；本用例专门验证异步非阻塞模式，因此显式开启。
+  cfg.asyncWorldGenLight = true;
   auto lightContext = std::make_shared<LightOpticalContext>();
   lightContext->set(world.lightService()->opticalTable(),
                     world.lightService()->skyLightEnabled());

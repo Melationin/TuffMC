@@ -288,7 +288,7 @@ public:
                           World *residentWorld = nullptr,
                           std::shared_ptr<LightOpticalContext> lightContext = {},
                           GeneratedLightQueue *lightQueue = nullptr,
-                          bool asyncWorldGenLight = true);
+                          bool asyncWorldGenLight = false);
 
   // 确保目标区块达到 `targetStatus`（若已在更高阶段则直接返回）。
   // 使用 `LOADING_PYRAMID` 当区块已在磁盘处于较后阶段时可跳过前面已固化的邻域递归。
@@ -317,7 +317,7 @@ private:
   World *residentWorld_ = nullptr;
   std::shared_ptr<LightOpticalContext> lightContext_;
   GeneratedLightQueue *lightQueue_ = nullptr;
-  bool asyncWorldGenLight_ = true;
+  bool asyncWorldGenLight_ = false;
   std::map<ChunkTicketPos, std::shared_ptr<BaseChunk>> chunks_;
   std::map<ChunkTicketPos, bool> startedLoadedFromStore_;
   Stats stats_;
@@ -332,7 +332,7 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
                                 LightOpticalContext *lightContext,
                                 GeneratedLightQueue *lightQueue,
                                 std::shared_ptr<const BaseChunk> chunkHandle = {},
-                                bool asyncWorldGenLight = true);
+                                bool asyncWorldGenLight = false);
 
 // 将到达 `Full` 的 `ProtoChunk` 零拷贝/紧凑写入运行态 `World` 并调度后处理流体刻。
 // 从光照引擎的最新快照刷新 ProtoChunk 的光照层（晋升/存档前调用）。

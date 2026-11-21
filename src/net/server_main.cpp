@@ -585,7 +585,9 @@ int runServer(int argc, char **argv) {
     std::string bindHost = "127.0.0.1";
     bool worldgenDisabled = false;
     bool lightingDisabled = false;
-    bool asyncWorldGenLight = true;
+    // S-3b：默认同步算光，区块生成期 SPAWN 才能读到亮度；
+    // --async-worldgen-light 显式恢复异步投递。
+    bool asyncWorldGenLight = false;
     bool saveOnlyOnUnload = true;
     std::string requestedDimension;
     std::vector<std::filesystem::path> blockTagPacks;
@@ -619,7 +621,7 @@ int runServer(int argc, char **argv) {
                "[--simulation-distance 10] [--command-permission-level 0] "
                "[--data-pack path ...] [--worldgen directory | --no-worldgen] "
                "[--worldgen-threads N] "
-               "[--no-light] [--sync-worldgen-light] [--eager-autosave] "
+               "[--no-light] [--sync-worldgen-light|--async-worldgen-light] [--eager-autosave] "
                "[--wait-light-before-send]\n"
                "Offline --world/--schematic modes do not save. "
                "--ticketed-world opens the overworld region and session.lock "
@@ -644,7 +646,12 @@ int runServer(int argc, char **argv) {
         continue;
       }
       if (arg == "--sync-worldgen-light") {
+        // 保留旧开关名：默认已是同步模式，这里显式确认。
         asyncWorldGenLight = false;
+        continue;
+      }
+      if (arg == "--async-worldgen-light") {
+        asyncWorldGenLight = true;
         continue;
       }
       if (arg == "--eager-autosave") {

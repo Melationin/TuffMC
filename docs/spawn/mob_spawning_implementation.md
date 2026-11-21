@@ -768,8 +768,9 @@ cd build && ctest --output-on-failure                     # 67/67 通过（约 4
 
 # 生物生成 S-3 实施记录（区块生成期 SPAWN 阶段）
 
-> **状态**：S-3 已实现（含一条**当前架构限制**：默认 asyncWorldGenLight=true 时
-> 生成期拿不到本区块光照，亮度门槛规则 fail-closed 不刷怪，见第 4 节第 1 条）。
+> **状态**：S-3 已实现。**默认配置已在 S-3b 中改为同步生成光照**
+> （asyncWorldGenLight=false），因此区块生成期 SPAWN 默认能读到亮度并产出 CREATURE；
+> 显式开启 asyncWorldGenLight=true 时仍会因拿不到本区块光照而 fail-closed（见第 4 节第 1 条）。
 > 本文只描述 **当前已实现边界**；S-4 及以后的目标不写成已完成。
 > **依据**：只读 26.1 Java 源码 /home/zhddsj/cpp/net/minecraft、导出数据包
 > assets/worldgen26_1。
@@ -958,12 +959,13 @@ assets/worldgen26_1 + scratch 目录）：
 
 ## 4. 明确没做的部分（含影响与 TODO 位置）
 
-1. **默认异步光照下生成期不刷怪（当前架构限制，最重要的未做项）**。
-   asyncWorldGenLight=true（服务端默认）时 Light 阶段只投递 LightService 工作、不内联计算，
+1. **显式异步光照下生成期不刷怪（S-3b 已把默认改为同步，本项仅剩显式 async）**。
+   显式 asyncWorldGenLight=true 时 Light 阶段只投递 LightService 工作、不内联计算，
    SPAWN 阶段读不到本区块光照；区域亮度因此按「未照明 = 0」处理，
    getRawBrightness > 8 一类规则 fail-closed。
-   影响：**默认配置下区块生成期不会产出 CREATURE**；G-01 用确定性断言固定这一行为，
+   影响：**显式开启 async 时区块生成期不会产出 CREATURE**；G-01 用确定性断言固定这一行为，
    G-02/G-03/G-05 的「真实产出」使用 asyncWorldGenLight=false。
+   默认值已在 S-3b 改为 false（同步算光），因此服务端默认能产出 CREATURE。
    位置：natural_spawner.hpp 的 noteChunkGenerationSpawnLightAvailability 注释、
    noise_chunk_generator.cpp 的 spawnOriginalMobs。
    TODO：把 SPAWN 推迟到主线程光照发布之后，或在生成期同步算光（两者都会改变光照/调度
@@ -1453,7 +1455,7 @@ done
 ### 2.4 默认 async 光照对照（S-3b 的直接证据）
 
 ```bash
-# 默认 asyncWorldGenLight=true，不传 --sync-light
+# 显式 async 模式：--async-light（默认已改为同步生成光照）
 $BIN $ASSETS --size 30 --threads 24 --no-spawn-mobs | grep -E '^(run=|spawn )'
 $BIN $ASSETS --size 30 --threads 24 --spawn-mobs     | grep -E '^(run=|spawn )'
 ```
@@ -1589,11 +1591,12 @@ done
 
 ## 5. 已知缺口（S-6 验收不改变这些事实）
 
-1. **S-3b（未修复，最重要的缺口）**：默认 `asyncWorldGenLight=true` 时，区块生成期
-   `SPAWN` 读不到本区块光照，亮度门槛谓词 fail-closed，**默认配置下区块生成期不产出
-   CREATURE**。2.4 节用 6 组 × 900 区块 `entities=0 / no_light_chunks=900` 把这条缺口
-   固定成可观察事实；它已登记在 `PLAN.md`（S-3b）。S-6 **没有**把 SPAWN 推迟到光照发布
-   之后，也没有在生成期同步算光——那是改变光照/调度时序的工作，属于 S-3b。
+1. **S-3b 已按默认配置切换解决（不再把异步光照作为默认）**：默认
+   `asyncWorldGenLight=false`，Light 阶段在生成 worker 内联算光，区块生成期 `SPAWN`
+   能读到亮度并产出 CREATURE。**显式**开启 `asyncWorldGenLight=true`（服务端
+   `--async-worldgen-light`、基准 `--async-light`）时仍会 fail-closed，2.4 节用 6 组 ×
+   900 区块 `entities=0 / no_light_chunks=900` 固定这一显式模式的行为。把 SPAWN 推迟到
+   光照发布之后仍未实现（不是当前默认路径）。
 2. **S-5 未做**：`CustomSpawner`（`PhantomSpawner` / `PatrolSpawner` / `CatSpawner` /
    `VillageSiege` / `WanderingTraderSpawner`）、幼体概率、群系变体、装备、
    `DifficultyInstance` 驱动、`Mob` 逐品种簇上限合并、`DefaultAttributes`、AI 全部仍未实现。

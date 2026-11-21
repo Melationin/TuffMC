@@ -363,7 +363,9 @@ struct FakeStore final : RawChunkStore {
 
   void waitForWrite(int count) {
     std::unique_lock lock(mutex);
-    require(changed.wait_for(lock, std::chrono::seconds(5), [&] {
+    // 并行 ctest（-j24）下，同步生成光照的其他测试会占满 CPU；这里等待的是正确性，
+    // 不是延迟，因此给 I/O worker 留出足够的调度余量（standalone 仍 <1s）。
+    require(changed.wait_for(lock, std::chrono::seconds(30), [&] {
               return writeCalls >= count;
             }),
             "timed out waiting for managed write");
@@ -534,7 +536,7 @@ void seedFullNeighborhood(const std::shared_ptr<FakeStore> &store,
 template <class Predicate>
 bool waitManager(WorldChunkManager &manager, Predicate predicate) {
   const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(8);
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
   for (;;) {
     manager.pump();
     if (predicate())

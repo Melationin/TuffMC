@@ -73,8 +73,8 @@ std::size_t spawnMobsForChunkGeneration(WorldGenRegion &region,
 
 // ---- 生成期刷怪诊断（S-3）----
 //
-// 默认 `asyncWorldGenLight = true` 时，`Light` 阶段只把光照工作投递给主线程的
-// `LightService`，`SPAWN` 阶段拿不到本区块光照。此时区域亮度按原版「未照明区块
+// 显式开启 `asyncWorldGenLight = true` 时，`Light` 阶段只把光照工作投递给主线程的
+// `LightService`，`SPAWN` 阶段拿不到本区块光照（默认已改为 false，见 S-3b）。此时区域亮度按原版「未照明区块
 // 读到 0」处理，依赖亮度门槛的 CREATURE 规则（Animal 的 `getRawBrightness > 8`）
 // 会 fail-closed 不刷怪。这条路径必须**可观察**，不能表现为静默的 0：
 //   * `noteChunkGenerationSpawnLightAvailability(available)` 在每个走到 `SPAWN`

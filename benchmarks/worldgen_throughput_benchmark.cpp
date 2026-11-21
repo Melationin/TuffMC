@@ -6,9 +6,10 @@
 //   * --no-spawn-mobs：显式注入 SpawnContext{spawnMobs=false}，作为「关闭 SPAWN」的
 //     A 组基线。必须显式给出，因为 S-3 的 ChunkGenerator 默认 spawnContext 就是
 //     spawnMobs=true（server_worlds 会按 game_rules 注入，历史基准因此一直隐含 SPAWN）；
-//   * --sync-light：config.asyncWorldGenLight=false，Light 阶段在生成 worker 内联算光，
-//     使紧随其后的 SPAWN 真能读到亮度（默认 async 模式下 SPAWN 读不到光照，
-//     亮度门槛谓词 fail-closed，见 S-3b）。
+//   * 默认：config.asyncWorldGenLight=false，Light 阶段在生成 worker 内联算光，
+//     使紧随其后的 SPAWN 真能读到亮度；
+//   * --async-light：恢复旧的异步投递模式（SPAWN 读不到光照，亮度门槛谓词
+//     fail-closed，见 PLAN.md 的 S-3b 说明）。
 
 #include "redstone/allocator.hpp"
 #include "redstone/dimension.hpp"
@@ -672,7 +673,7 @@ int main(int argc, char **argv) {
                  "[--seed N] [--size N] [--threads N] [--repeat N] "
                  "[--no-strongholds] [--dim overworld|nether|end]\n"
                  "       [--light] [--serialize] [--install]\n"
-                 "       [--spawn-mobs] [--no-spawn-mobs] [--sync-light]\n"
+                 "       [--spawn-mobs] [--no-spawn-mobs] [--sync-light|--async-light]\n"
                  "       [--fly-bench] [--view-distance N] [--fly-duration S] "
                  "[--fly-speeds \"40,80,...\"] [--no-refine]\n"
                  "       [--mem-report] [--jemalloc-dump FILE] "
@@ -692,6 +693,7 @@ int main(int argc, char **argv) {
   bool spawnMobs = false;
   bool noSpawnMobs = false;
   bool syncLight = false;
+  bool asyncLight = false;
   bool flyBench = false;
   int viewDistance = 10;
   double flyDurationSec = 4.0;
@@ -725,7 +727,10 @@ int main(int argc, char **argv) {
     } else if (arg == "--no-spawn-mobs") {
       noSpawnMobs = true;
     } else if (arg == "--sync-light") {
+      // 默认已是同步生成光照；保留该开关作为显式确认。
       syncLight = true;
+    } else if (arg == "--async-light") {
+      asyncLight = true;
     } else if (arg == "--fly-bench") {
       flyBench = true;
     } else if (arg == "--view-distance" && i + 1 < argc) {
@@ -753,14 +758,18 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "--spawn-mobs and --no-spawn-mobs are mutually exclusive\n");
     return 2;
   }
-  if (syncLight && withLight) {
-    // 两种光照模式互斥：--light 走 LightService 异步发布，--sync-light 走生成期
-    // 内联预计算；同时打开会得到两份不同的光照数据源，A/B 结论没有意义。
-    std::fprintf(stderr, "--sync-light cannot be combined with --light\n");
+  if (syncLight && asyncLight) {
+    std::fprintf(stderr, "--sync-light and --async-light are mutually exclusive\n");
     return 2;
   }
-  if (syncLight && flyBench) {
-    std::fprintf(stderr, "--sync-light is only supported by the batch benchmark\n");
+  if (withLight && !asyncLight) {
+    // --light 走 LightService 异步发布；生成期默认同步算光，两者同时开会得到
+    // 两份不同的光照数据源，A/B 结论没有意义。
+    std::fprintf(stderr, "--light requires --async-light\n");
+    return 2;
+  }
+  if (flyBench && !asyncLight) {
+    std::fprintf(stderr, "--fly-bench requires --async-light\n");
     return 2;
   }
 
@@ -789,10 +798,10 @@ int main(int argc, char **argv) {
     WorldGenSchedulerConfig config;
     if (threads > 0)
       config.threadCount = static_cast<std::size_t>(threads);
-    // --sync-light：Light 阶段在生成 worker 内联算出本区块光照并写入
-    // ProtoChunk::precomputedLight，SPAWN 阶段因此读得到亮度。默认 async=true
-    // 只把工作投递给主线程 LightService，SPAWN 读不到光照（S-3b）。
-    config.asyncWorldGenLight = !syncLight;
+    // S-3b：默认改为同步生成光照（Light 阶段在 worker 内联算光并写入
+    // ProtoChunk::precomputedLight），SPAWN 因此读得到亮度；--async-light 恢复
+    // 旧的异步投递模式（此时 SPAWN fail-closed）。
+    config.asyncWorldGenLight = asyncLight;
 
     // 运行态世界只在需要光照 / 序列化 / 晋升时创建：光照引擎由 World 持有，
     // 序列化与 ProtoChunk->World 晋升都围绕同一个世界进行（仍然不落盘）。
@@ -813,7 +822,7 @@ int main(int argc, char **argv) {
       lightContext = std::make_shared<LightOpticalContext>();
       lightContext->set(world->lightService()->opticalTable(),
                         world->lightService()->skyLightEnabled());
-    } else if (syncLight) {
+    } else if (!asyncLight) {
       // 同步光照只需要 26.1 光学查找表，不需要 LightService 与泵线程：光照完全在
       // 生成 worker 的 Light 阶段内联完成，不投递任何队列（lightQueue == nullptr）。
       lightContext = std::make_shared<LightOpticalContext>();
@@ -922,7 +931,7 @@ int main(int argc, char **argv) {
     const int spawnMobsReported = spawnMobs ? 1 : (noSpawnMobs ? 0 : -1);
     std::printf("spawn spawn_mobs=%d sync_light=%d entities=%zu "
                 "entity_chunks=%zu no_light_chunks=%llu\n",
-                spawnMobsReported, syncLight ? 1 : 0, spawnEntities,
+                spawnMobsReported, (asyncLight ? 0 : 1), spawnEntities,
                 spawnEntityChunks,
                 static_cast<unsigned long long>(noLightChunks));
     std::fflush(stdout);

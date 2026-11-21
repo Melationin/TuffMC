@@ -731,7 +731,8 @@ void testAsyncWorldGenLightAndSaveOnlyOnUnload() {
   auto generator = std::make_shared<TestGenerator>(false);
   WorldChunkManager manager(world, store, 2, 4, emptyEntityProbe, {},
                             generator);
-  require(manager.asyncWorldGenLight(), "asyncWorldGenLight defaults to true");
+  require(!manager.asyncWorldGenLight(),
+            "asyncWorldGenLight defaults to false (S-3b: SPAWN needs generation light)");
   require(manager.saveOnlyOnUnload(), "saveOnlyOnUnload defaults to true");
   manager.setAutosaveLimitsForTest({64, 8, 32,
                                     std::chrono::milliseconds{5},

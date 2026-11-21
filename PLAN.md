@@ -126,8 +126,8 @@
   `WorldGenRegion` 增线程安全 `addFreshEntity(nbt::Tag)`（只写中心 `ProtoChunk::entities()`）与 `getTopNonCollidingPos`/`noCollision`；实现 `NoiseBasedChunkGenerator::spawnOriginalMobs` 与 `NaturalSpawner::spawnMobsForChunkGeneration`（群系取点、几何循环、4 次游走、坐标夹紧、`CHUNK_GENERATION`）；主线程经 `promoteProtoToWorld`/`installGeneratedProtoChunk`/`installLoaded` 物化实体。
   依据 `ChunkPyramid.java:38`、`ChunkStatusTasks.java:159-203`、`NoiseBasedChunkGenerator.java:490-498`、`NaturalSpawner.java:369-449`。执行 G-01…G-05；并行 worker 不得写 `World::entities`，保持 `writeRadius=0`。
 
-- **S-3b 异步光照下的区块生成期 SPAWN（后续，未阻塞 S-4/S-6）**
-  当前默认 `asyncWorldGenLight=true` 时 `SPAWN` 阶段读不到本区块光照，亮度门槛规则 fail-closed，区块生成期不产出 CREATURE（`worldgen_spawn_stage` 有可观察计数与日志）。需要把 `SPAWN` 推迟到主线程 `LightService` 发布之后，或在生成期同步计算本区块光照；验收 async 计数从 64 降到 0，且不改既有时序与吞吐。未完成前不得把区块生成期刷怪表述为默认可用。
+- **S-3b 区块生成期 SPAWN 的光照前置（默认路径已解决）**
+  默认 `asyncWorldGenLight` 已改为 `false`：`Light` 阶段在生成 worker 内联算光，`SPAWN` 能读到本区块亮度，区块生成期默认产出 CREATURE。显式开启 async（服务端 `--async-worldgen-light`、基准 `--async-light`）时 `SPAWN` 仍读不到光照、亮度门槛规则 fail-closed，`worldgen_spawn_stage` 有可观察计数与日志；把 SPAWN 推迟到主线程光照发布之后仍属后续工作，未完成前不得声称显式 async 模式可用。
 
 - **S-4 运行期自然刷怪与清除**
   实现 `PotentialCalculator`、`LocalMobCapCalculator`、`SpawnState` 与 `NaturalSpawner` 的 `createState`/`getFilteredSpawningCategories`/`spawnForChunk`/`spawnCategoryFor{Chunk,Position}`；在 `World::tick` 的既有顺序（方块刻/流体刻 → `tickChunks` → 区块广播 → 方块事件 → `tickEntities`）中接入，`Mob::tick` 前执行 `checkDespawn`。

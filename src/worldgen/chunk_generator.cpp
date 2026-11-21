@@ -346,9 +346,10 @@ bool WorldGenRegion::containsAnyLiquid(const Aabb &box) const {
 }
 
 std::optional<int> WorldGenRegion::lightAt(LightLayer layer, Pos pos) const {
-  // TODO(S-3-followup): 默认 `asyncWorldGenLight=true` 时两处数据源都为空（Light 阶段
-  // 只投递给主线程 LightService），返回 nullopt -> 调用方按原版「未照明 = 0」处理。
-  // 这是当前架构限制，见 docs/spawn/mob_spawning_implementation.md 的 S-3 未实现项第 1 条。
+  // 显式 `asyncWorldGenLight=true` 时两处数据源都为空（Light 阶段只投递给主线程
+  // LightService），返回 nullopt -> 调用方按原版「未照明 = 0」处理。
+  // 默认已在 S-3b 改为同步算光，因此正常路径能读到本区块光照；显式 async 的限制见
+  // docs/spawn/mob_spawning_implementation.md 的 S-3 未实现项第 1 条。
   if (center_.isOutsideBuildHeight(pos.y))
     return std::nullopt;
   const int sectionY = pos.y >> 4;

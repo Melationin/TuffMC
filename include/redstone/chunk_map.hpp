@@ -44,7 +44,7 @@ struct WorldGenSchedulerConfig {
   std::size_t maxInFlightResidency = 0; // 0 = auto clamp(threadCount*3, 16, 64)
   std::size_t maxInFlightBuffer = 0;    // 0 = auto clamp(threadCount*2, 8, 32)
   std::size_t batchWavefrontLimit = 0;  // 0 = auto clamp(threadCount*4, 32, 128)
-  bool asyncWorldGenLight = true;       // true = non-blocking InitializeLight/Light -> LightService
+  bool asyncWorldGenLight = false;      // true = non-blocking InitializeLight/Light -> LightService; default false so SPAWN sees light
 };
 } // namespace worldgen
 

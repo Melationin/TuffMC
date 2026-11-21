@@ -48,7 +48,9 @@ struct ServerWorldOptions {
   std::filesystem::path worldgenDirectory;
   // 世界生成工作线程数；0 = 自动（hardware_concurrency/2 夹在 1..8）。
   int worldgenThreads = 0;
-  bool asyncWorldGenLight = true;
+  // S-3b：默认同步算光，保证区块生成期 SPAWN 有光照可读；
+  // 显式设为 true 可恢复旧的异步投递模式。
+  bool asyncWorldGenLight = false;
   bool saveOnlyOnUnload = true;
 };
 
