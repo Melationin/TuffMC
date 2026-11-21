@@ -1,5 +1,14 @@
 // 离线世界生成吞吐基准：在内存中连续生成 size x size 个 FULL 区块（不写盘、不安装 World），
 // 统计墙钟/CPU/每区块耗时与调度器统计，用于优化前后的同机对比。
+//
+// S-6 追加的显式开关（默认都不传 = 与之前完全一致，SpawnContext 原样不动）：
+//   * --spawn-mobs：主线程注入 SpawnContext{spawnMobs=true}，让区块生成期走 SPAWN；
+//   * --no-spawn-mobs：显式注入 SpawnContext{spawnMobs=false}，作为「关闭 SPAWN」的
+//     A 组基线。必须显式给出，因为 S-3 的 ChunkGenerator 默认 spawnContext 就是
+//     spawnMobs=true（server_worlds 会按 game_rules 注入，历史基准因此一直隐含 SPAWN）；
+//   * --sync-light：config.asyncWorldGenLight=false，Light 阶段在生成 worker 内联算光，
+//     使紧随其后的 SPAWN 真能读到亮度（默认 async 模式下 SPAWN 读不到光照，
+//     亮度门槛谓词 fail-closed，见 S-3b）。
 
 #include "redstone/allocator.hpp"
 #include "redstone/dimension.hpp"
@@ -663,6 +672,7 @@ int main(int argc, char **argv) {
                  "[--seed N] [--size N] [--threads N] [--repeat N] "
                  "[--no-strongholds] [--dim overworld|nether|end]\n"
                  "       [--light] [--serialize] [--install]\n"
+                 "       [--spawn-mobs] [--no-spawn-mobs] [--sync-light]\n"
                  "       [--fly-bench] [--view-distance N] [--fly-duration S] "
                  "[--fly-speeds \"40,80,...\"] [--no-refine]\n"
                  "       [--mem-report] [--jemalloc-dump FILE] "
@@ -679,6 +689,9 @@ int main(int argc, char **argv) {
   bool withLight = false;
   bool withSerialize = false;
   bool withInstall = false;
+  bool spawnMobs = false;
+  bool noSpawnMobs = false;
+  bool syncLight = false;
   bool flyBench = false;
   int viewDistance = 10;
   double flyDurationSec = 4.0;
@@ -707,6 +720,12 @@ int main(int argc, char **argv) {
       withSerialize = true;
     } else if (arg == "--install") {
       withInstall = true;
+    } else if (arg == "--spawn-mobs") {
+      spawnMobs = true;
+    } else if (arg == "--no-spawn-mobs") {
+      noSpawnMobs = true;
+    } else if (arg == "--sync-light") {
+      syncLight = true;
     } else if (arg == "--fly-bench") {
       flyBench = true;
     } else if (arg == "--view-distance" && i + 1 < argc) {
@@ -730,6 +749,20 @@ int main(int argc, char **argv) {
   }
   if (size <= 0 || repeat <= 0 || viewDistance < 0 || flyDurationSec <= 0.0)
     return 2;
+  if (spawnMobs && noSpawnMobs) {
+    std::fprintf(stderr, "--spawn-mobs and --no-spawn-mobs are mutually exclusive\n");
+    return 2;
+  }
+  if (syncLight && withLight) {
+    // 两种光照模式互斥：--light 走 LightService 异步发布，--sync-light 走生成期
+    // 内联预计算；同时打开会得到两份不同的光照数据源，A/B 结论没有意义。
+    std::fprintf(stderr, "--sync-light cannot be combined with --light\n");
+    return 2;
+  }
+  if (syncLight && flyBench) {
+    std::fprintf(stderr, "--sync-light is only supported by the batch benchmark\n");
+    return 2;
+  }
 
   const WorldgenRegistries registries =
       WorldgenRegistries::loadFromDirectory(assetsDir);
@@ -742,11 +775,24 @@ int main(int argc, char **argv) {
 
   for (int run = 0; run < repeat; ++run) {
     auto generator = makeGenerator(registries, dim);
+    const DimensionTypeSpec runDimSpec = dimensionFor(dim);
+    if (spawnMobs || noSpawnMobs) {
+      // S-3：生成期刷怪开关由主线程显式注入（worker 只读快照）。
+      // spawnMobs 对应 GameRules.SPAWN_MOBS；hasCeiling / seaLevel 来自维度类型
+      // 与 NoiseGeneratorSettings，由生成器自身的 seaLevel() 提供。
+      // 未传任何开关时保持历史行为（SpawnContext 原样不动 = 生成器默认）。
+      generator->setSpawnContext(SpawnContext{spawnMobs, runDimSpec.hasCeiling,
+                                              generator->seaLevel()});
+    }
     if (!strongholds)
       generator->setConcentricRingsEnabled(false);
     WorldGenSchedulerConfig config;
     if (threads > 0)
       config.threadCount = static_cast<std::size_t>(threads);
+    // --sync-light：Light 阶段在生成 worker 内联算出本区块光照并写入
+    // ProtoChunk::precomputedLight，SPAWN 阶段因此读得到亮度。默认 async=true
+    // 只把工作投递给主线程 LightService，SPAWN 读不到光照（S-3b）。
+    config.asyncWorldGenLight = !syncLight;
 
     // 运行态世界只在需要光照 / 序列化 / 晋升时创建：光照引擎由 World 持有，
     // 序列化与 ProtoChunk->World 晋升都围绕同一个世界进行（仍然不落盘）。
@@ -767,6 +813,11 @@ int main(int argc, char **argv) {
       lightContext = std::make_shared<LightOpticalContext>();
       lightContext->set(world->lightService()->opticalTable(),
                         world->lightService()->skyLightEnabled());
+    } else if (syncLight) {
+      // 同步光照只需要 26.1 光学查找表，不需要 LightService 与泵线程：光照完全在
+      // 生成 worker 的 Light 阶段内联完成，不投递任何队列（lightQueue == nullptr）。
+      lightContext = std::make_shared<LightOpticalContext>();
+      lightContext->set(defaultLightOpticalTable(), runDimSpec.hasSkyLight);
     }
     GeneratedLightQueue lightQueue;
     WorldGenScheduler scheduler(*generator, seed, nullptr, nullptr, lightContext,
@@ -802,6 +853,8 @@ int main(int argc, char **argv) {
         }
       });
     }
+    // SPAWN 的「缺光照」计数是进程级全局量，用差值而不是假设从 0 开始。
+    const std::uint64_t noLightBefore = chunkGenerationSpawnWithoutLightCount();
     const auto wallStart = std::chrono::steady_clock::now();
     const double cpuStart = processCpuSeconds();
     scheduler.ensureStatusBatch(requests, ChunkTicketPos{0, 0});
@@ -812,6 +865,24 @@ int main(int argc, char **argv) {
       lightPump.join();
     if (withLight)
       drainLightQueue();
+    const std::uint64_t noLightChunks =
+        chunkGenerationSpawnWithoutLightCount() - noLightBefore;
+
+    // 计时窗口之外再统计一次生成期实体：这是 SPAWN 真的跑过（而不是 0 成本）的
+    // 证据。B 组必须 > 0；默认 async 光照 + --spawn-mobs 组必须是 0 且缺光照计数
+    // 覆盖全部区块（S-3b）。
+    std::size_t spawnEntities = 0;
+    std::size_t spawnEntityChunks = 0;
+    for (const ChunkBatchRequest &request : requests) {
+      const BaseChunk *found = scheduler.findChunk(request.pos);
+      const auto *proto = (found != nullptr && found->isProtoChunk())
+                              ? static_cast<const ProtoChunk *>(found)
+                              : nullptr;
+      if (proto == nullptr || proto->entities().empty())
+        continue;
+      ++spawnEntityChunks;
+      spawnEntities += proto->entities().size();
+    }
 
     std::size_t resident = 0;
     for (const ChunkBatchRequest &request : requests) {
@@ -848,6 +919,12 @@ int main(int argc, char **argv) {
         stats.parallelDispatches, resident, strongholds ? 1 : 0, peakRssKb(),
         latAvgMs, latP50Ms, latP95Ms, latP99Ms, latMaxMs, cps,
         stats.spatialConflicts);
+    const int spawnMobsReported = spawnMobs ? 1 : (noSpawnMobs ? 0 : -1);
+    std::printf("spawn spawn_mobs=%d sync_light=%d entities=%zu "
+                "entity_chunks=%zu no_light_chunks=%llu\n",
+                spawnMobsReported, syncLight ? 1 : 0, spawnEntities,
+                spawnEntityChunks,
+                static_cast<unsigned long long>(noLightChunks));
     std::fflush(stdout);
 
     if (world) {

@@ -172,6 +172,10 @@ if(REDSTONE_BUILD_BENCHMARKS)
   target_link_libraries(redstone_random_tick_benchmark PRIVATE redstone_core redstone_allocator)
   add_executable(worldgen_throughput_benchmark benchmarks/worldgen_throughput_benchmark.cpp)
   target_link_libraries(worldgen_throughput_benchmark PRIVATE redstone_core redstone_allocator)
+  # S-6: runtime natural-spawn cost (dark-room plate fixture, 1 player steady state
+  # and the no-player zero-cost regression). Offline, no protocol, no save files.
+  add_executable(natural_spawn_benchmark benchmarks/natural_spawn_benchmark.cpp)
+  target_link_libraries(natural_spawn_benchmark PRIVATE redstone_core redstone_allocator)
   if(REDSTONE_BENCHMARK_COUNT_ALLOCATIONS)
     add_library(redstone_counted_allocator OBJECT src/allocator.cpp)
     target_include_directories(redstone_counted_allocator PUBLIC include)

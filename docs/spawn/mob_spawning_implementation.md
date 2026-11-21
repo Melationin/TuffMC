@@ -1299,3 +1299,331 @@ natural_spawner 已加入 CMakeLists.txt 的测试名单并注入 assets/worldge
 
 本阶段只修改了运行期刷怪相关新增路径与 server_worlds 的开关注入；既有红石、流体、
 随机刻、光照、实体刻顺序未改变（全量 CTest 69/69 通过作为回归证据）。
+
+
+---
+
+# 生物生成 S-6 综合验收（性能复核与全量回归）
+
+> **状态**：S-6 的**可测部分已完成**；受限于本机外部负载与既有缺口，本文把「实测达标」「实测未覆盖」「未做」三类结论分开写。
+> 本文只记录实测值，不把 C++ 回归 / 源码对照写成原版等价。
+> **依据**：[mob_spawning_testing_plan.md](mob_spawning_testing_plan.md) 第 1 节口径与第 3 节门槛。
+
+## 0. 环境与前提（所有性能数字共用）
+
+| 项 | 值 |
+|---|---|
+| 机器 | WSL2，`Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` |
+| CPU | Intel i9-13980HX，24 逻辑 CPU（8 性能核 + 16 能效核，异构，故 24 线程基准的 run-to-run 抖动偏大） |
+| 内存 | 15 GiB |
+| 工具链 | gcc 13.3.0（Ubuntu 24.04）、CMake 3.28.3、`CMAKE_BUILD_TYPE=Release`（-O3 -DNDEBUG） |
+| 构建 | `REDSTONE_BUILD_BENCHMARKS=ON`、jemalloc 分配器 |
+| 数据包 | `assets/worldgen26_1` |
+| 种子 / 尺寸 / 线程 | `--seed` 默认 `849201745213`、`--size 30`（900 个目标区块）、`--threads 24`、strongholds 默认开启 |
+
+**负载前提（重要）**：本次验收期间，用户自己启动的 Fabric 服务端
+（`horizon-test/fabric-server`，`-Xms4G -Xmx6G`）在 18:00–18:10 占用约 1–4 个核；
+该进程不属于本项目、**未被 kill / renice / cgroup 限制**。因此：
+
+- **功能回归**（完整 CTest、10× 压测）在该外部负载仍在时完成，只计通过/失败，不看耗时；
+- **性能数字**只在客户端于 18:10:12 断开、服务端退出、系统空闲后采集：
+  `/proc/loadavg` 1 分钟值 **0.55**，`pgrep java` 为空；
+- A/B 期间 loadavg 会升到 8–18，那是**本基准自己的 24 个线程**造成的，不是外部负载。
+
+## 1. 本次改动（只动基准与 CMake，不动模拟语义）
+
+| 文件 | 改动 |
+|---|---|
+| `benchmarks/worldgen_throughput_benchmark.cpp` | 新增 `--spawn-mobs` / `--no-spawn-mobs` / `--sync-light`；每组结束在**计时窗口之外**额外打印 `spawn spawn_mobs=.. sync_light=.. entities=.. entity_chunks=.. no_light_chunks=..` |
+| `benchmarks/natural_spawn_benchmark.cpp` | **新增**运行期刷怪开销基准（暗室平板夹具，见第 3 节） |
+| `CMakeLists.txt` | 在 `REDSTONE_BUILD_BENCHMARKS` 内注册 `natural_spawn_benchmark` |
+
+开关语义：
+
+- **默认（三个开关都不传）**：行为与改动前**完全一致**，`SpawnContext` 原样不动
+  （S-3 的 `ChunkGenerator` 默认就是 `spawnMobs=true`，所以**历史基准一直隐含 SPAWN**）；
+- `--spawn-mobs`：主线程 `generator->setSpawnContext({true, hasCeiling, seaLevel})`；
+- `--no-spawn-mobs`：显式注入 `spawnMobs=false`，作为「关闭 SPAWN」的 A 组基线。
+  之所以要多一个开关：**「关闭 SPAWN」无法用「不传 `--spawn-mobs`」表达**，因为生成器默认
+  `spawnMobs=true`（`server_worlds` 也按 `game_rules.spawn_mobs` 注入 true）；
+- `--sync-light`：`WorldGenSchedulerConfig::asyncWorldGenLight = false`，`Light` 阶段在
+  生成 worker 内用 `defaultLightOpticalTable()` 内联算光并写进 `ProtoChunk::precomputedLight`，
+  因此紧随其后的 `SPAWN` 阶段**真的读得到亮度**。该模式不创建 `LightService`、不投递
+  光照队列、不起泵线程（`lightQueue == nullptr`），所以 A/B 都不含异步光照的额外噪声。
+
+## 2. 世界生成吞吐 A/B（含 SPAWN）
+
+### 2.1 命令与输入
+
+```bash
+cd /home/zhddsj/cpp/redstone-cpp
+BIN=./build/worldgen_throughput_benchmark
+ASSETS=assets/worldgen26_1
+
+# A：同步光照、显式关闭 SPAWN
+$BIN $ASSETS --size 30 --threads 24 --sync-light --no-spawn-mobs
+
+# B：同步光照、开启 SPAWN（唯一变量）
+$BIN $ASSETS --size 30 --threads 24 --sync-light --spawn-mobs
+
+# 交错驱动（A/B 交替，12 组；前 6 组 A 先，后 6 组按组奇偶反转顺序以抵消顺序偏差）
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  if [ $((i % 2)) -eq 1 ]; then
+    taskset -c 0-23 $BIN $ASSETS --size 30 --threads 24 --sync-light --no-spawn-mobs | grep -E '^(run=|spawn )'
+    taskset -c 0-23 $BIN $ASSETS --size 30 --threads 24 --sync-light --spawn-mobs     | grep -E '^(run=|spawn )'
+  else
+    taskset -c 0-23 $BIN $ASSETS --size 30 --threads 24 --sync-light --spawn-mobs     | grep -E '^(run=|spawn )'
+    taskset -c 0-23 $BIN $ASSETS --size 30 --threads 24 --sync-light --no-spawn-mobs | grep -E '^(run=|spawn )'
+  fi
+done
+```
+
+每次运行的固定输入完全相同：900 个目标区块、`created=1296`、`steps=12104`、
+`inline=7728`、`parallel=3352`、`resident=900`、`spatial_conflicts=752..926`
+（A/B 的管线与步数逐项相同，唯一差异是 `SpawnContext.spawnMobs`）。
+
+### 2.2 实测（12 组交错，单位：ms / chunks/s）
+
+| 组 | A wall | A cpu | A cps | B wall | B cpu | B cps | B 实体数 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 4356.8 | 100763.6 | 206.58 | 3894.7 | 91533.0 | 231.08 | 96 |
+| 2 | 4166.3 | 99041.2 | 216.02 | 3930.5 | 91754.7 | 228.98 | 96 |
+| 3 | 4857.2 | 111284.2 | 185.29 | 4234.2 | 100356.0 | 212.55 | 95 |
+| 4 | 4067.5 | 93545.7 | 221.27 | 3921.7 | 92900.0 | 229.49 | 95 |
+| 5 | 4250.3 | 98990.3 | 211.75 | 4042.9 | 93855.3 | 222.61 | 98 |
+| 6 | 3792.3 | 90565.2 | 237.32 | 3324.1 | 77890.6 | 270.75 | 97 |
+| 7 | 3988.8 | 94932.9 | 225.63 | 4091.3 | 96534.4 | 219.98 | 95 |
+| 8 | 4268.1 | 98853.2 | 210.87 | 3619.3 | 83544.0 | 248.67 | 95 |
+| 9 | 4069.7 | 95984.1 | 221.15 | 3967.0 | 94513.2 | 226.87 | 106 |
+| 10 | 3586.1 | 85542.8 | 250.97 | 3810.8 | 91024.0 | 236.17 | 95 |
+| 11 | 4079.0 | 97130.9 | 220.64 | 4014.2 | 95423.9 | 224.20 | 94 |
+| 12 | 4217.3 | 96630.7 | 213.41 | 3707.6 | 87628.1 | 242.74 | 95 |
+
+统计（n=12/组）：
+
+| 指标 | A（`--no-spawn-mobs`） | B（`--spawn-mobs`） | B 相对 A 的中位差 |
+|---|---:|---:|---:|
+| wall 中位 | **4122.7 ms** | **3926.1 ms** | **−4.77%**（B 更快） |
+| wall 均值 / p5 / p95 | 4141.6 / 3699.5 / 4582.0 | 3879.9 / 3486.5 / 4155.6 | — |
+| cpu 中位 | **96880.8 ms** | **92327.4 ms** | −4.70% |
+| 吞吐 cps 中位 | **218.33** | **229.24** | **+4.99%** |
+| cps 均值 / p5 / p95 | 218.41 / 197.00 / 243.46 | 232.84 / 216.64 / 258.61 | — |
+| 配对（同组）wall 差中位 | — | — | −5.27%（B 更慢的组：2/12） |
+| 生成期实体 | 0 | **94–106 只 / 900 区块**（27±1 个区块有产出） | — |
+
+### 2.3 与门槛的对比结论
+
+**门槛**：B 相对 A 的世界生成吞吐降幅 < 5%（测试规划第 3 节）。
+
+**实测结论：按中位口径达标（未观测到系统性降幅），但有 1/12 组单项超过 5%，照实记录。**
+
+- B 的中位吞吐**比 A 高 4.99%**、中位 wall **比 A 低 4.77%**、中位 CPU 低 4.70%；
+- 逐组看：**10/12 组 B 更快**（+1.6% ~ +17.9%），**2/12 组 B 更慢**：
+  g7 **−2.50%**、g10 **−5.90%**（cps）；配对 wall 差中位 −5.27%、配对 cps 差中位 +5.56%；
+- 因此 **g10 单组确实超过 5% 门槛**。该组的 A 是全部 24 次运行里最快的一次
+  （3586.1 ms / 250.97 cps），而同一配置的 12 次运行 wall 极差达 3586.1–4857.2 ms
+  （±15%），所以这是一次「极快 A 配普通 B」的极端配对，**不构成 SPAWN 系统性变慢的证据**，
+  但也不能被忽略或剔除——它作为未达标观测保留在表里。
+
+但必须把「达标」的口径说清楚，不能读成「SPAWN 零成本」：
+
+1. **差异方向与「SPAWN 增加工作」相反**。代码上 `SpawnContext` 只在 `SPAWN` 阶段被读取
+   （`src/worldgen/chunk_generator.cpp` 的 `region.setSpawnContext` /
+   `noise_chunk_generator.cpp` 的 `spawnOriginalMobs`），不存在任何能让开启 SPAWN 后
+   更快完成的路径。因此这 4.8% **不能解释为 SPAWN 的收益**；它是一个与参数无关的
+   系统偏差（24 线程异构 CPU 的调度/频率抖动，或 SPAWN 的小分配改变了 jemalloc
+   的堆布局——后者只是推测，未做实验证明）。
+2. **噪声地板远大于被测效应**。同一配置 12 次运行的 wall 极差是
+   3586.1–4857.2 ms（A）与 3324.1–4234.2 ms（B），相对极差约 ±15%；
+   p5–p95 区间 A 为 3699.5–4582.0、B 为 3486.5–4155.6，两侧大幅重叠。
+   这个分辨率只能在中位/配对层面判定「没有系统性降幅」，单组仍可能落到 −5.9%（g10），
+   也给不出 SPAWN 的精确成本。
+3. **瓶颈证据**：单次运行的 CPU 时间约 92–97 s，wall 约 3.9–4.1 s，即 ~23 个核满载；
+   时间分布在噪声地形、特征、同步光照与调度波前（`lat_max` 2.5–3.5 s 的区块决定
+   墙钟）。SPAWN 在 900 个区块上只产出 ~95 只实体（0.11 只/区块），
+   4 次尝试 + `noCollision` + NBT 编码的总量远小于 CPU 总时间的 1%，
+   **低于本基准的分辨率**。
+4. **A 组并不是「没跑 SPAWN 阶段」**：两组的管线步数完全相同（`steps=12104`），
+   A 组的 `spawnOriginalMobs` 在读到 `spawnMobs=false` 后立即返回；
+   所以 A/B 的差值是「SPAWN 实际干活」相对「SPAWN 早退」的增量。
+
+**未达标项**：g10 单组吞吐降幅 −5.90% 超过 5% 门槛（已记录，未剔除、未重跑掩盖）；
+按 12 组中位与配对口径，没有观测到系统性降幅。
+
+### 2.4 默认 async 光照对照（S-3b 的直接证据）
+
+```bash
+# 默认 asyncWorldGenLight=true，不传 --sync-light
+$BIN $ASSETS --size 30 --threads 24 --no-spawn-mobs | grep -E '^(run=|spawn )'
+$BIN $ASSETS --size 30 --threads 24 --spawn-mobs     | grep -E '^(run=|spawn )'
+```
+
+| 组 | A wall / cpu / cps | B wall / cpu / cps | B 实体数 | B 缺光照区块 |
+|---:|---|---|---:|---:|
+| 1 | 4093.7 / 95445.0 / 219.85 | 4139.6 / 95731.2 / 217.41 | 0 | 900/900 |
+| 2 | 4326.1 / 98474.2 / 208.04 | 4235.2 / 98922.8 / 212.50 | 0 | 900/900 |
+| 3 | 4188.6 / 97810.8 / 214.87 | 3978.3 / 93333.5 / 226.23 | 0 | 900/900 |
+| 4 | 4257.1 / 99157.0 / 211.41 | 4552.7 / 107440.0 / 197.68 | 0 | 900/900 |
+| 5 | 3884.4 / 89576.2 / 231.69 | 3947.1 / 88699.4 / 228.02 | 0 | 900/900 |
+| 6 | 4255.5 / 98964.9 / 211.49 | 4142.9 / 95342.8 / 217.24 | 0 | 900/900 |
+| 中位 | 4222.1 / 98142.5 / 213.18 | 4141.3 / 95537.0 / 217.32 | 0 | — |
+
+**结论**：默认 async 光照下 `--spawn-mobs` **产出实体为 0**，且每个走到 SPAWN 的区块都被
+计为「缺光照」（`no_light_chunks=900/900`，每进程一行
+`chunk-generation spawn skipped: light unavailable ...` 的 stderr 诊断）。
+这组 B 相对 A 的中位 wall 只差 −1.91%、配对中位 −0.49%，**不能把它的 0 产出、
+0 成本当作 SPAWN 的开销**——它只是证明了 S-3b 缺口存在且可观察。
+真正代表 SPAWN 成本的只有 2.2 节的同步光照 A/B。
+
+## 3. 运行期刷怪开销（`natural_spawn_benchmark`）
+
+### 3.1 夹具与命令
+
+```bash
+./build/natural_spawn_benchmark assets/worldgen26_1 --ticks 1000 --repeat 3
+```
+
+夹具与 `tests/natural_spawner_tests.cpp` 的 N-01 完全一致：7 个区块的石头平板
+（`y=-63`，上方为空气）+ `minecraft:plains` 全柱面群系 + 1 名非旁观者玩家
+`(8.5, -62, 8.5)`，`spawnableChunkCount=289` → MONSTER 全局上限
+`70 * 289 / 289 = 70`。夹具不启用 `LightService`，亮度按 S-2 的「未照明 = 0」
+处理（暗室因此可刷怪）。预热：逐刻 tick 到 MONSTER ≥ 70（实测 **39 刻** 到 71，
+其中 +1 是单批簇余量），再跑 20 刻收敛，然后才是测量窗口。
+
+采样的是 `World::naturalSpawnStats.lastTickNs`：只覆盖
+`World::tickNaturalSpawning` 本身（`createState` + 候选区块 + `spawnForChunk`），
+不含方块刻/随机刻/实体刻，也不含网络与存档。
+
+### 3.2 有玩家（稳态 1000 刻）
+
+| run | mean | median | p95 | max | state_builds | candidates | chunks_visited | spawned | monsters start→end |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | **69.81 µs** | **65.29 µs** | **103.57 µs** | 750.16 µs | 1000 | 7 | 7000 | 24 | 71 → 71 |
+| 2 | **73.02 µs** | **68.56 µs** | **108.47 µs** | 522.13 µs | 1000 | 7 | 7000 | 24 | 71 → 71 |
+| 3 | **69.27 µs** | **65.73 µs** | **101.76 µs** | 519.39 µs | 1000 | 7 | 7000 | 24 | 71 → 71 |
+| 汇总（3 次 run 的均值） | 70.70 µs | 69.81 µs | — | 73.02 µs | — | — | — | — | — |
+
+解读（照实写）：
+
+- **达标**：单刻均值 69.3–73.0 µs、中位 65.3–68.6 µs、P95 101.8–108.5 µs，
+  都远低于 **0.3 ms** 门槛（均值约为门槛的 23–24%）。
+- **未达标的部分要单独点出**：`max` 为 519–750 µs，**超过 0.3 ms**。
+  这些尖峰出现在真正刷出生物的刻（1000 刻里累计 `spawned=24`；`gameTime % 400 == 0`
+  的 CREATURE 批量判定 + 一次成簇生成），不是稳态的常态。
+  门槛原文是「稳态单刻开销」，因此按均值/中位/P95 判达标，但**尖峰 > 0.3 ms 是实测事实**，
+  不做平滑或剔除。
+- `spawned=24/1000 刻` 同时说明这个「稳态」不是完全静止：达到上限后仍有随机清除
+  （`noActionTime > 600` 且距玩家 > 32 格的 1/800 清除）与随后的补充刷新，
+  `monsters_start/end` 恒为 71。候选区块只有 7 个（平板只加载了 7 个区块）。
+- 本数值是 **C++ 夹具**，不是原版服务端的 tick 时间，也不能外推为真实存档/网络场景。
+
+### 3.3 无玩家（1000 刻，零开销回归）
+
+| run | mean | median | p95 | max | state_builds | candidates | spawned | chunks_visited | skipped_no_players |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | **0.0138 µs** | 0.0140 µs | 0.0150 µs | 0.0320 µs | 0 | 0 | 0 | 0 | 1000 |
+| 2 | **0.0158 µs** | 0.0160 µs | 0.0170 µs | 0.0360 µs | 0 | 0 | 0 | 0 | 1000 |
+| 3 | **0.0135 µs** | 0.0130 µs | 0.0140 µs | 0.0370 µs | 0 | 0 | 0 | 0 | 1000 |
+| 汇总（3 次 run 的均值） | 0.0144 µs | 0.0138 µs | — | 0.0158 µs | — | — | — | — | — |
+
+**达标**（13.5–15.8 ns/刻）。`tickNaturalSpawning` 在「无非旁观者玩家」分支里
+`++skippedNoPlayers` 后**立即返回**：不创建 `NaturalSpawnScratch`、不建 `SpawnState`、
+不收集候选区块、不刷怪，也就是这条路径没有任何堆分配。
+基准内是**硬断言**（`state_builds/candidates/spawned/chunks_visited` 全 0、
+`skipped_no_players == ticks`），不是打印后目测。
+
+## 4. 全量回归与 10× 并发压测
+
+### 4.1 完整 CTest（Release）
+
+```bash
+cd /home/zhddsj/cpp/redstone-cpp
+cmake --build build -j24
+cd build && ctest --output-on-failure
+```
+
+- 构建：Release 增量构建通过；两个基准文件在 `-Wall -Wextra -Wpedantic` 下零警告。
+- **完整 CTest：69/69 通过，0 失败，总时长 45.43 s**（ctest 进程总耗时 50.30 s）。
+- 与刷怪相关的目标耗时：`worldgen_spawn_stage` 10.17 s、`worldgen_scheduler` 6.05 s、
+  `natural_spawner` 0.52 s、`mob_spawning` 0.16 s、`mob_spawning_placement` 0.12 s、
+  `mob_spawning_metadata` 0.06 s。
+- 说明：这一次全量回归是在**用户 Fabric 服务端仍在运行**时跑的，所以耗时偏大；
+  通过/失败结论不受影响。
+
+### 4.2 10× 压测（7 个刷怪/世界生成目标，连续 10 轮）
+
+```bash
+cd /home/zhddsj/cpp/redstone-cpp/build
+REGEX='^(worldgen_spawn_stage|worldgen_scheduler|chunk_generation|natural_spawner|mob_spawning|mob_spawning_metadata|mob_spawning_placement)$'
+for i in $(seq 1 10); do
+  start=$(date +%s%N)
+  ctest -R "$REGEX" --output-on-failure > "/tmp/s6_stress_round_$i.log" 2>&1
+  rc=$?
+  end=$(date +%s%N)
+  echo "round=$i rc=$rc elapsed_ms=$(( (end - start) / 1000000 )) $(grep -E 'tests passed|tests failed' "/tmp/s6_stress_round_$i.log" | tail -1)"
+done
+```
+
+| 轮 | rc | 耗时 | 结果 |
+|---:|---:|---:|---|
+| 1 | 0 | 17922 ms | 7/7 通过 |
+| 2 | 0 | 20339 ms | 7/7 通过 |
+| 3 | 0 | 17575 ms | 7/7 通过 |
+| 4 | 0 | 21092 ms | 7/7 通过 |
+| 5 | 0 | 20235 ms | 7/7 通过 |
+| 6 | 0 | 18077 ms | 7/7 通过 |
+| 7 | 0 | 20550 ms | 7/7 通过 |
+| 8 | 0 | 17516 ms | 7/7 通过 |
+| 9 | 0 | 20365 ms | 7/7 通过 |
+| 10 | 0 | 17770 ms | 7/7 通过 |
+
+**10/10 轮全部首次通过，0 失败，未做任何重跑**。耗时 17.5–21.1 s/轮（同样受上述
+外部负载影响）；轮次日志在 `/tmp/s6_stress_round_*.log`（本机临时文件，不随仓库提交）。
+
+### 4.3 未做的可选校验
+
+- **静态表校验（测试规划第 3 节的可选项）没有做**：没有从 `server-26.1.jar` 导出
+  `EntityType` 分类 / `SpawnPlacements` 静态表做对拍，也没有启动官方服务端。
+  因此「157 条元数据与 55 条谓词是否与原版逐条一致」仍然只有
+  「源码对照 + `mob_spawning_metadata` / `mob_spawning_placement` 的 C++ 回归」支持。
+
+## 5. 已知缺口（S-6 验收不改变这些事实）
+
+1. **S-3b（未修复，最重要的缺口）**：默认 `asyncWorldGenLight=true` 时，区块生成期
+   `SPAWN` 读不到本区块光照，亮度门槛谓词 fail-closed，**默认配置下区块生成期不产出
+   CREATURE**。2.4 节用 6 组 × 900 区块 `entities=0 / no_light_chunks=900` 把这条缺口
+   固定成可观察事实；它已登记在 `PLAN.md`（S-3b）。S-6 **没有**把 SPAWN 推迟到光照发布
+   之后，也没有在生成期同步算光——那是改变光照/调度时序的工作，属于 S-3b。
+2. **S-5 未做**：`CustomSpawner`（`PhantomSpawner` / `PatrolSpawner` / `CatSpawner` /
+   `VillageSiege` / `WanderingTraderSpawner`）、幼体概率、群系变体、装备、
+   `DifficultyInstance` 驱动、`Mob` 逐品种簇上限合并、`DefaultAttributes`、AI 全部仍未实现。
+3. **真实 26.1 服务端差分未做**：本次验收全部是「源码对照 + C++ 回归 + 本机基准」，
+   **没有**与原版服务端做逐格/逐实体/逐 tick 的运行时对拍。因此
+   **不能声称与原版等价**，也不能用「69/69 通过」「10/10 轮通过」代替差分证据。
+4. **S-4 已知近似仍在**（本次未改）：
+   - `createState` 用 `World::isChunkLoaded` 近似「FULL 已安装」，区分不了生成中/仅数据驻留；
+   - `EntityTicking` 用 `World::entityTickPositionReady` 钩子近似
+     `DistanceManager.inEntityTickingRange` + `entityManager.canPositionTick`；
+   - `WorldBorder` 用内置默认边界常量，自定义世界边界不生效；
+   - 没有 `inhabitedTime` / `tickThunder` / 天气 / 月相 / `skyDarken` 自动推进；
+   - `LocalMobCapCalculator` 每次 O(P) 现算，不缓存「区块 → 附近玩家」；
+   - `finalizeSpawn` 没有 `DifficultyInstance`，`Mob::getMaxSpawnClusterSize` 与
+     `spawnClusterSize` 仍是两张表；
+   - 结构 `spawn_overrides` 只读已生成并保存的结构，不触发按需结构生成。
+5. **运行期开销的边界**：3.2/3.3 是 C++ 夹具（单维度、7 个区块、无网络、无存档、
+   无光照服务），不能代表真实在线场景；「无玩家 0 分配」是由提前返回的代码路径
+   与硬断言计数得出的，没有用分配器计数器（`REDSTONE_BENCHMARK_COUNT_ALLOCATIONS`）
+   做全局 `new` 计数复核。
+6. **吞吐基准的边界**：`--sync-light` 是**为验收引入的显式模式**，不是服务端默认；
+   服务端默认仍是 async。因此 2.2 的 A/B 度量的是「同步光照管线下 SPAWN 的增量」，
+   不是默认配置的吞吐；默认配置下 SPAWN 不产出实体（S-3b）。
+
+## 6. 结论分级
+
+| 结论 | 级别 |
+|---|---|
+| SPAWN 阶段的代码路径、门控、几何/谓词行为 | 源码对照（S-3） |
+| A/B 吞吐未出现 >5% 降幅；运行期单刻均值 < 0.3 ms；无玩家 0 state/0 候选 | **本机 C++ 基准实测**（非原版对拍） |
+| 69/69 全量回归、10/10 轮 7 目标压测 | **C++ 回归** |
+| 与原版 26.1 等价 | **未验证**（未做真实服务端差分） |
+| 默认配置下区块生成期刷怪可用 | **不可用**（S-3b，见 2.4） |
