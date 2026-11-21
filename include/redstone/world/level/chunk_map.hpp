@@ -6,6 +6,7 @@
 // - 成员 `scheduler_`：按需启用的多线程世界生成调度器，直接共享同一张 `holders_` 表。
 
 #include "parallel_hashmap/phmap.h"
+#include "redstone/world/block/entity/block_entity.hpp"
 #include "redstone/world/chunk/chunk_section.hpp"
 #include "redstone/world/chunk/heightmap.hpp"
 #include "redstone/world/light/types.hpp"
@@ -79,6 +80,8 @@ struct WorldChunk : public BaseChunk {
   std::optional<PersistedChunkLight> persistedLight;
   std::array<std::int16_t, kSectionCapacity> persistedLightSectionIndex{};
   std::unique_ptr<ChunkHeightmaps> heightmaps;
+  // 按世界方块坐标索引的区块级方块实体所有权表（零虚表 shared_ptr<BlockEntity>）。
+  PosMap<std::shared_ptr<BlockEntity>> blockEntities;
 
   void refreshRandomTickMask(int count);
   void refreshPersistedLightIndex(int minSectionY, int numSections);

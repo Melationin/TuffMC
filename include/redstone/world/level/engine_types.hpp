@@ -426,10 +426,15 @@ struct PistonSnapshot {
   bool extending = false;
   bool source = false;
 };
+struct ChunkBlockEntitySnapshot {
+  Pos pos;
+  std::string typeId;
+  nbt::Tag updateTag;
+};
 struct ChunkSnapshot {
   int minY = 0, maxY = 0;
   std::vector<SectionSnapshot> sections;
-  std::vector<PistonSnapshot> pistons;
+  std::vector<ChunkBlockEntitySnapshot> blockEntities;
 };
 // 原版 `LevelTicks<ScheduledTick>` 按已加载区块分别维护计划刻容器；`ServerLevel` 分别为
 // `Block` 与 `Fluid` 各持有一个实例，因此将队列抽象为按目标类型参数化的模板。

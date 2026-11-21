@@ -533,6 +533,7 @@ public:
     command.edits = std::move(payload.edits);
     command.ticks = std::move(payload.ticks);
     command.movingPistons = std::move(payload.movingPistons);
+    command.blockEntities = std::move(payload.blockEntities);
     command.entityRecords = std::move(payload.entityRecords);
     command.light = std::move(payload.light);
     if (!enqueue(std::move(command)))
@@ -763,6 +764,7 @@ private:
     ChunkEditPatch edits;
     std::optional<ChunkTickSaveData> ticks;
     std::optional<std::vector<terrain::MovingPistonEntity>> movingPistons;
+    std::optional<std::vector<nbt::Tag>> blockEntities;
     std::optional<std::vector<entity_codec::EntityRecord>> entityRecords;
     std::optional<terrain::ChunkLightPatch> light;
 
@@ -1171,6 +1173,7 @@ private:
     result.loaded.blockTicks = std::move(decoded.blockTicks);
     result.loaded.fluidTicks = std::move(decoded.fluidTicks);
     result.loaded.movingPistons = std::move(decoded.movingPistons);
+    result.loaded.blockEntities = std::move(decoded.blockEntities);
     result.loaded.hasUnsupportedBlockEntities =
         decoded.hasUnsupportedBlockEntities;
     result.loaded.blockEntityError = std::move(decoded.blockEntityError);
@@ -1301,7 +1304,21 @@ private:
           return;
         }
       }
-      if (command.movingPistons) {
+      if (command.blockEntities) {
+        std::string blockEntityError;
+        if (!terrain::patchBlockEntities(
+                found->second.root, *command.blockEntities,
+                blockEntityError)) {
+          Result result;
+          result.kind = ResultKind::SaveDone;
+          result.position = command.position;
+          result.epoch = command.epoch;
+          result.dirtyVersion = command.dirtyVersion;
+          result.detail = std::move(blockEntityError);
+          post(std::move(result));
+          return;
+        }
+      } else if (command.movingPistons) {
         std::string blockEntityError;
         if (!terrain::patchMovingPistonEntities(
                 found->second.root, *command.movingPistons,

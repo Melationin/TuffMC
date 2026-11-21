@@ -107,6 +107,8 @@ public:
   void blockUpdate(Pos, const BlockState &);
   void flushBlockUpdates();
   void blockEvent(const BlockEvent &);
+  void sendBlockEntityData(Pos pos, int typeId, const Bytes &networkNbt);
+  void blockEntityUpdated(const BlockEntity &be);
   void explosion(Vec3 center, float radius, int blockCount);
   void fallingBlockLanded(int entityId, Pos, const BlockState &);
   // 光照工作线程向主线程投递的快照发布回调：首次发送区块会等待协议就绪的光照快照；

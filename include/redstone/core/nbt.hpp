@@ -47,6 +47,8 @@ RootTag parseRoot(std::span<const uint8_t> data);
 Tag parse(std::span<const uint8_t> data);
 // 将 RootTag 序列化为标准大端序二进制 NBT 字节流。
 std::vector<uint8_t> writeRoot(const RootTag &root);
+// 将网络格式无名根标签（TAG_Compound 0x0A + 条目 + 0x00，或 TAG_End 0x00）序列化为字节流。
+std::vector<uint8_t> writeNetwork(const Tag &tag);
 // 解压 zlib/gzip 流；limit 用于限制最大输出字节数以防止恶意或损坏数据耗尽内存。
 std::vector<uint8_t> decompress(std::span<const uint8_t> data, int window_bits,
                                 size_t limit = 128 * 1024 * 1024);

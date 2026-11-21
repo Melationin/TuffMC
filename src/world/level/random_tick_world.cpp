@@ -1371,6 +1371,9 @@ void World::tick() {
     log.push_back({"block_entities", {}, ""});
   pistonTickBlockEntities(*this);
   tickContainerBlockEntities(*this);
+  if (!genericBlockEntityTickers.empty() ||
+      !pendingGenericBlockEntityTickers_.empty())
+    tickGenericBlockEntities();
   if (blockEntityTicker)
     blockEntityTicker(*this);
   // Observe removals caused by block entities without altering the core's

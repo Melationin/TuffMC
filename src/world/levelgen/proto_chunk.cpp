@@ -1066,6 +1066,7 @@ LifecycleLoadedChunk promoteProtoChunkToLoaded(
   out.blockTicks = std::move(source.blockTicks());
   out.fluidTicks = std::move(source.fluidTicks());
   out.movingPistons = std::move(source.movingPistons());
+  out.blockEntities = std::move(source.pendingBlockEntities());
   out.entities = std::move(source.entities());
   return out;
 }

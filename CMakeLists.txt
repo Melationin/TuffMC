@@ -97,6 +97,7 @@ add_library(redstone_core
   src/world/entity/world_entities.cpp
   src/world/entity/explosion.cpp
   src/world/block/rail.cpp
+  src/world/block/entity/block_entity.cpp
   src/world/block/entity/piston.cpp
   src/world/block/entity/containers.cpp
   src/world/block/redstone/signal.cpp
@@ -341,7 +342,7 @@ if(BUILD_TESTING)
       --faces "${CMAKE_CURRENT_SOURCE_DIR}/assets/light26_1/block_light_faces.tsv"
       --faces-source "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_occlusion.inc")
   endif()
-  foreach(name dimension poi portal engine fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity item piston storage litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement redstone_components containers item_registry item_use entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt)
+  foreach(name dimension poi portal engine fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity item piston block_entity storage litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement redstone_components containers item_registry item_use entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}_tests.cpp")
       add_executable(${name}_tests tests/${name}_tests.cpp)
       target_link_libraries(${name}_tests PRIVATE redstone_core redstone_allocator)
@@ -440,6 +441,9 @@ if(BUILD_TESTING)
         add_test(NAME ${name} COMMAND ${name}_tests
                  "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775"
                  "${CMAKE_CURRENT_BINARY_DIR}/weather-test-scratch")
+      elseif(name STREQUAL "block_entity")
+        add_test(NAME ${name} COMMAND ${name}_tests
+                 "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
       else()
         add_test(NAME ${name} COMMAND ${name}_tests)
       endif()
@@ -488,5 +492,9 @@ if(BUILD_TESTING)
   if(TARGET redstone_protocol AND TARGET weather_tests)
     target_link_libraries(weather_tests PRIVATE redstone_protocol)
     target_compile_definitions(weather_tests PRIVATE REDSTONE_HAVE_PROTOCOL=1)
+  endif()
+  if(TARGET redstone_protocol AND TARGET block_entity_tests)
+    target_link_libraries(block_entity_tests PRIVATE redstone_protocol)
+    target_compile_definitions(block_entity_tests PRIVATE REDSTONE_HAVE_PROTOCOL=1)
   endif()
 endif()

@@ -161,6 +161,8 @@ void WorldChunkManager::installWorldCallbacks() {
   world_.tickMutationObserver = [this](Pos pos) { recordTickMutation(pos); };
   world_.pistonEntityMutationObserver =
       [this](Pos pos) { recordPistonMutation(pos); };
+  world_.blockEntityMutationObserver =
+      [this](Pos pos) { recordBlockEntityMutation(pos); };
   world_.managedEntityMutationObserver =
       [this](Vec3 oldPosition, Vec3 newPosition,
              const std::array<std::int32_t, 4> &uuid, bool removed) {
@@ -189,6 +191,7 @@ void WorldChunkManager::detachWorldCallbacks() {
   world_.managedBlockMutationObserver = {};
   world_.tickMutationObserver = {};
   world_.pistonEntityMutationObserver = {};
+  world_.blockEntityMutationObserver = {};
   world_.managedEntityMutationObserver = {};
   world_.blockTickPositionReady = {};
   world_.entityTickPositionReady = {};
@@ -200,6 +203,7 @@ void WorldChunkManager::detachWorldCallbacks() {
 void WorldChunkManager::initializeCallbacks() {
   if (world_.managedBlockMutationObserver || world_.tickMutationObserver ||
       world_.pistonEntityMutationObserver ||
+      world_.blockEntityMutationObserver ||
       world_.managedEntityMutationObserver || world_.blockTickPositionReady ||
       world_.entityTickPositionReady || world_.managedLightPublishedObserver)
     throw std::logic_error("World already has a managed chunk owner");
@@ -1423,6 +1427,7 @@ void WorldChunkManager::processCompletedGeneration() {
     loaded.blockTicks = item.proto->blockTicks();
     loaded.fluidTicks = item.proto->fluidTicks();
     loaded.movingPistons = item.proto->movingPistons();
+    loaded.blockEntities = item.proto->pendingBlockEntities();
     loaded.entities = item.proto->entities();
     const auto &pp = item.proto->postProcessing();
     const int minSecY = item.proto->minSectionY();

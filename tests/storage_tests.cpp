@@ -652,7 +652,8 @@ int main() try {
   World world;
   importWorld(w, world);
   {
-    const auto &moving = world.pistonEntities.at({-16, 0, -16});
+    const auto moving = world.pistonEntityAt({-16, 0, -16});
+    assert(moving != nullptr);
     assert(moving->movedState.name() == "minecraft:stone" &&
            moving->direction == Direction::East && moving->progress == 0.5f &&
            moving->extending);

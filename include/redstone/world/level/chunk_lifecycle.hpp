@@ -171,6 +171,7 @@ struct LifecycleLoadedChunk {
   std::vector<terrain::SavedTick> blockTicks;
   std::vector<terrain::SavedTick> fluidTicks;
   std::vector<terrain::MovingPistonEntity> movingPistons;
+  std::vector<nbt::Tag> blockEntities;
   bool hasUnsupportedBlockEntities = false;
   std::string blockEntityError;
   std::vector<entity_codec::EntityRecord> entityRecords;
@@ -273,9 +274,12 @@ public:
     // `nullopt` 表示保持磁盘上原有的计划刻列表不变；有值时则携带完整的当前方块/流体计划刻列表，
     // 其内部有值但为空的 `optional` 可显式清空对应列表。
     std::optional<ChunkTickSaveData> ticks;
-    // 有值表示该区块当前拥有经校验的“仅含移动活塞”方块实体视图；
+    // 有值表示该区块当前拥有经校验的“仅含移动活塞”方块实体视图（兼容旧调用方）；
     // 传入空向量会显式清空旧的已持久化移动活塞列表。
     std::optional<std::vector<terrain::MovingPistonEntity>> movingPistons;
+    // 有值表示该区块的完整方块实体 NBT 列表（包含活塞、容器、比较器与未知方块实体）；
+    // 传入空向量会显式清空旧的已持久化 block_entities 列表。
+    std::optional<std::vector<nbt::Tag>> blockEntities;
     // `nullopt` 保持实体存储槽位不动；有值（含空列表）则替换实体区域中的 `Entities` 列表。
     std::optional<std::vector<entity_codec::EntityRecord>> entityRecords;
     // `nullopt` 保留现有的 `isLightOn` 与区段光照半字节数组；

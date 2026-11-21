@@ -97,6 +97,25 @@ void Session::blockEvent(const BlockEvent &event) {
   out.varInt(block->second);
   send("block_event", std::move(out));
 }
+void Session::sendBlockEntityData(Pos pos, int typeId,
+                                  const Bytes &networkNbt) {
+  if (phase_ != Phase::Play || typeId < 0 || !hasChunk(pos))
+    return;
+  Writer out;
+  out.data = encodeBlockEntityData(pos, typeId, networkNbt);
+  send("block_entity_data", std::move(out));
+}
+void Session::blockEntityUpdated(const BlockEntity &be) {
+  if (phase_ != Phase::Play || be.removed || !hasChunk(be.pos))
+    return;
+  std::optional<Bytes> payload =
+      encodeBlockEntityUpdatePacket(be, data_.registry);
+  if (!payload)
+    return;
+  Writer out;
+  out.data = std::move(*payload);
+  send("block_entity_data", std::move(out));
+}
 void Session::explosion(Vec3 center, float radius, int blockCount) {
   if (phase_ != Phase::Play || (position_ - center).lengthSqr() >= 64.0 * 64.0)
     return;

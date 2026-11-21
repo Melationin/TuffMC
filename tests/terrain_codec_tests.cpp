@@ -1,4 +1,8 @@
 #include "redstone/world/chunk/terrain_codec.hpp"
+#include "redstone/world/block/entity/block_entity.hpp"
+#include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/item/item.hpp"
 
 #include <algorithm>
 #include <array>
@@ -177,6 +181,8 @@ nbt::RootTag chunkTemplate() {
   blockEntity.type = 10;
   add(blockEntity, "id", string("minecraft:chest"));
   add(blockEntity, "x", number(3, -1));
+  add(blockEntity, "y", number(3, 64));
+  add(blockEntity, "z", number(3, -1));
   add(root.value, "block_entities", list(10, {blockEntity}));
 
   nbt::Tag unknown;
@@ -453,8 +459,10 @@ void testMovingPistonCodec() {
   const DecodedChunk decoded = decodeChunkNbt(bytes);
   require(decoded.status == DecodeStatus::Ok &&
               !decoded.hasUnsupportedBlockEntities &&
-              decoded.blockEntities.empty(),
-          "online decode keeps only compact moving piston data");
+              decoded.blockEntities.size() == 1 &&
+              decoded.blockEntities[0].get("id") &&
+              decoded.blockEntities[0].get("id")->text == "minecraft:piston",
+          "unified decode keeps blockEntities alongside compact movingPistons");
   require(decoded.movingPistons.size() == 1 &&
               decoded.movingPistons[0].x == -1 &&
               decoded.movingPistons[0].y == 0 &&
@@ -527,6 +535,188 @@ void testMovingPistonCodec() {
   require(!patchMovingPistonEntities(extremePatch, {}, error) &&
               error.find("in-range") != std::string::npos,
           "moving piston patch rejects extreme chunk coordinates");
+}
+
+void testUnifiedBlockEntitiesCodec() {
+  nbt::RootTag root = chunkTemplate();
+  const BlockState moving =
+      Blocks::MOVING_PISTON.defaultState().with("facing", "east");
+  const BlockEdit movingEdit{0, 255, moving};
+  require(patchBlockStates(root, {&movingEdit, 1}).edited,
+          "unified BE test moving_piston terrain cell patches");
+
+  // 1. Chest with items + CustomName in extraNbt
+  auto chest = std::make_shared<ChestBlockEntity>(Pos{-16, 64, -16}, false);
+  chest->cachedState = Blocks::CHEST.defaultState();
+  chest->setItem(0, itemStack("minecraft:redstone", 17));
+  chest->setItem(26, itemStack("minecraft:diamond", 3));
+  chest->extraNbt = std::make_unique<nbt::Tag>();
+  chest->extraNbt->type = 10;
+  add(*chest->extraNbt, "CustomName", string("{\"text\":\"Vault Chest\"}"));
+
+  // 2. Hopper with items + TransferCooldown
+  auto hopper = std::make_shared<HopperBlockEntity>(Pos{-15, 64, -16});
+  hopper->cachedState = Blocks::HOPPER.defaultState();
+  hopper->setItem(2, itemStack("minecraft:repeater", 5));
+  hopper->cooldownTime = 6;
+
+  // 3. Barrel
+  auto barrel = std::make_shared<BarrelBlockEntity>(Pos{-14, 64, -16});
+  barrel->cachedState = Blocks::BARREL.defaultState();
+  barrel->setItem(4, itemStack("minecraft:comparator", 2));
+
+  // 4. Dispenser
+  auto dispenser = std::make_shared<DispenserBlockEntity>(Pos{-13, 64, -16}, false);
+  dispenser->cachedState = Blocks::DISPENSER.defaultState();
+  dispenser->setItem(1, itemStack("minecraft:tnt", 8));
+
+  // 5. Comparator
+  auto comp = std::make_shared<ComparatorBlockEntity>(
+      Pos{-12, 64, -16}, Blocks::COMPARATOR.defaultState(), 13);
+
+  // 6. Moving Piston matching movingEdit (sectionY=0, localIndex=255 -> (-1, 0, -1))
+  auto piston = std::make_shared<PistonMovingBlockEntity>(
+      Pos{-1, 0, -1}, Blocks::STONE.defaultState(), Direction::East, true, false,
+      0.5f, 0.25f);
+
+  // 7. UnknownBlockEntities: mob_spawner + sign with arbitrary nested NBT
+  nbt::Tag spawnerRaw;
+  spawnerRaw.type = 10;
+  add(spawnerRaw, "id", string("minecraft:mob_spawner"));
+  add(spawnerRaw, "x", number(3, -11));
+  add(spawnerRaw, "y", number(3, 64));
+  add(spawnerRaw, "z", number(3, -16));
+  add(spawnerRaw, "Delay", number(2, 120));
+  nbt::Tag spawnData;
+  spawnData.type = 10;
+  nbt::Tag entityTag;
+  entityTag.type = 10;
+  add(entityTag, "id", string("minecraft:zombie"));
+  add(spawnData, "entity", std::move(entityTag));
+  add(spawnerRaw, "SpawnData", std::move(spawnData));
+  auto spawner = std::make_shared<UnknownBlockEntity>(
+      Pos{-11, 64, -16}, "minecraft:mob_spawner", spawnerRaw);
+
+  nbt::Tag signRaw;
+  signRaw.type = 10;
+  add(signRaw, "id", string("minecraft:sign"));
+  add(signRaw, "x", number(3, -10));
+  add(signRaw, "y", number(3, 64));
+  add(signRaw, "z", number(3, -16));
+  add(signRaw, "is_waxed", number(1, 1));
+  nbt::Tag frontText;
+  frontText.type = 10;
+  add(frontText, "messages", list(8, {string("Line 1"), string("Line 2")}));
+  add(signRaw, "front_text", std::move(frontText));
+  auto sign = std::make_shared<UnknownBlockEntity>(
+      Pos{-10, 64, -16}, "minecraft:sign", signRaw);
+
+  const std::vector<nbt::Tag> encodedBeList = {
+      saveBlockEntityWithId(*chest),     saveBlockEntityWithId(*hopper),
+      saveBlockEntityWithId(*barrel),    saveBlockEntityWithId(*dispenser),
+      saveBlockEntityWithId(*comp),      saveBlockEntityWithId(*piston),
+      saveBlockEntityWithId(*spawner),   saveBlockEntityWithId(*sign),
+  };
+
+  std::string error;
+  require(patchBlockEntities(root, encodedBeList, error), error);
+
+  const auto bytes = encodeChunkNbt(root);
+  const DecodedChunk decoded = decodeChunkNbt(bytes);
+  require(decoded.status == DecodeStatus::Ok &&
+              !decoded.hasUnsupportedBlockEntities &&
+              decoded.blockEntities.size() == 8 &&
+              decoded.movingPistons.size() == 1,
+          "unified block_entities decode accepts all BE types lossless");
+
+  auto loadedChest = blockEntityCast<ChestBlockEntity>(
+      loadBlockEntityFromNbt(decoded.blockEntities[0], Blocks::CHEST.defaultState()));
+  require(loadedChest && loadedChest->pos == (Pos{-16, 64, -16}) &&
+              loadedChest->getItem(0).id == "minecraft:redstone" &&
+              loadedChest->getItem(0).count == 17 &&
+              loadedChest->getItem(26).id == "minecraft:diamond" &&
+              loadedChest->getItem(26).count == 3 &&
+              loadedChest->extraNbt &&
+              loadedChest->extraNbt->get("CustomName") &&
+              loadedChest->extraNbt->get("CustomName")->text ==
+                  "{\"text\":\"Vault Chest\"}",
+          "chest items and CustomName round-trip");
+
+  auto loadedHopper = blockEntityCast<HopperBlockEntity>(
+      loadBlockEntityFromNbt(decoded.blockEntities[1], Blocks::HOPPER.defaultState()));
+  require(loadedHopper && loadedHopper->pos == (Pos{-15, 64, -16}) &&
+              loadedHopper->getItem(2).id == "minecraft:repeater" &&
+              loadedHopper->getItem(2).count == 5 &&
+              loadedHopper->cooldownTime == 6,
+          "hopper items and TransferCooldown round-trip");
+
+  auto loadedBarrel = blockEntityCast<BarrelBlockEntity>(
+      loadBlockEntityFromNbt(decoded.blockEntities[2], Blocks::BARREL.defaultState()));
+  require(loadedBarrel && loadedBarrel->getItem(4).id == "minecraft:comparator" &&
+              loadedBarrel->getItem(4).count == 2,
+          "barrel items round-trip");
+
+  auto loadedDispenser = blockEntityCast<DispenserBlockEntity>(
+      loadBlockEntityFromNbt(decoded.blockEntities[3], Blocks::DISPENSER.defaultState()));
+  require(loadedDispenser && loadedDispenser->getItem(1).id == "minecraft:tnt" &&
+              loadedDispenser->getItem(1).count == 8,
+          "dispenser items round-trip");
+
+  auto loadedComp = blockEntityCast<ComparatorBlockEntity>(
+      loadBlockEntityFromNbt(decoded.blockEntities[4], Blocks::COMPARATOR.defaultState()));
+  require(loadedComp && loadedComp->outputSignal == 13,
+          "comparator OutputSignal round-trips");
+
+  auto loadedPiston = blockEntityCast<PistonMovingBlockEntity>(
+      loadBlockEntityFromNbt(decoded.blockEntities[5], Blocks::MOVING_PISTON.defaultState()));
+  require(loadedPiston && loadedPiston->movedState.is(Blocks::STONE) &&
+              loadedPiston->direction == Direction::East &&
+              loadedPiston->progressO == 0.25f && loadedPiston->extending &&
+              !loadedPiston->source,
+          "moving piston round-trips through unified BE codec");
+
+  auto loadedSpawner = blockEntityCast<UnknownBlockEntity>(
+      loadBlockEntityFromNbt(decoded.blockEntities[6], Blocks::SPAWNER.defaultState()));
+  require(loadedSpawner && loadedSpawner->rawId == "minecraft:mob_spawner" &&
+              loadedSpawner->rawNbt.get("Delay") &&
+              loadedSpawner->rawNbt.get("Delay")->number == 120 &&
+              loadedSpawner->rawNbt.get("SpawnData") &&
+              loadedSpawner->rawNbt.get("SpawnData")->get("entity") &&
+              loadedSpawner->rawNbt.get("SpawnData")->get("entity")->get("id")->text ==
+                  "minecraft:zombie",
+          "unknown mob_spawner nested NBT round-trips");
+
+  auto loadedSign = blockEntityCast<UnknownBlockEntity>(
+      loadBlockEntityFromNbt(decoded.blockEntities[7], Blocks::OAK_SIGN.defaultState()));
+  require(loadedSign && loadedSign->rawId == "minecraft:sign" &&
+              loadedSign->rawNbt.get("is_waxed") &&
+              loadedSign->rawNbt.get("is_waxed")->number == 1 &&
+              loadedSign->rawNbt.get("front_text") &&
+              loadedSign->rawNbt.get("front_text")->get("messages")->list.size() == 2,
+          "unknown sign nested NBT round-trips");
+
+  // Malformed entries lacking id/x/y/z must be rejected as Corrupt.
+  nbt::RootTag missingCoordRoot = root;
+  missingCoordRoot.value.compound["block_entities"].list[0].compound.erase("y");
+  const DecodedChunk missingCoordDecoded =
+      decodeChunkNbt(encodeChunkNbt(missingCoordRoot));
+  require(missingCoordDecoded.status == DecodeStatus::Corrupt,
+          "block entity missing y coordinate is rejected as Corrupt");
+
+  nbt::RootTag missingIdRoot = root;
+  missingIdRoot.value.compound["block_entities"].list[0].compound.erase("id");
+  const DecodedChunk missingIdDecoded =
+      decodeChunkNbt(encodeChunkNbt(missingIdRoot));
+  require(missingIdDecoded.status == DecodeStatus::Corrupt,
+          "block entity missing id is rejected as Corrupt");
+
+  // patchBlockEntities rejects out-of-chunk coordinates without mutating root.
+  nbt::RootTag badPatchRoot = root;
+  nbt::Tag outOfChunk = saveBlockEntityWithId(*chest);
+  outOfChunk.compound["x"].number = 0; // chunk (-1,-1) owns [-16, -1]
+  require(!patchBlockEntities(badPatchRoot, std::array{outOfChunk}, error) &&
+              badPatchRoot.value.compound["block_entities"].list.size() == 8,
+          "patchBlockEntities rejects out-of-chunk BE without mutating root");
 }
 
 void testChunkCodecAndEdit(const std::filesystem::path &scratch) {
@@ -808,6 +998,7 @@ int main(int argc, char **argv) {
     testCompactBatchEdits();
     testSavedTickPatch();
     testMovingPistonCodec();
+    testUnifiedBlockEntitiesCodec();
     testChunkCodecAndEdit(scratch);
     if (argc == 3)
       (void)testRealFixture(argv[2]);

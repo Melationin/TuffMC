@@ -265,6 +265,7 @@ void repeaterTick(World &world, Pos pos, const BlockState &state) {
 
 void comparatorOnPlace(World &world, Pos pos, const BlockState &state,
                        const BlockState &, bool) {
+  world.ensureBlockEntity(pos, state);
   diodeUpdateNeighborsInFront(world, pos, state);
 }
 

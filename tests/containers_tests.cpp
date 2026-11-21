@@ -1,4 +1,5 @@
 #include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/level/engine.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/fluid/fluid.hpp"
@@ -452,13 +453,51 @@ void testStorageNbtImport() {
       makeItem(0, "minecraft:redstone", 3));
   loaded.blockEntities.push_back(std::move(hopperBe));
 
+  loaded.blocks[{4, 65, 4}] = Blocks::CHEST.defaultState();
+  nbt::Tag chestBe;
+  chestBe.type = 10;
+  chestBe.compound["id"] = makeStr("minecraft:chest");
+  chestBe.compound["x"] = makeInt(4);
+  chestBe.compound["y"] = makeInt(65);
+  chestBe.compound["z"] = makeInt(4);
+  chestBe.compound["CustomName"] = makeStr("\"Import Chest\"");
+  loaded.blockEntities.push_back(std::move(chestBe));
+
+  loaded.blocks[{6, 64, 5}] = Blocks::COMPARATOR.defaultState();
+  nbt::Tag compBe;
+  compBe.type = 10;
+  compBe.compound["id"] = makeStr("minecraft:comparator");
+  compBe.compound["x"] = makeInt(6);
+  compBe.compound["y"] = makeInt(64);
+  compBe.compound["z"] = makeInt(5);
+  compBe.compound["OutputSignal"] = makeInt(12);
+  loaded.blockEntities.push_back(std::move(compBe));
+
+  loaded.blocks[{7, 64, 5}] = Blocks::OAK_SIGN.defaultState();
+  nbt::Tag signBe;
+  signBe.type = 10;
+  signBe.compound["id"] = makeStr("minecraft:sign");
+  signBe.compound["x"] = makeInt(7);
+  signBe.compound["y"] = makeInt(64);
+  signBe.compound["z"] = makeInt(5);
+  signBe.compound["is_waxed"] = makeByte(1);
+  loaded.blockEntities.push_back(std::move(signBe));
+
   World w;
   importWorld(loaded, w);
 
   auto impChest = chestEntityAt(w, {4, 65, 4});
   auto impHopper = hopperEntityAt(w, {4, 64, 5});
   auto outChest = chestEntityAt(w, {5, 64, 5});
-  assert(impChest && impHopper && outChest);
+  auto impComp = w.getBlockEntity<ComparatorBlockEntity>({6, 64, 5});
+  auto impSign = w.getBlockEntity<UnknownBlockEntity>({7, 64, 5});
+  assert(impChest && impHopper && outChest && impComp && impSign);
+  assert(impChest->extraNbt && impChest->extraNbt->get("CustomName") &&
+         impChest->extraNbt->get("CustomName")->text == "\"Import Chest\"");
+  assert(impComp->outputSignal == 12);
+  assert(impSign->rawId == "minecraft:sign" &&
+         impSign->rawNbt.get("is_waxed") &&
+         impSign->rawNbt.get("is_waxed")->number == 1);
   assert(impHopper->getItem(0).id == "minecraft:redstone");
   assert(impHopper->getItem(0).count == 3);
   assert(impHopper->cooldownTime == 5);
@@ -466,6 +505,139 @@ void testStorageNbtImport() {
   tickN(w, 30);
   assert(outChest->getItem(0).id == "minecraft:redstone");
   assert(outChest->getItem(0).count == 3);
+}
+
+void testUnifiedBlockEntitySkeleton() {
+  // 1. Type metadata & zero-RTTI cast checks.
+  assert(blockEntityTypeById("hopper") == BlockEntityType::Hopper);
+  assert(blockEntityTypeById("minecraft:comparator") ==
+         BlockEntityType::Comparator);
+  assert(blockEntityTypeById("minecraft:furnace") == BlockEntityType::Unknown);
+  assert(blockEntityTypeForBlock(Blocks::COMPARATOR.defaultState()) ==
+         BlockEntityType::Comparator);
+  assert(blockEntityTypeForBlock(Blocks::WAXED_COPPER_CHEST.defaultState()) ==
+         BlockEntityType::Chest);
+  assert(blockEntityTypeForBlock(Blocks::MOVING_PISTON.defaultState()) ==
+         BlockEntityType::Piston);
+  assert(blockEntityTypeDesc(BlockEntityType::Piston).clientSynced());
+  assert(blockEntityTypeDesc(BlockEntityType::Hopper).isContainer());
+  assert(!blockEntityTypeDesc(BlockEntityType::Comparator).isContainer());
+
+  auto chest = std::make_shared<ChestBlockEntity>(Pos{1, 64, 2}, false);
+  auto hopper = std::make_shared<HopperBlockEntity>(Pos{1, 65, 2});
+  std::shared_ptr<BlockEntity> chestBase = chest;
+  std::shared_ptr<BlockEntity> hopperBase = hopper;
+  assert(blockEntityCast<ChestBlockEntity>(chestBase) != nullptr);
+  assert(blockEntityCast<ContainerBlockEntity>(chestBase) != nullptr);
+  assert(blockEntityCast<HopperBlockEntity>(chestBase) == nullptr);
+  assert(blockEntityCast<HopperBlockEntity>(hopperBase) != nullptr);
+  assert(blockEntityCast<ChestBlockEntity>(hopperBase) == nullptr);
+
+  // 2. NBT save/load round-trips + extraNbt & UnknownBlockEntity preservation.
+  chest->setItem(3, itemStack("minecraft:redstone", 12));
+  nbt::Tag chestTag = saveBlockEntityWithId(*chest);
+  nbt::Tag customName;
+  customName.type = 8;
+  customName.text = "\"My Chest\"";
+  chestTag.compoundOrder.push_back("CustomName");
+  chestTag.compound.emplace("CustomName", customName);
+  auto loadedChestBe =
+      loadBlockEntityFromNbt(chestTag, Blocks::CHEST.defaultState());
+  auto loadedChest = blockEntityCast<ChestBlockEntity>(loadedChestBe);
+  assert(loadedChest != nullptr);
+  assert(loadedChest->pos == (Pos{1, 64, 2}));
+  assert(loadedChest->getItem(3).id == "minecraft:redstone" &&
+         loadedChest->getItem(3).count == 12);
+  assert(loadedChest->extraNbt != nullptr);
+  nbt::Tag reSavedChest = saveBlockEntityWithId(*loadedChest);
+  assert(reSavedChest.get("CustomName") != nullptr &&
+         reSavedChest.get("CustomName")->text == "\"My Chest\"");
+
+  hopper->cooldownTime = 6;
+  hopper->setItem(1, itemStack("minecraft:stone", 4));
+  auto loadedHopper = blockEntityCast<HopperBlockEntity>(loadBlockEntityFromNbt(
+      saveBlockEntityWithId(*hopper), Blocks::HOPPER.defaultState()));
+  assert(loadedHopper != nullptr && loadedHopper->cooldownTime == 6 &&
+         loadedHopper->getItem(1).count == 4);
+
+  auto piston = std::make_shared<PistonMovingBlockEntity>(
+      Pos{3, 64, 4}, Blocks::STONE.defaultState(), Direction::North, true,
+      false, 0.5f, 0.0f);
+  nbt::Tag pistonUpdateTag;
+  assert(blockEntityTypeDesc(BlockEntityType::Piston)
+             .buildUpdateTag(*piston, pistonUpdateTag));
+  assert(pistonUpdateTag.get("progress") != nullptr);
+  auto loadedPiston = blockEntityCast<PistonMovingBlockEntity>(
+      loadBlockEntityFromNbt(saveBlockEntityWithId(*piston),
+                             Blocks::MOVING_PISTON.defaultState()));
+  assert(loadedPiston != nullptr && loadedPiston->movedState.is(Blocks::STONE) &&
+         loadedPiston->direction == Direction::North && loadedPiston->extending);
+
+  auto comp = std::make_shared<ComparatorBlockEntity>(
+      Pos{5, 64, 6}, Blocks::COMPARATOR.defaultState(), 11);
+  nbt::Tag dummyUpdate;
+  assert(!blockEntityTypeDesc(BlockEntityType::Comparator)
+              .buildUpdateTag(*comp, dummyUpdate));
+  auto loadedComp = blockEntityCast<ComparatorBlockEntity>(
+      loadBlockEntityFromNbt(saveBlockEntityWithId(*comp),
+                             Blocks::COMPARATOR.defaultState()));
+  assert(loadedComp != nullptr && loadedComp->outputSignal == 11);
+
+  nbt::Tag signTag;
+  signTag.type = 10;
+  signTag.compoundOrder = {"id", "x", "y", "z", "is_waxed"};
+  signTag.compound["id"].type = 8;
+  signTag.compound["id"].text = "minecraft:sign";
+  signTag.compound["x"].type = 3;
+  signTag.compound["x"].number = 7;
+  signTag.compound["y"].type = 3;
+  signTag.compound["y"].number = 64;
+  signTag.compound["z"].type = 3;
+  signTag.compound["z"].number = 8;
+  signTag.compound["is_waxed"].type = 1;
+  signTag.compound["is_waxed"].number = 1;
+  auto loadedSign =
+      loadBlockEntityFromNbt(signTag, Blocks::STONE.defaultState());
+  auto unknownSign = blockEntityCast<UnknownBlockEntity>(loadedSign);
+  assert(unknownSign != nullptr && unknownSign->rawId == "minecraft:sign");
+  nbt::Tag reSavedSign = saveBlockEntityWithId(*unknownSign);
+  assert(reSavedSign.get("is_waxed") != nullptr &&
+         reSavedSign.get("is_waxed")->number == 1);
+
+  // 3. WorldChunk::blockEntities lifecycle, flags & 512, forEach, and generic tickers.
+  World w;
+  setupPlatform(w);
+  w.setBlock({2, 64, 2},
+             Blocks::COMPARATOR.defaultState().with("facing", "north"), 512 | 2);
+  auto placedComp = w.getBlockEntity<ComparatorBlockEntity>({2, 64, 2});
+  assert(placedComp != nullptr && !placedComp->removed);
+  w.setComparatorOutput({2, 64, 2}, 9);
+  assert(w.comparatorOutput({2, 64, 2}) == 9 && placedComp->outputSignal == 9);
+
+  int countInChunk = 0;
+  w.forEachBlockEntityInChunk(ChunkTicketPos{0, 0},
+                              [&](const Pos &p, const BlockEntity &be) {
+                                if (p == (Pos{2, 64, 2}) &&
+                                    be.type == BlockEntityType::Comparator) {
+                                  ++countInChunk;
+                                }
+                              });
+  assert(countInChunk == 1);
+
+  w.genericBlockEntityTickers.push_back(World::GenericBlockEntityTicker{
+      placedComp, Pos{2, 64, 2},
+      [](World &, Pos, const BlockState &, BlockEntity &be) {
+        static_cast<ComparatorBlockEntity &>(be).outputSignal += 1;
+      }});
+  w.tick();
+  assert(w.comparatorOutput({2, 64, 2}) == 10);
+
+  w.setBlock({2, 64, 2}, Blocks::STONE.defaultState(), 3);
+  assert(placedComp->removed);
+  assert(w.getBlockEntity({2, 64, 2}) == nullptr);
+  assert(w.comparatorOutput({2, 64, 2}) == 0);
+  w.tick();
+  assert(w.genericBlockEntityTickers.empty());
 }
 
 } // namespace
@@ -477,6 +649,7 @@ int main() {
   testHopperTransferLockChainAndComposter();
   testLithiumSleepingTickerAndWakeups();
   testStorageNbtImport();
+  testUnifiedBlockEntitySkeleton();
   std::cout << "container block entities and Lithium sleeping ticker tests passed\n";
   return 0;
 }

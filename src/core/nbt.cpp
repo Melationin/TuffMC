@@ -288,6 +288,17 @@ std::vector<uint8_t> writeRoot(const RootTag &root) {
   payload(out, root.value, 0, nodes);
   return out;
 }
+std::vector<uint8_t> writeNetwork(const Tag &tag) {
+  if (tag.type == 0)
+    return {0};
+  if (tag.type != 10)
+    throw Error("network NBT root must be a compound");
+  std::vector<uint8_t> out;
+  out.push_back(10);
+  std::size_t nodes = 0;
+  payload(out, tag, 0, nodes);
+  return out;
+}
 std::vector<uint8_t> compress(std::span<const uint8_t> data, int bits) {
   if (data.size() > std::numeric_limits<uInt>::max())
     throw Error("NBT too large to compress");

@@ -180,12 +180,12 @@ int main() {
         std::cout << ',';
       first = false;
       std::cout << '[' << p.x << ',' << p.y << ',' << p.z << ',';
-      auto it = moving.pistonEntities.find(p);
-      if (it == moving.pistonEntities.end())
+      auto pbe = moving.pistonEntityAt(p);
+      if (!pbe)
         std::cout << "null,null,null";
       else
-        std::cout << it->second->progress << ',' << it->second->progressO << ','
-                  << it->second->lastTicked;
+        std::cout << pbe->progress << ',' << pbe->progressO << ','
+                  << pbe->lastTicked;
       std::cout << ",\"" << moving.getBlock(p).name() << "\"]";
     }
     std::cout << ']';

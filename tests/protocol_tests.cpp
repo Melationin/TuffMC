@@ -1522,7 +1522,7 @@ int main(int argc, char **argv) {
   // Event-induced source removals are dirty until the next chunk broadcast.
   assert(std::any_of(ids.begin(), event, isBlockUpdate));
   assert(std::none_of(event + 1, ids.end(), isBlockUpdate));
-  assert(!world.pistonEntities.empty());
+  assert(world.hasMovingPistons());
   for (int i = 0; i < 4; ++i) {
     world.tick();
     session.tick();

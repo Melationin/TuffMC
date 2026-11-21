@@ -258,6 +258,41 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
   }
   worldChunk->refreshRandomTickMask(count);
 
+  for (const nbt::Tag &tag : proto->pendingBlockEntities()) {
+    if (tag.type != 10)
+      continue;
+    const nbt::Tag *idTag = tag.get("id");
+    const nbt::Tag *xTag = tag.get("x");
+    const nbt::Tag *yTag = tag.get("y");
+    const nbt::Tag *zTag = tag.get("z");
+    if (!idTag || idTag->type != 8 || idTag->text.empty() ||
+        !xTag || xTag->type < 1 || xTag->type > 4 ||
+        !yTag || yTag->type < 1 || yTag->type > 4 ||
+        !zTag || zTag->type < 1 || zTag->type > 4) {
+      continue;
+    }
+    const Pos bePos{static_cast<int>(xTag->number),
+                    static_cast<int>(yTag->number),
+                    static_cast<int>(zTag->number)};
+    if ((bePos.x >> 4) != pos_.x || (bePos.z >> 4) != pos_.z ||
+        bePos.y < minY || bePos.y >= maxY) {
+      continue;
+    }
+    const int secIdx = worldChunk->sectionIndex(bePos.y);
+    const BlockState stateAtPos =
+        (secIdx >= 0 && secIdx < count)
+            ? BlockState::fromId(
+                  worldChunk->sections[static_cast<std::size_t>(secIdx)].get(
+                      static_cast<int>(BlockSection::cellIndex(
+                          bePos.x & 15, bePos.y & 15, bePos.z & 15))))
+            : airState();
+    if (std::shared_ptr<BlockEntity> be =
+            loadBlockEntityFromNbt(tag, stateAtPos)) {
+      be->removed = false;
+      worldChunk->blockEntities[bePos] = std::move(be);
+    }
+  }
+
   if (auto finalMaps = proto->takeFinalHeightmaps()) {
     worldChunk->heightmaps =
         std::make_unique<ChunkHeightmaps>(std::move(*finalMaps));

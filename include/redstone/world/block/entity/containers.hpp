@@ -2,12 +2,14 @@
 // 容器方块实体系统：定义箱子（含双箱合并）、木桶、发射器、投掷器与漏斗的库存基类、
 // 缓存摘要机制、休眠漏斗观察者唤醒、世界生命周期集成以及方块行为回调接口。
 
+#include "redstone/world/block/entity/block_entity.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace redstone {
@@ -22,21 +24,61 @@ enum class ContainerKind : std::uint8_t {
   Hopper = 5,
 };
 
+constexpr BlockEntityType
+containerKindToBlockEntityType(ContainerKind kind) noexcept {
+  switch (kind) {
+  case ContainerKind::Chest:
+    return BlockEntityType::Chest;
+  case ContainerKind::TrappedChest:
+    return BlockEntityType::TrappedChest;
+  case ContainerKind::Barrel:
+    return BlockEntityType::Barrel;
+  case ContainerKind::Dispenser:
+    return BlockEntityType::Dispenser;
+  case ContainerKind::Dropper:
+    return BlockEntityType::Dropper;
+  case ContainerKind::Hopper:
+    return BlockEntityType::Hopper;
+  }
+  return BlockEntityType::Chest;
+}
+
+constexpr std::optional<ContainerKind>
+blockEntityTypeToContainerKind(BlockEntityType type) noexcept {
+  switch (type) {
+  case BlockEntityType::Chest:
+    return ContainerKind::Chest;
+  case BlockEntityType::TrappedChest:
+    return ContainerKind::TrappedChest;
+  case BlockEntityType::Barrel:
+    return ContainerKind::Barrel;
+  case BlockEntityType::Dispenser:
+    return ContainerKind::Dispenser;
+  case BlockEntityType::Dropper:
+    return ContainerKind::Dropper;
+  case BlockEntityType::Hopper:
+    return ContainerKind::Hopper;
+  default:
+    return std::nullopt;
+  }
+}
+
 struct HopperBlockEntity;
 
 // 容器方块实体的基础状态（对应原版 RandomizableContainerBlockEntity 子集）。
 // 维护类似 Lithium 的 modCount 与惰性槽位摘要缓存，避免未修改的容器在空/满判断或
 // 比较器信号查询时反复线性扫描；同时在槽位变动或容器被移除时唤醒已注册的休眠漏斗观察者。
-struct ContainerBlockEntity {
+struct ContainerBlockEntity : BlockEntity {
   explicit ContainerBlockEntity(ContainerKind kind, Pos pos, int slotCount);
-  virtual ~ContainerBlockEntity() = default;
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return isContainerBlockEntityType(t);
+  }
 
   ContainerKind kind;
-  Pos pos;
   std::vector<ItemStack> items;
   std::uint64_t modCount = 1;
   int openCount = 0;
-  bool removed = false;
   std::vector<std::weak_ptr<HopperBlockEntity>> watchers;
 
   int containerSize() const { return static_cast<int>(items.size()); }
@@ -55,6 +97,9 @@ struct ContainerBlockEntity {
   void wakeWatchers(World &world);
 
 protected:
+  ContainerBlockEntity(ContainerBlockEntity &&) noexcept = default;
+  ContainerBlockEntity &operator=(ContainerBlockEntity &&) noexcept = default;
+  ~ContainerBlockEntity() = default;
   void markMutated();
   void refreshSummary() const;
 
@@ -68,25 +113,38 @@ private:
 };
 
 // 箱子/陷阱箱方块实体（固定 27 槽）。
-struct ChestBlockEntity : ContainerBlockEntity {
+struct ChestBlockEntity final : ContainerBlockEntity {
   explicit ChestBlockEntity(Pos pos, bool trapped = false)
       : ContainerBlockEntity(trapped ? ContainerKind::TrappedChest
                                      : ContainerKind::Chest,
                              pos, 27) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Chest || t == BlockEntityType::TrappedChest;
+  }
 };
 
 // 木桶方块实体（固定 27 槽）。
-struct BarrelBlockEntity : ContainerBlockEntity {
+struct BarrelBlockEntity final : ContainerBlockEntity {
   explicit BarrelBlockEntity(Pos pos)
       : ContainerBlockEntity(ContainerKind::Barrel, pos, 27) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Barrel;
+  }
 };
 
 // 发射器/投掷器方块实体（固定 9 槽）。
-struct DispenserBlockEntity : ContainerBlockEntity {
+struct DispenserBlockEntity final : ContainerBlockEntity {
   explicit DispenserBlockEntity(Pos pos, bool dropper = false)
       : ContainerBlockEntity(dropper ? ContainerKind::Dropper
                                      : ContainerKind::Dispenser,
                              pos, 9) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Dispenser || t == BlockEntityType::Dropper;
+  }
+
   // 对应原版 DispenserBlockEntity.getRandomSlot：使用 World::random 进行蓄水池抽样选取非空槽。
   int getRandomSlot(World &world) const;
   // 对应原版 DispenserBlockEntity.insertItem：优先合并进已有堆叠，其次放入首个空槽；返回剩余物品。
@@ -95,9 +153,14 @@ struct DispenserBlockEntity : ContainerBlockEntity {
 
 // 漏斗方块实体（固定 5 槽）：继承 enable_shared_from_this 以便向相邻容器注册 weak_ptr 观察者，
 // 在无物品可传输时进入休眠，仅当邻近库存变化时被精确唤醒以减少逐刻轮询开销。
-struct HopperBlockEntity : ContainerBlockEntity,
-                           std::enable_shared_from_this<HopperBlockEntity> {
+struct HopperBlockEntity final
+    : ContainerBlockEntity,
+      std::enable_shared_from_this<HopperBlockEntity> {
   explicit HopperBlockEntity(Pos pos);
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Hopper;
+  }
 
   int cooldownTime = -1;
   std::int64_t tickedGameTime = 0;
@@ -110,6 +173,12 @@ struct HopperBlockEntity : ContainerBlockEntity,
   void sleepIndefinite(World &world);
   void sleepOnlyCurrentTick(World &world);
 };
+
+static_assert(!std::is_polymorphic_v<ContainerBlockEntity>);
+static_assert(!std::is_polymorphic_v<ChestBlockEntity>);
+static_assert(!std::is_polymorphic_v<BarrelBlockEntity>);
+static_assert(!std::is_polymorphic_v<DispenserBlockEntity>);
+static_assert(!std::is_polymorphic_v<HopperBlockEntity>);
 
 // 容器方块分类与 NBT 实体类型标识辅助函数。
 bool isAnyChestBlock(const BlockState &state);

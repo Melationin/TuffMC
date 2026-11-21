@@ -210,12 +210,13 @@ void fullLengthMoveSnapshots() {
           "full length piston movement succeeds");
   for (std::size_t i = 0; i < states.size(); ++i) {
     const Pos dest{static_cast<int>(i) + 2, 0, 0};
-    require(w.getBlock(dest).is(Blocks::MOVING_PISTON) &&
-                w.pistonEntities.at(dest)->movedState == states[i],
+    auto pbe = w.pistonEntityAt(dest);
+    require(w.getBlock(dest).is(Blocks::MOVING_PISTON) && pbe &&
+                pbe->movedState == states[i],
             "each moved block keeps its pre-move state snapshot");
   }
-  require(w.pistonEntities.size() == 13 &&
-              w.pistonEntities.at(Pos{1, 0, 0})->source,
+  auto headBe = w.pistonEntityAt(Pos{1, 0, 0});
+  require(w.pistonEntityCount() == 13 && headBe && headBe->source,
           "full length move registers twelve blocks and the head");
 }
 void adhesion() {
@@ -365,12 +366,12 @@ void completionStages() {
   require(entity->lastTicked == 8 && entity->progressO == 0.5f &&
               entity->progress == 1,
           "second tick reaches progress one without finalization");
-  require(w.pistonEntities.contains(p), "entity persists through progress one");
+  require(w.pistonEntityAt(p) != nullptr, "entity persists through progress one");
   w.log.clear();
   w.setGameTime(9);
   pistonTickBlockEntities(w);
   require(entity->lastTicked == 9 && entity->progressO == 1 &&
-              !w.pistonEntities.contains(p),
+              w.pistonEntityAt(p) == nullptr,
           "third tick removes completed entity");
   std::vector<std::string> stages;
   for (const auto &entry : w.log)
@@ -437,7 +438,7 @@ void importedFractionalProgressSweep() {
   require(std::abs(item->position.x - 5.385) < 1.0e-6,
           "fractional imported progress sweeps a full half block before clamp");
   require(moving->progressO == 0.75f && moving->progress == 1.0f &&
-              w.pistonEntities.contains(p),
+              w.pistonEntityAt(p) != nullptr,
           "fractional progress is clamped only after pushing and finalizes later");
 }
 void tickerStorageStructure() {
@@ -457,7 +458,7 @@ void tickerStorageStructure() {
   w.setPistonEntity(first, replacement);
   require(w.pistonTickerCount() == 1,
           "same-position replacement rebinds instead of appending");
-  require(!stale->live && replacement->live,
+  require(!stale->isLive() && replacement->isLive(),
           "replacement marks the previous entity removed");
   w.setPistonEntity(second, make(second));
   require(w.pistonTickerCount() == 2, "a new position appends one ticker");
@@ -467,7 +468,7 @@ void tickerStorageStructure() {
   // LevelChunk.removeBlockEntity drops the position immediately, while the
   // ticker stays in the flat list until the sweep.
   w.removePistonEntity(first);
-  require(!w.pistonEntities.contains(first),
+  require(w.pistonEntityAt(first) == nullptr,
           "removal drops the position table entry immediately");
   require(w.pistonTickerCount() == 2,
           "removed ticker survives until the sweep");
@@ -490,10 +491,10 @@ void tickerStorageStructure() {
     churn.removePistonEntity(p);
     pistonTickBlockEntities(churn);
     require(churn.pistonTickerCount() + churn.pendingPistonTickerCount() ==
-                churn.pistonEntities.size(),
+                churn.pistonEntityCount(),
             "every registered position owns exactly one ticker");
   }
-  require(churn.pistonTickerCount() == 0 && churn.pistonEntities.empty(),
+  require(churn.pistonTickerCount() == 0 && churn.pistonEntityCount() == 0,
           "add/remove churn leaves no stale tickers");
 }
 int main() {

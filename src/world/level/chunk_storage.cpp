@@ -243,6 +243,8 @@ World::World(World &&other) noexcept
       tickMutationObserver(std::move(other.tickMutationObserver)),
       pistonEntityMutationObserver(
           std::move(other.pistonEntityMutationObserver)),
+      blockEntityMutationObserver(
+          std::move(other.blockEntityMutationObserver)),
       managedEntityMutationObserver(
           std::move(other.managedEntityMutationObserver)),
       enderPearlTicketObserver(std::move(other.enderPearlTicketObserver)),
@@ -250,19 +252,20 @@ World::World(World &&other) noexcept
       blockTickPositionReady(std::move(other.blockTickPositionReady)),
       entityTickPositionReady(std::move(other.entityTickPositionReady)),
       heightmapScanStats(other.heightmapScanStats),
-      pistonEntities(std::move(other.pistonEntities)),
+      genericBlockEntityTickers(std::move(other.genericBlockEntityTickers)),
+      pendingGenericBlockEntityTickers_(
+          std::move(other.pendingGenericBlockEntityTickers_)),
+      tickingGenericBlockEntities_(other.tickingGenericBlockEntities_),
       pistonTickerSlots(std::move(other.pistonTickerSlots)),
       pistonTickers(std::move(other.pistonTickers)),
       pendingPistonTickers(std::move(other.pendingPistonTickers)),
       tickingPistonBlockEntities(other.tickingPistonBlockEntities),
       containerTickStats(other.containerTickStats),
-      containerEntities(std::move(other.containerEntities)),
       containerTickerSlots(std::move(other.containerTickerSlots)),
       containerTickers(std::move(other.containerTickers)),
       pendingContainerTickers(std::move(other.pendingContainerTickers)),
       tickingContainerBlockEntities(other.tickingContainerBlockEntities),
       currentContainerTickerIndex_(other.currentContainerTickerIndex_),
-      containerPositionsByChunk_(std::move(other.containerPositionsByChunk_)),
       hopperItemWatchersBySection_(
           std::move(other.hopperItemWatchersBySection_)),
       hopperBlockWatchersByPos_(std::move(other.hopperBlockWatchersByPos_)),
@@ -326,7 +329,6 @@ World::World(World &&other) noexcept
       randValue_(other.randValue_),
       entitySections_(std::move(other.entitySections_)),
       entityCountsByChunk_(std::move(other.entityCountsByChunk_)),
-      pistonPositionsByChunk_(std::move(other.pistonPositionsByChunk_)),
       entityUuids_(std::move(other.entityUuids_)),
       minY_(other.minY_),
       maxY_(other.maxY_),
@@ -353,7 +355,6 @@ World::World(World &&other) noexcept
       lightOptical_(other.lightOptical_),
       inWorldTick_(other.inWorldTick_),
       wireShouldSignal_(other.wireShouldSignal_),
-      comparatorSignals_(std::move(other.comparatorSignals_)),
       recentTorchToggles_(std::move(other.recentTorchToggles_)),
       pendingLightCells_(std::move(other.pendingLightCells_)),
       pendingLightChunkKeys_(std::move(other.pendingLightChunkKeys_)),
@@ -456,7 +457,8 @@ bool World::installManagedChunk(
     const std::vector<std::pair<ScheduledTick, FluidRef>> &fluidTicks,
     std::span<const std::shared_ptr<PistonMovingBlockEntity>> pistons,
     std::span<const std::shared_ptr<Entity>> itemEntities,
-    std::span<const std::shared_ptr<Entity>> tntEntities) {
+    std::span<const std::shared_ptr<Entity>> tntEntities,
+    std::span<const nbt::Tag> blockEntityTags) {
   if (!chunk)
     return false;
   const std::uint64_t key = chunkKey(x, z);
@@ -485,7 +487,44 @@ bool World::installManagedChunk(
     for (const auto &piston : pistons) {
       if (!piston)
         throw std::logic_error("null moving piston entity");
-      setPistonEntity(piston->pos, piston);
+      if ((piston->pos.x >> 4) != x || (piston->pos.z >> 4) != z ||
+          piston->pos.y < minY_ || piston->pos.y >= maxY_) {
+        throw std::logic_error("moving piston entity is outside chunk bounds");
+      }
+      installLoadedBlockEntity(*chunk, piston);
+    }
+    const int secCount = sectionCount();
+    for (const nbt::Tag &tag : blockEntityTags) {
+      if (tag.type != 10)
+        throw std::logic_error("block entity tag is not a compound");
+      const nbt::Tag *idTag = tag.get("id");
+      const nbt::Tag *xTag = tag.get("x");
+      const nbt::Tag *yTag = tag.get("y");
+      const nbt::Tag *zTag = tag.get("z");
+      if (!idTag || idTag->type != 8 || idTag->text.empty() || !xTag ||
+          xTag->type < 1 || xTag->type > 4 || !yTag || yTag->type < 1 ||
+          yTag->type > 4 || !zTag || zTag->type < 1 || zTag->type > 4) {
+        throw std::logic_error("block entity tag is missing valid id/x/y/z");
+      }
+      const Pos bePos{static_cast<int>(xTag->number),
+                      static_cast<int>(yTag->number),
+                      static_cast<int>(zTag->number)};
+      if ((bePos.x >> 4) != x || (bePos.z >> 4) != z ||
+          bePos.y < minY_ || bePos.y >= maxY_) {
+        throw std::logic_error("block entity is outside chunk bounds");
+      }
+      const int secIdx = sectionIndex(bePos.y);
+      const BlockState stateAtPos =
+          (secIdx >= 0 && secIdx < secCount)
+              ? BlockState::fromId(
+                    chunk->sections[static_cast<std::size_t>(secIdx)].get(
+                        ((bePos.y & 15) << 8) | ((bePos.z & 15) << 4) |
+                        (bePos.x & 15)))
+              : airState();
+      std::shared_ptr<BlockEntity> be = loadBlockEntityFromNbt(tag, stateAtPos);
+      if (!be)
+        throw std::logic_error("failed to load block entity from NBT");
+      installLoadedBlockEntity(*chunk, std::move(be));
     }
     for (const auto &entity : itemEntities) {
       if (!entity)
@@ -533,10 +572,40 @@ bool World::installManagedChunk(
       entitySectionRemove(*entity);
       std::erase(entities, entity);
     }
-    for (const auto &piston : pistons)
-      if (piston)
-        removePistonEntity(piston->pos, false);
-    sweepPistonTickers();
+    if (!chunk->blockEntities.empty()) {
+      bool removedPiston = false;
+      bool removedContainer = false;
+      for (auto &[bePos, be] : chunk->blockEntities) {
+        if (!be)
+          continue;
+        be->removed = true;
+        if (be->type == BlockEntityType::Piston) {
+          if (auto pit = pistonTickerSlots.find(bePos);
+              pit != pistonTickerSlots.end()) {
+            pit->second->removed = true;
+            pistonTickerSlots.erase(pit);
+            removedPiston = true;
+          }
+        } else if (be->type == BlockEntityType::Hopper) {
+          if (auto cit = containerTickerSlots.find(bePos);
+              cit != containerTickerSlots.end()) {
+            cit->second->removed = true;
+            containerTickerSlots.erase(cit);
+            removedContainer = true;
+          }
+        }
+      }
+      for (auto &[bePos, be] : chunk->blockEntities) {
+        (void)bePos;
+        if (be && isContainerBlockEntityType(be->type))
+          static_cast<ContainerBlockEntity &>(*be).wakeWatchers(*this);
+      }
+      chunk->blockEntities.clear();
+      if (removedPiston)
+        sweepPistonTickers();
+      if (removedContainer)
+        sweepContainerTickers();
+    }
     tickQueue_->removeContainer(key);
     fluidTickQueue_->removeContainer(key);
     removeRandomTickingChunk(*chunk);
@@ -584,6 +653,13 @@ bool World::installGeneratedProtoChunk(
     return false;
 
   chunk->loaded = true;
+  if (!chunk->blockEntities.empty()) {
+    for (const auto &[bePos, be] : chunk->blockEntities) {
+      (void)bePos;
+      if (be && !be->removed)
+        registerBlockEntityForTicking(be);
+    }
+  }
   if (chunk->randomTickingSectionMask != 0)
     addRandomTickingChunk(*chunk, key);
   // 区块已经进入 `World`：按 26.1 `postLoadProtoChunk` 的时机把生成期实体整棵骑乘树
@@ -699,11 +775,6 @@ bool World::managedChunkPersistenceState(int x, int z,
       }
     }
   }
-  if (containerPositionsByChunk_.contains(key)) {
-    reason = "chunk contains container block entities outside supported "
-             "managed persistence";
-    return true;
-  }
   return false;
 }
 
@@ -741,22 +812,40 @@ bool World::removeManagedChunk(int x, int z, std::string &error,
   std::erase_if(blockEventsToReschedule_, [key](const BlockEvent &event) {
     return chunkKey(event.pos.x >> 4, event.pos.z >> 4) == key;
   });
-  std::vector<Pos> pistonPositions;
-  if (auto indexed = pistonPositionsByChunk_.find(key);
-      indexed != pistonPositionsByChunk_.end())
-    pistonPositions = indexed->second;
-  for (const Pos &pos : pistonPositions)
-    removePistonEntity(pos, false);
-  if (!pistonPositions.empty())
-    sweepPistonTickers();
-  std::vector<Pos> containerPositions;
-  if (auto indexed = containerPositionsByChunk_.find(key);
-      indexed != containerPositionsByChunk_.end())
-    containerPositions = indexed->second;
-  for (const Pos &pos : containerPositions)
-    removeContainerEntity(pos, false, false);
-  if (!containerPositions.empty())
-    sweepContainerTickers();
+  if (!resident->blockEntities.empty()) {
+    bool removedPistonTicker = false;
+    bool removedContainerTicker = false;
+    for (auto &[pos, be] : resident->blockEntities) {
+      if (!be)
+        continue;
+      be->removed = true;
+      if (be->type == BlockEntityType::Piston) {
+        if (auto it = pistonTickerSlots.find(pos);
+            it != pistonTickerSlots.end()) {
+          it->second->removed = true;
+          pistonTickerSlots.erase(it);
+          removedPistonTicker = true;
+        }
+      } else if (be->type == BlockEntityType::Hopper) {
+        if (auto it = containerTickerSlots.find(pos);
+            it != containerTickerSlots.end()) {
+          it->second->removed = true;
+          containerTickerSlots.erase(it);
+          removedContainerTicker = true;
+        }
+      }
+    }
+    for (auto &[pos, be] : resident->blockEntities) {
+      (void)pos;
+      if (be && isContainerBlockEntityType(be->type))
+        static_cast<ContainerBlockEntity &>(*be).wakeWatchers(*this);
+    }
+    resident->blockEntities.clear();
+    if (removedPistonTicker)
+      sweepPistonTickers();
+    if (removedContainerTicker)
+      sweepContainerTickers();
+  }
   const std::vector<Entity *> chunkEntities =
       entitiesInSectionRange(x, x, z, z);
   for (Entity *entity : chunkEntities) {
@@ -1208,7 +1297,21 @@ ChunkSnapshot World::snapshotChunk(int chunkX, int chunkZ) const {
       }
     }
   }
-  snapshot.pistons = snapshotChunkPistons(chunkX, chunkZ);
+  forEachBlockEntityInChunk(
+      chunkX, chunkZ, [&](const Pos &pos, const BlockEntity &be) {
+        const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be.type);
+        if (!desc.buildUpdateTag || desc.id.empty())
+          return;
+        nbt::Tag tag;
+        tag.type = 10;
+        if (!desc.buildUpdateTag(be, tag))
+          return;
+        snapshot.blockEntities.push_back(ChunkBlockEntitySnapshot{
+            pos, std::string(desc.id), std::move(tag)});
+      });
+  std::sort(snapshot.blockEntities.begin(), snapshot.blockEntities.end(),
+            [](const ChunkBlockEntitySnapshot &a,
+               const ChunkBlockEntitySnapshot &b) { return a.pos < b.pos; });
   return snapshot;
 }
 
@@ -1267,23 +1370,45 @@ void World::setSectionBiomes(int chunkX, int sectionY, int chunkZ,
 std::vector<PistonSnapshot>
 World::snapshotChunkPistons(int chunkX, int chunkZ) const {
   std::vector<PistonSnapshot> result;
-  const auto indexed = pistonPositionsByChunk_.find(chunkKey(chunkX, chunkZ));
-  if (indexed == pistonPositionsByChunk_.end())
+  const Chunk *chunk = chunkAt(chunkX, chunkZ);
+  if (!chunk || chunk->blockEntities.empty())
     return result;
-  result.reserve(indexed->second.size());
-  for (const Pos &pos : indexed->second) {
-    const auto found = pistonEntities.find(pos);
-    if (found == pistonEntities.end() || !found->second)
+  for (const auto &[pos, be] : chunk->blockEntities) {
+    if (!be || be->removed || be->type != BlockEntityType::Piston)
       continue;
-    const auto &entity = *found->second;
-    result.push_back(PistonSnapshot{pos, entity.movedState, entity.direction,
-                                    entity.progressO, entity.extending,
-                                    entity.source});
+    const auto *entity = blockEntityCast<PistonMovingBlockEntity>(be.get());
+    if (!entity)
+      continue;
+    result.push_back(PistonSnapshot{pos, entity->movedState, entity->direction,
+                                    entity->progressO, entity->extending,
+                                    entity->source});
   }
   std::sort(result.begin(), result.end(),
             [](const PistonSnapshot &a, const PistonSnapshot &b) {
               return a.pos < b.pos;
             });
+  return result;
+}
+std::vector<nbt::Tag>
+World::snapshotChunkBlockEntities(int chunkX, int chunkZ) const {
+  std::vector<nbt::Tag> result;
+  const Chunk *chunk = chunkAt(chunkX, chunkZ);
+  if (!chunk || chunk->blockEntities.empty())
+    return result;
+  std::vector<std::pair<Pos, const BlockEntity *>> entries;
+  entries.reserve(chunk->blockEntities.size());
+  for (const auto &[pos, be] : chunk->blockEntities) {
+    if (!be || be->removed)
+      continue;
+    entries.emplace_back(pos, be.get());
+  }
+  std::sort(entries.begin(), entries.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+  result.reserve(entries.size());
+  for (const auto &[pos, be] : entries) {
+    (void)pos;
+    result.push_back(saveBlockEntityWithId(*be));
+  }
   return result;
 }
 void World::reconcilePoiFromChunk(int cx, int cz, const Chunk &chunk) {

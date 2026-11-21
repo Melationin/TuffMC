@@ -60,10 +60,7 @@ BlockState moving(Direction d, bool stickyType = false) {
                                    : static_cast<std::uint8_t>(PistonType::Normal));
 }
 using Entity = std::shared_ptr<PistonMovingBlockEntity>;
-Entity entityAt(World &w, Pos p) {
-  auto it = w.pistonEntities.find(p);
-  return it == w.pistonEntities.end() ? nullptr : it->second;
-}
+Entity entityAt(World &w, Pos p) { return w.pistonEntityAt(p); }
 void eraseEntity(World &w, Pos p) { w.removePistonEntity(p); }
 void putEntity(World &w, Pos p, BlockState s, Direction d, bool extending,
                bool source) {
@@ -621,7 +618,7 @@ void pistonTickBlockEntities(World &w) {
     // very tick (finalTick, completion, explosions) cannot invalidate it. No
     // position lookup is needed: the ticker is bound to its entity.
     PistonMovingBlockEntity &e = *slot.entity;
-    if (!e.live || !w.isLoaded(e.pos))
+    if (e.removed || !w.isLoaded(e.pos))
       continue;
     if (w.blockTickPositionReady && !w.blockTickPositionReady(e.pos))
       continue;
@@ -670,8 +667,22 @@ void pistonPreRemoveSideEffects(World &w, Pos p) {
   finalTick(w, entityAt(w, p));
 }
 void pistonForgetWorld(World &w) {
-  w.pistonEntities.clear();
-  w.pistonPositionsByChunk_.clear();
+  if (w.chunkMap_) {
+    for (const auto &[key, chunk] : w.chunkMap_->worldIndex()) {
+      (void)key;
+      if (!chunk || chunk->blockEntities.empty())
+        continue;
+      for (auto it = chunk->blockEntities.begin();
+           it != chunk->blockEntities.end();) {
+        if (it->second && it->second->type == BlockEntityType::Piston) {
+          it->second->removed = true;
+          it = chunk->blockEntities.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+  }
   w.pistonTickerSlots.clear();
   w.pistonTickers.clear();
   w.pendingPistonTickers.clear();

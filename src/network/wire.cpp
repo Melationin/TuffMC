@@ -250,8 +250,9 @@ std::string key(const BlockState &s) {
     k += "[" + n + "=" + v + "]";
   return k;
 }
-void loadNames(const std::filesystem::path &file,
-               std::map<std::string, int> &out, bool required = true) {
+template <class Map>
+void loadNames(const std::filesystem::path &file, Map &out,
+               bool required = true) {
   std::ifstream in(file);
   if (!in) {
     if (required)
@@ -428,8 +429,11 @@ std::string Registry::itemName(int id) const {
 int Registry::entityTypeId(const std::string &n) const {
   return lookup(entities_, n);
 }
-int Registry::blockEntityTypeId(const std::string &n) const {
-  return lookup(blockEntities_, n);
+int Registry::blockEntityTypeId(std::string_view id) const {
+  if (id.empty())
+    return -1;
+  auto i = blockEntities_.find(id);
+  return i == blockEntities_.end() ? -1 : i->second;
 }
 int Registry::biomeId(const std::string &n) const { return lookup(biomes_, n); }
 Registry::StateFlags Registry::stateFlags(int id) const {
@@ -472,6 +476,44 @@ Bytes encodeMovingPistonNbt(const PistonSnapshot &p) {
   w.bool_(p.source);
   w.u8(0);
   return std::move(w.data);
+}
+Bytes encodeNetworkNbt(const nbt::Tag &compound) {
+  if (compound.type != 0 && compound.type != 10)
+    throw ProtocolError("network NBT root must be a compound or TAG_End");
+  try {
+    return nbt::writeNetwork(compound);
+  } catch (const nbt::Error &e) {
+    throw ProtocolError(e.what());
+  }
+}
+Bytes encodeBlockEntityData(Pos pos, int typeId,
+                            std::span<const std::uint8_t> networkNbt) {
+  if (typeId < 0)
+    throw ProtocolError("negative block entity type ID");
+  Writer out;
+  out.position(pos);
+  out.varInt(typeId);
+  if (networkNbt.empty())
+    out.u8(0);
+  else
+    out.raw(networkNbt);
+  return std::move(out.data);
+}
+std::optional<Bytes> encodeBlockEntityUpdatePacket(const BlockEntity &be,
+                                                   const Registry &registry) {
+  if (be.removed)
+    return std::nullopt;
+  const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be.type);
+  if (!desc.buildUpdateTag || desc.id.empty())
+    return std::nullopt;
+  const int typeId = registry.blockEntityTypeId(desc.id);
+  if (typeId < 0)
+    return std::nullopt;
+  nbt::Tag tag;
+  tag.type = 10;
+  if (!desc.buildUpdateTag(be, tag))
+    return std::nullopt;
+  return encodeBlockEntityData(be.pos, typeId, encodeNetworkNbt(tag));
 }
 namespace {
 void setBit(std::vector<std::uint64_t> &bits, int index) {
@@ -613,7 +655,6 @@ ProtocolChunkSnapshot prepareChunkSnapshot(
   result.stateBits = registry.stateBits();
   result.biomeId = registry.biomeId("minecraft:plains");
   result.biomeBits = registry.biomeBits();
-  result.pistonTypeId = registry.blockEntityTypeId("minecraft:piston");
   result.sections = std::move(snapshot.sections);
   bool hasCustomBiomes = false;
   for (const auto &section : result.sections) {
@@ -645,9 +686,18 @@ ProtocolChunkSnapshot prepareChunkSnapshot(
       section.biomes.reset();
     }
   }
-  result.blockEntities.reserve(snapshot.pistons.size());
-  for (const auto &piston : snapshot.pistons)
-    result.blockEntities.push_back({piston.pos, encodeMovingPistonNbt(piston)});
+  result.blockEntities.reserve(snapshot.blockEntities.size());
+  for (const auto &be : snapshot.blockEntities) {
+    const int typeId = registry.blockEntityTypeId(be.typeId);
+    if (typeId < 0)
+      continue;
+    Bytes nbtBytes =
+        (be.updateTag.type == 10 && be.updateTag.compound.empty())
+            ? Bytes{0}
+            : encodeNetworkNbt(be.updateTag);
+    result.blockEntities.push_back(
+        ProtocolChunkSnapshot::BlockEntity{be.pos, typeId, std::move(nbtBytes)});
+  }
   const auto validate = [&](const std::shared_ptr<const LightChunkSnapshot> &view,
                             LightLayer expected) {
     if (view && (!view->protocolReady || !view->layer ||
@@ -750,11 +800,14 @@ Bytes encodeChunk(const ProtocolChunkSnapshot &snapshot, int cx, int cz,
   out.varInt(static_cast<int>(sections.data.size()));
   out.raw(sections.data);
   out.varInt(static_cast<int>(snapshot.blockEntities.size()));
-  for (const auto &p : snapshot.blockEntities) {
-    out.u8(((p.pos.x & 15) << 4) | (p.pos.z & 15));
-    out.i16(static_cast<std::int16_t>(p.pos.y));
-    out.varInt(snapshot.pistonTypeId);
-    out.raw(p.nbt);
+  for (const auto &be : snapshot.blockEntities) {
+    out.u8(((be.pos.x & 15) << 4) | (be.pos.z & 15));
+    out.i16(static_cast<std::int16_t>(be.pos.y));
+    out.varInt(be.typeId);
+    if (be.nbt.empty())
+      out.u8(0);
+    else
+      out.raw(be.nbt);
   }
   if (snapshot.blockLight || snapshot.skyLight) {
     ProtocolLightUpdate combined;

@@ -1,4 +1,6 @@
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/item/item.hpp"
 #include "redstone/world/levelgen/worldgen.hpp"
 #include "redstone/world/levelgen/noise_chunk_generator.hpp"
 
@@ -127,6 +129,97 @@ void testProtoToWorldPromotionAndZeroRescanHeightmaps() {
   require(bt.size() == 1 && ft.size() == 1, "saved ticks extracted");
 }
 
+void testProtoPendingBlockEntitiesPromotion() {
+  World world(-64, 320);
+  ChunkMap &map = world.chunkMap();
+  const ChunkTicketPos pos{2, 3}; // block x in [32, 47], z in [48, 63]
+
+  auto proto = std::make_shared<ProtoChunk>(pos, -64, 384);
+  proto->setPersistedStatus(ChunkStatusId::Full);
+  const Pos chestPos{34, 64, 50};
+  const Pos compPos{35, 64, 50};
+  const Pos spawnerPos{36, 64, 50};
+  const Pos outOfChunkPos{16, 64, 50}; // chunk (1, 3), outside (2, 3)
+
+  proto->setBlockState(chestPos.x, chestPos.y, chestPos.z,
+                       Blocks::CHEST.defaultState());
+  proto->setBlockState(compPos.x, compPos.y, compPos.z,
+                       Blocks::COMPARATOR.defaultState());
+  proto->setBlockState(spawnerPos.x, spawnerPos.y, spawnerPos.z,
+                       Blocks::SPAWNER.defaultState());
+
+  auto chest = std::make_shared<ChestBlockEntity>(chestPos, false);
+  chest->setItem(0, itemStack("minecraft:emerald", 7));
+  chest->extraNbt = std::make_unique<nbt::Tag>();
+  chest->extraNbt->type = 10;
+  nbt::Tag cname;
+  cname.type = 8;
+  cname.text = "\"Dungeon Loot\"";
+  chest->extraNbt->compoundOrder.push_back("CustomName");
+  chest->extraNbt->compound.emplace("CustomName", std::move(cname));
+
+  auto comp = std::make_shared<ComparatorBlockEntity>(
+      compPos, Blocks::COMPARATOR.defaultState(), 9);
+
+  nbt::Tag spawnerRaw;
+  spawnerRaw.type = 10;
+  auto addStr = [&](nbt::Tag &t, std::string k, std::string v) {
+    nbt::Tag s;
+    s.type = 8;
+    s.text = std::move(v);
+    t.compoundOrder.push_back(k);
+    t.compound.emplace(std::move(k), std::move(s));
+  };
+  auto addInt = [&](nbt::Tag &t, std::string k, std::int32_t v) {
+    nbt::Tag n;
+    n.type = 3;
+    n.number = v;
+    t.compoundOrder.push_back(k);
+    t.compound.emplace(std::move(k), std::move(n));
+  };
+  addStr(spawnerRaw, "id", "minecraft:mob_spawner");
+  addInt(spawnerRaw, "x", spawnerPos.x);
+  addInt(spawnerRaw, "y", spawnerPos.y);
+  addInt(spawnerRaw, "z", spawnerPos.z);
+  addInt(spawnerRaw, "Delay", 42);
+
+  auto outOfChunk = std::make_shared<ChestBlockEntity>(outOfChunkPos, false);
+
+  proto->pendingBlockEntities().push_back(saveBlockEntityWithId(*chest));
+  proto->pendingBlockEntities().push_back(saveBlockEntityWithId(*comp));
+  proto->pendingBlockEntities().push_back(spawnerRaw);
+  proto->pendingBlockEntities().push_back(saveBlockEntityWithId(*outOfChunk));
+
+  auto holder = map.getOrCreateHolder(pos);
+  holder->setProto(proto);
+  auto wc = holder->promoteProtoToWorld(-64, 320);
+  require(wc != nullptr, "promoteProtoToWorld returns WorldChunk");
+  require(wc->blockEntities.size() == 3,
+          "in-chunk pendingBlockEntities transferred and out-of-chunk entry skipped");
+
+  auto promotedChest = world.getBlockEntity<ChestBlockEntity>(chestPos);
+  require(promotedChest && promotedChest->getItem(0).id == "minecraft:emerald" &&
+              promotedChest->getItem(0).count == 7 &&
+              promotedChest->extraNbt &&
+              promotedChest->extraNbt->get("CustomName") &&
+              promotedChest->extraNbt->get("CustomName")->text ==
+                  "\"Dungeon Loot\"",
+          "promoted WorldChunk preserves chest items and CustomName");
+
+  auto promotedComp = world.getBlockEntity<ComparatorBlockEntity>(compPos);
+  require(promotedComp && promotedComp->outputSignal == 9,
+          "promoted WorldChunk preserves comparator OutputSignal");
+
+  auto promotedSpawner = world.getBlockEntity<UnknownBlockEntity>(spawnerPos);
+  require(promotedSpawner && promotedSpawner->rawId == "minecraft:mob_spawner" &&
+              promotedSpawner->rawNbt.get("Delay") &&
+              promotedSpawner->rawNbt.get("Delay")->number == 42,
+          "promoted WorldChunk preserves unknown mob_spawner NBT");
+
+  require(world.getBlockEntity(outOfChunkPos) == nullptr,
+          "out-of-chunk pendingBlockEntity was not installed");
+}
+
 void testWorldCacheInvalidationAndOfflineUnload() {
   World world(-64, 320);
   world.loadChunk(2, -3);
@@ -242,6 +335,7 @@ void testConcurrentDirectReadsWithPromotionAndEviction() {
 int main() {
   testHolderTransitionsAndInvalidationFlag();
   testProtoToWorldPromotionAndZeroRescanHeightmaps();
+  testProtoPendingBlockEntitiesPromotion();
   testWorldCacheInvalidationAndOfflineUnload();
   testConcurrentDirectReadsWithPromotionAndEviction();
   return 0;

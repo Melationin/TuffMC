@@ -1,50 +1,300 @@
 #include "world/level/internal.hpp"
 
 namespace redstone {
-void World::setPistonEntity(Pos pos,
-                            std::shared_ptr<PistonMovingBlockEntity> entity) {
-  // LevelChunk.setBlockEntity: replacing an entry marks the previous one
-  // removed, so a stale owner can never be ticked again.
-  auto &current = pistonEntities[pos];
-  if (!current) {
-    const auto chunk = chunkKey(pos.x >> 4, pos.z >> 4);
-    pistonPositionsByChunk_[chunk].push_back(pos);
+
+World::Chunk *World::findChunkForBlockEntity(int chunkX, int chunkZ) const {
+  if (!chunkMap_)
+    return nullptr;
+  const std::uint64_t key = chunkKey(chunkX, chunkZ);
+  if (Chunk *chunk = chunkMap_->findWorldChunk(key))
+    return chunk;
+  if (auto holder = chunkMap_->findHolder(key))
+    return holder->worldChunkRawMainThread();
+  return nullptr;
+}
+
+std::shared_ptr<BlockEntity> World::getBlockEntity(Pos pos) const {
+  if (pos.y < minY_ || pos.y >= maxY_)
+    return nullptr;
+  const Chunk *chunk = chunkAt(chunkIndex(pos.x), chunkIndex(pos.z));
+  if (!chunk || chunk->blockEntities.empty())
+    return nullptr;
+  auto it = chunk->blockEntities.find(pos);
+  return (it != chunk->blockEntities.end() && it->second &&
+          !it->second->removed)
+             ? it->second
+             : nullptr;
+}
+
+void World::registerBlockEntityForTicking(
+    const std::shared_ptr<BlockEntity> &entity) {
+  if (!entity || entity->removed)
+    return;
+  const Pos pos = entity->pos;
+  if (entity->type == BlockEntityType::Piston) {
+    auto piston = blockEntityCast<PistonMovingBlockEntity>(entity);
+    if (!piston)
+      return;
+    if (auto it = pistonTickerSlots.find(pos); it != pistonTickerSlots.end()) {
+      it->second->entity = std::move(piston);
+      it->second->removed = false;
+      return;
+    }
+    auto slot = std::make_unique<PistonTickerSlot>();
+    slot->pos = pos;
+    slot->entity = std::move(piston);
+    PistonTickerSlot *raw = slot.get();
+    pistonTickerSlots[pos] = raw;
+    (tickingPistonBlockEntities ? pendingPistonTickers : pistonTickers)
+        .push_back(std::move(slot));
+    return;
   }
-  if (current && current != entity)
-    current->live = false;
-  current = std::move(entity);
-  // LevelChunk.updateBlockEntityTicker: rebind the ticker that already owns
-  // this position (same list slot, same order) instead of appending a new one.
-  if (auto it = pistonTickerSlots.find(pos); it != pistonTickerSlots.end()) {
-    it->second->entity = current;
+  if (entity->type == BlockEntityType::Hopper) {
+    registerContainerTicker(pos, blockEntityCast<ContainerBlockEntity>(entity));
+    return;
+  }
+  const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity->type);
+  if (desc.hasGenericTicker() && desc.tickServer) {
+    auto &target = tickingGenericBlockEntities_
+                       ? pendingGenericBlockEntityTickers_
+                       : genericBlockEntityTickers;
+    target.push_back(GenericBlockEntityTicker{entity, pos, desc.tickServer});
+  }
+}
+
+void World::installLoadedBlockEntity(Chunk &chunk,
+                                     std::shared_ptr<BlockEntity> entity) {
+  if (!entity)
+    return;
+  const Pos pos = entity->pos;
+  auto &current = chunk.blockEntities[pos];
+  const BlockEntityType prevType =
+      current ? current->type : BlockEntityType::Unknown;
+  if (current && current != entity) {
+    current->removed = true;
+    if (isContainerBlockEntityType(prevType))
+      static_cast<ContainerBlockEntity &>(*current).wakeWatchers(*this);
+    if (prevType != entity->type) {
+      if (prevType == BlockEntityType::Piston) {
+        if (auto pit = pistonTickerSlots.find(pos);
+            pit != pistonTickerSlots.end()) {
+          pit->second->removed = true;
+          pistonTickerSlots.erase(pit);
+        }
+      } else if (prevType == BlockEntityType::Hopper) {
+        if (auto cit = containerTickerSlots.find(pos);
+            cit != containerTickerSlots.end()) {
+          cit->second->removed = true;
+          containerTickerSlots.erase(cit);
+        }
+      }
+    }
+  }
+  entity->removed = false;
+  if (entity->type == BlockEntityType::Piston)
+    static_cast<PistonMovingBlockEntity &>(*entity).lastTicked = -1;
+  current = entity;
+  registerBlockEntityForTicking(entity);
+}
+
+void World::setBlockEntity(std::shared_ptr<BlockEntity> entity) {
+  if (!entity)
+    return;
+  const Pos pos = entity->pos;
+  if (pos.y < minY_ || pos.y >= maxY_)
+    return;
+  Chunk *chunk = findChunkForBlockEntity(chunkIndex(pos.x), chunkIndex(pos.z));
+  if (!chunk)
+    return;
+  auto &current = chunk->blockEntities[pos];
+  const BlockEntityType prevType =
+      current ? current->type : BlockEntityType::Unknown;
+  if (current && current != entity) {
+    current->removed = true;
+    if (isContainerBlockEntityType(prevType))
+      static_cast<ContainerBlockEntity &>(*current).wakeWatchers(*this);
+    if (prevType != entity->type) {
+      if (prevType == BlockEntityType::Piston) {
+        if (auto pit = pistonTickerSlots.find(pos);
+            pit != pistonTickerSlots.end()) {
+          pit->second->removed = true;
+          pistonTickerSlots.erase(pit);
+        }
+      } else if (prevType == BlockEntityType::Hopper) {
+        if (auto cit = containerTickerSlots.find(pos);
+            cit != containerTickerSlots.end()) {
+          cit->second->removed = true;
+          containerTickerSlots.erase(cit);
+        }
+      }
+    }
+  }
+  entity->removed = false;
+  if (entity->cachedState.isAir() && chunk->loaded)
+    entity->cachedState = getBlock(pos);
+  current = entity;
+  registerBlockEntityForTicking(entity);
+
+  if (entity->type == BlockEntityType::Piston) {
     if (pistonEntityMutationObserver)
       pistonEntityMutationObserver(pos);
     return;
   }
-  auto slot = std::make_unique<PistonTickerSlot>();
-  slot->pos = pos;
-  slot->entity = current;
-  PistonTickerSlot *raw = slot.get();
-  pistonTickerSlots[pos] = raw;
-  // Level.addBlockEntityTicker: a ticker created while the pass runs waits in
-  // the pending list and first ticks on the following pass.
-  (tickingPistonBlockEntities ? pendingPistonTickers : pistonTickers)
-      .push_back(std::move(slot));
-  if (pistonEntityMutationObserver)
+  if (blockEntityMutationObserver)
+    blockEntityMutationObserver(pos);
+}
+
+void World::removeBlockEntity(Pos pos) {
+  if (pos.y < minY_ || pos.y >= maxY_)
+    return;
+  Chunk *chunk = findChunkForBlockEntity(chunkIndex(pos.x), chunkIndex(pos.z));
+  bool wasPiston = false;
+  bool removedAny = false;
+  if (chunk && !chunk->blockEntities.empty()) {
+    if (auto it = chunk->blockEntities.find(pos);
+        it != chunk->blockEntities.end()) {
+      std::shared_ptr<BlockEntity> existing = std::move(it->second);
+      chunk->blockEntities.erase(it);
+      if (existing) {
+        removedAny = true;
+        existing->removed = true;
+        if (isContainerBlockEntityType(existing->type))
+          static_cast<ContainerBlockEntity &>(*existing).wakeWatchers(*this);
+        wasPiston = (existing->type == BlockEntityType::Piston);
+      }
+    }
+  }
+  if (auto pit = pistonTickerSlots.find(pos); pit != pistonTickerSlots.end()) {
+    pit->second->removed = true;
+    pistonTickerSlots.erase(pit);
+  }
+  if (auto cit = containerTickerSlots.find(pos);
+      cit != containerTickerSlots.end()) {
+    cit->second->removed = true;
+    containerTickerSlots.erase(cit);
+  }
+  if (wasPiston && pistonEntityMutationObserver)
     pistonEntityMutationObserver(pos);
+  else if (removedAny && blockEntityMutationObserver)
+    blockEntityMutationObserver(pos);
+}
+
+void World::ensureBlockEntity(Pos pos, const BlockState &state) {
+  const BlockEntityType beType = blockEntityTypeForBlock(state);
+  if (beType == BlockEntityType::Unknown || beType == BlockEntityType::Piston)
+    return;
+  if (pos.y < minY_ || pos.y >= maxY_)
+    return;
+  Chunk *chunk = findChunkForBlockEntity(chunkIndex(pos.x), chunkIndex(pos.z));
+  if (!chunk)
+    return;
+  if (auto it = chunk->blockEntities.find(pos);
+      it != chunk->blockEntities.end() && it->second && !it->second->removed &&
+      it->second->type == beType) {
+    it->second->cachedState = state;
+    if (beType == BlockEntityType::Hopper) {
+      if (auto *h = blockEntityCast<HopperBlockEntity>(it->second.get())) {
+        h->facing = directionFromString(state.getView("facing", "down"));
+        registerContainerTicker(
+            pos, blockEntityCast<ContainerBlockEntity>(it->second));
+      }
+    }
+    return;
+  }
+  const BlockEntityTypeDesc &desc = blockEntityTypeDesc(beType);
+  if (!desc.create)
+    return;
+  std::shared_ptr<BlockEntity> created = desc.create(pos, state);
+  if (created)
+    setBlockEntity(std::move(created));
+}
+
+void World::notifyBlockEntityUpdate(Pos pos) {
+  if (!blockEntitySyncObserver)
+    return;
+  const std::shared_ptr<BlockEntity> be = getBlockEntity(pos);
+  if (!be || be->removed)
+    return;
+  blockEntitySyncObserver(*be);
+}
+
+void World::tickGenericBlockEntities() {
+  if (!pendingGenericBlockEntityTickers_.empty()) {
+    genericBlockEntityTickers.reserve(genericBlockEntityTickers.size() +
+                                      pendingGenericBlockEntityTickers_.size());
+    for (auto &entry : pendingGenericBlockEntityTickers_)
+      genericBlockEntityTickers.push_back(std::move(entry));
+    pendingGenericBlockEntityTickers_.clear();
+  }
+  if (genericBlockEntityTickers.empty())
+    return;
+  struct PassGuard {
+    bool &flag;
+    explicit PassGuard(bool &value) : flag(value) { flag = true; }
+    ~PassGuard() { flag = false; }
+  } guard{tickingGenericBlockEntities_};
+
+  const std::size_t count = genericBlockEntityTickers.size();
+  for (std::size_t i = 0; i < count; ++i) {
+    GenericBlockEntityTicker &entry = genericBlockEntityTickers[i];
+    std::shared_ptr<BlockEntity> be = entry.entity.lock();
+    if (!be || be->removed || !entry.tickServer) {
+      entry.entity.reset();
+      continue;
+    }
+    if (!isLoaded(entry.pos))
+      continue;
+    if (blockTickPositionReady && !blockTickPositionReady(entry.pos))
+      continue;
+    entry.tickServer(*this, entry.pos, getBlock(entry.pos), *be);
+    if (be->removed)
+      entry.entity.reset();
+  }
+  std::size_t kept = 0;
+  for (std::size_t i = 0; i < genericBlockEntityTickers.size(); ++i) {
+    if (genericBlockEntityTickers[i].entity.expired())
+      continue;
+    if (kept != i)
+      genericBlockEntityTickers[kept] = std::move(genericBlockEntityTickers[i]);
+    ++kept;
+  }
+  genericBlockEntityTickers.resize(kept);
+}
+
+std::shared_ptr<PistonMovingBlockEntity>
+World::pistonEntityAt(Pos pos) const {
+  if (pos.y < minY_ || pos.y >= maxY_)
+    return nullptr;
+  const Chunk *chunk =
+      findChunkForBlockEntity(chunkIndex(pos.x), chunkIndex(pos.z));
+  if (!chunk || chunk->blockEntities.empty())
+    return nullptr;
+  auto it = chunk->blockEntities.find(pos);
+  if (it == chunk->blockEntities.end() || !it->second || it->second->removed)
+    return nullptr;
+  return blockEntityCast<PistonMovingBlockEntity>(it->second);
+}
+
+void World::setPistonEntity(Pos pos,
+                            std::shared_ptr<PistonMovingBlockEntity> entity) {
+  if (!entity) {
+    removePistonEntity(pos, true);
+    return;
+  }
+  entity->pos = pos;
+  setBlockEntity(std::move(entity));
 }
 void World::removePistonEntity(Pos pos, bool notify) {
-  // LevelChunk.removeBlockEntity: the position table drops the entity at once.
-  if (auto it = pistonEntities.find(pos); it != pistonEntities.end()) {
-    if (it->second)
-      it->second->live = false;
-    pistonEntities.erase(pos);
-    const auto key = chunkKey(pos.x >> 4, pos.z >> 4);
-    auto positions = pistonPositionsByChunk_.find(key);
-    if (positions != pistonPositionsByChunk_.end()) {
-      std::erase(positions->second, pos);
-      if (positions->second.empty())
-        pistonPositionsByChunk_.erase(positions);
+  Chunk *chunk = (pos.y >= minY_ && pos.y < maxY_)
+                     ? findChunkForBlockEntity(chunkIndex(pos.x),
+                                               chunkIndex(pos.z))
+                     : nullptr;
+  if (chunk && !chunk->blockEntities.empty()) {
+    if (auto it = chunk->blockEntities.find(pos);
+        it != chunk->blockEntities.end() && it->second &&
+        it->second->type == BlockEntityType::Piston) {
+      it->second->removed = true;
+      chunk->blockEntities.erase(it);
     }
   }
   // removeBlockEntityTicker: rebind the ticker to nothing. The list slot stays
@@ -52,7 +302,7 @@ void World::removePistonEntity(Pos pos, bool notify) {
   // a pass that already referenced it cannot see it freed.
   if (auto it = pistonTickerSlots.find(pos); it != pistonTickerSlots.end()) {
     it->second->removed = true;
-    pistonTickerSlots.erase(pos);
+    pistonTickerSlots.erase(it);
   }
   if (notify && pistonEntityMutationObserver)
     pistonEntityMutationObserver(pos);
@@ -82,23 +332,40 @@ void World::sweepPistonTickers() {
 void World::setContainerEntity(Pos pos,
                                std::shared_ptr<ContainerBlockEntity> entity,
                                bool registerTicker) {
-  auto &current = containerEntities[pos];
-  if (!current) {
-    const auto chunk = chunkKey(pos.x >> 4, pos.z >> 4);
-    containerPositionsByChunk_[chunk].push_back(pos);
+  if (!entity) {
+    removeContainerEntity(pos, false, true);
+    return;
   }
+  if (pos.y < minY_ || pos.y >= maxY_)
+    return;
+  Chunk *chunk = findChunkForBlockEntity(chunkIndex(pos.x), chunkIndex(pos.z));
+  if (!chunk)
+    return;
+  entity->pos = pos;
+  entity->removed = false;
+  auto &current = chunk->blockEntities[pos];
   if (current && current != entity) {
     current->removed = true;
-    current->wakeWatchers(*this);
+    if (isContainerBlockEntityType(current->type))
+      static_cast<ContainerBlockEntity &>(*current).wakeWatchers(*this);
+    if (current->type == BlockEntityType::Piston) {
+      if (auto pit = pistonTickerSlots.find(pos);
+          pit != pistonTickerSlots.end()) {
+        pit->second->removed = true;
+        pistonTickerSlots.erase(pit);
+      }
+    }
   }
-  current = std::move(entity);
-  if (registerTicker && current) {
-    registerContainerTicker(pos, current);
+  current = entity;
+  if (registerTicker) {
+    registerContainerTicker(pos, std::move(entity));
   } else if (auto it = containerTickerSlots.find(pos);
              it != containerTickerSlots.end()) {
     it->second->removed = true;
-    containerTickerSlots.erase(pos);
+    containerTickerSlots.erase(it);
   }
+  if (blockEntityMutationObserver)
+    blockEntityMutationObserver(pos);
 }
 
 void World::registerContainerTicker(
@@ -121,36 +388,48 @@ void World::registerContainerTicker(
 }
 
 void World::removeContainerEntity(Pos pos, bool dropContents, bool notify) {
-  if (auto it = containerEntities.find(pos); it != containerEntities.end()) {
-    auto existing = it->second;
-    if (existing) {
-      if (dropContents)
-        dropContainerContents(*this, pos, *existing);
-      existing->removed = true;
-      existing->wakeWatchers(*this);
-    }
-    containerEntities.erase(pos);
-    const auto key = chunkKey(pos.x >> 4, pos.z >> 4);
-    auto positions = containerPositionsByChunk_.find(key);
-    if (positions != containerPositionsByChunk_.end()) {
-      std::erase(positions->second, pos);
-      if (positions->second.empty())
-        containerPositionsByChunk_.erase(key);
+  Chunk *chunk = (pos.y >= minY_ && pos.y < maxY_)
+                     ? findChunkForBlockEntity(chunkIndex(pos.x),
+                                               chunkIndex(pos.z))
+                     : nullptr;
+  bool removedAny = false;
+  if (chunk && !chunk->blockEntities.empty()) {
+    if (auto it = chunk->blockEntities.find(pos);
+        it != chunk->blockEntities.end()) {
+      auto existing = blockEntityCast<ContainerBlockEntity>(it->second);
+      if (existing) {
+        removedAny = true;
+        if (dropContents)
+          dropContainerContents(*this, pos, *existing);
+        existing->removed = true;
+        existing->wakeWatchers(*this);
+        chunk->blockEntities.erase(it);
+      }
     }
   }
   if (auto it = containerTickerSlots.find(pos); it != containerTickerSlots.end()) {
     it->second->removed = true;
-    containerTickerSlots.erase(pos);
+    containerTickerSlots.erase(it);
   }
   if (notify) {
     updateNeighborsAt(pos, Blocks::TRAPPED_CHEST);
     updateNeighborsAt(pos.relative(Direction::Down), Blocks::TRAPPED_CHEST);
   }
+  if (removedAny && blockEntityMutationObserver)
+    blockEntityMutationObserver(pos);
 }
 
 std::shared_ptr<ContainerBlockEntity> World::containerEntity(Pos pos) const {
-  auto it = containerEntities.find(pos);
-  return it == containerEntities.end() ? nullptr : it->second;
+  if (pos.y < minY_ || pos.y >= maxY_)
+    return nullptr;
+  const Chunk *chunk =
+      findChunkForBlockEntity(chunkIndex(pos.x), chunkIndex(pos.z));
+  if (!chunk || chunk->blockEntities.empty())
+    return nullptr;
+  auto it = chunk->blockEntities.find(pos);
+  if (it == chunk->blockEntities.end() || !it->second || it->second->removed)
+    return nullptr;
+  return blockEntityCast<ContainerBlockEntity>(it->second);
 }
 
 void World::mergePendingContainerTickers() {
@@ -348,17 +627,38 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
             std::max(changedChunk->requiredLightGeneration, seq);
     }
   }
-  // TODO: reproduce dirty/client notifications, POI, and generic block-entity
-  // pre-removal/creation for supported entity blocks.
-  if (!old.sameBlock(state) && old.is(Blocks::MOVING_PISTON)) {
-    if (!(flags & 256))
-      pistonPreRemoveSideEffects(*this, p);
-    removePistonEntity(p);
+  if (!old.sameBlock(state) && !changedChunk->blockEntities.empty()) {
+    if (auto it = changedChunk->blockEntities.find(p);
+        it != changedChunk->blockEntities.end()) {
+      std::shared_ptr<BlockEntity> be = std::move(it->second);
+      changedChunk->blockEntities.erase(it);
+      if (be) {
+        const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be->type);
+        const bool wasPiston = (be->type == BlockEntityType::Piston);
+        const bool wasContainer = isContainerBlockEntityType(be->type);
+        if (wasPiston) {
+          if (auto pit = pistonTickerSlots.find(p);
+              pit != pistonTickerSlots.end()) {
+            pit->second->removed = true;
+            pistonTickerSlots.erase(pit);
+          }
+        } else if (wasContainer) {
+          if (auto cit = containerTickerSlots.find(p);
+              cit != containerTickerSlots.end()) {
+            cit->second->removed = true;
+            containerTickerSlots.erase(cit);
+          }
+        }
+        if (desc.preRemoveSideEffects)
+          desc.preRemoveSideEffects(*this, p, old, *be, !(flags & 256));
+        be->removed = true;
+        if (wasPiston && pistonEntityMutationObserver)
+          pistonEntityMutationObserver(p);
+        else if (blockEntityMutationObserver)
+          blockEntityMutationObserver(p);
+      }
+    }
   }
-  if (!old.sameBlock(state) && containerKindForState(old).has_value())
-    preRemoveContainerSideEffects(*this, p, old, !(flags & 256));
-  if (old.is(Blocks::COMPARATOR) && !state.is(Blocks::COMPARATOR))
-    comparatorSignals_.erase(p);
   if (!old.sameBlock(state) && (flags & (1 | 64))) {
     // High-frequency fast path for rails; per-block hooks live on Block.
     if (isRailBlock(old))
@@ -389,8 +689,12 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
         scheduleTick(p, state.block(), 2);
       state.block().onPlace(*this, p, state, old, (flags & 64) != 0);
     }
-  } else if (containerKindForState(state).has_value()) {
-    ensureContainerBlockEntity(*this, p, state);
+  } else {
+    const BlockEntityType beType = blockEntityTypeForBlock(state);
+    if (beType != BlockEntityType::Unknown &&
+        beType != BlockEntityType::Piston) {
+      ensureBlockEntity(p, state);
+    }
   }
   if (old != state)
     wakeHopperBlockWatchers(p);
@@ -704,14 +1008,37 @@ bool World::hasNeighborSignal(Pos p) const {
   return false;
 }
 int World::comparatorOutput(Pos pos) const {
-  auto it = comparatorSignals_.find(pos);
-  return it == comparatorSignals_.end() ? 0 : it->second;
+  if (pos.y < minY_ || pos.y >= maxY_)
+    return 0;
+  const Chunk *chunk =
+      findChunkForBlockEntity(chunkIndex(pos.x), chunkIndex(pos.z));
+  if (!chunk || chunk->blockEntities.empty())
+    return 0;
+  auto it = chunk->blockEntities.find(pos);
+  if (it == chunk->blockEntities.end() || !it->second || it->second->removed)
+    return 0;
+  const auto *comp = blockEntityCast<ComparatorBlockEntity>(it->second.get());
+  return comp ? comp->outputSignal : 0;
 }
 void World::setComparatorOutput(Pos pos, int value) {
-  if (value == 0)
-    comparatorSignals_.erase(pos);
-  else
-    comparatorSignals_[pos] = value;
+  if (pos.y < minY_ || pos.y >= maxY_)
+    return;
+  Chunk *chunk = findChunkForBlockEntity(chunkIndex(pos.x), chunkIndex(pos.z));
+  if (!chunk)
+    return;
+  if (auto it = chunk->blockEntities.find(pos);
+      it != chunk->blockEntities.end() && it->second &&
+      it->second->type == BlockEntityType::Comparator) {
+    auto *comp = static_cast<ComparatorBlockEntity *>(it->second.get());
+    const bool changed = it->second->removed || comp->outputSignal != value;
+    it->second->removed = false;
+    comp->outputSignal = value;
+    if (changed && blockEntityMutationObserver)
+      blockEntityMutationObserver(pos);
+    return;
+  }
+  setBlockEntity(
+      std::make_shared<ComparatorBlockEntity>(pos, getBlock(pos), value));
 }
 
 void World::updateNeighbourForOutputSignal(Pos pos,

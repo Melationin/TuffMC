@@ -123,8 +123,8 @@ struct ChunkTickReadiness {
 // 可选接入的 T-4b-1 生命周期管理器；未构造此对象时，World 仍保持原有离线
 // loadChunk/unloadChunk 行为。
 //
-// 当前受支持的 FULL 区块可携带地形、方块/流体计划刻、活动移动活塞方块实体以及
-// 当前支持的物品实体类型；其他已保存方块实体与实体类型仍会被拒绝。物品跨区块
+// 当前受支持的 FULL 区块可携带地形、方块/流体计划刻、完整方块实体（移动活塞、
+// 容器、比较器及无损保留的未知方块实体）以及当前支持的实体类型。物品跨区块
 // 移动通过按 UUID 维护的紧凑交接账本协调，确保目标区块持久化落盘确认后，才会
 // 清理旧源区块的实体列表。
 class WorldChunkManager {
@@ -328,6 +328,7 @@ private:
                            const BlockState &newState);
   void recordTickMutation(Pos pos);
   void recordPistonMutation(Pos pos);
+  void recordBlockEntityMutation(Pos pos);
   void recordLightPublished(int chunkX, int chunkZ);
   void processLightSaveCompletions();
 

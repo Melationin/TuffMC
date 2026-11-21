@@ -314,9 +314,8 @@ void App::refresh() {
       << shortName(state.name()) << L"\r\n";
     for (auto &[k, v] : state.properties())
       s << wide(k) << L" = " << wide(v) << L"\r\n";
-    if (auto it = world->pistonEntities.find(p);
-        it != world->pistonEntities.end())
-      s << L"progress = " << it->second->progress << L"\r\n";
+    if (auto pbe = world->pistonEntityAt(p))
+      s << L"progress = " << pbe->progress << L"\r\n";
     SetWindowTextW(inspect, s.str().c_str());
   }
   InvalidateRect(view, nullptr, FALSE);
@@ -736,9 +735,8 @@ void App::render() {
       continue;
     auto shapes = visibleShape(*world, b.pos, b.state);
     auto display = b.state;
-    if (auto it = world->pistonEntities.find(b.pos);
-        it != world->pistonEntities.end())
-      display = it->second->movedState;
+    if (auto pbe = world->pistonEntityAt(b.pos))
+      display = pbe->movedState;
     auto c = color(display);
     for (auto &box : shapes)
       cube(box, b.pos, c, false, &display);
@@ -1079,9 +1077,8 @@ LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       app->pick(app->width / 2, app->height / 2);
       if (app->hover) {
         auto s = app->world->getBlock(app->hover->pos);
-        if (auto it = app->world->pistonEntities.find(app->hover->pos);
-            it != app->world->pistonEntities.end())
-          s = it->second->movedState;
+        if (auto pbe = app->world->pistonEntityAt(app->hover->pos))
+          s = pbe->movedState;
         app->inventory.pickBlock(s);
         app->syncItem();
       }

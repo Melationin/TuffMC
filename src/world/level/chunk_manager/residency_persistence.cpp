@@ -395,22 +395,24 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
   }
 
   std::vector<std::shared_ptr<PistonMovingBlockEntity>> movingPistons;
-  movingPistons.reserve(loaded.movingPistons.size());
-  for (const terrain::MovingPistonEntity &decoded : loaded.movingPistons) {
-    if (decoded.y < world_.minY() || decoded.y >= world_.maxY()) {
-      errors_[position] = "moving piston Y is outside World height";
-      return false;
+  if (loaded.blockEntities.empty()) {
+    movingPistons.reserve(loaded.movingPistons.size());
+    for (const terrain::MovingPistonEntity &decoded : loaded.movingPistons) {
+      if (decoded.y < world_.minY() || decoded.y >= world_.maxY()) {
+        errors_[position] = "moving piston Y is outside World height";
+        return false;
+      }
+      auto piston = std::make_shared<PistonMovingBlockEntity>();
+      piston->pos = {decoded.x, decoded.y, decoded.z};
+      piston->movedState = decoded.movedState;
+      piston->direction = static_cast<Direction>(decoded.facing);
+      piston->extending = decoded.extending;
+      piston->source = decoded.source;
+      piston->progress = decoded.progressO;
+      piston->progressO = decoded.progressO;
+      piston->lastTicked = -1;
+      movingPistons.push_back(std::move(piston));
     }
-    auto piston = std::make_shared<PistonMovingBlockEntity>();
-    piston->pos = {decoded.x, decoded.y, decoded.z};
-    piston->movedState = decoded.movedState;
-    piston->direction = static_cast<Direction>(decoded.facing);
-    piston->extending = decoded.extending;
-    piston->source = decoded.source;
-    piston->progress = decoded.progressO;
-    piston->progressO = decoded.progressO;
-    piston->lastTicked = -1;
-    movingPistons.push_back(std::move(piston));
   }
 
   std::vector<std::shared_ptr<Entity>> storedEntities;
@@ -589,7 +591,8 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     if (!world_.installManagedChunk(position.x, position.z,
                                     std::move(chunk), restoredBlockTicks,
                                     restoredFluidTicks, movingPistons,
-                                    storedEntities)) {
+                                    storedEntities, {},
+                                    loaded.blockEntities)) {
       errors_[position] = "World already has a chunk node at this position";
       return false;
     }
@@ -1208,6 +1211,10 @@ void WorldChunkManager::processMigrationWork(std::size_t maxEntries) {
 }
 
 void WorldChunkManager::recordPistonMutation(Pos pos) {
+  recordBlockEntityMutation(pos);
+}
+
+void WorldChunkManager::recordBlockEntityMutation(Pos pos) {
   if (!accepting())
     return;
   const ChunkTicketPos position{pos.x >> 4, pos.z >> 4};
@@ -1297,17 +1304,8 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
       world_.snapshotChunkTicks(position.x, position.z);
   ChunkLifecycleController::ChunkSavePayload payload;
   payload.edits = editPatch;
-  const std::vector<PistonSnapshot> pistonSnapshot =
-      world_.snapshotChunkPistons(position.x, position.z);
-  std::vector<terrain::MovingPistonEntity> movingPistons;
-  movingPistons.reserve(pistonSnapshot.size());
-  for (const PistonSnapshot &piston : pistonSnapshot) {
-    movingPistons.push_back(
-        {piston.pos.x, piston.pos.y, piston.pos.z, piston.movedState,
-         static_cast<std::uint8_t>(piston.direction), piston.progressO,
-         piston.extending, piston.source});
-  }
-  payload.movingPistons = std::move(movingPistons);
+  payload.blockEntities =
+      world_.snapshotChunkBlockEntities(position.x, position.z);
   World::ItemEntitySnapshotResult itemSnapshot =
       world_.snapshotChunkItemEntities(position.x, position.z);
   if (itemSnapshot.hasUnsupported) {

@@ -768,7 +768,7 @@ void World::collectCollisionBoxes(const Aabb &box, std::vector<ShapeBox> &out) {
   const int cz1 = chunkIndex(z1);
   const int sec0 = sectionIndex(yClamped0);
   const int sec1 = sectionIndex(yClamped1);
-  const bool haveMovingPistons = !pistonEntities.empty();
+  const bool haveMovingPistons = hasMovingPistons();
 
   auto processCell = [&](int x, int y, int z, BlockState::Id stateId,
                          int shellAxes) {
@@ -928,7 +928,7 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box,
                     : (floorToInt(aabbMin(box, axis) + d - EPS) - 1);
   };
   int aEnd = computeAEnd(distance);
-  const bool haveMovingPistons = !pistonEntities.empty();
+  const bool haveMovingPistons = hasMovingPistons();
 
   auto collideSinglePart = [&](const ShapeBox &part) noexcept {
     if (!overlapsOtherAxes(box, part, axis))

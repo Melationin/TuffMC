@@ -281,6 +281,8 @@ public:
   std::vector<ScheduledTick> scheduledTicks() const;
   std::vector<PistonSnapshot> snapshotChunkPistons(int chunkX,
                                                     int chunkZ) const;
+  std::vector<nbt::Tag> snapshotChunkBlockEntities(int chunkX,
+                                                   int chunkZ) const;
   // 用于在线持久化的按区块计划刻访问接口：仅访问目标区块自身容器，避免遍历全维度队列。
   ChunkTickSnapshot snapshotChunkTicks(int chunkX, int chunkZ) const;
   ChunkTickSnapshot takeChunkTicks(int chunkX, int chunkZ);
@@ -309,6 +311,10 @@ public:
   void setWireShouldSignal(bool value) const { wireShouldSignal_ = value; }
   int comparatorOutput(Pos pos) const;
   void setComparatorOutput(Pos pos, int value);
+  int comparatorOutputSignal(Pos pos) const { return comparatorOutput(pos); }
+  void setComparatorOutputSignal(Pos pos, int value) {
+    setComparatorOutput(pos, value);
+  }
   struct TorchToggle {
     Pos pos;
     std::int64_t when = 0;
@@ -353,6 +359,10 @@ public:
   std::function<void(Pos)> tickMutationObserver;
   // 移动活塞推进、创建或移除时失效所属区块的持久化方块实体视图。
   std::function<void(Pos)> pistonEntityMutationObserver;
+  // 任意方块实体（容器、比较器、未知实体等）创建、修改或移除时通知管理器标脏。
+  std::function<void(Pos)> blockEntityMutationObserver;
+  // 方块实体客户端同步更新通知钩子（对应 `ServerLevel.sendBlockUpdated` / `BlockEntity.getUpdatePacket` 广播）。
+  std::function<void(const BlockEntity &)> blockEntitySyncObserver;
   // 运行时实体刻/增删观测器：同时传递旧坐标与新坐标，使托管管理器只需标脏源区块和目标区块；
   // 持久 UUID 用于在跨区块移交时独立于运行时实体 ID 追踪实体归属。
   std::function<void(Vec3, Vec3, const std::array<std::int32_t, 4> &, bool)>
@@ -379,11 +389,58 @@ public:
   };
   HeightmapScanStats heightmapScanStats;
 
+  // 统一区块级 BlockEntity 读写与遍历接口（数据驻留于 WorldChunk::blockEntities）。
+  std::shared_ptr<BlockEntity> getBlockEntity(Pos pos) const;
+  template <class T> std::shared_ptr<T> getBlockEntity(Pos pos) const {
+    return blockEntityCast<T>(getBlockEntity(pos));
+  }
+  void setBlockEntity(std::shared_ptr<BlockEntity> entity);
+  void removeBlockEntity(Pos pos);
+  void ensureBlockEntity(Pos pos, const BlockState &state);
+  void notifyBlockEntityUpdate(Pos pos);
+  template <class F>
+  void forEachBlockEntityInChunk(ChunkTicketPos chunkPos, F &&visitor) const {
+    forEachBlockEntityInChunk(chunkPos.x, chunkPos.z,
+                              std::forward<F>(visitor));
+  }
+  template <class F>
+  void forEachBlockEntityInChunk(int chunkX, int chunkZ, F &&visitor) const {
+    const Chunk *chunk = chunkAt(chunkX, chunkZ);
+    if (!chunk || chunk->blockEntities.empty())
+      return;
+    for (const auto &[pos, be] : chunk->blockEntities) {
+      if (!be || be->removed)
+        continue;
+      if constexpr (std::is_invocable_v<F &, const Pos &,
+                                        const std::shared_ptr<BlockEntity> &>) {
+        visitor(pos, be);
+      } else if constexpr (std::is_invocable_v<
+                               F &, const std::shared_ptr<BlockEntity> &>) {
+        visitor(be);
+      } else {
+        visitor(pos, *be);
+      }
+    }
+  }
+
+  struct GenericBlockEntityTicker {
+    std::weak_ptr<BlockEntity> entity;
+    Pos pos{};
+    BlockEntityTypeDesc::TickServerFn tickServer = nullptr;
+  };
+  std::vector<GenericBlockEntityTicker> genericBlockEntityTickers;
+  std::vector<GenericBlockEntityTicker> pendingGenericBlockEntityTickers_;
+  bool tickingGenericBlockEntities_ = false;
+  void tickGenericBlockEntities();
+
   void setPistonEntity(Pos pos,
                        std::shared_ptr<PistonMovingBlockEntity> entity);
   void removePistonEntity(Pos pos, bool notify = true);
-  // 对应 `LevelChunk.blockEntities`：位置映射表是查询（`getBlockEntity`）的权威来源，tick 阶段不直接查它。
-  PosMap<std::shared_ptr<PistonMovingBlockEntity>> pistonEntities;
+  std::shared_ptr<PistonMovingBlockEntity> pistonEntityAt(Pos pos) const;
+  std::size_t pistonEntityCount() const noexcept {
+    return pistonTickerSlots.size();
+  }
+  bool hasMovingPistons() const noexcept { return !pistonTickerSlots.empty(); }
   // 对应 `LevelChunk.tickersInLevel`：仅用于在已有 ticker 的位置重绑，保证同槽位替换后仍保持原列表槽位与顺序。
   PosMap<PistonTickerSlot *> pistonTickerSlots;
   // 对应 `Level.blockEntityTickers` / `pendingBlockEntityTickers`：按注册顺序遍历的扁平列表。
@@ -415,6 +472,9 @@ public:
   void removeContainerEntity(Pos pos, bool dropContents = false,
                              bool notify = true);
   std::shared_ptr<ContainerBlockEntity> containerEntity(Pos pos) const;
+  std::shared_ptr<ContainerBlockEntity> containerEntityAt(Pos pos) const {
+    return containerEntity(pos);
+  }
   void registerContainerTicker(Pos pos,
                                std::shared_ptr<ContainerBlockEntity> entity);
   void mergePendingContainerTickers();
@@ -424,14 +484,11 @@ public:
   void watchHopperBlock(Pos pos, const std::shared_ptr<HopperBlockEntity> &hopper);
   void watchHopperItemSection(std::uint64_t sectionKey,
                               const std::shared_ptr<HopperBlockEntity> &hopper);
-  PosMap<std::shared_ptr<ContainerBlockEntity>> containerEntities;
   PosMap<ContainerTickerSlot *> containerTickerSlots;
   std::vector<std::unique_ptr<ContainerTickerSlot>> containerTickers;
   std::vector<std::unique_ptr<ContainerTickerSlot>> pendingContainerTickers;
   bool tickingContainerBlockEntities = false;
   std::size_t currentContainerTickerIndex_ = 0;
-  phmap::flat_hash_map<std::uint64_t, std::vector<Pos>, ChunkKeyHash>
-      containerPositionsByChunk_;
   phmap::flat_hash_map<std::uint64_t,
                        std::vector<std::weak_ptr<HopperBlockEntity>>,
                        ChunkKeyHash>
@@ -881,6 +938,7 @@ private:
   Chunk *chunkAt(int x, int z);
   const Chunk *chunkAt(int x, int z) const;
   const Chunk *chunkAtCached(int x, int z) const;
+  Chunk *findChunkForBlockEntity(int chunkX, int chunkZ) const;
   // 爆炸、碰撞与计划刻容器往往反复访问相邻的少数几个区块；由于 `unordered_map` 节点地址稳定，
   // 维护一个 64 槽的最近区块直映缓存（外加最近访问的区段缓存）可在 `getBlock` 热路径中跳过哈希探针与桶取模。
   struct ChunkCacheSlot {
@@ -956,12 +1014,10 @@ private:
   std::map<std::uint64_t, std::unique_ptr<EntitySectionBucket>> entitySections_;
   bool visitEntitiesInFlags(const Aabb &box, std::uint8_t anyFlagsMask,
                             void *ctx, bool (*callback)(void *, Entity &)) const;
-  // 托管存档的区块卸载阻塞索引（按区块统计实体数、记录活塞与容器坐标）：
+  // 托管存档的区块卸载阻塞索引（按区块统计实体数）：
   // 将原本每次卸载/持久化判定时的全维度遍历转化为 O(1) 局部查询，并与主表增删路径同步维护。
   phmap::flat_hash_map<std::uint64_t, std::size_t, ChunkKeyHash>
       entityCountsByChunk_;
-  phmap::flat_hash_map<std::uint64_t, std::vector<Pos>, ChunkKeyHash>
-      pistonPositionsByChunk_;
   std::set<std::array<std::int32_t, 4>> entityUuids_;
   void entitySectionAdd(Entity &entity);
   void entitySectionRemove(Entity &entity);
@@ -1018,7 +1074,6 @@ private:
   }
   bool inWorldTick_ = false;
   mutable bool wireShouldSignal_ = true;
-  PosMap<int> comparatorSignals_;
   std::deque<TorchToggle> recentTorchToggles_;
   std::vector<LightCellUpdate> pendingLightCells_;
   std::vector<std::uint64_t> pendingLightChunkKeys_;
@@ -1028,23 +1083,29 @@ private:
   friend class WorldChunkManager;
   friend struct detail::WorldBehaviours;
   friend void pistonForgetWorld(World &);
+  void registerBlockEntityForTicking(
+      const std::shared_ptr<BlockEntity> &entity);
+  void installLoadedBlockEntity(Chunk &chunk,
+                                std::shared_ptr<BlockEntity> entity);
   bool installManagedChunk(
       int x, int z, std::shared_ptr<Chunk> chunk,
       const std::vector<ScheduledTick> &blockTicks,
       const std::vector<std::pair<ScheduledTick, FluidRef>> &fluidTicks,
       std::span<const std::shared_ptr<PistonMovingBlockEntity>> pistons = {},
       std::span<const std::shared_ptr<Entity>> itemEntities = {},
-      std::span<const std::shared_ptr<Entity>> tntEntities = {});
+      std::span<const std::shared_ptr<Entity>> tntEntities = {},
+      std::span<const nbt::Tag> blockEntityTags = {});
   bool installManagedChunk(
       int x, int z, Chunk &&chunk,
       const std::vector<ScheduledTick> &blockTicks,
       const std::vector<std::pair<ScheduledTick, FluidRef>> &fluidTicks,
       std::span<const std::shared_ptr<PistonMovingBlockEntity>> pistons = {},
       std::span<const std::shared_ptr<Entity>> itemEntities = {},
-      std::span<const std::shared_ptr<Entity>> tntEntities = {}) {
+      std::span<const std::shared_ptr<Entity>> tntEntities = {},
+      std::span<const nbt::Tag> blockEntityTags = {}) {
     return installManagedChunk(
         x, z, std::make_shared<Chunk>(std::move(chunk)), blockTicks, fluidTicks,
-        pistons, itemEntities, tntEntities);
+        pistons, itemEntities, tntEntities, blockEntityTags);
   }
   bool removeManagedChunk(int x, int z, std::string &error,
                           bool allowTransientDrop = false);

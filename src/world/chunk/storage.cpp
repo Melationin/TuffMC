@@ -1523,78 +1523,25 @@ void importWorldStateTail(World &world, std::int64_t gameTime,
   }
   for (const auto &tag : blockEntities) {
     auto id = tag.get("id");
-    if (!id || id->type != 8)
-      continue;
-    const std::string canonicalId =
-        id->text.find(':') == std::string::npos ? "minecraft:" + id->text
-                                                : id->text;
-    if (canonicalId == "minecraft:piston") {
-      auto e = std::make_shared<PistonMovingBlockEntity>();
-      e->pos = {integer(tag, "x"), integer(tag, "y"), integer(tag, "z")};
-      e->movedState = state(required(tag, "blockState", 10));
-      auto facing = required(tag, "facing", 1).number;
-      if (facing < 0 || facing > 5)
-        throw nbt::Error("invalid piston facing");
-      e->direction = static_cast<Direction>(facing);
-      if (auto p = tag.get("progress")) {
-        if (p->type != 5)
-          throw nbt::Error("invalid piston progress");
-        e->progress = e->progressO = static_cast<float>(p->real);
-      }
-      if (auto p = tag.get("extending")) {
-        if (p->type != 1)
-          throw nbt::Error("invalid piston extending");
-        e->extending = p->number != 0;
-      } else
-        e->extending = false;
-      if (auto p = tag.get("source")) {
-        if (p->type != 1)
-          throw nbt::Error("invalid piston source");
-        e->source = p->number != 0;
-      } else
-        e->source = false;
-      world.setPistonEntity(e->pos, e);
-      if (summary)
-        ++summary->loadedBlockEntities;
-      continue;
-    }
-    if (!isContainerEntityTypeId(canonicalId))
+    if (!id || id->type != 8 || id->text.empty())
       continue;
     const Pos bePos{integer(tag, "x"), integer(tag, "y"), integer(tag, "z")};
     if (!world.isLoaded(bePos))
       continue;
     const BlockState currentState = world.getBlock(bePos);
-    const auto kind = containerKindForState(currentState);
-    if (!kind || containerEntityTypeId(*kind) != canonicalId)
+    const BlockEntityType beType = blockEntityTypeById(id->text);
+    if (isContainerBlockEntityType(beType) &&
+        blockEntityTypeForBlock(currentState) != beType) {
       continue;
-    auto container = makeContainerEntityForState(currentState, bePos);
-    if (!container)
+    }
+    if (beType == BlockEntityType::Comparator &&
+        !currentState.is(Blocks::COMPARATOR)) {
       continue;
-    // TODO: restore LootTable / LootTableSeed, CustomName, Lock, and full item
-    // DataComponents when those systems exist.
-    if (auto items = tag.get("Items")) {
-      if (items->type != 9)
-        throw nbt::Error("invalid container Items");
-      for (const auto &entry : items->list) {
-        if (entry.type != 10)
-          throw nbt::Error("invalid container item entry");
-        const auto *slotTag = entry.get("Slot");
-        if (!slotTag || slotTag->type < 1 || slotTag->type > 4)
-          throw nbt::Error("invalid container item Slot");
-        const int slot =
-            slotTag->type == 1
-                ? static_cast<int>(static_cast<std::uint8_t>(slotTag->number))
-                : static_cast<int>(slotTag->number);
-        if (slot < 0 || slot >= container->containerSize())
-          continue;
-        container->setItem(slot, itemStackTag(entry));
-      }
     }
-    if (*kind == ContainerKind::Hopper) {
-      auto *hopper = static_cast<HopperBlockEntity *>(container.get());
-      hopper->cooldownTime = intOr(tag, "TransferCooldown", -1);
-    }
-    world.setContainerEntity(bePos, container, *kind == ContainerKind::Hopper);
+    std::shared_ptr<BlockEntity> be = loadBlockEntityFromNbt(tag, currentState);
+    if (!be)
+      continue;
+    world.setBlockEntity(std::move(be));
     if (summary)
       ++summary->loadedBlockEntities;
   }
@@ -1754,8 +1701,8 @@ loadAnvilWorldInto(const std::filesystem::path &worldDir,
   return summary;
 }
 
-// TODO: non-piston/non-container block entities remain in LoadedWorld for
-// reporting; their simulation is not implemented.
+// TODO: unmodeled block entity simulation (e.g. furnaces, signs, spawners)
+// is not implemented; their NBT is preserved via UnknownBlockEntity.
 void importWorld(const LoadedWorld &input, World &world) {
   world.setGameTime(input.gameTime);
   world.setSeed(static_cast<std::uint64_t>(input.seed));

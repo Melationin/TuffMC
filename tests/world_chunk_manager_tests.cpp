@@ -1,5 +1,7 @@
 #include "redstone/world/entity/entity.hpp"
+#include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/item/item.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include "redstone/world/level/world_chunk_manager.hpp"
 
@@ -713,11 +715,15 @@ void testDynamicChunksAreRejected() {
     // S-3 起 `loaded.entities` 不再是「一律拒绝」：带完整 UUID/Pos 的生成期标签会在
     // 主线程物化（G-05），而这里夹具里的 entity 标签只有 id/x，缺少 UUID/Pos，
     // 因此仍然被**显式**拒绝，只是诊断信息换成了结构校验原因。
-    require(manager.managedStatus(blockEntity)->error.find("block entities") !=
-                std::string::npos &&
+    // BE-2 起合法 block_entities 不再被拒绝，而畸形（缺少 y/z）的 block_entities
+    // 在解码阶段即被拒绝为 ChunkLoadFailure::Corrupt。
+    const auto a = manager.lifecycleStatus(blockEntity);
+    require(a && a->state == ChunkResidencyState::Failed &&
+                a->failure == ChunkLoadFailure::Corrupt &&
+                a->detail.find("block entity") != std::string::npos &&
                 manager.managedStatus(entity)->error.find("entity") !=
                     std::string::npos,
-            "dynamic rejection names the unsupported persistent data");
+            "malformed block_entities and entity tags are explicitly rejected");
     manager.setForced(blockEntity, false);
     manager.setForced(entity, false);
     require(waitManager(manager, [&] {
@@ -2610,11 +2616,11 @@ void testInjectedStorePistonProgressMarksDirty() {
     manager.setForced(position, true);
     require(waitManager(manager, [&] {
               return world.isChunkLoaded(position.x, position.z) &&
-                     world.pistonEntities.contains(pistonPos);
+                     world.pistonEntityAt(pistonPos) != nullptr;
             }),
             "injected-store moving piston installs");
     const auto before = manager.lifecycleStatus(position);
-    auto entity = world.pistonEntities.at(pistonPos);
+    auto entity = world.pistonEntityAt(pistonPos);
     entity->progress = 0.25f;
     entity->progressO = 0.25f;
     world.setPistonEntity(pistonPos, entity);
@@ -2642,6 +2648,207 @@ void testInjectedStorePistonProgressMarksDirty() {
   }
   require(!world.pistonEntityMutationObserver,
           "manager close detaches piston mutation observer");
+}
+
+void testFullBlockEntityUnloadReloadAndDirtyTracking() {
+  auto store = std::make_shared<FakeStore>();
+  const ChunkTicketPos center{12, -5};
+  const int baseX = center.x * 16;
+  const int baseZ = center.z * 16;
+  // Populate neighbor chunks so center reaches BlockTicking readiness with setPlayer.
+  for (int dx = -4; dx <= 4; ++dx) {
+    for (int dz = -4; dz <= 4; ++dz) {
+      store->setPayload({center.x + dx, center.z + dz},
+                        makeChunkNbt({center.x + dx, center.z + dz}));
+    }
+  }
+
+  const Pos chestPos{baseX + 2, 1, baseZ + 2};
+  const Pos hopperPos{baseX + 2, 2, baseZ + 2};
+  const Pos compPos{baseX + 4, 1, baseZ + 5};
+  const Pos signPos{baseX + 6, 1, baseZ + 2};
+
+  // Seed initial chunk NBT with chest, hopper, comparator, and unknown sign.
+  nbt::RootTag root = decodeChunkNbt(makeChunkNbt(center)).root;
+  const auto cellIdx = [](Pos p) {
+    return static_cast<std::uint16_t>(((p.y & 15) << 8) | ((p.z & 15) << 4) |
+                                      (p.x & 15));
+  };
+  const std::array<BlockEdit, 4> terrainEdits{{
+      {0, cellIdx(chestPos), Blocks::CHEST.defaultState()},
+      {0, cellIdx(hopperPos),
+       Blocks::HOPPER.defaultState()
+           .with("facing", "down")
+           .with("enabled", "true")},
+      {0, cellIdx(compPos), Blocks::COMPARATOR.defaultState()},
+      {0, cellIdx(signPos), Blocks::OAK_SIGN.defaultState()},
+  }};
+  require(patchBlockStates(root, terrainEdits).edited,
+          "full BE fixture terrain edits apply");
+
+  auto initChest = std::make_shared<ChestBlockEntity>(chestPos, false);
+  initChest->setItem(0, itemStack("minecraft:stone", 4));
+  initChest->extraNbt = std::make_unique<nbt::Tag>();
+  initChest->extraNbt->type = 10;
+  add(*initChest->extraNbt, "CustomName", string("\"Storage Vault\""));
+
+  auto initHopper = std::make_shared<HopperBlockEntity>(hopperPos);
+  initHopper->setItem(0, itemStack("minecraft:redstone", 2));
+  initHopper->cooldownTime = 2;
+
+  auto initComp = std::make_shared<ComparatorBlockEntity>(
+      compPos, Blocks::COMPARATOR.defaultState(), 5);
+
+  nbt::Tag signRaw;
+  signRaw.type = 10;
+  add(signRaw, "id", string("minecraft:sign"));
+  add(signRaw, "x", number(3, signPos.x));
+  add(signRaw, "y", number(3, signPos.y));
+  add(signRaw, "z", number(3, signPos.z));
+  add(signRaw, "is_waxed", number(1, 1));
+  nbt::Tag frontText;
+  frontText.type = 10;
+  add(frontText, "messages", list(8, {string("Keep Me"), string("Intact")}));
+  add(signRaw, "front_text", std::move(frontText));
+  auto initSign = std::make_shared<UnknownBlockEntity>(
+      signPos, "minecraft:sign", signRaw);
+
+  std::string beErr;
+  require(patchBlockEntities(
+              root,
+              std::array<nbt::Tag, 4>{
+                  saveBlockEntityWithId(*initChest),
+                  saveBlockEntityWithId(*initHopper),
+                  saveBlockEntityWithId(*initComp),
+                  saveBlockEntityWithId(*initSign),
+              },
+              beErr),
+          beErr);
+  store->setPayload(center, encodeChunkNbt(root));
+
+  World world(-64, 320);
+  {
+    WorldChunkManager manager(world, store, 2, 2, knownEmptyEntityData);
+    AutosaveLimits limits;
+    limits.cooldown = std::chrono::milliseconds(0);
+    limits.failureBackoff = std::chrono::milliseconds(0);
+    manager.setAutosaveLimitsForTest(limits);
+
+    manager.setForced(center, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(center.x, center.z);
+            }),
+            "chunk with chest/hopper/comparator/unknown sign loads");
+
+    auto loadedChest = world.getBlockEntity<ChestBlockEntity>(chestPos);
+    auto loadedHopper = world.getBlockEntity<HopperBlockEntity>(hopperPos);
+    auto loadedComp = world.getBlockEntity<ComparatorBlockEntity>(compPos);
+    auto loadedSign = world.getBlockEntity<UnknownBlockEntity>(signPos);
+    require(loadedChest && loadedChest->getItem(0).count == 4 &&
+                loadedChest->extraNbt &&
+                loadedChest->extraNbt->get("CustomName") &&
+                loadedChest->extraNbt->get("CustomName")->text ==
+                    "\"Storage Vault\"",
+            "initial chest items + CustomName restored");
+    require(loadedHopper && loadedHopper->getItem(0).id == "minecraft:redstone" &&
+                loadedHopper->cooldownTime == 2,
+            "initial hopper items + TransferCooldown restored");
+    require(loadedComp && loadedComp->outputSignal == 5,
+            "initial comparator OutputSignal restored");
+    require(loadedSign && loadedSign->rawId == "minecraft:sign" &&
+                loadedSign->rawNbt.get("is_waxed") &&
+                loadedSign->rawNbt.get("is_waxed")->number == 1,
+            "initial unknown sign NBT restored");
+
+    // Verify dirty tracking on ContainerBlockEntity::setChanged and setComparatorOutput.
+    const auto dirty0 = manager.lifecycleStatus(center)->dirtyVersion;
+    loadedChest->setItem(1, itemStack("minecraft:diamond", 9));
+    loadedChest->setChanged(world);
+    const auto dirty1 = manager.lifecycleStatus(center)->dirtyVersion;
+    require(dirty1 > dirty0,
+            "ContainerBlockEntity::setChanged marks owning chunk dirty");
+
+    world.setComparatorOutput(compPos, 11);
+    const auto dirty2 = manager.lifecycleStatus(center)->dirtyVersion;
+    require(dirty2 > dirty1,
+            "World::setComparatorOutput marks owning chunk dirty");
+
+    // Save & unload cleanly without losing any BEs.
+    manager.setForced(center, false);
+    require(waitManager(manager, [&] {
+              return !world.isChunkLoaded(center.x, center.z);
+            }),
+            "modified chunk with containers/comparator/unknown BE saves and unloads");
+    require(world.getBlockEntity(chestPos) == nullptr,
+            "unloaded chunk clears world BE lookup");
+
+    // Reload with player ticket so BlockTicking is active and verify lossless restoration + hopper ticking!
+    manager.setPlayer(1, true, center);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(center.x, center.z) &&
+                     manager.tickReadiness(center).blockTicking;
+            }),
+            "chunk reloads with BlockTicking readiness");
+
+    auto reloadedChest = world.getBlockEntity<ChestBlockEntity>(chestPos);
+    auto reloadedHopper = world.getBlockEntity<HopperBlockEntity>(hopperPos);
+    auto reloadedComp = world.getBlockEntity<ComparatorBlockEntity>(compPos);
+    auto reloadedSign = world.getBlockEntity<UnknownBlockEntity>(signPos);
+    require(reloadedChest && reloadedChest->getItem(0).count == 4 &&
+                reloadedChest->getItem(1).id == "minecraft:diamond" &&
+                reloadedChest->getItem(1).count == 9 &&
+                reloadedChest->extraNbt &&
+                reloadedChest->extraNbt->get("CustomName") &&
+                reloadedChest->extraNbt->get("CustomName")->text ==
+                    "\"Storage Vault\"",
+            "reloaded chest preserves modified items and CustomName");
+    require(reloadedHopper && reloadedHopper->getItem(0).id == "minecraft:redstone" &&
+                reloadedHopper->getItem(0).count == 2 &&
+                reloadedHopper->cooldownTime == 2,
+            "reloaded hopper preserves items and cooldown");
+    require(reloadedComp && reloadedComp->outputSignal == 11,
+            "reloaded comparator preserves modified OutputSignal");
+    require(reloadedSign && reloadedSign->rawId == "minecraft:sign" &&
+                reloadedSign->rawNbt.get("is_waxed") &&
+                reloadedSign->rawNbt.get("is_waxed")->number == 1 &&
+                reloadedSign->rawNbt.get("front_text") &&
+                reloadedSign->rawNbt.get("front_text")
+                        ->get("messages")
+                        ->list[0]
+                        .text == "Keep Me",
+            "reloaded unknown sign preserves nested NBT");
+
+    // Advance server ticks: restored hopper ticker must transfer items into chest!
+    for (int t = 0; t < 10; ++t)
+      manager.serverTick(true, true);
+    require(reloadedChest->getItem(2).id == "minecraft:redstone" &&
+                reloadedChest->getItem(2).count == 2 &&
+                reloadedHopper->isEmpty(),
+            "restored hopper actively ticks after reload and transfers items to chest");
+
+    // Unload again and verify the hopper-transferred items were saved!
+    manager.removePlayer(1);
+    require(waitManager(manager, [&] {
+              return !world.isChunkLoaded(center.x, center.z);
+            }),
+            "chunk saves hopper transfer results and unloads");
+    manager.setForced(center, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(center.x, center.z);
+            }),
+            "chunk reloads after hopper transfer");
+    auto finalChest = world.getBlockEntity<ChestBlockEntity>(chestPos);
+    auto finalHopper = world.getBlockEntity<HopperBlockEntity>(hopperPos);
+    require(finalChest && finalChest->getItem(2).id == "minecraft:redstone" &&
+                finalChest->getItem(2).count == 2 &&
+                finalHopper && finalHopper->isEmpty(),
+            "hopper transfer persists across unload and reload");
+
+    require(manager.close().complete,
+            "full BE lifecycle manager closes cleanly");
+  }
+  require(!world.blockEntityMutationObserver,
+          "manager close detaches blockEntityMutationObserver");
 }
 
 void testRealMovingPistonLifecycle(
@@ -2679,11 +2886,11 @@ void testRealMovingPistonLifecycle(
     manager.applyTicketUpdate(loadOnly);
     require(waitManager(manager, [&] {
               return world.isChunkLoaded(chunk.x, chunk.z) &&
-                     world.pistonEntities.size() == 2;
+                     world.pistonEntityCount() == 2;
             }),
             "official moving-piston chunk installs compact block entities");
-    require(world.pistonEntities.contains(head) &&
-                world.pistonEntities.contains(moved) &&
+    require(world.pistonEntityAt(head) != nullptr &&
+                world.pistonEntityAt(moved) != nullptr &&
                 world.getBlock(head).name() == "minecraft:moving_piston" &&
                 world.getBlock(moved).name() == "minecraft:moving_piston",
             "official moving-piston terrain and BE positions pair exactly");
@@ -2693,8 +2900,8 @@ void testRealMovingPistonLifecycle(
             "loading=" + std::to_string(noSimulation.loadingLevel) +
                 " simulation=" + std::to_string(noSimulation.simulationLevel));
     manager.serverTick(true, true);
-    require(world.pistonEntities.at(head)->progress == 0.0f &&
-                world.pistonEntities.at(moved)->progress == 0.0f,
+    require(world.pistonEntityAt(head)->progress == 0.0f &&
+                world.pistonEntityAt(moved)->progress == 0.0f,
             "moving-piston ticker does not advance without simulation readiness");
 
     const std::array<TicketOperation, 1> removeLoadingOperation{
@@ -2713,10 +2920,10 @@ void testRealMovingPistonLifecycle(
             }),
             "simulation ticket installs the ready neighborhood");
     manager.serverTick(true, true);
-    require(world.pistonEntities.contains(head) &&
-                world.pistonEntities.contains(moved) &&
-                world.pistonEntities.at(head)->progress == 0.5f &&
-                world.pistonEntities.at(moved)->progress == 0.5f,
+    require(world.pistonEntityAt(head) != nullptr &&
+                world.pistonEntityAt(moved) != nullptr &&
+                world.pistonEntityAt(head)->progress == 0.5f &&
+                world.pistonEntityAt(moved)->progress == 0.5f,
             "ready piston ticker advances both active entities in order");
     const bool midSaved = waitManager(manager, [&] {
       const auto status = manager.lifecycleStatus(chunk);
@@ -2755,8 +2962,8 @@ void testRealMovingPistonLifecycle(
     manager.setForced(chunk, true);
     require(waitManager(manager, [&] {
               return world.isChunkLoaded(chunk.x, chunk.z) &&
-                     world.pistonEntities.size() == 2 &&
-                     world.pistonEntities.at(head)->progress == 0.0f;
+                     world.pistonEntityCount() == 2 &&
+                     world.pistonEntityAt(head)->progress == 0.0f;
             }),
             "restart-equivalent load restores progress from progressO");
     manager.setPlayer(1, true, chunk);
@@ -2765,7 +2972,7 @@ void testRealMovingPistonLifecycle(
             }),
             "reloaded piston regains simulation readiness");
     manager.serverTick(true, true);
-    require(world.pistonEntities.at(head)->progress == 0.5f,
+    require(world.pistonEntityAt(head)->progress == 0.5f,
             "restored piston advances its first half-step");
     require(waitManager(manager, [&] {
               const auto status = manager.lifecycleStatus(chunk);
@@ -2773,9 +2980,9 @@ void testRealMovingPistonLifecycle(
             }),
             "restored mid-step saves");
     manager.serverTick(true, true);
-    require(world.pistonEntities.contains(head) &&
-                world.pistonEntities.at(head)->progress == 1.0f &&
-                world.pistonEntities.at(moved)->progress == 1.0f,
+    require(world.pistonEntityAt(head) != nullptr &&
+                world.pistonEntityAt(head)->progress == 1.0f &&
+                world.pistonEntityAt(moved)->progress == 1.0f,
             "restored piston reaches progress 1 before completion tick");
     require(waitManager(manager, [&] {
               const auto status = manager.lifecycleStatus(chunk);
@@ -2783,12 +2990,12 @@ void testRealMovingPistonLifecycle(
             }),
             "progress-1 piston snapshot saves");
     manager.serverTick(true, true);
-    require(!world.pistonEntities.contains(head) &&
-                !world.pistonEntities.contains(moved) &&
+    require(world.pistonEntityAt(head) == nullptr &&
+                world.pistonEntityAt(moved) == nullptr &&
                 world.getBlock(head).name() == "minecraft:piston_head" &&
                 world.getBlock(moved).name() == "minecraft:stone",
             "next restored piston tick completes into final blocks; "
-            "remaining=" + std::to_string(world.pistonEntities.size()) +
+            "remaining=" + std::to_string(world.pistonEntityCount()) +
                 " head=" + world.getBlock(head).name() +
                 " moved=" + world.getBlock(moved).name());
     require(waitManager(manager, [&] {
@@ -5391,6 +5598,7 @@ int main(int argc, char **argv) {
     if (argc >= 4)
       testRealTickDiskCycle(argv[3], scratch);
     testInjectedStorePistonProgressMarksDirty();
+    testFullBlockEntityUnloadReloadAndDirtyTracking();
     testLifecycleHistoryReclaimed();
     testTntAndItemShareEntityStoreLifecycle();
     testMobEntityStoreLifecycle();

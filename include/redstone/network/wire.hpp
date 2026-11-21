@@ -72,7 +72,7 @@ public:
   int itemId(const std::string &) const;
   std::string itemName(int) const;
   int entityTypeId(const std::string &) const;
-  int blockEntityTypeId(const std::string &) const;
+  int blockEntityTypeId(std::string_view id) const;
   int biomeId(const std::string &) const;
   int stateBits() const;
   int biomeBits() const;
@@ -84,8 +84,8 @@ private:
   std::vector<int> protocolByLocal_;
   std::vector<StateFlags> flagsByProtocol_;
   std::map<int, BlockState> states_;
-  std::map<std::string, int> stateIds_, items_, entities_, blockEntities_,
-      biomes_;
+  std::map<std::string, int> stateIds_, items_, entities_, biomes_;
+  std::map<std::string, int, std::less<>> blockEntities_;
   std::map<int, std::string> itemNames_;
   std::map<int, StateFlags> flags_;
 };
@@ -97,15 +97,25 @@ Bytes encodeChunk(const ChunkSnapshot &, int chunkX, int chunkZ,
 // 当前仅支持 /tick 与 /time 所需字面量以及 brigadier:float、minecraft:time、minecraft:resource 参数。
 Bytes encodeCommandTree(const redstone::command::Node &root);
 Bytes encodeMovingPistonNbt(const PistonSnapshot &);
+// 按 26.1 FriendlyByteBuf::writeNbt / NbtIo::writeAnyTag 格式编码无名根 NBT（TAG_Compound 0x0A + 条目 + 0x00，或 TAG_End 0x00）。
+Bytes encodeNetworkNbt(const nbt::Tag &compound);
+// 编码 clientbound/minecraft:block_entity_data 包体：BlockPos + VarInt(typeId) + 网络格式 NBT。
+Bytes encodeBlockEntityData(Pos pos, int typeId,
+                            std::span<const std::uint8_t> networkNbt);
+// 依据 BlockEntityTypeDesc::buildUpdateTag 与 Registry::blockEntityTypeId 构造 block_entity_data 包体；
+// 若无需同步或未注册协议类型则返回 std::nullopt。
+std::optional<Bytes> encodeBlockEntityUpdatePacket(const BlockEntity &be,
+                                                   const Registry &registry);
 // 在世界线程冻结的不可变区块协议快照：区段内已预转换为协议状态 ID，且方块实体 NBT 已转为
 // 独立拥有的字节数组，使写线程编码区块包时完全不触碰可变状态注册表或世界数据。
 struct ProtocolChunkSnapshot {
   struct BlockEntity {
     Pos pos;
+    int typeId = -1;
     Bytes nbt;
   };
   int minY = 0, maxY = 0;
-  int airId = 0, stateBits = 0, biomeId = 0, biomeBits = 0, pistonTypeId = 0;
+  int airId = 0, stateBits = 0, biomeId = 0, biomeBits = 0;
   std::vector<SectionSnapshot> sections;
   std::vector<std::vector<int>> sectionBiomes;
   std::vector<BlockEntity> blockEntities;

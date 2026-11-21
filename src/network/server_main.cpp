@@ -1376,6 +1376,26 @@ int runServer(int argc, char **argv) {
             writer.submit(c, c->session.takeOutputItems());
           }
       };
+      targetWorld.blockEntitySyncObserver = [&, wp](const BlockEntity &be) {
+        if (be.removed)
+          return;
+        const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be.type);
+        if (!desc.buildUpdateTag || desc.id.empty())
+          return;
+        const int typeId = data.registry.blockEntityTypeId(desc.id);
+        if (typeId < 0)
+          return;
+        nbt::Tag tag;
+        tag.type = 10;
+        if (!desc.buildUpdateTag(be, tag))
+          return;
+        const Bytes networkNbt = encodeNetworkNbt(tag);
+        for (auto &c : connections)
+          if (!c->dead && &c->session.world() == wp) {
+            c->session.sendBlockEntityData(be.pos, typeId, networkNbt);
+            writer.submit(c, c->session.takeOutputItems());
+          }
+      };
       targetWorld.blockUpdatesBroadcastObserver = [&, wp] {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
@@ -1851,7 +1871,7 @@ int runServer(int argc, char **argv) {
                     << std::setprecision(3) << milliseconds
                     << " entities=" << world.entities.size()
                     << " scheduled=" << world.scheduledTickCount()
-                    << " moving_pistons=" << world.pistonEntities.size()
+                    << " moving_pistons=" << world.pistonEntityCount()
                     << " tick_rate=" << std::setprecision(1)
                     << tickRate.tickrate()
                     << (tickRate.isFrozen() ? " frozen" : "")

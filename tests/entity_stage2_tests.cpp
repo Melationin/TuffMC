@@ -128,7 +128,7 @@ void testMinecartVariantsAndHopperInteraction() {
 
   // Hopper ejecting into MinecartChest on rail at (4, 64, 2).
   world.setBlock({4, 65, 2}, defaultState("hopper").with("facing", "down"), 3);
-  auto topHopper = std::dynamic_pointer_cast<HopperBlockEntity>(
+  auto topHopper = blockEntityCast<HopperBlockEntity>(
       world.containerEntity({4, 65, 2}));
   assert(topHopper != nullptr);
   auto cartAt4 = std::make_shared<MinecartChest>(world, Vec3{4.5, 64.1, 2.5});
@@ -268,7 +268,7 @@ void testProjectilesTargetWoodenButtonEnderPearlAndWindCharge() {
   world.setBlock({0, 65, 0},
                  defaultState("dispenser").with("facing", "east"), 3);
   ensureContainerBlockEntity(world, {0, 65, 0}, world.getBlock({0, 65, 0}));
-  auto disp = std::dynamic_pointer_cast<DispenserBlockEntity>(
+  auto disp = blockEntityCast<DispenserBlockEntity>(
       world.containerEntity({0, 65, 0}));
   assert(disp != nullptr);
   disp->setItem(0, itemStack("minecraft:arrow", 2));

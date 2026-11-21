@@ -679,7 +679,9 @@ void updateHopperEnabledState(World &world, Pos pos, const BlockState &state) {
 // ---------------------------------------------------------------------------
 ContainerBlockEntity::ContainerBlockEntity(ContainerKind kind, Pos pos,
                                            int slotCount)
-    : kind(kind), pos(pos), items(static_cast<std::size_t>(slotCount)) {}
+    : BlockEntity(containerKindToBlockEntityType(kind), pos),
+      kind(kind),
+      items(static_cast<std::size_t>(slotCount)) {}
 
 const ItemStack &ContainerBlockEntity::getItem(int slot) const {
   static const ItemStack kEmpty{};
@@ -826,6 +828,8 @@ void ContainerBlockEntity::setChanged(World &world) {
     const BlockState state = world.getBlock(pos);
     world.updateNeighbourForOutputSignal(pos, state.block());
   }
+  if (world.blockEntityMutationObserver)
+    world.blockEntityMutationObserver(pos);
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,15 +1034,18 @@ void ensureContainerBlockEntity(World &world, Pos pos,
     return;
   auto existing = world.containerEntity(pos);
   if (existing && existing->kind == *kind) {
+    existing->cachedState = state;
     if (*kind == ContainerKind::Hopper) {
-      auto *h = static_cast<HopperBlockEntity *>(existing.get());
-      h->facing = directionFromString(state.getView("facing", "down"));
-      world.registerContainerTicker(pos, existing);
+      if (auto *h = blockEntityCast<HopperBlockEntity>(existing.get())) {
+        h->facing = directionFromString(state.getView("facing", "down"));
+        world.registerContainerTicker(pos, existing);
+      }
     }
     return;
   }
   auto created = makeContainerEntityForState(state, pos);
   if (created) {
+    created->cachedState = state;
     world.setContainerEntity(pos, std::move(created),
                              *kind == ContainerKind::Hopper);
   }
@@ -1087,6 +1094,8 @@ void tickContainerBlockEntities(World &world) {
     const Pos pos = slot.pos;
     if (!world.isLoaded(pos))
       continue;
+    if (world.blockTickPositionReady && !world.blockTickPositionReady(pos))
+      continue;
     const BlockState state = world.getBlock(pos);
     if (!state.is(Blocks::HOPPER))
       continue;
@@ -1094,6 +1103,7 @@ void tickContainerBlockEntities(World &world) {
     ++world.containerTickStats.activeTicks;
     auto hopper = std::static_pointer_cast<HopperBlockEntity>(slot.entity);
     hopper->facing = directionFromString(state.getView("facing", "down"));
+    const int prevCooldown = hopper->cooldownTime;
     hopper->setCooldown(nullptr, hopper->cooldownTime - 1);
     hopper->tickedGameTime = now;
     if (!hopper->isOnCooldown()) {
@@ -1110,6 +1120,10 @@ void tickContainerBlockEntities(World &world) {
           hopper->sleepIndefinite(world);
         }
       }
+    }
+    if (prevCooldown > 0 && hopper->cooldownTime != prevCooldown &&
+        world.blockEntityMutationObserver) {
+      world.blockEntityMutationObserver(pos);
     }
   }
   world.tickingContainerBlockEntities = false;
@@ -1752,34 +1766,20 @@ float composterChance(std::string_view itemId) {
 // Typed Accessors
 // ---------------------------------------------------------------------------
 std::shared_ptr<HopperBlockEntity> hopperEntityAt(const World &world, Pos pos) {
-  auto e = world.containerEntity(pos);
-  if (e && e->kind == ContainerKind::Hopper)
-    return std::static_pointer_cast<HopperBlockEntity>(e);
-  return nullptr;
+  return blockEntityCast<HopperBlockEntity>(world.containerEntity(pos));
 }
 
 std::shared_ptr<DispenserBlockEntity> dispenserEntityAt(const World &world,
                                                         Pos pos) {
-  auto e = world.containerEntity(pos);
-  if (e && (e->kind == ContainerKind::Dispenser ||
-            e->kind == ContainerKind::Dropper))
-    return std::static_pointer_cast<DispenserBlockEntity>(e);
-  return nullptr;
+  return blockEntityCast<DispenserBlockEntity>(world.containerEntity(pos));
 }
 
 std::shared_ptr<ChestBlockEntity> chestEntityAt(const World &world, Pos pos) {
-  auto e = world.containerEntity(pos);
-  if (e && (e->kind == ContainerKind::Chest ||
-            e->kind == ContainerKind::TrappedChest))
-    return std::static_pointer_cast<ChestBlockEntity>(e);
-  return nullptr;
+  return blockEntityCast<ChestBlockEntity>(world.containerEntity(pos));
 }
 
 std::shared_ptr<BarrelBlockEntity> barrelEntityAt(const World &world, Pos pos) {
-  auto e = world.containerEntity(pos);
-  if (e && e->kind == ContainerKind::Barrel)
-    return std::static_pointer_cast<BarrelBlockEntity>(e);
-  return nullptr;
+  return blockEntityCast<BarrelBlockEntity>(world.containerEntity(pos));
 }
 
 } // namespace redstone

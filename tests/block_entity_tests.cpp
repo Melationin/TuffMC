@@ -1,0 +1,505 @@
+#include "redstone/world/block/entity/block_entity.hpp"
+#include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/item/item.hpp"
+#include "redstone/world/level/engine.hpp"
+#ifdef REDSTONE_HAVE_PROTOCOL
+#include "redstone/network/session.hpp"
+#include "redstone/network/wire.hpp"
+#endif
+
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+using namespace redstone;
+
+// Compile-time zero-vtable verification across all BlockEntity types.
+static_assert(!std::is_polymorphic_v<BlockEntity>);
+static_assert(!std::is_polymorphic_v<PistonMovingBlockEntity>);
+static_assert(!std::is_polymorphic_v<ContainerBlockEntity>);
+static_assert(!std::is_polymorphic_v<ChestBlockEntity>);
+static_assert(!std::is_polymorphic_v<BarrelBlockEntity>);
+static_assert(!std::is_polymorphic_v<DispenserBlockEntity>);
+static_assert(!std::is_polymorphic_v<HopperBlockEntity>);
+static_assert(!std::is_polymorphic_v<ComparatorBlockEntity>);
+static_assert(!std::is_polymorphic_v<UnknownBlockEntity>);
+
+namespace {
+
+int gGenericTickerCalls = 0;
+
+void testGenericTickerFn(World &, Pos, const BlockState &, BlockEntity &) {
+  ++gGenericTickerCalls;
+}
+
+std::size_t countItemEntities(const World &world) {
+  std::size_t count = 0;
+  for (const auto &entity : world.entities) {
+    if (entity && !entity->isRemoved() &&
+        entity->typeName() == "minecraft:item") {
+      ++count;
+    }
+  }
+  return count;
+}
+
+void testDescriptorsAndCast() {
+  const auto &pistonDesc = blockEntityTypeDesc(BlockEntityType::Piston);
+  assert(pistonDesc.type == BlockEntityType::Piston);
+  assert(pistonDesc.id == "minecraft:piston");
+  assert(pistonDesc.hasCustomTicker());
+  assert(pistonDesc.clientSynced());
+  assert(!pistonDesc.isContainer());
+  assert(pistonDesc.buildUpdateTag != nullptr);
+  assert(pistonDesc.create != nullptr);
+
+  const auto &chestDesc = blockEntityTypeDesc(BlockEntityType::Chest);
+  assert(chestDesc.id == "minecraft:chest");
+  assert(chestDesc.isContainer());
+  assert(!chestDesc.hasCustomTicker());
+  assert(!chestDesc.clientSynced());
+
+  const auto &hopperDesc = blockEntityTypeDesc(BlockEntityType::Hopper);
+  assert(hopperDesc.id == "minecraft:hopper");
+  assert(hopperDesc.isContainer());
+  assert(hopperDesc.hasCustomTicker());
+
+  const auto &compDesc = blockEntityTypeDesc(BlockEntityType::Comparator);
+  assert(compDesc.id == "minecraft:comparator");
+  assert(compDesc.analogOutput != nullptr);
+
+  const auto &oobDesc = blockEntityTypeDesc(BlockEntityType::Count);
+  assert(oobDesc.type == BlockEntityType::Unknown);
+
+  assert(blockEntityTypeById("minecraft:piston") == BlockEntityType::Piston);
+  assert(blockEntityTypeById("piston") == BlockEntityType::Piston);
+  assert(blockEntityTypeById("minecraft:chest") == BlockEntityType::Chest);
+  assert(blockEntityTypeById("trapped_chest") == BlockEntityType::TrappedChest);
+  assert(blockEntityTypeById("minecraft:barrel") == BlockEntityType::Barrel);
+  assert(blockEntityTypeById("dispenser") == BlockEntityType::Dispenser);
+  assert(blockEntityTypeById("minecraft:dropper") == BlockEntityType::Dropper);
+  assert(blockEntityTypeById("hopper") == BlockEntityType::Hopper);
+  assert(blockEntityTypeById("comparator") == BlockEntityType::Comparator);
+  assert(blockEntityTypeById("minecraft:nonexistent") ==
+         BlockEntityType::Unknown);
+  assert(blockEntityTypeById("") == BlockEntityType::Unknown);
+
+  assert(blockEntityTypeForBlock(defaultState("moving_piston")) ==
+         BlockEntityType::Piston);
+  assert(blockEntityTypeForBlock(defaultState("chest")) ==
+         BlockEntityType::Chest);
+  assert(blockEntityTypeForBlock(defaultState("trapped_chest")) ==
+         BlockEntityType::TrappedChest);
+  assert(blockEntityTypeForBlock(defaultState("barrel")) ==
+         BlockEntityType::Barrel);
+  assert(blockEntityTypeForBlock(defaultState("dispenser")) ==
+         BlockEntityType::Dispenser);
+  assert(blockEntityTypeForBlock(defaultState("dropper")) ==
+         BlockEntityType::Dropper);
+  assert(blockEntityTypeForBlock(defaultState("hopper")) ==
+         BlockEntityType::Hopper);
+  assert(blockEntityTypeForBlock(defaultState("comparator")) ==
+         BlockEntityType::Comparator);
+  assert(blockEntityTypeForBlock(defaultState("air")) ==
+         BlockEntityType::Unknown);
+  assert(blockEntityTypeForBlock(defaultState("smooth_stone")) ==
+         BlockEntityType::Unknown);
+
+  auto chest = std::make_shared<ChestBlockEntity>(Pos{1, 64, 2}, false);
+  std::shared_ptr<BlockEntity> baseChest = chest;
+  const BlockEntity *constBaseChest = baseChest.get();
+
+  assert(blockEntityCast<BlockEntity>(baseChest.get()) == baseChest.get());
+  assert(blockEntityCast<const BlockEntity>(constBaseChest) == constBaseChest);
+  assert(blockEntityCast<ChestBlockEntity>(baseChest.get()) == chest.get());
+  assert(blockEntityCast<const ChestBlockEntity>(constBaseChest) ==
+         chest.get());
+  assert(blockEntityCast<ContainerBlockEntity>(baseChest.get()) ==
+         chest.get());
+  assert(blockEntityCast<ContainerBlockEntity>(baseChest) == chest);
+  assert(blockEntityCast<const ContainerBlockEntity>(
+             std::shared_ptr<const BlockEntity>(baseChest)) == chest);
+  assert(blockEntityCast<ComparatorBlockEntity>(baseChest.get()) == nullptr);
+  assert(blockEntityCast<PistonMovingBlockEntity>(baseChest) == nullptr);
+  assert(blockEntityCast<ChestBlockEntity>(static_cast<BlockEntity *>(nullptr)) ==
+         nullptr);
+}
+
+void testWorldLifecycleAndFlags256() {
+  World world;
+  world.loadChunk(0, 0);
+
+  // Create and get via setBlock / ensureBlockEntity.
+  const Pos dropPos{4, 64, 4};
+  assert(world.setBlock(dropPos, defaultState("chest"), 3));
+  auto chest = world.getBlockEntity<ChestBlockEntity>(dropPos);
+  assert(chest != nullptr);
+  assert(chest->pos == dropPos);
+  assert(!chest->removed);
+  chest->setItem(0, itemStack("diamond", 3));
+  assert(countItemEntities(world) == 0);
+
+  // Replace block with normal flags (3): drops contents and marks BE removed.
+  assert(world.setBlock(dropPos, defaultState("smooth_stone"), 3));
+  assert(chest->removed);
+  assert(world.getBlockEntity(dropPos) == nullptr);
+  assert(countItemEntities(world) == 1);
+
+  // Replace block with flags & 256: suppresses item drops while still removing BE.
+  const Pos suppressPos{6, 64, 4};
+  assert(world.setBlock(suppressPos, defaultState("chest"), 3));
+  auto suppressedChest = world.getBlockEntity<ChestBlockEntity>(suppressPos);
+  assert(suppressedChest != nullptr);
+  suppressedChest->setItem(0, itemStack("emerald", 5));
+  assert(world.setBlock(suppressPos, defaultState("smooth_stone"), 3 | 256));
+  assert(suppressedChest->removed);
+  assert(world.getBlockEntity(suppressPos) == nullptr);
+  assert(countItemEntities(world) == 1);
+
+  // ComparatorBlockEntity signal + removal.
+  const Pos compPos{8, 64, 4};
+  assert(world.setBlock(compPos, defaultState("comparator"), 3));
+  world.setComparatorOutput(compPos, 11);
+  assert(world.comparatorOutput(compPos) == 11);
+  auto comp = world.getBlockEntity<ComparatorBlockEntity>(compPos);
+  assert(comp != nullptr);
+  assert(comp->outputSignal == 11);
+  assert(blockEntityTypeDesc(BlockEntityType::Comparator)
+             .analogOutput(world, compPos, world.getBlock(compPos), *comp) ==
+         11);
+  assert(world.setBlock(compPos, defaultState("air"), 3));
+  assert(comp->removed);
+  assert(world.getBlockEntity(compPos) == nullptr);
+  assert(world.comparatorOutput(compPos) == 0);
+
+  // UnknownBlockEntity lossless preservation.
+  nbt::Tag rawTag;
+  rawTag.type = 10;
+  {
+    nbt::Tag idTag;
+    idTag.type = 8;
+    idTag.text = "minecraft:banner";
+    rawTag.compound.emplace("id", std::move(idTag));
+    rawTag.compoundOrder.push_back("id");
+
+    nbt::Tag xTag;
+    xTag.type = 3;
+    xTag.number = 2;
+    rawTag.compound.emplace("x", xTag);
+    rawTag.compoundOrder.push_back("x");
+
+    nbt::Tag yTag;
+    yTag.type = 3;
+    yTag.number = 65;
+    rawTag.compound.emplace("y", yTag);
+    rawTag.compoundOrder.push_back("y");
+
+    nbt::Tag zTag;
+    zTag.type = 3;
+    zTag.number = 3;
+    rawTag.compound.emplace("z", zTag);
+    rawTag.compoundOrder.push_back("z");
+
+    nbt::Tag custom;
+    custom.type = 8;
+    custom.text = "{\"text\":\"Clan\"}";
+    rawTag.compound.emplace("CustomName", std::move(custom));
+    rawTag.compoundOrder.push_back("CustomName");
+
+    nbt::Tag patterns;
+    patterns.type = 9;
+    patterns.listElementType = 10;
+    nbt::Tag entry;
+    entry.type = 10;
+    nbt::Tag patName;
+    patName.type = 8;
+    patName.text = "minecraft:stripe_top";
+    entry.compound.emplace("pattern", std::move(patName));
+    entry.compoundOrder.push_back("pattern");
+    patterns.list.push_back(std::move(entry));
+    rawTag.compound.emplace("patterns", std::move(patterns));
+    rawTag.compoundOrder.push_back("patterns");
+  }
+  auto unknown = loadBlockEntityFromNbt(rawTag, defaultState("smooth_stone"));
+  assert(unknown != nullptr);
+  assert(unknown->type == BlockEntityType::Unknown);
+  world.setBlockEntity(unknown);
+  auto fetchedUnknown = world.getBlockEntity<UnknownBlockEntity>({2, 65, 3});
+  assert(fetchedUnknown != nullptr);
+  assert(fetchedUnknown->rawId == "minecraft:banner");
+  const nbt::Tag saved = saveBlockEntityWithId(*fetchedUnknown);
+  assert(saved.get("id") && saved.get("id")->text == "minecraft:banner");
+  assert(saved.get("CustomName") &&
+         saved.get("CustomName")->text == "{\"text\":\"Clan\"}");
+  assert(saved.get("patterns") && saved.get("patterns")->list.size() == 1);
+  assert(saved.get("patterns")->list[0].get("pattern")->text ==
+         "minecraft:stripe_top");
+  const auto chunkBeTags = world.snapshotChunkBlockEntities(0, 0);
+  assert(chunkBeTags.size() == 1);
+  assert(chunkBeTags[0].get("CustomName")->text == "{\"text\":\"Clan\"}");
+
+  // genericBlockEntityTickers invocation and deactivation when removed = true.
+  gGenericTickerCalls = 0;
+  world.genericBlockEntityTickers.push_back(World::GenericBlockEntityTicker{
+      fetchedUnknown, fetchedUnknown->pos, &testGenericTickerFn});
+  world.tick();
+  world.tick();
+  assert(gGenericTickerCalls == 2);
+  fetchedUnknown->removed = true;
+  world.tick();
+  assert(gGenericTickerCalls == 2);
+  assert(world.genericBlockEntityTickers.empty());
+}
+
+#ifdef REDSTONE_HAVE_PROTOCOL
+using namespace redstone::net;
+
+struct CapturedPacket {
+  int id = -1;
+  Bytes payload;
+};
+
+std::vector<CapturedPacket> drainPackets(Session &session) {
+  std::vector<CapturedPacket> packets;
+  for (auto &bytes : session.takeOutput()) {
+    auto body = popFrame(bytes);
+    assert(body && bytes.empty());
+    Reader in(*body);
+    const int id = in.varInt();
+    Bytes payload(body->begin() + static_cast<std::ptrdiff_t>(in.pos),
+                  body->end());
+    packets.push_back({id, std::move(payload)});
+  }
+  return packets;
+}
+
+void joinPlayer(Session &session, const ProtocolData &data,
+                const std::string &name) {
+  Writer out;
+  out.varInt(775);
+  out.string("localhost");
+  out.i16(25565);
+  out.varInt(2);
+  session.receive(frame(0, out.data));
+
+  out = {};
+  out.string(name);
+  out.raw(Uuid{});
+  session.receive(frame(0, out.data));
+  (void)drainPackets(session);
+
+  session.receive(frame(3, {}));
+  (void)drainPackets(session);
+
+  out = {};
+  out.varInt(0);
+  session.receive(frame(7, out.data));
+  (void)drainPackets(session);
+
+  session.receive(frame(3, {}));
+  assert(session.phase() == Phase::Play);
+  (void)drainPackets(session);
+
+  out = {};
+  out.varInt(1);
+  session.receive(
+      frame(data.packet("play", "serverbound", "accept_teleportation"),
+            out.data));
+}
+
+void testProtocolBlockEntitySync(const std::filesystem::path &assetsDir) {
+  const ProtocolData data(assetsDir);
+  const Registry &registry = data.registry;
+  const int blockEntityDataId =
+      data.packet("play", "clientbound", "block_entity_data");
+  assert(blockEntityDataId == 6);
+  assert(registry.blockEntityTypeId("minecraft:piston") == 11);
+  assert(registry.blockEntityTypeId("minecraft:chest") == 1);
+  assert(registry.blockEntityTypeId("minecraft:comparator") == 19);
+  assert(registry.blockEntityTypeId("minecraft:nonexistent") == -1);
+  assert(registry.blockEntityTypeId("") == -1);
+
+  // Verify encodeNetworkNbt matches 26.1 FriendlyByteBuf::writeNbt /
+  // encodeMovingPistonNbt byte-for-byte.
+  auto piston = std::make_shared<PistonMovingBlockEntity>(
+      Pos{3, 66, 5}, defaultState("redstone_block"), Direction::East, true,
+      false);
+  piston->progress = 1.0f;
+  piston->progressO = 0.5f;
+
+  nbt::Tag updateTag;
+  updateTag.type = 10;
+  assert(blockEntityTypeDesc(BlockEntityType::Piston)
+             .buildUpdateTag(*piston, updateTag));
+  const Bytes netNbt = encodeNetworkNbt(updateTag);
+  const Bytes pistonNbt = encodeMovingPistonNbt(
+      PistonSnapshot{piston->pos, piston->movedState, piston->direction,
+                     piston->progressO, piston->extending, piston->source});
+  assert(netNbt == pistonNbt);
+  assert(!netNbt.empty() && netNbt.front() == 0x0A && netNbt.back() == 0x00);
+
+  // TAG_End and empty compound edge cases.
+  assert(encodeNetworkNbt(nbt::Tag{}) == (Bytes{0x00}));
+  nbt::Tag emptyCompound;
+  emptyCompound.type = 10;
+  assert(encodeNetworkNbt(emptyCompound) == (Bytes{0x0A, 0x00}));
+
+  // ProtocolChunkSnapshot + encodeChunk generic BE encoding.
+  World world;
+  world.loadChunk(0, 0);
+  world.rawSetBlock(piston->pos,
+                    defaultState("moving_piston").with("facing", "east"));
+  world.setBlockEntity(piston);
+  // Chest has no client update tag (buildUpdateTag returns false) and must not
+  // appear in the chunk packet's blockEntities list.
+  world.setBlock(Pos{4, 66, 5}, defaultState("chest"), 3);
+
+  ChunkSnapshot chunkSnap = world.snapshotChunk(0, 0);
+  assert(chunkSnap.blockEntities.size() == 1);
+  assert(chunkSnap.blockEntities[0].pos == piston->pos);
+  assert(chunkSnap.blockEntities[0].typeId == "minecraft:piston");
+
+  // Also test generic per-BE typeId + skipping unknown BE type in
+  // prepareChunkSnapshot/encodeChunk.
+  ChunkSnapshot multiSnap = chunkSnap;
+  nbt::Tag extraComp;
+  extraComp.type = 10;
+  nbt::Tag dummyStr;
+  dummyStr.type = 8;
+  dummyStr.text = "v";
+  extraComp.compound.emplace("k", dummyStr);
+  extraComp.compoundOrder.push_back("k");
+  multiSnap.blockEntities.push_back(
+      ChunkBlockEntitySnapshot{Pos{7, 67, 8}, "minecraft:chest", extraComp});
+  multiSnap.blockEntities.push_back(ChunkBlockEntitySnapshot{
+      Pos{9, 67, 9}, "minecraft:not_in_registry", extraComp});
+
+  const ProtocolChunkSnapshot proto =
+      prepareChunkSnapshot(std::move(multiSnap), registry);
+  assert(proto.blockEntities.size() == 2);
+  assert(proto.blockEntities[0].pos == piston->pos);
+  assert(proto.blockEntities[0].typeId == 11);
+  assert(proto.blockEntities[0].nbt == pistonNbt);
+  assert((proto.blockEntities[1].pos == Pos{7, 67, 8}));
+  assert(proto.blockEntities[1].typeId == 1);
+  assert(proto.blockEntities[1].nbt == encodeNetworkNbt(extraComp));
+
+  const Bytes encodedChunk = encodeChunk(proto, 0, 0, registry);
+  Reader cr(encodedChunk);
+  assert(cr.i32() == 0 && cr.i32() == 0);
+  const int heightmapCount = cr.varInt();
+  for (int i = 0; i < heightmapCount; ++i) {
+    (void)cr.varInt();
+    const int longs = cr.varInt();
+    cr.raw(static_cast<std::size_t>(longs) * 8);
+  }
+  const int sectionBytes = cr.varInt();
+  cr.raw(static_cast<std::size_t>(sectionBytes));
+  assert(cr.varInt() == 2);
+  assert(cr.u8() == (((3 & 15) << 4) | (5 & 15)));
+  assert(cr.i16() == 66);
+  assert(cr.varInt() == 11);
+  assert(Bytes(encodedChunk.begin() + static_cast<std::ptrdiff_t>(cr.pos),
+               encodedChunk.begin() + static_cast<std::ptrdiff_t>(cr.pos) +
+                   static_cast<std::ptrdiff_t>(pistonNbt.size())) == pistonNbt);
+  cr.raw(pistonNbt.size());
+  assert(cr.u8() == (((7 & 15) << 4) | (8 & 15)));
+  assert(cr.i16() == 67);
+  assert(cr.varInt() == 1);
+  const Bytes extraNbt = encodeNetworkNbt(extraComp);
+  assert(Bytes(encodedChunk.begin() + static_cast<std::ptrdiff_t>(cr.pos),
+               encodedChunk.begin() + static_cast<std::ptrdiff_t>(cr.pos) +
+                   static_cast<std::ptrdiff_t>(extraNbt.size())) == extraNbt);
+
+  // encodeBlockEntityData & encodeBlockEntityUpdatePacket wire format.
+  const Bytes emptyTagPacket = encodeBlockEntityData(piston->pos, 11, {});
+  {
+    Reader r(emptyTagPacket);
+    assert(r.position() == piston->pos);
+    assert(r.varInt() == 11);
+    assert(r.u8() == 0x00);
+    assert(r.empty());
+  }
+  const std::optional<Bytes> pistonPacket =
+      encodeBlockEntityUpdatePacket(*piston, registry);
+  assert(pistonPacket.has_value());
+  {
+    Reader r(*pistonPacket);
+    assert(r.position() == piston->pos);
+    assert(r.varInt() == 11);
+    const auto tail = r.raw(r.remaining());
+    assert(Bytes(tail.begin(), tail.end()) == pistonNbt);
+  }
+  auto chestBe = world.getBlockEntity(Pos{4, 66, 5});
+  assert(chestBe != nullptr);
+  assert(!encodeBlockEntityUpdatePacket(*chestBe, registry).has_value());
+
+  // Session + World::blockEntitySyncObserver + notifyBlockEntityUpdate.
+  world.loadChunk(8, 8);
+  ServerOptions nearOpts;
+  nearOpts.spawn = {8.5, 66.0, 8.5};
+  nearOpts.viewDistance = 2;
+  nearOpts.chunks = {{0, 0}};
+  nearOpts.playerId = 101;
+  ServerOptions farOpts;
+  farOpts.spawn = {136.5, 66.0, 136.5};
+  farOpts.viewDistance = 2;
+  farOpts.chunks = {{8, 8}};
+  farOpts.playerId = 102;
+
+  Session watching(world, data, nearOpts);
+  Session far(world, data, farOpts);
+  std::vector<Session *> sessions{&watching, &far};
+  world.blockEntitySyncObserver = [&](const BlockEntity &be) {
+    for (Session *s : sessions)
+      if (!s->closed())
+        s->blockEntityUpdated(be);
+  };
+
+  joinPlayer(watching, data, "Watcher");
+  joinPlayer(far, data, "FarPlayer");
+  (void)drainPackets(watching);
+  (void)drainPackets(far);
+
+  world.notifyBlockEntityUpdate(piston->pos);
+
+  const auto watchedPackets = drainPackets(watching);
+  const auto farPackets = drainPackets(far);
+  assert(farPackets.empty());
+  assert(watchedPackets.size() == 1);
+  assert(watchedPackets[0].id == blockEntityDataId);
+  assert(watchedPackets[0].payload == *pistonPacket);
+
+  // Direct Session::sendBlockEntityData with empty NBT writes TAG_End (0x00).
+  watching.sendBlockEntityData(piston->pos, 11, {});
+  const auto directPackets = drainPackets(watching);
+  assert(directPackets.size() == 1);
+  assert(directPackets[0].id == blockEntityDataId);
+  assert(directPackets[0].payload == emptyTagPacket);
+}
+#endif
+
+} // namespace
+
+int main(int argc, char **argv) {
+  testDescriptorsAndCast();
+  testWorldLifecycleAndFlags256();
+#ifdef REDSTONE_HAVE_PROTOCOL
+  if (argc < 2) {
+    std::cerr << "missing protocol775 assets directory argument\n";
+    return 1;
+  }
+  testProtocolBlockEntitySync(argv[1]);
+#else
+  (void)argc;
+  (void)argv;
+#endif
+  std::cout << "block_entity_tests passed\n";
+  return 0;
+}

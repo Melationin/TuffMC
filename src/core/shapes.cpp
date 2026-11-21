@@ -282,10 +282,9 @@ const VoxelShape &collisionShape(const BlockState &s) {
 VoxelShape collisionShape(World &w, Pos p, const BlockState &s) {
   if (!s.is(Blocks::MOVING_PISTON))
     return collisionShape(s);
-  auto it = w.pistonEntities.find(p);
-  if (it == w.pistonEntities.end())
+  auto e = w.pistonEntityAt(p);
+  if (!e)
     return {};
-  auto e = it->second;
   VoxelShape result;
   if (w.pistonNoClip && e->progress < 1.0f &&
       e->movementDirection() == *w.pistonNoClip) {

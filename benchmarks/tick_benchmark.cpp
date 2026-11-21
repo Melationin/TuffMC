@@ -187,19 +187,27 @@ static void fingerprint(World &w, int tick, int minX, int maxX, int minZ,
       entities.add(falling->time);
     }
   }
-  for (const auto &[pos, p] : w.pistonEntities) {
-    pistons.pos(pos);
-    if (!p) {
-      pistons.add(0);
+  for (const auto &[key, chunk] : w.chunkMap().worldIndex()) {
+    (void)key;
+    if (!chunk || !chunk->loaded)
       continue;
+    for (const auto &[pos, be] : chunk->blockEntities) {
+      if (!be || be->removed || be->type != BlockEntityType::Piston)
+        continue;
+      const auto *p = blockEntityCast<PistonMovingBlockEntity>(be.get());
+      pistons.pos(pos);
+      if (!p) {
+        pistons.add(0);
+        continue;
+      }
+      pistons.add(p->movedState.id());
+      pistons.add(static_cast<int>(p->direction));
+      pistons.add(p->extending);
+      pistons.add(p->source);
+      pistons.real(p->progress);
+      pistons.real(p->progressO);
+      pistons.add(p->lastTicked);
     }
-    pistons.add(p->movedState.id());
-    pistons.add(static_cast<int>(p->direction));
-    pistons.add(p->extending);
-    pistons.add(p->source);
-    pistons.real(p->progress);
-    pistons.real(p->progressO);
-    pistons.add(p->lastTicked);
   }
   for (const auto &e : w.pendingBlockEvents()) {
     pendingEvents.pos(e.pos);
@@ -513,7 +521,7 @@ int main(int argc, char **argv) {
     std::printf(
         "FINAL entities=%zu scheduled=%zu moving_pistons=%zu events=%zu\n",
         world.entities.size(), world.scheduledTickCount(),
-        world.pistonEntities.size(), world.blockEventCount());
+        world.pistonEntityCount(), world.blockEventCount());
 #if defined(_WIN32) || defined(__linux__)
     std::printf("CPU loop_thread_ms=%.3f\n", cpuMs);
 #endif

@@ -10,18 +10,34 @@ namespace redstone {
 // 移动中的活塞方块实体（对应原版 `PistonMovingBlockEntity` / 36 号方块状态）。
 // 用于在 2 个游戏刻的推进动画期间暂存被推拉方块的原状态、推进方向与当前/上一刻插值进度，
 // 供动态碰撞箱计算、方块完成落位以及客户端渲染插值使用。
-struct PistonMovingBlockEntity {
-  Pos pos;
+struct PistonMovingBlockEntity final : BlockEntity {
+  PistonMovingBlockEntity() : BlockEntity(BlockEntityType::Piston) {}
+  PistonMovingBlockEntity(Pos p, BlockState moved, Direction dir, bool ext,
+                          bool src, float prog = 0.0f, float progO = 0.0f,
+                          long long lastTick = -1)
+      : BlockEntity(BlockEntityType::Piston, p),
+        movedState(std::move(moved)),
+        direction(dir),
+        extending(ext),
+        source(src),
+        progress(prog),
+        progressO(progO),
+        lastTicked(lastTick) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Piston;
+  }
+
   BlockState movedState;
-  Direction direction;
-  bool extending;
-  bool source;
+  Direction direction = Direction::Down;
+  bool extending = false;
+  bool source = false;
   float progress = 0, progressO = 0;
   long long lastTicked = -1;
-  // 对应原版 `BlockEntity.removed`：当本实体在原地被替换或从 `World.pistonEntities`
-  // 移除时置为 `false`。tick 遍历阶段直接检查此标志即可安全跳过失效槽位，
-  // 无需在迭代期间再次哈希查找位置表。
-  bool live = true;
+
+  // 对应原版 `!BlockEntity.removed`：当本实体在原地被替换或从区块表移除时
+  // `removed` 置为 `true`。tick 遍历阶段直接检查此标志即可跳过失效槽位。
+  bool isLive() const noexcept { return !removed; }
   // 对应原版 `PistonMovingBlockEntity.getMovementDirection` 与 `getExtendedProgress`。
   Direction movementDirection() const {
     return extending ? direction : opposite(direction);
@@ -30,6 +46,7 @@ struct PistonMovingBlockEntity {
     return extending ? progress - 1.0f : 1.0f - progress;
   }
 };
+static_assert(!std::is_polymorphic_v<PistonMovingBlockEntity>);
 // 活塞推动/拉回结构解析器（对应原版 `PistonStructureResolver`）：
 // 从起始位置出发按推动方向搜集所有待移动方块列表（`toPush()`）与被挤碎方块列表（`toDestroy()`），
 // 并在遇到粘液块/蜂蜜块时递归展开侧向粘连分支，同时保证粘液块与蜂蜜块互不粘连。

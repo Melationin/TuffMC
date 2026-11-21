@@ -1038,44 +1038,56 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
       result.detail = "block_entities is invalid";
       return result;
     }
-    std::set<std::tuple<int, int, int>> entityPositions;
+    std::set<std::tuple<int, int, int>> pistonPositions;
     for (const nbt::Tag &entry : blockEntities->list) {
-      MovingPistonEntity piston;
-      bool supported = false;
-      std::string blockEntityError;
-      if (!parseMovingPistonEntity(entry, result.chunkX, result.chunkZ,
-                                   piston, supported, blockEntityError)) {
-        result.hasUnsupportedBlockEntities = true;
-        result.blockEntityError = blockEntityError.empty()
-                                      ? "invalid block entity"
-                                      : std::move(blockEntityError);
-        break;
+      if (entry.type != 10) {
+        result.status = DecodeStatus::Corrupt;
+        result.detail = "block entity entry is not a compound";
+        return result;
       }
-      if (!supported) {
-        result.hasUnsupportedBlockEntities = true;
-        result.blockEntityError = "unsupported persisted block entities";
-        break;
+      const nbt::Tag *idTag = field(entry, "id");
+      const nbt::Tag *xTag = field(entry, "x");
+      const nbt::Tag *yTag = field(entry, "y");
+      const nbt::Tag *zTag = field(entry, "z");
+      if (!idTag || idTag->type != 8 || idTag->text.empty() || !xTag ||
+          xTag->type != 3 || !yTag || yTag->type != 3 || !zTag ||
+          zTag->type != 3) {
+        result.status = DecodeStatus::Corrupt;
+        result.detail = "block entity entry is missing valid id/x/y/z";
+        return result;
       }
-      if (!entityPositions.emplace(piston.x, piston.y, piston.z).second) {
-        result.hasUnsupportedBlockEntities = true;
-        result.blockEntityError =
-            "duplicate moving piston block entity position";
-        break;
+      if (idTag->text == "minecraft:piston" || idTag->text == "piston") {
+        MovingPistonEntity piston;
+        bool supported = false;
+        std::string blockEntityError;
+        if (!parseMovingPistonEntity(entry, result.chunkX, result.chunkZ,
+                                     piston, supported, blockEntityError)) {
+          result.hasUnsupportedBlockEntities = true;
+          result.blockEntityError = blockEntityError.empty()
+                                        ? "invalid block entity"
+                                        : std::move(blockEntityError);
+          break;
+        }
+        if (!pistonPositions.emplace(piston.x, piston.y, piston.z).second) {
+          result.hasUnsupportedBlockEntities = true;
+          result.blockEntityError =
+              "duplicate moving piston block entity position";
+          break;
+        }
+        result.movingPistons.push_back(piston);
       }
-      result.movingPistons.push_back(piston);
     }
     if (!result.hasUnsupportedBlockEntities) {
       const auto cells =
           movingPistonTerrainCells(result.sections, result.chunkX, result.chunkZ);
-      if (cells != entityPositions) {
+      if (cells != pistonPositions) {
         result.hasUnsupportedBlockEntities = true;
         result.blockEntityError =
             "moving_piston terrain cells and block entities do not match";
       }
     }
-    if (options.retainRawBlockEntities)
-      result.blockEntities.assign(blockEntities->list.begin(),
-                                  blockEntities->list.end());
+    result.blockEntities.assign(blockEntities->list.begin(),
+                                blockEntities->list.end());
   } else {
     const auto cells =
         movingPistonTerrainCells(result.sections, result.chunkX, result.chunkZ);
@@ -1204,6 +1216,52 @@ bool patchChunkTicks(nbt::RootTag &root, const TickListPatch &patch,
   return true;
 }
 
+bool patchBlockEntities(nbt::RootTag &root,
+                        std::span<const nbt::Tag> blockEntities,
+                        std::string &error) {
+  error.clear();
+  if (!validateEditableRoot(root, error))
+    return false;
+  const int chunkX = integer(root.value, "xPos").value();
+  const int chunkZ = integer(root.value, "zPos").value();
+
+  std::set<std::tuple<int, int, int>> seenPositions;
+  for (const nbt::Tag &entry : blockEntities) {
+    if (entry.type != 10) {
+      error = "block entity entry is not a compound";
+      return false;
+    }
+    const nbt::Tag *idTag = field(entry, "id");
+    const nbt::Tag *xTag = field(entry, "x");
+    const nbt::Tag *yTag = field(entry, "y");
+    const nbt::Tag *zTag = field(entry, "z");
+    if (!idTag || idTag->type != 8 || idTag->text.empty() || !xTag ||
+        xTag->type != 3 || !yTag || yTag->type != 3 || !zTag ||
+        zTag->type != 3) {
+      error = "block entity entry is missing valid id/x/y/z";
+      return false;
+    }
+    const int bx = static_cast<int>(xTag->number);
+    const int by = static_cast<int>(yTag->number);
+    const int bz = static_cast<int>(zTag->number);
+    if ((bx >> 4) != chunkX || (bz >> 4) != chunkZ) {
+      error = "block entity is outside its chunk";
+      return false;
+    }
+    if (!seenPositions.emplace(bx, by, bz).second) {
+      error = "duplicate block entity position";
+      return false;
+    }
+  }
+
+  nbt::Tag replacement;
+  replacement.type = 9;
+  replacement.listElementType = 10;
+  replacement.list.assign(blockEntities.begin(), blockEntities.end());
+  setCompoundField(root.value, "block_entities", std::move(replacement));
+  return true;
+}
+
 bool patchMovingPistonEntities(
     nbt::RootTag &root, std::span<const MovingPistonEntity> entities,
     std::string &error) {
@@ -1303,10 +1361,8 @@ bool patchMovingPistonEntities(
     return false;
   }
 
-  nbt::Tag replacement;
-  replacement.type = 9;
-  replacement.listElementType = 10;
-  replacement.list.reserve(entities.size());
+  std::vector<nbt::Tag> encoded;
+  encoded.reserve(entities.size());
   for (const MovingPistonEntity &entity : entities) {
     nbt::Tag entry;
     entry.type = 10;
@@ -1345,16 +1401,9 @@ bool patchMovingPistonEntities(
     add("progress", std::move(progress));
     add("extending", byteTag(entity.extending ? 1 : 0));
     add("source", byteTag(entity.source ? 1 : 0));
-    replacement.list.push_back(std::move(entry));
+    encoded.push_back(std::move(entry));
   }
-  auto found = root.value.compound.find("block_entities");
-  if (found == root.value.compound.end()) {
-    root.value.compoundOrder.push_back("block_entities");
-    root.value.compound.emplace("block_entities", std::move(replacement));
-  } else {
-    found->second = std::move(replacement);
-  }
-  return true;
+  return patchBlockEntities(root, encoded, error);
 }
 
 bool patchChunkLight(nbt::RootTag &root, const ChunkLightPatch &patch,

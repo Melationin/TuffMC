@@ -80,7 +80,8 @@ struct MovingPistonEntity {
 
 // 控制区块解码时的所有权保留策略与未实现方块容忍度。
 struct DecodeOptions {
-  // 测试夹具或调试调用方可以要求保留原始 NBT DOM；线上受管加载路径仅消费紧凑记录，并将根 NBT 留在工作线程持有。
+  // 兼容保留字段：现在解码器始终解析并保留全部 block_entities 到 DecodedChunk::blockEntities，
+  // 同时继续填充 movingPistons 供紧凑视图调用方使用。
   bool retainRawBlockEntities = false;
   // 只读离线基准测试可允许解码已注册但模拟行为尚未实现的 26.1 方块状态；
   // 生产加载与存盘路径必须保持 false，从而拒绝包含未支持方块的区块，避免静默丢失行为语义。
@@ -182,6 +183,13 @@ struct TickListPatch {
 // 存盘时绝不在 NBT 中凭空捏造子刻顺序（sub-tick order）。
 bool patchChunkTicks(nbt::RootTag &root, const TickListPatch &patch,
                      std::string &error);
+
+// 用完整方块实体 NBT 列表替换 block_entities（空 span 也会精确写为空列表），其余根字段保持不变。
+// 在真正修改所持有的 root 之前会先执行完整结构与坐标校验，保证失败时不产生部分修改。
+bool patchBlockEntities(
+    nbt::RootTag &root,
+    std::span<const nbt::Tag> blockEntities,
+    std::string &error);
 
 // 用紧凑的移动活塞列表替换 block_entities（空 span 也会精确写为空列表），其余根字段保持不变。
 // 在真正修改所持有的 root 之前会先执行完整校验，保证失败时不产生部分修改。
