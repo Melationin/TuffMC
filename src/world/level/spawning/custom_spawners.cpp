@@ -400,10 +400,11 @@ void PhantomSpawner::tick(World &world, bool spawnEnemies,
   const EntityType *phantomType = typeOrNull("minecraft:phantom");
   if (phantomType == nullptr)
     return;
-  for (const auto &entry : world.entities) {
-    if (!isAlivePlayer(entry))
+  const std::vector<Entity *> players = alivePlayers(world);
+  for (Entity *playerPtr : players) {
+    if (!playerPtr || playerPtr->isRemoved())
       continue;
-    Entity &player = *entry;
+    Entity &player = *playerPtr;
     if (isSpectator(player))
       continue;
     const Pos playerPos = blockPositionOf(player);

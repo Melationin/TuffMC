@@ -387,6 +387,7 @@ void addExplosionStack(std::vector<ExplosionStack> &stacks,
 
 void World::explode(Entity *source, Vec3 center, float radius, bool fire,
                     const DamageSource *damageSource) {
+  entityManager_->flushAllPendingPushes();
   // ServerExplosion.calculateExplodedPositions. The Java HashSet iteration
   // order is deliberately not reproduced (see docs/compatibility.md): positions
   // are deduplicated with a hash set and then sorted, reproducing the previous

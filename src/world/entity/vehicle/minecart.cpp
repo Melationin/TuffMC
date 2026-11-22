@@ -65,6 +65,8 @@ void Minecart::push(Entity &entity) {
       double dotValue =
           std::abs(dir.x * facing.x + dir.z * facing.z);
       if (dotValue >= 0.8) {
+        flushPendingSectionPush();
+        other->flushPendingSectionPush();
         Vec3 movement = deltaMovement;
         Vec3 entityMovement = other->deltaMovement;
         double xdd = (entityMovement.x + movement.x) / 2.0;

@@ -178,8 +178,10 @@ void Entity::setPos(double x, double y, double z) {
   if (sectionBucket_ != nullptr) {
     const std::uint64_t newKey = entitySectionKey(position);
     if (newKey == entitySection) {
-      if (entitySectionIndex < sectionBucket_->boxes.size())
+      if (entitySectionIndex < sectionBucket_->boxes.size()) {
         sectionBucket_->boxes[entitySectionIndex] = boundingBox();
+        sectionBucket_->posXZ[entitySectionIndex] = {x, z};
+      }
     } else if (levelCallback_ != nullptr) {
       levelCallback_->onEntityMove(*this, newKey);
     }
@@ -851,6 +853,7 @@ bool Entity::startRiding(Entity &vehicle, bool force, bool sendEvent) {
   setPose(Pose::Standing);
   vehicle_ = vehicle.weak_from_this();
   hasVehicle_ = true;
+  syncSectionPushState();
   vehicle.addPassenger(*this);
   return true;
 }
@@ -858,9 +861,11 @@ void Entity::removeVehicle() {
   if (auto old = vehicle_.lock()) {
     vehicle_.reset();
     hasVehicle_ = false;
+    syncSectionPushState();
     old->removePassenger(*this);
   } else {
     hasVehicle_ = false;
+    syncSectionPushState();
   }
 }
 void Entity::stopRiding() { removeVehicle(); }
@@ -871,6 +876,7 @@ void Entity::ejectPassengers() {
   }
   passengers_.clear();
   hasPassengers_ = false;
+  syncSectionPushState();
 }
 void Entity::unRide() {
   if (isVehicle())
@@ -884,6 +890,7 @@ void Entity::addPassenger(Entity &passenger) {
   if (passengers_.empty()) {
     passengers_.push_back(passenger.weak_from_this());
     hasPassengers_ = true;
+    syncSectionPushState();
     return;
   }
   auto first = getFirstPassenger();
@@ -892,6 +899,7 @@ void Entity::addPassenger(Entity &passenger) {
   else
     passengers_.push_back(passenger.weak_from_this());
   hasPassengers_ = true;
+  syncSectionPushState();
 }
 void Entity::removePassenger(Entity &passenger) {
   if (passenger.vehicle_.lock().get() == this)
@@ -904,6 +912,7 @@ void Entity::removePassenger(Entity &passenger) {
                      }),
       passengers_.end());
   hasPassengers_ = !passengers_.empty();
+  syncSectionPushState();
   passenger.boardingCooldown = kBoardingCooldown;
 }
 std::vector<std::shared_ptr<Entity>> Entity::getPassengers() const {

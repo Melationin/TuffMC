@@ -12,6 +12,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -115,6 +116,17 @@ struct EntitySectionBucket {
       }
       return true;
     }
+    void orWord(std::size_t wordIdx, std::uint64_t bits) noexcept {
+      if (bits == 0ull)
+        return;
+      std::uint64_t &word =
+          overflowWords.empty() ? inlineWord : overflowWords[wordIdx];
+      const std::uint64_t added = bits & ~word;
+      if (added != 0ull) {
+        word |= added;
+        count += static_cast<std::uint32_t>(std::popcount(added));
+      }
+    }
     void pushBack(bool value, std::size_t oldSize);
     void trimTo(std::size_t newSize) noexcept {
       if (overflowWords.empty())
@@ -133,7 +145,23 @@ struct EntitySectionBucket {
       overflowWords.clear();
       count = 0;
     }
+    void clearAllBits() noexcept {
+      inlineWord = 0;
+      std::fill(overflowWords.begin(), overflowWords.end(), 0ull);
+      count = 0;
+    }
   };
+
+  struct PosXZ {
+    double x = 0.0;
+    double z = 0.0;
+  };
+  struct PushDeltaXZ {
+    double x = 0.0;
+    double z = 0.0;
+  };
+  static constexpr std::uint32_t kInvalidDirtyIndex =
+      std::numeric_limits<std::uint32_t>::max();
 
   EntitySectionBucket() = default;
   ~EntitySectionBucket();
@@ -165,28 +193,30 @@ struct EntitySectionBucket {
     }
     return false;
   }
-  void append(Entity &entity, const Aabb &box, bool isActive, bool isPushable,
-              bool isHardCollider, bool isMinecart, bool isItem);
+  void append(Entity &entity, const Aabb &box, double posX, double posZ,
+              bool isActive, bool isPushable, bool isHardCollider,
+              bool isMinecart, bool isItem, bool isSimplePushTarget);
   // O(1) 墓碑移除 + 尾空洞回收 + 阈值触发的保序压缩（100% 保持区段内插入序）。
   void eraseAt(std::size_t idx);
   void compact();
-  void clear() noexcept {
-    entities.clear();
-    boxes.clear();
-    active.clear();
-    pushable.clear();
-    hardCollider.clear();
-    minecart.clear();
-    item.clear();
-  }
+  void flushPendingPushAt(std::size_t idx) noexcept;
+  void flushAllPendingPushes() noexcept;
+  void clear() noexcept;
 
   std::vector<Entity *> entities;
   std::vector<Aabb> boxes;
+  std::vector<PosXZ> posXZ;
+  std::vector<PushDeltaXZ> pendingPushDelta;
   BitPlane active;
   BitPlane pushable;
   BitPlane hardCollider;
   BitPlane minecart;
   BitPlane item;
+  BitPlane simplePushTarget;
+  BitPlane pendingPush;
+  class EntitySectionStorage *ownerStorage = nullptr;
+  std::uint32_t dirtyPushIndex = kInvalidDirtyIndex;
+  bool inDirtyPushList = false;
 };
 
 // 对应原版 `net.minecraft.world.level.entity.EntityTickList`：
@@ -275,6 +305,13 @@ public:
   static constexpr int kMaxMaskSectionY = 31;
   static constexpr std::int64_t kFastPathMaxColumns = 32;
 
+  EntitySectionStorage() = default;
+  ~EntitySectionStorage();
+  EntitySectionStorage(const EntitySectionStorage &) = delete;
+  EntitySectionStorage &operator=(const EntitySectionStorage &) = delete;
+  EntitySectionStorage(EntitySectionStorage &&) = delete;
+  EntitySectionStorage &operator=(EntitySectionStorage &&) = delete;
+
   bool empty() const noexcept { return sections_.empty(); }
   std::size_t sectionCount() const noexcept { return sections_.size(); }
   std::size_t totalHardColliders() const noexcept {
@@ -295,119 +332,34 @@ public:
   void setFlag(EntitySectionBucket &bucket, std::size_t idx,
                EntitySectionFlag flag, bool value) noexcept;
   void detachAllEntities(class EntitySectionManager *owner) noexcept;
+  void markDirtyPushBucket(EntitySectionBucket &bucket);
+  void removeDirtyPushBucket(EntitySectionBucket &bucket) noexcept;
+  void flushAllPendingPushes() noexcept;
+  std::size_t dirtyPushBucketCountForTest() const noexcept {
+    return dirtyPushBuckets_.size();
+  }
 
   // 对应原版 `EntitySectionStorage.forEachAccessibleNonEmptySection`：
   // 水平搜索范围外扩 2 格、向下外扩 4 格（`CHONKY_ENTITY_SEARCH_GRACE = 2`）。
   template <class F>
   void forEachAccessibleNonEmptySection(const Aabb &box, F &&visit) const {
-    if (sections_.empty())
-      return;
-    const int xMin = blockToSection(box.minX - 2.0);
-    const int yMin = blockToSection(box.minY - 4.0);
-    const int zMin = blockToSection(box.minZ - 2.0);
-    const int xMax = blockToSection(box.maxX + 2.0);
-    const int yMax = blockToSection(box.maxY);
-    const int zMax = blockToSection(box.maxZ + 2.0);
-    if (xMax < xMin || yMax < yMin || zMax < zMin)
-      return;
-    const std::int64_t dx = static_cast<std::int64_t>(xMax) - xMin + 1;
-    const std::int64_t dz = static_cast<std::int64_t>(zMax) - zMin + 1;
-    if (outOfRangeYCount_ == 0u && yMin >= kMinMaskSectionY &&
-        yMax <= kMaxMaskSectionY && dx <= kFastPathMaxColumns &&
-        dz <= kFastPathMaxColumns && (dx * dz) <= kFastPathMaxColumns) {
-      const unsigned lo = static_cast<unsigned>(yMin - kMinMaskSectionY);
-      const unsigned hi = static_cast<unsigned>(yMax - kMinMaskSectionY);
-      const unsigned span = hi - lo + 1u;
-      const std::uint64_t rangeMask =
-          (span == 64u ? ~std::uint64_t{0}
-                       : ((std::uint64_t{1} << span) - 1ull))
-          << lo;
-      auto visitColumn = [&](int x, int z) -> bool {
-        const auto colIt = columnYMask_.find(entityColumnKey(x, z));
-        if (colIt == columnYMask_.end())
-          return true;
-        // `columnYMask_` 位 `y + 32` 覆盖 `y ∈ [-32, 31]`；右循环移位 32 位后，
-        // 低 32 位对应 `y = 0..31`，高 32 位对应 `y = -32..-1`，与 `SectionPos.asLong`
-        // 低 12 位无符号升序完全一致。
-        std::uint64_t bits = std::rotr(colIt->second & rangeMask, 32);
-        while (bits != 0ull) {
-          const unsigned r = static_cast<unsigned>(std::countr_zero(bits));
-          bits &= (bits - 1ull);
-          const int y = (r < 32u) ? static_cast<int>(r)
-                                  : static_cast<int>(r) - 64;
-          const auto secIt = sections_.find(sectionPosKey(x, y, z));
-          if (secIt == sections_.end() || !secIt->second ||
-              secIt->second->empty())
-            continue;
-          if constexpr (std::is_same_v<
-                            std::invoke_result_t<F &,
-                                                 const EntitySectionBucket &>,
-                            bool>) {
-            if (!visit(*secIt->second))
-              return false;
-          } else {
-            visit(*secIt->second);
-          }
-        }
-        return true;
-      };
-      for (int x = xMin; x <= xMax; ++x) {
-        if (zMax >= 0) {
-          const int zStart = std::max(0, zMin);
-          for (int z = zStart; z <= zMax; ++z) {
-            if (!visitColumn(x, z))
-              return;
-          }
-        }
-        if (zMin < 0) {
-          const int zEnd = std::min(-1, zMax);
-          for (int z = zMin; z <= zEnd; ++z) {
-            if (!visitColumn(x, z))
-              return;
-          }
-        }
-      }
-      return;
-    }
-    forEachAccessibleNonEmptySectionSlow(box, std::forward<F>(visit));
+    forEachAccessibleNonEmptySectionImpl(*this, box, std::forward<F>(visit));
+  }
+
+  template <class F>
+  void forEachAccessibleNonEmptySectionMut(const Aabb &box, F &&visit) {
+    forEachAccessibleNonEmptySectionImpl(*this, box, std::forward<F>(visit));
   }
 
   // `sectionIds_` 有序集合通用回退路径（同时暴露给测试用于校验快路径序一致性）。
   template <class F>
   void forEachAccessibleNonEmptySectionSlow(const Aabb &box, F &&visit) const {
-    if (sections_.empty())
-      return;
-    const int xMin = blockToSection(box.minX - 2.0);
-    const int yMin = blockToSection(box.minY - 4.0);
-    const int zMin = blockToSection(box.minZ - 2.0);
-    const int xMax = blockToSection(box.maxX + 2.0);
-    const int yMax = blockToSection(box.maxY);
-    const int zMax = blockToSection(box.maxZ + 2.0);
-    for (int x = xMin; x <= xMax; ++x) {
-      const std::uint64_t lowest = sectionPosKey(x, 0, 0);
-      // 不能使用右开区间上界键，否则当 x == -1 时高位会溢出回绕。
-      const std::uint64_t highest = sectionPosKey(x, -1, -1);
-      for (auto it = sectionIds_.lower_bound(lowest);
-           it != sectionIds_.end() && *it <= highest; ++it) {
-        const std::uint64_t key = *it;
-        const int y = sectionKeyY(key);
-        const int z = sectionKeyZ(key);
-        if (y < yMin || y > yMax || z < zMin || z > zMax)
-          continue;
-        const auto secIt = sections_.find(key);
-        if (secIt == sections_.end() || !secIt->second ||
-            secIt->second->empty())
-          continue;
-        if constexpr (std::is_same_v<
-                          std::invoke_result_t<F &, const EntitySectionBucket &>,
-                          bool>) {
-          if (!visit(*secIt->second))
-            return;
-        } else {
-          visit(*secIt->second);
-        }
-      }
-    }
+    forEachAccessibleNonEmptySectionSlowImpl(*this, box, std::forward<F>(visit));
+  }
+
+  template <class F>
+  void forEachAccessibleNonEmptySectionSlowMut(const Aabb &box, F &&visit) {
+    forEachAccessibleNonEmptySectionSlowImpl(*this, box, std::forward<F>(visit));
   }
 
   // 遍历区块范围 `[minX, maxX] x [minZ, maxZ]` 全高度内所有非空区段。
@@ -459,6 +411,127 @@ public:
   }
 
 private:
+  template <class Self, class F>
+  static void forEachAccessibleNonEmptySectionImpl(Self &self, const Aabb &box,
+                                                  F &&visit) {
+    if (self.sections_.empty())
+      return;
+    const int xMin = blockToSection(box.minX - 2.0);
+    const int yMin = blockToSection(box.minY - 4.0);
+    const int zMin = blockToSection(box.minZ - 2.0);
+    const int xMax = blockToSection(box.maxX + 2.0);
+    const int yMax = blockToSection(box.maxY);
+    const int zMax = blockToSection(box.maxZ + 2.0);
+    if (xMax < xMin || yMax < yMin || zMax < zMin)
+      return;
+    const std::int64_t dx = static_cast<std::int64_t>(xMax) - xMin + 1;
+    const std::int64_t dz = static_cast<std::int64_t>(zMax) - zMin + 1;
+    if (self.outOfRangeYCount_ == 0u && yMin >= kMinMaskSectionY &&
+        yMax <= kMaxMaskSectionY && dx <= kFastPathMaxColumns &&
+        dz <= kFastPathMaxColumns && (dx * dz) <= kFastPathMaxColumns) {
+      const unsigned lo = static_cast<unsigned>(yMin - kMinMaskSectionY);
+      const unsigned hi = static_cast<unsigned>(yMax - kMinMaskSectionY);
+      const unsigned span = hi - lo + 1u;
+      const std::uint64_t rangeMask =
+          (span == 64u ? ~std::uint64_t{0}
+                       : ((std::uint64_t{1} << span) - 1ull))
+          << lo;
+      using BucketRef = std::conditional_t<std::is_const_v<Self>,
+                                           const EntitySectionBucket &,
+                                           EntitySectionBucket &>;
+      auto visitColumn = [&](int x, int z) -> bool {
+        const auto colIt = self.columnYMask_.find(entityColumnKey(x, z));
+        if (colIt == self.columnYMask_.end())
+          return true;
+        // `columnYMask_` 位 `y + 32` 覆盖 `y ∈ [-32, 31]`；右循环移位 32 位后，
+        // 低 32 位对应 `y = 0..31`，高 32 位对应 `y = -32..-1`，与 `SectionPos.asLong`
+        // 低 12 位无符号升序完全一致。
+        std::uint64_t bits = std::rotr(colIt->second & rangeMask, 32);
+        while (bits != 0ull) {
+          const unsigned r = static_cast<unsigned>(std::countr_zero(bits));
+          bits &= (bits - 1ull);
+          const int y = (r < 32u) ? static_cast<int>(r)
+                                  : static_cast<int>(r) - 64;
+          const auto secIt = self.sections_.find(sectionPosKey(x, y, z));
+          if (secIt == self.sections_.end() || !secIt->second ||
+              secIt->second->empty())
+            continue;
+          if constexpr (std::is_same_v<std::invoke_result_t<F &, BucketRef>,
+                                       bool>) {
+            if (!visit(*secIt->second))
+              return false;
+          } else {
+            visit(*secIt->second);
+          }
+        }
+        return true;
+      };
+      for (int x = xMin; x <= xMax; ++x) {
+        if (zMax >= 0) {
+          const int zStart = std::max(0, zMin);
+          for (int z = zStart; z <= zMax; ++z) {
+            if (!visitColumn(x, z))
+              return;
+          }
+        }
+        if (zMin < 0) {
+          const int zEnd = std::min(-1, zMax);
+          for (int z = zMin; z <= zEnd; ++z) {
+            if (!visitColumn(x, z))
+              return;
+          }
+        }
+      }
+      return;
+    }
+    forEachAccessibleNonEmptySectionSlowImpl(self, box,
+                                             std::forward<F>(visit));
+  }
+
+  template <class Self, class F>
+  static void forEachAccessibleNonEmptySectionSlowImpl(Self &self,
+                                                      const Aabb &box,
+                                                      F &&visit) {
+    if (self.sections_.empty())
+      return;
+    const int xMin = blockToSection(box.minX - 2.0);
+    const int yMin = blockToSection(box.minY - 4.0);
+    const int zMin = blockToSection(box.minZ - 2.0);
+    const int xMax = blockToSection(box.maxX + 2.0);
+    const int yMax = blockToSection(box.maxY);
+    const int zMax = blockToSection(box.maxZ + 2.0);
+    using BucketRef = std::conditional_t<std::is_const_v<Self>,
+                                         const EntitySectionBucket &,
+                                         EntitySectionBucket &>;
+    for (int x = xMin; x <= xMax; ++x) {
+      const std::uint64_t lowest = sectionPosKey(x, 0, 0);
+      // 不能使用右开区间上界键，否则当 x == -1 时高位会溢出回绕。
+      const std::uint64_t highest = sectionPosKey(x, -1, -1);
+      for (auto it = self.sectionIds_.lower_bound(lowest);
+           it != self.sectionIds_.end() && *it <= highest; ++it) {
+        const std::uint64_t key = *it;
+        const int y = sectionKeyY(key);
+        const int z = sectionKeyZ(key);
+        if (y < yMin || y > yMax || z < zMin || z > zMax)
+          continue;
+        const auto secIt = self.sections_.find(key);
+        if (secIt == self.sections_.end() || !secIt->second ||
+            secIt->second->empty())
+          continue;
+        if constexpr (std::is_same_v<std::invoke_result_t<F &, BucketRef>,
+                                     bool>) {
+          if (!visit(*secIt->second))
+            return;
+        } else {
+          visit(*secIt->second);
+        }
+      }
+    }
+  }
+
+  // `dirtyPushBuckets_` 必须声明在 `sections_` 之前（后于 `sections_` 销毁），
+  // 确保析构期间 `EntitySectionBucket` 触及 `removeDirtyPushBucket` 时向量仍然有效。
+  std::vector<EntitySectionBucket *> dirtyPushBuckets_;
   phmap::flat_hash_map<std::uint64_t, std::unique_ptr<EntitySectionBucket>,
                        ChunkKeyHash>
       sections_;
@@ -508,7 +581,10 @@ public:
   // 同步可能绕过 `setPos` 直接改写 `position` 或动态标志位的实体状态。
   void updateEntity(Entity &entity);
   void syncEntityPushable(Entity &entity) noexcept;
+  void syncEntityPushState(Entity &entity) noexcept;
   void syncEntityHardCollider(Entity &entity) noexcept;
+  void flushPendingPush(Entity &entity) noexcept;
+  void flushAllPendingPushes() noexcept { storage_.flushAllPendingPushes(); }
 
   bool consumePendingSweep() noexcept {
     const bool pending = pendingEntitySweep_;

@@ -74,6 +74,7 @@ void ArmorStand::setMarker(bool value) {
   setClientFlagBit(kClientFlagMarker, value);
   blocksBuilding = !value;
   noPhysics = !hasPhysics();
+  syncSectionPushState();
   refreshDimensions();
 }
 

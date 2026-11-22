@@ -504,11 +504,13 @@ public:
   // 单遍 `LivingEntity` 挤压（cramming）统计与双向推挤计算：
   // 借助 `EntitySectionBucket` 的 `active & pushable` 位平面交集在单次区段扫描中同时统计拥挤实体数
   // 并将互推冲量累加到自身（`selfAccX`/`selfAccZ`）与非载具邻居，避免先收集列表再逐个推挤的二次遍历与堆分配。
+  // 对常规可推挤实体（`simplePushTarget`）走 SoA 快路径，在 `tickEntities()` 期间将对方冲量暂存至
+  // `pendingPushDelta`，于目标自身 `tick()` 前及阶段结束时批量刷回，消除内层 `Entity*` 解引用。
   int pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
                          bool selfCanReceivePush, bool selfPassenger,
                          const Entity *selfRoot, double sx, double sz,
                          double &selfAccX, double &selfAccZ,
-                         bool &anySelfPush) const;
+                         bool &anySelfPush);
   std::vector<ShapeBox> getEntityCollisions(const Entity *source,
                                             const Aabb &box) const;
   void collectEntityCollisions(const Entity *source, const Aabb &box,
@@ -977,6 +979,7 @@ private:
                : nullptr;
   }
   bool inWorldTick_ = false;
+  bool inTickEntities_ = false;
   mutable bool wireShouldSignal_ = true;
   std::deque<TorchToggle> recentTorchToggles_;
   std::vector<LightCellUpdate> pendingLightCells_;

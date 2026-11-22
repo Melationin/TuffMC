@@ -257,11 +257,15 @@ void testEntitiesInPreservesSectionInsertionOrder() {
 
 void assertBucketInvariants(const EntitySectionBucket &bucket) {
   assert(bucket.entities.size() == bucket.boxes.size());
+  assert(bucket.entities.size() == bucket.posXZ.size());
+  assert(bucket.entities.size() == bucket.pendingPushDelta.size());
   std::size_t live = 0;
   std::size_t pushables = 0;
   std::size_t hardColliders = 0;
   std::size_t minecarts = 0;
   std::size_t items = 0;
+  std::size_t simplePushTargets = 0;
+  std::size_t pendingPushes = 0;
   for (std::size_t i = 0; i < bucket.entities.size(); ++i) {
     const Entity *e = bucket.entities[i];
     if (e == nullptr) {
@@ -270,6 +274,10 @@ void assertBucketInvariants(const EntitySectionBucket &bucket) {
       assert(!bucket.hardCollider.test(i));
       assert(!bucket.minecart.test(i));
       assert(!bucket.item.test(i));
+      assert(!bucket.simplePushTarget.test(i));
+      assert(!bucket.pendingPush.test(i));
+      assert(bucket.pendingPushDelta[i].x == 0.0 &&
+             bucket.pendingPushDelta[i].z == 0.0);
       continue;
     }
     ++live;
@@ -279,27 +287,39 @@ void assertBucketInvariants(const EntitySectionBucket &bucket) {
     assert(cached.minX == expected.minX && cached.minY == expected.minY &&
            cached.minZ == expected.minZ && cached.maxX == expected.maxX &&
            cached.maxY == expected.maxY && cached.maxZ == expected.maxZ);
+    assert(bucket.posXZ[i].x == e->position.x &&
+           bucket.posXZ[i].z == e->position.z);
+    const bool expectedSimple = !e->isRemoved() && e->isPushable() &&
+                                !e->isPlayer() && !e->noPhysics &&
+                                !e->isPassenger() && !e->isVehicle();
     assert(bucket.active.test(i) == !e->isRemoved());
     assert(bucket.pushable.test(i) == e->isPushable());
     assert(bucket.hardCollider.test(i) == e->canBeCollidedWith());
     assert(bucket.minecart.test(i) == e->isMinecart());
     assert(bucket.item.test(i) == e->isItemEntity());
+    assert(bucket.simplePushTarget.test(i) == expectedSimple);
     pushables += e->isPushable() ? 1u : 0u;
     hardColliders += e->canBeCollidedWith() ? 1u : 0u;
     minecarts += e->isMinecart() ? 1u : 0u;
     items += e->isItemEntity() ? 1u : 0u;
+    simplePushTargets += expectedSimple ? 1u : 0u;
+    pendingPushes += bucket.pendingPush.test(i) ? 1u : 0u;
   }
   assert(bucket.liveCount() == live);
   assert(bucket.pushable.count == pushables);
   assert(bucket.hardCollider.count == hardColliders);
   assert(bucket.minecart.count == minecarts);
   assert(bucket.item.count == items);
+  assert(bucket.simplePushTarget.count == simplePushTargets);
+  assert(bucket.pendingPush.count == pendingPushes);
   if (bucket.size() <= 64u) {
     assert(bucket.active.overflowWords.empty());
     assert(bucket.pushable.overflowWords.empty());
     assert(bucket.hardCollider.overflowWords.empty());
     assert(bucket.minecart.overflowWords.empty());
     assert(bucket.item.overflowWords.empty());
+    assert(bucket.simplePushTarget.overflowWords.empty());
+    assert(bucket.pendingPush.overflowWords.empty());
   } else {
     const std::size_t words = bucket.wordCount();
     assert(bucket.active.overflowWords.size() == words);
@@ -307,6 +327,8 @@ void assertBucketInvariants(const EntitySectionBucket &bucket) {
     assert(bucket.hardCollider.overflowWords.size() == words);
     assert(bucket.minecart.overflowWords.size() == words);
     assert(bucket.item.overflowWords.size() == words);
+    assert(bucket.simplePushTarget.overflowWords.size() == words);
+    assert(bucket.pendingPush.overflowWords.size() == words);
   }
 }
 
@@ -816,6 +838,318 @@ void testTombstoneAndCompactionPreservesInsertionOrder() {
   assert(world.entitiesIn(fullSec).empty());
 }
 
+class PushObserverLiving final : public LivingEntity {
+public:
+  explicit PushObserverLiving(
+      std::function<void(World &, PushObserverLiving &)> onPreTick = {},
+      std::function<void(World &, PushObserverLiving &)> onPostTick = {})
+      : LivingEntity("minecraft:zombie"), onPreTick_(std::move(onPreTick)),
+        onPostTick_(std::move(onPostTick)) {}
+  using LivingEntity::pushEntities;
+
+  void travel(World &world, Vec3 input) override {
+    if (!skipTravel)
+      LivingEntity::travel(world, input);
+  }
+
+  void tick(World &world) override {
+    entryDelta = deltaMovement;
+    entryMotionRevision = motionRevision;
+    if (onPreTick_)
+      onPreTick_(world, *this);
+    LivingEntity::tick(world);
+    if (onPostTick_)
+      onPostTick_(world, *this);
+  }
+
+  bool skipTravel = false;
+  Vec3 entryDelta{};
+  std::uint64_t entryMotionRevision = 0;
+
+private:
+  std::function<void(World &, PushObserverLiving &)> onPreTick_;
+  std::function<void(World &, PushObserverLiving &)> onPostTick_;
+};
+
+void buildStoneFloor(World &world, int chunkX, int chunkZ) {
+  world.loadChunk(chunkX, chunkZ);
+  for (int x = chunkX * 16; x < chunkX * 16 + 16; ++x)
+    for (int z = chunkZ * 16; z < chunkZ * 16 + 16; ++z)
+      world.setBlock({x, 63, z}, defaultState("stone"), 0);
+}
+
+void testSoaPushIntraTickOrderAndDirectCall() {
+  World world;
+  buildStoneFloor(world, 0, 0);
+
+  auto mobA = std::make_shared<PushObserverLiving>();
+  mobA->setPos(4.5, 64.0, 4.5);
+  mobA->onGround = true;
+  auto mobB = std::make_shared<PushObserverLiving>();
+  mobB->setPos(4.7, 64.0, 4.5);
+  mobB->onGround = true;
+
+  // Direct pushEntities() outside World::tickEntities() must update target immediately.
+  world.addEntity(mobA);
+  world.addEntity(mobB);
+  const EntitySectionBucket *bucket =
+      world.findEntitySectionBucket(mobA->entitySection);
+  assert(bucket != nullptr);
+  assertBucketInvariants(*bucket);
+
+  mobA->pushEntities(world);
+  const double expectedPush = std::sqrt(0.2) * 0.05;
+  assert(std::abs(mobA->deltaMovement.x - (-expectedPush)) < 1e-12);
+  assert(std::abs(mobB->deltaMovement.x - expectedPush) < 1e-12);
+  assert(mobA->motionRevision == 1u);
+  assert(mobB->motionRevision == 1u);
+  assert(bucket->pendingPush.empty());
+  assert(world.entitySectionStorage().dirtyPushBucketCountForTest() == 0u);
+
+  // Reset velocities and test intra-tick push order parity during tickEntities().
+  mobA->setPos(4.5, 64.0, 4.5);
+  mobB->setPos(4.7, 64.0, 4.5);
+  mobA->deltaMovement = {};
+  mobB->deltaMovement = {};
+  mobA->motionRevision = 0;
+  mobB->motionRevision = 0;
+
+  // Hook mobA post-tick to assert mobB still has deferred pendingPush until mobB ticks.
+  bool sawPendingBeforeMobBTick = false;
+  auto mobA2 = std::make_shared<PushObserverLiving>(
+      std::function<void(World &, PushObserverLiving &)>{},
+      [&](World &w, PushObserverLiving &) {
+        const EntitySectionBucket *b =
+            w.findEntitySectionBucket(mobB->entitySection);
+        assert(b != nullptr);
+        sawPendingBeforeMobBTick =
+            b->pendingPush.test(mobB->entitySectionIndex);
+        assertBucketInvariants(*b);
+      });
+  mobA2->setPos(4.5, 64.0, 4.5);
+  mobA2->onGround = true;
+
+  World world2;
+  buildStoneFloor(world2, 0, 0);
+  auto mobB2 = std::make_shared<PushObserverLiving>();
+  mobB2->setPos(4.7, 64.0, 4.5);
+  mobB2->onGround = true;
+  mobB = mobB2;
+  world2.addEntity(mobA2);
+  world2.addEntity(mobB2);
+
+  world2.tickEntities();
+  assert(sawPendingBeforeMobBTick);
+  // mobB2 must have received mobA2's push BEFORE mobB2.tick() started.
+  assert(mobB2->entryMotionRevision >= 1u);
+  assert(mobB2->entryDelta.x > 0.01);
+  // mobA2 must have received mobB2's push flushed by end of tickEntities().
+  assert(mobA2->motionRevision >= 2u);
+  assert(mobA2->deltaMovement.x < 0.0);
+  const EntitySectionBucket *b2 =
+      world2.findEntitySectionBucket(mobA2->entitySection);
+  assert(b2 != nullptr);
+  assert(b2->pendingPush.empty());
+  assert(world2.entitySectionStorage().dirtyPushBucketCountForTest() == 0u);
+  assertBucketInvariants(*b2);
+}
+
+void testSoaPushSurvivesCompaction() {
+  World world;
+  buildStoneFloor(world, 0, 0);
+
+  std::vector<std::shared_ptr<PushObserverLiving>> mobs;
+  // First mob triggers pushes onto > 64 mobs, then discards indices 1..40 in postTick
+  // to force EntitySectionBucket::compact() while pendingPush bits are live!
+  auto pusher = std::make_shared<PushObserverLiving>(
+      std::function<void(World &, PushObserverLiving &)>{},
+      [&](World &w, PushObserverLiving &) {
+        const EntitySectionBucket *bucket =
+            w.findEntitySectionBucket(mobs.front()->entitySection);
+        assert(bucket != nullptr);
+        assert(bucket->size() == 80u);
+        assert(!bucket->pendingPush.empty());
+        assert(!bucket->simplePushTarget.overflowWords.empty());
+        assertBucketInvariants(*bucket);
+
+        for (std::size_t i = 1; i <= 40; ++i) {
+          const std::uint64_t revBefore = mobs[i]->motionRevision;
+          const Vec3 velBefore = mobs[i]->deltaMovement;
+          mobs[i]->discard();
+          // Pending push on discarded slot must flush before removal!
+          assert(mobs[i]->motionRevision > revBefore);
+          assert(mobs[i]->deltaMovement.x != velBefore.x ||
+                 mobs[i]->deltaMovement.z != velBefore.z);
+        }
+        // 40 live out of 80 -> compacted below 64 (overflow -> inline) with pendingPush preserved!
+        bucket = w.findEntitySectionBucket(mobs.front()->entitySection);
+        assert(bucket != nullptr);
+        assert(bucket->size() == 40u);
+        assert(bucket->liveCount() == 40u);
+        assert(bucket->pendingPush.overflowWords.empty());
+        assert(!bucket->pendingPush.empty());
+        assertBucketInvariants(*bucket);
+      });
+  pusher->setPos(5.0, 64.0, 5.0);
+  pusher->onGround = true;
+  world.addEntity(pusher);
+  mobs.push_back(pusher);
+
+  for (int i = 1; i < 80; ++i) {
+    auto m = std::make_shared<PushObserverLiving>();
+    m->setPos(5.2, 64.0, 5.0);
+    m->onGround = true;
+    m->skipTravel = true;
+    world.addEntity(m);
+    mobs.push_back(m);
+  }
+
+  world.tickEntities();
+  assert(world.entitySectionStorage().dirtyPushBucketCountForTest() == 0u);
+  const EntitySectionBucket *bucket =
+      world.findEntitySectionBucket(pusher->entitySection);
+  assert(bucket != nullptr);
+  assert(bucket->pendingPush.empty());
+  assertBucketInvariants(*bucket);
+
+  // Every surviving mob (indices 41..79) must have received its exact pending push before its tick!
+  const double expectedPush = std::sqrt(0.2) * 0.05;
+  for (std::size_t i = 41; i < mobs.size(); ++i) {
+    assert(mobs[i]->entryMotionRevision >= 1u);
+    assert(std::abs(mobs[i]->entryDelta.x - expectedPush) < 1e-12);
+  }
+}
+
+void testSoaPushFlushesOnMoveDiscardAndExplode() {
+  World world;
+  buildStoneFloor(world, 0, 0);
+  buildStoneFloor(world, 1, 0);
+
+  std::shared_ptr<PushObserverLiving> mobMove;
+  std::shared_ptr<PushObserverLiving> mobDiscard;
+  std::shared_ptr<PushObserverLiving> mobExplode;
+
+  auto pusher = std::make_shared<PushObserverLiving>(
+      std::function<void(World &, PushObserverLiving &)>{},
+      [&](World &w, PushObserverLiving &) {
+        const EntitySectionBucket *bucket =
+            w.findEntitySectionBucket(mobMove->entitySection);
+        assert(bucket != nullptr);
+        assert(bucket->pendingPush.test(mobMove->entitySectionIndex));
+        assert(bucket->pendingPush.test(mobDiscard->entitySectionIndex));
+        assert(bucket->pendingPush.test(mobExplode->entitySectionIndex));
+
+        // 1. Cross-section setPos (onEntityMove) must flush pendingPush first.
+        const std::uint64_t oldSec = mobMove->entitySection;
+        mobMove->setPos(20.5, 64.0, 5.0);
+        assert(mobMove->entitySection != oldSec);
+        assert(mobMove->motionRevision == 1u);
+        assert(mobMove->deltaMovement.x > 0.0);
+
+        // 2. discard() (eraseAt) must flush pendingPush first.
+        mobDiscard->discard();
+        assert(mobDiscard->motionRevision == 1u);
+        assert(mobDiscard->deltaMovement.x > 0.0);
+
+        // 3. World::explode() far from mobExplode must flush all pending pushes first.
+        assert(bucket->pendingPush.test(mobExplode->entitySectionIndex));
+        w.explode(nullptr, {12.5, 65.0, 12.5}, 1.0f, false);
+        assert(mobExplode->motionRevision == 1u);
+        assert(mobExplode->deltaMovement.x > 0.0);
+        assert(w.entitySectionStorage().dirtyPushBucketCountForTest() == 0u);
+      });
+  pusher->setPos(5.0, 64.0, 5.0);
+  pusher->onGround = true;
+
+  mobMove = std::make_shared<PushObserverLiving>();
+  mobMove->setPos(5.2, 64.0, 5.0);
+  mobMove->onGround = true;
+  mobDiscard = std::make_shared<PushObserverLiving>();
+  mobDiscard->setPos(5.25, 64.0, 5.0);
+  mobDiscard->onGround = true;
+  mobExplode = std::make_shared<PushObserverLiving>();
+  mobExplode->setPos(5.3, 64.0, 5.0);
+  mobExplode->onGround = true;
+
+  world.addEntity(pusher);
+  world.addEntity(mobMove);
+  world.addEntity(mobDiscard);
+  world.addEntity(mobExplode);
+
+  world.tickEntities();
+  assert(world.entitySectionStorage().dirtyPushBucketCountForTest() == 0u);
+  if (const EntitySectionBucket *b =
+          world.findEntitySectionBucket(pusher->entitySection)) {
+    assertBucketInvariants(*b);
+  }
+  if (const EntitySectionBucket *b =
+          world.findEntitySectionBucket(mobMove->entitySection)) {
+    assertBucketInvariants(*b);
+  }
+}
+
+void testRidingTogglesSimplePushTargetAndSlowPath() {
+  World world;
+  buildStoneFloor(world, 0, 0);
+
+  auto mount = std::make_shared<PushObserverLiving>();
+  mount->setPos(4.5, 64.0, 4.5);
+  auto rider = std::make_shared<PushObserverLiving>();
+  rider->setPos(4.7, 64.0, 4.5);
+  auto bystander = std::make_shared<PushObserverLiving>();
+  bystander->setPos(4.8, 64.0, 4.5);
+
+  world.addEntity(mount);
+  world.addEntity(rider);
+  world.addEntity(bystander);
+
+  const EntitySectionBucket *bucket =
+      world.findEntitySectionBucket(mount->entitySection);
+  assert(bucket != nullptr);
+  assert(bucket->simplePushTarget.test(mount->entitySectionIndex));
+  assert(bucket->simplePushTarget.test(rider->entitySectionIndex));
+  assert(bucket->simplePushTarget.test(bystander->entitySectionIndex));
+  assertBucketInvariants(*bucket);
+
+  assert(rider->startRiding(*mount, true));
+  assert(!bucket->simplePushTarget.test(mount->entitySectionIndex));
+  assert(!bucket->simplePushTarget.test(rider->entitySectionIndex));
+  assert(bucket->simplePushTarget.test(bystander->entitySectionIndex));
+  assertBucketInvariants(*bucket);
+
+  // Move rider onto same X/Z as mount, slightly offset so distance check would fire if unguarded.
+  rider->setPos(4.6, 65.0, 4.5);
+  mount->deltaMovement = {};
+  rider->deltaMovement = {};
+  bystander->deltaMovement = {};
+
+  // Bystander (slow path for mount, since mount isVehicle) must NOT push mount,
+  // and mount pushing must NOT push rider (same root vehicle), while bystander IS pushed.
+  bystander->pushEntities(world);
+  assert(mount->deltaMovement.x == 0.0 && mount->deltaMovement.z == 0.0);
+  mount->deltaMovement = {};
+  rider->deltaMovement = {};
+  bystander->deltaMovement = {};
+  mount->pushEntities(world);
+  assert(mount->deltaMovement.x == 0.0 && mount->deltaMovement.z == 0.0);
+  assert(rider->deltaMovement.x == 0.0 && rider->deltaMovement.z == 0.0);
+  assert(bystander->deltaMovement.x > 0.0);
+
+  // Dismounting restores simplePushTarget for both rider and mount immediately.
+  rider->stopRiding();
+  assert(bucket->simplePushTarget.test(mount->entitySectionIndex));
+  assert(bucket->simplePushTarget.test(rider->entitySectionIndex));
+  assertBucketInvariants(*bucket);
+
+  mount->deltaMovement = {};
+  rider->deltaMovement = {};
+  mount->setPos(4.5, 64.0, 4.5);
+  rider->setPos(4.7, 64.0, 4.5);
+  mount->pushEntities(world);
+  assert(mount->deltaMovement.x < 0.0);
+  assert(rider->deltaMovement.x > 0.0);
+}
+
 } // namespace
 
 int main() {
@@ -833,5 +1167,9 @@ int main() {
   testWorldMovePreservesEntityLifecycleCallbacks();
   testSectionStorageFastPathMatchesFallbackOrder();
   testTombstoneAndCompactionPreservesInsertionOrder();
+  testSoaPushIntraTickOrderAndDirectCall();
+  testSoaPushSurvivesCompaction();
+  testSoaPushFlushesOnMoveDiscardAndExplode();
+  testRidingTogglesSimplePushTargetAndSlowPath();
   return 0;
 }

@@ -115,6 +115,24 @@ inline bool aabbIntersectsInline(const Aabb &a, const Aabb &b) noexcept {
   return a.minX < b.maxX && a.maxX > b.minX && a.minY < b.maxY &&
          a.maxY > b.minY && a.minZ < b.maxZ && a.maxZ > b.minZ;
 }
+
+inline bool computePushImpulse(double otherX, double otherZ, double sx,
+                               double sz, double &outDx,
+                               double &outDz) noexcept {
+  const double dx = otherX - sx;
+  const double dz = otherZ - sz;
+  const double distMax = std::max(std::abs(dx), std::abs(dz));
+  if (distMax < 0.01)
+    return false;
+  // 原版语义：s = sqrt(distMax)，inv = min(1.0, 1.0 / s)，
+  // (dx / s) * inv * 0.05 = dx * (distMax <= 1.0 ? 0.05 / sqrt(distMax) : 0.05 / distMax)，
+  // 将 3 次双精度除法降为 1 次（且 distMax > 1.0 时免除 sqrt）。
+  const double scale =
+      (distMax <= 1.0) ? (0.05 / std::sqrt(distMax)) : (0.05 / distMax);
+  outDx = dx * scale;
+  outDz = dz * scale;
+  return true;
+}
 } // namespace
 
 std::vector<Entity *> World::entitiesIn(const Aabb &box) const {
@@ -231,66 +249,136 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
                               bool selfCanReceivePush, bool selfPassenger,
                               const Entity *selfRoot, double sx, double sz,
                               double &selfAccX, double &selfAccZ,
-                              bool &anySelfPush) const {
+                              bool &anySelfPush) {
   int crammingCount = 0;
-  auto scanBucket = [&](const EntitySectionBucket &bucket) {
+  auto &storage = entityManager_->storage();
+  if (storage.empty() || storage.totalPushables() == 0u)
+    return 0;
+  const bool deferTargetPush = inTickEntities_;
+  auto scanBucket = [&](EntitySectionBucket &bucket) {
     if (bucket.active.empty() || bucket.pushable.empty())
       return;
     const std::size_t words = bucket.wordCount();
     const Aabb *boxes = bucket.boxes.data();
+    const EntitySectionBucket::PosXZ *posXZ = bucket.posXZ.data();
+    EntitySectionBucket::PushDeltaXZ *pendingDelta =
+        bucket.pendingPushDelta.data();
     Entity *const *entities = bucket.entities.data();
+    const bool isSelfBucket = (&bucket == self.sectionBucket_);
+    const std::size_t selfIdx = self.entitySectionIndex;
+    const std::size_t selfWord =
+        (isSelfBucket && selfIdx < bucket.size()) ? (selfIdx >> 6u)
+                                                  : ~std::size_t{0};
+    const std::uint64_t selfMask =
+        (selfWord != ~std::size_t{0}) ? ~(1ull << (selfIdx & 63u)) : ~0ull;
+    bool bucketAddedPendingPush = false;
+
     for (std::size_t w = 0; w < words; ++w) {
-      std::uint64_t word = bucket.active.wordAt(w) & bucket.pushable.wordAt(w);
-      while (word != 0ull) {
-        const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
-        word &= (word - 1ull);
-        const std::size_t idx = (w << 6u) | bit;
-        if (!aabbIntersectsInline(boxes[idx], box))
-          continue;
-        Entity *other = entities[idx];
-        if (!other || other == &self)
-          continue;
-        // Player spectators may be toggled directly without syncSectionPushable.
-        // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
-        if (other->isPlayer() && !other->isPushable())
-          continue;
-        const bool otherPassenger = other->isPassenger();
-        if (!otherPassenger)
+      std::uint64_t activePush =
+          bucket.active.wordAt(w) & bucket.pushable.wordAt(w);
+      if (w == selfWord)
+        activePush &= selfMask;
+      if (activePush == 0ull)
+        continue;
+      std::uint64_t fastWord = activePush & bucket.simplePushTarget.wordAt(w);
+      std::uint64_t slowWord = activePush & ~fastWord;
+      if (applyPush) {
+        std::uint64_t pushedMask = 0ull;
+        while (fastWord != 0ull) {
+          const unsigned bit = static_cast<unsigned>(std::countr_zero(fastWord));
+          fastWord &= (fastWord - 1ull);
+          const std::size_t idx = (w << 6u) | bit;
+          if (!aabbIntersectsInline(boxes[idx], box))
+            continue;
           ++crammingCount;
-        if (!applyPush || other->noPhysics)
-          continue;
-        if ((selfPassenger || otherPassenger) &&
-            selfRoot == &other->getRootVehicle())
-          continue;
-        double dx = other->position.x - sx;
-        double dz = other->position.z - sz;
-        double distMax = std::max(std::abs(dx), std::abs(dz));
-        if (distMax < 0.01)
-          continue;
-        distMax = std::sqrt(distMax);
-        dx /= distMax;
-        dz /= distMax;
-        double inv = 1.0 / distMax;
-        if (inv > 1.0)
-          inv = 1.0;
-        dx *= inv * 0.05;
-        dz *= inv * 0.05;
-        if (selfCanReceivePush) {
-          selfAccX -= dx;
-          selfAccZ -= dz;
-          anySelfPush = true;
+          double dx = 0.0;
+          double dz = 0.0;
+          if (!computePushImpulse(posXZ[idx].x, posXZ[idx].z, sx, sz, dx, dz))
+            continue;
+          if (selfCanReceivePush) {
+            selfAccX -= dx;
+            selfAccZ -= dz;
+            anySelfPush = true;
+          }
+          if (deferTargetPush) {
+            pendingDelta[idx].x += dx;
+            pendingDelta[idx].z += dz;
+            pushedMask |= (1ull << bit);
+          } else {
+            Entity *other = entities[idx];
+            other->deltaMovement.x += dx;
+            other->deltaMovement.z += dz;
+            ++other->motionRevision;
+          }
         }
-        if (!other->isVehicle()) {
-          other->deltaMovement.x += dx;
-          other->deltaMovement.z += dz;
-          ++other->motionRevision;
+        if (pushedMask != 0ull) {
+          bucket.pendingPush.orWord(w, pushedMask);
+          bucketAddedPendingPush = true;
+        }
+        while (slowWord != 0ull) {
+          const unsigned bit = static_cast<unsigned>(std::countr_zero(slowWord));
+          slowWord &= (slowWord - 1ull);
+          const std::size_t idx = (w << 6u) | bit;
+          if (!aabbIntersectsInline(boxes[idx], box))
+            continue;
+          Entity *other = entities[idx];
+          if (!other || other == &self)
+            continue;
+          // Player spectators may be toggled directly without syncSectionPushable.
+          // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
+          if (other->isPlayer() && !other->isPushable())
+            continue;
+          const bool otherPassenger = other->isPassenger();
+          if (!otherPassenger)
+            ++crammingCount;
+          if (other->noPhysics)
+            continue;
+          if ((selfPassenger || otherPassenger) &&
+              selfRoot == &other->getRootVehicle())
+            continue;
+          double dx = 0.0;
+          double dz = 0.0;
+          if (!computePushImpulse(other->position.x, other->position.z, sx, sz,
+                                  dx, dz))
+            continue;
+          if (selfCanReceivePush) {
+            selfAccX -= dx;
+            selfAccZ -= dz;
+            anySelfPush = true;
+          }
+          if (!other->isVehicle()) {
+            other->deltaMovement.x += dx;
+            other->deltaMovement.z += dz;
+            ++other->motionRevision;
+          }
+        }
+      } else {
+        while (fastWord != 0ull) {
+          const unsigned bit = static_cast<unsigned>(std::countr_zero(fastWord));
+          fastWord &= (fastWord - 1ull);
+          const std::size_t idx = (w << 6u) | bit;
+          if (aabbIntersectsInline(boxes[idx], box))
+            ++crammingCount;
+        }
+        while (slowWord != 0ull) {
+          const unsigned bit = static_cast<unsigned>(std::countr_zero(slowWord));
+          slowWord &= (slowWord - 1ull);
+          const std::size_t idx = (w << 6u) | bit;
+          if (!aabbIntersectsInline(boxes[idx], box))
+            continue;
+          Entity *other = entities[idx];
+          if (!other || other == &self)
+            continue;
+          if (other->isPlayer() && !other->isPushable())
+            continue;
+          if (!other->isPassenger())
+            ++crammingCount;
         }
       }
     }
+    if (bucketAddedPendingPush)
+      storage.markDirtyPushBucket(bucket);
   };
-  const auto &storage = entityManager_->storage();
-  if (storage.empty() || storage.totalPushables() == 0u)
-    return 0;
   const int xMin = blockToSection(box.minX - 2.0);
   const int yMin = blockToSection(box.minY - 4.0);
   const int zMin = blockToSection(box.minZ - 2.0);
@@ -302,7 +390,7 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
     scanBucket(*self.sectionBucket_);
     return crammingCount;
   }
-  storage.forEachAccessibleNonEmptySection(box, scanBucket);
+  storage.forEachAccessibleNonEmptySectionMut(box, scanBucket);
   return crammingCount;
 }
 std::vector<Entity *> World::entitiesInSectionRange(int minX, int maxX, int minZ,
@@ -518,6 +606,7 @@ void tickPassengerEntity(World &world, Entity &vehicle, Entity &passenger) {
            static_cast<int>(std::floor(passenger.position.y)),
            static_cast<int>(std::floor(passenger.position.z))}))
     return;
+  passenger.flushPendingSectionPush();
   const Vec3 previousPosition = passenger.position;
   passenger.setOldPosAndRot();
   ++passenger.tickCount;
@@ -534,6 +623,15 @@ void tickPassengerEntity(World &world, Entity &vehicle, Entity &passenger) {
 } // namespace
 
 void World::tickEntities() {
+  struct TickEntitiesGuard {
+    World &world;
+    bool prev;
+    ~TickEntitiesGuard() {
+      world.entityManager_->flushAllPendingPushes();
+      world.inTickEntities_ = prev;
+    }
+  } guard{*this, inTickEntities_};
+  inTickEntities_ = true;
   entityManager_->tickList().forEach([this](Entity &entity) {
     if (entity.isRemoved())
       return;
@@ -558,6 +656,7 @@ void World::tickEntities() {
              static_cast<int>(std::floor(entity.position.y)),
              static_cast<int>(std::floor(entity.position.z))}))
       return;
+    entityManager_->flushPendingPush(entity);
     const Vec3 previousPosition = entity.position;
     entity.setOldPosAndRot();
     ++entity.tickCount;

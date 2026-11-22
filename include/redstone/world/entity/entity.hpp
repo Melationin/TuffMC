@@ -483,6 +483,10 @@ public:
   }
   void push(const Vec3 &value);
   virtual void push(Entity &entity);
+  void flushPendingSectionPush() noexcept {
+    if (levelCallback_ != nullptr)
+      levelCallback_->flushPendingPush(*this);
+  }
   void igniteForSeconds(float seconds);
   void igniteForTicks(int ticks);
   virtual int getFireImmuneTicks() const { return 1; }
@@ -583,7 +587,11 @@ protected:
   // 以下内联同步方法用于原位更新 `EntitySectionBucket` 中的 SOA 缓存与全局计数：
   void syncSectionPushable() noexcept {
     if (levelCallback_ != nullptr)
-      levelCallback_->syncEntityPushable(*this);
+      levelCallback_->syncEntityPushState(*this);
+  }
+  void syncSectionPushState() noexcept {
+    if (levelCallback_ != nullptr)
+      levelCallback_->syncEntityPushState(*this);
   }
   void syncSectionHardCollider() noexcept {
     if (levelCallback_ != nullptr)
