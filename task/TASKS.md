@@ -4657,3 +4657,35 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 未把 `Item` 73 项 `ItemBehaviorKind` 全部拆成虚子类，未改造世界生成 `DensityFunction`/`SurfaceRules`/`ConfiguredFeature` 的枚举分发表（属于面向热路径的零虚表设计），未实现通用 `AbstractContainerMenu` 菜单体系与完整 `DataComponentType` 注册表编解码器。
 
 实现提交：`db2b396`。
+
+
+### 2026-11-22：`ItemBehaviours` 零虚表分发表、`Entity` OOP 分目录重组与基准对照
+
+**范围**
+
+1. **`Item` 零虚表静态函数指针表**：在 `Item` 新增 `ItemBehaviours`（`useOn`、`use`，带 `static_assert(!std::is_polymorphic_v<Item>)`），注册期一次性绑定，彻底移除 `item_use.cpp` 中的运行期 `switch (item->behavior())` 及矿车/船/桶/展示框等字符串/子串特判。
+2. **`Entity` 标准 C++ OOP 继承与按类分目录**：按实体类别拆分至 `world/entity/{mob,vehicle,projectile,decoration,item}/`（保留原顶层转发头文件兼容），构建 `PathfinderMob`/`AgeableMob`/`Animal`/`CatOcelot`/`WaterAnimal`/`AgeableWaterCreature`/`WanderingTrader`/`Monster`/`Zombie`/`Spider`/`Piglin`/`Slime`/`MagmaCube` 以及 `Raft`/`ChestRaft`/`GlowItemFrame` 真实子类，消除 `Mob` 基类物种行为 `if` 分支；高频热路径虚调用标明 `// TODO(perf)`。
+
+**源码依据**
+
+- `net/minecraft/world/item/{Item,BucketItem,MinecartItem,BoatItem,ItemFrameItem}.java`
+- `net/minecraft/world/entity/{PathfinderMob,AgeableMob,animal/*,monster/*,npc/WanderingTrader,vehicle/*,decoration/*}.java`
+
+**改动文件**
+
+- `include/redstone/world/item/item.hpp`、`src/world/item/{items,item_use}.cpp`、`tests/item_tests.cpp`
+- 新增子目录 `include/redstone/world/entity/{mob,vehicle,projectile,decoration,item}/` 与 `src/world/entity/{mob,vehicle,projectile,decoration,item}/`；更新 `CMakeLists.txt`、`include/redstone/world/entity/{entity,living_entity,mob,vehicles,projectiles,decorative_entities}.hpp`、`src/world/entity/{mob,entity_codec_general,entity_section_manager,world_entities}.cpp`、`tests/{entity_stage2,entity_codec}_tests.cpp`。
+
+**测试、构建与基准对照**
+
+- WSL2 Release `-O3` + `jemalloc` 全量构建通过（0 警告），CTest **75/75（100%）通过**。
+- 与改动前基线 `4e10a89` 同机交错 A/B 对跑（Release + `jemalloc`）：
+  - **世吞**（800×83×800 投影 `7ad76ac2...`，1000 tick，4 个检查点指纹 100% 逐位一致）：干态 `mean_ms` `3.658 -> 2.759 ms`（**-24.6%**）；双层光照 `mean_ms` `4.233 -> 3.071 ms`（**-27.5%**）。
+  - **实体挤压**（`creeper_cram_bench`，CPU 2，2 轮交错）：纯苦力怕 `N=1000` `median_ms` `10.87 -> 10.40 ms`（**-4.3%**），`N=0`（500 不可推）`0.661 -> 0.599 ms`（**-9.4%**），无性能回退。
+- 结论范围：26.1 源码对照 + C++ 回归测试 + 离线 A/B 基准；本轮未运行外部真实 26.1 服务端在线差分。
+
+**明确没有做**
+
+- 未实施 `// TODO(perf)` 的热路径去虚化/分桶批处理优化，未拆分 88 种生物的纯数值空壳子类。
+
+实现提交：`225faf6`。
