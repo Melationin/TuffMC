@@ -4588,3 +4588,38 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 未做真实 26.1 服务端差分；结论为源码对照 + C++ 回归。
 
 实现提交：`792c5ff`；默认同步生成光照提交：`b55e58f`。
+
+
+## 2026-11-22 实体生命周期/区段存储 26.1 对齐与爆炸/区块热路径优化
+
+**范围**
+
+1. 将 `BlockSection` 压缩存储位宽收窄为 2 的幂（1/2/4/8/16 bit），消除 `BlockSection::get(int)` 与光照视图中的分支和运行时除法。
+2. 新增栈驻留 `LocalSectionCache<NX, NY, NZ>` 与 `BlockCollisionKind::Dynamic`（对齐 26.1 `hasDynamicShape()`，标记 `moving_piston`），优化实体空气跳过、爆炸射线采集、`seenPercent` 与方块破坏（`radius <= 4.0f` 栈上 2-bit `Explosion2BitCache` 共用于三阶段）。
+3. 对齐 26.1 原版实体生命周期与索引架构：新增 `EntitySectionManager`（`EntityInLevelCallback` 即时 `onMove`/`onRemove`）、`EntitySectionStorage`（`flat_hash_map` + `sectionIds_` + 64 位列非空 Y 掩码 + 全局 `totalHardColliders_`/`totalPushables_` 计数）、`EntityTickList`（双缓冲 CoW 保序活跃列表），并在 `EntitySectionBucket` 中实现严格保序的 O(1) 墓碑删除 + 50% 空洞阈值延迟压缩。
+
+**源码依据**
+
+- `net/minecraft/world/level/entity/PersistentEntitySectionManager.java`（`Callback.onMove` / `Callback.onRemove`）、`EntitySectionStorage.java`、`EntitySection.java`、`EntityTickList.java`、`net/minecraft/util/ClassInstanceMultiMap.java`、`net/minecraft/world/entity/Entity.java`（`setPosRaw` / `setRemoved`）。
+- `net/minecraft/world/level/ServerExplosion.java`、`net/minecraft/world/level/block/piston/MovingPistonBlock.java`（`hasDynamicShape`）。
+
+**改动文件**
+
+- 新增：`include/redstone/world/chunk/local_section_cache.hpp`、`include/redstone/world/entity/entity_section_manager.hpp`、`src/world/entity/entity_section_manager.cpp`。
+- 区块存储与光照：`include/redstone/world/chunk/chunk_section.hpp`、`src/world/chunk/chunk_section.cpp`、`include/redstone/world/light/optical.hpp`、`src/world/light/common.cpp`、`src/world/level/chunk_map.cpp`。
+- 碰撞与爆炸：`include/redstone/world/block/block.hpp`、`src/core/shapes.cpp`、`src/world/block/state.cpp`、`src/world/entity/explosion.cpp`、`src/world/entity/inside_block_effects.cpp`、`src/world/entity/internal.hpp`。
+- 实体生命周期与世界：`include/redstone/world/entity/entity.hpp`、`include/redstone/world/level/engine.hpp`、`src/world/entity/entity_base.cpp`、`src/world/entity/simple_entities.cpp`、`src/world/entity/world_entities.cpp`、`src/world/level/chunk_storage.cpp`、`src/world/level/random_tick_world.cpp`、`CMakeLists.txt`、`benchmarks/tick_benchmark.cpp`。
+- 测试：`tests/engine_tests.cpp`、`tests/light_tests.cpp`、`tests/entity_core_tests.cpp`。
+
+**测试与构建**
+
+- WSL2 Release + `jemalloc` 全量构建通过（0 警告），完整 CTest **73/73 通过**（含新增的即时 `onMove`/`onRemove`、`EntityTickList` CoW、`World` 移动后回调保持、`forEachAccessibleNonEmptySection` 快慢路径同序性、墓碑删除与延迟压缩严格保序单测）。
+- 32×32×32 TNT 爆炸 175 ticks 压测（`jemalloc`，`max_entities=30632`，`remaining_tnt=0`）：`--lighting` 由 20.92s 降至 **2.175s 最快 / 2.232s 中位**（峰值 5t MSPT 124.6–133.0 ms/t），`--no-lighting` **1.984s 最快 / 2.065s 中位**。
+- 结论范围：源码对照 26.1 + C++ 回归测试通过；本轮未运行真实 26.1 服务端差分测试。
+
+**明确没有做**
+
+- 未重构 `World::entities` 公开所有权向量接口（保持 17 个测试文件兼容，移除后在 `tickEntities()` 末尾惰性压缩）。
+- 未修改 `World::readSectionCell`（仍调用 `visitSectionStorage`）、未实现 `/fill` 指令、未添加 `SO_REUSEADDR`。
+
+实现提交：`6977109`。
