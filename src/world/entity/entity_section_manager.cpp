@@ -700,6 +700,9 @@ void EntitySectionManager::syncEntityPushable(Entity &entity) noexcept {
 }
 
 void EntitySectionManager::syncEntityPushState(Entity &entity) noexcept {
+  if (entity.isPlayer() && world_ != nullptr) {
+    world_->onPlayerSpectatorChanged(entity);
+  }
   if (entity.sectionBucket_ != nullptr &&
       entity.entitySectionIndex < entity.sectionBucket_->size()) {
     EntitySectionBucket &bucket = *entity.sectionBucket_;
@@ -724,6 +727,11 @@ void EntitySectionManager::syncEntityHardCollider(Entity &entity) noexcept {
                      EntitySectionFlag::HardCollider,
                      entity.canBeCollidedWith());
   }
+}
+
+void EntitySectionManager::onPlayerMoved(Entity &entity) noexcept {
+  if (world_ != nullptr)
+    world_->onPlayerMoved(entity);
 }
 
 void EntitySectionManager::flushPendingPush(Entity &entity) noexcept {

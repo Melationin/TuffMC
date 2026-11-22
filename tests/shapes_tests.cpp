@@ -1,5 +1,8 @@
 #include "redstone/core/shapes.hpp"
+#include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/entity/entity.hpp"
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 using namespace redstone;
 void require(bool c, const char *s) {
@@ -243,6 +246,174 @@ int main() {
                   false, false, "snow layer 1");
       checkParity(Blocks::SNOW.defaultState().with("layers", "8"),
                   false, false, "snow layer 8");
+    }
+
+    // VoxelShape SBO tests.
+    {
+      VoxelShape empty;
+      require(empty.empty() && empty.size() == 0 && !empty.usesHeap(),
+              "empty VoxelShape stays inline");
+      empty.reserve(2);
+      require(!empty.usesHeap(), "reserve(2) on inline VoxelShape is a no-op");
+
+      VoxelShape one;
+      one.push_back({0, 0, 0, 16, 8, 16});
+      require(one.size() == 1 && !one.usesHeap(),
+              "1-box VoxelShape stays inline");
+      require(one.front() == one[0] && one.back() == one[0],
+              "1-box front/back match");
+
+      VoxelShape two{{0, 0, 0, 8, 8, 8}, {8, 8, 8, 16, 16, 16}};
+      require(two.size() == 2 && !two.usesHeap(),
+              "2-box VoxelShape stays inline");
+      require(two.front() == (ShapeBox{0, 0, 0, 8, 8, 8}) &&
+                  two.back() == (ShapeBox{8, 8, 8, 16, 16, 16}),
+              "2-box inline values preserved");
+
+      VoxelShape copyInline = two;
+      require(!copyInline.usesHeap() && copyInline == two,
+              "inline copy preserves values without heap");
+      VoxelShape moveInline = std::move(copyInline);
+      require(!moveInline.usesHeap() && moveInline == two,
+              "inline move preserves values without heap");
+
+      two.emplace_back(1, 2, 3, 4, 5, 6);
+      require(two.size() == 3 && two.usesHeap(),
+              "3rd box transitions VoxelShape to heap");
+      require(two[0] == (ShapeBox{0, 0, 0, 8, 8, 8}) &&
+                  two[1] == (ShapeBox{8, 8, 8, 16, 16, 16}) &&
+                  two[2] == (ShapeBox{1, 2, 3, 4, 5, 6}),
+              "overflow preserves first two boxes and 3rd box");
+
+      double sumX1 = 0.0;
+      for (const ShapeBox &b : two)
+        sumX1 += b.x1;
+      require(sumX1 == 28.0 && two.cbegin() + 3 == two.cend() &&
+                  two.data() == &two[0],
+              "VoxelShape iterators and data() work across heap");
+
+      VoxelShape copyHeap = two;
+      require(copyHeap.usesHeap() && copyHeap == two,
+              "heap copy preserves values");
+      VoxelShape assignInline;
+      assignInline.push_back({0, 0, 0, 1, 1, 1});
+      copyHeap = assignInline;
+      require(!copyHeap.usesHeap() && copyHeap == assignInline,
+              "assigning inline to heap VoxelShape clears heap");
+
+      copyHeap = two;
+      require(copyHeap.usesHeap() && copyHeap == two,
+              "assigning heap to inline VoxelShape works");
+      copyHeap.clear();
+      require(copyHeap.empty() && copyHeap.size() == 0 && !copyHeap.usesHeap(),
+              "clear() resets heap VoxelShape back to inline");
+
+      VoxelShape large;
+      for (int i = 0; i < 300; ++i)
+        large.emplace_back(0, 0, 0, static_cast<double>(i + 1), 16, 16);
+      require(large.usesHeap() && large.size() == 300 &&
+                  large.back().x1 == 300.0,
+              "VoxelShape supports >254 boxes via kOverflowCount");
+    }
+
+    // World::isLoaded(pos, outChunk) and World::getBlockInChunk tests.
+    {
+      World cw;
+      cw.loadChunk(0, 0);
+      cw.rawSetBlock({3, 64, 5}, defaultState("smooth_stone"));
+      cw.rawSetBlock({3, 65, 5}, defaultState("oak_slab").with("type", "top"));
+
+      const WorldChunk *cChunk = nullptr;
+      WorldChunk *mChunk = nullptr;
+      require(cw.isLoaded({3, 64, 5}, cChunk) && cChunk != nullptr,
+              "const isLoaded returns true and chunk for loaded in-bounds pos");
+      require(cw.isLoaded({3, 64, 5}, mChunk) && mChunk == cChunk,
+              "mutable isLoaded returns true and matching chunk");
+
+      require(cChunk->getBlock({3, 64, 5}) == cw.getBlock({3, 64, 5}),
+              "chunk->getBlock matches World::getBlock for stone");
+      require(cChunk->getBlock({3, 65, 5}) == cw.getBlock({3, 65, 5}),
+              "chunk->getBlock matches World::getBlock for slab");
+      require(cChunk->getBlock({3, 128, 5}) == cw.getBlock({3, 128, 5}) &&
+                  cChunk->getBlock({3, 128, 5}).isAir(),
+              "chunk->getBlock matches World::getBlock for air section");
+      require(cChunk->getBlock({3, cw.minY() - 1, 5}).isAir() &&
+                  cChunk->getBlock({3, cw.maxY(), 5}).isAir(),
+              "chunk->getBlock returns air out of Y bounds");
+
+      const WorldChunk *missingConst = cChunk;
+      WorldChunk *missingMut = mChunk;
+      require(!cw.isLoaded({32, 64, 5}, missingConst) && missingConst == nullptr,
+              "const isLoaded resets outChunk to nullptr for unloaded chunk");
+      require(!cw.isLoaded({32, 64, 5}, missingMut) && missingMut == nullptr,
+              "mutable isLoaded resets outChunk to nullptr for unloaded chunk");
+      require(!cw.isLoaded({3, cw.minY() - 1, 5}, cChunk) && cChunk == nullptr,
+              "isLoaded resets outChunk to nullptr when Y < minY");
+      require(!cw.isLoaded({3, cw.maxY(), 5}, mChunk) && mChunk == nullptr,
+              "isLoaded resets outChunk to nullptr when Y >= maxY");
+    }
+
+    // World::findSupportingBlock tightened bounds tests.
+    {
+      World sw;
+      for (int cx = -1; cx <= 1; ++cx)
+        for (int cz = -1; cz <= 1; ++cz)
+          sw.loadChunk(cx, cz);
+
+      auto testEntity = std::make_shared<ItemEntity>(sw, Vec3{4.5, 65.0, 4.5},
+                                                     itemStack("stone", 1));
+      auto boxAt = [](double x, double y, double z, double halfW = 0.3) {
+        return Aabb{x - halfW, y - 1.0e-6, z - halfW,
+                    x + halfW, y,          z + halfW};
+      };
+
+      // 1. Standing on full cube.
+      sw.rawSetBlock({4, 64, 4}, defaultState("smooth_stone"));
+      testEntity->setPos({4.5, 65.0, 4.5});
+      require(sw.findSupportingBlock(*testEntity, boxAt(4.5, 65.0, 4.5)) ==
+                  std::optional<Pos>{Pos{4, 64, 4}},
+              "findSupportingBlock finds full cube directly below");
+
+      // 2. Standing on edge of a slab.
+      sw.rawSetBlock({4, 64, 4}, airState());
+      sw.rawSetBlock({4, 64, 4}, defaultState("oak_slab").with("type", "bottom"));
+      testEntity->setPos({3.8, 64.5, 4.5});
+      require(sw.findSupportingBlock(*testEntity, boxAt(3.8, 64.5, 4.5)) ==
+                  std::optional<Pos>{Pos{4, 64, 4}},
+              "findSupportingBlock finds bottom slab when standing on its edge");
+
+      // 3. Standing on fence / wall (1.5-block tall collision at y - 1).
+      sw.rawSetBlock({4, 64, 4}, airState());
+      sw.rawSetBlock({4, 63, 4}, defaultState("oak_fence"));
+      testEntity->setPos({4.5, 64.5, 4.5});
+      require(sw.findSupportingBlock(*testEntity, boxAt(4.5, 64.5, 4.5)) ==
+                  std::optional<Pos>{Pos{4, 63, 4}},
+              "findSupportingBlock finds fence at y - 1 via 1.5-block collision");
+
+      // 4. Standing on minY_ bedrock (y0 < minY_ must still inspect y == minY_).
+      sw.rawSetBlock({4, sw.minY(), 4}, defaultState("bedrock"));
+      testEntity->setPos({4.5, static_cast<double>(sw.minY() + 1), 4.5});
+      require(sw.findSupportingBlock(
+                  *testEntity,
+                  boxAt(4.5, static_cast<double>(sw.minY() + 1), 4.5)) ==
+                  std::optional<Pos>{Pos{4, sw.minY(), 4}},
+              "findSupportingBlock finds block at minY_ even when y0 < minY_");
+
+      // 5. Standing on moving piston.
+      sw.rawSetBlock({6, 64, 6}, defaultState("moving_piston"));
+      auto pistonBe = std::make_shared<PistonMovingBlockEntity>();
+      pistonBe->pos = {6, 64, 6};
+      pistonBe->movedState = defaultState("smooth_stone");
+      pistonBe->direction = Direction::Up;
+      pistonBe->extending = true;
+      pistonBe->source = false;
+      pistonBe->progress = 0.5f;
+      pistonBe->progressO = 0.5f;
+      sw.setPistonEntity({6, 64, 6}, pistonBe);
+      testEntity->setPos({6.5, 64.5, 6.5});
+      require(sw.findSupportingBlock(*testEntity, boxAt(6.5, 64.5, 6.5)) ==
+                  std::optional<Pos>{Pos{6, 64, 6}},
+              "findSupportingBlock finds moving piston at current progress");
     }
     std::cout << "shape tests passed\n";
     return 0;

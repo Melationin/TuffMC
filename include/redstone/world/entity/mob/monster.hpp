@@ -5,9 +5,16 @@
 namespace redstone {
 
 /// 敌对怪物基类。
+// TODO: RangedBowAttackGoal (Skeleton/Bogged/Stray/Parched), CrossbowAttackGoal (Pillager),
+// Witch potion AI, Blaze fireball AI, Enderman teleport/stare AI, Spider wall-climbing
 class Monster : public PathfinderMob {
 public:
   explicit Monster(std::string_view typeId);
+
+  float getWalkTargetValue(World &world, Pos pos) const override;
+
+protected:
+  void registerGoals() override;
 };
 
 /// 僵尸家族（`zombie`、`drowned`、`husk`、`zombie_villager`、`zombified_piglin`），
@@ -27,6 +34,63 @@ public:
                                EntitySpawnReason reason) override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  void registerGoals() override;
+};
+
+/// 溺尸（`minecraft:drowned`），对应 26.1 `Drowned.checkSpawnObstruction`：允许在液体内生成。
+class Drowned final : public Zombie {
+public:
+  explicit Drowned(std::string_view typeId = "minecraft:drowned");
+
+  bool checkSpawnObstruction(World &world) const override;
+};
+
+/// 苦力怕实体（`minecraft:creeper`），持有蓄力膨胀状态、闪电充能/打火石引燃槽位与自爆逻辑。
+class Creeper final : public Monster {
+public:
+  static constexpr std::uint8_t kDataSwellDirId = 16;
+  static constexpr std::uint8_t kDataIsPoweredId = 17;
+  static constexpr std::uint8_t kDataIsIgnitedId = 18;
+
+  explicit Creeper(std::string_view typeId = "minecraft:creeper");
+
+  void tick(World &world) override;
+  int getMaxFallDistance() const override;
+  bool causeFallDamage(World &world, double distance, float damageMultiplier,
+                       DamageKind kind) override;
+  void setTarget(std::shared_ptr<LivingEntity> target) override;
+  bool doHurtTarget(World &world, Entity &target) override;
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+  int getSwellDir() const { return entityData_.get<int>(kDataSwellDirId); }
+  void setSwellDir(int dir) { entityData_.set(kDataSwellDirId, dir); }
+  bool isPowered() const { return entityData_.get<bool>(kDataIsPoweredId); }
+  void setPowered(bool value) { entityData_.set(kDataIsPoweredId, value); }
+  bool isIgnited() const { return entityData_.get<bool>(kDataIsIgnitedId); }
+  void ignite() { entityData_.set(kDataIsIgnitedId, true); }
+
+  int swell() const noexcept { return swell_; }
+  int oldSwell() const noexcept { return oldSwell_; }
+  int maxSwell() const noexcept { return maxSwell_; }
+  void setMaxSwell(int value) noexcept { maxSwell_ = value; }
+  int explosionRadius() const noexcept { return explosionRadius_; }
+  void setExplosionRadius(int value) noexcept { explosionRadius_ = value; }
+
+protected:
+  void registerGoals() override;
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+private:
+  void explodeCreeper(World &world);
+
+  int oldSwell_ = 0;
+  int swell_ = 0;
+  int maxSwell_ = 30;
+  int explosionRadius_ = 3;
 };
 
 /// 蜘蛛实体（`minecraft:spider`），覆写 `finalizeSpawn` 以支持 1% 概率生成骷髅骑士。

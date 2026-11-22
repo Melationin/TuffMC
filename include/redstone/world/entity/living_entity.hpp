@@ -126,8 +126,18 @@ public:
   void setItemSlot(EquipmentSlot slot, ItemStack stack);
   int armorValue() const;
 
-  void setSpeed(float value) noexcept { speed_ = value; }
+  virtual void setSpeed(float value) noexcept { speed_ = value; }
   float speed() const noexcept { return speed_; }
+
+  bool hasLineOfSight(World &world, const Entity &target) const;
+  bool canBeSeenByAnyone() const { return !isSpectator() && isAlive(); }
+  virtual bool canBeSeenAsEnemy() const {
+    return canBeSeenByAnyone();
+  }
+  virtual bool canAttack(World &world, const LivingEntity &target) const;
+  virtual bool canAttack(const LivingEntity &target) const {
+    return target.canBeSeenAsEnemy();
+  }
 
   /// 对应 `LivingEntity.isEffectiveAi`：`Mob` 在 `NoAI` 时返回 false，
   /// 从而跳过 `serverAiStep`（与 26.1 一致：`NoAI` 生物不推进 `noActionTime`）。
@@ -188,6 +198,21 @@ public:
   /// 对应 `LivingEntity.yHeadRot` / `yHeadRotO`；构造与载入时对齐到 `yaw`。
   float yHeadRot = 0.0f;
   float yHeadRotO = 0.0f;
+  /// 对应 `LivingEntity.yBodyRot` / `yBodyRotO`；供 `BodyRotationControl` 同步躯干朝向。
+  float yBodyRot = 0.0f;
+  float yBodyRotO = 0.0f;
+
+  std::shared_ptr<LivingEntity> lastHurtByMob() const noexcept {
+    auto locked = lastHurtByMob_.lock();
+    if (locked && locked->isRemoved())
+      return nullptr;
+    return locked;
+  }
+  void setLastHurtByMob(const std::shared_ptr<LivingEntity> &attacker) noexcept {
+    lastHurtByMob_ = attacker;
+    lastHurtByMobTimestamp_ = tickCount;
+  }
+  int lastHurtByMobTimestamp() const noexcept { return lastHurtByMobTimestamp_; }
 
 protected:
   void onSyncedDataUpdated(std::uint8_t id) override;
@@ -249,6 +274,8 @@ protected:
   float cachedHealth_ = 1.0f;
   float speed_ = 0.1f;
   int lastHurtByPlayerMemoryTime_ = 0;
+  std::weak_ptr<LivingEntity> lastHurtByMob_;
+  int lastHurtByMobTimestamp_ = 0;
 };
 
 } // namespace redstone

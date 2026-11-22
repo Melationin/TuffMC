@@ -553,6 +553,8 @@ public:
       world->entityTrackingBroadcastObserver = {};
       world->entityAddedObserver = {};
       world->entityRemovedObserver = {};
+      world->entityTakenObserver = {};
+      world->entityEventObserver = {};
       world->explosionObserver = {};
       world->fallingBlockLandObserver = {};
       world->weatherEventObserver = {};
@@ -1454,6 +1456,14 @@ int runServer(int argc, char **argv) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
                 c->session.sendTakeItemEntity(collectorId, targetId, amount);
+                writer.submit(c, c->session.takeOutputItems());
+              }
+          };
+      targetWorld.entityEventObserver =
+          [&, wp](int entityId, std::uint8_t eventId) {
+            for (auto &c : connections)
+              if (!c->dead && &c->session.world() == wp) {
+                c->session.sendEntityEvent(entityId, eventId);
                 writer.submit(c, c->session.takeOutputItems());
               }
           };

@@ -91,6 +91,7 @@ public:
     return playerEntity_;
   }
   void sendTakeItemEntity(int collectorId, int targetId, int amount);
+  void sendEntityEvent(int entityId, std::uint8_t eventId);
   // 仅用于受管加载票世界（ticketed-world）：该指针在 Session 生命周期内归服务端所有。
   // 离线投影会话保持不设置，从而沿用旧版空的 set_time 映射语义。
   void setWorldClockSource(const WorldClocks &, bool advanceTime);
@@ -207,6 +208,7 @@ private:
   void acknowledge(int sequence);
   void sendBlockUpdate(Pos);
   void setSlot(int slot, ItemStack stack);
+  void syncHeldEquipment();
   void stack(Writer &, const ItemStack &) const;
   void syncEntities();
   void sendEntitySpawn(const Entity &, TrackedEntity &);

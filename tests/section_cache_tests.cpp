@@ -1,6 +1,9 @@
 #include "redstone/world/chunk/local_section_cache.hpp"
 #include "redstone/world/block/block.hpp"
+#include "redstone/world/fluid/fluid.hpp"
+#include "redstone/world/fluid/fluid_flow.hpp"
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/levelgen/proto_chunk.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/living_entity.hpp"
 
@@ -385,6 +388,155 @@ void readsStayLiveAcrossWritesAndGrowth() {
   if (!solid.isAllAirInBox(-16, y, -16, -16, y, -16))
     fail("untouched section must still report all air");
 }
+
+void fluidStatePredicateMatchesAllRegisteredStates() {
+  const std::size_t total = registeredStateCount();
+  for (std::size_t id = 0; id < total; ++id) {
+    const BlockState state =
+        BlockState::fromId(static_cast<BlockState::Id>(id));
+    const bool expected =
+        !fluidStateOf(state).isEmpty() ||
+        (isWaterloggedHost(state) && waterloggedOf(state));
+    if (blockStateHasFluid(static_cast<BlockState::Id>(id)) != expected)
+      fail("blockStateHasFluid mismatch for state " + std::string(state.name()) +
+           " id=" + std::to_string(id));
+  }
+
+  const BlockState water0 = Blocks::WATER.defaultState();
+  const BlockState waterFlow =
+      water0.with(PropertyKind::Level, std::uint8_t{3});
+  const BlockState lava0 = Blocks::LAVA.defaultState();
+  const BlockState lavaFlow =
+      lava0.with(PropertyKind::Level, std::uint8_t{5});
+  const BlockState wetSlab =
+      Blocks::STONE_SLAB.defaultState().with(PropertyKind::Waterlogged, 1);
+  const BlockState drySlab =
+      Blocks::STONE_SLAB.defaultState().with(PropertyKind::Waterlogged, 0);
+
+  if (blockStateHasFluid(0) || blockStateHasFluid(Blocks::STONE.defaultState().id()) ||
+      blockStateHasFluid(drySlab.id()))
+    fail("dry states must not report fluid");
+  for (const BlockState &wet :
+       {water0, waterFlow, lava0, lavaFlow, wetSlab,
+        Blocks::BUBBLE_COLUMN.defaultState(), Blocks::KELP.defaultState(),
+        Blocks::KELP_PLANT.defaultState(), Blocks::SEAGRASS.defaultState(),
+        Blocks::TALL_SEAGRASS.defaultState()}) {
+    if (!blockStateHasFluid(wet.id()))
+      fail("fluid-bearing state must report fluid: " + std::string(wet.name()));
+  }
+}
+
+void sectionFluidCountTracksAllMutationsAndPromotions() {
+  const BlockState air = Blocks::AIR.defaultState();
+  const BlockState stone = Blocks::STONE.defaultState();
+  const BlockState water = Blocks::WATER.defaultState();
+  const BlockState lava = Blocks::LAVA.defaultState();
+  const BlockState wetSlab =
+      Blocks::STONE_SLAB.defaultState().with(PropertyKind::Waterlogged, 1);
+  const BlockState drySlab =
+      Blocks::STONE_SLAB.defaultState().with(PropertyKind::Waterlogged, 0);
+
+  // 1. BlockSection::set transitions & share()
+  {
+    BlockSection sec;
+    if (sec.fluidCount != 0 || sec.hasFluid())
+      fail("fresh BlockSection must have fluidCount == 0");
+
+    sec.set(10, water.id());
+    if (sec.fluidCount != 1 || !sec.hasFluid())
+      fail("air -> water must set fluidCount == 1");
+
+    sec.set(10, lava.id());
+    if (sec.fluidCount != 1)
+      fail("water -> lava must keep fluidCount == 1");
+
+    sec.set(10, wetSlab.id());
+    if (sec.fluidCount != 1)
+      fail("lava -> waterlogged=true slab must keep fluidCount == 1");
+
+    sec.set(10, drySlab.id());
+    if (sec.fluidCount != 0 || sec.hasFluid())
+      fail("waterlogged=true -> waterlogged=false must decrement fluidCount to 0");
+
+    sec.set(20, water.id());
+    sec.set(20, stone.id());
+    if (sec.fluidCount != 0 || sec.hasFluid())
+      fail("water -> stone must decrement fluidCount to 0");
+
+    sec.set(30, wetSlab.id());
+    sec.set(31, lava.id());
+    BlockSection shared = sec.share();
+    if (shared.fluidCount != 2 || !shared.hasFluid())
+      fail("share() must preserve fluidCount");
+
+    sec.set(30, air.id());
+    sec.set(31, air.id());
+    if (sec.fluidCount != 0 || sec.hasFluid())
+      fail("clearing all fluid cells must return fluidCount to 0");
+  }
+
+  // 2. Single-value fill & single -> storage transition
+  {
+    BlockSection uniform;
+    uniform.single = water.id();
+    uniform.nonEmpty = kLightVolume;
+    uniform.initSingleRandomTick(water.id());
+    if (uniform.fluidCount != kLightVolume || !uniform.hasFluid())
+      fail("initSingleRandomTick(water) must set fluidCount == 4096");
+
+    uniform.set(0, stone.id());
+    if (uniform.fluidCount != kLightVolume - 1)
+      fail("replacing one cell in uniform water section must leave 4095");
+
+    BlockSection dryUniform;
+    dryUniform.single = drySlab.id();
+    dryUniform.nonEmpty = kLightVolume;
+    dryUniform.initSingleRandomTick(drySlab.id());
+    if (dryUniform.fluidCount != 0 || dryUniform.hasFluid())
+      fail("initSingleRandomTick(drySlab) must leave fluidCount == 0");
+  }
+
+  // 3. World::importSectionBlocks, rawSetBlock, setBlock, and installGeneratedProtoChunk
+  {
+    World world;
+    world.loadChunk(0, 0);
+    std::array<BlockState::Id, 3> pal{air.id(), water.id(), wetSlab.id()};
+    std::array<std::uint16_t, kLightVolume> indices{};
+    indices[0] = 1;
+    indices[5] = 2;
+    indices[10] = 1;
+    world.importSectionBlocks(0, 0, 4, pal, indices);
+    if (world.sectionFluidCountForTest(0, 4, 0) != 3)
+      fail("importSectionBlocks multi-palette must compute fluidCount == 3");
+
+    world.rawSetBlock({1, 64, 0}, lava);
+    if (world.sectionFluidCountForTest(0, 4, 0) != 4)
+      fail("rawSetBlock must increment fluidCount");
+
+    world.setBlock({5, 64, 0}, drySlab, 0);
+    if (world.sectionFluidCountForTest(0, 4, 0) != 3)
+      fail("setBlock waterlogged=true -> false must decrement fluidCount");
+
+    std::array<BlockState::Id, 1> singleWater{water.id()};
+    world.importSectionBlocks(0, 0, 5, singleWater, indices);
+    if (world.sectionFluidCountForTest(0, 5, 0) != kLightVolume)
+      fail("importSectionBlocks single water palette must set fluidCount == 4096");
+
+    // Generated ProtoChunk promotion preserves exact fluidCount
+    auto proto = std::make_shared<worldgen::ProtoChunk>(
+        ChunkTicketPos{1, 0}, world.minY(), world.maxY() - world.minY());
+    proto->setBlockState(16, 64, 0, water);
+    proto->setBlockState(17, 64, 0, wetSlab);
+    proto->setBlockState(18, 64, 0, drySlab);
+    if (!world.installGeneratedProtoChunk(proto))
+      fail("installGeneratedProtoChunk must succeed");
+    if (world.sectionFluidCountForTest(1, 4, 0) != 2)
+      fail("promoted chunk section must preserve fluidCount == 2");
+    world.setBlock({16, 64, 0}, stone, 0);
+    if (world.sectionFluidCountForTest(1, 4, 0) != 1)
+      fail("post-promotion setBlock must update fluidCount");
+  }
+}
 } // namespace
 
 int main() {
@@ -394,5 +546,7 @@ int main() {
   collideSeesAcrossChunkBoundaries();
   explosionGridMatchesSlowPath();
   readsStayLiveAcrossWritesAndGrowth();
+  fluidStatePredicateMatchesAllRegisteredStates();
+  sectionFluidCountTracksAllMutationsAndPromotions();
   return 0;
 }

@@ -5,6 +5,7 @@
 #include "redstone/world/levelgen/climate.hpp"
 #include "redstone/world/levelgen/feature.hpp"
 #include "redstone/world/levelgen/noise_router.hpp"
+#include "redstone/world/level/spawning/natural_spawner.hpp"
 #include "redstone/world/level/spawning/spawn_placement.hpp"
 
 #include <algorithm>
@@ -230,24 +231,24 @@ public:
       return false;
     const int chunkX = pos.x >> 4;
     const int chunkZ = pos.z >> 4;
+    const double centerX = static_cast<double>(chunkX * 16 + 8);
+    const double centerZ = static_cast<double>(chunkZ * 16 + 8);
+    const double limit = static_cast<double>(World::kSpawnDistanceBlock) *
+                         static_cast<double>(World::kSpawnDistanceBlock);
     bool playerNearby = false;
-    for (const auto &entity : world_.entities) {
-      if (!entity || entity->isRemoved() || !entity->isPlayer())
-        continue;
-      const auto *living = static_cast<const LivingEntity *>(entity.get());
-      if (living->isSpectator())
-        continue;
-      const double centerX = static_cast<double>(chunkX * 16 + 8);
-      const double centerZ = static_cast<double>(chunkZ * 16 + 8);
-      const double dx = centerX - entity->position.x;
-      const double dz = centerZ - entity->position.z;
-      const double limit = static_cast<double>(World::kSpawnDistanceBlock) *
-                           static_cast<double>(World::kSpawnDistanceBlock);
-      if (dx * dx + dz * dz < limit) {
-        playerNearby = true;
-        break;
-      }
-    }
+    world_.playerGrid().forEachNonSpectatorPlayerInBoxXZ(
+        centerX - World::kSpawnDistanceBlock,
+        centerX + World::kSpawnDistanceBlock,
+        centerZ - World::kSpawnDistanceBlock,
+        centerZ + World::kSpawnDistanceBlock, [&](Entity &player) -> bool {
+          const double dx = centerX - player.position.x;
+          const double dz = centerZ - player.position.z;
+          if (dx * dx + dz * dz < limit) {
+            playerNearby = true;
+            return false;
+          }
+          return true;
+        });
     if (!playerNearby)
       return false;
 
@@ -381,8 +382,8 @@ bool World::anyPlayerCloseEnoughForFireSpread(Pos pos) const {
     return true;
   if (fireSpreadRadiusAroundPlayer <= 0)
     return false;
-  const double maxDistSq = static_cast<double>(fireSpreadRadiusAroundPlayer) *
-                           static_cast<double>(fireSpreadRadiusAroundPlayer);
+  const double radius = static_cast<double>(fireSpreadRadiusAroundPlayer);
+  const double maxDistSq = radius * radius;
   const double tx = static_cast<double>(pos.x) + 0.5;
   const double ty = static_cast<double>(pos.y) + 0.5;
   const double tz = static_cast<double>(pos.z) + 0.5;
@@ -393,16 +394,7 @@ bool World::anyPlayerCloseEnoughForFireSpread(Pos pos) const {
     if (dx * dx + dy * dy + dz * dz < maxDistSq)
       return true;
   }
-  for (const auto &entity : entities) {
-    if (!entity || !entity->isPlayer() || entity->isRemoved())
-      continue;
-    const double dx = entity->position.x - tx;
-    const double dy = entity->position.y - ty;
-    const double dz = entity->position.z - tz;
-    if (dx * dx + dy * dy + dz * dz < maxDistSq)
-      return true;
-  }
-  return false;
+  return playerGrid_.anyNonSpectatorPlayerWithin({tx, ty, tz}, radius);
 }
 
 template <class ChunkPtr>
@@ -553,63 +545,76 @@ bool isWithinSpawnDistance(double playerX, double playerZ, int chunkX,
 
 std::vector<Entity *> World::players() const {
   std::vector<Entity *> out;
-  for (const auto &entity : entities) {
-    if (!entity || entity->isRemoved() || !entity->isPlayer())
-      continue;
-    out.push_back(entity.get());
-  }
+  out.reserve(playerGrid_.size());
+  playerGrid_.forEachPlayer([&](Entity &player) { out.push_back(&player); });
   return out;
 }
 
 std::vector<Entity *> World::nonSpectatorPlayers() const {
   std::vector<Entity *> out;
-  for (const auto &entity : entities) {
-    if (!entity || entity->isRemoved() || !entity->isPlayer())
-      continue;
-    const auto *living = static_cast<const LivingEntity *>(entity.get());
-    if (living->isSpectator())
-      continue;
-    out.push_back(entity.get());
-  }
+  out.reserve(playerGrid_.nonSpectatorCount());
+  playerGrid_.forEachNonSpectatorPlayer(
+      [&](Entity &player) { out.push_back(&player); });
   return out;
+}
+
+Entity *World::getNearestPlayer(Vec3 pos, double maxDistance) const {
+  return playerGrid_.nearestNonSpectatorPlayer(pos, maxDistance);
 }
 
 Entity *World::getNearestPlayer(const Entity &source,
                                 double maxDistance) const {
   // 源码对照 `EntityGetter.java:75-105`：距离基准是实体坐标（脚部），谓词为
   // `EntitySelector.NO_SPECTATORS`（不排除创造模式，与 `filterOutCreative=false` 一致）。
-  double best = -1.0;
-  Entity *result = nullptr;
-  for (const auto &entity : entities) {
-    if (!entity || entity->isRemoved() || !entity->isPlayer())
-      continue;
-    const auto *living = static_cast<const LivingEntity *>(entity.get());
-    if (living->isSpectator())
-      continue;
-    const double distance = entity->distanceToSqr(source.position);
-    if ((maxDistance < 0.0 || distance < maxDistance * maxDistance) &&
-        (best == -1.0 || distance < best)) {
-      best = distance;
-      result = entity.get();
-    }
-  }
-  return result;
+  return playerGrid_.nearestNonSpectatorPlayer(source.position, maxDistance);
 }
 
 bool World::containsAnyLiquid(const Aabb &box) const {
   // 源码对照 `LevelReader.containsAnyLiquid`：`floor(min)` 到 `ceil(max)`（左闭右开），
-  // 逐一读取方块状态的流体；不把「无区块数据」当作液体（getBlock 返回空气）。
+  // 按区段分组并在 `!sec.hasFluid()` 时整段跳过；不把「无区块数据」当作液体。
   const int x0 = static_cast<int>(std::floor(box.minX));
   const int x1 = static_cast<int>(std::ceil(box.maxX));
-  const int y0 = static_cast<int>(std::floor(box.minY));
-  const int y1 = static_cast<int>(std::ceil(box.maxY));
+  const int y0 = std::max(static_cast<int>(std::floor(box.minY)), minY_);
+  const int y1 = std::min(static_cast<int>(std::ceil(box.maxY)), maxY_);
   const int z0 = static_cast<int>(std::floor(box.minZ));
   const int z1 = static_cast<int>(std::ceil(box.maxZ));
-  for (int x = x0; x < x1; ++x)
-    for (int y = y0; y < y1; ++y)
-      for (int z = z0; z < z1; ++z)
-        if (!fluidStateOf(getBlock({x, y, z})).isEmpty())
-          return true;
+  if (x0 >= x1 || y0 >= y1 || z0 >= z1)
+    return false;
+  const int cx0 = chunkIndex(x0);
+  const int cx1 = chunkIndex(x1 - 1);
+  const int cz0 = chunkIndex(z0);
+  const int cz1 = chunkIndex(z1 - 1);
+  const int sy0 = sectionIndex(y0);
+  const int sy1 = sectionIndex(y1 - 1);
+  for (int cx = cx0; cx <= cx1; ++cx) {
+    const int bx0 = std::max(x0, cx << 4);
+    const int bx1 = std::min(x1, (cx << 4) + 16);
+    for (int cz = cz0; cz <= cz1; ++cz) {
+      const Chunk *chunk = chunkAtCached(cx, cz);
+      if (!chunk)
+        continue;
+      const int bz0 = std::max(z0, cz << 4);
+      const int bz1 = std::min(z1, (cz << 4) + 16);
+      for (int sy = sy0; sy <= sy1; ++sy) {
+        const Section &sec = chunk->sections[static_cast<std::size_t>(sy)];
+        if (!sec.hasFluid())
+          continue;
+        const int secYMin = minY_ + (sy << 4);
+        const int by0 = std::max(y0, secYMin);
+        const int by1 = std::min(y1, secYMin + 16);
+        for (int x = bx0; x < bx1; ++x) {
+          const int lx = x & 15;
+          for (int y = by0; y < by1; ++y) {
+            const int lyBase = ((y & 15) << 8) | lx;
+            for (int z = bz0; z < bz1; ++z) {
+              if (blockStateHasFluid(sec.get(lyBase | ((z & 15) << 4))))
+                return true;
+            }
+          }
+        }
+      }
+    }
+  }
   return false;
 }
 
@@ -625,12 +630,10 @@ int World::spawnableChunkCountInto(std::vector<std::uint64_t> &keys) const {
   // 这里用可复用键列表 + 排序去重替代每刻构造 std::set（S-0 遗留 TODO）。
   keys.clear();
   std::size_t playerCount = 0;
-  for (const auto &entity : entities) {
-    if (!entity || entity->isRemoved() || !entity->isPlayer())
-      continue;
+  playerGrid_.forEachPlayer([&](Entity &player) {
     ++playerCount;
-    const int playerChunkX = spawnChunkCoordOf(entity->position.x);
-    const int playerChunkZ = spawnChunkCoordOf(entity->position.z);
+    const int playerChunkX = spawnChunkCoordOf(player.position.x);
+    const int playerChunkZ = spawnChunkCoordOf(player.position.z);
     keys.reserve(keys.size() +
                  static_cast<std::size_t>((2 * kSpawnDistanceChunk + 1) *
                                           (2 * kSpawnDistanceChunk + 1)));
@@ -643,7 +646,7 @@ int World::spawnableChunkCountInto(std::vector<std::uint64_t> &keys) const {
              << 32) |
             static_cast<std::uint32_t>(chunkZ));
       }
-  }
+  });
   if (playerCount == 0)
     return 0;
   std::sort(keys.begin(), keys.end());
@@ -657,6 +660,33 @@ std::vector<std::pair<int, int>> World::collectSpawningChunks() const {
   return out;
 }
 
+namespace {
+template <typename Visitor>
+void visitSpawningChunks(const World &world, const PlayerSpatialGrid &playerGrid,
+                         int kSpawnDistChunk, Visitor &&visit) {
+  std::size_t playerCount = 0;
+  playerGrid.forEachNonSpectatorPlayer([&](Entity &player) {
+    ++playerCount;
+    const double playerX = player.position.x;
+    const double playerZ = player.position.z;
+    const int playerChunkX = spawnChunkCoordOf(playerX);
+    const int playerChunkZ = spawnChunkCoordOf(playerZ);
+    for (int dx = -kSpawnDistChunk; dx <= kSpawnDistChunk; ++dx) {
+      for (int dz = -kSpawnDistChunk; dz <= kSpawnDistChunk; ++dz) {
+        const int chunkX = playerChunkX + dx;
+        const int chunkZ = playerChunkZ + dz;
+        const WorldChunk *chunk = world.chunkMap().findWorldChunk(chunkX, chunkZ);
+        if (!chunk)
+          continue;
+        if (isWithinSpawnDistance(playerX, playerZ, chunkX, chunkZ))
+          visit(chunkX, chunkZ, chunk);
+      }
+    }
+  });
+  (void)playerCount;
+}
+} // namespace
+
 void World::collectSpawningChunksInto(
     std::vector<std::pair<int, int>> &out) const {
   // 对应 ChunkMap.collectSpawningChunks：候选区块集合来自 getSpawnCandidateChunks，
@@ -665,35 +695,41 @@ void World::collectSpawningChunksInto(
   // 本层用 isChunkLoaded 表达“数据已驻留”，EntityTicking 门控由 S-4 的票据层
   // 在消费者侧施加（worldgen::canSpawnEntitiesInChunk 的 entityTickPositionReady）。
   out.clear();
-  std::size_t playerCount = 0;
-  for (const auto &entity : entities) {
-    if (!entity || entity->isRemoved() || !entity->isPlayer())
-      continue;
-    const auto *living = static_cast<const LivingEntity *>(entity.get());
-    if (living->isSpectator())
-      continue;
-    ++playerCount;
-    const double playerX = entity->position.x;
-    const double playerZ = entity->position.z;
-    const int playerChunkX = spawnChunkCoordOf(playerX);
-    const int playerChunkZ = spawnChunkCoordOf(playerZ);
-    for (int dx = -kSpawnDistanceChunk; dx <= kSpawnDistanceChunk; ++dx) {
-      for (int dz = -kSpawnDistanceChunk; dz <= kSpawnDistanceChunk; ++dz) {
-        const int chunkX = playerChunkX + dx;
-        const int chunkZ = playerChunkZ + dz;
-        if (!isChunkLoaded(chunkX, chunkZ))
-          continue;
-        if (isWithinSpawnDistance(playerX, playerZ, chunkX, chunkZ))
-          out.emplace_back(chunkX, chunkZ);
-      }
-    }
-  }
-  if (playerCount == 0)
+  visitSpawningChunks(*this, playerGrid_, kSpawnDistanceChunk,
+                      [&](int chunkX, int chunkZ, const WorldChunk *) {
+                        out.emplace_back(chunkX, chunkZ);
+                      });
+  if (out.size() <= 1)
     return;
   // 原版此处不排序（随后用 level.random 洗牌）；排序只是为了去重并
   // 使单测的集合断言确定，洗牌后顺序仍由随机源决定。
   std::sort(out.begin(), out.end());
   out.erase(std::unique(out.begin(), out.end()), out.end());
+}
+
+void World::collectSpawningChunksInto(
+    std::vector<worldgen::SpawningChunkCandidate> &out) const {
+  out.clear();
+  visitSpawningChunks(
+      *this, playerGrid_, kSpawnDistanceChunk,
+      [&](int chunkX, int chunkZ, const WorldChunk *chunk) {
+        out.push_back(
+            worldgen::SpawningChunkCandidate{chunkX, chunkZ, chunk});
+      });
+  if (out.size() <= 1)
+    return;
+  std::sort(out.begin(), out.end(),
+            [](const worldgen::SpawningChunkCandidate &a,
+               const worldgen::SpawningChunkCandidate &b) {
+              return a.chunkX != b.chunkX ? a.chunkX < b.chunkX
+                                          : a.chunkZ < b.chunkZ;
+            });
+  out.erase(std::unique(out.begin(), out.end(),
+                        [](const worldgen::SpawningChunkCandidate &a,
+                           const worldgen::SpawningChunkCandidate &b) {
+                          return a.chunkX == b.chunkX && a.chunkZ == b.chunkZ;
+                        }),
+            out.end());
 }
 
 std::uint16_t World::sectionTickingBlockCountForTest(int chunkX, int sectionY,
@@ -705,6 +741,17 @@ std::uint16_t World::sectionTickingBlockCountForTest(int chunkX, int sectionY,
   if (idx < 0 || idx >= sectionCount())
     return 0;
   return c->sections[static_cast<std::size_t>(idx)].tickingBlockCount;
+}
+
+std::uint16_t World::sectionFluidCountForTest(int chunkX, int sectionY,
+                                              int chunkZ) const {
+  const Chunk *c = chunkAt(chunkX, chunkZ);
+  if (!c)
+    return 0;
+  const int idx = sectionY - (minY_ >> 4);
+  if (idx < 0 || idx >= sectionCount())
+    return 0;
+  return c->sections[static_cast<std::size_t>(idx)].fluidCount;
 }
 
 std::uint8_t World::sectionStorageBitsForTest(int chunkX, int sectionY,
@@ -1197,23 +1244,29 @@ void World::tickChunks() {
   tickNaturalSpawning();
   if (canHaveWeather() &&
       (randomTickSpeed > 0 || (isRaining() && isThundering()))) {
-    precipitationChunkScratch_.clear();
-    for (const auto &[key, chunk] : chunkMap_->worldIndex()) {
-      if (!chunk || !chunk->loaded)
-        continue;
-      const int cx = static_cast<int>(key >> 32);
-      const int cz = static_cast<int>(static_cast<std::uint32_t>(key));
-      precipitationChunkScratch_.push_back(TickingChunkEntry{key, chunk, cx, cz});
-    }
-    if (precipitationChunkScratch_.size() > 1) {
-      std::sort(precipitationChunkScratch_.begin(),
-                precipitationChunkScratch_.end(),
-                [](const TickingChunkEntry &a, const TickingChunkEntry &b) {
-                  return a.key < b.key;
-                });
+    const std::uint64_t worldIndexRev = chunkMap_->worldIndexRevision();
+    if (cachedWorldIndexRevision_ != worldIndexRev) {
+      loadedChunksSorted_.clear();
+      loadedChunksSorted_.reserve(chunkMap_->worldIndex().size());
+      for (const auto &[key, chunk] : chunkMap_->worldIndex()) {
+        if (!chunk || !chunk->loaded)
+          continue;
+        const int cx = static_cast<int>(key >> 32);
+        const int cz = static_cast<int>(static_cast<std::uint32_t>(key));
+        loadedChunksSorted_.push_back(TickingChunkEntry{key, chunk, cx, cz});
+      }
+      if (loadedChunksSorted_.size() > 1) {
+        std::sort(loadedChunksSorted_.begin(), loadedChunksSorted_.end(),
+                  [](const TickingChunkEntry &a, const TickingChunkEntry &b) {
+                    return a.key < b.key;
+                  });
+      }
+      cachedWorldIndexRevision_ = worldIndexRev;
     }
     const bool checkThunder = isRaining() && isThundering();
-    for (const TickingChunkEntry &entry : precipitationChunkScratch_) {
+    for (const TickingChunkEntry &entry : loadedChunksSorted_) {
+      if (!entry.chunk || !entry.chunk->loaded)
+        continue;
       if (checkThunder &&
           (!entityTickPositionReady ||
            entityTickPositionReady(Pos{entry.x * 16, minY_, entry.z * 16}))) {
@@ -1321,6 +1374,7 @@ void World::tick() {
   // random block/fluid ticks run after scheduled ticks and before broadcasting
   // dirty block updates.
   const auto rtStart = std::chrono::steady_clock::now();
+  playerGrid_.refreshAll();
   tickChunks();
   const auto rtEnd = std::chrono::steady_clock::now();
   randomTickStats.lastTickNs = static_cast<std::uint64_t>(
@@ -1340,6 +1394,7 @@ void World::tick() {
   runEvents();
   handlingTick_ = false;
   // ServerLevel.tick: entities, then block entities.
+  playerGrid_.refreshAll();
   tickEntities();
   if (traceUpdates)
     log.push_back({"block_entities", {}, ""});

@@ -221,8 +221,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       }
     }
     if (auto finalMaps = loaded.generatedProto->takeFinalHeightmaps()) {
-      chunk.heightmaps =
-          std::make_unique<ChunkHeightmaps>(std::move(*finalMaps));
+      chunk.heightmaps.assign(std::move(*finalMaps));
     }
     chunk.setStructureStartsRaw(worldgen::cloneChunkStructureDataRaw(
         loaded.generatedProto->structureStartsRaw()));
@@ -317,6 +316,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       continue;
     terrain::PackedBlockStates &packed = *loadedSection.blockStates;
     section.tickingBlockCount = 0;
+    section.fluidCount = 0;
     section.randomTickByMinisection.fill(0);
     if (packed.palette.size() == 1) {
       const BlockState::Id id = packed.palette.front().state.id();
@@ -330,11 +330,15 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
               : World::minBitsForPaletteSize(packed.palette.size());
       auto storage = World::makeSectionStorageForBits(targetBits);
       std::vector<std::uint8_t> paletteTicking(packed.palette.size(), 0);
-      for (std::size_t i = 0; i < packed.palette.size(); ++i)
-        paletteTicking[i] =
-            stateIsRandomlyTickingId(packed.palette[i].state.id()) ? 1 : 0;
+      std::vector<std::uint8_t> paletteFluid(packed.palette.size(), 0);
+      for (std::size_t i = 0; i < packed.palette.size(); ++i) {
+        const BlockState::Id sid = packed.palette[i].state.id();
+        paletteTicking[i] = stateIsRandomlyTickingId(sid) ? 1 : 0;
+        paletteFluid[i] = blockStateHasFluid(sid) ? 1 : 0;
+      }
       std::uint16_t tickingCount = 0;
       std::uint16_t nonEmpty = 0;
+      std::uint16_t fluidCount = 0;
       bool outOfRange = false;
       World::visitSectionStorage(storage.get(), [&](auto *block) {
         using BlockT = std::remove_pointer_t<decltype(block)>;
@@ -355,6 +359,8 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
           block->setIndexAt(i, static_cast<std::uint16_t>(value));
           if (!packed.palette[value].state.isAir())
             ++nonEmpty;
+          if (paletteFluid[value])
+            ++fluidCount;
           if (paletteTicking[value]) {
             ++tickingCount;
             ++section.randomTickByMinisection
@@ -368,14 +374,14 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       }
       section.nonEmpty = nonEmpty;
       section.tickingBlockCount = tickingCount;
+      section.fluidCount = fluidCount;
       section.storage = std::move(storage);
     }
   }
   chunk.refreshRandomTickMask(world_.sectionCount());
 
-  if (!chunk.heightmaps) {
-    chunk.heightmaps = std::make_unique<ChunkHeightmaps>(
-        world_.minY(), world_.sectionCount() * 16);
+  if (!chunk.heightmaps.initialized()) {
+    chunk.heightmaps.init(world_.minY(), world_.sectionCount() * 16);
     int highestSectionPosition = world_.minY();
     for (int section = world_.sectionCount(); section-- > 0;) {
       if (!chunk.sections[section].hasOnlyAir()) {
@@ -384,7 +390,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
         break;
       }
     }
-    chunk.heightmaps->prime(
+    chunk.heightmaps.prime(
         highestSectionPosition, [&chunk, this](int x, int y, int z) {
           const int section = world_.sectionIndex(y);
           if (section < 0 || section >= world_.sectionCount())

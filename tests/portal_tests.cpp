@@ -499,6 +499,7 @@ void testCrossDimensionTeleportScaleTicketAndCooldown() {
 
   // Step back into the Nether portal -> links to existing Overworld portal (8:1)!
   item->setPos(Vec3{portalPos.x + 0.5, portalPos.y + 0.1, portalPos.z + 0.5});
+  item->onGround = false;
   worlds.tick(); // enter
   worlds.tick(); // teleport back
   assert(nether.entities.empty());

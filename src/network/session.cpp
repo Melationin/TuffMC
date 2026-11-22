@@ -267,6 +267,7 @@ void Session::attachPlayerEntity() {
     return item.count - remaining;
   };
   playerEntity_ = player;
+  syncHeldEquipment();
   world_->addEntityWithId(std::move(player), options_.playerId);
 }
 
@@ -819,8 +820,18 @@ void Session::stack(Writer &out, const ItemStack &item) const {
     out.raw(w.data);
   }
 }
+void Session::syncHeldEquipment() {
+  if (!playerEntity_)
+    return;
+  playerEntity_->setItemSlot(EquipmentSlot::MainHand,
+                             inventory_[selectedSlot_]);
+  playerEntity_->setItemSlot(EquipmentSlot::OffHand, inventory_[40]);
+}
+
 void Session::setSlot(int slot, ItemStack item) {
   inventory_.at(slot) = std::move(item);
+  if (slot == selectedSlot_ || slot == 40)
+    syncHeldEquipment();
   Writer out;
   out.varInt(slot);
   stack(out, inventory_[slot]);
@@ -851,7 +862,14 @@ void Session::playerInteract(Reader &in) {
     if (ptr && ptr->id == targetId && !ptr->isRemoved()) {
       if ((ptr->position - playerEntity_->position).lengthSqr() > 36.0)
         return;
+      syncHeldEquipment();
+      const ItemStack beforeMainHand =
+          playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
       ptr->interact(*world_, *playerEntity_);
+      const ItemStack &afterMainHand =
+          playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
+      if (afterMainHand != beforeMainHand)
+        setSlot(selectedSlot_, afterMainHand);
       return;
     }
   }
@@ -908,6 +926,7 @@ void Session::play(int id, Reader &in) {
     if (slot < 0 || slot > 8 || !in.empty())
       throw ProtocolError("invalid held slot");
     selectedSlot_ = slot;
+    syncHeldEquipment();
   } else if (is("set_creative_mode_slot"))
     creativeSlot(in);
   else if (is("player_action"))
@@ -926,6 +945,25 @@ void Session::play(int id, Reader &in) {
     useItem(in);
   } else if (is("interact")) {
     playerInteract(in);
+  } else if (is("attack")) {
+    const int targetId = in.varInt();
+    if (!in.empty())
+      throw ProtocolError("bad attack");
+    if (!playerEntity_ || playerEntity_->isRemoved() || teleportPending_)
+      return;
+    for (const auto &ptr : world_->entities) {
+      if (ptr && ptr->id == targetId && ptr->isAlive() &&
+          ptr.get() != playerEntity_.get()) {
+        if ((ptr->position - playerEntity_->position).lengthSqr() > 36.0)
+          return;
+        auto source = DamageSource::fromKind(
+            DamageKind::PlayerAttack, playerEntity_.get(),
+            playerEntity_.get());
+        source.isCreativePlayer = playerEntity_->creative;
+        ptr->hurtServer(*world_, source, 1.0f);
+        return;
+      }
+    }
   } else if (is("chat_command")) {
     const std::string line = in.string();
     if (!in.empty())

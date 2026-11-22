@@ -77,13 +77,13 @@ void WorldChunk::refreshPersistedLightIndex(int minSectionY,
 }
 
 int WorldChunk::getHeight(HeightmapType type, int x, int z) const {
-  if (!heightmaps)
+  if (!heightmaps.initialized())
     return minY_ - 1;
   if (type == HeightmapType::WorldSurfaceWG)
     type = HeightmapType::WorldSurface;
   else if (type == HeightmapType::OceanFloorWG)
     type = HeightmapType::OceanFloor;
-  const Heightmap *hm = heightmaps->find(type);
+  const Heightmap *hm = heightmaps.find(type);
   return hm ? (hm->firstAvailable(x & 15, z & 15) - 1) : (minY_ - 1);
 }
 
@@ -286,11 +286,9 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
   }
 
   if (auto finalMaps = proto->takeFinalHeightmaps()) {
-    worldChunk->heightmaps =
-        std::make_unique<ChunkHeightmaps>(std::move(*finalMaps));
+    worldChunk->heightmaps.assign(std::move(*finalMaps));
   } else {
-    worldChunk->heightmaps =
-        std::make_unique<ChunkHeightmaps>(minY, count * 16);
+    worldChunk->heightmaps.init(minY, count * 16);
   }
 
   if (exclusive) {
@@ -383,6 +381,7 @@ ChunkMap::~ChunkMap() {
   disableWorldGen();
   // 先清主线程索引，再清理所有 holder 持有的区块。
   worldIndex_.clear();
+  ++worldIndexRevision_;
   holders_.for_each_m([](HolderMap::value_type &entry) {
     if (entry.second) {
       entry.second->markEvicted();
@@ -430,14 +429,21 @@ bool ChunkMap::eraseHolderIf(std::uint64_t key,
 }
 
 void ChunkMap::registerWorldIndex(std::uint64_t key, WorldChunk *chunk) {
-  if (chunk != nullptr)
-    worldIndex_[key] = chunk;
+  if (chunk != nullptr) {
+    auto [it, inserted] = worldIndex_.emplace(key, chunk);
+    if (inserted || it->second != chunk) {
+      it->second = chunk;
+      ++worldIndexRevision_;
+    }
+  }
 }
 
 void ChunkMap::invalidateWorldCaches(std::uint64_t key, WorldChunk *expected) {
   auto it = worldIndex_.find(key);
-  if (it != worldIndex_.end() && (expected == nullptr || it->second == expected))
+  if (it != worldIndex_.end() && (expected == nullptr || it->second == expected)) {
     worldIndex_.erase(it);
+    ++worldIndexRevision_;
+  }
   if (world_ != nullptr)
     world_->invalidateChunkCaches(key, expected);
 }

@@ -188,6 +188,26 @@ const Fluid *findFluidByName(std::string_view name);
 // 含水宿主方块（`waterlogged=true`）及固有水生植物/气泡柱返回满格水源，其余返回 `minecraft:empty`。
 FluidState fluidStateOf(const BlockState &state);
 
+namespace detail {
+struct FluidFlagTableView {
+  const std::uint8_t *data = nullptr;
+  std::size_t size = 0;
+};
+const FluidFlagTableView &fluidFlagTable() noexcept;
+bool blockStateHasFluidFallback(BlockState::Id id) noexcept;
+} // namespace detail
+
+// 按 `BlockState::Id` O(1) 判断该方块状态是否携带流体（液体方块、含水宿主 waterlogged=true、
+// 固有水生植物/气泡柱），与 `!resolveEntityFluidState(BlockState::fromId(id)).isEmpty()` 严格等价。
+inline bool blockStateHasFluid(BlockState::Id id) noexcept {
+  if (id == 0)
+    return false;
+  const detail::FluidFlagTableView &table = detail::fluidFlagTable();
+  if (id < table.size)
+    return table.data[id] != 0;
+  return detail::blockStateHasFluidFallback(id);
+}
+
 // 需要完整 `Fluid` 类型定义的内联访问器。
 inline bool FluidState::is(const Fluid &type) const {
   return getType().is(type);

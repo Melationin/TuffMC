@@ -459,6 +459,58 @@ void testWeatherAndGameruleCommands(const std::filesystem::path &protocolDir) {
 #endif
 }
 
+void testTickChunksPrecipitationLoadUnloadRefresh() {
+  World world(-64, 320);
+  world.randomTickSpeed = 1;
+  world.setWeatherParameters(0, 6000, true, false);
+  // Ramp rainLevel > 0.2 so isRaining() is true, or set directly via setRainLevel.
+  world.setRainLevel(1.0f);
+  require(world.isRaining(), "rainLevel 1.0 makes world.isRaining() true");
+
+  std::vector<std::pair<int, int>> visitedChunks;
+  world.blockTickPositionReady = [&](Pos p) {
+    visitedChunks.emplace_back(p.x >> 4, p.z >> 4);
+    return true;
+  };
+
+  auto packKey = [](int cx, int cz) {
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32) |
+           static_cast<std::uint32_t>(cz);
+  };
+  auto expectSortedOrder = [&](std::vector<std::pair<int, int>> expected,
+                               const char *msg) {
+    std::sort(expected.begin(), expected.end(), [&](const auto &a, const auto &b) {
+      return packKey(a.first, a.second) < packKey(b.first, b.second);
+    });
+    visitedChunks.clear();
+    world.tick();
+    require(visitedChunks == expected, msg);
+  };
+
+  world.loadChunk(1, 0);
+  world.loadChunk(0, 0);
+  expectSortedOrder({{1, 0}, {0, 0}},
+                    "initial load visits sorted chunks");
+  // Repeat tick without load/unload -> uses cached sorted list identically.
+  expectSortedOrder({{1, 0}, {0, 0}},
+                    "steady tick reuses cached sorted chunk list");
+
+  // Load another chunk -> revision changes -> list refreshes in key order.
+  world.loadChunk(-1, 0);
+  expectSortedOrder({{1, 0}, {0, 0}, {-1, 0}},
+                    "chunk load refreshes cached precipitation chunk list");
+
+  // Unload middle chunk -> revision changes -> unloaded chunk disappears.
+  world.unloadChunk(0, 0);
+  expectSortedOrder({{1, 0}, {-1, 0}},
+                    "chunk unload removes chunk from cached precipitation list");
+
+  // Reload chunk -> revision changes -> chunk reappears.
+  world.loadChunk(0, 0);
+  expectSortedOrder({{1, 0}, {0, 0}, {-1, 0}},
+                    "chunk reload restores chunk in cached precipitation list");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -474,6 +526,7 @@ int main(int argc, char **argv) {
     testTickPrecipitationIceSnowAndCauldron();
     testLevelDatWeatherPersistence(scratchDir);
     testWeatherAndGameruleCommands(protocolDir);
+    testTickChunksPrecipitationLoadUnloadRefresh();
     std::cout << "weather tests passed\n";
     return 0;
   } catch (const std::exception &e) {

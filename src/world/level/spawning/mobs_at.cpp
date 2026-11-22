@@ -1,5 +1,6 @@
 #include "redstone/world/level/spawning/mobs_at.hpp"
 
+#include "redstone/world/chunk/local_section_cache.hpp"
 #include "redstone/world/levelgen/random_source.hpp"
 
 #include "redstone/world/level/chunk_map.hpp"
@@ -46,12 +47,18 @@ const WeightedSpawnList &WeightedSpawnList::empty() {
 }
 
 bool WeightedSpawnList::contains(const worldgen::MobSpawnerData &entry) const {
-  return std::find_if(entries_.begin(), entries_.end(),
+  return weightedSpawnListContains(entries_, entry);
+}
+
+bool weightedSpawnListContains(
+    const std::vector<worldgen::MobSpawnerData> &entries,
+    const worldgen::MobSpawnerData &entry) {
+  return std::find_if(entries.begin(), entries.end(),
                       [&entry](const worldgen::MobSpawnerData &candidate) {
                         return candidate.entityType == entry.entityType &&
                                candidate.minCount == entry.minCount &&
                                candidate.maxCount == entry.maxCount;
-                      }) != entries_.end();
+                      }) != entries.end();
 }
 
 namespace {
@@ -72,7 +79,30 @@ sampleWeighted(const std::vector<worldgen::MobSpawnerData> &entries,
   // 只有权重全为 0 时会走到这里，而那种情况 totalWeight == 0 已在上面返回。
   return std::nullopt;
 }
+
+bool isInNetherFortressBoundsCached(World &world, Pos pos, MobCategory category,
+                                    const LocalSectionCache<3, 2, 3> *cache) {
+  if (category != MobCategory::Monster)
+    return false;
+  const Pos below{pos.x, pos.y - 1, pos.z};
+  const BlockState state =
+      cache ? cache->getBlock(below.x, below.y, below.z)
+            : world.getBlock(below);
+  if (!state.is(Blocks::NETHER_BRICKS))
+    return false;
+  return structureAt(world, pos, "minecraft:fortress").has_value();
+}
 } // namespace
+
+std::optional<worldgen::MobSpawnerData>
+weightedSpawnListGetRandom(const std::vector<worldgen::MobSpawnerData> &entries,
+                           Random &random) {
+  int totalWeight = 0;
+  for (const worldgen::MobSpawnerData &entry : entries)
+    totalWeight += entry.weight;
+  return sampleWeighted(entries, totalWeight,
+                        [&random](int bound) { return random.nextInt(bound); });
+}
 
 std::optional<worldgen::MobSpawnerData>
 WeightedSpawnList::getRandom(Random &random) const {
@@ -171,11 +201,7 @@ structureSpawnOverrideAt(World &world,
 }
 
 bool isInNetherFortressBounds(World &world, Pos pos, MobCategory category) {
-  if (category != MobCategory::Monster)
-    return false;
-  if (!world.getBlock(Pos{pos.x, pos.y - 1, pos.z}).is(Blocks::NETHER_BRICKS))
-    return false;
-  return structureAt(world, pos, "minecraft:fortress").has_value();
+  return isInNetherFortressBoundsCached(world, pos, category, nullptr);
 }
 
 const WeightedSpawnList &fortressEnemies() {
@@ -195,19 +221,19 @@ const WeightedSpawnList &fortressEnemies() {
   return kFortressEnemies;
 }
 
-WeightedSpawnList mobsAt(World &world,
-                         const worldgen::WorldgenRegistries &registries,
-                         MobCategory category, Pos pos, std::string_view biome) {
+const std::vector<worldgen::MobSpawnerData> &
+mobsAtEntries(World &world, const worldgen::WorldgenRegistries &registries,
+              MobCategory category, Pos pos, std::string_view biome,
+              const LocalSectionCache<3, 2, 3> *cache) {
+  static const std::vector<worldgen::MobSpawnerData> kEmpty;
   // 1) 下界要塞特判（NaturalSpawner.mobsAt 的三元表达式）。
-  if (isInNetherFortressBounds(world, pos, category)) {
-    const WeightedSpawnList &fortress = fortressEnemies();
-    return WeightedSpawnList(fortress.entries());
-  }
+  if (isInNetherFortressBoundsCached(world, pos, category, cache))
+    return fortressEnemies().entries();
 
   // 2) 通用 StructureSpawnOverride（piece / full 包围盒）。
   if (const worldgen::StructureSpawnOverride *override =
           structureSpawnOverrideAt(world, registries, category, pos))
-    return WeightedSpawnList(override->spawns);
+    return override->spawns;
 
   // 3) 回退到目标坐标的生物群系 MobSpawnSettings。
   const worldgen::BiomeSpawnSettings *settings =
@@ -217,9 +243,16 @@ WeightedSpawnList mobsAt(World &world,
   if (settings == nullptr) {
     // 群系不在注册表中（自定义/未知数据包群系）：原版会 fail-fast 崩溃，
     // 这里选择「该类别禁刷」这一保守结果，绝不伪造一份群系表。
-    return WeightedSpawnList{};
+    return kEmpty;
   }
-  return WeightedSpawnList(settings->spawns(category));
+  return settings->spawns(category);
+}
+
+WeightedSpawnList mobsAt(World &world,
+                         const worldgen::WorldgenRegistries &registries,
+                         MobCategory category, Pos pos, std::string_view biome) {
+  return WeightedSpawnList(
+      mobsAtEntries(world, registries, category, pos, biome, nullptr));
 }
 
 } // namespace redstone

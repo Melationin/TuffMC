@@ -69,6 +69,9 @@ public:
   bool isSteppingCarefully() const { return isShiftKeyDown(); }
   bool isPickable() const override { return !isRemoved() && !spectator; }
   bool isPushable() const override { return isAlive() && !spectator; }
+  bool canBeSeenAsEnemy() const override {
+    return !creative && LivingEntity::canBeSeenAsEnemy();
+  }
   bool canSerialize() const override { return false; }
 
   EntityDimensions getDimensions(Pose pose) const override;

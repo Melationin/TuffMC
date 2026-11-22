@@ -8,6 +8,17 @@ namespace redstone {
 class PathfinderMob : public Mob {
 public:
   explicit PathfinderMob(std::string_view typeId);
+
+  virtual float getWalkTargetValue(World &world, Pos pos) const {
+    (void)world;
+    (void)pos;
+    return 0.0f;
+  }
+
+  bool isPanicking() const;
+
+protected:
+  void registerGoals() override;
 };
 
 } // namespace redstone

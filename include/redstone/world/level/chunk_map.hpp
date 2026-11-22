@@ -79,7 +79,7 @@ struct WorldChunk : public BaseChunk {
   std::uint64_t requiredLightGeneration = 0;
   std::optional<PersistedChunkLight> persistedLight;
   std::array<std::int16_t, kSectionCapacity> persistedLightSectionIndex{};
-  std::unique_ptr<ChunkHeightmaps> heightmaps;
+  ChunkHeightmaps heightmaps;
   // 按世界方块坐标索引的区块级方块实体所有权表（零虚表 shared_ptr<BlockEntity>）。
   PosMap<std::shared_ptr<BlockEntity>> blockEntities;
 
@@ -324,6 +324,9 @@ public:
     return findWorldChunk(packChunkKey(x, z));
   }
   const WorldIndexMap &worldIndex() const noexcept { return worldIndex_; }
+  std::uint64_t worldIndexRevision() const noexcept {
+    return worldIndexRevision_;
+  }
 
   // 主线程将 WorldChunk 挂载进 ChunkHolder + worldIndex_；若已有 holder 则复用。
   std::shared_ptr<ChunkHolder> installWorldChunk(
@@ -365,6 +368,7 @@ private:
   World *world_ = nullptr;
   HolderMap holders_;
   WorldIndexMap worldIndex_;
+  std::uint64_t worldIndexRevision_ = 0;
   std::unique_ptr<worldgen::WorldGenScheduler> scheduler_;
 };
 

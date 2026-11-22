@@ -28,6 +28,8 @@ namespace redstone {
 class Random;
 class World;
 
+template <int NX, int NY, int NZ> class LocalSectionCache;
+
 namespace worldgen {
 class WorldgenRegistries;
 class WorldGenRegion;
@@ -87,6 +89,8 @@ bool isValidEmptySpawnBlock(World &world, Pos pos, const BlockState &state,
 
 // 对应 SpawnPlacements.isSpawnPositionOk（按注册的 SpawnPlacementType 分派）。
 bool isSpawnPositionOk(World &world, Pos pos, const EntityType &type);
+bool isSpawnPositionOk(World &world, Pos pos, const EntityType &type,
+                       const LocalSectionCache<3, 2, 3> *cache);
 
 // 对应 SpawnPlacementType.adjustSpawnPosition：仅 ON_GROUND 有实现（下方可寻路则下移一格）。
 Pos adjustSpawnPosition(World &world, Pos pos, const EntityType &type);
@@ -134,6 +138,11 @@ bool checkAnimalSpawnRules(const EntityType &type, World &world,
 using SpawnRule = bool (*)(const EntityType &type, World &world,
                            const worldgen::WorldgenRegistries *registries,
                            EntitySpawnReason reason, Pos pos, Random &random);
+using SpawnRuleCached = bool (*)(const EntityType &type, World &world,
+                                 const worldgen::WorldgenRegistries *registries,
+                                 EntitySpawnReason reason, Pos pos,
+                                 Random &random,
+                                 const LocalSectionCache<3, 2, 3> *cache);
 
 // 生成期（`WorldGenRegion`）谓词形态（S-3）。世界生成 worker 没有 `World`，
 // 因此 26.1 的逐品种谓词在这里被参数化为「形态 + 脚下标签」，由 S-2 的**同一张**
@@ -164,6 +173,7 @@ struct SpawnPlacementEntry {
   // 默认 MOTION_BLOCKING_NO_LEAVES；Parrot / Ocelot 在 26.1 注册为 MOTION_BLOCKING。
   HeightmapType heightmap = HeightmapType::MotionBlockingNoLeaves;
   SpawnRule rule = nullptr;
+  SpawnRuleCached cachedRule = nullptr;
   // true = 26.1 的逐品种谓词尚未移植，登记的是保守基线 checkMobSpawnRules（脚下方块
   // isValidSpawn），并在实现文件里带 TODO(S-5)。测试与文档据此逐条列出未移植项。
   bool placeholder = false;
@@ -196,6 +206,10 @@ public:
                        const worldgen::WorldgenRegistries *registries,
                        EntitySpawnReason reason, Pos pos,
                        Random &random) const;
+  bool checkSpawnRules(const EntityType &type, World &world,
+                       const worldgen::WorldgenRegistries *registries,
+                       EntitySpawnReason reason, Pos pos, Random &random,
+                       const LocalSectionCache<3, 2, 3> *cache) const;
   // 生成期（worker）版本：在只读 `WorldGenRegion` 上执行同一张注册表的 regionRule 形态。
   // 生成期没有 `World`（因此没有难度/光照引擎/数据包方块标签），语义边界见实现文件。
   bool checkSpawnRulesInRegion(const EntityType &type,
@@ -220,6 +234,10 @@ private:
 bool spawnCheckSpawnRules(const EntityType &type, World &world,
                           const worldgen::WorldgenRegistries *registries,
                           EntitySpawnReason reason, Pos pos, Random &random);
+bool spawnCheckSpawnRules(const EntityType &type, World &world,
+                          const worldgen::WorldgenRegistries *registries,
+                          EntitySpawnReason reason, Pos pos, Random &random,
+                          const LocalSectionCache<3, 2, 3> *cache);
 
 // 对应 SpawnPlacements.getHeightmapType：未注册类型返回 MOTION_BLOCKING_NO_LEAVES。
 HeightmapType spawnHeightmapType(const EntityType &type);

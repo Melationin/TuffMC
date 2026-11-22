@@ -42,16 +42,11 @@ Pos blockPositionOf(const Entity &entity) {
              static_cast<int>(std::floor(entity.position.z))};
 }
 
-bool isAlivePlayer(const std::shared_ptr<Entity> &entity) {
-  return entity && !entity->isRemoved() && entity->isPlayer();
-}
-
 std::vector<Entity *> alivePlayers(World &world) {
   std::vector<Entity *> players;
-  for (const auto &entity : world.entities) {
-    if (isAlivePlayer(entity))
-      players.push_back(entity.get());
-  }
+  players.reserve(world.playerGrid().size());
+  world.playerGrid().forEachPlayer(
+      [&](Entity &player) { players.push_back(&player); });
   return players;
 }
 

@@ -5,6 +5,7 @@
 namespace redstone {
 
 /// 流浪商人实体（`minecraft:wandering_trader`），独立推进 `despawnDelay` 倒计时并持久化 `DespawnDelay`。
+// TODO: Villager Brain schedules/gossips/golem summoning and WanderingTrader trade/drink goals
 class WanderingTrader final : public AgeableMob {
 public:
   explicit WanderingTrader(std::string_view typeId = "minecraft:wandering_trader");

@@ -30,6 +30,8 @@ bool SynchedEntityData::has(std::uint8_t id) const {
 
 const SynchedEntityData::Item &
 SynchedEntityData::getItem(std::uint8_t id) const {
+  if (id < items_.size() && items_[id].id == id)
+    return items_[id];
   for (const auto &item : items_)
     if (item.id == id)
       return item;
@@ -37,6 +39,8 @@ SynchedEntityData::getItem(std::uint8_t id) const {
 }
 
 SynchedEntityData::Item &SynchedEntityData::getItem(std::uint8_t id) {
+  if (id < items_.size() && items_[id].id == id)
+    return items_[id];
   for (auto &item : items_)
     if (item.id == id)
       return item;

@@ -1,6 +1,7 @@
 #include "redstone/world/level/spawning/spawn_placement.hpp"
 
 #include "redstone/world/block/block_tags.hpp"
+#include "redstone/world/chunk/local_section_cache.hpp"
 #include "redstone/world/level/engine.hpp"
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/block/redstone.hpp"
@@ -29,8 +30,34 @@ bool blockTagged(World &world, const BlockState &state, std::string_view tag) {
   return blockHasTag(state, tag).value_or(false);
 }
 
+BlockState readBlockCached(World &world,
+                           const LocalSectionCache<3, 2, 3> *cache, Pos pos) {
+  return cache ? cache->getBlock(pos.x, pos.y, pos.z) : world.getBlock(pos);
+}
+
+FluidState fluidStateFromBlock(const BlockState &state) {
+  if (state.isAir())
+    return FluidState{};
+  // SimpleWaterloggedBlock.getFluidState：waterlogged=true 时返回水源流体。
+  if (waterloggedOf(state))
+    return FluidState(Fluids::water(), 8, false);
+  return fluidStateOf(state);
+}
+
+FluidState spawnFluidStateAtCached(World &world,
+                                   const LocalSectionCache<3, 2, 3> *cache,
+                                   Pos pos) {
+  return fluidStateFromBlock(readBlockCached(world, cache, pos));
+}
+
+bool belowHasTagCached(World &world, const LocalSectionCache<3, 2, 3> *cache,
+                       Pos pos, std::string_view tag) {
+  return blockTagged(
+      world, readBlockCached(world, cache, Pos{pos.x, pos.y - 1, pos.z}), tag);
+}
+
 bool belowHasTag(World &world, Pos pos, std::string_view tag) {
-  return blockTagged(world, world.getBlock(Pos{pos.x, pos.y - 1, pos.z}), tag);
+  return belowHasTagCached(world, nullptr, pos, tag);
 }
 
 bool biomeHasTag(const worldgen::WorldgenRegistries *registries,
@@ -95,19 +122,65 @@ bool isSignalSourceForSpawning(const World &world, const BlockState &state) {
   return isRedstoneSignalSource(world, state);
 }
 
+bool checkMobSpawnRulesImpl(const EntityType &type, World &world,
+                            EntitySpawnReason reason, Pos pos,
+                            const LocalSectionCache<3, 2, 3> *cache) {
+  const Pos below{pos.x, pos.y - 1, pos.z};
+  return isSpawnerReason(reason) ||
+         stateIsValidSpawn(readBlockCached(world, cache, below), world, below,
+                           type);
+}
+
+bool checkMonsterSpawnRulesImpl(const EntityType &type, World &world,
+                                const worldgen::WorldgenRegistries *,
+                                EntitySpawnReason reason, Pos pos,
+                                Random &random,
+                                const LocalSectionCache<3, 2, 3> *cache) {
+  return world.difficulty != Difficulty::Peaceful &&
+         (entitySpawnReasonIgnoresLightRequirements(reason) ||
+          isDarkEnoughToSpawn(world, pos, random)) &&
+         checkMobSpawnRulesImpl(type, world, reason, pos, cache);
+}
+
+bool checkAnyLightMonsterSpawnRulesImpl(
+    const EntityType &type, World &world, const worldgen::WorldgenRegistries *,
+    EntitySpawnReason reason, Pos pos, Random &,
+    const LocalSectionCache<3, 2, 3> *cache) {
+  return world.difficulty != Difficulty::Peaceful &&
+         checkMobSpawnRulesImpl(type, world, reason, pos, cache);
+}
+
+bool checkSurfaceMonstersSpawnRulesImpl(
+    const EntityType &type, World &world,
+    const worldgen::WorldgenRegistries *registries, EntitySpawnReason reason,
+    Pos pos, Random &random, const LocalSectionCache<3, 2, 3> *cache) {
+  return checkMonsterSpawnRulesImpl(type, world, registries, reason, pos,
+                                    random, cache) &&
+         (isSpawnerReason(reason) || canSeeSky(world, pos));
+}
+
+template <auto CachedFn>
+bool uncachedRuleThunk(const EntityType &type, World &world,
+                       const worldgen::WorldgenRegistries *registries,
+                       EntitySpawnReason reason, Pos pos, Random &random) {
+  return CachedFn(type, world, registries, reason, pos, random, nullptr);
+}
+
 // ---- 26.1 逐品种谓词（SpawnPlacements.java 静态块的逐条移植）----
 
 bool ruleAnimal(const EntityType &, World &world,
                 const worldgen::WorldgenRegistries *, EntitySpawnReason reason,
-                Pos pos, Random &) {
-  return belowHasTag(world, pos, "minecraft:animals_spawnable_on") &&
+                Pos pos, Random &, const LocalSectionCache<3, 2, 3> *cache) {
+  return belowHasTagCached(world, cache, pos, "minecraft:animals_spawnable_on") &&
          brightEnoughToSpawn(world, reason, pos);
 }
 
 bool ruleMushroomCow(const EntityType &, World &world,
                      const worldgen::WorldgenRegistries *,
-                     EntitySpawnReason reason, Pos pos, Random &) {
-  return belowHasTag(world, pos, "minecraft:mooshrooms_spawnable_on") &&
+                     EntitySpawnReason reason, Pos pos, Random &,
+                     const LocalSectionCache<3, 2, 3> *cache) {
+  return belowHasTagCached(world, cache, pos,
+                           "minecraft:mooshrooms_spawnable_on") &&
          brightEnoughToSpawn(world, reason, pos);
 }
 
@@ -115,61 +188,69 @@ bool ruleMushroomCow(const EntityType &, World &world,
 // AgeableWaterCreature.checkSurfaceAgeableWaterCreatureSpawnRules 在 26.1 完全一致。
 bool ruleSurfaceWaterAnimal(const EntityType &, World &world,
                             const worldgen::WorldgenRegistries *,
-                            EntitySpawnReason, Pos pos, Random &) {
+                            EntitySpawnReason, Pos pos, Random &,
+                            const LocalSectionCache<3, 2, 3> *cache) {
   const int minSpawnLevel = world.seaLevel - 13;
   const Pos above{pos.x, pos.y + 1, pos.z};
   return pos.y >= minSpawnLevel && pos.y <= world.seaLevel &&
-         fluidHasTag(spawnFluidStateAt(world, Pos{pos.x, pos.y - 1, pos.z})
+         fluidHasTag(spawnFluidStateAtCached(world, cache,
+                                             Pos{pos.x, pos.y - 1, pos.z})
                          .getType(),
                      FluidTag::Water) &&
-         world.getBlock(above).is(Blocks::WATER);
+         readBlockCached(world, cache, above).is(Blocks::WATER);
 }
 
 bool ruleNautilus(const EntityType &, World &world,
                   const worldgen::WorldgenRegistries *, EntitySpawnReason,
-                  Pos pos, Random &) {
+                  Pos pos, Random &, const LocalSectionCache<3, 2, 3> *cache) {
   const int minSpawnLevel = world.seaLevel - 25;
   const Pos above{pos.x, pos.y + 1, pos.z};
   return pos.y >= minSpawnLevel && pos.y <= world.seaLevel - 5 &&
-         fluidHasTag(spawnFluidStateAt(world, Pos{pos.x, pos.y - 1, pos.z})
+         fluidHasTag(spawnFluidStateAtCached(world, cache,
+                                             Pos{pos.x, pos.y - 1, pos.z})
                          .getType(),
                      FluidTag::Water) &&
-         world.getBlock(above).is(Blocks::WATER);
+         readBlockCached(world, cache, above).is(Blocks::WATER);
 }
 
 bool ruleAxolotl(const EntityType &, World &world,
                  const worldgen::WorldgenRegistries *, EntitySpawnReason,
-                 Pos pos, Random &) {
-  return belowHasTag(world, pos, "minecraft:axolotls_spawnable_on");
+                 Pos pos, Random &, const LocalSectionCache<3, 2, 3> *cache) {
+  return belowHasTagCached(world, cache, pos, "minecraft:axolotls_spawnable_on");
 }
 
 bool ruleGlowSquid(const EntityType &, World &world,
                    const worldgen::WorldgenRegistries *, EntitySpawnReason,
-                   Pos pos, Random &) {
+                   Pos pos, Random &,
+                   const LocalSectionCache<3, 2, 3> *cache) {
   return pos.y <= world.seaLevel - 33 &&
          world.maxLocalRawBrightness(pos, 0) == 0 &&
-         world.getBlock(pos).is(Blocks::WATER);
+         readBlockCached(world, cache, pos).is(Blocks::WATER);
 }
 
 bool ruleGuardian(const EntityType &, World &world,
                   const worldgen::WorldgenRegistries *, EntitySpawnReason reason,
-                  Pos pos, Random &random) {
+                  Pos pos, Random &random,
+                  const LocalSectionCache<3, 2, 3> *cache) {
   return (random.nextInt(20) == 0 || !canSeeSkyFromBelowWater(world, pos)) &&
          world.difficulty != Difficulty::Peaceful &&
          (isSpawnerReason(reason) ||
-          fluidHasTag(spawnFluidStateAt(world, pos).getType(), FluidTag::Water)) &&
-         fluidHasTag(spawnFluidStateAt(world, Pos{pos.x, pos.y - 1, pos.z})
+          fluidHasTag(spawnFluidStateAtCached(world, cache, pos).getType(),
+                      FluidTag::Water)) &&
+         fluidHasTag(spawnFluidStateAtCached(world, cache,
+                                             Pos{pos.x, pos.y - 1, pos.z})
                          .getType(),
                      FluidTag::Water);
 }
 
 bool ruleDrowned(const EntityType &, World &world,
                  const worldgen::WorldgenRegistries *registries,
-                 EntitySpawnReason reason, Pos pos, Random &random) {
-  const bool waterBelow =
-      fluidHasTag(spawnFluidStateAt(world, Pos{pos.x, pos.y - 1, pos.z})
-                      .getType(),
-                  FluidTag::Water);
+                 EntitySpawnReason reason, Pos pos, Random &random,
+                 const LocalSectionCache<3, 2, 3> *cache) {
+  const bool waterBelow = fluidHasTag(
+      spawnFluidStateAtCached(world, cache, Pos{pos.x, pos.y - 1, pos.z})
+          .getType(),
+      FluidTag::Water);
   if (!waterBelow && !isSpawnerReason(reason))
     return false;
   const bool canMonsterSpawn =
@@ -177,7 +258,8 @@ bool ruleDrowned(const EntityType &, World &world,
       (entitySpawnReasonIgnoresLightRequirements(reason) ||
        isDarkEnoughToSpawn(world, pos, random)) &&
       (isSpawnerReason(reason) ||
-       fluidHasTag(spawnFluidStateAt(world, pos).getType(), FluidTag::Water));
+       fluidHasTag(spawnFluidStateAtCached(world, cache, pos).getType(),
+                   FluidTag::Water));
   if (!canMonsterSpawn ||
       (!isSpawnerReason(reason) && reason != EntitySpawnReason::Reinforcement)) {
     // registries 为空时无法判断 MORE_FREQUENT_DROWNED_SPAWNS，按「不属于该标签」处理，
@@ -194,7 +276,8 @@ bool ruleDrowned(const EntityType &, World &world,
 
 bool ruleBat(const EntityType &type, World &world,
              const worldgen::WorldgenRegistries *, EntitySpawnReason reason,
-             Pos pos, Random &random) {
+             Pos pos, Random &random,
+             const LocalSectionCache<3, 2, 3> *cache) {
   // 26.1 Bat.checkBatSpawnRules checks pos.getY() >= level.getHeightmapPos(WORLD_SURFACE, pos).getY()
   // where getHeightmapPos returns firstAvailable = world.height(WorldSurface) + 1.
   if (pos.y >= world.height(HeightmapType::WorldSurface, pos.x, pos.z) + 1)
@@ -205,18 +288,19 @@ bool ruleBat(const EntityType &type, World &world,
     return false;
   if (world.maxLocalRawBrightness(pos) > random.nextInt(4))
     return false;
-  if (!belowHasTag(world, pos, "minecraft:bats_spawnable_on"))
+  if (!belowHasTagCached(world, cache, pos, "minecraft:bats_spawnable_on"))
     return false;
-  return checkMobSpawnRules(type, world, reason, pos);
+  return checkMobSpawnRulesImpl(type, world, reason, pos, cache);
 }
 
 bool ruleSlime(const EntityType &type, World &world,
                const worldgen::WorldgenRegistries *registries,
-               EntitySpawnReason reason, Pos pos, Random &random) {
+               EntitySpawnReason reason, Pos pos, Random &random,
+               const LocalSectionCache<3, 2, 3> *cache) {
   if (world.difficulty == Difficulty::Peaceful)
     return false;
   if (isSpawnerReason(reason))
-    return checkMobSpawnRules(type, world, reason, pos);
+    return checkMobSpawnRulesImpl(type, world, reason, pos, cache);
   // Slime.checkSlimeSpawnRules：沼泽/红树林沼泽 50 < y < 70 的月相概率分支。
   // surfaceSlimeSpawnChance 对应 EnvironmentAttributes.SURFACE_SLIME_SPAWN_CHANCE
   // （26.1 由月相时间线调制为 0.0..0.5，TODO(S-5) 见 engine.hpp）。
@@ -226,116 +310,134 @@ bool ruleSlime(const EntityType &type, World &world,
       pos.y > 50 && pos.y < 70) {
     if (random.nextFloat() < world.surfaceSlimeSpawnChance &&
         world.maxLocalRawBrightness(pos) <= random.nextInt(8))
-      return checkMobSpawnRules(type, world, reason, pos);
+      return checkMobSpawnRulesImpl(type, world, reason, pos, cache);
   }
   // 26.1 的 WorldGenLevel 分支：ServerLevel 实现 WorldGenLevel，运行期同样生效。
   const bool slimeChunk = isSlimeChunk(static_cast<std::int64_t>(world.seed),
                                        pos.x >> 4, pos.z >> 4);
   if (random.nextInt(10) == 0 && slimeChunk && pos.y < 40)
-    return checkMobSpawnRules(type, world, reason, pos);
+    return checkMobSpawnRulesImpl(type, world, reason, pos, cache);
   return false;
 }
 
 bool ruleGhast(const EntityType &type, World &world,
                const worldgen::WorldgenRegistries *, EntitySpawnReason reason,
-               Pos pos, Random &random) {
+               Pos pos, Random &random,
+               const LocalSectionCache<3, 2, 3> *cache) {
   return world.difficulty != Difficulty::Peaceful &&
          random.nextInt(20) == 0 &&
-         checkMobSpawnRules(type, world, reason, pos);
+         checkMobSpawnRulesImpl(type, world, reason, pos, cache);
 }
 
 bool ruleMagmaCube(const EntityType &, World &world,
                    const worldgen::WorldgenRegistries *, EntitySpawnReason,
-                   Pos, Random &) {
+                   Pos, Random &, const LocalSectionCache<3, 2, 3> *) {
   return world.difficulty != Difficulty::Peaceful;
 }
 
 bool ruleStrider(const EntityType &, World &world,
                  const worldgen::WorldgenRegistries *, EntitySpawnReason, Pos pos,
-                 Random &) {
+                 Random &, const LocalSectionCache<3, 2, 3> *cache) {
   Pos checkPos = pos;
   do {
     checkPos.y += 1;
-  } while (fluidHasTag(spawnFluidStateAt(world, checkPos).getType(),
+  } while (fluidHasTag(spawnFluidStateAtCached(world, cache, checkPos).getType(),
                        FluidTag::Lava));
-  return world.getBlock(checkPos).isAir();
+  return readBlockCached(world, cache, checkPos).isAir();
 }
 
 bool ruleZombifiedPiglin(const EntityType &, World &world,
                          const worldgen::WorldgenRegistries *,
-                         EntitySpawnReason, Pos pos, Random &) {
+                         EntitySpawnReason, Pos pos, Random &,
+                         const LocalSectionCache<3, 2, 3> *cache) {
   return world.difficulty != Difficulty::Peaceful &&
-         !world.getBlock(Pos{pos.x, pos.y - 1, pos.z})
+         !readBlockCached(world, cache, Pos{pos.x, pos.y - 1, pos.z})
               .is(Blocks::NETHER_WART_BLOCK);
 }
 
 bool rulePiglin(const EntityType &, World &world,
                 const worldgen::WorldgenRegistries *, EntitySpawnReason, Pos pos,
-                Random &) {
-  return !world.getBlock(Pos{pos.x, pos.y - 1, pos.z})
+                Random &, const LocalSectionCache<3, 2, 3> *cache) {
+  return !readBlockCached(world, cache, Pos{pos.x, pos.y - 1, pos.z})
               .is(Blocks::NETHER_WART_BLOCK);
 }
 
 bool ruleOcelot(const EntityType &, World &, const worldgen::WorldgenRegistries *,
-                EntitySpawnReason, Pos, Random &random) {
+                EntitySpawnReason, Pos, Random &random,
+                const LocalSectionCache<3, 2, 3> *) {
   return random.nextInt(3) != 0;
 }
 
 bool rulePolarBear(const EntityType &type, World &world,
                    const worldgen::WorldgenRegistries *registries,
-                   EntitySpawnReason reason, Pos pos, Random &random) {
+                   EntitySpawnReason reason, Pos pos, Random &random,
+                   const LocalSectionCache<3, 2, 3> *cache) {
   if (registries != nullptr &&
       biomeHasTag(registries, world.getBiome(pos),
                   "#minecraft:polar_bears_spawn_on_alternate_blocks"))
     return brightEnoughToSpawn(world, reason, pos) &&
-           belowHasTag(world, pos,
-                       "minecraft:polar_bears_spawnable_on_alternate");
-  return ruleAnimal(type, world, registries, reason, pos, random);
+           belowHasTagCached(world, cache, pos,
+                             "minecraft:polar_bears_spawnable_on_alternate");
+  return ruleAnimal(type, world, registries, reason, pos, random, cache);
 }
 
 bool ruleTurtle(const EntityType &, World &world,
                 const worldgen::WorldgenRegistries *, EntitySpawnReason reason,
-                Pos pos, Random &) {
+                Pos pos, Random &, const LocalSectionCache<3, 2, 3> *cache) {
   return pos.y < world.seaLevel + 4 &&
-         belowHasTag(world, pos, "minecraft:sand") &&
+         belowHasTagCached(world, cache, pos, "minecraft:sand") &&
          brightEnoughToSpawn(world, reason, pos);
 }
 
 bool ruleTropicalFish(const EntityType &type, World &world,
                       const worldgen::WorldgenRegistries *registries,
-                      EntitySpawnReason reason, Pos pos, Random &random) {
-  if (!fluidHasTag(spawnFluidStateAt(world, Pos{pos.x, pos.y - 1, pos.z})
+                      EntitySpawnReason reason, Pos pos, Random &random,
+                      const LocalSectionCache<3, 2, 3> *cache) {
+  if (!fluidHasTag(spawnFluidStateAtCached(world, cache,
+                                           Pos{pos.x, pos.y - 1, pos.z})
                        .getType(),
                    FluidTag::Water) ||
-      !world.getBlock(Pos{pos.x, pos.y + 1, pos.z}).is(Blocks::WATER))
+      !readBlockCached(world, cache, Pos{pos.x, pos.y + 1, pos.z})
+           .is(Blocks::WATER))
     return false;
   return (registries != nullptr &&
           biomeHasTag(registries, world.getBiome(pos),
                       "#minecraft:allows_tropical_fish_spawns_at_any_height")) ||
-         ruleSurfaceWaterAnimal(type, world, registries, reason, pos, random);
+         ruleSurfaceWaterAnimal(type, world, registries, reason, pos, random,
+                                cache);
 }
 
 // 注：SKELETON_HORSE 不在 S-1 的 55 种白名单内，故不登记（谓词表与白名单严格一致）。
 
 bool ruleStray(const EntityType &type, World &world,
                const worldgen::WorldgenRegistries *registries,
-               EntitySpawnReason reason, Pos pos, Random &random) {
+               EntitySpawnReason reason, Pos pos, Random &random,
+               const LocalSectionCache<3, 2, 3> *cache) {
   Pos checkSkyPos = pos;
   do {
     checkSkyPos.y += 1;
-  } while (world.getBlock(checkSkyPos).is(Blocks::POWDER_SNOW));
-  return checkMonsterSpawnRules(type, world, registries, reason, pos, random) &&
+  } while (readBlockCached(world, cache, checkSkyPos).is(Blocks::POWDER_SNOW));
+  return checkMonsterSpawnRulesImpl(type, world, registries, reason, pos,
+                                    random, cache) &&
          (isSpawnerReason(reason) ||
           canSeeSky(world, Pos{checkSkyPos.x, checkSkyPos.y - 1, checkSkyPos.z}));
 }
 
 bool rulePatrollingMonster(const EntityType &type, World &world,
                            const worldgen::WorldgenRegistries *registries,
-                           EntitySpawnReason reason, Pos pos, Random &random) {
+                           EntitySpawnReason reason, Pos pos, Random &random,
+                           const LocalSectionCache<3, 2, 3> *cache) {
   return blockLightAt(world, pos) > 8
              ? false
-             : checkAnyLightMonsterSpawnRules(type, world, registries, reason,
-                                              pos, random);
+             : checkAnyLightMonsterSpawnRulesImpl(type, world, registries,
+                                                  reason, pos, random, cache);
+}
+
+bool ruleMobFallback(const EntityType &type, World &world,
+                     const worldgen::WorldgenRegistries *,
+                     EntitySpawnReason reason, Pos pos, Random &,
+                     const LocalSectionCache<3, 2, 3> *cache) {
+  return checkMobSpawnRulesImpl(type, world, reason, pos, cache);
 }
 
 } // namespace
@@ -375,13 +477,7 @@ bool isWithinWorldBorder(Pos pos) noexcept {
 }
 
 FluidState spawnFluidStateAt(World &world, Pos pos) {
-  const BlockState state = world.getBlock(pos);
-  if (state.isAir())
-    return FluidState{};
-  // SimpleWaterloggedBlock.getFluidState：waterlogged=true 时返回水源流体。
-  if (waterloggedOf(state))
-    return FluidState(Fluids::water(), 8, false);
-  return fluidStateOf(state);
+  return fluidStateFromBlock(world.getBlock(pos));
 }
 
 bool canSeeSky(World &world, Pos pos) {
@@ -525,7 +621,8 @@ bool isValidEmptySpawnBlock(World &world, Pos pos, const BlockState &state,
   return !entityTypeIsBlockDangerous(type, state);
 }
 
-bool isSpawnPositionOk(World &world, Pos pos, const EntityType &type) {
+bool isSpawnPositionOk(World &world, Pos pos, const EntityType &type,
+                       const LocalSectionCache<3, 2, 3> *cache) {
   switch (SpawnPlacements::instance().placementType(type)) {
   case SpawnPlacementType::NoRestrictions:
     return true;
@@ -533,27 +630,36 @@ bool isSpawnPositionOk(World &world, Pos pos, const EntityType &type) {
     if (!isWithinWorldBorder(pos))
       return false;
     const Pos above{pos.x, pos.y + 1, pos.z};
-    return fluidHasTag(spawnFluidStateAt(world, pos).getType(), FluidTag::Water) &&
-           !isRedstoneConductor(world.getBlock(above));
+    return fluidHasTag(spawnFluidStateAtCached(world, cache, pos).getType(),
+                       FluidTag::Water) &&
+           !isRedstoneConductor(readBlockCached(world, cache, above));
   }
   case SpawnPlacementType::InLava:
     return isWithinWorldBorder(pos) &&
-           fluidHasTag(spawnFluidStateAt(world, pos).getType(), FluidTag::Lava);
+           fluidHasTag(spawnFluidStateAtCached(world, cache, pos).getType(),
+                       FluidTag::Lava);
   case SpawnPlacementType::OnGround: {
     if (!isWithinWorldBorder(pos))
       return false;
     const Pos above{pos.x, pos.y + 1, pos.z};
     const Pos below{pos.x, pos.y - 1, pos.z};
-    const BlockState belowState = world.getBlock(below);
+    const BlockState belowState = readBlockCached(world, cache, below);
     if (!stateIsValidSpawn(belowState, world, below, type))
       return false;
-    return isValidEmptySpawnBlock(world, pos, world.getBlock(pos),
-                                 spawnFluidStateAt(world, pos), type) &&
-           isValidEmptySpawnBlock(world, above, world.getBlock(above),
-                                 spawnFluidStateAt(world, above), type);
+    const BlockState posState = readBlockCached(world, cache, pos);
+    if (!isValidEmptySpawnBlock(world, pos, posState,
+                                fluidStateFromBlock(posState), type))
+      return false;
+    const BlockState aboveState = readBlockCached(world, cache, above);
+    return isValidEmptySpawnBlock(world, above, aboveState,
+                                  fluidStateFromBlock(aboveState), type);
   }
   }
   return false;
+}
+
+bool isSpawnPositionOk(World &world, Pos pos, const EntityType &type) {
+  return isSpawnPositionOk(world, pos, type, nullptr);
 }
 
 Pos adjustSpawnPosition(World &world, Pos pos, const EntityType &type) {
@@ -629,6 +735,8 @@ bool isValidEmptySpawnBlockInRegion(const WorldGenRegion &region, Pos pos,
                                     const BlockState &state,
                                     const FluidState &fluid,
                                     const EntityType &type) {
+  (void)region;
+  (void)pos;
   if (isCollisionShapeFullBlockInRegion(state))
     return false;
   if (isSignalSourceForSpawningInRegion(state))
@@ -713,33 +821,30 @@ bool isDarkEnoughToSpawn(World &world, Pos pos, Random &random) {
 
 bool checkMobSpawnRules(const EntityType &type, World &world,
                         EntitySpawnReason reason, Pos pos) {
-  const Pos below{pos.x, pos.y - 1, pos.z};
-  return isSpawnerReason(reason) ||
-         stateIsValidSpawn(world.getBlock(below), world, below, type);
+  return checkMobSpawnRulesImpl(type, world, reason, pos, nullptr);
 }
 
 bool checkMonsterSpawnRules(const EntityType &type, World &world,
-                            const worldgen::WorldgenRegistries *,
+                            const worldgen::WorldgenRegistries *registries,
                             EntitySpawnReason reason, Pos pos, Random &random) {
-  return world.difficulty != Difficulty::Peaceful &&
-         (entitySpawnReasonIgnoresLightRequirements(reason) ||
-          isDarkEnoughToSpawn(world, pos, random)) &&
-         checkMobSpawnRules(type, world, reason, pos);
+  return checkMonsterSpawnRulesImpl(type, world, registries, reason, pos,
+                                    random, nullptr);
 }
 
 bool checkAnyLightMonsterSpawnRules(
-    const EntityType &type, World &world, const worldgen::WorldgenRegistries *,
-    EntitySpawnReason reason, Pos pos, Random &) {
-  return world.difficulty != Difficulty::Peaceful &&
-         checkMobSpawnRules(type, world, reason, pos);
+    const EntityType &type, World &world,
+    const worldgen::WorldgenRegistries *registries, EntitySpawnReason reason,
+    Pos pos, Random &random) {
+  return checkAnyLightMonsterSpawnRulesImpl(type, world, registries, reason,
+                                            pos, random, nullptr);
 }
 
 bool checkSurfaceMonstersSpawnRules(
     const EntityType &type, World &world,
     const worldgen::WorldgenRegistries *registries, EntitySpawnReason reason,
     Pos pos, Random &random) {
-  return checkMonsterSpawnRules(type, world, registries, reason, pos, random) &&
-         (isSpawnerReason(reason) || canSeeSky(world, pos));
+  return checkSurfaceMonstersSpawnRulesImpl(type, world, registries, reason,
+                                            pos, random, nullptr);
 }
 
 bool checkAnimalSpawnRules(const EntityType &, World &world,
@@ -778,10 +883,22 @@ SpawnPlacements::SpawnPlacements() {
                               HeightmapType::MotionBlockingNoLeaves,
                           SpawnRegionRule regionRule =
                               SpawnRegionRule::Unavailable,
-                          std::string_view spawnableTag = {}) {
-    entries_.push_back(SpawnPlacementEntry{id, placement, heightmap, rule, false,
-                                           regionRule, spawnableTag});
+                          std::string_view spawnableTag = {},
+                          SpawnRuleCached cachedRule = nullptr) {
+    entries_.push_back(SpawnPlacementEntry{id, placement, heightmap, rule,
+                                           cachedRule, false, regionRule,
+                                           spawnableTag});
   };
+  const auto addCached =
+      [this](std::string_view id, SpawnPlacementType placement,
+             SpawnRuleCached cachedRule, SpawnRule uncachedRule,
+             HeightmapType heightmap = HeightmapType::MotionBlockingNoLeaves,
+             SpawnRegionRule regionRule = SpawnRegionRule::Unavailable,
+             std::string_view spawnableTag = {}) {
+        entries_.push_back(SpawnPlacementEntry{
+            id, placement, heightmap, uncachedRule, cachedRule, false,
+            regionRule, spawnableTag});
+      };
   const SpawnPlacementType ground = SpawnPlacementType::OnGround;
   const SpawnPlacementType water = SpawnPlacementType::InWater;
   const SpawnPlacementType none = SpawnPlacementType::NoRestrictions;
@@ -797,10 +914,13 @@ SpawnPlacements::SpawnPlacements() {
       },
       HeightmapType::MotionBlockingNoLeaves,
       SpawnRegionRule::TagAndBrightness, "minecraft:armadillo_spawnable_on");
-  add("minecraft:axolotl", water, ruleAxolotl);
-  add("minecraft:bat", ground, ruleBat);
-  add("minecraft:blaze", ground, checkAnyLightMonsterSpawnRules);
-  add("minecraft:bogged", ground, checkMonsterSpawnRules);
+  addCached("minecraft:axolotl", water, ruleAxolotl,
+            uncachedRuleThunk<ruleAxolotl>);
+  addCached("minecraft:bat", ground, ruleBat, uncachedRuleThunk<ruleBat>);
+  addCached("minecraft:blaze", ground, checkAnyLightMonsterSpawnRulesImpl,
+            checkAnyLightMonsterSpawnRules);
+  addCached("minecraft:bogged", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
   add("minecraft:camel", ground,
       [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
          EntitySpawnReason s, Pos p, Random &) {
@@ -809,23 +929,30 @@ SpawnPlacements::SpawnPlacements() {
       },
       HeightmapType::MotionBlockingNoLeaves,
       SpawnRegionRule::TagAndBrightness, "minecraft:camels_spawnable_on");
-  add("minecraft:cat", ground, ruleAnimal,
-      HeightmapType::MotionBlockingNoLeaves,
-      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
-  add("minecraft:chicken", ground, ruleAnimal,
-      HeightmapType::MotionBlockingNoLeaves,
-      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
-  add("minecraft:cod", water, ruleSurfaceWaterAnimal);
-  add("minecraft:cow", ground, ruleAnimal,
-      HeightmapType::MotionBlockingNoLeaves,
-      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
-  add("minecraft:creeper", ground, checkMonsterSpawnRules);
-  add("minecraft:dolphin", water, ruleSurfaceWaterAnimal);
-  add("minecraft:donkey", ground, ruleAnimal,
-      HeightmapType::MotionBlockingNoLeaves,
-      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
-  add("minecraft:drowned", water, ruleDrowned);
-  add("minecraft:enderman", ground, checkMonsterSpawnRules);
+  addCached("minecraft:cat", ground, ruleAnimal, uncachedRuleThunk<ruleAnimal>,
+            HeightmapType::MotionBlockingNoLeaves,
+            SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  addCached("minecraft:chicken", ground, ruleAnimal,
+            uncachedRuleThunk<ruleAnimal>,
+            HeightmapType::MotionBlockingNoLeaves,
+            SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  addCached("minecraft:cod", water, ruleSurfaceWaterAnimal,
+            uncachedRuleThunk<ruleSurfaceWaterAnimal>);
+  addCached("minecraft:cow", ground, ruleAnimal, uncachedRuleThunk<ruleAnimal>,
+            HeightmapType::MotionBlockingNoLeaves,
+            SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  addCached("minecraft:creeper", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:dolphin", water, ruleSurfaceWaterAnimal,
+            uncachedRuleThunk<ruleSurfaceWaterAnimal>);
+  addCached("minecraft:donkey", ground, ruleAnimal,
+            uncachedRuleThunk<ruleAnimal>,
+            HeightmapType::MotionBlockingNoLeaves,
+            SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  addCached("minecraft:drowned", water, ruleDrowned,
+            uncachedRuleThunk<ruleDrowned>);
+  addCached("minecraft:enderman", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
   add("minecraft:fox", none,
       [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
          EntitySpawnReason s, Pos p, Random &) {
@@ -842,8 +969,10 @@ SpawnPlacements::SpawnPlacements() {
       },
       HeightmapType::MotionBlockingNoLeaves,
       SpawnRegionRule::TagAndBrightness, "minecraft:frogs_spawnable_on");
-  add("minecraft:ghast", ground, ruleGhast);
-  add("minecraft:glow_squid", water, ruleGlowSquid);
+  addCached("minecraft:ghast", ground, ruleGhast,
+            uncachedRuleThunk<ruleGhast>);
+  addCached("minecraft:glow_squid", water, ruleGlowSquid,
+            uncachedRuleThunk<ruleGlowSquid>);
   add("minecraft:goat", ground,
       [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
          EntitySpawnReason s, Pos p, Random &) {
@@ -852,27 +981,39 @@ SpawnPlacements::SpawnPlacements() {
       },
       HeightmapType::MotionBlockingNoLeaves,
       SpawnRegionRule::TagAndBrightness, "minecraft:goats_spawnable_on");
-  add("minecraft:guardian", water, ruleGuardian);
-  add("minecraft:hoglin", ground, rulePiglin);
-  add("minecraft:horse", ground, ruleAnimal,
-      HeightmapType::MotionBlockingNoLeaves,
-      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
-  add("minecraft:husk", ground, checkSurfaceMonstersSpawnRules);
-  add("minecraft:llama", ground, ruleAnimal,
-      HeightmapType::MotionBlockingNoLeaves,
-      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
-  add("minecraft:magma_cube", ground, ruleMagmaCube);
-  add("minecraft:mooshroom", ground, ruleMushroomCow,
-      HeightmapType::MotionBlockingNoLeaves,
-      SpawnRegionRule::TagAndBrightness, "minecraft:mooshrooms_spawnable_on");
-  add("minecraft:nautilus", water, ruleNautilus);
+  addCached("minecraft:guardian", water, ruleGuardian,
+            uncachedRuleThunk<ruleGuardian>);
+  addCached("minecraft:hoglin", ground, rulePiglin,
+            uncachedRuleThunk<rulePiglin>);
+  addCached("minecraft:horse", ground, ruleAnimal,
+            uncachedRuleThunk<ruleAnimal>,
+            HeightmapType::MotionBlockingNoLeaves,
+            SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  addCached("minecraft:husk", ground, checkSurfaceMonstersSpawnRulesImpl,
+            checkSurfaceMonstersSpawnRules);
+  addCached("minecraft:llama", ground, ruleAnimal,
+            uncachedRuleThunk<ruleAnimal>,
+            HeightmapType::MotionBlockingNoLeaves,
+            SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  addCached("minecraft:magma_cube", ground, ruleMagmaCube,
+            uncachedRuleThunk<ruleMagmaCube>);
+  addCached("minecraft:mooshroom", ground, ruleMushroomCow,
+            uncachedRuleThunk<ruleMushroomCow>,
+            HeightmapType::MotionBlockingNoLeaves,
+            SpawnRegionRule::TagAndBrightness,
+            "minecraft:mooshrooms_spawnable_on");
+  addCached("minecraft:nautilus", water, ruleNautilus,
+            uncachedRuleThunk<ruleNautilus>);
   // 26.1 把 Ocelot / Parrot 的 heightmap 显式注册为 MOTION_BLOCKING（含树叶）。
-  add("minecraft:ocelot", ground, ruleOcelot, HeightmapType::MotionBlocking,
-      SpawnRegionRule::Ocelot);
-  add("minecraft:panda", none, ruleAnimal,
-      HeightmapType::MotionBlockingNoLeaves,
-      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
-  add("minecraft:parched", ground, checkSurfaceMonstersSpawnRules);
+  addCached("minecraft:ocelot", ground, ruleOcelot,
+            uncachedRuleThunk<ruleOcelot>, HeightmapType::MotionBlocking,
+            SpawnRegionRule::Ocelot);
+  addCached("minecraft:panda", none, ruleAnimal,
+            uncachedRuleThunk<ruleAnimal>,
+            HeightmapType::MotionBlockingNoLeaves,
+            SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  addCached("minecraft:parched", ground, checkSurfaceMonstersSpawnRulesImpl,
+            checkSurfaceMonstersSpawnRules);
   add("minecraft:parrot", ground,
       [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
          EntitySpawnReason s, Pos p, Random &) {
@@ -881,19 +1022,20 @@ SpawnPlacements::SpawnPlacements() {
       },
       HeightmapType::MotionBlocking, SpawnRegionRule::TagAndBrightness,
       "minecraft:parrots_spawnable_on");
-  add("minecraft:pig", ground, ruleAnimal,
-      HeightmapType::MotionBlockingNoLeaves,
-      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
-  add("minecraft:phantom", none,
-      [](const EntityType &t, World &w, const worldgen::WorldgenRegistries *,
-         EntitySpawnReason s, Pos p, Random &) {
-        return checkMobSpawnRules(t, w, s, p);
-      });
-  add("minecraft:piglin", ground, rulePiglin);
-  add("minecraft:pillager", ground, rulePatrollingMonster);
-  add("minecraft:polar_bear", ground, rulePolarBear,
-      HeightmapType::MotionBlockingNoLeaves, SpawnRegionRule::PolarBear);
-  add("minecraft:pufferfish", water, ruleSurfaceWaterAnimal);
+  addCached("minecraft:pig", ground, ruleAnimal, uncachedRuleThunk<ruleAnimal>,
+            HeightmapType::MotionBlockingNoLeaves,
+            SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  addCached("minecraft:phantom", none, ruleMobFallback,
+            uncachedRuleThunk<ruleMobFallback>);
+  addCached("minecraft:piglin", ground, rulePiglin,
+            uncachedRuleThunk<rulePiglin>);
+  addCached("minecraft:pillager", ground, rulePatrollingMonster,
+            uncachedRuleThunk<rulePatrollingMonster>);
+  addCached("minecraft:polar_bear", ground, rulePolarBear,
+            uncachedRuleThunk<rulePolarBear>,
+            HeightmapType::MotionBlockingNoLeaves, SpawnRegionRule::PolarBear);
+  addCached("minecraft:pufferfish", water, ruleSurfaceWaterAnimal,
+            uncachedRuleThunk<ruleSurfaceWaterAnimal>);
   add("minecraft:rabbit", ground,
       [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
          EntitySpawnReason s, Pos p, Random &) {
@@ -902,30 +1044,40 @@ SpawnPlacements::SpawnPlacements() {
       },
       HeightmapType::MotionBlockingNoLeaves,
       SpawnRegionRule::TagAndBrightness, "minecraft:rabbits_spawnable_on");
-  add("minecraft:salmon", water, ruleSurfaceWaterAnimal);
-  add("minecraft:sheep", ground, ruleAnimal,
-      HeightmapType::MotionBlockingNoLeaves,
-      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
-  add("minecraft:skeleton", ground, checkMonsterSpawnRules);
-  add("minecraft:slime", ground, ruleSlime);
-  add("minecraft:spider", ground, checkMonsterSpawnRules);
-  add("minecraft:squid", water, ruleSurfaceWaterAnimal);
-  add("minecraft:stray", ground, ruleStray);
-  add("minecraft:strider", SpawnPlacementType::InLava, ruleStrider,
-      HeightmapType::MotionBlockingNoLeaves, SpawnRegionRule::Strider);
-  add("minecraft:trader_llama", none, ruleAnimal,
-      HeightmapType::MotionBlockingNoLeaves,
-      SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
-  add("minecraft:tropical_fish", water, ruleTropicalFish);
-  add("minecraft:turtle", ground, ruleTurtle,
-      HeightmapType::MotionBlockingNoLeaves, SpawnRegionRule::Turtle);
-  add("minecraft:wandering_trader", ground,
-      [](const EntityType &t, World &w, const worldgen::WorldgenRegistries *,
-         EntitySpawnReason s, Pos p, Random &) {
-        return checkMobSpawnRules(t, w, s, p);
-      });
-  add("minecraft:witch", ground, checkMonsterSpawnRules);
-  add("minecraft:wither_skeleton", ground, checkMonsterSpawnRules);
+  addCached("minecraft:salmon", water, ruleSurfaceWaterAnimal,
+            uncachedRuleThunk<ruleSurfaceWaterAnimal>);
+  addCached("minecraft:sheep", ground, ruleAnimal,
+            uncachedRuleThunk<ruleAnimal>,
+            HeightmapType::MotionBlockingNoLeaves,
+            SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  addCached("minecraft:skeleton", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:slime", ground, ruleSlime,
+            uncachedRuleThunk<ruleSlime>);
+  addCached("minecraft:spider", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:squid", water, ruleSurfaceWaterAnimal,
+            uncachedRuleThunk<ruleSurfaceWaterAnimal>);
+  addCached("minecraft:stray", ground, ruleStray,
+            uncachedRuleThunk<ruleStray>);
+  addCached("minecraft:strider", SpawnPlacementType::InLava, ruleStrider,
+            uncachedRuleThunk<ruleStrider>,
+            HeightmapType::MotionBlockingNoLeaves, SpawnRegionRule::Strider);
+  addCached("minecraft:trader_llama", none, ruleAnimal,
+            uncachedRuleThunk<ruleAnimal>,
+            HeightmapType::MotionBlockingNoLeaves,
+            SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  addCached("minecraft:tropical_fish", water, ruleTropicalFish,
+            uncachedRuleThunk<ruleTropicalFish>);
+  addCached("minecraft:turtle", ground, ruleTurtle,
+            uncachedRuleThunk<ruleTurtle>,
+            HeightmapType::MotionBlockingNoLeaves, SpawnRegionRule::Turtle);
+  addCached("minecraft:wandering_trader", ground, ruleMobFallback,
+            uncachedRuleThunk<ruleMobFallback>);
+  addCached("minecraft:witch", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:wither_skeleton", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
   add("minecraft:wolf", ground,
       [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
          EntitySpawnReason s, Pos p, Random &) {
@@ -934,10 +1086,14 @@ SpawnPlacements::SpawnPlacements() {
       },
       HeightmapType::MotionBlockingNoLeaves,
       SpawnRegionRule::TagAndBrightness, "minecraft:wolves_spawnable_on");
-  add("minecraft:zombie", ground, checkMonsterSpawnRules);
-  add("minecraft:zombie_horse", ground, checkMonsterSpawnRules);
-  add("minecraft:zombie_villager", ground, checkMonsterSpawnRules);
-  add("minecraft:zombified_piglin", ground, ruleZombifiedPiglin);
+  addCached("minecraft:zombie", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:zombie_horse", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:zombie_villager", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:zombified_piglin", ground, ruleZombifiedPiglin,
+            uncachedRuleThunk<ruleZombifiedPiglin>);
   std::sort(entries_.begin(), entries_.end(),
             [](const SpawnPlacementEntry &a, const SpawnPlacementEntry &b) {
               return a.typeId < b.typeId;
@@ -974,11 +1130,27 @@ HeightmapType SpawnPlacements::heightmapType(const EntityType &type) const {
 bool SpawnPlacements::checkSpawnRules(
     const EntityType &type, World &world,
     const worldgen::WorldgenRegistries *registries, EntitySpawnReason reason,
-    Pos pos, Random &random) const {
+    Pos pos, Random &random, const LocalSectionCache<3, 2, 3> *cache) const {
   const SpawnPlacementEntry *entry = find(type.name);
-  if (entry == nullptr || entry->rule == nullptr)
+  if (entry == nullptr)
+    return true;
+  if (cache != nullptr && entry->cachedRule != nullptr)
+    return entry->cachedRule(type, world, registries, reason, pos, random,
+                             cache);
+  if (cache != nullptr && entry->regionRule == SpawnRegionRule::TagAndBrightness &&
+      !entry->spawnableTag.empty())
+    return belowHasTagCached(world, cache, pos, entry->spawnableTag) &&
+           brightEnoughToSpawn(world, reason, pos);
+  if (entry->rule == nullptr)
     return true;
   return entry->rule(type, world, registries, reason, pos, random);
+}
+
+bool SpawnPlacements::checkSpawnRules(
+    const EntityType &type, World &world,
+    const worldgen::WorldgenRegistries *registries, EntitySpawnReason reason,
+    Pos pos, Random &random) const {
+  return checkSpawnRules(type, world, registries, reason, pos, random, nullptr);
 }
 
 bool SpawnPlacements::checkSpawnRules(const EntityType &type, World &world,
@@ -1044,9 +1216,18 @@ bool SpawnPlacements::checkSpawnRulesInRegion(
 
 bool spawnCheckSpawnRules(const EntityType &type, World &world,
                           const worldgen::WorldgenRegistries *registries,
+                          EntitySpawnReason reason, Pos pos, Random &random,
+                          const LocalSectionCache<3, 2, 3> *cache) {
+  return SpawnPlacements::instance().checkSpawnRules(type, world, registries,
+                                                     reason, pos, random, cache);
+}
+
+bool spawnCheckSpawnRules(const EntityType &type, World &world,
+                          const worldgen::WorldgenRegistries *registries,
                           EntitySpawnReason reason, Pos pos, Random &random) {
   return SpawnPlacements::instance().checkSpawnRules(type, world, registries,
-                                                     reason, pos, random);
+                                                     reason, pos, random,
+                                                     nullptr);
 }
 
 HeightmapType spawnHeightmapType(const EntityType &type) {

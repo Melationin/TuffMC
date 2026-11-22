@@ -1,0 +1,282 @@
+#include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/ai/goal/animal_goals.hpp"
+#include "redstone/world/entity/ai/goal/common_goals.hpp"
+#include "redstone/world/entity/player.hpp"
+#include "redstone/world/item/item.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
+
+#include <array>
+#include <memory>
+
+namespace redstone {
+namespace {
+
+constexpr std::array<std::string_view, 16> kWoolItemNames{
+    "minecraft:white_wool",      "minecraft:orange_wool",
+    "minecraft:magenta_wool",    "minecraft:light_blue_wool",
+    "minecraft:yellow_wool",     "minecraft:lime_wool",
+    "minecraft:pink_wool",       "minecraft:gray_wool",
+    "minecraft:light_gray_wool", "minecraft:cyan_wool",
+    "minecraft:purple_wool",     "minecraft:blue_wool",
+    "minecraft:brown_wool",      "minecraft:green_wool",
+    "minecraft:red_wool",        "minecraft:black_wool",
+};
+
+} // namespace
+
+// ===========================================================================
+// Pig
+// ===========================================================================
+
+Pig::Pig(std::string_view typeId) : Animal(typeId) {}
+
+bool Pig::isFood(const ItemStack &stack) const {
+  if (stack.empty()) {
+    return false;
+  }
+  const Item *item = stack.item();
+  return item != nullptr && item->hasTag("minecraft:pig_food");
+}
+
+void Pig::registerGoals() {
+  goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(1, std::make_unique<PanicGoal>(*this, 1.25));
+  goalSelector().addGoal(3, std::make_unique<BreedGoal>(*this, 1.0));
+  goalSelector().addGoal(
+      4, std::make_unique<TemptGoal>(
+             *this, 1.2,
+             [](const ItemStack &stack) {
+               return !stack.empty() && stack.id == "minecraft:carrot_on_a_stick";
+             },
+             false));
+  goalSelector().addGoal(
+      4, std::make_unique<TemptGoal>(
+             *this, 1.2, [this](const ItemStack &stack) { return isFood(stack); },
+             false));
+  goalSelector().addGoal(5, std::make_unique<FollowParentGoal>(*this, 1.1));
+  goalSelector().addGoal(
+      6, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
+  goalSelector().addGoal(7, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+  goalSelector().addGoal(8, std::make_unique<RandomLookAroundGoal>(*this));
+}
+
+std::shared_ptr<AgeableMob>
+Pig::getBreedOffspring(World &world, const AgeableMob &partner) {
+  (void)partner;
+  auto offspring =
+      std::dynamic_pointer_cast<AgeableMob>(createMob(world, "minecraft:pig"));
+  if (offspring) {
+    offspring->setSpawnReason(EntitySpawnReason::Breeding);
+  }
+  return offspring;
+}
+
+// ===========================================================================
+// Cow
+// ===========================================================================
+
+Cow::Cow(std::string_view typeId) : Animal(typeId) {}
+
+bool Cow::isFood(const ItemStack &stack) const {
+  if (stack.empty()) {
+    return false;
+  }
+  const Item *item = stack.item();
+  return item != nullptr && item->hasTag("minecraft:cow_food");
+}
+
+void Cow::registerGoals() {
+  goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(1, std::make_unique<PanicGoal>(*this, 2.0));
+  goalSelector().addGoal(2, std::make_unique<BreedGoal>(*this, 1.0));
+  goalSelector().addGoal(
+      3, std::make_unique<TemptGoal>(
+             *this, 1.25, [this](const ItemStack &stack) { return isFood(stack); },
+             false));
+  goalSelector().addGoal(4, std::make_unique<FollowParentGoal>(*this, 1.25));
+  goalSelector().addGoal(
+      5, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
+  goalSelector().addGoal(6, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+  goalSelector().addGoal(7, std::make_unique<RandomLookAroundGoal>(*this));
+}
+
+std::shared_ptr<AgeableMob>
+Cow::getBreedOffspring(World &world, const AgeableMob &partner) {
+  (void)partner;
+  auto offspring =
+      std::dynamic_pointer_cast<AgeableMob>(createMob(world, typeName()));
+  if (offspring) {
+    offspring->setSpawnReason(EntitySpawnReason::Breeding);
+  }
+  return offspring;
+}
+
+// ===========================================================================
+// Sheep
+// ===========================================================================
+
+Sheep::Sheep(std::string_view typeId) : Animal(typeId) {
+  entityData_.define(kDataWoolId, EntityDataSerializer::Byte, std::int8_t{0});
+}
+
+std::uint8_t Sheep::color() const {
+  return static_cast<std::uint8_t>(entityData_.get<std::int8_t>(kDataWoolId) &
+                                   0x0F);
+}
+
+void Sheep::setColor(std::uint8_t colorId) {
+  const std::uint8_t current =
+      static_cast<std::uint8_t>(entityData_.get<std::int8_t>(kDataWoolId));
+  entityData_.set(
+      kDataWoolId,
+      static_cast<std::int8_t>((current & 0xF0u) | (colorId & 0x0Fu)));
+}
+
+bool Sheep::isSheared() const {
+  return (entityData_.get<std::int8_t>(kDataWoolId) & 0x10) != 0;
+}
+
+void Sheep::setSheared(bool sheared) {
+  const std::uint8_t current =
+      static_cast<std::uint8_t>(entityData_.get<std::int8_t>(kDataWoolId));
+  const std::uint8_t next =
+      sheared ? static_cast<std::uint8_t>(current | 0x10u)
+              : static_cast<std::uint8_t>(current & ~0x10u);
+  entityData_.set(kDataWoolId, static_cast<std::int8_t>(next));
+}
+
+std::uint8_t Sheep::getRandomSheepColor(Random &random) {
+  const int roll = random.nextInt(100);
+  if (roll < 5)
+    return 15; // black
+  if (roll < 10)
+    return 7;  // gray
+  if (roll < 15)
+    return 8;  // light_gray
+  if (roll < 18)
+    return 12; // brown
+  if (random.nextInt(500) == 0)
+    return 6;  // pink
+  return 0;    // white
+}
+
+std::string_view Sheep::woolItemNameForColor(std::uint8_t colorId) {
+  return kWoolItemNames[colorId & 0x0Fu];
+}
+
+SpawnGroupData Sheep::finalizeSpawn(Random &random, float specialMultiplier,
+                                    SpawnGroupData groupData,
+                                    EntitySpawnReason reason) {
+  setColor(getRandomSheepColor(random));
+  return Animal::finalizeSpawn(random, specialMultiplier, groupData, reason);
+}
+
+bool Sheep::isFood(const ItemStack &stack) const {
+  if (stack.empty()) {
+    return false;
+  }
+  const Item *item = stack.item();
+  return item != nullptr && item->hasTag("minecraft:sheep_food");
+}
+
+void Sheep::registerGoals() {
+  auto eatGoal = std::make_unique<EatBlockGoal>(*this);
+  eatBlockGoal_ = eatGoal.get();
+  goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(1, std::make_unique<PanicGoal>(*this, 1.25));
+  goalSelector().addGoal(2, std::make_unique<BreedGoal>(*this, 1.0));
+  goalSelector().addGoal(
+      3, std::make_unique<TemptGoal>(
+             *this, 1.1, [this](const ItemStack &stack) { return isFood(stack); },
+             false));
+  goalSelector().addGoal(4, std::make_unique<FollowParentGoal>(*this, 1.1));
+  goalSelector().addGoal(5, std::move(eatGoal));
+  goalSelector().addGoal(
+      6, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
+  goalSelector().addGoal(7, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+  goalSelector().addGoal(8, std::make_unique<RandomLookAroundGoal>(*this));
+}
+
+void Sheep::customServerAiStep(World &world) {
+  if (eatBlockGoal_) {
+    eatAnimationTick_ = eatBlockGoal_->getEatAnimationTick();
+  }
+  Animal::customServerAiStep(world);
+}
+
+void Sheep::ate(World &world) {
+  Animal::ate(world);
+  setSheared(false);
+  if (isBaby()) {
+    ageUp(60);
+  }
+}
+
+bool Sheep::interact(World &world, ServerPlayer &player) {
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (!held.empty() && held.id == "minecraft:shears") {
+    if (isAlive() && !isSheared() && !isBaby()) {
+      setSheared(true);
+      const int dropCount = 1 + world.random.nextInt(3);
+      const std::string woolId(woolItemNameForColor(color()));
+      const Vec3 spawnPos = position + Vec3{0.0, 0.5, 0.0};
+      for (int i = 0; i < dropCount; ++i) {
+        const Vec3 vel{
+            (world.random.nextFloat() - world.random.nextFloat()) * 0.1,
+            0.2 + world.random.nextFloat() * 0.05,
+            (world.random.nextFloat() - world.random.nextFloat()) * 0.1};
+        auto drop = std::make_shared<ItemEntity>(
+            world, spawnPos, itemStack(woolId, 1), vel);
+        drop->pickupDelay = 10;
+        world.addEntity(std::move(drop));
+      }
+      ItemStack updated = held;
+      updated.hurtAndBreak(1, player.creative);
+      player.setItemSlot(EquipmentSlot::MainHand, std::move(updated));
+      return true;
+    }
+    return false;
+  }
+  return Animal::interact(world, player);
+}
+
+std::shared_ptr<AgeableMob>
+Sheep::getBreedOffspring(World &world, const AgeableMob &partner) {
+  auto child =
+      std::dynamic_pointer_cast<Sheep>(createMob(world, "minecraft:sheep"));
+  if (!child) {
+    return nullptr;
+  }
+  child->setSpawnReason(EntitySpawnReason::Breeding);
+  if (const auto *partnerSheep = dynamic_cast<const Sheep *>(&partner)) {
+    // TODO: DyeColor::getMixedColor dye-crafting recipe mix.
+    child->setColor(world.random.nextInt(2) == 0 ? color()
+                                                 : partnerSheep->color());
+  } else {
+    child->setColor(color());
+  }
+  return child;
+}
+
+bool Sheep::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "Sheared" || name == "Color" ||
+         Animal::isAllowedAdditionalSaveField(name);
+}
+
+void Sheep::addAdditionalSaveData(nbt::Tag &compound) const {
+  Animal::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "Sheared",
+                     entity_nbt::intTag(1, isSheared() ? 1 : 0));
+  entity_nbt::addTag(compound, "Color",
+                     entity_nbt::intTag(1, static_cast<std::int8_t>(color())));
+}
+
+void Sheep::readAdditionalSaveData(const nbt::Tag &compound) {
+  if (auto s = entity_nbt::integerField(compound, "Sheared"))
+    setSheared(*s != 0);
+  if (auto c = entity_nbt::integerField(compound, "Color"))
+    setColor(static_cast<std::uint8_t>(*c));
+  Animal::readAdditionalSaveData(compound);
+}
+
+} // namespace redstone

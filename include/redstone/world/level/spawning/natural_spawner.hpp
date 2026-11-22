@@ -34,9 +34,11 @@
 namespace redstone {
 class Entity;
 class EntityType;
+class Heightmap;
 class Mob;
 class Random;
 class World;
+struct WorldChunk;
 namespace worldgen {
 class RandomSource;
 class WorldGenRegion;
@@ -237,19 +239,33 @@ getFilteredSpawningCategories(const SpawnState &state, bool spawnFriendlies,
 void spawnForChunk(World &world, int chunkX, int chunkZ, SpawnState &state,
                    const std::vector<MobCategory> &spawningCategories,
                    const WorldgenRegistries &registries);
+void spawnForChunk(World &world, int chunkX, int chunkZ,
+                   const WorldChunk *centerChunk, SpawnState &state,
+                   const std::vector<MobCategory> &spawningCategories,
+                   const WorldgenRegistries &registries);
 
 // 对应 NaturalSpawner.spawnCategoryForChunk / spawnCategoryForPosition。
 // start 是 getRandomPosWithin 的结果；调用方需保证 y >= minY + 1。
 void spawnCategoryForChunk(World &world, MobCategory category, int chunkX,
                            int chunkZ, SpawnState &state,
                            const WorldgenRegistries &registries);
+void spawnCategoryForChunk(World &world, MobCategory category, int chunkX,
+                           int chunkZ, const WorldChunk *centerChunk,
+                           const Heightmap *worldSurface, SpawnState &state,
+                           const WorldgenRegistries &registries);
 void spawnCategoryForPosition(World &world, MobCategory category, int chunkX,
                               int chunkZ, Pos start, SpawnState &state,
+                              const WorldgenRegistries &registries);
+void spawnCategoryForPosition(World &world, MobCategory category, int chunkX,
+                              int chunkZ, const WorldChunk *centerChunk,
+                              Pos start, SpawnState &state,
                               const WorldgenRegistries &registries);
 
 // 对应 NaturalSpawner.getRandomPosWithin：x/z 在区块内随机，top 取
 // WORLD_SURFACE 高度图的 firstAvailable + 1，y 在 [minY, top] 内均匀取整。
 Pos getRandomPosWithin(World &world, int chunkX, int chunkZ);
+Pos getRandomPosWithin(World &world, int chunkX, int chunkZ,
+                       const Heightmap *worldSurface);
 
 // 对应 NaturalSpawner.getTopNonCollidingPos 的运行期版本：高度图 + 1，
 // hasCeiling 维度向下两段扫描，最后 adjustSpawnPosition（ON_GROUND 下移一格）。
@@ -276,12 +292,19 @@ bool canSpawnEntitiesInChunk(World &world, int chunkX, int chunkZ);
 // 绝不在这里同步等待光照或扫描区段。
 bool spawnChunkLightPublished(const World &world, int chunkX, int chunkZ);
 
+struct SpawningChunkCandidate {
+  int chunkX = 0;
+  int chunkZ = 0;
+  const WorldChunk *chunk = nullptr;
+};
+
 // 跨刻复用的刷怪容器（World 成员，懒初始化）。除首次构造外，稳态 tick 不分配：
 // 候选区块、类别表、SpawnState 的电荷 vector 与 LocalMobCapCalculator 的计数
 // vector 都保留容量。
 struct NaturalSpawnScratch {
   std::vector<std::uint64_t> chunkKeys;
   std::vector<std::pair<int, int>> candidates;
+  std::vector<SpawningChunkCandidate> candidateEntries;
   std::vector<MobCategory> categories;
   LocalMobCapCalculator localCap;
   SpawnState state;

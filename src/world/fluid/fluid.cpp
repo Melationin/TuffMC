@@ -321,6 +321,37 @@ FluidState fluidStateOf(const BlockState &state) {
   return entry.kind != 0 ? entry.fluid : FluidState();
 }
 
+namespace detail {
+namespace {
+bool computeBlockStateHasFluid(const BlockState &state) noexcept {
+  return isLiquidBlock(state) || waterloggedOf(state) ||
+         isInherentWaterSourceBlock(state) ||
+         (state.block().isWaterloggedHost() && waterloggedOf(state));
+}
+
+std::vector<std::uint8_t> buildFluidStateTable() {
+  const std::size_t count = registeredStateCount();
+  std::vector<std::uint8_t> table(count, 0);
+  for (std::size_t id = 1; id < count; ++id) {
+    const BlockState state =
+        BlockState::fromId(static_cast<BlockState::Id>(id));
+    table[id] = computeBlockStateHasFluid(state) ? 1 : 0;
+  }
+  return table;
+}
+} // namespace
+
+const FluidFlagTableView &fluidFlagTable() noexcept {
+  static const std::vector<std::uint8_t> table = buildFluidStateTable();
+  static const FluidFlagTableView view{table.data(), table.size()};
+  return view;
+}
+
+bool blockStateHasFluidFallback(BlockState::Id id) noexcept {
+  return computeBlockStateHasFluid(BlockState::fromId(id));
+}
+} // namespace detail
+
 // ---------------------------------------------------------------------------
 // FluidRef: a Fluid pointer plus a name resolver. Unlike blockByName it never
 // registers an unknown fluid; an unknown name stays null so F-6 can report it.

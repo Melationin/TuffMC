@@ -66,17 +66,7 @@ void ExperienceOrb::tick(World &world) {
         (world.random.nextFloat() - world.random.nextFloat()) * 0.2, 0.2,
         (world.random.nextFloat() - world.random.nextFloat()) * 0.2};
   }
-  Entity *nearestPlayer = nullptr;
-  double nearestDistSqr = 64.0;
-  for (const auto &e : world.entities) {
-    if (!e || e->isRemoved() || !e->isPlayer())
-      continue;
-    const double d = distanceToSqr(e->position);
-    if (d < nearestDistSqr) {
-      nearestDistSqr = d;
-      nearestPlayer = e.get();
-    }
-  }
+  Entity *nearestPlayer = world.getNearestPlayer(*this, 8.0);
   if (nearestPlayer) {
     const Vec3 diff = nearestPlayer->eyePosition() - position;
     const double d = diff.length();

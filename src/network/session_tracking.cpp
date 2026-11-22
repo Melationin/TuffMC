@@ -763,6 +763,18 @@ void Session::sendTakeItemEntity(int collectorId, int targetId, int amount) {
   }
 }
 
+void Session::sendEntityEvent(int entityId, std::uint8_t eventId) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  if (!trackedEntities_.contains(entityId) &&
+      (!playerEntity_ || playerEntity_->id != entityId))
+    return;
+  Writer out;
+  out.i32(entityId);
+  out.u8(eventId);
+  send("entity_event", std::move(out));
+}
+
 void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
   const auto *player = dynamic_cast<const ServerPlayer *>(&e);
   // 非玩家实体使用真实的持久化 UUID（存档里就是它）；玩家仍沿用离线 UUID，

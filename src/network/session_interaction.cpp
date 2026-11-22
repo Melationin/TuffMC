@@ -711,6 +711,7 @@ void Session::containerClick(Reader &in) {
 
   if (containerMutated)
     view.setChanged(*world_);
+  syncHeldEquipment();
   ++openContainer_->stateId;
   sendContainerContent();
 }

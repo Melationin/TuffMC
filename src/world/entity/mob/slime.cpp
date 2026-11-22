@@ -1,12 +1,258 @@
 #include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/ai/goal/target_goals.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <memory>
 
 namespace redstone {
 
+namespace {
+
+class SlimeFloatGoal final : public Goal {
+public:
+  explicit SlimeFloatGoal(Slime &slime) : slime_(slime) {
+    setFlags(Goal::Flag::Jump | Goal::Flag::Move);
+    slime.navigation().setCanFloat(true);
+  }
+
+  bool canUse(World &world) override {
+    (void)world;
+    return (slime_.isInWater() || slime_.isInLava()) &&
+           dynamic_cast<SlimeMoveControl *>(&slime_.moveControl()) != nullptr;
+  }
+
+  bool requiresUpdateEveryTick() const override { return true; }
+
+  void tick(World &world) override {
+    if (world.random.nextFloat() < 0.8f) {
+      slime_.jumpControl().jump();
+    }
+    if (auto *ctrl = dynamic_cast<SlimeMoveControl *>(&slime_.moveControl())) {
+      ctrl->setWantedMovement(1.2);
+    }
+  }
+
+private:
+  Slime &slime_;
+};
+
+class SlimeAttackGoal final : public Goal {
+public:
+  explicit SlimeAttackGoal(Slime &slime) : slime_(slime) {
+    setFlags(Goal::Flag::Look);
+  }
+
+  bool canUse(World &world) override {
+    const auto target = slime_.getTarget();
+    if (!target)
+      return false;
+    return slime_.canAttack(world, *target) &&
+           dynamic_cast<SlimeMoveControl *>(&slime_.moveControl()) != nullptr;
+  }
+
+  void start(World &world) override {
+    (void)world;
+    growTiredTimer_ = reducedTickDelay(300);
+  }
+
+  bool canContinueToUse(World &world) override {
+    const auto target = slime_.getTarget();
+    if (!target)
+      return false;
+    return slime_.canAttack(world, *target) && --growTiredTimer_ > 0;
+  }
+
+  bool requiresUpdateEveryTick() const override { return true; }
+
+  void tick(World &world) override {
+    (void)world;
+    if (const auto target = slime_.getTarget()) {
+      slime_.lookAt(*target, 10.0f, 10.0f);
+    }
+    if (auto *ctrl = dynamic_cast<SlimeMoveControl *>(&slime_.moveControl())) {
+      ctrl->setDirection(slime_.yaw, slime_.isDealsDamage());
+    }
+  }
+
+private:
+  Slime &slime_;
+  int growTiredTimer_ = 0;
+};
+
+class SlimeRandomDirectionGoal final : public Goal {
+public:
+  explicit SlimeRandomDirectionGoal(Slime &slime) : slime_(slime) {
+    setFlags(Goal::Flag::Look);
+  }
+
+  bool canUse(World &world) override {
+    (void)world;
+    return slime_.getTarget() == nullptr &&
+           (slime_.onGround || slime_.isInWater() || slime_.isInLava() ||
+            slime_.hasEffect(MobEffectId::Levitation)) &&
+           dynamic_cast<SlimeMoveControl *>(&slime_.moveControl()) != nullptr;
+  }
+
+  void tick(World &world) override {
+    if (--nextRandomizeTime_ <= 0) {
+      nextRandomizeTime_ = adjustedTickDelay(40 + world.random.nextInt(60));
+      chosenDegrees_ = static_cast<float>(world.random.nextInt(360));
+    }
+    if (auto *ctrl = dynamic_cast<SlimeMoveControl *>(&slime_.moveControl())) {
+      ctrl->setDirection(chosenDegrees_, false);
+    }
+  }
+
+private:
+  Slime &slime_;
+  float chosenDegrees_ = 0.0f;
+  int nextRandomizeTime_ = 0;
+};
+
+class SlimeKeepOnJumpingGoal final : public Goal {
+public:
+  explicit SlimeKeepOnJumpingGoal(Slime &slime) : slime_(slime) {
+    setFlags(Goal::Flag::Jump | Goal::Flag::Move);
+  }
+
+  bool canUse(World &world) override {
+    (void)world;
+    return !slime_.isPassenger();
+  }
+
+  void tick(World &world) override {
+    (void)world;
+    if (auto *ctrl = dynamic_cast<SlimeMoveControl *>(&slime_.moveControl())) {
+      ctrl->setWantedMovement(1.0);
+    }
+  }
+
+private:
+  Slime &slime_;
+};
+
+} // namespace
+
+// ===========================================================================
+// SlimeMoveControl
+// ===========================================================================
+
+SlimeMoveControl::SlimeMoveControl(Slime &slime)
+    : MoveControl(slime), yRot_(slime.yaw), slime_(slime) {}
+
+void SlimeMoveControl::setDirection(float yRot, bool isAggressive) noexcept {
+  yRot_ = yRot;
+  isAggressive_ = isAggressive;
+}
+
+void SlimeMoveControl::setWantedMovement(double speedModifier) noexcept {
+  speedModifier_ = speedModifier;
+  operation_ = Operation::MoveTo;
+}
+
+void SlimeMoveControl::tick(World &world) {
+  mob_.yaw = rotlerp(mob_.yaw, yRot_, 90.0f);
+  mob_.yHeadRot = mob_.yaw;
+  mob_.yBodyRot = mob_.yaw;
+  if (operation_ != Operation::MoveTo) {
+    mob_.zza = 0.0f;
+    return;
+  }
+
+  operation_ = Operation::Wait;
+  const float speed = static_cast<float>(
+      speedModifier_ * mob_.attributeValue(AttributeId::MovementSpeed));
+  if (mob_.onGround) {
+    mob_.setSpeed(speed);
+    if (jumpDelay_-- <= 0) {
+      jumpDelay_ = slime_.getJumpDelay(world);
+      if (isAggressive_) {
+        jumpDelay_ /= 3;
+      }
+      slime_.jumpControl().jump();
+    } else {
+      slime_.xxa = 0.0f;
+      slime_.zza = 0.0f;
+      mob_.setSpeed(0.0f);
+    }
+  } else {
+    mob_.setSpeed(speed);
+  }
+}
+
+// ===========================================================================
+// Slime & MagmaCube
+// ===========================================================================
+
 Slime::Slime(std::string_view typeId) : Mob(typeId) {
   entityData_.define(kDataSizeId, EntityDataSerializer::Int, 1);
+}
+
+std::unique_ptr<MoveControl> Slime::createMoveControl() {
+  return std::make_unique<SlimeMoveControl>(*this);
+}
+
+void Slime::registerGoals() {
+  goalSelector().addGoal(1, std::make_unique<SlimeFloatGoal>(*this));
+  goalSelector().addGoal(2, std::make_unique<SlimeAttackGoal>(*this));
+  goalSelector().addGoal(3, std::make_unique<SlimeRandomDirectionGoal>(*this));
+  goalSelector().addGoal(5, std::make_unique<SlimeKeepOnJumpingGoal>(*this));
+  targetSelector().addGoal(
+      1, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Player, 10, true,
+             false, [this](const LivingEntity &target, World &) {
+               return std::abs(target.position.y - position.y) <= 4.0;
+             }));
+  // TODO: NearestAttackableTargetGoal for IronGolem
+}
+
+int Slime::getJumpDelay(World &world) const {
+  return world.random.nextInt(20) + 10;
+}
+
+void Slime::tick(World &world) { Mob::tick(world); }
+
+void Slime::playerTouch(World &world, ServerPlayer &player) {
+  if (isDealsDamage()) {
+    dealDamage(world, player);
+  }
+}
+
+void Slime::dealDamage(World &world, LivingEntity &target) {
+  if (isAlive() && isWithinMeleeAttackRange(target) &&
+      hasLineOfSight(world, target)) {
+    target.hurtServer(
+        world, DamageSource::fromKind(DamageKind::MobAttack, this, this),
+        getAttackDamage());
+  }
+}
+
+void Slime::tickDeath(World &world) {
+  if (deathTime + 1 >= 20 && !isRemoved() && !didSplit_ && size > 1 &&
+      isDeadOrDying()) {
+    didSplit_ = true;
+    splitOnDeath(world);
+  }
+  Mob::tickDeath(world);
+}
+
+void Slime::splitOnDeath(World &world) {
+  const float width = dimensions().width;
+  const float xzOffset = width / 2.0f;
+  const int halfSize = size / 2;
+  const int count = 2 + world.random.nextInt(3);
+  for (int i = 0; i < count; ++i) {
+    const float xd = (static_cast<float>(i % 2) - 0.5f) * xzOffset;
+    const float zd = (static_cast<float>(i / 2) - 0.5f) * xzOffset;
+    if (auto child = createMob(world, typeName())) {
+      child->setSize(halfSize, true);
+      snapToMob(*child, position.x + xd, position.y + 0.5, position.z + zd,
+                world.random.nextFloat() * 360.0f);
+      world.addEntity(std::move(child));
+    }
+  }
 }
 
 void Slime::setSize(int newSize, bool updateHealth) {

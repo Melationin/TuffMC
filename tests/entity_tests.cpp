@@ -154,6 +154,69 @@ void itemRegistryAndDrops() {
           "water_cauldron maps to cauldron item");
   require(blockItem(defaultState("fire")).empty(),
           "fire has no item representation");
+  // 26.1 VanillaBlockLoot tool-less / water-wash / shape-destroy rules:
+  require(blockDrops(defaultState("snow")).empty(),
+          "snow drops nothing without entity/shovel");
+  require(blockDrops(defaultState("powder_snow")).empty(),
+          "powder_snow drops nothing");
+  require(blockDrops(defaultState("vine")).empty(),
+          "vine drops nothing without shears");
+  require(blockDrops(defaultState("seagrass")).empty(),
+          "seagrass drops nothing without shears");
+  require(blockDrops(defaultState("tall_seagrass")).empty(),
+          "tall_seagrass drops nothing without shears");
+  require(blockDrops(defaultState("oak_leaves")).empty(),
+          "leaves do not drop themselves without shears/silk touch");
+  require(blockDrops(defaultState("short_grass")).empty(),
+          "short_grass never drops short_grass without shears");
+  require(blockDrops(defaultState("tall_grass").with("half", "upper")).empty(),
+          "upper tall_grass never drops");
+  require(blockDrops(defaultState("rose_bush").with("half", "upper")).empty(),
+          "upper double flower never drops");
+  auto lowerRose = blockDrops(defaultState("rose_bush").with("half", "lower"));
+  require(lowerRose.size() == 1 && lowerRose[0].id == "minecraft:rose_bush",
+          "lower double flower drops itself");
+  {
+    Random rng(42);
+    int seedHits = 0;
+    for (int i = 0; i < 400; ++i) {
+      auto d = blockDrops(defaultState("short_grass"), &rng);
+      if (!d.empty()) {
+        require(d.size() == 1 && d[0].id == "minecraft:wheat_seeds" &&
+                    d[0].count == 1,
+                "short_grass random drop must be 1 wheat_seeds");
+        ++seedHits;
+      }
+    }
+    require(seedHits > 20 && seedHits < 90,
+            "short_grass seed drop rate near 12.5%");
+    int tallUpperHits = 0;
+    int tallLowerHits = 0;
+    for (int i = 0; i < 400; ++i) {
+      if (!blockDrops(defaultState("tall_grass").with("half", "upper"), &rng)
+               .empty())
+        ++tallUpperHits;
+      auto d = blockDrops(defaultState("tall_grass").with("half", "lower"), &rng);
+      if (!d.empty()) {
+        require(d.size() == 1 && d[0].id == "minecraft:wheat_seeds",
+                "tall_grass lower drop must be wheat_seeds");
+        ++tallLowerHits;
+      }
+    }
+    require(tallUpperHits == 0 && tallLowerHits > 20 && tallLowerHits < 90,
+            "tall_grass drops wheat_seeds only from lower half");
+    int stickHits = 0;
+    for (int i = 0; i < 60; ++i) {
+      auto d = blockDrops(defaultState("dead_bush"), &rng);
+      if (!d.empty()) {
+        require(d.size() == 1 && d[0].id == "minecraft:stick" &&
+                    d[0].count >= 1 && d[0].count <= 2,
+                "dead_bush drops 1..2 sticks");
+        ++stickHits;
+      }
+    }
+    require(stickHits > 15, "dead_bush drops sticks");
+  }
 }
 void itemFluids() {
   World water;

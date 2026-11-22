@@ -1,4 +1,5 @@
 #include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/ai/navigation/ground_path_navigation.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include "redstone/core/hash.hpp"
@@ -9,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <numbers>
 #include <set>
 #include <string>
 #include <string_view>
@@ -166,7 +168,7 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:slime", &makeMobOf<Slime>);
     map.emplace("minecraft:magma_cube", &makeMobOf<MagmaCube>);
     map.emplace("minecraft:zombie", &makeMobOf<Zombie>);
-    map.emplace("minecraft:drowned", &makeMobOf<Zombie>);
+    map.emplace("minecraft:drowned", &makeMobOf<Drowned>);
     map.emplace("minecraft:husk", &makeMobOf<Zombie>);
     map.emplace("minecraft:zombie_villager", &makeMobOf<Zombie>);
     map.emplace("minecraft:zombified_piglin", &makeMobOf<Zombie>);
@@ -175,6 +177,11 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:wandering_trader", &makeMobOf<WanderingTrader>);
     map.emplace("minecraft:cat", &makeMobOf<CatOcelot>);
     map.emplace("minecraft:ocelot", &makeMobOf<CatOcelot>);
+    map.emplace("minecraft:pig", &makeMobOf<Pig>);
+    map.emplace("minecraft:cow", &makeMobOf<Cow>);
+    map.emplace("minecraft:mooshroom", &makeMobOf<Cow>);
+    map.emplace("minecraft:sheep", &makeMobOf<Sheep>);
+    map.emplace("minecraft:strider", &makeMobOf<Strider>);
     map.emplace("minecraft:axolotl", &makeMobOf<AgeableWaterCreature>);
     map.emplace("minecraft:dolphin", &makeMobOf<AgeableWaterCreature>);
     map.emplace("minecraft:glow_squid", &makeMobOf<AgeableWaterCreature>);
@@ -189,7 +196,7 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:zombie_horse", &makeMobOf<AgeableMob>);
     map.emplace("minecraft:blaze", &makeMobOf<Monster>);
     map.emplace("minecraft:bogged", &makeMobOf<Monster>);
-    map.emplace("minecraft:creeper", &makeMobOf<Monster>);
+    map.emplace("minecraft:creeper", &makeMobOf<Creeper>);
     map.emplace("minecraft:enderman", &makeMobOf<Monster>);
     map.emplace("minecraft:parched", &makeMobOf<Monster>);
     map.emplace("minecraft:pillager", &makeMobOf<Monster>);
@@ -197,6 +204,8 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:stray", &makeMobOf<Monster>);
     map.emplace("minecraft:witch", &makeMobOf<Monster>);
     map.emplace("minecraft:wither_skeleton", &makeMobOf<Monster>);
+    // TODO: Flying/Ambient navigation & goals for Bat/Ghast/Phantom;
+    // Spider wall-climbing (WallClimberNavigation); Enderman teleport; Shulker/Wither AI.
     map.emplace("minecraft:bat", &makeMobOf<Mob>);
     map.emplace("minecraft:ghast", &makeMobOf<Mob>);
     map.emplace("minecraft:phantom", &makeMobOf<Mob>);
@@ -254,6 +263,7 @@ Mob::Mob(std::string_view typeId)
   const MobDefaultAttributes defaults =
       mobSpec_ ? mobSpec_->attributes : MobDefaultAttributes{};
   attributes_.ensure(AttributeId::FollowRange);
+  attributes_.ensure(AttributeId::AttackKnockback);
   attributes_.setBaseValue(AttributeId::FollowRange, defaults.followRange);
   attributes_.setBaseValue(AttributeId::MaxHealth, defaults.maxHealth);
   attributes_.setBaseValue(AttributeId::MovementSpeed, defaults.movementSpeed);
@@ -265,6 +275,13 @@ Mob::Mob(std::string_view typeId)
   setHealth(maxHealth());
 }
 
+void Mob::onSyncedDataUpdated(std::uint8_t id) {
+  LivingEntity::onSyncedDataUpdated(id);
+  if (id == kDataMobFlagsId) {
+    cachedMobFlags_ = entityData_.get<std::int8_t>(kDataMobFlagsId);
+  }
+}
+
 bool Mob::canBreatheUnderwater() const {
   return mobSpec_ != nullptr && mobSpec_->breathesUnderwater();
 }
@@ -274,7 +291,7 @@ bool Mob::canSerialize() const {
 }
 
 bool Mob::isEffectiveAi() const {
-  return LivingEntity::isEffectiveAi() && !noAi;
+  return LivingEntity::isEffectiveAi() && !isNoAi();
 }
 
 EntityDimensions Mob::getDimensions(Pose pose) const {
@@ -309,29 +326,75 @@ void Mob::setSize(int newSize, bool updateHealth) {
   size = std::clamp(newSize, 1, 127);
 }
 
+void Mob::ensureAiInitialized() {
+  if (aiInitialized_)
+    return;
+  aiInitialized_ = true;
+  navigation_ = createNavigation();
+  moveControl_ = createMoveControl();
+  lookControl_ = createLookControl();
+  jumpControl_ = createJumpControl();
+  bodyRotationControl_ = createBodyControl();
+  sensing_ = std::make_unique<Sensing>(*this);
+  registerGoals();
+}
+
+std::unique_ptr<PathNavigation> Mob::createNavigation() {
+  return std::make_unique<GroundPathNavigation>(*this);
+}
+
+std::unique_ptr<MoveControl> Mob::createMoveControl() {
+  return std::make_unique<MoveControl>(*this);
+}
+
+std::unique_ptr<LookControl> Mob::createLookControl() {
+  return std::make_unique<LookControl>(*this);
+}
+
+std::unique_ptr<JumpControl> Mob::createJumpControl() {
+  return std::make_unique<JumpControl>(*this);
+}
+
+std::unique_ptr<BodyRotationControl> Mob::createBodyControl() {
+  return std::make_unique<BodyRotationControl>(*this);
+}
+
+void Mob::setSpeed(float value) noexcept {
+  LivingEntity::setSpeed(value);
+  zza = value;
+}
+
 void Mob::tick(World &world) {
-  // LivingEntity::tick -> baseTick + aiStep；aiStep 在 isEffectiveAi() 为真时调用
-  // serverAiStep（对应 Mob.serverAiStep 里的 noActionTime++ 与 AI 推进）。
+  cachedDifficulty_ = world.difficulty;
   LivingEntity::tick(world);
-  // TODO(S-5): 控制标志（jumping / dismount / 攀爬）依赖 MoveControl 与 GoalSelector，
-  // 本阶段没有 AI，因此没有可更新的标志；重力/碰撞/流体/伤害仍由 LivingEntity 推进。
+  if (isAlive() && !isNoAi()) {
+    ensureAiInitialized();
+    bodyRotationControl_->clientTick();
+  }
 }
 
 void Mob::serverAiStep(World &world) {
   ++noActionTime;
-  // TODO(S-5): sensing / targetSelector / goalSelector / navigation / moveControl /
-  // lookControl / jumpControl 与逐品种 customServerAiStep 均未实现。
-  (void)world;
+  cachedDifficulty_ = world.difficulty;
+  ensureAiInitialized();
+  sensing_->tick();
+  const int idBasedTickCount = tickCount + id;
+  if (idBasedTickCount % 2 != 0 && tickCount > 1) {
+    targetSelector_.tickRunningGoals(world, false);
+    goalSelector_.tickRunningGoals(world, false);
+  } else {
+    targetSelector_.tick(world);
+    goalSelector_.tick(world);
+  }
+  navigation_->tick(world);
+  customServerAiStep(world);
+  moveControl_->tick(world);
+  lookControl_->tick(world);
+  jumpControl_->tick();
 }
 
 void Mob::syncDataFields() {
   LivingEntity::syncDataFields();
-  std::int8_t flags = 0;
-  if (noAi)
-    flags |= kMobFlagNoAi;
-  if (leftHanded)
-    flags |= kMobFlagLeftHanded;
-  entityData_.set(kDataMobFlagsId, flags);
 }
 
 void Mob::addAdditionalSaveData(nbt::Tag &compound) const {
@@ -340,8 +403,8 @@ void Mob::addAdditionalSaveData(nbt::Tag &compound) const {
   LivingEntity::addAdditionalSaveData(compound);
   addTag(compound, "PersistenceRequired",
          intTag(1, persistenceRequired ? 1 : 0));
-  addTag(compound, "NoAI", intTag(1, noAi ? 1 : 0));
-  addTag(compound, "LeftHanded", intTag(1, leftHanded ? 1 : 0));
+  addTag(compound, "NoAI", intTag(1, isNoAi() ? 1 : 0));
+  addTag(compound, "LeftHanded", intTag(1, isLeftHanded() ? 1 : 0));
   addTag(compound, "CanPickUpLoot", intTag(1, canPickUpLoot_ ? 1 : 0));
   // 原版 26.1 `addAdditionalSaveData` 不保存 noActionTime；本实现按 S-1 任务要求
   // 额外持久化它（原版读取存档时会忽略未知字段），偏差已记入 docs S-1「未实现/偏差」。
@@ -382,7 +445,7 @@ bool Mob::readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
       "Age", "IsBaby", "Size", "DespawnDelay", "equipment"};
   for (const auto &[name, value] : compound.compound) {
     (void)value;
-    if (!allowed.contains(name)) {
+    if (!allowed.contains(name) && !isAllowedAdditionalSaveField(name)) {
       unsupported = true;
       error = "unsupported mob field: " + name;
       return false;
@@ -433,10 +496,8 @@ bool Mob::checkSpawnRules(World &world, EntitySpawnReason reason) const {
   return true;
 }
 
-bool Mob::checkSpawnObstruction(World &world) const {
+bool Mob::isSpawnUnobstructed(World &world) const {
   const Aabb box = boundingBox();
-  if (world.containsAnyLiquid(box))
-    return false;
   for (const Entity *entity : world.entitiesIn(box)) {
     if (!entity || entity == this || entity->isRemoved())
       continue;
@@ -448,6 +509,10 @@ bool Mob::checkSpawnObstruction(World &world) const {
       return false;
   }
   return true;
+}
+
+bool Mob::checkSpawnObstruction(World &world) const {
+  return !world.containsAnyLiquid(boundingBox()) && isSpawnUnobstructed(world);
 }
 
 void Mob::checkDespawn(World &world) {
@@ -529,6 +594,139 @@ void Mob::clampHeadRotationToBody() {
   setYHeadRot(static_cast<float>(headYRot + delta - targetDelta));
 }
 
+std::shared_ptr<LivingEntity>
+Mob::asValidTarget(std::shared_ptr<LivingEntity> target) const {
+  if (!target)
+    return nullptr;
+  if (const auto *player = dynamic_cast<const ServerPlayer *>(target.get())) {
+    if (player->creative || player->spectator)
+      return nullptr;
+  }
+  if (!canAttack(*target))
+    return nullptr;
+  return target;
+}
+
+std::shared_ptr<LivingEntity> Mob::getTarget() const {
+  return asValidTarget(target_.lock());
+}
+
+void Mob::setTarget(std::shared_ptr<LivingEntity> target) {
+  target_ = asValidTarget(std::move(target));
+}
+
+bool Mob::canAttack(World &world, const LivingEntity &target) const {
+  if (target.typeName() == "minecraft:ghast")
+    return false;
+  return LivingEntity::canAttack(world, target);
+}
+
+bool Mob::canAttack(const LivingEntity &target) const {
+  if (target.typeName() == "minecraft:ghast")
+    return false;
+  if (target.isPlayer() && cachedDifficulty_ == Difficulty::Peaceful)
+    return false;
+  return LivingEntity::canAttack(target);
+}
+
+bool Mob::doHurtTarget(World &world, Entity &target) {
+  const float dmg =
+      static_cast<float>(attributeValue(AttributeId::AttackDamage));
+  const DamageSource damageSource =
+      DamageSource::fromKind(DamageKind::MobAttack, this, this);
+  const bool wasHurt = target.hurtServer(world, damageSource, dmg);
+  if (wasHurt) {
+    const float knockbackPower =
+        static_cast<float>(attributeValue(AttributeId::AttackKnockback));
+    if (knockbackPower > 0.0f) {
+      if (auto *livingTarget = dynamic_cast<LivingEntity *>(&target)) {
+        const double rad = static_cast<double>(yaw) * (std::numbers::pi / 180.0);
+        livingTarget->knockback(world,
+                                static_cast<double>(knockbackPower) * 0.5,
+                                std::sin(rad), -std::cos(rad));
+      }
+    }
+  }
+  return wasHurt;
+}
+
+Aabb Mob::getAttackBoundingBox(double horizontalExpansion) const {
+  if (auto vehicle = getVehicle()) {
+    const Aabb mountAabb = vehicle->boundingBox();
+    const Aabb ownAabb = boundingBox();
+    return Aabb{std::min(ownAabb.minX, mountAabb.minX),
+                ownAabb.minY,
+                std::min(ownAabb.minZ, mountAabb.minZ),
+                std::max(ownAabb.maxX, mountAabb.maxX),
+                ownAabb.maxY,
+                std::max(ownAabb.maxZ, mountAabb.maxZ)}
+        .inflate(horizontalExpansion, 0.0, horizontalExpansion);
+  }
+  return boundingBox().inflate(horizontalExpansion, 0.0, horizontalExpansion);
+}
+
+bool Mob::isWithinMeleeAttackRange(const Entity &target) const {
+  static const double kDefaultAttackReach = std::sqrt(2.04) - 0.6;
+  return getAttackBoundingBox(kDefaultAttackReach)
+      .intersects(target.boundingBox());
+}
+
+void Mob::lookAt(const Entity &entity, float yMax, float xMax) {
+  const double xd = entity.position.x - position.x;
+  const double zd = entity.position.z - position.z;
+  double yd = 0.0;
+  if (entity.isLiving()) {
+    yd = entity.eyePosition().y - eyePosition().y;
+  } else {
+    const Aabb bb = entity.boundingBox();
+    yd = (bb.minY + bb.maxY) / 2.0 - eyePosition().y;
+  }
+  const double sd = std::sqrt(xd * xd + zd * zd);
+  const float yRotD =
+      static_cast<float>(std::atan2(zd, xd) * 180.0 / std::numbers::pi) -
+      90.0f;
+  const float xRotD =
+      static_cast<float>(-(std::atan2(yd, sd) * 180.0 / std::numbers::pi));
+  pitch = ai_control::rotateTowards(pitch, xRotD, xMax);
+  yaw = ai_control::rotateTowards(yaw, yRotD, yMax);
+}
+
+int Mob::getComfortableFallDistance(float allowedDamage) const noexcept {
+  return static_cast<int>(std::floor(allowedDamage + 3.0f));
+}
+
+int Mob::getMaxFallDistance() const {
+  if (getTarget() == nullptr) {
+    return getComfortableFallDistance(0.0f);
+  }
+  int sacrifice = static_cast<int>(health() - maxHealth() * 0.33f);
+  sacrifice -= (3 - static_cast<int>(cachedDifficulty_)) * 4;
+  if (sacrifice < 0) {
+    sacrifice = 0;
+  }
+  return getComfortableFallDistance(static_cast<float>(sacrifice));
+}
+
+bool Mob::isWithinHome(Pos pos) const noexcept {
+  if (homeRadius_ == -1)
+    return true;
+  const double dx = static_cast<double>(pos.x - homePosition_.x);
+  const double dy = static_cast<double>(pos.y - homePosition_.y);
+  const double dz = static_cast<double>(pos.z - homePosition_.z);
+  return dx * dx + dy * dy + dz * dz <
+         static_cast<double>(homeRadius_) * static_cast<double>(homeRadius_);
+}
+
+bool Mob::isWithinHome(Vec3 pos) const noexcept {
+  if (homeRadius_ == -1)
+    return true;
+  const double dx = pos.x - (static_cast<double>(homePosition_.x) + 0.5);
+  const double dy = pos.y - (static_cast<double>(homePosition_.y) + 0.5);
+  const double dz = pos.z - (static_cast<double>(homePosition_.z) + 0.5);
+  return dx * dx + dy * dy + dz * dz <
+         static_cast<double>(homeRadius_) * static_cast<double>(homeRadius_);
+}
+
 std::shared_ptr<Mob> createMob(World &world, std::string_view typeId) {
   (void)world;
   return createMob(typeId);
@@ -541,12 +739,18 @@ std::shared_ptr<Mob> createMob(std::string_view typeId) {
               << canonicalName(std::string(typeId)) << '\n';
     return nullptr;
   }
+  std::shared_ptr<Mob> mob;
   const auto &factories = mobClassFactoryIndex();
-  if (const auto it = factories.find(spec->id); it != factories.end())
-    return it->second(spec->id);
-  if (spec->isAgeable())
-    return std::make_shared<Animal>(spec->id);
-  return std::make_shared<PathfinderMob>(spec->id);
+  if (const auto it = factories.find(spec->id); it != factories.end()) {
+    mob = it->second(spec->id);
+  } else if (spec->isAgeable()) {
+    mob = std::make_shared<Animal>(spec->id);
+  } else {
+    mob = std::make_shared<PathfinderMob>(spec->id);
+  }
+  if (mob)
+    mob->ensureAiInitialized();
+  return mob;
 }
 
 } // namespace redstone

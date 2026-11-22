@@ -19,9 +19,12 @@
 #include "redstone/core/hash.hpp"
 
 namespace redstone {
-// 以空手（无精准采集/时运）评估方块的战利品掉落，供 `destroyBlock`、`updateOrDestroy`、活塞推碎与爆炸使用。
-// 玻璃、珊瑚扇、活塞头、基岩等脆弱或不可破坏方块在没有精准采集（Silk Touch）时按原版语义返回空列表。
-std::vector<ItemStack> blockDrops(const BlockState &state);
+template <int NX, int NY, int NZ> class LocalSectionCache;
+// 以空手（无精准采集/时运/剪刀/实体上下文）评估方块的战利品掉落，供 `destroyBlock`、`updateOrDestroy`、
+// 水流冲刷、活塞推碎与爆炸使用。按 26.1 `VanillaBlockLoot` 对玻璃、珊瑚扇、雪层、剪刀限定植物、
+// 草/蕨种子概率（传入 `random` 时按 12.5% 抽取）、枯萎灌木及双格植物半区进行过滤。
+std::vector<ItemStack> blockDrops(const BlockState &state,
+                                  Random *random = nullptr);
 // 获取方块的物品形态 ID，用于创造模式物品栏以及矿车/活塞破坏时的掉落物生成。
 std::string blockItem(const BlockState &state);
 bool isReplaceable(const BlockState &state);
@@ -44,6 +47,8 @@ enum class DamageKind {
   Magic,
   Fall,
   Attack,
+  PlayerAttack,
+  MobAttack,
   Cramming,
   Drown,
   Freeze,
@@ -113,6 +118,7 @@ private:
   };
   std::vector<PendingEffect> finalEffects_;
   int lastStep_ = -1;
+  bool hasAnyPending_ = false;
 };
 
 /// 单个流体种类（水或熔岩）在当前刻的沉浸状态与累积流速向量。
@@ -351,7 +357,9 @@ public:
 
   SynchedEntityData &entityData() noexcept { return entityData_; }
   const SynchedEntityData &entityData() const noexcept { return entityData_; }
-  bool getSharedFlag(int flag) const;
+  bool getSharedFlag(int flag) const noexcept {
+    return (cachedSharedFlags_ & (1 << flag)) != 0;
+  }
   void setSharedFlag(int flag, bool value);
   bool isOnFire() const {
     return remainingFireTicks > 0 || getSharedFlag(kFlagOnFire);
@@ -377,16 +385,35 @@ public:
   void setSharedFlagOnFire(bool value) {
     setSharedFlag(kFlagOnFire, value || hasVisualFire_);
   }
-  bool isSilent() const { return entityData_.get<bool>(kDataSilentId); }
-  void setSilent(bool value) { entityData_.set(kDataSilentId, value); }
-  bool isNoGravity() const { return entityData_.get<bool>(kDataNoGravityId); }
-  void setNoGravity(bool value) { entityData_.set(kDataNoGravityId, value); }
-  int airSupply() const { return entityData_.get<int>(kDataAirSupplyId); }
+  bool isSilent() const noexcept { return cachedSilent_; }
+  void setSilent(bool value) {
+    if (value == cachedSilent_)
+      return;
+    cachedSilent_ = value;
+    entityData_.set(kDataSilentId, value);
+  }
+  bool isNoGravity() const noexcept { return cachedNoGravity_; }
+  void setNoGravity(bool value) {
+    if (value == cachedNoGravity_)
+      return;
+    cachedNoGravity_ = value;
+    entityData_.set(kDataNoGravityId, value);
+  }
+  int airSupply() const noexcept { return cachedAirSupply_; }
   virtual int maxAirSupply() const { return kTotalAirSupply; }
-  void setAirSupply(int value) { entityData_.set(kDataAirSupplyId, value); }
-  int ticksFrozen() const { return entityData_.get<int>(kDataTicksFrozenId); }
+  void setAirSupply(int value) {
+    if (value == cachedAirSupply_)
+      return;
+    cachedAirSupply_ = value;
+    entityData_.set(kDataAirSupplyId, value);
+  }
+  int ticksFrozen() const noexcept { return cachedTicksFrozen_; }
   void setTicksFrozen(int value) {
-    entityData_.set(kDataTicksFrozenId, std::max(0, value));
+    const int clamped = std::max(0, value);
+    if (clamped == cachedTicksFrozen_)
+      return;
+    cachedTicksFrozen_ = clamped;
+    entityData_.set(kDataTicksFrozenId, clamped);
   }
   virtual int ticksRequiredToFreeze() const { return kBaseTicksRequiredToFreeze; }
   virtual bool canFreeze() const { return !isRemoved(); }
@@ -394,8 +421,13 @@ public:
     return ticksFrozen() >= ticksRequiredToFreeze();
   }
   void clearFreeze() { setTicksFrozen(0); }
-  Pose pose() const { return entityData_.get<Pose>(kDataPoseId); }
-  void setPose(Pose p) { entityData_.set(kDataPoseId, p); }
+  Pose pose() const noexcept { return cachedPose_; }
+  void setPose(Pose p) {
+    if (p == cachedPose_)
+      return;
+    cachedPose_ = p;
+    entityData_.set(kDataPoseId, p);
+  }
   const std::optional<std::string> &customName() const {
     return entityData_.get<std::optional<std::string>>(kDataCustomNameId);
   }
@@ -411,11 +443,22 @@ public:
 
   EntityDimensions dimensions() const noexcept { return dimensions_; }
   Aabb boundingBox() const;
+  Pos blockPosition() const noexcept {
+    return Pos{static_cast<int>(std::floor(position.x)),
+               static_cast<int>(std::floor(position.y)),
+               static_cast<int>(std::floor(position.z))};
+  }
   Vec3 eyePosition() const { return position + Vec3{0, eyeHeight(), 0}; }
   double eyeHeight() const { return eyeHeight_; }
   void refreshDimensions();
   void refreshDimensions(World &world);
   double distanceToSqr(const Vec3 &to) const;
+  double distanceToSqr(const Entity &other) const {
+    return distanceToSqr(other.position);
+  }
+  double distanceToSqr(double x, double y, double z) const {
+    return distanceToSqr(Vec3{x, y, z});
+  }
   void setPos(double x, double y, double z);
   void setPos(const Vec3 &pos) { setPos(pos.x, pos.y, pos.z); }
   void reapplyPosition() { setPos(position); }
@@ -441,7 +484,7 @@ public:
   Pos getOnPos(World &world) const { return getOnPos(world, 1.0e-5f); }
   Pos getOnPosLegacy(World &world) const { return getOnPos(world, 0.2f); }
   virtual double getBlockPosBelowOffset() const { return 0.500001; }
-  Pos getBlockPosBelowThatAffectsMyMovement(World &world) const {
+  virtual Pos getBlockPosBelowThatAffectsMyMovement(World &world) const {
     return getOnPos(world, static_cast<float>(getBlockPosBelowOffset()));
   }
   virtual float getBlockSpeedFactor(World &world) const;
@@ -498,6 +541,7 @@ public:
   void updateSwimming();
   void applyEffectsFromBlocks(World &world);
   void applyEffectsFromBlocks(World &world, Vec3 from, Vec3 to);
+  void applyEffectsFromBlocksForLastMovements(World &world);
   bool isInWater(World &world) const;
   bool isInLava(World &world) const;
   double fluidHeight(World &world, bool lava) const;
@@ -578,6 +622,14 @@ protected:
   bool hasVisualFire_ = false;
   std::array<double, 3> pistonDeltas_{};
   std::int64_t pistonDeltasGameTime_ = -1;
+  // `SynchedEntityData` 高频热字段本地缓存镜像（通过 setter 与 `onSyncedDataUpdated` 双向保持一致），
+  // 避免每刻频繁读写触发 `SynchedEntityData::getItem` 线性扫描与无变化 `std::variant` 构造。
+  std::int8_t cachedSharedFlags_ = 0;
+  int cachedAirSupply_ = kTotalAirSupply;
+  int cachedTicksFrozen_ = 0;
+  Pose cachedPose_ = Pose::Standing;
+  bool cachedNoGravity_ = false;
+  bool cachedSilent_ = false;
   std::weak_ptr<Entity> vehicle_;
   std::vector<std::weak_ptr<Entity>> passengers_;
   std::vector<Movement> movementThisTick_;
@@ -610,9 +662,10 @@ private:
   void applyEffectsFromBlocksList(World &world,
                                   const std::vector<Movement> &movements);
   int checkInsideBlocksSegment(World &world, Vec3 from, Vec3 to,
-                               InsideBlockEffectApplier &collector,
+                               StepBasedInsideBlockEffectApplier &collector,
                                phmap::flat_hash_set<std::uint64_t> &visitedBlocks,
-                               int maxIterations);
+                               int maxIterations,
+                               const LocalSectionCache<2, 2, 2> &cache);
   bool removalObserved_ = false;
   // 仅在无回调碰撞收集与解算阶段复用的临时缓冲区，避免每刻移动检测重复分配堆内存。
   std::vector<ShapeBox> movementColliders_;

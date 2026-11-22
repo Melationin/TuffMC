@@ -152,7 +152,7 @@ void ItemEntity::tick(World &world) {
         position.z);
   if (onGround && deltaMovement.horizontalDistanceSqr() <= 1.0e-5 &&
       (tickCount + id) % 4 != 0) {
-    applyEffectsFromBlocks(world);
+    applyEffectsFromBlocksForLastMovements(world);
   } else {
     move(world, deltaMovement);
     if (position.x != oldPosition.x || position.y != oldPosition.y ||
@@ -163,12 +163,11 @@ void ItemEntity::tick(World &world) {
       return;
     double friction = 0.98;
     if (onGround) {
-      auto below = Pos{static_cast<int>(std::floor(position.x)),
-                       // ItemEntity overrides the movement-support offset;
-                       // carpet must use its underlying block's friction.
-                       static_cast<int>(std::floor(position.y - 0.999999f)),
-                       static_cast<int>(std::floor(position.z))};
-      friction = blockMetadata(world.getBlock(below)).friction * 0.98;
+      friction =
+          blockMetadata(
+              world.getBlock(getBlockPosBelowThatAffectsMyMovement(world)))
+              .friction *
+          0.98;
     }
     deltaMovement = deltaMovement.multiply(friction, 0.98, friction);
     if (onGround && deltaMovement.y < 0)
@@ -185,6 +184,7 @@ void ItemEntity::tick(World &world) {
     mergeWithNeighbours(world);
   if (age != -32768)
     ++age;
+  updateFluidInteraction(world);
   if (age >= 6000)
     discard();
 }

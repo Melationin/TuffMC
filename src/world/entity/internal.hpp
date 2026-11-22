@@ -208,7 +208,7 @@ inline std::vector<ShapeBox> &scratchBoxes() {
 // 则补全为满格水源（等级 8），确保水物理与浮力逻辑生效。
 inline FluidState resolveEntityFluidState(const BlockState &state) {
   FluidState fs = fluidStateOf(state);
-  if (fs.isEmpty() && isWaterloggedHost(state))
+  if (fs.isEmpty() && isWaterloggedHost(state) && waterloggedOf(state))
     fs = FluidState(Fluids::water(), 8, false);
   return fs;
 }

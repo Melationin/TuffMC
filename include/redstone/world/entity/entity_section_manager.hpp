@@ -583,6 +583,7 @@ public:
   void syncEntityPushable(Entity &entity) noexcept;
   void syncEntityPushState(Entity &entity) noexcept;
   void syncEntityHardCollider(Entity &entity) noexcept;
+  void onPlayerMoved(Entity &entity) noexcept;
   void flushPendingPush(Entity &entity) noexcept;
   void flushAllPendingPushes() noexcept { storage_.flushAllPendingPushes(); }
 

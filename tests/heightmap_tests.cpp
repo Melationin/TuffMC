@@ -1,11 +1,16 @@
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/chunk/bit_storage.hpp"
 #include "redstone/world/chunk/heightmap.hpp"
 #include "redstone/world/chunk/storage.hpp"
 
+#include <algorithm>
+#include <array>
 #include <iostream>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 using namespace redstone;
 
@@ -353,6 +358,248 @@ void worldIntegration() {
   require(shifted.getBlock({0, -5, 0}).is(Blocks::STONE),
           "rejected lighting opt-in leaves the world usable");
 }
+
+template <int Bits, std::size_t Size> constexpr bool verifyFixedBitStorageConstexpr() {
+  FixedBitStorage<Bits, Size> storage;
+  for (std::size_t i = 0; i < Size; ++i) {
+    const int val = static_cast<int>((i * 13u + 7u) & FixedBitStorage<Bits, Size>::kMask);
+    storage.set(static_cast<int>(i), val);
+  }
+  for (std::size_t i = 0; i < Size; ++i) {
+    const int expected = static_cast<int>((i * 13u + 7u) & FixedBitStorage<Bits, Size>::kMask);
+    if (storage.get(static_cast<int>(i)) != expected)
+      return false;
+  }
+  storage.clear();
+  for (std::size_t i = 0; i < Size; ++i) {
+    if (storage.get(static_cast<int>(i)) != 0)
+      return false;
+  }
+  return true;
+}
+
+void fixedBitStorageTests() {
+  static_assert(FixedBitStorage<9, 256>::kValuesPerLong == 7);
+  static_assert(FixedBitStorage<9, 256>::kWordCount == 37);
+  static_assert(FixedBitStorage<9, 256>::kMask == 0x1ffull);
+  static_assert(FixedBitStorage<7, 256>::kValuesPerLong == 9);
+  static_assert(FixedBitStorage<7, 256>::kWordCount == 29);
+  static_assert(FixedBitStorage<7, 256>::kMask == 0x7full);
+  static_assert(FixedBitStorage<12, 256>::kValuesPerLong == 5);
+  static_assert(FixedBitStorage<12, 256>::kWordCount == 52);
+  static_assert(FixedBitStorage<12, 256>::kMask == 0xfffull);
+
+  static_assert(verifyFixedBitStorageConstexpr<9, 256>());
+  static_assert(verifyFixedBitStorageConstexpr<7, 256>());
+  static_assert(verifyFixedBitStorageConstexpr<12, 256>());
+
+  auto checkRoundtrip = [](auto storage) {
+    using S = decltype(storage);
+    for (int i = 0; i < static_cast<int>(S::kSize); ++i) {
+      const int value = static_cast<int>((static_cast<unsigned>(i) * 37u + 5u) & S::kMask);
+      storage.set(i, value);
+    }
+    for (int i = 0; i < static_cast<int>(S::kSize); ++i) {
+      const int expected = static_cast<int>((static_cast<unsigned>(i) * 37u + 5u) & S::kMask);
+      require(storage.get(i) == expected, "FixedBitStorage slot roundtrip");
+      require(S::getFromWords(storage.words().data(), i) == expected,
+              "FixedBitStorage::getFromWords matches get");
+    }
+    require(storage.rawData().size() == S::kWordCount &&
+                storage.wordCount() == S::kWordCount,
+            "FixedBitStorage rawData size matches kWordCount");
+    storage.clear();
+    for (int i = 0; i < static_cast<int>(S::kSize); ++i)
+      require(storage.get(i) == 0, "FixedBitStorage clear resets every slot");
+  };
+
+  checkRoundtrip(FixedBitStorage<9, 256>{});
+  checkRoundtrip(FixedBitStorage<7, 256>{});
+  checkRoundtrip(FixedBitStorage<12, 256>{});
+}
+
+void fixedHeightmapTests() {
+  static_assert(heightmapBitsForHeight(1) == 1);
+  static_assert(heightmapBitsForHeight(64) == 7);
+  static_assert(heightmapBitsForHeight(255) == 8);
+  static_assert(heightmapBitsForHeight(256) == 9);
+  static_assert(heightmapBitsForHeight(384) == 9);
+  static_assert(heightmapBitsForHeight(511) == 9);
+  static_assert(heightmapBitsForHeight(512) == 10);
+
+  static_assert(OverworldHeightmap::kMinY == -64);
+  static_assert(OverworldHeightmap::kHeight == 384);
+  static_assert(OverworldHeightmap::kMaxY == 320);
+  static_assert(OverworldHeightmap::kBits == 9);
+  static_assert(OverworldHeightmap::kWordCount == 37);
+
+  static_assert(NetherHeightmap::kMinY == 0);
+  static_assert(NetherHeightmap::kHeight == 256);
+  static_assert(NetherHeightmap::kMaxY == 256);
+  static_assert(NetherHeightmap::kBits == 9);
+  static_assert(NetherHeightmap::kWordCount == 37);
+
+  static_assert(EndHeightmap::kMinY == 0);
+  static_assert(EndHeightmap::kHeight == 256);
+  static_assert(EndHeightmap::kMaxY == 256);
+  static_assert(EndHeightmap::kBits == 9);
+  static_assert(EndHeightmap::kWordCount == 37);
+
+  std::map<Pos, BlockState> blocks;
+  const auto get = [&](int x, int y, int z) {
+    const auto found = blocks.find({x, y, z});
+    return found == blocks.end() ? airState() : found->second;
+  };
+
+  OverworldHeightmap fixedOw(HeightmapType::WorldSurface);
+  Heightmap runtimeOw(HeightmapType::WorldSurface, -64, 384);
+  require(fixedOw.rawData().size() == 37 && runtimeOw.rawData().size() == 37,
+          "OverworldHeightmap and runtime Heightmap share 37-word layout");
+  require(fixedOw.firstAvailable(0, 0) == -64 && fixedOw.highestTaken(0, 0) == -65,
+          "empty FixedHeightmap returns minY / minY-1");
+
+  blocks[{3, 10, 7}] = Blocks::STONE.defaultState();
+  blocks[{3, 25, 7}] = Blocks::WATER.defaultState();
+  blocks[{9, -64, 12}] = Blocks::STONE.defaultState();
+  require(fixedOw.update(3, 10, 7, blocks[{3, 10, 7}], get) &&
+              runtimeOw.update(3, 10, 7, blocks[{3, 10, 7}], get),
+          "both Overworld heightmaps update on first placement");
+  require(fixedOw.update(3, 25, 7, blocks[{3, 25, 7}], get) &&
+              runtimeOw.update(3, 25, 7, blocks[{3, 25, 7}], get),
+          "both Overworld heightmaps update on higher placement");
+  require(fixedOw.update(9, -64, 12, blocks[{9, -64, 12}], get) &&
+              runtimeOw.update(9, -64, 12, blocks[{9, -64, 12}], get),
+          "both Overworld heightmaps update at minY");
+  require(fixedOw.raiseHeight(5, 5, 100) && runtimeOw.raiseHeight(5, 5, 100),
+          "raiseHeight succeeds when raising");
+  require(!fixedOw.raiseHeight(5, 5, 90) && !runtimeOw.raiseHeight(5, 5, 90),
+          "raiseHeight ignores lower value");
+  require(fixedOw.firstAvailable(3, 7) == 26 && fixedOw.highestTaken(3, 7) == 25,
+          "OverworldHeightmap firstAvailable/highestTaken match");
+
+  blocks.erase({3, 25, 7});
+  require(fixedOw.update(3, 25, 7, airState(), get) &&
+              runtimeOw.update(3, 25, 7, airState(), get),
+          "removing top rescans column");
+  require(fixedOw.highestTaken(3, 7) == 10 &&
+              runtimeOw.highestTaken(3, 7) == 10,
+          "rescan stops at stone below");
+
+  for (int x = 0; x < 16; ++x) {
+    for (int z = 0; z < 16; ++z) {
+      require(fixedOw.firstAvailable(x, z) == runtimeOw.firstAvailable(x, z),
+              "FixedHeightmap and Heightmap columns match");
+    }
+  }
+  require(fixedOw.rawData().size() == runtimeOw.rawData().size() &&
+              std::equal(fixedOw.rawData().begin(), fixedOw.rawData().end(),
+                         runtimeOw.rawData().begin()),
+          "FixedHeightmap rawData is bit-for-bit identical to runtime Heightmap");
+
+  OverworldHeightmap restoredOw(HeightmapType::WorldSurface);
+  require(restoredOw.setRawData(runtimeOw.rawData(), get) &&
+              restoredOw.highestTaken(3, 7) == 10 &&
+              restoredOw.firstAvailable(5, 5) == 100,
+          "FixedHeightmap::setRawData restores valid runtime rawData");
+
+  Heightmap runtimeFromFixed(HeightmapType::WorldSurface, -64, 384);
+  require(runtimeFromFixed.setRawData(fixedOw.rawData(), 320, get) &&
+              runtimeFromFixed.highestTaken(3, 7) == 10 &&
+              runtimeFromFixed.firstAvailable(5, 5) == 100,
+          "runtime Heightmap::setRawData restores FixedHeightmap rawData");
+
+  OverworldHeightmap repairedOw(HeightmapType::WorldSurface);
+  require(!repairedOw.setRawData(std::array<std::uint64_t, 2>{1, 2}, get) &&
+              repairedOw.highestTaken(3, 7) == 10 &&
+              repairedOw.highestTaken(9, 12) == -64,
+          "FixedHeightmap::setRawData rescans on mismatched length");
+
+  NetherHeightmap nether(HeightmapType::MotionBlocking);
+  EndHeightmap end(HeightmapType::OceanFloor);
+  require(nether.minY() == 0 && nether.height() == 256 &&
+              end.minY() == 0 && end.height() == 256,
+          "Nether and End aliases have 0..256 bounds");
+  require(nether.raiseHeight(4, 4, 128) && nether.highestTaken(4, 4) == 127 &&
+              end.raiseHeight(15, 15, 256) && end.firstAvailable(15, 15) == 256,
+          "Nether and End FixedHeightmap handle full 0..256 range");
+}
+
+void runtimeInlineAndOverflowAndWorldChunkTests() {
+  // Inline path (bits <= 9 -> zero overflow heap allocation)
+  for (int h : {1, 64, 255, 256, 384, 511}) {
+    Heightmap hm(HeightmapType::WorldSurface, -64, h);
+    require(hm.heapBytes() == 0,
+            "runtime Heightmap uses inline storage with zero heap alloc for height <= 511");
+    require(hm.bits() == heightmapBitsForHeight(h),
+            "runtime Heightmap bit width matches heightmapBitsForHeight");
+    for (int x = 0; x < 16; ++x) {
+      for (int z = 0; z < 16; ++z) {
+        const int targetFirst = -64 + ((x * 16 + z) % (h + 1));
+        if (targetFirst > -64)
+          require(hm.raiseHeight(x, z, targetFirst), "inline raiseHeight");
+        require(hm.firstAvailable(x, z) == targetFirst,
+                "inline Heightmap preserves every column value");
+      }
+    }
+  }
+
+  // Tall custom dimension overflow path (height = 1024 -> bits = 11 -> 52 words)
+  Heightmap tall(HeightmapType::WorldSurface, -64, 1024);
+  FixedHeightmap<-64, 1024> fixedTall(HeightmapType::WorldSurface);
+  require(tall.bits() == 11 && fixedTall.bits() == 11,
+          "height 1024 uses 11 bits");
+  require(tall.rawData().size() == 52 && fixedTall.rawData().size() == 52,
+          "11-bit 256-entry storage uses 52 longs (5 per long)");
+  require(tall.heapBytes() >= 52 * sizeof(std::uint64_t),
+          "tall custom dimension allocates overflow buffer");
+
+  std::map<Pos, BlockState> tallBlocks;
+  const auto tallGet = [&](int x, int y, int z) {
+    const auto found = tallBlocks.find({x, y, z});
+    return found == tallBlocks.end() ? airState() : found->second;
+  };
+  tallBlocks[{2, 900, 14}] = Blocks::STONE.defaultState();
+  tallBlocks[{2, 959, 14}] = Blocks::GLASS.defaultState();
+  tallBlocks[{7, -64, 1}] = Blocks::STONE.defaultState();
+  require(tall.update(2, 900, 14, tallBlocks[{2, 900, 14}], tallGet) &&
+              fixedTall.update(2, 900, 14, tallBlocks[{2, 900, 14}], tallGet),
+          "tall heightmap updates at y=900");
+  require(tall.update(2, 959, 14, tallBlocks[{2, 959, 14}], tallGet) &&
+              fixedTall.update(2, 959, 14, tallBlocks[{2, 959, 14}], tallGet),
+          "tall heightmap updates at y=959 (top of -64..960)");
+  require(tall.update(7, -64, 1, tallBlocks[{7, -64, 1}], tallGet) &&
+              fixedTall.update(7, -64, 1, tallBlocks[{7, -64, 1}], tallGet),
+          "tall heightmap updates at y=-64");
+  tallBlocks.erase({2, 959, 14});
+  require(tall.update(2, 959, 14, airState(), tallGet) &&
+              fixedTall.update(2, 959, 14, airState(), tallGet),
+          "tall heightmap rescans down to y=900");
+  require(tall.highestTaken(2, 14) == 900 &&
+              fixedTall.highestTaken(2, 14) == 900,
+          "tall heightmap matches FixedHeightmap after rescan");
+  require(tall.rawData().size() == fixedTall.rawData().size() &&
+              std::equal(tall.rawData().begin(), tall.rawData().end(),
+                         fixedTall.rawData().begin()),
+          "tall runtime Heightmap rawData matches FixedHeightmap<-64, 1024>");
+
+  ChunkHeightmaps tallChunk(-64, 1024);
+  tallChunk.prime(960, tallGet);
+  require(tallChunk.get(HeightmapType::WorldSurface).highestTaken(2, 14) == 900 &&
+              tallChunk.get(HeightmapType::OceanFloor).highestTaken(7, 1) == -64,
+          "ChunkHeightmaps works for tall 1024-block dimension");
+
+  // WorldChunk value-embedded ChunkHeightmaps
+  static_assert(std::is_same_v<decltype(WorldChunk::heightmaps), ChunkHeightmaps>);
+  WorldChunk emptyChunk;
+  emptyChunk.initialize({0, 0}, -64, 384);
+  require(!emptyChunk.heightmaps.initialized() && !static_cast<bool>(emptyChunk.heightmaps),
+          "uninitialized WorldChunk has uninitialized embedded ChunkHeightmaps");
+  require(emptyChunk.getHeight(HeightmapType::WorldSurface, 0, 0) == -65,
+          "uninitialized WorldChunk::getHeight returns minY - 1");
+  emptyChunk.heightmaps.init(-64, 384);
+  require(emptyChunk.heightmaps.initialized() && static_cast<bool>(emptyChunk.heightmaps),
+          "WorldChunk::heightmaps.init initializes in-place");
+}
 } // namespace
 
 int main() {
@@ -362,6 +609,9 @@ int main() {
     updatesAndPrime();
     sectionedDownwardRescan();
     worldIntegration();
+    fixedBitStorageTests();
+    fixedHeightmapTests();
+    runtimeInlineAndOverflowAndWorldChunkTests();
     std::cout << "heightmap tests passed\n";
     return 0;
   } catch (const std::exception &error) {

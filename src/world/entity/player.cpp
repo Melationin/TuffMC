@@ -242,12 +242,12 @@ void ServerPlayer::tick(World &world) {
       sleepCounter = kSleepDurationTicks;
     if (world.nightSkippedObserver && allPlayersSleptThroughNight(world)) {
       world.nightSkippedObserver();
-      for (const auto &e : world.entities) {
-        if (auto *p = dynamic_cast<ServerPlayer *>(e.get())) {
+      world.playerGrid().forEachPlayer([](Entity &e) {
+        if (auto *p = dynamic_cast<ServerPlayer *>(&e)) {
           if (p->isSleeping())
             p->stopSleeping();
         }
-      }
+      });
     }
   }
 
@@ -267,17 +267,20 @@ void ServerPlayer::tick(World &world) {
 
 bool allPlayersSleptThroughNight(const World &world) {
   bool anyNonSpectator = false;
-  for (const auto &e : world.entities) {
-    const auto *p = dynamic_cast<const ServerPlayer *>(e.get());
-    if (!p || p->isRemoved() || p->isSpectator())
-      continue;
+  bool allSlept = true;
+  world.playerGrid().forEachNonSpectatorPlayer([&](Entity &e) -> bool {
+    const auto *p = dynamic_cast<const ServerPlayer *>(&e);
+    if (!p)
+      return true;
     anyNonSpectator = true;
     if (!p->isSleeping() ||
         p->sleepCounter < ServerPlayer::kSleepDurationTicks) {
+      allSlept = false;
       return false;
     }
-  }
-  return anyNonSpectator;
+    return true;
+  });
+  return anyNonSpectator && allSlept;
 }
 
 } // namespace redstone

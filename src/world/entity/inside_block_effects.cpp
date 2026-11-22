@@ -291,7 +291,12 @@ void StepBasedInsideBlockEffectApplier::advanceStep(int step) {
 
 void StepBasedInsideBlockEffectApplier::applyAndClear(Entity &entity,
                                                       World &world) {
+  if (!hasAnyPending_) {
+    lastStep_ = -1;
+    return;
+  }
   flushStep();
+  hasAnyPending_ = false;
   for (const auto &pending : finalEffects_) {
     if (!entity.isAlive())
       break;
@@ -305,17 +310,20 @@ void StepBasedInsideBlockEffectApplier::applyAndClear(Entity &entity,
 }
 
 void StepBasedInsideBlockEffectApplier::apply(InsideBlockEffectType type) {
+  hasAnyPending_ = true;
   effectsInStep_[static_cast<std::size_t>(type)] = true;
 }
 
 void StepBasedInsideBlockEffectApplier::runBefore(InsideBlockEffectType type,
                                                   Callback effect) {
+  hasAnyPending_ = true;
   beforeEffectsInStep_[static_cast<std::size_t>(type)].push_back(
       std::move(effect));
 }
 
 void StepBasedInsideBlockEffectApplier::runAfter(InsideBlockEffectType type,
                                                  Callback effect) {
+  hasAnyPending_ = true;
   afterEffectsInStep_[static_cast<std::size_t>(type)].push_back(
       std::move(effect));
 }
@@ -337,8 +345,9 @@ void StepBasedInsideBlockEffectApplier::flushStep() {
 }
 
 int Entity::checkInsideBlocksSegment(
-    World &world, Vec3 from, Vec3 to, InsideBlockEffectApplier &collector,
-    phmap::flat_hash_set<std::uint64_t> &visitedBlocks, int maxIterations) {
+    World &world, Vec3 from, Vec3 to, StepBasedInsideBlockEffectApplier &collector,
+    phmap::flat_hash_set<std::uint64_t> &visitedBlocks, int maxIterations,
+    const LocalSectionCache<2, 2, 2> &cache) {
   const Aabb deflated = dimensions_.makeBoundingBox(to).deflate(1.0e-5);
   const bool movedFar =
       (to - from).lengthSqr() > 0.9999900000002526 * 0.9999900000002526;
@@ -348,9 +357,11 @@ int Entity::checkInsideBlocksSegment(
         if (!isAlive() || iteration >= maxIterations)
           return false;
         maxSeenIteration = iteration;
-        if (!world.isChunkLoaded(blockToSection(pos.x), blockToSection(pos.z)))
+        const BlockSection *sec = cache.sectionAt(pos.x, pos.y, pos.z);
+        if (!sec || sec->hasOnlyAir())
           return true;
-        const BlockState state = world.getBlock(pos);
+        const BlockState state = BlockState::fromId(
+            sec->get(((pos.y & 15) << 8) | ((pos.z & 15) << 4) | (pos.x & 15)));
         const FluidState fs = resolveEntityFluidState(state);
         if (state.isAir() && fs.isEmpty())
           return true;
@@ -373,18 +384,14 @@ int Entity::checkInsideBlocksSegment(
         }
         if ((insideBlock || insideFluid) &&
             visitedBlocks.insert(packBlockPos(pos)).second) {
-          auto *stepCollector =
-              dynamic_cast<StepBasedInsideBlockEffectApplier *>(&collector);
           if (insideBlock) {
             const bool isPrecise = movedFar || deflated.intersects(pos);
-            if (stepCollector)
-              stepCollector->advanceStep(iteration);
+            collector.advanceStep(iteration);
             state.block().entityInside(world, pos, state, *this, collector,
                                        isPrecise);
           }
           if (insideFluid) {
-            if (stepCollector)
-              stepCollector->advanceStep(iteration);
+            collector.advanceStep(iteration);
             applyFluidEntityInside(fs, *this, collector);
           }
         }
@@ -395,17 +402,146 @@ int Entity::checkInsideBlocksSegment(
 
 void Entity::applyEffectsFromBlocksList(
     World &world, const std::vector<Movement> &movements) {
-  if (isRemoved() || noPhysics ||
-      !world.isChunkLoaded(blockToSection(position.x), blockToSection(position.z)))
+  if (isRemoved() || noPhysics)
+    return;
+  const int posBlockX = floorToInt(position.x);
+  const int posBlockZ = floorToInt(position.z);
+  const int posCx = blockToSection(posBlockX);
+  const int posCz = blockToSection(posBlockZ);
+  const WorldChunk *posChunk = nullptr;
+  if (!world.isLoaded(Pos{posBlockX, world.minY(), posBlockZ}, posChunk))
     return;
   if (onGround) {
     const Pos effectPos = getOnPosLegacy(world);
-    const BlockState effectState = world.getBlock(effectPos);
+    const BlockState effectState =
+        (blockToSection(effectPos.x) == posCx &&
+         blockToSection(effectPos.z) == posCz)
+            ? posChunk->getBlock(effectPos)
+            : world.getBlock(effectPos);
     effectState.block().stepOn(world, effectPos, effectState, *this);
   }
   const int prevFireTicks = remainingFireTicks;
-  bool allAir = !movements.empty();
-  if (allAir) {
+  if (movements.size() == 1 &&
+      (movements[0].to - movements[0].from).lengthSqr() == 0.0) {
+    const Vec3 posVec = movements[0].from;
+    const Aabb fromBox = dimensions_.makeBoundingBox(posVec);
+    const Aabb deflated = fromBox.deflate(1.0e-5);
+    const int x0 = floorToInt(deflated.minX);
+    const int y0 = floorToInt(deflated.minY);
+    const int z0 = floorToInt(deflated.minZ);
+    const int x1 = floorToInt(deflated.maxX);
+    const int y1 = floorToInt(deflated.maxY);
+    const int z1 = floorToInt(deflated.maxZ);
+    const int yClamped0 = std::max(y0, world.minY());
+    const int yClamped1 = std::min(y1, world.maxY() - 1);
+    if (x0 <= x1 && yClamped0 <= yClamped1 && z0 <= z1) {
+      auto processStationaryCell = [&](int x, int y, int z,
+                                       const BlockState &state) {
+        const FluidState fs = resolveEntityFluidState(state);
+        const Aabb cellBox{double(x),     double(y),     double(z),
+                           double(x + 1), double(y + 1), double(z + 1)};
+        const bool insideBlock =
+            collidedAlongVector(fromBox, Vec3{}, cellBox);
+        bool insideFluid = false;
+        const Pos pos{x, y, z};
+        if (!fs.isEmpty()) {
+          const float fh = redstone::fluidHeight(world, pos, fs);
+          if (fh > 0.0f) {
+            const Aabb fluidBox{double(x),      double(y),
+                                double(z),      double(x + 1),
+                                double(y) + fh, double(z + 1)};
+            insideFluid = collidedAlongVector(fromBox, Vec3{}, fluidBox);
+          }
+        }
+        if (insideBlock) {
+          const bool isPrecise = deflated.intersects(pos);
+          insideEffectCollector_.advanceStep(0);
+          state.block().entityInside(world, pos, state, *this,
+                                     insideEffectCollector_, isPrecise);
+        }
+        if (insideFluid) {
+          insideEffectCollector_.advanceStep(0);
+          applyFluidEntityInside(fs, *this, insideEffectCollector_);
+        }
+      };
+
+      if (x0 == x1 && yClamped0 == yClamped1 && z0 == z1 && isAlive()) {
+        const int cx0 = blockToSection(x0);
+        const int cz0 = blockToSection(z0);
+        const WorldChunk *chunk =
+            (cx0 == posCx && cz0 == posCz) ? posChunk : nullptr;
+        if (!chunk)
+          world.isLoaded(Pos{x0, yClamped0, z0}, chunk);
+        if (chunk) {
+          const BlockSection &sec =
+              chunk->sections[static_cast<std::size_t>(
+                  chunk->sectionIndex(yClamped0))];
+          if (!sec.hasOnlyAir()) {
+            const int cell =
+                ((yClamped0 & 15) << 8) | ((z0 & 15) << 4) | (x0 & 15);
+            const BlockState::Id stateId = sec.get(cell);
+            if (stateId != 0) {
+              const BlockState state = BlockState::fromId(stateId);
+              if (!state.isAir())
+                processStationaryCell(x0, yClamped0, z0, state);
+            }
+          }
+        }
+      } else {
+        const int cx0 = blockToSection(x0);
+        const int cz0 = blockToSection(z0);
+        const int cx1 = blockToSection(x1);
+        const int cz1 = blockToSection(z1);
+        const bool smallSpan = (cx1 - cx0 <= 1) && (cz1 - cz0 <= 1);
+        const WorldChunk *chunks[2][2]{};
+        if (smallSpan) {
+          for (int cx = cx0; cx <= cx1; ++cx) {
+            for (int cz = cz0; cz <= cz1; ++cz) {
+              const WorldChunk *c = nullptr;
+              if (cx == posCx && cz == posCz)
+                c = posChunk;
+              else
+                world.isLoaded(Pos{cx * 16, yClamped0, cz * 16}, c);
+              chunks[cx - cx0][cz - cz0] = c;
+            }
+          }
+        }
+        int cachedCx = 0;
+        int cachedCz = 0;
+        bool hasCachedChunk = false;
+        const WorldChunk *cachedChunk = nullptr;
+        for (int x = x0; x <= x1 && isAlive(); ++x) {
+          const int cx = blockToSection(x);
+          for (int y = yClamped0; y <= yClamped1 && isAlive(); ++y) {
+            for (int z = z0; z <= z1 && isAlive(); ++z) {
+              const int cz = blockToSection(z);
+              const WorldChunk *chunk = nullptr;
+              if (smallSpan) {
+                chunk = chunks[cx - cx0][cz - cz0];
+              } else {
+                if (!hasCachedChunk || cx != cachedCx || cz != cachedCz) {
+                  cachedCx = cx;
+                  cachedCz = cz;
+                  hasCachedChunk = true;
+                  if (cx == posCx && cz == posCz)
+                    cachedChunk = posChunk;
+                  else
+                    world.isLoaded(Pos{x, y, z}, cachedChunk);
+                }
+                chunk = cachedChunk;
+              }
+              if (!chunk)
+                continue;
+              const BlockState state = chunk->getBlock(x, y, z);
+              if (state.isAir())
+                continue;
+              processStationaryCell(x, y, z, state);
+            }
+          }
+        }
+      }
+    }
+  } else if (!movements.empty()) {
     const Aabb curBox = boundingBox();
     const double offMinX = curBox.minX - position.x;
     const double offMinY = curBox.minY - position.y;
@@ -424,47 +560,47 @@ void Entity::applyEffectsFromBlocksList(
       maxY = std::max({maxY, mv.from.y, mv.to.y});
       maxZ = std::max({maxZ, mv.from.z, mv.to.z});
     }
-    const int x0 = floorToInt(minX + offMinX) - 1;
-    const int y0 = floorToInt(minY + offMinY) - 1;
-    const int z0 = floorToInt(minZ + offMinZ) - 1;
-    const int x1 = floorToInt(maxX + offMaxX) + 1;
-    const int y1 = floorToInt(maxY + offMaxY) + 1;
-    const int z1 = floorToInt(maxZ + offMaxZ) + 1;
+    const int x0 = floorToInt(minX + offMinX + 1.0e-5);
+    const int y0 = floorToInt(minY + offMinY + 1.0e-5);
+    const int z0 = floorToInt(minZ + offMinZ + 1.0e-5);
+    const int x1 = floorToInt(maxX + offMaxX - 1.0e-5);
+    const int y1 = floorToInt(maxY + offMaxY - 1.0e-5);
+    const int z1 = floorToInt(maxZ + offMaxZ - 1.0e-5);
     const LocalSectionCache<2, 2, 2> cache(world, x0, y0, z0);
-    allAir = cache.isAllAirInBox(x0, y0, z0, x1, y1, z1);
-  }
-  if (!allAir) {
-    phmap::flat_hash_set<std::uint64_t> visitedBlocks;
-    for (const auto &mv : movements) {
-      Vec3 cur = mv.from;
-      const Vec3 delta = mv.to - mv.from;
-      int maxIter = 16;
-      if (mv.axisDependentOriginalMovement.has_value() &&
-          delta.lengthSqr() > 0.0) {
-        const double dc[3] = {delta.x, delta.y, delta.z};
-        for (int axis : axisStepOrder(*mv.axisDependentOriginalMovement)) {
-          if (dc[axis] != 0.0) {
-            Vec3 next = cur;
-            if (axis == 0)
-              next.x += dc[0];
-            else if (axis == 1)
-              next.y += dc[1];
-            else
-              next.z += dc[2];
-            maxIter -= checkInsideBlocksSegment(world, cur, next,
-                                                insideEffectCollector_,
-                                                visitedBlocks, maxIter);
-            cur = next;
+    if (!cache.isAllAirInBox(x0, y0, z0, x1, y1, z1)) {
+      phmap::flat_hash_set<std::uint64_t> visitedBlocks;
+      for (const auto &mv : movements) {
+        Vec3 cur = mv.from;
+        const Vec3 delta = mv.to - mv.from;
+        int maxIter = 16;
+        if (mv.axisDependentOriginalMovement.has_value() &&
+            delta.lengthSqr() > 0.0) {
+          const double dc[3] = {delta.x, delta.y, delta.z};
+          for (int axis : axisStepOrder(*mv.axisDependentOriginalMovement)) {
+            if (dc[axis] != 0.0) {
+              Vec3 next = cur;
+              if (axis == 0)
+                next.x += dc[0];
+              else if (axis == 1)
+                next.y += dc[1];
+              else
+                next.z += dc[2];
+              maxIter -= checkInsideBlocksSegment(world, cur, next,
+                                                  insideEffectCollector_,
+                                                  visitedBlocks, maxIter,
+                                                  cache);
+              cur = next;
+            }
           }
+        } else {
+          maxIter -= checkInsideBlocksSegment(world, mv.from, mv.to,
+                                              insideEffectCollector_,
+                                              visitedBlocks, 16, cache);
         }
-      } else {
-        maxIter -= checkInsideBlocksSegment(world, mv.from, mv.to,
-                                            insideEffectCollector_,
-                                            visitedBlocks, 16);
-      }
-      if (maxIter <= 0) {
-        checkInsideBlocksSegment(world, mv.to, mv.to, insideEffectCollector_,
-                                 visitedBlocks, 1);
+        if (maxIter <= 0) {
+          checkInsideBlocksSegment(world, mv.to, mv.to, insideEffectCollector_,
+                                   visitedBlocks, 1, cache);
+        }
       }
     }
   }
@@ -489,6 +625,10 @@ void Entity::applyEffectsFromBlocks(World &world) {
 
 void Entity::applyEffectsFromBlocks(World &world, Vec3 from, Vec3 to) {
   applyEffectsFromBlocksList(world, {Movement{from, to, std::nullopt}});
+}
+
+void Entity::applyEffectsFromBlocksForLastMovements(World &world) {
+  applyEffectsFromBlocksList(world, finalMovementsThisTick_);
 }
 
 } // namespace redstone

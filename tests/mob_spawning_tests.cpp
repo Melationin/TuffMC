@@ -1139,6 +1139,54 @@ void testAquaticSurvivalAndCategoryDespawn() {
   std::cout << "mob_spawning aquatic_despawn_attributes_equipment=1" << std::endl;
 }
 
+void testAquaticAndFluidCheckSpawnObstruction() {
+  World world(-64, 320);
+  world.loadChunk(0, 0);
+  for (int x = 0; x < 6; ++x) {
+    for (int z = 0; z < 6; ++z) {
+      world.rawSetBlock(Pos{x, 60, z}, Blocks::WATER.defaultState());
+      world.rawSetBlock(Pos{x, 61, z}, Blocks::WATER.defaultState());
+      world.rawSetBlock(Pos{x, 62, z}, Blocks::WATER.defaultState());
+      world.rawSetBlock(Pos{x + 8, 60, z}, Blocks::LAVA.defaultState());
+      world.rawSetBlock(Pos{x + 8, 61, z}, Blocks::LAVA.defaultState());
+    }
+  }
+  const Vec3 inWater{3.5, 61.0, 3.5};
+  const Vec3 inLava{11.5, 60.5, 3.5};
+  for (const char *id : {"minecraft:cod", "minecraft:salmon", "minecraft:squid",
+                         "minecraft:glow_squid", "minecraft:axolotl",
+                         "minecraft:dolphin", "minecraft:guardian",
+                         "minecraft:drowned"}) {
+    auto mob = createMob(world, id);
+    require(mob != nullptr, std::string("createMob failed for ") + id);
+    mob->setPos(inWater.x, inWater.y, inWater.z);
+    require(mob->checkSpawnObstruction(world),
+            std::string(id) + " must pass checkSpawnObstruction inside water");
+  }
+  {
+    auto strider = createMob(world, "minecraft:strider");
+    require(strider != nullptr, "createMob failed for minecraft:strider");
+    strider->setPos(inLava.x, inLava.y, inLava.z);
+    require(strider->checkSpawnObstruction(world),
+            "strider must pass checkSpawnObstruction inside lava");
+  }
+  for (const char *id : {"minecraft:zombie", "minecraft:cow", "minecraft:pig"}) {
+    auto mob = createMob(world, id);
+    require(mob != nullptr, std::string("createMob failed for ") + id);
+    mob->setPos(inWater.x, inWater.y, inWater.z);
+    require(!mob->checkSpawnObstruction(world),
+            std::string(id) + " must reject liquid in checkSpawnObstruction");
+  }
+  // Even aquatic mobs must still reject a blocking entity occupying the same AABB.
+  auto blocker = createMob(world, "minecraft:squid");
+  blocker->setPos(inWater.x, inWater.y, inWater.z);
+  world.addEntity(blocker);
+  auto overlapped = createMob(world, "minecraft:squid");
+  overlapped->setPos(inWater.x, inWater.y, inWater.z);
+  require(!overlapped->checkSpawnObstruction(world),
+          "water mob must still fail checkSpawnObstruction when blocked by entity");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1166,6 +1214,7 @@ int main(int argc, char **argv) {
     testUnsupportedPaths();
     testFactoryUsesEntityTypeMetadata();
     testAquaticSurvivalAndCategoryDespawn();
+    testAquaticAndFluidCheckSpawnObstruction();
 #ifdef REDSTONE_HAVE_PROTOCOL
     require(argc >= 3, "protocol775 asset directory is required");
     testSerializerRegistryMatchesAssets(argv[2]);

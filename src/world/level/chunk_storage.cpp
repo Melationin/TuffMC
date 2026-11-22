@@ -323,12 +323,14 @@ World::World(World &&other) noexcept
       chunkMap_(std::move(other.chunkMap_)),
       randomTickingChunks_(std::move(other.randomTickingChunks_)),
       randomTickChunkScratch_(std::move(other.randomTickChunkScratch_)),
-      precipitationChunkScratch_(std::move(other.precipitationChunkScratch_)),
+      loadedChunksSorted_(std::move(other.loadedChunksSorted_)),
+      cachedWorldIndexRevision_(other.cachedWorldIndexRevision_),
       randomTickingDirty_(other.randomTickingDirty_),
       baseSkyLightLevel_(other.baseSkyLightLevel_),
       lastUpdatedSkyDarken_(other.lastUpdatedSkyDarken_),
       randValue_(other.randValue_),
       entityManager_(std::move(other.entityManager_)),
+      playerGrid_(std::move(other.playerGrid_)),
       minY_(other.minY_),
       maxY_(other.maxY_),
       maxUpdates_(other.maxUpdates_),
@@ -879,8 +881,8 @@ void World::loadChunk(int x, int z, bool registerLight,
   }
   if (c.randomTickingSectionMask != 0)
     addRandomTickingChunk(c, key);
-  if (!c.heightmaps)
-    c.heightmaps = std::make_unique<ChunkHeightmaps>(minY_, sectionCount() * 16);
+  if (!c.heightmaps.initialized())
+    c.heightmaps.init(minY_, sectionCount() * 16);
   // Publish the fresh node so a cached miss cannot mask the load.
   ChunkCacheSlot &slot = blockReadCache_.chunks[(key * 0x9E3779B97F4A7C15ull) >> 58];
   slot.key = key;
@@ -1119,10 +1121,28 @@ bool World::isLoaded(Pos p) const {
   return p.y >= minY_ && p.y < maxY_ &&
          chunkAt(chunkIndex(p.x), chunkIndex(p.z)) != nullptr;
 }
+bool World::isLoaded(Pos p, const WorldChunk *&outChunk) const {
+  if (p.y < minY_ || p.y >= maxY_) {
+    outChunk = nullptr;
+    return false;
+  }
+  outChunk = chunkAt(chunkIndex(p.x), chunkIndex(p.z));
+  return outChunk != nullptr;
+}
+bool World::isLoaded(Pos p, WorldChunk *&outChunk) {
+  if (p.y < minY_ || p.y >= maxY_) {
+    outChunk = nullptr;
+    return false;
+  }
+  outChunk = chunkAt(chunkIndex(p.x), chunkIndex(p.z));
+  return outChunk != nullptr;
+}
 const Heightmap *World::heightmap(int chunkX, int chunkZ,
                                   HeightmapType type) const {
   const Chunk *chunk = chunkAt(chunkX, chunkZ);
-  return chunk && chunk->heightmaps ? chunk->heightmaps->find(type) : nullptr;
+  return chunk && chunk->heightmaps.initialized()
+             ? chunk->heightmaps.find(type)
+             : nullptr;
 }
 int World::height(HeightmapType type, int blockX, int blockZ) const {
   const Heightmap *map = heightmap(chunkIndex(blockX), chunkIndex(blockZ), type);
@@ -1142,9 +1162,8 @@ void World::primeHeightmaps(int chunkX, int chunkZ) {
   if (!found || !found->loaded)
     return;
   Chunk &chunk = *found;
-  if (!chunk.heightmaps)
-    chunk.heightmaps =
-        std::make_unique<ChunkHeightmaps>(minY_, sectionCount() * 16);
+  if (!chunk.heightmaps.initialized())
+    chunk.heightmaps.init(minY_, sectionCount() * 16);
   int highestSectionPosition = minY_;
   for (int section = sectionCount(); section-- > 0;) {
     if (!chunk.sections[section].hasOnlyAir()) {
@@ -1152,7 +1171,7 @@ void World::primeHeightmaps(int chunkX, int chunkZ) {
       break;
     }
   }
-  chunk.heightmaps->prime(
+  chunk.heightmaps.prime(
       highestSectionPosition, [this, chunkX, chunkZ](int x, int y, int z) {
         return getBlock({chunkX * 16 + x, y, chunkZ * 16 + z});
       });
@@ -1267,9 +1286,9 @@ ChunkSnapshot World::snapshotChunk(int chunkX, int chunkZ) const {
 }
 
 std::string_view World::getNoiseBiome(int quartX, int quartY, int quartZ) const {
-  const int chunkX = quartX >= 0 ? (quartX / 4) : ((quartX - 3) / 4);
-  const int chunkZ = quartZ >= 0 ? (quartZ / 4) : ((quartZ - 3) / 4);
-  const Chunk *chunk = chunkAt(chunkX, chunkZ);
+  const int chunkX = quartX >> 2;
+  const int chunkZ = quartZ >> 2;
+  const Chunk *chunk = chunkAtCached(chunkX, chunkZ);
   if (!chunk)
     return "minecraft:plains";
   const int minQuartY = minY_ >= 0 ? (minY_ / 4) : ((minY_ - 3) / 4);
@@ -1485,8 +1504,19 @@ void World::importSectionBlocks(
   if (palette.size() == 1) {
     const BlockState::Id sid = palette[0];
     if (BlockState::fromId(sid).isAir()) {
+      std::unique_lock<std::shared_mutex> resizeLock;
+      if (std::shared_mutex *mu = directResizeMutex(*c))
+        resizeLock = std::unique_lock<std::shared_mutex>(*mu);
+      sec.storage.reset();
+      sec.single = 0;
+      sec.nonEmpty = 0;
+      sec.tickingBlockCount = 0;
+      sec.fluidCount = 0;
+      sec.randomTickByMinisection.fill(0);
       if (poiStorage_)
         poiStorage_->markSectionValidEmpty(cx, cz, si);
+      updateChunkRandomTickMask(*c, chunkKey(cx, cz), si, false);
+      c->persistedLight.reset();
       return;
     }
     std::unique_lock<std::shared_mutex> resizeLock;
@@ -1514,6 +1544,7 @@ void World::importSectionBlocks(
     auto block = makeSectionStorageForBits(targetBits);
     std::uint16_t nonEmpty = 0;
     std::uint16_t tickingCount = 0;
+    std::uint16_t fluidCount = 0;
     sec.randomTickByMinisection.fill(0);
     std::vector<std::pair<std::uint16_t, PoiTypeId>> poiFound;
     bool hasAnyPoi = false;
@@ -1523,12 +1554,14 @@ void World::importSectionBlocks(
           std::min(palette.size(), BlockT::kPaletteCapacity);
       typed->paletteSize = static_cast<std::uint16_t>(paletteCount);
       std::array<bool, kLightVolume> isNonAir{};
+      std::array<bool, kLightVolume> hasFluid{};
       std::array<PoiTypeId, kLightVolume> palettePoi{};
       for (std::size_t p = 0; p < paletteCount; ++p) {
         const BlockState::Id sid = palette[p];
         typed->palette[p] = sid;
         typed->paletteTicking[p] = stateIsRandomlyTickingId(sid) ? 1 : 0;
         isNonAir[p] = !BlockState::fromId(sid).isAir();
+        hasFluid[p] = blockStateHasFluid(sid);
         const PoiTypeId poi = fastPoiTypeForState(sid);
         palettePoi[p] = poi;
         if (poi != PoiTypeId::None)
@@ -1539,6 +1572,8 @@ void World::importSectionBlocks(
         typed->setIndexAt(static_cast<std::size_t>(i), pi);
         if (isNonAir[pi])
           ++nonEmpty;
+        if (hasFluid[pi])
+          ++fluidCount;
         if (typed->paletteTicking[pi]) {
           ++tickingCount;
           ++sec.randomTickByMinisection[static_cast<std::size_t>(i) /
@@ -1553,6 +1588,7 @@ void World::importSectionBlocks(
       resizeLock = std::unique_lock<std::shared_mutex>(*mu);
     sec.nonEmpty = nonEmpty;
     sec.tickingBlockCount = tickingCount;
+    sec.fluidCount = fluidCount;
     if (nonEmpty == 0) {
       sec.storage.reset();
       sec.single = 0;

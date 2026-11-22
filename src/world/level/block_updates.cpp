@@ -515,15 +515,14 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
   }
   if (managedBlockMutationObserver)
     managedBlockMutationObserver(p, old, state);
-  if (!changedChunk->heightmaps)
-    changedChunk->heightmaps = std::make_unique<ChunkHeightmaps>(
-        minY_, sectionCount() * 16);
+  if (!changedChunk->heightmaps.initialized())
+    changedChunk->heightmaps.init(minY_, sectionCount() * 16);
   // The regular 16-aligned layout keeps section grouping and local indices in
   // a fixed relationship. Walk it once for all four maps: empty sections are
   // skipped by their header and non-empty sections expose only the target
   // column through Section::get. The unaligned contract keeps the existing
   // per-cell path because its y&15 local index does not match section bases.
-  auto &heightmaps = *changedChunk->heightmaps;
+  auto &heightmaps = changedChunk->heightmaps;
   if ((minY_ & 15) != 0) {
     const int chunkX = chunkIndex(p.x), chunkZ = chunkIndex(p.z);
     heightmaps.update(p.x & 15, p.y, p.z & 15, state,
@@ -721,7 +720,7 @@ void World::updateOrDestroy(Pos p, const BlockState &oldState,
     if (current.isAir())
       return;
     if (!(flags & 32)) {
-      for (const auto &drop : blockDrops(current))
+      for (const auto &drop : blockDrops(current, &random))
         spawnItem(p, drop.id, drop.count);
     }
     // TODO: game events and experience drops.

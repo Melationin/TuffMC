@@ -1,6 +1,8 @@
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/living_entity.hpp"
+#include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/player.hpp"
 #include "redstone/world/entity/vehicles.hpp"
 
@@ -1150,6 +1152,464 @@ void testRidingTogglesSimplePushTargetAndSlowPath() {
   assert(rider->deltaMovement.x > 0.0);
 }
 
+void testHasBlockCollisionParity() {
+  World world;
+  world.loadChunk(0, 0);
+  buildStoneFloor(world, 0, 0);
+
+  // Full cube at (2, 64, 2), bottom slab at (4, 64, 2), top slab at (6, 64, 2),
+  // oak_fence at (8, 64, 2) (oversized upward to y=65.5).
+  world.setBlock({2, 64, 2}, defaultState("stone"), 0);
+  world.setBlock({4, 64, 2}, defaultState("stone_slab").with("type", "bottom"), 0);
+  world.setBlock({6, 64, 2}, defaultState("stone_slab").with("type", "top"), 0);
+  world.setBlock({8, 64, 2}, defaultState("oak_fence"), 0);
+
+  auto assertParity = [&](const Aabb &box, bool expectedCollide) {
+    std::vector<ShapeBox> boxes;
+    world.collectCollisionBoxes(box, boxes);
+    const bool hasCol = world.hasBlockCollision(box);
+    assert(hasCol == !boxes.empty());
+    assert(hasCol == expectedCollide);
+  };
+
+  // Pure air above floor (y=64.0..65.8 -> does NOT touch y=63 floor).
+  assertParity({1.2, 64.0, 1.2, 1.8, 65.8, 1.8}, false);
+  // Touching top of floor with slight overlap below y=64.
+  assertParity({1.2, 63.99, 1.2, 1.8, 65.79, 1.8}, true);
+  // Full cube overlap vs adjacent air.
+  assertParity({2.1, 64.1, 2.1, 2.9, 64.9, 2.9}, true);
+  assertParity({3.0, 64.1, 2.1, 3.6, 64.9, 2.9}, false);
+  // Bottom slab: lower half collides, upper half is empty.
+  assertParity({4.1, 64.1, 2.1, 4.9, 64.4, 2.9}, true);
+  assertParity({4.1, 64.5, 2.1, 4.9, 64.9, 2.9}, false);
+  // Top slab: lower half empty, upper half collides.
+  assertParity({6.1, 64.1, 2.1, 6.9, 64.5, 2.9}, false);
+  assertParity({6.1, 64.6, 2.1, 6.9, 64.9, 2.9}, true);
+  // y-1 fence: extends to y=65.5, so box at y=65.1..65.4 collides, y=65.5..66.0 does not.
+  assertParity({8.2, 65.1, 2.2, 8.8, 65.4, 2.8}, true);
+  assertParity({8.2, 65.5, 2.2, 8.8, 66.0, 2.8}, false);
+
+  // Moving piston: active shell expands +-1 on all axes.
+  world.rawSetBlock({10, 64, 2},
+                    defaultState("moving_piston").with("facing", "east"));
+  auto moving = std::make_shared<PistonMovingBlockEntity>(
+      Pos{10, 64, 2}, defaultState("stone"), Direction::East, true, false,
+      0.5f, 0.5f);
+  world.setPistonEntity({10, 64, 2}, moving);
+  // Moving east from x=10 with progress=0.5 occupies [9.5..10.5], wait:
+  // extending east moves from 9->10 or 10->11 depending on source=false -> [9.5, 10.5] or [10.5, 11.5].
+  // Check parity across all adjacent offsets around (10, 64, 2).
+  for (int dx = -1; dx <= 1; ++dx) {
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dz = -1; dz <= 1; ++dz) {
+        const Aabb probe{10.2 + dx * 0.5, 64.2 + dy * 0.5, 2.2 + dz * 0.5,
+                         10.8 + dx * 0.5, 64.8 + dy * 0.5, 2.8 + dz * 0.5};
+        std::vector<ShapeBox> boxes;
+        world.collectCollisionBoxes(probe, boxes);
+        assert(world.hasBlockCollision(probe) == !boxes.empty());
+      }
+    }
+  }
+  // Explicitly verify extending piston reaches into x in (10.5, 11.0) or (9.5, 10.0)
+  // identically to collectCollisionBoxes.
+  const Aabb eastProbe{10.6, 64.2, 2.2, 10.9, 64.8, 2.8};
+  std::vector<ShapeBox> eastBoxes;
+  world.collectCollisionBoxes(eastProbe, eastBoxes);
+  assert(world.hasBlockCollision(eastProbe) == !eastBoxes.empty());
+  assert(world.noCollision(eastProbe) == eastBoxes.empty());
+}
+
+void testStationaryInsideBlockEffectsAndGetOnPosParity() {
+  World world;
+  world.loadChunk(0, 0);
+  buildStoneFloor(world, 0, 0);
+
+  // 1. Stationary on solid ground in air -> zero false triggers.
+  auto airProbe = std::make_shared<StepProbeEntity>();
+  airProbe->setPos(2.5, 64.0, 2.5);
+  airProbe->onGround = true;
+  airProbe->fallDistance = 3.0;
+  airProbe->remainingFireTicks = -20;
+  world.addEntity(airProbe);
+  airProbe->applyEffectsFromBlocks(world, {2.5, 64.0, 2.5}, {2.5, 64.0, 2.5});
+  assert(airProbe->remainingFireTicks <= 0);
+  assert(!airProbe->isInPowderSnow);
+  assert(std::abs(airProbe->fallDistance - 3.0) < 1.0e-6);
+
+  // 2. Stationary in fire -> ignites.
+  world.setBlock({4, 64, 2}, defaultState("fire"), 0);
+  auto fireProbe = std::make_shared<StepProbeEntity>();
+  fireProbe->setPos(4.5, 64.0, 2.5);
+  world.addEntity(fireProbe);
+  fireProbe->applyEffectsFromBlocks(world, {4.5, 64.0, 2.5}, {4.5, 64.0, 2.5});
+  assert(fireProbe->remainingFireTicks > 0);
+
+  // 3. Stationary in cactus -> hurts living entity.
+  world.setBlock({6, 64, 2}, defaultState("cactus"), 0);
+  auto cactusMob = std::make_shared<PushProbeLiving>();
+  cactusMob->setPos(6.5, 64.0, 2.5);
+  world.addEntity(cactusMob);
+  const float beforeHp = cactusMob->health();
+  cactusMob->applyEffectsFromBlocks(world, {6.5, 64.0, 2.5}, {6.5, 64.0, 2.5});
+  assert(cactusMob->health() < beforeHp);
+
+  // 4. Stationary in cobweb -> resets fall distance (makeStuckInBlock).
+  world.setBlock({8, 64, 2}, defaultState("cobweb"), 0);
+  auto webProbe = std::make_shared<StepProbeEntity>();
+  webProbe->setPos(8.5, 64.0, 2.5);
+  webProbe->fallDistance = 5.0;
+  world.addEntity(webProbe);
+  webProbe->applyEffectsFromBlocks(world, {8.5, 64.0, 2.5}, {8.5, 64.0, 2.5});
+  assert(webProbe->fallDistance == 0.0);
+
+  // 5. Stationary in water -> extinguishes fire and resets fall distance.
+  world.setBlock({10, 64, 2}, defaultState("water"), 0);
+  auto waterProbe = std::make_shared<StepProbeEntity>();
+  waterProbe->setPos(10.5, 64.0, 2.5);
+  waterProbe->igniteForTicks(60);
+  waterProbe->fallDistance = 4.0;
+  world.addEntity(waterProbe);
+  waterProbe->applyEffectsFromBlocks(world, {10.5, 64.0, 2.5}, {10.5, 64.0, 2.5});
+  assert(waterProbe->remainingFireTicks <= 0);
+  assert(waterProbe->fallDistance == 0.0);
+
+  // 6. Stationary on oak_pressure_plate -> powers plate.
+  world.setBlock({12, 64, 2}, defaultState("oak_pressure_plate"), 0);
+  auto plateProbe = std::make_shared<StepProbeEntity>();
+  plateProbe->setPos(12.5, 64.0, 2.5);
+  world.addEntity(plateProbe);
+  plateProbe->applyEffectsFromBlocks(world, {12.5, 64.0, 2.5}, {12.5, 64.0, 2.5});
+  assert(world.getBlock({12, 64, 2}).getView("powered") == "true");
+
+  // 7. Entity::getOnPos parity for fence, wall, fence_gate, and regular block.
+  world.setBlock({2, 64, 6}, defaultState("oak_fence"), 0);
+  world.setBlock({4, 64, 6}, defaultState("cobblestone_wall"), 0);
+  world.setBlock({6, 64, 6}, defaultState("oak_fence_gate"), 0);
+  auto onPosProbe = std::make_shared<StepProbeEntity>();
+  world.addEntity(onPosProbe);
+  onPosProbe->onGround = true;
+
+  onPosProbe->setPos(2.5, 65.5, 6.5);
+  onPosProbe->mainSupportingBlockPos = Pos{2, 64, 6};
+  assert(onPosProbe->getOnPos(world, 0.2f) == (Pos{2, 64, 6}));
+  assert(onPosProbe->getOnPos(world, 1.0f) == (Pos{2, 64, 6}));
+
+  onPosProbe->setPos(4.5, 65.5, 6.5);
+  onPosProbe->mainSupportingBlockPos = Pos{4, 64, 6};
+  assert(onPosProbe->getOnPos(world, 0.2f) == (Pos{4, 64, 6}));
+  assert(onPosProbe->getOnPos(world, 1.0f) == (Pos{4, 64, 6}));
+
+  onPosProbe->setPos(6.5, 65.5, 6.5);
+  onPosProbe->mainSupportingBlockPos = Pos{6, 64, 6};
+  assert(onPosProbe->getOnPos(world, 0.2f) == (Pos{6, 64, 6}));
+  assert(onPosProbe->getOnPos(world, 1.0f) == (Pos{6, 64, 6}));
+
+  onPosProbe->setPos(2.5, 64.0, 2.5);
+  onPosProbe->mainSupportingBlockPos = Pos{2, 63, 2};
+  assert(onPosProbe->getOnPos(world, 0.2f) == (Pos{2, 63, 2}));
+  assert(onPosProbe->getOnPos(world, 1.0f) == (Pos{2, 63, 2}));
+}
+
+void testFluidFastPathsAndWaterloggedParity() {
+  World world;
+  world.loadChunk(0, 0);
+  world.loadChunk(1, 0);
+  // Build stone floor at y = 63 across chunk 0 and chunk 1 (section 3 has y=48..63, dry).
+  for (int x = 0; x < 32; ++x)
+    for (int z = 0; z < 16; ++z)
+      world.setBlock({x, 63, z}, defaultState("stone"), 0);
+  assert(world.sectionFluidCountForTest(0, 3, 0) == 0);
+  assert(world.sectionFluidCountForTest(0, 4, 0) == 0);
+
+  auto probe = std::make_shared<StepProbeEntity>();
+  probe->setPos(5.5, 64.0, 5.5);
+  world.addEntity(probe);
+
+  // 1. Dry section fast-path: containsAnyLiquid == false, updateFluidInteraction == false
+  assert(!world.containsAnyLiquid(probe->boundingBox()));
+  assert(!probe->updateFluidInteraction(world));
+  assert(!probe->isInWater());
+  assert(!probe->isInLava());
+
+  // 2. Dry waterlogged host (waterlogged=false) must NOT trigger fluid
+  const BlockState dryTrapdoor =
+      Blocks::OAK_TRAPDOOR.defaultState().with(PropertyKind::Waterlogged, 0);
+  const BlockState wetTrapdoor =
+      Blocks::OAK_TRAPDOOR.defaultState().with(PropertyKind::Waterlogged, 1);
+  const BlockState drySlab =
+      Blocks::STONE_SLAB.defaultState().with(PropertyKind::Waterlogged, 0);
+  const BlockState wetSlab =
+      Blocks::STONE_SLAB.defaultState().with(PropertyKind::Waterlogged, 1);
+
+  world.setBlock({5, 64, 5}, dryTrapdoor, 0);
+  world.setBlock({5, 65, 5}, drySlab, 0);
+  assert(world.sectionFluidCountForTest(0, 4, 0) == 0);
+  assert(!world.containsAnyLiquid(probe->boundingBox()));
+  assert(!probe->updateFluidInteraction(world));
+  assert(!probe->isInWater());
+
+  // 3. Wet waterlogged host (waterlogged=true) MUST trigger both containsAnyLiquid & updateFluidInteraction
+  world.setBlock({5, 64, 5}, wetTrapdoor, 0);
+  assert(world.sectionFluidCountForTest(0, 4, 0) == 1);
+  assert(world.containsAnyLiquid(probe->boundingBox()));
+  assert(probe->updateFluidInteraction(world));
+  assert(probe->isInWater());
+  assert(probe->fluidHeight(false) > 0.5);
+
+  world.setBlock({5, 64, 5}, dryTrapdoor, 0);
+  world.setBlock({5, 65, 5}, wetSlab, 0);
+  assert(world.containsAnyLiquid(probe->boundingBox()));
+  assert(probe->updateFluidInteraction(world));
+  assert(probe->isInWater());
+  world.setBlock({5, 65, 5}, drySlab, 0);
+
+  // 4. Lava interaction
+  world.setBlock({8, 64, 8}, Blocks::LAVA.defaultState(), 0);
+  probe->setPos(8.5, 64.0, 8.5);
+  assert(world.containsAnyLiquid(probe->boundingBox()));
+  assert(probe->updateFluidInteraction(world));
+  assert(probe->isInLava());
+  assert(probe->fluidHeight(true) > 0.5);
+
+  // 5. Cross-section vertical boundary (y=63 in sec 3 is dry, y=64 in sec 4 has water)
+  world.setBlock({12, 64, 12}, Blocks::WATER.defaultState(), 0);
+  probe->setPos(12.5, 63.5, 12.5);
+  assert(world.containsAnyLiquid(probe->boundingBox()));
+  assert(probe->updateFluidInteraction(world));
+  assert(probe->isInWater());
+
+  // 6. Cross-chunk horizontal boundary (x=15.9 spans chunk (0,0) dry and chunk (1,0) lava)
+  world.setBlock({16, 64, 4}, Blocks::LAVA.defaultState(), 0);
+  probe->setPos(15.9, 64.0, 4.5);
+  assert(world.containsAnyLiquid(probe->boundingBox()));
+  assert(probe->updateFluidInteraction(world));
+  assert(probe->isInLava());
+}
+
+void testSynchedEntityDataCachedMirrors() {
+  // 1. Entity base mirrors via setters, no-op skipping, and direct entityData().set(...).
+  StepProbeEntity ent;
+  assert(!ent.isSilent());
+  assert(!ent.isNoGravity());
+  assert(ent.airSupply() == Entity::kTotalAirSupply);
+  assert(ent.ticksFrozen() == 0);
+  assert(ent.pose() == Pose::Standing);
+  assert(!ent.isSprinting() && !ent.isSwimming() && !ent.isInvisible());
+
+  const std::uint64_t r0 = ent.entityData().revision();
+  // No-op writes must not bump revision.
+  ent.setSilent(false);
+  ent.setNoGravity(false);
+  ent.setAirSupply(Entity::kTotalAirSupply);
+  ent.setTicksFrozen(-3);
+  ent.setPose(Pose::Standing);
+  ent.setSprinting(false);
+  assert(ent.entityData().revision() == r0);
+
+  // Setters update cached mirrors and SynchedEntityData.
+  ent.setSilent(true);
+  ent.setNoGravity(true);
+  ent.setAirSupply(123);
+  ent.setTicksFrozen(45);
+  ent.setPose(Pose::Crouching);
+  ent.setSprinting(true);
+  assert(ent.isSilent());
+  assert(ent.isNoGravity());
+  assert(ent.airSupply() == 123);
+  assert(ent.ticksFrozen() == 45);
+  assert(ent.pose() == Pose::Crouching);
+  assert(ent.dimensions().height < 1.6f);
+  assert(ent.isSprinting());
+
+  // Direct entityData().set(...) must update cached mirrors via onSyncedDataUpdated.
+  ent.entityData().set(Entity::kDataSilentId, false);
+  ent.entityData().set(Entity::kDataNoGravityId, false);
+  ent.entityData().set(Entity::kDataAirSupplyId, 77);
+  ent.entityData().set(Entity::kDataTicksFrozenId, 12);
+  ent.entityData().set(Entity::kDataPoseId, Pose::Standing);
+  ent.entityData().set(Entity::kDataSharedFlagsId,
+                       static_cast<std::int8_t>(1 << Entity::kFlagSwimming));
+  assert(!ent.isSilent());
+  assert(!ent.isNoGravity());
+  assert(ent.airSupply() == 77);
+  assert(ent.ticksFrozen() == 12);
+  assert(ent.pose() == Pose::Standing);
+  assert(ent.dimensions().height > 1.7f);
+  assert(ent.isSwimming());
+  assert(!ent.isSprinting());
+
+  // 2. LivingEntity health mirror + no-op skip.
+  auto living = std::make_shared<PushProbeLiving>();
+  const float maxHp = living->maxHealth();
+  assert(living->health() == maxHp);
+  const std::uint64_t lr0 = living->entityData().revision();
+  living->setHealth(maxHp + 10.0f); // clamps to maxHp == cachedHealth_ -> no-op
+  assert(living->entityData().revision() == lr0);
+  living->setHealth(9.5f);
+  assert(living->health() == 9.5f);
+  assert(living->entityData().get<float>(LivingEntity::kDataHealthId) == 9.5f);
+  living->entityData().set(LivingEntity::kDataHealthId, 4.25f);
+  assert(living->health() == 4.25f);
+
+  // 3. Mob flags mirror (NoAI / LeftHanded / Aggressive) + no-op skip + direct entityData().set.
+  auto mob = createMob("minecraft:zombie");
+  assert(mob != nullptr);
+  assert(!mob->isNoAi() && !mob->isLeftHanded() && !mob->isAggressive());
+  const std::uint64_t mr0 = mob->entityData().revision();
+  mob->setNoAi(false);
+  mob->setLeftHanded(false);
+  mob->setAggressive(false);
+  assert(mob->entityData().revision() == mr0);
+
+  mob->setNoAi(true);
+  mob->setAggressive(true);
+  assert(mob->isNoAi() && !mob->isLeftHanded() && mob->isAggressive());
+  assert(mob->entityData().get<std::int8_t>(Mob::kDataMobFlagsId) ==
+         (Mob::kMobFlagNoAi | Mob::kMobFlagAggressive));
+
+  // syncDataFields() must not clobber flags or dirty revision when unchanged.
+  const std::uint64_t mr1 = mob->entityData().revision();
+  mob->syncDataFields();
+  assert(mob->entityData().revision() == mr1);
+
+  mob->entityData().set(Mob::kDataMobFlagsId, Mob::kMobFlagLeftHanded);
+  assert(!mob->isNoAi() && mob->isLeftHanded() && !mob->isAggressive());
+  mob->entityData().set(LivingEntity::kDataHealthId, 6.0f);
+  assert(mob->health() == 6.0f);
+}
+
+void testNoCollisionSingleCellFastPathParity() {
+  World world;
+  world.loadChunk(0, 0);
+  buildStoneFloor(world, 0, 0);
+
+  // Full cube, bottom slab, top slab, oak_fence, cobblestone_wall.
+  world.setBlock({2, 64, 2}, defaultState("stone"), 0);
+  world.setBlock({4, 64, 2}, defaultState("stone_slab").with("type", "bottom"), 0);
+  world.setBlock({6, 64, 2}, defaultState("stone_slab").with("type", "top"), 0);
+  world.setBlock({8, 64, 2}, defaultState("oak_fence"), 0);
+  world.setBlock({10, 64, 2}, defaultState("cobblestone_wall"), 0);
+  // Fence at top build-height boundary (y = maxY - 1) whose shape extends to maxY + 0.5.
+  world.setBlock({12, world.maxY() - 1, 2}, defaultState("oak_fence"), 0);
+
+  auto assertParity = [&](const Aabb &box, bool expectedNoCol) {
+    const bool noCol = world.noCollision(box);
+    const bool hasCol = world.hasBlockCollision(box);
+    assert(noCol == !hasCol);
+    assert(noCol == expectedNoCol);
+  };
+
+  // Single-cell air above full cube (0.25^3 ItemEntity-sized box).
+  assertParity({1.375, 64.1, 1.375, 1.625, 64.35, 1.625}, true);
+  // Single-cell inside full cube.
+  assertParity({2.375, 64.1, 2.375, 2.625, 64.35, 2.625}, false);
+  // Single-cell inside bottom slab vs upper air half.
+  assertParity({4.375, 64.1, 2.375, 4.625, 64.35, 2.625}, false);
+  assertParity({4.375, 64.6, 2.375, 4.625, 64.85, 2.625}, true);
+  // Single-cell inside top slab vs lower air half.
+  assertParity({6.375, 64.1, 2.375, 6.625, 64.35, 2.625}, true);
+  assertParity({6.375, 64.6, 2.375, 6.625, 64.85, 2.625}, false);
+  // Single-cell air above oak_fence & wall (y=65.1..65.35 collides with y+1.5 oversized top, y=65.6..65.85 does not).
+  assertParity({8.375, 65.1, 2.375, 8.625, 65.35, 2.625}, false);
+  assertParity({8.375, 65.6, 2.375, 8.625, 65.85, 2.625}, true);
+  assertParity({10.375, 65.1, 2.375, 10.625, 65.35, 2.625}, false);
+  assertParity({10.375, 65.6, 2.375, 10.625, 65.85, 2.625}, true);
+  // Build height boundaries: below minY, at minY, at maxY above oversized fence, above maxY+1.
+  assertParity({1.375, world.minY() - 0.8, 1.375, 1.625, world.minY() - 0.5, 1.625}, true);
+  assertParity({1.375, world.minY() + 0.1, 1.375, 1.625, world.minY() + 0.35, 1.625}, true);
+  assertParity({12.375, world.maxY() + 0.1, 2.375, 12.625, world.maxY() + 0.35, 2.625}, false);
+  assertParity({12.375, world.maxY() + 1.1, 2.375, 12.625, world.maxY() + 1.35, 2.625}, true);
+  // Unloaded chunk returns true.
+  assertParity({-10.625, 64.1, 2.375, -10.375, 64.35, 2.625}, true);
+
+  // Moving piston fallback disables single-cell shortcut and still detects adjacent extension.
+  world.rawSetBlock({14, 64, 2},
+                    defaultState("moving_piston").with("facing", "east"));
+  auto moving = std::make_shared<PistonMovingBlockEntity>(
+      Pos{14, 64, 2}, defaultState("stone"), Direction::East, true, false,
+      0.5f, 0.5f);
+  world.setPistonEntity({14, 64, 2}, moving);
+  const Aabb pistonProbe{14.6, 64.2, 2.2, 14.85, 64.45, 2.45};
+  std::vector<ShapeBox> boxes;
+  world.collectCollisionBoxes(pistonProbe, boxes);
+  assert(world.noCollision(pistonProbe) == boxes.empty());
+}
+
+void testItemEntityVanilla261Parity() {
+  // 1. getBlockPosBelowThatAffectsMyMovement uses getOnPos(0.999999f).
+  World world;
+  world.loadChunk(0, 0);
+  buildStoneFloor(world, 0, 0);
+  world.setBlock({2, 64, 2}, defaultState("white_carpet"), 0);
+  world.setBlock({4, 64, 2}, defaultState("oak_fence"), 0);
+  world.setBlock({6, 64, 2}, defaultState("cobblestone_wall"), 0);
+
+  auto item = std::make_shared<ItemEntity>(
+      world, Vec3{2.5, 64.0625, 2.5}, itemStack("minecraft:stone", 1), Vec3{});
+  world.addEntity(item);
+  item->onGround = true;
+  item->mainSupportingBlockPos = Pos{2, 64, 2};
+  // Carpet at y=64 -> 64.0625 - 0.999999f -> y=63 (underlying stone).
+  assert(item->getBlockPosBelowThatAffectsMyMovement(world) == (Pos{2, 63, 2}));
+
+  // Fence at y=64 (top 65.5): ItemEntity overrides offset to 0.999999f (>0.5f),
+  // so 65.5 - 0.999999f = 64.500001 -> floor = 64.
+  item->setPos(4.5, 65.5, 2.5);
+  item->mainSupportingBlockPos = Pos{4, 64, 2};
+  assert(item->getBlockPosBelowThatAffectsMyMovement(world) == (Pos{4, 64, 2}));
+
+  // Wall at y=64 (top 65.5): tallSupport applies to walls regardless of yOffset.
+  item->setPos(6.5, 65.5, 2.5);
+  item->mainSupportingBlockPos = Pos{6, 64, 2};
+  assert(item->getBlockPosBelowThatAffectsMyMovement(world) == (Pos{6, 64, 2}));
+
+  // Normal stone at y=63: item at y=64.0 -> floor(64.0 - 0.999999f) = 63.
+  item->setPos(8.5, 64.0, 2.5);
+  item->mainSupportingBlockPos = Pos{8, 63, 2};
+  assert(item->getBlockPosBelowThatAffectsMyMovement(world) == (Pos{8, 63, 2}));
+
+  // 2. Stationary branch uses applyEffectsFromBlocksForLastMovements:
+  // drop item onto a pressure plate / fire at (10, 64, 4); once resting onGround with
+  // (tickCount + id) % 4 != 0, last movements still trigger inside-block effects.
+  world.setBlock({10, 64, 4}, defaultState("oak_pressure_plate"), 0);
+  auto plateItem = std::make_shared<ItemEntity>(
+      world, Vec3{10.5, 64.5, 4.5}, itemStack("minecraft:stone", 1), Vec3{});
+  world.addEntity(plateItem);
+  for (int t = 0; t < 8; ++t)
+    world.tick();
+  assert(plateItem->onGround);
+  assert(world.getBlock({10, 64, 4}).getView("powered") == "true");
+  // Reset plate state while item stays stationary on a non-move tick ((tickCount + id) % 4 != 0),
+  // then advance until a stationary branch tick fires applyEffectsFromBlocksForLastMovements.
+  bool checkedStationaryTick = false;
+  for (int t = 0; t < 4; ++t) {
+    const int nextTickCount = plateItem->tickCount + 1;
+    if ((nextTickCount + plateItem->id) % 4 != 0) {
+      world.rawSetBlock({10, 64, 4}, defaultState("oak_pressure_plate"));
+      world.tick();
+      assert(world.getBlock({10, 64, 4}).getView("powered") == "true");
+      checkedStationaryTick = true;
+      break;
+    }
+    world.tick();
+  }
+  assert(checkedStationaryTick);
+
+  // 3. Post-move updateFluidInteraction updates water state on the exact tick the item enters water.
+  world.setBlock({12, 64, 6}, defaultState("water"), 0);
+  auto splashItem = std::make_shared<ItemEntity>(
+      world, Vec3{12.5, 65.1, 6.5}, itemStack("minecraft:stone", 1),
+      Vec3{0.0, -0.5, 0.0});
+  world.addEntity(splashItem);
+  // Before tick: starts above water (y=65.1).
+  assert(!splashItem->isInWater(world));
+  world.tick();
+  // After 1 tick: moved down into y=64 water, post-age updateFluidInteraction sets water state immediately.
+  assert(splashItem->position.y < 65.0);
+  assert(splashItem->isInWater());
+  assert(splashItem->wasTouchingWater);
+}
+
 } // namespace
 
 int main() {
@@ -1171,5 +1631,11 @@ int main() {
   testSoaPushSurvivesCompaction();
   testSoaPushFlushesOnMoveDiscardAndExplode();
   testRidingTogglesSimplePushTargetAndSlowPath();
+  testHasBlockCollisionParity();
+  testStationaryInsideBlockEffectsAndGetOnPosParity();
+  testFluidFastPathsAndWaterloggedParity();
+  testSynchedEntityDataCachedMirrors();
+  testNoCollisionSingleCellFastPathParity();
+  testItemEntityVanilla261Parity();
   return 0;
 }

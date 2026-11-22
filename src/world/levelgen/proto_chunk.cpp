@@ -500,8 +500,7 @@ ProtoChunkMemoryUsage ProtoChunk::memoryUsage() const {
     if (!heightmap)
       continue;
     usage.heightmapObjects += sizeof(Heightmap);
-    usage.heightmapData +=
-        heightmap->rawData().capacity() * sizeof(std::uint64_t);
+    usage.heightmapData += heightmap->heapBytes();
   }
   if (carvingMask_)
     usage.carvingMask = carvingMask_->memoryBytes();

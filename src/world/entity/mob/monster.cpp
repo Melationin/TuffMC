@@ -1,12 +1,43 @@
 #include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/ai/goal/combat_goals.hpp"
+#include "redstone/world/entity/ai/goal/common_goals.hpp"
+#include "redstone/world/entity/ai/goal/target_goals.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+
+#include <algorithm>
+#include <memory>
 
 namespace redstone {
 
 Monster::Monster(std::string_view typeId) : PathfinderMob(typeId) {}
 
+float Monster::getWalkTargetValue(World &world, Pos pos) const {
+  const auto brightness = world.rawBrightness(pos);
+  if (!brightness.has_value())
+    return 0.0f;
+  return 0.5f - static_cast<float>(*brightness) / 15.0f;
+}
+
+void Monster::registerGoals() {
+  goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(2, std::make_unique<MeleeAttackGoal>(*this, 1.0, false));
+  goalSelector().addGoal(
+      7, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
+  goalSelector().addGoal(8, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
+  goalSelector().addGoal(8, std::make_unique<RandomLookAroundGoal>(*this));
+  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(
+      2, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Player, true));
+}
+
 Zombie::Zombie(std::string_view typeId) : Monster(typeId) {
   entityData_.define(kDataBabyId, EntityDataSerializer::Boolean, false);
+}
+
+void Zombie::registerGoals() {
+  Monster::registerGoals();
+  // TODO: BreakDoorGoal (when canBreakDoors), ZombieAttackTurtleEggGoal, MoveThroughVillageGoal
 }
 
 void Zombie::setAge(int newAge) {
@@ -146,6 +177,123 @@ void Piglin::readAdditionalSaveData(const nbt::Tag &compound) {
   if (auto baby = entity_nbt::integerField(compound, "IsBaby"))
     setBaby(*baby != 0);
   Monster::readAdditionalSaveData(compound);
+}
+
+Creeper::Creeper(std::string_view typeId) : Monster(typeId) {
+  entityData_.define(kDataSwellDirId, EntityDataSerializer::Int, -1);
+  entityData_.define(kDataIsPoweredId, EntityDataSerializer::Boolean, false);
+  entityData_.define(kDataIsIgnitedId, EntityDataSerializer::Boolean, false);
+}
+
+void Creeper::registerGoals() {
+  goalSelector().addGoal(1, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(2, std::make_unique<SwellGoal>(*this));
+  // TODO: AvoidEntityGoal for Ocelot/Cat
+  goalSelector().addGoal(4, std::make_unique<MeleeAttackGoal>(*this, 1.0, false));
+  goalSelector().addGoal(
+      5, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 0.8));
+  goalSelector().addGoal(6, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
+  goalSelector().addGoal(6, std::make_unique<RandomLookAroundGoal>(*this));
+  targetSelector().addGoal(
+      1, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Player, true));
+  targetSelector().addGoal(2, std::make_unique<HurtByTargetGoal>(*this));
+}
+
+void Creeper::tick(World &world) {
+  if (isAlive()) {
+    oldSwell_ = swell_;
+    if (isIgnited()) {
+      setSwellDir(1);
+    }
+    const int swellDir = getSwellDir();
+    swell_ += swellDir;
+    if (swell_ < 0) {
+      swell_ = 0;
+    }
+    if (swell_ >= maxSwell_) {
+      swell_ = maxSwell_;
+      explodeCreeper(world);
+    }
+  }
+  Monster::tick(world);
+}
+
+int Creeper::getMaxFallDistance() const {
+  return getTarget() == nullptr ? getComfortableFallDistance(0.0f)
+                                : getComfortableFallDistance(health() - 1.0f);
+}
+
+bool Creeper::causeFallDamage(World &world, double distance,
+                              float damageMultiplier, DamageKind kind) {
+  const bool damaged =
+      Monster::causeFallDamage(world, distance, damageMultiplier, kind);
+  swell_ += static_cast<int>(distance * 1.5);
+  if (swell_ > maxSwell_ - 5) {
+    swell_ = maxSwell_ - 5;
+  }
+  return damaged;
+}
+
+void Creeper::setTarget(std::shared_ptr<LivingEntity> target) {
+  if (target && target->typeName() == "minecraft:goat") {
+    return;
+  }
+  Monster::setTarget(std::move(target));
+}
+
+bool Creeper::doHurtTarget(World &world, Entity &target) {
+  (void)world;
+  (void)target;
+  return true;
+}
+
+void Creeper::syncDataFields() { Monster::syncDataFields(); }
+
+bool Creeper::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "powered" || name == "Fuse" || name == "ExplosionRadius" ||
+         name == "ignited";
+}
+
+void Creeper::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  Monster::addAdditionalSaveData(compound);
+  addTag(compound, "powered", intTag(1, isPowered() ? 1 : 0));
+  addTag(compound, "Fuse",
+         intTag(2, std::clamp(maxSwell_, -32768, 32767)));
+  addTag(compound, "ExplosionRadius",
+         intTag(1, std::clamp(explosionRadius_, -128, 127)));
+  addTag(compound, "ignited", intTag(1, isIgnited() ? 1 : 0));
+}
+
+void Creeper::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  if (auto p = integerField(compound, "powered"))
+    setPowered(*p != 0);
+  if (auto f = integerField(compound, "Fuse"))
+    maxSwell_ = static_cast<int>(*f);
+  if (auto r = integerField(compound, "ExplosionRadius"))
+    explosionRadius_ = static_cast<int>(*r);
+  if (auto ig = integerField(compound, "ignited")) {
+    if (*ig != 0)
+      ignite();
+    else
+      entityData_.set(kDataIsIgnitedId, false);
+  }
+  Monster::readAdditionalSaveData(compound);
+}
+
+void Creeper::explodeCreeper(World &world) {
+  const float mult = isPowered() ? 2.0f : 1.0f;
+  world.explode(this, position,
+                static_cast<float>(explosionRadius_) * mult, false);
+  discard();
+}
+
+Drowned::Drowned(std::string_view typeId) : Zombie(typeId) {}
+
+bool Drowned::checkSpawnObstruction(World &world) const {
+  return isSpawnUnobstructed(world);
 }
 
 } // namespace redstone

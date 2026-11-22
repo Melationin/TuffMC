@@ -126,13 +126,6 @@ std::size_t countMobsByCategory(World &world, MobCategory category) {
   });
 }
 
-std::size_t countMobsInChunk(World &world, int chunkX, int chunkZ) {
-  return countMobs(world, [chunkX, chunkZ](const Entity &entity) {
-    return (static_cast<int>(std::floor(entity.position.x)) >> 4) == chunkX &&
-           (static_cast<int>(std::floor(entity.position.z)) >> 4) == chunkZ;
-  });
-}
-
 std::size_t countMobsInXRange(World &world, double minX, double maxX) {
   return countMobs(world, [minX, maxX](const Entity &entity) {
     return entity.position.x >= minX && entity.position.x < maxX;
@@ -694,11 +687,21 @@ void testN05Rings() {
       const int chunkZ = pos.z >> 4;
       return !(chunkX == 2 && chunkZ == 0);
     };
+    int spawnedInNonTickingChunk = 0;
+    world.entityAddedObserver = [&](const Entity &entity) {
+      if (dynamic_cast<const Mob *>(&entity) == nullptr)
+        return;
+      const int cx = static_cast<int>(std::floor(entity.position.x)) >> 4;
+      const int cz = static_cast<int>(std::floor(entity.position.z)) >> 4;
+      if (cx == 2 && cz == 0)
+        ++spawnedInNonTickingChunk;
+    };
     world.naturalSpawnStats.reset();
     runTicks(world, 300);
+    world.entityAddedObserver = nullptr;
     require(world.naturalSpawnStats.skippedNotEntityTicking > 0,
             "non entity-ticking chunk must be observed and skipped");
-    require(countMobsInChunk(world, 2, 0) == 0,
+    require(spawnedInNonTickingChunk == 0,
             "non entity-ticking chunk must spawn 0 mobs");
     require(countMobs(world) > 0, "other chunks must still spawn");
   }

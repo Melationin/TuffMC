@@ -224,8 +224,26 @@ public:
   }
 
   template <typename T>
-  void set(std::uint8_t id, T newValue, bool forceDirty = false) {
-    setRaw(id, EntityDataValue(std::move(newValue)), forceDirty);
+  void set(std::uint8_t id, const T &newValue, bool forceDirty = false) {
+    using Decayed = std::decay_t<T>;
+    if constexpr (isAlternativeOf<Decayed>(static_cast<EntityDataValue *>(nullptr))) {
+      if (!forceDirty) {
+        Item &item = getItem(id);
+        if (const Decayed *cur = std::get_if<Decayed>(&item.value);
+            cur != nullptr) {
+          if (*cur == newValue)
+            return;
+          item.value = newValue;
+          if (onUpdate_)
+            onUpdate_(id);
+          item.dirty = true;
+          item.changedRevision = ++revision_;
+          dirty_ = true;
+          return;
+        }
+      }
+    }
+    setRaw(id, EntityDataValue(newValue), forceDirty);
   }
 
   void setRaw(std::uint8_t id, EntityDataValue newValue,
@@ -242,6 +260,11 @@ public:
   std::vector<EntityDataEntry> getAllValues() const;
 
 private:
+  template <typename Target, typename... Alts>
+  static constexpr bool isAlternativeOf(std::variant<Alts...> *) noexcept {
+    return (std::is_same_v<Target, Alts> || ...);
+  }
+
   const Item &getItem(std::uint8_t id) const;
   Item &getItem(std::uint8_t id);
 

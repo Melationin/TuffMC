@@ -100,13 +100,37 @@ add_library(redstone_core
   src/world/entity/mob.cpp
   src/world/entity/mob/pathfinder_mob.cpp
   src/world/entity/mob/ageable_mob.cpp
+  src/world/entity/mob/livestock.cpp
   src/world/entity/mob/water_animal.cpp
   src/world/entity/mob/npc.cpp
   src/world/entity/mob/monster.cpp
   src/world/entity/mob/slime.cpp
+  src/world/entity/ai/pathfinder/binary_heap.cpp
+  src/world/entity/ai/pathfinder/node.cpp
+  src/world/entity/ai/pathfinder/node_evaluator.cpp
+  src/world/entity/ai/pathfinder/path.cpp
+  src/world/entity/ai/pathfinder/path_finder.cpp
+  src/world/entity/ai/pathfinder/path_type.cpp
+  src/world/entity/ai/pathfinder/walk_node_evaluator.cpp
+  src/world/entity/ai/control/body_rotation_control.cpp
+  src/world/entity/ai/control/jump_control.cpp
+  src/world/entity/ai/control/look_control.cpp
+  src/world/entity/ai/control/move_control.cpp
+  src/world/entity/ai/navigation/path_navigation.cpp
+  src/world/entity/ai/navigation/ground_path_navigation.cpp
+  src/world/entity/ai/util/random_pos.cpp
+  src/world/entity/ai/goal/goal.cpp
+  src/world/entity/ai/goal/goal_selector.cpp
+  src/world/entity/ai/goal/common_goals.cpp
+  src/world/entity/ai/goal/combat_goals.cpp
+  src/world/entity/ai/goal/target_goals.cpp
+  src/world/entity/ai/goal/animal_goals.cpp
+  src/world/entity/ai/sensing/sensing.cpp
+  src/world/entity/ai/brain/brain.cpp
   src/world/entity/player.cpp
   src/world/entity/entity_codec_general.cpp
   src/world/entity/entity_section_manager.cpp
+  src/world/entity/player_spatial_grid.cpp
   src/world/entity/world_entities.cpp
   src/world/entity/explosion.cpp
   src/world/block/rail.cpp
@@ -355,7 +379,7 @@ if(BUILD_TESTING)
       --faces "${CMAKE_CURRENT_SOURCE_DIR}/assets/light26_1/block_light_faces.tsv"
       --faces-source "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_occlusion.inc")
   endif()
-  foreach(name dimension poi portal engine fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity item piston block_entity block_behaviours storage litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement redstone_components containers item_registry item_use entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt section_cache)
+  foreach(name dimension poi portal engine fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity player_spatial_grid item piston block_entity block_behaviours storage litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement pathfinder ai_framework mob_ai livestock_ai redstone_components containers item_registry item_use entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt section_cache)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}_tests.cpp")
       add_executable(${name}_tests tests/${name}_tests.cpp)
       target_link_libraries(${name}_tests PRIVATE redstone_core redstone_allocator)
@@ -457,6 +481,9 @@ if(BUILD_TESTING)
       elseif(name STREQUAL "block_entity")
         add_test(NAME ${name} COMMAND ${name}_tests
                  "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
+      elseif(name STREQUAL "livestock_ai")
+        add_test(NAME ${name} COMMAND ${name}_tests
+                 "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
       else()
         add_test(NAME ${name} COMMAND ${name}_tests)
       endif()
@@ -509,5 +536,9 @@ if(BUILD_TESTING)
   if(TARGET redstone_protocol AND TARGET block_entity_tests)
     target_link_libraries(block_entity_tests PRIVATE redstone_protocol)
     target_compile_definitions(block_entity_tests PRIVATE REDSTONE_HAVE_PROTOCOL=1)
+  endif()
+  if(TARGET redstone_protocol AND TARGET livestock_ai_tests)
+    target_link_libraries(livestock_ai_tests PRIVATE redstone_protocol)
+    target_compile_definitions(livestock_ai_tests PRIVATE REDSTONE_HAVE_PROTOCOL=1)
   endif()
 endif()

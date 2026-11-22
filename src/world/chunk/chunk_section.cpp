@@ -25,6 +25,7 @@ std::uint8_t nextSectionBitsForWidth(std::uint8_t bits) noexcept {
 
 void updateSectionCounters(
     std::uint16_t &nonEmpty, std::uint16_t &tickingBlockCount,
+    std::uint16_t &fluidCount,
     std::array<std::uint8_t, kRandomTickMinisectionCount> &minisections,
     int index, BlockState::Id previous, BlockState::Id state) {
   const bool previousAir = BlockState::fromId(previous).isAir();
@@ -49,6 +50,14 @@ void updateSectionCounters(
       --tickingBlockCount;
       --minisections[mini];
     }
+  }
+  const bool prevFluid = blockStateHasFluid(previous);
+  const bool nextFluid = blockStateHasFluid(state);
+  if (prevFluid != nextFluid) {
+    if (nextFluid)
+      ++fluidCount;
+    else
+      --fluidCount;
   }
 }
 
@@ -269,6 +278,7 @@ BlockSection BlockSection::share() const {
   BlockSection out;
   out.nonEmpty = nonEmpty;
   out.tickingBlockCount = tickingBlockCount;
+  out.fluidCount = fluidCount;
   out.single = single;
   out.setSectionY(sectionY_);
   out.randomTickByMinisection = randomTickByMinisection;
@@ -282,6 +292,8 @@ BlockSection BlockSection::share() const {
 void BlockSection::initSingleRandomTick(BlockState::Id state) {
   const bool ticking = stateIsRandomlyTickingId(state);
   tickingBlockCount = ticking ? static_cast<std::uint16_t>(kLightVolume) : 0;
+  fluidCount =
+      blockStateHasFluid(state) ? static_cast<std::uint16_t>(kLightVolume) : 0;
   if (ticking) {
     randomTickByMinisection.fill(
         static_cast<std::uint8_t>(kRandomTickMinisectionSize));
@@ -381,8 +393,8 @@ BlockState::Id BlockSection::set(int index, BlockState::Id state, bool compact,
         block->setIndexAt(cell, targetIdx);
     });
   }
-  updateSectionCounters(nonEmpty, tickingBlockCount, randomTickByMinisection,
-                        index, previous, state);
+  updateSectionCounters(nonEmpty, tickingBlockCount, fluidCount,
+                        randomTickByMinisection, index, previous, state);
   return previous;
 }
 

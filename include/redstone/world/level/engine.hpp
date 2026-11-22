@@ -6,6 +6,7 @@
 #include "redstone/world/chunk/chunk_section.hpp"
 #include "redstone/world/level/engine_types.hpp"
 #include "redstone/world/entity/entity_section_manager.hpp"
+#include "redstone/world/entity/player_spatial_grid.hpp"
 #include "redstone/world/light/chunk_input.hpp"
 #include "redstone/world/entity/mob_category.hpp"
 #include "redstone/core/periodic_cleanup.hpp"
@@ -24,6 +25,7 @@ namespace worldgen {
 class WorldgenRegistries;
 // S-4 运行期刷怪的跨刻复用容器（定义在 worldgen/natural_spawner.hpp）。
 struct NaturalSpawnScratch;
+struct SpawningChunkCandidate;
 } // namespace worldgen
 
 // 单维度世界模拟核心（对应原版 `ServerLevel` / `Level`）：
@@ -63,10 +65,13 @@ public:
     return generatedLightAdoptions_;
   }
   bool isLoaded(Pos pos) const;
+  bool isLoaded(Pos pos, const WorldChunk *&outChunk) const;
+  bool isLoaded(Pos pos, WorldChunk *&outChunk);
   // 显式有序的数据包列表，按优先级从低到高排列。仅在全部新定义构建完成后才原子替换当前世界的标签快照。
   BlockTagRegistry::ReloadResult reloadBlockTags(const std::vector<std::filesystem::path> &packs);
   std::optional<bool> hasBlockTag(const BlockState &state, std::string_view tag) const;
   const BlockTagRegistry *customBlockTags() const { return blockTags_.get(); }
+  bool hasCustomBlockTags() const noexcept { return blockTags_ != nullptr; }
   std::uint64_t blockTagRevision() const { return blockTagRevision_; }
   // 可选启用的后台光照接管（L-1）。当前生产服务端默认关闭；尚未实现完整光照传播与协议级光照快照。
   void enableLighting(LightWorkerOptions options = {});
@@ -255,6 +260,7 @@ public:
   std::function<void(int)> entityRemovedObserver;
   std::function<void(int collectorId, int targetId, int amount)>
       entityTakenObserver;
+  std::function<void(int entityId, std::uint8_t eventId)> entityEventObserver;
   std::function<void()> nightSkippedObserver;
   std::function<void(std::uint8_t event, float param, bool dimensionOnly)>
       weatherEventObserver;
@@ -411,6 +417,7 @@ public:
   // 确保在实体移除与玩家断线重连后运行时实体 ID 仍保持唯一。
   int allocateEntityId();
   void removeEntity(const std::shared_ptr<Entity> &entity);
+  void broadcastEntityEvent(const Entity &entity, std::uint8_t eventId);
   bool detachEntityForDimensionTransfer(const std::shared_ptr<Entity> &entity);
   struct PendingPortalTransfer {
     std::shared_ptr<Entity> entity;
@@ -425,10 +432,24 @@ public:
   // 刷怪专用的非旁观者玩家视图（`ChunkMap.playerIsCloseEnoughForSpawning` 排除旁观者，
   // 局域上限 `LocalMobCapCalculator` 同样只看非旁观者玩家）。
   std::vector<Entity *> nonSpectatorPlayers() const;
+  bool hasNonSpectatorPlayers() const noexcept {
+    return playerGrid_.hasNonSpectatorPlayers();
+  }
+  const PlayerSpatialGrid &playerGrid() const noexcept { return playerGrid_; }
+  template <class Fn> void forEachNonSpectatorPlayer(Fn &&fn) const {
+    playerGrid_.forEachNonSpectatorPlayer(std::forward<Fn>(fn));
+  }
+  template <class Fn>
+  void forEachNonSpectatorPlayerInRadius(Vec3 center, double radius,
+                                         Fn &&fn) const {
+    playerGrid_.forEachNonSpectatorPlayerInRadius(center, radius,
+                                                  std::forward<Fn>(fn));
+  }
   /// 对应 `EntityGetter.getNearestPlayer(Entity, double)` + `EntitySelector.NO_SPECTATORS`：
-  /// 返回 XZ 欧氏距离平方最近的非旁观者玩家；`maxDistance < 0` 表示不设上限（原版 -1.0）。
+  /// 返回距离平方最近的非旁观者玩家；`maxDistance < 0` 表示不设上限（原版 -1.0）。
   /// `Mob::checkDespawn` 依赖它复刻「128/64 格即时清除 + 32 格 noActionTime 归零」。
   Entity *getNearestPlayer(const Entity &source, double maxDistance) const;
+  Entity *getNearestPlayer(Vec3 pos, double maxDistance) const;
   /// 对应 `LevelReader.containsAnyLiquid(AABB)`：按 AABB 覆盖的全部整数格遍历，
   /// 任意格子的流体状态非空即返回 true。用于 `Mob::checkSpawnObstruction`。
   bool containsAnyLiquid(const Aabb &box) const;
@@ -490,6 +511,8 @@ public:
   // 与 `blockCollisions` 查询等价，但直接将世界空间包围盒写入 `out`，
   // 避免在高频物理路径中为每个格子构造临时 `VoxelShape` 向量（原版 `BlockCollisions` 迭代器开销）。
   void collectCollisionBoxes(const Aabb &box, std::vector<ShapeBox> &out);
+  // 与 `collectCollisionBoxes` 几何等价的零分配早退判定：命中第一个相交碰撞盒即返回 true。
+  bool hasBlockCollision(const Aabb &box) const;
   // 实体向下运动时的快速地面支撑检查：先直接探测脚下中心格是否为整格实体方块，
   // 若已贴合顶面则立即返回 `0.0`，使地面行走/静止实体跳过完整的体素碰撞盒收集。
   std::optional<double> tryCollideSupportingBlockY(const Aabb &box,
@@ -774,6 +797,8 @@ public:
   std::string_view getBiome(Pos pos) const;
   std::uint16_t sectionTickingBlockCountForTest(int chunkX, int sectionY,
                                                 int chunkZ) const;
+  std::uint16_t sectionFluidCountForTest(int chunkX, int sectionY,
+                                         int chunkZ) const;
   std::uint8_t sectionStorageBitsForTest(int chunkX, int sectionY,
                                          int chunkZ) const;
   std::array<std::uint8_t, kRandomTickMinisectionCount>
@@ -894,7 +919,8 @@ private:
   // 同时借助 `Chunk::randomTickIndex` 支持 O(1) swap-and-pop 增删。
   std::vector<TickingChunkEntry> randomTickingChunks_;
   std::vector<TickingChunkEntry> randomTickChunkScratch_;
-  std::vector<TickingChunkEntry> precipitationChunkScratch_;
+  std::vector<TickingChunkEntry> loadedChunksSorted_;
+  std::uint64_t cachedWorldIndexRevision_ = ~std::uint64_t{0};
   bool randomTickingDirty_ = false;
   float baseSkyLightLevel_ = 15.0f;
   int lastUpdatedSkyDarken_ = 0;
@@ -910,6 +936,8 @@ private:
   int spawnableChunkCountInto(std::vector<std::uint64_t> &keys) const;
   // S-4：ChunkMap.collectSpawningChunks 的复用缓冲版本（输出按 (x,z) 升序）。
   void collectSpawningChunksInto(std::vector<std::pair<int, int>> &out) const;
+  void collectSpawningChunksInto(
+      std::vector<worldgen::SpawningChunkCandidate> &out) const;
   // 跨刻复用的刷怪容器（候选区块、类别表、SpawnState、
   // LocalMobCapCalculator）；懒初始化，无玩家时永不分配。
   std::unique_ptr<worldgen::NaturalSpawnScratch> naturalSpawnScratch_;
@@ -927,10 +955,13 @@ private:
   // 对应原版 `PersistentEntitySectionManager` + `EntitySectionStorage` + `EntityTickList`：
   // 通过 `unique_ptr` 持有以保证 `World` 移动构造/赋值时地址稳定，实体 `levelCallback_` 无需逐个重绑。
   std::unique_ptr<EntitySectionManager> entityManager_;
+  PlayerSpatialGrid playerGrid_;
   bool visitEntitiesInFlags(const Aabb &box, std::uint8_t anyFlagsMask,
                             void *ctx, bool (*callback)(void *, Entity &)) const;
   friend class EntitySectionManager;
   void notifyEntityRemoved(Entity &entity);
+  void onPlayerMoved(Entity &player);
+  void onPlayerSpectatorChanged(Entity &player);
   int minY_, maxY_, maxUpdates_, updateCount_ = 0;
   DimensionTypeSpec dimension_ = overworldDimensionType();
   std::string dimensionId_ = "minecraft:overworld";
@@ -985,6 +1016,9 @@ private:
   std::vector<LightCellUpdate> pendingLightCells_;
   std::vector<std::uint64_t> pendingLightChunkKeys_;
   void flushPendingLightCells();
+  template <class OnHit>
+  bool visitBlockCollisions(const Aabb &box, double shrinkEps,
+                            OnHit &&onHit) const;
 
   friend class ChunkMap;
   friend class WorldChunkManager;

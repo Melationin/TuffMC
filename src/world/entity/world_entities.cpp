@@ -53,6 +53,8 @@ std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
     entities.pop_back();
     throw std::logic_error("generated duplicate entity UUID");
   }
+  if (entity->isPlayer())
+    playerGrid_.add(*entity);
   if (entity->isItemEntity())
     wakeHopperItemWatchers(entity->position);
   if (managedEntityMutationObserver && !entity->isPlayer())
@@ -63,14 +65,26 @@ std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
   return entity;
 }
 void World::notifyEntityRemoved(Entity &entity) {
+  if (entity.isPlayer())
+    playerGrid_.remove(entity);
   if (entityRemovedObserver && !entity.removalObserved_) {
     entity.removalObserved_ = true;
     entityRemovedObserver(entity.id);
   }
 }
+void World::onPlayerMoved(Entity &player) {
+  playerGrid_.updatePosition(player);
+}
+void World::onPlayerSpectatorChanged(Entity &player) {
+  playerGrid_.updateSpectator(player);
+}
 void World::removeEntity(const std::shared_ptr<Entity> &entity) {
   if (entity)
     entity->discard();
+}
+void World::broadcastEntityEvent(const Entity &entity, std::uint8_t eventId) {
+  if (entity.id > 0 && entityEventObserver)
+    entityEventObserver(entity.id, eventId);
 }
 bool World::detachEntityForDimensionTransfer(
     const std::shared_ptr<Entity> &entity) {
@@ -82,6 +96,8 @@ bool World::detachEntityForDimensionTransfer(
   if (managedEntityMutationObserver && !entity->isPlayer())
     managedEntityMutationObserver(entity->position, entity->position,
                                   entity->uuid, true);
+  if (entity->isPlayer())
+    playerGrid_.remove(*entity);
   notifyEntityRemoved(*entity);
   entityManager_->detachEntity(*entity);
   entities.erase(it);
@@ -676,66 +692,82 @@ void World::tickEntities() {
     }
   });
   if (entityManager_->consumePendingSweep()) {
-    std::erase_if(entities, [](const std::shared_ptr<Entity> &entity) {
-      return !entity || entity->isRemoved();
+    std::erase_if(entities, [this](const std::shared_ptr<Entity> &entity) {
+      if (!entity || entity->isRemoved()) {
+        if (entity && entity->isPlayer())
+          playerGrid_.remove(*entity);
+        return true;
+      }
+      return false;
     });
   }
 }
-void World::collectCollisionBoxes(const Aabb &box, std::vector<ShapeBox> &out) {
-  out.clear();
-  // BlockCollisions visits the surrounding shell too: walls extend upward by
-  // half a block and moving pistons can expose shapes in adjacent cells.
-  const int x0 = floorToInt(box.minX - EPS) - 1;
+template <class OnHit>
+bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
+                                 OnHit &&onHit) const {
+  const bool haveMovingPistons = hasMovingPistons();
+  // Without moving pistons, no block collision shape extends outside [x, x+1]
+  // in X/Z or below y; only fences/walls/gates extend upward to y + 1.5, which
+  // is covered by y0 - 1. When moving pistons are active, keep the full +/-1
+  // shell on all axes.
+  const int x0 = haveMovingPistons ? (floorToInt(box.minX - EPS) - 1)
+                                   : floorToInt(box.minX - EPS);
   const int y0 = floorToInt(box.minY - EPS) - 1;
-  const int z0 = floorToInt(box.minZ - EPS) - 1;
-  const int x1 = floorToInt(box.maxX + EPS) + 1;
-  const int y1 = floorToInt(box.maxY + EPS) + 1;
-  const int z1 = floorToInt(box.maxZ + EPS) + 1;
+  const int z0 = haveMovingPistons ? (floorToInt(box.minZ - EPS) - 1)
+                                   : floorToInt(box.minZ - EPS);
+  const int x1 = haveMovingPistons ? (floorToInt(box.maxX + EPS) + 1)
+                                   : floorToInt(box.maxX + EPS);
+  const int y1 = haveMovingPistons ? (floorToInt(box.maxY + EPS) + 1)
+                                   : floorToInt(box.maxY + EPS);
+  const int z1 = haveMovingPistons ? (floorToInt(box.maxZ + EPS) + 1)
+                                   : floorToInt(box.maxZ + EPS);
   const int yClamped0 = std::max(y0, minY_);
   const int yClamped1 = std::min(y1, maxY_ - 1);
   if (yClamped0 > yClamped1)
-    return;
+    return false;
   const int cx0 = chunkIndex(x0);
   const int cx1 = chunkIndex(x1);
   const int cz0 = chunkIndex(z0);
   const int cz1 = chunkIndex(z1);
   const int sec0 = sectionIndex(yClamped0);
   const int sec1 = sectionIndex(yClamped1);
-  const bool haveMovingPistons = hasMovingPistons();
 
   auto processCell = [&](int x, int y, int z, BlockState::Id stateId,
-                         int shellAxes) {
+                         int shellAxes) -> bool {
     if (shellAxes == 3)
-      return;
+      return true;
     const BlockCollisionKind kind = stateCollisionKindId(stateId);
     if (kind == BlockCollisionKind::Empty && !haveMovingPistons)
-      return;
+      return true;
     if (kind == BlockCollisionKind::FullCube) {
       if (shellAxes != 0)
-        return;
+        return true;
       const double dx0 = static_cast<double>(x);
       const double dy0 = static_cast<double>(y);
       const double dz0 = static_cast<double>(z);
-      if (dx0 + 1.0 > box.minX && dx0 < box.maxX && dy0 + 1.0 > box.minY &&
-          dy0 < box.maxY && dz0 + 1.0 > box.minZ && dz0 < box.maxZ) {
-        out.push_back({dx0, dy0, dz0, dx0 + 1.0, dy0 + 1.0, dz0 + 1.0});
+      if (dx0 + 1.0 > box.minX + shrinkEps && dx0 < box.maxX - shrinkEps &&
+          dy0 + 1.0 > box.minY + shrinkEps && dy0 < box.maxY - shrinkEps &&
+          dz0 + 1.0 > box.minZ + shrinkEps && dz0 < box.maxZ - shrinkEps) {
+        return onHit(dx0, dy0, dz0, dx0 + 1.0, dy0 + 1.0, dz0 + 1.0);
       }
-      return;
+      return true;
     }
     const BlockState state = BlockState::fromId(stateId);
     const bool isPiston = haveMovingPistons && state.is(Blocks::MOVING_PISTON);
     if (kind == BlockCollisionKind::Empty && !isPiston)
-      return;
+      return true;
     if (shellAxes == 2 && !isPiston)
-      return;
+      return true;
     if (shellAxes == 1 && kind != BlockCollisionKind::Oversized && !isPiston)
-      return;
+      return true;
     VoxelShape moving;
     const VoxelShape &shape =
-        isPiston ? (moving = collisionShape(*this, {x, y, z}, state), moving)
+        isPiston ? (moving = collisionShape(const_cast<World &>(*this),
+                                             {x, y, z}, state),
+                    moving)
                  : collisionShape(state);
     if (shape.empty())
-      return;
+      return true;
     for (const auto &b : shape) {
       const double bx0 = b.x0 / 16.0 + x;
       const double by0 = b.y0 / 16.0 + y;
@@ -743,11 +775,14 @@ void World::collectCollisionBoxes(const Aabb &box, std::vector<ShapeBox> &out) {
       const double bx1 = b.x1 / 16.0 + x;
       const double by1 = b.y1 / 16.0 + y;
       const double bz1 = b.z1 / 16.0 + z;
-      if (bx1 > box.minX && bx0 < box.maxX && by1 > box.minY &&
-          by0 < box.maxY && bz1 > box.minZ && bz0 < box.maxZ) {
-        out.push_back({bx0, by0, bz0, bx1, by1, bz1});
+      if (bx1 > box.minX + shrinkEps && bx0 < box.maxX - shrinkEps &&
+          by1 > box.minY + shrinkEps && by0 < box.maxY - shrinkEps &&
+          bz1 > box.minZ + shrinkEps && bz0 < box.maxZ - shrinkEps) {
+        if (!onHit(bx0, by0, bz0, bx1, by1, bz1))
+          return false;
       }
     }
+    return true;
   };
 
   for (int cx = cx0; cx <= cx1; ++cx) {
@@ -775,41 +810,78 @@ void World::collectCollisionBoxes(const Aabb &box, std::vector<ShapeBox> &out) {
             continue;
           for (int lx = lx0; lx <= lx1; ++lx) {
             const int x = baseX + lx;
-            const int sx = int(x == x0 || x == x1);
+            const int sx = haveMovingPistons ? int(x == x0 || x == x1) : 0;
             for (int ly = ly0; ly <= ly1; ++ly) {
               const int y = baseY + ly;
-              const int sxy = sx + int(y == y0 || y == y1);
+              const int sxy =
+                  sx + (haveMovingPistons ? int(y == y0 || y == y1)
+                                          : int(y == y0));
               for (int lz = lz0; lz <= lz1; ++lz) {
                 const int z = baseZ + lz;
-                processCell(x, y, z, singleId, sxy + int(z == z0 || z == z1));
+                const int shellAxes =
+                    haveMovingPistons ? (sxy + int(z == z0 || z == z1)) : sxy;
+                if (!processCell(x, y, z, singleId, shellAxes))
+                  return true;
               }
             }
           }
           continue;
         }
-        visitSectionStorage(sec.storage.get(), [&](const auto *blk) {
-          for (int ly = ly0; ly <= ly1; ++ly) {
-            const int y = baseY + ly;
-            const int sy = int(y == y0 || y == y1);
-            const int yOffset = ly << 8;
-            for (int lz = lz0; lz <= lz1; ++lz) {
-              const int z = baseZ + lz;
-              const int syz = sy + int(z == z0 || z == z1);
-              const int rowOffset = yOffset | (lz << 4);
-              for (int lx = lx0; lx <= lx1; ++lx) {
-                const int x = baseX + lx;
-                const BlockState::Id stateId =
-                    blk->palette[blk->indexAt(static_cast<std::size_t>(rowOffset | lx))];
-                if (stateId == 0)
-                  continue;
-                processCell(x, y, z, stateId, syz + int(x == x0 || x == x1));
+        const bool stopped =
+            visitSectionStorage(sec.storage.get(), [&](const auto *blk) -> bool {
+              for (int ly = ly0; ly <= ly1; ++ly) {
+                const int y = baseY + ly;
+                const int sy = haveMovingPistons ? int(y == y0 || y == y1)
+                                                 : int(y == y0);
+                const int yOffset = ly << 8;
+                for (int lz = lz0; lz <= lz1; ++lz) {
+                  const int z = baseZ + lz;
+                  const int syz =
+                      haveMovingPistons ? (sy + int(z == z0 || z == z1)) : sy;
+                  const int rowOffset = yOffset | (lz << 4);
+                  for (int lx = lx0; lx <= lx1; ++lx) {
+                    const int x = baseX + lx;
+                    const BlockState::Id stateId =
+                        blk->palette[blk->indexAt(
+                            static_cast<std::size_t>(rowOffset | lx))];
+                    if (stateId == 0)
+                      continue;
+                    const int shellAxes =
+                        haveMovingPistons
+                            ? (syz + int(x == x0 || x == x1))
+                            : syz;
+                    if (!processCell(x, y, z, stateId, shellAxes))
+                      return true;
+                  }
+                }
               }
-            }
-          }
-        });
+              return false;
+            });
+        if (stopped)
+          return true;
       }
     }
   }
+  return false;
+}
+
+void World::collectCollisionBoxes(const Aabb &box, std::vector<ShapeBox> &out) {
+  out.clear();
+  visitBlockCollisions(
+      box, 0.0,
+      [&](double bx0, double by0, double bz0, double bx1, double by1,
+          double bz1) -> bool {
+        out.push_back({bx0, by0, bz0, bx1, by1, bz1});
+        return true;
+      });
+}
+
+bool World::hasBlockCollision(const Aabb &box) const {
+  return visitBlockCollisions(
+      box, 0.0,
+      [](double, double, double, double, double, double) -> bool {
+        return false;
+      });
 }
 
 std::optional<double> World::tryCollideSupportingBlockY(const Aabb &box,
@@ -1120,27 +1192,46 @@ std::vector<VoxelShape> World::blockCollisions(const Aabb &box) {
   std::vector<VoxelShape> result;
   // BlockCollisions also visits the surrounding shell. Walls extend upward
   // by half a block, and moving pistons can expose shapes in adjacent cells.
-  int x0 = static_cast<int>(std::floor(box.minX - EPS)) - 1,
-      y0 = static_cast<int>(std::floor(box.minY - EPS)) - 1,
-      z0 = static_cast<int>(std::floor(box.minZ - EPS)) - 1;
-  int x1 = static_cast<int>(std::floor(box.maxX + EPS)) + 1,
-      y1 = static_cast<int>(std::floor(box.maxY + EPS)) + 1,
-      z1 = static_cast<int>(std::floor(box.maxZ + EPS)) + 1;
-  for (int x = x0; x <= x1; ++x)
-    for (int y = y0; y <= y1; ++y)
-      for (int z = z0; z <= z1; ++z) {
-        Pos p{x, y, z};
-        if (!isLoaded(p))
-          continue;
-        int shellAxes = int(x == x0 || x == x1) +
-                        int(y == y0 || y == y1) +
-                        int(z == z0 || z == z1);
+  const int x0 = static_cast<int>(std::floor(box.minX - EPS)) - 1;
+  const int y0 = static_cast<int>(std::floor(box.minY - EPS)) - 1;
+  const int z0 = static_cast<int>(std::floor(box.minZ - EPS)) - 1;
+  const int x1 = static_cast<int>(std::floor(box.maxX + EPS)) + 1;
+  const int y1 = static_cast<int>(std::floor(box.maxY + EPS)) + 1;
+  const int z1 = static_cast<int>(std::floor(box.maxZ + EPS)) + 1;
+  const int yClamped0 = std::max(y0, minY_);
+  const int yClamped1 = std::min(y1, maxY_ - 1);
+  if (yClamped0 > yClamped1)
+    return result;
+  int cachedCx = 0;
+  int cachedCz = 0;
+  bool hasCachedChunk = false;
+  const WorldChunk *chunk = nullptr;
+  VoxelShape moving;
+  for (int x = x0; x <= x1; ++x) {
+    const int cx = chunkIndex(x);
+    for (int z = z0; z <= z1; ++z) {
+      const int cz = chunkIndex(z);
+      if (!hasCachedChunk || cx != cachedCx || cz != cachedCz) {
+        cachedCx = cx;
+        cachedCz = cz;
+        hasCachedChunk = true;
+        isLoaded(Pos{x, yClamped0, z}, chunk);
+      }
+      if (!chunk)
+        continue;
+      for (int y = yClamped0; y <= yClamped1; ++y) {
+        const Pos p{x, y, z};
+        const int shellAxes = int(x == x0 || x == x1) +
+                              int(y == y0 || y == y1) +
+                              int(z == z0 || z == z1);
         if (shellAxes == 3)
           continue;
-        auto state = getBlock(p);
+        const BlockState state = chunk->getBlock(p);
+        if (state.isAir())
+          continue;
         if (shellAxes == 2 && !state.is(Blocks::MOVING_PISTON))
           continue;
-        auto shape = collisionShape(*this, p, state);
+        const VoxelShape &shape = shapeAt(*this, p, state, moving);
         if (shape.empty())
           continue;
         if (shellAxes == 1 &&
@@ -1150,7 +1241,7 @@ std::vector<VoxelShape> World::blockCollisions(const Aabb &box) {
             }))
           continue;
         VoxelShape offset;
-        for (auto b : shape)
+        for (const auto &b : shape)
           if (Aabb{b.x0 / 16.0 + x, b.y0 / 16.0 + y, b.z0 / 16.0 + z,
                    b.x1 / 16.0 + x, b.y1 / 16.0 + y, b.z1 / 16.0 + z}
                   .intersects(box))
@@ -1160,17 +1251,71 @@ std::vector<VoxelShape> World::blockCollisions(const Aabb &box) {
         if (!offset.empty())
           result.push_back(std::move(offset));
       }
+    }
+  }
   return result;
 }
 bool World::noCollision(const Aabb &box) {
-  auto &boxes = scratchBoxes();
-  collectCollisionBoxes(box, boxes);
-  for (const auto &b : boxes)
-    if (box.maxX > b.x0 + EPS && box.minX < b.x1 - EPS &&
-        box.maxY > b.y0 + EPS && box.minY < b.y1 - EPS &&
-        box.maxZ > b.z0 + EPS && box.minZ < b.z1 - EPS)
-      return false;
-  return true;
+  if (!hasMovingPistons()) {
+    const int x0 = floorToInt(box.minX - EPS);
+    const int x1 = floorToInt(box.maxX + EPS);
+    const int yInner0 = floorToInt(box.minY - EPS);
+    const int y1 = floorToInt(box.maxY + EPS);
+    const int z0 = floorToInt(box.minZ - EPS);
+    const int z1 = floorToInt(box.maxZ + EPS);
+    if (x0 == x1 && z0 == z1 && yInner0 == y1) {
+      if (yInner0 < minY_ || yInner0 - 1 >= maxY_)
+        return true;
+      const int cx0 = chunkIndex(x0);
+      const int cz0 = chunkIndex(z0);
+      const Chunk *chunk = chunkAtCached(cx0, cz0);
+      if (!chunk || !chunk->loaded)
+        return true;
+      if (yInner0 < maxY_) {
+        const Section &sec =
+            chunk->sections[static_cast<std::size_t>(sectionIndex(yInner0))];
+        if (!sec.hasOnlyAir()) {
+          const int cell =
+              ((yInner0 & 15) << 8) | ((z0 & 15) << 4) | (x0 & 15);
+          const BlockState::Id id = readSectionCell(sec, cell);
+          const BlockCollisionKind kind = stateCollisionKindId(id);
+          if (kind == BlockCollisionKind::FullCube) {
+            const double dx0 = static_cast<double>(x0);
+            const double dy0 = static_cast<double>(yInner0);
+            const double dz0 = static_cast<double>(z0);
+            if (dx0 + 1.0 > box.minX + EPS && dx0 < box.maxX - EPS &&
+                dy0 + 1.0 > box.minY + EPS && dy0 < box.maxY - EPS &&
+                dz0 + 1.0 > box.minZ + EPS && dz0 < box.maxZ - EPS) {
+              return false;
+            }
+          } else if (kind != BlockCollisionKind::Empty) {
+            return !visitBlockCollisions(
+                box, EPS,
+                [](double, double, double, double, double, double) -> bool {
+                  return false;
+                });
+          }
+        }
+      }
+      const int yBelow = yInner0 - 1;
+      if (yBelow < minY_)
+        return true;
+      const Section &secBelow =
+          chunk->sections[static_cast<std::size_t>(sectionIndex(yBelow))];
+      if (secBelow.hasOnlyAir())
+        return true;
+      const int cellBelow =
+          ((yBelow & 15) << 8) | ((z0 & 15) << 4) | (x0 & 15);
+      const BlockState::Id idBelow = readSectionCell(secBelow, cellBelow);
+      if (stateCollisionKindId(idBelow) != BlockCollisionKind::Oversized)
+        return true;
+    }
+  }
+  return !visitBlockCollisions(
+      box, EPS,
+      [](double, double, double, double, double, double) -> bool {
+        return false;
+      });
 }
 std::vector<ShapeBox> World::getEntityCollisions(const Entity *source,
                                                  const Aabb &box) const {
@@ -1286,31 +1431,60 @@ std::optional<Pos> World::findSupportingBlock(const Entity &source,
                                               const Aabb &box) {
   std::optional<Pos> mainSupport;
   double mainDist = std::numeric_limits<double>::max();
-  const int x0 = static_cast<int>(std::floor(box.minX - EPS)) - 1;
+  const int x0 = static_cast<int>(std::floor(box.minX - EPS));
   const int y0 = static_cast<int>(std::floor(box.minY - EPS)) - 1;
-  const int z0 = static_cast<int>(std::floor(box.minZ - EPS)) - 1;
-  const int x1 = static_cast<int>(std::floor(box.maxX + EPS)) + 1;
-  const int y1 = static_cast<int>(std::floor(box.maxY + EPS)) + 1;
-  const int z1 = static_cast<int>(std::floor(box.maxZ + EPS)) + 1;
+  const int z0 = static_cast<int>(std::floor(box.minZ - EPS));
+  const int x1 = static_cast<int>(std::floor(box.maxX + EPS));
+  const int y1 = static_cast<int>(std::floor(box.maxY + EPS));
+  const int z1 = static_cast<int>(std::floor(box.maxZ + EPS));
+  const int yClamped0 = std::max(y0, minY_);
+  const int yClamped1 = std::min(y1, maxY_ - 1);
+  if (yClamped0 > yClamped1)
+    return std::nullopt;
+  int cachedCx = 0;
+  int cachedCz = 0;
+  bool hasCachedChunk = false;
+  const WorldChunk *chunk = nullptr;
+  VoxelShape moving;
   for (int x = x0; x <= x1; ++x) {
-    for (int y = y0; y <= y1; ++y) {
-      for (int z = z0; z <= z1; ++z) {
+    const int cx = chunkIndex(x);
+    for (int z = z0; z <= z1; ++z) {
+      const int cz = chunkIndex(z);
+      if (!hasCachedChunk || cx != cachedCx || cz != cachedCz) {
+        cachedCx = cx;
+        cachedCz = cz;
+        hasCachedChunk = true;
+        isLoaded(Pos{x, yClamped0, z}, chunk);
+      }
+      if (!chunk)
+        continue;
+      for (int y = yClamped0; y <= yClamped1; ++y) {
         const Pos pos{x, y, z};
-        if (!isLoaded(pos))
-          continue;
-        const BlockState state = getBlock(pos);
+        const BlockState state = chunk->getBlock(pos);
         if (state.isAir())
           continue;
-        const auto shape = collisionShape(*this, pos, state);
-        if (shape.empty())
+        const BlockCollisionKind kind = stateCollisionKindId(state.id());
+        if (kind == BlockCollisionKind::Empty)
           continue;
         bool hits = false;
-        for (const auto &b : shape) {
-          if (Aabb{b.x0 / 16.0 + x, b.y0 / 16.0 + y, b.z0 / 16.0 + z,
-                   b.x1 / 16.0 + x, b.y1 / 16.0 + y, b.z1 / 16.0 + z}
-                  .intersects(box)) {
-            hits = true;
-            break;
+        if (kind == BlockCollisionKind::FullCube) {
+          const double dx0 = static_cast<double>(x);
+          const double dy0 = static_cast<double>(y);
+          const double dz0 = static_cast<double>(z);
+          hits = dx0 < box.maxX && dx0 + 1.0 > box.minX &&
+                 dy0 < box.maxY && dy0 + 1.0 > box.minY &&
+                 dz0 < box.maxZ && dz0 + 1.0 > box.minZ;
+        } else {
+          const VoxelShape &shape = shapeAt(*this, pos, state, moving);
+          if (shape.empty())
+            continue;
+          for (const auto &b : shape) {
+            if (b.x0 / 16.0 + x < box.maxX && b.x1 / 16.0 + x > box.minX &&
+                b.y0 / 16.0 + y < box.maxY && b.y1 / 16.0 + y > box.minY &&
+                b.z0 / 16.0 + z < box.maxZ && b.z1 / 16.0 + z > box.minZ) {
+              hits = true;
+              break;
+            }
           }
         }
         if (!hits)

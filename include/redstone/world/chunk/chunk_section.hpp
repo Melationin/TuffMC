@@ -254,6 +254,7 @@ decltype(auto) visitSectionStorage(StoragePtr *base, Fn &&fn) {
 struct BlockSection {
   std::uint16_t nonEmpty = 0;
   std::uint16_t tickingBlockCount = 0;
+  std::uint16_t fluidCount = 0;
   BlockState::Id single = 0;
 
 private:
@@ -282,6 +283,7 @@ public:
   std::uint8_t bits() const { return storage ? storage->bits : 0; }
   bool hasOnlyAir() const { return nonEmpty == 0; }
   bool isRandomlyTicking() const { return tickingBlockCount > 0; }
+  bool hasFluid() const noexcept { return fluidCount > 0; }
 
   // 共享底层存储的浅拷贝：复制计数、单值、随机刻分桶与区段号，`storage` 保持同一份。
   // Proto -> World 晋升用它把区段交给 World，同时让仍持有 ProtoChunk 指针的光照
@@ -420,6 +422,19 @@ public:
   bool isLightCorrect() const noexcept { return lightCorrect_; }
   void setLightCorrect(bool correct) noexcept { lightCorrect_ = correct; }
 
+  BlockState getBlock(int x, int y, int z) const noexcept {
+    if (isOutsideBuildHeight(y))
+      return airState();
+    const BlockSection &sec =
+        sections[static_cast<std::size_t>(sectionIndex(y))];
+    if (sec.hasOnlyAir())
+      return airState();
+    return BlockState::fromId(
+        sec.get(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)));
+  }
+  BlockState getBlock(Pos pos) const noexcept {
+    return getBlock(pos.x, pos.y, pos.z);
+  }
   BlockState getBlockState(int x, int y, int z) const;
   FluidState getFluidState(int x, int y, int z) const;
 

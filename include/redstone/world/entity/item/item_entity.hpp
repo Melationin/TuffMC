@@ -30,6 +30,9 @@ public:
   bool isPickable() const override { return true; }
   bool canSerialize() const override { return true; }
   double getBlockPosBelowOffset() const override { return 0.999999; }
+  Pos getBlockPosBelowThatAffectsMyMovement(World &world) const override {
+    return getOnPos(world, 0.999999f);
+  }
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;

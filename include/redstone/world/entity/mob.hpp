@@ -9,6 +9,14 @@
 // 与 vehicles.hpp 相同的循环包含方式：entity.hpp 末尾会再 include 本文件，
 // pragma once 保证这里先展开 Entity/LivingEntity 的定义。
 #include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/ai/control/body_rotation_control.hpp"
+#include "redstone/world/entity/ai/control/jump_control.hpp"
+#include "redstone/world/entity/ai/control/look_control.hpp"
+#include "redstone/world/entity/ai/control/move_control.hpp"
+#include "redstone/world/entity/ai/goal/goal_selector.hpp"
+#include "redstone/world/entity/ai/navigation/path_navigation.hpp"
+#include "redstone/world/entity/ai/pathfinder/path_type.hpp"
+#include "redstone/world/entity/ai/sensing/sensing.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -214,7 +222,6 @@ public:
   static constexpr std::uint8_t kDataPiglinBabyId = 17;
   static constexpr std::int8_t kMobFlagNoAi = 1;
   static constexpr std::int8_t kMobFlagLeftHanded = 2;
-  /// 对应 `Mob.DATA_MOB_FLAGS_ID` 的 aggressive 位：S-1 无目标选择器，暂不置位。
   static constexpr std::int8_t kMobFlagAggressive = 4;
   /// `Mob.RANDOM_SPAWN_BONUS_ID`：`finalizeSpawn` 添加的追随范围永久修饰符 ID。
   static constexpr std::string_view kRandomSpawnBonusId =
@@ -223,10 +230,89 @@ public:
   static constexpr int kNoActionTimeDespawnThreshold = 600;
 
   explicit Mob(std::string_view typeId);
+  ~Mob() override = default;
+
+  void ensureAiInitialized();
+  bool isAiInitialized() const noexcept { return aiInitialized_; }
+
+  GoalSelector &goalSelector() {
+    ensureAiInitialized();
+    return goalSelector_;
+  }
+  const GoalSelector &goalSelector() const noexcept { return goalSelector_; }
+  GoalSelector &targetSelector() {
+    ensureAiInitialized();
+    return targetSelector_;
+  }
+  const GoalSelector &targetSelector() const noexcept {
+    return targetSelector_;
+  }
+  MoveControl &moveControl() {
+    ensureAiInitialized();
+    return *moveControl_;
+  }
+  const MoveControl &moveControl() const {
+    const_cast<Mob *>(this)->ensureAiInitialized();
+    return *moveControl_;
+  }
+  LookControl &lookControl() {
+    ensureAiInitialized();
+    return *lookControl_;
+  }
+  const LookControl &lookControl() const {
+    const_cast<Mob *>(this)->ensureAiInitialized();
+    return *lookControl_;
+  }
+  JumpControl &jumpControl() {
+    ensureAiInitialized();
+    return *jumpControl_;
+  }
+  const JumpControl &jumpControl() const {
+    const_cast<Mob *>(this)->ensureAiInitialized();
+    return *jumpControl_;
+  }
+  BodyRotationControl &bodyRotationControl() {
+    ensureAiInitialized();
+    return *bodyRotationControl_;
+  }
+  const BodyRotationControl &bodyRotationControl() const {
+    const_cast<Mob *>(this)->ensureAiInitialized();
+    return *bodyRotationControl_;
+  }
+  PathNavigation &navigation() {
+    ensureAiInitialized();
+    return *navigation_;
+  }
+  const PathNavigation &navigation() const {
+    const_cast<Mob *>(this)->ensureAiInitialized();
+    return *navigation_;
+  }
+  Sensing &sensing() {
+    ensureAiInitialized();
+    return *sensing_;
+  }
+  const Sensing &sensing() const {
+    const_cast<Mob *>(this)->ensureAiInitialized();
+    return *sensing_;
+  }
+
+  const PathfindingMalusTable &pathfindingMalus() const noexcept {
+    return pathfindingMalus_;
+  }
+  float getPathfindingMalus(PathType type) const noexcept {
+    return pathfindingMalus_.get(type);
+  }
+  void setPathfindingMalus(PathType type, float cost) noexcept {
+    pathfindingMalus_.set(type, cost);
+  }
+
+  void setSpeed(float value) noexcept override;
 
   bool canBreatheUnderwater() const override;
   void tick(World &world) override;
   void serverAiStep(World &world) override;
+  virtual void customServerAiStep(World &world) { (void)world; }
+  virtual void ate(World &world) { (void)world; }
   bool isEffectiveAi() const override;
   /// 幼体/史莱姆尺寸统一在这里缩放；`refreshDimensions()` 在 setAge/setSize 后调用。
   EntityDimensions getDimensions(Pose pose) const override;
@@ -258,6 +344,8 @@ public:
   virtual bool checkSpawnRules(World &world, EntitySpawnReason reason) const;
   /// `Mob.checkSpawnObstruction` = 包围盒内无液体 && 无阻挡实体（`Level.isUnobstructed`）。
   virtual bool checkSpawnObstruction(World &world) const;
+  /// `Level.isUnobstructed(this)`：仅检查无阻挡建造的碰撞实体（水生/溺尸/炽足兽覆写 `checkSpawnObstruction` 复用）。
+  bool isSpawnUnobstructed(World &world) const;
 
   /// 对应 `Mob.finalizeSpawn`：记录生成原因、5% 左手、追随范围三角分布加成。
   /// 兼容重载：内部用当前难度与空组数据调用下面的 S-5 版本。
@@ -277,10 +365,16 @@ public:
 
   void setPersistenceRequired() noexcept { persistenceRequired = true; }
   bool isPersistenceRequired() const noexcept { return persistenceRequired; }
-  bool isNoAi() const noexcept { return noAi; }
-  void setNoAi(bool value) noexcept { noAi = value; }
-  bool isLeftHanded() const noexcept { return leftHanded; }
-  void setLeftHanded(bool value) noexcept { leftHanded = value; }
+  bool isNoAi() const noexcept {
+    return (cachedMobFlags_ & kMobFlagNoAi) != 0;
+  }
+  void setNoAi(bool value) noexcept { setMobFlag(kMobFlagNoAi, value); }
+  bool isLeftHanded() const noexcept {
+    return (cachedMobFlags_ & kMobFlagLeftHanded) != 0;
+  }
+  void setLeftHanded(bool value) noexcept {
+    setMobFlag(kMobFlagLeftHanded, value);
+  }
   /// S-1 只记录拴绳状态（豁免清除），绳的物理连接属于 S-5。
   bool isLeashed() const noexcept { return leashed; }
   void setLeashed(bool value) noexcept { leashed = value; }
@@ -289,10 +383,43 @@ public:
   EntitySpawnReason spawnReason() const noexcept { return spawnReason_; }
   void setSpawnReason(EntitySpawnReason reason) noexcept { spawnReason_ = reason; }
 
-  int getMaxHeadXRot() const { return 40; }
-  int getMaxHeadYRot() const { return 75; }
+  std::shared_ptr<LivingEntity> getTarget() const;
+  virtual void setTarget(std::shared_ptr<LivingEntity> target);
+  bool isAggressive() const noexcept {
+    return (cachedMobFlags_ & kMobFlagAggressive) != 0;
+  }
+  void setAggressive(bool value) noexcept {
+    setMobFlag(kMobFlagAggressive, value);
+  }
+
+  bool canAttack(World &world, const LivingEntity &target) const override;
+  bool canAttack(const LivingEntity &target) const override;
+  virtual bool doHurtTarget(World &world, Entity &target);
+  virtual bool isWithinMeleeAttackRange(const Entity &target) const;
+  virtual Aabb getAttackBoundingBox(double horizontalExpansion) const;
+  void lookAt(const Entity &entity, float yMax, float xMax);
+
+  virtual int getHeadRotSpeed() const { return 10; }
+  virtual int getMaxHeadXRot() const { return 40; }
+  virtual int getMaxHeadYRot() const { return 75; }
+  virtual int getMaxFallDistance() const;
+  virtual bool canStandOnFluid(const FluidState &fluid) const {
+    (void)fluid;
+    return false;
+  }
   /// 把头部朝向钳制在躯干朝向 ±getMaxHeadYRot() 内（对应 `Mob.clampHeadRotationToBody`）。
   void clampHeadRotationToBody();
+
+  bool hasHome() const noexcept { return homeRadius_ != -1; }
+  Pos homePosition() const noexcept { return homePosition_; }
+  int homeRadius() const noexcept { return homeRadius_; }
+  void setHomeTo(Pos pos, int radius) noexcept {
+    homePosition_ = pos;
+    homeRadius_ = radius;
+  }
+  void clearHome() noexcept { homeRadius_ = -1; }
+  bool isWithinHome(Pos pos) const noexcept;
+  bool isWithinHome(Vec3 pos) const noexcept;
 
   bool persistenceRequired = false;
   int noActionTime = 0;
@@ -316,16 +443,54 @@ public:
   void setDespawnDelay(int value) noexcept { despawnDelay = value; }
 
 protected:
+  void onSyncedDataUpdated(std::uint8_t id) override;
+  virtual void registerGoals() {}
+  virtual std::unique_ptr<PathNavigation> createNavigation();
+  virtual std::unique_ptr<MoveControl> createMoveControl();
+  virtual std::unique_ptr<LookControl> createLookControl();
+  virtual std::unique_ptr<JumpControl> createJumpControl();
+  virtual std::unique_ptr<BodyRotationControl> createBodyControl();
+  virtual bool isAllowedAdditionalSaveField(std::string_view name) const {
+    (void)name;
+    return false;
+  }
+  int getComfortableFallDistance(float allowedDamage) const noexcept;
+  std::shared_ptr<LivingEntity>
+  asValidTarget(std::shared_ptr<LivingEntity> target) const;
+
   EntityDimensions resolveBabyDimensions() const;
   static void snapToMob(Mob &mob, double x, double y, double z, float yaw);
 
 private:
+  void setMobFlag(std::int8_t flag, bool value) noexcept {
+    const std::int8_t next =
+        value ? static_cast<std::int8_t>(cachedMobFlags_ | flag)
+              : static_cast<std::int8_t>(cachedMobFlags_ & ~flag);
+    if (next == cachedMobFlags_)
+      return;
+    cachedMobFlags_ = next;
+    entityData_.set(kDataMobFlagsId, next);
+  }
+
   const MobTypeSpec *mobSpec_ = nullptr;
   EntitySpawnReason spawnReason_ = EntitySpawnReason::Natural;
-  bool leftHanded = false;
+  std::int8_t cachedMobFlags_ = 0;
   bool leashed = false;
-  bool noAi = false;
   bool canPickUpLoot_ = false;
+  bool aiInitialized_ = false;
+  Difficulty cachedDifficulty_ = Difficulty::Normal;
+  Pos homePosition_{};
+  int homeRadius_ = -1;
+  GoalSelector goalSelector_;
+  GoalSelector targetSelector_;
+  std::unique_ptr<MoveControl> moveControl_;
+  std::unique_ptr<LookControl> lookControl_;
+  std::unique_ptr<JumpControl> jumpControl_;
+  std::unique_ptr<BodyRotationControl> bodyRotationControl_;
+  std::unique_ptr<PathNavigation> navigation_;
+  std::unique_ptr<Sensing> sensing_;
+  PathfindingMalusTable pathfindingMalus_;
+  std::weak_ptr<LivingEntity> target_;
 };
 
 /// 通用生物工厂：按 `EntityType` 元数据构造受支持的 `Mob` 及其具体 OOP 子类。
@@ -342,6 +507,7 @@ std::shared_ptr<Mob> createMob(std::string_view typeId);
 
 #include "redstone/world/entity/mob/pathfinder_mob.hpp"
 #include "redstone/world/entity/mob/ageable_mob.hpp"
+#include "redstone/world/entity/mob/livestock.hpp"
 #include "redstone/world/entity/mob/water_animal.hpp"
 #include "redstone/world/entity/mob/npc.hpp"
 #include "redstone/world/entity/mob/monster.hpp"

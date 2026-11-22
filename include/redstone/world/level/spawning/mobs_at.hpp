@@ -23,6 +23,8 @@ namespace redstone {
 class Random;
 class World;
 
+template <int NX, int NY, int NZ> class LocalSectionCache;
+
 namespace worldgen {
 class RandomSource;
 } // namespace worldgen
@@ -91,5 +93,18 @@ const WeightedSpawnList &fortressEnemies();
 WeightedSpawnList mobsAt(World &world,
                          const worldgen::WorldgenRegistries &registries,
                          MobCategory category, Pos pos, std::string_view biome);
+
+// 零分配版本的 mobsAt / contains / getRandom：直接返回底层注册表或静态表的向量引用，
+// 避免运行期刷怪热路径每次抽取/校验都拷贝整张 WeightedSpawnList。
+const std::vector<worldgen::MobSpawnerData> &
+mobsAtEntries(World &world, const worldgen::WorldgenRegistries &registries,
+              MobCategory category, Pos pos, std::string_view biome,
+              const LocalSectionCache<3, 2, 3> *cache = nullptr);
+bool weightedSpawnListContains(
+    const std::vector<worldgen::MobSpawnerData> &entries,
+    const worldgen::MobSpawnerData &entry);
+std::optional<worldgen::MobSpawnerData>
+weightedSpawnListGetRandom(const std::vector<worldgen::MobSpawnerData> &entries,
+                           Random &random);
 
 } // namespace redstone

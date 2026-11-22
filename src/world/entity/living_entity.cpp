@@ -76,9 +76,7 @@ int armorSlotProtection(const ItemStack &stack) {
 }
 
 bool boxCollidesWithBlocks(World &world, const Aabb &box) {
-  std::vector<ShapeBox> boxes;
-  world.collectCollisionBoxes(box, boxes);
-  return !boxes.empty();
+  return world.hasBlockCollision(box);
 }
 
 bool shouldApplyPeriodicEffect(MobEffectId id, int duration, int amplifier) {
@@ -140,6 +138,8 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.noKnockback = true;
     break;
   case DamageKind::Attack:
+  case DamageKind::PlayerAttack:
+  case DamageKind::MobAttack:
     src.canBreakArmorStand = true;
     break;
   case DamageKind::Cramming:
@@ -207,6 +207,8 @@ LivingEntity::LivingEntity(std::string_view typeId) : Entity(std::string(typeId)
   // `Entity` 构造时 `yaw` 固定为 0（原版在此处还会随机一次 yaw，属于客户端表现），
   // 因此这里等价地把头部朝向对齐到当前 `yaw`。
   yHeadRot = yaw;
+  yBodyRot = yaw;
+  yBodyRotO = yaw;
 }
 
 void LivingEntity::onSyncedDataUpdated(std::uint8_t id) {
@@ -219,8 +221,10 @@ void LivingEntity::onSyncedDataUpdated(std::uint8_t id) {
 
 void LivingEntity::setHealth(float value) {
   const float clamped = std::clamp(value, 0.0f, maxHealth());
-  entityData_.set(kDataHealthId, clamped);
+  if (clamped == cachedHealth_)
+    return;
   cachedHealth_ = clamped;
+  entityData_.set(kDataHealthId, clamped);
   syncSectionPushable();
 }
 
@@ -365,11 +369,16 @@ void LivingEntity::baseTick(World &world) {
     tickDeath(world);
   if (lastHurtByPlayerMemoryTime_ > 0)
     --lastHurtByPlayerMemoryTime_;
+  if (auto hurtByMob = lastHurtByMob()) {
+    if (!hurtByMob->isAlive() || tickCount - lastHurtByMobTimestamp_ > 100)
+      lastHurtByMob_.reset();
+  }
 
   tickEffects(world);
   // 源码对照 `LivingEntity.tick`：`this.yHeadRotO = this.yHeadRot` 在每刻末尾推进，
   // 供 `getYHeadRot(partialTick)` 插值；服务端清除/同步只需要当前值。
   yHeadRotO = yHeadRot;
+  yBodyRotO = yBodyRot;
 }
 
 void LivingEntity::tickDeath(World &world) {
@@ -509,6 +518,21 @@ bool LivingEntity::onClimbable(World &world) {
     return true;
   }
   return false;
+}
+
+bool LivingEntity::hasLineOfSight(World &world, const Entity &target) const {
+  // 源码对照 `LivingEntity.hasLineOfSight`（LivingEntity.java:3257-3274）：
+  // 距离 > 128 格直接返回 false；否则执行 COLLIDER / Fluid.NONE 射线裁剪。
+  // TODO(Wave 3): add cross-dimension guard once entities store dimension/world ref.
+  const Vec3 from = eyePosition();
+  const Vec3 to = target.eyePosition();
+  return (to - from).lengthSqr() <= 128.0 * 128.0 && !world.clip(from, to);
+}
+
+bool LivingEntity::canAttack(World &world, const LivingEntity &target) const {
+  if (target.isPlayer() && world.difficulty == Difficulty::Peaceful)
+    return false;
+  return target.canBeSeenAsEnemy();
 }
 
 double LivingEntity::getEffectiveGravity() const {
@@ -774,8 +798,16 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
     hurtTime = hurtDuration;
   }
 
-  if (source.causingEntity && source.causingEntity->isPlayer())
-    lastHurtByPlayerMemoryTime_ = 100;
+  if (source.causingEntity) {
+    if (source.causingEntity->isPlayer())
+      lastHurtByPlayerMemoryTime_ = 100;
+    if (source.causingEntity->isLiving()) {
+      if (auto attacker = std::dynamic_pointer_cast<LivingEntity>(
+              source.causingEntity->weak_from_this().lock())) {
+        setLastHurtByMob(attacker);
+      }
+    }
+  }
 
   if (tookFullDamage) {
     if (!source.noImpact && (!wasBlocked || damage > 0.0f))

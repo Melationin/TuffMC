@@ -1,5 +1,6 @@
 #include "redstone/world/level/spawning/natural_spawner.hpp"
 
+#include "redstone/world/chunk/local_section_cache.hpp"
 #include "redstone/world/level/engine.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/living_entity.hpp"
@@ -297,78 +298,137 @@ bool playerCloseEnoughForSpawning(const Entity &player, int chunkX,
 
 // 对应 Level.getNearestPlayer(x, y, z, -1.0, false)：最近的非旁观者玩家。
 Entity *nearestPlayerAt(World &world, double x, double y, double z) {
-  const Vec3 target{x, y, z};
-  double best = -1.0;
-  Entity *result = nullptr;
-  for (const auto &entity : world.entities) {
-    if (!entity || entity->isRemoved() || !entity->isPlayer())
-      continue;
-    const auto *living = static_cast<const LivingEntity *>(entity.get());
-    if (living->isSpectator())
-      continue;
-    const double distance = entity->distanceToSqr(target);
-    if (best < 0.0 || distance < best) {
-      best = distance;
-      result = entity.get();
-    }
-  }
-  return result;
+  return world.getNearestPlayer(Vec3{x, y, z}, -1.0);
 }
 
 // 对应 NaturalSpawner.getRandomSpawnMobAt：
 // WATER_AMBIENT 在 reduced_water_ambient_spawns 标签群系有 0.98 拒刷。
 std::optional<MobSpawnerData>
 getRandomSpawnMobAt(World &world, const WorldgenRegistries &registries,
-                    MobCategory category, Pos pos) {
-  const std::string_view biome = world.getBiome(pos);
-  if (category == MobCategory::WaterAmbient &&
-      registries.biomeMatches(biome,
-                              "#minecraft:reduced_water_ambient_spawns") &&
-      world.random.nextFloat() < 0.98f)
-    return std::nullopt;
-  return mobsAt(world, registries, category, pos, biome)
-      .getRandom(world.random);
+                    MobCategory category, Pos pos,
+                    const LocalSectionCache<3, 2, 3> *cache) {
+  std::string_view biome;
+  if (category == MobCategory::WaterAmbient) {
+    biome = world.getBiome(pos);
+    if (registries.biomeMatches(biome,
+                                "#minecraft:reduced_water_ambient_spawns") &&
+        world.random.nextFloat() < 0.98f)
+      return std::nullopt;
+  }
+  return weightedSpawnListGetRandom(
+      mobsAtEntries(world, registries, category, pos, biome, cache),
+      world.random);
 }
 
 // 对应 NaturalSpawner.canSpawnMobAt：结构/群系表必须仍包含被抽中的条目。
 bool canSpawnMobAt(World &world, const WorldgenRegistries &registries,
                    MobCategory category, const MobSpawnerData &spawnerData,
-                   Pos pos) {
-  return mobsAt(world, registries, category, pos, {}).contains(spawnerData);
+                   Pos pos, const LocalSectionCache<3, 2, 3> *cache) {
+  return weightedSpawnListContains(
+      mobsAtEntries(world, registries, category, pos, {}, cache), spawnerData);
+}
+
+bool noCollisionWithCache(World &world, const LocalSectionCache<3, 2, 3> &cache,
+                          const Aabb &box) {
+  constexpr double kEps = 1.0e-7;
+  const int x0 = static_cast<int>(std::floor(box.minX - kEps)) - 1;
+  const int y0 = static_cast<int>(std::floor(box.minY - kEps)) - 1;
+  const int z0 = static_cast<int>(std::floor(box.minZ - kEps)) - 1;
+  const int x1 = static_cast<int>(std::floor(box.maxX + kEps)) + 1;
+  const int y1 = static_cast<int>(std::floor(box.maxY + kEps)) + 1;
+  const int z1 = static_cast<int>(std::floor(box.maxZ + kEps)) + 1;
+  const int yClamped0 = std::max(y0, world.minY());
+  const int yClamped1 = std::min(y1, world.maxY() - 1);
+  if (yClamped0 > yClamped1)
+    return !world.hasEntityCollision(nullptr, box);
+  if (cache.isAllAirInBox(x0, yClamped0, z0, x1, yClamped1, z1))
+    return !world.hasEntityCollision(nullptr, box);
+  return world.noCollision(box);
+}
+
+inline BlockState readBlockCenterOrWorld(const World &world,
+                                         const WorldChunk *centerChunk,
+                                         int chunkX, int chunkZ,
+                                         const LocalSectionCache<3, 2, 3> *cache,
+                                         Pos pos) noexcept {
+  if (pos.y < world.minY() || pos.y >= world.maxY())
+    return BlockState::fromId(0);
+  if (cache != nullptr)
+    return cache->getBlock(pos.x, pos.y, pos.z);
+  if (centerChunk != nullptr && (pos.x >> 4) == chunkX &&
+      (pos.z >> 4) == chunkZ) {
+    const int sy = (pos.y - world.minY()) >> 4;
+    if (sy >= 0 && sy < static_cast<int>(centerChunk->sections.size())) {
+      const BlockSection &sec =
+          centerChunk->sections[static_cast<std::size_t>(sy)];
+      if (sec.hasOnlyAir())
+        return BlockState::fromId(0);
+      const int cell =
+          ((pos.y & 15) << 8) | ((pos.z & 15) << 4) | (pos.x & 15);
+      return BlockState::fromId(sec.get(cell));
+    }
+    return BlockState::fromId(0);
+  }
+  return world.getBlock(pos);
 }
 
 // 对应 NaturalSpawner.isValidSpawnPostitionForType（源码拼写如此）。
+template <class EnsureCacheFn>
 bool isValidSpawnPositionForType(World &world,
                                  const WorldgenRegistries &registries,
                                  MobCategory category,
                                  const MobSpawnerData &currentSpawnData,
-                                 Pos pos, double nearestPlayerDistanceSqr) {
-  const EntityType *type = entityType(currentSpawnData.entityType);
-  if (type == nullptr) {
-    // 26.1 的注册表必然包含刷怪表里的类型；数据包越界时显式拒绝（fail-closed），
-    // 绝不生成占位实体。
-    logGenerationSpawnIssue("skipping unsupported spawner type " +
-                            currentSpawnData.entityType);
+                                 const EntityType &type, int chunkX, int chunkZ,
+                                 const WorldChunk *centerChunk, Pos pos,
+                                 double nearestPlayerDistanceSqr,
+                                 const LocalSectionCache<3, 2, 3> *existingCache,
+                                 EnsureCacheFn &&ensureCache,
+                                 bool skipCanSpawnMobAt) {
+  if (type.category == MobCategory::Misc)
     return false;
-  }
-  if (type->category == MobCategory::Misc)
-    return false;
-  const MobCategorySettings &settings = mobCategorySettings(type->category);
+  const MobCategorySettings &settings = mobCategorySettings(type.category);
   const double despawnDistance = static_cast<double>(settings.despawnDistance);
-  if (!type->canSpawnFarFromPlayer &&
+  if (!type.canSpawnFarFromPlayer &&
       nearestPlayerDistanceSqr > despawnDistance * despawnDistance)
     return false;
-  if (!type->canSummon ||
-      !canSpawnMobAt(world, registries, category, currentSpawnData, pos))
+  if (!type.canSummon ||
+      (!skipCanSpawnMobAt &&
+       !canSpawnMobAt(world, registries, category, currentSpawnData, pos,
+                      existingCache)))
     return false;
-  if (!isSpawnPositionOk(world, pos, *type))
+  // 快速单格前置过滤：水生/岩浆生物在干空气/非目标流体格上 95%+ 直接淘汰，
+  // 避免为此构造 3x2x3 的 9 区块 LocalSectionCache。
+  const SpawnPlacementType placement =
+      SpawnPlacements::instance().placementType(type);
+  if (placement == SpawnPlacementType::InWater) {
+    const BlockState here =
+        readBlockCenterOrWorld(world, centerChunk, chunkX, chunkZ, existingCache, pos);
+    if (!fluidHasTag(fluidStateOf(here).getType(), FluidTag::Water))
+      return false;
+  } else if (placement == SpawnPlacementType::InLava) {
+    const BlockState here =
+        readBlockCenterOrWorld(world, centerChunk, chunkX, chunkZ, existingCache, pos);
+    if (!fluidHasTag(fluidStateOf(here).getType(), FluidTag::Lava))
+      return false;
+  } else if (placement == SpawnPlacementType::OnGround) {
+    const BlockState below = readBlockCenterOrWorld(
+        world, centerChunk, chunkX, chunkZ, existingCache,
+        Pos{pos.x, pos.y - 1, pos.z});
+    if (below.isAir())
+      return false;
+  }
+  const LocalSectionCache<3, 2, 3> *cache =
+      existingCache ? existingCache : ensureCache();
+  if (!isSpawnPositionOk(world, pos, type, cache))
     return false;
-  if (!spawnCheckSpawnRules(*type, world, &registries,
-                            EntitySpawnReason::Natural, pos, world.random))
+  if (!spawnCheckSpawnRules(type, world, &registries,
+                            EntitySpawnReason::Natural, pos, world.random,
+                            cache))
     return false;
-  return world.noCollision(spawnAabb(*type, pos.x + 0.5,
-                                     static_cast<double>(pos.y),
-                                     pos.z + 0.5));
+  const Aabb box =
+      spawnAabb(type, pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5);
+  return cache ? noCollisionWithCache(world, *cache, box)
+               : world.noCollision(box);
 }
 
 // 对应 NaturalSpawner.isValidPositionForMob。
@@ -416,16 +476,11 @@ void LocalMobCapCalculator::reset(World &world) {
   world_ = &world;
   players_.clear();
   counts_.clear();
-  for (const auto &entity : world.entities) {
-    if (!entity || entity->isRemoved() || !entity->isPlayer())
-      continue;
-    const auto *living = static_cast<const LivingEntity *>(entity.get());
-    if (living->isSpectator())
-      continue;
-    players_.push_back(entity.get());
+  world.forEachNonSpectatorPlayer([&](Entity &player) {
+    players_.push_back(&player);
     counts_.emplace_back();
     counts_.back().fill(0);
-  }
+  });
 }
 
 void LocalMobCapCalculator::addMob(int chunkX, int chunkZ,
@@ -604,17 +659,28 @@ getFilteredSpawningCategories(const SpawnState &state, bool spawnFriendlies,
   return out;
 }
 
-Pos getRandomPosWithin(World &world, int chunkX, int chunkZ) {
+Pos getRandomPosWithin(World &world, int chunkX, int chunkZ,
+                       const Heightmap *worldSurface) {
   // 源码对照 NaturalSpawner.getRandomPosWithin（NaturalSpawner.java:347-357）。
   // World::height 返回 highestTaken，原版 ChunkAccess.getHeight 返回 firstAvailable
   //（= highestTaken + 1），因此 topEmptyY 就是 highestTaken + 1。
-  const int x = chunkX * 16 + world.random.nextInt(16);
-  const int z = chunkZ * 16 + world.random.nextInt(16);
-  const int topEmptyY = world.height(HeightmapType::WorldSurface, x, z) + 1;
+  const int localX = world.random.nextInt(16);
+  const int localZ = world.random.nextInt(16);
+  const int x = chunkX * 16 + localX;
+  const int z = chunkZ * 16 + localZ;
+  const int topEmptyY =
+      worldSurface ? (worldSurface->highestTaken(localX, localZ) + 1)
+                   : world.minY();
   const int range = topEmptyY - world.minY() + 1;
   const int y = range <= 0 ? world.minY()
                            : world.minY() + world.random.nextInt(range);
   return Pos{x, y, z};
+}
+
+Pos getRandomPosWithin(World &world, int chunkX, int chunkZ) {
+  return getRandomPosWithin(
+      world, chunkX, chunkZ,
+      world.heightmap(chunkX, chunkZ, HeightmapType::WorldSurface));
 }
 
 Pos getTopNonCollidingPos(World &world, const EntityType &type, int x, int z) {
@@ -680,32 +746,94 @@ bool spawnChunkLightPublished(const World &world, int chunkX, int chunkZ) {
 }
 
 void spawnCategoryForChunk(World &world, MobCategory category, int chunkX,
+                           int chunkZ, const WorldChunk *centerChunk,
+                           const Heightmap *worldSurface, SpawnState &state,
+                           const WorldgenRegistries &registries) {
+  const Pos start = getRandomPosWithin(world, chunkX, chunkZ, worldSurface);
+  if (start.y >= world.minY() + 1)
+    spawnCategoryForPosition(world, category, chunkX, chunkZ, centerChunk,
+                             start, state, registries);
+}
+
+void spawnCategoryForChunk(World &world, MobCategory category, int chunkX,
                            int chunkZ, SpawnState &state,
                            const WorldgenRegistries &registries) {
-  const Pos start = getRandomPosWithin(world, chunkX, chunkZ);
-  if (start.y >= world.minY() + 1)
-    spawnCategoryForPosition(world, category, chunkX, chunkZ, start, state,
-                             registries);
+  const WorldChunk *centerChunk = world.chunkMap().findWorldChunk(chunkX, chunkZ);
+  const Heightmap *worldSurface =
+      (centerChunk && centerChunk->heightmaps.initialized())
+          ? centerChunk->heightmaps.find(HeightmapType::WorldSurface)
+          : nullptr;
+  spawnCategoryForChunk(world, category, chunkX, chunkZ, centerChunk,
+                        worldSurface, state, registries);
+}
+
+void spawnForChunk(World &world, int chunkX, int chunkZ,
+                   const WorldChunk *centerChunk, SpawnState &state,
+                   const std::vector<MobCategory> &spawningCategories,
+                   const WorldgenRegistries &registries) {
+  const Heightmap *worldSurface =
+      (centerChunk && centerChunk->heightmaps.initialized())
+          ? centerChunk->heightmaps.find(HeightmapType::WorldSurface)
+          : nullptr;
+  for (const MobCategory category : spawningCategories) {
+    if (state.canSpawnForCategoryLocal(category, chunkX, chunkZ))
+      spawnCategoryForChunk(world, category, chunkX, chunkZ, centerChunk,
+                            worldSurface, state, registries);
+  }
 }
 
 void spawnForChunk(World &world, int chunkX, int chunkZ, SpawnState &state,
                    const std::vector<MobCategory> &spawningCategories,
                    const WorldgenRegistries &registries) {
-  for (const MobCategory category : spawningCategories) {
-    if (state.canSpawnForCategoryLocal(category, chunkX, chunkZ))
-      spawnCategoryForChunk(world, category, chunkX, chunkZ, state, registries);
-  }
+  spawnForChunk(world, chunkX, chunkZ,
+                world.chunkMap().findWorldChunk(chunkX, chunkZ), state,
+                spawningCategories, registries);
 }
 
 void spawnCategoryForPosition(World &world, MobCategory category, int chunkX,
                               int chunkZ, Pos start, SpawnState &state,
                               const WorldgenRegistries &registries) {
+  spawnCategoryForPosition(world, category, chunkX, chunkZ,
+                           world.chunkMap().findWorldChunk(chunkX, chunkZ),
+                           start, state, registries);
+}
+
+void spawnCategoryForPosition(World &world, MobCategory category, int chunkX,
+                              int chunkZ, const WorldChunk *centerChunk,
+                              Pos start, SpawnState &state,
+                              const WorldgenRegistries &registries) {
   // 严格对照 NaturalSpawner.spawnCategoryForPosition（NaturalSpawner.java:154-235）。
   // 目标区块的起始方块是红石导体时整段跳过（原版 blockState.isRedstoneConductor）。
-  const BlockState startState = world.getBlock(start);
+  BlockState startState = BlockState::fromId(0);
+  if (start.y >= world.minY() && start.y < world.maxY()) {
+    if (centerChunk != nullptr && (start.x >> 4) == chunkX &&
+        (start.z >> 4) == chunkZ) {
+      const int sy = (start.y - world.minY()) >> 4;
+      if (sy >= 0 && sy < static_cast<int>(centerChunk->sections.size())) {
+        const BlockSection &sec =
+            centerChunk->sections[static_cast<std::size_t>(sy)];
+        if (!sec.hasOnlyAir()) {
+          const int cell =
+              ((start.y & 15) << 8) | ((start.z & 15) << 4) | (start.x & 15);
+          startState = BlockState::fromId(sec.get(cell));
+        }
+      }
+    } else {
+      startState = world.getBlock(start);
+    }
+  }
   if (isRedstoneConductor(startState))
     return;
   const int yStart = start.y;
+  std::optional<LocalSectionCache<3, 2, 3>> sectionCache;
+  auto ensureSectionCache = [&]() -> const LocalSectionCache<3, 2, 3> * {
+    if (!sectionCache) {
+      const int minY =
+          world.minY() + (((yStart - 1 - world.minY()) >> 4) << 4);
+      sectionCache.emplace(world, (chunkX - 1) << 4, minY, (chunkZ - 1) << 4);
+    }
+    return &*sectionCache;
+  };
   int clusterSize = 0;
   std::optional<MobSpawnerData> currentSpawnData;
   Pos pos{};
@@ -734,12 +862,16 @@ void spawnCategoryForPosition(World &world, MobCategory category, int chunkX,
       if (!isRightDistanceToPlayerAndSpawnPoint(
               world, chunkX, chunkZ, pos, nearestPlayerDistanceSqr))
         continue;
+      const LocalSectionCache<3, 2, 3> *existingCache =
+          sectionCache ? &*sectionCache : nullptr;
+      bool justPickedAtThisPos = false;
       if (!currentSpawnData.has_value()) {
         const std::optional<MobSpawnerData> nextSpawnData =
-            getRandomSpawnMobAt(world, registries, category, pos);
+            getRandomSpawnMobAt(world, registries, category, pos, existingCache);
         if (!nextSpawnData.has_value())
           break;
         currentSpawnData = *nextSpawnData;
+        justPickedAtThisPos = true;
         // 对应 max = minCount + nextInt(1 + maxCount - minCount)。
         max = currentSpawnData->minCount +
               world.random.nextInt(1 + currentSpawnData->maxCount -
@@ -751,9 +883,10 @@ void spawnCategoryForPosition(World &world, MobCategory category, int chunkX,
                                 currentSpawnData->entityType);
         continue;
       }
-      if (!isValidSpawnPositionForType(world, registries, category,
-                                       *currentSpawnData, pos,
-                                       nearestPlayerDistanceSqr))
+      if (!isValidSpawnPositionForType(
+              world, registries, category, *currentSpawnData, *type, chunkX,
+              chunkZ, centerChunk, pos, nearestPlayerDistanceSqr, existingCache,
+              ensureSectionCache, justPickedAtThisPos))
         continue;
       // 对应 extraTest.test(type, pos, chunk)（SpawnState::canSpawn）。
       if (!state.canSpawn(*type, pos, chunkX, chunkZ))
@@ -788,6 +921,7 @@ void spawnCategoryForPosition(World &world, MobCategory category, int chunkX,
 void NaturalSpawnScratch::clear() noexcept {
   chunkKeys.clear();
   candidates.clear();
+  candidateEntries.clear();
   categories.clear();
   state.clear();
 }
@@ -802,16 +936,7 @@ void redstone::World::tickNaturalSpawning() {
   const auto startTime = std::chrono::steady_clock::now();
   NaturalSpawnStats &stats = naturalSpawnStats;
   ++stats.ticks;
-  bool hasNonSpectatorPlayer = false;
-  for (const auto &entity : entities) {
-    if (!entity || entity->isRemoved() || !entity->isPlayer())
-      continue;
-    if (static_cast<const LivingEntity *>(entity.get())->isSpectator())
-      continue;
-    hasNonSpectatorPlayer = true;
-    break;
-  }
-  if (!hasNonSpectatorPlayer) {
+  if (!hasNonSpectatorPlayers()) {
     ++stats.skippedNoPlayers;
     stats.lastTickNs = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -858,34 +983,47 @@ void redstone::World::tickNaturalSpawning() {
                                           spawnPersistent, scratch.categories);
   stats.categories = static_cast<std::uint64_t>(scratch.categories.size());
 
-  collectSpawningChunksInto(scratch.candidates);
-  stats.candidates = static_cast<std::uint64_t>(scratch.candidates.size());
+  collectSpawningChunksInto(scratch.candidateEntries);
+  stats.candidates = static_cast<std::uint64_t>(scratch.candidateEntries.size());
   // 对应 Util.shuffle(spawningChunks, level.getRandom())。
-  for (std::size_t i = scratch.candidates.size(); i > 1; --i) {
+  for (std::size_t i = scratch.candidateEntries.size(); i > 1; --i) {
     const auto swapTo =
         static_cast<std::size_t>(random.nextInt(static_cast<int>(i)));
-    std::swap(scratch.candidates[i - 1], scratch.candidates[swapTo]);
+    std::swap(scratch.candidateEntries[i - 1],
+              scratch.candidateEntries[swapTo]);
   }
 
-  for (const auto &[chunkX, chunkZ] : scratch.candidates) {
+  for (const auto &candidate : scratch.candidateEntries) {
+    const int chunkX = candidate.chunkX;
+    const int chunkZ = candidate.chunkZ;
+    const WorldChunk *centerChunk = candidate.chunk;
     // TODO(S-6): 26.1 tickSpawningChunk 在这里先做 chunk.incrementInhabitedTime
     // 与 tickThunder；本仓库尚未模型 inhabitedTime 与天气，因此不伪造这两步。
     // 对应 tickSpawningChunk 的 canSpawnEntitiesInChunk（票据/边界门控）。
-    if (!worldgen::canSpawnEntitiesInChunk(*this, chunkX, chunkZ)) {
+    const Pos anchor{chunkX * 16, minY_, chunkZ * 16};
+    if (!centerChunk ||
+        (entityTickPositionReady && !entityTickPositionReady(anchor)) ||
+        !isWithinWorldBorder(anchor) ||
+        !isWithinWorldBorder(
+            Pos{chunkX * 16 + 15, maxY_ - 1, chunkZ * 16 + 15})) {
       ++stats.skippedNotEntityTicking;
       continue;
     }
     // S-4 的光照门控：未发布光照的区块不刷、不崩溃、不计为成功（N-07）。
-    if (!worldgen::spawnChunkLightPublished(*this, chunkX, chunkZ)) {
-      ++stats.skippedNoLight;
-      continue;
+    if (const LightService *service = lightService(); service != nullptr) {
+      const LightService::ChunkStatus status =
+          service->chunkStatus(chunkX, chunkZ);
+      if (!status.loaded || !status.complete) {
+        ++stats.skippedNoLight;
+        continue;
+      }
     }
     ++stats.chunksVisited;
     if (scratch.categories.empty())
       continue;
     const std::array<int, kMobCategoryCount> before =
         scratch.state.mobCategoryCounts();
-    worldgen::spawnForChunk(*this, chunkX, chunkZ, scratch.state,
+    worldgen::spawnForChunk(*this, chunkX, chunkZ, centerChunk, scratch.state,
                             scratch.categories, *spawnRegistries);
     ++stats.chunksSpawned;
     const std::array<int, kMobCategoryCount> &after =

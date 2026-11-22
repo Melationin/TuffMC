@@ -3,7 +3,6 @@
 #include "redstone/world/fluid/fluid.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -43,10 +42,14 @@ std::array<bool, 4> finalMapMatches(const BlockState &state) {
   return {nonAir, motion, motionOrFluid, motionNoLeaves};
 }
 
-int ceilLog2(int value) {
-  if (value <= 1)
-    return 0;
-  return std::bit_width(static_cast<unsigned>(value - 1));
+std::int16_t clampMinFirstAvailable(int value) noexcept {
+  constexpr int kMin = std::numeric_limits<std::int16_t>::min();
+  constexpr int kMax = std::numeric_limits<std::int16_t>::max();
+  if (value <= kMin)
+    return static_cast<std::int16_t>(kMin);
+  if (value >= kMax)
+    return static_cast<std::int16_t>(kMax);
+  return static_cast<std::int16_t>(value);
 }
 
 } // namespace
@@ -89,40 +92,62 @@ bool heightmapMatches(HeightmapType type, const BlockState &state) {
 
 Heightmap::Heightmap(HeightmapType type, int minY, int height)
     : type_(type), minY_(minY), height_(height),
-      bits_(ceilLog2(height + 1)), valuesPerLong_(bits_ ? 64 / bits_ : 64),
-      mask_(bits_ == 64 ? ~0ull : ((1ull << bits_) - 1ull)) {
+      bits_(height <= 0 ? 0 : heightmapBitsForHeight(height)),
+      valuesPerLong_(bits_ ? 64 / bits_ : 64),
+      mask_(bits_ == 64 ? ~0ull : ((std::uint64_t{1} << bits_) - 1ull)) {
   if (bits_ < 1 || bits_ > 32)
     throw std::invalid_argument("heightmap bit width must be 1..32: minY=" +
                                 std::to_string(minY) + " height=" +
                                 std::to_string(height));
   const std::size_t count =
-      (256u + static_cast<unsigned>(valuesPerLong_) - 1u) /
-      static_cast<unsigned>(valuesPerLong_);
-  data_.assign(count, 0);
-}
-
-int Heightmap::get(int valueIndex) const {
-  const int cell = valueIndex / valuesPerLong_;
-  const int bit = (valueIndex % valuesPerLong_) * bits_;
-  return static_cast<int>((data_[static_cast<std::size_t>(cell)] >> bit) & mask_);
+      (256u + static_cast<std::size_t>(valuesPerLong_) - 1u) /
+      static_cast<std::size_t>(valuesPerLong_);
+  wordCount_ = static_cast<std::uint16_t>(count);
+  if (count > kInlineWordCapacity)
+    overflowData_.assign(count, 0);
 }
 
 void Heightmap::set(int valueIndex, int value) {
   if (value < 0 || static_cast<unsigned>(value) > mask_)
     throw std::out_of_range("heightmap value exceeds storage width");
+  if (bits_ == 9) [[likely]] {
+    FixedBitStorage<9, 256>::setInWords(inlineData_.data(), valueIndex, value);
+    return;
+  }
+  switch (bits_) {
+  case 1:
+    FixedBitStorage<1, 256>::setInWords(inlineData_.data(), valueIndex, value);
+    return;
+  case 2:
+    FixedBitStorage<2, 256>::setInWords(inlineData_.data(), valueIndex, value);
+    return;
+  case 3:
+    FixedBitStorage<3, 256>::setInWords(inlineData_.data(), valueIndex, value);
+    return;
+  case 4:
+    FixedBitStorage<4, 256>::setInWords(inlineData_.data(), valueIndex, value);
+    return;
+  case 5:
+    FixedBitStorage<5, 256>::setInWords(inlineData_.data(), valueIndex, value);
+    return;
+  case 6:
+    FixedBitStorage<6, 256>::setInWords(inlineData_.data(), valueIndex, value);
+    return;
+  case 7:
+    FixedBitStorage<7, 256>::setInWords(inlineData_.data(), valueIndex, value);
+    return;
+  case 8:
+    FixedBitStorage<8, 256>::setInWords(inlineData_.data(), valueIndex, value);
+    return;
+  default:
+    break;
+  }
+  std::uint64_t *words = wordsPtrMut();
   const int cell = valueIndex / valuesPerLong_;
   const int bit = (valueIndex % valuesPerLong_) * bits_;
-  auto &word = data_[static_cast<std::size_t>(cell)];
+  auto &word = words[static_cast<std::size_t>(cell)];
   word = (word & ~(mask_ << bit)) |
          ((static_cast<std::uint64_t>(value) & mask_) << bit);
-}
-
-int Heightmap::firstAvailable(int x, int z) const {
-  return get(index(x & 15, z & 15)) + minY_;
-}
-
-int Heightmap::highestTaken(int x, int z) const {
-  return firstAvailable(x, z) - 1;
 }
 
 void Heightmap::setHeight(int x, int z, int height) {
@@ -136,7 +161,9 @@ bool Heightmap::raiseHeight(int x, int z, int firstAvailableY) {
   return true;
 }
 
-void Heightmap::reset() { std::fill(data_.begin(), data_.end(), 0); }
+void Heightmap::reset() {
+  std::fill_n(wordsPtrMut(), wordCount_, std::uint64_t{0});
+}
 
 bool Heightmap::matches(const BlockState &state) const {
   return redstone::matches(type_, state);
@@ -166,10 +193,10 @@ bool Heightmap::update(int localX, int localY, int localZ,
   return false;
 }
 
-bool Heightmap::setRawData(const std::vector<std::uint64_t> &data, int maxY,
+bool Heightmap::setRawData(std::span<const std::uint64_t> data, int maxY,
                            const HeightmapBlockGetter &getBlock) {
-  if (data.size() == data_.size()) {
-    data_ = data;
+  if (data.size() == wordCount_) {
+    std::copy(data.begin(), data.end(), wordsPtrMut());
     return true;
   }
   reset();
@@ -186,63 +213,39 @@ bool Heightmap::setRawData(const std::vector<std::uint64_t> &data, int maxY,
   return false;
 }
 
-ChunkHeightmaps::ChunkHeightmaps(int minY, int height)
-    : maps_{Heightmap(HeightmapType::WorldSurface, minY, height),
-            Heightmap(HeightmapType::OceanFloor, minY, height),
-            Heightmap(HeightmapType::MotionBlocking, minY, height),
-            Heightmap(HeightmapType::MotionBlockingNoLeaves, minY, height)} {
-  minFirstAvailable_.fill(minY);
+ChunkHeightmaps::ChunkHeightmaps(int minY, int height) { init(minY, height); }
+
+ChunkHeightmaps::ChunkHeightmaps(std::array<Heightmap, 4> &&maps) {
+  assign(std::move(maps));
 }
 
-ChunkHeightmaps::ChunkHeightmaps(std::array<Heightmap, 4> &&maps)
-    : maps_(std::move(maps)) {
+void ChunkHeightmaps::init(int minY, int height) {
+  maps_ = {Heightmap(HeightmapType::WorldSurface, minY, height),
+           Heightmap(HeightmapType::OceanFloor, minY, height),
+           Heightmap(HeightmapType::MotionBlocking, minY, height),
+           Heightmap(HeightmapType::MotionBlockingNoLeaves, minY, height)};
+  minFirstAvailable_.fill(clampMinFirstAvailable(minY));
+  initialized_ = true;
+}
+
+void ChunkHeightmaps::assign(std::array<Heightmap, 4> &&maps) {
+  maps_ = std::move(maps);
   for (int x = 0; x < 16; ++x) {
-    for (int z = 0; z < 16; ++z) {
-      int minFirst = std::numeric_limits<int>::max();
-      for (const Heightmap &map : maps_)
-        minFirst = std::min(minFirst, map.firstAvailable(x, z));
-      minFirstAvailable_[Heightmap::index(x, z)] = minFirst;
-    }
+    for (int z = 0; z < 16; ++z)
+      refreshMinimum(x, z);
   }
-}
-
-Heightmap *ChunkHeightmaps::find(HeightmapType type) {
-  for (Heightmap &map : maps_)
-    if (map.type() == type)
-      return &map;
-  return nullptr;
-}
-
-const Heightmap *ChunkHeightmaps::find(HeightmapType type) const {
-  for (const Heightmap &map : maps_)
-    if (map.type() == type)
-      return &map;
-  return nullptr;
-}
-
-Heightmap &ChunkHeightmaps::get(HeightmapType type) {
-  Heightmap *map = find(type);
-  if (!map)
-    throw std::out_of_range("heightmap is not present on a final chunk");
-  return *map;
-}
-
-const Heightmap &ChunkHeightmaps::get(HeightmapType type) const {
-  const Heightmap *map = find(type);
-  if (!map)
-    throw std::out_of_range("heightmap is not present on a final chunk");
-  return *map;
+  initialized_ = true;
 }
 
 void ChunkHeightmaps::prime(int maxY, const HeightmapBlockGetter &getBlock) {
   for (Heightmap &map : maps_)
     map.reset();
-  minFirstAvailable_.fill(maps_.front().minY());
+  const int minY = maps_.front().minY();
+  minFirstAvailable_.fill(clampMinFirstAvailable(minY));
   for (int x = 0; x < 16; ++x) {
     for (int z = 0; z < 16; ++z) {
       std::array<bool, 4> pending{true, true, true, true};
-      pending.fill(true);
-      for (int y = maxY - 1; y >= maps_.front().minY(); --y) {
+      for (int y = maxY - 1; y >= minY; --y) {
         const BlockState state = getBlock(x, y, z);
         if (state.is(Blocks::AIR))
           continue;
@@ -257,10 +260,7 @@ void ChunkHeightmaps::prime(int maxY, const HeightmapBlockGetter &getBlock) {
                          [](bool value) { return value; }))
           break;
       }
-      int minFirst = std::numeric_limits<int>::max();
-      for (const Heightmap &map : maps_)
-        minFirst = std::min(minFirst, map.firstAvailable(x, z));
-      minFirstAvailable_[Heightmap::index(x, z)] = minFirst;
+      refreshMinimum(x, z);
     }
   }
 }
@@ -328,7 +328,9 @@ bool ChunkHeightmaps::applyUpdate(int localX, int localY, int localZ,
   // This filter is the union of the four independent Heightmap.update
   // short-circuits. Most deep piston/redstone writes stop here after one array
   // load instead of probing four packed heights and block predicates.
-  if (localY <= minFirstAvailable_[column] - 2)
+  const std::int16_t minFirst = minFirstAvailable_[column];
+  if (minFirst > std::numeric_limits<std::int16_t>::min() &&
+      localY <= static_cast<int>(minFirst) - 2)
     return false;
 
   // Match LevelChunk.setBlockState's four calls while sharing the new state's
@@ -359,7 +361,8 @@ void ChunkHeightmaps::refreshMinimum(int localX, int localZ) {
   int minFirst = std::numeric_limits<int>::max();
   for (const Heightmap &map : maps_)
     minFirst = std::min(minFirst, map.firstAvailable(localX, localZ));
-  minFirstAvailable_[Heightmap::index(localX, localZ)] = minFirst;
+  minFirstAvailable_[Heightmap::index(localX, localZ)] =
+      clampMinFirstAvailable(minFirst);
 }
 
 std::array<bool, 4> ChunkHeightmaps::matchesFinalMaps(
