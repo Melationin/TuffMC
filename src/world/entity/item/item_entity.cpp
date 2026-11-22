@@ -1,0 +1,264 @@
+#include "world/entity/internal.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
+#include "redstone/world/item/item.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <numbers>
+
+namespace redstone {
+
+ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack)
+    : ItemEntity(world, pos, std::move(stack),
+                 Vec3{world.random.nextDouble() * 0.2 - 0.1, 0.2,
+                      world.random.nextDouble() * 0.2 - 0.1}) {}
+
+ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion,
+                       RestoreFromStorageTag)
+    : Entity("minecraft:item"), item(std::move(stack)) {
+  (void)world;
+  entityData_.define(kDataItemId, EntityDataSerializer::ItemStack, item);
+  setPos(pos);
+  setDeltaMovement(motion);
+  oldPosition = position;
+}
+
+ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion)
+    : Entity("minecraft:item"), item(std::move(stack)) {
+  entityData_.define(kDataItemId, EntityDataSerializer::ItemStack, item);
+  setPos(pos);
+  setDeltaMovement(motion);
+  yaw = world.random.nextFloat() * 360.0f;
+  bobOffs = world.random.nextFloat() * static_cast<float>(std::numbers::pi) *
+            2.0f;
+  oldPosition = position;
+}
+
+void ItemEntity::syncDataFields() {
+  entityData_.set(kDataItemId, item);
+}
+
+void ItemEntity::setFluidMovement(double multiplier) {
+  deltaMovement.x *= multiplier;
+  deltaMovement.y += deltaMovement.y < 0.06 ? 5.0e-4 : 0.0;
+  deltaMovement.z *= multiplier;
+}
+
+bool ItemEntity::isMergable() const {
+  return !isRemoved() && pickupDelay != 32767 && age != -32768 && age < 6000 &&
+         item.count < item.maxStackSize();
+}
+
+bool ItemEntity::fireImmune() const {
+  if (const Item *it = item.item(); it && it->fireResistant())
+    return true;
+  return Entity::fireImmune();
+}
+
+bool ItemEntity::hurt(World &, DamageKind kind, float damage) {
+  if (isRemoved() || item.empty())
+    return false;
+  if ((kind == DamageKind::Fire || kind == DamageKind::Lava) && fireImmune())
+    return false;
+  health = static_cast<int>(health - damage);
+  if (health <= 0)
+    discard();
+  return true;
+}
+
+void ItemEntity::tryToMerge(World &world, ItemEntity &other) {
+  if (other.isMergable() && item.isSameItemSameComponents(other.item) &&
+      item.count + other.item.count <= other.item.maxStackSize()) {
+    ItemEntity *to;
+    ItemEntity *from;
+    if (other.item.count < item.count) {
+      to = this;
+      from = &other;
+    } else {
+      to = &other;
+      from = this;
+    }
+    int max = to->item.maxStackSize();
+    int delta = std::min(std::min(max, 64) - to->item.count, from->item.count);
+    to->item.count += delta;
+    from->item.count -= delta;
+    to->pickupDelay = std::max(to->pickupDelay, from->pickupDelay);
+    to->age = std::min(to->age, from->age);
+    if (from->item.count <= 0)
+      from->discard();
+  }
+  (void)world;
+}
+
+void ItemEntity::mergeWithNeighbours(World &world) {
+  if (!isMergable())
+    return;
+  auto box = boundingBox().inflate(0.5, 0.0, 0.5);
+  world.forEachEntityInFlags(
+      box, static_cast<std::uint8_t>(EntitySectionFlag::Item),
+      [&](Entity &entity) -> bool {
+        if (&entity == this || !entity.isItemEntity())
+          return true;
+        auto &other = static_cast<ItemEntity &>(entity);
+        if (!other.isMergable())
+          return true;
+        tryToMerge(world, other);
+        return !isRemoved();
+      });
+}
+
+void ItemEntity::playerTouch(World &world, ServerPlayer &player) {
+  if (pickupDelay != 0 || item.empty())
+    return;
+  if (owner.has_value() && *owner != player.uuid)
+    return;
+  const int originalCount = item.count;
+  int accepted = originalCount;
+  if (player.onItemPickup)
+    accepted = std::clamp(player.onItemPickup(item), 0, originalCount);
+  if (accepted <= 0)
+    return;
+  if (world.entityTakenObserver)
+    world.entityTakenObserver(player.id, id, accepted);
+  item.count -= accepted;
+  if (item.count <= 0)
+    discard();
+}
+
+// TODO: item.onDestroyed container-item spill (e.g. shulker box / bundle) on destruction.
+void ItemEntity::tick(World &world) {
+  if (item.empty()) {
+    discard();
+    return;
+  }
+  baseTick(world);
+  if (isRemoved())
+    return;
+  if (pickupDelay > 0 && pickupDelay != 32767)
+    --pickupDelay;
+  oldPosition = position;
+  if (isInWater(world) && fluidHeight(world, false) > 0.1)
+    setFluidMovement(0.99);
+  else if (isInLava(world) && fluidHeight(world, true) > 0.1)
+    setFluidMovement(0.95);
+  else
+    deltaMovement.y -= 0.04;
+  if (isRemoved())
+    return;
+  noPhysics = !world.noCollision(boundingBox().deflate(1.0e-7));
+  if (noPhysics)
+    moveTowardsClosestSpace(
+        world, position.x, (boundingBox().minY + boundingBox().maxY) / 2.0,
+        position.z);
+  if (onGround && deltaMovement.horizontalDistanceSqr() <= 1.0e-5 &&
+      (tickCount + id) % 4 != 0) {
+    applyEffectsFromBlocks(world);
+  } else {
+    move(world, deltaMovement);
+    if (position.x != oldPosition.x || position.y != oldPosition.y ||
+        position.z != oldPosition.z)
+      world.wakeHopperItemWatchers(position);
+    applyEffectsFromBlocks(world);
+    if (isRemoved())
+      return;
+    double friction = 0.98;
+    if (onGround) {
+      auto below = Pos{static_cast<int>(std::floor(position.x)),
+                       // ItemEntity overrides the movement-support offset;
+                       // carpet must use its underlying block's friction.
+                       static_cast<int>(std::floor(position.y - 0.999999f)),
+                       static_cast<int>(std::floor(position.z))};
+      friction = blockMetadata(world.getBlock(below)).friction * 0.98;
+    }
+    deltaMovement = deltaMovement.multiply(friction, 0.98, friction);
+    if (onGround && deltaMovement.y < 0)
+      deltaMovement.y *= -0.5;
+  }
+  bool moved = static_cast<int>(std::floor(oldPosition.x)) !=
+                   static_cast<int>(std::floor(position.x)) ||
+               static_cast<int>(std::floor(oldPosition.y)) !=
+                   static_cast<int>(std::floor(position.y)) ||
+               static_cast<int>(std::floor(oldPosition.z)) !=
+                   static_cast<int>(std::floor(position.z));
+  int rate = moved ? 2 : 40;
+  if (tickCount % rate == 0 && isMergable())
+    mergeWithNeighbours(world);
+  if (age != -32768)
+    ++age;
+  if (age >= 6000)
+    discard();
+}
+
+void ItemEntity::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  addTag(compound, "Health", intTag(2, health));
+  addTag(compound, "Age", intTag(2, age));
+  addTag(compound, "PickupDelay", intTag(2, pickupDelay));
+  if (thrower.has_value())
+    addTag(compound, "Thrower",
+           makeIntArray({(*thrower)[0], (*thrower)[1], (*thrower)[2],
+                         (*thrower)[3]}));
+  if (owner.has_value())
+    addTag(compound, "Owner",
+           makeIntArray(
+               {(*owner)[0], (*owner)[1], (*owner)[2], (*owner)[3]}));
+  addTag(compound, "Item", encodeItemStackTag(item));
+}
+
+void ItemEntity::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  if (const nbt::Tag *itemTag = field(compound, "Item")) {
+    ItemStack stack;
+    if (decodeItemStackTag(*itemTag, stack))
+      item = std::move(stack);
+  }
+  if (auto a = integerField(compound, "Age"))
+    age = static_cast<int>(*a);
+  if (auto pd = integerField(compound, "PickupDelay"))
+    pickupDelay = static_cast<int>(*pd);
+  if (auto h = integerField(compound, "Health"))
+    health = static_cast<int>(*h);
+  if (const nbt::Tag *th = field(compound, "Thrower")) {
+    if (th->type == 11 && th->ints.size() == 4)
+      thrower = std::array<std::int32_t, 4>{th->ints[0], th->ints[1],
+                                            th->ints[2], th->ints[3]};
+  }
+  if (const nbt::Tag *ow = field(compound, "Owner")) {
+    if (ow->type == 11 && ow->ints.size() == 4)
+      owner = std::array<std::int32_t, 4>{ow->ints[0], ow->ints[1], ow->ints[2],
+                                          ow->ints[3]};
+  }
+}
+
+bool ItemEntity::readAdditionalSaveDataChecked(World &world,
+                                               const nbt::Tag &compound,
+                                               bool &unsupported,
+                                               std::string &error) {
+  (void)world;
+  using namespace entity_nbt;
+  const nbt::Tag *itemTag = field(compound, "Item");
+  ItemStack stack;
+  if (!itemTag || !decodeItemStackTag(*itemTag, stack)) {
+    unsupported = false;
+    error = "item entity missing valid Item stack";
+    return false;
+  }
+  if (const nbt::Tag *th = field(compound, "Thrower")) {
+    if (th->type != 11 || th->ints.size() != 4) {
+      unsupported = false;
+      error = "item entity Thrower must be IntArray[4]";
+      return false;
+    }
+  }
+  if (const nbt::Tag *ow = field(compound, "Owner")) {
+    if (ow->type != 11 || ow->ints.size() != 4) {
+      unsupported = false;
+      error = "item entity Owner must be IntArray[4]";
+      return false;
+    }
+  }
+  readAdditionalSaveData(compound);
+  return true;
+}
+
+} // namespace redstone

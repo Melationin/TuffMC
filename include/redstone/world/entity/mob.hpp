@@ -266,16 +266,14 @@ public:
   /// 世界生成 worker 用它在生成期随机源上推进，绝不读取主线程的 `World::random`（S-3）。
   void finalizeSpawn(Random &random, EntitySpawnReason reason);
   /// S-5：可接收/返回组数据的运行期版本（`level.getCurrentDifficultyAt` 由 World 提供）。
-  /// 会按实体类型分派 AgeableMob / Slime / Spider / Zombie 的 finalizeSpawn；
-  /// 蜘蛛骑士与鸡骑士会通过 `world.addEntity` 把乘客真实放进世界（对应原版
-  /// addFreshEntityWithPassengers 的可观察结果）。
-  SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
-                               EntitySpawnReason reason);
+  /// 派生类通过虚分发覆写各自生成后行为（如 `AgeableMob` / `Slime` / `Spider` / `Zombie`）。
+  virtual SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
+                                       EntitySpawnReason reason);
   /// S-5：世界生成 worker / 无 World 夹具的版本。
   /// 只做尺寸/幼体/左手/追随范围；骑士需要 World，因此这里不生成乘客。
-  SpawnGroupData finalizeSpawn(Random &random, float specialMultiplier,
-                               SpawnGroupData groupData,
-                               EntitySpawnReason reason);
+  virtual SpawnGroupData finalizeSpawn(Random &random, float specialMultiplier,
+                                       SpawnGroupData groupData,
+                                       EntitySpawnReason reason);
 
   void setPersistenceRequired() noexcept { persistenceRequired = true; }
   bool isPersistenceRequired() const noexcept { return persistenceRequired; }
@@ -304,16 +302,22 @@ public:
   // 对应 WanderingTrader.despawnDelay；仅该品种使用，0 表示不计时。
   int despawnDelay = 0;
 
+  static constexpr int kBabyStartAge = -24000;
+
   int getAge() const noexcept { return age; }
-  /// 对应 AgeableMob.setAge：跨过 0 时刷新幼体标记与碰撞箱。
-  void setAge(int newAge);
+  /// 对应 AgeableMob.setAge：跨过 0 时刷新幼体标记与碰撞箱（由支持幼体的子类覆写）。
+  virtual void setAge(int newAge);
   bool isBaby() const noexcept { return age < 0; }
-  void setBaby(bool baby);
+  virtual void setBaby(bool baby);
   int getSize() const noexcept { return size; }
-  /// 对应 Slime.setSize(size, updateHealth)：同步尺寸、生命与岩浆怪的护甲。
-  void setSize(int newSize, bool updateHealth);
+  /// 对应 Slime.setSize(size, updateHealth)：同步尺寸、生命与岩浆怪的护甲（由 Slime/MagmaCube 覆写）。
+  virtual void setSize(int newSize, bool updateHealth);
   int getDespawnDelay() const noexcept { return despawnDelay; }
   void setDespawnDelay(int value) noexcept { despawnDelay = value; }
+
+protected:
+  EntityDimensions resolveBabyDimensions() const;
+  static void snapToMob(Mob &mob, double x, double y, double z, float yaw);
 
 private:
   const MobTypeSpec *mobSpec_ = nullptr;
@@ -324,7 +328,7 @@ private:
   bool canPickUpLoot_ = false;
 };
 
-/// 通用生物工厂：按 `EntityType` 元数据构造受支持的 `Mob`。
+/// 通用生物工厂：按 `EntityType` 元数据构造受支持的 `Mob` 及其具体 OOP 子类。
 /// 不属于 Mob 或不在 S-1 支持表内的类型返回 `nullptr`，并向 stderr 记录一行原因
 ///（实体层没有日志框架，且该路径只应出现在数据包/存档越界场景）。
 std::shared_ptr<Mob> createMob(World &world, std::string_view typeId);
@@ -335,3 +339,10 @@ std::shared_ptr<Mob> createMob(World &world, std::string_view typeId);
 std::shared_ptr<Mob> createMob(std::string_view typeId);
 
 } // namespace redstone
+
+#include "redstone/world/entity/mob/pathfinder_mob.hpp"
+#include "redstone/world/entity/mob/ageable_mob.hpp"
+#include "redstone/world/entity/mob/water_animal.hpp"
+#include "redstone/world/entity/mob/npc.hpp"
+#include "redstone/world/entity/mob/monster.hpp"
+#include "redstone/world/entity/mob/slime.hpp"

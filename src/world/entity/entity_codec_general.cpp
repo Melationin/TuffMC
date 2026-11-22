@@ -33,9 +33,20 @@ std::shared_ptr<Entity> makePlainBoat(World &world, std::string_view id,
   return std::make_shared<Boat>(world, pos, std::string(id), std::string(id));
 }
 
+std::shared_ptr<Entity> makeRaft(World &world, std::string_view id, Vec3 pos,
+                                 bool) {
+  return std::make_shared<Raft>(world, pos, std::string(id), std::string(id));
+}
+
 std::shared_ptr<Entity> makeChestBoat(World &world, std::string_view id,
                                       Vec3 pos, bool) {
   return std::make_shared<ChestBoat>(world, pos, std::string(id),
+                                     std::string(id));
+}
+
+std::shared_ptr<Entity> makeChestRaft(World &world, std::string_view id,
+                                      Vec3 pos, bool) {
+  return std::make_shared<ChestRaft>(world, pos, std::string(id),
                                      std::string(id));
 }
 
@@ -100,8 +111,8 @@ constexpr auto kNonMobFactories = std::to_array<EntityFactoryEntry>({
      }},
     {"minecraft:acacia_boat", &makePlainBoat},
     {"minecraft:acacia_chest_boat", &makeChestBoat},
-    {"minecraft:bamboo_raft", &makePlainBoat},
-    {"minecraft:bamboo_chest_raft", &makeChestBoat},
+    {"minecraft:bamboo_raft", &makeRaft},
+    {"minecraft:bamboo_chest_raft", &makeChestRaft},
     {"minecraft:birch_boat", &makePlainBoat},
     {"minecraft:birch_chest_boat", &makeChestBoat},
     {"minecraft:cherry_boat", &makePlainBoat},
@@ -130,14 +141,13 @@ constexpr auto kNonMobFactories = std::to_array<EntityFactoryEntry>({
     {"minecraft:item_frame",
      [](World &, std::string_view, Vec3 pos,
         bool) -> std::shared_ptr<Entity> {
-       return std::make_shared<ItemFrame>(floorBlockPos(pos), Direction::South,
-                                          false);
+       return std::make_shared<ItemFrame>(floorBlockPos(pos), Direction::South);
      }},
     {"minecraft:glow_item_frame",
      [](World &, std::string_view, Vec3 pos,
         bool) -> std::shared_ptr<Entity> {
-       return std::make_shared<ItemFrame>(floorBlockPos(pos), Direction::South,
-                                          true);
+       return std::make_shared<GlowItemFrame>(floorBlockPos(pos),
+                                              Direction::South);
      }},
     {"minecraft:end_crystal",
      [](World &world, std::string_view, Vec3 pos,
@@ -200,9 +210,11 @@ std::shared_ptr<Entity> createEntityById(World &world, std::string_view typeId,
       return entry->create(world, entry->id, pos, forRestore);
     if (const MobTypeSpec *spec = findMobTypeSpec(id);
         spec != nullptr && spec->isSupported()) {
-      auto mob = std::make_shared<Mob>(spec->id);
-      mob->setPos(pos);
-      mob->oldPosition = pos;
+      auto mob = createMob(world, spec->id);
+      if (mob) {
+        mob->setPos(pos);
+        mob->oldPosition = pos;
+      }
       return mob;
     }
     return nullptr;

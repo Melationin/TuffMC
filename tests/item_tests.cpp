@@ -8,6 +8,9 @@
 #include <iostream>
 #include <set>
 #include <string>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 
 using namespace redstone;
 
@@ -284,6 +287,250 @@ void testItemUseOnAndInAir() {
   assert(world.getBlock({12, 64, 2}).isAir());
 }
 
+void testItemBehavioursDispatchTable() {
+  static_assert(!std::is_polymorphic_v<Item>, "Item must stay zero-vtable");
+
+  // 1. Expected bound useOn handlers
+  assert(Items::IRON_AXE.behaviours().useOn != nullptr);
+  assert(Items::IRON_SHOVEL.behaviours().useOn != nullptr);
+  assert(Items::IRON_HOE.behaviours().useOn != nullptr);
+  assert(Items::HONEYCOMB.behaviours().useOn != nullptr);
+  assert(Items::FLINT_AND_STEEL.behaviours().useOn != nullptr);
+  assert(Items::FIRE_CHARGE.behaviours().useOn != nullptr);
+  assert(Items::BONE_MEAL.behaviours().useOn != nullptr);
+  assert(Items::MINECART.behaviours().useOn != nullptr);
+  assert(Items::CHEST_MINECART.behaviours().useOn != nullptr);
+  assert(Items::HOPPER_MINECART.behaviours().useOn != nullptr);
+  assert(Items::TNT_MINECART.behaviours().useOn != nullptr);
+  assert(Items::FURNACE_MINECART.behaviours().useOn != nullptr);
+  assert(Items::COMMAND_BLOCK_MINECART.behaviours().useOn != nullptr);
+  assert(Items::ARMOR_STAND.behaviours().useOn != nullptr);
+  assert(Items::ITEM_FRAME.behaviours().useOn != nullptr);
+  assert(Items::GLOW_ITEM_FRAME.behaviours().useOn != nullptr);
+  assert(Items::END_CRYSTAL.behaviours().useOn != nullptr);
+  assert(Items::POWDER_SNOW_BUCKET.behaviours().useOn != nullptr);
+
+  // 2. Expected bound use handlers
+  assert(Items::OAK_BOAT.behaviours().use != nullptr);
+  assert(Items::OAK_CHEST_BOAT.behaviours().use != nullptr);
+  assert(Items::BAMBOO_RAFT.behaviours().use != nullptr);
+  assert(Items::BAMBOO_CHEST_RAFT.behaviours().use != nullptr);
+  assert(Items::LILY_PAD.behaviours().use != nullptr);
+  assert(Items::FROGSPAWN.behaviours().use != nullptr);
+  assert(Items::SNOWBALL.behaviours().use != nullptr);
+  assert(Items::EGG.behaviours().use != nullptr);
+  assert(Items::BLUE_EGG.behaviours().use != nullptr);
+  assert(Items::BROWN_EGG.behaviours().use != nullptr);
+  assert(Items::ENDER_PEARL.behaviours().use != nullptr);
+  assert(Items::EXPERIENCE_BOTTLE.behaviours().use != nullptr);
+  assert(Items::WIND_CHARGE.behaviours().use != nullptr);
+  assert(Items::GLASS_BOTTLE.behaviours().use != nullptr);
+  assert(Items::BUCKET.behaviours().use != nullptr);
+  assert(Items::WATER_BUCKET.behaviours().use != nullptr);
+  assert(Items::LAVA_BUCKET.behaviours().use != nullptr);
+  assert(Items::APPLE.behaviours().use != nullptr);
+  assert(Items::GOLDEN_APPLE.behaviours().use != nullptr);
+  assert(Items::HONEY_BOTTLE.behaviours().use != nullptr);
+  assert(Items::CARROT.behaviours().use != nullptr);
+
+  // 3. Specialized handlers must be distinct pointers
+  assert(Items::BUCKET.behaviours().use != Items::WATER_BUCKET.behaviours().use);
+  assert(Items::WATER_BUCKET.behaviours().use !=
+         Items::LAVA_BUCKET.behaviours().use);
+  assert(Items::BUCKET.behaviours().use != Items::LAVA_BUCKET.behaviours().use);
+  assert(Items::ITEM_FRAME.behaviours().useOn !=
+         Items::GLOW_ITEM_FRAME.behaviours().useOn);
+  assert(Items::FLINT_AND_STEEL.behaviours().useOn !=
+         Items::FIRE_CHARGE.behaviours().useOn);
+  assert(Items::GLASS_BOTTLE.behaviours().use !=
+         Items::EXPERIENCE_BOTTLE.behaviours().use);
+  assert(Items::SNOWBALL.behaviours().use !=
+         Items::ENDER_PEARL.behaviours().use);
+  assert(Items::ENDER_PEARL.behaviours().use !=
+         Items::EXPERIENCE_BOTTLE.behaviours().use);
+  assert(Items::WIND_CHARGE.behaviours().use !=
+         Items::SNOWBALL.behaviours().use);
+
+  // Unmodeled items remain unbound (nullptr)
+  assert(Items::STONE.behaviours().useOn == nullptr &&
+         Items::STONE.behaviours().use == nullptr);
+  assert(Items::BOW.behaviours().useOn == nullptr &&
+         Items::BOW.behaviours().use == nullptr);
+  assert(Items::SHIELD.behaviours().useOn == nullptr &&
+         Items::SHIELD.behaviours().use == nullptr);
+
+  // 4. End-to-end Item::useOn / Item::use dispatch parity
+  World world;
+  world.loadChunk(0, 0);
+  world.loadChunk(1, 0);
+
+  // Minecart variants via Item::useOn + spawnEntityType
+  const Pos railPos{2, 64, 2};
+  world.setBlock(railPos, Blocks::RAIL.defaultState(), 3);
+  ItemUseOnParams onParams;
+  onParams.clickedPos = railPos;
+  onParams.clickedFace = Direction::Up;
+  onParams.creative = false;
+
+  const std::pair<const Item *, std::string_view> cartVariants[] = {
+      {&Items::MINECART, "minecraft:minecart"},
+      {&Items::CHEST_MINECART, "minecraft:chest_minecart"},
+      {&Items::HOPPER_MINECART, "minecraft:hopper_minecart"},
+      {&Items::TNT_MINECART, "minecraft:tnt_minecart"},
+      {&Items::FURNACE_MINECART, "minecraft:furnace_minecart"},
+  };
+  for (const auto &[cartItem, expectedType] : cartVariants) {
+    ItemStack stack = itemStack(*cartItem, 1);
+    const std::size_t beforeCount = world.entities.size();
+    const auto res = cartItem->useOn(world, stack, onParams);
+    assert(res.outcome == InteractionOutcome::Success);
+    assert(stack.empty());
+    assert(world.entities.size() == beforeCount + 1);
+    assert(world.entities.back()->typeName() == expectedType);
+  }
+  {
+    ItemStack cmdCart = itemStack(Items::COMMAND_BLOCK_MINECART, 1);
+    const auto res = Items::COMMAND_BLOCK_MINECART.useOn(world, cmdCart, onParams);
+    assert(res.outcome == InteractionOutcome::Fail);
+    assert(cmdCart.count == 1);
+  }
+
+  // ItemFrame vs GlowItemFrame via Item::useOn
+  world.setBlock({4, 64, 4}, Blocks::STONE.defaultState(), 3);
+  {
+    ItemStack frameStack = itemStack(Items::ITEM_FRAME, 1);
+    onParams.clickedPos = {4, 64, 4};
+    onParams.clickedFace = Direction::North;
+    const auto res = Items::ITEM_FRAME.useOn(world, frameStack, onParams);
+    assert(res.outcome == InteractionOutcome::Success);
+    assert(frameStack.empty());
+    auto *frame = dynamic_cast<ItemFrame *>(world.entities.back().get());
+    assert(frame != nullptr && !frame->isGlow());
+  }
+  {
+    ItemStack glowStack = itemStack(Items::GLOW_ITEM_FRAME, 1);
+    onParams.clickedPos = {4, 64, 4};
+    onParams.clickedFace = Direction::South;
+    const auto res =
+        Items::GLOW_ITEM_FRAME.useOn(world, glowStack, onParams);
+    assert(res.outcome == InteractionOutcome::Success);
+    assert(glowStack.empty());
+    auto *frame = dynamic_cast<ItemFrame *>(world.entities.back().get());
+    assert(frame != nullptr && frame->isGlow());
+  }
+
+  // FireCharge shrinks stack (unlike FlintAndSteel durability)
+  world.setBlock({6, 64, 4},
+                 Blocks::CAMPFIRE.defaultState().with("lit", "false"), 3);
+  {
+    ItemStack charge = itemStack(Items::FIRE_CHARGE, 2);
+    onParams.clickedPos = {6, 64, 4};
+    onParams.clickedFace = Direction::Up;
+    const auto res = Items::FIRE_CHARGE.useOn(world, charge, onParams);
+    assert(res.outcome == InteractionOutcome::Success);
+    assert(charge.count == 1);
+    assert(world.getBlock({6, 64, 4}).getView("lit") == "true");
+  }
+
+  // Boat vs ChestBoat vs BambooRaft vs BambooChestRaft via Item::use
+  world.setBlock({10, 63, 10}, Blocks::WATER.defaultState(), 3);
+  ItemUseParams airParams;
+  airParams.eyePos = {10.5, 65.62, 10.5};
+  airParams.yaw = 0.0f;
+  airParams.pitch = 90.0f;
+  airParams.creative = false;
+
+  const std::tuple<const Item *, std::string_view, bool> boatCases[] = {
+      {&Items::OAK_BOAT, "minecraft:oak_boat", false},
+      {&Items::OAK_CHEST_BOAT, "minecraft:oak_chest_boat", true},
+      {&Items::BAMBOO_RAFT, "minecraft:bamboo_raft", false},
+      {&Items::BAMBOO_CHEST_RAFT, "minecraft:bamboo_chest_raft", true},
+  };
+  for (const auto &[boatItem, expectedType, expectChest] : boatCases) {
+    ItemStack stack = itemStack(*boatItem, 1);
+    const auto res = boatItem->use(world, stack, airParams);
+    assert(res.outcome == InteractionOutcome::Success);
+    assert(stack.empty());
+    Entity *ent = world.entities.back().get();
+    assert(ent->typeName() == expectedType);
+    const bool isChest = dynamic_cast<ChestBoat *>(ent) != nullptr;
+    const bool isPlain = dynamic_cast<Boat *>(ent) != nullptr;
+    assert(isChest == expectChest && isPlain != expectChest);
+  }
+
+  // Bucket empty/fill (WaterBucket -> Bucket -> WaterBucket -> LavaBucket)
+  world.setBlock({12, 64, 10}, Blocks::STONE.defaultState(), 3);
+  airParams.eyePos = {12.5, 66.62, 10.5};
+  airParams.pitch = 90.0f;
+  {
+    ItemStack waterBucket = itemStack(Items::WATER_BUCKET, 1);
+    const auto res = Items::WATER_BUCKET.use(world, waterBucket, airParams);
+    assert(res.outcome == InteractionOutcome::Success);
+    assert(waterBucket.id == "minecraft:bucket");
+    assert(world.getBlock({12, 65, 10}).is(Blocks::WATER));
+
+    const auto scoopRes = Items::BUCKET.use(world, waterBucket, airParams);
+    assert(scoopRes.outcome == InteractionOutcome::Success);
+    assert(waterBucket.id == "minecraft:water_bucket");
+    assert(world.getBlock({12, 65, 10}).isAir());
+  }
+  {
+    ItemStack lavaBucket = itemStack(Items::LAVA_BUCKET, 1);
+    const auto res = Items::LAVA_BUCKET.use(world, lavaBucket, airParams);
+    assert(res.outcome == InteractionOutcome::Success);
+    assert(lavaBucket.id == "minecraft:bucket");
+    assert(world.getBlock({12, 65, 10}).is(Blocks::LAVA));
+
+    const auto scoopRes = Items::BUCKET.use(world, lavaBucket, airParams);
+    assert(scoopRes.outcome == InteractionOutcome::Success);
+    assert(lavaBucket.id == "minecraft:lava_bucket");
+    assert(world.getBlock({12, 65, 10}).isAir());
+  }
+
+  // LilyPad on water source via Item::use
+  world.setBlock({14, 63, 10}, Blocks::WATER.defaultState(), 3);
+  airParams.eyePos = {14.5, 65.62, 10.5};
+  {
+    ItemStack lily = itemStack(Items::LILY_PAD, 1);
+    const auto res = Items::LILY_PAD.use(world, lily, airParams);
+    assert(res.outcome == InteractionOutcome::Success);
+    assert(lily.empty());
+    assert(world.getBlock({14, 64, 10}).is(Blocks::LILY_PAD));
+  }
+
+  // Throwables (ExperienceBottle + WindCharge) & Food via Item::use
+  auto player =
+      std::make_shared<ServerPlayer>(world, Vec3{8.5, 64.0, 8.5}, "Tester");
+  player->creative = false;
+  player->foodData.foodLevel = 10;
+  player->foodData.saturationLevel = 0.0f;
+  world.addEntity(player);
+  airParams.player = player.get();
+  airParams.pitch = 0.0f;
+  {
+    ItemStack xp = itemStack(Items::EXPERIENCE_BOTTLE, 2);
+    const auto res = Items::EXPERIENCE_BOTTLE.use(world, xp, airParams);
+    assert(res.outcome == InteractionOutcome::Success);
+    assert(xp.count == 1);
+    assert(dynamic_cast<ThrownExperienceBottle *>(
+               world.entities.back().get()) != nullptr);
+
+    ItemStack wind = itemStack(Items::WIND_CHARGE, 2);
+    const auto windRes = Items::WIND_CHARGE.use(world, wind, airParams);
+    assert(windRes.outcome == InteractionOutcome::Success);
+    assert(wind.count == 1);
+    assert(dynamic_cast<WindCharge *>(world.entities.back().get()) !=
+           nullptr);
+    assert(player->cooldowns.isOnCooldown("minecraft:wind_charge"));
+
+    ItemStack food = itemStack(Items::GOLDEN_APPLE, 2);
+    const auto foodRes = Items::GOLDEN_APPLE.use(world, food, airParams);
+    assert(foodRes.outcome == InteractionOutcome::Consume);
+    assert(food.count == 1);
+    assert(player->foodData.foodLevel == 14);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -291,6 +538,7 @@ int main() {
   testItemTagsCompostablesAndFuels();
   testItemStackComponentsAndDrops();
   testItemUseOnAndInAir();
+  testItemBehavioursDispatchTable();
   std::cout << "item_tests passed\n";
   return 0;
 }

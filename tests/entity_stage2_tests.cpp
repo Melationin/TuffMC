@@ -1,6 +1,7 @@
 #include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/level/engine.hpp"
 #include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/entity_codec.hpp"
 #include "redstone/core/nbt.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/level/world_chunk_manager.hpp"
@@ -298,7 +299,7 @@ void testBoatsItemFramesEndCrystalAndXpOrbs() {
   world.setBlock({7, 64, 4},
                  defaultState("comparator").with("facing", "east"), 3);
   auto frame =
-      std::make_shared<ItemFrame>(Pos{9, 64, 4}, Direction::East, false);
+      std::make_shared<ItemFrame>(Pos{9, 64, 4}, Direction::East);
   frame->setFramedItem(world, itemStack("minecraft:diamond", 1));
   world.addEntity(frame);
   assert(frame->getAnalogOutput() == 1);
@@ -479,14 +480,12 @@ void testPhase3VirtualHooksAndMinecartTntRailProtection() {
   player->stopRiding();
   player->boardingCooldown = 0;
 
-  auto raft = std::make_shared<Boat>(world, Vec3{10.5, 64.0, 4.5},
-                                     "minecraft:bamboo_raft",
-                                     "minecraft:bamboo_raft");
+  auto raft = std::make_shared<Raft>(world, Vec3{10.5, 64.0, 4.5});
   world.addEntity(raft);
   Entity &raftBase = *raft;
   assert(raftBase.interact(world, *player));
   assert(player->isPassenger() && player->getVehicle().get() == raft.get());
-  // AbstractBoat::isRaft_ cached member produces 0.25 Y offset vs 0.0 for oak_boat.
+  // Raft overrides rideHeightOffset() to 0.25 vs 0.0 for Boat.
   auto oakBoat = std::make_shared<Boat>(world, Vec3{12.5, 64.0, 4.5},
                                         "minecraft:oak_boat",
                                         "minecraft:oak_boat");
@@ -575,6 +574,134 @@ void testPhase3VirtualHooksAndMinecartTntRailProtection() {
   assert(unprimedCart->isRemoved());
   assert(unprimedWorld.getBlock({9, 64, 8}).isAir());
 }
+
+void testEntityOopHierarchyAndVirtualDispatch() {
+  World world;
+  world.loadChunk(0, 0);
+  buildFloor(world, 63);
+
+  // 1. createMob instantiates exact concrete OOP subclasses.
+  auto slime = createMob(world, "minecraft:slime");
+  auto magma = createMob(world, "minecraft:magma_cube");
+  auto zombie = createMob(world, "minecraft:zombie");
+  auto drowned = createMob(world, "minecraft:drowned");
+  auto spider = createMob(world, "minecraft:spider");
+  auto piglin = createMob(world, "minecraft:piglin");
+  auto trader = createMob(world, "minecraft:wandering_trader");
+  auto cat = createMob(world, "minecraft:cat");
+  auto cow = createMob(world, "minecraft:cow");
+  auto cod = createMob(world, "minecraft:cod");
+  auto squid = createMob(world, "minecraft:squid");
+  auto hoglin = createMob(world, "minecraft:hoglin");
+  auto skeleton = createMob(world, "minecraft:skeleton");
+  auto ghast = createMob(world, "minecraft:ghast");
+
+  assert(dynamic_cast<Slime *>(slime.get()) != nullptr &&
+         dynamic_cast<MagmaCube *>(slime.get()) == nullptr);
+  assert(dynamic_cast<MagmaCube *>(magma.get()) != nullptr);
+  assert(dynamic_cast<Zombie *>(zombie.get()) != nullptr);
+  assert(dynamic_cast<Zombie *>(drowned.get()) != nullptr &&
+         drowned->canBreatheUnderwater() && !zombie->canBreatheUnderwater());
+  assert(dynamic_cast<Spider *>(spider.get()) != nullptr);
+  assert(dynamic_cast<Piglin *>(piglin.get()) != nullptr);
+  assert(dynamic_cast<WanderingTrader *>(trader.get()) != nullptr &&
+         dynamic_cast<AgeableMob *>(trader.get()) != nullptr);
+  assert(dynamic_cast<CatOcelot *>(cat.get()) != nullptr &&
+         dynamic_cast<Animal *>(cat.get()) != nullptr);
+  assert(dynamic_cast<Animal *>(cow.get()) != nullptr &&
+         dynamic_cast<CatOcelot *>(cow.get()) == nullptr);
+  assert(dynamic_cast<WaterAnimal *>(cod.get()) != nullptr &&
+         cod->canBreatheUnderwater());
+  assert(dynamic_cast<AgeableWaterCreature *>(squid.get()) != nullptr &&
+         squid->canBreatheUnderwater());
+  assert(dynamic_cast<AgeableMob *>(hoglin.get()) != nullptr &&
+         dynamic_cast<Animal *>(hoglin.get()) == nullptr &&
+         hoglin->removeWhenFarAway(100000.0));
+  assert(dynamic_cast<Monster *>(skeleton.get()) != nullptr);
+  assert(dynamic_cast<PathfinderMob *>(ghast.get()) == nullptr);
+
+  // 2. Virtual dispatch through Mob & / Entity & base references.
+  Mob &magmaBase = *magma;
+  magmaBase.setSize(4, true);
+  assert(magmaBase.getSize() == 4);
+  assert(std::abs(magmaBase.attributeValue(AttributeId::Armor) - 12.0) < 1e-6);
+
+  Mob &traderBase = *trader;
+  traderBase.setDespawnDelay(2);
+  traderBase.setPos({4.5, 64.0, 4.5});
+  world.addEntity(trader);
+  static_cast<Entity &>(traderBase).tick(world);
+  assert(!traderBase.isRemoved() && traderBase.getDespawnDelay() == 1);
+  static_cast<Entity &>(traderBase).tick(world);
+  assert(traderBase.isRemoved());
+
+  Mob &catBase = *cat;
+  catBase.tickCount = 2400;
+  assert(!catBase.removeWhenFarAway(100000.0));
+  catBase.tickCount = 2401;
+  assert(catBase.removeWhenFarAway(100000.0));
+
+  Mob &piglinBase = *piglin;
+  piglinBase.setBaby(true);
+  assert(piglinBase.entityData().get<bool>(Mob::kDataPiglinBabyId));
+  assert(!piglinBase.entityData().has(Mob::kDataBabyId) ||
+         !piglinBase.entityData().get<bool>(Mob::kDataBabyId));
+
+  // 3. NBT parity: Zombie IsBaby vs AgeableMob Age vs 0-based Slime Size.
+  std::string err;
+  zombie->uuid = {1, 2, 3, 4};
+  zombie->setBaby(true);
+  nbt::Tag zombieNbt = entity_codec::encodeEntityNbt(*zombie, err);
+  assert(zombieNbt.type == 10 && zombieNbt.get("IsBaby") != nullptr &&
+         zombieNbt.get("IsBaby")->number == 1 &&
+         zombieNbt.get("Age") == nullptr);
+
+  cow->uuid = {1, 2, 3, 5};
+  cow->setAge(-500);
+  nbt::Tag cowNbt = entity_codec::encodeEntityNbt(*cow, err);
+  assert(cowNbt.type == 10 && cowNbt.get("Age") != nullptr &&
+         cowNbt.get("Age")->number == -500 &&
+         cowNbt.get("IsBaby") == nullptr);
+
+  slime->uuid = {1, 2, 3, 6};
+  slime->setSize(4, true);
+  nbt::Tag slimeNbt = entity_codec::encodeEntityNbt(*slime, err);
+  assert(slimeNbt.type == 10 && slimeNbt.get("Size") != nullptr &&
+         slimeNbt.get("Size")->number == 3);
+  auto decodedSlime = entity_codec::decodeEntityNbt(world, slimeNbt);
+  assert(decodedSlime.status == entity_codec::DecodeStatus::Ok &&
+         dynamic_cast<Slime *>(decodedSlime.entity.get()) != nullptr &&
+         static_cast<Mob *>(decodedSlime.entity.get())->getSize() == 4);
+
+  // 4. Raft / ChestRaft & GlowItemFrame OOP inheritance and virtual dispatch.
+  auto raftEnt = createEntityById(world, "minecraft:bamboo_raft",
+                                  {6.5, 64.0, 6.5});
+  auto chestRaftEnt = createEntityById(world, "minecraft:bamboo_chest_raft",
+                                       {8.5, 64.0, 6.5});
+  auto *raftPtr = dynamic_cast<Raft *>(raftEnt.get());
+  auto *chestRaftPtr = dynamic_cast<ChestRaft *>(chestRaftEnt.get());
+  assert(raftPtr != nullptr && dynamic_cast<Boat *>(raftPtr) != nullptr);
+  assert(chestRaftPtr != nullptr &&
+         dynamic_cast<ChestBoat *>(chestRaftPtr) != nullptr);
+  ServerPlayer rider(world, {6.5, 64.0, 6.5}, "Rider");
+  assert(std::abs(raftPtr
+                      ->getPassengerAttachmentPoint(rider, rider.dimensions(),
+                                                    1.0f)
+                      .y -
+                  0.25) < 1e-6);
+  assert(std::abs(chestRaftPtr
+                      ->getPassengerAttachmentPoint(rider, rider.dimensions(),
+                                                    1.0f)
+                      .y -
+                  0.25) < 1e-6);
+
+  auto glowEnt = createEntityById(world, "minecraft:glow_item_frame",
+                                  {2.5, 65.0, 2.5});
+  auto *glowPtr = dynamic_cast<GlowItemFrame *>(glowEnt.get());
+  assert(glowPtr != nullptr && dynamic_cast<ItemFrame *>(glowPtr) != nullptr);
+  assert(glowPtr->isGlow());
+  assert(glowPtr->frameItemId() == "minecraft:glow_item_frame");
+}
 } // namespace
 
 int main() {
@@ -584,5 +711,6 @@ int main() {
   testBoatsItemFramesEndCrystalAndXpOrbs();
   testEnderPearlChunkTicketIntegration();
   testPhase3VirtualHooksAndMinecartTntRailProtection();
+  testEntityOopHierarchyAndVirtualDispatch();
   return 0;
 }

@@ -11,9 +11,38 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace redstone {
+
+class Item;
+class LivingEntity;
+class ServerPlayer;
+class World;
+struct ItemUseOnParams;
+struct ItemUseParams;
+struct ItemUseResult;
+
+// 物品静态行为分发表：在注册期由 `detail::bindItemBehaviours` 一次性绑定静态函数指针，
+// 替代运行期 `switch (item->behavior())` 与字符串名称比对，保持 `Item` 零虚表开销。
+struct ItemBehaviours {
+  using UseOnFn = ItemUseResult (*)(World &world, const Item &item,
+                                    ItemStack &stack,
+                                    const ItemUseOnParams &params);
+  using UseFn = ItemUseResult (*)(World &world, const Item &item,
+                                  ItemStack &stack,
+                                  const ItemUseParams &params);
+  // TODO: extend with FinishUsingItemFn / ReleaseUsingFn /
+  // InteractLivingEntityFn / MineBlockFn as remaining vanilla item subclasses
+  // are implemented.
+  UseOnFn useOn = nullptr;
+  UseFn use = nullptr;
+};
+
+namespace detail {
+void bindItemBehaviours(Item &item);
+} // namespace detail
 
 // 物品稀有度（对应原版 Rarity，决定物品名称显示颜色）。
 enum class ItemRarity : std::uint8_t {
@@ -273,10 +302,19 @@ public:
   bool hasTag(std::string_view tag) const;
   bool operator==(const Item &other) const noexcept { return this == &other; }
 
+  const ItemBehaviours &behaviours() const noexcept { return behaviours_; }
+  ItemUseResult useOn(World &world, ItemStack &stack,
+                      const ItemUseOnParams &params) const;
+  ItemUseResult use(World &world, ItemStack &stack,
+                    const ItemUseParams &params) const;
+
 private:
+  friend void detail::bindItemBehaviours(Item &item);
   std::string name_;
   ItemMetadata meta_;
+  ItemBehaviours behaviours_{};
 };
+static_assert(!std::is_polymorphic_v<Item>, "Item must stay zero-vtable");
 
 namespace Items {
 #include "redstone/world/item/items_decl.inc"

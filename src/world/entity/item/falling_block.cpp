@@ -1,0 +1,299 @@
+#include "world/entity/internal.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace redstone {
+namespace {
+
+bool isAnvilBlock(const BlockState &state) {
+  return state.is(Blocks::ANVIL) || state.is(Blocks::CHIPPED_ANVIL) ||
+         state.is(Blocks::DAMAGED_ANVIL);
+}
+
+std::optional<BlockState> damageAnvilState(const BlockState &state) {
+  const std::string facing = state.get("facing", "north");
+  if (state.is(Blocks::ANVIL))
+    return defaultState("chipped_anvil").with("facing", facing);
+  if (state.is(Blocks::CHIPPED_ANVIL))
+    return defaultState("damaged_anvil").with("facing", facing);
+  return std::nullopt;
+}
+
+bool isConcretePowderState(const BlockState &state) {
+  const std::string_view name = state.name();
+  return name.size() > 16 && name.ends_with("_concrete_powder");
+}
+
+BlockState solidifiedConcreteState(const BlockState &powder) {
+  std::string name = powder.name();
+  const auto suffix = name.rfind("_powder");
+  if (suffix != std::string::npos)
+    name.resize(suffix);
+  return BlockState(name);
+}
+
+bool touchesWaterForConcrete(const World &world, Pos pos,
+                             const BlockState &replaced) {
+  if (entity_internal::isWaterFluidState(fluidStateOf(replaced)))
+    return true;
+  for (Direction d : {Direction::Up, Direction::North, Direction::South,
+                      Direction::West, Direction::East}) {
+    const Pos nPos = pos.relative(d);
+    const BlockState nState = world.getBlock(nPos);
+    if (entity_internal::isWaterFluidState(fluidStateOf(nState)))
+      return true;
+  }
+  return false;
+}
+
+void restoreFallingBlockData(World &world, Pos pos, const BlockState &state,
+                             const nbt::Tag &blockData) {
+  if (!state.block().hasBlockEntity())
+    return;
+  if (auto container = world.containerEntity(pos)) {
+    if (const auto *items = blockData.get("Items")) {
+      for (const auto &entry : items->list) {
+        const auto *slotTag = entry.get("Slot");
+        const auto *idTag = entry.get("id");
+        const auto *countTag = entry.get("count");
+        if (!countTag)
+          countTag = entry.get("Count");
+        if (!slotTag || !idTag)
+          continue;
+        const int slot = static_cast<int>(slotTag->number);
+        const int count =
+            countTag ? std::max(1, static_cast<int>(countTag->number)) : 1;
+        if (slot >= 0 && slot < container->containerSize())
+          container->setItem(slot, itemStack(idTag->text, count));
+      }
+      container->setChanged(world);
+    }
+  }
+}
+
+} // namespace
+
+FallingBlockEntity::FallingBlockEntity(World &world, Vec3 pos,
+                                       BlockState state)
+    : Entity("minecraft:falling_block"), blockState(std::move(state)) {
+  blocksBuilding = true;
+  setPos(pos);
+  oldPosition = position;
+  startPos = {static_cast<int>(std::floor(pos.x)),
+              static_cast<int>(std::floor(pos.y)),
+              static_cast<int>(std::floor(pos.z))};
+  entityData_.define(kDataStartPosId, EntityDataSerializer::BlockPos, startPos);
+  (void)world;
+}
+
+void FallingBlockEntity::syncDataFields() {
+  entityData_.set(kDataStartPosId, startPos);
+}
+
+FallingBlockEntity *FallingBlockEntity::fall(World &world, Pos pos,
+                                             const BlockState &state) {
+  BlockState fallen = state;
+  if (fallen.getView("waterlogged", "") == "true")
+    fallen = fallen.with("waterlogged", "false");
+  auto entity = std::make_shared<FallingBlockEntity>(
+      world, Vec3{pos.x + 0.5, double(pos.y), pos.z + 0.5}, fallen);
+  if (isAnvilBlock(fallen)) {
+    entity->setHurtsEntities(2.0f, 40);
+  } else if (fallen.is(Blocks::POINTED_DRIPSTONE)) {
+    entity->setHurtsEntities(6.0f, 40);
+  }
+  world.setBlock(pos,
+                 entity_internal::isWaterFluidState(fluidStateOf(state))
+                     ? defaultState("water")
+                     : airState(),
+                 3);
+  world.addEntity(entity);
+  world.log.push_back({"entity_spawn", pos,
+                       "minecraft:falling_block:" + fallen.name()});
+  return entity.get();
+}
+
+bool FallingBlockEntity::causeFallDamage(World &world, double fallDist,
+                                         float damageMultiplier,
+                                         DamageKind kind) {
+  (void)damageMultiplier;
+  (void)kind;
+  if (!hurtEntities)
+    return false;
+  const int fallDistInt = static_cast<int>(std::ceil(fallDist - 1.0));
+  if (fallDistInt < 0)
+    return false;
+  const float damage = static_cast<float>(std::min(
+      static_cast<int>(std::floor(fallDistInt * fallDamagePerDistance)),
+      fallDamageMax));
+  const DamageKind dmgKind =
+      isAnvilBlock(blockState)
+          ? DamageKind::Anvil
+          : (blockState.is(Blocks::POINTED_DRIPSTONE)
+                 ? DamageKind::FallingStalactite
+                 : DamageKind::FallingBlock);
+  if (damage > 0.0f) {
+    for (Entity *target : world.entitiesIn(boundingBox())) {
+      if (!target || target == this || target->isRemoved() ||
+          !target->isLiving())
+        continue;
+      target->hurt(world, dmgKind, damage);
+    }
+  }
+  if (isAnvilBlock(blockState) && damage > 0.0f &&
+      world.random.nextFloat() < 0.05f + fallDistInt * 0.05f) {
+    if (auto damaged = damageAnvilState(blockState))
+      blockState = *damaged;
+    else
+      cancelDrop = true;
+  }
+  return false;
+}
+
+void FallingBlockEntity::tick(World &world) {
+  if (isAirState(blockState)) {
+    discard();
+    return;
+  }
+  handlePortal(world);
+  ++time;
+  deltaMovement.y -= 0.04;
+  move(world, deltaMovement);
+  applyEffectsFromBlocks(world);
+  if (isRemoved())
+    return;
+  Pos pos{static_cast<int>(std::floor(position.x)),
+          static_cast<int>(std::floor(position.y)),
+          static_cast<int>(std::floor(position.z))};
+  const bool isConcrete = isConcretePowderState(blockState);
+  bool stuckInWater =
+      isConcrete &&
+      entity_internal::isWaterFluidState(fluidStateOf(world.getBlock(pos)));
+  if (isConcrete && deltaMovement.lengthSqr() > 1.0) {
+    const auto hit = world.clipBlock(oldPosition, position, true);
+    if (hit.hit &&
+        entity_internal::isWaterFluidState(fluidStateOf(world.getBlock(hit.pos)))) {
+      pos = hit.pos;
+      stuckInWater = true;
+    }
+  }
+  if (!onGround && !stuckInWater) {
+    if ((time > 100 && (pos.y <= world.minY() || pos.y >= world.maxY())) ||
+        time > 600) {
+      if (dropItem)
+        spawnAtLocation(world, itemStack(blockItem(blockState), 1));
+      discard();
+    }
+  } else {
+    auto current = world.getBlock(pos);
+    deltaMovement = deltaMovement.multiply(0.7, -0.5, 0.7);
+    if (!current.is(Blocks::MOVING_PISTON)) {
+      if (!cancelDrop) {
+        bool mayReplace = isReplaceable(current);
+        bool wouldContinueFalling =
+            isFree(world, world.getBlock(pos.relative(Direction::Down))) &&
+            (!isConcrete || !stuckInWater);
+        bool wouldSurvive =
+            canSurvive(world, pos, blockState) && !wouldContinueFalling;
+        if (mayReplace && wouldSurvive) {
+          BlockState finalState = blockState;
+          if (finalState.getView("waterlogged", "") == "false" &&
+              entity_internal::isWaterFluidState(
+                  fluidStateOf(world.getBlock(pos)))) {
+            finalState = finalState.with("waterlogged", "true");
+          }
+          if (isConcrete && touchesWaterForConcrete(world, pos, current)) {
+            finalState = solidifiedConcreteState(finalState);
+          }
+          if (world.setBlock(pos, finalState, 3)) {
+            if (isAnvilBlock(finalState))
+              world.log.push_back({"anvil_land", pos, finalState.name()});
+            if (blockData.has_value())
+              restoreFallingBlockData(world, pos, finalState, *blockData);
+            if (world.fallingBlockLandObserver)
+              world.fallingBlockLandObserver(id, pos, world.getBlock(pos));
+            discard();
+          } else if (dropItem) {
+            discard();
+            spawnAtLocation(world, itemStack(blockItem(blockState), 1));
+          }
+        } else {
+          discard();
+          if (dropItem)
+            spawnAtLocation(world, itemStack(blockItem(blockState), 1));
+        }
+      } else {
+        if (isAnvilBlock(blockState))
+          world.log.push_back({"anvil_broken", pos, blockState.name()});
+        discard();
+      }
+    }
+  }
+  deltaMovement = deltaMovement * 0.98;
+}
+
+int FallingBlockEntity::addEntityPacketData(BlockStateIdFn stateIdOf,
+                                            const void *ctx) const {
+  return stateIdOf ? stateIdOf(ctx, blockState) : 0;
+}
+
+void FallingBlockEntity::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  addTag(compound, "BlockState", encodeBlockStateTag(blockState));
+  addTag(compound, "Time", intTag(3, time));
+  addTag(compound, "DropItem", intTag(1, dropItem ? 1 : 0));
+  addTag(compound, "HurtEntities", intTag(1, hurtEntities ? 1 : 0));
+  addTag(compound, "FallHurtAmount", realTag(5, fallDamagePerDistance));
+  addTag(compound, "FallHurtMax", intTag(3, fallDamageMax));
+  addTag(compound, "CancelDrop", intTag(1, cancelDrop ? 1 : 0));
+  if (blockData.has_value())
+    addTag(compound, "TileEntityData", *blockData);
+}
+
+void FallingBlockEntity::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  if (const nbt::Tag *bs = field(compound, "BlockState")) {
+    BlockState parsed;
+    if (decodeBlockStateTag(*bs, parsed))
+      blockState = parsed;
+  }
+  if (auto t = integerField(compound, "Time"))
+    time = static_cast<int>(*t);
+  if (auto d = integerField(compound, "DropItem"))
+    dropItem = *d != 0;
+  if (auto c = integerField(compound, "CancelDrop"))
+    cancelDrop = *c != 0;
+  if (auto h = integerField(compound, "HurtEntities"))
+    hurtEntities = *h != 0;
+  if (auto fha = realField(compound, "FallHurtAmount"))
+    fallDamagePerDistance = static_cast<float>(*fha);
+  if (auto fhm = integerField(compound, "FallHurtMax"))
+    fallDamageMax = static_cast<int>(*fhm);
+  if (const nbt::Tag *td = field(compound, "TileEntityData"))
+    blockData = *td;
+}
+
+bool FallingBlockEntity::readAdditionalSaveDataChecked(World &world,
+                                                       const nbt::Tag &compound,
+                                                       bool &unsupported,
+                                                       std::string &error) {
+  (void)world;
+  using namespace entity_nbt;
+  if (const nbt::Tag *bs = field(compound, "BlockState")) {
+    BlockState parsed;
+    if (!decodeBlockStateTag(*bs, parsed)) {
+      unsupported = true;
+      error = "unsupported falling_block BlockState";
+      return false;
+    }
+  }
+  readAdditionalSaveData(compound);
+  return true;
+}
+
+} // namespace redstone

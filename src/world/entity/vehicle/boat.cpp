@@ -111,8 +111,7 @@ bool VehicleEntity::hurt(World &world, DamageKind, float amount) {
 
 AbstractBoat::AbstractBoat(World &world, Vec3 pos, std::string typeName,
                            std::string dropItem)
-    : VehicleEntity(std::move(typeName)), dropItemId_(std::move(dropItem)),
-      isRaft_(this->typeName().ends_with("_raft")) {
+    : VehicleEntity(std::move(typeName)), dropItemId_(std::move(dropItem)) {
   (void)world;
   blocksBuilding = true;
   entityData_.define(kDataPaddleLeftId, EntityDataSerializer::Boolean, false);
@@ -151,9 +150,7 @@ Vec3 AbstractBoat::getPassengerAttachmentPoint(const Entity &passenger,
     offset = (idx == 0) ? 0.2f : -0.6f;
   }
   const double rad = static_cast<double>(yaw) * std::numbers::pi / 180.0;
-  return {-std::sin(rad) * offset,
-          isRaft_ ? 0.25 : 0.0,
-          std::cos(rad) * offset};
+  return {-std::sin(rad) * offset, rideHeightOffset(), std::cos(rad) * offset};
 }
 
 AbstractBoat::Status AbstractBoat::computeStatus(World &world) const {
@@ -335,6 +332,13 @@ ChestBoat::ChestBoat(World &world, Vec3 pos, std::string typeName,
                      std::string dropItem)
     : AbstractBoat(world, pos, std::move(typeName), std::move(dropItem)),
       items_(27) {}
+
+Raft::Raft(World &world, Vec3 pos, std::string typeName, std::string dropItem)
+    : Boat(world, pos, std::move(typeName), std::move(dropItem)) {}
+
+ChestRaft::ChestRaft(World &world, Vec3 pos, std::string typeName,
+                     std::string dropItem)
+    : ChestBoat(world, pos, std::move(typeName), std::move(dropItem)) {}
 
 const ItemStack &ChestBoat::getContainerItem(int slot) const {
   static const ItemStack kEmpty;

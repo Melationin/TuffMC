@@ -122,6 +122,7 @@ Item::Item(std::string name, ItemMetadata meta)
     storage.byId.resize(meta_.id + 1, nullptr);
   storage.byId[meta_.id] = this;
   storage.byName.emplace(name_, this);
+  detail::bindItemBehaviours(*this);
 }
 
 std::string_view Item::shortName() const noexcept {

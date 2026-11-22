@@ -404,6 +404,546 @@ bool tryBoneMealCrop(World &world, Pos pos) {
   return state.block().performBonemeal(world, pos, state);
 }
 
+void applyUseCooldown(const Item &item, ServerPlayer *player) {
+  if (player && item.useCooldownSeconds() > 0.0f) {
+    const int ticks =
+        std::max(1, static_cast<int>(
+                        std::lround(item.useCooldownSeconds() * 20.0f)));
+    player->cooldowns.addCooldown(item.name(), ticks);
+  }
+}
+
+bool placeMinecartEntityOnRail(World &world, Pos railPos,
+                               std::string_view entityTypeId) {
+  if (entityTypeId.empty())
+    return false;
+  const BlockState state = world.getBlock(railPos);
+  if (!isRailBlock(state))
+    return false;
+  const double raised = railShapeIsSlope(railShapeOf(state)) ? 0.5 : 0.0;
+  const Vec3 spawnPos{railPos.x + 0.5, railPos.y + 0.0625 + raised,
+                      railPos.z + 0.5};
+  // TODO: minecraft:command_block_minecart is unmodeled until command block
+  // entity execution is added (createEntityById returns nullptr).
+  auto cart = createEntityById(world, entityTypeId, spawnPos);
+  if (!cart)
+    return false;
+  world.addEntity(std::move(cart));
+  return true;
+}
+
+ItemUseResult axeUseOn(World &world, const Item &, ItemStack &stack,
+                       const ItemUseOnParams &params) {
+  ItemUseResult result;
+  if (params.mainHand && params.offhandBlocksAttacks && !params.secondaryActive)
+    return result;
+  const Pos pos = params.clickedPos;
+  const BlockState clickedState = world.getBlock(pos);
+  std::optional<BlockState> next = blockStateForAxeStrip(clickedState);
+  if (!next)
+    next = blockStateForCopperScrape(clickedState);
+  if (!next)
+    next = blockStateForCopperWaxOff(clickedState);
+  if (!next)
+    return result;
+  world.setBlock(pos, *next, 11);
+  hurtItemOne(stack, params.creative);
+  result.outcome = InteractionOutcome::Success;
+  result.updatedBlocks.push_back(pos);
+  return result;
+}
+
+ItemUseResult shovelUseOn(World &world, const Item &, ItemStack &stack,
+                          const ItemUseOnParams &params) {
+  ItemUseResult result;
+  if (params.clickedFace == Direction::Down)
+    return result;
+  const Pos pos = params.clickedPos;
+  const BlockState clickedState = world.getBlock(pos);
+  std::optional<BlockState> updated;
+  if (clickedState.is(Blocks::GRASS_BLOCK) || clickedState.is(Blocks::DIRT) ||
+      clickedState.is(Blocks::PODZOL) ||
+      clickedState.is(Blocks::COARSE_DIRT) ||
+      clickedState.is(Blocks::MYCELIUM) ||
+      clickedState.is(Blocks::ROOTED_DIRT)) {
+    if (isAirState(world.getBlock(pos.relative(Direction::Up))))
+      updated = Blocks::DIRT_PATH.defaultState();
+  } else if ((clickedState.is(Blocks::CAMPFIRE) ||
+              clickedState.is(Blocks::SOUL_CAMPFIRE)) &&
+             clickedState.getView("lit", "false") == "true") {
+    updated = clickedState.with("lit", "false");
+  }
+  if (!updated)
+    return result;
+  world.setBlock(pos, *updated, 11);
+  hurtItemOne(stack, params.creative);
+  result.outcome = InteractionOutcome::Success;
+  result.updatedBlocks.push_back(pos);
+  return result;
+}
+
+ItemUseResult hoeUseOn(World &world, const Item &, ItemStack &stack,
+                       const ItemUseOnParams &params) {
+  ItemUseResult result;
+  const Pos pos = params.clickedPos;
+  const BlockState clickedState = world.getBlock(pos);
+  std::optional<BlockState> updated;
+  std::optional<std::string_view> droppedItem;
+  const bool airAbove =
+      params.clickedFace != Direction::Down &&
+      isAirState(world.getBlock(pos.relative(Direction::Up)));
+  if ((clickedState.is(Blocks::GRASS_BLOCK) ||
+       clickedState.is(Blocks::DIRT_PATH) || clickedState.is(Blocks::DIRT)) &&
+      airAbove) {
+    updated = Blocks::FARMLAND.defaultState();
+  } else if (clickedState.is(Blocks::COARSE_DIRT) && airAbove) {
+    updated = Blocks::DIRT.defaultState();
+  } else if (clickedState.is(Blocks::ROOTED_DIRT)) {
+    updated = Blocks::DIRT.defaultState();
+    droppedItem = "minecraft:hanging_roots";
+  }
+  if (!updated)
+    return result;
+  world.setBlock(pos, *updated, 11);
+  if (droppedItem) {
+    const Pos rel = pos.relative(params.clickedFace);
+    world.spawnItemAt({rel.x + 0.5, rel.y + 0.5, rel.z + 0.5},
+                      std::string(*droppedItem), 1);
+  }
+  hurtItemOne(stack, params.creative);
+  result.outcome = InteractionOutcome::Success;
+  result.updatedBlocks.push_back(pos);
+  return result;
+}
+
+ItemUseResult honeycombUseOn(World &world, const Item &, ItemStack &stack,
+                             const ItemUseOnParams &params) {
+  ItemUseResult result;
+  const Pos pos = params.clickedPos;
+  const auto waxed = blockStateForCopperWaxOn(world.getBlock(pos));
+  if (!waxed)
+    return result;
+  world.setBlock(pos, *waxed, 11);
+  shrinkOne(stack, params.creative);
+  result.outcome = InteractionOutcome::Success;
+  result.updatedBlocks.push_back(pos);
+  return result;
+}
+
+template <bool IsFlint>
+ItemUseResult flameUseOn(World &world, const Item &, ItemStack &stack,
+                         const ItemUseOnParams &params) {
+  ItemUseResult result;
+  const Pos pos = params.clickedPos;
+  const BlockState clickedState = world.getBlock(pos);
+  auto spend = [&]() {
+    if constexpr (IsFlint)
+      hurtItemOne(stack, params.creative);
+    else
+      shrinkOne(stack, params.creative);
+  };
+  if (canLightFlameTarget(clickedState)) {
+    world.setBlock(pos, clickedState.with("lit", "true"), 11);
+    spend();
+    result.outcome = InteractionOutcome::Success;
+    result.updatedBlocks.push_back(pos);
+    return result;
+  }
+  if (clickedState.is(Blocks::TNT)) {
+    world.primeTntBlock(pos);
+    spend();
+    result.outcome = InteractionOutcome::Success;
+    result.updatedBlocks.push_back(pos);
+    return result;
+  }
+  const Pos rel = pos.relative(params.clickedFace);
+  if (!world.isLoaded(rel) || !isAirState(world.getBlock(rel))) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const bool soul = canSurviveFireAt(world, rel, true);
+  if (soul || canSurviveFireAt(world, rel, false)) {
+    world.setBlock(rel,
+                   soul ? Blocks::SOUL_FIRE.defaultState()
+                        : Blocks::FIRE.defaultState(),
+                   11);
+    spend();
+    result.outcome = InteractionOutcome::Success;
+    result.placedPos = rel;
+    result.updatedBlocks.push_back(rel);
+    return result;
+  }
+  result.outcome = InteractionOutcome::Fail;
+  return result;
+}
+
+ItemUseResult boneMealUseOn(World &world, const Item &, ItemStack &stack,
+                            const ItemUseOnParams &params) {
+  ItemUseResult result;
+  const Pos pos = params.clickedPos;
+  if (tryBoneMealCrop(world, pos)) {
+    shrinkOne(stack, params.creative);
+    result.outcome = InteractionOutcome::Success;
+    result.updatedBlocks.push_back(pos);
+  }
+  return result;
+}
+
+ItemUseResult minecartUseOn(World &world, const Item &item, ItemStack &stack,
+                            const ItemUseOnParams &params) {
+  ItemUseResult result;
+  if (!placeMinecartEntityOnRail(world, params.clickedPos,
+                                 item.spawnEntityType())) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  shrinkOne(stack, params.creative);
+  result.outcome = InteractionOutcome::Success;
+  return result;
+}
+
+ItemUseResult armorStandUseOn(World &world, const Item &, ItemStack &stack,
+                              const ItemUseOnParams &params) {
+  ItemUseResult result;
+  if (params.clickedFace == Direction::Down) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const Pos pos = params.clickedPos;
+  const bool repl = isReplaceable(world.getBlock(pos));
+  const Pos placePos = repl ? pos : pos.relative(params.clickedFace);
+  if (!world.isLoaded(placePos)) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const Pos above = placePos.relative(Direction::Up);
+  if (!isReplaceable(world.getBlock(placePos)) ||
+      !isReplaceable(world.getBlock(above))) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const Vec3 spawnPos{placePos.x + 0.5, static_cast<double>(placePos.y),
+                      placePos.z + 0.5};
+  const EntityType *standType = entityType("minecraft:armor_stand");
+  if (!standType) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const Aabb box = standType->dimensions().makeBoundingBox(spawnPos);
+  if (!world.noCollision(box) || !world.entitiesIn(box).empty()) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  auto stand = std::make_shared<ArmorStand>(world, spawnPos);
+  const float snapYaw =
+      std::floor((wrapDegreesF(params.playerYaw - 180.0f) + 22.5f) / 45.0f) *
+      45.0f;
+  stand->yaw = snapYaw;
+  stand->pitch = 0.0f;
+  world.addEntity(std::move(stand));
+  shrinkOne(stack, params.creative);
+  result.outcome = InteractionOutcome::Success;
+  result.placedPos = placePos;
+  return result;
+}
+
+template <bool Glow>
+ItemUseResult itemFrameUseOn(World &world, const Item &, ItemStack &stack,
+                             const ItemUseOnParams &params) {
+  ItemUseResult result;
+  const Pos attachPos = params.clickedPos.relative(params.clickedFace);
+  if (!world.isLoaded(attachPos)) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  std::shared_ptr<ItemFrame> frame;
+  if constexpr (Glow)
+    frame = std::make_shared<GlowItemFrame>(attachPos, params.clickedFace);
+  else
+    frame = std::make_shared<ItemFrame>(attachPos, params.clickedFace);
+  if (!frame->survives(world)) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  world.addEntity(std::move(frame));
+  shrinkOne(stack, params.creative);
+  result.outcome = InteractionOutcome::Success;
+  result.placedPos = attachPos;
+  return result;
+}
+
+ItemUseResult endCrystalUseOn(World &world, const Item &, ItemStack &stack,
+                              const ItemUseOnParams &params) {
+  ItemUseResult result;
+  const Pos pos = params.clickedPos;
+  const BlockState clickedState = world.getBlock(pos);
+  if (!clickedState.is(Blocks::OBSIDIAN) && !clickedState.is(Blocks::BEDROCK)) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const Pos above = pos.relative(Direction::Up);
+  if (!world.isLoaded(above) || !isAirState(world.getBlock(above))) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const Aabb box{static_cast<double>(above.x), static_cast<double>(above.y),
+                 static_cast<double>(above.z), above.x + 1.0, above.y + 2.0,
+                 above.z + 1.0};
+  if (!world.entitiesIn(box).empty()) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  auto crystal = std::make_shared<EndCrystal>(
+      world, Vec3{above.x + 0.5, static_cast<double>(above.y), above.z + 0.5});
+  crystal->showBottom = false;
+  crystal->syncDataFields();
+  world.addEntity(std::move(crystal));
+  shrinkOne(stack, params.creative);
+  result.outcome = InteractionOutcome::Success;
+  result.placedPos = above;
+  return result;
+}
+
+ItemUseResult solidBucketUseOn(World &world, const Item &item, ItemStack &stack,
+                               const ItemUseOnParams &params) {
+  ItemUseResult result;
+  const Pos pos = params.clickedPos;
+  const BlockState clickedState = world.getBlock(pos);
+  const Pos target =
+      isReplaceable(clickedState) ? pos : pos.relative(params.clickedFace);
+  if (!world.isLoaded(target)) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const BlockState existing = world.getBlock(target);
+  if (!isAirState(existing) && !isReplaceable(existing)) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const Block *block = item.primaryBlock();
+  if (!block) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  world.setBlock(target, block->defaultState(), 11);
+  consumeOrGiveRemainder(world, stack, params.player, params.creative,
+                         "minecraft:bucket");
+  result.outcome = InteractionOutcome::Success;
+  result.placedPos = target;
+  result.updatedBlocks.push_back(target);
+  return result;
+}
+
+ItemUseResult boatUse(World &world, const Item &item, ItemStack &stack,
+                      const ItemUseParams &params) {
+  ItemUseResult result;
+  const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
+                             params.reach, FluidClipMode::Any,
+                             params.canVisitBlock);
+  if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
+    return result;
+  auto boat = createEntityById(world, item.spawnEntityType(), hit.location);
+  if (!boat)
+    return result;
+  boat->yaw = params.yaw;
+  if (!world.noCollision(boat->boundingBox())) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  world.addEntity(std::move(boat));
+  shrinkOne(stack, params.creative);
+  result.outcome = InteractionOutcome::Success;
+  return result;
+}
+
+ItemUseResult placeOnWaterBlockUse(World &world, const Item &item,
+                                   ItemStack &stack,
+                                   const ItemUseParams &params) {
+  ItemUseResult result;
+  const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
+                             params.reach, FluidClipMode::SourceOnly,
+                             params.canVisitBlock);
+  if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
+    return result;
+  const FluidState fs = fluidStateOf(world.getBlock(hit.pos));
+  if (fs.isEmpty() || !Fluids::water().isSame(fs.getType()) || !fs.isSource())
+    return result;
+  const Pos placePos = hit.pos.relative(Direction::Up);
+  if (!world.isLoaded(placePos) || !isAirState(world.getBlock(placePos))) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const Block *block = item.primaryBlock();
+  if (!block)
+    return result;
+  const BlockState placed =
+      applyItemBlockStateComponent(stack, block->defaultState());
+  world.setBlock(placePos, placed, 11);
+  shrinkOne(stack, params.creative);
+  result.outcome = InteractionOutcome::Success;
+  result.placedPos = placePos;
+  result.updatedBlocks.push_back(placePos);
+  return result;
+}
+
+template <typename ProjT, float Power = 1.5f>
+ItemUseResult throwableUse(World &world, const Item &item, ItemStack &stack,
+                           const ItemUseParams &params) {
+  auto proj = std::make_shared<ProjT>();
+  if constexpr (std::is_base_of_v<ThrowableItemProjectile, ProjT>)
+    proj->item = itemStack(stack.id, 1);
+  proj->syncDataFields();
+  if (params.player)
+    proj->setOwner(params.player);
+  proj->setPos(params.eyePos);
+  proj->shootFromRotation(world, params.pitch, params.yaw, 0.0f, Power, 1.0f);
+  world.addEntity(std::move(proj));
+  applyUseCooldown(item, params.player);
+  shrinkOne(stack, params.creative);
+  ItemUseResult result;
+  result.outcome = InteractionOutcome::Success;
+  return result;
+}
+
+ItemUseResult bottleUse(World &world, const Item &, ItemStack &stack,
+                        const ItemUseParams &params) {
+  ItemUseResult result;
+  const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
+                             params.reach, FluidClipMode::SourceOnly,
+                             params.canVisitBlock);
+  if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
+    return result;
+  const FluidState fs = fluidStateOf(world.getBlock(hit.pos));
+  if (fs.isEmpty() || !Fluids::water().isSame(fs.getType()) || !fs.isSource())
+    return result;
+  ItemStack filled = itemStack("minecraft:potion", 1);
+  ItemComponentData comp;
+  comp.potionId = "minecraft:water";
+  filled = withItemComponents(std::move(filled), std::move(comp));
+  if (params.creative) {
+    if (params.creativeGiveItem)
+      params.creativeGiveItem(filled);
+  } else {
+    --stack.count;
+    if (stack.count <= 0)
+      stack = std::move(filled);
+    else if (params.player && params.player->onItemPickup)
+      (void)params.player->onItemPickup(filled);
+  }
+  result.outcome = InteractionOutcome::Success;
+  return result;
+}
+
+ItemUseResult emptyBucketUse(World &world, const Item &, ItemStack &stack,
+                             const ItemUseParams &params) {
+  ItemUseResult result;
+  const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
+                             params.reach, FluidClipMode::SourceOnly,
+                             params.canVisitBlock);
+  if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
+    return result;
+  const BlockState state = world.getBlock(hit.pos);
+  std::string taken;
+  if (state.is(Blocks::POWDER_SNOW)) {
+    taken = "minecraft:powder_snow_bucket";
+    world.setBlock(hit.pos, airState(), 11);
+  } else if (state.block().isLiquidContainer() &&
+             state.block().isWaterloggedHost() && waterloggedOf(state)) {
+    world.setBlock(hit.pos,
+                   state.with(PropertyKind::Waterlogged, std::uint8_t{0}), 3);
+    taken = "minecraft:water_bucket";
+  } else if (isLiquidBlock(state)) {
+    const FluidState fluid = fluidStateOf(state);
+    if (fluid.isSource() && !fluid.isEmpty()) {
+      taken = fluid.is(Fluids::lava()) ? "minecraft:lava_bucket"
+                                       : "minecraft:water_bucket";
+      world.setBlock(hit.pos, airState(), 11);
+    }
+  }
+  if (taken.empty())
+    return result;
+  const ItemStack filled = itemStack(taken, 1);
+  if (params.creative) {
+    if (params.creativeGiveItem)
+      params.creativeGiveItem(filled);
+  } else {
+    --stack.count;
+    if (stack.count <= 0) {
+      stack = filled;
+    } else if (params.player && params.player->onItemPickup) {
+      (void)params.player->onItemPickup(filled);
+    }
+  }
+  result.outcome = InteractionOutcome::Success;
+  result.updatedBlocks.push_back(hit.pos);
+  return result;
+}
+
+template <bool IsLava>
+ItemUseResult fluidBucketUse(World &world, const Item &, ItemStack &stack,
+                             const ItemUseParams &params) {
+  ItemUseResult result;
+  const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
+                             params.reach, FluidClipMode::None,
+                             params.canVisitBlock);
+  if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
+    return result;
+  constexpr bool isWater = !IsLava;
+  const BlockState clickedState = world.getBlock(hit.pos);
+  const Pos initialPos = (isWater && clickedState.block().isLiquidContainer())
+                             ? hit.pos
+                             : hit.pos.relative(hit.face);
+  auto tryEmpty = [&](auto &self, Pos p, bool allowFallback) -> bool {
+    if (!world.isLoaded(p) || (params.canInteract && !params.canInteract(p)))
+      return false;
+    const BlockState s = world.getBlock(p);
+    const bool mayReplace = isReplaceable(s) || !blocksMotion(s);
+    const bool canContainer = isWater && s.block().isLiquidContainer() &&
+                              canPlaceLiquid(s, Fluids::water());
+    const bool canInside =
+        s.isAir() ||
+        ((mayReplace || canContainer) && (!params.sneaking || !allowFallback));
+    if (!canInside)
+      return allowFallback && self(self, hit.pos.relative(hit.face), false);
+    if (isWater && s.block().isLiquidContainer() &&
+        s.block().isWaterloggedHost()) {
+      placeLiquid(world, p, s, fluidStateOf(Blocks::WATER.defaultState()));
+      result.updatedBlocks.push_back(p);
+      return true;
+    }
+    if (!s.isAir() && mayReplace && !isLiquidBlock(s))
+      world.updateOrDestroy(p, s, airState(), 3, 512);
+    const BlockState fluidBlock =
+        (isWater ? Blocks::WATER : Blocks::LAVA).defaultState();
+    const bool ok =
+        world.setBlock(p, fluidBlock, 11) || fluidStateOf(s).isSource();
+    if (ok)
+      result.updatedBlocks.push_back(p);
+    return ok;
+  };
+  const bool emptied = tryEmpty(tryEmpty, initialPos, true);
+  if (std::find(result.updatedBlocks.begin(), result.updatedBlocks.end(),
+                hit.pos) == result.updatedBlocks.end()) {
+    result.updatedBlocks.push_back(hit.pos);
+  }
+  if (emptied) {
+    consumeOrGiveRemainder(world, stack, params.player, params.creative,
+                           "minecraft:bucket");
+    result.outcome = InteractionOutcome::Success;
+    return result;
+  }
+  result.outcome = InteractionOutcome::Fail;
+  return result;
+}
+
+ItemUseResult foodItemUse(World &world, const Item &, ItemStack &stack,
+                          const ItemUseParams &params) {
+  ItemUseResult result;
+  result.outcome =
+      consumeFoodItem(world, stack, params.player, params.creative);
+  return result;
+}
+
 } // namespace
 
 std::optional<BlockState> blockStateForAxeStrip(const BlockState &oldState) {
@@ -449,316 +989,135 @@ BlockState applyItemBlockStateComponent(const ItemStack &stack,
   return placedState;
 }
 
+namespace detail {
+void bindItemBehaviours(Item &item) {
+  auto &b = item.behaviours_;
+
+  switch (item.behavior()) {
+  case ItemBehaviorKind::Axe:
+    b.useOn = &axeUseOn;
+    break;
+  case ItemBehaviorKind::Shovel:
+    b.useOn = &shovelUseOn;
+    break;
+  case ItemBehaviorKind::Hoe:
+    b.useOn = &hoeUseOn;
+    break;
+  case ItemBehaviorKind::Honeycomb:
+    b.useOn = &honeycombUseOn;
+    break;
+  case ItemBehaviorKind::FlintAndSteel:
+    b.useOn = &flameUseOn<true>;
+    break;
+  case ItemBehaviorKind::FireCharge:
+    b.useOn = &flameUseOn<false>;
+    break;
+  case ItemBehaviorKind::BoneMeal:
+    b.useOn = &boneMealUseOn;
+    break;
+  case ItemBehaviorKind::Minecart:
+    b.useOn = &minecartUseOn;
+    break;
+  case ItemBehaviorKind::ArmorStand:
+    b.useOn = &armorStandUseOn;
+    break;
+  case ItemBehaviorKind::ItemFrame:
+    b.useOn = (&item == &Items::GLOW_ITEM_FRAME) ? &itemFrameUseOn<true>
+                                                  : &itemFrameUseOn<false>;
+    break;
+  case ItemBehaviorKind::EndCrystal:
+    b.useOn = &endCrystalUseOn;
+    break;
+  case ItemBehaviorKind::SolidBucket:
+    b.useOn = &solidBucketUseOn;
+    break;
+
+  case ItemBehaviorKind::Boat:
+    b.use = &boatUse;
+    break;
+  case ItemBehaviorKind::PlaceOnWaterBlock:
+    b.use = &placeOnWaterBlockUse;
+    break;
+  case ItemBehaviorKind::Snowball:
+    b.use = &throwableUse<Snowball>;
+    break;
+  case ItemBehaviorKind::Egg:
+    b.use = &throwableUse<ThrownEgg>;
+    break;
+  case ItemBehaviorKind::EnderPearl:
+    b.use = &throwableUse<ThrownEnderpearl>;
+    break;
+  case ItemBehaviorKind::ExperienceBottle:
+    b.use = &throwableUse<ThrownExperienceBottle, 0.7f>;
+    break;
+  case ItemBehaviorKind::WindCharge:
+    b.use = &throwableUse<WindCharge>;
+    break;
+  case ItemBehaviorKind::Bottle:
+    // items_registry.inc classifies ExperienceBottleItem as Bottle due to
+    // substring match; route Items::EXPERIENCE_BOTTLE to throwable dispatch.
+    b.use = (&item == &Items::EXPERIENCE_BOTTLE)
+                ? &throwableUse<ThrownExperienceBottle, 0.7f>
+                : &bottleUse;
+    break;
+  case ItemBehaviorKind::Bucket:
+    if (&item == &Items::BUCKET)
+      b.use = &emptyBucketUse;
+    else if (&item == &Items::WATER_BUCKET)
+      b.use = &fluidBucketUse<false>;
+    else if (&item == &Items::LAVA_BUCKET)
+      b.use = &fluidBucketUse<true>;
+    break;
+
+  default:
+    // TODO: BowItem / CrossbowItem / TridentItem draw/release, ShieldItem
+    // block, SpyglassItem / BrushItem / FishingRodItem / InstrumentItem
+    // continuous use, SpawnEggItem / DyeItem / Potion / FireworkRocket /
+    // MobBucketItem / MilkBucketItem.
+    break;
+  }
+
+  // items_registry.inc classifies PlaceOnWaterBlockItem (lily_pad / frogspawn)
+  // as Block; bind water-surface placement directly by item identity.
+  if (&item == &Items::LILY_PAD || &item == &Items::FROGSPAWN)
+    b.use = &placeOnWaterBlockUse;
+
+  if (!b.use && item.isFood())
+    b.use = &foodItemUse;
+}
+} // namespace detail
+
 bool placeMinecartOnRail(World &world, Pos railPos, std::string_view itemId) {
-  const BlockState state = world.getBlock(railPos);
-  if (!isRailBlock(state))
-    return false;
-  const double raised = railShapeIsSlope(railShapeOf(state)) ? 0.5 : 0.0;
-  const Vec3 spawnPos{railPos.x + 0.5, railPos.y + 0.0625 + raised,
-                      railPos.z + 0.5};
-  if (itemId == "minecraft:minecart") {
-    world.spawnMinecart(spawnPos);
-    return true;
+  const Item *item = itemByName(itemId);
+  return item &&
+         placeMinecartEntityOnRail(world, railPos, item->spawnEntityType());
+}
+
+ItemUseResult Item::useOn(World &world, ItemStack &stack,
+                          const ItemUseOnParams &params) const {
+  if (!behaviours_.useOn)
+    return {};
+  return behaviours_.useOn(world, *this, stack, params);
+}
+
+ItemUseResult Item::use(World &world, ItemStack &stack,
+                        const ItemUseParams &params) const {
+  if (params.player && params.player->cooldowns.isOnCooldown(name_)) {
+    ItemUseResult result;
+    result.outcome = InteractionOutcome::Fail;
+    return result;
   }
-  if (itemId == "minecraft:chest_minecart") {
-    world.addEntity(std::make_shared<MinecartChest>(world, spawnPos));
-    return true;
-  }
-  if (itemId == "minecraft:hopper_minecart") {
-    world.addEntity(std::make_shared<MinecartHopper>(world, spawnPos));
-    return true;
-  }
-  if (itemId == "minecraft:tnt_minecart") {
-    world.addEntity(std::make_shared<MinecartTNT>(world, spawnPos));
-    return true;
-  }
-  if (itemId == "minecraft:furnace_minecart") {
-    world.addEntity(std::make_shared<MinecartFurnace>(world, spawnPos));
-    return true;
-  }
-  // TODO: minecraft:command_block_minecart is unmodeled until command block entity
-  // execution is added.
-  return false;
+  if (!behaviours_.use)
+    return {};
+  return behaviours_.use(world, *this, stack, params);
 }
 
 ItemUseResult useItemOnBlock(World &world, ItemStack &stack,
                              const ItemUseOnParams &params) {
-  ItemUseResult result;
   if (stack.empty())
-    return result;
+    return {};
   const Item *item = stack.item();
-  if (!item)
-    return result;
-
-  const Pos pos = params.clickedPos;
-  const BlockState clickedState = world.getBlock(pos);
-
-  switch (item->behavior()) {
-  case ItemBehaviorKind::Axe: {
-    if (params.mainHand && params.offhandBlocksAttacks && !params.secondaryActive)
-      return result;
-    std::optional<BlockState> next = blockStateForAxeStrip(clickedState);
-    if (!next)
-      next = blockStateForCopperScrape(clickedState);
-    if (!next)
-      next = blockStateForCopperWaxOff(clickedState);
-    if (!next)
-      return result;
-    world.setBlock(pos, *next, 11);
-    hurtItemOne(stack, params.creative);
-    result.outcome = InteractionOutcome::Success;
-    result.updatedBlocks.push_back(pos);
-    return result;
-  }
-
-  case ItemBehaviorKind::Shovel: {
-    if (params.clickedFace == Direction::Down)
-      return result;
-    std::optional<BlockState> updated;
-    if (clickedState.is(Blocks::GRASS_BLOCK) || clickedState.is(Blocks::DIRT) ||
-        clickedState.is(Blocks::PODZOL) ||
-        clickedState.is(Blocks::COARSE_DIRT) ||
-        clickedState.is(Blocks::MYCELIUM) ||
-        clickedState.is(Blocks::ROOTED_DIRT)) {
-      if (isAirState(world.getBlock(pos.relative(Direction::Up))))
-        updated = Blocks::DIRT_PATH.defaultState();
-    } else if ((clickedState.is(Blocks::CAMPFIRE) ||
-                clickedState.is(Blocks::SOUL_CAMPFIRE)) &&
-               clickedState.getView("lit", "false") == "true") {
-      updated = clickedState.with("lit", "false");
-    }
-    if (!updated)
-      return result;
-    world.setBlock(pos, *updated, 11);
-    hurtItemOne(stack, params.creative);
-    result.outcome = InteractionOutcome::Success;
-    result.updatedBlocks.push_back(pos);
-    return result;
-  }
-
-  case ItemBehaviorKind::Hoe: {
-    std::optional<BlockState> updated;
-    std::optional<std::string_view> droppedItem;
-    const bool airAbove =
-        params.clickedFace != Direction::Down &&
-        isAirState(world.getBlock(pos.relative(Direction::Up)));
-    if ((clickedState.is(Blocks::GRASS_BLOCK) ||
-         clickedState.is(Blocks::DIRT_PATH) || clickedState.is(Blocks::DIRT)) &&
-        airAbove) {
-      updated = Blocks::FARMLAND.defaultState();
-    } else if (clickedState.is(Blocks::COARSE_DIRT) && airAbove) {
-      updated = Blocks::DIRT.defaultState();
-    } else if (clickedState.is(Blocks::ROOTED_DIRT)) {
-      updated = Blocks::DIRT.defaultState();
-      droppedItem = "minecraft:hanging_roots";
-    }
-    if (!updated)
-      return result;
-    world.setBlock(pos, *updated, 11);
-    if (droppedItem) {
-      const Pos rel = pos.relative(params.clickedFace);
-      world.spawnItemAt({rel.x + 0.5, rel.y + 0.5, rel.z + 0.5},
-                        std::string(*droppedItem), 1);
-    }
-    hurtItemOne(stack, params.creative);
-    result.outcome = InteractionOutcome::Success;
-    result.updatedBlocks.push_back(pos);
-    return result;
-  }
-
-  case ItemBehaviorKind::Honeycomb: {
-    const auto waxed = blockStateForCopperWaxOn(clickedState);
-    if (!waxed)
-      return result;
-    world.setBlock(pos, *waxed, 11);
-    shrinkOne(stack, params.creative);
-    result.outcome = InteractionOutcome::Success;
-    result.updatedBlocks.push_back(pos);
-    return result;
-  }
-
-  case ItemBehaviorKind::FlintAndSteel:
-  case ItemBehaviorKind::FireCharge: {
-    const bool isFlint = item->behavior() == ItemBehaviorKind::FlintAndSteel;
-    auto spend = [&]() {
-      if (isFlint)
-        hurtItemOne(stack, params.creative);
-      else
-        shrinkOne(stack, params.creative);
-    };
-    if (canLightFlameTarget(clickedState)) {
-      world.setBlock(pos, clickedState.with("lit", "true"), 11);
-      spend();
-      result.outcome = InteractionOutcome::Success;
-      result.updatedBlocks.push_back(pos);
-      return result;
-    }
-    if (clickedState.is(Blocks::TNT)) {
-      world.primeTntBlock(pos);
-      spend();
-      result.outcome = InteractionOutcome::Success;
-      result.updatedBlocks.push_back(pos);
-      return result;
-    }
-    const Pos rel = pos.relative(params.clickedFace);
-    if (!world.isLoaded(rel) || !isAirState(world.getBlock(rel))) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    const bool soul = canSurviveFireAt(world, rel, true);
-    if (soul || canSurviveFireAt(world, rel, false)) {
-      world.setBlock(rel,
-                     soul ? Blocks::SOUL_FIRE.defaultState()
-                          : Blocks::FIRE.defaultState(),
-                     11);
-      spend();
-      result.outcome = InteractionOutcome::Success;
-      result.placedPos = rel;
-      result.updatedBlocks.push_back(rel);
-      return result;
-    }
-    result.outcome = InteractionOutcome::Fail;
-    return result;
-  }
-
-  case ItemBehaviorKind::BoneMeal: {
-    if (tryBoneMealCrop(world, pos)) {
-      shrinkOne(stack, params.creative);
-      result.outcome = InteractionOutcome::Success;
-      result.updatedBlocks.push_back(pos);
-      return result;
-    }
-    return result;
-  }
-
-  case ItemBehaviorKind::Minecart: {
-    if (!isRailBlock(clickedState)) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    if (placeMinecartOnRail(world, pos, item->name())) {
-      shrinkOne(stack, params.creative);
-      result.outcome = InteractionOutcome::Success;
-      return result;
-    }
-    result.outcome = InteractionOutcome::Fail;
-    return result;
-  }
-
-  case ItemBehaviorKind::ArmorStand: {
-    if (params.clickedFace == Direction::Down) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    const bool repl = isReplaceable(clickedState);
-    const Pos placePos = repl ? pos : pos.relative(params.clickedFace);
-    if (!world.isLoaded(placePos)) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    const Pos above = placePos.relative(Direction::Up);
-    if (!isReplaceable(world.getBlock(placePos)) ||
-        !isReplaceable(world.getBlock(above))) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    const Vec3 spawnPos{placePos.x + 0.5, static_cast<double>(placePos.y),
-                        placePos.z + 0.5};
-    const EntityType *standType = entityType("minecraft:armor_stand");
-    if (!standType) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    const Aabb box = standType->dimensions().makeBoundingBox(spawnPos);
-    if (!world.noCollision(box) || !world.entitiesIn(box).empty()) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    auto stand = std::make_shared<ArmorStand>(world, spawnPos);
-    const float snapYaw =
-        std::floor((wrapDegreesF(params.playerYaw - 180.0f) + 22.5f) / 45.0f) *
-        45.0f;
-    stand->yaw = snapYaw;
-    stand->pitch = 0.0f;
-    world.addEntity(std::move(stand));
-    shrinkOne(stack, params.creative);
-    result.outcome = InteractionOutcome::Success;
-    result.placedPos = placePos;
-    return result;
-  }
-
-  case ItemBehaviorKind::ItemFrame: {
-    const Pos attachPos = pos.relative(params.clickedFace);
-    if (!world.isLoaded(attachPos)) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    const bool glow = item->name() == "minecraft:glow_item_frame";
-    auto frame =
-        std::make_shared<ItemFrame>(attachPos, params.clickedFace, glow);
-    if (!frame->survives(world)) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    world.addEntity(std::move(frame));
-    shrinkOne(stack, params.creative);
-    result.outcome = InteractionOutcome::Success;
-    result.placedPos = attachPos;
-    return result;
-  }
-
-  case ItemBehaviorKind::EndCrystal: {
-    if (!clickedState.is(Blocks::OBSIDIAN) && !clickedState.is(Blocks::BEDROCK)) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    const Pos above = pos.relative(Direction::Up);
-    if (!world.isLoaded(above) || !isAirState(world.getBlock(above))) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    const Aabb box{static_cast<double>(above.x), static_cast<double>(above.y),
-                   static_cast<double>(above.z), above.x + 1.0, above.y + 2.0,
-                   above.z + 1.0};
-    if (!world.entitiesIn(box).empty()) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    auto crystal = std::make_shared<EndCrystal>(
-        world, Vec3{above.x + 0.5, static_cast<double>(above.y), above.z + 0.5});
-    crystal->showBottom = false;
-    crystal->syncDataFields();
-    world.addEntity(std::move(crystal));
-    shrinkOne(stack, params.creative);
-    result.outcome = InteractionOutcome::Success;
-    result.placedPos = above;
-    return result;
-  }
-
-  case ItemBehaviorKind::SolidBucket: {
-    const Pos target =
-        isReplaceable(clickedState) ? pos : pos.relative(params.clickedFace);
-    if (!world.isLoaded(target)) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    const BlockState existing = world.getBlock(target);
-    if (!isAirState(existing) && !isReplaceable(existing)) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    world.setBlock(target, Blocks::POWDER_SNOW.defaultState(), 11);
-    consumeOrGiveRemainder(world, stack, params.player, params.creative,
-                           "minecraft:bucket");
-    result.outcome = InteractionOutcome::Success;
-    result.placedPos = target;
-    result.updatedBlocks.push_back(target);
-    return result;
-  }
-
-  default:
-    return result;
-  }
+  return item ? item->useOn(world, stack, params) : ItemUseResult{};
 }
 
 InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
@@ -783,269 +1142,10 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
 
 ItemUseResult useItemInAir(World &world, ItemStack &stack,
                            const ItemUseParams &params) {
-  ItemUseResult result;
   if (stack.empty())
-    return result;
+    return {};
   const Item *item = stack.item();
-  if (!item)
-    return result;
-
-  if (params.player && params.player->cooldowns.isOnCooldown(item->name())) {
-    result.outcome = InteractionOutcome::Fail;
-    return result;
-  }
-
-  auto applyCooldown = [&]() {
-    if (params.player && item->useCooldownSeconds() > 0.0f) {
-      const int ticks =
-          std::max(1, static_cast<int>(std::lround(item->useCooldownSeconds() *
-                                                   20.0f)));
-      params.player->cooldowns.addCooldown(item->name(), ticks);
-    }
-  };
-
-  switch (item->behavior()) {
-  case ItemBehaviorKind::Boat: {
-    const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
-                               params.reach, FluidClipMode::Any,
-                               params.canVisitBlock);
-    if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
-      return result;
-    const bool isChest = item->name().find("_chest_") != std::string::npos;
-    std::shared_ptr<AbstractBoat> boat;
-    if (isChest) {
-      boat = std::make_shared<ChestBoat>(world, hit.location,
-                                         std::string(item->spawnEntityType()),
-                                         item->name());
-    } else {
-      boat = std::make_shared<Boat>(world, hit.location,
-                                    std::string(item->spawnEntityType()),
-                                    item->name());
-    }
-    boat->yaw = params.yaw;
-    if (!world.noCollision(boat->boundingBox())) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    world.addEntity(std::move(boat));
-    shrinkOne(stack, params.creative);
-    result.outcome = InteractionOutcome::Success;
-    return result;
-  }
-
-  case ItemBehaviorKind::PlaceOnWaterBlock: {
-    const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
-                               params.reach, FluidClipMode::SourceOnly,
-                               params.canVisitBlock);
-    if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
-      return result;
-    const BlockState hitState = world.getBlock(hit.pos);
-    const FluidState fs = fluidStateOf(hitState);
-    if (fs.isEmpty() || !Fluids::water().isSame(fs.getType()) ||
-        !fs.isSource()) {
-      return result;
-    }
-    const Pos placePos = hit.pos.relative(Direction::Up);
-    if (!world.isLoaded(placePos) || !isAirState(world.getBlock(placePos))) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    const Block *block = item->primaryBlock();
-    if (!block)
-      return result;
-    BlockState placed = applyItemBlockStateComponent(stack, block->defaultState());
-    world.setBlock(placePos, placed, 11);
-    shrinkOne(stack, params.creative);
-    result.outcome = InteractionOutcome::Success;
-    result.placedPos = placePos;
-    result.updatedBlocks.push_back(placePos);
-    return result;
-  }
-
-  case ItemBehaviorKind::Snowball:
-  case ItemBehaviorKind::Egg:
-  case ItemBehaviorKind::EnderPearl:
-  case ItemBehaviorKind::ExperienceBottle:
-  case ItemBehaviorKind::WindCharge: {
-    std::shared_ptr<Projectile> proj;
-    float power = 1.5f;
-    float inaccuracy = 1.0f;
-    if (item->behavior() == ItemBehaviorKind::Snowball) {
-      auto p = std::make_shared<Snowball>();
-      p->item = itemStack(stack.id, 1);
-      proj = std::move(p);
-    } else if (item->behavior() == ItemBehaviorKind::Egg) {
-      auto p = std::make_shared<ThrownEgg>();
-      p->item = itemStack(stack.id, 1);
-      proj = std::move(p);
-    } else if (item->behavior() == ItemBehaviorKind::EnderPearl) {
-      auto p = std::make_shared<ThrownEnderpearl>();
-      p->item = itemStack(stack.id, 1);
-      proj = std::move(p);
-    } else if (item->behavior() == ItemBehaviorKind::ExperienceBottle) {
-      auto p = std::make_shared<ThrownExperienceBottle>();
-      p->item = itemStack(stack.id, 1);
-      proj = std::move(p);
-      power = 0.7f;
-    } else {
-      proj = std::make_shared<WindCharge>();
-    }
-    proj->syncDataFields();
-    if (params.player)
-      proj->setOwner(params.player);
-    proj->setPos(params.eyePos);
-    proj->shootFromRotation(world, params.pitch, params.yaw, 0.0f, power,
-                            inaccuracy);
-    world.addEntity(std::move(proj));
-    applyCooldown();
-    shrinkOne(stack, params.creative);
-    result.outcome = InteractionOutcome::Success;
-    return result;
-  }
-
-  case ItemBehaviorKind::Bottle: {
-    const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
-                               params.reach, FluidClipMode::SourceOnly,
-                               params.canVisitBlock);
-    if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
-      return result;
-    const FluidState fs = fluidStateOf(world.getBlock(hit.pos));
-    if (!fs.isEmpty() && Fluids::water().isSame(fs.getType()) &&
-        fs.isSource()) {
-      ItemStack filled = itemStack("minecraft:potion", 1);
-      ItemComponentData comp;
-      comp.potionId = "minecraft:water";
-      filled = withItemComponents(std::move(filled), std::move(comp));
-      if (params.creative) {
-        if (params.creativeGiveItem)
-          params.creativeGiveItem(filled);
-      } else {
-        --stack.count;
-        if (stack.count <= 0)
-          stack = std::move(filled);
-        else if (params.player && params.player->onItemPickup)
-          (void)params.player->onItemPickup(filled);
-      }
-      result.outcome = InteractionOutcome::Success;
-      return result;
-    }
-    return result;
-  }
-
-  case ItemBehaviorKind::Bucket: {
-    const bool isEmpty = item->name() == "minecraft:bucket";
-    const RayHit hit =
-        povClip(world, params.eyePos, params.yaw, params.pitch, params.reach,
-                isEmpty ? FluidClipMode::SourceOnly : FluidClipMode::None,
-                params.canVisitBlock);
-    if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
-      return result;
-    if (isEmpty) {
-      const BlockState state = world.getBlock(hit.pos);
-      std::string taken;
-      if (state.is(Blocks::POWDER_SNOW)) {
-        taken = "minecraft:powder_snow_bucket";
-        world.setBlock(hit.pos, airState(), 11);
-      } else if (state.block().isLiquidContainer() &&
-                 state.block().isWaterloggedHost() && waterloggedOf(state)) {
-        world.setBlock(hit.pos,
-                       state.with(PropertyKind::Waterlogged, std::uint8_t{0}),
-                       3);
-        taken = "minecraft:water_bucket";
-      } else if (isLiquidBlock(state)) {
-        const FluidState fluid = fluidStateOf(state);
-        if (fluid.isSource() && !fluid.isEmpty()) {
-          taken = fluid.is(Fluids::lava()) ? "minecraft:lava_bucket"
-                                           : "minecraft:water_bucket";
-          world.setBlock(hit.pos, airState(), 11);
-        }
-      }
-      if (taken.empty())
-        return result;
-      const ItemStack filled = itemStack(taken, 1);
-      if (params.creative) {
-        if (params.creativeGiveItem)
-          params.creativeGiveItem(filled);
-      } else {
-        --stack.count;
-        if (stack.count <= 0) {
-          stack = filled;
-        } else if (params.player && params.player->onItemPickup) {
-          (void)params.player->onItemPickup(filled);
-        }
-      }
-      result.outcome = InteractionOutcome::Success;
-      result.updatedBlocks.push_back(hit.pos);
-      return result;
-    }
-    if (item->name() != "minecraft:water_bucket" &&
-        item->name() != "minecraft:lava_bucket") {
-      // TODO: MobBucketItem / MilkBucketItem consumable remainders
-      if (item->isFood() || !item->useRemainderItem().empty()) {
-        result.outcome =
-            consumeFoodItem(world, stack, params.player, params.creative);
-      }
-      return result;
-    }
-    const bool isWater = item->name() == "minecraft:water_bucket";
-    const BlockState clickedState = world.getBlock(hit.pos);
-    const Pos initialPos = (isWater && clickedState.block().isLiquidContainer())
-                               ? hit.pos
-                               : hit.pos.relative(hit.face);
-    auto tryEmpty = [&](auto &self, Pos p, bool allowFallback) -> bool {
-      if (!world.isLoaded(p) || (params.canInteract && !params.canInteract(p)))
-        return false;
-      const BlockState s = world.getBlock(p);
-      const bool mayReplace = isReplaceable(s) || !blocksMotion(s);
-      const bool canContainer = isWater && s.block().isLiquidContainer() &&
-                                canPlaceLiquid(s, Fluids::water());
-      const bool canInside =
-          s.isAir() || ((mayReplace || canContainer) &&
-                        (!params.sneaking || !allowFallback));
-      if (!canInside)
-        return allowFallback &&
-               self(self, hit.pos.relative(hit.face), false);
-      if (isWater && s.block().isLiquidContainer() &&
-          s.block().isWaterloggedHost()) {
-        placeLiquid(world, p, s, fluidStateOf(defaultState("water")));
-        result.updatedBlocks.push_back(p);
-        return true;
-      }
-      if (!s.isAir() && mayReplace && !isLiquidBlock(s))
-        world.updateOrDestroy(p, s, airState(), 3, 512);
-      const BlockState fluidBlock =
-          defaultState(isWater ? "water" : "lava");
-      const bool ok =
-          world.setBlock(p, fluidBlock, 11) || fluidStateOf(s).isSource();
-      if (ok)
-        result.updatedBlocks.push_back(p);
-      return ok;
-    };
-    const bool emptied = tryEmpty(tryEmpty, initialPos, true);
-    if (std::find(result.updatedBlocks.begin(), result.updatedBlocks.end(),
-                  hit.pos) == result.updatedBlocks.end()) {
-      result.updatedBlocks.push_back(hit.pos);
-    }
-    if (emptied) {
-      consumeOrGiveRemainder(world, stack, params.player, params.creative,
-                             "minecraft:bucket");
-      result.outcome = InteractionOutcome::Success;
-      return result;
-    }
-    result.outcome = InteractionOutcome::Fail;
-    return result;
-  }
-
-  default:
-    if (item->isFood()) {
-      result.outcome =
-          consumeFoodItem(world, stack, params.player, params.creative);
-      return result;
-    }
-    // TODO: BowItem / CrossbowItem / TridentItem draw/release, ShieldItem block,
-    // SpyglassItem / BrushItem / FishingRodItem / InstrumentItem continuous use.
-    return result;
-  }
+  return item ? item->use(world, stack, params) : ItemUseResult{};
 }
 
 } // namespace redstone

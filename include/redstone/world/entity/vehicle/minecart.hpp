@@ -1,0 +1,207 @@
+#pragma once
+/// @file minecart.hpp
+/// @brief 定义矿车实体体系（`Minecart`、`AbstractMinecartContainer`、`MinecartChest`、`MinecartHopper`、`MinecartTNT`、`MinecartFurnace`）。
+
+#include "redstone/world/entity/vehicle/vehicle.hpp"
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace redstone {
+
+/// 矿车基类（`minecraft:minecart`），实现原版铁轨吸附、沿轨分段步进（含新/旧矿车行为）及对生物的拾取/碰撞。
+class Minecart : public VehicleEntity {
+public:
+  static constexpr std::uint8_t kDataCustomDisplayBlockId = 11;
+  static constexpr std::uint8_t kDataDisplayOffsetId = 12;
+
+  explicit Minecart(World &world, Vec3 pos,
+                    std::string typeName = "minecraft:minecart");
+  void tick(World &world) override;
+  bool ignoreExplosion(World &world) const override;
+  bool isPushable() const override { return true; }
+  bool isPickable() const override { return !isRemoved(); }
+  bool canBeCollidedWith() const override { return true; }
+  bool isMinecart() const override { return true; }
+  bool canSerialize() const override { return true; }
+  bool interact(World &world, ServerPlayer &player) override;
+  // 矿车不仅碰撞硬碰撞体，还能碰撞 `isPushable()` 生物；返回 `true` 以告知 `World` 空间查询额外并入 `Pushable` 位平面。
+  bool hasCustomEntityCollision() const override { return true; }
+  bool canCollideWith(const Entity &other) const override {
+    return (other.canBeCollidedWith() || other.isPushable()) &&
+           !isPassengerOfSameVehicle(other);
+  }
+  using Entity::push;
+  void push(Entity &entity) override;
+  bool isRideable() const { return true; }
+  float getBlockSpeedFactor(World &world) const override;
+  Vec3 getPassengerAttachmentPoint(const Entity &passenger,
+                                   EntityDimensions dims,
+                                   float scale) const override;
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
+
+  bool onRails = false;
+  bool flipped = false;
+  bool firstTick = true;
+  double rotationOffset = 0;
+  std::optional<BlockState> customDisplayBlock;
+  int displayOffset = 6;
+
+protected:
+  virtual double maxSpeed(World &world) const;
+  virtual Vec3 naturalSlowdown(World &world, Vec3 movement) const;
+  virtual void activateMinecart(World &world, Pos pos, bool powered);
+  virtual void makeStepAlongTrack(World &world, Pos pos, RailShape shape,
+                                  double &movementLeft);
+  virtual BlockState defaultDisplayBlock() const { return airState(); }
+  std::string dropItemId() const override { return "minecraft:minecart"; }
+
+private:
+  void tickOldBehavior(World &world);
+  void tickNewBehavior(World &world);
+  void moveAlongTrack(World &world);
+  void comeOffTrack(World &world);
+  void pushAndPickupEntities(World &world);
+  Pos currentBlockPosOrRailBelow(World &world) const;
+  std::optional<Vec3> railPos(World &world, double x, double y, double z) const;
+};
+
+/// 带物品栏的矿车抽象基类，负责根据容器填充度计算阻力并实现破坏时清空掉落物。
+class AbstractMinecartContainer : public Minecart, public ContainerEntity {
+public:
+  AbstractMinecartContainer(World &world, Vec3 pos, std::string typeName,
+                            int size);
+  int containerSize() const override { return static_cast<int>(items_.size()); }
+  const ItemStack &getContainerItem(int slot) const override;
+  void setContainerItem(int slot, ItemStack stack) override;
+  ItemStack removeContainerItem(int slot, int count) override;
+  void setContainerChanged(World &world) override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
+
+protected:
+  Vec3 naturalSlowdown(World &world, Vec3 movement) const override;
+  void onDestroyDrop(World &world) override;
+  std::vector<ItemStack> items_;
+};
+
+/// 箱子矿车（`minecraft:chest_minecart`），提供 27 格存储空间并可触发探测铁轨比较器输出。
+class MinecartChest final : public AbstractMinecartContainer {
+public:
+  MinecartChest(World &world, Vec3 pos);
+
+protected:
+  BlockState defaultDisplayBlock() const override {
+    return defaultState("chest");
+  }
+  std::string dropItemId() const override { return "minecraft:chest_minecart"; }
+};
+
+/// 漏斗矿车（`minecraft:hopper_minecart`），受激活铁轨开关控制（`enabled`），
+/// 在沿铁轨推进子步与每刻结束时均会尝试从上方容器或附近掉落物吸取物品。
+class MinecartHopper final : public AbstractMinecartContainer {
+public:
+  MinecartHopper(World &world, Vec3 pos);
+  void tick(World &world) override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
+
+  bool enabled = true;
+
+protected:
+  void activateMinecart(World &world, Pos pos, bool powered) override;
+  void makeStepAlongTrack(World &world, Pos pos, RailShape shape,
+                          double &movementLeft) override;
+  BlockState defaultDisplayBlock() const override {
+    return defaultState("hopper");
+  }
+  std::string dropItemId() const override {
+    return "minecraft:hopper_minecart";
+  }
+
+private:
+  void tryConsumeItems(World &world);
+  bool suckInItems(World &world);
+  /// 本刻内是否已成功吸入过物品：由于 `makeStepAlongTrack` 每次铁轨子步与 `tick` 末尾都会调用
+  /// `tryConsumeItems`，该标志确保漏斗矿车在同一游戏刻内最多完成一次吸取，防止高速多子步重复吞物。
+  bool consumedItemThisFrame_ = false;
+};
+
+/// TNT 矿车（`minecraft:tnt_minecart`），支持激活铁轨引爆（`fuse` 80 刻）以及高速撞击/摔落瞬爆。
+class MinecartTNT final : public Minecart {
+public:
+  MinecartTNT(World &world, Vec3 pos);
+  void tick(World &world) override;
+  bool hurt(World &world, DamageKind kind, float amount) override;
+  bool causeFallDamage(World &world, double fallDistance,
+                       float damageMultiplier, DamageKind kind) override;
+  float getBlockExplosionResistance(const World &world, Pos pos,
+                                    const BlockState &state,
+                                    const FluidState &fluid,
+                                    float resistance) const override;
+  bool shouldBlockExplode(const World &world, Pos pos, const BlockState &state,
+                          float power) const override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
+  void primeFuse();
+  bool isPrimed() const noexcept { return fuse > -1; }
+
+  int fuse = -1;
+  float explosionPowerBase = 4.0f;
+  float explosionSpeedFactor = 1.0f;
+
+protected:
+  void activateMinecart(World &world, Pos pos, bool powered) override;
+  BlockState defaultDisplayBlock() const override {
+    return defaultState("tnt");
+  }
+  std::string dropItemId() const override { return "minecraft:tnt_minecart"; }
+
+private:
+  void explode(World &world, double speedSqr);
+};
+
+/// 动力矿车（`minecraft:furnace_minecart`），消耗燃料（`fuel`）并沿 `pushForce` 方向持续推动列车。
+class MinecartFurnace final : public Minecart {
+public:
+  static constexpr std::uint8_t kDataFuelId = 13;
+
+  MinecartFurnace(World &world, Vec3 pos);
+  void tick(World &world) override;
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
+  bool addFuel(Vec3 interactingPos, const std::string &itemId);
+
+  int fuel = 0;
+  Vec3 pushForce{};
+
+protected:
+  double maxSpeed(World &world) const override;
+  Vec3 naturalSlowdown(World &world, Vec3 movement) const override;
+  BlockState defaultDisplayBlock() const override {
+    return defaultState("furnace");
+  }
+  std::string dropItemId() const override {
+    return "minecraft:furnace_minecart";
+  }
+};
+
+} // namespace redstone

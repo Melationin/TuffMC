@@ -182,6 +182,7 @@ public:
   Entity(const Entity &) = delete;
   Entity &operator=(const Entity &) = delete;
 
+  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual void tick(World &world) = 0;
   virtual bool fireImmune() const;
   virtual bool hurt(World &world, DamageKind kind, float damage);
@@ -190,27 +191,34 @@ public:
                                float damageMultiplier, DamageKind kind);
   virtual void checkFallDamage(World &world, double ya, bool onGroundNow);
   virtual bool ignoreExplosion(World &world) const;
+  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool isPushable() const { return false; }
   virtual bool isPickable() const { return false; }
+  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool canBeCollidedWith() const { return false; }
   virtual bool canCollideWith(const Entity &other) const {
     return other.canBeCollidedWith() && !isPassengerOfSameVehicle(other);
   }
   virtual bool isAlive() const { return !isRemoved(); }
+  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool isLiving() const { return false; }
   virtual bool isSpectator() const { return false; }
   /// 对应 `Entity.checkDespawn`：基类为空实现，`Mob` 覆盖为原版清除规则。
   /// `ServerLevel.tick` 在每个实体的 tick 之前调用它（`ServerLevel.java:420-421`）。
   virtual void checkDespawn(World &world) { (void)world; }
   bool isPlayer() const noexcept { return isPlayer_; }
+  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool isMinecart() const { return false; }
+  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool isItemEntity() const { return false; }
   // 当实体可能与自身 `canBeCollidedWith()` 为假的对象发生硬碰撞时返回 `true`（例如矿车可碰撞 `isPushable()` 的生物）。
   // 该标志用于告知 `World::collectEntityCollisions` / `hasEntityCollision` 额外扫描空间桶中的 `Pushable` 位平面，
   // 从而避免为常规实体平白增加 `Pushable` 过滤分支的开销。
+  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool hasCustomEntityCollision() const { return false; }
   virtual bool isIgnoringBlockTriggers() const { return false; }
   virtual float maxUpStep() const { return 0.0f; }
+  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual EntityDimensions getDimensions(Pose pose) const;
   virtual void syncDataFields() {}
   /// 对应原版 `EntityType.canSerialize` 与当前受管区块持久化白名单：
@@ -242,6 +250,7 @@ public:
     (void)player;
   }
   /// 对应原版 `Entity.getYHeadRot` / `setYHeadRot`（`Entity.java:2905-2910`）：基类恒为 0，`LivingEntity` 覆写独立头部朝向。
+  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual float getYHeadRot() const noexcept { return 0.0f; }
   virtual void setYHeadRot(float value) noexcept { (void)value; }
   /// 对应原版 `Entity.interact`：玩家右键交互实体时回调（矿车与船覆写为骑乘）。
@@ -603,129 +612,6 @@ private:
   PortalProcessState portalProcess_{};
 };
 
-/// 掉落物实体（`minecraft:item`），实现物品物理、合并堆叠、拾取冷却与熔岩/虚空销毁语义。
-// 标记"从存档/托管存储恢复"的构造路径：不消耗 World 随机源。
-struct RestoreFromStorageTag {};
-
-class ItemEntity : public Entity {
-public:
-  static constexpr std::uint8_t kDataItemId = 8;
-
-  ItemEntity(World &world, Vec3 pos, ItemStack stack);
-  ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion);
-  // 恢复路径：yaw/pitch 随后由记录覆盖、bobOffs 仅客户端视觉，因此不掷随机数，
-  // 与 PrimedTnt 的恢复构造保持同一契约——区块加载不得扰动 World 随机序列。
-  ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion,
-             RestoreFromStorageTag restore);
-  void tick(World &world) override;
-  bool fireImmune() const override;
-  bool hurt(World &world, DamageKind kind, float damage) override;
-  void playerTouch(World &world, ServerPlayer &player) override;
-  void setThrower(const Entity *e) {
-    thrower = e ? std::optional<EntityUuid>{e->uuid} : std::nullopt;
-  }
-  void setTarget(std::optional<EntityUuid> target) { owner = target; }
-  bool isItemEntity() const override { return true; }
-  bool isPickable() const override { return true; }
-  bool canSerialize() const override { return true; }
-  double getBlockPosBelowOffset() const override { return 0.999999; }
-  void syncDataFields() override;
-  void addAdditionalSaveData(nbt::Tag &compound) const override;
-  void readAdditionalSaveData(const nbt::Tag &compound) override;
-  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
-                                     bool &unsupported,
-                                     std::string &error) override;
-
-  ItemStack item;
-  int age = 0;
-  int pickupDelay = 0;
-  int health = 5;
-  float bobOffs = 0;
-  std::optional<EntityUuid> thrower;
-  std::optional<EntityUuid> owner;
-
-private:
-  void setFluidMovement(double multiplier);
-  bool isMergable() const;
-  void mergeWithNeighbours(World &world);
-  void tryToMerge(World &world, ItemEntity &other);
-};
-
-/// 已点燃的 TNT 实体（`minecraft:tnt`），维护引信倒计时与爆炸触发。
-class PrimedTnt : public Entity {
-public:
-  static constexpr std::uint8_t kDataFuseId = 8;
-  static constexpr std::uint8_t kDataBlockStateId = 9;
-
-  explicit PrimedTnt(World &world, Vec3 pos);
-  // 存档/托管恢复路径专用构造：直接传入保存的速度向量，因而不会消耗 `World::random` 的点燃随机扰动序列。
-  PrimedTnt(World &world, Vec3 pos, Vec3 motion);
-  void tick(World &world) override;
-  bool fireImmune() const override { return true; }
-  bool isPickable() const override { return !isRemoved(); }
-  bool canSerialize() const override { return true; }
-  void syncDataFields() override;
-  void addAdditionalSaveData(nbt::Tag &compound) const override;
-  void readAdditionalSaveData(const nbt::Tag &compound) override;
-  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
-                                     bool &unsupported,
-                                     std::string &error) override;
-  void setOwner(const LivingEntity *owner);
-  void setOwnerUuid(std::optional<EntityUuid> id) { ownerUuid_ = id; }
-  const std::optional<EntityUuid> &ownerUuid() const noexcept {
-    return ownerUuid_;
-  }
-  LivingEntity *getOwner(World &world) const;
-
-  static constexpr int defaultFuse = 80;
-  int fuse = defaultFuse;
-  float explosionPower = 4.0f;
-  BlockState blockState = defaultState("tnt");
-  bool usedPortal = false;
-
-private:
-  int ownerId_ = 0;
-  std::optional<EntityUuid> ownerUuid_;
-};
-
-/// 下落方块实体（`minecraft:falling_block`），用于沙子、砾石、混凝土粉末、铁砧等方块的重力下落与落地放置/掉落。
-class FallingBlockEntity : public Entity {
-public:
-  static constexpr std::uint8_t kDataStartPosId = 8;
-
-  FallingBlockEntity(World &world, Vec3 pos, BlockState state);
-  static FallingBlockEntity *fall(World &world, Pos pos,
-                                  const BlockState &state);
-  void tick(World &world) override;
-  bool isPickable() const override { return !isRemoved(); }
-  bool canSerialize() const override { return true; }
-  int addEntityPacketData(BlockStateIdFn stateIdOf,
-                          const void *ctx) const override;
-  bool causeFallDamage(World &world, double fallDistance,
-                       float damageMultiplier, DamageKind kind) override;
-  void setHurtsEntities(float damagePerDistance, int damageMax) {
-    hurtEntities = true;
-    fallDamagePerDistance = damagePerDistance;
-    fallDamageMax = damageMax;
-  }
-  void syncDataFields() override;
-  void addAdditionalSaveData(nbt::Tag &compound) const override;
-  void readAdditionalSaveData(const nbt::Tag &compound) override;
-  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
-                                     bool &unsupported,
-                                     std::string &error) override;
-
-  BlockState blockState;
-  int time = 0;
-  bool dropItem = true;
-  bool cancelDrop = false;
-  bool hurtEntities = false;
-  int fallDamageMax = 40;
-  float fallDamagePerDistance = 0;
-  std::optional<nbt::Tag> blockData;
-  Pos startPos;
-};
-
 /// 统一实体工厂注册表：按规范或短资源 ID 构造全部已建模实体（含非 AI 实体与受支持生物）。
 /// `forRestore == true` 时用于存档恢复路径，不消耗 `World::random`。
 std::shared_ptr<Entity> createEntityById(World &world, std::string_view typeId,
@@ -738,9 +624,13 @@ const std::vector<std::string_view> &registeredEntityFactoryIds();
 
 } // namespace redstone
 
+#include "redstone/world/entity/item/item_entity.hpp"
+#include "redstone/world/entity/item/primed_tnt.hpp"
+#include "redstone/world/entity/item/falling_block.hpp"
 #include "redstone/world/entity/decorative_entities.hpp"
 #include "redstone/world/entity/projectiles.hpp"
 #include "redstone/world/entity/vehicles.hpp"
 #include "redstone/world/entity/living_entity.hpp"
+#include "redstone/world/entity/decoration/armor_stand.hpp"
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/player.hpp"

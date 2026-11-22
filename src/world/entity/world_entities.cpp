@@ -251,6 +251,7 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
         if (!other || other == &self)
           continue;
         // Player spectators may be toggled directly without syncSectionPushable.
+        // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
         if (other->isPlayer() && !other->isPushable())
           continue;
         const bool otherPassenger = other->isPassenger();
@@ -560,6 +561,7 @@ void World::tickEntities() {
     const Vec3 previousPosition = entity.position;
     entity.setOldPosAndRot();
     ++entity.tickCount;
+    // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
     entity.tick(*this);
     entity.syncDataFields();
     for (const auto &passenger : entity.getPassengers()) {
@@ -1082,6 +1084,7 @@ void World::collectEntityCollisions(const Entity *source, const Aabb &box,
   if (box.getXsize() < 1.0e-7 || box.getYsize() < 1.0e-7 ||
       box.getZsize() < 1.0e-7)
     return;
+  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   const bool customSource = source != nullptr && source->hasCustomEntityCollision();
   const auto &storage = entityManager_->storage();
   if (storage.totalHardColliders() == 0u &&
@@ -1125,6 +1128,7 @@ bool World::hasEntityCollision(const Entity *source, const Aabb &box) const {
   if (box.getXsize() < 1.0e-7 || box.getYsize() < 1.0e-7 ||
       box.getZsize() < 1.0e-7)
     return false;
+  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   const bool customSource = source != nullptr && source->hasCustomEntityCollision();
   const auto &storage = entityManager_->storage();
   if (storage.totalHardColliders() == 0u &&

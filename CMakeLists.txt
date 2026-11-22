@@ -86,14 +86,24 @@ add_library(redstone_core
   src/world/entity/entity_data.cpp
   src/world/entity/entity_base.cpp
   src/world/entity/inside_block_effects.cpp
-  src/world/entity/simple_entities.cpp
-  src/world/entity/projectiles.cpp
-  src/world/entity/vehicles_boat.cpp
-  src/world/entity/decorative_entities.cpp
+  src/world/entity/item/item_entity.cpp
+  src/world/entity/item/primed_tnt.cpp
+  src/world/entity/item/falling_block.cpp
+  src/world/entity/item/experience_orb.cpp
+  src/world/entity/projectile/projectile.cpp
+  src/world/entity/vehicle/boat.cpp
+  src/world/entity/vehicle/minecart.cpp
+  src/world/entity/decoration/hanging.cpp
+  src/world/entity/decoration/end_crystal.cpp
+  src/world/entity/decoration/armor_stand.cpp
   src/world/entity/living_entity.cpp
   src/world/entity/mob.cpp
-  src/world/entity/armor_stand.cpp
-  src/world/entity/minecart.cpp
+  src/world/entity/mob/pathfinder_mob.cpp
+  src/world/entity/mob/ageable_mob.cpp
+  src/world/entity/mob/water_animal.cpp
+  src/world/entity/mob/npc.cpp
+  src/world/entity/mob/monster.cpp
+  src/world/entity/mob/slime.cpp
   src/world/entity/player.cpp
   src/world/entity/entity_codec_general.cpp
   src/world/entity/entity_section_manager.cpp

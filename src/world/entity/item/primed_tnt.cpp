@@ -1,0 +1,121 @@
+#include "world/entity/internal.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
+
+#include <cmath>
+#include <numbers>
+
+namespace redstone {
+
+PrimedTnt::PrimedTnt(World &world, Vec3 pos) : Entity("minecraft:tnt") {
+  blocksBuilding = true;
+  entityData_.define(kDataFuseId, EntityDataSerializer::Int, fuse);
+  entityData_.define(kDataBlockStateId, EntityDataSerializer::BlockState,
+                     blockState);
+  setPos(pos);
+  double rotation = world.random.nextDouble() * std::numbers::pi * 2.0;
+  setDeltaMovement(-std::sin(rotation) * 0.02, 0.2,
+                   -std::cos(rotation) * 0.02);
+  oldPosition = position;
+}
+
+PrimedTnt::PrimedTnt(World &, Vec3 pos, Vec3 motion)
+    : Entity("minecraft:tnt") {
+  blocksBuilding = true;
+  entityData_.define(kDataFuseId, EntityDataSerializer::Int, fuse);
+  entityData_.define(kDataBlockStateId, EntityDataSerializer::BlockState,
+                     blockState);
+  setPos(pos);
+  setDeltaMovement(motion);
+  oldPosition = position;
+}
+
+void PrimedTnt::syncDataFields() {
+  entityData_.set(kDataFuseId, fuse);
+  entityData_.set(kDataBlockStateId, blockState);
+}
+
+void PrimedTnt::setOwner(const LivingEntity *owner) {
+  if (owner) {
+    ownerId_ = owner->id;
+    ownerUuid_ = owner->uuid;
+  } else {
+    ownerId_ = 0;
+    ownerUuid_.reset();
+  }
+}
+
+LivingEntity *PrimedTnt::getOwner(World &world) const {
+  if (ownerId_ == 0 && !ownerUuid_.has_value())
+    return nullptr;
+  for (const auto &entity : world.entities) {
+    if (!entity || entity->isRemoved())
+      continue;
+    if ((ownerId_ != 0 && entity->id == ownerId_) ||
+        (ownerUuid_.has_value() && entity->uuid == *ownerUuid_)) {
+      return dynamic_cast<LivingEntity *>(entity.get());
+    }
+  }
+  return nullptr;
+}
+
+void PrimedTnt::tick(World &world) {
+  handlePortal(world);
+  deltaMovement.y -= 0.04;
+  move(world, deltaMovement);
+  applyEffectsFromBlocks(world);
+  deltaMovement = deltaMovement * 0.98;
+  if (onGround)
+    deltaMovement = deltaMovement.multiply(0.7, -0.5, 0.7);
+  // World::tickEntities owns both the normal moved notification and the
+  // removal notification after tick(), including a same-tick cross-chunk
+  // disappearance. Notifying here would update the ledger twice.
+  --fuse;
+  if (fuse <= 0) {
+    discard();
+    if (world.tntExplodes)
+      // Entity.getY(0.0625) scales by the TNT's bounding-box height.
+      world.explode(this,
+                    {position.x, position.y + type().height * 0.0625, position.z},
+                    explosionPower, false);
+  }
+}
+
+void PrimedTnt::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  addTag(compound, "fuse", intTag(2, fuse));
+  addTag(compound, "block_state", encodeBlockStateTag(blockState));
+  addTag(compound, "explosion_power", realTag(5, explosionPower));
+}
+
+void PrimedTnt::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  if (auto f = integerField(compound, "fuse"))
+    fuse = static_cast<int>(*f);
+  if (const nbt::Tag *bs = field(compound, "block_state")) {
+    BlockState parsed;
+    if (decodeBlockStateTag(*bs, parsed))
+      blockState = parsed;
+  }
+  if (auto power = realField(compound, "explosion_power"))
+    explosionPower = static_cast<float>(*power);
+}
+
+bool PrimedTnt::readAdditionalSaveDataChecked(World &world,
+                                              const nbt::Tag &compound,
+                                              bool &unsupported,
+                                              std::string &error) {
+  (void)world;
+  using namespace entity_nbt;
+  if (const nbt::Tag *bs = field(compound, "block_state")) {
+    BlockState parsed;
+    if (!decodeBlockStateTag(*bs, parsed)) {
+      unsupported = true;
+      error = "unsupported tnt block_state";
+      return false;
+    }
+  }
+  readAdditionalSaveData(compound);
+  return true;
+}
+
+} // namespace redstone

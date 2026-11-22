@@ -303,6 +303,7 @@ void EntitySectionStorage::addEntity(Entity &entity,
                                      std::uint64_t sectionKey) {
   EntitySectionBucket &bucket = getOrCreateSection(sectionKey);
   const std::size_t index = bucket.size();
+  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   const bool isPushable = entity.isPushable();
   const bool isHardCollider = entity.canBeCollidedWith();
   bucket.append(entity, entity.boundingBox(), !entity.isRemoved(), isPushable,
@@ -506,6 +507,7 @@ void EntitySectionManager::updateEntity(Entity &entity) {
     bucket.boxes[idx] = entity.boundingBox();
     storage_.setFlag(bucket, idx, EntitySectionFlag::Active,
                      !entity.isRemoved());
+    // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
     storage_.setFlag(bucket, idx, EntitySectionFlag::Pushable,
                      entity.isPushable());
     storage_.setFlag(bucket, idx, EntitySectionFlag::HardCollider,

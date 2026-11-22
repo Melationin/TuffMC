@@ -641,7 +641,7 @@ void testGeneralStageE6Codec() {
 
   // Glow ItemFrame, EndCrystal, ExperienceOrb, Arrow, SpectralArrow, EnderPearl.
   auto frame =
-      std::make_shared<ItemFrame>(Pos{2, 65, 2}, Direction::North, true);
+      std::make_shared<GlowItemFrame>(Pos{2, 65, 2}, Direction::North);
   frame->uuid = {13, 23, 33, 43};
   frame->setFramedItem(world, itemStack("minecraft:comparator", 1));
   frame->setRotation(world, 3);
@@ -911,9 +911,7 @@ void testVirtualSaveDataAndEntityFactory() {
             "MinecartFurnace virtual save data round-trip");
   }
   {
-    auto raft = std::make_shared<ChestBoat>(
-        world, Vec3{7.5, 64.0, 5.5}, "minecraft:bamboo_chest_raft",
-        "minecraft:bamboo_chest_raft");
+    auto raft = std::make_shared<ChestRaft>(world, Vec3{7.5, 64.0, 5.5});
     raft->uuid = {107, 1, 1, 1};
     raft->setContainerItem(5, itemStack("minecraft:bamboo", 12));
     auto out = std::dynamic_pointer_cast<ChestBoat>(roundTrip(*raft));
