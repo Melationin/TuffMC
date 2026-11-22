@@ -86,61 +86,38 @@ std::shared_ptr<const LightOpticalTable> defaultLightOpticalTable();
 // 光照工作线程通过原子读取直接借用实时区块段，因此不再需要每区块一份几何镜像。
 struct LightSectionView {
   bool empty = true;
-  // 调色板位宽编码：`0` 表示单值 `single`，`1..7` 表示位打包 `packedWords`，`8` 表示 `cells8`，`16` 表示 `cells16`。
+  // 调色板位宽编码：`0` 表示单值 `single`，`1/2/4/8/16` 统一以 64 位字打包存放在 `packedWords`。
   std::uint8_t bits = 0;
+  std::uint8_t log2Bits = 0;
+  std::uint8_t log2PerWord = 0;
+  std::uint8_t perWordMask = 0;
+  std::uint64_t entryMask = 0;
   BlockState::Id single = 0;
   std::span<const BlockState::Id> palette;
-  std::span<const std::uint8_t> cells8;
-  std::span<const std::uint16_t> cells16;
   std::span<const std::uint64_t> packedWords;
   // 在直读低内存模式下借用实时区块段时，用于延长底层 `SectionStorage` 的生命周期，防止主线程扩容或卸载时悬空。
   std::shared_ptr<const void> storageOwner;
 
-  // 从 64 位紧凑打包数组 `words` 中解包指定 `cell` 对应的调色板索引。
-  static std::uint16_t unpackBits(std::uint8_t bitWidth,
-                                  std::span<const std::uint64_t> words,
-                                  std::size_t cell) noexcept {
-    const std::size_t perWord = std::size_t{64} / bitWidth;
-    const std::size_t wordIndex = cell / perWord;
-    const std::size_t shift = (cell % perWord) * bitWidth;
-    const std::uint64_t mask = (std::uint64_t{1} << bitWidth) - 1u;
-    return static_cast<std::uint16_t>((words[wordIndex] >> shift) & mask);
-  }
-
-  // 非原子读取指定单元的调色板索引。
+  // 非原子读取指定单元的调色板索引（2 的幂位宽无分支移位解包）。
   std::uint16_t paletteIndexAt(std::size_t cell) const noexcept {
-    if (bits == 8)
-      return cells8[cell];
-    if (bits == 16)
-      return cells16[cell];
-    if (bits >= 1 && bits <= 7)
-      return unpackBits(bits, packedWords, cell);
-    return 0;
+    if (bits == 0)
+      return 0;
+    const std::size_t wordIndex = cell >> log2PerWord;
+    const std::size_t shift = (cell & perWordMask) << log2Bits;
+    return static_cast<std::uint16_t>((packedWords[wordIndex] >> shift) &
+                                      entryMask);
   }
 
   // 使用 `std::atomic_ref` 以 `acquire` 语义读取指定单元的调色板索引，供直读模式下工作线程与主线程安全并发访问。
   std::uint16_t atomicPaletteIndexAt(std::size_t cell) const noexcept {
-    if (bits == 8) {
-      auto &slot = const_cast<std::uint8_t &>(cells8[cell]);
-      return std::atomic_ref<std::uint8_t>(slot).load(
-          std::memory_order_acquire);
-    }
-    if (bits == 16) {
-      auto &slot = const_cast<std::uint16_t &>(cells16[cell]);
-      return std::atomic_ref<std::uint16_t>(slot).load(
-          std::memory_order_acquire);
-    }
-    if (bits >= 1 && bits <= 7) {
-      const std::size_t perWord = std::size_t{64} / bits;
-      const std::size_t wordIndex = cell / perWord;
-      const std::size_t shift = (cell % perWord) * bits;
-      const std::uint64_t mask = (std::uint64_t{1} << bits) - 1u;
-      auto &slot = const_cast<std::uint64_t &>(packedWords[wordIndex]);
-      const std::uint64_t word =
-          std::atomic_ref<std::uint64_t>(slot).load(std::memory_order_acquire);
-      return static_cast<std::uint16_t>((word >> shift) & mask);
-    }
-    return 0;
+    if (bits == 0)
+      return 0;
+    const std::size_t wordIndex = cell >> log2PerWord;
+    const std::size_t shift = (cell & perWordMask) << log2Bits;
+    auto &slot = const_cast<std::uint64_t &>(packedWords[wordIndex]);
+    const std::uint64_t word =
+        std::atomic_ref<std::uint64_t>(slot).load(std::memory_order_acquire);
+    return static_cast<std::uint16_t>((word >> shift) & entryMask);
   }
 
   // 在直读模式下原子地读取调色板索引并解析出对应的 `BlockState::Id`。

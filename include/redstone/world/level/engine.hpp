@@ -5,6 +5,7 @@
 #include "redstone/world/level/chunk_map.hpp"
 #include "redstone/world/chunk/chunk_section.hpp"
 #include "redstone/world/level/engine_types.hpp"
+#include "redstone/world/entity/entity_section_manager.hpp"
 #include "redstone/world/light/chunk_input.hpp"
 #include "redstone/world/entity/mob_category.hpp"
 #include "redstone/core/periodic_cleanup.hpp"
@@ -24,104 +25,6 @@ class WorldgenRegistries;
 // S-4 运行期刷怪的跨刻复用容器（定义在 worldgen/natural_spawner.hpp）。
 struct NaturalSpawnScratch;
 } // namespace worldgen
-
-// 实体区段位平面分类标记：用于在 `EntitySectionBucket` 中按类别在位运算层面快速筛选实体。
-enum class EntitySectionFlag : std::uint8_t {
-  Active = 1 << 0,
-  Pushable = 1 << 1,
-  HardCollider = 1 << 2,
-  Minecart = 1 << 3,
-  Item = 1 << 4,
-};
-
-// 按 16x16x16 区块区段组织实体的 SoA（Structure of Arrays）空间桶。
-// 之所以采用平行数组（`entities`、`boxes`）+ 64 位位平面（`BitPlane`），是因为碰撞查询、活体推挤与
-// 特定实体筛选若直接遍历 `Entity*` 指针会因频繁解引用造成大量缓存未命中；
-// 借助位平面按位与 + `std::countr_zero` 跳过不匹配槽位，并仅在连续的 `boxes` 数组相交时才解引用 `Entity*`，可显著加速热路径。
-struct EntitySectionBucket {
-  // 紧凑 64 位位图：区段内实体数 <= 64 时直接内联于 `inlineWord`，完全避免小桶的堆分配；
-  // 超过 64 个实体时再无缝迁移到 `overflowWords`。
-  struct BitPlane {
-    std::uint64_t inlineWord = 0;
-    std::vector<std::uint64_t> overflowWords;
-    std::uint32_t count = 0;
-
-    bool empty() const noexcept { return count == 0; }
-    std::uint64_t wordAt(std::size_t wordIdx) const noexcept {
-      if (overflowWords.empty())
-        return wordIdx == 0 ? inlineWord : 0ull;
-      return wordIdx < overflowWords.size() ? overflowWords[wordIdx] : 0ull;
-    }
-    bool test(std::size_t idx) const noexcept {
-      return ((wordAt(idx >> 6u) >> (idx & 63u)) & 1ull) != 0ull;
-    }
-    void set(std::size_t idx, bool value) noexcept {
-      const std::size_t wordIdx = idx >> 6u;
-      const std::uint64_t mask = 1ull << (idx & 63u);
-      std::uint64_t &word =
-          overflowWords.empty() ? inlineWord : overflowWords[wordIdx];
-      const bool prev = (word & mask) != 0ull;
-      if (prev == value)
-        return;
-      if (value) {
-        word |= mask;
-        ++count;
-      } else {
-        word &= ~mask;
-        --count;
-      }
-    }
-    void pushBack(bool value, std::size_t oldSize);
-    void eraseAt(std::size_t idx, std::size_t oldSize);
-    void clear() noexcept {
-      inlineWord = 0;
-      overflowWords.clear();
-      count = 0;
-    }
-  };
-
-  EntitySectionBucket() = default;
-  ~EntitySectionBucket();
-  EntitySectionBucket(const EntitySectionBucket &) = delete;
-  EntitySectionBucket &operator=(const EntitySectionBucket &) = delete;
-  EntitySectionBucket(EntitySectionBucket &&) = delete;
-  EntitySectionBucket &operator=(EntitySectionBucket &&) = delete;
-
-  std::size_t size() const noexcept { return entities.size(); }
-  std::size_t wordCount() const noexcept {
-    return (entities.size() + 63u) >> 6u;
-  }
-  void setFlag(std::size_t idx, EntitySectionFlag flag, bool value) noexcept {
-    switch (flag) {
-    case EntitySectionFlag::Active:
-      active.set(idx, value);
-      break;
-    case EntitySectionFlag::Pushable:
-      pushable.set(idx, value);
-      break;
-    case EntitySectionFlag::HardCollider:
-      hardCollider.set(idx, value);
-      break;
-    case EntitySectionFlag::Minecart:
-      minecart.set(idx, value);
-      break;
-    case EntitySectionFlag::Item:
-      item.set(idx, value);
-      break;
-    }
-  }
-  void append(Entity &entity, const Aabb &box, bool isActive, bool isPushable,
-              bool isHardCollider, bool isMinecart, bool isItem);
-  void eraseAt(std::size_t idx);
-
-  std::vector<Entity *> entities;
-  std::vector<Aabb> boxes;
-  BitPlane active;
-  BitPlane pushable;
-  BitPlane hardCollider;
-  BitPlane minecart;
-  BitPlane item;
-};
 
 // 单维度世界模拟核心（对应原版 `ServerLevel` / `Level`）：
 // 管理已加载区块、方块读写与各类原版更新链、计划刻、方块事件、方块实体与实体物理。
@@ -226,6 +129,11 @@ public:
   std::map<Pos, BlockState> allBlocks() const;
   int minY() const { return minY_; }
   int maxY() const { return maxY_; }
+  int sectionCount() const { return ((maxY_ - minY_) + 15) / 16; }
+  const BlockSection *loadedSectionAt(Pos p) const;
+  // 按区块坐标 (cx, cz) 一次性抓取 [sy0..sy1] 连续区段指针到 out（供 LocalSectionCache 使用）。
+  void fillSectionColumn(int cx, int cz, int sy0, int sy1,
+                         const BlockSection **out) const noexcept;
   const DimensionTypeSpec &dimension() const noexcept { return dimension_; }
   const std::string &dimensionId() const noexcept { return dimensionId_; }
   void setDimension(DimensionTypeSpec dimension,
@@ -553,8 +461,10 @@ public:
     return visitEntitiesInFlags(box, anyFlagsMask, &visitor, &Dispatch::call);
   }
   const EntitySectionBucket *findEntitySectionBucket(std::uint64_t key) const {
-    auto it = entitySections_.find(key);
-    return it == entitySections_.end() ? nullptr : it->second.get();
+    return entityManager_ ? entityManager_->storage().getSection(key) : nullptr;
+  }
+  const EntitySectionStorage &entitySectionStorage() const noexcept {
+    return entityManager_->storage();
   }
   // 查询区块范围 `[minX,maxX] x [minZ,maxZ]` 全高度内的实体并按实体 ID（生成顺序）排序。
   // 使 `ChunkMap` 追踪器只需扫描玩家可见范围内的区块，而不必遍历整个世界的实体列表。
@@ -933,7 +843,6 @@ private:
     return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
            static_cast<std::uint32_t>(z);
   }
-  int sectionCount() const { return ((maxY_ - minY_) + 15) / 16; }
   int sectionIndex(int y) const { return (y - minY_) >> 4; }
   Chunk *chunkAt(int x, int z);
   const Chunk *chunkAt(int x, int z) const;
@@ -984,7 +893,6 @@ private:
   int lastUpdatedSkyDarken_ = 0;
   std::uint32_t randValue_ = 0x61c88647u;
   int nextRandomBlockIndex();
-  const Section *loadedSectionAt(Pos p) const;
   void addRandomTickingChunk(Chunk &chunk, std::uint64_t key);
   void removeRandomTickingChunk(Chunk &chunk);
   void updateChunkRandomTickMask(Chunk &chunk, std::uint64_t key,
@@ -1009,22 +917,13 @@ private:
   void tickRandomChunkSection(int chunkX, int sectionY, int chunkZ,
                               Section &section, int tickSpeed,
                               RandomTickAccess &access);
-  // 对应原版 `EntitySectionStorage`：以 `SectionPos.asLong` 为键的 16^3 空间分桶；
-  // 每个桶内维护同序的 SoA 实体/包围盒数组与 64 位类型/状态位平面，用于高速过滤可推挤与碰撞实体。
-  std::map<std::uint64_t, std::unique_ptr<EntitySectionBucket>> entitySections_;
+  // 对应原版 `PersistentEntitySectionManager` + `EntitySectionStorage` + `EntityTickList`：
+  // 通过 `unique_ptr` 持有以保证 `World` 移动构造/赋值时地址稳定，实体 `levelCallback_` 无需逐个重绑。
+  std::unique_ptr<EntitySectionManager> entityManager_;
   bool visitEntitiesInFlags(const Aabb &box, std::uint8_t anyFlagsMask,
                             void *ctx, bool (*callback)(void *, Entity &)) const;
-  // 托管存档的区块卸载阻塞索引（按区块统计实体数）：
-  // 将原本每次卸载/持久化判定时的全维度遍历转化为 O(1) 局部查询，并与主表增删路径同步维护。
-  phmap::flat_hash_map<std::uint64_t, std::size_t, ChunkKeyHash>
-      entityCountsByChunk_;
-  std::set<std::array<std::int32_t, 4>> entityUuids_;
-  void entitySectionAdd(Entity &entity);
-  void entitySectionRemove(Entity &entity);
-  void entitySectionUpdate(Entity &entity);
-  friend class PrimedTnt;
+  friend class EntitySectionManager;
   void notifyEntityRemoved(Entity &entity);
-  void broadcastEntityRemovals();
   int minY_, maxY_, maxUpdates_, updateCount_ = 0;
   DimensionTypeSpec dimension_ = overworldDimensionType();
   std::string dimensionId_ = "minecraft:overworld";

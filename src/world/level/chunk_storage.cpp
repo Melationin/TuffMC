@@ -74,8 +74,9 @@ bool decodeGeneratedEntityTags(World &world, std::span<const nbt::Tag> tags,
 } // namespace
 
 World::World(int minY, int maxY, int maxNeighborUpdates)
-    : chunkMap_(std::make_unique<ChunkMap>(this)), minY_(minY), maxY_(maxY),
-      maxUpdates_(maxNeighborUpdates),
+    : chunkMap_(std::make_unique<ChunkMap>(this)),
+      entityManager_(std::make_unique<EntitySectionManager>(this)), minY_(minY),
+      maxY_(maxY), maxUpdates_(maxNeighborUpdates),
       tickQueue_(std::make_unique<BlockTickQueue>()),
       fluidTickQueue_(std::make_unique<FluidTickQueue>()),
       poiStorage_(std::make_unique<PoiStorage>(minY, maxY)),
@@ -217,6 +218,7 @@ World::~World() {
   if (chunkMap_)
     chunkMap_->disableWorldGen();
   chunkMap_.reset();
+  entityManager_.reset();
 }
 World::World(World &&other) noexcept
     : log(std::move(other.log)),
@@ -327,9 +329,7 @@ World::World(World &&other) noexcept
       baseSkyLightLevel_(other.baseSkyLightLevel_),
       lastUpdatedSkyDarken_(other.lastUpdatedSkyDarken_),
       randValue_(other.randValue_),
-      entitySections_(std::move(other.entitySections_)),
-      entityCountsByChunk_(std::move(other.entityCountsByChunk_)),
-      entityUuids_(std::move(other.entityUuids_)),
+      entityManager_(std::move(other.entityManager_)),
       minY_(other.minY_),
       maxY_(other.maxY_),
       maxUpdates_(other.maxUpdates_),
@@ -367,6 +367,8 @@ World::World(World &&other) noexcept
       explosionTargets_(std::move(other.explosionTargets_)) {
   if (chunkMap_)
     chunkMap_->rebindWorld(this);
+  if (entityManager_)
+    entityManager_->rebindWorld(this);
   blockReadCache_.reset();
 }
 World &World::operator=(World &&other) noexcept {
@@ -529,22 +531,28 @@ bool World::installManagedChunk(
     for (const auto &entity : itemEntities) {
       if (!entity)
         throw std::logic_error("null persisted item entity");
-      if (!entityUuids_.insert(entity->uuid).second)
+      if (entityManager_->hasUuid(entity->uuid))
         throw std::logic_error("duplicate entity UUID during install");
       entity->id = allocateEntityId();
       entity->removalObserved_ = false;
       entities.push_back(entity);
-      entitySectionAdd(*entity);
+      if (!entityManager_->registerEntity(*entity)) {
+        entities.pop_back();
+        throw std::logic_error("duplicate entity UUID during install");
+      }
     }
     for (const auto &entity : tntEntities) {
       if (!entity)
         throw std::logic_error("null persisted tnt entity");
-      if (!entityUuids_.insert(entity->uuid).second)
+      if (entityManager_->hasUuid(entity->uuid))
         throw std::logic_error("duplicate entity UUID during install");
       entity->id = allocateEntityId();
       entity->removalObserved_ = false;
       entities.push_back(entity);
-      entitySectionAdd(*entity);
+      if (!entityManager_->registerEntity(*entity)) {
+        entities.pop_back();
+        throw std::logic_error("duplicate entity UUID during install");
+      }
     }
     // 生成期已通过 ChunkMap 提交过光照登记：直接接管同一 ChunkHolder 的直读源，只对齐代次。
     const bool lightAlreadySubmitted =
@@ -568,8 +576,7 @@ bool World::installManagedChunk(
       if (!entity ||
           std::find(entities.begin(), entities.end(), entity) == entities.end())
         continue;
-      entityUuids_.erase(entity->uuid);
-      entitySectionRemove(*entity);
+      entityManager_->detachEntity(*entity);
       std::erase(entities, entity);
     }
     if (!chunk->blockEntities.empty()) {
@@ -760,7 +767,7 @@ bool World::managedChunkTransientUnloadState(
 bool World::managedChunkPersistenceState(int x, int z,
                                          std::string &reason) const {
   const std::uint64_t key = chunkKey(x, z);
-  if (entityCountsByChunk_.contains(key)) {
+  if (entityManager_->hasNonPlayerEntitiesInChunk(key)) {
     for (const Entity *entity : entitiesInSectionRange(x, x, z, z)) {
       const bool supportedMob =
           dynamic_cast<const Mob *>(entity) != nullptr &&
@@ -849,8 +856,7 @@ bool World::removeManagedChunk(int x, int z, std::string &error,
   const std::vector<Entity *> chunkEntities =
       entitiesInSectionRange(x, x, z, z);
   for (Entity *entity : chunkEntities) {
-    entityUuids_.erase(entity->uuid);
-    entitySectionRemove(*entity);
+    entityManager_->detachEntity(*entity);
     std::erase_if(entities, [entity](const std::shared_ptr<Entity> &owned) {
       return owned.get() == entity;
     });
@@ -1221,6 +1227,22 @@ void World::primeHeightmaps(int chunkX, int chunkZ) {
       highestSectionPosition, [this, chunkX, chunkZ](int x, int y, int z) {
         return getBlock({chunkX * 16 + x, y, chunkZ * 16 + z});
       });
+}
+void World::fillSectionColumn(int cx, int cz, int sy0, int sy1,
+                              const BlockSection **out) const noexcept {
+  const int count = sy1 - sy0 + 1;
+  const Chunk *c = chunkAtCached(cx, cz);
+  if (!c) {
+    for (int i = 0; i < count; ++i)
+      out[i] = nullptr;
+    return;
+  }
+  const int total = sectionCount();
+  for (int i = 0; i < count; ++i) {
+    const int sy = sy0 + i;
+    out[i] = (sy >= 0 && sy < total) ? &c->sections[static_cast<std::size_t>(sy)]
+                                     : nullptr;
+  }
 }
 const World::Section *World::loadedSectionAt(Pos p) const {
   if (p.y < minY_ || p.y >= maxY_)

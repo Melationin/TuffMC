@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "redstone/world/chunk/local_section_cache.hpp"
 #include "redstone/world/item/item.hpp"
 
 namespace redstone {
@@ -137,9 +138,15 @@ void Entity::setSharedFlag(int flag, bool value) {
   entityData_.set(kDataSharedFlagsId, next);
 }
 void Entity::discard() {
+  if (removed_)
+    return;
   removed_ = true;
   unRide();
-  syncSectionRemoval();
+  if (levelCallback_ != nullptr) {
+    EntitySectionManager *cb = levelCallback_;
+    levelCallback_ = nullptr;
+    cb->onEntityRemove(*this);
+  }
 }
 bool Entity::fireImmune() const { return type_->fireImmune; }
 bool Entity::hurt(World &, DamageKind, float) { return false; }
@@ -186,7 +193,15 @@ double Entity::distanceToSqr(const Vec3 &to) const {
 }
 void Entity::setPos(double x, double y, double z) {
   position = {x, y, z};
-  syncSectionBoundingBox();
+  if (sectionBucket_ != nullptr) {
+    const std::uint64_t newKey = entitySectionKey(position);
+    if (newKey == entitySection) {
+      if (entitySectionIndex < sectionBucket_->boxes.size())
+        sectionBucket_->boxes[entitySectionIndex] = boundingBox();
+    } else if (levelCallback_ != nullptr) {
+      levelCallback_->onEntityMove(*this, newKey);
+    }
+  }
 }
 void Entity::kill(World &) { discard(); }
 void Entity::checkBelowWorld(World &world) {
@@ -504,8 +519,19 @@ Vec3 Entity::collide(World &world, Vec3 movement) {
 
   auto &entityColliders = entityColliders_;
   entityColliders.clear();
-  world.collectEntityCollisions(this, box.expandTowards(movement),
-                                entityColliders);
+  const Aabb swept = box.expandTowards(movement);
+  world.collectEntityCollisions(this, swept, entityColliders);
+  if (entityColliders.empty() && !world.hasMovingPistons()) {
+    const int x0 = floorToInt(swept.minX) - 1;
+    const int y0 = floorToInt(swept.minY) - 1;
+    const int z0 = floorToInt(swept.minZ) - 1;
+    const int x1 = floorToInt(swept.maxX) + 1;
+    const int y1 = floorToInt(swept.maxY) + 1;
+    const int z1 = floorToInt(swept.maxZ) + 1;
+    const LocalSectionCache<2, 2, 2> cache(world, x0, y0, z0);
+    if (cache.isAllAirInBox(x0, y0, z0, x1, y1, z1))
+      return {mx, my, mz};
+  }
 
   auto resolveAxis = [&](int axis, const Aabb &curBox, double dist) -> double {
     if (dist == 0.0)

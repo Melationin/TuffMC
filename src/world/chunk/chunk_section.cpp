@@ -14,9 +14,11 @@ unsigned biomeBitsForPaletteSize(std::size_t size) noexcept {
 }
 
 std::uint8_t nextSectionBitsForWidth(std::uint8_t bits) noexcept {
-  if (bits < 7)
-    return static_cast<std::uint8_t>(bits + 1);
-  if (bits == 7)
+  if (bits < 2)
+    return 2;
+  if (bits < 4)
+    return 4;
+  if (bits < 8)
     return 8;
   return 16;
 }
@@ -54,28 +56,17 @@ void updateSectionCounters(
 
 std::shared_ptr<SectionStorage>
 makeSectionStorageForBits(std::uint8_t bits) {
-  switch (bits) {
-  case 1:
+  if (bits <= 1)
     return std::make_shared<SectionStoragePacked<1>>();
-  case 2:
+  if (bits <= 2)
     return std::make_shared<SectionStoragePacked<2>>();
-  case 3:
-    return std::make_shared<SectionStoragePacked<3>>();
-  case 4:
+  if (bits <= 4)
     return std::make_shared<SectionStoragePacked<4>>();
-  case 5:
-    return std::make_shared<SectionStoragePacked<5>>();
-  case 6:
-    return std::make_shared<SectionStoragePacked<6>>();
-  case 7:
-    return std::make_shared<SectionStoragePacked<7>>();
-  case 8:
+  if (bits <= 8)
     return std::make_shared<SectionStorage8>();
-  case 16:
+  if (bits <= 16)
     return std::make_shared<SectionStorage16>();
-  default:
-    return nullptr;
-  }
+  return nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -259,16 +250,6 @@ bool BiomePaletteContainer::unpack(std::span<const std::string> palette,
 // ---------------------------------------------------------------------------
 // Section
 // ---------------------------------------------------------------------------
-BlockState::Id BlockSection::get(int index) const {
-  const SectionStorage *base = storage.get();
-  if (!base)
-    return single;
-  const auto cell = static_cast<std::size_t>(index);
-  return visitSectionStorage(base, [cell](const auto *block) {
-    return block->palette[block->indexAt(cell)];
-  });
-}
-
 bool BlockSection::tryGetRandomlyTicking(int index, BlockState::Id &outId) const {
   const SectionStorage *base = storage.get();
   if (!base) {
@@ -277,14 +258,11 @@ bool BlockSection::tryGetRandomlyTicking(int index, BlockState::Id &outId) const
     outId = single;
     return true;
   }
-  const auto cell = static_cast<std::size_t>(index);
-  return visitSectionStorage(base, [cell, &outId](const auto *block) {
-    const auto idx = block->indexAt(cell);
-    if (!block->paletteTicking[idx])
-      return false;
-    outId = block->palette[idx];
-    return true;
-  });
+  const std::uint16_t idx = base->indexAt(static_cast<std::size_t>(index));
+  if (!base->paletteTickingPtr[idx])
+    return false;
+  outId = base->palettePtr[idx];
+  return true;
 }
 
 BlockSection BlockSection::share() const {

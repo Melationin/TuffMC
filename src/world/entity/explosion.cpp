@@ -1,5 +1,6 @@
 #include "world/entity/internal.hpp"
 #include "redstone/world/block/random_tick.hpp"
+#include "redstone/world/chunk/local_section_cache.hpp"
 
 namespace redstone {
 namespace {
@@ -13,6 +14,329 @@ LivingEntity *indirectExplosionSource(World &world, Entity *source) {
   if (auto *proj = dynamic_cast<Projectile *>(source))
     return dynamic_cast<LivingEntity *>(proj->getOwner(world));
   return nullptr;
+}
+inline std::uint8_t classifyBlock2Bit(BlockState::Id stateId) noexcept {
+  if (stateId == 0)
+    return 0;
+  const BlockCollisionKind kind = stateCollisionKindId(stateId);
+  if (kind == BlockCollisionKind::FullCube)
+    return 3;
+  if (kind == BlockCollisionKind::Empty)
+    return BlockState::fromId(stateId).isAir() ? 0 : 1;
+  return 2;
+}
+
+// 仅用于 radius <= 4.0f 爆炸的 2-bit 局部方块粗分类缓存（栈上 4.5 KB，零堆分配，不污染 World）：
+// 0 = 空气, 1 = 无碰撞但非空（花/草/水/红石线等）, 2 = 不完整/动态方块, 3 = 完整方块。
+// 每条 X 行（24 格 × 2 bit = 48 bit）打包进 1 个 uint64_t，天然支持按行位与剪枝（bit1 = 是否有碰撞）。
+struct Explosion2BitCache {
+  static constexpr int kSide = 24;
+  static constexpr std::uint64_t kCollidableBits = 0xAAAAAAAAAAAAAAAAull;
+
+  int x0 = 0, y0 = 0, z0 = 0;
+  bool valid = false;
+  bool allLoaded = true;
+  bool anyNonAir = false;
+  bool anyCollidable = false;
+  std::array<std::uint64_t, kSide * kSide> rows{};
+
+  template <int NX, int NY, int NZ>
+  void build(const LocalSectionCache<NX, NY, NZ> &secCache, Vec3 center,
+             int worldMinY, int worldMaxY) {
+    x0 = floorToInt(center.x) - (kSide / 2);
+    y0 = floorToInt(center.y) - (kSide / 2);
+    z0 = floorToInt(center.z) - (kSide / 2);
+    valid = true;
+    const int x1 = x0 + kSide - 1;
+    const int y1 = y0 + kSide - 1;
+    const int z1 = z0 + kSide - 1;
+    if (y0 < worldMinY || y1 >= worldMaxY)
+      allLoaded = false;
+    const int cy0 = std::max(y0, worldMinY);
+    const int cy1 = std::min(y1, worldMaxY - 1);
+    if (cy0 > cy1)
+      return;
+
+    const int sx0 = x0 >> 4, sx1 = x1 >> 4;
+    const int sy0 = (cy0 - worldMinY) >> 4, sy1 = (cy1 - worldMinY) >> 4;
+    const int sz0 = z0 >> 4, sz1 = z1 >> 4;
+    for (int sx = sx0; sx <= sx1; ++sx) {
+      const int bx = sx << 4;
+      const int lx0 = std::max(0, x0 - bx);
+      const int lx1 = std::min(15, x1 - bx);
+      for (int sz = sz0; sz <= sz1; ++sz) {
+        const int bz = sz << 4;
+        const int lz0 = std::max(0, z0 - bz);
+        const int lz1 = std::min(15, z1 - bz);
+        for (int sy = sy0; sy <= sy1; ++sy) {
+          const int by = worldMinY + (sy << 4);
+          const BlockSection *sec = secCache.sectionAt(bx, by, bz);
+          if (!sec) {
+            allLoaded = false;
+            continue;
+          }
+          if (sec->hasOnlyAir())
+            continue;
+          const int ly0 = std::max(0, cy0 - by);
+          const int ly1 = std::min(15, cy1 - by);
+          const SectionStorage *st = sec->storage.get();
+          if (!st) {
+            const std::uint8_t k = classifyBlock2Bit(sec->single);
+            if (k == 0)
+              continue;
+            anyNonAir = true;
+            if ((k & 2u) != 0u)
+              anyCollidable = true;
+            std::uint64_t rowBits = 0;
+            for (int lx = lx0; lx <= lx1; ++lx)
+              rowBits |= (std::uint64_t{k} << ((bx + lx - x0) * 2));
+            for (int ly = ly0; ly <= ly1; ++ly) {
+              const int ry = (by + ly - y0) * kSide;
+              for (int lz = lz0; lz <= lz1; ++lz)
+                rows[static_cast<std::size_t>(ry + (bz + lz - z0))] |= rowBits;
+            }
+            continue;
+          }
+          std::array<std::uint8_t, 256> smallKind{};
+          std::vector<std::uint8_t> largeKind;
+          std::uint8_t *pKind = smallKind.data();
+          if (st->paletteSize > smallKind.size()) {
+            largeKind.resize(st->paletteSize);
+            pKind = largeKind.data();
+          }
+          bool secNonAir = false;
+          for (std::uint16_t pi = 0; pi < st->paletteSize; ++pi) {
+            const std::uint8_t k = classifyBlock2Bit(st->palettePtr[pi]);
+            pKind[pi] = k;
+            if (k != 0)
+              secNonAir = true;
+            if ((k & 2u) != 0u)
+              anyCollidable = true;
+          }
+          if (!secNonAir)
+            continue;
+          anyNonAir = true;
+          for (int ly = ly0; ly <= ly1; ++ly) {
+            const int ry = (by + ly - y0) * kSide;
+            const int yOff = ly << 8;
+            for (int lz = lz0; lz <= lz1; ++lz) {
+              const int rowOff = yOff | (lz << 4);
+              std::uint64_t rowBits = 0;
+              for (int lx = lx0; lx <= lx1; ++lx) {
+                const std::uint8_t k =
+                    pKind[st->indexAt(static_cast<std::size_t>(rowOff | lx))];
+                if (k != 0)
+                  rowBits |= (std::uint64_t{k} << ((bx + lx - x0) * 2));
+              }
+              if (rowBits != 0)
+                rows[static_cast<std::size_t>(ry + (bz + lz - z0))] |= rowBits;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  bool contains(int x, int y, int z) const noexcept {
+    return static_cast<unsigned>(x - x0) < static_cast<unsigned>(kSide) &&
+           static_cast<unsigned>(y - y0) < static_cast<unsigned>(kSide) &&
+           static_cast<unsigned>(z - z0) < static_cast<unsigned>(kSide);
+  }
+
+  std::uint8_t get(int x, int y, int z) const noexcept {
+    const std::size_t r = static_cast<std::size_t>((y - y0) * kSide + (z - z0));
+    return static_cast<std::uint8_t>((rows[r] >> ((x - x0) * 2)) & 3u);
+  }
+
+  bool hasNoCollidableInBox(int bx0, int by0, int bz0, int bx1, int by1,
+                            int bz1) const noexcept {
+    if (bx0 > bx1 || by0 > by1 || bz0 > bz1)
+      return true;
+    if (!contains(bx0, by0, bz0) || !contains(bx1, by1, bz1))
+      return false;
+    if (!anyCollidable)
+      return true;
+    const int width = bx1 - bx0 + 1;
+    const std::uint64_t xMask =
+        (((std::uint64_t{1} << (width * 2)) - 1u) << ((bx0 - x0) * 2)) &
+        kCollidableBits;
+    for (int y = by0; y <= by1; ++y) {
+      const std::size_t ry = static_cast<std::size_t>((y - y0) * kSide);
+      for (int z = bz0; z <= bz1; ++z) {
+        if ((rows[ry + static_cast<std::size_t>(z - z0)] & xMask) != 0u)
+          return false;
+      }
+    }
+    return true;
+  }
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::noinline]]
+#endif
+bool hitComplexCell(World &world, Vec3 from, Vec3 to, Pos pos,
+                    BlockState::Id stateId) {
+  const BlockState state = BlockState::fromId(stateId);
+  VoxelShape moving;
+  const VoxelShape &shape = shapeAt(world, pos, state, moving);
+  for (const auto &b : shape) {
+    if (clipSegmentBox(from, to, b.x0 / 16.0 + pos.x, b.y0 / 16.0 + pos.y,
+                       b.z0 / 16.0 + pos.z, b.x1 / 16.0 + pos.x,
+                       b.y1 / 16.0 + pos.y, b.z1 / 16.0 + pos.z))
+      return true;
+  }
+  return false;
+}
+
+inline bool clipUnitBoxFast(Vec3 from, double invX, double invY, double invZ,
+                            bool smallX, bool smallY, bool smallZ, int x, int y,
+                            int z) noexcept {
+  double tMin = 0.0, tMax = 1.0;
+  auto axis = [&](double start, double inv, bool small, double minB,
+                  double maxB) noexcept {
+    if (small)
+      return start >= minB && start <= maxB;
+    double t1 = (minB - start) * inv;
+    double t2 = (maxB - start) * inv;
+    if (t1 > t2)
+      std::swap(t1, t2);
+    tMin = std::max(tMin, t1);
+    tMax = std::min(tMax, t2);
+    return tMin <= tMax;
+  };
+  return axis(from.x, invX, smallX, x, x + 1.0) &&
+         axis(from.y, invY, smallY, y, y + 1.0) &&
+         axis(from.z, invZ, smallZ, z, z + 1.0);
+}
+
+template <int NX, int NY, int NZ>
+bool clipWithCache(World &world, Vec3 from, Vec3 to,
+                   const LocalSectionCache<NX, NY, NZ> &cache,
+                   const Explosion2BitCache *grid2b) {
+  const double rawX = to.x - from.x;
+  const double rawY = to.y - from.y;
+  const double rawZ = to.z - from.z;
+  const bool smallX = std::abs(rawX) < 1.0e-7;
+  const bool smallY = std::abs(rawY) < 1.0e-7;
+  const bool smallZ = std::abs(rawZ) < 1.0e-7;
+  const double invX = smallX ? 0.0 : 1.0 / rawX;
+  const double invY = smallY ? 0.0 : 1.0 / rawY;
+  const double invZ = smallZ ? 0.0 : 1.0 / rawZ;
+  const double fromX = from.x - rawX * 1.0e-7;
+  const double fromY = from.y - rawY * 1.0e-7;
+  const double fromZ = from.z - rawZ * 1.0e-7;
+  const double toX = to.x + rawX * 1.0e-7;
+  const double toY = to.y + rawY * 1.0e-7;
+  const double toZ = to.z + rawZ * 1.0e-7;
+
+  const auto hits = [&](int x, int y, int z) -> bool {
+    if (grid2b && grid2b->contains(x, y, z)) {
+      const std::uint8_t code = grid2b->get(x, y, z);
+      if ((code & 2u) == 0u) // 0=空气, 1=无碰撞非空
+        return false;
+      if (code == 3u) // 3=完整方块
+        return clipUnitBoxFast(from, invX, invY, invZ, smallX, smallY, smallZ,
+                               x, y, z);
+      // 2=不完整/动态方块
+      const BlockState::Id stateId = cache.getStateId(x, y, z);
+      return stateId != 0 && hitComplexCell(world, from, to, {x, y, z}, stateId);
+    }
+    const BlockSection *sec = cache.sectionAt(x, y, z);
+    if (!sec || sec->hasOnlyAir())
+      return false;
+    const BlockState::Id stateId =
+        sec->get(((y & 15) << 8) | ((z & 15) << 4) | (x & 15));
+    if (stateId == 0)
+      return false;
+    const BlockCollisionKind kind = stateCollisionKindId(stateId);
+    if (kind == BlockCollisionKind::Empty)
+      return false;
+    if (kind == BlockCollisionKind::FullCube)
+      return clipUnitBoxFast(from, invX, invY, invZ, smallX, smallY, smallZ, x,
+                             y, z);
+    return hitComplexCell(world, from, to, {x, y, z}, stateId);
+  };
+
+  int cellX = floorToInt(fromX);
+  int cellY = floorToInt(fromY);
+  int cellZ = floorToInt(fromZ);
+  if (hits(cellX, cellY, cellZ))
+    return true;
+
+  const double dx = toX - fromX;
+  const double dy = toY - fromY;
+  const double dz = toZ - fromZ;
+  const int stepX = dx == 0.0 ? 0 : (dx > 0.0 ? 1 : -1);
+  const int stepY = dy == 0.0 ? 0 : (dy > 0.0 ? 1 : -1);
+  const int stepZ = dz == 0.0 ? 0 : (dz > 0.0 ? 1 : -1);
+  const double deltaX =
+      stepX == 0 ? std::numeric_limits<double>::max() : stepX / dx;
+  const double deltaY =
+      stepY == 0 ? std::numeric_limits<double>::max() : stepY / dy;
+  const double deltaZ =
+      stepZ == 0 ? std::numeric_limits<double>::max() : stepZ / dz;
+  const double fracX = fromX - std::floor(fromX);
+  const double fracY = fromY - std::floor(fromY);
+  const double fracZ = fromZ - std::floor(fromZ);
+  double nextX = deltaX * (stepX > 0 ? 1.0 - fracX : fracX);
+  double nextY = deltaY * (stepY > 0 ? 1.0 - fracY : fracY);
+  double nextZ = deltaZ * (stepZ > 0 ? 1.0 - fracZ : fracZ);
+
+  while (nextX <= 1.0 || nextY <= 1.0 || nextZ <= 1.0) {
+    if (nextX < nextY) {
+      if (nextX < nextZ) {
+        cellX += stepX;
+        nextX += deltaX;
+      } else {
+        cellZ += stepZ;
+        nextZ += deltaZ;
+      }
+    } else if (nextY < nextZ) {
+      cellY += stepY;
+      nextY += deltaY;
+    } else {
+      cellZ += stepZ;
+      nextZ += deltaZ;
+    }
+    if (hits(cellX, cellY, cellZ))
+      return true;
+  }
+  return false;
+}
+template <int NX, int NY, int NZ>
+double seenPercent(World &world, Vec3 center, Entity &entity,
+                   const LocalSectionCache<NX, NY, NZ> &cache,
+                   const Explosion2BitCache *grid2b) {
+  Aabb bb = entity.boundingBox();
+  double xs = 1.0 / ((bb.maxX - bb.minX) * 2.0 + 1.0);
+  double ys = 1.0 / ((bb.maxY - bb.minY) * 2.0 + 1.0);
+  double zs = 1.0 / ((bb.maxZ - bb.minZ) * 2.0 + 1.0);
+  double xOffset = (1.0 - std::floor(1.0 / xs) * xs) / 2.0;
+  double zOffset = (1.0 - std::floor(1.0 / zs) * zs) / 2.0;
+  if (xs < 0 || ys < 0 || zs < 0)
+    return 0;
+  const int bx0 = floorToInt(std::min(center.x, bb.minX + xOffset) - 1.0e-4);
+  const int by0 = floorToInt(std::min(center.y, bb.minY) - 1.0e-4);
+  const int bz0 = floorToInt(std::min(center.z, bb.minZ + zOffset) - 1.0e-4);
+  const int bx1 = floorToInt(std::max(center.x, bb.maxX + xOffset) + 1.0e-4);
+  const int by1 = floorToInt(std::max(center.y, bb.maxY) + 1.0e-4);
+  const int bz1 = floorToInt(std::max(center.z, bb.maxZ + zOffset) + 1.0e-4);
+  if (grid2b ? grid2b->hasNoCollidableInBox(bx0, by0, bz0, bx1, by1, bz1)
+             : cache.isAllAirInBox(bx0, by0, bz0, bx1, by1, bz1)) {
+    return 1.0;
+  }
+  int hits = 0, count = 0;
+  for (double xx = 0; xx <= 1.0; xx += xs)
+    for (double yy = 0; yy <= 1.0; yy += ys)
+      for (double zz = 0; zz <= 1.0; zz += zs) {
+        Vec3 from{bb.minX + xx * (bb.maxX - bb.minX) + xOffset,
+                  bb.minY + yy * (bb.maxY - bb.minY),
+                  bb.minZ + zz * (bb.maxZ - bb.minZ) + zOffset};
+        if (!clipWithCache(world, from, center, cache, grid2b))
+          ++hits;
+        ++count;
+      }
+  return count ? static_cast<double>(hits) / count : 0;
 }
 double seenPercent(World &world, Vec3 center, Entity &entity) {
   Aabb bb = entity.boundingBox();
@@ -98,103 +422,160 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.y)) &
             0xFFFull);
   };
-  for (const auto &step : explosionSteps()) {
-    const double stepX = step.x;
-    const double stepY = step.y;
-    const double stepZ = step.z;
-    double remainingPower = radius * (0.7f + random.nextFloat() * 0.6f);
-    double xp = center.x, yp = center.y, zp = center.z;
-    // A 0.3 step usually stays inside the same block. Reuse the previous
-    // block's resistance and air flags instead of probing the cache again
-    // (lithium's prevX/prevY/prevZ shortcut).
-    int prevX = std::numeric_limits<int>::min();
-    int prevY = std::numeric_limits<int>::min();
-    int prevZ = std::numeric_limits<int>::min();
-    float prevResistance = 0.0f;
-    bool prevAir = true;
-    bool prevFluid = false;
-    while (remainingPower > 0) {
-      const int blockX = floorToInt(xp);
-      const int blockY = floorToInt(yp);
-      const int blockZ = floorToInt(zp);
-      const bool sameBlock =
-          blockX == prevX && blockY == prevY && blockZ == prevZ;
-      if (!sameBlock) {
-        const Pos pos{blockX, blockY, blockZ};
-        const std::uint64_t key = blockKey(pos);
-        ExplosionCacheEntry &cached =
-            blockCache[(key * 0x9E3779B97F4A7C15ull) >> kBlockCacheShift];
-        if (cached.generation != generation || cached.key != key) {
-          ++explosionStats.probes;
-          const auto state = getBlock(pos);
-          const bool fluid = isLiquidBlock(state) || waterloggedOf(state);
-          const float blast = static_cast<float>(std::max(
-              static_cast<double>(blockMetadata(state).explosionResistance),
-              fluid ? 100.0 : 0.0));
-          cached.key = key;
-          cached.generation = generation;
-          cached.air = state.isAir();
-          cached.fluid = fluid;
-          // Cache the per-step loss, (resistance + 0.3) * 0.3.
-          cached.resistance = (blast + 0.3f) * 0.3f;
-          cached.loaded = isLoaded(pos);
+  Explosion2BitCache grid2b;
+  {
+    const double blockReach =
+        radius > 0.0f
+            ? (std::floor((static_cast<double>(radius) * 1.300001) /
+                          0.22500001) +
+               2.0) *
+                  0.3
+            : 0.0;
+    const double cacheReach =
+        std::max(blockReach, static_cast<double>(radius) * 2.0 + 2.0);
+    const LocalSectionCache<4, 4, 4> sectionCache(
+        *this, floorToInt(center.x - cacheReach),
+        floorToInt(center.y - cacheReach), floorToInt(center.z - cacheReach));
+    if (radius > 0.0f && radius <= 4.0f && !sectionCache.isAllAir())
+      grid2b.build(sectionCache, center, minY_, maxY_);
+    const Explosion2BitCache *grid2bPtr = grid2b.valid ? &grid2b : nullptr;
+    const auto &steps = explosionSteps();
+    const bool blockBoxAllAir =
+        !fire &&
+        ((grid2bPtr && !grid2bPtr->anyNonAir) ||
+         sectionCache.isAllAirInBox(
+             floorToInt(center.x - blockReach),
+             floorToInt(center.y - blockReach),
+             floorToInt(center.z - blockReach),
+             floorToInt(center.x + blockReach),
+             floorToInt(center.y + blockReach),
+             floorToInt(center.z + blockReach)));
+    if (blockBoxAllAir || radius <= 0.0f) {
+      for (std::size_t i = 0; i < steps.size(); ++i)
+        (void)random.nextFloat();
+    } else {
+      for (const auto &step : steps) {
+        const double stepX = step.x;
+        const double stepY = step.y;
+        const double stepZ = step.z;
+        double remainingPower = radius * (0.7f + random.nextFloat() * 0.6f);
+        double xp = center.x, yp = center.y, zp = center.z;
+        // A 0.3 step usually stays inside the same block. Reuse the previous
+        // block's resistance and air flags instead of probing the cache again
+        // (lithium's prevX/prevY/prevZ shortcut).
+        int prevX = std::numeric_limits<int>::min();
+        int prevY = std::numeric_limits<int>::min();
+        int prevZ = std::numeric_limits<int>::min();
+        float prevResistance = 0.0f;
+        bool prevAir = true;
+        bool prevFluid = false;
+        while (remainingPower > 0) {
+          const int blockX = floorToInt(xp);
+          const int blockY = floorToInt(yp);
+          const int blockZ = floorToInt(zp);
+          const bool sameBlock =
+              blockX == prevX && blockY == prevY && blockZ == prevZ;
+          if (!sameBlock) {
+            if (grid2bPtr && grid2bPtr->allLoaded &&
+                grid2bPtr->contains(blockX, blockY, blockZ) &&
+                grid2bPtr->get(blockX, blockY, blockZ) == 0u) {
+              prevX = blockX;
+              prevY = blockY;
+              prevZ = blockZ;
+              prevResistance = 0.0f;
+              prevAir = true;
+              prevFluid = false;
+            } else {
+              const Pos pos{blockX, blockY, blockZ};
+              const std::uint64_t key = blockKey(pos);
+              ExplosionCacheEntry &cached =
+                  blockCache[(key * 0x9E3779B97F4A7C15ull) >> kBlockCacheShift];
+              if (cached.generation != generation || cached.key != key) {
+                ++explosionStats.probes;
+                const BlockSection *sec =
+                    sectionCache.sectionAt(blockX, blockY, blockZ);
+                const bool loaded = (sec != nullptr);
+                const BlockState state =
+                    (loaded && !sec->hasOnlyAir())
+                        ? BlockState::fromId(sec->get(((blockY & 15) << 8) |
+                                                      ((blockZ & 15) << 4) |
+                                                      (blockX & 15)))
+                        : airState();
+                const bool fluid = isLiquidBlock(state) || waterloggedOf(state);
+                const float blast = static_cast<float>(std::max(
+                    static_cast<double>(blockMetadata(state).explosionResistance),
+                    fluid ? 100.0 : 0.0));
+                cached.key = key;
+                cached.generation = generation;
+                cached.air = state.isAir();
+                cached.fluid = fluid;
+                // Cache the per-step loss, (resistance + 0.3) * 0.3.
+                cached.resistance = (blast + 0.3f) * 0.3f;
+                cached.loaded = loaded;
+              }
+              if (!cached.loaded)
+                break;
+              prevX = blockX;
+              prevY = blockY;
+              prevZ = blockZ;
+              prevResistance = cached.resistance;
+              prevAir = cached.air;
+              prevFluid = cached.fluid;
+            }
+          }
+          if (!prevAir || prevFluid)
+            remainingPower -= prevResistance;
+          // Lithium "skip air": when fire == false, air positions are never
+          // destroyed by interactWithBlocks. When fire == true, air positions must
+          // enter toBlow so createFire can ignite above solid-render blocks.
+          if (!sameBlock && remainingPower > 0 && (!prevAir || fire)) {
+            ++explosionStats.candidates;
+            toBlow.push_back({blockX, blockY, blockZ});
+          }
+          xp += stepX;
+          yp += stepY;
+          zp += stepZ;
+          // ServerExplosionMine: constant fall-off per step.
+          remainingPower -= 0.22500001;
         }
-        if (!cached.loaded)
-          break;
-        prevX = blockX;
-        prevY = blockY;
-        prevZ = blockZ;
-        prevResistance = cached.resistance;
-        prevAir = cached.air;
-        prevFluid = cached.fluid;
       }
-      if (!prevAir || prevFluid)
-        remainingPower -= prevResistance;
-      // Lithium "skip air": when fire == false, air positions are never
-      // destroyed by interactWithBlocks. When fire == true, air positions must
-      // enter toBlow so createFire can ignite above solid-render blocks.
-      if (!sameBlock && remainingPower > 0 && (!prevAir || fire)) {
-        ++explosionStats.candidates;
-        toBlow.push_back({blockX, blockY, blockZ});
-      }
-      xp += stepX;
-      yp += stepY;
-      zp += stepZ;
-      // ServerExplosionMine: constant fall-off per step.
-      remainingPower -= 0.22500001;
     }
-  }
-  // ServerExplosion.hurtEntities.
-  if (radius >= 1.0e-5f) {
-    double doubleRadius = radius * 2.0;
-    Aabb area{std::floor(center.x - doubleRadius - 1.0),
-              std::floor(center.y - doubleRadius - 1.0),
-              std::floor(center.z - doubleRadius - 1.0),
-              std::floor(center.x + doubleRadius + 1.0) + 1.0,
-              std::floor(center.y + doubleRadius + 1.0) + 1.0,
-              std::floor(center.z + doubleRadius + 1.0) + 1.0};
-    auto candidates = entitiesIn(area);
-    for (Entity *entity : candidates) {
-      if (!entity || entity == source || entity->isRemoved() ||
-          entity->ignoreExplosion(*this))
-        continue;
-      double dist = std::sqrt(entity->distanceToSqr(center)) / doubleRadius;
-      if (dist > 1.0)
-        continue;
-      Vec3 origin = dynamic_cast<PrimedTnt *>(entity)
-                        ? entity->position
-                        : entity->eyePosition();
-      Vec3 direction = (origin - center).normalize();
-      double exposure = seenPercent(*this, center, *entity);
-      double power = (1.0 - dist) * exposure;
-      float damage =
-          static_cast<float>((power * power + power) / 2.0 * 7.0 * doubleRadius +
-                             1.0);
-      entity->hurtServer(*this, effectiveDamageSource, damage);
-      if (entity->isRemoved())
-        continue;
-      double knockbackPower = (1.0 - dist) * exposure;
-      entity->push(direction * knockbackPower);
+    // ServerExplosion.hurtEntities.
+    if (radius >= 1.0e-5f) {
+      const double doubleRadius = radius * 2.0;
+      const double maxDistSqrGuard = doubleRadius * doubleRadius * (1.0 + 1.0e-12);
+      Aabb area{std::floor(center.x - doubleRadius - 1.0),
+                std::floor(center.y - doubleRadius - 1.0),
+                std::floor(center.z - doubleRadius - 1.0),
+                std::floor(center.x + doubleRadius + 1.0) + 1.0,
+                std::floor(center.y + doubleRadius + 1.0) + 1.0,
+                std::floor(center.z + doubleRadius + 1.0) + 1.0};
+      auto candidates = entitiesIn(area);
+      for (Entity *entity : candidates) {
+        if (!entity || entity == source || entity->isRemoved())
+          continue;
+        const double distSqr = entity->distanceToSqr(center);
+        if (distSqr > maxDistSqrGuard)
+          continue;
+        const double dist = std::sqrt(distSqr) / doubleRadius;
+        if (dist > 1.0 || entity->ignoreExplosion(*this))
+          continue;
+        Vec3 origin = dynamic_cast<PrimedTnt *>(entity)
+                          ? entity->position
+                          : entity->eyePosition();
+        Vec3 direction = (origin - center).normalize();
+        double exposure =
+            seenPercent(*this, center, *entity, sectionCache, grid2bPtr);
+        double power = (1.0 - dist) * exposure;
+        float damage =
+            static_cast<float>((power * power + power) / 2.0 * 7.0 * doubleRadius +
+                               1.0);
+        entity->hurtServer(*this, effectiveDamageSource, damage);
+        if (entity->isRemoved())
+          continue;
+        double knockbackPower = (1.0 - dist) * exposure;
+        entity->push(direction * knockbackPower);
+      }
     }
   }
   // ServerExplosion.interactWithBlocks.
@@ -205,6 +586,9 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
   explosionStats.destroyed += toBlow.size();
   std::vector<ExplosionStack> stacks;
   for (const auto pos : toBlow) {
+    if (grid2b.valid && grid2b.contains(pos.x, pos.y, pos.z) &&
+        grid2b.get(pos.x, pos.y, pos.z) == 0u)
+      continue;
     const auto state = getBlock(pos);
     if (state.isAir())
       continue;

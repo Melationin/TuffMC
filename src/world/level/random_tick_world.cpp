@@ -1376,9 +1376,6 @@ void World::tick() {
     tickGenericBlockEntities();
   if (blockEntityTicker)
     blockEntityTicker(*this);
-  // Observe removals caused by block entities without altering the core's
-  // existing cleanup timing. Network trackers must not wait one more tick.
-  broadcastEntityRemovals();
   if (cleanup_.autoAdvance && cleanup_.manager) {
     const double elapsedMs =
         std::chrono::duration<double, std::milli>(

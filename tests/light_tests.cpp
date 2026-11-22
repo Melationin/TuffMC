@@ -2808,8 +2808,8 @@ void lowMemoryDirectLightParityAndConcurrency() {
     normal.setBlock(p, noteStates[static_cast<std::size_t>(i)]);
     lowMem.setBlock(p, noteStates[static_cast<std::size_t>(i)]);
   }
-  require(lowMem.sectionStorageBitsForTest(0, 0, 0) == 5,
-          "low-memory section palette grew through 5 bits");
+  require(lowMem.sectionStorageBitsForTest(0, 0, 0) == 8,
+          "low-memory section palette grew through 8 bits");
   normal.setBlock({15, 8, 8}, darkLamp);
   lowMem.setBlock({15, 8, 8}, darkLamp);
   normal.setBlock({8, 24, 8}, airState());

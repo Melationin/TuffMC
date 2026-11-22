@@ -262,7 +262,7 @@ int main(int argc, char **argv) {
           "[--block-affinity mask]");
     int ticks = 3000;
     bool fingerprints = false, haveTicks = false, lighting = false,
-         diagnostics = false;
+         diagnostics = false, perSecond = false;
     std::uint64_t processAffinity = 0, mainAffinity = 0, lightAffinity = 0;
     const auto parseMask = [](std::string_view text) {
       int base = 10;
@@ -295,6 +295,10 @@ int main(int argc, char **argv) {
       }
       if (arg == "--diagnose-light") {
         diagnostics = true;
+        continue;
+      }
+      if (arg == "--per-second") {
+        perSecond = true;
         continue;
       }
       if (arg == "--light-workers") {
@@ -465,6 +469,16 @@ int main(int argc, char **argv) {
       };
     std::vector<double> perTick;
     perTick.reserve(static_cast<std::size_t>(ticks));
+    struct TickTrace {
+      double ms = 0;
+      double cumMs = 0;
+      std::size_t entities = 0;
+      std::size_t movingPistons = 0;
+      std::size_t scheduled = 0;
+    };
+    std::vector<TickTrace> trace;
+    if (perSecond)
+      trace.reserve(static_cast<std::size_t>(ticks));
     double total = 0;
 #ifdef REDSTONE_COUNT_ALLOCATIONS
     std::size_t allocs = 0, bytes = 0;
@@ -489,6 +503,10 @@ int main(int argc, char **argv) {
 #endif
       total += ms;
       perTick.push_back(ms);
+      if (perSecond)
+        trace.push_back({ms, total, world.entities.size(),
+                         world.pistonEntityCount(),
+                         world.scheduledTickCount()});
       if (fingerprints && (tick % 250 == 0 || tick == ticks)) {
         if (light) {
           if (!light->waitIdleForTesting())
@@ -508,6 +526,55 @@ int main(int argc, char **argv) {
     LightService::Stats atTickEnd;
     if (light)
       atTickEnd = light->stats();
+    if (perSecond && !trace.empty()) {
+      // 1) Wall-clock second buckets (each 1000 ms of elapsed tick time)
+      const int totalWallSecs =
+          std::max(1, static_cast<int>(std::ceil(total / 1000.0)));
+      std::size_t idx = 0;
+      for (int sec = 1; sec <= totalWallSecs && idx < trace.size(); ++sec) {
+        const double limitMs = sec * 1000.0;
+        const std::size_t startIdx = idx;
+        double sumMs = 0, maxMs = 0;
+        std::vector<double> bucket;
+        while (idx < trace.size() &&
+               (trace[idx].cumMs <= limitMs || idx == startIdx)) {
+          const double v = trace[idx].ms;
+          sumMs += v;
+          if (v > maxMs)
+            maxMs = v;
+          bucket.push_back(v);
+          ++idx;
+        }
+        std::sort(bucket.begin(), bucket.end());
+        const double meanMs = sumMs / static_cast<double>(bucket.size());
+        const double p95Ms = bucket[bucket.size() * 95 / 100];
+        const auto &last = trace[idx - 1];
+        std::printf(
+            "WALL_SEC sec=%d ticks=%zu..%zu count=%zu sum_ms=%.3f "
+            "mean_mspt=%.3f p95_mspt=%.3f max_mspt=%.3f entities=%zu "
+            "moving_pistons=%zu scheduled=%zu\n",
+            sec, startIdx + 1, idx, bucket.size(), sumMs, meanMs, p95Ms, maxMs,
+            last.entities, last.movingPistons, last.scheduled);
+      }
+      // 2) Game-second buckets (every 20 ticks)
+      for (std::size_t s = 0; s < trace.size(); s += 20) {
+        const std::size_t e = std::min(trace.size(), s + 20);
+        double sumMs = 0, maxMs = 0;
+        for (std::size_t i = s; i < e; ++i) {
+          sumMs += trace[i].ms;
+          if (trace[i].ms > maxMs)
+            maxMs = trace[i].ms;
+        }
+        const auto &last = trace[e - 1];
+        std::printf(
+            "GAME_SEC sec=%zu ticks=%zu..%zu elapsed_s=%.3f sum_ms=%.3f "
+            "mean_mspt=%.3f max_mspt=%.3f entities=%zu moving_pistons=%zu "
+            "scheduled=%zu\n",
+            s / 20 + 1, s + 1, e, last.cumMs / 1000.0, sumMs,
+            sumMs / static_cast<double>(e - s), maxMs, last.entities,
+            last.movingPistons, last.scheduled);
+      }
+    }
     std::sort(perTick.begin(), perTick.end());
     const auto slowTicks = static_cast<std::size_t>(std::count_if(
         perTick.begin(), perTick.end(), [](double ms) { return ms > 50.0; }));

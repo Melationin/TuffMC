@@ -49,15 +49,21 @@ makeCollisionKindFlags() {
   }
   return flags;
 }
-inline constexpr auto kCollisionKindFlags = makeCollisionKindFlags();
+constinit auto gCollisionKindStorage = makeCollisionKindFlags();
 } // namespace
 namespace detail {
 const std::uint8_t *const gRandomTickStateFlags = kRandomTickFlags.data();
 const std::uint32_t gRandomTickStateCount =
     static_cast<std::uint32_t>(kRandomTickFlags.size());
-const std::uint8_t *const gCollisionKindFlags = kCollisionKindFlags.data();
+const std::uint8_t *const gCollisionKindFlags = gCollisionKindStorage.data();
 const std::uint32_t gCollisionKindCount =
-    static_cast<std::uint32_t>(kCollisionKindFlags.size());
+    static_cast<std::uint32_t>(gCollisionKindStorage.size());
+void markDynamicCollisionStateRange(std::uint32_t first, std::uint32_t count) {
+  const std::uint32_t end =
+      std::min(first + count, static_cast<std::uint32_t>(gCollisionKindStorage.size()));
+  for (std::uint32_t id = first; id < end; ++id)
+    gCollisionKindStorage[id] = static_cast<std::uint8_t>(BlockCollisionKind::Dynamic);
+}
 } // namespace detail
 bool stateIsRandomlyTicking(const BlockState &state) {
   return state.isSchemaState() && state.id() < std::size(kStateBasicInfo) &&

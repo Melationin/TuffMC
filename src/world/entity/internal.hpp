@@ -217,69 +217,6 @@ inline std::vector<ShapeBox> &scratchBoxes() {
   thread_local std::vector<ShapeBox> boxes;
   return boxes;
 }
-// 对应原版 SectionPos.blockToSectionCoord：将世界坐标转换到 16 格区段坐标。
-inline int blockToSection(double coordinate) {
-  return static_cast<int>(std::floor(coordinate)) >> 4;
-}
-// 对应原版 SectionPos.asLong(x, y, z)：高 26 位存 x、中间 26 位存 z、低 12 位存 y，
-// 将三维区段坐标压缩为 64 位键值，并提供对应的有符号坐标解包函数。
-inline std::uint64_t sectionPosKey(int x, int y, int z) {
-  return (static_cast<std::uint64_t>(x) & 0x3FFFFFFull) << 38 |
-         (static_cast<std::uint64_t>(z) & 0x3FFFFFFull) << 12 |
-         (static_cast<std::uint64_t>(y) & 0xFFFull);
-}
-inline int sectionKeyX(std::uint64_t key) {
-  return (static_cast<int>(key >> 38) & 0x3FFFFFF) << 6 >> 6;
-}
-inline int sectionKeyY(std::uint64_t key) {
-  return (static_cast<int>(key) & 0xFFF) << 20 >> 20;
-}
-inline int sectionKeyZ(std::uint64_t key) {
-  return (static_cast<int>(key >> 12) & 0x3FFFFFF) << 6 >> 6;
-}
-inline std::uint64_t entitySectionKey(const Vec3 &position) {
-  return sectionPosKey(blockToSection(position.x),
-                       blockToSection(position.y),
-                       blockToSection(position.z));
-}
-// 对应原版 EntitySectionStorage.forEachAccessibleNonEmptySection：水平搜索范围外扩 2 格、
-// 向下外扩 4 格，确保包围盒跨越区段边界的实体（对应 CHONKY_ENTITY_SEARCH_GRACE = 2）
-// 仍能被遍历到；支持返回 bool 的提前终止回调。
-template <class F>
-void forEachEntitySection(
-    const std::map<std::uint64_t, std::unique_ptr<EntitySectionBucket>> &sections,
-    const Aabb &box, F &&visit) {
-  if (sections.empty())
-    return;
-  const int xMin = blockToSection(box.minX - 2.0);
-  const int yMin = blockToSection(box.minY - 4.0);
-  const int zMin = blockToSection(box.minZ - 2.0);
-  const int xMax = blockToSection(box.maxX + 2.0);
-  const int yMax = blockToSection(box.maxY);
-  const int zMax = blockToSection(box.maxZ + 2.0);
-  for (int x = xMin; x <= xMax; ++x) {
-    const auto lowest = sectionPosKey(x, 0, 0);
-    // 不能使用右开区间上界键，否则当 x == -1 时高位会溢出回绕。
-    const auto highest = sectionPosKey(x, -1, -1);
-    for (auto it = sections.lower_bound(lowest);
-         it != sections.end() && it->first <= highest; ++it) {
-      if (!it->second)
-        continue;
-      const int y = sectionKeyY(it->first);
-      const int z = sectionKeyZ(it->first);
-      if (y < yMin || y > yMax || z < zMin || z > zMax)
-        continue;
-      if constexpr (std::is_same_v<std::invoke_result_t<
-                                       F &, const EntitySectionBucket &>,
-                                   bool>) {
-        if (!visit(*it->second))
-          return;
-      } else {
-        visit(*it->second);
-      }
-    }
-  }
-}
 // 解析实体所在方块的流体状态；若方块为含水宿主（waterlogged）且自身未携带流体属性，
 // 则补全为满格水源（等级 8），确保水物理与浮力逻辑生效。
 inline FluidState resolveEntityFluidState(const BlockState &state) {
@@ -287,6 +224,48 @@ inline FluidState resolveEntityFluidState(const BlockState &state) {
   if (fs.isEmpty() && isWaterloggedHost(state))
     fs = FluidState(Fluids::water(), 8, false);
   return fs;
+}
+struct BoxHitInfo {
+  double t = 0.0;
+  Direction face = Direction::Up;
+  Vec3 location{};
+};
+inline std::optional<BoxHitInfo> clipSegmentBox(Vec3 from, Vec3 to, double x0,
+                                                double y0, double z0, double x1,
+                                                double y1, double z1) {
+  const double dx = to.x - from.x;
+  const double dy = to.y - from.y;
+  const double dz = to.z - from.z;
+  double tMin = 0.0;
+  double tMax = 1.0;
+  Direction hitFace = Direction::Up;
+  const auto checkAxis = [&](double start, double delta, double minB,
+                             double maxB, Direction negFace,
+                             Direction posFace) {
+    if (std::abs(delta) < 1.0e-7)
+      return start >= minB && start <= maxB;
+    double inv = 1.0 / delta;
+    double t1 = (minB - start) * inv;
+    double t2 = (maxB - start) * inv;
+    Direction nearFace = negFace;
+    if (t1 > t2) {
+      std::swap(t1, t2);
+      nearFace = posFace;
+    }
+    if (t1 > tMin) {
+      tMin = t1;
+      hitFace = nearFace;
+    }
+    tMax = std::min(tMax, t2);
+    return tMin <= tMax;
+  };
+  if (!checkAxis(from.x, dx, x0, x1, Direction::West, Direction::East) ||
+      !checkAxis(from.y, dy, y0, y1, Direction::Down, Direction::Up) ||
+      !checkAxis(from.z, dz, z0, z1, Direction::North, Direction::South)) {
+    return std::nullopt;
+  }
+  return BoxHitInfo{
+      tMin, hitFace, {from.x + dx * tMin, from.y + dy * tMin, from.z + dz * tMin}};
 }
 } // namespace entity_internal
 using namespace entity_internal;

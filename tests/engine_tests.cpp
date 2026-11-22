@@ -644,16 +644,8 @@ void lowMemorySectionCompaction() {
       return 1;
     if (totalPalette <= 4)
       return 2;
-    if (totalPalette <= 8)
-      return 3;
     if (totalPalette <= 16)
       return 4;
-    if (totalPalette <= 32)
-      return 5;
-    if (totalPalette <= 64)
-      return 6;
-    if (totalPalette <= 128)
-      return 7;
     if (totalPalette <= 256)
       return 8;
     return 16;
@@ -678,7 +670,7 @@ void lowMemorySectionCompaction() {
   for (int i = 0; i < kLightVolume; ++i)
     idx5[static_cast<std::size_t>(i)] = static_cast<std::uint16_t>(i % 5);
   w.importSectionBlocks(1, 0, secY, pal5, idx5);
-  assert(w.sectionStorageBitsForTest(1, secY, 0) == 3);
+  assert(w.sectionStorageBitsForTest(1, secY, 0) == 4);
   const auto snap = w.snapshotChunk(1, 0);
   const int secIdx = (64 - w.minY()) / 16;
   assert(snap.sections[secIdx].bits == 8);

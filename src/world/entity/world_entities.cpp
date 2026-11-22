@@ -25,7 +25,7 @@ std::array<std::int32_t, 4> generateEntityUuid() {
 int World::allocateEntityId() { return nextEntityId++; }
 bool World::hasEntityUuid(
     const std::array<std::int32_t, 4> &uuid) const {
-  return entityUuids_.contains(uuid);
+  return entityManager_->hasUuid(uuid);
 }
 std::shared_ptr<Entity> World::addEntity(std::shared_ptr<Entity> entity) {
   return addEntityWithId(std::move(entity), 0);
@@ -47,11 +47,12 @@ std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
   } else if (hasEntityUuid(entity->uuid)) {
     throw std::logic_error("duplicate entity UUID");
   }
-  if (!entityUuids_.insert(entity->uuid).second)
-    throw std::logic_error("generated duplicate entity UUID");
   entity->removalObserved_ = false;
   entities.push_back(entity);
-  entitySectionAdd(*entity);
+  if (!entityManager_->registerEntity(*entity)) {
+    entities.pop_back();
+    throw std::logic_error("generated duplicate entity UUID");
+  }
   if (dynamic_cast<ItemEntity *>(entity.get()))
     wakeHopperItemWatchers(entity->position);
   if (managedEntityMutationObserver && !entity->isPlayer())
@@ -66,182 +67,6 @@ void World::notifyEntityRemoved(Entity &entity) {
     entity.removalObserved_ = true;
     entityRemovedObserver(entity.id);
   }
-}
-void World::broadcastEntityRemovals() {
-  // TODO: vanilla's levelCallback.onRemove runs inside setRemoved/discard.
-  // Observe cleanup/end-of-block-entity removals for now; finer intra-phase
-  // ordering still requires a world-aware entity lifecycle callback.
-  if (entityRemovedObserver)
-    for (const auto &entity : entities)
-      if (entity && entity->isRemoved())
-        notifyEntityRemoved(*entity);
-}
-void EntitySectionBucket::BitPlane::pushBack(bool value, std::size_t oldSize) {
-  if (oldSize < 64u) {
-    if (value) {
-      inlineWord |= (1ull << oldSize);
-      ++count;
-    }
-    return;
-  }
-  if (overflowWords.empty()) {
-    overflowWords.push_back(inlineWord);
-    overflowWords.push_back(0ull);
-    inlineWord = 0;
-  }
-  const std::size_t wordIdx = oldSize >> 6u;
-  const std::size_t bitIdx = oldSize & 63u;
-  if (wordIdx >= overflowWords.size())
-    overflowWords.resize(wordIdx + 1u, 0ull);
-  if (value) {
-    overflowWords[wordIdx] |= (1ull << bitIdx);
-    ++count;
-  }
-}
-
-void EntitySectionBucket::BitPlane::eraseAt(std::size_t idx,
-                                            std::size_t oldSize) {
-  if (idx >= oldSize)
-    return;
-  auto shiftWordSpan = [idx](std::uint64_t *words, std::size_t numWords) {
-    const std::size_t targetWord = idx >> 6u;
-    const std::size_t targetBit = idx & 63u;
-    const std::uint64_t lowMask =
-        targetBit == 0u ? 0ull : ((1ull << targetBit) - 1ull);
-    const std::uint64_t w = words[targetWord];
-    words[targetWord] = (w & lowMask) | ((w >> 1u) & ~lowMask);
-    if (targetWord + 1u < numWords)
-      words[targetWord] |= (words[targetWord + 1u] & 1ull) << 63u;
-    for (std::size_t k = targetWord + 1u; k < numWords; ++k) {
-      words[k] >>= 1u;
-      if (k + 1u < numWords)
-        words[k] |= (words[k + 1u] & 1ull) << 63u;
-    }
-  };
-  if (test(idx) && count > 0u)
-    --count;
-  if (overflowWords.empty()) {
-    shiftWordSpan(&inlineWord, 1u);
-    return;
-  }
-  shiftWordSpan(overflowWords.data(), overflowWords.size());
-  const std::size_t newSize = oldSize - 1u;
-  if (newSize <= 64u) {
-    inlineWord = overflowWords[0];
-    overflowWords.clear();
-  } else {
-    const std::size_t newWords = (newSize + 63u) >> 6u;
-    overflowWords.resize(newWords);
-  }
-}
-
-EntitySectionBucket::~EntitySectionBucket() {
-  for (Entity *entity : entities) {
-    if (entity && entity->sectionBucket_ == this) {
-      entity->sectionBucket_ = nullptr;
-      entity->entitySectionIndex = Entity::kInvalidSectionIndex;
-    }
-  }
-}
-
-void EntitySectionBucket::append(Entity &entity, const Aabb &box,
-                                 bool isActive, bool isPushable,
-                                 bool isHardCollider, bool isMinecart,
-                                 bool isItem) {
-  const std::size_t oldSize = entities.size();
-  entities.push_back(&entity);
-  boxes.push_back(box);
-  active.pushBack(isActive, oldSize);
-  pushable.pushBack(isPushable, oldSize);
-  hardCollider.pushBack(isHardCollider, oldSize);
-  minecart.pushBack(isMinecart, oldSize);
-  item.pushBack(isItem, oldSize);
-}
-
-void EntitySectionBucket::eraseAt(std::size_t idx) {
-  const std::size_t oldSize = entities.size();
-  if (idx >= oldSize)
-    return;
-  Entity *removed = entities[idx];
-  entities.erase(entities.begin() + static_cast<std::ptrdiff_t>(idx));
-  boxes.erase(boxes.begin() + static_cast<std::ptrdiff_t>(idx));
-  active.eraseAt(idx, oldSize);
-  pushable.eraseAt(idx, oldSize);
-  hardCollider.eraseAt(idx, oldSize);
-  minecart.eraseAt(idx, oldSize);
-  item.eraseAt(idx, oldSize);
-  for (std::size_t i = idx; i < entities.size(); ++i) {
-    if (entities[i])
-      entities[i]->entitySectionIndex = static_cast<std::uint32_t>(i);
-  }
-  if (removed && removed->sectionBucket_ == this) {
-    removed->sectionBucket_ = nullptr;
-    removed->entitySectionIndex = Entity::kInvalidSectionIndex;
-  }
-}
-
-void World::entitySectionAdd(Entity &entity) {
-  if (entity.sectionBucket_ != nullptr)
-    entitySectionRemove(entity);
-  entity.entitySection = entitySectionKey(entity.position);
-  auto &slot = entitySections_[entity.entitySection];
-  if (!slot)
-    slot = std::make_unique<EntitySectionBucket>();
-  const std::size_t index = slot->size();
-  slot->append(entity, entity.boundingBox(), !entity.isRemoved(),
-               entity.isPushable(), entity.canBeCollidedWith(),
-               entity.isMinecart(), entity.isItemEntity());
-  entity.entitySectionIndex = static_cast<std::uint32_t>(index);
-  entity.sectionBucket_ = slot.get();
-  if (!entity.isPlayer()) {
-    const auto key = chunkKey(sectionKeyX(entity.entitySection),
-                              sectionKeyZ(entity.entitySection));
-    ++entityCountsByChunk_[key];
-  }
-}
-void World::entitySectionRemove(Entity &entity) {
-  auto it = entitySections_.find(entity.entitySection);
-  if (it == entitySections_.end() || !it->second) {
-    entity.sectionBucket_ = nullptr;
-    entity.entitySectionIndex = Entity::kInvalidSectionIndex;
-    return;
-  }
-  EntitySectionBucket &bucket = *it->second;
-  std::size_t idx = entity.entitySectionIndex;
-  if (idx >= bucket.entities.size() || bucket.entities[idx] != &entity) {
-    auto found =
-        std::find(bucket.entities.begin(), bucket.entities.end(), &entity);
-    if (found == bucket.entities.end())
-      return;
-    idx = static_cast<std::size_t>(found - bucket.entities.begin());
-  }
-  bucket.eraseAt(idx);
-  if (bucket.entities.empty())
-    entitySections_.erase(it);
-  if (!entity.isPlayer()) {
-    const auto chunk = chunkKey(sectionKeyX(entity.entitySection),
-                                sectionKeyZ(entity.entitySection));
-    auto count = entityCountsByChunk_.find(chunk);
-    if (count != entityCountsByChunk_.end() && --count->second == 0)
-      entityCountsByChunk_.erase(count);
-  }
-}
-void World::entitySectionUpdate(Entity &entity) {
-  const auto key = entitySectionKey(entity.position);
-  if (key == entity.entitySection && entity.sectionBucket_ != nullptr &&
-      entity.entitySectionIndex < entity.sectionBucket_->size() &&
-      entity.sectionBucket_->entities[entity.entitySectionIndex] == &entity) {
-    EntitySectionBucket &bucket = *entity.sectionBucket_;
-    const std::size_t idx = entity.entitySectionIndex;
-    bucket.boxes[idx] = entity.boundingBox();
-    bucket.setFlag(idx, EntitySectionFlag::Active, !entity.isRemoved());
-    bucket.setFlag(idx, EntitySectionFlag::Pushable, entity.isPushable());
-    bucket.setFlag(idx, EntitySectionFlag::HardCollider,
-                   entity.canBeCollidedWith());
-    return;
-  }
-  entitySectionRemove(entity);
-  entitySectionAdd(entity);
 }
 void World::removeEntity(const std::shared_ptr<Entity> &entity) {
   if (entity)
@@ -258,8 +83,7 @@ bool World::detachEntityForDimensionTransfer(
     managedEntityMutationObserver(entity->position, entity->position,
                                   entity->uuid, true);
   notifyEntityRemoved(*entity);
-  entityUuids_.erase(entity->uuid);
-  entitySectionRemove(*entity);
+  entityManager_->detachEntity(*entity);
   entities.erase(it);
   entity->removed_ = false;
   entity->removalObserved_ = false;
@@ -286,11 +110,54 @@ std::vector<World::PendingPortalTransfer> World::takePendingPortalTransfers() {
   }
   return out;
 }
+namespace {
+inline bool aabbIntersectsInline(const Aabb &a, const Aabb &b) noexcept {
+  return a.minX < b.maxX && a.maxX > b.minX && a.minY < b.maxY &&
+         a.maxY > b.minY && a.minZ < b.maxZ && a.maxZ > b.minZ;
+}
+} // namespace
+
 std::vector<Entity *> World::entitiesIn(const Aabb &box) const {
   std::vector<Entity *> result;
-  forEachEntityInFlags(
-      box, static_cast<std::uint8_t>(EntitySectionFlag::Active),
-      [&](Entity &entity) { result.push_back(&entity); });
+  const double qMinX = box.minX;
+  const double qMinY = box.minY;
+  const double qMinZ = box.minZ;
+  const double qMaxX = box.maxX;
+  const double qMaxY = box.maxY;
+  const double qMaxZ = box.maxZ;
+  entityManager_->storage().forEachAccessibleNonEmptySection(
+      box, [&](const EntitySectionBucket &bucket) {
+        if (bucket.active.empty())
+          return;
+        const std::size_t n = bucket.entities.size();
+        const Aabb *boxes = bucket.boxes.data();
+        Entity *const *ptrs = bucket.entities.data();
+        if (bucket.active.count == n) {
+          for (std::size_t i = 0; i < n; ++i) {
+            const Aabb &b = boxes[i];
+            if (b.minX < qMaxX && b.maxX > qMinX && b.minY < qMaxY &&
+                b.maxY > qMinY && b.minZ < qMaxZ && b.maxZ > qMinZ) {
+              result.push_back(ptrs[i]);
+            }
+          }
+          return;
+        }
+        const std::size_t words = bucket.wordCount();
+        for (std::size_t w = 0; w < words; ++w) {
+          std::uint64_t word = bucket.active.wordAt(w);
+          while (word != 0ull) {
+            const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
+            word &= (word - 1ull);
+            const std::size_t idx = (w << 6u) | bit;
+            const Aabb &b = boxes[idx];
+            if (b.minX < qMaxX && b.maxX > qMinX && b.minY < qMaxY &&
+                b.maxY > qMinY && b.minZ < qMaxZ && b.maxZ > qMinZ) {
+              if (Entity *entity = ptrs[idx])
+                result.push_back(entity);
+            }
+          }
+        }
+      });
   return result;
 }
 bool World::visitEntitiesInFlags(const Aabb &box, std::uint8_t anyFlagsMask,
@@ -311,8 +178,8 @@ bool World::visitEntitiesInFlags(const Aabb &box, std::uint8_t anyFlagsMask,
   const bool wantItem =
       (anyFlagsMask & static_cast<std::uint8_t>(EntitySectionFlag::Item)) != 0;
   bool completed = true;
-  forEachEntitySection(
-      entitySections_, box, [&](const EntitySectionBucket &bucket) -> bool {
+  entityManager_->storage().forEachAccessibleNonEmptySection(
+      box, [&](const EntitySectionBucket &bucket) -> bool {
         if (bucket.active.empty())
           return true;
         if (!activeOnly) {
@@ -345,7 +212,7 @@ bool World::visitEntitiesInFlags(const Aabb &box, std::uint8_t anyFlagsMask,
             const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
             word &= (word - 1ull);
             const std::size_t idx = (w << 6u) | bit;
-            if (!bucket.boxes[idx].intersects(box))
+            if (!aabbIntersectsInline(bucket.boxes[idx], box))
               continue;
             Entity *entity = bucket.entities[idx];
             if (!entity || entity->isRemoved())
@@ -378,7 +245,7 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
         const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
         word &= (word - 1ull);
         const std::size_t idx = (w << 6u) | bit;
-        if (!boxes[idx].intersects(box))
+        if (!aabbIntersectsInline(boxes[idx], box))
           continue;
         Entity *other = entities[idx];
         if (!other || other == &self)
@@ -420,7 +287,8 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
       }
     }
   };
-  if (entitySections_.empty())
+  const auto &storage = entityManager_->storage();
+  if (storage.empty() || storage.totalPushables() == 0u)
     return 0;
   const int xMin = blockToSection(box.minX - 2.0);
   const int yMin = blockToSection(box.minY - 4.0);
@@ -433,47 +301,25 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
     scanBucket(*self.sectionBucket_);
     return crammingCount;
   }
-  if (entitySections_.size() == 1u) {
-    const auto &only = *entitySections_.begin();
-    if (!only.second)
-      return 0;
-    const int x = sectionKeyX(only.first);
-    const int y = sectionKeyY(only.first);
-    const int z = sectionKeyZ(only.first);
-    if (x >= xMin && x <= xMax && y >= yMin && y <= yMax && z >= zMin &&
-        z <= zMax) {
-      scanBucket(*only.second);
-    }
-    return crammingCount;
-  }
-  forEachEntitySection(entitySections_, box, scanBucket);
+  storage.forEachAccessibleNonEmptySection(box, scanBucket);
   return crammingCount;
 }
 std::vector<Entity *> World::entitiesInSectionRange(int minX, int maxX, int minZ,
                                                      int maxZ) const {
   std::vector<Entity *> result;
-  for (int x = minX; x <= maxX; ++x) {
-    const auto lowest = sectionPosKey(x, 0, 0);
-    const auto highest = sectionPosKey(x, -1, -1);
-    for (auto it = entitySections_.lower_bound(lowest);
-         it != entitySections_.end() && it->first <= highest; ++it) {
-      if (!it->second)
-        continue;
-      const int z = sectionKeyZ(it->first);
-      if (z < minZ || z > maxZ)
-        continue;
-      for (Entity *entity : it->second->entities)
-        if (entity && !entity->isRemoved())
-          result.push_back(entity);
-    }
-  }
+  entityManager_->storage().forEachSectionInChunkRange(
+      minX, maxX, minZ, maxZ, [&](const EntitySectionBucket &bucket) {
+        for (Entity *entity : bucket.entities)
+          if (entity && !entity->isRemoved())
+            result.push_back(entity);
+      });
   std::sort(result.begin(), result.end(),
             [](const Entity *a, const Entity *b) { return a->id < b->id; });
   return result;
 }
 
 void World::synchronizeEntityAfterMove(Entity &entity, Vec3 previousPosition) {
-  entitySectionUpdate(entity);
+  entityManager_->updateEntity(entity);
   if (dynamic_cast<ItemEntity *>(&entity))
     wakeHopperItemWatchers(entity.position);
   if (managedEntityMutationObserver && !entity.isPlayer())
@@ -491,7 +337,7 @@ void World::moveEntityForManagedTest(const Entity &entity, Vec3 to) {
   if (mutableEntity == entities.end())
     throw std::logic_error("fixture entity is not registered in World");
   (*mutableEntity)->setPos(to);
-  entitySectionUpdate(**mutableEntity);
+  entityManager_->updateEntity(**mutableEntity);
   if (managedEntityMutationObserver && !(*mutableEntity)->isPlayer())
     managedEntityMutationObserver(from, (*mutableEntity)->position,
                                   (*mutableEntity)->uuid, false);
@@ -687,66 +533,52 @@ void tickPassengerEntity(World &world, Entity &vehicle, Entity &passenger) {
 } // namespace
 
 void World::tickEntities() {
-  auto snapshot = entities;
-  for (auto &entity : snapshot) {
-    if (!entity || entity->isRemoved())
-      continue;
+  entityManager_->tickList().forEach([this](Entity &entity) {
+    if (entity.isRemoved())
+      return;
     // 源码对照 `ServerLevel.java:420-421`：`entityTickList.forEach` 在
     // `tickNonPassenger` 之前先对每个实体（含乘客）执行 `checkDespawn`。
     // 这里的阶段顺序不变：方块刻/流体刻已经在更早的阶段完成，实体刻仍是本阶段的唯一条目。
-    entity->checkDespawn(*this);
-    if (entity->isRemoved())
-      continue;
-    if (entity->isPassenger())
-      continue;
+    entity.checkDespawn(*this);
+    if (entity.isRemoved())
+      return;
+    if (entity.isPassenger())
+      return;
     // Entity-ticking visibility belongs to the X/Z chunk, including sections
     // above/below build height. isLoaded(BlockPos) also bounds Y and would
     // freeze falling entities before they can reach Entity.onBelowWorld.
-    const int chunkX =
-        static_cast<int>(std::floor(entity->position.x / 16));
-    const int chunkZ =
-        static_cast<int>(std::floor(entity->position.z / 16));
+    const int chunkX = blockToSection(entity.position.x);
+    const int chunkZ = blockToSection(entity.position.z);
     if (!isChunkLoaded(chunkX, chunkZ))
-      continue;
+      return;
     if (entityTickPositionReady &&
         !entityTickPositionReady(
-            {static_cast<int>(std::floor(entity->position.x)),
-             static_cast<int>(std::floor(entity->position.y)),
-             static_cast<int>(std::floor(entity->position.z))}))
-      continue;
-    const Vec3 previousPosition = entity->position;
-    entity->setOldPosAndRot();
-    ++entity->tickCount;
-    entity->tick(*this);
-    entity->syncDataFields();
-    for (const auto &passenger : entity->getPassengers()) {
+            {static_cast<int>(std::floor(entity.position.x)),
+             static_cast<int>(std::floor(entity.position.y)),
+             static_cast<int>(std::floor(entity.position.z))}))
+      return;
+    const Vec3 previousPosition = entity.position;
+    entity.setOldPosAndRot();
+    ++entity.tickCount;
+    entity.tick(*this);
+    entity.syncDataFields();
+    for (const auto &passenger : entity.getPassengers()) {
       if (passenger)
-        tickPassengerEntity(*this, *entity, *passenger);
+        tickPassengerEntity(*this, entity, *passenger);
     }
-    // TransientEntitySectionManager: moved entities change their bucket.
-    if (!entity->isRemoved()) {
-      entitySectionUpdate(*entity);
-      if (managedEntityMutationObserver && !entity->isPlayer())
-        managedEntityMutationObserver(previousPosition, entity->position,
-                                      entity->uuid, false);
+    // 兜底同步：罕见绕过 `setPos` 直接改写 `position` 或标志位的路径。
+    if (!entity.isRemoved()) {
+      entityManager_->updateEntity(entity);
+      if (managedEntityMutationObserver && !entity.isPlayer())
+        managedEntityMutationObserver(previousPosition, entity.position,
+                                      entity.uuid, false);
     }
+  });
+  if (entityManager_->consumePendingSweep()) {
+    std::erase_if(entities, [](const std::shared_ptr<Entity> &entity) {
+      return !entity || entity->isRemoved();
+    });
   }
-  const auto newEnd = std::remove_if(
-      entities.begin(), entities.end(), [this](const auto &entity) {
-        if (entity && !entity->isRemoved())
-          return false;
-        if (entity) {
-          entity->unRide();
-          if (managedEntityMutationObserver && !entity->isPlayer())
-            managedEntityMutationObserver(entity->position, entity->position,
-                                          entity->uuid, true);
-          notifyEntityRemoved(*entity);
-          entityUuids_.erase(entity->uuid);
-          entitySectionRemove(*entity);
-        }
-        return true;
-      });
-  entities.erase(newEnd, entities.end());
 }
 void World::collectCollisionBoxes(const Aabb &box, std::vector<ShapeBox> &out) {
   out.clear();
@@ -1250,10 +1082,14 @@ void World::collectEntityCollisions(const Entity *source, const Aabb &box,
   if (box.getXsize() < 1.0e-7 || box.getYsize() < 1.0e-7 ||
       box.getZsize() < 1.0e-7)
     return;
-  const Aabb inflated = box.inflate(1.0e-7);
   const bool customSource = source != nullptr && source->hasCustomEntityCollision();
-  forEachEntitySection(
-      entitySections_, inflated, [&](const EntitySectionBucket &bucket) {
+  const auto &storage = entityManager_->storage();
+  if (storage.totalHardColliders() == 0u &&
+      (!customSource || storage.totalPushables() == 0u))
+    return;
+  const Aabb inflated = box.inflate(1.0e-7);
+  storage.forEachAccessibleNonEmptySection(
+      inflated, [&](const EntitySectionBucket &bucket) {
         if (bucket.active.empty())
           return;
         if (bucket.hardCollider.empty() &&
@@ -1289,11 +1125,15 @@ bool World::hasEntityCollision(const Entity *source, const Aabb &box) const {
   if (box.getXsize() < 1.0e-7 || box.getYsize() < 1.0e-7 ||
       box.getZsize() < 1.0e-7)
     return false;
-  const Aabb inflated = box.inflate(1.0e-7);
   const bool customSource = source != nullptr && source->hasCustomEntityCollision();
+  const auto &storage = entityManager_->storage();
+  if (storage.totalHardColliders() == 0u &&
+      (!customSource || storage.totalPushables() == 0u))
+    return false;
+  const Aabb inflated = box.inflate(1.0e-7);
   bool collided = false;
-  forEachEntitySection(
-      entitySections_, inflated, [&](const EntitySectionBucket &bucket) -> bool {
+  storage.forEachAccessibleNonEmptySection(
+      inflated, [&](const EntitySectionBucket &bucket) -> bool {
         if (bucket.active.empty())
           return true;
         if (bucket.hardCollider.empty() &&
@@ -1433,52 +1273,6 @@ std::optional<Vec3> World::findFreePosition(const Entity *source,
   }
   return best;
 }
-namespace {
-struct BoxHitInfo {
-  double t = 0.0;
-  Direction face = Direction::Up;
-  Vec3 location{};
-};
-
-std::optional<BoxHitInfo> clipSegmentBox(Vec3 from, Vec3 to, double x0,
-                                         double y0, double z0, double x1,
-                                         double y1, double z1) {
-  const double dx = to.x - from.x;
-  const double dy = to.y - from.y;
-  const double dz = to.z - from.z;
-  double tMin = 0.0;
-  double tMax = 1.0;
-  Direction hitFace = Direction::Up;
-  const auto checkAxis = [&](double start, double delta, double minB,
-                             double maxB, Direction negFace,
-                             Direction posFace) {
-    if (std::abs(delta) < 1.0e-7)
-      return start >= minB && start <= maxB;
-    double inv = 1.0 / delta;
-    double t1 = (minB - start) * inv;
-    double t2 = (maxB - start) * inv;
-    Direction nearFace = negFace;
-    if (t1 > t2) {
-      std::swap(t1, t2);
-      nearFace = posFace;
-    }
-    if (t1 > tMin) {
-      tMin = t1;
-      hitFace = nearFace;
-    }
-    tMax = std::min(tMax, t2);
-    return tMin <= tMax;
-  };
-  if (!checkAxis(from.x, dx, x0, x1, Direction::West, Direction::East) ||
-      !checkAxis(from.y, dy, y0, y1, Direction::Down, Direction::Up) ||
-      !checkAxis(from.z, dz, z0, z1, Direction::North, Direction::South)) {
-    return std::nullopt;
-  }
-  return BoxHitInfo{
-      tMin, hitFace, {from.x + dx * tMin, from.y + dy * tMin, from.z + dz * tMin}};
-}
-} // namespace
-
 BlockHitResult World::clipBlock(Vec3 from, Vec3 to, bool fluidsOnly) {
   ++clipCalls;
   const double rawX = to.x - from.x;

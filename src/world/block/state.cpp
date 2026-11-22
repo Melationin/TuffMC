@@ -600,6 +600,8 @@ void registerBlock(Block &block) {
                                       block.definition_.packedOf(variant)));
   gStateData = table.states.data();
   gStateCount = static_cast<std::uint32_t>(table.states.size());
+  if (name == "minecraft:moving_piston")
+    markDynamicCollisionStateRange(block.firstState_, block.stateCount_);
   bindBlockBehaviours(block);
   bindRandomTickBehaviour(block);
 }

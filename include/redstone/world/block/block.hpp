@@ -324,7 +324,12 @@ enum class BlockCollisionKind : std::uint8_t {
   FullCube = 1,
   Partial = 2,
   Oversized = 3,
+  Dynamic = 4, // 对应原版 hasDynamicShape()（如 MOVING_PISTON），碰撞箱需按位置动态求值
 };
+
+namespace detail {
+void markDynamicCollisionStateRange(std::uint32_t first, std::uint32_t count);
+} // namespace detail
 
 // 按 `BlockState::Id` 查询静态编译期碰撞分类表；对超出内置表范围的动态/扩展状态安全回退。
 inline BlockCollisionKind stateCollisionKindId(BlockState::Id id) {

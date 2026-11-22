@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "redstone/world/chunk/local_section_cache.hpp"
 #include "redstone/world/fluid/fluid_flow.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include <array>
@@ -507,37 +508,68 @@ void Entity::applyEffectsFromBlocksList(
     }
   }
   const int prevFireTicks = remainingFireTicks;
-  phmap::flat_hash_set<std::uint64_t> visitedBlocks;
-  for (const auto &mv : movements) {
-    Vec3 cur = mv.from;
-    const Vec3 delta = mv.to - mv.from;
-    int maxIter = 16;
-    if (mv.axisDependentOriginalMovement.has_value() &&
-        delta.lengthSqr() > 0.0) {
-      const double dc[3] = {delta.x, delta.y, delta.z};
-      for (int axis : axisStepOrder(*mv.axisDependentOriginalMovement)) {
-        if (dc[axis] != 0.0) {
-          Vec3 next = cur;
-          if (axis == 0)
-            next.x += dc[0];
-          else if (axis == 1)
-            next.y += dc[1];
-          else
-            next.z += dc[2];
-          maxIter -= checkInsideBlocksSegment(world, cur, next,
-                                              insideEffectCollector_,
-                                              visitedBlocks, maxIter);
-          cur = next;
-        }
-      }
-    } else {
-      maxIter -= checkInsideBlocksSegment(world, mv.from, mv.to,
-                                          insideEffectCollector_,
-                                          visitedBlocks, 16);
+  bool allAir = !movements.empty();
+  if (allAir) {
+    const Aabb curBox = boundingBox();
+    const double offMinX = curBox.minX - position.x;
+    const double offMinY = curBox.minY - position.y;
+    const double offMinZ = curBox.minZ - position.z;
+    const double offMaxX = curBox.maxX - position.x;
+    const double offMaxY = curBox.maxY - position.y;
+    const double offMaxZ = curBox.maxZ - position.z;
+    double minX = movements[0].from.x, maxX = minX;
+    double minY = movements[0].from.y, maxY = minY;
+    double minZ = movements[0].from.z, maxZ = minZ;
+    for (const auto &mv : movements) {
+      minX = std::min({minX, mv.from.x, mv.to.x});
+      minY = std::min({minY, mv.from.y, mv.to.y});
+      minZ = std::min({minZ, mv.from.z, mv.to.z});
+      maxX = std::max({maxX, mv.from.x, mv.to.x});
+      maxY = std::max({maxY, mv.from.y, mv.to.y});
+      maxZ = std::max({maxZ, mv.from.z, mv.to.z});
     }
-    if (maxIter <= 0) {
-      checkInsideBlocksSegment(world, mv.to, mv.to, insideEffectCollector_,
-                               visitedBlocks, 1);
+    const int x0 = floorToInt(minX + offMinX) - 1;
+    const int y0 = floorToInt(minY + offMinY) - 1;
+    const int z0 = floorToInt(minZ + offMinZ) - 1;
+    const int x1 = floorToInt(maxX + offMaxX) + 1;
+    const int y1 = floorToInt(maxY + offMaxY) + 1;
+    const int z1 = floorToInt(maxZ + offMaxZ) + 1;
+    const LocalSectionCache<2, 2, 2> cache(world, x0, y0, z0);
+    allAir = cache.isAllAirInBox(x0, y0, z0, x1, y1, z1);
+  }
+  if (!allAir) {
+    phmap::flat_hash_set<std::uint64_t> visitedBlocks;
+    for (const auto &mv : movements) {
+      Vec3 cur = mv.from;
+      const Vec3 delta = mv.to - mv.from;
+      int maxIter = 16;
+      if (mv.axisDependentOriginalMovement.has_value() &&
+          delta.lengthSqr() > 0.0) {
+        const double dc[3] = {delta.x, delta.y, delta.z};
+        for (int axis : axisStepOrder(*mv.axisDependentOriginalMovement)) {
+          if (dc[axis] != 0.0) {
+            Vec3 next = cur;
+            if (axis == 0)
+              next.x += dc[0];
+            else if (axis == 1)
+              next.y += dc[1];
+            else
+              next.z += dc[2];
+            maxIter -= checkInsideBlocksSegment(world, cur, next,
+                                                insideEffectCollector_,
+                                                visitedBlocks, maxIter);
+            cur = next;
+          }
+        }
+      } else {
+        maxIter -= checkInsideBlocksSegment(world, mv.from, mv.to,
+                                            insideEffectCollector_,
+                                            visitedBlocks, 16);
+      }
+      if (maxIter <= 0) {
+        checkInsideBlocksSegment(world, mv.to, mv.to, insideEffectCollector_,
+                                 visitedBlocks, 1);
+      }
     }
   }
   insideEffectCollector_.applyAndClear(*this, world);
@@ -547,8 +579,7 @@ void Entity::applyEffectsFromBlocksList(
 }
 
 void Entity::applyEffectsFromBlocks(World &world) {
-  finalMovementsThisTick_.clear();
-  finalMovementsThisTick_ = std::move(movementThisTick_);
+  finalMovementsThisTick_.swap(movementThisTick_);
   movementThisTick_.clear();
   if (finalMovementsThisTick_.empty()) {
     finalMovementsThisTick_.push_back(Movement{oldPosition, position, std::nullopt});

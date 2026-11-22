@@ -257,9 +257,22 @@ void testEntitiesInPreservesSectionInsertionOrder() {
 
 void assertBucketInvariants(const EntitySectionBucket &bucket) {
   assert(bucket.entities.size() == bucket.boxes.size());
+  std::size_t live = 0;
+  std::size_t pushables = 0;
+  std::size_t hardColliders = 0;
+  std::size_t minecarts = 0;
+  std::size_t items = 0;
   for (std::size_t i = 0; i < bucket.entities.size(); ++i) {
     const Entity *e = bucket.entities[i];
-    assert(e != nullptr);
+    if (e == nullptr) {
+      assert(!bucket.active.test(i));
+      assert(!bucket.pushable.test(i));
+      assert(!bucket.hardCollider.test(i));
+      assert(!bucket.minecart.test(i));
+      assert(!bucket.item.test(i));
+      continue;
+    }
+    ++live;
     assert(e->entitySectionIndex == i);
     const Aabb expected = e->boundingBox();
     const Aabb &cached = bucket.boxes[i];
@@ -271,6 +284,29 @@ void assertBucketInvariants(const EntitySectionBucket &bucket) {
     assert(bucket.hardCollider.test(i) == e->canBeCollidedWith());
     assert(bucket.minecart.test(i) == e->isMinecart());
     assert(bucket.item.test(i) == e->isItemEntity());
+    pushables += e->isPushable() ? 1u : 0u;
+    hardColliders += e->canBeCollidedWith() ? 1u : 0u;
+    minecarts += e->isMinecart() ? 1u : 0u;
+    items += e->isItemEntity() ? 1u : 0u;
+  }
+  assert(bucket.liveCount() == live);
+  assert(bucket.pushable.count == pushables);
+  assert(bucket.hardCollider.count == hardColliders);
+  assert(bucket.minecart.count == minecarts);
+  assert(bucket.item.count == items);
+  if (bucket.size() <= 64u) {
+    assert(bucket.active.overflowWords.empty());
+    assert(bucket.pushable.overflowWords.empty());
+    assert(bucket.hardCollider.overflowWords.empty());
+    assert(bucket.minecart.overflowWords.empty());
+    assert(bucket.item.overflowWords.empty());
+  } else {
+    const std::size_t words = bucket.wordCount();
+    assert(bucket.active.overflowWords.size() == words);
+    assert(bucket.pushable.overflowWords.size() == words);
+    assert(bucket.hardCollider.overflowWords.size() == words);
+    assert(bucket.minecart.overflowWords.size() == words);
+    assert(bucket.item.overflowWords.size() == words);
   }
 }
 
@@ -278,7 +314,7 @@ void testEntitySectionBucketBoxOrderAndBitmaps() {
   World world;
   world.loadChunk(0, 0);
   // Fill one section with > 64 entities so BitPlane spills into overflowWords
-  // and later shrinks back cleanly when entities are discarded.
+  // and later shrinks back cleanly when tombstones cross the compaction threshold.
   std::vector<std::shared_ptr<Entity>> created;
   for (int i = 0; i < 66; ++i) {
     auto item = std::make_shared<ItemEntity>(
@@ -310,6 +346,7 @@ void testEntitySectionBucketBoxOrderAndBitmaps() {
   const EntitySectionBucket *bucket = world.findEntitySectionBucket(key);
   assert(bucket != nullptr);
   assert(bucket->size() == 70);
+  assert(bucket->liveCount() == 70);
   assert(!bucket->active.overflowWords.empty());
   assertBucketInvariants(*bucket);
 
@@ -331,19 +368,55 @@ void testEntitySectionBucketBoxOrderAndBitmaps() {
          1e-5);
   assertBucketInvariants(*bucket);
 
-  // Remove entities from index 10..15 to cross 70 -> 64 (overflow -> inline)
-  // and verify order and indices stay compact.
+  // Remove 6 entities in the middle (indices 10..15): O(1) tombstones leave
+  // trailing entities' indices untouched (<50% holes -> no compaction yet).
+  const std::uint32_t boatIndexBefore = boat->entitySectionIndex;
   for (int i = 10; i < 16; ++i)
     created[static_cast<std::size_t>(i)]->discard();
-  // Before tickEntities cleanup, active bitplane is already cleared!
   for (int i = 10; i < 16; ++i)
-    assert(!bucket->active.test(created[static_cast<std::size_t>(i)]
-                                    ->entitySectionIndex));
-  world.tickEntities();
+    assert(created[static_cast<std::size_t>(i)]->entitySectionIndex ==
+           Entity::kInvalidSectionIndex);
   bucket = world.findEntitySectionBucket(key);
   assert(bucket != nullptr);
-  assert(bucket->size() == 64);
+  assert(bucket->liveCount() == 64);
+  assert(bucket->size() == 70);
+  assert(boat->entitySectionIndex == boatIndexBefore);
+  assertBucketInvariants(*bucket);
+
+  // Remove 29 more items (indices 16..44 -> 35 live out of 70, exact 50%):
+  // crosses the compaction threshold, packs tightly to 35, shrinks overflow -> inline,
+  // and preserves exact insertion order.
+  for (int i = 16; i < 45; ++i)
+    created[static_cast<std::size_t>(i)]->discard();
+  bucket = world.findEntitySectionBucket(key);
+  assert(bucket != nullptr);
+  assert(bucket->liveCount() == 35);
+  assert(bucket->size() == 35);
   assert(bucket->active.overflowWords.empty());
+  assertBucketInvariants(*bucket);
+  // Removing one more (index 45 -> 34 live) leaves a single tombstone without
+  // re-compacting (<64 slots hysteresis) while still preserving query order.
+  created[45]->discard();
+  bucket = world.findEntitySectionBucket(key);
+  assert(bucket != nullptr);
+  assert(bucket->liveCount() == 34);
+  assert(bucket->size() == 35);
+  assert(bucket->active.overflowWords.empty());
+  assertBucketInvariants(*bucket);
+  std::vector<Entity *> expectedOrder;
+  for (int i = 0; i < 70; ++i) {
+    if (i >= 10 && i < 46)
+      continue;
+    expectedOrder.push_back(created[static_cast<std::size_t>(i)].get());
+  }
+  const auto queried = world.entitiesIn({0.0, 63.0, 0.0, 16.0, 68.0, 16.0});
+  assert(queried == expectedOrder);
+
+  world.tickEntities();
+  assert(world.entities.size() == 34);
+  bucket = world.findEntitySectionBucket(key);
+  assert(bucket != nullptr);
+  assert(bucket->liveCount() == 34);
   assertBucketInvariants(*bucket);
 }
 
@@ -427,6 +500,322 @@ void testNonPushableFilteringAndSameTickDiscard() {
   assert(cart->deltaMovement.lengthSqr() > 0.0);
 }
 
+void testImmediateOnMoveAndOnRemoveLifecycle() {
+  World world;
+  world.loadChunk(0, 0);
+  world.loadChunk(1, 0);
+
+  std::vector<int> removedIds;
+  world.entityRemovedObserver = [&](int id) { removedIds.push_back(id); };
+
+  auto boat =
+      std::make_shared<Boat>(world, Vec3{2.5, 65.0, 2.5}, "minecraft:oak_boat",
+                             "minecraft:oak_boat");
+  world.addEntity(boat);
+  const std::uint64_t secA = boat->entitySection;
+  const auto savedUuid = boat->uuid;
+  assert(world.findEntitySectionBucket(secA) != nullptr);
+  assert(world.entitySectionStorage().totalHardColliders() == 1u);
+
+  // Cross-section setPos() immediately migrates bucket and deletes empty old section.
+  boat->setPos(18.5, 81.0, 2.5);
+  const std::uint64_t secB = boat->entitySection;
+  assert(secB != secA);
+  assert(world.findEntitySectionBucket(secA) == nullptr);
+  assert(world.findEntitySectionBucket(secB) != nullptr);
+  assert(world.entitiesIn({1.0, 64.0, 1.0, 4.0, 67.0, 4.0}).empty());
+  const auto foundB = world.entitiesIn({17.0, 80.0, 1.0, 20.0, 83.0, 4.0});
+  assert(foundB.size() == 1u && foundB[0] == boat.get());
+  assert(world.entitySectionStorage().totalHardColliders() == 1u);
+
+  // Immediate onRemove on discard(): removes bucket, frees UUID, fires observer,
+  // and drops global collider count before tickEntities().
+  const int boatId = boat->id;
+  boat->discard();
+  assert(world.findEntitySectionBucket(secB) == nullptr);
+  assert(world.entitiesIn({17.0, 80.0, 1.0, 20.0, 83.0, 4.0}).empty());
+  assert(world.entitySectionStorage().totalHardColliders() == 0u);
+  assert(!world.hasEntityUuid(savedUuid));
+  assert(removedIds.size() == 1u && removedIds[0] == boatId);
+
+  // Double discard() is idempotent and does not fire observer twice.
+  boat->discard();
+  assert(removedIds.size() == 1u);
+
+  // Freed UUID can be reused immediately before tickEntities() sweeps World::entities.
+  auto replacement =
+      std::make_shared<Boat>(world, Vec3{2.5, 65.0, 2.5}, "minecraft:oak_boat",
+                             "minecraft:oak_boat");
+  replacement->uuid = savedUuid;
+  world.addEntity(replacement);
+  assert(world.hasEntityUuid(savedUuid));
+  assert(world.entitySectionStorage().totalHardColliders() == 1u);
+
+  world.tickEntities();
+  assert(world.entities.size() == 1u && world.entities[0] == replacement);
+}
+
+class TickOrderProbe final : public Entity {
+public:
+  TickOrderProbe(int tag, std::vector<int> &log,
+                 std::function<void(World &)> action = {})
+      : Entity("minecraft:item"), tag_(tag), log_(log),
+        action_(std::move(action)) {}
+  void tick(World &world) override {
+    log_.push_back(tag_);
+    if (action_) {
+      auto fn = std::move(action_);
+      fn(world);
+    }
+  }
+
+private:
+  int tag_;
+  std::vector<int> &log_;
+  std::function<void(World &)> action_;
+};
+
+void testEntityTickListCopyOnWriteAndOrder() {
+  World world;
+  world.loadChunk(0, 0);
+  std::vector<int> log;
+
+  std::shared_ptr<TickOrderProbe> e2;
+  std::shared_ptr<TickOrderProbe> e4;
+  auto e1 = std::make_shared<TickOrderProbe>(1, log, [&](World &w) {
+    // Discard e2 (later in this tick) and spawn e4 (must wait until next tick).
+    e2->discard();
+    e4 = std::make_shared<TickOrderProbe>(4, log);
+    e4->setPos(4.5, 65.0, 4.5);
+    w.addEntity(e4);
+  });
+  e2 = std::make_shared<TickOrderProbe>(2, log);
+  auto e3 = std::make_shared<TickOrderProbe>(3, log);
+  e1->setPos(2.5, 65.0, 2.5);
+  e2->setPos(3.5, 65.0, 2.5);
+  e3->setPos(4.5, 65.0, 2.5);
+  world.addEntity(e1);
+  world.addEntity(e2);
+  world.addEntity(e3);
+
+  // Tick 1: e1 runs, discards e2 (skipped), spawns e4 (deferred); e3 still runs.
+  world.tickEntities();
+  assert((log == std::vector<int>{1, 3}));
+  assert(world.entities.size() == 3u);
+
+  // Tick 2: e1, e3, e4 run in exact insertion order with zero mutations.
+  log.clear();
+  world.tickEntities();
+  assert((log == std::vector<int>{1, 3, 4}));
+
+  // Tick 3: steady-state second tick with zero mutations.
+  log.clear();
+  world.tickEntities();
+  assert((log == std::vector<int>{1, 3, 4}));
+}
+
+void testWorldMovePreservesEntityLifecycleCallbacks() {
+  World w1;
+  w1.loadChunk(0, 0);
+  w1.loadChunk(1, 0);
+  auto mob = std::make_shared<PushProbeLiving>();
+  mob->setPos(2.5, 65.0, 2.5);
+  w1.addEntity(mob);
+  const std::uint64_t sec0 = mob->entitySection;
+
+  World w2(std::move(w1));
+  std::vector<int> removedIds;
+  w2.entityRemovedObserver = [&](int id) { removedIds.push_back(id); };
+
+  // Cross-section move on moved-to World updates storage cleanly.
+  mob->setPos(18.5, 65.0, 2.5);
+  assert(mob->entitySection != sec0);
+  assert(w2.findEntitySectionBucket(sec0) == nullptr);
+  assert(w2.findEntitySectionBucket(mob->entitySection) != nullptr);
+  assert(w2.entitiesIn({17.0, 64.0, 1.0, 20.0, 68.0, 4.0}).size() == 1u);
+
+  // Discard on moved-to World fires observer on w2 and cleans up storage.
+  const int mobId = mob->id;
+  mob->discard();
+  assert(removedIds.size() == 1u && removedIds[0] == mobId);
+  assert(w2.findEntitySectionBucket(mob->entitySection) == nullptr);
+  w2.tickEntities();
+  assert(w2.entities.empty());
+}
+
+void testSectionStorageFastPathMatchesFallbackOrder() {
+  World world;
+  // Populate entities across negative and positive X, Y, Z spanning 0.
+  const int xs[] = {-2, -1, 0, 1};
+  const int ys[] = {-2, -1, 0, 1};
+  const int zs[] = {-2, -1, 0, 1};
+  for (int sx : xs) {
+    for (int sy : ys) {
+      for (int sz : zs) {
+        auto e = std::make_shared<ItemEntity>(
+            world,
+            Vec3{sx * 16.0 + 8.0, sy * 16.0 + 8.0, sz * 16.0 + 8.0},
+            ItemStack{"minecraft:stone", 1});
+        world.addEntity(e);
+      }
+    }
+  }
+
+  const auto &storage = world.entitySectionStorage();
+  const std::vector<Aabb> boxes = {
+      {-20.0, -20.0, -20.0, 20.0, 20.0, 20.0},
+      {-2.0, -2.0, -2.0, 2.0, 2.0, 2.0},
+      {-30.0, 0.0, -30.0, -1.0, 25.0, -1.0},
+      {0.0, -25.0, 0.0, 25.0, -1.0, 25.0},
+      {-10.0, -10.0, 0.0, 10.0, 10.0, 20.0},
+  };
+  for (const Aabb &box : boxes) {
+    std::vector<std::uint64_t> fastOrder;
+    std::vector<std::uint64_t> slowOrder;
+    storage.forEachAccessibleNonEmptySection(
+        box, [&](const EntitySectionBucket &bucket) {
+          assert(!bucket.entities.empty());
+          fastOrder.push_back(bucket.entities.front()->entitySection);
+        });
+    storage.forEachAccessibleNonEmptySectionSlow(
+        box, [&](const EntitySectionBucket &bucket) {
+          assert(!bucket.entities.empty());
+          slowOrder.push_back(bucket.entities.front()->entitySection);
+        });
+    assert(!fastOrder.empty());
+    assert(fastOrder == slowOrder);
+  }
+
+  // Also test out-of-range Y sections (sy = -40 and sy = 40) fall back cleanly.
+  auto lowEntity = std::make_shared<ItemEntity>(
+      world, Vec3{8.0, -40.0 * 16.0 + 8.0, 8.0},
+      ItemStack{"minecraft:stone", 1});
+  auto highEntity = std::make_shared<ItemEntity>(
+      world, Vec3{8.0, 40.0 * 16.0 + 8.0, 8.0},
+      ItemStack{"minecraft:stone", 1});
+  world.addEntity(lowEntity);
+  world.addEntity(highEntity);
+  assert(world.entitiesIn({0.0, -645.0, 0.0, 16.0, -625.0, 16.0}).size() == 1u);
+  assert(world.entitiesIn({0.0, 640.0, 0.0, 16.0, 660.0, 16.0}).size() == 1u);
+  lowEntity->discard();
+  highEntity->discard();
+  // Once out-of-range entities are removed, fast path matches slow path again.
+  std::vector<std::uint64_t> fastAfter;
+  std::vector<std::uint64_t> slowAfter;
+  const Aabb spanAll{-20.0, -20.0, -20.0, 20.0, 20.0, 20.0};
+  storage.forEachAccessibleNonEmptySection(
+      spanAll, [&](const EntitySectionBucket &bucket) {
+        fastAfter.push_back(bucket.entities.front()->entitySection);
+      });
+  storage.forEachAccessibleNonEmptySectionSlow(
+      spanAll, [&](const EntitySectionBucket &bucket) {
+        slowAfter.push_back(bucket.entities.front()->entitySection);
+      });
+  assert(fastAfter == slowAfter);
+}
+
+void testTombstoneAndCompactionPreservesInsertionOrder() {
+  World world;
+  world.loadChunk(0, 0);
+  const Aabb fullSec{0.0, 63.0, 0.0, 16.0, 68.0, 16.0};
+
+  // Interleave appends, middle tombstones, tail trims, and compaction across
+  // >64 and <=64 boundaries, asserting exact insertion order at every step.
+  std::vector<std::shared_ptr<Entity>> expected;
+  auto spawnMix = [&](int count) {
+    for (int i = 0; i < count; ++i) {
+      std::shared_ptr<Entity> e;
+      if (i % 7 == 0) {
+        e = std::make_shared<Boat>(world, Vec3{4.5, 65.0, 4.5},
+                                   "minecraft:oak_boat", "minecraft:oak_boat");
+      } else if (i % 5 == 0) {
+        e = std::make_shared<Minecart>(world, Vec3{5.5, 65.0, 5.5});
+      } else if (i % 3 == 0) {
+        auto mob = std::make_shared<PushProbeLiving>();
+        mob->setPos(6.5, 65.0, 6.5);
+        e = mob;
+      } else {
+        e = std::make_shared<ItemEntity>(world, Vec3{7.5, 65.0, 7.5},
+                                         ItemStack{"minecraft:stone", 1});
+      }
+      world.addEntity(e);
+      expected.push_back(e);
+    }
+  };
+
+  auto checkOrder = [&] {
+    std::vector<Entity *> expectedPtrs;
+    expectedPtrs.reserve(expected.size());
+    for (const auto &e : expected)
+      expectedPtrs.push_back(e.get());
+    assert(world.entitiesIn(fullSec) == expectedPtrs);
+    if (!expected.empty()) {
+      const EntitySectionBucket *b =
+          world.findEntitySectionBucket(expected.front()->entitySection);
+      assert(b != nullptr);
+      assertBucketInvariants(*b);
+    }
+  };
+
+  spawnMix(100);
+  checkOrder();
+
+  // Remove 20 scattered middle elements (80/100 live -> tombstones, no compact yet).
+  for (int i = 19; i >= 0; --i) {
+    const std::size_t idx = static_cast<std::size_t>(i * 4 + 1);
+    expected[idx]->discard();
+    expected.erase(expected.begin() + static_cast<std::ptrdiff_t>(idx));
+  }
+  const std::uint64_t secKey = expected.front()->entitySection;
+  assert(world.findEntitySectionBucket(secKey)->size() == 100);
+  assert(world.findEntitySectionBucket(secKey)->liveCount() == 80);
+  checkOrder();
+
+  // Append 10 new entities while tombstones are present; new ones must appear strictly after.
+  spawnMix(10);
+  assert(world.findEntitySectionBucket(secKey)->size() == 110);
+  assert(world.findEntitySectionBucket(secKey)->liveCount() == 90);
+  checkOrder();
+
+  // Remove trailing elements to exercise tail-trimming + trailing-tombstone reclaim.
+  for (int i = 0; i < 5; ++i) {
+    expected.back()->discard();
+    expected.pop_back();
+  }
+  assert(world.findEntitySectionBucket(secKey)->size() == 105);
+  checkOrder();
+
+  // Remove enough elements from the front to hit compaction (52*2 <= 105).
+  while (expected.size() > 52) {
+    expected.front()->discard();
+    expected.erase(expected.begin());
+  }
+  const EntitySectionBucket *afterCompact = world.findEntitySectionBucket(secKey);
+  assert(afterCompact != nullptr);
+  assert(afterCompact->size() == 52);
+  assert(afterCompact->liveCount() == 52);
+  assert(afterCompact->active.overflowWords.empty());
+  checkOrder();
+  // Remove two more from the compacted <=64 bucket (tombstones without re-compact).
+  for (int i = 0; i < 2; ++i) {
+    expected.front()->discard();
+    expected.erase(expected.begin());
+  }
+  assert(world.findEntitySectionBucket(secKey)->liveCount() == 50);
+  assert(world.findEntitySectionBucket(secKey)->size() == 52);
+  checkOrder();
+
+  // Remove remaining entities; empty section must be cleaned up immediately.
+  while (!expected.empty()) {
+    expected.back()->discard();
+    expected.pop_back();
+  }
+  assert(world.findEntitySectionBucket(secKey) == nullptr);
+  assert(world.entitySectionStorage().totalHardColliders() == 0u);
+  assert(world.entitySectionStorage().totalPushables() == 0u);
+  assert(world.entitiesIn(fullSec).empty());
+}
+
 } // namespace
 
 int main() {
@@ -439,5 +828,10 @@ int main() {
   testEntitiesInPreservesSectionInsertionOrder();
   testEntitySectionBucketBoxOrderAndBitmaps();
   testNonPushableFilteringAndSameTickDiscard();
+  testImmediateOnMoveAndOnRemoveLifecycle();
+  testEntityTickListCopyOnWriteAndOrder();
+  testWorldMovePreservesEntityLifecycleCallbacks();
+  testSectionStorageFastPathMatchesFallbackOrder();
+  testTombstoneAndCompactionPreservesInsertionOrder();
   return 0;
 }

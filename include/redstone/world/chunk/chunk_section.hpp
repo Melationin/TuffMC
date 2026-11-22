@@ -122,40 +122,75 @@ private:
   std::string defaultBiome_;
 };
 
-// 调色板存储基类：由堆块自身携带位宽，最多持有一块堆内存。
+// 调色板存储基类：仅使用 2 的幂位宽（1, 2, 4, 8, 16），统一以 64 位字打包存储，
+// 基类头携带无分支读取所需的指针与移位/掩码参数，读方块无需任何 switch 或除法。
 struct SectionStorage {
+  std::uint64_t *wordsPtr = nullptr;
+  BlockState::Id *palettePtr = nullptr;
+  std::uint8_t *paletteTickingPtr = nullptr;
+  std::uint64_t entryMask = 0;   // (1ull << bits) - 1
+  std::uint16_t wordCount = 0;   // 64, 128, 256, 512, 1024
+  std::uint16_t paletteCapacity = 0;
   std::uint16_t paletteSize = 0;
-  std::uint8_t bits = 0; // 1..8 或 16
+  std::uint8_t bits = 0;         // 仅限 1, 2, 4, 8, 16
+  std::uint8_t log2Bits = 0;     // 0, 1, 2, 3, 4
+  std::uint8_t log2PerWord = 0;  // 6, 5, 4, 3, 2
+  std::uint8_t perWordMask = 0;  // 63, 31, 15, 7, 3
+
+  std::uint16_t indexAt(std::size_t cell) const noexcept {
+    const std::size_t word = cell >> log2PerWord;
+    const std::size_t shift = (cell & perWordMask) << log2Bits;
+    return static_cast<std::uint16_t>((wordsPtr[word] >> shift) & entryMask);
+  }
+  BlockState::Id stateAt(std::size_t cell) const noexcept {
+    return palettePtr[indexAt(cell)];
+  }
 };
 
 template <std::uint8_t Bits>
 struct SectionStoragePacked final : SectionStorage {
-  static_assert(Bits >= 1 && Bits <= 7);
-  static constexpr std::size_t kPerWord = std::size_t{64} / Bits;
-  static constexpr std::size_t kWords =
-      (kLightVolume + kPerWord - 1) / kPerWord;
-  static constexpr std::size_t kPaletteCapacity = std::size_t{1} << Bits;
+  static_assert(Bits == 1 || Bits == 2 || Bits == 4 || Bits == 8 || Bits == 16,
+                "SectionStoragePacked only supports power-of-2 bit widths");
+  static constexpr std::uint8_t kLog2Bits =
+      Bits == 1 ? 0 : Bits == 2 ? 1 : Bits == 4 ? 2 : Bits == 8 ? 3 : 4;
+  static constexpr std::uint8_t kLog2PerWord =
+      static_cast<std::uint8_t>(6 - kLog2Bits);
+  static constexpr std::size_t kPerWord = std::size_t{1} << kLog2PerWord;
+  static constexpr std::size_t kWords = kLightVolume >> kLog2PerWord;
+  static constexpr std::size_t kPaletteCapacity =
+      Bits == 16 ? kLightVolume : (std::size_t{1} << Bits);
   static constexpr std::uint64_t kMask = (std::uint64_t{1} << Bits) - 1u;
 
-  SectionStoragePacked() { bits = Bits; }
+  SectionStoragePacked() {
+    wordsPtr = words.data();
+    palettePtr = palette.data();
+    paletteTickingPtr = paletteTicking.data();
+    entryMask = kMask;
+    wordCount = static_cast<std::uint16_t>(kWords);
+    paletteCapacity = static_cast<std::uint16_t>(kPaletteCapacity);
+    bits = Bits;
+    log2Bits = kLog2Bits;
+    log2PerWord = kLog2PerWord;
+    perWordMask = static_cast<std::uint8_t>(kPerWord - 1);
+  }
   std::array<std::uint64_t, kWords> words{};
   std::array<BlockState::Id, kPaletteCapacity> palette{};
   std::array<std::uint8_t, kPaletteCapacity> paletteTicking{};
 
   std::uint16_t indexAt(std::size_t cell) const noexcept {
-    const std::size_t word = cell / kPerWord;
-    const std::size_t shift = (cell % kPerWord) * Bits;
+    const std::size_t word = cell >> kLog2PerWord;
+    const std::size_t shift = (cell & (kPerWord - 1)) << kLog2Bits;
     return static_cast<std::uint16_t>((words[word] >> shift) & kMask);
   }
   void setIndexAt(std::size_t cell, std::uint16_t value) noexcept {
-    const std::size_t word = cell / kPerWord;
-    const std::size_t shift = (cell % kPerWord) * Bits;
+    const std::size_t word = cell >> kLog2PerWord;
+    const std::size_t shift = (cell & (kPerWord - 1)) << kLog2Bits;
     words[word] = (words[word] & ~(kMask << shift)) |
                   ((static_cast<std::uint64_t>(value) & kMask) << shift);
   }
   void atomicSetIndexAt(std::size_t cell, std::uint16_t value) noexcept {
-    const std::size_t word = cell / kPerWord;
-    const std::size_t shift = (cell % kPerWord) * Bits;
+    const std::size_t word = cell >> kLog2PerWord;
+    const std::size_t shift = (cell & (kPerWord - 1)) << kLog2Bits;
     const std::uint64_t next =
         (words[word] & ~(kMask << shift)) |
         ((static_cast<std::uint64_t>(value) & kMask) << shift);
@@ -164,59 +199,16 @@ struct SectionStoragePacked final : SectionStorage {
   }
 };
 
-struct SectionStorage8 final : SectionStorage {
-  static constexpr std::size_t kPaletteCapacity = 256;
-  SectionStorage8() { bits = 8; }
-  std::array<std::uint8_t, kLightVolume> indices{};
-  std::array<BlockState::Id, 256> palette{};
-  std::array<std::uint8_t, 256> paletteTicking{};
-
-  std::uint16_t indexAt(std::size_t cell) const noexcept {
-    return indices[cell];
-  }
-  void setIndexAt(std::size_t cell, std::uint16_t value) noexcept {
-    indices[cell] = static_cast<std::uint8_t>(value);
-  }
-  void atomicSetIndexAt(std::size_t cell, std::uint16_t value) noexcept {
-    std::atomic_ref<std::uint8_t>(indices[cell])
-        .store(static_cast<std::uint8_t>(value), std::memory_order_release);
-  }
-};
-
-struct SectionStorage16 final : SectionStorage {
-  static constexpr std::size_t kPaletteCapacity = kLightVolume;
-  SectionStorage16() { bits = 16; }
-  std::array<std::uint16_t, kLightVolume> indices{};
-  std::array<BlockState::Id, kLightVolume> palette{};
-  std::array<std::uint8_t, kLightVolume> paletteTicking{};
-
-  std::uint16_t indexAt(std::size_t cell) const noexcept {
-    return indices[cell];
-  }
-  void setIndexAt(std::size_t cell, std::uint16_t value) noexcept {
-    indices[cell] = value;
-  }
-  void atomicSetIndexAt(std::size_t cell, std::uint16_t value) noexcept {
-    std::atomic_ref<std::uint16_t>(indices[cell])
-        .store(value, std::memory_order_release);
-  }
-};
+using SectionStorage8 = SectionStoragePacked<8>;
+using SectionStorage16 = SectionStoragePacked<16>;
 
 inline std::uint8_t minBitsForPaletteSize(std::size_t paletteSize) noexcept {
   if (paletteSize <= 2)
     return 1;
   if (paletteSize <= 4)
     return 2;
-  if (paletteSize <= 8)
-    return 3;
   if (paletteSize <= 16)
     return 4;
-  if (paletteSize <= 32)
-    return 5;
-  if (paletteSize <= 64)
-    return 6;
-  if (paletteSize <= 128)
-    return 7;
   if (paletteSize <= 256)
     return 8;
   return 16;
@@ -233,16 +225,8 @@ decltype(auto) visitSectionStorage(StoragePtr *base, Fn &&fn) {
       return fn(static_cast<const SectionStoragePacked<1> *>(base));
     case 2:
       return fn(static_cast<const SectionStoragePacked<2> *>(base));
-    case 3:
-      return fn(static_cast<const SectionStoragePacked<3> *>(base));
     case 4:
       return fn(static_cast<const SectionStoragePacked<4> *>(base));
-    case 5:
-      return fn(static_cast<const SectionStoragePacked<5> *>(base));
-    case 6:
-      return fn(static_cast<const SectionStoragePacked<6> *>(base));
-    case 7:
-      return fn(static_cast<const SectionStoragePacked<7> *>(base));
     case 8:
       return fn(static_cast<const SectionStorage8 *>(base));
     case 16:
@@ -255,16 +239,8 @@ decltype(auto) visitSectionStorage(StoragePtr *base, Fn &&fn) {
       return fn(static_cast<SectionStoragePacked<1> *>(base));
     case 2:
       return fn(static_cast<SectionStoragePacked<2> *>(base));
-    case 3:
-      return fn(static_cast<SectionStoragePacked<3> *>(base));
     case 4:
       return fn(static_cast<SectionStoragePacked<4> *>(base));
-    case 5:
-      return fn(static_cast<SectionStoragePacked<5> *>(base));
-    case 6:
-      return fn(static_cast<SectionStoragePacked<6> *>(base));
-    case 7:
-      return fn(static_cast<SectionStoragePacked<7> *>(base));
     case 8:
       return fn(static_cast<SectionStorage8 *>(base));
     case 16:
@@ -312,7 +288,10 @@ public:
   // 工作线程可以继续读到同一份方块数据（不会把源对象掏空）。
   BlockSection share() const;
 
-  BlockState::Id get(int index) const;
+  inline BlockState::Id get(int index) const noexcept {
+    const SectionStorage *base = storage.get();
+    return base ? base->stateAt(static_cast<std::size_t>(index)) : single;
+  }
   bool tryGetRandomlyTicking(int index, BlockState::Id &outId) const;
   void initSingleRandomTick(BlockState::Id state);
   BlockState::Id set(int index, BlockState::Id state, bool compact = false,

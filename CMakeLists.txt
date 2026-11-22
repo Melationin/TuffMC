@@ -94,6 +94,7 @@ add_library(redstone_core
   src/world/entity/minecart.cpp
   src/world/entity/player.cpp
   src/world/entity/entity_codec_general.cpp
+  src/world/entity/entity_section_manager.cpp
   src/world/entity/world_entities.cpp
   src/world/entity/explosion.cpp
   src/world/block/rail.cpp

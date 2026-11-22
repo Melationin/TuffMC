@@ -496,35 +496,22 @@ protected:
   std::vector<Movement> finalMovementsThisTick_;
   StepBasedInsideBlockEffectApplier insideEffectCollector_;
   std::optional<BlockState> inBlockState_;
-  // 以下三个内联同步方法用于原位更新 `EntitySectionBucket` 中的 SOA（结构体数组）缓存：
-  // `World` 的碰撞检测与推挤循环直接扫描桶内的 `boxes` 和位平面（`Active`/`Pushable`）以提升缓存局部性，
-  // 因此位置变更、可推挤状态切换或实体销毁时必须即时同步回桶，避免等下一刻全量重分桶。
-  void syncSectionBoundingBox() noexcept {
-    if (sectionBucket_ != nullptr &&
-        entitySectionIndex < sectionBucket_->boxes.size()) {
-      sectionBucket_->boxes[entitySectionIndex] = boundingBox();
-    }
-  }
+  // 以下内联同步方法用于原位更新 `EntitySectionBucket` 中的 SOA 缓存与全局计数：
   void syncSectionPushable() noexcept {
-    if (sectionBucket_ != nullptr &&
-        entitySectionIndex < sectionBucket_->size()) {
-      sectionBucket_->setFlag(entitySectionIndex, EntitySectionFlag::Pushable,
-                              isPushable());
-    }
+    if (levelCallback_ != nullptr)
+      levelCallback_->syncEntityPushable(*this);
   }
-  void syncSectionRemoval() noexcept {
-    if (sectionBucket_ != nullptr &&
-        entitySectionIndex < sectionBucket_->size()) {
-      sectionBucket_->setFlag(entitySectionIndex, EntitySectionFlag::Active,
-                              false);
-      sectionBucket_->setFlag(entitySectionIndex, EntitySectionFlag::Pushable,
-                              false);
-    }
+  void syncSectionHardCollider() noexcept {
+    if (levelCallback_ != nullptr)
+      levelCallback_->syncEntityHardCollider(*this);
   }
 
 private:
   friend struct EntitySectionBucket;
+  friend class EntitySectionStorage;
+  friend class EntitySectionManager;
   friend class World;
+  EntitySectionManager *levelCallback_ = nullptr;
   EntitySectionBucket *sectionBucket_ = nullptr;
   void addPassenger(Entity &passenger);
   void removePassenger(Entity &passenger);
