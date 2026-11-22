@@ -4689,3 +4689,38 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 未实施 `// TODO(perf)` 的热路径去虚化/分桶批处理优化，未拆分 88 种生物的纯数值空壳子类。
 
 实现提交：`225faf6`。
+
+
+### 2026-11-23：`EntitySectionBucket` SoA 推挤快路径、`computePushImpulse` 单除法与 word 级脏位聚合
+
+**范围**
+
+1. **`EntitySectionBucket` SoA 推挤数据与快/慢路径分流**：在 `EntitySectionBucket` 新增与 `entities`/`boxes` 严格对齐的 `posXZ`、`pendingPushDelta` 数组及 `simplePushTarget`/`pendingPush` 位平面，并在 `EntitySectionStorage` 维护 `O(1)` `dirtyPushBuckets_` 列表；`World::pushLivingEntities` 通过 `fastWord = activePush & simplePushTarget` 在 `inTickEntities_` 期间对常规可推实体执行零 `Entity*` 解引用的纯连续内存扫描与延迟冲量累加，在每个实体 `tick()`/`rideTick()` 前按需刷回、在 `World::tickEntities()` 末尾（RAII）及 `World::explode()` 开头全量刷回。
+2. **热路径微优化**：将 `computePushImpulse` 的 3 次双精度除法合并为单次标量因子 `scale = (distMax <= 1.0) ? (0.05 / sqrt(distMax)) : (0.05 / distMax)`（`distMax > 1.0` 时免除 `sqrt`）；在 `BitPlane` 新增 `orWord(wordIdx, bits)`，将推挤内循环逐对 `pendingPush.set(idx, true)` 改为寄存器 `pushedMask |= (1ull << bit)` + 按 64-bit word 一次写回。
+3. **顺手修复潜在 UB**：`PhantomSpawner::tick` 改为先快照 `alivePlayers(world)` 再循环生成幻翼，避免 `world.addEntity` 引起 `world.entities` 扩容失效引用。
+
+**源码依据**
+
+- `net/minecraft/world/entity/{Entity,LivingEntity,decoration/ArmorStand,vehicle/AbstractMinecart}.java`
+- `net/minecraft/world/level/entity/EntitySection.java`、`EntitySectionStorage.java`
+
+**改动文件**
+
+- `include/redstone/world/entity/{entity,entity_section_manager}.hpp`、`include/redstone/world/level/engine.hpp`
+- `src/world/entity/{entity_base,entity_section_manager,world_entities,explosion}.cpp`、`src/world/entity/decoration/armor_stand.cpp`、`src/world/entity/vehicle/minecart.cpp`
+- `src/world/level/spawning/custom_spawners.cpp`
+- `tests/entity_core_tests.cpp`
+
+**测试、构建与基准对照**
+
+- WSL2 `ninja -C build` 构建通过，CTest **75/75（100%）通过**。
+- 与 `cdee56c` 同机交错 A/B（Release + `jemalloc`，CPU 2）：
+  - **实体挤压**（`PURE_CREEPERS_IN_1X1`，3 轮 `median_ms` 均值）：`N=200` `1.034 -> 0.969 ms`（**-6.3%**），`N=500` `3.756 -> 3.331 ms`（**-11.3%**），`N=750` `7.491 -> 5.745 ms`（**-23.3%**），`N=1000` `11.446 -> 9.116 ms`（**-20.4%**）；`CREEPERS_PLUS_500_NON_PUSHABLES` `N=500` `4.649 -> 4.372 ms`（**-5.9%**）。
+  - **世吞**（1000 tick，无光照）：`tick=250/500/750/1000` 全部 6 项指纹 **100% 比特级一致**；2 轮均值 `mean_ms` `2.766 -> 2.821 ms`、`median_ms` `2.203 -> 2.190 ms`（持平无回归）。
+- 结论范围：26.1 源码对照 + C++ 回归测试 + 离线 A/B 基准；本轮未运行真实 26.1 服务端在线差分。
+
+**明确没有做**
+
+- 未对 `computePushImpulse` 做 SIMD 向量化，未消除 `N <= 100` 场景下 `setPos` 同步 `posXZ` 带来的微量固定开销（约 `+0.003~0.03 ms`）。
+
+实现提交：`22ee86f`。
