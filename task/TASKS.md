@@ -4724,3 +4724,47 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 未对 `computePushImpulse` 做 SIMD 向量化，未消除 `N <= 100` 场景下 `setPos` 同步 `posXZ` 带来的微量固定开销（约 `+0.003~0.03 ms`）。
 
 实现提交：`22ee86f`。
+
+
+### 2026-11-23：26.1 Mob AI / 寻路框架、畜牧 AI 与 100×100（10,000 区块）全热路径优化
+
+**范围**
+
+1. **26.1 Mob AI 与寻路核心**：新增 `world/entity/ai/{pathfinder,goal,control,navigation,sensing,util,brain}/`（`BinaryHeap`/`Node`/`Path`/`PathFinder`/`WalkNodeEvaluator`、`Goal`/`GoalSelector`、通用/战斗/仇恨目标、四套控制组件 `MoveControl`/`LookControl`/`JumpControl`/`BodyRotationControl`、`PathNavigation`/`GroundPathNavigation`、`Sensing`、`RandomPos`、`Brain`），接入 `Mob`/`Zombie`/`Creeper`/`Slime`/`MagmaCube`/`Animal`；顺手修复 `resolveEntityFluidState` 未检查 `waterloggedOf(state)` 导致干燥半砖/活板门触发浮力的 bug。
+2. **畜牧 AI 与协议 775 交互挂钩**：新增 `BreedGoal`/`TemptGoal`/`FollowParentGoal`/`EatBlockGoal` 与 `Pig`/`Cow`/`Sheep` 子类，补齐协议 775 `attack` 攻击包、`ClientboundEntityEventPacket` 实体事件广播及主/副手装备同步。
+3. **26.1 水生生物刷怪阻挡与掉落表对齐**：修复 `WaterAnimal`/`AgeableWaterCreature`/`Drowned`/`Strider` 覆写 `isSpawnUnobstructed`（对齐 `checkSpawnObstruction`）；按 26.1 `VanillaBlockLoot` 对齐无工具/水流冲刷/形状破坏的 `blockDrops`（`snow`/`powder_snow`/剪刀限定植物/树叶返回空、`short_grass`/`fern`/`tall_grass`/`large_fern` 按 12.5% 掉 `wheat_seeds` 且双格植物仅下格掉落、`dead_bush` 掉 0..2 木棍）；对齐 `ItemEntity::tick`（`applyEffectsFromBlocksForLastMovements`、`getBlockPosBelowThatAffectsMyMovement`、二次 `updateFluidInteraction`）。
+4. **100×100（10,000 区块）全链路性能优化**：
+   - 64×64 二维 `PlayerSpatialGrid` 加速全图玩家空间查询；
+   - `NaturalSpawner` 直传 `WorldChunk*`、单格预过滤后再惰性构造 `LocalSectionCache<3,2,3>`、`mobsAt` 去重；
+   - 编译期定长 `FixedBitStorage<Bits, Size>` / `FixedHeightmap<MinY, Height>`、零堆分配零除法 `Heightmap`，以及 `WorldChunk::heightmaps` 值嵌入；
+   - SBO `VoxelShape`（`uint8_t` 计数 + 2 个内联 `ShapeBox`，`>2` 才堆分配）、`World::isLoaded(Pos, outChunk)` + `BaseChunk::getBlock(Pos)` 与收紧后的 `World::findSupportingBlock`；
+   - 热点 1/2/4/5 与实体热路径：`Entity::getOnPos` O(1) 方块标志位、`Entity::applyEffectsFromBlocksList` 静止单格空气快路径与去 `dynamic_cast`、`World::hasBlockCollision` / `World::noCollision` 单格空气与紧边界快路径、`ChunkMap::worldIndexRevision_` 缓存有序区块列表、`BlockSection::fluidCount` + `blockStateHasFluid` 干燥区段 O(1) 跳过、`Entity`/`Mob`/`LivingEntity` 高频 `SynchedEntityData` 镜像与零拷贝 `SynchedEntityData::set<T>` + O(1) 槽位直查。
+
+**源码依据**
+
+- `net/minecraft/world/level/pathfinder/{BinaryHeap,Node,Path,PathFinder,NodeEvaluator,WalkNodeEvaluator,PathType}.java`
+- `net/minecraft/world/entity/ai/{goal/*,control/*,navigation/*,sensing/Sensing,util/*,Brain}.java`
+- `net/minecraft/world/entity/{Entity,LivingEntity,Mob,item/ItemEntity,animal/*,monster/*}.java`
+- `net/minecraft/world/level/NaturalSpawner.java`、`LevelChunkSection.java`、`Heightmap.java`、`SimpleBitStorage.java`
+- `net/minecraft/data/loot/packs/VanillaBlockLoot.java`、`net/minecraft/data/loot/BlockLootSubProvider.java`
+
+**改动文件**
+
+- 新增 `include/redstone/world/entity/ai/`、`src/world/entity/ai/`、`include/redstone/world/entity/mob/livestock.hpp`、`src/world/entity/mob/livestock.cpp`、`include/redstone/world/entity/player_spatial_grid.hpp`、`src/world/entity/player_spatial_grid.cpp`、`include/redstone/world/chunk/bit_storage.hpp`、`tests/{pathfinder,ai_framework,mob_ai,livestock_ai,player_spatial_grid}_tests.cpp`
+- 修改 `CMakeLists.txt`、`include/redstone/world/{chunk,entity,fluid,level}/`、`src/world/{chunk,entity,fluid,level,block/entity/piston.cpp,levelgen/proto_chunk.cpp}`、`src/network/{server_main,session,session_interaction,session_tracking}.cpp`、`tests/{entity,entity_core,heightmap,mob_spawning,natural_spawner,portal,section_cache,shapes,weather}_tests.cpp`
+
+**测试、构建与压测对照**
+
+- WSL2 Release `-O3` + `jemalloc` 全量构建通过（修改 TU 零警告），CTest **80/80（100%）通过**。
+- 100×100（10,000 真实 26.1 主世界区块，`seed=12345`，16 线程生成 + 同步光照 + `SPAWN` 期生物）+ 25 假人（5×5 网格）离线压测演进：
+  - **Scen 2（1 玩家 + 10k 区块）**：TOTAL `32.05 ms` → **`9.08 ms`**（`Entities+Rest: 5.15 ms`，`>20ms=0`）；
+  - **Scen 3（25 玩家 + 3,748 活体 AI 生物 + 实时刷怪 + 10k 随机刻）**：TOTAL `593.75 ms` → **`21.70 ms`**（`p99=24.14 ms`，`max=24.39 ms`，**27.4× 提速**；`natSpawn 474.31 → 7.91 ms`、`randomTk 11.48 → 3.22 ms`、`Entities+Rest 107.96 → 10.57 ms`）；
+  - **Scen 4（25 玩家，3,720 生物 `NoAI=true`）**：TOTAL **`11.62 ms`**（`Entities+Rest: 8.31 ms`，`2.23 µs/mob`）；
+  - **Scen 5（25 玩家，3,696 生物 `NoAI=false`）**：TOTAL `118.84 ms` → **`13.16 ms`**（`p99=14.94 ms`，`max=15.44 ms`，`>20ms=0`；`Entities+Rest: 9.81 ms`，纯 AI 增量 **`+1.50 ms/t` ≈ `0.41 µs/mob`**）；内存 RSS `1252 → 1158 MB`。
+- 结论范围：26.1 源码对照 + C++ 80/80 回归测试 + 100×100 离线压测；本轮未运行真实 26.1 服务端在线差分测试。
+
+**明确没有做**
+
+- 未实现其余冷门生物专属 AI、完整数据驱动 JSON 战利品表求值（`blockDrops` 仍留 `// TODO`）及叶片非随机刻破坏的树苗/木棍/苹果掉落；未运行真实 26.1 在线差分测试。
+
+实现提交：`e0067a4`。
