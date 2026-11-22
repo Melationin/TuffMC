@@ -4623,3 +4623,37 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 未修改 `World::readSectionCell`（仍调用 `visitSectionStorage`）、未实现 `/fill` 指令、未添加 `SO_REUSEADDR`。
 
 实现提交：`6977109`。
+
+
+### 2026-11-22：全仓多态/`instanceof` 硬编码与特判整治（1～3 批 + 样板瘦身）
+
+**范围**
+
+1. **行为偏差修复**：从官方 26.1 `assets/block26_1/block_inventory.tsv` 全量导出 201 个 `BlockClassFlag::HasBlockEntity`（同步 `IronBars`/`Wool`/`CandleCake` 与 `PushReaction` 枚举）；将铁轨/活塞/流体/下落方块生命周期回调统一进 `BlockBehaviours`，修复活塞摧毁上坡铁轨漏移除回调；修复 `rail.cpp` 过期 3 方块 `signalSource()`；将 `isRedstoneConductor` 与 `blocksMotion` 切至预计算表 `kStateBasicInfo`；修复 `session_interaction.cpp` 实体阻挡（改用 `Entity::blocksBuilding && !isSpectator()`）并消除重复桶逻辑。
+2. **方块零虚表分发表收口**：在 `Block` 上扩展静态注册期分发表（红石信号/模拟输出、`entityInside`/`stepOn`/`fallOn`/`updateEntityMovementAfterFallOn`/`onProjectileHit`/`onExplosionHit`/`handlePrecipitation`、`useItemOn`/`useWithoutItem`/`canBeReplaced`/`getStateForPlacement`/`canSurvive`/`setPlacedBy`/`playerWillDestroy`/`performBonemeal`），保持 `sizeof(BlockState) == 16` 与 `!std::is_polymorphic_v<Block>`。
+3. **实体虚接口与 `MobTypeSpec` 单一事实源**：为 `Entity` 补齐虚序列化（`addAdditionalSaveData`/`readAdditionalSaveData`/`canSerialize`）、统一工厂 `createEntityById`、`playerTouch`、`getYHeadRot`/`setYHeadRot`、`interact`、`addEntityPacketData`、`getBlockExplosionResistance`/`shouldBlockExplode`（对齐 26.1 `MinecartTNT` 点燃态护轨）；清除 `entity_codec_general.cpp` 17 分支 `dynamic_cast` 阶梯与 `mob.cpp` 15+ 处 `typeName()` 分支，收敛至紧凑位掩码表 `kMobTypeSpecs`（88 种生物）。
+4. **方块实体与发射器统一**：以 `BlockEntityTypeDesc` 为单一真相源移除平行的 `ContainerKind` 枚举与重复钩子，在 `Block` 注册期绑定 1 字节 `blockEntityType_`；将发射器 240 行字符串/船后缀链重构为按 `Item::id()` O(1) 索引的 `DispenserRegistry`。
+5. **残留字符串与维度硬编码清理 + 样板瘦身**：`tree_feature` 放置器转解析期枚举（`TrunkPlacerKind`/`FoliagePlacerKind`）；维度名硬编码迁入 `DimensionTypeSpec` 与 `ChunkGenerator::seaLevel()`；加载票持久化改用 `TicketType::persist()` 与值相等；清除 `_candle_cake`/`_sign` 后缀特判；随后完成一轮零行为变更瘦身（净削减 703 行样板）。
+
+**源码依据**
+
+- `net/minecraft/world/level/block/{Blocks,BlockBehaviour,RailBlock,RedStoneOreBlock,PointedDripstoneBlock,CampfireBlock}.java`、`piston/PistonBaseBlock.java`
+- `net/minecraft/world/entity/{Entity,LivingEntity,Mob,ArmorStand,vehicle/MinecartTNT}.java`、`EntityGetter.java`、`ServerEntity.java`、`EntityBasedExplosionDamageCalculator.java`、`ServerExplosion.java`
+- `net/minecraft/core/dispenser/DispenseItemBehavior.java`、`world/item/{BlockItem,ItemUtils}.java`
+- `net/minecraft/world/level/dimension/{DimensionType,BuiltinDimensionTypes}.java`、`world/level/TicketStorage.java`
+
+**改动文件**
+
+- 新增：`src/world/block/entity_behaviours.cpp`、`src/world/block/interaction_behaviours.cpp`、`src/world/entity/entity_nbt_helpers.hpp`、`tests/block_behaviours_tests.cpp`（并包含工作区既有未提交的 `local_section_cache.hpp`/`Pos::relative` 内联与 `tests/section_cache_tests.cpp`）。
+- 修改：`scripts/generate_blocks_data.py`、`src/generated/blocks_registry.inc`、`include/redstone/world/block/*`、`src/world/block/*`、`include/redstone/world/entity/*`、`src/world/entity/*`、`include/redstone/world/fluid/fluid.hpp`、`src/world/fluid/fluid_flow.cpp`、`include/redstone/world/item/item_use.hpp`、`src/world/item/item_use.cpp`、`include/redstone/world/level/*`、`src/world/level/*`、`include/redstone/world/levelgen/feature.hpp`、`src/world/levelgen/{feature,tree_feature}.cpp`、`src/world/chunk/{litematic,storage}.cpp`、`src/commands/command.cpp`、`src/network/*`、`src/core/shapes.cpp`、`CMakeLists.txt` 及 13 个测试文件。
+
+**测试与构建**
+
+- WSL2 `ninja -C build` 0 警告构建通过，完整 CTest **75/75（100%）通过**。
+- 结论范围：26.1 源码对照 + C++ 回归测试通过；本轮未运行外部真实 26.1 服务端在线差分测试。
+
+**明确没有做**
+
+- 未把 `Item` 73 项 `ItemBehaviorKind` 全部拆成虚子类，未改造世界生成 `DensityFunction`/`SurfaceRules`/`ConfiguredFeature` 的枚举分发表（属于面向热路径的零虚表设计），未实现通用 `AbstractContainerMenu` 菜单体系与完整 `DataComponentType` 注册表编解码器。
+
+实现提交：`db2b396`。
