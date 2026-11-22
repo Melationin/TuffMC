@@ -1,4 +1,5 @@
 #include "redstone/world/entity/projectiles.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
 #include "redstone/world/entity/decorative_entities.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/core/shapes.hpp"
@@ -20,22 +21,6 @@ float wrapDeg(float deg) {
 
 float rotlerp(float current, float target, float factor) {
   return current + factor * wrapDeg(target - current);
-}
-
-int computeTargetRedstoneStrength(Direction face, Vec3 hitLocation) {
-  const auto frac = [](double v) { return v - std::floor(v); };
-  const double dx = std::abs(frac(hitLocation.x) - 0.5);
-  const double dy = std::abs(frac(hitLocation.y) - 0.5);
-  const double dz = std::abs(frac(hitLocation.z) - 0.5);
-  double dist = 0.0;
-  if (face == Direction::Up || face == Direction::Down)
-    dist = std::max(dx, dz);
-  else if (face == Direction::North || face == Direction::South)
-    dist = std::max(dx, dy);
-  else
-    dist = std::max(dy, dz);
-  const double scaled = std::clamp((0.5 - dist) / 0.5, 0.0, 1.0);
-  return std::max(1, static_cast<int>(std::ceil(15.0 * scaled)));
 }
 
 void triggerWoodenButtonFromArrow(World &world, Pos pos,
@@ -157,30 +142,7 @@ void Projectile::tick(World &world) {
 
 void Projectile::onHitBlock(World &world, const BlockHitResult &hit) {
   const BlockState state = world.getBlock(hit.pos);
-  if (state.is(Blocks::TARGET)) {
-    const int power = computeTargetRedstoneStrength(hit.direction, hit.location);
-    if (!world.hasScheduledTick(hit.pos, state.block()))
-      targetHit(world, hit.pos, state, power, targetBlockPulseTicks());
-  } else if (state.is(Blocks::BELL)) {
-    world.log.push_back({"bell_ring", hit.pos, typeName()});
-  } else if (state.is(Blocks::CHORUS_FLOWER)) {
-    world.setBlock(hit.pos, airState(), 3);
-    world.log.push_back({"chorus_flower_broken", hit.pos, typeName()});
-  } else if (state.is(Blocks::DECORATED_POT)) {
-    world.setBlock(hit.pos, airState(), 3);
-    for (int i = 0; i < 4; ++i)
-      world.spawnItem(hit.pos, "minecraft:brick", 1);
-    world.log.push_back({"decorated_pot_shattered", hit.pos, typeName()});
-  } else if (isOnFire()) {
-    if (state.is(Blocks::TNT)) {
-      world.primeTntBlock(hit.pos);
-    } else if ((state.is(Blocks::CAMPFIRE) ||
-                state.is(Blocks::SOUL_CAMPFIRE) || state.block().isCandle()) &&
-               !litOf(state) &&
-               state.getView("waterlogged", "false") != "true") {
-      world.setBlock(hit.pos, state.with(PropertyKind::Lit, std::uint8_t{1}), 3);
-    }
-  }
+  state.block().onProjectileHit(world, state, hit, *this);
 }
 
 void Projectile::onHitEntity(World &, const EntityHitResult &) {}
@@ -356,13 +318,6 @@ void ThrownTrident::syncDataFields() {
 
 void ThrownTrident::onHitBlock(World &world, const BlockHitResult &hit) {
   AbstractArrow::onHitBlock(world, hit);
-  const BlockState hitState = world.getBlock(hit.pos);
-  if (hitState.is(Blocks::POINTED_DRIPSTONE) &&
-      deltaMovement.length() > 0.6) {
-    for (const auto &drop : blockDrops(hitState))
-      world.spawnItem(hit.pos, drop.id, drop.count);
-    world.setBlock(hit.pos, airState(), 3);
-  }
 }
 
 ThrowableItemProjectile::ThrowableItemProjectile(std::string typeName,
@@ -535,6 +490,82 @@ void WindCharge::tick(World &world) {
   } else {
     setPos(nextPos);
     updateRotation();
+  }
+}
+
+void Projectile::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  if (ownerUuid_ != std::array<std::int32_t, 4>{}) {
+    addTag(compound, "Owner",
+           makeIntArray(
+               {ownerUuid_[0], ownerUuid_[1], ownerUuid_[2], ownerUuid_[3]}));
+  }
+}
+
+void Projectile::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  if (const nbt::Tag *ow = field(compound, "Owner")) {
+    if (ow->type == 11 && ow->ints.size() == 4)
+      setOwnerUuid({ow->ints[0], ow->ints[1], ow->ints[2], ow->ints[3]});
+  }
+}
+
+void AbstractArrow::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  Projectile::addAdditionalSaveData(compound);
+  addTag(compound, "pickup", intTag(1, static_cast<int>(pickup)));
+  addTag(compound, "shake", intTag(1, shakeTime));
+  addTag(compound, "damage", realTag(6, baseDamage_));
+  addTag(compound, "crit", intTag(1, crit_ ? 1 : 0));
+  addTag(compound, "PierceLevel", intTag(1, pierceLevel_));
+  addTag(compound, "inGround", intTag(1, inGround_ ? 1 : 0));
+  addTag(compound, "life", intTag(2, life_));
+}
+
+void AbstractArrow::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  Projectile::readAdditionalSaveData(compound);
+  if (auto pk = integerField(compound, "pickup"))
+    pickup = static_cast<Pickup>(std::clamp<std::int64_t>(*pk, 0, 2));
+  if (auto sh = integerField(compound, "shake"))
+    shakeTime = static_cast<int>(*sh);
+  if (auto dmg = realField(compound, "damage"))
+    setBaseDamage(*dmg);
+  if (auto cr = integerField(compound, "crit"))
+    setCritArrow(*cr != 0);
+  if (auto pl = integerField(compound, "PierceLevel"))
+    setPierceLevel(static_cast<std::uint8_t>(*pl));
+  if (auto ig = integerField(compound, "inGround"))
+    setInGround(*ig != 0);
+  if (auto lf = integerField(compound, "life"))
+    setLife(static_cast<int>(*lf));
+}
+
+void SpectralArrow::addAdditionalSaveData(nbt::Tag &compound) const {
+  AbstractArrow::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "Duration", entity_nbt::intTag(3, duration));
+}
+
+void SpectralArrow::readAdditionalSaveData(const nbt::Tag &compound) {
+  AbstractArrow::readAdditionalSaveData(compound);
+  if (auto dur = entity_nbt::integerField(compound, "Duration"))
+    duration = static_cast<int>(*dur);
+}
+
+void ThrowableItemProjectile::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  Projectile::addAdditionalSaveData(compound);
+  if (!item.empty())
+    addTag(compound, "Item", encodeItemStackTag(item));
+}
+
+void ThrowableItemProjectile::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  Projectile::readAdditionalSaveData(compound);
+  if (const nbt::Tag *it = field(compound, "Item")) {
+    ItemStack stack;
+    if (decodeItemStackTag(*it, stack))
+      item = std::move(stack);
   }
 }
 

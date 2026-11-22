@@ -1054,21 +1054,9 @@ HeightmapType spawnHeightmapType(const EntityType &type) {
 }
 
 int spawnClusterSize(const EntityType &type) {
-  // 26.1 Mob.getMaxSpawnClusterSize 默认 4（Mob.java:803），以下为各品种覆写值：
-  // Ghast.java:156 / Pillager.java:152 / HappyGhast.java:234 -> 1；
-  // AbstractHorse.java:384 -> 6；AbstractFish.java:59 / Wolf.java:543 -> 8
-  //（AbstractSchoolingFish 取 getMaxSchoolSize，热带鱼群体上限同为 8）。
-  if (type.name == "minecraft:ghast" || type.name == "minecraft:pillager" ||
-      type.name == "minecraft:happy_ghast")
-    return 1;
-  if (type.name == "minecraft:horse" || type.name == "minecraft:donkey" ||
-      type.name == "minecraft:llama" || type.name == "minecraft:trader_llama")
-    return 6;
-  if (type.name == "minecraft:cod" || type.name == "minecraft:salmon" ||
-      type.name == "minecraft:pufferfish" ||
-      type.name == "minecraft:tropical_fish" || type.name == "minecraft:wolf")
-    return 8;
-  return 4;
+  // 单一事实源：与 `Mob::getMaxSpawnClusterSize()` 共享 `MobTypeSpec` 表。
+  const MobTypeSpec *spec = findMobTypeSpec(type.name);
+  return spec ? spec->maxSpawnClusterSize : 4;
 }
 
 } // namespace redstone

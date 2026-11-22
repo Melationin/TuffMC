@@ -41,10 +41,7 @@ std::vector<ItemStack> blockDrops(const BlockState &state) {
                       : std::vector<ItemStack>{itemStack(item, 1)};
 }
 bool isReplaceable(const BlockState &state) {
-  if (state.is(Blocks::SNOW))
-    return propertyValue(state, PropertyKind::Layers, 1) == 1;
-  return air(state) || isLiquidBlock(state) ||
-         state.block().metadata().replaceable;
+  return state.block().canBeReplaced(state, BlockPlaceContext{});
 }
 bool isAirState(const BlockState &state) { return air(state); }
 
@@ -161,22 +158,7 @@ void Entity::checkFallDamage(World &world, double ya, bool onGroundNow) {
     if (fallDistance > 0.0) {
       const Pos onPos = getOnPosLegacy(world);
       const BlockState onState = world.getBlock(onPos);
-      float multiplier = 1.0f;
-      if (onState.is(Blocks::SLIME_BLOCK) && !isDiscrete())
-        multiplier = 0.0f;
-      else if (onState.is(Blocks::HAY_BLOCK))
-        multiplier = 0.2f;
-      else if (onState.block().isBed())
-        multiplier = 0.5f;
-      else if (onState.is(Blocks::POINTED_DRIPSTONE) &&
-               onState.get("vertical_direction") == "up" &&
-               onState.get("thickness") == "tip") {
-        causeFallDamage(world, fallDistance + 2.5, 2.0f,
-                        DamageKind::FallingStalactite);
-        resetFallDistance();
-        return;
-      }
-      causeFallDamage(world, fallDistance, multiplier, DamageKind::Fall);
+      onState.block().fallOn(world, onPos, onState, *this, fallDistance);
     }
     resetFallDistance();
   } else if (ya < 0.0) {
@@ -651,12 +633,7 @@ void Entity::move(World &world, MoverType moverType, Vec3 movement) {
   if (verticalCollision && movement.y != resolved.y) {
     const Pos effectPos = getOnPosLegacy(world);
     const BlockState effectState = world.getBlock(effectPos);
-    if (effectState.is(Blocks::SLIME_BLOCK) && !isDiscrete()) {
-      if (deltaMovement.y < 0)
-        deltaMovement.y = -deltaMovement.y * 0.8;
-    } else {
-      deltaMovement.y = 0;
-    }
+    effectState.block().updateEntityMovementAfterFallOn(world, *this);
   }
   const float speedFactor = getBlockSpeedFactor(world);
   deltaMovement.x *= speedFactor;

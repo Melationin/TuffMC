@@ -7,6 +7,7 @@ import re
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASICS_TSV = ROOT / "assets/block26_1/block_basics.tsv"
+INVENTORY_TSV = ROOT / "assets/block26_1/block_inventory.tsv"
 STATES_TSV = ROOT / "assets/block26_1/block_state_basics.tsv"
 PROTOCOL_STATES_TSV = ROOT / "assets/protocol775/block_states.tsv"
 BLOCKS_CPP = ROOT / "src/world/block/blocks.cpp"
@@ -51,6 +52,24 @@ FLAG_MAP = {
     "banner": 32,
     "skull": 33,
     "waterlogged_host": 34,
+    "has_block_entity": 35,
+    "iron_bars": 36,
+    "wool": 37,
+    "candle_cake": 38,
+}
+
+PUSH_REACTION_MAP = {
+    "normal": "PushReaction::Normal",
+    "destroy": "PushReaction::Destroy",
+    "block": "PushReaction::Block",
+    "ignore": "PushReaction::Ignore",
+    "push_only": "PushReaction::PushOnly",
+}
+
+IRON_BARS_JAVA_CLASSES = {
+    "IronBarsBlock",
+    "StainedGlassPaneBlock",
+    "WeatheringCopperBarsBlock",
 }
 
 INSTRUMENT_MAP = {
@@ -362,6 +381,32 @@ SUPPORTED_BLOCKS = {
     "minecraft:waxed_oxidized_copper_bars",
     "minecraft:tinted_glass",
     "minecraft:terracotta",
+    # Redstone, fire/portal, and container blocks audited and supported:
+    "minecraft:dispenser",
+    "minecraft:fire",
+    "minecraft:soul_fire",
+    "minecraft:chest",
+    "minecraft:trapped_chest",
+    "minecraft:copper_chest",
+    "minecraft:exposed_copper_chest",
+    "minecraft:weathered_copper_chest",
+    "minecraft:oxidized_copper_chest",
+    "minecraft:waxed_copper_chest",
+    "minecraft:waxed_exposed_copper_chest",
+    "minecraft:waxed_weathered_copper_chest",
+    "minecraft:waxed_oxidized_copper_chest",
+    "minecraft:redstone_wire",
+    "minecraft:lever",
+    "minecraft:redstone_torch",
+    "minecraft:redstone_wall_torch",
+    "minecraft:nether_portal",
+    "minecraft:repeater",
+    "minecraft:comparator",
+    "minecraft:hopper",
+    "minecraft:dropper",
+    "minecraft:barrel",
+    "minecraft:composter",
+    "minecraft:target",
 }
 
 SUPPORTED_CLASS_FLAGS = {
@@ -371,6 +416,9 @@ SUPPORTED_CLASS_FLAGS = {
     "fence",
     "fence_gate",
     "rotated_pillar",
+    "button",
+    "pressure_plate",
+    "copper_bulb",
 }
 
 DYED_COLORS = (
@@ -423,12 +471,26 @@ def fmt_float(text: str) -> str:
 
 def main() -> None:
     basics_lines = BASICS_TSV.read_text(encoding="utf-8").splitlines()
+    inventory_lines = INVENTORY_TSV.read_text(encoding="utf-8").splitlines()
     supported_set = extract_currently_supported(basics_lines)
     state_basics_lines = STATES_TSV.read_text(encoding="utf-8").splitlines()
     proto_state_lines = PROTOCOL_STATES_TSV.read_text(encoding="utf-8").splitlines()
 
     assert len(state_basics_lines) == len(proto_state_lines) == 29873
-    assert len(basics_lines) == 1168
+    assert len(basics_lines) == len(inventory_lines) == 1168
+
+    block_entity_blocks: set[str] = set()
+    iron_bars_blocks: set[str] = set()
+    candle_cake_blocks: set[str] = set()
+    for inv_row in inventory_lines:
+        inv_cols = inv_row.split("\t")
+        if int(inv_cols[6]) > 0:
+            block_entity_blocks.add(inv_cols[1])
+        java_simple_name = inv_cols[2].rsplit(".", 1)[-1]
+        if java_simple_name in IRON_BARS_JAVA_CLASSES:
+            iron_bars_blocks.add(inv_cols[1])
+        if java_simple_name == "CandleCakeBlock":
+            candle_cake_blocks.add(inv_cols[1])
 
     # Map (block_name, sorted_prop_tuple) -> (rand_tick, blocks_motion, conductor, col_shape, out_shape)
     state_lookup: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[int, int, int, str, str]] = {}
@@ -486,9 +548,6 @@ def main() -> None:
         decl_out.append(f"extern const Block {ident};")
 
         is_sup = mc_name in supported_set
-        # Preserve existing redstone conductor behavior for pistons
-        if mc_name in ("minecraft:piston", "minecraft:sticky_piston"):
-            conductor = "1"
         # Blocks.COBWEB has .forceSolidOn() in 26.1 (Blocks.java:626)
         if mc_name == "minecraft:cobweb":
             force_solid = "1"
@@ -497,11 +556,20 @@ def main() -> None:
         if flags_str:
             for fl in flags_str.split(","):
                 flag_mask |= 1 << FLAG_MAP[fl]
+        if mc_name in block_entity_blocks:
+            flag_mask |= 1 << FLAG_MAP["has_block_entity"]
+        if mc_name in iron_bars_blocks:
+            flag_mask |= 1 << FLAG_MAP["iron_bars"]
+        if mc_name.endswith("_wool"):
+            flag_mask |= 1 << FLAG_MAP["wool"]
+        if mc_name in candle_cake_blocks:
+            flag_mask |= 1 << FLAG_MAP["candle_cake"]
 
         inst_cpp = INSTRUMENT_MAP[instrument]
+        push_cpp = PUSH_REACTION_MAP[push]
         meta_cpp = (
             f"BlockMetadata{{{fmt_float(hardness)}, {'true' if conductor == '1' else 'false'}, "
-            f'"{push}", {"true" if is_sup else "false"}, {fmt_float(friction)}, {fmt_float(speed)}, '
+            f"{push_cpp}, {'true' if is_sup else 'false'}, {fmt_float(friction)}, {fmt_float(speed)}, "
             f"{fmt_float(res)}, {'true' if liquid == '1' else 'false'}, "
             f"{'true' if force_solid == '1' else 'false'}, "
             f"{'true' if liq_container == '1' else 'false'}, "

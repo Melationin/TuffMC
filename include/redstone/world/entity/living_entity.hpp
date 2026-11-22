@@ -90,7 +90,6 @@ public:
   }
   bool isAlive() const override { return !isRemoved() && health() > 0.0f; }
   bool isDeadOrDying() const { return health() <= 0.0f; }
-  virtual bool isSpectator() const { return false; }
 
   /// 直接读取本地缓存的生命值，避免在 `isAlive()` / `isPushable()` 等高频热路径上反复检索 `SynchedEntityData`。
   float health() const noexcept { return cachedHealth_; }
@@ -135,8 +134,8 @@ public:
   virtual bool isEffectiveAi() const { return true; }
   /// 对应 `Entity.getYHeadRot` / `LivingEntity.getYHeadRot`：
   /// 头部朝向独立于躯干 `yaw`，由 `ClientboundRotateHeadPacket` 同步。
-  float getYHeadRot() const noexcept { return yHeadRot; }
-  void setYHeadRot(float value) noexcept { yHeadRot = value; }
+  float getYHeadRot() const noexcept override { return yHeadRot; }
+  void setYHeadRot(float value) noexcept override { yHeadRot = value; }
   float getYHeadRotO() const noexcept { return yHeadRotO; }
 
   bool isSleeping() const { return sleepingPos().has_value(); }
@@ -172,6 +171,8 @@ public:
   bool causeFallDamage(World &world, double distance, float damageMultiplier,
                        DamageKind kind) override;
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
 
   int invulnerableTime = 0;
   int hurtTime = 0;
@@ -333,6 +334,8 @@ public:
   void travel(World &world, Vec3 input) override;
   void pushEntities(World &world) override;
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
 
   /// 记录上次被玩家击打的 `gameTime`，用于原版“5 刻内连击两次才会破坏盔甲架”的判定。
   std::int64_t lastHit = 0;

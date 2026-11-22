@@ -602,8 +602,12 @@ void registerBlock(Block &block) {
   gStateCount = static_cast<std::uint32_t>(table.states.size());
   if (name == "minecraft:moving_piston")
     markDynamicCollisionStateRange(block.firstState_, block.stateCount_);
+  bindBlockEntityType(block);
   bindBlockBehaviours(block);
   bindRandomTickBehaviour(block);
+  bindRedstoneBehaviours(block);
+  bindEntityBlockBehaviours(block);
+  bindInteractionBehaviours(block);
 }
 
 std::uint32_t internState(const Block *block) {
@@ -647,7 +651,7 @@ const Block &blockByName(std::string_view name) {
   auto &table = detail::tables();
   // A Block singleton for a name outside the registry (save/litematic import).
   table.owned.emplace_back(std::string(name),
-                           BlockMetadata{0, false, "unsupported", false},
+                           BlockMetadata{0, false, PushReaction::Normal, false},
                            StateDefinition{});
   if (std::getenv("REDSTONE_LIGHT_DEBUG") != nullptr)
     std::fprintf(stderr, "unknown block at runtime: %s\n",

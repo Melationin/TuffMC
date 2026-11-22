@@ -851,10 +851,7 @@ void Session::playerInteract(Reader &in) {
     if (ptr && ptr->id == targetId && !ptr->isRemoved()) {
       if ((ptr->position - playerEntity_->position).lengthSqr() > 36.0)
         return;
-      if (dynamic_cast<const Minecart *>(ptr.get()) ||
-          dynamic_cast<const AbstractBoat *>(ptr.get())) {
-        playerEntity_->startRiding(*ptr);
-      }
+      ptr->interact(*world_, *playerEntity_);
       return;
     }
   }

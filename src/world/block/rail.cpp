@@ -1,4 +1,5 @@
 #include "redstone/world/block/rail.hpp"
+#include "redstone/world/block/redstone.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/core/shapes.hpp"
 #include <algorithm>
@@ -68,10 +69,6 @@ bool fullSupport(World &world, Pos pos) {
         return false;
     }
   return true;
-}
-bool signalSource(const BlockState &state) {
-  return state.is(Blocks::DETECTOR_RAIL) || state.is(Blocks::OBSERVER) ||
-         state.is(Blocks::REDSTONE_BLOCK);
 }
 bool ascending(RailShape shape) { return railShapeIsSlope(shape); }
 
@@ -577,14 +574,16 @@ void railNeighborChanged(World &world, Pos pos, const BlockState &state,
     return;
   }
   if (state.is(Blocks::RAIL)) {
-    auto source = BlockState(sourceBlock.str());
-    if (signalSource(source) &&
+    // RailBlock.updateState (RailBlock.java:29-33):
+    // if (block.defaultBlockState().isSignalSource() && countPotentialConnections() == 3)
+    if (const Block *srcBlock = sourceBlock.block();
+        srcBlock &&
+        isRedstoneSignalSource(world, srcBlock->defaultState()) &&
         RailState(world, pos, state).countPotentialConnections() == 3)
       updateDir(world, pos, state, false);
   } else if (!state.is(Blocks::DETECTOR_RAIL)) {
     poweredUpdateState(world, pos, state);
   }
-  (void)sourceBlock;
 }
 void railAffectNeighborsAfterRemoval(World &world, Pos pos,
                                      const BlockState &state,

@@ -53,7 +53,25 @@ std::string canonicalName(std::string name);
 struct Pos {
   int x = 0, y = 0, z = 0;
   auto operator<=>(const Pos &) const = default;
-  Pos relative(Direction d) const;
+  // 相邻格（对应 BlockPos.relative）。红石/形状更新热路径每次更新都要调用多次，
+  // 因此内联在头文件里，避免每 tick 上百万次跨 TU 调用。
+  Pos relative(Direction d) const {
+    switch (d) {
+    case Direction::Down:
+      return {x, y - 1, z};
+    case Direction::Up:
+      return {x, y + 1, z};
+    case Direction::North:
+      return {x, y, z - 1};
+    case Direction::South:
+      return {x, y, z + 1};
+    case Direction::West:
+      return {x - 1, y, z};
+    case Direction::East:
+      return {x + 1, y, z};
+    }
+    return *this;
+  }
 };
 // 与计划刻哈希键保持一致的坐标混合哈希：低位直接决定哈希桶索引，
 // 因此通过三路大素数乘法异或链与高低位折叠打散相邻方块坐标，减少桶碰撞。
@@ -444,6 +462,58 @@ template <class Target> struct ChunkTicksOf;
 template <class Target> struct TickQueueOf;
 using BlockTickQueue = TickQueueOf<Block>;
 using FluidTickQueue = TickQueueOf<Fluid>;
+
+// 爆炸方块交互种类（对应 `Explosion.BlockInteraction` 子集）。
+enum class ExplosionBlockInteraction : std::uint8_t {
+  Destroy = 0,
+  TriggerBlock = 1,
+};
+
+// `Block::onExplosionHit` 回调上下文：使用函数指针 + 不透明用户指针传递掉落物收集器，
+// 避免在爆炸热路径的每个方块上分配 `std::function`。
+struct ExplosionHitContext {
+  ExplosionBlockInteraction interaction = ExplosionBlockInteraction::Destroy;
+  void *dropUserData = nullptr;
+  void (*onDrop)(void *userData, Pos pos, const ItemStack &stack) = nullptr;
+};
+
+// `Block::useItemOn` / `Block::useWithoutItem` 玩家交互上下文：通过回调解耦容器界面打开与睡眠逻辑，
+// 使 `world/block` 层不依赖 `network/session`。
+struct BlockUseContext {
+  Direction playerHorizontalFacing = Direction::South;
+  float playerYaw = 0.0f;
+  float playerPitch = 0.0f;
+  Direction clickedFace = Direction::Up;
+  double hitX = 0.5;
+  double hitY = 0.5;
+  double hitZ = 0.5;
+  bool sneaking = false;
+  bool creative = true;
+  const ItemStack *heldItem = nullptr;
+  void *userData = nullptr;
+  void (*openContainer)(void *userData, Pos pos,
+                        const BlockState &state) = nullptr;
+  void (*sleepInBed)(void *userData, Pos pos) = nullptr;
+};
+
+// `Block::canBeReplaced` / `Block::getStateForPlacement` 放置上下文（对应原版 `BlockPlaceContext`）。
+struct BlockPlaceContext {
+  Pos clickedPos{};
+  Pos targetPos{};
+  Direction clickedFace = Direction::Up;
+  Direction horizontalFacing = Direction::South;
+  float playerYaw = 0.0f;
+  float playerPitch = 0.0f;
+  double hitX = 0.5;
+  double hitY = 0.5;
+  double hitZ = 0.5;
+  bool sneaking = false;
+  bool replacingClickedOnBlock = false;
+  const ItemStack *heldItem = nullptr;
+};
+
+// 对应原版 `Direction.orderedByNearest`：按偏航/俯仰角计算视线向量分量大小排序的 6 个方向。
+std::array<Direction, 6> lookingDirections(float yaw, float pitch);
 
 namespace detail {
 struct WorldBehaviours;

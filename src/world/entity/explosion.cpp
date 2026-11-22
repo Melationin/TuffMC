@@ -431,17 +431,25 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
                2.0) *
                   0.3
             : 0.0;
-    const double cacheReach =
-        std::max(blockReach, static_cast<double>(radius) * 2.0 + 2.0);
-    const LocalSectionCache<4, 4, 4> sectionCache(
-        *this, floorToInt(center.x - cacheReach),
-        floorToInt(center.y - cacheReach), floorToInt(center.z - cacheReach));
-    if (radius > 0.0f && radius <= 4.0f && !sectionCache.isAllAir())
+    // 2-bit 网格以 center ± kSide/2 独立展开，区段窗口必须同时覆盖网格与射线/实体
+    // 可达范围；否则网格边缘几列会静默回退到 loadedSectionAt 的哈希查找，破坏窗口
+    // “零哈希”的前提。窗口仍用 fromBox 以最小角取整，保证网格起点总在窗口内。
+    const double gridHalf =
+        static_cast<double>(Explosion2BitCache::kSide) / 2.0;
+    const double cacheReach = std::max(
+        {blockReach, static_cast<double>(radius) * 2.0 + 2.0, gridHalf});
+    const Aabb cacheWindow{center.x - cacheReach, center.y - cacheReach,
+                           center.z - cacheReach, center.x + cacheReach,
+                           center.y + cacheReach, center.z + cacheReach};
+    const LocalSectionCache<4, 4, 4> sectionCache =
+        LocalSectionCache<4, 4, 4>::fromBox(*this, cacheWindow);
+    if (radius > 0.0f && radius <= 4.0f && !disableExplosionGrid &&
+        !sectionCache.isAllAir())
       grid2b.build(sectionCache, center, minY_, maxY_);
     const Explosion2BitCache *grid2bPtr = grid2b.valid ? &grid2b : nullptr;
     const auto &steps = explosionSteps();
     const bool blockBoxAllAir =
-        !fire &&
+        !disableExplosionGrid && !fire &&
         ((grid2bPtr && !grid2bPtr->anyNonAir) ||
          sectionCache.isAllAirInBox(
              floorToInt(center.x - blockReach),
@@ -467,6 +475,7 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
         int prevY = std::numeric_limits<int>::min();
         int prevZ = std::numeric_limits<int>::min();
         float prevResistance = 0.0f;
+        std::uint32_t prevStateId = airState().id();
         bool prevAir = true;
         bool prevFluid = false;
         while (remainingPower > 0) {
@@ -483,6 +492,7 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
               prevY = blockY;
               prevZ = blockZ;
               prevResistance = 0.0f;
+              prevStateId = airState().id();
               prevAir = true;
               prevFluid = false;
             } else {
@@ -502,13 +512,20 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
                                                       (blockX & 15)))
                         : airState();
                 const bool fluid = isLiquidBlock(state) || waterloggedOf(state);
-                const float blast = static_cast<float>(std::max(
+                float blast = static_cast<float>(std::max(
                     static_cast<double>(blockMetadata(state).explosionResistance),
                     fluid ? 100.0 : 0.0));
+                if (source != nullptr && (!state.isAir() || fluid)) {
+                  const FluidState fs =
+                      fluid ? resolveEntityFluidState(state) : FluidState{};
+                  blast = source->getBlockExplosionResistance(*this, pos, state,
+                                                              fs, blast);
+                }
                 cached.key = key;
                 cached.generation = generation;
                 cached.air = state.isAir();
                 cached.fluid = fluid;
+                cached.stateId = state.id();
                 // Cache the per-step loss, (resistance + 0.3) * 0.3.
                 cached.resistance = (blast + 0.3f) * 0.3f;
                 cached.loaded = loaded;
@@ -519,6 +536,7 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
               prevY = blockY;
               prevZ = blockZ;
               prevResistance = cached.resistance;
+              prevStateId = cached.stateId;
               prevAir = cached.air;
               prevFluid = cached.fluid;
             }
@@ -529,8 +547,14 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
           // destroyed by interactWithBlocks. When fire == true, air positions must
           // enter toBlow so createFire can ignite above solid-render blocks.
           if (!sameBlock && remainingPower > 0 && (!prevAir || fire)) {
-            ++explosionStats.candidates;
-            toBlow.push_back({blockX, blockY, blockZ});
+            const Pos pos{blockX, blockY, blockZ};
+            if (!source ||
+                source->shouldBlockExplode(*this, pos,
+                                           BlockState::fromId(prevStateId),
+                                           static_cast<float>(remainingPower))) {
+              ++explosionStats.candidates;
+              toBlow.push_back(pos);
+            }
           }
           xp += stepX;
           yp += stepY;
@@ -585,6 +609,12 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
   toBlow.erase(std::unique(toBlow.begin(), toBlow.end()), toBlow.end());
   explosionStats.destroyed += toBlow.size();
   std::vector<ExplosionStack> stacks;
+  ExplosionHitContext destroyCtx;
+  destroyCtx.interaction = ExplosionBlockInteraction::Destroy;
+  destroyCtx.dropUserData = &stacks;
+  destroyCtx.onDrop = [](void *ud, Pos p, const ItemStack &drop) {
+    addExplosionStack(*static_cast<std::vector<ExplosionStack> *>(ud), drop, p);
+  };
   for (const auto pos : toBlow) {
     if (grid2b.valid && grid2b.contains(pos.x, pos.y, pos.z) &&
         grid2b.get(pos.x, pos.y, pos.z) == 0u)
@@ -592,18 +622,7 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
     const auto state = getBlock(pos);
     if (state.isAir())
       continue;
-    if (state.is(Blocks::TNT)) {
-      setBlock(pos, airState(), 3);
-      if (tntExplodes) {
-        int fuse = 80;
-        int randomized = random.nextInt(fuse / 4) + fuse / 8;
-        spawnPrimedTnt({pos.x + 0.5, double(pos.y), pos.z + 0.5}, randomized);
-      }
-      continue;
-    }
-    for (const auto &drop : blockDrops(state))
-      addExplosionStack(stacks, drop, pos);
-    setBlock(pos, airState(), 3);
+    state.block().onExplosionHit(*this, pos, state, destroyCtx);
   }
   for (const auto &entry : stacks)
     spawnItem(entry.pos, entry.stack.id, entry.stack.count);
@@ -626,6 +645,8 @@ void World::explodeTriggerBlock(Entity *source, Vec3 center, float radius) {
               static_cast<int>(std::floor(center.y)),
               static_cast<int>(std::floor(center.z))};
   const double rSqr = static_cast<double>(radius) * static_cast<double>(radius);
+  ExplosionHitContext triggerCtx;
+  triggerCtx.interaction = ExplosionBlockInteraction::TriggerBlock;
   for (int dx = -r; dx <= r; ++dx)
     for (int dy = -r; dy <= r; ++dy)
       for (int dz = -r; dz <= r; ++dz) {
@@ -636,62 +657,7 @@ void World::explodeTriggerBlock(Entity *source, Vec3 center, float radius) {
         const BlockState state = getBlock(p);
         if (state.isAir())
           continue;
-        if (state.is(Blocks::LEVER)) {
-          const BlockState next =
-              state.with(PropertyKind::Powered,
-                         poweredOf(state) ? std::uint8_t{0} : std::uint8_t{1});
-          setBlock(p, next, 3);
-          const Direction attached =
-              [&] {
-                const auto face = state.getView("face", "wall");
-                if (face == "ceiling")
-                  return Direction::Down;
-                if (face == "floor")
-                  return Direction::Up;
-                return directionOf(state);
-              }();
-          updateNeighborsAt(p, next.name());
-          updateNeighborsAt(p.relative(opposite(attached)), next.name());
-        } else if (state.block().isButton()) {
-          if (!poweredOf(state)) {
-            const BlockState next =
-                state.with(PropertyKind::Powered, std::uint8_t{1});
-            setBlock(p, next, 3);
-            updateNeighborsAt(p, next.name());
-            scheduleTick(p, next.block(),
-                         state.is(Blocks::STONE_BUTTON) ||
-                                 state.is(Blocks::POLISHED_BLACKSTONE_BUTTON)
-                             ? 20
-                             : 30);
-          }
-        } else if (state.block().isFenceGate()) {
-          const bool wasOpen = propertyValue(state, PropertyKind::Open) != 0;
-          setBlock(p,
-                   state.with(PropertyKind::Open,
-                              wasOpen ? std::uint8_t{0} : std::uint8_t{1}),
-                   3);
-        } else if (state.block().isTrapdoor() && !state.is(Blocks::IRON_TRAPDOOR)) {
-          const bool wasOpen = propertyValue(state, PropertyKind::Open) != 0;
-          setBlock(p,
-                   state.with(PropertyKind::Open,
-                              wasOpen ? std::uint8_t{0} : std::uint8_t{1}),
-                   3);
-        } else if (state.block().isDoor() && !state.is(Blocks::IRON_DOOR)) {
-          const bool wasOpen = propertyValue(state, PropertyKind::Open) != 0;
-          const std::uint8_t nextOpen = wasOpen ? 0 : 1;
-          setBlock(p, state.with(PropertyKind::Open, nextOpen), 3);
-          const Pos otherHalf =
-              state.getView("half", "lower") == "lower"
-                  ? p.relative(Direction::Up)
-                  : p.relative(Direction::Down);
-          const BlockState otherState = getBlock(otherHalf);
-          if (otherState.sameBlock(state))
-            setBlock(otherHalf, otherState.with(PropertyKind::Open, nextOpen), 3);
-        } else if (state.is(Blocks::BELL)) {
-          log.push_back({"bell_ring", p, "wind_charge"});
-        } else if (state.block().isCandle() && litOf(state)) {
-          setBlock(p, state.with(PropertyKind::Lit, std::uint8_t{0}), 3);
-        }
+        state.block().onExplosionHit(*this, p, state, triggerCtx);
       }
 
   const double doubleRadius = radius * 2.0;

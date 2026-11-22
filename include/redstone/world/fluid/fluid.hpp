@@ -93,6 +93,12 @@ public:
   virtual int slopeFindDistance() const { return 0; }
   virtual int tickDelay() const { return 0; }
   virtual bool canConvertToSource() const { return false; }
+  virtual bool canConvertToSource(bool waterSourceConversion,
+                                  bool lavaSourceConversion) const {
+    (void)waterSourceConversion;
+    (void)lavaSourceConversion;
+    return canConvertToSource();
+  }
   virtual bool isRandomlyTicking() const { return false; }
   virtual RandomTickResult randomTick(RandomTickAccess &, const Pos &,
                                       const FluidState &, Random &) const {
@@ -127,6 +133,10 @@ public:
   int slopeFindDistance() const override { return 4; }
   int tickDelay() const override { return 5; }
   bool canConvertToSource() const override { return true; }
+  bool canConvertToSource(bool waterSourceConversion,
+                          bool) const override {
+    return waterSourceConversion;
+  }
 
 protected:
   WaterFluid(std::string_view name, bool source);
@@ -143,6 +153,10 @@ public:
   int slopeFindDistance() const override { return 2; }
   int tickDelay() const override { return 30; }
   bool canConvertToSource() const override { return false; }
+  bool canConvertToSource(bool,
+                          bool lavaSourceConversion) const override {
+    return lavaSourceConversion;
+  }
   bool isRandomlyTicking() const override { return true; }
   RandomTickResult randomTick(RandomTickAccess &level, const Pos &pos,
                               const FluidState &state,

@@ -1,9 +1,11 @@
 #include "world/entity/internal.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
 #include "redstone/world/entity/vehicles.hpp"
 
 namespace redstone {
 Minecart::Minecart(World &world, Vec3 pos, std::string typeName)
     : VehicleEntity(std::move(typeName)) {
+  blocksBuilding = true;
   entityData_.define(kDataCustomDisplayBlockId,
                      EntityDataSerializer::OptionalBlockState,
                      customDisplayBlock);
@@ -576,11 +578,37 @@ void MinecartTNT::explode(World &world, double speedSqr) {
       explosionPowerBase +
       explosionSpeedFactor *
           static_cast<float>(world.random.nextDouble() * 1.5 * clampedSpeed);
-  // Rail protection matches MinecartTNT.getBlockExplosionResistance when primed.
-  if (fuse < 0)
-    fuse = 0;
+  // 源码对照 `MinecartTNT.java:171-189`：仅当已点燃（`isPrimed()` 即 `fuse > -1`）时保护铁轨及其下方支撑方块；
+  // 未点燃的高速碰撞/摔落瞬爆不会置 `fuse = 0`，因此会正常炸毁铁轨。
   discard();
   world.explode(this, position, power, false);
+}
+
+float MinecartTNT::getBlockExplosionResistance(const World &world, Pos pos,
+                                               const BlockState &state,
+                                               const FluidState &fluid,
+                                               float resistance) const {
+  // 源码对照 `MinecartTNT.java:176-182`：已点燃时铁轨及铁轨正下方方块爆炸抗性视为 0.0F，
+  // 让冲击波继续穿透而不阻挡爆炸射线。
+  if (isPrimed() &&
+      (isRailBlock(state) ||
+       isRailBlock(world.getBlock(pos.relative(Direction::Up))))) {
+    return 0.0f;
+  }
+  return Minecart::getBlockExplosionResistance(world, pos, state, fluid,
+                                               resistance);
+}
+
+bool MinecartTNT::shouldBlockExplode(const World &world, Pos pos,
+                                     const BlockState &state,
+                                     float power) const {
+  // 源码对照 `MinecartTNT.java:185-189`：已点燃时铁轨及铁轨正下方方块不被爆炸破坏。
+  if (isPrimed() &&
+      (isRailBlock(state) ||
+       isRailBlock(world.getBlock(pos.relative(Direction::Up))))) {
+    return false;
+  }
+  return Minecart::shouldBlockExplode(world, pos, state, power);
 }
 
 void MinecartTNT::tick(World &world) {
@@ -666,5 +694,173 @@ bool MinecartFurnace::addFuel(Vec3 interactingPos, const std::string &itemId) {
     return true;
   }
   return false;
+}
+
+bool Minecart::interact(World &, ServerPlayer &player) {
+  return player.startRiding(*this);
+}
+
+void Minecart::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  addTag(compound, "DisplayOffset", intTag(3, displayOffset));
+  addTag(compound, "FlippedRotation", intTag(1, flipped ? 1 : 0));
+  addTag(compound, "HasTicked", intTag(1, firstTick ? 1 : 0));
+  if (customDisplayBlock.has_value())
+    addTag(compound, "DisplayState", encodeBlockStateTag(*customDisplayBlock));
+}
+
+void Minecart::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  if (auto dOff = integerField(compound, "DisplayOffset"))
+    displayOffset = static_cast<int>(*dOff);
+  if (auto fl = integerField(compound, "FlippedRotation"))
+    flipped = *fl != 0;
+  if (auto ht = integerField(compound, "HasTicked"))
+    firstTick = *ht != 0;
+  if (const nbt::Tag *ds = field(compound, "DisplayState")) {
+    BlockState custom;
+    if (decodeBlockStateTag(*ds, custom))
+      customDisplayBlock = custom;
+  }
+}
+
+bool Minecart::readAdditionalSaveDataChecked(World &world,
+                                             const nbt::Tag &compound,
+                                             bool &unsupported,
+                                             std::string &error) {
+  (void)world;
+  using namespace entity_nbt;
+  if (const nbt::Tag *ds = field(compound, "DisplayState")) {
+    BlockState custom;
+    if (!decodeBlockStateTag(*ds, custom)) {
+      unsupported = true;
+      error = "unsupported minecart DisplayState";
+      return false;
+    }
+  }
+  Minecart::readAdditionalSaveData(compound);
+  return true;
+}
+
+void AbstractMinecartContainer::addAdditionalSaveData(
+    nbt::Tag &compound) const {
+  Minecart::addAdditionalSaveData(compound);
+  entity_nbt::encodeContainerItems(compound, *this);
+}
+
+void AbstractMinecartContainer::readAdditionalSaveData(
+    const nbt::Tag &compound) {
+  Minecart::readAdditionalSaveData(compound);
+  std::string ignored;
+  entity_nbt::decodeContainerItems(compound, *this, nullptr, ignored);
+}
+
+bool AbstractMinecartContainer::readAdditionalSaveDataChecked(
+    World &world, const nbt::Tag &compound, bool &unsupported,
+    std::string &error) {
+  if (!Minecart::readAdditionalSaveDataChecked(world, compound, unsupported,
+                                               error))
+    return false;
+  if (!entity_nbt::decodeContainerItems(compound, *this, &world, error)) {
+    unsupported = false;
+    return false;
+  }
+  return true;
+}
+
+void MinecartHopper::addAdditionalSaveData(nbt::Tag &compound) const {
+  AbstractMinecartContainer::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "Enabled",
+                     entity_nbt::intTag(1, enabled ? 1 : 0));
+}
+
+void MinecartHopper::readAdditionalSaveData(const nbt::Tag &compound) {
+  AbstractMinecartContainer::readAdditionalSaveData(compound);
+  if (auto en = entity_nbt::integerField(compound, "Enabled"))
+    enabled = *en != 0;
+}
+
+bool MinecartHopper::readAdditionalSaveDataChecked(World &world,
+                                                   const nbt::Tag &compound,
+                                                   bool &unsupported,
+                                                   std::string &error) {
+  if (!AbstractMinecartContainer::readAdditionalSaveDataChecked(
+          world, compound, unsupported, error))
+    return false;
+  if (auto en = entity_nbt::integerField(compound, "Enabled"))
+    enabled = *en != 0;
+  return true;
+}
+
+void MinecartTNT::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  Minecart::addAdditionalSaveData(compound);
+  addTag(compound, "fuse", intTag(3, fuse));
+  addTag(compound, "explosion_power", realTag(5, explosionPowerBase));
+  addTag(compound, "explosion_speed_factor", realTag(5, explosionSpeedFactor));
+}
+
+void MinecartTNT::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  Minecart::readAdditionalSaveData(compound);
+  if (auto f = integerField(compound, "fuse"))
+    fuse = static_cast<int>(*f);
+  if (auto p = realField(compound, "explosion_power"))
+    explosionPowerBase = static_cast<float>(*p);
+  if (auto sf = realField(compound, "explosion_speed_factor"))
+    explosionSpeedFactor = static_cast<float>(*sf);
+}
+
+bool MinecartTNT::readAdditionalSaveDataChecked(World &world,
+                                                const nbt::Tag &compound,
+                                                bool &unsupported,
+                                                std::string &error) {
+  if (!Minecart::readAdditionalSaveDataChecked(world, compound, unsupported,
+                                               error))
+    return false;
+  using namespace entity_nbt;
+  if (auto f = integerField(compound, "fuse"))
+    fuse = static_cast<int>(*f);
+  if (auto p = realField(compound, "explosion_power"))
+    explosionPowerBase = static_cast<float>(*p);
+  if (auto sf = realField(compound, "explosion_speed_factor"))
+    explosionSpeedFactor = static_cast<float>(*sf);
+  return true;
+}
+
+void MinecartFurnace::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  Minecart::addAdditionalSaveData(compound);
+  addTag(compound, "Fuel", intTag(2, fuel));
+  addTag(compound, "PushX", realTag(6, pushForce.x));
+  addTag(compound, "PushZ", realTag(6, pushForce.z));
+}
+
+void MinecartFurnace::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  Minecart::readAdditionalSaveData(compound);
+  if (auto fu = integerField(compound, "Fuel"))
+    fuel = static_cast<int>(*fu);
+  auto px = realField(compound, "PushX");
+  auto pz = realField(compound, "PushZ");
+  if (px || pz)
+    pushForce = {px.value_or(0.0), 0.0, pz.value_or(0.0)};
+}
+
+bool MinecartFurnace::readAdditionalSaveDataChecked(World &world,
+                                                    const nbt::Tag &compound,
+                                                    bool &unsupported,
+                                                    std::string &error) {
+  if (!Minecart::readAdditionalSaveDataChecked(world, compound, unsupported,
+                                               error))
+    return false;
+  using namespace entity_nbt;
+  if (auto fu = integerField(compound, "Fuel"))
+    fuel = static_cast<int>(*fu);
+  auto px = realField(compound, "PushX");
+  auto pz = realField(compound, "PushZ");
+  if (px || pz)
+    pushForce = {px.value_or(0.0), 0.0, pz.value_or(0.0)};
+  return true;
 }
 } // namespace redstone

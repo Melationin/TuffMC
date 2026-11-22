@@ -271,7 +271,7 @@ private:
     int containerId = 0;
     int menuTypeId = 0;
     Pos pos{};
-    ContainerKind kind = ContainerKind::Chest;
+    BlockEntityType type = BlockEntityType::Chest;
     int slotCount = 0;
     int stateId = 1;
     std::uint64_t lastSeenModCount = 0;

@@ -51,7 +51,7 @@ bool sticks(const BlockState &a, const BlockState &b) {
          (sticky(a) || sticky(b));
 }
 bool base(const BlockState &s) {
-  return s.is(Blocks::PISTON) || s.is(Blocks::STICKY_PISTON);
+  return s.block().isPiston();
 }
 BlockState moving(Direction d, bool stickyType = false) {
   return Blocks::MOVING_PISTON.defaultState()
@@ -114,13 +114,13 @@ bool pistonIsPushable(World &w, Pos p, const BlockState &s, Direction d,
   if (base(s))
     return !extendedOf(s);
   const auto &metadata = blockMetadata(s);
-  auto reaction = s.getView("push_reaction", metadata.pushReaction);
+  const PushReaction reaction = pushReactionOf(s);
   if (metadata.hardness == -1 || s.getView("hardness") == "-1" ||
-      reaction == "block")
+      reaction == PushReaction::Block)
     return false;
-  if (reaction == "destroy")
+  if (reaction == PushReaction::Destroy)
     return allowDestroy;
-  if (reaction == "push_only")
+  if (reaction == PushReaction::PushOnly)
     return d == connection;
   return !(s.block().hasBlockEntity() ||
            s.getView("has_block_entity") == "true");
@@ -134,8 +134,7 @@ bool PistonStructureResolver::resolve() {
   destroy_.clear();
   auto s = world_.getBlock(start_);
   if (!pistonIsPushable(world_, start_, s, movement_, false, facing_)) {
-    if (extending_ &&
-        (s.getView("push_reaction", blockMetadata(s).pushReaction) == "destroy")) {
+    if (extending_ && pushReactionOf(s) == PushReaction::Destroy) {
       destroy_.push_back(start_);
       return true;
     }
@@ -195,7 +194,7 @@ bool PistonStructureResolver::addBlockLine(Pos start, Direction connection) {
     if (!pistonIsPushable(world_, p, s, movement_, true, movement_) ||
         eq(p, piston_))
       return false;
-    if ((s.getView("push_reaction", blockMetadata(s).pushReaction) == "destroy")) {
+    if (pushReactionOf(s) == PushReaction::Destroy) {
       destroy_.push_back(p);
       return true;
     }
@@ -362,8 +361,7 @@ bool pistonBlockEvent(World &w, Pos p, const BlockState &s, int type,
         finalTick(w, e);
       else if (type != 1 || air(moved) ||
                !pistonIsPushable(w, two, moved, opposite(f), false, f) ||
-               (moved.getView("push_reaction", blockMetadata(moved).pushReaction) !=
-                    "normal" &&
+               (pushReactionOf(moved) != PushReaction::Normal &&
                 !base(moved)))
         w.setBlock(arm, airState(), 3);
       else

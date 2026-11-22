@@ -423,6 +423,158 @@ void testEnderPearlChunkTicketIntegration() {
   assert(snapshot.entityTickingDemand);
   assert(snapshot.loadingLevel <= ticket_levels::EntityTickingLevel);
 }
+
+void testPhase3VirtualHooksAndMinecartTntRailProtection() {
+  World world;
+  world.loadChunk(0, 0);
+  world.loadChunk(1, 0);
+  buildFloor(world, 63, 0, 31, 0, 15);
+
+  // 1. Entity::playerTouch dispatches cleanly to ItemEntity and ExperienceOrb.
+  auto player =
+      std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 4.5}, "Picker");
+  int pickedItems = 0;
+  player->onItemPickup = [&](const ItemStack &s) {
+    pickedItems += s.count;
+    return s.count;
+  };
+  world.addEntity(player);
+
+  auto dropped = std::make_shared<ItemEntity>(
+      world, Vec3{4.5, 64.0, 4.5}, itemStack("minecraft:redstone", 4), Vec3{},
+      RestoreFromStorageTag{});
+  dropped->pickupDelay = 0;
+  world.addEntity(dropped);
+
+  auto orb = std::make_shared<ExperienceOrb>(world, Vec3{4.5, 64.0, 4.5}, 13);
+  world.addEntity(orb);
+
+  int takenCallbacks = 0;
+  world.entityTakenObserver = [&](int, int, int) { ++takenCallbacks; };
+  player->touchNearbyEntities(world);
+  assert(pickedItems == 4);
+  assert(dropped->isRemoved());
+  assert(player->totalExperience == 13);
+  assert(player->takeXpDelay == 2);
+  assert(orb->isRemoved());
+  assert(takenCallbacks >= 2);
+
+  // 2. Entity::setYHeadRot / getYHeadRot virtual hooks (26.1 Entity.java:2905-2910).
+  auto cart = std::make_shared<Minecart>(world, Vec3{8.5, 64.0, 4.5});
+  Entity &cartBase = *cart;
+  cartBase.yaw = 135.0f;
+  cartBase.setYHeadRot(90.0f);
+  assert(cartBase.getYHeadRot() == 0.0f);
+
+  auto zombie = createMob(world, "minecraft:zombie");
+  assert(zombie != nullptr);
+  Entity &zombieBase = *zombie;
+  zombieBase.setYHeadRot(123.5f);
+  assert(std::abs(zombieBase.getYHeadRot() - 123.5f) < 1e-6f);
+
+  // 3. Entity::interact virtual hook (Minecart / AbstractBoat mount player; TNT ignores).
+  world.addEntity(cart);
+  assert(cartBase.interact(world, *player));
+  assert(player->isPassenger() && player->getVehicle().get() == cart.get());
+  player->stopRiding();
+  player->boardingCooldown = 0;
+
+  auto raft = std::make_shared<Boat>(world, Vec3{10.5, 64.0, 4.5},
+                                     "minecraft:bamboo_raft",
+                                     "minecraft:bamboo_raft");
+  world.addEntity(raft);
+  Entity &raftBase = *raft;
+  assert(raftBase.interact(world, *player));
+  assert(player->isPassenger() && player->getVehicle().get() == raft.get());
+  // AbstractBoat::isRaft_ cached member produces 0.25 Y offset vs 0.0 for oak_boat.
+  auto oakBoat = std::make_shared<Boat>(world, Vec3{12.5, 64.0, 4.5},
+                                        "minecraft:oak_boat",
+                                        "minecraft:oak_boat");
+  assert(std::abs(raft->getPassengerAttachmentPoint(*player, player->dimensions(),
+                                                    1.0f)
+                      .y -
+                  0.25) < 1e-6);
+  assert(std::abs(oakBoat
+                      ->getPassengerAttachmentPoint(*player, player->dimensions(),
+                                                    1.0f)
+                      .y) < 1e-6);
+  player->stopRiding();
+  player->boardingCooldown = 0;
+
+  auto tnt = std::make_shared<PrimedTnt>(world, Vec3{14.5, 64.0, 4.5}, Vec3{});
+  assert(!static_cast<Entity &>(*tnt).interact(world, *player));
+  assert(!player->isPassenger());
+
+  // 4. Entity::addEntityPacketData virtual hook.
+  auto fb = std::make_shared<FallingBlockEntity>(world, Vec3{14.5, 66.0, 4.5},
+                                                 defaultState("sand"));
+  const Entity &fbBase = *fb;
+  assert(fbBase.addEntityPacketData([](const BlockState &s) {
+           return static_cast<int>(s.id());
+         }) == static_cast<int>(defaultState("sand").id()));
+  assert(cartBase.addEntityPacketData([](const BlockState &s) {
+           return static_cast<int>(s.id());
+         }) == 0);
+
+  // 5. MinecartTNT rail protection (26.1 MinecartTNT.java:175-189).
+  // Primed MinecartTNT protects rails & the blocks directly beneath rails
+  // (resistance=0.0f, shouldBlockExplode=false), while destroying non-rail stone.
+  World primedWorld;
+  primedWorld.loadChunk(0, 0);
+  buildFloor(primedWorld, 63, 0, 15, 0, 15);
+  primedWorld.setBlock({8, 64, 8}, defaultState("rail"), 3);
+  primedWorld.setBlock({9, 64, 8}, defaultState("rail"), 3);
+  primedWorld.setBlock({8, 64, 9}, defaultState("dirt"), 3);
+
+  auto primedCart =
+      std::make_shared<MinecartTNT>(primedWorld, Vec3{8.5, 64.0625, 8.5});
+  primedCart->fuse = 1;
+  assert(primedCart->isPrimed());
+  assert(primedCart->getBlockExplosionResistance(
+             primedWorld, {8, 64, 8}, defaultState("rail"), FluidState{},
+             0.7f) == 0.0f);
+  assert(primedCart->getBlockExplosionResistance(
+             primedWorld, {8, 63, 8}, defaultState("stone"), FluidState{},
+             6.0f) == 0.0f);
+  assert(primedCart->getBlockExplosionResistance(
+             primedWorld, {8, 64, 9}, defaultState("dirt"), FluidState{},
+             0.5f) == 0.5f);
+  assert(!primedCart->shouldBlockExplode(primedWorld, {8, 64, 8},
+                                         defaultState("rail"), 3.0f));
+  assert(!primedCart->shouldBlockExplode(primedWorld, {8, 63, 8},
+                                         defaultState("stone"), 3.0f));
+  assert(primedCart->shouldBlockExplode(primedWorld, {8, 64, 9},
+                                        defaultState("dirt"), 3.0f));
+  primedWorld.addEntity(primedCart);
+  primedWorld.tick(); // fuse 1 -> 0
+  primedWorld.tick(); // fuse == 0 -> explodes
+  assert(primedCart->isRemoved());
+  assert(isRailBlock(primedWorld.getBlock({8, 64, 8})));
+  assert(isRailBlock(primedWorld.getBlock({9, 64, 8})));
+  assert(primedWorld.getBlock({8, 63, 8}) == defaultState("stone"));
+  assert(primedWorld.getBlock({9, 63, 8}) == defaultState("stone"));
+  assert(primedWorld.getBlock({8, 64, 9}).isAir());
+
+  // Unprimed MinecartTNT (fuse == -1) exploding on fall onto stone DOES destroy
+  // an adjacent rail (unlike a primed MinecartTNT, which protects rails).
+  World unprimedWorld;
+  unprimedWorld.loadChunk(0, 0);
+  buildFloor(unprimedWorld, 63, 0, 15, 0, 15);
+  unprimedWorld.setBlock({9, 64, 8}, defaultState("rail"), 3);
+  auto unprimedCart =
+      std::make_shared<MinecartTNT>(unprimedWorld, Vec3{8.5, 72.0, 8.5});
+  assert(!unprimedCart->isPrimed());
+  assert(unprimedCart->getBlockExplosionResistance(
+             unprimedWorld, {9, 64, 8}, defaultState("rail"), FluidState{},
+             0.7f) == 0.7f);
+  assert(unprimedCart->shouldBlockExplode(unprimedWorld, {9, 64, 8},
+                                          defaultState("rail"), 3.0f));
+  unprimedWorld.addEntity(unprimedCart);
+  for (int i = 0; i < 40 && !unprimedCart->isRemoved(); ++i)
+    unprimedWorld.tick();
+  assert(unprimedCart->isRemoved());
+  assert(unprimedWorld.getBlock({9, 64, 8}).isAir());
+}
 } // namespace
 
 int main() {
@@ -431,5 +583,6 @@ int main() {
   testProjectilesTargetWoodenButtonEnderPearlAndWindCharge();
   testBoatsItemFramesEndCrystalAndXpOrbs();
   testEnderPearlChunkTicketIntegration();
+  testPhase3VirtualHooksAndMinecartTntRailProtection();
   return 0;
 }

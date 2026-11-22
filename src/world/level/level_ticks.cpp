@@ -234,10 +234,7 @@ void World::tickBlockAt(Pos pos, const Block *expected) {
     return;
   if (s.isAir())
     return;
-  if (isRailBlock(s))
-    railScheduledTick(*this, pos, s);
-  else
-    s.block().tick(*this, pos, s);
+  s.block().tick(*this, pos, s);
 }
 // ServerLevel.tickFluid: `fluidState.is(type)` is the exact identity test, not
 // the "is a source" test, so a flowing tick must not run source logic and vice
@@ -301,11 +298,8 @@ void World::runEvents() {
     const auto s = getBlock(e.pos);
     if (e.block.block() != s.blockOrNull())
       continue;
-    bool accepted = false;
-    if (piston(s))
-      accepted = pistonBlockEvent(*this, e.pos, s, e.type, e.data);
-    else
-      accepted = s.block().triggerEvent(*this, e.pos, s, e.type, e.data);
+    const bool accepted =
+        s.block().triggerEvent(*this, e.pos, s, e.type, e.data);
     if (accepted && blockEventObserver)
       blockEventObserver(e);
   }

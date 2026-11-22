@@ -198,6 +198,7 @@ public:
   }
   virtual bool isAlive() const { return !isRemoved(); }
   virtual bool isLiving() const { return false; }
+  virtual bool isSpectator() const { return false; }
   /// 对应 `Entity.checkDespawn`：基类为空实现，`Mob` 覆盖为原版清除规则。
   /// `ServerLevel.tick` 在每个实体的 tick 之前调用它（`ServerLevel.java:420-421`）。
   virtual void checkDespawn(World &world) { (void)world; }
@@ -212,6 +213,80 @@ public:
   virtual float maxUpStep() const { return 0.0f; }
   virtual EntityDimensions getDimensions(Pose pose) const;
   virtual void syncDataFields() {}
+  /// 对应原版 `EntityType.canSerialize` 与当前受管区块持久化白名单：
+  /// 玩家与尚未接入 `snapshotChunkItemEntities` 的实体返回 `false`，避免静默丢弃或误写玩家进区块实体表。
+  // TODO: 待受管区块实体存储扩展至全部通用非 AI 实体后，将其对齐为原版 `EntityType.canSerialize()`（仅玩家/闪电/浮标为 false）。
+  virtual bool canSerialize() const { return false; }
+  /// 对应原版 `Entity.addAdditionalSaveData`：仅写入本实体子类独有的 NBT 字段（公共基类字段由编解码器统一写入）。
+  virtual void addAdditionalSaveData(nbt::Tag &compound) const {
+    (void)compound;
+  }
+  /// 对应原版 `Entity.readAdditionalSaveData`：从 NBT 复合标签恢复本实体子类独有的状态。
+  virtual void readAdditionalSaveData(const nbt::Tag &compound) {
+    (void)compound;
+  }
+  /// 严格校验版 `readAdditionalSaveData`：供通用实体编解码器区分 `Corrupt` 与 `Unsupported` 并透传详细错误。
+  virtual bool readAdditionalSaveDataChecked(World &world,
+                                             const nbt::Tag &compound,
+                                             bool &unsupported,
+                                             std::string &error) {
+    (void)world;
+    (void)unsupported;
+    (void)error;
+    readAdditionalSaveData(compound);
+    return true;
+  }
+  /// 对应原版 `Entity.playerTouch`：玩家拾取包围盒触碰实体时回调（掉落物与经验球覆写）。
+  virtual void playerTouch(World &world, ServerPlayer &player) {
+    (void)world;
+    (void)player;
+  }
+  /// 对应原版 `Entity.getYHeadRot` / `setYHeadRot`（`Entity.java:2905-2910`）：基类恒为 0，`LivingEntity` 覆写独立头部朝向。
+  virtual float getYHeadRot() const noexcept { return 0.0f; }
+  virtual void setYHeadRot(float value) noexcept { (void)value; }
+  /// 对应原版 `Entity.interact`：玩家右键交互实体时回调（矿车与船覆写为骑乘）。
+  virtual bool interact(World &world, ServerPlayer &player) {
+    (void)world;
+    (void)player;
+    return false;
+  }
+  /// 对应原版 `Entity.getAddEntityPacket` 携带的整数 data 字段（例如下落方块的状态网络 ID）。
+  using BlockStateIdFn = int (*)(const void *, const BlockState &);
+  virtual int addEntityPacketData(BlockStateIdFn stateIdOf,
+                                  const void *ctx) const {
+    (void)stateIdOf;
+    (void)ctx;
+    return 0;
+  }
+  template <class Fn>
+  int addEntityPacketData(const Fn &stateIdOf) const {
+    return addEntityPacketData(
+        [](const void *raw, const BlockState &state) -> int {
+          return (*static_cast<const Fn *>(raw))(state);
+        },
+        &stateIdOf);
+  }
+  /// 对应原版 `Entity.getBlockExplosionResistance`（`Entity.java` / `MinecartTNT.java:176-182`）。
+  virtual float getBlockExplosionResistance(const World &world, Pos pos,
+                                            const BlockState &state,
+                                            const FluidState &fluid,
+                                            float resistance) const {
+    (void)world;
+    (void)pos;
+    (void)state;
+    (void)fluid;
+    return resistance;
+  }
+  /// 对应原版 `Entity.shouldBlockExplode`（`Entity.java` / `MinecartTNT.java:185-189`）。
+  virtual bool shouldBlockExplode(const World &world, Pos pos,
+                                  const BlockState &state,
+                                  float power) const {
+    (void)world;
+    (void)pos;
+    (void)state;
+    (void)power;
+    return true;
+  }
 
   const EntityType &type() const { return *type_; }
   const std::string &typeName() const { return type_->name; }
@@ -545,15 +620,21 @@ public:
   void tick(World &world) override;
   bool fireImmune() const override;
   bool hurt(World &world, DamageKind kind, float damage) override;
-  void playerTouch(World &world, ServerPlayer &player);
+  void playerTouch(World &world, ServerPlayer &player) override;
   void setThrower(const Entity *e) {
     thrower = e ? std::optional<EntityUuid>{e->uuid} : std::nullopt;
   }
   void setTarget(std::optional<EntityUuid> target) { owner = target; }
   bool isItemEntity() const override { return true; }
   bool isPickable() const override { return true; }
+  bool canSerialize() const override { return true; }
   double getBlockPosBelowOffset() const override { return 0.999999; }
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
 
   ItemStack item;
   int age = 0;
@@ -582,7 +663,13 @@ public:
   void tick(World &world) override;
   bool fireImmune() const override { return true; }
   bool isPickable() const override { return !isRemoved(); }
+  bool canSerialize() const override { return true; }
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
   void setOwner(const LivingEntity *owner);
   void setOwnerUuid(std::optional<EntityUuid> id) { ownerUuid_ = id; }
   const std::optional<EntityUuid> &ownerUuid() const noexcept {
@@ -611,6 +698,9 @@ public:
                                   const BlockState &state);
   void tick(World &world) override;
   bool isPickable() const override { return !isRemoved(); }
+  bool canSerialize() const override { return true; }
+  int addEntityPacketData(BlockStateIdFn stateIdOf,
+                          const void *ctx) const override;
   bool causeFallDamage(World &world, double fallDistance,
                        float damageMultiplier, DamageKind kind) override;
   void setHurtsEntities(float damagePerDistance, int damageMax) {
@@ -619,6 +709,11 @@ public:
     fallDamageMax = damageMax;
   }
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
 
   BlockState blockState;
   int time = 0;
@@ -630,6 +725,16 @@ public:
   std::optional<nbt::Tag> blockData;
   Pos startPos;
 };
+
+/// 统一实体工厂注册表：按规范或短资源 ID 构造全部已建模实体（含非 AI 实体与受支持生物）。
+/// `forRestore == true` 时用于存档恢复路径，不消耗 `World::random`。
+std::shared_ptr<Entity> createEntityById(World &world, std::string_view typeId,
+                                         Vec3 pos = {},
+                                         bool forRestore = false);
+/// 判断给定资源 ID（可省略 `minecraft:` 前缀）是否已接入统一实体工厂。
+bool canCreateEntityById(std::string_view typeId);
+/// 返回统一实体工厂支持的所有规范实体 ID（供 `/summon` 补全与元数据校验复用）。
+const std::vector<std::string_view> &registeredEntityFactoryIds();
 
 } // namespace redstone
 

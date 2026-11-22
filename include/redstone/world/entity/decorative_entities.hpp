@@ -15,6 +15,8 @@ public:
 
   HangingEntity(std::string typeName, Pos attachPos, Direction direction);
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
   /// 检查依附方块面是否仍满足支撑条件（且自身不与其他悬挂实体重叠）。
   virtual bool survives(World &world) const;
   Direction attachDirection() const noexcept { return attachDirection_; }
@@ -40,6 +42,11 @@ public:
 
   ItemFrame(Pos attachPos, Direction direction, bool glow = false);
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
   bool isPickable() const override { return true; }
   bool hurt(World &world, DamageKind kind, float damage) override;
   void setFramedItem(World &world, ItemStack stack);
@@ -75,6 +82,8 @@ public:
   bool isPickable() const override { return true; }
   bool hurt(World &world, DamageKind kind, float damage) override;
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
 
   std::optional<Pos> beamTarget;
   bool showBottom = true;
@@ -89,7 +98,10 @@ public:
   ExperienceOrb(World &world, Vec3 pos, int xpValue);
   void tick(World &world) override;
   bool hurt(World &world, DamageKind kind, float damage) override;
+  void playerTouch(World &world, ServerPlayer &player) override;
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
 
   int age = 0;
   int health = 5;

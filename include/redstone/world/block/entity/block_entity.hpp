@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -18,6 +19,7 @@
 namespace redstone {
 
 class World;
+struct ContainerBlockEntity;
 
 // 方块实体类型枚举（零 RTTI 类型标签）。
 enum class BlockEntityType : std::uint8_t {
@@ -32,15 +34,8 @@ enum class BlockEntityType : std::uint8_t {
   Comparator,
   Count,
 };
-
-constexpr bool isContainerBlockEntityType(BlockEntityType type) noexcept {
-  return type == BlockEntityType::Chest ||
-         type == BlockEntityType::TrappedChest ||
-         type == BlockEntityType::Barrel ||
-         type == BlockEntityType::Dispenser ||
-         type == BlockEntityType::Dropper ||
-         type == BlockEntityType::Hopper;
-}
+static_assert(static_cast<std::uint8_t>(BlockEntityType::Unknown) == 0,
+              "BlockEntityType::Unknown must stay 0 for zero-init in Block");
 
 // 非多态 BlockEntity 公共基类（零虚表、零 RTTI）。
 // extraNbt 用于在已知类型上无损保留未建模的扩展字段（如 CustomName/Lock/LootTable）。
@@ -143,6 +138,7 @@ enum class BlockEntityFlags : std::uint32_t {
   HasCustomTicker = 1u << 1,
   HasGenericTicker = 1u << 2,
   ClientSynced = 1u << 3,
+  AutoEnsureOnPlace = 1u << 4,
 };
 
 constexpr std::uint32_t blockEntityFlag(BlockEntityFlags f) noexcept {
@@ -159,7 +155,7 @@ constexpr std::uint32_t operator|(std::uint32_t a,
   return a | blockEntityFlag(b);
 }
 
-// 静态类型描述表条目：以 BlockEntityType 为下标进行 O(1) 冷路径派发。
+// 静态类型描述表条目：以 BlockEntityType 为下标进行 O(1) 派发与元数据查询。
 struct BlockEntityTypeDesc {
   using CreateFn = std::shared_ptr<BlockEntity> (*)(Pos, const BlockState &);
   using SaveAdditionalFn = void (*)(const BlockEntity &, nbt::Tag &);
@@ -171,6 +167,16 @@ struct BlockEntityTypeDesc {
                                  const BlockEntity &);
   using TickServerFn = void (*)(World &, Pos, const BlockState &,
                                 BlockEntity &);
+  using RegisterTickerFn = void (*)(World &,
+                                    const std::shared_ptr<BlockEntity> &);
+  using UnregisterTickerFn = bool (*)(World &, Pos);
+  using OnLoadedFn = void (*)(BlockEntity &);
+  using OnDetachFn = void (*)(World &, BlockEntity &);
+  using OnBlockStateUpdatedFn = void (*)(World &, Pos, const BlockState &,
+                                         const std::shared_ptr<BlockEntity> &);
+  using NotifyMutationFn = void (*)(World &, Pos);
+  using OnOpenCountChangedFn = void (*)(World &, Pos, const BlockState &,
+                                        ContainerBlockEntity &);
 
   BlockEntityType type = BlockEntityType::Unknown;
   std::string_view id;
@@ -182,6 +188,18 @@ struct BlockEntityTypeDesc {
   BuildUpdateTagFn buildUpdateTag = nullptr;
   AnalogOutputFn analogOutput = nullptr;
   TickServerFn tickServer = nullptr;
+  RegisterTickerFn registerTicker = nullptr;
+  UnregisterTickerFn unregisterTicker = nullptr;
+  OnLoadedFn onLoaded = nullptr;
+  OnDetachFn onDetach = nullptr;
+  OnBlockStateUpdatedFn onBlockStateUpdated = nullptr;
+  NotifyMutationFn notifyMutation = nullptr;
+  OnOpenCountChangedFn onOpenCountChanged = nullptr;
+  std::span<const std::string_view> knownNbtFields{};
+  int singleMenuTypeId = -1;
+  int doubleMenuTypeId = -1;
+  std::string_view singleTitle{};
+  std::string_view doubleTitle{};
 
   constexpr bool isContainer() const noexcept {
     return (flags & blockEntityFlag(BlockEntityFlags::IsContainer)) != 0;
@@ -195,9 +213,21 @@ struct BlockEntityTypeDesc {
   constexpr bool clientSynced() const noexcept {
     return (flags & blockEntityFlag(BlockEntityFlags::ClientSynced)) != 0;
   }
+  constexpr bool autoEnsureOnPlace() const noexcept {
+    return (flags & blockEntityFlag(BlockEntityFlags::AutoEnsureOnPlace)) != 0;
+  }
+  constexpr int menuTypeId(int slotCount) const noexcept {
+    return slotCount > 27 ? doubleMenuTypeId : singleMenuTypeId;
+  }
+  constexpr std::string_view menuTitle(int slotCount) const noexcept {
+    return slotCount > 27 ? doubleTitle : singleTitle;
+  }
 };
 
 const BlockEntityTypeDesc &blockEntityTypeDesc(BlockEntityType type) noexcept;
+inline bool isContainerBlockEntityType(BlockEntityType type) noexcept {
+  return blockEntityTypeDesc(type).isContainer();
+}
 BlockEntityType blockEntityTypeById(std::string_view id) noexcept;
 BlockEntityType blockEntityTypeForBlock(const BlockState &state) noexcept;
 

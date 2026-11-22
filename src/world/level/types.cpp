@@ -59,30 +59,6 @@ std::string directionName(Direction d) {
   }
   return "down";
 }
-Pos Pos::relative(Direction d) const {
-  Pos p = *this;
-  switch (d) {
-  case Direction::Down:
-    --p.y;
-    break;
-  case Direction::Up:
-    ++p.y;
-    break;
-  case Direction::North:
-    --p.z;
-    break;
-  case Direction::South:
-    ++p.z;
-    break;
-  case Direction::West:
-    --p.x;
-    break;
-  case Direction::East:
-    ++p.x;
-    break;
-  }
-  return p;
-}
 std::uint32_t Random::next(int bits) {
   state_ = (state_ * 0x5deece66dULL + 0xbULL) & ((1ULL << 48) - 1);
   return static_cast<std::uint32_t>(state_ >> (48 - bits));

@@ -45,7 +45,7 @@ inline bool fittingBase(const BlockState &head, const BlockState &base) {
          extendedOf(base) && facingOf(base) == facingOf(head);
 }
 inline bool piston(const BlockState &s) {
-  return s.is(Blocks::PISTON) || s.is(Blocks::STICKY_PISTON);
+  return s.block().isPiston();
 }
 
 // 对应 ScheduledTick.UNIQUE_TICK_HASH：对坐标与被调度对象的身份标识求哈希。

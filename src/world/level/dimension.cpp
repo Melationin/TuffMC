@@ -56,6 +56,12 @@ const DimensionTypeSpec &overworldDimensionType() {
       .waterEvaporates = false,
       .fastLava = false,
       .defaultClock = "minecraft:overworld",
+      .infiniburn = "minecraft:infiniburn_overworld",
+      .defaultSeaLevel = 63,
+      .defaultBaseSkyLightLevel = 15.0f,
+      .hasWeather = true,
+      .customSpawnersEnabled = true,
+      .netherPortalSpawnsPiglins = true,
       // DimensionTypes.OVERWORLD: new MonsterSettings(UniformInt.of(0, 7), 0)
       .monsterSettings = {MonsterSpawnLightTest::uniformBetween(0, 7), 0},
   };
@@ -77,6 +83,12 @@ const DimensionTypeSpec &overworldCavesDimensionType() {
       .waterEvaporates = false,
       .fastLava = false,
       .defaultClock = "minecraft:overworld",
+      .infiniburn = "minecraft:infiniburn_overworld",
+      .defaultSeaLevel = 63,
+      .defaultBaseSkyLightLevel = 15.0f,
+      .hasWeather = false,
+      .customSpawnersEnabled = false,
+      .netherPortalSpawnsPiglins = true,
       // DimensionTypes.OVERWORLD_CAVES: new MonsterSettings(UniformInt.of(0, 7), 0)
       .monsterSettings = {MonsterSpawnLightTest::uniformBetween(0, 7), 0},
   };
@@ -98,6 +110,12 @@ const DimensionTypeSpec &netherDimensionType() {
       .waterEvaporates = true,
       .fastLava = true,
       .defaultClock = "",
+      .infiniburn = "minecraft:infiniburn_nether",
+      .defaultSeaLevel = 32,
+      .defaultBaseSkyLightLevel = 4.0f,
+      .hasWeather = false,
+      .customSpawnersEnabled = false,
+      .netherPortalSpawnsPiglins = false,
       // DimensionTypes.THE_NETHER: new MonsterSettings(ConstantInt.of(7), 15)
       .monsterSettings = {MonsterSpawnLightTest::constant(7), 15},
   };
@@ -119,6 +137,12 @@ const DimensionTypeSpec &endDimensionType() {
       .waterEvaporates = false,
       .fastLava = false,
       .defaultClock = "minecraft:the_end",
+      .infiniburn = "minecraft:infiniburn_end",
+      .defaultSeaLevel = 0,
+      .defaultBaseSkyLightLevel = 15.0f,
+      .hasWeather = false,
+      .customSpawnersEnabled = false,
+      .netherPortalSpawnsPiglins = false,
       // DimensionTypes.THE_END: new MonsterSettings(ConstantInt.of(15), 0)
       .monsterSettings = {MonsterSpawnLightTest::constant(15), 0},
   };

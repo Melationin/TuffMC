@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "redstone/core/hash.hpp"
@@ -18,13 +19,65 @@ namespace redstone {
 class Block;
 class BlockRef;
 class BlockState;
+class Entity;
+class InsideBlockEffectApplier;
+class Projectile;
 class Random;
 class RandomTickAccess;
 class World;
 enum class Direction;
+enum class Precipitation : std::uint8_t;
+enum class BlockEntityType : std::uint8_t;
+struct BlockHitResult;
+struct BlockPlaceContext;
+struct BlockUseContext;
+struct ExplosionHitContext;
+struct ItemStack;
 struct Pos;
 // 随机刻执行结果：用于区分回调已按原版逻辑处理（`Applied`）还是对应方块机制尚未建模（`Unsupported`）。
 enum class RandomTickResult { Applied, Unsupported };
+
+// 对应 `net/minecraft/world/level/material/PushReaction`：控制活塞推拉该方块时的行为语义。
+enum class PushReaction : std::uint8_t {
+  Normal = 0,
+  Destroy = 1,
+  Block = 2,
+  Ignore = 3,
+  PushOnly = 4,
+};
+
+inline constexpr PushReaction
+parsePushReaction(std::string_view name,
+                  PushReaction fallback = PushReaction::Normal) noexcept {
+  if (name == "normal")
+    return PushReaction::Normal;
+  if (name == "destroy")
+    return PushReaction::Destroy;
+  if (name == "block")
+    return PushReaction::Block;
+  if (name == "ignore")
+    return PushReaction::Ignore;
+  if (name == "push_only")
+    return PushReaction::PushOnly;
+  return fallback;
+}
+
+inline constexpr std::string_view
+pushReactionName(PushReaction reaction) noexcept {
+  switch (reaction) {
+  case PushReaction::Normal:
+    return "normal";
+  case PushReaction::Destroy:
+    return "destroy";
+  case PushReaction::Block:
+    return "block";
+  case PushReaction::Ignore:
+    return "ignore";
+  case PushReaction::PushOnly:
+    return "push_only";
+  }
+  return "normal";
+}
 
 namespace detail {
 // 注册表查找表以“扁平数组指针 + 元素计数”形式发布，使 `BlockState::fromId`、随机刻标记判定与
@@ -41,8 +94,12 @@ extern const std::uint32_t gCollisionKindCount;
 // `BlockState` 直接指向已注册的空气状态（而非空指针占位）。
 extern const Block *gAirBlock;
 void registerBlock(Block &block);
+void bindBlockEntityType(Block &block);
 void bindBlockBehaviours(Block &block);
 void bindRandomTickBehaviour(Block &block);
+void bindRedstoneBehaviours(Block &block);
+void bindEntityBlockBehaviours(Block &block);
+void bindInteractionBehaviours(Block &block);
 std::uint32_t internState(const Block *block);
 struct Tables;
 Tables &tables();
@@ -275,6 +332,9 @@ enum class BlockClassFlag : std::uint64_t {
   Skull = 1ULL << 33,
   WaterloggedHost = 1ULL << 34,
   HasBlockEntity = 1ULL << 35,
+  IronBars = 1ULL << 36,
+  Wool = 1ULL << 37,
+  CandleCake = 1ULL << 38,
 };
 
 // 对应 `BlockBehaviour.Properties` 子集（参见 `docs/compatibility.md`）：
@@ -282,7 +342,7 @@ enum class BlockClassFlag : std::uint64_t {
 struct BlockMetadata {
   float hardness;
   bool conductor;
-  std::string pushReaction;
+  PushReaction pushReaction = PushReaction::Normal;
   bool supported = false;
   float friction = 0.6f;
   float speedFactor = 1.0f;
@@ -376,14 +436,97 @@ struct BlockBehaviours {
   using RandomTickFn = RandomTickResult (*)(RandomTickAccess &level, Pos pos,
                                             const BlockState &state,
                                             Random &random);
+  using UpdateIndirectNeighbourShapesFn = void (*)(World &world, Pos pos,
+                                                   const BlockState &state,
+                                                   int flags, int limit);
 
   OnPlaceFn onPlace = nullptr;
   AffectRemovalFn affectNeighborsAfterRemoval = nullptr;
   NeighborChangedFn neighborChanged = nullptr;
   UpdateShapeFn updateShape = nullptr;
+  UpdateIndirectNeighbourShapesFn updateIndirectNeighbourShapes = nullptr;
   ScheduledTickFn tick = nullptr;
   BlockEventFn triggerEvent = nullptr;
   RandomTickFn randomTick = nullptr;
+};
+
+// 红石信号与比较器模拟输出行为分发表：在注册期由 `bindRedstoneBehaviours` 一次性绑定。
+struct BlockSignalBehaviours {
+  using IsSignalSourceFn = bool (*)(const World &world,
+                                    const BlockState &state);
+  using GetSignalFn = int (*)(const World &world, Pos pos,
+                              const BlockState &state, Direction direction);
+  using GetDirectSignalFn = int (*)(const World &world, Pos pos,
+                                    const BlockState &state,
+                                    Direction direction);
+  using GetAnalogOutputSignalFn = int (*)(World &world, Pos pos,
+                                          const BlockState &state,
+                                          Direction direction);
+
+  IsSignalSourceFn isSignalSource = nullptr;
+  GetSignalFn getSignal = nullptr;
+  GetDirectSignalFn getDirectSignal = nullptr;
+  GetAnalogOutputSignalFn getAnalogOutputSignal = nullptr;
+};
+
+// 实体/物理/弹射物/爆炸/降水交互行为分发表：在注册期由 `bindEntityBlockBehaviours` 一次性绑定。
+struct BlockEntityBehaviours {
+  using EntityInsideFn = void (*)(World &world, Pos pos,
+                                  const BlockState &state, Entity &entity,
+                                  InsideBlockEffectApplier &applier,
+                                  bool isPrecise);
+  using StepOnFn = void (*)(World &world, Pos pos, const BlockState &state,
+                            Entity &entity);
+  using FallOnFn = void (*)(World &world, Pos pos, const BlockState &state,
+                            Entity &entity, double fallDistance);
+  using UpdateMovementAfterFallOnFn = void (*)(World &world, Entity &entity);
+  using OnProjectileHitFn = void (*)(World &world, const BlockState &state,
+                                     const BlockHitResult &hit,
+                                     Projectile &projectile);
+  using OnExplosionHitFn = void (*)(World &world, Pos pos,
+                                    const BlockState &state,
+                                    const ExplosionHitContext &ctx);
+  using HandlePrecipitationFn = void (*)(World &world, Pos pos,
+                                         const BlockState &state,
+                                         Precipitation precipitation);
+
+  EntityInsideFn entityInside = nullptr;
+  StepOnFn stepOn = nullptr;
+  FallOnFn fallOn = nullptr;
+  UpdateMovementAfterFallOnFn updateEntityMovementAfterFallOn = nullptr;
+  OnProjectileHitFn onProjectileHit = nullptr;
+  OnExplosionHitFn onExplosionHit = nullptr;
+  HandlePrecipitationFn handlePrecipitation = nullptr;
+};
+
+// 玩家交互、放置、存活判定、破坏与骨粉催熟分发表：在注册期由 `bindInteractionBehaviours` 一次性绑定。
+struct BlockInteractionBehaviours {
+  using UseItemOnFn = bool (*)(World &world, Pos pos, const BlockState &state,
+                               const BlockUseContext &ctx);
+  using UseWithoutItemFn = bool (*)(World &world, Pos pos,
+                                    const BlockState &state,
+                                    const BlockUseContext &ctx);
+  using CanBeReplacedFn = bool (*)(const BlockState &state,
+                                   const BlockPlaceContext &ctx);
+  using GetStateForPlacementFn = std::optional<BlockState> (*)(
+      World &world, const Block &block, const BlockPlaceContext &ctx);
+  using CanSurviveFn = bool (*)(World &world, Pos pos,
+                                const BlockState &state);
+  using SetPlacedByFn = void (*)(World &world, Pos pos,
+                                 const BlockState &state);
+  using PlayerWillDestroyFn = void (*)(World &world, Pos pos,
+                                       const BlockState &state, bool creative);
+  using PerformBonemealFn = bool (*)(World &world, Pos pos,
+                                     const BlockState &state);
+
+  UseItemOnFn useItemOn = nullptr;
+  UseWithoutItemFn useWithoutItem = nullptr;
+  CanBeReplacedFn canBeReplaced = nullptr;
+  GetStateForPlacementFn getStateForPlacement = nullptr;
+  CanSurviveFn canSurvive = nullptr;
+  SetPlacedByFn setPlacedBy = nullptr;
+  PlayerWillDestroyFn playerWillDestroy = nullptr;
+  PerformBonemealFn performBonemeal = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -445,16 +588,29 @@ public:
   bool isMovingPiston() const { return hasClassFlag(BlockClassFlag::MovingPiston); }
   bool isCopperBulb() const { return hasClassFlag(BlockClassFlag::CopperBulb); }
   bool isCandle() const { return hasClassFlag(BlockClassFlag::Candle); }
+  bool isCandleCake() const { return hasClassFlag(BlockClassFlag::CandleCake); }
   bool isCauldron() const { return hasClassFlag(BlockClassFlag::Cauldron); }
   bool isBanner() const { return hasClassFlag(BlockClassFlag::Banner); }
   bool isSkull() const { return hasClassFlag(BlockClassFlag::Skull); }
   bool isWaterloggedHost() const { return hasClassFlag(BlockClassFlag::WaterloggedHost); }
   bool hasBlockEntity() const { return hasClassFlag(BlockClassFlag::HasBlockEntity); }
+  BlockEntityType blockEntityType() const noexcept { return blockEntityType_; }
+  bool isIronBars() const { return hasClassFlag(BlockClassFlag::IronBars); }
+  bool isWool() const { return hasClassFlag(BlockClassFlag::Wool); }
   // 对应 `LiquidBlockContainer`：即使方块满足或跨越 `blocksMotion`，仍可独立容纳自身流体
   // （参见 `SimpleWaterloggedBlock.java:18-36`）。
   bool isLiquidContainer() const { return metadata_.liquidContainer; }
   const BlockLightProperties &lightProperties(std::uint32_t variant) const;
   const BlockBehaviours &behaviours() const { return behaviours_; }
+  const BlockSignalBehaviours &signalBehaviours() const {
+    return signalBehaviours_;
+  }
+  const BlockEntityBehaviours &entityBehaviours() const {
+    return entityBehaviours_;
+  }
+  const BlockInteractionBehaviours &interactionBehaviours() const {
+    return interactionBehaviours_;
+  }
   void onPlace(World &world, Pos pos, const BlockState &state,
                const BlockState &oldState, bool movedByPiston) const;
   void affectNeighborsAfterRemoval(World &world, Pos pos,
@@ -465,16 +621,66 @@ public:
   BlockState updateShape(World &world, Pos pos, const BlockState &state,
                          Direction direction, Pos neighborPos,
                          const BlockState &neighbor) const;
+  void updateIndirectNeighbourShapes(World &world, Pos pos,
+                                     const BlockState &state, int flags,
+                                     int limit) const;
   void tick(World &world, Pos pos, const BlockState &state) const;
   bool triggerEvent(World &world, Pos pos, const BlockState &state, int type,
                     int data) const;
   RandomTickResult randomTick(RandomTickAccess &level, Pos pos,
                               const BlockState &state, Random &random) const;
 
+  // 红石信号与模拟输出分派。
+  bool isSignalSource(const World &world, const BlockState &state) const;
+  int getSignal(const World &world, Pos pos, const BlockState &state,
+                Direction direction) const;
+  int getDirectSignal(const World &world, Pos pos, const BlockState &state,
+                      Direction direction) const;
+  bool hasAnalogOutputSignal() const {
+    return signalBehaviours_.getAnalogOutputSignal != nullptr;
+  }
+  int getAnalogOutputSignal(World &world, Pos pos, const BlockState &state,
+                            Direction direction) const;
+
+  // 实体、物理、弹射物、爆炸与降水行为分派。
+  void entityInside(World &world, Pos pos, const BlockState &state,
+                    Entity &entity, InsideBlockEffectApplier &applier,
+                    bool isPrecise) const;
+  void stepOn(World &world, Pos pos, const BlockState &state,
+              Entity &entity) const;
+  void fallOn(World &world, Pos pos, const BlockState &state, Entity &entity,
+              double fallDistance) const;
+  void updateEntityMovementAfterFallOn(World &world, Entity &entity) const;
+  void onProjectileHit(World &world, const BlockState &state,
+                       const BlockHitResult &hit, Projectile &projectile) const;
+  void onExplosionHit(World &world, Pos pos, const BlockState &state,
+                      const ExplosionHitContext &ctx) const;
+  void handlePrecipitation(World &world, Pos pos, const BlockState &state,
+                           Precipitation precipitation) const;
+
+  // 玩家交互、替换、放置、存活、破坏与骨粉分派。
+  bool useItemOn(World &world, Pos pos, const BlockState &state,
+                 const BlockUseContext &ctx) const;
+  bool useWithoutItem(World &world, Pos pos, const BlockState &state,
+                      const BlockUseContext &ctx) const;
+  bool canBeReplaced(const BlockState &state,
+                     const BlockPlaceContext &ctx) const;
+  std::optional<BlockState>
+  getStateForPlacement(World &world, const BlockPlaceContext &ctx) const;
+  bool canSurvive(World &world, Pos pos, const BlockState &state) const;
+  void setPlacedBy(World &world, Pos pos, const BlockState &state) const;
+  void playerWillDestroy(World &world, Pos pos, const BlockState &state,
+                         bool creative) const;
+  bool performBonemeal(World &world, Pos pos, const BlockState &state) const;
+
 private:
   friend void detail::registerBlock(Block &block);
+  friend void detail::bindBlockEntityType(Block &block);
   friend void detail::bindBlockBehaviours(Block &block);
   friend void detail::bindRandomTickBehaviour(Block &block);
+  friend void detail::bindRedstoneBehaviours(Block &block);
+  friend void detail::bindEntityBlockBehaviours(Block &block);
+  friend void detail::bindInteractionBehaviours(Block &block);
   std::string name_;
   BlockMetadata metadata_;
   StateDefinition definition_;
@@ -489,9 +695,14 @@ private:
   bool wall_ = false;
   bool coralFan_ = false;
   bool coralWallFan_ = false;
+  BlockEntityType blockEntityType_{};
   BlockBehaviours behaviours_{};
+  BlockSignalBehaviours signalBehaviours_{};
+  BlockEntityBehaviours entityBehaviours_{};
+  BlockInteractionBehaviours interactionBehaviours_{};
   std::vector<BlockLightProperties> lightProperties_;
 };
+static_assert(!std::is_polymorphic_v<Block>, "Block must stay zero-vtable");
 
 // `Block` 单例轻量句柄（用于 `ScheduledTick.block` / `BlockEvent.block` / 邻居更新源）。
 // 之所以用指针封装而非保存字符串，是因为计划刻与邻居更新极度高频，拷贝与相等比较只需
@@ -631,6 +842,13 @@ inline bool shortOf(const BlockState &state) {
 inline const BlockMetadata &blockMetadata(const BlockState &state) {
   return state.block().metadata();
 }
+inline PushReaction pushReactionOf(const BlockState &state) {
+  const PushReaction base = state.block().metadata().pushReaction;
+  if (state.isSchemaState())
+    return base;
+  const std::string_view overrideVal = state.getView("push_reaction");
+  return overrideVal.empty() ? base : parsePushReaction(overrideVal, base);
+}
 inline const BlockLightProperties &blockLightProperties(const BlockState &state) {
   return lightPropertiesOf(state);
 }
@@ -654,50 +872,17 @@ bool isSupportedBlock(const std::string &name);
 std::size_t registeredStateCount();
 const std::vector<BlockRegistration> &blockRegistry();
 
-// 对应 `BlockStateBase.isRedstoneConductor`：伸出状态下的活塞底座不作为红石导体。
+// 对应 `BlockStateBase.isRedstoneConductor`：对已注册的 26.1 schema 状态直接查询预计算表 `kStateBasicInfo`，
+// 未知/扩展占位状态回退到 `BlockMetadata::conductor`。
 inline bool isRedstoneConductor(const BlockState &state) {
+  if (state.isSchemaState())
+    return stateIsRedstoneConductor(state);
   const Block *block = state.blockOrNull();
-  if (!block || !block->metadata().conductor)
-    return false;
-  if ((block->is(Blocks::PISTON) || block->is(Blocks::STICKY_PISTON)) &&
-      state.getView("extended", "false") == "true")
-    return false;
-  return true;
-}
-inline bool isRegisteredSmallFlower(const BlockState &state) {
-  return state.is(Blocks::DANDELION) ||
-         state.is(Blocks::GOLDEN_DANDELION) ||
-         state.is(Blocks::TORCHFLOWER) ||
-         state.is(Blocks::POPPY) ||
-         state.is(Blocks::BLUE_ORCHID) ||
-         state.is(Blocks::ALLIUM) ||
-         state.is(Blocks::AZURE_BLUET) ||
-         state.is(Blocks::RED_TULIP) ||
-         state.is(Blocks::ORANGE_TULIP) ||
-         state.is(Blocks::WHITE_TULIP) ||
-         state.is(Blocks::PINK_TULIP) ||
-         state.is(Blocks::OXEYE_DAISY) ||
-         state.is(Blocks::CORNFLOWER) ||
-         state.is(Blocks::WITHER_ROSE) ||
-         state.is(Blocks::LILY_OF_THE_VALLEY);
+  return block && block->metadata().conductor;
 }
 inline bool isWoolBlock(const BlockState &state) {
-  return state.is(Blocks::WHITE_WOOL) ||
-         state.is(Blocks::ORANGE_WOOL) ||
-         state.is(Blocks::MAGENTA_WOOL) ||
-         state.is(Blocks::LIGHT_BLUE_WOOL) ||
-         state.is(Blocks::YELLOW_WOOL) ||
-         state.is(Blocks::LIME_WOOL) ||
-         state.is(Blocks::PINK_WOOL) ||
-         state.is(Blocks::GRAY_WOOL) ||
-         state.is(Blocks::LIGHT_GRAY_WOOL) ||
-         state.is(Blocks::CYAN_WOOL) ||
-         state.is(Blocks::PURPLE_WOOL) ||
-         state.is(Blocks::BLUE_WOOL) ||
-         state.is(Blocks::BROWN_WOOL) ||
-         state.is(Blocks::GREEN_WOOL) ||
-         state.is(Blocks::RED_WOOL) ||
-         state.is(Blocks::BLACK_WOOL);
+  const Block *block = state.blockOrNull();
+  return block && block->isWool();
 }
 inline bool isWoolCarpet(const BlockState &state) {
   const Block *block = state.blockOrNull();

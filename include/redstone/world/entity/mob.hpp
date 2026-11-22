@@ -79,8 +79,112 @@ constexpr SpawnGroupData defaultAgeableGroupData() {
   return SpawnGroupData{true, false, true, 0.05f, 0, true, false};
 }
 
+/// 单一生物品种的默认基础属性（对应 26.1 `DefaultAttributes.java` / 各品种 `createAttributes()`）。
+struct MobDefaultAttributes {
+  double maxHealth = 20.0;
+  double movementSpeed = 0.7;
+  double followRange = 16.0;
+  double attackDamage = 2.0;
+  double armor = 0.0;
+  double stepHeight = 0.6;
+};
+
+/// 幼体碰撞箱规则：默认按 `scale`（0.5）缩放成年体尺寸；若 `fixedWidth > 0` 则直接使用固定尺寸；
+/// 若 `eyeHeightOverride >= 0` 则覆写缩放后的眼高。
+struct MobBabyDimensionsSpec {
+  float scale = 0.5f;
+  float fixedWidth = 0.0f;
+  float fixedHeight = 0.0f;
+  float eyeHeightOverride = -1.0f;
+
+  EntityDimensions resolve(const EntityDimensions &base) const noexcept {
+    if (fixedWidth > 0.0f) {
+      return EntityDimensions{fixedWidth, fixedHeight,
+                              eyeHeightOverride >= 0.0f ? eyeHeightOverride
+                                                        : fixedHeight * 0.85f,
+                              false};
+    }
+    EntityDimensions scaled = base.scale(scale);
+    if (eyeHeightOverride >= 0.0f)
+      scaled = scaled.withEyeHeight(eyeHeightOverride);
+    return scaled;
+  }
+};
+
+/// `MobTypeSpec` 标志位掩码（代替 12 个独立 bool 字段）。
+enum class MobSpecFlag : std::uint16_t {
+  None = 0,
+  Supported = 1u << 0,
+  Ageable = 1u << 1,
+  ZombieFamily = 1u << 2,
+  SlimeFamily = 1u << 3,
+  MagmaCube = 1u << 4,
+  Piglin = 1u << 5,
+  HasSlot16BabyData = 1u << 6,
+  WanderingTrader = 1u << 7,
+  Spider = 1u << 8,
+  BreathesUnderwater = 1u << 9,
+  NeverDespawns = 1u << 10,
+  CatOrOcelot = 1u << 11,
+};
+
+constexpr MobSpecFlag operator|(MobSpecFlag a, MobSpecFlag b) noexcept {
+  return static_cast<MobSpecFlag>(static_cast<std::uint16_t>(a) |
+                                  static_cast<std::uint16_t>(b));
+}
+
+constexpr bool hasMobSpecFlag(MobSpecFlag mask, MobSpecFlag flag) noexcept {
+  return (static_cast<std::uint16_t>(mask) &
+          static_cast<std::uint16_t>(flag)) != 0;
+}
+
+/// 26.1 生物品种单一事实源元数据表项（按规范资源 ID 索引）。
+/// 汇总受支持状态、家族标记、水下呼吸、永不清除、刷怪簇上限、刷怪尺寸缩放、幼体碰撞箱与默认基础属性，
+/// 消除 `mob.cpp` / `spawn_placement.cpp` / `natural_spawner.cpp` 中多处重复的品种字符串分支。
+struct MobTypeSpec {
+  std::string_view id;
+  MobSpecFlag flags = MobSpecFlag::None;
+  int maxSpawnClusterSize = 4;
+  float spawnDimensionsScale = 1.0f;
+  MobBabyDimensionsSpec babyDimensions{};
+  MobDefaultAttributes attributes{};
+
+  constexpr bool has(MobSpecFlag flag) const noexcept {
+    return hasMobSpecFlag(flags, flag);
+  }
+  constexpr bool isSupported() const noexcept { return has(MobSpecFlag::Supported); }
+  constexpr bool isAgeable() const noexcept { return has(MobSpecFlag::Ageable); }
+  constexpr bool isZombieFamily() const noexcept {
+    return has(MobSpecFlag::ZombieFamily);
+  }
+  constexpr bool isSlimeFamily() const noexcept {
+    return has(MobSpecFlag::SlimeFamily);
+  }
+  constexpr bool isMagmaCube() const noexcept { return has(MobSpecFlag::MagmaCube); }
+  constexpr bool isPiglin() const noexcept { return has(MobSpecFlag::Piglin); }
+  constexpr bool hasSlot16BabyData() const noexcept {
+    return has(MobSpecFlag::HasSlot16BabyData);
+  }
+  constexpr bool isWanderingTrader() const noexcept {
+    return has(MobSpecFlag::WanderingTrader);
+  }
+  constexpr bool isSpider() const noexcept { return has(MobSpecFlag::Spider); }
+  constexpr bool breathesUnderwater() const noexcept {
+    return has(MobSpecFlag::BreathesUnderwater);
+  }
+  constexpr bool neverDespawns() const noexcept {
+    return has(MobSpecFlag::NeverDespawns);
+  }
+  constexpr bool isCatOrOcelot() const noexcept {
+    return has(MobSpecFlag::CatOrOcelot);
+  }
+};
+
+/// 按实体资源 ID（可省略 `minecraft:` 前缀）查找 `MobTypeSpec`；未登记返回 `nullptr`。
+const MobTypeSpec *findMobTypeSpec(std::string_view typeId);
+
 /// S-1 受支持的生物类型（资源 ID）。覆盖 `assets/worldgen26_1` 中全部出现在群系
-/// `spawners` 与结构 `spawn_overrides` 里的 50 种生物；不在表内的实体在通用工厂里被显式拒绝，
+/// `spawners` 与结构 `spawn_overrides` 里的生物及 S-5 特殊刷怪器生物；不在表内的实体在通用工厂里被显式拒绝，
 /// 不会退化成「什么都能装」的通用实体。
 const std::vector<std::string_view> &supportedMobTypeIds();
 
@@ -127,6 +231,13 @@ public:
   /// 幼体/史莱姆尺寸统一在这里缩放；`refreshDimensions()` 在 setAge/setSize 后调用。
   EntityDimensions getDimensions(Pose pose) const override;
   void syncDataFields() override;
+  bool canSerialize() const override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
+  const MobTypeSpec *mobSpec() const noexcept { return mobSpec_; }
 
   /// 对应 `Mob.checkDespawn`（26.1 `Mob.java:667-690`）。
   void checkDespawn(World &world) override;
@@ -134,8 +245,10 @@ public:
   virtual bool requiresCustomPersistence() const;
   /// `Mob.removeWhenFarAway(double)` 默认 true。
   virtual bool removeWhenFarAway(double distSqr) const;
-  /// `Mob.getMaxSpawnClusterSize` 默认 4。
-  virtual int getMaxSpawnClusterSize() const { return 4; }
+  /// `Mob.getMaxSpawnClusterSize` 默认 4，品种覆写来自 `MobTypeSpec` 单一事实源表。
+  virtual int getMaxSpawnClusterSize() const {
+    return mobSpec_ ? mobSpec_->maxSpawnClusterSize : 4;
+  }
   /// `Mob.isMaxGroupSizeReached` 默认 false（`SpawnPlacements` 在 S-2 使用）。
   virtual bool isMaxGroupSizeReached(int groupSize) const {
     (void)groupSize;
@@ -203,6 +316,7 @@ public:
   void setDespawnDelay(int value) noexcept { despawnDelay = value; }
 
 private:
+  const MobTypeSpec *mobSpec_ = nullptr;
   EntitySpawnReason spawnReason_ = EntitySpawnReason::Natural;
   bool leftHanded = false;
   bool leashed = false;

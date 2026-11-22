@@ -56,8 +56,7 @@ std::vector<Entity *> alivePlayers(World &world) {
 }
 
 bool isSpectator(const Entity &entity) {
-  const auto *living = dynamic_cast<const LivingEntity *>(&entity);
-  return living == nullptr || living->isSpectator();
+  return entity.isSpectator();
 }
 
 Entity *randomAlivePlayer(World &world) {
@@ -92,8 +91,7 @@ void snapTo(Entity &entity, double x, double y, double z, float yaw) {
   entity.pitch = 0.0f;
   entity.oldYaw = yaw;
   entity.oldPitch = 0.0f;
-  if (auto *living = dynamic_cast<LivingEntity *>(&entity))
-    living->setYHeadRot(yaw);
+  entity.setYHeadRot(yaw);
 }
 
 // 对应 ServerLevel.isBrightOutside()：!hasFixedTime && skyDarken < 4。
@@ -576,7 +574,7 @@ void CustomSpawnerSet::tick(World &world, bool spawnEnemies) {
 // World::tickCustomSpawners：对应 ServerLevel.tickCustomSpawners
 // ===========================================================================
 void redstone::World::tickCustomSpawners(bool spawnEnemies) {
-  if (!customSpawnersEnabled || dimensionId_ != "minecraft:overworld")
+  if (!customSpawnersEnabled)
     return;
   const auto start = std::chrono::steady_clock::now();
   worldgen::CustomSpawnerStats &stats = customSpawners_.stats;

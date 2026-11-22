@@ -28,6 +28,25 @@ void appendChanges(std::vector<TicketSourceChange> &destination,
 
 } // namespace
 
+const TicketType *findTicketTypeByName(std::string_view name) noexcept {
+  static constexpr std::array<const TicketType *, 9> kBuiltinTicketTypes{
+      &ticket_types::PlayerSpawn,
+      &ticket_types::SpawnSearch,
+      &ticket_types::Dragon,
+      &ticket_types::PlayerLoading,
+      &ticket_types::PlayerSimulation,
+      &ticket_types::Forced,
+      &ticket_types::Portal,
+      &ticket_types::EnderPearl,
+      &ticket_types::Unknown,
+  };
+  for (const TicketType *type : kBuiltinTicketTypes) {
+    if (type->name == name)
+      return type;
+  }
+  return nullptr;
+}
+
 int TicketStorage::getTicketLevelAt(const std::vector<Ticket> &tickets,
                                     TicketDemand demand) {
   return sourceLevel(tickets, demand);
@@ -55,8 +74,7 @@ TicketStorage::getDeactivatedTickets(const ChunkTicketPos &position) const {
 }
 
 bool TicketStorage::sameIdentity(const Ticket &left, const Ticket &right) {
-  return left.type().name == right.type().name &&
-         left.level() == right.level();
+  return left.type() == right.type() && left.level() == right.level();
 }
 
 bool TicketStorage::addTicket(const ChunkTicketPos &position, Ticket ticket,
@@ -93,7 +111,7 @@ bool TicketStorage::addTicket(const ChunkTicketPos &position, Ticket ticket,
   if (stored.type().doesLoad() && stored.level() < oldLoading)
     change.sourceChanges.push_back(
         {TicketDemand::Loading, position, stored.level(), true});
-  if (stored.type().name == ticket_types::Forced.name)
+  if (stored.type() == ticket_types::Forced)
     forcedChunks_.insert(position);
   if (out)
     *out = std::move(change);
@@ -133,7 +151,7 @@ bool TicketStorage::removeTicket(const ChunkTicketPos &position,
         {TicketDemand::Loading, position, newLoading, false});
   if (tickets.empty())
     tickets_.erase(found);
-  if (ticket.type().name == ticket_types::Forced.name)
+  if (ticket.type() == ticket_types::Forced)
     updateForcedChunks();
   if (out)
     *out = std::move(change);
@@ -166,8 +184,7 @@ TicketStorage::applyBatch(std::span<const TicketOperation> operations) {
 
   bool forcedTouched = false;
   for (const TicketOperation &operation : operations) {
-    forcedTouched |=
-        operation.ticket.type().name == ticket_types::Forced.name;
+    forcedTouched |= operation.ticket.type() == ticket_types::Forced;
     if (operation.kind == TicketOperationKind::Add) {
       auto &tickets = tickets_[operation.position];
       const auto duplicate = std::find_if(
@@ -260,7 +277,7 @@ TicketStorageChange TicketStorage::removeIf(
       result.changed = true;
       removedLoading |= ticket.type().doesLoad();
       removedSimulation |= ticket.type().doesSimulate();
-      removedForced |= ticket.type().name == ticket_types::Forced.name;
+      removedForced |= ticket.type() == ticket_types::Forced;
       if (removedOutput)
         (*removedOutput)[position].push_back(std::move(ticket));
     }
@@ -317,7 +334,7 @@ TicketStorageChange TicketStorage::deactivateTicketsOnClosing() {
   TicketMap moved;
   TicketStorageChange result = removeIf(
       [](const Ticket &ticket, const ChunkTicketPos &) {
-        return ticket.type().name != ticket_types::Unknown.name;
+        return ticket.type() != ticket_types::Unknown;
       },
       &moved);
   for (auto &[position, tickets] : moved) {
@@ -352,7 +369,7 @@ TicketStorage::replaceTicketLevelOfType(const TicketType &type,
   std::vector<std::pair<ChunkTicketPos, Ticket>> affected;
   for (const auto &[position, tickets] : tickets_)
     for (const Ticket &ticket : tickets)
-      if (ticket.type().name == type.name)
+      if (ticket.type() == type)
         affected.emplace_back(position, ticket);
 
   TicketStorageChange result;
@@ -402,7 +419,7 @@ void TicketStorage::updateForcedChunks() {
   forcedChunks_.clear();
   for (const auto &[position, tickets] : tickets_)
     for (const Ticket &ticket : tickets)
-      if (ticket.type().name == ticket_types::Forced.name) {
+      if (ticket.type() == ticket_types::Forced) {
         forcedChunks_.insert(position);
         break;
       }
@@ -738,7 +755,7 @@ TicketStorageChange TicketStorage::restorePersistentTickets(
           std::pair{getTicketLevelAt(position, TicketDemand::Simulation),
                     getTicketLevelAt(position, TicketDemand::Loading)});
     tickets_[position].push_back(ticket);
-    if (ticket.type().name == ticket_types::Forced.name)
+    if (ticket.type() == ticket_types::Forced)
       forcedChunks_.insert(position);
     result.inserted = true;
   }
@@ -1111,7 +1128,7 @@ TicketSourceManager::setForced(const ChunkTicketPos &position, bool enabled) {
     forced_.erase(position);
     for (const Ticket &ticket :
          tickets_.storage().getTickets(position))
-      if (ticket.type().name == ticket_types::Forced.name)
+      if (ticket.type() == ticket_types::Forced)
         operations.push_back(TicketOperation::remove(position, ticket));
   }
   return tickets_.applyBatch(operations);
@@ -1121,7 +1138,7 @@ TicketSystemUpdate TicketSourceManager::restorePersistentTickets(
     std::span<const std::pair<ChunkTicketPos, Ticket>> records) {
   TicketSystemUpdate update = tickets_.restorePersistentTickets(records);
   for (const auto &[position, ticket] : records)
-    if (ticket.type().name == ticket_types::Forced.name)
+    if (ticket.type() == ticket_types::Forced)
       forced_.insert(position);
   return update;
 }

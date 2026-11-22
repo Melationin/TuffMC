@@ -497,6 +497,129 @@ void tickerStorageStructure() {
   require(churn.pistonTickerCount() == 0 && churn.pistonEntityCount() == 0,
           "add/remove churn leaves no stale tickers");
 }
+void hasBlockEntityPushability() {
+  // Verify 26.1 HasBlockEntity export across representative EntityBlock types.
+  for (const Block *be : {&Blocks::FURNACE, &Blocks::BLAST_FURNACE,
+                          &Blocks::SMOKER, &Blocks::LECTERN, &Blocks::JUKEBOX,
+                          &Blocks::BREWING_STAND, &Blocks::BEEHIVE,
+                          &Blocks::BEE_NEST, &Blocks::CHEST,
+                          &Blocks::ENCHANTING_TABLE, &Blocks::BEACON,
+                          &Blocks::SHULKER_BOX, &Blocks::BELL,
+                          &Blocks::CAMPFIRE, &Blocks::CHISELED_BOOKSHELF,
+                          &Blocks::OAK_SIGN, &Blocks::MOVING_PISTON}) {
+    require(be->hasBlockEntity(),
+            (std::string("expected HasBlockEntity on ") + be->name()).c_str());
+  }
+  for (const Block *plain : {&Blocks::STONE, &Blocks::CRAFTING_TABLE,
+                             &Blocks::NOTE_BLOCK, &Blocks::PISTON,
+                             &Blocks::GLASS}) {
+    require(!plain->hasBlockEntity(),
+            (std::string("unexpected HasBlockEntity on ") + plain->name()).c_str());
+  }
+
+  World w;
+  setup(w);
+  const Pos target{2, 0, 0};
+  // PistonBaseBlock.isPushable (PistonBaseBlock.java:225-258):
+  // Normal pushReaction + hasBlockEntity() -> unpushable.
+  for (const Block *be : {&Blocks::FURNACE, &Blocks::LECTERN, &Blocks::JUKEBOX,
+                          &Blocks::BREWING_STAND, &Blocks::BEEHIVE}) {
+    require(!pistonIsPushable(w, target, be->defaultState(), Direction::East,
+                              true, Direction::East),
+            (std::string("pistonIsPushable must reject ") + be->name()).c_str());
+    put(w, {0, 0, 0}, piston());
+    put(w, {1, 0, 0}, be->defaultState());
+    put(w, {0, 0, -1}, block("redstone_block"));
+    require(!pistonBlockEvent(w, {0, 0, 0}, piston(), 0,
+                              static_cast<int>(Direction::East)),
+            (std::string("piston must not push ") + be->name()).c_str());
+    require(w.getBlock({1, 0, 0}).is(*be),
+            (std::string("blocked EntityBlock stays in place: ") + be->name()).c_str());
+    put(w, {0, 0, -1}, airState());
+    put(w, {1, 0, 0}, airState());
+    put(w, {0, 0, 0}, airState());
+  }
+
+  // SHULKER_BOX has pushReaction == DESTROY AND hasBlockEntity() == true:
+  // DESTROY is checked before hasBlockEntity(), so allowDestroy=true accepts it
+  // and an extending piston destroys it.
+  require(!pistonIsPushable(w, target, Blocks::SHULKER_BOX.defaultState(),
+                            Direction::East, false, Direction::East),
+          "shulker box rejects push when allowDestroy=false");
+  require(pistonIsPushable(w, target, Blocks::SHULKER_BOX.defaultState(),
+                           Direction::East, true, Direction::East),
+          "shulker box accepts destroy when allowDestroy=true");
+  put(w, {0, 0, 0}, piston());
+  put(w, {1, 0, 0}, Blocks::SHULKER_BOX.defaultState());
+  put(w, {0, 0, -1}, block("redstone_block"));
+  require(pistonBlockEvent(w, {0, 0, 0}, piston(), 0,
+                           static_cast<int>(Direction::East)),
+          "piston destroys shulker box despite HasBlockEntity");
+  require(is(w, {0, 0, 0}, "piston") && w.getBlock({0, 0, 0}).get("extended") == "true",
+          "piston extended after destroying shulker box");
+  require(is(w, {1, 0, 0}, "moving_piston"),
+          "shulker box replaced by moving piston head");
+}
+void pistonAffectNeighborsAfterRemovalAscendingRail() {
+  // World::affectNeighborsAfterRemoval (called by piston destruction path) must
+  // dispatch railAffectNeighborsAfterRemoval via BlockBehaviours so ascending
+  // rails notify neighbors above pos.
+  World w;
+  setup(w);
+  w.traceUpdates = true;
+  const Pos railPos{4, 1, 4};
+  const BlockState ascendingRail =
+      Blocks::RAIL.defaultState().with("shape", "ascending_east");
+  w.affectNeighborsAfterRemoval(railPos, ascendingRail, false);
+  const Pos above{4, 2, 4};
+  bool notifiedEastOfAbove = false;
+  bool notifiedAboveAbove = false;
+  for (const auto &entry : w.log) {
+    if (entry.kind != "neighbor" || entry.detail != "minecraft:rail")
+      continue;
+    if (entry.pos == above.relative(Direction::East))
+      notifiedEastOfAbove = true;
+    if (entry.pos == above.relative(Direction::Up))
+      notifiedAboveAbove = true;
+  }
+  require(notifiedEastOfAbove && notifiedAboveAbove,
+          "affectNeighborsAfterRemoval on ascending rail must notify neighbors of pos.above()");
+
+  // movedByPiston=true suppresses rail removal neighbor notifications.
+  w.log.clear();
+  w.affectNeighborsAfterRemoval(railPos, ascendingRail, true);
+  require(w.log.empty(),
+          "affectNeighborsAfterRemoval with movedByPiston=true must not notify");
+
+  // Also verify via real piston destruction when a piston destroys a rail with
+  // push_reaction=destroy (or when an observer above detects the update).
+  World w2;
+  setup(w2);
+  put(w2, {1, 0, 0}, block("smooth_stone"));
+  put(w2, {2, 0, 0}, block("smooth_stone"));
+  put(w2, {2, 1, 0}, block("smooth_stone"));
+  put(w2, {0, 1, 0}, piston());
+  // Ascending east rail at {1, 1, 0} with push_reaction=destroy simulated via
+  // custom property is not a schema state; instead verify via direct piston
+  // removing support under ascending rail (piston pulls support block {2, 1, 0}
+  // east -> rail breaks -> notifies {1, 2, 0}'s neighbors).
+  w2.rawSetBlock({1, 1, 0}, ascendingRail);
+  w2.rawSetBlock({1, 3, 0}, block("smooth_stone"));
+  w2.traceUpdates = true;
+  w2.setBlock({2, 1, 0}, airState(), 3);
+  require(w2.getBlock({1, 1, 0}).isAir(),
+          "ascending rail breaks when side support is removed");
+  bool sawAboveUpdate = false;
+  for (const auto &entry : w2.log) {
+    if (entry.kind == "neighbor" && entry.pos == (Pos{1, 3, 0}) &&
+        entry.detail == "minecraft:rail") {
+      sawAboveUpdate = true;
+      break;
+    }
+  }
+  require(sawAboveUpdate,
+          "broken ascending rail dispatches railAffectNeighborsAfterRemoval above rail");
+}
 int main() {
   try {
     carpet();
@@ -519,6 +642,8 @@ int main() {
     tickerRebindingAndPending();
     tickerStorageStructure();
     importedFractionalProgressSweep();
+    hasBlockEntityPushability();
+    pistonAffectNeighborsAfterRemovalAscendingRail();
     std::cout << "piston tests passed\n";
     return 0;
   } catch (const std::exception &e) {

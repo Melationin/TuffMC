@@ -1,6 +1,31 @@
 #include "redstone/world/entity/entity.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
+
+#include <cmath>
 
 namespace redstone {
+namespace {
+
+nbt::Tag encodeRotations(const Rotations3f &r) {
+  return entity_nbt::makeFloatList({r.x, r.y, r.z});
+}
+
+bool decodeRotations(const nbt::Tag *tag, Rotations3f &out) {
+  if (!tag)
+    return true;
+  if (tag->type != 9 || tag->list.size() != 3)
+    return false;
+  for (const nbt::Tag &e : tag->list) {
+    if ((e.type != 5 && e.type != 6) || !std::isfinite(e.real))
+      return false;
+  }
+  out = {static_cast<float>(tag->list[0].real),
+         static_cast<float>(tag->list[1].real),
+         static_cast<float>(tag->list[2].real)};
+  return true;
+}
+
+} // namespace
 
 ArmorStand::ArmorStand(World &world, Vec3 pos)
     : LivingEntity("minecraft:armor_stand") {
@@ -47,6 +72,7 @@ void ArmorStand::setNoBasePlate(bool value) {
 
 void ArmorStand::setMarker(bool value) {
   setClientFlagBit(kClientFlagMarker, value);
+  blocksBuilding = !value;
   noPhysics = !hasPhysics();
   refreshDimensions();
 }
@@ -159,6 +185,58 @@ bool ArmorStand::hurtServer(World &world, const DamageSource &source,
 void ArmorStand::syncDataFields() {
   LivingEntity::syncDataFields();
   setInvisible(standInvisible);
+}
+
+void ArmorStand::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  LivingEntity::addAdditionalSaveData(compound);
+  addTag(compound, "Small", intTag(1, isSmall() ? 1 : 0));
+  addTag(compound, "ShowArms", intTag(1, showArms() ? 1 : 0));
+  addTag(compound, "NoBasePlate", intTag(1, !showBasePlate() ? 1 : 0));
+  addTag(compound, "Marker", intTag(1, isMarker() ? 1 : 0));
+  addTag(compound, "DisabledSlots", intTag(3, disabledSlots));
+
+  nbt::Tag pose;
+  pose.type = 10;
+  addTag(pose, "Head", encodeRotations(headPose_));
+  addTag(pose, "Body", encodeRotations(bodyPose_));
+  addTag(pose, "LeftArm", encodeRotations(leftArmPose_));
+  addTag(pose, "RightArm", encodeRotations(rightArmPose_));
+  addTag(pose, "LeftLeg", encodeRotations(leftLegPose_));
+  addTag(pose, "RightLeg", encodeRotations(rightLegPose_));
+  addTag(compound, "Pose", std::move(pose));
+}
+
+void ArmorStand::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  LivingEntity::readAdditionalSaveData(compound);
+  if (auto sm = integerField(compound, "Small"))
+    setSmall(*sm != 0);
+  if (auto sa = integerField(compound, "ShowArms"))
+    setShowArms(*sa != 0);
+  if (auto nbp = integerField(compound, "NoBasePlate"))
+    setNoBasePlate(*nbp != 0);
+  if (auto mk = integerField(compound, "Marker"))
+    setMarker(*mk != 0);
+  if (auto ds = integerField(compound, "DisabledSlots"))
+    disabledSlots = static_cast<int>(*ds);
+  if (auto inv = integerField(compound, "Invisible"))
+    standInvisible = *inv != 0;
+  if (const nbt::Tag *poseTag = field(compound, "Pose")) {
+    Rotations3f r;
+    if (decodeRotations(field(*poseTag, "Head"), r))
+      setHeadPose(r);
+    if (decodeRotations(field(*poseTag, "Body"), r))
+      setBodyPose(r);
+    if (decodeRotations(field(*poseTag, "LeftArm"), r))
+      setLeftArmPose(r);
+    if (decodeRotations(field(*poseTag, "RightArm"), r))
+      setRightArmPose(r);
+    if (decodeRotations(field(*poseTag, "LeftLeg"), r))
+      setLeftLegPose(r);
+    if (decodeRotations(field(*poseTag, "RightLeg"), r))
+      setRightLegPose(r);
+  }
 }
 
 } // namespace redstone

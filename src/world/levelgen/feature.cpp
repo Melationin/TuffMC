@@ -1958,6 +1958,65 @@ PlacedFeaturePtr parsePlacedFeatureJson(const picojson::value &v,
   return pf;
 }
 
+std::optional<TrunkPlacerKind> parseTrunkPlacerKind(std::string_view id) noexcept {
+  if (id.starts_with("minecraft:"))
+    id.remove_prefix(std::string_view("minecraft:").size());
+  else if (id.find(':') != std::string_view::npos)
+    return std::nullopt;
+  if (id == "straight_trunk_placer")
+    return TrunkPlacerKind::Straight;
+  if (id == "fancy_trunk_placer")
+    return TrunkPlacerKind::Fancy;
+  if (id == "cherry_trunk_placer")
+    return TrunkPlacerKind::Cherry;
+  if (id == "upwards_branching_trunk_placer")
+    return TrunkPlacerKind::UpwardsBranching;
+  if (id == "bending_trunk_placer")
+    return TrunkPlacerKind::Bending;
+  if (id == "forking_trunk_placer")
+    return TrunkPlacerKind::Forking;
+  if (id == "dark_oak_trunk_placer")
+    return TrunkPlacerKind::DarkOak;
+  if (id == "giant_trunk_placer")
+    return TrunkPlacerKind::Giant;
+  if (id == "mega_jungle_trunk_placer")
+    return TrunkPlacerKind::MegaJungle;
+  return std::nullopt;
+}
+
+std::optional<FoliagePlacerKind>
+parseFoliagePlacerKind(std::string_view id) noexcept {
+  if (id.starts_with("minecraft:"))
+    id.remove_prefix(std::string_view("minecraft:").size());
+  else if (id.find(':') != std::string_view::npos)
+    return std::nullopt;
+  if (id == "blob_foliage_placer")
+    return FoliagePlacerKind::Blob;
+  if (id == "bush_foliage_placer")
+    return FoliagePlacerKind::Bush;
+  if (id == "fancy_foliage_placer")
+    return FoliagePlacerKind::Fancy;
+  if (id == "spruce_foliage_placer")
+    return FoliagePlacerKind::Spruce;
+  if (id == "pine_foliage_placer")
+    return FoliagePlacerKind::Pine;
+  if (id == "mega_pine_foliage_placer")
+    return FoliagePlacerKind::MegaPine;
+  if (id == "jungle_foliage_placer")
+    return FoliagePlacerKind::Jungle;
+  if (id == "mega_jungle_foliage_placer")
+    return FoliagePlacerKind::MegaJungle;
+  if (id == "acacia_foliage_placer")
+    return FoliagePlacerKind::Acacia;
+  if (id == "dark_oak_foliage_placer")
+    return FoliagePlacerKind::DarkOak;
+  if (id == "cherry_foliage_placer")
+    return FoliagePlacerKind::Cherry;
+  if (id == "random_spread_foliage_placer")
+    return FoliagePlacerKind::RandomSpread;
+  return std::nullopt;
+}
+
 static ConfiguredFeature::TreeDecoratorConfig
 parseTreeDecoratorJson(const picojson::value &dv, std::string_view id) {
   const auto &doObj = asObj(dv, id);
@@ -2225,7 +2284,13 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     };
 
     const auto &tp = asObj(req(cfg, "trunk_placer", id), id);
-    cf->tree.trunkPlacerType = normId(asStr(req(tp, "type", id), id));
+    const std::string tpType = normId(asStr(req(tp, "type", id), id));
+    if (const auto kind = parseTrunkPlacerKind(tpType)) {
+      cf->tree.trunkPlacer = *kind;
+    } else {
+      throw std::runtime_error(std::string(id) + ": unsupported trunk_placer " +
+                               tpType);
+    }
     cf->tree.baseHeight = asInt(req(tp, "base_height", id), id);
     cf->tree.heightRandA = asInt(req(tp, "height_rand_a", id), id);
     cf->tree.heightRandB = asInt(req(tp, "height_rand_b", id), id);
@@ -2256,7 +2321,13 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     }
 
     const auto &fp = asObj(req(cfg, "foliage_placer", id), id);
-    cf->tree.foliagePlacerType = normId(asStr(req(fp, "type", id), id));
+    const std::string fpType = normId(asStr(req(fp, "type", id), id));
+    if (const auto kind = parseFoliagePlacerKind(fpType)) {
+      cf->tree.foliagePlacer = *kind;
+    } else {
+      throw std::runtime_error(std::string(id) +
+                               ": unsupported foliage_placer " + fpType);
+    }
     cf->tree.foliageRadius = parseIntProviderJson(req(fp, "radius", id), id);
     cf->tree.foliageOffset = parseIntProviderJson(req(fp, "offset", id), id);
     if (auto it = fp.find("height"); it != fp.end()) {

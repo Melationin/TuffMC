@@ -831,10 +831,14 @@ DimensionTypeSpec parseDimensionTypeCompound(const Tag &tag,
   DimensionTypeSpec spec;
   spec.id = typeId;
   spec.defaultClock.clear();
+  spec.netherPortalSpawnsPiglins = false;
+  spec.customSpawnersEnabled = (typeId == "minecraft:overworld");
   spec.hasFixedTime = readOptionalBoolTag(tag, "has_fixed_time", false);
   spec.hasSkyLight = readRequiredBoolTag(tag, "has_skylight");
   spec.hasCeiling = readRequiredBoolTag(tag, "has_ceiling");
   spec.hasEnderDragonFight = readRequiredBoolTag(tag, "has_ender_dragon_fight");
+  spec.hasWeather =
+      spec.hasSkyLight && !spec.hasCeiling && !spec.hasEnderDragonFight;
   if (const Tag *scale = tag.get("coordinate_scale"))
     spec.coordinateScale = real(*scale);
   else
@@ -842,6 +846,18 @@ DimensionTypeSpec parseDimensionTypeCompound(const Tag &tag,
   spec.minY = integer(tag, "min_y");
   spec.height = integer(tag, "height");
   spec.logicalHeight = integer(tag, "logical_height");
+  if (const Tag *infiniburn = tag.get("infiniburn")) {
+    if (infiniburn->type != 8)
+      throw nbt::Error("invalid infiniburn");
+    std::string_view rawTag = infiniburn->text;
+    if (rawTag.starts_with('#'))
+      rawTag.remove_prefix(1);
+    try {
+      spec.infiniburn = normalizeDimensionId(rawTag);
+    } catch (const std::invalid_argument &e) {
+      throw nbt::Error(e.what());
+    }
+  }
   if (const Tag *ambient = tag.get("ambient_light"))
     spec.ambientLight = static_cast<float>(real(*ambient));
   else
@@ -869,6 +885,13 @@ DimensionTypeSpec parseDimensionTypeCompound(const Tag &tag,
                  "gameplay/water_evaporates", spec.waterEvaporates);
     readAttrBool("minecraft:gameplay/fast_lava", "gameplay/fast_lava",
                  spec.fastLava);
+    readAttrBool("minecraft:gameplay/nether_portal_spawns_piglin",
+                 "gameplay/nether_portal_spawns_piglin",
+                 spec.netherPortalSpawnsPiglins);
+    if (const Tag *skyLight = attrs->get("minecraft:gameplay/sky_light_level"))
+      spec.defaultBaseSkyLightLevel = static_cast<float>(real(*skyLight));
+    else if (const Tag *skyLightBare = attrs->get("gameplay/sky_light_level"))
+      spec.defaultBaseSkyLightLevel = static_cast<float>(real(*skyLightBare));
   }
   try {
     validateDimensionType(spec);
@@ -1655,7 +1678,8 @@ loadAnvilWorldInto(const std::filesystem::path &worldDir,
             bool hasContainer = false;
             for (std::size_t p = 0; p < states.size(); ++p) {
               paletteIds[p] = states[p].id();
-              if (!hasContainer && containerKindForState(states[p]))
+              if (!hasContainer &&
+                  isContainerBlockEntityType(blockEntityTypeForBlock(states[p])))
                 hasContainer = true;
             }
             world.importSectionBlocks(cx, cz, sy,
@@ -1671,7 +1695,7 @@ loadAnvilWorldInto(const std::filesystem::path &worldDir,
                     states.size() == 1
                         ? states[0]
                         : states[indices[static_cast<std::size_t>(i)]];
-                if (containerKindForState(s))
+                if (isContainerBlockEntityType(blockEntityTypeForBlock(s)))
                   ensureContainerBlockEntity(
                       world, {cx * 16 + (i & 15), y, cz * 16 + ((i >> 4) & 15)},
                       s);
@@ -1710,7 +1734,7 @@ void importWorld(const LoadedWorld &input, World &world) {
     world.loadChunk(x, z);
   for (auto &[pos, block] : input.blocks) {
     world.rawSetBlock(pos, block);
-    if (containerKindForState(block))
+    if (isContainerBlockEntityType(blockEntityTypeForBlock(block)))
       ensureContainerBlockEntity(world, pos, block);
   }
   world.primeHeightmaps();
@@ -1758,7 +1782,8 @@ loadPersistentTickets(const std::filesystem::path &path) {
           positions[1] > kMaxTicketChunkCoordinate)
         throw nbt::Error("chunk_tickets chunk_pos is outside world bounds");
       const auto &type = required(entry, "type", 8).text;
-      if (type != ticket_types::Forced.name && type != ticket_types::Portal.name)
+      const TicketType *ticketType = findTicketTypeByName(type);
+      if (!ticketType || !ticketType->persist())
         throw nbt::Error("unsupported persistent ticket type: " + type);
       const auto level = required(entry, "level", 3).number;
       if (level < 0 || level > std::numeric_limits<int>::max())

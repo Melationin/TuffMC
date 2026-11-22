@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
 #include "redstone/world/entity/decorative_entities.hpp"
 #include "redstone/world/block/redstone.hpp"
 
@@ -302,6 +303,128 @@ void ExperienceOrb::tick(World &world) {
   ++age;
   if (age >= 6000)
     discard();
+}
+
+void ExperienceOrb::playerTouch(World &world, ServerPlayer &player) {
+  if (player.takeXpDelay > 0 || xpValue <= 0)
+    return;
+  player.takeXpDelay = 2;
+  player.totalExperience += xpValue;
+  if (world.entityTakenObserver)
+    world.entityTakenObserver(player.id, id, 1);
+  discard();
+}
+
+void HangingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  addTag(compound, "block_pos",
+         makeIntArray({attachPos_.x, attachPos_.y, attachPos_.z}));
+  addTag(compound, "Facing", intTag(1, static_cast<int>(attachDirection_)));
+}
+
+void HangingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  if (const nbt::Tag *bp = field(compound, "block_pos")) {
+    if (bp->type == 11 && bp->ints.size() == 3)
+      attachPos_ = {bp->ints[0], bp->ints[1], bp->ints[2]};
+  }
+  if (auto f = integerField(compound, "Facing"))
+    attachDirection_ =
+        static_cast<Direction>(std::clamp<std::int64_t>(*f, 0, 5));
+  recalculateBoundingBox();
+}
+
+void ItemFrame::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  HangingEntity::addAdditionalSaveData(compound);
+  addTag(compound, "ItemRotation", intTag(1, rotation_));
+  addTag(compound, "ItemDropChance", realTag(5, dropChance));
+  addTag(compound, "Fixed", intTag(1, fixed ? 1 : 0));
+  if (!framedItem_.empty())
+    addTag(compound, "Item", encodeItemStackTag(framedItem_));
+}
+
+void ItemFrame::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  HangingEntity::readAdditionalSaveData(compound);
+  if (const nbt::Tag *it = field(compound, "Item")) {
+    ItemStack stack;
+    if (decodeItemStackTag(*it, stack)) {
+      if (!stack.empty())
+        stack.count = 1;
+      framedItem_ = std::move(stack);
+      entityData_.set(kDataItemId, framedItem_);
+    }
+  }
+  if (auto rot = integerField(compound, "ItemRotation")) {
+    rotation_ = ((static_cast<int>(*rot) % 8) + 8) % 8;
+    entityData_.set(kDataRotationId, rotation_);
+  }
+  if (auto dc = realField(compound, "ItemDropChance"))
+    dropChance = static_cast<float>(*dc);
+  if (auto fx = integerField(compound, "Fixed"))
+    fixed = *fx != 0;
+}
+
+bool ItemFrame::readAdditionalSaveDataChecked(World &world,
+                                              const nbt::Tag &compound,
+                                              bool &unsupported,
+                                              std::string &error) {
+  (void)unsupported;
+  (void)error;
+  using namespace entity_nbt;
+  HangingEntity::readAdditionalSaveData(compound);
+  if (const nbt::Tag *it = field(compound, "Item")) {
+    ItemStack stack;
+    if (decodeItemStackTag(*it, stack))
+      setFramedItem(world, std::move(stack));
+  }
+  if (auto rot = integerField(compound, "ItemRotation"))
+    setRotation(world, static_cast<int>(*rot));
+  if (auto dc = realField(compound, "ItemDropChance"))
+    dropChance = static_cast<float>(*dc);
+  if (auto fx = integerField(compound, "Fixed"))
+    fixed = *fx != 0;
+  return true;
+}
+
+void EndCrystal::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  addTag(compound, "ShowBottom", intTag(1, showBottom ? 1 : 0));
+  if (beamTarget.has_value()) {
+    addTag(compound, "beam_target",
+           makeIntArray({beamTarget->x, beamTarget->y, beamTarget->z}));
+  }
+}
+
+void EndCrystal::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  if (auto sb = integerField(compound, "ShowBottom"))
+    showBottom = *sb != 0;
+  if (const nbt::Tag *bt = field(compound, "beam_target")) {
+    if (bt->type == 11 && bt->ints.size() == 3)
+      beamTarget = Pos{bt->ints[0], bt->ints[1], bt->ints[2]};
+  }
+}
+
+void ExperienceOrb::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  addTag(compound, "Age", intTag(2, age));
+  addTag(compound, "Health", intTag(2, health));
+  addTag(compound, "Value", intTag(2, xpValue));
+  addTag(compound, "Count", intTag(3, count));
+}
+
+void ExperienceOrb::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  if (auto v = integerField(compound, "Value"))
+    xpValue = static_cast<int>(*v);
+  if (auto ag = integerField(compound, "Age"))
+    age = static_cast<int>(*ag);
+  if (auto h = integerField(compound, "Health"))
+    health = static_cast<int>(*h);
+  if (auto cnt = integerField(compound, "Count"))
+    count = std::max(1, static_cast<int>(*cnt));
 }
 
 } // namespace redstone

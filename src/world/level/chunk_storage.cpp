@@ -199,11 +199,10 @@ void World::setDimension(DimensionTypeSpec dimension,
   if (dimension_.id.empty())
     dimension_.id = resolvedId;
   dimensionId_ = resolvedId;
-  customSpawnersEnabled = (resolvedId == "minecraft:overworld");
+  customSpawnersEnabled = dimension_.customSpawnersEnabled;
   waterEvaporates = dimension_.waterEvaporates;
   fastLava = dimension_.fastLava;
-  baseSkyLightLevel_ =
-      (!dimension_.hasSkyLight && dimension_.hasCeiling) ? 4.0f : 15.0f;
+  baseSkyLightLevel_ = dimension_.defaultBaseSkyLightLevel;
   if (!canHaveWeather()) {
     oRainLevel = 0.0f;
     rainLevel = 0.0f;
@@ -579,40 +578,7 @@ bool World::installManagedChunk(
       entityManager_->detachEntity(*entity);
       std::erase(entities, entity);
     }
-    if (!chunk->blockEntities.empty()) {
-      bool removedPiston = false;
-      bool removedContainer = false;
-      for (auto &[bePos, be] : chunk->blockEntities) {
-        if (!be)
-          continue;
-        be->removed = true;
-        if (be->type == BlockEntityType::Piston) {
-          if (auto pit = pistonTickerSlots.find(bePos);
-              pit != pistonTickerSlots.end()) {
-            pit->second->removed = true;
-            pistonTickerSlots.erase(pit);
-            removedPiston = true;
-          }
-        } else if (be->type == BlockEntityType::Hopper) {
-          if (auto cit = containerTickerSlots.find(bePos);
-              cit != containerTickerSlots.end()) {
-            cit->second->removed = true;
-            containerTickerSlots.erase(cit);
-            removedContainer = true;
-          }
-        }
-      }
-      for (auto &[bePos, be] : chunk->blockEntities) {
-        (void)bePos;
-        if (be && isContainerBlockEntityType(be->type))
-          static_cast<ContainerBlockEntity &>(*be).wakeWatchers(*this);
-      }
-      chunk->blockEntities.clear();
-      if (removedPiston)
-        sweepPistonTickers();
-      if (removedContainer)
-        sweepContainerTickers();
-    }
+    clearChunkBlockEntities(*chunk);
     tickQueue_->removeContainer(key);
     fluidTickQueue_->removeContainer(key);
     removeRandomTickingChunk(*chunk);
@@ -769,13 +735,9 @@ bool World::managedChunkPersistenceState(int x, int z,
   const std::uint64_t key = chunkKey(x, z);
   if (entityManager_->hasNonPlayerEntitiesInChunk(key)) {
     for (const Entity *entity : entitiesInSectionRange(x, x, z, z)) {
-      const bool supportedMob =
-          dynamic_cast<const Mob *>(entity) != nullptr &&
-          isSupportedMobType(entity->typeName());
-      if (!dynamic_cast<const ItemEntity *>(entity) &&
-          !dynamic_cast<const PrimedTnt *>(entity) &&
-          !dynamic_cast<const FallingBlockEntity *>(entity) &&
-          !dynamic_cast<const Minecart *>(entity) && !supportedMob) {
+      if (!entity || entity->isPlayer())
+        continue;
+      if (!entity->canSerialize()) {
         reason =
             "chunk contains an entity type outside supported persistence";
         return true;
@@ -819,40 +781,7 @@ bool World::removeManagedChunk(int x, int z, std::string &error,
   std::erase_if(blockEventsToReschedule_, [key](const BlockEvent &event) {
     return chunkKey(event.pos.x >> 4, event.pos.z >> 4) == key;
   });
-  if (!resident->blockEntities.empty()) {
-    bool removedPistonTicker = false;
-    bool removedContainerTicker = false;
-    for (auto &[pos, be] : resident->blockEntities) {
-      if (!be)
-        continue;
-      be->removed = true;
-      if (be->type == BlockEntityType::Piston) {
-        if (auto it = pistonTickerSlots.find(pos);
-            it != pistonTickerSlots.end()) {
-          it->second->removed = true;
-          pistonTickerSlots.erase(it);
-          removedPistonTicker = true;
-        }
-      } else if (be->type == BlockEntityType::Hopper) {
-        if (auto it = containerTickerSlots.find(pos);
-            it != containerTickerSlots.end()) {
-          it->second->removed = true;
-          containerTickerSlots.erase(it);
-          removedContainerTicker = true;
-        }
-      }
-    }
-    for (auto &[pos, be] : resident->blockEntities) {
-      (void)pos;
-      if (be && isContainerBlockEntityType(be->type))
-        static_cast<ContainerBlockEntity &>(*be).wakeWatchers(*this);
-    }
-    resident->blockEntities.clear();
-    if (removedPistonTicker)
-      sweepPistonTickers();
-    if (removedContainerTicker)
-      sweepContainerTickers();
-  }
+  clearChunkBlockEntities(*resident);
   const std::vector<Entity *> chunkEntities =
       entitiesInSectionRange(x, x, z, z);
   for (Entity *entity : chunkEntities) {
@@ -1365,11 +1294,16 @@ std::string_view World::getNoiseBiome(int quartX, int quartY, int quartZ) const 
 std::string_view World::getBiome(Pos pos) const {
   // 对应 `Level.getBiome(BlockPos)` -> `BiomeManager.getBiome`：以 8 角点抖动距离最小者
   // 选取 `4x4x4` Quart 网格上的噪声群系，而不是直接取 `pos >> 2` 的那一格。
-  // 抖动种子由世界种子的 SHA-256 前 8 字节派生（`BiomeManager.obfuscateSeed`）。
-  // TODO(S-4): getBiome 会进入每刻热路径；届时应把 `obfuscateSeed` 的结果缓存到
-  // `setSeed`（当前每次调用做一次 8 字节 SHA-256，冷路径可接受）。
-  const worldgen::BiomeManager biomeManager(worldgen::BiomeManager::obfuscateSeed(
-      static_cast<std::int64_t>(seed)));
+  // 抖动种子由世界种子的 SHA-256 前 8 字节派生（原版 BiomeManager.obfuscateSeed）。
+  // 原版只在服务器启动时算一次（MinecraftServer.java:460），这里同样按种子缓存，
+  // 不再每次查询重算 SHA-256。
+  if (!biomeZoomSeedValid_ || biomeZoomSeedSource_ != seed) {
+    biomeZoomSeed_ = worldgen::BiomeManager::obfuscateSeed(
+        static_cast<std::int64_t>(seed));
+    biomeZoomSeedSource_ = seed;
+    biomeZoomSeedValid_ = true;
+  }
+  const worldgen::BiomeManager biomeManager(biomeZoomSeed_);
   return biomeManager.getBiome(
       pos.x, pos.y, pos.z, [this](int quartX, int quartY, int quartZ) {
         return getNoiseBiome(quartX, quartY, quartZ);

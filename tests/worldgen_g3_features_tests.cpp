@@ -873,6 +873,77 @@ int main(int argc, char **argv) {
         });
   }
 
+  // TrunkPlacerKind / FoliagePlacerKind enum decode and default TreeConfig parity
+  {
+    assert(parseTrunkPlacerKind("minecraft:straight_trunk_placer") ==
+           TrunkPlacerKind::Straight);
+    assert(parseTrunkPlacerKind("straight_trunk_placer") ==
+           TrunkPlacerKind::Straight);
+    assert(parseTrunkPlacerKind("minecraft:fancy_trunk_placer") ==
+           TrunkPlacerKind::Fancy);
+    assert(parseTrunkPlacerKind("minecraft:cherry_trunk_placer") ==
+           TrunkPlacerKind::Cherry);
+    assert(parseTrunkPlacerKind("minecraft:upwards_branching_trunk_placer") ==
+           TrunkPlacerKind::UpwardsBranching);
+    assert(parseTrunkPlacerKind("minecraft:bending_trunk_placer") ==
+           TrunkPlacerKind::Bending);
+    assert(parseTrunkPlacerKind("minecraft:forking_trunk_placer") ==
+           TrunkPlacerKind::Forking);
+    assert(parseTrunkPlacerKind("minecraft:dark_oak_trunk_placer") ==
+           TrunkPlacerKind::DarkOak);
+    assert(parseTrunkPlacerKind("minecraft:giant_trunk_placer") ==
+           TrunkPlacerKind::Giant);
+    assert(parseTrunkPlacerKind("minecraft:mega_jungle_trunk_placer") ==
+           TrunkPlacerKind::MegaJungle);
+    assert(!parseTrunkPlacerKind("custom:straight_trunk_placer").has_value());
+
+    assert(parseFoliagePlacerKind("minecraft:blob_foliage_placer") ==
+           FoliagePlacerKind::Blob);
+    assert(parseFoliagePlacerKind("minecraft:bush_foliage_placer") ==
+           FoliagePlacerKind::Bush);
+    assert(parseFoliagePlacerKind("minecraft:fancy_foliage_placer") ==
+           FoliagePlacerKind::Fancy);
+    assert(parseFoliagePlacerKind("minecraft:spruce_foliage_placer") ==
+           FoliagePlacerKind::Spruce);
+    assert(parseFoliagePlacerKind("minecraft:pine_foliage_placer") ==
+           FoliagePlacerKind::Pine);
+    assert(parseFoliagePlacerKind("minecraft:mega_pine_foliage_placer") ==
+           FoliagePlacerKind::MegaPine);
+    assert(parseFoliagePlacerKind("minecraft:jungle_foliage_placer") ==
+           FoliagePlacerKind::Jungle);
+    assert(parseFoliagePlacerKind("minecraft:mega_jungle_foliage_placer") ==
+           FoliagePlacerKind::MegaJungle);
+    assert(parseFoliagePlacerKind("minecraft:acacia_foliage_placer") ==
+           FoliagePlacerKind::Acacia);
+    assert(parseFoliagePlacerKind("minecraft:dark_oak_foliage_placer") ==
+           FoliagePlacerKind::DarkOak);
+    assert(parseFoliagePlacerKind("minecraft:cherry_foliage_placer") ==
+           FoliagePlacerKind::Cherry);
+    assert(parseFoliagePlacerKind("minecraft:random_spread_foliage_placer") ==
+           FoliagePlacerKind::RandomSpread);
+    assert(!parseFoliagePlacerKind("minecraft:unknown_foliage").has_value());
+
+    const ConfiguredFeature *oak = reg.findConfiguredFeature("minecraft:oak");
+    assert(oak && oak->tree.trunkPlacer == TrunkPlacerKind::Straight &&
+           oak->tree.foliagePlacer == FoliagePlacerKind::Blob);
+    const ConfiguredFeature *fancy =
+        reg.findConfiguredFeature("minecraft:fancy_oak");
+    assert(fancy && fancy->tree.trunkPlacer == TrunkPlacerKind::Fancy &&
+           fancy->tree.foliagePlacer == FoliagePlacerKind::Fancy);
+    const ConfiguredFeature *cherry =
+        reg.findConfiguredFeature("minecraft:cherry");
+    assert(cherry && cherry->tree.trunkPlacer == TrunkPlacerKind::Cherry &&
+           cherry->tree.foliagePlacer == FoliagePlacerKind::Cherry);
+    const ConfiguredFeature *acacia =
+        reg.findConfiguredFeature("minecraft:acacia");
+    assert(acacia && acacia->tree.trunkPlacer == TrunkPlacerKind::Forking &&
+           acacia->tree.foliagePlacer == FoliagePlacerKind::Acacia);
+
+    ConfiguredFeature::TreeConfig directCfg;
+    assert(directCfg.trunkPlacer == TrunkPlacerKind::Straight);
+    assert(directCfg.foliagePlacer == FoliagePlacerKind::Blob);
+  }
+
   std::cout << "worldgen_g3_features_tests passed!\n";
   return 0;
 }

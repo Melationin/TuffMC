@@ -6,6 +6,7 @@
 #include "redstone/world/chunk/litematic.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/chunk/storage.hpp"
+#include "redstone/world/item/item.hpp"
 #include <cassert>
 #include <iostream>
 
@@ -640,6 +641,284 @@ void testUnifiedBlockEntitySkeleton() {
   assert(w.genericBlockEntityTickers.empty());
 }
 
+void testDispenserRegistryAndBehaviors() {
+  // 1. Registry lookup coverage across every registered item family & fallback.
+  for (const Item *customItem : {
+           &Items::TNT,
+           &Items::FLINT_AND_STEEL,
+           &Items::BONE_MEAL,
+           &Items::BUCKET,
+           &Items::WATER_BUCKET,
+           &Items::LAVA_BUCKET,
+           &Items::POWDER_SNOW_BUCKET,
+           &Items::ARROW,
+           &Items::SPECTRAL_ARROW,
+           &Items::TIPPED_ARROW,
+           &Items::TRIDENT,
+           &Items::SNOWBALL,
+           &Items::EGG,
+           &Items::BLUE_EGG,
+           &Items::BROWN_EGG,
+           &Items::ENDER_PEARL,
+           &Items::EXPERIENCE_BOTTLE,
+           &Items::WIND_CHARGE,
+           &Items::MINECART,
+           &Items::CHEST_MINECART,
+           &Items::HOPPER_MINECART,
+           &Items::TNT_MINECART,
+           &Items::FURNACE_MINECART,
+           &Items::OAK_BOAT,
+           &Items::OAK_CHEST_BOAT,
+           &Items::SPRUCE_BOAT,
+           &Items::SPRUCE_CHEST_BOAT,
+           &Items::CHERRY_BOAT,
+           &Items::PALE_OAK_CHEST_BOAT,
+           &Items::BAMBOO_RAFT,
+           &Items::BAMBOO_CHEST_RAFT,
+           &Items::ARMOR_STAND,
+       }) {
+    assert(hasCustomDispenseBehavior(customItem));
+    assert(lookupDispenseBehavior(customItem) != &defaultDispenseItemBehavior);
+  }
+  assert(!hasCustomDispenseBehavior(&Items::SMOOTH_STONE));
+  assert(lookupDispenseBehavior(&Items::SMOOTH_STONE) ==
+         &defaultDispenseItemBehavior);
+  assert(!hasCustomDispenseBehavior(nullptr));
+  assert(lookupDispenseBehavior(nullptr) == &defaultDispenseItemBehavior);
+
+  World w;
+  setupPlatform(w);
+
+  const Pos dispPos{10, 64, 10};
+  const Pos targetPos{11, 64, 10};
+  const Pos powerPos{9, 64, 10};
+  w.setBlock(dispPos, Blocks::DISPENSER.defaultState().with("facing", "east"),
+             3);
+  auto disp = dispenserEntityAt(w, dispPos);
+  assert(disp != nullptr);
+
+  auto clearEntities = [&]() {
+    for (auto &e : w.entities)
+      e->discard();
+  };
+  auto clearDispenser = [&]() {
+    for (int i = 0; i < disp->containerSize(); ++i)
+      disp->setItem(i, {});
+    disp->setChanged(w);
+  };
+  auto fireDispenser = [&](ItemStack stack) {
+    clearDispenser();
+    disp->setItem(0, stack);
+    disp->setChanged(w);
+    w.setBlock(powerPos, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+    tickN(w, 4);
+    w.removeBlock(powerPos, false);
+  };
+  auto countEntitiesByType = [&](std::string_view typeId) {
+    int n = 0;
+    for (const auto &e : w.entities) {
+      if (e && !e->isRemoved() && e->typeName() == typeId)
+        ++n;
+    }
+    return n;
+  };
+
+  // 2. TNT: respects tntExplodes gamerule.
+  clearEntities();
+  w.tntExplodes = false;
+  fireDispenser(itemStack(Items::TNT, 1));
+  assert(countEntitiesByType("minecraft:tnt") == 0);
+  assert(disp->getItem(0).id == "minecraft:tnt" && disp->getItem(0).count == 1);
+  w.tntExplodes = true;
+  fireDispenser(itemStack(Items::TNT, 1));
+  assert(countEntitiesByType("minecraft:tnt") == 1);
+  assert(disp->getItem(0).empty());
+
+  // 3. Flint & steel: TNT ignition, fire placement, campfire lighting, and
+  // optional fail on non-ignitable solid block.
+  clearEntities();
+  w.setBlock(targetPos, Blocks::TNT.defaultState(), 3);
+  fireDispenser(itemStack(Items::FLINT_AND_STEEL, 1));
+  assert(w.getBlock(targetPos).isAir());
+  assert(countEntitiesByType("minecraft:tnt") == 1);
+  assert(disp->getItem(0).id == "minecraft:flint_and_steel" &&
+         disp->getItem(0).damageValue() == 1);
+
+  clearEntities();
+  // Target is air above smooth_stone platform -> places fire.
+  fireDispenser(disp->getItem(0));
+  assert(w.getBlock(targetPos).is(Blocks::FIRE));
+  assert(disp->getItem(0).damageValue() == 2);
+
+  // Unlit campfire -> lights it.
+  w.setBlock(targetPos, Blocks::CAMPFIRE.defaultState().with("lit", "false"), 3);
+  fireDispenser(disp->getItem(0));
+  assert(litOf(w.getBlock(targetPos)));
+  assert(disp->getItem(0).damageValue() == 3);
+
+  // Non-ignitable solid block -> optional fail (not dropped, durability intact).
+  clearEntities();
+  w.setBlock(targetPos, Blocks::SMOOTH_STONE.defaultState(), 3);
+  fireDispenser(disp->getItem(0));
+  assert(disp->getItem(0).id == "minecraft:flint_and_steel" &&
+         disp->getItem(0).damageValue() == 3);
+  assert(countItemEntities(w, "minecraft:flint_and_steel") == 0);
+  w.removeBlock(targetPos, false);
+
+  // 4. Bone meal: grows wheat crop and optional-fails on non-bonemealable stone.
+  clearEntities();
+  w.setBlock({targetPos.x, targetPos.y - 1, targetPos.z},
+             Blocks::FARMLAND.defaultState().with("moisture", "7"), 3);
+  w.setBlock(targetPos, Blocks::WHEAT.defaultState().with("age", "0"), 3);
+  fireDispenser(itemStack(Items::BONE_MEAL, 2));
+  assert(propertyValue(w.getBlock(targetPos), PropertyKind::Age) > 0);
+  assert(disp->getItem(0).id == "minecraft:bone_meal" &&
+         disp->getItem(0).count == 1);
+
+  w.setBlock(targetPos, Blocks::SMOOTH_STONE.defaultState(), 3);
+  fireDispenser(itemStack(Items::BONE_MEAL, 1));
+  assert(disp->getItem(0).id == "minecraft:bone_meal" &&
+         disp->getItem(0).count == 1);
+  assert(countItemEntities(w, "minecraft:bone_meal") == 0);
+  w.removeBlock(targetPos, false);
+  w.setBlock({targetPos.x, targetPos.y - 1, targetPos.z},
+             Blocks::SMOOTH_STONE.defaultState(), 3);
+
+  // 5. Buckets: lava place/pickup, powder_snow place/pickup, and empty-bucket
+  // fallback drop when nothing is pickupable.
+  w.setBlock({12, 64, 10}, Blocks::SMOOTH_STONE.defaultState(), 3);
+  w.setBlock({11, 64, 9}, Blocks::SMOOTH_STONE.defaultState(), 3);
+  w.setBlock({11, 64, 11}, Blocks::SMOOTH_STONE.defaultState(), 3);
+  fireDispenser(itemStack(Items::LAVA_BUCKET, 1));
+  assert(fluidStateOf(w.getBlock(targetPos)).is(Fluids::lava()));
+  assert(disp->getItem(0).id == "minecraft:bucket");
+  fireDispenser(itemStack(Items::BUCKET, 1));
+  assert(w.getBlock(targetPos).isAir());
+  assert(disp->getItem(0).id == "minecraft:lava_bucket");
+
+  fireDispenser(itemStack(Items::POWDER_SNOW_BUCKET, 1));
+  assert(w.getBlock(targetPos).is(Blocks::POWDER_SNOW));
+  assert(disp->getItem(0).id == "minecraft:bucket");
+  fireDispenser(itemStack(Items::BUCKET, 1));
+  assert(w.getBlock(targetPos).isAir());
+  assert(disp->getItem(0).id == "minecraft:powder_snow_bucket");
+
+  // Empty bucket on air falls back to default drop.
+  clearEntities();
+  fireDispenser(itemStack(Items::BUCKET, 1));
+  assert(disp->getItem(0).empty());
+  assert(countItemEntities(w, "minecraft:bucket") == 1);
+  w.removeBlock({12, 64, 10}, false);
+  w.removeBlock({11, 64, 9}, false);
+  w.removeBlock({11, 64, 11}, false);
+
+  // 6. Minecart variants onto rail & fallback off rail.
+  w.setBlock(targetPos, Blocks::RAIL.defaultState(), 3);
+  for (const auto &[cartItem, expectedType] :
+       std::initializer_list<std::pair<const Item *, std::string_view>>{
+           {&Items::MINECART, "minecraft:minecart"},
+           {&Items::CHEST_MINECART, "minecraft:chest_minecart"},
+           {&Items::HOPPER_MINECART, "minecraft:hopper_minecart"},
+           {&Items::TNT_MINECART, "minecraft:tnt_minecart"},
+           {&Items::FURNACE_MINECART, "minecraft:furnace_minecart"},
+       }) {
+    clearEntities();
+    fireDispenser(itemStack(*cartItem, 1));
+    assert(disp->getItem(0).empty());
+    assert(countEntitiesByType(expectedType) == 1);
+  }
+  w.removeBlock(targetPos, false);
+  clearEntities();
+  fireDispenser(itemStack(Items::MINECART, 1));
+  assert(disp->getItem(0).empty());
+  assert(countEntitiesByType("minecraft:minecart") == 0);
+  assert(countItemEntities(w, "minecraft:minecart") == 1);
+
+  // 7. Boat / ChestBoat / BambooRaft / BambooChestRaft variants on water & dry
+  // fallback.
+  w.setBlock({12, 64, 10}, Blocks::SMOOTH_STONE.defaultState(), 3);
+  w.setBlock({11, 64, 9}, Blocks::SMOOTH_STONE.defaultState(), 3);
+  w.setBlock({11, 64, 11}, Blocks::SMOOTH_STONE.defaultState(), 3);
+  w.setBlock(targetPos, Blocks::WATER.defaultState(), 3);
+  for (const auto &[boatItem, expectedType, expectChest] :
+       std::initializer_list<std::tuple<const Item *, std::string_view, bool>>{
+           {&Items::OAK_BOAT, "minecraft:oak_boat", false},
+           {&Items::SPRUCE_CHEST_BOAT, "minecraft:spruce_chest_boat", true},
+           {&Items::BAMBOO_RAFT, "minecraft:bamboo_raft", false},
+           {&Items::BAMBOO_CHEST_RAFT, "minecraft:bamboo_chest_raft", true},
+       }) {
+    clearEntities();
+    fireDispenser(itemStack(*boatItem, 1));
+    assert(disp->getItem(0).empty());
+    assert(countEntitiesByType(expectedType) == 1);
+    bool verifiedClass = false;
+    for (const auto &e : w.entities) {
+      if (e && !e->isRemoved() && e->typeName() == expectedType) {
+        if (expectChest)
+          assert(dynamic_cast<ChestBoat *>(e.get()) != nullptr);
+        else
+          assert(dynamic_cast<Boat *>(e.get()) != nullptr &&
+                 dynamic_cast<ChestBoat *>(e.get()) == nullptr);
+        verifiedClass = true;
+      }
+    }
+    assert(verifiedClass);
+  }
+  w.setBlock(targetPos, airState(), 3);
+  w.removeBlock({12, 64, 10}, false);
+  w.removeBlock({11, 64, 9}, false);
+  w.removeBlock({11, 64, 11}, false);
+  clearEntities();
+  fireDispenser(itemStack(Items::OAK_BOAT, 1));
+  assert(countEntitiesByType("minecraft:oak_boat") == 0);
+  assert(countItemEntities(w, "minecraft:oak_boat") == 1);
+
+  // 8. Projectiles across arrow/throwable/experience_bottle/wind_charge families.
+  for (const auto &[projItem, expectedType, expectAllowedPickup] :
+       std::initializer_list<std::tuple<const Item *, std::string_view, bool>>{
+           {&Items::ARROW, "minecraft:arrow", true},
+           {&Items::SPECTRAL_ARROW, "minecraft:spectral_arrow", true},
+           {&Items::TIPPED_ARROW, "minecraft:arrow", true},
+           {&Items::TRIDENT, "minecraft:trident", true},
+           {&Items::SNOWBALL, "minecraft:snowball", false},
+           {&Items::EGG, "minecraft:egg", false},
+           {&Items::BLUE_EGG, "minecraft:egg", false},
+           {&Items::ENDER_PEARL, "minecraft:ender_pearl", false},
+           {&Items::EXPERIENCE_BOTTLE, "minecraft:experience_bottle", false},
+           {&Items::WIND_CHARGE, "minecraft:wind_charge", false},
+       }) {
+    clearEntities();
+    fireDispenser(itemStack(*projItem, 1));
+    assert(disp->getItem(0).empty());
+    assert(countEntitiesByType(expectedType) == 1);
+    if (expectAllowedPickup) {
+      bool checkedPickup = false;
+      for (const auto &e : w.entities) {
+        if (e && !e->isRemoved() && e->typeName() == expectedType) {
+          auto *arrow = dynamic_cast<AbstractArrow *>(e.get());
+          assert(arrow != nullptr);
+          assert(arrow->pickup == AbstractArrow::Pickup::Allowed);
+          checkedPickup = true;
+        }
+      }
+      assert(checkedPickup);
+    }
+  }
+
+  // 9. ArmorStand dispensing.
+  clearEntities();
+  fireDispenser(itemStack(Items::ARMOR_STAND, 1));
+  assert(disp->getItem(0).empty());
+  assert(countEntitiesByType("minecraft:armor_stand") == 1);
+
+  // 10. Default fallback item drops an ItemEntity.
+  clearEntities();
+  fireDispenser(itemStack(Items::SMOOTH_STONE, 2));
+  assert(disp->getItem(0).id == "minecraft:smooth_stone" &&
+         disp->getItem(0).count == 1);
+  assert(countItemEntities(w, "minecraft:smooth_stone") == 1);
+}
+
 } // namespace
 
 int main() {
@@ -650,6 +929,7 @@ int main() {
   testLithiumSleepingTickerAndWakeups();
   testStorageNbtImport();
   testUnifiedBlockEntitySkeleton();
+  testDispenserRegistryAndBehaviors();
   std::cout << "container block entities and Lithium sleeping ticker tests passed\n";
   return 0;
 }

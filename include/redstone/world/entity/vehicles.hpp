@@ -63,6 +63,8 @@ public:
   bool isPickable() const override { return !isRemoved(); }
   bool canBeCollidedWith() const override { return true; }
   bool isMinecart() const override { return true; }
+  bool canSerialize() const override { return true; }
+  bool interact(World &world, ServerPlayer &player) override;
   // 矿车不仅碰撞硬碰撞体，还能碰撞 `isPushable()` 生物；返回 `true` 以告知 `World` 空间查询额外并入 `Pushable` 位平面。
   bool hasCustomEntityCollision() const override { return true; }
   bool canCollideWith(const Entity &other) const override {
@@ -77,6 +79,11 @@ public:
                                    EntityDimensions dims,
                                    float scale) const override;
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
 
   bool onRails = false;
   bool flipped = false;
@@ -114,6 +121,11 @@ public:
   void setContainerItem(int slot, ItemStack stack) override;
   ItemStack removeContainerItem(int slot, int count) override;
   void setContainerChanged(World &world) override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
 
 protected:
   Vec3 naturalSlowdown(World &world, Vec3 movement) const override;
@@ -139,6 +151,11 @@ class MinecartHopper final : public AbstractMinecartContainer {
 public:
   MinecartHopper(World &world, Vec3 pos);
   void tick(World &world) override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
 
   bool enabled = true;
 
@@ -169,6 +186,17 @@ public:
   bool hurt(World &world, DamageKind kind, float amount) override;
   bool causeFallDamage(World &world, double fallDistance,
                        float damageMultiplier, DamageKind kind) override;
+  float getBlockExplosionResistance(const World &world, Pos pos,
+                                    const BlockState &state,
+                                    const FluidState &fluid,
+                                    float resistance) const override;
+  bool shouldBlockExplode(const World &world, Pos pos, const BlockState &state,
+                          float power) const override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
   void primeFuse();
   bool isPrimed() const noexcept { return fuse > -1; }
 
@@ -195,6 +223,11 @@ public:
   MinecartFurnace(World &world, Vec3 pos);
   void tick(World &world) override;
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
   bool addFuel(Vec3 interactingPos, const std::string &itemId);
 
   int fuel = 0;
@@ -231,6 +264,7 @@ public:
 
   void tick(World &world) override;
   void syncDataFields() override;
+  bool interact(World &world, ServerPlayer &player) override;
   bool isPickable() const override { return !isRemoved(); }
   bool isPushable() const override { return true; }
   bool canBeCollidedWith() const override { return true; }
@@ -263,6 +297,7 @@ private:
   void controlBoat();
 
   std::string dropItemId_;
+  bool isRaft_ = false;
   Status status_ = Status::InAir;
   Status oldStatus_ = Status::InAir;
   double waterLevel_ = 0.0;
@@ -289,6 +324,11 @@ public:
   void setContainerItem(int slot, ItemStack stack) override;
   ItemStack removeContainerItem(int slot, int count) override;
   void setContainerChanged(World &world) override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
 
 protected:
   int maxPassengers() const override { return 1; }

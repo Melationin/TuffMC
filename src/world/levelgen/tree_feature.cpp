@@ -740,16 +740,15 @@ placeUpwardsBranchingTrunk(const ConfiguredFeature::TreeConfig &cfg,
 std::vector<FoliageAttachment>
 placeTrunk(const ConfiguredFeature::TreeConfig &cfg, FeatureBlockAccess &region,
            PosSet &trunks, RandomSource &rng, int treeHeight, Pos origin) {
-  const std::string &tp = cfg.trunkPlacerType;
-  if (tp == "minecraft:fancy_trunk_placer")
+  switch (cfg.trunkPlacer) {
+  case TrunkPlacerKind::Fancy:
     return placeFancyTrunk(cfg, region, trunks, rng, treeHeight, origin);
-  if (tp == "minecraft:cherry_trunk_placer")
+  case TrunkPlacerKind::Cherry:
     return placeCherryTrunk(cfg, region, trunks, rng, treeHeight, origin);
-  if (tp == "minecraft:upwards_branching_trunk_placer")
+  case TrunkPlacerKind::UpwardsBranching:
     return placeUpwardsBranchingTrunk(cfg, region, trunks, rng, treeHeight,
                                       origin);
-
-  if (tp == "minecraft:bending_trunk_placer") {
+  case TrunkPlacerKind::Bending: {
     const Direction dir = randomHorizontalDir(rng);
     const int logH = treeHeight - 1;
     Pos pos = origin;
@@ -774,8 +773,7 @@ placeTrunk(const ConfiguredFeature::TreeConfig &cfg, FeatureBlockAccess &region,
     }
     return pts;
   }
-
-  if (tp == "minecraft:forking_trunk_placer") {
+  case TrunkPlacerKind::Forking: {
     placeBelowTrunkBlock(cfg, region, trunks, rng,
                          origin.relative(Direction::Down));
     std::vector<FoliageAttachment> pts;
@@ -821,8 +819,7 @@ placeTrunk(const ConfiguredFeature::TreeConfig &cfg, FeatureBlockAccess &region,
     }
     return pts;
   }
-
-  if (tp == "minecraft:dark_oak_trunk_placer") {
+  case TrunkPlacerKind::DarkOak: {
     std::vector<FoliageAttachment> pts;
     const Pos b = origin.relative(Direction::Down);
     placeBelowTrunkBlock(cfg, region, trunks, rng, b);
@@ -866,9 +863,8 @@ placeTrunk(const ConfiguredFeature::TreeConfig &cfg, FeatureBlockAccess &region,
     }
     return pts;
   }
-
-  if (tp == "minecraft:giant_trunk_placer" ||
-      tp == "minecraft:mega_jungle_trunk_placer") {
+  case TrunkPlacerKind::Giant:
+  case TrunkPlacerKind::MegaJungle: {
     const Pos b = origin.relative(Direction::Down);
     placeBelowTrunkBlock(cfg, region, trunks, rng, b);
     placeBelowTrunkBlock(cfg, region, trunks, rng, Pos{b.x + 1, b.y, b.z});
@@ -888,7 +884,7 @@ placeTrunk(const ConfiguredFeature::TreeConfig &cfg, FeatureBlockAccess &region,
     }
     std::vector<FoliageAttachment> pts{
         FoliageAttachment{Pos{origin.x, origin.y + treeHeight, origin.z}, 0, true}};
-    if (tp == "minecraft:mega_jungle_trunk_placer") {
+    if (cfg.trunkPlacer == TrunkPlacerKind::MegaJungle) {
       for (int bh = treeHeight - 2 - rng.nextInt(4); bh > treeHeight / 2;
            bh -= 2 + rng.nextInt(4)) {
         const float angle = rng.nextFloat() * static_cast<float>(2.0 * kPi);
@@ -908,8 +904,10 @@ placeTrunk(const ConfiguredFeature::TreeConfig &cfg, FeatureBlockAccess &region,
     }
     return pts;
   }
+  case TrunkPlacerKind::Straight:
+    break;
+  }
 
-  // Default: `minecraft:straight_trunk_placer`
   placeBelowTrunkBlock(cfg, region, trunks, rng,
                        origin.relative(Direction::Down));
   for (int y = 0; y < treeHeight; ++y) {
@@ -1024,9 +1022,9 @@ void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
                                 const FoliageAttachment &att, int foliageHeight,
                                 int leafRadius) {
   const int offset = cfg.foliageOffset.sample(rng);
-  const std::string &fpType = cfg.foliagePlacerType;
 
-  if (fpType == "minecraft:blob_foliage_placer") {
+  switch (cfg.foliagePlacer) {
+  case FoliagePlacerKind::Blob: {
     for (int yo = offset; yo >= offset - foliageHeight; --yo) {
       const int cr = std::max(leafRadius + att.radiusOffset - 1 - yo / 2, 0);
       placeLeavesRow(cfg, region, foliage, rng, att.pos, cr, yo,
@@ -1037,7 +1035,9 @@ void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
                               (rng.nextInt(2) == 0 || y == 0);
                      });
     }
-  } else if (fpType == "minecraft:bush_foliage_placer") {
+    break;
+  }
+  case FoliagePlacerKind::Bush: {
     for (int yo = offset; yo >= offset - foliageHeight; --yo) {
       const int cr = leafRadius + att.radiusOffset - 1 - yo;
       placeLeavesRow(cfg, region, foliage, rng, att.pos, cr, yo,
@@ -1047,7 +1047,9 @@ void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
                        return adx == cr && adz == cr && rng.nextInt(2) == 0;
                      });
     }
-  } else if (fpType == "minecraft:fancy_foliage_placer") {
+    break;
+  }
+  case FoliagePlacerKind::Fancy: {
     for (int yo = offset; yo >= offset - foliageHeight; --yo) {
       const int cr =
           leafRadius + (yo != offset && yo != offset - foliageHeight ? 1 : 0);
@@ -1063,7 +1065,9 @@ void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
                               static_cast<float>(cr * cr);
                      });
     }
-  } else if (fpType == "minecraft:spruce_foliage_placer") {
+    break;
+  }
+  case FoliagePlacerKind::Spruce: {
     int cr = rng.nextInt(2), maxR = 1, minR = 0;
     for (int yo = offset; yo >= -foliageHeight; --yo) {
       placeLeavesRow(cfg, region, foliage, rng, att.pos, cr, yo,
@@ -1080,7 +1084,9 @@ void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
         ++cr;
       }
     }
-  } else if (fpType == "minecraft:pine_foliage_placer") {
+    break;
+  }
+  case FoliagePlacerKind::Pine: {
     int cr = 0;
     for (int yo = offset; yo >= offset - foliageHeight; --yo) {
       placeLeavesRow(cfg, region, foliage, rng, att.pos, cr, yo,
@@ -1094,7 +1100,9 @@ void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
       else if (cr < leafRadius + att.radiusOffset)
         ++cr;
     }
-  } else if (fpType == "minecraft:mega_pine_foliage_placer") {
+    break;
+  }
+  case FoliagePlacerKind::MegaPine: {
     int prevR = 0;
     for (int yy = att.pos.y - foliageHeight + offset; yy <= att.pos.y + offset;
          ++yy) {
@@ -1114,8 +1122,10 @@ void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
           });
       prevR = smoothR;
     }
-  } else if (fpType == "minecraft:jungle_foliage_placer" ||
-             fpType == "minecraft:mega_jungle_foliage_placer") {
+    break;
+  }
+  case FoliagePlacerKind::Jungle:
+  case FoliagePlacerKind::MegaJungle: {
     const int leafH = att.doubleTrunk ? foliageHeight : 1 + rng.nextInt(2);
     for (int yo = offset; yo >= offset - leafH; --yo) {
       const int cr = leafRadius + att.radiusOffset + 1 - yo;
@@ -1127,7 +1137,9 @@ void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
             return adx + adz >= 7 || adx * adx + adz * adz > cr * cr;
           });
     }
-  } else if (fpType == "minecraft:acacia_foliage_placer") {
+    break;
+  }
+  case FoliagePlacerKind::Acacia: {
     const Pos fp{att.pos.x, att.pos.y + offset, att.pos.z};
     auto placeAcaciaRow = [&](int r, int yOff) {
       placeLeavesRow(cfg, region, foliage, rng, fp, r, yOff, att.doubleTrunk,
@@ -1142,7 +1154,9 @@ void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
     placeAcaciaRow(leafRadius + att.radiusOffset, -1 - foliageHeight);
     placeAcaciaRow(leafRadius - 1, -foliageHeight);
     placeAcaciaRow(leafRadius + att.radiusOffset - 1, 0);
-  } else if (fpType == "minecraft:dark_oak_foliage_placer") {
+    break;
+  }
+  case FoliagePlacerKind::DarkOak: {
     const Pos fp{att.pos.x, att.pos.y + offset, att.pos.z};
     auto placeDarkRow = [&](int r, int yOff) {
       placeLeavesRow(
@@ -1171,7 +1185,9 @@ void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
       placeDarkRow(leafRadius + 2, -1);
       placeDarkRow(leafRadius + 1, 0);
     }
-  } else if (fpType == "minecraft:cherry_foliage_placer") {
+    break;
+  }
+  case FoliagePlacerKind::Cherry: {
     const Pos fp{att.pos.x, att.pos.y + offset, att.pos.z};
     const int cr = leafRadius + att.radiusOffset - 1;
     auto cherrySkip = [&](int r, int dx, int y, int dz) {
@@ -1207,7 +1223,9 @@ void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
     placeLeavesWithHanging(cfg, region, foliage, rng, fp, std::max(0, cr - 1),
                            -2, att.doubleTrunk, cfg.hangingLeavesChance,
                            cfg.hangingLeavesExtensionChance);
-  } else if (fpType == "minecraft:random_spread_foliage_placer") {
+    break;
+  }
+  case FoliagePlacerKind::RandomSpread: {
     const int rad = std::max(1, leafRadius);
     const int fh = std::max(1, foliageHeight);
     for (int i = 0; i < cfg.leafPlacementAttempts; ++i) {
@@ -1217,6 +1235,8 @@ void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
       tryPlaceLeaf(cfg, region, foliage, rng,
                    Pos{att.pos.x + rx, att.pos.y + ry, att.pos.z + rz});
     }
+    break;
+  }
   }
 }
 
@@ -1702,24 +1722,37 @@ bool placeTreeFeatureImpl(const ConfiguredFeature::TreeConfig &cfg,
   const int treeHeight = cfg.baseHeight + rng.nextInt(cfg.heightRandA + 1) +
                          rng.nextInt(cfg.heightRandB + 1);
   int foliageHeight = cfg.foliageHeight;
-  const std::string &fpType = cfg.foliagePlacerType;
-  if (fpType == "minecraft:spruce_foliage_placer")
+  switch (cfg.foliagePlacer) {
+  case FoliagePlacerKind::Spruce:
     foliageHeight = std::max(4, treeHeight - cfg.trunkHeightProvider.sample(rng));
-  else if (fpType == "minecraft:pine_foliage_placer" ||
-           fpType == "minecraft:random_spread_foliage_placer")
+    break;
+  case FoliagePlacerKind::Pine:
+  case FoliagePlacerKind::RandomSpread:
     foliageHeight = cfg.trunkHeightProvider.sample(rng);
-  else if (fpType == "minecraft:cherry_foliage_placer")
+    break;
+  case FoliagePlacerKind::Cherry:
     foliageHeight = cfg.cherryHeight.sample(rng);
-  else if (fpType == "minecraft:mega_pine_foliage_placer")
+    break;
+  case FoliagePlacerKind::MegaPine:
     foliageHeight = cfg.crownHeight.sample(rng);
-  else if (fpType == "minecraft:acacia_foliage_placer")
+    break;
+  case FoliagePlacerKind::Acacia:
     foliageHeight = 0;
-  else if (fpType == "minecraft:dark_oak_foliage_placer")
+    break;
+  case FoliagePlacerKind::DarkOak:
     foliageHeight = 4;
+    break;
+  case FoliagePlacerKind::Blob:
+  case FoliagePlacerKind::Bush:
+  case FoliagePlacerKind::Fancy:
+  case FoliagePlacerKind::Jungle:
+  case FoliagePlacerKind::MegaJungle:
+    break;
+  }
 
   const int trunkHeight = treeHeight - foliageHeight;
   int leafRadius = cfg.foliageRadius.sample(rng);
-  if (fpType == "minecraft:pine_foliage_placer")
+  if (cfg.foliagePlacer == FoliagePlacerKind::Pine)
     leafRadius += rng.nextInt(std::max(trunkHeight + 1, 1));
 
   const Pos trunkOrigin =

@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
 #include "redstone/world/item/item.hpp"
 
 namespace redstone {
@@ -172,6 +173,7 @@ void ItemEntity::tick(World &world) {
 }
 
 PrimedTnt::PrimedTnt(World &world, Vec3 pos) : Entity("minecraft:tnt") {
+  blocksBuilding = true;
   entityData_.define(kDataFuseId, EntityDataSerializer::Int, fuse);
   entityData_.define(kDataBlockStateId, EntityDataSerializer::BlockState,
                      blockState);
@@ -183,6 +185,7 @@ PrimedTnt::PrimedTnt(World &world, Vec3 pos) : Entity("minecraft:tnt") {
 }
 PrimedTnt::PrimedTnt(World &, Vec3 pos, Vec3 motion)
     : Entity("minecraft:tnt") {
+  blocksBuilding = true;
   entityData_.define(kDataFuseId, EntityDataSerializer::Int, fuse);
   entityData_.define(kDataBlockStateId, EntityDataSerializer::BlockState,
                      blockState);
@@ -240,6 +243,7 @@ void PrimedTnt::tick(World &world) {
 FallingBlockEntity::FallingBlockEntity(World &world, Vec3 pos,
                                        BlockState state)
     : Entity("minecraft:falling_block"), blockState(std::move(state)) {
+  blocksBuilding = true;
   setPos(pos);
   oldPosition = position;
   startPos = {static_cast<int>(std::floor(pos.x)),
@@ -459,5 +463,174 @@ void FallingBlockEntity::tick(World &world) {
     }
   }
   deltaMovement = deltaMovement * 0.98;
+}
+
+int FallingBlockEntity::addEntityPacketData(BlockStateIdFn stateIdOf,
+                                            const void *ctx) const {
+  return stateIdOf ? stateIdOf(ctx, blockState) : 0;
+}
+
+void ItemEntity::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  addTag(compound, "Health", intTag(2, health));
+  addTag(compound, "Age", intTag(2, age));
+  addTag(compound, "PickupDelay", intTag(2, pickupDelay));
+  if (thrower.has_value())
+    addTag(compound, "Thrower",
+           makeIntArray({(*thrower)[0], (*thrower)[1], (*thrower)[2],
+                         (*thrower)[3]}));
+  if (owner.has_value())
+    addTag(compound, "Owner",
+           makeIntArray(
+               {(*owner)[0], (*owner)[1], (*owner)[2], (*owner)[3]}));
+  addTag(compound, "Item", encodeItemStackTag(item));
+}
+
+void ItemEntity::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  if (const nbt::Tag *itemTag = field(compound, "Item")) {
+    ItemStack stack;
+    if (decodeItemStackTag(*itemTag, stack))
+      item = std::move(stack);
+  }
+  if (auto a = integerField(compound, "Age"))
+    age = static_cast<int>(*a);
+  if (auto pd = integerField(compound, "PickupDelay"))
+    pickupDelay = static_cast<int>(*pd);
+  if (auto h = integerField(compound, "Health"))
+    health = static_cast<int>(*h);
+  if (const nbt::Tag *th = field(compound, "Thrower")) {
+    if (th->type == 11 && th->ints.size() == 4)
+      thrower = std::array<std::int32_t, 4>{th->ints[0], th->ints[1],
+                                            th->ints[2], th->ints[3]};
+  }
+  if (const nbt::Tag *ow = field(compound, "Owner")) {
+    if (ow->type == 11 && ow->ints.size() == 4)
+      owner = std::array<std::int32_t, 4>{ow->ints[0], ow->ints[1], ow->ints[2],
+                                          ow->ints[3]};
+  }
+}
+
+bool ItemEntity::readAdditionalSaveDataChecked(World &world,
+                                               const nbt::Tag &compound,
+                                               bool &unsupported,
+                                               std::string &error) {
+  (void)world;
+  using namespace entity_nbt;
+  const nbt::Tag *itemTag = field(compound, "Item");
+  ItemStack stack;
+  if (!itemTag || !decodeItemStackTag(*itemTag, stack)) {
+    unsupported = false;
+    error = "item entity missing valid Item stack";
+    return false;
+  }
+  if (const nbt::Tag *th = field(compound, "Thrower")) {
+    if (th->type != 11 || th->ints.size() != 4) {
+      unsupported = false;
+      error = "item entity Thrower must be IntArray[4]";
+      return false;
+    }
+  }
+  if (const nbt::Tag *ow = field(compound, "Owner")) {
+    if (ow->type != 11 || ow->ints.size() != 4) {
+      unsupported = false;
+      error = "item entity Owner must be IntArray[4]";
+      return false;
+    }
+  }
+  readAdditionalSaveData(compound);
+  return true;
+}
+
+void PrimedTnt::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  addTag(compound, "fuse", intTag(2, fuse));
+  addTag(compound, "block_state", encodeBlockStateTag(blockState));
+  addTag(compound, "explosion_power", realTag(5, explosionPower));
+}
+
+void PrimedTnt::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  if (auto f = integerField(compound, "fuse"))
+    fuse = static_cast<int>(*f);
+  if (const nbt::Tag *bs = field(compound, "block_state")) {
+    BlockState parsed;
+    if (decodeBlockStateTag(*bs, parsed))
+      blockState = parsed;
+  }
+  if (auto power = realField(compound, "explosion_power"))
+    explosionPower = static_cast<float>(*power);
+}
+
+bool PrimedTnt::readAdditionalSaveDataChecked(World &world,
+                                              const nbt::Tag &compound,
+                                              bool &unsupported,
+                                              std::string &error) {
+  (void)world;
+  using namespace entity_nbt;
+  if (const nbt::Tag *bs = field(compound, "block_state")) {
+    BlockState parsed;
+    if (!decodeBlockStateTag(*bs, parsed)) {
+      unsupported = true;
+      error = "unsupported tnt block_state";
+      return false;
+    }
+  }
+  readAdditionalSaveData(compound);
+  return true;
+}
+
+void FallingBlockEntity::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  addTag(compound, "BlockState", encodeBlockStateTag(blockState));
+  addTag(compound, "Time", intTag(3, time));
+  addTag(compound, "DropItem", intTag(1, dropItem ? 1 : 0));
+  addTag(compound, "HurtEntities", intTag(1, hurtEntities ? 1 : 0));
+  addTag(compound, "FallHurtAmount", realTag(5, fallDamagePerDistance));
+  addTag(compound, "FallHurtMax", intTag(3, fallDamageMax));
+  addTag(compound, "CancelDrop", intTag(1, cancelDrop ? 1 : 0));
+  if (blockData.has_value())
+    addTag(compound, "TileEntityData", *blockData);
+}
+
+void FallingBlockEntity::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  if (const nbt::Tag *bs = field(compound, "BlockState")) {
+    BlockState parsed;
+    if (decodeBlockStateTag(*bs, parsed))
+      blockState = parsed;
+  }
+  if (auto t = integerField(compound, "Time"))
+    time = static_cast<int>(*t);
+  if (auto d = integerField(compound, "DropItem"))
+    dropItem = *d != 0;
+  if (auto c = integerField(compound, "CancelDrop"))
+    cancelDrop = *c != 0;
+  if (auto h = integerField(compound, "HurtEntities"))
+    hurtEntities = *h != 0;
+  if (auto fha = realField(compound, "FallHurtAmount"))
+    fallDamagePerDistance = static_cast<float>(*fha);
+  if (auto fhm = integerField(compound, "FallHurtMax"))
+    fallDamageMax = static_cast<int>(*fhm);
+  if (const nbt::Tag *td = field(compound, "TileEntityData"))
+    blockData = *td;
+}
+
+bool FallingBlockEntity::readAdditionalSaveDataChecked(World &world,
+                                                       const nbt::Tag &compound,
+                                                       bool &unsupported,
+                                                       std::string &error) {
+  (void)world;
+  using namespace entity_nbt;
+  if (const nbt::Tag *bs = field(compound, "BlockState")) {
+    BlockState parsed;
+    if (!decodeBlockStateTag(*bs, parsed)) {
+      unsupported = true;
+      error = "unsupported falling_block BlockState";
+      return false;
+    }
+  }
+  readAdditionalSaveData(compound);
+  return true;
 }
 } // namespace redstone

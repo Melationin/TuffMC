@@ -104,17 +104,8 @@ void Session::playerAction(Reader &in) {
       const auto old = world_->getBlock(p);
       // Creative destruction has no drops, including the counterpart base of
       // a piston head. Keep setBlock's normal update/removal paths.
-      if (old.is(Blocks::PISTON_HEAD)) {
-        const auto basePos =
-            p.relative(opposite(directionFromString(old.get("facing"))));
-        const auto base = world_->getBlock(basePos);
-        if ((old.get("type", "normal") == "sticky"
-                 ? base.is(Blocks::STICKY_PISTON)
-                 : base.is(Blocks::PISTON)) &&
-            base.get("extended") == "true" &&
-            base.get("facing") == old.get("facing"))
-          world_->setBlock(basePos, airState());
-      }
+      old.block().playerWillDestroy(*world_, p, old,
+                                    !playerEntity_ || playerEntity_->creative);
       // ServerPlayerGameMode.destroyBlock -> Level.removeBlock(pos, false):
       // creative breaking keeps the water of a waterlogged host.
       world_->removeBlock(p);
@@ -184,65 +175,33 @@ void Session::useItemOn(Reader &in) {
       sendBlockUpdate(p);
     return true;
   };
-  if (canInteract(clicked) && !sneaking_ && isFenceGate(old)) {
-    auto next = old;
-    if (old.getView("open", "false") == "true") {
-      next = next.with("open", "false");
-    } else {
-      const auto playerFacing = horizontal(yaw_);
-      if (directionFromString(old.getView("facing", "north")) == opposite(playerFacing))
-        next = next.with("facing", directionName(playerFacing));
-      next = next.with("open", "true");
-    }
-    world_->setBlock(clicked, next, 10);
-    (void)world_->random.nextFloat();
-    // TODO: fence gate sound and BLOCK_OPEN/BLOCK_CLOSE game events.
-  } else if (canInteract(clicked) && !sneaking_ &&
-      old.is(Blocks::NOTE_BLOCK)) {
-    auto tuned = old.with(
-        "note", std::to_string((std::stoi(old.get("note", "0")) + 1) % 25));
-    world_->setBlock(clicked, tuned, 3);
-    if (isAirState(world_->getBlock(clicked.relative(Direction::Up))))
-      world_->blockEvent(clicked, old.name(), 0, 0);
-  } else if (canInteract(clicked) && !sneaking_ &&
-             old.is(Blocks::REDSTONE_WIRE) &&
-             redstoneWireUse(*world_, clicked, old)) {
-  } else if (canInteract(clicked) && !sneaking_ &&
-             old.is(Blocks::REPEATER)) {
-    repeaterUse(*world_, clicked, old);
-  } else if (canInteract(clicked) && !sneaking_ &&
-             old.is(Blocks::COMPARATOR)) {
-    comparatorUse(*world_, clicked, old);
-  } else if (canInteract(clicked) && !sneaking_ &&
-             old.is(Blocks::LEVER)) {
-    leverUse(*world_, clicked, old);
-  } else if (canInteract(clicked) && !sneaking_ &&
-             old.block().isButton()) {
-    buttonUse(*world_, clicked, old);
-  } else if (canInteract(clicked) && !sneaking_ &&
-             old.is(Blocks::COMPOSTER)) {
-    const int level = std::stoi(std::string(old.getView("level", "0")));
-    if (level == 8) {
-      world_->setBlock(clicked, old.with("level", "0"), 3);
-      world_->spawnItemAt(
-          {clicked.x + 0.5, clicked.y + 1.01, clicked.z + 0.5},
-          "minecraft:bone_meal", 1);
-    } else if (level < 7 && !held.empty() && isCompostableItem(held.id)) {
-      const float chance = composterChance(held.id);
-      if ((level == 0 && chance > 0.0f) || world_->random.nextDouble() < chance) {
-        const int nextLevel = level + 1;
-        world_->setBlock(
-            clicked, old.with("level", std::to_string(nextLevel)), 3);
-        if (nextLevel == 7)
-          world_->scheduleTick(clicked, Blocks::COMPOSTER, 20);
-      }
-    }
-  } else if (canInteract(clicked) && !sneaking_ &&
-             containerKindForState(old).has_value()) {
-    openContainerScreen(clicked, old);
-  } else if (canInteract(clicked) && !sneaking_ && isBedBlock(old)) {
-    if (playerEntity_)
-      (void)playerEntity_->sleepInBedAt(*world_, clicked);
+  bool blockConsumed = false;
+  if (canInteract(clicked) && !sneaking_) {
+    BlockUseContext useCtx;
+    useCtx.playerHorizontalFacing = horizontal(yaw_);
+    useCtx.playerYaw = yaw_;
+    useCtx.playerPitch = pitch_;
+    useCtx.clickedFace = face;
+    useCtx.hitX = hitX;
+    useCtx.hitY = hitY;
+    useCtx.hitZ = hitZ;
+    useCtx.sneaking = sneaking_;
+    useCtx.creative = creativeMode;
+    useCtx.heldItem = held.empty() ? nullptr : &held;
+    useCtx.userData = this;
+    useCtx.openContainer = [](void *ud, Pos p, const BlockState &s) {
+      static_cast<Session *>(ud)->openContainerScreen(p, s);
+    };
+    useCtx.sleepInBed = [](void *ud, Pos p) {
+      auto *self = static_cast<Session *>(ud);
+      if (self->playerEntity_)
+        (void)self->playerEntity_->sleepInBedAt(*self->world_, p);
+    };
+    blockConsumed = old.block().useItemOn(*world_, clicked, old, useCtx) ||
+                    old.block().useWithoutItem(*world_, clicked, old, useCtx);
+  }
+  if (blockConsumed) {
+    // Handled via Block::useItemOn / Block::useWithoutItem.
   } else if (canInteract(clicked) && tryItemUseOn(clicked)) {
     // Handled via 26.1 Item::useOn (Axe, Shovel, Hoe, Honeycomb, FlintAndSteel,
     // FireCharge, BoneMeal, Minecart, ArmorStand, ItemFrame, EndCrystal,
@@ -255,197 +214,26 @@ void Session::useItemOn(Reader &in) {
     const std::string placeBlockId(placementBlockNameForItem(held.id));
     if (isSupportedBlock(placeBlockId) && placeBlockId != "minecraft:air" &&
         placeBlockId != "minecraft:water" && placeBlockId != "minecraft:lava") {
-      auto state = defaultState(placeBlockId);
-      bool valid = true;
-      bool isDoubleSlab = false;
-      if (state.is(Blocks::REDSTONE_WIRE)) {
-        state = redstoneWirePlacementState(*world_, target);
-        valid = redstoneWireCanSurvive(*world_, target);
-      } else if (state.is(Blocks::REDSTONE_TORCH)) {
-        auto directions = lookingDirections(yaw_, pitch_);
-        if (target != clicked) {
-          auto it =
-              std::find(directions.begin(), directions.end(), opposite(face));
-          std::rotate(directions.begin(), it, it + 1);
-        }
-        valid = false;
-        for (Direction d : directions) {
-          if (d == Direction::Up)
-            continue;
-          if (d == Direction::Down) {
-            if (redstoneTorchCanSurvive(*world_, target)) {
-              state = Blocks::REDSTONE_TORCH.defaultState();
-              valid = true;
-              break;
-            }
-          } else {
-            const Direction facing = opposite(d);
-            if (redstoneWallTorchCanSurvive(*world_, target, facing)) {
-              state = Blocks::REDSTONE_WALL_TORCH.defaultState().with(
-                  "facing", directionName(facing));
-              valid = true;
-              break;
-            }
-          }
-        }
-      } else if (state.is(Blocks::LEVER) || state.block().isButton()) {
-        auto directions = lookingDirections(yaw_, pitch_);
-        if (target != clicked) {
-          auto it =
-              std::find(directions.begin(), directions.end(), opposite(face));
-          std::rotate(directions.begin(), it, it + 1);
-        }
-        valid = false;
-        const auto base = state;
-        for (Direction d : directions) {
-          BlockState candidate;
-          if (d == Direction::Up || d == Direction::Down) {
-            candidate =
-                base.with("face", d == Direction::Up ? "ceiling" : "floor")
-                    .with("facing", directionName(horizontal(yaw_)));
-          } else {
-            candidate = base.with("face", "wall")
-                            .with("facing", directionName(opposite(d)));
-          }
-          if (leverCanAttach(*world_, target, candidate)) {
-            state = candidate;
-            valid = true;
-            break;
-          }
-        }
-      } else if (state.is(Blocks::REPEATER)) {
-        state = repeaterPlacementState(*world_, target, horizontal(yaw_));
-        valid = diodeCanSurvive(*world_, target);
-      } else if (state.is(Blocks::COMPARATOR)) {
-        state = comparatorPlacementState(horizontal(yaw_));
-        valid = diodeCanSurvive(*world_, target);
-      } else if (isDeadCoralFan(state)) {
-        auto directions = lookingDirections(yaw_, pitch_);
-        // BlockPlaceContext prioritizes the clicked face only when placing
-        // adjacent to a non-replaceable clicked block.
-        if (target != clicked) {
-          auto it =
-              std::find(directions.begin(), directions.end(), opposite(face));
-          std::rotate(directions.begin(), it, it + 1);
-        }
-        std::optional<BlockState> wall;
-        for (Direction d : directions)
-          if (d != Direction::Up && d != Direction::Down) {
-            wall = world_->coralPlacementState(target, state, opposite(d));
-            if (wall)
-              break;
-          }
-        valid = false;
-        for (Direction d : directions) {
-          if (d == Direction::Up)
-            continue;
-          auto candidate =
-              d == Direction::Down
-                  ? world_->coralPlacementState(target, state, Direction::Up)
-                  : wall;
-          if (candidate) {
-            state = *candidate;
-            valid = true;
-            break;
-          }
-        }
-      } else if (state.block().isSlab()) {
-        const auto existing = world_->getBlock(target);
-        if (existing.is(state.block())) {
-          // SlabBlock.getStateForPlacement: merging into a single slab drops
-          // waterlogging (double slabs cannot be waterlogged).
-          state = existing.with("type", "double").with("waterlogged", "false");
-          isDoubleSlab = true;
-        } else {
-          const bool top =
-              face == Direction::Down ||
-              (face != Direction::Up && static_cast<double>(hitY) > 0.5);
-          state = state.with("type", top ? "top" : "bottom");
-        }
-      } else if (state.block().isStairs()) {
-        const bool top =
-            face == Direction::Down ||
-            (face != Direction::Up && static_cast<double>(hitY) > 0.5);
-        state = state.with("facing", directionName(horizontal(yaw_)))
-                     .with("half", top ? "top" : "bottom");
-      } else if (isFenceGate(state)) {
-        const bool powered = world_->hasNeighborSignal(target);
-        state = state.with("facing", directionName(horizontal(yaw_)))
-                     .with("open", powered ? "true" : "false")
-                     .with("powered", powered ? "true" : "false");
-        state = world_->updateFromNeighbourShapes(target, state);
-      } else if (state.block().isRotatedPillar()) {
-        // RotatedPillarBlock.getStateForPlacement uses the clicked face axis.
-        state = state.with("axis", face == Direction::Up || face == Direction::Down
-                                       ? "y"
-                                       : face == Direction::East || face == Direction::West
-                                             ? "x" : "z");
-      } else if (isAnyChestBlock(state)) {
-        state = chestPlacementState(*world_, target, state, horizontal(yaw_),
-                                    face, sneaking_);
-      } else if (state.is(Blocks::BARREL)) {
-        state = barrelPlacementState(state, lookingDirections(yaw_, pitch_)[0]);
-      } else if (state.is(Blocks::DISPENSER) || state.is(Blocks::DROPPER)) {
-        state =
-            dispenserPlacementState(state, lookingDirections(yaw_, pitch_)[0]);
-      } else if (state.is(Blocks::HOPPER)) {
-        state = hopperPlacementState(*world_, target, state, face);
-      } else if (state.hasProperty("facing")) {
-        const auto dir3d = lookingDirections(yaw_, pitch_)[0];
-        const auto candidate =
-            state.is(Blocks::OBSERVER) ? dir3d : opposite(dir3d);
-        const auto *facingProp = state.block().stateDefinition().find("facing");
-        std::uint32_t idx = 0;
-        const auto finalDir =
-            (facingProp && facingProp->indexOf(directionName(candidate), idx))
-                ? candidate
-                : (state.is(Blocks::OBSERVER) ? horizontal(yaw_)
-                                              : opposite(horizontal(yaw_)));
-        state = state.with("facing", directionName(finalDir));
-      } else if (isRailBlock(state)) {
-        const auto look = horizontal(yaw_);
-        state = state.with("shape",
-                           (look == Direction::East || look == Direction::West)
-                               ? "east_west"
-                               : "north_south");
-      }
-      if (state.block().isPressurePlate())
-        valid = pressurePlateCanSurvive(*world_, target);
-      if (isWoolCarpet(state))
-        valid = !isAirState(world_->getBlock(target.relative(Direction::Down)));
-      if (isRailBlock(state))
-        valid = railCanSurvive(*world_, target, state);
-      // getStateForPlacement initializes these neighbor-derived properties.
-      // Do not call observer.updateShape speculatively: it schedules a pulse
-      // before the observer even exists in the world.
-      if (isWallBlock(state) || state.block().isStairs() ||
-          state.block().isFence() || isIronBarsBlock(state) ||
-          state.is(Blocks::GRASS_BLOCK) || state.is(Blocks::MYCELIUM) ||
-          state.is(Blocks::PODZOL) || state.is(Blocks::NOTE_BLOCK))
-        state = world_->updateFromNeighbourShapes(target, state);
-      // H-01: getStateForPlacement reads the fluid of the cell being replaced,
-      // and the two host families ask different questions. BaseRailBlock
-      // .java:139-147 and WallBlock.java:112-131 test the exact WATER source;
-      // BaseCoralPlantTypeBlock.java:57-62 (inherited by BaseCoralWallFanBlock)
-      // tests FluidTags.WATER plus isFull(), so a falling water[level=8] still
-      // waterlogs the fan. A full water source lands waterlogged either way.
-      if (state.hasProperty("waterlogged") && !isDoubleSlab) {
-        // BlockPlaceContext.getClickedPos() is the CELL BEING REPLACED, which
-        // is `target`, not the face that was clicked on (BlockPlaceContext
-        // .java:48-51). Water is replaceable, so the two coincide exactly for
-        // the water case this rule cares about.
-        const auto replacedFluid = fluidStateOf(world_->getBlock(target));
-        const bool wet =
-            isDeadCoralFan(state)
-                ? (fluidHasTag(replacedFluid.getType(), FluidTag::Water) &&
-                   replacedFluid.isFull())
-                : replacedFluid.is(Fluids::water());
-        state = state.with("waterlogged", wet ? "true" : "false");
-      }
-      if (state.is(Blocks::REDSTONE_LAMP))
-        state = state.with("lit",
-                           world_->hasNeighborSignal(target) ? "true" : "false");
+      BlockPlaceContext placeCtx;
+      placeCtx.clickedPos = clicked;
+      placeCtx.targetPos = target;
+      placeCtx.clickedFace = face;
+      placeCtx.horizontalFacing = horizontal(yaw_);
+      placeCtx.playerYaw = yaw_;
+      placeCtx.playerPitch = pitch_;
+      placeCtx.hitX = hitX;
+      placeCtx.hitY = hitY;
+      placeCtx.hitZ = hitZ;
+      placeCtx.sneaking = sneaking_;
+      placeCtx.replacingClickedOnBlock = clickedReplaceable;
+      placeCtx.heldItem = &held;
+      const Block &placeBlock = blockByName(placeBlockId);
+      auto placedState = placeBlock.getStateForPlacement(*world_, placeCtx);
+      bool valid = placedState.has_value() &&
+                   placedState->block().canSurvive(*world_, target, *placedState);
       if (valid) {
+        BlockState state = *placedState;
+        const bool selfSpectator = playerEntity_ && playerEntity_->isSpectator();
         const Aabb player{position_.x - .3,  position_.y,
                           position_.z - .3,  position_.x + .3,
                           position_.y + 1.8, position_.z + .3};
@@ -453,19 +241,18 @@ void Session::useItemOn(Reader &in) {
           const Aabb placed{target.x + box.x0 / 16, target.y + box.y0 / 16,
                             target.z + box.z0 / 16, target.x + box.x1 / 16,
                             target.y + box.y1 / 16, target.z + box.z1 / 16};
-          if (placed.intersects(player))
+          if (!selfSpectator && placed.intersects(player))
             valid = false;
+          // CollisionGetter.isUnobstructed / EntityGetter.isUnobstructed (EntityGetter.java:33-48)
           for (Entity *entity : world_->entitiesIn(placed))
-            if (entity->typeName() == "minecraft:tnt" ||
-                entity->typeName() == "minecraft:falling_block" ||
-                entity->typeName() == "minecraft:minecart")
+            if (entity && !entity->isRemoved() && entity->blocksBuilding &&
+                !entity->isSpectator() && placed.intersects(entity->boundingBox()))
               valid = false;
         }
         if (valid && !isAirState(state)) {
           state = applyItemBlockStateComponent(held, state);
           world_->setBlock(target, state, 11);
-          if (state.is(Blocks::REPEATER) || state.is(Blocks::COMPARATOR))
-            diodeSetPlacedBy(*world_, target, state);
+          state.block().setPlacedBy(*world_, target, state);
           if (!creativeMode) {
             ItemStack nextHeld = held;
             --nextHeld.count;
@@ -484,127 +271,6 @@ void Session::useItemOn(Reader &in) {
   acknowledge(sequence);
 }
 
-namespace {
-struct PovHit {
-  bool hit = false;
-  Pos pos{};
-  Direction face = Direction::Up;
-};
-
-void clipAabb(double minX, double minY, double minZ, double maxX, double maxY,
-              double maxZ, Vec3 from, double dx, double dy, double dz,
-              double &scale, std::optional<Direction> &dir) {
-  auto clipPoint = [&](double da, double db, double dc, double point,
-                       double minB, double maxB, double minC, double maxC,
-                       Direction newDir, double fromA, double fromB,
-                       double fromC) {
-    const double s = (point - fromA) / da;
-    const double pb = fromB + s * db;
-    const double pc = fromC + s * dc;
-    if (0.0 < s && s < scale && minB - 1.0e-7 < pb && pb < maxB + 1.0e-7 &&
-        minC - 1.0e-7 < pc && pc < maxC + 1.0e-7) {
-      scale = s;
-      dir = newDir;
-    }
-  };
-  if (dx > 1.0e-7)
-    clipPoint(dx, dy, dz, minX, minY, maxY, minZ, maxZ, Direction::West, from.x,
-              from.y, from.z);
-  else if (dx < -1.0e-7)
-    clipPoint(dx, dy, dz, maxX, minY, maxY, minZ, maxZ, Direction::East, from.x,
-              from.y, from.z);
-  if (dy > 1.0e-7)
-    clipPoint(dy, dz, dx, minY, minZ, maxZ, minX, maxX, Direction::Down, from.y,
-              from.z, from.x);
-  else if (dy < -1.0e-7)
-    clipPoint(dy, dz, dx, maxY, minZ, maxZ, minX, maxX, Direction::Up, from.y,
-              from.z, from.x);
-  if (dz > 1.0e-7)
-    clipPoint(dz, dx, dy, minZ, minX, maxX, minY, maxY, Direction::North,
-              from.z, from.x, from.y);
-  else if (dz < -1.0e-7)
-    clipPoint(dz, dx, dy, maxZ, minX, maxX, minY, maxY, Direction::South,
-              from.z, from.x, from.y);
-}
-
-PovHit povRaycast(World &world, Vec3 from, Vec3 to, bool sourceFluids,
-                  const std::function<bool(Pos)> &canVisit) {
-  const double totalDx = to.x - from.x;
-  const double totalDy = to.y - from.y;
-  const double totalDz = to.z - from.z;
-  if (totalDx * totalDx + totalDy * totalDy + totalDz * totalDz < 1.0e-12)
-    return {};
-  const auto testCell = [&](Pos pos) -> PovHit {
-    if (!canVisit(pos))
-      return {};
-    const BlockState state = world.getBlock(pos);
-    double bestScale = 1.0;
-    std::optional<Direction> bestDir;
-    for (const ShapeBox &b : outlineShape(state)) {
-      clipAabb(pos.x + b.x0 / 16.0, pos.y + b.y0 / 16.0, pos.z + b.z0 / 16.0,
-               pos.x + b.x1 / 16.0, pos.y + b.y1 / 16.0, pos.z + b.z1 / 16.0,
-               from, totalDx, totalDy, totalDz, bestScale, bestDir);
-    }
-    if (sourceFluids) {
-      const FluidState fluid = fluidStateOf(state);
-      if (!fluid.isEmpty() && fluid.isSource()) {
-        const float height = fluidHeight(world, pos, fluid);
-        clipAabb(pos.x, pos.y, pos.z, pos.x + 1.0, pos.y + height, pos.z + 1.0,
-                 from, totalDx, totalDy, totalDz, bestScale, bestDir);
-      }
-    }
-    if (bestDir)
-      return {true, pos, *bestDir};
-    return {};
-  };
-
-  // BlockGetter.traverseBlocks (BlockGetter.java:119-167).
-  const double toX = to.x - (-1.0e-7) * totalDx;
-  const double toY = to.y - (-1.0e-7) * totalDy;
-  const double toZ = to.z - (-1.0e-7) * totalDz;
-  const double fromX = from.x + (-1.0e-7) * totalDx;
-  const double fromY = from.y + (-1.0e-7) * totalDy;
-  const double fromZ = from.z + (-1.0e-7) * totalDz;
-  int cx = static_cast<int>(std::floor(fromX));
-  int cy = static_cast<int>(std::floor(fromY));
-  int cz = static_cast<int>(std::floor(fromZ));
-  if (auto hit = testCell({cx, cy, cz}); hit.hit)
-    return hit;
-
-  const double dx = toX - fromX, dy = toY - fromY, dz = toZ - fromZ;
-  const auto sign = [](double v) { return (v > 0.0) - (v < 0.0); };
-  const auto frac = [](double v) { return v - std::floor(v); };
-  const int sx = sign(dx), sy = sign(dy), sz = sign(dz);
-  const double tDeltaX = sx == 0 ? 1.0e30 : sx / dx;
-  const double tDeltaY = sy == 0 ? 1.0e30 : sy / dy;
-  const double tDeltaZ = sz == 0 ? 1.0e30 : sz / dz;
-  double tX = tDeltaX * (sx > 0 ? 1.0 - frac(fromX) : frac(fromX));
-  double tY = tDeltaY * (sy > 0 ? 1.0 - frac(fromY) : frac(fromY));
-  double tZ = tDeltaZ * (sz > 0 ? 1.0 - frac(fromZ) : frac(fromZ));
-
-  for (int step = 0; step < 64 && (tX <= 1.0 || tY <= 1.0 || tZ <= 1.0); ++step) {
-    if (tX < tY) {
-      if (tX < tZ) {
-        cx += sx;
-        tX += tDeltaX;
-      } else {
-        cz += sz;
-        tZ += tDeltaZ;
-      }
-    } else if (tY < tZ) {
-      cy += sy;
-      tY += tDeltaY;
-    } else {
-      cz += sz;
-      tZ += tDeltaZ;
-    }
-    if (auto hit = testCell({cx, cy, cz}); hit.hit)
-      return hit;
-  }
-  return {};
-}
-} // namespace
-
 void Session::useItem(Reader &in) {
   const int hand = in.varInt();
   const int sequence = in.varInt();
@@ -617,89 +283,7 @@ void Session::useItem(Reader &in) {
   pitch_ = pitch;
   const int handSlot = hand ? 40 : selectedSlot_;
   const auto held = inventory_[handSlot];
-  if (isBucketItem(held.id)) {
-    const double yawRad = -yaw_ * (std::numbers::pi / 180.0);
-    const double pitchRad = pitch_ * (std::numbers::pi / 180.0);
-    const double cosPitch = std::cos(pitchRad);
-    const Vec3 view{std::sin(yawRad) * cosPitch, -std::sin(pitchRad),
-                    std::cos(yawRad) * cosPitch};
-    const Vec3 eye = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
-    // Player creative blockInteractionRange = 4.5 + 0.5 = 5.0.
-    const Vec3 to = eye + view * 5.0;
-    const auto hit = povRaycast(
-        *world_, eye, to, held.id == "minecraft:bucket",
-        [&](Pos p) { return world_->isLoaded(p) && hasChunk(p); });
-    if (hit.hit && canInteract(hit.pos)) {
-      if (held.id == "minecraft:bucket") {
-        const BlockState state = world_->getBlock(hit.pos);
-        std::string taken;
-        if (state.block().isLiquidContainer() && state.block().isWaterloggedHost() &&
-            waterloggedOf(state)) {
-          world_->setBlock(hit.pos,
-                          state.with(PropertyKind::Waterlogged, std::uint8_t{0}),
-                          3);
-          taken = "minecraft:water_bucket";
-        } else if (isLiquidBlock(state)) {
-          const FluidState fluid = fluidStateOf(state);
-          if (fluid.isSource() && !fluid.isEmpty()) {
-            taken = fluid.is(Fluids::lava()) ? "minecraft:lava_bucket"
-                                              : "minecraft:water_bucket";
-            world_->setBlock(hit.pos, airState(), 11);
-          }
-        }
-        if (!taken.empty()) {
-          bool present = inventory_[40].id == taken;
-          for (int i = 0; i <= 35 && !present; ++i)
-            present = inventory_[i].id == taken;
-          if (!present) {
-            for (int i = 0; i <= 35; ++i) {
-              if (inventory_[i].empty()) {
-                setSlot(i, itemStack(taken));
-                break;
-              }
-            }
-          }
-          sendBlockUpdate(hit.pos);
-        }
-      } else {
-        const bool isWater = held.id == "minecraft:water_bucket";
-        const BlockState clickedState = world_->getBlock(hit.pos);
-        const Pos initialPos = (isWater && clickedState.block().isLiquidContainer())
-                                   ? hit.pos
-                                   : hit.pos.relative(hit.face);
-        const auto tryEmpty = [&](auto &self, Pos p, bool allowFallback) -> bool {
-          if (!canInteract(p))
-            return false;
-          const BlockState s = world_->getBlock(p);
-          const bool mayReplace = isReplaceable(s) || !blocksMotion(s);
-          const bool canContainer =
-              isWater && s.block().isLiquidContainer() &&
-              canPlaceLiquid(s, Fluids::water());
-          const bool canInside =
-              s.isAir() || ((mayReplace || canContainer) && (!sneaking_ || !allowFallback));
-          if (!canInside)
-            return allowFallback && self(self, hit.pos.relative(hit.face), false);
-          if (isWater && s.block().isLiquidContainer() &&
-              s.block().isWaterloggedHost()) {
-            placeLiquid(*world_, p, s, fluidStateOf(defaultState("water")));
-            sendBlockUpdate(p);
-            return true;
-          }
-          if (!s.isAir() && mayReplace && !isLiquidBlock(s))
-            world_->updateOrDestroy(p, s, airState(), 3, 512);
-          const BlockState fluidBlock =
-              defaultState(isWater ? "water" : "lava");
-          const bool ok = world_->setBlock(p, fluidBlock, 11) ||
-                          fluidStateOf(s).isSource();
-          if (ok)
-            sendBlockUpdate(p);
-          return ok;
-        };
-        tryEmpty(tryEmpty, initialPos, true);
-        sendBlockUpdate(hit.pos);
-      }
-    }
-  } else if (!held.empty() && !teleportPending_) {
+  if (!held.empty() && !teleportPending_) {
     ItemUseParams params;
     params.eyePos = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
     params.yaw = yaw_;
@@ -708,14 +292,31 @@ void Session::useItem(Reader &in) {
     params.sneaking = sneaking_;
     params.reach = 5.0;
     params.player = playerEntity_.get();
+    params.canVisitBlock = [&](Pos p) {
+      return world_->isLoaded(p) && hasChunk(p);
+    };
+    params.canInteract = [&](Pos p) { return canInteract(p); };
+    params.creativeGiveItem = [&](const ItemStack &filled) {
+      bool present = inventory_[40].id == filled.id;
+      for (int i = 0; i <= 35 && !present; ++i)
+        present = inventory_[i].id == filled.id;
+      if (!present) {
+        for (int i = 0; i <= 35; ++i) {
+          if (inventory_[i].empty()) {
+            setSlot(i, filled);
+            break;
+          }
+        }
+      }
+    };
     ItemStack updated = held;
     const ItemUseResult res = useItemInAir(*world_, updated, params);
     if (res.consumesAction()) {
       if (updated != held)
         setSlot(handSlot, std::move(updated));
-      for (Pos p : res.updatedBlocks)
-        sendBlockUpdate(p);
     }
+    for (Pos p : res.updatedBlocks)
+      sendBlockUpdate(p);
   }
   acknowledge(sequence);
 }
@@ -738,39 +339,6 @@ void skipHashedStack(Reader &in) {
     throw ProtocolError("invalid hashed stack removals");
   for (int i = 0; i < removed; ++i)
     (void)in.varInt();
-}
-
-int containerMenuTypeId(ContainerKind kind, int slotCount) {
-  switch (kind) {
-  case ContainerKind::Chest:
-  case ContainerKind::TrappedChest:
-  case ContainerKind::Barrel:
-    return slotCount > 27 ? 5 : 2; // generic_9x6 or generic_9x3
-  case ContainerKind::Dispenser:
-  case ContainerKind::Dropper:
-    return 6; // generic_3x3
-  case ContainerKind::Hopper:
-    return 16; // hopper
-  }
-  return 2;
-}
-
-std::string containerTitle(ContainerKind kind, int slotCount) {
-  switch (kind) {
-  case ContainerKind::Chest:
-    return slotCount > 27 ? "Large Chest" : "Chest";
-  case ContainerKind::TrappedChest:
-    return slotCount > 27 ? "Large Chest" : "Trapped Chest";
-  case ContainerKind::Barrel:
-    return "Barrel";
-  case ContainerKind::Dispenser:
-    return "Dispenser";
-  case ContainerKind::Dropper:
-    return "Dropper";
-  case ContainerKind::Hopper:
-    return "Item Hopper";
-  }
-  return "Container";
 }
 
 std::uint64_t viewModSignature(const ResolvedContainerView &view) {
@@ -806,8 +374,9 @@ void Session::sendContainerContent() {
 }
 
 void Session::openContainerScreen(Pos pos, const BlockState &state) {
-  const auto kind = containerKindForState(state);
-  if (!kind)
+  const BlockEntityType beType = blockEntityTypeForBlock(state);
+  const BlockEntityTypeDesc &desc = blockEntityTypeDesc(beType);
+  if (!desc.isContainer())
     return;
   ensureContainerBlockEntity(*world_, pos, state);
   ResolvedContainerView view = resolveContainerView(*world_, pos, false);
@@ -817,7 +386,7 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
     closeOpenContainer(false);
 
   const int slotCount = view.size();
-  const int menuId = containerMenuTypeId(*kind, slotCount);
+  const int menuId = desc.menuTypeId(slotCount);
   const int cid = nextContainerId_;
   nextContainerId_ = (nextContainerId_ % 100) + 1;
 
@@ -825,7 +394,7 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
   opened.containerId = cid;
   opened.menuTypeId = menuId;
   opened.pos = pos;
-  opened.kind = *kind;
+  opened.type = beType;
   opened.slotCount = slotCount;
   opened.stateId = 1;
   opened.lastSeenModCount = viewModSignature(view);
@@ -836,7 +405,7 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
   Writer openOut;
   openOut.varInt(cid);
   openOut.varInt(menuId);
-  nbtText(openOut, containerTitle(*kind, slotCount));
+  nbtText(openOut, std::string(desc.menuTitle(slotCount)));
   send("open_screen", std::move(openOut));
   sendContainerContent();
 }
@@ -850,7 +419,7 @@ void Session::closeOpenContainer(bool sendPacket) {
   carriedItem_ = {};
   if (world_->isLoaded(pos)) {
     const BlockState state = world_->getBlock(pos);
-    if (containerKindForState(state))
+    if (isContainerBlockEntityType(blockEntityTypeForBlock(state)))
       containerUpdateOpenCount(*world_, pos, state, -1);
   }
   if (sendPacket && phase_ == Phase::Play) {
@@ -871,8 +440,8 @@ void Session::syncOpenContainer() {
     return;
   }
   const BlockState state = world_->getBlock(openContainer_->pos);
-  const auto kind = containerKindForState(state);
-  if (!kind || *kind != openContainer_->kind) {
+  const BlockEntityType beType = blockEntityTypeForBlock(state);
+  if (!isContainerBlockEntityType(beType) || beType != openContainer_->type) {
     closeOpenContainer(true);
     return;
   }

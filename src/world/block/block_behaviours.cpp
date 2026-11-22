@@ -26,6 +26,22 @@ struct WorldBehaviours {
     }
   }
 
+  static void liquidOnPlaceHook(World &world, Pos p, const BlockState &state,
+                                const BlockState &, bool) {
+    liquidOnPlace(world, p, state);
+  }
+
+  static void pistonOnPlaceHook(World &world, Pos p, const BlockState &state,
+                                const BlockState &oldState, bool) {
+    pistonOnPlace(world, p, state, oldState);
+  }
+
+  static void fallingBlockOnPlace(World &world, Pos p, const BlockState &state,
+                                  const BlockState &oldState, bool) {
+    if (!oldState.sameBlock(state))
+      world.scheduleTick(p, state.block(), 2);
+  }
+
   // ---- affectNeighborsAfterRemoval ----
   static void pistonHeadAffectRemoval(World &world, Pos p,
                                       const BlockState &state, bool) {
@@ -110,7 +126,34 @@ struct WorldBehaviours {
     }
   }
 
+  static void liquidNeighborChangedHook(World &world, Pos p,
+                                        const BlockState &state,
+                                        const BlockRef &, bool) {
+    liquidNeighborChanged(world, p, state);
+  }
+
+  static void pistonNeighborChangedHook(World &world, Pos p,
+                                        const BlockState &state,
+                                        const BlockRef &, bool) {
+    pistonNeighborChanged(world, p, state);
+  }
+
   // ---- updateShape ----
+  static BlockState liquidUpdateShapeHook(World &world, Pos p,
+                                          const BlockState &state, Direction,
+                                          Pos, const BlockState &neighbor) {
+    liquidUpdateShape(world, p, state, neighbor);
+    return state;
+  }
+
+  static BlockState fallingBlockUpdateShape(World &world, Pos p,
+                                            const BlockState &state, Direction,
+                                            Pos, const BlockState &) {
+    // FallingBlock.updateShape schedules on every direction, even if the block
+    // currently has support. Scheduled-tick deduplication preserves the first due time.
+    world.scheduleTick(p, state.block(), 2);
+    return state;
+  }
   static BlockState seagrassUpdateShape(World &world, Pos p,
                                         const BlockState &state, Direction, Pos,
                                         const BlockState &) {
@@ -316,14 +359,6 @@ struct WorldBehaviours {
            world.isRainingAt(pos.relative(Direction::South));
   }
 
-  static std::string_view fireInfiniburnTag(std::string_view dimensionId) {
-    if (dimensionId == "minecraft:the_nether")
-      return "minecraft:infiniburn_nether";
-    if (dimensionId == "minecraft:the_end")
-      return "minecraft:infiniburn_end";
-    return "minecraft:infiniburn_overworld";
-  }
-
   static bool biomeHasIncreasedFireBurnout(std::string_view biomeId) {
     return biomeId == "minecraft:bamboo_jungle" ||
            biomeId == "minecraft:frozen_peaks" ||
@@ -409,7 +444,7 @@ struct WorldBehaviours {
 
     const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
     const bool infiniBurn =
-        world.hasBlockTag(belowState, fireInfiniburnTag(world.dimension().id))
+        world.hasBlockTag(belowState, world.dimension().infiniburn)
             .value_or(false);
     const int age = parseFireAge(initialState);
     if (!infiniBurn && world.isRaining() && fireIsNearRain(world, pos) &&
@@ -645,6 +680,7 @@ void bindBlockBehaviours(Block &block) {
     b.affectNeighborsAfterRemoval = &redstoneWireAffectRemoval;
     b.neighborChanged = &redstoneWireNeighborChanged;
     b.updateShape = &redstoneWireUpdateShape;
+    b.updateIndirectNeighbourShapes = &redstoneUpdateIndirectNeighbourShapes;
   } else if (&block == &Blocks::REDSTONE_TORCH) {
     b.onPlace = &redstoneTorchOnPlace;
     b.affectNeighborsAfterRemoval = &redstoneTorchAffectRemoval;
@@ -748,7 +784,7 @@ void bindBlockBehaviours(Block &block) {
     b.updateShape = &WorldBehaviours::stairBlockUpdateShape;
   } else if (block.isFence()) {
     b.updateShape = &WorldBehaviours::fenceBlockUpdateShape;
-  } else if (isIronBarsBlock(block.defaultState())) {
+  } else if (block.isIronBars()) {
     b.updateShape = &WorldBehaviours::ironBarsBlockUpdateShape;
   } else if (block.isCarpet()) {
     b.updateShape = &WorldBehaviours::carpetUpdateShape;
@@ -768,12 +804,27 @@ void bindBlockBehaviours(Block &block) {
   } else if (&block == &Blocks::WITHER_ROSE) {
     b.updateShape = &WorldBehaviours::witherRoseUpdateShape;
   } else if (&block == &Blocks::SHORT_GRASS || &block == &Blocks::FERN ||
-             &block == &Blocks::BUSH ||
-             isRegisteredSmallFlower(block.defaultState())) {
+             &block == &Blocks::BUSH || block.isFlower()) {
     b.updateShape = &WorldBehaviours::vegetationUpdateShape;
+  } else if (block.isRail()) {
+    b.onPlace = &railOnPlace;
+    b.affectNeighborsAfterRemoval = &railAffectNeighborsAfterRemoval;
+    b.neighborChanged = &railNeighborChanged;
+    b.tick = &railScheduledTick;
+  } else if (block.isPiston()) {
+    b.onPlace = &WorldBehaviours::pistonOnPlaceHook;
+    b.neighborChanged = &WorldBehaviours::pistonNeighborChangedHook;
+    b.triggerEvent = &pistonBlockEvent;
+  } else if (block.isLiquid()) {
+    b.onPlace = &WorldBehaviours::liquidOnPlaceHook;
+    b.neighborChanged = &WorldBehaviours::liquidNeighborChangedHook;
+    b.updateShape = &WorldBehaviours::liquidUpdateShapeHook;
   }
-  if (block.isFalling())
+  if (block.isFalling()) {
+    b.onPlace = &WorldBehaviours::fallingBlockOnPlace;
+    b.updateShape = &WorldBehaviours::fallingBlockUpdateShape;
     b.tick = &WorldBehaviours::fallingBlockTick;
+  }
 }
 } // namespace detail
 
@@ -803,6 +854,13 @@ BlockState Block::updateShape(World &world, Pos pos, const BlockState &state,
     return behaviours_.updateShape(world, pos, state, direction, neighborPos,
                                    neighbor);
   return state;
+}
+
+void Block::updateIndirectNeighbourShapes(World &world, Pos pos,
+                                          const BlockState &state, int flags,
+                                          int limit) const {
+  if (behaviours_.updateIndirectNeighbourShapes)
+    behaviours_.updateIndirectNeighbourShapes(world, pos, state, flags, limit);
 }
 
 void Block::tick(World &world, Pos pos, const BlockState &state) const {

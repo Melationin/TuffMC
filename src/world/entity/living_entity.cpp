@@ -1,4 +1,5 @@
 #include "redstone/world/entity/entity.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
 
 #include "redstone/core/shapes.hpp"
 
@@ -190,6 +191,7 @@ float CombatRules::getDamageAfterMagicAbsorb(float damage,
 }
 
 LivingEntity::LivingEntity(std::string_view typeId) : Entity(std::string(typeId)) {
+  blocksBuilding = true;
   attributes_.registerLivingDefaults();
   entityData_.define(kDataLivingFlagsId, EntityDataSerializer::Byte,
                      std::int8_t{0});
@@ -876,6 +878,40 @@ bool LivingEntity::causeFallDamage(World &world, double distance,
     return true;
   }
   return damaged;
+}
+
+void LivingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  addTag(compound, "Health", realTag(5, health()));
+  nbt::Tag eq;
+  eq.type = 10;
+  bool hasAnyEq = false;
+  for (const auto &[slot, key] : kEquipmentSlotNames) {
+    const ItemStack &s = getItemBySlot(slot);
+    if (!s.empty()) {
+      addTag(eq, key, encodeItemStackTag(s));
+      hasAnyEq = true;
+    }
+  }
+  if (hasAnyEq)
+    addTag(compound, "equipment", std::move(eq));
+}
+
+void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  if (auto h = realField(compound, "Health"))
+    setHealth(static_cast<float>(*h));
+  if (const nbt::Tag *eq = field(compound, "equipment")) {
+    if (eq->type == 10) {
+      for (const auto &[slot, key] : kEquipmentSlotNames) {
+        if (const nbt::Tag *st = field(*eq, key)) {
+          ItemStack stack;
+          if (decodeItemStackTag(*st, stack))
+            setItemSlot(slot, std::move(stack));
+        }
+      }
+    }
+  }
 }
 
 } // namespace redstone

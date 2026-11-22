@@ -38,16 +38,9 @@ void setCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
   compound.compound.emplace(std::move(key), std::move(value));
 }
 
-nbt::Tag makeByteTag(std::int8_t value) {
+nbt::Tag makeIntTag(std::uint8_t type, std::int64_t value) {
   nbt::Tag tag;
-  tag.type = 1;
-  tag.number = value;
-  return tag;
-}
-
-nbt::Tag makeIntTag(std::int32_t value) {
-  nbt::Tag tag;
-  tag.type = 3;
+  tag.type = type;
   tag.number = value;
   return tag;
 }
@@ -64,6 +57,12 @@ nbt::Tag makeStringTag(std::string value) {
   tag.type = 8;
   tag.text = std::move(value);
   return tag;
+}
+
+void setPosFields(nbt::Tag &out, Pos pos) {
+  setCompoundField(out, "x", makeIntTag(3, pos.x));
+  setCompoundField(out, "y", makeIntTag(3, pos.y));
+  setCompoundField(out, "z", makeIntTag(3, pos.z));
 }
 
 nbt::Tag encodeBlockStateTag(const BlockState &state) {
@@ -147,31 +146,17 @@ void captureExtraFields(BlockEntity &be, const nbt::Tag &src,
   }
 }
 
-std::span<const std::string_view>
-knownFieldsForType(BlockEntityType type) noexcept {
-  static constexpr std::array<std::string_view, 5> kPistonKeys{
-      "blockState", "facing", "progress", "extending", "source"};
-  static constexpr std::array<std::string_view, 1> kContainerKeys{"Items"};
-  static constexpr std::array<std::string_view, 2> kHopperKeys{
-      "Items", "TransferCooldown"};
-  static constexpr std::array<std::string_view, 1> kComparatorKeys{
-      "OutputSignal"};
-  switch (type) {
-  case BlockEntityType::Piston:
-    return kPistonKeys;
-  case BlockEntityType::Chest:
-  case BlockEntityType::TrappedChest:
-  case BlockEntityType::Barrel:
-  case BlockEntityType::Dispenser:
-  case BlockEntityType::Dropper:
-    return kContainerKeys;
-  case BlockEntityType::Hopper:
-    return kHopperKeys;
-  case BlockEntityType::Comparator:
-    return kComparatorKeys;
-  default:
-    return {};
-  }
+constexpr std::array<std::string_view, 5> kPistonNbtFields{
+    "blockState", "facing", "progress", "extending", "source"};
+constexpr std::array<std::string_view, 1> kContainerNbtFields{"Items"};
+constexpr std::array<std::string_view, 2> kHopperNbtFields{
+    "Items", "TransferCooldown"};
+constexpr std::array<std::string_view, 1> kComparatorNbtFields{
+    "OutputSignal"};
+
+void defaultNotifyMutation(World &world, Pos pos) {
+  if (world.blockEntityMutationObserver)
+    world.blockEntityMutationObserver(pos);
 }
 
 // ---------------------------------------------------------------------------
@@ -188,10 +173,10 @@ void pistonSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
   const auto &p = static_cast<const PistonMovingBlockEntity &>(be);
   setCompoundField(out, "blockState", encodeBlockStateTag(p.movedState));
   setCompoundField(out, "facing",
-                   makeByteTag(static_cast<std::int8_t>(p.direction)));
+                   makeIntTag(1, static_cast<std::int8_t>(p.direction)));
   setCompoundField(out, "progress", makeFloatTag(p.progressO));
-  setCompoundField(out, "extending", makeByteTag(p.extending ? 1 : 0));
-  setCompoundField(out, "source", makeByteTag(p.source ? 1 : 0));
+  setCompoundField(out, "extending", makeIntTag(1, p.extending ? 1 : 0));
+  setCompoundField(out, "source", makeIntTag(1, p.source ? 1 : 0));
 }
 
 void pistonLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
@@ -236,41 +221,45 @@ void pistonPreRemove(World &world, Pos pos, const BlockState &,
   }
 }
 
-bool pistonBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
-  pistonSaveAdditional(be, out);
-  return true;
+void pistonRegisterTicker(World &world,
+                          const std::shared_ptr<BlockEntity> &entity) {
+  auto piston = blockEntityCast<PistonMovingBlockEntity>(entity);
+  if (!piston)
+    return;
+  const Pos pos = piston->pos;
+  if (auto it = world.pistonTickerSlots.find(pos);
+      it != world.pistonTickerSlots.end()) {
+    it->second->entity = std::move(piston);
+    it->second->removed = false;
+    return;
+  }
+  auto slot = std::make_unique<PistonTickerSlot>();
+  slot->pos = pos;
+  slot->entity = std::move(piston);
+  PistonTickerSlot *raw = slot.get();
+  world.pistonTickerSlots[pos] = raw;
+  (world.tickingPistonBlockEntities ? world.pendingPistonTickers
+                                    : world.pistonTickers)
+      .push_back(std::move(slot));
+}
+
+bool pistonUnregisterTicker(World &world, Pos pos) {
+  if (auto it = world.pistonTickerSlots.find(pos);
+      it != world.pistonTickerSlots.end()) {
+    it->second->removed = true;
+    world.pistonTickerSlots.erase(it);
+    return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
 // Container callbacks
 // ---------------------------------------------------------------------------
-std::shared_ptr<BlockEntity> createChest(Pos pos, const BlockState &state) {
-  auto be = std::make_shared<ChestBlockEntity>(pos, false);
-  be->cachedState = state;
-  return be;
-}
-
-std::shared_ptr<BlockEntity> createTrappedChest(Pos pos,
-                                                const BlockState &state) {
-  auto be = std::make_shared<ChestBlockEntity>(pos, true);
-  be->cachedState = state;
-  return be;
-}
-
-std::shared_ptr<BlockEntity> createBarrel(Pos pos, const BlockState &state) {
-  auto be = std::make_shared<BarrelBlockEntity>(pos);
-  be->cachedState = state;
-  return be;
-}
-
-std::shared_ptr<BlockEntity> createDispenser(Pos pos, const BlockState &state) {
-  auto be = std::make_shared<DispenserBlockEntity>(pos, false);
-  be->cachedState = state;
-  return be;
-}
-
-std::shared_ptr<BlockEntity> createDropper(Pos pos, const BlockState &state) {
-  auto be = std::make_shared<DispenserBlockEntity>(pos, true);
+template <class T, auto... Args>
+std::shared_ptr<BlockEntity> createSimpleBlockEntity(Pos pos,
+                                                     const BlockState &state) {
+  auto be = std::make_shared<T>(pos, Args...);
   be->cachedState = state;
   return be;
 }
@@ -292,14 +281,16 @@ void containerSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
     if (stack.empty())
       continue;
     nbt::Tag entry = encodeItemStackNbt(stack, true);
-    setCompoundField(entry, "Slot", makeByteTag(static_cast<std::int8_t>(slot)));
+    setCompoundField(entry, "Slot", makeIntTag(1, slot));
     list.list.push_back(std::move(entry));
   }
   setCompoundField(out, "Items", std::move(list));
-  if (be.type == BlockEntityType::Hopper) {
-    const auto &hopper = static_cast<const HopperBlockEntity &>(be);
-    setCompoundField(out, "TransferCooldown", makeIntTag(hopper.cooldownTime));
-  }
+}
+
+void hopperSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
+  containerSaveAdditional(be, out);
+  const auto &hopper = static_cast<const HopperBlockEntity &>(be);
+  setCompoundField(out, "TransferCooldown", makeIntTag(3, hopper.cooldownTime));
 }
 
 void containerLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
@@ -323,31 +314,73 @@ void containerLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
         c.setItem(slot, *decoded);
     }
   }
-  if (be.type == BlockEntityType::Hopper) {
-    auto &hopper = static_cast<HopperBlockEntity &>(be);
-    if (const nbt::Tag *cd = in.get("TransferCooldown");
-        cd && cd->type >= 1 && cd->type <= 4) {
-      hopper.cooldownTime = static_cast<int>(cd->number);
-    } else {
-      hopper.cooldownTime = -1;
-    }
-    if (be.cachedState.hasProperty("facing"))
-      hopper.facing = directionFromString(be.cachedState.getView("facing", "down"));
-  }
 }
 
-void containerPreRemove(World &world, Pos pos, const BlockState &oldState,
+void hopperLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
+  containerLoadAdditional(be, in);
+  auto &hopper = static_cast<HopperBlockEntity &>(be);
+  if (const nbt::Tag *cd = in.get("TransferCooldown");
+      cd && cd->type >= 1 && cd->type <= 4) {
+    hopper.cooldownTime = static_cast<int>(cd->number);
+  } else {
+    hopper.cooldownTime = -1;
+  }
+  if (be.cachedState.hasProperty("facing"))
+    hopper.facing = directionFromString(be.cachedState.getView("facing", "down"));
+}
+
+void containerPreRemove(World &world, Pos pos, const BlockState &,
                         BlockEntity &be, bool dropItems) {
   auto &container = static_cast<ContainerBlockEntity &>(be);
   if (dropItems)
     dropContainerContents(world, pos, container);
   container.removed = true;
   container.wakeWatchers(world);
-  if (oldState.is(Blocks::TRAPPED_CHEST)) {
-    world.updateNeighborsAt(pos, Blocks::TRAPPED_CHEST);
-    world.updateNeighborsAt(pos.relative(Direction::Down),
-                            Blocks::TRAPPED_CHEST);
+}
+
+void trappedChestPreRemove(World &world, Pos pos, const BlockState &oldState,
+                           BlockEntity &be, bool dropItems) {
+  containerPreRemove(world, pos, oldState, be, dropItems);
+  world.updateNeighborsAt(pos, Blocks::TRAPPED_CHEST);
+  world.updateNeighborsAt(pos.relative(Direction::Down), Blocks::TRAPPED_CHEST);
+}
+
+void containerOnDetach(World &world, BlockEntity &be) {
+  static_cast<ContainerBlockEntity &>(be).wakeWatchers(world);
+}
+
+bool hopperUnregisterTicker(World &world, Pos pos) {
+  if (auto it = world.containerTickerSlots.find(pos);
+      it != world.containerTickerSlots.end()) {
+    it->second->removed = true;
+    world.containerTickerSlots.erase(it);
+    return true;
   }
+  return false;
+}
+
+void hopperOnBlockStateUpdated(World &world, Pos pos, const BlockState &state,
+                               const std::shared_ptr<BlockEntity> &entity) {
+  if (auto *h = blockEntityCast<HopperBlockEntity>(entity.get())) {
+    h->facing = directionFromString(state.getView("facing", "down"));
+    world.registerContainerTicker(
+        pos, blockEntityCast<ContainerBlockEntity>(entity));
+  }
+}
+
+void trappedChestOnOpenCountChanged(World &world, Pos pos,
+                                    const BlockState &state,
+                                    ContainerBlockEntity &) {
+  world.updateNeighborsAt(pos, state.block());
+  world.updateNeighborsAt(pos.relative(Direction::Down), state.block());
+}
+
+void barrelOnOpenCountChanged(World &world, Pos pos, const BlockState &state,
+                              ContainerBlockEntity &entity) {
+  const bool shouldBeOpen = entity.openCount > 0;
+  if (openOf(state) != shouldBeOpen)
+    world.setBlock(pos, state.with(PropertyKind::Open, shouldBeOpen ? 1 : 0),
+                   3);
 }
 
 int containerAnalogOutputFn(World &world, Pos pos, const BlockState &state,
@@ -358,14 +391,9 @@ int containerAnalogOutputFn(World &world, Pos pos, const BlockState &state,
 // ---------------------------------------------------------------------------
 // Comparator callbacks
 // ---------------------------------------------------------------------------
-std::shared_ptr<BlockEntity> createComparator(Pos pos,
-                                              const BlockState &state) {
-  return std::make_shared<ComparatorBlockEntity>(pos, state, 0);
-}
-
 void comparatorSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
   const auto &comp = static_cast<const ComparatorBlockEntity &>(be);
-  setCompoundField(out, "OutputSignal", makeIntTag(comp.outputSignal));
+  setCompoundField(out, "OutputSignal", makeIntTag(3, comp.outputSignal));
 }
 
 void comparatorLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
@@ -376,15 +404,56 @@ void comparatorLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   }
 }
 
-int comparatorAnalogOutputFn(World &, Pos, const BlockState &,
-                             const BlockEntity &be) {
-  return static_cast<const ComparatorBlockEntity &>(be).outputSignal;
-}
-
 bool noUpdateTag(const BlockEntity &, nbt::Tag &) { return false; }
 
 int zeroAnalogOutput(World &, Pos, const BlockState &, const BlockEntity &) {
   return 0;
+}
+
+constexpr BlockEntityTypeDesc makeContainerDesc(
+    BlockEntityType type, std::string_view id,
+    BlockEntityTypeDesc::CreateFn create, int singleMenu, int doubleMenu,
+    std::string_view singleTitle, std::string_view doubleTitle,
+    BlockEntityTypeDesc::OnOpenCountChangedFn onOpen = nullptr,
+    BlockEntityTypeDesc::PreRemoveSideEffectsFn preRemove =
+        &containerPreRemove) {
+  return {
+      .type = type,
+      .id = id,
+      .flags = BlockEntityFlags::IsContainer |
+               BlockEntityFlags::AutoEnsureOnPlace,
+      .create = create,
+      .saveAdditional = &containerSaveAdditional,
+      .loadAdditional = &containerLoadAdditional,
+      .preRemoveSideEffects = preRemove,
+      .buildUpdateTag = &noUpdateTag,
+      .analogOutput = &containerAnalogOutputFn,
+      .onDetach = &containerOnDetach,
+      .notifyMutation = &defaultNotifyMutation,
+      .onOpenCountChanged = onOpen,
+      .knownNbtFields = kContainerNbtFields,
+      .singleMenuTypeId = singleMenu,
+      .doubleMenuTypeId = doubleMenu,
+      .singleTitle = singleTitle,
+      .doubleTitle = doubleTitle,
+  };
+}
+
+constexpr BlockEntityTypeDesc makeHopperDesc() {
+  BlockEntityTypeDesc d = makeContainerDesc(
+      BlockEntityType::Hopper, "minecraft:hopper", &createHopper, 16, 16,
+      "Item Hopper", "Item Hopper");
+  d.flags = BlockEntityFlags::IsContainer | BlockEntityFlags::HasCustomTicker |
+            BlockEntityFlags::AutoEnsureOnPlace;
+  d.saveAdditional = &hopperSaveAdditional;
+  d.loadAdditional = &hopperLoadAdditional;
+  d.registerTicker = [](World &world, const std::shared_ptr<BlockEntity> &e) {
+    world.registerContainerTicker(e->pos, blockEntityCast<ContainerBlockEntity>(e));
+  };
+  d.unregisterTicker = &hopperUnregisterTicker;
+  d.onBlockStateUpdated = &hopperOnBlockStateUpdated;
+  d.knownNbtFields = kHopperNbtFields;
+  return d;
 }
 
 // ---------------------------------------------------------------------------
@@ -394,116 +463,99 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                                        static_cast<std::size_t>(
                                            BlockEntityType::Count)>{
     BlockEntityTypeDesc{
-        BlockEntityType::Unknown,
-        "",
-        0,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        &noUpdateTag,
-        &zeroAnalogOutput,
-        nullptr,
+        .type = BlockEntityType::Unknown,
+        .id = "",
+        .flags = 0,
+        .buildUpdateTag = &noUpdateTag,
+        .analogOutput = &zeroAnalogOutput,
+        .notifyMutation = &defaultNotifyMutation,
     },
     BlockEntityTypeDesc{
-        BlockEntityType::Piston,
-        "minecraft:piston",
-        BlockEntityFlags::HasCustomTicker | BlockEntityFlags::ClientSynced,
-        &createPiston,
-        &pistonSaveAdditional,
-        &pistonLoadAdditional,
-        &pistonPreRemove,
-        &pistonBuildUpdateTag,
-        &zeroAnalogOutput,
-        nullptr,
+        .type = BlockEntityType::Piston,
+        .id = "minecraft:piston",
+        .flags = BlockEntityFlags::HasCustomTicker |
+                 BlockEntityFlags::ClientSynced,
+        .create = &createPiston,
+        .saveAdditional = &pistonSaveAdditional,
+        .loadAdditional = &pistonLoadAdditional,
+        .preRemoveSideEffects = &pistonPreRemove,
+        .buildUpdateTag = [](const BlockEntity &be, nbt::Tag &out) {
+          pistonSaveAdditional(be, out);
+          return true;
+        },
+        .analogOutput = &zeroAnalogOutput,
+        .registerTicker = &pistonRegisterTicker,
+        .unregisterTicker = &pistonUnregisterTicker,
+        .onLoaded = [](BlockEntity &be) {
+          static_cast<PistonMovingBlockEntity &>(be).lastTicked = -1;
+        },
+        .notifyMutation = [](World &world, Pos pos) {
+          if (world.pistonEntityMutationObserver)
+            world.pistonEntityMutationObserver(pos);
+        },
+        .knownNbtFields = kPistonNbtFields,
     },
+    makeContainerDesc(BlockEntityType::Chest, "minecraft:chest",
+                      &createSimpleBlockEntity<ChestBlockEntity, false>, 2, 5,
+                      "Chest", "Large Chest"),
+    makeContainerDesc(BlockEntityType::TrappedChest, "minecraft:trapped_chest",
+                      &createSimpleBlockEntity<ChestBlockEntity, true>, 2, 5,
+                      "Trapped Chest", "Large Chest",
+                      &trappedChestOnOpenCountChanged, &trappedChestPreRemove),
+    makeContainerDesc(BlockEntityType::Barrel, "minecraft:barrel",
+                      &createSimpleBlockEntity<BarrelBlockEntity>, 2, 5,
+                      "Barrel", "Barrel", &barrelOnOpenCountChanged),
+    makeContainerDesc(BlockEntityType::Dispenser, "minecraft:dispenser",
+                      &createSimpleBlockEntity<DispenserBlockEntity, false>, 6,
+                      6, "Dispenser", "Dispenser"),
+    makeContainerDesc(BlockEntityType::Dropper, "minecraft:dropper",
+                      &createSimpleBlockEntity<DispenserBlockEntity, true>, 6,
+                      6, "Dropper", "Dropper"),
+    makeHopperDesc(),
     BlockEntityTypeDesc{
-        BlockEntityType::Chest,
-        "minecraft:chest",
-        blockEntityFlag(BlockEntityFlags::IsContainer),
-        &createChest,
-        &containerSaveAdditional,
-        &containerLoadAdditional,
-        &containerPreRemove,
-        &noUpdateTag,
-        &containerAnalogOutputFn,
-        nullptr,
-    },
-    BlockEntityTypeDesc{
-        BlockEntityType::TrappedChest,
-        "minecraft:trapped_chest",
-        blockEntityFlag(BlockEntityFlags::IsContainer),
-        &createTrappedChest,
-        &containerSaveAdditional,
-        &containerLoadAdditional,
-        &containerPreRemove,
-        &noUpdateTag,
-        &containerAnalogOutputFn,
-        nullptr,
-    },
-    BlockEntityTypeDesc{
-        BlockEntityType::Barrel,
-        "minecraft:barrel",
-        blockEntityFlag(BlockEntityFlags::IsContainer),
-        &createBarrel,
-        &containerSaveAdditional,
-        &containerLoadAdditional,
-        &containerPreRemove,
-        &noUpdateTag,
-        &containerAnalogOutputFn,
-        nullptr,
-    },
-    BlockEntityTypeDesc{
-        BlockEntityType::Dispenser,
-        "minecraft:dispenser",
-        blockEntityFlag(BlockEntityFlags::IsContainer),
-        &createDispenser,
-        &containerSaveAdditional,
-        &containerLoadAdditional,
-        &containerPreRemove,
-        &noUpdateTag,
-        &containerAnalogOutputFn,
-        nullptr,
-    },
-    BlockEntityTypeDesc{
-        BlockEntityType::Dropper,
-        "minecraft:dropper",
-        blockEntityFlag(BlockEntityFlags::IsContainer),
-        &createDropper,
-        &containerSaveAdditional,
-        &containerLoadAdditional,
-        &containerPreRemove,
-        &noUpdateTag,
-        &containerAnalogOutputFn,
-        nullptr,
-    },
-    BlockEntityTypeDesc{
-        BlockEntityType::Hopper,
-        "minecraft:hopper",
-        BlockEntityFlags::IsContainer | BlockEntityFlags::HasCustomTicker,
-        &createHopper,
-        &containerSaveAdditional,
-        &containerLoadAdditional,
-        &containerPreRemove,
-        &noUpdateTag,
-        &containerAnalogOutputFn,
-        nullptr,
-    },
-    BlockEntityTypeDesc{
-        BlockEntityType::Comparator,
-        "minecraft:comparator",
-        0,
-        &createComparator,
-        &comparatorSaveAdditional,
-        &comparatorLoadAdditional,
-        nullptr,
-        &noUpdateTag,
-        &comparatorAnalogOutputFn,
-        nullptr,
+        .type = BlockEntityType::Comparator,
+        .id = "minecraft:comparator",
+        .flags = blockEntityFlag(BlockEntityFlags::AutoEnsureOnPlace),
+        .create = [](Pos pos, const BlockState &state)
+            -> std::shared_ptr<BlockEntity> {
+          return std::make_shared<ComparatorBlockEntity>(pos, state, 0);
+        },
+        .saveAdditional = &comparatorSaveAdditional,
+        .loadAdditional = &comparatorLoadAdditional,
+        .buildUpdateTag = &noUpdateTag,
+        .analogOutput = [](World &, Pos, const BlockState &,
+                           const BlockEntity &be) {
+          return static_cast<const ComparatorBlockEntity &>(be).outputSignal;
+        },
+        .notifyMutation = &defaultNotifyMutation,
+        .knownNbtFields = kComparatorNbtFields,
     },
 };
 
 } // namespace
+
+namespace detail {
+void bindBlockEntityType(Block &block) {
+  if (&block == &Blocks::MOVING_PISTON)
+    block.blockEntityType_ = BlockEntityType::Piston;
+  else if (&block == &Blocks::TRAPPED_CHEST)
+    block.blockEntityType_ = BlockEntityType::TrappedChest;
+  else if (block.isChest())
+    block.blockEntityType_ = BlockEntityType::Chest;
+  else if (&block == &Blocks::BARREL)
+    block.blockEntityType_ = BlockEntityType::Barrel;
+  else if (&block == &Blocks::DISPENSER)
+    block.blockEntityType_ = BlockEntityType::Dispenser;
+  else if (&block == &Blocks::DROPPER)
+    block.blockEntityType_ = BlockEntityType::Dropper;
+  else if (&block == &Blocks::HOPPER)
+    block.blockEntityType_ = BlockEntityType::Hopper;
+  else if (&block == &Blocks::COMPARATOR)
+    block.blockEntityType_ = BlockEntityType::Comparator;
+  else
+    block.blockEntityType_ = BlockEntityType::Unknown;
+}
+} // namespace detail
 
 const BlockEntityTypeDesc &
 blockEntityTypeDesc(BlockEntityType type) noexcept {
@@ -527,25 +579,7 @@ BlockEntityType blockEntityTypeById(std::string_view id) noexcept {
 }
 
 BlockEntityType blockEntityTypeForBlock(const BlockState &state) noexcept {
-  if (state.isAir())
-    return BlockEntityType::Unknown;
-  if (state.is(Blocks::MOVING_PISTON))
-    return BlockEntityType::Piston;
-  if (state.is(Blocks::TRAPPED_CHEST))
-    return BlockEntityType::TrappedChest;
-  if (state.block().isChest())
-    return BlockEntityType::Chest;
-  if (state.is(Blocks::BARREL))
-    return BlockEntityType::Barrel;
-  if (state.is(Blocks::DISPENSER))
-    return BlockEntityType::Dispenser;
-  if (state.is(Blocks::DROPPER))
-    return BlockEntityType::Dropper;
-  if (state.is(Blocks::HOPPER))
-    return BlockEntityType::Hopper;
-  if (state.is(Blocks::COMPARATOR))
-    return BlockEntityType::Comparator;
-  return BlockEntityType::Unknown;
+  return state.block().blockEntityType();
 }
 
 nbt::Tag saveBlockEntityWithId(const BlockEntity &be) {
@@ -555,9 +589,7 @@ nbt::Tag saveBlockEntityWithId(const BlockEntity &be) {
     out.type = 10;
     if (!unk.rawId.empty())
       setCompoundField(out, "id", makeStringTag(unk.rawId));
-    setCompoundField(out, "x", makeIntTag(be.pos.x));
-    setCompoundField(out, "y", makeIntTag(be.pos.y));
-    setCompoundField(out, "z", makeIntTag(be.pos.z));
+    setPosFields(out, be.pos);
     return out;
   }
 
@@ -567,9 +599,7 @@ nbt::Tag saveBlockEntityWithId(const BlockEntity &be) {
     out = *be.extraNbt;
   out.type = 10;
   setCompoundField(out, "id", makeStringTag(std::string(desc.id)));
-  setCompoundField(out, "x", makeIntTag(be.pos.x));
-  setCompoundField(out, "y", makeIntTag(be.pos.y));
-  setCompoundField(out, "z", makeIntTag(be.pos.z));
+  setPosFields(out, be.pos);
   if (desc.saveAdditional)
     desc.saveAdditional(be, out);
   return out;
@@ -601,7 +631,7 @@ std::shared_ptr<BlockEntity> loadBlockEntityFromNbt(const nbt::Tag &tag,
     return nullptr;
   if (desc.loadAdditional)
     desc.loadAdditional(*be, tag);
-  captureExtraFields(*be, tag, knownFieldsForType(type));
+  captureExtraFields(*be, tag, desc.knownNbtFields);
   return be;
 }
 

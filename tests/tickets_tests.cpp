@@ -96,6 +96,18 @@ void constantsAndGenerationBoundaries() {
               !ticket_types::Unknown.doesSimulate() &&
               ticket_types::Unknown.canExpireIfUnloaded(),
           "ticket flag accessors follow exact bits");
+
+  for (const TicketType &expected : types) {
+    const TicketType *found = findTicketTypeByName(expected.name);
+    require(found != nullptr && *found == expected,
+            "findTicketTypeByName resolves every builtin TicketType");
+    const bool expectPersist = (expected == ticket_types::Forced ||
+                                expected == ticket_types::Portal);
+    require(found->persist() == expectPersist,
+            "persist() matches builtin persistent ticket types");
+  }
+  require(findTicketTypeByName("minecraft:nonexistent") == nullptr,
+          "unknown ticket type returns nullptr");
 }
 
 void storageRenewalExactRemovalAndSeparateSources() {

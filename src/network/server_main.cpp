@@ -824,14 +824,14 @@ int runServer(int argc, char **argv) {
       blockTagPacks.insert(blockTagPacks.end(), explicitBlockTagPacks.begin(),
                            explicitBlockTagPacks.end());
     };
-    auto configureDimensionOptions = [&](const DimensionStem &stem,
-                                         const std::vector<DimensionStem> &all) {
+    auto configureDimensionOptions =
+        [&](const DimensionStem &stem, const std::vector<DimensionStem> &all,
+            const worldgen::ChunkGenerator *generator = nullptr) {
       options.dimensionId = stem.id;
       options.dimensionTypeId =
           stem.type.id.empty() ? stem.typeId : stem.type.id;
-      options.seaLevel = (stem.id == "minecraft:the_nether")
-                             ? 32
-                             : ((stem.id == "minecraft:the_end") ? 0 : 63);
+      options.seaLevel =
+          generator ? generator->seaLevel() : stem.type.defaultSeaLevel;
       options.availableDimensions.clear();
       for (const auto &entry : all)
         options.availableDimensions.push_back(entry.id);
@@ -912,7 +912,8 @@ int runServer(int argc, char **argv) {
         throw ProtocolError("--ticketed-world has no region for " + targetDim);
       }
       configureDimensionOptions(primaryTicketedLevel->stem,
-                                worldSet->metadata().dimensions);
+                                worldSet->metadata().dimensions,
+                                primaryTicketedLevel->generator.get());
       World &pw = *primaryTicketedLevel->world;
       std::cout << "TICKETED_GAME_RULES advanceTime="
                 << worldSet->metadata().gameRules.advanceTime
@@ -1992,8 +1993,7 @@ int runServer(int argc, char **argv) {
         std::vector<PersistentTicketRecord> ticketRecords;
         ticketRecords.reserve(tickets.size());
         for (const auto &[position, ticket] : tickets)
-          if (ticket.type().name == ticket_types::Forced.name ||
-              ticket.type().name == ticket_types::Portal.name)
+          if (ticket.type().persist())
             ticketRecords.push_back({position.x, position.z,
                                      std::string(ticket.type().name),
                                      ticket.level(), ticket.ticksLeft()});

@@ -255,13 +255,11 @@ int computeSpreadDelay(World &world, Pos pos, const Fluid &self,
 }
 
 // Level.getGameRuleBooleanValue(WATER_SOURCE_CONVERSION / LAVA_SOURCE_CONVERSION).
-// The world owns the switches because vanilla reads them from the gamerules.
+// Dispatches virtually through Fluid::canConvertToSource (WaterFluid.java:77,
+// LavaFluid.java:198).
 bool fluidCanConvertToSource(World &world, const Fluid &self) {
-  if (self.isSame(Fluids::water()))
-    return world.waterSourceConversion;
-  if (self.isSame(Fluids::lava()))
-    return world.lavaSourceConversion;
-  return false;
+  return self.canConvertToSource(world.waterSourceConversion,
+                                 world.lavaSourceConversion);
 }
 
 // FlowingFluid.getSlopeDistance visits at most one cell beyond the registered
@@ -850,8 +848,8 @@ void requestFluidTick(World &world, Pos pos, const FluidState &fluid) {
 
 bool isWaterloggedHost(const BlockState &state) {
   // SimpleWaterloggedBlock declares the WATERLOGGED property; that declaration
-  // is what makes the block a LiquidBlockContainer here.
-  return state.hasProperty("waterlogged");
+  // is precomputed into BlockClassFlag::WaterloggedHost.
+  return state.block().isWaterloggedHost();
 }
 
 namespace {

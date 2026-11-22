@@ -191,6 +191,59 @@ int main() {
       require(fw.getBlock(gp.relative(Direction::East)).getView("west") == "low",
               "cobblestone wall connects to glass pane / bars");
     }
+
+    // 26.1 precomputed isRedstoneConductor & blocksMotion parity checks.
+    {
+      const auto checkParity = [&](const BlockState &s, bool expectCond,
+                                   bool expectMotion, const char *label) {
+        require(isRedstoneConductor(s) == stateIsRedstoneConductor(s),
+                (std::string(label) + ": isRedstoneConductor must match kStateBasicInfo").c_str());
+        require(blocksMotion(s) == stateBlocksMotion(s),
+                (std::string(label) + ": blocksMotion must match kStateBasicInfo").c_str());
+        require(isRedstoneConductor(s) == expectCond,
+                (std::string(label) + ": unexpected isRedstoneConductor").c_str());
+        require(blocksMotion(s) == expectMotion,
+                (std::string(label) + ": unexpected blocksMotion").c_str());
+      };
+
+      // Blocks.java:6772 pistonProperties().isRedstoneConductor(Blocks::never)
+      checkParity(Blocks::PISTON.defaultState().with("extended", "false"),
+                  false, true, "retracted piston");
+      checkParity(Blocks::PISTON.defaultState().with("extended", "true"),
+                  false, true, "extended piston");
+      checkParity(Blocks::STICKY_PISTON.defaultState().with("extended", "false"),
+                  false, true, "retracted sticky piston");
+      checkParity(Blocks::STICKY_PISTON.defaultState().with("extended", "true"),
+                  false, true, "extended sticky piston");
+      checkParity(Blocks::MOVING_PISTON.defaultState(),
+                  false, true, "moving piston");
+      // FenceGate has forceSolidOn() -> blocksMotion true even when open.
+      checkParity(Blocks::OAK_FENCE_GATE.defaultState().with("open", "false"),
+                  false, true, "closed fence gate");
+      checkParity(Blocks::OAK_FENCE_GATE.defaultState().with("open", "true"),
+                  false, true, "open fence gate");
+      // Glass, slime, honey, soul sand.
+      checkParity(Blocks::GLASS.defaultState(), false, true, "glass");
+      checkParity(Blocks::SLIME_BLOCK.defaultState(), true, true, "slime block");
+      checkParity(Blocks::HONEY_BLOCK.defaultState(), false, true, "honey block");
+      checkParity(Blocks::SOUL_SAND.defaultState(), true, true, "soul sand");
+      // Slabs: single non-conductor, double full-block conductor.
+      checkParity(Blocks::OAK_SLAB.defaultState().with("type", "bottom"),
+                  false, true, "bottom slab");
+      checkParity(Blocks::OAK_SLAB.defaultState().with("type", "top"),
+                  false, true, "top slab");
+      checkParity(Blocks::OAK_SLAB.defaultState().with("type", "double"),
+                  true, true, "double slab");
+      // BlockBehaviour.java:542: COBWEB has forceSolidOn but blocksMotion == false.
+      checkParity(Blocks::COBWEB.defaultState(), false, false, "cobweb");
+      require(blockMetadata(Blocks::COBWEB.defaultState()).forceSolid,
+              "cobweb retains forceSolid metadata");
+      // Snow has forceSolidOff -> blocksMotion == false for all layer counts.
+      checkParity(Blocks::SNOW.defaultState().with("layers", "1"),
+                  false, false, "snow layer 1");
+      checkParity(Blocks::SNOW.defaultState().with("layers", "8"),
+                  false, false, "snow layer 8");
+    }
     std::cout << "shape tests passed\n";
     return 0;
   } catch (const std::exception &e) {

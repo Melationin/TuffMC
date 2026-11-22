@@ -1,0 +1,481 @@
+#include "redstone/world/block/block.hpp"
+#include "redstone/core/shapes.hpp"
+#include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/block/rail.hpp"
+#include "redstone/world/block/redstone.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/fluid/fluid_flow.hpp"
+#include "redstone/world/level/engine.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+
+namespace redstone {
+namespace {
+
+// ---- entityInside ----
+void lavaEntityInside(World &world, Pos, const BlockState &, Entity &entity,
+                      InsideBlockEffectApplier &collector, bool) {
+  collector.apply(InsideBlockEffectType::LavaIgnite);
+  entity.lavaHurt(world);
+}
+
+template <int Damage>
+void fireEntityInside(World &world, Pos, const BlockState &, Entity &entity,
+                      InsideBlockEffectApplier &collector, bool) {
+  collector.apply(InsideBlockEffectType::FireIgnite);
+  entity.applyFireBlockEffect(world, static_cast<float>(Damage));
+}
+
+template <int Damage>
+void campfireEntityInside(World &world, Pos, const BlockState &state,
+                          Entity &entity, InsideBlockEffectApplier &, bool) {
+  if (litOf(state))
+    entity.hurt(world, DamageKind::Fire, static_cast<float>(Damage));
+}
+
+void waterCauldronEntityInside(World &, Pos, const BlockState &state, Entity &,
+                               InsideBlockEffectApplier &collector,
+                               bool isPrecise) {
+  if (isPrecise && propertyValue(state, PropertyKind::Level, 0) > 0)
+    collector.apply(InsideBlockEffectType::Extinguish);
+}
+
+void powderSnowEntityInside(World &world, Pos, const BlockState &state,
+                            Entity &entity, InsideBlockEffectApplier &collector,
+                            bool) {
+  if (!entity.isLiving() ||
+      entity.getInBlockState(world).is(Blocks::POWDER_SNOW)) {
+    entity.makeStuckInBlock(state, {0.9, 1.5, 0.9});
+  }
+  collector.apply(InsideBlockEffectType::Freeze);
+  collector.apply(InsideBlockEffectType::Extinguish);
+}
+
+void bubbleColumnEntityInside(World &world, Pos pos, const BlockState &state,
+                              Entity &entity, InsideBlockEffectApplier &,
+                              bool isPrecise) {
+  if (!isPrecise)
+    return;
+  const BlockState above = world.getBlock(pos.relative(Direction::Up));
+  const bool nothingAbove = collisionShape(above).empty() &&
+                            fluidStateOf(above).isEmpty() &&
+                            !isWaterloggedHost(above);
+  const bool dragDown = state.getView("drag") != "false";
+  if (nothingAbove)
+    entity.onAboveBubbleColumn(world, dragDown, pos);
+  else
+    entity.onInsideBubbleColumn(world, dragDown);
+}
+
+void endPortalEntityInside(World &world, Pos pos, const BlockState &,
+                           Entity &entity, InsideBlockEffectApplier &, bool) {
+  if (entity.canUsePortal(false) && !entity.isOnPortalCooldown()) {
+    entity.setPortalCooldown();
+    world.queuePortalTransfer(entity, pos);
+  }
+}
+
+template <void (*Fn)(World &, Pos, const BlockState &, Entity &)>
+void forwardEntityInside(World &world, Pos pos, const BlockState &state,
+                         Entity &entity, InsideBlockEffectApplier &, bool) {
+  Fn(world, pos, state, entity);
+}
+
+// ---- stepOn ----
+void slimeBlockStepOn(World &, Pos, const BlockState &, Entity &entity) {
+  if (!entity.isDiscrete() && std::abs(entity.deltaMovement.y) < 0.1) {
+    const double scale = 0.4 + std::abs(entity.deltaMovement.y) * 0.2;
+    entity.deltaMovement.x *= scale;
+    entity.deltaMovement.z *= scale;
+  }
+}
+
+// ---- fallOn ----
+void pointedDripstoneFallOn(World &world, Pos, const BlockState &state,
+                            Entity &entity, double fallDistance) {
+  if (state.getView("vertical_direction") == "up" &&
+      state.getView("thickness") == "tip") {
+    entity.causeFallDamage(world, fallDistance + 2.5, 2.0f,
+                           DamageKind::FallingStalactite);
+    return;
+  }
+  entity.causeFallDamage(world, fallDistance, 1.0f, DamageKind::Fall);
+}
+
+// ---- onProjectileHit ----
+int computeTargetRedstoneStrength(Direction face, Vec3 hitLocation) {
+  const auto frac = [](double v) { return v - std::floor(v); };
+  const double dx = std::abs(frac(hitLocation.x) - 0.5);
+  const double dy = std::abs(frac(hitLocation.y) - 0.5);
+  const double dz = std::abs(frac(hitLocation.z) - 0.5);
+  double dist = 0.0;
+  if (face == Direction::Up || face == Direction::Down)
+    dist = std::max(dx, dz);
+  else if (face == Direction::North || face == Direction::South)
+    dist = std::max(dx, dy);
+  else
+    dist = std::max(dy, dz);
+  const double scaled = std::clamp((0.5 - dist) / 0.5, 0.0, 1.0);
+  return std::max(1, static_cast<int>(std::ceil(15.0 * scaled)));
+}
+
+void targetProjectileHit(World &world, const BlockState &state,
+                         const BlockHitResult &hit, Projectile &projectile) {
+  const int power = computeTargetRedstoneStrength(hit.direction, hit.location);
+  if (!world.hasScheduledTick(hit.pos, state.block()))
+    targetHit(world, hit.pos, state, power, projectile.targetBlockPulseTicks());
+}
+
+void decoratedPotProjectileHit(World &world, const BlockState &,
+                               const BlockHitResult &hit,
+                               Projectile &projectile) {
+  world.setBlock(hit.pos, airState(), 3);
+  for (int i = 0; i < 4; ++i)
+    world.spawnItem(hit.pos, "minecraft:brick", 1);
+  world.log.push_back(
+      {"decorated_pot_shattered", hit.pos, projectile.typeName()});
+}
+
+void ignitableBlockProjectileHit(World &world, const BlockState &state,
+                                 const BlockHitResult &hit,
+                                 Projectile &projectile) {
+  if (projectile.isOnFire() && !litOf(state) &&
+      state.getView("waterlogged", "false") != "true") {
+    world.setBlock(hit.pos, state.with(PropertyKind::Lit, std::uint8_t{1}), 3);
+  }
+}
+
+void pointedDripstoneProjectileHit(World &world, const BlockState &state,
+                                   const BlockHitResult &hit,
+                                   Projectile &projectile) {
+  if (dynamic_cast<ThrownTrident *>(&projectile) &&
+      projectile.deltaMovement.length() > 0.6) {
+    for (const auto &drop : blockDrops(state))
+      world.spawnItem(hit.pos, drop.id, drop.count);
+    world.setBlock(hit.pos, airState(), 3);
+  }
+}
+
+// ---- onExplosionHit ----
+void defaultExplosionDestroy(World &world, Pos pos, const BlockState &state,
+                             const ExplosionHitContext &ctx) {
+  if (ctx.onDrop) {
+    for (const auto &drop : blockDrops(state))
+      ctx.onDrop(ctx.dropUserData, pos, drop);
+  }
+  world.setBlock(pos, airState(), 3);
+}
+
+template <auto TriggerFn>
+void triggerOrDestroyExplosionHit(World &world, Pos pos, const BlockState &state,
+                                  const ExplosionHitContext &ctx) {
+  if (ctx.interaction == ExplosionBlockInteraction::Destroy) {
+    defaultExplosionDestroy(world, pos, state, ctx);
+    return;
+  }
+  TriggerFn(world, pos, state);
+}
+
+void tntExplosionHit(World &world, Pos pos, const BlockState &,
+                     const ExplosionHitContext &ctx) {
+  if (ctx.interaction != ExplosionBlockInteraction::Destroy)
+    return;
+  world.setBlock(pos, airState(), 3);
+  if (world.tntExplodes) {
+    constexpr int fuse = 80;
+    const int randomized = world.random.nextInt(fuse / 4) + fuse / 8;
+    world.spawnPrimedTnt({pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5},
+                         randomized);
+  }
+}
+
+void leverExplosionTrigger(World &world, Pos pos, const BlockState &state) {
+  const BlockState next = state.with(
+      PropertyKind::Powered, poweredOf(state) ? std::uint8_t{0} : std::uint8_t{1});
+  world.setBlock(pos, next, 3);
+  const auto face = state.getView("face", "wall");
+  const Direction attached = face == "ceiling" ? Direction::Down
+                             : face == "floor" ? Direction::Up
+                                               : directionOf(state);
+  world.updateNeighborsAt(pos, next.name());
+  world.updateNeighborsAt(pos.relative(opposite(attached)), next.name());
+}
+
+void buttonExplosionTrigger(World &world, Pos pos, const BlockState &state) {
+  if (!poweredOf(state)) {
+    const BlockState next = state.with(PropertyKind::Powered, std::uint8_t{1});
+    world.setBlock(pos, next, 3);
+    world.updateNeighborsAt(pos, next.name());
+    world.scheduleTick(pos, next.block(),
+                       state.is(Blocks::STONE_BUTTON) ||
+                               state.is(Blocks::POLISHED_BLACKSTONE_BUTTON)
+                           ? 20
+                           : 30);
+  }
+}
+
+void openToggleExplosionTrigger(World &world, Pos pos, const BlockState &state) {
+  const bool wasOpen = propertyValue(state, PropertyKind::Open) != 0;
+  world.setBlock(
+      pos, state.with(PropertyKind::Open, wasOpen ? std::uint8_t{0} : std::uint8_t{1}),
+      3);
+}
+
+void doorExplosionTrigger(World &world, Pos pos, const BlockState &state) {
+  const std::uint8_t nextOpen =
+      propertyValue(state, PropertyKind::Open) != 0 ? 0 : 1;
+  world.setBlock(pos, state.with(PropertyKind::Open, nextOpen), 3);
+  const Pos otherHalf = state.getView("half", "lower") == "lower"
+                            ? pos.relative(Direction::Up)
+                            : pos.relative(Direction::Down);
+  const BlockState otherState = world.getBlock(otherHalf);
+  if (otherState.sameBlock(state))
+    world.setBlock(otherHalf, otherState.with(PropertyKind::Open, nextOpen), 3);
+}
+
+// ---- handlePrecipitation ----
+bool shouldFillCauldron(World &world, Precipitation precipitation) {
+  if (precipitation == Precipitation::Rain)
+    return world.random.nextFloat() < 0.05f;
+  if (precipitation == Precipitation::Snow)
+    return world.random.nextFloat() < 0.1f;
+  return false;
+}
+
+void emptyCauldronHandlePrecipitation(World &world, Pos pos, const BlockState &,
+                                      Precipitation precipitation) {
+  if (!shouldFillCauldron(world, precipitation))
+    return;
+  if (precipitation == Precipitation::Rain)
+    world.setBlock(pos, Blocks::WATER_CAULDRON.defaultState(), 3);
+  else if (precipitation == Precipitation::Snow)
+    world.setBlock(pos, Blocks::POWDER_SNOW_CAULDRON.defaultState(), 3);
+}
+
+template <Precipitation Expected>
+void layeredCauldronHandlePrecipitation(World &world, Pos pos,
+                                        const BlockState &state,
+                                        Precipitation precipitation) {
+  if (precipitation != Expected)
+    return;
+  const int level =
+      static_cast<int>(propertyValue(state, PropertyKind::Level, 1));
+  if (level < 3 && shouldFillCauldron(world, precipitation)) {
+    world.setBlock(
+        pos, state.with(PropertyKind::Level, static_cast<std::uint8_t>(level + 1)),
+        3);
+  }
+}
+
+} // namespace
+
+namespace detail {
+void bindEntityBlockBehaviours(Block &block) {
+  auto &e = block.entityBehaviours_;
+
+  // entityInside
+  if (&block == &Blocks::LAVA) {
+    e.entityInside = &lavaEntityInside;
+  } else if (&block == &Blocks::FIRE) {
+    e.entityInside = &fireEntityInside<1>;
+  } else if (&block == &Blocks::SOUL_FIRE) {
+    e.entityInside = &fireEntityInside<2>;
+  } else if (&block == &Blocks::CAMPFIRE) {
+    e.entityInside = &campfireEntityInside<1>;
+  } else if (&block == &Blocks::SOUL_CAMPFIRE) {
+    e.entityInside = &campfireEntityInside<2>;
+  } else if (&block == &Blocks::WATER_CAULDRON) {
+    e.entityInside = &waterCauldronEntityInside;
+  } else if (&block == &Blocks::POWDER_SNOW) {
+    e.entityInside = &powderSnowEntityInside;
+  } else if (&block == &Blocks::COBWEB) {
+    e.entityInside = [](World &, Pos, const BlockState &s, Entity &ent,
+                        InsideBlockEffectApplier &, bool) {
+      ent.makeStuckInBlock(s, {0.25, 0.05, 0.25});
+    };
+  } else if (&block == &Blocks::SWEET_BERRY_BUSH) {
+    e.entityInside = [](World &, Pos, const BlockState &s, Entity &ent,
+                        InsideBlockEffectApplier &, bool) {
+      if (ent.isLiving())
+        ent.makeStuckInBlock(s, {0.8, 0.75, 0.8});
+    };
+  } else if (&block == &Blocks::CACTUS) {
+    e.entityInside = [](World &w, Pos, const BlockState &, Entity &ent,
+                        InsideBlockEffectApplier &, bool) {
+      ent.hurt(w, DamageKind::Generic, 1.0f);
+    };
+  } else if (&block == &Blocks::BUBBLE_COLUMN) {
+    e.entityInside = &bubbleColumnEntityInside;
+  } else if (&block == &Blocks::NETHER_PORTAL) {
+    e.entityInside = [](World &, Pos p, const BlockState &, Entity &ent,
+                        InsideBlockEffectApplier &, bool) {
+      if (ent.canUsePortal(false))
+        ent.setAsInsidePortal(p);
+    };
+  } else if (&block == &Blocks::END_PORTAL) {
+    e.entityInside = &endPortalEntityInside;
+  } else if (&block == &Blocks::DETECTOR_RAIL) {
+    e.entityInside = &forwardEntityInside<railEntityInside>;
+  } else if (&block == &Blocks::HOPPER) {
+    e.entityInside = &forwardEntityInside<hopperEntityInside>;
+  } else if (block.isPressurePlate()) {
+    e.entityInside = &forwardEntityInside<pressurePlateEntityInside>;
+  } else if (&block == &Blocks::TRIPWIRE) {
+    e.entityInside = &forwardEntityInside<tripWireEntityInside>;
+  }
+
+  // stepOn
+  if (&block == &Blocks::SLIME_BLOCK) {
+    e.stepOn = &slimeBlockStepOn;
+  } else if (&block == &Blocks::REDSTONE_ORE ||
+             &block == &Blocks::DEEPSLATE_REDSTONE_ORE) {
+    e.stepOn = &redstoneOreStepOn;
+  }
+
+  // fallOn & updateEntityMovementAfterFallOn
+  if (&block == &Blocks::SLIME_BLOCK) {
+    e.fallOn = [](World &w, Pos, const BlockState &, Entity &ent, double d) {
+      ent.causeFallDamage(w, d, ent.isDiscrete() ? 1.0f : 0.0f,
+                          DamageKind::Fall);
+    };
+    e.updateEntityMovementAfterFallOn = [](World &, Entity &ent) {
+      if (ent.isDiscrete())
+        ent.deltaMovement.y = 0.0;
+      else if (ent.deltaMovement.y < 0.0)
+        ent.deltaMovement.y = -ent.deltaMovement.y * 0.8;
+    };
+  } else if (&block == &Blocks::HAY_BLOCK) {
+    e.fallOn = [](World &w, Pos, const BlockState &, Entity &ent, double d) {
+      ent.causeFallDamage(w, d, 0.2f, DamageKind::Fall);
+    };
+  } else if (block.isBed()) {
+    e.fallOn = [](World &w, Pos, const BlockState &, Entity &ent, double d) {
+      ent.causeFallDamage(w, d, 0.5f, DamageKind::Fall);
+    };
+  } else if (&block == &Blocks::POINTED_DRIPSTONE) {
+    e.fallOn = &pointedDripstoneFallOn;
+  }
+
+  // onProjectileHit
+  if (&block == &Blocks::TARGET) {
+    e.onProjectileHit = &targetProjectileHit;
+  } else if (&block == &Blocks::BELL) {
+    e.onProjectileHit = [](World &w, const BlockState &,
+                           const BlockHitResult &hit, Projectile &proj) {
+      w.log.push_back({"bell_ring", hit.pos, proj.typeName()});
+    };
+  } else if (&block == &Blocks::CHORUS_FLOWER) {
+    e.onProjectileHit = [](World &w, const BlockState &,
+                           const BlockHitResult &hit, Projectile &proj) {
+      w.setBlock(hit.pos, airState(), 3);
+      w.log.push_back({"chorus_flower_broken", hit.pos, proj.typeName()});
+    };
+  } else if (&block == &Blocks::DECORATED_POT) {
+    e.onProjectileHit = &decoratedPotProjectileHit;
+  } else if (&block == &Blocks::TNT) {
+    e.onProjectileHit = [](World &w, const BlockState &,
+                           const BlockHitResult &hit, Projectile &proj) {
+      if (proj.isOnFire())
+        w.primeTntBlock(hit.pos);
+    };
+  } else if (&block == &Blocks::CAMPFIRE || &block == &Blocks::SOUL_CAMPFIRE ||
+             block.isCandle()) {
+    e.onProjectileHit = &ignitableBlockProjectileHit;
+  } else if (&block == &Blocks::POINTED_DRIPSTONE) {
+    e.onProjectileHit = &pointedDripstoneProjectileHit;
+  }
+
+  // onExplosionHit
+  if (&block == &Blocks::TNT) {
+    e.onExplosionHit = &tntExplosionHit;
+  } else if (&block == &Blocks::LEVER) {
+    e.onExplosionHit = &triggerOrDestroyExplosionHit<leverExplosionTrigger>;
+  } else if (block.isButton()) {
+    e.onExplosionHit = &triggerOrDestroyExplosionHit<buttonExplosionTrigger>;
+  } else if (block.isFenceGate() ||
+             (block.isTrapdoor() && &block != &Blocks::IRON_TRAPDOOR)) {
+    e.onExplosionHit = &triggerOrDestroyExplosionHit<openToggleExplosionTrigger>;
+  } else if (block.isDoor() && &block != &Blocks::IRON_DOOR) {
+    e.onExplosionHit = &triggerOrDestroyExplosionHit<doorExplosionTrigger>;
+  } else if (&block == &Blocks::BELL) {
+    e.onExplosionHit = &triggerOrDestroyExplosionHit<+[](World &w, Pos pos,
+                                                          const BlockState &) {
+      w.log.push_back({"bell_ring", pos, "wind_charge"});
+    }>;
+  } else if (block.isCandle()) {
+    e.onExplosionHit = &triggerOrDestroyExplosionHit<+[](World &w, Pos pos,
+                                                          const BlockState &s) {
+      if (litOf(s))
+        w.setBlock(pos, s.with(PropertyKind::Lit, std::uint8_t{0}), 3);
+    }>;
+  }
+
+  // handlePrecipitation
+  if (&block == &Blocks::CAULDRON) {
+    e.handlePrecipitation = &emptyCauldronHandlePrecipitation;
+  } else if (&block == &Blocks::WATER_CAULDRON) {
+    e.handlePrecipitation = &layeredCauldronHandlePrecipitation<Precipitation::Rain>;
+  } else if (&block == &Blocks::POWDER_SNOW_CAULDRON) {
+    e.handlePrecipitation = &layeredCauldronHandlePrecipitation<Precipitation::Snow>;
+  }
+}
+} // namespace detail
+
+void Block::entityInside(World &world, Pos pos, const BlockState &state,
+                         Entity &entity, InsideBlockEffectApplier &applier,
+                         bool isPrecise) const {
+  if (entityBehaviours_.entityInside)
+    entityBehaviours_.entityInside(world, pos, state, entity, applier,
+                                   isPrecise);
+}
+
+void Block::stepOn(World &world, Pos pos, const BlockState &state,
+                   Entity &entity) const {
+  if (entityBehaviours_.stepOn)
+    entityBehaviours_.stepOn(world, pos, state, entity);
+}
+
+void Block::fallOn(World &world, Pos pos, const BlockState &state,
+                   Entity &entity, double fallDistance) const {
+  if (entityBehaviours_.fallOn) {
+    entityBehaviours_.fallOn(world, pos, state, entity, fallDistance);
+    return;
+  }
+  entity.causeFallDamage(world, fallDistance, 1.0f, DamageKind::Fall);
+}
+
+void Block::updateEntityMovementAfterFallOn(World &world,
+                                            Entity &entity) const {
+  if (entityBehaviours_.updateEntityMovementAfterFallOn) {
+    entityBehaviours_.updateEntityMovementAfterFallOn(world, entity);
+    return;
+  }
+  entity.deltaMovement.y = 0.0;
+}
+
+void Block::onProjectileHit(World &world, const BlockState &state,
+                            const BlockHitResult &hit,
+                            Projectile &projectile) const {
+  if (entityBehaviours_.onProjectileHit)
+    entityBehaviours_.onProjectileHit(world, state, hit, projectile);
+}
+
+void Block::onExplosionHit(World &world, Pos pos, const BlockState &state,
+                           const ExplosionHitContext &ctx) const {
+  if (entityBehaviours_.onExplosionHit) {
+    entityBehaviours_.onExplosionHit(world, pos, state, ctx);
+    return;
+  }
+  if (ctx.interaction == ExplosionBlockInteraction::Destroy)
+    defaultExplosionDestroy(world, pos, state, ctx);
+}
+
+void Block::handlePrecipitation(World &world, Pos pos, const BlockState &state,
+                                Precipitation precipitation) const {
+  if (entityBehaviours_.handlePrecipitation)
+    entityBehaviours_.handlePrecipitation(world, pos, state, precipitation);
+}
+
+} // namespace redstone

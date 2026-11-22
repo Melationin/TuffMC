@@ -120,13 +120,9 @@ Aabb spawnAabb(const EntityType &type, double x, double y, double z) {
 }
 
 float spawnDimensionsScale(const EntityType &type) {
-  // TODO(S-4): S-0 的 `EntityType` 元数据表还没有 `spawnDimensionsScale` 列；等它加入后
-  // 删除这里的硬编码，改读元数据（当前只有下面两条覆写，行为已与 26.1 一致）。
-  // EntityType.java:644 / 856：只有 Slime 与 MagmaCube 调用了
-  // `.spawnDimensionsScale(4.0F)`，其余实体保持 Builder 默认的 1.0F。
-  if (type.name == "minecraft:slime" || type.name == "minecraft:magma_cube")
-    return 4.0f;
-  return 1.0f;
+  // 单一事实源：读取 `MobTypeSpec::spawnDimensionsScale`（26.1 仅 Slime 与 MagmaCube 为 4.0F，其余为 1.0F）。
+  const MobTypeSpec *spec = findMobTypeSpec(type.name);
+  return spec ? spec->spawnDimensionsScale : 1.0f;
 }
 
 Pos getTopNonCollidingPos(const WorldGenRegion &region, const EntityType &type,

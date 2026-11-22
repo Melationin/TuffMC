@@ -559,6 +559,9 @@ public:
   // `BlockGetter.traverseBlocks` 射线步进统计计数器（用途同上：量化射线裁剪调用次数与探测格数）。
   std::uint64_t clipCalls = 0;
   std::uint64_t clipCells = 0;
+  // 仅用于差分测试：关闭爆炸的栈上 2-bit 网格快路径，强制逐格读取区段缓存。
+  // 默认 false；开关只影响读取路径，射线消耗的随机数与判定结果必须完全一致。
+  bool disableExplosionGrid = false;
   // 对应 `PistonMovingBlockEntity` 的 `ThreadLocal` `NOCLIP` 守卫。
   // 置位期间，运动方向匹配的移动活塞在碰撞查询中对被推动实体忽略其已移动状态的碰撞形状。
   std::optional<Direction> pistonNoClip;
@@ -824,14 +827,10 @@ private:
   static decltype(auto) visitSectionStorage(StoragePtr *base, Fn &&fn) {
     return redstone::visitSectionStorage(base, std::forward<Fn>(fn));
   }
+  // BlockSection::get 已是不带 switch 的内联实现（2 的幂位宽 + 64 位字打包），
+  // 这里直接转发，避免碰撞/支撑面热路径对每格做一次 visitSectionStorage 分派。
   static BlockState::Id readSectionCell(const Section &sec, int cell) noexcept {
-    if (!sec.storage)
-      return sec.single;
-    return visitSectionStorage(
-        sec.storage.get(),
-        [c = static_cast<std::size_t>(cell)](const auto *blk) {
-          return blk->palette[blk->indexAt(c)];
-        });
+    return sec.get(cell);
   }
   // World 区块别名：真实定义位于 chunk_map.hpp 的 WorldChunk。
   using Chunk = WorldChunk;
@@ -879,6 +878,12 @@ private:
     int x = 0;
     int z = 0;
   };
+  // BiomeManager.obfuscateSeed 的 SHA-256 结果按世界种子缓存一次。原版只在服务器
+  // 启动时算一次并把 long 传给所有 Level 复用（26.1 MinecraftServer.java:460），
+  // 而不是每次 getBiome 重算。
+  mutable bool biomeZoomSeedValid_ = false;
+  mutable std::uint64_t biomeZoomSeedSource_ = 0;
+  mutable std::int64_t biomeZoomSeed_ = 0;
   mutable BlockReadCache blockReadCache_;
   std::unique_ptr<ChunkMap> chunkMap_;
   void invalidateChunkCaches(std::uint64_t key,
@@ -986,6 +991,7 @@ private:
       const std::shared_ptr<BlockEntity> &entity);
   void installLoadedBlockEntity(Chunk &chunk,
                                 std::shared_ptr<BlockEntity> entity);
+  void clearChunkBlockEntities(Chunk &chunk);
   bool installManagedChunk(
       int x, int z, std::shared_ptr<Chunk> chunk,
       const std::vector<ScheduledTick> &blockTicks,
@@ -1025,6 +1031,7 @@ private:
     std::uint64_t key = 0;
     std::uint32_t generation = 0;
     float resistance = 0.0f;
+    std::uint32_t stateId = 0;
     bool air = true;
     bool fluid = false;
     bool loaded = false;

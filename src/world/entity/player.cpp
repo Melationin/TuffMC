@@ -8,8 +8,7 @@
 namespace redstone {
 
 bool isBedBlock(const BlockState &state) {
-  const std::string_view name = state.name();
-  return name.size() > 4 && name.substr(name.size() - 4) == "_bed";
+  return state.block().isBed();
 }
 
 void PlayerFoodData::add(int nutrition, float saturation) {
@@ -199,17 +198,7 @@ void ServerPlayer::touchNearbyEntities(World &world) {
   for (Entity *e : nearby) {
     if (!e || e->isRemoved())
       continue;
-    if (auto *item = dynamic_cast<ItemEntity *>(e)) {
-      item->playerTouch(world, *this);
-    } else if (auto *xp = dynamic_cast<ExperienceOrb *>(e)) {
-      if (takeXpDelay > 0 || xp->xpValue <= 0)
-        continue;
-      takeXpDelay = 2;
-      totalExperience += xp->xpValue;
-      if (world.entityTakenObserver)
-        world.entityTakenObserver(id, xp->id, 1);
-      xp->discard();
-    }
+    e->playerTouch(world, *this);
   }
 }
 
@@ -228,16 +217,6 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   } else if (!isSleeping()) {
     setPose(Pose::Standing);
     refreshDimensions();
-  }
-  if (onGroundNow && !isSteppingCarefully()) {
-    const Pos below{static_cast<int>(std::floor(pos.x)),
-                    static_cast<int>(std::floor(pos.y - 0.2)),
-                    static_cast<int>(std::floor(pos.z))};
-    const BlockState state = world.getBlock(below);
-    if (state.is(Blocks::REDSTONE_ORE) ||
-        state.is(Blocks::DEEPSLATE_REDSTONE_ORE)) {
-      redstoneOreStepOn(world, below, state, *this);
-    }
   }
   applyEffectsFromBlocks(world, prev, pos);
   touchNearbyEntities(world);
@@ -272,24 +251,14 @@ void ServerPlayer::tick(World &world) {
     }
   }
 
-  if (onGround && !isSteppingCarefully()) {
-    const Pos below = getOnPosLegacy(world);
-    const BlockState state = world.getBlock(below);
-    if (state.is(Blocks::REDSTONE_ORE) ||
-        state.is(Blocks::DEEPSLATE_REDSTONE_ORE)) {
-      redstoneOreStepOn(world, below, state, *this);
-    }
-  }
-
   // ServerPlayer driven externally by client packets skips passive wander
   // unless non-zero impulse/velocity is active (e.g. knockback/riding).
   if (hurtMarked || !isPassenger()) {
     if (deltaMovement.lengthSqr() > 1.0e-7) {
       travel(world, {static_cast<double>(xxa), static_cast<double>(yya),
                      static_cast<double>(zza)});
-    } else {
-      applyEffectsFromBlocks(world);
     }
+    applyEffectsFromBlocks(world);
   }
   if (!isSpectator())
     pushEntities(world);

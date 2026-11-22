@@ -48,9 +48,6 @@ nbt::Tag integerTag(int value) {
   tag.number = value;
   return tag;
 }
-bool sign(const std::string &id) {
-  return id.ends_with("_sign") || id.ends_with("_hanging_sign");
-}
 bool anvil(const std::string &id) {
   return id == "minecraft:anvil" || id == "minecraft:chipped_anvil" ||
          id == "minecraft:damaged_anvil";
@@ -175,7 +172,7 @@ LitematicImport loadLitematic(const nbt::Tag &root,
       if (id >= palette.size())
         throw nbt::Error("invalid litematic palette index");
       auto block = palette[id];
-      if (sign(block.name())) {
+      if (block.block().isSign()) {
         ++result.skippedSigns;
         continue;
       }
@@ -247,7 +244,9 @@ LitematicImport loadLitematic(const nbt::Tag &root,
         ++result.skippedSignBlockEntities;
         continue;
       }
-      if (id != "minecraft:piston" && !isContainerEntityTypeId(id)) {
+      const BlockEntityType beType = blockEntityTypeById(id);
+      if (beType != BlockEntityType::Piston &&
+          !isContainerBlockEntityType(beType)) {
         if (!options.substituteUnsupported)
           throw nbt::Error("unsupported schematic block entity: " + id);
         ++result.skippedUnsupportedBlockEntities;

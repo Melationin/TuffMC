@@ -78,6 +78,8 @@ bool stateIsRedstoneConductor(const BlockState &state) {
          (kStateBasicInfo[state.id()].flags & 4u) != 0;
 }
 bool blocksMotion(const BlockState &state) {
+  if (state.isSchemaState())
+    return stateBlocksMotion(state);
   if (blockMetadata(state).forceSolid || state.block().isFenceGate())
     return true;
   // TODO: forceSolidOff has no registered user yet.
@@ -413,31 +415,7 @@ BlockState computeStairShape(World &w, Pos p, const BlockState &s,
 } // namespace
 
 bool isIronBarsBlock(const BlockState &s) {
-  const Block *b = &s.block();
-  return b == &Blocks::IRON_BARS || b == &Blocks::GLASS_PANE ||
-         b == &Blocks::WHITE_STAINED_GLASS_PANE ||
-         b == &Blocks::ORANGE_STAINED_GLASS_PANE ||
-         b == &Blocks::MAGENTA_STAINED_GLASS_PANE ||
-         b == &Blocks::LIGHT_BLUE_STAINED_GLASS_PANE ||
-         b == &Blocks::YELLOW_STAINED_GLASS_PANE ||
-         b == &Blocks::LIME_STAINED_GLASS_PANE ||
-         b == &Blocks::PINK_STAINED_GLASS_PANE ||
-         b == &Blocks::GRAY_STAINED_GLASS_PANE ||
-         b == &Blocks::LIGHT_GRAY_STAINED_GLASS_PANE ||
-         b == &Blocks::CYAN_STAINED_GLASS_PANE ||
-         b == &Blocks::PURPLE_STAINED_GLASS_PANE ||
-         b == &Blocks::BLUE_STAINED_GLASS_PANE ||
-         b == &Blocks::BROWN_STAINED_GLASS_PANE ||
-         b == &Blocks::GREEN_STAINED_GLASS_PANE ||
-         b == &Blocks::RED_STAINED_GLASS_PANE ||
-         b == &Blocks::BLACK_STAINED_GLASS_PANE ||
-         b == &Blocks::COPPER_BARS || b == &Blocks::EXPOSED_COPPER_BARS ||
-         b == &Blocks::WEATHERED_COPPER_BARS ||
-         b == &Blocks::OXIDIZED_COPPER_BARS ||
-         b == &Blocks::WAXED_COPPER_BARS ||
-         b == &Blocks::WAXED_EXPOSED_COPPER_BARS ||
-         b == &Blocks::WAXED_WEATHERED_COPPER_BARS ||
-         b == &Blocks::WAXED_OXIDIZED_COPPER_BARS;
+  return s.block().isIronBars();
 }
 
 bool isExceptionForConnection(const BlockState &s) {

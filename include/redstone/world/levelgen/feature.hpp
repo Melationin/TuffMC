@@ -188,6 +188,36 @@ struct PlacementContext {
   std::unique_ptr<BiomeManager> biomeManager;
 };
 
+enum class TrunkPlacerKind : std::uint8_t {
+  Straight,
+  Fancy,
+  Cherry,
+  UpwardsBranching,
+  Bending,
+  Forking,
+  DarkOak,
+  Giant,
+  MegaJungle,
+};
+
+enum class FoliagePlacerKind : std::uint8_t {
+  Blob,
+  Bush,
+  Fancy,
+  Spruce,
+  Pine,
+  MegaPine,
+  Jungle,
+  MegaJungle,
+  Acacia,
+  DarkOak,
+  Cherry,
+  RandomSpread,
+};
+
+std::optional<TrunkPlacerKind> parseTrunkPlacerKind(std::string_view id) noexcept;
+std::optional<FoliagePlacerKind> parseFoliagePlacerKind(std::string_view id) noexcept;
+
 struct ConfiguredFeature {
   enum class Kind : std::uint8_t {
     Ore,
@@ -306,7 +336,7 @@ struct ConfiguredFeature {
     BlockStateProvider foliageProvider;
     BlockStateProvider dirtProvider;
     std::shared_ptr<BlockStateProvider> belowTrunkProvider;
-    std::string trunkPlacerType = "minecraft:straight_trunk_placer";
+    TrunkPlacerKind trunkPlacer = TrunkPlacerKind::Straight;
     int baseHeight = 4;
     int heightRandA = 2;
     int heightRandB = 0;
@@ -323,7 +353,7 @@ struct ConfiguredFeature {
     std::string trunkCanGrowThroughTag;
     std::vector<std::string> trunkCanGrowThroughIds;
 
-    std::string foliagePlacerType = "minecraft:blob_foliage_placer";
+    FoliagePlacerKind foliagePlacer = FoliagePlacerKind::Blob;
     IntProvider foliageRadius;
     IntProvider foliageOffset;
     int foliageHeight = 3;

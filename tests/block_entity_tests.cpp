@@ -1,6 +1,7 @@
 #include "redstone/world/block/entity/block_entity.hpp"
 #include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/block/redstone.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/level/engine.hpp"
@@ -485,11 +486,165 @@ void testProtocolBlockEntitySync(const std::filesystem::path &assetsDir) {
 }
 #endif
 
+void testBlockEntityTypeDescHooksAndMetadata() {
+  // 1. O(1) Block::blockEntityType() parity with blockEntityTypeForBlock().
+  struct BlockTypeCase {
+    const Block *block;
+    BlockEntityType expected;
+  };
+  const BlockTypeCase cases[] = {
+      {&Blocks::MOVING_PISTON, BlockEntityType::Piston},
+      {&Blocks::CHEST, BlockEntityType::Chest},
+      {&Blocks::COPPER_CHEST, BlockEntityType::Chest},
+      {&Blocks::WAXED_OXIDIZED_COPPER_CHEST, BlockEntityType::Chest},
+      {&Blocks::TRAPPED_CHEST, BlockEntityType::TrappedChest},
+      {&Blocks::BARREL, BlockEntityType::Barrel},
+      {&Blocks::DISPENSER, BlockEntityType::Dispenser},
+      {&Blocks::DROPPER, BlockEntityType::Dropper},
+      {&Blocks::HOPPER, BlockEntityType::Hopper},
+      {&Blocks::COMPARATOR, BlockEntityType::Comparator},
+      {&Blocks::AIR, BlockEntityType::Unknown},
+      {&Blocks::CAVE_AIR, BlockEntityType::Unknown},
+      {&Blocks::SMOOTH_STONE, BlockEntityType::Unknown},
+      {&Blocks::REDSTONE_WIRE, BlockEntityType::Unknown},
+  };
+  for (const auto &c : cases) {
+    assert(c.block->blockEntityType() == c.expected);
+    assert(blockEntityTypeForBlock(c.block->defaultState()) == c.expected);
+  }
+
+  // 2. isContainerBlockEntityType parity with BlockEntityTypeDesc::isContainer.
+  for (std::uint8_t raw = 0; raw < static_cast<std::uint8_t>(BlockEntityType::Count);
+       ++raw) {
+    const auto t = static_cast<BlockEntityType>(raw);
+    assert(isContainerBlockEntityType(t) == blockEntityTypeDesc(t).isContainer());
+  }
+
+  // 3. Dedicated save/load hooks: Hopper writes/reads TransferCooldown while
+  // generic Chest save/load does not.
+  const auto &chestDesc = blockEntityTypeDesc(BlockEntityType::Chest);
+  const auto &trappedDesc = blockEntityTypeDesc(BlockEntityType::TrappedChest);
+  const auto &barrelDesc = blockEntityTypeDesc(BlockEntityType::Barrel);
+  const auto &dispenserDesc = blockEntityTypeDesc(BlockEntityType::Dispenser);
+  const auto &dropperDesc = blockEntityTypeDesc(BlockEntityType::Dropper);
+  const auto &hopperDesc = blockEntityTypeDesc(BlockEntityType::Hopper);
+  const auto &pistonDesc = blockEntityTypeDesc(BlockEntityType::Piston);
+  const auto &compDesc = blockEntityTypeDesc(BlockEntityType::Comparator);
+
+  assert(hopperDesc.saveAdditional != chestDesc.saveAdditional);
+  assert(hopperDesc.loadAdditional != chestDesc.loadAdditional);
+  assert(trappedDesc.preRemoveSideEffects != chestDesc.preRemoveSideEffects);
+  assert(trappedDesc.onOpenCountChanged != nullptr);
+  assert(barrelDesc.onOpenCountChanged != nullptr);
+  assert(chestDesc.onOpenCountChanged == nullptr);
+  assert(hopperDesc.registerTicker != nullptr);
+  assert(hopperDesc.unregisterTicker != nullptr);
+  assert(hopperDesc.onBlockStateUpdated != nullptr);
+  assert(pistonDesc.registerTicker != nullptr);
+  assert(pistonDesc.unregisterTicker != nullptr);
+  assert(pistonDesc.onLoaded != nullptr);
+  assert(!pistonDesc.autoEnsureOnPlace());
+  assert(chestDesc.autoEnsureOnPlace());
+  assert(compDesc.autoEnsureOnPlace());
+
+  auto chest = std::make_shared<ChestBlockEntity>(Pos{1, 64, 1}, false);
+  chest->setItem(0, itemStack("minecraft:stone", 2));
+  const nbt::Tag chestSaved = saveBlockEntityWithId(*chest);
+  assert(chestSaved.get("Items") != nullptr);
+  assert(chestSaved.get("TransferCooldown") == nullptr);
+
+  auto hopper = std::make_shared<HopperBlockEntity>(Pos{2, 64, 1});
+  hopper->cooldownTime = 7;
+  hopper->setItem(0, itemStack("minecraft:diamond", 1));
+  const nbt::Tag hopperSaved = saveBlockEntityWithId(*hopper);
+  assert(hopperSaved.get("TransferCooldown") != nullptr);
+  assert(hopperSaved.get("TransferCooldown")->number == 7);
+  auto hopperLoaded = blockEntityCast<HopperBlockEntity>(loadBlockEntityFromNbt(
+      hopperSaved, Blocks::HOPPER.defaultState().with("facing", "east")));
+  assert(hopperLoaded != nullptr);
+  assert(hopperLoaded->cooldownTime == 7);
+  assert(hopperLoaded->facing == Direction::East);
+
+  // 4. Container menu descriptors on BlockEntityTypeDesc.
+  assert(chestDesc.menuTypeId(27) == 2 && chestDesc.menuTypeId(54) == 5);
+  assert(chestDesc.menuTitle(27) == "Chest" &&
+         chestDesc.menuTitle(54) == "Large Chest");
+  assert(trappedDesc.menuTypeId(27) == 2 && trappedDesc.menuTypeId(54) == 5);
+  assert(trappedDesc.menuTitle(27) == "Trapped Chest" &&
+         trappedDesc.menuTitle(54) == "Large Chest");
+  assert(barrelDesc.menuTypeId(27) == 2 && barrelDesc.menuTitle(27) == "Barrel");
+  assert(dispenserDesc.menuTypeId(9) == 6 &&
+         dispenserDesc.menuTitle(9) == "Dispenser");
+  assert(dropperDesc.menuTypeId(9) == 6 &&
+         dropperDesc.menuTitle(9) == "Dropper");
+  assert(hopperDesc.menuTypeId(5) == 16 &&
+         hopperDesc.menuTitle(5) == "Item Hopper");
+  assert(pistonDesc.menuTypeId(27) == -1 && pistonDesc.menuTitle(27).empty());
+  assert(compDesc.menuTypeId(27) == -1 && compDesc.menuTitle(27).empty());
+
+  // 5. TrappedChest pre-remove neighbor update vs regular Chest NOT firing
+  // trapped-chest neighbor updates on removeContainerEntity.
+  World world;
+  world.loadChunk(0, 0);
+  world.loadChunk(1, 1);
+
+  // Regular chest above a QC-primed dispenser: removeContainerEntity(notify=true)
+  // must NOT trigger a trapped-chest neighbor update on the dispenser below.
+  const Pos regChestPos{4, 65, 4};
+  const Pos regBudPos{4, 64, 4};
+  world.setBlock(regChestPos, Blocks::CHEST.defaultState(), 3);
+  world.rawSetBlock(regBudPos,
+                    Blocks::DISPENSER.defaultState().with("triggered", "false"));
+  world.rawSetBlock({5, 65, 4}, Blocks::REDSTONE_BLOCK.defaultState());
+  world.removeContainerEntity(regChestPos, false, true);
+  assert(world.getBlock(regBudPos).getView("triggered") == "false");
+
+  // Trapped chest in the exact same geometry: removeContainerEntity(notify=true)
+  // dispatches trappedChestPreRemove and updates neighbors at pos and pos.below().
+  const Pos trapChestPos{10, 65, 4};
+  const Pos trapBudPos{10, 64, 4};
+  world.setBlock(trapChestPos, Blocks::TRAPPED_CHEST.defaultState(), 3);
+  world.rawSetBlock(trapBudPos,
+                    Blocks::DISPENSER.defaultState().with("triggered", "false"));
+  world.rawSetBlock({11, 65, 4}, Blocks::REDSTONE_BLOCK.defaultState());
+  world.removeContainerEntity(trapChestPos, false, true);
+  assert(world.getBlock(trapBudPos).getView("triggered") == "true");
+
+  // 6. Barrel open state toggle via BlockEntityTypeDesc::onOpenCountChanged.
+  const Pos barrelPos{6, 65, 10};
+  world.setBlock(barrelPos, Blocks::BARREL.defaultState(), 3);
+  assert(!openOf(world.getBlock(barrelPos)));
+  containerUpdateOpenCount(world, barrelPos, world.getBlock(barrelPos), +1);
+  assert(openOf(world.getBlock(barrelPos)));
+  containerUpdateOpenCount(world, barrelPos, world.getBlock(barrelPos), -1);
+  assert(!openOf(world.getBlock(barrelPos)));
+
+  // 7. Analog output signal dispatch via Block -> BlockEntityTypeDesc::analogOutput.
+  const Pos analogChestPos{2, 65, 10};
+  world.setBlock(analogChestPos, Blocks::CHEST.defaultState(), 3);
+  auto analogChest = world.getBlockEntity<ChestBlockEntity>(analogChestPos);
+  assert(analogChest != nullptr);
+  assert(hasAnalogOutputSignal(world.getBlock(analogChestPos)));
+  assert(comparatorAnalogOutput(world, analogChestPos,
+                                world.getBlock(analogChestPos),
+                                Direction::North) == 0);
+  analogChest->setItem(0, itemStack("minecraft:stone", 64));
+  assert(comparatorAnalogOutput(world, analogChestPos,
+                                world.getBlock(analogChestPos),
+                                Direction::North) == 1);
+  // Missing BE safely returns 0.
+  world.removeBlockEntity(analogChestPos);
+  assert(comparatorAnalogOutput(world, analogChestPos,
+                                world.getBlock(analogChestPos),
+                                Direction::North) == 0);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   testDescriptorsAndCast();
   testWorldLifecycleAndFlags256();
+  testBlockEntityTypeDescHooksAndMetadata();
 #ifdef REDSTONE_HAVE_PROTOCOL
   if (argc < 2) {
     std::cerr << "missing protocol775 assets directory argument\n";

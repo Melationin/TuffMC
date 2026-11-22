@@ -14,68 +14,20 @@
 
 namespace redstone {
 
-// 容器方块实体类型标识：用于在无 RTTI 开销下区分容器种类、槽位容量及 NBT 类型名。
-enum class ContainerKind : std::uint8_t {
-  Chest = 0,
-  TrappedChest = 1,
-  Barrel = 2,
-  Dispenser = 3,
-  Dropper = 4,
-  Hopper = 5,
-};
-
-constexpr BlockEntityType
-containerKindToBlockEntityType(ContainerKind kind) noexcept {
-  switch (kind) {
-  case ContainerKind::Chest:
-    return BlockEntityType::Chest;
-  case ContainerKind::TrappedChest:
-    return BlockEntityType::TrappedChest;
-  case ContainerKind::Barrel:
-    return BlockEntityType::Barrel;
-  case ContainerKind::Dispenser:
-    return BlockEntityType::Dispenser;
-  case ContainerKind::Dropper:
-    return BlockEntityType::Dropper;
-  case ContainerKind::Hopper:
-    return BlockEntityType::Hopper;
-  }
-  return BlockEntityType::Chest;
-}
-
-constexpr std::optional<ContainerKind>
-blockEntityTypeToContainerKind(BlockEntityType type) noexcept {
-  switch (type) {
-  case BlockEntityType::Chest:
-    return ContainerKind::Chest;
-  case BlockEntityType::TrappedChest:
-    return ContainerKind::TrappedChest;
-  case BlockEntityType::Barrel:
-    return ContainerKind::Barrel;
-  case BlockEntityType::Dispenser:
-    return ContainerKind::Dispenser;
-  case BlockEntityType::Dropper:
-    return ContainerKind::Dropper;
-  case BlockEntityType::Hopper:
-    return ContainerKind::Hopper;
-  default:
-    return std::nullopt;
-  }
-}
-
+class Item;
+struct DispenserBlockEntity;
 struct HopperBlockEntity;
 
 // 容器方块实体的基础状态（对应原版 RandomizableContainerBlockEntity 子集）。
 // 维护类似 Lithium 的 modCount 与惰性槽位摘要缓存，避免未修改的容器在空/满判断或
 // 比较器信号查询时反复线性扫描；同时在槽位变动或容器被移除时唤醒已注册的休眠漏斗观察者。
 struct ContainerBlockEntity : BlockEntity {
-  explicit ContainerBlockEntity(ContainerKind kind, Pos pos, int slotCount);
+  explicit ContainerBlockEntity(BlockEntityType type, Pos pos, int slotCount);
 
-  static constexpr bool matchesType(BlockEntityType t) noexcept {
+  static bool matchesType(BlockEntityType t) noexcept {
     return isContainerBlockEntityType(t);
   }
 
-  ContainerKind kind;
   std::vector<ItemStack> items;
   std::uint64_t modCount = 1;
   int openCount = 0;
@@ -115,8 +67,8 @@ private:
 // 箱子/陷阱箱方块实体（固定 27 槽）。
 struct ChestBlockEntity final : ContainerBlockEntity {
   explicit ChestBlockEntity(Pos pos, bool trapped = false)
-      : ContainerBlockEntity(trapped ? ContainerKind::TrappedChest
-                                     : ContainerKind::Chest,
+      : ContainerBlockEntity(trapped ? BlockEntityType::TrappedChest
+                                     : BlockEntityType::Chest,
                              pos, 27) {}
 
   static constexpr bool matchesType(BlockEntityType t) noexcept {
@@ -127,7 +79,7 @@ struct ChestBlockEntity final : ContainerBlockEntity {
 // 木桶方块实体（固定 27 槽）。
 struct BarrelBlockEntity final : ContainerBlockEntity {
   explicit BarrelBlockEntity(Pos pos)
-      : ContainerBlockEntity(ContainerKind::Barrel, pos, 27) {}
+      : ContainerBlockEntity(BlockEntityType::Barrel, pos, 27) {}
 
   static constexpr bool matchesType(BlockEntityType t) noexcept {
     return t == BlockEntityType::Barrel;
@@ -137,8 +89,8 @@ struct BarrelBlockEntity final : ContainerBlockEntity {
 // 发射器/投掷器方块实体（固定 9 槽）。
 struct DispenserBlockEntity final : ContainerBlockEntity {
   explicit DispenserBlockEntity(Pos pos, bool dropper = false)
-      : ContainerBlockEntity(dropper ? ContainerKind::Dropper
-                                     : ContainerKind::Dispenser,
+      : ContainerBlockEntity(dropper ? BlockEntityType::Dropper
+                                     : BlockEntityType::Dispenser,
                              pos, 9) {}
 
   static constexpr bool matchesType(BlockEntityType t) noexcept {
@@ -180,21 +132,33 @@ static_assert(!std::is_polymorphic_v<BarrelBlockEntity>);
 static_assert(!std::is_polymorphic_v<DispenserBlockEntity>);
 static_assert(!std::is_polymorphic_v<HopperBlockEntity>);
 
-// 容器方块分类与 NBT 实体类型标识辅助函数。
+// 容器方块分类辅助函数。
 bool isAnyChestBlock(const BlockState &state);
 bool canChestsConnect(const BlockState &a, const BlockState &b);
-std::optional<ContainerKind> containerKindForState(const BlockState &state);
-std::string_view containerEntityTypeId(ContainerKind kind);
-bool isContainerEntityTypeId(std::string_view id);
-std::shared_ptr<ContainerBlockEntity>
-makeContainerEntityForState(const BlockState &state, Pos pos);
 
-// 世界生命周期集成接口：由 World::setBlock、World::tick 与 World::unloadChunk 调用。
+// 世界生命周期集成接口：由方块放置回调、存档导入与 World::tick 调用。
 void ensureContainerBlockEntity(World &world, Pos pos, const BlockState &state);
-void preRemoveContainerSideEffects(World &world, Pos pos,
-                                   const BlockState &oldState, bool dropItems);
 void dropContainerContents(World &world, Pos pos, ContainerBlockEntity &entity);
 void tickContainerBlockEntities(World &world);
+
+// 发射器物品行为注册表（对应原版 `DispenserBlock.DISPENSER_REGISTRY` 与
+// `DispenseItemBehavior`）：按 `const Item *`（内部扁平表按 `Item::id()` 索引）
+// 零运行时字符串匹配地派发；未注册物品回退到 `defaultDispenseItemBehavior`。
+struct DispenseSource {
+  World &world;
+  Pos pos;
+  BlockState state;
+  Direction facing;
+  DispenserBlockEntity &entity;
+  int slot;
+};
+using DispenseItemBehaviorFn = ItemStack (*)(const DispenseSource &source,
+                                             const Item &item,
+                                             ItemStack stack);
+DispenseItemBehaviorFn lookupDispenseBehavior(const Item *item) noexcept;
+bool hasCustomDispenseBehavior(const Item *item) noexcept;
+ItemStack defaultDispenseItemBehavior(const DispenseSource &source,
+                                      const Item &item, ItemStack stack);
 
 // 容器方块状态查询与界面辅助函数（支持大箱子双端合并逻辑）。
 int containerComparatorSignal(World &world, Pos pos, const BlockState &state);

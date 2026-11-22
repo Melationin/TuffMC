@@ -1,0 +1,398 @@
+#include "redstone/world/chunk/local_section_cache.hpp"
+#include "redstone/world/block/block.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/living_entity.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace redstone;
+
+[[noreturn]] void fail(const std::string &message) {
+  throw std::runtime_error(message);
+}
+
+std::string cellName(int x, int y, int z) {
+  return "(" + std::to_string(x) + "," + std::to_string(y) + "," +
+         std::to_string(z) + ")";
+}
+
+void loadChunks(World &world, int from, int to) {
+  for (int cx = from; cx <= to; ++cx)
+    for (int cz = from; cz <= to; ++cz)
+      world.loadChunk(cx, cz);
+}
+
+int floorInt(double value) { return static_cast<int>(std::floor(value)); }
+
+// 局部区段缓存必须与 World 的权威读取逐格一致：跨区块边界、负坐标、世界上下边界，
+// 以及未加载区块（World 同样视为空气）。窗口外必须回退到 World 而不是读到窗口
+// 边界的陈旧值。
+void readParityAcrossChunkBoundaries() {
+  World world;
+  loadChunks(world, -1, 1);
+  world.setBlock({-1, -64, -1}, Blocks::STONE.defaultState(), 0);
+  world.setBlock({0, -64, 0}, Blocks::WATER.defaultState(), 0);
+  world.setBlock({15, -40, 15}, Blocks::GLASS.defaultState(), 0);
+  world.setBlock({16, -40, 0}, Blocks::STONE_SLAB.defaultState(), 0);
+  world.setBlock({-16, -34, 16}, Blocks::STONE.defaultState(), 0);
+  world.setBlock({0, 40, 0}, Blocks::STONE.defaultState(), 0);
+  world.setBlock({0, 319, 0}, Blocks::STONE.defaultState(), 0);
+
+  // 窗口锚在 (-1, minY, -1) 所在区段：2x2x2 个区段 = x/z [-16,16)、y [-64,-33)。
+  const LocalSectionCache<2, 2, 2> cache(world, -1, world.minY(), -1);
+  for (int x = -16; x < 16; ++x) {
+    for (int z = -16; z < 16; ++z) {
+      for (int y = world.minY(); y < -32; ++y) {
+        if (!cache.contains(x, y, z))
+          fail("window must contain " + cellName(x, y, z));
+        const BlockState::Id expected = world.getBlock({x, y, z}).id();
+        if (cache.getStateId(x, y, z) != expected)
+          fail("cached state differs at " + cellName(x, y, z));
+        if (cache.getBlock(x, y, z).id() != expected)
+          fail("cached block differs at " + cellName(x, y, z));
+        const bool worldLoaded = world.loadedSectionAt({x, y, z}) != nullptr;
+        if (cache.isLoaded(x, y, z) != worldLoaded)
+          fail("cached loaded flag differs at " + cellName(x, y, z));
+      }
+    }
+  }
+
+  // 窗口外（含世界外与未加载区块）一律回退到 World。
+  const int outside[][3] = {{16, -40, 0},    // 相邻区段：石板
+                            {-17, -40, 0},   // 相邻区段：越界 X
+                            {0, -40, 16},    // 相邻区段：越界 Z
+                            {0, -33, 0},     // 相邻区段：越界 Y
+                            {-16, -34, 16},  // 越界 Z 的实心方块
+                            {0, 40, 0},      // 世界中部实心方块
+                            {0, 319, 0},     // 世界顶部实心方块
+                            {0, -65, 0},     // 世界底部之下
+                            {0, 320, 0},     // 世界顶部之上
+                            {200, 0, 200}};  // 未加载区块
+  for (const auto &cell : outside) {
+    const int x = cell[0], y = cell[1], z = cell[2];
+    const BlockState::Id expected = world.getBlock({x, y, z}).id();
+    if (cache.getStateId(x, y, z) != expected)
+      fail("fallback state differs at " + cellName(x, y, z));
+  }
+  if (cache.getStateId(16, -40, 0) == 0)
+    fail("fallback must read the slab outside the window");
+  if (cache.getStateId(0, 40, 0) == 0)
+    fail("fallback must read the stone outside the window");
+}
+
+// isAllAirInBox 以区段为粒度，只保证保守：返回 true 时必须确实全空气；
+// 对整区段对齐的盒子则与逐格暴力判定完全一致。窗口外必须保守返回 false
+// （宁可走慢路径，也绝不能把实心方块当成空气而让实体穿透或让爆炸射线穿过）。
+void allAirInBoxIsSoundAndSectionExact() {
+  World world;
+  loadChunks(world, -1, 1);
+  world.setBlock({15, -40, 15}, Blocks::STONE.defaultState(), 0);
+  world.setBlock({-16, -34, -16}, Blocks::STONE.defaultState(), 0);
+  world.setBlock({0, 40, 0}, Blocks::STONE.defaultState(), 0);
+
+  const LocalSectionCache<2, 2, 2> cache(world, -1, world.minY(), -1);
+  if (cache.isAllAir())
+    fail("window with non-air sections must not report all air");
+
+  auto bruteAllAir = [&](int x0, int y0, int z0, int x1, int y1, int z1) {
+    for (int x = x0; x <= x1; ++x)
+      for (int y = y0; y <= y1; ++y)
+        for (int z = z0; z <= z1; ++z)
+          if (!world.getBlock({x, y, z}).isAir())
+            return false;
+    return true;
+  };
+  auto checkSound = [&](int x0, int y0, int z0, int x1, int y1, int z1) {
+    if (cache.isAllAirInBox(x0, y0, z0, x1, y1, z1) &&
+        !bruteAllAir(x0, y0, z0, x1, y1, z1))
+      fail("all-air answer must never hide a non-air block");
+  };
+  auto checkExact = [&](int x0, int y0, int z0, int x1, int y1, int z1) {
+    const bool cached = cache.isAllAirInBox(x0, y0, z0, x1, y1, z1);
+    if (cached != bruteAllAir(x0, y0, z0, x1, y1, z1))
+      fail("section-aligned all-air answer disagrees with the world");
+  };
+
+  // 任意子盒：只要求单侧可靠。
+  checkSound(-16, -64, -16, -1, -49, 15);
+  checkSound(0, -64, 0, 15, -33, 15);
+  checkSound(-16, -34, -16, -1, -34, -1);
+  checkSound(-16, -64, -16, 15, -33, 15);
+  // 整区段对齐的盒子：逐格一致。
+  checkExact(-16, -64, -16, -1, -49, -1);
+  checkExact(0, -64, 0, 15, -64, 15);
+  checkExact(0, -48, 0, 15, -33, 15);
+  checkExact(-16, -48, -16, -1, -33, -1);
+  // 窗口外：保守 false。
+  if (cache.isAllAirInBox(-16, -64, -16, 16, -40, 16))
+    fail("out-of-window box must conservatively report non-air");
+  if (cache.isAllAirInBox(-16, -64, -16, 15, -32, 15))
+    fail("out-of-window box must conservatively report non-air");
+  if (cache.isAllAirInBox(-16, -64, 0, 15, -40, 30))
+    fail("out-of-window box must conservatively report non-air");
+  // 反向区间视为空盒。
+  if (!cache.isAllAirInBox(0, -64, 0, -1, -64, 0))
+    fail("inverted box must be all air");
+
+  // 完全未加载的区域：整窗口视为空气，与 World 一致。
+  const LocalSectionCache<2, 2, 2> unloaded(world, 400, 0, 400);
+  if (!unloaded.isAllAir())
+    fail("unloaded window must be all air");
+  if (!unloaded.isAllAirInBox(400, 0, 400, 431, 31, 431))
+    fail("unloaded window box must be all air");
+  if (unloaded.getStateId(400, 0, 400) != 0)
+    fail("unloaded window cell must read air");
+}
+
+// 爆炸的 2-bit 网格（center ± kSide/2）必须整体落在 4x4x4 区段窗口内：否则网格
+// 边缘几列会静默回退到 loadedSectionAt 的哈希查找（此前的窗口起点取自 cacheReach
+// = 10，导致 center-12..center-11 两列落在窗口外）。
+void explosionGridStaysInsideSectionCacheWindow() {
+  World world;
+  loadChunks(world, -3, 4);
+
+  constexpr int kSide = 24;        // Explosion2BitCache::kSide
+  constexpr double kRadius = 4.0;  // 允许构建 2-bit 网格的最大半径
+  const double blockReach =
+      (std::floor((kRadius * 1.300001) / 0.22500001) + 2.0) * 0.3;
+  const double cacheReach =
+      std::max({blockReach, kRadius * 2.0 + 2.0, kSide / 2.0});
+
+  const Vec3 centers[] = {{26.5, 60.5, 8.5},
+                          {-3.2, -20.5, -17.9},
+                          {8.5, 100.5, 8.5},
+                          {47.5, 60.5, -33.5}};
+  for (const Vec3 &center : centers) {
+    const Aabb window{center.x - cacheReach, center.y - cacheReach,
+                      center.z - cacheReach, center.x + cacheReach,
+                      center.y + cacheReach, center.z + cacheReach};
+    const LocalSectionCache<4, 4, 4> cache =
+        LocalSectionCache<4, 4, 4>::fromBox(world, window);
+    const int x0 = floorInt(center.x) - kSide / 2;
+    const int y0 = floorInt(center.y) - kSide / 2;
+    const int z0 = floorInt(center.z) - kSide / 2;
+    for (int x = x0; x < x0 + kSide; ++x)
+      for (int y = y0; y < y0 + kSide; ++y)
+        for (int z = z0; z < z0 + kSide; ++z)
+          if (!cache.contains(x, y, z))
+            fail("2-bit grid cell " + cellName(x, y, z) +
+                 " falls outside the section cache window");
+    if (!cache.isAllAirInBox(x0, y0, z0, x0 + kSide - 1, y0 + kSide - 1,
+                             z0 + kSide - 1))
+      fail("2-bit grid box must be evaluated inside the section cache window");
+  }
+
+  // 负向对照：修复前的公式只看射线/实体可达范围（radius=4 时为 10），必须漏掉
+  // 2-bit 网格的最小两列；否则说明本用例不具区分力。
+  const double staleReach = std::max(blockReach, kRadius * 2.0 + 2.0);
+  if (staleReach >= kSide / 2.0)
+    fail("negative control: stale reach unexpectedly covers the grid");
+  const Vec3 staleCenter{26.5, 60.5, 8.5};
+  const Aabb staleWindow{staleCenter.x - staleReach, staleCenter.y - staleReach,
+                         staleCenter.z - staleReach, staleCenter.x + staleReach,
+                         staleCenter.y + staleReach, staleCenter.z + staleReach};
+  const LocalSectionCache<4, 4, 4> staleCache =
+      LocalSectionCache<4, 4, 4>::fromBox(world, staleWindow);
+  const int staleX0 = floorInt(staleCenter.x) - kSide / 2;
+  if (staleCache.contains(staleX0, floorInt(staleCenter.y),
+                          floorInt(staleCenter.z)) ||
+      staleCache.contains(staleX0 + 1, floorInt(staleCenter.y),
+                          floorInt(staleCenter.z)))
+    fail("negative control: the pre-fix window unexpectedly covers the grid edge");
+}
+
+class ProbeEntity final : public Entity {
+public:
+  ProbeEntity() : Entity("minecraft:player") {}
+  float maxUpStep() const override { return 0.0f; }
+  bool canBeCollidedWith() const override { return false; }
+  EntityDimensions getDimensions(Pose p) const override {
+    return Entity::getDimensions(p);
+  }
+  void tick(World &world) override { (void)world; }
+};
+
+// 实体碰撞的“全空气直接返回”依赖跨区块的区段窗口：如果窗口只填了起点所在区块，
+// 实体就会直接穿过区块边界另一侧的实心方块。
+void collideSeesAcrossChunkBoundaries() {
+  World world;
+  loadChunks(world, 0, 1);
+  auto probe = std::make_shared<ProbeEntity>();
+  world.addEntity(probe);
+
+  // 实体横跨 x=16 的区块边界，实心方块位于区块 1。
+  probe->setPos(15.8, 64.0, 0.5);
+  if (!(probe->boundingBox().maxX > 16.0))
+    fail("probe must straddle the chunk border");
+  probe->move(world, MoverType::Self, {0.0, -1.0, 0.0});
+  if (std::abs(probe->position.y - 63.0) > 1.0e-6)
+    fail("all-air fall must keep the full movement");
+
+  world.setBlock({16, 63, 0}, Blocks::STONE.defaultState(), 0);
+  probe->setPos(15.8, 64.0, 0.5);
+  probe->move(world, MoverType::Self, {0.0, -1.0, 0.0});
+  if (std::abs(probe->position.y - 64.0) > 1.0e-6)
+    fail("block across the chunk border must stop the fall");
+
+  // 反过来：实体主体在区块 1（碰撞盒 15.75..16.35），方块在区块 0。
+  probe->setPos(16.05, 64.0, 0.5);
+  world.setBlock({16, 63, 0}, Blocks::AIR.defaultState(), 0);
+  world.setBlock({15, 63, 0}, Blocks::STONE.defaultState(), 0);
+  probe->move(world, MoverType::Self, {0.0, -1.0, 0.0});
+  if (std::abs(probe->position.y - 64.0) > 1.0e-6)
+    fail("block on the near chunk side must stop the fall");
+
+  // 水平方向同样不能穿透边界另一侧的方块。
+  probe->setPos(15.5, 64.0, 0.5);
+  world.setBlock({15, 63, 0}, Blocks::AIR.defaultState(), 0);
+  world.setBlock({16, 64, 0}, Blocks::STONE.defaultState(), 0);
+  probe->move(world, MoverType::Self, {1.0, 0.0, 0.0});
+  if (probe->position.x > 15.8 + 1.0e-6 || !probe->horizontalCollision)
+    fail("horizontal movement across the chunk border must be blocked");
+
+  world.setBlock({16, 64, 0}, Blocks::AIR.defaultState(), 0);
+  const double blockedX = probe->position.x;
+  probe->move(world, MoverType::Self, {1.0, 0.0, 0.0});
+  if (std::abs(probe->position.x - blockedX - 1.0) > 1.0e-6)
+    fail("all-air horizontal movement must keep the full movement");
+}
+
+// 开/关 2-bit 网格必须得到完全相同的爆炸结果：方块状态、破坏计数与实体伤害。
+// 网格只把逐格读取换成栈上分类，不能改变射线消耗的随机数、命中判定或视野比例。
+void explosionGridMatchesSlowPath() {
+  struct Result {
+    std::vector<BlockState::Id> blocks;
+    std::uint64_t destroyed = 0;
+    std::uint64_t probes = 0;
+    float health = 0.0f;
+  };
+  auto run = [](bool disableGrid) {
+    Result result;
+    World world;
+    world.setSeed(0x5EEDu); // 两次运行共用同一随机流
+    loadChunks(world, -1, 1);
+    // 确定性地形：石块地板、石块/台阶/水墙，以及爆炸中心与受击实体之间的遮挡墙。
+    for (int x = -8; x <= 24; ++x)
+      for (int z = -8; z <= 24; ++z)
+        world.setBlock({x, 60, z}, Blocks::STONE.defaultState(), 0);
+    for (int x = 2; x <= 14; ++x) {
+      world.setBlock({x, 63, 2}, Blocks::STONE.defaultState(), 0);
+      world.setBlock({x, 63, 14}, Blocks::STONE_SLAB.defaultState(), 0);
+      world.setBlock({x, 64, 14}, Blocks::WATER.defaultState(), 0);
+      world.setBlock({x, 63, 8},
+                     (x % 3 == 0) ? Blocks::GLASS.defaultState()
+                                  : Blocks::AIR.defaultState(),
+                     0);
+    }
+    for (int x = 6; x <= 10; ++x)
+      for (int y = 62; y <= 63; ++y)
+        world.setBlock({x, y, 10}, Blocks::STONE.defaultState(), 0);
+    auto victim = std::make_shared<LivingEntity>("minecraft:armor_stand");
+    victim->setPos({8.5, 61.0, 11.0});
+    world.addEntity(victim);
+    world.disableExplosionGrid = disableGrid;
+    world.explode(nullptr, {8.5, 62.0, 8.5}, 4.0f, false);
+    for (int x = 0; x <= 16; ++x)
+      for (int y = 58; y <= 68; ++y)
+        for (int z = 0; z <= 16; ++z)
+          result.blocks.push_back(world.getBlock({x, y, z}).id());
+    result.destroyed = world.explosionStats.destroyed;
+    result.probes = world.explosionStats.probes;
+    result.health = victim->health();
+    return result;
+  };
+
+  const Result fast = run(false);
+  const Result slow = run(true);
+  if (fast.blocks != slow.blocks)
+    fail("2-bit grid changes the exploded block set");
+  if (fast.destroyed != slow.destroyed)
+    fail("2-bit grid changes the destroyed count");
+  if (fast.health != slow.health)
+    fail("2-bit grid changes the entity damage");
+  // 开关必须真的生效，否则上面的比较没有区分力。
+  if (!(fast.probes < slow.probes))
+    fail("grid toggle did not take effect (probe counts are equal)");
+}
+// 窗口建好之后再写方块（含调色板扩容）也必须立即可见：逐格读现读 storage/nonEmpty；
+// isAllAir* 只把“构造时已知非空气”的区段位当保守提示，其余区段一律现读。
+void readsStayLiveAcrossWritesAndGrowth() {
+  World world;
+  loadChunks(world, -1, 1);
+  const int y = world.minY() + 8;
+  const int sectionY = world.minY() >> 4;
+
+  const LocalSectionCache<2, 2, 2> cache(world, -1, world.minY(), -1);
+  if (!cache.isAllAir())
+    fail("fresh window must be all air");
+  if (!cache.isAllAirInBox(0, y, 0, 0, y, 0))
+    fail("fresh window box must be all air");
+  if (world.sectionStorageBitsForTest(0, sectionY, 0) != 0)
+    fail("empty section must not own storage");
+
+  // 1) 构造之后的写入：逐格读和摘要都要翻转。
+  world.setBlock({0, y, 0}, Blocks::STONE.defaultState(), 0);
+  if (cache.getStateId(0, y, 0) != Blocks::STONE.defaultState().id())
+    fail("cached read must see a block written after the window was built");
+  if (cache.isAllAir())
+    fail("isAllAir must see a block written after the window was built");
+  if (cache.isAllAirInBox(0, y, 0, 0, y, 0))
+    fail("isAllAirInBox must see a block written after the window was built");
+  // 同一区段里另一格（区段粒度，按设计保守为 false），以及另一区段的空格。
+  if (cache.isAllAirInBox(8, y, 8, 8, y, 8))
+    fail("isAllAirInBox is section-granular and must report the written section");
+  if (!cache.isAllAirInBox(8, y, -8, 8, y, -8))
+    fail("untouched section must stay all air");
+
+  // 2) 调色板扩容（1 -> 2 -> 4 bit）期间窗口读仍返回最新状态。
+  const BlockState expected[] = {Blocks::STONE.defaultState(),
+                                 Blocks::GLASS.defaultState(),
+                                 Blocks::DIRT.defaultState(),
+                                 Blocks::STONE_SLAB.defaultState(),
+                                 Blocks::WATER.defaultState()};
+  for (int i = 0; i < 5; ++i)
+    world.setBlock({i, y, 0}, expected[i], 0);
+  const std::uint8_t grownBits =
+      world.sectionStorageBitsForTest(0, sectionY, 0);
+  if (grownBits < 4)
+    fail("palette must have grown past single-digit widths in this case");
+  for (int i = 0; i < 5; ++i)
+    if (cache.getStateId(i, y, 0) != expected[i].id())
+      fail("cached read must survive palette growth at x=" +
+           std::to_string(i));
+
+  // 3) 构造时已有方块的窗口：删空之后逐格读立即变空气；isAllAir 现读为 true，
+  //    而区段位提示让 isAllAirInBox 保守返回 false（文档化语义，安全方向）。
+  const LocalSectionCache<2, 2, 2> solid(world, -1, world.minY(), -1);
+  if (solid.isAllAir())
+    fail("window built on non-air sections must not be all air");
+  for (int i = 0; i < 5; ++i)
+    world.setBlock({i, y, 0}, Blocks::AIR.defaultState(), 0);
+  if (solid.getStateId(3, y, 0) != 0)
+    fail("cached read must see removals made after the window was built");
+  if (!solid.isAllAir())
+    fail("isAllAir must see removals made after the window was built");
+  if (solid.isAllAirInBox(3, y, 0, 3, y, 0))
+    fail("section-level hint must stay conservative after removals");
+  if (!solid.isAllAirInBox(-16, y, -16, -16, y, -16))
+    fail("untouched section must still report all air");
+}
+} // namespace
+
+int main() {
+  readParityAcrossChunkBoundaries();
+  allAirInBoxIsSoundAndSectionExact();
+  explosionGridStaysInsideSectionCacheWindow();
+  collideSeesAcrossChunkBoundaries();
+  explosionGridMatchesSlowPath();
+  readsStayLiveAcrossWritesAndGrowth();
+  return 0;
+}

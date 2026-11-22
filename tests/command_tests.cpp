@@ -790,6 +790,20 @@ void difficultyGameRuleGameModeSummonCommands() {
   require(dispatcher.run("summon zombie", adminSrc, ctx) == 1,
           "summon zombie at source position executes");
   require(world.entities.size() == 2, "both summoned mobs added to world");
+  require(dispatcher.run("summon minecraft:chest_minecart 6 64 6", adminSrc,
+                         ctx) == 1,
+          "summon chest_minecart via centralized factory");
+  require(dispatcher.run("summon bamboo_raft 7 64 7", adminSrc, ctx) == 1,
+          "summon bamboo_raft short ID via centralized factory");
+  require(dispatcher.run("summon minecraft:spectral_arrow 8 64 8", adminSrc,
+                         ctx) == 1,
+          "summon spectral_arrow via centralized factory");
+  require(dispatcher.run("summon minecraft:player 9 64 9", adminSrc, ctx) == 0,
+          "summon player rejected");
+  require(dispatcher.run("summon minecraft:area_effect_cloud 9 64 9", adminSrc,
+                         ctx) == 0,
+          "summon unmodeled entity rejected");
+  require(world.entities.size() == 5, "all valid summoned entities added");
 }
 } // namespace
 

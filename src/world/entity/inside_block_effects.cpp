@@ -268,105 +268,6 @@ bool collidedAlongVector(const Aabb &fromBox, Vec3 vector,
                  inflated.maxY, inflated.maxZ});
 }
 
-void applyBlockEntityInside(World &world, Pos pos, const BlockState &state,
-                            Entity &entity,
-                            InsideBlockEffectApplier &collector,
-                            bool isPrecise) {
-  if (state.is(Blocks::LAVA)) {
-    collector.apply(InsideBlockEffectType::LavaIgnite);
-    entity.lavaHurt(world);
-    return;
-  }
-  if (state.is(Blocks::FIRE)) {
-    collector.apply(InsideBlockEffectType::FireIgnite);
-    entity.applyFireBlockEffect(world, 1.0f);
-    return;
-  }
-  if (state.is(Blocks::SOUL_FIRE)) {
-    collector.apply(InsideBlockEffectType::FireIgnite);
-    entity.applyFireBlockEffect(world, 2.0f);
-    return;
-  }
-  if ((state.is(Blocks::CAMPFIRE) || state.is(Blocks::SOUL_CAMPFIRE)) &&
-      state.getView("lit") == "true") {
-    entity.hurt(world, DamageKind::Fire,
-                state.is(Blocks::SOUL_CAMPFIRE) ? 2.0f : 1.0f);
-    return;
-  }
-  if (state.is(Blocks::WATER_CAULDRON)) {
-    int level = 0;
-    try {
-      level = std::stoi(state.get("level", "0"));
-    } catch (...) {
-      level = 0;
-    }
-    if (level > 0 && isPrecise) {
-      collector.apply(InsideBlockEffectType::Extinguish);
-    }
-    return;
-  }
-  if (state.is(Blocks::POWDER_SNOW)) {
-    if (!entity.isLiving() || entity.getInBlockState(world).is(Blocks::POWDER_SNOW)) {
-      entity.makeStuckInBlock(state, {0.9, 1.5, 0.9});
-    }
-    collector.apply(InsideBlockEffectType::Freeze);
-    collector.apply(InsideBlockEffectType::Extinguish);
-    return;
-  }
-  if (state.is(Blocks::COBWEB)) {
-    entity.makeStuckInBlock(state, {0.25, 0.05, 0.25});
-    return;
-  }
-  if (state.is(Blocks::SWEET_BERRY_BUSH)) {
-    if (entity.isLiving())
-      entity.makeStuckInBlock(state, {0.8, 0.75, 0.8});
-    return;
-  }
-  if (state.is(Blocks::CACTUS)) {
-    entity.hurt(world, DamageKind::Generic, 1.0f);
-    return;
-  }
-  if (state.is(Blocks::BUBBLE_COLUMN) && isPrecise) {
-    const BlockState above = world.getBlock(pos.relative(Direction::Up));
-    const bool nothingAbove =
-        collisionShape(above).empty() && fluidStateOf(above).isEmpty() &&
-        !isWaterloggedHost(above);
-    const bool dragDown = state.getView("drag") != "false";
-    if (nothingAbove)
-      entity.onAboveBubbleColumn(world, dragDown, pos);
-    else
-      entity.onInsideBubbleColumn(world, dragDown);
-    return;
-  }
-  if (state.is(Blocks::NETHER_PORTAL) && entity.canUsePortal(false)) {
-    entity.setAsInsidePortal(pos);
-    return;
-  }
-  if (state.is(Blocks::END_PORTAL) && entity.canUsePortal(false)) {
-    if (!entity.isOnPortalCooldown()) {
-      entity.setPortalCooldown();
-      world.queuePortalTransfer(entity, pos);
-    }
-    return;
-  }
-  if (state.is(Blocks::DETECTOR_RAIL)) {
-    railEntityInside(world, pos, state, entity);
-    return;
-  }
-  if (state.is(Blocks::HOPPER)) {
-    hopperEntityInside(world, pos, state, entity);
-    return;
-  }
-  if (state.block().isPressurePlate()) {
-    pressurePlateEntityInside(world, pos, state, entity);
-    return;
-  }
-  if (state.is(Blocks::TRIPWIRE)) {
-    tripWireEntityInside(world, pos, state, entity);
-    return;
-  }
-}
-
 void applyFluidEntityInside(const FluidState &fs, Entity &entity,
                             InsideBlockEffectApplier &collector) {
   if (fs.isEmpty())
@@ -478,8 +379,8 @@ int Entity::checkInsideBlocksSegment(
             const bool isPrecise = movedFar || deflated.intersects(pos);
             if (stepCollector)
               stepCollector->advanceStep(iteration);
-            applyBlockEntityInside(world, pos, state, *this, collector,
-                                   isPrecise);
+            state.block().entityInside(world, pos, state, *this, collector,
+                                       isPrecise);
           }
           if (insideFluid) {
             if (stepCollector)
@@ -500,12 +401,7 @@ void Entity::applyEffectsFromBlocksList(
   if (onGround) {
     const Pos effectPos = getOnPosLegacy(world);
     const BlockState effectState = world.getBlock(effectPos);
-    if (effectState.is(Blocks::SLIME_BLOCK) && !isDiscrete() &&
-        std::abs(deltaMovement.y) < 0.1) {
-      const double scale = 0.4 + std::abs(deltaMovement.y) * 0.2;
-      deltaMovement.x *= scale;
-      deltaMovement.z *= scale;
-    }
+    effectState.block().stepOn(world, effectPos, effectState, *this);
   }
   const int prevFireTicks = remainingFireTicks;
   bool allAir = !movements.empty();

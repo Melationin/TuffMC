@@ -1,5 +1,8 @@
 #include "redstone/network/session.hpp"
 #include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/projectiles.hpp"
+#include "redstone/world/entity/vehicles.hpp"
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -1412,6 +1415,100 @@ void buildingBlockPlacementRules(const ProtocolData &data) {
   sendUseItem(1, 0.0f, 39.0f, 18);
   assert(world.getBlock({8, 65, 10}).is(Blocks::LAVA) &&
          world.getBlock({8, 65, 10}).getView("level") == "0");
+  // Empty bucket scoops lava source back out.
+  sendUseItem(2, 0.0f, 20.0f, 19);
+  assert(world.getBlock({8, 65, 10}).isAir());
+  // Empty bucket scoops powder snow uniformly through useItemInAir and grants
+  // powder_snow_bucket in creative inventory.
+  world.rawSetBlock({8, 65, 10}, Blocks::POWDER_SNOW.defaultState());
+  sendUseItem(2, 0.0f, 20.0f, 20);
+  assert(world.getBlock({8, 65, 10}).isAir());
+  bool hasPowderSnowBucket = false;
+  for (int i = 0; i <= 35; ++i)
+    if (session.inventory()[i].id == "minecraft:powder_snow_bucket")
+      hasPowderSnowBucket = true;
+  assert(hasPowderSnowBucket);
+
+  // 5. Block placement entity obstruction follows CollisionGetter.isUnobstructed
+  //    (blocksBuilding && !isRemoved && !isSpectator).
+  creative(session, data, 3, "smooth_stone", 1);
+  select(session, 3);
+  const Pos floorPos{8, 64, 10};
+  const Pos placePos{8, 65, 10};
+  const Vec3 placeCenter{8.5, 65.0, 10.5};
+
+  // Obstructed by Mob (blocksBuilding == true).
+  {
+    auto pig = std::make_shared<Mob>("minecraft:pig");
+    pig->setPos(placeCenter);
+    assert(pig->blocksBuilding);
+    world.addEntity(pig);
+    use(session, floorPos, Direction::Up, 21);
+    assert(world.getBlock(placePos).isAir());
+    world.removeEntity(pig);
+    world.tick();
+  }
+  // Obstructed by Boat (blocksBuilding == true).
+  {
+    auto boat = std::make_shared<Boat>(world, placeCenter);
+    assert(boat->blocksBuilding);
+    world.addEntity(boat);
+    use(session, floorPos, Direction::Up, 22);
+    assert(world.getBlock(placePos).isAir());
+    world.removeEntity(boat);
+    world.tick();
+  }
+  // Obstructed by ArmorStand (blocksBuilding == true), NOT obstructed once marker=true.
+  {
+    auto stand = std::make_shared<ArmorStand>(world, placeCenter);
+    assert(stand->blocksBuilding);
+    world.addEntity(stand);
+    use(session, floorPos, Direction::Up, 23);
+    assert(world.getBlock(placePos).isAir());
+    stand->setMarker(true);
+    assert(!stand->blocksBuilding);
+    use(session, floorPos, Direction::Up, 24);
+    assert(world.getBlock(placePos).is(Blocks::SMOOTH_STONE));
+    world.rawSetBlock(placePos, airState());
+    world.removeEntity(stand);
+    world.tick();
+  }
+  // NOT obstructed by dropped ItemEntity (blocksBuilding == false).
+  {
+    auto item = std::make_shared<ItemEntity>(world, placeCenter,
+                                             itemStack("stone", 1), Vec3{});
+    assert(!item->blocksBuilding);
+    world.addEntity(item);
+    use(session, floorPos, Direction::Up, 25);
+    assert(world.getBlock(placePos).is(Blocks::SMOOTH_STONE));
+    world.rawSetBlock(placePos, airState());
+    world.removeEntity(item);
+    world.tick();
+  }
+  // NOT obstructed by Arrow (blocksBuilding == false).
+  {
+    auto arrow = std::make_shared<Arrow>();
+    arrow->setPos(placeCenter);
+    assert(!arrow->blocksBuilding);
+    world.addEntity(arrow);
+    use(session, floorPos, Direction::Up, 26);
+    assert(world.getBlock(placePos).is(Blocks::SMOOTH_STONE));
+    world.rawSetBlock(placePos, airState());
+    world.removeEntity(arrow);
+    world.tick();
+  }
+  // NOT obstructed by Spectator player (isSpectator() == true despite blocksBuilding == true).
+  {
+    auto spec = std::make_shared<ServerPlayer>(world, placeCenter);
+    spec->setSpectator(true);
+    assert(spec->blocksBuilding && spec->isSpectator());
+    world.addEntity(spec);
+    use(session, floorPos, Direction::Up, 27);
+    assert(world.getBlock(placePos).is(Blocks::SMOOTH_STONE));
+    world.rawSetBlock(placePos, airState());
+    world.removeEntity(spec);
+    world.tick();
+  }
 }
 } // namespace
 int main(int argc, char **argv) {

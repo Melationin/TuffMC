@@ -4,6 +4,7 @@
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/item/item.hpp"
 
+#include <functional>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -44,6 +45,11 @@ struct ItemUseParams {
   bool sneaking = false;
   double reach = 5.0;
   ServerPlayer *player = nullptr;
+  // 可选射线方块访问与交互权限谓词（如会话层的客户端区块可见性与交互范围校验）；为空时仅检查区块已加载。
+  std::function<bool(Pos)> canVisitBlock;
+  std::function<bool(Pos)> canInteract;
+  // 可选创造模式装填容器物品发放回调（对应 ItemUtils.createFilledResult 创造分支）。
+  std::function<void(const ItemStack &)> creativeGiveItem;
 };
 
 // 物品交互执行结果：携带交互结果码、需通知客户端刷新的方块位置及新放置方块坐标。

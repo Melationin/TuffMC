@@ -607,7 +607,7 @@ void railBlockMetadata() {
   require(isRailBlock(rail), "powered rail is recognized");
   require(railShapeOf(rail) == RailShape::NorthSouth,
           "default rail shape is north-south");
-  require(blockMetadata(rail).pushReaction == "normal" &&
+  require(blockMetadata(rail).pushReaction == PushReaction::Normal &&
               !blockMetadata(rail).conductor,
           "rail metadata defaults");
   require(collisionShape(rail).empty(), "rails have no collision shape");

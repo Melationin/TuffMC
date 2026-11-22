@@ -69,6 +69,7 @@ public:
   bool isSteppingCarefully() const { return isShiftKeyDown(); }
   bool isPickable() const override { return !isRemoved() && !spectator; }
   bool isPushable() const override { return isAlive() && !spectator; }
+  bool canSerialize() const override { return false; }
 
   EntityDimensions getDimensions(Pose pose) const override;
   void syncDataFields() override;

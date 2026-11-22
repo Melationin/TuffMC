@@ -89,7 +89,8 @@ void grassRandomTick() {
   assert(Blocks::GLASS.defaultState().isRandomlyTicking() == false);
   assert(Blocks::COBWEB.defaultState().isRandomlyTicking() == false);
   assert(collisionShape(Blocks::COBWEB.defaultState()).empty());
-  assert(blocksMotion(Blocks::COBWEB.defaultState()));
+  assert(blockMetadata(Blocks::COBWEB.defaultState()).forceSolid);
+  assert(!blocksMotion(Blocks::COBWEB.defaultState()));
   assert(!Blocks::COBWEB.supported());
   for (const auto &[block, sound] : std::initializer_list<std::pair<const Block *, const char *>>{
        {&Blocks::GOLD_BLOCK, "bell"}, {&Blocks::IRON_BLOCK, "iron_xylophone"},
@@ -772,8 +773,8 @@ int main() {
   mushroomRandomTick();
   assert(Blocks::AIR.defaultState().isAir());
   assert(!blocksMotion(Blocks::AIR.defaultState()));
-  assert(Blocks::AIR.metadata().pushReaction == "normal");
-  assert(Blocks::BEDROCK.metadata().pushReaction == "normal");
+  assert(Blocks::AIR.metadata().pushReaction == PushReaction::Normal);
+  assert(Blocks::BEDROCK.metadata().pushReaction == PushReaction::Normal);
   assert(Blocks::BEDROCK.metadata().hardness == -1.0f);
   assert(Blocks::BEDROCK.metadata().explosionResistance == 3600000.0f);
   assert(Blocks::PODZOL.stateCount() == 2);
@@ -930,7 +931,7 @@ int main() {
     assert(blocksMotion(block->defaultState()));
     assert(isRedstoneConductor(block->defaultState()));
     assert(lightPropertiesOf(block->defaultState()).supported);
-    assert(blockMetadata(block->defaultState()).pushReaction == "normal");
+    assert(blockMetadata(block->defaultState()).pushReaction == PushReaction::Normal);
   }
   for (const Block *block : {&Blocks::GRANITE, &Blocks::POLISHED_GRANITE,
                              &Blocks::DIORITE, &Blocks::POLISHED_DIORITE,
@@ -1067,7 +1068,7 @@ int main() {
     auto carpet = defaultState(name);
     assert(isSupportedBlock(name) && isWoolCarpet(carpet));
     assert(carpet.properties().empty());
-    assert(blockMetadata(carpet).pushReaction == "normal");
+    assert(blockMetadata(carpet).pushReaction == PushReaction::Normal);
     assert(!blockMetadata(carpet).conductor);
     World carpetWorld;
     carpetWorld.loadChunk(0, 0);
@@ -1104,7 +1105,7 @@ int main() {
       world.rawSetBlock(support, defaultState("smooth_stone"));
       auto placed = world.coralPlacementState(pos, floor, face);
       assert(placed && isDeadCoralWallFan(*placed));
-      assert(blockMetadata(*placed).pushReaction == "normal");
+      assert(blockMetadata(*placed).pushReaction == PushReaction::Normal);
       assert(placed->get("facing") == directionName(face));
       assert(placed->get("waterlogged") == "false");
       world.rawSetBlock(pos, *placed);
@@ -1294,7 +1295,7 @@ int main() {
          gate.get("powered") == "false" && gate.get("in_wall") == "false");
   assert(blockMetadata(gate).hardness == 2.0f &&
          blockMetadata(gate).explosionResistance == 3.0f &&
-         blockMetadata(gate).pushReaction == "normal");
+         blockMetadata(gate).pushReaction == PushReaction::Normal);
   gates.rawSetBlock(gatePos, gate);
   gates.setBlock({9, 65, 8}, defaultState("stone_brick_wall"));
   assert(gates.getBlock(gatePos).get("in_wall") == "true");
@@ -1335,7 +1336,8 @@ int main() {
   assert(collisionShape(Blocks::OAK_SLAB.defaultState().with("type", "double")).front().y0 == 0.0);
   assert(collisionShape(Blocks::OAK_SLAB.defaultState().with("type", "double")).front().y1 == 16.0);
   assert(collisionShape(Blocks::COBWEB.defaultState()).empty());
-  assert(blocksMotion(Blocks::COBWEB.defaultState()));
+  assert(blockMetadata(Blocks::COBWEB.defaultState()).forceSolid);
+  assert(!blocksMotion(Blocks::COBWEB.defaultState()));
 
   // Generalized basic block behaviors.
   {

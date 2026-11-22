@@ -1,8 +1,12 @@
 #pragma once
-// 栈上只读临时区段缓存：编译期固定 (NX, NY, NZ) 区段窗口，按起点一次性抓取覆盖到的
-// BlockSection* 指针，供单次只读热点（爆炸、seenPercent、碰撞、射线等）零哈希、可内联地
-// 判空与读取方块；零堆分配、平凡析构、不污染 World 成员。
-// 生命周期约束：仅在地形只读阶段存活（期间不得调用 setBlock 或卸载区块）。
+// 栈上临时区段窗口缓存：编译期固定 (NX, NY, NZ) 区段窗口，按起点一次性抓取覆盖到的
+// BlockSection* 指针，供热点（爆炸、seenPercent、碰撞、射线等）零哈希、可内联地判空与
+// 读取方块；零堆分配、平凡析构、不污染 World 成员。
+// 生命周期约束：
+//   - 逐格读（getStateId / getBlock / sectionAt）与 isAllAir* 都在每次调用时现读区段
+//     （storage 指针、nonEmpty 计数），因此同一线程内可以跨 setBlock、调色板扩容、
+//     removeBlock 使用；
+//   - 不得跨区块卸载/重载存活：chunk 释放后窗口里的 BlockSection* 会悬空。
 
 #include "redstone/world/chunk/chunk_section.hpp"
 #include "redstone/world/level/engine.hpp"
@@ -43,13 +47,14 @@ public:
             static_cast<std::size_t>(NY);
         world.fillSectionColumn(sx0_ + lx, sz0_ + lz, sy0_, sy1,
                                 sections_.data() + base);
-        for (int ly = 0; ly < NY; ++ly) {
-          const BlockSection *sec =
-              sections_[base + static_cast<std::size_t>(ly)];
-          if (sec && !sec->hasOnlyAir()) {
-            anyNonAir_ = true;
-            if constexpr (kTotal <= 64u)
-              nonAirMask_ |=
+        if constexpr (kTotal <= 64u) {
+          // 只记录“构造时已知非空气”的提示位，不是权威状态：查询时仍会现读
+          // 被覆盖区段的 nonEmpty，见 isAllAirInBox。
+          for (int ly = 0; ly < NY; ++ly) {
+            const BlockSection *sec =
+                sections_[base + static_cast<std::size_t>(ly)];
+            if (sec && !sec->hasOnlyAir())
+              nonAirAtBuildMask_ |=
                   (std::uint64_t{1} << (base + static_cast<std::size_t>(ly)));
           }
         }
@@ -74,7 +79,13 @@ public:
                              static_cast<int>(std::floor(box.minZ)));
   }
 
-  bool isAllAir() const noexcept { return !anyNonAir_; }
+  // 窗口当前是否全空气：每次调用现读各区段的 nonEmpty，因此写入/删除都能立即反映。
+  bool isAllAir() const noexcept {
+    for (const BlockSection *sec : sections_)
+      if (sec && !sec->hasOnlyAir())
+        return false;
+    return true;
+  }
 
   bool isAllAirInBox(int x0, int y0, int z0, int x1, int y1,
                      int z1) const noexcept {
@@ -88,42 +99,25 @@ public:
     const int lz1 = (z1 >> 4) - sz0_;
     if (lx0 < 0 || lx1 >= NX || ly0 < 0 || ly1 >= NY || lz0 < 0 || lz1 >= NZ)
       return false;
-    if (!anyNonAir_)
-      return true;
-    if constexpr (kTotal <= 64u) {
-      const int yWidth = ly1 - ly0 + 1;
-      const std::uint64_t yBits =
-          (yWidth >= 64 ? ~std::uint64_t{0}
-                        : ((std::uint64_t{1} << yWidth) - 1u))
-          << ly0;
-      for (int lx = lx0; lx <= lx1; ++lx) {
-        for (int lz = lz0; lz <= lz1; ++lz) {
-          const std::size_t colBit =
-              (static_cast<std::size_t>(lx) * static_cast<std::size_t>(NZ) +
-               static_cast<std::size_t>(lz)) *
-              static_cast<std::size_t>(NY);
-          if ((nonAirMask_ & (yBits << colBit)) != 0u)
+    // 快路径：被覆盖区段在构造时就已知非空气 -> 直接 false（O(区段数) 的位与）。
+    if (boxHitsKnownNonAir(lx0, ly0, lz0, lx1, ly1, lz1))
+      return false;
+    // 慢路径：这些区段在构造时都是空气，必须现读 nonEmpty，覆盖构造之后的写入。
+    for (int lx = lx0; lx <= lx1; ++lx) {
+      for (int lz = lz0; lz <= lz1; ++lz) {
+        const std::size_t base =
+            (static_cast<std::size_t>(lx) * static_cast<std::size_t>(NZ) +
+             static_cast<std::size_t>(lz)) *
+            static_cast<std::size_t>(NY);
+        for (int ly = ly0; ly <= ly1; ++ly) {
+          const BlockSection *sec =
+              sections_[base + static_cast<std::size_t>(ly)];
+          if (sec && !sec->hasOnlyAir())
             return false;
         }
       }
-      return true;
-    } else {
-      for (int lx = lx0; lx <= lx1; ++lx) {
-        for (int lz = lz0; lz <= lz1; ++lz) {
-          const std::size_t base =
-              (static_cast<std::size_t>(lx) * static_cast<std::size_t>(NZ) +
-               static_cast<std::size_t>(lz)) *
-              static_cast<std::size_t>(NY);
-          for (int ly = ly0; ly <= ly1; ++ly) {
-            const BlockSection *sec =
-                sections_[base + static_cast<std::size_t>(ly)];
-            if (sec && !sec->hasOnlyAir())
-              return false;
-          }
-        }
-      }
-      return true;
     }
+    return true;
   }
 
   bool contains(int x, int y, int z) const noexcept {
@@ -175,8 +169,43 @@ private:
   int worldMinY_ = 0;
   int worldMaxY_ = 0;
   int sx0_ = 0, sy0_ = 0, sz0_ = 0;
-  bool anyNonAir_ = false;
-  std::uint64_t nonAirMask_ = 0;
+  // 被查询盒覆盖的区段里，是否有构造时就已知非空气的（仅 kTotal <= 64 时有位掩码）。
+  bool boxHitsKnownNonAir(int lx0, int ly0, int lz0, int lx1, int ly1,
+                          int lz1) const noexcept {
+    if constexpr (kTotal > 64u) {
+      (void)lx0;
+      (void)ly0;
+      (void)lz0;
+      (void)lx1;
+      (void)ly1;
+      (void)lz1;
+      return false;
+    } else {
+      if (nonAirAtBuildMask_ == 0u)
+        return false;
+      const int yWidth = ly1 - ly0 + 1;
+      const std::uint64_t yBits =
+          (yWidth >= 64 ? ~std::uint64_t{0}
+                        : ((std::uint64_t{1} << yWidth) - 1u))
+          << ly0;
+      for (int lx = lx0; lx <= lx1; ++lx) {
+        for (int lz = lz0; lz <= lz1; ++lz) {
+          const std::size_t colBit =
+              (static_cast<std::size_t>(lx) * static_cast<std::size_t>(NZ) +
+               static_cast<std::size_t>(lz)) *
+              static_cast<std::size_t>(NY);
+          if ((nonAirAtBuildMask_ & (yBits << colBit)) != 0u)
+            return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  // 构造时的“已知非空气区段”提示位（仅 kTotal <= 64 时维护）：位为 1 只说明
+  // 构造时该区段非空气，查询据此保守返回 false（哪怕之后被删空，只是多走慢路径）；
+  // 位为 0 的区段一律现读 nonEmpty，因此构造之后的写入也能被看到。
+  std::uint64_t nonAirAtBuildMask_ = 0;
   std::array<const BlockSection *, kTotal> sections_{};
 };
 

@@ -2,6 +2,8 @@
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/player.hpp"
 #include "redstone/world/entity/mob_category.hpp"
+#include "redstone/world/level/spawning/natural_spawner.hpp"
+#include "redstone/world/level/spawning/spawn_placement.hpp"
 #include "redstone/core/nbt.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include "redstone/world/levelgen/worldgen.hpp"
@@ -856,6 +858,124 @@ void testGetBiomeUsesBiomeManager() {
           "unloaded chunks fall back to plains");
 }
 
+void testMobTypeSpecSingleSourceOfTruth() {
+  // Lookup parity for canonical and short names.
+  const MobTypeSpec *ghastSpec = findMobTypeSpec("minecraft:ghast");
+  require(ghastSpec != nullptr && ghastSpec == findMobTypeSpec("ghast"),
+          "findMobTypeSpec resolves canonical and short names identically");
+  require(findMobTypeSpec("minecraft:not_a_mob") == nullptr,
+          "unknown species returns nullptr");
+
+  // Single-source-of-truth parity across EVERY supported mob:
+  // Mob::getMaxSpawnClusterSize() == spawnClusterSize(mob->type()).
+  for (std::string_view typeId : supportedMobTypeIds()) {
+    auto mob = createMob(typeId);
+    require(mob != nullptr, "supported mob must construct: " + std::string(typeId));
+    require(mob->mobSpec() != nullptr && mob->mobSpec()->id == typeId,
+            "Mob caches its MobTypeSpec pointer: " + std::string(typeId));
+    require(mob->getMaxSpawnClusterSize() == spawnClusterSize(mob->type()),
+            "Mob::getMaxSpawnClusterSize must match spawnClusterSize for " +
+                std::string(typeId));
+  }
+
+  // Spot-check exact 26.1 maxSpawnClusterSize overrides.
+  require(createMob("minecraft:ghast")->getMaxSpawnClusterSize() == 1 &&
+              spawnClusterSize(requireEntityType("minecraft:ghast")) == 1,
+          "ghast maxSpawnClusterSize == 1");
+  require(createMob("minecraft:pillager")->getMaxSpawnClusterSize() == 1 &&
+              spawnClusterSize(requireEntityType("minecraft:pillager")) == 1,
+          "pillager maxSpawnClusterSize == 1");
+  require(spawnClusterSize(requireEntityType("minecraft:happy_ghast")) == 1,
+          "happy_ghast maxSpawnClusterSize == 1");
+  require(createMob("minecraft:horse")->getMaxSpawnClusterSize() == 6 &&
+              spawnClusterSize(requireEntityType("minecraft:horse")) == 6,
+          "horse maxSpawnClusterSize == 6");
+  require(createMob("minecraft:cod")->getMaxSpawnClusterSize() == 8 &&
+              spawnClusterSize(requireEntityType("minecraft:cod")) == 8,
+          "cod maxSpawnClusterSize == 8");
+  require(createMob("minecraft:wolf")->getMaxSpawnClusterSize() == 8 &&
+              spawnClusterSize(requireEntityType("minecraft:wolf")) == 8,
+          "wolf maxSpawnClusterSize == 8");
+  require(createMob("minecraft:zombie")->getMaxSpawnClusterSize() == 4 &&
+              spawnClusterSize(requireEntityType("minecraft:zombie")) == 4,
+          "zombie maxSpawnClusterSize == 4");
+
+  // spawnDimensionsScale single-source-of-truth.
+  require(std::fabs(spawnDimensionsScale(requireEntityType("minecraft:slime")) -
+                    4.0f) < 1e-6f &&
+              std::fabs(
+                  spawnDimensionsScale(requireEntityType("minecraft:magma_cube")) -
+                  4.0f) < 1e-6f &&
+              std::fabs(spawnDimensionsScale(requireEntityType("minecraft:zombie")) -
+                        1.0f) < 1e-6f,
+          "spawnDimensionsScale matches MobTypeSpec");
+
+  // canBreatheUnderwater via MobTypeSpec.
+  require(createMob("minecraft:cod")->canBreatheUnderwater() &&
+              createMob("minecraft:drowned")->canBreatheUnderwater() &&
+              createMob("minecraft:turtle")->canBreatheUnderwater() &&
+              createMob("minecraft:axolotl")->canBreatheUnderwater() &&
+              !createMob("minecraft:zombie")->canBreatheUnderwater() &&
+              !createMob("minecraft:cow")->canBreatheUnderwater(),
+          "canBreatheUnderwater matches MobTypeSpec");
+
+  // removeWhenFarAway via MobTypeSpec.
+  require(!createMob("minecraft:cow")->removeWhenFarAway(100000.0),
+          "passive creature cow does not despawn");
+  require(!createMob("minecraft:wandering_trader")->removeWhenFarAway(100000.0),
+          "wandering_trader never despawns by distance");
+  require(createMob("minecraft:zombie")->removeWhenFarAway(100000.0),
+          "monster zombie despawns when far away");
+  auto cat = createMob("minecraft:cat");
+  cat->tickCount = 100;
+  require(!cat->removeWhenFarAway(100000.0),
+          "cat does not despawn before tickCount 2400");
+  cat->tickCount = 2401;
+  require(cat->removeWhenFarAway(100000.0),
+          "unpersisted cat despawns after tickCount 2400");
+
+  // babyDimensions via MobTypeSpec.
+  auto babyZombie = createMob("minecraft:zombie");
+  babyZombie->setBaby(true);
+  const EntityDimensions zDims = babyZombie->dimensions();
+  require(std::fabs(zDims.width - 0.49f) < 1e-5f &&
+              std::fabs(zDims.height - 0.99f) < 1e-5f &&
+              std::fabs(zDims.eyeHeight - 0.775f) < 1e-5f,
+          "baby zombie dimensions come from MobTypeSpec");
+
+  auto babyCow = createMob("minecraft:cow");
+  babyCow->setBaby(true);
+  const EntityDimensions cDims = babyCow->dimensions();
+  const EntityDimensions cBase = babyCow->type().dimensions();
+  require(std::fabs(cDims.width - cBase.width * 0.5f) < 1e-5f &&
+              std::fabs(cDims.eyeHeight - 0.665f) < 1e-5f,
+          "baby cow dimensions & eyeHeight override come from MobTypeSpec");
+
+  auto babyHorse = createMob("minecraft:horse");
+  babyHorse->setBaby(true);
+  const EntityDimensions hDims = babyHorse->dimensions();
+  const EntityDimensions hBase = babyHorse->type().dimensions();
+  require(std::fabs(hDims.width - hBase.width * 0.7f) < 1e-5f &&
+              std::fabs(hDims.height - hBase.height * 0.7f) < 1e-5f,
+          "baby horse 0.7x dimensions come from MobTypeSpec");
+
+  auto babyChicken = createMob("minecraft:chicken");
+  babyChicken->setBaby(true);
+  const EntityDimensions chDims = babyChicken->dimensions();
+  require(std::fabs(chDims.width - 0.3f) < 1e-5f &&
+              std::fabs(chDims.height - 0.4f) < 1e-5f &&
+              std::fabs(chDims.eyeHeight - 0.28f) < 1e-5f,
+          "baby chicken fixed dimensions come from MobTypeSpec");
+
+  auto babyPig = createMob("minecraft:pig");
+  babyPig->setBaby(true);
+  const EntityDimensions pDims = babyPig->dimensions();
+  const EntityDimensions pBase = babyPig->type().dimensions();
+  require(std::fabs(pDims.width - pBase.width * 0.5f) < 1e-5f &&
+              std::fabs(pDims.height - pBase.height * 0.5f) < 1e-5f,
+          "baby pig default 0.5x dimensions come from MobTypeSpec");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -872,6 +992,7 @@ int main(int argc, char **argv) {
     testSpawnCandidateChunks();
     testLightLayerQueries();
     testGetBiomeUsesBiomeManager();
+    testMobTypeSpecSingleSourceOfTruth();
     std::cout << "mob_spawning_metadata tests passed\n";
     return 0;
   } catch (const std::exception &ex) {

@@ -84,6 +84,8 @@ inline constexpr TicketType EnderPearl{"minecraft:ender_pearl", 40, 14};
 inline constexpr TicketType Unknown{"minecraft:unknown", 1, 18};
 } // namespace ticket_types
 
+const TicketType *findTicketTypeByName(std::string_view name) noexcept;
+
 // 挂载在某个区块坐标上的单张加载票据实例，持有类型、源等级 `level_` 与剩余寿命 `ticksLeft_`。
 class Ticket {
 public:

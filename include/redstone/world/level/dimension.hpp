@@ -82,6 +82,12 @@ struct DimensionTypeSpec {
   bool waterEvaporates = false;
   bool fastLava = false;
   std::string defaultClock = "minecraft:overworld";
+  std::string infiniburn = "minecraft:infiniburn_overworld";
+  int defaultSeaLevel = 63;
+  float defaultBaseSkyLightLevel = 15.0f;
+  bool hasWeather = true;
+  bool customSpawnersEnabled = true;
+  bool netherPortalSpawnsPiglins = true;
   // 26.1 `DimensionType.monsterSettings`。`DimensionType.MonsterSettings.CODEC` 是
   // `dimension_type` JSON 的 `monster_spawn_light_level` / `monster_spawn_block_light_limit`
   // 两个必填字段；本仓库尚无 `dimension_type` JSON 解析器（见 docs/spawn/

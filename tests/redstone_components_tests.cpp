@@ -490,6 +490,91 @@ void testButtonsCopperBulbAndPistons() {
           "piston head extended via redstone wire");
 }
 
+void testRailTJunctionSignalSources() {
+  // RailBlock.updateState (RailBlock.java:29-33): any block with
+  // defaultBlockState().isSignalSource() switches a 3-connection normal rail.
+  const auto buildTJunction = [](World &w) {
+    w.loadChunk(0, 0);
+    for (int x = 1; x <= 9; ++x)
+      for (int z = 1; z <= 9; ++z)
+        w.rawSetBlock({x, 63, z}, Blocks::STONE.defaultState());
+    w.setBlock({5, 64, 4}, Blocks::RAIL.defaultState(), 3);
+    w.setBlock({5, 64, 6}, Blocks::RAIL.defaultState(), 3);
+    w.setBlock({6, 64, 5}, Blocks::RAIL.defaultState(), 3);
+    w.setBlock({5, 64, 5}, Blocks::RAIL.defaultState(), 3);
+  };
+
+  // 1. Lever triggers T-junction curve toggle.
+  {
+    World w;
+    buildTJunction(w);
+    const std::string unpoweredShape = w.getBlock({5, 64, 5}).get("shape");
+    w.setBlock({4, 64, 5}, Blocks::LEVER.defaultState().with("face", "floor"), 3);
+    leverUse(w, {4, 64, 5}, w.getBlock({4, 64, 5}));
+    const std::string poweredShape = w.getBlock({5, 64, 5}).get("shape");
+    require(poweredShape != unpoweredShape,
+            "lever must curve 3-connection rail T-junction");
+    leverUse(w, {4, 64, 5}, w.getBlock({4, 64, 5}));
+    require(w.getBlock({5, 64, 5}).get("shape") == unpoweredShape,
+            "turning lever off must restore T-junction curve");
+  }
+
+  // 2. Redstone torch toggling via tick notifies adjacent rail with source REDSTONE_TORCH.
+  {
+    World w;
+    buildTJunction(w);
+    const std::string initialShape = w.getBlock({5, 64, 5}).get("shape");
+    // Place an unlit torch on {4, 64, 5} supported by {4, 63, 5}; powering
+    // {4, 63, 5} with a wall lever at {3, 63, 5} and then turning it off ticks
+    // the torch to lit=true (oldState=REDSTONE_TORCH -> notifies {5, 64, 5}).
+    w.rawSetBlock({4, 64, 5},
+                  Blocks::REDSTONE_TORCH.defaultState().with("lit", "false"));
+    w.setBlock({3, 63, 5},
+               Blocks::LEVER.defaultState().with("face", "wall").with("facing", "west"),
+               3);
+    leverUse(w, {3, 63, 5}, w.getBlock({3, 63, 5}));
+    stepTicks(w, 4);
+    require(w.getBlock({4, 64, 5}).get("lit") == "false",
+            "redstone_torch stays off while support block is powered");
+    leverUse(w, {3, 63, 5}, w.getBlock({3, 63, 5}));
+    stepTicks(w, 4);
+    require(w.getBlock({4, 64, 5}).get("lit") == "true",
+            "redstone_torch turns on after support is unpowered");
+    require(w.getBlock({5, 64, 5}).get("shape") != initialShape,
+            "redstone_torch must curve 3-connection rail T-junction");
+  }
+
+  // 3. Repeater triggers T-junction curve.
+  {
+    World w;
+    buildTJunction(w);
+    const std::string initialShape = w.getBlock({5, 64, 5}).get("shape");
+    // Repeater facing west emits signal east into {5, 64, 5}.
+    w.setBlock({4, 64, 5},
+               Blocks::REPEATER.defaultState().with("facing", "west"), 3);
+    w.setBlock({3, 64, 5}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+    stepTicks(w, 4);
+    require(w.getBlock({5, 64, 5}).get("shape") != initialShape,
+            "repeater must curve 3-connection rail T-junction");
+  }
+
+  // 4. Target block is a signal source; Stone is NOT a signal source.
+  {
+    World w;
+    buildTJunction(w);
+    const std::string initialShape = w.getBlock({5, 64, 5}).get("shape");
+    // Power rail indirectly via rawSetBlock so only the explicit neighborChanged
+    // source decides whether RailBlock.updateState runs.
+    w.rawSetBlock({4, 64, 5}, Blocks::REDSTONE_BLOCK.defaultState());
+    w.neighborChanged({5, 64, 5}, Blocks::STONE);
+    require(w.getBlock({5, 64, 5}).get("shape") == initialShape,
+            "non-signal-source STONE must not curve rail T-junction");
+    w.neighborChanged({5, 64, 5}, Blocks::TARGET);
+    require(w.getBlock({5, 64, 5}).get("shape") != initialShape,
+            "TARGET signal source must curve rail T-junction");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -500,6 +585,7 @@ int main() {
   testRepeaterDelaysPulseLengthAndLocking();
   testComparatorCompareSubtractAndAnalogRead();
   testButtonsCopperBulbAndPistons();
+  testRailTJunctionSignalSources();
   std::cout << "redstone_components_tests passed\n";
   return 0;
 }

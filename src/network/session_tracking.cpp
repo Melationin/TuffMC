@@ -791,9 +791,9 @@ void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
   lpVector(out, e.deltaMovement);
   out.u8(packDegrees(e.pitch));
   out.u8(packDegrees(e.yaw));
-  out.u8(0);
-  const auto *falling = dynamic_cast<const FallingBlockEntity *>(&e);
-  out.varInt(falling ? data_.registry.stateId(falling->blockState) : 0);
+  out.u8(packDegrees(e.getYHeadRot()));
+  out.varInt(e.addEntityPacketData(
+      [&](const BlockState &state) { return data_.registry.stateId(state); }));
   send("bundle_delimiter");
   send("add_entity", std::move(out));
 
@@ -811,8 +811,7 @@ void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
   tracked.lastMotionRevision = e.motionRevision;
   tracked.yRot = packDegrees(e.yaw);
   tracked.xRot = packDegrees(e.pitch);
-  if (const auto *living = dynamic_cast<const LivingEntity *>(&e))
-    tracked.yHeadRot = packDegrees(living->getYHeadRot());
+  tracked.yHeadRot = packDegrees(e.getYHeadRot());
   tracked.tickCount = 0;
   tracked.teleportDelay = 0;
   tracked.wasOnGround = e.onGround;
@@ -915,16 +914,14 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
     }
     // 源码对照 `ServerEntity.sendChanges`（`ServerEntity.java:210-214`）：
     // 头部朝向的独立跟踪与位置/朝向更新处于同一个 updateInterval 门控块内，
-    // 量化角变化 >= 1 才发送 `rotate_head`。
-    if (const auto *living = dynamic_cast<const LivingEntity *>(&e)) {
-      const std::uint8_t headRot = packDegrees(living->getYHeadRot());
-      if (std::abs(int(headRot) - int(tracked.yHeadRot)) >= 1) {
-        Writer out;
-        out.varInt(e.id);
-        out.u8(headRot);
-        send("rotate_head", std::move(out));
-        tracked.yHeadRot = headRot;
-      }
+    // 量化角变化 >= 1 才发送 `rotate_head`（非生物基类 `getYHeadRot()` 恒为 0）。
+    const std::uint8_t headRot = packDegrees(e.getYHeadRot());
+    if (std::abs(int(headRot) - int(tracked.yHeadRot)) >= 1) {
+      Writer out;
+      out.varInt(e.id);
+      out.u8(headRot);
+      send("rotate_head", std::move(out));
+      tracked.yHeadRot = headRot;
     }
     if (dirty) {
       sendEntityDataValues(e.id, dirtyData);

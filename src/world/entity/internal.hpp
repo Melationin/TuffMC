@@ -189,22 +189,9 @@ inline bool isFullSupport(World &world, Pos pos) {
 inline bool canSupportRail(World &world, Pos pos) {
   return isFullSupport(world, pos);
 }
-// 检查依赖附着条件的方块（如地毯、失活珊瑚扇、活塞头、铁轨）当前是否满足存活条件。
+// 检查依赖附着条件的方块当前是否满足存活条件；分派至 `Block::canSurvive`。
 inline bool canSurvive(World &world, Pos pos, const BlockState &state) {
-  if (isWoolCarpet(state))
-    return !air(world.getBlock(pos.relative(Direction::Down)));
-  if (isDeadCoralFan(state))
-    return coralCanSurvive(world, pos, state);
-  if (state.is(Blocks::PISTON_HEAD)) {
-    auto d = directionOf(state);
-    auto base = world.getBlock(pos.relative(opposite(d)));
-    return base.is(Blocks::PISTON) || base.is(Blocks::STICKY_PISTON) ||
-           (base.is(Blocks::MOVING_PISTON) &&
-            facingOf(base) == facingOf(state));
-  }
-  if (isRailBlock(state))
-    return railCanSurvive(world, pos, state);
-  return true;
+  return state.block().canSurvive(world, pos, state);
 }
 inline bool isFree(const World &world, const BlockState &state) {
   return air(state) ||

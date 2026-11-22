@@ -32,14 +32,16 @@ public:
   void shootFromRotation(World &world, float pitch, float yaw, float roll,
                          float velocity, float inaccuracy);
   void tick(World &world) override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  /// 命中标靶方块时输出的红石脉冲时长：普通投掷物为 8 刻，箭矢类覆写为 20 刻（对齐原版 `TargetBlock`）。
+  virtual int targetBlockPulseTicks() const { return 8; }
 
 protected:
   void updateRotation();
   bool canHitEntity(const Entity &target) const;
   virtual void onHitBlock(World &world, const BlockHitResult &hit);
   virtual void onHitEntity(World &world, const EntityHitResult &hit);
-  /// 命中标靶方块时输出的红石脉冲时长：普通投掷物为 8 刻，箭矢类覆写为 20 刻（对齐原版 `TargetBlock`）。
-  virtual int targetBlockPulseTicks() const { return 8; }
 
   /// 同时保存运行时 `ownerId_` 与持久化 `ownerUuid_`，使发射者查找既能在本会话 O(1) 命中，也能跨存档恢复。
   int ownerId_ = 0;
@@ -69,6 +71,8 @@ public:
 
   void tick(World &world) override;
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
 
   bool isInGround() const noexcept { return inGround_; }
   void setInGround(bool value) {
@@ -131,6 +135,8 @@ public:
 class SpectralArrow final : public AbstractArrow {
 public:
   SpectralArrow();
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
   int duration = 200;
 };
 
@@ -160,6 +166,8 @@ public:
 
   void tick(World &world) override;
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
 
   ItemStack item;
 };

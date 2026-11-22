@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
 #include "redstone/world/entity/vehicles.hpp"
 
 #include <algorithm>
@@ -110,7 +111,8 @@ bool VehicleEntity::hurt(World &world, DamageKind, float amount) {
 
 AbstractBoat::AbstractBoat(World &world, Vec3 pos, std::string typeName,
                            std::string dropItem)
-    : VehicleEntity(std::move(typeName)), dropItemId_(std::move(dropItem)) {
+    : VehicleEntity(std::move(typeName)), dropItemId_(std::move(dropItem)),
+      isRaft_(this->typeName().ends_with("_raft")) {
   (void)world;
   blocksBuilding = true;
   entityData_.define(kDataPaddleLeftId, EntityDataSerializer::Boolean, false);
@@ -150,7 +152,7 @@ Vec3 AbstractBoat::getPassengerAttachmentPoint(const Entity &passenger,
   }
   const double rad = static_cast<double>(yaw) * std::numbers::pi / 180.0;
   return {-std::sin(rad) * offset,
-          typeName().ends_with("_raft") ? 0.25 : 0.0,
+          isRaft_ ? 0.25 : 0.0,
           std::cos(rad) * offset};
 }
 
@@ -368,6 +370,33 @@ void ChestBoat::onDestroyDrop(World &world) {
   for (const auto &s : items_)
     if (!s.empty())
       spawnAtLocation(world, s);
+}
+
+bool AbstractBoat::interact(World &, ServerPlayer &player) {
+  return player.startRiding(*this);
+}
+
+void ChestBoat::addAdditionalSaveData(nbt::Tag &compound) const {
+  AbstractBoat::addAdditionalSaveData(compound);
+  entity_nbt::encodeContainerItems(compound, *this);
+}
+
+void ChestBoat::readAdditionalSaveData(const nbt::Tag &compound) {
+  AbstractBoat::readAdditionalSaveData(compound);
+  std::string ignored;
+  entity_nbt::decodeContainerItems(compound, *this, nullptr, ignored);
+}
+
+bool ChestBoat::readAdditionalSaveDataChecked(World &world,
+                                              const nbt::Tag &compound,
+                                              bool &unsupported,
+                                              std::string &error) {
+  AbstractBoat::readAdditionalSaveData(compound);
+  if (!entity_nbt::decodeContainerItems(compound, *this, &world, error)) {
+    unsupported = false;
+    return false;
+  }
+  return true;
 }
 
 } // namespace redstone

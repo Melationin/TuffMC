@@ -857,40 +857,20 @@ int summonAt(const Context &context, Source &source, const std::string &entityId
     source.failure("commands.summon.failed");
     return 0;
   }
-  if (isSupportedMobType(entityId)) {
-    std::shared_ptr<Mob> mob = createMob(*targetWorld, entityId);
-    if (!mob) {
-      source.failure("commands.summon.failed");
-      return 0;
-    }
-    mob->setPos(pos);
-    mob->setYHeadRot(0.0f);
+  std::shared_ptr<Entity> entity =
+      createEntityById(*targetWorld, entityId, pos);
+  if (!entity) {
+    source.failure("commands.summon.failed");
+    return 0;
+  }
+  entity->setYHeadRot(0.0f);
+  if (auto *mob = dynamic_cast<Mob *>(entity.get())) {
     mob->finalizeSpawn(*targetWorld, SpawnGroupData{},
                        EntitySpawnReason::Command);
-    targetWorld->addEntity(mob);
-    source.success("commands.summon.success", {entityId}, true);
-    return 1;
   }
-  if (entityId == "minecraft:tnt") {
-    auto tnt = std::make_shared<PrimedTnt>(*targetWorld, pos);
-    targetWorld->addEntity(tnt);
-    source.success("commands.summon.success", {entityId}, true);
-    return 1;
-  }
-  if (entityId == "minecraft:armor_stand") {
-    auto stand = std::make_shared<ArmorStand>(*targetWorld, pos);
-    targetWorld->addEntity(stand);
-    source.success("commands.summon.success", {entityId}, true);
-    return 1;
-  }
-  if (entityId == "minecraft:minecart") {
-    auto cart = std::make_shared<Minecart>(*targetWorld, pos);
-    targetWorld->addEntity(cart);
-    source.success("commands.summon.success", {entityId}, true);
-    return 1;
-  }
-  source.failure("commands.summon.failed");
-  return 0;
+  targetWorld->addEntity(entity);
+  source.success("commands.summon.success", {entityId}, true);
+  return 1;
 }
 
 } // namespace
@@ -1064,11 +1044,8 @@ void registerSummonCommand(Dispatcher &dispatcher) {
   };
   Node &entity =
       argument(summon, "entity", Node::ArgumentKind::Identifier, 0);
-  for (std::string_view mobId : supportedMobTypeIds())
-    entity.suggestions.emplace_back(mobId);
-  entity.suggestions.emplace_back("minecraft:tnt");
-  entity.suggestions.emplace_back("minecraft:armor_stand");
-  entity.suggestions.emplace_back("minecraft:minecart");
+  for (std::string_view entityId : registeredEntityFactoryIds())
+    entity.suggestions.emplace_back(entityId);
   entity.executesWithStrings =
       [](const Context &context, Source &source, const auto &,
          const auto &strings) {

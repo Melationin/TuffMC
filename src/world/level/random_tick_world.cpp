@@ -224,8 +224,7 @@ public:
     }
     // 26.1 EnvironmentAttributes.NETHER_PORTAL_SPAWNS_PIGLINS: true in
     // OVERWORLD / OVERWORLD_CAVES, false by default in NETHER / END.
-    const std::string &dimId = world_.dimension().id;
-    if (dimId != "minecraft:overworld" && dimId != "minecraft:overworld_caves")
+    if (!world_.dimension().netherPortalSpawnsPiglins)
       return false;
     if (random.nextInt(2000) >= static_cast<int>(world_.difficulty))
       return false;
@@ -927,8 +926,8 @@ Precipitation precipitationForClimate(const worldgen::BiomeClimateProperties &c,
 } // namespace
 
 bool World::canHaveWeather() const noexcept {
-  return dimension_.hasSkyLight && !dimension_.hasCeiling &&
-         dimensionId_ != "minecraft:the_end";
+  return dimension_.hasWeather && dimension_.hasSkyLight &&
+         !dimension_.hasCeiling;
 }
 
 void World::setRainLevel(float value) noexcept {
@@ -1186,33 +1185,8 @@ void World::tickPrecipitation(Pos pos) {
   if (belowPrecip != Precipitation::None && belowPos.y >= minY_ &&
       belowPos.y < maxY_) {
     const BlockState belowState = getBlock(belowPos);
-    const auto shouldFill = [&](Precipitation p) {
-      if (p == Precipitation::Rain)
-        return random.nextFloat() < 0.05f;
-      if (p == Precipitation::Snow)
-        return random.nextFloat() < 0.1f;
-      return false;
-    };
-    if (belowState.is(Blocks::CAULDRON)) {
-      if (shouldFill(belowPrecip)) {
-        if (belowPrecip == Precipitation::Rain)
-          setBlock(belowPos, Blocks::WATER_CAULDRON.defaultState(), 3);
-        else if (belowPrecip == Precipitation::Snow)
-          setBlock(belowPos, Blocks::POWDER_SNOW_CAULDRON.defaultState(), 3);
-      }
-    } else if ((belowState.is(Blocks::WATER_CAULDRON) &&
-                belowPrecip == Precipitation::Rain) ||
-               (belowState.is(Blocks::POWDER_SNOW_CAULDRON) &&
-                belowPrecip == Precipitation::Snow)) {
-      const std::string_view lv = belowState.getView("level");
-      int level = 1;
-      if (lv.size() == 1 && lv[0] >= '1' && lv[0] <= '3')
-        level = lv[0] - '0';
-      if (level < 3 && shouldFill(belowPrecip)) {
-        const char digit[2] = {static_cast<char>('0' + level + 1), '\0'};
-        setBlock(belowPos, belowState.with("level", digit), 3);
-      }
-    }
+    belowState.block().handlePrecipitation(*this, belowPos, belowState,
+                                           belowPrecip);
   }
 }
 
@@ -1264,8 +1238,8 @@ void World::tickChunks() {
   if (randomTickSpeed <= 0 || randomTickingChunks_.empty()) {
     // S-5：对应 ServerChunkCache.tickChunks 的 customSpawners 段。它不在
     // forEachBlockTickingChunk 的提前返回内，所以 randomTickSpeed == 0
-    // 或没有可随机刻区块时仍必须执行（仅限 Overworld 且受 spawnMobs 约束）。
-    if (customSpawnersEnabled && dimensionId_ == "minecraft:overworld") {
+    // 或没有可随机刻区块时仍必须执行（受 customSpawnersEnabled 与 spawnMobs 约束）。
+    if (customSpawnersEnabled) {
       tickCustomSpawners(difficulty != Difficulty::Peaceful && spawnMobs &&
                          spawnMonsters);
     }
@@ -1308,8 +1282,8 @@ void World::tickChunks() {
                              randomTickSpeed, access);
     }
   }
-  // S-5：customSpawners 位于随机刻（forEachBlockTickingChunk）之后，仅限 Overworld。
-  if (customSpawnersEnabled && dimensionId_ == "minecraft:overworld") {
+  // S-5：customSpawners 位于随机刻（forEachBlockTickingChunk）之后，受 customSpawnersEnabled 门控。
+  if (customSpawnersEnabled) {
     tickCustomSpawners(difficulty != Difficulty::Peaceful && spawnMobs &&
                        spawnMonsters);
   }

@@ -394,6 +394,81 @@ void testNetherHasNoSkyLightAndMultiWorldIndependence() {
   assert(ow->world->skyDarken == 0);
 }
 
+void testCustomDimensionTypeSpecWithoutBuiltinIds() {
+  DimensionTypeSpec custom;
+  custom.id = "custom:sky_hell";
+  custom.hasFixedTime = true;
+  custom.hasSkyLight = true;
+  custom.hasCeiling = false;
+  custom.hasEnderDragonFight = false;
+  custom.defaultClock = "";
+  custom.infiniburn = "minecraft:infiniburn_nether";
+  custom.defaultSeaLevel = 42;
+  custom.defaultBaseSkyLightLevel = 7.0f;
+  custom.hasWeather = false;
+  custom.customSpawnersEnabled = true;
+  custom.netherPortalSpawnsPiglins = false;
+
+  World customWorld(custom, 100000, "custom:sky_hell");
+  assert(customWorld.skyDarken == 8);
+  assert(!customWorld.canHaveWeather());
+  assert(customWorld.customSpawnersEnabled);
+  assert(customWorld.dimension().infiniburn == "minecraft:infiniburn_nether");
+  assert(!customWorld.dimension().netherPortalSpawnsPiglins);
+  customWorld.tick();
+  assert(customWorld.customSpawners().stats.ticks == 1);
+
+  DimensionTypeSpec noSpawners = overworldDimensionType();
+  noSpawners.customSpawnersEnabled = false;
+  World disabledSpawnersWorld(noSpawners, 100000, "minecraft:overworld");
+  assert(!disabledSpawnersWorld.customSpawnersEnabled);
+  disabledSpawnersWorld.tick();
+  assert(disabledSpawnersWorld.customSpawners().stats.ticks == 0);
+
+  TempDir tmp("custom_dim_sync");
+  writeMinimalLevelDat(tmp.path, 100);
+  nbt::Tag customType = compoundTag({
+      {"has_fixed_time", byteTag(1)},
+      {"has_skylight", byteTag(1)},
+      {"has_ceiling", byteTag(0)},
+      {"has_ender_dragon_fight", byteTag(0)},
+      {"coordinate_scale", doubleTag(1.0)},
+      {"min_y", intTag(0)},
+      {"height", intTag(256)},
+      {"logical_height", intTag(256)},
+      {"infiniburn", strTag("#minecraft:infiniburn_nether")},
+      {"ambient_light", floatTag(0.0f)},
+      {"attributes",
+       compoundTag({
+           {"minecraft:gameplay/sky_light_level", floatTag(7.0f)},
+           {"minecraft:gameplay/nether_portal_spawns_piglin", byteTag(0)},
+       })},
+  });
+  nbt::Tag wgs = compoundTag({
+      {"DataVersion", intTag(4786)},
+      {"data",
+       compoundTag({
+           {"seed", longTag(555LL)},
+           {"dimensions",
+            compoundTag({
+                {"custom:sky_hell", compoundTag({{"type", customType}})},
+            })},
+       })},
+  });
+  writeGzipNbt(tmp.path / "data" / "minecraft" / "world_gen_settings.dat",
+               nbt::RootTag{"", wgs});
+  ServerWorldOptions openOpts;
+  openOpts.withChunkManagers = false;
+  ServerWorldSet worlds = ServerWorldSet::open(tmp.path, openOpts);
+  DimensionLevel *skyHell = worlds.find("custom:sky_hell");
+  assert(skyHell != nullptr && skyHell->world != nullptr);
+  assert(skyHell->world->skyDarken == 8);
+  assert(skyHell->world->dimension().infiniburn ==
+         "minecraft:infiniburn_nether");
+  assert(!skyHell->world->dimension().netherPortalSpawnsPiglins);
+  assert(skyHell->world->seaLevel == skyHell->stem.type.defaultSeaLevel);
+}
+
 void testRealWorldMasterFixtureIfPresent() {
   const std::filesystem::path master =
       "validation/random_tick_bench/runtime/world_master";
@@ -417,6 +492,7 @@ int main() {
   testWorldGenSettingsDimensionsAndCustomType();
   testFastLavaAndWaterEvaporationRules();
   testNetherHasNoSkyLightAndMultiWorldIndependence();
+  testCustomDimensionTypeSpecWithoutBuiltinIds();
   testRealWorldMasterFixtureIfPresent();
   return 0;
 }

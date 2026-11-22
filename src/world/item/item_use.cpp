@@ -61,8 +61,7 @@ bool hurtItemOne(ItemStack &stack, bool creative) {
 
 bool canLightFlameTarget(const BlockState &state) {
   if (!(state.is(Blocks::CAMPFIRE) || state.is(Blocks::SOUL_CAMPFIRE) ||
-        state.block().isCandle() ||
-        state.name().ends_with("_candle_cake")))
+        state.block().isCandle() || state.block().isCandleCake()))
     return false;
   if (state.getView("waterlogged", "false") == "true")
     return false;
@@ -142,7 +141,8 @@ void clipAabbRay(double minX, double minY, double minZ, double maxX,
 enum class FluidClipMode { None, SourceOnly, Any };
 
 RayHit povClip(World &world, Vec3 from, float yaw, float pitch, double reach,
-               FluidClipMode fluidMode) {
+               FluidClipMode fluidMode,
+               const std::function<bool(Pos)> &canVisit = {}) {
   const double yawRad = -yaw * (std::numbers::pi / 180.0);
   const double pitchRad = pitch * (std::numbers::pi / 180.0);
   const double cosP = std::cos(pitchRad);
@@ -156,7 +156,7 @@ RayHit povClip(World &world, Vec3 from, float yaw, float pitch, double reach,
     return {};
 
   const auto testCell = [&](Pos pos) -> RayHit {
-    if (!world.isLoaded(pos))
+    if (!world.isLoaded(pos) || (canVisit && !canVisit(pos)))
       return {};
     const BlockState state = world.getBlock(pos);
     double bestScale = 1.0;
@@ -399,192 +399,9 @@ copperOxidationChain() {
   return pairs;
 }
 
-bool isSaplingBlock(const Block &block) {
-  return &block == &Blocks::OAK_SAPLING || &block == &Blocks::SPRUCE_SAPLING ||
-         &block == &Blocks::BIRCH_SAPLING || &block == &Blocks::JUNGLE_SAPLING ||
-         &block == &Blocks::ACACIA_SAPLING ||
-         &block == &Blocks::DARK_OAK_SAPLING ||
-         &block == &Blocks::CHERRY_SAPLING ||
-         &block == &Blocks::PALE_OAK_SAPLING ||
-         &block == &Blocks::MANGROVE_PROPAGULE;
-}
-
-bool isInsideWorldY(const World &world, int y) noexcept {
-  return y >= world.minY() && y < world.maxY();
-}
-
-int parseIntProp(const BlockState &state, std::string_view key, int fallback) {
-  int val = 0;
-  const std::string_view view = state.getView(key);
-  if (view.empty())
-    return fallback;
-  for (char c : view) {
-    if (c < '0' || c > '9')
-      return fallback;
-    val = val * 10 + (c - '0');
-  }
-  return val;
-}
-
-bool tryBoneMealGrowingPlant(World &world, Pos pos, const BlockState &state,
-                             const Block &headBlock, const Block &bodyBlock,
-                             Direction growthDir, bool inWater,
-                             bool netherVines) {
-  Pos headPos = pos;
-  if (state.is(bodyBlock)) {
-    while (true) {
-      const Pos nextPos = headPos.relative(growthDir);
-      if (!isInsideWorldY(world, nextPos.y))
-        return false;
-      const BlockState nextState = world.getBlock(nextPos);
-      if (nextState.is(headBlock)) {
-        headPos = nextPos;
-        break;
-      }
-      if (!nextState.is(bodyBlock))
-        return false;
-      headPos = nextPos;
-    }
-  }
-  const BlockState headState = world.getBlock(headPos);
-  if (!headState.is(headBlock))
-    return false;
-  auto canGrowInto = [&](const BlockState &s) {
-    return inWater ? s.is(Blocks::WATER) : isAirState(s);
-  };
-  Pos forwardPos = headPos.relative(growthDir);
-  if (!isInsideWorldY(world, forwardPos.y) ||
-      !canGrowInto(world.getBlock(forwardPos))) {
-    return false;
-  }
-  int blocksToGrow = 1;
-  if (netherVines) {
-    double prob = 1.0;
-    blocksToGrow = 0;
-    while (world.random.nextDouble() < prob) {
-      ++blocksToGrow;
-      prob *= 0.826;
-    }
-  }
-  int nextAge = std::min(parseIntProp(headState, "age", 0) + 1, 25);
-  Pos prevHeadPos = headPos;
-  bool grewAny = false;
-  for (int i = 0; i < blocksToGrow && isInsideWorldY(world, forwardPos.y) &&
-                  canGrowInto(world.getBlock(forwardPos));
-       ++i) {
-    world.setBlock(prevHeadPos, bodyBlock.defaultState(), 3);
-    world.setBlock(forwardPos, headState.with("age", std::to_string(nextAge)), 3);
-    prevHeadPos = forwardPos;
-    forwardPos = forwardPos.relative(growthDir);
-    nextAge = std::min(nextAge + 1, 25);
-    grewAny = true;
-  }
-  return grewAny || blocksToGrow == 0;
-}
-
 bool tryBoneMealCrop(World &world, Pos pos) {
   const BlockState state = world.getBlock(pos);
-  // Support basic vanilla BonemealableBlock crops currently registered.
-  auto advanceAge = [&](int maxAge) -> bool {
-    const std::string ageStr = state.get("age", "0");
-    int age = 0;
-    try {
-      age = std::stoi(ageStr);
-    } catch (...) {
-      return false;
-    }
-    if (age >= maxAge)
-      return false;
-    const int bonus =
-        maxAge == 7 ? (2 + world.random.nextInt(4)) : 1; // Mth.nextInt(rng,2,5)
-    const int nextAge = std::min(maxAge, age + bonus);
-    world.setBlock(pos, state.with("age", std::to_string(nextAge)), 3);
-    return true;
-  };
-  if (state.is(Blocks::WHEAT) || state.is(Blocks::CARROTS) ||
-      state.is(Blocks::POTATOES) || state.is(Blocks::PUMPKIN_STEM) ||
-      state.is(Blocks::MELON_STEM)) {
-    return advanceAge(7);
-  }
-  if (state.is(Blocks::BEETROOTS) || state.is(Blocks::SWEET_BERRY_BUSH)) {
-    return advanceAge(3);
-  }
-  if (state.is(Blocks::COCOA)) {
-    return advanceAge(2);
-  }
-  if (state.is(Blocks::BAMBOO_SAPLING) || state.is(Blocks::BAMBOO)) {
-    // Advance upward if air above.
-    Pos top = pos;
-    for (int i = 0; i < 16; ++i) {
-      if (!world.getBlock(top.relative(Direction::Up)).is(Blocks::BAMBOO))
-        break;
-      top = top.relative(Direction::Up);
-    }
-    const Pos above = top.relative(Direction::Up);
-    if (isAirState(world.getBlock(above))) {
-      world.setBlock(above, Blocks::BAMBOO.defaultState(), 3);
-      return true;
-    }
-  }
-  if (state.is(Blocks::MANGROVE_PROPAGULE) &&
-      state.getView("hanging") == "true") {
-    const int age = parseIntProp(state, "age", 4);
-    if (age >= 4)
-      return false;
-    world.setBlock(pos, state.with("age", std::to_string(age + 1)), 2);
-    return true;
-  }
-  if (isSaplingBlock(state.block())) {
-    const int minHeight =
-        worldgen::saplingTreeMinimumHeight(world, state).value_or(0);
-    if (!isInsideWorldY(world, pos.y + minHeight))
-      return false;
-    if (world.random.nextFloat() < 0.45f) {
-      if (state.getView("stage") == "0") {
-        world.setBlock(pos, state.with("stage", "1"), 260);
-      } else {
-        (void)worldgen::growSaplingTreeInWorld(world, pos, state, world.random);
-      }
-    }
-    return true;
-  }
-  if (state.is(Blocks::AZALEA) || state.is(Blocks::FLOWERING_AZALEA)) {
-    const int minHeight =
-        worldgen::saplingTreeMinimumHeight(world, state).value_or(0);
-    if (!isInsideWorldY(world, pos.y + minHeight + 2) ||
-        !fluidStateOf(world.getBlock(pos.relative(Direction::Up))).isEmpty()) {
-      return false;
-    }
-    if (world.random.nextFloat() < 0.45f) {
-      (void)worldgen::growSaplingTreeInWorld(world, pos, state, world.random);
-    }
-    return true;
-  }
-  if (state.is(Blocks::CAVE_VINES) || state.is(Blocks::CAVE_VINES_PLANT)) {
-    if (state.getView("berries") == "true")
-      return false;
-    world.setBlock(pos, state.with("berries", "true"), 2);
-    return true;
-  }
-  if (state.is(Blocks::KELP) || state.is(Blocks::KELP_PLANT)) {
-    return tryBoneMealGrowingPlant(world, pos, state, Blocks::KELP,
-                                   Blocks::KELP_PLANT, Direction::Up, true,
-                                   false);
-  }
-  if (state.is(Blocks::WEEPING_VINES) || state.is(Blocks::WEEPING_VINES_PLANT)) {
-    return tryBoneMealGrowingPlant(world, pos, state, Blocks::WEEPING_VINES,
-                                   Blocks::WEEPING_VINES_PLANT, Direction::Down,
-                                   false, true);
-  }
-  if (state.is(Blocks::TWISTING_VINES) ||
-      state.is(Blocks::TWISTING_VINES_PLANT)) {
-    return tryBoneMealGrowingPlant(world, pos, state, Blocks::TWISTING_VINES,
-                                   Blocks::TWISTING_VINES_PLANT, Direction::Up,
-                                   false, true);
-  }
-  // TODO: MossBlock/PaleMossBlock spread, GrassBlock/Nylium vegetation
-  // generation, SeaPickle/RootedDirt/TallFlower/BigDripleaf bonemeal.
-  return false;
+  return state.block().performBonemeal(world, pos, state);
 }
 
 } // namespace
@@ -990,8 +807,9 @@ ItemUseResult useItemInAir(World &world, ItemStack &stack,
   switch (item->behavior()) {
   case ItemBehaviorKind::Boat: {
     const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
-                               params.reach, FluidClipMode::Any);
-    if (!hit.hit)
+                               params.reach, FluidClipMode::Any,
+                               params.canVisitBlock);
+    if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
       return result;
     const bool isChest = item->name().find("_chest_") != std::string::npos;
     std::shared_ptr<AbstractBoat> boat;
@@ -1017,8 +835,9 @@ ItemUseResult useItemInAir(World &world, ItemStack &stack,
 
   case ItemBehaviorKind::PlaceOnWaterBlock: {
     const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
-                               params.reach, FluidClipMode::SourceOnly);
-    if (!hit.hit)
+                               params.reach, FluidClipMode::SourceOnly,
+                               params.canVisitBlock);
+    if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
       return result;
     const BlockState hitState = world.getBlock(hit.pos);
     const FluidState fs = fluidStateOf(hitState);
@@ -1086,8 +905,9 @@ ItemUseResult useItemInAir(World &world, ItemStack &stack,
 
   case ItemBehaviorKind::Bottle: {
     const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
-                               params.reach, FluidClipMode::SourceOnly);
-    if (!hit.hit)
+                               params.reach, FluidClipMode::SourceOnly,
+                               params.canVisitBlock);
+    if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
       return result;
     const FluidState fs = fluidStateOf(world.getBlock(hit.pos));
     if (!fs.isEmpty() && Fluids::water().isSame(fs.getType()) &&
@@ -1096,7 +916,10 @@ ItemUseResult useItemInAir(World &world, ItemStack &stack,
       ItemComponentData comp;
       comp.potionId = "minecraft:water";
       filled = withItemComponents(std::move(filled), std::move(comp));
-      if (!params.creative) {
+      if (params.creative) {
+        if (params.creativeGiveItem)
+          params.creativeGiveItem(filled);
+      } else {
         --stack.count;
         if (stack.count <= 0)
           stack = std::move(filled);
@@ -1113,8 +936,9 @@ ItemUseResult useItemInAir(World &world, ItemStack &stack,
     const bool isEmpty = item->name() == "minecraft:bucket";
     const RayHit hit =
         povClip(world, params.eyePos, params.yaw, params.pitch, params.reach,
-                isEmpty ? FluidClipMode::SourceOnly : FluidClipMode::None);
-    if (!hit.hit)
+                isEmpty ? FluidClipMode::SourceOnly : FluidClipMode::None,
+                params.canVisitBlock);
+    if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
       return result;
     if (isEmpty) {
       const BlockState state = world.getBlock(hit.pos);
@@ -1138,12 +962,16 @@ ItemUseResult useItemInAir(World &world, ItemStack &stack,
       }
       if (taken.empty())
         return result;
-      if (!params.creative) {
+      const ItemStack filled = itemStack(taken, 1);
+      if (params.creative) {
+        if (params.creativeGiveItem)
+          params.creativeGiveItem(filled);
+      } else {
         --stack.count;
         if (stack.count <= 0) {
-          stack = itemStack(taken, 1);
+          stack = filled;
         } else if (params.player && params.player->onItemPickup) {
-          (void)params.player->onItemPickup(itemStack(taken, 1));
+          (void)params.player->onItemPickup(filled);
         }
       }
       result.outcome = InteractionOutcome::Success;
@@ -1165,7 +993,7 @@ ItemUseResult useItemInAir(World &world, ItemStack &stack,
                                ? hit.pos
                                : hit.pos.relative(hit.face);
     auto tryEmpty = [&](auto &self, Pos p, bool allowFallback) -> bool {
-      if (!world.isLoaded(p))
+      if (!world.isLoaded(p) || (params.canInteract && !params.canInteract(p)))
         return false;
       const BlockState s = world.getBlock(p);
       const bool mayReplace = isReplaceable(s) || !blocksMotion(s);
@@ -1193,7 +1021,12 @@ ItemUseResult useItemInAir(World &world, ItemStack &stack,
         result.updatedBlocks.push_back(p);
       return ok;
     };
-    if (tryEmpty(tryEmpty, initialPos, true)) {
+    const bool emptied = tryEmpty(tryEmpty, initialPos, true);
+    if (std::find(result.updatedBlocks.begin(), result.updatedBlocks.end(),
+                  hit.pos) == result.updatedBlocks.end()) {
+      result.updatedBlocks.push_back(hit.pos);
+    }
+    if (emptied) {
       consumeOrGiveRemainder(world, stack, params.player, params.creative,
                              "minecraft:bucket");
       result.outcome = InteractionOutcome::Success;

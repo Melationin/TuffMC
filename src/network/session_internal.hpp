@@ -44,25 +44,16 @@ inline bool isCreativeItemSupported(const Item &item) {
   }
   return true;
 }
-// 判定目标位置现有方块是否可被手持物品直接替换放置；特别复刻原版台阶合并为双台阶时
-// 对点击面与半高命中点 hitY 的判定规则。
+// 判定目标位置现有方块是否可被手持物品直接替换放置；分派至 `Block::canBeReplaced`。
 inline bool canReplaceForPlacement(const BlockState &state, const ItemStack &held,
                             double hitY, Direction face,
                             bool replacingClickedOnBlock) {
-  if (state.block().isSlab()) {
-    if (state.getView("type") == "double" || held.id != state.block().name())
-      return false;
-    if (!replacingClickedOnBlock)
-      return true;
-    const bool above = hitY > 0.5;
-    const bool bottomSlab = state.getView("type") == "bottom";
-    const bool horizontal = face == Direction::North ||
-                            face == Direction::South ||
-                            face == Direction::East || face == Direction::West;
-    return bottomSlab ? (face == Direction::Up || (above && horizontal))
-                      : (face == Direction::Down || (!above && horizontal));
-  }
-  return isReplaceable(state);
+  BlockPlaceContext ctx;
+  ctx.clickedFace = face;
+  ctx.hitY = hitY;
+  ctx.replacingClickedOnBlock = replacingClickedOnBlock;
+  ctx.heldItem = held.empty() ? nullptr : &held;
+  return state.block().canBeReplaced(state, ctx);
 }
 inline bool isAxe(std::string_view name) {
   const Item *item = itemByName(name);
@@ -211,34 +202,6 @@ inline Direction horizontal(float yaw) {
   constexpr Direction directions[]{Direction::South, Direction::West,
                                    Direction::North, Direction::East};
   return directions[static_cast<int>(std::floor(yaw / 90.0f + 0.5f)) & 3];
-}
-// 对应原版 Direction.orderedByNearest：按视线向量分量大小排序返回 6 个方向，用于确定方块放置朝向。
-inline std::array<Direction, 6> lookingDirections(float yaw, float pitch) {
-  const double yr = yaw * std::numbers::pi / 180,
-               pr = pitch * std::numbers::pi / 180;
-  const double x = -std::sin(yr) * std::cos(pr), y = -std::sin(pr),
-               z = std::cos(yr) * std::cos(pr);
-  const auto dx = x > 0 ? Direction::East : Direction::West;
-  const auto dy = y > 0 ? Direction::Up : Direction::Down;
-  const auto dz = z > 0 ? Direction::South : Direction::North;
-  std::array<Direction, 3> first;
-  if (std::abs(x) > std::abs(z)) {
-    if (std::abs(y) > std::abs(x))
-      first = {dy, dx, dz};
-    else if (std::abs(z) > std::abs(y))
-      first = {dx, dz, dy};
-    else
-      first = {dx, dy, dz};
-  } else {
-    if (std::abs(y) > std::abs(z))
-      first = {dy, dz, dx};
-    else if (std::abs(x) > std::abs(y))
-      first = {dz, dx, dy};
-    else
-      first = {dz, dy, dx};
-  }
-  return {first[0],           first[1],           first[2],
-          opposite(first[2]), opposite(first[1]), opposite(first[0])};
 }
 inline std::string phaseName(Phase p) {
   switch (p) {

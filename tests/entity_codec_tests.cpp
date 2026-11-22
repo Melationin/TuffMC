@@ -778,6 +778,245 @@ void testGeneralStageE6Codec() {
           "player must not encode as chunk entity");
 }
 
+void testVirtualSaveDataAndEntityFactory() {
+  World world;
+  world.loadChunk(0, 0);
+
+  // Centralized entity factory checks (canonical + short IDs, all boats/rafts,
+  // non-AI entities, supported mobs, and explicit rejections).
+  require(canCreateEntityById("minecraft:zombie") &&
+              canCreateEntityById("zombie") &&
+              canCreateEntityById("minecraft:bamboo_raft") &&
+              canCreateEntityById("bamboo_chest_raft") &&
+              canCreateEntityById("minecraft:tnt_minecart") &&
+              canCreateEntityById("spectral_arrow"),
+          "canCreateEntityById accepts supported canonical and short IDs");
+  require(!canCreateEntityById("minecraft:player") &&
+              !canCreateEntityById("minecraft:area_effect_cloud") &&
+              createEntityById(world, "minecraft:player") == nullptr &&
+              createEntityById(world, "minecraft:area_effect_cloud") == nullptr,
+          "factory rejects player and unmodeled entities");
+
+  // canSerialize() invariants: managed-chunk allowlist + ServerPlayer == false.
+  auto player =
+      std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 4.5}, "Steve");
+  require(!player->canSerialize(), "ServerPlayer::canSerialize must be false");
+  require(createEntityById(world, "minecraft:item", {}, true)->canSerialize(),
+          "ItemEntity::canSerialize must be true");
+  require(createEntityById(world, "minecraft:tnt", {}, true)->canSerialize(),
+          "PrimedTnt::canSerialize must be true");
+  require(createEntityById(world, "minecraft:falling_block", {}, true)
+              ->canSerialize(),
+          "FallingBlockEntity::canSerialize must be true");
+  require(
+      createEntityById(world, "minecraft:minecart", {}, true)->canSerialize(),
+      "Minecart::canSerialize must be true");
+  require(createEntityById(world, "minecraft:zombie", {}, true)->canSerialize(),
+          "supported Mob::canSerialize must be true");
+  require(!createEntityById(world, "minecraft:armor_stand", {}, true)
+               ->canSerialize(),
+          "ArmorStand::canSerialize matches managed-chunk persistence gate");
+
+  auto roundTrip = [&](const Entity &src) -> std::shared_ptr<Entity> {
+    std::string err;
+    nbt::Tag encoded = encodeEntityNbt(src, err);
+    require(encoded.type == 10 && err.empty(),
+            "encodeEntityNbt failed for " + src.typeName() + ": " + err);
+    DecodedGeneralEntity dec = decodeEntityNbt(world, encoded);
+    require(dec.status == DecodeStatus::Ok && dec.entity != nullptr,
+            "decodeEntityNbt failed for " + src.typeName() + ": " + dec.detail);
+    return dec.entity;
+  };
+
+  // PrimedTnt
+  {
+    auto tnt = std::make_shared<PrimedTnt>(world, Vec3{2.5, 64.0, 2.5}, Vec3{});
+    tnt->uuid = {101, 1, 1, 1};
+    tnt->fuse = 37;
+    tnt->explosionPower = 5.5f;
+    tnt->blockState = defaultState("stone");
+    auto out = std::dynamic_pointer_cast<PrimedTnt>(roundTrip(*tnt));
+    require(out && out->fuse == 37 && std::abs(out->explosionPower - 5.5f) < 1e-6f &&
+                out->blockState == defaultState("stone"),
+            "PrimedTnt virtual save data round-trip");
+  }
+
+  // FallingBlockEntity
+  {
+    auto fb = std::make_shared<FallingBlockEntity>(world, Vec3{3.5, 68.0, 3.5},
+                                                   defaultState("gravel"));
+    fb->uuid = {102, 1, 1, 1};
+    fb->time = 19;
+    fb->dropItem = false;
+    fb->cancelDrop = true;
+    fb->setHurtsEntities(2.5f, 30);
+    nbt::Tag tile;
+    tile.type = 10;
+    add(tile, "Custom", number(3, 7));
+    fb->blockData = tile;
+    auto out = std::dynamic_pointer_cast<FallingBlockEntity>(roundTrip(*fb));
+    require(out && out->blockState == defaultState("gravel") && out->time == 19 &&
+                !out->dropItem && out->cancelDrop && out->hurtEntities &&
+                std::abs(out->fallDamagePerDistance - 2.5f) < 1e-6f &&
+                out->fallDamageMax == 30 && out->blockData.has_value(),
+            "FallingBlockEntity virtual save data round-trip");
+  }
+
+  // Minecart variants (plain + Hopper + TNT + Furnace) & ChestBoat (bamboo_chest_raft)
+  {
+    auto cart = std::make_shared<Minecart>(world, Vec3{4.5, 64.0, 4.5});
+    cart->uuid = {103, 1, 1, 1};
+    cart->displayOffset = 12;
+    cart->flipped = true;
+    cart->firstTick = false;
+    cart->customDisplayBlock = defaultState("redstone_block");
+    auto out = std::dynamic_pointer_cast<Minecart>(roundTrip(*cart));
+    require(out && out->displayOffset == 12 && out->flipped && !out->firstTick &&
+                out->customDisplayBlock == defaultState("redstone_block"),
+            "Minecart virtual save data round-trip");
+  }
+  {
+    auto hopper = std::make_shared<MinecartHopper>(world, Vec3{4.5, 64.0, 5.5});
+    hopper->uuid = {104, 1, 1, 1};
+    hopper->enabled = false;
+    hopper->setContainerItem(2, itemStack("minecraft:iron_ingot", 9));
+    auto out = std::dynamic_pointer_cast<MinecartHopper>(roundTrip(*hopper));
+    require(out && !out->enabled &&
+                out->getContainerItem(2).id == "minecraft:iron_ingot" &&
+                out->getContainerItem(2).count == 9,
+            "MinecartHopper virtual save data round-trip");
+  }
+  {
+    auto tntCart = std::make_shared<MinecartTNT>(world, Vec3{5.5, 64.0, 5.5});
+    tntCart->uuid = {105, 1, 1, 1};
+    tntCart->fuse = 42;
+    tntCart->explosionPowerBase = 6.0f;
+    tntCart->explosionSpeedFactor = 1.5f;
+    auto out = std::dynamic_pointer_cast<MinecartTNT>(roundTrip(*tntCart));
+    require(out && out->fuse == 42 &&
+                std::abs(out->explosionPowerBase - 6.0f) < 1e-6f &&
+                std::abs(out->explosionSpeedFactor - 1.5f) < 1e-6f,
+            "MinecartTNT virtual save data round-trip");
+  }
+  {
+    auto furnace =
+        std::make_shared<MinecartFurnace>(world, Vec3{6.5, 64.0, 5.5});
+    furnace->uuid = {106, 1, 1, 1};
+    furnace->fuel = 1800;
+    furnace->pushForce = {0.25, 0.0, -0.5};
+    auto out = std::dynamic_pointer_cast<MinecartFurnace>(roundTrip(*furnace));
+    require(out && out->fuel == 1800 &&
+                std::abs(out->pushForce.x - 0.25) < 1e-6 &&
+                std::abs(out->pushForce.z + 0.5) < 1e-6,
+            "MinecartFurnace virtual save data round-trip");
+  }
+  {
+    auto raft = std::make_shared<ChestBoat>(
+        world, Vec3{7.5, 64.0, 5.5}, "minecraft:bamboo_chest_raft",
+        "minecraft:bamboo_chest_raft");
+    raft->uuid = {107, 1, 1, 1};
+    raft->setContainerItem(5, itemStack("minecraft:bamboo", 12));
+    auto out = std::dynamic_pointer_cast<ChestBoat>(roundTrip(*raft));
+    require(out && out->typeName() == "minecraft:bamboo_chest_raft" &&
+                out->getContainerItem(5).id == "minecraft:bamboo" &&
+                out->getContainerItem(5).count == 12,
+            "ChestBoat (bamboo_chest_raft) virtual save data round-trip");
+  }
+
+  // SpectralArrow
+  {
+    auto spec = std::make_shared<SpectralArrow>();
+    spec->uuid = {108, 1, 1, 1};
+    spec->setPos({8.5, 65.0, 8.5});
+    spec->setOwnerUuid({7, 8, 9, 10});
+    spec->pickup = AbstractArrow::Pickup::Allowed;
+    spec->shakeTime = 4;
+    spec->setBaseDamage(3.5);
+    spec->setCritArrow(true);
+    spec->setPierceLevel(3);
+    spec->setInGround(true);
+    spec->setLife(120);
+    spec->duration = 350;
+    auto out = std::dynamic_pointer_cast<SpectralArrow>(roundTrip(*spec));
+    require(out && out->ownerUuid() == (std::array<std::int32_t, 4>{7, 8, 9, 10}) &&
+                out->pickup == AbstractArrow::Pickup::Allowed &&
+                out->shakeTime == 4 && std::abs(out->baseDamage() - 3.5) < 1e-6 &&
+                out->isCritArrow() && out->pierceLevel() == 3 &&
+                out->isInGround() && out->life() == 120 && out->duration == 350,
+            "SpectralArrow virtual save data round-trip");
+  }
+
+  // Mob variants: Slime (Size -> MaxHealth before Health), Zombie (IsBaby),
+  // Cow (Age), WanderingTrader (DespawnDelay + CustomName + Leashed).
+  {
+    auto slime = createMob(world, "minecraft:slime");
+    slime->uuid = {109, 1, 1, 1};
+    slime->setPos({3.5, 64.0, 3.5});
+    slime->setSize(4, true);
+    slime->setHealth(12.0f);
+    auto out = std::dynamic_pointer_cast<Mob>(roundTrip(*slime));
+    require(out && out->getSize() == 4 &&
+                std::abs(out->maxHealth() - 16.0f) < 1e-6f &&
+                std::abs(out->health() - 12.0f) < 1e-6f,
+            "Slime Size and Health round-trip via virtual Mob save data");
+  }
+  {
+    auto zombie = createMob(world, "minecraft:zombie");
+    zombie->uuid = {110, 1, 1, 1};
+    zombie->setPos({4.5, 64.0, 4.5});
+    zombie->setBaby(true);
+    zombie->setPersistenceRequired();
+    zombie->setNoAi(true);
+    zombie->setLeftHanded(true);
+    zombie->setCanPickUpLoot(true);
+    auto out = std::dynamic_pointer_cast<Mob>(roundTrip(*zombie));
+    require(out && out->isBaby() && out->isPersistenceRequired() &&
+                out->isNoAi() && out->isLeftHanded() && out->canPickUpLoot(),
+            "Zombie baby & flags round-trip");
+  }
+  {
+    auto cow = createMob(world, "minecraft:cow");
+    cow->uuid = {111, 1, 1, 1};
+    cow->setPos({5.5, 64.0, 4.5});
+    cow->setAge(-12345);
+    auto out = std::dynamic_pointer_cast<Mob>(roundTrip(*cow));
+    require(out && out->getAge() == -12345 && out->isBaby(),
+            "Ageable Mob Age round-trip");
+  }
+  {
+    auto trader = createMob(world, "minecraft:wandering_trader");
+    trader->uuid = {112, 1, 1, 1};
+    trader->setPos({6.5, 64.0, 4.5});
+    trader->setDespawnDelay(48000);
+    trader->setLeashed(true);
+    trader->setCustomName(std::string(R"({"text":"Trader"})"));
+    trader->setCustomNameVisible(true);
+    auto out = std::dynamic_pointer_cast<Mob>(roundTrip(*trader));
+    require(out && out->getDespawnDelay() == 48000 && out->isLeashed() &&
+                out->customName() == std::optional<std::string>(R"({"text":"Trader"})") &&
+                out->isCustomNameVisible(),
+            "WanderingTrader DespawnDelay/Leashed/CustomName round-trip");
+  }
+
+  // Direct virtual addAdditionalSaveData / readAdditionalSaveData call on Entity&.
+  {
+    auto orbSrc = std::make_shared<ExperienceOrb>(world, Vec3{2.5, 64.0, 2.5}, 17);
+    orbSrc->age = 88;
+    orbSrc->health = 3;
+    orbSrc->count = 5;
+    nbt::Tag compound;
+    compound.type = 10;
+    const Entity &baseSrc = *orbSrc;
+    baseSrc.addAdditionalSaveData(compound);
+    auto orbDst = std::make_shared<ExperienceOrb>(world, Vec3{0.0, 64.0, 0.0}, 1);
+    Entity &baseDst = *orbDst;
+    baseDst.readAdditionalSaveData(compound);
+    require(orbDst->xpValue == 17 && orbDst->age == 88 &&
+                orbDst->health == 3 && orbDst->count == 5,
+            "direct Entity::addAdditionalSaveData/readAdditionalSaveData works");
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc == 3 && std::string(argv[1]) == "--decode-tnt") {
@@ -915,6 +1154,7 @@ int main(int argc, char **argv) {
       testMinecartRoundTrip();
       testMinecartSequenceOrder();
       testGeneralStageE6Codec();
+      testVirtualSaveDataAndEntityFactory();
     }
     testRejections();
     if (argc == 2)

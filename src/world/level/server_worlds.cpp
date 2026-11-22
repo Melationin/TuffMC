@@ -34,8 +34,7 @@ buildPersistentTicketSnapshot(const WorldChunkManager &manager) {
       manager.ticketSources().tickets().storage().persistentTickets();
   out.reserve(active.size());
   for (const auto &[pos, ticket] : active) {
-    if (ticket.type().name == ticket_types::Forced.name ||
-        ticket.type().name == ticket_types::Portal.name) {
+    if (ticket.type().persist()) {
       out.push_back(PersistentTicketRecord{
           .x = pos.x,
           .z = pos.z,
@@ -147,9 +146,8 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     level->world->setDifficulty(set.metadata_.difficulty);
     level->world->setWorldSpawn(set.metadata_.spawnPos);
     level->world->setWorldSpawnDimension(set.metadata_.spawnDimension);
-    level->world->setSeaLevel(stem.id == "minecraft:the_nether"
-                                  ? 32
-                                  : (stem.id == "minecraft:the_end" ? 0 : 63));
+    level->world->setSeaLevel(level->generator ? level->generator->seaLevel()
+                                               : stem.type.defaultSeaLevel);
     level->world->tntExplodes = set.metadata_.gameRules.tntExplodes;
     level->world->advanceWeather = set.metadata_.gameRules.advanceWeather;
     level->world->maxSnowAccumulationHeight =
@@ -210,12 +208,14 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
         std::vector<std::pair<ChunkTicketPos, Ticket>> restore;
         restore.reserve(level->initialTickets.size());
         for (const auto &record : level->initialTickets) {
+          const TicketType *ticketType = findTicketTypeByName(record.type);
+          if (!ticketType || !ticketType->persist()) {
+            throw std::runtime_error("unsupported persistent ticket type: " +
+                                     record.type);
+          }
           restore.emplace_back(
               ChunkTicketPos{record.x, record.z},
-              Ticket(record.type == ticket_types::Forced.name
-                         ? ticket_types::Forced
-                         : ticket_types::Portal,
-                     record.level, record.ticksLeft));
+              Ticket(*ticketType, record.level, record.ticksLeft));
         }
         (void)level->chunkManager->restorePersistentTickets(restore);
       }
@@ -269,13 +269,12 @@ void ServerWorldSet::syncSkyDarken() {
   for (const auto &level : levels_) {
     if (!level || !level->world)
       continue;
-    if (level->stem.id == "minecraft:overworld") {
-      level->world->setBaseSkyLightLevel(overworldBase);
-    } else if (level->stem.id == "minecraft:the_nether") {
-      level->world->setBaseSkyLightLevel(4.0f);
-    } else {
-      level->world->setBaseSkyLightLevel(15.0f);
-    }
+    const DimensionTypeSpec &dimType = level->world->dimension();
+    const float baseSkyLight =
+        (!dimType.hasFixedTime && dimType.defaultClock == "minecraft:overworld")
+            ? overworldBase
+            : dimType.defaultBaseSkyLightLevel;
+    level->world->setBaseSkyLightLevel(baseSkyLight);
     level->world->updateSkyBrightness();
   }
 }

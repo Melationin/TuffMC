@@ -53,7 +53,7 @@ std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
     entities.pop_back();
     throw std::logic_error("generated duplicate entity UUID");
   }
-  if (dynamic_cast<ItemEntity *>(entity.get()))
+  if (entity->isItemEntity())
     wakeHopperItemWatchers(entity->position);
   if (managedEntityMutationObserver && !entity->isPlayer())
     managedEntityMutationObserver(entity->position, entity->position,
@@ -320,7 +320,7 @@ std::vector<Entity *> World::entitiesInSectionRange(int minX, int maxX, int minZ
 
 void World::synchronizeEntityAfterMove(Entity &entity, Vec3 previousPosition) {
   entityManager_->updateEntity(entity);
-  if (dynamic_cast<ItemEntity *>(&entity))
+  if (entity.isItemEntity())
     wakeHopperItemWatchers(entity.position);
   if (managedEntityMutationObserver && !entity.isPlayer())
     managedEntityMutationObserver(previousPosition, entity.position, entity.uuid,
