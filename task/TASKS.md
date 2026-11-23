@@ -4768,3 +4768,63 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 未实现其余冷门生物专属 AI、完整数据驱动 JSON 战利品表求值（`blockDrops` 仍留 `// TODO`）及叶片非随机刻破坏的树苗/木棍/苹果掉落；未运行真实 26.1 在线差分测试。
 
 实现提交：`e0067a4`。
+
+
+### 2026-11-24：26.1 主世界 → 下界 → 末地全维度生物 AI（跳过村民与猪灵）
+
+**范围**
+
+1. **共享 AI 导航、控制与中立状态底座**：
+   - `WallClimberNavigation`、`SwimNodeEvaluator`、`WaterBoundPathNavigation`、`SmoothSwimmingMoveControl`、`SmoothSwimmingLookControl`、`FlyingMoveControl`；
+   - `RangedAttackMob`、`RangedBowAttackGoal`、`RangedAttackGoal`、`LeapAtTargetGoal`、`RestrictSunGoal`、`FleeSunGoal`、`AvoidEntityGoal`、`RandomSwimmingGoal`、`TryFindWaterGoal`、`BreathAirGoal`；
+   - `NeutralMobState`（持久化仇恨计时器与 `AngerTime`/`AngryAt` NBT）；`Mob::isSunBurnTick`/`burnUndeadIfSunBurn` 不死日光燃烧、`LivingEntity` 虚化 `onClimbable`/`isSensitiveToWater`（雨/水溺水伤害）与 `Arrow::customEffects`。
+2. **主世界 Wave O-1（经典怪物、鸡与末影人）**：
+   - `AbstractSkeleton` 家族（`Skeleton`、`Stray` 缓速箭、`Bogged` 50/70 刻毒箭、`Parched` 虚弱箭且不畏日照）：弓/近战动态切换、走位拉弓、避日与躲狼；
+   - `Spider` / `CaveSpider`（爬墙导航、扑击、白天中立、洞穴蜘蛛中毒）；`Creeper` 接入躲猫/豹猫；
+   - `Chicken`（缓降免疫摔伤、`EggLayTime` 下蛋、种子繁殖）；
+   - `Enderman`（凝视激怒与雕刻南瓜免疫、冻结回视、遇水/受箭/日光瞬移、方块搬运与 `carriedBlockState`/`AngerTime`/`AngryAt` 持久化）。
+3. **主世界 Wave O-2（水生、飞行与女巫）**：
+   - `AbstractFish` / `AbstractSchoolingFish`（`Cod`、`Salmon`、`TropicalFish`、`Pufferfish` 集群跟随、陆地扑腾、脱水窒息、河豚膨胀与接触中毒）；
+   - `Squid` / `GlowSquid`（3D 游动、受击逃逸与发光鱿鱼 `DarkTicksRemaining`）；`Guardian`（80 刻激光蓄力伤害、静止荆棘反伤）；
+   - `Bat`（吸顶倒挂、惊醒与洞穴盘旋）、`Phantom`（盘旋/俯冲阶段与日光燃烧）、`Witch` + `ThrownPotion`（`minecraft:splash_potion` 喷溅药水、自饮水肺/抗火/治疗/迅捷与 85% 魔法减伤）。
+4. **主世界 Wave O-3（宠物、傀儡与兔子）**：
+   - `TamableAnimal`（`SitWhenOrderedToGoal`、`FollowOwnerGoal` 含 >12 格瞬移、`OwnerHurtByTargetGoal`、`OwnerHurtTargetGoal`）、`Wolf`（骨头驯服 40 HP/肉类回血繁殖/项圈染色/中立群怒）、`Cat`、`Ocelot`、`Rabbit`（`RabbitJumpControl`/`RabbitMoveControl` 跳跃与胡萝卜繁殖）；
+   - `IronGolem`（击飞攻击、铁锭修复、摔落与水下免疫、`PlayerCreated` 标记）、`SnowGolem`（雪球远程攻击、`mobGriefing` 雪径、遇水/炎热融化、剪南瓜）。
+5. **下界 Wave N-1（跳过猪灵/猪灵蛮兵）**：
+   - `AbstractHurtingProjectile` / `Fireball` / `SmallFireball`（`minecraft:small_fireball`）/ `LargeFireball`（`minecraft:fireball`，支持玩家攻击反弹与爆炸）；
+   - `Blaze`（悬停与三连小火球）、`Ghast`（3D `GhastMoveControl`、大火球射击与玩家反弹 1000 伤一击必杀）、`WitherSkeleton`（石剑近战与 10 秒凋零）、`ZombifiedPiglin`（中立与 `alertOthers` 群体警报）、`Strider`（岩浆行走 `floatStrider`、离浆颤抖减速、诡异菌繁殖）、`Hoglin`（成年击飞/幼体逃跑、绯红菌繁殖、主世界转化计时）。
+6. **末地 Wave E-1**：
+   - `ShulkerBullet`（`minecraft:shulker_bullet`，曼哈顿寻路、4 点伤害 + 10 秒漂浮、受击销毁、和平消失）；
+   - `Shulker`（硬碰撞箱与动态开合碰撞高度、闭壳 +20 护甲与弹箭、失撑瞬移、潜影弹命中同色自殖）；
+   - `Endermite`（2400 刻自然消失、`Lifetime` NBT 及与 `Enderman` 的跨实体仇恨联动）。
+
+**源码依据**
+
+- `net/minecraft/world/entity/ai/{navigation/WallClimberNavigation,navigation/WaterBoundPathNavigation,control/SmoothSwimmingMoveControl,control/FlyingMoveControl,goal/*}.java`
+- `net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java`
+- `net/minecraft/world/entity/{NeutralMob,TamableAnimal,ambient/Bat,animal/*,monster/*,projectile/*}.java`
+- `net/minecraft/world/entity/SpawnPlacements.java`
+
+**改动文件**
+
+- 新增 `include/redstone/world/entity/ai/{control/smooth_swimming_move_control,goal/ranged_and_special_goals,goal/water_goals,navigation/wall_climber_navigation,navigation/water_bound_path_navigation,pathfinder/swim_node_evaluator}.hpp` 及对应 `src/` 实现
+- 新增 `include/redstone/world/entity/mob/{neutral_mob,overworld_monsters,aquatic_mobs,flying_and_witch,tamable_and_pets,golems,nether_mobs,end_mobs}.hpp`、`include/redstone/world/entity/projectile/{thrown_potion,fireballs,shulker_bullet}.hpp` 及对应 `src/` 实现
+- 修改 `CMakeLists.txt`、`include/redstone/world/entity/{living_entity,mob,projectiles,ai/navigation/path_navigation,mob/ageable_mob,mob/livestock,mob/monster,projectile/projectile}.hpp`、`include/redstone/world/level/engine.hpp`、`src/world/entity/{entity_codec_general,living_entity,mob,mob/ageable_mob,mob/livestock,mob/monster,projectile/projectile}.cpp`、`src/world/level/spawning/spawn_placement.cpp`
+- 新增测试 `tests/{overworld_mobs_o1,overworld_mobs_o2,overworld_mobs_o3,nether_mobs,end_mobs}_tests.cpp`，更新 `tests/{entity_stage2,mob_spawning,mob_spawning_placement,natural_spawner}_tests.cpp`
+
+**测试、构建与压测对照**
+
+- WSL2 Release `-O3` + `jemalloc` 全量构建通过（全部新增与修改 TU 零警告），CTest **85/85（100%）通过**。
+- 100×100（10,000 主世界区块，`seed=12345`，16 线程生成 + 同步光照 + `SPAWN`）+ 25 假人全实装 AI 离线压测：
+  - **Scen 1（0 玩家）**：TOTAL **`9.02 ms`**（`Entities+Rest: 6.31 ms`）；
+  - **Scen 2（1 玩家）**：TOTAL **`7.30 ms`**（`max=9.99 ms`，`>20ms=0`）；
+  - **Scen 3（25 玩家 + 3,733 全实装 AI 活体生物 + 刷怪 + 10k 随机刻）**：TOTAL **`23.67 ms`**（`p99=26.43 ms`，`max=26.94 ms`，`>50ms=0`；`natSpawn 7.64 ms`、`randomTk 2.88 ms`、`Entities+Rest 13.15 ms` ≈ `3.52 µs/mob`）；
+  - **Scen 4（25 玩家，3,689 生物 `NoAI=true`）**：TOTAL **`11.85 ms`**（`Entities+Rest: 8.86 ms`）；
+  - **Scen 5（25 玩家，3,644 生物 `NoAI=false`）**：TOTAL **`14.68 ms`**（`p99=16.51 ms`，`max=16.62 ms`，`>20ms=0`；`Entities+Rest: 11.77 ms`，全品种纯 AI 增量 **`+2.90 ms/t` ≈ `0.80 µs/mob`**）；内存 RSS **`1,158 MB`**。
+- 结论范围：26.1 源码对照 + C++ 85/85 回归测试 + 100×100 全实装 AI 离线压测；本轮未运行真实 26.1 服务端在线差分测试。
+
+**明确没有做**
+
+- 按要求跳过 `Villager`、`Piglin` / `PiglinBrute`；未实现 `EnderDragon` / `Wither` / `Warden` Boss 级多阶段 AI、`Hoglin -> Zoglin` 实际转化（已留 `// TODO`）及非 `Direction::Down` 附着面的潜影贝非轴对齐动态 AABB 覆写（已留 `// TODO`）；未运行真实 26.1 在线差分测试。
+
+实现提交：`8ed008f`。
