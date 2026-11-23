@@ -4828,3 +4828,39 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 按要求跳过 `Villager`、`Piglin` / `PiglinBrute`；未实现 `EnderDragon` / `Wither` / `Warden` Boss 级多阶段 AI、`Hoglin -> Zoglin` 实际转化（已留 `// TODO`）及非 `Direction::Down` 附着面的潜影贝非轴对齐动态 AABB 覆写（已留 `// TODO`）；未运行真实 26.1 在线差分测试。
 
 实现提交：`8ed008f`。
+
+
+### 2026-11-24：26.1 猪灵（`Piglin`）与猪灵蛮兵（`PiglinBrute`）`Brain` AI 与以物易物
+
+**范围**
+
+1. **`Brain` 记忆模块扩展**：在 `brain.hpp` 的 `MemoryValue` 新增 `std::array<std::int32_t, 4>`（UUID 存储），并补齐 11 个猪灵专用 `MemoryModuleType`（`NearestVisibleAdultPiglins`、`NearbyAdultPiglins`、`NearestPlayerHoldingWantedItem`、`NearestTargetablePlayerNotWearingGold`、`NearestVisibleZombified`、`NearestVisibleHuntableHoglin`、`NearestVisibleBabyHoglin`、`VisibleAdultPiglinCount`、`VisibleAdultHoglinCount`、`TimeTryingToReachAdmireItem`、`DisableWalkToAdmireItem`）。
+2. **精确 26.1 以物易物战利品表与标签判定**（`piglin_bartering.{hpp,cpp}`）：
+   - 完整复刻 `VanillaPiglinBarterLoot.java` 全部 19 项（总权重 469），包含 26.1 新增 `minecraft:dried_ghast`（权重 10）、灵魂疾行 1..3 附魔书（`stored_enchantments`）与铁靴（`enchantments`）、抗火/喷溅抗火/水瓶药水（`potion_contents`）、末影珍珠、黑曜石/哭泣黑曜石、光灵箭、火焰弹等；
+   - 接入 `minecraft:piglin_loved` / `piglin_food` / `piglin_safe_armor` / `piglin_repellents`（灵魂篝火仅点亮时排斥）/ `guarded_by_piglins` 数据标签。
+3. **`AbstractPiglin`、`Piglin`、`PiglinBrute` 与 `Brain` 调度**（`piglin.{hpp,cpp}`、`piglin_ai.cpp`）：
+   - **以物易物闭环**：支持玩家右键喂金锭（`Piglin::interact`）与地上捡取金锭（`StartAdmiringItemIfSeen` / `pickUpItem`），副手端详 119 刻（`Activity::AdmireItem`）到期后按 `rollPiglinBarterLoot` 向玩家丢出交易产物；端详中受击置 `AdmiringDisabled`（200 刻）取消交易并群体激怒；死亡掉落副手及 8 格背包物品。
+   - **战斗、避让与尸化**：`PiglinSpecificSensor` 感知金甲中立、受保护方块/容器破坏与开启（`session_interaction.cpp` 接入 `PiglinAi::angerNearbyPiglins`）、弩 25 刻蓄力射箭 / 金剑近战切换、远离灵魂火排斥方块与僵尸猪灵、狩猎疣猪兽与庆祝跳舞；主世界超过 300 刻实际转化为 `ZombifiedPiglin`（转移幼体与装备并施加 200 刻反胃）。
+   - **`PiglinBrute`**：启用 `minecraft:piglin_brute` 支持与 `SpawnPlacements`，金斧近战、`PiglinBruteAi` 守卫 `Home`、无视金甲与金锭交易、主世界 300 刻尸化。
+
+**源码依据**
+
+- `net/minecraft/data/loot/packs/VanillaPiglinBarterLoot.java`
+- `net/minecraft/world/entity/monster/piglin/{AbstractPiglin,Piglin,PiglinAi,PiglinArmPose,PiglinBrute,PiglinBruteAi,RememberIfHoglinWasKilled,StartAdmiringItemIfSeen,StartHuntingHoglin,StopAdmiringIfItemTooFarAway,StopAdmiringIfTiredOfTryingToReachItem,StopHoldingItemIfNoLongerAdmiring}.java`
+- `net/minecraft/world/entity/ai/sensing/{PiglinSpecificSensor,PiglinBruteSpecificSensor}.java`
+
+**改动文件**
+
+- 新增 `include/redstone/world/entity/mob/{piglin,piglin_bartering}.hpp`、`src/world/entity/mob/{piglin,piglin_ai,piglin_bartering}.cpp`、`tests/piglin_ai_tests.cpp`
+- 修改 `CMakeLists.txt`、`include/redstone/world/entity/ai/brain/brain.hpp`、`include/redstone/world/entity/mob.hpp`、`include/redstone/world/entity/mob/monster.hpp`、`src/world/entity/mob.cpp`、`src/world/entity/mob/monster.cpp`、`src/world/level/spawning/spawn_placement.cpp`、`src/network/session_interaction.cpp`、`tests/mob_spawning_tests.cpp`
+
+**测试与构建结果**
+
+- WSL2 Release `-O3` + `jemalloc` 全量构建通过（0 警告），CTest **86/86（100%）通过**（新增 `piglin_ai` 覆盖战利品表 19 项统计与组件校验、右键与地面以物易物、受击取消与死亡掉落、金甲中立与 `angerNearbyPiglins`、弩/近战战斗、灵魂火与僵尸猪灵避让、主世界 300 刻转化与 NBT 往返、以及 `PiglinBrute` 行为）。
+- 结论范围：26.1 源码对照 + C++ 86/86 回归测试；本轮未运行真实 26.1 服务端在线差分测试。
+
+**明确没有做**
+
+- 暂未实现村民 AI；猪灵骑乘幼体疣猪兽（`Ride` 活动）细节与完整 JSON 数据驱动战利品表加载留待后续。
+
+实现提交：`a6a9731`。
