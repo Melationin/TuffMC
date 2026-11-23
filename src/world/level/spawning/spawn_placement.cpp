@@ -1066,6 +1066,8 @@ SpawnPlacements::SpawnPlacements() {
             uncachedRuleThunk<ruleMobFallback>);
   addCached("minecraft:piglin", ground, rulePiglin,
             uncachedRuleThunk<rulePiglin>);
+  addCached("minecraft:piglin_brute", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
   addCached("minecraft:pillager", ground, rulePatrollingMonster,
             uncachedRuleThunk<rulePatrollingMonster>);
   addCached("minecraft:polar_bear", ground, rulePolarBear,

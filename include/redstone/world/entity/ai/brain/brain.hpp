@@ -10,6 +10,7 @@
 #include "redstone/core/hash.hpp"
 #include "redstone/world/level/engine_types.hpp"
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -92,6 +93,17 @@ enum class MemoryModuleType : std::uint16_t {
   Pacified,
   DisturbanceLocation,
   ItemPickupCooldownTicks,
+  NearestVisibleAdultPiglins,
+  NearbyAdultPiglins,
+  NearestPlayerHoldingWantedItem,
+  NearestTargetablePlayerNotWearingGold,
+  NearestVisibleZombified,
+  NearestVisibleHuntableHoglin,
+  NearestVisibleBabyHoglin,
+  VisibleAdultPiglinCount,
+  VisibleAdultHoglinCount,
+  TimeTryingToReachAdmireItem,
+  DisableWalkToAdmireItem,
 };
 
 /// 记忆槽位前置状态条件，对应原版 26.1 `MemoryStatus`。
@@ -134,7 +146,7 @@ enum class Activity : std::uint8_t {
 /// 记忆值多态容器。
 using MemoryValue =
     std::variant<std::monostate, bool, int, std::int64_t, float, double, Pos,
-                 Vec3, std::weak_ptr<Entity>,
+                 Vec3, std::array<std::int32_t, 4>, std::weak_ptr<Entity>,
                  std::vector<std::weak_ptr<Entity>>>;
 
 /// 带过期时间（TTL）的记忆槽位值，对应原版 `ExpirableValue` 与 `MemorySlot`。

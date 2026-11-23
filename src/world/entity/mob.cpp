@@ -103,7 +103,7 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:phantom", kSup, {20.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:pig", kAge, {10.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:piglin", kSup | F::Piglin, {16.0, 0.35, 16.0, 5.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:piglin_brute", kNone, {50.0, 0.35, 12.0, 7.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:piglin_brute", kSup, {50.0, 0.35, 12.0, 7.0, 0.0, 0.6}),
     makeMobSpec("minecraft:pillager", kSup, {24.0, 0.35, 32.0, 5.0, 0.0, 0.6}, 1),
     makeMobSpec("minecraft:polar_bear", kAge, {30.0, 0.25, 20.0, 6.0, 0.0, 0.6}),
     makeMobSpec("minecraft:pufferfish", kSup | kWater, {3.0, 0.7, 16.0, 2.0, 0.0, 0.6}, 8),
@@ -175,6 +175,7 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:spider", &makeMobOf<Spider>);
     map.emplace("minecraft:cave_spider", &makeMobOf<CaveSpider>);
     map.emplace("minecraft:piglin", &makeMobOf<Piglin>);
+    map.emplace("minecraft:piglin_brute", &makeMobOf<PiglinBrute>);
     map.emplace("minecraft:wandering_trader", &makeMobOf<WanderingTrader>);
     map.emplace("minecraft:cat", &makeMobOf<Cat>);
     map.emplace("minecraft:ocelot", &makeMobOf<Ocelot>);

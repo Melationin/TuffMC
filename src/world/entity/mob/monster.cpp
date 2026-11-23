@@ -280,42 +280,6 @@ SpawnGroupData CaveSpider::finalizeSpawn(World &world, SpawnGroupData groupData,
   return Monster::finalizeSpawn(world, groupData, reason);
 }
 
-Piglin::Piglin(std::string_view typeId) : Monster(typeId) {
-  entityData_.define(kDataPiglinImmuneId, EntityDataSerializer::Boolean,
-                     false);
-  entityData_.define(kDataPiglinBabyId, EntityDataSerializer::Boolean, false);
-}
-
-void Piglin::setAge(int newAge) {
-  const bool wasBaby = isBaby();
-  age = newAge;
-  const bool nowBaby = isBaby();
-  if (wasBaby != nowBaby)
-    refreshDimensions();
-  entityData_.set(kDataPiglinBabyId, nowBaby);
-}
-
-EntityDimensions Piglin::getDimensions(Pose pose) const {
-  return isBaby() ? resolveBabyDimensions() : Monster::getDimensions(pose);
-}
-
-void Piglin::syncDataFields() {
-  Monster::syncDataFields();
-  entityData_.set(kDataPiglinBabyId, isBaby());
-}
-
-void Piglin::addAdditionalSaveData(nbt::Tag &compound) const {
-  Monster::addAdditionalSaveData(compound);
-  entity_nbt::addTag(compound, "IsBaby",
-                     entity_nbt::intTag(1, isBaby() ? 1 : 0));
-}
-
-void Piglin::readAdditionalSaveData(const nbt::Tag &compound) {
-  if (auto baby = entity_nbt::integerField(compound, "IsBaby"))
-    setBaby(*baby != 0);
-  Monster::readAdditionalSaveData(compound);
-}
-
 Creeper::Creeper(std::string_view typeId) : Monster(typeId) {
   entityData_.define(kDataSwellDirId, EntityDataSerializer::Int, -1);
   entityData_.define(kDataIsPoweredId, EntityDataSerializer::Boolean, false);

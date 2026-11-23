@@ -1,4 +1,5 @@
 #include "network/session_internal.hpp"
+#include "redstone/world/entity/entity.hpp"
 
 namespace redstone::net {
 void Session::acknowledge(int sequence) {
@@ -109,6 +110,10 @@ void Session::playerAction(Reader &in) {
       // ServerPlayerGameMode.destroyBlock -> Level.removeBlock(pos, false):
       // creative breaking keeps the water of a waterlogged host.
       world_->removeBlock(p);
+      if (playerEntity_ && !playerEntity_->creative &&
+          !playerEntity_->spectator && isGuardedByPiglins(old)) {
+        PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
+      }
     }
     sendBlockUpdate(p);
     acknowledge(sequence);
@@ -401,6 +406,10 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
   openContainer_ = std::move(opened);
 
   containerUpdateOpenCount(*world_, pos, state, +1);
+  if (playerEntity_ && !playerEntity_->creative && !playerEntity_->spectator &&
+      isGuardedByPiglins(state)) {
+    PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, false);
+  }
 
   Writer openOut;
   openOut.varInt(cid);

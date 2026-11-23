@@ -519,6 +519,7 @@ std::shared_ptr<Mob> createMob(std::string_view typeId);
 #include "redstone/world/entity/mob/monster.hpp"
 #include "redstone/world/entity/mob/overworld_monsters.hpp"
 #include "redstone/world/entity/mob/nether_mobs.hpp"
+#include "redstone/world/entity/mob/piglin.hpp"
 #include "redstone/world/entity/mob/end_mobs.hpp"
 #include "redstone/world/entity/mob/slime.hpp"
 #include "redstone/world/entity/mob/aquatic_mobs.hpp"

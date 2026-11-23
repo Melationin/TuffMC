@@ -77,17 +77,19 @@ void testSupportedTypesCoverAssets(const std::filesystem::path &worldgenDir) {
   // S-5：custom spawner 额外生成 phantom / trader_llama / wandering_trader，
   // O-1 另行启用 cave_spider（原版矿井刷怪笼生成，不在群系刷怪表里），
   // O-3 启用 iron_golem / snow_golem（玩家/村庄构造傀儡，MobCategory::Misc），
-  // E-1 启用 endermite / shulker（末影珍珠/潜影贝结构生成，不在群系刷怪表里），因此支持表为资产集 + 8。
+  // E-1 启用 endermite / shulker（末影珍珠/潜影贝结构生成，不在群系刷怪表里），
+  // N-2 启用 piglin_brute（猪灵堡垒结构生成，不在群系刷怪表里），因此支持表为资产集 + 9。
   require(assetTypes.size() == 55,
           "assets must expose 55 spawnable mob types, got " +
               std::to_string(assetTypes.size()));
-  require(supportedMobTypeIds().size() == assetTypes.size() + 8,
+  require(supportedMobTypeIds().size() == assetTypes.size() + 9,
           "supportedMobTypeIds must be the asset set plus the three S-5 "
-          "custom-spawner types, cave_spider, golems, and E-1 end mobs");
+          "custom-spawner types, cave_spider, golems, E-1 end mobs, and piglin_brute");
   for (const char *extra : {"minecraft:cave_spider",
                             "minecraft:endermite",
                             "minecraft:iron_golem",
                             "minecraft:phantom",
+                            "minecraft:piglin_brute",
                             "minecraft:shulker",
                             "minecraft:snow_golem",
                             "minecraft:trader_llama",
@@ -513,8 +515,11 @@ void testFactoryUsesEntityTypeMetadata() {
   require(piglin && piglin->type().allowedInPeaceful,
           "piglin is allowed in peaceful (26.1)");
   const auto piglinBrute = createMob(world, "minecraft:piglin_brute");
-  require(piglinBrute == nullptr,
-          "piglin_brute is outside the S-1 asset-derived support table");
+  require(piglinBrute && !piglinBrute->type().allowedInPeaceful,
+          "piglin_brute is supported and disallowed in peaceful (26.1)");
+  const auto warden = createMob(world, "minecraft:warden");
+  require(warden == nullptr,
+          "warden is outside the current mob support table");
   const auto zombified = createMob(world, "minecraft:zombified_piglin");
   require(zombified && zombified->type().fireImmune,
           "zombified piglin fire immunity from EntityType");
