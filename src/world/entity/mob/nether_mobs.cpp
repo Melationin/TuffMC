@@ -1,0 +1,978 @@
+#include "redstone/world/entity/mob/nether_mobs.hpp"
+
+#include "redstone/world/block/block.hpp"
+#include "redstone/world/entity/ai/goal/animal_goals.hpp"
+#include "redstone/world/entity/ai/goal/combat_goals.hpp"
+#include "redstone/world/entity/ai/goal/common_goals.hpp"
+#include "redstone/world/entity/ai/goal/target_goals.hpp"
+#include "redstone/world/entity/ai/util/random_pos.hpp"
+#include "redstone/world/entity/player.hpp"
+#include "redstone/world/entity/projectile/fireballs.hpp"
+#include "redstone/world/entity/projectile/projectile.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <numbers>
+#include <utility>
+
+namespace redstone {
+namespace {
+
+constexpr float kRadToDegF = 180.0f / std::numbers::pi_v<float>;
+constexpr double kDegToRad = std::numbers::pi / 180.0;
+
+// ===========================================================================
+// Blaze Goals & MoveTowardsRestrictionGoal
+// ===========================================================================
+
+class MoveTowardsRestrictionGoal final : public Goal {
+public:
+  MoveTowardsRestrictionGoal(PathfinderMob &mob, double speedModifier)
+      : mob_(mob), speedModifier_(speedModifier) {
+    setFlags(Goal::Flag::Move);
+  }
+
+  bool canUse(World &world) override {
+    if (!mob_.hasHome() || mob_.isWithinHome(mob_.blockPosition())) {
+      return false;
+    }
+    const Pos home = mob_.homePosition();
+    const auto target = DefaultRandomPos::getPosTowards(
+        world, mob_, 16, 7,
+        Vec3{static_cast<double>(home.x), static_cast<double>(home.y),
+             static_cast<double>(home.z)},
+        std::numbers::pi * 0.5);
+    if (!target.has_value()) {
+      return false;
+    }
+    wantedX_ = target->x;
+    wantedY_ = target->y;
+    wantedZ_ = target->z;
+    return true;
+  }
+
+  bool canContinueToUse(World &world) override {
+    (void)world;
+    return !mob_.navigation().isDone();
+  }
+
+  void start(World &world) override {
+    mob_.navigation().moveTo(world, wantedX_, wantedY_, wantedZ_,
+                             speedModifier_);
+  }
+
+private:
+  PathfinderMob &mob_;
+  double wantedX_ = 0.0;
+  double wantedY_ = 0.0;
+  double wantedZ_ = 0.0;
+  double speedModifier_ = 1.0;
+};
+
+class BlazeAttackGoal final : public Goal {
+public:
+  explicit BlazeAttackGoal(Blaze &blaze) : blaze_(blaze) {
+    setFlags(Goal::Flag::Move | Goal::Flag::Look);
+  }
+
+  bool canUse(World &world) override {
+    const auto target = blaze_.getTarget();
+    return target != nullptr && target->isAlive() &&
+           blaze_.canAttack(world, *target);
+  }
+
+  void start(World &world) override {
+    (void)world;
+    attackStep_ = 0;
+  }
+
+  void stop(World &world) override {
+    (void)world;
+    blaze_.setCharged(false);
+    lastSeen_ = 0;
+  }
+
+  bool requiresUpdateEveryTick() const override { return true; }
+
+  void tick(World &world) override {
+    --attackTime_;
+    const auto target = blaze_.getTarget();
+    if (!target) {
+      return;
+    }
+    const bool hasLos = blaze_.sensing().hasLineOfSight(world, *target);
+    if (hasLos) {
+      lastSeen_ = 0;
+    } else {
+      ++lastSeen_;
+    }
+
+    const double distSqr = blaze_.distanceToSqr(*target);
+    const double followRange = blaze_.attributeValue(AttributeId::FollowRange);
+    if (distSqr < 4.0) {
+      if (!hasLos) {
+        return;
+      }
+      if (attackTime_ <= 0) {
+        attackTime_ = 20;
+        blaze_.doHurtTarget(world, *target);
+      }
+      blaze_.moveControl().setWantedPosition(
+          target->position.x, target->position.y, target->position.z, 1.0);
+    } else if (distSqr < followRange * followRange && hasLos) {
+      const double xd = target->position.x - blaze_.position.x;
+      const double yd =
+          (target->position.y +
+           static_cast<double>(target->dimensions().height) * 0.5) -
+          (blaze_.position.y +
+           static_cast<double>(blaze_.dimensions().height) * 0.5);
+      const double zd = target->position.z - blaze_.position.z;
+
+      if (attackTime_ <= 0) {
+        ++attackStep_;
+        if (attackStep_ == 1) {
+          attackTime_ = 60;
+          blaze_.setCharged(true);
+        } else if (attackStep_ <= 4) {
+          attackTime_ = 6;
+        } else {
+          attackTime_ = 100;
+          attackStep_ = 0;
+          blaze_.setCharged(false);
+        }
+
+        if (attackStep_ > 1) {
+          const double sqd = std::sqrt(std::sqrt(distSqr)) * 0.5;
+          // TODO: emit world levelEvent(1018) / blaze shoot sound once levelEvent broadcast exists
+          const double spread = 2.297 * sqd;
+          const double dx =
+              xd + (world.random.nextDouble() - world.random.nextDouble()) *
+                       spread;
+          const double dz =
+              zd + (world.random.nextDouble() - world.random.nextDouble()) *
+                       spread;
+          auto fireball = std::make_shared<SmallFireball>();
+          fireball->setOwner(&blaze_);
+          fireball->setPos(
+              blaze_.position.x,
+              blaze_.position.y +
+                  static_cast<double>(blaze_.dimensions().height) * 0.5 + 0.5,
+              blaze_.position.z);
+          fireball->assignDirectionalMovement(Vec3{dx, yd, dz},
+                                              fireball->accelerationPower());
+          world.addEntity(std::move(fireball));
+        }
+      }
+
+      blaze_.lookControl().setLookAt(*target, 10.0f, 10.0f);
+    } else if (lastSeen_ < 5) {
+      blaze_.moveControl().setWantedPosition(
+          target->position.x, target->position.y, target->position.z, 1.0);
+    }
+  }
+
+private:
+  Blaze &blaze_;
+  int attackStep_ = 0;
+  int attackTime_ = 0;
+  int lastSeen_ = 0;
+};
+
+// ===========================================================================
+// Ghast MoveControl & Goals
+// ===========================================================================
+
+class GhastMoveControl final : public MoveControl {
+public:
+  explicit GhastMoveControl(Ghast &ghast) : MoveControl(ghast), ghast_(ghast) {}
+
+  void tick(World &world) override {
+    if (operation_ != Operation::MoveTo) {
+      return;
+    }
+    if (floatDuration_-- <= 0) {
+      floatDuration_ += world.random.nextInt(5) + 2;
+      const Vec3 travel{wantedX_ - ghast_.position.x,
+                        wantedY_ - ghast_.position.y,
+                        wantedZ_ - ghast_.position.z};
+      const double dist = travel.length();
+      const int steps = std::max(1, static_cast<int>(std::ceil(dist)));
+      if (dist > 1.0e-7 && canReach(world, travel, steps)) {
+        const double flyingSpeed =
+            ghast_.attributeValue(AttributeId::FlyingSpeed);
+        ghast_.setDeltaMovement(ghast_.deltaMovement +
+                                travel.normalize() * (flyingSpeed * 5.0 / 3.0));
+        ++ghast_.motionRevision;
+      } else {
+        operation_ = Operation::Wait;
+      }
+    }
+  }
+
+private:
+  bool canReach(World &world, Vec3 travel, int steps) const {
+    const Aabb box = ghast_.boundingBox();
+    for (int i = 1; i <= steps; ++i) {
+      const double t = static_cast<double>(i) / static_cast<double>(steps);
+      if (!world.noCollision(&ghast_, box.move(travel * t))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  Ghast &ghast_;
+  int floatDuration_ = 0;
+};
+
+class RandomFloatAroundGoal final : public Goal {
+public:
+  explicit RandomFloatAroundGoal(Ghast &ghast) : ghast_(ghast) {
+    setFlags(Goal::Flag::Move);
+  }
+
+  bool canUse(World &world) override {
+    (void)world;
+    const MoveControl &mc = ghast_.moveControl();
+    if (!mc.hasWanted()) {
+      return true;
+    }
+    const double dx = mc.getWantedX() - ghast_.position.x;
+    const double dy = mc.getWantedY() - ghast_.position.y;
+    const double dz = mc.getWantedZ() - ghast_.position.z;
+    const double distSqr = dx * dx + dy * dy + dz * dz;
+    return distSqr < 1.0 || distSqr > 3600.0;
+  }
+
+  bool canContinueToUse(World &world) override {
+    (void)world;
+    return false;
+  }
+
+  void start(World &world) override {
+    for (int attempt = 0; attempt < 64; ++attempt) {
+      const double tx = ghast_.position.x +
+                        (world.random.nextFloat() * 2.0f - 1.0f) * 16.0;
+      const double ty = ghast_.position.y +
+                        (world.random.nextFloat() * 2.0f - 1.0f) * 8.0;
+      const double tz = ghast_.position.z +
+                        (world.random.nextFloat() * 2.0f - 1.0f) * 16.0;
+      const Vec3 candidate{tx, ty, tz};
+      if (ghast_.hasHome() && !ghast_.isWithinHome(candidate)) {
+        continue;
+      }
+      const Pos bp{static_cast<int>(std::floor(tx)),
+                   static_cast<int>(std::floor(ty)),
+                   static_cast<int>(std::floor(tz))};
+      if (world.isLoaded(bp) && !isAirState(world.getBlock(bp))) {
+        continue;
+      }
+      ghast_.moveControl().setWantedPosition(tx, ty, tz, 1.0);
+      return;
+    }
+    const double fx =
+        ghast_.position.x + (world.random.nextFloat() * 2.0f - 1.0f) * 16.0;
+    const double fy =
+        ghast_.position.y + (world.random.nextFloat() * 2.0f - 1.0f) * 8.0;
+    const double fz =
+        ghast_.position.z + (world.random.nextFloat() * 2.0f - 1.0f) * 16.0;
+    ghast_.moveControl().setWantedPosition(fx, fy, fz, 1.0);
+  }
+
+private:
+  Ghast &ghast_;
+};
+
+class GhastLookGoal final : public Goal {
+public:
+  explicit GhastLookGoal(Ghast &ghast) : ghast_(ghast) {
+    setFlags(Goal::Flag::Look);
+  }
+
+  bool canUse(World &world) override {
+    (void)world;
+    return true;
+  }
+
+  bool requiresUpdateEveryTick() const override { return true; }
+
+  void tick(World &world) override {
+    (void)world;
+    const auto target = ghast_.getTarget();
+    if (!target) {
+      const Vec3 movement = ghast_.deltaMovement;
+      if (movement.horizontalDistanceSqr() > 1.0e-12) {
+        ghast_.yaw = -static_cast<float>(std::atan2(movement.x, movement.z)) *
+                     kRadToDegF;
+        ghast_.yBodyRot = ghast_.yaw;
+      }
+    } else if (target->distanceToSqr(ghast_) < 4096.0) {
+      const double xdd = target->position.x - ghast_.position.x;
+      const double zdd = target->position.z - ghast_.position.z;
+      ghast_.yaw = -static_cast<float>(std::atan2(xdd, zdd)) * kRadToDegF;
+      ghast_.yBodyRot = ghast_.yaw;
+    }
+  }
+
+private:
+  Ghast &ghast_;
+};
+
+class GhastShootFireballGoal final : public Goal {
+public:
+  explicit GhastShootFireballGoal(Ghast &ghast) : ghast_(ghast) {}
+
+  bool canUse(World &world) override {
+    (void)world;
+    return ghast_.getTarget() != nullptr;
+  }
+
+  void start(World &world) override {
+    (void)world;
+    chargeTime_ = 0;
+  }
+
+  void stop(World &world) override {
+    (void)world;
+    ghast_.setCharging(false);
+  }
+
+  bool requiresUpdateEveryTick() const override { return true; }
+
+  void tick(World &world) override {
+    const auto target = ghast_.getTarget();
+    if (!target) {
+      return;
+    }
+    if (target->distanceToSqr(ghast_) < 4096.0 &&
+        ghast_.hasLineOfSight(world, *target)) {
+      ++chargeTime_;
+      if (chargeTime_ == 10) {
+        // TODO: emit world levelEvent(1015) / ghast warn sound once levelEvent broadcast exists
+      }
+      if (chargeTime_ == 20) {
+        const double yawRad = static_cast<double>(-ghast_.yaw) * kDegToRad;
+        const double pitchRad = static_cast<double>(ghast_.pitch) * kDegToRad;
+        const double cosPitch = std::cos(pitchRad);
+        const Vec3 viewVector{std::sin(yawRad) * cosPitch, -std::sin(pitchRad),
+                              std::cos(yawRad) * cosPitch};
+        const double spawnX = ghast_.position.x + viewVector.x * 4.0;
+        const double spawnY =
+            ghast_.position.y +
+            static_cast<double>(ghast_.dimensions().height) * 0.5 + 0.5;
+        const double spawnZ = ghast_.position.z + viewVector.z * 4.0;
+        const Vec3 dir{
+            target->position.x - spawnX,
+            (target->position.y +
+             static_cast<double>(target->dimensions().height) * 0.5) -
+                spawnY,
+            target->position.z - spawnZ};
+        // TODO: emit world levelEvent(1016) / ghast shoot sound once levelEvent broadcast exists
+        auto fireball =
+            std::make_shared<LargeFireball>(ghast_.getExplosionPower());
+        fireball->setOwner(&ghast_);
+        fireball->setPos(spawnX, spawnY, spawnZ);
+        fireball->assignDirectionalMovement(dir, fireball->accelerationPower());
+        world.addEntity(std::move(fireball));
+        chargeTime_ = -40;
+      }
+    } else if (chargeTime_ > 0) {
+      --chargeTime_;
+    }
+
+    ghast_.setCharging(chargeTime_ >= 10);
+  }
+
+private:
+  Ghast &ghast_;
+  int chargeTime_ = 0;
+};
+
+// ===========================================================================
+// Hoglin Goals
+// ===========================================================================
+
+class HoglinBabyPanicGoal final : public PanicGoal {
+public:
+  HoglinBabyPanicGoal(Hoglin &hoglin, double speedModifier)
+      : PanicGoal(hoglin, speedModifier), hoglin_(hoglin) {}
+
+  bool canUse(World &world) override {
+    return hoglin_.isBaby() && PanicGoal::canUse(world);
+  }
+
+private:
+  Hoglin &hoglin_;
+};
+
+class HoglinAdultMeleeAttackGoal final : public MeleeAttackGoal {
+public:
+  HoglinAdultMeleeAttackGoal(Hoglin &hoglin, double speedModifier,
+                             bool followEvenIfNotSeen)
+      : MeleeAttackGoal(hoglin, speedModifier, followEvenIfNotSeen),
+        hoglin_(hoglin) {}
+
+  bool canUse(World &world) override {
+    return !hoglin_.isBaby() && MeleeAttackGoal::canUse(world);
+  }
+
+  bool canContinueToUse(World &world) override {
+    return !hoglin_.isBaby() && MeleeAttackGoal::canContinueToUse(world);
+  }
+
+private:
+  Hoglin &hoglin_;
+};
+
+} // namespace
+
+// ===========================================================================
+// Blaze
+// ===========================================================================
+
+Blaze::Blaze(std::string_view typeId) : Monster(typeId) {
+  entityData_.define(kDataFlagsId, EntityDataSerializer::Byte, std::int8_t{0});
+  setPathfindingMalus(PathType::WATER, -1.0f);
+  setPathfindingMalus(PathType::LAVA, 8.0f);
+  setPathfindingMalus(PathType::FIRE_IN_NEIGHBOR, 0.0f);
+  setPathfindingMalus(PathType::FIRE, 0.0f);
+}
+
+void Blaze::registerGoals() {
+  goalSelector().addGoal(4, std::make_unique<BlazeAttackGoal>(*this));
+  goalSelector().addGoal(5,
+                         std::make_unique<MoveTowardsRestrictionGoal>(*this, 1.0));
+  goalSelector().addGoal(
+      7, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0, 0.0f));
+  goalSelector().addGoal(8, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
+  goalSelector().addGoal(8, std::make_unique<RandomLookAroundGoal>(*this));
+  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(
+      2, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Player, true));
+}
+
+bool Blaze::isCharged() const {
+  return (entityData_.get<std::int8_t>(kDataFlagsId) & kFlagCharged) != 0;
+}
+
+void Blaze::setCharged(bool charged) {
+  auto flags = entityData_.get<std::int8_t>(kDataFlagsId);
+  flags = charged ? static_cast<std::int8_t>(flags | kFlagCharged)
+                  : static_cast<std::int8_t>(flags & ~kFlagCharged);
+  entityData_.set(kDataFlagsId, flags);
+}
+
+void Blaze::syncDataFields() { Monster::syncDataFields(); }
+
+void Blaze::aiStep(World &world) {
+  if (!onGround && deltaMovement.y < 0.0) {
+    deltaMovement.y *= 0.6;
+  }
+  Monster::aiStep(world);
+}
+
+void Blaze::customServerAiStep(World &world) {
+  if (--nextHeightOffsetChangeTick_ <= 0) {
+    nextHeightOffsetChangeTick_ = 100;
+    allowedHeightOffset_ = static_cast<float>(
+        0.5 + (world.random.nextDouble() - world.random.nextDouble()) * 6.891);
+  }
+  if (const auto target = getTarget();
+      target &&
+      target->eyePosition().y >
+          eyePosition().y + static_cast<double>(allowedHeightOffset_) &&
+      canAttack(world, *target)) {
+    deltaMovement.y += (0.3 - deltaMovement.y) * 0.3;
+    ++motionRevision;
+  }
+  Monster::customServerAiStep(world);
+}
+
+// ===========================================================================
+// Ghast
+// ===========================================================================
+
+Ghast::Ghast(std::string_view typeId) : Mob(typeId) {
+  entityData_.define(kDataIsCharging, EntityDataSerializer::Boolean, false);
+  attributes_.ensure(AttributeId::FlyingSpeed);
+  attributes_.setBaseValue(AttributeId::FlyingSpeed, 0.06);
+}
+
+std::unique_ptr<MoveControl> Ghast::createMoveControl() {
+  return std::make_unique<GhastMoveControl>(*this);
+}
+
+void Ghast::registerGoals() {
+  goalSelector().addGoal(5, std::make_unique<RandomFloatAroundGoal>(*this));
+  goalSelector().addGoal(7, std::make_unique<GhastLookGoal>(*this));
+  goalSelector().addGoal(7, std::make_unique<GhastShootFireballGoal>(*this));
+  targetSelector().addGoal(
+      1, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Player, 10, true,
+             false, [this](const LivingEntity &target, World &) {
+               return std::abs(target.position.y - position.y) <= 4.0;
+             }));
+}
+
+bool Ghast::isCharging() const {
+  return entityData_.get<bool>(kDataIsCharging);
+}
+
+void Ghast::setCharging(bool charging) {
+  entityData_.set(kDataIsCharging, charging);
+}
+
+void Ghast::syncDataFields() { Mob::syncDataFields(); }
+
+void Ghast::travel(World &world, Vec3 input) {
+  if (isInWater()) {
+    moveRelative(0.02f, input);
+    move(world, MoverType::Self, deltaMovement);
+    deltaMovement = deltaMovement * 0.8;
+  } else if (isInLava()) {
+    moveRelative(0.02f, input);
+    move(world, MoverType::Self, deltaMovement);
+    deltaMovement = deltaMovement * 0.5;
+  } else {
+    moveRelative(0.02f, input);
+    move(world, MoverType::Self, deltaMovement);
+    deltaMovement = deltaMovement * 0.91;
+  }
+}
+
+bool Ghast::hurtServer(World &world, const DamageSource &source, float damage) {
+  const bool isReflectedFireball =
+      dynamic_cast<const LargeFireball *>(source.directEntity) != nullptr &&
+      source.causingEntity != nullptr && source.causingEntity->isPlayer();
+  if (isReflectedFireball) {
+    DamageSource reflectedSource = source;
+    reflectedSource.isFire = false;
+    Mob::hurtServer(world, reflectedSource, 1000.0f);
+    return true;
+  }
+  return Mob::hurtServer(world, source, damage);
+}
+
+bool Ghast::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "ExplosionPower" || Mob::isAllowedAdditionalSaveField(name);
+}
+
+void Ghast::addAdditionalSaveData(nbt::Tag &compound) const {
+  Mob::addAdditionalSaveData(compound);
+  entity_nbt::addTag(
+      compound, "ExplosionPower",
+      entity_nbt::intTag(1, std::clamp(explosionPower_, -128, 127)));
+}
+
+void Ghast::readAdditionalSaveData(const nbt::Tag &compound) {
+  if (const auto power = entity_nbt::integerField(compound, "ExplosionPower")) {
+    explosionPower_ = static_cast<int>(*power);
+  } else {
+    explosionPower_ = 1;
+  }
+  Mob::readAdditionalSaveData(compound);
+}
+
+// ===========================================================================
+// WitherSkeleton
+// ===========================================================================
+
+WitherSkeleton::WitherSkeleton(std::string_view typeId)
+    : AbstractSkeleton(typeId) {
+  setPathfindingMalus(PathType::LAVA, 8.0f);
+}
+
+void WitherSkeleton::registerGoals() {
+  targetSelector().addGoal(
+      3, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Living, 10, true,
+             false, [](const LivingEntity &e, World &) {
+               return e.typeName() == "minecraft:piglin" ||
+                      e.typeName() == "minecraft:piglin_brute";
+             }));
+  AbstractSkeleton::registerGoals();
+}
+
+bool WitherSkeleton::canBeAffected(MobEffectId id) const {
+  return id != MobEffectId::Wither && AbstractSkeleton::canBeAffected(id);
+}
+
+void WitherSkeleton::populateDefaultEquipmentSlots(Random &random,
+                                                   float specialMultiplier) {
+  (void)random;
+  (void)specialMultiplier;
+  setItemSlot(EquipmentSlot::MainHand, itemStack("minecraft:stone_sword", 1));
+}
+
+SpawnGroupData WitherSkeleton::finalizeSpawn(Random &random,
+                                             float specialMultiplier,
+                                             SpawnGroupData groupData,
+                                             EntitySpawnReason reason) {
+  SpawnGroupData result = AbstractSkeleton::finalizeSpawn(
+      random, specialMultiplier, groupData, reason);
+  attributes_.setBaseValue(AttributeId::AttackDamage, 4.0);
+  reassessWeaponGoal(nullptr);
+  return result;
+}
+
+SpawnGroupData WitherSkeleton::finalizeSpawn(World &world,
+                                             SpawnGroupData groupData,
+                                             EntitySpawnReason reason) {
+  SpawnGroupData result =
+      AbstractSkeleton::finalizeSpawn(world, groupData, reason);
+  attributes_.setBaseValue(AttributeId::AttackDamage, 4.0);
+  reassessWeaponGoal(&world);
+  return result;
+}
+
+bool WitherSkeleton::doHurtTarget(World &world, Entity &target) {
+  if (!AbstractSkeleton::doHurtTarget(world, target)) {
+    return false;
+  }
+  if (auto *living = dynamic_cast<LivingEntity *>(&target)) {
+    living->addEffect(MobEffectInstance{MobEffectId::Wither, 200, 0}, this);
+  }
+  return true;
+}
+
+std::shared_ptr<Arrow> WitherSkeleton::getArrow(World &world,
+                                                float distanceFactor) {
+  std::shared_ptr<Arrow> arrow =
+      AbstractSkeleton::getArrow(world, distanceFactor);
+  if (arrow) {
+    arrow->igniteForSeconds(100.0f);
+  }
+  return arrow;
+}
+
+// ===========================================================================
+// ZombifiedPiglin
+// ===========================================================================
+
+ZombifiedPiglin::ZombifiedPiglin(std::string_view typeId) : Zombie(typeId) {
+  setPathfindingMalus(PathType::LAVA, 8.0f);
+}
+
+void ZombifiedPiglin::registerGoals() {
+  goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(2, std::make_unique<MeleeAttackGoal>(*this, 1.0, false));
+  goalSelector().addGoal(
+      7, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
+  goalSelector().addGoal(8, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
+  goalSelector().addGoal(8, std::make_unique<RandomLookAroundGoal>(*this));
+  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(
+      2, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Player, 10, true,
+             false, [this](const LivingEntity &cand, World &world) {
+               return anger_.isAngryAt(cand, world);
+             }));
+}
+
+EntityDimensions ZombifiedPiglin::getDimensions(Pose pose) const {
+  if (isBaby()) {
+    return EntityDimensions{0.49f, 0.99f, 0.78f, false};
+  }
+  return Zombie::getDimensions(pose);
+}
+
+void ZombifiedPiglin::setTarget(std::shared_ptr<LivingEntity> target) {
+  if (getTarget() == nullptr && target != nullptr) {
+    ticksUntilNextAlert_ = 0;
+  }
+  Zombie::setTarget(std::move(target));
+}
+
+void ZombifiedPiglin::alertOthers(World &world) {
+  const auto target = getTarget();
+  if (!target) {
+    return;
+  }
+  const double followRange = attributeValue(AttributeId::FollowRange);
+  const Pos bp = blockPosition();
+  const Aabb searchBox =
+      Aabb{static_cast<double>(bp.x),     static_cast<double>(bp.y),
+           static_cast<double>(bp.z),     static_cast<double>(bp.x + 1),
+           static_cast<double>(bp.y + 1), static_cast<double>(bp.z + 1)}
+          .inflate(followRange, 10.0, followRange);
+  for (Entity *e : world.entitiesIn(searchBox)) {
+    auto *other = dynamic_cast<ZombifiedPiglin *>(e);
+    if (!other || other == this || other->isRemoved() || !other->isAlive()) {
+      continue;
+    }
+    if (other->getTarget() != nullptr) {
+      continue;
+    }
+    if (!sensing().hasLineOfSight(world, *other)) {
+      continue;
+    }
+    other->setTarget(target);
+    other->anger_.startPersistentAngerTimer(world.random, 400, 780);
+    other->anger_.persistentAngerTarget = target->uuid;
+    other->anger_.cachedAngerTarget_ = target;
+  }
+}
+
+void ZombifiedPiglin::maybeAlertOthers(World &world) {
+  if (ticksUntilNextAlert_ > 0) {
+    --ticksUntilNextAlert_;
+    return;
+  }
+  const auto target = getTarget();
+  if (target && sensing().hasLineOfSight(world, *target)) {
+    alertOthers(world);
+  }
+  ticksUntilNextAlert_ = 80 + world.random.nextInt(41);
+}
+
+void ZombifiedPiglin::customServerAiStep(World &world) {
+  const auto currentTarget = getTarget();
+  if (currentTarget != nullptr && !anger_.isAngry()) {
+    const bool alreadyTracked =
+        anger_.persistentAngerTarget.has_value() &&
+        *anger_.persistentAngerTarget == currentTarget->uuid;
+    if (!alreadyTracked) {
+      anger_.startPersistentAngerTimer(world.random, 400, 780);
+    }
+  }
+
+  anger_.updatePersistentAnger(*this, world, true);
+
+  AttributeInstance &speed = attributes_.ensure(AttributeId::MovementSpeed);
+  if (anger_.isAngry()) {
+    if (!isBaby() && !speed.hasModifier(kSpeedModifierAttackingId)) {
+      speed.addTransientModifier(AttributeModifier{
+          std::string(kSpeedModifierAttackingId), 0.05, AttributeOp::AddValue,
+          false});
+      refreshDirtyAttributes();
+    }
+  } else if (speed.hasModifier(kSpeedModifierAttackingId)) {
+    speed.removeModifier(kSpeedModifierAttackingId);
+    refreshDirtyAttributes();
+  }
+
+  if (getTarget() != nullptr) {
+    maybeAlertOthers(world);
+  }
+
+  Zombie::customServerAiStep(world);
+}
+
+SpawnGroupData ZombifiedPiglin::finalizeSpawn(Random &random,
+                                              float specialMultiplier,
+                                              SpawnGroupData groupData,
+                                              EntitySpawnReason reason) {
+  setItemSlot(EquipmentSlot::MainHand, itemStack("minecraft:golden_sword", 1));
+  return Zombie::finalizeSpawn(random, specialMultiplier, groupData, reason);
+}
+
+bool ZombifiedPiglin::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "AngerTime" || name == "AngryAt" || name == "angry_at" ||
+         Zombie::isAllowedAdditionalSaveField(name);
+}
+
+void ZombifiedPiglin::addAdditionalSaveData(nbt::Tag &compound) const {
+  Zombie::addAdditionalSaveData(compound);
+  anger_.addPersistentAngerSaveData(compound);
+}
+
+void ZombifiedPiglin::readAdditionalSaveData(const nbt::Tag &compound) {
+  Zombie::readAdditionalSaveData(compound);
+  anger_.readPersistentAngerSaveData(nullptr, compound);
+}
+
+// ===========================================================================
+// Hoglin
+// ===========================================================================
+
+Hoglin::Hoglin(std::string_view typeId) : Animal(typeId) {
+  entityData_.define(kDataImmuneToZombification, EntityDataSerializer::Boolean,
+                     false);
+  attributes_.ensure(AttributeId::KnockbackResistance);
+  attributes_.setBaseValue(AttributeId::KnockbackResistance, 0.6);
+  attributes_.ensure(AttributeId::AttackKnockback);
+  attributes_.setBaseValue(AttributeId::AttackKnockback, 1.0);
+}
+
+void Hoglin::registerGoals() {
+  goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(1, std::make_unique<HoglinBabyPanicGoal>(*this, 1.2));
+  goalSelector().addGoal(
+      2, std::make_unique<HoglinAdultMeleeAttackGoal>(*this, 1.0, true));
+  goalSelector().addGoal(3, std::make_unique<BreedGoal>(*this, 1.0));
+  goalSelector().addGoal(
+      4, std::make_unique<TemptGoal>(
+             *this, 1.0, [](const ItemStack &stack) {
+               return stack.id == "minecraft:crimson_fungus";
+             }));
+  goalSelector().addGoal(5, std::make_unique<FollowParentGoal>(*this, 1.1));
+  goalSelector().addGoal(
+      6, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 0.8));
+  goalSelector().addGoal(7, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
+  goalSelector().addGoal(8, std::make_unique<RandomLookAroundGoal>(*this));
+  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(
+      2, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Player, 10, true,
+             false, [this](const LivingEntity &, World &) {
+               return !isBaby();
+             }));
+}
+
+bool Hoglin::isImmuneToZombification() const {
+  return entityData_.get<bool>(kDataImmuneToZombification);
+}
+
+void Hoglin::setImmuneToZombification(bool immune) {
+  entityData_.set(kDataImmuneToZombification, immune);
+}
+
+bool Hoglin::isConverting(World &world) const {
+  // TODO: read EnvironmentAttributes.PIGLINS_ZOMBIFY / DimensionTypeSpec.piglinSafe once modeled
+  const bool piglinSafe = world.dimension().waterEvaporates ||
+                          world.dimension().id == "minecraft:the_nether";
+  return !isImmuneToZombification() && !isNoAi() && !piglinSafe;
+}
+
+bool Hoglin::removeWhenFarAway(double distSqr) const {
+  (void)distSqr;
+  return true;
+}
+
+float Hoglin::getWalkTargetValue(World &world, Pos pos) const {
+  return world.getBlock(pos.relative(Direction::Down)).is(Blocks::CRIMSON_NYLIUM)
+             ? 10.0f
+             : 0.0f;
+}
+
+bool Hoglin::isFood(const ItemStack &stack) const {
+  return stack.id == "minecraft:crimson_fungus";
+}
+
+std::shared_ptr<AgeableMob>
+Hoglin::getBreedOffspring(World &world, const AgeableMob &partner) {
+  (void)world;
+  (void)partner;
+  auto offspring = std::make_shared<Hoglin>();
+  offspring->setPersistenceRequired();
+  return offspring;
+}
+
+void Hoglin::updateAttackDamageForAge() {
+  attributes_.setBaseValue(AttributeId::AttackDamage, isBaby() ? 0.5 : 6.0);
+}
+
+void Hoglin::setAge(int newAge) {
+  const bool wasBaby = isBaby();
+  Animal::setAge(newAge);
+  if (wasBaby != isBaby()) {
+    updateAttackDamageForAge();
+  }
+}
+
+void Hoglin::aiStep(World &world) {
+  if (attackAnimationRemainingTicks_ > 0) {
+    --attackAnimationRemainingTicks_;
+  }
+  Animal::aiStep(world);
+}
+
+void Hoglin::customServerAiStep(World &world) {
+  if (isConverting(world)) {
+    ++timeInOverworld_;
+    if (timeInOverworld_ > kConversionTime) {
+      // TODO: convert to Zoglin once Zoglin subclass is supported
+    }
+  } else {
+    timeInOverworld_ = 0;
+  }
+  Animal::customServerAiStep(world);
+}
+
+bool Hoglin::doHurtTarget(World &world, Entity &target) {
+  auto *living = dynamic_cast<LivingEntity *>(&target);
+  if (!living) {
+    return false;
+  }
+  attackAnimationRemainingTicks_ = 10;
+  world.broadcastEntityEvent(*this, 4);
+
+  const float attackDamage =
+      static_cast<float>(attributeValue(AttributeId::AttackDamage));
+  const float actualDamage =
+      (!isBaby() && static_cast<int>(attackDamage) > 0)
+          ? (attackDamage / 2.0f +
+             static_cast<float>(
+                 world.random.nextInt(static_cast<int>(attackDamage))))
+          : attackDamage;
+  const DamageSource src =
+      DamageSource::fromKind(DamageKind::MobAttack, this, this);
+  const bool wasHurt = living->hurtServer(world, src, actualDamage);
+  if (wasHurt && !isBaby()) {
+    const double kbPower = attributeValue(AttributeId::AttackKnockback);
+    const double kbResist =
+        living->attributeValue(AttributeId::KnockbackResistance);
+    const double effectiveKb = kbPower - kbResist;
+    if (effectiveKb > 0.0) {
+      Vec3 horiz{living->position.x - position.x, 0.0,
+                 living->position.z - position.z};
+      if (horiz.lengthSqr() < 1.0e-7) {
+        horiz = Vec3{1.0, 0.0, 0.0};
+      }
+      const double horizScale =
+          effectiveKb * (world.random.nextFloat() * 0.5 + 0.2);
+      const Vec3 pushVec = horiz.normalize() * horizScale;
+      const double vert =
+          effectiveKb * (0.2 + world.random.nextFloat() * 0.3);
+      living->push(pushVec.x, vert, pushVec.z);
+      living->hurtMarked = true;
+    }
+  }
+  return wasHurt;
+}
+
+SpawnGroupData Hoglin::finalizeSpawn(Random &random, float specialMultiplier,
+                                     SpawnGroupData groupData,
+                                     EntitySpawnReason reason) {
+  if (random.nextFloat() < 0.2f) {
+    setBaby(true);
+  }
+  return Animal::finalizeSpawn(random, specialMultiplier, groupData, reason);
+}
+
+void Hoglin::syncDataFields() { Animal::syncDataFields(); }
+
+bool Hoglin::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "IsImmuneToZombification" || name == "TimeInOverworld" ||
+         name == "CannotBeHunted" || Animal::isAllowedAdditionalSaveField(name);
+}
+
+void Hoglin::addAdditionalSaveData(nbt::Tag &compound) const {
+  Animal::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "IsImmuneToZombification",
+                     entity_nbt::intTag(1, isImmuneToZombification() ? 1 : 0));
+  entity_nbt::addTag(compound, "TimeInOverworld",
+                     entity_nbt::intTag(3, timeInOverworld_));
+  entity_nbt::addTag(compound, "CannotBeHunted",
+                     entity_nbt::intTag(1, cannotBeHunted_ ? 1 : 0));
+}
+
+void Hoglin::readAdditionalSaveData(const nbt::Tag &compound) {
+  if (const auto imm =
+          entity_nbt::integerField(compound, "IsImmuneToZombification")) {
+    setImmuneToZombification(*imm != 0);
+  }
+  if (const auto time =
+          entity_nbt::integerField(compound, "TimeInOverworld")) {
+    timeInOverworld_ = static_cast<int>(*time);
+  }
+  if (const auto hunt = entity_nbt::integerField(compound, "CannotBeHunted")) {
+    cannotBeHunted_ = (*hunt != 0);
+  }
+  Animal::readAdditionalSaveData(compound);
+}
+
+} // namespace redstone

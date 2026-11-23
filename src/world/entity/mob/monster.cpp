@@ -1,13 +1,52 @@
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/ai/goal/combat_goals.hpp"
 #include "redstone/world/entity/ai/goal/common_goals.hpp"
+#include "redstone/world/entity/ai/goal/ranged_and_special_goals.hpp"
 #include "redstone/world/entity/ai/goal/target_goals.hpp"
+#include "redstone/world/entity/ai/navigation/wall_climber_navigation.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
 #include <memory>
 
 namespace redstone {
+namespace {
+
+class SpiderAttackGoal final : public MeleeAttackGoal {
+public:
+  explicit SpiderAttackGoal(Spider &spider)
+      : MeleeAttackGoal(spider, 1.0, true) {}
+
+  bool canUse(World &world) override {
+    return MeleeAttackGoal::canUse(world) && !mob_.isVehicle();
+  }
+
+  bool canContinueToUse(World &world) override {
+    const float br = mob_.getLightLevelDependentMagicValue(world);
+    if (br >= 0.5f && world.random.nextInt(100) == 0) {
+      mob_.setTarget(nullptr);
+      return false;
+    }
+    return MeleeAttackGoal::canContinueToUse(world);
+  }
+};
+
+class SpiderTargetGoal final : public NearestAttackableTargetGoal {
+public:
+  SpiderTargetGoal(Spider &spider, TargetClass targetClass,
+                   TargetingConditions::Selector selector = {})
+      : NearestAttackableTargetGoal(spider, targetClass, kDefaultRandomInterval,
+                                    true, false, std::move(selector)) {}
+
+  bool canUse(World &world) override {
+    if (mob_.getLightLevelDependentMagicValue(world) >= 0.5f) {
+      return false;
+    }
+    return NearestAttackableTargetGoal::canUse(world);
+  }
+};
+
+} // namespace
 
 Monster::Monster(std::string_view typeId) : PathfinderMob(typeId) {}
 
@@ -125,7 +164,79 @@ void Zombie::readAdditionalSaveData(const nbt::Tag &compound) {
   Monster::readAdditionalSaveData(compound);
 }
 
-Spider::Spider(std::string_view typeId) : Monster(typeId) {}
+bool Zombie::isSunSensitive() const {
+  return typeName() != "minecraft:husk" &&
+         typeName() != "minecraft:zombified_piglin";
+}
+
+void Zombie::aiStep(World &world) {
+  Monster::aiStep(world);
+  if (isAlive() && isSunSensitive()) {
+    burnUndeadIfSunBurn(world);
+  }
+}
+
+Spider::Spider(std::string_view typeId) : Monster(typeId) {
+  entityData_.define(kDataFlagsId, EntityDataSerializer::Byte, std::int8_t{0});
+}
+
+void Spider::registerGoals() {
+  goalSelector().addGoal(1, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(
+      2, std::make_unique<AvoidEntityGoal>(
+             *this,
+             [](const LivingEntity &e) {
+               return e.typeName() == "minecraft:armadillo";
+             },
+             6.0f, 1.0, 1.2));
+  goalSelector().addGoal(3, std::make_unique<LeapAtTargetGoal>(*this, 0.4f));
+  goalSelector().addGoal(4, std::make_unique<SpiderAttackGoal>(*this));
+  goalSelector().addGoal(
+      5, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 0.8));
+  goalSelector().addGoal(6, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
+  goalSelector().addGoal(6, std::make_unique<RandomLookAroundGoal>(*this));
+  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(
+      2, std::make_unique<SpiderTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Player));
+  targetSelector().addGoal(
+      3, std::make_unique<SpiderTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Living,
+             [](const LivingEntity &e, World &) {
+               return e.typeName() == "minecraft:iron_golem";
+             }));
+}
+
+std::unique_ptr<PathNavigation> Spider::createNavigation() {
+  return std::make_unique<WallClimberNavigation>(*this);
+}
+
+bool Spider::isClimbing() const {
+  return (entityData_.get<std::int8_t>(kDataFlagsId) & 1) != 0;
+}
+
+void Spider::setClimbing(bool value) {
+  auto flags = entityData_.get<std::int8_t>(kDataFlagsId);
+  flags = value ? static_cast<std::int8_t>(flags | 1)
+                : static_cast<std::int8_t>(flags & ~1);
+  entityData_.set(kDataFlagsId, flags);
+}
+
+bool Spider::onClimbable(World &world) {
+  (void)world;
+  return isClimbing();
+}
+
+bool Spider::canBeAffected(MobEffectId id) const {
+  return id != MobEffectId::Poison;
+}
+
+void Spider::syncDataFields() { Monster::syncDataFields(); }
+
+void Spider::tick(World &world) {
+  Monster::tick(world);
+  setClimbing(horizontalCollision);
+}
 
 SpawnGroupData Spider::finalizeSpawn(World &world, SpawnGroupData groupData,
                                      EntitySpawnReason reason) {
@@ -141,6 +252,32 @@ SpawnGroupData Spider::finalizeSpawn(World &world, SpawnGroupData groupData,
     }
   }
   return result;
+}
+
+CaveSpider::CaveSpider(std::string_view typeId) : Spider(typeId) {}
+
+bool CaveSpider::doHurtTarget(World &world, Entity &target) {
+  if (!Spider::doHurtTarget(world, target))
+    return false;
+  if (auto *living = dynamic_cast<LivingEntity *>(&target)) {
+    int poisonSeconds = 0;
+    if (world.difficulty == Difficulty::Normal) {
+      poisonSeconds = 7;
+    } else if (world.difficulty == Difficulty::Hard) {
+      poisonSeconds = 15;
+    }
+    if (poisonSeconds > 0) {
+      living->addEffect(MobEffectInstance{MobEffectId::Poison,
+                                          poisonSeconds * 20, 0},
+                        this);
+    }
+  }
+  return true;
+}
+
+SpawnGroupData CaveSpider::finalizeSpawn(World &world, SpawnGroupData groupData,
+                                         EntitySpawnReason reason) {
+  return Monster::finalizeSpawn(world, groupData, reason);
 }
 
 Piglin::Piglin(std::string_view typeId) : Monster(typeId) {
@@ -188,7 +325,14 @@ Creeper::Creeper(std::string_view typeId) : Monster(typeId) {
 void Creeper::registerGoals() {
   goalSelector().addGoal(1, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(2, std::make_unique<SwellGoal>(*this));
-  // TODO: AvoidEntityGoal for Ocelot/Cat
+  goalSelector().addGoal(
+      3, std::make_unique<AvoidEntityGoal>(
+             *this,
+             [](const LivingEntity &e) {
+               return e.typeName() == "minecraft:ocelot" ||
+                      e.typeName() == "minecraft:cat";
+             },
+             6.0f, 1.0, 1.2));
   goalSelector().addGoal(4, std::make_unique<MeleeAttackGoal>(*this, 1.0, false));
   goalSelector().addGoal(
       5, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 0.8));

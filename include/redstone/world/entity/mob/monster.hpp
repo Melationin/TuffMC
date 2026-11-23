@@ -23,6 +23,8 @@ class Zombie : public Monster {
 public:
   explicit Zombie(std::string_view typeId);
 
+  void aiStep(World &world) override;
+  virtual bool isSunSensitive() const;
   void setAge(int newAge) override;
   EntityDimensions getDimensions(Pose pose) const override;
   void syncDataFields() override;
@@ -93,11 +95,35 @@ private:
   int explosionRadius_ = 3;
 };
 
-/// 蜘蛛实体（`minecraft:spider`），覆写 `finalizeSpawn` 以支持 1% 概率生成骷髅骑士。
-class Spider final : public Monster {
+/// 蜘蛛实体（`minecraft:spider`），支持攀墙导航、白天中立与 1% 骷髅骑士生成。
+class Spider : public Monster {
 public:
+  static constexpr std::uint8_t kDataFlagsId = 16;
+
   explicit Spider(std::string_view typeId = "minecraft:spider");
 
+  void tick(World &world) override;
+  bool onClimbable(World &world) override;
+  bool canBeAffected(MobEffectId id) const override;
+  void syncDataFields() override;
+  bool isClimbing() const;
+  void setClimbing(bool value);
+
+  using Monster::finalizeSpawn;
+  SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
+                               EntitySpawnReason reason) override;
+
+protected:
+  void registerGoals() override;
+  std::unique_ptr<PathNavigation> createNavigation() override;
+};
+
+/// 洞穴蜘蛛实体（`minecraft:cave_spider`），攻击附加中毒效果且不生成骷髅骑士。
+class CaveSpider final : public Spider {
+public:
+  explicit CaveSpider(std::string_view typeId = "minecraft:cave_spider");
+
+  bool doHurtTarget(World &world, Entity &target) override;
   using Monster::finalizeSpawn;
   SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
                                EntitySpawnReason reason) override;

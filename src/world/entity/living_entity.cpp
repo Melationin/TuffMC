@@ -240,6 +240,8 @@ void LivingEntity::setAbsorptionAmount(float amount) {
 
 bool LivingEntity::addEffect(MobEffectInstance instance, Entity *source) {
   (void)source;
+  if (!canBeAffected(instance.effect))
+    return false;
   const MobEffectDef &def = mobEffectDef(instance.effect);
   if (def.instantaneous) {
     if (instance.effect == MobEffectId::InstantHealth) {
@@ -504,6 +506,15 @@ void LivingEntity::aiStep(World &world) {
 
   applyEffectsFromBlocks(world);
   pushEntities(world);
+  if (isSensitiveToWater()) {
+    const Pos feet = blockPosition();
+    const Pos top{static_cast<int>(std::floor(position.x)),
+                  static_cast<int>(std::floor(boundingBox().maxY)),
+                  static_cast<int>(std::floor(position.z))};
+    if (isInWater() || world.isRainingAt(feet) || world.isRainingAt(top)) {
+      hurtServer(world, DamageSource::fromKind(DamageKind::Drown), 1.0f);
+    }
+  }
 }
 
 bool LivingEntity::onClimbable(World &world) {

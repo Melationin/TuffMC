@@ -4,6 +4,7 @@
 #include "redstone/world/chunk/local_section_cache.hpp"
 #include "redstone/world/level/engine.hpp"
 #include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/player.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/levelgen/chunk_generator.hpp"
@@ -438,6 +439,36 @@ bool ruleMobFallback(const EntityType &type, World &world,
                      EntitySpawnReason reason, Pos pos, Random &,
                      const LocalSectionCache<3, 2, 3> *cache) {
   return checkMobSpawnRulesImpl(type, world, reason, pos, cache);
+}
+
+bool ruleEndermite(const EntityType &type, World &world,
+                   const worldgen::WorldgenRegistries *registries,
+                   EntitySpawnReason reason, Pos pos, Random &random,
+                   const LocalSectionCache<3, 2, 3> *cache) {
+  if (!checkAnyLightMonsterSpawnRulesImpl(type, world, registries, reason, pos,
+                                          random, cache)) {
+    return false;
+  }
+  if (isSpawnerReason(reason)) {
+    return true;
+  }
+  const Vec3 center{static_cast<double>(pos.x) + 0.5,
+                    static_cast<double>(pos.y) + 0.5,
+                    static_cast<double>(pos.z) + 0.5};
+  bool hasNearbyPlayer = false;
+  world.playerGrid().forEachNonSpectatorPlayerInRadius(
+      center, 5.0, [&](Entity &e) {
+        const auto *sp = dynamic_cast<const ServerPlayer *>(&e);
+        if (sp && sp->creative)
+          return true;
+        const Vec3 d = e.position - center;
+        if (d.lengthSqr() < 25.0) {
+          hasNearbyPlayer = true;
+          return false;
+        }
+        return true;
+      });
+  return !hasNearbyPlayer;
 }
 
 } // namespace
@@ -932,6 +963,8 @@ SpawnPlacements::SpawnPlacements() {
   addCached("minecraft:cat", ground, ruleAnimal, uncachedRuleThunk<ruleAnimal>,
             HeightmapType::MotionBlockingNoLeaves,
             SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  addCached("minecraft:cave_spider", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
   addCached("minecraft:chicken", ground, ruleAnimal,
             uncachedRuleThunk<ruleAnimal>,
             HeightmapType::MotionBlockingNoLeaves,
@@ -953,6 +986,8 @@ SpawnPlacements::SpawnPlacements() {
             uncachedRuleThunk<ruleDrowned>);
   addCached("minecraft:enderman", ground, checkMonsterSpawnRulesImpl,
             checkMonsterSpawnRules);
+  addCached("minecraft:endermite", ground, ruleEndermite,
+            uncachedRuleThunk<ruleEndermite>);
   add("minecraft:fox", none,
       [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
          EntitySpawnReason s, Pos p, Random &) {
@@ -991,6 +1026,8 @@ SpawnPlacements::SpawnPlacements() {
             SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
   addCached("minecraft:husk", ground, checkSurfaceMonstersSpawnRulesImpl,
             checkSurfaceMonstersSpawnRules);
+  addCached("minecraft:iron_golem", ground, ruleMobFallback,
+            uncachedRuleThunk<ruleMobFallback>);
   addCached("minecraft:llama", ground, ruleAnimal,
             uncachedRuleThunk<ruleAnimal>,
             HeightmapType::MotionBlockingNoLeaves,
@@ -1050,10 +1087,14 @@ SpawnPlacements::SpawnPlacements() {
             uncachedRuleThunk<ruleAnimal>,
             HeightmapType::MotionBlockingNoLeaves,
             SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  addCached("minecraft:shulker", none, ruleMobFallback,
+            uncachedRuleThunk<ruleMobFallback>);
   addCached("minecraft:skeleton", ground, checkMonsterSpawnRulesImpl,
             checkMonsterSpawnRules);
   addCached("minecraft:slime", ground, ruleSlime,
             uncachedRuleThunk<ruleSlime>);
+  addCached("minecraft:snow_golem", ground, ruleMobFallback,
+            uncachedRuleThunk<ruleMobFallback>);
   addCached("minecraft:spider", ground, checkMonsterSpawnRulesImpl,
             checkMonsterSpawnRules);
   addCached("minecraft:squid", water, ruleSurfaceWaterAnimal,

@@ -1,8 +1,15 @@
 #include "redstone/world/entity/mob.hpp"
+#include "redstone/world/block/block.hpp"
+#include "redstone/world/block/block_tags.hpp"
+#include "redstone/world/entity/ai/goal/animal_goals.hpp"
 #include "redstone/world/entity/ai/goal/common_goals.hpp"
+#include "redstone/world/entity/ai/navigation/ground_path_navigation.hpp"
 #include "redstone/world/entity/player.hpp"
+#include "redstone/world/fluid/fluid.hpp"
+#include "redstone/world/item/item_tags.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
+#include <limits>
 #include <memory>
 
 namespace redstone {
@@ -226,10 +233,168 @@ bool CatOcelot::removeWhenFarAway(double distSqr) const {
   return !isPersistenceRequired() && tickCount > 2400;
 }
 
-Strider::Strider(std::string_view typeId) : Animal(typeId) {}
+namespace {
+
+class StriderPathNavigation final : public GroundPathNavigation {
+public:
+  explicit StriderPathNavigation(Strider &mob) : GroundPathNavigation(mob) {}
+
+  bool isStableDestination(World &world, Pos pos) const override {
+    return world.getBlock(pos).is(Blocks::LAVA) ||
+           GroundPathNavigation::isStableDestination(world, pos);
+  }
+};
+
+} // namespace
+
+Strider::Strider(std::string_view typeId) : Animal(typeId) {
+  blocksBuilding = true;
+  entityData_.define(kDataBoostTime, EntityDataSerializer::Int, 0);
+  entityData_.define(kDataSuffocating, EntityDataSerializer::Boolean, false);
+  setPathfindingMalus(PathType::WATER, -1.0f);
+  setPathfindingMalus(PathType::LAVA, 0.0f);
+  setPathfindingMalus(PathType::FIRE_IN_NEIGHBOR, 0.0f);
+  setPathfindingMalus(PathType::FIRE, 0.0f);
+}
+
+std::unique_ptr<PathNavigation> Strider::createNavigation() {
+  return std::make_unique<StriderPathNavigation>(*this);
+}
+
+void Strider::registerGoals() {
+  goalSelector().addGoal(1, std::make_unique<PanicGoal>(*this, 1.65));
+  goalSelector().addGoal(2, std::make_unique<BreedGoal>(*this, 1.0));
+  auto tempt = std::make_unique<TemptGoal>(
+      *this, 1.4, [](const ItemStack &stack) {
+        return itemHasTag(stack.id, "minecraft:strider_tempt_items")
+                   .value_or(false) ||
+               stack.id == "minecraft:warped_fungus" ||
+               stack.id == "minecraft:warped_fungus_on_a_stick";
+      });
+  temptGoal_ = tempt.get();
+  goalSelector().addGoal(3, std::move(tempt));
+  goalSelector().addGoal(4, std::make_unique<FollowParentGoal>(*this, 1.1));
+  goalSelector().addGoal(7, std::make_unique<RandomStrollGoal>(*this, 1.0, 60));
+  goalSelector().addGoal(8, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
+  goalSelector().addGoal(9, std::make_unique<RandomLookAroundGoal>(*this));
+}
+
+bool Strider::canStandOnFluid(const FluidState &fluid) const {
+  return !fluid.isEmpty() && fluidHasTag(fluid.getType(), FluidTag::Lava);
+}
+
+float Strider::getWalkTargetValue(World &world, Pos pos) const {
+  const FluidState fs = fluidStateOf(world.getBlock(pos));
+  if (!fs.isEmpty() && fluidHasTag(fs.getType(), FluidTag::Lava)) {
+    return 10.0f;
+  }
+  return isInLava() ? -std::numeric_limits<float>::infinity() : 0.0f;
+}
 
 bool Strider::checkSpawnObstruction(World &world) const {
   return isSpawnUnobstructed(world);
 }
+
+bool Strider::isSuffocating() const {
+  return entityData_.get<bool>(kDataSuffocating);
+}
+
+void Strider::setSuffocating(bool suffocating) {
+  entityData_.set(kDataSuffocating, suffocating);
+  AttributeInstance &speed = attributes_.ensure(AttributeId::MovementSpeed);
+  if (suffocating) {
+    if (!speed.hasModifier(kSuffocatingModifierId)) {
+      speed.addTransientModifier(AttributeModifier{
+          std::string(kSuffocatingModifierId), -0.34,
+          AttributeOp::AddMultipliedBase, false});
+      refreshDirtyAttributes();
+    }
+  } else if (speed.hasModifier(kSuffocatingModifierId)) {
+    speed.removeModifier(kSuffocatingModifierId);
+    refreshDirtyAttributes();
+  }
+}
+
+int Strider::boostTime() const { return entityData_.get<int>(kDataBoostTime); }
+
+void Strider::setBoostTime(int ticks) {
+  entityData_.set(kDataBoostTime, ticks);
+}
+
+bool Strider::isFood(const ItemStack &stack) const {
+  return itemHasTag(stack.id, "minecraft:strider_food").value_or(false) ||
+         stack.id == "minecraft:warped_fungus";
+}
+
+std::shared_ptr<AgeableMob>
+Strider::getBreedOffspring(World &world, const AgeableMob &partner) {
+  (void)world;
+  (void)partner;
+  return std::make_shared<Strider>();
+}
+
+void Strider::checkFallDamage(World &world, double ya, bool onGroundNow) {
+  if (isInLava()) {
+    resetFallDistance();
+  } else {
+    Animal::checkFallDamage(world, ya, onGroundNow);
+  }
+}
+
+void Strider::travel(World &world, Vec3 input) {
+  const FluidState fs = fluidStateOf(world.getBlock(blockPosition()));
+  if ((isInWater() || isInLava()) && !canStandOnFluid(fs)) {
+    travelInFluid(world, input);
+  } else {
+    travelInAir(world, input);
+  }
+}
+
+void Strider::floatStrider(World &world) {
+  if (!isInLava()) {
+    return;
+  }
+  const Pos bp = blockPosition();
+  const double lavaHalfTop = static_cast<double>(bp.y) + 0.5;
+  const FluidState aboveFluid =
+      fluidStateOf(world.getBlock(bp.relative(Direction::Up)));
+  const bool aboveIsLava =
+      !aboveFluid.isEmpty() && fluidHasTag(aboveFluid.getType(), FluidTag::Lava);
+  if (position.y >= lavaHalfTop - 1.0e-5 && !aboveIsLava) {
+    onGround = true;
+    if (deltaMovement.y < 0.0) {
+      deltaMovement.y = 0.0;
+    }
+    if (position.y < lavaHalfTop) {
+      setPos(position.x, lavaHalfTop, position.z);
+    }
+  } else {
+    deltaMovement = deltaMovement * 0.5 + Vec3{0.0, 0.05, 0.0};
+    ++motionRevision;
+  }
+}
+
+void Strider::tick(World &world) {
+  if (!isNoAi()) {
+    const BlockState stateInside = world.getBlock(blockPosition());
+    const BlockState stateOn = world.getBlock(getOnPosLegacy(world));
+    const bool inWarmBlocks =
+        blockHasTag(stateInside, "minecraft:strider_warm_blocks")
+            .value_or(false) ||
+        blockHasTag(stateOn, "minecraft:strider_warm_blocks").value_or(false) ||
+        fluidHeight(world, true) > 0.0;
+    bool onWarmStrider = false;
+    if (const auto vehicle = getVehicle()) {
+      if (const auto *strider = dynamic_cast<const Strider *>(vehicle.get())) {
+        onWarmStrider = !strider->isSuffocating();
+      }
+    }
+    setSuffocating(!inWarmBlocks && !onWarmStrider);
+  }
+  Animal::tick(world);
+  floatStrider(world);
+}
+
+void Strider::syncDataFields() { Animal::syncDataFields(); }
 
 } // namespace redstone

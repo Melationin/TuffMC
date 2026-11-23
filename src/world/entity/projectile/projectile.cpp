@@ -218,9 +218,20 @@ void AbstractArrow::onHitEntity(World &world, const EntityHitResult &hit) {
       std::ceil(std::clamp(speed * baseDamage_, 0.0, 2.147483647e9)));
   if (crit_)
     dmg += world.random.nextInt(dmg / 2 + 2);
-  hit.entity->hurt(world, DamageKind::Projectile, static_cast<float>(dmg));
-  if (isOnFire())
+  const bool isEnderman = hit.entity->typeName() == "minecraft:enderman";
+  if (isOnFire() && !isEnderman)
     hit.entity->igniteForSeconds(5.0f);
+  const DamageSource src =
+      DamageSource::fromKind(DamageKind::Projectile, getOwner(world), this);
+  const bool wasHurt =
+      hit.entity->hurtServer(world, src, static_cast<float>(dmg));
+  if (wasHurt) {
+    if (isEnderman)
+      return;
+    if (auto *living = dynamic_cast<LivingEntity *>(hit.entity)) {
+      doPostHurtEffects(world, *living);
+    }
+  }
   if (pierceLevel_ > 0) {
     piercingIgnoreIds_.insert(hit.entity->id);
     if (piercingIgnoreIds_.size() > pierceLevel_)
@@ -299,6 +310,13 @@ Arrow::Arrow() : AbstractArrow("minecraft:arrow") {
 void Arrow::syncDataFields() {
   AbstractArrow::syncDataFields();
   entityData_.set(kDataEffectColorId, effectColor);
+}
+
+void Arrow::doPostHurtEffects(World &world, LivingEntity &target) {
+  Entity *owner = getOwner(world);
+  for (const MobEffectInstance &effect : customEffects) {
+    target.addEffect(effect, owner);
+  }
 }
 
 SpectralArrow::SpectralArrow() : AbstractArrow("minecraft:spectral_arrow") {}

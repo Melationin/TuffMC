@@ -826,6 +826,10 @@ struct DarkRoomLightFixture {
   }
 
   void build(LightWorkerOptions options) {
+    // Use world.seed = 1 (without reseeding world.random) so chunk (2, 2) at
+    // y=-62 (< 40) is not a slime chunk (seed 0 makes (2, 2) a slime chunk
+    // where slimes ignore torch light).
+    world.seed = 1;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     world.enableLighting(options);

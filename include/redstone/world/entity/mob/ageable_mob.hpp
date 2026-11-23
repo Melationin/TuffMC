@@ -78,12 +78,48 @@ public:
   bool removeWhenFarAway(double distSqr) const override;
 };
 
-/// 炽足兽（`minecraft:strider`），对应 26.1 `Strider.checkSpawnObstruction`：允许在岩浆液体内生成。
+class TemptGoal;
+
+/// 炽足兽（`minecraft:strider`），对应 26.1 `Strider.java`：
+/// 岩浆表面行走/漂浮、离开温暖方块颤抖减速（`kDataSuffocating = 18`）、
+/// 怕水/雨受伤、诡异菌繁殖与引诱、以及岩浆内无阻挡生成。
 class Strider final : public Animal {
 public:
+  static constexpr std::uint8_t kDataBoostTime = 17;
+  static constexpr std::uint8_t kDataSuffocating = 18;
+  static constexpr std::string_view kSuffocatingModifierId =
+      "minecraft:suffocating";
+
   explicit Strider(std::string_view typeId = "minecraft:strider");
 
+  bool fireImmune() const override { return true; }
+  bool isSensitiveToWater() const override { return true; }
+  bool canStandOnFluid(const FluidState &fluid) const override;
+  float getWalkTargetValue(World &world, Pos pos) const override;
   bool checkSpawnObstruction(World &world) const override;
+
+  bool isSuffocating() const;
+  void setSuffocating(bool suffocating);
+  int boostTime() const;
+  void setBoostTime(int ticks);
+
+  bool isFood(const ItemStack &stack) const override;
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner) override;
+
+  void tick(World &world) override;
+  void travel(World &world, Vec3 input) override;
+  void checkFallDamage(World &world, double ya, bool onGroundNow) override;
+  void syncDataFields() override;
+
+protected:
+  void registerGoals() override;
+  std::unique_ptr<PathNavigation> createNavigation() override;
+
+private:
+  void floatStrider(World &world);
+
+  TemptGoal *temptGoal_ = nullptr;
 };
 
 } // namespace redstone

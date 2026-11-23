@@ -75,18 +75,25 @@ void testSupportedTypesCoverAssets(const std::filesystem::path &worldgenDir) {
           assetTypes.insert(spawn.entityType);
   }
   // S-5：custom spawner 额外生成 phantom / trader_llama / wandering_trader，
-  // 这三者不在群系刷怪表里，因此支持表为资产集 + 3。
+  // O-1 另行启用 cave_spider（原版矿井刷怪笼生成，不在群系刷怪表里），
+  // O-3 启用 iron_golem / snow_golem（玩家/村庄构造傀儡，MobCategory::Misc），
+  // E-1 启用 endermite / shulker（末影珍珠/潜影贝结构生成，不在群系刷怪表里），因此支持表为资产集 + 8。
   require(assetTypes.size() == 55,
           "assets must expose 55 spawnable mob types, got " +
               std::to_string(assetTypes.size()));
-  require(supportedMobTypeIds().size() == assetTypes.size() + 3,
+  require(supportedMobTypeIds().size() == assetTypes.size() + 8,
           "supportedMobTypeIds must be the asset set plus the three S-5 "
-          "custom-spawner types");
-  for (const char *extra : {"minecraft:phantom",
+          "custom-spawner types, cave_spider, golems, and E-1 end mobs");
+  for (const char *extra : {"minecraft:cave_spider",
+                            "minecraft:endermite",
+                            "minecraft:iron_golem",
+                            "minecraft:phantom",
+                            "minecraft:shulker",
+                            "minecraft:snow_golem",
                             "minecraft:trader_llama",
                             "minecraft:wandering_trader"}) {
     require(isSupportedMobType(extra),
-            std::string("S-5 custom spawner type missing: ") + extra);
+            std::string("extra supported mob type missing: ") + extra);
   }
   for (const std::string &typeId : assetTypes) {
     require(isSupportedMobType(typeId),
@@ -102,8 +109,10 @@ void testSupportedTypesCoverAssets(const std::filesystem::path &worldgenDir) {
   for (std::string_view typeId : supportedMobTypeIds()) {
     const EntityType *type = entityType(std::string(typeId));
     require(type != nullptr, "supported type is not registered");
-    require(type->category != MobCategory::Misc,
-            "supported type must not be MISC");
+    const bool isGolem =
+        typeId == "minecraft:iron_golem" || typeId == "minecraft:snow_golem";
+    require(isGolem || type->category != MobCategory::Misc,
+            "supported non-golem type must not be MISC");
   }
   std::cout << "mob_spawning supported_assets=" << assetTypes.size()
             << " supported_table=" << supportedMobTypeIds().size()

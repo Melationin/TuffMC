@@ -63,7 +63,7 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:camel", kAge | kNoDesp, {32.0, 0.09, 16.0, 2.0, 0.0, 1.5}),
     makeMobSpec("minecraft:camel_husk", kBaby16, {32.0, 0.09, 16.0, 2.0, 0.0, 1.5}),
     makeMobSpec("minecraft:cat", kAge | F::CatOrOcelot, {10.0, 0.3, 16.0, 3.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:cave_spider", kNone, {12.0, 0.3, 16.0, 2.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:cave_spider", kSup, {12.0, 0.3, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:chicken", kAge, {4.0, 0.25, 16.0, 2.0, 0.0, 0.6}, 4, 1.0f, {0.5f, 0.3f, 0.4f, 0.28f}),
     makeMobSpec("minecraft:cod", kSup | kWater, {3.0, 0.7, 16.0, 2.0, 0.0, 0.6}, 8),
     makeMobSpec("minecraft:cow", kAge, {10.0, 0.2, 16.0, 2.0, 0.0, 0.6}, 4, 1.0f, kCowBabyDims),
@@ -76,7 +76,7 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:elder_guardian", kWater | kNoDesp, {80.0, 0.3, 16.0, 8.0, 0.0, 0.6}),
     makeMobSpec("minecraft:ender_dragon", kNoDesp, {200.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:enderman", kSup, {40.0, 0.3, 64.0, 7.0, 0.0, 1.0}),
-    makeMobSpec("minecraft:endermite", kNone, {8.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:endermite", kSup, {8.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:evoker", kNone, {24.0, 0.5, 12.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:fox", kAge, {10.0, 0.3, 32.0, 2.0, 0.0, 0.6}, 4, 1.0f, {0.6f, 0.0f, 0.0f, 0.2975f}),
     makeMobSpec("minecraft:frog", kAge, {10.0, 1.0, 16.0, 10.0, 0.0, 1.0}),
@@ -90,7 +90,7 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:horse", kAge, {53.0, 0.225, 16.0, 2.0, 0.0, 1.0}, 6, 1.0f, kHorseBabyDims),
     makeMobSpec("minecraft:husk", kZom, {20.0, 0.23, 35.0, 3.0, 2.0, 0.6}, 4, 1.0f, kZombieBabyDims),
     makeMobSpec("minecraft:illusioner", kNone, {32.0, 0.5, 18.0, 2.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:iron_golem", kNoDesp, {100.0, 0.25, 16.0, 15.0, 0.0, 1.0}),
+    makeMobSpec("minecraft:iron_golem", kSup | kNoDesp, {100.0, 0.25, 16.0, 15.0, 0.0, 1.0}),
     makeMobSpec("minecraft:llama", kAge, {53.0, 0.175, 16.0, 2.0, 0.0, 1.0}, 6),
     makeMobSpec("minecraft:magma_cube", kSup | F::SlimeFamily | F::MagmaCube, {1.0, 0.3, 16.0, 1.0, 3.0, 0.6}, 4, 4.0f),
     makeMobSpec("minecraft:mooshroom", kAge, {10.0, 0.2, 16.0, 2.0, 0.0, 0.6}, 4, 1.0f, kCowBabyDims),
@@ -109,15 +109,15 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:pufferfish", kSup | kWater, {3.0, 0.7, 16.0, 2.0, 0.0, 0.6}, 8),
     makeMobSpec("minecraft:rabbit", kAge, {3.0, 0.3, 16.0, 3.0, 0.0, 0.6}, 4, 1.0f, {0.5f, 0.24f, 0.4f, 0.39f}),
     makeMobSpec("minecraft:ravager", kNone, {100.0, 0.3, 32.0, 12.0, 0.0, 1.0}),
-    makeMobSpec("minecraft:salmon", kSup | kWater, {3.0, 0.7, 16.0, 2.0, 0.0, 0.6}, 8),
+    makeMobSpec("minecraft:salmon", kSup | kWater, {3.0, 0.7, 16.0, 2.0, 0.0, 0.6}, 5),
     makeMobSpec("minecraft:sheep", kAge, {8.0, 0.23, 16.0, 2.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:shulker", kNoDesp, {30.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:shulker", kSup | kNoDesp, {30.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:silverfish", kNone, {8.0, 0.25, 16.0, 1.0, 0.0, 0.6}),
     makeMobSpec("minecraft:skeleton", kSup, {20.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:skeleton_horse", kBaby16, {15.0, 0.2, 16.0, 2.0, 0.0, 1.0}),
     makeMobSpec("minecraft:slime", kSup | F::SlimeFamily, {1.0, 0.3, 16.0, 1.0, 0.0, 0.6}, 4, 4.0f),
     makeMobSpec("minecraft:sniffer", kBaby16 | kNoDesp, {14.0, 0.1, 16.0, 2.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:snow_golem", kNoDesp, {4.0, 0.2, 16.0, 2.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:snow_golem", kSup | kNoDesp, {4.0, 0.2, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:spider", kSup | F::Spider, {16.0, 0.3, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:squid", kSup | kBaby16 | kWater, {10.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:stray", kSup, {20.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
@@ -171,12 +171,18 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:drowned", &makeMobOf<Drowned>);
     map.emplace("minecraft:husk", &makeMobOf<Zombie>);
     map.emplace("minecraft:zombie_villager", &makeMobOf<Zombie>);
-    map.emplace("minecraft:zombified_piglin", &makeMobOf<Zombie>);
+    map.emplace("minecraft:zombified_piglin", &makeMobOf<ZombifiedPiglin>);
     map.emplace("minecraft:spider", &makeMobOf<Spider>);
+    map.emplace("minecraft:cave_spider", &makeMobOf<CaveSpider>);
     map.emplace("minecraft:piglin", &makeMobOf<Piglin>);
     map.emplace("minecraft:wandering_trader", &makeMobOf<WanderingTrader>);
-    map.emplace("minecraft:cat", &makeMobOf<CatOcelot>);
-    map.emplace("minecraft:ocelot", &makeMobOf<CatOcelot>);
+    map.emplace("minecraft:cat", &makeMobOf<Cat>);
+    map.emplace("minecraft:ocelot", &makeMobOf<Ocelot>);
+    map.emplace("minecraft:wolf", &makeMobOf<Wolf>);
+    map.emplace("minecraft:rabbit", &makeMobOf<Rabbit>);
+    map.emplace("minecraft:iron_golem", &makeMobOf<IronGolem>);
+    map.emplace("minecraft:snow_golem", &makeMobOf<SnowGolem>);
+    map.emplace("minecraft:chicken", &makeMobOf<Chicken>);
     map.emplace("minecraft:pig", &makeMobOf<Pig>);
     map.emplace("minecraft:cow", &makeMobOf<Cow>);
     map.emplace("minecraft:mooshroom", &makeMobOf<Cow>);
@@ -184,31 +190,32 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:strider", &makeMobOf<Strider>);
     map.emplace("minecraft:axolotl", &makeMobOf<AgeableWaterCreature>);
     map.emplace("minecraft:dolphin", &makeMobOf<AgeableWaterCreature>);
-    map.emplace("minecraft:glow_squid", &makeMobOf<AgeableWaterCreature>);
+    map.emplace("minecraft:glow_squid", &makeMobOf<GlowSquid>);
     map.emplace("minecraft:nautilus", &makeMobOf<AgeableWaterCreature>);
-    map.emplace("minecraft:squid", &makeMobOf<AgeableWaterCreature>);
-    map.emplace("minecraft:cod", &makeMobOf<WaterAnimal>);
-    map.emplace("minecraft:guardian", &makeMobOf<WaterAnimal>);
-    map.emplace("minecraft:pufferfish", &makeMobOf<WaterAnimal>);
-    map.emplace("minecraft:salmon", &makeMobOf<WaterAnimal>);
-    map.emplace("minecraft:tropical_fish", &makeMobOf<WaterAnimal>);
-    map.emplace("minecraft:hoglin", &makeMobOf<AgeableMob>);
+    map.emplace("minecraft:squid", &makeMobOf<Squid>);
+    map.emplace("minecraft:cod", &makeMobOf<Cod>);
+    map.emplace("minecraft:guardian", &makeMobOf<Guardian>);
+    map.emplace("minecraft:pufferfish", &makeMobOf<Pufferfish>);
+    map.emplace("minecraft:salmon", &makeMobOf<Salmon>);
+    map.emplace("minecraft:tropical_fish", &makeMobOf<TropicalFish>);
+    map.emplace("minecraft:hoglin", &makeMobOf<Hoglin>);
     map.emplace("minecraft:zombie_horse", &makeMobOf<AgeableMob>);
-    map.emplace("minecraft:blaze", &makeMobOf<Monster>);
-    map.emplace("minecraft:bogged", &makeMobOf<Monster>);
+    map.emplace("minecraft:blaze", &makeMobOf<Blaze>);
+    map.emplace("minecraft:bogged", &makeMobOf<Bogged>);
     map.emplace("minecraft:creeper", &makeMobOf<Creeper>);
-    map.emplace("minecraft:enderman", &makeMobOf<Monster>);
-    map.emplace("minecraft:parched", &makeMobOf<Monster>);
+    map.emplace("minecraft:enderman", &makeMobOf<Enderman>);
+    map.emplace("minecraft:parched", &makeMobOf<Parched>);
     map.emplace("minecraft:pillager", &makeMobOf<Monster>);
-    map.emplace("minecraft:skeleton", &makeMobOf<Monster>);
-    map.emplace("minecraft:stray", &makeMobOf<Monster>);
-    map.emplace("minecraft:witch", &makeMobOf<Monster>);
-    map.emplace("minecraft:wither_skeleton", &makeMobOf<Monster>);
-    // TODO: Flying/Ambient navigation & goals for Bat/Ghast/Phantom;
-    // Spider wall-climbing (WallClimberNavigation); Enderman teleport; Shulker/Wither AI.
-    map.emplace("minecraft:bat", &makeMobOf<Mob>);
-    map.emplace("minecraft:ghast", &makeMobOf<Mob>);
-    map.emplace("minecraft:phantom", &makeMobOf<Mob>);
+    map.emplace("minecraft:skeleton", &makeMobOf<Skeleton>);
+    map.emplace("minecraft:stray", &makeMobOf<Stray>);
+    map.emplace("minecraft:witch", &makeMobOf<Witch>);
+    map.emplace("minecraft:wither_skeleton", &makeMobOf<WitherSkeleton>);
+    map.emplace("minecraft:endermite", &makeMobOf<Endermite>);
+    map.emplace("minecraft:shulker", &makeMobOf<Shulker>);
+    // TODO: Wither AI.
+    map.emplace("minecraft:bat", &makeMobOf<Bat>);
+    map.emplace("minecraft:ghast", &makeMobOf<Ghast>);
+    map.emplace("minecraft:phantom", &makeMobOf<Phantom>);
     return map;
   }();
   return index;
@@ -284,6 +291,51 @@ void Mob::onSyncedDataUpdated(std::uint8_t id) {
 
 bool Mob::canBreatheUnderwater() const {
   return mobSpec_ != nullptr && mobSpec_->breathesUnderwater();
+}
+
+float Mob::getLightLevelDependentMagicValue(const World &world) const {
+  const Pos eyeBlock{static_cast<int>(std::floor(position.x)),
+                     static_cast<int>(std::floor(eyePosition().y)),
+                     static_cast<int>(std::floor(position.z))};
+  const float v =
+      static_cast<float>(world.maxLocalRawBrightness(eyeBlock)) / 15.0f;
+  const float curvedV = v / (4.0f - 3.0f * v);
+  return curvedV + world.dimension().ambientLight * (1.0f - curvedV);
+}
+
+bool Mob::isSunBurnTick(World &world) const {
+  if (!world.dimension().hasSkyLight || world.dimension().hasFixedTime ||
+      world.skyDarken >= 4) {
+    return false;
+  }
+  const float br = getLightLevelDependentMagicValue(world);
+  const Pos roundedPos{static_cast<int>(std::floor(position.x)),
+                       static_cast<int>(std::floor(eyePosition().y)),
+                       static_cast<int>(std::floor(position.z))};
+  const bool isInNonBurnableBlock = isInWater() ||
+                                    world.isRainingAt(blockPosition()) ||
+                                    world.isRainingAt(roundedPos) ||
+                                    isInPowderSnow || wasInPowderSnow;
+  return br > 0.5f &&
+         world.random.nextFloat() * 30.0f < (br - 0.4f) * 2.0f &&
+         !isInNonBurnableBlock && world.canSeeSky(roundedPos);
+}
+
+void Mob::burnUndeadIfSunBurn(World &world) {
+  if (!isAlive() || !isSunBurnTick(world))
+    return;
+  ItemStack sunBlocker = getItemBySlot(EquipmentSlot::Head);
+  if (!sunBlocker.empty()) {
+    if (sunBlocker.isDamageableItem()) {
+      const int dmg = world.random.nextInt(2);
+      if (dmg > 0) {
+        sunBlocker.hurtAndBreak(dmg, false);
+      }
+      setItemSlot(EquipmentSlot::Head, std::move(sunBlocker));
+    }
+  } else {
+    igniteForSeconds(8.0f);
+  }
 }
 
 bool Mob::canSerialize() const {

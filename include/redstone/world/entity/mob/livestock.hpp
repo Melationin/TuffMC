@@ -80,4 +80,47 @@ private:
   int eatAnimationTick_ = 0;
 };
 
+/// 鸡实体（`minecraft:chicken`），对应原版 26.1 `Chicken.java`。
+/// 支持空中缓降（`deltaMovement.y *= 0.6`）、免疫摔落伤害、周期下蛋与种子繁殖。
+class Chicken final : public Animal {
+public:
+  explicit Chicken(std::string_view typeId = "minecraft:chicken");
+
+  void aiStep(World &world) override;
+  bool causeFallDamage(World &world, double distance, float damageMultiplier,
+                       DamageKind kind) override {
+    (void)world;
+    (void)distance;
+    (void)damageMultiplier;
+    (void)kind;
+    return false;
+  }
+  bool removeWhenFarAway(double distSqr) const override {
+    (void)distSqr;
+    return isChickenJockey_;
+  }
+  bool isFood(const ItemStack &stack) const override;
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner) override;
+  using Animal::finalizeSpawn;
+  SpawnGroupData finalizeSpawn(Random &random, float specialMultiplier,
+                               SpawnGroupData groupData,
+                               EntitySpawnReason reason) override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+  int eggTime() const noexcept { return eggTime_; }
+  void setEggTime(int ticks) noexcept { eggTime_ = ticks; }
+  bool isChickenJockey() const noexcept { return isChickenJockey_; }
+  void setChickenJockey(bool value) noexcept { isChickenJockey_ = value; }
+
+protected:
+  void registerGoals() override;
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+private:
+  int eggTime_ = 6000;
+  bool isChickenJockey_ = false;
+};
+
 } // namespace redstone

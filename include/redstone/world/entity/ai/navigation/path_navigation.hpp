@@ -58,7 +58,7 @@ public:
   bool moveTo(World &world, double x, double y, double z, double speed);
   bool moveTo(World &world, double x, double y, double z, int accuracy,
               double speed);
-  bool moveTo(World &world, const Entity &target, double speed);
+  virtual bool moveTo(World &world, const Entity &target, double speed);
   bool moveTo(std::unique_ptr<Path> newPath, double speed);
   bool moveTo(World &world, std::unique_ptr<Path> newPath, double speed);
 

@@ -7,8 +7,10 @@
 /// 以及末影珍珠区块加载票据续期等原版 26.1 弹射物语义。
 
 #include "redstone/core/hash.hpp"
+#include "redstone/world/entity/mob_effects.hpp"
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace redstone {
 
@@ -100,6 +102,10 @@ public:
 protected:
   void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
+  virtual void doPostHurtEffects(World &world, LivingEntity &target) {
+    (void)world;
+    (void)target;
+  }
   int targetBlockPulseTicks() const override { return 20; }
   /// 水中惯性系数：普通箭矢为 0.6，三叉戟覆写为 0.99 以保持水下高速飞行。
   virtual double waterInertia() const { return 0.6; }
@@ -128,7 +134,14 @@ public:
 
   Arrow();
   void syncDataFields() override;
+  void addEffect(MobEffectInstance effect) {
+    customEffects.push_back(std::move(effect));
+  }
   int effectColor = -1;
+  std::vector<MobEffectInstance> customEffects;
+
+protected:
+  void doPostHurtEffects(World &world, LivingEntity &target) override;
 };
 
 /// 光灵箭（`minecraft:spectral_arrow`），命中目标后施加发光效果（默认持续 `duration` = 200 刻）。

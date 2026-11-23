@@ -91,6 +91,9 @@ add_library(redstone_core
   src/world/entity/item/falling_block.cpp
   src/world/entity/item/experience_orb.cpp
   src/world/entity/projectile/projectile.cpp
+  src/world/entity/projectile/thrown_potion.cpp
+  src/world/entity/projectile/fireballs.cpp
+  src/world/entity/projectile/shulker_bullet.cpp
   src/world/entity/vehicle/boat.cpp
   src/world/entity/vehicle/minecart.cpp
   src/world/entity/decoration/hanging.cpp
@@ -104,7 +107,15 @@ add_library(redstone_core
   src/world/entity/mob/water_animal.cpp
   src/world/entity/mob/npc.cpp
   src/world/entity/mob/monster.cpp
+  src/world/entity/mob/overworld_monsters.cpp
+  src/world/entity/mob/aquatic_mobs.cpp
+  src/world/entity/mob/flying_and_witch.cpp
+  src/world/entity/mob/tamable_and_pets.cpp
+  src/world/entity/mob/golems.cpp
+  src/world/entity/mob/nether_mobs.cpp
+  src/world/entity/mob/end_mobs.cpp
   src/world/entity/mob/slime.cpp
+  src/world/entity/mob/neutral_mob.cpp
   src/world/entity/ai/pathfinder/binary_heap.cpp
   src/world/entity/ai/pathfinder/node.cpp
   src/world/entity/ai/pathfinder/node_evaluator.cpp
@@ -112,12 +123,16 @@ add_library(redstone_core
   src/world/entity/ai/pathfinder/path_finder.cpp
   src/world/entity/ai/pathfinder/path_type.cpp
   src/world/entity/ai/pathfinder/walk_node_evaluator.cpp
+  src/world/entity/ai/pathfinder/swim_node_evaluator.cpp
   src/world/entity/ai/control/body_rotation_control.cpp
   src/world/entity/ai/control/jump_control.cpp
   src/world/entity/ai/control/look_control.cpp
   src/world/entity/ai/control/move_control.cpp
+  src/world/entity/ai/control/smooth_swimming_move_control.cpp
   src/world/entity/ai/navigation/path_navigation.cpp
   src/world/entity/ai/navigation/ground_path_navigation.cpp
+  src/world/entity/ai/navigation/wall_climber_navigation.cpp
+  src/world/entity/ai/navigation/water_bound_path_navigation.cpp
   src/world/entity/ai/util/random_pos.cpp
   src/world/entity/ai/goal/goal.cpp
   src/world/entity/ai/goal/goal_selector.cpp
@@ -125,6 +140,8 @@ add_library(redstone_core
   src/world/entity/ai/goal/combat_goals.cpp
   src/world/entity/ai/goal/target_goals.cpp
   src/world/entity/ai/goal/animal_goals.cpp
+  src/world/entity/ai/goal/ranged_and_special_goals.cpp
+  src/world/entity/ai/goal/water_goals.cpp
   src/world/entity/ai/sensing/sensing.cpp
   src/world/entity/ai/brain/brain.cpp
   src/world/entity/player.cpp
@@ -379,7 +396,7 @@ if(BUILD_TESTING)
       --faces "${CMAKE_CURRENT_SOURCE_DIR}/assets/light26_1/block_light_faces.tsv"
       --faces-source "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_occlusion.inc")
   endif()
-  foreach(name dimension poi portal engine fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity player_spatial_grid item piston block_entity block_behaviours storage litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement pathfinder ai_framework mob_ai livestock_ai redstone_components containers item_registry item_use entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt section_cache)
+  foreach(name dimension poi portal engine fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity player_spatial_grid item piston block_entity block_behaviours storage litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement pathfinder ai_framework mob_ai livestock_ai overworld_mobs_o1 overworld_mobs_o2 overworld_mobs_o3 nether_mobs end_mobs redstone_components containers item_registry item_use entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt section_cache)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}_tests.cpp")
       add_executable(${name}_tests tests/${name}_tests.cpp)
       target_link_libraries(${name}_tests PRIVATE redstone_core redstone_allocator)

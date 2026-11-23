@@ -279,4 +279,84 @@ void Sheep::readAdditionalSaveData(const nbt::Tag &compound) {
   Animal::readAdditionalSaveData(compound);
 }
 
+// ===========================================================================
+// Chicken
+// ===========================================================================
+
+Chicken::Chicken(std::string_view typeId) : Animal(typeId) {
+  setPathfindingMalus(PathType::WATER, 0.0f);
+}
+
+void Chicken::registerGoals() {
+  goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(1, std::make_unique<PanicGoal>(*this, 1.4));
+  goalSelector().addGoal(2, std::make_unique<BreedGoal>(*this, 1.0));
+  goalSelector().addGoal(
+      3, std::make_unique<TemptGoal>(
+             *this, 1.0, [this](const ItemStack &stack) { return isFood(stack); },
+             false));
+  goalSelector().addGoal(4, std::make_unique<FollowParentGoal>(*this, 1.1));
+  goalSelector().addGoal(
+      5, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
+  goalSelector().addGoal(6, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+  goalSelector().addGoal(7, std::make_unique<RandomLookAroundGoal>(*this));
+}
+
+void Chicken::aiStep(World &world) {
+  Animal::aiStep(world);
+  if (!onGround && deltaMovement.y < 0.0) {
+    deltaMovement.y *= 0.6;
+  }
+  if (isAlive() && !isBaby() && !isChickenJockey_ && --eggTime_ <= 0) {
+    spawnAtLocation(world, itemStack("minecraft:egg", 1));
+    eggTime_ = world.random.nextInt(6000) + 6000;
+  }
+}
+
+bool Chicken::isFood(const ItemStack &stack) const {
+  if (stack.empty()) {
+    return false;
+  }
+  const Item *item = stack.item();
+  return item != nullptr && item->hasTag("minecraft:chicken_food");
+}
+
+std::shared_ptr<AgeableMob>
+Chicken::getBreedOffspring(World &world, const AgeableMob &partner) {
+  (void)partner;
+  auto offspring =
+      std::dynamic_pointer_cast<AgeableMob>(createMob(world, "minecraft:chicken"));
+  if (offspring) {
+    offspring->setSpawnReason(EntitySpawnReason::Breeding);
+  }
+  return offspring;
+}
+
+SpawnGroupData Chicken::finalizeSpawn(Random &random, float specialMultiplier,
+                                      SpawnGroupData groupData,
+                                      EntitySpawnReason reason) {
+  eggTime_ = random.nextInt(6000) + 6000;
+  return Animal::finalizeSpawn(random, specialMultiplier, groupData, reason);
+}
+
+bool Chicken::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "EggLayTime" || name == "IsChickenJockey" ||
+         Animal::isAllowedAdditionalSaveField(name);
+}
+
+void Chicken::addAdditionalSaveData(nbt::Tag &compound) const {
+  Animal::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "IsChickenJockey",
+                     entity_nbt::intTag(1, isChickenJockey_ ? 1 : 0));
+  entity_nbt::addTag(compound, "EggLayTime", entity_nbt::intTag(3, eggTime_));
+}
+
+void Chicken::readAdditionalSaveData(const nbt::Tag &compound) {
+  if (auto j = entity_nbt::integerField(compound, "IsChickenJockey"))
+    isChickenJockey_ = (*j != 0);
+  if (auto e = entity_nbt::integerField(compound, "EggLayTime"))
+    eggTime_ = static_cast<int>(*e);
+  Animal::readAdditionalSaveData(compound);
+}
+
 } // namespace redstone

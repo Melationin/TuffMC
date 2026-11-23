@@ -593,6 +593,7 @@ public:
   // 可选测试/观测钩子：在移动活塞实体完成推进并被移除后触发。
   std::function<void(World &, Pos)> pistonCompletionObserver;
   bool tntExplodes = true;
+  bool mobGriefing = true;
   // 对应 `GameRules.WATER_SOURCE_CONVERSION` / `LAVA_SOURCE_CONVERSION`。
   // 原版 26.1 默认水开启、熔岩关闭；由 `FlowingFluid.canConvertToSource` 读取。
   bool waterSourceConversion = true;

@@ -4,6 +4,7 @@
 #include "redstone/world/level/engine.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/player.hpp"
 #include "redstone/world/light/snapshot.hpp"
 #include "redstone/world/levelgen/worldgen.hpp"
 
@@ -759,6 +760,60 @@ void testP06NetherAndEndRules(const std::filesystem::path &worldgenDir) {
               "P-06 enderman rejects block light in the overworld");
   }
 
+  // Endermite：ON_GROUND + checkAnyLightMonsterSpawnRules + 5 格内无生存玩家（刷怪笼除外）。
+  {
+    World world(-64, 320);
+    buildFloor(world, 0, 0, 63, Blocks::END_STONE);
+    const Pos pos{4, 64, 4};
+    LightMap lit;
+    lit.set(pos, 15, 15);
+    lit.apply(world, 0, 0);
+    require(SpawnPlacements::instance().placementType(
+                typeOf("minecraft:endermite")) == SpawnPlacementType::OnGround,
+            "P-06 endermite placement type is ON_GROUND");
+    require(checkRule("minecraft:endermite", world, pos,
+                      EntitySpawnReason::Natural, &registries, random),
+            "P-06 endermite allows any light when no survival player nearby");
+
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 6.5},
+                                                 "Survival");
+    player->creative = false;
+    player->spectator = false;
+    world.addEntity(player);
+    require(!checkRule("minecraft:endermite", world, pos,
+                       EntitySpawnReason::Natural, &registries, random),
+            "P-06 endermite rejects natural spawn within 5 blocks of survival player");
+    require(checkRule("minecraft:endermite", world, pos,
+                      EntitySpawnReason::Spawner, &registries, random),
+            "P-06 endermite spawner bypasses nearby player check");
+    player->creative = true;
+    require(checkRule("minecraft:endermite", world, pos,
+                      EntitySpawnReason::Natural, &registries, random),
+            "P-06 endermite ignores creative player");
+    world.setDifficulty(Difficulty::Peaceful);
+    require(!checkRule("minecraft:endermite", world, pos,
+                       EntitySpawnReason::Natural, &registries, random),
+            "P-06 endermite rejects PEACEFUL");
+  }
+
+  // Shulker：NO_RESTRICTIONS + Mob::checkMobSpawnRules。
+  {
+    World world(-64, 320);
+    buildFloor(world, 0, 0, 63, Blocks::PURPUR_BLOCK);
+    const Pos pos{4, 64, 4};
+    require(SpawnPlacements::instance().placementType(
+                typeOf("minecraft:shulker")) ==
+                SpawnPlacementType::NoRestrictions,
+            "P-06 shulker placement type is NO_RESTRICTIONS");
+    require(checkRule("minecraft:shulker", world, pos,
+                      EntitySpawnReason::Natural, &registries, random),
+            "P-06 shulker passes on valid surface");
+    world.rawSetBlock(Pos{4, 63, 4}, Blocks::BARRIER.defaultState());
+    require(!checkRule("minecraft:shulker", world, pos,
+                       EntitySpawnReason::Natural, &registries, random),
+            "P-06 shulker rejects never-spawn block");
+  }
+
   std::cout << "P-06 ok" << std::endl;
 }
 
@@ -1012,12 +1067,12 @@ void testP07MobsAt(const std::filesystem::path &worldgenDir) {
 }
 
 // ===========================================================================
-// 注册表一致性：谓词表与 S-1 的 55 种白名单严格一致，未注册类型走原版默认
+// 注册表一致性：谓词表与受支持生物白名单严格一致，未注册类型走原版默认
 // ===========================================================================
 void testRegistryCoversWhitelist() {
   const SpawnPlacements &placements = SpawnPlacements::instance();
   require(placements.entries().size() == supportedMobTypeIds().size(),
-          "SpawnPlacements entries must match the 55-type whitelist");
+          "SpawnPlacements entries must match supportedMobTypeIds whitelist");
   for (std::string_view typeId : supportedMobTypeIds()) {
     const EntityType *type = entityType(std::string(typeId));
     require(type != nullptr, std::string("unregistered type: ") + std::string(typeId));

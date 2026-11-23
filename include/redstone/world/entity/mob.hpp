@@ -308,6 +308,11 @@ public:
 
   void setSpeed(float value) noexcept override;
 
+  /// 对应 26.1 `Entity.getLightLevelDependentMagicValue` / `Mob.isSunBurnTick` / `Mob.burnUndead`。
+  float getLightLevelDependentMagicValue(const World &world) const;
+  bool isSunBurnTick(World &world) const;
+  void burnUndeadIfSunBurn(World &world);
+
   bool canBreatheUnderwater() const override;
   void tick(World &world) override;
   void serverAiStep(World &world) override;
@@ -455,6 +460,7 @@ protected:
     return false;
   }
   int getComfortableFallDistance(float allowedDamage) const noexcept;
+  Difficulty cachedDifficulty() const noexcept { return cachedDifficulty_; }
   std::shared_ptr<LivingEntity>
   asValidTarget(std::shared_ptr<LivingEntity> target) const;
 
@@ -511,4 +517,11 @@ std::shared_ptr<Mob> createMob(std::string_view typeId);
 #include "redstone/world/entity/mob/water_animal.hpp"
 #include "redstone/world/entity/mob/npc.hpp"
 #include "redstone/world/entity/mob/monster.hpp"
+#include "redstone/world/entity/mob/overworld_monsters.hpp"
+#include "redstone/world/entity/mob/nether_mobs.hpp"
+#include "redstone/world/entity/mob/end_mobs.hpp"
 #include "redstone/world/entity/mob/slime.hpp"
+#include "redstone/world/entity/mob/aquatic_mobs.hpp"
+#include "redstone/world/entity/mob/flying_and_witch.hpp"
+#include "redstone/world/entity/mob/tamable_and_pets.hpp"
+#include "redstone/world/entity/mob/golems.hpp"

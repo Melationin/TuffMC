@@ -113,6 +113,10 @@ public:
   }
 
   bool addEffect(MobEffectInstance instance, Entity *source = nullptr);
+  virtual bool canBeAffected(MobEffectId id) const {
+    (void)id;
+    return true;
+  }
   bool removeEffect(MobEffectId id);
   bool removeAllEffects();
   bool hasEffect(MobEffectId id) const { return activeEffects_.contains(id); }
@@ -123,7 +127,7 @@ public:
   }
 
   const ItemStack &getItemBySlot(EquipmentSlot slot) const;
-  void setItemSlot(EquipmentSlot slot, ItemStack stack);
+  virtual void setItemSlot(EquipmentSlot slot, ItemStack stack);
   int armorValue() const;
 
   virtual void setSpeed(float value) noexcept { speed_ = value; }
@@ -158,7 +162,7 @@ public:
   virtual void stopSleeping() { setSleepingPos(std::nullopt); }
 
   bool isAffectedByFluids() const { return true; }
-  bool isSensitiveToWater() const { return false; }
+  virtual bool isSensitiveToWater() const { return false; }
   // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool canBreatheUnderwater() const { return false; }
   bool isInvertedHealAndHarm() const { return false; }
@@ -172,7 +176,7 @@ public:
   virtual void aiStep(World &world);
   virtual void serverAiStep(World &world) { (void)world; }
   virtual void travel(World &world, Vec3 input);
-  bool onClimbable(World &world);
+  virtual bool onClimbable(World &world);
 
   bool hurt(World &world, DamageKind kind, float amount) override;
   /// 服务端伤害入口，使用完整的 `DamageSource` 语义（与 `Entity::hurt` 区分以兼容原版 26.1）。

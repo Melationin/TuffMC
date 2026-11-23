@@ -606,16 +606,18 @@ void testEntityOopHierarchyAndVirtualDispatch() {
   assert(dynamic_cast<Piglin *>(piglin.get()) != nullptr);
   assert(dynamic_cast<WanderingTrader *>(trader.get()) != nullptr &&
          dynamic_cast<AgeableMob *>(trader.get()) != nullptr);
-  assert(dynamic_cast<CatOcelot *>(cat.get()) != nullptr &&
+  assert(dynamic_cast<Cat *>(cat.get()) != nullptr &&
+         dynamic_cast<TamableAnimal *>(cat.get()) != nullptr &&
          dynamic_cast<Animal *>(cat.get()) != nullptr);
   assert(dynamic_cast<Animal *>(cow.get()) != nullptr &&
-         dynamic_cast<CatOcelot *>(cow.get()) == nullptr);
+         dynamic_cast<Cat *>(cow.get()) == nullptr);
   assert(dynamic_cast<WaterAnimal *>(cod.get()) != nullptr &&
          cod->canBreatheUnderwater());
   assert(dynamic_cast<AgeableWaterCreature *>(squid.get()) != nullptr &&
          squid->canBreatheUnderwater());
-  assert(dynamic_cast<AgeableMob *>(hoglin.get()) != nullptr &&
-         dynamic_cast<Animal *>(hoglin.get()) == nullptr &&
+  assert(dynamic_cast<Hoglin *>(hoglin.get()) != nullptr &&
+         dynamic_cast<Animal *>(hoglin.get()) != nullptr &&
+         dynamic_cast<AgeableMob *>(hoglin.get()) != nullptr &&
          hoglin->removeWhenFarAway(100000.0));
   assert(dynamic_cast<Monster *>(skeleton.get()) != nullptr);
   assert(dynamic_cast<PathfinderMob *>(ghast.get()) == nullptr);
