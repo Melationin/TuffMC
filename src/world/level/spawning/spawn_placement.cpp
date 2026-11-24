@@ -1115,6 +1115,8 @@ SpawnPlacements::SpawnPlacements() {
   addCached("minecraft:turtle", ground, ruleTurtle,
             uncachedRuleThunk<ruleTurtle>,
             HeightmapType::MotionBlockingNoLeaves, SpawnRegionRule::Turtle);
+  addCached("minecraft:villager", ground, ruleMobFallback,
+            uncachedRuleThunk<ruleMobFallback>);
   addCached("minecraft:wandering_trader", ground, ruleMobFallback,
             uncachedRuleThunk<ruleMobFallback>);
   addCached("minecraft:witch", ground, checkMonsterSpawnRulesImpl,

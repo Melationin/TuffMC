@@ -127,7 +127,7 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:tropical_fish", kSup | kWater, {3.0, 0.7, 16.0, 2.0, 0.0, 0.6}, 8),
     makeMobSpec("minecraft:turtle", kAge | kWater, {30.0, 0.25, 16.0, 2.0, 0.0, 1.0}, 4, 1.0f, {0.3f, 0.0f, 0.0f, -1.0f}),
     makeMobSpec("minecraft:vex", kNone, {14.0, 0.7, 16.0, 4.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:villager", kBaby16 | kNoDesp, {20.0, 0.5, 16.0, 2.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:villager", kSup | kBaby16 | kNoDesp, {20.0, 0.5, 16.0, 2.0, 0.0, 0.6}, 4, 1.0f, {0.5f, 0.49f, 0.99f, 0.63f}),
     makeMobSpec("minecraft:vindicator", kNone, {24.0, 0.35, 12.0, 5.0, 0.0, 0.6}),
     makeMobSpec("minecraft:wandering_trader", kSup | kBaby16 | F::WanderingTrader | kNoDesp, {20.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:warden", kNoDesp, {500.0, 0.3, 24.0, 30.0, 0.0, 0.6}),
@@ -170,7 +170,8 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:zombie", &makeMobOf<Zombie>);
     map.emplace("minecraft:drowned", &makeMobOf<Drowned>);
     map.emplace("minecraft:husk", &makeMobOf<Zombie>);
-    map.emplace("minecraft:zombie_villager", &makeMobOf<Zombie>);
+    map.emplace("minecraft:zombie_villager", &makeMobOf<ZombieVillager>);
+    map.emplace("minecraft:villager", &makeMobOf<Villager>);
     map.emplace("minecraft:zombified_piglin", &makeMobOf<ZombifiedPiglin>);
     map.emplace("minecraft:spider", &makeMobOf<Spider>);
     map.emplace("minecraft:cave_spider", &makeMobOf<CaveSpider>);

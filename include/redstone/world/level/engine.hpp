@@ -236,6 +236,9 @@ public:
   void tick();
   std::int64_t gameTime() const { return time_; }
   void setGameTime(std::int64_t value) { time_ = value; }
+  std::int64_t dayTime() const { return dayTime_.value_or(time_); }
+  void setDayTime(std::int64_t value) { dayTime_ = value; }
+  void clearDayTimeOverride() noexcept { dayTime_.reset(); }
   bool isHandlingTick() const { return handlingTick_; }
   // 基准测试使用的轻量工作计数器：派发计数包含传给 `tickFluidAt` 的陈旧/空条目，
   // 写入计数统计从已派发流体刻内部成功发起的 `setBlock` 次数。
@@ -971,6 +974,7 @@ private:
   bool insideFluidTick_ = false;
   std::uint64_t fluidDispatches_ = 0, fluidWrites_ = 0;
   std::int64_t time_ = 0;
+  std::optional<std::int64_t> dayTime_;
   // 对应 `Level.nextSubTickCount`：单调递增的微刻序号，仅用于同刻同优先级计划刻的确定性排序，不持久化。
   std::int64_t subTickCount_ = 0;
   std::vector<Update> stack_, added_;

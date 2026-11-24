@@ -526,3 +526,4 @@ std::shared_ptr<Mob> createMob(std::string_view typeId);
 #include "redstone/world/entity/mob/flying_and_witch.hpp"
 #include "redstone/world/entity/mob/tamable_and_pets.hpp"
 #include "redstone/world/entity/mob/golems.hpp"
+#include "redstone/world/entity/mob/villager.hpp"

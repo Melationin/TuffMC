@@ -1,0 +1,855 @@
+#include "redstone/core/nbt.hpp"
+#include "redstone/world/block/block.hpp"
+#include "redstone/world/item/item.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/entity_codec.hpp"
+#include "redstone/world/entity/item/item_entity.hpp"
+#include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/player.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace redstone;
+
+namespace {
+
+void require(bool condition, const std::string &message) {
+  if (!condition)
+    throw std::runtime_error(message);
+}
+
+void buildFloor(World &world, int minChunkX, int maxChunkX, int minChunkZ,
+                int maxChunkZ, int y = 63) {
+  for (int cx = minChunkX; cx <= maxChunkX; ++cx) {
+    for (int cz = minChunkZ; cz <= maxChunkZ; ++cz) {
+      world.loadChunk(cx, cz);
+      for (int x = cx * 16; x < cx * 16 + 16; ++x) {
+        for (int z = cz * 16; z < cz * 16 + 16; ++z) {
+          world.rawSetBlock(Pos{x, y, z}, Blocks::STONE.defaultState());
+        }
+      }
+      world.primeHeightmaps(cx, cz);
+    }
+  }
+}
+
+void buildFloor(World &world, int y = 63) {
+  buildFloor(world, -1, 1, -1, 1, y);
+}
+
+std::shared_ptr<Villager> spawnVillager(World &world, Vec3 pos) {
+  auto mob = createMob(world, "minecraft:villager");
+  auto v = std::dynamic_pointer_cast<Villager>(mob);
+  require(v != nullptr, "createMob(minecraft:villager) must return Villager");
+  v->setPos(pos);
+  v->oldPosition = pos;
+  v->setYHeadRot(v->yaw);
+  world.addEntity(v);
+  return v;
+}
+
+std::shared_ptr<ZombieVillager> spawnZombieVillager(World &world, Vec3 pos) {
+  auto mob = createMob(world, "minecraft:zombie_villager");
+  auto zv = std::dynamic_pointer_cast<ZombieVillager>(mob);
+  require(zv != nullptr,
+          "createMob(minecraft:zombie_villager) must return ZombieVillager");
+  zv->setPos(pos);
+  zv->oldPosition = pos;
+  zv->setYHeadRot(zv->yaw);
+  world.addEntity(zv);
+  return zv;
+}
+
+std::shared_ptr<ServerPlayer> spawnPlayer(World &world, Vec3 pos,
+                                          const char *name = "Tester") {
+  auto player = std::make_shared<ServerPlayer>(world, pos, name);
+  player->creative = false;
+  world.addEntity(player);
+  return player;
+}
+
+BlockState bedHeadState() {
+  return Blocks::RED_BED.defaultState()
+      .with("part", "head")
+      .with("facing", "north")
+      .with("occupied", "false");
+}
+
+void tickWorld(World &world, int ticks) {
+  for (int i = 0; i < ticks; ++i) {
+    world.tick();
+  }
+}
+
+// ===========================================================================
+// 1. GossipContainer
+// ===========================================================================
+void testGossipContainer() {
+  const EntityUuid playerUuid{1, 2, 3, 4};
+  GossipContainer gc;
+
+  // Below kDiscardThreshold (2) is discarded.
+  gc.add(playerUuid, GossipType::MinorPositive, 1);
+  require(gc.empty(), "gossip < kDiscardThreshold must be discarded");
+
+  // Weights: MajorPositive(+5, max 20), MinorPositive(+1, max 25),
+  // Trading(+1, max 25), MinorNegative(-1, max 200), MajorNegative(-5, max 100).
+  gc.add(playerUuid, GossipType::MajorPositive, 30); // clamped to 20 -> +100
+  gc.add(playerUuid, GossipType::MinorPositive, 10); // +10
+  gc.add(playerUuid, GossipType::Trading, 5);        // +5
+  gc.add(playerUuid, GossipType::MinorNegative, 10); // -10
+  require(gc.getReputation(playerUuid) == 105,
+          "gossip reputation must equal weighted sum (100+10+5-10=105)");
+
+  // Daily decay: MajorPositive decayPerDay=0, MinorPositive=1, Trading=2,
+  // MinorNegative=20 -> discarded (<2).
+  gc.decay();
+  // MajorPositive=20 (+100), MinorPositive=9 (+9), Trading=3 (+3),
+  // MinorNegative=0 (10-20 < 2 -> 0).
+  require(gc.getReputation(playerUuid) == 112,
+          "gossip decay must match per-type decayPerDay");
+
+  // Transfer penalty via transferFrom:
+  GossipContainer dst;
+  Random rng(42);
+  dst.transferFrom(gc, rng, 10);
+  // MajorPositive decayPerTransfer=20 -> 20-20 = 0 (not transferred),
+  // MinorPositive decayPerTransfer=5 -> 9-5 = 4 (transferred),
+  // Trading decayPerTransfer=20 -> 3-20 = 0 (not transferred).
+  require(dst.getReputation(playerUuid) == 4,
+          "transferFrom must apply decayPerTransfer penalty");
+
+  // NBT roundtrip
+  const nbt::Tag saved = gc.save();
+  GossipContainer loaded;
+  loaded.load(saved);
+  require(loaded.getReputation(playerUuid) == 112,
+          "GossipContainer NBT roundtrip must preserve reputation");
+  std::cout << "test 1 (GossipContainer) ok\n";
+}
+
+// ===========================================================================
+// 2. MerchantOffers & VillagerTrades
+// ===========================================================================
+void testMerchantOffersAndTrades() {
+  Random rng(12345);
+  const std::array<VillagerProfessionId, 13> professions{
+      VillagerProfessionId::Armorer,      VillagerProfessionId::Butcher,
+      VillagerProfessionId::Cartographer, VillagerProfessionId::Cleric,
+      VillagerProfessionId::Farmer,       VillagerProfessionId::Fisherman,
+      VillagerProfessionId::Fletcher,     VillagerProfessionId::Leatherworker,
+      VillagerProfessionId::Librarian,    VillagerProfessionId::Mason,
+      VillagerProfessionId::Shepherd,     VillagerProfessionId::Toolsmith,
+      VillagerProfessionId::Weaponsmith,
+  };
+  for (VillagerProfessionId prof : professions) {
+    MerchantOffers offers;
+    for (int lvl = kMinVillagerLevel; lvl <= kMaxVillagerLevel; ++lvl) {
+      const std::size_t before = offers.offers.size();
+      populateVillagerOffersForLevel(prof, VillagerTypeId::Plains, lvl, offers,
+                                     rng);
+      require(offers.offers.size() > before,
+              "every profession must populate offers at every level 1..5");
+    }
+    for (const MerchantOffer &offer : offers.offers) {
+      require(!offer.baseCostA.empty() && !offer.result.empty(),
+              "trade offer must have valid costA and result");
+    }
+  }
+
+  // Demand & special price clamping + executeTrade
+  World world(-64, 320);
+  buildFloor(world);
+  auto villager = spawnVillager(world, {8.5, 64.0, 8.5});
+  villager->setProfession(VillagerProfessionId::Librarian);
+  MerchantOffers custom;
+  MerchantOffer offer;
+  offer.baseCostA = itemStack("minecraft:emerald", 10);
+  offer.result = itemStack("minecraft:bookshelf", 1);
+  offer.maxUses = 2;
+  offer.xp = 5;
+  offer.priceMultiplier = 0.2f;
+  offer.demand = 5;            // demandDiff = floor(10 * 5 * 0.2) = 10 -> 20
+  offer.specialPriceDiff = -50; // clamped down to 1!
+  custom.offers.push_back(offer);
+  villager->setOffers(custom);
+
+  require(villager->offers().offers[0].getCostA().count == 1,
+          "getCostA must clamp to minimum 1");
+  villager->mutableOffers().offers[0].specialPriceDiff = 0;
+  require(villager->offers().offers[0].getCostA().count == 20,
+          "getCostA must include demand markup (10 + 10 = 20)");
+
+  ItemStack slotA = itemStack("minecraft:emerald", 25);
+  ItemStack slotB;
+  ItemStack out;
+  require(villager->executeTrade(world, 0, slotA, slotB, out, nullptr),
+          "executeTrade must succeed when satisfied");
+  require(slotA.count == 5 && out.id == "minecraft:bookshelf" && out.count == 1,
+          "executeTrade must consume costA and produce result");
+  require(villager->offers().offers[0].uses == 1,
+          "executeTrade must increment uses");
+  require(villager->getVillagerXp() == 5,
+          "executeTrade must award villager xp");
+
+  // Offers NBT roundtrip
+  const nbt::Tag saved = villager->offers().save();
+  const MerchantOffers loaded = MerchantOffers::load(saved);
+  require(loaded.offers.size() == 1 && loaded.offers[0].uses == 1 &&
+              loaded.offers[0].demand == 5,
+          "MerchantOffers NBT roundtrip failed");
+  std::cout << "test 2 (MerchantOffers & VillagerTrades) ok\n";
+}
+
+// ===========================================================================
+// 3. Schedule & Sensors
+// ===========================================================================
+void testScheduleAndSensors() {
+  // Adult schedule
+  require(villagerActivityAtDayTime(0, false) == Activity::Rest, "0=Rest");
+  require(villagerActivityAtDayTime(10, false) == Activity::Idle, "10=Idle");
+  require(villagerActivityAtDayTime(2000, false) == Activity::Work, "2000=Work");
+  require(villagerActivityAtDayTime(9000, false) == Activity::Meet, "9000=Meet");
+  require(villagerActivityAtDayTime(11000, false) == Activity::Idle,
+          "11000=Idle");
+  require(villagerActivityAtDayTime(12000, false) == Activity::Rest,
+          "12000=Rest");
+
+  // Baby schedule
+  require(villagerActivityAtDayTime(0, true) == Activity::Rest, "baby 0=Rest");
+  require(villagerActivityAtDayTime(10, true) == Activity::Idle,
+          "baby 10=Idle");
+  require(villagerActivityAtDayTime(3000, true) == Activity::Play,
+          "baby 3000=Play");
+  require(villagerActivityAtDayTime(6000, true) == Activity::Idle,
+          "baby 6000=Idle");
+  require(villagerActivityAtDayTime(10000, true) == Activity::Play,
+          "baby 10000=Play");
+  require(villagerActivityAtDayTime(12000, true) == Activity::Rest,
+          "baby 12000=Rest");
+
+  // VillagerHostilesSensor <= 8m vs > 8m
+  {
+    World world(-64, 320);
+    buildFloor(world);
+    auto v = spawnVillager(world, {8.5, 64.0, 8.5});
+    v->ensureAiInitialized();
+    auto zombie = createMob(world, "minecraft:zombie");
+    zombie->setPos({18.5, 64.0, 8.5}); // 10m away (> 8m)
+    zombie->oldPosition = zombie->position;
+    world.addEntity(zombie);
+
+    VillagerHostilesSensor hostilesSensor(1);
+    hostilesSensor.attachBrain(&v->brain());
+    hostilesSensor.doTick(world, *v);
+    require(!v->brain().hasMemoryValue(MemoryModuleType::NearestHostile),
+            "hostile > 8m must be ignored by VillagerHostilesSensor");
+
+    zombie->setPos({13.5, 64.0, 8.5}); // 5m away (<= 8m)
+    hostilesSensor.doTick(world, *v);
+    require(v->brain().hasMemoryValue(MemoryModuleType::NearestHostile),
+            "hostile <= 8m must be detected by VillagerHostilesSensor");
+  }
+
+  // GolemSensor 599t TTL
+  {
+    World world(-64, 320);
+    buildFloor(world);
+    auto v = spawnVillager(world, {8.5, 64.0, 8.5});
+    v->ensureAiInitialized();
+    auto golem = createMob(world, "minecraft:iron_golem");
+    golem->setPos({10.5, 64.0, 8.5});
+    golem->oldPosition = golem->position;
+    world.addEntity(golem);
+
+    GolemSensor golemSensor(1);
+    golemSensor.attachBrain(&v->brain());
+    golemSensor.doTick(world, *v);
+    require(v->brain().hasMemoryValue(MemoryModuleType::GolemDetectedRecently),
+            "GolemSensor must set GolemDetectedRecently");
+    require(
+        v->brain().getTimeUntilExpiry(MemoryModuleType::GolemDetectedRecently) ==
+            GolemSensor::kGolemDetectedTtl,
+        "GolemDetectedRecently TTL must be 599");
+  }
+  std::cout << "test 3 (Schedule & Sensors) ok\n";
+}
+
+// ===========================================================================
+// 4. POI Binding, Profession Acquisition & Locking, Death Release
+// ===========================================================================
+void testPoiBindingProfessionAndLocking() {
+  World world(-64, 320);
+  buildFloor(world);
+  world.setDayTime(1500); // Idle window
+
+  const Pos bedPos{6, 64, 8};
+  const Pos lecternPos{10, 64, 8};
+  world.setBlock(bedPos, bedHeadState(), 3);
+  world.setBlock(lecternPos, Blocks::LECTERN.defaultState(), 3);
+
+  require(world.pois().existsAtPosition(PoiTypeId::Home,
+                                        {bedPos.x, bedPos.y, bedPos.z}),
+          "bed head must register Home POI");
+  require(
+      world.pois().existsAtPosition(PoiTypeId::Librarian,
+                                    {lecternPos.x, lecternPos.y, lecternPos.z}),
+      "lectern must register Librarian POI");
+
+  auto v = spawnVillager(world, {9.5, 64.0, 8.5});
+  tickWorld(world, 60);
+
+  require(v->brain().hasMemoryValue(MemoryModuleType::Home),
+          "villager must claim Home bed POI");
+  require(world.pois().freeTickets({bedPos.x, bedPos.y, bedPos.z}) == 0,
+          "Home POI ticket must be acquired");
+  require(v->profession() == VillagerProfessionId::Librarian,
+          "villager near lectern must acquire Librarian profession");
+  require(v->brain().hasMemoryValue(MemoryModuleType::JobSite),
+          "Librarian must hold JobSite memory");
+  require(!v->getOffers(world).offers.empty(),
+          "Librarian must have Novice offers");
+
+  // Breaking lectern while xp == 0 resets profession to None.
+  world.setBlock(lecternPos, Blocks::AIR.defaultState(), 3);
+  tickWorld(world, 5);
+  require(v->profession() == VillagerProfessionId::None,
+          "breaking JobSite at xp == 0 must reset profession to None");
+  require(!v->brain().hasMemoryValue(MemoryModuleType::JobSite),
+          "JobSite memory must be erased when workstation breaks");
+
+  // Place lectern again, re-acquire Librarian, then trade (xp > 0).
+  world.setBlock(lecternPos, Blocks::LECTERN.defaultState(), 3);
+  tickWorld(world, 200);
+  require(v->profession() == VillagerProfessionId::Librarian,
+          "villager must re-acquire Librarian");
+
+  v->setVillagerXp(10);
+  // Break lectern again -> xp > 0 locks profession!
+  world.setBlock(lecternPos, Blocks::AIR.defaultState(), 3);
+  tickWorld(world, 5);
+  require(v->profession() == VillagerProfessionId::Librarian,
+          "breaking JobSite at xp > 0 must lock Librarian profession");
+
+  // Death releases remaining POI tickets (Home bed).
+  require(world.pois().freeTickets({bedPos.x, bedPos.y, bedPos.z}) == 0,
+          "Home bed ticket still held before death");
+  v->hurtServer(world, DamageSource::fromKind(DamageKind::GenericKill), 100.0f);
+  require(!v->isAlive(), "villager must die");
+  require(world.pois().freeTickets({bedPos.x, bedPos.y, bedPos.z}) == 1,
+          "death must release Home POI ticket");
+  std::cout << "test 4 (POI Binding, Profession Acquisition & Locking) ok\n";
+}
+
+// ===========================================================================
+// 5. Daily Work/Restock & Sleep
+// ===========================================================================
+void testWorkRestockAndSleep() {
+  World world(-64, 320);
+  buildFloor(world);
+
+  const Pos lecternPos{8, 64, 8};
+  const Pos bedPos{10, 64, 8};
+  world.setBlock(lecternPos, Blocks::LECTERN.defaultState(), 3);
+  world.setBlock(bedPos, bedHeadState(), 3);
+
+  auto v = spawnVillager(world, {8.5, 64.0, 9.5});
+  v->ensureAiInitialized();
+  v->setProfession(VillagerProfessionId::Librarian);
+  world.pois().acquireTicket({lecternPos.x, lecternPos.y, lecternPos.z});
+  world.pois().acquireTicket({bedPos.x, bedPos.y, bedPos.z});
+  v->brain().setMemory(MemoryModuleType::JobSite, lecternPos);
+  v->brain().setMemory(MemoryModuleType::Home, bedPos);
+
+  MerchantOffers offers;
+  MerchantOffer o;
+  o.baseCostA = itemStack("minecraft:emerald", 5);
+  o.result = itemStack("minecraft:book", 1);
+  o.maxUses = 4;
+  o.uses = 4; // out of stock!
+  offers.offers.push_back(o);
+  v->setOffers(offers);
+
+  // Work window (dayTime = 3000) -> restocks up to 2/day
+  world.setDayTime(3000);
+  tickWorld(world, 10);
+  require(v->brain().isActive(Activity::Work),
+          "villager with JobSite must be in Work at dayTime 3000");
+  require(v->offers().offers[0].uses == 0 && !v->offers().offers[0].isOutOfStock(),
+          "villager must restock during Work window near JobSite");
+  require(v->numberOfRestocksToday() == 1, "first restock must increment count");
+
+  // Deplete again immediately -> within 2400 ticks, cannot restock yet
+  v->mutableOffers().offers[0].setToOutOfStock();
+  tickWorld(world, 10);
+  require(v->offers().offers[0].isOutOfStock(),
+          "cannot restock second time before 2400 ticks");
+
+  // Advance > 2400 ticks (+ WorkAtPoi 300t cooldown) within same day -> 2nd restock succeeds
+  tickWorld(world, 2800);
+  require(v->offers().offers[0].uses == 0 &&
+              v->numberOfRestocksToday() == 2,
+          "2nd restock after 2400 ticks must succeed");
+
+  // 3rd restock on same day blocked
+  v->mutableOffers().offers[0].setToOutOfStock();
+  tickWorld(world, 2450);
+  require(v->offers().offers[0].isOutOfStock(),
+          "max 2 restocks per day must be enforced");
+
+  // Rest window (dayTime = 13000) -> walks to Home bed & sleeps!
+  v->setPos({10.5, 64.0, 9.5});
+  world.setDayTime(13000);
+  tickWorld(world, 10);
+  require(v->brain().isActive(Activity::Rest),
+          "villager must be in Rest at dayTime 13000");
+  require(v->isSleeping() && v->pose() == Pose::Sleeping,
+          "villager near Home bed must sleep in Rest window");
+  require(v->brain().hasMemoryValue(MemoryModuleType::LastSlept),
+          "sleeping must record LastSlept");
+
+  // Morning (dayTime = 1000) -> wakes up!
+  world.setDayTime(1000);
+  tickWorld(world, 5);
+  require(!v->isSleeping() && v->pose() != Pose::Sleeping,
+          "villager must wake up in morning");
+  require(v->brain().hasMemoryValue(MemoryModuleType::LastWoken),
+          "waking up must record LastWoken");
+  std::cout << "test 5 (Daily Work/Restock & Sleep) ok\n";
+}
+
+// ===========================================================================
+// 6. Breeding & Food Sharing
+// ===========================================================================
+void testBreedingAndFoodSharing() {
+  // 6a. Without unclaimed Home bed, willing villagers do NOT breed.
+  {
+    World world(-64, 320);
+    buildFloor(world);
+    world.setDayTime(1000); // Idle
+
+    auto p1 = spawnVillager(world, {8.5, 64.0, 8.5});
+    auto p2 = spawnVillager(world, {9.5, 64.0, 8.5});
+    p1->setFoodLevel(12);
+    p2->setFoodLevel(12);
+    require(p1->canBreed() && p2->canBreed(), "parents must be willing");
+
+    tickWorld(world, 360);
+    int villagerCount = 0;
+    for (const auto &e : world.entities) {
+      if (dynamic_cast<Villager *>(e.get()) != nullptr)
+        ++villagerCount;
+    }
+    require(villagerCount == 2,
+            "villagers must NOT breed without an unclaimed Home bed");
+  }
+
+  // 6b. With unclaimed Home bed, willing villagers breed baby and consume 12 food each.
+  {
+    World world(-64, 320);
+    buildFloor(world);
+    world.setDayTime(1000); // Idle
+
+    const Pos bed1{4, 64, 8};
+    const Pos bed2{5, 64, 8};
+    const Pos bed3{6, 64, 8};
+    world.setBlock(bed1, bedHeadState(), 3);
+    world.setBlock(bed2, bedHeadState(), 3);
+    world.setBlock(bed3, bedHeadState(), 3);
+
+    auto p1 = spawnVillager(world, {8.5, 64.0, 8.5});
+    auto p2 = spawnVillager(world, {9.5, 64.0, 8.5});
+    p1->ensureAiInitialized();
+    p2->ensureAiInitialized();
+    world.pois().acquireTicket({bed1.x, bed1.y, bed1.z});
+    world.pois().acquireTicket({bed2.x, bed2.y, bed2.z});
+    p1->brain().setMemory(MemoryModuleType::Home, bed1);
+    p2->brain().setMemory(MemoryModuleType::Home, bed2);
+    p1->setFoodLevel(12);
+    p2->setFoodLevel(12);
+
+    tickWorld(world, 360);
+
+    int babies = 0;
+    for (const auto &e : world.entities) {
+      if (auto *v = dynamic_cast<Villager *>(e.get())) {
+        if (v->isBaby())
+          ++babies;
+      }
+    }
+    require(babies == 1, "willing villagers + free bed must breed 1 baby");
+    require(p1->foodLevel() == 0 && p2->foodLevel() == 0,
+            "breeding must consume 12 foodLevel from each parent");
+    require(p1->getAge() == 6000 || p1->getAge() > 5000,
+            "parents must get breed cooldown");
+  }
+
+  // 6c. Food sharing: excess food villager tosses food to hungry villager.
+  {
+    World world(-64, 320);
+    buildFloor(world);
+    world.setDayTime(1000); // Idle
+
+    auto giver = spawnVillager(world, {8.5, 64.0, 8.5});
+    auto receiver = spawnVillager(world, {9.5, 64.0, 8.5});
+    giver->setFoodLevel(12); // already full, so inventory bread stays for sharing
+    giver->addToInventory(itemStack("minecraft:bread", 36)); // > 18 -> throws half
+    require(giver->hasExcessFood() && receiver->wantsMoreFood(),
+            "preconditions for food sharing");
+
+    tickWorld(world, 140);
+    require(giver->countItemInInventory("minecraft:bread") < 36,
+            "giver with excess food must toss food to hungry villager");
+    require(receiver->foodLevel() > 0 ||
+                receiver->countItemInInventory("minecraft:bread") > 0,
+            "receiver must receive or pick up shared food");
+  }
+  std::cout << "test 6 (Breeding & Food Sharing) ok\n";
+}
+
+// ===========================================================================
+// 7. Iron Golem Summoning (Panic & Gossip)
+// ===========================================================================
+void testIronGolemSummoning() {
+  // 7a. 3 panicked Villagers with recent LastSlept + Zombie -> IronGolem
+  {
+    World world(-64, 320);
+    buildFloor(world);
+    world.setDayTime(1000);
+
+    std::vector<std::shared_ptr<Villager>> villagers;
+    for (int i = 0; i < 3; ++i) {
+      auto v = spawnVillager(world, {8.0 + i * 0.8, 64.0, 8.5});
+      v->ensureAiInitialized();
+      v->brain().setMemory(MemoryModuleType::LastSlept, world.gameTime());
+      villagers.push_back(v);
+    }
+    auto zombie = createMob(world, "minecraft:zombie");
+    zombie->setPos({9.0, 64.0, 10.5});
+    zombie->oldPosition = zombie->position;
+    zombie->setNoAi(true);
+    world.addEntity(zombie);
+
+    tickWorld(world, 30);
+
+    int golemCount = 0;
+    for (const auto &e : world.entities) {
+      if (auto *g = dynamic_cast<IronGolem *>(e.get())) {
+        require(!g->isPlayerCreated(),
+                "summoned IronGolem must have !isPlayerCreated()");
+        ++golemCount;
+      }
+    }
+    require(golemCount == 1,
+            "3 panicked villagers with LastSlept must summon exactly 1 IronGolem");
+    for (const auto &v : villagers) {
+      require(v->brain().hasMemoryValue(MemoryModuleType::GolemDetectedRecently),
+              "summoning must set GolemDetectedRecently on nearby villagers");
+    }
+
+    // Subsequent ticks do NOT summon a duplicate golem while GolemDetectedRecently is active.
+    tickWorld(world, 120);
+    int golemCountAfter = 0;
+    for (const auto &e : world.entities) {
+      if (dynamic_cast<IronGolem *>(e.get()) != nullptr)
+        ++golemCountAfter;
+    }
+    require(golemCountAfter == 1,
+            "GolemDetectedRecently must prevent duplicate golem spawn");
+  }
+
+  // 7b. 5 gossiping Villagers at Meet -> IronGolem
+  {
+    World world(-64, 320);
+    buildFloor(world);
+    world.setDayTime(9500); // Meet window
+    const Pos bellPos{8, 64, 8};
+    world.setBlock(bellPos, Blocks::BELL.defaultState(), 3);
+
+    for (int i = 0; i < 5; ++i) {
+      auto v = spawnVillager(world, {8.0 + (i % 3) * 0.6, 64.0, 9.5 + (i / 3) * 0.6});
+      v->ensureAiInitialized();
+      v->brain().setMemory(MemoryModuleType::MeetingPoint, bellPos);
+      v->brain().setMemory(MemoryModuleType::LastSlept, world.gameTime());
+    }
+
+    tickWorld(world, 60);
+
+    int golemCount = 0;
+    for (const auto &e : world.entities) {
+      if (dynamic_cast<IronGolem *>(e.get()) != nullptr)
+        ++golemCount;
+    }
+    require(golemCount == 1,
+            "5 gossiping villagers at Meet must summon 1 IronGolem");
+  }
+  std::cout << "test 7 (Iron Golem Summoning) ok\n";
+}
+
+// ===========================================================================
+// 8. Trading, Level-Up & Reputation
+// ===========================================================================
+void testTradingLevelUpAndReputation() {
+  World world(-64, 320);
+  buildFloor(world);
+  auto player = spawnPlayer(world, {9.5, 64.0, 8.5});
+  auto v = spawnVillager(world, {8.5, 64.0, 8.5});
+  v->setProfession(VillagerProfessionId::Cleric);
+
+  MerchantOffers offers;
+  MerchantOffer o;
+  o.baseCostA = itemStack("minecraft:rotten_flesh", 32);
+  o.result = itemStack("minecraft:emerald", 1);
+  o.maxUses = 16;
+  o.xp = 10; // level 1 -> 2 requires maxXpPerLevel(1) == 10
+  o.priceMultiplier = 0.05f;
+  offers.offers.push_back(o);
+  v->setOffers(offers);
+
+  ItemStack slotA = itemStack("minecraft:rotten_flesh", 32);
+  ItemStack slotB;
+  ItemStack out;
+  require(v->executeTrade(world, 0, slotA, slotB, out, player.get()),
+          "trade must succeed");
+  require(v->getVillagerXp() == 10, "villager xp must increment to 10");
+  require(v->getPlayerReputation(player->uuid) == 2,
+          "trade must add +2 Trading reputation");
+
+  // Wait 40 ticks for level-up timer + Regeneration
+  tickWorld(world, 45);
+  require(v->villagerLevel() == 2,
+          "villager must level up from 1 to 2 after reaching 10 xp");
+  require(v->offers().offers.size() > 1,
+          "level-up must unlock new level 2 offers");
+  require(v->hasEffect(MobEffectId::Regeneration),
+          "level-up must grant Regeneration");
+
+  // Trade more to raise Trading reputation so floor(rep * 0.05) >= 1 (rep >= 20)
+  for (int i = 0; i < 9; ++i) {
+    v->onReputationEventFrom(ReputationEventType::Trade, *player);
+  }
+  require(v->getPlayerReputation(player->uuid) == 20, "reputation == 20");
+  v->updateSpecialPrices(*player);
+  require(v->offers().offers[0].getCostA().count == 31,
+          "positive Trading reputation (20 * 0.05 = 1) must discount costA 32->31");
+
+  // Hurting villager applies MinorNegative (-25) markup
+  v->hurtServer(
+      world,
+      DamageSource::fromKind(DamageKind::PlayerAttack, player.get(), player.get()),
+      1.0f);
+  require(v->getPlayerReputation(player->uuid) == -5,
+          "hurting villager must apply -25 MinorNegative (20 - 25 = -5)");
+  v->updateSpecialPrices(*player);
+  // -floor(-5 * 0.05) = -(-1) = +1
+  require(v->offers().offers[0].getCostA().count == 33,
+          "negative reputation must mark up costA 32->33");
+  std::cout << "test 8 (Trading, Level-Up & Reputation) ok\n";
+}
+
+// ===========================================================================
+// 9. ZombieVillager Curing
+// ===========================================================================
+void testZombieVillagerCuring() {
+  // 9a. Iron bars & beds accelerate getConversionProgress
+  {
+    World cleanWorld(-64, 320);
+    buildFloor(cleanWorld);
+    auto zvClean = spawnZombieVillager(cleanWorld, {8.5, 64.0, 8.5});
+    int cleanSum = 0;
+    for (int i = 0; i < 2000; ++i) {
+      cleanSum += zvClean->getConversionProgress(cleanWorld);
+    }
+    require(cleanSum == 2000,
+            "without iron bars/beds conversion progress must always be 1");
+
+    World boostWorld(-64, 320);
+    buildFloor(boostWorld);
+    for (int i = 0; i < 14; ++i) {
+      boostWorld.setBlock(Pos{6 + (i % 4), 64, 6 + (i / 4)},
+                          Blocks::IRON_BARS.defaultState(), 3);
+    }
+    auto zvBoost = spawnZombieVillager(boostWorld, {8.5, 64.0, 8.5});
+    int boostSum = 0;
+    for (int i = 0; i < 2000; ++i) {
+      boostSum += zvBoost->getConversionProgress(boostWorld);
+    }
+    require(boostSum > 2000,
+            "nearby iron bars/beds must accelerate conversion progress");
+  }
+
+  // 9b. Full curing flow: Weakness + Golden Apple -> Cured Villager
+  {
+    World world(-64, 320);
+    buildFloor(world);
+    auto player = spawnPlayer(world, {9.5, 64.0, 8.5});
+    player->setItemSlot(EquipmentSlot::MainHand,
+                        itemStack("minecraft:golden_apple", 2));
+
+    auto zv = spawnZombieVillager(world, {8.5, 64.0, 8.5});
+    zv->setVillagerData(VillagerDataValue{
+        static_cast<int>(VillagerTypeId::Desert),
+        static_cast<int>(VillagerProfessionId::Armorer), 3});
+    zv->setVillagerXp(80);
+    zv->addEffect(MobEffectInstance{MobEffectId::Weakness, 600, 0});
+
+    require(zv->interact(world, *player),
+            "right-clicking weakened ZombieVillager with golden_apple must start cure");
+    require(zv->isConverting(), "ZombieVillager must enter converting state");
+    require(zv->conversionTime() >= ZombieVillager::kVillagerConversionWaitMin &&
+                zv->conversionTime() <= ZombieVillager::kVillagerConversionWaitMax,
+            "ConversionTime must be in [3600..6000]");
+    require(player->getItemBySlot(EquipmentSlot::MainHand).count == 1,
+            "golden_apple must be consumed");
+
+    // Fast-forward conversion timer to finish cleanly.
+    zv->setConversionTime(2);
+    tickWorld(world, 3);
+
+    require(zv->isRemoved(), "ZombieVillager must be discarded after conversion");
+
+    std::shared_ptr<Villager> cured;
+    for (const auto &e : world.entities) {
+      if (auto v = std::dynamic_pointer_cast<Villager>(e); v && !v->isRemoved()) {
+        cured = v;
+        break;
+      }
+    }
+    require(cured != nullptr, "cured Villager must be spawned in world");
+    require(cured->villagerType() == VillagerTypeId::Desert &&
+                cured->profession() == VillagerProfessionId::Armorer &&
+                cured->villagerLevel() == 3 && cured->getVillagerXp() == 80,
+            "cured Villager must preserve VillagerData & Xp");
+    require(cured->hasEffect(MobEffectId::Nausea),
+            "cured Villager must receive Nausea effect");
+    // Reputation: MajorPositive(20 * 5 = 100) + MinorPositive(25 * 1 = 25) = 125
+    require(cured->getPlayerReputation(player->uuid) == 125,
+            "curing must grant +125 reputation (+20 MajorPositive, +25 MinorPositive)");
+
+    // Discount check
+    MerchantOffers offers;
+    MerchantOffer o;
+    o.baseCostA = itemStack("minecraft:emerald", 20);
+    o.result = itemStack("minecraft:iron_chestplate", 1);
+    o.priceMultiplier = 0.05f;
+    offers.offers.push_back(o);
+    cured->setOffers(offers);
+    cured->updateSpecialPrices(*player);
+    // floor(125 * 0.05) = 6 -> 20 - 6 = 14
+    require(cured->offers().offers[0].getCostA().count == 14,
+            "cured villager reputation must discount trades");
+  }
+  std::cout << "test 9 (ZombieVillager Curing) ok\n";
+}
+
+// ===========================================================================
+// 10. Full Villager & ZombieVillager NBT Roundtrip
+// ===========================================================================
+void testNbtRoundtrip() {
+  World world(-64, 320);
+  buildFloor(world);
+
+  const EntityUuid playerUuid{11, 22, 33, 44};
+  auto v = spawnVillager(world, {8.5, 64.0, 8.5});
+  v->setVillagerData(VillagerDataValue{
+      static_cast<int>(VillagerTypeId::Taiga),
+      static_cast<int>(VillagerProfessionId::Farmer), 4});
+  v->setFoodLevel(19);
+  v->setVillagerXp(165);
+  v->gossips().add(playerUuid, GossipType::MajorPositive, 10);
+  v->addToInventory(itemStack("minecraft:bread", 7));
+  MerchantOffers offers;
+  MerchantOffer o;
+  o.baseCostA = itemStack("minecraft:wheat", 20);
+  o.result = itemStack("minecraft:emerald", 1);
+  o.uses = 3;
+  o.maxUses = 16;
+  offers.offers.push_back(o);
+  v->setOffers(offers);
+
+  // Trigger restock at gameTime 5000 so LastRestock and RestocksToday are non-zero.
+  world.setGameTime(5000);
+  world.setDayTime(3000);
+  v->restock(world);
+
+  std::string err;
+  const nbt::Tag vNbt = entity_codec::encodeEntityNbt(*v, err);
+  require(vNbt.type == 10, "encodeEntityNbt(Villager) failed: " + err);
+
+  const auto decodedV = entity_codec::decodeEntityNbt(world, vNbt);
+  require(decodedV.status == entity_codec::DecodeStatus::Ok,
+          "decodeEntityNbt(Villager) failed: " + decodedV.detail);
+  auto *v2 = dynamic_cast<Villager *>(decodedV.entity.get());
+  require(v2 != nullptr, "decoded entity must be Villager");
+  require(v2->villagerType() == VillagerTypeId::Taiga &&
+              v2->profession() == VillagerProfessionId::Farmer &&
+              v2->villagerLevel() == 4,
+          "VillagerData roundtrip mismatch");
+  require(v2->foodLevel() == 19 && v2->getVillagerXp() == 165,
+          "FoodLevel / Xp roundtrip mismatch");
+  require(v2->lastRestockGameTime() == 5000 && v2->numberOfRestocksToday() == 1,
+          "LastRestock / RestocksToday roundtrip mismatch");
+  require(v2->getPlayerReputation(playerUuid) == 50,
+          "Gossips roundtrip mismatch");
+  require(v2->countItemInInventory("minecraft:bread") == 7,
+          "Inventory roundtrip mismatch");
+  require(v2->offers().offers.size() == 1 && v2->offers().offers[0].uses == 0 &&
+              v2->offers().offers[0].demand != 0,
+          "Offers roundtrip mismatch");
+
+  // ZombieVillager NBT roundtrip
+  auto zv = spawnZombieVillager(world, {12.5, 64.0, 12.5});
+  zv->setVillagerData(VillagerDataValue{
+      static_cast<int>(VillagerTypeId::Snow),
+      static_cast<int>(VillagerProfessionId::Toolsmith), 2});
+  zv->setVillagerXp(42);
+  zv->startConverting(world, playerUuid, 4200);
+
+  const nbt::Tag zvNbt = entity_codec::encodeEntityNbt(*zv, err);
+  require(zvNbt.type == 10, "encodeEntityNbt(ZombieVillager) failed: " + err);
+  const auto decodedZv = entity_codec::decodeEntityNbt(world, zvNbt);
+  require(decodedZv.status == entity_codec::DecodeStatus::Ok,
+          "decodeEntityNbt(ZombieVillager) failed: " + decodedZv.detail);
+  auto *zv2 = dynamic_cast<ZombieVillager *>(decodedZv.entity.get());
+  require(zv2 != nullptr, "decoded entity must be ZombieVillager");
+  require(zv2->isConverting() && zv2->conversionTime() == 4200,
+          "ConversionTime roundtrip mismatch");
+  require(zv2->conversionStarter() == playerUuid,
+          "ConversionPlayer roundtrip mismatch");
+  require(zv2->getVillagerData().type == static_cast<int>(VillagerTypeId::Snow) &&
+              zv2->getVillagerData().profession ==
+                  static_cast<int>(VillagerProfessionId::Toolsmith) &&
+              zv2->getVillagerData().level == 2 && zv2->villagerXp() == 42,
+          "ZombieVillager VillagerData / Xp roundtrip mismatch");
+  std::cout << "test 10 (Villager & ZombieVillager NBT roundtrip) ok\n";
+}
+
+} // namespace
+
+int main() {
+  try {
+    testGossipContainer();
+    testMerchantOffersAndTrades();
+    testScheduleAndSensors();
+    testPoiBindingProfessionAndLocking();
+    testWorkRestockAndSleep();
+    testBreedingAndFoodSharing();
+    testIronGolemSummoning();
+    testTradingLevelUpAndReputation();
+    testZombieVillagerCuring();
+    testNbtRoundtrip();
+    std::cout << "villager_ai: all tests passed\n";
+    return 0;
+  } catch (const std::exception &ex) {
+    std::cerr << "villager_ai FAILED: " << ex.what() << '\n';
+    return 1;
+  }
+}

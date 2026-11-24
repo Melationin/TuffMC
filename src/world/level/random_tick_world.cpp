@@ -1356,6 +1356,8 @@ void World::tick() {
   advanceWeatherCycle();
   updateSkyBrightness();
   ++time_;
+  if (dayTime_.has_value())
+    ++(*dayTime_);
   handlingTick_ = true;
   // ServerLevel.tick: blockTicks.tick(gameTime, 65536, this::tickBlock).
   // LevelTicks collects the due ticks first, then runs them; ticks scheduled
