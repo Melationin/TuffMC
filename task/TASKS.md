@@ -4987,3 +4987,42 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 结论范围：26.1 源码对照 + C++ 定向持久化回归测试（未跑全量 CTest）+ 本地 `--ticketed-world` 200 刻关服冒烟；未运行真实 26.1 服务端在线差分测试。
 
 实现提交：`f8e53e7`。
+
+
+### 2026-11-24：修复实机联调 3 项缺陷（僵尸攻击村民、掉落物生成同步、26.1 实体元数据槽位偏移）
+
+**范围**
+
+- **僵尸攻击村民**：在 `Zombie::registerGoals()` 补齐原版 26.1 `Zombie.addBehaviourGoals()` 攻击目标：`AbstractVillager`（含村民与流浪商人，`mustSee=false`）、`minecraft:iron_golem`（`mustSee=true`）以及陆地幼体 `minecraft:turtle`（`mustSee=true`）；`ZombifiedPiglin::registerGoals()` 保持独立覆写，对村民保持中立。
+- **掉落物不渲染（及同类非默认值 `define` 缺陷）**：`ItemEntity` 构造函数原直接以当前 `item` 作为 `entityData_.define()` 初始默认值，导致生成时 `getNonDefaultValues()` 跳过槽位 8（客户端收不到物品栈、渲染为空）；改为先以 `ItemStack{}` 定义默认值再 `set(kDataItemId, item)`，并在 `tryToMerge`、部分拾取 `playerTouch` 与 `readAdditionalSaveData` 后调用 `syncDataFields()`。同步修复 `ThrowableItemProjectile`（喷溅药水/雪球/鸡蛋/末影珍珠/附魔之瓶）、`ExperienceOrb` 与 `FallingBlockEntity` 的同类 `define(非默认值)` 缺陷。
+- **村民职业变化不同步（及 26.1 `SynchedEntityData` 槽位偏移）**：对照 26.1 `AgeableMob.java` 补齐槽位 `17 = AGE_LOCKED (Boolean)`，修正全部受偏移影响的派生类元数据槽位编号：`AbstractVillager`（18）、`Villager`（19 `VillagerData` / 20 `VillagerDataFinalized`）、`Sheep`（18）、`Strider`（18/19）、`Hoglin`（18）、`TamableAnimal`（18/19）、`Wolf`（20..24 按 26.1 顺序）、`Cat`（20..24 按 26.1 顺序）、`Ocelot`（18）、`Rabbit`（18），以及 `GlowSquid`（18，继承 `AgeableWaterCreature` 16/17）与 `Witch`（17，`Raider` 占 16）。
+- **回归测试**：在 `tests/villager_ai_tests.cpp` 新增 `testZombieTargetsVillagerAndSyncSlotIds` 验证 26.1 槽位常量、职业变更标脏槽位 19，以及困难难度下僵尸主动锁定、击杀并将村民转化为僵尸村民；在 `tests/item_behaviors_tests.cpp` 新增 Protocol 775 线格式断言，验证 `ItemEntity` 生成下发槽位 8 `ItemStack`、`Villager` 转职下发槽位 19 `VillagerData`，以及 `ThrownPotion` 槽位 8 与偏移槽位 `static_assert`。
+
+**源码依据**
+
+- `net/minecraft/world/entity/monster/zombie/Zombie.java`（`addBehaviourGoals`）
+- `net/minecraft/world/entity/item/ItemEntity.java`（`defineSynchedData`、`setItem`）
+- `net/minecraft/world/entity/AgeableMob.java`（`DATA_BABY_ID=16`、`AGE_LOCKED=17`）
+- `net/minecraft/world/entity/npc/villager/AbstractVillager.java` / `Villager.java` / `VillagerData.java`
+- `net/minecraft/world/entity/animal/**`、`GlowSquid.java`、`Witch.java`、`Raider.java`
+
+**改动文件**
+
+- `include/redstone/world/entity/mob/ageable_mob.hpp`、`src/world/entity/mob/ageable_mob.cpp`
+- `include/redstone/world/entity/mob/villager.hpp`
+- `include/redstone/world/entity/mob/livestock.hpp`、`nether_mobs.hpp`、`tamable_and_pets.hpp`、`aquatic_mobs.hpp`、`flying_and_witch.hpp`
+- `src/world/entity/mob/monster.cpp`
+- `src/world/entity/item/item_entity.cpp`、`experience_orb.cpp`、`falling_block.cpp`
+- `src/world/entity/projectile/projectile.cpp`
+- `tests/villager_ai_tests.cpp`、`tests/item_behaviors_tests.cpp`
+
+**测试与构建结果**
+
+- 按用户要求仅构建并运行必要定向测试：`ninja -C build redstone_vanilla_server villager_ai_tests item_behaviors_tests protocol_tests player_protocol_tests overworld_mobs_o2_tests overworld_mobs_o3_tests nether_mobs_tests mob_ai_tests entity_stage2_tests` 零错误零警告通过；CTest 定向测试 `protocol`、`player_protocol`、`entity_stage2`、`mob_ai`、`overworld_mobs_o2`、`overworld_mobs_o3`、`nether_mobs`、`villager_ai`、`item_behaviors` **9/9 通过（0.59 s）**。
+- 结论范围：26.1 源码对照 + C++ 定向回归测试（未跑全量 CTest）；未运行真实 26.1 服务端在线差分测试，未启动服务端或客户端。
+
+**明确没有做**
+
+- `Zombie` 的 `BreakDoorGoal`、`ZombieAttackTurtleEggGoal`、`MoveThroughVillageGoal` 仍保留 `// TODO`。
+
+实现提交：`ea7fba0`。
