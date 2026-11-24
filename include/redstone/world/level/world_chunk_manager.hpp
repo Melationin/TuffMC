@@ -264,12 +264,6 @@ public:
   // 就绪度缓存也仅限于当前驻留的受管中心区块，而非保留所有历史访问过的邻居记录。
   std::size_t entityReadMetadataCountForTest() const;
   std::size_t readinessCacheSizeForTest() const { return readiness_.size(); }
-  std::uint64_t migrationWorkVisitedForTest() const {
-    return migrationWorkVisited_;
-  }
-  std::size_t migrationWorkQueuedForTest() const {
-    return entityMigrationWork_.size();
-  }
   std::size_t entityPositionLedgerSizeForTest() const {
     return entityLastPositions_.size();
   }
@@ -332,41 +326,11 @@ private:
   void recordLightPublished(int chunkX, int chunkZ);
   void processLightSaveCompletions();
 
-  // 跨区块实体迁移交接账本：跟踪目标区块确认写盘前不得清理的源区块清单，
-  // 防止异步存盘乱序造成物品实体复制或永久丢失。
-  struct EntityMigration {
-    std::optional<ChunkTicketPos> target;
-    std::uint64_t targetEpoch = 0;
-    std::uint64_t targetVersion = 0;
-    bool targetAcknowledged = false;
-    bool removalObserved = false;
-    std::set<ChunkTicketPos> clearSources;
-    std::map<ChunkTicketPos, std::pair<std::uint64_t, std::uint64_t>>
-        sourceVersions;
-  };
-
+  // 对齐原版 26.1 PersistentEntitySectionManager：仅按实体位置变更标脏涉及区块，
+  // 不做跨区块保存顺序阻塞，各区块独立快照并在卸载/关服时统一 flush。
   void recordEntityMutation(
       Vec3 oldPosition, Vec3 newPosition,
       const EntityUuid &uuid, bool removed);
-  void noteEntityMigrationSave(
-      const ChunkTicketPos &position, std::uint64_t epoch,
-      std::uint64_t version,
-      const std::set<EntityUuid> &presentUuids);
-  void entityMigrationSaveCompleted(const ChunkTicketPos &position,
-                                    std::uint64_t version, bool success);
-  void setMigrationTarget(const EntityUuid &uuid, EntityMigration &migration,
-                          const ChunkTicketPos &target);
-  void addMigrationSource(const EntityUuid &uuid,
-                          EntityMigration &migration,
-                          const ChunkTicketPos &source);
-  void removeMigrationSource(const EntityUuid &uuid,
-                             EntityMigration &migration,
-                             const ChunkTicketPos &source);
-  void eraseMigration(const EntityUuid &uuid);
-  void enqueueMigrationWork(const EntityUuid &uuid);
-  void processMigrationWork(std::size_t maxEntries);
-  bool entityMigrationAllowsSave(const ChunkTicketPos &position) const;
-  bool entityMigrationPinned(const ChunkTicketPos &position) const;
   // 异步保存队列调度、冷却退避与阻塞检测（区分可重试瞬态阻塞与永久持久化阻塞）。
   void observeTickTime();
   void processSaveCompletions();
@@ -443,12 +407,7 @@ private:
   std::set<ChunkTicketPos> pendingLightSave_;
   std::set<ChunkTicketPos> lightNotificationQueue_;
   std::set<ChunkTicketPos> tickTimeSensitive_;
-  std::map<EntityUuid, EntityMigration> entityMigrations_;
-  std::map<ChunkTicketPos, std::set<EntityUuid>> entityMigrationTargets_;
-  std::map<ChunkTicketPos, std::set<EntityUuid>> entityMigrationSources_;
   std::map<EntityUuid, Vec3> entityLastPositions_;
-  std::deque<EntityUuid> entityMigrationWork_;
-  std::set<EntityUuid> entityMigrationWorkQueued_;
   std::set<std::pair<std::chrono::steady_clock::time_point,
                      ChunkTicketPos>>
       heldSaveCooldowns_;
@@ -462,7 +421,6 @@ private:
   std::int64_t lastObservedTickTime_ =
       std::numeric_limits<std::int64_t>::min();
   std::uint64_t tickTimeEntriesVisited_ = 0;
-  std::uint64_t migrationWorkVisited_ = 0;
   std::atomic<bool> closing_{false};
   std::atomic<bool> closed_{false};
   ChunkShutdownResult lastShutdownResult_;

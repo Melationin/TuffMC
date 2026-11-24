@@ -647,15 +647,6 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
         enqueueAutosaveCandidate(position);
     }
   }
-  if (auto targets = entityMigrationTargets_.find(position);
-      targets != entityMigrationTargets_.end()) {
-    auto &target = managed_.at(position);
-    ++target.dirtyVersion;
-    (void)controller_->markDirty(position, target.dirtyVersion);
-    for (const EntityUuid &uuid : targets->second)
-      enqueueMigrationWork(uuid);
-    enqueueAutosaveCandidate(position);
-  }
   if (blockCount != 0 || fluidCount != 0)
     tickTimeSensitive_.insert(position);
   errors_.erase(position);
@@ -671,17 +662,6 @@ bool WorldChunkManager::evictLoaded(const ChunkTicketPos &position,
   if (found == managed_.end() || found->second.epoch != epoch)
     return false;
   std::string reason;
-  if (entityMigrationPinned(position)) {
-    errors_[position] =
-        "item source remains pinned until its entity list save succeeds";
-    found->second.blocker.clear();
-    if (found->second.inFlightVersion == 0) {
-      ++found->second.dirtyVersion;
-      (void)controller_->markDirty(position, found->second.dirtyVersion);
-      enqueueAutosaveCandidate(position);
-    }
-    return false;
-  }
   if (persistenceBlocker(position, reason)) {
     noteDynamicBlocker(position, std::move(reason));
     return false;
@@ -873,77 +853,6 @@ void WorldChunkManager::processLightSaveCompletions() {
   }
 }
 
-void WorldChunkManager::setMigrationTarget(
-    const EntityUuid &uuid, EntityMigration &migration,
-    const ChunkTicketPos &target) {
-  if (migration.target && *migration.target == target)
-    return;
-  if (migration.target) {
-    addMigrationSource(uuid, migration, *migration.target);
-    auto oldTargets = entityMigrationTargets_.find(*migration.target);
-    if (oldTargets != entityMigrationTargets_.end()) {
-      oldTargets->second.erase(uuid);
-      if (oldTargets->second.empty())
-        entityMigrationTargets_.erase(oldTargets);
-    }
-  }
-  removeMigrationSource(uuid, migration, target);
-  migration.target = target;
-  migration.targetEpoch = 0;
-  migration.targetVersion = 0;
-  migration.targetAcknowledged = false;
-  entityMigrationTargets_[target].insert(uuid);
-}
-
-void WorldChunkManager::addMigrationSource(
-    const EntityUuid &uuid, EntityMigration &migration,
-    const ChunkTicketPos &source) {
-  if (migration.clearSources.insert(source).second)
-    entityMigrationSources_[source].insert(uuid);
-}
-
-void WorldChunkManager::removeMigrationSource(
-    const EntityUuid &uuid, EntityMigration &migration,
-    const ChunkTicketPos &source) {
-  if (migration.clearSources.erase(source)) {
-    auto found = entityMigrationSources_.find(source);
-    if (found != entityMigrationSources_.end()) {
-      found->second.erase(uuid);
-      if (found->second.empty())
-        entityMigrationSources_.erase(found);
-    }
-  }
-  migration.sourceVersions.erase(source);
-}
-
-void WorldChunkManager::eraseMigration(const EntityUuid &uuid) {
-  auto found = entityMigrations_.find(uuid);
-  if (found == entityMigrations_.end())
-    return;
-  for (const ChunkTicketPos &source : found->second.clearSources) {
-    auto indexed = entityMigrationSources_.find(source);
-    if (indexed != entityMigrationSources_.end()) {
-      indexed->second.erase(uuid);
-      if (indexed->second.empty())
-        entityMigrationSources_.erase(indexed);
-    }
-  }
-  if (found->second.target) {
-    auto target = entityMigrationTargets_.find(*found->second.target);
-    if (target != entityMigrationTargets_.end()) {
-      target->second.erase(uuid);
-      if (target->second.empty())
-        entityMigrationTargets_.erase(target);
-    }
-  }
-  entityMigrations_.erase(found);
-}
-
-void WorldChunkManager::enqueueMigrationWork(const EntityUuid &uuid) {
-  if (entityMigrationWorkQueued_.insert(uuid).second)
-    entityMigrationWork_.push_back(uuid);
-}
-
 void WorldChunkManager::recordEntityMutation(
     Vec3 oldPosition, Vec3 newPosition,
     const EntityUuid &uuid, bool removed) {
@@ -959,39 +868,7 @@ void WorldChunkManager::recordEntityMutation(
       static_cast<int>(std::floor(newPosition.x)) >> 4,
       static_cast<int>(std::floor(newPosition.z)) >> 4};
 
-  if (oldChunk != newChunk) {
-    auto [entry, inserted] = entityMigrations_.try_emplace(uuid);
-    EntityMigration &migration = entry->second;
-    if (!inserted && migration.target != newChunk)
-      setMigrationTarget(uuid, migration, newChunk);
-    else if (inserted)
-      setMigrationTarget(uuid, migration, newChunk);
-    addMigrationSource(uuid, migration, oldChunk);
-    enqueueMigrationWork(uuid);
-    errors_[oldChunk] =
-        "item source remains pinned until target entity save succeeds";
-    errors_[newChunk] =
-        "item target must save before source removal";
-  }
-
   if (removed) {
-    auto migration = entityMigrations_.find(uuid);
-    if (migration != entityMigrations_.end()) {
-      migration->second.removalObserved = true;
-      if (migration->second.target != oldChunk)
-        addMigrationSource(uuid, migration->second, oldChunk);
-      if (migration->second.target != newChunk)
-        addMigrationSource(uuid, migration->second, newChunk);
-      auto target = managed_.find(newChunk);
-      if (migration->second.target == newChunk &&
-          target != managed_.end() &&
-          !target->second.entitySlotPresent) {
-        // Removal is confirmed by an actual empty entity-list payload, even
-        // when the destination had no entity slot before the handoff.
-        target->second.entitySlotPresent = true;
-      }
-      enqueueMigrationWork(uuid);
-    }
     entityLastPositions_.erase(uuid);
   } else {
     entityLastPositions_[uuid] = newPosition;
@@ -1008,212 +885,6 @@ void WorldChunkManager::recordEntityMutation(
   touch(oldChunk);
   if (newChunk != oldChunk)
     touch(newChunk);
-}
-
-bool WorldChunkManager::entityMigrationAllowsSave(
-    const ChunkTicketPos &position) const {
-  auto sources = entityMigrationSources_.find(position);
-  if (sources == entityMigrationSources_.end())
-    return true;
-  for (const EntityUuid &uuid : sources->second) {
-    auto migration = entityMigrations_.find(uuid);
-    if (migration != entityMigrations_.end() &&
-        !migration->second.targetAcknowledged)
-      return false;
-  }
-  return true;
-}
-
-bool WorldChunkManager::entityMigrationPinned(
-    const ChunkTicketPos &position) const {
-  auto targets = entityMigrationTargets_.find(position);
-  if (targets != entityMigrationTargets_.end()) {
-    for (const EntityUuid &uuid : targets->second) {
-      auto migration = entityMigrations_.find(uuid);
-      if (migration != entityMigrations_.end() &&
-          !migration->second.targetAcknowledged)
-        return true;
-    }
-  }
-  auto sources = entityMigrationSources_.find(position);
-  if (sources == entityMigrationSources_.end())
-    return false;
-  auto status = controller_->status(position);
-  for (const EntityUuid &uuid : sources->second) {
-    auto migration = entityMigrations_.find(uuid);
-    if (migration == entityMigrations_.end())
-      continue;
-    auto version = migration->second.sourceVersions.find(position);
-    if (!status ||
-        (version != migration->second.sourceVersions.end() &&
-         (version->second.first != status->epoch ||
-          status->savedDirtyVersion < version->second.second)))
-      return true;
-  }
-  return false;
-}
-
-void WorldChunkManager::noteEntityMigrationSave(
-    const ChunkTicketPos &position, std::uint64_t epoch,
-    std::uint64_t version,
-    const std::set<EntityUuid> &presentUuids) {
-  auto targetIds = entityMigrationTargets_.find(position);
-  if (targetIds != entityMigrationTargets_.end()) {
-    for (const EntityUuid &uuid : targetIds->second) {
-      auto found = entityMigrations_.find(uuid);
-      if (found == entityMigrations_.end())
-        continue;
-      EntityMigration &migration = found->second;
-      if (migration.target != position || migration.targetAcknowledged)
-        continue;
-      const bool acceptedAbsence = migration.removalObserved &&
-                                   !presentUuids.contains(uuid);
-      if (!presentUuids.contains(uuid) && !acceptedAbsence)
-        continue;
-      migration.targetEpoch = epoch;
-      migration.targetVersion = version;
-      enqueueMigrationWork(uuid);
-    }
-  }
-  auto sourceIds = entityMigrationSources_.find(position);
-  if (sourceIds != entityMigrationSources_.end()) {
-    for (const EntityUuid &uuid : sourceIds->second) {
-      auto found = entityMigrations_.find(uuid);
-      if (found == entityMigrations_.end())
-        continue;
-      EntityMigration &migration = found->second;
-      if (!migration.clearSources.contains(position))
-        continue;
-      if (presentUuids.contains(uuid)) {
-        // A write that still contains the UUID cannot prove this source copy
-        // was removed, even if another older request had the same version.
-        migration.sourceVersions.erase(position);
-        continue;
-      }
-      migration.sourceVersions[position] = {epoch, version};
-      enqueueMigrationWork(uuid);
-    }
-  }
-}
-
-void WorldChunkManager::entityMigrationSaveCompleted(
-    const ChunkTicketPos &position, std::uint64_t version, bool success) {
-  std::vector<EntityUuid> affected;
-  if (auto targets = entityMigrationTargets_.find(position);
-      targets != entityMigrationTargets_.end())
-    affected.insert(affected.end(), targets->second.begin(), targets->second.end());
-  if (auto sources = entityMigrationSources_.find(position);
-      sources != entityMigrationSources_.end())
-    affected.insert(affected.end(), sources->second.begin(), sources->second.end());
-  std::sort(affected.begin(), affected.end());
-  affected.erase(std::unique(affected.begin(), affected.end()), affected.end());
-
-  for (const EntityUuid &uuid : affected) {
-    auto found = entityMigrations_.find(uuid);
-    if (found == entityMigrations_.end())
-      continue;
-    EntityMigration &migration = found->second;
-    if (!success) {
-      if (migration.target == position &&
-          migration.targetVersion == version &&
-          !migration.targetAcknowledged)
-        migration.targetVersion = 0;
-      enqueueMigrationWork(uuid);
-      continue;
-    }
-    auto target = migration.target ? managed_.find(*migration.target)
-                                   : managed_.end();
-    if (migration.target == position && !migration.targetAcknowledged &&
-        migration.targetVersion == version &&
-        target != managed_.end() &&
-        migration.targetEpoch == target->second.epoch) {
-      migration.targetAcknowledged = true;
-      migration.targetVersion = 0;
-    }
-    auto sourceVersion = migration.sourceVersions.find(position);
-    auto currentSource = managed_.find(position);
-    if (migration.targetAcknowledged && currentSource != managed_.end() &&
-        sourceVersion != migration.sourceVersions.end() &&
-        sourceVersion->second.first == currentSource->second.epoch &&
-        sourceVersion->second.second == version)
-      removeMigrationSource(uuid, migration, position);
-    enqueueMigrationWork(uuid);
-  }
-
-  for (const EntityUuid &uuid : affected) {
-    auto found = entityMigrations_.find(uuid);
-    if (found != entityMigrations_.end() &&
-        found->second.targetAcknowledged &&
-        found->second.clearSources.empty())
-      eraseMigration(uuid);
-  }
-}
-
-void WorldChunkManager::processMigrationWork(std::size_t maxEntries) {
-  std::size_t entries = 0;
-  while (entries < maxEntries && !entityMigrationWork_.empty()) {
-    const EntityUuid uuid = entityMigrationWork_.front();
-    entityMigrationWork_.pop_front();
-    entityMigrationWorkQueued_.erase(uuid);
-    ++entries;
-    ++migrationWorkVisited_;
-    auto found = entityMigrations_.find(uuid);
-    if (found == entityMigrations_.end())
-      continue;
-    EntityMigration &migration = found->second;
-    if (!migration.target)
-      continue;
-    auto target = managed_.find(*migration.target);
-    if (!migration.targetAcknowledged) {
-      if (target == managed_.end()) {
-        for (const ChunkTicketPos &source : migration.clearSources)
-          errors_[source] =
-              "item migration target chunk is not resident and readable";
-        continue;
-      }
-      auto status = controller_->status(*migration.target);
-      if (status && status->dirtyVersion > status->savedDirtyVersion)
-        enqueueAutosaveCandidate(*migration.target);
-      continue;
-    }
-    auto targetStatus = controller_->status(*migration.target);
-    if (targetStatus && !targetStatus->demand &&
-        targetStatus->dirtyVersion <= targetStatus->savedDirtyVersion)
-      enqueueEvictionRetry(*migration.target);
-    const std::vector<ChunkTicketPos> sourceSnapshot(
-        migration.clearSources.begin(), migration.clearSources.end());
-    for (const ChunkTicketPos &source : sourceSnapshot) {
-      if (!migration.clearSources.contains(source))
-        continue;
-      auto sourceChunk = managed_.find(source);
-      if (sourceChunk == managed_.end()) {
-        errors_[source] =
-            "item migration source chunk is not resident";
-        continue;
-      }
-      if (!sourceChunk->second.entitySlotPresent) {
-        removeMigrationSource(uuid, migration, source);
-        continue;
-      }
-      auto status = controller_->status(source);
-      if (!status)
-        continue;
-      auto version = migration.sourceVersions.find(source);
-      if (version != migration.sourceVersions.end() &&
-          version->second.first != sourceChunk->second.epoch)
-        migration.sourceVersions.erase(version);
-      // Only the completion of the exact accepted empty-list snapshot may
-      // remove a source. Scheduling another save is the sole fallback here.
-      if (sourceChunk->second.inFlightVersion == 0) {
-        if (!status->demand)
-          enqueueDynamicRetry(source);
-        else
-          enqueueAutosaveCandidate(source);
-      }
-    }
-    if (migration.targetAcknowledged && migration.clearSources.empty())
-      eraseMigration(uuid);
-  }
 }
 
 void WorldChunkManager::recordPistonMutation(Pos pos) {
@@ -1266,12 +937,6 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
                                      ManagedChunk &chunk, bool forceRetry) {
   if (!chunk.blocker.empty())
     return false;
-  if (!entityMigrationAllowsSave(position)) {
-    errors_[position] =
-        "item migration is waiting for target entity save confirmation";
-    chunk.blocker.clear();
-    return false;
-  }
   const auto status = controller_->status(position);
   if (!status ||
       (status->state != ChunkResidencyState::Resident &&
@@ -1322,14 +987,9 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
     noteDynamicBlocker(position, "entity store is unavailable");
     return false;
   }
-  std::set<EntityUuid> presentUuids;
-  bool hasEntityPayload = false;
   if (!itemSnapshot.records.empty() || chunk.entitySlotPresent) {
-    hasEntityPayload = true;
     if (!itemSnapshot.records.empty())
       chunk.entitySlotPresent = true;
-    for (const auto &record : itemSnapshot.records)
-      presentUuids.insert(entity_codec::recordUuid(record));
     payload.entityRecords = std::move(itemSnapshot.records);
   }
   ChunkLifecycleController::ChunkTickSaveData tickSave;
@@ -1432,9 +1092,6 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
     errors_[position] = "snapshot version was rejected by lifecycle owner";
     return false;
   }
-  if (hasEntityPayload)
-    noteEntityMigrationSave(position, chunk.epoch, snapshotVersion,
-                            presentUuids);
   chunk.retainedPatch = std::move(editPatch);
   chunk.inFlightPatch = chunk.retainedPatch;
   chunk.pendingEdits.clear();

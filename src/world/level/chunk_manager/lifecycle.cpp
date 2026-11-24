@@ -331,8 +331,7 @@ void WorldChunkManager::applyTicketUpdate(const TicketSystemUpdate &update) {
   for (const ChunkLevelChange &change : update.loadingChanges) {
     auto managed = managed_.find(change.position);
     if (managed == managed_.end()) {
-      if (change.newLevel > ticket_levels::FullChunkLevel &&
-          !entityMigrationPinned(change.position))
+      if (change.newLevel > ticket_levels::FullChunkLevel)
         errors_.erase(change.position);
       continue;
     }
@@ -427,7 +426,6 @@ void WorldChunkManager::pump() {
   pumpSaveStats_ = {};
   const std::size_t limit =
       std::min<std::size_t>(4, autosaveLimits_.maxCandidateChecks);
-  processMigrationWork(limit);
   processNoDemandSaveBudget(limit);
   processDemandSaveCandidates(limit - pumpSaveStats_.candidateChecks);
   processEvictionRetries(limit - pumpSaveStats_.candidateChecks);
@@ -515,7 +513,6 @@ void WorldChunkManager::processSaveCompletions() {
       chunk.retainedPatch.reset();
       chunk.failedVersion = 0;
       chunk.dynamicBlocked = false;
-      entityMigrationSaveCompleted(position, completedVersion, true);
       if (newerDirty) {
         if (status->demand) {
           deferSaveCandidate(position, autosaveLimits_.cooldown);
@@ -535,20 +532,9 @@ void WorldChunkManager::processSaveCompletions() {
       // Keep the exact shared snapshot for retry; pendingEdits already owns the
       // newer delta and is merged on the next accepted version.
       chunk.failedVersion = completedVersion;
-      entityMigrationSaveCompleted(position, completedVersion, false);
       deferSaveCandidate(position, autosaveLimits_.failureBackoff);
-      // Migration cleanup must retry even for an otherwise clean source. Any
-      // unrelated chunk waits for its normal server-tick budget.
-      const bool migrationRetry =
-          entityMigrationSources_.contains(position);
-      if (status->demand || migrationRetry) {
-        // A migration source can be clean apart from the pending UUID erasure;
-        // route it through the existing bounded no-demand retry queue.
-        if (migrationRetry && !status->demand)
-          enqueueDynamicRetry(position);
-        else
-          enqueueAutosaveCandidate(position);
-      }
+      if (status->demand)
+        enqueueAutosaveCandidate(position);
       chunk.failedVersion = 0;
     }
   }
@@ -664,9 +650,7 @@ void WorldChunkManager::enqueueAutosaveCandidate(
       savingInFlight_.contains(position))
     return;
   ManagedChunk &chunk = found->second;
-  if (saveOnlyOnUnload_ && chunk.generated &&
-      !entityMigrationTargets_.contains(position) &&
-      !entityMigrationSources_.contains(position))
+  if (saveOnlyOnUnload_ && chunk.generated)
     return;
   if (chunk.cooldownScheduled)
     return;
@@ -1047,21 +1031,17 @@ ChunkShutdownResult WorldChunkManager::close() {
           continue;
         if (chunk.inFlightVersion != 0 &&
             status->savedDirtyVersion >= chunk.inFlightVersion) {
-          const auto completedVersion = chunk.inFlightVersion;
           chunk.inFlightVersion = 0;
           chunk.inFlightPatch.reset();
           chunk.retainedPatch.reset();
           chunk.failedVersion = 0;
-          entityMigrationSaveCompleted(position, completedVersion, true);
         } else if (chunk.inFlightVersion != 0 &&
                    status->state == ChunkResidencyState::Resident &&
                    status->failure == ChunkLoadFailure::Io &&
                    status->savedDirtyVersion < chunk.inFlightVersion) {
-          const auto failedVersion = chunk.inFlightVersion;
-          chunk.failedVersion = failedVersion;
+          chunk.failedVersion = chunk.inFlightVersion;
           chunk.inFlightVersion = 0;
           chunk.inFlightPatch.reset();
-          entityMigrationSaveCompleted(position, failedVersion, false);
         }
         if (!chunk.blocker.empty())
           continue;
@@ -1113,21 +1093,17 @@ ChunkShutdownResult WorldChunkManager::close() {
             continue;
           if (chunk.inFlightVersion != 0 &&
               refreshed->savedDirtyVersion >= chunk.inFlightVersion) {
-            const auto completedVersion = chunk.inFlightVersion;
             chunk.inFlightVersion = 0;
             chunk.inFlightPatch.reset();
             chunk.retainedPatch.reset();
             chunk.failedVersion = 0;
-            entityMigrationSaveCompleted(position, completedVersion, true);
           } else if (chunk.inFlightVersion != 0 &&
                      refreshed->state == ChunkResidencyState::Resident &&
                      refreshed->failure == ChunkLoadFailure::Io &&
                      refreshed->savedDirtyVersion < chunk.inFlightVersion) {
-            const auto failedVersion = chunk.inFlightVersion;
-            chunk.failedVersion = failedVersion;
+            chunk.failedVersion = chunk.inFlightVersion;
             chunk.inFlightVersion = 0;
             chunk.inFlightPatch.reset();
-            entityMigrationSaveCompleted(position, failedVersion, false);
           }
           if (chunk.inFlightVersion != 0 ||
               (refreshed->state == ChunkResidencyState::Saving)) {

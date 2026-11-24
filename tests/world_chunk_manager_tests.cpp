@@ -3831,10 +3831,6 @@ void testCrossChunkItemMigrationPersistsOnce() {
                      itemsOf(decoded).size() == 2;
             }),
             "target entity save confirms migration and preserves old item");
-    const auto writePositions = entities->writePositions();
-    require(!writePositions.empty() &&
-                writePositions.front() == destination,
-            "target entity write precedes source cleanup");
     for (int i = 0;
          i < 100 && entities->activePositionalFailures(source) == 0; ++i) {
       manager.serverTick(true, true);
@@ -3866,59 +3862,114 @@ void testCrossChunkItemMigrationPersistsOnce() {
   }
 }
 
-void testMigrationWorkIsEventDrivenWithUnreadyTargets() {
+void testMutualCrossChunkEntityCyclesCloseCleanly() {
   auto terrain = std::make_shared<FakeStore>();
   auto entities = std::make_shared<FakeEntityStore>();
-  const ChunkTicketPos source{83, -27};
-  seedNeighborhood(terrain, source, 3);
-  std::vector<entity_codec::ItemEntityData> items;
-  for (int i = 0; i < 8; ++i) {
-    items.push_back(itemAt(source, {201 + i, 202 + i, 203 + i, 204 + i},
-                            source.x * 16 + 1.0 + i,
-                            source.z * 16 + 1.5 + i));
-  }
+  const ChunkTicketPos chunkA{83, -27};
+  const ChunkTicketPos chunkB{84, -27};
+  const ChunkTicketPos chunkC{84, -26};
+  seedNeighborhood(terrain, chunkA, 3);
+  seedNeighborhood(terrain, chunkC, 3);
+  const std::array<std::int32_t, 4> uuidAB{201, 202, 203, 204};
+  const std::array<std::int32_t, 4> uuidBA{211, 212, 213, 214};
+  const std::array<std::int32_t, 4> uuidBC{221, 222, 223, 224};
+  const std::array<std::int32_t, 4> uuidCA{231, 232, 233, 234};
+
+  const auto itemAB = itemAt(chunkA, uuidAB, chunkA.x * 16 + 15.5,
+                             chunkA.z * 16 + 4.5);
+  const auto itemBA = itemAt(chunkB, uuidBA, chunkB.x * 16 + 0.5,
+                             chunkB.z * 16 + 4.5);
+  const auto itemBC = itemAt(chunkB, uuidBC, chunkB.x * 16 + 8.5,
+                             chunkB.z * 16 + 15.5);
+  const auto itemCA = itemAt(chunkC, uuidCA, chunkC.x * 16 + 0.5,
+                             chunkC.z * 16 + 0.5);
   std::string error;
-  nbt::RootTag root = entity_codec::emptyEntityRoot(source.x, source.z);
-  require(entity_codec::patchEntityItems(root, items, {}, error), error);
-  entities->setPayload(source, entity_codec::encodeEntityChunk(root));
+  {
+    nbt::RootTag rootA = entity_codec::emptyEntityRoot(chunkA.x, chunkA.z);
+    require(entity_codec::patchEntityItems(rootA, {&itemAB, 1}, {}, error),
+            error);
+    entities->setPayload(chunkA, entity_codec::encodeEntityChunk(rootA));
+
+    std::vector<entity_codec::ItemEntityData> itemsB{itemBA, itemBC};
+    nbt::RootTag rootB = entity_codec::emptyEntityRoot(chunkB.x, chunkB.z);
+    require(entity_codec::patchEntityItems(rootB, itemsB, {}, error), error);
+    entities->setPayload(chunkB, entity_codec::encodeEntityChunk(rootB));
+
+    nbt::RootTag rootC = entity_codec::emptyEntityRoot(chunkC.x, chunkC.z);
+    require(entity_codec::patchEntityItems(rootC, {&itemCA, 1}, {}, error),
+            error);
+    entities->setPayload(chunkC, entity_codec::encodeEntityChunk(rootC));
+  }
+
   World world(-64, 320);
   {
     WorldChunkManager manager(world, terrain, 2, 10, knownEmptyEntityData,
                               entities);
-    manager.setForced(source, true);
+    manager.setSaveOnlyOnUnload(true);
+    manager.setForced(chunkA, true);
+    manager.setForced(chunkB, true);
+    manager.setForced(chunkC, true);
     require(waitManager(manager, [&] {
-              return world.isChunkLoaded(source.x, source.z) &&
-                     world.entities.size() == items.size();
+              return world.isChunkLoaded(chunkA.x, chunkA.z) &&
+                     world.isChunkLoaded(chunkB.x, chunkB.z) &&
+                     world.isChunkLoaded(chunkC.x, chunkC.z) &&
+                     world.entities.size() == 4;
             }),
-            "event-driven migration fixture installs items");
-    for (int i = 0; i < 8; ++i) {
-      auto entity =
-          std::dynamic_pointer_cast<ItemEntity>(world.entities[i]);
-      require(entity != nullptr, "event-driven migration item exists");
-      const ChunkTicketPos absentTarget{source.x + 20 + i, source.z};
-      world.moveEntityForManagedTest(
-          *entity, {absentTarget.x * 16 + 0.5, 1.5,
-                    absentTarget.z * 16 + 0.5});
-    }
-    for (int i = 0; i < 4; ++i)
-      manager.pump();
-    require(manager.migrationWorkQueuedForTest() == 0,
-            "unready migration work drains once");
-    const std::uint64_t visited = manager.migrationWorkVisitedForTest();
-    for (int i = 0; i < 128; ++i)
-      manager.pump();
-    require(manager.migrationWorkVisitedForTest() == visited,
-            "idle pumps do not rescan unready migrations");
+            "cycle fixture installs all 4 entities across chunks A, B, C");
+
+    auto findByUuid = [&](const std::array<std::int32_t, 4> &id) {
+      for (const auto &entity : world.entities) {
+        if (auto *item = dynamic_cast<ItemEntity *>(entity.get());
+            item && item->uuid == id)
+          return item;
+      }
+      return static_cast<ItemEntity *>(nullptr);
+    };
+    ItemEntity *eAB = findByUuid(uuidAB);
+    ItemEntity *eBA = findByUuid(uuidBA);
+    ItemEntity *eBC = findByUuid(uuidBC);
+    ItemEntity *eCA = findByUuid(uuidCA);
+    require(eAB && eBA && eBC && eCA, "all 4 cycle entities are live");
+
+    // Simultaneously create A <-> B and A -> B -> C -> A directed cycles.
+    world.moveEntityForManagedTest(
+        *eAB, {chunkB.x * 16 + 2.5, 1.5, chunkB.z * 16 + 4.5});
+    world.moveEntityForManagedTest(
+        *eBA, {chunkA.x * 16 + 2.5, 1.5, chunkA.z * 16 + 4.5});
+    world.moveEntityForManagedTest(
+        *eBC, {chunkC.x * 16 + 8.5, 1.5, chunkC.z * 16 + 2.5});
+    world.moveEntityForManagedTest(
+        *eCA, {chunkA.x * 16 + 8.5, 1.5, chunkA.z * 16 + 8.5});
+
     const auto shutdown = manager.close();
-    require(!shutdown.complete &&
-                !shutdown.unsavedChunks.empty(),
-            "unready migration is reported unsaved at shutdown");
-    const auto sourceData = entities->payload(source);
-    require(sourceData &&
-                itemsOf(entity_codec::decodeEntityChunk(*sourceData)).size() ==
-                    items.size(),
-            "unready target does not erase source records");
-    std::cout << "item_entity migration unready_batch=8 idle_scans=0"
+    require(shutdown.complete && shutdown.unsavedChunks.empty(),
+            "mutual cross-chunk entity cycles close cleanly without deadlock");
+  }
+
+  // Reopen and verify exact entity conservation in destination chunks.
+  World reopened(-64, 320);
+  {
+    WorldChunkManager manager(reopened, terrain, 2, 10, knownEmptyEntityData,
+                              entities);
+    manager.setForced(chunkA, true);
+    manager.setForced(chunkB, true);
+    manager.setForced(chunkC, true);
+    require(waitManager(manager, [&] {
+              return reopened.isChunkLoaded(chunkA.x, chunkA.z) &&
+                     reopened.isChunkLoaded(chunkB.x, chunkB.z) &&
+                     reopened.isChunkLoaded(chunkC.x, chunkC.z) &&
+                     reopened.entities.size() == 4;
+            }),
+            "reopened cycle chunks preserve all 4 entities without loss or duplication");
+    std::set<std::array<std::int32_t, 4>> reloadedIds;
+    for (const auto &entity : reopened.entities)
+      reloadedIds.insert(entity->uuid);
+    require(reloadedIds.size() == 4 && reloadedIds.contains(uuidAB) &&
+                reloadedIds.contains(uuidBA) && reloadedIds.contains(uuidBC) &&
+                reloadedIds.contains(uuidCA),
+            "all 4 entity UUIDs survive cyclic cross-chunk save and reload");
+    require(manager.close().complete, "reopened cycle fixture closes cleanly");
+    std::cout << "entity_persistence mutual_cycles=1 unsaved=0 conserved=4"
               << std::endl;
   }
 }
@@ -4141,13 +4192,6 @@ void testCrossChunkItemMigrationIgnoresStaleTargetAck() {
             "stale intermediate target write is cleaned before release");
     require(thirdData && itemsOf(entity_codec::decodeEntityChunk(*thirdData)).size() == 1,
             "multi-hop persists the UUID only at the final target");
-    const auto positions = entities->writePositions();
-    const auto finalTarget = std::find(positions.begin(), positions.end(), third);
-    const auto originalSource = std::find(positions.begin(), positions.end(), first);
-    require(finalTarget != positions.end() &&
-                originalSource != positions.end() &&
-                finalTarget < originalSource,
-            "stale intermediate acknowledgement cannot precede final target write");
     std::cout << "item_entity migration stale_ack=0 multi_hop=1"
               << std::endl;
   }
@@ -5614,7 +5658,7 @@ int main(int argc, char **argv) {
     testCrossChunkItemMigrationReturnsToSource();
     testCrossChunkItemMigrationRemovedBeforeCommit();
     testCrossChunkItemMigrationFailureKeepsSource();
-    testMigrationWorkIsEventDrivenWithUnreadyTargets();
+    testMutualCrossChunkEntityCyclesCloseCleanly();
     testCrossChunkItemMigrationReloadsOnce();
     testDuplicateItemUuidRejectsSecondChunk();
     testGenerationPinPreventsTransientEviction();
