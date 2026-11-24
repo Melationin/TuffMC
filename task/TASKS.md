@@ -4959,3 +4959,31 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 滞留药水（`AreaEffectCloud`）、烟花火箭飞行实体（`FireworkRocketEntity`）、盾牌格挡、钓鱼竿、望远镜、刷子、收纳袋、成书/地图、配方合成与酿造台仍保留 `// TODO`；测试世界中因部分方块当前 `Block::supported() == false`（如床、讲台、钟、耕地、铁块、雪块等），生成工具已自动替换为受支持方块并输出明细，后续开放方块支持后重跑 `redstone_create_test_world` 即可升级。
 
 实现提交：`2edec8d`。
+
+
+### 2026-11-24：`WorldChunkManager` 实体落盘对齐原版 26.1 `PersistentEntitySectionManager`（移除跨区块迁移阻塞锁）
+
+**范围**
+
+- 移除 `WorldChunkManager` 中原有的跨区块实体迁移写顺序阻塞机制（`EntityMigration`、`entityMigrationAllowsSave`、`entityMigrationPinned`、`entityMigrations_` / `entityMigrationTargets_` / `entityMigrationSources_` / `entityMigrationWork_` 及 `processMigrationWork`），解决多生物跨区块双向/环形移动在 `saveOnlyOnUnload = true` 下于关服保存时形成死锁环并触发 `UNSAVED_CHUNK` 的问题。
+- 保留 `entityLastPositions_` 账本，确保实体跨区块移动（含外力/活塞推动）或移除时仍准确标脏新旧两个区块并由 `entitySlotPresent` 保障空槽清盘；各区块按原版 26.1 `PersistentEntitySectionManager::storeChunkSections` / `saveAll` 语义独立快照落盘并在卸载/关服时统一 `flush`。
+- 在 `tests/world_chunk_manager_tests.cpp` 中移除仅验证旧写顺序阻塞的断言与 `testMigrationWorkIsEventDrivenWithUnreadyTargets`，新增 `testMutualCrossChunkEntityCyclesCloseCleanly` 回归验证 `A <-> B` 与 `A -> B -> C -> A` 互迁环在 `saveOnlyOnUnload = true` 下 `close().complete == true`、`unsavedChunks.empty()` 且重载后全部 4 个实体 UUID 无损守恒。
+
+**源码依据**
+
+- `net/minecraft/world/level/entity/PersistentEntitySectionManager.java`（`storeChunkSections`、`autoSave`、`saveAll`）
+
+**改动文件**
+
+- `include/redstone/world/level/world_chunk_manager.hpp`
+- `src/world/level/chunk_manager/residency_persistence.cpp`
+- `src/world/level/chunk_manager/lifecycle.cpp`
+- `tests/world_chunk_manager_tests.cpp`
+
+**测试与构建结果**
+
+- 按用户指示仅运行受改动影响的必要测试：增量构建 `world_chunk_manager_tests`、`chunk_lifecycle_tests`、`storage_tests`、`redstone_vanilla_server` 通过（核心修改 TU 零警告）；CTest 定向验证 `storage`、`chunk_lifecycle`、`world_chunk_manager` **3/3 通过（1.69 s）**。
+- 实测 `./build/redstone_vanilla_server --ticketed-world run/ai-items-test --worldgen assets/worldgen26_1 --no-console --ticks 200 --command-permission-level 4`（125 活跃实体）：`TICKETED_WORLD_CLOSED complete=1 saved=17 unsaved=0`，`mean_ms=0.1`。
+- 结论范围：26.1 源码对照 + C++ 定向持久化回归测试（未跑全量 CTest）+ 本地 `--ticketed-world` 200 刻关服冒烟；未运行真实 26.1 服务端在线差分测试。
+
+实现提交：`f8e53e7`。
