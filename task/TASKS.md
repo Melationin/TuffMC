@@ -4908,3 +4908,54 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 暂未将协议 775 交易 GUI 包（`open_screen` / `merchant_offers` / `select_trade`）接入 `Session`、未加载完整 JSON `villager_trade` 数据包、未实现袭击（`Raid`）英雄赠礼与流浪商人交易目标（均已保留 `// TODO`）。
 
 实现提交：`a207055`。
+
+
+### 2026-11-24：26.1 物品与发射器行为补全（生物蛋/生物桶/药水/弓弩/护甲/图腾等）及综合测试世界
+
+**范围**
+
+1. **全量 26.1 药水注册表与喷溅药水效果**（`potion.{hpp,cpp}`、`thrown_potion.cpp`）：
+   - 按 26.1 `Potions.java` 注册顺序完整建立全部 46 种原版药水（注册表 ID `0..45`，`minecraft:water`..`minecraft:infested`），提供 `potionByName`、`potionByRegistryId`、`makePotionStack` 与 `applyPotionEffects`（含亡灵治疗/伤害反转与时长缩放）；
+   - `ThrownPotion::applyFromItemComponents()` 改为解析 `potion_contents` 中的全部 46 种药水；`Entity::clearFire()` 同步清除着火标志位。
+2. **零虚表 `ItemBehaviours` 扩展与核心物品/生物交互**（`item.hpp`、`item_use.{hpp,cpp}`、`living_entity.cpp`、`livestock.{hpp,cpp}`、`aquatic_mobs.{hpp,cpp}`、`block_behaviours.cpp`）：
+   - `ItemBehaviours` 扩展 `InteractLivingEntityFn` 与 `ReleaseUsingFn` 函数指针（保持零虚表），补全：
+     - **生物蛋（`SpawnEggItem`）**：方块右击生成（`useOn`）、水面射线生成（`use`）、对同类成年生物右击繁殖幼体（`interactLivingEntity`）、传递 `customName` 与 `finalizeSpawn`；对未实现生物类型明确返回 `Fail`（`// TODO`）；
+     - **生物桶与牛奶桶（`MobBucketItem` / `MilkBucketItem`）**：放水并生成带 `fromBucket=true` / `persistenceRequired` 的水生生物并返还空桶；牛奶桶清空玩家状态效果并返还空桶；`Cow::interact` 支持空桶挤奶与哞菇碗盛炖菜，`AbstractFish::interact` 支持水桶捞鱼；
+     - **药水与喷溅药水（`PotionItem` / `SplashPotionItem`）**：饮用施加状态效果并返还玻璃瓶、投掷真实 `ThrownPotion`（滞留药水因缺 `AreaEffectCloud` 保留显式 `// TODO` 并返回 `Fail`）；
+     - **实体交互与工具（`DyeItem` / `NameTagItem` / `ShearsItem`）**：16 色染料给绵羊染色、命名牌改名并持久化、剪刀雕刻南瓜掉落 4 颗南瓜种子与剪羊毛/雪傀儡；`CarvedPumpkin` / `JackOLantern` 手动放置支持建造雪傀儡与铁傀儡；
+     - **蓄力武器、护甲快穿、特殊食物与不死图腾**：`BowItem`（蓄力缩放、暴击、箭矢消耗）、`CrossbowItem`（25 刻装填 `chargedProjectiles` 与 3.15 速发射）、`TridentItem`（10 刻投掷 `ThrownTrident`）、护甲右击快穿换装、`golden_apple` / `enchanted_golden_apple` / `chorus_fruit`（16 次随机传送 + 20 刻冷却）/ `honey_bottle` / `rotten_flesh` / `spider_eye` / `pufferfish` / `chicken` / `poisonous_potato` 效果、`LivingEntity::hurtServer` 不死图腾保命（回血至 1、清状态、再生/吸收/抗火、广播事件 35，并补齐伤害吸收心值付与）。
+3. **发射器 26.1 物品行为补全**（`containers.cpp`）：
+   - 补齐 `SpawnEgg`、`FireCharge`（`SmallFireball`）、`SplashPotion`（`ThrownPotion`）、`MobBucket`、`Shears`（剪绵羊/雪傀儡）、`Armor`（`EquipmentDispenseItemBehavior`）、`CarvedPumpkin`（搭建雪傀儡/铁傀儡或头部穿戴）与 `GlassBottle`（汲水装瓶）。
+4. **协议 775 `Session` 接线**（`session.hpp`、`session*.cpp`）：
+   - 创造模式槽位 `5..8` 映射至护甲槽 `39..36` 并同步全部 6 个 `EquipmentSlot`；
+   - `creativeSlot` 与 `stack` 支持 `DataComponents.POTION_CONTENTS`（ID `51`，0 基 `holderRegistry`）与 `DataComponents.CUSTOM_NAME`（ID `6`）；
+   - 接线 `playerAction(5 = RELEASE_USE_ITEM)`、`useItem` 箭矢查找/护甲换装/紫颂果传送同步与 `playerInteract` 双手实体交互。
+5. **可复用综合测试世界生成工具与 `run/ai-items-test`**（`tools/create_test_world.cpp`）：
+   - 注册 `redstone_create_test_world` 可执行工具，生成位于 `run/ai-items-test` 的 7×7（49 区块、完整 26.1 天空/方块光照、`seed=261261`、出生点 `(8.5, 66.0, 8.5)`、时间 `1000` 刻）Anvil 存档，包含 7 个分类满载物资箱（全支持生物蛋、生物桶、药水/喷溅药水、弓弩三叉戟、护甲、图腾、染料、命名牌、食物等）、8 联发射器测试墙、村民聚落与僵尸村民治愈间、免疫僵尸化的猪灵以物易物区与炽足兽岩浆池、水生生物水族箱及家畜/宠物围栏（共 17 个方块实体、26 只持久化实体）。
+
+**源码依据**
+
+- `net/minecraft/world/item/alchemy/{Potions,PotionContents}.java`
+- `net/minecraft/world/item/{SpawnEggItem,MobBucketItem,PotionItem,ThrowablePotionItem,SplashPotionItem,DyeItem,NameTagItem,ShearsItem,BowItem,CrossbowItem,TridentItem,FireChargeItem}.java`
+- `net/minecraft/world/item/consume_effects/TeleportRandomlyConsumeEffect.java`
+- `net/minecraft/world/entity/LivingEntity.java`（`checkTotemDeathProtection`）、`net/minecraft/world/entity/animal/{cow/AbstractCow,fish/Bucketable}.java`
+- `net/minecraft/world/level/block/CarvedPumpkinBlock.java`
+- `net/minecraft/core/dispenser/{DispenseItemBehavior,ShearsDispenseItemBehavior,EquipmentDispenseItemBehavior}.java`
+- `net/minecraft/core/component/DataComponents.java`
+
+**改动文件**
+
+- 新增 `include/redstone/world/item/potion.hpp`、`src/world/item/potion.cpp`、`tests/item_behaviors_tests.cpp`、`tools/create_test_world.cpp`
+- 修改 `CMakeLists.txt`、`ITEM_TODO.md`、`include/redstone/network/session.hpp`、`include/redstone/world/entity/mob/{aquatic_mobs,livestock}.hpp`、`include/redstone/world/item/{item,item_use}.hpp`、`src/network/{session,session_interaction}.cpp`、`src/network/session_internal.hpp`、`src/world/block/block_behaviours.cpp`、`src/world/block/entity/containers.cpp`、`src/world/entity/{entity_base,living_entity}.cpp`、`src/world/entity/mob/{aquatic_mobs,livestock}.cpp`、`src/world/entity/projectile/thrown_potion.cpp`、`src/world/item/item_use.cpp`、`tests/{containers_tests,item_tests}.cpp`
+
+**测试与构建结果**
+
+- WSL2 Release `-O3` + `jemalloc` 全量构建通过（0 错误、0 警告）；CTest **88/88（100%）通过**（新增 `item_behaviors` 覆盖全部 46 种药水、生物蛋/生物桶/牛奶/喷溅药水、染料/命名牌/剪刀/雕刻南瓜傀儡、弓/弩/三叉戟、护甲换装、特殊食物、不死图腾及协议 775 `POTION_CONTENTS`/`CUSTOM_NAME`/护甲槽/弓蓄力释放往返；扩展 `containers` 覆盖 8 类新增发射器行为）。
+- `redstone_create_test_world run/ai-items-test` 成功生成 49 区块完整光照存档，并经 `redstone_vanilla_server --ticketed-world run/ai-items-test --no-console --ticks 40` 双轮加载/重载冒烟测试通过（`unsaved=0`，第 2 轮时钟由 `1000` 延续至 `1040`，全部实体与区块无损持久化重载）。
+- 结论范围：26.1 源码对照 + C++ 88/88 回归测试 + 本地 `--ticketed-world` 冒烟验证；本轮未运行真实 26.1 官方服务端在线差分测试，未启动游戏客户端。
+
+**明确没有做**
+
+- 滞留药水（`AreaEffectCloud`）、烟花火箭飞行实体（`FireworkRocketEntity`）、盾牌格挡、钓鱼竿、望远镜、刷子、收纳袋、成书/地图、配方合成与酿造台仍保留 `// TODO`；测试世界中因部分方块当前 `Block::supported() == false`（如床、讲台、钟、耕地、铁块、雪块等），生成工具已自动替换为受支持方块并输出明细，后续开放方块支持后重跑 `redstone_create_test_world` 即可升级。
+
+实现提交：`2edec8d`。
