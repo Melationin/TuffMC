@@ -245,10 +245,13 @@ void Session::attachPlayerEntity() {
   player->onItemPickup = [this](const ItemStack &item) -> int {
     if (item.empty() || phase_ != Phase::Play)
       return 0;
+    const int maxStack = std::max(1, item.maxStackSize());
     int remaining = item.count;
     for (int slot = 0; slot < 36 && remaining > 0; ++slot) {
-      if (inventory_[slot].id == item.id && inventory_[slot].count < 64) {
-        const int add = std::min(remaining, 64 - inventory_[slot].count);
+      if (inventory_[slot].isSameItemSameComponents(item) &&
+          inventory_[slot].count < maxStack) {
+        const int add =
+            std::min(remaining, maxStack - inventory_[slot].count);
         ItemStack updated = inventory_[slot];
         updated.count += add;
         setSlot(slot, std::move(updated));
@@ -257,7 +260,7 @@ void Session::attachPlayerEntity() {
     }
     for (int slot = 0; slot < 36 && remaining > 0; ++slot) {
       if (inventory_[slot].empty()) {
-        const int add = std::min(remaining, 64);
+        const int add = std::min(remaining, maxStack);
         ItemStack updated = item;
         updated.count = add;
         setSlot(slot, std::move(updated));
@@ -565,6 +568,7 @@ void Session::resetDimensionViewState() {
   sentChunkBlockLight_.clear();
   sentChunkSkyLight_.clear();
   chunkCenter_.reset();
+  activeUse_.reset();
   awaitingChunkBatch_ = false;
   joinPositionPending_ = false;
 }
@@ -803,6 +807,11 @@ void Session::stack(Writer &out, const ItemStack &item) const {
   if (c.unbreakable) {
     encoded.emplace_back(4, Writer{});
   }
+  if (c.customName && !c.customName->empty()) {
+    Writer w;
+    nbtText(w, *c.customName);
+    encoded.emplace_back(6, std::move(w));
+  }
   if (c.repairCost) {
     Writer w;
     w.varInt(*c.repairCost);
@@ -812,6 +821,17 @@ void Session::stack(Writer &out, const ItemStack &item) const {
     Writer w;
     w.i32(static_cast<std::int32_t>(*c.dyedColor));
     encoded.emplace_back(44, std::move(w));
+  }
+  if (!c.potionId.empty()) {
+    if (const PotionDef *def = potionByName(c.potionId)) {
+      Writer w;
+      w.bool_(true);
+      w.varInt(def->registryId);
+      w.bool_(false);
+      w.varInt(0);
+      w.bool_(false);
+      encoded.emplace_back(51, std::move(w));
+    }
   }
   out.varInt(static_cast<int>(encoded.size()));
   out.varInt(0);
@@ -826,11 +846,15 @@ void Session::syncHeldEquipment() {
   playerEntity_->setItemSlot(EquipmentSlot::MainHand,
                              inventory_[selectedSlot_]);
   playerEntity_->setItemSlot(EquipmentSlot::OffHand, inventory_[40]);
+  playerEntity_->setItemSlot(EquipmentSlot::Feet, inventory_[36]);
+  playerEntity_->setItemSlot(EquipmentSlot::Legs, inventory_[37]);
+  playerEntity_->setItemSlot(EquipmentSlot::Chest, inventory_[38]);
+  playerEntity_->setItemSlot(EquipmentSlot::Head, inventory_[39]);
 }
 
 void Session::setSlot(int slot, ItemStack item) {
   inventory_.at(slot) = std::move(item);
-  if (slot == selectedSlot_ || slot == 40)
+  if (slot == selectedSlot_ || (slot >= 36 && slot <= 40))
     syncHeldEquipment();
   Writer out;
   out.varInt(slot);
@@ -856,8 +880,11 @@ void Session::playerInteract(Reader &in) {
   if (!in.empty() || !playerEntity_ || playerEntity_->isRemoved() ||
       teleportPending_)
     return;
-  if (hand != 0 || secondary)
+  if (hand < 0 || hand > 1)
     return;
+  sneaking_ = secondary;
+  playerEntity_->setShiftKeyDown(secondary);
+  const int handSlot = hand ? 40 : selectedSlot_;
   for (const auto &ptr : world_->entities) {
     if (ptr && ptr->id == targetId && !ptr->isRemoved()) {
       if ((ptr->position - playerEntity_->position).lengthSqr() > 36.0)
@@ -865,11 +892,24 @@ void Session::playerInteract(Reader &in) {
       syncHeldEquipment();
       const ItemStack beforeMainHand =
           playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
-      ptr->interact(*world_, *playerEntity_);
+      const bool entityHandled =
+          (hand == 0) ? ptr->interact(*world_, *playerEntity_) : false;
       const ItemStack &afterMainHand =
           playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
       if (afterMainHand != beforeMainHand)
         setSlot(selectedSlot_, afterMainHand);
+      if (!entityHandled) {
+        if (auto *living = dynamic_cast<LivingEntity *>(ptr.get())) {
+          ItemStack held = inventory_[handSlot];
+          if (!held.empty()) {
+            const ItemUseResult res = interactItemOnLivingEntity(
+                *world_, held, *playerEntity_, *living,
+                !playerEntity_ || playerEntity_->creative);
+            if (res.consumesAction() && held != inventory_[handSlot])
+              setSlot(handSlot, std::move(held));
+          }
+        }
+      }
       return;
     }
   }
@@ -926,6 +966,7 @@ void Session::play(int id, Reader &in) {
     if (slot < 0 || slot > 8 || !in.empty())
       throw ProtocolError("invalid held slot");
     selectedSlot_ = slot;
+    activeUse_.reset();
     syncHeldEquipment();
   } else if (is("set_creative_mode_slot"))
     creativeSlot(in);

@@ -42,6 +42,78 @@ struct WorldBehaviours {
       world.scheduleTick(p, state.block(), 2);
   }
 
+  static void carvedPumpkinOnPlace(World &world, Pos p, const BlockState &state,
+                                   const BlockState &oldState, bool) {
+    if (oldState.sameBlock(state))
+      return;
+    const Pos below1 = p.relative(Direction::Down);
+    const Pos below2 = below1.relative(Direction::Down);
+    if (!world.isLoaded(below1) || !world.isLoaded(below2))
+      return;
+
+    if (world.getBlock(below1).is(Blocks::SNOW_BLOCK) &&
+        world.getBlock(below2).is(Blocks::SNOW_BLOCK)) {
+      if (auto golem = createEntityById(
+              world, "minecraft:snow_golem",
+              {p.x + 0.5, static_cast<double>(below2.y) + 0.05, p.z + 0.5})) {
+        world.setBlock(p, airState(), 3);
+        world.setBlock(below1, airState(), 3);
+        world.setBlock(below2, airState(), 3);
+        if (auto *mob = dynamic_cast<Mob *>(golem.get())) {
+          mob->finalizeSpawn(world, SpawnGroupData{},
+                             EntitySpawnReason::Triggered);
+        }
+        world.addEntity(std::move(golem));
+        return;
+      }
+    }
+
+    if (world.getBlock(below1).is(Blocks::IRON_BLOCK) &&
+        world.getBlock(below2).is(Blocks::IRON_BLOCK)) {
+      for (const auto &[d1, d2] :
+           {std::pair{Direction::East, Direction::West},
+            std::pair{Direction::North, Direction::South}}) {
+        const Pos arm1 = below1.relative(d1);
+        const Pos arm2 = below1.relative(d2);
+        const Pos top1 = p.relative(d1);
+        const Pos top2 = p.relative(d2);
+        const Pos bot1 = below2.relative(d1);
+        const Pos bot2 = below2.relative(d2);
+        if (!world.isLoaded(arm1) || !world.isLoaded(arm2) ||
+            !world.isLoaded(top1) || !world.isLoaded(top2) ||
+            !world.isLoaded(bot1) || !world.isLoaded(bot2)) {
+          continue;
+        }
+        if (world.getBlock(arm1).is(Blocks::IRON_BLOCK) &&
+            world.getBlock(arm2).is(Blocks::IRON_BLOCK) &&
+            isAirState(world.getBlock(top1)) &&
+            isAirState(world.getBlock(top2)) &&
+            isAirState(world.getBlock(bot1)) &&
+            isAirState(world.getBlock(bot2))) {
+          if (auto golem = createEntityById(
+                  world, "minecraft:iron_golem",
+                  {p.x + 0.5, static_cast<double>(below2.y) + 0.05,
+                   p.z + 0.5})) {
+            world.setBlock(p, airState(), 3);
+            world.setBlock(below1, airState(), 3);
+            world.setBlock(below2, airState(), 3);
+            world.setBlock(arm1, airState(), 3);
+            world.setBlock(arm2, airState(), 3);
+            if (auto *iron = dynamic_cast<IronGolem *>(golem.get()))
+              iron->setPlayerCreated(true);
+            if (auto *mob = dynamic_cast<Mob *>(golem.get())) {
+              mob->finalizeSpawn(world, SpawnGroupData{},
+                                 EntitySpawnReason::Triggered);
+            }
+            world.addEntity(std::move(golem));
+            return;
+          }
+        }
+      }
+    }
+    // TODO: CopperGolem pattern once CopperGolem entity is implemented.
+  }
+
   // ---- affectNeighborsAfterRemoval ----
   static void pistonHeadAffectRemoval(World &world, Pos p,
                                       const BlockState &state, bool) {
@@ -811,6 +883,9 @@ void bindBlockBehaviours(Block &block) {
     b.affectNeighborsAfterRemoval = &railAffectNeighborsAfterRemoval;
     b.neighborChanged = &railNeighborChanged;
     b.tick = &railScheduledTick;
+  } else if (&block == &Blocks::CARVED_PUMPKIN ||
+             &block == &Blocks::JACK_O_LANTERN) {
+    b.onPlace = &WorldBehaviours::carvedPumpkinOnPlace;
   } else if (block.isPiston()) {
     b.onPlace = &WorldBehaviours::pistonOnPlaceHook;
     b.neighborChanged = &WorldBehaviours::pistonNeighborChangedHook;

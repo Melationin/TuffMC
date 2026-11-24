@@ -676,6 +676,18 @@ void testDispenserRegistryAndBehaviors() {
            &Items::BAMBOO_RAFT,
            &Items::BAMBOO_CHEST_RAFT,
            &Items::ARMOR_STAND,
+           &Items::FIRE_CHARGE,
+           &Items::SPLASH_POTION,
+           &Items::SHEARS,
+           &Items::CARVED_PUMPKIN,
+           &Items::GLASS_BOTTLE,
+           &Items::PIG_SPAWN_EGG,
+           &Items::VILLAGER_SPAWN_EGG,
+           &Items::COD_BUCKET,
+           &Items::IRON_HELMET,
+           &Items::DIAMOND_CHESTPLATE,
+           &Items::LEATHER_LEGGINGS,
+           &Items::NETHERITE_BOOTS,
        }) {
     assert(hasCustomDispenseBehavior(customItem));
     assert(lookupDispenseBehavior(customItem) != &defaultDispenseItemBehavior);
@@ -917,6 +929,263 @@ void testDispenserRegistryAndBehaviors() {
   assert(disp->getItem(0).id == "minecraft:smooth_stone" &&
          disp->getItem(0).count == 1);
   assert(countItemEntities(w, "minecraft:smooth_stone") == 1);
+
+  // 11. Spawn eggs: pig (with customName) and villager spawn mobs & consume 1.
+  clearEntities();
+  ItemStack pigEgg = withItemCustomName(itemStack(Items::PIG_SPAWN_EGG, 2), "Porkchop");
+  fireDispenser(pigEgg);
+  assert(disp->getItem(0).id == "minecraft:pig_spawn_egg" &&
+         disp->getItem(0).count == 1);
+  assert(countEntitiesByType("minecraft:pig") == 1);
+  {
+    bool checkedPig = false;
+    for (const auto &e : w.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:pig") {
+        assert(e->customName().has_value() && *e->customName() == "Porkchop");
+        checkedPig = true;
+      }
+    }
+    assert(checkedPig);
+  }
+
+  clearEntities();
+  fireDispenser(itemStack(Items::VILLAGER_SPAWN_EGG, 1));
+  assert(disp->getItem(0).empty());
+  assert(countEntitiesByType("minecraft:villager") == 1);
+
+  // 12. Fire charge launches a SmallFireball in facing direction (east = +X).
+  clearEntities();
+  fireDispenser(itemStack(Items::FIRE_CHARGE, 2));
+  assert(disp->getItem(0).id == "minecraft:fire_charge" &&
+         disp->getItem(0).count == 1);
+  assert(countEntitiesByType("minecraft:small_fireball") == 1);
+  {
+    bool checkedFireball = false;
+    for (const auto &e : w.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:small_fireball") {
+        auto *fb = dynamic_cast<SmallFireball *>(e.get());
+        assert(fb != nullptr);
+        assert(fb->deltaMovement.x > 0.0);
+        checkedFireball = true;
+      }
+    }
+    assert(checkedFireball);
+  }
+
+  // 13. Splash potion launches ThrownPotion preserving potionId.
+  for (const char *pid : {"minecraft:water", "minecraft:healing"}) {
+    clearEntities();
+    ItemComponentData potComp;
+    potComp.potionId = pid;
+    ItemStack splash =
+        withItemComponents(itemStack(Items::SPLASH_POTION, 1), std::move(potComp));
+    fireDispenser(splash);
+    assert(disp->getItem(0).empty());
+    assert(countEntitiesByType("minecraft:splash_potion") == 1);
+    bool checkedPotion = false;
+    for (const auto &e : w.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:splash_potion") {
+        auto *pot = dynamic_cast<ThrownPotion *>(e.get());
+        assert(pot != nullptr);
+        assert(pot->item.components && pot->item.components->potionId == pid);
+        assert(pot->isWater() == (std::string_view(pid) == "minecraft:water"));
+        checkedPotion = true;
+      }
+    }
+    assert(checkedPotion);
+  }
+
+  // 14. Mob bucket: cod_bucket places water, spawns Cod(fromBucket=true),
+  // leaves empty bucket; blocked placement falls back to ItemEntity drop.
+  clearEntities();
+  w.setBlock({12, 64, 10}, Blocks::SMOOTH_STONE.defaultState(), 3);
+  w.setBlock({11, 64, 9}, Blocks::SMOOTH_STONE.defaultState(), 3);
+  w.setBlock({11, 64, 11}, Blocks::SMOOTH_STONE.defaultState(), 3);
+  fireDispenser(itemStack(Items::COD_BUCKET, 1));
+  assert(fluidStateOf(w.getBlock(targetPos)).is(Fluids::water()));
+  assert(disp->getItem(0).id == "minecraft:bucket" &&
+         disp->getItem(0).count == 1);
+  assert(countEntitiesByType("minecraft:cod") == 1);
+  {
+    bool checkedCod = false;
+    for (const auto &e : w.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:cod") {
+        auto *cod = dynamic_cast<Cod *>(e.get());
+        assert(cod != nullptr);
+        assert(cod->fromBucket());
+        assert(cod->isPersistenceRequired());
+        checkedCod = true;
+      }
+    }
+    assert(checkedCod);
+  }
+  w.setBlock(targetPos, Blocks::SMOOTH_STONE.defaultState(), 3);
+  clearEntities();
+  fireDispenser(itemStack(Items::COD_BUCKET, 1));
+  assert(disp->getItem(0).empty());
+  assert(countEntitiesByType("minecraft:cod") == 0);
+  assert(countItemEntities(w, "minecraft:cod_bucket") == 1);
+  w.removeBlock(targetPos, false);
+  w.removeBlock({12, 64, 10}, false);
+  w.removeBlock({11, 64, 9}, false);
+  w.removeBlock({11, 64, 11}, false);
+
+  // 15. Shears: shears Sheep (drops wool, +1 damage), SnowGolem (drops
+  // carved_pumpkin, +1 damage), and optional-fails on empty air.
+  clearEntities();
+  auto sheepEntity = createEntityById(
+      w, "minecraft:sheep",
+      {targetPos.x + 0.5, static_cast<double>(targetPos.y), targetPos.z + 0.5});
+  auto *sheep = dynamic_cast<Sheep *>(sheepEntity.get());
+  assert(sheep != nullptr);
+  sheep->setNoAi(true);
+  sheep->setColor(14); // red
+  w.addEntity(sheepEntity);
+  fireDispenser(itemStack(Items::SHEARS, 1));
+  assert(sheep->isSheared());
+  assert(disp->getItem(0).id == "minecraft:shears" &&
+         disp->getItem(0).damageValue() == 1);
+  assert(countItemEntities(w, Sheep::woolItemNameForColor(14)) >= 1);
+
+  clearEntities();
+  auto snowGolemEntity = createEntityById(
+      w, "minecraft:snow_golem",
+      {targetPos.x + 0.5, static_cast<double>(targetPos.y), targetPos.z + 0.5});
+  auto *snowGolem = dynamic_cast<SnowGolem *>(snowGolemEntity.get());
+  assert(snowGolem != nullptr);
+  snowGolem->setNoAi(true);
+  assert(snowGolem->hasPumpkin());
+  w.addEntity(snowGolemEntity);
+  fireDispenser(disp->getItem(0));
+  assert(!snowGolem->hasPumpkin());
+  assert(disp->getItem(0).id == "minecraft:shears" &&
+         disp->getItem(0).damageValue() == 2);
+  assert(countItemEntities(w, "minecraft:carved_pumpkin") == 1);
+
+  clearEntities();
+  fireDispenser(disp->getItem(0));
+  assert(disp->getItem(0).id == "minecraft:shears" &&
+         disp->getItem(0).damageValue() == 2);
+  assert(countItemEntities(w, "minecraft:shears") == 0);
+
+  // 16. Armor equipping onto Zombie and ServerPlayer.
+  clearEntities();
+  auto zombieEntity = createEntityById(
+      w, "minecraft:zombie",
+      {targetPos.x + 0.5, static_cast<double>(targetPos.y), targetPos.z + 0.5});
+  auto *zombie = dynamic_cast<Zombie *>(zombieEntity.get());
+  assert(zombie != nullptr);
+  zombie->setNoAi(true);
+  w.addEntity(zombieEntity);
+  fireDispenser(itemStack(Items::IRON_HELMET, 1));
+  assert(disp->getItem(0).empty());
+  assert(zombie->getItemBySlot(EquipmentSlot::Head).id ==
+         "minecraft:iron_helmet");
+  assert(zombie->isPersistenceRequired());
+
+  // Already wearing helmet -> falls back to dropping item.
+  fireDispenser(itemStack(Items::IRON_HELMET, 1));
+  assert(disp->getItem(0).empty());
+  assert(countItemEntities(w, "minecraft:iron_helmet") == 1);
+
+  clearEntities();
+  auto player = std::make_shared<ServerPlayer>(
+      w,
+      Vec3{targetPos.x + 0.5, static_cast<double>(targetPos.y),
+           targetPos.z + 0.5},
+      "ArmorTester");
+  w.addEntity(player);
+  fireDispenser(itemStack(Items::IRON_HELMET, 1));
+  assert(disp->getItem(0).empty());
+  assert(player->getItemBySlot(EquipmentSlot::Head).id ==
+         "minecraft:iron_helmet");
+
+  // 17. Carved pumpkin: SnowGolem pattern, IronGolem T-pattern, head equip, and
+  // optional fail.
+  clearEntities();
+  w.removeBlock(targetPos, false);
+  w.setBlock({targetPos.x, targetPos.y - 1, targetPos.z},
+             Blocks::SNOW_BLOCK.defaultState(), 3);
+  w.setBlock({targetPos.x, targetPos.y - 2, targetPos.z},
+             Blocks::SNOW_BLOCK.defaultState(), 3);
+  fireDispenser(itemStack(Items::CARVED_PUMPKIN, 1));
+  assert(disp->getItem(0).empty());
+  assert(w.getBlock({targetPos.x, targetPos.y - 1, targetPos.z}).isAir());
+  assert(w.getBlock({targetPos.x, targetPos.y - 2, targetPos.z}).isAir());
+  assert(countEntitiesByType("minecraft:snow_golem") == 1);
+
+  clearEntities();
+  w.setBlock({targetPos.x, targetPos.y - 1, targetPos.z},
+             Blocks::IRON_BLOCK.defaultState(), 3);
+  w.setBlock({targetPos.x, targetPos.y - 2, targetPos.z},
+             Blocks::IRON_BLOCK.defaultState(), 3);
+  w.setBlock({targetPos.x, targetPos.y - 1, targetPos.z - 1},
+             Blocks::IRON_BLOCK.defaultState(), 3);
+  w.setBlock({targetPos.x, targetPos.y - 1, targetPos.z + 1},
+             Blocks::IRON_BLOCK.defaultState(), 3);
+  fireDispenser(itemStack(Items::CARVED_PUMPKIN, 1));
+  assert(disp->getItem(0).empty());
+  assert(w.getBlock({targetPos.x, targetPos.y - 1, targetPos.z}).isAir());
+  assert(w.getBlock({targetPos.x, targetPos.y - 2, targetPos.z}).isAir());
+  assert(w.getBlock({targetPos.x, targetPos.y - 1, targetPos.z - 1}).isAir());
+  assert(w.getBlock({targetPos.x, targetPos.y - 1, targetPos.z + 1}).isAir());
+  assert(countEntitiesByType("minecraft:iron_golem") == 1);
+  {
+    bool checkedIronGolem = false;
+    for (const auto &e : w.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:iron_golem") {
+        auto *ig = dynamic_cast<IronGolem *>(e.get());
+        assert(ig != nullptr);
+        assert(ig->isPlayerCreated());
+        checkedIronGolem = true;
+      }
+    }
+    assert(checkedIronGolem);
+  }
+  // Restore platform block at {11, 63, 10}.
+  w.setBlock({targetPos.x, targetPos.y - 1, targetPos.z},
+             Blocks::SMOOTH_STONE.defaultState(), 3);
+
+  // Carved pumpkin equips onto Zombie head when no golem pattern exists.
+  clearEntities();
+  auto zombie2Entity = createEntityById(
+      w, "minecraft:zombie",
+      {targetPos.x + 0.5, static_cast<double>(targetPos.y), targetPos.z + 0.5});
+  auto *zombie2 = dynamic_cast<Zombie *>(zombie2Entity.get());
+  assert(zombie2 != nullptr);
+  zombie2->setNoAi(true);
+  w.addEntity(zombie2Entity);
+  fireDispenser(itemStack(Items::CARVED_PUMPKIN, 1));
+  assert(disp->getItem(0).empty());
+  assert(zombie2->getItemBySlot(EquipmentSlot::Head).id ==
+         "minecraft:carved_pumpkin");
+
+  // Carved pumpkin with neither golem nor entity stays in dispenser.
+  clearEntities();
+  fireDispenser(itemStack(Items::CARVED_PUMPKIN, 1));
+  assert(disp->getItem(0).id == "minecraft:carved_pumpkin" &&
+         disp->getItem(0).count == 1);
+
+  // 18. Glass bottle facing water source produces water potion; facing air drops.
+  clearEntities();
+  w.setBlock({12, 64, 10}, Blocks::SMOOTH_STONE.defaultState(), 3);
+  w.setBlock({11, 64, 9}, Blocks::SMOOTH_STONE.defaultState(), 3);
+  w.setBlock({11, 64, 11}, Blocks::SMOOTH_STONE.defaultState(), 3);
+  w.setBlock(targetPos, Blocks::WATER.defaultState(), 3);
+  fireDispenser(itemStack(Items::GLASS_BOTTLE, 1));
+  assert(disp->getItem(0).id == "minecraft:potion" &&
+         disp->getItem(0).count == 1);
+  assert(disp->getItem(0).components &&
+         disp->getItem(0).components->potionId == "minecraft:water");
+
+  w.setBlock(targetPos, airState(), 3);
+  w.removeBlock({12, 64, 10}, false);
+  w.removeBlock({11, 64, 9}, false);
+  w.removeBlock({11, 64, 11}, false);
+  clearEntities();
+  fireDispenser(itemStack(Items::GLASS_BOTTLE, 1));
+  assert(disp->getItem(0).empty());
+  assert(countItemEntities(w, "minecraft:glass_bottle") == 1);
 }
 
 } // namespace

@@ -5,6 +5,7 @@
 #include "redstone/world/fluid/fluid_flow.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_use.hpp"
+#include "redstone/world/item/potion.hpp"
 #include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/core/shapes.hpp"
@@ -25,7 +26,8 @@ namespace redstone::net {
 namespace session_internal {
 inline bool isBucketItem(std::string_view name) {
   const Item *item = itemByName(name);
-  return item && item->behavior() == ItemBehaviorKind::Bucket;
+  return item && (item->behavior() == ItemBehaviorKind::Bucket ||
+                  item->behavior() == ItemBehaviorKind::MobBucket);
 }
 inline std::string_view placementBlockNameForItem(std::string_view itemName) {
   const Item *item = itemByName(itemName);

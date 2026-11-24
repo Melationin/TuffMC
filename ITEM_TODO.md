@@ -14,19 +14,21 @@
 - **`ItemStack` 数据组件与持久化/网络兼容**：
   - [entity_data.hpp](include/redstone/entity/entity_data.hpp) 与 [items.cpp](src/items.cpp) 为 `ItemStack` 引入写时复制 `ItemComponentData`，支持 `damage`、`max_damage`、`max_stack_size`、`unbreakable`、`custom_name`、`item_name`、`repair_cost`、`enchantments`、`stored_enchantments`、`block_state`、`potion_contents`、`dyed_color`、`container`、`bundle_contents`、`charged_projectiles` 及未知组件无损保真。
   - 支持 `hurtAndBreak()`、`isSameItemSameComponents()`（容器与掉落物合并校验）、`blockDropsForTool()`（工具等级门槛与精准采集基础判断）、26.1 NBT `"components"` 编解码（`encodeItemStackNbt` / `decodeItemStackNbt`，接入 `entity_codec_general.cpp`）及 `ItemEntity::fireImmune()`。
-- **核心物品交互与玩家状态（[item_use.hpp](include/redstone/item_use.hpp)、[item_use.cpp](src/item_use.cpp)、[player.hpp](include/redstone/entity/player.hpp)）**：
-  - **`useOn`（方块右击）**：`AxeItem`（24 种去皮 + 全铜系列除锈与除蜡 + 耐久扣除）、`ShovelItem`（6 种土径压平 + 熄灭营火）、`HoeItem`（5 种耕地/泥土开垦 + 缠根泥土掉落 `hanging_roots`）、`HoneycombItem`（全部铜块族涂蜡）、`FlintAndSteelItem` & `FireChargeItem`（点亮营火/蜡烛/蛋糕蜡烛、引燃 TNT、放置火/灵魂火）、`BoneMealItem`（基础已支持作物与竹子催熟）、`MinecartItem`（普通/箱子/漏斗/TNT/熔炉矿车在铁轨放置）、`ArmorStandItem`、`ItemFrameItem`（含荧光物品展示框）、`EndCrystalItem`、`SolidBucketItem`（细雪桶放置与空桶返还）。
-  - **`use`（手持右击）**：`BoatItem`（全木船/运输船/竹筏视线射线与水/空气碰撞生成）、`PlaceOnWaterBlockItem`（睡莲/青蛙卵水上放置）、`BucketItem`（空桶汲水/岩浆/细雪、水/岩浆桶倾倒与容器含水）、`BottleItem`（玻璃瓶汲水制水瓶）、投掷物（雪球/鸡蛋/末影珍珠/附魔之瓶/风弹及 `ItemCooldowns` 冷却）、食物食用与 `PlayerFoodData` 饥饿/饱和度/自然回血/饥饿扣血机制。
-  - **协议 775 集成**：`Session::creativeSlot` 放开全部已支持方块物品与非方块原版物品校验（仍显式拒绝未支持方块的放置物品如床），支持基础原始组件编解码与生存模式下物品消耗/耐久扣除。
+- **核心物品交互与玩家状态（[item_use.hpp](include/redstone/world/item/item_use.hpp)、[item_use.cpp](src/world/item/item_use.cpp)、[potion.hpp](include/redstone/world/item/potion.hpp)、[potion.cpp](src/world/item/potion.cpp)、[player.hpp](include/redstone/world/entity/player.hpp)）**：
+  - **`useOn`（方块右击）**：`AxeItem`（24 种去皮 + 全铜系列除锈与除蜡 + 耐久扣除）、`ShovelItem`（6 种土径压平 + 熄灭营火）、`HoeItem`（5 种耕地/泥土开垦 + 缠根泥土掉落 `hanging_roots`）、`HoneycombItem`（全部铜块族涂蜡）、`FlintAndSteelItem` & `FireChargeItem`（点亮营火/蜡烛/蛋糕蜡烛、引燃 TNT、放置火/灵魂火）、`BoneMealItem`（基础已支持作物与竹子催熟）、`ShearsItem`（雕琢南瓜 `pumpkin -> carved_pumpkin` + 4 粒南瓜籽）、`SpawnEggItem`（全部受支持生物刷怪蛋生成与 `custom_name` 传递）、`MinecartItem`（普通/箱子/漏斗/TNT/熔炉矿车在铁轨放置）、`ArmorStandItem`、`ItemFrameItem`（含荧光物品展示框）、`EndCrystalItem`、`SolidBucketItem`（细雪桶放置与空桶返还）。
+  - **`use`（手持右击）**：`BoatItem`（全木船/运输船/竹筏视线射线与水/空气碰撞生成）、`PlaceOnWaterBlockItem`（睡莲/青蛙卵水上放置）、`BucketItem`（空桶汲水/岩浆/细雪、水/岩浆桶倾倒与容器含水）、`MobBucketItem`（鱼桶放水并生成 `fromBucket()` 鱼类与空桶返还）、`MilkBucketItem`（清除状态效果并返还空桶）、`BottleItem`（玻璃瓶汲水制水瓶）、`PotionItem` / `SplashPotionItem`（全部 46 种 26.1 原版药水注册表 `0..45`、饮用效果与玻璃瓶返还、喷溅药水投掷与亡灵治疗/伤害反转及水瓶灭火）、`SpawnEggItem`（水上生成）、`BowItem` / `CrossbowItem` / `TridentItem`（蓄力开始与松开释放 `releaseUsing`：箭矢消耗、暴击/速度缩放、弩 25t 装填 `charged_projectiles`、三叉戟 10t 投掷）、人形护甲快捷穿戴替换（`Equippable` 头/胸/腿/脚）、投掷物（雪球/鸡蛋/末影珍珠/附魔之瓶/风弹及 `ItemCooldowns` 冷却）、食物食用与特殊食物效果（金苹果/附魔金苹果、紫颂果 16 次随机传送与冷却、蜂蜜瓶解毒、河豚/腐肉/蜘蛛眼/生鸡肉/毒马铃薯状态效果）及 `PlayerFoodData` 饥饿/饱和度/自然回血/饥饿扣血机制；`LivingEntity` 接入不死图腾死亡保护（主手/副手 `totem_of_undying`，恢复 1 血、清除旧效果、施加再生/伤害吸收/防火与实体事件 35）。
+  - **`interactLivingEntity`（实体右击）**：`SpawnEggItem`（对成年可繁殖生物使用生成幼体）、`DyeItem`（16 色染料为绵羊羊毛染色）、`NameTagItem`（自定义名称命名生物并设置持久化）、`ShearsItem`（剪羊毛与剪除雪傀儡南瓜头）；并同步接入 `Cow::interact`（挤奶桶/蘑菇煲）、`AbstractFish::interact`（水桶装鱼回桶）以及方块放置 `CarvedPumpkin` / `JackOLantern` 的雪傀儡/铁傀儡自动拼装生成。
+  - **发射器行为（[containers.cpp](src/world/block/entity/containers.cpp)）**：在现有 TNT、打火石、骨粉、空/水/岩浆桶、附魔之瓶基础上，补齐 `SpawnEggItem`、`FireChargeItem`、`SplashPotion`、`MobBucketItem`、`ShearsItem`、人形护甲装备（`EquipmentDispenseItemBehavior`）、`CarvedPumpkin` 傀儡拼装/戴头与 `GlassBottle` 汲水。
+  - **协议 775 集成（[session.hpp](include/redstone/network/session.hpp)、[session.cpp](src/network/session.cpp)、[session_interaction.cpp](src/network/session_interaction.cpp)）**：`Session::creativeSlot` 放开全部已支持方块物品与非方块原版物品校验（仍显式拒绝未支持方块的放置物品如床），支持创造模式护甲槽 `5..8` 与 6 个装备槽同步、`POTION_CONTENTS`（ID 51）与 `CUSTOM_NAME`（ID 6）的 775 编解码、`use_item` 箭矢查找/消耗、护甲快捷穿戴、紫颂果传送坐标同步、`player_action` `RELEASE_USE_ITEM`（action 5）蓄力释放，以及 `interact` 主/副手实体与物品交互。
 
 ### 明确未完成（`// TODO` 与待逐项实现边界）
 - **配方与合成系统**：工作台 `3x3`/`2x2`、熔炉/高炉/烟熏炉烧炼（`cooking_fuel` 燃烧耗时已就绪，熔炉方块实体烧炼状态机待实现）、切石机、锻造台、织布机与制图台配方尚未实现（`// TODO`）。
-- **药水、酿造与复杂消费效果**：`PotionItem` / `SplashPotionItem` / `LingeringPotionItem` 饮用/投掷药水效果、`OMINOUS_BOTTLE`、`SUSPICIOUS_STEW` 效果列表与酿造台燃料/配方尚未实现（`// TODO`）。
-- **蓄力与持续使用物品**：`BowItem` / `CrossbowItem` 蓄力射击与箭矢消耗、`TridentItem` 蓄力投掷与忠诚/激流、`ShieldItem` 举盾格挡与 `blocks_attacks` 伤害减免、`FishingRodItem` 浮漂实体、`SpyglassItem`、`BrushItem` 考古刷扫、`GoatHorn` 号角、`Elytra` 滑翔推进（`FireworkRocketItem`）尚未实现（`// TODO`）。
+- **滞留药水、酿造与部分消耗品**：`LingeringPotionItem`（缺 `AreaEffectCloud` / 滞留瓶实体，当前显式返回 `Fail` + `// TODO`）、`OMINOUS_BOTTLE`、`SUSPICIOUS_STEW` 效果列表、药水箭（`tipped_arrow`）药水效果与酿造台燃料/配方尚未实现（`// TODO`）。
+- **其他持续使用物品**：`ShieldItem` 举盾格挡与 `blocks_attacks` 伤害减免、`FishingRodItem` 浮漂实体、`SpyglassItem`、`BrushItem` 考古刷扫、`GoatHorn` 号角、`Elytra` 滑翔推进（`FireworkRocketItem`）、三叉戟激流/忠诚回飞尚未实现（`// TODO`）。
 - **容器内嵌交互与文字/地图工具**：`BundleItem` 收纳袋槽位叠加、`WritableBookItem` / `WrittenBookItem` 书页编辑、地图与探险家地图绘制、`CompassItem` 磁石指针跟踪、`DebugStickItem` 状态切换、`KnowledgeBookItem` 与 `PlayerHead` 玩家档案解析尚未实现（`// TODO`）。
-- **实体 AI 相关物品**：全部 `SpawnEggItem`、鞍/马铠/羊驼地毯/狼铠/`MobBucketItem` 需等待阶段 E-5（`Mob` 实体 AI）到位（`// TODO: Stage E-5`）。
-- **战利品表与附魔/铁砧系统**：原版完整 `data/minecraft/loot_table` 概率/时运/精准采集掉落表、附魔台随机池、铁砧修复/合并费用计算与 `NameTagItem` 实体重命名待实现（`// TODO`）。
-- **协议复杂组件与完整 `DataComponentPatch` 哈希**：客户端点击包的 `HashedStack` 组件哈希校验与 NBT 文本组件（`custom_name` / `item_name` / `enchantments` / `container`）的 775 线协议流编解码待后续补全（目前仅做本地 NBT 持久化与原始整数组件同步）。
+- **未支持实体与召唤物**：缺少数未实现实体（如 `warden_spawn_egg`、`tadpole_bucket`、`copper_golem`、`command_block_minecart` 等）以及马鞍/马铠/羊驼地毯/狼铠装备交互（`// TODO`）。
+- **战利品表与附魔/铁砧系统**：原版完整 `data/minecraft/loot_table` 概率/时运/精准采集掉落表、附魔台随机池与铁砧修复/合并费用计算待实现（`// TODO`）。
+- **协议复杂组件与完整 `DataComponentPatch` 哈希**：客户端点击包的 `HashedStack` 组件哈希校验与其余复杂组件（`item_name`、`enchantments`、`stored_enchantments`、`charged_projectiles`、`container`、`bundle_contents` 等）的 775 线协议流编解码待后续补全（当前 775 已支持原始整数组件、`custom_name` 与 `potion_contents`，其余组件仍仅做本地 NBT 持久化）。
 - **真实 26.1 服务端差分**：以上实现仅完成源码对照、生成表交叉核对与 C++ CTest 单元测试，**尚未运行真实 26.1 官方服务端逐刻物品差分测试**，不能声称与原版完全等价。
 
 ---
@@ -36,11 +38,11 @@
 源码依据：26.1 `net.minecraft.world.item.Items`、`Item`、`ItemStack`、`BlockItem`、`FuelValues`、`ComposterBlock` 及对应子类实现；协议注册顺序与标签来自 `assets/protocol775/items.tsv` 与 `assets/protocol775/configuration.bin`。
 
 - **建筑与红石方块物品（`BlockItem`、`StandingAndWallBlockItem`、`DoubleHighBlockItem`、`PlaceOnWaterBlockItem`、`ScaffoldingBlockItem`、`GameMasterBlockItem`）**：已完成全部 1,092 个 `Item::BY_BLOCK` 映射及核心放置逻辑；实际可否在创造栏放置受对应方块 `Block::supported()` 与堆肥属性共同门控（未支持方块如床、`minecraft:oak_sapling` 等仍保持拒绝）。
-- **工具与武器（木/石/铜/铁/金/钻石/下界合金全系列、三叉戟、重锤、长矛 `*_spear`、剪刀、刷子）**：已导入完整 `tool` 挖掘速度规则、`weapon` 每次攻击损耗、`maxDamage`、`enchantableValue` 与属性修饰符；`AxeItem`、`ShovelItem`、`HoeItem` 右击方块行为与耐久消耗已接入；重锤坠击加成、横扫、`ShieldItem` 破盾与 `BrushItem` 待补全。
-- **盔甲与可穿戴物（皮革/锁链/铜/铁/金/钻石/下界合金盔甲、海龟壳、鞘翅、雕刻南瓜、生物头颅、鞍、马铠/羊驼地毯/狼铠）**：已导入 `equippable` 槽位、可切换标志、受伤损耗标志及护甲/韧性/击退抗性数值；`LivingEntity` 盔甲减伤数值管线与鞘翅滑翔物理待进一步对接。
-- **桶、瓶与点火用品（`bucket`、`water_bucket`、`lava_bucket`、`powder_snow_bucket`、`milk_bucket`、`glass_bottle`、`flint_and_steel`、`fire_charge`、`honeycomb`、`bone_meal`）**：空桶/水/岩浆/细雪桶汲放、打火石/火焰弹点灯与引爆 TNT/点火、蜜脾涂蜡、玻璃瓶装水已实现；奶牛/生物桶实体及完整世界生成骨粉撒播待补。
+- **工具与武器（木/石/铜/铁/金/钻石/下界合金全系列、弓、弩、三叉戟、重锤、长矛 `*_spear`、剪刀、刷子）**：已导入完整 `tool` 挖掘速度规则、`weapon` 每次攻击损耗、`maxDamage`、`enchantableValue` 与属性修饰符；`AxeItem`、`ShovelItem`、`HoeItem`、`ShearsItem` 右击/实体交互与 `BowItem`/`CrossbowItem`/`TridentItem` 蓄力射击/投掷已接入；重锤坠击加成、横扫、`ShieldItem` 破盾、`BrushItem` 与三叉戟激流/忠诚待补全。
+- **盔甲与可穿戴物（皮革/锁链/铜/铁/金/钻石/下界合金盔甲、海龟壳、鞘翅、雕刻南瓜、生物头颅、鞍、马铠/羊驼地毯/狼铠）**：已导入 `equippable` 槽位、可切换标志、受伤损耗标志及护甲/韧性/击退抗性数值；已接入人形护甲右键快捷穿戴、发射器装备以及 `CarvedPumpkin` / `JackOLantern` 手动放置与发射器拼装雪傀儡/铁傀儡；`LivingEntity` 盔甲减伤数值管线与鞘翅滑翔物理待进一步对接。
+- **桶、瓶与点火用品（`bucket`、`water_bucket`、`lava_bucket`、`powder_snow_bucket`、`milk_bucket`、各类鱼桶、`glass_bottle`、`flint_and_steel`、`fire_charge`、`honeycomb`、`bone_meal`）**：空桶/水/岩浆/细雪桶/鱼桶汲放、牛奶桶清除状态效果、`Cow` 挤奶/蘑菇煲、`AbstractFish` 水桶捞鱼、打火石/火焰弹点灯与引爆 TNT/点火、蜜脾涂蜡、玻璃瓶装水已实现；完整世界生成骨粉撒播与 `tadpole_bucket`（缺蝌蚪实体）待补。
 - **交通工具与装饰实体物品（6 种矿车、全木种船/运输船/竹筏、盔甲架、物品展示框/荧光物品展示框、末地水晶、画、拴绳）**：除命令方块矿车（缺 `CommandBlockMinecart` 执行模型）与画变体选择器外，其余已支持世界内放置与部分发射器吐出。
-- **投射物与消耗品（雪球、鸡蛋/棕蓝蛋、末影珍珠、附魔之瓶、风弹、烟花火箭、全部 44 种食物）**：基础投掷物、冷却时间、饥饿/饱和度恢复与容器返还（如 `honey_bottle -> glass_bottle`、炖菜类 `-> bowl` 备注需以 `Items.java` `use_remainder` 为准）已实现；药水状态效果、紫颂果传送、不死图腾触发（`death_protection`）待实现。
+- **投射物与消耗品（雪球、鸡蛋/棕蓝蛋、末影珍珠、附魔之瓶、风弹、烟花火箭、全部 44 种食物、全部 46 种药水、不死图腾）**：基础投掷物、冷却时间、饥饿/饱和度恢复、容器返还、46 种原版药水饮用/喷溅药水效果、紫颂果传送、特殊食物效果及不死图腾死亡保护均已实现；`LingeringPotionItem` 滞留云、药水箭、不祥之瓶、迷之炖菜及烟花推进待补全。
 
 ## 原版物品逐项核对清单
 

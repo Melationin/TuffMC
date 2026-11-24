@@ -55,6 +55,7 @@ add_library(redstone_core
   src/world/item/items.cpp
   src/world/item/item_tags.cpp
   src/world/item/item_use.cpp
+  src/world/item/potion.cpp
   src/world/block/random_tick.cpp
   src/world/fluid/fluid.cpp
   src/world/fluid/fluid_flow.cpp
@@ -224,6 +225,13 @@ else()
 endif()
 add_executable(redstone_cli src/main.cpp)
 target_link_libraries(redstone_cli PRIVATE redstone_core redstone_allocator)
+add_executable(redstone_create_test_world tools/create_test_world.cpp)
+target_link_libraries(redstone_create_test_world PRIVATE redstone_core redstone_allocator)
+if(MSVC)
+  target_compile_options(redstone_create_test_world PRIVATE /W4 /utf-8)
+else()
+  target_compile_options(redstone_create_test_world PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 option(REDSTONE_BUILD_BENCHMARKS "Build offline tick benchmarks" OFF)
 option(REDSTONE_BENCHMARK_COUNT_ALLOCATIONS "Count global new allocations in the tick benchmark" OFF)
 if(REDSTONE_BUILD_BENCHMARKS)
@@ -404,7 +412,7 @@ if(BUILD_TESTING)
       --faces "${CMAKE_CURRENT_SOURCE_DIR}/assets/light26_1/block_light_faces.tsv"
       --faces-source "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_occlusion.inc")
   endif()
-  foreach(name dimension poi portal engine fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity player_spatial_grid item piston block_entity block_behaviours storage litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement pathfinder ai_framework mob_ai livestock_ai overworld_mobs_o1 overworld_mobs_o2 overworld_mobs_o3 nether_mobs piglin_ai end_mobs villager_ai redstone_components containers item_registry item_use entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt section_cache)
+  foreach(name dimension poi portal engine fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity player_spatial_grid item piston block_entity block_behaviours storage litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement pathfinder ai_framework mob_ai livestock_ai overworld_mobs_o1 overworld_mobs_o2 overworld_mobs_o3 nether_mobs piglin_ai end_mobs villager_ai redstone_components containers item_registry item_use item_behaviors entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt section_cache)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}_tests.cpp")
       add_executable(${name}_tests tests/${name}_tests.cpp)
       target_link_libraries(${name}_tests PRIVATE redstone_core redstone_allocator)
@@ -509,6 +517,9 @@ if(BUILD_TESTING)
       elseif(name STREQUAL "livestock_ai")
         add_test(NAME ${name} COMMAND ${name}_tests
                  "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
+      elseif(name STREQUAL "item_behaviors")
+        add_test(NAME ${name} COMMAND ${name}_tests
+                 "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
       else()
         add_test(NAME ${name} COMMAND ${name}_tests)
       endif()
@@ -565,5 +576,9 @@ if(BUILD_TESTING)
   if(TARGET redstone_protocol AND TARGET livestock_ai_tests)
     target_link_libraries(livestock_ai_tests PRIVATE redstone_protocol)
     target_compile_definitions(livestock_ai_tests PRIVATE REDSTONE_HAVE_PROTOCOL=1)
+  endif()
+  if(TARGET redstone_protocol AND TARGET item_behaviors_tests)
+    target_link_libraries(item_behaviors_tests PRIVATE redstone_protocol)
+    target_compile_definitions(item_behaviors_tests PRIVATE REDSTONE_HAVE_PROTOCOL=1)
   endif()
 endif()

@@ -2,6 +2,7 @@
 #include "redstone/world/block/block.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/item/item.hpp"
+#include "redstone/world/item/potion.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -12,20 +13,6 @@ namespace {
 
 constexpr double kPotionGravity = 0.05;
 constexpr double kSplashRangeSq = 16.0;
-
-bool isUndeadForPotion(std::string_view typeName) noexcept {
-  if (typeName.rfind("minecraft:", 0) == 0) {
-    typeName.remove_prefix(10);
-  }
-  return typeName == "skeleton" || typeName == "stray" ||
-         typeName == "wither_skeleton" || typeName == "skeleton_horse" ||
-         typeName == "bogged" || typeName == "parched" ||
-         typeName == "zombie" || typeName == "drowned" ||
-         typeName == "husk" || typeName == "zombie_villager" ||
-         typeName == "zombified_piglin" || typeName == "zoglin" ||
-         typeName == "zombie_horse" || typeName == "zombie_nautilus" ||
-         typeName == "wither" || typeName == "phantom";
-}
 
 bool isAffectedByPotionEntity(const LivingEntity &living) noexcept {
   return living.typeName() != "minecraft:armor_stand";
@@ -89,8 +76,21 @@ void ThrownPotion::applyFromItemComponents() {
   if (pid.empty()) {
     return;
   }
+  if (const PotionDef *def = potionByName(pid)) {
+    if (def->isWater()) {
+      isWater_ = true;
+      effects_.clear();
+    } else {
+      isWater_ = false;
+      effects_.assign(def->effects.begin(), def->effects.end());
+    }
+    return;
+  }
   if (pid == "minecraft:water" || pid == "water") {
     isWater_ = true;
+    effects_.clear();
+  } else {
+    isWater_ = false;
     effects_.clear();
   }
 }
@@ -191,42 +191,23 @@ void ThrownPotion::applySplash(World &world, Entity *directHit) {
       if (scale <= 0.0) {
         continue;
       }
-      const bool inverted = living->isInvertedHealAndHarm() ||
-                            isUndeadForPotion(living->typeName());
-      for (const MobEffectInstance &effect : effects_) {
-        if (effect.effect == MobEffectId::InstantHealth ||
-            effect.effect == MobEffectId::InstantDamage) {
-          const bool isHarm = (effect.effect == MobEffectId::InstantDamage);
-          if (isHarm == inverted) {
-            const int amount = static_cast<int>(
-                scale * static_cast<double>(4 << effect.amplifier) + 0.5);
-            living->heal(static_cast<float>(std::max(amount, 0)));
-          } else {
-            const int amount = static_cast<int>(
-                scale * static_cast<double>(6 << effect.amplifier) + 0.5);
-            if (amount > 0) {
-              living->hurtServer(
-                  world,
-                  DamageSource::fromKind(DamageKind::Magic, owner, this),
-                  static_cast<float>(amount));
-            }
-          }
-        } else if (mobEffectDef(effect.effect).instantaneous) {
-          living->addEffect(effect, owner);
-        } else {
-          const int scaledDuration =
-              effect.isInfiniteDuration()
-                  ? MobEffectInstance::kInfiniteDuration
-                  : static_cast<int>(
-                        scale * static_cast<double>(effect.duration) + 0.5);
-          if (effect.isInfiniteDuration() || scaledDuration > 20) {
-            MobEffectInstance scaled(effect.effect, scaledDuration,
-                                     effect.amplifier, effect.ambient,
-                                     effect.visible, effect.showIcon);
-            living->addEffect(std::move(scaled), owner);
-          }
+      // Deduplicate exact (effect, duration, amplifier) entries in case both
+      // item components and manual addEffect() populated the same effect.
+      std::vector<MobEffectInstance> uniqueEffects;
+      uniqueEffects.reserve(effects_.size());
+      for (const MobEffectInstance &eff : effects_) {
+        const bool dup = std::any_of(
+            uniqueEffects.begin(), uniqueEffects.end(),
+            [&](const MobEffectInstance &prev) {
+              return prev.effect == eff.effect &&
+                     prev.duration == eff.duration &&
+                     prev.amplifier == eff.amplifier;
+            });
+        if (!dup) {
+          uniqueEffects.push_back(eff);
         }
       }
+      applyPotionEffects(world, *living, uniqueEffects, this, owner, scale);
     }
   }
 }

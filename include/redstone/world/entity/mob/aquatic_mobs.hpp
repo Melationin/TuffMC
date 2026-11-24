@@ -36,6 +36,7 @@ public:
   void tick(World &world) override;
   void aiStep(World &world) override;
   void travel(World &world, Vec3 input) override;
+  bool interact(World &world, ServerPlayer &player) override;
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;

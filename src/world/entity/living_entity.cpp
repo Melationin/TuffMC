@@ -98,6 +98,32 @@ bool shouldApplyPeriodicEffect(MobEffectId id, int duration, int amplifier) {
   return interval <= 0 || (duration % interval) == 0;
 }
 
+bool checkTotemDeathProtection(LivingEntity &self, World &world,
+                               const DamageSource &source) {
+  if (source.bypassesInvulnerability)
+    return false;
+  for (EquipmentSlot slot : {EquipmentSlot::MainHand, EquipmentSlot::OffHand}) {
+    const ItemStack &held = self.getItemBySlot(slot);
+    if (!held.empty() && held.id == "minecraft:totem_of_undying") {
+      ItemStack updated = held;
+      --updated.count;
+      self.setItemSlot(slot,
+                       updated.count > 0 ? std::move(updated) : ItemStack{});
+      self.setHealth(1.0f);
+      self.removeAllEffects();
+      self.addEffect(MobEffectInstance{MobEffectId::Regeneration, 900, 1},
+                     &self);
+      self.addEffect(MobEffectInstance{MobEffectId::Absorption, 100, 1},
+                     &self);
+      self.addEffect(MobEffectInstance{MobEffectId::FireResistance, 800, 0},
+                     &self);
+      world.broadcastEntityEvent(self, 35);
+      return true;
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
@@ -257,6 +283,10 @@ bool LivingEntity::addEffect(MobEffectInstance instance, Entity *source) {
     activeEffects_.emplace(id, std::move(instance));
     addMobEffectAttributeModifiers(id, attributes_, amp);
     refreshDirtyAttributes();
+    if (id == MobEffectId::Absorption) {
+      setAbsorptionAmount(
+          std::max(absorptionAmount_, static_cast<float>(4 * (1 + amp))));
+    }
     return true;
   }
   if (it->second.update(instance)) {
@@ -264,6 +294,11 @@ bool LivingEntity::addEffect(MobEffectInstance instance, Entity *source) {
     addMobEffectAttributeModifiers(it->second.effect, attributes_,
                                    it->second.amplifier);
     refreshDirtyAttributes();
+    if (it->second.effect == MobEffectId::Absorption) {
+      setAbsorptionAmount(std::max(
+          absorptionAmount_,
+          static_cast<float>(4 * (1 + it->second.amplifier))));
+    }
     return true;
   }
   return false;
@@ -841,8 +876,10 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
     }
   }
 
-  if (isDeadOrDying())
-    die(world, source);
+  if (isDeadOrDying()) {
+    if (!checkTotemDeathProtection(*this, world, source))
+      die(world, source);
+  }
 
   return !wasBlocked || damage > 0.0f;
 }

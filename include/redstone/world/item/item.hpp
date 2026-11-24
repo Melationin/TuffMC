@@ -33,11 +33,22 @@ struct ItemBehaviours {
   using UseFn = ItemUseResult (*)(World &world, const Item &item,
                                   ItemStack &stack,
                                   const ItemUseParams &params);
-  // TODO: extend with FinishUsingItemFn / ReleaseUsingFn /
-  // InteractLivingEntityFn / MineBlockFn as remaining vanilla item subclasses
-  // are implemented.
+  using InteractLivingEntityFn = ItemUseResult (*)(World &world,
+                                                   const Item &item,
+                                                   ItemStack &stack,
+                                                   ServerPlayer &player,
+                                                   LivingEntity &target,
+                                                   bool creative);
+  using ReleaseUsingFn = ItemUseResult (*)(World &world, const Item &item,
+                                           ItemStack &stack,
+                                           const ItemUseParams &params,
+                                           int useTicks);
+  // TODO: extend with FinishUsingItemFn / MineBlockFn as remaining vanilla
+  // item subclasses are implemented.
   UseOnFn useOn = nullptr;
   UseFn use = nullptr;
+  InteractLivingEntityFn interactLivingEntity = nullptr;
+  ReleaseUsingFn releaseUsing = nullptr;
 };
 
 namespace detail {
@@ -307,6 +318,12 @@ public:
                       const ItemUseOnParams &params) const;
   ItemUseResult use(World &world, ItemStack &stack,
                     const ItemUseParams &params) const;
+  ItemUseResult interactLivingEntity(World &world, ItemStack &stack,
+                                     ServerPlayer &player,
+                                     LivingEntity &target,
+                                     bool creative = false) const;
+  ItemUseResult releaseUsing(World &world, ItemStack &stack,
+                             const ItemUseParams &params, int useTicks) const;
 
 private:
   friend void detail::bindItemBehaviours(Item &item);

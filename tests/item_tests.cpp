@@ -355,7 +355,8 @@ void testItemBehavioursDispatchTable() {
   assert(Items::STONE.behaviours().useOn == nullptr &&
          Items::STONE.behaviours().use == nullptr);
   assert(Items::BOW.behaviours().useOn == nullptr &&
-         Items::BOW.behaviours().use == nullptr);
+         Items::BOW.behaviours().use != nullptr &&
+         Items::BOW.behaviours().releaseUsing != nullptr);
   assert(Items::SHIELD.behaviours().useOn == nullptr &&
          Items::SHIELD.behaviours().use == nullptr);
 

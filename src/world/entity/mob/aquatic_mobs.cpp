@@ -9,6 +9,7 @@
 #include "redstone/world/entity/ai/util/random_pos.hpp"
 #include "redstone/world/entity/player.hpp"
 #include "redstone/world/fluid/fluid.hpp"
+#include "redstone/world/item/item.hpp"
 #include "redstone/world/level/engine.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
@@ -727,6 +728,47 @@ void AbstractFish::aiStep(World &world) {
     onGround = false;
   }
   WaterAnimal::aiStep(world);
+}
+
+bool AbstractFish::interact(World &world, ServerPlayer &player) {
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (!held.empty() && held.id == "minecraft:water_bucket" && isAlive()) {
+    std::string_view bucketId;
+    const std::string_view type = typeName();
+    if (type == "minecraft:cod")
+      bucketId = "minecraft:cod_bucket";
+    else if (type == "minecraft:salmon")
+      bucketId = "minecraft:salmon_bucket";
+    else if (type == "minecraft:tropical_fish")
+      bucketId = "minecraft:tropical_fish_bucket";
+    else if (type == "minecraft:pufferfish")
+      bucketId = "minecraft:pufferfish_bucket";
+    if (bucketId.empty())
+      return WaterAnimal::interact(world, player);
+
+    ItemStack bucket = itemStack(std::string(bucketId), 1);
+    if (customName().has_value() && !customName()->empty())
+      bucket = withItemCustomName(std::move(bucket), *customName());
+    if (player.creative) {
+      if (player.onItemPickup)
+        (void)player.onItemPickup(bucket);
+    } else {
+      ItemStack updated = held;
+      --updated.count;
+      if (updated.count <= 0) {
+        player.setItemSlot(EquipmentSlot::MainHand, std::move(bucket));
+      } else {
+        player.setItemSlot(EquipmentSlot::MainHand, std::move(updated));
+        const int accepted =
+            player.onItemPickup ? player.onItemPickup(bucket) : 0;
+        if (accepted <= 0)
+          world.spawnItemAt(player.position, bucket.id, bucket.count);
+      }
+    }
+    discard();
+    return true;
+  }
+  return WaterAnimal::interact(world, player);
 }
 
 void AbstractFish::syncDataFields() {

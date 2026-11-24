@@ -27,9 +27,10 @@ void Session::creativeSlot(Reader &in) {
       if (size < 0)
         throw ProtocolError("invalid component size");
       auto rawBytes = in.raw(size);
-      // Decode simple primitive 26.1 DataComponents IDs (DataComponents.java):
+      // Decode 26.1 DataComponents IDs (DataComponents.java):
       // 1=max_stack_size (VarInt), 2=max_damage (VarInt), 3=damage (VarInt),
-      // 4=unbreakable (Unit), 19=repair_cost (VarInt), 44=dyed_color (i32).
+      // 4=unbreakable (Unit), 6=custom_name (Component NBT),
+      // 19=repair_cost (VarInt), 44=dyed_color (i32), 51=potion_contents.
       try {
         Reader cr{rawBytes};
         if (compId == 1) {
@@ -49,12 +50,65 @@ void Session::creativeSlot(Reader &in) {
             hasUnsupportedComponent = true;
           else
             compData.unbreakable = true;
+        } else if (compId == 6) {
+          const std::uint8_t tagType = cr.u8();
+          if (tagType == 8) {
+            const std::uint16_t len = static_cast<std::uint16_t>(cr.i16());
+            const auto strBytes = cr.raw(len);
+            compData.customName = std::string(
+                reinterpret_cast<const char *>(strBytes.data()),
+                strBytes.size());
+            if (!cr.empty())
+              hasUnsupportedComponent = true;
+          } else if (tagType == 10) {
+            const auto rest = cr.raw(cr.remaining());
+            Bytes wrapped;
+            wrapped.reserve(rest.size() + 3);
+            wrapped.push_back(10);
+            wrapped.push_back(0);
+            wrapped.push_back(0);
+            wrapped.insert(wrapped.end(), rest.begin(), rest.end());
+            const nbt::Tag root = nbt::parse(wrapped);
+            const nbt::Tag *textTag = root.get("text");
+            if (textTag && textTag->type == 8 && root.compound.size() == 1)
+              compData.customName = textTag->text;
+            else
+              hasUnsupportedComponent = true;
+          } else {
+            hasUnsupportedComponent = true;
+          }
         } else if (compId == 19) {
           compData.repairCost = std::max(0, cr.varInt());
           if (!cr.empty())
             hasUnsupportedComponent = true;
         } else if (compId == 44) {
           compData.dyedColor = static_cast<std::uint32_t>(cr.i32());
+          if (!cr.empty())
+            hasUnsupportedComponent = true;
+        } else if (compId == 51) {
+          const bool hasPotion = cr.bool_();
+          if (hasPotion) {
+            const int potId = cr.varInt();
+            if (const PotionDef *def = potionByRegistryId(potId))
+              compData.potionId = std::string(def->name);
+            else
+              hasUnsupportedComponent = true;
+          }
+          const bool hasCustomColor = cr.bool_();
+          if (hasCustomColor) {
+            (void)cr.i32();
+            hasUnsupportedComponent = true;
+          }
+          const int customEffectCount = cr.varInt();
+          if (customEffectCount != 0) {
+            hasUnsupportedComponent = true;
+          } else {
+            const bool hasCustomName = cr.bool_();
+            if (hasCustomName) {
+              (void)cr.string();
+              hasUnsupportedComponent = true;
+            }
+          }
           if (!cr.empty())
             hasUnsupportedComponent = true;
         } else {
@@ -79,7 +133,9 @@ void Session::creativeSlot(Reader &in) {
   }
   if (!in.empty())
     throw ProtocolError("trailing creative slot data");
-  if (slot >= 36 && slot <= 44)
+  if (slot >= 5 && slot <= 8)
+    setSlot(39 - (slot - 5), item);
+  else if (slot >= 36 && slot <= 44)
     setSlot(slot - 36, item);
   else if (slot >= 9 && slot <= 35)
     setSlot(slot, item);
@@ -94,6 +150,33 @@ void Session::creativeSlot(Reader &in) {
     }
   }
 }
+std::optional<ItemStack> Session::findOrConsumeArrow(bool consume) {
+  auto isArrow = [](std::string_view id) {
+    return id == "minecraft:arrow" || id == "minecraft:spectral_arrow" ||
+           id == "minecraft:tipped_arrow";
+  };
+  auto checkSlot = [&](int slotIdx) -> std::optional<ItemStack> {
+    const ItemStack &s = inventory_[slotIdx];
+    if (s.empty() || !isArrow(s.id))
+      return std::nullopt;
+    ItemStack single = s;
+    single.count = 1;
+    if (consume) {
+      ItemStack next = s;
+      --next.count;
+      setSlot(slotIdx, next.count > 0 ? std::move(next) : ItemStack{});
+    }
+    return single;
+  };
+  if (auto found = checkSlot(40))
+    return found;
+  for (int i = 0; i <= 35; ++i) {
+    if (auto found = checkSlot(i))
+      return found;
+  }
+  return std::nullopt;
+}
+
 void Session::playerAction(Reader &in) {
   const int action = in.varInt();
   const Pos p = in.position();
@@ -117,11 +200,44 @@ void Session::playerAction(Reader &in) {
     }
     sendBlockUpdate(p);
     acknowledge(sequence);
+  } else if (action == 5) {
+    if (activeUse_) {
+      const ActiveItemUse active = *activeUse_;
+      activeUse_.reset();
+      if (!teleportPending_ && active.handSlot >= 0 &&
+          active.handSlot < static_cast<int>(inventory_.size())) {
+        ItemStack held = inventory_[active.handSlot];
+        if (!held.empty() && held.id == active.itemId) {
+          const int useTicks = static_cast<int>(
+              std::max<std::int64_t>(0, world_->gameTime() - active.startTick));
+          ItemUseParams params;
+          params.eyePos = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
+          params.yaw = yaw_;
+          params.pitch = pitch_;
+          params.creative = !playerEntity_ || playerEntity_->creative;
+          params.sneaking = sneaking_;
+          params.reach = 5.0;
+          params.player = playerEntity_.get();
+          params.findOrConsumeProjectile = [&](bool consume) {
+            return findOrConsumeArrow(consume);
+          };
+          ItemStack updated = held;
+          const ItemUseResult res =
+              releaseUsingItem(*world_, updated, params, useTicks);
+          if (res.consumesAction() && updated != held) {
+            setSlot(active.handSlot, std::move(updated));
+          }
+        }
+      }
+    }
   } else if (action == 6) {
+    activeUse_.reset();
     const auto held = inventory_[selectedSlot_];
     setSlot(selectedSlot_, inventory_[40]);
     setSlot(40, held);
   } else if (action == 3 || action == 4) {
+    if (activeUse_ && activeUse_->handSlot == selectedSlot_)
+      activeUse_.reset();
     auto item = inventory_[selectedSlot_];
     if (!item.empty() && !teleportPending_ &&
         world_->isChunkLoaded(chunkCoord(position_.x),
@@ -314,11 +430,58 @@ void Session::useItem(Reader &in) {
         }
       }
     };
+    params.findOrConsumeProjectile = [&](bool consume) {
+      return findOrConsumeArrow(consume);
+    };
+    params.swapEquipment = [&](EquipSlotKind kind, const ItemStack &newItem)
+        -> std::optional<ItemStack> {
+      int invSlot = -1;
+      switch (kind) {
+      case EquipSlotKind::Feet:
+        invSlot = 36;
+        break;
+      case EquipSlotKind::Legs:
+        invSlot = 37;
+        break;
+      case EquipSlotKind::Chest:
+        invSlot = 38;
+        break;
+      case EquipSlotKind::Head:
+        invSlot = 39;
+        break;
+      default:
+        return std::nullopt;
+      }
+      ItemStack old = inventory_[invSlot];
+      setSlot(invSlot, newItem);
+      return old;
+    };
     ItemStack updated = held;
     const ItemUseResult res = useItemInAir(*world_, updated, params);
     if (res.consumesAction()) {
       if (updated != held)
         setSlot(handSlot, std::move(updated));
+      if (res.outcome == InteractionOutcome::Consume) {
+        const Item *heldDef = held.item();
+        if (heldDef &&
+            (heldDef->behavior() == ItemBehaviorKind::Bow ||
+             heldDef->behavior() == ItemBehaviorKind::Trident ||
+             (heldDef->behavior() == ItemBehaviorKind::Crossbow &&
+              (!held.components ||
+               held.components->chargedProjectiles.empty())))) {
+          activeUse_ = ActiveItemUse{handSlot, world_->gameTime(), held.id};
+        }
+      }
+    }
+    if (playerEntity_ && !playerEntity_->isRemoved() &&
+        (playerEntity_->position - position_).lengthSqr() > 1.0e-6) {
+      position_ = playerEntity_->position;
+      teleportPending_ = true;
+      ++pendingTeleportId_;
+      Writer tp;
+      tp.varInt(pendingTeleportId_);
+      positionPacket(tp, position_, {}, yaw_, pitch_);
+      send("player_position", std::move(tp));
     }
     for (Pos p : res.updatedBlocks)
       sendBlockUpdate(p);

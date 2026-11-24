@@ -290,7 +290,11 @@ void Entity::igniteForTicks(int ticks) {
 void Entity::igniteForSeconds(float seconds) {
   igniteForTicks(static_cast<int>(std::floor(seconds * 20.0f)));
 }
-void Entity::clearFire() { remainingFireTicks = std::min(0, remainingFireTicks); }
+void Entity::clearFire() {
+  remainingFireTicks = std::min(0, remainingFireTicks);
+  if (remainingFireTicks <= 0)
+    setSharedFlag(kFlagOnFire, false);
+}
 void Entity::lavaIgnite(World &world) {
   (void)world;
   if (!fireImmune())

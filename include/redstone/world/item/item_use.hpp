@@ -50,6 +50,11 @@ struct ItemUseParams {
   std::function<bool(Pos)> canInteract;
   // 可选创造模式装填容器物品发放回调（对应 ItemUtils.createFilledResult 创造分支）。
   std::function<void(const ItemStack &)> creativeGiveItem;
+  // 可选弹射物查找与消耗回调（供弓/弩使用：consume=false 仅检查可用性，consume=true 消耗 1 支箭并返回 1 数量副本）。
+  std::function<std::optional<ItemStack>(bool consume)> findOrConsumeProjectile;
+  // 可选护甲快捷穿戴回调（供会话层交换 36..39 装备栏槽位）；为空且 player 非空时直接经 player->getItemBySlot/setItemSlot 交换。
+  std::function<std::optional<ItemStack>(EquipSlotKind, const ItemStack &)>
+      swapEquipment;
 };
 
 // 物品交互执行结果：携带交互结果码、需通知客户端刷新的方块位置及新放置方块坐标。
@@ -79,20 +84,37 @@ BlockState applyItemBlockStateComponent(const ItemStack &stack,
 /// 若目标位置为受支持的铁轨方块，则在该铁轨上生成对应变种的矿车实体。
 bool placeMinecartOnRail(World &world, Pos railPos, std::string_view itemId);
 
+/// 将染料物品 ID（如 `"minecraft:red_dye"` 或 `"red_dye"`）映射为原版 26.1 `DyeColor` 序号（0=white..15=black）。
+std::optional<std::uint8_t> dyeColorIdFromItemName(std::string_view itemId);
+
 /// 评估对齐原版 26.1 的方块右键物品交互（涵盖 `AxeItem`、`ShovelItem`、`HoeItem`、
 /// `HoneycombItem`、`FlintAndSteelItem`、`FireChargeItem`、`BoneMealItem`、
-/// `SolidBucketItem`、`MinecartItem`、`ArmorStandItem`、`ItemFrameItem`、`EndCrystalItem`）。
+/// `SolidBucketItem`、`MinecartItem`、`ArmorStandItem`、`ItemFrameItem`、`EndCrystalItem`、
+/// `SpawnEggItem`、`ShearsItem`）。
 /// 通用 `BlockItem` 放置（如 `SolidBucket` 以外的方块）在返回 `outcome == Pass` 时
 /// 仍由调用方（如协议会话层）协同完成放置状态计算与方块设置。
 ItemUseResult useItemOnBlock(World &world, ItemStack &stack,
                              const ItemUseOnParams &params);
 
 /// 评估对齐原版 26.1 的手持右键物品使用（`use_item`）：涵盖 `BoatItem`、
-/// `PlaceOnWaterBlockItem`、`BucketItem`、`BottleItem`、可投掷投射物
-///（`snowball`、`egg`、`ender_pearl`、`experience_bottle`、`wind_charge`），
-/// 以及 `Food`/`Consumable` 的进食与饮用逻辑。
+/// `PlaceOnWaterBlockItem`、`BucketItem`、`MobBucketItem`、`MilkBucketItem`、`BottleItem`、
+/// `PotionItem`/`SplashPotionItem`、`SpawnEggItem`（水上生成）、`BowItem`/`CrossbowItem`/`TridentItem`、
+/// 可投掷投射物（`snowball`、`egg`、`ender_pearl`、`experience_bottle`、`wind_charge`）、
+/// 护甲快捷穿戴，以及 `Food`/`Consumable` 的进食与饮用逻辑。
 ItemUseResult useItemInAir(World &world, ItemStack &stack,
                            const ItemUseParams &params);
+
+/// 评估对齐原版 26.1 的物品对生物实体右键交互（`interactLivingEntity`）：
+/// 涵盖 `SpawnEggItem`（生成幼体）、`DyeItem`（绵羊染色）、`NameTagItem`（命名）与 `ShearsItem`（剪毛/剪南瓜）。
+ItemUseResult interactItemOnLivingEntity(World &world, ItemStack &stack,
+                                         ServerPlayer &player,
+                                         LivingEntity &target,
+                                         bool creative = false);
+
+/// 评估对齐原版 26.1 的松开蓄力物品逻辑（`releaseUsing`）：
+/// 涵盖 `BowItem`、`CrossbowItem` 与 `TridentItem`。
+ItemUseResult releaseUsingItem(World &world, ItemStack &stack,
+                               const ItemUseParams &params, int useTicks);
 
 /// 应用即时或蓄力完成后的食物消耗效果（更新 `FoodData` 并处理 `use_remainder` 返还容器）。
 InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,

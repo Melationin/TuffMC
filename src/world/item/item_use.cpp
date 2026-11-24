@@ -1,4 +1,5 @@
 #include "redstone/world/item/item_use.hpp"
+#include "redstone/world/item/potion.hpp"
 #include "redstone/world/block/block_tags.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/fluid/fluid_flow.hpp"
@@ -880,14 +881,13 @@ ItemUseResult emptyBucketUse(World &world, const Item &, ItemStack &stack,
 }
 
 template <bool IsLava>
-ItemUseResult fluidBucketUse(World &world, const Item &, ItemStack &stack,
-                             const ItemUseParams &params) {
-  ItemUseResult result;
+bool tryPlaceFluidBucket(World &world, const ItemUseParams &params,
+                         ItemUseResult &result, Pos &outPlacedPos) {
   const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
                              params.reach, FluidClipMode::None,
                              params.canVisitBlock);
   if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
-    return result;
+    return false;
   constexpr bool isWater = !IsLava;
   const BlockState clickedState = world.getBlock(hit.pos);
   const Pos initialPos = (isWater && clickedState.block().isLiquidContainer())
@@ -909,6 +909,7 @@ ItemUseResult fluidBucketUse(World &world, const Item &, ItemStack &stack,
         s.block().isWaterloggedHost()) {
       placeLiquid(world, p, s, fluidStateOf(Blocks::WATER.defaultState()));
       result.updatedBlocks.push_back(p);
+      outPlacedPos = p;
       return true;
     }
     if (!s.isAir() && mayReplace && !isLiquidBlock(s))
@@ -917,8 +918,10 @@ ItemUseResult fluidBucketUse(World &world, const Item &, ItemStack &stack,
         (isWater ? Blocks::WATER : Blocks::LAVA).defaultState();
     const bool ok =
         world.setBlock(p, fluidBlock, 11) || fluidStateOf(s).isSource();
-    if (ok)
+    if (ok) {
       result.updatedBlocks.push_back(p);
+      outPlacedPos = p;
+    }
     return ok;
   };
   const bool emptied = tryEmpty(tryEmpty, initialPos, true);
@@ -926,7 +929,15 @@ ItemUseResult fluidBucketUse(World &world, const Item &, ItemStack &stack,
                 hit.pos) == result.updatedBlocks.end()) {
     result.updatedBlocks.push_back(hit.pos);
   }
-  if (emptied) {
+  return emptied;
+}
+
+template <bool IsLava>
+ItemUseResult fluidBucketUse(World &world, const Item &, ItemStack &stack,
+                             const ItemUseParams &params) {
+  ItemUseResult result;
+  Pos placedPos{};
+  if (tryPlaceFluidBucket<IsLava>(world, params, result, placedPos)) {
     consumeOrGiveRemainder(world, stack, params.player, params.creative,
                            "minecraft:bucket");
     result.outcome = InteractionOutcome::Success;
@@ -934,6 +945,665 @@ ItemUseResult fluidBucketUse(World &world, const Item &, ItemStack &stack,
   }
   result.outcome = InteractionOutcome::Fail;
   return result;
+}
+
+double computeSpawnEggYOffset(World &world, Pos spawnPos, bool movedUp,
+                              const EntityDimensions &dims) {
+  const Aabb queryBox{
+      static_cast<double>(spawnPos.x),
+      static_cast<double>(spawnPos.y) - (movedUp ? 1.0 : 0.0),
+      static_cast<double>(spawnPos.z),
+      static_cast<double>(spawnPos.x) + 1.0,
+      static_cast<double>(spawnPos.y) + 1.0,
+      static_cast<double>(spawnPos.z) + 1.0};
+  std::vector<ShapeBox> boxes;
+  world.collectCollisionBoxes(queryBox, boxes);
+  const Aabb entityBox = dims.makeBoundingBox(
+      {spawnPos.x + 0.5, static_cast<double>(spawnPos.y) + 1.0,
+       spawnPos.z + 0.5});
+  double dy = movedUp ? -2.0 : -1.0;
+  for (const ShapeBox &b : boxes) {
+    if (entityBox.maxX - 1.0e-7 > b.x0 && entityBox.minX + 1.0e-7 < b.x1 &&
+        entityBox.maxZ - 1.0e-7 > b.z0 && entityBox.minZ + 1.0e-7 < b.z1 &&
+        entityBox.minY >= b.y1 - 1.0e-7) {
+      dy = std::max(dy, b.y1 - entityBox.minY);
+    }
+  }
+  return 1.0 + dy;
+}
+
+bool spawnMobFromEgg(World &world, std::string_view typeId,
+                     const ItemStack &stack, Vec3 spawnPos, bool creative,
+                     ItemStack &mutStack) {
+  if (!canCreateEntityById(typeId))
+    return false;
+  if (const EntityType *et = entityType(std::string(typeId));
+      et && !et->allowedInPeaceful && world.difficulty == Difficulty::Peaceful) {
+    return false;
+  }
+  auto entity = createEntityById(world, typeId, spawnPos);
+  if (!entity)
+    return false;
+  const float randomYaw = wrapDegreesF(world.random.nextFloat() * 360.0f);
+  entity->yaw = randomYaw;
+  entity->pitch = 0.0f;
+  if (auto *living = dynamic_cast<LivingEntity *>(entity.get())) {
+    living->yHeadRot = randomYaw;
+    living->yBodyRot = randomYaw;
+    living->yHeadRotO = randomYaw;
+    living->yBodyRotO = randomYaw;
+  }
+  if (stack.components && stack.components->customName &&
+      !stack.components->customName->empty()) {
+    entity->setCustomName(*stack.components->customName);
+  }
+  if (auto *mob = dynamic_cast<Mob *>(entity.get())) {
+    mob->finalizeSpawn(world.random, 0.0f, {}, EntitySpawnReason::SpawnItemUse);
+  }
+  world.addEntity(std::move(entity));
+  shrinkOne(mutStack, creative);
+  return true;
+}
+
+ItemUseResult spawnEggUseOn(World &world, const Item &item, ItemStack &stack,
+                            const ItemUseOnParams &params) {
+  ItemUseResult result;
+  const std::string_view typeId = item.spawnEntityType();
+  if (!canCreateEntityById(typeId)) {
+    // TODO: unsupported mob type in SpawnEggItem::useOn.
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const BlockState clickedState = world.getBlock(params.clickedPos);
+  const bool emptyShape =
+      collisionShape(world, params.clickedPos, clickedState).empty();
+  const Pos target =
+      emptyShape ? params.clickedPos : params.clickedPos.relative(params.clickedFace);
+  if (!world.isLoaded(target)) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const bool movedUp =
+      (target != params.clickedPos) && (params.clickedFace == Direction::Up);
+  const EntityType *et = entityType(std::string(typeId));
+  const EntityDimensions dims =
+      et ? et->dimensions() : EntityDimensions{0.6f, 1.8f, 1.53f, false};
+  const double yOff = computeSpawnEggYOffset(world, target, movedUp, dims);
+  const Vec3 spawnPos{target.x + 0.5, static_cast<double>(target.y) + yOff,
+                      target.z + 0.5};
+  if (!spawnMobFromEgg(world, typeId, stack, spawnPos, params.creative, stack)) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  result.outcome = InteractionOutcome::Success;
+  result.placedPos = target;
+  return result;
+}
+
+ItemUseResult spawnEggUse(World &world, const Item &item, ItemStack &stack,
+                          const ItemUseParams &params) {
+  ItemUseResult result;
+  const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
+                             params.reach, FluidClipMode::SourceOnly,
+                             params.canVisitBlock);
+  if (!hit.hit)
+    return result;
+  const BlockState hitState = world.getBlock(hit.pos);
+  const FluidState fs = fluidStateOf(hitState);
+  if (fs.isEmpty() || !Fluids::water().isSame(fs.getType()))
+    return result;
+  if (params.canInteract && !params.canInteract(hit.pos)) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const std::string_view typeId = item.spawnEntityType();
+  if (!canCreateEntityById(typeId)) {
+    // TODO: unsupported mob type in SpawnEggItem::use.
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const Vec3 spawnPos{hit.pos.x + 0.5, static_cast<double>(hit.pos.y),
+                      hit.pos.z + 0.5};
+  if (!spawnMobFromEgg(world, typeId, stack, spawnPos, params.creative, stack)) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  result.outcome = InteractionOutcome::Success;
+  result.placedPos = hit.pos;
+  return result;
+}
+
+ItemUseResult spawnEggInteractLivingEntity(World &world, const Item &item,
+                                           ItemStack &stack, ServerPlayer &,
+                                           LivingEntity &target,
+                                           bool creative) {
+  ItemUseResult result;
+  const std::string_view typeId = item.spawnEntityType();
+  if (target.typeName() != typeId || !canCreateEntityById(typeId))
+    return result;
+  const MobTypeSpec *spec = findMobTypeSpec(typeId);
+  if (!spec || (!spec->isAgeable() && !spec->hasSlot16BabyData() &&
+                !spec->isPiglin())) {
+    return result;
+  }
+  std::shared_ptr<Mob> mob;
+  if (auto *animal = dynamic_cast<Animal *>(&target)) {
+    if (auto *ageableTarget = dynamic_cast<AgeableMob *>(&target)) {
+      mob = animal->getBreedOffspring(world, *ageableTarget);
+    }
+  }
+  if (!mob) {
+    mob = std::dynamic_pointer_cast<Mob>(
+        createEntityById(world, typeId, target.position));
+  }
+  if (!mob)
+    return result;
+  mob->setPos(target.position);
+  mob->oldPosition = target.position;
+  if (auto *ageable = dynamic_cast<AgeableMob *>(mob.get())) {
+    ageable->setBaby(true);
+  } else {
+    mob->setBaby(true);
+  }
+  if (!mob->isBaby())
+    return result;
+  if (stack.components && stack.components->customName &&
+      !stack.components->customName->empty()) {
+    mob->setCustomName(*stack.components->customName);
+  }
+  world.addEntity(std::move(mob));
+  shrinkOne(stack, creative);
+  result.outcome = InteractionOutcome::Success;
+  return result;
+}
+
+ItemUseResult mobBucketUse(World &world, const Item &item, ItemStack &stack,
+                           const ItemUseParams &params) {
+  ItemUseResult result;
+  Pos placedPos{};
+  if (!tryPlaceFluidBucket<false>(world, params, result, placedPos)) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  const std::string_view typeId = item.spawnEntityType();
+  if (canCreateEntityById(typeId)) {
+    const Vec3 spawnPos{placedPos.x + 0.5, static_cast<double>(placedPos.y),
+                        placedPos.z + 0.5};
+    if (auto entity = createEntityById(world, typeId, spawnPos)) {
+      if (stack.components && stack.components->customName &&
+          !stack.components->customName->empty()) {
+        entity->setCustomName(*stack.components->customName);
+      }
+      if (auto *fish = dynamic_cast<AbstractFish *>(entity.get())) {
+        fish->setFromBucket(true);
+      }
+      if (auto *mob = dynamic_cast<Mob *>(entity.get())) {
+        mob->setPersistenceRequired();
+        mob->finalizeSpawn(world.random, 0.0f, {}, EntitySpawnReason::Bucket);
+      }
+      world.addEntity(std::move(entity));
+    }
+  } else {
+    // TODO: unsupported mob type in MobBucketItem (e.g. minecraft:tadpole).
+  }
+  consumeOrGiveRemainder(world, stack, params.player, params.creative,
+                         "minecraft:bucket");
+  result.outcome = InteractionOutcome::Success;
+  result.placedPos = placedPos;
+  return result;
+}
+
+ItemUseResult milkBucketUse(World &world, const Item &, ItemStack &stack,
+                            const ItemUseParams &params) {
+  if (params.player)
+    params.player->removeAllEffects();
+  consumeOrGiveRemainder(world, stack, params.player, params.creative,
+                         "minecraft:bucket");
+  ItemUseResult result;
+  result.outcome = InteractionOutcome::Success;
+  return result;
+}
+
+ItemUseResult potionUse(World &world, const Item &, ItemStack &stack,
+                        const ItemUseParams &params) {
+  const std::string_view pid =
+      (stack.components && !stack.components->potionId.empty())
+          ? std::string_view(stack.components->potionId)
+          : std::string_view("minecraft:water");
+  const PotionDef *def = potionByName(pid);
+  if (params.player && def) {
+    applyPotionEffects(world, *params.player, def->effects, params.player,
+                       params.player, 1.0);
+  }
+  consumeOrGiveRemainder(world, stack, params.player, params.creative,
+                         "minecraft:glass_bottle");
+  ItemUseResult result;
+  result.outcome = InteractionOutcome::Success;
+  return result;
+}
+
+ItemUseResult splashPotionUse(World &world, const Item &, ItemStack &stack,
+                              const ItemUseParams &params) {
+  ItemStack single = stack;
+  single.count = 1;
+  auto proj = std::make_shared<ThrownPotion>(std::move(single));
+  proj->syncDataFields();
+  if (params.player)
+    proj->setOwner(params.player);
+  proj->setPos(params.eyePos);
+  proj->shootFromRotation(world, params.pitch, params.yaw, -20.0f, 0.5f, 1.0f);
+  world.addEntity(std::move(proj));
+  shrinkOne(stack, params.creative);
+  ItemUseResult result;
+  result.outcome = InteractionOutcome::Success;
+  return result;
+}
+
+ItemUseResult lingeringPotionUse(World &, const Item &, ItemStack &,
+                                 const ItemUseParams &) {
+  // TODO: ThrownLingeringPotion / AreaEffectCloud entity.
+  ItemUseResult result;
+  result.outcome = InteractionOutcome::Fail;
+  return result;
+}
+
+ItemUseResult dyeInteractLivingEntity(World &, const Item &item,
+                                      ItemStack &stack, ServerPlayer &,
+                                      LivingEntity &target, bool creative) {
+  ItemUseResult result;
+  const auto color = dyeColorIdFromItemName(item.name());
+  if (!color)
+    return result;
+  if (auto *sheep = dynamic_cast<Sheep *>(&target)) {
+    if (sheep->isAlive() && !sheep->isSheared() && sheep->color() != *color) {
+      sheep->setColor(*color);
+      shrinkOne(stack, creative);
+      result.outcome = InteractionOutcome::Success;
+      return result;
+    }
+  }
+  return result;
+}
+
+ItemUseResult nameTagInteractLivingEntity(World &, const Item &,
+                                          ItemStack &stack, ServerPlayer &,
+                                          LivingEntity &target, bool creative) {
+  ItemUseResult result;
+  if (stack.components && stack.components->customName &&
+      !stack.components->customName->empty() && !target.isPlayer() &&
+      target.isAlive()) {
+    target.setCustomName(*stack.components->customName);
+    if (auto *mob = dynamic_cast<Mob *>(&target))
+      mob->setPersistenceRequired();
+    shrinkOne(stack, creative);
+    result.outcome = InteractionOutcome::Success;
+  }
+  return result;
+}
+
+ItemUseResult shearsUseOn(World &world, const Item &, ItemStack &stack,
+                          const ItemUseOnParams &params) {
+  ItemUseResult result;
+  const Pos pos = params.clickedPos;
+  const BlockState clickedState = world.getBlock(pos);
+  if (!clickedState.is(Blocks::PUMPKIN))
+    return result;
+  const Direction facing =
+      (params.clickedFace != Direction::Up &&
+       params.clickedFace != Direction::Down)
+          ? params.clickedFace
+          : opposite(params.horizontalFacing);
+  world.setBlock(
+      pos, Blocks::CARVED_PUMPKIN.defaultState().with("facing",
+                                                      directionName(facing)),
+      11);
+  const Pos step = Pos{}.relative(facing);
+  const Vec3 dropPos{pos.x + 0.5 + step.x * 0.65, pos.y + 0.1,
+                     pos.z + 0.5 + step.z * 0.65};
+  const Vec3 vel{0.05 * step.x + world.random.nextDouble() * 0.02, 0.05,
+                 0.05 * step.z + world.random.nextDouble() * 0.02};
+  auto drop = std::make_shared<ItemEntity>(
+      world, dropPos, itemStack("minecraft:pumpkin_seeds", 4), vel);
+  drop->pickupDelay = 10;
+  world.addEntity(std::move(drop));
+  hurtItemOne(stack, params.creative);
+  result.outcome = InteractionOutcome::Success;
+  result.updatedBlocks.push_back(pos);
+  return result;
+}
+
+ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
+                                         ItemStack &stack, ServerPlayer &,
+                                         LivingEntity &target, bool creative) {
+  ItemUseResult result;
+  if (auto *sheep = dynamic_cast<Sheep *>(&target)) {
+    if (sheep->isAlive() && !sheep->isSheared() && !sheep->isBaby()) {
+      sheep->setSheared(true);
+      const int dropCount = 1 + world.random.nextInt(3);
+      const std::string woolId(Sheep::woolItemNameForColor(sheep->color()));
+      const Vec3 spawnPos = sheep->position + Vec3{0.0, 0.5, 0.0};
+      for (int i = 0; i < dropCount; ++i) {
+        const Vec3 vel{
+            (world.random.nextFloat() - world.random.nextFloat()) * 0.1,
+            0.2 + world.random.nextFloat() * 0.05,
+            (world.random.nextFloat() - world.random.nextFloat()) * 0.1};
+        auto drop = std::make_shared<ItemEntity>(
+            world, spawnPos, itemStack(woolId, 1), vel);
+        drop->pickupDelay = 10;
+        world.addEntity(std::move(drop));
+      }
+      hurtItemOne(stack, creative);
+      result.outcome = InteractionOutcome::Success;
+    }
+    return result;
+  }
+  if (auto *golem = dynamic_cast<SnowGolem *>(&target)) {
+    if (golem->isAlive() && golem->hasPumpkin()) {
+      golem->setPumpkin(false);
+      world.spawnItemAt(golem->position + Vec3{0.0, golem->eyeHeight(), 0.0},
+                        "minecraft:carved_pumpkin", 1);
+      hurtItemOne(stack, creative);
+      result.outcome = InteractionOutcome::Success;
+    }
+    return result;
+  }
+  return result;
+}
+
+std::shared_ptr<AbstractArrow> createArrowForAmmo(const ItemStack &ammo) {
+  if (ammo.id == "minecraft:spectral_arrow") {
+    return std::make_shared<SpectralArrow>();
+  }
+  auto arrow = std::make_shared<Arrow>();
+  if (ammo.id == "minecraft:tipped_arrow" && ammo.components &&
+      !ammo.components->potionId.empty()) {
+    // TODO: Arrow effectColor & Water/TippedArrow potion metadata sync.
+    if (const PotionDef *def = potionByName(ammo.components->potionId)) {
+      for (const MobEffectInstance &eff : def->effects) {
+        if (mobEffectDef(eff.effect).instantaneous) {
+          arrow->addEffect(eff);
+        } else {
+          arrow->addEffect(MobEffectInstance{
+              eff.effect, std::max(1, eff.duration / 8), eff.amplifier,
+              eff.ambient, eff.visible, eff.showIcon});
+        }
+      }
+    }
+  }
+  return arrow;
+}
+
+ItemUseResult bowUse(World &, const Item &, ItemStack &,
+                     const ItemUseParams &params) {
+  ItemUseResult result;
+  if (params.creative || (params.findOrConsumeProjectile &&
+                          params.findOrConsumeProjectile(false).has_value())) {
+    result.outcome = InteractionOutcome::Consume;
+  } else {
+    result.outcome = InteractionOutcome::Fail;
+  }
+  return result;
+}
+
+ItemUseResult bowReleaseUsing(World &world, const Item &, ItemStack &stack,
+                              const ItemUseParams &params, int useTicks) {
+  ItemUseResult result;
+  const float f = static_cast<float>(useTicks) / 20.0f;
+  const float power = std::min(1.0f, (f * f + f * 2.0f) / 3.0f);
+  if (power < 0.1f)
+    return result;
+
+  const bool hasInfinity = stack.enchantmentLevel("minecraft:infinity") > 0;
+  std::optional<ItemStack> ammo;
+  if (params.findOrConsumeProjectile) {
+    ammo = params.findOrConsumeProjectile(false);
+    if (ammo && !ammo->empty()) {
+      const bool isRegularArrow = (ammo->id == "minecraft:arrow");
+      const bool skipConsume =
+          params.creative || (hasInfinity && isRegularArrow);
+      if (!skipConsume) {
+        ammo = params.findOrConsumeProjectile(true);
+      }
+    }
+  }
+  if ((!ammo || ammo->empty()) && params.creative) {
+    ammo = itemStack("minecraft:arrow", 1);
+  }
+  if (!ammo || ammo->empty())
+    return result;
+
+  const bool infiniteArrow =
+      params.creative || (hasInfinity && ammo->id == "minecraft:arrow");
+  auto arrow = createArrowForAmmo(*ammo);
+  if (params.player)
+    arrow->setOwner(params.player);
+  arrow->setPos(params.eyePos - Vec3{0.0, 0.1, 0.0});
+  arrow->shootFromRotation(world, params.pitch, params.yaw, 0.0f,
+                           power * 3.0f, 1.0f);
+  arrow->setCritArrow(power == 1.0f);
+  arrow->pickup = infiniteArrow ? AbstractArrow::Pickup::CreativeOnly
+                                : AbstractArrow::Pickup::Allowed;
+  world.addEntity(std::move(arrow));
+  hurtItemOne(stack, params.creative);
+  result.outcome = InteractionOutcome::Success;
+  return result;
+}
+
+ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
+                          const ItemUseParams &params) {
+  ItemUseResult result;
+  if (stack.components && !stack.components->chargedProjectiles.empty()) {
+    for (const ItemStack &projStack : stack.components->chargedProjectiles) {
+      if (projStack.id == "minecraft:firework_rocket") {
+        // TODO: FireworkRocketEntity for Crossbow firework projectile.
+        continue;
+      }
+      auto arrow = createArrowForAmmo(projStack);
+      if (params.player)
+        arrow->setOwner(params.player);
+      arrow->setPos(params.eyePos - Vec3{0.0, 0.1, 0.0});
+      arrow->shootFromRotation(world, params.pitch, params.yaw, 0.0f, 3.15f,
+                               1.0f);
+      arrow->setCritArrow(true);
+      arrow->pickup = params.creative ? AbstractArrow::Pickup::CreativeOnly
+                                      : AbstractArrow::Pickup::Allowed;
+      world.addEntity(std::move(arrow));
+    }
+    ItemComponentData comp = *stack.components;
+    comp.chargedProjectiles.clear();
+    stack = withItemComponents(std::move(stack), std::move(comp));
+    hurtItemOne(stack, params.creative);
+    result.outcome = InteractionOutcome::Consume;
+    return result;
+  }
+  if (params.creative || (params.findOrConsumeProjectile &&
+                          params.findOrConsumeProjectile(false).has_value())) {
+    result.outcome = InteractionOutcome::Consume;
+  } else {
+    result.outcome = InteractionOutcome::Fail;
+  }
+  return result;
+}
+
+ItemUseResult crossbowReleaseUsing(World &, const Item &, ItemStack &stack,
+                                   const ItemUseParams &params, int useTicks) {
+  ItemUseResult result;
+  constexpr int kDefaultCrossbowChargeTicks = 25;
+  const int quickCharge = stack.enchantmentLevel("minecraft:quick_charge");
+  const int chargeTicks = std::max(0, kDefaultCrossbowChargeTicks - 5 * quickCharge);
+  if (useTicks < chargeTicks ||
+      (stack.components && !stack.components->chargedProjectiles.empty())) {
+    return result;
+  }
+  std::optional<ItemStack> ammo;
+  if (params.findOrConsumeProjectile) {
+    ammo = params.findOrConsumeProjectile(!params.creative);
+  }
+  if ((!ammo || ammo->empty()) && params.creative) {
+    ammo = itemStack("minecraft:arrow", 1);
+  }
+  if (!ammo || ammo->empty())
+    return result;
+  ammo->count = 1;
+  ItemComponentData comp =
+      stack.components ? *stack.components : ItemComponentData{};
+  comp.chargedProjectiles.push_back(std::move(*ammo));
+  stack = withItemComponents(std::move(stack), std::move(comp));
+  result.outcome = InteractionOutcome::Success;
+  return result;
+}
+
+ItemUseResult tridentUse(World &, const Item &, ItemStack &stack,
+                         const ItemUseParams &) {
+  ItemUseResult result;
+  if (stack.isDamageableItem() && stack.damageValue() >= stack.maxDamage() - 1) {
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
+  result.outcome = InteractionOutcome::Consume;
+  return result;
+}
+
+ItemUseResult tridentReleaseUsing(World &world, const Item &, ItemStack &stack,
+                                  const ItemUseParams &params, int useTicks) {
+  ItemUseResult result;
+  if (useTicks < 10)
+    return result;
+  if (stack.isDamageableItem() && stack.damageValue() >= stack.maxDamage() - 1)
+    return result;
+  auto trident = std::make_shared<ThrownTrident>();
+  if (params.player)
+    trident->setOwner(params.player);
+  trident->setPos(params.eyePos);
+  trident->shootFromRotation(world, params.pitch, params.yaw, 0.0f, 2.5f, 1.0f);
+  trident->pickup = params.creative ? AbstractArrow::Pickup::CreativeOnly
+                                    : AbstractArrow::Pickup::Allowed;
+  trident->loyalty = static_cast<std::uint8_t>(
+      std::clamp(stack.enchantmentLevel("minecraft:loyalty"), 0, 255));
+  trident->foil = stack.components && !stack.components->enchantments.empty();
+  trident->syncDataFields();
+  hurtItemOne(stack, params.creative);
+  world.addEntity(std::move(trident));
+  shrinkOne(stack, params.creative);
+  result.outcome = InteractionOutcome::Success;
+  return result;
+}
+
+std::optional<EquipmentSlot> toHumanoidArmorSlot(EquipSlotKind kind) {
+  switch (kind) {
+  case EquipSlotKind::Feet:
+    return EquipmentSlot::Feet;
+  case EquipSlotKind::Legs:
+    return EquipmentSlot::Legs;
+  case EquipSlotKind::Chest:
+    return EquipmentSlot::Chest;
+  case EquipSlotKind::Head:
+    return EquipmentSlot::Head;
+  default:
+    return std::nullopt;
+  }
+}
+
+ItemUseResult equippableUse(World &world, const Item &item, ItemStack &stack,
+                            const ItemUseParams &params) {
+  ItemUseResult result;
+  const auto eqSlot = toHumanoidArmorSlot(item.equipSlot());
+  if (!eqSlot || stack.empty())
+    return result;
+  ItemStack singleItem = stack;
+  singleItem.count = 1;
+
+  auto giveOrDropOld = [&](const ItemStack &oldItem) {
+    if (oldItem.empty() || !params.player)
+      return;
+    const int accepted =
+        params.player->onItemPickup ? params.player->onItemPickup(oldItem) : 0;
+    if (accepted <= 0)
+      world.spawnItemAt(params.player->position, oldItem.id, oldItem.count);
+  };
+
+  if (params.swapEquipment) {
+    const auto oldItem = params.swapEquipment(item.equipSlot(), singleItem);
+    if (!oldItem) {
+      result.outcome = InteractionOutcome::Fail;
+      return result;
+    }
+    if (stack.count <= 1) {
+      if (!oldItem->empty() || !params.creative)
+        stack = *oldItem;
+    } else {
+      if (!params.creative)
+        --stack.count;
+      giveOrDropOld(*oldItem);
+    }
+    result.outcome = InteractionOutcome::Success;
+    return result;
+  }
+
+  if (params.player) {
+    ItemStack oldItem = params.player->getItemBySlot(*eqSlot);
+    if (singleItem.isSameItemSameComponents(oldItem)) {
+      result.outcome = InteractionOutcome::Fail;
+      return result;
+    }
+    params.player->setItemSlot(*eqSlot, singleItem);
+    if (stack.count <= 1) {
+      if (!oldItem.empty() || !params.creative)
+        stack = std::move(oldItem);
+    } else {
+      if (!params.creative)
+        --stack.count;
+      giveOrDropOld(oldItem);
+    }
+    result.outcome = InteractionOutcome::Success;
+    return result;
+  }
+  return result;
+}
+
+void applyChorusFruitTeleport(World &world, ServerPlayer &player) {
+  if (player.isPassenger())
+    player.stopRiding();
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    const double xx =
+        player.position.x + (world.random.nextDouble() - 0.5) * 16.0;
+    const double yy = std::clamp(
+        player.position.y + static_cast<double>(world.random.nextInt(16) - 8),
+        static_cast<double>(world.minY()),
+        static_cast<double>(world.maxY() - 1));
+    const double zz =
+        player.position.z + (world.random.nextDouble() - 0.5) * 16.0;
+    Pos pos{static_cast<int>(std::floor(xx)), static_cast<int>(std::floor(yy)),
+            static_cast<int>(std::floor(zz))};
+    if (!world.isLoaded(pos))
+      continue;
+    double y = yy;
+    bool landed = false;
+    while (!landed && pos.y > world.minY()) {
+      const Pos below = pos.relative(Direction::Down);
+      if (!world.isLoaded(below))
+        break;
+      if (blocksMotion(world.getBlock(below))) {
+        landed = true;
+      } else {
+        y -= 1.0;
+        pos = below;
+      }
+    }
+    if (!landed)
+      continue;
+    const Aabb destBox =
+        player.getDimensions(player.pose()).makeBoundingBox({xx, y, zz});
+    if (world.noCollision(&player, destBox) &&
+        !world.containsAnyLiquid(destBox)) {
+      const Vec3 prevPos = player.position;
+      player.setPos({xx, y, zz});
+      world.synchronizeEntityAfterMove(player, prevPos);
+      player.resetFallDistance();
+      world.broadcastEntityEvent(player, 46);
+      break;
+    }
+  }
 }
 
 ItemUseResult foodItemUse(World &world, const Item &, ItemStack &stack,
@@ -1031,6 +1701,46 @@ void bindItemBehaviours(Item &item) {
   case ItemBehaviorKind::SolidBucket:
     b.useOn = &solidBucketUseOn;
     break;
+  case ItemBehaviorKind::Shears:
+    b.useOn = &shearsUseOn;
+    b.interactLivingEntity = &shearsInteractLivingEntity;
+    break;
+  case ItemBehaviorKind::SpawnEgg:
+    b.useOn = &spawnEggUseOn;
+    b.use = &spawnEggUse;
+    b.interactLivingEntity = &spawnEggInteractLivingEntity;
+    break;
+  case ItemBehaviorKind::MobBucket:
+    b.use = &mobBucketUse;
+    break;
+  case ItemBehaviorKind::Dye:
+    b.interactLivingEntity = &dyeInteractLivingEntity;
+    break;
+  case ItemBehaviorKind::NameTag:
+    b.interactLivingEntity = &nameTagInteractLivingEntity;
+    break;
+  case ItemBehaviorKind::Bow:
+    b.use = &bowUse;
+    b.releaseUsing = &bowReleaseUsing;
+    break;
+  case ItemBehaviorKind::Crossbow:
+    b.use = &crossbowUse;
+    b.releaseUsing = &crossbowReleaseUsing;
+    break;
+  case ItemBehaviorKind::Trident:
+    b.use = &tridentUse;
+    b.releaseUsing = &tridentReleaseUsing;
+    break;
+  case ItemBehaviorKind::Potion:
+  case ItemBehaviorKind::SplashPotion:
+  case ItemBehaviorKind::LingeringPotion:
+    if (&item == &Items::POTION)
+      b.use = &potionUse;
+    else if (&item == &Items::SPLASH_POTION)
+      b.use = &splashPotionUse;
+    else if (&item == &Items::LINGERING_POTION)
+      b.use = &lingeringPotionUse;
+    break;
 
   case ItemBehaviorKind::Boat:
     b.use = &boatUse;
@@ -1070,10 +1780,8 @@ void bindItemBehaviours(Item &item) {
     break;
 
   default:
-    // TODO: BowItem / CrossbowItem / TridentItem draw/release, ShieldItem
-    // block, SpyglassItem / BrushItem / FishingRodItem / InstrumentItem
-    // continuous use, SpawnEggItem / DyeItem / Potion / FireworkRocket /
-    // MobBucketItem / MilkBucketItem.
+    // TODO: ShieldItem block, SpyglassItem / BrushItem / FishingRodItem /
+    // InstrumentItem continuous use, FireworkRocketItem.
     break;
   }
 
@@ -1081,6 +1789,15 @@ void bindItemBehaviours(Item &item) {
   // as Block; bind water-surface placement directly by item identity.
   if (&item == &Items::LILY_PAD || &item == &Items::FROGSPAWN)
     b.use = &placeOnWaterBlockUse;
+
+  // items_registry.inc classifies MILK_BUCKET as ItemBehaviorKind::Item.
+  if (&item == &Items::MILK_BUCKET)
+    b.use = &milkBucketUse;
+
+  if (!b.use && item.equipSwappable() &&
+      toHumanoidArmorSlot(item.equipSlot()).has_value()) {
+    b.use = &equippableUse;
+  }
 
   if (!b.use && item.isFood())
     b.use = &foodItemUse;
@@ -1091,6 +1808,34 @@ bool placeMinecartOnRail(World &world, Pos railPos, std::string_view itemId) {
   const Item *item = itemByName(itemId);
   return item &&
          placeMinecartEntityOnRail(world, railPos, item->spawnEntityType());
+}
+
+std::optional<std::uint8_t> dyeColorIdFromItemName(std::string_view itemId) {
+  if (itemId.rfind("minecraft:", 0) == 0)
+    itemId.remove_prefix(10);
+  static constexpr std::array<std::string_view, 16> kDyeNames{{
+      "white_dye",
+      "orange_dye",
+      "magenta_dye",
+      "light_blue_dye",
+      "yellow_dye",
+      "lime_dye",
+      "pink_dye",
+      "gray_dye",
+      "light_gray_dye",
+      "cyan_dye",
+      "purple_dye",
+      "blue_dye",
+      "brown_dye",
+      "green_dye",
+      "red_dye",
+      "black_dye",
+  }};
+  for (std::uint8_t i = 0; i < kDyeNames.size(); ++i) {
+    if (itemId == kDyeNames[i])
+      return i;
+  }
+  return std::nullopt;
 }
 
 ItemUseResult Item::useOn(World &world, ItemStack &stack,
@@ -1112,6 +1857,24 @@ ItemUseResult Item::use(World &world, ItemStack &stack,
   return behaviours_.use(world, *this, stack, params);
 }
 
+ItemUseResult Item::interactLivingEntity(World &world, ItemStack &stack,
+                                         ServerPlayer &player,
+                                         LivingEntity &target,
+                                         bool creative) const {
+  if (!behaviours_.interactLivingEntity)
+    return {};
+  return behaviours_.interactLivingEntity(world, *this, stack, player, target,
+                                          creative);
+}
+
+ItemUseResult Item::releaseUsing(World &world, ItemStack &stack,
+                                 const ItemUseParams &params,
+                                 int useTicks) const {
+  if (!behaviours_.releaseUsing)
+    return {};
+  return behaviours_.releaseUsing(world, *this, stack, params, useTicks);
+}
+
 ItemUseResult useItemOnBlock(World &world, ItemStack &stack,
                              const ItemUseOnParams &params) {
   if (stack.empty())
@@ -1124,6 +1887,8 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
                                    ServerPlayer *player, bool creative) {
   if (stack.empty())
     return InteractionOutcome::Pass;
+  if (player && player->cooldowns.isOnCooldown(stack.id))
+    return InteractionOutcome::Fail;
   const Item *item = stack.item();
   if (!item)
     return InteractionOutcome::Pass;
@@ -1134,6 +1899,52 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
     if (!creative && !item->canAlwaysEat() && !player->foodData.needsFood())
       return InteractionOutcome::Pass;
     player->foodData.add(item->nutrition(), item->saturation());
+  }
+  if (player) {
+    if (item == &Items::MILK_BUCKET) {
+      player->removeAllEffects();
+    } else if (item == &Items::GOLDEN_APPLE) {
+      player->addEffect(MobEffectInstance{MobEffectId::Regeneration, 100, 1},
+                        player);
+      player->addEffect(MobEffectInstance{MobEffectId::Absorption, 2400, 0},
+                        player);
+    } else if (item == &Items::ENCHANTED_GOLDEN_APPLE) {
+      player->addEffect(MobEffectInstance{MobEffectId::Regeneration, 400, 1},
+                        player);
+      player->addEffect(MobEffectInstance{MobEffectId::Resistance, 6000, 0},
+                        player);
+      player->addEffect(
+          MobEffectInstance{MobEffectId::FireResistance, 6000, 0}, player);
+      player->addEffect(MobEffectInstance{MobEffectId::Absorption, 2400, 3},
+                        player);
+    } else if (item == &Items::CHORUS_FRUIT) {
+      applyChorusFruitTeleport(world, *player);
+    } else if (item == &Items::HONEY_BOTTLE) {
+      player->removeEffect(MobEffectId::Poison);
+    } else if (item == &Items::ROTTEN_FLESH) {
+      if (world.random.nextFloat() < 0.8f) {
+        player->addEffect(MobEffectInstance{MobEffectId::Hunger, 600, 0},
+                          player);
+      }
+    } else if (item == &Items::SPIDER_EYE) {
+      player->addEffect(MobEffectInstance{MobEffectId::Poison, 100, 0}, player);
+    } else if (item == &Items::PUFFERFISH) {
+      player->addEffect(MobEffectInstance{MobEffectId::Poison, 1200, 1},
+                        player);
+      player->addEffect(MobEffectInstance{MobEffectId::Hunger, 300, 2}, player);
+      player->addEffect(MobEffectInstance{MobEffectId::Nausea, 300, 0}, player);
+    } else if (item == &Items::CHICKEN) {
+      if (world.random.nextFloat() < 0.3f) {
+        player->addEffect(MobEffectInstance{MobEffectId::Hunger, 600, 0},
+                          player);
+      }
+    } else if (item == &Items::POISONOUS_POTATO) {
+      if (world.random.nextFloat() < 0.6f) {
+        player->addEffect(MobEffectInstance{MobEffectId::Poison, 100, 0},
+                          player);
+      }
+    }
+    applyUseCooldown(*item, player);
   }
   consumeOrGiveRemainder(world, stack, player, creative,
                          item->useRemainderItem());
@@ -1146,6 +1957,26 @@ ItemUseResult useItemInAir(World &world, ItemStack &stack,
     return {};
   const Item *item = stack.item();
   return item ? item->use(world, stack, params) : ItemUseResult{};
+}
+
+ItemUseResult interactItemOnLivingEntity(World &world, ItemStack &stack,
+                                         ServerPlayer &player,
+                                         LivingEntity &target, bool creative) {
+  if (stack.empty())
+    return {};
+  const Item *item = stack.item();
+  return item ? item->interactLivingEntity(world, stack, player, target,
+                                           creative)
+              : ItemUseResult{};
+}
+
+ItemUseResult releaseUsingItem(World &world, ItemStack &stack,
+                               const ItemUseParams &params, int useTicks) {
+  if (stack.empty())
+    return {};
+  const Item *item = stack.item();
+  return item ? item->releaseUsing(world, stack, params, useTicks)
+              : ItemUseResult{};
 }
 
 } // namespace redstone

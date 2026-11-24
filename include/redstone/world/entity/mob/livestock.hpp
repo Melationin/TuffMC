@@ -28,12 +28,13 @@ protected:
 };
 
 /// 牛实体（覆盖 `minecraft:cow` 与 `minecraft:mooshroom`），对应原版 26.1 `AbstractCow.java` / `Cow.java`。
-// TODO: milking with `minecraft:bucket` -> `milk_bucket`, MushroomCow stew/shearing,
+// TODO: MushroomCow shearing/suspicious stew,
 // and 26.1 `CowVariant` / `CowSoundVariant` entity data serializers.
 class Cow : public Animal {
 public:
   explicit Cow(std::string_view typeId = "minecraft:cow");
 
+  bool interact(World &world, ServerPlayer &player) override;
   bool isFood(const ItemStack &stack) const override;
   std::shared_ptr<AgeableMob>
   getBreedOffspring(World &world, const AgeableMob &partner) override;

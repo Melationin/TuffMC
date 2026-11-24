@@ -1526,6 +1526,322 @@ ItemStack dispenseArmorStand(const DispenseSource &source, const Item &item,
                               "dispense_armor_stand");
 }
 
+ItemStack dispenseSpawnEgg(const DispenseSource &source, const Item &item,
+                           ItemStack stack) {
+  const Pos target = source.pos.relative(source.facing);
+  if (!source.world.isLoaded(target))
+    return stack;
+  const Vec3 spawnPos{target.x + 0.5, static_cast<double>(target.y),
+                      target.z + 0.5};
+  auto entity = createEntityById(source.world, item.spawnEntityType(), spawnPos);
+  if (!entity)
+    return stack;
+  const float yaw = directionToYaw(source.facing);
+  entity->yaw = yaw;
+  entity->oldYaw = yaw;
+  if (auto *mob = dynamic_cast<Mob *>(entity.get())) {
+    mob->yBodyRot = yaw;
+    mob->yBodyRotO = yaw;
+    mob->yHeadRot = yaw;
+    mob->yHeadRotO = yaw;
+    mob->finalizeSpawn(source.world, SpawnGroupData{},
+                       EntitySpawnReason::Dispenser);
+  }
+  if (stack.components && stack.components->customName)
+    entity->setCustomName(stack.components->customName);
+  source.world.addEntity(std::move(entity));
+  return consumeDispensedItem(source, item, std::move(stack),
+                              "dispense_spawn_egg");
+}
+
+ItemStack dispenseFireCharge(const DispenseSource &source, const Item &item,
+                             ItemStack stack) {
+  const Pos step = Pos{}.relative(source.facing);
+  const Vec3 spawnPos{source.pos.x + 0.5 + step.x,
+                      source.pos.y + 0.5 + step.y,
+                      source.pos.z + 0.5 + step.z};
+  const Vec3 dir{
+      randomTriangle(source.world.random, static_cast<double>(step.x),
+                     0.11485000000000001),
+      randomTriangle(source.world.random, static_cast<double>(step.y),
+                     0.11485000000000001),
+      randomTriangle(source.world.random, static_cast<double>(step.z),
+                     0.11485000000000001)};
+  auto fireball = std::make_shared<SmallFireball>();
+  fireball->setPos(spawnPos);
+  fireball->oldPosition = spawnPos;
+  fireball->setItem(stack);
+  fireball->assignDirectionalMovement(
+      dir, AbstractHurtingProjectile::kInitialAccelerationPower);
+  source.world.addEntity(std::move(fireball));
+  return consumeDispensedItem(source, item, std::move(stack),
+                              "dispense_fire_charge");
+}
+
+ItemStack dispenseSplashPotion(const DispenseSource &source, const Item &item,
+                               ItemStack stack) {
+  const Pos step = Pos{}.relative(source.facing);
+  const Vec3 spawnPos{source.pos.x + 0.5 + step.x * 0.7,
+                      source.pos.y + 0.5 + step.y * 0.7,
+                      source.pos.z + 0.5 + step.z * 0.7};
+  ItemStack single = stack;
+  single.count = 1;
+  auto proj = std::make_shared<ThrownPotion>(std::move(single));
+  proj->setPos(spawnPos);
+  proj->oldPosition = spawnPos;
+  proj->shoot(source.world, static_cast<double>(step.x),
+              static_cast<double>(step.y) + 0.1, static_cast<double>(step.z),
+              1.375f, 3.0f);
+  source.world.addEntity(std::move(proj));
+  return consumeDispensedItem(source, item, std::move(stack),
+                              "dispense_projectile");
+}
+
+ItemStack dispenseMobBucket(const DispenseSource &source, const Item &item,
+                            ItemStack stack) {
+  const Pos target = source.pos.relative(source.facing);
+  if (!tryPlaceFluidFromBucket(source.world, target, Fluids::water()))
+    return defaultDispenseItemBehavior(source, item, std::move(stack));
+  if (canCreateEntityById(item.spawnEntityType())) {
+    const Vec3 spawnPos{target.x + 0.5, static_cast<double>(target.y),
+                        target.z + 0.5};
+    if (auto entity =
+            createEntityById(source.world, item.spawnEntityType(), spawnPos)) {
+      const float yaw = directionToYaw(source.facing);
+      entity->yaw = yaw;
+      entity->oldYaw = yaw;
+      if (auto *fish = dynamic_cast<AbstractFish *>(entity.get()))
+        fish->setFromBucket(true);
+      if (auto *mob = dynamic_cast<Mob *>(entity.get())) {
+        mob->yBodyRot = yaw;
+        mob->yBodyRotO = yaw;
+        mob->yHeadRot = yaw;
+        mob->yHeadRotO = yaw;
+        mob->setPersistenceRequired();
+        mob->finalizeSpawn(source.world, SpawnGroupData{},
+                           EntitySpawnReason::Bucket);
+      }
+      if (stack.components && stack.components->customName)
+        entity->setCustomName(stack.components->customName);
+      source.world.addEntity(std::move(entity));
+    }
+  }
+  source.world.log.push_back({"dispense_bucket", source.pos, item.name()});
+  return consumeDispenseRemainder(source.world, source.pos, source.facing,
+                                  source.entity, std::move(stack),
+                                  itemStack(Items::BUCKET, 1));
+}
+
+ItemStack dispenseShears(const DispenseSource &source, const Item &,
+                         ItemStack stack) {
+  const Pos target = source.pos.relative(source.facing);
+  if (!source.world.isLoaded(target))
+    return stack;
+  const Aabb box{static_cast<double>(target.x), static_cast<double>(target.y),
+                 static_cast<double>(target.z), target.x + 1.0, target.y + 1.0,
+                 target.z + 1.0};
+  for (Entity *e : source.world.entitiesIn(box)) {
+    if (!e || e->isRemoved() || !e->isAlive() || e->isSpectator())
+      continue;
+    if (auto *sheep = dynamic_cast<Sheep *>(e)) {
+      if (!sheep->isSheared() && !sheep->isBaby()) {
+        sheep->setSheared(true);
+        const int dropCount = 1 + source.world.random.nextInt(3);
+        const std::string woolId(Sheep::woolItemNameForColor(sheep->color()));
+        const Vec3 dropPos = sheep->position + Vec3{0.0, 0.5, 0.0};
+        for (int i = 0; i < dropCount; ++i) {
+          const Vec3 vel{
+              (source.world.random.nextFloat() -
+               source.world.random.nextFloat()) *
+                  0.1,
+              0.2 + source.world.random.nextFloat() * 0.05,
+              (source.world.random.nextFloat() -
+               source.world.random.nextFloat()) *
+                  0.1};
+          auto drop = std::make_shared<ItemEntity>(
+              source.world, dropPos, itemStack(woolId, 1), vel);
+          drop->pickupDelay = 10;
+          source.world.addEntity(std::move(drop));
+        }
+        stack.hurtAndBreak(1, false);
+        source.world.log.push_back({"dispense_shears", source.pos, woolId});
+        return stack;
+      }
+    } else if (auto *golem = dynamic_cast<SnowGolem *>(e)) {
+      if (golem->hasPumpkin()) {
+        golem->setPumpkin(false);
+        source.world.spawnItemAt(
+            golem->position + Vec3{0.0, golem->eyeHeight(), 0.0},
+            "minecraft:carved_pumpkin", 1);
+        stack.hurtAndBreak(1, false);
+        source.world.log.push_back(
+            {"dispense_shears", source.pos, "minecraft:carved_pumpkin"});
+        return stack;
+      }
+    }
+  }
+  return stack;
+}
+
+std::optional<EquipmentSlot> armorSlotForEquipKind(EquipSlotKind kind) noexcept {
+  switch (kind) {
+  case EquipSlotKind::Feet:  return EquipmentSlot::Feet;
+  case EquipSlotKind::Legs:  return EquipmentSlot::Legs;
+  case EquipSlotKind::Chest: return EquipmentSlot::Chest;
+  case EquipSlotKind::Head:  return EquipmentSlot::Head;
+  default:                   return std::nullopt;
+  }
+}
+
+int armorStandSlotFilterBit(EquipmentSlot slot) noexcept {
+  switch (slot) {
+  case EquipmentSlot::Feet:  return 1;
+  case EquipmentSlot::Legs:  return 2;
+  case EquipmentSlot::Chest: return 3;
+  case EquipmentSlot::Head:  return 4;
+  default:                   return 0;
+  }
+}
+
+bool canDispenserEquipSlot(const LivingEntity &living,
+                           EquipmentSlot slot) noexcept {
+  if (dynamic_cast<const ServerPlayer *>(&living) != nullptr)
+    return true;
+  if (const auto *stand = dynamic_cast<const ArmorStand *>(&living)) {
+    return !stand->isMarker() &&
+           (stand->disabledSlots & (1 << armorStandSlotFilterBit(slot))) == 0;
+  }
+  if (const auto *mob = dynamic_cast<const Mob *>(&living)) {
+    if (mob->canPickUpLoot())
+      return true;
+    return dynamic_cast<const Zombie *>(mob) != nullptr ||
+           dynamic_cast<const AbstractSkeleton *>(mob) != nullptr ||
+           dynamic_cast<const Piglin *>(mob) != nullptr ||
+           dynamic_cast<const PiglinBrute *>(mob) != nullptr ||
+           dynamic_cast<const AbstractVillager *>(mob) != nullptr;
+  }
+  return false;
+}
+
+bool tryDispenseArmor(const DispenseSource &source, const Item &item,
+                      ItemStack &stack, EquipmentSlot eqSlot) {
+  const Pos target = source.pos.relative(source.facing);
+  const Aabb box{static_cast<double>(target.x), static_cast<double>(target.y),
+                 static_cast<double>(target.z), target.x + 1.0, target.y + 1.0,
+                 target.z + 1.0};
+  for (Entity *e : source.world.entitiesIn(box)) {
+    auto *living = dynamic_cast<LivingEntity *>(e);
+    if (!living || !living->isAlive() || living->isSpectator())
+      continue;
+    if (!living->getItemBySlot(eqSlot).empty())
+      continue;
+    if (!canDispenserEquipSlot(*living, eqSlot))
+      continue;
+    ItemStack equip = stack;
+    equip.count = 1;
+    living->setItemSlot(eqSlot, std::move(equip));
+    if (auto *mob = dynamic_cast<Mob *>(living))
+      mob->setPersistenceRequired();
+    --stack.count;
+    if (stack.count <= 0)
+      stack = {};
+    source.world.log.push_back({"dispense_armor", source.pos, item.name()});
+    return true;
+  }
+  return false;
+}
+
+ItemStack dispenseArmor(const DispenseSource &source, const Item &item,
+                        ItemStack stack) {
+  if (const auto eqSlot = armorSlotForEquipKind(item.equipSlot());
+      eqSlot && tryDispenseArmor(source, item, stack, *eqSlot)) {
+    return stack;
+  }
+  return defaultDispenseItemBehavior(source, item, std::move(stack));
+}
+
+ItemStack dispenseCarvedPumpkin(const DispenseSource &source, const Item &item,
+                                ItemStack stack) {
+  const Pos target = source.pos.relative(source.facing);
+  if (source.world.isLoaded(target) &&
+      isAirState(source.world.getBlock(target))) {
+    const Pos below1 = target.relative(Direction::Down);
+    const Pos below2 = below1.relative(Direction::Down);
+    if (source.world.getBlock(below1).is(Blocks::SNOW_BLOCK) &&
+        source.world.getBlock(below2).is(Blocks::SNOW_BLOCK)) {
+      if (auto golem = createEntityById(
+              source.world, "minecraft:snow_golem",
+              {target.x + 0.5, static_cast<double>(below2.y) + 0.05,
+               target.z + 0.5})) {
+        source.world.setBlock(below1, airState(), 3);
+        source.world.setBlock(below2, airState(), 3);
+        if (auto *mob = dynamic_cast<Mob *>(golem.get())) {
+          mob->finalizeSpawn(source.world, SpawnGroupData{},
+                             EntitySpawnReason::Triggered);
+        }
+        source.world.addEntity(std::move(golem));
+        return consumeDispensedItem(source, item, std::move(stack),
+                                    "dispense_golem");
+      }
+    }
+    if (source.world.getBlock(below1).is(Blocks::IRON_BLOCK) &&
+        source.world.getBlock(below2).is(Blocks::IRON_BLOCK)) {
+      for (const auto &[d1, d2] :
+           {std::pair{Direction::East, Direction::West},
+            std::pair{Direction::North, Direction::South}}) {
+        if (source.world.getBlock(below1.relative(d1)).is(Blocks::IRON_BLOCK) &&
+            source.world.getBlock(below1.relative(d2)).is(Blocks::IRON_BLOCK) &&
+            isAirState(source.world.getBlock(target.relative(d1))) &&
+            isAirState(source.world.getBlock(target.relative(d2))) &&
+            isAirState(source.world.getBlock(below2.relative(d1))) &&
+            isAirState(source.world.getBlock(below2.relative(d2)))) {
+          if (auto golem = createEntityById(
+                  source.world, "minecraft:iron_golem",
+                  {target.x + 0.5, static_cast<double>(below2.y) + 0.05,
+                   target.z + 0.5})) {
+            source.world.setBlock(below1, airState(), 3);
+            source.world.setBlock(below2, airState(), 3);
+            source.world.setBlock(below1.relative(d1), airState(), 3);
+            source.world.setBlock(below1.relative(d2), airState(), 3);
+            if (auto *iron = dynamic_cast<IronGolem *>(golem.get()))
+              iron->setPlayerCreated(true);
+            if (auto *mob = dynamic_cast<Mob *>(golem.get())) {
+              mob->finalizeSpawn(source.world, SpawnGroupData{},
+                                 EntitySpawnReason::Triggered);
+            }
+            source.world.addEntity(std::move(golem));
+            return consumeDispensedItem(source, item, std::move(stack),
+                                        "dispense_golem");
+          }
+        }
+      }
+    }
+  }
+  tryDispenseArmor(source, item, stack, EquipmentSlot::Head);
+  return stack;
+}
+
+ItemStack dispenseGlassBottle(const DispenseSource &source, const Item &item,
+                              ItemStack stack) {
+  const Pos target = source.pos.relative(source.facing);
+  if (source.world.isLoaded(target)) {
+    const FluidState fs = fluidStateOf(source.world.getBlock(target));
+    if (!fs.isEmpty() && Fluids::water().isSame(fs.getType()) &&
+        fs.isSource()) {
+      ItemComponentData comp;
+      comp.potionId = "minecraft:water";
+      ItemStack waterBottle =
+          withItemComponents(itemStack(Items::POTION, 1), std::move(comp));
+      source.world.log.push_back(
+          {"dispense_pickup", source.pos, "minecraft:potion"});
+      return consumeDispenseRemainder(source.world, source.pos, source.facing,
+                                      source.entity, std::move(stack),
+                                      std::move(waterBottle));
+    }
+  }
+  return defaultDispenseItemBehavior(source, item, std::move(stack));
+}
+
 struct DispenserRegistry {
   std::vector<DispenseItemBehaviorFn> byItemId;
 
@@ -1549,6 +1865,11 @@ DispenserRegistry bootstrapDispenserRegistry() {
   reg.registerBehavior(Items::TNT, &dispenseTnt);
   reg.registerBehavior(Items::FLINT_AND_STEEL, &dispenseFlintAndSteel);
   reg.registerBehavior(Items::BONE_MEAL, &dispenseBoneMeal);
+  reg.registerBehavior(Items::FIRE_CHARGE, &dispenseFireCharge);
+  reg.registerBehavior(Items::SPLASH_POTION, &dispenseSplashPotion);
+  reg.registerBehavior(Items::SHEARS, &dispenseShears);
+  reg.registerBehavior(Items::CARVED_PUMPKIN, &dispenseCarvedPumpkin);
+  reg.registerBehavior(Items::GLASS_BOTTLE, &dispenseGlassBottle);
   reg.registerBehavior(Items::BUCKET, &dispenseEmptyBucket);
   reg.registerBehavior(Items::WATER_BUCKET, [](const DispenseSource &s,
                                                const Item &it, ItemStack st) {
@@ -1606,6 +1927,9 @@ DispenserRegistry bootstrapDispenserRegistry() {
       if (item->primaryBlock() != nullptr)
         reg.registerBehavior(*item, &dispenseSolidBucket);
       break;
+    case ItemBehaviorKind::MobBucket:
+      reg.registerBehavior(*item, &dispenseMobBucket);
+      break;
     case ItemBehaviorKind::Minecart:
       regIfEntity(&dispenseMinecart);
       break;
@@ -1615,15 +1939,23 @@ DispenserRegistry bootstrapDispenserRegistry() {
     case ItemBehaviorKind::ArmorStand:
       regIfEntity(&dispenseArmorStand);
       break;
+    case ItemBehaviorKind::SpawnEgg:
+      regIfEntity(&dispenseSpawnEgg);
+      break;
     default:
       break;
     }
   }
+  for (const Item *item : allItems()) {
+    if (!item || reg.find(item) != nullptr)
+      continue;
+    if (item->equipSwappable() && item->equipSlot() != EquipSlotKind::None)
+      reg.registerBehavior(*item, &dispenseArmor);
+  }
   // TODO: remaining vanilla DispenseItemBehavior entries once their backing
-  // entities/blocks/systems exist: fire_charge (SmallFireball), shears,
-  // spawn_eggs, shulker_boxes, armor (EquipmentDispenseItemBehavior),
-  // splash/lingering/water potions, glass_bottle, firework_rocket, honeycomb,
-  // brush, glowstone, carved_pumpkin, wither_skeleton_skull, mob_buckets.
+  // entities/blocks/systems exist: shulker_boxes, lingering_potion,
+  // firework_rocket, honeycomb, brush, glowstone (respawn_anchor),
+  // wither_skeleton_skull, water potion -> mud conversion, beehive shears/bottle.
   return reg;
 }
 

@@ -22,6 +22,26 @@ constexpr std::array<std::string_view, 16> kWoolItemNames{
     "minecraft:red_wool",        "minecraft:black_wool",
 };
 
+void giveCowFilledResult(World &world, ServerPlayer &player,
+                         const ItemStack &held, ItemStack filled) {
+  if (player.creative) {
+    if (player.onItemPickup)
+      (void)player.onItemPickup(filled);
+    return;
+  }
+  ItemStack updated = held;
+  --updated.count;
+  if (updated.count <= 0) {
+    player.setItemSlot(EquipmentSlot::MainHand, std::move(filled));
+  } else {
+    player.setItemSlot(EquipmentSlot::MainHand, std::move(updated));
+    const int accepted =
+        player.onItemPickup ? player.onItemPickup(filled) : 0;
+    if (accepted <= 0)
+      world.spawnItemAt(player.position, filled.id, filled.count);
+  }
+}
+
 } // namespace
 
 // ===========================================================================
@@ -76,6 +96,22 @@ Pig::getBreedOffspring(World &world, const AgeableMob &partner) {
 // ===========================================================================
 
 Cow::Cow(std::string_view typeId) : Animal(typeId) {}
+
+bool Cow::interact(World &world, ServerPlayer &player) {
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (!isBaby() && !held.empty() && held.id == "minecraft:bucket") {
+    giveCowFilledResult(world, player, held,
+                        itemStack("minecraft:milk_bucket", 1));
+    return true;
+  }
+  if (typeName() == "minecraft:mooshroom" && !isBaby() && !held.empty() &&
+      held.id == "minecraft:bowl") {
+    giveCowFilledResult(world, player, held,
+                        itemStack("minecraft:mushroom_stew", 1));
+    return true;
+  }
+  return Animal::interact(world, player);
+}
 
 bool Cow::isFood(const ItemStack &stack) const {
   if (stack.empty()) {

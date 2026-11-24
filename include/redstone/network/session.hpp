@@ -209,6 +209,7 @@ private:
   void sendBlockUpdate(Pos);
   void setSlot(int slot, ItemStack stack);
   void syncHeldEquipment();
+  std::optional<ItemStack> findOrConsumeArrow(bool consume);
   void stack(Writer &, const ItemStack &) const;
   void syncEntities();
   void sendEntitySpawn(const Entity &, TrackedEntity &);
@@ -269,6 +270,12 @@ private:
   float yaw_ = 0, pitch_ = 0;
   std::array<ItemStack, 41> inventory_{};
   int selectedSlot_ = 0;
+  struct ActiveItemUse {
+    int handSlot = -1;
+    std::int64_t startTick = 0;
+    std::string itemId;
+  };
+  std::optional<ActiveItemUse> activeUse_;
   struct OpenContainer {
     int containerId = 0;
     int menuTypeId = 0;
