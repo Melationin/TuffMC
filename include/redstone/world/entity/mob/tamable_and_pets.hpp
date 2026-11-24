@@ -22,11 +22,11 @@ namespace redstone {
 class ServerPlayer;
 
 /// 可驯服动物基类，对应原版 26.1 `net.minecraft.world.entity.TamableAnimal`。
-/// 持有驯服/坐下标志（槽位 17）、主人引用（槽位 18）、主人查询、安全传送与 `"Owner"` / `"Sitting"` NBT 持久化。
+/// 持有驯服/坐下标志（槽位 18）、主人引用（槽位 19）、主人查询、安全传送与 `"Owner"` / `"Sitting"` NBT 持久化。
 class TamableAnimal : public Animal {
 public:
-  static constexpr std::uint8_t kDataFlagsId = 17;
-  static constexpr std::uint8_t kDataOwnerUuidId = 18;
+  static constexpr std::uint8_t kDataFlagsId = 18;
+  static constexpr std::uint8_t kDataOwnerUuidId = 19;
   static constexpr std::int8_t kFlagSitting = 1;
   static constexpr std::int8_t kFlagTamed = 4;
   static constexpr int kTeleportWhenDistanceIsSq = 144;
@@ -176,11 +176,11 @@ private:
 // TODO: WolfVariant/WolfSoundVariant biome selection and wolf_armor durability absorption.
 class Wolf final : public TamableAnimal {
 public:
-  static constexpr std::uint8_t kDataVariantId = 19;
-  static constexpr std::uint8_t kDataSoundVariantId = 20;
-  static constexpr std::uint8_t kDataInterestedId = 21;
-  static constexpr std::uint8_t kDataCollarColor = 22;
-  static constexpr std::uint8_t kDataAngerEndTime = 23;
+  static constexpr std::uint8_t kDataInterestedId = 20;
+  static constexpr std::uint8_t kDataCollarColor = 21;
+  static constexpr std::uint8_t kDataAngerEndTime = 22;
+  static constexpr std::uint8_t kDataVariantId = 23;
+  static constexpr std::uint8_t kDataSoundVariantId = 24;
   static constexpr int kDefaultCollarColor = 14; // DyeColor::RED
 
   explicit Wolf(std::string_view typeId = "minecraft:wolf");
@@ -226,11 +226,11 @@ private:
 // TODO: CatVariant/CatSoundVariant selection, CatLieOnBedGoal, CatSitOnBlockGoal, and morning gift loot table.
 class Cat final : public TamableAnimal {
 public:
-  static constexpr std::uint8_t kDataVariantId = 19;
-  static constexpr std::uint8_t kDataSoundVariantId = 20;
+  static constexpr std::uint8_t kDataVariantId = 20;
   static constexpr std::uint8_t kDataIsLyingId = 21;
   static constexpr std::uint8_t kDataRelaxStateOneId = 22;
   static constexpr std::uint8_t kDataCollarColor = 23;
+  static constexpr std::uint8_t kDataSoundVariantId = 24;
   static constexpr int kDefaultCollarColor = 14; // DyeColor::RED
 
   explicit Cat(std::string_view typeId = "minecraft:cat");
@@ -262,7 +262,7 @@ protected:
 /// 豹猫实体（`minecraft:ocelot`），对应原版 26.1 `Ocelot.java`。
 class Ocelot final : public Animal {
 public:
-  static constexpr std::uint8_t kDataTrusting = 17;
+  static constexpr std::uint8_t kDataTrusting = 18;
 
   explicit Ocelot(std::string_view typeId = "minecraft:ocelot");
 
@@ -322,7 +322,7 @@ private:
 // TODO: RaidGardenGoal carrot crop raiding and biome-based rabbit variant selection.
 class Rabbit final : public Animal {
 public:
-  static constexpr std::uint8_t kDataTypeId = 17;
+  static constexpr std::uint8_t kDataTypeId = 18;
   static constexpr int kVariantBrown = 0;
   static constexpr int kVariantWhite = 1;
   static constexpr int kVariantBlack = 2;

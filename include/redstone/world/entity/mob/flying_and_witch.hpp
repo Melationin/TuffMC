@@ -141,7 +141,7 @@ private:
 /// 支持自饮药水（水肺/抗火/治疗/迅捷与饮用减速）、85% 魔法减伤以及投掷 `ThrownPotion` 远程攻击。
 class Witch final : public Monster, public RangedAttackMob {
 public:
-  static constexpr std::uint8_t kDataUsingItem = 16;
+  static constexpr std::uint8_t kDataUsingItem = 17;
   static constexpr std::string_view kSpeedModifierDrinkingId =
       "minecraft:drinking";
 

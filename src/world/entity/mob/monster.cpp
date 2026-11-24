@@ -76,6 +76,28 @@ Zombie::Zombie(std::string_view typeId) : Monster(typeId) {
 
 void Zombie::registerGoals() {
   Monster::registerGoals();
+  // 对齐 26.1 `Zombie.addBehaviourGoals()`（`Zombie.java:125-127`）：
+  // 主动攻击村民/流浪商人（mustSee=false）、铁傀儡（mustSee=true）与陆地幼体海龟。
+  targetSelector().addGoal(
+      3, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Living, 10, false,
+             false, [](const LivingEntity &e, World &) {
+               return dynamic_cast<const AbstractVillager *>(&e) != nullptr;
+             }));
+  targetSelector().addGoal(
+      3, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Living, 10, true,
+             false, [](const LivingEntity &e, World &) {
+               return e.typeName() == "minecraft:iron_golem";
+             }));
+  targetSelector().addGoal(
+      5, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Living, 10, true,
+             false, [](const LivingEntity &e, World &) {
+               const auto *mob = dynamic_cast<const Mob *>(&e);
+               return e.typeName() == "minecraft:turtle" && mob != nullptr &&
+                      mob->isBaby() && !e.isInWater();
+             }));
   // TODO: BreakDoorGoal (when canBreakDoors), ZombieAttackTurtleEggGoal, MoveThroughVillageGoal
 }
 

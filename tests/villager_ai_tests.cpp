@@ -832,6 +832,77 @@ void testNbtRoundtrip() {
   std::cout << "test 10 (Villager & ZombieVillager NBT roundtrip) ok\n";
 }
 
+void testZombieTargetsVillagerAndSyncSlotIds() {
+  // 1. Exact 26.1 SynchedEntityData slot IDs (AgeableMob has slot 17 = AGE_LOCKED).
+  static_assert(AgeableMob::kDataAgeLockedId == 17);
+  static_assert(AbstractVillager::kDataUnhappyCounter == 18);
+  static_assert(Villager::kDataVillagerData == 19);
+  static_assert(Villager::kDataVillagerDataFinalized == 20);
+  static_assert(ZombieVillager::kDataConvertingId == 19);
+  static_assert(ZombieVillager::kDataVillagerData == 20);
+  static_assert(ZombieVillager::kDataVillagerDataFinalized == 21);
+
+  World world(-64, 320);
+  buildFloor(world);
+  world.difficulty = Difficulty::Hard;
+  world.setDayTime(18000); // night so zombie does not burn in sunlight
+
+  auto villager = spawnVillager(world, {10.5, 64.0, 10.5});
+  const std::uint64_t revBefore = villager->entityData().revision();
+  villager->setProfession(VillagerProfessionId::Farmer);
+  const auto dirty = villager->entityData().dirtySince(revBefore);
+  bool foundVillagerDataSlot19 = false;
+  for (const EntityDataEntry &entry : dirty) {
+    if (entry.id == 19 &&
+        entry.serializer == EntityDataSerializer::VillagerData) {
+      const auto &vd = std::get<VillagerDataValue>(entry.value);
+      require(vd.profession == static_cast<int>(VillagerProfessionId::Farmer),
+              "VillagerData slot 19 profession mismatch");
+      foundVillagerDataSlot19 = true;
+    }
+  }
+  require(foundVillagerDataSlot19,
+          "Villager profession change must mark 26.1 slot 19 dirty for client sync");
+
+  // 2. Zombie actively targets, attacks, and converts Villager on Hard.
+  // Enclose a small pen so the panicking villager (0.5 * 0.75 speed) cannot
+  // outrun the zombie (0.23 speed) indefinitely on an open flat floor.
+  for (int x = 9; x <= 14; ++x) {
+    for (int z = 9; z <= 12; ++z) {
+      if (x == 9 || x == 14 || z == 9 || z == 12) {
+        world.rawSetBlock(Pos{x, 64, z}, Blocks::STONE.defaultState());
+        world.rawSetBlock(Pos{x, 65, z}, Blocks::STONE.defaultState());
+      }
+    }
+  }
+  auto zombie =
+      std::dynamic_pointer_cast<Zombie>(createMob(world, "minecraft:zombie"));
+  require(zombie != nullptr, "createMob(zombie) failed");
+  zombie->setPos({12.5, 64.0, 10.5});
+  zombie->oldPosition = zombie->position;
+  world.addEntity(zombie);
+
+  bool targeted = false;
+  bool converted = false;
+  for (int t = 0; t < 300; ++t) {
+    world.tick();
+    if (zombie->getTarget().get() == villager.get())
+      targeted = true;
+    for (const auto &e : world.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:zombie_villager") {
+        converted = true;
+        break;
+      }
+    }
+    if (converted)
+      break;
+  }
+  require(targeted, "Zombie must target nearby Villager");
+  require(converted,
+          "Zombie must attack and convert Villager to ZombieVillager on Hard");
+  std::cout << "test 11 (Zombie targets Villager & 26.1 VillagerData slot 19) ok\n";
+}
+
 } // namespace
 
 int main() {
@@ -846,6 +917,7 @@ int main() {
     testTradingLevelUpAndReputation();
     testZombieVillagerCuring();
     testNbtRoundtrip();
+    testZombieTargetsVillagerAndSyncSlotIds();
     std::cout << "villager_ai: all tests passed\n";
     return 0;
   } catch (const std::exception &ex) {

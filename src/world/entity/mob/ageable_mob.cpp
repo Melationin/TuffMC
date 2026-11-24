@@ -16,6 +16,7 @@ namespace redstone {
 
 AgeableMob::AgeableMob(std::string_view typeId) : PathfinderMob(typeId) {
   entityData_.define(kDataBabyId, EntityDataSerializer::Boolean, false);
+  entityData_.define(kDataAgeLockedId, EntityDataSerializer::Boolean, false);
 }
 
 void AgeableMob::setAge(int newAge) {

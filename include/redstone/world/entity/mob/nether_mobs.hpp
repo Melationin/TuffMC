@@ -162,7 +162,7 @@ private:
 /// 支持绯红菌繁殖喂食、挑飞近战击退与实体事件 4、幼体逃跑/成体主动攻击，以及主世界 300 刻尸化计时。
 class Hoglin final : public Animal {
 public:
-  static constexpr std::uint8_t kDataImmuneToZombification = 17;
+  static constexpr std::uint8_t kDataImmuneToZombification = 18;
   static constexpr int kConversionTime = 300;
 
   explicit Hoglin(std::string_view typeId = "minecraft:hoglin");

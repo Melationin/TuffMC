@@ -9,7 +9,8 @@ namespace redstone {
 
 ExperienceOrb::ExperienceOrb(World &world, Vec3 pos, int xp)
     : Entity("minecraft:experience_orb"), xpValue(xp) {
-  entityData_.define(kDataValueId, EntityDataSerializer::Int, xpValue);
+  entityData_.define(kDataValueId, EntityDataSerializer::Int, 0);
+  entityData_.set(kDataValueId, xpValue);
   setPos(pos);
   oldPosition = pos;
   yaw = world.random.nextFloat() * 360.0f;

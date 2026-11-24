@@ -17,7 +17,10 @@ ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion,
                        RestoreFromStorageTag)
     : Entity("minecraft:item"), item(std::move(stack)) {
   (void)world;
-  entityData_.define(kDataItemId, EntityDataSerializer::ItemStack, item);
+  // 26.1 ItemEntity.defineSynchedData 默认值为 ItemStack.EMPTY；
+  // 必须先以空栈定义默认值再 set 当前物品，确保 getNonDefaultValues() 在生成时向客户端同步槽位 8。
+  entityData_.define(kDataItemId, EntityDataSerializer::ItemStack, ItemStack{});
+  entityData_.set(kDataItemId, item);
   setPos(pos);
   setDeltaMovement(motion);
   oldPosition = position;
@@ -25,7 +28,8 @@ ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion,
 
 ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion)
     : Entity("minecraft:item"), item(std::move(stack)) {
-  entityData_.define(kDataItemId, EntityDataSerializer::ItemStack, item);
+  entityData_.define(kDataItemId, EntityDataSerializer::ItemStack, ItemStack{});
+  entityData_.set(kDataItemId, item);
   setPos(pos);
   setDeltaMovement(motion);
   yaw = world.random.nextFloat() * 360.0f;
@@ -84,8 +88,11 @@ void ItemEntity::tryToMerge(World &world, ItemEntity &other) {
     from->item.count -= delta;
     to->pickupDelay = std::max(to->pickupDelay, from->pickupDelay);
     to->age = std::min(to->age, from->age);
+    to->syncDataFields();
     if (from->item.count <= 0)
       from->discard();
+    else
+      from->syncDataFields();
   }
   (void)world;
 }
@@ -123,6 +130,8 @@ void ItemEntity::playerTouch(World &world, ServerPlayer &player) {
   item.count -= accepted;
   if (item.count <= 0)
     discard();
+  else
+    syncDataFields();
 }
 
 // TODO: item.onDestroyed container-item spill (e.g. shulker box / bundle) on destruction.
@@ -209,8 +218,10 @@ void ItemEntity::readAdditionalSaveData(const nbt::Tag &compound) {
   using namespace entity_nbt;
   if (const nbt::Tag *itemTag = field(compound, "Item")) {
     ItemStack stack;
-    if (decodeItemStackTag(*itemTag, stack))
+    if (decodeItemStackTag(*itemTag, stack)) {
       item = std::move(stack);
+      syncDataFields();
+    }
   }
   if (auto a = integerField(compound, "Age"))
     age = static_cast<int>(*a);

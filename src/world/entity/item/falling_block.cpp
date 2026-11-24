@@ -87,7 +87,8 @@ FallingBlockEntity::FallingBlockEntity(World &world, Vec3 pos,
   startPos = {static_cast<int>(std::floor(pos.x)),
               static_cast<int>(std::floor(pos.y)),
               static_cast<int>(std::floor(pos.z))};
-  entityData_.define(kDataStartPosId, EntityDataSerializer::BlockPos, startPos);
+  entityData_.define(kDataStartPosId, EntityDataSerializer::BlockPos, Pos{});
+  entityData_.set(kDataStartPosId, startPos);
   (void)world;
 }
 

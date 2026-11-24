@@ -1,6 +1,7 @@
 #include "redstone/world/block/block.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/mob/villager.hpp"
 #include "redstone/world/entity/player.hpp"
 #include "redstone/world/entity/projectiles.hpp"
 #include "redstone/world/item/item.hpp"
@@ -750,6 +751,114 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     session.receive(net::frame(interactId, inter.data));
     CHECK(sheep->color() == 11); // blue
     CHECK(session.inventory()[0].count == 1);
+  }
+
+  // 5. Dropped ItemEntity & ThrownPotion emit non-default slot 8 ItemStack on spawn,
+  //    and Villager profession change sends 26.1 slot 19 VillagerData over wire.
+  {
+    const int setEntityDataId =
+        data.packet("play", "clientbound", "set_entity_data");
+    session.broadcastEntities();
+    (void)drainPackets(session);
+
+    world.spawnItemAt({6.5, 64.5, 6.5}, "minecraft:diamond", 3);
+    auto *dropped = dynamic_cast<ItemEntity *>(world.entities.back().get());
+    CHECK(dropped != nullptr);
+    const auto nonDefault = dropped->entityData().getNonDefaultValues();
+    bool hasItemSlot8 = false;
+    for (const EntityDataEntry &entry : nonDefault) {
+      if (entry.id == ItemEntity::kDataItemId &&
+          entry.serializer == EntityDataSerializer::ItemStack) {
+        const auto &st = std::get<ItemStack>(entry.value);
+        CHECK(st.id == "minecraft:diamond" && st.count == 3);
+        hasItemSlot8 = true;
+      }
+    }
+    CHECK(hasItemSlot8);
+
+    // Verify wire set_entity_data packet on ItemEntity spawn carries slot 8 ItemStack
+    session.broadcastEntities();
+    const auto itemPkts = drainPackets(session);
+    bool sawItemWireSlot8 = false;
+    for (const auto &p : itemPkts) {
+      if (p.id == setEntityDataId) {
+        net::Reader r(p.payload);
+        if (r.varInt() == dropped->id) {
+          const std::uint8_t slotId = r.u8();
+          const int serId = r.varInt();
+          if (slotId == 8 &&
+              serId == static_cast<int>(EntityDataSerializer::ItemStack)) {
+            CHECK(r.varInt() == 3);
+            CHECK(r.varInt() == data.registry.itemId("minecraft:diamond"));
+            CHECK(r.varInt() == 0);
+            CHECK(r.varInt() == 0);
+            CHECK(r.u8() == 0xFF);
+            sawItemWireSlot8 = true;
+          }
+        }
+      }
+    }
+    CHECK(sawItemWireSlot8);
+
+    // Verify wire set_entity_data packet on Villager profession change carries slot 19 VillagerData
+    auto villager = std::dynamic_pointer_cast<Villager>(
+        createMob(world, "minecraft:villager"));
+    CHECK(villager != nullptr);
+    villager->setPos({4.5, 64.0, 5.5});
+    world.addEntity(villager);
+    session.broadcastEntities();
+    (void)drainPackets(session);
+
+    villager->setProfession(VillagerProfessionId::Farmer);
+    session.broadcastEntities();
+    const auto vilPkts = drainPackets(session);
+    bool sawVillagerWireSlot19 = false;
+    for (const auto &p : vilPkts) {
+      if (p.id == setEntityDataId) {
+        net::Reader r(p.payload);
+        if (r.varInt() == villager->id) {
+          while (!r.empty()) {
+            const std::uint8_t slotId = r.u8();
+            if (slotId == 0xFF)
+              break;
+            const int serId = r.varInt();
+            if (slotId == Villager::kDataVillagerData &&
+                serId == static_cast<int>(EntityDataSerializer::VillagerData)) {
+              CHECK(slotId == 19);
+              CHECK(r.varInt() == static_cast<int>(VillagerTypeId::Plains));
+              CHECK(r.varInt() ==
+                    static_cast<int>(VillagerProfessionId::Farmer));
+              CHECK(r.varInt() == 1);
+              sawVillagerWireSlot19 = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    CHECK(sawVillagerWireSlot19);
+
+    auto pot = std::make_shared<ThrownPotion>(
+        makePotionStack("minecraft:splash_potion", "minecraft:healing", 1));
+    const auto potNonDefault = pot->entityData().getNonDefaultValues();
+    bool hasPotSlot8 = false;
+    for (const EntityDataEntry &entry : potNonDefault) {
+      if (entry.id == ThrowableItemProjectile::kDataItemStackId &&
+          entry.serializer == EntityDataSerializer::ItemStack) {
+        const auto &st = std::get<ItemStack>(entry.value);
+        CHECK(st.id == "minecraft:splash_potion" && st.components &&
+              st.components->potionId == "minecraft:healing");
+        hasPotSlot8 = true;
+      }
+    }
+    CHECK(hasPotSlot8);
+
+    // 26.1 shifted AgeableMob / GlowSquid / Witch slot ID checks
+    static_assert(Sheep::kDataWoolId == 18);
+    static_assert(Wolf::kDataCollarColor == 21);
+    static_assert(Cat::kDataCollarColor == 23);
+    static_assert(GlowSquid::kDataDarkTicksRemainingId == 18);
+    static_assert(Witch::kDataUsingItem == 17);
   }
 }
 #endif

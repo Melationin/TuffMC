@@ -9,9 +9,11 @@ namespace redstone {
 
 class ServerPlayer;
 
-/// 支持年龄与幼体形态的生物基类，持有槽位 16 幼体同步字段与 `Age` NBT 持久化。
+/// 支持年龄与幼体形态的生物基类，持有槽位 16 幼体、槽位 17 年龄锁定（26.1 `AGE_LOCKED`）与 `Age` NBT 持久化。
 class AgeableMob : public PathfinderMob {
 public:
+  static constexpr std::uint8_t kDataAgeLockedId = 17;
+
   explicit AgeableMob(std::string_view typeId);
 
   void setAge(int newAge) override;
@@ -81,12 +83,12 @@ public:
 class TemptGoal;
 
 /// 炽足兽（`minecraft:strider`），对应 26.1 `Strider.java`：
-/// 岩浆表面行走/漂浮、离开温暖方块颤抖减速（`kDataSuffocating = 18`）、
+/// 岩浆表面行走/漂浮、离开温暖方块颤抖减速（`kDataSuffocating = 19`）、
 /// 怕水/雨受伤、诡异菌繁殖与引诱、以及岩浆内无阻挡生成。
 class Strider final : public Animal {
 public:
-  static constexpr std::uint8_t kDataBoostTime = 17;
-  static constexpr std::uint8_t kDataSuffocating = 18;
+  static constexpr std::uint8_t kDataBoostTime = 18;
+  static constexpr std::uint8_t kDataSuffocating = 19;
   static constexpr std::string_view kSuffocatingModifierId =
       "minecraft:suffocating";
 

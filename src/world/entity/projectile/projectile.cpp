@@ -341,7 +341,9 @@ void ThrownTrident::onHitBlock(World &world, const BlockHitResult &hit) {
 ThrowableItemProjectile::ThrowableItemProjectile(std::string typeName,
                                                  ItemStack stack)
     : Projectile(std::move(typeName)), item(std::move(stack)) {
-  entityData_.define(kDataItemStackId, EntityDataSerializer::ItemStack, item);
+  entityData_.define(kDataItemStackId, EntityDataSerializer::ItemStack,
+                     ItemStack{});
+  entityData_.set(kDataItemStackId, item);
 }
 
 void ThrowableItemProjectile::syncDataFields() {

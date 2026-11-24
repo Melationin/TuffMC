@@ -46,7 +46,7 @@ protected:
 /// 绵羊实体（`minecraft:sheep`），对应原版 26.1 `Sheep.java`。
 class Sheep final : public Animal {
 public:
-  static constexpr std::uint8_t kDataWoolId = 17;
+  static constexpr std::uint8_t kDataWoolId = 18;
 
   explicit Sheep(std::string_view typeId = "minecraft:sheep");
 

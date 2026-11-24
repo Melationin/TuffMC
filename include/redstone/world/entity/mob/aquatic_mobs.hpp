@@ -239,10 +239,10 @@ private:
 };
 
 /// 发光鱿鱼实体（`minecraft:glow_squid`），对应原版 26.1 `GlowSquid.java`。
-/// 在 `Squid` 基础上记录受击熄光计时器（槽位 17 / `DarkTicksRemaining`）。
+/// 在 `Squid`（`AgeableWaterCreature`，槽位 16/17）基础上记录受击熄光计时器（槽位 18 / `DarkTicksRemaining`）。
 class GlowSquid final : public Squid {
 public:
-  static constexpr std::uint8_t kDataDarkTicksRemainingId = 17;
+  static constexpr std::uint8_t kDataDarkTicksRemainingId = 18;
 
   explicit GlowSquid(std::string_view typeId = "minecraft:glow_squid");
 

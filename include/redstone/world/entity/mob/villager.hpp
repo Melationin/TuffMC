@@ -37,7 +37,7 @@ enum class ReputationEventType : std::uint8_t {
 /// 交易型生物公共抽象基类，对齐 26.1 `net.minecraft.world.entity.npc.villager.AbstractVillager`。
 class AbstractVillager : public AgeableMob {
 public:
-  static constexpr std::uint8_t kDataUnhappyCounter = 17;
+  static constexpr std::uint8_t kDataUnhappyCounter = 18;
   static constexpr std::size_t kInventorySize = 8;
 
   explicit AbstractVillager(std::string_view typeId);
@@ -103,8 +103,8 @@ protected:
 /// 食物分享、繁殖、农夫耕作、交易声誉升级与铁傀儡召唤。
 class Villager final : public AbstractVillager {
 public:
-  static constexpr std::uint8_t kDataVillagerData = 18;
-  static constexpr std::uint8_t kDataVillagerDataFinalized = 19;
+  static constexpr std::uint8_t kDataVillagerData = 19;
+  static constexpr std::uint8_t kDataVillagerDataFinalized = 20;
 
   static constexpr int kBreedingFoodThreshold = 12;
   static constexpr int kExcessFoodThreshold = 24;
