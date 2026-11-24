@@ -4864,3 +4864,47 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 暂未实现村民 AI；猪灵骑乘幼体疣猪兽（`Ride` 活动）细节与完整 JSON 数据驱动战利品表加载留待后续。
 
 实现提交：`a6a9731`。
+
+
+### 2026-11-24：26.1 村民（`Villager`）`Brain` AI、POI 生命周期、流言/交易、铁傀儡召唤与僵尸村民治愈
+
+**范围**
+
+1. **流言声望与交易体系**（`gossip_container.{hpp,cpp}`、`merchant_offers.{hpp,cpp}`）：
+   - `GossipContainer`：按 26.1 `GossipType.java` 精确数值实现 5 类流言（`MajorNegative` / `MinorNegative` / `MinorPositive` / `MajorPositive` / `Trading`）的权重、上限、每日衰减、传播衰减、`kDiscardThreshold=2` 丢弃阈值与 `Gossips` NBT 持久化；
+   - `VillagerTypeId`（0..6）与 `VillagerProfessionId`（0..14）严格对齐 26.1 注册表序号，建立 13 个职业与 `PoiTypeId` 双向映射；
+   - `MerchantOffer` / `MerchantOffers`：支持需求涨价（`demand`）、声望特价（`specialPriceDiff`）、库存消耗/补货、升级经验门槛 `[0, 10, 70, 150, 250]` 与 `Offers.Recipes` NBT 持久化；覆盖全部 13 个职业 × 5 级交易表（`// TODO` 标明后续接入 JSON 数据包 `villager_trade` 与探险家地图定位）。
+2. **26.1 日程求值与专用传感器**（`villager_schedule.{hpp,cpp}`、`World::dayTime()`）：
+   - 按 `Timelines.VILLAGER_SCHEDULE` 实现成人（`Idle`/`Work`/`Meet`/`Rest`）与幼体（`Idle`/`Play`/`Rest`）24,000 刻时间线求值；
+   - 实现 `VillagerHostilesSensor`（11 种敌对威胁距离表）、`GolemSensor`（200 刻扫描，599 刻检测记忆 TTL）、`VillagerBabiesSensor`、`SecondaryPoiSensor`（农民耕地探测）。
+3. **`AbstractVillager`、`Villager` 与 `ZombieVillager` 闭环**（`villager.{hpp,cpp}`、`villager_ai.cpp`）：
+   - **POI 生命周期**：经 `World::pois()` 认领、校验并安全释放 `Home`（床）、`PotentialJobSite`/`JobSite`（工作站）与 `MeetingPoint`（钟）票据；失业成人认领工作站自动就职并生成学徒交易，工作站被破坏时 `xp == 0` 失业、`xp > 0` 永久锁职，死亡释放全部 POI 票据；
+   - **作息、繁殖与生电刷铁机**：`Work` 阶段每日最多补货 2 次（含农民堆肥桶/耕地收种），`Rest` 阶段上床睡眠并记录 `LastSlept`，`Meet` 阶段互相传播流言；食物达到 12 点且附近存在空闲 `Home` 床时繁殖幼体村民并支持食物分享；严格复刻 26.1 `spawnGolemIfNeeded`（24,000 刻内睡过觉且无 `GolemDetectedRecently`，10 格内 3 人恐慌或 5 人闲聊即在 ±8×±6×±8 范围内召唤自然 `IronGolem` 并刷新周围村民 599 刻冷却）；
+   - **交易升级与声望联动**：`executeTrade` / `notifyTrade` 推进库存、XP、1→5 级升级（附 200 刻再生并解锁新交易）与 `Trading` 流言折扣；受击/被杀触发负面流言加价；
+   - **`ZombieVillager` 治愈与转化**：僵尸在普通/困难击杀村民可转化为 `ZombieVillager`；对其施加虚弱并喂金苹果启动 `ConversionTime`（3600..6000 刻，周围 4 格内铁栏杆与床加速），到期治愈回 `Villager` 并保留 `VillagerData`/`Offers`/`Gossips`/`Xp`、施加 200 刻反胃与 `ZOMBIE_VILLAGER_CURED` 正面声望折扣。
+
+**源码依据**
+
+- `net/minecraft/world/entity/ai/gossip/{GossipType,GossipContainer}.java`
+- `net/minecraft/world/entity/npc/villager/{AbstractVillager,Villager,VillagerType,VillagerProfession,VillagerData}.java`
+- `net/minecraft/world/item/trading/{MerchantOffer,MerchantOffers}.java`
+- `net/minecraft/world/timeline/Timelines.java`（`VILLAGER_SCHEDULE`）
+- `net/minecraft/world/entity/ai/sensing/{VillagerHostilesSensor,GolemSensor,VillagerBabiesSensor,SecondaryPoiSensor}.java`
+- `net/minecraft/world/entity/ai/behavior/{VillagerGoalPackages,AcquirePoi,ValidateNearbyPoi,AssignProfessionFromJobSite,ResetProfession,WorkAtPoi,WorkAtComposter,SleepInBed,WakeUp,VillagerMakeLove,VillagerPanicTrigger,VillagerCalmDown,HarvestFarmland}.java`
+- `net/minecraft/world/entity/monster/zombie/ZombieVillager.java`
+
+**改动文件**
+
+- 新增 `include/redstone/world/entity/ai/gossip/gossip_container.hpp`、`src/world/entity/ai/gossip/gossip_container.cpp`、`include/redstone/world/entity/npc/merchant_offers.hpp`、`src/world/entity/npc/merchant_offers.cpp`、`include/redstone/world/entity/ai/brain/villager_schedule.hpp`、`src/world/entity/ai/brain/villager_schedule.cpp`、`include/redstone/world/entity/mob/villager.hpp`、`src/world/entity/mob/{villager,villager_ai}.cpp`、`tests/villager_ai_tests.cpp`
+- 修改 `CMakeLists.txt`、`include/redstone/world/entity/mob.hpp`、`include/redstone/world/level/engine.hpp`、`src/world/entity/mob.cpp`、`src/world/level/random_tick_world.cpp`、`src/world/level/spawning/spawn_placement.cpp`、`tests/mob_spawning_tests.cpp`
+
+**测试与构建结果**
+
+- WSL2 Release `-O3` + `jemalloc` 全量构建通过（全部新增与修改 TU 零警告），CTest **87/87（100%）通过**（新增 `villager_ai` 覆盖 10 组测试：流言容器、13 职业交易表、日程与传感器、POI 绑定/就职/锁职/释放、工作补货与睡眠、繁殖与食物分享、3 人恐慌/5 人闲聊召唤铁傀儡、交易升级与声望折扣、僵尸村民治愈与加速、完整 NBT 往返）。
+- 结论范围：26.1 源码对照 + C++ 87/87 回归测试；本轮未运行真实 26.1 服务端在线差分测试。
+
+**明确没有做**
+
+- 暂未将协议 775 交易 GUI 包（`open_screen` / `merchant_offers` / `select_trade`）接入 `Session`、未加载完整 JSON `villager_trade` 数据包、未实现袭击（`Raid`）英雄赠礼与流浪商人交易目标（均已保留 `// TODO`）。
+
+实现提交：`a207055`。
