@@ -47,6 +47,8 @@ struct DamageSource {
   bool isFire = false;
   bool isFall = false;
   bool isFreezing = false;
+  bool isProjectile = false;
+  bool isLightning = false;
   bool isCreativePlayer = false;
   bool alwaysKillsArmorStands = false;
   bool canBreakArmorStand = false;

@@ -154,7 +154,12 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.damagesHelmet = true;
     break;
   case DamageKind::Projectile:
+    src.isProjectile = true;
     src.canBreakArmorStand = true;
+    break;
+  case DamageKind::LightningBolt:
+    src.isLightning = true;
+    src.isFire = true;
     break;
   case DamageKind::Magic:
     src.bypassesArmor = true;

@@ -4,7 +4,7 @@
 /// `LootConditionNode` 与 `LootFunctionNode`。
 ///
 /// 源码对照：`net.minecraft.world.level.storage.loot.{LootTable,LootPool}`、
-/// `entries/*.java`、`functions/*.java`。
+/// `entries/*.java`、`predicates/*.java`、`functions/*.java`。
 
 #include "redstone/world/entity/entity_data.hpp"
 #include "redstone/world/loot/loot_context.hpp"
@@ -20,9 +20,171 @@
 
 namespace redstone {
 
+class Block;
 class Item;
 
-/// 战利品条件节点（LT-1 保留完整解析结构，LT-2 接入全 12 种条件求值）。
+/// 整数范围匹配器（对应 `net.minecraft.advancements.criterion.MinMaxBounds.Ints`）。
+struct IntBoundsIR {
+  std::optional<int> min;
+  std::optional<int> max;
+
+  bool isAny() const noexcept { return !min.has_value() && !max.has_value(); }
+  bool matches(int value) const noexcept {
+    if (min.has_value() && value < *min)
+      return false;
+    if (max.has_value() && value > *max)
+      return false;
+    return true;
+  }
+};
+
+/// 浮点范围匹配器（对应 `net.minecraft.advancements.criterion.MinMaxBounds.Doubles`）。
+struct DoubleBoundsIR {
+  std::optional<double> min;
+  std::optional<double> max;
+
+  bool isAny() const noexcept { return !min.has_value() && !max.has_value(); }
+  bool matches(double value) const noexcept {
+    if (min.has_value() && value < *min)
+      return false;
+    if (max.has_value() && value > *max)
+      return false;
+    return true;
+  }
+};
+
+/// 26.1 `LevelBasedValue` IR（用于 `random_chance_with_enchanted_bonus`）。
+struct LevelBasedValueIR {
+  enum class Kind : std::uint8_t {
+    Constant = 0,
+    Linear,
+    Lookup,
+    Clamped,
+    Fraction,
+    LevelsSquared,
+    Exponent,
+  };
+
+  Kind kind = Kind::Constant;
+  float a = 0.0f; // Constant: value; Linear: base; Clamped: min; LevelsSquared: added
+  float b = 0.0f; // Linear: per_level_above_first; Clamped: max
+  std::vector<float> lookupValues;
+  std::shared_ptr<const LevelBasedValueIR> first;
+  std::shared_ptr<const LevelBasedValueIR> second;
+
+  float calculate(int level) const noexcept;
+};
+
+/// 26.1 `StatePropertiesPredicate.PropertyMatcher` IR（支持精确值与 min/max 区间）。
+struct StatePropertyMatcher {
+  std::string name;
+  std::optional<std::string> exact;
+  std::optional<std::string> minValue;
+  std::optional<std::string> maxValue;
+};
+
+/// 26.1 `EnchantmentPredicate` IR。
+struct EnchantmentPredicateIR {
+  std::optional<std::string> enchantmentTag;
+  std::vector<std::string> enchantmentIds;
+  IntBoundsIR levels;
+};
+
+/// 26.1 `ItemPredicate` IR（用于 `match_tool` 与 `entity_properties.equipment`）。
+struct ItemPredicateIR {
+  std::optional<std::string> itemTag;
+  std::vector<std::string> itemIds;
+  IntBoundsIR count;
+  std::vector<EnchantmentPredicateIR> enchantments;
+  std::vector<EnchantmentPredicateIR> storedEnchantments;
+  std::optional<IntBoundsIR> damage;
+  std::optional<IntBoundsIR> durability;
+  std::optional<std::string> exactCustomName;
+  std::optional<std::string> exactPotionId;
+  bool hasUnsupportedMatcher = false;
+};
+
+/// 26.1 `LocationPredicate` IR（用于 `location_check` 与 `entity_properties` 位置子句）。
+struct LocationPredicateIR {
+  std::optional<DoubleBoundsIR> posX;
+  std::optional<DoubleBoundsIR> posY;
+  std::optional<DoubleBoundsIR> posZ;
+  std::optional<std::string> biomeTag;
+  std::vector<std::string> biomes;
+  std::optional<std::string> dimension;
+  std::optional<bool> canSeeSky;
+  std::optional<bool> smokey;
+  std::optional<IntBoundsIR> light;
+  bool hasBlock = false;
+  std::optional<std::string> blockTag;
+  std::vector<std::string> blockIds;
+  std::vector<StatePropertyMatcher> blockState;
+  bool hasFluid = false;
+  std::optional<std::string> fluidTag;
+  std::vector<std::string> fluidIds;
+  std::vector<StatePropertyMatcher> fluidState;
+  bool hasUnsupported = false;
+};
+
+/// 实体装备槽位键（与 `EquipmentSlot` 顺序对齐）。
+enum class LootEquipSlot : std::uint8_t {
+  MainHand = 0,
+  OffHand = 1,
+  Feet = 2,
+  Legs = 3,
+  Chest = 4,
+  Head = 5,
+  Body = 6,
+  Saddle = 7,
+};
+
+/// 26.1 `LootContext.EntityTarget`。
+enum class LootEntityTarget : std::uint8_t {
+  This = 0,
+  Attacker = 1,
+  DirectAttacker = 2,
+  AttackingPlayer = 3,
+};
+
+/// 26.1 `EntityPredicate` IR（用于 `entity_properties` 与 `damage_source_properties`）。
+struct EntityPredicateIR {
+  std::optional<std::string> entityTypeTag;
+  std::vector<std::string> entityTypes;
+  std::optional<bool> isOnFire;
+  std::optional<bool> isSneaking;
+  std::optional<bool> isSprinting;
+  std::optional<bool> isSwimming;
+  std::optional<bool> isBaby;
+  std::optional<bool> isOnGround;
+  std::optional<bool> isFlying;
+  std::optional<bool> isInWater;
+  std::vector<std::pair<LootEquipSlot, ItemPredicateIR>> equipment;
+  std::optional<LocationPredicateIR> location;
+  std::optional<LocationPredicateIR> steppingOn;
+  std::optional<LocationPredicateIR> movementAffectedBy;
+  std::optional<int> periodicTick;
+  std::shared_ptr<const EntityPredicateIR> vehicle;
+  std::shared_ptr<const EntityPredicateIR> passenger;
+  std::shared_ptr<const EntityPredicateIR> targetedEntity;
+  std::string typeSpecificType;
+  IntBoundsIR slimeSize;
+  std::optional<bool> sheepSheared;
+  std::optional<bool> raiderIsCaptain;
+  std::optional<bool> raiderHasRaid;
+  std::optional<bool> fishingInOpenWater;
+  std::vector<std::pair<std::string, std::string>> exactComponents;
+  bool hasUnsupported = false;
+};
+
+/// 26.1 `DamageSourcePredicate` IR。
+struct DamageSourcePredicateIR {
+  std::vector<std::pair<std::string, bool>> tags;
+  std::shared_ptr<const EntityPredicateIR> directEntity;
+  std::shared_ptr<const EntityPredicateIR> sourceEntity;
+  std::optional<bool> isDirect;
+};
+
+/// 战利品条件节点（LT-2 接入全部 12 种原版 26.1 条件 + `all_of` 求值）。
 struct LootConditionNode {
   enum class Kind : std::uint8_t {
     SurvivesExplosion = 0,
@@ -37,16 +199,48 @@ struct LootConditionNode {
     RandomChanceWithEnchantedBonus,
     DamageSourceProperties,
     LocationCheck,
+    AllOf,
     Unknown,
   };
 
   Kind kind = Kind::Unknown;
   std::string type;
   std::vector<LootConditionNode> children;
+
+  // BlockStateProperty
+  std::string blockName;
+  const Block *resolvedBlock = nullptr;
+  std::vector<StatePropertyMatcher> stateProperties;
+
+  // MatchTool
+  std::optional<ItemPredicateIR> itemPredicate;
+
+  // EntityProperties
+  LootEntityTarget entityTarget = LootEntityTarget::This;
+  std::shared_ptr<const EntityPredicateIR> entityPredicate;
+
+  // TableBonus / RandomChanceWithEnchantedBonus
+  std::string enchantment;
+  std::vector<float> chances;
+  float unenchantedChance = 0.0f;
+  LevelBasedValueIR enchantedChance;
+
+  // RandomChance
+  NumberProvider chance = NumberProvider::constant(0.0f);
+
+  // DamageSourceProperties
+  std::optional<DamageSourcePredicateIR> damageSourcePredicate;
+
+  // LocationCheck
+  int offsetX = 0;
+  int offsetY = 0;
+  int offsetZ = 0;
+  std::optional<LocationPredicateIR> locationPredicate;
+
   std::string rawJson;
 };
 
-/// 战利品修饰函数节点（LT-1 实现猪灵易物及基础函数 5 种，LT-2/LT-5 保留结构并显式 `// TODO`）。
+/// 战利品修饰函数节点（LT-1 基础 5 种 + LT-2 高频 8 种；LT-5 长尾 6 种保持显式 `// TODO(LT-5)`）。
 struct LootFunctionNode {
   enum class Kind : std::uint8_t {
     // LT-1 implemented:
@@ -55,7 +249,7 @@ struct LootFunctionNode {
     EnchantRandomly,
     SetEnchantments,
     SetDamage,
-    // TODO(LT-2): remaining frequent functions
+    // LT-2 implemented:
     ExplosionDecay,
     EnchantedCountIncrease,
     CopyComponents,
@@ -74,18 +268,35 @@ struct LootFunctionNode {
     Unknown,
   };
 
+  enum class BonusFormula : std::uint8_t {
+    OreDrops = 0,
+    UniformBonusCount = 1,
+    BinomialWithBonusCount = 2,
+  };
+
+  enum class CopySource : std::uint8_t {
+    BlockEntity = 0,
+    This,
+    AttackingEntity,
+    DirectAttackingEntity,
+    LastDamagePlayer,
+    Tool,
+    Unsupported,
+  };
+
   Kind kind = Kind::Unknown;
   std::string type;
   std::vector<LootConditionNode> conditions;
 
-  // SetCount / SetDamage
+  // SetCount / SetDamage / EnchantWithLevels / EnchantedCountIncrease
   NumberProvider numberValue;
   bool add = false;
+  int limit = 0;
 
-  // SetPotion
+  // SetPotion / EnchantedCountIncrease.enchantment / ApplyBonus.enchantment / CopyState.block
   std::string id;
 
-  // EnchantRandomly
+  // EnchantRandomly / EnchantWithLevels
   std::optional<std::string> optionTag;
   std::vector<std::string> optionIds;
   bool onlyCompatible = true;
@@ -94,7 +305,27 @@ struct LootFunctionNode {
   // SetEnchantments
   std::vector<std::pair<std::string, NumberProvider>> enchantments;
 
-  // Preserved raw JSON for LT-2 / LT-5 expansion
+  // ApplyBonus
+  BonusFormula bonusFormula = BonusFormula::OreDrops;
+  int bonusMultiplier = 1;
+  int bonusExtra = 0;
+  float bonusProbability = 0.0f;
+
+  // CopyComponents
+  CopySource copySource = CopySource::BlockEntity;
+  std::vector<std::string> includeComponents;
+  std::vector<std::string> excludeComponents;
+
+  // CopyState
+  std::vector<std::string> copyProperties;
+
+  // LimitCount
+  IntRange limitRange;
+
+  // FurnaceSmelt
+  bool useInputCount = true;
+
+  // Preserved raw JSON for LT-5 expansion
   std::string rawJson;
 };
 
@@ -178,20 +409,24 @@ struct LootTable {
   std::vector<ItemStack> getRandomItems(LootContext &context) const;
 };
 
-/// 判断条件节点是否在 LT-1 中受支持（当前全 12 种条件均归属 LT-2）。
-bool isConditionSupportedInLt1(LootConditionNode::Kind kind) noexcept;
+/// 判断条件节点是否在当前阶段受支持（LT-2 覆盖全部 12 种原版条件 + `all_of`）。
+bool isConditionSupported(LootConditionNode::Kind kind) noexcept;
 
-/// 判断函数节点是否在 LT-1 中已实现求值。
+/// 判断函数节点是否在当前阶段已实现求值（LT-1 5 种 + LT-2 8 种）。
+bool isFunctionSupported(LootFunctionNode::Kind kind) noexcept;
+
+/// LT-1 兼容别名。
+bool isConditionSupportedInLt1(LootConditionNode::Kind kind) noexcept;
 bool isFunctionSupportedInLt1(LootFunctionNode::Kind kind) noexcept;
 
-/// 对单个条件求值；LT-2 未实现条件记录诊断并返回 false（绝不静默放行）。
+/// 对单个条件求值；未知条件记录诊断并返回 false（绝不静默放行）。
 bool evaluateLootCondition(const LootConditionNode &cond, LootContext &context);
 
 /// 对条件列表执行全称与语义（对应 `Util.allOf`）。
 bool evaluateLootConditions(const std::vector<LootConditionNode> &conditions,
                             LootContext &context);
 
-/// 应用单个修饰函数；未实现的 LT-2/LT-5 函数保持 `// TODO` 并记录诊断。
+/// 应用单个修饰函数；未实现的 LT-5 长尾函数保持 `// TODO(LT-5)` 并记录诊断。
 ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
                             LootContext &context);
 

@@ -1,6 +1,7 @@
 #include "redstone/world/loot/loot_table_registry.hpp"
 
 #include "picojson.h"
+#include "redstone/world/block/block.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_tags.hpp"
 #include "redstone/world/level/engine_types.hpp"
@@ -223,6 +224,8 @@ LootConditionNode::Kind classifyConditionKind(std::string_view type) noexcept {
     return LootConditionNode::Kind::DamageSourceProperties;
   if (type == "minecraft:location_check")
     return LootConditionNode::Kind::LocationCheck;
+  if (type == "minecraft:all_of")
+    return LootConditionNode::Kind::AllOf;
   return LootConditionNode::Kind::Unknown;
 }
 
@@ -339,6 +342,726 @@ bool parseNumberProviderJson(const picojson::value &v, NumberProvider &out,
   return true;
 }
 
+bool parseIntRangeJson(const picojson::value &v, IntRange &out,
+                       std::string &error) {
+  if (v.is<double>()) {
+    out = IntRange::exact(static_cast<int>(v.get<double>()));
+    return true;
+  }
+  if (!v.is<picojson::object>()) {
+    error = "IntRange must be number or object";
+    return false;
+  }
+  const auto &obj = v.get<picojson::object>();
+  std::optional<NumberProvider> minP;
+  std::optional<NumberProvider> maxP;
+  if (auto it = obj.find("min"); it != obj.end()) {
+    NumberProvider np;
+    if (!parseNumberProviderJson(it->second, np, error))
+      return false;
+    minP = std::move(np);
+  }
+  if (auto it = obj.find("max"); it != obj.end()) {
+    NumberProvider np;
+    if (!parseNumberProviderJson(it->second, np, error))
+      return false;
+    maxP = std::move(np);
+  }
+  out = IntRange(std::move(minP), std::move(maxP));
+  return true;
+}
+
+bool parseIntBoundsJson(const picojson::value &v, IntBoundsIR &out,
+                        std::string &error) {
+  out = {};
+  if (v.is<double>()) {
+    const int val = static_cast<int>(v.get<double>());
+    out.min = val;
+    out.max = val;
+    return true;
+  }
+  if (!v.is<picojson::object>()) {
+    error = "int bounds must be number or object";
+    return false;
+  }
+  const auto &obj = v.get<picojson::object>();
+  if (auto it = obj.find("min"); it != obj.end()) {
+    if (!it->second.is<double>()) {
+      error = "int bounds 'min' must be numeric";
+      return false;
+    }
+    out.min = static_cast<int>(it->second.get<double>());
+  }
+  if (auto it = obj.find("max"); it != obj.end()) {
+    if (!it->second.is<double>()) {
+      error = "int bounds 'max' must be numeric";
+      return false;
+    }
+    out.max = static_cast<int>(it->second.get<double>());
+  }
+  return true;
+}
+
+bool parseDoubleBoundsJson(const picojson::value &v, DoubleBoundsIR &out,
+                           std::string &error) {
+  out = {};
+  if (v.is<double>()) {
+    const double val = v.get<double>();
+    out.min = val;
+    out.max = val;
+    return true;
+  }
+  if (!v.is<picojson::object>()) {
+    error = "double bounds must be number or object";
+    return false;
+  }
+  const auto &obj = v.get<picojson::object>();
+  if (auto it = obj.find("min"); it != obj.end()) {
+    if (!it->second.is<double>()) {
+      error = "double bounds 'min' must be numeric";
+      return false;
+    }
+    out.min = it->second.get<double>();
+  }
+  if (auto it = obj.find("max"); it != obj.end()) {
+    if (!it->second.is<double>()) {
+      error = "double bounds 'max' must be numeric";
+      return false;
+    }
+    out.max = it->second.get<double>();
+  }
+  return true;
+}
+
+bool parseLevelBasedValueJson(const picojson::value &v, LevelBasedValueIR &out,
+                              std::string &error) {
+  if (v.is<double>()) {
+    out.kind = LevelBasedValueIR::Kind::Constant;
+    out.a = static_cast<float>(v.get<double>());
+    return true;
+  }
+  if (!v.is<picojson::object>()) {
+    error = "level_based_value must be number or object";
+    return false;
+  }
+  const auto &obj = v.get<picojson::object>();
+  auto typeIt = obj.find("type");
+  if (typeIt == obj.end() || !typeIt->second.is<std::string>()) {
+    error = "level_based_value missing string 'type'";
+    return false;
+  }
+  const std::string type = normalizeId(typeIt->second.get<std::string>());
+  if (type == "minecraft:constant") {
+    auto valIt = obj.find("value");
+    if (valIt == obj.end() || !valIt->second.is<double>()) {
+      error = "constant level_based_value missing 'value'";
+      return false;
+    }
+    out.kind = LevelBasedValueIR::Kind::Constant;
+    out.a = static_cast<float>(valIt->second.get<double>());
+    return true;
+  }
+  if (type == "minecraft:linear") {
+    auto baseIt = obj.find("base");
+    auto perIt = obj.find("per_level_above_first");
+    if (baseIt == obj.end() || !baseIt->second.is<double>() ||
+        perIt == obj.end() || !perIt->second.is<double>()) {
+      error = "linear level_based_value missing 'base' or 'per_level_above_first'";
+      return false;
+    }
+    out.kind = LevelBasedValueIR::Kind::Linear;
+    out.a = static_cast<float>(baseIt->second.get<double>());
+    out.b = static_cast<float>(perIt->second.get<double>());
+    return true;
+  }
+  if (type == "minecraft:lookup") {
+    auto valsIt = obj.find("values");
+    auto fbIt = obj.find("fallback");
+    if (valsIt == obj.end() || !valsIt->second.is<picojson::array>() ||
+        fbIt == obj.end()) {
+      error = "lookup level_based_value missing 'values' or 'fallback'";
+      return false;
+    }
+    out.kind = LevelBasedValueIR::Kind::Lookup;
+    for (const auto &elem : valsIt->second.get<picojson::array>()) {
+      if (!elem.is<double>()) {
+        error = "lookup level_based_value element must be numeric";
+        return false;
+      }
+      out.lookupValues.push_back(static_cast<float>(elem.get<double>()));
+    }
+    auto fb = std::make_shared<LevelBasedValueIR>();
+    if (!parseLevelBasedValueJson(fbIt->second, *fb, error))
+      return false;
+    out.first = std::move(fb);
+    return true;
+  }
+  if (type == "minecraft:clamped") {
+    auto valIt = obj.find("value");
+    auto minIt = obj.find("min");
+    auto maxIt = obj.find("max");
+    if (valIt == obj.end() || minIt == obj.end() || !minIt->second.is<double>() ||
+        maxIt == obj.end() || !maxIt->second.is<double>()) {
+      error = "clamped level_based_value missing fields";
+      return false;
+    }
+    out.kind = LevelBasedValueIR::Kind::Clamped;
+    out.a = static_cast<float>(minIt->second.get<double>());
+    out.b = static_cast<float>(maxIt->second.get<double>());
+    auto child = std::make_shared<LevelBasedValueIR>();
+    if (!parseLevelBasedValueJson(valIt->second, *child, error))
+      return false;
+    out.first = std::move(child);
+    return true;
+  }
+  if (type == "minecraft:fraction") {
+    auto numIt = obj.find("numerator");
+    auto denIt = obj.find("denominator");
+    if (numIt == obj.end() || denIt == obj.end()) {
+      error = "fraction level_based_value missing numerator/denominator";
+      return false;
+    }
+    out.kind = LevelBasedValueIR::Kind::Fraction;
+    auto num = std::make_shared<LevelBasedValueIR>();
+    auto den = std::make_shared<LevelBasedValueIR>();
+    if (!parseLevelBasedValueJson(numIt->second, *num, error) ||
+        !parseLevelBasedValueJson(denIt->second, *den, error)) {
+      return false;
+    }
+    out.first = std::move(num);
+    out.second = std::move(den);
+    return true;
+  }
+  if (type == "minecraft:levels_squared") {
+    auto addIt = obj.find("added");
+    if (addIt == obj.end() || !addIt->second.is<double>()) {
+      error = "levels_squared level_based_value missing 'added'";
+      return false;
+    }
+    out.kind = LevelBasedValueIR::Kind::LevelsSquared;
+    out.a = static_cast<float>(addIt->second.get<double>());
+    return true;
+  }
+  if (type == "minecraft:exponent") {
+    auto baseIt = obj.find("base");
+    auto powIt = obj.find("power");
+    if (baseIt == obj.end() || powIt == obj.end()) {
+      error = "exponent level_based_value missing base/power";
+      return false;
+    }
+    out.kind = LevelBasedValueIR::Kind::Exponent;
+    auto base = std::make_shared<LevelBasedValueIR>();
+    auto powNode = std::make_shared<LevelBasedValueIR>();
+    if (!parseLevelBasedValueJson(baseIt->second, *base, error) ||
+        !parseLevelBasedValueJson(powIt->second, *powNode, error)) {
+      return false;
+    }
+    out.first = std::move(base);
+    out.second = std::move(powNode);
+    return true;
+  }
+  error = "unsupported level_based_value type: " + type;
+  return false;
+}
+
+std::string jsonScalarToString(const picojson::value &v) {
+  if (v.is<std::string>())
+    return v.get<std::string>();
+  if (v.is<bool>())
+    return v.get<bool>() ? "true" : "false";
+  if (v.is<double>())
+    return std::to_string(static_cast<int>(v.get<double>()));
+  return {};
+}
+
+bool parseStatePropertiesJson(const picojson::object &obj,
+                              std::vector<StatePropertyMatcher> &out,
+                              std::string &error) {
+  for (const auto &[k, val] : obj) {
+    StatePropertyMatcher m;
+    m.name = k;
+    if (val.is<std::string>() || val.is<bool>() || val.is<double>()) {
+      m.exact = jsonScalarToString(val);
+    } else if (val.is<picojson::object>()) {
+      const auto &rangeObj = val.get<picojson::object>();
+      if (auto minIt = rangeObj.find("min"); minIt != rangeObj.end())
+        m.minValue = jsonScalarToString(minIt->second);
+      if (auto maxIt = rangeObj.find("max"); maxIt != rangeObj.end())
+        m.maxValue = jsonScalarToString(maxIt->second);
+    } else {
+      error = "state property matcher must be scalar or range object";
+      return false;
+    }
+    out.push_back(std::move(m));
+  }
+  return true;
+}
+
+bool parseHolderSetJson(const picojson::value &v,
+                        std::optional<std::string> &outTag,
+                        std::vector<std::string> &outIds,
+                        std::string &error) {
+  if (v.is<std::string>()) {
+    const std::string &raw = v.get<std::string>();
+    if (!raw.empty() && raw.front() == '#')
+      outTag = normalizeId(raw.substr(1));
+    else
+      outIds.push_back(normalizeId(raw));
+    return true;
+  }
+  if (v.is<picojson::array>()) {
+    for (const auto &elem : v.get<picojson::array>()) {
+      if (!elem.is<std::string>()) {
+        error = "holder list element must be string";
+        return false;
+      }
+      outIds.push_back(normalizeId(elem.get<std::string>()));
+    }
+    return true;
+  }
+  error = "holder set must be string or array";
+  return false;
+}
+
+bool parseEnchantmentPredicatesJson(const picojson::value &v,
+                                    std::vector<EnchantmentPredicateIR> &out,
+                                    std::string &error) {
+  if (!v.is<picojson::array>()) {
+    error = "enchantments predicate must be array";
+    return false;
+  }
+  for (const auto &elem : v.get<picojson::array>()) {
+    if (!elem.is<picojson::object>()) {
+      error = "enchantment predicate entry must be object";
+      return false;
+    }
+    const auto &obj = elem.get<picojson::object>();
+    EnchantmentPredicateIR ep;
+    if (auto enchIt = obj.find("enchantments"); enchIt != obj.end()) {
+      if (!parseHolderSetJson(enchIt->second, ep.enchantmentTag,
+                              ep.enchantmentIds, error)) {
+        return false;
+      }
+    }
+    if (auto lvlIt = obj.find("levels"); lvlIt != obj.end()) {
+      if (!parseIntBoundsJson(lvlIt->second, ep.levels, error))
+        return false;
+    }
+    out.push_back(std::move(ep));
+  }
+  return true;
+}
+
+bool parseItemPredicateJson(const picojson::value &v, ItemPredicateIR &out,
+                            std::string &error) {
+  if (!v.is<picojson::object>()) {
+    error = "item predicate must be object";
+    return false;
+  }
+  const auto &obj = v.get<picojson::object>();
+  if (auto itemsIt = obj.find("items"); itemsIt != obj.end()) {
+    if (!parseHolderSetJson(itemsIt->second, out.itemTag, out.itemIds, error))
+      return false;
+  }
+  if (auto cntIt = obj.find("count"); cntIt != obj.end()) {
+    if (!parseIntBoundsJson(cntIt->second, out.count, error))
+      return false;
+  }
+  if (auto predIt = obj.find("predicates"); predIt != obj.end()) {
+    if (!predIt->second.is<picojson::object>()) {
+      error = "item predicate 'predicates' must be object";
+      return false;
+    }
+    for (const auto &[rawKey, val] : predIt->second.get<picojson::object>()) {
+      const std::string key = normalizeId(rawKey);
+      if (key == "minecraft:enchantments") {
+        if (!parseEnchantmentPredicatesJson(val, out.enchantments, error))
+          return false;
+      } else if (key == "minecraft:stored_enchantments") {
+        if (!parseEnchantmentPredicatesJson(val, out.storedEnchantments, error))
+          return false;
+      } else if (key == "minecraft:damage" && val.is<picojson::object>()) {
+        const auto &dObj = val.get<picojson::object>();
+        if (auto dIt = dObj.find("damage"); dIt != dObj.end()) {
+          IntBoundsIR b;
+          if (!parseIntBoundsJson(dIt->second, b, error))
+            return false;
+          out.damage = b;
+        }
+        if (auto durIt = dObj.find("durability"); durIt != dObj.end()) {
+          IntBoundsIR b;
+          if (!parseIntBoundsJson(durIt->second, b, error))
+            return false;
+          out.durability = b;
+        }
+      } else {
+        out.hasUnsupportedMatcher = true;
+      }
+    }
+  }
+  if (auto compIt = obj.find("components"); compIt != obj.end()) {
+    if (!compIt->second.is<picojson::object>()) {
+      error = "item predicate 'components' must be object";
+      return false;
+    }
+    for (const auto &[rawKey, val] : compIt->second.get<picojson::object>()) {
+      const std::string key = normalizeId(rawKey);
+      if (key == "minecraft:custom_name" && val.is<std::string>()) {
+        out.exactCustomName = val.get<std::string>();
+      } else if (key == "minecraft:potion_contents") {
+        if (val.is<std::string>()) {
+          out.exactPotionId = normalizeId(val.get<std::string>());
+        } else if (val.is<picojson::object>()) {
+          if (auto pIt = val.get<picojson::object>().find("potion");
+              pIt != val.get<picojson::object>().end() &&
+              pIt->second.is<std::string>()) {
+            out.exactPotionId = normalizeId(pIt->second.get<std::string>());
+          } else {
+            out.hasUnsupportedMatcher = true;
+          }
+        } else {
+          out.hasUnsupportedMatcher = true;
+        }
+      } else {
+        out.hasUnsupportedMatcher = true;
+      }
+    }
+  }
+  return true;
+}
+
+bool parseLocationPredicateJson(const picojson::value &v,
+                                LocationPredicateIR &out, std::string &error) {
+  if (!v.is<picojson::object>()) {
+    error = "location predicate must be object";
+    return false;
+  }
+  const auto &obj = v.get<picojson::object>();
+  for (const auto &[k, val] : obj) {
+    if (k == "position") {
+      if (!val.is<picojson::object>()) {
+        error = "location position must be object";
+        return false;
+      }
+      const auto &pObj = val.get<picojson::object>();
+      if (auto it = pObj.find("x"); it != pObj.end()) {
+        DoubleBoundsIR b;
+        if (!parseDoubleBoundsJson(it->second, b, error))
+          return false;
+        out.posX = b;
+      }
+      if (auto it = pObj.find("y"); it != pObj.end()) {
+        DoubleBoundsIR b;
+        if (!parseDoubleBoundsJson(it->second, b, error))
+          return false;
+        out.posY = b;
+      }
+      if (auto it = pObj.find("z"); it != pObj.end()) {
+        DoubleBoundsIR b;
+        if (!parseDoubleBoundsJson(it->second, b, error))
+          return false;
+        out.posZ = b;
+      }
+    } else if (k == "biomes") {
+      if (!parseHolderSetJson(val, out.biomeTag, out.biomes, error))
+        return false;
+    } else if (k == "dimension") {
+      if (!val.is<std::string>()) {
+        error = "location dimension must be string";
+        return false;
+      }
+      out.dimension = normalizeId(val.get<std::string>());
+    } else if (k == "can_see_sky") {
+      if (!val.is<bool>()) {
+        error = "location can_see_sky must be bool";
+        return false;
+      }
+      out.canSeeSky = val.get<bool>();
+    } else if (k == "smokey") {
+      if (!val.is<bool>()) {
+        error = "location smokey must be bool";
+        return false;
+      }
+      out.smokey = val.get<bool>();
+    } else if (k == "light") {
+      if (!val.is<picojson::object>()) {
+        error = "location light must be object";
+        return false;
+      }
+      const auto &lObj = val.get<picojson::object>();
+      if (auto lIt = lObj.find("light"); lIt != lObj.end()) {
+        IntBoundsIR b;
+        if (!parseIntBoundsJson(lIt->second, b, error))
+          return false;
+        out.light = b;
+      }
+    } else if (k == "block") {
+      if (!val.is<picojson::object>()) {
+        error = "location block must be object";
+        return false;
+      }
+      out.hasBlock = true;
+      const auto &bObj = val.get<picojson::object>();
+      if (auto it = bObj.find("blocks"); it != bObj.end()) {
+        if (!parseHolderSetJson(it->second, out.blockTag, out.blockIds, error))
+          return false;
+      }
+      if (auto it = bObj.find("state"); it != bObj.end()) {
+        if (!it->second.is<picojson::object>()) {
+          error = "location block state must be object";
+          return false;
+        }
+        if (!parseStatePropertiesJson(it->second.get<picojson::object>(),
+                                      out.blockState, error)) {
+          return false;
+        }
+      }
+    } else if (k == "fluid") {
+      if (!val.is<picojson::object>()) {
+        error = "location fluid must be object";
+        return false;
+      }
+      out.hasFluid = true;
+      const auto &fObj = val.get<picojson::object>();
+      if (auto it = fObj.find("fluids"); it != fObj.end()) {
+        if (!parseHolderSetJson(it->second, out.fluidTag, out.fluidIds, error))
+          return false;
+      }
+      if (auto it = fObj.find("state"); it != fObj.end()) {
+        if (!it->second.is<picojson::object>()) {
+          error = "location fluid state must be object";
+          return false;
+        }
+        if (!parseStatePropertiesJson(it->second.get<picojson::object>(),
+                                      out.fluidState, error)) {
+          return false;
+        }
+      }
+    } else {
+      out.hasUnsupported = true;
+    }
+  }
+  return true;
+}
+
+std::optional<LootEquipSlot> parseEquipSlotName(std::string_view name) noexcept {
+  if (name == "mainhand")
+    return LootEquipSlot::MainHand;
+  if (name == "offhand")
+    return LootEquipSlot::OffHand;
+  if (name == "feet")
+    return LootEquipSlot::Feet;
+  if (name == "legs")
+    return LootEquipSlot::Legs;
+  if (name == "chest")
+    return LootEquipSlot::Chest;
+  if (name == "head")
+    return LootEquipSlot::Head;
+  if (name == "body")
+    return LootEquipSlot::Body;
+  if (name == "saddle")
+    return LootEquipSlot::Saddle;
+  return std::nullopt;
+}
+
+bool parseEntityPredicateJson(const picojson::value &v, EntityPredicateIR &out,
+                              std::string &error) {
+  if (!v.is<picojson::object>()) {
+    error = "entity predicate must be object";
+    return false;
+  }
+  const auto &obj = v.get<picojson::object>();
+  for (const auto &[k, val] : obj) {
+    if (k == "type") {
+      if (!parseHolderSetJson(val, out.entityTypeTag, out.entityTypes, error))
+        return false;
+    } else if (k == "flags") {
+      if (!val.is<picojson::object>()) {
+        error = "entity flags must be object";
+        return false;
+      }
+      for (const auto &[fk, fv] : val.get<picojson::object>()) {
+        if (!fv.is<bool>()) {
+          error = "entity flag must be bool";
+          return false;
+        }
+        const bool b = fv.get<bool>();
+        if (fk == "is_on_fire")
+          out.isOnFire = b;
+        else if (fk == "is_sneaking")
+          out.isSneaking = b;
+        else if (fk == "is_sprinting")
+          out.isSprinting = b;
+        else if (fk == "is_swimming")
+          out.isSwimming = b;
+        else if (fk == "is_baby")
+          out.isBaby = b;
+        else if (fk == "is_on_ground")
+          out.isOnGround = b;
+        else if (fk == "is_flying")
+          out.isFlying = b;
+        else if (fk == "is_in_water")
+          out.isInWater = b;
+      }
+    } else if (k == "equipment") {
+      if (!val.is<picojson::object>()) {
+        error = "entity equipment must be object";
+        return false;
+      }
+      for (const auto &[slotName, itemVal] : val.get<picojson::object>()) {
+        const auto slot = parseEquipSlotName(slotName);
+        if (!slot.has_value()) {
+          error = "unknown entity equipment slot: " + slotName;
+          return false;
+        }
+        ItemPredicateIR itemPred;
+        if (!parseItemPredicateJson(itemVal, itemPred, error))
+          return false;
+        out.equipment.emplace_back(*slot, std::move(itemPred));
+      }
+    } else if (k == "location") {
+      LocationPredicateIR loc;
+      if (!parseLocationPredicateJson(val, loc, error))
+        return false;
+      out.location = std::move(loc);
+    } else if (k == "stepping_on") {
+      LocationPredicateIR loc;
+      if (!parseLocationPredicateJson(val, loc, error))
+        return false;
+      out.steppingOn = std::move(loc);
+    } else if (k == "movement_affected_by") {
+      LocationPredicateIR loc;
+      if (!parseLocationPredicateJson(val, loc, error))
+        return false;
+      out.movementAffectedBy = std::move(loc);
+    } else if (k == "periodic_tick") {
+      if (!val.is<double>()) {
+        error = "entity periodic_tick must be numeric";
+        return false;
+      }
+      out.periodicTick = static_cast<int>(val.get<double>());
+    } else if (k == "vehicle") {
+      auto sub = std::make_shared<EntityPredicateIR>();
+      if (!parseEntityPredicateJson(val, *sub, error))
+        return false;
+      out.vehicle = std::move(sub);
+    } else if (k == "passenger") {
+      auto sub = std::make_shared<EntityPredicateIR>();
+      if (!parseEntityPredicateJson(val, *sub, error))
+        return false;
+      out.passenger = std::move(sub);
+    } else if (k == "targeted_entity") {
+      auto sub = std::make_shared<EntityPredicateIR>();
+      if (!parseEntityPredicateJson(val, *sub, error))
+        return false;
+      out.targetedEntity = std::move(sub);
+    } else if (k == "type_specific") {
+      if (!val.is<picojson::object>()) {
+        error = "entity type_specific must be object";
+        return false;
+      }
+      const auto &tsObj = val.get<picojson::object>();
+      auto tIt = tsObj.find("type");
+      if (tIt == tsObj.end() || !tIt->second.is<std::string>()) {
+        error = "type_specific missing string 'type'";
+        return false;
+      }
+      out.typeSpecificType = normalizeId(tIt->second.get<std::string>());
+      if (out.typeSpecificType == "minecraft:slime") {
+        if (auto szIt = tsObj.find("size"); szIt != tsObj.end()) {
+          if (!parseIntBoundsJson(szIt->second, out.slimeSize, error))
+            return false;
+        }
+      } else if (out.typeSpecificType == "minecraft:sheep") {
+        if (auto shIt = tsObj.find("sheared");
+            shIt != tsObj.end() && shIt->second.is<bool>()) {
+          out.sheepSheared = shIt->second.get<bool>();
+        }
+      } else if (out.typeSpecificType == "minecraft:raider") {
+        if (auto capIt = tsObj.find("is_captain");
+            capIt != tsObj.end() && capIt->second.is<bool>()) {
+          out.raiderIsCaptain = capIt->second.get<bool>();
+        }
+        if (auto raidIt = tsObj.find("has_raid");
+            raidIt != tsObj.end() && raidIt->second.is<bool>()) {
+          out.raiderHasRaid = raidIt->second.get<bool>();
+        }
+      } else if (out.typeSpecificType == "minecraft:fishing_hook") {
+        if (auto owIt = tsObj.find("in_open_water");
+            owIt != tsObj.end() && owIt->second.is<bool>()) {
+          out.fishingInOpenWater = owIt->second.get<bool>();
+        }
+      } else {
+        out.hasUnsupported = true;
+      }
+    } else if (k == "components") {
+      if (!val.is<picojson::object>()) {
+        error = "entity components must be object";
+        return false;
+      }
+      for (const auto &[ck, cv] : val.get<picojson::object>()) {
+        out.exactComponents.emplace_back(normalizeId(ck),
+                                         jsonScalarToString(cv));
+      }
+    } else {
+      out.hasUnsupported = true;
+    }
+  }
+  return true;
+}
+
+bool parseDamageSourcePredicateJson(const picojson::value &v,
+                                    DamageSourcePredicateIR &out,
+                                    std::string &error) {
+  if (!v.is<picojson::object>()) {
+    error = "damage_source predicate must be object";
+    return false;
+  }
+  const auto &obj = v.get<picojson::object>();
+  if (auto tagsIt = obj.find("tags"); tagsIt != obj.end()) {
+    if (!tagsIt->second.is<picojson::array>()) {
+      error = "damage_source tags must be array";
+      return false;
+    }
+    for (const auto &elem : tagsIt->second.get<picojson::array>()) {
+      if (!elem.is<picojson::object>()) {
+        error = "damage_source tag entry must be object";
+        return false;
+      }
+      const auto &tObj = elem.get<picojson::object>();
+      auto idIt = tObj.find("id");
+      auto expIt = tObj.find("expected");
+      if (idIt == tObj.end() || !idIt->second.is<std::string>() ||
+          expIt == tObj.end() || !expIt->second.is<bool>()) {
+        error = "damage_source tag missing 'id' or 'expected'";
+        return false;
+      }
+      out.tags.emplace_back(normalizeId(idIt->second.get<std::string>()),
+                            expIt->second.get<bool>());
+    }
+  }
+  if (auto dirIt = obj.find("direct_entity"); dirIt != obj.end()) {
+    auto ep = std::make_shared<EntityPredicateIR>();
+    if (!parseEntityPredicateJson(dirIt->second, *ep, error))
+      return false;
+    out.directEntity = std::move(ep);
+  }
+  if (auto srcIt = obj.find("source_entity"); srcIt != obj.end()) {
+    auto ep = std::make_shared<EntityPredicateIR>();
+    if (!parseEntityPredicateJson(srcIt->second, *ep, error))
+      return false;
+    out.sourceEntity = std::move(ep);
+  }
+  if (auto isDirIt = obj.find("is_direct"); isDirIt != obj.end()) {
+    if (!isDirIt->second.is<bool>()) {
+      error = "damage_source is_direct must be bool";
+      return false;
+    }
+    out.isDirect = isDirIt->second.get<bool>();
+  }
+  return true;
+}
+
 bool parseConditionJson(const picojson::value &v, LootConditionNode &out,
                         LootTableRegistry::Diagnostics &diag,
                         std::string &error) {
@@ -357,14 +1080,76 @@ bool parseConditionJson(const picojson::value &v, LootConditionNode &out,
   out.rawJson = v.serialize();
 
   ++diag.conditionCounts[out.type];
-  if (isConditionSupportedInLt1(out.kind))
+  if (isConditionSupported(out.kind))
     ++diag.supportedConditionNodes;
   else
     ++diag.todoConditionNodes;
 
-  if (auto termsIt = obj.find("terms"); termsIt != obj.end()) {
-    if (!termsIt->second.is<picojson::array>()) {
-      error = "condition 'terms' must be an array";
+  switch (out.kind) {
+  case LootConditionNode::Kind::SurvivesExplosion:
+  case LootConditionNode::Kind::KilledByPlayer:
+    break;
+  case LootConditionNode::Kind::BlockStateProperty: {
+    auto blkIt = obj.find("block");
+    if (blkIt == obj.end() || !blkIt->second.is<std::string>()) {
+      error = "block_state_property missing string 'block'";
+      return false;
+    }
+    out.blockName = normalizeId(blkIt->second.get<std::string>());
+    out.resolvedBlock = findBlockByName(out.blockName);
+    if (auto propsIt = obj.find("properties"); propsIt != obj.end()) {
+      if (!propsIt->second.is<picojson::object>()) {
+        error = "block_state_property 'properties' must be object";
+        return false;
+      }
+      if (!parseStatePropertiesJson(propsIt->second.get<picojson::object>(),
+                                    out.stateProperties, error)) {
+        return false;
+      }
+    }
+    break;
+  }
+  case LootConditionNode::Kind::MatchTool: {
+    if (auto predIt = obj.find("predicate"); predIt != obj.end()) {
+      ItemPredicateIR ip;
+      if (!parseItemPredicateJson(predIt->second, ip, error))
+        return false;
+      out.itemPredicate = std::move(ip);
+    }
+    break;
+  }
+  case LootConditionNode::Kind::EntityProperties: {
+    auto entIt = obj.find("entity");
+    if (entIt == obj.end() || !entIt->second.is<std::string>()) {
+      error = "entity_properties missing string 'entity'";
+      return false;
+    }
+    const std::string &target = entIt->second.get<std::string>();
+    if (target == "this")
+      out.entityTarget = LootEntityTarget::This;
+    else if (target == "attacker")
+      out.entityTarget = LootEntityTarget::Attacker;
+    else if (target == "direct_attacker")
+      out.entityTarget = LootEntityTarget::DirectAttacker;
+    else if (target == "attacking_player")
+      out.entityTarget = LootEntityTarget::AttackingPlayer;
+    else {
+      error = "unsupported entity_properties target: " + target;
+      return false;
+    }
+    if (auto predIt = obj.find("predicate"); predIt != obj.end()) {
+      auto ep = std::make_shared<EntityPredicateIR>();
+      if (!parseEntityPredicateJson(predIt->second, *ep, error))
+        return false;
+      out.entityPredicate = std::move(ep);
+    }
+    break;
+  }
+  case LootConditionNode::Kind::AnyOf:
+  case LootConditionNode::Kind::AllOf: {
+    auto termsIt = obj.find("terms");
+    if (termsIt == obj.end() || !termsIt->second.is<picojson::array>()) {
+      error = "composite condition missing array 'terms'";
       return false;
     }
     for (const auto &child : termsIt->second.get<picojson::array>()) {
@@ -373,12 +1158,90 @@ bool parseConditionJson(const picojson::value &v, LootConditionNode &out,
         return false;
       out.children.push_back(std::move(sub));
     }
+    break;
   }
-  if (auto termIt = obj.find("term"); termIt != obj.end()) {
+  case LootConditionNode::Kind::Inverted: {
+    auto termIt = obj.find("term");
+    if (termIt == obj.end()) {
+      error = "inverted condition missing 'term'";
+      return false;
+    }
     LootConditionNode sub;
     if (!parseConditionJson(termIt->second, sub, diag, error))
       return false;
     out.children.push_back(std::move(sub));
+    break;
+  }
+  case LootConditionNode::Kind::TableBonus: {
+    auto enchIt = obj.find("enchantment");
+    auto chIt = obj.find("chances");
+    if (enchIt == obj.end() || !enchIt->second.is<std::string>() ||
+        chIt == obj.end() || !chIt->second.is<picojson::array>()) {
+      error = "table_bonus missing 'enchantment' or 'chances'";
+      return false;
+    }
+    out.enchantment = normalizeId(enchIt->second.get<std::string>());
+    for (const auto &cVal : chIt->second.get<picojson::array>()) {
+      if (!cVal.is<double>()) {
+        error = "table_bonus chance must be numeric";
+        return false;
+      }
+      out.chances.push_back(static_cast<float>(cVal.get<double>()));
+    }
+    break;
+  }
+  case LootConditionNode::Kind::RandomChance: {
+    auto chIt = obj.find("chance");
+    if (chIt == obj.end()) {
+      error = "random_chance missing 'chance'";
+      return false;
+    }
+    if (!parseNumberProviderJson(chIt->second, out.chance, error))
+      return false;
+    break;
+  }
+  case LootConditionNode::Kind::RandomChanceWithEnchantedBonus: {
+    auto unIt = obj.find("unenchanted_chance");
+    auto enIt = obj.find("enchanted_chance");
+    auto enchIt = obj.find("enchantment");
+    if (unIt == obj.end() || !unIt->second.is<double>() ||
+        enIt == obj.end() || enchIt == obj.end() ||
+        !enchIt->second.is<std::string>()) {
+      error = "random_chance_with_enchanted_bonus missing required fields";
+      return false;
+    }
+    out.unenchantedChance = static_cast<float>(unIt->second.get<double>());
+    if (!parseLevelBasedValueJson(enIt->second, out.enchantedChance, error))
+      return false;
+    out.enchantment = normalizeId(enchIt->second.get<std::string>());
+    break;
+  }
+  case LootConditionNode::Kind::DamageSourceProperties: {
+    if (auto predIt = obj.find("predicate"); predIt != obj.end()) {
+      DamageSourcePredicateIR dp;
+      if (!parseDamageSourcePredicateJson(predIt->second, dp, error))
+        return false;
+      out.damageSourcePredicate = std::move(dp);
+    }
+    break;
+  }
+  case LootConditionNode::Kind::LocationCheck: {
+    if (auto ox = obj.find("offsetX"); ox != obj.end() && ox->second.is<double>())
+      out.offsetX = static_cast<int>(ox->second.get<double>());
+    if (auto oy = obj.find("offsetY"); oy != obj.end() && oy->second.is<double>())
+      out.offsetY = static_cast<int>(oy->second.get<double>());
+    if (auto oz = obj.find("offsetZ"); oz != obj.end() && oz->second.is<double>())
+      out.offsetZ = static_cast<int>(oz->second.get<double>());
+    if (auto predIt = obj.find("predicate"); predIt != obj.end()) {
+      LocationPredicateIR lp;
+      if (!parseLocationPredicateJson(predIt->second, lp, error))
+        return false;
+      out.locationPredicate = std::move(lp);
+    }
+    break;
+  }
+  case LootConditionNode::Kind::Unknown:
+    break;
   }
   return true;
 }
@@ -403,6 +1266,23 @@ bool parseConditionsArray(const picojson::object &obj,
   return true;
 }
 
+bool parseEnchantOptions(const picojson::object &obj, LootFunctionNode &out,
+                         std::string &error) {
+  if (auto optIt = obj.find("options"); optIt != obj.end()) {
+    if (!parseHolderSetJson(optIt->second, out.optionTag, out.optionIds, error))
+      return false;
+  }
+  if (auto costIt = obj.find("include_additional_cost_component");
+      costIt != obj.end()) {
+    if (!costIt->second.is<bool>()) {
+      error = "'include_additional_cost_component' must be boolean";
+      return false;
+    }
+    out.includeAdditionalCostComponent = costIt->second.get<bool>();
+  }
+  return true;
+}
+
 bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
                        LootTableRegistry::Diagnostics &diag,
                        std::string &error) {
@@ -421,7 +1301,7 @@ bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
   out.rawJson = v.serialize();
 
   ++diag.functionCounts[out.type];
-  if (isFunctionSupportedInLt1(out.kind))
+  if (isFunctionSupported(out.kind))
     ++diag.supportedFunctionNodes;
   else
     ++diag.todoFunctionNodes;
@@ -457,42 +1337,14 @@ bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
     break;
   }
   case LootFunctionNode::Kind::EnchantRandomly: {
-    if (auto optIt = obj.find("options"); optIt != obj.end()) {
-      if (optIt->second.is<std::string>()) {
-        const std::string &raw = optIt->second.get<std::string>();
-        if (!raw.empty() && raw.front() == '#') {
-          out.optionTag = normalizeId(raw.substr(1));
-        } else {
-          out.optionIds.push_back(normalizeId(raw));
-        }
-      } else if (optIt->second.is<picojson::array>()) {
-        for (const auto &elem : optIt->second.get<picojson::array>()) {
-          if (!elem.is<std::string>()) {
-            error = "enchant_randomly options array element must be string";
-            return false;
-          }
-          out.optionIds.push_back(normalizeId(elem.get<std::string>()));
-        }
-      } else {
-        error = "enchant_randomly 'options' must be string or array";
-        return false;
-      }
-    }
+    if (!parseEnchantOptions(obj, out, error))
+      return false;
     if (auto compatIt = obj.find("only_compatible"); compatIt != obj.end()) {
       if (!compatIt->second.is<bool>()) {
         error = "enchant_randomly 'only_compatible' must be boolean";
         return false;
       }
       out.onlyCompatible = compatIt->second.get<bool>();
-    }
-    if (auto costIt = obj.find("include_additional_cost_component");
-        costIt != obj.end()) {
-      if (!costIt->second.is<bool>()) {
-        error =
-            "enchant_randomly 'include_additional_cost_component' must be boolean";
-        return false;
-      }
-      out.includeAdditionalCostComponent = costIt->second.get<bool>();
     }
     break;
   }
@@ -535,8 +1387,182 @@ bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
     }
     break;
   }
-  default:
-    // TODO(LT-2/LT-5): parse structured fields for deferred functions as each is wired.
+  case LootFunctionNode::Kind::ExplosionDecay:
+    break;
+  case LootFunctionNode::Kind::EnchantedCountIncrease: {
+    auto enchIt = obj.find("enchantment");
+    auto cntIt = obj.find("count");
+    if (enchIt == obj.end() || !enchIt->second.is<std::string>() ||
+        cntIt == obj.end()) {
+      error = "enchanted_count_increase missing 'enchantment' or 'count'";
+      return false;
+    }
+    out.id = normalizeId(enchIt->second.get<std::string>());
+    if (!parseNumberProviderJson(cntIt->second, out.numberValue, error))
+      return false;
+    if (auto limIt = obj.find("limit"); limIt != obj.end()) {
+      if (!limIt->second.is<double>()) {
+        error = "enchanted_count_increase 'limit' must be numeric";
+        return false;
+      }
+      out.limit = static_cast<int>(limIt->second.get<double>());
+    }
+    break;
+  }
+  case LootFunctionNode::Kind::CopyComponents: {
+    auto srcIt = obj.find("source");
+    if (srcIt == obj.end() || !srcIt->second.is<std::string>()) {
+      error = "copy_components missing string 'source'";
+      return false;
+    }
+    const std::string &src = srcIt->second.get<std::string>();
+    if (src == "block_entity")
+      out.copySource = LootFunctionNode::CopySource::BlockEntity;
+    else if (src == "this")
+      out.copySource = LootFunctionNode::CopySource::This;
+    else if (src == "attacking_entity")
+      out.copySource = LootFunctionNode::CopySource::AttackingEntity;
+    else if (src == "direct_attacking_entity")
+      out.copySource = LootFunctionNode::CopySource::DirectAttackingEntity;
+    else if (src == "attacking_player")
+      out.copySource = LootFunctionNode::CopySource::LastDamagePlayer;
+    else if (src == "tool")
+      out.copySource = LootFunctionNode::CopySource::Tool;
+    else
+      out.copySource = LootFunctionNode::CopySource::Unsupported;
+
+    auto readCompList = [&](const char *fieldName,
+                            std::vector<std::string> &dst) -> bool {
+      auto it = obj.find(fieldName);
+      if (it == obj.end())
+        return true;
+      if (!it->second.is<picojson::array>()) {
+        error = std::string("copy_components '") + fieldName + "' must be array";
+        return false;
+      }
+      for (const auto &elem : it->second.get<picojson::array>()) {
+        if (!elem.is<std::string>()) {
+          error = std::string("copy_components '") + fieldName +
+                  "' element must be string";
+          return false;
+        }
+        dst.push_back(normalizeId(elem.get<std::string>()));
+      }
+      return true;
+    };
+    if (!readCompList("include", out.includeComponents) ||
+        !readCompList("exclude", out.excludeComponents)) {
+      return false;
+    }
+    break;
+  }
+  case LootFunctionNode::Kind::EnchantWithLevels: {
+    auto lvlIt = obj.find("levels");
+    if (lvlIt == obj.end()) {
+      error = "enchant_with_levels missing 'levels'";
+      return false;
+    }
+    if (!parseNumberProviderJson(lvlIt->second, out.numberValue, error))
+      return false;
+    if (!parseEnchantOptions(obj, out, error))
+      return false;
+    break;
+  }
+  case LootFunctionNode::Kind::ApplyBonus: {
+    auto enchIt = obj.find("enchantment");
+    auto formIt = obj.find("formula");
+    if (enchIt == obj.end() || !enchIt->second.is<std::string>() ||
+        formIt == obj.end() || !formIt->second.is<std::string>()) {
+      error = "apply_bonus missing 'enchantment' or 'formula'";
+      return false;
+    }
+    out.id = normalizeId(enchIt->second.get<std::string>());
+    const std::string formula = normalizeId(formIt->second.get<std::string>());
+    if (formula == "minecraft:ore_drops") {
+      out.bonusFormula = LootFunctionNode::BonusFormula::OreDrops;
+    } else if (formula == "minecraft:uniform_bonus_count") {
+      out.bonusFormula = LootFunctionNode::BonusFormula::UniformBonusCount;
+      auto paramIt = obj.find("parameters");
+      if (paramIt == obj.end() || !paramIt->second.is<picojson::object>()) {
+        error = "uniform_bonus_count missing 'parameters'";
+        return false;
+      }
+      auto multIt = paramIt->second.get<picojson::object>().find("bonusMultiplier");
+      if (multIt == paramIt->second.get<picojson::object>().end() ||
+          !multIt->second.is<double>()) {
+        error = "uniform_bonus_count missing numeric 'bonusMultiplier'";
+        return false;
+      }
+      out.bonusMultiplier = static_cast<int>(multIt->second.get<double>());
+    } else if (formula == "minecraft:binomial_with_bonus_count") {
+      out.bonusFormula = LootFunctionNode::BonusFormula::BinomialWithBonusCount;
+      auto paramIt = obj.find("parameters");
+      if (paramIt == obj.end() || !paramIt->second.is<picojson::object>()) {
+        error = "binomial_with_bonus_count missing 'parameters'";
+        return false;
+      }
+      const auto &pObj = paramIt->second.get<picojson::object>();
+      auto extIt = pObj.find("extra");
+      auto probIt = pObj.find("probability");
+      if (extIt == pObj.end() || !extIt->second.is<double>() ||
+          probIt == pObj.end() || !probIt->second.is<double>()) {
+        error = "binomial_with_bonus_count missing 'extra' or 'probability'";
+        return false;
+      }
+      out.bonusExtra = static_cast<int>(extIt->second.get<double>());
+      out.bonusProbability = static_cast<float>(probIt->second.get<double>());
+    } else {
+      error = "unsupported apply_bonus formula: " + formula;
+      return false;
+    }
+    break;
+  }
+  case LootFunctionNode::Kind::FurnaceSmelt: {
+    if (auto uIt = obj.find("use_input_count"); uIt != obj.end()) {
+      if (!uIt->second.is<bool>()) {
+        error = "furnace_smelt 'use_input_count' must be boolean";
+        return false;
+      }
+      out.useInputCount = uIt->second.get<bool>();
+    }
+    break;
+  }
+  case LootFunctionNode::Kind::CopyState: {
+    auto blkIt = obj.find("block");
+    auto propsIt = obj.find("properties");
+    if (blkIt == obj.end() || !blkIt->second.is<std::string>() ||
+        propsIt == obj.end() || !propsIt->second.is<picojson::array>()) {
+      error = "copy_state missing 'block' or 'properties'";
+      return false;
+    }
+    out.id = normalizeId(blkIt->second.get<std::string>());
+    for (const auto &p : propsIt->second.get<picojson::array>()) {
+      if (!p.is<std::string>()) {
+        error = "copy_state property name must be string";
+        return false;
+      }
+      out.copyProperties.push_back(p.get<std::string>());
+    }
+    break;
+  }
+  case LootFunctionNode::Kind::LimitCount: {
+    auto limIt = obj.find("limit");
+    if (limIt == obj.end()) {
+      error = "limit_count missing 'limit'";
+      return false;
+    }
+    if (!parseIntRangeJson(limIt->second, out.limitRange, error))
+      return false;
+    break;
+  }
+  case LootFunctionNode::Kind::SetStewEffect:
+  case LootFunctionNode::Kind::ExplorationMap:
+  case LootFunctionNode::Kind::SetName:
+  case LootFunctionNode::Kind::SetOminousBottleAmplifier:
+  case LootFunctionNode::Kind::SetInstrument:
+  case LootFunctionNode::Kind::SetComponents:
+  case LootFunctionNode::Kind::Unknown:
+    // TODO(LT-5): parse structured fields for long-tail functions as each is wired.
     break;
   }
   return true;

@@ -59,7 +59,8 @@ enum class DamageKind {
   InWall,
   OutOfBorder,
   Wither,
-  GenericKill
+  GenericKill,
+  LightningBolt
 };
 
 struct DamageSource;

@@ -1,72 +1,128 @@
 #include "redstone/world/loot/loot_table.hpp"
 
+#include "redstone/world/block/block.hpp"
+#include "redstone/world/block/block_tags.hpp"
+#include "redstone/world/block/entity/block_entity.hpp"
+#include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/living_entity.hpp"
+#include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/mob/livestock.hpp"
+#include "redstone/world/entity/mob/slime.hpp"
+#include "redstone/world/fluid/fluid.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_tags.hpp"
 #include "redstone/world/item/potion.hpp"
+#include "redstone/world/level/engine.hpp"
 #include "redstone/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
+#include <limits>
 #include <string_view>
 
 namespace redstone {
 namespace {
 
+// ---------------------------------------------------------------------------
+// Vanilla 26.1 Enchantment Metadata (`Enchantments.java` + `VanillaEnchantmentTagsProvider.java`)
+// ---------------------------------------------------------------------------
+enum ExclGroup : std::uint8_t {
+  kExclNone = 0,
+  kExclArmor = 1u << 0,
+  kExclBoots = 1u << 1,
+  kExclBow = 1u << 2,
+  kExclCrossbow = 1u << 3,
+  kExclDamage = 1u << 4,
+  kExclMining = 1u << 5,
+  kExclRiptide = 1u << 6,
+};
+
+enum SlotMask : std::uint8_t {
+  kSlotMainHand = 1u << 0,
+  kSlotOffHand = 1u << 1,
+  kSlotFeet = 1u << 2,
+  kSlotLegs = 1u << 3,
+  kSlotChest = 1u << 4,
+  kSlotHead = 1u << 5,
+  kSlotBody = 1u << 6,
+  kSlotSaddle = 1u << 7,
+  kSlotHand = kSlotMainHand | kSlotOffHand,
+  kSlotArmor = kSlotFeet | kSlotLegs | kSlotChest | kSlotHead,
+  kSlotAny = 0xFFu,
+};
+
 struct EnchantmentSpec {
   std::string_view id;
+  int weight;
   int maxLevel;
+  int minCostBase;
+  int minCostPerLevel;
+  int maxCostBase;
+  int maxCostPerLevel;
   std::string_view supportedItemsTag;
+  std::string_view primaryItemsTag; // empty => same as supportedItemsTag
+  std::uint8_t exclSelfMask;
+  std::uint8_t exclAgainstMask;
+  std::uint8_t slotMask;
   bool treasure;
   bool curse;
   bool onRandomLoot;
+
+  int minCost(int level) const noexcept {
+    return minCostBase + minCostPerLevel * (level - 1);
+  }
+  int maxCost(int level) const noexcept {
+    return maxCostBase + maxCostPerLevel * (level - 1);
+  }
 };
 
-// 对齐 26.1 `Enchantments.java` 与 `VanillaEnchantmentTagsProvider.java` 全部 43 种附魔元数据。
 constexpr std::array<EnchantmentSpec, 43> kVanillaEnchantments{{
-    {"minecraft:protection", 4, "minecraft:enchantable/armor", false, false, true},
-    {"minecraft:fire_protection", 4, "minecraft:enchantable/armor", false, false, true},
-    {"minecraft:feather_falling", 4, "minecraft:enchantable/foot_armor", false, false, true},
-    {"minecraft:blast_protection", 4, "minecraft:enchantable/armor", false, false, true},
-    {"minecraft:projectile_protection", 4, "minecraft:enchantable/armor", false, false, true},
-    {"minecraft:respiration", 3, "minecraft:enchantable/head_armor", false, false, true},
-    {"minecraft:aqua_affinity", 1, "minecraft:enchantable/head_armor", false, false, true},
-    {"minecraft:thorns", 3, "minecraft:enchantable/armor", false, false, true},
-    {"minecraft:depth_strider", 3, "minecraft:enchantable/foot_armor", false, false, true},
-    {"minecraft:frost_walker", 2, "minecraft:enchantable/foot_armor", true, false, true},
-    {"minecraft:binding_curse", 1, "minecraft:enchantable/equippable", true, true, true},
-    {"minecraft:soul_speed", 3, "minecraft:enchantable/foot_armor", true, false, false},
-    {"minecraft:swift_sneak", 3, "minecraft:enchantable/leg_armor", true, false, false},
-    {"minecraft:sharpness", 5, "minecraft:enchantable/sharp_weapon", false, false, true},
-    {"minecraft:smite", 5, "minecraft:enchantable/weapon", false, false, true},
-    {"minecraft:bane_of_arthropods", 5, "minecraft:enchantable/weapon", false, false, true},
-    {"minecraft:knockback", 2, "minecraft:enchantable/melee_weapon", false, false, true},
-    {"minecraft:fire_aspect", 2, "minecraft:enchantable/fire_aspect", false, false, true},
-    {"minecraft:looting", 3, "minecraft:enchantable/melee_weapon", false, false, true},
-    {"minecraft:sweeping_edge", 3, "minecraft:enchantable/sweeping", false, false, true},
-    {"minecraft:efficiency", 5, "minecraft:enchantable/mining", false, false, true},
-    {"minecraft:silk_touch", 1, "minecraft:enchantable/mining_loot", false, false, true},
-    {"minecraft:unbreaking", 3, "minecraft:enchantable/durability", false, false, true},
-    {"minecraft:fortune", 3, "minecraft:enchantable/mining_loot", false, false, true},
-    {"minecraft:power", 5, "minecraft:enchantable/bow", false, false, true},
-    {"minecraft:punch", 2, "minecraft:enchantable/bow", false, false, true},
-    {"minecraft:flame", 1, "minecraft:enchantable/bow", false, false, true},
-    {"minecraft:infinity", 1, "minecraft:enchantable/bow", false, false, true},
-    {"minecraft:luck_of_the_sea", 3, "minecraft:enchantable/fishing", false, false, true},
-    {"minecraft:lure", 3, "minecraft:enchantable/fishing", false, false, true},
-    {"minecraft:loyalty", 3, "minecraft:enchantable/trident", false, false, true},
-    {"minecraft:impaling", 5, "minecraft:enchantable/trident", false, false, true},
-    {"minecraft:riptide", 3, "minecraft:enchantable/trident", false, false, true},
-    {"minecraft:lunge", 3, "minecraft:enchantable/lunge", false, false, true},
-    {"minecraft:channeling", 1, "minecraft:enchantable/trident", false, false, true},
-    {"minecraft:multishot", 1, "minecraft:enchantable/crossbow", false, false, true},
-    {"minecraft:quick_charge", 3, "minecraft:enchantable/crossbow", false, false, true},
-    {"minecraft:piercing", 4, "minecraft:enchantable/crossbow", false, false, true},
-    {"minecraft:density", 5, "minecraft:enchantable/mace", false, false, true},
-    {"minecraft:breach", 4, "minecraft:enchantable/mace", false, false, true},
-    {"minecraft:wind_burst", 3, "minecraft:enchantable/mace", true, false, false},
-    {"minecraft:mending", 1, "minecraft:enchantable/durability", true, false, true},
-    {"minecraft:vanishing_curse", 1, "minecraft:enchantable/vanishing", true, true, true},
+    {"minecraft:protection", 10, 4, 1, 11, 12, 11, "minecraft:enchantable/armor", "", kExclArmor, kExclArmor, kSlotArmor, false, false, true},
+    {"minecraft:fire_protection", 5, 4, 10, 8, 18, 8, "minecraft:enchantable/armor", "", kExclArmor, kExclArmor, kSlotArmor, false, false, true},
+    {"minecraft:feather_falling", 5, 4, 5, 6, 11, 6, "minecraft:enchantable/foot_armor", "", kExclNone, kExclNone, kSlotArmor, false, false, true},
+    {"minecraft:blast_protection", 2, 4, 5, 8, 13, 8, "minecraft:enchantable/armor", "", kExclArmor, kExclArmor, kSlotArmor, false, false, true},
+    {"minecraft:projectile_protection", 5, 4, 3, 6, 9, 6, "minecraft:enchantable/armor", "", kExclArmor, kExclArmor, kSlotArmor, false, false, true},
+    {"minecraft:respiration", 2, 3, 10, 10, 40, 10, "minecraft:enchantable/head_armor", "", kExclNone, kExclNone, kSlotHead, false, false, true},
+    {"minecraft:aqua_affinity", 2, 1, 1, 0, 41, 0, "minecraft:enchantable/head_armor", "", kExclNone, kExclNone, kSlotHead, false, false, true},
+    {"minecraft:thorns", 1, 3, 10, 20, 60, 20, "minecraft:enchantable/armor", "minecraft:enchantable/chest_armor", kExclNone, kExclNone, kSlotAny, false, false, true},
+    {"minecraft:depth_strider", 2, 3, 10, 10, 25, 10, "minecraft:enchantable/foot_armor", "", kExclBoots, kExclBoots, kSlotFeet, false, false, true},
+    {"minecraft:frost_walker", 2, 2, 10, 10, 25, 10, "minecraft:enchantable/foot_armor", "", kExclBoots, kExclBoots, kSlotFeet, true, false, true},
+    {"minecraft:binding_curse", 1, 1, 25, 0, 50, 0, "minecraft:enchantable/equippable", "", kExclNone, kExclNone, kSlotArmor, true, true, true},
+    {"minecraft:soul_speed", 1, 3, 10, 10, 25, 10, "minecraft:enchantable/foot_armor", "", kExclNone, kExclNone, kSlotFeet, true, false, false},
+    {"minecraft:swift_sneak", 1, 3, 25, 25, 75, 25, "minecraft:enchantable/leg_armor", "", kExclNone, kExclNone, kSlotLegs, true, false, false},
+    {"minecraft:sharpness", 10, 5, 1, 11, 21, 11, "minecraft:enchantable/sharp_weapon", "minecraft:enchantable/melee_weapon", kExclDamage, kExclDamage, kSlotMainHand, false, false, true},
+    {"minecraft:smite", 5, 5, 5, 8, 25, 8, "minecraft:enchantable/weapon", "minecraft:enchantable/melee_weapon", kExclDamage, kExclDamage, kSlotMainHand, false, false, true},
+    {"minecraft:bane_of_arthropods", 5, 5, 5, 8, 25, 8, "minecraft:enchantable/weapon", "minecraft:enchantable/melee_weapon", kExclDamage, kExclDamage, kSlotMainHand, false, false, true},
+    {"minecraft:knockback", 5, 2, 5, 20, 55, 20, "minecraft:enchantable/melee_weapon", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
+    {"minecraft:fire_aspect", 2, 2, 10, 20, 60, 20, "minecraft:enchantable/fire_aspect", "minecraft:enchantable/melee_weapon", kExclNone, kExclNone, kSlotMainHand, false, false, true},
+    {"minecraft:looting", 2, 3, 15, 9, 65, 9, "minecraft:enchantable/melee_weapon", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
+    {"minecraft:sweeping_edge", 2, 3, 5, 9, 20, 9, "minecraft:enchantable/sweeping", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
+    {"minecraft:efficiency", 10, 5, 1, 10, 51, 10, "minecraft:enchantable/mining", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
+    {"minecraft:silk_touch", 1, 1, 15, 0, 65, 0, "minecraft:enchantable/mining_loot", "", kExclMining, kExclMining, kSlotMainHand, false, false, true},
+    {"minecraft:unbreaking", 5, 3, 5, 8, 55, 8, "minecraft:enchantable/durability", "", kExclNone, kExclNone, kSlotAny, false, false, true},
+    {"minecraft:fortune", 2, 3, 15, 9, 65, 9, "minecraft:enchantable/mining_loot", "", kExclMining, kExclMining, kSlotMainHand, false, false, true},
+    {"minecraft:power", 10, 5, 1, 10, 16, 10, "minecraft:enchantable/bow", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
+    {"minecraft:punch", 2, 2, 12, 20, 37, 20, "minecraft:enchantable/bow", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
+    {"minecraft:flame", 2, 1, 20, 0, 50, 0, "minecraft:enchantable/bow", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
+    {"minecraft:infinity", 1, 1, 20, 0, 50, 0, "minecraft:enchantable/bow", "", kExclBow, kExclBow, kSlotMainHand, false, false, true},
+    {"minecraft:luck_of_the_sea", 2, 3, 15, 9, 65, 9, "minecraft:enchantable/fishing", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
+    {"minecraft:lure", 2, 3, 15, 9, 65, 9, "minecraft:enchantable/fishing", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
+    {"minecraft:loyalty", 5, 3, 12, 7, 50, 0, "minecraft:enchantable/trident", "", kExclRiptide, kExclNone, kSlotMainHand, false, false, true},
+    {"minecraft:impaling", 2, 5, 1, 8, 21, 8, "minecraft:enchantable/trident", "", kExclDamage, kExclDamage, kSlotMainHand, false, false, true},
+    {"minecraft:riptide", 2, 3, 17, 7, 50, 0, "minecraft:enchantable/trident", "", kExclRiptide, kExclRiptide, kSlotHand, false, false, true},
+    {"minecraft:lunge", 5, 3, 5, 8, 25, 8, "minecraft:enchantable/lunge", "", kExclNone, kExclNone, kSlotHand, false, false, true},
+    {"minecraft:channeling", 1, 1, 25, 0, 50, 0, "minecraft:enchantable/trident", "", kExclRiptide, kExclNone, kSlotMainHand, false, false, true},
+    {"minecraft:multishot", 2, 1, 20, 0, 50, 0, "minecraft:enchantable/crossbow", "", kExclCrossbow, kExclCrossbow, kSlotMainHand, false, false, true},
+    {"minecraft:quick_charge", 5, 3, 12, 20, 50, 0, "minecraft:enchantable/crossbow", "", kExclNone, kExclNone, kSlotHand, false, false, true},
+    {"minecraft:piercing", 10, 4, 1, 10, 50, 0, "minecraft:enchantable/crossbow", "", kExclCrossbow, kExclCrossbow, kSlotMainHand, false, false, true},
+    {"minecraft:density", 5, 5, 5, 8, 25, 8, "minecraft:enchantable/mace", "", kExclDamage, kExclDamage, kSlotMainHand, false, false, true},
+    {"minecraft:breach", 2, 4, 15, 9, 65, 9, "minecraft:enchantable/mace", "", kExclDamage, kExclDamage, kSlotMainHand, false, false, true},
+    {"minecraft:wind_burst", 2, 3, 15, 9, 65, 9, "minecraft:enchantable/mace", "", kExclNone, kExclNone, kSlotMainHand, true, false, false},
+    {"minecraft:mending", 2, 1, 25, 25, 75, 25, "minecraft:enchantable/durability", "", kExclBow, kExclNone, kSlotAny, true, false, true},
+    {"minecraft:vanishing_curse", 1, 1, 25, 0, 50, 0, "minecraft:enchantable/vanishing", "", kExclNone, kExclNone, kSlotAny, true, true, true},
 }};
 
 const EnchantmentSpec *findEnchantmentSpec(std::string_view rawId) noexcept {
@@ -86,20 +142,84 @@ bool enchantmentInTag(const EnchantmentSpec &spec,
   if (clean == "minecraft:on_random_loot" || clean == "on_random_loot" ||
       clean == "minecraft:tradeable" || clean == "tradeable")
     return spec.onRandomLoot;
-  if (clean == "minecraft:treasure" || clean == "treasure")
+  if (clean == "minecraft:treasure" || clean == "treasure" ||
+      clean == "minecraft:double_trade_price" || clean == "double_trade_price")
     return spec.treasure;
-  if (clean == "minecraft:non_treasure" || clean == "non_treasure")
-    return !spec.treasure;
-  if (clean == "minecraft:curse" || clean == "curse")
-    return spec.curse;
-  if (clean == "minecraft:in_enchanting_table" ||
+  if (clean == "minecraft:non_treasure" || clean == "non_treasure" ||
+      clean == "minecraft:in_enchanting_table" ||
       clean == "in_enchanting_table" ||
       clean == "minecraft:on_mob_spawn_equipment" ||
       clean == "on_mob_spawn_equipment" ||
       clean == "minecraft:on_traded_equipment" ||
       clean == "on_traded_equipment")
     return !spec.treasure;
+  if (clean == "minecraft:curse" || clean == "curse")
+    return spec.curse;
+  if (clean == "minecraft:smelts_loot" || clean == "smelts_loot")
+    return spec.id == "minecraft:fire_aspect";
+  if (clean == "minecraft:prevents_bee_spawns_when_mining" ||
+      clean == "prevents_bee_spawns_when_mining" ||
+      clean == "minecraft:prevents_decorated_pot_shattering" ||
+      clean == "prevents_decorated_pot_shattering" ||
+      clean == "minecraft:prevents_ice_melting" ||
+      clean == "prevents_ice_melting" ||
+      clean == "minecraft:prevents_infested_spawns" ||
+      clean == "prevents_infested_spawns")
+    return spec.id == "minecraft:silk_touch";
+  if (clean == "minecraft:armor_exclusive" || clean == "armor_exclusive")
+    return (spec.exclSelfMask & kExclArmor) != 0;
+  if (clean == "minecraft:boots_exclusive" || clean == "boots_exclusive")
+    return (spec.exclSelfMask & kExclBoots) != 0;
+  if (clean == "minecraft:bow_exclusive" || clean == "bow_exclusive")
+    return (spec.exclSelfMask & kExclBow) != 0;
+  if (clean == "minecraft:crossbow_exclusive" || clean == "crossbow_exclusive")
+    return (spec.exclSelfMask & kExclCrossbow) != 0;
+  if (clean == "minecraft:damage_exclusive" || clean == "damage_exclusive")
+    return (spec.exclSelfMask & kExclDamage) != 0;
+  if (clean == "minecraft:mining_exclusive" || clean == "mining_exclusive")
+    return (spec.exclSelfMask & kExclMining) != 0;
+  if (clean == "minecraft:riptide_exclusive" || clean == "riptide_exclusive")
+    return (spec.exclSelfMask & kExclRiptide) != 0;
   return false;
+}
+
+bool areEnchantmentsCompatible(const EnchantmentSpec &a,
+                               const EnchantmentSpec &b) noexcept {
+  return &a != &b && (a.exclAgainstMask & b.exclSelfMask) == 0 &&
+         (b.exclAgainstMask & a.exclSelfMask) == 0;
+}
+
+constexpr std::array<EquipmentSlot, 8> kAllEquipmentSlots{
+    EquipmentSlot::MainHand, EquipmentSlot::OffHand, EquipmentSlot::Feet,
+    EquipmentSlot::Legs,     EquipmentSlot::Chest,   EquipmentSlot::Head,
+    EquipmentSlot::Body,     EquipmentSlot::Saddle};
+
+int getEntityEnchantmentLevel(const LivingEntity &entity,
+                              std::string_view rawEnchId) {
+  const std::string canonical = canonicalName(std::string(rawEnchId));
+  const EnchantmentSpec *spec = findEnchantmentSpec(canonical);
+  const std::uint8_t mask =
+      spec ? spec->slotMask : static_cast<std::uint8_t>(kSlotMainHand);
+  int best = 0;
+  for (std::size_t i = 0; i < kAllEquipmentSlots.size(); ++i) {
+    if ((mask & (1u << i)) == 0)
+      continue;
+    const ItemStack &piece = entity.getItemBySlot(kAllEquipmentSlots[i]);
+    if (!piece.empty())
+      best = std::max(best, piece.enchantmentLevel(canonical));
+  }
+  return best;
+}
+
+int javaMathRound(float value) noexcept {
+  if (std::isnan(value))
+    return 0;
+  const double floored = std::floor(static_cast<double>(value) + 0.5);
+  if (floored >= static_cast<double>(std::numeric_limits<int>::max()))
+    return std::numeric_limits<int>::max();
+  if (floored <= static_cast<double>(std::numeric_limits<int>::min()))
+    return std::numeric_limits<int>::min();
+  return static_cast<int>(floored);
 }
 
 ItemStack applyEnchantmentToStack(ItemStack stack, std::string_view enchId,
@@ -119,6 +239,840 @@ ItemStack applyEnchantmentToStack(ItemStack stack, std::string_view enchId,
   return withItemComponents(std::move(stack), std::move(data));
 }
 
+// ---------------------------------------------------------------------------
+// Vanilla 26.1 Entity Type Tags (`EntityTypeTagsProvider.java`)
+// ---------------------------------------------------------------------------
+bool entityTypeInTag(std::string_view entityType, std::string_view tag) {
+  std::string_view clean = tag;
+  if (!clean.empty() && clean.front() == '#')
+    clean.remove_prefix(1);
+  if (clean == "minecraft:skeletons" || clean == "skeletons") {
+    return entityType == "minecraft:skeleton" ||
+           entityType == "minecraft:stray" ||
+           entityType == "minecraft:wither_skeleton" ||
+           entityType == "minecraft:skeleton_horse" ||
+           entityType == "minecraft:bogged" ||
+           entityType == "minecraft:parched";
+  }
+  if (clean == "minecraft:zombies" || clean == "zombies") {
+    return entityType == "minecraft:zombie_horse" ||
+           entityType == "minecraft:camel_husk" ||
+           entityType == "minecraft:zombie" ||
+           entityType == "minecraft:zombie_villager" ||
+           entityType == "minecraft:zombified_piglin" ||
+           entityType == "minecraft:zoglin" ||
+           entityType == "minecraft:drowned" ||
+           entityType == "minecraft:husk" ||
+           entityType == "minecraft:zombie_nautilus";
+  }
+  if (clean == "minecraft:raiders" || clean == "raiders") {
+    return entityType == "minecraft:evoker" ||
+           entityType == "minecraft:pillager" ||
+           entityType == "minecraft:ravager" ||
+           entityType == "minecraft:vindicator" ||
+           entityType == "minecraft:illusioner" ||
+           entityType == "minecraft:witch";
+  }
+  if (clean == "minecraft:undead" || clean == "undead") {
+    return entityTypeInTag(entityType, "minecraft:skeletons") ||
+           entityTypeInTag(entityType, "minecraft:zombies") ||
+           entityType == "minecraft:wither" ||
+           entityType == "minecraft:phantom";
+  }
+  if (clean == "minecraft:arrows" || clean == "arrows") {
+    return entityType == "minecraft:arrow" ||
+           entityType == "minecraft:spectral_arrow";
+  }
+  if (clean == "minecraft:beehive_inhabitors" || clean == "beehive_inhabitors")
+    return entityType == "minecraft:bee";
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla 26.1 DamageType Tags (`DamageTypeTagsProvider.java`)
+// ---------------------------------------------------------------------------
+bool damageSourceHasTag(const DamageSource &src, std::string_view tag) {
+  std::string_view clean = tag;
+  if (!clean.empty() && clean.front() == '#')
+    clean.remove_prefix(1);
+  if (clean == "minecraft:is_projectile" || clean == "is_projectile")
+    return src.isProjectile || src.kind == DamageKind::Projectile;
+  if (clean == "minecraft:is_lightning" || clean == "is_lightning")
+    return src.isLightning || src.kind == DamageKind::LightningBolt;
+  if (clean == "minecraft:is_explosion" || clean == "is_explosion")
+    return src.isExplosion || src.kind == DamageKind::Explosion;
+  if (clean == "minecraft:is_fire" || clean == "is_fire")
+    return src.isFire || src.kind == DamageKind::Fire ||
+           src.kind == DamageKind::Lava ||
+           src.kind == DamageKind::LightningBolt;
+  if (clean == "minecraft:is_fall" || clean == "is_fall")
+    return src.isFall || src.kind == DamageKind::Fall ||
+           src.kind == DamageKind::EnderPearl;
+  if (clean == "minecraft:is_drowning" || clean == "is_drowning")
+    return src.kind == DamageKind::Drown;
+  if (clean == "minecraft:is_freezing" || clean == "is_freezing")
+    return src.isFreezing || src.kind == DamageKind::Freeze;
+  if (clean == "minecraft:bypasses_armor" || clean == "bypasses_armor")
+    return src.bypassesArmor;
+  if (clean == "minecraft:bypasses_invulnerability" ||
+      clean == "bypasses_invulnerability")
+    return src.bypassesInvulnerability;
+  if (clean == "minecraft:bypasses_effects" || clean == "bypasses_effects")
+    return src.bypassesEffects;
+  if (clean == "minecraft:bypasses_resistance" ||
+      clean == "bypasses_resistance")
+    return src.bypassesResistance;
+  if (clean == "minecraft:bypasses_cooldown" || clean == "bypasses_cooldown")
+    return src.bypassesCooldown;
+  if (clean == "minecraft:no_knockback" || clean == "no_knockback")
+    return src.noKnockback;
+  if (clean == "minecraft:no_impact" || clean == "no_impact")
+    return src.noImpact;
+  if (clean == "minecraft:damages_helmet" || clean == "damages_helmet")
+    return src.damagesHelmet;
+  if (clean == "minecraft:is_player_attack" || clean == "is_player_attack")
+    return src.kind == DamageKind::PlayerAttack;
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla 26.1 Smelting Map (`SmeltItemFunction` / `VanillaRecipeProvider.java`)
+// ---------------------------------------------------------------------------
+std::string_view smeltItemOutput(std::string_view inputId) {
+  struct SmeltPair {
+    std::string_view in;
+    std::string_view out;
+  };
+  static constexpr std::array<SmeltPair, 63> kRecipes{{
+      // Foods (all 8 used by vanilla loot tables + kelp + chorus_fruit)
+      {"minecraft:beef", "minecraft:cooked_beef"},
+      {"minecraft:chicken", "minecraft:cooked_chicken"},
+      {"minecraft:cod", "minecraft:cooked_cod"},
+      {"minecraft:mutton", "minecraft:cooked_mutton"},
+      {"minecraft:porkchop", "minecraft:cooked_porkchop"},
+      {"minecraft:potato", "minecraft:baked_potato"},
+      {"minecraft:rabbit", "minecraft:cooked_rabbit"},
+      {"minecraft:salmon", "minecraft:cooked_salmon"},
+      {"minecraft:kelp", "minecraft:dried_kelp"},
+      {"minecraft:chorus_fruit", "minecraft:popped_chorus_fruit"},
+      // Ores & raw metals
+      {"minecraft:raw_iron", "minecraft:iron_ingot"},
+      {"minecraft:iron_ore", "minecraft:iron_ingot"},
+      {"minecraft:deepslate_iron_ore", "minecraft:iron_ingot"},
+      {"minecraft:raw_copper", "minecraft:copper_ingot"},
+      {"minecraft:copper_ore", "minecraft:copper_ingot"},
+      {"minecraft:deepslate_copper_ore", "minecraft:copper_ingot"},
+      {"minecraft:raw_gold", "minecraft:gold_ingot"},
+      {"minecraft:gold_ore", "minecraft:gold_ingot"},
+      {"minecraft:deepslate_gold_ore", "minecraft:gold_ingot"},
+      {"minecraft:nether_gold_ore", "minecraft:gold_ingot"},
+      {"minecraft:coal_ore", "minecraft:coal"},
+      {"minecraft:deepslate_coal_ore", "minecraft:coal"},
+      {"minecraft:diamond_ore", "minecraft:diamond"},
+      {"minecraft:deepslate_diamond_ore", "minecraft:diamond"},
+      {"minecraft:emerald_ore", "minecraft:emerald"},
+      {"minecraft:deepslate_emerald_ore", "minecraft:emerald"},
+      {"minecraft:lapis_ore", "minecraft:lapis_lazuli"},
+      {"minecraft:deepslate_lapis_ore", "minecraft:lapis_lazuli"},
+      {"minecraft:redstone_ore", "minecraft:redstone"},
+      {"minecraft:deepslate_redstone_ore", "minecraft:redstone"},
+      {"minecraft:nether_quartz_ore", "minecraft:quartz"},
+      {"minecraft:ancient_debris", "minecraft:netherite_scrap"},
+      // Blocks & misc
+      {"minecraft:clay_ball", "minecraft:brick"},
+      {"minecraft:clay", "minecraft:terracotta"},
+      {"minecraft:cobblestone", "minecraft:stone"},
+      {"minecraft:stone", "minecraft:smooth_stone"},
+      {"minecraft:sandstone", "minecraft:smooth_sandstone"},
+      {"minecraft:red_sandstone", "minecraft:smooth_red_sandstone"},
+      {"minecraft:quartz_block", "minecraft:smooth_quartz"},
+      {"minecraft:stone_bricks", "minecraft:cracked_stone_bricks"},
+      {"minecraft:netherrack", "minecraft:nether_brick"},
+      {"minecraft:resin_clump", "minecraft:resin_brick"},
+      {"minecraft:wet_sponge", "minecraft:sponge"},
+      {"minecraft:cobbled_deepslate", "minecraft:deepslate"},
+      {"minecraft:deepslate_bricks", "minecraft:cracked_deepslate_bricks"},
+      {"minecraft:deepslate_tiles", "minecraft:cracked_deepslate_tiles"},
+      {"minecraft:nether_bricks", "minecraft:cracked_nether_bricks"},
+      {"minecraft:polished_blackstone_bricks",
+       "minecraft:cracked_polished_blackstone_bricks"},
+      {"minecraft:cactus", "minecraft:green_dye"},
+      {"minecraft:sea_pickle", "minecraft:lime_dye"},
+      {"minecraft:sand", "minecraft:glass"},
+      {"minecraft:red_sand", "minecraft:glass"},
+      // Terracotta -> Glazed Terracotta
+      {"minecraft:white_terracotta", "minecraft:white_glazed_terracotta"},
+      {"minecraft:orange_terracotta", "minecraft:orange_glazed_terracotta"},
+      {"minecraft:magenta_terracotta", "minecraft:magenta_glazed_terracotta"},
+      {"minecraft:light_blue_terracotta",
+       "minecraft:light_blue_glazed_terracotta"},
+      {"minecraft:yellow_terracotta", "minecraft:yellow_glazed_terracotta"},
+      {"minecraft:lime_terracotta", "minecraft:lime_glazed_terracotta"},
+      {"minecraft:pink_terracotta", "minecraft:pink_glazed_terracotta"},
+      {"minecraft:gray_terracotta", "minecraft:gray_glazed_terracotta"},
+      {"minecraft:light_gray_terracotta",
+       "minecraft:light_gray_glazed_terracotta"},
+      {"minecraft:cyan_terracotta", "minecraft:cyan_glazed_terracotta"},
+      {"minecraft:purple_terracotta", "minecraft:purple_glazed_terracotta"},
+  }};
+  for (const auto &r : kRecipes) {
+    if (r.in == inputId)
+      return r.out;
+  }
+  if (inputId == "minecraft:blue_terracotta")
+    return "minecraft:blue_glazed_terracotta";
+  if (inputId == "minecraft:brown_terracotta")
+    return "minecraft:brown_glazed_terracotta";
+  if (inputId == "minecraft:green_terracotta")
+    return "minecraft:green_glazed_terracotta";
+  if (inputId == "minecraft:red_terracotta")
+    return "minecraft:red_glazed_terracotta";
+  if (inputId == "minecraft:black_terracotta")
+    return "minecraft:black_glazed_terracotta";
+  if (itemHasTag(inputId, "minecraft:logs_that_burn").value_or(false))
+    return "minecraft:charcoal";
+  if (itemHasTag(inputId, "minecraft:smelts_to_glass").value_or(false))
+    return "minecraft:glass";
+  return {};
+}
+
+// ---------------------------------------------------------------------------
+// Condition Predicate Evaluators
+// ---------------------------------------------------------------------------
+bool parseIntStrict(std::string_view sv, int &out) noexcept {
+  if (sv.empty())
+    return false;
+  const char *begin = sv.data();
+  const char *end = begin + sv.size();
+  auto [ptr, ec] = std::from_chars(begin, end, out);
+  return ec == std::errc() && ptr == end;
+}
+
+bool matchSingleStateProperty(const BlockState &state,
+                              const StatePropertyMatcher &m) {
+  const Property *prop = state.block().stateDefinition().find(m.name);
+  if (!prop) {
+    if (!state.hasProperty(m.name))
+      return false;
+    const std::string_view actual = state.getView(m.name);
+    if (m.exact.has_value())
+      return actual == *m.exact;
+    int aInt = 0, minInt = 0, maxInt = 0;
+    if (m.minValue.has_value()) {
+      if (!parseIntStrict(actual, aInt) || !parseIntStrict(*m.minValue, minInt) ||
+          aInt < minInt) {
+        return false;
+      }
+    }
+    if (m.maxValue.has_value()) {
+      if (!parseIntStrict(actual, aInt) || !parseIntStrict(*m.maxValue, maxInt) ||
+          aInt > maxInt) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const std::string_view actual = state.getView(m.name);
+  if (m.exact.has_value()) {
+    std::uint32_t expectedIdx = 0;
+    return prop->indexOf(*m.exact, expectedIdx) && actual == *m.exact;
+  }
+
+  std::uint32_t actualIdx = 0;
+  if (!prop->indexOf(actual, actualIdx))
+    return false;
+
+  if (m.minValue.has_value()) {
+    std::uint32_t minIdx = 0;
+    if (!prop->indexOf(*m.minValue, minIdx))
+      return false;
+    int aInt = 0, minInt = 0;
+    if (parseIntStrict(actual, aInt) && parseIntStrict(*m.minValue, minInt)) {
+      if (aInt < minInt)
+        return false;
+    } else if (actualIdx < minIdx) {
+      return false;
+    }
+  }
+  if (m.maxValue.has_value()) {
+    std::uint32_t maxIdx = 0;
+    if (!prop->indexOf(*m.maxValue, maxIdx))
+      return false;
+    int aInt = 0, maxInt = 0;
+    if (parseIntStrict(actual, aInt) && parseIntStrict(*m.maxValue, maxInt)) {
+      if (aInt > maxInt)
+        return false;
+    } else if (actualIdx > maxIdx) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool matchStateProperties(const BlockState &state,
+                          const std::vector<StatePropertyMatcher> &matchers) {
+  for (const auto &m : matchers) {
+    if (!matchSingleStateProperty(state, m))
+      return false;
+  }
+  return true;
+}
+
+bool matchEnchantmentList(const std::map<std::string, int> &enchMap,
+                          const EnchantmentPredicateIR &ep) {
+  for (const auto &[enchId, lvl] : enchMap) {
+    if (!ep.levels.matches(lvl))
+      continue;
+    if (ep.enchantmentTag.has_value()) {
+      const EnchantmentSpec *spec = findEnchantmentSpec(enchId);
+      if (spec && enchantmentInTag(*spec, *ep.enchantmentTag))
+        return true;
+    } else if (!ep.enchantmentIds.empty()) {
+      if (std::find(ep.enchantmentIds.begin(), ep.enchantmentIds.end(),
+                    enchId) != ep.enchantmentIds.end()) {
+        return true;
+      }
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool matchItemPredicate(const ItemStack &stack, const ItemPredicateIR &pred) {
+  if (pred.hasUnsupportedMatcher)
+    return false;
+
+  if (pred.itemTag.has_value()) {
+    if (stack.empty() ||
+        !itemHasTag(stack.id, *pred.itemTag).value_or(false)) {
+      return false;
+    }
+  } else if (!pred.itemIds.empty()) {
+    if (stack.empty() ||
+        std::find(pred.itemIds.begin(), pred.itemIds.end(), stack.id) ==
+            pred.itemIds.end()) {
+      return false;
+    }
+  }
+
+  if (!pred.count.isAny() && !pred.count.matches(stack.count))
+    return false;
+
+  if (!pred.enchantments.empty()) {
+    if (!stack.components)
+      return false;
+    for (const auto &ep : pred.enchantments) {
+      if (!matchEnchantmentList(stack.components->enchantments, ep))
+        return false;
+    }
+  }
+  if (!pred.storedEnchantments.empty()) {
+    if (!stack.components)
+      return false;
+    for (const auto &ep : pred.storedEnchantments) {
+      if (!matchEnchantmentList(stack.components->storedEnchantments, ep))
+        return false;
+    }
+  }
+  if (pred.damage.has_value() && !pred.damage->matches(stack.damageValue()))
+    return false;
+  if (pred.durability.has_value()) {
+    if (!stack.isDamageableItem())
+      return false;
+    const int remaining = stack.maxDamage() - stack.damageValue();
+    if (!pred.durability->matches(remaining))
+      return false;
+  }
+  if (pred.exactCustomName.has_value()) {
+    if (!stack.components || !stack.components->customName.has_value() ||
+        *stack.components->customName != *pred.exactCustomName) {
+      return false;
+    }
+  }
+  if (pred.exactPotionId.has_value()) {
+    if (!stack.components ||
+        stack.components->potionId != *pred.exactPotionId) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool matchLocationPredicate(World *world, double x, double y, double z,
+                            const LocationPredicateIR &pred) {
+  if (pred.hasUnsupported)
+    return false;
+  if (pred.posX.has_value() && !pred.posX->matches(x))
+    return false;
+  if (pred.posY.has_value() && !pred.posY->matches(y))
+    return false;
+  if (pred.posZ.has_value() && !pred.posZ->matches(z))
+    return false;
+  if (pred.dimension.has_value()) {
+    if (!world || world->dimensionId() != *pred.dimension)
+      return false;
+  }
+
+  const Pos pos{static_cast<int>(std::floor(x)),
+                static_cast<int>(std::floor(y)),
+                static_cast<int>(std::floor(z))};
+  const bool needsWorld = pred.biomeTag.has_value() || !pred.biomes.empty() ||
+                          pred.smokey.has_value() || pred.light.has_value() ||
+                          pred.hasBlock || pred.hasFluid ||
+                          pred.canSeeSky.has_value();
+  if (!needsWorld)
+    return true;
+  if (!world)
+    return false;
+  const bool loaded = world->isLoaded(pos);
+
+  if (pred.biomeTag.has_value() || !pred.biomes.empty()) {
+    if (!loaded)
+      return false;
+    const std::string_view biome = world->getBiome(pos);
+    if (pred.biomeTag.has_value()) {
+      // TODO: biome tag lookup not yet exposed on World/WorldgenRegistries.
+      return false;
+    }
+    if (std::find(pred.biomes.begin(), pred.biomes.end(), biome) ==
+        pred.biomes.end()) {
+      return false;
+    }
+  }
+
+  if (pred.smokey.has_value()) {
+    // TODO: CampfireBlock::isSmokeyPos not yet exposed in redstone-cpp.
+    return false;
+  }
+
+  if (pred.light.has_value()) {
+    if (!loaded)
+      return false;
+    if (!pred.light->matches(world->getBrightness(pos, 0)))
+      return false;
+  }
+
+  if (pred.hasBlock) {
+    if (!loaded)
+      return false;
+    const BlockState state = world->getBlock(pos);
+    if (pred.blockTag.has_value()) {
+      if (!world->hasBlockTag(state, *pred.blockTag).value_or(false))
+        return false;
+    } else if (!pred.blockIds.empty()) {
+      if (std::find(pred.blockIds.begin(), pred.blockIds.end(), state.name()) ==
+          pred.blockIds.end()) {
+        return false;
+      }
+    }
+    if (!matchStateProperties(state, pred.blockState))
+      return false;
+  }
+
+  if (pred.hasFluid) {
+    if (!loaded)
+      return false;
+    const BlockState state = world->getBlock(pos);
+    const FluidState fluid = fluidStateOf(state);
+    if (pred.fluidTag.has_value()) {
+      if (*pred.fluidTag == "minecraft:water") {
+        if (!fluidHasTag(fluid.getType(), FluidTag::Water))
+          return false;
+      } else if (*pred.fluidTag == "minecraft:lava") {
+        if (!fluidHasTag(fluid.getType(), FluidTag::Lava))
+          return false;
+      } else {
+        return false;
+      }
+    } else if (!pred.fluidIds.empty()) {
+      if (std::find(pred.fluidIds.begin(), pred.fluidIds.end(),
+                    fluid.getType().name()) == pred.fluidIds.end()) {
+        return false;
+      }
+    }
+    if (!pred.fluidState.empty() && !matchStateProperties(state, pred.fluidState))
+      return false;
+  }
+
+  if (pred.canSeeSky.has_value()) {
+    if (world->canSeeSky(pos) != *pred.canSeeSky)
+      return false;
+  }
+  return true;
+}
+
+EquipmentSlot toEquipmentSlot(LootEquipSlot s) noexcept {
+  switch (s) {
+  case LootEquipSlot::MainHand:
+    return EquipmentSlot::MainHand;
+  case LootEquipSlot::OffHand:
+    return EquipmentSlot::OffHand;
+  case LootEquipSlot::Feet:
+    return EquipmentSlot::Feet;
+  case LootEquipSlot::Legs:
+    return EquipmentSlot::Legs;
+  case LootEquipSlot::Chest:
+    return EquipmentSlot::Chest;
+  case LootEquipSlot::Head:
+    return EquipmentSlot::Head;
+  case LootEquipSlot::Body:
+    return EquipmentSlot::Body;
+  case LootEquipSlot::Saddle:
+    return EquipmentSlot::Saddle;
+  }
+  return EquipmentSlot::MainHand;
+}
+
+std::string_view dyeColorName(std::uint8_t colorId) noexcept {
+  static constexpr std::array<std::string_view, 16> kDyeColors{
+      "white", "orange", "magenta", "light_blue", "yellow", "lime",
+      "pink",  "gray",   "light_gray", "cyan",   "purple", "blue",
+      "brown", "green",  "red",     "black"};
+  return kDyeColors[colorId & 0x0Fu];
+}
+
+bool matchEntityPredicate(World *world, const std::optional<Vec3> &origin,
+                          const Entity *entity,
+                          const EntityPredicateIR &pred) {
+  if (!entity || pred.hasUnsupported)
+    return false;
+
+  if (pred.entityTypeTag.has_value()) {
+    if (!entityTypeInTag(entity->typeName(), *pred.entityTypeTag))
+      return false;
+  } else if (!pred.entityTypes.empty()) {
+    if (std::find(pred.entityTypes.begin(), pred.entityTypes.end(),
+                  entity->typeName()) == pred.entityTypes.end()) {
+      return false;
+    }
+  }
+
+  if (pred.isOnFire.has_value() && entity->isOnFire() != *pred.isOnFire)
+    return false;
+  if (pred.isSneaking.has_value() &&
+      entity->isCrouching() != *pred.isSneaking)
+    return false;
+  if (pred.isSprinting.has_value() &&
+      entity->isSprinting() != *pred.isSprinting)
+    return false;
+  if (pred.isSwimming.has_value() && entity->isSwimming() != *pred.isSwimming)
+    return false;
+  if (pred.isOnGround.has_value() && entity->onGround != *pred.isOnGround)
+    return false;
+  if (pred.isFlying.has_value() && entity->isFallFlying() != *pred.isFlying)
+    return false;
+  if (pred.isInWater.has_value() && entity->isInWater() != *pred.isInWater)
+    return false;
+
+  if (pred.isBaby.has_value()) {
+    const auto *mob = dynamic_cast<const Mob *>(entity);
+    const bool baby = mob ? mob->isBaby() : false;
+    if (baby != *pred.isBaby)
+      return false;
+  }
+
+  if (!pred.equipment.empty()) {
+    if (!entity->isLiving())
+      return false;
+    const auto *living = static_cast<const LivingEntity *>(entity);
+    for (const auto &[slot, itemPred] : pred.equipment) {
+      if (!matchItemPredicate(living->getItemBySlot(toEquipmentSlot(slot)),
+                              itemPred)) {
+        return false;
+      }
+    }
+  }
+
+  if (pred.location.has_value()) {
+    if (!matchLocationPredicate(world, entity->position.x, entity->position.y,
+                                entity->position.z, *pred.location)) {
+      return false;
+    }
+  }
+  if (pred.steppingOn.has_value()) {
+    if (!entity->onGround || !world)
+      return false;
+    const Pos onPos = entity->getOnPos(*world);
+    if (!matchLocationPredicate(world, onPos.x + 0.5, onPos.y + 0.5,
+                                onPos.z + 0.5, *pred.steppingOn)) {
+      return false;
+    }
+  }
+  if (pred.movementAffectedBy.has_value()) {
+    if (!world)
+      return false;
+    const Pos onPos = entity->getBlockPosBelowThatAffectsMyMovement(*world);
+    if (!matchLocationPredicate(world, onPos.x + 0.5, onPos.y + 0.5,
+                                onPos.z + 0.5, *pred.movementAffectedBy)) {
+      return false;
+    }
+  }
+
+  if (pred.periodicTick.has_value()) {
+    if (*pred.periodicTick <= 0 ||
+        (entity->tickCount % *pred.periodicTick) != 0) {
+      return false;
+    }
+  }
+
+  if (pred.vehicle) {
+    const auto v = entity->getVehicle();
+    if (!matchEntityPredicate(world, origin, v.get(), *pred.vehicle))
+      return false;
+  }
+  if (pred.passenger) {
+    bool anyMatch = false;
+    for (const auto &p : entity->getPassengers()) {
+      if (matchEntityPredicate(world, origin, p.get(), *pred.passenger)) {
+        anyMatch = true;
+        break;
+      }
+    }
+    if (!anyMatch)
+      return false;
+  }
+  if (pred.targetedEntity) {
+    const auto *mob = dynamic_cast<const Mob *>(entity);
+    const auto target = mob ? mob->getTarget() : nullptr;
+    if (!matchEntityPredicate(world, origin, target.get(),
+                              *pred.targetedEntity)) {
+      return false;
+    }
+  }
+
+  if (!pred.typeSpecificType.empty()) {
+    if (pred.typeSpecificType == "minecraft:slime") {
+      const auto *slime = dynamic_cast<const Slime *>(entity);
+      if (!slime || !pred.slimeSize.matches(slime->getSize()))
+        return false;
+    } else if (pred.typeSpecificType == "minecraft:sheep") {
+      const auto *sheep = dynamic_cast<const Sheep *>(entity);
+      if (!sheep)
+        return false;
+      if (pred.sheepSheared.has_value() &&
+          sheep->isSheared() != *pred.sheepSheared) {
+        return false;
+      }
+    } else if (pred.typeSpecificType == "minecraft:raider") {
+      // TODO: Raider entity subclass (`hasRaid` / `isCaptain`) not yet modeled in C++.
+      return false;
+    } else if (pred.typeSpecificType == "minecraft:fishing_hook") {
+      // TODO: FishingHook entity (`isOpenWaterFishing`) not yet modeled in C++.
+      return false;
+    } else {
+      return false;
+    }
+  }
+
+  for (const auto &[compId, expected] : pred.exactComponents) {
+    if (compId == "minecraft:sheep/color") {
+      const auto *sheep = dynamic_cast<const Sheep *>(entity);
+      if (!sheep || dyeColorName(sheep->color()) != expected)
+        return false;
+    } else {
+      // TODO: Entity DataComponents (`chicken/variant`, `mooshroom/variant`,
+      // `frog/variant`) not yet stored on Entity instances in C++.
+      return false;
+    }
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// CopyComponents helpers
+// ---------------------------------------------------------------------------
+bool shouldCopyComponent(const LootFunctionNode &fn,
+                         std::string_view compId) noexcept {
+  for (const auto &ex : fn.excludeComponents) {
+    if (ex == compId)
+      return false;
+  }
+  if (fn.includeComponents.empty())
+    return true;
+  for (const auto &inc : fn.includeComponents) {
+    if (inc == compId)
+      return true;
+  }
+  return false;
+}
+
+ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
+                                        ItemStack stack,
+                                        const BlockEntity &be) {
+  ItemComponentData data =
+      stack.components ? *stack.components : ItemComponentData{};
+  const nbt::Tag nbt = saveBlockEntityWithId(be);
+  const nbt::Tag *beComps = nbt.get("components");
+
+  auto copyExtraTag = [&](std::string_view compId, const nbt::Tag *legacyTag) {
+    if (!shouldCopyComponent(fn, compId))
+      return;
+    const nbt::Tag *src = legacyTag;
+    if (!src && beComps && beComps->type == 10)
+      src = beComps->get(std::string(compId));
+    if (src)
+      data.extraComponents[std::string(compId)] = *src;
+  };
+
+  if (shouldCopyComponent(fn, "minecraft:custom_name")) {
+    if (const nbt::Tag *cn = nbt.get("CustomName"); cn && cn->type == 8) {
+      data.customName = cn->text;
+    } else if (beComps && beComps->type == 10) {
+      if (const nbt::Tag *cnComp = beComps->get("minecraft:custom_name");
+          cnComp && cnComp->type == 8) {
+        data.customName = cnComp->text;
+      }
+    }
+  }
+
+  if (shouldCopyComponent(fn, "minecraft:item_name") && beComps &&
+      beComps->type == 10) {
+    if (const nbt::Tag *inComp = beComps->get("minecraft:item_name");
+        inComp && inComp->type == 8) {
+      data.itemName = inComp->text;
+    }
+  }
+
+  if (shouldCopyComponent(fn, "minecraft:container")) {
+    if (const auto *container = blockEntityCast<ContainerBlockEntity>(&be)) {
+      bool anyNonEmpty = false;
+      for (const auto &s : container->items) {
+        if (!s.empty()) {
+          anyNonEmpty = true;
+          break;
+        }
+      }
+      if (anyNonEmpty)
+        data.containerItems = container->items;
+    } else if (const nbt::Tag *itemsTag = nbt.get("Items");
+               itemsTag && itemsTag->type == 9) {
+      std::vector<ItemStack> decoded;
+      for (const auto &entry : itemsTag->list) {
+        if (entry.type != 10)
+          continue;
+        int slot = 0;
+        if (const nbt::Tag *sl = entry.get("Slot");
+            sl && sl->type >= 1 && sl->type <= 4) {
+          slot = static_cast<int>(sl->number);
+        }
+        if (slot < 0 || slot > 255)
+          continue;
+        if (auto item = decodeItemStackNbt(entry)) {
+          if (static_cast<std::size_t>(slot) >= decoded.size())
+            decoded.resize(static_cast<std::size_t>(slot) + 1);
+          decoded[static_cast<std::size_t>(slot)] = std::move(*item);
+        }
+      }
+      if (!decoded.empty())
+        data.containerItems = std::move(decoded);
+    } else if (beComps && beComps->type == 10) {
+      if (const nbt::Tag *cTag = beComps->get("minecraft:container");
+          cTag && cTag->type == 9) {
+        for (const auto &entry : cTag->list) {
+          if (entry.type != 10)
+            continue;
+          const nbt::Tag *sl = entry.get("slot");
+          const nbt::Tag *it = entry.get("item");
+          if (!sl || sl->type < 1 || sl->type > 4 || !it)
+            continue;
+          const int slot = static_cast<int>(sl->number);
+          if (slot < 0 || slot > 255)
+            continue;
+          if (auto item = decodeItemStackNbt(*it)) {
+            if (static_cast<std::size_t>(slot) >= data.containerItems.size())
+              data.containerItems.resize(static_cast<std::size_t>(slot) + 1);
+            data.containerItems[static_cast<std::size_t>(slot)] =
+                std::move(*item);
+          }
+        }
+      }
+    }
+  }
+
+  copyExtraTag("minecraft:lock",
+               nbt.get("Lock") ? nbt.get("Lock") : nbt.get("lock"));
+  copyExtraTag("minecraft:bees",
+               nbt.get("bees") ? nbt.get("bees") : nbt.get("Bees"));
+  copyExtraTag("minecraft:banner_patterns", nbt.get("patterns"));
+  copyExtraTag("minecraft:pot_decorations", nbt.get("sherds"));
+  copyExtraTag("minecraft:profile", nbt.get("profile"));
+  copyExtraTag("minecraft:note_block_sound", nbt.get("note_block_sound"));
+
+  if (shouldCopyComponent(fn, "minecraft:container_loot")) {
+    if (const nbt::Tag *lt = nbt.get("LootTable"); lt && lt->type == 8) {
+      nbt::Tag lootComp;
+      lootComp.type = 10;
+      lootComp.compoundOrder.push_back("loot_table");
+      lootComp.compound.emplace("loot_table", *lt);
+      if (const nbt::Tag *seedTag = nbt.get("LootTableSeed");
+          seedTag && seedTag->type >= 1 && seedTag->type <= 4) {
+        lootComp.compoundOrder.push_back("seed");
+        lootComp.compound.emplace("seed", *seedTag);
+      }
+      data.extraComponents["minecraft:container_loot"] = std::move(lootComp);
+    } else if (beComps && beComps->type == 10) {
+      if (const nbt::Tag *cl = beComps->get("minecraft:container_loot"))
+        data.extraComponents["minecraft:container_loot"] = *cl;
+    }
+  }
+
+  if (beComps && beComps->type == 10) {
+    for (const auto &[rawKey, val] : beComps->compound) {
+      const std::string key = canonicalName(rawKey);
+      if (key == "minecraft:custom_name" || key == "minecraft:item_name" ||
+          key == "minecraft:container" || key == "minecraft:lock" ||
+          key == "minecraft:bees" || key == "minecraft:banner_patterns" ||
+          key == "minecraft:pot_decorations" || key == "minecraft:profile" ||
+          key == "minecraft:note_block_sound" ||
+          key == "minecraft:container_loot") {
+        continue;
+      }
+      if (shouldCopyComponent(fn, key))
+        data.extraComponents[key] = val;
+    }
+  }
+
+  return withItemComponents(std::move(stack), std::move(data));
+}
+
+ItemStack copyComponentsFromStack(const LootFunctionNode &fn, ItemStack stack,
+                                  const ItemStack &source) {
+  if (!source.components || source.components->empty())
+    return stack;
+  const ItemComponentData &src = *source.components;
+  ItemComponentData data =
+      stack.components ? *stack.components : ItemComponentData{};
+  if (src.customName && shouldCopyComponent(fn, "minecraft:custom_name"))
+    data.customName = src.customName;
+  if (src.itemName && shouldCopyComponent(fn, "minecraft:item_name"))
+    data.itemName = src.itemName;
+  if (!src.enchantments.empty() &&
+      shouldCopyComponent(fn, "minecraft:enchantments"))
+    data.enchantments = src.enchantments;
+  if (!src.storedEnchantments.empty() &&
+      shouldCopyComponent(fn, "minecraft:stored_enchantments"))
+    data.storedEnchantments = src.storedEnchantments;
+  if (!src.blockState.empty() &&
+      shouldCopyComponent(fn, "minecraft:block_state"))
+    data.blockState = src.blockState;
+  if (!src.potionId.empty() &&
+      shouldCopyComponent(fn, "minecraft:potion_contents"))
+    data.potionId = src.potionId;
+  if (!src.containerItems.empty() &&
+      shouldCopyComponent(fn, "minecraft:container"))
+    data.containerItems = src.containerItems;
+  for (const auto &[k, v] : src.extraComponents) {
+    if (shouldCopyComponent(fn, k))
+      data.extraComponents[k] = v;
+  }
+  return withItemComponents(std::move(stack), std::move(data));
+}
+
+// ---------------------------------------------------------------------------
+// Pool Entry Expansion & Emission
+// ---------------------------------------------------------------------------
 struct ExpandedChoice {
   const LootEntry *entry = nullptr;
   const Item *tagItem = nullptr;
@@ -255,6 +1209,38 @@ void createEntryItemStacks(const ExpandedChoice &choice, LootContext &context,
 }
 
 } // namespace
+
+float LevelBasedValueIR::calculate(int level) const noexcept {
+  switch (kind) {
+  case Kind::Constant:
+    return a;
+  case Kind::Linear:
+    return a + b * static_cast<float>(level - 1);
+  case Kind::Lookup:
+    if (level >= 1 && static_cast<std::size_t>(level) <= lookupValues.size())
+      return lookupValues[static_cast<std::size_t>(level - 1)];
+    return first ? first->calculate(level) : 0.0f;
+  case Kind::Clamped: {
+    const float v = first ? first->calculate(level) : 0.0f;
+    return std::clamp(v, a, b);
+  }
+  case Kind::Fraction: {
+    const float den = second ? second->calculate(level) : 0.0f;
+    if (den == 0.0f)
+      return 0.0f;
+    const float num = first ? first->calculate(level) : 0.0f;
+    return num / den;
+  }
+  case Kind::LevelsSquared:
+    return static_cast<float>(level * level) + a;
+  case Kind::Exponent: {
+    const float base = first ? first->calculate(level) : 0.0f;
+    const float powVal = second ? second->calculate(level) : 0.0f;
+    return std::pow(base, powVal);
+  }
+  }
+  return 0.0f;
+}
 
 int LootEntry::effectiveWeight(float luck) const noexcept {
   // 26.1 LootPoolSingletonContainer.EntryBase.getWeight:
@@ -402,6 +1388,31 @@ std::vector<ItemStack> LootTable::getRandomItems(LootContext &context) const {
   return out;
 }
 
+bool isConditionSupported(LootConditionNode::Kind kind) noexcept {
+  return kind != LootConditionNode::Kind::Unknown;
+}
+
+bool isFunctionSupported(LootFunctionNode::Kind kind) noexcept {
+  switch (kind) {
+  case LootFunctionNode::Kind::SetCount:
+  case LootFunctionNode::Kind::SetPotion:
+  case LootFunctionNode::Kind::EnchantRandomly:
+  case LootFunctionNode::Kind::SetEnchantments:
+  case LootFunctionNode::Kind::SetDamage:
+  case LootFunctionNode::Kind::ExplosionDecay:
+  case LootFunctionNode::Kind::EnchantedCountIncrease:
+  case LootFunctionNode::Kind::CopyComponents:
+  case LootFunctionNode::Kind::EnchantWithLevels:
+  case LootFunctionNode::Kind::ApplyBonus:
+  case LootFunctionNode::Kind::FurnaceSmelt:
+  case LootFunctionNode::Kind::CopyState:
+  case LootFunctionNode::Kind::LimitCount:
+    return true;
+  default:
+    return false;
+  }
+}
+
 bool isConditionSupportedInLt1(LootConditionNode::Kind) noexcept {
   // All 12 vanilla conditions are implemented in LT-2.
   return false;
@@ -422,11 +1433,139 @@ bool isFunctionSupportedInLt1(LootFunctionNode::Kind kind) noexcept {
 
 bool evaluateLootCondition(const LootConditionNode &cond,
                            LootContext &context) {
-  (void)cond;
-  // TODO(LT-2): implement all 12 vanilla 26.1 loot conditions:
-  // survives_explosion, block_state_property, match_tool, entity_properties,
-  // any_of, table_bonus, killed_by_player, inverted, random_chance,
-  // random_chance_with_enchanted_bonus, damage_source_properties, location_check.
+  switch (cond.kind) {
+  case LootConditionNode::Kind::SurvivesExplosion: {
+    if (context.params().explosionRadius.has_value()) {
+      const float probability = 1.0f / *context.params().explosionRadius;
+      return context.random().nextFloat() <= probability;
+    }
+    return true;
+  }
+  case LootConditionNode::Kind::BlockStateProperty: {
+    if (!context.params().blockState.has_value())
+      return false;
+    const BlockState &state = *context.params().blockState;
+    if (cond.resolvedBlock) {
+      if (!state.is(*cond.resolvedBlock))
+        return false;
+    } else if (state.name() != cond.blockName) {
+      return false;
+    }
+    return matchStateProperties(state, cond.stateProperties);
+  }
+  case LootConditionNode::Kind::MatchTool: {
+    const ItemStack *tool = context.params().tool;
+    if (!tool)
+      return false;
+    return !cond.itemPredicate.has_value() ||
+           matchItemPredicate(*tool, *cond.itemPredicate);
+  }
+  case LootConditionNode::Kind::EntityProperties: {
+    Entity *target = nullptr;
+    switch (cond.entityTarget) {
+    case LootEntityTarget::This:
+      target = context.params().thisEntity;
+      break;
+    case LootEntityTarget::Attacker:
+      target = context.params().attackingEntity;
+      break;
+    case LootEntityTarget::DirectAttacker:
+      target = context.params().directAttackingEntity;
+      break;
+    case LootEntityTarget::AttackingPlayer:
+      target = context.params().lastDamagePlayer;
+      break;
+    }
+    return !cond.entityPredicate ||
+           matchEntityPredicate(context.world(), context.params().origin,
+                                target, *cond.entityPredicate);
+  }
+  case LootConditionNode::Kind::AnyOf: {
+    for (const LootConditionNode &child : cond.children) {
+      if (evaluateLootCondition(child, context))
+        return true;
+    }
+    return false;
+  }
+  case LootConditionNode::Kind::AllOf: {
+    return evaluateLootConditions(cond.children, context);
+  }
+  case LootConditionNode::Kind::TableBonus: {
+    if (cond.chances.empty())
+      return false;
+    const ItemStack *tool = context.params().tool;
+    const int level = tool ? tool->enchantmentLevel(cond.enchantment) : 0;
+    const std::size_t idx = static_cast<std::size_t>(
+        std::clamp(level, 0, static_cast<int>(cond.chances.size()) - 1));
+    return context.random().nextFloat() < cond.chances[idx];
+  }
+  case LootConditionNode::Kind::KilledByPlayer: {
+    return context.params().lastDamagePlayer != nullptr;
+  }
+  case LootConditionNode::Kind::Inverted: {
+    if (cond.children.empty())
+      return false;
+    return !evaluateLootCondition(cond.children[0], context);
+  }
+  case LootConditionNode::Kind::RandomChance: {
+    const float probability = cond.chance.getFloat(context);
+    return context.random().nextFloat() < probability;
+  }
+  case LootConditionNode::Kind::RandomChanceWithEnchantedBonus: {
+    Entity *killer = context.params().attackingEntity;
+    int level = 0;
+    if (killer && killer->isLiving()) {
+      level = getEntityEnchantmentLevel(
+          *static_cast<const LivingEntity *>(killer), cond.enchantment);
+    }
+    const float chance = level > 0 ? cond.enchantedChance.calculate(level)
+                                   : cond.unenchantedChance;
+    return context.random().nextFloat() < chance;
+  }
+  case LootConditionNode::Kind::DamageSourceProperties: {
+    const DamageSource *dmg = context.params().damageSource;
+    const auto &origin = context.params().origin;
+    if (!dmg || !origin.has_value())
+      return false;
+    if (!cond.damageSourcePredicate.has_value())
+      return true;
+    const auto &dp = *cond.damageSourcePredicate;
+    for (const auto &[tagId, expected] : dp.tags) {
+      if (damageSourceHasTag(*dmg, tagId) != expected)
+        return false;
+    }
+    if (dp.directEntity &&
+        !matchEntityPredicate(context.world(), origin, dmg->directEntity,
+                              *dp.directEntity)) {
+      return false;
+    }
+    if (dp.sourceEntity &&
+        !matchEntityPredicate(context.world(), origin, dmg->causingEntity,
+                              *dp.sourceEntity)) {
+      return false;
+    }
+    if (dp.isDirect.has_value()) {
+      const bool actualIsDirect = (dmg->causingEntity == dmg->directEntity);
+      if (actualIsDirect != *dp.isDirect)
+        return false;
+    }
+    return true;
+  }
+  case LootConditionNode::Kind::LocationCheck: {
+    const auto &origin = context.params().origin;
+    if (!origin.has_value())
+      return false;
+    if (!cond.locationPredicate.has_value())
+      return true;
+    return matchLocationPredicate(context.world(), origin->x + cond.offsetX,
+                                  origin->y + cond.offsetY,
+                                  origin->z + cond.offsetZ,
+                                  *cond.locationPredicate);
+  }
+  case LootConditionNode::Kind::Unknown:
+    context.recordUnsupportedCondition();
+    return false;
+  }
   context.recordUnsupportedCondition();
   return false;
 }
@@ -549,19 +1688,247 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     }
     return stack;
   }
-  case LootFunctionNode::Kind::ExplosionDecay:
-  case LootFunctionNode::Kind::EnchantedCountIncrease:
-  case LootFunctionNode::Kind::CopyComponents:
-  case LootFunctionNode::Kind::EnchantWithLevels:
-  case LootFunctionNode::Kind::ApplyBonus:
-  case LootFunctionNode::Kind::FurnaceSmelt:
-  case LootFunctionNode::Kind::CopyState:
-  case LootFunctionNode::Kind::LimitCount:
-    // TODO(LT-2): implement frequent loot functions (explosion_decay,
-    // enchanted_count_increase, copy_components, enchant_with_levels,
-    // apply_bonus, furnace_smelt, copy_state, limit_count).
-    context.recordUnsupportedFunction();
+  case LootFunctionNode::Kind::ExplosionDecay: {
+    if (context.params().explosionRadius.has_value()) {
+      const float probability = 1.0f / *context.params().explosionRadius;
+      const int currentCount = stack.count;
+      int resultCount = 0;
+      for (int i = 0; i < currentCount; ++i) {
+        if (context.random().nextFloat() <= probability)
+          ++resultCount;
+      }
+      if (resultCount <= 0)
+        return ItemStack{};
+      stack.count = resultCount;
+    }
     return stack;
+  }
+  case LootFunctionNode::Kind::EnchantedCountIncrease: {
+    Entity *killer = context.params().attackingEntity;
+    if (killer && killer->isLiving()) {
+      const int level = getEntityEnchantmentLevel(
+          *static_cast<const LivingEntity *>(killer), fn.id);
+      if (level == 0)
+        return stack;
+      const float addition =
+          static_cast<float>(level) * fn.numberValue.getFloat(context);
+      int nextCount = stack.count + javaMathRound(addition);
+      if (fn.limit > 0 && nextCount > fn.limit)
+        nextCount = fn.limit;
+      if (nextCount <= 0)
+        return ItemStack{};
+      stack.count = nextCount;
+    }
+    return stack;
+  }
+  case LootFunctionNode::Kind::CopyComponents: {
+    switch (fn.copySource) {
+    case LootFunctionNode::CopySource::BlockEntity:
+      if (context.params().blockEntity)
+        return copyComponentsFromBlockEntity(fn, std::move(stack),
+                                             *context.params().blockEntity);
+      return stack;
+    case LootFunctionNode::CopySource::Tool:
+      if (context.params().tool)
+        return copyComponentsFromStack(fn, std::move(stack),
+                                       *context.params().tool);
+      return stack;
+    case LootFunctionNode::CopySource::This:
+    case LootFunctionNode::CopySource::AttackingEntity:
+    case LootFunctionNode::CopySource::DirectAttackingEntity:
+    case LootFunctionNode::CopySource::LastDamagePlayer:
+      // Entity custom_name copying if requested.
+      if (shouldCopyComponent(fn, "minecraft:custom_name")) {
+        Entity *ent = nullptr;
+        if (fn.copySource == LootFunctionNode::CopySource::This)
+          ent = context.params().thisEntity;
+        else if (fn.copySource == LootFunctionNode::CopySource::AttackingEntity)
+          ent = context.params().attackingEntity;
+        else if (fn.copySource ==
+                 LootFunctionNode::CopySource::DirectAttackingEntity)
+          ent = context.params().directAttackingEntity;
+        else
+          ent = context.params().lastDamagePlayer;
+        if (ent && ent->customName().has_value())
+          stack = withItemCustomName(std::move(stack), *ent->customName());
+      }
+      return stack;
+    case LootFunctionNode::CopySource::Unsupported:
+      return stack;
+    }
+    return stack;
+  }
+  case LootFunctionNode::Kind::EnchantWithLevels: {
+    if (stack.empty())
+      return stack;
+    const Item *itemDef = stack.item();
+    const int enchantableValue = itemDef ? itemDef->enchantableValue() : 0;
+    int enchantmentCost = fn.numberValue.getInt(context);
+    if (enchantableValue <= 0)
+      return stack;
+
+    const bool isBook = (stack.id == "minecraft:book");
+    auto &rng = context.random();
+    enchantmentCost += 1 + rng.nextInt(enchantableValue / 4 + 1) +
+                       rng.nextInt(enchantableValue / 4 + 1);
+    const float randomSpan = (rng.nextFloat() + rng.nextFloat() - 1.0f) * 0.15f;
+    enchantmentCost = std::max(
+        1, javaMathRound(static_cast<float>(enchantmentCost) +
+                         static_cast<float>(enchantmentCost) * randomSpan));
+
+    struct WeightedResult {
+      const EnchantmentSpec *spec;
+      int level;
+    };
+    std::vector<WeightedResult> available;
+    auto isPrimary = [&](const EnchantmentSpec &spec) {
+      if (!itemHasTag(stack.id, spec.supportedItemsTag).value_or(false))
+        return false;
+      if (spec.primaryItemsTag.empty())
+        return true;
+      return itemHasTag(stack.id, spec.primaryItemsTag).value_or(false);
+    };
+    auto consider = [&](const EnchantmentSpec &spec) {
+      if (!isBook && !isPrimary(spec))
+        return;
+      for (int lvl = spec.maxLevel; lvl >= 1; --lvl) {
+        if (enchantmentCost >= spec.minCost(lvl) &&
+            enchantmentCost <= spec.maxCost(lvl)) {
+          available.push_back(WeightedResult{&spec, lvl});
+          break;
+        }
+      }
+    };
+
+    if (fn.optionTag.has_value()) {
+      for (const auto &spec : kVanillaEnchantments) {
+        if (enchantmentInTag(spec, *fn.optionTag))
+          consider(spec);
+      }
+    } else if (!fn.optionIds.empty()) {
+      for (const std::string &id : fn.optionIds) {
+        if (const EnchantmentSpec *spec = findEnchantmentSpec(id))
+          consider(*spec);
+      }
+    } else {
+      for (const auto &spec : kVanillaEnchantments)
+        consider(spec);
+    }
+
+    auto pickWeighted = [&]() -> std::optional<WeightedResult> {
+      int totalW = 0;
+      for (const auto &r : available)
+        totalW += r.spec->weight;
+      if (totalW <= 0)
+        return std::nullopt;
+      int ticket = rng.nextInt(totalW);
+      for (const auto &r : available) {
+        ticket -= r.spec->weight;
+        if (ticket < 0)
+          return r;
+      }
+      return std::nullopt;
+    };
+
+    std::vector<WeightedResult> chosen;
+    if (!available.empty()) {
+      if (auto first = pickWeighted())
+        chosen.push_back(*first);
+      while (rng.nextInt(50) <= enchantmentCost) {
+        if (!chosen.empty()) {
+          const EnchantmentSpec *lastSpec = chosen.back().spec;
+          available.erase(
+              std::remove_if(available.begin(), available.end(),
+                             [&](const WeightedResult &r) {
+                               return !areEnchantmentsCompatible(*lastSpec,
+                                                                 *r.spec);
+                             }),
+              available.end());
+        }
+        if (available.empty())
+          break;
+        if (auto next = pickWeighted())
+          chosen.push_back(*next);
+        enchantmentCost /= 2;
+      }
+    }
+
+    if (isBook) {
+      ItemComponentData preserved =
+          stack.components ? *stack.components : ItemComponentData{};
+      stack = withItemComponents(
+          itemStack("minecraft:enchanted_book", stack.count),
+          std::move(preserved));
+    }
+    for (const auto &r : chosen) {
+      stack = applyEnchantmentToStack(std::move(stack), r.spec->id, r.level);
+    }
+    return stack;
+  }
+  case LootFunctionNode::Kind::ApplyBonus: {
+    const ItemStack *tool = context.params().tool;
+    if (tool) {
+      const int level = tool->enchantmentLevel(fn.id);
+      int newCount = stack.count;
+      switch (fn.bonusFormula) {
+      case LootFunctionNode::BonusFormula::OreDrops:
+        if (level > 0) {
+          int bonus = context.random().nextInt(level + 2) - 1;
+          if (bonus < 0)
+            bonus = 0;
+          newCount = stack.count * (bonus + 1);
+        }
+        break;
+      case LootFunctionNode::BonusFormula::UniformBonusCount:
+        newCount = stack.count +
+                   context.random().nextInt(fn.bonusMultiplier * level + 1);
+        break;
+      case LootFunctionNode::BonusFormula::BinomialWithBonusCount:
+        for (int i = 0; i < level + fn.bonusExtra; ++i) {
+          if (context.random().nextFloat() < fn.bonusProbability)
+            ++newCount;
+        }
+        break;
+      }
+      if (newCount <= 0)
+        return ItemStack{};
+      stack.count = newCount;
+    }
+    return stack;
+  }
+  case LootFunctionNode::Kind::FurnaceSmelt: {
+    if (stack.empty())
+      return stack;
+    const std::string_view smeltedId = smeltItemOutput(stack.id);
+    if (smeltedId.empty())
+      return stack;
+    ItemStack result = itemStack(std::string(smeltedId), 1);
+    const int maxSz = std::max(1, result.maxStackSize());
+    const int rawCount = fn.useInputCount ? stack.count : 1;
+    result.count = std::min(rawCount, maxSz);
+    if (stack.components && !stack.components->empty())
+      result.components = stack.components;
+    return result;
+  }
+  case LootFunctionNode::Kind::CopyState: {
+    if (!context.params().blockState.has_value())
+      return stack;
+    const BlockState &state = *context.params().blockState;
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    for (const std::string &propName : fn.copyProperties) {
+      if (state.hasProperty(propName))
+        data.blockState[propName] = state.get(propName);
+    }
+    return withItemComponents(std::move(stack), std::move(data));
+  }
+  case LootFunctionNode::Kind::LimitCount: {
+    const int newCount = fn.limitRange.clamp(context, stack.count);
+    if (newCount <= 0)
+      return ItemStack{};
+    stack.count = newCount;
+    return stack;
+  }
   case LootFunctionNode::Kind::SetStewEffect:
   case LootFunctionNode::Kind::ExplorationMap:
   case LootFunctionNode::Kind::SetName:
