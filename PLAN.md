@@ -139,7 +139,27 @@
 - **S-6 综合验收与性能复核**
   按 [测试规划](docs/spawn/mob_spawning_testing_plan.md#3-ctest-目标拆分与性能门槛) 跑全量 CTest 与 10× 并发压测；在 WSL2 记录世界生成吞吐（含 `SPAWN`）与运行期 `World::tick` 基线，核对无玩家场景 0 回归、1 玩家稳态单刻开销目标 < 0.3 ms；将实测值与缺口写回 `task/TASKS.md`。不锁随机序列、不强求逐格一致，验收以硬不变量 + 统计收敛为准。
 
+## 阶段 8 — 战利品表（Loot Tables）
+
+全量 26.1 战利品表共 1,326 张（`blocks` 1,085、`entities` 108、`chests` 56、`gameplay` 26、`shearing` 22、其余 29），实际使用 6 种 Entry、3 种 NumberProvider、12 种 Condition、18 种 Function。采用**纯数据驱动 + 加载期预解析紧凑 IR + 26.1 `RandomSequences` 确定性随机序列**实现，运行期零 JSON 解析，并原生支持 `--data-pack` 覆盖；未支持的数据包冷门节点显式告警或留 `// TODO`，不静默吞掉。
+
+- **LT-1 核心引擎、资产导出与 `RandomSequences`**
+  从官方 26.1 `server.jar` 导出全量 1,326 张 `data/minecraft/loot_table/**/*.json` 到 `assets/loot26_1/`（并支持 `--data-pack` 覆盖加载）。实现 `LootTableRegistry`、6 种 Entry（`item`、`alternatives`、`loot_table`、`empty`、`tag`、`dynamic`）、3 种 NumberProvider（`constant`、`uniform`、`binomial`）、零堆分配 `LootParams`/`LootContext` 与 26.1 `RandomSequences`（含世界 seed + 序列名派生的 `XoroshiroRandomSource` 与 `random_sequences.dat` 持久化）。用 `minecraft:gameplay/piglin_bartering` 替换 `piglin_bartering.cpp` 硬编码表作为首个端到端验收；所有 1,326 张 26.1 原版 JSON 均可完整解析（未接入的 LT-2/LT-5 节点显式登记）。
+  依据 `net/minecraft/world/level/storage/loot/{LootTable,LootPool,LootContext,LootParams,IntRange}.java`、`entries/*.java`、`providers/number/*.java`、`RandomSequences.java`、`RandomSequence.java`。
+
+- **LT-2 全 12 种 Condition 与高频 Function（13/18）**
+  实现原版 1,326 张表用到的全部 12 种 Condition（`survives_explosion`、`block_state_property`、`match_tool`、`entity_properties`、`any_of`、`table_bonus`、`killed_by_player`、`inverted`、`random_chance`、`random_chance_with_enchanted_bonus`、`damage_source_properties`、`location_check`）与前 13 种高频 Function（`set_count`、`explosion_decay`、`enchanted_count_increase`、`copy_components`、`enchant_randomly`、`set_potion`、`enchant_with_levels`、`apply_bonus` 时运三公式、`set_damage`、`furnace_smelt`、`copy_state`、`limit_count`、`set_enchantments`）。每种 Condition/Function 均配独立单测，覆盖精准采集、时运、抢夺、火焰附加掉熟肉与爆炸衰减。
+
+- **LT-3 方块掉落全接入（1,085 张 `blocks/*`）**
+  统一实现 `World::dropBlockLoot`，替换 `entity_base.cpp`、`piston.cpp`、`explosion.cpp`、`fluid_flow.cpp`、`random_tick.cpp` 中的硬编码掉落逻辑；遵循 `do_tile_drops` 游戏规则，传入 `BLOCK_STATE`/`TOOL`/`EXPLOSION_RADIUS`/`THIS_ENTITY`/`BLOCK_ENTITY`，并打通潜影盒 `minecraft:dynamic` 内容物掉落。
+
+- **LT-4 生物掉落与交互接入（108 `entities/*` + 22 `shearing/*`）**
+  接入 `LivingEntity::dropFromLootTable`（遵循 `do_mob_loot`，传入 `THIS_ENTITY`/`ORIGIN`/`DAMAGE_SOURCE`/`ATTACKING_ENTITY`/`LAST_DAMAGE_PLAYER`），打通铁傀儡、僵尸、苦力怕、猪灵、家畜等全部生物原版掉落，以及剪羊毛（`shearing/*`）与高压苦力怕头颅（`charged_creeper/*`）。
+
+- **LT-5 容器战利品表（56 `chests/*`）、长尾 Function 与 `/loot`**
+  为 `RandomizableContainerBlockEntity`（箱子、木桶、发射器、投掷器、漏斗、箱子矿车）接入 `LootTable` + `LootTableSeed` 懒填充（首次打开/漏斗吸取/破坏时触发并清空 `LootTable` 字段，接入 `spawn_bonus_chest`）；补齐剩余 5 种长尾 Function（`set_stew_effect`、`exploration_map`、`set_name`、`set_ominous_bottle_amplifier`、`set_instrument`）与 `/loot` 命令；在隔离副本上完成与 26.1 原版的同种子随机序列差分验收。
+
 ## 说明
 
-- 阶段 1–4 都可能在阶段 5–6 到位后需要返工；返工必须作为**新任务**记录在 `task/TASKS.md`，不能顺手夹带在别的任务里。
-- 每个任务都要在 `task/TASKS.md` 写清「源码依据」，未移植的依赖照 `AGENTS.md` 第 2 节写 `// TODO`。
+- 阶段 1–4 都可能在阶段 5–6 到位后需要返工；返工必须作为**新任务**单独跟踪，不能顺手夹带在别的任务里。
+- 每个任务都要写清「源码依据」，未移植的依赖照 `AGENTS.md` 第 2 节写 `// TODO`。
