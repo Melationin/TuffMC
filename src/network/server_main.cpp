@@ -1559,6 +1559,7 @@ int runServer(int argc, char **argv) {
     command::registerGameModeCommand(commands);
     command::registerSummonCommand(commands);
     command::registerWeatherCommand(commands);
+    command::registerLootCommand(commands);
     TickRateManager tickRate;
     command::Context commandContext;
     commandContext.ticks = &tickRate;

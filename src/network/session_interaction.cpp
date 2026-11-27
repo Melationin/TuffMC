@@ -564,9 +564,19 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
   if (!desc.isContainer())
     return;
   ensureContainerBlockEntity(*world_, pos, state);
-  ResolvedContainerView view = resolveContainerView(*world_, pos, false);
+  ResolvedContainerView view =
+      resolveContainerView(*world_, pos, false, false);
   if (!view.valid())
     return;
+  if (playerEntity_ && playerEntity_->spectator &&
+      ((view.first && view.first->lootTable.has_value()) ||
+       (view.second && view.second->lootTable.has_value()))) {
+    return;
+  }
+  if (view.first)
+    view.first->unpackLootTable(*world_, playerEntity_.get());
+  if (view.second)
+    view.second->unpackLootTable(*world_, playerEntity_.get());
   if (openContainer_)
     closeOpenContainer(false);
 

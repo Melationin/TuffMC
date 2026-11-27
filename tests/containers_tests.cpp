@@ -1188,6 +1188,81 @@ void testDispenserRegistryAndBehaviors() {
   assert(countItemEntities(w, "minecraft:glass_bottle") == 1);
 }
 
+void testContainerLootTableLazyUnpackAndPersistence() {
+  World w;
+  w.setSeed(26105);
+  w.loadChunk(0, 0);
+  const Pos chestPos{5, 64, 5};
+  w.setBlock(chestPos, Blocks::CHEST.defaultState(), 3);
+  auto chest = chestEntityAt(w, chestPos);
+  assert(chest != nullptr);
+  chest->setLootTable("minecraft:chests/simple_dungeon", 12345LL);
+
+  // Unopened save preserves LootTable + LootTableSeed and omits Items.
+  const nbt::Tag unopenedTag = saveBlockEntityWithId(*chest);
+  assert(unopenedTag.get("LootTable") != nullptr &&
+         unopenedTag.get("LootTable")->text == "minecraft:chests/simple_dungeon");
+  assert(unopenedTag.get("LootTableSeed") != nullptr &&
+         unopenedTag.get("LootTableSeed")->number == 12345LL);
+  assert(unopenedTag.get("Items") == nullptr);
+
+  // Reloading does not populate items prematurely.
+  auto reloadedBe =
+      loadBlockEntityFromNbt(unopenedTag, Blocks::CHEST.defaultState());
+  auto reloaded = blockEntityCast<ChestBlockEntity>(reloadedBe);
+  assert(reloaded != nullptr);
+  assert(reloaded->lootTable == "minecraft:chests/simple_dungeon");
+  assert(reloaded->lootTableSeed == 12345LL);
+  assert(reloaded->isEmpty());
+
+  // Unpacking populates items and clears LootTable so re-save + reload never duplicates.
+  assert(chest->unpackLootTable(w, nullptr));
+  assert(!chest->lootTable.has_value());
+  assert(chest->lootTableSeed == 0);
+  assert(!chest->isEmpty());
+  int firstTotal = 0;
+  for (int i = 0; i < chest->containerSize(); ++i)
+    firstTotal += chest->getItem(i).count;
+  assert(firstTotal > 0);
+  assert(!chest->unpackLootTable(w, nullptr)); // idempotent
+
+  const nbt::Tag openedTag = saveBlockEntityWithId(*chest);
+  assert(openedTag.get("LootTable") == nullptr);
+  assert(openedTag.get("Items") != nullptr);
+  auto reloadedOpenedBe =
+      loadBlockEntityFromNbt(openedTag, Blocks::CHEST.defaultState());
+  auto reloadedOpened = blockEntityCast<ChestBlockEntity>(reloadedOpenedBe);
+  assert(reloadedOpened != nullptr && !reloadedOpened->lootTable.has_value());
+  int reloadedTotal = 0;
+  for (int i = 0; i < reloadedOpened->containerSize(); ++i)
+    reloadedTotal += reloadedOpened->getItem(i).count;
+  assert(reloadedTotal == firstTotal);
+
+  // Hopper extracting from an unopened loot chest lazily unpacks it.
+  const Pos chestAbove{6, 65, 6};
+  const Pos hopperPos{6, 64, 6};
+  w.setBlock(chestAbove, Blocks::CHEST.defaultState(), 3);
+  auto lootAbove = chestEntityAt(w, chestAbove);
+  assert(lootAbove != nullptr);
+  lootAbove->setLootTable("minecraft:chests/spawn_bonus_chest", 777LL);
+  w.setBlock(hopperPos, Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+  for (int t = 0; t < 16; ++t)
+    w.tick();
+  assert(!lootAbove->lootTable.has_value());
+  auto hopper = hopperEntityAt(w, hopperPos);
+  assert(hopper != nullptr && !hopper->isEmpty());
+
+  // Breaking an unopened loot chest drops unpacked loot instead of dropping empty.
+  const Pos breakPos{8, 64, 8};
+  w.setBlock(breakPos, Blocks::CHEST.defaultState(), 3);
+  auto breakChest = chestEntityAt(w, breakPos);
+  assert(breakChest != nullptr);
+  breakChest->setLootTable("minecraft:chests/spawn_bonus_chest", 4242LL);
+  const std::size_t beforeBreakEnts = w.entities.size();
+  w.removeBlock(breakPos, false);
+  assert(w.entities.size() > beforeBreakEnts + 1);
+}
+
 } // namespace
 
 int main() {
@@ -1199,6 +1274,7 @@ int main() {
   testStorageNbtImport();
   testUnifiedBlockEntitySkeleton();
   testDispenserRegistryAndBehaviors();
+  testContainerLootTableLazyUnpackAndPersistence();
   std::cout << "container block entities and Lithium sleeping ticker tests passed\n";
   return 0;
 }

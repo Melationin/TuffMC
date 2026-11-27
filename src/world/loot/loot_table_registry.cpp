@@ -7,8 +7,10 @@
 #include "redstone/world/level/engine_types.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <zlib.h>
 
@@ -1283,6 +1285,58 @@ bool parseEnchantOptions(const picojson::object &obj, LootFunctionNode &out,
   return true;
 }
 
+nbt::Tag jsonToNbtTag(const picojson::value &v) {
+  if (v.is<bool>()) {
+    nbt::Tag t;
+    t.type = 1;
+    t.number = v.get<bool>() ? 1 : 0;
+    return t;
+  }
+  if (v.is<double>()) {
+    const double d = v.get<double>();
+    nbt::Tag t;
+    if (std::floor(d) == d &&
+        d >= static_cast<double>(std::numeric_limits<std::int32_t>::min()) &&
+        d <= static_cast<double>(std::numeric_limits<std::int32_t>::max())) {
+      t.type = 3;
+      t.number = static_cast<std::int64_t>(d);
+    } else {
+      t.type = 6;
+      t.real = d;
+    }
+    return t;
+  }
+  if (v.is<std::string>()) {
+    nbt::Tag t;
+    t.type = 8;
+    t.text = v.get<std::string>();
+    return t;
+  }
+  if (v.is<picojson::array>()) {
+    nbt::Tag t;
+    t.type = 9;
+    for (const auto &elem : v.get<picojson::array>())
+      t.list.push_back(jsonToNbtTag(elem));
+    if (!t.list.empty())
+      t.listElementType = t.list.front().type;
+    return t;
+  }
+  if (v.is<picojson::object>()) {
+    nbt::Tag t;
+    t.type = 10;
+    for (const auto &[k, val] : v.get<picojson::object>()) {
+      if (val.is<picojson::null>())
+        continue;
+      t.compoundOrder.push_back(k);
+      t.compound.emplace(k, jsonToNbtTag(val));
+    }
+    return t;
+  }
+  nbt::Tag empty;
+  empty.type = 10;
+  return empty;
+}
+
 bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
                        LootTableRegistry::Diagnostics &diag,
                        std::string &error) {
@@ -1555,14 +1609,118 @@ bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
       return false;
     break;
   }
-  case LootFunctionNode::Kind::SetStewEffect:
-  case LootFunctionNode::Kind::ExplorationMap:
-  case LootFunctionNode::Kind::SetName:
-  case LootFunctionNode::Kind::SetOminousBottleAmplifier:
-  case LootFunctionNode::Kind::SetInstrument:
-  case LootFunctionNode::Kind::SetComponents:
+  case LootFunctionNode::Kind::SetStewEffect: {
+    if (auto effIt = obj.find("effects");
+        effIt != obj.end() && effIt->second.is<picojson::array>()) {
+      for (const auto &entryVal : effIt->second.get<picojson::array>()) {
+        if (!entryVal.is<picojson::object>()) {
+          error = "set_stew_effect entry must be object";
+          return false;
+        }
+        const auto &eObj = entryVal.get<picojson::object>();
+        auto typeIt = eObj.find("type");
+        auto durIt = eObj.find("duration");
+        if (typeIt == eObj.end() || !typeIt->second.is<std::string>() ||
+            durIt == eObj.end()) {
+          error = "set_stew_effect entry missing 'type' or 'duration'";
+          return false;
+        }
+        LootFunctionNode::StewEffectEntry se;
+        se.effectId = normalizeId(typeIt->second.get<std::string>());
+        if (!parseNumberProviderJson(durIt->second, se.duration, error))
+          return false;
+        out.stewEffects.push_back(std::move(se));
+      }
+    }
+    break;
+  }
+  case LootFunctionNode::Kind::ExplorationMap: {
+    if (auto it = obj.find("destination");
+        it != obj.end() && it->second.is<std::string>()) {
+      std::string dest = it->second.get<std::string>();
+      if (dest.starts_with('#'))
+        out.mapDestination = "#" + normalizeId(dest.substr(1));
+      else
+        out.mapDestination = normalizeId(dest);
+    }
+    if (auto it = obj.find("decoration");
+        it != obj.end() && it->second.is<std::string>()) {
+      out.mapDecoration = normalizeId(it->second.get<std::string>());
+    }
+    if (auto it = obj.find("zoom"); it != obj.end() && it->second.is<double>()) {
+      out.mapZoom = static_cast<int>(it->second.get<double>());
+    }
+    if (auto it = obj.find("search_radius");
+        it != obj.end() && it->second.is<double>()) {
+      out.mapSearchRadius = static_cast<int>(it->second.get<double>());
+    }
+    if (auto it = obj.find("skip_existing_chunks");
+        it != obj.end() && it->second.is<bool>()) {
+      out.mapSkipExistingChunks = it->second.get<bool>();
+    }
+    break;
+  }
+  case LootFunctionNode::Kind::SetName: {
+    if (auto tIt = obj.find("target");
+        tIt != obj.end() && tIt->second.is<std::string>()) {
+      out.nameTarget = (tIt->second.get<std::string>() == "item_name")
+                           ? LootFunctionNode::NameTarget::ItemName
+                           : LootFunctionNode::NameTarget::CustomName;
+    }
+    if (auto nIt = obj.find("name"); nIt != obj.end()) {
+      if (nIt->second.is<std::string>()) {
+        out.setNameText = nIt->second.get<std::string>();
+      } else if (nIt->second.is<picojson::object>()) {
+        const auto &nObj = nIt->second.get<picojson::object>();
+        if (auto txt = nObj.find("text");
+            txt != nObj.end() && txt->second.is<std::string>()) {
+          out.setNameText = txt->second.get<std::string>();
+        } else if (auto tr = nObj.find("translate");
+                   tr != nObj.end() && tr->second.is<std::string>()) {
+          out.setNameText = tr->second.get<std::string>();
+        } else {
+          out.setNameText = nIt->second.serialize();
+        }
+      }
+    }
+    break;
+  }
+  case LootFunctionNode::Kind::SetOminousBottleAmplifier: {
+    auto ampIt = obj.find("amplifier");
+    if (ampIt == obj.end()) {
+      error = "set_ominous_bottle_amplifier missing 'amplifier'";
+      return false;
+    }
+    if (!parseNumberProviderJson(ampIt->second, out.numberValue, error))
+      return false;
+    break;
+  }
+  case LootFunctionNode::Kind::SetInstrument: {
+    auto optIt = obj.find("options");
+    if (optIt == obj.end()) {
+      error = "set_instrument missing 'options'";
+      return false;
+    }
+    if (!parseHolderSetJson(optIt->second, out.optionTag, out.optionIds, error))
+      return false;
+    break;
+  }
+  case LootFunctionNode::Kind::SetComponents: {
+    auto compIt = obj.find("components");
+    if (compIt == obj.end() || !compIt->second.is<picojson::object>()) {
+      error = "set_components missing 'components' object";
+      return false;
+    }
+    for (const auto &[k, val] : compIt->second.get<picojson::object>()) {
+      if (k.starts_with('!')) {
+        out.componentsToRemove.push_back(normalizeId(k.substr(1)));
+      } else {
+        out.componentsToSet.emplace_back(normalizeId(k), jsonToNbtTag(val));
+      }
+    }
+    break;
+  }
   case LootFunctionNode::Kind::Unknown:
-    // TODO(LT-5): parse structured fields for long-tail functions as each is wired.
     break;
   }
   return true;

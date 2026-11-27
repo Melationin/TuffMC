@@ -92,8 +92,7 @@ void testAll1326VanillaTablesParse() {
   assert(diag.supportedConditionNodes == 1545);
   assert(diag.todoConditionNodes == 0);
   assert(diag.supportedFunctionNodes > 0);
-  // Only the 6 LT-5 long-tail functions remain deferred (6 + 3 + 3 + 3 + 3 + 1 = 19 nodes)
-  assert(diag.todoFunctionNodes == 19);
+  assert(diag.todoFunctionNodes == 0);
 
   const LootTable *barter =
       registry.find("minecraft:gameplay/piglin_bartering");
@@ -398,9 +397,26 @@ void testLt1FunctionsAndTodoMarkers() {
   assert(drops[2].components != nullptr &&
          drops[2].components->potionId == "minecraft:fire_resistance");
 
-  // set_name is LT-5 TODO -> must explicitly record unsupported function
+  // set_name is now implemented (LT-5) -> sets itemName without recording unsupported
   assert(drops[3].id == "minecraft:cobblestone");
-  assert(ctx.unsupportedFunctionCount() == 1);
+  assert(drops[3].components != nullptr &&
+         drops[3].components->itemName == "Custom");
+  assert(ctx.unsupportedFunctionCount() == 0);
+
+  LootTableRegistry unknownReg;
+  assert(unknownReg.loadSingleJson("test:unknown_fn", R"({
+    "pools": [{
+      "rolls": 1,
+      "entries": [{
+        "type": "minecraft:item",
+        "name": "minecraft:stick",
+        "functions": [{ "function": "test:nonexistent_fn" }]
+      }]
+    }]
+  })", err));
+  LootContext uCtx(params, LootRng(&rng), &unknownReg);
+  const auto uDrops = unknownReg.find("test:unknown_fn")->getRandomItems(uCtx);
+  assert(uDrops.size() == 1 && uCtx.unsupportedFunctionCount() == 1);
 }
 
 void testLt2BlockTablesAndToolEnchantments() {
@@ -1602,6 +1618,182 @@ void testPiglinBarteringWorldE2E() {
   assert(anyDiff);
 }
 
+void testLt5TailFunctionsAndContainerFill() {
+  const auto &reg = defaultLootTableRegistry();
+
+  // 1. set_components (equipment/trial_chamber.json -> minecraft:trim)
+  {
+    const LootTable *tbl = reg.find("minecraft:equipment/trial_chamber");
+    assert(tbl != nullptr);
+    bool sawTrim = false;
+    for (int seed = 1; seed <= 40; ++seed) {
+      LootParams p;
+      worldgen::XoroshiroRandomSource rng(seed);
+      LootContext ctx(p, LootRng(&rng), &reg);
+      for (const auto &st : tbl->getRandomItems(ctx)) {
+        assert(ctx.unsupportedFunctionCount() == 0);
+        if (st.components) {
+          if (auto it = st.components->extraComponents.find("minecraft:trim");
+              it != st.components->extraComponents.end()) {
+            const nbt::Tag *mat = it->second.get("material");
+            const nbt::Tag *pat = it->second.get("pattern");
+            assert(mat && mat->text == "minecraft:copper");
+            assert(pat && (pat->text == "minecraft:bolt" ||
+                           pat->text == "minecraft:flow"));
+            sawTrim = true;
+          }
+        }
+      }
+    }
+    assert(sawTrim);
+  }
+
+  // 2. set_stew_effect (chests/ancient_city_ice_box.json)
+  {
+    const LootTable *tbl = reg.find("minecraft:chests/ancient_city_ice_box");
+    assert(tbl != nullptr);
+    bool sawStew = false;
+    for (int seed = 1; seed <= 50; ++seed) {
+      LootParams p;
+      worldgen::XoroshiroRandomSource rng(seed);
+      LootContext ctx(p, LootRng(&rng), &reg);
+      for (const auto &st : tbl->getRandomItems(ctx)) {
+        assert(ctx.unsupportedFunctionCount() == 0);
+        if (st.id == "minecraft:suspicious_stew") {
+          assert(st.components != nullptr);
+          auto it = st.components->extraComponents.find(
+              "minecraft:suspicious_stew_effects");
+          assert(it != st.components->extraComponents.end() &&
+                 it->second.type == 9 && it->second.list.size() == 1);
+          const nbt::Tag &eff = it->second.list[0];
+          const nbt::Tag *idTag = eff.get("id");
+          const nbt::Tag *durTag = eff.get("duration");
+          assert(idTag &&
+                 (idTag->text == "minecraft:night_vision" ||
+                  idTag->text == "minecraft:blindness"));
+          assert(durTag && durTag->number >= 100 && durTag->number <= 200);
+          sawStew = true;
+        }
+      }
+    }
+    assert(sawStew);
+  }
+
+  // 3. exploration_map + set_name (chests/shipwreck_map.json)
+  {
+    const LootTable *tbl = reg.find("minecraft:chests/shipwreck_map");
+    assert(tbl != nullptr);
+    bool sawMap = false;
+    for (int seed = 1; seed <= 20; ++seed) {
+      LootParams p;
+      p.origin = Vec3{128.5, 64.0, -64.5};
+      worldgen::XoroshiroRandomSource rng(seed);
+      LootContext ctx(p, LootRng(&rng), &reg);
+      for (const auto &st : tbl->getRandomItems(ctx)) {
+        assert(ctx.unsupportedFunctionCount() == 0);
+        if (st.id == "minecraft:filled_map") {
+          assert(st.components != nullptr);
+          assert(st.components->itemName == "filled_map.buried_treasure");
+          auto decIt = st.components->extraComponents.find(
+              "minecraft:map_decorations");
+          assert(decIt != st.components->extraComponents.end());
+          const nbt::Tag *plus = decIt->second.get("+");
+          assert(plus && plus->get("type") &&
+                 plus->get("type")->text == "minecraft:red_x");
+          sawMap = true;
+        }
+      }
+    }
+    assert(sawMap);
+  }
+
+  // 4. set_ominous_bottle_amplifier (chests/trial_chambers/reward_ominous_common.json)
+  {
+    const LootTable *tbl =
+        reg.find("minecraft:chests/trial_chambers/reward_ominous_common");
+    assert(tbl != nullptr);
+    bool sawBottle = false;
+    for (int seed = 1; seed <= 60; ++seed) {
+      LootParams p;
+      worldgen::XoroshiroRandomSource rng(seed);
+      LootContext ctx(p, LootRng(&rng), &reg);
+      for (const auto &st : tbl->getRandomItems(ctx)) {
+        assert(ctx.unsupportedFunctionCount() == 0);
+        if (st.id == "minecraft:ominous_bottle") {
+          assert(st.components != nullptr);
+          auto it = st.components->extraComponents.find(
+              "minecraft:ominous_bottle_amplifier");
+          assert(it != st.components->extraComponents.end());
+          assert(it->second.number >= 2 && it->second.number <= 4);
+          sawBottle = true;
+        }
+      }
+    }
+    assert(sawBottle);
+  }
+
+  // 5. set_instrument (chests/pillager_outpost.json)
+  {
+    const LootTable *tbl = reg.find("minecraft:chests/pillager_outpost");
+    assert(tbl != nullptr);
+    bool sawHorn = false;
+    for (int seed = 1; seed <= 80; ++seed) {
+      LootParams p;
+      worldgen::XoroshiroRandomSource rng(seed);
+      LootContext ctx(p, LootRng(&rng), &reg);
+      for (const auto &st : tbl->getRandomItems(ctx)) {
+        assert(ctx.unsupportedFunctionCount() == 0);
+        if (st.id == "minecraft:goat_horn") {
+          assert(st.components != nullptr);
+          auto it =
+              st.components->extraComponents.find("minecraft:instrument");
+          assert(it != st.components->extraComponents.end() &&
+                 it->second.type == 8);
+          const std::string &inst = it->second.text;
+          assert(inst == "minecraft:ponder_goat_horn" ||
+                 inst == "minecraft:sing_goat_horn" ||
+                 inst == "minecraft:seek_goat_horn" ||
+                 inst == "minecraft:feel_goat_horn");
+          sawHorn = true;
+        }
+      }
+    }
+    assert(sawHorn);
+  }
+
+  // 6. LootTable::fill on spawn_bonus_chest & simple_dungeon
+  {
+    World w1, w2;
+    w1.setSeed(26105);
+    w2.setSeed(26105);
+    w1.loadChunk(0, 0);
+    w2.loadChunk(0, 0);
+    const Pos p{4, 64, 4};
+    w1.setBlock(p, Blocks::CHEST.defaultState(), 3);
+    w2.setBlock(p, Blocks::CHEST.defaultState(), 3);
+    auto c1 = chestEntityAt(w1, p);
+    auto c2 = chestEntityAt(w2, p);
+    assert(c1 && c2);
+    const LootTable *bonus = reg.find("minecraft:chests/spawn_bonus_chest");
+    assert(bonus != nullptr);
+    LootParams lp1;
+    lp1.world = &w1;
+    lp1.origin = Vec3{4.5, 64.5, 4.5};
+    LootParams lp2;
+    lp2.world = &w2;
+    lp2.origin = Vec3{4.5, 64.5, 4.5};
+    bonus->fill(*c1, lp1, 987654321LL);
+    bonus->fill(*c2, lp2, 987654321LL);
+    int occupied = 0;
+    for (int i = 0; i < c1->containerSize(); ++i) {
+      assert(c1->getItem(i) == c2->getItem(i));
+      if (!c1->getItem(i).empty())
+        ++occupied;
+    }
+    assert(occupied >= 4);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1617,6 +1809,7 @@ int main() {
   testPiglinBarteringWorldE2E();
   testLt3BlockDropsIntegration();
   testLt4EntityDropsAndShearingIntegration();
+  testLt5TailFunctionsAndContainerFill();
   std::cout << "loot_tests ok\n";
   return 0;
 }

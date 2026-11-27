@@ -1,7 +1,10 @@
 #include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/entity/player.hpp"
 #include "redstone/world/fluid/fluid_flow.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/block/redstone.hpp"
+#include "redstone/world/loot/loot_table.hpp"
+#include "redstone/world/loot/loot_table_registry.hpp"
 #include "redstone/core/shapes.hpp"
 #include <algorithm>
 #include <array>
@@ -568,6 +571,7 @@ bool hopperSuckInItems(World &world, HopperBlockEntity &self) {
 template <class F>
 bool hopperTryMoveItems(World &world, Pos pos, const BlockState &state,
                         HopperBlockEntity &self, F &&action) {
+  self.unpackLootTable(world, nullptr);
   if (self.isOnCooldown())
     return false;
   if (state.getView("enabled", "true") != "true")
@@ -754,6 +758,84 @@ int ContainerBlockEntity::fullSlotCount() const {
 int ContainerBlockEntity::singleContainerComparatorSignal() const {
   refreshSummary();
   return cachedSignal_;
+}
+
+void ContainerBlockEntity::setLootTable(std::optional<std::string> id,
+                                        std::int64_t seed) {
+  lootTable = std::move(id);
+  lootTableSeed = seed;
+}
+
+bool ContainerBlockEntity::tryLoadLootTable(const nbt::Tag &in) {
+  const nbt::Tag *lt = in.get("LootTable");
+  if (lt && lt->type == 8 && !lt->text.empty()) {
+    lootTable = lt->text;
+    const nbt::Tag *seedTag = in.get("LootTableSeed");
+    lootTableSeed =
+        (seedTag && seedTag->type >= 1 && seedTag->type <= 4)
+            ? static_cast<std::int64_t>(seedTag->number)
+            : 0LL;
+    return true;
+  }
+  lootTable.reset();
+  lootTableSeed = 0;
+  return false;
+}
+
+bool ContainerBlockEntity::trySaveLootTable(nbt::Tag &out) const {
+  if (!lootTable.has_value() || lootTable->empty())
+    return false;
+  nbt::Tag lt;
+  lt.type = 8;
+  lt.text = *lootTable;
+  out.compoundOrder.erase(
+      std::remove(out.compoundOrder.begin(), out.compoundOrder.end(),
+                  "LootTable"),
+      out.compoundOrder.end());
+  out.compoundOrder.push_back("LootTable");
+  out.compound["LootTable"] = std::move(lt);
+  if (lootTableSeed != 0) {
+    nbt::Tag st;
+    st.type = 4;
+    st.number = lootTableSeed;
+    out.compoundOrder.erase(
+        std::remove(out.compoundOrder.begin(), out.compoundOrder.end(),
+                    "LootTableSeed"),
+        out.compoundOrder.end());
+    out.compoundOrder.push_back("LootTableSeed");
+    out.compound["LootTableSeed"] = std::move(st);
+  }
+  return true;
+}
+
+bool ContainerBlockEntity::unpackLootTable(World &world,
+                                           ServerPlayer *player) {
+  if (!lootTable.has_value() || lootTable->empty())
+    return false;
+  const std::string key = *lootTable;
+  const std::int64_t seed = lootTableSeed;
+  // Clear before filling so reload/reopen or recursive queries never
+  // duplicate items (matches RandomizableContainer.unpackLootTable).
+  lootTable.reset();
+  lootTableSeed = 0;
+
+  const LootTable *table = world.lootTables().find(key);
+  if (!table)
+    return true;
+
+  LootParams params;
+  params.world = &world;
+  params.origin = Vec3{static_cast<double>(pos.x) + 0.5,
+                       static_cast<double>(pos.y) + 0.5,
+                       static_cast<double>(pos.z) + 0.5};
+  if (player) {
+    params.thisEntity = player;
+    params.luck =
+        static_cast<float>(player->attributes().getValue(AttributeId::Luck));
+  }
+  table->fill(*this, params, seed);
+  setChanged(world);
+  return true;
 }
 
 bool ContainerBlockEntity::canPlaceItem(int slot,
@@ -1037,7 +1119,9 @@ std::vector<Pos> ResolvedContainerView::positions() const {
 }
 
 ResolvedContainerView resolveContainerView(World &world, Pos pos,
-                                           bool ignoreBeingBlocked) {
+                                           bool ignoreBeingBlocked,
+                                           bool unpackLoot,
+                                           ServerPlayer *opener) {
   if (!world.isLoaded(pos))
     return {};
   const BlockState state = world.getBlock(pos);
@@ -1059,6 +1143,10 @@ ResolvedContainerView resolveContainerView(World &world, Pos pos,
           return {};
         auto partner = world.containerEntity(partnerPos);
         if (partner) {
+          if (unpackLoot) {
+            entity->unpackLootTable(world, opener);
+            partner->unpackLootTable(world, opener);
+          }
           // ChestBlock.getBlockType: RIGHT is FIRST (0..26), LEFT is SECOND.
           if (type == "right")
             return {std::move(entity), std::move(partner)};
@@ -1067,6 +1155,8 @@ ResolvedContainerView resolveContainerView(World &world, Pos pos,
       }
     }
   }
+  if (unpackLoot)
+    entity->unpackLootTable(world, opener);
   return {std::move(entity), nullptr};
 }
 

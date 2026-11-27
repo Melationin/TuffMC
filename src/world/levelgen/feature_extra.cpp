@@ -636,8 +636,35 @@ bool placeBonusChest(WorldGenRegion &region, RandomSource &rng, Pos origin) {
       const BlockState cur = getBlock(region, chestPos);
       if (cur.isAir() || collisionShape(cur).empty()) {
         setBlock(region, chestPos, Blocks::CHEST.defaultState(), 2);
-        // TODO(G-3 Feature): `ProtoChunk`/`World` 尚未支持写入 BonusChest 战利品表
-        // (`minecraft:chests/spawn_bonus_chest` + `LootTableSeed`)，仅放置箱子与周围火把。
+        {
+          nbt::Tag idTag;
+          idTag.type = 8;
+          idTag.text = "minecraft:chest";
+          auto intTag = [](std::int32_t v) {
+            nbt::Tag t;
+            t.type = 3;
+            t.number = v;
+            return t;
+          };
+          nbt::Tag ltTag;
+          ltTag.type = 8;
+          ltTag.text = "minecraft:chests/spawn_bonus_chest";
+          nbt::Tag seedTag;
+          seedTag.type = 4;
+          seedTag.number = rng.nextLong();
+
+          nbt::Tag chestTag;
+          chestTag.type = 10;
+          chestTag.compoundOrder = {"id", "x", "y", "z", "LootTable",
+                                    "LootTableSeed"};
+          chestTag.compound.emplace("id", std::move(idTag));
+          chestTag.compound.emplace("x", intTag(chestPos.x));
+          chestTag.compound.emplace("y", intTag(chestPos.y));
+          chestTag.compound.emplace("z", intTag(chestPos.z));
+          chestTag.compound.emplace("LootTable", std::move(ltTag));
+          chestTag.compound.emplace("LootTableSeed", std::move(seedTag));
+          (void)region.addPendingBlockEntity(std::move(chestTag));
+        }
         const BlockState torch = Blocks::TORCH.defaultState();
         for (Direction dir : kHorizDirections) {
           const Pos torchPos = chestPos.relative(dir);

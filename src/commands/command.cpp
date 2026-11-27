@@ -1,7 +1,12 @@
 #include "redstone/commands/command.hpp"
+#include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/level/engine.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/player.hpp"
+#include "redstone/world/item/item.hpp"
+#include "redstone/world/loot/loot_table.hpp"
+#include "redstone/world/loot/loot_table_registry.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include <algorithm>
 #include <bit>
@@ -1160,6 +1165,266 @@ void registerWeatherCommand(Dispatcher &dispatcher) {
       return setWeatherCmd(context, source, kind,
                            static_cast<int>(values.at("duration")));
     };
+  }
+}
+
+namespace {
+
+std::vector<ItemStack> evaluateCommandLootTable(World &world,
+                                                std::string_view tableId,
+                                                Vec3 origin,
+                                                Entity *sourceEntity = nullptr) {
+  const LootTable *table = world.lootTables().find(tableId);
+  if (!table)
+    return {};
+  LootParams params;
+  params.world = &world;
+  params.origin = origin;
+  params.thisEntity = sourceEntity;
+  return table->getRandomItems(params);
+}
+
+bool distributeToContainerView(World &world, ResolvedContainerView &view,
+                               ItemStack stack) {
+  if (stack.empty() || !view.valid())
+    return false;
+  const int size = view.size();
+  const int maxStack = std::min(64, stack.maxStackSize());
+  bool changed = false;
+  for (int i = 0; i < size && !stack.empty(); ++i) {
+    const ItemStack &cur = view.getItem(i);
+    if (!cur.empty() && cur.isSameItemSameComponents(stack) &&
+        cur.count < maxStack) {
+      const int add = std::min(stack.count, maxStack - cur.count);
+      ItemStack merged = cur;
+      merged.count += add;
+      view.setItem(world, i, merged);
+      stack.count -= add;
+      changed = true;
+    }
+  }
+  for (int i = 0; i < size && !stack.empty(); ++i) {
+    if (view.getItem(i).empty()) {
+      view.setItem(world, i, stack);
+      stack.count = 0;
+      changed = true;
+      break;
+    }
+  }
+  if (changed)
+    view.setChanged(world);
+  return changed;
+}
+
+std::string_view stripMinecraftPrefix(std::string_view id) {
+  if (id.starts_with("minecraft:"))
+    id.remove_prefix(10);
+  return id;
+}
+
+bool iequalsAscii(std::string_view a, std::string_view b) {
+  if (a.size() != b.size())
+    return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const char ca =
+        (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
+    const char cb =
+        (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + 32) : b[i];
+    if (ca != cb)
+      return false;
+  }
+  return true;
+}
+
+int lootDropReport(Source &source, int droppedStacks) {
+  if (droppedStacks == 1)
+    source.success("commands.drop.success.single", {"1", "1"}, true);
+  else
+    source.success("commands.drop.success.multiple",
+                   {std::to_string(droppedStacks)}, true);
+  return droppedStacks;
+}
+
+} // namespace
+
+void registerLootCommand(Dispatcher &dispatcher) {
+  // 源码对照 `net.minecraft.server.commands.LootCommand`：
+  // 支持 `/loot spawn <x> <y> <z> loot <table>`、
+  // `/loot spawn <x> <y> <z> mine <bx> <by> <bz> [<tool>]`、
+  // `/loot insert <x> <y> <z> loot <table>` 与 `/loot give <player> loot <table>`。
+  // TODO(LT-5): `/loot fish`、`/loot replace ...`、实体选择器 `@e/@p/@s` 与 `kill <target>`
+  // 暂未完整接入（命令解析器当前尚未支持 EntitySelectorArgument）。
+  Node &loot = literal(dispatcher.root(), "loot");
+  loot.requirement = [](const Source &source) {
+    return source.permissionLevel >= 2;
+  };
+  constexpr double kMinCoord = -30000000.0;
+  constexpr double kMaxCoord = 30000000.0;
+
+  // /loot spawn <x> <y> <z> (loot <table> | mine <bx> <by> <bz> [<tool>])
+  {
+    Node &spawn = literal(loot, "spawn");
+    Node &sx = argument(spawn, "x", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
+    Node &sy = argument(sx, "y", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
+    Node &sz = argument(sy, "z", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
+
+    Node &spawnLoot = literal(sz, "loot");
+    Node &tableArg =
+        argument(spawnLoot, "loot_table", Node::ArgumentKind::Identifier, 0);
+    tableArg.executesWithStrings =
+        [](const Context &context, Source &source, const auto &values,
+           const auto &strings) {
+          World *target = context.world ? context.world : source.world;
+          if (!target) {
+            source.failure("commands.loot.failed");
+            return 0;
+          }
+          const Vec3 pos{values.at("x"), values.at("y"), values.at("z")};
+          const auto drops = evaluateCommandLootTable(
+              *target, strings.at("loot_table"), pos);
+          int count = 0;
+          for (const auto &drop : drops) {
+            if (!drop.empty()) {
+              target->spawnItemAt(pos, drop);
+              ++count;
+            }
+          }
+          return lootDropReport(source, count);
+        };
+
+    Node &spawnMine = literal(sz, "mine");
+    Node &bx = argument(spawnMine, "bx", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
+    Node &by = argument(bx, "by", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
+    Node &bz = argument(by, "bz", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
+    auto runMine = [](const Context &context, Source &source, const auto &values,
+                      std::optional<std::string_view> toolId) {
+      World *target = context.world ? context.world : source.world;
+      if (!target) {
+        source.failure("commands.loot.failed");
+        return 0;
+      }
+      const Vec3 dropPos{values.at("x"), values.at("y"), values.at("z")};
+      const Pos blockPos{static_cast<int>(std::floor(values.at("bx"))),
+                         static_cast<int>(std::floor(values.at("by"))),
+                         static_cast<int>(std::floor(values.at("bz")))};
+      const BlockState state = target->getBlock(blockPos);
+      if (state.isAir())
+        return lootDropReport(source, 0);
+      ItemStack tool = toolId ? itemStack(std::string(*toolId), 1) : ItemStack{};
+      BlockLootOptions opts;
+      opts.tool = &tool;
+      const auto drops = target->evaluateBlockLoot(blockPos, state, opts);
+      int count = 0;
+      for (const auto &drop : drops) {
+        if (!drop.empty()) {
+          target->spawnItemAt(dropPos, drop);
+          ++count;
+        }
+      }
+      return lootDropReport(source, count);
+    };
+    bz.executesWithStrings =
+        [runMine](const Context &context, Source &source, const auto &values,
+                  const auto &) {
+          return runMine(context, source, values, std::nullopt);
+        };
+    Node &toolArg =
+        argument(bz, "tool", Node::ArgumentKind::Identifier, 0);
+    toolArg.executesWithStrings =
+        [runMine](const Context &context, Source &source, const auto &values,
+                  const auto &strings) {
+          return runMine(context, source, values, strings.at("tool"));
+        };
+  }
+
+  // /loot insert <x> <y> <z> loot <table>
+  {
+    Node &insert = literal(loot, "insert");
+    Node &ix = argument(insert, "x", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
+    Node &iy = argument(ix, "y", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
+    Node &iz = argument(iy, "z", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
+    Node &insertLoot = literal(iz, "loot");
+    Node &tableArg =
+        argument(insertLoot, "loot_table", Node::ArgumentKind::Identifier, 0);
+    tableArg.executesWithStrings =
+        [](const Context &context, Source &source, const auto &values,
+           const auto &strings) {
+          World *target = context.world ? context.world : source.world;
+          if (!target) {
+            source.failure("commands.loot.failed");
+            return 0;
+          }
+          const Pos blockPos{static_cast<int>(std::floor(values.at("x"))),
+                             static_cast<int>(std::floor(values.at("y"))),
+                             static_cast<int>(std::floor(values.at("z")))};
+          ResolvedContainerView view =
+              resolveContainerView(*target, blockPos, true, true, nullptr);
+          if (!view.valid()) {
+            source.failure("commands.item.target.not_a_container");
+            return 0;
+          }
+          const Vec3 origin{static_cast<double>(blockPos.x) + 0.5,
+                            static_cast<double>(blockPos.y) + 0.5,
+                            static_cast<double>(blockPos.z) + 0.5};
+          const auto drops = evaluateCommandLootTable(
+              *target, strings.at("loot_table"), origin);
+          int inserted = 0;
+          for (const auto &drop : drops) {
+            if (distributeToContainerView(*target, view, drop))
+              ++inserted;
+          }
+          return lootDropReport(source, inserted);
+        };
+  }
+
+  // /loot give <player> loot <table>
+  {
+    Node &give = literal(loot, "give");
+    Node &playerArg =
+        argument(give, "player", Node::ArgumentKind::Identifier, 0);
+    Node &giveLoot = literal(playerArg, "loot");
+    Node &tableArg =
+        argument(giveLoot, "loot_table", Node::ArgumentKind::Identifier, 0);
+    tableArg.executesWithStrings =
+        [](const Context &context, Source &source, const auto &,
+           const auto &strings) {
+          World *target = context.world ? context.world : source.world;
+          if (!target) {
+            source.failure("commands.loot.failed");
+            return 0;
+          }
+          const std::string_view wanted =
+              stripMinecraftPrefix(strings.at("player"));
+          ServerPlayer *matched = nullptr;
+          for (Entity *e : target->players()) {
+            auto *sp = dynamic_cast<ServerPlayer *>(e);
+            if (sp && iequalsAscii(sp->username, wanted)) {
+              matched = sp;
+              break;
+            }
+          }
+          if (!matched) {
+            source.failure("argument.entity.notfound.player");
+            return 0;
+          }
+          const auto drops = evaluateCommandLootTable(
+              *target, strings.at("loot_table"), matched->position, matched);
+          int count = 0;
+          for (const auto &drop : drops) {
+            if (drop.empty())
+              continue;
+            int picked = 0;
+            if (matched->onItemPickup)
+              picked = matched->onItemPickup(drop);
+            if (picked < drop.count) {
+              ItemStack rem = drop;
+              rem.count -= picked;
+              target->spawnItemAt(matched->position, rem);
+            }
+            ++count;
+          }
+          return lootDropReport(source, count);
+        };
   }
 }
 } // namespace redstone::command

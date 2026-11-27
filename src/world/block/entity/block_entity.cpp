@@ -148,9 +148,10 @@ void captureExtraFields(BlockEntity &be, const nbt::Tag &src,
 
 constexpr std::array<std::string_view, 5> kPistonNbtFields{
     "blockState", "facing", "progress", "extending", "source"};
-constexpr std::array<std::string_view, 1> kContainerNbtFields{"Items"};
-constexpr std::array<std::string_view, 2> kHopperNbtFields{
-    "Items", "TransferCooldown"};
+constexpr std::array<std::string_view, 3> kContainerNbtFields{
+    "Items", "LootTable", "LootTableSeed"};
+constexpr std::array<std::string_view, 4> kHopperNbtFields{
+    "Items", "LootTable", "LootTableSeed", "TransferCooldown"};
 constexpr std::array<std::string_view, 1> kComparatorNbtFields{
     "OutputSignal"};
 
@@ -273,6 +274,8 @@ std::shared_ptr<BlockEntity> createHopper(Pos pos, const BlockState &state) {
 
 void containerSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
   const auto &c = static_cast<const ContainerBlockEntity &>(be);
+  if (c.trySaveLootTable(out))
+    return;
   nbt::Tag list;
   list.type = 9;
   list.listElementType = 10;
@@ -297,6 +300,8 @@ void containerLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   auto &c = static_cast<ContainerBlockEntity &>(be);
   for (int i = 0; i < c.containerSize(); ++i)
     c.removeItemNoUpdate(i);
+  if (c.tryLoadLootTable(in))
+    return;
   if (const nbt::Tag *items = in.get("Items"); items && items->type == 9) {
     for (const nbt::Tag &entry : items->list) {
       if (entry.type != 10)
@@ -332,8 +337,10 @@ void hopperLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
 void containerPreRemove(World &world, Pos pos, const BlockState &,
                         BlockEntity &be, bool dropItems) {
   auto &container = static_cast<ContainerBlockEntity &>(be);
-  if (dropItems)
+  if (dropItems) {
+    container.unpackLootTable(world, nullptr);
     dropContainerContents(world, pos, container);
+  }
   container.removed = true;
   container.wakeWatchers(world);
 }

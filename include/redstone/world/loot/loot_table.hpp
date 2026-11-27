@@ -6,6 +6,7 @@
 /// 源码对照：`net.minecraft.world.level.storage.loot.{LootTable,LootPool}`、
 /// `entries/*.java`、`predicates/*.java`、`functions/*.java`。
 
+#include "redstone/core/nbt.hpp"
 #include "redstone/world/entity/entity_data.hpp"
 #include "redstone/world/loot/loot_context.hpp"
 #include "redstone/world/loot/number_provider.hpp"
@@ -21,6 +22,7 @@
 namespace redstone {
 
 class Block;
+struct ContainerBlockEntity;
 class Item;
 
 /// 整数范围匹配器（对应 `net.minecraft.advancements.criterion.MinMaxBounds.Ints`）。
@@ -258,7 +260,7 @@ struct LootFunctionNode {
     FurnaceSmelt,
     CopyState,
     LimitCount,
-    // TODO(LT-5): long-tail functions
+    // LT-5 implemented:
     SetStewEffect,
     ExplorationMap,
     SetName,
@@ -284,11 +286,17 @@ struct LootFunctionNode {
     Unsupported,
   };
 
+  struct StewEffectEntry {
+    std::string effectId;
+    NumberProvider duration;
+  };
+  enum class NameTarget : std::uint8_t { CustomName = 0, ItemName = 1 };
+
   Kind kind = Kind::Unknown;
   std::string type;
   std::vector<LootConditionNode> conditions;
 
-  // SetCount / SetDamage / EnchantWithLevels / EnchantedCountIncrease
+  // SetCount / SetDamage / EnchantWithLevels / EnchantedCountIncrease / SetOminousBottleAmplifier
   NumberProvider numberValue;
   bool add = false;
   int limit = 0;
@@ -296,7 +304,7 @@ struct LootFunctionNode {
   // SetPotion / EnchantedCountIncrease.enchantment / ApplyBonus.enchantment / CopyState.block
   std::string id;
 
-  // EnchantRandomly / EnchantWithLevels
+  // EnchantRandomly / EnchantWithLevels / SetInstrument
   std::optional<std::string> optionTag;
   std::vector<std::string> optionIds;
   bool onlyCompatible = true;
@@ -325,7 +333,25 @@ struct LootFunctionNode {
   // FurnaceSmelt
   bool useInputCount = true;
 
-  // Preserved raw JSON for LT-5 expansion
+  // SetStewEffect
+  std::vector<StewEffectEntry> stewEffects;
+
+  // ExplorationMap
+  std::string mapDestination = "#minecraft:on_treasure_maps";
+  std::string mapDecoration = "minecraft:red_x";
+  int mapZoom = 2;
+  int mapSearchRadius = 50;
+  bool mapSkipExistingChunks = true;
+
+  // SetName
+  std::optional<std::string> setNameText;
+  NameTarget nameTarget = NameTarget::CustomName;
+
+  // SetComponents
+  std::vector<std::pair<std::string, nbt::Tag>> componentsToSet;
+  std::vector<std::string> componentsToRemove;
+
+  // Preserved raw JSON
   std::string rawJson;
 };
 
@@ -407,6 +433,10 @@ struct LootTable {
   std::vector<ItemStack> getRandomItems(const LootParams &params,
                                         std::int64_t optionalSeed) const;
   std::vector<ItemStack> getRandomItems(LootContext &context) const;
+
+  /// 对应 `LootTable.fill(Container, LootParams, long)`：打乱空闲槽位并拆分填充容器。
+  void fill(ContainerBlockEntity &container, const LootParams &params,
+            std::int64_t optionalRandomSeed = 0) const;
 };
 
 /// 判断条件节点是否在当前阶段受支持（LT-2 覆盖全部 12 种原版条件 + `all_of`）。

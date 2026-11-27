@@ -2,8 +2,11 @@
 // clientbound command tree are checked against the vanilla TickCommand /
 // ServerTickRateManager behaviour this simulator mirrors.
 #include "redstone/commands/command.hpp"
+#include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/level/engine.hpp"
 #include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/item/item_entity.hpp"
+#include "redstone/world/entity/player.hpp"
 #include "redstone/network/wire.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include <cassert>
@@ -823,6 +826,64 @@ void difficultyGameRuleGameModeSummonCommands() {
           "summon unmodeled entity rejected");
   require(world.entities.size() == 5, "all valid summoned entities added");
 }
+
+void lootCommands() {
+  Dispatcher dispatcher;
+  registerLootCommand(dispatcher);
+
+  World world;
+  world.setSeed(26105);
+  world.loadChunk(0, 0);
+  Context ctx;
+  ctx.world = &world;
+
+  Source userSrc;
+  userSrc.permissionLevel = 0;
+  require(dispatcher.run("loot spawn 4 64 4 loot minecraft:chests/simple_dungeon",
+                         userSrc, ctx) == -1,
+          "non-admin cannot run /loot");
+
+  Source adminSrc;
+  adminSrc.permissionLevel = 2;
+
+  const int spawned = dispatcher.run(
+      "loot spawn 4 64 4 loot minecraft:chests/spawn_bonus_chest", adminSrc,
+      ctx);
+  require(spawned > 0, "/loot spawn drops items");
+  require(!world.entities.empty(), "/loot spawn creates ItemEntity");
+
+  const Pos chestPos{6, 64, 6};
+  world.setBlock(chestPos, Blocks::CHEST.defaultState(), 3);
+  const int inserted = dispatcher.run(
+      "loot insert 6 64 6 loot chests/spawn_bonus_chest", adminSrc, ctx);
+  require(inserted > 0, "/loot insert populates chest");
+  auto chest = chestEntityAt(world, chestPos);
+  require(chest != nullptr && !chest->isEmpty(), "chest holds inserted loot");
+
+  world.setBlock({8, 64, 8}, Blocks::DIAMOND_ORE.defaultState(), 3);
+  const std::size_t beforeMine = world.entities.size();
+  const int mined = dispatcher.run(
+      "loot spawn 8 64 8 mine 8 64 8 minecraft:diamond_pickaxe", adminSrc,
+      ctx);
+  require(mined == 1, "/loot spawn mine diamond_ore with pickaxe");
+  require(world.entities.size() == beforeMine + 1, "diamond entity spawned");
+  auto *diamondEnt =
+      dynamic_cast<const ItemEntity *>(world.entities.back().get());
+  require(diamondEnt && diamondEnt->item.id == "minecraft:diamond",
+          "/loot mine evaluated diamond_ore table");
+
+  auto player =
+      std::make_shared<ServerPlayer>(world, Vec3{2.0, 64.0, 2.0}, "steve");
+  int pickedUp = 0;
+  player->onItemPickup = [&](const ItemStack &s) {
+    pickedUp += s.count;
+    return s.count;
+  };
+  world.addEntity(player);
+  const int given = dispatcher.run(
+      "loot give steve loot minecraft:chests/spawn_bonus_chest", adminSrc, ctx);
+  require(given > 0 && pickedUp > 0, "/loot give delivers items to player");
+}
 } // namespace
 
 int main() {
@@ -840,6 +901,7 @@ int main() {
 #endif
     messagesCarryTranslateKeys();
     difficultyGameRuleGameModeSummonCommands();
+    lootCommands();
     std::cout << "command tests passed\n";
     return 0;
   } catch (const std::exception &e) {

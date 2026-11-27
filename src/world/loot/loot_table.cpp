@@ -1388,29 +1388,105 @@ std::vector<ItemStack> LootTable::getRandomItems(LootContext &context) const {
   return out;
 }
 
+namespace {
+
+template <typename T>
+void javaShuffleList(std::vector<T> &list, LootRng &rng) {
+  for (std::size_t i = list.size(); i > 1; --i) {
+    const std::size_t swapTo =
+        static_cast<std::size_t>(rng.nextInt(static_cast<std::int32_t>(i)));
+    std::swap(list[i - 1], list[swapTo]);
+  }
+}
+
+void shuffleAndSplitContainerItems(std::vector<ItemStack> &result,
+                                   int availableSlots, LootRng &rng) {
+  std::vector<ItemStack> splittable;
+  std::vector<ItemStack> singletons;
+  singletons.reserve(result.size());
+  for (auto &stack : result) {
+    if (stack.empty())
+      continue;
+    if (stack.count > 1)
+      splittable.push_back(std::move(stack));
+    else
+      singletons.push_back(std::move(stack));
+  }
+  result = std::move(singletons);
+
+  while (availableSlots - static_cast<int>(result.size()) -
+                 static_cast<int>(splittable.size()) >
+             0 &&
+         !splittable.empty()) {
+    const int pick = rng.nextInt(static_cast<std::int32_t>(splittable.size()));
+    ItemStack chosen = std::move(splittable[static_cast<std::size_t>(pick)]);
+    splittable.erase(splittable.begin() + pick);
+
+    const int maxHalf = std::max(1, chosen.count / 2);
+    const int remove = rng.nextIntBetweenInclusive(1, maxHalf);
+    ItemStack copy = chosen;
+    copy.count = remove;
+    chosen.count -= remove;
+
+    if (chosen.count > 1 && rng.nextBoolean())
+      splittable.push_back(std::move(chosen));
+    else if (!chosen.empty())
+      result.push_back(std::move(chosen));
+
+    if (copy.count > 1 && rng.nextBoolean())
+      splittable.push_back(std::move(copy));
+    else if (!copy.empty())
+      result.push_back(std::move(copy));
+  }
+
+  for (auto &rem : splittable) {
+    if (!rem.empty())
+      result.push_back(std::move(rem));
+  }
+  javaShuffleList(result, rng);
+}
+
+} // namespace
+
+void LootTable::fill(ContainerBlockEntity &container, const LootParams &params,
+                     std::int64_t optionalRandomSeed) const {
+  LootContext context =
+      LootContext::Builder(params)
+          .withOptionalRandomSeed(optionalRandomSeed)
+          .create(randomSequence.has_value()
+                      ? std::optional<std::string_view>(*randomSequence)
+                      : std::nullopt);
+  std::vector<ItemStack> itemStacks = getRandomItems(context);
+  LootRng &rng = context.random();
+
+  std::vector<int> availableSlots;
+  availableSlots.reserve(static_cast<std::size_t>(container.containerSize()));
+  for (int i = 0; i < container.containerSize(); ++i) {
+    if (container.getItem(i).empty())
+      availableSlots.push_back(i);
+  }
+  javaShuffleList(availableSlots, rng);
+  shuffleAndSplitContainerItems(
+      itemStacks, static_cast<int>(availableSlots.size()), rng);
+
+  for (auto &stack : itemStacks) {
+    if (availableSlots.empty())
+      return;
+    const int slot = availableSlots.back();
+    availableSlots.pop_back();
+    if (stack.empty())
+      container.setItem(slot, ItemStack{});
+    else
+      container.setItem(slot, stack);
+  }
+}
+
 bool isConditionSupported(LootConditionNode::Kind kind) noexcept {
   return kind != LootConditionNode::Kind::Unknown;
 }
 
 bool isFunctionSupported(LootFunctionNode::Kind kind) noexcept {
-  switch (kind) {
-  case LootFunctionNode::Kind::SetCount:
-  case LootFunctionNode::Kind::SetPotion:
-  case LootFunctionNode::Kind::EnchantRandomly:
-  case LootFunctionNode::Kind::SetEnchantments:
-  case LootFunctionNode::Kind::SetDamage:
-  case LootFunctionNode::Kind::ExplosionDecay:
-  case LootFunctionNode::Kind::EnchantedCountIncrease:
-  case LootFunctionNode::Kind::CopyComponents:
-  case LootFunctionNode::Kind::EnchantWithLevels:
-  case LootFunctionNode::Kind::ApplyBonus:
-  case LootFunctionNode::Kind::FurnaceSmelt:
-  case LootFunctionNode::Kind::CopyState:
-  case LootFunctionNode::Kind::LimitCount:
-    return true;
-  default:
-    return false;
-  }
+  return kind != LootFunctionNode::Kind::Unknown;
 }
 
 bool isConditionSupportedInLt1(LootConditionNode::Kind) noexcept {
@@ -1929,17 +2005,248 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     stack.count = newCount;
     return stack;
   }
-  case LootFunctionNode::Kind::SetStewEffect:
-  case LootFunctionNode::Kind::ExplorationMap:
-  case LootFunctionNode::Kind::SetName:
-  case LootFunctionNode::Kind::SetOminousBottleAmplifier:
-  case LootFunctionNode::Kind::SetInstrument:
-  case LootFunctionNode::Kind::SetComponents:
-    // TODO(LT-5): implement long-tail loot functions (set_stew_effect,
-    // exploration_map, set_name, set_ominous_bottle_amplifier, set_instrument,
-    // set_components).
-    context.recordUnsupportedFunction();
-    return stack;
+  case LootFunctionNode::Kind::SetStewEffect: {
+    if (stack.id != "minecraft:suspicious_stew" || fn.stewEffects.empty())
+      return stack;
+    const std::size_t idx =
+        static_cast<std::size_t>(context.random().nextInt(
+            static_cast<std::int32_t>(fn.stewEffects.size())));
+    const auto &chosen = fn.stewEffects[idx];
+    int duration = chosen.duration.getInt(context);
+    if (chosen.effectId != "minecraft:instant_health" &&
+        chosen.effectId != "minecraft:instant_damage") {
+      duration *= 20;
+    }
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    nbt::Tag listTag;
+    if (auto it = data.extraComponents.find("minecraft:suspicious_stew_effects");
+        it != data.extraComponents.end() && it->second.type == 9) {
+      listTag = std::move(it->second);
+    } else {
+      listTag.type = 9;
+      listTag.listElementType = 10;
+    }
+    nbt::Tag effEntry;
+    effEntry.type = 10;
+    effEntry.compoundOrder = {"id", "duration"};
+    nbt::Tag idTag;
+    idTag.type = 8;
+    idTag.text = chosen.effectId;
+    nbt::Tag durTag;
+    durTag.type = 3;
+    durTag.number = duration;
+    effEntry.compound.emplace("id", std::move(idTag));
+    effEntry.compound.emplace("duration", std::move(durTag));
+    listTag.list.push_back(std::move(effEntry));
+    data.extraComponents["minecraft:suspicious_stew_effects"] =
+        std::move(listTag);
+    return withItemComponents(std::move(stack), std::move(data));
+  }
+  case LootFunctionNode::Kind::ExplorationMap: {
+    if (stack.id != "minecraft:map")
+      return stack;
+    if (!context.params().origin.has_value() && !context.world())
+      return stack;
+    // TODO(LT-5): wire ExplorationMapFunction to ServerLevel::findNearestMapStructure
+    // once a structure locator index is exposed on World; currently emits a
+    // configured `minecraft:filled_map` with `minecraft:map_decorations` at origin.
+    const Vec3 origin = context.params().origin.value_or(Vec3{0.0, 64.0, 0.0});
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    ItemStack result = itemStack("minecraft:filled_map", stack.count);
+    nbt::Tag mapIdTag;
+    mapIdTag.type = 3;
+    mapIdTag.number = 0;
+    data.extraComponents["minecraft:map_id"] = std::move(mapIdTag);
+
+    nbt::Tag decEntry;
+    decEntry.type = 10;
+    decEntry.compoundOrder = {"type", "x", "z", "rotation"};
+    nbt::Tag typeTag;
+    typeTag.type = 8;
+    typeTag.text = fn.mapDecoration;
+    auto doubleTag = [](double v) {
+      nbt::Tag t;
+      t.type = 6;
+      t.real = v;
+      return t;
+    };
+    decEntry.compound.emplace("type", std::move(typeTag));
+    decEntry.compound.emplace("x", doubleTag(std::floor(origin.x)));
+    decEntry.compound.emplace("z", doubleTag(std::floor(origin.z)));
+    decEntry.compound.emplace("rotation", doubleTag(180.0));
+
+    nbt::Tag decMap;
+    decMap.type = 10;
+    decMap.compoundOrder = {"+"};
+    decMap.compound.emplace("+", std::move(decEntry));
+    data.extraComponents["minecraft:map_decorations"] = std::move(decMap);
+    return withItemComponents(std::move(result), std::move(data));
+  }
+  case LootFunctionNode::Kind::SetName: {
+    if (!fn.setNameText.has_value())
+      return stack;
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    if (fn.nameTarget == LootFunctionNode::NameTarget::ItemName)
+      data.itemName = *fn.setNameText;
+    else
+      data.customName = *fn.setNameText;
+    return withItemComponents(std::move(stack), std::move(data));
+  }
+  case LootFunctionNode::Kind::SetOminousBottleAmplifier: {
+    const int amp = std::clamp(fn.numberValue.getInt(context), 0, 4);
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    nbt::Tag ampTag;
+    ampTag.type = 3;
+    ampTag.number = amp;
+    data.extraComponents["minecraft:ominous_bottle_amplifier"] =
+        std::move(ampTag);
+    return withItemComponents(std::move(stack), std::move(data));
+  }
+  case LootFunctionNode::Kind::SetInstrument: {
+    static constexpr std::array<std::string_view, 4> kRegularGoatHorns{
+        "minecraft:ponder_goat_horn",
+        "minecraft:sing_goat_horn",
+        "minecraft:seek_goat_horn",
+        "minecraft:feel_goat_horn",
+    };
+    static constexpr std::array<std::string_view, 4> kScreamingGoatHorns{
+        "minecraft:admire_goat_horn",
+        "minecraft:call_goat_horn",
+        "minecraft:yearn_goat_horn",
+        "minecraft:dream_goat_horn",
+    };
+    std::vector<std::string_view> candidates;
+    if (fn.optionTag.has_value()) {
+      if (*fn.optionTag == "minecraft:regular_goat_horns") {
+        candidates.assign(kRegularGoatHorns.begin(), kRegularGoatHorns.end());
+      } else if (*fn.optionTag == "minecraft:screaming_goat_horns") {
+        candidates.assign(kScreamingGoatHorns.begin(),
+                          kScreamingGoatHorns.end());
+      } else if (*fn.optionTag == "minecraft:goat_horns") {
+        candidates.assign(kRegularGoatHorns.begin(), kRegularGoatHorns.end());
+        candidates.insert(candidates.end(), kScreamingGoatHorns.begin(),
+                          kScreamingGoatHorns.end());
+      }
+    } else {
+      for (const std::string &id : fn.optionIds)
+        candidates.push_back(id);
+    }
+    if (candidates.empty())
+      return stack;
+    const std::size_t pick =
+        static_cast<std::size_t>(context.random().nextInt(
+            static_cast<std::int32_t>(candidates.size())));
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    nbt::Tag instTag;
+    instTag.type = 8;
+    instTag.text = std::string(candidates[pick]);
+    data.extraComponents["minecraft:instrument"] = std::move(instTag);
+    return withItemComponents(std::move(stack), std::move(data));
+  }
+  case LootFunctionNode::Kind::SetComponents: {
+    if (stack.empty())
+      return stack;
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    for (const std::string &rem : fn.componentsToRemove) {
+      if (rem == "minecraft:custom_name")
+        data.customName.reset();
+      else if (rem == "minecraft:item_name")
+        data.itemName.reset();
+      else if (rem == "minecraft:damage")
+        data.damage = 0;
+      else if (rem == "minecraft:max_damage")
+        data.maxDamage.reset();
+      else if (rem == "minecraft:max_stack_size")
+        data.maxStackSize.reset();
+      else if (rem == "minecraft:unbreakable")
+        data.unbreakable = false;
+      else if (rem == "minecraft:repair_cost")
+        data.repairCost.reset();
+      else if (rem == "minecraft:dyed_color")
+        data.dyedColor.reset();
+      else if (rem == "minecraft:potion_contents")
+        data.potionId.clear();
+      else if (rem == "minecraft:enchantments")
+        data.enchantments.clear();
+      else if (rem == "minecraft:stored_enchantments")
+        data.storedEnchantments.clear();
+      else
+        data.extraComponents.erase(rem);
+    }
+    for (const auto &[key, val] : fn.componentsToSet) {
+      if (key == "minecraft:custom_name") {
+        if (val.type == 8)
+          data.customName = val.text;
+        else if (val.type == 10) {
+          if (const nbt::Tag *t = val.get("text"); t && t->type == 8)
+            data.customName = t->text;
+          else if (const nbt::Tag *tr = val.get("translate");
+                   tr && tr->type == 8)
+            data.customName = tr->text;
+        }
+      } else if (key == "minecraft:item_name") {
+        if (val.type == 8)
+          data.itemName = val.text;
+        else if (val.type == 10) {
+          if (const nbt::Tag *t = val.get("text"); t && t->type == 8)
+            data.itemName = t->text;
+          else if (const nbt::Tag *tr = val.get("translate");
+                   tr && tr->type == 8)
+            data.itemName = tr->text;
+        }
+      } else if (key == "minecraft:damage" && val.type >= 1 && val.type <= 4) {
+        data.damage = std::max(0, static_cast<int>(val.number));
+      } else if (key == "minecraft:max_damage" && val.type >= 1 &&
+                 val.type <= 4) {
+        data.maxDamage = std::max(1, static_cast<int>(val.number));
+      } else if (key == "minecraft:max_stack_size" && val.type >= 1 &&
+                 val.type <= 4) {
+        data.maxStackSize = std::clamp(static_cast<int>(val.number), 1, 99);
+      } else if (key == "minecraft:unbreakable") {
+        data.unbreakable = true;
+      } else if (key == "minecraft:repair_cost" && val.type >= 1 &&
+                 val.type <= 4) {
+        data.repairCost = std::max(0, static_cast<int>(val.number));
+      } else if (key == "minecraft:dyed_color") {
+        if (val.type >= 1 && val.type <= 4)
+          data.dyedColor = static_cast<std::uint32_t>(val.number);
+        else if (val.type == 10) {
+          if (const nbt::Tag *rgb = val.get("rgb");
+              rgb && rgb->type >= 1 && rgb->type <= 4)
+            data.dyedColor = static_cast<std::uint32_t>(rgb->number);
+        }
+      } else if (key == "minecraft:potion_contents") {
+        if (val.type == 8)
+          data.potionId = canonicalName(val.text);
+        else if (val.type == 10) {
+          if (const nbt::Tag *p = val.get("potion"); p && p->type == 8)
+            data.potionId = canonicalName(p->text);
+        }
+      } else if ((key == "minecraft:enchantments" ||
+                  key == "minecraft:stored_enchantments") &&
+                 val.type == 10) {
+        const nbt::Tag *levels = val.get("levels");
+        const nbt::Tag &src =
+            (levels && levels->type == 10) ? *levels : val;
+        auto &dst = (key == "minecraft:stored_enchantments")
+                        ? data.storedEnchantments
+                        : data.enchantments;
+        for (const auto &[ek, ev] : src.compound) {
+          if (ev.type >= 1 && ev.type <= 4 && ev.number > 0)
+            dst[canonicalName(ek)] = static_cast<int>(ev.number);
+        }
+      } else {
+        data.extraComponents[key] = val;
+      }
+    }
+    return withItemComponents(std::move(stack), std::move(data));
+  }
   case LootFunctionNode::Kind::Unknown:
     context.recordUnsupportedFunction();
     return stack;

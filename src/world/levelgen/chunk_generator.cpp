@@ -222,6 +222,26 @@ std::string_view WorldGenRegion::getBiome(Pos pos) const {
   return manager.getBiome(pos.x, pos.y, pos.z, reader);
 }
 
+bool WorldGenRegion::addPendingBlockEntity(nbt::Tag tag) {
+  if (tag.type != 10)
+    return false;
+  const nbt::Tag *xt = tag.get("x");
+  const nbt::Tag *yt = tag.get("y");
+  const nbt::Tag *zt = tag.get("z");
+  if (!xt || !yt || !zt || xt->type < 1 || xt->type > 4 || yt->type < 1 ||
+      yt->type > 4 || zt->type < 1 || zt->type > 4)
+    return false;
+  const int x = static_cast<int>(xt->number);
+  const int y = static_cast<int>(yt->number);
+  const int z = static_cast<int>(zt->number);
+  if ((x >> 4) != center_.pos().x || (z >> 4) != center_.pos().z ||
+      y < center_.minY() || y >= center_.maxY()) {
+    return false;
+  }
+  center_.pendingBlockEntities().push_back(std::move(tag));
+  return true;
+}
+
 bool WorldGenRegion::addFreshEntity(nbt::Tag tag, std::string *error) {
   const auto fail = [error](std::string message) {
     if (error != nullptr)

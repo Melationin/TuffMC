@@ -15,6 +15,7 @@
 namespace redstone {
 
 class Item;
+class ServerPlayer;
 struct DispenserBlockEntity;
 struct HopperBlockEntity;
 
@@ -29,9 +30,16 @@ struct ContainerBlockEntity : BlockEntity {
   }
 
   std::vector<ItemStack> items;
+  std::optional<std::string> lootTable;
+  std::int64_t lootTableSeed = 0;
   std::uint64_t modCount = 1;
   int openCount = 0;
   std::vector<std::weak_ptr<HopperBlockEntity>> watchers;
+
+  void setLootTable(std::optional<std::string> id, std::int64_t seed = 0);
+  bool tryLoadLootTable(const nbt::Tag &in);
+  bool trySaveLootTable(nbt::Tag &out) const;
+  bool unpackLootTable(World &world, ServerPlayer *player = nullptr);
 
   int containerSize() const { return static_cast<int>(items.size()); }
   const ItemStack &getItem(int slot) const;
@@ -244,6 +252,8 @@ struct ResolvedContainerView {
   std::vector<Pos> positions() const;
 };
 ResolvedContainerView resolveContainerView(World &world, Pos pos,
-                                           bool ignoreBeingBlocked);
+                                           bool ignoreBeingBlocked,
+                                           bool unpackLoot = true,
+                                           ServerPlayer *opener = nullptr);
 
 } // namespace redstone

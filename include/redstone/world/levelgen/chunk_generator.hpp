@@ -167,6 +167,8 @@ public:
   // 对应 `WorldGenRegion.addFreshEntity(Entity)`：只接受落在中心区块、Y 在建造高度内、
   // 结构合法的实体标签；否则返回 false 并通过 `error` 说明原因（绝不静默丢弃）。
   bool addFreshEntity(nbt::Tag tag, std::string *error = nullptr);
+  // 写入中心区块的生成期方块实体 NBT（如 BonusChest 的 LootTable / LootTableSeed）。
+  bool addPendingBlockEntity(nbt::Tag tag);
   // 对应 `NaturalSpawner.getTopNonCollidingPos`：高度图取首可用 Y，`hasCeiling` 时向下
   // 穿过空气/实心，最后交给 `SpawnPlacements.getPlacementType(...).adjustSpawnPosition`。
   Pos getTopNonCollidingPos(const EntityType &type, int x, int z) const;
