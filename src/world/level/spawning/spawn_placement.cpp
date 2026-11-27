@@ -66,36 +66,6 @@ bool biomeHasTag(const worldgen::WorldgenRegistries *registries,
   return registries != nullptr && registries->biomeMatches(biome, tag);
 }
 
-bool isCopperGrate(const Block &block) {
-  return block.is(Blocks::COPPER_GRATE) || block.is(Blocks::EXPOSED_COPPER_GRATE) ||
-         block.is(Blocks::WEATHERED_COPPER_GRATE) ||
-         block.is(Blocks::OXIDIZED_COPPER_GRATE) ||
-         block.is(Blocks::WAXED_COPPER_GRATE) ||
-         block.is(Blocks::WAXED_EXPOSED_COPPER_GRATE) ||
-         block.is(Blocks::WAXED_WEATHERED_COPPER_GRATE) ||
-         block.is(Blocks::WAXED_OXIDIZED_COPPER_GRATE);
-}
-
-// Blocks.registerStainedGlass(...) 对全部 16 色统一设置 isValidSpawn(Blocks::never)。
-bool isStainedGlass(const Block &block) {
-  return block.is(Blocks::WHITE_STAINED_GLASS) ||
-         block.is(Blocks::ORANGE_STAINED_GLASS) ||
-         block.is(Blocks::MAGENTA_STAINED_GLASS) ||
-         block.is(Blocks::LIGHT_BLUE_STAINED_GLASS) ||
-         block.is(Blocks::YELLOW_STAINED_GLASS) ||
-         block.is(Blocks::LIME_STAINED_GLASS) ||
-         block.is(Blocks::PINK_STAINED_GLASS) ||
-         block.is(Blocks::GRAY_STAINED_GLASS) ||
-         block.is(Blocks::LIGHT_GRAY_STAINED_GLASS) ||
-         block.is(Blocks::CYAN_STAINED_GLASS) ||
-         block.is(Blocks::PURPLE_STAINED_GLASS) ||
-         block.is(Blocks::BLUE_STAINED_GLASS) ||
-         block.is(Blocks::BROWN_STAINED_GLASS) ||
-         block.is(Blocks::GREEN_STAINED_GLASS) ||
-         block.is(Blocks::RED_STAINED_GLASS) ||
-         block.is(Blocks::BLACK_STAINED_GLASS);
-}
-
 bool brightEnoughToSpawn(World &world, EntitySpawnReason reason, Pos pos) {
   // Animal.isBrightEnoughToSpawn = getRawBrightness(pos, 0) > 8。
   return entitySpawnReasonIgnoresLightRequirements(reason) ||

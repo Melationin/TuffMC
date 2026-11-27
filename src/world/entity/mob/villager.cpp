@@ -49,6 +49,14 @@ bool canSpawnIronGolemOn(const BlockState &floorState,
   return aboveClear && floorSolid;
 }
 
+bool closerToPoiCenter(Pos poiPos, const Vec3 &entityPos,
+                       double maxDist) noexcept {
+  const double dx = entityPos.x - (static_cast<double>(poiPos.x) + 0.5);
+  const double dy = entityPos.y - (static_cast<double>(poiPos.y) + 0.5);
+  const double dz = entityPos.z - (static_cast<double>(poiPos.z) + 0.5);
+  return dx * dx + dy * dy + dz * dz < maxDist * maxDist;
+}
+
 bool isFarmerRequestedItem(std::string_view itemId) noexcept {
   return itemId == "minecraft:wheat" || itemId == "minecraft:wheat_seeds" ||
          itemId == "minecraft:beetroot_seeds" ||
@@ -404,37 +412,43 @@ void Villager::releaseAllPois(World &world) {
 }
 
 void Villager::validatePois(World &world) {
-  if (const auto homePos = brain_.getMemoryAs<Pos>(MemoryModuleType::Home)) {
-    const PoiPos p{homePos->x, homePos->y, homePos->z};
-    if (!world.pois().existsAtPosition(PoiTypeId::Home, p)) {
-      brain_.eraseMemory(MemoryModuleType::Home);
-    } else if (!isSleeping()) {
-      const BlockState state = world.getBlock(*homePos);
-      if (state.block().isBed() &&
-          propertyValue(state, PropertyKind::Occupied, 0) != 0) {
-        bool occupiedByVillager = false;
-        const Aabb bedBox{static_cast<double>(homePos->x),
-                          static_cast<double>(homePos->y),
-                          static_cast<double>(homePos->z),
-                          static_cast<double>(homePos->x + 1),
-                          static_cast<double>(homePos->y + 1),
-                          static_cast<double>(homePos->z + 1)};
-        for (Entity *e : world.entitiesIn(bedBox)) {
-          if (auto *v = dynamic_cast<Villager *>(e);
-              v != nullptr && v->isSleeping()) {
-            occupiedByVillager = true;
-            break;
-          }
-        }
+  if (brain_.isActive(Activity::Rest)) {
+    if (const auto homePos = brain_.getMemoryAs<Pos>(MemoryModuleType::Home);
+        homePos && world.isLoaded(*homePos) &&
+        closerToPoiCenter(*homePos, position, 16.0)) {
+      const PoiPos p{homePos->x, homePos->y, homePos->z};
+      if (!world.pois().existsAtPosition(PoiTypeId::Home, p)) {
         brain_.eraseMemory(MemoryModuleType::Home);
-        if (!occupiedByVillager) {
-          world.pois().releaseTicket(p);
+      } else if (!isSleeping()) {
+        const BlockState state = world.getBlock(*homePos);
+        if (state.block().isBed() &&
+            propertyValue(state, PropertyKind::Occupied, 0) != 0) {
+          bool occupiedByVillager = false;
+          const Aabb bedBox{static_cast<double>(homePos->x),
+                            static_cast<double>(homePos->y),
+                            static_cast<double>(homePos->z),
+                            static_cast<double>(homePos->x + 1),
+                            static_cast<double>(homePos->y + 1),
+                            static_cast<double>(homePos->z + 1)};
+          for (Entity *e : world.entitiesIn(bedBox)) {
+            if (auto *v = dynamic_cast<Villager *>(e);
+                v != nullptr && v->isSleeping()) {
+              occupiedByVillager = true;
+              break;
+            }
+          }
+          brain_.eraseMemory(MemoryModuleType::Home);
+          if (!occupiedByVillager) {
+            world.pois().releaseTicket(p);
+          }
         }
       }
     }
   }
 
-  if (const auto jobPos = brain_.getMemoryAs<Pos>(MemoryModuleType::JobSite)) {
+  if (const auto jobPos = brain_.getMemoryAs<Pos>(MemoryModuleType::JobSite);
+      jobPos && world.isLoaded(*jobPos) &&
+      closerToPoiCenter(*jobPos, position, 16.0)) {
     const PoiTypeId expected = poiForProfession(profession());
     const PoiPos p{jobPos->x, jobPos->y, jobPos->z};
     if (expected == PoiTypeId::None ||
@@ -444,7 +458,9 @@ void Villager::validatePois(World &world) {
   }
 
   if (const auto potPos =
-          brain_.getMemoryAs<Pos>(MemoryModuleType::PotentialJobSite)) {
+          brain_.getMemoryAs<Pos>(MemoryModuleType::PotentialJobSite);
+      potPos && world.isLoaded(*potPos) &&
+      closerToPoiCenter(*potPos, position, 16.0)) {
     const std::uint32_t mask = VillagerAi::acquirableJobSiteMask(profession());
     const PoiPos p{potPos->x, potPos->y, potPos->z};
     if (mask == 0 || !world.pois().exists(p, mask)) {
@@ -452,11 +468,15 @@ void Villager::validatePois(World &world) {
     }
   }
 
-  if (const auto meetPos =
-          brain_.getMemoryAs<Pos>(MemoryModuleType::MeetingPoint)) {
-    const PoiPos p{meetPos->x, meetPos->y, meetPos->z};
-    if (!world.pois().existsAtPosition(PoiTypeId::Meeting, p)) {
-      brain_.eraseMemory(MemoryModuleType::MeetingPoint);
+  if (brain_.isActive(Activity::Meet)) {
+    if (const auto meetPos =
+            brain_.getMemoryAs<Pos>(MemoryModuleType::MeetingPoint);
+        meetPos && world.isLoaded(*meetPos) &&
+        closerToPoiCenter(*meetPos, position, 16.0)) {
+      const PoiPos p{meetPos->x, meetPos->y, meetPos->z};
+      if (!world.pois().existsAtPosition(PoiTypeId::Meeting, p)) {
+        brain_.eraseMemory(MemoryModuleType::MeetingPoint);
+      }
     }
   }
 
@@ -471,52 +491,16 @@ void Villager::validatePois(World &world) {
 }
 
 void Villager::startSleeping(World &world, Pos bedPos) {
-  lastWorld_ = &world;
-  setSleepingPos(bedPos);
-  setPose(Pose::Sleeping);
-  refreshDimensions();
-  setPos(static_cast<double>(bedPos.x) + 0.5,
-         static_cast<double>(bedPos.y) + 0.6875,
-         static_cast<double>(bedPos.z) + 0.5);
-  deltaMovement = {};
+  LivingEntity::startSleeping(world, bedPos);
   brain_.setMemory(MemoryModuleType::LastSlept, world.gameTime());
-  if (world.isLoaded(bedPos)) {
-    const BlockState state = world.getBlock(bedPos);
-    if (state.block().isBed() &&
-        propertyValue(state, PropertyKind::Occupied, 0) == 0) {
-      world.setBlock(bedPos, state.with(PropertyKind::Occupied, std::uint8_t{1}),
-                     3);
-    }
-  }
 }
 
 void Villager::stopSleeping(World &world) {
-  lastWorld_ = &world;
-  if (const auto pos = sleepingPos()) {
-    if (world.isLoaded(*pos)) {
-      const BlockState state = world.getBlock(*pos);
-      if (state.block().isBed() &&
-          propertyValue(state, PropertyKind::Occupied, 0) != 0) {
-        world.setBlock(
-            *pos, state.with(PropertyKind::Occupied, std::uint8_t{0}), 3);
-      }
-    }
-    setSleepingPos(std::nullopt);
-  }
-  setPose(Pose::Standing);
-  refreshDimensions();
+  LivingEntity::stopSleeping(world);
   brain_.setMemory(MemoryModuleType::LastWoken, world.gameTime());
 }
 
-void Villager::stopSleeping() {
-  if (lastWorld_ != nullptr) {
-    stopSleeping(*lastWorld_);
-    return;
-  }
-  setSleepingPos(std::nullopt);
-  setPose(Pose::Standing);
-  refreshDimensions();
-}
+void Villager::stopSleeping() { LivingEntity::stopSleeping(); }
 
 bool Villager::needsToRestock() const {
   for (const MerchantOffer &offer : offers_.offers) {

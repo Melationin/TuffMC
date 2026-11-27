@@ -206,6 +206,8 @@ public:
     return other.canBeCollidedWith() && !isPassengerOfSameVehicle(other);
   }
   virtual bool isAlive() const { return !isRemoved(); }
+  virtual bool isInWall(World &world) const;
+  Random &getRandom() noexcept { return random_; }
   // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool isLiving() const { return false; }
   virtual bool isSpectator() const { return false; }
@@ -622,6 +624,7 @@ protected:
   bool hasVisualFire_ = false;
   std::array<double, 3> pistonDeltas_{};
   std::int64_t pistonDeltasGameTime_ = -1;
+  Random random_{};
   // `SynchedEntityData` 高频热字段本地缓存镜像（通过 setter 与 `onSyncedDataUpdated` 双向保持一致），
   // 避免每刻频繁读写触发 `SynchedEntityData::getItem` 线性扫描与无变化 `std::variant` 构造。
   std::int8_t cachedSharedFlags_ = 0;

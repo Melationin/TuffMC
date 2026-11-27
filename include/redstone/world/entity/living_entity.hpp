@@ -152,6 +152,9 @@ public:
   void setYHeadRot(float value) noexcept override { yHeadRot = value; }
   float getYHeadRotO() const noexcept { return yHeadRotO; }
 
+  bool isInWall(World &world) const override {
+    return !isSleeping() && Entity::isInWall(world);
+  }
   bool isSleeping() const { return sleepingPos().has_value(); }
   std::optional<Pos> sleepingPos() const {
     return entityData_.get<std::optional<Pos>>(kDataSleepingPosId);
@@ -159,7 +162,10 @@ public:
   void setSleepingPos(std::optional<Pos> pos) {
     entityData_.set(kDataSleepingPosId, pos);
   }
-  virtual void stopSleeping() { setSleepingPos(std::nullopt); }
+  void setPosToBed(Pos bedPos);
+  virtual void startSleeping(World &world, Pos bedPos);
+  virtual void stopSleeping(World &world);
+  virtual void stopSleeping();
 
   bool isAffectedByFluids() const { return true; }
   virtual bool isSensitiveToWater() const { return false; }
@@ -280,6 +286,7 @@ protected:
   int lastHurtByPlayerMemoryTime_ = 0;
   std::weak_ptr<LivingEntity> lastHurtByMob_;
   int lastHurtByMobTimestamp_ = 0;
+  World *lastWorld_ = nullptr;
 };
 
 } // namespace redstone

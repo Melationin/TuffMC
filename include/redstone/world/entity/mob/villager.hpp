@@ -166,8 +166,8 @@ public:
   void validatePois(World &world);
 
   // 睡眠控制
-  void startSleeping(World &world, Pos bedPos);
-  void stopSleeping(World &world);
+  void startSleeping(World &world, Pos bedPos) override;
+  void stopSleeping(World &world) override;
   void stopSleeping() override;
 
   // 补货、交易与声誉
@@ -264,7 +264,6 @@ private:
   std::int64_t lastRestockCheckDay_ = -1;
   bool assignProfessionWhenSpawned_ = false;
   bool brainNeedsRefresh_ = false;
-  World *lastWorld_ = nullptr;
 };
 
 /// 村民大脑调度与行为静态辅助入口（实现位于 `villager_ai.cpp`）。

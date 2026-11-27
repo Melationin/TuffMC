@@ -266,8 +266,9 @@ void testHurtCancelsBarteringAndDeathDrops() {
   player->setItemSlot(EquipmentSlot::Feet, itemStack("minecraft:golden_boots", 1));
   player->setItemSlot(EquipmentSlot::MainHand, itemStack("minecraft:gold_ingot", 1));
 
-  // Tick once so sensors populate NearbyAdultPiglins.
-  world.tick();
+  // Tick 10 ticks so staggered sensors populate NearbyAdultPiglins.
+  for (int t = 0; t < 10; ++t)
+    world.tick();
   P_CHECK(piglin1->interact(world, *player));
   P_CHECK(piglin1->isAdmiringItem());
 

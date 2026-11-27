@@ -1650,7 +1650,7 @@ void PiglinBruteSpecificSensor::doTick(World &world, LivingEntity &body) {
 // ===========================================================================
 
 void PiglinAi::initBrain(Piglin &piglin, Brain &brain) {
-  (void)piglin;
+  Random *rng = &piglin.getRandom();
   brain.registerMemory(MemoryModuleType::UniversalAnger);
   brain.registerMemory(MemoryModuleType::AteRecently);
   brain.registerMemory(MemoryModuleType::HuntedRecently);
@@ -1670,10 +1670,10 @@ void PiglinAi::initBrain(Piglin &piglin, Brain &brain) {
   brain.registerMemory(MemoryModuleType::ItemPickupCooldownTicks);
   brain.registerMemory(MemoryModuleType::RideTarget);
 
-  brain.addSensor(std::make_unique<NearestLivingEntitiesSensor>(10));
-  brain.addSensor(std::make_unique<PlayerSensor>(10));
-  brain.addSensor(std::make_unique<HurtBySensor>(5));
-  brain.addSensor(std::make_unique<PiglinSpecificSensor>(10));
+  brain.addSensor(std::make_unique<NearestLivingEntitiesSensor>(10), rng);
+  brain.addSensor(std::make_unique<PlayerSensor>(10), rng);
+  brain.addSensor(std::make_unique<HurtBySensor>(5), rng);
+  brain.addSensor(std::make_unique<PiglinSpecificSensor>(10), rng);
 
   brain.setCoreActivities({Activity::Core});
   brain.setDefaultActivity(Activity::Idle);
@@ -2128,7 +2128,7 @@ PiglinAi::findNearbyAdultPiglins(const Brain &brain) {
 // ===========================================================================
 
 void PiglinBruteAi::initBrain(PiglinBrute &brute, Brain &brain) {
-  (void)brute;
+  Random *rng = &brute.getRandom();
   brain.registerMemory(MemoryModuleType::Home);
   brain.registerMemory(MemoryModuleType::AngryAt);
   brain.registerMemory(MemoryModuleType::AttackTarget);
@@ -2137,10 +2137,10 @@ void PiglinBruteAi::initBrain(PiglinBrute &brute, Brain &brain) {
   brain.registerMemory(MemoryModuleType::LookTarget);
   brain.registerMemory(MemoryModuleType::CantReachWalkTargetSince);
 
-  brain.addSensor(std::make_unique<NearestLivingEntitiesSensor>(10));
-  brain.addSensor(std::make_unique<PlayerSensor>(10));
-  brain.addSensor(std::make_unique<HurtBySensor>(5));
-  brain.addSensor(std::make_unique<PiglinBruteSpecificSensor>(10));
+  brain.addSensor(std::make_unique<NearestLivingEntitiesSensor>(10), rng);
+  brain.addSensor(std::make_unique<PlayerSensor>(10), rng);
+  brain.addSensor(std::make_unique<HurtBySensor>(5), rng);
+  brain.addSensor(std::make_unique<PiglinBruteSpecificSensor>(10), rng);
 
   brain.setCoreActivities({Activity::Core});
   brain.setDefaultActivity(Activity::Idle);

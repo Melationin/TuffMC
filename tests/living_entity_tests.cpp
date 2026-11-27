@@ -1,5 +1,6 @@
 #include "redstone/world/level/engine.hpp"
 #include "redstone/world/entity/entity.hpp"
+#include "redstone/core/shapes.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -222,6 +223,68 @@ void testArmorStandAndStonePressurePlate() {
   assert(foundStandDrop && foundHelmetDrop);
 }
 
+void testIsInWallAndSuffocation() {
+  World world(-64, 320);
+  setupFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+
+  auto ent = std::make_shared<LivingEntity>("minecraft:villager");
+  // Villager adult eyeHeight = 1.62 -> eyes in y = 65 when standing at y = 64.0.
+  const Vec3 standPos{0.5, 64.0, 0.5};
+  ent->setPos(standPos);
+  ent->oldPosition = standPos;
+  ent->onGround = true;
+  world.addEntity(ent);
+
+  const Pos eyeBlock{0, 65, 0};
+
+  // Transparent / non-full blocks must NOT suffocate.
+  for (const BlockState &safe : {
+           Blocks::AIR.defaultState(),
+           Blocks::GLASS.defaultState(),
+           Blocks::TINTED_GLASS.defaultState(),
+           Blocks::BLUE_STAINED_GLASS.defaultState(),
+           Blocks::OAK_LEAVES.defaultState(),
+           Blocks::COPPER_GRATE.defaultState(),
+           Blocks::RED_BED.defaultState(),
+           Blocks::LIGHT_WEIGHTED_PRESSURE_PLATE.defaultState(),
+           Blocks::STONE_SLAB.defaultState(),
+           Blocks::PISTON.defaultState().with("extended", "true"),
+           Blocks::MOVING_PISTON.defaultState(),
+       }) {
+    world.setBlock(eyeBlock, safe, 18);
+    assert(!isSuffocating(world, eyeBlock, safe));
+    assert(!ent->isInWall(world));
+  }
+
+  // Full opaque solid blocks and explicit Blocks::always blocks DO suffocate.
+  for (const BlockState &solid : {
+           Blocks::STONE.defaultState(),
+           Blocks::GRAY_CONCRETE.defaultState(),
+           Blocks::FARMLAND.defaultState(),
+           Blocks::SOUL_SAND.defaultState(),
+           Blocks::DIRT_PATH.defaultState(),
+           Blocks::MUD.defaultState(),
+           Blocks::PISTON.defaultState().with("extended", "false"),
+       }) {
+    world.setBlock(eyeBlock, solid, 18);
+    assert(isSuffocating(world, eyeBlock, solid));
+    assert(ent->isInWall(world));
+  }
+
+  // Ticking inside GLASS deals 0 suffocation damage.
+  world.setBlock(eyeBlock, Blocks::GLASS.defaultState(), 18);
+  ent->setHealth(20.0f);
+  for (int i = 0; i < 10; ++i)
+    world.tick();
+  assert(ent->health() == 20.0f);
+
+  // Sleeping LivingEntity never triggers isInWall (LivingEntity.java:3759).
+  world.setBlock(eyeBlock, Blocks::STONE.defaultState(), 18);
+  ent->setSleepingPos(Pos{0, 64, 0});
+  assert(ent->isSleeping());
+  assert(!ent->isInWall(world));
+}
+
 } // namespace
 
 int main() {
@@ -230,5 +293,6 @@ int main() {
   testEffectsLifecycleAndDeath();
   testTravelPhysicsAndClimbing();
   testArmorStandAndStonePressurePlate();
+  testIsInWallAndSuffocation();
   return 0;
 }

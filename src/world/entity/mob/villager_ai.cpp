@@ -168,7 +168,8 @@ std::optional<BlockState> cropBlockForSeed(std::string_view itemId) {
 
 class NearestLivingEntitiesSensor final : public Sensor {
 public:
-  explicit NearestLivingEntitiesSensor(int scanRate = 10) : Sensor(scanRate) {}
+  explicit NearestLivingEntitiesSensor(int scanRate = kDefaultScanRate)
+      : Sensor(scanRate) {}
 
   std::vector<MemoryModuleType> requiredMemories() const override {
     return {MemoryModuleType::NearestLivingEntities,
@@ -219,7 +220,7 @@ public:
 
 class PlayerSensor final : public Sensor {
 public:
-  explicit PlayerSensor(int scanRate = 10) : Sensor(scanRate) {}
+  explicit PlayerSensor(int scanRate = kDefaultScanRate) : Sensor(scanRate) {}
 
   std::vector<MemoryModuleType> requiredMemories() const override {
     return {MemoryModuleType::NearestPlayers,
@@ -274,7 +275,8 @@ public:
 
 class NearestItemSensor final : public Sensor {
 public:
-  explicit NearestItemSensor(int scanRate = 10) : Sensor(scanRate) {}
+  explicit NearestItemSensor(int scanRate = kDefaultScanRate)
+      : Sensor(scanRate) {}
 
   std::vector<MemoryModuleType> requiredMemories() const override {
     return {MemoryModuleType::NearestVisibleWantedItem};
@@ -317,7 +319,7 @@ public:
 
 class HurtBySensor final : public Sensor {
 public:
-  explicit HurtBySensor(int scanRate = 5) : Sensor(scanRate) {}
+  explicit HurtBySensor(int scanRate = kDefaultScanRate) : Sensor(scanRate) {}
 
   std::vector<MemoryModuleType> requiredMemories() const override {
     return {MemoryModuleType::HurtBy, MemoryModuleType::HurtByEntity};
@@ -425,17 +427,62 @@ public:
                  150, 250) {}
 
 protected:
-  bool checkExtraStartConditions(World &, LivingEntity &body) override {
-    return !body.isSleeping();
+  bool checkExtraStartConditions(World &world, LivingEntity &body) override {
+    if (body.isSleeping())
+      return false;
+    if (remainingCooldown_ > 0) {
+      --remainingCooldown_;
+      return false;
+    }
+    const auto wt = resolveWalkTarget();
+    if (!wt.has_value()) {
+      if (brain_)
+        brain_->eraseMemory(MemoryModuleType::WalkTarget);
+      return false;
+    }
+    const double dx = wt->x - body.position.x;
+    const double dy = wt->y - body.position.y;
+    const double dz = wt->z - body.position.z;
+    if (dx * dx + dy * dy + dz * dz <= stopThresholdSqr()) {
+      if (brain_) {
+        brain_->eraseMemory(MemoryModuleType::WalkTarget);
+        brain_->eraseMemory(MemoryModuleType::CantReachWalkTargetSince);
+      }
+      return false;
+    }
+    if (!tryComputePath(world, body, *wt)) {
+      if (brain_)
+        brain_->eraseMemory(MemoryModuleType::WalkTarget);
+      return false;
+    }
+    lastTarget_ = *wt;
+    return true;
   }
 
   bool canStillUse(World &, LivingEntity &body, std::int64_t) override {
-    return !body.isSleeping() && brain_ &&
-           brain_->hasMemoryValue(MemoryModuleType::WalkTarget);
+    auto *mob = dynamic_cast<Mob *>(&body);
+    if (!mob || body.isSleeping() || !brain_ ||
+        mob->navigation().getPath() == nullptr) {
+      return false;
+    }
+    if (!brain_->hasMemoryValue(MemoryModuleType::WalkTarget))
+      return false;
+    if (mob->navigation().isDone())
+      return false;
+    const auto wt = resolveWalkTarget();
+    if (!wt.has_value())
+      return false;
+    const double dx = wt->x - body.position.x;
+    const double dy = wt->y - body.position.y;
+    const double dz = wt->z - body.position.z;
+    return dx * dx + dy * dy + dz * dz > stopThresholdSqr();
   }
 
   void start(World &world, LivingEntity &body, std::int64_t) override {
-    repath(world, body);
+    if (auto *mob = dynamic_cast<Mob *>(&body); mob && computedPath_) {
+      mob->navigation().moveTo(world, std::move(computedPath_),
+                               speedForActivity());
+    }
   }
 
   void tick(World &world, LivingEntity &body, std::int64_t) override {
@@ -454,22 +501,30 @@ protected:
     if (distSqr <= stopThresholdSqr()) {
       mob->navigation().stop();
       brain_->eraseMemory(MemoryModuleType::WalkTarget);
+      brain_->eraseMemory(MemoryModuleType::CantReachWalkTargetSince);
       return;
     }
     const double movedSqr =
         (wt->x - lastTarget_.x) * (wt->x - lastTarget_.x) +
         (wt->y - lastTarget_.y) * (wt->y - lastTarget_.y) +
         (wt->z - lastTarget_.z) * (wt->z - lastTarget_.z);
-    if (mob->navigation().isDone() || movedSqr >= 1.0) {
-      repath(world, body);
+    if (movedSqr > 4.0 && tryComputePath(world, body, *wt)) {
+      lastTarget_ = *wt;
+      start(world, body, world.gameTime());
     }
   }
 
-  void stop(World &, LivingEntity &body, std::int64_t) override {
-    if (auto *mob = dynamic_cast<Mob *>(&body))
+  void stop(World &world, LivingEntity &body, std::int64_t) override {
+    auto *mob = dynamic_cast<Mob *>(&body);
+    if (mob && brain_ && brain_->hasMemoryValue(MemoryModuleType::WalkTarget) &&
+        mob->navigation().isStuck()) {
+      remainingCooldown_ = world.random.nextInt(40);
+    }
+    if (mob)
       mob->navigation().stop();
     if (brain_)
       brain_->eraseMemory(MemoryModuleType::WalkTarget);
+    computedPath_.reset();
   }
 
 private:
@@ -510,39 +565,53 @@ private:
     if (brain_->isActive(Activity::Work))
       return 1.73 * 1.73;
     if (brain_->isActive(Activity::Rest))
-      return 2.0 * 2.0;
+      return 2.25;
     if (brain_->getMemoryAs<Pos>(MemoryModuleType::WalkTarget).has_value())
       return 2.25;
     return 1.0;
   }
 
-  void repath(World &world, LivingEntity &body) {
+  bool tryComputePath(World &world, LivingEntity &body, const Vec3 &wt) {
     auto *mob = dynamic_cast<Mob *>(&body);
     if (!mob || !brain_)
-      return;
-    const auto wt = resolveWalkTarget();
-    if (!wt.has_value())
-      return;
-    lastTarget_ = *wt;
-    const double speed = speedForActivity();
-
-    bool started = false;
+      return false;
+    std::unique_ptr<Path> path;
     if (const auto p = brain_->getMemoryAs<Pos>(MemoryModuleType::WalkTarget)) {
-      const int acc = brain_->isActive(Activity::Meet) ? 6 : 1;
-      auto path = mob->navigation().createPath(world, std::vector<Pos>{*p}, acc);
-      if (path && path->canReach()) {
-        started = mob->navigation().moveTo(world, std::move(path), speed);
+      const int acc = brain_->isActive(Activity::Meet) ? 6 : 0;
+      path = mob->navigation().createPath(world, std::vector<Pos>{*p}, acc);
+    } else {
+      path = mob->navigation().createPath(world, wt.x, wt.y, wt.z, 0);
+    }
+
+    const bool canReach = path && path->canReach();
+    if (canReach) {
+      brain_->eraseMemory(MemoryModuleType::CantReachWalkTargetSince);
+    } else if (!brain_->hasMemoryValue(
+                   MemoryModuleType::CantReachWalkTargetSince)) {
+      brain_->setMemory(MemoryModuleType::CantReachWalkTargetSince,
+                        world.gameTime());
+    }
+
+    if (path) {
+      computedPath_ = std::move(path);
+      return true;
+    }
+
+    if (auto *pm = dynamic_cast<PathfinderMob *>(&body)) {
+      if (const auto partial = DefaultRandomPos::getPosTowards(
+              world, *pm, 10, 7, wt, 1.5707963)) {
+        computedPath_ = mob->navigation().createPath(
+            world, partial->x, partial->y, partial->z, 0);
+        return computedPath_ != nullptr;
       }
     }
-    if (!started) {
-      started = mob->navigation().moveTo(world, wt->x, wt->y, wt->z, speed);
-    }
-    if (!started) {
-      mob->moveControl().setWantedPosition(wt->x, wt->y, wt->z, speed);
-    }
+    computedPath_.reset();
+    return false;
   }
 
   Vec3 lastTarget_{};
+  int remainingCooldown_ = 0;
+  std::unique_ptr<Path> computedPath_;
 };
 
 class VillagerPanicTrigger final : public Behavior {
@@ -1100,7 +1169,7 @@ protected:
     bool dangerEntityNearOrRecent = false;
     if (auto hurtEnt =
             getLivingFromMemory(*brain_, MemoryModuleType::HurtByEntity)) {
-      const bool withinSafeDist = hurtEnt->distanceToSqr(body) <= 144.0;
+      const bool withinSafeDist = hurtEnt->distanceToSqr(body) <= 36.0;
       const bool hurtRecently = (body.tickCount - body.lastHurtByMobTimestamp()) <= 36;
       dangerEntityNearOrRecent = hurtEnt->isAlive() && (withinSafeDist || hurtRecently);
     }
@@ -2201,21 +2270,26 @@ void VillagerAi::initBrain(Villager &villager, Brain &brain) {
     brain.registerMemory(mem);
   }
 
-  // Register sensors once.
+  // Register sensors once (26.1 Sensor.DEFAULT_SCAN_RATE = 20, GolemSensor = 200,
+  // SecondaryPoiSensor = 40), staggered via randomlyDelayStart on entity RNG.
   if (brain.sensors().empty()) {
-    brain.addSensor(std::make_unique<NearestLivingEntitiesSensor>(10));
-    brain.addSensor(std::make_unique<PlayerSensor>(10));
-    brain.addSensor(std::make_unique<NearestItemSensor>(10));
-    brain.addSensor(std::make_unique<HurtBySensor>(5));
-    brain.addSensor(std::make_unique<VillagerHostilesSensor>(20));
-    brain.addSensor(std::make_unique<GolemSensor>(200));
-    brain.addSensor(std::make_unique<VillagerBabiesSensor>(20));
-    brain.addSensor(std::make_unique<SecondaryPoiSensor>(
-        SecondaryPoiSensor::EntityPredicate{[](const LivingEntity &body) {
-          const auto *v = dynamic_cast<const Villager *>(&body);
-          return v != nullptr && v->profession() == VillagerProfessionId::Farmer;
-        }},
-        SecondaryPoiSensor::BlockPredicate{}, 40));
+    Random *rng = &villager.getRandom();
+    brain.addSensor(std::make_unique<NearestLivingEntitiesSensor>(20), rng);
+    brain.addSensor(std::make_unique<PlayerSensor>(20), rng);
+    brain.addSensor(std::make_unique<NearestItemSensor>(20), rng);
+    brain.addSensor(std::make_unique<HurtBySensor>(20), rng);
+    brain.addSensor(std::make_unique<VillagerHostilesSensor>(20), rng);
+    brain.addSensor(std::make_unique<GolemSensor>(200), rng);
+    brain.addSensor(std::make_unique<VillagerBabiesSensor>(20), rng);
+    brain.addSensor(
+        std::make_unique<SecondaryPoiSensor>(
+            SecondaryPoiSensor::EntityPredicate{[](const LivingEntity &body) {
+              const auto *v = dynamic_cast<const Villager *>(&body);
+              return v != nullptr &&
+                     v->profession() == VillagerProfessionId::Farmer;
+            }},
+            SecondaryPoiSensor::BlockPredicate{}, 40),
+        rng);
   }
 
   brain.removeAllBehaviors();
@@ -2346,7 +2420,7 @@ void VillagerAi::updateActivity(World &world, Villager &villager) {
       if (auto hurtEnt =
               getLivingFromMemory(brain, MemoryModuleType::HurtByEntity)) {
         return hurtEnt->isAlive() &&
-               (hurtEnt->distanceToSqr(villager) <= 144.0 ||
+               (hurtEnt->distanceToSqr(villager) <= 36.0 ||
                 villager.tickCount - villager.lastHurtByMobTimestamp() <= 36);
       }
       return false;

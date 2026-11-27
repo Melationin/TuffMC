@@ -349,7 +349,9 @@ bool Mob::isEffectiveAi() const {
 }
 
 EntityDimensions Mob::getDimensions(Pose pose) const {
-  (void)pose;
+  if (pose == Pose::Sleeping) {
+    return EntityDimensions{0.2f, 0.2f, 0.2f, true};
+  }
   return type().dimensions().scale(
       static_cast<float>(attributes_.getValue(AttributeId::Scale)));
 }
@@ -496,7 +498,7 @@ bool Mob::readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
       "NoGravity", "Silent", "Invisible", "CustomName",
       "CustomNameVisible", "PersistenceRequired", "NoAI", "LeftHanded",
       "NoActionTime", "CanPickUpLoot", "Leashed", "Passengers",
-      "Age", "IsBaby", "Size", "DespawnDelay", "equipment"};
+      "Age", "IsBaby", "Size", "DespawnDelay", "equipment", "sleeping_pos"};
   for (const auto &[name, value] : compound.compound) {
     (void)value;
     if (!allowed.contains(name) && !isAllowedAdditionalSaveField(name)) {

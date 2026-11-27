@@ -146,13 +146,11 @@ void ServerPlayer::syncDataFields() {
 
 void ServerPlayer::stopSleeping() {
   sleepCounter = 0;
-  if (auto pos = sleepingPos()) {
-    const BlockState bed = {};
-    (void)bed;
-    setSleepingPos(std::nullopt);
+  LivingEntity::stopSleeping();
+  if (isShiftKeyDown()) {
+    setPose(Pose::Crouching);
+    refreshDimensions();
   }
-  setPose(isShiftKeyDown() ? Pose::Crouching : Pose::Standing);
-  refreshDimensions();
 }
 
 bool ServerPlayer::sleepInBedAt(World &world, Pos bedPos) {
@@ -161,6 +159,7 @@ bool ServerPlayer::sleepInBedAt(World &world, Pos bedPos) {
   const BlockState state = world.getBlock(bedPos);
   if (!isBedBlock(state))
     return false;
+  lastWorld_ = &world;
   setSleepingPos(bedPos);
   // 对应 ServerPlayer.startSleeping：resetStat(TIME_SINCE_REST)。
   timeSinceRest = 0;

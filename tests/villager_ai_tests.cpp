@@ -8,6 +8,7 @@
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/player.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -903,6 +904,180 @@ void testZombieTargetsVillagerAndSyncSlotIds() {
   std::cout << "test 11 (Zombie targets Villager & 26.1 VillagerData slot 19) ok\n";
 }
 
+// ===========================================================================
+// 12. Bed Wake-Up Relocation in Enclosed Iron Farm Cell
+// ===========================================================================
+void testBedWakeUpRelocationInEnclosedCell() {
+  World world(-64, 320);
+  buildFloor(world, -1, 1, -1, 1, 63);
+
+  // Build enclosed 1024-iron-farm-like cell:
+  // Bed at (8, 64, 8) [head, north] and (8, 64, 9) [foot, north].
+  // Solid stone ceiling directly above bed at (8, 65, 8) and (8, 65, 9).
+  // Walkable gold pressure plate on gray concrete at (9, 64, 8) with air above.
+  for (int x = 7; x <= 10; ++x) {
+    for (int z = 7; z <= 10; ++z) {
+      world.setBlock(Pos{x, 63, z}, Blocks::GRAY_CONCRETE.defaultState(), 3);
+      world.setBlock(Pos{x, 64, z}, Blocks::STONE.defaultState(), 3);
+      world.setBlock(Pos{x, 65, z}, Blocks::STONE.defaultState(), 3);
+      world.setBlock(Pos{x, 66, z}, Blocks::STONE.defaultState(), 3);
+    }
+  }
+  world.setBlock(Pos{8, 64, 8},
+                 Blocks::RED_BED.defaultState()
+                     .with("part", "head")
+                     .with("facing", "north")
+                     .with("occupied", "false"),
+                 3);
+  world.setBlock(Pos{8, 64, 9},
+                 Blocks::RED_BED.defaultState()
+                     .with("part", "foot")
+                     .with("facing", "north")
+                     .with("occupied", "false"),
+                 3);
+  // Stand-up slot next to bed: light_weighted_pressure_plate on gray_concrete,
+  // with 2 blocks of air above (64 and 65) + ceiling at 66.
+  world.setBlock(Pos{9, 64, 8},
+                 Blocks::LIGHT_WEIGHTED_PRESSURE_PLATE.defaultState(), 3);
+  world.setBlock(Pos{9, 65, 8}, Blocks::AIR.defaultState(), 3);
+
+  auto v = spawnVillager(world, {9.5, 64.0, 8.5});
+  v->ensureAiInitialized();
+  world.setDayTime(13000); // Rest
+  tickWorld(world, 60);
+
+  require(v->isSleeping() && v->pose() == Pose::Sleeping,
+          "villager must sleep in bed inside enclosed cell");
+  require(v->health() == 20.0f,
+          "sleeping villager must take 0 suffocation damage");
+
+  // Sunrise: switch to morning and run 50 ticks.
+  world.setDayTime(1000);
+  tickWorld(world, 50);
+
+  require(!v->isSleeping() && v->pose() == Pose::Standing,
+          "villager must wake up at sunrise");
+  require(std::abs(v->position.x - 9.5) < 0.45 &&
+              std::abs(v->position.y - 64.0) < 0.1 &&
+              std::abs(v->position.z - 8.5) < 0.45,
+          "villager must relocate onto safe stand-up spot (gold pressure plate)");
+  require(v->health() == 20.0f && v->invulnerableTime == 0,
+          "waking villager must take 0 suffocation damage");
+  require(propertyValue(world.getBlock(Pos{8, 64, 8}), PropertyKind::Occupied,
+                        0) == 0,
+          "bed must be marked unoccupied after wake-up");
+  std::cout << "test 12 (Bed Wake-Up Relocation in Enclosed Cell) ok\n";
+}
+
+// ===========================================================================
+// 13. Villager Sensor Scan Rates & RNG Staggering
+// ===========================================================================
+void testSensorScanRatesAndStaggering() {
+  World world(-64, 320);
+  std::vector<std::shared_ptr<Villager>> villagers;
+  std::vector<std::int64_t> firstSensorDelays;
+  for (int i = 0; i < 24; ++i) {
+    auto v = spawnVillager(world, {0.5 + i, 64.0, 0.5});
+    v->ensureAiInitialized();
+    const auto &sensors = v->brain().sensors();
+    require(sensors.size() == 8, "Villager must register 8 sensors");
+    if (i == 0) {
+      const std::array<int, 8> expectedRates{20, 20, 20, 20, 20, 200, 20, 40};
+      for (std::size_t s = 0; s < sensors.size(); ++s) {
+        require(sensors[s]->scanRate() == expectedRates[s],
+                "Villager sensor scanRate must match 26.1");
+      }
+    }
+    firstSensorDelays.push_back(sensors[0]->timeToTick());
+    villagers.push_back(std::move(v));
+  }
+
+  std::vector<std::int64_t> uniqueDelays = firstSensorDelays;
+  std::sort(uniqueDelays.begin(), uniqueDelays.end());
+  uniqueDelays.erase(std::unique(uniqueDelays.begin(), uniqueDelays.end()),
+                     uniqueDelays.end());
+  require(uniqueDelays.size() >= 4,
+          "randomlyDelayStart must stagger initial sensor delays across villagers");
+  for (std::int64_t d : uniqueDelays) {
+    require(d >= 0 && d < 20,
+            "staggered sensor initial delay must be in [0, scanRate)");
+  }
+  std::cout << "test 13 (Villager Sensor Scan Rates & Staggering) ok\n";
+}
+
+// ===========================================================================
+// 14. Multi-Cycle Day/Night Survival in Iron Farm Cell
+// ===========================================================================
+void testMultiCycleDayNightSurvival() {
+  World world(-64, 320);
+  buildFloor(world, -1, 1, -1, 1, 63);
+
+  for (int x = 7; x <= 10; ++x) {
+    for (int z = 7; z <= 10; ++z) {
+      world.setBlock(Pos{x, 63, z}, Blocks::GRAY_CONCRETE.defaultState(), 3);
+      world.setBlock(Pos{x, 64, z}, Blocks::GLASS.defaultState(), 3);
+      world.setBlock(Pos{x, 65, z}, Blocks::GLASS.defaultState(), 3);
+      world.setBlock(Pos{x, 66, z}, Blocks::STONE.defaultState(), 3);
+    }
+  }
+  world.setBlock(Pos{8, 64, 8},
+                 Blocks::RED_BED.defaultState()
+                     .with("part", "head")
+                     .with("facing", "north")
+                     .with("occupied", "false"),
+                 3);
+  world.setBlock(Pos{8, 64, 9},
+                 Blocks::RED_BED.defaultState()
+                     .with("part", "foot")
+                     .with("facing", "north")
+                     .with("occupied", "false"),
+                 3);
+  world.setBlock(Pos{8, 65, 8}, Blocks::STONE.defaultState(), 3);
+  world.setBlock(Pos{8, 65, 9}, Blocks::STONE.defaultState(), 3);
+  world.setBlock(Pos{9, 64, 8},
+                 Blocks::LIGHT_WEIGHTED_PRESSURE_PLATE.defaultState(), 3);
+  world.setBlock(Pos{9, 65, 8}, Blocks::AIR.defaultState(), 3);
+
+  auto v = spawnVillager(world, {9.5, 64.0, 8.5});
+  v->ensureAiInitialized();
+  world.setDayTime(11950); // right before first sunset (12000)
+
+  bool sawSleep1 = false;
+  bool sawWake1 = false;
+  bool sawSleep2 = false;
+  std::int64_t firstSlept = -1;
+
+  // Run 26,000 ticks (>1 full 24,000-tick day/night cycle across 2 nights).
+  for (int t = 0; t < 26000; ++t) {
+    world.tick();
+    require(v->isAlive() && !v->isRemoved(),
+            "villager must survive full 24,000+ tick cycle");
+    require(v->health() == 20.0f,
+            "villager must take 0 damage across full day/night cycle");
+    if (!sawSleep1 && v->isSleeping()) {
+      sawSleep1 = true;
+      firstSlept = v->brain().getMemoryAs<std::int64_t>(MemoryModuleType::LastSlept).value_or(-1);
+    } else if (sawSleep1 && !sawWake1 && !v->isSleeping()) {
+      sawWake1 = true;
+    } else if (sawWake1 && v->isSleeping()) {
+      const auto sleptNow =
+          v->brain().getMemoryAs<std::int64_t>(MemoryModuleType::LastSlept);
+      if (sleptNow.has_value() && *sleptNow > firstSlept) {
+        sawSleep2 = true;
+      }
+    }
+  }
+
+  require(sawSleep1 && sawWake1 && sawSleep2,
+          "villager must complete sleep -> wake -> daytime -> second sleep cycle");
+  require(v->brain().hasMemoryValue(MemoryModuleType::LastWoken),
+          "villager must have LastWoken memory after waking");
+  require(std::abs(v->position.x - 8.5) <= 2.5 &&
+              std::abs(v->position.z - 8.5) <= 2.5,
+          "villager must remain inside valid cell bounds");
+  std::cout << "test 14 (Multi-Cycle Day/Night Survival) ok\n";
+}
+
 } // namespace
 
 int main() {
@@ -918,6 +1093,9 @@ int main() {
     testZombieVillagerCuring();
     testNbtRoundtrip();
     testZombieTargetsVillagerAndSyncSlotIds();
+    testBedWakeUpRelocationInEnclosedCell();
+    testSensorScanRatesAndStaggering();
+    testMultiCycleDayNightSurvival();
     std::cout << "villager_ai: all tests passed\n";
     return 0;
   } catch (const std::exception &ex) {

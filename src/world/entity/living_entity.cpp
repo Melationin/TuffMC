@@ -2,9 +2,12 @@
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include "redstone/core/shapes.hpp"
+#include "redstone/world/level/spawning/spawn_placement.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 #include <numbers>
 
 namespace redstone {
@@ -351,6 +354,307 @@ int LivingEntity::armorValue() const {
 
 void LivingEntity::syncDataFields() { Entity::syncDataFields(); }
 
+namespace {
+
+double wrapYawDegrees(double value) noexcept {
+  value = std::fmod(value, 360.0);
+  if (value >= 180.0)
+    value -= 360.0;
+  if (value < -180.0)
+    value += 360.0;
+  return value;
+}
+
+int dirStepX(Direction d) noexcept {
+  return d == Direction::East ? 1 : (d == Direction::West ? -1 : 0);
+}
+
+int dirStepZ(Direction d) noexcept {
+  return d == Direction::South ? 1 : (d == Direction::North ? -1 : 0);
+}
+
+Direction dirClockWise(Direction d) noexcept {
+  switch (d) {
+  case Direction::North:
+    return Direction::East;
+  case Direction::East:
+    return Direction::South;
+  case Direction::South:
+    return Direction::West;
+  case Direction::West:
+    return Direction::North;
+  default:
+    return d;
+  }
+}
+
+Direction dirOpposite(Direction d) noexcept {
+  switch (d) {
+  case Direction::North:
+    return Direction::South;
+  case Direction::South:
+    return Direction::North;
+  case Direction::East:
+    return Direction::West;
+  case Direction::West:
+    return Direction::East;
+  case Direction::Up:
+    return Direction::Down;
+  case Direction::Down:
+    return Direction::Up;
+  }
+  return Direction::North;
+}
+
+bool dirIsFacingAngle(Direction d, float yAngle) noexcept {
+  const float radians = yAngle * static_cast<float>(kPi / 180.0);
+  const float dx = -std::sin(radians);
+  const float dz = std::cos(radians);
+  return static_cast<float>(dirStepX(d)) * dx +
+             static_cast<float>(dirStepZ(d)) * dz >
+         0.0f;
+}
+
+// 26.1 DismountHelper.nonClimbableShape(BlockGetter, BlockPos)
+VoxelShape dismountNonClimbableShape(World &world, Pos pos) {
+  const BlockState state = world.getBlock(pos);
+  if (world.hasBlockTag(state, "minecraft:climbable").value_or(false) ||
+      (state.block().isTrapdoor() && openOf(state))) {
+    return {};
+  }
+  return collisionShape(world, pos, state);
+}
+
+double voxelShapeMaxYBlocks(const VoxelShape &shape) noexcept {
+  if (shape.empty())
+    return -std::numeric_limits<double>::infinity();
+  double maxY = -std::numeric_limits<double>::infinity();
+  for (const ShapeBox &box : shape)
+    maxY = std::max(maxY, box.y1 / 16.0);
+  return maxY;
+}
+
+// 26.1 BlockGetter.getBlockFloorHeight(VoxelShape, Supplier<VoxelShape>)
+double dismountBlockFloorHeight(World &world, Pos pos) {
+  const VoxelShape blockShape = dismountNonClimbableShape(world, pos);
+  if (!blockShape.empty())
+    return voxelShapeMaxYBlocks(blockShape);
+  const VoxelShape belowShape =
+      dismountNonClimbableShape(world, pos.relative(Direction::Down));
+  const double belowFloor = voxelShapeMaxYBlocks(belowShape);
+  return belowFloor >= 1.0 ? belowFloor - 1.0
+                           : -std::numeric_limits<double>::infinity();
+}
+
+bool isBlockFloorValid(double floorHeight) noexcept {
+  return !std::isinf(floorHeight) && floorHeight < 1.0;
+}
+
+// 26.1 DismountHelper.findSafeDismountLocation(EntityType, CollisionGetter, BlockPos, boolean)
+std::optional<Vec3> findSafeDismountLocation(const EntityType &type,
+                                             World &world, Pos blockPos,
+                                             bool checkDangerous) {
+  if (!world.isLoaded(blockPos))
+    return std::nullopt;
+  if (checkDangerous &&
+      entityTypeIsBlockDangerous(type, world.getBlock(blockPos))) {
+    return std::nullopt;
+  }
+  const double floorHeight = dismountBlockFloorHeight(world, blockPos);
+  if (!isBlockFloorValid(floorHeight))
+    return std::nullopt;
+  const Pos below = blockPos.relative(Direction::Down);
+  if (checkDangerous && floorHeight <= 0.0 &&
+      entityTypeIsBlockDangerous(type, world.getBlock(below))) {
+    return std::nullopt;
+  }
+  const Vec3 pos{static_cast<double>(blockPos.x) + 0.5,
+                 static_cast<double>(blockPos.y) + floorHeight,
+                 static_cast<double>(blockPos.z) + 0.5};
+  const Aabb aabb = type.dimensions().makeBoundingBox(pos);
+  if (world.hasBlockCollision(aabb))
+    return std::nullopt;
+  if (type.name == "minecraft:player") {
+    const BlockState atPos = world.getBlock(blockPos);
+    const BlockState atAbove = world.getBlock(blockPos.relative(Direction::Up));
+    if (world.hasBlockTag(atPos, "minecraft:invalid_spawn_inside")
+            .value_or(false) ||
+        world.hasBlockTag(atAbove, "minecraft:invalid_spawn_inside")
+            .value_or(false)) {
+      return std::nullopt;
+    }
+  }
+  // TODO: check worldBorder.isWithinBounds(aabb) once WorldBorder is implemented.
+  return pos;
+}
+
+struct StandUpOffset {
+  int dx;
+  int dz;
+};
+
+template <std::size_t N>
+std::optional<Vec3>
+findStandUpPositionAtOffsets(const EntityType &type, World &world, Pos base,
+                             const std::array<StandUpOffset, N> &offsets,
+                             bool checkDangerous) {
+  for (const StandUpOffset &off : offsets) {
+    const Pos candidate{base.x + off.dx, base.y, base.z + off.dz};
+    if (auto pos =
+            findSafeDismountLocation(type, world, candidate, checkDangerous)) {
+      return pos;
+    }
+  }
+  return std::nullopt;
+}
+
+// 26.1 BedBlock.findStandUpPosition(EntityType, CollisionGetter, BlockPos, Direction, float)
+std::optional<Vec3> findBedStandUpPosition(const EntityType &type, World &world,
+                                           Pos pos, Direction forward,
+                                           float yaw) {
+  if (forward != Direction::North && forward != Direction::South &&
+      forward != Direction::East && forward != Direction::West) {
+    forward = Direction::North;
+  }
+  const Direction right = dirClockWise(forward);
+  const Direction side =
+      dirIsFacingAngle(right, yaw) ? dirOpposite(right) : right;
+
+  const int fx = dirStepX(forward);
+  const int fz = dirStepZ(forward);
+  const int sx = dirStepX(side);
+  const int sz = dirStepZ(side);
+
+  const std::array<StandUpOffset, 10> surroundOffsets{{
+      {sx, sz},
+      {sx - fx, sz - fz},
+      {sx - fx * 2, sz - fz * 2},
+      {-fx * 2, -fz * 2},
+      {-sx - fx * 2, -sz - fz * 2},
+      {-sx - fx, -sz - fz},
+      {-sx, -sz},
+      {-sx + fx, -sz + fz},
+      {fx, fz},
+      {sx + fx, sz + fz},
+  }};
+  const std::array<StandUpOffset, 2> aboveOffsets{{
+      {0, 0},
+      {-fx, -fz},
+  }};
+
+  const bool isBunkBed =
+      world.getBlock(pos.relative(Direction::Down)).block().isBed();
+  if (isBunkBed) {
+    const Pos below = pos.relative(Direction::Down);
+    if (auto p = findStandUpPositionAtOffsets(type, world, pos, surroundOffsets,
+                                              true)) {
+      return p;
+    }
+    if (auto p = findStandUpPositionAtOffsets(type, world, below,
+                                              surroundOffsets, true)) {
+      return p;
+    }
+    if (auto p =
+            findStandUpPositionAtOffsets(type, world, pos, aboveOffsets, true)) {
+      return p;
+    }
+    if (auto p = findStandUpPositionAtOffsets(type, world, pos, surroundOffsets,
+                                              false)) {
+      return p;
+    }
+    if (auto p = findStandUpPositionAtOffsets(type, world, below,
+                                              surroundOffsets, false)) {
+      return p;
+    }
+    return findStandUpPositionAtOffsets(type, world, pos, aboveOffsets, false);
+  }
+
+  const std::array<StandUpOffset, 12> allOffsets{{
+      surroundOffsets[0], surroundOffsets[1], surroundOffsets[2],
+      surroundOffsets[3], surroundOffsets[4], surroundOffsets[5],
+      surroundOffsets[6], surroundOffsets[7], surroundOffsets[8],
+      surroundOffsets[9], aboveOffsets[0],    aboveOffsets[1],
+  }};
+  if (auto p =
+          findStandUpPositionAtOffsets(type, world, pos, allOffsets, true)) {
+    return p;
+  }
+  return findStandUpPositionAtOffsets(type, world, pos, allOffsets, false);
+}
+
+} // namespace
+
+void LivingEntity::setPosToBed(Pos bedPos) {
+  setPos(static_cast<double>(bedPos.x) + 0.5,
+         static_cast<double>(bedPos.y) + 0.6875,
+         static_cast<double>(bedPos.z) + 0.5);
+}
+
+void LivingEntity::startSleeping(World &world, Pos bedPos) {
+  lastWorld_ = &world;
+  if (isPassenger())
+    stopRiding();
+  if (world.isLoaded(bedPos)) {
+    const BlockState state = world.getBlock(bedPos);
+    if (state.block().isBed() &&
+        propertyValue(state, PropertyKind::Occupied, 0) == 0) {
+      world.setBlock(bedPos, state.with(PropertyKind::Occupied, std::uint8_t{1}),
+                     3);
+    }
+  }
+  setPose(Pose::Sleeping);
+  refreshDimensions();
+  setPosToBed(bedPos);
+  setSleepingPos(bedPos);
+  deltaMovement = {};
+}
+
+void LivingEntity::stopSleeping(World &world) {
+  lastWorld_ = &world;
+  if (const auto bedOpt = sleepingPos()) {
+    if (world.isLoaded(*bedOpt)) {
+      const BlockState state = world.getBlock(*bedOpt);
+      if (state.block().isBed()) {
+        const Direction facing =
+            directionFromString(state.getView("facing", "north"));
+        if (propertyValue(state, PropertyKind::Occupied, 0) != 0) {
+          world.setBlock(
+              *bedOpt, state.with(PropertyKind::Occupied, std::uint8_t{0}), 3);
+        }
+        const Vec3 standUp =
+            findBedStandUpPosition(type(), world, *bedOpt, facing, yaw)
+                .value_or(Vec3{static_cast<double>(bedOpt->x) + 0.5,
+                               static_cast<double>(bedOpt->y) + 1.1,
+                               static_cast<double>(bedOpt->z) + 0.5});
+        const Vec3 bedBottomCenter{static_cast<double>(bedOpt->x) + 0.5,
+                                   static_cast<double>(bedOpt->y),
+                                   static_cast<double>(bedOpt->z) + 0.5};
+        const Vec3 lookDir = (bedBottomCenter - standUp).normalize();
+        const float newYaw = static_cast<float>(wrapYawDegrees(
+            std::atan2(lookDir.z, lookDir.x) * 180.0 / kPi - 90.0));
+        setPos(standUp.x, standUp.y, standUp.z);
+        yaw = newYaw;
+        setYHeadRot(newYaw);
+        yBodyRot = newYaw;
+        pitch = 0.0f;
+      }
+    }
+  }
+  setPose(Pose::Standing);
+  refreshDimensions(world);
+  setSleepingPos(std::nullopt);
+}
+
+void LivingEntity::stopSleeping() {
+  if (lastWorld_ != nullptr) {
+    stopSleeping(*lastWorld_);
+    return;
+  }
+  setSleepingPos(std::nullopt);
+  setPose(Pose::Standing);
+  refreshDimensions();
+}
+
 void LivingEntity::tick(World &world) {
   baseTick(world);
   if (!isRemoved())
@@ -358,18 +662,19 @@ void LivingEntity::tick(World &world) {
 }
 
 void LivingEntity::baseTick(World &world) {
+  lastWorld_ = &world;
+  if (firstTick_) {
+    if (const auto bedOpt = sleepingPos())
+      setPosToBed(*bedOpt);
+  }
   Entity::baseTick(world);
 
   if (isAlive()) {
-    const Vec3 eye = eyePosition();
-    const double testWidth = static_cast<double>(dimensions_.width) * 0.8;
-    const Aabb eyeBox{eye.x - testWidth * 0.5, eye.y - 1.0e-6,
-                      eye.z - testWidth * 0.5, eye.x + testWidth * 0.5,
-                      eye.y + 1.0e-6,          eye.z + testWidth * 0.5};
-    if (!noPhysics && boxCollidesWithBlocks(world, eyeBox)) {
+    if (isInWall(world)) {
       hurtServer(world, DamageSource::fromKind(DamageKind::InWall), 1.0f);
     }
 
+    const Vec3 eye = eyePosition();
     const Pos eyeBlock{static_cast<int>(std::floor(eye.x)),
                        static_cast<int>(std::floor(eye.y)),
                        static_cast<int>(std::floor(eye.z))};
@@ -482,6 +787,7 @@ void LivingEntity::onAttributeUpdated(AttributeId id) {
 }
 
 void LivingEntity::aiStep(World &world) {
+  lastWorld_ = &world;
   if (noJumpDelay > 0)
     --noJumpDelay;
 
@@ -807,6 +1113,7 @@ bool LivingEntity::hurt(World &world, DamageKind kind, float amount) {
 
 bool LivingEntity::hurtServer(World &world, const DamageSource &source,
                               float damage) {
+  lastWorld_ = &world;
   if (isDeadOrDying())
     return false;
   if (source.isFire && hasEffect(MobEffectId::FireResistance))
@@ -815,7 +1122,7 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
     return false;
 
   if (isSleeping())
-    stopSleeping();
+    stopSleeping(world);
 
   if (damage < 0.0f)
     damage = 0.0f;
@@ -975,12 +1282,27 @@ void LivingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
   }
   if (hasAnyEq)
     addTag(compound, "equipment", std::move(eq));
+  if (const auto bed = sleepingPos()) {
+    addTag(compound, "sleeping_pos",
+           makeIntArray({bed->x, bed->y, bed->z}));
+  }
 }
 
 void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
   using namespace entity_nbt;
   if (auto h = realField(compound, "Health"))
     setHealth(static_cast<float>(*h));
+  if (const nbt::Tag *sp = field(compound, "sleeping_pos");
+      sp && sp->type == 11 && sp->ints.size() == 3) {
+    const Pos bedPos{sp->ints[0], sp->ints[1], sp->ints[2]};
+    setSleepingPos(bedPos);
+    setPose(Pose::Sleeping);
+    refreshDimensions();
+    if (!firstTick_)
+      setPosToBed(bedPos);
+  } else {
+    setSleepingPos(std::nullopt);
+  }
   if (const nbt::Tag *eq = field(compound, "equipment")) {
     if (eq->type == 10) {
       for (const auto &[slot, key] : kEquipmentSlotNames) {

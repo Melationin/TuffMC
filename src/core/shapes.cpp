@@ -425,6 +425,76 @@ bool isExceptionForConnection(const BlockState &s) {
          s.block().isShulkerBox();
 }
 
+bool isCopperGrate(const Block &block) {
+  return block.is(Blocks::COPPER_GRATE) ||
+         block.is(Blocks::EXPOSED_COPPER_GRATE) ||
+         block.is(Blocks::WEATHERED_COPPER_GRATE) ||
+         block.is(Blocks::OXIDIZED_COPPER_GRATE) ||
+         block.is(Blocks::WAXED_COPPER_GRATE) ||
+         block.is(Blocks::WAXED_EXPOSED_COPPER_GRATE) ||
+         block.is(Blocks::WAXED_WEATHERED_COPPER_GRATE) ||
+         block.is(Blocks::WAXED_OXIDIZED_COPPER_GRATE);
+}
+
+bool isStainedGlass(const Block &block) {
+  return block.is(Blocks::WHITE_STAINED_GLASS) ||
+         block.is(Blocks::ORANGE_STAINED_GLASS) ||
+         block.is(Blocks::MAGENTA_STAINED_GLASS) ||
+         block.is(Blocks::LIGHT_BLUE_STAINED_GLASS) ||
+         block.is(Blocks::YELLOW_STAINED_GLASS) ||
+         block.is(Blocks::LIME_STAINED_GLASS) ||
+         block.is(Blocks::PINK_STAINED_GLASS) ||
+         block.is(Blocks::GRAY_STAINED_GLASS) ||
+         block.is(Blocks::LIGHT_GRAY_STAINED_GLASS) ||
+         block.is(Blocks::CYAN_STAINED_GLASS) ||
+         block.is(Blocks::PURPLE_STAINED_GLASS) ||
+         block.is(Blocks::BLUE_STAINED_GLASS) ||
+         block.is(Blocks::BROWN_STAINED_GLASS) ||
+         block.is(Blocks::GREEN_STAINED_GLASS) ||
+         block.is(Blocks::RED_STAINED_GLASS) ||
+         block.is(Blocks::BLACK_STAINED_GLASS);
+}
+
+bool isSuffocating(const World &world, Pos pos, const BlockState &state) {
+  (void)world;
+  (void)pos;
+  if (state.isAir())
+    return false;
+  const Block &block = state.block();
+  // 26.1 Blocks.java explicit `.isSuffocating(Blocks::never)`.
+  if (block.is(Blocks::MANGROVE_ROOTS) || block.isLeaves() ||
+      block.is(Blocks::GLASS) || block.is(Blocks::TINTED_GLASS) ||
+      isStainedGlass(block) || block.is(Blocks::MOVING_PISTON) ||
+      isCopperGrate(block)) {
+    return false;
+  }
+  // 26.1 Blocks.java explicit `.isSuffocating(Blocks::always)`.
+  if (block.is(Blocks::FARMLAND) || block.is(Blocks::SOUL_SAND) ||
+      block.is(Blocks::DIRT_PATH) || block.is(Blocks::MUD)) {
+    return true;
+  }
+  // 26.1 Blocks.java `NOT_EXTENDED_PISTON`.
+  if (block.isPiston()) {
+    return !extendedOf(state);
+  }
+  // 26.1 Blocks.java `NOT_CLOSED_SHULKER`: defaults to true without block entity.
+  if (block.isShulkerBox()) {
+    // TODO: check ShulkerBoxBlockEntity::isClosed() once ShulkerBoxBlockEntity is implemented.
+    return true;
+  }
+  // 26.1 BlockBehaviour.Properties default:
+  // `state.blocksMotion() && state.isCollisionShapeFullBlock(level, pos)`.
+  if (!blocksMotion(state))
+    return false;
+  if (state.isSchemaState())
+    return stateCollisionKindId(state.id()) == BlockCollisionKind::FullCube;
+  const VoxelShape &shape = collisionShape(state);
+  return shape.size() == 1 && shape.front().x0 <= 0.0 &&
+         shape.front().y0 <= 0.0 && shape.front().z0 <= 0.0 &&
+         shape.front().x1 >= 16.0 && shape.front().y1 >= 16.0 &&
+         shape.front().z1 >= 16.0;
+}
+
 bool fenceGateConnectsToDirection(const BlockState &s, Direction d) {
   if (!isFenceGate(s) || !isHorizontalDir(d))
     return false;

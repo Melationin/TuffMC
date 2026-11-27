@@ -28,6 +28,14 @@ bool isIronBarsBlock(const BlockState &);
 // 对应原版 `Block.isExceptionForConnection`：树叶、屏障、南瓜、西瓜、潜影盒等
 // 即使具有完整实体面，也不应与墙、栅栏或铁栏杆相连。
 bool isExceptionForConnection(const BlockState &);
+// 判定是否为铜格栅（含氧化与涂蜡变体）或 16 色染色玻璃方块。
+bool isCopperGrate(const Block &);
+bool isStainedGlass(const Block &);
+// 对应原版 26.1 `BlockStateBase.isSuffocating(BlockGetter, BlockPos)`：
+// 默认 `blocksMotion(state) && isCollisionShapeFullBlock`，并按 `Blocks.java` 逐方块覆盖
+//（玻璃/染色玻璃/遮光玻璃/树叶/铜格栅/红树根/移动活塞为 false；耕地/灵魂沙/土径/泥巴为 true；
+// 未伸出活塞为 true；潜影盒关闭时为 true）。
+bool isSuffocating(const World &, Pos, const BlockState &);
 // 判定栅栏门在给定水平方向上是否允许与墙/栅栏形成连接（朝向需垂直于连接轴）。
 bool fenceGateConnectsToDirection(const BlockState &, Direction);
 // 墙、栅栏、铁栏杆/玻璃板与楼梯的形状更新辅助函数。

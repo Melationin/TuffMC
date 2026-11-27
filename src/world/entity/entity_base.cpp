@@ -1,8 +1,25 @@
 #include "world/entity/internal.hpp"
+#include "redstone/core/shapes.hpp"
 #include "redstone/world/chunk/local_section_cache.hpp"
 #include "redstone/world/item/item.hpp"
 
+#include <atomic>
+
 namespace redstone {
+namespace {
+
+std::int64_t nextEntityRandomSeed() noexcept {
+  static std::atomic<std::uint64_t> uniquifier{8682522807148012ULL};
+  std::uint64_t prev = uniquifier.load(std::memory_order_relaxed);
+  std::uint64_t next = 0;
+  do {
+    next = prev * 1181783497276652981ULL;
+  } while (!uniquifier.compare_exchange_weak(prev, next,
+                                             std::memory_order_relaxed));
+  return static_cast<std::int64_t>(next);
+}
+
+} // namespace
 std::string blockItem(const BlockState &state) {
   const std::string_view name = state.name();
   if (name == "minecraft:air" || name == "minecraft:cave_air" ||
@@ -92,7 +109,8 @@ bool isAirState(const BlockState &state) { return air(state); }
 
 Entity::Entity(std::string type)
     : type_(entityType(type)),
-      entityData_([this](std::uint8_t id) { onSyncedDataUpdated(id); }) {
+      entityData_([this](std::uint8_t id) { onSyncedDataUpdated(id); }),
+      random_(nextEntityRandomSeed()) {
   if (!type_)
     throw std::invalid_argument("unregistered entity type: " + type);
   dimensions_ = type_->dimensions();
@@ -114,6 +132,44 @@ Entity::Entity(std::string type)
 }
 EntityDimensions Entity::getDimensions(Pose) const {
   return type_->dimensions();
+}
+bool Entity::isInWall(World &world) const {
+  if (noPhysics)
+    return false;
+  const double checkWidth = static_cast<double>(dimensions_.width) * 0.8;
+  const Vec3 eye = eyePosition();
+  const Aabb eyeBb{eye.x - checkWidth * 0.5, eye.y - 1.0e-6,
+                   eye.z - checkWidth * 0.5, eye.x + checkWidth * 0.5,
+                   eye.y + 1.0e-6,          eye.z + checkWidth * 0.5};
+  const int x0 = static_cast<int>(std::floor(eyeBb.minX));
+  const int y0 =
+      std::max(world.minY(), static_cast<int>(std::floor(eyeBb.minY)));
+  const int z0 = static_cast<int>(std::floor(eyeBb.minZ));
+  const int x1 = static_cast<int>(std::floor(eyeBb.maxX));
+  const int y1 =
+      std::min(world.maxY() - 1, static_cast<int>(std::floor(eyeBb.maxY)));
+  const int z1 = static_cast<int>(std::floor(eyeBb.maxZ));
+  for (int x = x0; x <= x1; ++x) {
+    for (int y = y0; y <= y1; ++y) {
+      for (int z = z0; z <= z1; ++z) {
+        const Pos pos{x, y, z};
+        if (!world.isLoaded(pos))
+          continue;
+        const BlockState state = world.getBlock(pos);
+        if (state.isAir() || !isSuffocating(world, pos, state))
+          continue;
+        const VoxelShape &shape = collisionShape(state);
+        for (const ShapeBox &b : shape) {
+          if (b.x1 / 16.0 + x > eyeBb.minX && b.x0 / 16.0 + x < eyeBb.maxX &&
+              b.y1 / 16.0 + y > eyeBb.minY && b.y0 / 16.0 + y < eyeBb.maxY &&
+              b.z1 / 16.0 + z > eyeBb.minZ && b.z0 / 16.0 + z < eyeBb.maxZ) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 void Entity::onSyncedDataUpdated(std::uint8_t id) {
   switch (id) {
