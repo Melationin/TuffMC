@@ -1078,6 +1078,131 @@ void testMultiCycleDayNightSurvival() {
   std::cout << "test 14 (Multi-Cycle Day/Night Survival) ok\n";
 }
 
+// ===========================================================================
+// 15. Lazy NearestVisibleLivingEntities + LOS Cache Parity
+// ===========================================================================
+void testLazyNearestVisibleLivingEntitiesParity() {
+  World world(-64, 320);
+  buildFloor(world, -1, 2, -1, 2, 63);
+
+  // Stone wall at x=10 (blocks LOS to vBehindWall), glass wall at z=10 (blocks
+  // COLLIDER clip to vBehindGlass), stone wall at x=5 (blocks zOccluded).
+  for (int y = 64; y <= 65; ++y) {
+    world.setBlock(Pos{10, y, 8}, Blocks::STONE.defaultState(), 3);
+    world.setBlock(Pos{8, y, 10}, Blocks::GLASS.defaultState(), 3);
+    world.setBlock(Pos{5, y, 8}, Blocks::STONE.defaultState(), 3);
+  }
+
+  auto observer = spawnVillager(world, {8.5, 64.0, 8.5});
+  observer->ensureAiInitialized();
+
+  // Open-air entities and occluded entities at varying distances.
+  auto vNear = spawnVillager(world, {9.2, 64.0, 8.5}); // dist 0.7, visible
+  auto zNear = createMob(world, "minecraft:zombie");
+  zNear->setPos({6.5, 64.0, 8.5}); // dist 2.0, visible
+  zNear->oldPosition = zNear->position;
+  world.addEntity(zNear);
+
+  auto vBaby = spawnVillager(world, {8.5, 64.0, 5.5}); // dist 3.0, visible baby
+  vBaby->setAge(Mob::kBabyStartAge);
+
+  auto vBehindWall = spawnVillager(world, {12.5, 64.0, 8.5}); // occluded by stone
+  auto vBehindGlass = spawnVillager(world, {8.5, 64.0, 12.5}); // occluded by glass
+
+  auto zOccluded = createMob(world, "minecraft:zombie");
+  zOccluded->setPos({4.5, 64.0, 8.5}); // dist 4.0, occluded by stone
+  zOccluded->oldPosition = zOccluded->position;
+  world.addEntity(zOccluded);
+
+  // Add >8 extra open-air villagers to exercise inline-8 -> overflowCache_ path.
+  std::vector<std::shared_ptr<Villager>> extraVillagers;
+  for (int i = 0; i < 8; ++i) {
+    extraVillagers.push_back(
+        spawnVillager(world, {8.5 + (i % 4) * 0.25, 64.0, 7.2 - (i / 4) * 0.25}));
+  }
+
+  const auto &sensors = observer->brain().sensors();
+  require(sensors.size() == 8, "Villager must register 8 sensors");
+
+  // 1. NearestLivingEntitiesSensor populates lazy memory with ZERO eager LOS calls.
+  sensors[0]->doTick(world, *observer);
+  auto visible = observer->brain().nearestVisibleLivingEntities();
+  require(visible != nullptr && !visible->empty(),
+          "NearestVisibleLivingEntities must be populated");
+  require(visible->losCacheSize() == 0 && visible->losComputedCount() == 0,
+          "NearestLivingEntitiesSensor must NOT eagerly compute LOS");
+
+  // 2. VillagerHostilesSensor evaluates type/distance predicate BEFORE LOS,
+  //    stopping at zNear without checking LOS on villagers or zOccluded.
+  sensors[4]->doTick(world, *observer);
+  const auto hostileMem =
+      observer->brain().getMemoryAs<std::weak_ptr<Entity>>(
+          MemoryModuleType::NearestHostile);
+  require(hostileMem.has_value() && hostileMem->lock().get() == zNear.get(),
+          "VillagerHostilesSensor must detect nearest visible hostile zNear");
+  require(visible->losComputedCount() == 1 && visible->losCacheSize() == 1,
+          "VillagerHostilesSensor must compute LOS only for zNear (predicate-first)");
+
+  // Repeat VillagerHostilesSensor on same snapshot -> 100% cache hit.
+  sensors[4]->doTick(world, *observer);
+  require(visible->losComputedCount() == 1 && visible->losCacheSize() == 1,
+          "Repeated VillagerHostilesSensor query must reuse LOS cache");
+
+  // 3. VillagerBabiesSensor evaluates baby predicate BEFORE LOS, checking only vBaby.
+  sensors[6]->doTick(world, *observer);
+  const auto babiesMem =
+      observer->brain().getMemoryAs<std::vector<std::weak_ptr<Entity>>>(
+          MemoryModuleType::VisibleVillagerBabies);
+  require(babiesMem.has_value() && babiesMem->size() == 1 &&
+              babiesMem->at(0).lock().get() == vBaby.get(),
+          "VillagerBabiesSensor must detect only visible baby vBaby");
+  require(visible->losComputedCount() == 2 && visible->losCacheSize() == 2,
+          "VillagerBabiesSensor must compute LOS only for baby villagers");
+
+  // 4. contains() parity across open air, stone wall, and glass occlusion.
+  require(visible->contains(world, *observer, *vNear),
+          "open-air villager must be visible");
+  require(!visible->contains(world, *observer, *vBehindWall),
+          "villager behind stone wall must NOT be visible");
+  require(!visible->contains(world, *observer, *vBehindGlass),
+          "villager behind glass (COLLIDER clip) must NOT be visible");
+
+  // 5. Lazy findAll matches eager hasLineOfSight reference over all nearby entities
+  //    and exercises >8 overflow cache.
+  const auto nearbyOpt =
+      observer->brain().getMemoryAs<std::vector<std::weak_ptr<Entity>>>(
+          MemoryModuleType::NearestLivingEntities);
+  require(nearbyOpt.has_value(), "NearestLivingEntities must be present");
+
+  std::vector<Entity *> expectedVisible;
+  for (const auto &wp : *nearbyOpt) {
+    auto sp = wp.lock();
+    if (sp && observer->hasLineOfSight(world, *sp))
+      expectedVisible.push_back(sp.get());
+  }
+
+  const auto actualVisible =
+      visible->findAll(world, *observer, [](const Entity &) { return true; });
+  require(actualVisible.size() == expectedVisible.size(),
+          "lazy findAll size must match eager hasLineOfSight");
+  for (std::size_t i = 0; i < actualVisible.size(); ++i) {
+    require(actualVisible[i].lock().get() == expectedVisible[i],
+            "lazy findAll order/elements must match eager hasLineOfSight");
+  }
+
+  const std::size_t computedAfterAll = visible->losComputedCount();
+  require(visible->losCacheSize() == nearbyOpt->size(),
+          "overflow cache must hold all queried nearby entities");
+  const auto secondFindAll =
+      visible->findAll(world, *observer, [](const Entity &) { return true; });
+  require(secondFindAll.size() == actualVisible.size(),
+          "cached findAll must return identical results");
+  require(visible->losComputedCount() == computedAfterAll,
+          "second findAll over same snapshot must hit cache with 0 new LOS evaluations");
+
+  std::cout << "test 15 (Lazy NearestVisibleLivingEntities Parity) ok\n";
+}
+
 } // namespace
 
 int main() {
@@ -1096,6 +1221,7 @@ int main() {
     testBedWakeUpRelocationInEnclosedCell();
     testSensorScanRatesAndStaggering();
     testMultiCycleDayNightSurvival();
+    testLazyNearestVisibleLivingEntitiesParity();
     std::cout << "villager_ai: all tests passed\n";
     return 0;
   } catch (const std::exception &ex) {

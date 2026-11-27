@@ -878,7 +878,48 @@ bool LivingEntity::hasLineOfSight(World &world, const Entity &target) const {
   // TODO(Wave 3): add cross-dimension guard once entities store dimension/world ref.
   const Vec3 from = eyePosition();
   const Vec3 to = target.eyePosition();
-  return (to - from).lengthSqr() <= 128.0 * 128.0 && !world.clip(from, to);
+  const double rawX = to.x - from.x;
+  const double rawY = to.y - from.y;
+  const double rawZ = to.z - from.z;
+  if (rawX * rawX + rawY * rawY + rawZ * rawZ > 128.0 * 128.0) {
+    return false;
+  }
+
+  // Same-block empty-collision fast path matching World::clipBlock's +/-1e-7
+  // endpoint nudge and DDA cell-boundary semantics.
+  const double fromX = from.x - rawX * 1.0e-7;
+  const double fromY = from.y - rawY * 1.0e-7;
+  const double fromZ = from.z - rawZ * 1.0e-7;
+  const double toX = to.x + rawX * 1.0e-7;
+  const double toY = to.y + rawY * 1.0e-7;
+  const double toZ = to.z + rawZ * 1.0e-7;
+  const int fx = static_cast<int>(std::floor(fromX));
+  const int fy = static_cast<int>(std::floor(fromY));
+  const int fz = static_cast<int>(std::floor(fromZ));
+  if (fx == static_cast<int>(std::floor(toX)) &&
+      fy == static_cast<int>(std::floor(toY)) &&
+      fz == static_cast<int>(std::floor(toZ))) {
+    const auto staysInCell = [](double f, double t) noexcept {
+      const double d = t - f;
+      if (d == 0.0)
+        return true;
+      const double frac = f - std::floor(f);
+      const int step = d > 0.0 ? 1 : -1;
+      const double delta = step / d;
+      const double next = delta * (step > 0 ? 1.0 - frac : frac);
+      return next > 1.0;
+    };
+    if (staysInCell(fromX, toX) && staysInCell(fromY, toY) &&
+        staysInCell(fromZ, toZ)) {
+      const BlockState state = world.getBlock(Pos{fx, fy, fz});
+      if (state.isAir() ||
+          (!state.is(Blocks::MOVING_PISTON) && collisionShape(state).empty())) {
+        return true;
+      }
+    }
+  }
+
+  return !world.clip(from, to);
 }
 
 bool LivingEntity::canAttack(World &world, const LivingEntity &target) const {

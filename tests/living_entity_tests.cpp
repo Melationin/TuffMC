@@ -285,6 +285,113 @@ void testIsInWallAndSuffocation() {
   assert(!ent->isInWall(world));
 }
 
+void testHasLineOfSightFastPathParity() {
+  World world(-64, 320);
+  for (int cx = -1; cx <= 9; ++cx) {
+    for (int cz = -1; cz <= 1; ++cz) {
+      world.loadChunk(cx, cz);
+    }
+  }
+
+  auto a = std::make_shared<LivingEntity>("minecraft:villager");
+  auto b = std::make_shared<LivingEntity>("minecraft:villager");
+  world.addEntity(a);
+  world.addEntity(b);
+
+  auto checkParity = [&](Vec3 posA, Vec3 posB) {
+    a->setPos(posA);
+    b->setPos(posB);
+    const Vec3 from = a->eyePosition();
+    const Vec3 to = b->eyePosition();
+    const bool expected =
+        ((to - from).lengthSqr() <= 128.0 * 128.0) && !world.clip(from, to);
+    assert(a->hasLineOfSight(world, *b) == expected);
+  };
+
+  // 1. Same air block: fast path returns true without incrementing clipCalls.
+  world.setBlock(Pos{2, 65, 2}, Blocks::AIR.defaultState(), 18);
+  a->setPos({2.2, 64.0, 2.2});
+  b->setPos({2.8, 64.0, 2.8});
+  {
+    const auto clipsBefore = world.clipCalls;
+    assert(a->hasLineOfSight(world, *b));
+    assert(world.clipCalls == clipsBefore);
+  }
+
+  // 2. Same empty-collision non-air block (pressure plate): fast path skips DDA.
+  world.setBlock(Pos{2, 65, 2},
+                 Blocks::LIGHT_WEIGHTED_PRESSURE_PLATE.defaultState(), 18);
+  {
+    const auto clipsBefore = world.clipCalls;
+    assert(a->hasLineOfSight(world, *b));
+    assert(world.clipCalls == clipsBefore);
+  }
+  world.setBlock(Pos{2, 65, 2}, Blocks::AIR.defaultState(), 18);
+
+  // 3. Same solid / partial-collision blocks (stone, slab, stair, bed).
+  const std::array<BlockState, 4> colliders{
+      Blocks::STONE.defaultState(),
+      Blocks::STONE_SLAB.defaultState().with("type", "bottom"),
+      Blocks::OAK_STAIRS.defaultState(),
+      Blocks::RED_BED.defaultState()
+          .with("part", "head")
+          .with("facing", "north")
+          .with("occupied", "false"),
+  };
+  for (const BlockState &blk : colliders) {
+    world.setBlock(Pos{2, 65, 2}, blk, 18);
+    // Eyes at ~65.12 (bottom half) and ~65.72 (top half).
+    checkParity({2.2, 63.5, 2.2}, {2.8, 63.5, 2.8});
+    checkParity({2.2, 64.1, 2.2}, {2.8, 64.1, 2.8});
+  }
+  world.setBlock(Pos{2, 65, 2}, Blocks::AIR.defaultState(), 18);
+
+  // 4. Exact integer & near-integer boundary parity (positive & negative coords).
+  world.setBlock(Pos{4, 65, 5}, Blocks::STONE.defaultState(), 18);
+  checkParity({5.0, 64.0, 5.5}, {5.5, 64.0, 5.5});
+  checkParity({5.5, 64.0, 5.5}, {5.0, 64.0, 5.5});
+  checkParity({5.0 + 1.0e-10, 64.0, 5.5}, {5.0, 64.0, 5.5});
+  checkParity({5.0, 64.0, 5.5}, {5.0 + 1.0e-10, 64.0, 5.5});
+  world.setBlock(Pos{4, 65, 5}, Blocks::AIR.defaultState(), 18);
+
+  // Exact integer Y boundary (eyes at y = 65.0) with stone below at y = 64.
+  world.setBlock(Pos{5, 64, 5}, Blocks::STONE.defaultState(), 18);
+  const double exactEyeFootY = 65.0 - static_cast<double>(a->eyeHeight());
+  checkParity({5.2, exactEyeFootY, 5.5}, {5.8, exactEyeFootY + 0.3, 5.5});
+  checkParity({5.8, exactEyeFootY + 0.3, 5.5}, {5.2, exactEyeFootY, 5.5});
+  world.setBlock(Pos{5, 64, 5}, Blocks::AIR.defaultState(), 18);
+
+  // Negative coordinate block & boundary checks.
+  world.setBlock(Pos{-6, 65, -5}, Blocks::STONE.defaultState(), 18);
+  checkParity({-5.0, 64.0, -4.5}, {-4.5, 64.0, -4.5});
+  checkParity({-4.5, 64.0, -4.5}, {-5.0, 64.0, -4.5});
+  checkParity({-4.8, 64.0, -4.8}, {-4.2, 64.0, -4.2});
+  world.setBlock(Pos{-6, 65, -5}, Blocks::AIR.defaultState(), 18);
+
+  // 5. Coincident eyes: in air (fast path) and inside solid/partial block.
+  world.setBlock(Pos{3, 65, 3}, Blocks::AIR.defaultState(), 18);
+  a->setPos({3.5, 64.0, 3.5});
+  b->setPos({3.5, 64.0, 3.5});
+  {
+    const auto clipsBefore = world.clipCalls;
+    assert(a->hasLineOfSight(world, *b));
+    assert(world.clipCalls == clipsBefore);
+  }
+  world.setBlock(Pos{3, 65, 3}, Blocks::STONE.defaultState(), 18);
+  checkParity({3.5, 64.0, 3.5}, {3.5, 64.0, 3.5});
+  world.setBlock(Pos{3, 65, 3}, Blocks::AIR.defaultState(), 18);
+
+  // 6. >128 block distance guard vs exact 128.0 distance.
+  checkParity({0.5, 64.0, 0.5}, {128.5, 64.0, 0.5});
+  a->setPos({0.5, 64.0, 0.5});
+  b->setPos({130.5, 64.0, 0.5});
+  {
+    const auto clipsBefore = world.clipCalls;
+    assert(!a->hasLineOfSight(world, *b));
+    assert(world.clipCalls == clipsBefore);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -294,5 +401,6 @@ int main() {
   testTravelPhysicsAndClimbing();
   testArmorStandAndStonePressurePlate();
   testIsInWallAndSuffocation();
+  testHasLineOfSightFastPathParity();
   return 0;
 }

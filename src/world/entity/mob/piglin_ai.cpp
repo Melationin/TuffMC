@@ -363,23 +363,19 @@ public:
               });
 
     std::vector<std::weak_ptr<Entity>> allWeak;
-    std::vector<std::weak_ptr<Entity>> visibleWeak;
     allWeak.reserve(living.size());
     for (const auto &sp : living) {
       allWeak.emplace_back(sp);
-      if (body.hasLineOfSight(world, *sp))
-        visibleWeak.emplace_back(sp);
     }
-    if (allWeak.empty())
+    if (allWeak.empty()) {
       b->eraseMemory(MemoryModuleType::NearestLivingEntities);
-    else
-      b->setMemory(MemoryModuleType::NearestLivingEntities, std::move(allWeak));
-
-    if (visibleWeak.empty())
       b->eraseMemory(MemoryModuleType::NearestVisibleLivingEntities);
-    else
+    } else {
+      auto visible = std::make_shared<NearestVisibleLivingEntities>(allWeak);
+      b->setMemory(MemoryModuleType::NearestLivingEntities, std::move(allWeak));
       b->setMemory(MemoryModuleType::NearestVisibleLivingEntities,
-                   std::move(visibleWeak));
+                   std::move(visible));
+    }
   }
 };
 
@@ -1469,21 +1465,8 @@ void PiglinSpecificSensor::doTick(World &world, LivingEntity &body) {
   else
     b->eraseMemory(MemoryModuleType::NearestRepellent);
 
-  // 2. Scan nearby living entities (16-block inflate) & classify visible ones.
-  const Aabb entityBox = body.boundingBox().inflate(16.0);
-  std::vector<std::shared_ptr<Entity>> nearbyLiving;
-  for (Entity *e : world.entitiesIn(entityBox)) {
-    if (!e || e == &body || e->isRemoved() || !e->isLiving() || !e->isAlive())
-      continue;
-    if (auto sp = e->weak_from_this().lock())
-      nearbyLiving.push_back(std::move(sp));
-  }
-  std::sort(nearbyLiving.begin(), nearbyLiving.end(),
-            [&body](const std::shared_ptr<Entity> &a,
-                    const std::shared_ptr<Entity> &c) {
-              return body.distanceToSqr(*a) < body.distanceToSqr(*c);
-            });
-
+  // 2. Scan nearby living entities (via lazy NearestVisibleLivingEntities when
+  // available, falling back to 16-block spatial query before first scan).
   std::shared_ptr<Entity> nemesis;
   std::shared_ptr<Entity> huntableHoglin;
   std::shared_ptr<Entity> babyHoglin;
@@ -1494,14 +1477,26 @@ void PiglinSpecificSensor::doTick(World &world, LivingEntity &body) {
   std::vector<std::weak_ptr<Entity>> visibleAdultPiglins;
   std::vector<std::weak_ptr<Entity>> nearbyAdultPiglins;
 
-  for (const auto &sp : nearbyLiving) {
-    if (const auto *ap = dynamic_cast<const AbstractPiglin *>(sp.get())) {
-      if (ap->isAdult())
-        nearbyAdultPiglins.emplace_back(sp);
+  const auto needsVisibilityCheck = [&](const Entity &e) -> bool {
+    if (dynamic_cast<const Hoglin *>(&e) != nullptr)
+      return true;
+    if (const auto *ap = dynamic_cast<const AbstractPiglin *>(&e))
+      return ap->isAdult();
+    if (const auto *player = dynamic_cast<const ServerPlayer *>(&e)) {
+      return (!playerNotWearingGold &&
+              !PiglinAi::isWearingSafeArmor(*player) &&
+              body.canAttack(world, *player)) ||
+             (!playerHoldingWantedItem && !player->spectator &&
+              PiglinAi::isPlayerHoldingLovedItem(*player));
     }
-    if (!body.hasLineOfSight(world, *sp))
-      continue;
+    if (!nemesis && (e.typeName() == "minecraft:wither_skeleton" ||
+                     e.typeName() == "minecraft:wither")) {
+      return true;
+    }
+    return !zombified && PiglinAi::isZombified(e);
+  };
 
+  const auto classifyVisible = [&](const std::shared_ptr<Entity> &sp) {
     if (const auto *hoglin = dynamic_cast<const Hoglin *>(sp.get())) {
       if (hoglin->isBaby() && !babyHoglin) {
         babyHoglin = sp;
@@ -1513,7 +1508,8 @@ void PiglinSpecificSensor::doTick(World &world, LivingEntity &body) {
     } else if (const auto *ap = dynamic_cast<const AbstractPiglin *>(sp.get())) {
       if (ap->isAdult())
         visibleAdultPiglins.emplace_back(sp);
-    } else if (const auto *player = dynamic_cast<const ServerPlayer *>(sp.get())) {
+    } else if (const auto *player =
+                   dynamic_cast<const ServerPlayer *>(sp.get())) {
       if (!playerNotWearingGold && !PiglinAi::isWearingSafeArmor(*player) &&
           body.canAttack(world, *player)) {
         playerNotWearingGold = sp;
@@ -1527,6 +1523,36 @@ void PiglinSpecificSensor::doTick(World &world, LivingEntity &body) {
       nemesis = sp;
     } else if (!zombified && PiglinAi::isZombified(*sp)) {
       zombified = sp;
+    }
+  };
+
+  if (const auto visible = b->nearestVisibleLivingEntities()) {
+    nearbyAdultPiglins = PiglinAi::findNearbyAdultPiglins(*b);
+    visible->forEachVisible(world, body, needsVisibilityCheck, classifyVisible);
+  } else {
+    const Aabb entityBox = body.boundingBox().inflate(16.0);
+    std::vector<std::shared_ptr<Entity>> nearbyLiving;
+    for (Entity *e : world.entitiesIn(entityBox)) {
+      if (!e || e == &body || e->isRemoved() || !e->isLiving() ||
+          !e->isAlive()) {
+        continue;
+      }
+      if (auto sp = e->weak_from_this().lock())
+        nearbyLiving.push_back(std::move(sp));
+    }
+    std::sort(nearbyLiving.begin(), nearbyLiving.end(),
+              [&body](const std::shared_ptr<Entity> &a,
+                      const std::shared_ptr<Entity> &c) {
+                return body.distanceToSqr(*a) < body.distanceToSqr(*c);
+              });
+
+    for (const auto &sp : nearbyLiving) {
+      if (const auto *ap = dynamic_cast<const AbstractPiglin *>(sp.get())) {
+        if (ap->isAdult())
+          nearbyAdultPiglins.emplace_back(sp);
+      }
+      if (needsVisibilityCheck(*sp) && body.hasLineOfSight(world, *sp))
+        classifyVisible(sp);
     }
   }
 
@@ -1605,31 +1631,41 @@ void PiglinBruteSpecificSensor::doTick(World &world, LivingEntity &body) {
   Brain *b = brain();
   if (!b)
     return;
-  const Aabb box = body.boundingBox().inflate(12.0);
-  std::vector<std::shared_ptr<Entity>> nearbyLiving;
-  for (Entity *e : world.entitiesIn(box)) {
-    if (!e || e == &body || e->isRemoved() || !e->isLiving() || !e->isAlive())
-      continue;
-    if (auto sp = e->weak_from_this().lock())
-      nearbyLiving.push_back(std::move(sp));
-  }
-  std::sort(nearbyLiving.begin(), nearbyLiving.end(),
-            [&body](const std::shared_ptr<Entity> &a,
-                    const std::shared_ptr<Entity> &c) {
-              return body.distanceToSqr(*a) < body.distanceToSqr(*c);
-            });
-
   std::shared_ptr<Entity> nemesis;
   std::vector<std::weak_ptr<Entity>> nearbyAdultPiglins;
-  for (const auto &sp : nearbyLiving) {
-    if (const auto *ap = dynamic_cast<const AbstractPiglin *>(sp.get())) {
-      if (ap->isAdult())
-        nearbyAdultPiglins.emplace_back(sp);
+  if (const auto visible = b->nearestVisibleLivingEntities()) {
+    nearbyAdultPiglins = PiglinAi::findNearbyAdultPiglins(*b);
+    nemesis = visible->findClosest(world, body, [](const Entity &e) {
+      return e.typeName() == "minecraft:wither_skeleton" ||
+             e.typeName() == "minecraft:wither";
+    });
+  } else {
+    const Aabb box = body.boundingBox().inflate(12.0);
+    std::vector<std::shared_ptr<Entity>> nearbyLiving;
+    for (Entity *e : world.entitiesIn(box)) {
+      if (!e || e == &body || e->isRemoved() || !e->isLiving() ||
+          !e->isAlive()) {
+        continue;
+      }
+      if (auto sp = e->weak_from_this().lock())
+        nearbyLiving.push_back(std::move(sp));
     }
-    if (!nemesis && (sp->typeName() == "minecraft:wither_skeleton" ||
-                     sp->typeName() == "minecraft:wither") &&
-        body.hasLineOfSight(world, *sp)) {
-      nemesis = sp;
+    std::sort(nearbyLiving.begin(), nearbyLiving.end(),
+              [&body](const std::shared_ptr<Entity> &a,
+                      const std::shared_ptr<Entity> &c) {
+                return body.distanceToSqr(*a) < body.distanceToSqr(*c);
+              });
+
+    for (const auto &sp : nearbyLiving) {
+      if (const auto *ap = dynamic_cast<const AbstractPiglin *>(sp.get())) {
+        if (ap->isAdult())
+          nearbyAdultPiglins.emplace_back(sp);
+      }
+      if (!nemesis && (sp->typeName() == "minecraft:wither_skeleton" ||
+                       sp->typeName() == "minecraft:wither") &&
+          body.hasLineOfSight(world, *sp)) {
+        nemesis = sp;
+      }
     }
   }
   if (nemesis)

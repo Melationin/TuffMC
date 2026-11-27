@@ -198,23 +198,19 @@ public:
               });
 
     std::vector<std::weak_ptr<Entity>> allWeak;
-    std::vector<std::weak_ptr<Entity>> visibleWeak;
     allWeak.reserve(living.size());
     for (const auto &sp : living) {
       allWeak.emplace_back(sp);
-      if (body.hasLineOfSight(world, *sp))
-        visibleWeak.emplace_back(sp);
     }
-    if (allWeak.empty())
+    if (allWeak.empty()) {
       b->eraseMemory(MemoryModuleType::NearestLivingEntities);
-    else
-      b->setMemory(MemoryModuleType::NearestLivingEntities, std::move(allWeak));
-
-    if (visibleWeak.empty())
       b->eraseMemory(MemoryModuleType::NearestVisibleLivingEntities);
-    else
+    } else {
+      auto visible = std::make_shared<NearestVisibleLivingEntities>(allWeak);
+      b->setMemory(MemoryModuleType::NearestLivingEntities, std::move(allWeak));
       b->setMemory(MemoryModuleType::NearestVisibleLivingEntities,
-                   std::move(visibleWeak));
+                   std::move(visible));
+    }
   }
 };
 
@@ -1750,51 +1746,36 @@ protected:
     return villager->hasExcessFood();
   }
 
-  void start(World &, LivingEntity &body, std::int64_t timestamp) override {
+  void start(World &world, LivingEntity &body, std::int64_t timestamp) override {
     auto *villager = dynamic_cast<Villager *>(&body);
     if (!villager || !brain_)
       return;
     nextCheck_ = timestamp + 10;
-    const auto livingOpt =
-        brain_->getMemoryAs<std::vector<std::weak_ptr<Entity>>>(
-            MemoryModuleType::NearestVisibleLivingEntities);
-    if (!livingOpt.has_value())
+    const auto visible = brain_->nearestVisibleLivingEntities();
+    if (!visible || visible->empty())
       return;
 
-    Villager *best = nullptr;
-    double bestDistSqr = 64.0;
-    for (const auto &wp : *livingOpt) {
-      auto locked = wp.lock();
-      auto *other = dynamic_cast<Villager *>(locked.get());
+    auto bestSp = visible->findClosest(world, body, [&](const Entity &e) {
+      const auto *other = dynamic_cast<const Villager *>(&e);
       if (!other || other == villager || !other->isAlive() ||
           other->isSleeping()) {
-        continue;
+        return false;
       }
-      const double dSqr = villager->distanceToSqr(*other);
-      if (dSqr > 64.0 || dSqr >= bestDistSqr)
-        continue;
+      if (villager->distanceToSqr(*other) > 64.0)
+        return false;
       if (mode_ == Mode::Breed) {
-        if (!other->isBaby() && other->canBreed()) {
-          best = other;
-          bestDistSqr = dSqr;
-        }
-      } else if (mode_ == Mode::FoodShare) {
-        if (villager->profession() == VillagerProfessionId::Farmer ||
-            other->wantsMoreFood()) {
-          best = other;
-          bestDistSqr = dSqr;
-        }
-      } else {
-        best = other;
-        bestDistSqr = dSqr;
+        return !other->isBaby() && other->canBreed();
       }
-    }
+      if (mode_ == Mode::FoodShare) {
+        return villager->profession() == VillagerProfessionId::Farmer ||
+               other->wantsMoreFood();
+      }
+      return true;
+    });
 
-    if (!best)
-      return;
-    auto bestSp = best->weak_from_this().lock();
     if (!bestSp)
       return;
+    const double bestDistSqr = villager->distanceToSqr(*bestSp);
     const MemoryModuleType slot = (mode_ == Mode::Breed)
                                       ? MemoryModuleType::BreedTarget
                                       : MemoryModuleType::InteractTarget;
@@ -2188,18 +2169,14 @@ protected:
     nextCheck_ = timestamp + 40 + world.random.nextInt(40);
     if (!brain_)
       return;
-    const auto livingOpt =
-        brain_->getMemoryAs<std::vector<std::weak_ptr<Entity>>>(
-            MemoryModuleType::NearestVisibleLivingEntities);
-    if (!livingOpt.has_value() || livingOpt->empty())
+    const auto visible = brain_->nearestVisibleLivingEntities();
+    if (!visible || visible->empty())
       return;
-    for (const auto &wp : *livingOpt) {
-      if (auto ent = wp.lock();
-          ent && ent->isAlive() && body.distanceToSqr(*ent) <= 64.0) {
-        brain_->setMemory(MemoryModuleType::LookTarget,
-                          std::weak_ptr<Entity>(ent));
-        return;
-      }
+    if (auto ent = visible->findClosest(world, body, [&](const Entity &e) {
+          return e.isAlive() && body.distanceToSqr(e) <= 64.0;
+        })) {
+      brain_->setMemory(MemoryModuleType::LookTarget,
+                        std::weak_ptr<Entity>(ent));
     }
   }
 

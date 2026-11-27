@@ -11,6 +11,7 @@
 #include "redstone/world/level/engine_types.hpp"
 
 #include <array>
+#include <concepts>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -143,11 +144,114 @@ enum class Activity : std::uint8_t {
   Dig,
 };
 
+/// 懒加载可见生物列表缓存，对应原版 26.1
+/// `net.minecraft.world.entity.ai.memory.NearestVisibleLivingEntities`。
+/// 保存按距离升序排列的邻近存活生物弱引用列表，并按需以实体 ID 懒缓存
+/// `body.hasLineOfSight(world, target)` 结果；查询方法一律先评估廉价谓词再判定视线。
+class NearestVisibleLivingEntities {
+public:
+  NearestVisibleLivingEntities() = default;
+  explicit NearestVisibleLivingEntities(
+      std::vector<std::weak_ptr<Entity>> nearby)
+      : nearbyEntities_(std::move(nearby)) {}
+
+  static std::shared_ptr<NearestVisibleLivingEntities> emptyInstance();
+
+  bool empty() const noexcept { return nearbyEntities_.empty(); }
+  std::size_t nearbyCount() const noexcept { return nearbyEntities_.size(); }
+  const std::vector<std::weak_ptr<Entity>> &nearbyEntities() const noexcept {
+    return nearbyEntities_;
+  }
+
+  std::size_t losCacheSize() const noexcept {
+    return static_cast<std::size_t>(inlineCount_) +
+           (overflowCache_ ? overflowCache_->size() : 0u);
+  }
+  std::size_t losComputedCount() const noexcept { return losComputedCount_; }
+
+  bool hasLineOfSight(World &world, const LivingEntity &body,
+                      const Entity &target);
+
+  bool contains(World &world, const LivingEntity &body, const Entity &target);
+
+  template <class Pred>
+    requires std::predicate<Pred &, const Entity &>
+  bool contains(World &world, const LivingEntity &body, Pred &&pred) {
+    for (const auto &wp : nearbyEntities_) {
+      auto sp = wp.lock();
+      if (!sp || !isEntityVisibleCandidate(*sp))
+        continue;
+      if (pred(*sp) && hasLineOfSight(world, body, *sp))
+        return true;
+    }
+    return false;
+  }
+
+  template <class Pred>
+    requires std::predicate<Pred &, const Entity &>
+  std::shared_ptr<Entity> findClosest(World &world, const LivingEntity &body,
+                                      Pred &&pred) {
+    for (const auto &wp : nearbyEntities_) {
+      auto sp = wp.lock();
+      if (!sp || !isEntityVisibleCandidate(*sp))
+        continue;
+      if (pred(*sp) && hasLineOfSight(world, body, *sp))
+        return sp;
+    }
+    return nullptr;
+  }
+
+  template <class Pred>
+    requires std::predicate<Pred &, const Entity &>
+  std::vector<std::weak_ptr<Entity>>
+  findAll(World &world, const LivingEntity &body, Pred &&pred) {
+    std::vector<std::weak_ptr<Entity>> result;
+    for (const auto &wp : nearbyEntities_) {
+      auto sp = wp.lock();
+      if (!sp || !isEntityVisibleCandidate(*sp))
+        continue;
+      if (pred(*sp) && hasLineOfSight(world, body, *sp))
+        result.emplace_back(std::move(sp));
+    }
+    return result;
+  }
+
+  template <class Pred, class Fn>
+    requires std::predicate<Pred &, const Entity &> &&
+             std::invocable<Fn &, const std::shared_ptr<Entity> &>
+  void forEachVisible(World &world, const LivingEntity &body, Pred &&pred,
+                      Fn &&fn) {
+    for (const auto &wp : nearbyEntities_) {
+      auto sp = wp.lock();
+      if (!sp || !isEntityVisibleCandidate(*sp))
+        continue;
+      if (pred(*sp) && hasLineOfSight(world, body, *sp))
+        fn(sp);
+    }
+  }
+
+private:
+  static bool isEntityVisibleCandidate(const Entity &entity) noexcept;
+
+  static constexpr std::size_t kInlineCacheCap = 8;
+  struct CacheEntry {
+    int id = 0;
+    bool visible = false;
+  };
+
+  std::vector<std::weak_ptr<Entity>> nearbyEntities_;
+  std::array<CacheEntry, kInlineCacheCap> inlineCache_{};
+  std::uint8_t inlineCount_ = 0;
+  std::size_t losComputedCount_ = 0;
+  std::unique_ptr<phmap::flat_hash_map<int, bool>> overflowCache_;
+};
+
 /// 记忆值多态容器。
 using MemoryValue =
     std::variant<std::monostate, bool, int, std::int64_t, float, double, Pos,
                  Vec3, std::array<std::int32_t, 4>, std::weak_ptr<Entity>,
-                 std::vector<std::weak_ptr<Entity>>>;
+                 std::vector<std::weak_ptr<Entity>>,
+                 std::shared_ptr<NearestVisibleLivingEntities>>;
 
 /// 带过期时间（TTL）的记忆槽位值，对应原版 `ExpirableValue` 与 `MemorySlot`。
 struct ExpirableValue {
@@ -332,6 +436,9 @@ public:
       return *ptr;
     return std::nullopt;
   }
+
+  std::shared_ptr<NearestVisibleLivingEntities>
+  nearestVisibleLivingEntities() const;
 
   std::int64_t getTimeUntilExpiry(MemoryModuleType type) const;
   bool isMemoryValue(MemoryModuleType type, const MemoryValue &value) const;

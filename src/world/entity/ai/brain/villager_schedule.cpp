@@ -96,32 +96,45 @@ void VillagerHostilesSensor::doTick(World &world, LivingEntity &body) {
   if (!b)
     return;
 
-  const Aabb box = body.boundingBox().inflate(
-      kSensorSearchRadius, kSensorSearchRadius, kSensorSearchRadius);
   std::shared_ptr<Entity> nearestHostile;
-  double bestDistSqr = std::numeric_limits<double>::max();
+  if (const auto visible = b->nearestVisibleLivingEntities()) {
+    nearestHostile = visible->findClosest(world, body, [&](const Entity &e) {
+      if (&e == &body || !e.isLiving() || e.isSpectator())
+        return false;
+      const std::optional<float> acceptableDist =
+          acceptableDistanceFromHostile(e.typeName());
+      if (!acceptableDist.has_value())
+        return false;
+      const double maxDist = static_cast<double>(*acceptableDist);
+      return body.distanceToSqr(e) <= maxDist * maxDist;
+    });
+  } else {
+    const Aabb box = body.boundingBox().inflate(
+        kSensorSearchRadius, kSensorSearchRadius, kSensorSearchRadius);
+    double bestDistSqr = std::numeric_limits<double>::max();
 
-  for (Entity *e : world.entitiesIn(box)) {
-    if (!e || e == &body || e->isRemoved() || !e->isLiving() || !e->isAlive() ||
-        e->isSpectator()) {
-      continue;
-    }
-    const std::optional<float> acceptableDist =
-        acceptableDistanceFromHostile(e->typeName());
-    if (!acceptableDist.has_value())
-      continue;
+    for (Entity *e : world.entitiesIn(box)) {
+      if (!e || e == &body || e->isRemoved() || !e->isLiving() ||
+          !e->isAlive() || e->isSpectator()) {
+        continue;
+      }
+      const std::optional<float> acceptableDist =
+          acceptableDistanceFromHostile(e->typeName());
+      if (!acceptableDist.has_value())
+        continue;
 
-    const double maxDist = static_cast<double>(*acceptableDist);
-    const double dSqr = body.distanceToSqr(*e);
-    if (dSqr > maxDist * maxDist || dSqr >= bestDistSqr)
-      continue;
+      const double maxDist = static_cast<double>(*acceptableDist);
+      const double dSqr = body.distanceToSqr(*e);
+      if (dSqr > maxDist * maxDist || dSqr >= bestDistSqr)
+        continue;
 
-    if (!body.hasLineOfSight(world, *e))
-      continue;
+      if (!body.hasLineOfSight(world, *e))
+        continue;
 
-    if (auto sp = e->weak_from_this().lock()) {
-      bestDistSqr = dSqr;
-      nearestHostile = std::move(sp);
+      if (auto sp = e->weak_from_this().lock()) {
+        bestDistSqr = dSqr;
+        nearestHostile = std::move(sp);
+      }
     }
   }
 
@@ -183,36 +196,42 @@ void VillagerBabiesSensor::doTick(World &world, LivingEntity &body) {
   if (!b)
     return;
 
-  const Aabb box = body.boundingBox().inflate(
-      kSensorSearchRadius, kSensorSearchRadius, kSensorSearchRadius);
-  std::vector<std::shared_ptr<Entity>> babies;
-
-  for (Entity *e : world.entitiesIn(box)) {
-    if (!e || e == &body || e->isRemoved() || !e->isAlive() ||
-        e->isSpectator()) {
-      continue;
-    }
-    if (stripMinecraftNamespace(e->typeName()) != "villager")
-      continue;
-    const auto *mob = dynamic_cast<const Mob *>(e);
-    if (!mob || !mob->isBaby())
-      continue;
-    if (!body.hasLineOfSight(world, *e))
-      continue;
-    if (auto sp = e->weak_from_this().lock())
-      babies.push_back(std::move(sp));
-  }
-
-  std::sort(babies.begin(), babies.end(),
-            [&body](const std::shared_ptr<Entity> &a,
-                    const std::shared_ptr<Entity> &c) {
-              return body.distanceToSqr(*a) < body.distanceToSqr(*c);
-            });
+  const auto isVillagerBaby = [&body](const Entity &e) {
+    if (&e == &body || e.isSpectator())
+      return false;
+    if (stripMinecraftNamespace(e.typeName()) != "villager")
+      return false;
+    const auto *mob = dynamic_cast<const Mob *>(&e);
+    return mob != nullptr && mob->isBaby();
+  };
 
   std::vector<std::weak_ptr<Entity>> weakBabies;
-  weakBabies.reserve(babies.size());
-  for (const auto &sp : babies)
-    weakBabies.emplace_back(sp);
+  if (const auto visible = b->nearestVisibleLivingEntities()) {
+    weakBabies = visible->findAll(world, body, isVillagerBaby);
+  } else {
+    const Aabb box = body.boundingBox().inflate(
+        kSensorSearchRadius, kSensorSearchRadius, kSensorSearchRadius);
+    std::vector<std::shared_ptr<Entity>> babies;
+
+    for (Entity *e : world.entitiesIn(box)) {
+      if (!e || e->isRemoved() || !e->isAlive() || !isVillagerBaby(*e))
+        continue;
+      if (!body.hasLineOfSight(world, *e))
+        continue;
+      if (auto sp = e->weak_from_this().lock())
+        babies.push_back(std::move(sp));
+    }
+
+    std::sort(babies.begin(), babies.end(),
+              [&body](const std::shared_ptr<Entity> &a,
+                      const std::shared_ptr<Entity> &c) {
+                return body.distanceToSqr(*a) < body.distanceToSqr(*c);
+              });
+
+    weakBabies.reserve(babies.size());
+    for (const auto &sp : babies)
+      weakBabies.emplace_back(sp);
+  }
 
   if (weakBabies.empty()) {
     b->eraseMemory(MemoryModuleType::VisibleVillagerBabies);

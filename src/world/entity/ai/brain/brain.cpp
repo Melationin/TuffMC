@@ -13,6 +13,10 @@ bool isEmptyMemoryCollection(const MemoryValue &value) noexcept {
           std::get_if<std::vector<std::weak_ptr<Entity>>>(&value)) {
     return entities->empty();
   }
+  if (const auto *visible =
+          std::get_if<std::shared_ptr<NearestVisibleLivingEntities>>(&value)) {
+    return !(*visible) || (*visible)->empty();
+  }
   return false;
 }
 
@@ -51,6 +55,62 @@ bool memoryValuesEqual(const MemoryValue &a, const MemoryValue &b) noexcept {
 }
 
 } // namespace
+
+std::shared_ptr<NearestVisibleLivingEntities>
+NearestVisibleLivingEntities::emptyInstance() {
+  static const auto kEmpty = std::make_shared<NearestVisibleLivingEntities>();
+  return kEmpty;
+}
+
+bool NearestVisibleLivingEntities::isEntityVisibleCandidate(
+    const Entity &entity) noexcept {
+  return !entity.isRemoved() && entity.isAlive();
+}
+
+bool NearestVisibleLivingEntities::hasLineOfSight(World &world,
+                                                  const LivingEntity &body,
+                                                  const Entity &target) {
+  const int targetId = target.id;
+  for (std::uint8_t i = 0; i < inlineCount_; ++i) {
+    if (inlineCache_[i].id == targetId)
+      return inlineCache_[i].visible;
+  }
+  if (overflowCache_) {
+    if (const auto it = overflowCache_->find(targetId);
+        it != overflowCache_->end()) {
+      return it->second;
+    }
+  }
+
+  // TODO(Wave2): match 26.1 Sensor.isEntityTargetable once TargetingConditions
+  // invisibility/team checks are ported.
+  const bool visible = body.hasLineOfSight(world, target);
+  ++losComputedCount_;
+  if (inlineCount_ < kInlineCacheCap) {
+    inlineCache_[inlineCount_++] = CacheEntry{targetId, visible};
+  } else {
+    if (!overflowCache_)
+      overflowCache_ = std::make_unique<phmap::flat_hash_map<int, bool>>();
+    overflowCache_->emplace(targetId, visible);
+  }
+  return visible;
+}
+
+bool NearestVisibleLivingEntities::contains(World &world,
+                                            const LivingEntity &body,
+                                            const Entity &target) {
+  if (!isEntityVisibleCandidate(target))
+    return false;
+  const std::weak_ptr<const Entity> targetWeak = target.weak_from_this();
+  if (targetWeak.expired())
+    return false;
+  for (const auto &wp : nearbyEntities_) {
+    if (!wp.owner_before(targetWeak) && !targetWeak.owner_before(wp)) {
+      return hasLineOfSight(world, body, target);
+    }
+  }
+  return false;
+}
 
 Sensor::Sensor(int scanRate) : scanRate_(scanRate) {}
 
@@ -202,6 +262,19 @@ std::optional<MemoryValue> Brain::getMemory(MemoryModuleType type) const {
   if (it == memories_.end() || !it->second.hasValue())
     return std::nullopt;
   return it->second.value;
+}
+
+std::shared_ptr<NearestVisibleLivingEntities>
+Brain::nearestVisibleLivingEntities() const {
+  const auto it = memories_.find(MemoryModuleType::NearestVisibleLivingEntities);
+  if (it == memories_.end() || !it->second.hasValue())
+    return nullptr;
+  if (const auto *ptr =
+          std::get_if<std::shared_ptr<NearestVisibleLivingEntities>>(
+              &it->second.value)) {
+    return *ptr;
+  }
+  return nullptr;
 }
 
 std::int64_t Brain::getTimeUntilExpiry(MemoryModuleType type) const {
