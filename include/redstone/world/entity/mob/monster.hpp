@@ -12,6 +12,7 @@ public:
   explicit Monster(std::string_view typeId);
 
   float getWalkTargetValue(World &world, Pos pos) const override;
+  bool shouldDropLoot(const World &world) const override;
 
 protected:
   void registerGoals() override;

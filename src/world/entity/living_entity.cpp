@@ -3,6 +3,8 @@
 
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/level/spawning/spawn_placement.hpp"
+#include "redstone/world/loot/loot_table.hpp"
+#include "redstone/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
 #include <array>
@@ -714,8 +716,11 @@ void LivingEntity::baseTick(World &world) {
     --invulnerableTime;
   if (isDeadOrDying())
     tickDeath(world);
-  if (lastHurtByPlayerMemoryTime_ > 0)
+  if (lastHurtByPlayerMemoryTime_ > 0) {
     --lastHurtByPlayerMemoryTime_;
+    if (lastHurtByPlayerMemoryTime_ == 0)
+      lastHurtByPlayer_.reset();
+  }
   if (auto hurtByMob = lastHurtByMob()) {
     if (!hurtByMob->isAlive() || tickCount - lastHurtByMobTimestamp_ > 100)
       lastHurtByMob_.reset();
@@ -735,9 +740,107 @@ void LivingEntity::tickDeath(World &world) {
     discard();
 }
 
+bool LivingEntity::shouldDropLoot(const World &world) const {
+  return !isBaby() && world.mobDropsEnabled;
+}
+
+std::string LivingEntity::getLootTableId() const {
+  std::string_view typeId = typeName();
+  if (typeId.starts_with("minecraft:"))
+    typeId.remove_prefix(10);
+  if (typeId.empty())
+    return {};
+  return "minecraft:entities/" + std::string(typeId);
+}
+
+void LivingEntity::dropAllDeathLoot(World &world, const DamageSource &source) {
+  const bool playerKilled = lastHurtByPlayerMemoryTime_ > 0;
+  if (shouldDropLoot(world)) {
+    dropFromLootTable(world, source, playerKilled);
+    dropCustomDeathLoot(world, source, playerKilled);
+  }
+  // TODO: LivingEntity::dropEquipment / dropExperience once ExperienceOrb is modeled.
+}
+
+void LivingEntity::dropFromLootTable(World &world, const DamageSource &source,
+                                     bool playerKilled) {
+  const std::string lootTableId = getLootTableId();
+  if (lootTableId.empty())
+    return;
+  dropFromLootTable(world, source, playerKilled, lootTableId);
+}
+
+void LivingEntity::dropFromLootTable(
+    World &world, const DamageSource &source, bool playerKilled,
+    std::string_view lootTableId,
+    const std::function<void(ItemStack)> &dropConsumer) {
+  const LootTable *table = defaultLootTableRegistry().find(lootTableId);
+  if (!table)
+    return;
+
+  LootParams params;
+  params.world = &world;
+  params.origin = position;
+  params.thisEntity = this;
+  params.damageSource = &source;
+  params.attackingEntity = source.causingEntity;
+  params.directAttackingEntity = source.directEntity;
+  if (playerKilled) {
+    auto killer = lastHurtByPlayer();
+    if (killer) {
+      params.lastDamagePlayer = killer.get();
+    } else if (source.causingEntity && source.causingEntity->isPlayer()) {
+      params.lastDamagePlayer = source.causingEntity;
+    }
+    if (auto *killerLiving =
+            dynamic_cast<LivingEntity *>(params.lastDamagePlayer)) {
+      params.luck = static_cast<float>(
+          killerLiving->attributes().getValue(AttributeId::Luck));
+    }
+  }
+
+  for (auto &stack : table->getRandomItems(params)) {
+    if (stack.empty())
+      continue;
+    if (dropConsumer)
+      dropConsumer(std::move(stack));
+    else
+      spawnAtLocation(world, stack);
+  }
+}
+
+void LivingEntity::dropFromShearingLootTable(
+    World &world, std::string_view lootTableId, const ItemStack &tool,
+    const std::function<void(ItemStack)> &dropConsumer) {
+  const LootTable *table = defaultLootTableRegistry().find(lootTableId);
+  if (!table)
+    return;
+
+  LootParams params;
+  params.world = &world;
+  params.origin = position;
+  params.thisEntity = this;
+  params.tool = &tool;
+
+  for (auto &stack : table->getRandomItems(params)) {
+    if (stack.empty())
+      continue;
+    if (dropConsumer)
+      dropConsumer(std::move(stack));
+    else
+      spawnAtLocation(world, stack);
+  }
+}
+
 void LivingEntity::die(World &world, const DamageSource &source) {
-  (void)world;
-  (void)source;
+  if (dead_)
+    return;
+  dead_ = true;
+  // TODO(LT-4): Mooshroom/Bogged shearing (mob types not yet modeled) and
+  // Charged Creeper skull drops (`minecraft:charged_creeper/*`, requires tracking
+  // explosion source as a powered Creeper before `canDropMobsSkull` + drop).
+  if (!isRemoved())
+    dropAllDeathLoot(world, source);
 }
 
 void LivingEntity::tickEffects(World &world) {
@@ -1198,8 +1301,10 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
   }
 
   if (source.causingEntity) {
-    if (source.causingEntity->isPlayer())
+    if (source.causingEntity->isPlayer()) {
+      lastHurtByPlayer_ = source.causingEntity->weak_from_this();
       lastHurtByPlayerMemoryTime_ = 100;
+    }
     if (source.causingEntity->isLiving()) {
       if (auto attacker = std::dynamic_pointer_cast<LivingEntity>(
               source.causingEntity->weak_from_this().lock())) {

@@ -57,6 +57,10 @@ float Monster::getWalkTargetValue(World &world, Pos pos) const {
   return 0.5f - static_cast<float>(*brightness) / 15.0f;
 }
 
+bool Monster::shouldDropLoot(const World &world) const {
+  return world.mobDropsEnabled;
+}
+
 void Monster::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(2, std::make_unique<MeleeAttackGoal>(*this, 1.0, false));

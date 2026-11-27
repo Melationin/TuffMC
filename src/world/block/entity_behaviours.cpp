@@ -152,8 +152,9 @@ void pointedDripstoneProjectileHit(World &world, const BlockState &state,
                                    Projectile &projectile) {
   if (dynamic_cast<ThrownTrident *>(&projectile) &&
       projectile.deltaMovement.length() > 0.6) {
-    for (const auto &drop : blockDrops(state))
-      world.spawnItem(hit.pos, drop.id, drop.count);
+    BlockLootOptions opts;
+    opts.breaker = &projectile;
+    world.dropBlockLoot(hit.pos, state, opts);
     world.setBlock(hit.pos, airState(), 3);
   }
 }
@@ -161,8 +162,11 @@ void pointedDripstoneProjectileHit(World &world, const BlockState &state,
 // ---- onExplosionHit ----
 void defaultExplosionDestroy(World &world, Pos pos, const BlockState &state,
                              const ExplosionHitContext &ctx) {
-  if (ctx.onDrop) {
-    for (const auto &drop : blockDrops(state))
+  if (ctx.onDrop && world.blockDropsEnabled) {
+    BlockLootOptions opts;
+    opts.breaker = ctx.sourceEntity;
+    opts.explosionRadius = ctx.explosionRadius;
+    for (const auto &drop : world.evaluateBlockLoot(pos, state, opts))
       ctx.onDrop(ctx.dropUserData, pos, drop);
   }
   world.setBlock(pos, airState(), 3);

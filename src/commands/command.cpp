@@ -965,6 +965,13 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
               &World::waterSourceConversion);
   addBoolRule("lava_source_conversion", &WorldGameRules::lavaSourceConversion,
               &World::lavaSourceConversion);
+  addBoolRule("block_drops", &WorldGameRules::blockDrops,
+              &World::blockDropsEnabled);
+  addBoolRule("mob_drops", &WorldGameRules::mobDrops,
+              &World::mobDropsEnabled);
+  addBoolRule("block_explosion_drop_decay",
+              &WorldGameRules::blockExplosionDropDecay,
+              &World::blockExplosionDropDecay);
 
   const auto addIntRule = [&](const char *name, int WorldGameRules::*rulesField,
                               int World::*worldField, int minVal, int maxVal,

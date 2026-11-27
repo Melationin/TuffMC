@@ -621,6 +621,8 @@ enum class ExplosionBlockInteraction : std::uint8_t {
 // 避免在爆炸热路径的每个方块上分配 `std::function`。
 struct ExplosionHitContext {
   ExplosionBlockInteraction interaction = ExplosionBlockInteraction::Destroy;
+  std::optional<float> explosionRadius;
+  Entity *sourceEntity = nullptr;
   void *dropUserData = nullptr;
   void (*onDrop)(void *userData, Pos pos, const ItemStack &stack) = nullptr;
 };

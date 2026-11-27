@@ -439,7 +439,7 @@ public:
   int getAge() const noexcept { return age; }
   /// 对应 AgeableMob.setAge：跨过 0 时刷新幼体标记与碰撞箱（由支持幼体的子类覆写）。
   virtual void setAge(int newAge);
-  bool isBaby() const noexcept { return age < 0; }
+  bool isBaby() const noexcept override { return age < 0; }
   virtual void setBaby(bool baby);
   int getSize() const noexcept { return size; }
   /// 对应 Slime.setSize(size, updateHealth)：同步尺寸、生命与岩浆怪的护甲（由 Slime/MagmaCube 覆写）。

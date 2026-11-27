@@ -314,9 +314,11 @@ bool SnowGolem::interact(World &world, ServerPlayer &player) {
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
   if (!held.empty() && held.id == "minecraft:shears" && isAlive() &&
       hasPumpkin()) {
+    dropFromShearingLootTable(
+        world, "minecraft:shearing/snow_golem", held, [&](ItemStack drop) {
+          world.spawnItemAt(position + Vec3{0.0, eyeHeight(), 0.0}, drop);
+        });
     setPumpkin(false);
-    world.spawnItemAt(position + Vec3{0.0, eyeHeight(), 0.0},
-                      "minecraft:carved_pumpkin", 1);
     ItemStack updated = held;
     updated.hurtAndBreak(1, player.creative);
     player.setItemSlot(EquipmentSlot::MainHand, std::move(updated));

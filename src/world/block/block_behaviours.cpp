@@ -119,8 +119,7 @@ struct WorldBehaviours {
                                       const BlockState &state, bool) {
     const Pos q = p.relative(opposite(directionOf(state)));
     if (fittingBase(state, world.getBlock(q))) {
-      for (const auto &drop : blockDrops(world.getBlock(q)))
-        world.spawnItem(q, drop.id, drop.count);
+      world.dropBlockLoot(q, world.getBlock(q));
       world.setBlock(q, airState(), 3);
     }
   }
@@ -641,8 +640,7 @@ struct WorldBehaviours {
 
   static void chorusPlantTick(World &world, Pos pos, const BlockState &) {
     if (!chorusPlantCanSurvive(world, pos)) {
-      for (const auto &drop : blockDrops(world.getBlock(pos)))
-        world.spawnItem(pos, drop.id, drop.count);
+      world.dropBlockLoot(pos, world.getBlock(pos));
       world.removeBlock(pos, false);
     }
   }

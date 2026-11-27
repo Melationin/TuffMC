@@ -860,6 +860,48 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     static_assert(GlowSquid::kDataDarkTicksRemainingId == 18);
     static_assert(Witch::kDataUsingItem == 17);
   }
+
+  // 6. Survival player_action block break obeys requiresCorrectToolForDrops & Silk Touch
+  {
+    auto clearHotbar0 = [&]() {
+      net::Writer pkt;
+      pkt.i16(36);
+      pkt.varInt(0);
+      session.receive(net::frame(creativeSlotId, pkt.data));
+    };
+    world.setBlock({6, 64, 6}, Blocks::DIAMOND_ORE.defaultState(), 3);
+    world.setBlock({7, 64, 6}, Blocks::DIAMOND_ORE.defaultState(), 3);
+    clearHotbar0();
+    session.playerEntity()->creative = false;
+    session.playerEntity()->setItemSlot(EquipmentSlot::MainHand, ItemStack{});
+    const std::size_t beforeBare = world.entities.size();
+
+    net::Writer brkBare;
+    brkBare.varInt(0);
+    brkBare.position({6, 64, 6});
+    brkBare.u8(1);
+    brkBare.varInt(20);
+    session.receive(net::frame(playerActionId, brkBare.data));
+    CHECK(world.getBlock({6, 64, 6}).isAir());
+    CHECK(world.entities.size() == beforeBare);
+
+    ItemStack silkPick = withItemEnchantment(
+        itemStack("minecraft:diamond_pickaxe", 1), "minecraft:silk_touch", 1);
+    session.playerEntity()->setItemSlot(EquipmentSlot::MainHand, silkPick);
+    net::Writer brkSilk;
+    brkSilk.varInt(2); // STOP_DESTROY_BLOCK
+    brkSilk.position({7, 64, 6});
+    brkSilk.u8(1);
+    brkSilk.varInt(21);
+    session.receive(net::frame(playerActionId, brkSilk.data));
+    CHECK(world.getBlock({7, 64, 6}).isAir());
+    CHECK(world.entities.size() == beforeBare + 1);
+    const auto *dropEnt =
+        dynamic_cast<const ItemEntity *>(world.entities.back().get());
+    CHECK(dropEnt != nullptr && dropEnt->item.id == "minecraft:diamond_ore" &&
+          dropEnt->item.count == 1);
+    session.playerEntity()->creative = true;
+  }
 }
 #endif
 

@@ -368,7 +368,7 @@ void addExplosionStack(std::vector<ExplosionStack> &stacks,
                        const ItemStack &input, Pos pos) {
   ItemStack remaining = input;
   for (auto &entry : stacks) {
-    if (entry.stack.id != remaining.id)
+    if (!entry.stack.isSameItemSameComponents(remaining))
       continue;
     if (entry.stack.count + remaining.count > entry.stack.maxStackSize())
       continue;
@@ -612,6 +612,9 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
   std::vector<ExplosionStack> stacks;
   ExplosionHitContext destroyCtx;
   destroyCtx.interaction = ExplosionBlockInteraction::Destroy;
+  if (blockExplosionDropDecay)
+    destroyCtx.explosionRadius = radius;
+  destroyCtx.sourceEntity = source;
   destroyCtx.dropUserData = &stacks;
   destroyCtx.onDrop = [](void *ud, Pos p, const ItemStack &drop) {
     addExplosionStack(*static_cast<std::vector<ExplosionStack> *>(ud), drop, p);
@@ -626,7 +629,7 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
     state.block().onExplosionHit(*this, pos, state, destroyCtx);
   }
   for (const auto &entry : stacks)
-    spawnItem(entry.pos, entry.stack.id, entry.stack.count);
+    spawnItem(entry.pos, entry.stack);
   if (fire) {
     for (const Pos pos : toBlow) {
       if (random.nextInt(3) == 0 && getBlock(pos).isAir() &&

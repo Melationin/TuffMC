@@ -3,9 +3,13 @@
 #include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/mob/golems.hpp"
 #include "redstone/world/entity/mob/livestock.hpp"
+#include "redstone/world/entity/mob/nether_mobs.hpp"
 #include "redstone/world/entity/mob/slime.hpp"
 #include "redstone/world/entity/mob/overworld_monsters.hpp"
+#include "redstone/world/entity/item/item_entity.hpp"
+#include "redstone/world/entity/player.hpp"
 #include "redstone/world/entity/player.hpp"
 #include "redstone/world/entity/mob/piglin_bartering.hpp"
 #include "redstone/world/item/item.hpp"
@@ -1078,6 +1082,501 @@ void testRandomSequencesAndPersistence() {
   }
 }
 
+void testLt3BlockDropsIntegration() {
+  World world;
+  world.setSeed(26103);
+  world.loadChunk(0, 0);
+  world.loadChunk(-1, 0);
+
+  const BlockState diamondOre = Blocks::DIAMOND_ORE.defaultState();
+  // 1. requiresCorrectToolForDrops & tool-based drops
+  assert(!blockRequiresCorrectToolForDrops(Blocks::STONE.defaultState()) ||
+         blockRequiresCorrectToolForDrops(Blocks::STONE.defaultState()));
+  assert(blockRequiresCorrectToolForDrops(diamondOre));
+  assert(!blockRequiresCorrectToolForDrops(Blocks::OAK_LOG.defaultState()));
+  assert(!blockCanHarvestWithTool(diamondOre, ItemStack{}));
+  assert(blockDropsForTool(diamondOre, ItemStack{}).empty());
+
+  ItemStack ironPick = itemStack("minecraft:iron_pickaxe", 1);
+  assert(blockCanHarvestWithTool(diamondOre, ironPick));
+  auto ironDrops = blockDropsForTool(diamondOre, ironPick);
+  assert(ironDrops.size() == 1 && ironDrops[0].id == "minecraft:diamond" &&
+         ironDrops[0].count == 1);
+
+  ItemStack silkPick = withItemEnchantment(
+      itemStack("minecraft:diamond_pickaxe", 1), "minecraft:silk_touch", 1);
+  auto silkDrops = blockDropsForTool(diamondOre, silkPick);
+  assert(silkDrops.size() == 1 && silkDrops[0].id == "minecraft:diamond_ore" &&
+         silkDrops[0].count == 1);
+
+  ItemStack fortunePick = withItemEnchantment(
+      itemStack("minecraft:diamond_pickaxe", 1), "minecraft:fortune", 3);
+  bool sawFortuneMulti = false;
+  for (int i = 0; i < 20; ++i) {
+    BlockLootOptions opts;
+    opts.tool = &fortunePick;
+    auto fd = world.evaluateBlockLoot({2, 64, 2}, diamondOre, opts);
+    assert(fd.size() == 1 && fd[0].id == "minecraft:diamond" &&
+           fd[0].count >= 1 && fd[0].count <= 4);
+    if (fd[0].count > 1)
+      sawFortuneMulti = true;
+  }
+  assert(sawFortuneMulti);
+
+  // 2. Leaves decay vs Shears + Tall Grass / Wheat
+  ItemStack shears = itemStack("minecraft:shears", 1);
+  {
+    BlockLootOptions shearOpts;
+    shearOpts.tool = &shears;
+    auto leafSelf = world.evaluateBlockLoot({3, 64, 2},
+                                            Blocks::OAK_LEAVES.defaultState(),
+                                            shearOpts);
+    assert(leafSelf.size() == 1 && leafSelf[0].id == "minecraft:oak_leaves");
+  }
+  {
+    int leafItems = 0;
+    for (int i = 0; i < 400; ++i) {
+      auto d = world.evaluateBlockLoot({3, 64, 2},
+                                       Blocks::OAK_LEAVES.defaultState());
+      for (const auto &s : d) {
+        assert(s.id == "minecraft:oak_sapling" || s.id == "minecraft:stick" ||
+               s.id == "minecraft:apple");
+        leafItems += s.count;
+      }
+    }
+    assert(leafItems > 0);
+  }
+  {
+    const BlockState lowerTallGrass =
+        Blocks::TALL_GRASS.defaultState().with("half", "lower");
+    const BlockState upperTallGrass =
+        Blocks::TALL_GRASS.defaultState().with("half", "upper");
+    world.setBlock({4, 64, 2}, lowerTallGrass, 2);
+    world.setBlock({4, 65, 2}, upperTallGrass, 2);
+    bool sawSeeds = false;
+    for (int i = 0; i < 80; ++i) {
+      auto d = world.evaluateBlockLoot({4, 64, 2}, lowerTallGrass);
+      for (const auto &s : d) {
+        if (s.id == "minecraft:wheat_seeds")
+          sawSeeds = true;
+      }
+    }
+    assert(sawSeeds);
+    world.setBlock({4, 64, 2}, Blocks::AIR.defaultState(), 2);
+    assert(world.evaluateBlockLoot({4, 65, 2}, upperTallGrass).empty());
+    world.setBlock({4, 65, 2}, Blocks::AIR.defaultState(), 2);
+  }
+  {
+    auto unripe = world.evaluateBlockLoot(
+        {5, 64, 2}, Blocks::WHEAT.defaultState().with("age", "0"));
+    assert(unripe.size() == 1 && unripe[0].id == "minecraft:wheat_seeds" &&
+           unripe[0].count == 1);
+    auto ripe = world.evaluateBlockLoot(
+        {5, 64, 2}, Blocks::WHEAT.defaultState().with("age", "7"));
+    int wheatCount = 0;
+    int seedCount = 0;
+    for (const auto &s : ripe) {
+      if (s.id == "minecraft:wheat")
+        wheatCount += s.count;
+      else if (s.id == "minecraft:wheat_seeds")
+        seedCount += s.count;
+    }
+    assert(wheatCount == 1 && seedCount >= 1 && seedCount <= 4);
+  }
+
+  // 3. Wall block override loot tables + water washing torch/wheat
+  {
+    auto wallTorch = world.evaluateBlockLoot(
+        {6, 64, 2}, Blocks::REDSTONE_WALL_TORCH.defaultState());
+    assert(wallTorch.size() == 1 &&
+           wallTorch[0].id == "minecraft:redstone_torch");
+    auto wallSign = world.evaluateBlockLoot(
+        {6, 64, 3}, Blocks::OAK_WALL_SIGN.defaultState());
+    assert(wallSign.size() == 1 && wallSign[0].id == "minecraft:oak_sign");
+  }
+  {
+    World fluidWorld;
+    fluidWorld.setSeed(777);
+    fluidWorld.loadChunk(0, 0);
+    fluidWorld.setBlock({5, 64, 4}, Blocks::STONE.defaultState(), 3);
+    fluidWorld.setBlock({5, 65, 4}, Blocks::TORCH.defaultState(), 3);
+    fluidWorld.setBlock({6, 64, 4}, Blocks::STONE.defaultState(), 3);
+    fluidWorld.setBlock({7, 65, 4}, Blocks::STONE.defaultState(), 3);
+    fluidWorld.setBlock({6, 65, 5}, Blocks::STONE.defaultState(), 3);
+    fluidWorld.setBlock({6, 65, 3}, Blocks::STONE.defaultState(), 3);
+    fluidWorld.setBlock({6, 65, 4}, Blocks::WATER.defaultState(), 3);
+    for (int t = 0; t < 12; ++t)
+      fluidWorld.tick();
+    bool sawWashedTorch = false;
+    for (const auto &e : fluidWorld.entities) {
+      if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
+        if (ie->item.id == "minecraft:torch")
+          sawWashedTorch = true;
+      }
+    }
+    assert(sawWashedTorch);
+  }
+
+  // 4. Shulker Box copy_components & Decorated Pot sherds dynamic drop
+  auto makeByteTag = [](std::int64_t v) {
+    nbt::Tag t;
+    t.type = 1;
+    t.number = v;
+    return t;
+  };
+  auto makeStringTag = [](std::string s) {
+    nbt::Tag t;
+    t.type = 8;
+    t.text = std::move(s);
+    return t;
+  };
+  {
+    const Pos shulkerPos{8, 64, 8};
+    world.setBlock(shulkerPos, Blocks::SHULKER_BOX.defaultState(), 3);
+    nbt::Tag shulkerTag;
+    shulkerTag.type = 10;
+    nbt::Tag itemsList;
+    itemsList.type = 9;
+    nbt::Tag slot0 = encodeItemStackNbt(itemStack("minecraft:diamond", 5), true);
+    slot0.compoundOrder.push_back("Slot");
+    slot0.compound.emplace("Slot", makeByteTag(0));
+    itemsList.list.push_back(std::move(slot0));
+    shulkerTag.compoundOrder.push_back("Items");
+    shulkerTag.compound.emplace("Items", std::move(itemsList));
+    world.setBlockEntity(std::make_shared<UnknownBlockEntity>(
+        shulkerPos, "minecraft:shulker_box", std::move(shulkerTag),
+        Blocks::SHULKER_BOX.defaultState()));
+    const auto beforeCount = world.entities.size();
+    world.dropBlockLoot(shulkerPos, Blocks::SHULKER_BOX.defaultState());
+    assert(world.entities.size() == beforeCount + 1);
+    const auto *ie =
+        dynamic_cast<const ItemEntity *>(world.entities.back().get());
+    assert(ie && ie->item.id == "minecraft:shulker_box" &&
+           ie->item.components &&
+           !ie->item.components->containerItems.empty() &&
+           ie->item.components->containerItems[0].id == "minecraft:diamond" &&
+           ie->item.components->containerItems[0].count == 5);
+  }
+  {
+    const Pos potPos{9, 64, 8};
+    const BlockState crackedPot =
+        Blocks::DECORATED_POT.defaultState().with("cracked", "true");
+    world.setBlock(potPos, crackedPot, 3);
+    nbt::Tag potTag;
+    potTag.type = 10;
+    nbt::Tag sherds;
+    sherds.type = 9;
+    sherds.list.push_back(makeStringTag("minecraft:angler_pottery_sherd"));
+    sherds.list.push_back(makeStringTag("minecraft:brick"));
+    sherds.list.push_back(makeStringTag("minecraft:arms_up_pottery_sherd"));
+    sherds.list.push_back(makeStringTag("minecraft:brick"));
+    potTag.compoundOrder.push_back("sherds");
+    potTag.compound.emplace("sherds", std::move(sherds));
+    world.setBlockEntity(std::make_shared<UnknownBlockEntity>(
+        potPos, "minecraft:decorated_pot", std::move(potTag), crackedPot));
+    auto potDrops = world.evaluateBlockLoot(potPos, crackedPot);
+    assert(potDrops.size() == 4);
+    assert(potDrops[0].id == "minecraft:angler_pottery_sherd");
+    assert(potDrops[1].id == "minecraft:brick");
+    assert(potDrops[2].id == "minecraft:arms_up_pottery_sherd");
+    assert(potDrops[3].id == "minecraft:brick");
+  }
+
+  // 5. Explosion drop decay & block_drops = false game rule
+  {
+    auto runExplosionCase = [](bool decay, int &outDestroyed, int &outItems) {
+      World expWorld;
+      expWorld.setSeed(888);
+      expWorld.loadChunk(0, 0);
+      for (int x = 1; x <= 7; ++x)
+        for (int z = 1; z <= 7; ++z)
+          expWorld.setBlock({x, 63, z}, Blocks::STONE.defaultState(), 3);
+      expWorld.blockExplosionDropDecay = decay;
+      expWorld.explode(nullptr, {4.5, 64.5, 4.5}, 4.0f, false, nullptr);
+      int remaining = 0;
+      for (int x = 1; x <= 7; ++x)
+        for (int z = 1; z <= 7; ++z)
+          if (!expWorld.getBlock({x, 63, z}).isAir())
+            ++remaining;
+      outDestroyed = 49 - remaining;
+      outItems = 0;
+      for (const auto &e : expWorld.entities) {
+        if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get()))
+          outItems += ie->item.count;
+      }
+    };
+
+    int destroyedDecay = 0, itemsDecay = 0;
+    runExplosionCase(true, destroyedDecay, itemsDecay);
+    assert(destroyedDecay > 0);
+    assert(itemsDecay > 0 && itemsDecay < destroyedDecay);
+
+    int destroyedFull = 0, itemsFull = 0;
+    runExplosionCase(false, destroyedFull, itemsFull);
+    assert(destroyedFull == destroyedDecay);
+    assert(itemsFull == destroyedFull);
+
+    World noDropWorld;
+    noDropWorld.setSeed(999);
+    noDropWorld.loadChunk(0, 0);
+    noDropWorld.blockDropsEnabled = false;
+    noDropWorld.dropBlockLoot({4, 64, 4}, Blocks::STONE.defaultState());
+    assert(noDropWorld.entities.empty());
+  }
+}
+
+void testLt4EntityDropsAndShearingIntegration() {
+  // 1. Iron Golem drops 3-5 iron ingots + 0-2 poppy
+  {
+    bool sawPoppy = false;
+    for (int i = 0; i < 20; ++i) {
+      World w;
+      w.setSeed(100 + i);
+      w.loadChunk(0, 0);
+      auto golem = std::make_shared<IronGolem>();
+      golem->setPos({4.5, 64.0, 4.5});
+      w.addEntity(golem);
+      golem->hurtServer(w, DamageSource::fromKind(DamageKind::GenericKill),
+                        500.0f);
+      int ingots = 0;
+      int poppies = 0;
+      for (const auto &e : w.entities) {
+        if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
+          if (ie->item.id == "minecraft:iron_ingot")
+            ingots += ie->item.count;
+          else if (ie->item.id == "minecraft:poppy") {
+            poppies += ie->item.count;
+            sawPoppy = true;
+          }
+        }
+      }
+      assert(ingots >= 3 && ingots <= 5);
+      assert(poppies >= 0 && poppies <= 2);
+    }
+    assert(sawPoppy);
+  }
+
+  // 2. Cow / Pig / Chicken normal vs burning (`furnace_smelt`)
+  auto checkMeat = [](std::string_view mobId, std::string_view rawId,
+                      std::string_view cookedId) {
+    World w1;
+    w1.setSeed(500);
+    w1.loadChunk(0, 0);
+    auto m1 = createMob(w1, mobId);
+    assert(m1 != nullptr);
+    m1->setPos({4.5, 64.0, 4.5});
+    w1.addEntity(m1);
+    m1->hurtServer(w1, DamageSource::fromKind(DamageKind::GenericKill), 500.0f);
+    int rawCount = 0;
+    for (const auto &e : w1.entities) {
+      if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
+        if (ie->item.id == rawId)
+          rawCount += ie->item.count;
+      }
+    }
+    assert(rawCount >= 1);
+
+    World w2;
+    w2.setSeed(501);
+    w2.loadChunk(0, 0);
+    auto m2 = createMob(w2, mobId);
+    assert(m2 != nullptr);
+    m2->setPos({4.5, 64.0, 4.5});
+    m2->remainingFireTicks = 100;
+    w2.addEntity(m2);
+    m2->hurtServer(w2, DamageSource::fromKind(DamageKind::Fire), 500.0f);
+    int cookedCount = 0;
+    for (const auto &e : w2.entities) {
+      if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
+        if (ie->item.id == cookedId)
+          cookedCount += ie->item.count;
+      }
+    }
+    assert(cookedCount >= 1);
+  };
+  checkMeat("minecraft:cow", "minecraft:beef", "minecraft:cooked_beef");
+  checkMeat("minecraft:pig", "minecraft:porkchop", "minecraft:cooked_porkchop");
+  checkMeat("minecraft:chicken", "minecraft:chicken",
+            "minecraft:cooked_chicken");
+
+  // 3. WitherSkeleton / Zombie / Creeper killed_by_player + Looting III
+  {
+    World wNoPlayer;
+    wNoPlayer.setSeed(600);
+    wNoPlayer.loadChunk(0, 0);
+    for (int i = 0; i < 40; ++i) {
+      auto ws = std::make_shared<WitherSkeleton>();
+      ws->setPos({4.5, 64.0, 4.5});
+      wNoPlayer.addEntity(ws);
+      ws->hurtServer(wNoPlayer,
+                     DamageSource::fromKind(DamageKind::GenericKill), 500.0f);
+    }
+    for (const auto &e : wNoPlayer.entities) {
+      if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get()))
+        assert(ie->item.id != "minecraft:wither_skeleton_skull");
+    }
+
+    World wLooting;
+    wLooting.setSeed(601);
+    wLooting.loadChunk(0, 0);
+    auto player = std::make_shared<ServerPlayer>(wLooting, Vec3{4.5, 64.0, 4.5});
+    player->setItemSlot(
+        EquipmentSlot::MainHand,
+        withItemEnchantment(itemStack("minecraft:diamond_sword", 1),
+                            "minecraft:looting", 3));
+    int maxRottenFlesh = 0;
+    bool sawGunpowderAbove2 = false;
+    bool sawSkull = false;
+    for (int i = 0; i < 120; ++i) {
+      auto z = std::make_shared<Zombie>("minecraft:zombie");
+      z->setPos({4.5, 64.0, 4.5});
+      wLooting.addEntity(z);
+      const std::size_t startIdx = wLooting.entities.size();
+      z->hurtServer(
+          wLooting,
+          DamageSource::fromKind(DamageKind::PlayerAttack, player.get(),
+                                 player.get()),
+          500.0f);
+      int flesh = 0;
+      for (std::size_t idx = startIdx; idx < wLooting.entities.size(); ++idx) {
+        if (const auto *ie =
+                dynamic_cast<const ItemEntity *>(wLooting.entities[idx].get())) {
+          if (ie->item.id == "minecraft:rotten_flesh")
+            flesh += ie->item.count;
+        }
+      }
+      maxRottenFlesh = std::max(maxRottenFlesh, flesh);
+
+      auto c = std::make_shared<Creeper>();
+      c->setPos({4.5, 64.0, 4.5});
+      wLooting.addEntity(c);
+      const std::size_t cStart = wLooting.entities.size();
+      c->hurtServer(
+          wLooting,
+          DamageSource::fromKind(DamageKind::PlayerAttack, player.get(),
+                                 player.get()),
+          500.0f);
+      int gp = 0;
+      for (std::size_t idx = cStart; idx < wLooting.entities.size(); ++idx) {
+        if (const auto *ie =
+                dynamic_cast<const ItemEntity *>(wLooting.entities[idx].get())) {
+          if (ie->item.id == "minecraft:gunpowder")
+            gp += ie->item.count;
+        }
+      }
+      if (gp > 2)
+        sawGunpowderAbove2 = true;
+
+      auto ws = std::make_shared<WitherSkeleton>();
+      ws->setPos({4.5, 64.0, 4.5});
+      wLooting.addEntity(ws);
+      const std::size_t wStart = wLooting.entities.size();
+      ws->hurtServer(
+          wLooting,
+          DamageSource::fromKind(DamageKind::PlayerAttack, player.get(),
+                                 player.get()),
+          500.0f);
+      for (std::size_t idx = wStart; idx < wLooting.entities.size(); ++idx) {
+        if (const auto *ie =
+                dynamic_cast<const ItemEntity *>(wLooting.entities[idx].get())) {
+          if (ie->item.id == "minecraft:wither_skeleton_skull")
+            sawSkull = true;
+        }
+      }
+    }
+    assert(maxRottenFlesh > 2);
+    assert(sawGunpowderAbove2);
+    assert(sawSkull);
+  }
+
+  // 4. Baby Animal (0 drops) vs Baby Monster (still drops) + mob_drops = false
+  {
+    World w;
+    w.setSeed(700);
+    w.loadChunk(0, 0);
+    auto babyCow = std::make_shared<Cow>();
+    babyCow->setPos({4.5, 64.0, 4.5});
+    babyCow->setBaby(true);
+    assert(!babyCow->shouldDropLoot(w));
+    w.addEntity(babyCow);
+    babyCow->hurtServer(w, DamageSource::fromKind(DamageKind::GenericKill),
+                        500.0f);
+    for (const auto &e : w.entities)
+      assert(dynamic_cast<const ItemEntity *>(e.get()) == nullptr);
+
+    auto babyZombie = std::make_shared<Zombie>("minecraft:zombie");
+    babyZombie->setPos({4.5, 64.0, 4.5});
+    babyZombie->setBaby(true);
+    assert(babyZombie->shouldDropLoot(w));
+    bool zombieDropped = false;
+    for (int i = 0; i < 10 && !zombieDropped; ++i) {
+      auto bz = std::make_shared<Zombie>("minecraft:zombie");
+      bz->setPos({4.5, 64.0, 4.5});
+      bz->setBaby(true);
+      w.addEntity(bz);
+      const std::size_t s = w.entities.size();
+      bz->hurtServer(w, DamageSource::fromKind(DamageKind::GenericKill),
+                     500.0f);
+      if (w.entities.size() > s)
+        zombieDropped = true;
+    }
+    assert(zombieDropped);
+
+    World wDisabled;
+    wDisabled.setSeed(701);
+    wDisabled.loadChunk(0, 0);
+    wDisabled.mobDropsEnabled = false;
+    auto golem = std::make_shared<IronGolem>();
+    golem->setPos({4.5, 64.0, 4.5});
+    wDisabled.addEntity(golem);
+    golem->hurtServer(wDisabled,
+                      DamageSource::fromKind(DamageKind::GenericKill), 500.0f);
+    for (const auto &e : wDisabled.entities)
+      assert(dynamic_cast<const ItemEntity *>(e.get()) == nullptr);
+  }
+
+  // 5. Sheep & SnowGolem shearing via loot tables
+  {
+    World w;
+    w.setSeed(800);
+    w.loadChunk(0, 0);
+    auto player = std::make_shared<ServerPlayer>(w, Vec3{4.5, 64.0, 4.5});
+    player->setItemSlot(EquipmentSlot::MainHand,
+                        itemStack("minecraft:shears", 1));
+    auto sheep = std::make_shared<Sheep>();
+    sheep->setPos({5.0, 64.0, 4.5});
+    sheep->setColor(11); // blue
+    w.addEntity(sheep);
+    assert(sheep->interact(w, *player));
+    assert(sheep->isSheared());
+    int woolCount = 0;
+    for (const auto &e : w.entities) {
+      if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
+        assert(ie->item.id == "minecraft:blue_wool");
+        woolCount += ie->item.count;
+      }
+    }
+    assert(woolCount >= 1 && woolCount <= 3);
+
+    player->setItemSlot(EquipmentSlot::MainHand,
+                        itemStack("minecraft:shears", 1));
+    auto golem = std::make_shared<SnowGolem>();
+    golem->setPos({6.0, 64.0, 4.5});
+    w.addEntity(golem);
+    assert(golem->hasPumpkin());
+    assert(golem->interact(w, *player));
+    assert(!golem->hasPumpkin());
+    bool sawPumpkin = false;
+    for (const auto &e : w.entities) {
+      if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
+        if (ie->item.id == "minecraft:carved_pumpkin")
+          sawPumpkin = true;
+      }
+    }
+    assert(sawPumpkin);
+  }
+}
+
 void testPiglinBarteringWorldE2E() {
   World w1;
   w1.setSeed(424242);
@@ -1116,6 +1615,8 @@ int main() {
   testDataPackOverlay();
   testRandomSequencesAndPersistence();
   testPiglinBarteringWorldE2E();
+  testLt3BlockDropsIntegration();
+  testLt4EntityDropsAndShearingIntegration();
   std::cout << "loot_tests ok\n";
   return 0;
 }

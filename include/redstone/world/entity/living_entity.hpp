@@ -225,11 +225,46 @@ public:
     lastHurtByMobTimestamp_ = tickCount;
   }
   int lastHurtByMobTimestamp() const noexcept { return lastHurtByMobTimestamp_; }
+  std::shared_ptr<Entity> lastHurtByPlayer() const noexcept {
+    auto locked = lastHurtByPlayer_.lock();
+    if (locked && locked->isRemoved())
+      return nullptr;
+    return locked;
+  }
+  int lastHurtByPlayerMemoryTime() const noexcept {
+    return lastHurtByPlayerMemoryTime_;
+  }
+  void setLastHurtByPlayer(const std::shared_ptr<Entity> &player,
+                           int memoryTicks = 100) noexcept {
+    lastHurtByPlayer_ = player;
+    lastHurtByPlayerMemoryTime_ = memoryTicks;
+  }
+
+  virtual bool isBaby() const noexcept { return false; }
+  virtual bool shouldDropLoot(const World &world) const;
+  virtual std::string getLootTableId() const;
+  void dropFromLootTable(
+      World &world, const DamageSource &source, bool playerKilled,
+      std::string_view lootTableId,
+      const std::function<void(ItemStack)> &dropConsumer = {});
+  void dropFromShearingLootTable(
+      World &world, std::string_view lootTableId, const ItemStack &tool,
+      const std::function<void(ItemStack)> &dropConsumer = {});
+
+  virtual void die(World &world, const DamageSource &source);
 
 protected:
   void onSyncedDataUpdated(std::uint8_t id) override;
   virtual void tickDeath(World &world);
-  virtual void die(World &world, const DamageSource &source);
+  virtual void dropAllDeathLoot(World &world, const DamageSource &source);
+  virtual void dropCustomDeathLoot(World &world, const DamageSource &source,
+                                   bool killedByPlayer) {
+    (void)world;
+    (void)source;
+    (void)killedByPlayer;
+  }
+  virtual void dropFromLootTable(World &world, const DamageSource &source,
+                                 bool playerKilled);
   virtual void actuallyHurt(World &world, const DamageSource &source,
                             float damage);
   virtual float getDamageAfterArmorAbsorb(const DamageSource &source,
@@ -286,8 +321,10 @@ protected:
   float cachedHealth_ = 1.0f;
   float speed_ = 0.1f;
   int lastHurtByPlayerMemoryTime_ = 0;
+  std::weak_ptr<Entity> lastHurtByPlayer_;
   std::weak_ptr<LivingEntity> lastHurtByMob_;
   int lastHurtByMobTimestamp_ = 0;
+  bool dead_ = false;
   World *lastWorld_ = nullptr;
 };
 

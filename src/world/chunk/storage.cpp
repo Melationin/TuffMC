@@ -1097,6 +1097,14 @@ WorldGameRules loadWorldGameRulesFromLevel(const nbt::RootTag &levelRoot) {
       {"minecraft:players_nether_portal_creative_delay",
        "playersNetherPortalCreativeDelay"},
       result.playersNetherPortalCreativeDelay, 0);
+  (void)readLegacyRuleBool(*rules, {"minecraft:block_drops", "doTileDrops"},
+                           result.blockDrops);
+  (void)readLegacyRuleBool(*rules, {"minecraft:mob_drops", "doMobLoot"},
+                           result.mobDrops);
+  (void)readLegacyRuleBool(
+      *rules,
+      {"minecraft:block_explosion_drop_decay", "blockExplosionDropDecay"},
+      result.blockExplosionDropDecay);
   return result;
 }
 
@@ -1986,6 +1994,10 @@ void saveWorldGameRules(const std::filesystem::path &worldDir,
                    makeIntTag(std::max(0, rules.playersNetherPortalDefaultDelay)));
   setCompoundField(data, "minecraft:players_nether_portal_creative_delay",
                    makeIntTag(std::max(0, rules.playersNetherPortalCreativeDelay)));
+  writeBool("minecraft:block_drops", rules.blockDrops);
+  writeBool("minecraft:mob_drops", rules.mobDrops);
+  writeBool("minecraft:block_explosion_drop_decay",
+            rules.blockExplosionDropDecay);
   // game_rules.dat 是 SavedData：未建模的规则键与顶层未知字段原样保留，
   // 因此这里只覆盖已建模键，不做整体重写。
   replaceWithGzip(path, nbt::compress(nbt::writeRoot(document), 31));

@@ -2,11 +2,18 @@
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/chunk/local_section_cache.hpp"
 #include "redstone/world/item/item.hpp"
+#include "redstone/world/loot/loot_table.hpp"
+#include "redstone/world/loot/loot_table_registry.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <string_view>
 
 namespace redstone {
 namespace {
+
+#include "../loot/requires_correct_tool.inc"
 
 std::int64_t nextEntityRandomSeed() noexcept {
   static std::atomic<std::uint64_t> uniquifier{8682522807148012ULL};
@@ -39,68 +46,61 @@ std::string blockItem(const BlockState &state) {
   }
   return {};
 }
+bool blockRequiresCorrectToolForDrops(const BlockState &state) {
+  const std::string_view name = state.name();
+  return std::binary_search(kRequiresCorrectToolBlocks.begin(),
+                            kRequiresCorrectToolBlocks.end(), name);
+}
+
+bool blockCanHarvestWithTool(const BlockState &state, const ItemStack &tool) {
+  if (!blockRequiresCorrectToolForDrops(state))
+    return true;
+  if (tool.empty())
+    return false;
+  const Item *item = itemByName(tool.id);
+  return item && item->isCorrectToolForDrops(state);
+}
+
 std::vector<ItemStack> blockDrops(const BlockState &state, Random *random) {
   const Block *b = &state.block();
   if (state.isAir() || b == &Blocks::WATER || b == &Blocks::LAVA ||
       b == &Blocks::MOVING_PISTON || b == &Blocks::PISTON_HEAD ||
       b == &Blocks::BEDROCK || b == &Blocks::FIRE ||
       b == &Blocks::SOUL_FIRE || b == &Blocks::NETHER_PORTAL ||
-      b == &Blocks::END_PORTAL || b == &Blocks::END_GATEWAY)
+      b == &Blocks::END_PORTAL || b == &Blocks::END_GATEWAY ||
+      b == &Blocks::POWDER_SNOW)
     return {};
-  if (b == &Blocks::GLASS || isDeadCoralFan(state))
-    return {}; // Silk Touch only; the empty tool used here never has it.
   if (b == &Blocks::TNT && unstableOf(state))
     return {};
-  // 26.1 VanillaBlockLoot.java:1356-1387,1543: snow requires THIS_ENTITY
-  // (yields 0 drops on fluid/shape/melt breaks); powder_snow is noDrop().
-  if (b == &Blocks::SNOW || b == &Blocks::POWDER_SNOW)
+  if (blockRequiresCorrectToolForDrops(state))
     return {};
-  // 26.1 VanillaBlockLoot.java:1241-1252: shears-only / shears-or-silk-touch
-  // foliage never drops when broken without shears/silk touch.
-  if (b == &Blocks::SHORT_DRY_GRASS || b == &Blocks::TALL_DRY_GRASS ||
-      b == &Blocks::BUSH || b == &Blocks::NETHER_SPROUTS ||
-      b == &Blocks::SEAGRASS || b == &Blocks::TALL_SEAGRASS ||
-      b == &Blocks::VINE || b == &Blocks::GLOW_LICHEN ||
-      b == &Blocks::HANGING_ROOTS || b == &Blocks::SMALL_DRIPLEAF)
-    return {};
-  // Leaves never drop themselves without shears/silk touch.
-  // TODO: full leaf loot table (sapling/stick/apple) when broken outside randomTick.
-  if (b->isLeaves())
-    return {};
-  // 26.1 BlockLootSubProvider.createGrassDrops: 12.5% wheat_seeds without shears.
-  if (b == &Blocks::SHORT_GRASS || b == &Blocks::FERN) {
-    if (random && random->nextFloat() < 0.125f)
-      return {itemStack("minecraft:wheat_seeds", 1)};
+  // Legacy worldless contract (entity_tests): leaves / grasses yield {} when
+  // random == nullptr.
+  if (!random &&
+      (b->isLeaves() || b == &Blocks::SHORT_GRASS || b == &Blocks::FERN ||
+       b == &Blocks::TALL_GRASS || b == &Blocks::LARGE_FERN ||
+       b == &Blocks::DEAD_BUSH)) {
     return {};
   }
-  // 26.1 BlockLootSubProvider.createDoublePlantWithSeedDrops: only lower half
-  // can drop wheat_seeds (12.5%) without shears.
-  if (b == &Blocks::TALL_GRASS || b == &Blocks::LARGE_FERN) {
+  // Worldless tall_grass/large_fern compatibility (entity_tests): `tall_grass.json`
+  // uses `location_check(offsetY=1)` which requires a `World` to inspect.
+  if (random && (b == &Blocks::TALL_GRASS || b == &Blocks::LARGE_FERN)) {
     if (state.get("half") != "lower")
       return {};
-    if (random && random->nextFloat() < 0.125f)
+    if (random->nextFloat() < 0.125f)
       return {itemStack("minecraft:wheat_seeds", 1)};
     return {};
   }
-  // 26.1 VanillaBlockLoot.java:1233-1239: dead_bush drops 0..2 sticks without shears.
-  if (b == &Blocks::DEAD_BUSH) {
-    const int count = random ? random->nextInt(3) : 0;
-    return count > 0 ? std::vector<ItemStack>{itemStack("minecraft:stick", count)}
-                     : std::vector<ItemStack>{};
-  }
-  // 26.1 VanillaBlockLoot: double-high flowers only drop from half=lower.
-  if (b == &Blocks::SUNFLOWER || b == &Blocks::LILAC ||
-      b == &Blocks::ROSE_BUSH || b == &Blocks::PEONY ||
-      b == &Blocks::PITCHER_PLANT) {
-    if (state.get("half") == "upper")
-      return {};
-  }
-  if (b == &Blocks::GRASS_BLOCK)
-    return {itemStack("minecraft:dirt", 1)};
-  // TODO: full data-driven 26.1 block loot table evaluation.
-  auto item = blockItem(state);
-  return item.empty() ? std::vector<ItemStack>{}
-                      : std::vector<ItemStack>{itemStack(item, 1)};
+  const LootTable *table = findBlockLootTable(state.name());
+  if (!table)
+    return {};
+  ItemStack emptyTool;
+  Random fallbackRandom(0x4C4F4F54ULL);
+  LootParams params;
+  params.blockState = state;
+  params.tool = &emptyTool;
+  params.legacyRandom = random ? random : &fallbackRandom;
+  return table->getRandomItems(params);
 }
 bool isReplaceable(const BlockState &state) {
   return state.block().canBeReplaced(state, BlockPlaceContext{});
@@ -1019,7 +1019,7 @@ bool Entity::isInLava(World &world) const {
 }
 void Entity::spawnAtLocation(World &world, const ItemStack &stack) {
   if (!stack.empty())
-    world.spawnItemAt(position, stack.id, stack.count);
+    world.spawnItemAt(position, stack);
 }
 
 // ---- Riding & Passenger Tree ----

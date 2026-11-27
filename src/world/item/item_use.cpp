@@ -1278,20 +1278,23 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
   ItemUseResult result;
   if (auto *sheep = dynamic_cast<Sheep *>(&target)) {
     if (sheep->isAlive() && !sheep->isSheared() && !sheep->isBaby()) {
-      sheep->setSheared(true);
-      const int dropCount = 1 + world.random.nextInt(3);
-      const std::string woolId(Sheep::woolItemNameForColor(sheep->color()));
       const Vec3 spawnPos = sheep->position + Vec3{0.0, 0.5, 0.0};
-      for (int i = 0; i < dropCount; ++i) {
-        const Vec3 vel{
-            (world.random.nextFloat() - world.random.nextFloat()) * 0.1,
-            0.2 + world.random.nextFloat() * 0.05,
-            (world.random.nextFloat() - world.random.nextFloat()) * 0.1};
-        auto drop = std::make_shared<ItemEntity>(
-            world, spawnPos, itemStack(woolId, 1), vel);
-        drop->pickupDelay = 10;
-        world.addEntity(std::move(drop));
-      }
+      sheep->dropFromShearingLootTable(
+          world, "minecraft:shearing/sheep", stack, [&](ItemStack drop) {
+            for (int i = 0; i < drop.count; ++i) {
+              ItemStack single = drop;
+              single.count = 1;
+              const Vec3 vel{
+                  (world.random.nextFloat() - world.random.nextFloat()) * 0.1,
+                  0.2 + world.random.nextFloat() * 0.05,
+                  (world.random.nextFloat() - world.random.nextFloat()) * 0.1};
+              auto itemEnt = std::make_shared<ItemEntity>(
+                  world, spawnPos, std::move(single), vel);
+              itemEnt->pickupDelay = 10;
+              world.addEntity(std::move(itemEnt));
+            }
+          });
+      sheep->setSheared(true);
       hurtItemOne(stack, creative);
       result.outcome = InteractionOutcome::Success;
     }
@@ -1299,9 +1302,12 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
   }
   if (auto *golem = dynamic_cast<SnowGolem *>(&target)) {
     if (golem->isAlive() && golem->hasPumpkin()) {
+      golem->dropFromShearingLootTable(
+          world, "minecraft:shearing/snow_golem", stack, [&](ItemStack drop) {
+            world.spawnItemAt(golem->position + Vec3{0.0, golem->eyeHeight(), 0.0},
+                              drop);
+          });
       golem->setPumpkin(false);
-      world.spawnItemAt(golem->position + Vec3{0.0, golem->eyeHeight(), 0.0},
-                        "minecraft:carved_pumpkin", 1);
       hurtItemOne(stack, creative);
       result.outcome = InteractionOutcome::Success;
     }

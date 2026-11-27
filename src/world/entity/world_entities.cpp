@@ -1674,17 +1674,28 @@ void World::spawnItem(Pos pos, const std::string &item, int count,
                       bool defaultPickupDelay) {
   if (item.empty() || count <= 0)
     return;
+  spawnItem(pos, itemStack(item, count), defaultPickupDelay);
+}
+void World::spawnItem(Pos pos, const ItemStack &stack, bool defaultPickupDelay) {
+  if (stack.empty())
+    return;
   double halfHeight = 0.125;
   Vec3 at{pos.x + 0.5 + random.nextDouble(-0.25, 0.25),
           pos.y + 0.5 + random.nextDouble(-0.25, 0.25) - halfHeight,
           pos.z + 0.5 + random.nextDouble(-0.25, 0.25)};
-  spawnItemAt(at, item, count, defaultPickupDelay);
+  spawnItemAt(at, stack, defaultPickupDelay);
 }
 void World::spawnItemAt(Vec3 pos, const std::string &item, int count,
                         bool defaultPickupDelay) {
   if (item.empty() || count <= 0)
     return;
-  auto entity = std::make_shared<ItemEntity>(*this, pos, itemStack(item, count));
+  spawnItemAt(pos, itemStack(item, count), defaultPickupDelay);
+}
+void World::spawnItemAt(Vec3 pos, const ItemStack &stack,
+                        bool defaultPickupDelay) {
+  if (stack.empty())
+    return;
+  auto entity = std::make_shared<ItemEntity>(*this, pos, stack);
   if (defaultPickupDelay)
     entity->pickupDelay = 10;
   addEntity(entity);
@@ -1692,7 +1703,7 @@ void World::spawnItemAt(Vec3 pos, const std::string &item, int count,
                  {static_cast<int>(std::floor(pos.x)),
                   static_cast<int>(std::floor(pos.y)),
                   static_cast<int>(std::floor(pos.z))},
-                 "minecraft:item:" + canonical(item)});
+                 "minecraft:item:" + canonical(stack.id)});
 }
 void World::spawnPrimedTnt(Vec3 pos, int fuse) {
   auto entity = std::make_shared<PrimedTnt>(*this, pos);

@@ -458,8 +458,7 @@ void spreadTo(World &world, Pos pos, const BlockState &state,
     // the fluid is written; lava only fizzles (WaterFluid.java:81-85,
     // LavaFluid.java:144-146).
     if (self.isSame(Fluids::water())) {
-      for (const auto &drop : blockDrops(state, &world.random))
-        world.spawnItem(pos, drop.id, drop.count);
+      world.dropBlockLoot(pos, state);
     }
     // TODO: lava's fizz (levelEvent 1501) needs the event/sound layer.
   }

@@ -1955,4 +1955,144 @@ ItemStack applyLootFunctions(const std::vector<LootFunctionNode> &functions,
   return stack;
 }
 
+std::string resolveBlockLootTableId(std::string_view blockName) {
+  std::string_view shortName = blockName;
+  if (shortName.starts_with("minecraft:"))
+    shortName.remove_prefix(10);
+  if (shortName.empty())
+    return {};
+
+  if (shortName == "air" || shortName == "cave_air" ||
+      shortName == "void_air" || shortName == "water" ||
+      shortName == "lava" || shortName == "bubble_column" ||
+      shortName == "bedrock" || shortName == "barrier" ||
+      shortName == "command_block" ||
+      shortName == "chain_command_block" ||
+      shortName == "repeating_command_block" ||
+      shortName == "end_gateway" || shortName == "end_portal" ||
+      shortName == "end_portal_frame" || shortName == "jigsaw" ||
+      shortName == "light" || shortName == "moving_piston" ||
+      shortName == "piston_head" || shortName == "structure_block" ||
+      shortName == "structure_void" || shortName == "test_block" ||
+      shortName == "test_instance_block") {
+    return {};
+  }
+
+  if (shortName == "wall_torch")
+    return "minecraft:blocks/torch";
+  if (shortName.ends_with("_wall_torch")) {
+    return "minecraft:blocks/" +
+           std::string(shortName.substr(0, shortName.size() - 11)) + "_torch";
+  }
+  if (shortName.ends_with("_wall_hanging_sign")) {
+    return "minecraft:blocks/" +
+           std::string(shortName.substr(0, shortName.size() - 18)) +
+           "_hanging_sign";
+  }
+  if (shortName.ends_with("_wall_sign")) {
+    return "minecraft:blocks/" +
+           std::string(shortName.substr(0, shortName.size() - 10)) + "_sign";
+  }
+  if (shortName.ends_with("_wall_banner")) {
+    return "minecraft:blocks/" +
+           std::string(shortName.substr(0, shortName.size() - 12)) + "_banner";
+  }
+  if (shortName.ends_with("_coral_wall_fan")) {
+    return "minecraft:blocks/" +
+           std::string(shortName.substr(0, shortName.size() - 15)) +
+           "_coral_fan";
+  }
+  if (shortName.ends_with("_wall_head")) {
+    return "minecraft:blocks/" +
+           std::string(shortName.substr(0, shortName.size() - 10)) + "_head";
+  }
+  if (shortName.ends_with("_wall_skull")) {
+    return "minecraft:blocks/" +
+           std::string(shortName.substr(0, shortName.size() - 11)) + "_skull";
+  }
+
+  return "minecraft:blocks/" + std::string(shortName);
+}
+
+const LootTable *findBlockLootTable(std::string_view blockName,
+                                     const LootTableRegistry &registry) {
+  const std::string primary = resolveBlockLootTableId(blockName);
+  if (primary.empty())
+    return nullptr;
+  if (const LootTable *table = registry.find(primary))
+    return table;
+  std::string_view shortName = blockName;
+  if (shortName.starts_with("minecraft:"))
+    shortName.remove_prefix(10);
+  const std::string direct = "minecraft:blocks/" + std::string(shortName);
+  if (direct != primary)
+    return registry.find(direct);
+  return nullptr;
+}
+
+std::vector<ItemStack> World::evaluateBlockLoot(Pos pos, const BlockState &state,
+                                               const BlockLootOptions &options) {
+  const LootTable *table = findBlockLootTable(state.name());
+  if (!table)
+    return {};
+
+  std::shared_ptr<BlockEntity> ownedBe;
+  const BlockEntity *be = options.blockEntity;
+  if (!be) {
+    ownedBe = getBlockEntity(pos);
+    be = ownedBe.get();
+  }
+
+  ItemStack emptyTool;
+  LootParams params;
+  params.world = this;
+  params.origin = Vec3{static_cast<double>(pos.x) + 0.5,
+                       static_cast<double>(pos.y) + 0.5,
+                       static_cast<double>(pos.z) + 0.5};
+  params.blockState = state;
+  params.blockEntity = be;
+  params.tool = options.tool ? options.tool : &emptyTool;
+  params.thisEntity = options.breaker;
+  if (options.explosionRadius.has_value() && blockExplosionDropDecay)
+    params.explosionRadius = options.explosionRadius;
+  params.dynamicDropUserData = const_cast<BlockEntity *>(be);
+  params.dynamicDropCallback = [](void *ud, std::string_view location,
+                                  LootStackSink &sink) {
+    if (location != "minecraft:sherds")
+      return;
+    const auto *pot = static_cast<const BlockEntity *>(ud);
+    if (!pot) {
+      for (int i = 0; i < 4; ++i)
+        sink(itemStack("minecraft:brick", 1));
+      return;
+    }
+    const nbt::Tag tag = saveBlockEntityWithId(*pot);
+    const nbt::Tag *sherds = tag.get("sherds");
+    if (sherds && sherds->type == 9 && !sherds->list.empty()) {
+      for (const auto &entry : sherds->list) {
+        if (entry.type == 8 && !entry.text.empty())
+          sink(itemStack(entry.text, 1));
+        else
+          sink(itemStack("minecraft:brick", 1));
+      }
+      for (std::size_t i = sherds->list.size(); i < 4; ++i)
+        sink(itemStack("minecraft:brick", 1));
+    } else {
+      for (int i = 0; i < 4; ++i)
+        sink(itemStack("minecraft:brick", 1));
+    }
+  };
+
+  return table->getRandomItems(params);
+}
+
+void World::dropBlockLoot(Pos pos, const BlockState &state,
+                          const BlockLootOptions &options) {
+  if (options.checkGameRule && !blockDropsEnabled)
+    return;
+  for (const auto &drop : evaluateBlockLoot(pos, state, options)) {
+    spawnItem(pos, drop);
+  }
+}
+
 } // namespace redstone

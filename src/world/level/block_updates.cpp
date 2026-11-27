@@ -720,8 +720,7 @@ void World::updateOrDestroy(Pos p, const BlockState &oldState,
     if (current.isAir())
       return;
     if (!(flags & 32)) {
-      for (const auto &drop : blockDrops(current, &random))
-        spawnItem(p, drop.id, drop.count);
+      dropBlockLoot(p, current);
     }
     // TODO: game events and experience drops.
     // Level.destroyBlock writes the position's fluid legacy block, not air

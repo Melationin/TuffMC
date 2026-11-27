@@ -1645,34 +1645,44 @@ ItemStack dispenseShears(const DispenseSource &source, const Item &,
       continue;
     if (auto *sheep = dynamic_cast<Sheep *>(e)) {
       if (!sheep->isSheared() && !sheep->isBaby()) {
-        sheep->setSheared(true);
-        const int dropCount = 1 + source.world.random.nextInt(3);
-        const std::string woolId(Sheep::woolItemNameForColor(sheep->color()));
+        std::string woolId(Sheep::woolItemNameForColor(sheep->color()));
         const Vec3 dropPos = sheep->position + Vec3{0.0, 0.5, 0.0};
-        for (int i = 0; i < dropCount; ++i) {
-          const Vec3 vel{
-              (source.world.random.nextFloat() -
-               source.world.random.nextFloat()) *
-                  0.1,
-              0.2 + source.world.random.nextFloat() * 0.05,
-              (source.world.random.nextFloat() -
-               source.world.random.nextFloat()) *
-                  0.1};
-          auto drop = std::make_shared<ItemEntity>(
-              source.world, dropPos, itemStack(woolId, 1), vel);
-          drop->pickupDelay = 10;
-          source.world.addEntity(std::move(drop));
-        }
+        sheep->dropFromShearingLootTable(
+            source.world, "minecraft:shearing/sheep", stack,
+            [&](ItemStack drop) {
+              if (!drop.empty())
+                woolId = drop.id;
+              for (int i = 0; i < drop.count; ++i) {
+                ItemStack single = drop;
+                single.count = 1;
+                const Vec3 vel{
+                    (source.world.random.nextFloat() -
+                     source.world.random.nextFloat()) *
+                        0.1,
+                    0.2 + source.world.random.nextFloat() * 0.05,
+                    (source.world.random.nextFloat() -
+                     source.world.random.nextFloat()) *
+                        0.1};
+                auto itemEnt = std::make_shared<ItemEntity>(
+                    source.world, dropPos, std::move(single), vel);
+                itemEnt->pickupDelay = 10;
+                source.world.addEntity(std::move(itemEnt));
+              }
+            });
+        sheep->setSheared(true);
         stack.hurtAndBreak(1, false);
         source.world.log.push_back({"dispense_shears", source.pos, woolId});
         return stack;
       }
     } else if (auto *golem = dynamic_cast<SnowGolem *>(e)) {
       if (golem->hasPumpkin()) {
+        golem->dropFromShearingLootTable(
+            source.world, "minecraft:shearing/snow_golem", stack,
+            [&](ItemStack drop) {
+              source.world.spawnItemAt(
+                  golem->position + Vec3{0.0, golem->eyeHeight(), 0.0}, drop);
+            });
         golem->setPumpkin(false);
-        source.world.spawnItemAt(
-            golem->position + Vec3{0.0, golem->eyeHeight(), 0.0},
-            "minecraft:carved_pumpkin", 1);
         stack.hurtAndBreak(1, false);
         source.world.log.push_back(
             {"dispense_shears", source.pos, "minecraft:carved_pumpkin"});

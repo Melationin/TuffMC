@@ -2,6 +2,8 @@
 #include "redstone/world/block/block_tags.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/item/item_tags.hpp"
+#include "redstone/world/loot/loot_table.hpp"
+#include "redstone/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -414,27 +416,18 @@ std::vector<ItemStack> blockDropsForTool(const BlockState &state,
   if (state.is(Blocks::TNT) && unstableOf(state))
     return {};
 
-  // Check if tool is required (vanilla requiresCorrectToolForDrops on blocks).
-  // Evaluate #minecraft:incorrect_for_* tags + #minecraft:needs_*_tool tags.
-  const bool needsWooden = false; // stone/diamond/iron tiers tracked below
-  (void)needsWooden;
-  if (blockHasTag(state, "minecraft:needs_diamond_tool").value_or(false) &&
-      !tool.isCorrectToolForDrops(state))
-    return {};
-  if (blockHasTag(state, "minecraft:needs_iron_tool").value_or(false) &&
-      !tool.isCorrectToolForDrops(state))
-    return {};
-  if (blockHasTag(state, "minecraft:needs_stone_tool").value_or(false) &&
-      !tool.isCorrectToolForDrops(state))
+  if (!blockCanHarvestWithTool(state, tool))
     return {};
 
-  const bool hasSilkTouch = tool.enchantmentLevel("minecraft:silk_touch") > 0;
-  if (hasSilkTouch) {
-    if (const Item *selfItem = itemForBlockState(state))
-      return {itemStack(*selfItem, 1)};
-  }
-
-  return blockDrops(state);
+  const LootTable *table = findBlockLootTable(state.name());
+  if (!table)
+    return {};
+  Random fallbackRandom(0x4C4F4F54ULL);
+  LootParams params;
+  params.blockState = state;
+  params.tool = &tool;
+  params.legacyRandom = &fallbackRandom;
+  return table->getRandomItems(params);
 }
 
 int itemFuelBurnTime(const ItemStack &stack) {

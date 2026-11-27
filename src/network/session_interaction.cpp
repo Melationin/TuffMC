@@ -184,18 +184,35 @@ void Session::playerAction(Reader &in) {
   if (face > 5 || action < 0 || sequence < 0 || !in.empty())
     throw ProtocolError("invalid action");
   if (action <= 2) {
-    if (canInteract(p) && action == 0) {
+    const bool creative = !playerEntity_ || playerEntity_->creative;
+    const bool spectator = playerEntity_ && playerEntity_->spectator;
+    const bool survival = !creative && !spectator;
+    if (canInteract(p) && !spectator &&
+        (action == 0 || (survival && action == 2))) {
       const auto old = world_->getBlock(p);
+      // Capture block entity before removal so shulker box / decorated pot
+      // loot can inspect its stored components (ServerLevel / Block.java).
+      const auto capturedBe = survival ? world_->getBlockEntity(p) : nullptr;
       // Creative destruction has no drops, including the counterpart base of
       // a piston head. Keep setBlock's normal update/removal paths.
-      old.block().playerWillDestroy(*world_, p, old,
-                                    !playerEntity_ || playerEntity_->creative);
+      old.block().playerWillDestroy(*world_, p, old, creative);
       // ServerPlayerGameMode.destroyBlock -> Level.removeBlock(pos, false):
       // creative breaking keeps the water of a waterlogged host.
-      world_->removeBlock(p);
-      if (playerEntity_ && !playerEntity_->creative &&
-          !playerEntity_->spectator && isGuardedByPiglins(old)) {
-        PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
+      const bool removed = world_->removeBlock(p);
+      if (survival && removed && !old.isAir()) {
+        ItemStack held = inventory_[selectedSlot_];
+        if (held.empty() && playerEntity_)
+          held = playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
+        if (blockCanHarvestWithTool(old, held)) {
+          BlockLootOptions opts;
+          opts.tool = &held;
+          opts.breaker = playerEntity_.get();
+          opts.blockEntity = capturedBe.get();
+          world_->dropBlockLoot(p, old, opts);
+        }
+        if (isGuardedByPiglins(old)) {
+          PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
+        }
       }
     }
     sendBlockUpdate(p);

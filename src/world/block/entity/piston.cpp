@@ -248,10 +248,7 @@ bool moveBlocks(World &w, Pos p, Direction f, bool extending, bool stickyBase) {
   for (auto it = destroy.rbegin(); it != destroy.rend(); ++it) {
     auto s = w.getBlock(*it);
     destroyedUpdates.push_back(s);
-    // Empty-tool loot evaluation: coral fans/glass require Silk Touch, while
-    // normal blocks pop a real item entity before the destruction callback.
-    for (const auto &drop : blockDrops(s, &w.random))
-      w.spawnItem(*it, drop.id, drop.count);
+    w.dropBlockLoot(*it, s);
     // TODO: destruction game event.
     w.setBlock(*it, airState(), 18);
   }

@@ -20,6 +20,15 @@ struct DamageSource;
 class LootTableRegistry;
 class RandomSequences;
 
+// 26.1 方块掉落求值选项（对应 `BlockBehaviour.getDrops` 的 `LootParams` 构建参数）。
+struct BlockLootOptions {
+  const ItemStack *tool = nullptr;
+  Entity *breaker = nullptr;
+  const BlockEntity *blockEntity = nullptr;
+  std::optional<float> explosionRadius;
+  bool checkGameRule = true;
+};
+
 // 对应 26.1 `Biome.Precipitation`。
 enum class Precipitation : std::uint8_t { None = 0, Rain = 1, Snow = 2 };
 
@@ -581,8 +590,17 @@ public:
   // 实体生成辅助接口：在安装真实实体的同时记录可观测的生成日志条目。
   void spawnItem(Pos pos, const std::string &item, int count = 1,
                  bool defaultPickupDelay = true);
+  void spawnItem(Pos pos, const ItemStack &stack,
+                 bool defaultPickupDelay = true);
   void spawnItemAt(Vec3 pos, const std::string &item, int count = 1,
                    bool defaultPickupDelay = true);
+  void spawnItemAt(Vec3 pos, const ItemStack &stack,
+                   bool defaultPickupDelay = true);
+  // 26.1 `Block.getDrops` / `Block.dropResources` 统一入口（经 `World::lootTables()` 求值）。
+  std::vector<ItemStack> evaluateBlockLoot(Pos pos, const BlockState &state,
+                                           const BlockLootOptions &opts = {});
+  void dropBlockLoot(Pos pos, const BlockState &state,
+                     const BlockLootOptions &opts = {});
   void spawnPrimedTnt(Vec3 pos, int fuse = 80);
   void spawnFallingBlock(Vec3 pos, const BlockState &state);
   void spawnMinecart(Vec3 pos);
@@ -619,6 +637,9 @@ public:
   std::function<void(World &, Pos)> pistonCompletionObserver;
   bool tntExplodes = true;
   bool mobGriefing = true;
+  bool blockDropsEnabled = true;
+  bool mobDropsEnabled = true;
+  bool blockExplosionDropDecay = true;
   // 对应 `GameRules.WATER_SOURCE_CONVERSION` / `LAVA_SOURCE_CONVERSION`。
   // 原版 26.1 默认水开启、熔岩关闭；由 `FlowingFluid.canConvertToSource` 读取。
   bool waterSourceConversion = true;

@@ -563,8 +563,7 @@ void railNeighborChanged(World &world, Pos pos, const BlockState &state,
     return;
   auto shape = railShapeOf(state);
   if (shouldBeRemoved(world, pos, shape)) {
-    for (const auto &drop : blockDrops(state))
-      world.spawnItem(pos, drop.id, drop.count);
+    world.dropBlockLoot(pos, state);
     // Rail's existing state was destroyed without a piston move unless the
     // callback says otherwise; 64 suppresses removal callbacks as in
     // Level.removeBlock(pos, movedByPiston).

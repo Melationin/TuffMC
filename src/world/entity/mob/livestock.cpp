@@ -252,20 +252,25 @@ bool Sheep::interact(World &world, ServerPlayer &player) {
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
   if (!held.empty() && held.id == "minecraft:shears") {
     if (isAlive() && !isSheared() && !isBaby()) {
-      setSheared(true);
-      const int dropCount = 1 + world.random.nextInt(3);
-      const std::string woolId(woolItemNameForColor(color()));
       const Vec3 spawnPos = position + Vec3{0.0, 0.5, 0.0};
-      for (int i = 0; i < dropCount; ++i) {
-        const Vec3 vel{
-            (world.random.nextFloat() - world.random.nextFloat()) * 0.1,
-            0.2 + world.random.nextFloat() * 0.05,
-            (world.random.nextFloat() - world.random.nextFloat()) * 0.1};
-        auto drop = std::make_shared<ItemEntity>(
-            world, spawnPos, itemStack(woolId, 1), vel);
-        drop->pickupDelay = 10;
-        world.addEntity(std::move(drop));
-      }
+      // Evaluate 26.1 `minecraft:shearing/sheep` while `sheared` is still false
+      // (matching `Sheep.shear` condition checks on entity components/state).
+      dropFromShearingLootTable(
+          world, "minecraft:shearing/sheep", held, [&](ItemStack drop) {
+            for (int i = 0; i < drop.count; ++i) {
+              ItemStack single = drop;
+              single.count = 1;
+              const Vec3 vel{
+                  (world.random.nextFloat() - world.random.nextFloat()) * 0.1,
+                  0.2 + world.random.nextFloat() * 0.05,
+                  (world.random.nextFloat() - world.random.nextFloat()) * 0.1};
+              auto itemEnt = std::make_shared<ItemEntity>(
+                  world, spawnPos, std::move(single), vel);
+              itemEnt->pickupDelay = 10;
+              world.addEntity(std::move(itemEnt));
+            }
+          });
+      setSheared(true);
       ItemStack updated = held;
       updated.hurtAndBreak(1, player.creative);
       player.setItemSlot(EquipmentSlot::MainHand, std::move(updated));

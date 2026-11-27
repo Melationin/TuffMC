@@ -119,8 +119,7 @@ inline int pressurePlateSignalOf(const BlockState &state) {
 
 // 当红石元件失去支撑面时，按原版掉落表生成掉落物品并移除方块。
 inline void dropAndRemoveBlock(World &world, Pos pos, const BlockState &state) {
-  for (const auto &drop : blockDrops(state))
-    world.spawnItem(pos, drop.id, drop.count);
+  world.dropBlockLoot(pos, state);
   world.removeBlock(pos, false);
 }
 

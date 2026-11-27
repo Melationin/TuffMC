@@ -65,4 +65,14 @@ std::filesystem::path discoverDefaultLootDirectory();
 /// 返回默认全量 26.1 战利品表注册表单例（首次调用时从 `discoverDefaultLootDirectory()` 加载）。
 const LootTableRegistry &defaultLootTableRegistry();
 
+/// 将方块 ID（含 `*_wall_torch`、`*_wall_sign`、`*_wall_banner`、`*_coral_wall_fan`、
+/// `*_wall_head`、`*_wall_skull` 等 `overrideLootTable` 变体）解析为对应的战利品表 ID；
+/// 无掉落表方块（`air`、`bedrock`、`water` 等）返回空字符串。
+std::string resolveBlockLootTableId(std::string_view blockName);
+
+/// 在指定注册表中查找方块对应的 26.1 战利品表。
+const LootTable *findBlockLootTable(
+    std::string_view blockName,
+    const LootTableRegistry &registry = defaultLootTableRegistry());
+
 } // namespace redstone

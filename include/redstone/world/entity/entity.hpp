@@ -20,11 +20,13 @@
 
 namespace redstone {
 template <int NX, int NY, int NZ> class LocalSectionCache;
-// 以空手（无精准采集/时运/剪刀/实体上下文）评估方块的战利品掉落，供 `destroyBlock`、`updateOrDestroy`、
-// 水流冲刷、活塞推碎与爆炸使用。按 26.1 `VanillaBlockLoot` 对玻璃、珊瑚扇、雪层、剪刀限定植物、
-// 草/蕨种子概率（传入 `random` 时按 12.5% 抽取）、枯萎灌木及双格植物半区进行过滤。
+// 以空手（无精准采集/时运/剪刀/实体上下文）评估方块的战利品掉落，供无 `World` 上下文的轻量调用使用；
+// 若已持有 `World &`，请优先使用 `World::evaluateBlockLoot` / `World::dropBlockLoot`。
 std::vector<ItemStack> blockDrops(const BlockState &state,
                                   Random *random = nullptr);
+// 对齐 26.1 `BlockBehaviour.Properties.requiresCorrectToolForDrops` 与 `Player.hasCorrectToolForDrops`。
+bool blockRequiresCorrectToolForDrops(const BlockState &state);
+bool blockCanHarvestWithTool(const BlockState &state, const ItemStack &tool);
 // 获取方块的物品形态 ID，用于创造模式物品栏以及矿车/活塞破坏时的掉落物生成。
 std::string blockItem(const BlockState &state);
 bool isReplaceable(const BlockState &state);

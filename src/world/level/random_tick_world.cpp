@@ -291,53 +291,11 @@ public:
 
   bool dropBlockResources(Pos pos, const BlockState &state,
                           Random &random) override {
-    if (state.is(Blocks::SNOW)) {
-      // Verified against 26.1 snow.json: pool requires entity_properties
-      // ("this", {}), which fails when Block.getDrops runs with null
-      // THIS_ENTITY during melt, yielding 0 drops.
-      return true;
-    }
-    if (!state.block().isLeaves())
-      return false;
-
-    const Block &b = state.block();
-    std::string_view saplingId;
-    float saplingChance = 0.05f;
-    bool hasApple = false;
-    if (&b == &Blocks::OAK_LEAVES) {
-      saplingId = "minecraft:oak_sapling";
-      hasApple = true;
-    } else if (&b == &Blocks::SPRUCE_LEAVES) {
-      saplingId = "minecraft:spruce_sapling";
-    } else if (&b == &Blocks::BIRCH_LEAVES) {
-      saplingId = "minecraft:birch_sapling";
-    } else if (&b == &Blocks::JUNGLE_LEAVES) {
-      saplingId = "minecraft:jungle_sapling";
-      saplingChance = 0.025f;
-    } else if (&b == &Blocks::ACACIA_LEAVES) {
-      saplingId = "minecraft:acacia_sapling";
-    } else if (&b == &Blocks::CHERRY_LEAVES) {
-      saplingId = "minecraft:cherry_sapling";
-    } else if (&b == &Blocks::DARK_OAK_LEAVES) {
-      saplingId = "minecraft:dark_oak_sapling";
-      hasApple = true;
-    } else if (&b == &Blocks::PALE_OAK_LEAVES) {
-      saplingId = "minecraft:pale_oak_sapling";
-    } else if (&b == &Blocks::MANGROVE_LEAVES) {
-      // 26.1 mangrove_leaves.json drops only sticks (no propagule).
-      saplingChance = 0.0f;
-    } else if (&b == &Blocks::AZALEA_LEAVES) {
-      saplingId = "minecraft:azalea";
-    } else if (&b == &Blocks::FLOWERING_AZALEA_LEAVES) {
-      saplingId = "minecraft:flowering_azalea";
-    }
-
-    if (!saplingId.empty() && random.nextFloat() < saplingChance)
-      world_.spawnItem(pos, std::string(saplingId), 1);
-    if (random.nextFloat() < 0.02f)
-      world_.spawnItem(pos, "minecraft:stick", 1 + random.nextInt(2));
-    if (hasApple && random.nextFloat() < 0.005f)
-      world_.spawnItem(pos, "minecraft:apple", 1);
+    (void)random;
+    // Unified 26.1 loot table evaluation (World::randomSequences + block_drops
+    // game rule): snow yields 0 when THIS_ENTITY is null; leaves drop
+    // saplings/sticks/apples per vanilla blocks/*_leaves.json.
+    world_.dropBlockLoot(pos, state);
     return true;
   }
 
