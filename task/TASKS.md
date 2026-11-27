@@ -5026,3 +5026,45 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - `Zombie` 的 `BreakDoorGoal`、`ZombieAttackTurtleEggGoal`、`MoveThroughVillageGoal` 仍保留 `// TODO`。
 
 实现提交：`ea7fba0`。
+
+
+### 2026-11-27：对齐 26.1 村民睡眠起床定位、`isInWall` 窒息判定与 Sensor 错峰/扫描周期
+
+**范围**
+
+- **睡眠与起床安全定位**：对照 26.1 `LivingEntity` / `Villager` / `BedBlock.findStandUpPosition` / `DismountHelper`，补齐 `Pose::Sleeping`（`0.2×0.2`）尺寸、`setPosToBed`、`startSleeping` 与 `stopSleeping` 床边安全起身位置搜索（修复 1024 刷铁塔中床上方有实体方块时天亮起床卡天花板集体窒息问题），并对齐 `sleeping_pos` NBT 键名。
+- **`isInWall` 窒息判定**：在 `shapes.{hpp,cpp}` 补齐 `isSuffocating`（玻璃、染色玻璃、铜格栅、床、压力板等非完整/透明方块不再触发窒息）并接入 `Entity::isInWall` / `LivingEntity::isInWall`。
+- **Sensor 扫描周期与随机错峰**：将 `villager_ai.cpp` 中 8 个 Sensor 的 `scanRate` 对齐 26.1 原版（`20 / 40 / 200`），并为村民与猪灵接入实体 RNG 驱动的 `randomlyDelayStart`，消除 3,072 村民同刻齐射导致的每 10 tick 70–126ms 尖峰。
+- **昼夜与行为细节对齐**：修正 `MoveToTargetSink` 路径冷却/部分行走、`Villager::validatePois` 的 16 格/已加载/`Rest`&`Meet` 判定与 `VillagerCalmDown` `36.0` 半径。
+
+**源码依据**
+
+- `net/minecraft/world/entity/LivingEntity.java`（`startSleeping`、`stopSleeping`、`setPosToBed`）
+- `net/minecraft/world/entity/Entity.java`（`isInWall`）
+- `net/minecraft/world/level/block/BedBlock.java`（`findStandUpPosition`、`bedStandUpOffsets`、`findStandUpPositionAtOffset`）
+- `net/minecraft/world/entity/vehicle/DismountHelper.java`（`findSafeDismountLocation`、`isBlockFloorValid`、`getBlockFloorHeight`、`nonClimbableShape`）
+- `net/minecraft/world/level/block/state/BlockBehaviour.java`、`Blocks.java`（`isSuffocating`）
+- `net/minecraft/world/entity/ai/sensing/{Sensor,NearestLivingEntitySensor,PlayerSensor,NearestItemSensor,HurtBySensor,VillagerHostilesSensor,VillagerBabiesSensor,SecondaryPoiSensor,GolemSensor}.java`
+- `net/minecraft/world/entity/npc/villager/Villager.java`、`MoveToTargetSink.java`、`ValidateNearbyPoi.java`、`VillagerCalmDown.java`、`Piglin.java`、`PiglinBrute.java`
+
+**改动文件**
+
+- `include/redstone/core/shapes.hpp`、`src/core/shapes.cpp`、`src/world/level/spawning/spawn_placement.cpp`
+- `include/redstone/world/entity/entity.hpp`、`src/world/entity/entity_base.cpp`
+- `include/redstone/world/entity/living_entity.hpp`、`src/world/entity/living_entity.cpp`
+- `src/world/entity/mob.cpp`、`src/world/entity/player.cpp`
+- `include/redstone/world/entity/mob/villager.hpp`、`src/world/entity/mob/villager.cpp`、`src/world/entity/mob/villager_ai.cpp`
+- `src/world/entity/mob/piglin_ai.cpp`
+- `tests/living_entity_tests.cpp`、`tests/villager_ai_tests.cpp`、`tests/piglin_ai_tests.cpp`
+
+**测试与构建结果**
+
+- 全量 Release（jemalloc）构建 `cmake --build build -j` 通过（`208/208` 目标）；全量 `ctest --test-dir build -j4 --output-on-failure` **`88/88` 通过（36.52 s）**。
+- 1024 刷铁塔（MC 26.1 `DataVersion=4786`，3,072 村民，25 强加载区块）完整 1 游戏日 `24,000 tick` 离线基准（200t 预热 + 24,000t 实测）：全程 `3,072/3,072` 村民存活、`0` 掉血，全天均值 **`13.455 mspt`**（`74.3 TPS`，P50 `13.427ms`、P95 `17.143ms`、P99 `20.392ms`、max `49.110ms`、`>50ms = 0/24000`；白天均值 `15.094 mspt`，夜晚均值 `11.815 mspt`）。
+- 结论范围：26.1 源码对照 + C++ 全量 CTest 回归 + 离线 24,000t 1024 刷铁塔基准；未运行真实 26.1 服务端在线差分测试。
+
+**明确没有做**
+
+- 暂未在本提交中进行 LOS/Brain 性能优化（留待后续独立提交）。
+
+实现提交：`0a66925`。
