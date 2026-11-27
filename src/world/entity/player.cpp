@@ -177,7 +177,25 @@ bool ServerPlayer::hurtServer(World &world, const DamageSource &source,
     return false;
   if (spectator && !source.bypassesInvulnerability)
     return false;
+  // 26.1 ServerPlayer.isInvulnerableTo (ServerPlayer.java:1264)
+  if (changingDimension_ && source.kind != DamageKind::EnderPearl)
+    return false;
   return LivingEntity::hurtServer(world, source, amount);
+}
+
+int ServerPlayer::portalTransitionTime(const World &world) const {
+  // 26.1 NetherPortalBlock.getPortalTransitionTime (NetherPortalBlock.java:121-129):
+  // player.getAbilities().invulnerable ? PLAYERS_NETHER_PORTAL_CREATIVE_DELAY : PLAYERS_NETHER_PORTAL_DEFAULT_DELAY
+  // GameType.updatePlayerAbilities sets invulnerable=true for Creative and Spectator.
+  const bool invulnerable = creative || spectator;
+  return std::max(0, invulnerable ? world.playersNetherPortalCreativeDelay
+                                  : world.playersNetherPortalDefaultDelay);
+}
+
+void ServerPlayer::processPortalCooldown() {
+  if (!changingDimension_) {
+    Entity::processPortalCooldown();
+  }
 }
 
 void ServerPlayer::touchNearbyEntities(World &world) {
@@ -208,6 +226,9 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   yaw = newYaw;
   pitch = newPitch;
   onGround = onGroundNow;
+  if (isPassenger()) {
+    return;
+  }
   setPos(pos);
   world.synchronizeEntityAfterMove(*this, prev);
   if (isShiftKeyDown() && !isSleeping()) {

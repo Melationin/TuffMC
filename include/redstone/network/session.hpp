@@ -121,7 +121,8 @@ public:
   // 变为驻留的区块才对网络可见；真正的受管移除会立即作废待发送队列及区块代际令牌。
   void setManagedResidencyProvider(
       std::function<bool(int, int)>,
-      std::function<std::vector<std::pair<int, int>>()>);
+      std::function<std::vector<std::pair<int, int>>()> ,
+      bool syncImmediately = true);
   void managedChunkResidency(int chunkX, int chunkZ, bool resident);
   bool hasManagedChunk(int chunkX, int chunkZ) const;
   // 绑定指令树与运行时上下文：两者的宿主都在服务端主循环中，生命周期覆盖所有会话。
@@ -136,9 +137,10 @@ public:
   World &world() noexcept { return *world_; }
   const World &world() const noexcept { return *world_; }
   // 发送 ClientboundRespawnPacket 并将客户端区块、实体与光照跟踪状态重置到 targetWorld
-  //（D-2 阶段实现，暂不含传送门搜索与生成）。
+  //（保留玩家实体 ID，应用跨维位置/旋转/速度并同步难度与玩家能力）。
   void switchDimension(World &targetWorld, const DimensionStem &stem,
-                       Vec3 spawnPos, float yaw = 0, float pitch = 0);
+                       Vec3 spawnPos, float yaw = 0, float pitch = 0,
+                       Vec3 deltaMovement = {});
   // 发送 ClientboundTickingStatePacket / ClientboundTickingStepPacket 同步服务端 tick 速率/步进状态。
   void sendTickingState(const TickRateManager &);
   void sendTickingStep(const TickRateManager &);
@@ -267,6 +269,7 @@ private:
   std::string username_, error_;
   Uuid uuid_{};
   Vec3 position_;
+  Vec3 respawnMotion_{};
   float yaw_ = 0, pitch_ = 0;
   std::array<ItemStack, 41> inventory_{};
   int selectedSlot_ = 0;

@@ -74,6 +74,16 @@ public:
   }
   bool canSerialize() const override { return false; }
 
+  // 26.1 Player.getDimensionChangingDelay (Player.java:391-393)
+  int dimensionChangingDelay() const override { return 10; }
+  // 26.1 NetherPortalBlock.getPortalTransitionTime (NetherPortalBlock.java:121-129)
+  int portalTransitionTime(const World &world) const override;
+  // 26.1 ServerPlayer.processPortalCooldown (ServerPlayer.java:1918-1922)
+  void processPortalCooldown() override;
+  bool isChangingDimension() const noexcept { return changingDimension_; }
+  void setChangingDimension(bool value) noexcept { changingDimension_ = value; }
+  void hasChangedDimension() noexcept { changingDimension_ = false; }
+
   EntityDimensions getDimensions(Pose pose) const override;
   void syncDataFields() override;
   void tick(World &world) override;
@@ -107,6 +117,9 @@ public:
   ItemCooldowns cooldowns;
   /// 物品拾取回调钩子：之所以通过回调解耦，是因为实体核心库不直接持有协议玩家背包，由服务端会话层注入并返还实际收进背包的物品数量。
   std::function<int(const ItemStack &)> onItemPickup;
+
+private:
+  bool changingDimension_ = false;
 };
 
 /// 当世界中至少存在一名存活的非旁观者玩家，且所有非旁观者玩家的 `sleepCounter` 均达到 `ServerPlayer::kSleepDurationTicks` 时返回 `true`。

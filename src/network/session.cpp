@@ -242,6 +242,9 @@ void Session::attachPlayerEntity() {
   }
   player->yaw = yaw_;
   player->pitch = pitch_;
+  player->creative = (gameMode_ == 1);
+  player->setSpectator(gameMode_ == 3);
+  player->noPhysics = (gameMode_ == 3);
   player->onItemPickup = [this](const ItemStack &item) -> int {
     if (item.empty() || phase_ != Phase::Play)
       return 0;
@@ -548,7 +551,7 @@ void Session::writeCommonPlayerSpawnInfo(Writer &out, const std::string &dimId,
   out.bool_(false);
   out.bool_(isFlat);
   out.bool_(false);
-  out.varInt(0);
+  out.varInt(playerEntity_ ? playerEntity_->portalCooldown : 0);
   out.varInt(seaLevel);
 }
 
@@ -617,7 +620,9 @@ void Session::join() {
   out.bool_(true);
   send("player_info_update", out);
   out = {};
-  out.u8(15);
+  const std::uint8_t abilityFlags =
+      (gameMode_ == 1) ? 0x0F : ((gameMode_ == 3) ? 0x07 : 0x00);
+  out.u8(abilityFlags);
   out.f32(0.05f);
   out.f32(0.1f);
   send("player_abilities", out);
@@ -680,13 +685,15 @@ void Session::finishRespawn() {
   respawning_ = false;
   Writer out;
   out.varInt(pendingTeleportId_);
-  positionPacket(out, position_, {}, yaw_, pitch_);
+  positionPacket(out, position_, respawnMotion_, yaw_, pitch_);
+  respawnMotion_ = {};
   send("player_position", out);
   broadcastEntities();
 }
 
 void Session::switchDimension(World &targetWorld, const DimensionStem &stem,
-                              Vec3 spawnPos, float yaw, float pitch) {
+                              Vec3 spawnPos, float yaw, float pitch,
+                              Vec3 deltaMovement) {
   const int height = targetWorld.maxY() - targetWorld.minY();
   if (height < kDimensionMinHeight || (height & 15) != 0 ||
       (targetWorld.minY() & 15) != 0)
@@ -708,12 +715,20 @@ void Session::switchDimension(World &targetWorld, const DimensionStem &stem,
                                        ? normalizeDimensionId(stem.typeId)
                                        : normalizeDimensionId(targetWorld.dimension().id));
   position_ = spawnPos;
-  yaw_ = yaw;
-  pitch_ = pitch;
+  yaw_ = std::fmod(yaw, 360.0f);
+  pitch_ = std::clamp(pitch, -90.0f, 90.0f);
+  respawnMotion_ = deltaMovement;
   if (playerEntity_) {
-    playerEntity_->yaw = yaw;
-    playerEntity_->pitch = pitch;
+    playerEntity_->yaw = yaw_;
+    playerEntity_->pitch = pitch_;
+    playerEntity_->setYHeadRot(yaw_);
+    playerEntity_->yHeadRotO = yaw_;
     playerEntity_->setPos(spawnPos);
+    playerEntity_->setDeltaMovement(deltaMovement);
+    ++playerEntity_->motionRevision;
+    playerEntity_->setOldPosAndRot();
+    playerEntity_->clearPortalProcess();
+    playerEntity_->setChangingDimension(true);
     world_->addEntityWithId(playerEntity_, options_.playerId);
   }
   teleportPending_ = true;
@@ -729,9 +744,10 @@ void Session::switchDimension(World &targetWorld, const DimensionStem &stem,
   Writer out;
   writeCommonPlayerSpawnInfo(
       out, currentDimensionId_, data_.dimensionTypeId(currentDimensionTypeId_),
-      options_.hashedSeed, options_.isFlat, options_.seaLevel);
+      options_.hashedSeed, options_.isFlat, targetWorld.seaLevel);
   out.u8(3); // ClientboundRespawnPacket.KEEP_ALL_DATA
   send("respawn", out);
+  sendDifficulty(world_->difficulty, false);
   out = {};
   out.string(currentDimensionId_);
   out.position({int(std::floor(position_.x)), int(std::floor(position_.y)),
@@ -740,7 +756,9 @@ void Session::switchDimension(World &targetWorld, const DimensionStem &stem,
   out.f32(0);
   send("set_default_spawn_position", out);
   out = {};
-  out.u8(15);
+  const std::uint8_t abilityFlags =
+      (gameMode_ == 1) ? 0x0F : ((gameMode_ == 3) ? 0x07 : 0x00);
+  out.u8(abilityFlags);
   out.f32(0.05f);
   out.f32(0.1f);
   send("player_abilities", out);
@@ -748,7 +766,7 @@ void Session::switchDimension(World &targetWorld, const DimensionStem &stem,
   out = {};
   out.varInt(options_.viewDistance);
   send("set_chunk_cache_radius", out);
-  if (managedResidency_) {
+  if (managedResidency_ || managedChunks_) {
     syncManagedResidency();
   } else {
     const int cx0 = chunkCoord(position_.x);
@@ -920,8 +938,11 @@ void Session::play(int id, Reader &in) {
     return id == data_.packet("play", "serverbound", name);
   };
   if (is("accept_teleportation")) {
-    if (in.varInt() == pendingTeleportId_)
+    if (in.varInt() == pendingTeleportId_) {
       teleportPending_ = false;
+      if (playerEntity_)
+        playerEntity_->hasChangedDimension();
+    }
     if (!in.empty())
       throw ProtocolError("bad teleport ack");
   } else if (is("keep_alive")) {

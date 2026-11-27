@@ -2,6 +2,7 @@
 // 多维度服务端世界管理：封装各维度的运行时实例（DimensionLevel）与跨维度协同入口（ServerWorldSet）。
 #include "redstone/world/level/dimension.hpp"
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/portal.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include "redstone/world/level/world_chunk_manager.hpp"
 #include <cstdint>
@@ -106,6 +107,9 @@ public:
   void flushAndSaveOnShutdown();
   // 仅保存当前共享元数据（level.dat、world_clocks.dat）及各维度的持久化加载票（chunk_tickets.dat）。
   void saveMetadataAndTickets();
+  void setPlayerPortalTransferHandler(PlayerPortalTransferHandler handler) {
+    playerPortalTransferHandler_ = std::move(handler);
+  }
   const std::shared_ptr<PeriodicCleanupManager> &cleanupManager() const noexcept {
     return cleanupManager_;
   }
@@ -120,6 +124,7 @@ private:
   // 生成器持有该注册表的引用，必须比 levels_ 活得久（声明在前、析构在后）。
   std::shared_ptr<const worldgen::WorldgenRegistries> worldgenRegistries_;
   std::vector<std::unique_ptr<DimensionLevel>> levels_;
+  PlayerPortalTransferHandler playerPortalTransferHandler_;
 };
 
 // 基于共享的世界主种子，确定性地为指定维度派生各自的 RNG 种子（主世界直接沿用 worldSeed）。

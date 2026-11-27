@@ -694,6 +694,10 @@ public:
   bool spawnPatrols = true;
   bool spawnPhantoms = true;
   bool spawnWanderingTraders = true;
+  // 26.1 GameRules.PLAYERS_NETHER_PORTAL_DEFAULT_DELAY /
+  // PLAYERS_NETHER_PORTAL_CREATIVE_DELAY 的运行期快照。
+  int playersNetherPortalDefaultDelay = 80;
+  int playersNetherPortalCreativeDelay = 0;
   // S-5：CustomSpawnerSet 在原版只挂载在 minecraft:overworld（由 setDimension 维护）。
   bool customSpawnersEnabled = true;
   // 刷怪表来源（群系 spawners / spawn_costs、结构 spawn_overrides）。

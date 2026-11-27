@@ -1087,6 +1087,16 @@ WorldGameRules loadWorldGameRulesFromLevel(const nbt::RootTag &levelRoot) {
   (void)readLegacyRuleBool(
       *rules, {"minecraft:spawn_wandering_traders", "doTraderSpawning"},
       result.spawnWanderingTraders);
+  (void)readLegacyRuleInt(
+      *rules,
+      {"minecraft:players_nether_portal_default_delay",
+       "playersNetherPortalDefaultDelay"},
+      result.playersNetherPortalDefaultDelay, 0);
+  (void)readLegacyRuleInt(
+      *rules,
+      {"minecraft:players_nether_portal_creative_delay",
+       "playersNetherPortalCreativeDelay"},
+      result.playersNetherPortalCreativeDelay, 0);
   return result;
 }
 
@@ -1139,6 +1149,22 @@ WorldGameRules loadWorldGameRules(const std::filesystem::path &path) {
     if (tickSpeed->type != 3 || tickSpeed->number < 0)
       throw nbt::Error("invalid game rule minecraft:random_tick_speed");
     result.randomTickSpeed = static_cast<int>(tickSpeed->number);
+  }
+  if (const Tag *portalDefaultDelay =
+          data.get("minecraft:players_nether_portal_default_delay")) {
+    if (portalDefaultDelay->type != 3 || portalDefaultDelay->number < 0)
+      throw nbt::Error(
+          "invalid game rule minecraft:players_nether_portal_default_delay");
+    result.playersNetherPortalDefaultDelay =
+        static_cast<int>(portalDefaultDelay->number);
+  }
+  if (const Tag *portalCreativeDelay =
+          data.get("minecraft:players_nether_portal_creative_delay")) {
+    if (portalCreativeDelay->type != 3 || portalCreativeDelay->number < 0)
+      throw nbt::Error(
+          "invalid game rule minecraft:players_nether_portal_creative_delay");
+    result.playersNetherPortalCreativeDelay =
+        static_cast<int>(portalCreativeDelay->number);
   }
   return result;
 }
@@ -1956,6 +1982,10 @@ void saveWorldGameRules(const std::filesystem::path &worldDir,
   writeBool("minecraft:spawn_phantoms", rules.spawnPhantoms);
   writeBool("minecraft:spawn_wandering_traders",
             rules.spawnWanderingTraders);
+  setCompoundField(data, "minecraft:players_nether_portal_default_delay",
+                   makeIntTag(std::max(0, rules.playersNetherPortalDefaultDelay)));
+  setCompoundField(data, "minecraft:players_nether_portal_creative_delay",
+                   makeIntTag(std::max(0, rules.playersNetherPortalCreativeDelay)));
   // game_rules.dat 是 SavedData：未建模的规则键与顶层未知字段原样保留，
   // 因此这里只覆盖已建模键，不做整体重写。
   replaceWithGzip(path, nbt::compress(nbt::writeRoot(document), 31));

@@ -857,15 +857,23 @@ bool isEntityRegisteredInWorld(const World &world,
          world.entities.end();
 }
 
-bool teleportEntityTreeThroughPortal(World &sourceWorld,
-                                     const std::shared_ptr<Entity> &entity,
-                                     World &targetWorld,
-                                     const PortalTransitionResult &transition,
-                                     bool asPassenger) {
+bool teleportEntityTreeThroughPortal(
+    World &sourceWorld, const std::shared_ptr<Entity> &entity,
+    World &targetWorld, WorldChunkManager *sourceChunkManager,
+    WorldChunkManager *targetChunkManager,
+    const PortalTransitionResult &transition, bool asPassenger,
+    const PlayerPortalTransferHandler &playerTransferHandler) {
   if (!entity || entity->isRemoved() ||
       !isEntityRegisteredInWorld(sourceWorld, entity)) {
     return false;
   }
+
+  // Capture cooldown delay before ejectPassengers(), since vehicles carrying a
+  // ServerPlayer delegate dimensionChangingDelay() to their first passenger (10 vs 300).
+  const int cooldownDelay =
+      (!asPassenger && !entity->isOnPortalCooldown())
+          ? entity->dimensionChangingDelay()
+          : entity->portalCooldown;
 
   // 26.1 Entity.teleport (Entity.java:2986-2988) & Entity.teleportCrossDimension
   // (Entity.java:3014-3048): detach root from any vehicle, eject and recursively
@@ -887,10 +895,33 @@ bool teleportEntityTreeThroughPortal(World &sourceWorld,
         transition.position + (passenger->position - entity->position);
     passengerTransition.deltaMovement = rotateDeltaMovementForPortal(
         passenger->deltaMovement, transition.yawDelta, passenger->pitch);
-    if (teleportEntityTreeThroughPortal(sourceWorld, passenger, targetWorld,
-                                        passengerTransition,
-                                        /*asPassenger=*/true)) {
+    if (teleportEntityTreeThroughPortal(
+            sourceWorld, passenger, targetWorld, sourceChunkManager,
+            targetChunkManager, passengerTransition, /*asPassenger=*/true,
+            playerTransferHandler)) {
       newPassengers.push_back(passenger);
+    }
+  }
+
+  if (entity->isPlayer() && playerTransferHandler) {
+    if (!asPassenger)
+      entity->setPortalCooldown(cooldownDelay);
+    entity->clearPortalProcess();
+    if (playerTransferHandler(PlayerPortalTransferRequest{
+            sourceWorld,
+            targetWorld,
+            sourceChunkManager,
+            targetChunkManager,
+            entity,
+            transition,
+            asPassenger,
+        })) {
+      for (const std::shared_ptr<Entity> &newPassenger : newPassengers) {
+        if (newPassenger && !newPassenger->isRemoved()) {
+          newPassenger->startRiding(*entity, /*force=*/true, /*sendEvent=*/false);
+        }
+      }
+      return true;
     }
   }
 
@@ -910,7 +941,7 @@ bool teleportEntityTreeThroughPortal(World &sourceWorld,
   // 26.1 Entity.java:2561,2977: handlePortal sets cooldown on the root traveler,
   // while teleportCrossDimension (restoreFrom) preserves passengers' existing cooldown.
   if (!asPassenger)
-    entity->setPortalCooldown();
+    entity->setPortalCooldown(cooldownDelay);
   entity->clearPortalProcess();
 
   targetWorld.addEntity(entity);
@@ -1047,7 +1078,8 @@ bool teleportEntityThroughPortal(
     Pos portalEntryPos,
     const std::function<World *(std::string_view)> &findWorld,
     const std::function<WorldChunkManager *(std::string_view)> &findChunkManager,
-    const WorldBorderBounds &targetBorder) {
+    const WorldBorderBounds &targetBorder,
+    const PlayerPortalTransferHandler &playerTransferHandler) {
   if (!entity || entity->isRemoved() ||
       !isEntityRegisteredInWorld(sourceWorld, entity)) {
     return false;
@@ -1061,30 +1093,34 @@ bool teleportEntityThroughPortal(
   if (!targetWorld)
     return false;
 
-  if (!teleportEntityTreeThroughPortal(sourceWorld, entity, *targetWorld,
-                                       *transition, /*asPassenger=*/false)) {
+  WorldChunkManager *sourceChunkManager =
+      findChunkManager ? findChunkManager(sourceWorld.dimensionId()) : nullptr;
+  WorldChunkManager *targetChunkManager =
+      findChunkManager ? findChunkManager(transition->targetDimensionId) : nullptr;
+  if (!teleportEntityTreeThroughPortal(
+          sourceWorld, entity, *targetWorld, sourceChunkManager,
+          targetChunkManager, *transition, /*asPassenger=*/false,
+          playerTransferHandler)) {
     return false;
   }
 
-  if (findChunkManager) {
-    if (WorldChunkManager *chunkManager =
-            findChunkManager(transition->targetDimensionId)) {
-      const Pos ticketBlockPos =
-          transition->createdPortal
-              ? Pos{static_cast<int>(std::floor(transition->position.x)),
-                    static_cast<int>(std::floor(transition->position.y)),
-                    static_cast<int>(std::floor(transition->position.z))}
-              : transition->exitPortalPos;
-      const ChunkTicketPos ticketPos{ticketBlockPos.x >> 4,
-                                     ticketBlockPos.z >> 4};
-      chunkManager->addPortalTicket(ticketPos, PortalForcer::kTicketRadius);
-    }
+  if (targetChunkManager) {
+    const Pos ticketBlockPos =
+        transition->createdPortal
+            ? Pos{static_cast<int>(std::floor(transition->position.x)),
+                  static_cast<int>(std::floor(transition->position.y)),
+                  static_cast<int>(std::floor(transition->position.z))}
+            : transition->exitPortalPos;
+    const ChunkTicketPos ticketPos{ticketBlockPos.x >> 4,
+                                   ticketBlockPos.z >> 4};
+    targetChunkManager->addPortalTicket(ticketPos, PortalForcer::kTicketRadius);
   }
   return true;
 }
 
-std::size_t processPendingPortalTransfers(ServerWorldSet &worlds,
-                                          const WorldBorderBounds &targetBorder) {
+std::size_t processPendingPortalTransfers(
+    ServerWorldSet &worlds, const WorldBorderBounds &targetBorder,
+    const PlayerPortalTransferHandler &playerTransferHandler) {
   std::size_t transferred = 0;
   auto findWorld = [&worlds](std::string_view id) -> World * {
     auto *level = worlds.find(id);
@@ -1101,7 +1137,8 @@ std::size_t processPendingPortalTransfers(ServerWorldSet &worlds,
     for (const auto &req : pending) {
       if (teleportEntityThroughPortal(*level->world, req.entity,
                                       req.portalEntryPos, findWorld,
-                                      findChunkManager, targetBorder)) {
+                                      findChunkManager, targetBorder,
+                                      playerTransferHandler)) {
         ++transferred;
       }
     }

@@ -452,10 +452,11 @@ void Session::lightChunkLifecycle(int chunkX, int chunkZ, bool loaded) {
 
 void Session::setManagedResidencyProvider(
     std::function<bool(int, int)> resident,
-    std::function<std::vector<std::pair<int, int>>()> chunks) {
+    std::function<std::vector<std::pair<int, int>>()> chunks,
+    bool syncImmediately) {
   managedResidency_ = std::move(resident);
   managedChunks_ = std::move(chunks);
-  if (closed())
+  if (closed() || !syncImmediately)
     return;
   if (phase_ != Phase::Play) {
     // Provider installation commonly happens during Handshake. Do not encode

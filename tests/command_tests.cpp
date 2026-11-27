@@ -777,6 +777,24 @@ void difficultyGameRuleGameModeSummonCommands() {
   require(dispatcher.run("gamerule spawn_mobs true", adminSrc, ctx) == 1,
           "gamerule spawn_mobs true executes");
   require(rules.spawnMobs && world.spawnMobs, "spawn_mobs enabled");
+  require(dispatcher.run("gamerule players_nether_portal_default_delay", adminSrc,
+                         ctx) == 80,
+          "default portal delay queries 80");
+  require(dispatcher.run("gamerule players_nether_portal_default_delay 15",
+                         adminSrc, ctx) == 15,
+          "gamerule sets players_nether_portal_default_delay");
+  require(rules.playersNetherPortalDefaultDelay == 15 &&
+              world.playersNetherPortalDefaultDelay == 15,
+          "players_nether_portal_default_delay propagated");
+  require(dispatcher.run("gamerule players_nether_portal_creative_delay",
+                         adminSrc, ctx) == 0,
+          "default creative portal delay queries 0");
+  require(dispatcher.run("gamerule players_nether_portal_creative_delay 4",
+                         adminSrc, ctx) == 4,
+          "gamerule sets players_nether_portal_creative_delay");
+  require(rules.playersNetherPortalCreativeDelay == 4 &&
+              world.playersNetherPortalCreativeDelay == 4,
+          "players_nether_portal_creative_delay propagated");
 
   require(dispatcher.run("gamemode spectator", adminSrc, ctx) == 1,
           "gamemode spectator executes");

@@ -401,8 +401,9 @@ void Entity::handlePortal(World &world) {
     portalProcess_.portalTime = std::max(portalProcess_.portalTime - 4, 0);
   } else {
     portalProcess_.insidePortalThisTick = false;
-    // Non-player entities have transition time 0 in NetherPortalBlock.
-    ready = allowed && portalProcess_.portalTime++ >= 0;
+    // 26.1 PortalProcessor.processPortalTeleportation:
+    // allowedToTeleport && this.portalTime++ >= this.portal.getPortalTransitionTime(serverLevel, entity)
+    ready = allowed && portalProcess_.portalTime++ >= portalTransitionTime(world);
   }
   if (ready) {
     setPortalCooldown();

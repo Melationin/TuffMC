@@ -1090,6 +1090,50 @@ int main() try {
     // SHA-256 of 8 zero bytes starts with af5570f5 a1810b7a -> LE int64 0x7a0b81a1f57055af.
     assert(obfuscateSeed(0) == static_cast<std::int64_t>(0x7a0b81a1f57055afLL));
   }
+
+  {
+    // Round-trip players_nether_portal_default_delay & creative_delay in game_rules.dat and legacy level.dat.
+    const auto rulesDir = std::filesystem::temp_directory_path() /
+                          "redstone-portal-gamerules-roundtrip";
+    std::error_code ec;
+    std::filesystem::remove_all(rulesDir, ec);
+    std::filesystem::create_directories(rulesDir);
+
+    const WorldGameRules defaults = loadWorldGameRules(gameRulesPath(rulesDir));
+    assert(defaults.playersNetherPortalDefaultDelay == 80);
+    assert(defaults.playersNetherPortalCreativeDelay == 0);
+
+    WorldGameRules custom;
+    custom.playersNetherPortalDefaultDelay = 45;
+    custom.playersNetherPortalCreativeDelay = 3;
+    saveWorldGameRules(rulesDir, custom);
+
+    const WorldGameRules reloaded = loadWorldGameRules(gameRulesPath(rulesDir));
+    assert(reloaded.playersNetherPortalDefaultDelay == 45);
+    assert(reloaded.playersNetherPortalCreativeDelay == 3);
+
+    nbt::RootTag legacy;
+    legacy.value.type = 10;
+    nbt::Tag dataTag;
+    dataTag.type = 10;
+    nbt::Tag rulesTag;
+    rulesTag.type = 10;
+    nbt::Tag defTag;
+    defTag.type = 8;
+    defTag.text = "120";
+    nbt::Tag creTag;
+    creTag.type = 8;
+    creTag.text = "5";
+    rulesTag.compound.emplace("playersNetherPortalDefaultDelay", std::move(defTag));
+    rulesTag.compound.emplace("playersNetherPortalCreativeDelay", std::move(creTag));
+    dataTag.compound.emplace("GameRules", std::move(rulesTag));
+    legacy.value.compound.emplace("Data", std::move(dataTag));
+    const WorldGameRules migrated = loadWorldGameRulesFromLevel(legacy);
+    assert(migrated.playersNetherPortalDefaultDelay == 120);
+    assert(migrated.playersNetherPortalCreativeDelay == 5);
+
+    std::filesystem::remove_all(rulesDir, ec);
+  }
   return 0;
 } catch (const std::exception &failure) {
   std::fprintf(stderr, "storage test failure: %s\n", failure.what());

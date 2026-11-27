@@ -51,6 +51,10 @@ struct WorldGameRules {
   bool spawnPatrols = true;
   bool spawnPhantoms = true;
   bool spawnWanderingTraders = true;
+  // 26.1 GameRules.PLAYERS_NETHER_PORTAL_DEFAULT_DELAY (default 80, min 0) and
+  // GameRules.PLAYERS_NETHER_PORTAL_CREATIVE_DELAY (default 0, min 0).
+  int playersNetherPortalDefaultDelay = 80;
+  int playersNetherPortalCreativeDelay = 0;
 };
 
 // 表示单个世界时钟的运行时状态（总刻数、子刻小数进度、倍率与暂停标志）。

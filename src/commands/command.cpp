@@ -1006,6 +1006,14 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
   addIntRule("max_snow_accumulation_height",
              &WorldGameRules::maxSnowAccumulationHeight,
              &World::maxSnowAccumulationHeight, 0, 8, 1, {"1", "0", "8"});
+  addIntRule("players_nether_portal_default_delay",
+             &WorldGameRules::playersNetherPortalDefaultDelay,
+             &World::playersNetherPortalDefaultDelay, 0,
+             std::numeric_limits<int>::max(), 80, {"80", "0"});
+  addIntRule("players_nether_portal_creative_delay",
+             &WorldGameRules::playersNetherPortalCreativeDelay,
+             &World::playersNetherPortalCreativeDelay, 0,
+             std::numeric_limits<int>::max(), 0, {"0", "1"});
 }
 
 void registerGameModeCommand(Dispatcher &dispatcher) {

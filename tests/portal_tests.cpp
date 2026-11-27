@@ -2,6 +2,7 @@
 
 #include "redstone/core/nbt.hpp"
 #include "redstone/world/entity/mob/villager.hpp"
+#include "redstone/world/entity/player.hpp"
 #include "redstone/world/level/poi.hpp"
 #include "redstone/world/chunk/region.hpp"
 #include "redstone/world/level/server_worlds.hpp"
@@ -1065,6 +1066,162 @@ void testVehicleAndPassengerPortalRules() {
   }
 }
 
+void testPlayerPortalTransitionDelayAndDecay() {
+  auto makeTwoDimWorlds = [](int defaultDelay, int creativeDelay) {
+    ServerWorldSet worlds;
+    auto owLevel = std::make_unique<DimensionLevel>();
+    owLevel->stem = {"minecraft:overworld", "minecraft:overworld",
+                     overworldDimensionType()};
+    owLevel->world = std::make_unique<World>();
+    owLevel->world->setDimension(owLevel->stem.type, owLevel->stem.id);
+    owLevel->world->playersNetherPortalDefaultDelay = defaultDelay;
+    owLevel->world->playersNetherPortalCreativeDelay = creativeDelay;
+    owLevel->world->loadChunk(0, 0);
+
+    auto netherLevel = std::make_unique<DimensionLevel>();
+    netherLevel->stem = {"minecraft:the_nether", "minecraft:the_nether",
+                         netherDimensionType()};
+    netherLevel->world = std::make_unique<World>(0, 256);
+    netherLevel->world->setDimension(netherLevel->stem.type,
+                                     netherLevel->stem.id);
+    netherLevel->world->playersNetherPortalDefaultDelay = defaultDelay;
+    netherLevel->world->playersNetherPortalCreativeDelay = creativeDelay;
+    netherLevel->world->loadChunk(0, 0);
+
+    World &ow = *owLevel->world;
+    World &nether = *netherLevel->world;
+    buildFloor(ow, 4, 12, 69, 4, 12, Blocks::OBSIDIAN.defaultState());
+    buildObsidianFrame(ow, {8, 70, 8}, PortalAxis::X, 2, 3, true);
+    assert(ow.setBlock({8, 70, 8}, Blocks::FIRE.defaultState(), 3));
+
+    buildFloor(nether, 0, 5, 69, 0, 5, Blocks::OBSIDIAN.defaultState());
+    buildObsidianFrame(nether, {2, 70, 2}, PortalAxis::Z, 2, 3, true);
+    assert(nether.setBlock({2, 70, 2}, Blocks::FIRE.defaultState(), 3));
+
+    worlds.levels().push_back(std::move(owLevel));
+    worlds.levels().push_back(std::move(netherLevel));
+    return worlds;
+  };
+
+  // 1. Survival player with default 26.1 delay (80): 80 ticks of accumulation
+  // does not transfer yet (portalTime 0..79 -> 80); 81st handlePortal (80++ >= 80) transfers.
+  {
+    ServerWorldSet worlds = makeTwoDimWorlds(80, 0);
+    World &ow = *worlds.levels()[0]->world;
+    World &nether = *worlds.levels()[1]->world;
+    auto player = std::make_shared<ServerPlayer>(ow, Vec3{5.5, 70.0, 5.5},
+                                                 "SurvivalP");
+    player->creative = false;
+    ow.addEntity(player);
+    assert(player->dimensionChangingDelay() == 10);
+    assert(player->portalTransitionTime(ow) == 80);
+
+    player->applyClientMovement(ow, {7.5, 70.0, 8.5}, 0.0f, 0.0f, true);
+    assert(player->portalProcess().active);
+    assert(player->portalProcess().portalTime == 0);
+
+    for (int t = 1; t <= 80; ++t) {
+      worlds.tick();
+      assert(ow.entities.size() == 1);
+      assert(nether.entities.empty());
+      assert(player->portalProcess().portalTime == t);
+    }
+    worlds.tick();
+    assert(ow.entities.empty());
+    assert(nether.entities.size() == 1);
+    assert(nether.entities[0].get() == player.get());
+    assert(player->portalCooldown == 10);
+    assert(!player->portalProcess().active);
+  }
+
+  // 2. Creative player with default 26.1 creative delay (0): transfers on tick 1.
+  {
+    ServerWorldSet worlds = makeTwoDimWorlds(80, 0);
+    World &ow = *worlds.levels()[0]->world;
+    World &nether = *worlds.levels()[1]->world;
+    auto player = std::make_shared<ServerPlayer>(ow, Vec3{5.5, 70.0, 5.5},
+                                                 "CreativeP");
+    player->creative = true;
+    ow.addEntity(player);
+    assert(player->portalTransitionTime(ow) == 0);
+
+    player->applyClientMovement(ow, {7.5, 70.0, 8.5}, 0.0f, 0.0f, true);
+    worlds.tick();
+    assert(ow.entities.empty());
+    assert(nether.entities.size() == 1);
+    assert(player->portalCooldown == 10);
+    assert(!player->portalProcess().active);
+  }
+
+  // 3. Custom game rules override default/creative delays; stepping out decays -4/tick.
+  {
+    ServerWorldSet worlds = makeTwoDimWorlds(10, 3);
+    World &ow = *worlds.levels()[0]->world;
+    World &nether = *worlds.levels()[1]->world;
+    auto survival = std::make_shared<ServerPlayer>(ow, Vec3{5.5, 70.0, 5.5},
+                                                   "CustomSurv");
+    survival->creative = false;
+    ow.addEntity(survival);
+    assert(survival->portalTransitionTime(ow) == 10);
+
+    survival->applyClientMovement(ow, {7.5, 70.0, 8.5}, 0.0f, 0.0f, true);
+    for (int t = 0; t < 7; ++t) {
+      worlds.tick();
+      assert(ow.entities.size() == 1);
+    }
+    assert(survival->portalProcess().portalTime == 7);
+    survival->applyClientMovement(ow, {5.5, 70.0, 5.5}, 0.0f, 0.0f, true);
+    worlds.tick(); // processes insidePortalThisTick=true -> 8; end-of-tick outside portal
+    assert(survival->portalProcess().portalTime == 8);
+    assert(!survival->portalProcess().insidePortalThisTick);
+    worlds.tick(); // 8 - 4 = 4
+    assert(survival->portalProcess().active);
+    assert(survival->portalProcess().portalTime == 4);
+    worlds.tick(); // 4 - 4 = 0 -> expires
+    assert(!survival->portalProcess().active);
+    assert(survival->portalProcess().portalTime == 0);
+
+    // Creative delay override (3): 3 ticks do not transfer, 4th tick transfers.
+    auto creative = std::make_shared<ServerPlayer>(ow, Vec3{5.5, 70.0, 5.5},
+                                                   "CustomCreat");
+    creative->creative = true;
+    ow.addEntity(creative);
+    assert(creative->portalTransitionTime(ow) == 3);
+    creative->applyClientMovement(ow, {7.5, 70.0, 8.5}, 0.0f, 0.0f, true);
+    for (int t = 0; t < 3; ++t) {
+      worlds.tick();
+      assert(nether.entities.empty());
+    }
+    worlds.tick();
+    assert(nether.entities.size() == 1);
+    assert(nether.entities[0].get() == creative.get());
+  }
+
+  // 4. Vehicle carrying ServerPlayer inherits ServerPlayer's dimensionChangingDelay (10).
+  {
+    ServerWorldSet worlds = makeTwoDimWorlds(80, 0);
+    World &ow = *worlds.levels()[0]->world;
+    World &nether = *worlds.levels()[1]->world;
+    auto cart = std::make_shared<Minecart>(ow, Vec3{7.5, 70.1, 8.5});
+    auto rider = std::make_shared<ServerPlayer>(ow, Vec3{7.5, 70.5, 8.5},
+                                                "CartRider");
+    rider->creative = false;
+    ow.addEntity(cart);
+    ow.addEntity(rider);
+    assert(rider->startRiding(*cart, true));
+    assert(cart->dimensionChangingDelay() == 10);
+
+    worlds.tick(); // cart enters portal
+    assert(ow.entities.size() == 2);
+    worlds.tick(); // cart + rider transfer together
+    assert(ow.entities.empty());
+    assert(nether.entities.size() == 2);
+    assert(rider->isPassenger() && rider->getVehicle().get() == cart.get());
+    assert(cart->portalCooldown == 10);
+    assert(rider->portalCooldown == 0);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1077,6 +1234,7 @@ int main() {
   testColdChunkLoaderWakeupAndSafeRefusal();
   testExitVelocityRotationAndPitchPreservation();
   testVehicleAndPassengerPortalRules();
+  testPlayerPortalTransitionDelayAndDecay();
   std::cout << "All portal tests passed.\n";
   return 0;
 }

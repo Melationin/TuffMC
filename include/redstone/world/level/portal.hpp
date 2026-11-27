@@ -188,6 +188,22 @@ struct PortalTransitionResult {
   bool createdPortal = false;
 };
 
+// 在线玩家跨维度传送的会话层接管请求：
+// 当实体为受网络 Session 托管的 ServerPlayer 时，由服务端/会话层回调负责通过
+// Session::switchDimension 迁移玩家、切换 WorldChunkManager 视图票并保留 playerId；
+// 返回 true 表示钩子已接管并完成该玩家实体的迁移，返回 false 则回退到离线实体迁移。
+struct PlayerPortalTransferRequest {
+  World &sourceWorld;
+  World &targetWorld;
+  WorldChunkManager *sourceChunkManager = nullptr;
+  WorldChunkManager *targetChunkManager = nullptr;
+  std::shared_ptr<Entity> playerEntity;
+  PortalTransitionResult transition;
+  bool asPassenger = false;
+};
+using PlayerPortalTransferHandler =
+    std::function<bool(const PlayerPortalTransferRequest &)>;
+
 // 判断世界是否为支持下界传送门往返的维度（目前为主世界或下界）。
 bool isInPortalDimension(const World &world) noexcept;
 
@@ -212,10 +228,12 @@ bool teleportEntityThroughPortal(
     const std::function<World *(std::string_view)> &findWorld,
     const std::function<WorldChunkManager *(std::string_view)>
         &findChunkManager = {},
-    const WorldBorderBounds &targetBorder = {});
+    const WorldBorderBounds &targetBorder = {},
+    const PlayerPortalTransferHandler &playerTransferHandler = {});
 
 // 批量处理所有世界里待执行的跨维传送请求，避免在实体 tick 遍历期间直接修改跨世界实体列表。
 std::size_t processPendingPortalTransfers(
-    ServerWorldSet &worlds, const WorldBorderBounds &targetBorder = {});
+    ServerWorldSet &worlds, const WorldBorderBounds &targetBorder = {},
+    const PlayerPortalTransferHandler &playerTransferHandler = {});
 
 } // namespace redstone

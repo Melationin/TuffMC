@@ -175,6 +175,10 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     level->world->spawnPhantoms = set.metadata_.gameRules.spawnPhantoms;
     level->world->spawnWanderingTraders =
         set.metadata_.gameRules.spawnWanderingTraders;
+    level->world->playersNetherPortalDefaultDelay =
+        set.metadata_.gameRules.playersNetherPortalDefaultDelay;
+    level->world->playersNetherPortalCreativeDelay =
+        set.metadata_.gameRules.playersNetherPortalCreativeDelay;
     // S-4：群系 spawners / spawn_costs 与结构 spawn_overrides 的只读来源。
     // 生命周期由 ServerWorldSet 的 shared_ptr 持有；未挂载 --worldgen 时为 nullptr，
     // 运行期据此跳过刷怪并计数。
@@ -322,7 +326,7 @@ void ServerWorldSet::tick(bool runsNormally, bool tickChunks) {
     }
     level->world->setGameTime(nextTime);
   }
-  processPendingPortalTransfers(*this);
+  processPendingPortalTransfers(*this, {}, playerPortalTransferHandler_);
   metadata_.gameTime = nextTime;
   if (const DimensionLevel *ow = overworld(); ow && ow->world) {
     metadata_.clearWeatherTime = ow->world->clearWeatherTime;

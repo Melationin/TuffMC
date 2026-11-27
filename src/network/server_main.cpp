@@ -19,6 +19,7 @@
 #include "redstone/network/session.hpp"
 #include "redstone/network/outbox.hpp"
 #include "redstone/network/tick_timing.hpp"
+#include "redstone/world/level/portal.hpp"
 #include "redstone/world/level/server_worlds.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include "redstone/world/level/tickets.hpp"
@@ -534,6 +535,7 @@ private:
 class NetworkTeardownGuard {
 public:
   NetworkTeardownGuard() = default;
+  void trackWorldSet(ServerWorldSet *worldSet) { worldSet_ = worldSet; }
   void track(World *world, WorldChunkManager *manager) {
     if (world)
       worlds_.push_back(world);
@@ -544,6 +546,10 @@ public:
   NetworkTeardownGuard(const NetworkTeardownGuard &) = delete;
   NetworkTeardownGuard &operator=(const NetworkTeardownGuard &) = delete;
   void detach() noexcept {
+    if (worldSet_) {
+      worldSet_->setPlayerPortalTransferHandler({});
+      worldSet_ = nullptr;
+    }
     for (World *world : worlds_) {
       world->lightPublicationObserver = {};
       world->lightChunkLifecycleObserver = {};
@@ -565,6 +571,7 @@ public:
     }
   }
 private:
+  ServerWorldSet *worldSet_ = nullptr;
   std::vector<World *> worlds_;
   std::vector<WorldChunkManager *> managers_;
 };
@@ -1469,8 +1476,72 @@ int runServer(int argc, char **argv) {
           };
     };
     if (worldSet) {
+      teardown.trackWorldSet(&*worldSet);
       for (const auto &level : worldSet->levels())
         bindDimensionObservers(*level->world, level->chunkManager.get());
+      worldSet->setPlayerPortalTransferHandler(
+          [&](const PlayerPortalTransferRequest &req) -> bool {
+            if (!req.playerEntity)
+              return false;
+            std::shared_ptr<Connection> owner;
+            for (auto &c : connections) {
+              if (!c->dead && !c->session.closed() &&
+                  c->session.playerEntity().get() == req.playerEntity.get()) {
+                owner = c;
+                break;
+              }
+            }
+            if (!owner)
+              return false;
+            DimensionLevel *targetLevel =
+                worldSet->find(req.transition.targetDimensionId);
+            if (!targetLevel || !targetLevel->world)
+              return false;
+
+            const auto pid =
+                static_cast<std::uint64_t>(owner->session.playerId());
+            if (req.sourceChunkManager)
+              (void)req.sourceChunkManager->removePlayer(pid);
+            if (req.targetChunkManager) {
+              const Pos ticketBlockPos =
+                  req.transition.createdPortal
+                      ? Pos{static_cast<int>(
+                                std::floor(req.transition.position.x)),
+                            static_cast<int>(
+                                std::floor(req.transition.position.y)),
+                            static_cast<int>(
+                                std::floor(req.transition.position.z))}
+                      : req.transition.exitPortalPos;
+              req.targetChunkManager->addPortalTicket(
+                  ChunkTicketPos{ticketBlockPos.x >> 4, ticketBlockPos.z >> 4},
+                  PortalForcer::kTicketRadius);
+              const ChunkTicketPos targetCenter{
+                  static_cast<int>(std::floor(req.transition.position.x)) >> 4,
+                  static_cast<int>(std::floor(req.transition.position.z)) >> 4};
+              (void)req.targetChunkManager->setPlayer(pid, true, targetCenter);
+              (void)req.targetChunkManager->pump();
+              auto *targetMgr = req.targetChunkManager;
+              owner->session.setManagedResidencyProvider(
+                  [targetMgr](int x, int z) {
+                    return targetMgr->isManaged({x, z});
+                  },
+                  [targetMgr]() { return targetMgr->managedChunks(); },
+                  /*syncImmediately=*/false);
+            } else {
+              owner->session.setManagedResidencyProvider(
+                  {}, {}, /*syncImmediately=*/false);
+            }
+
+            const float newYaw = std::fmod(
+                req.playerEntity->yaw + req.transition.yawDelta, 360.0f);
+            const float clampedPitch =
+                std::clamp(req.playerEntity->pitch, -90.0f, 90.0f);
+            owner->session.switchDimension(
+                *targetLevel->world, targetLevel->stem, req.transition.position,
+                newYaw, clampedPitch, req.transition.deltaMovement);
+            writer.submit(owner, owner->session.takeOutputItems());
+            return true;
+          });
     } else {
       bindDimensionObservers(world, nullptr);
     }
@@ -1550,6 +1621,10 @@ int runServer(int argc, char **argv) {
           level->world->spawnPatrols = rules.spawnPatrols;
           level->world->spawnPhantoms = rules.spawnPhantoms;
           level->world->spawnWanderingTraders = rules.spawnWanderingTraders;
+          level->world->playersNetherPortalDefaultDelay =
+              rules.playersNetherPortalDefaultDelay;
+          level->world->playersNetherPortalCreativeDelay =
+              rules.playersNetherPortalCreativeDelay;
           if (level->generator) {
             auto ctx = level->generator->spawnContext();
             ctx.spawnMobs = rules.spawnMobs;
@@ -1698,7 +1773,18 @@ int runServer(int argc, char **argv) {
         if (socket.get() != invalidSocket && connections.size() < 8) {
           nonblocking(socket.get());
           auto sessionOptions = options;
-          sessionOptions.playerId = world.allocateEntityId();
+          if (worldSet) {
+            int allocId = 1;
+            for (const auto &level : worldSet->levels())
+              if (level && level->world)
+                allocId = std::max(allocId, level->world->nextEntityId);
+            for (const auto &level : worldSet->levels())
+              if (level && level->world)
+                level->world->nextEntityId = allocId + 1;
+            sessionOptions.playerId = allocId;
+          } else {
+            sessionOptions.playerId = world.allocateEntityId();
+          }
           connections.push_back(std::make_shared<Connection>(
               std::move(socket), world, data, std::move(sessionOptions)));
           writer.add(connections.back());

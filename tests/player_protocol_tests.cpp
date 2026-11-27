@@ -1,9 +1,17 @@
 #include "redstone/network/session.hpp"
+#include "redstone/world/chunk/storage.hpp"
+#include "redstone/world/level/portal.hpp"
+#include "redstone/world/level/server_worlds.hpp"
+#include "redstone/world/level/tickets.hpp"
+#include "redstone/world/level/world_chunk_manager.hpp"
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace redstone;
@@ -317,6 +325,474 @@ int main(int argc, char **argv) {
         gotInfoRemove = true;
     }
     assert(gotInfoRemove);
+  }
+
+  // End-to-end Protocol 775 Session Nether Portal transfer (Overworld <-> Nether)
+  // with WorldChunkManager residency + Portal ticket + survival delay + respawn packets.
+  {
+    auto makeAirChunkNbt = [](const ChunkTicketPos &position) {
+      auto add = [](nbt::Tag &parent, const std::string &k, nbt::Tag val) {
+        parent.compound.emplace(k, std::move(val));
+      };
+      auto number = [](int type, std::int64_t v) {
+        nbt::Tag t;
+        t.type = type;
+        t.number = v;
+        return t;
+      };
+      auto str = [](const std::string &s) {
+        nbt::Tag t;
+        t.type = 8;
+        t.text = s;
+        return t;
+      };
+      nbt::RootTag root;
+      root.name = "Level";
+      root.value.type = 10;
+      add(root.value, "DataVersion", number(3, 4786));
+      add(root.value, "xPos", number(3, position.x));
+      add(root.value, "zPos", number(3, position.z));
+      add(root.value, "Status", str("minecraft:full"));
+      add(root.value, "isLightOn", number(1, 1));
+      nbt::Tag air;
+      air.type = 10;
+      add(air, "Name", str("minecraft:air"));
+      nbt::Tag palette;
+      palette.type = 9;
+      palette.listElementType = 10;
+      palette.list.push_back(std::move(air));
+      nbt::Tag states;
+      states.type = 10;
+      add(states, "palette", std::move(palette));
+      nbt::Tag section;
+      section.type = 10;
+      add(section, "Y", number(1, 4));
+      add(section, "block_states", std::move(states));
+      nbt::Tag sections;
+      sections.type = 9;
+      sections.listElementType = 10;
+      sections.list.push_back(std::move(section));
+      add(root.value, "sections", std::move(sections));
+      return nbt::writeRoot(root);
+    };
+
+    struct PortalMemStore final : RawChunkStore {
+      std::function<std::vector<std::uint8_t>(const ChunkTicketPos &)> make;
+      int minC = -3, maxC = 3;
+      StoreReadResult readChunk(const ChunkTicketPos &position) override {
+        if (position.x >= minC && position.x <= maxC && position.z >= minC &&
+            position.z <= maxC) {
+          return {StoreReadStatus::Found, make(position), {}, std::nullopt};
+        }
+        return {StoreReadStatus::Missing, {}, "not generated", std::nullopt};
+      }
+      StoreWriteResult writeChunk(const ChunkTicketPos &,
+                                  std::span<const std::uint8_t>,
+                                  int) override {
+        return {true, false, {}};
+      }
+    };
+
+    auto buildObsidianPortal = [](World &w, Pos bottomLeft, PortalAxis axis) {
+      const BlockState obs = Blocks::OBSIDIAN.defaultState();
+      const int dx = axis == PortalAxis::X ? -1 : 0;
+      const int dz = axis == PortalAxis::X ? 0 : 1;
+      for (int i = -1; i <= 2; ++i) {
+        w.setBlock({bottomLeft.x + dx * i, bottomLeft.y - 1, bottomLeft.z + dz * i},
+                   obs, 3);
+        w.setBlock({bottomLeft.x + dx * i, bottomLeft.y + 3, bottomLeft.z + dz * i},
+                   obs, 3);
+      }
+      for (int h = 0; h < 3; ++h) {
+        w.setBlock({bottomLeft.x - dx, bottomLeft.y + h, bottomLeft.z - dz},
+                   obs, 3);
+        w.setBlock({bottomLeft.x + dx * 2, bottomLeft.y + h, bottomLeft.z + dz * 2},
+                   obs, 3);
+      }
+      assert(w.setBlock(bottomLeft, Blocks::FIRE.defaultState(), 3));
+    };
+
+    ServerWorldSet worlds;
+    auto owLevel = std::make_unique<DimensionLevel>();
+    owLevel->stem = {"minecraft:overworld", "minecraft:overworld",
+                     overworldDimensionType()};
+    owLevel->world = std::make_unique<World>();
+    owLevel->world->setDimension(owLevel->stem.type, owLevel->stem.id);
+    owLevel->world->setSeaLevel(63);
+    auto owStore = std::make_shared<PortalMemStore>();
+    owStore->make = makeAirChunkNbt;
+    owLevel->chunkManager = std::make_unique<WorldChunkManager>(
+        *owLevel->world, owStore, 3, 10,
+        [](const ChunkTicketPos &) -> EntityChunkDataResult {
+          return {EntityChunkDataResult::Status::Empty, {}};
+        });
+
+    auto netherLevel = std::make_unique<DimensionLevel>();
+    netherLevel->stem = {"minecraft:the_nether", "minecraft:the_nether",
+                         netherDimensionType()};
+    netherLevel->world = std::make_unique<World>(0, 256);
+    netherLevel->world->setDimension(netherLevel->stem.type,
+                                     netherLevel->stem.id);
+    netherLevel->world->setSeaLevel(32);
+    auto netherStore = std::make_shared<PortalMemStore>();
+    netherStore->make = makeAirChunkNbt;
+    netherLevel->chunkManager = std::make_unique<WorldChunkManager>(
+        *netherLevel->world, netherStore, 3, 10,
+        [](const ChunkTicketPos &) -> EntityChunkDataResult {
+          return {EntityChunkDataResult::Status::Empty, {}};
+        });
+
+    World &ow = *owLevel->world;
+    World &nether = *netherLevel->world;
+    WorldChunkManager *owMgr = owLevel->chunkManager.get();
+    WorldChunkManager *netherMgr = netherLevel->chunkManager.get();
+
+    // Pre-seed Nether exit portal (axis=z at (1, 70, 1)) and flush so Nether starts cold,
+    // or keep loaded via temporary forced ticket then release before player transfer.
+    for (int cx = -2; cx <= 2; ++cx)
+      for (int cz = -2; cz <= 2; ++cz)
+        netherMgr->setForced({cx, cz}, true);
+    bool netherLoaded = false;
+    for (int iter = 0; iter < 1000; ++iter) {
+      netherMgr->pump();
+      netherLoaded = true;
+      for (int cx = -2; cx <= 2 && netherLoaded; ++cx)
+        for (int cz = -2; cz <= 2 && netherLoaded; ++cz)
+          if (!nether.isChunkLoaded(cx, cz))
+            netherLoaded = false;
+      if (netherLoaded)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(netherLoaded);
+    for (int x = -1; x <= 4; ++x)
+      for (int z = -1; z <= 4; ++z)
+        nether.setBlock({x, 69, z}, Blocks::OBSIDIAN.defaultState(), 3);
+    buildObsidianPortal(nether, {1, 70, 1}, PortalAxis::Z);
+
+    // Load Overworld 5x5 around (0, 0) via player ticket and build Overworld X-axis portal at (8, 70, 8).
+    ServerOptions opts;
+    opts.spawn = {5.5, 70.0, 5.5};
+    opts.playerId = 4242;
+    opts.viewDistance = 3;
+    opts.ticketViewDistance = 3;
+    opts.dimensionId = "minecraft:overworld";
+    opts.dimensionTypeId = "minecraft:overworld";
+    opts.availableDimensions = {"minecraft:overworld", "minecraft:the_nether"};
+    opts.spawnPlayerEntity = true;
+    opts.unlimitedNetwork = true;
+
+    Session portalSession(ow, data, opts);
+    portalSession.setManagedResidencyProvider(
+        [owMgr](int x, int z) { return owMgr->isManaged({x, z}); },
+        [owMgr]() { return owMgr->managedChunks(); });
+    (void)owMgr->setPlayer(static_cast<std::uint64_t>(opts.playerId), true,
+                           {0, 0});
+    bool owLoaded = false;
+    for (int iter = 0; iter < 1000; ++iter) {
+      owMgr->pump();
+      owLoaded = true;
+      for (int cx = -2; cx <= 2 && owLoaded; ++cx)
+        for (int cz = -2; cz <= 2 && owLoaded; ++cz)
+          if (!ow.isChunkLoaded(cx, cz))
+            owLoaded = false;
+      if (owLoaded)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(owLoaded);
+    for (int x = 5; x <= 11; ++x)
+      for (int z = 5; z <= 11; ++z)
+        ow.setBlock({x, 69, z}, Blocks::OBSIDIAN.defaultState(), 3);
+    buildObsidianPortal(ow, {8, 70, 8}, PortalAxis::X);
+
+    worlds.levels().push_back(std::move(owLevel));
+    worlds.levels().push_back(std::move(netherLevel));
+
+    worlds.setPlayerPortalTransferHandler(
+        [&](const PlayerPortalTransferRequest &req) -> bool {
+          if (req.playerEntity.get() != portalSession.playerEntity().get())
+            return false;
+          DimensionLevel *targetLevel =
+              worlds.find(req.transition.targetDimensionId);
+          assert(targetLevel && targetLevel->world);
+          const auto pid =
+              static_cast<std::uint64_t>(portalSession.playerId());
+          if (req.sourceChunkManager)
+            (void)req.sourceChunkManager->removePlayer(pid);
+          if (req.targetChunkManager) {
+            const Pos ticketBlockPos =
+                req.transition.createdPortal
+                    ? Pos{static_cast<int>(
+                              std::floor(req.transition.position.x)),
+                          static_cast<int>(
+                              std::floor(req.transition.position.y)),
+                          static_cast<int>(
+                              std::floor(req.transition.position.z))}
+                    : req.transition.exitPortalPos;
+            req.targetChunkManager->addPortalTicket(
+                ChunkTicketPos{ticketBlockPos.x >> 4, ticketBlockPos.z >> 4},
+                PortalForcer::kTicketRadius);
+            const ChunkTicketPos targetCenter{
+                static_cast<int>(std::floor(req.transition.position.x)) >> 4,
+                static_cast<int>(std::floor(req.transition.position.z)) >> 4};
+            (void)req.targetChunkManager->setPlayer(pid, true, targetCenter);
+            (void)req.targetChunkManager->pump();
+            auto *targetMgr = req.targetChunkManager;
+            portalSession.setManagedResidencyProvider(
+                [targetMgr](int x, int z) {
+                  return targetMgr->isManaged({x, z});
+                },
+                [targetMgr]() { return targetMgr->managedChunks(); }, false);
+          }
+          const float newYaw = std::fmod(
+              req.playerEntity->yaw + req.transition.yawDelta, 360.0f);
+          const float clampedPitch =
+              std::clamp(req.playerEntity->pitch, -90.0f, 90.0f);
+          portalSession.switchDimension(
+              *targetLevel->world, targetLevel->stem, req.transition.position,
+              newYaw, clampedPitch, req.transition.deltaMovement);
+          return true;
+        });
+
+    joinPlayer(portalSession, data, "Traveler");
+    portalSession.setGameMode(0); // survival: default 80-tick portal delay
+    assert(portalSession.playerEntity() != nullptr);
+    assert(!portalSession.playerEntity()->creative);
+    (void)drainPackets(portalSession);
+
+    // Walk into Overworld X-axis portal via move_player_pos_rot with yaw=15, pitch=-10.
+    {
+      Writer mv;
+      mv.f64(7.5);
+      mv.f64(70.0);
+      mv.f64(8.5);
+      mv.f32(15.0f);
+      mv.f32(-10.0f);
+      mv.u8(1);
+      portalSession.receive(
+          frame(data.packet("play", "serverbound", "move_player_pos_rot"),
+                mv.data));
+    }
+    assert(portalSession.playerEntity()->portalProcess().active);
+
+    // 80 ticks: must NOT transfer yet!
+    for (int t = 1; t <= 80; ++t) {
+      worlds.tick(true, true);
+      portalSession.tick();
+      assert(&portalSession.world() == &ow);
+      assert(portalSession.currentDimensionId() == "minecraft:overworld");
+      (void)drainPackets(portalSession);
+    }
+
+    // 81st tick: transfers via playerTransferHandler + Session::switchDimension!
+    worlds.tick(true, true);
+    portalSession.tick();
+
+    assert(&portalSession.world() == &nether);
+    assert(portalSession.currentDimensionId() == "minecraft:the_nether");
+    assert(portalSession.playerEntity() != nullptr);
+    assert(portalSession.playerEntity()->id == 4242);
+    assert(portalSession.playerEntity()->portalCooldown == 10);
+    assert(portalSession.playerEntity()->isChangingDimension());
+    assert(!portalSession.playerEntity()->portalProcess().active);
+    assert(ow.entities.empty());
+    bool foundTravelerInNether = false;
+    for (const auto &e : nether.entities)
+      if (e.get() == portalSession.playerEntity().get())
+        foundTravelerInNether = true;
+    assert(foundTravelerInNether);
+
+    // Non-EnderPearl damage is ignored while changingDimension is true.
+    {
+      auto fireDmg = DamageSource::fromKind(DamageKind::Generic);
+      assert(!portalSession.playerEntity()->hurtServer(nether, fireDmg, 2.0f));
+    }
+
+    // Check Old-world player residency released & Target-world Portal + player tickets active.
+    assert(!owMgr->ticketSources().players().contains(4242));
+    assert(netherMgr->ticketSources().players().contains(4242));
+    bool hasTargetPortalTicket = false;
+    for (const Ticket &t :
+         netherMgr->ticketSources().tickets().storage().getTickets({0, 0})) {
+      if (t.type() == ticket_types::Portal &&
+          t.level() == ticket_levels::FullChunkLevel - PortalForcer::kTicketRadius) {
+        hasTargetPortalTicket = true;
+      }
+    }
+    assert(hasTargetPortalTicket);
+
+    // Inspect Protocol 775 packets emitted during dimension switch.
+    const int respawnPktId = data.packet("play", "clientbound", "respawn");
+    const int diffPktId =
+        data.packet("play", "clientbound", "change_difficulty");
+    const int spawnPosPktId =
+        data.packet("play", "clientbound", "set_default_spawn_position");
+    const int abilitiesPktId =
+        data.packet("play", "clientbound", "player_abilities");
+    const int setTimePktId = data.packet("play", "clientbound", "set_time");
+    const int chunkRadiusPktId =
+        data.packet("play", "clientbound", "set_chunk_cache_radius");
+    const int chunkPktId =
+        data.packet("play", "clientbound", "level_chunk_with_light");
+    const int playerPosPktId =
+        data.packet("play", "clientbound", "player_position");
+
+    bool sawRespawn = false, sawDiff = false, sawSpawnPos = false,
+         sawAbilities = false, sawTime = false, sawRadius = false,
+         sawChunk = false, sawPlayerPos = false;
+    double posX = 0.0, posY = 0.0, posZ = 0.0;
+    float posYaw = 0.0f, posPitch = 0.0f;
+    int tpIdSent = -1;
+    for (const auto &p : drainPackets(portalSession)) {
+      if (p.id == respawnPktId) {
+        Reader r(p.payload);
+        assert(r.varInt() == data.dimensionTypeId("minecraft:the_nether"));
+        assert(r.string() == "minecraft:the_nether");
+        (void)r.i64();      // hashedSeed
+        assert(r.u8() == 0); // survival gameMode
+        (void)r.u8();       // prevGameMode
+        (void)r.bool_();    // isDebug
+        (void)r.bool_();    // isFlat
+        assert(!r.bool_()); // no death location
+        assert(r.varInt() == 10); // portalCooldown
+        assert(r.varInt() == 32); // nether seaLevel
+        assert(r.u8() == 3);      // KEEP_ALL_DATA
+        assert(r.empty());
+        sawRespawn = true;
+      } else if (p.id == diffPktId) {
+        sawDiff = true;
+      } else if (p.id == spawnPosPktId) {
+        Reader r(p.payload);
+        assert(r.string() == "minecraft:the_nether");
+        sawSpawnPos = true;
+      } else if (p.id == abilitiesPktId) {
+        Reader r(p.payload);
+        assert(r.u8() == 0x00); // survival abilities flags
+        sawAbilities = true;
+      } else if (p.id == setTimePktId) {
+        sawTime = true;
+      } else if (p.id == chunkRadiusPktId) {
+        Reader r(p.payload);
+        assert(r.varInt() == 3);
+        sawRadius = true;
+      } else if (p.id == chunkPktId) {
+        sawChunk = true;
+      } else if (p.id == playerPosPktId) {
+        Reader r(p.payload);
+        tpIdSent = r.varInt();
+        posX = r.f64();
+        posY = r.f64();
+        posZ = r.f64();
+        (void)r.f64();
+        (void)r.f64();
+        (void)r.f64();
+        posYaw = r.f32();
+        posPitch = r.f32();
+        (void)r.i32();
+        assert(r.empty());
+        sawPlayerPos = true;
+      }
+    }
+    assert(sawRespawn && sawDiff && sawSpawnPos && sawAbilities && sawTime &&
+           sawRadius && sawChunk && sawPlayerPos);
+    assert(std::abs(posX - 1.5) <= 2.0 && std::abs(posY - 70.0) <= 2.0 &&
+           std::abs(posZ - 1.5) <= 2.0);
+    // Overworld portal axis=x -> Nether portal axis=z => yaw rotated +90 (15 -> 105), pitch preserved (-10).
+    assert(std::abs(posYaw - 105.0f) < 1e-4f);
+    assert(std::abs(posPitch - (-10.0f)) < 1e-4f);
+
+    // portalCooldown stays paused while changingDimension is true, and stays refreshed
+    // at 10 while still standing inside the exit portal after accept_teleportation.
+    worlds.tick(true, true);
+    assert(portalSession.playerEntity()->portalCooldown == 10);
+    Writer tpAck;
+    tpAck.varInt(tpIdSent);
+    portalSession.receive(
+        frame(data.packet("play", "serverbound", "accept_teleportation"),
+              tpAck.data));
+    assert(!portalSession.playerEntity()->isChangingDimension());
+    worlds.tick(true, true);
+    assert(portalSession.playerEntity()->portalCooldown == 10);
+
+    // Return trip (Nether -> Overworld) in creative mode (1-tick delay):
+    // step out of Nether exit portal, verify cooldown decrements 10 -> 9 -> 0, switch to creative, walk back in.
+    {
+      Writer mvOut;
+      mvOut.f64(3.5);
+      mvOut.f64(70.0);
+      mvOut.f64(1.5);
+      mvOut.u8(1);
+      portalSession.receive(
+          frame(data.packet("play", "serverbound", "move_player_pos"),
+                mvOut.data));
+    }
+    worlds.tick(true, true);
+    assert(portalSession.playerEntity()->portalCooldown == 9);
+    for (int t = 0; t < 9; ++t)
+      worlds.tick(true, true);
+    assert(portalSession.playerEntity()->portalCooldown == 0);
+    portalSession.setGameMode(1);
+    assert(portalSession.playerEntity()->creative);
+    (void)drainPackets(portalSession);
+
+    {
+      Writer mvBack;
+      mvBack.f64(1.5);
+      mvBack.f64(70.0);
+      mvBack.f64(2.0);
+      mvBack.f32(105.0f);
+      mvBack.f32(5.0f);
+      mvBack.u8(1);
+      portalSession.receive(
+          frame(data.packet("play", "serverbound", "move_player_pos_rot"),
+                mvBack.data));
+    }
+    worlds.tick(true, true);
+    portalSession.tick();
+
+    assert(&portalSession.world() == &ow);
+    assert(portalSession.currentDimensionId() == "minecraft:overworld");
+    assert(portalSession.playerEntity()->id == 4242);
+    assert(portalSession.playerEntity()->portalCooldown == 10);
+    assert(!netherMgr->ticketSources().players().contains(4242));
+    assert(owMgr->ticketSources().players().contains(4242));
+    bool sawBackRespawn = false, sawBackCreativeAbilities = false,
+         sawBackPos = false;
+    for (const auto &p : drainPackets(portalSession)) {
+      if (p.id == respawnPktId) {
+        Reader r(p.payload);
+        assert(r.varInt() == data.dimensionTypeId("minecraft:overworld"));
+        assert(r.string() == "minecraft:overworld");
+        (void)r.i64();
+        assert(r.u8() == 1); // creative
+        (void)r.u8();
+        (void)r.bool_();
+        (void)r.bool_();
+        assert(!r.bool_());
+        assert(r.varInt() == 10);
+        assert(r.varInt() == 63);
+        assert(r.u8() == 3);
+        sawBackRespawn = true;
+      } else if (p.id == abilitiesPktId) {
+        Reader r(p.payload);
+        assert(r.u8() == 0x0F);
+        sawBackCreativeAbilities = true;
+      } else if (p.id == playerPosPktId) {
+        Reader r(p.payload);
+        (void)r.varInt();
+        (void)r.f64();
+        (void)r.f64();
+        (void)r.f64();
+        (void)r.f64();
+        (void)r.f64();
+        (void)r.f64();
+        assert(std::abs(r.f32() - 195.0f) < 1e-4f);
+        assert(std::abs(r.f32() - 5.0f) < 1e-4f);
+        sawBackPos = true;
+      }
+    }
+    assert(sawBackRespawn && sawBackCreativeAbilities && sawBackPos);
   }
 
   return 0;

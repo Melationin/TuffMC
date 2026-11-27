@@ -502,11 +502,17 @@ public:
   void baseTick(World &world);
   void checkBelowWorld(World &world);
   virtual int dimensionChangingDelay() const;
+  // 26.1 Portal.getPortalTransitionTime / NetherPortalBlock.getPortalTransitionTime:
+  // non-player entities transfer immediately (0); ServerPlayer overrides from World game rules.
+  virtual int portalTransitionTime(const World &world) const {
+    (void)world;
+    return 0;
+  }
   virtual bool canUsePortal(bool allowVehicles = false) const;
   bool isOnPortalCooldown() const noexcept { return portalCooldown > 0; }
   void setPortalCooldown() { portalCooldown = dimensionChangingDelay(); }
   void setPortalCooldown(int cooldown) { portalCooldown = cooldown; }
-  void processPortalCooldown();
+  virtual void processPortalCooldown();
   void setAsInsidePortal(Pos pos);
   void handlePortal(World &world);
   void applyFireBlockEffect(World &world, float fireDamage);
