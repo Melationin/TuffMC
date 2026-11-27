@@ -1,5 +1,7 @@
 #include "network/session_internal.hpp"
+#include "redstone/world/block/redstone.hpp"
 #include "redstone/world/entity/entity.hpp"
+#include "redstone/world/item/enchantment.hpp"
 
 namespace redstone::net {
 void Session::acknowledge(int sequence) {
@@ -309,12 +311,15 @@ void Session::playerAction(Reader &in) {
         if (eff > 0)
           speed += static_cast<float>(eff * eff + 1);
       }
-      if (playerEntity_ && playerEntity_->isEyeInWater())
+      if (playerEntity_ && playerEntity_->isEyeInWater() &&
+          EnchantmentHelper::getEnchantmentLevel(*playerEntity_,
+                                                 "minecraft:aqua_affinity") <= 0) {
         speed *= 0.2f;
+      }
       if (playerEntity_ && !playerEntity_->onGround)
         speed /= 5.0f;
-      // TODO(Batch1): Haste, Mining Fatigue, Aqua Affinity, and
-      // BlockBreakSpeed attribute modifiers once those effects/attributes exist.
+      // TODO(Batch1): Haste, Mining Fatigue, and BlockBreakSpeed attribute
+      // modifiers once those effects/attributes exist.
       const int modifier = blockCanHarvestWithTool(state, held) ? 30 : 100;
       return speed / hardness / static_cast<float>(modifier);
     };
@@ -353,7 +358,7 @@ void Session::playerAction(Reader &in) {
           }
           if (toolDamage > 0) {
             ItemStack damaged = held;
-            damaged.hurtAndBreak(toolDamage, false);
+            damaged.hurtAndBreak(toolDamage, false, &world_->random);
             if (!inventory_[selectedSlot_].empty())
               setSlot(selectedSlot_, std::move(damaged));
             else if (playerEntity_)
@@ -793,6 +798,21 @@ std::uint64_t viewModSignature(const ResolvedContainerView &view) {
 void Session::sendContainerContent() {
   if (!openContainer_ || phase_ != Phase::Play)
     return;
+  if (openContainer_->isEnchantmentMenu) {
+    Writer out;
+    out.varInt(openContainer_->containerId);
+    out.varInt(openContainer_->stateId);
+    out.varInt(2 + 36);
+    stack(out, openContainer_->transientSlots[0]);
+    stack(out, openContainer_->transientSlots[1]);
+    for (int i = 9; i <= 35; ++i)
+      stack(out, inventory_[i]);
+    for (int i = 0; i <= 8; ++i)
+      stack(out, inventory_[i]);
+    stack(out, carriedItem_);
+    send("container_set_content", std::move(out));
+    return;
+  }
   ResolvedContainerView view =
       resolveContainerView(*world_, openContainer_->pos, false);
   if (!view.valid() || view.size() != openContainer_->slotCount) {
@@ -815,7 +835,109 @@ void Session::sendContainerContent() {
   openContainer_->lastSeenModCount = viewModSignature(view);
 }
 
+void Session::sendEnchantmentMenuData() {
+  if (!openContainer_ || !openContainer_->isEnchantmentMenu ||
+      phase_ != Phase::Play) {
+    return;
+  }
+  auto sendData = [&](int propId, int val) {
+    Writer out;
+    out.varInt(openContainer_->containerId);
+    out.i16(static_cast<std::int16_t>(propId));
+    out.i16(static_cast<std::int16_t>(val));
+    send("container_set_data", std::move(out));
+  };
+  for (int i = 0; i < 3; ++i)
+    sendData(i, openContainer_->enchantCosts[static_cast<std::size_t>(i)]);
+  sendData(3, openContainer_->enchantmentSeed);
+  for (int i = 0; i < 3; ++i)
+    sendData(4 + i, openContainer_->enchantClues[static_cast<std::size_t>(i)]);
+  for (int i = 0; i < 3; ++i)
+    sendData(7 + i,
+             openContainer_->enchantLevelClues[static_cast<std::size_t>(i)]);
+}
+
+void Session::updateEnchantmentMenuSlots() {
+  if (!openContainer_ || !openContainer_->isEnchantmentMenu || !world_)
+    return;
+  const ItemStack &target = openContainer_->transientSlots[0];
+  auto &costs = openContainer_->enchantCosts;
+  auto &clues = openContainer_->enchantClues;
+  auto &levels = openContainer_->enchantLevelClues;
+  costs = {0, 0, 0};
+  clues = {-1, -1, -1};
+  levels = {-1, -1, -1};
+  const Item *itemDef = target.item();
+  const bool enchantable =
+      !target.empty() && itemDef && itemDef->enchantableValue() > 0 &&
+      (!target.components || (target.components->enchantments.empty() &&
+                              target.components->storedEnchantments.empty())) &&
+      target.id != "minecraft:enchanted_book";
+  if (enchantable) {
+    const int bookcases =
+        EnchantmentHelper::countEnchantingTableBookshelves(*world_,
+                                                          openContainer_->pos);
+    Random rng(static_cast<std::int64_t>(openContainer_->enchantmentSeed));
+    for (int i = 0; i < 3; ++i) {
+      costs[static_cast<std::size_t>(i)] =
+          EnchantmentHelper::getEnchantmentCost(rng, i, bookcases, target);
+      if (costs[static_cast<std::size_t>(i)] < i + 1)
+        costs[static_cast<std::size_t>(i)] = 0;
+    }
+    const auto filter = [](const EnchantmentSpec &spec) {
+      return enchantmentInTag(spec, "#minecraft:in_enchanting_table");
+    };
+    for (int i = 0; i < 3; ++i) {
+      if (costs[static_cast<std::size_t>(i)] <= 0)
+        continue;
+      rng.setSeed(static_cast<std::int64_t>(openContainer_->enchantmentSeed) +
+                  i);
+      std::vector<EnchantmentInstance> list =
+          EnchantmentHelper::selectEnchantment(
+              rng, target, costs[static_cast<std::size_t>(i)], filter);
+      if (target.id == "minecraft:book" && list.size() > 1) {
+        const int dropIdx = rng.nextInt(static_cast<int>(list.size()));
+        list.erase(list.begin() + dropIdx);
+      }
+      if (!list.empty()) {
+        const EnchantmentInstance &clue = list[static_cast<std::size_t>(
+            rng.nextInt(static_cast<int>(list.size())))];
+        if (clue.spec) {
+          clues[static_cast<std::size_t>(i)] = clue.spec->registryId;
+          levels[static_cast<std::size_t>(i)] = clue.level;
+        }
+      }
+    }
+  }
+  sendEnchantmentMenuData();
+}
+
 void Session::openContainerScreen(Pos pos, const BlockState &state) {
+  if (state.is(Blocks::ENCHANTING_TABLE)) {
+    if (openContainer_)
+      closeOpenContainer(false);
+    const int cid = nextContainerId_;
+    nextContainerId_ = (nextContainerId_ % 100) + 1;
+    OpenContainer opened;
+    opened.containerId = cid;
+    opened.menuTypeId = 13; // MenuType.ENCHANTMENT
+    opened.pos = pos;
+    opened.slotCount = 2;
+    opened.stateId = 1;
+    opened.isEnchantmentMenu = true;
+    opened.enchantmentSeed =
+        playerEntity_ ? playerEntity_->enchantmentSeed
+                      : static_cast<int>(world_->random.nextInt());
+    openContainer_ = std::move(opened);
+    Writer openOut;
+    openOut.varInt(cid);
+    openOut.varInt(13);
+    nbtText(openOut, "Enchant");
+    send("open_screen", std::move(openOut));
+    sendContainerContent();
+    sendEnchantmentMenuData();
+    return;
+  }
   const BlockEntityType beType = blockEntityTypeForBlock(state);
   const BlockEntityTypeDesc &desc = blockEntityTypeDesc(beType);
   if (!desc.isContainer())
@@ -918,12 +1040,22 @@ void Session::closeOpenContainer(bool sendPacket) {
     return;
   const int cid = openContainer_->containerId;
   const Pos pos = openContainer_->pos;
+  std::array<ItemStack, 2> returnedEnchantSlots;
+  const bool wasEnchantmentMenu = openContainer_->isEnchantmentMenu;
+  if (wasEnchantmentMenu)
+    returnedEnchantSlots = std::move(openContainer_->transientSlots);
   openContainer_.reset();
+  if (wasEnchantmentMenu) {
+    for (ItemStack &s : returnedEnchantSlots) {
+      if (!s.empty())
+        returnItemToInventory(std::move(s));
+    }
+  }
   if (!carriedItem_.empty()) {
     returnItemToInventory(std::move(carriedItem_));
     carriedItem_ = {};
   }
-  if (world_->isLoaded(pos)) {
+  if (!wasEnchantmentMenu && world_->isLoaded(pos)) {
     const BlockState state = world_->getBlock(pos);
     if (isContainerBlockEntityType(blockEntityTypeForBlock(state)))
       containerUpdateOpenCount(*world_, pos, state, -1);
@@ -946,6 +1078,11 @@ void Session::syncOpenContainer() {
     return;
   }
   const BlockState state = world_->getBlock(openContainer_->pos);
+  if (openContainer_->isEnchantmentMenu) {
+    if (!state.is(Blocks::ENCHANTING_TABLE))
+      closeOpenContainer(true);
+    return;
+  }
   const BlockEntityType beType = blockEntityTypeForBlock(state);
   if (!isContainerBlockEntityType(beType) || beType != openContainer_->type) {
     closeOpenContainer(true);
@@ -1041,6 +1178,7 @@ void Session::containerClick(Reader &in) {
   if (!isPlayerInv && (!openContainer_ || cid != openContainer_->containerId))
     return;
 
+  const bool isEnchantmentMenu = !isPlayerInv && openContainer_->isEnchantmentMenu;
   ResolvedContainerView view;
   int externalCount = 0;
   if (!isPlayerInv) {
@@ -1048,12 +1186,20 @@ void Session::containerClick(Reader &in) {
       closeOpenContainer(true);
       return;
     }
-    view = resolveContainerView(*world_, openContainer_->pos, false);
-    if (!view.valid() || view.size() != openContainer_->slotCount) {
-      closeOpenContainer(true);
-      return;
+    if (isEnchantmentMenu) {
+      if (!world_->getBlock(openContainer_->pos).is(Blocks::ENCHANTING_TABLE)) {
+        closeOpenContainer(true);
+        return;
+      }
+      externalCount = 2;
+    } else {
+      view = resolveContainerView(*world_, openContainer_->pos, false);
+      if (!view.valid() || view.size() != openContainer_->slotCount) {
+        closeOpenContainer(true);
+        return;
+      }
+      externalCount = openContainer_->slotCount;
     }
-    externalCount = openContainer_->slotCount;
   }
 
   const int totalSlots = isPlayerInv ? 46 : (externalCount + 36);
@@ -1082,8 +1228,11 @@ void Session::containerClick(Reader &in) {
         return inventory_[40];
       return {};
     }
-    if (menuSlot >= 0 && menuSlot < externalCount)
+    if (menuSlot >= 0 && menuSlot < externalCount) {
+      if (isEnchantmentMenu)
+        return openContainer_->transientSlots[static_cast<std::size_t>(menuSlot)];
       return view.getItem(menuSlot);
+    }
     if (menuSlot >= externalCount && menuSlot < externalCount + 27)
       return inventory_[9 + (menuSlot - externalCount)];
     if (menuSlot >= externalCount + 27 && menuSlot < totalSlots)
@@ -1108,7 +1257,11 @@ void Session::containerClick(Reader &in) {
       return;
     }
     if (menuSlot >= 0 && menuSlot < externalCount) {
-      view.setItem(*world_, menuSlot, val);
+      if (isEnchantmentMenu) {
+        openContainer_->transientSlots[static_cast<std::size_t>(menuSlot)] = val;
+      } else {
+        view.setItem(*world_, menuSlot, val);
+      }
       containerMutated = true;
     } else if (menuSlot >= externalCount && menuSlot < externalCount + 27) {
       inventory_[9 + (menuSlot - externalCount)] = val;
@@ -1127,6 +1280,11 @@ void Session::containerClick(Reader &in) {
         return canEquipInPlayerArmorSlot(menuSlot, st);
       return true;
     }
+    if (isEnchantmentMenu) {
+      if (menuSlot == 1)
+        return st.id == "minecraft:lapis_lazuli";
+      return true;
+    }
     if (menuSlot >= 0 && menuSlot < externalCount &&
         openContainer_->type == BlockEntityType::ShulkerBox &&
         isShulkerBoxItem(st)) {
@@ -1135,8 +1293,18 @@ void Session::containerClick(Reader &in) {
     return true;
   };
 
+  auto canTakeFromMenuSlot = [&](int menuSlot) -> bool {
+    if (isPlayerInv && menuSlot >= 5 && menuSlot <= 8 && !creativeMode) {
+      if (EnchantmentHelper::hasBindingCurse(getMenuSlot(menuSlot)))
+        return false;
+    }
+    return true;
+  };
+
   auto slotMaxStack = [&](int menuSlot, const ItemStack &st) -> int {
     if (isPlayerInv && menuSlot >= 5 && menuSlot <= 8)
+      return 1;
+    if (isEnchantmentMenu && menuSlot == 0)
       return 1;
     return st.maxStackSize();
   };
@@ -1193,7 +1361,8 @@ void Session::containerClick(Reader &in) {
       carriedItem_.count -= dropCount;
       if (carriedItem_.count <= 0)
         carriedItem_ = {};
-    } else if (slotNum >= 0 && slotNum < totalSlots) {
+    } else if (slotNum >= 0 && slotNum < totalSlots &&
+               canTakeFromMenuSlot(slotNum)) {
       ItemStack slotStack = getMenuSlot(slotNum);
       if (buttonNum == 0) {
         if (carriedItem_.empty()) {
@@ -1258,7 +1427,8 @@ void Session::containerClick(Reader &in) {
         }
       }
     }
-  } else if (input == 1 && slotNum >= 0 && slotNum < totalSlots) { // QUICK_MOVE
+  } else if (input == 1 && slotNum >= 0 && slotNum < totalSlots &&
+             canTakeFromMenuSlot(slotNum)) { // QUICK_MOVE
     ItemStack moving = getMenuSlot(slotNum);
     if (!moving.empty()) {
       if (isPlayerInv) {
@@ -1287,6 +1457,20 @@ void Session::containerClick(Reader &in) {
           }
           setMenuSlot(slotNum, moving);
         }
+      } else if (isEnchantmentMenu) {
+        if (slotNum == 0 || slotNum == 1) {
+          insertRange(moving, externalCount, totalSlots);
+        } else if (moving.id == "minecraft:lapis_lazuli") {
+          insertRange(moving, 1, 2);
+        } else if (getMenuSlot(0).empty()) {
+          ItemStack single = moving;
+          single.count = 1;
+          setMenuSlot(0, std::move(single));
+          --moving.count;
+          if (moving.count <= 0)
+            moving = {};
+        }
+        setMenuSlot(slotNum, moving);
       } else {
         if (slotNum < externalCount)
           insertRange(moving, externalCount, totalSlots);
@@ -1295,7 +1479,8 @@ void Session::containerClick(Reader &in) {
         setMenuSlot(slotNum, moving);
       }
     }
-  } else if (input == 2 && slotNum >= 0 && slotNum < totalSlots) { // SWAP
+  } else if (input == 2 && slotNum >= 0 && slotNum < totalSlots &&
+             canTakeFromMenuSlot(slotNum)) { // SWAP
     const int invIdx =
         (buttonNum >= 0 && buttonNum <= 8)
             ? buttonNum
@@ -1325,7 +1510,7 @@ void Session::containerClick(Reader &in) {
       carriedItem_ = std::move(cloned);
     }
   } else if (input == 4 && slotNum >= 0 && slotNum < totalSlots &&
-             carriedItem_.empty()) { // THROW
+             carriedItem_.empty() && canTakeFromMenuSlot(slotNum)) { // THROW
     ItemStack s = getMenuSlot(slotNum);
     if (!s.empty() &&
         world_->isChunkLoaded(chunkCoord(position_.x),
@@ -1399,7 +1584,7 @@ void Session::containerClick(Reader &in) {
       for (int s = 0;
            s < totalSlots && carriedItem_.count < carriedItem_.maxStackSize();
            ++s) {
-        if (isPlayerInv && s == 0)
+        if ((isPlayerInv && s == 0) || !canTakeFromMenuSlot(s))
           continue;
         ItemStack cur = getMenuSlot(s);
         if (cur.empty() || !cur.isSameItemSameComponents(carriedItem_))
@@ -1419,10 +1604,94 @@ void Session::containerClick(Reader &in) {
   if (isPlayerInv) {
     sendPlayerInventoryContent();
   } else {
-    if (containerMutated)
+    if (isEnchantmentMenu) {
+      if (containerMutated)
+        updateEnchantmentMenuSlots();
+    } else if (containerMutated) {
       view.setChanged(*world_);
+    }
     ++openContainer_->stateId;
     sendContainerContent();
   }
+}
+
+void Session::containerButtonClick(Reader &in) {
+  const int cid = in.varInt();
+  const int buttonId = in.varInt();
+  if (!in.empty())
+    throw ProtocolError("invalid container_button_click");
+  if (!openContainer_ || !openContainer_->isEnchantmentMenu ||
+      cid != openContainer_->containerId || phase_ != Phase::Play || !world_) {
+    return;
+  }
+  if (buttonId < 0 || buttonId >= 3)
+    return;
+  ItemStack &target = openContainer_->transientSlots[0];
+  ItemStack &currency = openContainer_->transientSlots[1];
+  const int enchantmentCost = buttonId + 1;
+  const bool creativeMode =
+      playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+  if (!creativeMode && (currency.empty() || currency.count < enchantmentCost))
+    return;
+  const int cost =
+      openContainer_->enchantCosts[static_cast<std::size_t>(buttonId)];
+  const int playerLevels = playerEntity_ ? playerEntity_->experienceLevel : 0;
+  if (cost <= 0 || target.empty())
+    return;
+  if (!creativeMode && (playerLevels < enchantmentCost || playerLevels < cost))
+    return;
+
+  Random rng(static_cast<std::int64_t>(openContainer_->enchantmentSeed) +
+             buttonId);
+  const auto filter = [](const EnchantmentSpec &spec) {
+    return enchantmentInTag(spec, "#minecraft:in_enchanting_table");
+  };
+  std::vector<EnchantmentInstance> chosen =
+      EnchantmentHelper::selectEnchantment(rng, target, cost, filter);
+  if (target.id == "minecraft:book" && chosen.size() > 1) {
+    const int dropIdx = rng.nextInt(static_cast<int>(chosen.size()));
+    chosen.erase(chosen.begin() + dropIdx);
+  }
+  if (chosen.empty())
+    return;
+
+  if (playerEntity_) {
+    playerEntity_->onEnchantmentPerformed(*world_, enchantmentCost);
+    openContainer_->enchantmentSeed = playerEntity_->enchantmentSeed;
+  } else {
+    openContainer_->enchantmentSeed = world_->random.nextInt();
+  }
+
+  const bool isBook = (target.id == "minecraft:book");
+  ItemComponentData comp =
+      target.components ? *target.components : ItemComponentData{};
+  ItemStack enchanted =
+      isBook
+          ? withItemComponents(itemStack("minecraft:enchanted_book", target.count),
+                               std::move(comp))
+          : std::move(target);
+  ItemComponentData nextData =
+      enchanted.components ? *enchanted.components : ItemComponentData{};
+  for (const auto &inst : chosen) {
+    if (!inst.spec)
+      continue;
+    if (isBook)
+      nextData.storedEnchantments[std::string(inst.spec->id)] = inst.level;
+    else
+      nextData.enchantments[std::string(inst.spec->id)] = inst.level;
+  }
+  target = withItemComponents(std::move(enchanted), std::move(nextData));
+
+  if (!creativeMode) {
+    currency.count -= enchantmentCost;
+    if (currency.count <= 0)
+      currency = {};
+  }
+
+  ++openContainer_->stateId;
+  updateEnchantmentMenuSlots();
+  sendContainerContent();
+  if (playerEntity_)
+    sendExperience();
 }
 } // namespace redstone::net

@@ -7,6 +7,7 @@
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/item/item_entity.hpp"
 #include "redstone/world/entity/player.hpp"
+#include "redstone/world/item/enchantment.hpp"
 #include "redstone/network/wire.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include <cassert>
@@ -884,6 +885,65 @@ void lootCommands() {
       "loot give steve loot minecraft:chests/spawn_bonus_chest", adminSrc, ctx);
   require(given > 0 && pickedUp > 0, "/loot give delivers items to player");
 }
+
+void enchantCommands() {
+  Dispatcher dispatcher;
+  registerEnchantCommand(dispatcher);
+  World world;
+  world.loadChunk(0, 0);
+  auto player =
+      std::make_shared<ServerPlayer>(world, Vec3{0.0, 64.0, 0.0}, "steve");
+  bool syncedCallback = false;
+  player->onEquipmentChanged = [&](EquipmentSlot slot, const ItemStack &st) {
+    if (slot == EquipmentSlot::MainHand &&
+        st.enchantmentLevel("minecraft:sharpness") == 5) {
+      syncedCallback = true;
+    }
+  };
+  world.addEntity(player);
+
+  Context ctx;
+  ctx.world = &world;
+  Source admin{2, "server", &world, {}, {}, {}};
+
+  // Itemless fails cleanly.
+  require(dispatcher.run("enchant steve minecraft:sharpness 1", admin, ctx) == 0 &&
+              has(admin, "commands.enchant.failed.itemless"),
+          "/enchant fails when target has empty main hand");
+
+  // Hold sword -> /enchant steve minecraft:sharpness 5 succeeds and syncs.
+  admin.messages.clear();
+  player->setItemSlot(EquipmentSlot::MainHand,
+                      itemStack("minecraft:diamond_sword", 1));
+  require(dispatcher.run("enchant steve minecraft:sharpness 5", admin, ctx) == 1 &&
+              has(admin, "commands.enchant.success.single"),
+          "/enchant applies sharpness 5");
+  require(player->getItemBySlot(EquipmentSlot::MainHand)
+                  .enchantmentLevel("minecraft:sharpness") == 5 &&
+              syncedCallback,
+          "/enchant persisted sharpness 5 and notified equipment sync");
+
+  // Conflicting enchantment (smite) rejected on sharpness sword.
+  admin.messages.clear();
+  require(dispatcher.run("enchant steve smite", admin, ctx) == 0 &&
+              has(admin, "commands.enchant.failed.incompatible"),
+          "/enchant rejects incompatible enchantment");
+
+  // Level > maxLevel rejected cleanly.
+  player->setItemSlot(EquipmentSlot::MainHand,
+                      itemStack("minecraft:diamond_sword", 1));
+  admin.messages.clear();
+  require(dispatcher.run("enchant steve minecraft:sharpness 6", admin, ctx) == 0 &&
+              has(admin, "commands.enchant.failed.level"),
+          "/enchant rejects level above maxLevel");
+
+  // Default omitted level applies level 1.
+  admin.messages.clear();
+  require(dispatcher.run("enchant steve unbreaking", admin, ctx) == 1 &&
+              player->getItemBySlot(EquipmentSlot::MainHand)
+                      .enchantmentLevel("minecraft:unbreaking") == 1,
+          "/enchant defaults to level 1");
+}
 } // namespace
 
 int main() {
@@ -902,6 +962,7 @@ int main() {
     messagesCarryTranslateKeys();
     difficultyGameRuleGameModeSummonCommands();
     lootCommands();
+    enchantCommands();
     std::cout << "command tests passed\n";
     return 0;
   } catch (const std::exception &e) {

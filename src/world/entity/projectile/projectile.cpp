@@ -1,6 +1,8 @@
 #include "redstone/world/entity/projectiles.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "redstone/world/entity/decorative_entities.hpp"
+#include "redstone/world/entity/attributes.hpp"
+#include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/core/shapes.hpp"
 
@@ -208,27 +210,53 @@ void AbstractArrow::onHitBlock(World &world, const BlockHitResult &hit) {
     triggerWoodenButtonFromArrow(world, hit.pos, state);
 }
 
+void AbstractArrow::doKnockback(World &, LivingEntity &mob,
+                                const DamageSource &) {
+  int knockback = 0;
+  if (firedFromWeapon_ && !firedFromWeapon_->empty()) {
+    knockback += firedFromWeapon_->enchantmentLevel("minecraft:punch");
+  }
+  if (knockback <= 0)
+    return;
+  const double resistance = std::max(
+      0.0, 1.0 - mob.attributeValue(AttributeId::KnockbackResistance));
+  const double horizSq =
+      deltaMovement.x * deltaMovement.x + deltaMovement.z * deltaMovement.z;
+  if (horizSq <= 1.0e-12)
+    return;
+  const double horiz = std::sqrt(horizSq);
+  const double scale =
+      static_cast<double>(knockback) * 0.6 * resistance / horiz;
+  mob.push(deltaMovement.x * scale, 0.1, deltaMovement.z * scale);
+}
+
 void AbstractArrow::onHitEntity(World &world, const EntityHitResult &hit) {
   if (!hit.entity || hit.entity->isRemoved())
     return;
   if (piercingIgnoreIds_.contains(hit.entity->id))
     return;
+  const DamageSource src =
+      DamageSource::fromKind(DamageKind::Projectile, getOwner(world), this);
+  double arrowDamage = baseDamage_;
+  if (firedFromWeapon_ && !firedFromWeapon_->empty()) {
+    arrowDamage = EnchantmentHelper::modifyDamage(
+        *firedFromWeapon_, *hit.entity, src, static_cast<float>(arrowDamage));
+  }
   const double speed = std::sqrt(deltaMovement.lengthSqr());
   int dmg = static_cast<int>(
-      std::ceil(std::clamp(speed * baseDamage_, 0.0, 2.147483647e9)));
+      std::ceil(std::clamp(speed * arrowDamage, 0.0, 2.147483647e9)));
   if (crit_)
     dmg += world.random.nextInt(dmg / 2 + 2);
   const bool isEnderman = hit.entity->typeName() == "minecraft:enderman";
   if (isOnFire() && !isEnderman)
     hit.entity->igniteForSeconds(5.0f);
-  const DamageSource src =
-      DamageSource::fromKind(DamageKind::Projectile, getOwner(world), this);
   const bool wasHurt =
       hit.entity->hurtServer(world, src, static_cast<float>(dmg));
   if (wasHurt) {
     if (isEnderman)
       return;
     if (auto *living = dynamic_cast<LivingEntity *>(hit.entity)) {
+      doKnockback(world, *living, src);
       doPostHurtEffects(world, *living);
     }
   }
@@ -336,6 +364,29 @@ void ThrownTrident::syncDataFields() {
 
 void ThrownTrident::onHitBlock(World &world, const BlockHitResult &hit) {
   AbstractArrow::onHitBlock(world, hit);
+}
+
+void ThrownTrident::onHitEntity(World &world, const EntityHitResult &hit) {
+  if (dealtDamage_ || !hit.entity || hit.entity->isRemoved())
+    return;
+  float dmg = 8.0f;
+  const DamageSource src =
+      DamageSource::fromKind(DamageKind::Projectile, getOwner(world), this);
+  if (firedFromWeapon() && !firedFromWeapon()->empty()) {
+    dmg = EnchantmentHelper::modifyDamage(*firedFromWeapon(), *hit.entity, src,
+                                          dmg);
+  }
+  dealtDamage_ = true;
+  if (hit.entity->hurtServer(world, src, dmg)) {
+    if (hit.entity->typeName() == "minecraft:enderman")
+      return;
+    if (auto *living = dynamic_cast<LivingEntity *>(hit.entity)) {
+      doKnockback(world, *living, src);
+      doPostHurtEffects(world, *living);
+    }
+  }
+  setDeltaMovement(deltaMovement.x * 0.02, deltaMovement.y * 0.2,
+                   deltaMovement.z * 0.02);
 }
 
 ThrowableItemProjectile::ThrowableItemProjectile(std::string typeName,

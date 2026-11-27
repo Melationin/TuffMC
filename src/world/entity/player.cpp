@@ -1,4 +1,5 @@
 #include "redstone/world/entity/entity.hpp"
+#include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/block/redstone.hpp"
 
@@ -99,7 +100,8 @@ void ItemCooldowns::removeCooldown(std::string_view itemId) {
 }
 
 ServerPlayer::ServerPlayer(World &world, Vec3 pos, std::string name)
-    : LivingEntity("minecraft:player"), username(std::move(name)) {
+    : LivingEntity("minecraft:player"), username(std::move(name)),
+      enchantmentSeed(random_.nextInt()) {
   (void)world;
   isPlayer_ = true;
   entityData_.define(kDataPlayerMainHandId, EntityDataSerializer::HumanoidArm,
@@ -171,6 +173,80 @@ bool ServerPlayer::sleepInBedAt(World &world, Pos bedPos) {
   return true;
 }
 
+void ServerPlayer::setItemSlot(EquipmentSlot slot, ItemStack stack) {
+  LivingEntity::setItemSlot(slot, std::move(stack));
+  if (onEquipmentChanged)
+    onEquipmentChanged(slot, equipment_[static_cast<std::size_t>(slot)]);
+}
+
+int ServerPlayer::getXpNeededForNextLevel() const noexcept {
+  if (experienceLevel >= 30)
+    return 112 + (experienceLevel - 30) * 9;
+  if (experienceLevel >= 15)
+    return 37 + (experienceLevel - 15) * 5;
+  return 7 + experienceLevel * 2;
+}
+
+void ServerPlayer::giveExperienceLevels(int levels) {
+  if (levels == 0)
+    return;
+  const std::int64_t next =
+      static_cast<std::int64_t>(experienceLevel) + levels;
+  experienceLevel = static_cast<int>(std::clamp<std::int64_t>(
+      next, 0, std::numeric_limits<int>::max()));
+  if (next < 0) {
+    experienceLevel = 0;
+    experienceProgress = 0.0f;
+    totalExperience = 0;
+  }
+  if (onExperienceChanged)
+    onExperienceChanged();
+}
+
+void ServerPlayer::giveExperiencePoints(int points) {
+  const int needed = getXpNeededForNextLevel();
+  if (needed > 0)
+    experienceProgress += static_cast<float>(points) / static_cast<float>(needed);
+  const std::int64_t nextTotal =
+      static_cast<std::int64_t>(totalExperience) + points;
+  totalExperience = static_cast<int>(std::clamp<std::int64_t>(
+      nextTotal, 0, std::numeric_limits<int>::max()));
+
+  while (experienceProgress < 0.0f) {
+    const float remaining =
+        experienceProgress * static_cast<float>(getXpNeededForNextLevel());
+    if (experienceLevel > 0) {
+      giveExperienceLevels(-1);
+      experienceProgress =
+          1.0f + remaining / static_cast<float>(getXpNeededForNextLevel());
+    } else {
+      giveExperienceLevels(-1);
+      experienceProgress = 0.0f;
+    }
+  }
+  while (experienceProgress >= 1.0f) {
+    experienceProgress =
+        (experienceProgress - 1.0f) * static_cast<float>(getXpNeededForNextLevel());
+    giveExperienceLevels(1);
+    experienceProgress /= static_cast<float>(getXpNeededForNextLevel());
+  }
+  if (onExperienceChanged)
+    onExperienceChanged();
+}
+
+void ServerPlayer::onEnchantmentPerformed(World &world, int levelCost) {
+  (void)world;
+  experienceLevel -= levelCost;
+  if (experienceLevel < 0) {
+    experienceLevel = 0;
+    experienceProgress = 0.0f;
+    totalExperience = 0;
+  }
+  enchantmentSeed = random_.nextInt();
+  if (onExperienceChanged)
+    onExperienceChanged();
+}
+
 bool ServerPlayer::hurtServer(World &world, const DamageSource &source,
                               float amount) {
   if (creative && !source.bypassesInvulnerability)
@@ -181,6 +257,25 @@ bool ServerPlayer::hurtServer(World &world, const DamageSource &source,
   if (changingDimension_ && source.kind != DamageKind::EnderPearl)
     return false;
   return LivingEntity::hurtServer(world, source, amount);
+}
+
+void ServerPlayer::hurtArmor(const DamageSource &source, float damage) {
+  (void)source;
+  if (damage <= 0.0f || creative || spectator)
+    return;
+  const int durabilityDmg = std::max(1, static_cast<int>(damage / 4.0f));
+  Random *rng = lastWorld_ ? &lastWorld_->random : nullptr;
+  for (EquipmentSlot slot : {EquipmentSlot::Feet, EquipmentSlot::Legs,
+                             EquipmentSlot::Chest, EquipmentSlot::Head}) {
+    ItemStack piece = getItemBySlot(slot);
+    if (piece.empty() || !piece.isDamageableItem())
+      continue;
+    const Item *def = piece.item();
+    if (!def || !def->metadata().equipDamageOnHurt)
+      continue;
+    piece.hurtAndBreak(durabilityDmg, false, rng);
+    setItemSlot(slot, std::move(piece));
+  }
 }
 
 int ServerPlayer::portalTransitionTime(const World &world) const {
@@ -239,6 +334,7 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
     refreshDimensions();
   }
   applyEffectsFromBlocks(world, prev, pos);
+  updateLocationEnchantments(world);
   touchNearbyEntities(world);
 }
 

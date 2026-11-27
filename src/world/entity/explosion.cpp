@@ -599,6 +599,12 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
         if (entity->isRemoved())
           continue;
         double knockbackPower = (1.0 - dist) * exposure;
+        if (const auto *living = dynamic_cast<const LivingEntity *>(entity)) {
+          const double res = std::clamp(
+              living->attributeValue(AttributeId::ExplosionKnockbackResistance),
+              0.0, 1.0);
+          knockbackPower *= (1.0 - res);
+        }
         entity->push(direction * knockbackPower);
       }
     }

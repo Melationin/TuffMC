@@ -132,4 +132,5 @@ void registerGameModeCommand(Dispatcher &);
 void registerSummonCommand(Dispatcher &);
 void registerWeatherCommand(Dispatcher &);
 void registerLootCommand(Dispatcher &);
+void registerEnchantCommand(Dispatcher &);
 } // namespace redstone::command

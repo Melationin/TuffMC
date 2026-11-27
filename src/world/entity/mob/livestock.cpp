@@ -272,7 +272,7 @@ bool Sheep::interact(World &world, ServerPlayer &player) {
           });
       setSheared(true);
       ItemStack updated = held;
-      updated.hurtAndBreak(1, player.creative);
+      updated.hurtAndBreak(1, player.creative, &world.random);
       player.setItemSlot(EquipmentSlot::MainHand, std::move(updated));
       return true;
     }

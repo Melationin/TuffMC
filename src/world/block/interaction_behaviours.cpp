@@ -613,6 +613,13 @@ void bindInteractionBehaviours(Block &block) {
         ctx.openContainer(ctx.userData, p, s);
       return true;
     };
+  } else if (&block == &Blocks::ENCHANTING_TABLE) {
+    i.useWithoutItem = [](World &, Pos p, const BlockState &s,
+                          const BlockUseContext &ctx) {
+      if (ctx.openContainer)
+        ctx.openContainer(ctx.userData, p, s);
+      return true;
+    };
   } else if (block.isBed()) {
     i.useWithoutItem = [](World &, Pos p, const BlockState &,
                           const BlockUseContext &ctx) {

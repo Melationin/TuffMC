@@ -31,6 +31,81 @@ struct WorldBehaviours {
     liquidOnPlace(world, p, state);
   }
 
+  static bool frostedIceFewerNeighborsThan(World &world, Pos p, int limit) {
+    int count = 0;
+    for (Direction d : {Direction::Down, Direction::Up, Direction::North,
+                        Direction::South, Direction::West, Direction::East}) {
+      if (world.getBlock(p.relative(d)).is(Blocks::FROSTED_ICE)) {
+        if (++count >= limit)
+          return false;
+      }
+    }
+    return true;
+  }
+
+  static void frostedIceMelt(World &world, Pos p) {
+    world.setBlock(p, Blocks::WATER.defaultState(), 3);
+  }
+
+  static bool frostedIceSlightlyMelt(World &world, Pos p,
+                                     const BlockState &state) {
+    const int age = propertyValue(state, PropertyKind::Age, 0);
+    if (age < 3) {
+      world.setBlock(
+          p, state.with(PropertyKind::Age, static_cast<std::uint8_t>(age + 1)),
+          2);
+      return false;
+    }
+    frostedIceMelt(world, p);
+    return true;
+  }
+
+  static void frostedIceOnPlace(World &world, Pos p, const BlockState &state,
+                                const BlockState &, bool) {
+    world.scheduleTick(p, state.block(), 60 + world.random.nextInt(61));
+  }
+
+  static void frostedIceTick(World &world, Pos p, const BlockState &state) {
+    if (world.random.nextInt(3) == 0 ||
+        frostedIceFewerNeighborsThan(world, p, 4)) {
+      const int age = propertyValue(state, PropertyKind::Age, 0);
+      int brightness = 0;
+      if (!world.dimension().hasSkyLight) {
+        brightness = world.blockBrightness(p).value_or(0);
+      } else if (world.skyBrightness(p).has_value() ||
+                 world.blockBrightness(p).has_value()) {
+        brightness = world.maxLocalRawBrightness(p, world.skyDarken);
+      } else if (world.canSeeSky(p.relative(Direction::Up))) {
+        brightness = std::max(0, 15 - world.skyDarken);
+      }
+      if (brightness > 11 - age - lightPropertiesOf(state).dampening &&
+          frostedIceSlightlyMelt(world, p, state)) {
+        for (Direction d : {Direction::Down, Direction::Up, Direction::North,
+                            Direction::South, Direction::West, Direction::East}) {
+          const Pos np = p.relative(d);
+          const BlockState neighbor = world.getBlock(np);
+          if (neighbor.is(Blocks::FROSTED_ICE) &&
+              !frostedIceSlightlyMelt(world, np, neighbor)) {
+            world.scheduleTick(np, neighbor.block(),
+                               20 + world.random.nextInt(21));
+          }
+        }
+        return;
+      }
+    }
+    world.scheduleTick(p, state.block(), 20 + world.random.nextInt(21));
+  }
+
+  static void frostedIceNeighborChanged(World &world, Pos p,
+                                        const BlockState &state,
+                                        const BlockRef &source, bool) {
+    if (source.block() == &Blocks::FROSTED_ICE &&
+        frostedIceFewerNeighborsThan(world, p, 2)) {
+      (void)state;
+      frostedIceMelt(world, p);
+    }
+  }
+
   static void pistonOnPlaceHook(World &world, Pos p, const BlockState &state,
                                 const BlockState &oldState, bool) {
     pistonOnPlace(world, p, state, oldState);
@@ -895,6 +970,10 @@ void bindBlockBehaviours(Block &block) {
     b.onPlace = &WorldBehaviours::liquidOnPlaceHook;
     b.neighborChanged = &WorldBehaviours::liquidNeighborChangedHook;
     b.updateShape = &WorldBehaviours::liquidUpdateShapeHook;
+  } else if (&block == &Blocks::FROSTED_ICE) {
+    b.onPlace = &WorldBehaviours::frostedIceOnPlace;
+    b.tick = &WorldBehaviours::frostedIceTick;
+    b.neighborChanged = &WorldBehaviours::frostedIceNeighborChanged;
   }
   if (block.isFalling()) {
     b.onPlace = &WorldBehaviours::fallingBlockOnPlace;

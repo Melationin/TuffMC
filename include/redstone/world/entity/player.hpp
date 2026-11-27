@@ -86,10 +86,17 @@ public:
 
   EntityDimensions getDimensions(Pose pose) const override;
   void syncDataFields() override;
+  void setItemSlot(EquipmentSlot slot, ItemStack stack) override;
   void tick(World &world) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
+  void hurtArmor(const DamageSource &source, float damage) override;
   void stopSleeping() override;
+
+  int getXpNeededForNextLevel() const noexcept;
+  void giveExperiencePoints(int points);
+  void giveExperienceLevels(int levels);
+  void onEnchantmentPerformed(World &world, int levelCost);
 
   /// 根据客户端权威移动数据包更新位置与朝向，并沿移动轨迹执行踩踏方块、方块内效果与实体拾取检查。
   void applyClientMovement(World &world, Vec3 pos, float newYaw, float newPitch,
@@ -112,11 +119,16 @@ public:
   std::int64_t timeSinceRest = 0;
   int totalExperience = 0;
   int experienceLevel = 0;
+  float experienceProgress = 0.0f;
+  int enchantmentSeed = 0;
   int takeXpDelay = 0;
   PlayerFoodData foodData;
   ItemCooldowns cooldowns;
   /// 物品拾取回调钩子：之所以通过回调解耦，是因为实体核心库不直接持有协议玩家背包，由服务端会话层注入并返还实际收进背包的物品数量。
   std::function<int(const ItemStack &)> onItemPickup;
+  /// 装备/手持槽位被世界系统修改（如 Mending 修补、Thorns 耗耐久、/enchant）时通知会话层同步背包。
+  std::function<void(EquipmentSlot, const ItemStack &)> onEquipmentChanged;
+  std::function<void()> onExperienceChanged;
 
 private:
   bool changingDimension_ = false;

@@ -1,9 +1,13 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "redstone/world/entity/decorative_entities.hpp"
+#include "redstone/world/item/enchantment.hpp"
+#include "redstone/world/item/item.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <vector>
 
 namespace redstone {
 
@@ -93,14 +97,54 @@ void ExperienceOrb::tick(World &world) {
     discard();
 }
 
+namespace {
+int repairPlayerItems(World &world, ServerPlayer &player, int amount) {
+  constexpr std::array<EquipmentSlot, 6> kMendingSlots{
+      EquipmentSlot::MainHand, EquipmentSlot::OffHand, EquipmentSlot::Feet,
+      EquipmentSlot::Legs,     EquipmentSlot::Chest,   EquipmentSlot::Head};
+  std::vector<EquipmentSlot> candidates;
+  candidates.reserve(kMendingSlots.size());
+  for (EquipmentSlot slot : kMendingSlots) {
+    const ItemStack &piece = player.getItemBySlot(slot);
+    if (!piece.empty() && piece.isDamaged() &&
+        piece.enchantmentLevel("minecraft:mending") > 0) {
+      candidates.push_back(slot);
+    }
+  }
+  if (candidates.empty())
+    return amount;
+  const EquipmentSlot pickedSlot = candidates[static_cast<std::size_t>(
+      world.random.nextInt(static_cast<int>(candidates.size())))];
+  ItemStack piece = player.getItemBySlot(pickedSlot);
+  const int maxRepair = amount * 2;
+  const int repair = std::min(maxRepair, piece.damageValue());
+  if (repair > 0) {
+    ItemComponentData data =
+        piece.components ? *piece.components : ItemComponentData{};
+    data.damage = std::max(0, piece.damageValue() - repair);
+    piece = withItemComponents(std::move(piece), std::move(data));
+    player.setItemSlot(pickedSlot, std::move(piece));
+    const int consumedXp = (repair + 1) / 2;
+    const int remaining = std::max(0, amount - consumedXp);
+    if (remaining > 0)
+      return repairPlayerItems(world, player, remaining);
+  }
+  return 0;
+}
+} // namespace
+
 void ExperienceOrb::playerTouch(World &world, ServerPlayer &player) {
   if (player.takeXpDelay > 0 || xpValue <= 0)
     return;
   player.takeXpDelay = 2;
-  player.totalExperience += xpValue;
+  const int remaining = repairPlayerItems(world, player, xpValue);
+  if (remaining > 0)
+    player.giveExperiencePoints(remaining);
   if (world.entityTakenObserver)
     world.entityTakenObserver(player.id, id, 1);
-  discard();
+  --count;
+  if (count <= 0)
+    discard();
 }
 
 void ExperienceOrb::addAdditionalSaveData(nbt::Tag &compound) const {

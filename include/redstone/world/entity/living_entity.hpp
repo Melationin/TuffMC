@@ -185,6 +185,9 @@ public:
   virtual void serverAiStep(World &world) { (void)world; }
   virtual void travel(World &world, Vec3 input);
   virtual bool onClimbable(World &world);
+  void igniteForTicks(int ticks) override;
+  float getBlockSpeedFactor(World &world) const override;
+  void updateLocationEnchantments(World &world);
 
   bool hurt(World &world, DamageKind kind, float amount) override;
   /// 服务端伤害入口，使用完整的 `DamageSource` 语义（与 `Entity::hurt` 区分以兼容原版 26.1）。

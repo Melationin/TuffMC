@@ -1,6 +1,7 @@
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/block/block_tags.hpp"
 #include "redstone/world/entity/entity.hpp"
+#include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/item/item_tags.hpp"
 #include "redstone/world/loot/loot_table.hpp"
 #include "redstone/world/loot/loot_table_registry.hpp"
@@ -294,7 +295,14 @@ bool ItemStack::isUnbreakable() const {
 }
 
 bool ItemStack::hurtAndBreak(int amount, bool instabuild) {
+  return hurtAndBreak(amount, instabuild, nullptr);
+}
+
+bool ItemStack::hurtAndBreak(int amount, bool instabuild, Random *random) {
   if (instabuild || amount <= 0 || !isDamageableItem())
+    return false;
+  amount = EnchantmentHelper::processDurabilityChange(*this, amount, random);
+  if (amount <= 0)
     return false;
   const int limit = maxDamage();
   const int nextDamage = damageValue() + amount;

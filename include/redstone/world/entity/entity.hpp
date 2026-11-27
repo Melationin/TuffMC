@@ -62,7 +62,8 @@ enum class DamageKind {
   OutOfBorder,
   Wither,
   GenericKill,
-  LightningBolt
+  LightningBolt,
+  Thorns
 };
 
 struct DamageSource;
@@ -542,7 +543,7 @@ public:
       levelCallback_->flushPendingPush(*this);
   }
   void igniteForSeconds(float seconds);
-  void igniteForTicks(int ticks);
+  virtual void igniteForTicks(int ticks);
   virtual int getFireImmuneTicks() const { return 1; }
   void clearFire();
   void lavaHurt(World &world);

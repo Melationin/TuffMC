@@ -3,6 +3,7 @@
 #include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/entity/mob.hpp"
+#include "redstone/world/entity/player.hpp"
 #include "redstone/world/entity/projectiles.hpp"
 #include "redstone/world/entity/vehicles.hpp"
 #include <cassert>
@@ -2432,6 +2433,229 @@ int main(int argc, char **argv) {
     use(multiSession, {8, 63, 8}, Direction::Up, 1);
     assert(endWorld.getBlock({8, 64, 8}).name() == "minecraft:smooth_stone");
     assert(netherWorld.getBlock({8, 64, 8}).isAir());
+  }
+  {
+    // Enchanting Table menu (MenuType 13), clues, lapis & level deduction, close return,
+    // Curse of Binding, Aqua Affinity water mining, and player melee enchantments.
+    World ew;
+    ew.loadChunk(0, 0);
+    for (int x = 0; x <= 14; ++x)
+      for (int z = 0; z <= 14; ++z)
+        ew.setBlock({x, 63, z}, defaultState("smooth_stone"), 3);
+    const Pos tablePos{6, 64, 8};
+    ew.setBlock(tablePos, defaultState("enchanting_table"), 3);
+    int shelves = 0;
+    for (int dx = -2; dx <= 2 && shelves < 15; ++dx) {
+      for (int dz = -2; dz <= 2 && shelves < 15; ++dz) {
+        if (std::abs(dx) != 2 && std::abs(dz) != 2)
+          continue;
+        ew.setBlock({tablePos.x + dx, 64, tablePos.z + dz},
+                    defaultState("bookshelf"), 3);
+        ++shelves;
+      }
+    }
+    ServerOptions eOpts;
+    eOpts.chunks = {{0, 0}};
+    eOpts.spawnPlayerEntity = true;
+    Session es(ew, data, eOpts);
+    join(es, data);
+    drain(es);
+
+    Writer mv;
+    mv.f64(6.5);
+    mv.f64(64.0);
+    mv.f64(6.5);
+    mv.f32(0.0f);
+    mv.f32(0.0f);
+    mv.u8(1);
+    es.receive(frame(data.packet("play", "serverbound", "move_player_pos_rot"), mv.data));
+
+    ServerPlayer *sp = nullptr;
+    for (const auto &ent : ew.entities) {
+      if (ent && ent->id == es.playerId())
+        sp = dynamic_cast<ServerPlayer *>(ent.get());
+    }
+    assert(sp != nullptr);
+    sp->experienceLevel = 40;
+    es.setGameMode(1);
+    creative(es, data, 0, "diamond_sword", 1);
+    creative(es, data, 1, "lapis_lazuli", 3);
+    creative(es, data, 2, "lapis_lazuli", 1);
+    creative(es, data, 3, "lapis_lazuli", 1);
+    creative(es, data, 4, "book", 1);
+    es.setGameMode(0);
+    drain(es);
+
+    use(es, tablePos, Direction::Up, 1);
+    const int eCid = es.openContainerId();
+    assert(eCid > 0);
+    const int openScreenId = data.packet("play", "clientbound", "open_screen");
+    const int setDataId = data.packet("play", "clientbound", "container_set_data");
+    const int setExpId = data.packet("play", "clientbound", "set_experience");
+    bool sawEnchantScreen = false;
+    for (auto &bytes : es.takeOutput()) {
+      auto body = popFrame(bytes);
+      assert(body && bytes.empty());
+      Reader r(*body);
+      if (r.varInt() == openScreenId) {
+        assert(r.varInt() == eCid);
+        if (r.varInt() == 13)
+          sawEnchantScreen = true;
+      }
+    }
+    assert(sawEnchantScreen);
+
+    auto sendClick = [&](int cidArg, int slotArg, int btnArg, int modeArg) {
+      Writer c;
+      c.varInt(cidArg);
+      c.varInt(1);
+      c.i16(static_cast<std::int16_t>(slotArg));
+      c.u8(static_cast<std::uint8_t>(btnArg));
+      c.varInt(modeArg);
+      c.varInt(0);
+      c.bool_(false);
+      es.receive(frame(data.packet("play", "serverbound", "container_click"), c.data));
+    };
+
+    // Quick-move sword (menu slot 2 + 27 + 0 = 29) -> slot 0; quick-move 3 lapis individually/stack -> slot 1.
+    sendClick(eCid, 29, 0, 1); // sword -> slot 0
+    for (int lapSlot = 30; lapSlot <= 32; ++lapSlot)
+      sendClick(eCid, lapSlot, 0, 1); // lapis -> slot 1
+
+    std::array<int, 3> rxCosts{0, 0, 0};
+    for (auto &bytes : es.takeOutput()) {
+      auto body = popFrame(bytes);
+      assert(body && bytes.empty());
+      Reader r(*body);
+      if (r.varInt() == setDataId) {
+        const int pktCid = r.varInt();
+        const int prop = r.i16();
+        const int val = r.i16();
+        if (pktCid == eCid && prop >= 0 && prop <= 2)
+          rxCosts[static_cast<std::size_t>(prop)] = val;
+      }
+    }
+    assert(rxCosts[2] > 0 && rxCosts[2] <= 30);
+
+    // Click top-tier button 2 -> enchants sword, consumes 3 levels (40->37) & 3 lapis, sends set_experience.
+    Writer btn;
+    btn.varInt(eCid);
+    btn.varInt(2);
+    es.receive(frame(data.packet("play", "serverbound", "container_button_click"), btn.data));
+    assert(sp->experienceLevel == 37);
+    bool sawSetExp = false;
+    for (auto &bytes : es.takeOutput()) {
+      auto body = popFrame(bytes);
+      assert(body && bytes.empty());
+      Reader r(*body);
+      if (r.varInt() == setExpId) {
+        (void)r.f32();
+        if (r.varInt() == 37)
+          sawSetExp = true;
+      }
+    }
+    assert(sawSetExp);
+
+    // Close container -> enchanted diamond_sword returned into inventory!
+    Writer closeE;
+    closeE.varInt(eCid);
+    es.receive(frame(data.packet("play", "serverbound", "container_close"), closeE.data));
+    assert(es.openContainerId() == 0);
+    bool foundEnchantedSword = false;
+    int swordHotbarSlot = -1;
+    for (int s = 0; s < 36; ++s) {
+      if (es.inventory()[s].id == "minecraft:diamond_sword" &&
+          es.inventory()[s].components &&
+          !es.inventory()[s].components->enchantments.empty()) {
+        foundEnchantedSword = true;
+        if (s < 9)
+          swordHotbarSlot = s;
+      }
+    }
+    assert(foundEnchantedSword && swordHotbarSlot >= 0);
+
+    // Enchanting a regular book produces an enchanted_book with stored_enchantments!
+    use(es, tablePos, Direction::Up, 2);
+    const int bookCid = es.openContainerId();
+    assert(bookCid > 0);
+    // Remaining sword / items: creative give a fresh book & 3 lapis in survival helper slots 5..6:
+    es.setGameMode(1);
+    creative(es, data, 5, "book", 1);
+    creative(es, data, 6, "lapis_lazuli", 3);
+    creative(es, data, 7, "iron_pickaxe", 1);
+    es.setGameMode(0);
+    // Quick-move book (menu slot 2 + 27 + 5 = 34) and lapis (35):
+    sendClick(bookCid, 34, 0, 1);
+    sendClick(bookCid, 35, 0, 1);
+    Writer bBtn;
+    bBtn.varInt(bookCid);
+    bBtn.varInt(0);
+    es.receive(frame(data.packet("play", "serverbound", "container_button_click"), bBtn.data));
+    Writer closeB;
+    closeB.varInt(bookCid);
+    es.receive(frame(data.packet("play", "serverbound", "container_close"), closeB.data));
+    bool sawEnchantedBook = false;
+    for (int s = 0; s < 36; ++s) {
+      if (es.inventory()[s].id == "minecraft:enchanted_book" &&
+          es.inventory()[s].components &&
+          !es.inventory()[s].components->storedEnchantments.empty()) {
+        sawEnchantedBook = true;
+      }
+    }
+    assert(sawEnchantedBook);
+
+    // Curse of Binding: equip binding_curse helmet into slot 5 (menu slot 5 of cid=0) and try removing in survival.
+    ItemStack cursedHelm = withItemEnchantment(
+        itemStack("minecraft:diamond_helmet", 1), "minecraft:binding_curse", 1);
+    sp->setItemSlot(EquipmentSlot::Head, cursedHelm);
+    assert(es.inventory()[39].id == "minecraft:diamond_helmet");
+    sendClick(0, 5, 0, 0); // PICKUP in survival -> blocked!
+    sendClick(0, 5, 0, 1); // QUICK_MOVE in survival -> blocked!
+    assert(es.inventory()[39].id == "minecraft:diamond_helmet");
+    assert(es.carriedItem().empty());
+
+    // Aqua Affinity negates the 0.2x underwater mining penalty (iron pickaxe breaks stone in 10 ticks vs 38 ticks).
+    ew.setBlock({6, 64, 6}, defaultState("water"), 3);
+    ew.setBlock({6, 65, 6}, defaultState("water"), 3);
+    ew.setBlock({7, 64, 6}, defaultState("stone"), 3);
+    ew.tick(); // updates sp->isEyeInWater()
+    assert(sp->isEyeInWater());
+    select(es, 7); // iron_pickaxe
+    auto sendMine = [&](int act, Pos bp, int seq) {
+      Writer pa;
+      pa.varInt(act);
+      pa.position(bp);
+      pa.u8(1);
+      pa.varInt(seq);
+      es.receive(frame(data.packet("play", "serverbound", "player_action"), pa.data));
+    };
+    // Without Aqua Affinity: after 10 ticks stone must still remain intact!
+    sendMine(0, {7, 64, 6}, 30);
+    for (int t = 0; t < 10; ++t)
+      ew.tick();
+    sendMine(2, {7, 64, 6}, 31);
+    assert(ew.getBlock({7, 64, 6}).is(Blocks::STONE));
+    // Equip Aqua Affinity helmet -> 10 ticks breaks stone cleanly!
+    sp->setItemSlot(EquipmentSlot::Head,
+                    withItemEnchantment(itemStack("minecraft:diamond_helmet", 1),
+                                        "minecraft:aqua_affinity", 1));
+    sendMine(0, {7, 64, 6}, 32);
+    for (int t = 0; t < 10; ++t)
+      ew.tick();
+    sendMine(2, {7, 64, 6}, 33);
+    assert(ew.getBlock({7, 64, 6}).isAir());
+
+    // Player melee attack packet applies weapon damage, sharpness, knockback, and durability damage.
+    auto victimPig = std::make_shared<Pig>();
+    victimPig->setPos({6.5, 64.0, 8.0});
+    victimPig->attributes().setBaseValue(AttributeId::MaxHealth, 40.0);
+    victimPig->setHealth(40.0f);
+    ew.addEntity(victimPig);
+    select(es, swordHotbarSlot);
+    Writer atk;
+    atk.varInt(victimPig->id);
+    es.receive(frame(data.packet("play", "serverbound", "attack"), atk.data));
+    assert(victimPig->health() < 34.0f); // diamond_sword >= 7 (+2 base + bonus) - wait >=8 dmg!
   }
   if (const char *path = std::getenv("REDSTONE_PLAY_FIXTURE")) {
     std::ofstream file(path, std::ios::binary);

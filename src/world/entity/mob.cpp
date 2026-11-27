@@ -4,6 +4,7 @@
 
 #include "redstone/core/hash.hpp"
 #include "redstone/core/shapes.hpp"
+#include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/level/engine.hpp"
 
 #include <algorithm>
@@ -331,7 +332,7 @@ void Mob::burnUndeadIfSunBurn(World &world) {
     if (sunBlocker.isDamageableItem()) {
       const int dmg = world.random.nextInt(2);
       if (dmg > 0) {
-        sunBlocker.hurtAndBreak(dmg, false);
+        sunBlocker.hurtAndBreak(dmg, false, &world.random);
       }
       setItemSlot(EquipmentSlot::Head, std::move(sunBlocker));
     }
@@ -686,14 +687,19 @@ bool Mob::canAttack(const LivingEntity &target) const {
 }
 
 bool Mob::doHurtTarget(World &world, Entity &target) {
-  const float dmg =
-      static_cast<float>(attributeValue(AttributeId::AttackDamage));
+  const ItemStack &weapon = getItemBySlot(EquipmentSlot::MainHand);
   const DamageSource damageSource =
       DamageSource::fromKind(DamageKind::MobAttack, this, this);
+  const float baseDmg =
+      static_cast<float>(attributeValue(AttributeId::AttackDamage));
+  const float dmg =
+      EnchantmentHelper::modifyDamage(weapon, target, damageSource, baseDmg);
   const bool wasHurt = target.hurtServer(world, damageSource, dmg);
   if (wasHurt) {
-    const float knockbackPower =
+    const float baseKb =
         static_cast<float>(attributeValue(AttributeId::AttackKnockback));
+    const float knockbackPower =
+        EnchantmentHelper::modifyKnockback(weapon, baseKb);
     if (knockbackPower > 0.0f) {
       if (auto *livingTarget = dynamic_cast<LivingEntity *>(&target)) {
         const double rad = static_cast<double>(yaw) * (std::numbers::pi / 180.0);

@@ -19,6 +19,7 @@ namespace redstone {
 class BlockState;
 class Item;
 struct ItemComponentData;
+class Random;
 
 /// 表示世界与实体背包中的物品堆叠，附带数据组件（`ItemComponentData`）与工具/耐久查询。
 struct ItemStack {
@@ -34,9 +35,10 @@ struct ItemStack {
   bool isDamaged() const;
   bool isDamageableItem() const;
   bool isUnbreakable() const;
-  /// 扣除工具或护甲的耐久度（遵循不可破坏标签与创造模式规则）。
+  /// 扣除工具或护甲的耐久度（遵循不可破坏标签与创造模式规则；传入随机源时应用耐久附魔）。
   /// 若物品因耐久耗尽而损坏（数量归零）则返回 `true`。
   bool hurtAndBreak(int amount, bool instabuild = false);
+  bool hurtAndBreak(int amount, bool instabuild, Random *random);
   bool isSameItem(const ItemStack &other) const;
   bool isSameItemSameComponents(const ItemStack &other) const;
   float destroySpeed(const BlockState &state) const;

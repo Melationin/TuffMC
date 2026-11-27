@@ -4,6 +4,7 @@
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/player.hpp"
+#include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/loot/loot_table.hpp"
 #include "redstone/world/loot/loot_table_registry.hpp"
@@ -1426,5 +1427,115 @@ void registerLootCommand(Dispatcher &dispatcher) {
           return lootDropReport(source, count);
         };
   }
+}
+
+void registerEnchantCommand(Dispatcher &dispatcher) {
+  // 源码对照 `net.minecraft.server.commands.EnchantCommand`：
+  // `/enchant <player> <enchantment> [<level>]`。
+  Node &enchant = literal(dispatcher.root(), "enchant");
+  enchant.requirement = [](const Source &source) {
+    return source.permissionLevel >= 2;
+  };
+  Node &playerArg =
+      argument(enchant, "player", Node::ArgumentKind::Identifier, 0);
+  Node &enchArg =
+      argument(playerArg, "enchantment", Node::ArgumentKind::Resource, 0);
+  enchArg.resourceRegistry = "minecraft:enchantment";
+  for (const auto &spec : allEnchantments()) {
+    enchArg.resourceValues.emplace(std::string(spec.id), spec.registryId);
+  }
+
+  auto runEnchant = [](const Context &context, Source &source,
+                       const std::map<std::string, double> &values,
+                       const std::map<std::string, std::string> &strings,
+                       std::optional<double> explicitLevel) -> int {
+    World *targetWorld = context.world ? context.world : source.world;
+    if (!targetWorld) {
+      source.failure("commands.enchant.failed");
+      return 0;
+    }
+    const int regId = static_cast<int>(values.at("enchantment"));
+    const auto specs = allEnchantments();
+    const EnchantmentSpec *spec = nullptr;
+    for (const auto &candidate : specs) {
+      if (candidate.registryId == regId) {
+        spec = &candidate;
+        break;
+      }
+    }
+    if (!spec) {
+      source.failure("commands.enchant.failed");
+      return 0;
+    }
+    int level = 1;
+    if (explicitLevel) {
+      const double raw = *explicitLevel;
+      const double floored = std::floor(raw);
+      if (!std::isfinite(raw) || raw != floored || raw < 0.0 ||
+          raw > 2147483647.0) {
+        source.failure("commands.enchant.failed");
+        return 0;
+      }
+      level = static_cast<int>(floored);
+    }
+    if (level > spec->maxLevel) {
+      source.failure("commands.enchant.failed.level",
+                     {std::to_string(level), std::to_string(spec->maxLevel)});
+      return 0;
+    }
+    if (level < 1) {
+      source.failure("commands.enchant.failed");
+      return 0;
+    }
+
+    const std::string_view wanted = stripMinecraftPrefix(strings.at("player"));
+    ServerPlayer *matched = nullptr;
+    for (Entity *e : targetWorld->players()) {
+      auto *sp = dynamic_cast<ServerPlayer *>(e);
+      if (sp && iequalsAscii(sp->username, wanted)) {
+        matched = sp;
+        break;
+      }
+    }
+    if (!matched) {
+      source.failure("argument.entity.notfound.player");
+      return 0;
+    }
+
+    ItemStack held = matched->getItemBySlot(EquipmentSlot::MainHand);
+    if (held.empty()) {
+      source.failure("commands.enchant.failed.itemless", {matched->username});
+      return 0;
+    }
+    if (!enchantmentCanApplyToItem(*spec, held, false) ||
+        !enchantmentCompatibleWithExisting(held, spec->id)) {
+      source.failure("commands.enchant.failed.incompatible", {held.id});
+      return 0;
+    }
+    ItemComponentData data =
+        held.components ? *held.components : ItemComponentData{};
+    data.enchantments[std::string(spec->id)] = level;
+    held = withItemComponents(std::move(held), std::move(data));
+    matched->setItemSlot(EquipmentSlot::MainHand, std::move(held));
+
+    source.success("commands.enchant.success.single",
+                   {std::string(spec->id), matched->username}, true);
+    return 1;
+  };
+
+  enchArg.executesWithStrings =
+      [runEnchant](const Context &context, Source &source,
+                   const auto &values, const auto &strings) {
+        return runEnchant(context, source, values, strings, std::nullopt);
+      };
+
+  Node &levelArg =
+      argument(enchArg, "level", Node::ArgumentKind::Float, 0.0, 255.0);
+  levelArg.suggestions = {"1", "2", "3", "4", "5"};
+  levelArg.executesWithStrings =
+      [runEnchant](const Context &context, Source &source,
+                   const auto &values, const auto &strings) {
+        return runEnchant(context, source, values, strings, values.at("level"));
+      };
 }
 } // namespace redstone::command

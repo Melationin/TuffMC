@@ -2,6 +2,7 @@
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include "redstone/core/shapes.hpp"
+#include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/level/spawning/spawn_placement.hpp"
 #include "redstone/world/loot/loot_table.hpp"
 #include "redstone/world/loot/loot_table_registry.hpp"
@@ -178,6 +179,8 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
   case DamageKind::MobAttack:
     src.canBreakArmorStand = true;
     break;
+  case DamageKind::Thorns:
+    break;
   case DamageKind::Cramming:
   case DamageKind::Drown:
   case DamageKind::InWall:
@@ -345,6 +348,30 @@ const ItemStack &LivingEntity::getItemBySlot(EquipmentSlot slot) const {
 
 void LivingEntity::setItemSlot(EquipmentSlot slot, ItemStack stack) {
   equipment_[static_cast<std::size_t>(slot)] = std::move(stack);
+  EnchantmentHelper::updateEquipmentEnchantmentAttributes(*this);
+}
+
+void LivingEntity::igniteForTicks(int ticks) {
+  const double burnScale =
+      std::max(0.0, attributes_.getValue(AttributeId::BurningTime));
+  const int scaled =
+      static_cast<int>(std::ceil(static_cast<double>(ticks) * burnScale));
+  Entity::igniteForTicks(scaled);
+}
+
+float LivingEntity::getBlockSpeedFactor(World &world) const {
+  const float base = Entity::getBlockSpeedFactor(world);
+  const float eff = static_cast<float>(std::clamp(
+      attributes_.getValue(AttributeId::MovementEfficiency), 0.0, 1.0));
+  return base + eff * (1.0f - base);
+}
+
+void LivingEntity::updateLocationEnchantments(World &world) {
+  const Pos cur = blockPosition();
+  const bool changed = !lastPos_.has_value() || *lastPos_ != cur;
+  if (changed)
+    lastPos_ = cur;
+  EnchantmentHelper::runLocationChangedEffects(world, *this, changed);
 }
 
 int LivingEntity::armorValue() const {
@@ -675,6 +702,7 @@ void LivingEntity::baseTick(World &world) {
       setPosToBed(*bedOpt);
   }
   Entity::baseTick(world);
+  updateLocationEnchantments(world);
 
   if (isAlive()) {
     if (isInWall(world)) {
@@ -754,6 +782,10 @@ std::string LivingEntity::getLootTableId() const {
 }
 
 void LivingEntity::dropAllDeathLoot(World &world, const DamageSource &source) {
+  for (auto &piece : equipment_) {
+    if (EnchantmentHelper::shouldVanishOnDeath(piece))
+      piece = {};
+  }
   const bool playerKilled = lastHurtByPlayerMemoryTime_ > 0;
   if (shouldDropLoot(world)) {
     dropFromLootTable(world, source, playerKilled);
@@ -1334,6 +1366,10 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
     }
   }
 
+  if (!wasBlocked) {
+    EnchantmentHelper::doPostAttackEffects(world, *this, source);
+  }
+
   if (isDeadOrDying()) {
     if (!checkTotemDeathProtection(*this, world, source))
       die(world, source);
@@ -1346,9 +1382,21 @@ float LivingEntity::getDamageAfterArmorAbsorb(const DamageSource &source,
                                               float damage) {
   if (!source.bypassesArmor) {
     hurtArmor(source, damage);
-    damage = CombatRules::getDamageAfterAbsorb(
-        damage, static_cast<float>(armorValue()),
-        static_cast<float>(attributes_.getValue(AttributeId::ArmorToughness)));
+    const float totalArmor = static_cast<float>(armorValue());
+    const float armorToughness =
+        static_cast<float>(attributes_.getValue(AttributeId::ArmorToughness));
+    const float toughnessTerm = 2.0f + armorToughness / 4.0f;
+    const float realArmor = std::clamp(totalArmor - damage / toughnessTerm,
+                                       totalArmor * 0.2f, 20.0f);
+    float armorFraction = realArmor / 25.0f;
+    if (source.causingEntity && source.directEntity == source.causingEntity &&
+        source.causingEntity->isLiving()) {
+      const auto *attacker =
+          static_cast<const LivingEntity *>(source.causingEntity);
+      armorFraction = EnchantmentHelper::modifyArmorEffectiveness(
+          attacker->getItemBySlot(EquipmentSlot::MainHand), armorFraction);
+    }
+    damage *= (1.0f - armorFraction);
   }
   return damage;
 }
@@ -1363,6 +1411,11 @@ float LivingEntity::getDamageAfterMagicAbsorb(const DamageSource &source,
       damage = std::max(damage * static_cast<float>(absorb) / 25.0f, 0.0f);
     }
   }
+  if (damage <= 0.0f)
+    return 0.0f;
+  const float epf = EnchantmentHelper::getDamageProtection(*this, source);
+  if (epf > 0.0f)
+    damage = CombatRules::getDamageAfterMagicAbsorb(damage, epf);
   return damage;
 }
 

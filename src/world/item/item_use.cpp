@@ -55,10 +55,10 @@ void shrinkOne(ItemStack &stack, bool creative) {
     stack = {};
 }
 
-bool hurtItemOne(ItemStack &stack, bool creative) {
+bool hurtItemOne(ItemStack &stack, bool creative, Random *random = nullptr) {
   if (creative || stack.empty())
     return false;
-  return stack.hurtAndBreak(1, false);
+  return stack.hurtAndBreak(1, false, random);
 }
 
 bool canLightFlameTarget(const BlockState &state) {
@@ -449,7 +449,7 @@ ItemUseResult axeUseOn(World &world, const Item &, ItemStack &stack,
   if (!next)
     return result;
   world.setBlock(pos, *next, 11);
-  hurtItemOne(stack, params.creative);
+  hurtItemOne(stack, params.creative, &world.random);
   result.outcome = InteractionOutcome::Success;
   result.updatedBlocks.push_back(pos);
   return result;
@@ -478,7 +478,7 @@ ItemUseResult shovelUseOn(World &world, const Item &, ItemStack &stack,
   if (!updated)
     return result;
   world.setBlock(pos, *updated, 11);
-  hurtItemOne(stack, params.creative);
+  hurtItemOne(stack, params.creative, &world.random);
   result.outcome = InteractionOutcome::Success;
   result.updatedBlocks.push_back(pos);
   return result;
@@ -512,7 +512,7 @@ ItemUseResult hoeUseOn(World &world, const Item &, ItemStack &stack,
     world.spawnItemAt({rel.x + 0.5, rel.y + 0.5, rel.z + 0.5},
                       std::string(*droppedItem), 1);
   }
-  hurtItemOne(stack, params.creative);
+  hurtItemOne(stack, params.creative, &world.random);
   result.outcome = InteractionOutcome::Success;
   result.updatedBlocks.push_back(pos);
   return result;
@@ -540,7 +540,7 @@ ItemUseResult flameUseOn(World &world, const Item &, ItemStack &stack,
   const BlockState clickedState = world.getBlock(pos);
   auto spend = [&]() {
     if constexpr (IsFlint)
-      hurtItemOne(stack, params.creative);
+      hurtItemOne(stack, params.creative, &world.random);
     else
       shrinkOne(stack, params.creative);
   };
@@ -1270,7 +1270,7 @@ ItemUseResult shearsUseOn(World &world, const Item &, ItemStack &stack,
       world, dropPos, itemStack("minecraft:pumpkin_seeds", 4), vel);
   drop->pickupDelay = 10;
   world.addEntity(std::move(drop));
-  hurtItemOne(stack, params.creative);
+  hurtItemOne(stack, params.creative, &world.random);
   result.outcome = InteractionOutcome::Success;
   result.updatedBlocks.push_back(pos);
   return result;
@@ -1299,7 +1299,7 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
             }
           });
       sheep->setSheared(true);
-      hurtItemOne(stack, creative);
+      hurtItemOne(stack, creative, &world.random);
       result.outcome = InteractionOutcome::Success;
     }
     return result;
@@ -1312,7 +1312,7 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
                               drop);
           });
       golem->setPumpkin(false);
-      hurtItemOne(stack, creative);
+      hurtItemOne(stack, creative, &world.random);
       result.outcome = InteractionOutcome::Success;
     }
     return result;
@@ -1387,42 +1387,93 @@ ItemUseResult bowReleaseUsing(World &world, const Item &, ItemStack &stack,
   auto arrow = createArrowForAmmo(*ammo);
   if (params.player)
     arrow->setOwner(params.player);
+  arrow->setFiredFromWeapon(stack);
   arrow->setPos(params.eyePos - Vec3{0.0, 0.1, 0.0});
   arrow->shootFromRotation(world, params.pitch, params.yaw, 0.0f,
                            power * 3.0f, 1.0f);
   arrow->setCritArrow(power == 1.0f);
+  if (stack.enchantmentLevel("minecraft:flame") > 0)
+    arrow->igniteForSeconds(100.0f);
   arrow->pickup = infiniteArrow ? AbstractArrow::Pickup::CreativeOnly
                                 : AbstractArrow::Pickup::Allowed;
   world.addEntity(std::move(arrow));
-  hurtItemOne(stack, params.creative);
+  hurtItemOne(stack, params.creative, &world.random);
   result.outcome = InteractionOutcome::Success;
   return result;
+}
+
+Vec3 viewVectorForAngles(float pitchDeg, float yawDeg) {
+  constexpr double degToRad = std::numbers::pi / 180.0;
+  return {-std::sin(yawDeg * degToRad) * std::cos(pitchDeg * degToRad),
+          -std::sin(pitchDeg * degToRad),
+          std::cos(yawDeg * degToRad) * std::cos(pitchDeg * degToRad)};
+}
+
+Vec3 crossbowShotDirection(float pitchDeg, float yawDeg, float angleDeg) {
+  const Vec3 view = viewVectorForAngles(pitchDeg, yawDeg);
+  if (std::abs(angleDeg) < 1.0e-5f)
+    return view;
+  const Vec3 up = viewVectorForAngles(pitchDeg - 90.0f, yawDeg);
+  const Vec3 cross = {up.y * view.z - up.z * view.y,
+                      up.z * view.x - up.x * view.z,
+                      up.x * view.y - up.y * view.x};
+  const double a = static_cast<double>(angleDeg) * (std::numbers::pi / 180.0);
+  const double c = std::cos(a);
+  const double s = std::sin(a);
+  return {view.x * c + cross.x * s, view.y * c + cross.y * s,
+          view.z * c + cross.z * s};
 }
 
 ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
                           const ItemUseParams &params) {
   ItemUseResult result;
   if (stack.components && !stack.components->chargedProjectiles.empty()) {
-    for (const ItemStack &projStack : stack.components->chargedProjectiles) {
+    const auto projectiles = stack.components->chargedProjectiles;
+    const std::size_t count = projectiles.size();
+    const float maxAngle =
+        stack.enchantmentLevel("minecraft:multishot") > 0 ? 10.0f : 0.0f;
+    const float angleStep =
+        count <= 1 ? 0.0f : (2.0f * maxAngle) / static_cast<float>(count - 1);
+    const float angleOffset =
+        static_cast<float>((count - 1) % 2) * angleStep * 0.5f;
+    float direction = 1.0f;
+    const std::uint8_t pierce = static_cast<std::uint8_t>(
+        std::clamp(stack.enchantmentLevel("minecraft:piercing"), 0, 255));
+    const ItemStack weaponCopy = stack;
+
+    ItemComponentData comp = *stack.components;
+    comp.chargedProjectiles.clear();
+    stack = withItemComponents(std::move(stack), std::move(comp));
+
+    for (std::size_t i = 0; i < count; ++i) {
+      const ItemStack &projStack = projectiles[i];
+      if (projStack.empty())
+        continue;
+      const float angle =
+          angleOffset + direction * static_cast<float>((i + 1) / 2) * angleStep;
+      direction = -direction;
       if (projStack.id == "minecraft:firework_rocket") {
         // TODO: FireworkRocketEntity for Crossbow firework projectile.
+        hurtItemOne(stack, params.creative, &world.random);
         continue;
       }
       auto arrow = createArrowForAmmo(projStack);
       if (params.player)
         arrow->setOwner(params.player);
+      arrow->setFiredFromWeapon(weaponCopy);
       arrow->setPos(params.eyePos - Vec3{0.0, 0.1, 0.0});
-      arrow->shootFromRotation(world, params.pitch, params.yaw, 0.0f, 3.15f,
-                               1.0f);
+      const Vec3 dir = crossbowShotDirection(params.pitch, params.yaw, angle);
+      arrow->shoot(world, dir.x, dir.y, dir.z, 3.15f, 1.0f);
       arrow->setCritArrow(true);
-      arrow->pickup = params.creative ? AbstractArrow::Pickup::CreativeOnly
-                                      : AbstractArrow::Pickup::Allowed;
+      arrow->setPierceLevel(pierce);
+      arrow->pickup = (params.creative || i > 0)
+                          ? AbstractArrow::Pickup::CreativeOnly
+                          : AbstractArrow::Pickup::Allowed;
       world.addEntity(std::move(arrow));
+      hurtItemOne(stack, params.creative, &world.random);
+      if (stack.empty())
+        break;
     }
-    ItemComponentData comp = *stack.components;
-    comp.chargedProjectiles.clear();
-    stack = withItemComponents(std::move(stack), std::move(comp));
-    hurtItemOne(stack, params.creative);
     result.outcome = InteractionOutcome::Consume;
     return result;
   }
@@ -1457,7 +1508,11 @@ ItemUseResult crossbowReleaseUsing(World &, const Item &, ItemStack &stack,
   ammo->count = 1;
   ItemComponentData comp =
       stack.components ? *stack.components : ItemComponentData{};
-  comp.chargedProjectiles.push_back(std::move(*ammo));
+  const int shotCount =
+      stack.enchantmentLevel("minecraft:multishot") > 0 ? 3 : 1;
+  for (int i = 0; i < shotCount; ++i) {
+    comp.chargedProjectiles.push_back(*ammo);
+  }
   stack = withItemComponents(std::move(stack), std::move(comp));
   result.outcome = InteractionOutcome::Success;
   return result;
@@ -1481,9 +1536,16 @@ ItemUseResult tridentReleaseUsing(World &world, const Item &, ItemStack &stack,
     return result;
   if (stack.isDamageableItem() && stack.damageValue() >= stack.maxDamage() - 1)
     return result;
+  if (stack.enchantmentLevel("minecraft:riptide") > 0) {
+    // TODO: Riptide spin/dash launch and water/rain check.
+  }
+  if (stack.enchantmentLevel("minecraft:channeling") > 0) {
+    // TODO: Channeling lightning bolt summon during thunderstorm.
+  }
   auto trident = std::make_shared<ThrownTrident>();
   if (params.player)
     trident->setOwner(params.player);
+  trident->setFiredFromWeapon(stack);
   trident->setPos(params.eyePos);
   trident->shootFromRotation(world, params.pitch, params.yaw, 0.0f, 2.5f, 1.0f);
   trident->pickup = params.creative ? AbstractArrow::Pickup::CreativeOnly
@@ -1492,7 +1554,7 @@ ItemUseResult tridentReleaseUsing(World &world, const Item &, ItemStack &stack,
       std::clamp(stack.enchantmentLevel("minecraft:loyalty"), 0, 255));
   trident->foil = stack.components && !stack.components->enchantments.empty();
   trident->syncDataFields();
-  hurtItemOne(stack, params.creative);
+  hurtItemOne(stack, params.creative, &world.random);
   world.addEntity(std::move(trident));
   shrinkOne(stack, params.creative);
   result.outcome = InteractionOutcome::Success;

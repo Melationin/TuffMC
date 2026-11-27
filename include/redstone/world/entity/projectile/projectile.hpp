@@ -95,6 +95,12 @@ public:
   int life() const noexcept { return life_; }
   void setLife(int value) noexcept { life_ = value; }
   std::optional<Pos> inBlockPos() const noexcept { return inBlockPos_; }
+  void setFiredFromWeapon(ItemStack weapon) {
+    firedFromWeapon_ = std::move(weapon);
+  }
+  const std::optional<ItemStack> &firedFromWeapon() const noexcept {
+    return firedFromWeapon_;
+  }
 
   Pickup pickup = Pickup::Disallowed;
   int shakeTime = 0;
@@ -102,6 +108,8 @@ public:
 protected:
   void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
+  void doKnockback(World &world, LivingEntity &mob,
+                   const DamageSource &damageSource);
   virtual void doPostHurtEffects(World &world, LivingEntity &target) {
     (void)world;
     (void)target;
@@ -123,6 +131,7 @@ private:
   double baseDamage_ = 2.0;
   std::optional<Pos> inBlockPos_;
   std::optional<BlockState> inBlockState_;
+  std::optional<ItemStack> firedFromWeapon_;
   /// 已穿透过的实体 ID 集合，防止带有穿透附魔的箭矢在连续游戏刻中重复伤害同一目标。
   phmap::flat_hash_set<int> piercingIgnoreIds_;
 };
@@ -168,6 +177,10 @@ public:
 protected:
   double waterInertia() const override { return 0.99; }
   void onHitBlock(World &world, const BlockHitResult &hit) override;
+  void onHitEntity(World &world, const EntityHitResult &hit) override;
+
+private:
+  bool dealtDamage_ = false;
 };
 
 /// 携带展示物品栈的可投掷弹射物基类（雪球、鸡蛋、末影珍珠、附魔之瓶共用）。

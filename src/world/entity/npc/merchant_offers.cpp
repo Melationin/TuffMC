@@ -1,5 +1,6 @@
 #include "redstone/world/entity/npc/merchant_offers.hpp"
 
+#include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/level/engine_types.hpp"
 
@@ -186,94 +187,28 @@ struct TradeEntryDef {
   std::string_view mapLabel{};
 };
 
-struct EnchantmentSpec {
-  std::string_view id;
-  int maxLevel = 1;
-  bool isTreasure = false;
-  bool onArmor = false;
-  bool onHelmet = false;
-  bool onBoots = false;
-  bool onSword = false;
-  bool onAxe = false;
-  bool onTool = false;
-  bool onFishingRod = false;
-  bool onBow = false;
-  bool onCrossbow = false;
-};
-
-// 对齐 26.1 EnchantmentTags.TRADEABLE 与 VanillaEnchantmentTagsProvider。
-constexpr EnchantmentSpec kTradeableEnchantments[] = {
-    // 护甲类 (NON_TREASURE)
-    {"minecraft:protection", 4, false, true, true, true, false, false, false, false, false, false},
-    {"minecraft:fire_protection", 4, false, true, true, true, false, false, false, false, false, false},
-    {"minecraft:feather_falling", 4, false, false, false, true, false, false, false, false, false, false},
-    {"minecraft:blast_protection", 4, false, true, true, true, false, false, false, false, false, false},
-    {"minecraft:projectile_protection", 4, false, true, true, true, false, false, false, false, false, false},
-    {"minecraft:respiration", 3, false, false, true, false, false, false, false, false, false, false},
-    {"minecraft:aqua_affinity", 1, false, false, true, false, false, false, false, false, false, false},
-    {"minecraft:thorns", 3, false, true, true, true, false, false, false, false, false, false},
-    {"minecraft:depth_strider", 3, false, false, false, true, false, false, false, false, false, false},
-    // 武器类
-    {"minecraft:sharpness", 5, false, false, false, false, true, true, false, false, false, false},
-    {"minecraft:smite", 5, false, false, false, false, true, true, false, false, false, false},
-    {"minecraft:bane_of_arthropods", 5, false, false, false, false, true, true, false, false, false, false},
-    {"minecraft:knockback", 2, false, false, false, false, true, false, false, false, false, false},
-    {"minecraft:fire_aspect", 2, false, false, false, false, true, false, false, false, false, false},
-    {"minecraft:looting", 3, false, false, false, false, true, false, false, false, false, false},
-    {"minecraft:sweeping_edge", 3, false, false, false, false, true, false, false, false, false, false},
-    // 工具/耐久类
-    {"minecraft:efficiency", 5, false, false, false, false, false, true, true, false, false, false},
-    {"minecraft:silk_touch", 1, false, false, false, false, false, true, true, false, false, false},
-    {"minecraft:unbreaking", 3, false, true, true, true, true, true, true, true, true, true},
-    {"minecraft:fortune", 3, false, false, false, false, false, true, true, false, false, false},
-    // 弓/弩/钓竿/三叉戟/重锤/矛
-    {"minecraft:power", 5, false, false, false, false, false, false, false, false, true, false},
-    {"minecraft:punch", 2, false, false, false, false, false, false, false, false, true, false},
-    {"minecraft:flame", 1, false, false, false, false, false, false, false, false, true, false},
-    {"minecraft:infinity", 1, false, false, false, false, false, false, false, false, true, false},
-    {"minecraft:luck_of_the_sea", 3, false, false, false, false, false, false, false, true, false, false},
-    {"minecraft:lure", 3, false, false, false, false, false, false, false, true, false, false},
-    {"minecraft:loyalty", 3, false, false, false, false, false, false, false, false, false, false},
-    {"minecraft:impaling", 5, false, false, false, false, false, false, false, false, false, false},
-    {"minecraft:riptide", 3, false, false, false, false, false, false, false, false, false, false},
-    {"minecraft:channeling", 1, false, false, false, false, false, false, false, false, false, false},
-    {"minecraft:multishot", 1, false, false, false, false, false, false, false, false, false, true},
-    {"minecraft:quick_charge", 3, false, false, false, false, false, false, false, false, false, true},
-    {"minecraft:piercing", 4, false, false, false, false, false, false, false, false, false, true},
-    {"minecraft:density", 5, false, false, false, false, false, false, false, false, false, false},
-    {"minecraft:breach", 4, false, false, false, false, false, false, false, false, false, false},
-    {"minecraft:lunge", 3, false, false, false, false, false, false, false, false, false, false},
-    // 26.1 TRADEABLE 额外包含的 TREASURE 附魔（DOUBLE_TRADE_PRICE）
-    {"minecraft:binding_curse", 1, true, false, false, false, false, false, false, false, false, false},
-    {"minecraft:vanishing_curse", 1, true, false, false, false, false, false, false, false, false, false},
-    {"minecraft:frost_walker", 2, true, false, false, false, false, false, false, false, false, false},
-    {"minecraft:mending", 1, true, false, false, false, false, false, false, false, false, false},
-};
-
-// 对齐 26.1 PotionTags.TRADEABLE（42 种）。
 constexpr std::string_view kTradeablePotions[] = {
-    "minecraft:wind_charged",     "minecraft:oozing",
-    "minecraft:infested",         "minecraft:weaving",
-    "minecraft:night_vision",     "minecraft:long_night_vision",
-    "minecraft:invisibility",     "minecraft:long_invisibility",
-    "minecraft:fire_resistance",  "minecraft:long_fire_resistance",
-    "minecraft:leaping",          "minecraft:long_leaping",
-    "minecraft:strong_leaping",   "minecraft:slowness",
-    "minecraft:long_slowness",    "minecraft:strong_slowness",
-    "minecraft:turtle_master",    "minecraft:long_turtle_master",
+    "minecraft:wind_charged",       "minecraft:oozing",
+    "minecraft:infested",           "minecraft:weaving",
+    "minecraft:night_vision",       "minecraft:long_night_vision",
+    "minecraft:invisibility",       "minecraft:long_invisibility",
+    "minecraft:fire_resistance",    "minecraft:long_fire_resistance",
+    "minecraft:leaping",            "minecraft:long_leaping",
+    "minecraft:strong_leaping",     "minecraft:slowness",
+    "minecraft:long_slowness",      "minecraft:strong_slowness",
+    "minecraft:turtle_master",      "minecraft:long_turtle_master",
     "minecraft:strong_turtle_master",
-    "minecraft:swiftness",        "minecraft:long_swiftness",
-    "minecraft:strong_swiftness", "minecraft:water_breathing",
+    "minecraft:swiftness",          "minecraft:long_swiftness",
+    "minecraft:strong_swiftness",   "minecraft:water_breathing",
     "minecraft:long_water_breathing",
-    "minecraft:healing",          "minecraft:strong_healing",
-    "minecraft:harming",          "minecraft:strong_harming",
-    "minecraft:poison",           "minecraft:long_poison",
-    "minecraft:strong_poison",    "minecraft:regeneration",
-    "minecraft:long_regeneration",
-    "minecraft:strong_regeneration",
-    "minecraft:strength",         "minecraft:long_strength",
-    "minecraft:strong_strength",  "minecraft:weakness",
-    "minecraft:long_weakness",    "minecraft:slow_falling",
+    "minecraft:healing",            "minecraft:strong_healing",
+    "minecraft:harming",            "minecraft:strong_harming",
+    "minecraft:poison",             "minecraft:long_poison",
+    "minecraft:strong_poison",      "minecraft:regeneration",
+    "minecraft:long_regeneration",  "minecraft:strong_regeneration",
+    "minecraft:strength",           "minecraft:long_strength",
+    "minecraft:strong_strength",    "minecraft:weakness",
+    "minecraft:long_weakness",      "minecraft:slow_falling",
     "minecraft:long_slow_falling",
 };
 
@@ -324,28 +259,10 @@ std::uint32_t rollDyedLeatherColor(Random &random) {
 }
 
 bool enchantmentCompatible(const EnchantmentSpec &spec,
-                           std::string_view itemId) noexcept {
-  if (spec.isTreasure)
+                           const ItemStack &item) noexcept {
+  if (spec.treasure || !enchantmentInTag(spec, "#minecraft:tradeable"))
     return false;
-  if (itemId.ends_with("_helmet"))
-    return spec.onHelmet;
-  if (itemId.ends_with("_boots"))
-    return spec.onBoots;
-  if (itemId.ends_with("_chestplate") || itemId.ends_with("_leggings"))
-    return spec.onArmor;
-  if (itemId.ends_with("_sword"))
-    return spec.onSword;
-  if (itemId.ends_with("_axe"))
-    return spec.onAxe;
-  if (itemId.ends_with("_pickaxe") || itemId.ends_with("_shovel"))
-    return spec.onTool;
-  if (itemId == "minecraft:fishing_rod")
-    return spec.onFishingRod;
-  if (itemId == "minecraft:bow")
-    return spec.onBow;
-  if (itemId == "minecraft:crossbow")
-    return spec.onCrossbow;
-  return false;
+  return enchantmentCanApplyToItem(spec, item, false);
 }
 
 MerchantOffer materializeTrade(const TradeEntryDef &def, Random &random) {
@@ -363,11 +280,17 @@ MerchantOffer materializeTrade(const TradeEntryDef &def, Random &random) {
     break;
 
   case TradeKind::EnchantedBook: {
-    constexpr int count = static_cast<int>(std::size(kTradeableEnchantments));
-    const auto &ench = kTradeableEnchantments[random.nextInt(count)];
+    std::vector<const EnchantmentSpec *> tradeable;
+    tradeable.reserve(allEnchantments().size());
+    for (const auto &spec : allEnchantments()) {
+      if (enchantmentInTag(spec, "#minecraft:tradeable"))
+        tradeable.push_back(&spec);
+    }
+    const auto &ench = *tradeable[static_cast<std::size_t>(
+        random.nextInt(static_cast<int>(tradeable.size())))];
     const int level = 1 + random.nextInt(ench.maxLevel);
     int additionalCost = 2 + random.nextInt(5 + level * 10) + 3 * level;
-    if (ench.isTreasure)
+    if (ench.treasure)
       additionalCost *= 2;
     offer.baseCostA.count = std::clamp(additionalCost, 1, 64);
 
@@ -383,8 +306,8 @@ MerchantOffer materializeTrade(const TradeEntryDef &def, Random &random) {
     offer.baseCostA.count =
         std::clamp(def.countA + enchantmentCost, 1, 64);
     std::vector<const EnchantmentSpec *> compat;
-    for (const auto &spec : kTradeableEnchantments) {
-      if (enchantmentCompatible(spec, def.result))
+    for (const auto &spec : allEnchantments()) {
+      if (enchantmentCompatible(spec, offer.result))
         compat.push_back(&spec);
     }
     if (!compat.empty()) {

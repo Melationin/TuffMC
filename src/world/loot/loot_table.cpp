@@ -10,6 +10,7 @@
 #include "redstone/world/entity/mob/livestock.hpp"
 #include "redstone/world/entity/mob/slime.hpp"
 #include "redstone/world/fluid/fluid.hpp"
+#include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_tags.hpp"
 #include "redstone/world/item/potion.hpp"
@@ -25,191 +26,6 @@
 
 namespace redstone {
 namespace {
-
-// ---------------------------------------------------------------------------
-// Vanilla 26.1 Enchantment Metadata (`Enchantments.java` + `VanillaEnchantmentTagsProvider.java`)
-// ---------------------------------------------------------------------------
-enum ExclGroup : std::uint8_t {
-  kExclNone = 0,
-  kExclArmor = 1u << 0,
-  kExclBoots = 1u << 1,
-  kExclBow = 1u << 2,
-  kExclCrossbow = 1u << 3,
-  kExclDamage = 1u << 4,
-  kExclMining = 1u << 5,
-  kExclRiptide = 1u << 6,
-};
-
-enum SlotMask : std::uint8_t {
-  kSlotMainHand = 1u << 0,
-  kSlotOffHand = 1u << 1,
-  kSlotFeet = 1u << 2,
-  kSlotLegs = 1u << 3,
-  kSlotChest = 1u << 4,
-  kSlotHead = 1u << 5,
-  kSlotBody = 1u << 6,
-  kSlotSaddle = 1u << 7,
-  kSlotHand = kSlotMainHand | kSlotOffHand,
-  kSlotArmor = kSlotFeet | kSlotLegs | kSlotChest | kSlotHead,
-  kSlotAny = 0xFFu,
-};
-
-struct EnchantmentSpec {
-  std::string_view id;
-  int weight;
-  int maxLevel;
-  int minCostBase;
-  int minCostPerLevel;
-  int maxCostBase;
-  int maxCostPerLevel;
-  std::string_view supportedItemsTag;
-  std::string_view primaryItemsTag; // empty => same as supportedItemsTag
-  std::uint8_t exclSelfMask;
-  std::uint8_t exclAgainstMask;
-  std::uint8_t slotMask;
-  bool treasure;
-  bool curse;
-  bool onRandomLoot;
-
-  int minCost(int level) const noexcept {
-    return minCostBase + minCostPerLevel * (level - 1);
-  }
-  int maxCost(int level) const noexcept {
-    return maxCostBase + maxCostPerLevel * (level - 1);
-  }
-};
-
-constexpr std::array<EnchantmentSpec, 43> kVanillaEnchantments{{
-    {"minecraft:protection", 10, 4, 1, 11, 12, 11, "minecraft:enchantable/armor", "", kExclArmor, kExclArmor, kSlotArmor, false, false, true},
-    {"minecraft:fire_protection", 5, 4, 10, 8, 18, 8, "minecraft:enchantable/armor", "", kExclArmor, kExclArmor, kSlotArmor, false, false, true},
-    {"minecraft:feather_falling", 5, 4, 5, 6, 11, 6, "minecraft:enchantable/foot_armor", "", kExclNone, kExclNone, kSlotArmor, false, false, true},
-    {"minecraft:blast_protection", 2, 4, 5, 8, 13, 8, "minecraft:enchantable/armor", "", kExclArmor, kExclArmor, kSlotArmor, false, false, true},
-    {"minecraft:projectile_protection", 5, 4, 3, 6, 9, 6, "minecraft:enchantable/armor", "", kExclArmor, kExclArmor, kSlotArmor, false, false, true},
-    {"minecraft:respiration", 2, 3, 10, 10, 40, 10, "minecraft:enchantable/head_armor", "", kExclNone, kExclNone, kSlotHead, false, false, true},
-    {"minecraft:aqua_affinity", 2, 1, 1, 0, 41, 0, "minecraft:enchantable/head_armor", "", kExclNone, kExclNone, kSlotHead, false, false, true},
-    {"minecraft:thorns", 1, 3, 10, 20, 60, 20, "minecraft:enchantable/armor", "minecraft:enchantable/chest_armor", kExclNone, kExclNone, kSlotAny, false, false, true},
-    {"minecraft:depth_strider", 2, 3, 10, 10, 25, 10, "minecraft:enchantable/foot_armor", "", kExclBoots, kExclBoots, kSlotFeet, false, false, true},
-    {"minecraft:frost_walker", 2, 2, 10, 10, 25, 10, "minecraft:enchantable/foot_armor", "", kExclBoots, kExclBoots, kSlotFeet, true, false, true},
-    {"minecraft:binding_curse", 1, 1, 25, 0, 50, 0, "minecraft:enchantable/equippable", "", kExclNone, kExclNone, kSlotArmor, true, true, true},
-    {"minecraft:soul_speed", 1, 3, 10, 10, 25, 10, "minecraft:enchantable/foot_armor", "", kExclNone, kExclNone, kSlotFeet, true, false, false},
-    {"minecraft:swift_sneak", 1, 3, 25, 25, 75, 25, "minecraft:enchantable/leg_armor", "", kExclNone, kExclNone, kSlotLegs, true, false, false},
-    {"minecraft:sharpness", 10, 5, 1, 11, 21, 11, "minecraft:enchantable/sharp_weapon", "minecraft:enchantable/melee_weapon", kExclDamage, kExclDamage, kSlotMainHand, false, false, true},
-    {"minecraft:smite", 5, 5, 5, 8, 25, 8, "minecraft:enchantable/weapon", "minecraft:enchantable/melee_weapon", kExclDamage, kExclDamage, kSlotMainHand, false, false, true},
-    {"minecraft:bane_of_arthropods", 5, 5, 5, 8, 25, 8, "minecraft:enchantable/weapon", "minecraft:enchantable/melee_weapon", kExclDamage, kExclDamage, kSlotMainHand, false, false, true},
-    {"minecraft:knockback", 5, 2, 5, 20, 55, 20, "minecraft:enchantable/melee_weapon", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
-    {"minecraft:fire_aspect", 2, 2, 10, 20, 60, 20, "minecraft:enchantable/fire_aspect", "minecraft:enchantable/melee_weapon", kExclNone, kExclNone, kSlotMainHand, false, false, true},
-    {"minecraft:looting", 2, 3, 15, 9, 65, 9, "minecraft:enchantable/melee_weapon", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
-    {"minecraft:sweeping_edge", 2, 3, 5, 9, 20, 9, "minecraft:enchantable/sweeping", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
-    {"minecraft:efficiency", 10, 5, 1, 10, 51, 10, "minecraft:enchantable/mining", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
-    {"minecraft:silk_touch", 1, 1, 15, 0, 65, 0, "minecraft:enchantable/mining_loot", "", kExclMining, kExclMining, kSlotMainHand, false, false, true},
-    {"minecraft:unbreaking", 5, 3, 5, 8, 55, 8, "minecraft:enchantable/durability", "", kExclNone, kExclNone, kSlotAny, false, false, true},
-    {"minecraft:fortune", 2, 3, 15, 9, 65, 9, "minecraft:enchantable/mining_loot", "", kExclMining, kExclMining, kSlotMainHand, false, false, true},
-    {"minecraft:power", 10, 5, 1, 10, 16, 10, "minecraft:enchantable/bow", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
-    {"minecraft:punch", 2, 2, 12, 20, 37, 20, "minecraft:enchantable/bow", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
-    {"minecraft:flame", 2, 1, 20, 0, 50, 0, "minecraft:enchantable/bow", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
-    {"minecraft:infinity", 1, 1, 20, 0, 50, 0, "minecraft:enchantable/bow", "", kExclBow, kExclBow, kSlotMainHand, false, false, true},
-    {"minecraft:luck_of_the_sea", 2, 3, 15, 9, 65, 9, "minecraft:enchantable/fishing", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
-    {"minecraft:lure", 2, 3, 15, 9, 65, 9, "minecraft:enchantable/fishing", "", kExclNone, kExclNone, kSlotMainHand, false, false, true},
-    {"minecraft:loyalty", 5, 3, 12, 7, 50, 0, "minecraft:enchantable/trident", "", kExclRiptide, kExclNone, kSlotMainHand, false, false, true},
-    {"minecraft:impaling", 2, 5, 1, 8, 21, 8, "minecraft:enchantable/trident", "", kExclDamage, kExclDamage, kSlotMainHand, false, false, true},
-    {"minecraft:riptide", 2, 3, 17, 7, 50, 0, "minecraft:enchantable/trident", "", kExclRiptide, kExclRiptide, kSlotHand, false, false, true},
-    {"minecraft:lunge", 5, 3, 5, 8, 25, 8, "minecraft:enchantable/lunge", "", kExclNone, kExclNone, kSlotHand, false, false, true},
-    {"minecraft:channeling", 1, 1, 25, 0, 50, 0, "minecraft:enchantable/trident", "", kExclRiptide, kExclNone, kSlotMainHand, false, false, true},
-    {"minecraft:multishot", 2, 1, 20, 0, 50, 0, "minecraft:enchantable/crossbow", "", kExclCrossbow, kExclCrossbow, kSlotMainHand, false, false, true},
-    {"minecraft:quick_charge", 5, 3, 12, 20, 50, 0, "minecraft:enchantable/crossbow", "", kExclNone, kExclNone, kSlotHand, false, false, true},
-    {"minecraft:piercing", 10, 4, 1, 10, 50, 0, "minecraft:enchantable/crossbow", "", kExclCrossbow, kExclCrossbow, kSlotMainHand, false, false, true},
-    {"minecraft:density", 5, 5, 5, 8, 25, 8, "minecraft:enchantable/mace", "", kExclDamage, kExclDamage, kSlotMainHand, false, false, true},
-    {"minecraft:breach", 2, 4, 15, 9, 65, 9, "minecraft:enchantable/mace", "", kExclDamage, kExclDamage, kSlotMainHand, false, false, true},
-    {"minecraft:wind_burst", 2, 3, 15, 9, 65, 9, "minecraft:enchantable/mace", "", kExclNone, kExclNone, kSlotMainHand, true, false, false},
-    {"minecraft:mending", 2, 1, 25, 25, 75, 25, "minecraft:enchantable/durability", "", kExclBow, kExclNone, kSlotAny, true, false, true},
-    {"minecraft:vanishing_curse", 1, 1, 25, 0, 50, 0, "minecraft:enchantable/vanishing", "", kExclNone, kExclNone, kSlotAny, true, true, true},
-}};
-
-const EnchantmentSpec *findEnchantmentSpec(std::string_view rawId) noexcept {
-  const std::string id = canonicalName(std::string(rawId));
-  for (const auto &spec : kVanillaEnchantments) {
-    if (spec.id == id)
-      return &spec;
-  }
-  return nullptr;
-}
-
-bool enchantmentInTag(const EnchantmentSpec &spec,
-                      std::string_view tag) noexcept {
-  std::string_view clean = tag;
-  if (!clean.empty() && clean.front() == '#')
-    clean.remove_prefix(1);
-  if (clean == "minecraft:on_random_loot" || clean == "on_random_loot" ||
-      clean == "minecraft:tradeable" || clean == "tradeable")
-    return spec.onRandomLoot;
-  if (clean == "minecraft:treasure" || clean == "treasure" ||
-      clean == "minecraft:double_trade_price" || clean == "double_trade_price")
-    return spec.treasure;
-  if (clean == "minecraft:non_treasure" || clean == "non_treasure" ||
-      clean == "minecraft:in_enchanting_table" ||
-      clean == "in_enchanting_table" ||
-      clean == "minecraft:on_mob_spawn_equipment" ||
-      clean == "on_mob_spawn_equipment" ||
-      clean == "minecraft:on_traded_equipment" ||
-      clean == "on_traded_equipment")
-    return !spec.treasure;
-  if (clean == "minecraft:curse" || clean == "curse")
-    return spec.curse;
-  if (clean == "minecraft:smelts_loot" || clean == "smelts_loot")
-    return spec.id == "minecraft:fire_aspect";
-  if (clean == "minecraft:prevents_bee_spawns_when_mining" ||
-      clean == "prevents_bee_spawns_when_mining" ||
-      clean == "minecraft:prevents_decorated_pot_shattering" ||
-      clean == "prevents_decorated_pot_shattering" ||
-      clean == "minecraft:prevents_ice_melting" ||
-      clean == "prevents_ice_melting" ||
-      clean == "minecraft:prevents_infested_spawns" ||
-      clean == "prevents_infested_spawns")
-    return spec.id == "minecraft:silk_touch";
-  if (clean == "minecraft:armor_exclusive" || clean == "armor_exclusive")
-    return (spec.exclSelfMask & kExclArmor) != 0;
-  if (clean == "minecraft:boots_exclusive" || clean == "boots_exclusive")
-    return (spec.exclSelfMask & kExclBoots) != 0;
-  if (clean == "minecraft:bow_exclusive" || clean == "bow_exclusive")
-    return (spec.exclSelfMask & kExclBow) != 0;
-  if (clean == "minecraft:crossbow_exclusive" || clean == "crossbow_exclusive")
-    return (spec.exclSelfMask & kExclCrossbow) != 0;
-  if (clean == "minecraft:damage_exclusive" || clean == "damage_exclusive")
-    return (spec.exclSelfMask & kExclDamage) != 0;
-  if (clean == "minecraft:mining_exclusive" || clean == "mining_exclusive")
-    return (spec.exclSelfMask & kExclMining) != 0;
-  if (clean == "minecraft:riptide_exclusive" || clean == "riptide_exclusive")
-    return (spec.exclSelfMask & kExclRiptide) != 0;
-  return false;
-}
-
-bool areEnchantmentsCompatible(const EnchantmentSpec &a,
-                               const EnchantmentSpec &b) noexcept {
-  return &a != &b && (a.exclAgainstMask & b.exclSelfMask) == 0 &&
-         (b.exclAgainstMask & a.exclSelfMask) == 0;
-}
-
-constexpr std::array<EquipmentSlot, 8> kAllEquipmentSlots{
-    EquipmentSlot::MainHand, EquipmentSlot::OffHand, EquipmentSlot::Feet,
-    EquipmentSlot::Legs,     EquipmentSlot::Chest,   EquipmentSlot::Head,
-    EquipmentSlot::Body,     EquipmentSlot::Saddle};
-
-int getEntityEnchantmentLevel(const LivingEntity &entity,
-                              std::string_view rawEnchId) {
-  const std::string canonical = canonicalName(std::string(rawEnchId));
-  const EnchantmentSpec *spec = findEnchantmentSpec(canonical);
-  const std::uint8_t mask =
-      spec ? spec->slotMask : static_cast<std::uint8_t>(kSlotMainHand);
-  int best = 0;
-  for (std::size_t i = 0; i < kAllEquipmentSlots.size(); ++i) {
-    if ((mask & (1u << i)) == 0)
-      continue;
-    const ItemStack &piece = entity.getItemBySlot(kAllEquipmentSlots[i]);
-    if (!piece.empty())
-      best = std::max(best, piece.enchantmentLevel(canonical));
-  }
-  return best;
-}
 
 int javaMathRound(float value) noexcept {
   if (std::isnan(value))
@@ -1591,7 +1407,7 @@ bool evaluateLootCondition(const LootConditionNode &cond,
     Entity *killer = context.params().attackingEntity;
     int level = 0;
     if (killer && killer->isLiving()) {
-      level = getEntityEnchantmentLevel(
+      level = EnchantmentHelper::getEnchantmentLevel(
           *static_cast<const LivingEntity *>(killer), cond.enchantment);
     }
     const float chance = level > 0 ? cond.enchantedChance.calculate(level)
@@ -1694,7 +1510,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     };
 
     if (fn.optionTag.has_value()) {
-      for (const auto &spec : kVanillaEnchantments) {
+      for (const auto &spec : allEnchantments()) {
         if (enchantmentInTag(spec, *fn.optionTag))
           consider(spec);
       }
@@ -1704,7 +1520,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
           consider(*spec);
       }
     } else {
-      for (const auto &spec : kVanillaEnchantments)
+      for (const auto &spec : allEnchantments())
         consider(spec);
     }
 
@@ -1782,7 +1598,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
   case LootFunctionNode::Kind::EnchantedCountIncrease: {
     Entity *killer = context.params().attackingEntity;
     if (killer && killer->isLiving()) {
-      const int level = getEntityEnchantmentLevel(
+      const int level = EnchantmentHelper::getEnchantmentLevel(
           *static_cast<const LivingEntity *>(killer), fn.id);
       if (level == 0)
         return stack;
@@ -1837,109 +1653,19 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
   case LootFunctionNode::Kind::EnchantWithLevels: {
     if (stack.empty())
       return stack;
-    const Item *itemDef = stack.item();
-    const int enchantableValue = itemDef ? itemDef->enchantableValue() : 0;
-    int enchantmentCost = fn.numberValue.getInt(context);
-    if (enchantableValue <= 0)
-      return stack;
-
-    const bool isBook = (stack.id == "minecraft:book");
-    auto &rng = context.random();
-    enchantmentCost += 1 + rng.nextInt(enchantableValue / 4 + 1) +
-                       rng.nextInt(enchantableValue / 4 + 1);
-    const float randomSpan = (rng.nextFloat() + rng.nextFloat() - 1.0f) * 0.15f;
-    enchantmentCost = std::max(
-        1, javaMathRound(static_cast<float>(enchantmentCost) +
-                         static_cast<float>(enchantmentCost) * randomSpan));
-
-    struct WeightedResult {
-      const EnchantmentSpec *spec;
-      int level;
+    const int levels = fn.numberValue.getInt(context);
+    auto filter = [&](const EnchantmentSpec &spec) -> bool {
+      if (fn.optionTag.has_value())
+        return enchantmentInTag(spec, *fn.optionTag);
+      if (!fn.optionIds.empty()) {
+        const std::string idStr(spec.id);
+        return std::find(fn.optionIds.begin(), fn.optionIds.end(), idStr) !=
+               fn.optionIds.end();
+      }
+      return true;
     };
-    std::vector<WeightedResult> available;
-    auto isPrimary = [&](const EnchantmentSpec &spec) {
-      if (!itemHasTag(stack.id, spec.supportedItemsTag).value_or(false))
-        return false;
-      if (spec.primaryItemsTag.empty())
-        return true;
-      return itemHasTag(stack.id, spec.primaryItemsTag).value_or(false);
-    };
-    auto consider = [&](const EnchantmentSpec &spec) {
-      if (!isBook && !isPrimary(spec))
-        return;
-      for (int lvl = spec.maxLevel; lvl >= 1; --lvl) {
-        if (enchantmentCost >= spec.minCost(lvl) &&
-            enchantmentCost <= spec.maxCost(lvl)) {
-          available.push_back(WeightedResult{&spec, lvl});
-          break;
-        }
-      }
-    };
-
-    if (fn.optionTag.has_value()) {
-      for (const auto &spec : kVanillaEnchantments) {
-        if (enchantmentInTag(spec, *fn.optionTag))
-          consider(spec);
-      }
-    } else if (!fn.optionIds.empty()) {
-      for (const std::string &id : fn.optionIds) {
-        if (const EnchantmentSpec *spec = findEnchantmentSpec(id))
-          consider(*spec);
-      }
-    } else {
-      for (const auto &spec : kVanillaEnchantments)
-        consider(spec);
-    }
-
-    auto pickWeighted = [&]() -> std::optional<WeightedResult> {
-      int totalW = 0;
-      for (const auto &r : available)
-        totalW += r.spec->weight;
-      if (totalW <= 0)
-        return std::nullopt;
-      int ticket = rng.nextInt(totalW);
-      for (const auto &r : available) {
-        ticket -= r.spec->weight;
-        if (ticket < 0)
-          return r;
-      }
-      return std::nullopt;
-    };
-
-    std::vector<WeightedResult> chosen;
-    if (!available.empty()) {
-      if (auto first = pickWeighted())
-        chosen.push_back(*first);
-      while (rng.nextInt(50) <= enchantmentCost) {
-        if (!chosen.empty()) {
-          const EnchantmentSpec *lastSpec = chosen.back().spec;
-          available.erase(
-              std::remove_if(available.begin(), available.end(),
-                             [&](const WeightedResult &r) {
-                               return !areEnchantmentsCompatible(*lastSpec,
-                                                                 *r.spec);
-                             }),
-              available.end());
-        }
-        if (available.empty())
-          break;
-        if (auto next = pickWeighted())
-          chosen.push_back(*next);
-        enchantmentCost /= 2;
-      }
-    }
-
-    if (isBook) {
-      ItemComponentData preserved =
-          stack.components ? *stack.components : ItemComponentData{};
-      stack = withItemComponents(
-          itemStack("minecraft:enchanted_book", stack.count),
-          std::move(preserved));
-    }
-    for (const auto &r : chosen) {
-      stack = applyEnchantmentToStack(std::move(stack), r.spec->id, r.level);
-    }
-    return stack;
+    return EnchantmentHelper::enchantItem(context.random(), std::move(stack),
+                                          levels, filter);
   }
   case LootFunctionNode::Kind::ApplyBonus: {
     const ItemStack *tool = context.params().tool;

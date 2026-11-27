@@ -244,7 +244,11 @@ private:
   void closeOpenContainer(bool sendPacket);
   void syncOpenContainer();
   void sendContainerContent();
+  void sendExperience();
+  void sendEnchantmentMenuData();
+  void updateEnchantmentMenuSlots();
   void containerClick(Reader &);
+  void containerButtonClick(Reader &);
   void containerClose(Reader &);
   void detachPlayerEntity();
   void runCommand(std::string_view line);
@@ -293,8 +297,15 @@ private:
     int quickCraftMode = -1;
     int quickCraftEvent = 0;
     std::vector<int> quickCraftSlots;
+    bool isEnchantmentMenu = false;
+    std::array<ItemStack, 2> transientSlots{};
+    std::array<int, 3> enchantCosts{0, 0, 0};
+    std::array<int, 3> enchantClues{-1, -1, -1};
+    std::array<int, 3> enchantLevelClues{-1, -1, -1};
+    int enchantmentSeed = 0;
   };
   std::optional<OpenContainer> openContainer_;
+  bool syncingPlayerEquipment_ = false;
   int nextContainerId_ = 1;
   ItemStack carriedItem_;
   std::array<ItemStack, 4> craftingGrid_{};

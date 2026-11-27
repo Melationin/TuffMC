@@ -1,4 +1,7 @@
 #include "network/session_internal.hpp"
+#include "redstone/world/entity/attributes.hpp"
+#include "redstone/world/item/enchantment.hpp"
+#include <numbers>
 
 namespace redstone::net {
 ProtocolData::ProtocolData(const std::filesystem::path &directory)
@@ -272,6 +275,28 @@ void Session::attachPlayerEntity() {
     }
     return item.count - remaining;
   };
+  player->onEquipmentChanged = [this](EquipmentSlot, const ItemStack &) {
+    if (syncingPlayerEquipment_ || !playerEntity_ || phase_ != Phase::Play)
+      return;
+    auto syncSlotFromPlayer = [&](int invSlot, EquipmentSlot eqSlot) {
+      const ItemStack &cur = playerEntity_->getItemBySlot(eqSlot);
+      if (!cur.isSameItemSameComponents(inventory_[invSlot]) ||
+          cur.count != inventory_[invSlot].count) {
+        inventory_[invSlot] = cur;
+        Writer out;
+        out.varInt(invSlot);
+        stack(out, inventory_[invSlot]);
+        send("set_player_inventory", out);
+      }
+    };
+    syncSlotFromPlayer(selectedSlot_, EquipmentSlot::MainHand);
+    syncSlotFromPlayer(40, EquipmentSlot::OffHand);
+    syncSlotFromPlayer(36, EquipmentSlot::Feet);
+    syncSlotFromPlayer(37, EquipmentSlot::Legs);
+    syncSlotFromPlayer(38, EquipmentSlot::Chest);
+    syncSlotFromPlayer(39, EquipmentSlot::Head);
+  };
+  player->onExperienceChanged = [this]() { sendExperience(); };
   playerEntity_ = player;
   syncHeldEquipment();
   world_->addEntityWithId(std::move(player), options_.playerId);
@@ -953,6 +978,7 @@ void Session::stack(Writer &out, const ItemStack &item) const {
 void Session::syncHeldEquipment() {
   if (!playerEntity_)
     return;
+  syncingPlayerEquipment_ = true;
   playerEntity_->setItemSlot(EquipmentSlot::MainHand,
                              inventory_[selectedSlot_]);
   playerEntity_->setItemSlot(EquipmentSlot::OffHand, inventory_[40]);
@@ -960,6 +986,17 @@ void Session::syncHeldEquipment() {
   playerEntity_->setItemSlot(EquipmentSlot::Legs, inventory_[37]);
   playerEntity_->setItemSlot(EquipmentSlot::Chest, inventory_[38]);
   playerEntity_->setItemSlot(EquipmentSlot::Head, inventory_[39]);
+  syncingPlayerEquipment_ = false;
+}
+
+void Session::sendExperience() {
+  if (phase_ != Phase::Play || !playerEntity_)
+    return;
+  Writer out;
+  out.f32(playerEntity_->experienceProgress);
+  out.varInt(playerEntity_->experienceLevel);
+  out.varInt(playerEntity_->totalExperience);
+  send("set_experience", std::move(out));
 }
 
 void Session::setSlot(int slot, ItemStack item) {
@@ -1169,11 +1206,41 @@ void Session::play(int id, Reader &in) {
           ptr.get() != playerEntity_.get()) {
         if ((ptr->position - playerEntity_->position).lengthSqr() > 36.0)
           return;
+        ItemStack weapon = inventory_[selectedSlot_];
         auto source = DamageSource::fromKind(
             DamageKind::PlayerAttack, playerEntity_.get(),
             playerEntity_.get());
         source.isCreativePlayer = playerEntity_->creative;
-        ptr->hurtServer(*world_, source, 1.0f);
+        float baseDamage = static_cast<float>(
+            playerEntity_->attributeValue(AttributeId::AttackDamage));
+        if (weapon.item())
+          baseDamage += weapon.item()->attackDamageBonus();
+        float dmg = EnchantmentHelper::modifyDamage(weapon, *ptr, source,
+                                                    baseDamage);
+        if (playerEntity_->fallDistance > 0.0 && !playerEntity_->onGround) {
+          dmg = EnchantmentHelper::modifyFallBasedDamage(
+              weapon, *ptr, source, playerEntity_->fallDistance, dmg);
+        }
+        const bool wasHurt = ptr->hurtServer(*world_, source, dmg);
+        if (wasHurt) {
+          if (auto *living = dynamic_cast<LivingEntity *>(ptr.get())) {
+            const float kb =
+                EnchantmentHelper::modifyKnockback(weapon, 0.0f);
+            if (kb > 0.0f) {
+              const double radYaw =
+                  static_cast<double>(playerEntity_->yaw) *
+                  (std::numbers::pi / 180.0);
+              living->knockback(*world_, static_cast<double>(kb) * 0.5,
+                                std::sin(radYaw), -std::cos(radYaw));
+            }
+          }
+        }
+        if (weapon.item() && weapon.item()->weaponDamagePerAttack() > 0 &&
+            !playerEntity_->creative) {
+          weapon.hurtAndBreak(weapon.item()->weaponDamagePerAttack(), false,
+                              &world_->random);
+          setSlot(selectedSlot_, std::move(weapon));
+        }
         return;
       }
     }
@@ -1207,6 +1274,8 @@ void Session::play(int id, Reader &in) {
         static_cast<int>(std::clamp(desired, 1.0f, float(chunkBatchLimit_)));
   } else if (is("container_click")) {
     containerClick(in);
+  } else if (is("container_button_click")) {
+    containerButtonClick(in);
   } else if (is("container_close")) {
     containerClose(in);
   } else if (is("player_command")) {
