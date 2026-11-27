@@ -5068,3 +5068,72 @@ preliminary-surface 缓存与气候→生物群系缓存。
 - 暂未在本提交中进行 LOS/Brain 性能优化（留待后续独立提交）。
 
 实现提交：`0a66925`。
+
+
+### 2026-11-27：懒加载 `NearestVisibleLivingEntities` LOS 缓存与同格空碰撞快路径
+
+**范围**
+
+- **懒加载 `NearestVisibleLivingEntities` + 内联 8 槽 LOS 缓存**：在 `brain.{hpp,cpp}` 新增对齐 26.1 的 `NearestVisibleLivingEntities`（持有按距离排序的附近生物列表 + 8 槽内联缓存 + `phmap::flat_hash_map` 溢出缓存），消除村民与猪灵 `NearestLivingEntitiesSensor` 的饥渴全量射线扫描；`findClosest` / `findAll` / `forEachVisible` / `contains` 全部采用谓词优先再按需计算并缓存 LOS。
+- **传感器与行为复用**：更新 `VillagerHostilesSensor`、`VillagerBabiesSensor`、`SocializeOrInteractBehavior`、`LookAtNearbyEntityBehavior`、`PiglinSpecificSensor`、`PiglinBruteSpecificSensor` 复用 `NearestVisibleLivingEntities` 及其 LOS 缓存（无快照时保留独立回退路径）。
+- **同格空碰撞快路径**：在 `LivingEntity::hasLineOfSight` 加入 `>128^2` 距离守卫与严格镜像 `World::clipBlock`（含 `1e-7` 端点偏移、整数边界步进与 `MOVING_PISTON`）的同格静态空碰撞快路径。
+
+**源码依据**
+
+- `net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.java`
+- `net/minecraft/world/entity/ai/sensing/NearestLivingEntitySensor.java`
+- `net/minecraft/world/entity/LivingEntity.java`（`hasLineOfSight`）、`BlockGetter.java`（`clip` / `traverseBlocks`）
+
+**改动文件**
+
+- `include/redstone/world/entity/ai/brain/brain.hpp`、`src/world/entity/ai/brain/brain.cpp`
+- `src/world/entity/mob/villager_ai.cpp`、`src/world/entity/ai/brain/villager_schedule.cpp`、`src/world/entity/mob/piglin_ai.cpp`
+- `src/world/entity/living_entity.cpp`
+- `tests/villager_ai_tests.cpp`、`tests/living_entity_tests.cpp`
+
+**测试与构建结果**
+
+- 全量构建 `cmake --build build -j` 通过（`249/249` 目标）；全量 `ctest --test-dir build -j4 --output-on-failure` **`88/88` 通过（36.34 s）**。
+- 1024 刷铁塔（3,072 村民，25 强加载区块）完整 1 游戏日 `24,000 tick` 离线对照基准（200t 预热 + 24,000t 实测）：全天均值从 `13.455 mspt` 降至 **`10.542 mspt`**（`-21.65%`，94.9 TPS；白天 `15.094 -> 12.058 mspt`，夜晚 `11.815 -> 9.026 mspt`；P99 `20.392 -> 15.559 ms`，`>50ms = 0/24000`）；`hasLineOfSight` / `clipBlock` 从 Top 1（17.63% Inclusive）跌出 Top 20（`<1%`）。
+- 结论范围：26.1 源码对照 + C++ 全量 CTest 回归 + 离线 24,000t 基准；未运行真实 26.1 服务端在线差分测试。
+
+**明确没有做**
+
+- 未修改 Brain 调度器、实体碰撞缓存、`SynchedEntityData` 缓存或推挤 SoA。
+
+实现提交：`3cdfab8`。
+
+
+### 2026-11-27：补齐地狱门传送机制（未加载目标区块唤醒、动量旋转与 `pitch` 保留、载具与乘客树）
+
+**范围**
+
+- **#1 未加载目标区块唤醒（Chunk Loader / 首次跨维）**：新增 `WorldChunkManager::ensureChunksLoadedSync`（使用 `TicketType::Unknown` 同步拉起目标区块与 POI，寻门搜索期跳过磁盘缺失区块避免无谓生成）；`PortalForcer` 对接 `WorldChunkManager` 实现冷维度区块唤醒寻门/建门并在出口放置半径 3 的 `TicketType::Portal` 加载票；无 `WorldChunkManager` 或无世界生成且磁盘缺失时仍安全拒绝。
+- **#2 传出速度旋转与 `pitch` 保留**：对照 26.1 `NetherPortalBlock.createDimensionTransition`、`PositionMoveRotation` 与 `Vec3.yRot`，保留实体动量并在跨轴（`X ↔ Z`）时按原版精确方向旋转 90°，同时保留并夹紧 `pitch ∈ [-90, 90]`、同步 `yHeadRot`。
+- **#4 载具与乘客树规则**：对齐 `Entity.canUsePortal(bool allowVehicles)`、`dimensionChangingDelay()` 与 `teleportCrossDimension` / `calculatePassengerTransition`，实现整棵骑乘树递归跨维迁移、目标维度重挂与冷却传播。
+
+**源码依据**
+
+- `net/minecraft/world/level/block/NetherPortalBlock.java`（`entityInside`、`getPortalDestination`、`getExitPortal`、`createDimensionTransition`）
+- `net/minecraft/world/level/portal/PortalForcer.java`（`findClosestPortalPosition`、`createPortal`）
+- `net/minecraft/world/entity/ai/village/poi/PoiManager.java`（`ensureLoadedAndValid`）、`ServerChunkCache.java`、`TicketType.java`
+- `net/minecraft/world/entity/PositionMoveRotation.java`、`Vec3.java`（`xRot` / `yRot`）
+- `net/minecraft/world/entity/Entity.java`（`canUsePortal`、`getDimensionChangingDelay`、`teleport`、`teleportCrossDimension`、`calculatePassengerTransition`）
+
+**改动文件**
+
+- `include/redstone/world/level/world_chunk_manager.hpp`、`src/world/level/chunk_manager/lifecycle.cpp`
+- `include/redstone/world/level/portal.hpp`、`src/world/level/portal.cpp`
+- `include/redstone/world/entity/entity.hpp`、`src/world/entity/entity_base.cpp`
+- `tests/portal_tests.cpp`
+
+**测试与构建结果**
+
+- 按用户指示仅增量构建并运行必要测试：`ninja -C build portal_tests dimension_tests world_chunk_manager_tests entity_core_tests entity_tests entity_stage2_tests living_entity_tests poi_tests` 通过；定向 CTest **`8/8` 通过（1.62 s）**（`portal`、`dimension`、`world_chunk_manager`、`entity_core`、`entity`、`entity_stage2`、`living_entity`、`poi`）。
+- 结论范围：26.1 源码对照 + C++ 定向回归测试（未跑全量 CTest）；未运行真实 26.1 服务端在线差分测试。
+
+**明确没有做**
+
+- 末地门 / 末地折跃门 / 自定义维度传送目标、`ServerPlayer` 协议 775 `ClientboundRespawnPacket` 切维流程、玩家传送门延迟游戏规则以及 `ChunkLifecycleController` 异步 `poi/r.x.z.mca` 持久化仍保留 `// TODO`。
+
+实现提交：`4c01901`。
