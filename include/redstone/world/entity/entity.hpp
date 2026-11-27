@@ -501,7 +501,7 @@ public:
 
   void baseTick(World &world);
   void checkBelowWorld(World &world);
-  virtual int dimensionChangingDelay() const { return 300; }
+  virtual int dimensionChangingDelay() const;
   virtual bool canUsePortal(bool allowVehicles = false) const;
   bool isOnPortalCooldown() const noexcept { return portalCooldown > 0; }
   void setPortalCooldown() { portalCooldown = dimensionChangingDelay(); }

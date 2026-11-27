@@ -144,16 +144,17 @@ struct WorldBorderBounds {
 };
 
 // 对齐原版 net.minecraft.world.level.portal.PortalForcer，负责在目标维度查找或新建出口传送门。
-// 注意：与原版 ServerLevel 不同，redstone-cpp 尚无世界生成。
-// 每当目标维度缺失或目标区域未生成/未加载时，PortalForcer 直接返回 std::nullopt，
-// 不会生成区块、放置方块或传送实体。
+// 若挂载了 WorldChunkManager，会自动同步加载目标区域磁盘区块（含 POI），并在启用世界生成时
+// 生成缺失区块；未挂载管理器或未启用世界生成且磁盘缺失时返回 std::nullopt，避免破坏性写入。
 class PortalForcer {
 public:
   static constexpr int kTicketRadius = 3;
   static constexpr int kNetherPortalRadius = 16;
   static constexpr int kOverworldPortalRadius = 128;
 
-  explicit PortalForcer(World &world) noexcept : world_(world) {}
+  explicit PortalForcer(World &world,
+                        WorldChunkManager *chunkManager = nullptr) noexcept
+      : world_(world), chunkManager_(chunkManager) {}
 
   // 基于 POI 索引在目标缩放坐标附近搜索最近的现有下界传送门。
   std::optional<Pos> findClosestPortalPosition(
@@ -166,12 +167,15 @@ public:
       const WorldBorderBounds &border = {});
 
 private:
+  void ensureAreaLoaded(Pos center, int blockRadius, bool allowGenerate,
+                        const WorldBorderBounds &border = {}) const;
   bool isChunkColumnLoaded(int x, int z) const noexcept;
   bool canPortalReplaceBlock(Pos pos) const;
   bool canHostFrame(Pos origin, Direction direction, int offset) const;
   int surfaceMotionBlockingY(int x, int z) const;
 
   World &world_;
+  WorldChunkManager *chunkManager_ = nullptr;
 };
 
 // 跨维下界传送门迁移的纯计算结果，将落点计算与实际的跨世界实体迁移解耦。
@@ -187,7 +191,7 @@ struct PortalTransitionResult {
 // 判断世界是否为支持下界传送门往返的维度（目前为主世界或下界）。
 bool isInPortalDimension(const World &world) noexcept;
 
-// 解析实体经由下界传送门跨维度的目标状态。
+// 解析实体经由下界传送门跨维度的目标状态（含按传送门轴差旋转后的退出速度）。
 // 以下情况返回 std::nullopt：
 // - sourceWorld 不是主世界或下界（// TODO: 支持自定义维度与末地维度）
 // - 目标维度缺失或未注册
@@ -195,9 +199,11 @@ bool isInPortalDimension(const World &world) noexcept;
 std::optional<PortalTransitionResult> computeNetherPortalTransition(
     World &sourceWorld, const Entity &entity, Pos portalEntryPos,
     const std::function<World *(std::string_view)> &findWorld,
-    const WorldBorderBounds &targetBorder = {});
+    const WorldBorderBounds &targetBorder = {},
+    const std::function<WorldChunkManager *(std::string_view)>
+        &findChunkManager = {});
 
-// 执行实体向目标维度的跨维传送；若提供了 targetChunkManager，会在出口处放置
+// 执行实体（及其整棵骑乘树）向目标维度的跨维传送；若提供了 targetChunkManager，会在出口处放置
 // TicketType::Portal（半径 3）的加载票。
 // 当目标世界或出口传送门区域不可用/未生成时返回 false，并保持源世界中的实体原封不动。
 bool teleportEntityThroughPortal(

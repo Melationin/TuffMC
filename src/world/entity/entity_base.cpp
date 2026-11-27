@@ -362,9 +362,15 @@ void Entity::lavaHurt(World &world) {
   igniteForSeconds(15.0f);
   hurt(world, DamageKind::Lava, 4.0f);
 }
+// 26.1 Entity.java:2575-2578: delegates to player passenger's delay if present.
+int Entity::dimensionChangingDelay() const {
+  if (auto first = getFirstPassenger(); first && first->isPlayer())
+    return first->dimensionChangingDelay();
+  return 300;
+}
+// 26.1 Entity.java:3134-3136: (ignorePassenger || !this.isPassenger()) && this.isAlive()
 bool Entity::canUsePortal(bool allowVehicles) const {
-  (void)allowVehicles;
-  return !isRemoved();
+  return (allowVehicles || !isPassenger()) && isAlive();
 }
 void Entity::processPortalCooldown() {
   if (portalCooldown > 0)

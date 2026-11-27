@@ -308,6 +308,71 @@ WorldChunkManager::addEnderPearlTicket(const ChunkTicketPos &position,
   return update;
 }
 
+void WorldChunkManager::ensureChunksLoadedSync(
+    std::span<const ChunkTicketPos> positions, bool allowGenerate) {
+  if (!accepting() || positions.empty())
+    return;
+  std::vector<ChunkTicketPos> unique;
+  unique.reserve(positions.size());
+  for (const ChunkTicketPos &pos : positions) {
+    if (std::find(unique.begin(), unique.end(), pos) == unique.end())
+      unique.push_back(pos);
+  }
+  std::vector<ChunkTicketPos> toRequest;
+  std::vector<ChunkTicketPos> waitList;
+  toRequest.reserve(unique.size());
+  waitList.reserve(unique.size());
+  for (const ChunkTicketPos &pos : unique) {
+    if (world_.isChunkLoaded(pos.x, pos.z))
+      continue;
+    const auto status = controller_->status(pos);
+    if (status && status->state == ChunkResidencyState::Reading) {
+      waitList.push_back(pos);
+      continue;
+    }
+    if (!allowGenerate && generator_ != nullptr) {
+      // 仅搜索已有传送门时不触发大规模世界生成（例如主世界 128 格半径 = 289 区块），
+      // 只加载磁盘上已经存在的区块。
+      if (!generationStore_ ||
+          generationStore_->readChunk(pos).status != StoreReadStatus::Found) {
+        continue;
+      }
+    }
+    toRequest.push_back(pos);
+    waitList.push_back(pos);
+  }
+  if (waitList.empty())
+    return;
+  if (!toRequest.empty()) {
+    std::vector<TicketOperation> ops;
+    ops.reserve(toRequest.size());
+    for (const ChunkTicketPos &pos : toRequest) {
+      ops.push_back(TicketOperation::add(
+          pos, Ticket(ticket_types::Unknown, ticket_levels::FullChunkLevel)));
+    }
+    TicketSystemUpdate update = tickets_.tickets().applyBatch(ops);
+    applyTicketUpdate(update);
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (std::chrono::steady_clock::now() < deadline) {
+    pump();
+    bool anyReading = false;
+    for (const ChunkTicketPos &pos : waitList) {
+      if (world_.isChunkLoaded(pos.x, pos.z))
+        continue;
+      const auto status = controller_->status(pos);
+      if (status && status->state == ChunkResidencyState::Reading) {
+        anyReading = true;
+        break;
+      }
+    }
+    if (!anyReading)
+      break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
 void WorldChunkManager::applyTicketUpdate(const TicketSystemUpdate &update) {
   if (!accepting())
     return;

@@ -171,6 +171,10 @@ public:
       std::span<const std::pair<ChunkTicketPos, Ticket>> tickets);
 
   void applyTicketUpdate(const TicketSystemUpdate &update);
+  // 同步加载指定区块列表（例如传送门搜索/生成目标区）；allowGenerate 为 false 时
+  // 仅从磁盘加载既有区块（带 POI），缺失区块保持未加载以避免误触发大规模世界生成。
+  void ensureChunksLoadedSync(std::span<const ChunkTicketPos> positions,
+                              bool allowGenerate = false);
   // 排空一批已完成的加载/保存任务，推送光照发布通知，并启动待处理的脏块保存或
   // 已释放区块的淘汰。此方法绝不阻塞等待 I/O。
   void pump();

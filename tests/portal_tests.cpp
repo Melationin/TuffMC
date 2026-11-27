@@ -1,12 +1,14 @@
 #include "redstone/world/level/portal.hpp"
 
 #include "redstone/core/nbt.hpp"
+#include "redstone/world/entity/mob/villager.hpp"
 #include "redstone/world/level/poi.hpp"
 #include "redstone/world/chunk/region.hpp"
 #include "redstone/world/level/server_worlds.hpp"
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/level/tickets.hpp"
 #include "redstone/world/level/world_chunk_manager.hpp"
+#include "redstone/world/levelgen/chunk_generator.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -462,7 +464,8 @@ void testCrossDimensionTeleportScaleTicketAndCooldown() {
   assert(nether.entities[0] == item);
   assert(!item->isRemoved());
   assert(item->uuid == uuid);
-  assert(item->deltaMovement.lengthSqr() == 0.0);
+  // 26.1 NetherPortalBlock.createDimensionTransition preserves velocity (same X->X axis).
+  assert(item->deltaMovement.x > 0.0);
   assert(item->portalCooldown == 300);
 
   // Expected Nether exit around (10, 70, 20) (inside 16 blocks of 80/8, 160/8).
@@ -552,6 +555,516 @@ void testPrimedTntCrossDimensionTeleport() {
   assert(tnt->portalCooldown == 300);
 }
 
+struct PortalTestTempDir {
+  std::filesystem::path path;
+  explicit PortalTestTempDir(const char *tag) {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    path = std::filesystem::temp_directory_path() /
+           (std::string("redstone-portal-") + tag + "-" + std::to_string(now));
+    std::filesystem::remove_all(path);
+    std::filesystem::create_directories(path);
+  }
+  ~PortalTestTempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+
+class FlatNetherTestGenerator final : public worldgen::ChunkGenerator {
+public:
+  int minY() const noexcept override { return 0; }
+  int height() const noexcept override { return 256; }
+  int chunkMinY() const noexcept override { return 0; }
+  int chunkHeight() const noexcept override { return 256; }
+  int seaLevel() const noexcept override { return 32; }
+
+  void fillFromNoise(worldgen::WorldGenRegion &, worldgen::ProtoChunk &chunk,
+                     std::int64_t) override {
+    const BlockState netherrack = Blocks::NETHERRACK.defaultState();
+    const int baseX = chunk.pos().x * 16;
+    const int baseZ = chunk.pos().z * 16;
+    for (int lx = 0; lx < 16; ++lx) {
+      for (int lz = 0; lz < 16; ++lz) {
+        chunk.setBlockState(baseX + lx, 69, baseZ + lz, netherrack);
+      }
+    }
+  }
+};
+
+std::shared_ptr<Villager> makeVillagerAt(Vec3 pos) {
+  auto v = std::make_shared<Villager>();
+  v->setPos(pos);
+  v->oldPosition = pos;
+  return v;
+}
+
+void testColdChunkLoaderWakeupAndSafeRefusal() {
+  // 1a. Cold disk-backed Nether chunks (0 loaded chunks initially) wake up via
+  // chunk-loader item transfer, load existing portal + POIs from disk, and
+  // install TicketType::Portal (radius 3) keeping the 3x3 area loaded.
+  {
+    PortalTestTempDir tmp("cold-wakeup");
+    const std::filesystem::path netherRegionDir =
+        tmp.path / "dimensions" / "minecraft" / "the_nether" / "region";
+    std::filesystem::create_directories(netherRegionDir);
+
+    // Seed a 3x3 chunk area (-1..1, -1..1) on disk and build an existing portal at (4, 70, 4).
+    for (int cx = -1; cx <= 1; ++cx) {
+      for (int cz = -1; cz <= 1; ++cz) {
+        const auto nbt = makeFullAirChunkNbt({cx, cz});
+        const auto wr = region::writeChunkNbt(netherRegionDir, cx, cz, nbt);
+        assert(wr.wrote);
+      }
+    }
+    {
+      World seedWorld(0, 256);
+      seedWorld.setDimension(netherDimensionType(), "minecraft:the_nether");
+      WorldChunkManager seedMgr(seedWorld, netherRegionDir, 3, 10);
+      for (int cx = -1; cx <= 1; ++cx)
+        for (int cz = -1; cz <= 1; ++cz)
+          seedMgr.setForced({cx, cz}, true);
+      for (int iter = 0; iter < 500; ++iter) {
+        seedMgr.pump();
+        if (seedWorld.chunkMap().worldChunkCount() == 9)
+          break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      assert(seedWorld.chunkMap().worldChunkCount() == 9);
+      buildFloor(seedWorld, 2, 7, 69, 2, 7, Blocks::NETHERRACK.defaultState());
+      buildObsidianFrame(seedWorld, {5, 70, 4}, PortalAxis::X, 2, 3, true);
+      assert(seedWorld.setBlock({5, 70, 4}, Blocks::FIRE.defaultState(), 3));
+      assert(seedWorld.pois().countInRange({4, 70, 4}, 8,
+                                           poiTypeMask(PoiTypeId::NetherPortal),
+                                           PoiOccupancy::Any) == 6);
+      const ChunkShutdownResult shutdown = seedMgr.close();
+      assert(shutdown.complete);
+    }
+
+    // Fresh runtime ServerWorldSet with 0 loaded chunks in Nether (no worldgen, no forced tickets).
+    ServerWorldSet worlds;
+    auto owLevel = std::make_unique<DimensionLevel>();
+    owLevel->stem = {"minecraft:overworld", "minecraft:overworld",
+                     overworldDimensionType()};
+    owLevel->world = std::make_unique<World>();
+    owLevel->world->setDimension(owLevel->stem.type, owLevel->stem.id);
+    for (int cx = 1; cx <= 3; ++cx)
+      for (int cz = 1; cz <= 3; ++cz)
+        owLevel->world->loadChunk(cx, cz);
+
+    auto netherLevel = std::make_unique<DimensionLevel>();
+    netherLevel->stem = {"minecraft:the_nether", "minecraft:the_nether",
+                         netherDimensionType()};
+    netherLevel->world = std::make_unique<World>(0, 256);
+    netherLevel->world->setDimension(netherLevel->stem.type, netherLevel->stem.id);
+    netherLevel->chunkManager =
+        std::make_unique<WorldChunkManager>(*netherLevel->world, netherRegionDir, 3, 10);
+
+    World &ow = *owLevel->world;
+    World &nether = *netherLevel->world;
+    WorldChunkManager *netherMgr = netherLevel->chunkManager.get();
+    assert(nether.chunkMap().worldChunkCount() == 0);
+
+    buildFloor(ow, 30, 36, 69, 30, 36, Blocks::STONE.defaultState());
+    buildObsidianFrame(ow, {33, 70, 32}, PortalAxis::X, 2, 3, true);
+    assert(ow.setBlock({33, 70, 32}, Blocks::FIRE.defaultState(), 3));
+
+    auto item = std::make_shared<ItemEntity>(
+        ow, Vec3{32.5, 70.1, 32.5}, itemStack("minecraft:iron_ingot", 1), Vec3{});
+    ow.addEntity(item);
+
+    worlds.levels().push_back(std::move(owLevel));
+    worlds.levels().push_back(std::move(netherLevel));
+
+    worlds.tick();
+    assert(ow.entities.size() == 1);
+    assert(nether.chunkMap().worldChunkCount() == 0);
+
+    // Tick 2 triggers portal transfer -> wakes cold Nether chunks from disk.
+    worlds.tick();
+    assert(ow.entities.empty());
+    assert(nether.entities.size() == 1);
+    assert(nether.entities[0] == item);
+    assert(nether.isChunkLoaded(0, 0));
+    assert(nether.pois().countInRange({4, 70, 4}, 8,
+                                      poiTypeMask(PoiTypeId::NetherPortal),
+                                      PoiOccupancy::Any) == 6);
+    assert(std::abs(item->position.x - 4.5) <= 2.0);
+    assert(std::abs(item->position.z - 4.5) <= 2.0);
+    assert(item->portalCooldown == 300);
+
+    // Portal ticket (radius 3) keeps 3x3 EntityTicking area loaded across ticks.
+    const ChunkTicketPos exitChunk{0, 0};
+    assert(netherMgr->ticketSources().query(exitChunk).loadingLevel <=
+           ticket_levels::FullChunkLevel - 3);
+    bool hasPortalTicket = false;
+    for (const Ticket &t :
+         netherMgr->ticketSources().tickets().storage().getTickets(exitChunk)) {
+      if (t.type() == ticket_types::Portal)
+        hasPortalTicket = true;
+    }
+    assert(hasPortalTicket);
+
+    for (int t = 0; t < 10; ++t) {
+      netherMgr->serverTick();
+    }
+    for (int cx = -1; cx <= 1; ++cx) {
+      for (int cz = -1; cz <= 1; ++cz) {
+        assert(nether.isChunkLoaded(cx, cz));
+      }
+    }
+
+    // 1b. Missing region on disk with !chunkGenerationEnabled() still safely refuses!
+    auto farItem = std::make_shared<ItemEntity>(
+        ow, Vec3{800.5, 70.1, 800.5}, itemStack("minecraft:coal", 1), Vec3{});
+    ow.loadChunk(50, 50);
+    buildObsidianFrame(ow, {801, 70, 800}, PortalAxis::X, 2, 3, true);
+    assert(ow.setBlock({801, 70, 800}, Blocks::FIRE.defaultState(), 3));
+    ow.addEntity(farItem);
+    worlds.tick();
+    worlds.tick();
+    assert(ow.entities.size() == 1);
+    assert(ow.entities[0] == farItem);
+    assert(!nether.isChunkLoaded(6, 6));
+  }
+
+  // 1c. Worldgen-enabled WorldChunkManager generates missing destination chunks
+  // on demand and cleanly creates the exit portal + Portal ticket.
+  {
+    PortalTestTempDir tmp("worldgen-wakeup");
+    const std::filesystem::path netherRegionDir =
+        tmp.path / "dimensions" / "minecraft" / "the_nether" / "region";
+    std::filesystem::create_directories(netherRegionDir);
+
+    ServerWorldSet worlds;
+    auto owLevel = std::make_unique<DimensionLevel>();
+    owLevel->stem = {"minecraft:overworld", "minecraft:overworld",
+                     overworldDimensionType()};
+    owLevel->world = std::make_unique<World>();
+    owLevel->world->setDimension(owLevel->stem.type, owLevel->stem.id);
+    owLevel->world->loadChunk(0, 0);
+
+    auto netherLevel = std::make_unique<DimensionLevel>();
+    netherLevel->stem = {"minecraft:the_nether", "minecraft:the_nether",
+                         netherDimensionType()};
+    netherLevel->world = std::make_unique<World>(0, 256);
+    netherLevel->world->setDimension(netherLevel->stem.type, netherLevel->stem.id);
+    auto flatGen = std::make_shared<FlatNetherTestGenerator>();
+    netherLevel->generator = flatGen;
+    netherLevel->chunkManager = std::make_unique<WorldChunkManager>(
+        *netherLevel->world, netherRegionDir, 3, 10, EntityChunkDataProbe{},
+        std::shared_ptr<RawEntityStore>{}, flatGen);
+    netherLevel->chunkManager->setGenerationThreads(2);
+
+    World &ow = *owLevel->world;
+    World &nether = *netherLevel->world;
+    WorldChunkManager *netherMgr = netherLevel->chunkManager.get();
+    assert(nether.chunkMap().worldChunkCount() == 0);
+
+    buildObsidianFrame(ow, {5, 70, 5}, PortalAxis::X, 2, 3, true);
+    assert(ow.setBlock({5, 70, 5}, Blocks::FIRE.defaultState(), 3));
+    auto item = std::make_shared<ItemEntity>(
+        ow, Vec3{4.5, 70.1, 5.5}, itemStack("minecraft:diamond", 1), Vec3{});
+    ow.addEntity(item);
+
+    worlds.levels().push_back(std::move(owLevel));
+    worlds.levels().push_back(std::move(netherLevel));
+
+    worlds.tick();
+    worlds.tick();
+
+    assert(ow.entities.empty());
+    assert(nether.entities.size() == 1);
+    assert(nether.entities[0] == item);
+    assert(nether.isChunkLoaded(0, 0));
+    assert(nether.pois().countInRange({0, 70, 0}, 24,
+                                      poiTypeMask(PoiTypeId::NetherPortal),
+                                      PoiOccupancy::Any) == 6);
+    const ChunkTicketPos exitChunk{
+        static_cast<int>(std::floor(item->position.x)) >> 4,
+        static_cast<int>(std::floor(item->position.z)) >> 4};
+    assert(netherMgr->ticketSources().query(exitChunk).loadingLevel <=
+           ticket_levels::FullChunkLevel - 3);
+  }
+}
+
+void testExitVelocityRotationAndPitchPreservation() {
+  // 2a. Same-axis portal (X -> X): velocity & pitch preserved verbatim.
+  {
+    ServerWorldSet worlds;
+    auto owLevel = std::make_unique<DimensionLevel>();
+    owLevel->stem = {"minecraft:overworld", "minecraft:overworld",
+                     overworldDimensionType()};
+    owLevel->world = std::make_unique<World>();
+    owLevel->world->setDimension(owLevel->stem.type, owLevel->stem.id);
+    owLevel->world->loadChunk(0, 0);
+
+    auto netherLevel = std::make_unique<DimensionLevel>();
+    netherLevel->stem = {"minecraft:the_nether", "minecraft:the_nether",
+                         netherDimensionType()};
+    netherLevel->world = std::make_unique<World>(0, 256);
+    netherLevel->world->setDimension(netherLevel->stem.type, netherLevel->stem.id);
+    netherLevel->world->loadChunk(0, 0);
+
+    World &ow = *owLevel->world;
+    World &nether = *netherLevel->world;
+
+    buildObsidianFrame(ow, {8, 70, 8}, PortalAxis::X, 2, 3, true);
+    assert(ow.setBlock({8, 70, 8}, Blocks::FIRE.defaultState(), 3));
+    buildObsidianFrame(nether, {2, 70, 2}, PortalAxis::X, 2, 3, true);
+    assert(nether.setBlock({2, 70, 2}, Blocks::FIRE.defaultState(), 3));
+
+    auto tnt = std::make_shared<PrimedTnt>(ow, Vec3{7.5, 70.1, 8.5},
+                                           Vec3{0.25, -0.35, 0.75});
+    tnt->yaw = 30.0f;
+    tnt->pitch = -22.5f;
+    tnt->fuse = 40;
+    ow.addEntity(tnt);
+
+    auto findWorld = [&](std::string_view id) -> World * {
+      auto *lvl = worlds.find(id);
+      return lvl ? lvl->world.get() : nullptr;
+    };
+    worlds.levels().push_back(std::move(owLevel));
+    worlds.levels().push_back(std::move(netherLevel));
+
+    assert(teleportEntityThroughPortal(ow, tnt, {7, 70, 8}, findWorld));
+    assert(ow.entities.empty());
+    assert(nether.entities.size() == 1);
+    assert(std::abs(tnt->deltaMovement.x - 0.25) < 1e-6);
+    assert(std::abs(tnt->deltaMovement.y - (-0.35)) < 1e-6);
+    assert(std::abs(tnt->deltaMovement.z - 0.75) < 1e-6);
+    assert(std::abs(tnt->yaw - 30.0f) < 1e-4f);
+    assert(std::abs(tnt->pitch - (-22.5f)) < 1e-4f);
+  }
+
+  // 2b. Perpendicular-axis portal (X -> Z): yaw += 90, velocity rotated by
+  // Vec3.yRot(-90 deg) -> (-z, y, x), pitch preserved, and LivingEntity yHeadRot updated.
+  {
+    ServerWorldSet worlds;
+    auto owLevel = std::make_unique<DimensionLevel>();
+    owLevel->stem = {"minecraft:overworld", "minecraft:overworld",
+                     overworldDimensionType()};
+    owLevel->world = std::make_unique<World>();
+    owLevel->world->setDimension(owLevel->stem.type, owLevel->stem.id);
+    owLevel->world->loadChunk(0, 0);
+
+    auto netherLevel = std::make_unique<DimensionLevel>();
+    netherLevel->stem = {"minecraft:the_nether", "minecraft:the_nether",
+                         netherDimensionType()};
+    netherLevel->world = std::make_unique<World>(0, 256);
+    netherLevel->world->setDimension(netherLevel->stem.type, netherLevel->stem.id);
+    netherLevel->world->loadChunk(0, 0);
+
+    World &ow = *owLevel->world;
+    World &nether = *netherLevel->world;
+
+    buildObsidianFrame(ow, {8, 70, 8}, PortalAxis::X, 2, 3, true);
+    assert(ow.setBlock({8, 70, 8}, Blocks::FIRE.defaultState(), 3));
+    buildObsidianFrame(nether, {2, 70, 2}, PortalAxis::Z, 2, 3, true);
+    assert(nether.setBlock({2, 70, 2}, Blocks::FIRE.defaultState(), 3));
+
+    auto villager = makeVillagerAt(Vec3{7.5, 70.0, 8.5});
+    villager->deltaMovement = Vec3{0.25, -0.4, 0.8};
+    villager->yaw = 15.0f;
+    villager->pitch = 37.25f;
+    villager->yHeadRot = 15.0f;
+    villager->yHeadRotO = 15.0f;
+    ow.addEntity(villager);
+
+    auto findWorld = [&](std::string_view id) -> World * {
+      auto *lvl = worlds.find(id);
+      return lvl ? lvl->world.get() : nullptr;
+    };
+    worlds.levels().push_back(std::move(owLevel));
+    worlds.levels().push_back(std::move(netherLevel));
+
+    assert(teleportEntityThroughPortal(ow, villager, {7, 70, 8}, findWorld));
+    assert(ow.entities.empty());
+    assert(nether.entities.size() == 1);
+    assert(std::abs(villager->deltaMovement.x - (-0.8)) < 1e-6);
+    assert(std::abs(villager->deltaMovement.y - (-0.4)) < 1e-6);
+    assert(std::abs(villager->deltaMovement.z - 0.25) < 1e-6);
+    assert(std::abs(villager->yaw - 105.0f) < 1e-4f);
+    assert(std::abs(villager->pitch - 37.25f) < 1e-4f);
+    assert(std::abs(villager->yHeadRot - 105.0f) < 1e-4f);
+    assert(std::abs(villager->yHeadRotO - 105.0f) < 1e-4f);
+
+    // 2c. Reverse perpendicular-axis (Z -> X) also applies yawDelta = +90 and (-z, y, x).
+    villager->portalCooldown = 0;
+    villager->deltaMovement = Vec3{0.3, 0.1, -0.6};
+    villager->yaw = 45.0f;
+    villager->pitch = -10.0f;
+    assert(teleportEntityThroughPortal(nether, villager, {2, 70, 2}, findWorld));
+    assert(nether.entities.empty());
+    assert(ow.entities.size() == 1);
+    assert(std::abs(villager->deltaMovement.x - 0.6) < 1e-6);
+    assert(std::abs(villager->deltaMovement.y - 0.1) < 1e-6);
+    assert(std::abs(villager->deltaMovement.z - 0.3) < 1e-6);
+    assert(std::abs(villager->yaw - 135.0f) < 1e-4f);
+    assert(std::abs(villager->pitch - (-10.0f)) < 1e-4f);
+  }
+}
+
+void testVehicleAndPassengerPortalRules() {
+  // 3a. Entity::canUsePortal(bool allowVehicles) & isAlive() semantics.
+  {
+    World w;
+    w.loadChunk(0, 0);
+    auto cart = std::make_shared<Minecart>(w, Vec3{4.5, 70.0, 4.5});
+    auto villager = makeVillagerAt(Vec3{4.5, 70.0, 4.5});
+    w.addEntity(cart);
+    w.addEntity(villager);
+
+    assert(cart->canUsePortal(false));
+    assert(cart->canUsePortal(true));
+    assert(villager->canUsePortal(false));
+    assert(villager->canUsePortal(true));
+
+    assert(villager->startRiding(*cart, true));
+    assert(cart->canUsePortal(false));
+    assert(cart->canUsePortal(true));
+    assert(!villager->canUsePortal(false));
+    assert(villager->canUsePortal(true));
+
+    // Dead LivingEntity cannot use portal even with allowVehicles=true.
+    villager->setHealth(0.0f);
+    assert(!villager->isAlive());
+    assert(!villager->canUsePortal(true));
+    villager->setHealth(villager->maxHealth());
+    assert(villager->canUsePortal(true));
+  }
+
+  // 3b. Villager riding Minecart entering Nether portal transfers the entire
+  // riding tree together, keeps them mounted, rotates both, and sets cooldown.
+  {
+    ServerWorldSet worlds;
+    auto owLevel = std::make_unique<DimensionLevel>();
+    owLevel->stem = {"minecraft:overworld", "minecraft:overworld",
+                     overworldDimensionType()};
+    owLevel->world = std::make_unique<World>();
+    owLevel->world->setDimension(owLevel->stem.type, owLevel->stem.id);
+    owLevel->world->loadChunk(0, 0);
+
+    auto netherLevel = std::make_unique<DimensionLevel>();
+    netherLevel->stem = {"minecraft:the_nether", "minecraft:the_nether",
+                         netherDimensionType()};
+    netherLevel->world = std::make_unique<World>(0, 256);
+    netherLevel->world->setDimension(netherLevel->stem.type, netherLevel->stem.id);
+    netherLevel->world->loadChunk(0, 0);
+
+    World &ow = *owLevel->world;
+    World &nether = *netherLevel->world;
+
+    buildFloor(ow, 6, 10, 69, 6, 10, Blocks::OBSIDIAN.defaultState());
+    buildObsidianFrame(ow, {8, 70, 8}, PortalAxis::X, 2, 3, true);
+    assert(ow.setBlock({8, 70, 8}, Blocks::FIRE.defaultState(), 3));
+
+    buildFloor(nether, 1, 5, 69, 1, 5, Blocks::OBSIDIAN.defaultState());
+    buildObsidianFrame(nether, {2, 70, 2}, PortalAxis::Z, 2, 3, true);
+    assert(nether.setBlock({2, 70, 2}, Blocks::FIRE.defaultState(), 3));
+
+    auto cart = std::make_shared<Minecart>(ow, Vec3{7.5, 70.1, 8.5});
+    cart->yaw = 10.0f;
+    auto villager = makeVillagerAt(Vec3{7.5, 70.5, 8.5});
+    villager->setNoAi(true);
+    villager->yaw = 20.0f;
+    villager->pitch = -15.0f;
+    villager->yHeadRot = 20.0f;
+    villager->yHeadRotO = 20.0f;
+    ow.addEntity(cart);
+    ow.addEntity(villager);
+    assert(villager->startRiding(*cart, true));
+
+    worlds.levels().push_back(std::move(owLevel));
+    worlds.levels().push_back(std::move(netherLevel));
+
+    // Tick 1: minecart enters portal; passenger must NOT enter portal independently.
+    worlds.tick();
+    assert(!villager->portalProcess().active);
+    assert(cart->portalProcess().active);
+    assert(ow.entities.size() == 2);
+    assert(nether.entities.empty());
+
+    // Tick 2: minecart + villager riding tree transfer together to Nether.
+    worlds.tick();
+    assert(ow.entities.empty());
+    assert(nether.entities.size() == 2);
+    assert(!cart->isRemoved() && !villager->isRemoved());
+    assert(villager->isPassenger());
+    assert(villager->getVehicle().get() == cart.get());
+    assert(cart->isVehicle());
+    assert(cart->getFirstPassenger().get() == villager.get());
+    assert(cart->portalCooldown == 300);
+    assert(villager->portalCooldown == 0);
+    assert(std::abs(cart->yaw - 100.0f) < 1e-4f);
+    assert(std::abs(villager->yaw - 110.0f) < 1e-4f);
+    assert(std::abs(villager->pitch - (-15.0f)) < 1e-4f);
+    assert(std::abs(villager->yHeadRot - 110.0f) < 1e-4f);
+
+    // Further ticks in Nether must NOT bounce back or dismount.
+    for (int i = 0; i < 5; ++i)
+      worlds.tick();
+    assert(ow.entities.empty());
+    assert(nether.entities.size() == 2);
+    assert(villager->isPassenger() && villager->getVehicle().get() == cart.get());
+  }
+
+  // 3c. Multi-passenger vehicle (Boat carrying 2 Villagers) transfers all riders.
+  {
+    ServerWorldSet worlds;
+    auto owLevel = std::make_unique<DimensionLevel>();
+    owLevel->stem = {"minecraft:overworld", "minecraft:overworld",
+                     overworldDimensionType()};
+    owLevel->world = std::make_unique<World>();
+    owLevel->world->setDimension(owLevel->stem.type, owLevel->stem.id);
+    owLevel->world->loadChunk(0, 0);
+
+    auto netherLevel = std::make_unique<DimensionLevel>();
+    netherLevel->stem = {"minecraft:the_nether", "minecraft:the_nether",
+                         netherDimensionType()};
+    netherLevel->world = std::make_unique<World>(0, 256);
+    netherLevel->world->setDimension(netherLevel->stem.type, netherLevel->stem.id);
+    netherLevel->world->loadChunk(0, 0);
+
+    World &ow = *owLevel->world;
+    World &nether = *netherLevel->world;
+
+    buildFloor(ow, 6, 10, 69, 6, 10, Blocks::OBSIDIAN.defaultState());
+    buildObsidianFrame(ow, {8, 70, 8}, PortalAxis::X, 2, 3, true);
+    assert(ow.setBlock({8, 70, 8}, Blocks::FIRE.defaultState(), 3));
+
+    buildFloor(nether, 1, 5, 69, 1, 5, Blocks::OBSIDIAN.defaultState());
+    buildObsidianFrame(nether, {2, 70, 2}, PortalAxis::X, 2, 3, true);
+    assert(nether.setBlock({2, 70, 2}, Blocks::FIRE.defaultState(), 3));
+
+    auto boat = std::make_shared<Boat>(ow, Vec3{7.5, 70.1, 8.5});
+    auto v1 = makeVillagerAt(Vec3{7.5, 70.4, 8.5});
+    auto v2 = makeVillagerAt(Vec3{7.5, 70.4, 8.5});
+    v2->setPortalCooldown(42);
+    ow.addEntity(boat);
+    ow.addEntity(v1);
+    ow.addEntity(v2);
+    assert(v1->startRiding(*boat, true));
+    assert(v2->startRiding(*boat, true));
+
+    worlds.levels().push_back(std::move(owLevel));
+    worlds.levels().push_back(std::move(netherLevel));
+
+    worlds.tick();
+    worlds.tick();
+    assert(ow.entities.empty());
+    assert(nether.entities.size() == 3);
+    assert(boat->getPassengers().size() == 2);
+    assert(v1->getVehicle().get() == boat.get());
+    assert(v2->getVehicle().get() == boat.get());
+    assert(boat->portalCooldown == 300);
+    assert(v1->portalCooldown == 0);
+    // Two ticks elapsed before teleport (42 -> 41 -> 40); passenger skips setAsInsidePortal
+    // because canUsePortal(false) is false, and teleportCrossDimension preserves cooldown.
+    assert(v2->portalCooldown == 40);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -561,6 +1074,9 @@ int main() {
   testUngeneratedDestinationAbortsWithoutPortalOrTeleport();
   testCrossDimensionTeleportScaleTicketAndCooldown();
   testPrimedTntCrossDimensionTeleport();
+  testColdChunkLoaderWakeupAndSafeRefusal();
+  testExitVelocityRotationAndPitchPreservation();
+  testVehicleAndPassengerPortalRules();
   std::cout << "All portal tests passed.\n";
   return 0;
 }
