@@ -23,6 +23,7 @@ static_assert(!std::is_polymorphic_v<ChestBlockEntity>);
 static_assert(!std::is_polymorphic_v<BarrelBlockEntity>);
 static_assert(!std::is_polymorphic_v<DispenserBlockEntity>);
 static_assert(!std::is_polymorphic_v<HopperBlockEntity>);
+static_assert(!std::is_polymorphic_v<ShulkerBoxBlockEntity>);
 static_assert(!std::is_polymorphic_v<ComparatorBlockEntity>);
 static_assert(!std::is_polymorphic_v<UnknownBlockEntity>);
 
@@ -345,6 +346,14 @@ void containerPreRemove(World &world, Pos pos, const BlockState &,
   container.wakeWatchers(world);
 }
 
+void shulkerBoxPreRemove(World &world, Pos pos, const BlockState &,
+                         BlockEntity &be, bool) {
+  (void)pos;
+  auto &container = static_cast<ContainerBlockEntity &>(be);
+  container.removed = true;
+  container.wakeWatchers(world);
+}
+
 void trappedChestPreRemove(World &world, Pos pos, const BlockState &oldState,
                            BlockEntity &be, bool dropItems) {
   containerPreRemove(world, pos, oldState, be, dropItems);
@@ -537,6 +546,10 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
         .notifyMutation = &defaultNotifyMutation,
         .knownNbtFields = kComparatorNbtFields,
     },
+    makeContainerDesc(BlockEntityType::ShulkerBox, "minecraft:shulker_box",
+                      &createSimpleBlockEntity<ShulkerBoxBlockEntity>, 20, 20,
+                      "Shulker Box", "Shulker Box", nullptr,
+                      &shulkerBoxPreRemove),
 };
 
 } // namespace
@@ -559,6 +572,8 @@ void bindBlockEntityType(Block &block) {
     block.blockEntityType_ = BlockEntityType::Hopper;
   else if (&block == &Blocks::COMPARATOR)
     block.blockEntityType_ = BlockEntityType::Comparator;
+  else if (block.isShulkerBox())
+    block.blockEntityType_ = BlockEntityType::ShulkerBox;
   else
     block.blockEntityType_ = BlockEntityType::Unknown;
 }

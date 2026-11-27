@@ -142,6 +142,72 @@ bool fenceGateUseWithoutItem(World &world, Pos pos, const BlockState &state,
   return true;
 }
 
+bool doorUseWithoutItem(World &world, Pos pos, const BlockState &state,
+                        const BlockUseContext &) {
+  if (state.is(Blocks::IRON_DOOR))
+    return false;
+  const std::uint8_t nextOpen = openOf(state) ? 0 : 1;
+  world.setBlock(pos, state.with(PropertyKind::Open, nextOpen), 10);
+  const Pos otherHalf = state.getView("half", "lower") == "lower"
+                            ? pos.relative(Direction::Up)
+                            : pos.relative(Direction::Down);
+  const BlockState other = world.getBlock(otherHalf);
+  if (other.sameBlock(state))
+    world.setBlock(otherHalf, other.with(PropertyKind::Open, nextOpen), 10);
+  // TODO: door sound and BLOCK_OPEN/BLOCK_CLOSE game events.
+  return true;
+}
+
+bool trapdoorUseWithoutItem(World &world, Pos pos, const BlockState &state,
+                            const BlockUseContext &) {
+  if (state.is(Blocks::IRON_TRAPDOOR))
+    return false;
+  const std::uint8_t nextOpen = openOf(state) ? 0 : 1;
+  world.setBlock(pos, state.with(PropertyKind::Open, nextOpen), 2);
+  if (state.getView("waterlogged", "false") == "true")
+    world.scheduleFluidTick(pos, Fluids::water(), 5);
+  // TODO: trapdoor sound and BLOCK_OPEN/BLOCK_CLOSE game events.
+  return true;
+}
+
+bool daylightDetectorUseWithoutItem(World &world, Pos pos,
+                                    const BlockState &state,
+                                    const BlockUseContext &) {
+  const std::uint8_t nextInv =
+      propertyValue(state, PropertyKind::Inverted) != 0 ? 0 : 1;
+  const BlockState toggled = state.with(PropertyKind::Inverted, nextInv);
+  world.setBlock(pos, toggled, 2);
+
+  if (world.dimension().hasSkyLight) {
+    const int sky = world.skyBrightness(pos).value_or(
+        (world.canSeeSky(pos) ||
+         (lightPropertiesOf(toggled).dampening == 0 &&
+          world.canSeeSky(pos.relative(Direction::Up))))
+            ? 15
+            : 0);
+    int target = std::max(0, sky - world.skyDarken);
+    if (nextInv != 0) {
+      target = 15 - target;
+    } else if (target > 0) {
+      const std::int64_t dayTicks = ((world.dayTime() % 24000) + 24000) % 24000;
+      double sunAngle = (static_cast<double>(dayTicks) / 24000.0 - 0.25);
+      sunAngle -= std::floor(sunAngle);
+      double sunAngleRad = sunAngle * 2.0 * std::numbers::pi;
+      const double offset = sunAngleRad < std::numbers::pi ? 0.0 : 2.0 * std::numbers::pi;
+      sunAngleRad += (offset - sunAngleRad) * 0.2;
+      target = static_cast<int>(
+          std::lround(static_cast<double>(target) * std::cos(sunAngleRad)));
+    }
+    target = std::clamp(target, 0, 15);
+    if (static_cast<int>(propertyValue(toggled, PropertyKind::Power)) != target) {
+      world.setBlock(
+          pos, toggled.with(PropertyKind::Power, static_cast<std::uint8_t>(target)),
+          3);
+    }
+  }
+  return true;
+}
+
 bool noteBlockUseWithoutItem(World &world, Pos pos, const BlockState &state,
                              const BlockUseContext &) {
   const std::uint8_t nextNote = static_cast<std::uint8_t>(
@@ -510,6 +576,12 @@ void bindInteractionBehaviours(Block &block) {
   // useItemOn & useWithoutItem
   if (block.isFenceGate()) {
     i.useWithoutItem = &fenceGateUseWithoutItem;
+  } else if (block.isDoor()) {
+    i.useWithoutItem = &doorUseWithoutItem;
+  } else if (block.isTrapdoor()) {
+    i.useWithoutItem = &trapdoorUseWithoutItem;
+  } else if (&block == &Blocks::DAYLIGHT_DETECTOR) {
+    i.useWithoutItem = &daylightDetectorUseWithoutItem;
   } else if (&block == &Blocks::NOTE_BLOCK) {
     i.useWithoutItem = &noteBlockUseWithoutItem;
   } else if (&block == &Blocks::REDSTONE_WIRE) {
@@ -531,6 +603,13 @@ void bindInteractionBehaviours(Block &block) {
     i.useWithoutItem = [](World &, Pos p, const BlockState &s,
                           const BlockUseContext &ctx) {
       if (ctx.openContainer)
+        ctx.openContainer(ctx.userData, p, s);
+      return true;
+    };
+  } else if (block.isShulkerBox()) {
+    i.useWithoutItem = [](World &w, Pos p, const BlockState &s,
+                          const BlockUseContext &ctx) {
+      if (shulkerBoxCanOpen(w, p, s) && ctx.openContainer)
         ctx.openContainer(ctx.userData, p, s);
       return true;
     };

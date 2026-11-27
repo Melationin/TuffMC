@@ -373,6 +373,33 @@ Registry::Registry(const std::filesystem::path &dir) {
   loadNames(dir / "entities.tsv", entities_);
   loadNames(dir / "biomes.tsv", biomes_, false);
   loadNames(dir / "block_entity_types.tsv", blockEntities_, false);
+  {
+    std::ifstream regFile(dir / "registry_ids.tsv");
+    if (regFile) {
+      std::string regLine;
+      while (std::getline(regFile, regLine)) {
+        if (regLine.empty() || regLine[0] == '#')
+          continue;
+        if (regLine.back() == '\r')
+          regLine.pop_back();
+        const auto t1 = regLine.find('\t');
+        if (t1 == std::string::npos)
+          continue;
+        const auto t2 = regLine.find('\t', t1 + 1);
+        if (t2 == std::string::npos)
+          continue;
+        if (std::string_view(regLine).substr(0, t1) != "minecraft:enchantment")
+          continue;
+        const int enchId =
+            std::stoi(regLine.substr(t1 + 1, t2 - t1 - 1));
+        const std::string enchName = regLine.substr(t2 + 1);
+        if (enchId >= 0 && !enchName.empty()) {
+          enchantments_.emplace(enchName, enchId);
+          enchantmentNames_.emplace(enchId, enchName);
+        }
+      }
+    }
+  }
   if (states_.empty())
     throw ProtocolError("empty states registry");
   std::ifstream flagFile(dir / "state_flags.tsv");
@@ -425,6 +452,14 @@ std::string Registry::itemName(int id) const {
   if (i == itemNames_.end())
     throw ProtocolError("unknown item ID");
   return i->second;
+}
+int Registry::enchantmentId(std::string_view name) const {
+  auto i = enchantments_.find(name);
+  return i == enchantments_.end() ? -1 : i->second;
+}
+std::string Registry::enchantmentName(int id) const {
+  auto i = enchantmentNames_.find(id);
+  return i == enchantmentNames_.end() ? std::string{} : i->second;
 }
 int Registry::entityTypeId(const std::string &n) const {
   return lookup(entities_, n);

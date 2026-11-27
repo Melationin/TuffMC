@@ -1312,7 +1312,7 @@ int main() {
          gates.getBlock(gatePos).get("open") == "false");
 
   // All 1,168 vanilla blocks & 29,873 states basic invariants.
-  assert(blockRegistry().size() == 610);
+  assert(blockRegistry().size() == 627);
   assert(registeredStateCount() >= 29873);
   assert(Blocks::AIR.index() == 0 && Blocks::AIR.firstState() == 0);
   assert(Blocks::FIREFLY_BUSH.index() == 1167);
@@ -1737,7 +1737,8 @@ int main() {
                              &Blocks::OAK_STAIRS, &Blocks::OAK_FENCE,
                              &Blocks::IRON_BARS, &Blocks::WHITE_GLAZED_TERRACOTTA,
                              &Blocks::QUARTZ_PILLAR, &Blocks::IRON_CHAIN,
-                             &Blocks::COPPER_GRATE, &Blocks::MOSS_CARPET}) {
+                             &Blocks::COPPER_GRATE, &Blocks::MOSS_CARPET,
+                             &Blocks::SHULKER_BOX, &Blocks::RED_SHULKER_BOX}) {
         assert(b->supported());
       }
       for (const Block *b : {&Blocks::SNOW, &Blocks::ICE,

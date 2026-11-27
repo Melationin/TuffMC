@@ -74,6 +74,8 @@ public:
   int entityTypeId(const std::string &) const;
   int blockEntityTypeId(std::string_view id) const;
   int biomeId(const std::string &) const;
+  int enchantmentId(std::string_view name) const;
+  std::string enchantmentName(int id) const;
   int stateBits() const;
   int biomeBits() const;
   StateFlags stateFlags(int stateId) const;
@@ -86,7 +88,9 @@ private:
   std::map<int, BlockState> states_;
   std::map<std::string, int> stateIds_, items_, entities_, biomes_;
   std::map<std::string, int, std::less<>> blockEntities_;
+  std::map<std::string, int, std::less<>> enchantments_;
   std::map<int, std::string> itemNames_;
+  std::map<int, std::string> enchantmentNames_;
   std::map<int, StateFlags> flags_;
 };
 // 同步兼容编码入口（不含包 ID）；后台写线程异步编码必须改用在世界线程创建的

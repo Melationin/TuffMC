@@ -75,6 +75,14 @@ void testDescriptorsAndCast() {
   assert(compDesc.id == "minecraft:comparator");
   assert(compDesc.analogOutput != nullptr);
 
+  const auto &shulkerDesc = blockEntityTypeDesc(BlockEntityType::ShulkerBox);
+  assert(shulkerDesc.type == BlockEntityType::ShulkerBox);
+  assert(shulkerDesc.id == "minecraft:shulker_box");
+  assert(shulkerDesc.isContainer());
+  assert(shulkerDesc.singleMenuTypeId == 20);
+  assert(!shulkerDesc.hasCustomTicker());
+  assert(!shulkerDesc.clientSynced());
+
   const auto &oobDesc = blockEntityTypeDesc(BlockEntityType::Count);
   assert(oobDesc.type == BlockEntityType::Unknown);
 
@@ -87,6 +95,9 @@ void testDescriptorsAndCast() {
   assert(blockEntityTypeById("minecraft:dropper") == BlockEntityType::Dropper);
   assert(blockEntityTypeById("hopper") == BlockEntityType::Hopper);
   assert(blockEntityTypeById("comparator") == BlockEntityType::Comparator);
+  assert(blockEntityTypeById("minecraft:shulker_box") ==
+         BlockEntityType::ShulkerBox);
+  assert(blockEntityTypeById("shulker_box") == BlockEntityType::ShulkerBox);
   assert(blockEntityTypeById("minecraft:nonexistent") ==
          BlockEntityType::Unknown);
   assert(blockEntityTypeById("") == BlockEntityType::Unknown);
@@ -107,6 +118,10 @@ void testDescriptorsAndCast() {
          BlockEntityType::Hopper);
   assert(blockEntityTypeForBlock(defaultState("comparator")) ==
          BlockEntityType::Comparator);
+  assert(blockEntityTypeForBlock(defaultState("shulker_box")) ==
+         BlockEntityType::ShulkerBox);
+  assert(blockEntityTypeForBlock(defaultState("red_shulker_box")) ==
+         BlockEntityType::ShulkerBox);
   assert(blockEntityTypeForBlock(defaultState("air")) ==
          BlockEntityType::Unknown);
   assert(blockEntityTypeForBlock(defaultState("smooth_stone")) ==

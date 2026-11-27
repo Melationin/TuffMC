@@ -1,5 +1,7 @@
 #include "redstone/network/session.hpp"
+#include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/item/item.hpp"
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/projectiles.hpp"
 #include "redstone/world/entity/vehicles.hpp"
@@ -1510,6 +1512,436 @@ void buildingBlockPlacementRules(const ProtocolData &data) {
     world.tick();
   }
 }
+
+void sendContainerClick(Session &s, const ProtocolData &data, int cid, int slot,
+                        int button, int mode,
+                        const std::vector<std::pair<int, int>> &changed = {}) {
+  Writer w;
+  w.varInt(cid);
+  w.varInt(0);
+  w.i16(static_cast<std::int16_t>(slot));
+  w.u8(static_cast<std::uint8_t>(button));
+  w.varInt(mode);
+  w.varInt(static_cast<int>(changed.size()));
+  for (const auto &[sIdx, count] : changed) {
+    w.i16(static_cast<std::int16_t>(sIdx));
+    w.bool_(count > 0);
+  }
+  w.u8(0); // carried HashedStack absent
+  s.receive(frame(data.packet("play", "serverbound", "container_click"), w.data));
+}
+
+void batch1PlayerInteractionFixes(const ProtocolData &data) {
+  World world;
+  for (int cx = 0; cx <= 1; ++cx) {
+    for (int cz = 0; cz <= 1; ++cz) {
+      world.loadChunk(cx, cz);
+      for (int x = 0; x < 16; ++x)
+        for (int z = 0; z < 16; ++z)
+          world.rawSetBlock({cx * 16 + x, 64, cz * 16 + z},
+                            defaultState("smooth_stone"));
+    }
+  }
+  ServerOptions options;
+  options.chunks = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+  options.spawn = {8.5, 65.0, 8.5};
+  options.spawnPlayerEntity = true;
+  Session session(world, data, options);
+  join(session, data);
+  drain(session);
+  const int containerClickId =
+      data.packet("play", "serverbound", "container_click");
+  const int containerCloseId =
+      data.packet("play", "serverbound", "container_close");
+  const int creativeSlotId =
+      data.packet("play", "serverbound", "set_creative_mode_slot");
+  const int pickBlockId =
+      data.packet("play", "serverbound", "pick_item_from_block");
+  const int playerActionId = data.packet("play", "serverbound", "player_action");
+  const int playerInputId = data.packet("play", "serverbound", "player_input");
+  const int openScreenId = data.packet("play", "clientbound", "open_screen");
+  const int setInvId = data.packet("play", "clientbound", "set_player_inventory");
+  auto clearHotbarSlot = [&](int hotbarSlot) {
+    Writer cw;
+    cw.i16(static_cast<std::int16_t>(36 + hotbarSlot));
+    cw.varInt(0);
+    session.receive(frame(creativeSlotId, cw.data));
+  };
+
+  // 1. Component wire round-trip (creativeSlot -> Session::stack) for 9,13,42,49,75,76
+  {
+    const int effId = data.registry.enchantmentId("minecraft:efficiency");
+    const int silkId = data.registry.enchantmentId("minecraft:silk_touch");
+    assert(effId >= 0 && silkId >= 0);
+
+    auto writeNbtStr = [](Writer &w, const std::string &s) {
+      w.u8(8);
+      w.i16(static_cast<std::int16_t>(s.size()));
+      w.raw({reinterpret_cast<const std::uint8_t *>(s.data()), s.size()});
+    };
+
+    Writer w;
+    w.i16(36); // hotbar slot 0
+    w.varInt(1);
+    w.varInt(data.registry.itemId("minecraft:red_shulker_box"));
+    w.varInt(6); // added count
+    w.varInt(0); // removed count
+
+    // 9: item_name
+    Writer c9;
+    writeNbtStr(c9, "TreasureBox");
+    w.varInt(9);
+    w.varInt(static_cast<int>(c9.data.size()));
+    w.raw(c9.data);
+
+    // 13: enchantments
+    Writer c13;
+    c13.varInt(1);
+    c13.varInt(effId);
+    c13.varInt(3);
+    w.varInt(13);
+    w.varInt(static_cast<int>(c13.data.size()));
+    w.raw(c13.data);
+
+    // 42: stored_enchantments
+    Writer c42;
+    c42.varInt(1);
+    c42.varInt(silkId);
+    c42.varInt(1);
+    w.varInt(42);
+    w.varInt(static_cast<int>(c42.data.size()));
+    w.raw(c42.data);
+
+    // 49: charged_projectiles (1 arrow)
+    Writer c49;
+    c49.varInt(1);
+    c49.varInt(data.registry.itemId("minecraft:arrow"));
+    c49.varInt(1);
+    c49.varInt(0);
+    c49.varInt(0);
+    w.varInt(49);
+    w.varInt(static_cast<int>(c49.data.size()));
+    w.raw(c49.data);
+
+    // 75: container (1 slot -> diamond x5)
+    Writer c75;
+    c75.varInt(1);
+    c75.bool_(true);
+    c75.varInt(data.registry.itemId("minecraft:diamond"));
+    c75.varInt(5);
+    c75.varInt(0);
+    c75.varInt(0);
+    w.varInt(75);
+    w.varInt(static_cast<int>(c75.data.size()));
+    w.raw(c75.data);
+
+    // 76: block_state (facing=north)
+    Writer c76;
+    c76.varInt(1);
+    c76.string("facing");
+    c76.string("north");
+    w.varInt(76);
+    w.varInt(static_cast<int>(c76.data.size()));
+    w.raw(c76.data);
+
+    session.receive(frame(creativeSlotId, w.data));
+    const ItemStack &parsed = session.inventory()[0];
+    assert(parsed.id == "minecraft:red_shulker_box");
+    assert(parsed.components != nullptr);
+    assert(parsed.components->itemName && *parsed.components->itemName == "TreasureBox");
+    assert(parsed.components->enchantments.at("minecraft:efficiency") == 3);
+    assert(parsed.components->storedEnchantments.at("minecraft:silk_touch") == 1);
+    assert(parsed.components->chargedProjectiles.size() == 1 &&
+           parsed.components->chargedProjectiles[0].id == "minecraft:arrow");
+    assert(parsed.components->containerItems.size() == 1 &&
+           parsed.components->containerItems[0].id == "minecraft:diamond" &&
+           parsed.components->containerItems[0].count == 5);
+    assert(parsed.components->blockState.at("facing") == "north");
+
+    bool sawSetInv0 = false;
+    for (auto &bytes : session.takeOutput()) {
+      auto body = popFrame(bytes);
+      assert(body && bytes.empty());
+      Reader r(*body);
+      if (r.varInt() == setInvId && r.varInt() == 0) {
+        assert(r.varInt() == 1);
+        assert(r.varInt() == data.registry.itemId("minecraft:red_shulker_box"));
+        assert(r.varInt() == 6); // all 6 components re-encoded
+        sawSetInv0 = true;
+      }
+    }
+    assert(sawSetInv0);
+  }
+
+  // 2. Shulker Box placement, opening (with obstruction check), and breaking
+  {
+    world.rawSetBlock({6, 64, 6}, defaultState("smooth_stone"));
+    select(session, 0);
+    use(session, {6, 64, 6}, Direction::Up, 100);
+    assert(world.getBlock({6, 65, 6}).name() == "minecraft:red_shulker_box");
+    assert(world.getBlock({6, 65, 6}).get("facing") == "north");
+    auto shulker = world.getBlockEntity<ShulkerBoxBlockEntity>({6, 65, 6});
+    assert(shulker != nullptr);
+    assert(shulker->items[0].id == "minecraft:diamond" && shulker->items[0].count == 5);
+
+    // Obstructed on North facing face ({6, 65, 5}) -> blocked
+    world.rawSetBlock({6, 65, 5}, defaultState("smooth_stone"));
+    drain(session);
+    use(session, {6, 65, 6}, Direction::North, 101);
+    bool openedBlocked = false;
+    for (int id : drain(session))
+      if (id == openScreenId)
+        openedBlocked = true;
+    assert(!openedBlocked);
+
+    // Clear obstruction -> opens MenuType::SHULKER_BOX (20)
+    world.rawSetBlock({6, 65, 5}, airState());
+    use(session, {6, 65, 6}, Direction::North, 102);
+    bool openedShulker = false;
+    for (auto &bytes : session.takeOutput()) {
+      auto body = popFrame(bytes);
+      assert(body && bytes.empty());
+      Reader r(*body);
+      if (r.varInt() == openScreenId) {
+        (void)r.varInt(); // cid
+        assert(r.varInt() == 20);
+        openedShulker = true;
+      }
+    }
+    assert(openedShulker);
+    // Close screen via container_close
+    Writer cc;
+    cc.varInt(1);
+    session.receive(frame(containerCloseId, cc.data));
+
+    // Break Shulker Box in Survival -> drops 1 red_shulker_box carrying diamond x5 (no loose diamonds!)
+    assert(session.inventory()[1].id == "minecraft:sticky_piston");
+    session.playerEntity()->creative = false;
+    session.playerEntity()->onGround = true;
+    creative(session, data, 1, "diamond_pickaxe", 1); // ignored while creative == false!
+    assert(session.inventory()[1].id == "minecraft:sticky_piston");
+    session.playerEntity()->creative = true;
+    creative(session, data, 1, "diamond_pickaxe", 1);
+    select(session, 1);
+    session.playerEntity()->creative = false;
+
+    const std::size_t entBefore = world.entities.size();
+    Writer brkStart;
+    brkStart.varInt(0);
+    brkStart.position({6, 65, 6});
+    brkStart.u8(1);
+    brkStart.varInt(103);
+    session.receive(frame(playerActionId, brkStart.data));
+    for (int i = 0; i < 6; ++i)
+      world.tick();
+    Writer brkStop;
+    brkStop.varInt(2);
+    brkStop.position({6, 65, 6});
+    brkStop.u8(1);
+    brkStop.varInt(104);
+    session.receive(frame(playerActionId, brkStop.data));
+    assert(world.getBlock({6, 65, 6}).isAir());
+    assert(world.entities.size() == entBefore + 1);
+    const auto *drop = dynamic_cast<const ItemEntity *>(world.entities.back().get());
+    assert(drop != nullptr && drop->item.id == "minecraft:red_shulker_box");
+    assert(drop->item.components &&
+           !drop->item.components->containerItems.empty() &&
+           drop->item.components->containerItems[0].id == "minecraft:diamond" &&
+           drop->item.components->containerItems[0].count == 5);
+    session.playerEntity()->creative = true;
+  }
+
+  // 3. Survival guards: CLONE, middle-click QUICK_CRAFT, pick_item_from_block
+  {
+    creative(session, data, 2, "emerald", 3);
+    creative(session, data, 3, "iron_helmet", 1);
+    clearHotbarSlot(4);
+    clearHotbarSlot(5);
+    Writer c9;
+    c9.i16(9);
+    c9.varInt(4);
+    c9.varInt(data.registry.itemId("minecraft:cobblestone"));
+    c9.varInt(0);
+    c9.varInt(0);
+    session.receive(frame(creativeSlotId, c9.data));
+    assert(session.inventory()[9].id == "minecraft:cobblestone");
+
+    session.playerEntity()->creative = false;
+    select(session, 4);
+    assert(session.inventory()[4].empty());
+
+    // Survival CLONE on slot 38 (hotbar 2 = emerald) -> no-op (cursor remains empty)
+    sendContainerClick(session, data, 0, 38, 2, 3);
+    // Survival QUICK_CRAFT middle click -> no-op
+    sendContainerClick(session, data, 0, -999, 8, 5);
+    sendContainerClick(session, data, 0, 40, 9, 5);
+    sendContainerClick(session, data, 0, -999, 10, 5);
+    assert(session.inventory()[4].empty());
+
+    // Survival pick_item_from_block on cobblestone (in slot 9) -> swaps slot 9 into hotbar slot 4!
+    world.rawSetBlock({7, 65, 6}, defaultState("cobblestone"));
+    Writer pickCobble;
+    pickCobble.position({7, 65, 6});
+    pickCobble.bool_(false);
+    session.receive(frame(pickBlockId, pickCobble.data));
+    assert(session.inventory()[4].id == "minecraft:cobblestone");
+    assert(session.inventory()[4].count == 4);
+
+    // Survival pick_item_from_block on gold_block (not in inventory) -> does NOT create item!
+    world.rawSetBlock({7, 65, 5}, defaultState("gold_block"));
+    select(session, 5);
+    Writer pickGold;
+    pickGold.position({7, 65, 5});
+    pickGold.bool_(false);
+    session.receive(frame(pickBlockId, pickGold.data));
+    assert(session.inventory()[5].empty());
+    session.playerEntity()->creative = true;
+  }
+
+  // 4. cid == 0 InventoryMenu: QUICK_MOVE armor, carriedItem return on close, PICKUP_ALL component guard
+  {
+    creative(session, data, 3, "iron_helmet", 1);
+    sendContainerClick(session, data, 0, 39, 0, 1); // QUICK_MOVE hotbar 3 -> armor head (slot 5 / inv 39)
+    assert(session.inventory()[39].id == "minecraft:iron_helmet");
+    assert(session.inventory()[3].empty());
+
+    // Put diamond on cursor, put into crafting grid slot 1, put gold_ingot on cursor, then close cid=0 -> both returned!
+    creative(session, data, 6, "diamond", 2);
+    sendContainerClick(session, data, 0, 42, 0, 0); // PICKUP diamond onto cursor
+    assert(session.inventory()[6].empty());
+    sendContainerClick(session, data, 0, 1, 0, 0); // Place into crafting slot 1
+    creative(session, data, 7, "gold_ingot", 3);
+    sendContainerClick(session, data, 0, 43, 0, 0); // PICKUP gold_ingot onto cursor
+    Writer cc0;
+    cc0.varInt(0);
+    session.receive(frame(containerCloseId, cc0.data));
+    bool foundDiamond = false, foundGold = false;
+    for (const auto &it : session.inventory()) {
+      if (it.id == "minecraft:diamond" && it.count == 2)
+        foundDiamond = true;
+      if (it.id == "minecraft:gold_ingot" && it.count == 3)
+        foundGold = true;
+    }
+    assert(foundDiamond && foundGold);
+
+    // PICKUP_ALL must NOT merge sticks with different customName components
+    auto makeNamedStick = [&](int slotIdx, const std::string &cname) {
+      Writer w;
+      w.i16(static_cast<std::int16_t>(slotIdx));
+      w.varInt(1);
+      w.varInt(data.registry.itemId("minecraft:stick"));
+      w.varInt(1);
+      w.varInt(0);
+      Writer c6;
+      c6.u8(8);
+      c6.i16(static_cast<std::int16_t>(cname.size()));
+      c6.raw({reinterpret_cast<const std::uint8_t *>(cname.data()), cname.size()});
+      w.varInt(6);
+      w.varInt(static_cast<int>(c6.data.size()));
+      w.raw(c6.data);
+      session.receive(frame(creativeSlotId, w.data));
+    };
+    makeNamedStick(9, "Alpha");
+    makeNamedStick(10, "Beta");
+    sendContainerClick(session, data, 0, 9, 0, 0);  // PICKUP Alpha stick
+    sendContainerClick(session, data, 0, 9, 0, 6);  // PICKUP_ALL on empty slot 9 -> must NOT pull Beta!
+    sendContainerClick(session, data, 0, 9, 0, 0);  // Put Alpha back
+    assert(session.inventory()[9].count == 1 &&
+           session.inventory()[9].components &&
+           *session.inventory()[9].components->customName == "Alpha");
+    assert(session.inventory()[10].count == 1 &&
+           session.inventory()[10].components &&
+           *session.inventory()[10].components->customName == "Beta");
+  }
+
+  // 5. Doors, Trapdoors, Daylight Detector, Composter, Sneaking, Portal side-face, BoundingBox
+  {
+    // Wood & Copper doors open; Iron door does not
+    world.rawSetBlock({10, 65, 6}, defaultState("oak_door").with("half", "lower").with("open", "false"));
+    world.rawSetBlock({10, 66, 6}, defaultState("oak_door").with("half", "upper").with("open", "false"));
+    world.rawSetBlock({11, 65, 6}, defaultState("copper_door").with("half", "lower").with("open", "false"));
+    world.rawSetBlock({11, 66, 6}, defaultState("copper_door").with("half", "upper").with("open", "false"));
+    world.rawSetBlock({11, 65, 7}, defaultState("iron_door").with("half", "lower").with("open", "false"));
+    world.rawSetBlock({11, 66, 7}, defaultState("iron_door").with("half", "upper").with("open", "false"));
+    clearHotbarSlot(0);
+    select(session, 0);
+    use(session, {10, 65, 6}, Direction::South, 200);
+    assert(world.getBlock({10, 65, 6}).get("open") == "true");
+    assert(world.getBlock({10, 66, 6}).get("open") == "true");
+    use(session, {11, 65, 6}, Direction::South, 201);
+    assert(world.getBlock({11, 65, 6}).get("open") == "true");
+    assert(world.getBlock({11, 66, 6}).get("open") == "true");
+    use(session, {11, 65, 7}, Direction::South, 202);
+    assert(world.getBlock({11, 65, 7}).get("open") == "false");
+
+    // Sneaking empty-handed still toggles door; sneaking with item suppresses it
+    Writer sneakOn;
+    sneakOn.u8(32);
+    session.receive(frame(playerInputId, sneakOn.data));
+    use(session, {10, 65, 6}, Direction::South, 203);
+    assert(world.getBlock({10, 65, 6}).get("open") == "false");
+    creative(session, data, 0, "stick", 1);
+    use(session, {10, 65, 6}, Direction::South, 204);
+    assert(world.getBlock({10, 65, 6}).get("open") == "false");
+    Writer sneakOff;
+    sneakOff.u8(0);
+    session.receive(frame(playerInputId, sneakOff.data));
+
+    // Trapdoors
+    world.rawSetBlock({10, 65, 8}, defaultState("oak_trapdoor").with("open", "false"));
+    world.rawSetBlock({11, 65, 8}, defaultState("iron_trapdoor").with("open", "false"));
+    use(session, {10, 65, 8}, Direction::Up, 205);
+    use(session, {11, 65, 8}, Direction::Up, 206);
+    assert(world.getBlock({10, 65, 8}).get("open") == "true");
+    assert(world.getBlock({11, 65, 8}).get("open") == "false");
+
+    // Daylight Detector toggles inverted & updates power immediately
+    world.setDayTime(6000);
+    world.rawSetBlock({10, 65, 9}, defaultState("daylight_detector").with("inverted", "false").with("power", "15"));
+    use(session, {10, 65, 9}, Direction::Up, 207);
+    assert(world.getBlock({10, 65, 9}).get("inverted") == "true");
+    assert(world.getBlock({10, 65, 9}).get("power") == "0");
+
+    // Composter consumes item in Survival
+    world.rawSetBlock({10, 65, 10}, defaultState("composter").with("level", "0"));
+    creative(session, data, 0, "apple", 2);
+    session.playerEntity()->creative = false;
+    use(session, {10, 65, 10}, Direction::Up, 208);
+    assert(session.inventory()[0].count == 1);
+    session.playerEntity()->creative = true;
+
+    // Nether Portal lit by Flint & Steel and Fire Charge on side face
+    for (int x = 6; x <= 9; ++x) {
+      world.rawSetBlock({x, 64, 11}, defaultState("obsidian"));
+      world.rawSetBlock({x, 68, 11}, defaultState("obsidian"));
+    }
+    for (int y = 65; y <= 67; ++y) {
+      world.rawSetBlock({6, y, 11}, defaultState("obsidian"));
+      world.rawSetBlock({9, y, 11}, defaultState("obsidian"));
+      for (int x = 7; x <= 8; ++x)
+        world.rawSetBlock({x, y, 11}, airState());
+    }
+    creative(session, data, 0, "flint_and_steel", 1);
+    use(session, {6, 65, 11}, Direction::East, 209);
+    assert(world.getBlock({7, 65, 11}).name() == "minecraft:nether_portal");
+    assert(world.getBlock({8, 67, 11}).name() == "minecraft:nether_portal");
+
+    for (int y = 65; y <= 67; ++y)
+      for (int x = 7; x <= 8; ++x)
+        world.rawSetBlock({x, y, 11}, airState());
+    creative(session, data, 0, "fire_charge", 2);
+    session.playerEntity()->creative = false;
+    use(session, {6, 65, 11}, Direction::East, 210);
+    assert(world.getBlock({7, 65, 11}).name() == "minecraft:nether_portal");
+    assert(session.inventory()[0].count == 1);
+    session.playerEntity()->creative = true;
+
+    // Player entity boundingBox() blocks placing smooth_stone inside standing player {8.5, 65.0, 8.5}
+    creative(session, data, 0, "smooth_stone", 4);
+    use(session, {8, 64, 8}, Direction::Up, 211);
+    assert(world.getBlock({8, 65, 8}).isAir());
+  }
+}
 } // namespace
 int main(int argc, char **argv) {
   assert(argc == 2);
@@ -1524,6 +1956,7 @@ int main(int argc, char **argv) {
   sessionOutputLimit(data);
   placementRules(data);
   buildingBlockPlacementRules(data);
+  batch1PlayerInteractionFixes(data);
   fluidSectionSnapshot(data);
   fluidTicksAndPistonSameTick(data);
   slowSessionDoesNotStallFluid(data);

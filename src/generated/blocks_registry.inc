@@ -1113,39 +1113,39 @@ const Block BONE_BLOCK{"minecraft:bone_block", BlockMetadata{2.0f, true, PushRea
 const Block STRUCTURE_VOID{"minecraft:structure_void", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, true, false, Instrument::Harp, 0x0ULL}};
 const Block OBSERVER{"minecraft:observer", BlockMetadata{3.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "south"}, Property{"powered", {"true", "false"}, "false"}}}};
-const Block SHULKER_BOX{"minecraft:shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block SHULKER_BOX{"minecraft:shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block WHITE_SHULKER_BOX{"minecraft:white_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block WHITE_SHULKER_BOX{"minecraft:white_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block ORANGE_SHULKER_BOX{"minecraft:orange_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block ORANGE_SHULKER_BOX{"minecraft:orange_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block MAGENTA_SHULKER_BOX{"minecraft:magenta_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block MAGENTA_SHULKER_BOX{"minecraft:magenta_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block LIGHT_BLUE_SHULKER_BOX{"minecraft:light_blue_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block LIGHT_BLUE_SHULKER_BOX{"minecraft:light_blue_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block YELLOW_SHULKER_BOX{"minecraft:yellow_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block YELLOW_SHULKER_BOX{"minecraft:yellow_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block LIME_SHULKER_BOX{"minecraft:lime_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block LIME_SHULKER_BOX{"minecraft:lime_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block PINK_SHULKER_BOX{"minecraft:pink_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block PINK_SHULKER_BOX{"minecraft:pink_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block GRAY_SHULKER_BOX{"minecraft:gray_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block GRAY_SHULKER_BOX{"minecraft:gray_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block LIGHT_GRAY_SHULKER_BOX{"minecraft:light_gray_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block LIGHT_GRAY_SHULKER_BOX{"minecraft:light_gray_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block CYAN_SHULKER_BOX{"minecraft:cyan_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block CYAN_SHULKER_BOX{"minecraft:cyan_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block PURPLE_SHULKER_BOX{"minecraft:purple_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block PURPLE_SHULKER_BOX{"minecraft:purple_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block BLUE_SHULKER_BOX{"minecraft:blue_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block BLUE_SHULKER_BOX{"minecraft:blue_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block BROWN_SHULKER_BOX{"minecraft:brown_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block BROWN_SHULKER_BOX{"minecraft:brown_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block GREEN_SHULKER_BOX{"minecraft:green_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block GREEN_SHULKER_BOX{"minecraft:green_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block RED_SHULKER_BOX{"minecraft:red_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block RED_SHULKER_BOX{"minecraft:red_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
-const Block BLACK_SHULKER_BOX{"minecraft:black_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
+const Block BLACK_SHULKER_BOX{"minecraft:black_shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "up"}}}};
 const Block WHITE_GLAZED_TERRACOTTA{"minecraft:white_glazed_terracotta", BlockMetadata{1.4f, true, PushReaction::PushOnly, true, 0.6f, 1.0f, 1.4f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}}}};

@@ -32,6 +32,7 @@ enum class BlockEntityType : std::uint8_t {
   Dropper,
   Hopper,
   Comparator,
+  ShulkerBox,
   Count,
 };
 static_assert(static_cast<std::uint8_t>(BlockEntityType::Unknown) == 0,

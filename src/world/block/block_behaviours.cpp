@@ -812,6 +812,9 @@ void bindBlockBehaviours(Block &block) {
     b.onPlace = &barrelOnPlace;
     b.affectNeighborsAfterRemoval = &barrelAffectRemoval;
     b.tick = &barrelTick;
+  } else if (block.isShulkerBox()) {
+    b.onPlace = &shulkerBoxOnPlace;
+    b.affectNeighborsAfterRemoval = &shulkerBoxAffectRemoval;
   } else if (&block == &Blocks::DISPENSER) {
     b.onPlace = &dispenserOnPlace;
     b.affectNeighborsAfterRemoval = &dispenserAffectRemoval;

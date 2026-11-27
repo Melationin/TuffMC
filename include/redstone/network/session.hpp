@@ -211,7 +211,10 @@ private:
   void sendBlockUpdate(Pos);
   void setSlot(int slot, ItemStack stack);
   void syncHeldEquipment();
+  void returnItemToInventory(ItemStack stack);
+  void sendPlayerInventoryContent();
   std::optional<ItemStack> findOrConsumeArrow(bool consume);
+  void writeComponentPatch(Writer &, const ItemStack &) const;
   void stack(Writer &, const ItemStack &) const;
   void syncEntities();
   void sendEntitySpawn(const Entity &, TrackedEntity &);
@@ -294,6 +297,13 @@ private:
   std::optional<OpenContainer> openContainer_;
   int nextContainerId_ = 1;
   ItemStack carriedItem_;
+  std::array<ItemStack, 4> craftingGrid_{};
+  int invQuickCraftMode_ = -1;
+  int invQuickCraftEvent_ = 0;
+  std::vector<int> invQuickCraftSlots_;
+  bool isDestroyingBlock_ = false;
+  Pos destroyPos_{};
+  std::int64_t destroyStartTick_ = 0;
   std::map<int, TrackedEntity> trackedEntities_;
   struct ChangedBlock {
     std::uint64_t section;

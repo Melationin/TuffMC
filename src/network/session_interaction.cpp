@@ -9,6 +9,203 @@ void Session::acknowledge(int sequence) {
   out.varInt(sequence);
   send("block_changed_ack", out);
 }
+namespace {
+bool readTextComponentString(Reader &cr, std::string &out) {
+  const std::uint8_t tagType = cr.u8();
+  if (tagType == 8) {
+    const std::uint16_t len = static_cast<std::uint16_t>(cr.i16());
+    const auto strBytes = cr.raw(len);
+    out = std::string(reinterpret_cast<const char *>(strBytes.data()),
+                      strBytes.size());
+    return true;
+  }
+  if (tagType == 10) {
+    const auto rest = cr.raw(cr.remaining());
+    Bytes wrapped;
+    wrapped.reserve(rest.size() + 3);
+    wrapped.push_back(10);
+    wrapped.push_back(0);
+    wrapped.push_back(0);
+    wrapped.insert(wrapped.end(), rest.begin(), rest.end());
+    const nbt::Tag root = nbt::parse(wrapped);
+    const nbt::Tag *textTag = root.get("text");
+    if (textTag && textTag->type == 8 && root.compound.size() == 1) {
+      out = textTag->text;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool decodeComponentPatch(Reader &in, const Registry &registry, bool delimited,
+                          ItemComponentData &compData,
+                          bool &hasUnsupportedComponent, int depth = 0) {
+  const int added = in.varInt();
+  const int removed = in.varInt();
+  if (added < 0 || removed < 0 || added > 256 || removed > 256 || depth > 4)
+    throw ProtocolError("invalid components");
+  if (removed > 0)
+    hasUnsupportedComponent = true;
+
+  auto decodeSingle = [&](int compId, Reader &cr) {
+    if (compId == 1) {
+      compData.maxStackSize = std::clamp(cr.varInt(), 1, 99);
+    } else if (compId == 2) {
+      compData.maxDamage = std::max(0, cr.varInt());
+    } else if (compId == 3) {
+      compData.damage = std::max(0, cr.varInt());
+    } else if (compId == 4) {
+      compData.unbreakable = true;
+    } else if (compId == 6) {
+      std::string text;
+      if (readTextComponentString(cr, text))
+        compData.customName = std::move(text);
+      else
+        hasUnsupportedComponent = true;
+    } else if (compId == 9) {
+      std::string text;
+      if (readTextComponentString(cr, text))
+        compData.itemName = std::move(text);
+      else
+        hasUnsupportedComponent = true;
+    } else if (compId == 13 || compId == 42) {
+      const int n = cr.varInt();
+      if (n < 0 || n > 256) {
+        hasUnsupportedComponent = true;
+        return;
+      }
+      auto &dst = (compId == 42) ? compData.storedEnchantments
+                                 : compData.enchantments;
+      for (int j = 0; j < n; ++j) {
+        const int enchId = cr.varInt();
+        const int lvl = cr.varInt();
+        const std::string enchName = registry.enchantmentName(enchId);
+        if (enchName.empty() || lvl < 0 || lvl > 255) {
+          hasUnsupportedComponent = true;
+        } else if (lvl > 0) {
+          dst[enchName] = lvl;
+        }
+      }
+    } else if (compId == 19) {
+      compData.repairCost = std::max(0, cr.varInt());
+    } else if (compId == 44) {
+      compData.dyedColor = static_cast<std::uint32_t>(cr.i32());
+    } else if (compId == 49) {
+      const int n = cr.varInt();
+      if (n < 0 || n > 64) {
+        hasUnsupportedComponent = true;
+        return;
+      }
+      for (int j = 0; j < n; ++j) {
+        const int subItemId = cr.varInt();
+        const int subCount = cr.varInt();
+        if (subCount <= 0 || subCount > 99) {
+          hasUnsupportedComponent = true;
+          return;
+        }
+        ItemStack sub = itemStack(registry.itemName(subItemId), subCount);
+        ItemComponentData subComp;
+        bool subUnsup = false;
+        decodeComponentPatch(cr, registry, false, subComp, subUnsup, depth + 1);
+        if (subUnsup)
+          hasUnsupportedComponent = true;
+        if (!subComp.empty())
+          sub = withItemComponents(std::move(sub), std::move(subComp));
+        compData.chargedProjectiles.push_back(std::move(sub));
+      }
+    } else if (compId == 51) {
+      const bool hasPotion = cr.bool_();
+      if (hasPotion) {
+        const int potId = cr.varInt();
+        if (const PotionDef *def = potionByRegistryId(potId))
+          compData.potionId = std::string(def->name);
+        else
+          hasUnsupportedComponent = true;
+      }
+      const bool hasCustomColor = cr.bool_();
+      if (hasCustomColor) {
+        (void)cr.i32();
+        hasUnsupportedComponent = true;
+      }
+      const int customEffectCount = cr.varInt();
+      if (customEffectCount != 0) {
+        hasUnsupportedComponent = true;
+      } else {
+        const bool hasCustomName = cr.bool_();
+        if (hasCustomName) {
+          (void)cr.string();
+          hasUnsupportedComponent = true;
+        }
+      }
+    } else if (compId == 75) {
+      const int n = cr.varInt();
+      if (n < 0 || n > 256) {
+        hasUnsupportedComponent = true;
+        return;
+      }
+      compData.containerItems.resize(static_cast<std::size_t>(n));
+      for (int j = 0; j < n; ++j) {
+        if (!cr.bool_())
+          continue;
+        const int subItemId = cr.varInt();
+        const int subCount = cr.varInt();
+        if (subCount <= 0 || subCount > 99) {
+          hasUnsupportedComponent = true;
+          return;
+        }
+        ItemStack sub = itemStack(registry.itemName(subItemId), subCount);
+        ItemComponentData subComp;
+        bool subUnsup = false;
+        decodeComponentPatch(cr, registry, false, subComp, subUnsup, depth + 1);
+        if (subUnsup)
+          hasUnsupportedComponent = true;
+        if (!subComp.empty())
+          sub = withItemComponents(std::move(sub), std::move(subComp));
+        compData.containerItems[static_cast<std::size_t>(j)] = std::move(sub);
+      }
+    } else if (compId == 76) {
+      const int n = cr.varInt();
+      if (n < 0 || n > 256) {
+        hasUnsupportedComponent = true;
+        return;
+      }
+      for (int j = 0; j < n; ++j) {
+        std::string k = cr.string();
+        std::string v = cr.string();
+        compData.blockState.emplace(std::move(k), std::move(v));
+      }
+    } else {
+      hasUnsupportedComponent = true;
+    }
+  };
+
+  for (int i = 0; i < added; ++i) {
+    const int compId = in.varInt();
+    if (delimited) {
+      const int size = in.varInt();
+      if (size < 0)
+        throw ProtocolError("invalid component size");
+      auto rawBytes = in.raw(size);
+      try {
+        Reader cr{rawBytes};
+        decodeSingle(compId, cr);
+        if (!cr.empty())
+          hasUnsupportedComponent = true;
+      } catch (...) {
+        hasUnsupportedComponent = true;
+      }
+    } else {
+      decodeSingle(compId, in);
+      if (hasUnsupportedComponent)
+        return false;
+    }
+  }
+  for (int i = 0; i < removed; ++i)
+    (void)in.varInt();
+  return true;
+}
+} // namespace
+
 void Session::creativeSlot(Reader &in) {
   const int slot = in.i16(), count = in.varInt();
   ItemStack item;
@@ -16,110 +213,10 @@ void Session::creativeSlot(Reader &in) {
     throw ProtocolError("invalid stack count");
   if (count > 0) {
     item = itemStack(data_.registry.itemName(in.varInt()), count);
-    const int added = in.varInt(), removed = in.varInt();
-    if (added < 0 || removed < 0 || added > 256 || removed > 256)
-      throw ProtocolError("invalid components");
     ItemComponentData compData;
-    bool hasUnsupportedComponent = (removed > 0);
-    for (int i = 0; i < added; ++i) {
-      const int compId = in.varInt();
-      int size = in.varInt();
-      if (size < 0)
-        throw ProtocolError("invalid component size");
-      auto rawBytes = in.raw(size);
-      // Decode 26.1 DataComponents IDs (DataComponents.java):
-      // 1=max_stack_size (VarInt), 2=max_damage (VarInt), 3=damage (VarInt),
-      // 4=unbreakable (Unit), 6=custom_name (Component NBT),
-      // 19=repair_cost (VarInt), 44=dyed_color (i32), 51=potion_contents.
-      try {
-        Reader cr{rawBytes};
-        if (compId == 1) {
-          compData.maxStackSize = std::clamp(cr.varInt(), 1, 99);
-          if (!cr.empty())
-            hasUnsupportedComponent = true;
-        } else if (compId == 2) {
-          compData.maxDamage = std::max(0, cr.varInt());
-          if (!cr.empty())
-            hasUnsupportedComponent = true;
-        } else if (compId == 3) {
-          compData.damage = std::max(0, cr.varInt());
-          if (!cr.empty())
-            hasUnsupportedComponent = true;
-        } else if (compId == 4) {
-          if (!cr.empty())
-            hasUnsupportedComponent = true;
-          else
-            compData.unbreakable = true;
-        } else if (compId == 6) {
-          const std::uint8_t tagType = cr.u8();
-          if (tagType == 8) {
-            const std::uint16_t len = static_cast<std::uint16_t>(cr.i16());
-            const auto strBytes = cr.raw(len);
-            compData.customName = std::string(
-                reinterpret_cast<const char *>(strBytes.data()),
-                strBytes.size());
-            if (!cr.empty())
-              hasUnsupportedComponent = true;
-          } else if (tagType == 10) {
-            const auto rest = cr.raw(cr.remaining());
-            Bytes wrapped;
-            wrapped.reserve(rest.size() + 3);
-            wrapped.push_back(10);
-            wrapped.push_back(0);
-            wrapped.push_back(0);
-            wrapped.insert(wrapped.end(), rest.begin(), rest.end());
-            const nbt::Tag root = nbt::parse(wrapped);
-            const nbt::Tag *textTag = root.get("text");
-            if (textTag && textTag->type == 8 && root.compound.size() == 1)
-              compData.customName = textTag->text;
-            else
-              hasUnsupportedComponent = true;
-          } else {
-            hasUnsupportedComponent = true;
-          }
-        } else if (compId == 19) {
-          compData.repairCost = std::max(0, cr.varInt());
-          if (!cr.empty())
-            hasUnsupportedComponent = true;
-        } else if (compId == 44) {
-          compData.dyedColor = static_cast<std::uint32_t>(cr.i32());
-          if (!cr.empty())
-            hasUnsupportedComponent = true;
-        } else if (compId == 51) {
-          const bool hasPotion = cr.bool_();
-          if (hasPotion) {
-            const int potId = cr.varInt();
-            if (const PotionDef *def = potionByRegistryId(potId))
-              compData.potionId = std::string(def->name);
-            else
-              hasUnsupportedComponent = true;
-          }
-          const bool hasCustomColor = cr.bool_();
-          if (hasCustomColor) {
-            (void)cr.i32();
-            hasUnsupportedComponent = true;
-          }
-          const int customEffectCount = cr.varInt();
-          if (customEffectCount != 0) {
-            hasUnsupportedComponent = true;
-          } else {
-            const bool hasCustomName = cr.bool_();
-            if (hasCustomName) {
-              (void)cr.string();
-              hasUnsupportedComponent = true;
-            }
-          }
-          if (!cr.empty())
-            hasUnsupportedComponent = true;
-        } else {
-          hasUnsupportedComponent = true;
-        }
-      } catch (...) {
-        hasUnsupportedComponent = true;
-      }
-    }
-    for (int i = 0; i < removed; ++i)
-      (void)in.varInt();
+    bool hasUnsupportedComponent = false;
+    decodeComponentPatch(in, data_.registry, true, compData,
+                         hasUnsupportedComponent);
     if (!compData.empty())
       item = withItemComponents(std::move(item), std::move(compData));
     const Item *itemDef = item.item();
@@ -133,6 +230,10 @@ void Session::creativeSlot(Reader &in) {
   }
   if (!in.empty())
     throw ProtocolError("trailing creative slot data");
+  const bool creativeMode =
+      playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+  if (!creativeMode)
+    return;
   if (slot >= 5 && slot <= 8)
     setSlot(39 - (slot - 5), item);
   else if (slot >= 36 && slot <= 44)
@@ -146,7 +247,7 @@ void Session::creativeSlot(Reader &in) {
         world_->isChunkLoaded(chunkCoord(position_.x),
                              chunkCoord(position_.z))) {
       dropSpam_ += 20;
-      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, item.id, item.count);
+      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, item);
     }
   }
 }
@@ -187,31 +288,120 @@ void Session::playerAction(Reader &in) {
     const bool creative = !playerEntity_ || playerEntity_->creative;
     const bool spectator = playerEntity_ && playerEntity_->spectator;
     const bool survival = !creative && !spectator;
-    if (canInteract(p) && !spectator &&
-        (action == 0 || (survival && action == 2))) {
-      const auto old = world_->getBlock(p);
+
+    auto currentHeld = [&]() -> ItemStack {
+      ItemStack held = inventory_[selectedSlot_];
+      if (held.empty() && playerEntity_)
+        held = playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
+      return held;
+    };
+
+    auto destroyProgress = [&](const BlockState &state,
+                               const ItemStack &held) -> float {
+      const float hardness = state.block().metadata().hardness;
+      if (hardness < 0.0f)
+        return 0.0f;
+      if (hardness == 0.0f)
+        return 1.0f;
+      float speed = held.empty() ? 1.0f : held.destroySpeed(state);
+      if (speed > 1.0f) {
+        const int eff = held.enchantmentLevel("minecraft:efficiency");
+        if (eff > 0)
+          speed += static_cast<float>(eff * eff + 1);
+      }
+      if (playerEntity_ && playerEntity_->isEyeInWater())
+        speed *= 0.2f;
+      if (playerEntity_ && !playerEntity_->onGround)
+        speed /= 5.0f;
+      // TODO(Batch1): Haste, Mining Fatigue, Aqua Affinity, and
+      // BlockBreakSpeed attribute modifiers once those effects/attributes exist.
+      const int modifier = blockCanHarvestWithTool(state, held) ? 30 : 100;
+      return speed / hardness / static_cast<float>(modifier);
+    };
+
+    auto destroyBlockNow = [&](Pos targetPos, const BlockState &old) {
       // Capture block entity before removal so shulker box / decorated pot
       // loot can inspect its stored components (ServerLevel / Block.java).
-      const auto capturedBe = survival ? world_->getBlockEntity(p) : nullptr;
+      const auto capturedBe = survival ? world_->getBlockEntity(targetPos)
+                                       : nullptr;
       // Creative destruction has no drops, including the counterpart base of
       // a piston head. Keep setBlock's normal update/removal paths.
-      old.block().playerWillDestroy(*world_, p, old, creative);
+      old.block().playerWillDestroy(*world_, targetPos, old, creative);
       // ServerPlayerGameMode.destroyBlock -> Level.removeBlock(pos, false):
       // creative breaking keeps the water of a waterlogged host.
-      const bool removed = world_->removeBlock(p);
+      const bool removed = world_->removeBlock(targetPos);
       if (survival && removed && !old.isAir()) {
-        ItemStack held = inventory_[selectedSlot_];
-        if (held.empty() && playerEntity_)
-          held = playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
+        ItemStack held = currentHeld();
         if (blockCanHarvestWithTool(old, held)) {
           BlockLootOptions opts;
           opts.tool = &held;
           opts.breaker = playerEntity_.get();
           opts.blockEntity = capturedBe.get();
-          world_->dropBlockLoot(p, old, opts);
+          world_->dropBlockLoot(targetPos, old, opts);
+        }
+        if (old.block().metadata().hardness > 0.0f && !held.empty() &&
+            held.item() && held.item()->isDamageable()) {
+          const ItemBehaviorKind bk = held.item()->behavior();
+          int toolDamage = 0;
+          if (bk == ItemBehaviorKind::Pickaxe || bk == ItemBehaviorKind::Axe ||
+              bk == ItemBehaviorKind::Shovel || bk == ItemBehaviorKind::Hoe ||
+              bk == ItemBehaviorKind::Shears) {
+            toolDamage = 1;
+          } else if (bk == ItemBehaviorKind::Sword ||
+                     bk == ItemBehaviorKind::Spear) {
+            toolDamage = 2;
+          }
+          if (toolDamage > 0) {
+            ItemStack damaged = held;
+            damaged.hurtAndBreak(toolDamage, false);
+            if (!inventory_[selectedSlot_].empty())
+              setSlot(selectedSlot_, std::move(damaged));
+            else if (playerEntity_)
+              playerEntity_->setItemSlot(EquipmentSlot::MainHand,
+                                         std::move(damaged));
+          }
         }
         if (isGuardedByPiglins(old)) {
           PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
+        }
+      }
+    };
+
+    if (canInteract(p) && !spectator) {
+      const auto old = world_->getBlock(p);
+      if (action == 0) {
+        if (creative) {
+          isDestroyingBlock_ = false;
+          destroyBlockNow(p, old);
+        } else {
+          const float hardness = old.block().metadata().hardness;
+          if (old.isAir() || hardness < 0.0f) {
+            isDestroyingBlock_ = false;
+          } else {
+            const float progress = destroyProgress(old, currentHeld());
+            if (progress >= 1.0f) {
+              isDestroyingBlock_ = false;
+              destroyBlockNow(p, old);
+            } else {
+              isDestroyingBlock_ = true;
+              destroyPos_ = p;
+              destroyStartTick_ = world_->gameTime();
+            }
+          }
+        }
+      } else if (action == 1) {
+        isDestroyingBlock_ = false;
+      } else if (action == 2 && survival && isDestroyingBlock_ &&
+                 p == destroyPos_) {
+        isDestroyingBlock_ = false;
+        const float hardness = old.block().metadata().hardness;
+        if (!old.isAir() && hardness >= 0.0f) {
+          const std::int64_t elapsed = std::max<std::int64_t>(
+              0, world_->gameTime() - destroyStartTick_);
+          const float progress = destroyProgress(old, currentHeld());
+          if (static_cast<float>(elapsed + 1) * progress >= 0.7f) {
+            destroyBlockNow(p, old);
+          }
         }
       }
     }
@@ -260,9 +450,11 @@ void Session::playerAction(Reader &in) {
         world_->isChunkLoaded(chunkCoord(position_.x),
                              chunkCoord(position_.z))) {
       int count = action == 3 ? item.count : 1;
-      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, item.id, count);
+      ItemStack dropped = item;
+      dropped.count = count;
+      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(dropped));
       item.count -= count;
-      setSlot(selectedSlot_, item);
+      setSlot(selectedSlot_, item.count > 0 ? std::move(item) : ItemStack{});
     }
   } else if (diagnostic)
     diagnostic("TODO: unsupported player action");
@@ -288,6 +480,7 @@ void Session::useItemOn(Reader &in) {
       canReplaceForPlacement(old, held, hitY, face, true);
   const Pos target = clickedReplaceable ? clicked : clicked.relative(face);
   const bool creativeMode = !playerEntity_ || playerEntity_->creative;
+  bool itemUseFailed = false;
   const auto tryItemUseOn = [&](Pos usePos) -> bool {
     if (held.empty() || !canInteract(usePos))
       return false;
@@ -304,6 +497,8 @@ void Session::useItemOn(Reader &in) {
     params.player = playerEntity_.get();
     ItemStack updatedHeld = held;
     const ItemUseResult res = useItemOnBlock(*world_, updatedHeld, params);
+    if (res.outcome == InteractionOutcome::Fail)
+      itemUseFailed = true;
     if (!res.consumesAction())
       return false;
     if (updatedHeld != held) {
@@ -314,7 +509,11 @@ void Session::useItemOn(Reader &in) {
     return true;
   };
   bool blockConsumed = false;
-  if (canInteract(clicked) && !sneaking_) {
+  // ServerPlayerGameMode.useItemOn: sneaking only bypasses block interaction when
+  // either hand holds an item.
+  const bool suppressBlockUse =
+      sneaking_ && (!inventory_[selectedSlot_].empty() || !inventory_[40].empty());
+  if (canInteract(clicked) && !suppressBlockUse) {
     BlockUseContext useCtx;
     useCtx.playerHorizontalFacing = horizontal(yaw_);
     useCtx.playerYaw = yaw_;
@@ -335,15 +534,29 @@ void Session::useItemOn(Reader &in) {
       if (self->playerEntity_)
         (void)self->playerEntity_->sleepInBedAt(*self->world_, p);
     };
-    blockConsumed = old.block().useItemOn(*world_, clicked, old, useCtx) ||
+    const bool usedItemOn = old.block().useItemOn(*world_, clicked, old, useCtx);
+    if (usedItemOn && old.is(Blocks::COMPOSTER) && !creativeMode &&
+        !held.empty()) {
+      ItemStack nextHeld = held;
+      --nextHeld.count;
+      setSlot(handSlot,
+              nextHeld.count > 0 ? std::move(nextHeld) : ItemStack{});
+    }
+    blockConsumed = usedItemOn ||
                     old.block().useWithoutItem(*world_, clicked, old, useCtx);
   }
+  const Item *heldItemDef = held.empty() ? nullptr : held.item();
+  const bool hasBlockToPlace =
+      heldItemDef && !heldItemDef->primaryBlockName().empty();
   if (blockConsumed) {
     // Handled via Block::useItemOn / Block::useWithoutItem.
   } else if (canInteract(clicked) && tryItemUseOn(clicked)) {
     // Handled via 26.1 Item::useOn (Axe, Shovel, Hoe, Honeycomb, FlintAndSteel,
     // FireCharge, BoneMeal, Minecart, ArmorStand, ItemFrame, EndCrystal,
     // SolidBucket).
+  } else if (itemUseFailed || !hasBlockToPlace) {
+    // Non-block items (or explicit Fail from Item::useOn) do not fall through
+    // into block placement.
   } else if (canInteract(clicked) && !held.empty() && isBucketItem(held.id)) {
     // BucketItem uses server-side raycast on use_item, not block placement.
   } else if (canInteract(clicked) && canInteract(target) && !held.empty() &&
@@ -372,9 +585,11 @@ void Session::useItemOn(Reader &in) {
       if (valid) {
         BlockState state = *placedState;
         const bool selfSpectator = playerEntity_ && playerEntity_->isSpectator();
-        const Aabb player{position_.x - .3,  position_.y,
-                          position_.z - .3,  position_.x + .3,
-                          position_.y + 1.8, position_.z + .3};
+        const Aabb player =
+            playerEntity_
+                ? playerEntity_->boundingBox()
+                : Aabb{position_.x - .3, position_.y, position_.z - .3,
+                       position_.x + .3, position_.y + 1.8, position_.z + .3};
         for (const auto &box : collisionShape(*world_, target, state)) {
           const Aabb placed{target.x + box.x0 / 16, target.y + box.y0 / 16,
                             target.z + box.z0 / 16, target.x + box.x1 / 16,
@@ -391,6 +606,48 @@ void Session::useItemOn(Reader &in) {
           state = applyItemBlockStateComponent(held, state);
           world_->setBlock(target, state, 11);
           state.block().setPlacedBy(*world_, target, state);
+          if (held.components && !held.components->empty() &&
+              isContainerBlockEntityType(blockEntityTypeForBlock(state))) {
+            ensureContainerBlockEntity(*world_, target, state);
+            if (auto cont = world_->containerEntity(target)) {
+              const std::size_t nCopy = std::min(
+                  held.components->containerItems.size(),
+                  static_cast<std::size_t>(cont->containerSize()));
+              for (std::size_t idx = 0; idx < nCopy; ++idx) {
+                if (!held.components->containerItems[idx].empty()) {
+                  cont->setItem(static_cast<int>(idx),
+                                held.components->containerItems[idx]);
+                }
+              }
+              if (held.components->customName &&
+                  !held.components->customName->empty()) {
+                if (!cont->extraNbt) {
+                  cont->extraNbt = std::make_unique<nbt::Tag>();
+                  cont->extraNbt->type = 10;
+                }
+                nbt::Tag cn;
+                cn.type = 8;
+                cn.text = *held.components->customName;
+                cont->extraNbt->compoundOrder.push_back("CustomName");
+                cont->extraNbt->compound["CustomName"] = std::move(cn);
+              }
+              if (auto clIt = held.components->extraComponents.find(
+                      "minecraft:container_loot");
+                  clIt != held.components->extraComponents.end() &&
+                  clIt->second.type == 10) {
+                if (const nbt::Tag *lt = clIt->second.get("loot_table");
+                    lt && lt->type == 8 && !lt->text.empty()) {
+                  std::int64_t seed = 0;
+                  if (const nbt::Tag *sd = clIt->second.get("seed");
+                      sd && sd->type >= 1 && sd->type <= 4) {
+                    seed = sd->number;
+                  }
+                  cont->setLootTable(lt->text, seed);
+                }
+              }
+              cont->setChanged(*world_);
+            }
+          }
           if (!creativeMode) {
             ItemStack nextHeld = held;
             --nextHeld.count;
@@ -609,13 +866,63 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
   sendContainerContent();
 }
 
+void Session::returnItemToInventory(ItemStack stack) {
+  for (int i = 0; i <= 35 && !stack.empty(); ++i) {
+    if (!inventory_[i].empty() && inventory_[i].isSameItemSameComponents(stack) &&
+        inventory_[i].count < inventory_[i].maxStackSize()) {
+      const int add =
+          std::min(stack.count, inventory_[i].maxStackSize() - inventory_[i].count);
+      inventory_[i].count += add;
+      stack.count -= add;
+    }
+  }
+  for (int i = 0; i <= 35 && !stack.empty(); ++i) {
+    if (inventory_[i].empty()) {
+      const int take = std::min(stack.count, stack.maxStackSize());
+      ItemStack placed = stack;
+      placed.count = take;
+      inventory_[i] = std::move(placed);
+      stack.count -= take;
+    }
+  }
+  if (!stack.empty() && world_->isChunkLoaded(chunkCoord(position_.x),
+                                              chunkCoord(position_.z))) {
+    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(stack));
+  }
+}
+
+void Session::sendPlayerInventoryContent() {
+  if (phase_ != Phase::Play)
+    return;
+  Writer out;
+  out.varInt(0);
+  out.varInt(0);
+  out.varInt(46);
+  // Slot 0 = 2x2 crafting output (placeholder; TODO: crafting recipe matching).
+  stack(out, ItemStack{});
+  for (int i = 0; i < 4; ++i)
+    stack(out, craftingGrid_[static_cast<std::size_t>(i)]);
+  for (int i = 5; i <= 8; ++i)
+    stack(out, inventory_[39 - (i - 5)]);
+  for (int i = 9; i <= 35; ++i)
+    stack(out, inventory_[i]);
+  for (int i = 0; i <= 8; ++i)
+    stack(out, inventory_[i]);
+  stack(out, inventory_[40]);
+  stack(out, carriedItem_);
+  send("container_set_content", std::move(out));
+}
+
 void Session::closeOpenContainer(bool sendPacket) {
   if (!openContainer_)
     return;
   const int cid = openContainer_->containerId;
   const Pos pos = openContainer_->pos;
   openContainer_.reset();
-  carriedItem_ = {};
+  if (!carriedItem_.empty()) {
+    returnItemToInventory(std::move(carriedItem_));
+    carriedItem_ = {};
+  }
   if (world_->isLoaded(pos)) {
     const BlockState state = world_->getBlock(pos);
     if (isContainerBlockEntityType(blockEntityTypeForBlock(state)))
@@ -661,9 +968,57 @@ void Session::containerClose(Reader &in) {
   const int cid = in.varInt();
   if (!in.empty())
     throw ProtocolError("invalid container_close");
-  if (openContainer_ && cid == openContainer_->containerId)
+  if (openContainer_ && cid == openContainer_->containerId) {
     closeOpenContainer(false);
+  } else if (cid == 0 && !openContainer_) {
+    if (!carriedItem_.empty()) {
+      returnItemToInventory(std::move(carriedItem_));
+      carriedItem_ = {};
+    }
+    for (auto &craftSlot : craftingGrid_) {
+      if (!craftSlot.empty()) {
+        returnItemToInventory(std::move(craftSlot));
+        craftSlot = {};
+      }
+    }
+    invQuickCraftMode_ = -1;
+    invQuickCraftSlots_.clear();
+    syncHeldEquipment();
+    sendPlayerInventoryContent();
+  }
 }
+
+namespace {
+bool canEquipInPlayerArmorSlot(int menuSlot, const ItemStack &st) {
+  if (st.empty())
+    return false;
+  const Item *it = st.item();
+  if (!it)
+    return false;
+  const EquipSlotKind eq = it->equipSlot();
+  switch (menuSlot) {
+  case 5:
+    return eq == EquipSlotKind::Head || st.id == "minecraft:carved_pumpkin" ||
+           it->behavior() == ItemBehaviorKind::PlayerHead;
+  case 6:
+    return eq == EquipSlotKind::Chest;
+  case 7:
+    return eq == EquipSlotKind::Legs;
+  case 8:
+    return eq == EquipSlotKind::Feet;
+  default:
+    return false;
+  }
+}
+
+bool isShulkerBoxItem(const ItemStack &st) {
+  const Item *it = st.item();
+  if (!it || it->primaryBlockName().empty())
+    return false;
+  const Block *b = findBlockByName(it->primaryBlockName());
+  return b && b->isShulkerBox();
+}
+} // namespace
 
 void Session::containerClick(Reader &in) {
   const int cid = in.varInt();
@@ -682,51 +1037,124 @@ void Session::containerClick(Reader &in) {
   if (!in.empty())
     throw ProtocolError("trailing container_click data");
 
-  if (!openContainer_ || cid != openContainer_->containerId)
+  const bool isPlayerInv = (cid == 0 && !openContainer_);
+  if (!isPlayerInv && (!openContainer_ || cid != openContainer_->containerId))
     return;
-  if (!world_->isLoaded(openContainer_->pos)) {
-    closeOpenContainer(true);
-    return;
-  }
-  ResolvedContainerView view =
-      resolveContainerView(*world_, openContainer_->pos, false);
-  if (!view.valid() || view.size() != openContainer_->slotCount) {
-    closeOpenContainer(true);
-    return;
+
+  ResolvedContainerView view;
+  int externalCount = 0;
+  if (!isPlayerInv) {
+    if (!world_->isLoaded(openContainer_->pos)) {
+      closeOpenContainer(true);
+      return;
+    }
+    view = resolveContainerView(*world_, openContainer_->pos, false);
+    if (!view.valid() || view.size() != openContainer_->slotCount) {
+      closeOpenContainer(true);
+      return;
+    }
+    externalCount = openContainer_->slotCount;
   }
 
-  const int n = openContainer_->slotCount;
-  const int totalSlots = n + 36;
+  const int totalSlots = isPlayerInv ? 46 : (externalCount + 36);
   bool containerMutated = false;
+  const bool creativeMode =
+      playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+  int &qcMode = isPlayerInv ? invQuickCraftMode_ : openContainer_->quickCraftMode;
+  int &qcEvent =
+      isPlayerInv ? invQuickCraftEvent_ : openContainer_->quickCraftEvent;
+  std::vector<int> &qcSlots =
+      isPlayerInv ? invQuickCraftSlots_ : openContainer_->quickCraftSlots;
 
   auto getMenuSlot = [&](int menuSlot) -> ItemStack {
-    if (menuSlot >= 0 && menuSlot < n)
+    if (isPlayerInv) {
+      if (menuSlot == 0)
+        return {};
+      if (menuSlot >= 1 && menuSlot <= 4)
+        return craftingGrid_[static_cast<std::size_t>(menuSlot - 1)];
+      if (menuSlot >= 5 && menuSlot <= 8)
+        return inventory_[39 - (menuSlot - 5)];
+      if (menuSlot >= 9 && menuSlot <= 35)
+        return inventory_[menuSlot];
+      if (menuSlot >= 36 && menuSlot <= 44)
+        return inventory_[menuSlot - 36];
+      if (menuSlot == 45)
+        return inventory_[40];
+      return {};
+    }
+    if (menuSlot >= 0 && menuSlot < externalCount)
       return view.getItem(menuSlot);
-    if (menuSlot >= n && menuSlot < n + 27)
-      return inventory_[9 + (menuSlot - n)];
-    if (menuSlot >= n + 27 && menuSlot < totalSlots)
-      return inventory_[menuSlot - (n + 27)];
+    if (menuSlot >= externalCount && menuSlot < externalCount + 27)
+      return inventory_[9 + (menuSlot - externalCount)];
+    if (menuSlot >= externalCount + 27 && menuSlot < totalSlots)
+      return inventory_[menuSlot - (externalCount + 27)];
     return {};
   };
+
   auto setMenuSlot = [&](int menuSlot, const ItemStack &val) {
-    if (menuSlot >= 0 && menuSlot < n) {
+    if (isPlayerInv) {
+      if (menuSlot == 0)
+        return;
+      if (menuSlot >= 1 && menuSlot <= 4)
+        craftingGrid_[static_cast<std::size_t>(menuSlot - 1)] = val;
+      else if (menuSlot >= 5 && menuSlot <= 8)
+        inventory_[39 - (menuSlot - 5)] = val;
+      else if (menuSlot >= 9 && menuSlot <= 35)
+        inventory_[menuSlot] = val;
+      else if (menuSlot >= 36 && menuSlot <= 44)
+        inventory_[menuSlot - 36] = val;
+      else if (menuSlot == 45)
+        inventory_[40] = val;
+      return;
+    }
+    if (menuSlot >= 0 && menuSlot < externalCount) {
       view.setItem(*world_, menuSlot, val);
       containerMutated = true;
-    } else if (menuSlot >= n && menuSlot < n + 27) {
-      inventory_[9 + (menuSlot - n)] = val;
-    } else if (menuSlot >= n + 27 && menuSlot < totalSlots) {
-      inventory_[menuSlot - (n + 27)] = val;
+    } else if (menuSlot >= externalCount && menuSlot < externalCount + 27) {
+      inventory_[9 + (menuSlot - externalCount)] = val;
+    } else if (menuSlot >= externalCount + 27 && menuSlot < totalSlots) {
+      inventory_[menuSlot - (externalCount + 27)] = val;
     }
   };
+
+  auto canPlaceInMenuSlot = [&](int menuSlot, const ItemStack &st) -> bool {
+    if (st.empty())
+      return true;
+    if (isPlayerInv) {
+      if (menuSlot == 0)
+        return false;
+      if (menuSlot >= 5 && menuSlot <= 8)
+        return canEquipInPlayerArmorSlot(menuSlot, st);
+      return true;
+    }
+    if (menuSlot >= 0 && menuSlot < externalCount &&
+        openContainer_->type == BlockEntityType::ShulkerBox &&
+        isShulkerBoxItem(st)) {
+      return false;
+    }
+    return true;
+  };
+
+  auto slotMaxStack = [&](int menuSlot, const ItemStack &st) -> int {
+    if (isPlayerInv && menuSlot >= 5 && menuSlot <= 8)
+      return 1;
+    return st.maxStackSize();
+  };
+
   auto canMerge = [](const ItemStack &a, const ItemStack &b) {
-    return !a.empty() && !b.empty() && a.id == b.id &&
+    return !a.empty() && !b.empty() && a.isSameItemSameComponents(b) &&
            a.count < a.maxStackSize();
   };
+
   auto insertRange = [&](ItemStack &moving, int startSlot, int endExclusive) {
     for (int s = startSlot; s < endExclusive && !moving.empty(); ++s) {
+      if (!canPlaceInMenuSlot(s, moving))
+        continue;
       ItemStack cur = getMenuSlot(s);
-      if (canMerge(cur, moving)) {
-        const int add = std::min(moving.count, cur.maxStackSize() - cur.count);
+      const int maxS = slotMaxStack(s, cur);
+      if (!cur.empty() && cur.isSameItemSameComponents(moving) &&
+          cur.count < maxS) {
+        const int add = std::min(moving.count, maxS - cur.count);
         if (add > 0) {
           cur.count += add;
           moving.count -= add;
@@ -737,9 +1165,19 @@ void Session::containerClick(Reader &in) {
       }
     }
     for (int s = startSlot; s < endExclusive && !moving.empty(); ++s) {
+      if (!canPlaceInMenuSlot(s, moving))
+        continue;
       if (getMenuSlot(s).empty()) {
-        setMenuSlot(s, moving);
-        moving = {};
+        const int maxS = slotMaxStack(s, moving);
+        if (moving.count <= maxS) {
+          setMenuSlot(s, moving);
+          moving = {};
+        } else {
+          ItemStack part = moving;
+          part.count = maxS;
+          moving.count -= maxS;
+          setMenuSlot(s, std::move(part));
+        }
       }
     }
   };
@@ -749,8 +1187,9 @@ void Session::containerClick(Reader &in) {
         world_->isChunkLoaded(chunkCoord(position_.x),
                              chunkCoord(position_.z))) {
       const int dropCount = (buttonNum == 0) ? carriedItem_.count : 1;
-      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, carriedItem_.id,
-                         dropCount);
+      ItemStack drop = carriedItem_;
+      drop.count = dropCount;
+      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
       carriedItem_.count -= dropCount;
       if (carriedItem_.count <= 0)
         carriedItem_ = {};
@@ -758,41 +1197,61 @@ void Session::containerClick(Reader &in) {
       ItemStack slotStack = getMenuSlot(slotNum);
       if (buttonNum == 0) {
         if (carriedItem_.empty()) {
-          carriedItem_ = slotStack;
-          setMenuSlot(slotNum, {});
+          if (!slotStack.empty()) {
+            carriedItem_ = slotStack;
+            setMenuSlot(slotNum, {});
+          }
         } else if (slotStack.empty()) {
-          setMenuSlot(slotNum, carriedItem_);
-          carriedItem_ = {};
-        } else if (canMerge(slotStack, carriedItem_)) {
-          const int add =
-              std::min(carriedItem_.count,
-                       slotStack.maxStackSize() - slotStack.count);
+          if (canPlaceInMenuSlot(slotNum, carriedItem_)) {
+            const int maxS = slotMaxStack(slotNum, carriedItem_);
+            if (carriedItem_.count <= maxS) {
+              setMenuSlot(slotNum, carriedItem_);
+              carriedItem_ = {};
+            } else {
+              ItemStack part = carriedItem_;
+              part.count = maxS;
+              carriedItem_.count -= maxS;
+              setMenuSlot(slotNum, std::move(part));
+            }
+          }
+        } else if (canPlaceInMenuSlot(slotNum, carriedItem_) &&
+                   slotStack.isSameItemSameComponents(carriedItem_) &&
+                   slotStack.count < slotMaxStack(slotNum, slotStack)) {
+          const int maxS = slotMaxStack(slotNum, slotStack);
+          const int add = std::min(carriedItem_.count, maxS - slotStack.count);
           slotStack.count += add;
           carriedItem_.count -= add;
           if (carriedItem_.count <= 0)
             carriedItem_ = {};
           setMenuSlot(slotNum, slotStack);
-        } else {
+        } else if (canPlaceInMenuSlot(slotNum, carriedItem_) &&
+                   carriedItem_.count <= slotMaxStack(slotNum, carriedItem_)) {
           setMenuSlot(slotNum, carriedItem_);
           carriedItem_ = slotStack;
         }
       } else if (buttonNum == 1) {
         if (carriedItem_.empty() && !slotStack.empty()) {
           const int take = (slotStack.count + 1) / 2;
-          carriedItem_ = itemStack(slotStack.id, take);
+          ItemStack split = slotStack;
+          split.count = take;
+          carriedItem_ = std::move(split);
           slotStack.count -= take;
           setMenuSlot(slotNum, slotStack.count > 0 ? slotStack : ItemStack{});
-        } else if (!carriedItem_.empty()) {
+        } else if (!carriedItem_.empty() &&
+                   canPlaceInMenuSlot(slotNum, carriedItem_)) {
           if (slotStack.empty()) {
-            setMenuSlot(slotNum, itemStack(carriedItem_.id, 1));
+            ItemStack single = carriedItem_;
+            single.count = 1;
+            setMenuSlot(slotNum, std::move(single));
             if (--carriedItem_.count <= 0)
               carriedItem_ = {};
-          } else if (canMerge(slotStack, carriedItem_)) {
+          } else if (slotStack.isSameItemSameComponents(carriedItem_) &&
+                     slotStack.count < slotMaxStack(slotNum, slotStack)) {
             slotStack.count += 1;
             setMenuSlot(slotNum, slotStack);
             if (--carriedItem_.count <= 0)
               carriedItem_ = {};
-          } else {
+          } else if (carriedItem_.count <= slotMaxStack(slotNum, carriedItem_)) {
             setMenuSlot(slotNum, carriedItem_);
             carriedItem_ = slotStack;
           }
@@ -802,12 +1261,39 @@ void Session::containerClick(Reader &in) {
   } else if (input == 1 && slotNum >= 0 && slotNum < totalSlots) { // QUICK_MOVE
     ItemStack moving = getMenuSlot(slotNum);
     if (!moving.empty()) {
-      if (slotNum < n) {
-        insertRange(moving, n, totalSlots);
+      if (isPlayerInv) {
+        if (slotNum == 0) {
+          // TODO: 2x2 inventory crafting output recipe evaluation.
+        } else if ((slotNum >= 1 && slotNum <= 8) || slotNum == 45) {
+          insertRange(moving, 9, 45);
+          setMenuSlot(slotNum, moving);
+        } else {
+          // Try equipping into an empty compatible armor slot first.
+          for (int a = 5; a <= 8 && !moving.empty(); ++a) {
+            if (getMenuSlot(a).empty() && canPlaceInMenuSlot(a, moving)) {
+              ItemStack one = moving;
+              one.count = 1;
+              setMenuSlot(a, std::move(one));
+              --moving.count;
+              if (moving.count <= 0)
+                moving = {};
+            }
+          }
+          if (!moving.empty()) {
+            if (slotNum < 36)
+              insertRange(moving, 36, 45);
+            else
+              insertRange(moving, 9, 36);
+          }
+          setMenuSlot(slotNum, moving);
+        }
       } else {
-        insertRange(moving, 0, n);
+        if (slotNum < externalCount)
+          insertRange(moving, externalCount, totalSlots);
+        else
+          insertRange(moving, 0, externalCount);
+        setMenuSlot(slotNum, moving);
       }
-      setMenuSlot(slotNum, moving);
     }
   } else if (input == 2 && slotNum >= 0 && slotNum < totalSlots) { // SWAP
     const int invIdx =
@@ -817,14 +1303,27 @@ void Session::containerClick(Reader &in) {
     if (invIdx >= 0) {
       ItemStack a = getMenuSlot(slotNum);
       ItemStack b = inventory_[invIdx];
-      inventory_[invIdx] = a;
-      setMenuSlot(slotNum, b);
+      if ((b.empty() ||
+           (canPlaceInMenuSlot(slotNum, b) &&
+            b.count <= slotMaxStack(slotNum, b))) &&
+          (!isPlayerInv || slotNum != 0)) {
+        // Avoid writing to the same backing slot if slotNum maps to invIdx.
+        const int hotbarMenuSlot = isPlayerInv ? (invIdx == 40 ? 45 : 36 + invIdx)
+                                               : (invIdx <= 8 ? externalCount + 27 + invIdx : -1);
+        if (hotbarMenuSlot != slotNum) {
+          inventory_[invIdx] = a;
+          setMenuSlot(slotNum, b);
+        }
+      }
     }
-  } else if (input == 3 && slotNum >= 0 && slotNum < totalSlots &&
-             carriedItem_.empty()) { // CLONE
+  } else if (input == 3 && creativeMode && slotNum >= 0 &&
+             slotNum < totalSlots && carriedItem_.empty()) { // CLONE
     ItemStack s = getMenuSlot(slotNum);
-    if (!s.empty())
-      carriedItem_ = itemStack(s.id, s.maxStackSize());
+    if (!s.empty()) {
+      ItemStack cloned = s;
+      cloned.count = cloned.maxStackSize();
+      carriedItem_ = std::move(cloned);
+    }
   } else if (input == 4 && slotNum >= 0 && slotNum < totalSlots &&
              carriedItem_.empty()) { // THROW
     ItemStack s = getMenuSlot(slotNum);
@@ -832,29 +1331,36 @@ void Session::containerClick(Reader &in) {
         world_->isChunkLoaded(chunkCoord(position_.x),
                              chunkCoord(position_.z))) {
       const int dropCount = (buttonNum == 1) ? s.count : 1;
-      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, s.id, dropCount);
+      ItemStack drop = s;
+      drop.count = dropCount;
+      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
       s.count -= dropCount;
       setMenuSlot(slotNum, s.count > 0 ? s : ItemStack{});
     }
   } else if (input == 5) { // QUICK_CRAFT
     const int header = buttonNum & 3;
     if (header == 0) {
-      openContainer_->quickCraftMode = 1;
-      openContainer_->quickCraftEvent = (buttonNum >> 2) & 3;
-      openContainer_->quickCraftSlots.clear();
-    } else if (header == 1 && openContainer_->quickCraftMode == 1 &&
-               slotNum >= 0 && slotNum < totalSlots) {
-      if (std::find(openContainer_->quickCraftSlots.begin(),
-                    openContainer_->quickCraftSlots.end(),
-                    slotNum) == openContainer_->quickCraftSlots.end())
-        openContainer_->quickCraftSlots.push_back(slotNum);
-    } else if (header == 2 && openContainer_->quickCraftMode == 1) {
-      if (!carriedItem_.empty() && !openContainer_->quickCraftSlots.empty()) {
+      qcMode = 1;
+      qcEvent = (buttonNum >> 2) & 3;
+      qcSlots.clear();
+    } else if (header == 1 && qcMode == 1 && slotNum >= 0 &&
+               slotNum < totalSlots) {
+      if (std::find(qcSlots.begin(), qcSlots.end(), slotNum) == qcSlots.end())
+        qcSlots.push_back(slotNum);
+    } else if (header == 2 && qcMode == 1) {
+      const bool allowQuickCraft =
+          (qcEvent != 2) || creativeMode;
+      if (allowQuickCraft && !carriedItem_.empty() && !qcSlots.empty()) {
         std::vector<int> eligible;
-        for (int s : openContainer_->quickCraftSlots) {
+        for (int s : qcSlots) {
+          if (!canPlaceInMenuSlot(s, carriedItem_))
+            continue;
           ItemStack cur = getMenuSlot(s);
-          if (cur.empty() || canMerge(cur, carriedItem_))
+          if (cur.empty() ||
+              (canMerge(cur, carriedItem_) &&
+               cur.count < slotMaxStack(s, cur))) {
             eligible.push_back(s);
+          }
         }
         if (!eligible.empty()) {
           const int count = static_cast<int>(eligible.size());
@@ -862,40 +1368,41 @@ void Session::containerClick(Reader &in) {
             if (carriedItem_.empty())
               break;
             int add = 0;
-            if (openContainer_->quickCraftEvent == 0)
+            if (qcEvent == 0)
               add = std::max(1, carriedItem_.count / count);
-            else if (openContainer_->quickCraftEvent == 1)
+            else if (qcEvent == 1)
               add = 1;
             else
               add = carriedItem_.maxStackSize();
             ItemStack cur = getMenuSlot(s);
-            const int cap = cur.empty() ? carriedItem_.maxStackSize()
-                                        : cur.maxStackSize() - cur.count;
+            const int maxS = slotMaxStack(s, carriedItem_);
+            const int cap = cur.empty() ? maxS : maxS - cur.count;
             const int place =
-                openContainer_->quickCraftEvent == 2
-                    ? cap
-                    : std::min({add, cap, carriedItem_.count});
+                qcEvent == 2 ? cap : std::min({add, cap, carriedItem_.count});
             if (place > 0) {
-              setMenuSlot(s, itemStack(carriedItem_.id,
-                                       (cur.empty() ? 0 : cur.count) + place));
-              if (openContainer_->quickCraftEvent != 2)
+              ItemStack placed = carriedItem_;
+              placed.count = (cur.empty() ? 0 : cur.count) + place;
+              setMenuSlot(s, std::move(placed));
+              if (qcEvent != 2)
                 carriedItem_.count -= place;
             }
           }
-          if (openContainer_->quickCraftEvent == 2 || carriedItem_.count <= 0)
+          if (qcEvent == 2 || carriedItem_.count <= 0)
             carriedItem_ = {};
         }
       }
-      openContainer_->quickCraftMode = -1;
-      openContainer_->quickCraftSlots.clear();
+      qcMode = -1;
+      qcSlots.clear();
     }
   } else if (input == 6 && !carriedItem_.empty()) { // PICKUP_ALL
     for (int pass = 0; pass < 2; ++pass) {
       for (int s = 0;
            s < totalSlots && carriedItem_.count < carriedItem_.maxStackSize();
            ++s) {
+        if (isPlayerInv && s == 0)
+          continue;
         ItemStack cur = getMenuSlot(s);
-        if (cur.empty() || cur.id != carriedItem_.id)
+        if (cur.empty() || !cur.isSameItemSameComponents(carriedItem_))
           continue;
         if (pass == 0 && cur.count == cur.maxStackSize())
           continue;
@@ -908,10 +1415,14 @@ void Session::containerClick(Reader &in) {
     }
   }
 
-  if (containerMutated)
-    view.setChanged(*world_);
   syncHeldEquipment();
-  ++openContainer_->stateId;
-  sendContainerContent();
+  if (isPlayerInv) {
+    sendPlayerInventoryContent();
+  } else {
+    if (containerMutated)
+      view.setChanged(*world_);
+    ++openContainer_->stateId;
+    sendContainerContent();
+  }
 }
 } // namespace redstone::net

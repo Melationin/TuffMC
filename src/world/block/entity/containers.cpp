@@ -1340,6 +1340,50 @@ void barrelTick(World &world, Pos pos, const BlockState &state) {
   }
 }
 
+bool shulkerBoxCanOpen(World &world, Pos pos, const BlockState &state) {
+  const Direction facing = directionFromString(state.getView("facing", "up"));
+  constexpr double eps = 1.0e-6;
+  Aabb box{pos.x + eps, pos.y + eps, pos.z + eps,
+           pos.x + 1.0 - eps, pos.y + 1.0 - eps, pos.z + 1.0 - eps};
+  switch (facing) {
+  case Direction::Down:
+    box.minY = pos.y - 0.5 + eps;
+    box.maxY = pos.y - eps;
+    break;
+  case Direction::Up:
+    box.minY = pos.y + 1.0 + eps;
+    box.maxY = pos.y + 1.5 - eps;
+    break;
+  case Direction::North:
+    box.minZ = pos.z - 0.5 + eps;
+    box.maxZ = pos.z - eps;
+    break;
+  case Direction::South:
+    box.minZ = pos.z + 1.0 + eps;
+    box.maxZ = pos.z + 1.5 - eps;
+    break;
+  case Direction::West:
+    box.minX = pos.x - 0.5 + eps;
+    box.maxX = pos.x - eps;
+    break;
+  case Direction::East:
+    box.minX = pos.x + 1.0 + eps;
+    box.maxX = pos.x + 1.5 - eps;
+    break;
+  }
+  return world.noCollision(box);
+}
+
+void shulkerBoxOnPlace(World &world, Pos pos, const BlockState &state,
+                       const BlockState &, bool) {
+  ensureContainerBlockEntity(world, pos, state);
+}
+
+void shulkerBoxAffectRemoval(World &world, Pos pos, const BlockState &state,
+                             bool) {
+  world.updateNeighbourForOutputSignal(pos, state.block());
+}
+
 void dispenserOnPlace(World &world, Pos pos, const BlockState &state,
                       const BlockState &, bool) {
   ensureContainerBlockEntity(world, pos, state);

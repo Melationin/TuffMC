@@ -5,6 +5,7 @@
 #include "redstone/world/fluid/fluid_flow.hpp"
 #include "redstone/world/item/item_tags.hpp"
 #include "redstone/world/block/random_tick.hpp"
+#include "redstone/world/level/portal.hpp"
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/levelgen/feature.hpp"
 
@@ -563,7 +564,10 @@ ItemUseResult flameUseOn(World &world, const Item &, ItemStack &stack,
     return result;
   }
   const bool soul = canSurviveFireAt(world, rel, true);
-  if (soul || canSurviveFireAt(world, rel, false)) {
+  const bool canLightPortal =
+      !soul && isInPortalDimension(world) &&
+      PortalShape::findEmptyPortalShape(world, rel, PortalAxis::X).has_value();
+  if (soul || canSurviveFireAt(world, rel, false) || canLightPortal) {
     world.setBlock(rel,
                    soul ? Blocks::SOUL_FIRE.defaultState()
                         : Blocks::FIRE.defaultState(),

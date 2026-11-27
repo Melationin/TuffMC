@@ -526,7 +526,6 @@ void testProtocol775LivestockHooks(const std::filesystem::path &protocolDir) {
   };
 
   joinPlayer(session, data, "Rancher");
-  session.setGameMode(0); // survival so feeding decrements stack
   CHECK(session.playerEntity() != nullptr);
 
   auto cow = std::dynamic_pointer_cast<Cow>(createMob(world, "minecraft:cow"));
@@ -539,7 +538,8 @@ void testProtocol775LivestockHooks(const std::filesystem::path &protocolDir) {
   session.tick();
   (void)drainPackets(session);
 
-  // Give player wheat via creative slot packet and switch carried slot to slot 2.
+  // Give player wheat via creative slot packet before switching to survival,
+  // then switch carried slot to slot 2.
   {
     net::Writer cw;
     cw.i16(38); // hotbar slot 2 -> inventory index 2
@@ -549,6 +549,8 @@ void testProtocol775LivestockHooks(const std::filesystem::path &protocolDir) {
     cw.varInt(0);
     session.receive(net::frame(
         data.packet("play", "serverbound", "set_creative_mode_slot"), cw.data));
+
+    session.setGameMode(0); // survival so feeding decrements stack
 
     net::Writer carry;
     carry.i16(2);

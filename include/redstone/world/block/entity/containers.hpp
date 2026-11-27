@@ -94,6 +94,16 @@ struct BarrelBlockEntity final : ContainerBlockEntity {
   }
 };
 
+// 潜影盒方块实体（固定 27 槽）。
+struct ShulkerBoxBlockEntity final : ContainerBlockEntity {
+  explicit ShulkerBoxBlockEntity(Pos pos)
+      : ContainerBlockEntity(BlockEntityType::ShulkerBox, pos, 27) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::ShulkerBox;
+  }
+};
+
 // 发射器/投掷器方块实体（固定 9 槽）。
 struct DispenserBlockEntity final : ContainerBlockEntity {
   explicit DispenserBlockEntity(Pos pos, bool dropper = false)
@@ -201,6 +211,12 @@ void barrelOnPlace(World &world, Pos pos, const BlockState &state,
 void barrelAffectRemoval(World &world, Pos pos, const BlockState &state,
                          bool movedByPiston);
 void barrelTick(World &world, Pos pos, const BlockState &state);
+
+bool shulkerBoxCanOpen(World &world, Pos pos, const BlockState &state);
+void shulkerBoxOnPlace(World &world, Pos pos, const BlockState &state,
+                       const BlockState &oldState, bool movedByPiston);
+void shulkerBoxAffectRemoval(World &world, Pos pos, const BlockState &state,
+                             bool movedByPiston);
 
 void dispenserOnPlace(World &world, Pos pos, const BlockState &state,
                       const BlockState &oldState, bool movedByPiston);

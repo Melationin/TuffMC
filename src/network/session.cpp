@@ -792,13 +792,7 @@ void Session::switchDimension(World &targetWorld, const DimensionStem &stem,
   else
     joinPositionPending_ = true;
 }
-void Session::stack(Writer &out, const ItemStack &item) const {
-  if (item.empty()) {
-    out.varInt(0);
-    return;
-  }
-  out.varInt(item.count);
-  out.varInt(data_.registry.itemId(item.id));
+void Session::writeComponentPatch(Writer &out, const ItemStack &item) const {
   if (!item.components) {
     out.varInt(0);
     out.varInt(0);
@@ -830,15 +824,75 @@ void Session::stack(Writer &out, const ItemStack &item) const {
     nbtText(w, *c.customName);
     encoded.emplace_back(6, std::move(w));
   }
+  if (c.itemName && !c.itemName->empty()) {
+    Writer w;
+    nbtText(w, *c.itemName);
+    encoded.emplace_back(9, std::move(w));
+  }
+  if (!c.enchantments.empty()) {
+    Writer w;
+    std::vector<std::pair<int, int>> pairs;
+    for (const auto &[enchKey, lvl] : c.enchantments) {
+      if (lvl <= 0)
+        continue;
+      const int eid = data_.registry.enchantmentId(enchKey);
+      if (eid >= 0)
+        pairs.emplace_back(eid, lvl);
+    }
+    if (!pairs.empty()) {
+      w.varInt(static_cast<int>(pairs.size()));
+      for (const auto &[eid, lvl] : pairs) {
+        w.varInt(eid);
+        w.varInt(lvl);
+      }
+      encoded.emplace_back(13, std::move(w));
+    }
+  }
   if (c.repairCost) {
     Writer w;
     w.varInt(*c.repairCost);
     encoded.emplace_back(19, std::move(w));
   }
+  if (!c.storedEnchantments.empty()) {
+    Writer w;
+    std::vector<std::pair<int, int>> pairs;
+    for (const auto &[enchKey, lvl] : c.storedEnchantments) {
+      if (lvl <= 0)
+        continue;
+      const int eid = data_.registry.enchantmentId(enchKey);
+      if (eid >= 0)
+        pairs.emplace_back(eid, lvl);
+    }
+    if (!pairs.empty()) {
+      w.varInt(static_cast<int>(pairs.size()));
+      for (const auto &[eid, lvl] : pairs) {
+        w.varInt(eid);
+        w.varInt(lvl);
+      }
+      encoded.emplace_back(42, std::move(w));
+    }
+  }
   if (c.dyedColor) {
     Writer w;
     w.i32(static_cast<std::int32_t>(*c.dyedColor));
     encoded.emplace_back(44, std::move(w));
+  }
+  if (!c.chargedProjectiles.empty()) {
+    Writer w;
+    std::vector<const ItemStack *> nonEmpty;
+    for (const auto &proj : c.chargedProjectiles) {
+      if (!proj.empty())
+        nonEmpty.push_back(&proj);
+    }
+    if (!nonEmpty.empty()) {
+      w.varInt(static_cast<int>(nonEmpty.size()));
+      for (const ItemStack *proj : nonEmpty) {
+        w.varInt(data_.registry.itemId(proj->id));
+        w.varInt(proj->count);
+        writeComponentPatch(w, *proj);
+      }
+      encoded.emplace_back(49, std::move(w));
+    }
   }
   if (!c.potionId.empty()) {
     if (const PotionDef *def = potionByName(c.potionId)) {
@@ -851,12 +905,50 @@ void Session::stack(Writer &out, const ItemStack &item) const {
       encoded.emplace_back(51, std::move(w));
     }
   }
+  if (!c.containerItems.empty()) {
+    Writer w;
+    const std::size_t limit = std::min<std::size_t>(c.containerItems.size(), 256);
+    w.varInt(static_cast<int>(limit));
+    for (std::size_t i = 0; i < limit; ++i) {
+      const ItemStack &sub = c.containerItems[i];
+      if (sub.empty()) {
+        w.bool_(false);
+      } else {
+        w.bool_(true);
+        w.varInt(data_.registry.itemId(sub.id));
+        w.varInt(sub.count);
+        writeComponentPatch(w, sub);
+      }
+    }
+    encoded.emplace_back(75, std::move(w));
+  }
+  if (!c.blockState.empty()) {
+    Writer w;
+    w.varInt(static_cast<int>(c.blockState.size()));
+    for (const auto &[k, v] : c.blockState) {
+      w.string(k);
+      w.string(v);
+    }
+    encoded.emplace_back(76, std::move(w));
+  }
+  // TODO(Batch1): serialize remaining extraComponents (trim, instrument,
+  // banner_patterns, etc.) when full DataComponent STREAM_CODECs are added.
   out.varInt(static_cast<int>(encoded.size()));
   out.varInt(0);
   for (const auto &[cid, w] : encoded) {
     out.varInt(cid);
     out.raw(w.data);
   }
+}
+
+void Session::stack(Writer &out, const ItemStack &item) const {
+  if (item.empty()) {
+    out.varInt(0);
+    return;
+  }
+  out.varInt(item.count);
+  out.varInt(data_.registry.itemId(item.id));
+  writeComponentPatch(out, item);
 }
 void Session::syncHeldEquipment() {
   if (!playerEntity_)
@@ -1000,9 +1092,68 @@ void Session::play(int id, Reader &in) {
     (void)in.bool_();
     if (!in.empty())
       throw ProtocolError("invalid pick");
-    auto item = blockItem(world_->getBlock(p));
-    if (canInteract(p) && !item.empty())
-      setSlot(selectedSlot_, itemStack(item));
+    const std::string itemName = blockItem(world_->getBlock(p));
+    if (canInteract(p) && !itemName.empty()) {
+      const ItemStack wanted = itemStack(itemName);
+      const bool creativeMode =
+          playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+      // Search existing inventory 0..35 first (ServerGamePacketListenerImpl.handlePickItemFromBlock).
+      int foundSlot = -1;
+      for (int i = 0; i <= 35; ++i) {
+        if (!inventory_[i].empty() &&
+            inventory_[i].isSameItemSameComponents(wanted)) {
+          foundSlot = i;
+          break;
+        }
+      }
+      if (foundSlot >= 0 && foundSlot <= 8) {
+        if (foundSlot != selectedSlot_) {
+          selectedSlot_ = foundSlot;
+          syncHeldEquipment();
+          Writer out;
+          out.varInt(selectedSlot_);
+          send("set_held_slot", out);
+        }
+      } else if (foundSlot >= 9 && foundSlot <= 35) {
+        int dstSlot = -1;
+        for (int i = 0; i <= 8; ++i) {
+          if (inventory_[i].empty()) {
+            dstSlot = i;
+            break;
+          }
+        }
+        if (dstSlot < 0)
+          dstSlot = selectedSlot_;
+        ItemStack picked = inventory_[foundSlot];
+        setSlot(foundSlot, inventory_[dstSlot]);
+        setSlot(dstSlot, std::move(picked));
+        if (dstSlot != selectedSlot_) {
+          selectedSlot_ = dstSlot;
+          syncHeldEquipment();
+          Writer out;
+          out.varInt(selectedSlot_);
+          send("set_held_slot", out);
+        }
+      } else if (creativeMode) {
+        int dstSlot = selectedSlot_;
+        if (!inventory_[dstSlot].empty()) {
+          for (int i = 0; i <= 8; ++i) {
+            if (inventory_[i].empty()) {
+              dstSlot = i;
+              break;
+            }
+          }
+        }
+        setSlot(dstSlot, wanted);
+        if (dstSlot != selectedSlot_) {
+          selectedSlot_ = dstSlot;
+          syncHeldEquipment();
+          Writer out;
+          out.varInt(selectedSlot_);
+          send("set_held_slot", out);
+        }
+      }
+    }
   } else if (is("use_item")) {
     useItem(in);
   } else if (is("interact")) {
