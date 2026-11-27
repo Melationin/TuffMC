@@ -6,6 +6,8 @@
 // S-4：World 的 naturalSpawnScratch_ 是指向未完整类型的 unique_ptr，
 // 析构函数在本编译单元定义，因此必须在这里看到完整定义。
 #include "redstone/world/level/spawning/natural_spawner.hpp"
+#include "redstone/world/loot/loot_table_registry.hpp"
+#include "redstone/world/loot/random_sequences.hpp"
 
 #include <iostream>
 #include <set>
@@ -74,7 +76,8 @@ bool decodeGeneratedEntityTags(World &world, std::span<const nbt::Tag> tags,
 } // namespace
 
 World::World(int minY, int maxY, int maxNeighborUpdates)
-    : chunkMap_(std::make_unique<ChunkMap>(this)),
+    : randomSequences_(std::make_shared<RandomSequences>()),
+      chunkMap_(std::make_unique<ChunkMap>(this)),
       entityManager_(std::make_unique<EntitySectionManager>(this)), minY_(minY),
       maxY_(maxY), maxUpdates_(maxNeighborUpdates),
       tickQueue_(std::make_unique<BlockTickQueue>()),
@@ -319,6 +322,9 @@ World::World(World &&other) noexcept
       randomTickStats(other.randomTickStats),
       blockTags_(std::move(other.blockTags_)),
       blockTagRevision_(other.blockTagRevision_),
+      lootTables_(std::move(other.lootTables_)),
+      randomSequences_(std::move(other.randomSequences_)),
+      randomSequenceSeedOverride_(other.randomSequenceSeedOverride_),
       blockReadCache_(std::move(other.blockReadCache_)),
       chunkMap_(std::move(other.chunkMap_)),
       randomTickingChunks_(std::move(other.randomTickingChunks_)),
@@ -395,6 +401,30 @@ BlockTagRegistry::ReloadResult World::reloadBlockTags(const std::vector<std::fil
 }
 std::optional<bool> World::hasBlockTag(const BlockState &state, std::string_view tag) const {
   return blockTags_ ? blockTags_->contains(tag, state.nameView()) : blockHasTag(state, tag);
+}
+
+const LootTableRegistry &World::lootTables() const {
+  return lootTables_ ? *lootTables_ : defaultLootTableRegistry();
+}
+
+void World::setLootTables(std::shared_ptr<const LootTableRegistry> registry) {
+  lootTables_ = std::move(registry);
+}
+
+bool World::reloadLootTables(const std::vector<std::filesystem::path> &packs,
+                             std::vector<std::string> *outErrors) {
+  auto next = std::make_shared<LootTableRegistry>();
+  const bool ok = next->load(discoverDefaultLootDirectory(), packs);
+  if (outErrors)
+    *outErrors = next->diagnostics().errors;
+  if (ok)
+    lootTables_ = std::move(next);
+  return ok;
+}
+
+void World::setRandomSequences(std::shared_ptr<RandomSequences> sequences) {
+  randomSequences_ =
+      sequences ? std::move(sequences) : std::make_shared<RandomSequences>();
 }
 
 

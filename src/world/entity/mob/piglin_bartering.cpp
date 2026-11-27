@@ -5,82 +5,45 @@
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/level/engine_types.hpp"
+#include "redstone/world/level/engine.hpp"
+#include "redstone/world/loot/loot_context.hpp"
+#include "redstone/world/loot/loot_table.hpp"
+#include "redstone/world/loot/loot_table_registry.hpp"
 
-#include <array>
+#include <stdexcept>
 #include <string_view>
 
 namespace redstone {
 namespace {
 
-struct BarterEntry {
-  int weight;
-  ItemStack (*make)(Random &);
-};
-
-int uniformCount(Random &random, int minInclusive, int maxInclusive) {
-  return minInclusive + random.nextInt(maxInclusive - minInclusive + 1);
-}
-
-ItemStack makeSoulSpeedBook(Random &random) {
-  ItemComponentData data;
-  data.storedEnchantments["minecraft:soul_speed"] = random.nextInt(3) + 1;
-  return withItemComponents(itemStack("minecraft:enchanted_book", 1),
-                            std::move(data));
-}
-
-ItemStack makeSoulSpeedBoots(Random &random) {
-  return withItemEnchantment(itemStack("minecraft:iron_boots", 1),
-                             "minecraft:soul_speed", random.nextInt(3) + 1);
-}
-
-ItemStack makePotion(std::string_view itemId, std::string_view potionId) {
-  ItemComponentData data;
-  data.potionId = std::string(potionId);
-  return withItemComponents(itemStack(std::string(itemId), 1), std::move(data));
-}
-
-template <int MinCount, int MaxCount>
-ItemStack makeSimpleItem(Random &random, std::string_view itemId) {
-  const int count =
-      (MinCount == MaxCount) ? MinCount : uniformCount(random, MinCount, MaxCount);
-  return itemStack(std::string(itemId), count);
-}
-
-constexpr std::array<BarterEntry, 19> kBarterTable{{
-    {5, &makeSoulSpeedBook},
-    {8, &makeSoulSpeedBoots},
-    {8, [](Random &) { return makePotion("minecraft:potion", "minecraft:fire_resistance"); }},
-    {8, [](Random &) { return makePotion("minecraft:splash_potion", "minecraft:fire_resistance"); }},
-    {10, [](Random &) { return makePotion("minecraft:potion", "minecraft:water"); }},
-    {10, [](Random &r) { return makeSimpleItem<10, 36>(r, "minecraft:iron_nugget"); }},
-    {10, [](Random &r) { return makeSimpleItem<2, 4>(r, "minecraft:ender_pearl"); }},
-    {10, [](Random &r) { return makeSimpleItem<1, 1>(r, "minecraft:dried_ghast"); }},
-    {20, [](Random &r) { return makeSimpleItem<3, 9>(r, "minecraft:string"); }},
-    {20, [](Random &r) { return makeSimpleItem<5, 12>(r, "minecraft:quartz"); }},
-    {40, [](Random &r) { return makeSimpleItem<1, 1>(r, "minecraft:obsidian"); }},
-    {40, [](Random &r) { return makeSimpleItem<1, 3>(r, "minecraft:crying_obsidian"); }},
-    {40, [](Random &r) { return makeSimpleItem<1, 1>(r, "minecraft:fire_charge"); }},
-    {40, [](Random &r) { return makeSimpleItem<2, 4>(r, "minecraft:leather"); }},
-    {40, [](Random &r) { return makeSimpleItem<2, 8>(r, "minecraft:soul_sand"); }},
-    {40, [](Random &r) { return makeSimpleItem<2, 8>(r, "minecraft:nether_brick"); }},
-    {40, [](Random &r) { return makeSimpleItem<6, 12>(r, "minecraft:spectral_arrow"); }},
-    {40, [](Random &r) { return makeSimpleItem<8, 16>(r, "minecraft:gravel"); }},
-    {40, [](Random &r) { return makeSimpleItem<8, 16>(r, "minecraft:blackstone"); }},
-}};
-
-constexpr int kTotalBarterWeight = 469;
+constexpr std::string_view kPiglinBarteringTableId =
+    "minecraft:gameplay/piglin_bartering";
 
 } // namespace
 
 ItemStack rollPiglinBarterLoot(Random &random) {
-  int pick = random.nextInt(kTotalBarterWeight);
-  for (const BarterEntry &entry : kBarterTable) {
-    pick -= entry.weight;
-    if (pick < 0)
-      return entry.make(random);
+  const LootTable *table =
+      defaultLootTableRegistry().find(kPiglinBarteringTableId);
+  if (!table) {
+    throw std::runtime_error(
+        "missing default loot table: minecraft:gameplay/piglin_bartering");
   }
-  return itemStack("minecraft:blackstone", 8);
+  LootParams params;
+  params.legacyRandom = &random;
+  const std::vector<ItemStack> items = table->getRandomItems(params);
+  return items.empty() ? ItemStack{} : items.front();
+}
+
+std::vector<ItemStack> rollPiglinBarterLoot(World &world, Entity *piglin) {
+  const LootTable *table = world.lootTables().find(kPiglinBarteringTableId);
+  if (!table) {
+    throw std::runtime_error(
+        "missing loot table: minecraft:gameplay/piglin_bartering");
+  }
+  LootParams params;
+  params.world = &world;
+  params.thisEntity = piglin;
+  return table->getRandomItems(params);
 }
 
 bool isPiglinBarterCurrency(const ItemStack &stack) {

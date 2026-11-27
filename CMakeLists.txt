@@ -204,6 +204,11 @@ add_library(redstone_core
   src/world/level/spawning/mobs_at.cpp
   src/world/level/spawning/natural_spawner.cpp
   src/world/level/spawning/custom_spawners.cpp
+  src/world/loot/random_sequences.cpp
+  src/world/loot/loot_context.cpp
+  src/world/loot/number_provider.cpp
+  src/world/loot/loot_table.cpp
+  src/world/loot/loot_table_registry.cpp
   src/world/chunk/litematic.cpp
   src/commands/command.cpp
   vendor/lz4/lz4.c
@@ -412,7 +417,7 @@ if(BUILD_TESTING)
       --faces "${CMAKE_CURRENT_SOURCE_DIR}/assets/light26_1/block_light_faces.tsv"
       --faces-source "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_occlusion.inc")
   endif()
-  foreach(name dimension poi portal engine fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity player_spatial_grid item piston block_entity block_behaviours storage litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement pathfinder ai_framework mob_ai livestock_ai overworld_mobs_o1 overworld_mobs_o2 overworld_mobs_o3 nether_mobs piglin_ai end_mobs villager_ai redstone_components containers item_registry item_use item_behaviors entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt section_cache)
+  foreach(name dimension poi portal engine fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity player_spatial_grid item piston block_entity block_behaviours storage litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement pathfinder ai_framework mob_ai livestock_ai overworld_mobs_o1 overworld_mobs_o2 overworld_mobs_o3 nether_mobs piglin_ai end_mobs villager_ai redstone_components containers item_registry item_use item_behaviors entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt section_cache loot)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}_tests.cpp")
       add_executable(${name}_tests tests/${name}_tests.cpp)
       target_link_libraries(${name}_tests PRIVATE redstone_core redstone_allocator)

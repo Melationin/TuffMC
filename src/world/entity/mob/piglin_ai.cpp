@@ -1992,7 +1992,7 @@ void PiglinAi::stopHoldingOffHandItem(World &world, Piglin &body,
   if (body.isAdult()) {
     const bool barterCurrency = isPiglinBarterCurrency(stack);
     if (barteringEnabled && barterCurrency) {
-      throwItems(world, body, {rollPiglinBarterLoot(world.random)});
+      throwItems(world, body, rollPiglinBarterLoot(world, &body));
     } else if (!barterCurrency) {
       const ItemStack equipped = body.equipItemIfPossible(world, stack);
       if (equipped.empty())

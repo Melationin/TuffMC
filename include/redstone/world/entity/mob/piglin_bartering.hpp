@@ -7,15 +7,25 @@
 
 #include "redstone/world/entity/entity_data.hpp"
 
+#include <vector>
+
 namespace redstone {
 
 class BlockState;
+class Entity;
 class Item;
 class LivingEntity;
 class Random;
+class World;
 
-/// 按原版 26.1 `VanillaPiglinBarterLoot`（共 19 项，总权重 469）随机抽取一次猪灵交易产出物品。
+/// 按原版 26.1 战利品表 `minecraft:gameplay/piglin_bartering` 随机抽取一次猪灵交易产出物品
+///（直接传入显式 `Random` 覆盖，保留与早期离线夹具及 `piglin_ai_tests` 兼容的入口）。
 ItemStack rollPiglinBarterLoot(Random &random);
+
+/// 按原版 26.1 `PiglinAi.getBarterResponseItems` 从 `world.lootTables()` 评估
+/// `minecraft:gameplay/piglin_bartering`（使用 `world.randomSequences()` 确定性随机序列）。
+std::vector<ItemStack> rollPiglinBarterLoot(World &world,
+                                            Entity *piglin = nullptr);
 
 /// 是否为猪灵以物易物通货（`minecraft:gold_ingot`）。
 bool isPiglinBarterCurrency(const ItemStack &stack);

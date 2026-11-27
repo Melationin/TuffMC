@@ -18,6 +18,8 @@ namespace worldgen {
 class ChunkGenerator;
 class WorldgenRegistries;
 } // namespace worldgen
+class LootTableRegistry;
+class RandomSequences;
 
 // 单个维度在运行时的完整上下文，对应原版的 ServerLevel + LevelChunk 缓存。
 // 存在原因：每个维度拥有独立的 World 模拟核心、region 目录、WorldChunkManager、加载票与派生种子，
@@ -60,7 +62,7 @@ struct ServerWorldOptions {
 // 必须在服务器层面统一推进各维度刻循环、排空异步任务、处理跨维度传送门转移并在关服时一致性落盘。
 class ServerWorldSet {
 public:
-  ServerWorldSet() = default;
+  ServerWorldSet();
   ~ServerWorldSet() noexcept;
   ServerWorldSet(const ServerWorldSet &) = delete;
   ServerWorldSet &operator=(const ServerWorldSet &) = delete;
@@ -113,6 +115,11 @@ public:
   const std::shared_ptr<PeriodicCleanupManager> &cleanupManager() const noexcept {
     return cleanupManager_;
   }
+  RandomSequences &randomSequences() noexcept { return *randomSequences_; }
+  const RandomSequences &randomSequences() const noexcept {
+    return *randomSequences_;
+  }
+  const LootTableRegistry &lootTables() const;
 
 private:
   std::filesystem::path worldDir_;
@@ -123,6 +130,8 @@ private:
       std::make_shared<PeriodicCleanupManager>();
   // 生成器持有该注册表的引用，必须比 levels_ 活得久（声明在前、析构在后）。
   std::shared_ptr<const worldgen::WorldgenRegistries> worldgenRegistries_;
+  std::shared_ptr<RandomSequences> randomSequences_;
+  std::shared_ptr<const LootTableRegistry> lootTables_;
   std::vector<std::unique_ptr<DimensionLevel>> levels_;
   PlayerPortalTransferHandler playerPortalTransferHandler_;
 };

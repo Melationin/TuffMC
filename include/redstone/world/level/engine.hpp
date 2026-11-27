@@ -17,6 +17,8 @@
 namespace redstone {
 
 struct DamageSource;
+class LootTableRegistry;
+class RandomSequences;
 
 // 对应 26.1 `Biome.Precipitation`。
 enum class Precipitation : std::uint8_t { None = 0, Rain = 1, Snow = 2 };
@@ -73,6 +75,26 @@ public:
   const BlockTagRegistry *customBlockTags() const { return blockTags_.get(); }
   bool hasCustomBlockTags() const noexcept { return blockTags_ != nullptr; }
   std::uint64_t blockTagRevision() const { return blockTagRevision_; }
+
+  // 26.1 战利品表注册表与命名随机序列（LT-1）：
+  // 默认自动接入全量 1,326 张 `assets/loot26_1/` 战利品表，支持 `--data-pack` 叠加覆盖。
+  const LootTableRegistry &lootTables() const;
+  void setLootTables(std::shared_ptr<const LootTableRegistry> registry);
+  bool reloadLootTables(const std::vector<std::filesystem::path> &packs,
+                        std::vector<std::string> *outErrors = nullptr);
+  RandomSequences &randomSequences() noexcept { return *randomSequences_; }
+  const RandomSequences &randomSequences() const noexcept {
+    return *randomSequences_;
+  }
+  void setRandomSequences(std::shared_ptr<RandomSequences> sequences);
+  void setRandomSequenceSeedOverride(
+      std::optional<std::int64_t> seedOverride) noexcept {
+    randomSequenceSeedOverride_ = seedOverride;
+  }
+  std::int64_t randomSequenceSeed() const noexcept {
+    return randomSequenceSeedOverride_.value_or(
+        static_cast<std::int64_t>(seed));
+  }
   // 可选启用的后台光照接管（L-1）。当前生产服务端默认关闭；尚未实现完整光照传播与协议级光照快照。
   void enableLighting(LightWorkerOptions options = {});
   void disableLighting();
@@ -816,6 +838,9 @@ public:
 private:
   std::shared_ptr<const BlockTagRegistry> blockTags_;
   std::uint64_t blockTagRevision_ = 0;
+  std::shared_ptr<const LootTableRegistry> lootTables_;
+  std::shared_ptr<RandomSequences> randomSequences_;
+  std::optional<std::int64_t> randomSequenceSeedOverride_;
   struct Update {
     enum class Kind { Simple, Full, Multi, Shape } kind;
     Pos pos;

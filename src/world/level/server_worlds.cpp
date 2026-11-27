@@ -4,6 +4,8 @@
 #include "redstone/world/level/portal.hpp"
 #include "redstone/world/levelgen/generator_factory.hpp"
 #include "redstone/world/levelgen/noise_router.hpp"
+#include "redstone/world/loot/loot_table_registry.hpp"
+#include "redstone/world/loot/random_sequences.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -89,6 +91,9 @@ int overworldSkyDarkenForTicks(std::int64_t totalTicks) noexcept {
   return std::clamp(static_cast<int>(15.0f - skyLightLevel), 0, 11);
 }
 
+ServerWorldSet::ServerWorldSet()
+    : randomSequences_(std::make_shared<RandomSequences>()) {}
+
 ServerWorldSet::~ServerWorldSet() noexcept = default;
 
 ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
@@ -96,11 +101,24 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
   ServerWorldSet set;
   set.worldDir_ = worldDir;
   set.metadata_ = loadWorldMetadata(worldDir);
+  set.randomSequences_ = std::make_shared<RandomSequences>(
+      RandomSequences::load(randomSequencesPath(worldDir)));
   set.packSelection_ =
       selectWorldDataPacks(worldDir, set.metadata_.levelRoot);
   set.blockTagPacks_ = set.packSelection_.paths;
   for (const auto &extra : options.extraBlockTagPacks)
     set.blockTagPacks_.push_back(extra);
+
+  if (!set.blockTagPacks_.empty()) {
+    auto lootReg = std::make_shared<LootTableRegistry>();
+    if (!lootReg->load(discoverDefaultLootDirectory(), set.blockTagPacks_)) {
+      std::string msg = "cannot load loot table packs";
+      if (!lootReg->diagnostics().errors.empty())
+        msg += ": " + lootReg->diagnostics().errors.front();
+      throw std::runtime_error(msg);
+    }
+    set.lootTables_ = std::move(lootReg);
+  }
 
   phmap::flat_hash_set<std::string, AnkerlStringHash, std::equal_to<>> filterSet;
   for (const auto &rawId : options.dimensionsFilter)
@@ -124,6 +142,10 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     level->seed = deriveDimensionSeed(
         static_cast<std::uint64_t>(set.metadata_.seed), stem.id);
     level->world->setSeed(level->seed);
+    level->world->setRandomSequences(set.randomSequences_);
+    level->world->setRandomSequenceSeedOverride(set.metadata_.seed);
+    if (set.lootTables_)
+      level->world->setLootTables(set.lootTables_);
     if (set.worldgenRegistries_) {
       level->generator = worldgen::createVanillaChunkGenerator(
           *set.worldgenRegistries_, stem.id, stem.type);
@@ -259,6 +281,10 @@ const DimensionLevel *ServerWorldSet::overworld() const {
   return const_cast<ServerWorldSet *>(this)->overworld();
 }
 
+const LootTableRegistry &ServerWorldSet::lootTables() const {
+  return lootTables_ ? *lootTables_ : defaultLootTableRegistry();
+}
+
 void ServerWorldSet::enableLighting(LightWorkerOptions options) {
   for (const auto &level : levels_) {
     if (level && level->world)
@@ -367,6 +393,8 @@ void ServerWorldSet::saveMetadataAndTickets() {
   saveWorldMetadata(worldDir_, metadata_);
   (void)metadata_.worldClocks.saveIfDirty(
       worldDir_ / "data" / "minecraft" / "world_clocks.dat");
+  if (randomSequences_)
+    (void)randomSequences_->saveIfDirty(randomSequencesPath(worldDir_));
   for (const auto &level : levels_) {
     if (!level || !level->chunkManager)
       continue;
