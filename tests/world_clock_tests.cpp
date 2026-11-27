@@ -1,5 +1,6 @@
 #include "redstone/world/chunk/storage.hpp"
 #include "redstone/core/tick_rate.hpp"
+#include "redstone/world/level/server_worlds.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -307,6 +308,38 @@ int main(int argc, char **argv) {
   check(failedWrite.dirty(), "failed save retains dirty state");
 
   std::filesystem::remove_all(scratch, ignored);
+
+  // Verify ServerWorldSet syncs WorldClocks::Overworld ticks into overworld->world->dayTime().
+  {
+    const auto worldDir = std::filesystem::temp_directory_path() /
+                          "redstone_world_clock_daytime_sync";
+    std::filesystem::remove_all(worldDir, ignored);
+    check(redstone::ensureWorldDirectory(worldDir, 26100),
+          "ensureWorldDirectory for dayTime sync test");
+    redstone::ServerWorldSet sws = redstone::ServerWorldSet::open(worldDir);
+    auto *ow = sws.overworld();
+    check(ow != nullptr && ow->world != nullptr,
+          "ServerWorldSet overworld exists");
+    if (ow && ow->world) {
+      check(ow->world->dayTime() == 0, "initial overworld dayTime is 0");
+      auto st = sws.metadata().worldClocks.state(BuiltinWorldClock::Overworld);
+      st.totalTicks = 6000;
+      sws.metadata().worldClocks.setClock(BuiltinWorldClock::Overworld, st);
+      sws.syncSkyDarken();
+      check(ow->world->dayTime() == 6000,
+            "syncSkyDarken updates overworld dayTime to noon (6000)");
+      check(ow->world->skyDarken == 0, "noon skyDarken is 0");
+
+      st.totalTicks = 18000;
+      sws.metadata().worldClocks.setClock(BuiltinWorldClock::Overworld, st);
+      sws.tick(true, false);
+      check(ow->world->dayTime() == 18001,
+            "tick advances and syncs overworld dayTime to 18001");
+      check(ow->world->skyDarken >= 10, "midnight skyDarken reflects night");
+    }
+    std::filesystem::remove_all(worldDir, ignored);
+  }
+
   if (failures) {
     std::cerr << failures << " world clock test failures\n";
     return 1;

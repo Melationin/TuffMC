@@ -304,10 +304,13 @@ void ServerWorldSet::syncSkyDarken() {
     if (!level || !level->world)
       continue;
     const DimensionTypeSpec &dimType = level->world->dimension();
+    const bool usesOverworldClock =
+        !dimType.hasFixedTime && dimType.defaultClock == "minecraft:overworld";
     const float baseSkyLight =
-        (!dimType.hasFixedTime && dimType.defaultClock == "minecraft:overworld")
-            ? overworldBase
-            : dimType.defaultBaseSkyLightLevel;
+        usesOverworldClock ? overworldBase : dimType.defaultBaseSkyLightLevel;
+    if (usesOverworldClock) {
+      level->world->setDayTime(overworldTicks);
+    }
     level->world->setBaseSkyLightLevel(baseSkyLight);
     level->world->updateSkyBrightness();
   }
@@ -356,6 +359,7 @@ void ServerWorldSet::tick(bool runsNormally, bool tickChunks) {
     }
     level->world->setGameTime(nextTime);
   }
+  syncSkyDarken();
   processPendingPortalTransfers(*this, {}, playerPortalTransferHandler_);
   metadata_.gameTime = nextTime;
   if (const DimensionLevel *ow = overworld(); ow && ow->world) {
