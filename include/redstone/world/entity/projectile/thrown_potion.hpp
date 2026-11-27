@@ -14,7 +14,7 @@ namespace redstone {
 /// 喷溅药水与喷溅水瓶实体（`minecraft:splash_potion`）。
 /// 飞行重力为 0.05，命中方块或实体后对 4x2x4 包围盒内距离平方 `< 16.0` 的生物施加
 /// 按距离线性衰减的状态效果、瞬时治疗/伤害或水敏伤害与灭火效果。
-class ThrownPotion final : public ThrowableItemProjectile {
+class ThrownPotion : public ThrowableItemProjectile {
 public:
   ThrownPotion();
   explicit ThrownPotion(ItemStack stack);
@@ -41,16 +41,29 @@ public:
   void setItem(ItemStack stack);
 
 protected:
+  ThrownPotion(std::string_view typeId, ItemStack stack);
   void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
-
-private:
-  void applySplash(World &world, Entity *directHit);
-  void applyFromItemComponents();
-  void dowseFire(World &world, Pos pos);
+  virtual void onHitPotion(World &world, Entity *directHit);
 
   std::vector<MobEffectInstance> effects_;
   bool isWater_ = false;
+
+private:
+  void applySplash(World &world, Entity *directHit, bool applyWater,
+                   bool applyEffects);
+  void applyFromItemComponents();
+  void dowseFire(World &world, Pos pos);
+};
+
+/// 滞留药水投掷物实体（`minecraft:lingering_potion`），命中后生成区域效果云 `AreaEffectCloud`。
+class ThrownLingeringPotion final : public ThrownPotion {
+public:
+  ThrownLingeringPotion();
+  explicit ThrownLingeringPotion(ItemStack stack);
+
+protected:
+  void onHitPotion(World &world, Entity *directHit) override;
 };
 
 } // namespace redstone

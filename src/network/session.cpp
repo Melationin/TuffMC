@@ -297,6 +297,14 @@ void Session::attachPlayerEntity() {
     syncSlotFromPlayer(39, EquipmentSlot::Head);
   };
   player->onExperienceChanged = [this]() { sendExperience(); };
+  player->onMobEffectAdded = [this](const MobEffectInstance &inst) {
+    if (phase_ == Phase::Play && playerEntity_)
+      sendMobEffectUpdate(options_.playerId, inst);
+  };
+  player->onMobEffectRemoved = [this](MobEffectId id) {
+    if (phase_ == Phase::Play && playerEntity_)
+      sendMobEffectRemove(options_.playerId, id);
+  };
   playerEntity_ = player;
   syncHeldEquipment();
   world_->addEntityWithId(std::move(player), options_.playerId);
@@ -305,6 +313,11 @@ void Session::attachPlayerEntity() {
 void Session::detachPlayerEntity() {
   if (!playerEntity_)
     return;
+  playerEntity_->onItemPickup = {};
+  playerEntity_->onEquipmentChanged = {};
+  playerEntity_->onExperienceChanged = {};
+  playerEntity_->onMobEffectAdded = {};
+  playerEntity_->onMobEffectRemoved = {};
   if (!playerEntity_->isRemoved() && world_) {
     playerEntity_->stopRiding();
     playerEntity_->stopSleeping();
@@ -696,6 +709,7 @@ void Session::finishJoin() {
     setSlot(i, itemStack(initial[i], 64));
   if (options_.spawnPlayerEntity && !playerEntity_)
     attachPlayerEntity();
+  syncPlayerMobEffects();
   out = {};
   out.varInt(pendingTeleportId_);
   positionPacket(out, position_, {}, yaw_, pitch_);
@@ -713,6 +727,7 @@ void Session::finishRespawn() {
   positionPacket(out, position_, respawnMotion_, yaw_, pitch_);
   respawnMotion_ = {};
   send("player_position", out);
+  syncPlayerMobEffects();
   broadcastEntities();
 }
 
@@ -919,14 +934,40 @@ void Session::writeComponentPatch(Writer &out, const ItemStack &item) const {
       encoded.emplace_back(49, std::move(w));
     }
   }
-  if (!c.potionId.empty()) {
-    if (const PotionDef *def = potionByName(c.potionId)) {
+  if (!c.potionId.empty() || c.potionCustomColor ||
+      !c.potionCustomEffects.empty() || c.potionCustomName) {
+    const PotionDef *def =
+        !c.potionId.empty() ? potionByName(c.potionId) : nullptr;
+    if (def || c.potionCustomColor || !c.potionCustomEffects.empty() ||
+        c.potionCustomName) {
       Writer w;
-      w.bool_(true);
-      w.varInt(def->registryId);
-      w.bool_(false);
-      w.varInt(0);
-      w.bool_(false);
+      w.bool_(def != nullptr);
+      if (def)
+        w.varInt(def->registryId);
+      w.bool_(c.potionCustomColor.has_value());
+      if (c.potionCustomColor)
+        w.i32(*c.potionCustomColor);
+      const std::size_t effLimit =
+          std::min<std::size_t>(c.potionCustomEffects.size(), 256);
+      w.varInt(static_cast<int>(effLimit));
+      auto writeDetails = [&](const MobEffectInstance &eff, auto &self) -> void {
+        w.varInt(std::clamp(eff.amplifier, 0, 255));
+        w.varInt(eff.duration);
+        w.bool_(eff.ambient);
+        w.bool_(eff.visible);
+        w.bool_(eff.showIcon);
+        w.bool_(eff.hiddenEffect != nullptr);
+        if (eff.hiddenEffect)
+          self(*eff.hiddenEffect, self);
+      };
+      for (std::size_t i = 0; i < effLimit; ++i) {
+        const MobEffectInstance &eff = c.potionCustomEffects[i];
+        w.varInt(mobEffectRegistryId(eff.effect));
+        writeDetails(eff, writeDetails);
+      }
+      w.bool_(c.potionCustomName.has_value());
+      if (c.potionCustomName)
+        w.string(*c.potionCustomName);
       encoded.emplace_back(51, std::move(w));
     }
   }
@@ -997,6 +1038,44 @@ void Session::sendExperience() {
   out.varInt(playerEntity_->experienceLevel);
   out.varInt(playerEntity_->totalExperience);
   send("set_experience", std::move(out));
+}
+
+void Session::sendMobEffectUpdate(int entityId,
+                                  const MobEffectInstance &effect, bool blend) {
+  if (phase_ != Phase::Play)
+    return;
+  Writer out;
+  out.varInt(entityId);
+  out.varInt(mobEffectRegistryId(effect.effect));
+  out.varInt(effect.amplifier);
+  out.varInt(effect.duration);
+  std::uint8_t flags = 0;
+  if (effect.ambient)
+    flags |= 0x01;
+  if (effect.visible)
+    flags |= 0x02;
+  if (effect.showIcon)
+    flags |= 0x04;
+  if (blend)
+    flags |= 0x08;
+  out.u8(flags);
+  send("update_mob_effect", std::move(out));
+}
+
+void Session::sendMobEffectRemove(int entityId, MobEffectId id) {
+  if (phase_ != Phase::Play)
+    return;
+  Writer out;
+  out.varInt(entityId);
+  out.varInt(mobEffectRegistryId(id));
+  send("remove_mob_effect", std::move(out));
+}
+
+void Session::syncPlayerMobEffects() {
+  if (phase_ != Phase::Play || !playerEntity_)
+    return;
+  for (const auto &[_, inst] : playerEntity_->activeEffects())
+    sendMobEffectUpdate(options_.playerId, inst, false);
 }
 
 void Session::setSlot(int slot, ItemStack item) {

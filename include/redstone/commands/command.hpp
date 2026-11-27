@@ -133,4 +133,5 @@ void registerSummonCommand(Dispatcher &);
 void registerWeatherCommand(Dispatcher &);
 void registerLootCommand(Dispatcher &);
 void registerEnchantCommand(Dispatcher &);
+void registerEffectCommand(Dispatcher &);
 } // namespace redstone::command

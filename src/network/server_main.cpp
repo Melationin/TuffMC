@@ -1561,6 +1561,7 @@ int runServer(int argc, char **argv) {
     command::registerWeatherCommand(commands);
     command::registerLootCommand(commands);
     command::registerEnchantCommand(commands);
+    command::registerEffectCommand(commands);
     TickRateManager tickRate;
     command::Context commandContext;
     commandContext.ticks = &tickRate;

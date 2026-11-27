@@ -702,6 +702,7 @@ const std::vector<std::string_view> &registeredEntityFactoryIds();
 #include "redstone/world/entity/item/primed_tnt.hpp"
 #include "redstone/world/entity/item/falling_block.hpp"
 #include "redstone/world/entity/decorative_entities.hpp"
+#include "redstone/world/entity/area_effect_cloud.hpp"
 #include "redstone/world/entity/projectiles.hpp"
 #include "redstone/world/entity/vehicles.hpp"
 #include "redstone/world/entity/living_entity.hpp"

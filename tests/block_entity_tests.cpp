@@ -23,6 +23,7 @@ using namespace redstone;
 // Compile-time zero-vtable verification across all BlockEntity types.
 static_assert(!std::is_polymorphic_v<BlockEntity>);
 static_assert(!std::is_polymorphic_v<PistonMovingBlockEntity>);
+static_assert(!std::is_polymorphic_v<BrewingStandBlockEntity>);
 static_assert(!std::is_polymorphic_v<ContainerBlockEntity>);
 static_assert(!std::is_polymorphic_v<ChestBlockEntity>);
 static_assert(!std::is_polymorphic_v<BarrelBlockEntity>);
@@ -652,6 +653,23 @@ void testBlockEntityTypeDescHooksAndMetadata() {
   assert(comparatorAnalogOutput(world, analogChestPos,
                                 world.getBlock(analogChestPos),
                                 Direction::North) == 0);
+
+  // BrewingStandBlockEntity descriptor, ticker registration, and BrewTime/Fuel NBT round-trip.
+  const Pos standPos{5, 64, 5};
+  world.setBlock(standPos, Blocks::BREWING_STAND.defaultState(), 3);
+  auto stand = brewingStandEntityAt(world, standPos);
+  assert(stand != nullptr);
+  assert(blockEntityTypeById("minecraft:brewing_stand") == BlockEntityType::BrewingStand);
+  assert(blockEntityTypeDesc(BlockEntityType::BrewingStand).singleMenuTypeId == 11);
+  stand->brewTime = 240;
+  stand->fuel = 17;
+  stand->setItem(3, itemStack("minecraft:nether_wart", 2));
+  const nbt::Tag saved = saveBlockEntityWithId(*stand);
+  auto loadedBe = loadBlockEntityFromNbt(saved, world.getBlock(standPos));
+  auto *loadedStand = blockEntityCast<BrewingStandBlockEntity>(loadedBe.get());
+  assert(loadedStand != nullptr && loadedStand->brewTime == 240 &&
+         loadedStand->fuel == 17 &&
+         loadedStand->brewingIngredient == "minecraft:nether_wart");
 }
 
 } // namespace

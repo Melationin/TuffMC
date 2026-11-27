@@ -1170,14 +1170,12 @@ ItemUseResult milkBucketUse(World &world, const Item &, ItemStack &stack,
 
 ItemUseResult potionUse(World &world, const Item &, ItemStack &stack,
                         const ItemUseParams &params) {
-  const std::string_view pid =
-      (stack.components && !stack.components->potionId.empty())
-          ? std::string_view(stack.components->potionId)
-          : std::string_view("minecraft:water");
-  const PotionDef *def = potionByName(pid);
-  if (params.player && def) {
-    applyPotionEffects(world, *params.player, def->effects, params.player,
-                       params.player, 1.0);
+  if (params.player) {
+    const std::vector<MobEffectInstance> effects = collectPotionEffects(stack);
+    if (!effects.empty()) {
+      applyPotionEffects(world, *params.player, effects, params.player,
+                         params.player, 1.0);
+    }
   }
   consumeOrGiveRemainder(world, stack, params.player, params.creative,
                          "minecraft:glass_bottle");
@@ -1203,11 +1201,20 @@ ItemUseResult splashPotionUse(World &world, const Item &, ItemStack &stack,
   return result;
 }
 
-ItemUseResult lingeringPotionUse(World &, const Item &, ItemStack &,
-                                 const ItemUseParams &) {
-  // TODO: ThrownLingeringPotion / AreaEffectCloud entity.
+ItemUseResult lingeringPotionUse(World &world, const Item &, ItemStack &stack,
+                                 const ItemUseParams &params) {
+  ItemStack single = stack;
+  single.count = 1;
+  auto proj = std::make_shared<ThrownLingeringPotion>(std::move(single));
+  proj->syncDataFields();
+  if (params.player)
+    proj->setOwner(params.player);
+  proj->setPos(params.eyePos);
+  proj->shootFromRotation(world, params.pitch, params.yaw, -20.0f, 0.5f, 1.0f);
+  world.addEntity(std::move(proj));
+  shrinkOne(stack, params.creative);
   ItemUseResult result;
-  result.outcome = InteractionOutcome::Fail;
+  result.outcome = InteractionOutcome::Success;
   return result;
 }
 
@@ -1325,12 +1332,16 @@ std::shared_ptr<AbstractArrow> createArrowForAmmo(const ItemStack &ammo) {
     return std::make_shared<SpectralArrow>();
   }
   auto arrow = std::make_shared<Arrow>();
-  if (ammo.id == "minecraft:tipped_arrow" && ammo.components &&
-      !ammo.components->potionId.empty()) {
-    // TODO: Arrow effectColor & Water/TippedArrow potion metadata sync.
-    if (const PotionDef *def = potionByName(ammo.components->potionId)) {
-      for (const MobEffectInstance &eff : def->effects) {
-        if (mobEffectDef(eff.effect).instantaneous) {
+  if (ammo.id == "minecraft:tipped_arrow" && ammo.components) {
+    const bool hasPotionData = !ammo.components->potionId.empty() ||
+                               ammo.components->potionCustomColor.has_value() ||
+                               !ammo.components->potionCustomEffects.empty() ||
+                               ammo.components->potionCustomName.has_value();
+    if (hasPotionData) {
+      arrow->effectColor = potionContentsColor(ammo);
+      const std::vector<MobEffectInstance> effects = collectPotionEffects(ammo);
+      for (const MobEffectInstance &eff : effects) {
+        if (mobEffectDef(eff.effect).instantaneous || eff.isInfiniteDuration()) {
           arrow->addEffect(eff);
         } else {
           arrow->addEffect(MobEffectInstance{
@@ -1338,6 +1349,7 @@ std::shared_ptr<AbstractArrow> createArrowForAmmo(const ItemStack &ammo) {
               eff.ambient, eff.visible, eff.showIcon});
         }
       }
+      arrow->syncDataFields();
     }
   }
   return arrow;

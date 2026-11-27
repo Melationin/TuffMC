@@ -2,6 +2,7 @@
 #include "redstone/world/entity/player.hpp"
 #include "redstone/world/fluid/fluid_flow.hpp"
 #include "redstone/world/item/item.hpp"
+#include "redstone/world/item/potion_brewing.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/loot/loot_table.hpp"
 #include "redstone/world/loot/loot_table_registry.hpp"
@@ -239,24 +240,46 @@ ItemStack consumeDispenseRemainder(World &world, Pos pos, Direction facing,
 }
 
 // Hopper transfer helpers following HopperBlockEntity.java.
+bool canPlaceItemFromFace(const ContainerBlockEntity &dest,
+                          const ItemStack &stack, int slot, Direction from) {
+  if (dest.type == BlockEntityType::BrewingStand) {
+    if (from == Direction::Up) {
+      if (slot != 3)
+        return false;
+    } else if (from == Direction::Down) {
+      if (slot < 0 || slot > 3)
+        return false;
+    } else {
+      if (slot != 0 && slot != 1 && slot != 2 && slot != 4)
+        return false;
+    }
+  }
+  return dest.canPlaceItem(slot, stack);
+}
+
 bool canPlaceItemInContainer(const ResolvedContainerView &container,
                              const ItemStack &stack, int slot, Direction from) {
-  (void)from;
   if (slot < container.first->containerSize())
-    return container.first->canPlaceItem(slot, stack);
+    return canPlaceItemFromFace(*container.first, stack, slot, from);
   return container.second &&
-         container.second->canPlaceItem(slot - container.first->containerSize(),
-                                        stack);
+         canPlaceItemFromFace(*container.second, stack,
+                              slot - container.first->containerSize(), from);
 }
 
 bool canTakeItemFromContainer(const ContainerBlockEntity &dest,
                               const ContainerBlockEntity &src,
                               const ItemStack &stack, int slot, Direction dir) {
   (void)dest;
-  (void)src;
-  (void)stack;
-  (void)slot;
-  (void)dir;
+  if (src.type == BlockEntityType::BrewingStand) {
+    if (dir == Direction::Up)
+      return slot == 3 && stack.id == "minecraft:glass_bottle";
+    if (dir == Direction::Down) {
+      if (slot < 0 || slot > 3)
+        return false;
+      return slot == 3 ? stack.id == "minecraft:glass_bottle" : true;
+    }
+    return slot == 0 || slot == 1 || slot == 2 || slot == 4;
+  }
   return true;
 }
 
@@ -277,10 +300,21 @@ ItemStack tryMoveInItem(World &world, ContainerBlockEntity *source,
   }
 
   if (existing.empty()) {
-    ItemStack copy = stack;
-    dest.setItem(world, slot, copy);
-    stack = {};
-    moved = true;
+    const int maxSlot =
+        (dest.first && dest.first->type == BlockEntityType::BrewingStand &&
+         !dest.second && slot >= 0 && slot <= 2)
+            ? 1
+            : effectiveMaxStack(stack);
+    const int transfer = std::min(stack.count, maxSlot);
+    if (transfer > 0) {
+      ItemStack copy = stack;
+      copy.count = transfer;
+      dest.setItem(world, slot, copy);
+      stack.count -= transfer;
+      if (stack.count <= 0)
+        stack = {};
+      moved = true;
+    }
   } else if (stacksCanMerge(existing, stack)) {
     const int room = effectiveMaxStack(existing) - existing.count;
     const int transfer = std::min(stack.count, room);
@@ -840,6 +874,18 @@ bool ContainerBlockEntity::unpackLootTable(World &world,
 
 bool ContainerBlockEntity::canPlaceItem(int slot,
                                         const ItemStack &stack) const {
+  if (type == BlockEntityType::BrewingStand) {
+    if (slot == 3)
+      return PotionBrewing::isIngredient(stack);
+    if (slot == 4)
+      return PotionBrewing::isBrewingFuel(stack);
+    if (slot >= 0 && slot <= 2) {
+      return (PotionBrewing::isContainer(stack) ||
+              stack.id == "minecraft:glass_bottle") &&
+             getItem(slot).empty();
+    }
+    return false;
+  }
   (void)slot;
   (void)stack;
   return true;
@@ -1043,6 +1089,82 @@ void tickContainerBlockEntities(World &world) {
     if (world.blockTickPositionReady && !world.blockTickPositionReady(pos))
       continue;
     const BlockState state = world.getBlock(pos);
+    if (state.is(Blocks::BREWING_STAND)) {
+      auto stand = std::static_pointer_cast<BrewingStandBlockEntity>(slot.entity);
+      ItemStack fuelStack = stand->getItem(4);
+      if (stand->fuel <= 0 && PotionBrewing::isBrewingFuel(fuelStack)) {
+        stand->fuel = PotionBrewing::kFuelUses;
+        --fuelStack.count;
+        stand->setItem(4, fuelStack.count > 0 ? fuelStack : ItemStack{});
+        stand->setChanged(world);
+      }
+
+      ItemStack ingredient = stand->getItem(3);
+      const bool brewable = [&] {
+        if (ingredient.empty() || !PotionBrewing::isIngredient(ingredient))
+          return false;
+        for (int dest = 0; dest < 3; ++dest) {
+          const ItemStack &bottle = stand->getItem(dest);
+          if (!bottle.empty() && PotionBrewing::hasMix(bottle, ingredient))
+            return true;
+        }
+        return false;
+      }();
+
+      const bool isBrewing = stand->brewTime > 0;
+      if (isBrewing) {
+        --stand->brewTime;
+        if (stand->brewTime == 0 && brewable) {
+          for (int dest = 0; dest < 3; ++dest) {
+            const ItemStack &bottle = stand->getItem(dest);
+            if (!bottle.empty())
+              stand->setItem(dest, PotionBrewing::mix(ingredient, bottle));
+          }
+          const Item *ingItem = ingredient.item();
+          --ingredient.count;
+          if (ingItem && !ingItem->craftingRemainderItem().empty()) {
+            ItemStack remainder =
+                itemStack(std::string(ingItem->craftingRemainderItem()), 1);
+            if (!remainder.empty()) {
+              if (ingredient.count <= 0) {
+                ingredient = std::move(remainder);
+              } else {
+                world.spawnItemAt({pos.x + 0.5, pos.y + 0.5, pos.z + 0.5},
+                                  std::move(remainder));
+              }
+            }
+          }
+          stand->setItem(3, ingredient.count > 0 ? ingredient : ItemStack{});
+        } else if (!brewable || ingredient.id != stand->brewingIngredient) {
+          stand->brewTime = 0;
+        }
+        stand->setChanged(world);
+      } else if (brewable && stand->fuel > 0) {
+        --stand->fuel;
+        stand->brewTime = PotionBrewing::kBrewingTimeTicks;
+        stand->brewingIngredient = ingredient.id;
+        stand->setChanged(world);
+      }
+
+      const std::array<bool, 3> bottleBits{
+          !stand->getItem(0).empty(),
+          !stand->getItem(1).empty(),
+          !stand->getItem(2).empty(),
+      };
+      if (!stand->potionCountInitialized ||
+          bottleBits != stand->lastPotionCount) {
+        stand->potionCountInitialized = true;
+        stand->lastPotionCount = bottleBits;
+        BlockState updated = state;
+        for (int b = 0; b < 3; ++b) {
+          updated = updated.with("has_bottle_" + std::to_string(b),
+                                 bottleBits[b] ? "true" : "false");
+        }
+        if (updated != state)
+          world.setBlock(pos, updated, 2);
+      }
+      continue;
+    }
     if (!state.is(Blocks::HOPPER))
       continue;
 
@@ -2260,6 +2382,16 @@ float composterChance(std::string_view itemId) {
   return lookupComposterChance(itemId);
 }
 
+void brewingStandOnPlace(World &world, Pos pos, const BlockState &state,
+                         const BlockState &, bool) {
+  ensureContainerBlockEntity(world, pos, state);
+}
+
+void brewingStandAffectRemoval(World &world, Pos pos, const BlockState &state,
+                               bool) {
+  world.updateNeighbourForOutputSignal(pos, state.block());
+}
+
 // ---------------------------------------------------------------------------
 // Typed Accessors
 // ---------------------------------------------------------------------------
@@ -2278,6 +2410,11 @@ std::shared_ptr<ChestBlockEntity> chestEntityAt(const World &world, Pos pos) {
 
 std::shared_ptr<BarrelBlockEntity> barrelEntityAt(const World &world, Pos pos) {
   return blockEntityCast<BarrelBlockEntity>(world.containerEntity(pos));
+}
+
+std::shared_ptr<BrewingStandBlockEntity> brewingStandEntityAt(const World &world,
+                                                              Pos pos) {
+  return blockEntityCast<BrewingStandBlockEntity>(world.containerEntity(pos));
 }
 
 } // namespace redstone

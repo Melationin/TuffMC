@@ -1538,4 +1538,231 @@ void registerEnchantCommand(Dispatcher &dispatcher) {
         return runEnchant(context, source, values, strings, values.at("level"));
       };
 }
+
+void registerEffectCommand(Dispatcher &dispatcher) {
+  // 源码对照 `net.minecraft.server.commands.EffectCommands`：
+  // `/effect give <player> <effect> [<seconds>|infinite] [<amplifier>] [<hideParticles>]`
+  // `/effect clear [<player>] [<effect>]`
+  Node &effectRoot = literal(dispatcher.root(), "effect");
+  effectRoot.requirement = [](const Source &source) {
+    return source.permissionLevel >= 2;
+  };
+
+  auto resolvePlayer = [](const Context &context, Source &source,
+                          std::string_view nameToken) -> ServerPlayer * {
+    World *targetWorld = context.world ? context.world : source.world;
+    if (!targetWorld || nameToken.empty())
+      return nullptr;
+    const std::string_view wanted = stripMinecraftPrefix(nameToken);
+    for (Entity *e : targetWorld->players()) {
+      auto *sp = dynamic_cast<ServerPlayer *>(e);
+      if (sp && iequalsAscii(sp->username, wanted))
+        return sp;
+    }
+    return nullptr;
+  };
+
+  auto addEffectArg = [](Node &parent) -> Node & {
+    Node &effArg =
+        argument(parent, "effect", Node::ArgumentKind::Resource, 0);
+    effArg.resourceRegistry = "minecraft:mob_effect";
+    for (int i = 0; i < 40; ++i) {
+      if (const auto id = mobEffectByRegistryId(i))
+        effArg.resourceValues.emplace(std::string(mobEffectDef(*id).name), i);
+    }
+    return effArg;
+  };
+
+  // ---- /effect clear ----
+  Node &clearNode = literal(effectRoot, "clear");
+  clearNode.executes = [resolvePlayer](const Context &context, Source &source,
+                                       const auto &) -> int {
+    ServerPlayer *matched = resolvePlayer(context, source, source.name);
+    if (!matched) {
+      source.failure("argument.entity.notfound.player");
+      return 0;
+    }
+    if (!matched->removeAllEffects()) {
+      source.failure("commands.effect.clear.everything.failed");
+      return 0;
+    }
+    source.success("commands.effect.clear.everything.success.single",
+                   {matched->username}, true);
+    return 1;
+  };
+
+  Node &clearPlayer =
+      argument(clearNode, "player", Node::ArgumentKind::Identifier, 0);
+  clearPlayer.executesWithStrings =
+      [resolvePlayer](const Context &context, Source &source, const auto &,
+                      const auto &strings) -> int {
+    ServerPlayer *matched =
+        resolvePlayer(context, source, strings.at("player"));
+    if (!matched) {
+      source.failure("argument.entity.notfound.player");
+      return 0;
+    }
+    if (!matched->removeAllEffects()) {
+      source.failure("commands.effect.clear.everything.failed");
+      return 0;
+    }
+    source.success("commands.effect.clear.everything.success.single",
+                   {matched->username}, true);
+    return 1;
+  };
+
+  Node &clearEffect = addEffectArg(clearPlayer);
+  clearEffect.executesWithStrings =
+      [resolvePlayer](const Context &context, Source &source,
+                      const auto &values, const auto &strings) -> int {
+    ServerPlayer *matched =
+        resolvePlayer(context, source, strings.at("player"));
+    if (!matched) {
+      source.failure("argument.entity.notfound.player");
+      return 0;
+    }
+    const auto id =
+        mobEffectByRegistryId(static_cast<int>(values.at("effect")));
+    if (!id || !matched->removeEffect(*id)) {
+      source.failure("commands.effect.clear.specific.failed");
+      return 0;
+    }
+    source.success("commands.effect.clear.specific.success.single",
+                   {std::string(mobEffectDef(*id).name), matched->username},
+                   true);
+    return 1;
+  };
+
+  // ---- /effect give ----
+  Node &giveNode = literal(effectRoot, "give");
+  Node &givePlayer =
+      argument(giveNode, "player", Node::ArgumentKind::Identifier, 0);
+  Node &giveEffect = addEffectArg(givePlayer);
+
+  auto runGive = [resolvePlayer](const Context &context, Source &source,
+                                 const std::map<std::string, double> &values,
+                                 const std::map<std::string, std::string> &strings,
+                                 bool infinite, std::optional<double> rawSec,
+                                 std::optional<double> rawAmp,
+                                 std::optional<std::string> hideOpt) -> int {
+    ServerPlayer *matched =
+        resolvePlayer(context, source, strings.at("player"));
+    if (!matched) {
+      source.failure("argument.entity.notfound.player");
+      return 0;
+    }
+    const auto id =
+        mobEffectByRegistryId(static_cast<int>(values.at("effect")));
+    if (!id) {
+      source.failure("commands.effect.give.failed");
+      return 0;
+    }
+    int duration = 0;
+    if (infinite) {
+      duration = MobEffectInstance::kInfiniteDuration;
+    } else if (rawSec) {
+      const double floored = std::floor(*rawSec);
+      if (!std::isfinite(*rawSec) || *rawSec != floored || *rawSec < 1.0 ||
+          *rawSec > 1000000.0) {
+        source.failure("commands.effect.give.failed");
+        return 0;
+      }
+      const int sec = static_cast<int>(floored);
+      duration = mobEffectDef(*id).instantaneous ? sec : sec * 20;
+    } else {
+      duration = mobEffectDef(*id).instantaneous ? 1 : 600;
+    }
+
+    int amplifier = 0;
+    if (rawAmp) {
+      const double floored = std::floor(*rawAmp);
+      if (!std::isfinite(*rawAmp) || *rawAmp != floored || *rawAmp < 0.0 ||
+          *rawAmp > 255.0) {
+        source.failure("commands.effect.give.failed");
+        return 0;
+      }
+      amplifier = static_cast<int>(floored);
+    }
+
+    bool visible = true;
+    if (hideOpt) {
+      const std::string_view token = stripMinecraftPrefix(*hideOpt);
+      if (iequalsAscii(token, "true")) {
+        visible = false;
+      } else if (iequalsAscii(token, "false")) {
+        visible = true;
+      } else {
+        source.failure("commands.effect.give.failed");
+        return 0;
+      }
+    }
+
+    MobEffectInstance inst{*id, duration, amplifier, false, visible, true};
+    if (!matched->addEffect(std::move(inst))) {
+      source.failure("commands.effect.give.failed");
+      return 0;
+    }
+    source.success(
+        "commands.effect.give.success.single",
+        {std::string(mobEffectDef(*id).name), matched->username,
+         std::to_string(duration == MobEffectInstance::kInfiniteDuration
+                            ? -1
+                            : duration / 20)},
+        true);
+    return 1;
+  };
+
+  giveEffect.executesWithStrings =
+      [runGive](const Context &context, Source &source, const auto &values,
+                const auto &strings) {
+        return runGive(context, source, values, strings, false, std::nullopt,
+                       std::nullopt, std::nullopt);
+      };
+
+  auto attachAmpAndHide = [runGive](Node &durationParent, bool isInfinite) {
+    Node &ampArg =
+        argument(durationParent, "amplifier", Node::ArgumentKind::Float, 0.0, 255.0);
+    ampArg.suggestions = {"0", "1", "2"};
+    ampArg.executesWithStrings =
+        [runGive, isInfinite](const Context &context, Source &source,
+                              const auto &values, const auto &strings) {
+          const auto sec = isInfinite ? std::nullopt
+                                      : std::optional<double>(values.at("seconds"));
+          return runGive(context, source, values, strings, isInfinite, sec,
+                         values.at("amplifier"), std::nullopt);
+        };
+
+    Node &hideArg =
+        argument(ampArg, "hideParticles", Node::ArgumentKind::Identifier, 0);
+    hideArg.suggestions = {"true", "false"};
+    hideArg.executesWithStrings =
+        [runGive, isInfinite](const Context &context, Source &source,
+                              const auto &values, const auto &strings) {
+          const auto sec = isInfinite ? std::nullopt
+                                      : std::optional<double>(values.at("seconds"));
+          return runGive(context, source, values, strings, isInfinite, sec,
+                         values.at("amplifier"), strings.at("hideParticles"));
+        };
+  };
+
+  Node &secondsArg =
+      argument(giveEffect, "seconds", Node::ArgumentKind::Float, 1.0, 1000000.0);
+  secondsArg.suggestions = {"30", "60", "120"};
+  secondsArg.executesWithStrings =
+      [runGive](const Context &context, Source &source, const auto &values,
+                const auto &strings) {
+        return runGive(context, source, values, strings, false,
+                       values.at("seconds"), std::nullopt, std::nullopt);
+      };
+  attachAmpAndHide(secondsArg, false);
+
+  Node &infiniteArg = literal(giveEffect, "infinite");
+  infiniteArg.executesWithStrings =
+      [runGive](const Context &context, Source &source, const auto &values,
+                const auto &strings) {
+        return runGive(context, source, values, strings, true, std::nullopt,
+                       std::nullopt, std::nullopt);
+      };
+  attachAmpAndHide(infiniteArg, true);
+}
 } // namespace redstone::command

@@ -224,6 +224,68 @@ ItemStack makePotionStack(std::string_view itemId, std::string_view potionId,
   return withItemComponents(std::move(stack), std::move(comp));
 }
 
+std::vector<MobEffectInstance> collectPotionEffects(const ItemStack &stack) {
+  std::vector<MobEffectInstance> out;
+  if (!stack.components)
+    return out;
+  if (!stack.components->potionId.empty()) {
+    if (const PotionDef *def = potionByName(stack.components->potionId)) {
+      out.insert(out.end(), def->effects.begin(), def->effects.end());
+    }
+  }
+  if (!stack.components->potionCustomEffects.empty()) {
+    out.insert(out.end(), stack.components->potionCustomEffects.begin(),
+               stack.components->potionCustomEffects.end());
+  }
+  return out;
+}
+
+std::optional<std::int32_t>
+potionContentsColorOptional(std::span<const MobEffectInstance> effects) {
+  std::int64_t red = 0;
+  std::int64_t green = 0;
+  std::int64_t blue = 0;
+  std::int64_t totalWeight = 0;
+  for (const MobEffectInstance &eff : effects) {
+    if (!eff.visible)
+      continue;
+    const std::int32_t rgb = mobEffectColor(eff.effect);
+    const std::int64_t weight =
+        static_cast<std::int64_t>(std::max(0, eff.amplifier)) + 1;
+    red += weight * ((rgb >> 16) & 0xFF);
+    green += weight * ((rgb >> 8) & 0xFF);
+    blue += weight * (rgb & 0xFF);
+    totalWeight += weight;
+  }
+  if (totalWeight <= 0)
+    return std::nullopt;
+  const std::uint32_t r = static_cast<std::uint32_t>(red / totalWeight) & 0xFFu;
+  const std::uint32_t g =
+      static_cast<std::uint32_t>(green / totalWeight) & 0xFFu;
+  const std::uint32_t b =
+      static_cast<std::uint32_t>(blue / totalWeight) & 0xFFu;
+  return static_cast<std::int32_t>(0xFF000000u | (r << 16) | (g << 8) | b);
+}
+
+std::int32_t potionContentsColor(const ItemStack &stack) {
+  constexpr std::int32_t kDefaultPotionColor = -13083194; // 0xFF385DC6
+  if (!stack.components)
+    return kDefaultPotionColor;
+  if (stack.components->potionCustomColor)
+    return *stack.components->potionCustomColor;
+  const auto effects = collectPotionEffects(stack);
+  return potionContentsColorOptional(effects).value_or(kDefaultPotionColor);
+}
+
+bool potionIsWaterOnly(const ItemStack &stack) {
+  if (!stack.components)
+    return false;
+  if (!stack.components->potionCustomEffects.empty())
+    return false;
+  return stack.components->potionId == "minecraft:water" ||
+         stack.components->potionId == "water";
+}
+
 void applyPotionEffects(World &world, LivingEntity &target,
                         std::span<const MobEffectInstance> effects,
                         Entity *source, Entity *indirectSource,

@@ -1,4 +1,5 @@
 #include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/mob/slime.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include "redstone/core/shapes.hpp"
@@ -97,6 +98,12 @@ bool shouldApplyPeriodicEffect(MobEffectId id, int duration, int amplifier) {
   case MobEffectId::Wither:
     baseInterval = 40;
     break;
+  case MobEffectId::Hunger:
+  case MobEffectId::Saturation:
+  case MobEffectId::Absorption:
+  case MobEffectId::InstantHealth:
+  case MobEffectId::InstantDamage:
+    return true;
   default:
     return false;
   }
@@ -282,10 +289,16 @@ bool LivingEntity::addEffect(MobEffectInstance instance, Entity *source) {
   if (!canBeAffected(instance.effect))
     return false;
   const MobEffectDef &def = mobEffectDef(instance.effect);
-  if (def.instantaneous) {
+  if (def.instantaneous && !instance.isInfiniteDuration() &&
+      instance.duration <= 1) {
     if (instance.effect == MobEffectId::InstantHealth) {
       if (!isInvertedHealAndHarm())
         heal(static_cast<float>(std::max(4 << instance.amplifier, 0)));
+    } else if (instance.effect == MobEffectId::Saturation) {
+      if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
+        sp->foodData.add(instance.amplifier + 1,
+                         2.0f * static_cast<float>(instance.amplifier + 1));
+      }
     }
     return true;
   }
@@ -293,13 +306,18 @@ bool LivingEntity::addEffect(MobEffectInstance instance, Entity *source) {
   if (it == activeEffects_.end()) {
     const MobEffectId id = instance.effect;
     const int amp = instance.amplifier;
-    activeEffects_.emplace(id, std::move(instance));
+    auto [insertedIt, inserted] =
+        activeEffects_.emplace(id, std::move(instance));
+    (void)inserted;
     addMobEffectAttributeModifiers(id, attributes_, amp);
     refreshDirtyAttributes();
     if (id == MobEffectId::Absorption) {
       setAbsorptionAmount(
           std::max(absorptionAmount_, static_cast<float>(4 * (1 + amp))));
     }
+    updateEffectFlags();
+    if (onMobEffectAdded)
+      onMobEffectAdded(insertedIt->second);
     return true;
   }
   if (it->second.update(instance)) {
@@ -312,6 +330,9 @@ bool LivingEntity::addEffect(MobEffectInstance instance, Entity *source) {
           absorptionAmount_,
           static_cast<float>(4 * (1 + it->second.amplifier))));
     }
+    updateEffectFlags();
+    if (onMobEffectAdded)
+      onMobEffectAdded(it->second);
     return true;
   }
   return false;
@@ -324,16 +345,28 @@ bool LivingEntity::removeEffect(MobEffectId id) {
   activeEffects_.erase(it);
   removeMobEffectAttributeModifiers(id, attributes_);
   refreshDirtyAttributes();
+  updateEffectFlags();
+  if (onMobEffectRemoved)
+    onMobEffectRemoved(id);
   return true;
 }
 
 bool LivingEntity::removeAllEffects() {
   if (activeEffects_.empty())
     return false;
-  for (const auto &[id, _] : activeEffects_)
+  std::vector<MobEffectId> removed;
+  removed.reserve(activeEffects_.size());
+  for (const auto &[id, _] : activeEffects_) {
+    removed.push_back(id);
     removeMobEffectAttributeModifiers(id, attributes_);
+  }
   activeEffects_.clear();
   refreshDirtyAttributes();
+  updateEffectFlags();
+  if (onMobEffectRemoved) {
+    for (MobEffectId id : removed)
+      onMobEffectRemoved(id);
+  }
   return true;
 }
 
@@ -386,7 +419,16 @@ int LivingEntity::armorValue() const {
   return armor;
 }
 
-void LivingEntity::syncDataFields() { Entity::syncDataFields(); }
+void LivingEntity::updateEffectFlags() {
+  setInvisible(hasEffect(MobEffectId::Invisibility));
+  setSharedFlag(kFlagGlowing,
+                hasGlowingTag_ || hasEffect(MobEffectId::Glowing));
+}
+
+void LivingEntity::syncDataFields() {
+  updateEffectFlags();
+  Entity::syncDataFields();
+}
 
 namespace {
 
@@ -871,12 +913,74 @@ void LivingEntity::die(World &world, const DamageSource &source) {
   // TODO(LT-4): Mooshroom/Bogged shearing (mob types not yet modeled) and
   // Charged Creeper skull drops (`minecraft:charged_creeper/*`, requires tracking
   // explosion source as a powered Creeper before `canDropMobsSkull` + drop).
-  if (!isRemoved())
+  if (!isRemoved()) {
     dropAllDeathLoot(world, source);
+    if (hasEffect(MobEffectId::Oozing) && !dynamic_cast<const Slime *>(this)) {
+      const int maxCramming = world.maxEntityCramming;
+      int toSpawn = 2;
+      if (maxCramming >= 1) {
+        int nearbySlimes = 0;
+        for (const Entity *other : world.entitiesIn(boundingBox().inflate(2.0))) {
+          if (other && other != this && other->typeName() == "minecraft:slime") {
+            ++nearbySlimes;
+            if (nearbySlimes >= maxCramming)
+              break;
+          }
+        }
+        toSpawn = std::clamp(maxCramming - nearbySlimes, 0, 2);
+      }
+      for (int i = 0; i < toSpawn; ++i) {
+        auto spawned = createEntityById(
+            world, "minecraft:slime",
+            {position.x, position.y + 0.5, position.z}, false);
+        if (auto *slime = dynamic_cast<Slime *>(spawned.get())) {
+          slime->setSize(2, true);
+          slime->yaw = world.random.nextFloat() * 360.0f;
+          slime->pitch = 0.0f;
+          slime->setYHeadRot(slime->yaw);
+          slime->setOldPosAndRot();
+          world.addEntity(std::move(spawned));
+        }
+      }
+    }
+    if (hasEffect(MobEffectId::Weaving) &&
+        (isPlayer() || world.mobGriefing)) {
+      const int cobwebCount = 2 + world.random.nextInt(2);
+      const Pos origin = blockPosition();
+      std::vector<Pos> placed;
+      placed.reserve(cobwebCount);
+      for (int attempt = 0; attempt < 15 && static_cast<int>(placed.size()) < cobwebCount; ++attempt) {
+        const Pos candidate{
+            origin.x + world.random.nextInt(3) - 1,
+            origin.y + world.random.nextInt(3) - 1,
+            origin.z + world.random.nextInt(3) - 1,
+        };
+        if (std::find(placed.begin(), placed.end(), candidate) != placed.end())
+          continue;
+        const BlockState state = world.getBlock(candidate);
+        if (!state.isAir() && !state.block().metadata().replaceable)
+          continue;
+        const Pos below = candidate.relative(Direction::Down);
+        if (!faceSturdy(world, below, world.getBlock(below), Direction::Up))
+          continue;
+        placed.push_back(candidate);
+      }
+      for (const Pos &p : placed)
+        world.setBlock(p, Blocks::COBWEB.defaultState());
+    }
+    if (hasEffect(MobEffectId::WindCharged)) {
+      const float gustStrength = 3.0f + world.random.nextFloat() * 2.0f;
+      world.explodeTriggerBlock(
+          this,
+          {position.x, position.y + dimensions().height * 0.5, position.z},
+          gustStrength);
+    }
+  }
 }
 
 void LivingEntity::tickEffects(World &world) {
   std::vector<MobEffectId> expired;
+  std::vector<MobEffectId> forceRemoved;
   for (auto &[id, inst] : activeEffects_) {
     if (shouldApplyPeriodicEffect(id, inst.duration, inst.amplifier)) {
       if (id == MobEffectId::Regeneration) {
@@ -887,28 +991,78 @@ void LivingEntity::tickEffects(World &world) {
           hurtServer(world, DamageSource::fromKind(DamageKind::Magic), 1.0f);
       } else if (id == MobEffectId::Wither) {
         hurtServer(world, DamageSource::fromKind(DamageKind::Wither), 1.0f);
+      } else if (id == MobEffectId::Hunger) {
+        if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
+          sp->foodData.addExhaustion(0.005f *
+                                     static_cast<float>(inst.amplifier + 1));
+        }
+      } else if (id == MobEffectId::Saturation) {
+        if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
+          sp->foodData.add(inst.amplifier + 1,
+                           2.0f * static_cast<float>(inst.amplifier + 1));
+        }
+      } else if (id == MobEffectId::Absorption) {
+        if (absorptionAmount_ <= 0.0f)
+          forceRemoved.push_back(id);
+      } else if (id == MobEffectId::InstantHealth) {
+        if (!isInvertedHealAndHarm())
+          heal(static_cast<float>(std::max(4 << inst.amplifier, 0)));
+      } else if (id == MobEffectId::InstantDamage) {
+        if (isInvertedHealAndHarm()) {
+          heal(static_cast<float>(std::max(4 << inst.amplifier, 0)));
+        } else {
+          hurtServer(world, DamageSource::fromKind(DamageKind::Magic),
+                     static_cast<float>(std::max(6 << inst.amplifier, 0)));
+        }
+      } else if (id == MobEffectId::BadOmen || id == MobEffectId::RaidOmen ||
+                 id == MobEffectId::TrialOmen) {
+        // TODO: BadOmen/RaidOmen/TrialOmen raid & trial spawner triggers not modeled.
       }
     }
     const int remaining = inst.tickDownDuration();
     if (!inst.isInfiniteDuration() && remaining <= 0)
       expired.push_back(id);
   }
+  for (MobEffectId id : forceRemoved) {
+    if (std::find(expired.begin(), expired.end(), id) == expired.end())
+      expired.push_back(id);
+  }
+  std::vector<MobEffectId> restoredIds;
+  std::vector<MobEffectId> removedIds;
   for (MobEffectId id : expired) {
     auto it = activeEffects_.find(id);
     if (it == activeEffects_.end())
       continue;
-    if (it->second.hiddenEffect && it->second.hiddenEffect->hasRemainingDuration()) {
+    const bool forceErase =
+        std::find(forceRemoved.begin(), forceRemoved.end(), id) !=
+        forceRemoved.end();
+    if (!forceErase && it->second.hiddenEffect &&
+        it->second.hiddenEffect->hasRemainingDuration()) {
       auto next = std::move(*it->second.hiddenEffect);
       it->second = std::move(next);
       removeMobEffectAttributeModifiers(id, attributes_);
       addMobEffectAttributeModifiers(id, attributes_, it->second.amplifier);
+      restoredIds.push_back(id);
     } else {
       activeEffects_.erase(it);
       removeMobEffectAttributeModifiers(id, attributes_);
+      removedIds.push_back(id);
     }
   }
-  if (!expired.empty())
+  if (!expired.empty()) {
     refreshDirtyAttributes();
+    updateEffectFlags();
+    if (onMobEffectAdded) {
+      for (MobEffectId id : restoredIds) {
+        if (const MobEffectInstance *cur = getEffect(id))
+          onMobEffectAdded(*cur);
+      }
+    }
+    if (onMobEffectRemoved) {
+      for (MobEffectId id : removedIds)
+        onMobEffectRemoved(id);
+    }
+  }
 }
 
 void LivingEntity::refreshDirtyAttributes() {
@@ -1257,8 +1411,8 @@ void LivingEntity::pushEntities(World &world) {
   const int crammingCount = world.pushLivingEntities(
       *this, boundingBox(), applyPush, selfCanReceivePush, selfPassenger,
       selfRoot, position.x, position.z, selfAccX, selfAccZ, anySelfPush);
-  constexpr int kDefaultMaxEntityCramming = 24;
-  if (crammingCount > kDefaultMaxEntityCramming - 1 &&
+  const int maxCramming = world.maxEntityCramming;
+  if (maxCramming >= 1 && crammingCount > maxCramming - 1 &&
       world.random.nextInt(4) == 0) {
     hurtServer(world, DamageSource::fromKind(DamageKind::Cramming), 6.0f);
   }
@@ -1368,6 +1522,45 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
 
   if (!wasBlocked) {
     EnchantmentHelper::doPostAttackEffects(world, *this, source);
+    if (hasEffect(MobEffectId::Infested) && world.random.nextFloat() <= 0.1f) {
+      const int spawnCount = 1 + world.random.nextInt(2);
+      const double rad = kPi / 180.0;
+      const double rx = static_cast<double>(pitch) * rad;
+      const double ry = -static_cast<double>(yaw) * rad;
+      const double cosPitch = std::cos(rx);
+      const Vec3 look{std::sin(ry) * cosPitch, -std::sin(rx),
+                      std::cos(ry) * cosPitch};
+      const double bx = look.x * 0.3;
+      const double by = look.y * 0.45;
+      const double bz = look.z * 0.3;
+      const double halfPi = kPi * 0.5;
+      for (int i = 0; i < spawnCount; ++i) {
+        const double angle =
+            -halfPi + static_cast<double>(world.random.nextFloat()) * kPi;
+        const double ca = std::cos(angle);
+        const double sa = std::sin(angle);
+        auto sf = createEntityById(
+            world, "minecraft:silverfish",
+            {position.x, position.y + dimensions().height * 0.5, position.z},
+            false);
+        if (!sf) {
+          auto m = std::make_shared<Monster>("minecraft:silverfish");
+          m->setPos({position.x, position.y + dimensions().height * 0.5,
+                     position.z});
+          m->oldPosition = m->position;
+          m->ensureAiInitialized();
+          sf = std::move(m);
+        }
+        if (sf) {
+          sf->yaw = world.random.nextFloat() * 360.0f;
+          sf->pitch = 0.0f;
+          sf->setYHeadRot(sf->yaw);
+          sf->setOldPosAndRot();
+          sf->setDeltaMovement({bx * ca + bz * sa, by, -bx * sa + bz * ca});
+          world.addEntity(std::move(sf));
+        }
+      }
+    }
   }
 
   if (isDeadOrDying()) {

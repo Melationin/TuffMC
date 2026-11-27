@@ -49,50 +49,41 @@ bool isCandleBlock(const BlockState &state) noexcept {
 
 } // namespace
 
+ThrownPotion::ThrownPotion(std::string_view typeId, ItemStack stack)
+    : ThrowableItemProjectile(std::string(typeId), std::move(stack)) {
+  applyFromItemComponents();
+}
+
 ThrownPotion::ThrownPotion()
     : ThrowableItemProjectile("minecraft:splash_potion",
                               itemStack("minecraft:splash_potion", 1)) {}
 
 ThrownPotion::ThrownPotion(ItemStack stack)
-    : ThrowableItemProjectile(
-          "minecraft:splash_potion",
-          stack.empty() ? itemStack("minecraft:splash_potion", 1)
-                        : std::move(stack)) {
-  applyFromItemComponents();
-}
+    : ThrownPotion("minecraft:splash_potion",
+                   stack.empty() ? itemStack("minecraft:splash_potion", 1)
+                                 : std::move(stack)) {}
+
+ThrownLingeringPotion::ThrownLingeringPotion()
+    : ThrownPotion("minecraft:lingering_potion",
+                   itemStack("minecraft:lingering_potion", 1)) {}
+
+ThrownLingeringPotion::ThrownLingeringPotion(ItemStack stack)
+    : ThrownPotion("minecraft:lingering_potion",
+                   stack.empty() ? itemStack("minecraft:lingering_potion", 1)
+                                 : std::move(stack)) {}
 
 void ThrownPotion::setItem(ItemStack stack) {
-  item = stack.empty() ? itemStack("minecraft:splash_potion", 1)
-                       : std::move(stack);
+  const std::string_view fallback =
+      typeName() == "minecraft:lingering_potion" ? "minecraft:lingering_potion"
+                                                 : "minecraft:splash_potion";
+  item = stack.empty() ? itemStack(std::string(fallback), 1) : std::move(stack);
   syncDataFields();
   applyFromItemComponents();
 }
 
 void ThrownPotion::applyFromItemComponents() {
-  if (!item.components) {
-    return;
-  }
-  const std::string &pid = item.components->potionId;
-  if (pid.empty()) {
-    return;
-  }
-  if (const PotionDef *def = potionByName(pid)) {
-    if (def->isWater()) {
-      isWater_ = true;
-      effects_.clear();
-    } else {
-      isWater_ = false;
-      effects_.assign(def->effects.begin(), def->effects.end());
-    }
-    return;
-  }
-  if (pid == "minecraft:water" || pid == "water") {
-    isWater_ = true;
-    effects_.clear();
-  } else {
-    isWater_ = false;
-    effects_.clear();
-  }
+  isWater_ = potionIsWaterOnly(item);
+  effects_ = collectPotionEffects(item);
 }
 
 void ThrownPotion::syncDataFields() {
@@ -155,7 +146,8 @@ void ThrownPotion::dowseFire(World &world, Pos pos) {
   }
 }
 
-void ThrownPotion::applySplash(World &world, Entity *directHit) {
+void ThrownPotion::applySplash(World &world, Entity *directHit, bool applyWater,
+                               bool applyEffects) {
   const Aabb effectBox = boundingBox().inflate(4.0, 2.0, 4.0);
   const std::vector<Entity *> candidates = world.entitiesIn(effectBox);
   Entity *owner = getOwner(world);
@@ -173,7 +165,7 @@ void ThrownPotion::applySplash(World &world, Entity *directHit) {
       continue;
     }
 
-    if (isWater_) {
+    if (applyWater && isWater_) {
       if (living->isSensitiveToWater()) {
         living->hurtServer(
             world, DamageSource::fromKind(DamageKind::Drown, owner, this),
@@ -184,7 +176,7 @@ void ThrownPotion::applySplash(World &world, Entity *directHit) {
       }
     }
 
-    if (!effects_.empty() && isAffectedByPotionEntity(*living)) {
+    if (applyEffects && !effects_.empty() && isAffectedByPotionEntity(*living)) {
       const double scale = (candidate == directHit)
                                ? 1.0
                                : (1.0 - std::sqrt(distSqr) / 4.0);
@@ -212,6 +204,39 @@ void ThrownPotion::applySplash(World &world, Entity *directHit) {
   }
 }
 
+void ThrownPotion::onHitPotion(World &world, Entity *directHit) {
+  applySplash(world, directHit, false, true);
+}
+
+void ThrownLingeringPotion::onHitPotion(World &world, Entity *) {
+  if (effects_.empty())
+    return;
+  auto cloud = std::make_shared<AreaEffectCloud>(position);
+  if (Entity *owner = getOwner(world))
+    cloud->setOwner(owner);
+  cloud->setRadius(3.0f);
+  cloud->setRadiusOnUse(-0.5f);
+  cloud->setDuration(AreaEffectCloud::kDefaultLingeringDuration);
+  cloud->setWaitTime(10);
+  cloud->setRadiusPerTick(-cloud->radius() /
+                          static_cast<float>(cloud->duration()));
+  cloud->setPotionDurationScale(0.25f);
+  if (!collectPotionEffects(item).empty()) {
+    cloud->setPotionContents(item);
+  } else {
+    ItemComponentData data;
+    if (item.components) {
+      data.potionId = item.components->potionId;
+      data.potionCustomColor = item.components->potionCustomColor;
+      data.potionCustomName = item.components->potionCustomName;
+    }
+    data.potionCustomEffects = effects_;
+    cloud->setPotionContentsData(std::move(data));
+  }
+  cloud->syncDataFields();
+  world.addEntity(std::move(cloud));
+}
+
 void ThrownPotion::onHitBlock(World &world, const BlockHitResult &hit) {
   ThrowableItemProjectile::onHitBlock(world, hit);
   if (isWater_) {
@@ -223,14 +248,22 @@ void ThrownPotion::onHitBlock(World &world, const BlockHitResult &hit) {
           Direction::East}) {
       dowseFire(world, effectPos.relative(dir));
     }
+    applySplash(world, nullptr, true, false);
   }
-  applySplash(world, nullptr);
+  if (!effects_.empty()) {
+    onHitPotion(world, nullptr);
+  }
   discard();
 }
 
 void ThrownPotion::onHitEntity(World &world, const EntityHitResult &hit) {
   ThrowableItemProjectile::onHitEntity(world, hit);
-  applySplash(world, hit.entity);
+  if (isWater_) {
+    applySplash(world, hit.entity, true, false);
+  }
+  if (!effects_.empty()) {
+    onHitPotion(world, hit.entity);
+  }
   discard();
 }
 

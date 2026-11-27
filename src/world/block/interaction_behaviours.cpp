@@ -599,7 +599,7 @@ void bindInteractionBehaviours(Block &block) {
     i.useWithoutItem = &composterUseWithoutItem;
   } else if (block.isChest() || &block == &Blocks::BARREL ||
              &block == &Blocks::DISPENSER || &block == &Blocks::DROPPER ||
-             &block == &Blocks::HOPPER) {
+             &block == &Blocks::HOPPER || &block == &Blocks::BREWING_STAND) {
     i.useWithoutItem = [](World &, Pos p, const BlockState &s,
                           const BlockUseContext &ctx) {
       if (ctx.openContainer)

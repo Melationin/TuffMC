@@ -904,6 +904,9 @@ void bindBlockBehaviours(Block &block) {
     b.onPlace = &hopperOnPlace;
     b.affectNeighborsAfterRemoval = &hopperAffectRemoval;
     b.neighborChanged = &hopperNeighborChanged;
+  } else if (&block == &Blocks::BREWING_STAND) {
+    b.onPlace = &brewingStandOnPlace;
+    b.affectNeighborsAfterRemoval = &brewingStandAffectRemoval;
   } else if (&block == &Blocks::COMPOSTER) {
     b.onPlace = &composterOnPlace;
     b.tick = &composterTick;

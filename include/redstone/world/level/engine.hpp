@@ -650,6 +650,7 @@ public:
   bool fastLava = false;
   std::vector<Vec3> fireSpreadPlayerPositions;
   int randomTickSpeed = 3;
+  int maxEntityCramming = 24;
   bool traceUpdates = false;
   // === S-0：运行期自然刷怪（`NaturalSpawner` / `Mob.checkDespawn`）的世界级前置状态 ===
   // 对应 `Level.getDifficulty()` / `LevelData.getDifficulty()`。

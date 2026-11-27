@@ -68,12 +68,13 @@ enum class MobEffectCategory : std::uint8_t {
   Neutral = 2,
 };
 
-/// 静态状态效果定义，记录资源名、分类及是否为瞬发效果（`instantaneous`）。
+/// 静态状态效果定义，记录资源名、分类、瞬发标志及 26.1 官方 RGB 粒子颜色。
 struct MobEffectDef {
   MobEffectId id;
   std::string_view name;
   MobEffectCategory category;
   bool instantaneous;
+  std::int32_t color;
 };
 
 /// 查询指定 `MobEffectId` 的静态元数据定义表。
@@ -82,87 +83,104 @@ inline const MobEffectDef &mobEffectDef(MobEffectId id) {
                               static_cast<std::size_t>(MobEffectId::Count)>
       kDefs{{
           {MobEffectId::Speed, "minecraft:speed", MobEffectCategory::Beneficial,
-           false},
+           false, 3402751},
           {MobEffectId::Slowness, "minecraft:slowness",
-           MobEffectCategory::Harmful, false},
+           MobEffectCategory::Harmful, false, 9154528},
           {MobEffectId::Haste, "minecraft:haste", MobEffectCategory::Beneficial,
-           false},
+           false, 14270531},
           {MobEffectId::MiningFatigue, "minecraft:mining_fatigue",
-           MobEffectCategory::Harmful, false},
+           MobEffectCategory::Harmful, false, 4866583},
           {MobEffectId::Strength, "minecraft:strength",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 16762624},
           {MobEffectId::InstantHealth, "minecraft:instant_health",
-           MobEffectCategory::Beneficial, true},
+           MobEffectCategory::Beneficial, true, 16262179},
           {MobEffectId::InstantDamage, "minecraft:instant_damage",
-           MobEffectCategory::Harmful, true},
+           MobEffectCategory::Harmful, true, 11101546},
           {MobEffectId::JumpBoost, "minecraft:jump_boost",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 16646020},
           {MobEffectId::Nausea, "minecraft:nausea", MobEffectCategory::Harmful,
-           false},
+           false, 5578058},
           {MobEffectId::Regeneration, "minecraft:regeneration",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 13458603},
           {MobEffectId::Resistance, "minecraft:resistance",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 9520880},
           {MobEffectId::FireResistance, "minecraft:fire_resistance",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 16750848},
           {MobEffectId::WaterBreathing, "minecraft:water_breathing",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 10017472},
           {MobEffectId::Invisibility, "minecraft:invisibility",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 16185078},
           {MobEffectId::Blindness, "minecraft:blindness",
-           MobEffectCategory::Harmful, false},
+           MobEffectCategory::Harmful, false, 2039587},
           {MobEffectId::NightVision, "minecraft:night_vision",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 12779366},
           {MobEffectId::Hunger, "minecraft:hunger", MobEffectCategory::Harmful,
-           false},
+           false, 5797459},
           {MobEffectId::Weakness, "minecraft:weakness",
-           MobEffectCategory::Harmful, false},
+           MobEffectCategory::Harmful, false, 4738376},
           {MobEffectId::Poison, "minecraft:poison", MobEffectCategory::Harmful,
-           false},
+           false, 8889187},
           {MobEffectId::Wither, "minecraft:wither", MobEffectCategory::Harmful,
-           false},
+           false, 7561558},
           {MobEffectId::HealthBoost, "minecraft:health_boost",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 16284963},
           {MobEffectId::Absorption, "minecraft:absorption",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 2445989},
           {MobEffectId::Saturation, "minecraft:saturation",
-           MobEffectCategory::Beneficial, true},
+           MobEffectCategory::Beneficial, true, 16262179},
           {MobEffectId::Glowing, "minecraft:glowing",
-           MobEffectCategory::Neutral, false},
+           MobEffectCategory::Neutral, false, 9740385},
           {MobEffectId::Levitation, "minecraft:levitation",
-           MobEffectCategory::Harmful, false},
+           MobEffectCategory::Harmful, false, 13565951},
           {MobEffectId::Luck, "minecraft:luck", MobEffectCategory::Beneficial,
-           false},
+           false, 5882118},
           {MobEffectId::Unluck, "minecraft:unluck", MobEffectCategory::Harmful,
-           false},
+           false, 12624973},
           {MobEffectId::SlowFalling, "minecraft:slow_falling",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 15978425},
           {MobEffectId::ConduitPower, "minecraft:conduit_power",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 1950417},
           {MobEffectId::DolphinsGrace, "minecraft:dolphins_grace",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 8954814},
           {MobEffectId::BadOmen, "minecraft:bad_omen",
-           MobEffectCategory::Neutral, false},
+           MobEffectCategory::Neutral, false, 745784},
           {MobEffectId::HeroOfTheVillage, "minecraft:hero_of_the_village",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 4521796},
           {MobEffectId::Darkness, "minecraft:darkness",
-           MobEffectCategory::Harmful, false},
+           MobEffectCategory::Harmful, false, 2696993},
           {MobEffectId::TrialOmen, "minecraft:trial_omen",
-           MobEffectCategory::Neutral, false},
+           MobEffectCategory::Neutral, false, 1484454},
           {MobEffectId::RaidOmen, "minecraft:raid_omen",
-           MobEffectCategory::Neutral, false},
+           MobEffectCategory::Neutral, false, 14565464},
           {MobEffectId::WindCharged, "minecraft:wind_charged",
-           MobEffectCategory::Harmful, false},
+           MobEffectCategory::Harmful, false, 12438015},
           {MobEffectId::Weaving, "minecraft:weaving",
-           MobEffectCategory::Harmful, false},
+           MobEffectCategory::Harmful, false, 7891290},
           {MobEffectId::Oozing, "minecraft:oozing", MobEffectCategory::Harmful,
-           false},
+           false, 10092451},
           {MobEffectId::Infested, "minecraft:infested",
-           MobEffectCategory::Harmful, false},
+           MobEffectCategory::Harmful, false, 9214860},
           {MobEffectId::BreathOfTheNautilus, "minecraft:breath_of_the_nautilus",
-           MobEffectCategory::Beneficial, false},
+           MobEffectCategory::Beneficial, false, 65518},
       }};
   return kDefs[static_cast<std::size_t>(id)];
+}
+
+/// 返回 `MobEffectId` 在 26.1 `BuiltInRegistries.MOB_EFFECT` 中的注册表 ID（0..39）。
+constexpr int mobEffectRegistryId(MobEffectId id) noexcept {
+  return static_cast<int>(id);
+}
+
+/// 按 26.1 `BuiltInRegistries.MOB_EFFECT` 数值 ID 查找 `MobEffectId`。
+constexpr std::optional<MobEffectId> mobEffectByRegistryId(int id) noexcept {
+  if (id < 0 || id >= static_cast<int>(MobEffectId::Count))
+    return std::nullopt;
+  return static_cast<MobEffectId>(id);
+}
+
+/// 返回 26.1 原版 `MobEffect.getColor()` 颜色整数（RGB，含不透明 Alpha 补齐与否由调用方按需处理）。
+inline std::int32_t mobEffectColor(MobEffectId id) noexcept {
+  return mobEffectDef(id).color;
 }
 
 /// 将带或不带 `minecraft:` 前缀的状态效果名称解析为 `MobEffectId`。
@@ -304,6 +322,17 @@ struct MobEffectInstance {
 
   MobEffectInstance(MobEffectInstance &&) noexcept = default;
   MobEffectInstance &operator=(MobEffectInstance &&) noexcept = default;
+
+  bool operator==(const MobEffectInstance &other) const noexcept {
+    if (effect != other.effect || duration != other.duration ||
+        amplifier != other.amplifier || ambient != other.ambient ||
+        visible != other.visible || showIcon != other.showIcon) {
+      return false;
+    }
+    if (static_cast<bool>(hiddenEffect) != static_cast<bool>(other.hiddenEffect))
+      return false;
+    return !hiddenEffect || (*hiddenEffect == *other.hiddenEffect);
+  }
 
   bool isInfiniteDuration() const noexcept {
     return duration == kInfiniteDuration;

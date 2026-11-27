@@ -196,6 +196,9 @@ bool ItemComponentData::operator==(const ItemComponentData &other) const {
       repairCost != other.repairCost || enchantments != other.enchantments ||
       storedEnchantments != other.storedEnchantments ||
       blockState != other.blockState || potionId != other.potionId ||
+      potionCustomColor != other.potionCustomColor ||
+      potionCustomEffects != other.potionCustomEffects ||
+      potionCustomName != other.potionCustomName ||
       dyedColor != other.dyedColor || containerItems != other.containerItems ||
       bundleContents != other.bundleContents ||
       chargedProjectiles != other.chargedProjectiles ||
@@ -566,10 +569,43 @@ nbt::Tag encodeItemStackNbt(const ItemStack &stack, bool modernLowercase) {
       addNbtField(bs, k, strTag(v));
     addNbtField(comp, "minecraft:block_state", std::move(bs));
   }
-  if (!c.potionId.empty()) {
+  auto encodeMobEffectNbt = [&](const MobEffectInstance &eff, auto &self) -> nbt::Tag {
+    nbt::Tag entry;
+    entry.type = 10;
+    addNbtField(entry, "id", strTag(std::string(mobEffectDef(eff.effect).name)));
+    if (eff.amplifier != 0)
+      addNbtField(entry, "amplifier", intTag(1, eff.amplifier));
+    if (eff.duration != 0)
+      addNbtField(entry, "duration", intTag(3, eff.duration));
+    if (eff.ambient)
+      addNbtField(entry, "ambient", intTag(1, 1));
+    if (!eff.visible)
+      addNbtField(entry, "show_particles", intTag(1, 0));
+    if (eff.showIcon != eff.visible)
+      addNbtField(entry, "show_icon", intTag(1, eff.showIcon ? 1 : 0));
+    if (eff.hiddenEffect)
+      addNbtField(entry, "hidden_effect", self(*eff.hiddenEffect, self));
+    return entry;
+  };
+  if (!c.potionId.empty() || c.potionCustomColor ||
+      !c.potionCustomEffects.empty() || c.potionCustomName) {
     nbt::Tag pot;
     pot.type = 10;
-    addNbtField(pot, "potion", strTag(c.potionId));
+    if (!c.potionId.empty())
+      addNbtField(pot, "potion", strTag(c.potionId));
+    if (c.potionCustomColor)
+      addNbtField(pot, "custom_color", intTag(3, *c.potionCustomColor));
+    if (!c.potionCustomEffects.empty()) {
+      nbt::Tag list;
+      list.type = 9;
+      list.listElementType = 10;
+      for (const MobEffectInstance &eff : c.potionCustomEffects) {
+        list.list.push_back(encodeMobEffectNbt(eff, encodeMobEffectNbt));
+      }
+      addNbtField(pot, "custom_effects", std::move(list));
+    }
+    if (c.potionCustomName)
+      addNbtField(pot, "custom_name", strTag(*c.potionCustomName));
     addNbtField(comp, "minecraft:potion_contents", std::move(pot));
   }
   if (c.dyedColor)
@@ -676,14 +712,55 @@ std::optional<ItemStack> decodeItemStackNbt(const nbt::Tag &tag) {
           data.blockState[pk] = pv.text;
       }
     } else if (key == "minecraft:potion_contents") {
+      auto decodeMobEffectDetails =
+          [&](const nbt::Tag &tag, MobEffectId eid,
+              auto &self) -> std::optional<MobEffectInstance> {
+        if (tag.type != 10)
+          return std::nullopt;
+        const int amp =
+            std::clamp<int>(compoundInt(tag, "amplifier").value_or(0), 0, 255);
+        const int dur = compoundInt(tag, "duration").value_or(0);
+        const bool amb = compoundInt(tag, "ambient").value_or(0) != 0;
+        const bool vis = compoundInt(tag, "show_particles").value_or(1) != 0;
+        const bool icon =
+            compoundInt(tag, "show_icon").value_or(vis ? 1 : 0) != 0;
+        MobEffectInstance inst(eid, dur, amp, amb, vis, icon);
+        if (const nbt::Tag *hid = compoundField(tag, "hidden_effect")) {
+          if (auto nested = self(*hid, eid, self))
+            inst.hiddenEffect = std::make_unique<MobEffectInstance>(*nested);
+        }
+        return inst;
+      };
       if (val.type == 8) {
         data.potionId = canonicalId(val.text);
       } else if (val.type == 10) {
-        const nbt::Tag *pt = compoundField(val, "potion");
-        if (pt && pt->type == 8)
+        if (const nbt::Tag *pt = compoundField(val, "potion");
+            pt && pt->type == 8) {
           data.potionId = canonicalId(pt->text);
-        else
-          data.extraComponents.emplace(key, val);
+        }
+        if (auto cc = compoundInt(val, "custom_color"))
+          data.potionCustomColor = *cc;
+        if (const nbt::Tag *ce = compoundField(val, "custom_effects");
+            ce && ce->type == 9) {
+          for (const nbt::Tag &entry : ce->list) {
+            if (entry.type != 10)
+              continue;
+            const nbt::Tag *idTag = compoundField(entry, "id");
+            if (!idTag || idTag->type != 8)
+              continue;
+            const auto eid = mobEffectIdFromName(idTag->text);
+            if (!eid)
+              continue;
+            if (auto inst =
+                    decodeMobEffectDetails(entry, *eid, decodeMobEffectDetails)) {
+              data.potionCustomEffects.push_back(std::move(*inst));
+            }
+          }
+        }
+        if (const nbt::Tag *cn = compoundField(val, "custom_name");
+            cn && cn->type == 8) {
+          data.potionCustomName = cn->text;
+        }
       }
     } else if (key == "minecraft:dyed_color") {
       if (val.type >= 1 && val.type <= 4) {

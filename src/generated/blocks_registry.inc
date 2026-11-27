@@ -629,7 +629,7 @@ const Block NETHER_BRICK_STAIRS{"minecraft:nether_brick_stairs", BlockMetadata{2
 const Block NETHER_WART{"minecraft:nether_wart", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x200000ULL},
     StateDefinition{{Property{"age", {"0", "1", "2", "3"}, "0"}}}};
 const Block ENCHANTING_TABLE{"minecraft:enchanting_table", BlockMetadata{5.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Basedrum, 0x800000000ULL}};
-const Block BREWING_STAND{"minecraft:brewing_stand", BlockMetadata{0.5f, false, PushReaction::Normal, false, 0.6f, 1.0f, 0.5f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL},
+const Block BREWING_STAND{"minecraft:brewing_stand", BlockMetadata{0.5f, false, PushReaction::Normal, true, 0.6f, 1.0f, 0.5f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL},
     StateDefinition{{Property{"has_bottle_0", {"true", "false"}, "false"}, Property{"has_bottle_1", {"true", "false"}, "false"}, Property{"has_bottle_2", {"true", "false"}, "false"}}}};
 const Block CAULDRON{"minecraft:cauldron", BlockMetadata{2.0f, false, PushReaction::Normal, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x80000000ULL}};
 const Block WATER_CAULDRON{"minecraft:water_cauldron", BlockMetadata{2.0f, false, PushReaction::Normal, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x80000000ULL},

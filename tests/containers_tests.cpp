@@ -7,6 +7,7 @@
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include "redstone/world/item/item.hpp"
+#include "redstone/world/item/potion.hpp"
 #include <cassert>
 #include <iostream>
 
@@ -1263,6 +1264,50 @@ void testContainerLootTableLazyUnpackAndPersistence() {
   assert(w.entities.size() > beforeBreakEnts + 1);
 }
 
+void testBrewingStandSidedHoppers() {
+  World w;
+  w.loadChunk(0, 0);
+  w.loadChunk(1, 0);
+  const Pos standPos{4, 65, 4};
+  w.setBlock(standPos, Blocks::BREWING_STAND.defaultState(), 3);
+  auto stand = brewingStandEntityAt(w, standPos);
+  assert(stand != nullptr);
+
+  // Top hopper inserts ingredient into slot 3 (ignores fuel blaze_powder? Wait: blaze_powder IS also a potion ingredient!).
+  // Use nether_wart (pure ingredient, not fuel) above -> slot 3, and coal (non-ingredient) stays rejected.
+  const Pos topHopperPos{4, 66, 4};
+  w.setBlock(topHopperPos, Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+  auto topHopper = hopperEntityAt(w, topHopperPos);
+  assert(topHopper != nullptr);
+  topHopper->setItem(0, itemStack("minecraft:nether_wart", 1));
+  topHopper->setChanged(w);
+
+  // Side hopper inserts blaze_powder into slot 4 (fuel) and water bottle into slot 0.
+  const Pos sideHopperPos{5, 65, 4};
+  w.setBlock(sideHopperPos, Blocks::HOPPER.defaultState().with("facing", "west"), 3);
+  auto sideHopper = hopperEntityAt(w, sideHopperPos);
+  assert(sideHopper != nullptr);
+  sideHopper->setItem(0, itemStack("minecraft:blaze_powder", 1));
+  sideHopper->setItem(1, makePotionStack("minecraft:potion", "water", 1));
+  sideHopper->setChanged(w);
+
+  // Bottom hopper pulls only from bottle slots 0..2 (or glass_bottle from slot 3), never fuel or nether_wart!
+  const Pos bottomHopperPos{4, 64, 4};
+  w.setBlock(bottomHopperPos, Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+  auto bottomHopper = hopperEntityAt(w, bottomHopperPos);
+  assert(bottomHopper != nullptr);
+
+  tickN(w, 24);
+  assert(stand->getItem(3).id == "minecraft:nether_wart");
+  assert(stand->fuel == 19 || stand->fuel == 20 ||
+         stand->getItem(4).id == "minecraft:blaze_powder");
+  // Wait: once side hopper put water bottle in slot 0, bottom hopper can extract bottle slot 0!
+  bool sawExtractedBottle = !bottomHopper->isEmpty();
+  assert(sawExtractedBottle);
+  // Bottom hopper must NOT pull nether_wart from slot 3 or blaze_powder from slot 4!
+  assert(stand->getItem(3).id == "minecraft:nether_wart");
+}
+
 } // namespace
 
 int main() {
@@ -1275,6 +1320,7 @@ int main() {
   testUnifiedBlockEntitySkeleton();
   testDispenserRegistryAndBehaviors();
   testContainerLootTableLazyUnpackAndPersistence();
+  testBrewingStandSidedHoppers();
   std::cout << "container block entities and Lithium sleeping ticker tests passed\n";
   return 0;
 }

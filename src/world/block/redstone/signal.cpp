@@ -229,8 +229,8 @@ void bindRedstoneBehaviours(Block &block) {
     };
   }
   // TODO: remaining analog-output blocks (furnace, smoker, blast_furnace,
-  // brewing_stand, shulker_box, lectern, jukebox, chiseled_bookshelf,
-  // decorated_pot, crafter) still lack BlockEntity storage.
+  // lectern, jukebox, chiseled_bookshelf, decorated_pot, crafter) still lack
+  // BlockEntity storage.
 }
 } // namespace detail
 

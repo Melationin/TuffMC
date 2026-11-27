@@ -245,7 +245,12 @@ private:
   void syncOpenContainer();
   void sendContainerContent();
   void sendExperience();
+  void sendMobEffectUpdate(int entityId, const MobEffectInstance &effect,
+                           bool blend = false);
+  void sendMobEffectRemove(int entityId, MobEffectId id);
+  void syncPlayerMobEffects();
   void sendEnchantmentMenuData();
+  void sendBrewingStandMenuData(bool force = false);
   void updateEnchantmentMenuSlots();
   void containerClick(Reader &);
   void containerButtonClick(Reader &);
@@ -303,6 +308,8 @@ private:
     std::array<int, 3> enchantClues{-1, -1, -1};
     std::array<int, 3> enchantLevelClues{-1, -1, -1};
     int enchantmentSeed = 0;
+    int lastBrewTime = -1;
+    int lastFuel = -1;
   };
   std::optional<OpenContainer> openContainer_;
   bool syncingPlayerEquipment_ = false;

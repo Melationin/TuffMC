@@ -3,6 +3,7 @@
 // Item 注册表索引、方块-物品映射、工具挖掘/掉落评估及 ItemStack NBT 编解码接口。
 #include "redstone/world/block/block.hpp"
 #include "redstone/world/entity/entity_data.hpp"
+#include "redstone/world/entity/mob_effects.hpp"
 #include "redstone/core/nbt.hpp"
 #include <cstdint>
 #include <map>
@@ -234,6 +235,9 @@ struct ItemComponentData {
   std::map<std::string, int> storedEnchantments;
   std::map<std::string, std::string> blockState;
   std::string potionId;
+  std::optional<std::int32_t> potionCustomColor;
+  std::vector<MobEffectInstance> potionCustomEffects;
+  std::optional<std::string> potionCustomName;
   std::optional<std::uint32_t> dyedColor;
   std::vector<ItemStack> containerItems;
   std::vector<ItemStack> bundleContents;
@@ -244,9 +248,10 @@ struct ItemComponentData {
     return !maxStackSize && !maxDamage && damage == 0 && !unbreakable &&
            !customName && !itemName && !repairCost && enchantments.empty() &&
            storedEnchantments.empty() && blockState.empty() &&
-           potionId.empty() && !dyedColor && containerItems.empty() &&
-           bundleContents.empty() && chargedProjectiles.empty() &&
-           extraComponents.empty();
+           potionId.empty() && !potionCustomColor &&
+           potionCustomEffects.empty() && !potionCustomName && !dyedColor &&
+           containerItems.empty() && bundleContents.empty() &&
+           chargedProjectiles.empty() && extraComponents.empty();
   }
   bool operator==(const ItemComponentData &other) const;
 };

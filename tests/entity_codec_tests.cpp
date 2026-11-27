@@ -767,7 +767,7 @@ void testGeneralStageE6Codec() {
               dynamic_cast<Mob *>(zResult.entity.get()) != nullptr,
           "S-1 zombie must decode as Mob: " + zResult.detail);
   nbt::Tag unmodeledTag = zombieTag;
-  unmodeledTag.compound.at("id").text = "minecraft:area_effect_cloud";
+  unmodeledTag.compound.at("id").text = "minecraft:text_display";
   require(decodeEntityNbt(world, unmodeledTag).status ==
               DecodeStatus::Unsupported,
           "unmodeled entity must be rejected with Unsupported");
@@ -792,9 +792,9 @@ void testVirtualSaveDataAndEntityFactory() {
               canCreateEntityById("spectral_arrow"),
           "canCreateEntityById accepts supported canonical and short IDs");
   require(!canCreateEntityById("minecraft:player") &&
-              !canCreateEntityById("minecraft:area_effect_cloud") &&
+              !canCreateEntityById("minecraft:text_display") &&
               createEntityById(world, "minecraft:player") == nullptr &&
-              createEntityById(world, "minecraft:area_effect_cloud") == nullptr,
+              createEntityById(world, "minecraft:text_display") == nullptr,
           "factory rejects player and unmodeled entities");
 
   // canSerialize() invariants: managed-chunk allowlist + ServerPlayer == false.

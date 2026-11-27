@@ -2,6 +2,8 @@
 #include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/item/item.hpp"
+#include "redstone/world/item/potion.hpp"
+#include "redstone/world/entity/area_effect_cloud.hpp"
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/player.hpp"
 #include "redstone/world/entity/projectiles.hpp"
@@ -2656,6 +2658,118 @@ int main(int argc, char **argv) {
     atk.varInt(victimPig->id);
     es.receive(frame(data.packet("play", "serverbound", "attack"), atk.data));
     assert(victimPig->health() < 34.0f); // diamond_sword >= 7 (+2 base + bonus) - wait >=8 dmg!
+
+    // PotionContents wire round-trip (compId == 51) via set_creative_mode_slot -> set_player_inventory.
+    {
+      es.takeOutput();
+      es.setGameMode(1);
+      Writer cw;
+      cw.i16(static_cast<std::int16_t>(36 + 8)); // hotbar slot 8
+      cw.varInt(1);
+      cw.varInt(data.registry.itemId("minecraft:potion"));
+      cw.varInt(1); // added count
+      cw.varInt(0); // removed count
+      Writer c51;
+      c51.bool_(true);
+      c51.varInt(potionByName("minecraft:healing")->registryId);
+      c51.bool_(true);
+      c51.i32(0x112233);
+      c51.varInt(1); // custom_effects count
+      c51.varInt(mobEffectRegistryId(MobEffectId::Speed));
+      c51.varInt(1);    // amplifier
+      c51.varInt(240);  // duration
+      c51.bool_(true);  // ambient
+      c51.bool_(true);  // visible
+      c51.bool_(true);  // showIcon
+      c51.bool_(false); // no hidden_effect
+      c51.bool_(true);  // custom_name
+      c51.string("elixir");
+      cw.varInt(51);
+      cw.varInt(static_cast<int>(c51.data.size()));
+      cw.raw(c51.data);
+      es.receive(frame(data.packet("play", "serverbound", "set_creative_mode_slot"), cw.data));
+      es.setGameMode(0);
+      assert(es.inventory()[8].id == "minecraft:potion");
+      assert(es.inventory()[8].components != nullptr);
+      assert(es.inventory()[8].components->potionId == "minecraft:healing");
+      assert(es.inventory()[8].components->potionCustomColor == 0x112233);
+      assert(es.inventory()[8].components->potionCustomName == "elixir");
+      assert(es.inventory()[8].components->potionCustomEffects.size() == 1);
+      assert(es.inventory()[8].components->potionCustomEffects[0].effect == MobEffectId::Speed);
+      es.takeOutput();
+    }
+
+    // MobEffect sync: update_mob_effect (add/expire hidden restore) & remove_mob_effect (clear).
+    {
+      const int updateMobEffId = data.packet("play", "clientbound", "update_mob_effect");
+      const int removeMobEffId = data.packet("play", "clientbound", "remove_mob_effect");
+      sp->addEffect(MobEffectInstance{MobEffectId::Speed, 3, 0});
+      std::vector<int> pkts = drain(es, false);
+      assert(std::find(pkts.begin(), pkts.end(), updateMobEffId) != pkts.end());
+      sp->removeEffect(MobEffectId::Speed);
+      pkts = drain(es, false);
+      assert(std::find(pkts.begin(), pkts.end(), removeMobEffId) != pkts.end());
+    }
+
+    // AreaEffectCloud spawn + EntityDataSerializer::Particle wire encoding (entity_effect = 21).
+    {
+      auto cloud = std::make_shared<AreaEffectCloud>(Vec3{6.5, 64.0, 8.5});
+      cloud->setPotionContents(makePotionStack("minecraft:lingering_potion", "healing", 1));
+      cloud->syncDataFields();
+      ew.addEntity(cloud);
+      es.broadcastEntities();
+      auto pkts = drain(es, false);
+      const int setEntityDataId = data.packet("play", "clientbound", "set_entity_data");
+      assert(std::find(pkts.begin(), pkts.end(), setEntityDataId) != pkts.end());
+    }
+
+    // BrewingStandMenu: open_screen (menuTypeId = 11) + container_set_data (0..1) + slot filters + stack limit 1.
+    {
+      const Pos standPos{4, 64, 8};
+      ew.setBlock(standPos, Blocks::BREWING_STAND.defaultState(), 3);
+      es.setGameMode(1);
+      creative(es, data, 3, "blaze_powder", 2);
+      creative(es, data, 4, "glass_bottle", 4);
+      es.setGameMode(0);
+      es.takeOutput();
+
+      use(es, standPos, Direction::Up, 40);
+      const int bCid = es.openContainerId();
+      assert(bCid > 0);
+      bool sawBrewOpen = false;
+      bool sawBrewData = false;
+      bool sawFuelData = false;
+      for (auto &bytes : es.takeOutput()) {
+        auto body = popFrame(bytes);
+        assert(body && bytes.empty());
+        Reader r(*body);
+        const int pid = r.varInt();
+        if (pid == openScreenId && r.varInt() == bCid && r.varInt() == 11)
+          sawBrewOpen = true;
+        if (pid == setDataId && r.varInt() == bCid) {
+          const int prop = r.i16();
+          (void)r.i16();
+          if (prop == 0)
+            sawBrewData = true;
+          if (prop == 1)
+            sawFuelData = true;
+        }
+      }
+      assert(sawBrewOpen && sawBrewData && sawFuelData);
+
+      // Quick-move blaze_powder (menu slot 5 + 27 + 3 = 35) -> fuel slot 4; glass_bottle (36) -> slot 0 max 1!
+      sendClick(bCid, 35, 0, 1);
+      sendClick(bCid, 36, 0, 1);
+      auto standBe = brewingStandEntityAt(ew, standPos);
+      assert(standBe != nullptr);
+      assert(standBe->getItem(4).id == "minecraft:blaze_powder");
+      assert(standBe->getItem(0).id == "minecraft:glass_bottle" &&
+             standBe->getItem(0).count == 1);
+      Writer closeBrew;
+      closeBrew.varInt(bCid);
+      es.receive(frame(data.packet("play", "serverbound", "container_close"), closeBrew.data));
+      assert(es.openContainerId() == 0);
+    }
   }
   if (const char *path = std::getenv("REDSTONE_PLAY_FIXTURE")) {
     std::ofstream file(path, std::ios::binary);

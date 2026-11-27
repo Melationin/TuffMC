@@ -104,12 +104,21 @@ void testPotionRegistryAndPotions() {
   CHECK(milk.id == "minecraft:bucket");
   CHECK(!player->hasEffect(MobEffectId::Speed));
 
-  // LingeringPotionItem remains explicit TODO -> Fail
+  // LingeringPotionItem throws ThrownLingeringPotion and spawns AreaEffectCloud
   ItemStack lingering =
       makePotionStack("minecraft:lingering_potion", "healing", 1);
   res = useItemInAir(world, lingering, up);
-  CHECK(res.outcome == InteractionOutcome::Fail);
-  CHECK(lingering.count == 1);
+  CHECK(res.outcome == InteractionOutcome::Success);
+  CHECK(lingering.empty());
+  auto *thrownLingering =
+      dynamic_cast<ThrownLingeringPotion *>(world.entities.back().get());
+  CHECK(thrownLingering != nullptr);
+  thrownLingering->setPos({4.5, 64.2, 5.5});
+  thrownLingering->deltaMovement = {0.0, -0.5, 0.0};
+  for (int t = 0; t < 5 && !thrownLingering->isRemoved(); ++t)
+    world.tick();
+  CHECK(thrownLingering->isRemoved());
+  CHECK(dynamic_cast<AreaEffectCloud *>(world.entities.back().get()) != nullptr);
 
   // SplashPotionItem throw + splash (undead heal/harm inversion + water fire extinguish)
   player->setHealth(10.0f);

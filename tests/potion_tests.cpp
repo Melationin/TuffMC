@@ -1,0 +1,461 @@
+#include "redstone/world/entity/area_effect_cloud.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/mob/monster.hpp"
+#include "redstone/world/entity/mob/slime.hpp"
+#include "redstone/world/entity/mob_effects.hpp"
+#include "redstone/world/entity/player.hpp"
+#include "redstone/world/entity/projectile/thrown_potion.hpp"
+#include "redstone/world/item/item.hpp"
+#include "redstone/world/item/item_use.hpp"
+#include "redstone/world/item/potion.hpp"
+#include "redstone/world/item/potion_brewing.hpp"
+#include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/level/engine.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <iostream>
+
+using namespace redstone;
+
+namespace {
+
+void check(bool cond, const char *msg) {
+  if (!cond) {
+    std::cerr << "potion_tests failed: " << msg << "\n";
+    std::abort();
+  }
+}
+
+void prepareFlatFloor(World &w, int y = 63) {
+  for (int cx = -1; cx <= 1; ++cx) {
+    for (int cz = -1; cz <= 1; ++cz) {
+      w.loadChunk(cx, cz);
+    }
+  }
+  const BlockState stone = Blocks::SMOOTH_STONE.defaultState();
+  for (int x = -12; x <= 12; ++x) {
+    for (int z = -12; z <= 12; ++z) {
+      w.rawSetBlock({x, y, z}, stone);
+    }
+  }
+}
+
+void testMobEffectMetadataAndPotionContents() {
+  // All 40 MobEffect registry IDs map cleanly 0..39 with official non-zero colors.
+  for (int id = 0; id < 40; ++id) {
+    const auto eff = mobEffectByRegistryId(id);
+    check(eff.has_value(), "registry id 0..39 valid");
+    check(mobEffectRegistryId(*eff) == id, "registry id roundtrip");
+    check(mobEffectColor(*eff) > 0, "mob effect color populated");
+  }
+  check(!mobEffectByRegistryId(-1).has_value(), "negative registry id rejected");
+  check(!mobEffectByRegistryId(40).has_value(), "out-of-range registry id rejected");
+  check(mobEffectColor(MobEffectId::Speed) == 3402751, "speed color matches 26.1");
+  check(mobEffectColor(MobEffectId::Oozing) == 10092451, "oozing color matches 26.1");
+
+  // Water potion -> default water color, potionIsWaterOnly == true.
+  const ItemStack water = makePotionStack("minecraft:potion", "water", 1);
+  check(potionIsWaterOnly(water), "water bottle detected");
+  check(potionContentsColor(water) == -13083194, "default water color");
+  check(collectPotionEffects(water).empty(), "water bottle has no effects");
+
+  // Custom color, custom name, and nested hidden_effect NBT round-trip.
+  ItemComponentData comp;
+  comp.potionId = "minecraft:healing";
+  comp.potionCustomColor = 0x123456;
+  comp.potionCustomName = "custom_elixir";
+  MobEffectInstance hidden(MobEffectId::Speed, 200, 0, true, false, false);
+  MobEffectInstance top(MobEffectId::Speed, 100, 1, false, true, true);
+  top.hiddenEffect = std::make_unique<MobEffectInstance>(hidden);
+  comp.potionCustomEffects.push_back(std::move(top));
+  ItemStack custom = withItemComponents(itemStack("minecraft:potion", 1), std::move(comp));
+
+  check(!potionIsWaterOnly(custom), "healing + custom effects is not water");
+  check(potionContentsColor(custom) == 0x123456, "custom_color overrides potion color");
+  const auto effects = collectPotionEffects(custom);
+  check(effects.size() == 2, "collectPotionEffects merges base potion and custom_effects");
+
+  const nbt::Tag encoded = encodeItemStackNbt(custom, true);
+  const auto decoded = decodeItemStackNbt(encoded);
+  check(decoded.has_value() && decoded->components != nullptr, "potion NBT decode");
+  check(decoded->components->potionId == "minecraft:healing", "NBT potion id");
+  check(decoded->components->potionCustomColor == 0x123456, "NBT custom_color");
+  check(decoded->components->potionCustomName == "custom_elixir", "NBT custom_name");
+  check(decoded->components->potionCustomEffects.size() == 1, "NBT custom_effects count");
+  const auto &rt = decoded->components->potionCustomEffects[0];
+  check(rt.effect == MobEffectId::Speed && rt.amplifier == 1 && rt.duration == 100 &&
+            !rt.ambient && rt.visible && rt.showIcon && rt.hiddenEffect != nullptr &&
+            rt.hiddenEffect->duration == 200 && rt.hiddenEffect->ambient &&
+            !rt.hiddenEffect->visible && !rt.hiddenEffect->showIcon,
+        "NBT hidden_effect recursive round-trip");
+}
+
+void testHungerSaturationAbsorptionAndFlags() {
+  World w;
+  prepareFlatFloor(w);
+
+  auto player = std::make_shared<ServerPlayer>(w, Vec3{0.5, 64.0, 0.5}, "tester");
+  player->creative = false;
+  w.addEntity(player);
+
+  // Callback tracking
+  int addedCallbacks = 0;
+  int removedCallbacks = 0;
+  player->onMobEffectAdded = [&](const MobEffectInstance &) { ++addedCallbacks; };
+  player->onMobEffectRemoved = [&](MobEffectId) { ++removedCallbacks; };
+
+  // Invisibility & Glowing shared flags + hiddenEffect restore.
+  check(player->addEffect(MobEffectInstance{MobEffectId::Invisibility, 10, 0}),
+        "add invisibility");
+  check(player->isInvisible(), "invisibility sets invisible flag");
+  check(player->addEffect(MobEffectInstance{MobEffectId::Glowing, 2, 0}),
+        "add weak short glowing");
+  check(player->isGlowing(), "glowing sets glowing flag");
+  check(player->addEffect(MobEffectInstance{MobEffectId::Glowing, 1, 1}),
+        "stronger glowing pushes weaker into hiddenEffect");
+  check(addedCallbacks == 3, "add/update fired onMobEffectAdded");
+  w.tick();
+  check(player->isGlowing() && player->getEffect(MobEffectId::Glowing)->amplifier == 0,
+        "hidden glowing restored upon expiry");
+  w.tick();
+  check(!player->hasEffect(MobEffectId::Glowing) && !player->isGlowing(),
+        "glowing cleared after hidden expiry");
+  check(removedCallbacks == 1, "expired effect fired onMobEffectRemoved");
+
+  // hasGlowingTag preserves glowing flag even after Glowing effect removed.
+  player->setGlowingTag(true);
+  player->addEffect(MobEffectInstance{MobEffectId::Glowing, 1, 0});
+  w.tick();
+  check(!player->hasEffect(MobEffectId::Glowing) && player->isGlowing(),
+        "hasGlowingTag stays active when glowing effect expires");
+  player->setGlowingTag(false);
+
+  // Saturation instantaneous (duration 1) & multi-tick (duration 3).
+  player->foodData.foodLevel = 10;
+  player->foodData.saturationLevel = 0.0f;
+  player->addEffect(MobEffectInstance{MobEffectId::Saturation, 1, 1}); // amp 1 -> +2 food, +4 sat
+  check(player->foodData.foodLevel == 12 &&
+            std::abs(player->foodData.saturationLevel - 4.0f) < 1e-4f,
+        "instantaneous saturation feeds player");
+
+  // Hunger exhaustion per tick.
+  player->foodData.exhaustionLevel = 0.0f;
+  player->addEffect(MobEffectInstance{MobEffectId::Hunger, 5, 1}); // 0.005 * 2 = 0.01/tick
+  w.tick();
+  check(player->foodData.exhaustionLevel >= 0.0099f,
+        "hunger effect increases exhaustion per tick");
+
+  // Absorption sets absorptionAmount and auto-removes when absorbed to <= 0.
+  player->addEffect(MobEffectInstance{MobEffectId::Absorption, 100, 0});
+  check(player->absorptionAmount() == 4.0f, "absorption grants 4 HP");
+  player->setAbsorptionAmount(0.0f);
+  w.tick();
+  check(!player->hasEffect(MobEffectId::Absorption),
+        "absorption effect removed when absorptionAmount <= 0");
+}
+
+void testTrialChambersEffects() {
+  // 1) Oozing spawns up to 2 size-2 slimes and respects maxEntityCramming; Slimes immune.
+  {
+    World w;
+    prepareFlatFloor(w);
+    auto slime = std::make_shared<Slime>();
+    check(!slime->canBeAffected(MobEffectId::Oozing), "slime immune to oozing");
+    check(!slime->addEffect(MobEffectInstance{MobEffectId::Oozing, 100, 0}),
+          "addEffect oozing rejected on slime");
+
+    auto zombie = std::make_shared<Zombie>("minecraft:zombie");
+    zombie->setPos({0.5, 64.0, 0.5});
+    zombie->addEffect(MobEffectInstance{MobEffectId::Oozing, 100, 0});
+    w.addEntity(zombie);
+    zombie->die(w, DamageSource::fromKind(DamageKind::Generic));
+
+    int spawnedSlimes = 0;
+    for (const auto &ent : w.entities) {
+      if (auto *s = dynamic_cast<Slime *>(ent.get())) {
+        ++spawnedSlimes;
+        check(s->size == 2, "oozing spawns size-2 slimes");
+      }
+    }
+    check(spawnedSlimes == 2, "oozing spawns 2 slimes");
+
+    // Cramming cap = 2 prevents spawning additional slimes near existing 2 slimes.
+    w.maxEntityCramming = 2;
+    auto zombie2 = std::make_shared<Zombie>("minecraft:zombie");
+    zombie2->setPos({0.5, 64.0, 0.5});
+    zombie2->addEffect(MobEffectInstance{MobEffectId::Oozing, 100, 0});
+    w.addEntity(zombie2);
+    zombie2->die(w, DamageSource::fromKind(DamageKind::Generic));
+    int afterCapSlimes = 0;
+    for (const auto &ent : w.entities) {
+      if (dynamic_cast<Slime *>(ent.get()))
+        ++afterCapSlimes;
+    }
+    check(afterCapSlimes == 2, "oozing respects world.maxEntityCramming");
+  }
+
+  // 2) Weaving places 2..3 cobwebs on die and halves cobweb slowdown.
+  {
+    World w;
+    prepareFlatFloor(w);
+    auto zombie = std::make_shared<Zombie>("minecraft:zombie");
+    zombie->setPos({0.5, 64.0, 0.5});
+    zombie->addEffect(MobEffectInstance{MobEffectId::Weaving, 200, 0});
+    w.addEntity(zombie);
+
+    zombie->die(w, DamageSource::fromKind(DamageKind::Generic));
+    int cobwebs = 0;
+    for (int dx = -1; dx <= 1; ++dx)
+      for (int dy = -1; dy <= 1; ++dy)
+        for (int dz = -1; dz <= 1; ++dz)
+          if (w.getBlock({dx, 64 + dy, dz}).is(Blocks::COBWEB))
+            ++cobwebs;
+    check(cobwebs >= 2 && cobwebs <= 3, "weaving places 2..3 cobwebs on death");
+
+    // Check Weaving cobweb movement multiplier in tick (0.5 vs 0.25 horizontal speed).
+    World cw;
+    prepareFlatFloor(cw);
+    cw.rawSetBlock({0, 64, 0}, Blocks::COBWEB.defaultState());
+    cw.rawSetBlock({6, 64, 0}, Blocks::COBWEB.defaultState());
+    auto weaver = std::make_shared<Zombie>("minecraft:zombie");
+    weaver->setPos({0.5, 64.0, 0.5});
+    weaver->setNoAi(true);
+    weaver->addEffect(MobEffectInstance{MobEffectId::Weaving, 200, 0});
+    cw.addEntity(weaver);
+    auto plain = std::make_shared<Zombie>("minecraft:zombie");
+    plain->setPos({6.5, 64.0, 0.5});
+    plain->setNoAi(true);
+    cw.addEntity(plain);
+    cw.tick(); // applyEffectsFromBlocks sets stuckSpeedMultiplier_ for next move
+    const double weaverX0 = weaver->position.x;
+    const double plainX0 = plain->position.x;
+    weaver->setDeltaMovement({1.0, 0.0, 0.0});
+    plain->setDeltaMovement({1.0, 0.0, 0.0});
+    cw.tick();
+    check((weaver->position.x - weaverX0) > (plain->position.x - plainX0) * 1.5,
+          "weaving retains higher speed inside cobweb than plain mob");
+  }
+
+  // 3) WindCharged emits burst explosion pushing nearby entity on death.
+  {
+    World w;
+    prepareFlatFloor(w);
+    auto victim = std::make_shared<Zombie>("minecraft:zombie");
+    victim->setPos({2.5, 64.0, 0.5});
+    w.addEntity(victim);
+    auto winded = std::make_shared<Zombie>("minecraft:zombie");
+    winded->setPos({0.5, 64.0, 0.5});
+    winded->addEffect(MobEffectInstance{MobEffectId::WindCharged, 100, 0});
+    w.addEntity(winded);
+    winded->die(w, DamageSource::fromKind(DamageKind::Generic));
+    check(victim->deltaMovement.x > 0.0 || victim->deltaMovement.y > 0.0,
+          "wind_charged burst pushes nearby entity on death");
+  }
+
+  // 4) Infested has 10% chance per hit to spawn 1..2 silverfish.
+  {
+    World w;
+    prepareFlatFloor(w);
+    auto host = std::make_shared<Zombie>("minecraft:zombie");
+    host->setPos({0.5, 64.0, 0.5});
+    host->attributes().setBaseValue(AttributeId::MaxHealth, 200.0);
+    host->setHealth(200.0f);
+    host->addEffect(MobEffectInstance{MobEffectId::Infested, 500, 0});
+    w.addEntity(host);
+    for (int i = 0; i < 60; ++i) {
+      host->invulnerableTime = 0;
+      host->hurtServer(w, DamageSource::fromKind(DamageKind::Generic), 1.0f);
+    }
+    int silverfish = 0;
+    for (const auto &ent : w.entities) {
+      if (ent && ent->typeName() == "minecraft:silverfish")
+        ++silverfish;
+    }
+    check(silverfish >= 1, "infested spawned silverfish across hits");
+  }
+}
+
+void testAreaEffectCloudAndTippedArrow() {
+  World w;
+  prepareFlatFloor(w);
+
+  // Throw lingering potion of swiftness (base 1800 ticks -> cloud 0.25x = 450 ticks).
+  auto thrown = std::make_shared<ThrownLingeringPotion>(
+      makePotionStack("minecraft:lingering_potion", "swiftness", 1));
+  thrown->setPos({0.5, 64.2, 0.5});
+  thrown->deltaMovement = {0.0, -0.5, 0.0};
+  w.addEntity(thrown);
+  for (int t = 0; t < 4 && !thrown->isRemoved(); ++t)
+    w.tick();
+  check(thrown->isRemoved(), "lingering potion breaks on floor");
+
+  AreaEffectCloud *cloud = nullptr;
+  for (const auto &ent : w.entities) {
+    if (auto *c = dynamic_cast<AreaEffectCloud *>(ent.get())) {
+      cloud = c;
+      break;
+    }
+  }
+  check(cloud != nullptr, "lingering potion spawns AreaEffectCloud");
+  check(std::abs(cloud->radius() - 3.0f) < 1e-4f, "cloud starts at radius 3.0");
+  check(cloud->particle().typeId == 21 && cloud->particle().color != -1,
+        "cloud syncs ENTITY_EFFECT particle with opaque color");
+
+  // Save/load NBT preserves AreaEffectCloud state.
+  nbt::Tag cloudTag;
+  cloudTag.type = 10;
+  cloud->addAdditionalSaveData(cloudTag);
+  AreaEffectCloud restored;
+  restored.readAdditionalSaveData(cloudTag);
+  check(std::abs(restored.radius() - cloud->radius()) < 1e-4f &&
+            restored.duration() == cloud->duration() &&
+            std::abs(restored.potionDurationScale() - 0.25f) < 1e-4f &&
+            restored.particle() == cloud->particle(),
+        "AreaEffectCloud NBT roundtrip");
+
+  // Victim inside cloud gets 0.25x duration after waitTime (10 ticks) on tick % 5 == 0 (3600 * 0.25 = 900).
+  auto target = std::make_shared<Zombie>("minecraft:zombie");
+  target->setPos({0.5, 64.0, 0.5});
+  w.addEntity(target);
+  const float radiusBeforeApply = cloud->radius();
+  for (int t = 0; t < 16; ++t)
+    w.tick();
+  const auto *spd = target->getEffect(MobEffectId::Speed);
+  check(spd != nullptr && spd->duration <= 900 && spd->duration >= 890,
+        "AreaEffectCloud applies 0.25x duration potion effect");
+  check(cloud->radius() <= radiusBeforeApply - 0.5f,
+        "AreaEffectCloud shrinks by 0.5 on application");
+
+  // InstantHealth lingering cloud heals by 0.5x = 2 HP (amplifier 0).
+  World hw;
+  prepareFlatFloor(hw);
+  auto healCloud = std::make_shared<AreaEffectCloud>(Vec3{0.5, 64.0, 0.5});
+  healCloud->setWaitTime(0);
+  healCloud->setDuration(100);
+  healCloud->setPotionDurationScale(0.25f);
+  healCloud->setPotionContents(
+      makePotionStack("minecraft:lingering_potion", "healing", 1));
+  hw.addEntity(healCloud);
+  auto injured = std::make_shared<ServerPlayer>(hw, Vec3{0.5, 64.0, 0.5}, "p");
+  injured->setHealth(10.0f);
+  hw.addEntity(injured);
+  for (int t = 0; t < 6; ++t)
+    hw.tick();
+  check(std::abs(injured->health() - 12.0f) < 1e-4f,
+        "AreaEffectCloud instant_health heals 0.5x (2 HP)");
+
+  // Tipped arrow sets kDataEffectColorId + 1/8 duration scaling when fired from bow.
+  ItemStack tipped =
+      makePotionStack("minecraft:tipped_arrow", "swiftness", 1);
+  ItemStack bow = itemStack(Items::BOW, 1);
+  ItemUseParams bowParams;
+  bowParams.player = injured.get();
+  bowParams.eyePos = injured->eyePosition();
+  bowParams.findOrConsumeProjectile = [&](bool) -> std::optional<ItemStack> {
+    return tipped;
+  };
+  const std::size_t beforeArrowEnts = hw.entities.size();
+  const ItemUseResult bowRes = Items::BOW.releaseUsing(hw, bow, bowParams, 20);
+  check(bowRes.outcome == InteractionOutcome::Success &&
+            hw.entities.size() > beforeArrowEnts,
+        "bow fires tipped arrow");
+  auto *arrow = dynamic_cast<Arrow *>(hw.entities.back().get());
+  check(arrow != nullptr && arrow->effectColor == potionContentsColor(tipped) &&
+            arrow->customEffects.size() == 1 &&
+            arrow->customEffects[0].duration == 450, // 3600 / 8 = 450
+        "tipped_arrow sets effectColor and 1/8 duration");
+}
+
+void testPotionBrewingAndBrewingStand() {
+  check(Blocks::BREWING_STAND.supported(), "BREWING_STAND marked supported");
+
+  const ItemStack water = makePotionStack("minecraft:potion", "water", 1);
+  const ItemStack wart = itemStack("minecraft:nether_wart", 1);
+  const ItemStack powder = itemStack("minecraft:blaze_powder", 1);
+  const ItemStack breeze = itemStack("minecraft:breeze_rod", 1);
+  const ItemStack gunpowder = itemStack("minecraft:gunpowder", 1);
+  const ItemStack breath = itemStack("minecraft:dragon_breath", 1);
+
+  check(PotionBrewing::hasMix(water, wart), "water + nether_wart valid");
+  const ItemStack awkward = PotionBrewing::mix(wart, water);
+  check(awkward.components && awkward.components->potionId == "minecraft:awkward",
+        "water + nether_wart -> awkward");
+
+  check(PotionBrewing::hasMix(awkward, breeze), "awkward + breeze_rod valid");
+  const ItemStack wind = PotionBrewing::mix(breeze, awkward);
+  check(wind.components && wind.components->potionId == "minecraft:wind_charged",
+        "awkward + breeze_rod -> wind_charged");
+  check(PotionBrewing::mix(breeze, water).components->potionId == "minecraft:mundane",
+        "water + breeze_rod -> mundane");
+
+  const ItemStack splashWind = PotionBrewing::mix(gunpowder, wind);
+  check(splashWind.id == "minecraft:splash_potion" &&
+            splashWind.components->potionId == "minecraft:wind_charged",
+        "gunpowder converts to splash_potion");
+  const ItemStack lingWind = PotionBrewing::mix(breath, splashWind);
+  check(lingWind.id == "minecraft:lingering_potion" &&
+            lingWind.components->potionId == "minecraft:wind_charged",
+        "dragon_breath converts to lingering_potion");
+  check(PotionBrewing::isBrewingFuel(powder), "blaze_powder is brewing_fuel");
+
+  // BrewingStandBlockEntity full 400-tick cycle + bottle states + remainder + NBT + comparator.
+  World w;
+  prepareFlatFloor(w);
+  const Pos standPos{2, 64, 2};
+  w.setBlock(standPos, Blocks::BREWING_STAND.defaultState(), 3);
+  auto stand = brewingStandEntityAt(w, standPos);
+  check(stand != nullptr, "BrewingStandBlockEntity created on place");
+
+  // Sided slot restrictions check.
+  check(stand->canPlaceItem(3, wart), "slot 3 accepts nether_wart");
+  check(!stand->canPlaceItem(3, itemStack("minecraft:diamond", 1)),
+        "slot 3 rejects non-ingredient");
+  check(stand->canPlaceItem(4, powder), "slot 4 accepts blaze_powder");
+  check(!stand->canPlaceItem(4, wart), "slot 4 rejects non-fuel");
+  check(stand->canPlaceItem(0, water), "slot 0 accepts potion");
+  check(!stand->canPlaceItem(0, wart), "slot 0 rejects ingredient");
+
+  stand->setItem(0, makePotionStack("minecraft:splash_potion", "awkward", 1));
+  stand->setItem(3, itemStack("minecraft:dragon_breath", 1));
+  stand->setItem(4, itemStack("minecraft:blaze_powder", 1));
+  stand->setChanged(w);
+
+  w.tick();
+  check(stand->fuel == 19 && stand->brewTime == 400,
+        "tick 1 consumes blaze_powder (20 -> 19) and starts 400-tick brew (brewTime = 400)");
+  check(w.getBlock(standPos).getView("has_bottle_0") == "true" &&
+            w.getBlock(standPos).getView("has_bottle_1") == "false",
+        "has_bottle_0 state updated");
+  check(Blocks::BREWING_STAND.getAnalogOutputSignal(
+            w, standPos, w.getBlock(standPos), Direction::North) > 0,
+        "brewing_stand comparator signal > 0");
+
+  for (int t = 0; t < 400; ++t)
+    w.tick();
+
+  check(stand->brewTime == 0, "brew completes at 400 ticks");
+  check(stand->getItem(0).id == "minecraft:lingering_potion" &&
+            stand->getItem(0).components->potionId == "minecraft:awkward",
+        "splash_potion brewed to lingering_potion");
+  check(stand->getItem(3).id == "minecraft:glass_bottle" &&
+            stand->getItem(3).count == 1,
+        "dragon_breath crafting remainder leaves glass_bottle in slot 3");
+
+  // Removing block drops all contained items.
+  const std::size_t beforeBreakEnts = w.entities.size();
+  w.removeBlock(standPos, false);
+  check(w.entities.size() > beforeBreakEnts, "breaking brewing stand drops contents");
+}
+
+} // namespace
+
+int main() {
+  testMobEffectMetadataAndPotionContents();
+  testHungerSaturationAbsorptionAndFlags();
+  testTrialChambersEffects();
+  testAreaEffectCloudAndTippedArrow();
+  testPotionBrewingAndBrewingStand();
+  std::cout << "potion tests passed\n";
+  return 0;
+}

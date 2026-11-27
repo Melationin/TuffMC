@@ -38,6 +38,9 @@ public:
                                EntitySpawnReason reason) override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool canBeAffected(MobEffectId id) const override {
+    return id != MobEffectId::Oozing && Mob::canBeAffected(id);
+  }
 
   bool isTiny() const noexcept { return size <= 1; }
   virtual bool isDealsDamage() const noexcept {

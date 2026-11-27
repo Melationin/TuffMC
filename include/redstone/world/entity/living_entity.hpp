@@ -116,7 +116,8 @@ public:
 
   bool addEffect(MobEffectInstance instance, Entity *source = nullptr);
   virtual bool canBeAffected(MobEffectId id) const {
-    (void)id;
+    if (id == MobEffectId::Infested && typeName() == "minecraft:silverfish")
+      return false;
     return true;
   }
   bool removeEffect(MobEffectId id);
@@ -127,6 +128,8 @@ public:
   activeEffects() const noexcept {
     return activeEffects_;
   }
+  std::function<void(const MobEffectInstance &)> onMobEffectAdded;
+  std::function<void(MobEffectId)> onMobEffectRemoved;
 
   const ItemStack &getItemBySlot(EquipmentSlot slot) const;
   virtual void setItemSlot(EquipmentSlot slot, ItemStack stack);
@@ -294,6 +297,7 @@ protected:
   virtual void onAttributeUpdated(AttributeId id);
 
   void tickEffects(World &world);
+  void updateEffectFlags();
   /// 消费 `AttributeMap` 中变脏的属性 ID 并触发生物状态联动（如最大血量下降时钳位当前生命值）。
   void refreshDirtyAttributes();
   int calculateFallDamage(double distance, float damageMultiplier) const;

@@ -2,6 +2,7 @@
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/item/enchantment.hpp"
+#include "redstone/world/item/potion_brewing.hpp"
 
 namespace redstone::net {
 void Session::acknowledge(int sequence) {
@@ -125,20 +126,48 @@ bool decodeComponentPatch(Reader &in, const Registry &registry, bool delimited,
           hasUnsupportedComponent = true;
       }
       const bool hasCustomColor = cr.bool_();
-      if (hasCustomColor) {
-        (void)cr.i32();
-        hasUnsupportedComponent = true;
-      }
+      if (hasCustomColor)
+        compData.potionCustomColor = cr.i32();
       const int customEffectCount = cr.varInt();
-      if (customEffectCount != 0) {
+      if (customEffectCount < 0 || customEffectCount > 256) {
         hasUnsupportedComponent = true;
-      } else {
-        const bool hasCustomName = cr.bool_();
-        if (hasCustomName) {
-          (void)cr.string();
-          hasUnsupportedComponent = true;
-        }
+        return;
       }
+      auto readDetails = [&](MobEffectId eid, int hiddenDepth,
+                             auto &self) -> std::optional<MobEffectInstance> {
+        if (hiddenDepth > 8) {
+          hasUnsupportedComponent = true;
+          return std::nullopt;
+        }
+        const int amp = std::clamp(cr.varInt(), 0, 255);
+        const int dur = cr.varInt();
+        const bool amb = cr.bool_();
+        const bool vis = cr.bool_();
+        const bool icon = cr.bool_();
+        MobEffectInstance inst(eid, dur, amp, amb, vis, icon);
+        if (cr.bool_()) {
+          auto nested = self(eid, hiddenDepth + 1, self);
+          if (!nested)
+            return std::nullopt;
+          inst.hiddenEffect = std::make_unique<MobEffectInstance>(*nested);
+        }
+        return inst;
+      };
+      for (int j = 0; j < customEffectCount; ++j) {
+        const int effId = cr.varInt();
+        const auto eid = mobEffectByRegistryId(effId);
+        if (!eid) {
+          hasUnsupportedComponent = true;
+          return;
+        }
+        auto inst = readDetails(*eid, 0, readDetails);
+        if (!inst)
+          return;
+        compData.potionCustomEffects.push_back(std::move(*inst));
+      }
+      const bool hasCustomName = cr.bool_();
+      if (hasCustomName)
+        compData.potionCustomName = cr.string();
     } else if (compId == 75) {
       const int n = cr.varInt();
       if (n < 0 || n > 256) {
@@ -857,6 +886,32 @@ void Session::sendEnchantmentMenuData() {
              openContainer_->enchantLevelClues[static_cast<std::size_t>(i)]);
 }
 
+void Session::sendBrewingStandMenuData(bool force) {
+  if (!openContainer_ ||
+      openContainer_->type != BlockEntityType::BrewingStand ||
+      phase_ != Phase::Play || !world_) {
+    return;
+  }
+  auto stand = brewingStandEntityAt(*world_, openContainer_->pos);
+  if (!stand)
+    return;
+  auto sendData = [&](int propId, int val) {
+    Writer out;
+    out.varInt(openContainer_->containerId);
+    out.i16(static_cast<std::int16_t>(propId));
+    out.i16(static_cast<std::int16_t>(val));
+    send("container_set_data", std::move(out));
+  };
+  if (force || stand->brewTime != openContainer_->lastBrewTime) {
+    openContainer_->lastBrewTime = stand->brewTime;
+    sendData(0, stand->brewTime);
+  }
+  if (force || stand->fuel != openContainer_->lastFuel) {
+    openContainer_->lastFuel = stand->fuel;
+    sendData(1, stand->fuel);
+  }
+}
+
 void Session::updateEnchantmentMenuSlots() {
   if (!openContainer_ || !openContainer_->isEnchantmentMenu || !world_)
     return;
@@ -986,6 +1041,8 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
   nbtText(openOut, std::string(desc.menuTitle(slotCount)));
   send("open_screen", std::move(openOut));
   sendContainerContent();
+  if (beType == BlockEntityType::BrewingStand)
+    sendBrewingStandMenuData(true);
 }
 
 void Session::returnItemToInventory(ItemStack stack) {
@@ -1099,6 +1156,8 @@ void Session::syncOpenContainer() {
     ++openContainer_->stateId;
     sendContainerContent();
   }
+  if (openContainer_->type == BlockEntityType::BrewingStand)
+    sendBrewingStandMenuData(false);
 }
 
 void Session::containerClose(Reader &in) {
@@ -1290,6 +1349,15 @@ void Session::containerClick(Reader &in) {
         isShulkerBoxItem(st)) {
       return false;
     }
+    if (menuSlot >= 0 && menuSlot < externalCount &&
+        openContainer_->type == BlockEntityType::BrewingStand) {
+      if (menuSlot == 3)
+        return PotionBrewing::isIngredient(st);
+      if (menuSlot == 4)
+        return PotionBrewing::isBrewingFuel(st);
+      return PotionBrewing::isContainer(st) ||
+             st.id == "minecraft:glass_bottle";
+    }
     return true;
   };
 
@@ -1306,6 +1374,11 @@ void Session::containerClick(Reader &in) {
       return 1;
     if (isEnchantmentMenu && menuSlot == 0)
       return 1;
+    if (!isPlayerInv && !isEnchantmentMenu &&
+        openContainer_->type == BlockEntityType::BrewingStand &&
+        menuSlot >= 0 && menuSlot <= 2) {
+      return 1;
+    }
     return st.maxStackSize();
   };
 
@@ -1469,6 +1542,24 @@ void Session::containerClick(Reader &in) {
           --moving.count;
           if (moving.count <= 0)
             moving = {};
+        }
+        setMenuSlot(slotNum, moving);
+      } else if (openContainer_->type == BlockEntityType::BrewingStand) {
+        if (slotNum < externalCount) {
+          insertRange(moving, externalCount, totalSlots);
+        } else if (PotionBrewing::isBrewingFuel(moving)) {
+          insertRange(moving, 4, 5);
+          if (!moving.empty() && PotionBrewing::isIngredient(moving))
+            insertRange(moving, 3, 4);
+        } else if (PotionBrewing::isIngredient(moving)) {
+          insertRange(moving, 3, 4);
+        } else if (PotionBrewing::isContainer(moving) ||
+                   moving.id == "minecraft:glass_bottle") {
+          insertRange(moving, 0, 3);
+        } else if (slotNum < externalCount + 27) {
+          insertRange(moving, externalCount + 27, totalSlots);
+        } else {
+          insertRange(moving, externalCount, externalCount + 27);
         }
         setMenuSlot(slotNum, moving);
       } else {

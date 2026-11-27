@@ -138,6 +138,8 @@ constexpr auto kNonMobFactories = std::to_array<EntityFactoryEntry>({
     {"minecraft:experience_bottle",
      &makePosLessEntity<ThrownExperienceBottle>},
     {"minecraft:splash_potion", &makePosLessEntity<ThrownPotion>},
+    {"minecraft:lingering_potion", &makePosLessEntity<ThrownLingeringPotion>},
+    {"minecraft:area_effect_cloud", &makePosLessEntity<AreaEffectCloud>},
     {"minecraft:wind_charge", &makePosLessEntity<WindCharge>},
     {"minecraft:small_fireball", &makePosLessEntity<SmallFireball>},
     {"minecraft:fireball", &makePosLessEntity<LargeFireball>},

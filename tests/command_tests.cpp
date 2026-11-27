@@ -822,8 +822,7 @@ void difficultyGameRuleGameModeSummonCommands() {
           "summon spectral_arrow via centralized factory");
   require(dispatcher.run("summon minecraft:player 9 64 9", adminSrc, ctx) == 0,
           "summon player rejected");
-  require(dispatcher.run("summon minecraft:area_effect_cloud 9 64 9", adminSrc,
-                         ctx) == 0,
+  require(dispatcher.run("summon minecraft:marker 9 64 9", adminSrc, ctx) == 0,
           "summon unmodeled entity rejected");
   require(world.entities.size() == 5, "all valid summoned entities added");
 }
@@ -944,6 +943,73 @@ void enchantCommands() {
                       .enchantmentLevel("minecraft:unbreaking") == 1,
           "/enchant defaults to level 1");
 }
+
+void effectCommands() {
+  Dispatcher dispatcher;
+  registerEffectCommand(dispatcher);
+  World world;
+  world.loadChunk(0, 0);
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "steve");
+  world.addEntity(player);
+  Context ctx{};
+  ctx.world = &world;
+  Source admin{2, "steve", &world, {}, {}, {}};
+
+  // /effect give defaults (30s = 600 ticks, amplifier 0, visible=true)
+  require(dispatcher.run("effect give steve minecraft:speed", admin, ctx) == 1 &&
+              has(admin, "commands.effect.give.success.single"),
+          "/effect give speed succeeds");
+  const auto *spd = player->getEffect(MobEffectId::Speed);
+  require(spd != nullptr && spd->duration == 600 && spd->amplifier == 0 &&
+              spd->visible,
+          "/effect give default duration/amp/visible");
+
+  // /effect give infinite + amplifier + hideParticles=true
+  admin.messages.clear();
+  require(dispatcher.run("effect give steve glowing infinite 2 true", admin,
+                         ctx) == 1 &&
+              has(admin, "commands.effect.give.success.single"),
+          "/effect give infinite glowing succeeds");
+  const auto *glow = player->getEffect(MobEffectId::Glowing);
+  require(glow != nullptr && glow->isInfiniteDuration() && glow->amplifier == 2 &&
+              !glow->visible,
+          "/effect give infinite + amp + hideParticles");
+
+  // /effect give instantaneous saturation ticks for given seconds (ticks)
+  player->foodData.foodLevel = 10;
+  player->foodData.saturationLevel = 0.0f;
+  admin.messages.clear();
+  require(dispatcher.run("effect give steve saturation 3 0 false", admin, ctx) == 1,
+          "/effect give saturation 3 succeeds");
+  world.tick();
+  require(player->foodData.foodLevel >= 11,
+          "/effect give saturation feeds player during ticks");
+
+  // /effect clear specific
+  admin.messages.clear();
+  require(dispatcher.run("effect clear steve minecraft:speed", admin, ctx) == 1 &&
+              has(admin, "commands.effect.clear.specific.success.single") &&
+              !player->hasEffect(MobEffectId::Speed),
+          "/effect clear specific removes speed");
+
+  // /effect clear (no target -> executor "steve") removes remaining effects
+  admin.messages.clear();
+  require(dispatcher.run("effect clear", admin, ctx) == 1 &&
+              has(admin, "commands.effect.clear.everything.success.single") &&
+              player->activeEffects().empty(),
+          "/effect clear removes all effects from executor");
+
+  // /effect clear again fails cleanly
+  admin.messages.clear();
+  require(dispatcher.run("effect clear steve", admin, ctx) == 0 &&
+              has(admin, "commands.effect.clear.everything.failed"),
+          "/effect clear fails when no effects active");
+
+  // Low permission rejected.
+  Source low{0, "steve", &world, {}, {}, {}};
+  require(dispatcher.run("effect give steve speed", low, ctx) == -1,
+          "low permission cannot run /effect");
+}
 } // namespace
 
 int main() {
@@ -963,6 +1029,7 @@ int main() {
     difficultyGameRuleGameModeSummonCommands();
     lootCommands();
     enchantCommands();
+    effectCommands();
     std::cout << "command tests passed\n";
     return 0;
   } catch (const std::exception &e) {

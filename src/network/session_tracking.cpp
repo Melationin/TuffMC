@@ -677,13 +677,21 @@ void Session::sendEntityDataValues(
       values.bool_(false); // skin patch: model。
       break;
     }
-    case EntityDataSerializer::Particle:
+    case EntityDataSerializer::Particle: {
+      const auto &p = std::get<ParticleOptionValue>(entry.value);
+      values.varInt(p.typeId);
+      if (p.typeId == 21) { // minecraft:entity_effect (ColorParticleOption)
+        values.i32(p.color);
+      } else {
+        throw ProtocolError("unsupported Particle typeId in tracking: " +
+                            std::to_string(p.typeId));
+      }
+      break;
+    }
     case EntityDataSerializer::Particles:
-      // 粒子载荷是 `ParticleOptions` 的变体（每个粒子类型自带不同附加字段），
-      // `EntityDataValue` 无法无损承载。显式抛错而不是发送半截数据包。
-      // TODO(S-5)：接入粒子注册表后按 `ParticleTypes.STREAM_CODEC` 编码。
+      // 粒子列表载荷尚无通用粒子列表类型，显式抛错而不是发送半截数据包。
       throw ProtocolError(
-          "EntityDataSerializer Particle/Particles is not encodable");
+          "EntityDataSerializer Particles is not encodable");
     case EntityDataSerializer::HumanoidArm:
       values.varInt(std::get<int>(entry.value));
       break;

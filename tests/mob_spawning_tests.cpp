@@ -453,13 +453,13 @@ void testUnsupportedPaths() {
   World world(-64, 320);
   require(createMob(world, "minecraft:item") == nullptr,
           "non-mob type must be rejected by createMob");
-  require(createMob(world, "minecraft:area_effect_cloud") == nullptr,
+  require(createMob(world, "minecraft:text_display") == nullptr,
           "unsupported mob type must be rejected by createMob");
   nbt::Tag unknownId;
   unknownId.type = 10;
   nbt::Tag idTag;
   idTag.type = 8;
-  idTag.text = "minecraft:area_effect_cloud";
+  idTag.text = "minecraft:text_display";
   unknownId.compound.emplace("id", idTag);
   nbt::Tag posTag;
   posTag.type = 9;

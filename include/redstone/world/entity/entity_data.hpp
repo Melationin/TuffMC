@@ -143,12 +143,19 @@ struct GlobalPosValue {
   bool operator==(const GlobalPosValue &) const = default;
 };
 
-/// 对应 `ResolvableProfile.Partial.STREAM_CODEC` 的可表示子集：
+/// `EntityDataSerializer::ResolvableProfile.Partial.STREAM_CODEC` 的可表示子集：
 /// 可选名字 + 可选 UUID + 空 properties（26.1 网络编码的 GameProfile 形式本实现不产生）。
 struct ProfileValue {
   std::optional<std::string> name;
   std::optional<EntityUuid> id;
   bool operator==(const ProfileValue &) const = default;
+};
+
+/// `EntityDataSerializer::Particle` 的载荷（`ParticleTypes.ENTITY_EFFECT` = 21 及其 ARGB 颜色）。
+struct ParticleOptionValue {
+  int typeId = 21;
+  std::int32_t color = -1;
+  bool operator==(const ParticleOptionValue &) const = default;
 };
 
 /// 所有受支持的同步实体元数据值类型的统一变体，避免堆分配与虚函数表开销。
@@ -174,7 +181,8 @@ using EntityDataValue = std::variant<
     Quaternionf,                // Quaternion（四元数）
     VillagerDataValue,          // VillagerData（村民类型/职业/等级）
     std::optional<GlobalPosValue>, // OptionalGlobalPos（可选全局坐标）
-    ProfileValue>;              // ResolvableProfile（可解析游戏档案）
+    ProfileValue,               // ResolvableProfile（可解析游戏档案）
+    ParticleOptionValue>;       // Particle（颜色粒子等简单粒子选项）
 
 /// 单条打包后的实体同步元数据项，供网络包编码器直接消费。
 struct EntityDataEntry {

@@ -297,7 +297,13 @@ void bindEntityBlockBehaviours(Block &block) {
   } else if (&block == &Blocks::COBWEB) {
     e.entityInside = [](World &, Pos, const BlockState &s, Entity &ent,
                         InsideBlockEffectApplier &, bool) {
-      ent.makeStuckInBlock(s, {0.25, 0.05, 0.25});
+      Vec3 speed{0.25, 0.05, 0.25};
+      if (ent.isLiving() &&
+          static_cast<const LivingEntity &>(ent).hasEffect(
+              MobEffectId::Weaving)) {
+        speed = {0.5, 0.25, 0.5};
+      }
+      ent.makeStuckInBlock(s, speed);
     };
   } else if (&block == &Blocks::SWEET_BERRY_BUSH) {
     e.entityInside = [](World &, Pos, const BlockState &s, Entity &ent,

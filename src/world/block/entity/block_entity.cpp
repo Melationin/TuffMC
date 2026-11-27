@@ -155,6 +155,8 @@ constexpr std::array<std::string_view, 4> kHopperNbtFields{
     "Items", "LootTable", "LootTableSeed", "TransferCooldown"};
 constexpr std::array<std::string_view, 1> kComparatorNbtFields{
     "OutputSignal"};
+constexpr std::array<std::string_view, 5> kBrewingStandNbtFields{
+    "Items", "LootTable", "LootTableSeed", "BrewTime", "Fuel"};
 
 void defaultNotifyMutation(World &world, Pos pos) {
   if (world.blockEntityMutationObserver)
@@ -297,6 +299,15 @@ void hopperSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
   setCompoundField(out, "TransferCooldown", makeIntTag(3, hopper.cooldownTime));
 }
 
+void brewingStandSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
+  containerSaveAdditional(be, out);
+  const auto &stand = static_cast<const BrewingStandBlockEntity &>(be);
+  setCompoundField(out, "BrewTime",
+                   makeIntTag(2, static_cast<std::int16_t>(stand.brewTime)));
+  setCompoundField(out, "Fuel",
+                   makeIntTag(1, static_cast<std::int8_t>(stand.fuel)));
+}
+
 void containerLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   auto &c = static_cast<ContainerBlockEntity &>(be);
   for (int i = 0; i < c.containerSize(); ++i)
@@ -333,6 +344,28 @@ void hopperLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   }
   if (be.cachedState.hasProperty("facing"))
     hopper.facing = directionFromString(be.cachedState.getView("facing", "down"));
+}
+
+void brewingStandLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
+  containerLoadAdditional(be, in);
+  auto &stand = static_cast<BrewingStandBlockEntity &>(be);
+  if (const nbt::Tag *bt = in.get("BrewTime");
+      bt && bt->type >= 1 && bt->type <= 4) {
+    stand.brewTime = static_cast<int>(bt->number);
+  } else {
+    stand.brewTime = 0;
+  }
+  if (stand.brewTime > 0) {
+    stand.brewingIngredient = stand.getItem(3).id;
+  } else {
+    stand.brewingIngredient.clear();
+  }
+  if (const nbt::Tag *fuelTag = in.get("Fuel");
+      fuelTag && fuelTag->type >= 1 && fuelTag->type <= 4) {
+    stand.fuel = static_cast<int>(fuelTag->number);
+  } else {
+    stand.fuel = 0;
+  }
 }
 
 void containerPreRemove(World &world, Pos pos, const BlockState &,
@@ -472,6 +505,23 @@ constexpr BlockEntityTypeDesc makeHopperDesc() {
   return d;
 }
 
+constexpr BlockEntityTypeDesc makeBrewingStandDesc() {
+  BlockEntityTypeDesc d = makeContainerDesc(
+      BlockEntityType::BrewingStand, "minecraft:brewing_stand",
+      &createSimpleBlockEntity<BrewingStandBlockEntity>, 11, 11,
+      "Brewing Stand", "Brewing Stand");
+  d.flags = BlockEntityFlags::IsContainer | BlockEntityFlags::HasCustomTicker |
+            BlockEntityFlags::AutoEnsureOnPlace;
+  d.saveAdditional = &brewingStandSaveAdditional;
+  d.loadAdditional = &brewingStandLoadAdditional;
+  d.registerTicker = [](World &world, const std::shared_ptr<BlockEntity> &e) {
+    world.registerContainerTicker(e->pos, blockEntityCast<ContainerBlockEntity>(e));
+  };
+  d.unregisterTicker = &hopperUnregisterTicker;
+  d.knownNbtFields = kBrewingStandNbtFields;
+  return d;
+}
+
 // ---------------------------------------------------------------------------
 // Static descriptor table indexed by uint8_t(BlockEntityType)
 // ---------------------------------------------------------------------------
@@ -550,6 +600,7 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                       &createSimpleBlockEntity<ShulkerBoxBlockEntity>, 20, 20,
                       "Shulker Box", "Shulker Box", nullptr,
                       &shulkerBoxPreRemove),
+    makeBrewingStandDesc(),
 };
 
 } // namespace
@@ -574,6 +625,8 @@ void bindBlockEntityType(Block &block) {
     block.blockEntityType_ = BlockEntityType::Comparator;
   else if (block.isShulkerBox())
     block.blockEntityType_ = BlockEntityType::ShulkerBox;
+  else if (&block == &Blocks::BREWING_STAND)
+    block.blockEntityType_ = BlockEntityType::BrewingStand;
   else
     block.blockEntityType_ = BlockEntityType::Unknown;
 }
