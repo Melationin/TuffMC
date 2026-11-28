@@ -3,6 +3,7 @@
 /// @brief 对齐 Minecraft Java Edition 26.1 的村民类型、职业、等级经验阈值与交易报价系统
 ///        （`VillagerType` / `VillagerProfession` / `VillagerData` / `MerchantOffer` / `MerchantOffers`）。
 
+#include "redstone/core/codec.hpp"
 #include "redstone/core/nbt.hpp"
 #include "redstone/world/entity/entity_data.hpp"
 #include "redstone/world/level/poi.hpp"
@@ -117,6 +118,27 @@ struct MerchantOffer {
   nbt::Tag save() const;
   static std::optional<MerchantOffer> load(const nbt::Tag &compound);
 };
+
+namespace codec {
+
+/// 单条交易报价的 NBT 编解码：`encode` 转发 `MerchantOffer::save()`，
+/// `decode` 转发 `MerchantOffer::load()`；后者返回 `std::nullopt`
+/// （非 Compound、缺 `buy`/`sell` 或物品栈无法解码）时统一映射为
+/// `CodecErrorCode::InvalidValue`。`MerchantOffer::save` / `MerchantOffer::load`
+/// 的签名与语义保持不变（旧入口全部保留）。
+template <>
+struct NbtCodec<MerchantOffer> {
+  static nbt::Tag encode(const MerchantOffer &offer) { return offer.save(); }
+
+  static CodecResult<MerchantOffer> decode(const nbt::Tag &tag) {
+    if (auto offer = MerchantOffer::load(tag))
+      return CodecResult<MerchantOffer>::ok(std::move(*offer));
+    return CodecResult<MerchantOffer>::fail(CodecErrorCode::InvalidValue,
+                                            "invalid merchant offer");
+  }
+};
+
+} // namespace codec
 
 /// 交易报价列表，对齐 26.1 `net.minecraft.world.item.trading.MerchantOffers`。
 struct MerchantOffers {

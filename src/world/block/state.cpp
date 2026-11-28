@@ -1,4 +1,7 @@
 #include "redstone/world/level/world.hpp"
+
+#include "redstone/world/block/block_nbt_codec.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -780,4 +783,79 @@ const std::vector<BlockRegistration> &blockRegistry() {
   }();
   return entries;
 }
+// ---------------------------------------------------------------------------
+// BlockState NBT codec (codec::NbtCodec<BlockState>)
+//
+// 逐字段对齐迁移前的 entity_nbt::encodeBlockStateTag / decodeBlockStateTag
+// （以及 block_entity.cpp 中同语义的内部实现），只把「属性表非空才写 Properties」
+// 「空气一律写 minecraft:air」「解码要求方块已注册且 supported()」这三条既有契约
+// 原样固化到统一入口上。
+// ---------------------------------------------------------------------------
+namespace codec {
+
+nbt::Tag NbtCodec<BlockState>::encode(const BlockState &state) {
+  nbt::Tag tag = nbt_util::compoundTag();
+  // 空气（含 cave_air/void_air 等 air-like 方块）与未绑定方块的默认状态一律规范化为
+  // minecraft:air，且不写 Properties——与迁移前实现逐字节一致。
+  const BlockState effective = state.isAir() ? airState() : state;
+  nbt_util::putTag(tag, "Name",
+                   nbt_util::strTag(state.isAir() ? "minecraft:air"
+                                                  : state.name()));
+  const auto props = effective.properties();
+  if (!props.empty()) {
+    nbt::Tag ptag = nbt_util::compoundTag();
+    // 属性按 std::map 的键序写出（BlockState::properties() 的既有返回顺序）。
+    for (const auto &[key, value] : props)
+      nbt_util::putTag(ptag, key, nbt_util::strTag(value));
+    nbt_util::putTag(tag, "Properties", std::move(ptag));
+  }
+  return tag;
+}
+
+CodecResult<BlockState> NbtCodec<BlockState>::decode(const nbt::Tag &tag) {
+  if (tag.type != 10)
+    return CodecResult<BlockState>::fail(CodecErrorCode::InvalidType,
+                                         "block state is not a compound");
+  const nbt::Tag *nameTag = nbt_util::getField(tag, "Name");
+  if (!nameTag)
+    return CodecResult<BlockState>::fail(CodecErrorCode::Missing,
+                                         "missing block state Name");
+  if (nameTag->type != 8)
+    return CodecResult<BlockState>::fail(CodecErrorCode::InvalidType,
+                                         "block state Name is not a string");
+  if (nameTag->text.empty())
+    return CodecResult<BlockState>::fail(CodecErrorCode::InvalidValue,
+                                         "empty block state Name");
+  // 只重建注册表中受支持的方块：未注册或占位方块没有可信的状态定义，
+  // 迁移前同样拒绝（避免凭空猜测属性组合）。
+  const Block *block = findBlockByName(nameTag->text);
+  if (!block || !block->supported())
+    return CodecResult<BlockState>::fail(CodecErrorCode::InvalidValue,
+                                         "unknown or unsupported block name");
+  std::map<std::string, std::string> props;
+  if (const nbt::Tag *ptag = nbt_util::getField(tag, "Properties")) {
+    if (ptag->type != 10)
+      return CodecResult<BlockState>::fail(
+          CodecErrorCode::InvalidType,
+          "block state Properties is not a compound");
+    for (const auto &[key, value] : ptag->compound) {
+      if (value.type != 8)
+        return CodecResult<BlockState>::fail(
+            CodecErrorCode::InvalidType,
+            "block state property value is not a string");
+      props.emplace(key, value.text);
+    }
+  }
+  std::uint32_t variant = 0;
+  // variantOf 拒绝不属于该方块 StateDefinition 的属性名或取值，绝不静默回退默认状态。
+  if (!block->stateDefinition().variantOf(props, variant))
+    return CodecResult<BlockState>::fail(
+        CodecErrorCode::InvalidValue,
+        "block state properties do not match the block state definition");
+  return CodecResult<BlockState>::ok(
+      BlockState::fromId(block->firstState() + variant));
+}
+
+} // namespace codec
+
 } // namespace redstone

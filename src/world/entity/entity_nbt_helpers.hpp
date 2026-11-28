@@ -1,14 +1,21 @@
 #pragma once
 /// @file entity_nbt_helpers.hpp
 /// @brief 实体子类 `addAdditionalSaveData` / `readAdditionalSaveData` 共用的内部 NBT 读写辅助函数。
+///
+/// Phase 5 起，通用标签读写（`addTag` / `intTag` / `realTag` / `strTag` / `field` /
+/// `integerField` / `realField`）与方块状态编解码（`encodeBlockStateTag` /
+/// `decodeBlockStateTag`）全部**薄转发**到 `redstone::nbt_util::*` 与
+/// `codec::NbtCodec<BlockState>`。保留 `entity_nbt::` 旧名称，避免大面积改动实体子类源码，
+/// 同时保证仓库内只剩一份行为实现。
 
+#include "redstone/core/codec.hpp"
 #include "redstone/core/nbt.hpp"
+#include "redstone/world/block/block_nbt_codec.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/item/item.hpp"
 
 #include <cstdint>
 #include <initializer_list>
-#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -16,30 +23,27 @@
 
 namespace redstone::entity_nbt {
 
+/// 向 Compound 写入字段并维护 `compoundOrder`。
+///
+/// 旧实现是 `compoundOrder.push_back(name); compound.emplace(...)`；现转发到
+/// `nbt_util::putTag`。对「键此前不存在」的写入两者逐字节等价（顺序表追加一项 +
+/// map 插入一项）；对「键已存在」的写入新实现原地覆盖值且不追加顺序项，而旧实现会
+/// 重复追加 `compoundOrder` 条目并让 `emplace` 静默失败保留旧值。仓库内所有
+/// `entity_nbt::addTag` 调用点均已核实为不重复键（详见 Phase 5 交付报告），因此行为不变。
 inline void addTag(nbt::Tag &compound, std::string name, nbt::Tag value) {
-  compound.compoundOrder.push_back(name);
-  compound.compound.emplace(std::move(name), std::move(value));
+  nbt_util::putTag(compound, std::move(name), std::move(value));
 }
 
 inline nbt::Tag intTag(std::uint8_t type, std::int64_t value) {
-  nbt::Tag t;
-  t.type = type;
-  t.number = value;
-  return t;
+  return nbt_util::intTag(type, value);
 }
 
 inline nbt::Tag realTag(std::uint8_t type, double value) {
-  nbt::Tag t;
-  t.type = type;
-  t.real = value;
-  return t;
+  return nbt_util::realTag(type, value);
 }
 
 inline nbt::Tag strTag(std::string value) {
-  nbt::Tag t;
-  t.type = 8;
-  t.text = std::move(value);
-  return t;
+  return nbt_util::strTag(std::move(value));
 }
 
 inline nbt::Tag makeFloatList(std::initializer_list<float> values) {
@@ -60,69 +64,32 @@ inline nbt::Tag makeIntArray(std::initializer_list<std::int32_t> values) {
 }
 
 inline const nbt::Tag *field(const nbt::Tag &compound, std::string_view key) {
-  return compound.type == 10 ? compound.get(std::string(key)) : nullptr;
+  return nbt_util::getField(compound, key);
 }
 
 inline std::optional<std::int64_t> integerField(const nbt::Tag &compound,
                                                 std::string_view key) {
-  const nbt::Tag *t = field(compound, key);
-  if (!t || t->type < 1 || t->type > 4)
-    return std::nullopt;
-  return t->number;
+  return nbt_util::getInt(compound, key);
 }
 
 inline std::optional<double> realField(const nbt::Tag &compound,
                                        std::string_view key) {
-  const nbt::Tag *t = field(compound, key);
-  if (!t)
-    return std::nullopt;
-  if (t->type == 5 || t->type == 6)
-    return t->real;
-  if (t->type >= 1 && t->type <= 4)
-    return static_cast<double>(t->number);
-  return std::nullopt;
+  return nbt_util::getReal(compound, key);
 }
 
+/// 方块状态 NBT 编码：直接转发到 `codec::NbtCodec<BlockState>`（`{Name, Properties?}`）。
 inline nbt::Tag encodeBlockStateTag(const BlockState &state) {
-  nbt::Tag tag;
-  tag.type = 10;
-  const BlockState effective = state.isAir() ? airState() : state;
-  addTag(tag, "Name",
-         strTag(state.isAir() ? "minecraft:air" : state.name()));
-  const auto props = effective.properties();
-  if (!props.empty()) {
-    nbt::Tag ptag;
-    ptag.type = 10;
-    for (const auto &[k, v] : props)
-      addTag(ptag, k, strTag(v));
-    addTag(tag, "Properties", std::move(ptag));
-  }
-  return tag;
+  return codec::NbtCodec<BlockState>::encode(state);
 }
 
+/// 方块状态 NBT 解码：转发到 `codec::NbtCodec<BlockState>`，失败时保持 `out` 不被改写，
+/// 与迁移前「翻译失败不写 out」的契约一致。
 inline bool decodeBlockStateTag(const nbt::Tag &tag, BlockState &out) {
-  if (tag.type != 10)
+  codec::CodecResult<BlockState> decoded =
+      codec::NbtCodec<BlockState>::decode(tag);
+  if (!decoded)
     return false;
-  const nbt::Tag *nameTag = field(tag, "Name");
-  if (!nameTag || nameTag->type != 8 || nameTag->text.empty())
-    return false;
-  const Block *block = findBlockByName(nameTag->text);
-  if (!block || !block->supported())
-    return false;
-  std::map<std::string, std::string> props;
-  if (const nbt::Tag *ptag = field(tag, "Properties")) {
-    if (ptag->type != 10)
-      return false;
-    for (const auto &[k, v] : ptag->compound) {
-      if (v.type != 8)
-        return false;
-      props.emplace(k, v.text);
-    }
-  }
-  std::uint32_t variant = 0;
-  if (!block->stateDefinition().variantOf(props, variant))
-    return false;
-  out = BlockState::fromId(block->firstState() + variant);
+  out = decoded.value();
   return true;
 }
 

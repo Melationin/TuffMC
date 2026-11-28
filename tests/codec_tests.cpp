@@ -1,4 +1,6 @@
 #include "redstone/core/codec.hpp"
+#include "redstone/world/block/block_nbt_codec.hpp"
+#include "redstone/world/entity/npc/merchant_offers.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/level/saved_data.hpp"
 
@@ -1055,6 +1057,283 @@ void testComponentNbtLenientDecode() {
 }
 
 
+// ---- 第 4 组：Phase 5.3 —— NbtCodec<MerchantOffer> 往返与非法输入 ----
+
+// `MerchantOffer::save` / `load` 的签名与语义保持不变，`NbtCodec<MerchantOffer>`
+// 只是它们的薄包装：编码结果必须与 `save()` 完全等值，解码必须与 `load()` 同源。
+void testMerchantOfferNbtCodec() {
+  static_assert(codec::NbtCodable<MerchantOffer>);
+
+  MerchantOffer offer;
+  offer.baseCostA = itemStack("minecraft:emerald", 3);
+  offer.costB = itemStack("minecraft:book", 1);
+  offer.result = itemStack("minecraft:enchanted_book", 1);
+  offer.uses = 2;
+  offer.maxUses = 16;
+  offer.rewardExp = false;
+  offer.specialPriceDiff = -3;
+  offer.demand = 7;
+  offer.priceMultiplier = 0.125f;
+  offer.xp = 5;
+
+  // --- 26.1 键名 / Tag 类型 / 写出顺序 ---
+  const nbt::Tag encoded = codec::encodeNbt(offer);
+  assert(encoded.type == 10);
+  const std::vector<std::string> expectedOrder = {
+      "buy",    "buyB",        "sell",  "uses",   "maxUses",
+      "rewardExp", "specialPrice", "demand", "priceMultiplier", "xp"};
+  assert(encoded.compoundOrder == expectedOrder);
+  assert(encoded.compound.at("buy").type == 10);
+  assert(encoded.compound.at("buyB").type == 10);
+  assert(encoded.compound.at("sell").type == 10);
+  assert(encoded.compound.at("uses").type == 3);
+  assert(encoded.compound.at("uses").number == 2);
+  assert(encoded.compound.at("maxUses").type == 3);
+  assert(encoded.compound.at("maxUses").number == 16);
+  assert(encoded.compound.at("rewardExp").type == 1);
+  assert(encoded.compound.at("rewardExp").number == 0);
+  assert(encoded.compound.at("specialPrice").type == 3);
+  assert(encoded.compound.at("specialPrice").number == -3);
+  assert(encoded.compound.at("demand").type == 3);
+  assert(encoded.compound.at("demand").number == 7);
+  assert(encoded.compound.at("priceMultiplier").type == 5);
+  assert(encoded.compound.at("priceMultiplier").real == 0.125);
+  assert(encoded.compound.at("xp").type == 3);
+  assert(encoded.compound.at("xp").number == 5);
+
+  // 薄转发：编码结果与 `MerchantOffer::save()` 语义完全一致。
+  assert(nbt_util::tagsEqual(encoded, offer.save()));
+
+  // --- 往返 ---
+  const auto decoded = codec::decodeNbt<MerchantOffer>(encoded);
+  assert(decoded.hasValue());
+  assert(decoded.code() == codec::CodecErrorCode::Ok);
+  const MerchantOffer &back = decoded.value();
+  assert(back.baseCostA == offer.baseCostA);
+  assert(back.costB == offer.costB);
+  assert(back.result == offer.result);
+  assert(back.uses == 2);
+  assert(back.maxUses == 16);
+  assert(!back.rewardExp);
+  assert(back.specialPriceDiff == -3);
+  assert(back.demand == 7);
+  assert(back.priceMultiplier == 0.125f);
+  assert(back.xp == 5);
+  // 解码结果与 `MerchantOffer::load()` 同源（逐字段等价）。
+  const auto viaLegacy = MerchantOffer::load(encoded);
+  assert(viaLegacy.has_value());
+  assert(viaLegacy->uses == back.uses && viaLegacy->maxUses == back.maxUses &&
+         viaLegacy->rewardExp == back.rewardExp &&
+         viaLegacy->specialPriceDiff == back.specialPriceDiff &&
+         viaLegacy->demand == back.demand &&
+         viaLegacy->priceMultiplier == back.priceMultiplier &&
+         viaLegacy->xp == back.xp);
+
+  // --- 可选字段缺省的既定语义（由 `MerchantOffer::load` 决定，编码器不参与）---
+  nbt::Tag minimal = nbt_util::compoundTag();
+  nbt_util::putTag(minimal, "buy", encodeItemStackNbt(offer.baseCostA, true));
+  nbt_util::putTag(minimal, "sell", encodeItemStackNbt(offer.result, true));
+  const auto minimalDecoded = codec::decodeNbt<MerchantOffer>(minimal);
+  assert(minimalDecoded.hasValue());
+  assert(minimalDecoded.value().costB.empty());
+  assert(minimalDecoded.value().uses == 0);
+  assert(minimalDecoded.value().maxUses == 4); // 缺省 maxUses 的既有默认值
+  assert(minimalDecoded.value().rewardExp);    // 缺省 rewardExp 为 true
+  assert(minimalDecoded.value().specialPriceDiff == 0);
+  assert(minimalDecoded.value().demand == 0);
+  assert(minimalDecoded.value().priceMultiplier == 0.05f);
+  assert(minimalDecoded.value().xp == 1);
+
+  // 没有 costB 时编码不得凭空写出 `buyB`。
+  MerchantOffer noB;
+  noB.baseCostA = itemStack("minecraft:emerald", 1);
+  noB.result = itemStack("minecraft:stone", 2);
+  const nbt::Tag noBTag = codec::encodeNbt(noB);
+  assert(nbt_util::getField(noBTag, "buyB") == nullptr);
+  assert(noBTag.compoundOrder.size() == 9);
+  const auto noBDecoded = codec::decodeNbt<MerchantOffer>(noBTag);
+  assert(noBDecoded.hasValue());
+  assert(noBDecoded.value().costB.empty());
+  assert(noBDecoded.value().baseCostA.is("minecraft:emerald") &&
+         noBDecoded.value().baseCostA.count == 1);
+
+  // --- 非法输入：`MerchantOffer::load` 返回 nullopt 一律映射为 InvalidValue ---
+  // 非 Compound。
+  assert(codec::decodeNbt<MerchantOffer>(nbt_util::strTag("nope")).code() ==
+         codec::CodecErrorCode::InvalidValue);
+  // 空 Compound（缺 buy/sell）。
+  assert(codec::decodeNbt<MerchantOffer>(nbt_util::compoundTag()).code() ==
+         codec::CodecErrorCode::InvalidValue);
+  // 缺 sell。
+  nbt::Tag missingSell = nbt_util::compoundTag();
+  nbt_util::putTag(missingSell, "buy", encodeItemStackNbt(offer.baseCostA, true));
+  assert(codec::decodeNbt<MerchantOffer>(missingSell).code() ==
+         codec::CodecErrorCode::InvalidValue);
+  // buy 不是可解码的物品栈。
+  nbt::Tag badBuy = nbt_util::compoundTag();
+  nbt_util::putTag(badBuy, "buy", nbt_util::strTag("not an item"));
+  nbt_util::putTag(badBuy, "sell", encodeItemStackNbt(offer.result, true));
+  assert(codec::decodeNbt<MerchantOffer>(badBuy).code() ==
+         codec::CodecErrorCode::InvalidValue);
+  // 相同输入在旧入口下同样是 nullopt，说明两者判据一致。
+  assert(!MerchantOffer::load(badBuy).has_value());
+
+  // --- 二进制 NBT 写盘再解析后仍可解码 ---
+  const nbt::RootTag root{std::string{"offer"}, encoded};
+  const nbt::RootTag reparsed = nbt::parseRoot(nbt::writeRoot(root));
+  assert(nbt_util::tagsEqual(reparsed.value, encoded));
+  const auto fromBinary = codec::decodeNbt<MerchantOffer>(reparsed.value);
+  assert(fromBinary.hasValue());
+  assert(fromBinary.value().baseCostA == offer.baseCostA);
+  assert(fromBinary.value().priceMultiplier == 0.125f);
+}
+
+// ---- 第 4 组：Phase 5.3 —— NbtCodec<BlockState> 往返与非法输入 ----
+
+void testBlockStateNbtCodec() {
+  static_assert(codec::NbtCodable<BlockState>);
+
+  // --- 带属性的方块状态：{Name, Properties} 逐字段核对 ---
+  const BlockState stairs("minecraft:oak_stairs",
+                          {{"facing", "east"},
+                           {"half", "top"},
+                           {"shape", "straight"},
+                           {"waterlogged", "true"}});
+  const nbt::Tag stairsTag = codec::encodeNbt(stairs);
+  assert(stairsTag.type == 10);
+  assert(stairsTag.compoundOrder ==
+         (std::vector<std::string>{"Name", "Properties"}));
+  assert(stairsTag.compound.at("Name").type == 8);
+  assert(stairsTag.compound.at("Name").text == "minecraft:oak_stairs");
+  const nbt::Tag &props = stairsTag.compound.at("Properties");
+  assert(props.type == 10);
+  // 属性一律写成 String，且顺序为 std::map 的键序（与迁移前实现一致）。
+  assert(props.compoundOrder ==
+         (std::vector<std::string>{"facing", "half", "shape", "waterlogged"}));
+  assert(props.compound.at("facing").type == 8 &&
+         props.compound.at("facing").text == "east");
+  assert(props.compound.at("half").type == 8 &&
+         props.compound.at("half").text == "top");
+  assert(props.compound.at("shape").type == 8 &&
+         props.compound.at("shape").text == "straight");
+  assert(props.compound.at("waterlogged").type == 8 &&
+         props.compound.at("waterlogged").text == "true");
+
+  // --- 往返：状态身份（注册表 id）原样恢复 ---
+  const auto stairsDecoded = codec::decodeNbt<BlockState>(stairsTag);
+  assert(stairsDecoded.hasValue());
+  assert(stairsDecoded.code() == codec::CodecErrorCode::Ok);
+  assert(stairsDecoded.value() == stairs);
+  assert(stairsDecoded.value().id() == stairs.id());
+  assert(nbt_util::tagsEqual(codec::encodeNbt(stairsDecoded.value()), stairsTag));
+
+  // --- 无属性方块：只写 Name，不写空的 Properties ---
+  const BlockState stone("minecraft:stone");
+  const nbt::Tag stoneTag = codec::encodeNbt(stone);
+  assert(stoneTag.compound.size() == 1);
+  assert(stoneTag.compoundOrder == (std::vector<std::string>{"Name"}));
+  assert(nbt_util::getField(stoneTag, "Properties") == nullptr);
+  const auto stoneDecoded = codec::decodeNbt<BlockState>(stoneTag);
+  assert(stoneDecoded.hasValue());
+  assert(stoneDecoded.value() == stone);
+  assert(!stoneDecoded.value().isAir());
+
+  // --- 空气规范化：`minecraft:air` 且无 Properties ---
+  const nbt::Tag airTag = codec::encodeNbt(BlockState{});
+  assert(airTag.compound.size() == 1);
+  assert(airTag.compound.at("Name").text == "minecraft:air");
+  const auto airDecoded = codec::decodeNbt<BlockState>(airTag);
+  assert(airDecoded.hasValue());
+  assert(airDecoded.value().isAir());
+  // cave_air / void_air 等 air-like 状态同样规范化为 minecraft:air。
+  const nbt::Tag caveAirTag =
+      codec::encodeNbt(BlockState("minecraft:cave_air"));
+  assert(caveAirTag.compound.at("Name").text == "minecraft:air");
+  assert(nbt_util::tagsEqual(caveAirTag, airTag));
+
+  // --- 缺省属性取 StateDefinition 默认值（与迁移前解码一致）---
+  nbt::Tag partial = nbt_util::compoundTag();
+  nbt_util::putTag(partial, "Name", nbt_util::strTag("minecraft:oak_stairs"));
+  nbt::Tag partialProps = nbt_util::compoundTag();
+  nbt_util::putTag(partialProps, "facing", nbt_util::strTag("east"));
+  nbt_util::putTag(partial, "Properties", std::move(partialProps));
+  const auto partialDecoded = codec::decodeNbt<BlockState>(partial);
+  assert(partialDecoded.hasValue());
+  const BlockState &partialState = partialDecoded.value();
+  assert(partialState.get("facing") == "east");
+  assert(partialState.get("half") == "bottom");
+  assert(partialState.get("shape") == "straight");
+  assert(partialState.get("waterlogged") == "false");
+  // 重新编码会把缺省属性补齐（properties() 返回完整属性表）。
+  const nbt::Tag partialReencoded = codec::encodeNbt(partialState);
+  assert(partialReencoded.compound.at("Properties").compound.size() == 4);
+
+  // --- 非法输入 ---
+  // 非 Compound。
+  assert(codec::decodeNbt<BlockState>(nbt_util::strTag("stone")).code() ==
+         codec::CodecErrorCode::InvalidType);
+  // 缺 Name。
+  assert(codec::decodeNbt<BlockState>(nbt_util::compoundTag()).code() ==
+         codec::CodecErrorCode::Missing);
+  // Name 类型错误。
+  nbt::Tag badNameType = nbt_util::compoundTag();
+  nbt_util::putTag(badNameType, "Name", nbt_util::int32Tag(1));
+  assert(codec::decodeNbt<BlockState>(badNameType).code() ==
+         codec::CodecErrorCode::InvalidType);
+  // 空 Name。
+  nbt::Tag emptyName = nbt_util::compoundTag();
+  nbt_util::putTag(emptyName, "Name", nbt_util::strTag(""));
+  assert(codec::decodeNbt<BlockState>(emptyName).code() ==
+         codec::CodecErrorCode::InvalidValue);
+  // 未注册的方块名。
+  nbt::Tag unknownBlock = nbt_util::compoundTag();
+  nbt_util::putTag(unknownBlock, "Name",
+                   nbt_util::strTag("minecraft:not_a_real_block"));
+  assert(codec::decodeNbt<BlockState>(unknownBlock).code() ==
+         codec::CodecErrorCode::InvalidValue);
+  // Properties 不是 Compound。
+  nbt::Tag badPropsType = nbt_util::compoundTag();
+  nbt_util::putTag(badPropsType, "Name",
+                   nbt_util::strTag("minecraft:oak_stairs"));
+  nbt_util::putTag(badPropsType, "Properties", nbt_util::strTag("east"));
+  assert(codec::decodeNbt<BlockState>(badPropsType).code() ==
+         codec::CodecErrorCode::InvalidType);
+  // 属性值不是 String。
+  nbt::Tag badPropValue = nbt_util::compoundTag();
+  nbt_util::putTag(badPropValue, "Name",
+                   nbt_util::strTag("minecraft:oak_stairs"));
+  nbt::Tag badPropValueProps = nbt_util::compoundTag();
+  nbt_util::putTag(badPropValueProps, "facing", nbt_util::int32Tag(0));
+  nbt_util::putTag(badPropValue, "Properties", std::move(badPropValueProps));
+  assert(codec::decodeNbt<BlockState>(badPropValue).code() ==
+         codec::CodecErrorCode::InvalidType);
+  // 属性名不属于该方块的 StateDefinition。
+  nbt::Tag unknownProp = nbt_util::compoundTag();
+  nbt_util::putTag(unknownProp, "Name", nbt_util::strTag("minecraft:stone"));
+  nbt::Tag unknownPropProps = nbt_util::compoundTag();
+  nbt_util::putTag(unknownPropProps, "facing", nbt_util::strTag("east"));
+  nbt_util::putTag(unknownProp, "Properties", std::move(unknownPropProps));
+  assert(codec::decodeNbt<BlockState>(unknownProp).code() ==
+         codec::CodecErrorCode::InvalidValue);
+  // 属性值不属于该方块的 StateDefinition。
+  nbt::Tag badPropEnum = nbt_util::compoundTag();
+  nbt_util::putTag(badPropEnum, "Name",
+                   nbt_util::strTag("minecraft:oak_stairs"));
+  nbt::Tag badPropEnumProps = nbt_util::compoundTag();
+  nbt_util::putTag(badPropEnumProps, "facing", nbt_util::strTag("up"));
+  nbt_util::putTag(badPropEnum, "Properties", std::move(badPropEnumProps));
+  assert(codec::decodeNbt<BlockState>(badPropEnum).code() ==
+         codec::CodecErrorCode::InvalidValue);
+
+  // --- 二进制 NBT 写盘再解析后仍可解码 ---
+  const nbt::RootTag root{std::string{"block_state"}, stairsTag};
+  const nbt::RootTag reparsed = nbt::parseRoot(nbt::writeRoot(root));
+  assert(nbt_util::tagsEqual(reparsed.value, stairsTag));
+  const auto fromBinary = codec::decodeNbt<BlockState>(reparsed.value);
+  assert(fromBinary.hasValue());
+  assert(fromBinary.value() == stairs);
+}
+
 // ---- 第 3 组：SavedData 统一持久化契约（Phase 4.3）----
 
 // 最小 SavedData 实现：document 里的 data.counter 是唯一已建模字段，
@@ -1385,6 +1664,8 @@ int main() {
   testComponentNbtTypeMismatchFallsBackToExtra();
   testLegacyNestedEnchantmentLevels();
   testComponentNbtLenientDecode();
+  testMerchantOfferNbtCodec();
+  testBlockStateNbtCodec();
   testSavedDataContract();
   std::cout << "codec_tests passed\n";
   return 0;
