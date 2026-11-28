@@ -8,6 +8,7 @@
 /// `net.minecraft.world.level.levelgen.XoroshiroRandomSource`。
 
 #include "redstone/core/nbt.hpp"
+#include "redstone/world/level/saved_data.hpp"
 #include "redstone/world/levelgen/random_source.hpp"
 
 #include <cstdint>
@@ -56,7 +57,7 @@ std::filesystem::path randomSequencesPath(const std::filesystem::path &worldDir)
 /// 服务端/世界级命名随机序列管理器（对应 `net.minecraft.world.RandomSequences`）。
 /// 支持世界种子 + 序列名派生、`salt` / `include_world_seed` / `include_sequence_id`
 /// 配置、脏标记包装器 `DirtyMarkingRandomSource`，以及 26.1 SavedData NBT 读写。
-class RandomSequences {
+class RandomSequences : public SavedData {
 public:
   static constexpr std::int32_t kDataVersion = 4786;
 
@@ -99,6 +100,7 @@ public:
 
   /// 从 `data/minecraft/random_sequences.dat` 加载；文件不存在时返回默认空容器。
   /// 若 DataVersion != 4786 或 NBT 结构畸形则抛出 `nbt::Error`。
+  /// 读盘与 DataVersion 校验由 `SavedData::loadFile` 承担，NBT 结构校验仍由 `fromNbt` 负责。
   static RandomSequences load(const std::filesystem::path &path);
 
   /// 获取或按需创建指定 key 的随机序列，并返回会标记脏状态的随机源包装器。
@@ -134,16 +136,16 @@ public:
     }
   }
 
-  bool dirty() const noexcept { return dirty_; }
-  void setDirty(bool value = true) noexcept { dirty_ = value; }
-
-  /// 仅当 dirty() 为真时写入 gzip NBT 文件，保留未知顶层字段并更新 `data`。
+  /// `dirty()` / `setDirty()` / `clearDirty()` 与 `saveIfDirty(path)` 均继承自
+  /// `SavedData`：仅当 dirty 为真时写入 gzip NBT 文件，保留未知顶层字段并更新 `data`，
   /// 写入成功后清除 dirty 标志并返回 true。
-  bool saveIfDirty(const std::filesystem::path &path);
 
   /// 序列化为完整 26.1 SavedData 根文档（DataVersion = 4786）。
   nbt::RootTag toNbt() const;
   static RandomSequences fromNbt(const nbt::RootTag &root);
+
+  void loadFromDocument(const nbt::RootTag &root) override;
+  void saveToDocument(nbt::RootTag &document) const override;
 
 private:
   static std::string normalizeKey(std::string_view key);
@@ -156,8 +158,6 @@ private:
   bool includeWorldSeed_ = true;
   bool includeSequenceId_ = true;
   std::map<std::string, RandomSequence, std::less<>> sequences_;
-  nbt::RootTag document_;
-  bool dirty_ = false;
 };
 
 } // namespace redstone

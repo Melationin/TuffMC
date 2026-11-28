@@ -4,13 +4,10 @@
 #include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/levelgen/structure.hpp"
 #include <algorithm>
-#include <atomic>
 #include <bit>
 #include <climits>
 #include <cmath>
-#include <cerrno>
 #include <cstring>
-#include <cstdio>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -540,79 +537,10 @@ std::filesystem::path ticketDataPath(const std::filesystem::path &regionDirector
          "chunk_tickets.dat";
 }
 
-namespace {
-class TemporaryPath {
-public:
-  explicit TemporaryPath(std::filesystem::path path)
-      : path_(std::move(path)) {}
-  ~TemporaryPath() {
-    if (!active_)
-      return;
-    std::error_code ignored;
-    std::filesystem::remove(path_, ignored);
-  }
-  TemporaryPath(const TemporaryPath &) = delete;
-  TemporaryPath &operator=(const TemporaryPath &) = delete;
-  const std::filesystem::path &path() const { return path_; }
-  void release() { active_ = false; }
-private:
-  std::filesystem::path path_;
-  bool active_ = true;
-};
-
-TemporaryPath createExclusiveTemp(const std::filesystem::path &target,
-                                  std::span<const std::uint8_t> bytes) {
-  static std::atomic<std::uint64_t> serial{0};
-  const auto base = target.filename().string();
-  for (int attempt = 0; attempt < 100; ++attempt) {
-    const auto candidate =
-        target.parent_path() /
-        (base + ".tmp." + std::to_string(serial.fetch_add(1)));
-    std::FILE *out = std::fopen(candidate.string().c_str(), "wbx");
-    if (!out) {
-      if (errno == EEXIST)
-        continue;
-      throw nbt::Error("cannot create temporary for " + target.string());
-    }
-    const std::size_t written =
-        std::fwrite(bytes.data(), 1, bytes.size(), out);
-    const bool flushed = std::fflush(out) == 0;
-    const bool closed = std::fclose(out) == 0;
-    if (written != bytes.size() || !flushed || !closed) {
-      std::error_code ignored;
-      std::filesystem::remove(candidate, ignored);
-      throw nbt::Error("cannot write temporary for " + target.string());
-    }
-    return TemporaryPath(candidate);
-  }
-  throw nbt::Error("cannot allocate exclusive temporary for " +
-                   target.string());
-}
-
-// The target is never removed before the replacement file is complete.
-// Existing temporary names are never truncated or followed: fopen "x" creates
-// a fresh same-directory file and fails if the candidate already exists.
-void replaceWithGzip(const std::filesystem::path &target,
-                     std::span<const std::uint8_t> bytes,
-                     const std::filesystem::path *backup = nullptr) {
-  TemporaryPath temp = createExclusiveTemp(target, bytes);
-  std::error_code ec;
-  if (backup && std::filesystem::exists(target)) {
-    const auto backupBytes = file(target);
-    TemporaryPath backupTemp = createExclusiveTemp(*backup, backupBytes);
-    std::filesystem::rename(backupTemp.path(), *backup, ec);
-    if (ec)
-      throw nbt::Error("cannot replace backup " + backup->string() + ": " +
-                       ec.message());
-    backupTemp.release();
-  }
-  std::filesystem::rename(temp.path(), target, ec);
-  if (ec)
-    throw nbt::Error("cannot replace " + target.string() + ": " +
-                     ec.message());
-  temp.release();
-}
-} // namespace
+// 本文件中所有 SavedData 目标（level.dat、chunk_tickets、world_clocks、
+// game_rules、world_gen_settings）的写盘统一走 level/saved_data.cpp 的
+// `redstone::saved_data::writeGzipNbtAtomic`：同目录独占临时文件 + rename
+// 原子替换 + 失败清理，不再各写一份。
 
 namespace {
 constexpr std::array<const char *, 2> kClockNames = {
@@ -649,24 +577,18 @@ std::int64_t wrappingClockAdd(std::int64_t value, int increment) {
 }
 } // namespace
 
-WorldClocks::WorldClocks() : document_(emptyWorldClockDocument()) {}
+WorldClocks::WorldClocks() : SavedData(emptyWorldClockDocument()) {}
 
 WorldClocks WorldClocks::load(const std::filesystem::path &path) {
   WorldClocks result;
-  if (!std::filesystem::exists(path))
-    return result;
-  const auto bytes = file(path);
-  const bool gzip =
-      bytes.size() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
-  // SavedDataStorage accepts both a compressed SavedData stream and an
-  // uncompressed NBT stream. New writes always use the official gzip form.
-  const auto raw = gzip ? nbt::decompress(bytes, 31) : bytes;
-  result.document_ = nbt::parseRoot(raw);
-  const auto &root = result.document_.value;
-  if (integer(root, "DataVersion") != 4786)
-    throw nbt::Error(
-        "unsupported world_clocks DataVersion (expected 26.1: 4786)");
-  auto &data = const_cast<nbt::Tag &>(required(root, "data", 10));
+  // 文件不存在时返回默认时钟；DataVersion 校验、gzip/裸 NBT 兼容与畸形输入报错
+  // 由 SavedData::loadFile 统一承担（错误语义与迁移前完全一致）。
+  (void)result.loadFile(path);
+  return result;
+}
+
+void WorldClocks::loadFromDocument(const nbt::RootTag &root) {
+  auto &data = const_cast<nbt::Tag &>(required(root.value, "data", 10));
   for (std::size_t i = 0; i < kClockNames.size(); ++i) {
     const nbt::Tag *clock = data.get(kClockNames[i]);
     if (!clock)
@@ -698,9 +620,8 @@ WorldClocks WorldClocks::load(const std::filesystem::path &path) {
         throw nbt::Error(std::string("invalid paused for ") + kClockNames[i]);
       state.paused = paused->number != 0;
     }
-    result.states_[i] = state;
+    states_[i] = state;
   }
-  return result;
 }
 
 const WorldClockState &
@@ -752,10 +673,8 @@ void WorldClocks::tick(bool runsNormally, bool advanceTime) {
   }
 }
 
-bool WorldClocks::saveIfDirty(const std::filesystem::path &path) {
-  if (!dirty_)
-    return false;
-  auto &root = document_.value;
+void WorldClocks::saveToDocument(nbt::RootTag &document) const {
+  auto &root = document.value;
   auto &data = const_cast<nbt::Tag &>(required(root, "data", 10));
   for (std::size_t i = 0; i < kClockNames.size(); ++i) {
     nbt::Tag *clock = data.get(kClockNames[i]);
@@ -797,14 +716,6 @@ bool WorldClocks::saveIfDirty(const std::filesystem::path &path) {
       setCompoundField(*clock, "paused", std::move(paused));
     }
   }
-  const auto encoded = nbt::compress(nbt::writeRoot(document_), 31);
-  std::error_code ec;
-  std::filesystem::create_directories(path.parent_path(), ec);
-  if (ec)
-    throw nbt::Error("cannot create world_clocks directory: " + ec.message());
-  replaceWithGzip(path, encoded);
-  dirty_ = false;
-  return true;
 }
 
 namespace {
@@ -1888,17 +1799,14 @@ void savePersistentTickets(const std::filesystem::path &path,
   }
   data.compound["tickets"] = std::move(list);
   data.compoundOrder.push_back("tickets");
-  const auto encoded = nbt::compress(nbt::writeRoot(root), 31);
-  std::filesystem::create_directories(path.parent_path());
-  replaceWithGzip(path, encoded);
+  saved_data::writeGzipNbtAtomic(path, root);
 }
 
 void saveWorldMetadata(const std::filesystem::path &worldDir,
                        const WorldMetadata &metadata) {
-  const auto encoded = nbt::compress(nbt::writeRoot(metadata.levelRoot), 31);
-  const auto current = worldDir / "level.dat";
-  const auto old = worldDir / "level.dat_old";
-  replaceWithGzip(current, encoded, &old);
+  // 先写同目录临时文件，再原子替换，并把替换前的 level.dat 保留为 level.dat_old。
+  saved_data::writeGzipNbtAtomic(worldDir / "level.dat", metadata.levelRoot,
+                                 /*keepOldBackup=*/true);
 }
 
 namespace {
@@ -2005,7 +1913,7 @@ void saveWorldGameRules(const std::filesystem::path &worldDir,
   writeBool("minecraft:keep_inventory", rules.keepInventory);
   // game_rules.dat 是 SavedData：未建模的规则键与顶层未知字段原样保留，
   // 因此这里只覆盖已建模键，不做整体重写。
-  replaceWithGzip(path, nbt::compress(nbt::writeRoot(document), 31));
+  saved_data::writeGzipNbtAtomic(path, document);
 }
 
 bool ensureWorldDirectory(const std::filesystem::path &worldDir,
@@ -2058,7 +1966,7 @@ bool ensureWorldDirectory(const std::filesystem::path &worldDir,
   setTag(data, "DataPacks", std::move(dataPacks));
 
   setTag(levelRoot.value, "Data", std::move(data));
-  replaceWithGzip(levelPath, nbt::compress(nbt::writeRoot(levelRoot), 31));
+  saved_data::writeGzipNbtAtomic(levelPath, levelRoot);
 
   nbt::RootTag settingsRoot;
   settingsRoot.name = "";
@@ -2092,8 +2000,7 @@ bool ensureWorldDirectory(const std::filesystem::path &worldDir,
 
   const auto settingsPath =
       worldDir / "data" / "minecraft" / "world_gen_settings.dat";
-  replaceWithGzip(settingsPath,
-                  nbt::compress(nbt::writeRoot(settingsRoot), 31));
+  saved_data::writeGzipNbtAtomic(settingsPath, settingsRoot);
   return true;
 }
 

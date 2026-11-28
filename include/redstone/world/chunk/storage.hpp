@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "redstone/core/hash.hpp"
+#include "redstone/world/level/saved_data.hpp"
 namespace redstone {
 // 用于在磁盘存档 / Litematica 投影与引擎内部计划刻队列之间传递单条延迟刻记录。
 struct SavedTickData {
@@ -40,9 +41,10 @@ enum class BuiltinWorldClock : std::uint8_t { Overworld, TheEnd };
 // 对应原版 ServerClockManager 内核及 26.1 版本 data/minecraft/world_clocks.dat SavedData 中已支持的部分。
 // 存在原因：26.1 将时间系统从单纯的 gameTime 拆分为独立时钟，且存档中可能带有未知的自定义时钟或扩展字段；
 // 本类内部保留完整 NBT 文档，修改已支持时钟时绝不丢弃未识别的顶层数据、时钟条目与字段。
-class WorldClocks {
+class WorldClocks : public SavedData {
 public:
   WorldClocks();
+  // 文件不存在时返回默认时钟；文件畸形或 DataVersion != 4786 时抛 `nbt::Error`。
   static WorldClocks load(const std::filesystem::path &path);
   const WorldClockState &state(BuiltinWorldClock clock) const;
   // 仅当请求的状态与当前状态存在差异时返回 true 并标记脏状态；随后在 saveIfDirty 成功时写盘。
@@ -50,14 +52,13 @@ public:
   // 遵循原版推进顺序：MinecraftServer.tickChildren 仅在 tick-rate 管理器正常运行（runsNormally）时
   // 调用 clocks.tick，再由 ServerClockManager.tick 结合 advanceTime 规则决定是否推进时钟。
   void tick(bool runsNormally, bool advanceTime);
-  bool dirty() const { return dirty_; }
-  // 返回 false 表示磁盘原有字节未被触动。写入成功后会清除 dirty 标志；
+  // `dirty()` 与 `saveIfDirty(path)` 均继承自 `SavedData`：
+  // 返回 false 表示磁盘原有字节未被触动；写入成功后会清除 dirty 标志；
   // 若发生 I/O 或编码错误则抛出异常并保持 dirty 状态。
-  bool saveIfDirty(const std::filesystem::path &path);
+  void loadFromDocument(const nbt::RootTag &root) override;
+  void saveToDocument(nbt::RootTag &document) const override;
 private:
   std::array<WorldClockState, 2> states_{};
-  nbt::RootTag document_;
-  bool dirty_ = false;
 };
 
 // 聚合跨维度共享的世界级元数据，供多维度运行时初始化、/time 控制与存档回写共享。

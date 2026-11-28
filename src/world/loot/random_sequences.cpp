@@ -4,57 +4,11 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdio>
-#include <fstream>
 #include <stdexcept>
 #include <vector>
 
 namespace redstone {
 namespace {
-
-std::vector<std::uint8_t> readBinaryFile(const std::filesystem::path &path,
-                                         std::size_t maxBytes = 64 * 1024 * 1024) {
-  std::ifstream in(path, std::ios::binary | std::ios::ate);
-  if (!in)
-    throw nbt::Error("cannot open " + path.string());
-  const auto sz = in.tellg();
-  if (sz < 0 || static_cast<std::uint64_t>(sz) > maxBytes)
-    throw nbt::Error("file too large: " + path.string());
-  std::vector<std::uint8_t> out(static_cast<std::size_t>(sz));
-  in.seekg(0);
-  if (!out.empty() && !in.read(reinterpret_cast<char *>(out.data()),
-                               static_cast<std::streamsize>(out.size()))) {
-    throw nbt::Error("cannot read " + path.string());
-  }
-  return out;
-}
-
-void writeGzipAtomic(const std::filesystem::path &target,
-                     const std::vector<std::uint8_t> &bytes) {
-  const auto parent = target.parent_path();
-  if (!parent.empty())
-    std::filesystem::create_directories(parent);
-  std::filesystem::path tmp = target;
-  tmp += ".tmp";
-  {
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out)
-      throw nbt::Error("cannot open temp file " + tmp.string());
-    if (!bytes.empty()) {
-      out.write(reinterpret_cast<const char *>(bytes.data()),
-                static_cast<std::streamsize>(bytes.size()));
-    }
-    out.flush();
-    if (!out)
-      throw nbt::Error("cannot write temp file " + tmp.string());
-  }
-  std::error_code ec;
-  std::filesystem::rename(tmp, target, ec);
-  if (ec) {
-    std::filesystem::remove(tmp, ec);
-    throw nbt::Error("cannot replace " + target.string());
-  }
-}
 
 void setCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
   compound.compound[key] = std::move(value);
@@ -153,13 +107,13 @@ void RandomSequences::DirtyMarkingRandomSource::consumeCount(int rounds) {
 }
 
 RandomSequences::RandomSequences()
-    : document_(emptyRandomSequencesDocument()) {}
+    : SavedData(emptyRandomSequencesDocument()) {}
 
 RandomSequences::RandomSequences(std::int32_t salt, bool includeWorldSeed,
                                  bool includeSequenceId)
-    : salt_(salt), includeWorldSeed_(includeWorldSeed),
-      includeSequenceId_(includeSequenceId),
-      document_(emptyRandomSequencesDocument()) {}
+    : SavedData(emptyRandomSequencesDocument()), salt_(salt),
+      includeWorldSeed_(includeWorldSeed),
+      includeSequenceId_(includeSequenceId) {}
 
 std::string RandomSequences::normalizeKey(std::string_view key) {
   return canonicalName(std::string(key));
@@ -300,13 +254,11 @@ RandomSequences RandomSequences::fromNbt(const nbt::RootTag &root) {
 }
 
 RandomSequences RandomSequences::load(const std::filesystem::path &path) {
-  if (!std::filesystem::exists(path))
-    return RandomSequences{};
-  const auto bytes = readBinaryFile(path);
-  const bool gzip = bytes.size() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
-  const nbt::RootTag root =
-      nbt::parseRoot(gzip ? nbt::decompress(bytes, 31) : bytes);
-  return fromNbt(root);
+  RandomSequences result;
+  // 文件不存在时的默认值、DataVersion 校验与 gzip/裸 NBT 兼容由 SavedData::loadFile
+  // 统一承担；这里的解码逻辑仍由 fromNbt() 决定，错误语义与迁移前一致。
+  (void)result.loadFile(path);
+  return result;
 }
 
 nbt::RootTag RandomSequences::toNbt() const {
@@ -356,14 +308,16 @@ nbt::RootTag RandomSequences::toNbt() const {
   return doc;
 }
 
-bool RandomSequences::saveIfDirty(const std::filesystem::path &path) {
-  if (!dirty_)
-    return false;
-  document_ = toNbt();
-  const auto encoded = nbt::compress(nbt::writeRoot(document_), 31);
-  writeGzipAtomic(path, encoded);
-  dirty_ = false;
-  return true;
+void RandomSequences::loadFromDocument(const nbt::RootTag &root) {
+  // 复用公开的 fromNbt()，因此 DataVersion / salt / sequences 的结构校验与
+  // 迁移前 `load()` 完全一致（DataVersion != 4786 抛 nbt::Error）。
+  *this = fromNbt(root);
+}
+
+void RandomSequences::saveToDocument(nbt::RootTag &document) const {
+  // toNbt() 以 document_ 为模板，只覆盖 DataVersion 与 data 下的已建模字段，
+  // 未知顶层字段与未知 data 子字段因此原样保留。
+  document = toNbt();
 }
 
 } // namespace redstone

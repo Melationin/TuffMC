@@ -1,13 +1,20 @@
 #include "redstone/core/codec.hpp"
 #include "redstone/world/item/item.hpp"
+#include "redstone/world/level/saved_data.hpp"
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <concepts>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -1047,6 +1054,320 @@ void testComponentNbtLenientDecode() {
   }
 }
 
+
+// ---- 第 3 组：SavedData 统一持久化契约（Phase 4.3）----
+
+// 最小 SavedData 实现：document 里的 data.counter 是唯一已建模字段，
+// 其余顶层与嵌套字段都属于“未知扩展字段”，必须在回写时原样保留。
+class TestSavedData : public SavedData {
+public:
+  TestSavedData() : SavedData(emptyDocument()) {}
+
+  std::int32_t counter = 0;
+
+  // 基类保留的原始根文档（用于断言未知字段/键序无损）。
+  const nbt::RootTag &document() const noexcept { return document_; }
+
+  void loadFromDocument(const nbt::RootTag &root) override {
+    const nbt::Tag *data = root.value.get("data");
+    if (!data || data->type != 10)
+      throw nbt::Error("missing or invalid data");
+    const nbt::Tag *counterTag = data->get("counter");
+    if (!counterTag || counterTag->type != 3)
+      throw nbt::Error("missing or invalid counter");
+    counter = static_cast<std::int32_t>(counterTag->number);
+  }
+
+  void saveToDocument(nbt::RootTag &document) const override {
+    nbt::Tag *data = document.value.get("data");
+    if (!data || data->type != 10)
+      throw nbt::Error("missing or invalid data");
+    nbt_util::putTag(*data, "counter", nbt_util::int32Tag(counter));
+  }
+
+  // 26.1 SavedDataStorage 的最小合法封包：DataVersion + 空的 data 复合标签。
+  static nbt::RootTag emptyDocument() {
+    nbt::RootTag root;
+    root.value = nbt_util::compoundTag();
+    nbt_util::putTag(root.value, "DataVersion", nbt_util::int32Tag(4786));
+    nbt_util::putTag(root.value, "data", nbt_util::compoundTag());
+    return root;
+  }
+};
+
+// 每个测试进程使用独立 scratch 目录，避免与并发运行的其它测试互相删除。
+std::filesystem::path makeSavedDataScratch() {
+  static std::atomic<unsigned> serial{0};
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("redstone-codec-saveddata-" + std::to_string(stamp) + "-" +
+                    std::to_string(serial.fetch_add(1)));
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+  std::filesystem::create_directories(dir);
+  return dir;
+}
+
+std::vector<std::uint8_t> readSavedBytes(const std::filesystem::path &path) {
+  std::ifstream in(path, std::ios::binary);
+  assert(static_cast<bool>(in));
+  return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in),
+                                   std::istreambuf_iterator<char>());
+}
+
+void writeSavedBytes(const std::filesystem::path &path,
+                     const std::vector<std::uint8_t> &bytes) {
+  std::filesystem::create_directories(path.parent_path());
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  assert(static_cast<bool>(out));
+  if (!bytes.empty())
+    out.write(reinterpret_cast<const char *>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+}
+
+// 写盘路径不得留下任何 <name>.tmp.<serial> 中间文件。
+bool savedDataHasNoTemporaries(const std::filesystem::path &directory) {
+  for (const auto &entry : std::filesystem::directory_iterator(directory))
+    if (entry.path().filename().string().find(".tmp.") != std::string::npos)
+      return false;
+  return true;
+}
+
+void testSavedDataCleanSaveIsNoOp() {
+  const auto scratch = makeSavedDataScratch();
+  const auto path = scratch / "data" / "minecraft" / "clean.dat";
+  TestSavedData clean;
+  assert(!clean.dirty());
+  // 未 setDirty() 时既不写盘也不创建文件（连父目录都不创建）。
+  assert(!clean.saveIfDirty(path));
+  assert(!std::filesystem::exists(path));
+  assert(!std::filesystem::exists(path.parent_path()));
+  clean.counter = 9;
+  assert(!clean.saveIfDirty(path));
+  assert(!std::filesystem::exists(path));
+  std::error_code ignored;
+  std::filesystem::remove_all(scratch, ignored);
+}
+
+void testSavedDataDirtySaveWritesGzip() {
+  const auto scratch = makeSavedDataScratch();
+  const auto path = scratch / "data" / "minecraft" / "dirty.dat";
+  TestSavedData data;
+  data.counter = 7;
+  assert(!data.saveIfDirty(path));
+  data.setDirty();
+  assert(data.dirty());
+  assert(data.saveIfDirty(path));
+  // 成功后自动清除 dirty，第二次调用不再写盘。
+  assert(!data.dirty());
+  assert(std::filesystem::exists(path));
+  assert(savedDataHasNoTemporaries(path.parent_path()));
+  const auto bytes = readSavedBytes(path);
+  assert(bytes.size() > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b);
+
+  const auto document = saved_data::readGzipNbt(path);
+  assert(document.has_value());
+  const nbt::Tag *version = document->value.get("DataVersion");
+  assert(version && version->type == 3 && version->number == 4786);
+  const nbt::Tag *savedData = document->value.get("data");
+  assert(savedData && savedData->type == 10);
+  assert(savedData->get("counter") && savedData->get("counter")->number == 7);
+
+  const auto beforeBytes = readSavedBytes(path);
+  assert(!data.saveIfDirty(path));
+  assert(readSavedBytes(path) == beforeBytes);
+  std::error_code ignored;
+  std::filesystem::remove_all(scratch, ignored);
+}
+
+void testSavedDataUnknownFieldsSurviveRoundTrip() {
+  const auto scratch = makeSavedDataScratch();
+  const auto path = scratch / "data" / "minecraft" / "extended.dat";
+
+  // 磁盘文档：已建模的 data.counter + 未知顶层/嵌套字段（含未知数组与嵌套复合）。
+  nbt::RootTag root;
+  root.name = "custom_root_name";
+  root.value = nbt_util::compoundTag();
+  nbt_util::putTag(root.value, "DataVersion", nbt_util::int32Tag(4786));
+  nbt_util::putTag(root.value, "future_root", nbt_util::strTag("keep-me"));
+  nbt::Tag futureIntArray;
+  futureIntArray.type = 11;
+  futureIntArray.ints = {1, 2, 3};
+  nbt_util::putTag(root.value, "future_array", std::move(futureIntArray));
+  nbt::Tag data = nbt_util::compoundTag();
+  nbt_util::putTag(data, "counter", nbt_util::int32Tag(1));
+  nbt::Tag nested = nbt_util::compoundTag();
+  nbt_util::putTag(nested, "inner", nbt_util::longTag(1234567890123LL));
+  nbt_util::putTag(data, "future_nested", std::move(nested));
+  nbt_util::putTag(root.value, "data", std::move(data));
+  const auto originalOrder = root.value.compoundOrder;
+  saved_data::writeGzipNbtAtomic(path, root);
+
+  TestSavedData loaded;
+  assert(loaded.loadFile(path));
+  assert(!loaded.dirty());
+  assert(loaded.counter == 1);
+
+  loaded.counter = 2;
+  loaded.setDirty();
+  assert(loaded.saveIfDirty(path));
+  assert(!loaded.dirty());
+
+  const auto document = saved_data::readGzipNbt(path);
+  assert(document.has_value());
+  // 根标签名、未知顶层字段与键序都保持原样。
+  assert(document->name == "custom_root_name");
+  assert(document->value.compoundOrder == originalOrder);
+  const nbt::Tag *futureRoot = document->value.get("future_root");
+  assert(futureRoot && futureRoot->type == 8 && futureRoot->text == "keep-me");
+  const nbt::Tag *futureArray = document->value.get("future_array");
+  assert(futureArray && futureArray->type == 11 &&
+         futureArray->ints == std::vector<std::int32_t>({1, 2, 3}));
+  const nbt::Tag *savedData = document->value.get("data");
+  assert(savedData && savedData->type == 10);
+  assert(savedData->get("counter")->number == 2);
+  const nbt::Tag *savedNested = savedData->get("future_nested");
+  assert(savedNested && savedNested->type == 10);
+  assert(savedNested->get("inner") &&
+         savedNested->get("inner")->number == 1234567890123LL);
+
+  // 重新加载后运行时状态同样是更新后的值，未知字段仍可再次回写。
+  TestSavedData reloaded;
+  assert(reloaded.loadFile(path));
+  assert(reloaded.counter == 2);
+  assert(reloaded.document().value.get("future_root") != nullptr);
+
+  std::error_code ignored;
+  std::filesystem::remove_all(scratch, ignored);
+}
+
+void testSavedDataMissingFileKeepsDefaults() {
+  const auto scratch = makeSavedDataScratch();
+  TestSavedData missing;
+  missing.counter = 42;
+  assert(!missing.loadFile(scratch / "missing" / "absent.dat"));
+  // 文件缺失是“返回 false”而不是异常，且不覆盖调用方已有的运行时状态。
+  assert(missing.counter == 42);
+  assert(!missing.dirty());
+  std::error_code ignored;
+  std::filesystem::remove_all(scratch, ignored);
+}
+
+void testSavedDataRejectsBadInput() {
+  const auto scratch = makeSavedDataScratch();
+
+  // DataVersion 不匹配必须抛 nbt::Error，且原文件不被改写。
+  nbt::RootTag oldVersion = TestSavedData::emptyDocument();
+  oldVersion.value.get("DataVersion")->number = 4785;
+  const auto versionPath = scratch / "old-version.dat";
+  saved_data::writeGzipNbtAtomic(versionPath, oldVersion);
+  const auto versionBytes = readSavedBytes(versionPath);
+  bool rejected = false;
+  try {
+    TestSavedData data;
+    (void)data.loadFile(versionPath);
+  } catch (const nbt::Error &) {
+    rejected = true;
+  }
+  assert(rejected);
+  assert(readSavedBytes(versionPath) == versionBytes);
+
+  // 损坏的 gzip/NBT 载荷同样抛 nbt::Error，且不触碰文件。
+  const auto corruptPath = scratch / "corrupt.dat";
+  writeSavedBytes(corruptPath, {'n', 'o', 't', ' ', 'n', 'b', 't'});
+  const auto corruptBytes = readSavedBytes(corruptPath);
+  rejected = false;
+  try {
+    TestSavedData data;
+    (void)data.loadFile(corruptPath);
+  } catch (const nbt::Error &) {
+    rejected = true;
+  }
+  assert(rejected);
+  assert(readSavedBytes(corruptPath) == corruptBytes);
+
+  // 写盘失败必须传播异常、保留 dirty，并且不触碰目标路径。
+  const auto blockedParent = scratch / "not-a-directory";
+  writeSavedBytes(blockedParent, {'x'});
+  TestSavedData failing;
+  failing.counter = 5;
+  failing.setDirty();
+  rejected = false;
+  try {
+    (void)failing.saveIfDirty(blockedParent / "value.dat");
+  } catch (const nbt::Error &) {
+    rejected = true;
+  }
+  assert(rejected);
+  assert(failing.dirty());
+  assert(!std::filesystem::exists(blockedParent / "value.dat"));
+
+  std::error_code ignored;
+  std::filesystem::remove_all(scratch, ignored);
+}
+
+void testSavedDataAcceptsUncompressedNbt() {
+  // SavedDataStorage 兼容未压缩的裸 NBT 流；新写入仍然一律 gzip。
+  const auto scratch = makeSavedDataScratch();
+  nbt::RootTag root = TestSavedData::emptyDocument();
+  nbt_util::putTag(*root.value.get("data"), "counter", nbt_util::int32Tag(11));
+  const auto rawPath = scratch / "raw.dat";
+  writeSavedBytes(rawPath, nbt::writeRoot(root));
+  TestSavedData data;
+  assert(data.loadFile(rawPath));
+  assert(data.counter == 11);
+  data.counter = 12;
+  data.setDirty();
+  assert(data.saveIfDirty(rawPath));
+  const auto bytes = readSavedBytes(rawPath);
+  assert(bytes.size() > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b);
+  std::error_code ignored;
+  std::filesystem::remove_all(scratch, ignored);
+}
+
+void testSavedDataKeepOldBackup() {
+  const auto scratch = makeSavedDataScratch();
+  const auto path = scratch / "level.dat";
+  nbt::RootTag first = TestSavedData::emptyDocument();
+  nbt_util::putTag(*first.value.get("data"), "counter", nbt_util::int32Tag(1));
+  saved_data::writeGzipNbtAtomic(path, first, /*keepOldBackup=*/true);
+  // 首次写入没有旧档，不应凭空产生 <name>_old。
+  assert(!std::filesystem::exists(scratch / "level.dat_old"));
+
+  nbt::RootTag second = TestSavedData::emptyDocument();
+  nbt_util::putTag(*second.value.get("data"), "counter", nbt_util::int32Tag(2));
+  saved_data::writeGzipNbtAtomic(path, second, /*keepOldBackup=*/true);
+  assert(std::filesystem::exists(scratch / "level.dat_old"));
+  const auto current = saved_data::readGzipNbt(path);
+  const auto backup = saved_data::readGzipNbt(scratch / "level.dat_old");
+  assert(current.has_value() && backup.has_value());
+  assert(current->value.get("data")->get("counter")->number == 2);
+  // 备份是替换前那份完整可读的旧档，而不是半截临时文件。
+  assert(backup->value.get("data")->get("counter")->number == 1);
+  assert(savedDataHasNoTemporaries(scratch));
+
+  // keepOldBackup=false 时不产生/不更新 <name>_old。
+  const auto plain = scratch / "tickets.dat";
+  saved_data::writeGzipNbtAtomic(plain, first);
+  saved_data::writeGzipNbtAtomic(plain, second);
+  assert(!std::filesystem::exists(scratch / "tickets.dat_old"));
+  assert(savedDataHasNoTemporaries(scratch));
+
+  std::error_code ignored;
+  std::filesystem::remove_all(scratch, ignored);
+}
+
+void testSavedDataContract() {
+  testSavedDataCleanSaveIsNoOp();
+  testSavedDataDirtySaveWritesGzip();
+  testSavedDataUnknownFieldsSurviveRoundTrip();
+  testSavedDataMissingFileKeepsDefaults();
+  testSavedDataRejectsBadInput();
+  testSavedDataAcceptsUncompressedNbt();
+  testSavedDataKeepOldBackup();
+}
+
 } // namespace
 
 int main() {
@@ -1064,6 +1385,7 @@ int main() {
   testComponentNbtTypeMismatchFallsBackToExtra();
   testLegacyNestedEnchantmentLevels();
   testComponentNbtLenientDecode();
+  testSavedDataContract();
   std::cout << "codec_tests passed\n";
   return 0;
 }

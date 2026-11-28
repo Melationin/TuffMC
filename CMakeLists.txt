@@ -178,6 +178,7 @@ add_library(redstone_core
   src/world/block/redstone/consumers.cpp
   src/core/shapes.cpp
   src/core/nbt.cpp
+  src/world/level/saved_data.cpp
   src/world/chunk/storage.cpp
   src/world/chunk/region.cpp
   src/world/chunk/terrain_codec.cpp
