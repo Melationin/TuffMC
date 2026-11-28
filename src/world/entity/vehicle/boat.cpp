@@ -49,7 +49,7 @@ ItemStack ContainerEntity::addItemToContainer(World &world, ItemStack stack) {
   const int maxStack = std::max(1, stack.maxStackSize());
   for (int i = 0; i < size && stack.count > 0; ++i) {
     const ItemStack &cur = getContainerItem(i);
-    if (!cur.empty() && cur.id == stack.id && cur.count < maxStack) {
+    if (!cur.empty() && cur.isSameItem(stack) && cur.count < maxStack) {
       const int move = std::min(stack.count, maxStack - cur.count);
       ItemStack updated = cur;
       updated.count += move;

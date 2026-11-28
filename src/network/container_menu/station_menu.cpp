@@ -15,13 +15,13 @@ bool canPlaceInStationSlot(BlockEntityType type, int menuSlot,
     if (menuSlot == 4)
       return PotionBrewing::isBrewingFuel(st);
     return PotionBrewing::isContainer(st) ||
-           st.id == "minecraft:glass_bottle";
+           st.is(Items::GLASS_BOTTLE);
   }
   if (isFurnaceType(type)) {
     if (menuSlot == 2)
       return false;
     if (menuSlot == 1)
-      return isFuelItem(st) || st.id == "minecraft:bucket";
+      return isFuelItem(st) || st.is(Items::BUCKET);
     return true;
   }
   return true;
@@ -127,7 +127,7 @@ void Session::updateEnchantmentMenuSlots() {
       !target.empty() && itemDef && itemDef->enchantableValue() > 0 &&
       (!target.components || (target.components->enchantments.empty() &&
                               target.components->storedEnchantments.empty())) &&
-      target.id != "minecraft:enchanted_book";
+      !target.is(Items::ENCHANTED_BOOK);
   if (enchantable) {
     const int bookcases =
         EnchantmentHelper::countEnchantingTableBookshelves(*world_,
@@ -150,7 +150,7 @@ void Session::updateEnchantmentMenuSlots() {
       std::vector<EnchantmentInstance> list =
           EnchantmentHelper::selectEnchantment(
               rng, target, costs[static_cast<std::size_t>(i)], filter);
-      if (target.id == "minecraft:book" && list.size() > 1) {
+      if (target.is(Items::BOOK) && list.size() > 1) {
         const int dropIdx = rng.nextInt(static_cast<int>(list.size()));
         list.erase(list.begin() + dropIdx);
       }
@@ -200,7 +200,7 @@ void Session::containerButtonClick(Reader &in) {
   };
   std::vector<EnchantmentInstance> chosen =
       EnchantmentHelper::selectEnchantment(rng, target, cost, filter);
-  if (target.id == "minecraft:book" && chosen.size() > 1) {
+  if (target.is(Items::BOOK) && chosen.size() > 1) {
     const int dropIdx = rng.nextInt(static_cast<int>(chosen.size()));
     chosen.erase(chosen.begin() + dropIdx);
   }
@@ -214,13 +214,13 @@ void Session::containerButtonClick(Reader &in) {
     openContainer_->enchantmentSeed = world_->random.nextInt();
   }
 
-  const bool isBook = (target.id == "minecraft:book");
+  const bool isBook = target.is(Items::BOOK);
   ItemComponentData comp =
       target.components ? *target.components : ItemComponentData{};
   ItemStack enchanted =
       isBook
           ? withItemComponents(
-                itemStack("minecraft:enchanted_book", target.count),
+                itemStack(Items::ENCHANTED_BOOK, target.count),
                 std::move(comp))
           : std::move(target);
   ItemComponentData nextData =
@@ -253,7 +253,7 @@ void Session::handleStationQuickMove(MenuClickContext &ctx, int slotNum,
   if (ctx.isEnchantmentMenu) {
     if (slotNum == 0 || slotNum == 1) {
       insertMenuRange(ctx, moving, ctx.externalCount, ctx.totalSlots);
-    } else if (moving.id == "minecraft:lapis_lazuli") {
+    } else if (moving.is(Items::LAPIS_LAZULI)) {
       insertMenuRange(ctx, moving, 1, 2);
     } else if (getMenuSlot(ctx, 0).empty()) {
       ItemStack single = moving;
@@ -276,7 +276,7 @@ void Session::handleStationQuickMove(MenuClickContext &ctx, int slotNum,
     } else if (PotionBrewing::isIngredient(moving)) {
       insertMenuRange(ctx, moving, 3, 4);
     } else if (PotionBrewing::isContainer(moving) ||
-               moving.id == "minecraft:glass_bottle") {
+               moving.is(Items::GLASS_BOTTLE)) {
       insertMenuRange(ctx, moving, 0, 3);
     } else if (slotNum < ctx.externalCount + 27) {
       insertMenuRange(ctx, moving, ctx.externalCount + 27, ctx.totalSlots);

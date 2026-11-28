@@ -38,7 +38,8 @@ void giveCowFilledResult(World &world, ServerPlayer &player,
     const int accepted =
         player.onItemPickup ? player.onItemPickup(filled) : 0;
     if (accepted <= 0)
-      world.spawnItemAt(player.position, filled.id, filled.count);
+      world.spawnItemAt(player.position, std::string(filled.id()),
+                        filled.count);
   }
 }
 
@@ -66,7 +67,7 @@ void Pig::registerGoals() {
       4, std::make_unique<TemptGoal>(
              *this, 1.2,
              [](const ItemStack &stack) {
-               return !stack.empty() && stack.id == "minecraft:carrot_on_a_stick";
+               return !stack.empty() && stack.is(Items::CARROT_ON_A_STICK);
              },
              false));
   goalSelector().addGoal(
@@ -99,15 +100,15 @@ Cow::Cow(std::string_view typeId) : Animal(typeId) {}
 
 bool Cow::interact(World &world, ServerPlayer &player) {
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
-  if (!isBaby() && !held.empty() && held.id == "minecraft:bucket") {
+  if (!isBaby() && !held.empty() && held.is(Items::BUCKET)) {
     giveCowFilledResult(world, player, held,
-                        itemStack("minecraft:milk_bucket", 1));
+                        itemStack(Items::MILK_BUCKET, 1));
     return true;
   }
   if (typeName() == "minecraft:mooshroom" && !isBaby() && !held.empty() &&
-      held.id == "minecraft:bowl") {
+      held.is(Items::BOWL)) {
     giveCowFilledResult(world, player, held,
-                        itemStack("minecraft:mushroom_stew", 1));
+                        itemStack(Items::MUSHROOM_STEW, 1));
     return true;
   }
   return Animal::interact(world, player);
@@ -250,7 +251,7 @@ void Sheep::ate(World &world) {
 
 bool Sheep::interact(World &world, ServerPlayer &player) {
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
-  if (!held.empty() && held.id == "minecraft:shears") {
+  if (!held.empty() && held.is(Items::SHEARS)) {
     if (isAlive() && !isSheared() && !isBaby()) {
       const Vec3 spawnPos = position + Vec3{0.0, 0.5, 0.0};
       // Evaluate 26.1 `minecraft:shearing/sheep` while `sheared` is still false

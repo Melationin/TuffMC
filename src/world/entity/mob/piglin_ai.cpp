@@ -109,7 +109,7 @@ bool isValidAttackableEntity(World &world, const Mob &body,
 
 bool hasCrossbow(const LivingEntity &body) {
   const ItemStack &mainHand = body.getItemBySlot(EquipmentSlot::MainHand);
-  return !mainHand.empty() && mainHand.id == "minecraft:crossbow";
+  return !mainHand.empty() && mainHand.is(Items::CROSSBOW);
 }
 
 bool isNearZombified(const Piglin &body) {
@@ -1873,11 +1873,11 @@ bool PiglinAi::wantsToPickup(const Piglin &body, const ItemStack &stack) {
   if (stack.empty())
     return false;
   if (body.isBaby() &&
-      itemHasTag(stack.id, "minecraft:ignored_by_piglin_babies")
+      itemHasTag(stack.id(), "minecraft:ignored_by_piglin_babies")
           .value_or(false)) {
     return false;
   }
-  if (itemHasTag(stack.id, "minecraft:piglin_repellents").value_or(false))
+  if (itemHasTag(stack.id(), "minecraft:piglin_repellents").value_or(false))
     return false;
   if (isAdmiringDisabled(body) &&
       body.brain().hasMemoryValue(MemoryModuleType::AttackTarget)) {
@@ -1887,7 +1887,7 @@ bool PiglinAi::wantsToPickup(const Piglin &body, const ItemStack &stack) {
     return isNotHoldingLovedItemInOffHand(body);
 
   const bool hasSpace = body.canAddToInventory(stack);
-  if (stack.id == "minecraft:gold_nugget")
+  if (stack.is(Items::GOLD_NUGGET))
     return hasSpace;
   if (isPiglinFood(stack))
     return !hasEatenRecently(body) && hasSpace;
@@ -1952,7 +1952,7 @@ void PiglinAi::pickUpItem(World &world, Piglin &body, ItemEntity &itemEntity) {
   body.brain().eraseMemory(MemoryModuleType::WalkTarget);
   body.navigation().stop();
   ItemStack taken;
-  if (itemEntity.item.id == "minecraft:gold_nugget") {
+  if (itemEntity.item.is(Items::GOLD_NUGGET)) {
     taken = itemEntity.item;
     if (world.observers().entityTakenObserver)
       world.observers().entityTakenObserver(body.id, itemEntity.id, taken.count);

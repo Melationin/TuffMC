@@ -478,9 +478,9 @@ void testBatch2DeathKeepInventoryAndRespawn(const ProtocolData &data) {
   bool foundDroppedSword = false, foundHelmet = false, foundXp = false;
   for (const auto &e : world.entities) {
     if (const auto *itemEnt = dynamic_cast<const ItemEntity *>(e.get())) {
-      if (itemEnt->item.id == "minecraft:diamond_sword")
+      if (itemEnt->item.id() == "minecraft:diamond_sword")
         foundDroppedSword = true;
-      if (itemEnt->item.id == "minecraft:iron_helmet")
+      if (itemEnt->item.id() == "minecraft:iron_helmet")
         foundHelmet = true;
     } else if (const auto *orb =
                    dynamic_cast<const ExperienceOrb *>(e.get())) {
@@ -552,7 +552,7 @@ void testBatch2DeathKeepInventoryAndRespawn(const ProtocolData &data) {
   sp->giveExperienceLevels(4);
   sp->invulnerableTime = 0;
   assert(sp->hurtServer(world, lethal, 100.0f));
-  assert(session.inventory()[0].id == "minecraft:golden_apple" &&
+  assert(session.inventory()[0].id() == "minecraft:golden_apple" &&
          session.inventory()[0].count == 2);
   {
     Writer cc;
@@ -560,7 +560,7 @@ void testBatch2DeathKeepInventoryAndRespawn(const ProtocolData &data) {
     session.receive(
         frame(data.packet("play", "serverbound", "client_command"), cc.data));
   }
-  assert(session.inventory()[0].id == "minecraft:golden_apple");
+  assert(session.inventory()[0].id() == "minecraft:golden_apple");
   assert(sp->experienceLevel == 4);
   bool sawRespawnKeep = false;
   for (const auto &p : drainPackets(session)) {
@@ -811,7 +811,7 @@ void testBatch2AdventureBedAndConsumables(const ProtocolData &data) {
     world.tick();
     session.tick();
   }
-  assert(session.inventory()[3].id == "minecraft:glass_bottle");
+  assert(session.inventory()[3].id() == "minecraft:glass_bottle");
   assert(sp->hasEffect(MobEffectId::Speed));
 
   // Drink milk_bucket in slot 2 -> bucket + clears Speed effect.
@@ -826,7 +826,7 @@ void testBatch2AdventureBedAndConsumables(const ProtocolData &data) {
     world.tick();
     session.tick();
   }
-  assert(session.inventory()[2].id == "minecraft:bucket");
+  assert(session.inventory()[2].id() == "minecraft:bucket");
   assert(!sp->hasEffect(MobEffectId::Speed));
 
   // Nether bed explodes!
@@ -1691,7 +1691,7 @@ int main(int argc, char **argv) {
                 pk.data));
       bool hasOakBoat = false;
       for (const auto &st : sessionA.inventory()) {
-        if (st.id == "minecraft:oak_boat")
+        if (st.id() == "minecraft:oak_boat")
           hasOakBoat = true;
       }
       assert(hasOakBoat);
@@ -1708,7 +1708,7 @@ int main(int argc, char **argv) {
                 pkItem.data));
       bool hasDiamondBlock = false;
       for (const auto &st : sessionA.inventory()) {
-        if (st.id == "minecraft:diamond_block")
+        if (st.id() == "minecraft:diamond_block")
           hasDiamondBlock = true;
       }
       assert(hasDiamondBlock);
@@ -1768,7 +1768,7 @@ int main(int argc, char **argv) {
           frame(data.packet("play", "serverbound", "select_trade"), sel.data));
       // PICKUP trade result (slot 2)
       sendClick(sessionA, cid, 2, 0, 0);
-      assert(sessionA.carriedItem().id == "minecraft:bread" &&
+      assert(sessionA.carriedItem().id() == "minecraft:bread" &&
              sessionA.carriedItem().count == 6);
       assert(villager->getVillagerXp() >= 10);
       // Put bread into hotbar slot 1 (menu slot 31), and test syncOpenContainer offer refresh.
@@ -1801,7 +1801,7 @@ int main(int argc, char **argv) {
       assert(villager->getTradingPlayer() == nullptr);
       int emeraldCount = 0;
       for (const auto &st : sessionA.inventory())
-        if (st.id == "minecraft:emerald")
+        if (st.id() == "minecraft:emerald")
           emeraldCount += st.count;
       assert(emeraldCount == 3);
       for (int t = 0; t < 40; ++t)
@@ -1818,7 +1818,7 @@ int main(int argc, char **argv) {
       sendClick(sessionA, 0, 0, 0, 1); // QUICK_MOVE crafts all 8 planks
       int plankCount = 0;
       for (const auto &st : sessionA.inventory())
-        if (st.id == "minecraft:oak_planks")
+        if (st.id() == "minecraft:oak_planks")
           plankCount += st.count;
       assert(plankCount >= 8);
 
@@ -1845,7 +1845,7 @@ int main(int argc, char **argv) {
         sendClick(sessionA, cid, s, 1, 0); // right click places 1 plank per slot
       sendClick(sessionA, cid, 37, 0, 0); // drop remaining planks back to hotbar[0]
       sendClick(sessionA, cid, 0, 0, 0);  // PICKUP result from slot 0
-      assert(sessionA.carriedItem().id == "minecraft:crafting_table" &&
+      assert(sessionA.carriedItem().id() == "minecraft:crafting_table" &&
              sessionA.carriedItem().count == 1);
       sendClick(sessionA, cid, 38, 0, 0); // place in hotbar[1]
       Writer closeW;
@@ -1884,15 +1884,15 @@ int main(int argc, char **argv) {
       setCreativeSlotHelper(sessionA, data, 37, "minecraft:coal", 1);
       sendClick(sessionA, cid, 30, 0, 1);
       sendClick(sessionA, cid, 31, 0, 1);
-      assert(furnace->getItem(0).id == "minecraft:raw_iron" &&
+      assert(furnace->getItem(0).id() == "minecraft:raw_iron" &&
              furnace->getItem(0).count == 2);
-      assert(furnace->getItem(1).id == "minecraft:coal");
+      assert(furnace->getItem(1).id() == "minecraft:coal");
 
       for (int t = 0; t < 400; ++t) {
         world.tick();
         sessionA.tick();
       }
-      assert(furnace->getItem(2).id == "minecraft:iron_ingot" &&
+      assert(furnace->getItem(2).id() == "minecraft:iron_ingot" &&
              furnace->getItem(2).count == 2);
       bool sawProgressOrContent = false;
       for (const auto &p : drainPackets(sessionA)) {
@@ -1903,7 +1903,7 @@ int main(int argc, char **argv) {
 
       // Take smelted iron_ingot from slot 2 -> awards XP orb
       sendClick(sessionA, cid, 2, 0, 0);
-      assert(sessionA.carriedItem().id == "minecraft:iron_ingot" &&
+      assert(sessionA.carriedItem().id() == "minecraft:iron_ingot" &&
              sessionA.carriedItem().count == 2);
       bool sawOrb = false;
       for (const auto &e : world.entities) {

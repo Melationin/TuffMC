@@ -131,23 +131,23 @@ void itemRegistryAndDrops() {
           "minecart item max stack is one");
   require(itemType("minecraft:water") == nullptr, "fluid has no item");
   auto grass = blockDrops(defaultState("grass_block"));
-  require(grass.size() == 1 && grass[0].id == "minecraft:dirt",
+  require(grass.size() == 1 && grass[0].id() == "minecraft:dirt",
           "grass block drops dirt with an empty tool");
   require(blockDrops(defaultState("glass")).empty(),
           "glass needs Silk Touch and drops nothing");
   require(blockDrops(defaultState("piston_head")).empty(),
           "piston head has no item drop");
   auto rail = blockDrops(defaultState("rail"));
-  require(rail.size() == 1 && rail[0].id == "minecraft:rail",
+  require(rail.size() == 1 && rail[0].id() == "minecraft:rail",
           "rail drops itself");
   require(blockDrops(defaultState("tnt").with("unstable", "true")).empty(),
           "unstable TNT does not drop");
   auto wireDrop = blockDrops(defaultState("redstone_wire"));
-  require(wireDrop.size() == 1 && wireDrop[0].id == "minecraft:redstone",
+  require(wireDrop.size() == 1 && wireDrop[0].id() == "minecraft:redstone",
           "redstone_wire drops minecraft:redstone");
   auto wallTorchDrop = blockDrops(defaultState("redstone_wall_torch"));
   require(wallTorchDrop.size() == 1 &&
-              wallTorchDrop[0].id == "minecraft:redstone_torch",
+              wallTorchDrop[0].id() == "minecraft:redstone_torch",
           "redstone_wall_torch drops minecraft:redstone_torch");
   require(blockItem(defaultState("wall_torch")) == "minecraft:torch",
           "wall_torch maps to torch item");
@@ -175,7 +175,7 @@ void itemRegistryAndDrops() {
   require(blockDrops(defaultState("rose_bush").with("half", "upper")).empty(),
           "upper double flower never drops");
   auto lowerRose = blockDrops(defaultState("rose_bush").with("half", "lower"));
-  require(lowerRose.size() == 1 && lowerRose[0].id == "minecraft:rose_bush",
+  require(lowerRose.size() == 1 && lowerRose[0].id() == "minecraft:rose_bush",
           "lower double flower drops itself");
   {
     Random rng(42);
@@ -183,7 +183,7 @@ void itemRegistryAndDrops() {
     for (int i = 0; i < 400; ++i) {
       auto d = blockDrops(defaultState("short_grass"), &rng);
       if (!d.empty()) {
-        require(d.size() == 1 && d[0].id == "minecraft:wheat_seeds" &&
+        require(d.size() == 1 && d[0].id() == "minecraft:wheat_seeds" &&
                     d[0].count == 1,
                 "short_grass random drop must be 1 wheat_seeds");
         ++seedHits;
@@ -199,7 +199,7 @@ void itemRegistryAndDrops() {
         ++tallUpperHits;
       auto d = blockDrops(defaultState("tall_grass").with("half", "lower"), &rng);
       if (!d.empty()) {
-        require(d.size() == 1 && d[0].id == "minecraft:wheat_seeds",
+        require(d.size() == 1 && d[0].id() == "minecraft:wheat_seeds",
                 "tall_grass lower drop must be wheat_seeds");
         ++tallLowerHits;
       }
@@ -210,7 +210,7 @@ void itemRegistryAndDrops() {
     for (int i = 0; i < 60; ++i) {
       auto d = blockDrops(defaultState("dead_bush"), &rng);
       if (!d.empty()) {
-        require(d.size() == 1 && d[0].id == "minecraft:stick" &&
+        require(d.size() == 1 && d[0].id() == "minecraft:stick" &&
                     d[0].count >= 1 && d[0].count <= 2,
                 "dead_bush drops 1..2 sticks");
         ++stickHits;
@@ -397,7 +397,7 @@ void tntExplosion() {
   bool dropped = false;
   for (auto &entity : world.entities)
     if (auto *item = dynamic_cast<ItemEntity *>(entity.get()))
-      dropped |= item->item.id == "minecraft:smooth_stone";
+      dropped |= item->item.id() == "minecraft:smooth_stone";
   require(dropped, "destroyed blocks produce real item entities");
   require(!world.log.empty(), "explosion is observable");
 }
@@ -504,7 +504,7 @@ void minecartExplosion() {
   bool dropped = false;
   for (auto &entity : world.entities)
     if (auto *item = dynamic_cast<ItemEntity *>(entity.get()))
-      dropped |= item->item.id == "minecraft:minecart";
+      dropped |= item->item.id() == "minecraft:minecart";
   require(dropped, "destroyed minecart leaves a minecart item entity");
 }
 void fallingBlock() {
@@ -584,7 +584,7 @@ void sandPistonCompletion() {
     require(!dynamic_cast<FallingBlockEntity *>(entry.get()),
             "sand landing in a nonreplaceable carpet cell breaks");
     if (auto *item = dynamic_cast<ItemEntity *>(entry.get()))
-      droppedSand |= item->item.id == "minecraft:sand" && item->item.count == 1;
+      droppedSand |= item->item.id() == "minecraft:sand" && item->item.count == 1;
   }
   require(droppedSand && corrections == 0,
           "failed sand landing drops an item and sends no placement correction");
@@ -862,7 +862,7 @@ void railSupport() {
   require(isAirState(world.getBlock({0, 64, 0})),
           "unsupported rail is removed");
   ItemEntity *drop = itemAt(world);
-  require(drop && drop->item.id == "minecraft:rail",
+  require(drop && drop->item.id() == "minecraft:rail",
           "unsupported rail drops its item entity");
 }
 void railCurve() {
@@ -1102,7 +1102,7 @@ void storageEntityImport() {
   importWorld(loaded, world);
   auto *itemEntity = itemAt(world);
   require(itemEntity && itemEntity->item.count == 3 &&
-              itemEntity->item.id == "minecraft:white_carpet",
+              itemEntity->item.id() == "minecraft:white_carpet",
           "item entity NBT is imported");
 }
 

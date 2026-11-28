@@ -8,8 +8,11 @@
 #include <stdexcept>
 #include <unordered_map>
 
-namespace redstone::command {
+namespace redstone {
+class Item;
+namespace command {
 struct Node;
+}
 }
 namespace redstone::net {
 using Bytes = std::vector<std::uint8_t>;
@@ -69,6 +72,7 @@ public:
   explicit Registry(const std::filesystem::path &directory);
   int stateId(const BlockState &) const;
   const BlockState &stateById(int) const;
+  int itemId(const Item *) const;
   int itemId(const std::string &) const;
   std::string itemName(int) const;
   int entityTypeId(const std::string &) const;
@@ -84,6 +88,7 @@ private:
   // 按本模拟器 BlockState::Id（以及按协议 stateId）索引的稠密查找表，
   // 确保热路径封包过程无需构造任何方块名或属性字符串。
   std::vector<int> protocolByLocal_;
+  std::vector<int> itemProtocolByLocal_;
   std::vector<StateFlags> flagsByProtocol_;
   std::map<int, BlockState> states_;
   std::map<std::string, int> stateIds_, items_, entities_, biomes_;

@@ -242,7 +242,7 @@ PiglinArmPose Piglin::getArmPose() const {
   if (isChargingCrossbow())
     return PiglinArmPose::CrossbowCharge;
   const ItemStack &mainHand = getItemBySlot(EquipmentSlot::MainHand);
-  if (!mainHand.empty() && mainHand.id == "minecraft:crossbow" &&
+  if (!mainHand.empty() && mainHand.is(Items::CROSSBOW) &&
       mainHand.components && !mainHand.components->chargedProjectiles.empty()) {
     return PiglinArmPose::CrossbowHold;
   }
@@ -298,11 +298,11 @@ bool Piglin::canReplaceCurrentItem(const ItemStack &newItem,
     return true;
   const bool newPreferred =
       PiglinAi::isLovedItem(newItem) ||
-      itemHasTag(newItem.id, "minecraft:piglin_preferred_weapons")
+      itemHasTag(newItem.id(), "minecraft:piglin_preferred_weapons")
           .value_or(false);
   const bool curPreferred =
       PiglinAi::isLovedItem(currentItem) ||
-      itemHasTag(currentItem.id, "minecraft:piglin_preferred_weapons")
+      itemHasTag(currentItem.id(), "minecraft:piglin_preferred_weapons")
           .value_or(false);
   if (newPreferred && !curPreferred)
     return true;
@@ -571,7 +571,7 @@ PiglinArmPose PiglinBrute::getArmPose() const {
 
 bool PiglinBrute::wantsToPickUp(World &world, const ItemStack &stack) const {
   return world.rules.mobGriefing && canPickUpLoot() && !stack.empty() &&
-         stack.id == "minecraft:golden_axe" &&
+         stack.is(Items::GOLDEN_AXE) &&
          getItemBySlot(EquipmentSlot::MainHand).empty();
 }
 

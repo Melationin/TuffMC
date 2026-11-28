@@ -263,7 +263,38 @@ const Item *itemForBlockState(const BlockState &state) {
 // ---------------------------------------------------------------------------
 // ItemStack methods
 // ---------------------------------------------------------------------------
-const Item *ItemStack::item() const { return itemByName(id); }
+ItemStack::ItemStack(const Item *item, int c,
+                     std::shared_ptr<const ItemComponentData> comp) {
+  if (item == nullptr || item == &airItem() || c <= 0)
+    return;
+  item_ = item;
+  count = c;
+  components = std::move(comp);
+}
+
+ItemStack::ItemStack(const Item &item, int c,
+                     std::shared_ptr<const ItemComponentData> comp)
+    : ItemStack(&item, c, std::move(comp)) {}
+
+std::string_view ItemStack::id() const noexcept {
+  return item_ ? std::string_view(item_->name()) : std::string_view{};
+}
+
+bool ItemStack::is(std::string_view itemId) const {
+  if (empty() || itemId.empty())
+    return false;
+  if (itemId.find(':') != std::string_view::npos)
+    return item_->name() == itemId;
+  return item_ == itemByName(itemId);
+}
+
+void ItemStack::setItem(const Item *item) {
+  if (item == nullptr || item == &airItem()) {
+    *this = {};
+    return;
+  }
+  item_ = item;
+}
 
 int ItemStack::maxStackSize() const {
   if (components && components->maxStackSize)
@@ -329,13 +360,13 @@ bool ItemStack::hurtAndBreak(int amount, bool instabuild, Random *random) {
 bool ItemStack::isSameItem(const ItemStack &other) const {
   if (empty() && other.empty())
     return true;
-  return !empty() && !other.empty() && id == other.id;
+  return !empty() && !other.empty() && item_ == other.item_;
 }
 
 bool ItemStack::isSameItemSameComponents(const ItemStack &other) const {
   if (empty() && other.empty())
     return true;
-  if (empty() || other.empty() || id != other.id)
+  if (empty() || other.empty() || item_ != other.item_)
     return false;
   const bool aEmpty = !components || components->empty();
   const bool bEmpty = !other.components || other.components->empty();
@@ -377,7 +408,9 @@ bool ItemStack::hasNonEmptyComponents() const {
 }
 
 bool ItemStack::operator==(const ItemStack &other) const {
-  if (count != other.count || id != other.id)
+  if (empty() && other.empty())
+    return true;
+  if (empty() || other.empty() || item_ != other.item_ || count != other.count)
     return false;
   const bool aEmpty = !components || components->empty();
   const bool bEmpty = !other.components || other.components->empty();
@@ -388,16 +421,18 @@ bool ItemStack::operator==(const ItemStack &other) const {
   return *components == *other.components;
 }
 
-ItemStack itemStack(std::string id, int count) {
+ItemStack itemStack(std::string_view id, int count) {
   if (id.empty() || count <= 0)
     return {};
-  return {canonicalId(id), count, nullptr};
+  return ItemStack(itemByName(id), count);
 }
 
 ItemStack itemStack(const Item &item, int count) {
-  if (item.id() == 0 || count <= 0)
-    return {};
-  return {item.name(), count, nullptr};
+  return ItemStack(item, count);
+}
+
+ItemStack itemStack(const Item *item, int count) {
+  return ItemStack(item, count);
 }
 
 float itemDestroySpeed(const ItemStack &stack, const BlockState &state) {
@@ -519,7 +554,7 @@ nbt::Tag encodeItemStackNbt(const ItemStack &stack, bool modernLowercase) {
   tag.type = 10;
   if (stack.empty())
     return tag;
-  addNbtField(tag, "id", strTag(stack.id));
+  addNbtField(tag, "id", strTag(std::string(stack.id())));
   if (modernLowercase)
     addNbtField(tag, "count", intTag(3, stack.count));
   else

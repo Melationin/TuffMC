@@ -37,7 +37,7 @@ int countItemEntities(const World &w, std::string_view itemId = {}) {
     if (e->isRemoved())
       continue;
     if (auto *item = dynamic_cast<const ItemEntity *>(e.get())) {
-      if (itemId.empty() || item->item.id == itemId)
+      if (itemId.empty() || item->item.id() == itemId)
         total += item->item.count;
     }
   }
@@ -205,7 +205,7 @@ void testDispenserAndDropper() {
   tickN(w, 3);
   assert(targetChest->isEmpty());
   tickN(w, 1); // 4th tick fires dispense!
-  assert(targetChest->getItem(0).id == "minecraft:smooth_stone");
+  assert(targetChest->getItem(0).id() == "minecraft:smooth_stone");
   assert(targetChest->getItem(0).count == 1);
   assert(dropper->getItem(3).count == 3);
   w.removeBlock({4, 66, 4}, false);
@@ -238,13 +238,13 @@ void testDispenserAndDropper() {
   w.setBlock({14, 64, 15}, defaultState("redstone_block"), 3);
   tickN(w, 4);
   assert(fluidStateOf(w.getBlock({16, 64, 15})).is(Fluids::water()));
-  assert(disp->getItem(0).id == "minecraft:bucket");
+  assert(disp->getItem(0).id() == "minecraft:bucket");
 
   w.removeBlock({14, 64, 15}, false);
   w.setBlock({14, 64, 15}, defaultState("redstone_block"), 3);
   tickN(w, 4);
   assert(w.getBlock({16, 64, 15}).isAir());
-  assert(disp->getItem(0).id == "minecraft:water_bucket");
+  assert(disp->getItem(0).id() == "minecraft:water_bucket");
 
   // Dispenser: TNT spawns PrimedTnt.
   disp->setItem(0, itemStack("tnt", 1));
@@ -309,7 +309,7 @@ void testHopperTransferLockChainAndComposter() {
   // Needs 7 * 8 = 56 ticks to fill + 20 ticks composter settle + ~10 ticks extract.
   tickN(w, 110);
   assert(w.getBlock({20, 65, 20}).getView("level") == "0");
-  assert(boneChest->getItem(0).id == "minecraft:bone_meal");
+  assert(boneChest->getItem(0).id() == "minecraft:bone_meal");
   assert(boneChest->getItem(0).count == 1);
 
   // ItemEntity pickup + solid block blocking vs #does_not_block_hoppers.
@@ -319,7 +319,7 @@ void testHopperTransferLockChainAndComposter() {
   auto itemHop = hopperEntityAt(w, {30, 64, 30});
   w.spawnItemAt({30.5, 65.2, 30.5}, "smooth_stone");
   tickN(w, 2);
-  assert(itemHop->getItem(0).id == "minecraft:smooth_stone");
+  assert(itemHop->getItem(0).id() == "minecraft:smooth_stone");
   assert(countItemEntities(w, "minecraft:smooth_stone") == 0);
 
   // Full solid stone block above blocks ItemEntity pickup (spawn centered with zero horizontal scatter).
@@ -336,7 +336,7 @@ void testHopperTransferLockChainAndComposter() {
   // Actually removing stone and letting glass fall into pickup range:
   w.removeBlock({30, 65, 30}, false);
   tickN(w, 15);
-  assert(itemHop->getItem(1).id == "minecraft:glass");
+  assert(itemHop->getItem(1).id() == "minecraft:glass");
 }
 
 void testLithiumSleepingTickerAndWakeups() {
@@ -365,7 +365,7 @@ void testLithiumSleepingTickerAndWakeups() {
   w.spawnItemAt({5.5, 65.2, 2.5}, "diamond");
   tickN(w, 2);
   auto wokeByItem = hopperEntityAt(w, {5, 64, 2});
-  assert(wokeByItem && wokeByItem->getItem(0).id == "minecraft:diamond");
+  assert(wokeByItem && wokeByItem->getItem(0).id() == "minecraft:diamond");
   tickN(w, 15); // settles back to sleep once full or idle (actually wait: it still holds 1 diamond & has no dest -> goes back to sleep on idle!)
 
   // Wakeup 2: placing a chest above sleeping hopper {8, 64, 2} and inserting into chest via setChanged.
@@ -378,7 +378,7 @@ void testLithiumSleepingTickerAndWakeups() {
   assert(cStats.wakeups > wakesBeforeChest);
   tickN(w, 30);
   auto wokeByChest = hopperEntityAt(w, {8, 64, 2});
-  assert(wokeByChest && wokeByChest->getItem(0).id == "minecraft:iron_ingot" &&
+  assert(wokeByChest && wokeByChest->getItem(0).id() == "minecraft:iron_ingot" &&
          wokeByChest->getItem(0).count == 3);
 
   // Wakeup 3: destination chest becomes full -> hopper sleeps; removing an item from dest wakes hopper!
@@ -503,12 +503,12 @@ void testStorageNbtImport() {
   assert(impSign->rawId == "minecraft:sign" &&
          impSign->rawNbt.get("is_waxed") &&
          impSign->rawNbt.get("is_waxed")->number == 1);
-  assert(impHopper->getItem(0).id == "minecraft:redstone");
+  assert(impHopper->getItem(0).id() == "minecraft:redstone");
   assert(impHopper->getItem(0).count == 3);
   assert(impHopper->cooldownTime == 5);
 
   tickN(w, 30);
-  assert(outChest->getItem(0).id == "minecraft:redstone");
+  assert(outChest->getItem(0).id() == "minecraft:redstone");
   assert(outChest->getItem(0).count == 3);
 }
 
@@ -552,7 +552,7 @@ void testUnifiedBlockEntitySkeleton() {
   auto loadedChest = blockEntityCast<ChestBlockEntity>(loadedChestBe);
   assert(loadedChest != nullptr);
   assert(loadedChest->pos == (Pos{1, 64, 2}));
-  assert(loadedChest->getItem(3).id == "minecraft:redstone" &&
+  assert(loadedChest->getItem(3).id() == "minecraft:redstone" &&
          loadedChest->getItem(3).count == 12);
   assert(loadedChest->extraNbt != nullptr);
   nbt::Tag reSavedChest = saveBlockEntityWithId(*loadedChest);
@@ -746,7 +746,7 @@ void testDispenserRegistryAndBehaviors() {
   w.rules.tntExplodes = false;
   fireDispenser(itemStack(Items::TNT, 1));
   assert(countEntitiesByType("minecraft:tnt") == 0);
-  assert(disp->getItem(0).id == "minecraft:tnt" && disp->getItem(0).count == 1);
+  assert(disp->getItem(0).id() == "minecraft:tnt" && disp->getItem(0).count == 1);
   w.rules.tntExplodes = true;
   fireDispenser(itemStack(Items::TNT, 1));
   assert(countEntitiesByType("minecraft:tnt") == 1);
@@ -759,7 +759,7 @@ void testDispenserRegistryAndBehaviors() {
   fireDispenser(itemStack(Items::FLINT_AND_STEEL, 1));
   assert(w.getBlock(targetPos).isAir());
   assert(countEntitiesByType("minecraft:tnt") == 1);
-  assert(disp->getItem(0).id == "minecraft:flint_and_steel" &&
+  assert(disp->getItem(0).id() == "minecraft:flint_and_steel" &&
          disp->getItem(0).damageValue() == 1);
 
   clearEntities();
@@ -778,7 +778,7 @@ void testDispenserRegistryAndBehaviors() {
   clearEntities();
   w.setBlock(targetPos, Blocks::SMOOTH_STONE.defaultState(), 3);
   fireDispenser(disp->getItem(0));
-  assert(disp->getItem(0).id == "minecraft:flint_and_steel" &&
+  assert(disp->getItem(0).id() == "minecraft:flint_and_steel" &&
          disp->getItem(0).damageValue() == 3);
   assert(countItemEntities(w, "minecraft:flint_and_steel") == 0);
   w.removeBlock(targetPos, false);
@@ -790,12 +790,12 @@ void testDispenserRegistryAndBehaviors() {
   w.setBlock(targetPos, Blocks::WHEAT.defaultState().with("age", "0"), 3);
   fireDispenser(itemStack(Items::BONE_MEAL, 2));
   assert(propertyValue(w.getBlock(targetPos), PropertyKind::Age) > 0);
-  assert(disp->getItem(0).id == "minecraft:bone_meal" &&
+  assert(disp->getItem(0).id() == "minecraft:bone_meal" &&
          disp->getItem(0).count == 1);
 
   w.setBlock(targetPos, Blocks::SMOOTH_STONE.defaultState(), 3);
   fireDispenser(itemStack(Items::BONE_MEAL, 1));
-  assert(disp->getItem(0).id == "minecraft:bone_meal" &&
+  assert(disp->getItem(0).id() == "minecraft:bone_meal" &&
          disp->getItem(0).count == 1);
   assert(countItemEntities(w, "minecraft:bone_meal") == 0);
   w.removeBlock(targetPos, false);
@@ -809,17 +809,17 @@ void testDispenserRegistryAndBehaviors() {
   w.setBlock({11, 64, 11}, Blocks::SMOOTH_STONE.defaultState(), 3);
   fireDispenser(itemStack(Items::LAVA_BUCKET, 1));
   assert(fluidStateOf(w.getBlock(targetPos)).is(Fluids::lava()));
-  assert(disp->getItem(0).id == "minecraft:bucket");
+  assert(disp->getItem(0).id() == "minecraft:bucket");
   fireDispenser(itemStack(Items::BUCKET, 1));
   assert(w.getBlock(targetPos).isAir());
-  assert(disp->getItem(0).id == "minecraft:lava_bucket");
+  assert(disp->getItem(0).id() == "minecraft:lava_bucket");
 
   fireDispenser(itemStack(Items::POWDER_SNOW_BUCKET, 1));
   assert(w.getBlock(targetPos).is(Blocks::POWDER_SNOW));
-  assert(disp->getItem(0).id == "minecraft:bucket");
+  assert(disp->getItem(0).id() == "minecraft:bucket");
   fireDispenser(itemStack(Items::BUCKET, 1));
   assert(w.getBlock(targetPos).isAir());
-  assert(disp->getItem(0).id == "minecraft:powder_snow_bucket");
+  assert(disp->getItem(0).id() == "minecraft:powder_snow_bucket");
 
   // Empty bucket on air falls back to default drop.
   clearEntities();
@@ -932,7 +932,7 @@ void testDispenserRegistryAndBehaviors() {
   // 10. Default fallback item drops an ItemEntity.
   clearEntities();
   fireDispenser(itemStack(Items::SMOOTH_STONE, 2));
-  assert(disp->getItem(0).id == "minecraft:smooth_stone" &&
+  assert(disp->getItem(0).id() == "minecraft:smooth_stone" &&
          disp->getItem(0).count == 1);
   assert(countItemEntities(w, "minecraft:smooth_stone") == 1);
 
@@ -940,7 +940,7 @@ void testDispenserRegistryAndBehaviors() {
   clearEntities();
   ItemStack pigEgg = withItemCustomName(itemStack(Items::PIG_SPAWN_EGG, 2), "Porkchop");
   fireDispenser(pigEgg);
-  assert(disp->getItem(0).id == "minecraft:pig_spawn_egg" &&
+  assert(disp->getItem(0).id() == "minecraft:pig_spawn_egg" &&
          disp->getItem(0).count == 1);
   assert(countEntitiesByType("minecraft:pig") == 1);
   {
@@ -962,7 +962,7 @@ void testDispenserRegistryAndBehaviors() {
   // 12. Fire charge launches a SmallFireball in facing direction (east = +X).
   clearEntities();
   fireDispenser(itemStack(Items::FIRE_CHARGE, 2));
-  assert(disp->getItem(0).id == "minecraft:fire_charge" &&
+  assert(disp->getItem(0).id() == "minecraft:fire_charge" &&
          disp->getItem(0).count == 1);
   assert(countEntitiesByType("minecraft:small_fireball") == 1);
   {
@@ -1009,7 +1009,7 @@ void testDispenserRegistryAndBehaviors() {
   w.setBlock({11, 64, 11}, Blocks::SMOOTH_STONE.defaultState(), 3);
   fireDispenser(itemStack(Items::COD_BUCKET, 1));
   assert(fluidStateOf(w.getBlock(targetPos)).is(Fluids::water()));
-  assert(disp->getItem(0).id == "minecraft:bucket" &&
+  assert(disp->getItem(0).id() == "minecraft:bucket" &&
          disp->getItem(0).count == 1);
   assert(countEntitiesByType("minecraft:cod") == 1);
   {
@@ -1049,7 +1049,7 @@ void testDispenserRegistryAndBehaviors() {
   w.addEntity(sheepEntity);
   fireDispenser(itemStack(Items::SHEARS, 1));
   assert(sheep->isSheared());
-  assert(disp->getItem(0).id == "minecraft:shears" &&
+  assert(disp->getItem(0).id() == "minecraft:shears" &&
          disp->getItem(0).damageValue() == 1);
   assert(countItemEntities(w, Sheep::woolItemNameForColor(14)) >= 1);
 
@@ -1064,13 +1064,13 @@ void testDispenserRegistryAndBehaviors() {
   w.addEntity(snowGolemEntity);
   fireDispenser(disp->getItem(0));
   assert(!snowGolem->hasPumpkin());
-  assert(disp->getItem(0).id == "minecraft:shears" &&
+  assert(disp->getItem(0).id() == "minecraft:shears" &&
          disp->getItem(0).damageValue() == 2);
   assert(countItemEntities(w, "minecraft:carved_pumpkin") == 1);
 
   clearEntities();
   fireDispenser(disp->getItem(0));
-  assert(disp->getItem(0).id == "minecraft:shears" &&
+  assert(disp->getItem(0).id() == "minecraft:shears" &&
          disp->getItem(0).damageValue() == 2);
   assert(countItemEntities(w, "minecraft:shears") == 0);
 
@@ -1085,7 +1085,7 @@ void testDispenserRegistryAndBehaviors() {
   w.addEntity(zombieEntity);
   fireDispenser(itemStack(Items::IRON_HELMET, 1));
   assert(disp->getItem(0).empty());
-  assert(zombie->getItemBySlot(EquipmentSlot::Head).id ==
+  assert(zombie->getItemBySlot(EquipmentSlot::Head).id() ==
          "minecraft:iron_helmet");
   assert(zombie->isPersistenceRequired());
 
@@ -1103,7 +1103,7 @@ void testDispenserRegistryAndBehaviors() {
   w.addEntity(player);
   fireDispenser(itemStack(Items::IRON_HELMET, 1));
   assert(disp->getItem(0).empty());
-  assert(player->getItemBySlot(EquipmentSlot::Head).id ==
+  assert(player->getItemBySlot(EquipmentSlot::Head).id() ==
          "minecraft:iron_helmet");
 
   // 17. Carved pumpkin: SnowGolem pattern, IronGolem T-pattern, head equip, and
@@ -1163,13 +1163,13 @@ void testDispenserRegistryAndBehaviors() {
   w.addEntity(zombie2Entity);
   fireDispenser(itemStack(Items::CARVED_PUMPKIN, 1));
   assert(disp->getItem(0).empty());
-  assert(zombie2->getItemBySlot(EquipmentSlot::Head).id ==
+  assert(zombie2->getItemBySlot(EquipmentSlot::Head).id() ==
          "minecraft:carved_pumpkin");
 
   // Carved pumpkin with neither golem nor entity stays in dispenser.
   clearEntities();
   fireDispenser(itemStack(Items::CARVED_PUMPKIN, 1));
-  assert(disp->getItem(0).id == "minecraft:carved_pumpkin" &&
+  assert(disp->getItem(0).id() == "minecraft:carved_pumpkin" &&
          disp->getItem(0).count == 1);
 
   // 18. Glass bottle facing water source produces water potion; facing air drops.
@@ -1179,7 +1179,7 @@ void testDispenserRegistryAndBehaviors() {
   w.setBlock({11, 64, 11}, Blocks::SMOOTH_STONE.defaultState(), 3);
   w.setBlock(targetPos, Blocks::WATER.defaultState(), 3);
   fireDispenser(itemStack(Items::GLASS_BOTTLE, 1));
-  assert(disp->getItem(0).id == "minecraft:potion" &&
+  assert(disp->getItem(0).id() == "minecraft:potion" &&
          disp->getItem(0).count == 1);
   assert(disp->getItem(0).components &&
          disp->getItem(0).components->potionId == "minecraft:water");
@@ -1303,14 +1303,14 @@ void testBrewingStandSidedHoppers() {
   assert(bottomHopper != nullptr);
 
   tickN(w, 24);
-  assert(stand->getItem(3).id == "minecraft:nether_wart");
+  assert(stand->getItem(3).id() == "minecraft:nether_wart");
   assert(stand->fuel == 19 || stand->fuel == 20 ||
-         stand->getItem(4).id == "minecraft:blaze_powder");
+         stand->getItem(4).id() == "minecraft:blaze_powder");
   // Wait: once side hopper put water bottle in slot 0, bottom hopper can extract bottle slot 0!
   bool sawExtractedBottle = !bottomHopper->isEmpty();
   assert(sawExtractedBottle);
   // Bottom hopper must NOT pull nether_wart from slot 3 or blaze_powder from slot 4!
-  assert(stand->getItem(3).id == "minecraft:nether_wart");
+  assert(stand->getItem(3).id() == "minecraft:nether_wart");
 }
 
 void testFurnaceBlastFurnaceAndSmoker() {
@@ -1337,7 +1337,7 @@ void testFurnaceBlastFurnaceAndSmoker() {
 
   tickN(w, 399);
   assert(furnace->getItem(0).empty());
-  assert(furnace->getItem(2).id == "minecraft:iron_ingot" &&
+  assert(furnace->getItem(2).id() == "minecraft:iron_ingot" &&
          furnace->getItem(2).count == 2);
   assert(furnace->recipesUsed.at("minecraft:iron_ingot_from_smelting_raw_iron") ==
          2);
@@ -1347,15 +1347,15 @@ void testFurnaceBlastFurnaceAndSmoker() {
   furnace->setItem(1, itemStack("minecraft:bucket", 1));
   furnace->setItem(0, itemStack("minecraft:wet_sponge", 1));
   tickN(w, 200);
-  assert(furnace->getItem(2).id == "minecraft:iron_ingot" ||
+  assert(furnace->getItem(2).id() == "minecraft:iron_ingot" ||
          furnace->getItem(0).empty());
   // Reset output slot so wet_sponge smelts into sponge & turns bucket into water_bucket.
   furnace->setItem(2, {});
   furnace->setItem(1, itemStack("minecraft:bucket", 1));
   furnace->setItem(0, itemStack("minecraft:wet_sponge", 1));
   tickN(w, 200);
-  assert(furnace->getItem(2).id == "minecraft:sponge");
-  assert(furnace->getItem(1).id == "minecraft:water_bucket");
+  assert(furnace->getItem(2).id() == "minecraft:sponge");
+  assert(furnace->getItem(1).id() == "minecraft:water_bucket");
 
   // Break furnace -> drops contents and spawns ExperienceOrb for stored XP.
   w.setBlock(fPos, airState(), 3);
@@ -1377,16 +1377,16 @@ void testFurnaceBlastFurnaceAndSmoker() {
   blast->setItem(0, itemStack("minecraft:beef", 1));
   blast->setItem(1, itemStack("minecraft:coal", 1));
   tickN(w, 10);
-  assert(blast->getItem(1).id == "minecraft:coal"); // never ignited for food
+  assert(blast->getItem(1).id() == "minecraft:coal"); // never ignited for food
   assert(w.getBlock(bPos).getView("lit") == "false");
 
   blast->setItem(0, itemStack("minecraft:raw_iron", 1));
   blast->setItem(1, itemStack("minecraft:lava_bucket", 1));
   w.tick();
   assert(blast->litTotalTime == 10000); // 20000 / 2
-  assert(blast->getItem(1).id == "minecraft:bucket");
+  assert(blast->getItem(1).id() == "minecraft:bucket");
   tickN(w, 99);
-  assert(blast->getItem(2).id == "minecraft:iron_ingot" &&
+  assert(blast->getItem(2).id() == "minecraft:iron_ingot" &&
          blast->getItem(2).count == 1);
 
   // 3. Smoker + Sided Hoppers: Top->input(0), Side->fuel(1), Bottom->extract output(2) or bucket(1).
@@ -1413,7 +1413,7 @@ void testFurnaceBlastFurnaceAndSmoker() {
 
   // First let hoppers insert & smoker ignite lava_bucket, turning slot 1 into bucket.
   tickN(w, 20);
-  assert(smoker->getItem(0).id == "minecraft:beef" ||
+  assert(smoker->getItem(0).id() == "minecraft:beef" ||
          smoker->cookingTimer > 0);
   assert(smoker->litTotalTime == 10000);
   // Empty bucket from slot 1 MUST be extractable downward by botHopper!
@@ -1421,9 +1421,9 @@ void testFurnaceBlastFurnaceAndSmoker() {
   bool sawBucket = false, sawCookedBeef = false;
   for (int i = 0; i < botHopper->containerSize(); ++i) {
     const auto &st = botHopper->getItem(i);
-    if (st.id == "minecraft:bucket")
+    if (st.id() == "minecraft:bucket")
       sawBucket = true;
-    if (st.id == "minecraft:cooked_beef")
+    if (st.id() == "minecraft:cooked_beef")
       sawCookedBeef = true;
   }
   assert(sawBucket && sawCookedBeef);

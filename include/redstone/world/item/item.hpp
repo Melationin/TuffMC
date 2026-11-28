@@ -2,8 +2,8 @@
 // 物品系统核心定义：包含原版 26.1 物品静态元数据、DataComponents 实例组件、
 // Item 注册表索引、方块-物品映射、工具挖掘/掉落评估及 ItemStack NBT 编解码接口。
 #include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/entity_data.hpp"
 #include "redstone/world/entity/mob_effects.hpp"
+#include "redstone/world/item/item_stack.hpp"
 #include "redstone/core/nbt.hpp"
 #include <cstdint>
 #include <map>

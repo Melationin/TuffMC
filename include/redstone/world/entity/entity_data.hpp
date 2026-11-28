@@ -4,6 +4,7 @@
 ///
 /// 之所以将 `ItemStack` 与 `SynchedEntityData` 放在同一轻量头文件中，是因为实体基类、
 /// 投掷物、载具和装饰实体都需要同步物品栈与元数据字段，抽离此处可避免头文件循环依赖。
+#include "redstone/world/item/item_stack.hpp"
 #include "redstone/world/level/engine_types.hpp"
 #include <array>
 #include <cstdint>
@@ -16,41 +17,6 @@
 #include <vector>
 
 namespace redstone {
-class BlockState;
-class Item;
-struct ItemComponentData;
-class Random;
-
-/// 表示世界与实体背包中的物品堆叠，附带数据组件（`ItemComponentData`）与工具/耐久查询。
-struct ItemStack {
-  std::string id;
-  int count = 0;
-  std::shared_ptr<const ItemComponentData> components{};
-
-  bool empty() const { return id.empty() || count <= 0; }
-  const Item *item() const;
-  int maxStackSize() const;
-  int maxDamage() const;
-  int damageValue() const;
-  bool isDamaged() const;
-  bool isDamageableItem() const;
-  bool isUnbreakable() const;
-  /// 扣除工具或护甲的耐久度（遵循不可破坏标签与创造模式规则；传入随机源时应用耐久附魔）。
-  /// 若物品因耐久耗尽而损坏（数量归零）则返回 `true`。
-  bool hurtAndBreak(int amount, bool instabuild = false);
-  bool hurtAndBreak(int amount, bool instabuild, Random *random);
-  bool isSameItem(const ItemStack &other) const;
-  bool isSameItemSameComponents(const ItemStack &other) const;
-  float destroySpeed(const BlockState &state) const;
-  bool isCorrectToolForDrops(const BlockState &state) const;
-  int fuelBurnTime() const;
-  float compostChance() const;
-  int enchantmentLevel(std::string_view enchantmentId) const;
-  bool hasNonEmptyComponents() const;
-  bool operator==(const ItemStack &other) const;
-};
-ItemStack itemStack(std::string id, int count = 1);
-ItemStack itemStack(const Item &item, int count = 1);
 
 // 对齐原版 26.1 的 `EntityDataSerializers` 序列化器 ID，与 `assets/protocol775/entity_data_serializers.tsv` 一致。
 // 用于在服务端与协议层之间唯一标识各元数据字段的编码格式。

@@ -68,7 +68,7 @@ void carpetDuplicator() {
   ItemEntity *carpetItem = nullptr;
   for (const auto &entity : w.entities)
     if (auto *item = dynamic_cast<ItemEntity *>(entity.get());
-        item && item->item.id == "minecraft:white_carpet" &&
+        item && item->item.id() == "minecraft:white_carpet" &&
         item->item.count == 1) {
       ++entities;
       carpetItem = item;

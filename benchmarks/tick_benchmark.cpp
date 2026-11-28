@@ -178,7 +178,7 @@ static void fingerprint(World &w, int tick, int minX, int maxX, int minZ,
     entities.add(e->tickCount);
     entities.add(e->isRemoved());
     if (auto *item = dynamic_cast<ItemEntity *>(e.get())) {
-      entities.text(item->item.id);
+      entities.text(std::string(item->item.id()));
       entities.add(item->item.count);
       entities.add(item->age);
     } else if (auto *tnt = dynamic_cast<PrimedTnt *>(e.get()))

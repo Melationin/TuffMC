@@ -109,8 +109,8 @@ bool composterUseItemOn(World &world, Pos pos, const BlockState &state,
   const int level =
       static_cast<int>(propertyValue(state, PropertyKind::Level, 0));
   if (level < 7 && ctx.heldItem && !ctx.heldItem->empty() &&
-      isCompostableItem(ctx.heldItem->id)) {
-    const float chance = composterChance(ctx.heldItem->id);
+      isCompostableItem(ctx.heldItem->id())) {
+    const float chance = composterChance(ctx.heldItem->id());
     if ((level == 0 && chance > 0.0f) || world.random.nextDouble() < chance) {
       const int nextLevel = level + 1;
       world.setBlock(
@@ -232,7 +232,7 @@ bool composterUseWithoutItem(World &world, Pos pos, const BlockState &state,
 // ---- canBeReplaced ----
 bool slabCanBeReplaced(const BlockState &state, const BlockPlaceContext &ctx) {
   if (!ctx.heldItem || state.getView("type") == "double" ||
-      ctx.heldItem->id != state.block().name())
+      ctx.heldItem->id() != state.block().name())
     return false;
   if (!ctx.replacingClickedOnBlock)
     return true;

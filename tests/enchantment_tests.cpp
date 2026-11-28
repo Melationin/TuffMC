@@ -141,7 +141,7 @@ void testBookshelfCountingAndEnchantItem() {
       rng, book, 30, [](const EnchantmentSpec &s) {
         return enchantmentInTag(s, "#minecraft:in_enchanting_table");
       });
-  assert(enchantedBook.id == "minecraft:enchanted_book");
+  assert(enchantedBook.id() == "minecraft:enchanted_book");
   assert(enchantedBook.components &&
          !enchantedBook.components->storedEnchantments.empty());
 
@@ -414,7 +414,7 @@ void testMendingRespirationFrostSoulSneakAndVanishing() {
       deathWorld, DamageSource::fromKind(DamageKind::PlayerAttack), 100.0f);
   assert(deadPlayer->isDeadOrDying());
   assert(deadPlayer->getItemBySlot(EquipmentSlot::MainHand).empty());
-  assert(deadPlayer->getItemBySlot(EquipmentSlot::OffHand).id ==
+  assert(deadPlayer->getItemBySlot(EquipmentSlot::OffHand).id() ==
          "minecraft:apple");
 }
 

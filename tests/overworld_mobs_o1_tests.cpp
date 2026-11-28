@@ -81,7 +81,7 @@ void testSkeletonRangedMeleeVariantsWolfAvoidAndSunburn() {
     skel->onGround = true;
     skel->setPersistenceRequired();
     skel->finalizeSpawn(world, EntitySpawnReason::Natural);
-    O1_CHECK(skel->getItemBySlot(EquipmentSlot::MainHand).id == "minecraft:bow");
+    O1_CHECK(skel->getItemBySlot(EquipmentSlot::MainHand).id() == "minecraft:bow");
     world.addEntity(mob);
 
     bool sawArrow = false;
@@ -457,7 +457,7 @@ void testChickenSlowFallEggLayingAndBreeding() {
     bool foundEgg = false;
     for (const auto &e : world.entities) {
       if (const auto *item = dynamic_cast<const ItemEntity *>(e.get())) {
-        if (item->item.id == "minecraft:egg") {
+        if (item->item.id() == "minecraft:egg") {
           foundEgg = true;
           break;
         }

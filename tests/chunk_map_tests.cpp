@@ -198,7 +198,7 @@ void testProtoPendingBlockEntitiesPromotion() {
           "in-chunk pendingBlockEntities transferred and out-of-chunk entry skipped");
 
   auto promotedChest = world.getBlockEntity<ChestBlockEntity>(chestPos);
-  require(promotedChest && promotedChest->getItem(0).id == "minecraft:emerald" &&
+  require(promotedChest && promotedChest->getItem(0).id() == "minecraft:emerald" &&
               promotedChest->getItem(0).count == 7 &&
               promotedChest->extraNbt &&
               promotedChest->extraNbt->get("CustomName") &&

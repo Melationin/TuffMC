@@ -391,7 +391,7 @@ void brewingStandLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
     stand.brewTime = 0;
   }
   if (stand.brewTime > 0) {
-    stand.brewingIngredient = stand.getItem(3).id;
+    stand.brewingIngredient = std::string(stand.getItem(3).id());
   } else {
     stand.brewingIngredient.clear();
   }

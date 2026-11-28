@@ -157,7 +157,7 @@ void spawnDefaultDispensedItem(World &world, Pos pos, Direction facing,
   };
   world.addEntity(
       std::make_shared<ItemEntity>(world, Vec3{sx, sy, sz}, stack, motion));
-  world.log.push_back({"dispense_item", pos, stack.id});
+  world.log.push_back({"dispense_item", pos, std::string(stack.id())});
 }
 
 void dropItemStackScattered(World &world, Pos pos, ItemStack stack) {
@@ -171,7 +171,7 @@ void dropItemStackScattered(World &world, Pos pos, ItemStack stack) {
   while (!stack.empty()) {
     const int splitCount =
         std::min(stack.count, world.random.nextInt(21) + 10);
-    ItemStack piece = itemStack(stack.id, splitCount);
+    ItemStack piece = itemStack(stack.item(), splitCount);
     stack.count -= splitCount;
     const Vec3 motion{
         randomTriangle(world.random, 0.0, 0.11485000171139836),
@@ -288,18 +288,17 @@ bool canTakeItemFromContainer(const ContainerBlockEntity &dest,
   (void)dest;
   if (src.type == BlockEntityType::BrewingStand) {
     if (dir == Direction::Up)
-      return slot == 3 && stack.id == "minecraft:glass_bottle";
+      return slot == 3 && stack.is(Items::GLASS_BOTTLE);
     if (dir == Direction::Down) {
       if (slot < 0 || slot > 3)
         return false;
-      return slot == 3 ? stack.id == "minecraft:glass_bottle" : true;
+      return slot == 3 ? stack.is(Items::GLASS_BOTTLE) : true;
     }
     return slot == 0 || slot == 1 || slot == 2 || slot == 4;
   } else if (AbstractFurnaceBlockEntity::matchesType(src.type)) {
     if (dir == Direction::Down) {
       if (slot == 1)
-        return stack.id == "minecraft:water_bucket" ||
-               stack.id == "minecraft:bucket";
+        return stack.is(Items::WATER_BUCKET) || stack.is(Items::BUCKET);
       return slot == 2;
     }
     if (dir == Direction::Up)
@@ -436,9 +435,9 @@ bool hopperEjectItems(World &world, Pos pos, HopperBlockEntity &self) {
     if (level < 7) {
       for (int slot = 0; slot < self.containerSize(); ++slot) {
         const ItemStack &s = self.getItem(slot);
-        if (!s.empty() && isCompostableItem(s.id)) {
+        if (!s.empty() && isCompostableItem(s.id())) {
           ItemStack taken = self.removeItem(slot, 1);
-          const float chance = composterChance(taken.id);
+          const float chance = composterChance(taken.id());
           if ((level == 0 && chance > 0.0f) ||
               world.random.nextDouble() < chance) {
             const int nextLevel = level + 1;
@@ -760,7 +759,7 @@ ItemStack ContainerBlockEntity::removeItem(int slot, int amount) {
   if (slotStack.empty())
     return {};
   const int take = std::min(amount, slotStack.count);
-  ItemStack result = itemStack(slotStack.id, take);
+  ItemStack result = itemStack(slotStack.item(), take);
   slotStack.count -= take;
   if (slotStack.count <= 0)
     slotStack = {};
@@ -925,7 +924,7 @@ bool ContainerBlockEntity::canPlaceItem(int slot,
       return PotionBrewing::isBrewingFuel(stack);
     if (slot >= 0 && slot <= 2) {
       return (PotionBrewing::isContainer(stack) ||
-              stack.id == "minecraft:glass_bottle") &&
+              stack.is(Items::GLASS_BOTTLE)) &&
              getItem(slot).empty();
     }
     return false;
@@ -937,7 +936,7 @@ bool ContainerBlockEntity::canPlaceItem(int slot,
       return true;
     const ItemStack &fuelSlot = getItem(1);
     return isFuelItem(stack) ||
-           (stack.id == "minecraft:bucket" && fuelSlot.id != "minecraft:bucket");
+           (stack.is(Items::BUCKET) && !fuelSlot.is(Items::BUCKET));
   }
   (void)slot;
   (void)stack;
@@ -1002,7 +1001,7 @@ ItemStack DispenserBlockEntity::insertItem(World &world,
   const int maxS = effectiveMaxStack(remaining);
   for (int i = 0; i < containerSize() && !remaining.empty(); ++i) {
     ItemStack &slot = items[static_cast<std::size_t>(i)];
-    if (!slot.empty() && slot.id == remaining.id && slot.count < maxS) {
+    if (!slot.empty() && slot.isSameItem(remaining) && slot.count < maxS) {
       const int add = std::min(remaining.count, maxS - slot.count);
       slot.count += add;
       remaining.count -= add;
@@ -1013,7 +1012,7 @@ ItemStack DispenserBlockEntity::insertItem(World &world,
     ItemStack &slot = items[static_cast<std::size_t>(i)];
     if (slot.empty()) {
       const int add = std::min(remaining.count, maxS);
-      slot = itemStack(remaining.id, add);
+      slot = itemStack(remaining.item(), add);
       remaining.count -= add;
       markMutated();
     }
@@ -1190,14 +1189,14 @@ void tickContainerBlockEntities(World &world) {
             }
           }
           stand->setItem(3, ingredient.count > 0 ? ingredient : ItemStack{});
-        } else if (!brewable || ingredient.id != stand->brewingIngredient) {
+        } else if (!brewable || ingredient.id() != stand->brewingIngredient) {
           stand->brewTime = 0;
         }
         stand->setChanged(world);
       } else if (brewable && stand->fuel > 0) {
         --stand->fuel;
         stand->brewTime = PotionBrewing::kBrewingTimeTicks;
-        stand->brewingIngredient = ingredient.id;
+        stand->brewingIngredient = std::string(ingredient.id());
         stand->setChanged(world);
       }
 
@@ -1299,9 +1298,9 @@ void tickContainerBlockEntities(World &world) {
                   resultSlot.count += recipe->result.count;
                   furnace->setItem(2, resultSlot);
                 }
-                if (ingredient.id == "minecraft:wet_sponge" &&
-                    furnace->getItem(1).id == "minecraft:bucket") {
-                  furnace->setItem(1, itemStack("minecraft:water_bucket", 1));
+                if (ingredient.is(Items::WET_SPONGE) &&
+                    furnace->getItem(1).is(Items::BUCKET)) {
+                  furnace->setItem(1, itemStack(Items::WATER_BUCKET, 1));
                 }
                 --ingredient.count;
                 // Avoid resetting cookingTimer/total via setItem(0) when remaining > 0;
@@ -2074,7 +2073,7 @@ ItemStack dispenseShears(const DispenseSource &source, const Item &,
             source.world, "minecraft:shearing/sheep", stack,
             [&](ItemStack drop) {
               if (!drop.empty())
-                woolId = drop.id;
+                woolId = std::string(drop.id());
               for (int i = 0; i < drop.count; ++i) {
                 ItemStack single = drop;
                 single.count = 1;
@@ -2473,7 +2472,7 @@ void dropperTick(World &world, Pos pos, const BlockState &state) {
   const Pos targetPos = pos.relative(facing);
   ResolvedContainerView into = resolveContainerView(world, targetPos, true);
   if (into.valid()) {
-    ItemStack single = itemStack(src.id, 1);
+    ItemStack single = itemStack(src.item(), 1);
     ItemStack remainder =
         addItemToResolved(world, entity.get(), into, single, opposite(facing));
     if (remainder.empty()) {
@@ -2481,13 +2480,13 @@ void dropperTick(World &world, Pos pos, const BlockState &state) {
       --copy.count;
       entity->setItem(slot, copy);
       entity->setChanged(world);
-      world.log.push_back({"drop_insert", pos, single.id});
+      world.log.push_back({"drop_insert", pos, std::string(single.id())});
     }
     return;
   }
   // No container ahead: default drop into world.
   ItemStack copy = src;
-  ItemStack single = itemStack(copy.id, 1);
+  ItemStack single = itemStack(copy.item(), 1);
   --copy.count;
   entity->setItem(slot, copy);
   entity->setChanged(world);

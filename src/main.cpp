@@ -70,7 +70,7 @@ void snapshot(const redstone::World &world) {
               << ",\"vy\":" << entity->deltaMovement.y
               << ",\"vz\":" << entity->deltaMovement.z;
     if (auto *item = dynamic_cast<redstone::ItemEntity *>(entity.get()))
-      std::cout << ",\"item\":" << quoted(item->item.id)
+      std::cout << ",\"item\":" << quoted(item->item.id())
                 << ",\"count\":" << item->item.count
                 << ",\"age\":" << item->age;
     else if (auto *tnt = dynamic_cast<redstone::PrimedTnt *>(entity.get()))

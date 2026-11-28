@@ -1874,7 +1874,7 @@ void Session::tick() {
       const ItemStack held =
           validSlot ? inventory_[activeUse_->handSlot] : ItemStack{};
       if (!playerEntity_ || !playerEntity_->isAlive() || teleportPending_ ||
-          !validSlot || held.empty() || held.id != activeUse_->itemId) {
+          !validSlot || held.empty() || held.id() != activeUse_->itemId) {
         cancelActiveUse();
       } else if (world_->gameTime() - activeUse_->startTick >=
                  activeUse_->useDurationTicks) {

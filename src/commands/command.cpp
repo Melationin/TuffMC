@@ -1525,7 +1525,8 @@ void registerEnchantCommand(Dispatcher &dispatcher) {
     }
     if (!enchantmentCanApplyToItem(*spec, held, false) ||
         !enchantmentCompatibleWithExisting(held, spec->id)) {
-      source.failure("commands.enchant.failed.incompatible", {held.id});
+      source.failure("commands.enchant.failed.incompatible",
+                     {std::string(held.id())});
       return 0;
     }
     ItemComponentData data =

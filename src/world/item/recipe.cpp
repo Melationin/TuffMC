@@ -266,11 +266,11 @@ bool RecipeIngredient::matches(const ItemStack &stack) const {
   if (stack.empty())
     return false;
   for (const auto &id : itemIds) {
-    if (stack.id == id)
+    if (stack.id() == id)
       return true;
   }
   for (const auto &tag : tagIds) {
-    const auto res = itemHasTag(stack.id, tag);
+    const auto res = itemHasTag(stack.id(), tag);
     if (res && *res)
       return true;
   }
@@ -629,7 +629,7 @@ RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
       }
       if (valid && matchedInput && matMatches >= rec.minMaterialCount &&
           matMatches <= rec.maxMaterialCount &&
-          matchedInput->id != rec.result.id) {
+          !matchedInput->isSameItem(rec.result)) {
         ItemStack out = rec.result;
         if (matchedInput->components)
           out.components = matchedInput->components;

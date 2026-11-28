@@ -714,9 +714,9 @@ void testBlockEntityTypeDescHooksAndMetadata() {
   assert(loadedFurnace->cookingTotalTime == 200);
   assert(loadedFurnace->recipesUsed.at(
              "minecraft:iron_ingot_from_smelting_raw_iron") == 3);
-  assert(loadedFurnace->getItem(0).id == "minecraft:raw_iron");
-  assert(loadedFurnace->getItem(1).id == "minecraft:coal");
-  assert(loadedFurnace->getItem(2).id == "minecraft:iron_ingot");
+  assert(loadedFurnace->getItem(0).id() == "minecraft:raw_iron");
+  assert(loadedFurnace->getItem(1).id() == "minecraft:coal");
+  assert(loadedFurnace->getItem(2).id() == "minecraft:iron_ingot");
 }
 
 } // namespace

@@ -806,7 +806,7 @@ void Hoglin::registerGoals() {
   goalSelector().addGoal(
       4, std::make_unique<TemptGoal>(
              *this, 1.0, [](const ItemStack &stack) {
-               return stack.id == "minecraft:crimson_fungus";
+               return stack.is(Items::CRIMSON_FUNGUS);
              }));
   goalSelector().addGoal(5, std::make_unique<FollowParentGoal>(*this, 1.1));
   goalSelector().addGoal(
@@ -849,7 +849,7 @@ float Hoglin::getWalkTargetValue(World &world, Pos pos) const {
 }
 
 bool Hoglin::isFood(const ItemStack &stack) const {
-  return stack.id == "minecraft:crimson_fungus";
+  return stack.is(Items::CRIMSON_FUNGUS);
 }
 
 std::shared_ptr<AgeableMob>

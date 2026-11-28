@@ -390,11 +390,11 @@ void testPotionBrewingAndBrewingStand() {
         "water + breeze_rod -> mundane");
 
   const ItemStack splashWind = PotionBrewing::mix(gunpowder, wind);
-  check(splashWind.id == "minecraft:splash_potion" &&
+  check(splashWind.id() == "minecraft:splash_potion" &&
             splashWind.components->potionId == "minecraft:wind_charged",
         "gunpowder converts to splash_potion");
   const ItemStack lingWind = PotionBrewing::mix(breath, splashWind);
-  check(lingWind.id == "minecraft:lingering_potion" &&
+  check(lingWind.id() == "minecraft:lingering_potion" &&
             lingWind.components->potionId == "minecraft:wind_charged",
         "dragon_breath converts to lingering_potion");
   check(PotionBrewing::isBrewingFuel(powder), "blaze_powder is brewing_fuel");
@@ -435,10 +435,10 @@ void testPotionBrewingAndBrewingStand() {
     w.tick();
 
   check(stand->brewTime == 0, "brew completes at 400 ticks");
-  check(stand->getItem(0).id == "minecraft:lingering_potion" &&
+  check(stand->getItem(0).id() == "minecraft:lingering_potion" &&
             stand->getItem(0).components->potionId == "minecraft:awkward",
         "splash_potion brewed to lingering_potion");
-  check(stand->getItem(3).id == "minecraft:glass_bottle" &&
+  check(stand->getItem(3).id() == "minecraft:glass_bottle" &&
             stand->getItem(3).count == 1,
         "dragon_breath crafting remainder leaves glass_bottle in slot 3");
 

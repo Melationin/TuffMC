@@ -442,7 +442,7 @@ bool Session::canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,
   }
   if (ctx.isEnchantmentMenu) {
     if (menuSlot == 1)
-      return st.id == "minecraft:lapis_lazuli";
+      return st.is(Items::LAPIS_LAZULI);
     return true;
   }
   if (ctx.isMerchantMenu)

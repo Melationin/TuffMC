@@ -190,7 +190,7 @@ bool IronGolem::doHurtTarget(World &world, Entity &target) {
 bool IronGolem::interact(World &world, ServerPlayer &player) {
   (void)world;
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
-  if (held.empty() || held.id != "minecraft:iron_ingot") {
+  if (held.empty() || !held.is(Items::IRON_INGOT)) {
     return false;
   }
   const float healthBefore = health();
@@ -312,7 +312,7 @@ void SnowGolem::performRangedAttack(World &world, LivingEntity &target,
 
 bool SnowGolem::interact(World &world, ServerPlayer &player) {
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
-  if (!held.empty() && held.id == "minecraft:shears" && isAlive() &&
+  if (!held.empty() && held.is(Items::SHEARS) && isAlive() &&
       hasPumpkin()) {
     dropFromShearingLootTable(
         world, "minecraft:shearing/snow_golem", held, [&](ItemStack drop) {

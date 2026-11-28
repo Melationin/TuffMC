@@ -135,11 +135,11 @@ void testItemStackComponentsAndDrops() {
 
   assert(blockDropsForTool(Blocks::OBSIDIAN.defaultState(), stonePick).empty());
   auto obDrop = blockDropsForTool(Blocks::OBSIDIAN.defaultState(), diamPick);
-  assert(obDrop.size() == 1 && obDrop[0].id == "minecraft:obsidian");
+  assert(obDrop.size() == 1 && obDrop[0].is(Items::OBSIDIAN));
 
   ItemStack silkGlass = withItemEnchantment(diamPick, "minecraft:silk_touch", 1);
   auto glassDrop = blockDropsForTool(Blocks::GLASS.defaultState(), silkGlass);
-  assert(glassDrop.size() == 1 && glassDrop[0].id == "minecraft:glass");
+  assert(glassDrop.size() == 1 && glassDrop[0].is(Items::GLASS));
   assert(blockDropsForTool(Blocks::GLASS.defaultState(), diamPick).empty());
 
   // NBT round-trip with components
@@ -259,7 +259,7 @@ void testItemUseOnAndInAir() {
   ItemStack bottle = itemStack("glass_bottle", 1);
   auto bottleRes = useItemInAir(world, bottle, up);
   assert(bottleRes.outcome == InteractionOutcome::Success);
-  assert(bottle.id == "minecraft:potion");
+  assert(bottle.is(Items::POTION));
   assert(bottle.components && bottle.components->potionId == "minecraft:water");
 
   // Cooldown expiry tick (ender_pearl had 20 ticks = 1.0s cooldown)
@@ -275,7 +275,7 @@ void testItemUseOnAndInAir() {
   res = useItemOnBlock(world, snowBucket, p);
   assert(res.outcome == InteractionOutcome::Success);
   assert(world.getBlock({10, 65, 2}).is(Blocks::POWDER_SNOW));
-  assert(snowBucket.id == "minecraft:bucket");
+  assert(snowBucket.is(Items::BUCKET));
 
   // FlintAndSteel lighting TNT + hurting durability
   world.setBlock({12, 64, 2}, Blocks::TNT.defaultState(), 3);
@@ -467,24 +467,24 @@ void testItemBehavioursDispatchTable() {
     ItemStack waterBucket = itemStack(Items::WATER_BUCKET, 1);
     const auto res = Items::WATER_BUCKET.use(world, waterBucket, airParams);
     assert(res.outcome == InteractionOutcome::Success);
-    assert(waterBucket.id == "minecraft:bucket");
+    assert(waterBucket.is(Items::BUCKET));
     assert(world.getBlock({12, 65, 10}).is(Blocks::WATER));
 
     const auto scoopRes = Items::BUCKET.use(world, waterBucket, airParams);
     assert(scoopRes.outcome == InteractionOutcome::Success);
-    assert(waterBucket.id == "minecraft:water_bucket");
+    assert(waterBucket.is(Items::WATER_BUCKET));
     assert(world.getBlock({12, 65, 10}).isAir());
   }
   {
     ItemStack lavaBucket = itemStack(Items::LAVA_BUCKET, 1);
     const auto res = Items::LAVA_BUCKET.use(world, lavaBucket, airParams);
     assert(res.outcome == InteractionOutcome::Success);
-    assert(lavaBucket.id == "minecraft:bucket");
+    assert(lavaBucket.is(Items::BUCKET));
     assert(world.getBlock({12, 65, 10}).is(Blocks::LAVA));
 
     const auto scoopRes = Items::BUCKET.use(world, lavaBucket, airParams);
     assert(scoopRes.outcome == InteractionOutcome::Success);
-    assert(lavaBucket.id == "minecraft:lava_bucket");
+    assert(lavaBucket.is(Items::LAVA_BUCKET));
     assert(world.getBlock({12, 65, 10}).isAir());
   }
 
@@ -532,6 +532,39 @@ void testItemBehavioursDispatchTable() {
   }
 }
 
+void testItemStackPointerAndAirNormalization() {
+  static_assert(sizeof(ItemStack) <= 32);
+
+  const ItemStack stack = itemStack("minecraft:diamond_pickaxe", 1);
+  assert(!stack.empty());
+  assert(stack.item() == &Items::DIAMOND_PICKAXE);
+  assert(stack.is(Items::DIAMOND_PICKAXE));
+  assert(!stack.is(Items::IRON_PICKAXE));
+  assert(stack.is("minecraft:diamond_pickaxe"));
+  assert(stack.id() == "minecraft:diamond_pickaxe");
+
+  const ItemStack byRef = itemStack(Items::DIAMOND_PICKAXE, 2);
+  assert(byRef.item() == &Items::DIAMOND_PICKAXE);
+  assert(byRef.isSameItem(stack));
+
+  const ItemStack airByItem = itemStack(Items::AIR, 5);
+  assert(airByItem.empty());
+  assert(airByItem.item() == nullptr);
+  assert(airByItem.count == 0);
+  assert(airByItem.id() == "");
+
+  const ItemStack airByName = itemStack("minecraft:air", 5);
+  assert(airByName.empty());
+  assert(airByName.item() == nullptr);
+  assert(airByName.count == 0);
+  assert(airByName.id() == "");
+
+  const ItemStack zeroCount = itemStack(Items::DIAMOND_PICKAXE, 0);
+  assert(zeroCount.empty());
+  assert(zeroCount.item() == nullptr);
+  assert(zeroCount.id() == "");
+}
+
 } // namespace
 
 int main() {
@@ -540,6 +573,7 @@ int main() {
   testItemStackComponentsAndDrops();
   testItemUseOnAndInAir();
   testItemBehavioursDispatchTable();
+  testItemStackPointerAndAirNormalization();
   std::cout << "item_tests passed\n";
   return 0;
 }

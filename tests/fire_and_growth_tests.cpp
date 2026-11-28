@@ -400,11 +400,11 @@ void testLeavesAndSnowDrops() {
         if (!e || e->isRemoved() || e->typeName() != "minecraft:item")
           continue;
         const auto *it = static_cast<const ItemEntity *>(e.get());
-        if (it->item.id == "minecraft:oak_sapling")
+        if (it->item.id() == "minecraft:oak_sapling")
           saplings += it->item.count;
-        else if (it->item.id == "minecraft:stick")
+        else if (it->item.id() == "minecraft:stick")
           sticks += it->item.count;
-        else if (it->item.id == "minecraft:apple")
+        else if (it->item.id() == "minecraft:apple")
           apples += it->item.count;
         e->discard();
       }
@@ -431,9 +431,9 @@ void testLeavesAndSnowDrops() {
         if (!e || e->isRemoved() || e->typeName() != "minecraft:item")
           continue;
         const auto *it = static_cast<const ItemEntity *>(e.get());
-        if (it->item.id == "minecraft:mangrove_propagule")
+        if (it->item.id() == "minecraft:mangrove_propagule")
           propagules += it->item.count;
-        else if (it->item.id == "minecraft:stick")
+        else if (it->item.id() == "minecraft:stick")
           sticks += it->item.count;
         e->discard();
       }

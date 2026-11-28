@@ -69,7 +69,7 @@ std::optional<ItemStack> Session::findOrConsumeArrow(bool consume) {
   };
   auto checkSlot = [&](int slotIdx) -> std::optional<ItemStack> {
     const ItemStack &s = inventory_[slotIdx];
-    if (s.empty() || !isArrow(s.id))
+    if (s.empty() || !isArrow(s.id()))
       return std::nullopt;
     ItemStack single = s;
     single.count = 1;
@@ -232,7 +232,7 @@ void Session::playerAction(Reader &in) {
       if (!active.isConsumable && !teleportPending_ && active.handSlot >= 0 &&
           active.handSlot < static_cast<int>(inventory_.size())) {
         ItemStack held = inventory_[active.handSlot];
-        if (!held.empty() && held.id == active.itemId) {
+        if (!held.empty() && held.id() == active.itemId) {
           const int useTicks = static_cast<int>(
               std::max<std::int64_t>(0, world_->gameTime() - active.startTick));
           ItemUseParams params;
@@ -381,12 +381,12 @@ void Session::useItemOn(Reader &in) {
   } else if (itemUseFailed || !hasBlockToPlace) {
     // Non-block items (or explicit Fail from Item::useOn) do not fall through
     // into block placement.
-  } else if (canInteract(clicked) && !held.empty() && isBucketItem(held.id)) {
+  } else if (canInteract(clicked) && !held.empty() && isBucketItem(held.id())) {
     // BucketItem uses server-side raycast on use_item, not block placement.
   } else if (canInteract(clicked) && canInteract(target) && !held.empty() &&
              canReplaceForPlacement(world_->getBlock(target), held, hitY, face,
                                     clickedReplaceable)) {
-    const std::string placeBlockId(placementBlockNameForItem(held.id));
+    const std::string placeBlockId(placementBlockNameForItem(held.id()));
     if (isSupportedBlock(placeBlockId) && placeBlockId != "minecraft:air" &&
         placeBlockId != "minecraft:water" && placeBlockId != "minecraft:lava") {
       BlockPlaceContext placeCtx;
@@ -511,7 +511,7 @@ void Session::useItem(Reader &in) {
                     heldDef == &Items::MILK_BUCKET);
     if (isTimedConsumable) {
       const bool onCooldown =
-          playerEntity_ && playerEntity_->cooldowns.isOnCooldown(held.id);
+          playerEntity_ && playerEntity_->cooldowns.isOnCooldown(held.id());
       const bool creativeMode = !playerEntity_ || playerEntity_->creative;
       const bool needsFoodOrAlways =
           (heldDef == &Items::POTION || heldDef == &Items::MILK_BUCKET) ||
@@ -523,8 +523,8 @@ void Session::useItem(Reader &in) {
                 ? static_cast<int>(
                       std::lround(heldDef->consumeSeconds() * 20.0f))
                 : 32;
-        activeUse_ = ActiveItemUse{handSlot, world_->gameTime(), held.id,
-                                   useTicks, true};
+        activeUse_ = ActiveItemUse{handSlot, world_->gameTime(),
+                                   std::string(held.id()), useTicks, true};
         setLivingUseFlags(true, hand == 1);
       }
       acknowledge(sequence);
@@ -544,9 +544,9 @@ void Session::useItem(Reader &in) {
     };
     params.canInteract = [&](Pos p) { return canInteract(p); };
     params.creativeGiveItem = [&](const ItemStack &filled) {
-      bool present = inventory_[40].id == filled.id;
+      bool present = inventory_[40].isSameItem(filled);
       for (int i = 0; i <= 35 && !present; ++i)
-        present = inventory_[i].id == filled.id;
+        present = inventory_[i].isSameItem(filled);
       if (!present) {
         for (int i = 0; i <= 35; ++i) {
           if (inventory_[i].empty()) {
@@ -594,8 +594,8 @@ void Session::useItem(Reader &in) {
              (heldDef->behavior() == ItemBehaviorKind::Crossbow &&
               (!held.components ||
                held.components->chargedProjectiles.empty())))) {
-          activeUse_ = ActiveItemUse{handSlot, world_->gameTime(), held.id, 0,
-                                     false};
+          activeUse_ = ActiveItemUse{handSlot, world_->gameTime(),
+                                     std::string(held.id()), 0, false};
           setLivingUseFlags(true, hand == 1);
         }
       }

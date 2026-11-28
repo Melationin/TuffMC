@@ -167,7 +167,7 @@ bool PotionBrewing::isContainer(const ItemStack &stack) {
   if (stack.empty())
     return false;
   for (std::string_view id : kPotionContainers) {
-    if (stack.id == id)
+    if (stack.id() == id)
       return true;
   }
   return false;
@@ -177,7 +177,7 @@ bool PotionBrewing::isContainerIngredient(const ItemStack &ingredient) {
   if (ingredient.empty())
     return false;
   for (const ContainerMix &mix : kContainerMixes) {
-    if (ingredient.id == mix.ingredient)
+    if (ingredient.id() == mix.ingredient)
       return true;
   }
   return false;
@@ -187,7 +187,7 @@ bool PotionBrewing::isPotionIngredient(const ItemStack &ingredient) {
   if (ingredient.empty())
     return false;
   for (const PotionMix &mix : kPotionMixes) {
-    if (ingredient.id == mix.ingredient)
+    if (ingredient.id() == mix.ingredient)
       return true;
   }
   return false;
@@ -209,7 +209,7 @@ bool PotionBrewing::hasContainerMix(const ItemStack &source,
   if (source.empty() || ingredient.empty())
     return false;
   for (const ContainerMix &mix : kContainerMixes) {
-    if (source.id == mix.fromItem && ingredient.id == mix.ingredient)
+    if (source.id() == mix.fromItem && ingredient.id() == mix.ingredient)
       return true;
   }
   return false;
@@ -221,7 +221,7 @@ bool PotionBrewing::hasPotionMix(const ItemStack &source,
   if (potionId.empty() || ingredient.empty())
     return false;
   for (const PotionMix &mix : kPotionMixes) {
-    if (mix.fromPotion == potionId && mix.ingredient == ingredient.id)
+    if (mix.fromPotion == potionId && mix.ingredient == ingredient.id())
       return true;
   }
   return false;
@@ -243,12 +243,12 @@ ItemStack PotionBrewing::mix(const ItemStack &ingredient,
   if (potionId.empty())
     return source;
   for (const ContainerMix &mix : kContainerMixes) {
-    if (source.id == mix.fromItem && ingredient.id == mix.ingredient)
+    if (source.id() == mix.fromItem && ingredient.id() == mix.ingredient)
       return makePotionStack(mix.toItem, potionId, 1);
   }
   for (const PotionMix &mix : kPotionMixes) {
-    if (mix.fromPotion == potionId && mix.ingredient == ingredient.id)
-      return makePotionStack(source.id, mix.toPotion, 1);
+    if (mix.fromPotion == potionId && mix.ingredient == ingredient.id())
+      return makePotionStack(std::string(source.id()), mix.toPotion, 1);
   }
   return source;
 }

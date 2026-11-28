@@ -1500,9 +1500,9 @@ protected:
         if (state.isAir() && below.is(Blocks::FARMLAND) &&
             villager->hasFarmSeeds()) {
           for (ItemStack &slot : villager->mutableInventory()) {
-            if (slot.empty() || !Villager::isPlantableSeed(slot.id))
+            if (slot.empty() || !Villager::isPlantableSeed(slot.id()))
               continue;
-            if (const auto planted = cropBlockForSeed(slot.id)) {
+            if (const auto planted = cropBlockForSeed(slot.id())) {
               world.setBlock(p, *planted, 3);
               --slot.count;
               if (slot.count <= 0)
@@ -1883,7 +1883,7 @@ private:
         continue;
       bool matched = false;
       for (std::string_view id : items) {
-        if (slot.id == id) {
+        if (slot.id() == id) {
           matched = true;
           break;
         }

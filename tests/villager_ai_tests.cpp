@@ -194,7 +194,7 @@ void testMerchantOffersAndTrades() {
   ItemStack out;
   require(villager->executeTrade(world, 0, slotA, slotB, out, nullptr),
           "executeTrade must succeed when satisfied");
-  require(slotA.count == 5 && out.id == "minecraft:bookshelf" && out.count == 1,
+  require(slotA.count == 5 && out.id() == "minecraft:bookshelf" && out.count == 1,
           "executeTrade must consume costA and produce result");
   require(villager->offers().offers[0].uses == 1,
           "executeTrade must increment uses");

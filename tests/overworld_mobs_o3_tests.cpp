@@ -709,7 +709,7 @@ void testSnowGolemRangedTrailWaterUltrawarmShearsAndNbt() {
     bool droppedPumpkin = false;
     for (const auto &e : world.entities) {
       if (const auto *itemEnt = dynamic_cast<const ItemEntity *>(e.get())) {
-        if (itemEnt->item.id == "minecraft:carved_pumpkin") {
+        if (itemEnt->item.id() == "minecraft:carved_pumpkin") {
           droppedPumpkin = true;
           break;
         }

@@ -320,7 +320,7 @@ void encodeItemComponents(const Registry &registry,
     if (!nonEmpty.empty()) {
       w.varInt(static_cast<int>(nonEmpty.size()));
       for (const ItemStack *proj : nonEmpty) {
-        w.varInt(registry.itemId(proj->id));
+        w.varInt(registry.itemId(proj->item()));
         w.varInt(proj->count);
         if (proj->components) {
           writeComponentPatch(w, registry, *proj->components);
@@ -379,7 +379,7 @@ void encodeItemComponents(const Registry &registry,
         w.bool_(false);
       } else {
         w.bool_(true);
-        w.varInt(registry.itemId(sub.id));
+        w.varInt(registry.itemId(sub.item()));
         w.varInt(sub.count);
         if (sub.components) {
           writeComponentPatch(w, registry, *sub.components);
@@ -435,7 +435,7 @@ void writeItemStack(Writer &out, const Registry &registry,
     return;
   }
   out.varInt(item.count);
-  out.varInt(registry.itemId(item.id));
+  out.varInt(registry.itemId(item.item()));
   if (item.components) {
     writeComponentPatch(out, registry, *item.components);
   } else {

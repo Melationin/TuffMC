@@ -344,7 +344,7 @@ void testEntitySectionBucketBoxOrderAndBitmaps() {
   for (int i = 0; i < 66; ++i) {
     auto item = std::make_shared<ItemEntity>(
         world, Vec3{2.0 + (i % 8) * 0.5, 65.0, 2.0 + (i / 8) * 0.5},
-        ItemStack{"minecraft:stone", 1});
+        itemStack("minecraft:stone", 1));
     world.addEntity(item);
     created.push_back(item);
   }
@@ -463,7 +463,7 @@ void testNonPushableFilteringAndSameTickDiscard() {
   auto mobB = std::make_shared<PushProbeLiving>();
   mobB->setPos(4.7, 64.0, 4.5);
   auto item = std::make_shared<ItemEntity>(world, Vec3{4.6, 64.0, 4.5},
-                                           ItemStack{"minecraft:iron_ingot", 1});
+                                           itemStack("minecraft:iron_ingot", 1));
   auto tnt = std::make_shared<PrimedTnt>(world, Vec3{4.6, 64.0, 4.5});
   auto stand = std::make_shared<ArmorStand>(world, Vec3{4.6, 64.0, 4.5});
   auto deadMob = std::make_shared<PushProbeLiving>();
@@ -680,7 +680,7 @@ void testSectionStorageFastPathMatchesFallbackOrder() {
         auto e = std::make_shared<ItemEntity>(
             world,
             Vec3{sx * 16.0 + 8.0, sy * 16.0 + 8.0, sz * 16.0 + 8.0},
-            ItemStack{"minecraft:stone", 1});
+            itemStack("minecraft:stone", 1));
         world.addEntity(e);
       }
     }
@@ -714,10 +714,10 @@ void testSectionStorageFastPathMatchesFallbackOrder() {
   // Also test out-of-range Y sections (sy = -40 and sy = 40) fall back cleanly.
   auto lowEntity = std::make_shared<ItemEntity>(
       world, Vec3{8.0, -40.0 * 16.0 + 8.0, 8.0},
-      ItemStack{"minecraft:stone", 1});
+      itemStack("minecraft:stone", 1));
   auto highEntity = std::make_shared<ItemEntity>(
       world, Vec3{8.0, 40.0 * 16.0 + 8.0, 8.0},
-      ItemStack{"minecraft:stone", 1});
+      itemStack("minecraft:stone", 1));
   world.addEntity(lowEntity);
   world.addEntity(highEntity);
   assert(world.entitiesIn({0.0, -645.0, 0.0, 16.0, -625.0, 16.0}).size() == 1u);
@@ -761,7 +761,7 @@ void testTombstoneAndCompactionPreservesInsertionOrder() {
         e = mob;
       } else {
         e = std::make_shared<ItemEntity>(world, Vec3{7.5, 65.0, 7.5},
-                                         ItemStack{"minecraft:stone", 1});
+                                         itemStack("minecraft:stone", 1));
       }
       world.addEntity(e);
       expected.push_back(e);

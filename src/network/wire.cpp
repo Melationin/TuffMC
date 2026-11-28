@@ -1,6 +1,7 @@
 #include "redstone/network/wire.hpp"
 #include "redstone/commands/command.hpp"
 #include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/item/item.hpp"
 #include <algorithm>
 #include <bit>
 #include <deque>
@@ -432,6 +433,16 @@ Registry::Registry(const std::filesystem::path &dir) {
       static_cast<std::size_t>(states_.rbegin()->first) + 1, StateFlags{});
   for (const auto &[id, flags] : flags_)
     flagsByProtocol_[static_cast<std::size_t>(id)] = flags;
+  std::size_t maxLocalItemId = 0;
+  for (const Item *it : allItems())
+    maxLocalItemId = std::max<std::size_t>(maxLocalItemId, it->id() + 1);
+  itemProtocolByLocal_.assign(maxLocalItemId, -1);
+  for (const auto &[name, pid] : items_) {
+    if (const Item *it = itemByName(name)) {
+      if (it->id() < itemProtocolByLocal_.size())
+        itemProtocolByLocal_[it->id()] = pid;
+    }
+  }
 }
 int Registry::stateId(const BlockState &s) const {
   const auto local = static_cast<std::size_t>(s.id());
@@ -449,6 +460,14 @@ const BlockState &Registry::stateById(int id) const {
   if (i == states_.end())
     throw ProtocolError("unknown block state ID");
   return i->second;
+}
+int Registry::itemId(const Item *item) const {
+  if (!item)
+    throw ProtocolError("unknown item");
+  const auto local = static_cast<std::size_t>(item->id());
+  if (local < itemProtocolByLocal_.size() && itemProtocolByLocal_[local] >= 0)
+    return itemProtocolByLocal_[local];
+  return lookup(items_, item->name());
 }
 int Registry::itemId(const std::string &n) const { return lookup(items_, n); }
 std::string Registry::itemName(int id) const {

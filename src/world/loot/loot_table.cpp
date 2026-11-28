@@ -45,7 +45,7 @@ ItemStack applyEnchantmentToStack(ItemStack stack, std::string_view enchId,
   ItemComponentData data =
       stack.components ? *stack.components : ItemComponentData{};
   const std::string canonical = canonicalName(std::string(enchId));
-  auto &targetMap = (stack.id == "minecraft:enchanted_book")
+  auto &targetMap = stack.is(Items::ENCHANTED_BOOK)
                         ? data.storedEnchantments
                         : data.enchantments;
   if (level <= 0)
@@ -362,12 +362,12 @@ bool matchItemPredicate(const ItemStack &stack, const ItemPredicateIR &pred) {
 
   if (pred.itemTag.has_value()) {
     if (stack.empty() ||
-        !itemHasTag(stack.id, *pred.itemTag).value_or(false)) {
+        !itemHasTag(stack.id(), *pred.itemTag).value_or(false)) {
       return false;
     }
   } else if (!pred.itemIds.empty()) {
     if (stack.empty() ||
-        std::find(pred.itemIds.begin(), pred.itemIds.end(), stack.id) ==
+        std::find(pred.itemIds.begin(), pred.itemIds.end(), stack.id()) ==
             pred.itemIds.end()) {
       return false;
     }
@@ -1496,14 +1496,14 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
   case LootFunctionNode::Kind::EnchantRandomly: {
     if (stack.empty())
       return stack;
-    const bool targetIsBook = (stack.id == "minecraft:book");
+    const bool targetIsBook = stack.is(Items::BOOK);
     const bool checkCompat = !targetIsBook && fn.onlyCompatible;
 
     std::array<const EnchantmentSpec *, 43> compatible{};
     std::size_t compatibleCount = 0;
     auto consider = [&](const EnchantmentSpec &spec) {
       if (!checkCompat ||
-          itemHasTag(stack.id, spec.supportedItemsTag).value_or(false)) {
+          itemHasTag(stack.id(), spec.supportedItemsTag).value_or(false)) {
         if (compatibleCount < compatible.size())
           compatible[compatibleCount++] = &spec;
       }
@@ -1540,18 +1540,18 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
   case LootFunctionNode::Kind::SetEnchantments: {
     if (stack.empty())
       return stack;
-    if (stack.id == "minecraft:book") {
+    if (stack.is(Items::BOOK)) {
       ItemComponentData preserved =
           stack.components ? *stack.components : ItemComponentData{};
       stack = withItemComponents(
-          itemStack("minecraft:enchanted_book", stack.count),
+          itemStack(Items::ENCHANTED_BOOK, stack.count),
           std::move(preserved));
     }
     for (const auto &[enchId, provider] : fn.enchantments) {
       const std::string canonical = canonicalName(enchId);
       int current = 0;
       if (stack.components) {
-        const auto &mapRef = (stack.id == "minecraft:enchanted_book")
+        const auto &mapRef = stack.is(Items::ENCHANTED_BOOK)
                                  ? stack.components->storedEnchantments
                                  : stack.components->enchantments;
         if (auto it = mapRef.find(canonical); it != mapRef.end())
@@ -1701,7 +1701,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
   case LootFunctionNode::Kind::FurnaceSmelt: {
     if (stack.empty())
       return stack;
-    const std::string_view smeltedId = smeltItemOutput(stack.id);
+    const std::string_view smeltedId = smeltItemOutput(stack.id());
     if (smeltedId.empty())
       return stack;
     ItemStack result = itemStack(std::string(smeltedId), 1);
@@ -1732,7 +1732,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     return stack;
   }
   case LootFunctionNode::Kind::SetStewEffect: {
-    if (stack.id != "minecraft:suspicious_stew" || fn.stewEffects.empty())
+    if (!stack.is(Items::SUSPICIOUS_STEW) || fn.stewEffects.empty())
       return stack;
     const std::size_t idx =
         static_cast<std::size_t>(context.random().nextInt(
@@ -1770,7 +1770,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::ExplorationMap: {
-    if (stack.id != "minecraft:map")
+    if (!stack.is(Items::MAP))
       return stack;
     if (!context.params().origin.has_value() && !context.world())
       return stack;

@@ -43,7 +43,7 @@ void consumeOrGiveRemainder(World &world, ItemStack &stack, ServerPlayer *player
     ItemStack rem = itemStack(std::string(remainderId), 1);
     const int accepted = player->onItemPickup ? player->onItemPickup(rem) : 0;
     if (accepted <= 0)
-      world.spawnItemAt(player->position, rem.id, rem.count);
+      world.spawnItemAt(player->position, std::string(rem.id()), rem.count);
   }
 }
 
@@ -796,7 +796,7 @@ ItemUseResult throwableUse(World &world, const Item &item, ItemStack &stack,
                            const ItemUseParams &params) {
   auto proj = std::make_shared<ProjT>();
   if constexpr (std::is_base_of_v<ThrowableItemProjectile, ProjT>)
-    proj->item = itemStack(stack.id, 1);
+    proj->item = itemStack(stack.item(), 1);
   proj->syncDataFields();
   if (params.player)
     proj->setOwner(params.player);
@@ -1328,11 +1328,11 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
 }
 
 std::shared_ptr<AbstractArrow> createArrowForAmmo(const ItemStack &ammo) {
-  if (ammo.id == "minecraft:spectral_arrow") {
+  if (ammo.is(Items::SPECTRAL_ARROW)) {
     return std::make_shared<SpectralArrow>();
   }
   auto arrow = std::make_shared<Arrow>();
-  if (ammo.id == "minecraft:tipped_arrow" && ammo.components) {
+  if (ammo.is(Items::TIPPED_ARROW) && ammo.components) {
     const bool hasPotionData = !ammo.components->potionId.empty() ||
                                ammo.components->potionCustomColor.has_value() ||
                                !ammo.components->potionCustomEffects.empty() ||
@@ -1380,7 +1380,7 @@ ItemUseResult bowReleaseUsing(World &world, const Item &, ItemStack &stack,
   if (params.findOrConsumeProjectile) {
     ammo = params.findOrConsumeProjectile(false);
     if (ammo && !ammo->empty()) {
-      const bool isRegularArrow = (ammo->id == "minecraft:arrow");
+      const bool isRegularArrow = ammo->is(Items::ARROW);
       const bool skipConsume =
           params.creative || (hasInfinity && isRegularArrow);
       if (!skipConsume) {
@@ -1389,13 +1389,13 @@ ItemUseResult bowReleaseUsing(World &world, const Item &, ItemStack &stack,
     }
   }
   if ((!ammo || ammo->empty()) && params.creative) {
-    ammo = itemStack("minecraft:arrow", 1);
+    ammo = itemStack(Items::ARROW, 1);
   }
   if (!ammo || ammo->empty())
     return result;
 
   const bool infiniteArrow =
-      params.creative || (hasInfinity && ammo->id == "minecraft:arrow");
+      params.creative || (hasInfinity && ammo->is(Items::ARROW));
   auto arrow = createArrowForAmmo(*ammo);
   if (params.player)
     arrow->setOwner(params.player);
@@ -1464,7 +1464,7 @@ ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
       const float angle =
           angleOffset + direction * static_cast<float>((i + 1) / 2) * angleStep;
       direction = -direction;
-      if (projStack.id == "minecraft:firework_rocket") {
+      if (projStack.is(Items::FIREWORK_ROCKET)) {
         // TODO: FireworkRocketEntity for Crossbow firework projectile.
         hurtItemOne(stack, params.creative, &world.random);
         continue;
@@ -1603,7 +1603,8 @@ ItemUseResult equippableUse(World &world, const Item &item, ItemStack &stack,
     const int accepted =
         params.player->onItemPickup ? params.player->onItemPickup(oldItem) : 0;
     if (accepted <= 0)
-      world.spawnItemAt(params.player->position, oldItem.id, oldItem.count);
+      world.spawnItemAt(params.player->position, std::string(oldItem.id()),
+                        oldItem.count);
   };
 
   if (params.swapEquipment) {
@@ -1971,7 +1972,7 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
                                    ServerPlayer *player, bool creative) {
   if (stack.empty())
     return InteractionOutcome::Pass;
-  if (player && player->cooldowns.isOnCooldown(stack.id))
+  if (player && player->cooldowns.isOnCooldown(stack.id()))
     return InteractionOutcome::Fail;
   const Item *item = stack.item();
   if (!item)

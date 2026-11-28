@@ -274,7 +274,7 @@ void testExplosionHitDispatch() {
   Blocks::DIRT.onExplosionHit(world, stonePos, world.getBlock(stonePos),
                               destroyCtx);
   assert(world.getBlock(stonePos).isAir());
-  assert(drops.size() == 1 && drops[0].id == "minecraft:dirt");
+  assert(drops.size() == 1 && drops[0].id() == "minecraft:dirt");
 
   // TriggerBlock interaction (wind charge)
   ExplosionHitContext triggerCtx;

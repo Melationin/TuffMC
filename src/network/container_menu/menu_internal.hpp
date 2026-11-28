@@ -53,7 +53,7 @@ inline bool canEquipInPlayerArmorSlot(int menuSlot, const ItemStack &st) {
   const EquipSlotKind eq = it->equipSlot();
   switch (menuSlot) {
   case 5:
-    return eq == EquipSlotKind::Head || st.id == "minecraft:carved_pumpkin" ||
+    return eq == EquipSlotKind::Head || st.is(Items::CARVED_PUMPKIN) ||
            it->behavior() == ItemBehaviorKind::PlayerHead;
   case 6:
     return eq == EquipSlotKind::Chest;

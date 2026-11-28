@@ -1164,7 +1164,7 @@ int runServer(int argc, char **argv) {
         buildGlassCage(12, 8);
         for (int i = 0; i < 200; ++i) {
           auto item = std::make_shared<ItemEntity>(
-              world, Vec3{12.5, 65.0, 8.5}, ItemStack{"minecraft:cobblestone", 64});
+              world, Vec3{12.5, 65.0, 8.5}, itemStack(Items::COBBLESTONE, 64));
           item->setDeltaMovement(0.0, 0.0, 0.0);
           item->pickupDelay = 32767;
           item->age = -32768;

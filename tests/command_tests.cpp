@@ -900,7 +900,7 @@ void lootCommands() {
   require(world.entities.size() == beforeMine + 1, "diamond entity spawned");
   auto *diamondEnt =
       dynamic_cast<const ItemEntity *>(world.entities.back().get());
-  require(diamondEnt && diamondEnt->item.id == "minecraft:diamond",
+  require(diamondEnt && diamondEnt->item.id() == "minecraft:diamond",
           "/loot mine evaluated diamond_ore table");
 
   auto player =

@@ -59,7 +59,7 @@ void Session::sendMerchantOffers(AbstractVillager &merchant) {
   const bool canRestock = merchant.canRestock();
 
   auto writeItemCost = [&](Writer &out, const ItemStack &cost) {
-    out.varInt(data_.registry.itemId(cost.id));
+    out.varInt(data_.registry.itemId(cost.item()));
     out.varInt(std::max(1, cost.count));
     writeExactComponents(out, cost);
   };

@@ -43,7 +43,7 @@ bool trapdoorUsableAsLadder(World &world, Pos pos, const BlockState &state) {
 int armorSlotProtection(const ItemStack &stack) {
   if (stack.empty())
     return 0;
-  std::string_view id = stack.id;
+  std::string_view id = stack.id();
   if (id.rfind("minecraft:", 0) == 0)
     id.remove_prefix(10);
   if (id == "netherite_helmet" || id == "diamond_helmet")
@@ -118,7 +118,7 @@ bool checkTotemDeathProtection(LivingEntity &self, World &world,
     return false;
   for (EquipmentSlot slot : {EquipmentSlot::MainHand, EquipmentSlot::OffHand}) {
     const ItemStack &held = self.getItemBySlot(slot);
-    if (!held.empty() && held.id == "minecraft:totem_of_undying") {
+    if (!held.empty() && held.is(Items::TOTEM_OF_UNDYING)) {
       ItemStack updated = held;
       --updated.count;
       self.setItemSlot(slot,

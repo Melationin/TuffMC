@@ -2751,7 +2751,7 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
                 loadedChest->extraNbt->get("CustomName")->text ==
                     "\"Storage Vault\"",
             "initial chest items + CustomName restored");
-    require(loadedHopper && loadedHopper->getItem(0).id == "minecraft:redstone" &&
+    require(loadedHopper && loadedHopper->getItem(0).id() == "minecraft:redstone" &&
                 loadedHopper->cooldownTime == 2,
             "initial hopper items + TransferCooldown restored");
     require(loadedComp && loadedComp->outputSignal == 5,
@@ -2796,14 +2796,14 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
     auto reloadedComp = world.getBlockEntity<ComparatorBlockEntity>(compPos);
     auto reloadedSign = world.getBlockEntity<UnknownBlockEntity>(signPos);
     require(reloadedChest && reloadedChest->getItem(0).count == 4 &&
-                reloadedChest->getItem(1).id == "minecraft:diamond" &&
+                reloadedChest->getItem(1).id() == "minecraft:diamond" &&
                 reloadedChest->getItem(1).count == 9 &&
                 reloadedChest->extraNbt &&
                 reloadedChest->extraNbt->get("CustomName") &&
                 reloadedChest->extraNbt->get("CustomName")->text ==
                     "\"Storage Vault\"",
             "reloaded chest preserves modified items and CustomName");
-    require(reloadedHopper && reloadedHopper->getItem(0).id == "minecraft:redstone" &&
+    require(reloadedHopper && reloadedHopper->getItem(0).id() == "minecraft:redstone" &&
                 reloadedHopper->getItem(0).count == 2 &&
                 reloadedHopper->cooldownTime == 2,
             "reloaded hopper preserves items and cooldown");
@@ -2822,7 +2822,7 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
     // Advance server ticks: restored hopper ticker must transfer items into chest!
     for (int t = 0; t < 10; ++t)
       manager.serverTick(true, true);
-    require(reloadedChest->getItem(2).id == "minecraft:redstone" &&
+    require(reloadedChest->getItem(2).id() == "minecraft:redstone" &&
                 reloadedChest->getItem(2).count == 2 &&
                 reloadedHopper->isEmpty(),
             "restored hopper actively ticks after reload and transfers items to chest");
@@ -2840,7 +2840,7 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
             "chunk reloads after hopper transfer");
     auto finalChest = world.getBlockEntity<ChestBlockEntity>(chestPos);
     auto finalHopper = world.getBlockEntity<HopperBlockEntity>(hopperPos);
-    require(finalChest && finalChest->getItem(2).id == "minecraft:redstone" &&
+    require(finalChest && finalChest->getItem(2).id() == "minecraft:redstone" &&
                 finalChest->getItem(2).count == 2 &&
                 finalHopper && finalHopper->isEmpty(),
             "hopper transfer persists across unload and reload");
@@ -4604,7 +4604,7 @@ void testRealItemEntityLifecycle(
     auto item = std::dynamic_pointer_cast<ItemEntity>(world.entities.front());
     require(item && item->uuid == uuid && item->age == 17 &&
                 item->pickupDelay == 200 && item->health == 5 &&
-                item->item.id == "minecraft:stone" && item->item.count == 3,
+                item->item.id() == "minecraft:stone" && item->item.count == 3,
             "official item fields and UUID survive load");
     require(!manager.tickReadiness(chunk).entityTicking,
             "forced loading level does not enable entity ticking");

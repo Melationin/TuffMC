@@ -54,7 +54,7 @@ float RangedBowAttackGoal::getPowerForTime(int ticks) noexcept {
 }
 
 bool RangedBowAttackGoal::isHoldingBow() const {
-  return mob_.getItemBySlot(EquipmentSlot::MainHand).id == "minecraft:bow";
+  return mob_.getItemBySlot(EquipmentSlot::MainHand).is(Items::BOW);
 }
 
 void RangedBowAttackGoal::startUsingBow() {

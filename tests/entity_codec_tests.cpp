@@ -707,20 +707,20 @@ void testGeneralStageE6Codec() {
   require(restoredStand->headPose().x == 15.0f &&
               restoredStand->headPose().y == -20.0f,
           "restored ArmorStand head pose mismatch");
-  require(restoredStand->getItemBySlot(EquipmentSlot::Head).id ==
+  require(restoredStand->getItemBySlot(EquipmentSlot::Head).id() ==
               "minecraft:iron_helmet",
           "restored ArmorStand equipment mismatch");
 
   auto *restoredCart = dynamic_cast<MinecartChest *>(restored.entities[2].get());
   require(restoredCart != nullptr &&
-              restoredCart->getContainerItem(3).id == "minecraft:redstone" &&
+              restoredCart->getContainerItem(3).id() == "minecraft:redstone" &&
               restoredCart->getContainerItem(3).count == 17,
           "restored MinecartChest items mismatch");
 
   auto *restoredFrame = dynamic_cast<ItemFrame *>(restored.entities[3].get());
   require(restoredFrame != nullptr && restoredFrame->isGlow() &&
               restoredFrame->fixed && restoredFrame->rotation() == 3 &&
-              restoredFrame->framedItem().id == "minecraft:comparator",
+              restoredFrame->framedItem().id() == "minecraft:comparator",
           "restored glow ItemFrame mismatch");
 
   auto *restoredCrystal = dynamic_cast<EndCrystal *>(restored.entities[4].get());
@@ -882,7 +882,7 @@ void testVirtualSaveDataAndEntityFactory() {
     hopper->setContainerItem(2, itemStack("minecraft:iron_ingot", 9));
     auto out = std::dynamic_pointer_cast<MinecartHopper>(roundTrip(*hopper));
     require(out && !out->enabled &&
-                out->getContainerItem(2).id == "minecraft:iron_ingot" &&
+                out->getContainerItem(2).id() == "minecraft:iron_ingot" &&
                 out->getContainerItem(2).count == 9,
             "MinecartHopper virtual save data round-trip");
   }
@@ -916,7 +916,7 @@ void testVirtualSaveDataAndEntityFactory() {
     raft->setContainerItem(5, itemStack("minecraft:bamboo", 12));
     auto out = std::dynamic_pointer_cast<ChestBoat>(roundTrip(*raft));
     require(out && out->typeName() == "minecraft:bamboo_chest_raft" &&
-                out->getContainerItem(5).id == "minecraft:bamboo" &&
+                out->getContainerItem(5).id() == "minecraft:bamboo" &&
                 out->getContainerItem(5).count == 12,
             "ChestBoat (bamboo_chest_raft) virtual save data round-trip");
   }

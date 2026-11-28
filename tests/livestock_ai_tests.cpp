@@ -403,7 +403,7 @@ void testSheepEatGrassShearAndBreed() {
     int pinkWoolDrops = 0;
     for (const auto &e : world.entities) {
       if (auto *item = dynamic_cast<ItemEntity *>(e.get())) {
-        if (item->item.id == "minecraft:pink_wool") {
+        if (item->item.id() == "minecraft:pink_wool") {
           pinkWoolDrops += item->item.count;
         }
       }
@@ -557,7 +557,7 @@ void testProtocol775LivestockHooks(const std::filesystem::path &protocolDir) {
     carry.i16(2);
     session.receive(net::frame(
         data.packet("play", "serverbound", "set_carried_item"), carry.data));
-    CHECK(session.playerEntity()->getItemBySlot(EquipmentSlot::MainHand).id ==
+    CHECK(session.playerEntity()->getItemBySlot(EquipmentSlot::MainHand).id() ==
           "minecraft:wheat");
     CHECK(
         session.playerEntity()->getItemBySlot(EquipmentSlot::MainHand).count ==

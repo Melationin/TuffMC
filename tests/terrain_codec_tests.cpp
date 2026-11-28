@@ -632,9 +632,9 @@ void testUnifiedBlockEntitiesCodec() {
   auto loadedChest = blockEntityCast<ChestBlockEntity>(
       loadBlockEntityFromNbt(decoded.blockEntities[0], Blocks::CHEST.defaultState()));
   require(loadedChest && loadedChest->pos == (Pos{-16, 64, -16}) &&
-              loadedChest->getItem(0).id == "minecraft:redstone" &&
+              loadedChest->getItem(0).id() == "minecraft:redstone" &&
               loadedChest->getItem(0).count == 17 &&
-              loadedChest->getItem(26).id == "minecraft:diamond" &&
+              loadedChest->getItem(26).id() == "minecraft:diamond" &&
               loadedChest->getItem(26).count == 3 &&
               loadedChest->extraNbt &&
               loadedChest->extraNbt->get("CustomName") &&
@@ -645,20 +645,20 @@ void testUnifiedBlockEntitiesCodec() {
   auto loadedHopper = blockEntityCast<HopperBlockEntity>(
       loadBlockEntityFromNbt(decoded.blockEntities[1], Blocks::HOPPER.defaultState()));
   require(loadedHopper && loadedHopper->pos == (Pos{-15, 64, -16}) &&
-              loadedHopper->getItem(2).id == "minecraft:repeater" &&
+              loadedHopper->getItem(2).id() == "minecraft:repeater" &&
               loadedHopper->getItem(2).count == 5 &&
               loadedHopper->cooldownTime == 6,
           "hopper items and TransferCooldown round-trip");
 
   auto loadedBarrel = blockEntityCast<BarrelBlockEntity>(
       loadBlockEntityFromNbt(decoded.blockEntities[2], Blocks::BARREL.defaultState()));
-  require(loadedBarrel && loadedBarrel->getItem(4).id == "minecraft:comparator" &&
+  require(loadedBarrel && loadedBarrel->getItem(4).id() == "minecraft:comparator" &&
               loadedBarrel->getItem(4).count == 2,
           "barrel items round-trip");
 
   auto loadedDispenser = blockEntityCast<DispenserBlockEntity>(
       loadBlockEntityFromNbt(decoded.blockEntities[3], Blocks::DISPENSER.defaultState()));
-  require(loadedDispenser && loadedDispenser->getItem(1).id == "minecraft:tnt" &&
+  require(loadedDispenser && loadedDispenser->getItem(1).id() == "minecraft:tnt" &&
               loadedDispenser->getItem(1).count == 8,
           "dispenser items round-trip");
 

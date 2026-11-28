@@ -93,7 +93,7 @@ void testPotionRegistryAndPotions() {
   up.creative = false;
   auto res = useItemInAir(world, swift, up);
   CHECK(res.outcome == InteractionOutcome::Success);
-  CHECK(swift.id == "minecraft:glass_bottle");
+  CHECK(swift.id() == "minecraft:glass_bottle");
   CHECK(swift.count == 1);
   CHECK(player->hasEffect(MobEffectId::Speed));
 
@@ -101,7 +101,7 @@ void testPotionRegistryAndPotions() {
   ItemStack milk = itemStack(Items::MILK_BUCKET, 1);
   res = useItemInAir(world, milk, up);
   CHECK(res.outcome == InteractionOutcome::Success);
-  CHECK(milk.id == "minecraft:bucket");
+  CHECK(milk.id() == "minecraft:bucket");
   CHECK(!player->hasEffect(MobEffectId::Speed));
 
   // LingeringPotionItem throws ThrownLingeringPotion and spawns AreaEffectCloud
@@ -254,7 +254,7 @@ void testSpawnEggsAndMobBuckets() {
       withItemCustomName(itemStack(Items::COD_BUCKET, 1), "Nemo");
   CHECK(useItemInAir(world, codBucket, waterUp).outcome ==
         InteractionOutcome::Success);
-  CHECK(codBucket.id == "minecraft:bucket");
+  CHECK(codBucket.id() == "minecraft:bucket");
   CHECK(world.getBlock({8, 64, 10}).is(Blocks::WATER));
   auto *bucketedCod = dynamic_cast<Cod *>(world.entities.back().get());
   CHECK(bucketedCod != nullptr && bucketedCod->fromBucket());
@@ -266,7 +266,7 @@ void testSpawnEggsAndMobBuckets() {
   CHECK(bucketedCod->interact(world, *player));
   CHECK(bucketedCod->isRemoved());
   const ItemStack &scooped = player->getItemBySlot(EquipmentSlot::MainHand);
-  CHECK(scooped.id == "minecraft:cod_bucket");
+  CHECK(scooped.id() == "minecraft:cod_bucket");
   CHECK(scooped.components && scooped.components->customName &&
         *scooped.components->customName == "Nemo");
 }
@@ -283,7 +283,7 @@ void testCowDyeNameTagShearsAndCarvedPumpkin() {
   world.addEntity(cow);
   player->setItemSlot(EquipmentSlot::MainHand, itemStack(Items::BUCKET, 1));
   CHECK(cow->interact(world, *player));
-  CHECK(player->getItemBySlot(EquipmentSlot::MainHand).id ==
+  CHECK(player->getItemBySlot(EquipmentSlot::MainHand).id() ==
         "minecraft:milk_bucket");
 
   // Mooshroom::interact stew
@@ -293,7 +293,7 @@ void testCowDyeNameTagShearsAndCarvedPumpkin() {
   world.addEntity(mooshroom);
   player->setItemSlot(EquipmentSlot::MainHand, itemStack(Items::BOWL, 1));
   CHECK(mooshroom->interact(world, *player));
-  CHECK(player->getItemBySlot(EquipmentSlot::MainHand).id ==
+  CHECK(player->getItemBySlot(EquipmentSlot::MainHand).id() ==
         "minecraft:mushroom_stew");
 
   // DyeItem dyeing Sheep & NameTagItem naming mob
@@ -332,7 +332,7 @@ void testCowDyeNameTagShearsAndCarvedPumpkin() {
   CHECK(shears.damageValue() == 1);
   CHECK(world.entities.size() == beforeSeeds + 1);
   auto *seedDrop = dynamic_cast<ItemEntity *>(world.entities.back().get());
-  CHECK(seedDrop != nullptr && seedDrop->item.id == "minecraft:pumpkin_seeds" &&
+  CHECK(seedDrop != nullptr && seedDrop->item.id() == "minecraft:pumpkin_seeds" &&
         seedDrop->item.count == 4);
 
   // CarvedPumpkin manual placement -> SnowGolem
@@ -452,13 +452,13 @@ void testBowCrossbowTridentAndArmorSwap() {
   CHECK(useItemInAir(world, helmet, eqUp).outcome ==
         InteractionOutcome::Success);
   CHECK(helmet.empty());
-  CHECK(player->getItemBySlot(EquipmentSlot::Head).id == "minecraft:iron_helmet");
+  CHECK(player->getItemBySlot(EquipmentSlot::Head).id() == "minecraft:iron_helmet");
 
   ItemStack chest = itemStack(Items::GOLDEN_CHESTPLATE, 1);
   CHECK(useItemInAir(world, chest, eqUp).outcome ==
         InteractionOutcome::Success);
   CHECK(chest.empty());
-  CHECK(player->getItemBySlot(EquipmentSlot::Chest).id ==
+  CHECK(player->getItemBySlot(EquipmentSlot::Chest).id() ==
         "minecraft:golden_chestplate");
 }
 
@@ -498,7 +498,7 @@ void testSpecialFoodsAndTotemOfUndying() {
   ItemStack honey = itemStack(Items::HONEY_BOTTLE, 1);
   CHECK(useItemInAir(world, honey, up).outcome == InteractionOutcome::Consume);
   CHECK(!player->hasEffect(MobEffectId::Poison));
-  CHECK(honey.id == "minecraft:glass_bottle");
+  CHECK(honey.id() == "minecraft:glass_bottle");
 
   // Chorus fruit random teleport + cooldown
   player->setPos({4.5, 64.0, 4.5});
@@ -633,7 +633,7 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
 
     session.receive(net::frame(creativeSlotId, pkt.data));
     const ItemStack &slot0 = session.inventory()[0];
-    CHECK(slot0.id == "minecraft:potion");
+    CHECK(slot0.id() == "minecraft:potion");
     CHECK(slot0.components && slot0.components->customName &&
           *slot0.components->customName == "Elixir");
     CHECK(slot0.components->potionId == "minecraft:strong_healing");
@@ -685,13 +685,13 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
       pkt.varInt(0);
       pkt.varInt(0);
       session.receive(net::frame(creativeSlotId, pkt.data));
-      CHECK(session.playerEntity()->getItemBySlot(info.second).id ==
+      CHECK(session.playerEntity()->getItemBySlot(info.second).id() ==
             info.first);
     }
-    CHECK(session.inventory()[39].id == "minecraft:iron_helmet");
-    CHECK(session.inventory()[38].id == "minecraft:iron_chestplate");
-    CHECK(session.inventory()[37].id == "minecraft:iron_leggings");
-    CHECK(session.inventory()[36].id == "minecraft:iron_boots");
+    CHECK(session.inventory()[39].id() == "minecraft:iron_helmet");
+    CHECK(session.inventory()[38].id() == "minecraft:iron_chestplate");
+    CHECK(session.inventory()[37].id() == "minecraft:iron_leggings");
+    CHECK(session.inventory()[36].id() == "minecraft:iron_boots");
   }
 
   // 3. Survival RELEASE_USE_ITEM (action 5) bow shot
@@ -782,7 +782,7 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
       if (entry.id == ItemEntity::kDataItemId &&
           entry.serializer == EntityDataSerializer::ItemStack) {
         const auto &st = std::get<ItemStack>(entry.value);
-        CHECK(st.id == "minecraft:diamond" && st.count == 3);
+        CHECK(st.id() == "minecraft:diamond" && st.count == 3);
         hasItemSlot8 = true;
       }
     }
@@ -858,7 +858,7 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
       if (entry.id == ThrowableItemProjectile::kDataItemStackId &&
           entry.serializer == EntityDataSerializer::ItemStack) {
         const auto &st = std::get<ItemStack>(entry.value);
-        CHECK(st.id == "minecraft:splash_potion" && st.components &&
+        CHECK(st.id() == "minecraft:splash_potion" && st.components &&
               st.components->potionId == "minecraft:healing");
         hasPotSlot8 = true;
       }
@@ -946,7 +946,7 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     CHECK(world.entities.size() == beforeSilk + 1);
     const auto *dropEnt =
         dynamic_cast<const ItemEntity *>(world.entities.back().get());
-    CHECK(dropEnt != nullptr && dropEnt->item.id == "minecraft:diamond_ore" &&
+    CHECK(dropEnt != nullptr && dropEnt->item.id() == "minecraft:diamond_ore" &&
           dropEnt->item.count == 1);
     CHECK(session.playerEntity()->getItemBySlot(EquipmentSlot::MainHand).damageValue() == 1);
     session.playerEntity()->creative = true;

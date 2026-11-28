@@ -732,7 +732,7 @@ void AbstractFish::aiStep(World &world) {
 
 bool AbstractFish::interact(World &world, ServerPlayer &player) {
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
-  if (!held.empty() && held.id == "minecraft:water_bucket" && isAlive()) {
+  if (!held.empty() && held.is(Items::WATER_BUCKET) && isAlive()) {
     std::string_view bucketId;
     const std::string_view type = typeName();
     if (type == "minecraft:cod")
@@ -762,7 +762,8 @@ bool AbstractFish::interact(World &world, ServerPlayer &player) {
         const int accepted =
             player.onItemPickup ? player.onItemPickup(bucket) : 0;
         if (accepted <= 0)
-          world.spawnItemAt(player.position, bucket.id, bucket.count);
+          world.spawnItemAt(player.position, std::string(bucket.id()),
+                            bucket.count);
       }
     }
     discard();

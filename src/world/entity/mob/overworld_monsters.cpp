@@ -395,7 +395,7 @@ void AbstractSkeleton::reassessWeaponGoal(World *world) {
       goalSelector().removeGoal(bowGoal_);
     bowGoal_ = nullptr;
   }
-  if (getItemBySlot(EquipmentSlot::MainHand).id == "minecraft:bow") {
+  if (getItemBySlot(EquipmentSlot::MainHand).is(Items::BOW)) {
     const Difficulty diff = world ? world->difficulty : cachedDifficulty();
     const int interval = diff == Difficulty::Hard ? getHardAttackInterval()
                                                   : getAttackInterval();
@@ -695,8 +695,7 @@ void Enderman::setTarget(std::shared_ptr<LivingEntity> target) {
 bool Enderman::isLookingAtMe(World &world, const ServerPlayer &player) const {
   if (player.creative || player.spectator)
     return false;
-  if (player.getItemBySlot(EquipmentSlot::Head).id ==
-      "minecraft:carved_pumpkin") {
+  if (player.getItemBySlot(EquipmentSlot::Head).is(Items::CARVED_PUMPKIN)) {
     return false;
   }
   constexpr double kDegToRad = std::numbers::pi / 180.0;

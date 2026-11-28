@@ -601,7 +601,7 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
     record.health = item->health;
     record.thrower = item->thrower;
     record.owner = item->owner;
-    record.itemId = item->item.id;
+    record.itemId = std::string(item->item.id());
     record.itemCount = item->item.count;
     result.records.emplace_back(std::move(record));
   }
@@ -1706,7 +1706,7 @@ void World::spawnItemAt(Vec3 pos, const ItemStack &stack,
                  {static_cast<int>(std::floor(pos.x)),
                   static_cast<int>(std::floor(pos.y)),
                   static_cast<int>(std::floor(pos.z))},
-                 "minecraft:item:" + canonical(stack.id)});
+                 "minecraft:item:" + canonical(std::string(stack.id()))});
 }
 void World::spawnPrimedTnt(Vec3 pos, int fuse) {
   auto entity = std::make_shared<PrimedTnt>(*this, pos);

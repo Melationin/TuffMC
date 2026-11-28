@@ -794,7 +794,7 @@ bool BegGoal::playerHoldingInteresting(const ServerPlayer &player) const {
        {EquipmentSlot::MainHand, EquipmentSlot::OffHand}) {
     const ItemStack &stack = player.getItemBySlot(slot);
     if (!stack.empty() &&
-        (stack.id == "minecraft:bone" || wolf_.isFood(stack))) {
+        (stack.is(Items::BONE) || wolf_.isFood(stack))) {
       return true;
     }
   }
@@ -989,7 +989,7 @@ bool Wolf::interact(World &world, ServerPlayer &player) {
     }
     if (isOwnedBy(player)) {
       if (!held.empty()) {
-        if (const auto dye = dyeColorIdFromItem(held.id);
+        if (const auto dye = dyeColorIdFromItem(held.id());
             dye.has_value() && *dye != collarColor()) {
           setCollarColor(*dye);
           consumeOneHeldItem(player, held);
@@ -1006,7 +1006,7 @@ bool Wolf::interact(World &world, ServerPlayer &player) {
       }
       return parentResult;
     }
-  } else if (!held.empty() && held.id == "minecraft:bone" && !anger_.isAngry()) {
+  } else if (!held.empty() && held.is(Items::BONE) && !anger_.isAngry()) {
     consumeOneHeldItem(player, held);
     if (world.random.nextInt(3) == 0) {
       tame(player);
@@ -1210,7 +1210,7 @@ bool Cat::interact(World &world, ServerPlayer &player) {
   if (isTame()) {
     if (isOwnedBy(player)) {
       if (!held.empty()) {
-        if (const auto dye = dyeColorIdFromItem(held.id);
+        if (const auto dye = dyeColorIdFromItem(held.id());
             dye.has_value() && *dye != collarColor()) {
           setCollarColor(*dye);
           consumeOneHeldItem(player, held);

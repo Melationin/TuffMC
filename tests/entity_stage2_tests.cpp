@@ -103,7 +103,7 @@ void testFallingBlockConcreteAnvilAndBlockData() {
   assert(world.getBlock({6, 64, 6}).is(Blocks::BARREL));
   auto container = world.containerEntity({6, 64, 6});
   assert(container != nullptr);
-  assert(container->getItem(0).id == "minecraft:redstone");
+  assert(container->getItem(0).id() == "minecraft:redstone");
   assert(container->getItem(0).count == 12);
 }
 
@@ -140,7 +140,7 @@ void testMinecartVariantsAndHopperInteraction() {
   topHopper->setChanged(world);
   for (int i = 0; i < 10; ++i)
     world.tick();
-  assert(cartAt4->getContainerItem(0).id == "minecraft:iron_ingot");
+  assert(cartAt4->getContainerItem(0).id() == "minecraft:iron_ingot");
 
   // MinecartHopper sucks items above and activator rail toggles enabled.
   auto hopperCart =
@@ -149,7 +149,7 @@ void testMinecartVariantsAndHopperInteraction() {
   world.spawnItemAt({6.5, 64.5, 2.5}, "minecraft:gold_ingot", 3, false);
   for (int i = 0; i < 20 && hopperCart->getContainerItem(0).empty(); ++i)
     world.tick();
-  assert(hopperCart->getContainerItem(0).id == "minecraft:gold_ingot");
+  assert(hopperCart->getContainerItem(0).id() == "minecraft:gold_ingot");
   assert(hopperCart->getContainerItem(0).count == 3);
 
   world.setBlock({6, 63, 2}, defaultState("redstone_block"), 3);

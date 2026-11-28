@@ -94,21 +94,21 @@ void testBarterLootTableAndTags() {
   for (int i = 0; i < 4690; ++i) {
     ItemStack s = rollPiglinBarterLoot(rng);
     P_CHECK(!s.empty());
-    ++counts[s.id];
+    ++counts[std::string(s.id())];
 
-    if (s.id == "minecraft:enchanted_book") {
+    if (s.id() == "minecraft:enchanted_book") {
       P_CHECK(s.count == 1);
       P_CHECK(s.components != nullptr);
       const auto it = s.components->storedEnchantments.find("minecraft:soul_speed");
       P_CHECK(it != s.components->storedEnchantments.end());
       P_CHECK(it->second >= 1 && it->second <= 3);
       sawSoulSpeedBook = true;
-    } else if (s.id == "minecraft:iron_boots") {
+    } else if (s.id() == "minecraft:iron_boots") {
       P_CHECK(s.count == 1);
       const int lvl = s.enchantmentLevel("minecraft:soul_speed");
       P_CHECK(lvl >= 1 && lvl <= 3);
       sawSoulSpeedBoots = true;
-    } else if (s.id == "minecraft:potion") {
+    } else if (s.id() == "minecraft:potion") {
       P_CHECK(s.count == 1 && s.components != nullptr);
       if (s.components->potionId == "minecraft:fire_resistance")
         sawFireResPotion = true;
@@ -116,37 +116,37 @@ void testBarterLootTableAndTags() {
         sawWaterPotion = true;
       else
         P_CHECK(false);
-    } else if (s.id == "minecraft:splash_potion") {
+    } else if (s.id() == "minecraft:splash_potion") {
       P_CHECK(s.count == 1 && s.components != nullptr);
       P_CHECK(s.components->potionId == "minecraft:fire_resistance");
       sawFireResSplash = true;
-    } else if (s.id == "minecraft:iron_nugget") {
+    } else if (s.id() == "minecraft:iron_nugget") {
       P_CHECK(s.count >= 10 && s.count <= 36);
-    } else if (s.id == "minecraft:ender_pearl") {
+    } else if (s.id() == "minecraft:ender_pearl") {
       P_CHECK(s.count >= 2 && s.count <= 4);
-    } else if (s.id == "minecraft:dried_ghast") {
+    } else if (s.id() == "minecraft:dried_ghast") {
       P_CHECK(s.count == 1);
-    } else if (s.id == "minecraft:string") {
+    } else if (s.id() == "minecraft:string") {
       P_CHECK(s.count >= 3 && s.count <= 9);
-    } else if (s.id == "minecraft:quartz") {
+    } else if (s.id() == "minecraft:quartz") {
       P_CHECK(s.count >= 5 && s.count <= 12);
-    } else if (s.id == "minecraft:obsidian") {
+    } else if (s.id() == "minecraft:obsidian") {
       P_CHECK(s.count == 1);
-    } else if (s.id == "minecraft:crying_obsidian") {
+    } else if (s.id() == "minecraft:crying_obsidian") {
       P_CHECK(s.count >= 1 && s.count <= 3);
-    } else if (s.id == "minecraft:fire_charge") {
+    } else if (s.id() == "minecraft:fire_charge") {
       P_CHECK(s.count == 1);
-    } else if (s.id == "minecraft:leather") {
+    } else if (s.id() == "minecraft:leather") {
       P_CHECK(s.count >= 2 && s.count <= 4);
-    } else if (s.id == "minecraft:soul_sand") {
+    } else if (s.id() == "minecraft:soul_sand") {
       P_CHECK(s.count >= 2 && s.count <= 8);
-    } else if (s.id == "minecraft:nether_brick") {
+    } else if (s.id() == "minecraft:nether_brick") {
       P_CHECK(s.count >= 2 && s.count <= 8);
-    } else if (s.id == "minecraft:spectral_arrow") {
+    } else if (s.id() == "minecraft:spectral_arrow") {
       P_CHECK(s.count >= 6 && s.count <= 12);
-    } else if (s.id == "minecraft:gravel") {
+    } else if (s.id() == "minecraft:gravel") {
       P_CHECK(s.count >= 8 && s.count <= 16);
-    } else if (s.id == "minecraft:blackstone") {
+    } else if (s.id() == "minecraft:blackstone") {
       P_CHECK(s.count >= 8 && s.count <= 16);
     } else {
       P_CHECK(false);
@@ -194,7 +194,7 @@ void testRightClickBartering() {
 
   P_CHECK(piglin->interact(world, *player));
   P_CHECK(player->getItemBySlot(EquipmentSlot::MainHand).count == 2);
-  P_CHECK(piglin->getItemBySlot(EquipmentSlot::OffHand).id == "minecraft:gold_ingot");
+  P_CHECK(piglin->getItemBySlot(EquipmentSlot::OffHand).id() == "minecraft:gold_ingot");
   P_CHECK(piglin->isAdmiringItem());
   P_CHECK(piglin->getArmPose() == PiglinArmPose::AdmiringItem);
   P_CHECK(piglin->brain().isActive(Activity::AdmireItem));
@@ -209,7 +209,7 @@ void testRightClickBartering() {
   const auto items = findItemEntities(world);
   P_CHECK(items.size() == 1);
   P_CHECK(!items[0]->item.empty());
-  P_CHECK(items[0]->item.id != "minecraft:gold_ingot");
+  P_CHECK(items[0]->item.id() != "minecraft:gold_ingot");
   P_CHECK(items[0]->pickupDelay == 10);
 }
 
@@ -227,7 +227,7 @@ void testGroundItemBartering() {
   bool pickedUp = false;
   for (int t = 0; t < 80; ++t) {
     world.tick();
-    if (piglin->getItemBySlot(EquipmentSlot::OffHand).id == "minecraft:gold_ingot") {
+    if (piglin->getItemBySlot(EquipmentSlot::OffHand).id() == "minecraft:gold_ingot") {
       pickedUp = true;
       break;
     }
@@ -248,7 +248,7 @@ void testGroundItemBartering() {
   // Original remaining 1 gold_ingot (unless also picked up and bartered) + barter output(s)
   bool foundNonGoldOutput = false;
   for (ItemEntity *ie : items) {
-    if (ie->item.id != "minecraft:gold_ingot") {
+    if (ie->item.id() != "minecraft:gold_ingot") {
       foundNonGoldOutput = true;
     }
   }
@@ -298,7 +298,7 @@ void testHurtCancelsBarteringAndDeathDrops() {
   const auto drops = findItemEntities(world);
   bool foundGold = false;
   for (ItemEntity *ie : drops) {
-    if (ie->item.id == "minecraft:gold_ingot")
+    if (ie->item.id() == "minecraft:gold_ingot")
       foundGold = true;
   }
   P_CHECK(foundGold);
@@ -462,10 +462,10 @@ void testOverworldZombificationAndNbtRoundtrip() {
         P_CHECK(nausea != nullptr && nausea->duration >= 198);
         ++convertedCount;
         if (zp->isBaby() &&
-            zp->getItemBySlot(EquipmentSlot::Head).id == "minecraft:golden_helmet") {
+            zp->getItemBySlot(EquipmentSlot::Head).id() == "minecraft:golden_helmet") {
           sawBabyHelmetZombified = true;
         }
-        if (zp->getItemBySlot(EquipmentSlot::MainHand).id == "minecraft:golden_axe") {
+        if (zp->getItemBySlot(EquipmentSlot::MainHand).id() == "minecraft:golden_axe") {
           sawAxeZombified = true;
         }
       }
@@ -498,7 +498,7 @@ void testOverworldZombificationAndNbtRoundtrip() {
     P_CHECK(decoded->cannotHunt());
     P_CHECK(decoded->isBaby());
     P_CHECK(!decoded->inventory().empty());
-    P_CHECK(decoded->inventory()[0].id == "minecraft:obsidian" &&
+    P_CHECK(decoded->inventory()[0].id() == "minecraft:obsidian" &&
             decoded->inventory()[0].count == 3);
   }
 }
@@ -511,7 +511,7 @@ void testPiglinBruteBehavior() {
   auto brute =
       spawnMobTyped<PiglinBrute>(world, "minecraft:piglin_brute", {0.5, 64.0, 0.5});
   brute->finalizeSpawn(world, EntitySpawnReason::Structure);
-  P_CHECK(brute->getItemBySlot(EquipmentSlot::MainHand).id == "minecraft:golden_axe");
+  P_CHECK(brute->getItemBySlot(EquipmentSlot::MainHand).id() == "minecraft:golden_axe");
   P_CHECK(brute->brain().hasMemoryValue(MemoryModuleType::Home));
 
   auto goldPlayer = spawnPlayer(world, {5.5, 64.0, 0.5}, false, "FullGold");

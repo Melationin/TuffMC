@@ -468,7 +468,7 @@ void soliditySemantics() {
       if (!entity || entity->isRemoved())
         continue;
       if (auto *item = dynamic_cast<ItemEntity *>(entity.get()))
-        if (item->item.id == "minecraft:white_carpet")
+        if (item->item.id() == "minecraft:white_carpet")
           sawDropAtWrite = true;
     }
   };

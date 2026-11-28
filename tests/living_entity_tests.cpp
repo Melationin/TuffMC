@@ -215,9 +215,9 @@ void testArmorStandAndStonePressurePlate() {
   bool foundHelmetDrop = false;
   for (const auto &e : world.entities) {
     if (const auto *item = dynamic_cast<const ItemEntity *>(e.get())) {
-      if (item->item.id == "minecraft:armor_stand")
+      if (item->item.id() == "minecraft:armor_stand")
         foundStandDrop = true;
-      if (item->item.id == "minecraft:diamond_helmet")
+      if (item->item.id() == "minecraft:diamond_helmet")
         foundHelmetDrop = true;
     }
   }

@@ -267,10 +267,10 @@ void Strider::registerGoals() {
   goalSelector().addGoal(2, std::make_unique<BreedGoal>(*this, 1.0));
   auto tempt = std::make_unique<TemptGoal>(
       *this, 1.4, [](const ItemStack &stack) {
-        return itemHasTag(stack.id, "minecraft:strider_tempt_items")
+        return itemHasTag(stack.id(), "minecraft:strider_tempt_items")
                    .value_or(false) ||
-               stack.id == "minecraft:warped_fungus" ||
-               stack.id == "minecraft:warped_fungus_on_a_stick";
+               stack.is(Items::WARPED_FUNGUS) ||
+               stack.is(Items::WARPED_FUNGUS_ON_A_STICK);
       });
   temptGoal_ = tempt.get();
   goalSelector().addGoal(3, std::move(tempt));
@@ -323,8 +323,8 @@ void Strider::setBoostTime(int ticks) {
 }
 
 bool Strider::isFood(const ItemStack &stack) const {
-  return itemHasTag(stack.id, "minecraft:strider_food").value_or(false) ||
-         stack.id == "minecraft:warped_fungus";
+  return itemHasTag(stack.id(), "minecraft:strider_food").value_or(false) ||
+         stack.is(Items::WARPED_FUNGUS);
 }
 
 std::shared_ptr<AgeableMob>

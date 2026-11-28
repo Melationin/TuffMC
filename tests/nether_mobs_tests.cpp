@@ -145,7 +145,7 @@ void testSmallAndLargeFireballs() {
     auto *rtDst = dynamic_cast<SmallFireball *>(decoded.entity.get());
     N1_CHECK(rtDst != nullptr);
     N1_CHECK(std::abs(rtDst->accelerationPower() - 0.25) < 1.0e-6);
-    N1_CHECK(rtDst->getItem().id == "minecraft:blaze_powder");
+    N1_CHECK(rtDst->getItem().id() == "minecraft:blaze_powder");
   }
 
   // Part B: LargeFireball explosion, player deflection, NBT roundtrip.
@@ -407,7 +407,7 @@ void testWitherSkeletonBehavior() {
   N1_CHECK(!ws->addEffect(MobEffectInstance{MobEffectId::Wither, 100, 0}));
 
   ws->finalizeSpawn(world, EntitySpawnReason::Natural);
-  N1_CHECK(ws->getItemBySlot(EquipmentSlot::MainHand).id ==
+  N1_CHECK(ws->getItemBySlot(EquipmentSlot::MainHand).id() ==
            "minecraft:stone_sword");
   ws->setPos({0.5, 64.0, 0.5});
   ws->onGround = true;
@@ -443,7 +443,7 @@ void testZombifiedPiglinBehavior() {
   N1_CHECK(!zp1->isSunSensitive());
 
   zp1->finalizeSpawn(world, EntitySpawnReason::Natural);
-  N1_CHECK(zp1->getItemBySlot(EquipmentSlot::MainHand).id ==
+  N1_CHECK(zp1->getItemBySlot(EquipmentSlot::MainHand).id() ==
            "minecraft:golden_sword");
 
   zp1->setPos({0.5, 64.0, 0.5});

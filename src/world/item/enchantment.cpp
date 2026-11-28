@@ -216,11 +216,11 @@ bool enchantmentCanApplyToItem(const EnchantmentSpec &spec,
                                const ItemStack &stack, bool primaryOnly) {
   if (stack.empty())
     return false;
-  if (!itemHasTag(stack.id, spec.supportedItemsTag).value_or(false))
+  if (!itemHasTag(stack.id(), spec.supportedItemsTag).value_or(false))
     return false;
   if (!primaryOnly || spec.primaryItemsTag.empty())
     return true;
-  return itemHasTag(stack.id, spec.primaryItemsTag).value_or(false);
+  return itemHasTag(stack.id(), spec.primaryItemsTag).value_or(false);
 }
 
 bool enchantmentsAreCompatible(const EnchantmentSpec &a,
@@ -236,7 +236,7 @@ bool enchantmentCompatibleWithExisting(const ItemStack &stack,
     return false;
   if (!stack.components)
     return true;
-  const auto &map = (stack.id == "minecraft:enchanted_book")
+  const auto &map = stack.is(Items::ENCHANTED_BOOK)
                         ? stack.components->storedEnchantments
                         : stack.components->enchantments;
   for (const auto &[existingId, lvl] : map) {
@@ -421,7 +421,7 @@ int processDurabilityChange(const ItemStack &stack, int amount,
   if (unbreaking <= 0 || !random)
     return amount;
   const bool isArmor =
-      itemHasTag(stack.id, "minecraft:enchantable/armor").value_or(false);
+      itemHasTag(stack.id(), "minecraft:enchantable/armor").value_or(false);
   int remaining = 0;
   for (int i = 0; i < amount; ++i) {
     if (isArmor) {
@@ -459,7 +459,7 @@ std::vector<EnchantmentInstance> getAvailableEnchantmentResults(
   std::vector<EnchantmentInstance> results;
   if (stack.empty())
     return results;
-  const bool isBook = (stack.id == "minecraft:book");
+  const bool isBook = stack.is(Items::BOOK);
   for (const auto &spec : kVanillaEnchantments) {
     if (filter && !filter(spec))
       continue;
@@ -542,7 +542,7 @@ ItemStack enchantItemImpl(
     return stack;
   const std::vector<EnchantmentInstance> enchants =
       selectEnchantmentImpl(random, stack, enchantmentCost, filter);
-  const bool isBook = (stack.id == "minecraft:book");
+  const bool isBook = stack.is(Items::BOOK);
   if (isBook) {
     ItemComponentData preserved =
         stack.components ? *stack.components : ItemComponentData{};

@@ -35,7 +35,7 @@ void testCrafting2x2And3x3ShapedShapelessAndMirror() {
         {},
     };
     auto m = reg.matchCrafting(2, 2, grid);
-    assert(m && m->result.id == "minecraft:oak_planks" && m->result.count == 4);
+    assert(m && m->result.id() == "minecraft:oak_planks" && m->result.count == 4);
   }
 
   // 2x2 crafting_table
@@ -47,7 +47,7 @@ void testCrafting2x2And3x3ShapedShapelessAndMirror() {
         itemStack("minecraft:oak_planks", 1),
     };
     auto m = reg.matchCrafting(2, 2, grid);
-    assert(m && m->result.id == "minecraft:crafting_table" &&
+    assert(m && m->result.id() == "minecraft:crafting_table" &&
            m->result.count == 1);
   }
 
@@ -60,7 +60,7 @@ void testCrafting2x2And3x3ShapedShapelessAndMirror() {
         itemStack("minecraft:oak_planks", 1),
     }};
     auto m = reg.matchCrafting(3, 3, rightStairs);
-    assert(m && m->result.id == "minecraft:oak_stairs" && m->result.count == 4);
+    assert(m && m->result.id() == "minecraft:oak_stairs" && m->result.count == 4);
   }
 
   // 3x3 wooden_pickaxe using #minecraft:planks + sticks
@@ -77,7 +77,7 @@ void testCrafting2x2And3x3ShapedShapelessAndMirror() {
         {},
     };
     auto m = reg.matchCrafting(3, 3, pickGrid);
-    assert(m && m->result.id == "minecraft:wooden_pickaxe" &&
+    assert(m && m->result.id() == "minecraft:wooden_pickaxe" &&
            m->result.count == 1);
   }
 }
@@ -99,12 +99,12 @@ void testRemaindersTransmuteImbueAndRepairSpecial() {
         itemStack("minecraft:wheat", 1),
     };
     auto m = reg.matchCrafting(3, 3, cakeGrid);
-    assert(m && m->result.id == "minecraft:cake" && m->result.count == 1);
+    assert(m && m->result.id() == "minecraft:cake" && m->result.count == 1);
     auto rems = RecipeRegistry::remainingItemsForCrafting(cakeGrid, m->repairSpecial);
     assert(rems.size() == 9);
-    assert(rems[0].id == "minecraft:bucket");
-    assert(rems[1].id == "minecraft:bucket");
-    assert(rems[2].id == "minecraft:bucket");
+    assert(rems[0].id() == "minecraft:bucket");
+    assert(rems[1].id() == "minecraft:bucket");
+    assert(rems[2].id() == "minecraft:bucket");
     assert(rems[3].empty());
   }
 
@@ -124,12 +124,12 @@ void testRemaindersTransmuteImbueAndRepairSpecial() {
         {},
     };
     auto m = reg.matchCrafting(2, 2, grid);
-    assert(m && m->result.id == "minecraft:red_shulker_box" &&
+    assert(m && m->result.id() == "minecraft:red_shulker_box" &&
            m->result.count == 1);
     assert(m->result.components && m->result.components->customName &&
            *m->result.components->customName == "Loot Stash");
     assert(m->result.components->containerItems.size() == 1 &&
-           m->result.components->containerItems[0].id == "minecraft:diamond" &&
+           m->result.components->containerItems[0].id() == "minecraft:diamond" &&
            m->result.components->containerItems[0].count == 3);
   }
 
@@ -152,7 +152,7 @@ void testRemaindersTransmuteImbueAndRepairSpecial() {
         itemStack("minecraft:arrow", 1),
     };
     auto m = reg.matchCrafting(3, 3, grid);
-    assert(m && m->result.id == "minecraft:tipped_arrow" &&
+    assert(m && m->result.id() == "minecraft:tipped_arrow" &&
            m->result.count == 8);
     assert(m->result.components &&
            m->result.components->potionId == "minecraft:strong_healing");
@@ -168,7 +168,7 @@ void testRemaindersTransmuteImbueAndRepairSpecial() {
 
     std::array<ItemStack, 4> grid{s1, s2, {}, {}};
     auto m = reg.matchCrafting(2, 2, grid);
-    assert(m && m->repairSpecial && m->result.id == "minecraft:iron_sword");
+    assert(m && m->repairSpecial && m->result.id() == "minecraft:iron_sword");
     const int maxDmg = s1.item()->maxDamage(); // 250 for iron_sword
     const int expectedRemaining =
         std::min(maxDmg, (maxDmg - 200) + (maxDmg - 200) + maxDmg * 5 / 100);
@@ -186,13 +186,13 @@ void testCookingLookups() {
 
   const auto *smeltIron =
       reg.matchCooking(RecipeKind::Smelting, itemStack("minecraft:raw_iron", 1));
-  assert(smeltIron && smeltIron->result.id == "minecraft:iron_ingot" &&
+  assert(smeltIron && smeltIron->result.id() == "minecraft:iron_ingot" &&
          smeltIron->cookingTime == 200 &&
          std::abs(smeltIron->experience - 0.7f) < 1e-4f);
 
   const auto *blastIron =
       reg.matchCooking(RecipeKind::Blasting, itemStack("minecraft:raw_iron", 1));
-  assert(blastIron && blastIron->result.id == "minecraft:iron_ingot" &&
+  assert(blastIron && blastIron->result.id() == "minecraft:iron_ingot" &&
          blastIron->cookingTime == 100 &&
          std::abs(blastIron->experience - 0.7f) < 1e-4f);
   assert(reg.matchCooking(RecipeKind::Blasting, itemStack("minecraft:beef", 1)) ==
@@ -200,7 +200,7 @@ void testCookingLookups() {
 
   const auto *smokeBeef =
       reg.matchCooking(RecipeKind::Smoking, itemStack("minecraft:beef", 1));
-  assert(smokeBeef && smokeBeef->result.id == "minecraft:cooked_beef" &&
+  assert(smokeBeef && smokeBeef->result.id() == "minecraft:cooked_beef" &&
          smokeBeef->cookingTime == 100 &&
          std::abs(smokeBeef->experience - 0.35f) < 1e-4f);
   assert(reg.matchCooking(RecipeKind::Smoking,

@@ -1373,9 +1373,9 @@ void buildingBlockPlacementRules(const ProtocolData &data) {
   creative(session, data, 0, "water_bucket", 1);
   creative(session, data, 1, "lava_bucket", 1);
   creative(session, data, 2, "bucket", 1);
-  assert(session.inventory()[0].id == "minecraft:water_bucket");
-  assert(session.inventory()[1].id == "minecraft:lava_bucket");
-  assert(session.inventory()[2].id == "minecraft:bucket");
+  assert(session.inventory()[0].id() == "minecraft:water_bucket");
+  assert(session.inventory()[1].id() == "minecraft:lava_bucket");
+  assert(session.inventory()[2].id() == "minecraft:bucket");
 
   const auto sendUseItem = [&](int slot, float yaw, float pitch, int seq) {
     select(session, slot);
@@ -1431,7 +1431,7 @@ void buildingBlockPlacementRules(const ProtocolData &data) {
   assert(world.getBlock({8, 65, 10}).isAir());
   bool hasPowderSnowBucket = false;
   for (int i = 0; i <= 35; ++i)
-    if (session.inventory()[i].id == "minecraft:powder_snow_bucket")
+    if (session.inventory()[i].id() == "minecraft:powder_snow_bucket")
       hasPowderSnowBucket = true;
   assert(hasPowderSnowBucket);
 
@@ -1650,15 +1650,15 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
 
     session.receive(frame(creativeSlotId, w.data));
     const ItemStack &parsed = session.inventory()[0];
-    assert(parsed.id == "minecraft:red_shulker_box");
+    assert(parsed.id() == "minecraft:red_shulker_box");
     assert(parsed.components != nullptr);
     assert(parsed.components->itemName && *parsed.components->itemName == "TreasureBox");
     assert(parsed.components->enchantments.at("minecraft:efficiency") == 3);
     assert(parsed.components->storedEnchantments.at("minecraft:silk_touch") == 1);
     assert(parsed.components->chargedProjectiles.size() == 1 &&
-           parsed.components->chargedProjectiles[0].id == "minecraft:arrow");
+           parsed.components->chargedProjectiles[0].id() == "minecraft:arrow");
     assert(parsed.components->containerItems.size() == 1 &&
-           parsed.components->containerItems[0].id == "minecraft:diamond" &&
+           parsed.components->containerItems[0].id() == "minecraft:diamond" &&
            parsed.components->containerItems[0].count == 5);
     assert(parsed.components->blockState.at("facing") == "north");
 
@@ -1686,7 +1686,7 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
     assert(world.getBlock({6, 65, 6}).get("facing") == "north");
     auto shulker = world.getBlockEntity<ShulkerBoxBlockEntity>({6, 65, 6});
     assert(shulker != nullptr);
-    assert(shulker->items[0].id == "minecraft:diamond" && shulker->items[0].count == 5);
+    assert(shulker->items[0].id() == "minecraft:diamond" && shulker->items[0].count == 5);
 
     // Obstructed on North facing face ({6, 65, 5}) -> blocked
     world.rawSetBlock({6, 65, 5}, defaultState("smooth_stone"));
@@ -1719,11 +1719,11 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
     session.receive(frame(containerCloseId, cc.data));
 
     // Break Shulker Box in Survival -> drops 1 red_shulker_box carrying diamond x5 (no loose diamonds!)
-    assert(session.inventory()[1].id == "minecraft:sticky_piston");
+    assert(session.inventory()[1].id() == "minecraft:sticky_piston");
     session.playerEntity()->creative = false;
     session.playerEntity()->onGround = true;
     creative(session, data, 1, "diamond_pickaxe", 1); // ignored while creative == false!
-    assert(session.inventory()[1].id == "minecraft:sticky_piston");
+    assert(session.inventory()[1].id() == "minecraft:sticky_piston");
     session.playerEntity()->creative = true;
     creative(session, data, 1, "diamond_pickaxe", 1);
     select(session, 1);
@@ -1747,10 +1747,10 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
     assert(world.getBlock({6, 65, 6}).isAir());
     assert(world.entities.size() == entBefore + 1);
     const auto *drop = dynamic_cast<const ItemEntity *>(world.entities.back().get());
-    assert(drop != nullptr && drop->item.id == "minecraft:red_shulker_box");
+    assert(drop != nullptr && drop->item.id() == "minecraft:red_shulker_box");
     assert(drop->item.components &&
            !drop->item.components->containerItems.empty() &&
-           drop->item.components->containerItems[0].id == "minecraft:diamond" &&
+           drop->item.components->containerItems[0].id() == "minecraft:diamond" &&
            drop->item.components->containerItems[0].count == 5);
     session.playerEntity()->creative = true;
   }
@@ -1768,7 +1768,7 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
     c9.varInt(0);
     c9.varInt(0);
     session.receive(frame(creativeSlotId, c9.data));
-    assert(session.inventory()[9].id == "minecraft:cobblestone");
+    assert(session.inventory()[9].id() == "minecraft:cobblestone");
 
     session.playerEntity()->creative = false;
     select(session, 4);
@@ -1788,7 +1788,7 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
     pickCobble.position({7, 65, 6});
     pickCobble.bool_(false);
     session.receive(frame(pickBlockId, pickCobble.data));
-    assert(session.inventory()[4].id == "minecraft:cobblestone");
+    assert(session.inventory()[4].id() == "minecraft:cobblestone");
     assert(session.inventory()[4].count == 4);
 
     // Survival pick_item_from_block on gold_block (not in inventory) -> does NOT create item!
@@ -1806,7 +1806,7 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
   {
     creative(session, data, 3, "iron_helmet", 1);
     sendContainerClick(session, data, 0, 39, 0, 1); // QUICK_MOVE hotbar 3 -> armor head (slot 5 / inv 39)
-    assert(session.inventory()[39].id == "minecraft:iron_helmet");
+    assert(session.inventory()[39].id() == "minecraft:iron_helmet");
     assert(session.inventory()[3].empty());
 
     // Put diamond on cursor, put into crafting grid slot 1, put gold_ingot on cursor, then close cid=0 -> both returned!
@@ -1821,9 +1821,9 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
     session.receive(frame(containerCloseId, cc0.data));
     bool foundDiamond = false, foundGold = false;
     for (const auto &it : session.inventory()) {
-      if (it.id == "minecraft:diamond" && it.count == 2)
+      if (it.id() == "minecraft:diamond" && it.count == 2)
         foundDiamond = true;
-      if (it.id == "minecraft:gold_ingot" && it.count == 3)
+      if (it.id() == "minecraft:gold_ingot" && it.count == 3)
         foundGold = true;
     }
     assert(foundDiamond && foundGold);
@@ -1987,7 +1987,7 @@ int main(int argc, char **argv) {
   world.observers().blockUpdatesBroadcastObserver = [&] { session.flushBlockUpdates(); };
   world.observers().entityTrackingBroadcastObserver = [&] { session.broadcastEntities(); };
   join(session, data);
-  assert(session.inventory()[1].id == "minecraft:sticky_piston");
+  assert(session.inventory()[1].id() == "minecraft:sticky_piston");
   use(session, {8, 64, 8}, Direction::Up);
   assert(world.getBlock({8, 65, 8}).name() == "minecraft:smooth_stone");
   auto ids = drain(session, true);
@@ -2023,13 +2023,13 @@ int main(int argc, char **argv) {
   // Supported redstone items map and interact via protocol: redstone -> redstone_wire,
   // repeater places oriented and right-click cycles delay 1 -> 2.
   creative(session, data, 2, "redstone");
-  assert(session.inventory()[2].id == "minecraft:redstone");
+  assert(session.inventory()[2].id() == "minecraft:redstone");
   select(session, 2);
   use(session, {11, 64, 8}, Direction::Up, 7);
   assert(world.getBlock({11, 65, 8}).name() == "minecraft:redstone_wire");
   drain(session, true);
   creative(session, data, 2, "repeater");
-  assert(session.inventory()[2].id == "minecraft:repeater");
+  assert(session.inventory()[2].id() == "minecraft:repeater");
   select(session, 2);
   use(session, {11, 64, 9}, Direction::Up, 8);
   assert(world.getBlock({11, 65, 9}).name() == "minecraft:repeater");
@@ -2242,9 +2242,9 @@ int main(int argc, char **argv) {
       creative(cs, data, 2, "hopper");
       creative(cs, data, 3, "composter");
       creative(cs, data, 4, "wheat_seeds");
-      assert(cs.inventory()[0].id == "minecraft:trapped_chest");
-      assert(cs.inventory()[2].id == "minecraft:hopper");
-      assert(cs.inventory()[4].id == "minecraft:wheat_seeds");
+      assert(cs.inventory()[0].id() == "minecraft:trapped_chest");
+      assert(cs.inventory()[2].id() == "minecraft:hopper");
+      assert(cs.inventory()[4].id() == "minecraft:wheat_seeds");
 
       // Place trapped chest at {6, 64, 8} and wire at {7, 64, 8}.
       select(cs, 0);
@@ -2278,7 +2278,7 @@ int main(int argc, char **argv) {
       cs.receive(frame(data.packet("play", "serverbound", "container_click"), click.data));
       assert(cs.inventory()[1].empty());
       auto be = chestEntityAt(cw, {6, 64, 8});
-      assert(be && be->getItem(0).id == "minecraft:smooth_stone" && be->getItem(0).count == 64);
+      assert(be && be->getItem(0).id() == "minecraft:smooth_stone" && be->getItem(0).count == 64);
 
       // Close container -> openCount returns to 0 and redstone wire turns off.
       Writer closePkt;
@@ -2567,7 +2567,7 @@ int main(int argc, char **argv) {
     bool foundEnchantedSword = false;
     int swordHotbarSlot = -1;
     for (int s = 0; s < 36; ++s) {
-      if (es.inventory()[s].id == "minecraft:diamond_sword" &&
+      if (es.inventory()[s].id() == "minecraft:diamond_sword" &&
           es.inventory()[s].components &&
           !es.inventory()[s].components->enchantments.empty()) {
         foundEnchantedSword = true;
@@ -2599,7 +2599,7 @@ int main(int argc, char **argv) {
     es.receive(frame(data.packet("play", "serverbound", "container_close"), closeB.data));
     bool sawEnchantedBook = false;
     for (int s = 0; s < 36; ++s) {
-      if (es.inventory()[s].id == "minecraft:enchanted_book" &&
+      if (es.inventory()[s].id() == "minecraft:enchanted_book" &&
           es.inventory()[s].components &&
           !es.inventory()[s].components->storedEnchantments.empty()) {
         sawEnchantedBook = true;
@@ -2611,10 +2611,10 @@ int main(int argc, char **argv) {
     ItemStack cursedHelm = withItemEnchantment(
         itemStack("minecraft:diamond_helmet", 1), "minecraft:binding_curse", 1);
     sp->setItemSlot(EquipmentSlot::Head, cursedHelm);
-    assert(es.inventory()[39].id == "minecraft:diamond_helmet");
+    assert(es.inventory()[39].id() == "minecraft:diamond_helmet");
     sendClick(0, 5, 0, 0); // PICKUP in survival -> blocked!
     sendClick(0, 5, 0, 1); // QUICK_MOVE in survival -> blocked!
-    assert(es.inventory()[39].id == "minecraft:diamond_helmet");
+    assert(es.inventory()[39].id() == "minecraft:diamond_helmet");
     assert(es.carriedItem().empty());
 
     // Aqua Affinity negates the 0.2x underwater mining penalty (iron pickaxe breaks stone in 10 ticks vs 38 ticks).
@@ -2692,7 +2692,7 @@ int main(int argc, char **argv) {
       cw.raw(c51.data);
       es.receive(frame(data.packet("play", "serverbound", "set_creative_mode_slot"), cw.data));
       es.setGameMode(0);
-      assert(es.inventory()[8].id == "minecraft:potion");
+      assert(es.inventory()[8].id() == "minecraft:potion");
       assert(es.inventory()[8].components != nullptr);
       assert(es.inventory()[8].components->potionId == "minecraft:healing");
       assert(es.inventory()[8].components->potionCustomColor == 0x112233);
@@ -2765,8 +2765,8 @@ int main(int argc, char **argv) {
       sendClick(bCid, 36, 0, 1);
       auto standBe = brewingStandEntityAt(ew, standPos);
       assert(standBe != nullptr);
-      assert(standBe->getItem(4).id == "minecraft:blaze_powder");
-      assert(standBe->getItem(0).id == "minecraft:glass_bottle" &&
+      assert(standBe->getItem(4).id() == "minecraft:blaze_powder");
+      assert(standBe->getItem(0).id() == "minecraft:glass_bottle" &&
              standBe->getItem(0).count == 1);
       Writer closeBrew;
       closeBrew.varInt(bCid);

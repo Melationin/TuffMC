@@ -149,7 +149,7 @@ bool AbstractVillager::canAddToInventory(const ItemStack &stack) const {
 int AbstractVillager::countItemInInventory(std::string_view itemId) const {
   int total = 0;
   for (const ItemStack &slot : inventory_) {
-    if (!slot.empty() && slot.id == itemId)
+    if (!slot.empty() && slot.id() == itemId)
       total += slot.count;
   }
   return total;
@@ -161,7 +161,7 @@ int AbstractVillager::removeItemTypeFromInventory(std::string_view itemId,
   for (ItemStack &slot : inventory_) {
     if (remaining <= 0)
       break;
-    if (!slot.empty() && slot.id == itemId) {
+    if (!slot.empty() && slot.id() == itemId) {
       const int take = std::min(slot.count, remaining);
       slot.count -= take;
       remaining -= take;
@@ -707,7 +707,7 @@ int Villager::countFoodPointsInInventory() const {
   int total = 0;
   for (const ItemStack &slot : inventory_) {
     if (!slot.empty()) {
-      total += foodPointsForItem(slot.id) * slot.count;
+      total += foodPointsForItem(slot.id()) * slot.count;
     }
   }
   return total;
@@ -724,7 +724,7 @@ void Villager::eatUntilFull() {
   for (ItemStack &slot : inventory_) {
     if (slot.empty())
       continue;
-    const int pts = foodPointsForItem(slot.id);
+    const int pts = foodPointsForItem(slot.id());
     if (pts <= 0)
       continue;
     while (slot.count > 0 && hungry()) {
@@ -772,7 +772,7 @@ bool Villager::isVillagerPickUpItem(std::string_view itemId) {
 
 bool Villager::hasFarmSeeds() const {
   for (const ItemStack &slot : inventory_) {
-    if (!slot.empty() && isPlantableSeed(slot.id)) {
+    if (!slot.empty() && isPlantableSeed(slot.id())) {
       return true;
     }
   }
@@ -783,10 +783,10 @@ bool Villager::wantsToPickUp(World &world, const ItemStack &stack) const {
   (void)world;
   if (stack.empty())
     return false;
-  const bool picksUp = isVillagerPickUpItem(stack.id);
+  const bool picksUp = isVillagerPickUpItem(stack.id());
   const bool requested =
       (profession() == VillagerProfessionId::Farmer &&
-       isFarmerRequestedItem(stack.id));
+       isFarmerRequestedItem(stack.id()));
   return (picksUp || requested) && canAddToInventory(stack);
 }
 
@@ -1417,7 +1417,7 @@ void ZombieVillager::tick(World &world) {
 
 bool ZombieVillager::interact(World &world, ServerPlayer &player) {
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
-  if (!held.empty() && held.id == "minecraft:golden_apple" &&
+  if (!held.empty() && held.is(Items::GOLDEN_APPLE) &&
       hasEffect(MobEffectId::Weakness) && !isConverting()) {
     if (!player.creative) {
       ItemStack updated = held;

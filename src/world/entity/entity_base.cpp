@@ -57,7 +57,7 @@ bool blockCanHarvestWithTool(const BlockState &state, const ItemStack &tool) {
     return true;
   if (tool.empty())
     return false;
-  const Item *item = itemByName(tool.id);
+  const Item *item = tool.item();
   return item && item->isCorrectToolForDrops(state);
 }
 

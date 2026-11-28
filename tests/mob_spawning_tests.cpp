@@ -1150,8 +1150,8 @@ void testAquaticSurvivalAndCategoryDespawn() {
             "mob with equipment must decode: " + decoded.detail);
     const auto *restored = dynamic_cast<const Mob *>(decoded.entity.get());
     require(restored != nullptr &&
-                restored->getItemBySlot(EquipmentSlot::MainHand).id == "minecraft:bow" &&
-                restored->getItemBySlot(EquipmentSlot::Head).id == "minecraft:golden_helmet",
+                restored->getItemBySlot(EquipmentSlot::MainHand).id() == "minecraft:bow" &&
+                restored->getItemBySlot(EquipmentSlot::Head).id() == "minecraft:golden_helmet",
             "mob equipment must round-trip through NBT");
   }
   std::cout << "mob_spawning aquatic_despawn_attributes_equipment=1" << std::endl;

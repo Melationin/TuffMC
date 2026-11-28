@@ -180,7 +180,7 @@ void testEntriesWeightsAlternativesCyclesTagDynamicSplitter() {
     const auto drops = reg.find("test:weighted")->getRandomItems(ctx);
     assert(drops.size() == 3);
     for (const auto &s : drops) {
-      assert(s.id == "minecraft:diamond");
+      assert(s.id() == "minecraft:diamond");
       assert(s.count == 1);
     }
   }
@@ -203,9 +203,9 @@ void testEntriesWeightsAlternativesCyclesTagDynamicSplitter() {
     LootContext ctx(zeroLuck, LootRng(&rng), &reg);
     const auto drops = reg.find("test:split")->getRandomItems(ctx);
     assert(drops.size() == 3);
-    assert(drops[0].id == "minecraft:stone" && drops[0].count == 64);
-    assert(drops[1].id == "minecraft:stone" && drops[1].count == 64);
-    assert(drops[2].id == "minecraft:stone" && drops[2].count == 2);
+    assert(drops[0].id() == "minecraft:stone" && drops[0].count == 64);
+    assert(drops[1].id() == "minecraft:stone" && drops[1].count == 64);
+    assert(drops[2].id() == "minecraft:stone" && drops[2].count == 2);
   }
 
   // 2. Empty + Alternatives (first matching child wins; unknown condition returns false)
@@ -230,7 +230,7 @@ void testEntriesWeightsAlternativesCyclesTagDynamicSplitter() {
     const auto drops = reg.find("test:alternatives")->getRandomItems(ctx);
     assert(ctx.unsupportedConditionCount() == 1);
     assert(drops.size() == 1);
-    assert(drops[0].id == "minecraft:emerald");
+    assert(drops[0].id() == "minecraft:emerald");
   }
 
   assert(reg.loadSingleJson("test:empty", R"({
@@ -294,7 +294,7 @@ void testEntriesWeightsAlternativesCyclesTagDynamicSplitter() {
     LootContext ctx1(params, LootRng(&rng), &reg);
     const auto oneDisc = reg.find("test:tag_expand")->getRandomItems(ctx1);
     assert(oneDisc.size() == 1);
-    assert(itemHasTag(oneDisc[0].id, "minecraft:creeper_drop_music_discs")
+    assert(itemHasTag(oneDisc[0].id(), "minecraft:creeper_drop_music_discs")
                .value_or(false));
 
     LootContext ctx2(params, LootRng(&rng), &reg);
@@ -324,8 +324,8 @@ void testEntriesWeightsAlternativesCyclesTagDynamicSplitter() {
     const auto drops = reg.find("test:dynamic")->getRandomItems(ctx);
     assert(capturedLoc == "minecraft:contents");
     assert(drops.size() == 2);
-    assert(drops[0].id == "minecraft:diamond" && drops[0].count == 3);
-    assert(drops[1].id == "minecraft:emerald" && drops[1].count == 2);
+    assert(drops[0].id() == "minecraft:diamond" && drops[0].count == 3);
+    assert(drops[1].id() == "minecraft:emerald" && drops[1].count == 2);
   }
 }
 
@@ -384,21 +384,21 @@ void testLt1FunctionsAndTodoMarkers() {
   LootContext ctx(params, LootRng(&rng), &reg);
   const auto drops = reg.find("test:funcs")->getRandomItems(ctx);
   assert(drops.size() == 4);
-  assert(drops[0].id == "minecraft:enchanted_book");
+  assert(drops[0].id() == "minecraft:enchanted_book");
   assert(drops[0].components != nullptr);
   assert(!drops[0].components->storedEnchantments.empty());
   assert(drops[0].components->storedEnchantments.at("minecraft:sharpness") >= 2);
 
   // iron_pickaxe: maxDamage=250; after 0.25 then +0.25 => remaining=0.5 => damage=floor(0.5*250)=125 (approx due to float floor on intermediate)
-  assert(drops[1].id == "minecraft:iron_pickaxe");
+  assert(drops[1].id() == "minecraft:iron_pickaxe");
   assert(drops[1].damageValue() > 0 && drops[1].damageValue() < drops[1].maxDamage());
 
-  assert(drops[2].id == "minecraft:potion");
+  assert(drops[2].id() == "minecraft:potion");
   assert(drops[2].components != nullptr &&
          drops[2].components->potionId == "minecraft:fire_resistance");
 
   // set_name is now implemented (LT-5) -> sets itemName without recording unsupported
-  assert(drops[3].id == "minecraft:cobblestone");
+  assert(drops[3].id() == "minecraft:cobblestone");
   assert(drops[3].components != nullptr &&
          drops[3].components->itemName == "Custom");
   assert(ctx.unsupportedFunctionCount() == 0);
@@ -442,7 +442,7 @@ void testLt2BlockTablesAndToolEnchantments() {
     const auto drops = diamondOre->getRandomItems(ctx);
     assert(ctx.unsupportedConditionCount() == 0);
     assert(ctx.unsupportedFunctionCount() == 0);
-    assert(drops.size() == 1 && drops[0].id == "minecraft:diamond" &&
+    assert(drops.size() == 1 && drops[0].id() == "minecraft:diamond" &&
            drops[0].count == 1);
   }
   {
@@ -451,7 +451,7 @@ void testLt2BlockTablesAndToolEnchantments() {
     worldgen::XoroshiroRandomSource rng(100);
     LootContext ctx(p, LootRng(&rng), &reg);
     const auto drops = diamondOre->getRandomItems(ctx);
-    assert(drops.size() == 1 && drops[0].id == "minecraft:diamond_ore" &&
+    assert(drops.size() == 1 && drops[0].id() == "minecraft:diamond_ore" &&
            drops[0].count == 1);
   }
   {
@@ -464,19 +464,19 @@ void testLt2BlockTablesAndToolEnchantments() {
       worldgen::XoroshiroRandomSource rng1(seed);
       LootContext c1(p, LootRng(&rng1), &reg);
       const auto d = diamondOre->getRandomItems(c1);
-      assert(d.size() == 1 && d[0].id == "minecraft:diamond");
+      assert(d.size() == 1 && d[0].id() == "minecraft:diamond");
       maxDiamond = std::max(maxDiamond, d[0].count);
 
       worldgen::XoroshiroRandomSource rng2(seed);
       LootContext c2(p, LootRng(&rng2), &reg);
       const auto c = coalOre->getRandomItems(c2);
-      assert(c.size() == 1 && c[0].id == "minecraft:coal");
+      assert(c.size() == 1 && c[0].id() == "minecraft:coal");
       maxCoal = std::max(maxCoal, c[0].count);
 
       worldgen::XoroshiroRandomSource rng3(seed);
       LootContext c3(p, LootRng(&rng3), &reg);
       const auto r = redstoneOre->getRandomItems(c3);
-      assert(r.size() == 1 && r[0].id == "minecraft:redstone");
+      assert(r.size() == 1 && r[0].id() == "minecraft:redstone");
       maxRedstone = std::max(maxRedstone, r[0].count);
     }
     assert(maxDiamond > 1 && maxDiamond <= 4); // ore_drops Fortune III -> up to 4
@@ -494,7 +494,7 @@ void testLt2BlockTablesAndToolEnchantments() {
     worldgen::XoroshiroRandomSource rng(42);
     LootContext ctx(youngParams, LootRng(&rng), &reg);
     const auto drops = wheat->getRandomItems(ctx);
-    assert(drops.size() == 1 && drops[0].id == "minecraft:wheat_seeds");
+    assert(drops.size() == 1 && drops[0].id() == "minecraft:wheat_seeds");
   }
   {
     LootParams matureParams;
@@ -507,9 +507,9 @@ void testLt2BlockTablesAndToolEnchantments() {
       worldgen::XoroshiroRandomSource rng(s);
       LootContext ctx(matureParams, LootRng(&rng), &reg);
       for (const auto &st : wheat->getRandomItems(ctx)) {
-        if (st.id == "minecraft:wheat")
+        if (st.id() == "minecraft:wheat")
           sawWheat = true;
-        if (st.id == "minecraft:wheat_seeds")
+        if (st.id() == "minecraft:wheat_seeds")
           totalSeeds += st.count;
       }
     }
@@ -527,7 +527,7 @@ void testLt2BlockTablesAndToolEnchantments() {
     worldgen::XoroshiroRandomSource rng(7);
     LootContext ctx(p, LootRng(&rng), &reg);
     const auto drops = oakLeaves->getRandomItems(ctx);
-    assert(drops.size() == 1 && drops[0].id == "minecraft:oak_leaves");
+    assert(drops.size() == 1 && drops[0].id() == "minecraft:oak_leaves");
   }
   {
     int saplings = 0;
@@ -538,9 +538,9 @@ void testLt2BlockTablesAndToolEnchantments() {
       worldgen::XoroshiroRandomSource rng(s);
       LootContext ctx(p, LootRng(&rng), &reg);
       for (const auto &st : oakLeaves->getRandomItems(ctx)) {
-        if (st.id == "minecraft:oak_sapling")
+        if (st.id() == "minecraft:oak_sapling")
           saplings += st.count;
-        if (st.id == "minecraft:apple")
+        if (st.id() == "minecraft:apple")
           apples += st.count;
       }
     }
@@ -557,7 +557,7 @@ void testLt2BlockTablesAndToolEnchantments() {
     worldgen::XoroshiroRandomSource rng(s);
     LootContext ctx(p, LootRng(&rng), &reg);
     const auto drops = glowstone->getRandomItems(ctx);
-    assert(drops.size() == 1 && drops[0].id == "minecraft:glowstone_dust");
+    assert(drops.size() == 1 && drops[0].id() == "minecraft:glowstone_dust");
     assert(drops[0].count >= 1 && drops[0].count <= 4);
   }
 
@@ -607,9 +607,9 @@ void testLt2MobTablesAndConditions() {
     const auto drops = golemTable->getRandomItems(ctx);
     int ingots = 0, poppies = 0;
     for (const auto &st : drops) {
-      if (st.id == "minecraft:iron_ingot")
+      if (st.id() == "minecraft:iron_ingot")
         ingots += st.count;
-      else if (st.id == "minecraft:poppy")
+      else if (st.id() == "minecraft:poppy")
         poppies += st.count;
     }
     assert(ingots >= 3 && ingots <= 5);
@@ -631,9 +631,9 @@ void testLt2MobTablesAndConditions() {
     bool sawRawBeef = false;
     for (const auto &st :
          reg.find("minecraft:entities/cow")->getRandomItems(ctx)) {
-      if (st.id == "minecraft:beef")
+      if (st.id() == "minecraft:beef")
         sawRawBeef = true;
-      assert(st.id != "minecraft:cooked_beef");
+      assert(st.id() != "minecraft:cooked_beef");
     }
     assert(sawRawBeef);
   }
@@ -648,9 +648,9 @@ void testLt2MobTablesAndConditions() {
     bool sawCookedBeef = false;
     for (const auto &st :
          reg.find("minecraft:entities/cow")->getRandomItems(ctx)) {
-      if (st.id == "minecraft:cooked_beef")
+      if (st.id() == "minecraft:cooked_beef")
         sawCookedBeef = true;
-      assert(st.id != "minecraft:beef");
+      assert(st.id() != "minecraft:beef");
     }
     assert(sawCookedBeef);
   }
@@ -671,9 +671,9 @@ void testLt2MobTablesAndConditions() {
     bool sawCookedChicken = false;
     for (const auto &st :
          reg.find("minecraft:entities/chicken")->getRandomItems(ctx)) {
-      if (st.id == "minecraft:cooked_chicken")
+      if (st.id() == "minecraft:cooked_chicken")
         sawCookedChicken = true;
-      assert(st.id != "minecraft:chicken");
+      assert(st.id() != "minecraft:chicken");
     }
     assert(sawCookedChicken);
   }
@@ -697,9 +697,9 @@ void testLt2MobTablesAndConditions() {
       worldgen::XoroshiroRandomSource rng(s);
       LootContext ctx(p, LootRng(&rng), &reg);
       for (const auto &st : witherSkel->getRandomItems(ctx)) {
-        if (st.id == "minecraft:wither_skeleton_skull")
+        if (st.id() == "minecraft:wither_skeleton_skull")
           skulls += st.count;
-        if (st.id == "minecraft:coal")
+        if (st.id() == "minecraft:coal")
           maxCoal = std::max(maxCoal, st.count);
       }
     }
@@ -717,8 +717,8 @@ void testLt2MobTablesAndConditions() {
       worldgen::XoroshiroRandomSource rng(s);
       LootContext ctx(p, LootRng(&rng), &reg);
       for (const auto &st : zombieTable->getRandomItems(ctx)) {
-        if (st.id == "minecraft:iron_ingot" || st.id == "minecraft:carrot" ||
-            st.id == "minecraft:potato") {
+        if (st.id() == "minecraft:iron_ingot" || st.id() == "minecraft:carrot" ||
+            st.id() == "minecraft:potato") {
           sawRareDrop = true;
         }
       }
@@ -737,7 +737,7 @@ void testLt2MobTablesAndConditions() {
     bool sawDisc = false;
     for (const auto &st :
          reg.find("minecraft:entities/creeper")->getRandomItems(ctx)) {
-      if (itemHasTag(st.id, "minecraft:creeper_drop_music_discs")
+      if (itemHasTag(st.id(), "minecraft:creeper_drop_music_discs")
               .value_or(false)) {
         sawDisc = true;
       }
@@ -763,7 +763,7 @@ void testLt2MobTablesAndConditions() {
     // Frog kill suppresses magma_cream via inverted(damage_source_properties(frog))
     for (const auto &st :
          reg.find("minecraft:entities/magma_cube")->getRandomItems(ctx)) {
-      assert(st.id != "minecraft:magma_cream");
+      assert(st.id() != "minecraft:magma_cream");
     }
   }
   {
@@ -779,7 +779,7 @@ void testLt2MobTablesAndConditions() {
       LootContext ctx(p, LootRng(&rng), &reg);
       for (const auto &st :
            reg.find("minecraft:entities/magma_cube")->getRandomItems(ctx)) {
-        if (st.id == "minecraft:magma_cream")
+        if (st.id() == "minecraft:magma_cream")
           sawMagmaCream = true;
       }
     }
@@ -808,7 +808,7 @@ void testLt2MobTablesAndConditions() {
     bool sawBowl = false;
     for (const auto &st :
          reg.find("minecraft:entities/turtle")->getRandomItems(ctx)) {
-      if (st.id == "minecraft:bowl")
+      if (st.id() == "minecraft:bowl")
         sawBowl = true;
     }
     assert(sawBowl);
@@ -829,7 +829,7 @@ void testLt2MobTablesAndConditions() {
     bool sawDisc = false;
     for (const auto &st :
          reg.find("minecraft:entities/ghast")->getRandomItems(ctx)) {
-      if (st.id == "minecraft:music_disc_tears")
+      if (st.id() == "minecraft:music_disc_tears")
         sawDisc = true;
     }
     assert(sawDisc);
@@ -849,7 +849,7 @@ void testLt2MobTablesAndConditions() {
     bool sawRedWool = false;
     for (const auto &st :
          reg.find("minecraft:entities/sheep")->getRandomItems(ctx)) {
-      if (st.id == "minecraft:red_wool")
+      if (st.id() == "minecraft:red_wool")
         sawRedWool = true;
     }
     assert(sawRedWool);
@@ -871,7 +871,7 @@ void testLt2CopyStateCopyComponentsLocationAndEnchantLevels() {
     worldgen::XoroshiroRandomSource rng(1);
     LootContext ctx(p, LootRng(&rng), &reg);
     const auto drops = beehiveTable->getRandomItems(ctx);
-    assert(drops.size() == 1 && drops[0].id == "minecraft:beehive");
+    assert(drops.size() == 1 && drops[0].id() == "minecraft:beehive");
     assert(drops[0].components != nullptr);
     assert(drops[0].components->blockState.at("honey_level") == "5");
   }
@@ -895,11 +895,11 @@ void testLt2CopyStateCopyComponentsLocationAndEnchantLevels() {
     worldgen::XoroshiroRandomSource rng(1);
     LootContext ctx(p, LootRng(&rng), &reg);
     const auto drops = shulkerTable->getRandomItems(ctx);
-    assert(drops.size() == 1 && drops[0].id == "minecraft:black_shulker_box");
+    assert(drops.size() == 1 && drops[0].id() == "minecraft:black_shulker_box");
     assert(drops[0].components != nullptr);
     assert(drops[0].components->customName == "Stash");
     assert(!drops[0].components->containerItems.empty());
-    assert(drops[0].components->containerItems[0].id == "minecraft:diamond");
+    assert(drops[0].components->containerItems[0].id() == "minecraft:diamond");
     assert(drops[0].components->containerItems[0].count == 5);
   }
 
@@ -927,7 +927,7 @@ void testLt2CopyStateCopyComponentsLocationAndEnchantLevels() {
     worldgen::XoroshiroRandomSource rng(1);
     LootContext ctx(p, LootRng(&rng), &reg);
     const auto drops = potTable->getRandomItems(ctx);
-    assert(drops.size() == 1 && drops[0].id == "minecraft:decorated_pot");
+    assert(drops.size() == 1 && drops[0].id() == "minecraft:decorated_pot");
     assert(drops[0].components != nullptr);
     assert(drops[0].components->extraComponents.contains(
         "minecraft:pot_decorations"));
@@ -953,7 +953,7 @@ void testLt2CopyStateCopyComponentsLocationAndEnchantLevels() {
     worldgen::XoroshiroRandomSource rng(2);
     LootContext ctx(p, LootRng(&rng), &reg);
     const auto drops = tallGrass->getRandomItems(ctx);
-    assert(drops.size() == 1 && drops[0].id == "minecraft:short_grass" &&
+    assert(drops.size() == 1 && drops[0].id() == "minecraft:short_grass" &&
            drops[0].count == 2);
 
     // Break upper block missing lower half -> drops nothing
@@ -999,7 +999,7 @@ void testLt2CopyStateCopyComponentsLocationAndEnchantLevels() {
     worldgen::XoroshiroRandomSource rng(99);
     LootContext ctx(p, LootRng(&rng), &custom);
     const auto drops = custom.find("test:lt2_misc")->getRandomItems(ctx);
-    assert(drops.size() == 1 && drops[0].id == "minecraft:diamond_sword");
+    assert(drops.size() == 1 && drops[0].id() == "minecraft:diamond_sword");
     assert(drops[0].components != nullptr &&
            !drops[0].components->enchantments.empty());
   }
@@ -1028,10 +1028,10 @@ void testDataPackOverlay() {
   LootContext ctx(params, LootRng(&rng), &reg);
   const auto items =
       reg.find("minecraft:gameplay/piglin_bartering")->getRandomItems(ctx);
-  assert(items.size() == 1 && items[0].id == "minecraft:golden_apple");
+  assert(items.size() == 1 && items[0].id() == "minecraft:golden_apple");
 
   const auto customItems = reg.find("custom:gift")->getRandomItems(ctx);
-  assert(customItems.size() == 1 && customItems[0].id == "minecraft:cookie");
+  assert(customItems.size() == 1 && customItems[0].id() == "minecraft:cookie");
 }
 
 void testRandomSequencesAndPersistence() {
@@ -1116,13 +1116,13 @@ void testLt3BlockDropsIntegration() {
   ItemStack ironPick = itemStack("minecraft:iron_pickaxe", 1);
   assert(blockCanHarvestWithTool(diamondOre, ironPick));
   auto ironDrops = blockDropsForTool(diamondOre, ironPick);
-  assert(ironDrops.size() == 1 && ironDrops[0].id == "minecraft:diamond" &&
+  assert(ironDrops.size() == 1 && ironDrops[0].id() == "minecraft:diamond" &&
          ironDrops[0].count == 1);
 
   ItemStack silkPick = withItemEnchantment(
       itemStack("minecraft:diamond_pickaxe", 1), "minecraft:silk_touch", 1);
   auto silkDrops = blockDropsForTool(diamondOre, silkPick);
-  assert(silkDrops.size() == 1 && silkDrops[0].id == "minecraft:diamond_ore" &&
+  assert(silkDrops.size() == 1 && silkDrops[0].id() == "minecraft:diamond_ore" &&
          silkDrops[0].count == 1);
 
   ItemStack fortunePick = withItemEnchantment(
@@ -1132,7 +1132,7 @@ void testLt3BlockDropsIntegration() {
     BlockLootOptions opts;
     opts.tool = &fortunePick;
     auto fd = world.evaluateBlockLoot({2, 64, 2}, diamondOre, opts);
-    assert(fd.size() == 1 && fd[0].id == "minecraft:diamond" &&
+    assert(fd.size() == 1 && fd[0].id() == "minecraft:diamond" &&
            fd[0].count >= 1 && fd[0].count <= 4);
     if (fd[0].count > 1)
       sawFortuneMulti = true;
@@ -1147,7 +1147,7 @@ void testLt3BlockDropsIntegration() {
     auto leafSelf = world.evaluateBlockLoot({3, 64, 2},
                                             Blocks::OAK_LEAVES.defaultState(),
                                             shearOpts);
-    assert(leafSelf.size() == 1 && leafSelf[0].id == "minecraft:oak_leaves");
+    assert(leafSelf.size() == 1 && leafSelf[0].id() == "minecraft:oak_leaves");
   }
   {
     int leafItems = 0;
@@ -1155,8 +1155,8 @@ void testLt3BlockDropsIntegration() {
       auto d = world.evaluateBlockLoot({3, 64, 2},
                                        Blocks::OAK_LEAVES.defaultState());
       for (const auto &s : d) {
-        assert(s.id == "minecraft:oak_sapling" || s.id == "minecraft:stick" ||
-               s.id == "minecraft:apple");
+        assert(s.id() == "minecraft:oak_sapling" || s.id() == "minecraft:stick" ||
+               s.id() == "minecraft:apple");
         leafItems += s.count;
       }
     }
@@ -1173,7 +1173,7 @@ void testLt3BlockDropsIntegration() {
     for (int i = 0; i < 80; ++i) {
       auto d = world.evaluateBlockLoot({4, 64, 2}, lowerTallGrass);
       for (const auto &s : d) {
-        if (s.id == "minecraft:wheat_seeds")
+        if (s.id() == "minecraft:wheat_seeds")
           sawSeeds = true;
       }
     }
@@ -1185,16 +1185,16 @@ void testLt3BlockDropsIntegration() {
   {
     auto unripe = world.evaluateBlockLoot(
         {5, 64, 2}, Blocks::WHEAT.defaultState().with("age", "0"));
-    assert(unripe.size() == 1 && unripe[0].id == "minecraft:wheat_seeds" &&
+    assert(unripe.size() == 1 && unripe[0].id() == "minecraft:wheat_seeds" &&
            unripe[0].count == 1);
     auto ripe = world.evaluateBlockLoot(
         {5, 64, 2}, Blocks::WHEAT.defaultState().with("age", "7"));
     int wheatCount = 0;
     int seedCount = 0;
     for (const auto &s : ripe) {
-      if (s.id == "minecraft:wheat")
+      if (s.id() == "minecraft:wheat")
         wheatCount += s.count;
-      else if (s.id == "minecraft:wheat_seeds")
+      else if (s.id() == "minecraft:wheat_seeds")
         seedCount += s.count;
     }
     assert(wheatCount == 1 && seedCount >= 1 && seedCount <= 4);
@@ -1205,10 +1205,10 @@ void testLt3BlockDropsIntegration() {
     auto wallTorch = world.evaluateBlockLoot(
         {6, 64, 2}, Blocks::REDSTONE_WALL_TORCH.defaultState());
     assert(wallTorch.size() == 1 &&
-           wallTorch[0].id == "minecraft:redstone_torch");
+           wallTorch[0].id() == "minecraft:redstone_torch");
     auto wallSign = world.evaluateBlockLoot(
         {6, 64, 3}, Blocks::OAK_WALL_SIGN.defaultState());
-    assert(wallSign.size() == 1 && wallSign[0].id == "minecraft:oak_sign");
+    assert(wallSign.size() == 1 && wallSign[0].id() == "minecraft:oak_sign");
   }
   {
     World fluidWorld;
@@ -1226,7 +1226,7 @@ void testLt3BlockDropsIntegration() {
     bool sawWashedTorch = false;
     for (const auto &e : fluidWorld.entities) {
       if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
-        if (ie->item.id == "minecraft:torch")
+        if (ie->item.id() == "minecraft:torch")
           sawWashedTorch = true;
       }
     }
@@ -1267,10 +1267,10 @@ void testLt3BlockDropsIntegration() {
     assert(world.entities.size() == beforeCount + 1);
     const auto *ie =
         dynamic_cast<const ItemEntity *>(world.entities.back().get());
-    assert(ie && ie->item.id == "minecraft:shulker_box" &&
+    assert(ie && ie->item.id() == "minecraft:shulker_box" &&
            ie->item.components &&
            !ie->item.components->containerItems.empty() &&
-           ie->item.components->containerItems[0].id == "minecraft:diamond" &&
+           ie->item.components->containerItems[0].id() == "minecraft:diamond" &&
            ie->item.components->containerItems[0].count == 5);
   }
   {
@@ -1292,10 +1292,10 @@ void testLt3BlockDropsIntegration() {
         potPos, "minecraft:decorated_pot", std::move(potTag), crackedPot));
     auto potDrops = world.evaluateBlockLoot(potPos, crackedPot);
     assert(potDrops.size() == 4);
-    assert(potDrops[0].id == "minecraft:angler_pottery_sherd");
-    assert(potDrops[1].id == "minecraft:brick");
-    assert(potDrops[2].id == "minecraft:arms_up_pottery_sherd");
-    assert(potDrops[3].id == "minecraft:brick");
+    assert(potDrops[0].id() == "minecraft:angler_pottery_sherd");
+    assert(potDrops[1].id() == "minecraft:brick");
+    assert(potDrops[2].id() == "minecraft:arms_up_pottery_sherd");
+    assert(potDrops[3].id() == "minecraft:brick");
   }
 
   // 5. Explosion drop decay & block_drops = false game rule
@@ -1358,9 +1358,9 @@ void testLt4EntityDropsAndShearingIntegration() {
       int poppies = 0;
       for (const auto &e : w.entities) {
         if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
-          if (ie->item.id == "minecraft:iron_ingot")
+          if (ie->item.id() == "minecraft:iron_ingot")
             ingots += ie->item.count;
-          else if (ie->item.id == "minecraft:poppy") {
+          else if (ie->item.id() == "minecraft:poppy") {
             poppies += ie->item.count;
             sawPoppy = true;
           }
@@ -1386,7 +1386,7 @@ void testLt4EntityDropsAndShearingIntegration() {
     int rawCount = 0;
     for (const auto &e : w1.entities) {
       if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
-        if (ie->item.id == rawId)
+        if (ie->item.id() == rawId)
           rawCount += ie->item.count;
       }
     }
@@ -1404,7 +1404,7 @@ void testLt4EntityDropsAndShearingIntegration() {
     int cookedCount = 0;
     for (const auto &e : w2.entities) {
       if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
-        if (ie->item.id == cookedId)
+        if (ie->item.id() == cookedId)
           cookedCount += ie->item.count;
       }
     }
@@ -1429,7 +1429,7 @@ void testLt4EntityDropsAndShearingIntegration() {
     }
     for (const auto &e : wNoPlayer.entities) {
       if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get()))
-        assert(ie->item.id != "minecraft:wither_skeleton_skull");
+        assert(ie->item.id() != "minecraft:wither_skeleton_skull");
     }
 
     World wLooting;
@@ -1457,7 +1457,7 @@ void testLt4EntityDropsAndShearingIntegration() {
       for (std::size_t idx = startIdx; idx < wLooting.entities.size(); ++idx) {
         if (const auto *ie =
                 dynamic_cast<const ItemEntity *>(wLooting.entities[idx].get())) {
-          if (ie->item.id == "minecraft:rotten_flesh")
+          if (ie->item.id() == "minecraft:rotten_flesh")
             flesh += ie->item.count;
         }
       }
@@ -1476,7 +1476,7 @@ void testLt4EntityDropsAndShearingIntegration() {
       for (std::size_t idx = cStart; idx < wLooting.entities.size(); ++idx) {
         if (const auto *ie =
                 dynamic_cast<const ItemEntity *>(wLooting.entities[idx].get())) {
-          if (ie->item.id == "minecraft:gunpowder")
+          if (ie->item.id() == "minecraft:gunpowder")
             gp += ie->item.count;
         }
       }
@@ -1495,7 +1495,7 @@ void testLt4EntityDropsAndShearingIntegration() {
       for (std::size_t idx = wStart; idx < wLooting.entities.size(); ++idx) {
         if (const auto *ie =
                 dynamic_cast<const ItemEntity *>(wLooting.entities[idx].get())) {
-          if (ie->item.id == "minecraft:wither_skeleton_skull")
+          if (ie->item.id() == "minecraft:wither_skeleton_skull")
             sawSkull = true;
         }
       }
@@ -1568,7 +1568,7 @@ void testLt4EntityDropsAndShearingIntegration() {
     int woolCount = 0;
     for (const auto &e : w.entities) {
       if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
-        assert(ie->item.id == "minecraft:blue_wool");
+        assert(ie->item.id() == "minecraft:blue_wool");
         woolCount += ie->item.count;
       }
     }
@@ -1585,7 +1585,7 @@ void testLt4EntityDropsAndShearingIntegration() {
     bool sawPumpkin = false;
     for (const auto &e : w.entities) {
       if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
-        if (ie->item.id == "minecraft:carved_pumpkin")
+        if (ie->item.id() == "minecraft:carved_pumpkin")
           sawPumpkin = true;
       }
     }
@@ -1659,7 +1659,7 @@ void testLt5TailFunctionsAndContainerFill() {
       LootContext ctx(p, LootRng(&rng), &reg);
       for (const auto &st : tbl->getRandomItems(ctx)) {
         assert(ctx.unsupportedFunctionCount() == 0);
-        if (st.id == "minecraft:suspicious_stew") {
+        if (st.id() == "minecraft:suspicious_stew") {
           assert(st.components != nullptr);
           auto it = st.components->extraComponents.find(
               "minecraft:suspicious_stew_effects");
@@ -1691,7 +1691,7 @@ void testLt5TailFunctionsAndContainerFill() {
       LootContext ctx(p, LootRng(&rng), &reg);
       for (const auto &st : tbl->getRandomItems(ctx)) {
         assert(ctx.unsupportedFunctionCount() == 0);
-        if (st.id == "minecraft:filled_map") {
+        if (st.id() == "minecraft:filled_map") {
           assert(st.components != nullptr);
           assert(st.components->itemName == "filled_map.buried_treasure");
           auto decIt = st.components->extraComponents.find(
@@ -1719,7 +1719,7 @@ void testLt5TailFunctionsAndContainerFill() {
       LootContext ctx(p, LootRng(&rng), &reg);
       for (const auto &st : tbl->getRandomItems(ctx)) {
         assert(ctx.unsupportedFunctionCount() == 0);
-        if (st.id == "minecraft:ominous_bottle") {
+        if (st.id() == "minecraft:ominous_bottle") {
           assert(st.components != nullptr);
           auto it = st.components->extraComponents.find(
               "minecraft:ominous_bottle_amplifier");
@@ -1743,7 +1743,7 @@ void testLt5TailFunctionsAndContainerFill() {
       LootContext ctx(p, LootRng(&rng), &reg);
       for (const auto &st : tbl->getRandomItems(ctx)) {
         assert(ctx.unsupportedFunctionCount() == 0);
-        if (st.id == "minecraft:goat_horn") {
+        if (st.id() == "minecraft:goat_horn") {
           assert(st.components != nullptr);
           auto it =
               st.components->extraComponents.find("minecraft:instrument");

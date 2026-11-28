@@ -47,25 +47,25 @@ std::vector<ItemStack> rollPiglinBarterLoot(World &world, Entity *piglin) {
 }
 
 bool isPiglinBarterCurrency(const ItemStack &stack) {
-  return !stack.empty() && stack.id == "minecraft:gold_ingot";
+  return !stack.empty() && stack.is(Items::GOLD_INGOT);
 }
 
 bool isPiglinLoved(const ItemStack &stack) {
   if (stack.empty())
     return false;
-  return itemHasTag(stack.id, "minecraft:piglin_loved").value_or(false);
+  return itemHasTag(stack.id(), "minecraft:piglin_loved").value_or(false);
 }
 
 bool isPiglinFood(const ItemStack &stack) {
   if (stack.empty())
     return false;
-  return itemHasTag(stack.id, "minecraft:piglin_food").value_or(false);
+  return itemHasTag(stack.id(), "minecraft:piglin_food").value_or(false);
 }
 
 bool isPiglinSafeArmor(const ItemStack &stack) {
   if (stack.empty())
     return false;
-  return itemHasTag(stack.id, "minecraft:piglin_safe_armor").value_or(false);
+  return itemHasTag(stack.id(), "minecraft:piglin_safe_armor").value_or(false);
 }
 
 bool isWearingGold(const LivingEntity &entity) {
