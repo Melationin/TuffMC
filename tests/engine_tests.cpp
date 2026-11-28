@@ -1,4 +1,5 @@
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/block/block_tags.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/block/random_tick.hpp"
@@ -1429,8 +1430,8 @@ int main() {
     rw.rawSetBlock({1, 64, 1}, Blocks::STONE.defaultState());
     rw.rules.randomTickSpeed = 100;
     rw.tick();
-    assert(rw.randomTickStats.chunksVisited == 0);
-    assert(rw.randomTickStats.sectionsVisited == 0);
+    assert(rw.diagnostics().randomTickStats.chunksVisited == 0);
+    assert(rw.diagnostics().randomTickStats.sectionsVisited == 0);
 
     // 2. Minisection boundaries: 0, 247 (mini 0), 248 (mini 1), 4095 (mini 16).
     const auto indexPos = [](int idx) {
@@ -1449,27 +1450,27 @@ int main() {
     assert(rw.sectionRandomTickMinisectionsForTest(0, 0, 0)[0] == 1);
 
     // 3. randomTickSpeed == 0 skips even when ticking blocks exist.
-    rw.randomTickStats.reset();
+    rw.diagnostics().randomTickStats.reset();
     rw.rules.randomTickSpeed = 0;
     rw.tick();
-    assert(rw.randomTickStats.chunksVisited == 0);
+    assert(rw.diagnostics().randomTickStats.chunksVisited == 0);
 
     // 4. Unload removes chunk from randomTickingChunks_; reload restores it.
     rw.unloadChunk(0, 0);
     rw.rules.randomTickSpeed = 10;
     rw.tick();
-    assert(rw.randomTickStats.chunksVisited == 0);
+    assert(rw.diagnostics().randomTickStats.chunksVisited == 0);
     rw.loadChunk(0, 0);
 
     // 5. entityTickPositionReady gates chunk random ticking.
     bool allowEntityTick = false;
     rw.observers().entityTickPositionReady = [&](Pos) { return allowEntityTick; };
     rw.tick();
-    assert(rw.randomTickStats.chunksVisited == 0);
+    assert(rw.diagnostics().randomTickStats.chunksVisited == 0);
     allowEntityTick = true;
     rw.tick();
-    assert(rw.randomTickStats.chunksVisited == 1);
-    assert(rw.randomTickStats.sectionsSparsePath == 1);
+    assert(rw.diagnostics().randomTickStats.chunksVisited == 1);
+    assert(rw.diagnostics().randomTickStats.sectionsSparsePath == 1);
     rw.observers().entityTickPositionReady = {};
 
     // 6. 8->16 bit palette widening preserves ticking counts & sparse lookup.
@@ -1521,7 +1522,7 @@ int main() {
     const auto bright = gw.rawBrightness({8, 65, 8});
     assert(bright.has_value() && *bright >= 9);
 
-    gw.randomTickStats.reset();
+    gw.diagnostics().randomTickStats.reset();
     gw.rules.randomTickSpeed = 500;
     for (int t = 0;
          t < 200 && (!gw.getBlock({7, 64, 8}).is(Blocks::GRASS_BLOCK) ||
@@ -1533,8 +1534,8 @@ int main() {
     assert(gw.getBlock({7, 64, 8}).getView("snowy") == "true");
     assert(gw.getBlock({9, 64, 8}).is(Blocks::GRASS_BLOCK));
     assert(gw.getBlock({9, 64, 8}).getView("snowy") == "false");
-    assert(gw.randomTickStats.sectionsSparsePath > 0);
-    assert(gw.randomTickStats.ticksApplied > 0);
+    assert(gw.diagnostics().randomTickStats.sectionsSparsePath > 0);
+    assert(gw.diagnostics().randomTickStats.ticksApplied > 0);
   }
 
   {
@@ -1554,9 +1555,9 @@ int main() {
     assert(dw.sectionTickingBlockCountForTest(0, 4, 0) == 450);
     dw.rules.randomTickSpeed = 3;
     dw.tick();
-    assert(dw.randomTickStats.sectionsDensePath == 1);
-    assert(dw.randomTickStats.sectionsSparsePath == 0);
-    assert(dw.randomTickStats.positionsProbed == 3);
+    assert(dw.diagnostics().randomTickStats.sectionsDensePath == 1);
+    assert(dw.diagnostics().randomTickStats.sectionsSparsePath == 0);
+    assert(dw.diagnostics().randomTickStats.positionsProbed == 3);
 
     // Dense chunk unloaded + new Lava section triggers both block & fluid ticks.
     dw.unloadChunk(0, 0);
@@ -1566,11 +1567,11 @@ int main() {
     lw.rawSetBlock({1, 64, 1}, Blocks::LAVA.defaultState());
     lw.rules.randomTickSpeed = 4000;
     lw.tick();
-    assert(lw.randomTickStats.blocksTicked > 0);
-    assert(lw.randomTickStats.fluidsTicked == lw.randomTickStats.blocksTicked);
-    assert(lw.randomTickStats.ticksApplied ==
-           lw.randomTickStats.blocksTicked * 2);
-    assert(lw.randomTickStats.ticksUnsupported == 0);
+    const auto &lwRt = lw.diagnostics().randomTickStats;
+    assert(lwRt.blocksTicked > 0);
+    assert(lwRt.fluidsTicked == lwRt.blocksTicked);
+    assert(lwRt.ticksApplied == lwRt.blocksTicked * 2);
+    assert(lwRt.ticksUnsupported == 0);
 
     // LavaFluid fire spread activates when player is within spread radius.
     {

@@ -4,6 +4,7 @@
 //   * 随机行为（1/5 概率、5% 幼体、1% 骷髅骑士、0.25% 鸡骑士）用大样本统计收敛；
 //   * 不锁随机序列，不伪造原版逐随机步等价。
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/spawning/custom_spawners.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/player.hpp"

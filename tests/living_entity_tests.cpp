@@ -1,4 +1,5 @@
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/core/shapes.hpp"
 
@@ -313,18 +314,18 @@ void testHasLineOfSightFastPathParity() {
   a->setPos({2.2, 64.0, 2.2});
   b->setPos({2.8, 64.0, 2.8});
   {
-    const auto clipsBefore = world.clipCalls;
+    const auto clipsBefore = world.diagnostics().clipCalls;
     assert(a->hasLineOfSight(world, *b));
-    assert(world.clipCalls == clipsBefore);
+    assert(world.diagnostics().clipCalls == clipsBefore);
   }
 
   // 2. Same empty-collision non-air block (pressure plate): fast path skips DDA.
   world.setBlock(Pos{2, 65, 2},
                  Blocks::LIGHT_WEIGHTED_PRESSURE_PLATE.defaultState(), 18);
   {
-    const auto clipsBefore = world.clipCalls;
+    const auto clipsBefore = world.diagnostics().clipCalls;
     assert(a->hasLineOfSight(world, *b));
-    assert(world.clipCalls == clipsBefore);
+    assert(world.diagnostics().clipCalls == clipsBefore);
   }
   world.setBlock(Pos{2, 65, 2}, Blocks::AIR.defaultState(), 18);
 
@@ -373,9 +374,9 @@ void testHasLineOfSightFastPathParity() {
   a->setPos({3.5, 64.0, 3.5});
   b->setPos({3.5, 64.0, 3.5});
   {
-    const auto clipsBefore = world.clipCalls;
+    const auto clipsBefore = world.diagnostics().clipCalls;
     assert(a->hasLineOfSight(world, *b));
-    assert(world.clipCalls == clipsBefore);
+    assert(world.diagnostics().clipCalls == clipsBefore);
   }
   world.setBlock(Pos{3, 65, 3}, Blocks::STONE.defaultState(), 18);
   checkParity({3.5, 64.0, 3.5}, {3.5, 64.0, 3.5});
@@ -386,9 +387,9 @@ void testHasLineOfSightFastPathParity() {
   a->setPos({0.5, 64.0, 0.5});
   b->setPos({130.5, 64.0, 0.5});
   {
-    const auto clipsBefore = world.clipCalls;
+    const auto clipsBefore = world.diagnostics().clipCalls;
     assert(!a->hasLineOfSight(world, *b));
-    assert(world.clipCalls == clipsBefore);
+    assert(world.diagnostics().clipCalls == clipsBefore);
   }
 }
 

@@ -37,9 +37,10 @@ void World::registerBlockEntityForTicking(
     return;
   }
   if (desc.hasGenericTicker() && desc.tickServer) {
-    auto &target = tickingGenericBlockEntities_
-                       ? pendingGenericBlockEntityTickers_
-                       : genericBlockEntityTickers;
+    auto &tickers = blockEntityTickers();
+    auto &target = tickers.tickingGenericBlockEntities_
+                       ? tickers.pendingGenericBlockEntityTickers_
+                       : tickers.genericBlockEntityTickers;
     target.push_back(
         GenericBlockEntityTicker{entity, entity->pos, desc.tickServer});
   }
@@ -143,15 +144,16 @@ void World::removeBlockEntity(Pos pos) {
     }
   }
   if (!removedDesc) {
-    if (auto pit = pistonTickerSlots.find(pos);
-        pit != pistonTickerSlots.end()) {
+    auto &tickers = blockEntityTickers();
+    if (auto pit = tickers.pistonTickerSlots.find(pos);
+        pit != tickers.pistonTickerSlots.end()) {
       pit->second->removed = true;
-      pistonTickerSlots.erase(pit);
+      tickers.pistonTickerSlots.erase(pit);
     }
-    if (auto cit = containerTickerSlots.find(pos);
-        cit != containerTickerSlots.end()) {
+    if (auto cit = tickers.containerTickerSlots.find(pos);
+        cit != tickers.containerTickerSlots.end()) {
       cit->second->removed = true;
-      containerTickerSlots.erase(cit);
+      tickers.containerTickerSlots.erase(cit);
     }
   }
   if (removedDesc && removedDesc->notifyMutation)
@@ -193,24 +195,26 @@ void World::notifyBlockEntityUpdate(Pos pos) {
 }
 
 void World::tickGenericBlockEntities() {
-  if (!pendingGenericBlockEntityTickers_.empty()) {
-    genericBlockEntityTickers.reserve(genericBlockEntityTickers.size() +
-                                      pendingGenericBlockEntityTickers_.size());
-    for (auto &entry : pendingGenericBlockEntityTickers_)
-      genericBlockEntityTickers.push_back(std::move(entry));
-    pendingGenericBlockEntityTickers_.clear();
+  auto &tickers = blockEntityTickers();
+  if (!tickers.pendingGenericBlockEntityTickers_.empty()) {
+    tickers.genericBlockEntityTickers.reserve(
+        tickers.genericBlockEntityTickers.size() +
+        tickers.pendingGenericBlockEntityTickers_.size());
+    for (auto &entry : tickers.pendingGenericBlockEntityTickers_)
+      tickers.genericBlockEntityTickers.push_back(std::move(entry));
+    tickers.pendingGenericBlockEntityTickers_.clear();
   }
-  if (genericBlockEntityTickers.empty())
+  if (tickers.genericBlockEntityTickers.empty())
     return;
   struct PassGuard {
     bool &flag;
     explicit PassGuard(bool &value) : flag(value) { flag = true; }
     ~PassGuard() { flag = false; }
-  } guard{tickingGenericBlockEntities_};
+  } guard{tickers.tickingGenericBlockEntities_};
 
-  const std::size_t count = genericBlockEntityTickers.size();
+  const std::size_t count = tickers.genericBlockEntityTickers.size();
   for (std::size_t i = 0; i < count; ++i) {
-    GenericBlockEntityTicker &entry = genericBlockEntityTickers[i];
+    GenericBlockEntityTicker &entry = tickers.genericBlockEntityTickers[i];
     std::shared_ptr<BlockEntity> be = entry.entity.lock();
     if (!be || be->removed || !entry.tickServer) {
       entry.entity.reset();
@@ -225,14 +229,28 @@ void World::tickGenericBlockEntities() {
       entry.entity.reset();
   }
   std::size_t kept = 0;
-  for (std::size_t i = 0; i < genericBlockEntityTickers.size(); ++i) {
-    if (genericBlockEntityTickers[i].entity.expired())
+  for (std::size_t i = 0; i < tickers.genericBlockEntityTickers.size(); ++i) {
+    if (tickers.genericBlockEntityTickers[i].entity.expired())
       continue;
     if (kept != i)
-      genericBlockEntityTickers[kept] = std::move(genericBlockEntityTickers[i]);
+      tickers.genericBlockEntityTickers[kept] =
+          std::move(tickers.genericBlockEntityTickers[i]);
     ++kept;
   }
-  genericBlockEntityTickers.resize(kept);
+  tickers.genericBlockEntityTickers.resize(kept);
+}
+
+std::size_t World::pistonEntityCount() const noexcept {
+  return blockEntityTickers().pistonTickerSlots.size();
+}
+bool World::hasMovingPistons() const noexcept {
+  return !blockEntityTickers().pistonTickerSlots.empty();
+}
+std::size_t World::pistonTickerCount() const {
+  return blockEntityTickers().pistonTickers.size();
+}
+std::size_t World::pendingPistonTickerCount() const {
+  return blockEntityTickers().pendingPistonTickers.size();
 }
 
 std::shared_ptr<PistonMovingBlockEntity>
@@ -274,33 +292,38 @@ void World::removePistonEntity(Pos pos, bool notify) {
   // removeBlockEntityTicker: rebind the ticker to nothing. The list slot stays
   // until sweepPistonTickers(), and it keeps owning the entity until then, so
   // a pass that already referenced it cannot see it freed.
-  if (auto it = pistonTickerSlots.find(pos); it != pistonTickerSlots.end()) {
+  auto &tickers = blockEntityTickers();
+  if (auto it = tickers.pistonTickerSlots.find(pos);
+      it != tickers.pistonTickerSlots.end()) {
     it->second->removed = true;
-    pistonTickerSlots.erase(it);
+    tickers.pistonTickerSlots.erase(it);
   }
   if (notify && observers().pistonEntityMutationObserver)
     observers().pistonEntityMutationObserver(pos);
 }
 void World::mergePendingPistonTickers() {
-  if (pendingPistonTickers.empty())
+  auto &tickers = blockEntityTickers();
+  if (tickers.pendingPistonTickers.empty())
     return;
-  pistonTickers.reserve(pistonTickers.size() + pendingPistonTickers.size());
-  for (auto &slot : pendingPistonTickers)
-    pistonTickers.push_back(std::move(slot));
-  pendingPistonTickers.clear();
+  tickers.pistonTickers.reserve(tickers.pistonTickers.size() +
+                                tickers.pendingPistonTickers.size());
+  for (auto &slot : tickers.pendingPistonTickers)
+    tickers.pistonTickers.push_back(std::move(slot));
+  tickers.pendingPistonTickers.clear();
 }
 void World::sweepPistonTickers() {
   // Level.tickBlockEntities' iterator.remove(), as one compaction: surviving
   // tickers keep their relative registration order.
+  auto &tickers = blockEntityTickers();
   std::size_t kept = 0;
-  for (std::size_t i = 0; i < pistonTickers.size(); ++i) {
-    if (pistonTickers[i]->removed)
+  for (std::size_t i = 0; i < tickers.pistonTickers.size(); ++i) {
+    if (tickers.pistonTickers[i]->removed)
       continue;
     if (kept != i)
-      pistonTickers[kept] = std::move(pistonTickers[i]);
+      tickers.pistonTickers[kept] = std::move(tickers.pistonTickers[i]);
     ++kept;
   }
-  pistonTickers.resize(kept);
+  tickers.pistonTickers.resize(kept);
 }
 
 void World::setContainerEntity(Pos pos,
@@ -341,7 +364,9 @@ void World::registerContainerTicker(
     Pos pos, std::shared_ptr<ContainerBlockEntity> entity) {
   if (!entity)
     return;
-  if (auto it = containerTickerSlots.find(pos); it != containerTickerSlots.end()) {
+  auto &tickers = blockEntityTickers();
+  if (auto it = tickers.containerTickerSlots.find(pos);
+      it != tickers.containerTickerSlots.end()) {
     it->second->entity = std::move(entity);
     it->second->sleepMode = ContainerSleepMode::Active;
     it->second->removed = false;
@@ -351,8 +376,9 @@ void World::registerContainerTicker(
   slot->pos = pos;
   slot->entity = std::move(entity);
   ContainerTickerSlot *raw = slot.get();
-  containerTickerSlots[pos] = raw;
-  (tickingContainerBlockEntities ? pendingContainerTickers : containerTickers)
+  tickers.containerTickerSlots[pos] = raw;
+  (tickers.tickingContainerBlockEntities ? tickers.pendingContainerTickers
+                                         : tickers.containerTickers)
       .push_back(std::move(slot));
 }
 
@@ -388,9 +414,11 @@ void World::removeContainerEntity(Pos pos, bool dropContents, bool notify) {
       desc.notifyMutation(*this, pos);
     return;
   }
-  if (auto it = containerTickerSlots.find(pos); it != containerTickerSlots.end()) {
+  auto &tickers = blockEntityTickers();
+  if (auto it = tickers.containerTickerSlots.find(pos);
+      it != tickers.containerTickerSlots.end()) {
     it->second->removed = true;
-    containerTickerSlots.erase(it);
+    tickers.containerTickerSlots.erase(it);
   }
 }
 
@@ -408,32 +436,34 @@ std::shared_ptr<ContainerBlockEntity> World::containerEntity(Pos pos) const {
 }
 
 void World::mergePendingContainerTickers() {
-  if (pendingContainerTickers.empty())
+  auto &tickers = blockEntityTickers();
+  if (tickers.pendingContainerTickers.empty())
     return;
-  containerTickers.reserve(containerTickers.size() +
-                           pendingContainerTickers.size());
-  for (auto &slot : pendingContainerTickers)
-    containerTickers.push_back(std::move(slot));
-  pendingContainerTickers.clear();
+  tickers.containerTickers.reserve(tickers.containerTickers.size() +
+                                   tickers.pendingContainerTickers.size());
+  for (auto &slot : tickers.pendingContainerTickers)
+    tickers.containerTickers.push_back(std::move(slot));
+  tickers.pendingContainerTickers.clear();
 }
 
 void World::sweepContainerTickers() {
+  auto &tickers = blockEntityTickers();
   std::size_t kept = 0;
-  for (std::size_t i = 0; i < containerTickers.size(); ++i) {
-    if (containerTickers[i]->removed)
+  for (std::size_t i = 0; i < tickers.containerTickers.size(); ++i) {
+    if (tickers.containerTickers[i]->removed)
       continue;
     if (kept != i)
-      containerTickers[kept] = std::move(containerTickers[i]);
+      tickers.containerTickers[kept] = std::move(tickers.containerTickers[i]);
     ++kept;
   }
-  containerTickers.resize(kept);
+  tickers.containerTickers.resize(kept);
 }
 
 void World::watchHopperBlock(Pos pos,
                              const std::shared_ptr<HopperBlockEntity> &hopper) {
   if (!hopper)
     return;
-  auto &list = hopperBlockWatchersByPos_[pos];
+  auto &list = blockEntityTickers().hopperBlockWatchersByPos_[pos];
   for (const auto &w : list) {
     if (w.lock().get() == hopper.get())
       return;
@@ -446,7 +476,7 @@ void World::watchHopperItemSection(
     const std::shared_ptr<HopperBlockEntity> &hopper) {
   if (!hopper)
     return;
-  auto &list = hopperItemWatchersBySection_[sectionKey];
+  auto &list = blockEntityTickers().hopperItemWatchersBySection_[sectionKey];
   for (const auto &w : list) {
     if (w.lock().get() == hopper.get())
       return;
@@ -455,11 +485,12 @@ void World::watchHopperItemSection(
 }
 
 void World::wakeHopperBlockWatchers(Pos pos) {
-  auto it = hopperBlockWatchersByPos_.find(pos);
-  if (it == hopperBlockWatchersByPos_.end())
+  auto &watchersByPos = blockEntityTickers().hopperBlockWatchersByPos_;
+  auto it = watchersByPos.find(pos);
+  if (it == watchersByPos.end())
     return;
   auto watchers = std::move(it->second);
-  hopperBlockWatchersByPos_.erase(pos);
+  watchersByPos.erase(pos);
   for (const auto &weak : watchers) {
     if (auto h = weak.lock()) {
       if (!h->removed)
@@ -475,11 +506,12 @@ void World::wakeHopperItemWatchers(Vec3 pos) {
   const std::uint64_t key = (static_cast<std::uint64_t>(sx) & 0x3FFFFFFull) << 38 |
                             (static_cast<std::uint64_t>(sz) & 0x3FFFFFFull) << 12 |
                             (static_cast<std::uint64_t>(sy) & 0xFFFull);
-  auto it = hopperItemWatchersBySection_.find(key);
-  if (it == hopperItemWatchersBySection_.end())
+  auto &watchersBySection = blockEntityTickers().hopperItemWatchersBySection_;
+  auto it = watchersBySection.find(key);
+  if (it == watchersBySection.end())
     return;
   auto watchers = std::move(it->second);
-  hopperItemWatchersBySection_.erase(key);
+  watchersBySection.erase(key);
   for (const auto &weak : watchers) {
     if (auto h = weak.lock()) {
       if (!h->removed)
@@ -545,8 +577,8 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
           if (remaining == 0 || startY < minY_)
             return firstAvailable;
 
-          HeightmapScanStats *stats =
-              heightmapScanStats.enabled ? &heightmapScanStats : nullptr;
+          auto &hmStats = diagnostics().heightmapScanStats;
+          HeightmapScanStats *stats = hmStats.enabled ? &hmStats : nullptr;
           if (stats)
             ++stats->scans;
           const int column = ((localZ & 15) << 4) | (localX & 15);
@@ -750,111 +782,149 @@ void World::affectNeighborsAfterRemoval(Pos p, const BlockState &state,
                                         bool movedByPiston) {
   state.block().affectNeighborsAfterRemoval(*this, p, state, movedByPiston);
 }
+struct NeighborUpdater {
+  struct Update {
+    enum class Kind { Simple, Full, Multi, Shape } kind;
+    Pos pos;
+    // 更新队列条目仅保存源方块的轻量身份句柄（`BlockRef`），而非持有字符串拷贝。
+    BlockRef source;
+    std::optional<Direction> skip;
+    int index = 0;
+    Direction direction = Direction::Down;
+    BlockState neighbor;
+    BlockState capturedState;
+    bool movedByPiston = false;
+    Pos neighborPos;
+    int flags = 0, limit = 0;
+  };
+  int maxUpdates = 0;
+  int updateCount = 0;
+  std::vector<Update> stack, added;
+
+  void enqueue(World &world, Update u) {
+    const bool running = updateCount > 0;
+    const bool tooMany = maxUpdates >= 0 && updateCount >= maxUpdates;
+    ++updateCount;
+    if (!tooMany) {
+      if (running)
+        added.push_back(std::move(u));
+      else
+        stack.push_back(std::move(u));
+    } else if (updateCount - 1 == maxUpdates) {
+      world.log.push_back({"neighbor_update_limit", u.pos, ""});
+    }
+    if (!running)
+      runUpdates(world);
+  }
+
+  void runUpdates(World &world) {
+    try {
+      while (!stack.empty() || !added.empty()) {
+        for (auto it = added.rbegin(); it != added.rend(); ++it)
+          stack.push_back(std::move(*it));
+        added.clear();
+        while (added.empty()) {
+          const bool more = runNext(world, stack.back());
+          if (!more) {
+            stack.pop_back();
+            break;
+          }
+        }
+      }
+    } catch (...) {
+      stack.clear();
+      added.clear();
+      updateCount = 0;
+      throw;
+    }
+    stack.clear();
+    added.clear();
+    updateCount = 0;
+  }
+
+  bool runNext(World &world, Update &u) {
+    if (u.kind == Update::Kind::Simple) {
+      world.executeNeighbor(u.pos, world.getBlock(u.pos), u.source, false);
+      return false;
+    }
+    if (u.kind == Update::Kind::Full) {
+      world.executeNeighbor(u.pos, u.capturedState, u.source,
+                            u.movedByPiston);
+      return false;
+    }
+    if (u.kind == Update::Kind::Multi) {
+      while (u.index < 6 && u.skip && neighborOrder[u.index] == *u.skip)
+        ++u.index;
+      if (u.index >= 6)
+        return false;
+      const auto p = u.pos.relative(neighborOrder[u.index++]);
+      auto src = u.source;
+      while (u.index < 6 && u.skip && neighborOrder[u.index] == *u.skip)
+        ++u.index;
+      const bool more = u.index < 6;
+      world.executeNeighbor(p, world.getBlock(p), src, false);
+      return more;
+    }
+    const auto state = world.getBlock(u.pos);
+    if (world.traceUpdates)
+      world.log.push_back({"shape", u.pos, directionName(u.direction)});
+    const auto next = world.updateShapeState(u.pos, state, u.direction,
+                                             u.neighborPos, u.neighbor);
+    world.updateOrDestroy(u.pos, state, next, u.flags, u.limit);
+    return false;
+  }
+};
+
+void World::NeighborUpdaterDeleter::operator()(
+    NeighborUpdater *p) const noexcept {
+  delete p;
+}
+
+std::unique_ptr<NeighborUpdater, World::NeighborUpdaterDeleter>
+World::makeNeighborUpdater(int maxUpdates) {
+  auto updater = std::unique_ptr<NeighborUpdater, NeighborUpdaterDeleter>(
+      new NeighborUpdater{});
+  updater->maxUpdates = maxUpdates;
+  return updater;
+}
+
 void World::neighborChanged(Pos p, const BlockRef &source) {
-  Update u{};
-  u.kind = Update::Kind::Simple;
+  NeighborUpdater::Update u{};
+  u.kind = NeighborUpdater::Update::Kind::Simple;
   u.pos = p;
   u.source = source;
-  enqueue(std::move(u));
+  neighborUpdater_->enqueue(*this, std::move(u));
 }
 void World::neighborChanged(const BlockState &state, Pos p,
                             const BlockRef &source, bool movedByPiston) {
-  Update u{};
-  u.kind = Update::Kind::Full;
+  NeighborUpdater::Update u{};
+  u.kind = NeighborUpdater::Update::Kind::Full;
   u.pos = p;
   u.source = source;
   u.capturedState = state;
   u.movedByPiston = movedByPiston;
-  enqueue(std::move(u));
+  neighborUpdater_->enqueue(*this, std::move(u));
 }
 void World::updateNeighborsAt(Pos p, const BlockRef &source,
                               std::optional<Direction> skip) {
-  Update u{};
-  u.kind = Update::Kind::Multi;
+  NeighborUpdater::Update u{};
+  u.kind = NeighborUpdater::Update::Kind::Multi;
   u.pos = p;
   u.source = source;
   u.skip = skip;
-  enqueue(std::move(u));
+  neighborUpdater_->enqueue(*this, std::move(u));
 }
 void World::shapeUpdate(Pos p, Direction d, Pos neighborPos,
                         const BlockState &neighbor, int flags, int limit) {
-  Update u{};
-  u.kind = Update::Kind::Shape;
+  NeighborUpdater::Update u{};
+  u.kind = NeighborUpdater::Update::Kind::Shape;
   u.pos = p;
   u.direction = d;
   u.neighborPos = neighborPos;
   u.neighbor = neighbor;
   u.flags = flags;
   u.limit = limit;
-  enqueue(std::move(u));
-}
-void World::enqueue(Update u) {
-  bool running = updateCount_ > 0;
-  bool tooMany = maxUpdates_ >= 0 && updateCount_ >= maxUpdates_;
-  ++updateCount_;
-  if (!tooMany) {
-    if (running)
-      added_.push_back(std::move(u));
-    else
-      stack_.push_back(std::move(u));
-  } else if (updateCount_ - 1 == maxUpdates_)
-    log.push_back({"neighbor_update_limit", u.pos, ""});
-  if (!running)
-    runUpdates();
-}
-void World::runUpdates() {
-  try {
-    while (!stack_.empty() || !added_.empty()) {
-      for (auto it = added_.rbegin(); it != added_.rend(); ++it)
-        stack_.push_back(std::move(*it));
-      added_.clear();
-      while (added_.empty()) {
-        bool more = runNext(stack_.back());
-        if (!more) {
-          stack_.pop_back();
-          break;
-        }
-      }
-    }
-  } catch (...) {
-    stack_.clear();
-    added_.clear();
-    updateCount_ = 0;
-    throw;
-  }
-  stack_.clear();
-  added_.clear();
-  updateCount_ = 0;
-}
-bool World::runNext(Update &u) {
-  if (u.kind == Update::Kind::Simple) {
-    executeNeighbor(u.pos, getBlock(u.pos), u.source, false);
-    return false;
-  }
-  if (u.kind == Update::Kind::Full) {
-    executeNeighbor(u.pos, u.capturedState, u.source, u.movedByPiston);
-    return false;
-  }
-  if (u.kind == Update::Kind::Multi) {
-    while (u.index < 6 && u.skip && neighborOrder[u.index] == *u.skip)
-      ++u.index;
-    if (u.index >= 6)
-      return false;
-    auto p = u.pos.relative(neighborOrder[u.index++]);
-    auto src = u.source;
-    while (u.index < 6 && u.skip && neighborOrder[u.index] == *u.skip)
-      ++u.index;
-    bool more = u.index < 6;
-    executeNeighbor(p, getBlock(p), src, false);
-    return more;
-  }
-  auto state = getBlock(u.pos);
-  if (traceUpdates)
-    log.push_back({"shape", u.pos, directionName(u.direction)});
-  auto next =
-      updateShapeState(u.pos, state, u.direction, u.neighborPos, u.neighbor);
-  updateOrDestroy(u.pos, state, next, u.flags, u.limit);
-  return false;
+  neighborUpdater_->enqueue(*this, std::move(u));
 }
 void World::executeNeighbor(Pos p, const BlockState &state,
                             const BlockRef &source, bool movedByPiston) {

@@ -3,6 +3,7 @@
 #include "redstone/world/fluid/fluid.hpp"
 #include "redstone/world/fluid/fluid_flow.hpp"
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/levelgen/proto_chunk.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/living_entity.hpp"
@@ -307,8 +308,8 @@ void explosionGridMatchesSlowPath() {
       for (int y = 58; y <= 68; ++y)
         for (int z = 0; z <= 16; ++z)
           result.blocks.push_back(world.getBlock({x, y, z}).id());
-    result.destroyed = world.explosionStats.destroyed;
-    result.probes = world.explosionStats.probes;
+    result.destroyed = world.diagnostics().explosionStats.destroyed;
+    result.probes = world.diagnostics().explosionStats.probes;
     result.health = victim->health();
     return result;
   };

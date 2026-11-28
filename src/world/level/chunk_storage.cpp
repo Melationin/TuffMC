@@ -80,12 +80,17 @@ World::World(int minY, int maxY, int maxNeighborUpdates)
     : randomSequences_(std::make_shared<RandomSequences>()),
       chunkMap_(std::make_unique<ChunkMap>(this)),
       observers_(std::make_unique<WorldObservers>()),
+      customSpawners_(std::make_unique<worldgen::CustomSpawnerSet>()),
       entityManager_(std::make_unique<EntitySectionManager>(this)), minY_(minY),
-      maxY_(maxY), maxUpdates_(maxNeighborUpdates),
+      maxY_(maxY),
       tickQueue_(std::make_unique<BlockTickQueue>()),
       fluidTickQueue_(std::make_unique<FluidTickQueue>()),
+      cleanup_(std::make_unique<CleanupRegistryHandle>()),
       poiStorage_(std::make_unique<PoiStorage>(minY, maxY)),
-      blockEventQueue_(std::make_unique<BlockEventQueue>()) {
+      blockEventQueue_(std::make_unique<BlockEventQueue>()),
+      neighborUpdater_(makeNeighborUpdater(maxNeighborUpdates)),
+      diagnostics_(std::make_unique<WorldDiagnostics>()),
+      blockEntityTickers_(std::make_unique<BlockEntityTickManager>()) {
   // Chunk section storage is a fixed inline array; reject a taller dimension
   // instead of silently truncating sections or indexing out of bounds.
   if (sectionCount() > kSectionCapacity)
@@ -94,7 +99,7 @@ World::World(int minY, int maxY, int maxNeighborUpdates)
   dimension_.minY = minY;
   dimension_.height = maxY - minY;
   dimension_.logicalHeight = dimension_.height;
-  cleanup_.manager = std::make_shared<PeriodicCleanupManager>();
+  cleanup_->manager = std::make_shared<PeriodicCleanupManager>();
   registerTickCleanupTasks();
 }
 
@@ -131,19 +136,19 @@ void World::CleanupRegistryHandle::unregisterAll() {
 }
 
 void World::registerTickCleanupTasks() {
-  if (!cleanup_.manager)
+  if (!cleanup_ || !cleanup_->manager)
     return;
-  if (cleanup_.blockTickTaskId == 0 && tickQueue_) {
+  if (cleanup_->blockTickTaskId == 0 && tickQueue_) {
     BlockTickQueue *queue = tickQueue_.get();
-    cleanup_.blockTickTaskId = cleanup_.manager->registerTask(
+    cleanup_->blockTickTaskId = cleanup_->manager->registerTask(
         "block_ticks", [queue](CleanupExecutionGate::Lease &) {
           queue->compactContainers();
           return true;
         });
   }
-  if (cleanup_.fluidTickTaskId == 0 && fluidTickQueue_) {
+  if (cleanup_->fluidTickTaskId == 0 && fluidTickQueue_) {
     FluidTickQueue *queue = fluidTickQueue_.get();
-    cleanup_.fluidTickTaskId = cleanup_.manager->registerTask(
+    cleanup_->fluidTickTaskId = cleanup_->manager->registerTask(
         "fluid_ticks", [queue](CleanupExecutionGate::Lease &) {
           queue->compactContainers();
           return true;
@@ -152,10 +157,11 @@ void World::registerTickCleanupTasks() {
 }
 
 void World::registerLightCleanupTask() {
-  if (!cleanup_.manager || !lightService_ || cleanup_.lightTaskId != 0)
+  if (!cleanup_ || !cleanup_->manager || !lightService_ ||
+      cleanup_->lightTaskId != 0)
     return;
   LightService *service = lightService_.get();
-  cleanup_.lightTaskId = cleanup_.manager->registerTask(
+  cleanup_->lightTaskId = cleanup_->manager->registerTask(
       "light_task_queues",
       [service](CleanupExecutionGate::Lease &lease) {
         if (!service->needsTaskQueueCompact())
@@ -165,20 +171,25 @@ void World::registerLightCleanupTask() {
 }
 
 void World::unregisterLightCleanupTask() {
-  if (cleanup_.manager && cleanup_.lightTaskId != 0) {
-    cleanup_.manager->unregisterTask(cleanup_.lightTaskId);
-    cleanup_.lightTaskId = 0;
+  if (cleanup_ && cleanup_->manager && cleanup_->lightTaskId != 0) {
+    cleanup_->manager->unregisterTask(cleanup_->lightTaskId);
+    cleanup_->lightTaskId = 0;
   }
 }
 
 void World::setCleanupManager(std::shared_ptr<PeriodicCleanupManager> manager,
                               bool autoAdvance) {
-  cleanup_.unregisterAll();
-  cleanup_.manager =
+  cleanup_->unregisterAll();
+  cleanup_->manager =
       manager ? std::move(manager) : std::make_shared<PeriodicCleanupManager>();
-  cleanup_.autoAdvance = autoAdvance;
+  cleanup_->autoAdvance = autoAdvance;
   registerTickCleanupTasks();
   registerLightCleanupTask();
+}
+
+const std::shared_ptr<PeriodicCleanupManager> &
+World::cleanupManager() const noexcept {
+  return cleanup_->manager;
 }
 
 World::World(DimensionTypeSpec dimension, int maxNeighborUpdates,
@@ -218,7 +229,8 @@ void World::setDimension(DimensionTypeSpec dimension,
 }
 World::~World() {
   disableLighting();
-  cleanup_.unregisterAll();
+  if (cleanup_)
+    cleanup_->unregisterAll();
   if (chunkMap_)
     chunkMap_->disableWorldGen();
   chunkMap_.reset();
@@ -227,31 +239,10 @@ World::~World() {
 World::World(World &&other) noexcept
     : log(std::move(other.log)),
       minecartImprovements(other.minecartImprovements),
-      heightmapScanStats(other.heightmapScanStats),
-      genericBlockEntityTickers(std::move(other.genericBlockEntityTickers)),
-      pendingGenericBlockEntityTickers_(
-          std::move(other.pendingGenericBlockEntityTickers_)),
-      tickingGenericBlockEntities_(other.tickingGenericBlockEntities_),
-      pistonTickerSlots(std::move(other.pistonTickerSlots)),
-      pistonTickers(std::move(other.pistonTickers)),
-      pendingPistonTickers(std::move(other.pendingPistonTickers)),
-      tickingPistonBlockEntities(other.tickingPistonBlockEntities),
-      containerTickStats(other.containerTickStats),
-      containerTickerSlots(std::move(other.containerTickerSlots)),
-      containerTickers(std::move(other.containerTickers)),
-      pendingContainerTickers(std::move(other.pendingContainerTickers)),
-      tickingContainerBlockEntities(other.tickingContainerBlockEntities),
-      currentContainerTickerIndex_(other.currentContainerTickerIndex_),
-      hopperItemWatchersBySection_(
-          std::move(other.hopperItemWatchersBySection_)),
-      hopperBlockWatchersByPos_(std::move(other.hopperBlockWatchersByPos_)),
       entities(std::move(other.entities)),
       nextEntityId(other.nextEntityId),
       random(std::move(other.random)),
       seed(other.seed),
-      explosionStats(other.explosionStats),
-      clipCalls(other.clipCalls),
-      clipCells(other.clipCells),
       disableExplosionGrid(other.disableExplosionGrid),
       pistonNoClip(other.pistonNoClip),
       rules(other.rules),
@@ -269,8 +260,6 @@ World::World(World &&other) noexcept
       surfaceSlimeSpawnChance(other.surfaceSlimeSpawnChance),
       customSpawnersEnabled(other.customSpawnersEnabled),
       spawnRegistries(other.spawnRegistries),
-      naturalSpawnStats(other.naturalSpawnStats),
-      randomTickStats(other.randomTickStats),
       blockTags_(std::move(other.blockTags_)),
       blockTagRevision_(other.blockTagRevision_),
       lootTables_(std::move(other.lootTables_)),
@@ -286,12 +275,11 @@ World::World(World &&other) noexcept
       weather_(other.weather_),
       observers_(std::move(other.observers_)),
       randValue_(other.randValue_),
+      customSpawners_(std::move(other.customSpawners_)),
       entityManager_(std::move(other.entityManager_)),
       playerGrid_(std::move(other.playerGrid_)),
       minY_(other.minY_),
       maxY_(other.maxY_),
-      maxUpdates_(other.maxUpdates_),
-      updateCount_(other.updateCount_),
       dimension_(std::move(other.dimension_)),
       dimensionId_(std::move(other.dimensionId_)),
       worldSpawnDimension_(std::move(other.worldSpawnDimension_)),
@@ -302,8 +290,6 @@ World::World(World &&other) noexcept
       time_(other.time_),
       dayTime_(other.dayTime_),
       subTickCount_(other.subTickCount_),
-      stack_(std::move(other.stack_)),
-      added_(std::move(other.added_)),
       tickQueue_(std::move(other.tickQueue_)),
       fluidTickQueue_(std::move(other.fluidTickQueue_)),
       lightService_(std::move(other.lightService_)),
@@ -319,6 +305,9 @@ World::World(World &&other) noexcept
       pendingLightChunkKeys_(std::move(other.pendingLightChunkKeys_)),
       blockEventQueue_(std::move(other.blockEventQueue_)),
       blockEventsToReschedule_(std::move(other.blockEventsToReschedule_)),
+      neighborUpdater_(std::move(other.neighborUpdater_)),
+      diagnostics_(std::move(other.diagnostics_)),
+      blockEntityTickers_(std::move(other.blockEntityTickers_)),
       explosionWorkspace_(std::move(other.explosionWorkspace_)) {
   if (chunkMap_)
     chunkMap_->rebindWorld(this);
@@ -330,7 +319,8 @@ World &World::operator=(World &&other) noexcept {
   if (this == &other)
     return *this;
   disableLighting();
-  cleanup_.unregisterAll();
+  if (cleanup_)
+    cleanup_->unregisterAll();
   if (chunkMap_)
     chunkMap_->disableWorldGen();
   this->~World();
@@ -778,51 +768,6 @@ bool World::removeManagedChunk(int x, int z, std::string &error,
   return true;
 }
 
-void World::addRandomTickingChunk(Chunk &chunk, std::uint64_t key) {
-  if (chunk.randomTickIndex != Chunk::kInvalidRandomTickIndex)
-    return;
-  chunk.randomTickIndex = static_cast<std::uint32_t>(randomTickingChunks_.size());
-  const int chunkX = static_cast<int>(static_cast<std::int32_t>(key >> 32));
-  const int chunkZ =
-      static_cast<int>(static_cast<std::int32_t>(key & 0xffffffffu));
-  randomTickingChunks_.push_back(TickingChunkEntry{key, &chunk, chunkX, chunkZ});
-  randomTickingDirty_ = true;
-}
-
-void World::removeRandomTickingChunk(Chunk &chunk) {
-  const std::uint32_t idx = chunk.randomTickIndex;
-  if (idx == Chunk::kInvalidRandomTickIndex)
-    return;
-  const std::size_t lastIdx = randomTickingChunks_.size() - 1;
-  if (idx != lastIdx) {
-    TickingChunkEntry moved = randomTickingChunks_[lastIdx];
-    randomTickingChunks_[idx] = moved;
-    moved.chunk->randomTickIndex = idx;
-    randomTickingDirty_ = true;
-  }
-  randomTickingChunks_.pop_back();
-  chunk.randomTickIndex = Chunk::kInvalidRandomTickIndex;
-}
-
-void World::updateChunkRandomTickMask(Chunk &chunk, std::uint64_t key,
-                                      int sectionIdx, bool sectionTicking) {
-  if (sectionIdx < 0 || sectionIdx >= kSectionCapacity)
-    return;
-  const std::uint32_t bit = std::uint32_t{1} << sectionIdx;
-  const std::uint32_t prevMask = chunk.randomTickingSectionMask;
-  const std::uint32_t nextMask =
-      sectionTicking ? (prevMask | bit) : (prevMask & ~bit);
-  if (nextMask == prevMask)
-    return;
-  chunk.randomTickingSectionMask = nextMask;
-  if (!chunk.loaded)
-    return;
-  if (prevMask == 0 && nextMask != 0)
-    addRandomTickingChunk(chunk, key);
-  else if (prevMask != 0 && nextMask == 0)
-    removeRandomTickingChunk(chunk);
-}
-
 void World::loadChunk(int x, int z, bool registerLight,
                       std::uint64_t lightEpoch) {
   const auto key = chunkKey(x, z);
@@ -1262,50 +1207,6 @@ ChunkSnapshot World::snapshotChunk(int chunkX, int chunkZ) const {
             [](const ChunkBlockEntitySnapshot &a,
                const ChunkBlockEntitySnapshot &b) { return a.pos < b.pos; });
   return snapshot;
-}
-
-std::string_view World::getNoiseBiome(int quartX, int quartY, int quartZ) const {
-  const int chunkX = quartX >> 2;
-  const int chunkZ = quartZ >> 2;
-  const Chunk *chunk = chunkAtCached(chunkX, chunkZ);
-  if (!chunk)
-    return "minecraft:plains";
-  const int minQuartY = minY_ >= 0 ? (minY_ / 4) : ((minY_ - 3) / 4);
-  const int maxQuartY = (maxY_ >= 0 ? (maxY_ / 4) : ((maxY_ - 3) / 4)) - 1;
-  const int clampedY = std::clamp(quartY, minQuartY, maxQuartY);
-  const int secIdx = sectionIndex(clampedY * 4);
-  if (secIdx < 0 || secIdx >= static_cast<int>(chunk->sections.size()))
-    return "minecraft:plains";
-  const auto &biomes = chunk->biomeSections[static_cast<std::size_t>(secIdx)];
-  if (!biomes || biomes->palette.empty())
-    return "minecraft:plains";
-  const int lqx = quartX & 3;
-  const int lqy = clampedY & 3;
-  const int lqz = quartZ & 3;
-  const std::uint8_t idx =
-      biomes->indices[static_cast<std::size_t>((lqy * 4 + lqz) * 4 + lqx)];
-  if (idx >= biomes->palette.size())
-    return "minecraft:plains";
-  return biomes->palette[idx];
-}
-
-std::string_view World::getBiome(Pos pos) const {
-  // 对应 `Level.getBiome(BlockPos)` -> `BiomeManager.getBiome`：以 8 角点抖动距离最小者
-  // 选取 `4x4x4` Quart 网格上的噪声群系，而不是直接取 `pos >> 2` 的那一格。
-  // 抖动种子由世界种子的 SHA-256 前 8 字节派生（原版 BiomeManager.obfuscateSeed）。
-  // 原版只在服务器启动时算一次（MinecraftServer.java:460），这里同样按种子缓存，
-  // 不再每次查询重算 SHA-256。
-  if (!biomeZoomSeedValid_ || biomeZoomSeedSource_ != seed) {
-    biomeZoomSeed_ = worldgen::BiomeManager::obfuscateSeed(
-        static_cast<std::int64_t>(seed));
-    biomeZoomSeedSource_ = seed;
-    biomeZoomSeedValid_ = true;
-  }
-  const worldgen::BiomeManager biomeManager(biomeZoomSeed_);
-  return biomeManager.getBiome(
-      pos.x, pos.y, pos.z, [this](int quartX, int quartY, int quartZ) {
-        return getNoiseBiome(quartX, quartY, quartZ);
-      });
 }
 
 void World::setSectionBiomes(int chunkX, int sectionY, int chunkZ,

@@ -3,6 +3,7 @@
 #include "redstone/world/light/service.hpp"
 #include "redstone/core/nbt.hpp"
 #include "redstone/world/level/server_worlds.hpp"
+#include "redstone/world/level/spawning/custom_spawners.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include <cassert>
 #include <chrono>

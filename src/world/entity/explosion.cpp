@@ -1,6 +1,7 @@
 #include "world/entity/internal.hpp"
 #include "redstone/world/block/random_tick.hpp"
 #include "redstone/world/chunk/local_section_cache.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
 namespace redstone {
@@ -428,7 +429,8 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
     explosionWorkspace_.reset(new ExplosionWorkspace());
   std::vector<Pos> &toBlow = explosionWorkspace_->targets;
   toBlow.clear();
-  ++explosionStats.explosions;
+  auto &stats = diagnostics().explosionStats;
+  ++stats.explosions;
   // Lithium-style direct-mapped cache: the ray shell samples the same block
   // positions many times, so the state/fluid/resistance lookup is memoised
   // instead of hitting the chunk map on every step. The table outlives a single
@@ -530,7 +532,7 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
               ExplosionWorkspace::CacheEntry &cached =
                   blockCache[(key * 0x9E3779B97F4A7C15ull) >> kBlockCacheShift];
               if (cached.generation != generation || cached.key != key) {
-                ++explosionStats.probes;
+                ++stats.probes;
                 const BlockSection *sec =
                     sectionCache.sectionAt(blockX, blockY, blockZ);
                 const bool loaded = (sec != nullptr);
@@ -581,7 +583,7 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
                 source->shouldBlockExplode(*this, pos,
                                            BlockState::fromId(prevStateId),
                                            static_cast<float>(remainingPower))) {
-              ++explosionStats.candidates;
+              ++stats.candidates;
               toBlow.push_back(pos);
             }
           }
@@ -642,7 +644,7 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
   // paying a tree node per ray step.
   std::sort(toBlow.begin(), toBlow.end());
   toBlow.erase(std::unique(toBlow.begin(), toBlow.end()), toBlow.end());
-  explosionStats.destroyed += toBlow.size();
+  stats.destroyed += toBlow.size();
   std::vector<ExplosionStack> stacks;
   ExplosionHitContext destroyCtx;
   destroyCtx.interaction = ExplosionBlockInteraction::Destroy;

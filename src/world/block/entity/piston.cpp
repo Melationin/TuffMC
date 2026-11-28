@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "redstone/world/level/block_entity_tickers.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
 namespace redstone {
@@ -600,14 +601,15 @@ void pistonTickBlockEntities(World &w) {
   // walk land in the pending list and first run on the next pass, so the list
   // being walked is never resized underneath us and registration order holds.
   w.mergePendingPistonTickers();
+  auto &tickers = w.blockEntityTickers();
   struct PassGuard {
     bool &flag;
     explicit PassGuard(bool &value) : flag(value) { flag = true; }
     ~PassGuard() { flag = false; }
-  } guard{w.tickingPistonBlockEntities};
-  const std::size_t count = w.pistonTickers.size();
+  } guard{tickers.tickingPistonBlockEntities};
+  const std::size_t count = tickers.pistonTickers.size();
   for (std::size_t i = 0; i < count; ++i) {
-    PistonTickerSlot &slot = *w.pistonTickers[i];
+    PistonTickerSlot &slot = *tickers.pistonTickers[i];
     if (slot.removed || !slot.entity)
       continue;
     // The slot owns the entity until the sweep, so a removal caused by this
@@ -679,9 +681,10 @@ void pistonForgetWorld(World &w) {
       }
     }
   }
-  w.pistonTickerSlots.clear();
-  w.pistonTickers.clear();
-  w.pendingPistonTickers.clear();
-  w.tickingPistonBlockEntities = false;
+  auto &tickers = w.blockEntityTickers();
+  tickers.pistonTickerSlots.clear();
+  tickers.pistonTickers.clear();
+  tickers.pendingPistonTickers.clear();
+  tickers.tickingPistonBlockEntities = false;
 }
 } // namespace redstone

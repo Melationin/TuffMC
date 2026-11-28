@@ -4,6 +4,7 @@
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/item/item.hpp"
+#include "redstone/world/level/block_entity_tickers.hpp"
 #include "redstone/world/level/engine.hpp"
 #ifdef REDSTONE_HAVE_PROTOCOL
 #include "redstone/network/session.hpp"
@@ -264,15 +265,16 @@ void testWorldLifecycleAndFlags256() {
 
   // genericBlockEntityTickers invocation and deactivation when removed = true.
   gGenericTickerCalls = 0;
-  world.genericBlockEntityTickers.push_back(World::GenericBlockEntityTicker{
-      fetchedUnknown, fetchedUnknown->pos, &testGenericTickerFn});
+  world.blockEntityTickers().genericBlockEntityTickers.push_back(
+      GenericBlockEntityTicker{fetchedUnknown, fetchedUnknown->pos,
+                               &testGenericTickerFn});
   world.tick();
   world.tick();
   assert(gGenericTickerCalls == 2);
   fetchedUnknown->removed = true;
   world.tick();
   assert(gGenericTickerCalls == 2);
-  assert(world.genericBlockEntityTickers.empty());
+  assert(world.blockEntityTickers().genericBlockEntityTickers.empty());
 }
 
 #ifdef REDSTONE_HAVE_PROTOCOL

@@ -1,4 +1,5 @@
 #include "redstone/world/level/spawning/natural_spawner.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
 #include "redstone/world/chunk/local_section_cache.hpp"
@@ -935,7 +936,7 @@ void NaturalSpawnScratch::clear() noexcept {
 // ===========================================================================
 void redstone::World::tickNaturalSpawning() {
   const auto startTime = std::chrono::steady_clock::now();
-  NaturalSpawnStats &stats = naturalSpawnStats;
+  NaturalSpawnStats &stats = diagnostics().naturalSpawnStats;
   ++stats.ticks;
   if (!hasNonSpectatorPlayers()) {
     ++stats.skippedNoPlayers;

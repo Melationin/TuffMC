@@ -3,6 +3,7 @@
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/player.hpp"
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -179,8 +180,8 @@ void testCreeperSwellExplodeAndDeflate() {
     }
     MOB_AI_CHECK(sawSwelling);
     MOB_AI_CHECK(exploded);
-    MOB_AI_CHECK(world.explosionStats.explosions >= 1);
-    MOB_AI_CHECK(world.explosionStats.destroyed >= 1);
+    MOB_AI_CHECK(world.diagnostics().explosionStats.explosions >= 1);
+    MOB_AI_CHECK(world.diagnostics().explosionStats.destroyed >= 1);
     MOB_AI_CHECK(player->health() < player->maxHealth());
   }
 

@@ -1,6 +1,10 @@
 #pragma once
 // 模拟引擎内部共享头文件：定义分区块计划刻队列（TickQueueOf / ChunkTicksOf）、开放寻址哈希容器、方块事件队列与原版更新顺序常量，仅由 src/engine/*.cpp 包含。
 #include "redstone/world/level/engine.hpp"
+#include "redstone/core/periodic_cleanup.hpp"
+#include "redstone/world/level/block_entity_tickers.hpp"
+#include "redstone/world/level/spawning/custom_spawners.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/level/world_observers.hpp"
 #include "redstone/world/block/block_tags.hpp"
 #include "redstone/world/block/entity/containers.hpp"
@@ -546,6 +550,21 @@ struct World::BlockEventQueue {
   std::vector<BlockEvent> snapshot() const {
     return {order.begin(), order.end()};
   }
+};
+
+struct World::CleanupRegistryHandle {
+  std::shared_ptr<PeriodicCleanupManager> manager;
+  bool autoAdvance = true;
+  PeriodicCleanupManager::TaskId blockTickTaskId = 0;
+  PeriodicCleanupManager::TaskId fluidTickTaskId = 0;
+  PeriodicCleanupManager::TaskId lightTaskId = 0;
+  ~CleanupRegistryHandle();
+  CleanupRegistryHandle() = default;
+  CleanupRegistryHandle(const CleanupRegistryHandle &) = delete;
+  CleanupRegistryHandle &operator=(const CleanupRegistryHandle &) = delete;
+  CleanupRegistryHandle(CleanupRegistryHandle &&) noexcept = default;
+  CleanupRegistryHandle &operator=(CleanupRegistryHandle &&other) noexcept;
+  void unregisterAll();
 };
 
 } // namespace redstone

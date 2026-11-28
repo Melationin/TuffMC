@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
 #include <random>
@@ -1552,7 +1553,8 @@ std::optional<Vec3> World::findFreePosition(const Entity *source,
   return best;
 }
 BlockHitResult World::clipBlock(Vec3 from, Vec3 to, bool fluidsOnly) {
-  ++clipCalls;
+  auto &diag = diagnostics();
+  ++diag.clipCalls;
   const double rawX = to.x - from.x;
   const double rawY = to.y - from.y;
   const double rawZ = to.z - from.z;
@@ -1564,7 +1566,7 @@ BlockHitResult World::clipBlock(Vec3 from, Vec3 to, bool fluidsOnly) {
   const double toZ = to.z + rawZ * 1.0e-7;
 
   const auto hits = [&](int x, int y, int z) -> std::optional<BlockHitResult> {
-    ++clipCells;
+    ++diag.clipCells;
     const Pos p{x, y, z};
     const BlockState state = getBlock(p);
     if (fluidsOnly) {

@@ -15,6 +15,8 @@
 #include <limits>
 #include <string>
 #include <utility>
+#include "redstone/world/level/block_entity_tickers.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
 namespace redstone {
@@ -389,13 +391,13 @@ bool isResolvedContainerFull(World &world, const ResolvedContainerView &view) {
     return true;
   if (!view.second) {
     if (view.first->isInventoryFull()) {
-      ++world.containerTickStats.cachedFullChecks;
+      ++world.diagnostics().containerTickStats.cachedFullChecks;
       return true;
     }
     return false;
   }
   if (view.first->isInventoryFull() && view.second->isInventoryFull()) {
-    ++world.containerTickStats.cachedFullChecks;
+    ++world.diagnostics().containerTickStats.cachedFullChecks;
     return true;
   }
   return false;
@@ -561,7 +563,7 @@ bool hopperSuckInItems(World &world, HopperBlockEntity &self) {
     bool allEmpty = src.first->isEmpty() &&
                     (!src.second || src.second->isEmpty());
     if (allEmpty) {
-      ++world.containerTickStats.cachedEmptyChecks;
+      ++world.diagnostics().containerTickStats.cachedEmptyChecks;
       return false;
     }
     const int size = src.size();
@@ -639,13 +641,13 @@ bool hopperTryMoveItems(World &world, Pos pos, const BlockState &state,
   if (!self.isEmpty()) {
     changed = hopperEjectItems(world, pos, self);
   } else {
-    ++world.containerTickStats.cachedEmptyChecks;
+    ++world.diagnostics().containerTickStats.cachedEmptyChecks;
   }
 
   if (!self.isInventoryFull()) {
     changed |= action();
   } else {
-    ++world.containerTickStats.cachedFullChecks;
+    ++world.diagnostics().containerTickStats.cachedFullChecks;
   }
 
   if (changed) {
@@ -1029,9 +1031,9 @@ HopperBlockEntity::HopperBlockEntity(Pos pos)
 
 namespace {
 ContainerTickerSlot *findActiveTickerSlot(World &world, Pos pos) {
-  auto it = world.containerTickerSlots.find(pos);
-  if (it == world.containerTickerSlots.end() || !it->second ||
-      it->second->removed)
+  auto &slots = world.blockEntityTickers().containerTickerSlots;
+  auto it = slots.find(pos);
+  if (it == slots.end() || !it->second || it->second->removed)
     return nullptr;
   return it->second;
 }
@@ -1059,7 +1061,7 @@ void HopperBlockEntity::wake(World &world) {
   ContainerTickerSlot *slot = findActiveTickerSlot(world, pos);
   if (slot && slot->sleepMode != ContainerSleepMode::Active) {
     slot->sleepMode = ContainerSleepMode::Active;
-    ++world.containerTickStats.wakeups;
+    ++world.diagnostics().containerTickStats.wakeups;
   }
 }
 
@@ -1068,7 +1070,7 @@ void HopperBlockEntity::sleepIndefinite(World &world) {
   if (slot && slot->sleepMode != ContainerSleepMode::SleepIndefinite) {
     slot->sleepMode = ContainerSleepMode::SleepIndefinite;
     tickedGameTime = std::numeric_limits<std::int64_t>::max();
-    ++world.containerTickStats.sleepTransitions;
+    ++world.diagnostics().containerTickStats.sleepTransitions;
   }
 }
 
@@ -1077,7 +1079,7 @@ void HopperBlockEntity::sleepOnlyCurrentTick(World &world) {
   if (!slot)
     return;
   if (slot->sleepMode == ContainerSleepMode::SleepIndefinite)
-    ++world.containerTickStats.wakeups;
+    ++world.diagnostics().containerTickStats.wakeups;
   slot->sleepMode = ContainerSleepMode::SleepUntil;
   slot->wakeGameTime = world.gameTime() + 1;
 }
@@ -1115,20 +1117,22 @@ void dropContainerContents(World &world, Pos pos,
 
 void tickContainerBlockEntities(World &world) {
   world.mergePendingContainerTickers();
-  world.tickingContainerBlockEntities = true;
+  auto &tickers = world.blockEntityTickers();
+  auto &stats = world.diagnostics().containerTickStats;
+  tickers.tickingContainerBlockEntities = true;
   const std::int64_t now = world.gameTime();
-  for (std::size_t i = 0; i < world.containerTickers.size(); ++i) {
-    world.currentContainerTickerIndex_ = i;
-    ContainerTickerSlot &slot = *world.containerTickers[i];
+  for (std::size_t i = 0; i < tickers.containerTickers.size(); ++i) {
+    tickers.currentContainerTickerIndex_ = i;
+    ContainerTickerSlot &slot = *tickers.containerTickers[i];
     if (slot.removed || !slot.entity || slot.entity->removed)
       continue;
     if (slot.sleepMode == ContainerSleepMode::SleepIndefinite) {
-      ++world.containerTickStats.sleepingSkippedTicks;
+      ++stats.sleepingSkippedTicks;
       continue;
     }
     if (slot.sleepMode == ContainerSleepMode::SleepUntil) {
       if (now < slot.wakeGameTime) {
-        ++world.containerTickStats.sleepingSkippedTicks;
+        ++stats.sleepingSkippedTicks;
         continue;
       }
       slot.sleepMode = ContainerSleepMode::Active;
@@ -1331,7 +1335,7 @@ void tickContainerBlockEntities(World &world) {
     if (!state.is(Blocks::HOPPER))
       continue;
 
-    ++world.containerTickStats.activeTicks;
+    ++stats.activeTicks;
     auto hopper = std::static_pointer_cast<HopperBlockEntity>(slot.entity);
     hopper->facing = directionFromString(state.getView("facing", "down"));
     const int prevCooldown = hopper->cooldownTime;
@@ -1343,7 +1347,7 @@ void tickContainerBlockEntities(World &world) {
         return hopperSuckInItems(world, *hopper);
       });
       if (!moved) {
-        ++world.containerTickStats.cachedNoOpTransfers;
+        ++stats.cachedNoOpTransfers;
         const bool enabled = state.getView("enabled", "true") == "true";
         if (slot.sleepMode == ContainerSleepMode::Active &&
             !hopper->isOnCooldown()) {
@@ -1357,7 +1361,7 @@ void tickContainerBlockEntities(World &world) {
       world.observers().blockEntityMutationObserver(pos);
     }
   }
-  world.tickingContainerBlockEntities = false;
+  tickers.tickingContainerBlockEntities = false;
   world.sweepContainerTickers();
 }
 

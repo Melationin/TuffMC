@@ -1,5 +1,6 @@
 #include "redstone/core/allocator.hpp"
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/level/world_observers.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include "redstone/world/chunk/terrain_codec.hpp"
@@ -237,7 +238,7 @@ int main(int argc, char **argv) {
       world.tick();
     }
 
-    world.randomTickStats.reset();
+    world.diagnostics().randomTickStats.reset();
     std::unordered_map<std::string, std::uint64_t> unsupportedCounts;
     if (opt.diag) {
       world.observers().unsupportedRandomTickObserver =
@@ -265,12 +266,12 @@ int main(int argc, char **argv) {
       fullTickNs.push_back(
           std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
       randomTickNs.push_back(
-          static_cast<std::int64_t>(world.randomTickStats.lastTickNs));
+          static_cast<std::int64_t>(world.diagnostics().randomTickStats.lastTickNs));
     }
 
     const Stats fullStats = summarize(std::move(fullTickNs));
     const Stats randomStats = summarize(std::move(randomTickNs));
-    const auto &rt = world.randomTickStats;
+    const auto &rt = world.diagnostics().randomTickStats;
     std::printf(
         "CPP_RTBENCH_RESULT allocator=%s ticks=%d chunks=%d speed=%d load_ms=%.3f "
         "non_air=%zu unsupported_cells=%zu "

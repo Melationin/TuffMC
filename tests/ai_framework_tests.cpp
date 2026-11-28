@@ -7,6 +7,7 @@
 #include "redstone/world/entity/ai/sensing/sensing.hpp"
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -307,9 +308,9 @@ void testSensing() {
   // Distance > 128 blocks -> false without clipping.
   target->setPos({140.5, 64.0, 1.5});
   sensing.tick();
-  const auto clipsBefore = world.clipCalls;
+  const auto clipsBefore = world.diagnostics().clipCalls;
   AI_CHECK(!sensing.hasLineOfSight(world, *target));
-  AI_CHECK(world.clipCalls == clipsBefore);
+  AI_CHECK(world.diagnostics().clipCalls == clipsBefore);
 }
 
 class PulseSensor final : public Sensor {

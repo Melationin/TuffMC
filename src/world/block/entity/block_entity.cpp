@@ -2,6 +2,7 @@
 #include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/item/item.hpp"
+#include "redstone/world/level/block_entity_tickers.hpp"
 #include "redstone/world/level/engine.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
@@ -242,8 +243,9 @@ void pistonRegisterTicker(World &world,
   if (!piston)
     return;
   const Pos pos = piston->pos;
-  if (auto it = world.pistonTickerSlots.find(pos);
-      it != world.pistonTickerSlots.end()) {
+  auto &tickers = world.blockEntityTickers();
+  if (auto it = tickers.pistonTickerSlots.find(pos);
+      it != tickers.pistonTickerSlots.end()) {
     it->second->entity = std::move(piston);
     it->second->removed = false;
     return;
@@ -252,17 +254,18 @@ void pistonRegisterTicker(World &world,
   slot->pos = pos;
   slot->entity = std::move(piston);
   PistonTickerSlot *raw = slot.get();
-  world.pistonTickerSlots[pos] = raw;
-  (world.tickingPistonBlockEntities ? world.pendingPistonTickers
-                                    : world.pistonTickers)
+  tickers.pistonTickerSlots[pos] = raw;
+  (tickers.tickingPistonBlockEntities ? tickers.pendingPistonTickers
+                                      : tickers.pistonTickers)
       .push_back(std::move(slot));
 }
 
 bool pistonUnregisterTicker(World &world, Pos pos) {
-  if (auto it = world.pistonTickerSlots.find(pos);
-      it != world.pistonTickerSlots.end()) {
+  auto &tickers = world.blockEntityTickers();
+  if (auto it = tickers.pistonTickerSlots.find(pos);
+      it != tickers.pistonTickerSlots.end()) {
     it->second->removed = true;
-    world.pistonTickerSlots.erase(it);
+    tickers.pistonTickerSlots.erase(it);
     return true;
   }
   return false;
@@ -465,10 +468,11 @@ void containerOnDetach(World &world, BlockEntity &be) {
 }
 
 bool hopperUnregisterTicker(World &world, Pos pos) {
-  if (auto it = world.containerTickerSlots.find(pos);
-      it != world.containerTickerSlots.end()) {
+  auto &tickers = world.blockEntityTickers();
+  if (auto it = tickers.containerTickerSlots.find(pos);
+      it != tickers.containerTickerSlots.end()) {
     it->second->removed = true;
-    world.containerTickerSlots.erase(it);
+    tickers.containerTickerSlots.erase(it);
     return true;
   }
   return false;

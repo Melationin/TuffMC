@@ -1,5 +1,6 @@
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/level/block_entity_tickers.hpp"
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -463,8 +464,8 @@ void tickerStorageStructure() {
           "replacement marks the previous entity removed");
   w.setPistonEntity(second, make(second));
   require(w.pistonTickerCount() == 2, "a new position appends one ticker");
-  require(w.pistonTickers.front()->pos == first &&
-              w.pistonTickers.back()->pos == second,
+  require(w.blockEntityTickers().pistonTickers.front()->pos == first &&
+              w.blockEntityTickers().pistonTickers.back()->pos == second,
           "tickers keep registration order");
   // LevelChunk.removeBlockEntity drops the position immediately, while the
   // ticker stays in the flat list until the sweep.
@@ -474,7 +475,8 @@ void tickerStorageStructure() {
   require(w.pistonTickerCount() == 2,
           "removed ticker survives until the sweep");
   pistonTickBlockEntities(w);
-  require(w.pistonTickerCount() == 1 && w.pistonTickers.front()->pos == second,
+  require(w.pistonTickerCount() == 1 &&
+              w.blockEntityTickers().pistonTickers.front()->pos == second,
           "the sweep drops only the removed ticker and keeps the order");
   w.removePistonEntity(second);
   pistonTickBlockEntities(w);

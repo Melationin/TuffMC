@@ -17,6 +17,7 @@
 #include "redstone/world/chunk/region.hpp"
 #include "redstone/world/level/world_chunk_manager.hpp"
 #include "redstone/world/level/server_worlds.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
@@ -134,7 +135,8 @@ std::size_t countMobsInXRange(World &world, double minX, double maxX) {
 }
 
 std::uint64_t categorySpawnCount(World &world, MobCategory category) {
-  return world.naturalSpawnStats
+  return world.diagnostics()
+      .naturalSpawnStats
       .categorySpawns[static_cast<std::size_t>(category)];
 }
 
@@ -221,23 +223,23 @@ void testN01GlobalCap() {
     require(monsters >= 70,
             "the dark platform must converge to the global cap, got " +
                 std::to_string(monsters));
-    require(world.naturalSpawnStats.stateBuilds >= 1,
+    require(world.diagnostics().naturalSpawnStats.stateBuilds >= 1,
             "spawn state must be built while a player is online");
-    require(world.naturalSpawnStats.categories > 0,
+    require(world.diagnostics().naturalSpawnStats.categories > 0,
             "filtered spawning categories must be observable");
     const std::size_t cappedMonsters = monsters;
     const std::uint64_t cappedSpawns = categorySpawnCount(world, MobCategory::Monster);
     std::uint64_t spawnTickNs = 0;
     for (int tick = 0; tick < 60; ++tick) {
       world.tick();
-      spawnTickNs += world.naturalSpawnStats.lastTickNs;
+      spawnTickNs += world.diagnostics().naturalSpawnStats.lastTickNs;
     }
     require(categorySpawnCount(world, MobCategory::Monster) == cappedSpawns,
             "at the global cap the MONSTER category must stop spawning");
     require(countMobsByCategory(world, MobCategory::Monster) == cappedMonsters,
             "no monster may be added after the global cap is reached");
     std::cout << "[N-01a] monsters=" << monsters << " spawned="
-              << world.naturalSpawnStats.spawned << " avg_spawn_tick_us="
+              << world.diagnostics().naturalSpawnStats.spawned << " avg_spawn_tick_us="
               << (spawnTickNs / 60) / 1000.0 << std::endl;
   }
   // (b) 预置满上限：0 新增。
@@ -261,9 +263,9 @@ void testN01GlobalCap() {
     }
     require(countMobsByCategory(world, MobCategory::Monster) == 70,
             "prefill must place exactly 70 monsters");
-    world.naturalSpawnStats.reset();
+    world.diagnostics().naturalSpawnStats.reset();
     runTicks(world, 100);
-    require(world.naturalSpawnStats.spawned == 0,
+    require(world.diagnostics().naturalSpawnStats.spawned == 0,
             "a prefilled MONSTER cap must reject every new spawn");
     require(countMobsByCategory(world, MobCategory::Monster) == 70,
             "prefilled monsters must stay at 70");
@@ -344,7 +346,7 @@ void testN02LocalCap() {
   require(!state.canSpawnForCategoryLocal(MobCategory::Monster, 25, 0),
           "spectator-only area must never spawn locally");
 
-  world.naturalSpawnStats.reset();
+  world.diagnostics().naturalSpawnStats.reset();
   runTicks(world, 200);
   // 「A 旁」只统计 A 专属且不会被 overlap 区块漂移污染的 x < 64。
   // 区块 0..3 的中心距 B > 128（A 专属，且 A 满额），区块 4 也 A 专属；
@@ -360,7 +362,8 @@ void testN02LocalCap() {
   require(newNearC == 0,
           "spectator-only area must spawn 0 monsters, got " +
               std::to_string(newNearC));
-  require(world.naturalSpawnStats.spawned > 0, "session must spawn monsters");
+  require(world.diagnostics().naturalSpawnStats.spawned > 0,
+          "session must spawn monsters");
   std::cout << "[N-02] A extra=" << newNearA << " B=" << newNearB
             << " spectator=" << newNearC << std::endl;
 }
@@ -529,7 +532,7 @@ void testN04RuleAndDifficultyGates() {
 
   // (a) PEACEFUL：敌对类别 0 怪。
   world.setDifficulty(Difficulty::Peaceful);
-  world.naturalSpawnStats.reset();
+  world.diagnostics().naturalSpawnStats.reset();
   runTicks(world, 100);
   require(categorySpawnCount(world, MobCategory::Monster) == 0,
           "PEACEFUL must not spawn monsters");
@@ -539,7 +542,7 @@ void testN04RuleAndDifficultyGates() {
   // (b) spawnMonsters=false：敌对类别 0 怪。
   world.setDifficulty(Difficulty::Normal);
   world.rules.spawnMonsters = false;
-  world.naturalSpawnStats.reset();
+  world.diagnostics().naturalSpawnStats.reset();
   runTicks(world, 100);
   require(categorySpawnCount(world, MobCategory::Monster) == 0,
           "spawnMonsters=false must not spawn monsters");
@@ -547,15 +550,15 @@ void testN04RuleAndDifficultyGates() {
 
   // (c) spawnMobs=false：全类别 0 刷出，且不构建 SpawnState。
   world.rules.spawnMobs = false;
-  world.naturalSpawnStats.reset();
+  world.diagnostics().naturalSpawnStats.reset();
   runTicks(world, 20);
-  require(world.naturalSpawnStats.spawned == 0,
+  require(world.diagnostics().naturalSpawnStats.spawned == 0,
           "spawnMobs=false must spawn nothing");
-  require(world.naturalSpawnStats.stateBuilds == 0,
+  require(world.diagnostics().naturalSpawnStats.stateBuilds == 0,
           "spawnMobs=false must not build a spawn state");
-  require(world.naturalSpawnStats.skippedDisabled == 20,
+  require(world.diagnostics().naturalSpawnStats.skippedDisabled == 20,
           "spawnMobs=false must be observable per tick");
-  require(world.naturalSpawnStats.categories == 0,
+  require(world.diagnostics().naturalSpawnStats.categories == 0,
           "spawnMobs=false must expose an empty category list");
   world.rules.spawnMobs = true;
   std::cout << "[N-04] difficulty/rule gates hold" << std::endl;
@@ -635,16 +638,16 @@ void testN05Rings() {
     world.setDifficulty(Difficulty::Normal);
     prepareChunks(world, {{0, 0}}, -63, Blocks::STONE, "minecraft:plains");
     spawnPlayer(world, {8.5, -62.0, 8.5});
-    world.naturalSpawnStats.reset();
+    world.diagnostics().naturalSpawnStats.reset();
     runTicks(world, 300);
-    require(world.naturalSpawnStats.spawned == 0,
+    require(world.diagnostics().naturalSpawnStats.spawned == 0,
             "positions within 24 blocks of the player must never spawn");
     require(countMobs(world) == 0, "24-block ring must hold 0 mobs");
 
     prepareChunks(world, {{2, 0}}, -63, Blocks::STONE, "minecraft:plains");
-    world.naturalSpawnStats.reset();
+    world.diagnostics().naturalSpawnStats.reset();
     runTicks(world, 200);
-    require(world.naturalSpawnStats.spawned > 0,
+    require(world.diagnostics().naturalSpawnStats.spawned > 0,
             "a chunk 28+ blocks away must spawn again");
   }
   // (b) 世界出生点 24 格内不刷；移走后恢复。
@@ -659,14 +662,14 @@ void testN05Rings() {
     prepareChunks(world, {{2, 0}}, -63, Blocks::STONE, "minecraft:plains");
     spawnPlayer(world, {8.5, -62.0, 8.5});
     world.setWorldSpawn({40, -62, 8});
-    world.naturalSpawnStats.reset();
+    world.diagnostics().naturalSpawnStats.reset();
     runTicks(world, 300);
-    require(world.naturalSpawnStats.spawned == 0,
+    require(world.diagnostics().naturalSpawnStats.spawned == 0,
             "positions within 24 blocks of world spawn must never spawn");
     world.setWorldSpawn({2000, 64, 2000});
-    world.naturalSpawnStats.reset();
+    world.diagnostics().naturalSpawnStats.reset();
     runTicks(world, 200);
-    require(world.naturalSpawnStats.spawned > 0,
+    require(world.diagnostics().naturalSpawnStats.spawned > 0,
             "moving world spawn away must restore spawning");
   }
   // (c) 非 EntityTicking 区块不刷（entityTickPositionReady 的票据等价物）。
@@ -697,10 +700,10 @@ void testN05Rings() {
       if (cx == 2 && cz == 0)
         ++spawnedInNonTickingChunk;
     };
-    world.naturalSpawnStats.reset();
+    world.diagnostics().naturalSpawnStats.reset();
     runTicks(world, 300);
     world.observers().entityAddedObserver = nullptr;
-    require(world.naturalSpawnStats.skippedNotEntityTicking > 0,
+    require(world.diagnostics().naturalSpawnStats.skippedNotEntityTicking > 0,
             "non entity-ticking chunk must be observed and skipped");
     require(spawnedInNonTickingChunk == 0,
             "non entity-ticking chunk must spawn 0 mobs");
@@ -752,7 +755,7 @@ void testN06OrderAndNoPlayer() {
       }
     }
     require(sawSpawn, "N-06 fixture must produce at least one spawn");
-    require(world.randomTickStats.chunksVisited == 0,
+    require(world.diagnostics().randomTickStats.chunksVisited == 0,
             "spawn must run before the random-tick early return "
             "(randomTickSpeed=0)");
     std::cout << "[N-06] spawn precedes entity ticks" << std::endl;
@@ -767,21 +770,22 @@ void testN06OrderAndNoPlayer() {
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     prepareChunks(world, {{0, 0}}, -63, Blocks::STONE, "minecraft:plains");
-    world.naturalSpawnStats.reset();
+    auto &nsStats = world.diagnostics().naturalSpawnStats;
+    nsStats.reset();
     std::uint64_t offlineTickNs = 0;
     for (int tick = 0; tick < 1000; ++tick) {
       world.tick();
-      offlineTickNs += world.naturalSpawnStats.lastTickNs;
+      offlineTickNs += nsStats.lastTickNs;
     }
-    require(world.naturalSpawnStats.ticks == 1000,
+    require(nsStats.ticks == 1000,
             "each tick must be observed");
-    require(world.naturalSpawnStats.skippedNoPlayers == 1000,
+    require(nsStats.skippedNoPlayers == 1000,
             "no-player worlds must take the early return");
-    require(world.naturalSpawnStats.stateBuilds == 0,
+    require(nsStats.stateBuilds == 0,
             "no-player worlds must not build a spawn state");
-    require(world.naturalSpawnStats.candidates == 0,
+    require(nsStats.candidates == 0,
             "no-player worlds must not collect candidate chunks");
-    require(world.naturalSpawnStats.spawned == 0,
+    require(nsStats.spawned == 0,
             "no-player worlds must spawn nothing");
     std::cout << "[N-06] no-player path builds nothing, avg_spawn_tick_ns="
               << offlineTickNs / 1000 << std::endl;
@@ -874,11 +878,11 @@ void testN07AsyncLight() {
   fixture.build(paused);
 
   // (a) 光照尚未发布：区块被跳过并计数，0 刷出、不崩溃。
-  fixture.world.naturalSpawnStats.reset();
+  fixture.world.diagnostics().naturalSpawnStats.reset();
   runTicks(fixture.world, 5);
-  require(fixture.world.naturalSpawnStats.skippedNoLight > 0,
+  require(fixture.world.diagnostics().naturalSpawnStats.skippedNoLight > 0,
           "unpublished light chunks must be skipped and counted");
-  require(fixture.world.naturalSpawnStats.spawned == 0,
+  require(fixture.world.diagnostics().naturalSpawnStats.spawned == 0,
           "unpublished light must not spawn anything");
   require(countMobs(fixture.world) == 0,
           "no mob may exist before light publication");
@@ -891,9 +895,9 @@ void testN07AsyncLight() {
           "dark room sky light must be 0 after publication");
   require(fixture.world.blockBrightness({40, -62, 40}).value_or(-1) == 0,
           "dark room block light must be 0 after publication");
-  fixture.world.naturalSpawnStats.reset();
+  fixture.world.diagnostics().naturalSpawnStats.reset();
   runTicks(fixture.world, 200);
-  require(fixture.world.naturalSpawnStats.spawned > 0,
+  require(fixture.world.diagnostics().naturalSpawnStats.spawned > 0,
           "lit dark room must spawn monsters");
   const auto insideRoom = [](const Vec3 &pos) {
     return pos.x >= 33.0 && pos.x < 47.0 && pos.z >= 33.0 && pos.z < 47.0 &&
@@ -958,7 +962,7 @@ void testN07AsyncLight() {
                 std::to_string(entity->position.z));
   }
   std::cout << "[N-07] async light: skipped->spawn->torch-stop, spawned="
-            << fixture.world.naturalSpawnStats.spawned << std::endl;
+            << fixture.world.diagnostics().naturalSpawnStats.spawned << std::endl;
 }
 
 void testBugFixesAndStructurePersistence() {

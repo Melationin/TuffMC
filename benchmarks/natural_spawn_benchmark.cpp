@@ -16,6 +16,7 @@
 // 所有输出都是实测值；未达标时只打印 FAIL 与数值，绝不为达标调整夹具或跳过计时。
 #include "redstone/world/block/block.hpp"
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/player.hpp"
@@ -154,17 +155,17 @@ TickWindow measure(World &world, int ticks) {
   window.samplesNs.reserve(static_cast<std::size_t>(ticks));
   window.candidateSamples.reserve(static_cast<std::size_t>(ticks));
   window.monstersAtStart = countMobsByCategory(world, MobCategory::Monster);
-  const World::NaturalSpawnStats before = world.naturalSpawnStats;
+  const NaturalSpawnStats before = world.diagnostics().naturalSpawnStats;
   for (int i = 0; i < ticks; ++i) {
     world.tick();
-    const auto &stats = world.naturalSpawnStats;
+    const auto &stats = world.diagnostics().naturalSpawnStats;
     window.samplesNs.push_back(static_cast<double>(stats.lastTickNs));
     window.candidateSamples.push_back(static_cast<double>(stats.candidates));
     window.candidatesLast = stats.candidates;
     window.candidatesMax = std::max(window.candidatesMax, stats.candidates);
     window.spawnableChunkCount = stats.spawnableChunkCount;
   }
-  const World::NaturalSpawnStats &after = world.naturalSpawnStats;
+  const NaturalSpawnStats &after = world.diagnostics().naturalSpawnStats;
   window.ticks = after.ticks - before.ticks;
   window.stateBuilds = after.stateBuilds - before.stateBuilds;
   window.spawned = after.spawned - before.spawned;

@@ -5,6 +5,7 @@
 #include "redstone/core/nbt.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/level/world_chunk_manager.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
 #include <cassert>
@@ -314,10 +315,11 @@ void testBoatsItemFramesEndCrystalAndXpOrbs() {
   // EndCrystal explodes when hurt.
   auto crystal = std::make_shared<EndCrystal>(world, Vec3{12.5, 65.0, 12.5});
   world.addEntity(crystal);
-  const std::uint64_t explosionsBefore = world.explosionStats.explosions;
+  const std::uint64_t explosionsBefore =
+      world.diagnostics().explosionStats.explosions;
   assert(crystal->hurt(world, DamageKind::Attack, 1.0f));
   assert(crystal->isRemoved());
-  assert(world.explosionStats.explosions == explosionsBefore + 1);
+  assert(world.diagnostics().explosionStats.explosions == explosionsBefore + 1);
 
   // ExperienceOrb merges nearby compatible orbs cleanly.
   auto orb1 = std::make_shared<ExperienceOrb>(world, Vec3{10.5, 64.0, 10.5}, 5);

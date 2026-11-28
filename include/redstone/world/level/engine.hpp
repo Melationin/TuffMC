@@ -8,20 +8,20 @@
 #include "redstone/world/entity/entity_section_manager.hpp"
 #include "redstone/world/entity/player_spatial_grid.hpp"
 #include "redstone/world/light/chunk_input.hpp"
-#include "redstone/world/entity/mob_category.hpp"
-#include "redstone/core/periodic_cleanup.hpp"
-#include "redstone/world/level/spawning/custom_spawners.hpp"
 #include "redstone/world/level/weather.hpp"
 #include "redstone/world/level/world_game_rules.hpp"
-#include <bit>
 #include <type_traits>
 
 namespace redstone {
 
+struct BlockEntityTickManager;
 struct DamageSource;
 struct ExplosionWorkspace;
 class LootTableRegistry;
+struct NeighborUpdater;
+class PeriodicCleanupManager;
 class RandomSequences;
+struct WorldDiagnostics;
 struct WorldObservers;
 
 // 26.1 方块掉落求值选项（对应 `BlockBehaviour.getDrops` 的 `LootParams` 构建参数）。
@@ -38,6 +38,7 @@ enum class Precipitation : std::uint8_t { None = 0, Rain = 1, Snow = 2 };
 
 namespace worldgen {
 class WorldgenRegistries;
+struct CustomSpawnerSet;
 // S-4 运行期刷怪的跨刻复用容器（定义在 worldgen/natural_spawner.hpp）。
 struct NaturalSpawnScratch;
 struct SpawningChunkCandidate;
@@ -116,9 +117,7 @@ public:
   LightService *lightService() const { return lightService_.get(); }
   void setCleanupManager(std::shared_ptr<PeriodicCleanupManager> manager,
                          bool autoAdvance = true);
-  const std::shared_ptr<PeriodicCleanupManager> &cleanupManager() const noexcept {
-    return cleanup_.manager;
-  }
+  const std::shared_ptr<PeriodicCleanupManager> &cleanupManager() const noexcept;
   // 主线程光照结果移交入口。在世界刻冻结时也可合法调用，使已完成的光照批次能立即同步至玩家会话。
   void drainLightPublications();
   // 查询期按原版语义动态合成亮度：方块光与天空光在存储上保持分离，
@@ -289,15 +288,8 @@ public:
   void synchronizeEntityAfterMove(Entity &entity, Vec3 previousPosition);
   // 仅用于测试夹具：模拟两次 tick 之间的显式桶迁移，并用稳定的持久 UUID 触发生产跨边界观测回调。
   void moveEntityForManagedTest(const Entity &entity, Vec3 to);
-  // 高度图直扫柱面的诊断计数器。生产路径默认关闭，仅测试夹具针对长跨度场景开启以验证跳过空区段效果。
-  struct HeightmapScanStats {
-    bool enabled = false;
-    std::uint64_t scans = 0;
-    std::uint64_t visitedSections = 0;
-    std::uint64_t skippedSections = 0;
-    std::uint64_t readCells = 0;
-  };
-  HeightmapScanStats heightmapScanStats;
+  WorldDiagnostics &diagnostics() noexcept { return *diagnostics_; }
+  const WorldDiagnostics &diagnostics() const noexcept { return *diagnostics_; }
 
   // 统一区块级 BlockEntity 读写与遍历接口（数据驻留于 WorldChunk::blockEntities）。
   std::shared_ptr<BlockEntity> getBlockEntity(Pos pos) const;
@@ -333,50 +325,25 @@ public:
     }
   }
 
-  struct GenericBlockEntityTicker {
-    std::weak_ptr<BlockEntity> entity;
-    Pos pos{};
-    BlockEntityTypeDesc::TickServerFn tickServer = nullptr;
-  };
-  std::vector<GenericBlockEntityTicker> genericBlockEntityTickers;
-  std::vector<GenericBlockEntityTicker> pendingGenericBlockEntityTickers_;
-  bool tickingGenericBlockEntities_ = false;
+  BlockEntityTickManager &blockEntityTickers() noexcept {
+    return *blockEntityTickers_;
+  }
+  const BlockEntityTickManager &blockEntityTickers() const noexcept {
+    return *blockEntityTickers_;
+  }
   void tickGenericBlockEntities();
 
   void setPistonEntity(Pos pos,
                        std::shared_ptr<PistonMovingBlockEntity> entity);
   void removePistonEntity(Pos pos, bool notify = true);
   std::shared_ptr<PistonMovingBlockEntity> pistonEntityAt(Pos pos) const;
-  std::size_t pistonEntityCount() const noexcept {
-    return pistonTickerSlots.size();
-  }
-  bool hasMovingPistons() const noexcept { return !pistonTickerSlots.empty(); }
-  // 对应 `LevelChunk.tickersInLevel`：仅用于在已有 ticker 的位置重绑，保证同槽位替换后仍保持原列表槽位与顺序。
-  PosMap<PistonTickerSlot *> pistonTickerSlots;
-  // 对应 `Level.blockEntityTickers` / `pendingBlockEntityTickers`：按注册顺序遍历的扁平列表。
-  // 遍历期间新创建的活塞 ticker 先追加到 `pendingPistonTickers`，并在下轮开始时合并；
-  // 已移除的槽位在遍历时跳过，随后由 `sweepPistonTickers()` 清理。
-  std::vector<std::unique_ptr<PistonTickerSlot>> pistonTickers;
-  std::vector<std::unique_ptr<PistonTickerSlot>> pendingPistonTickers;
-  bool tickingPistonBlockEntities = false;
-  std::size_t pistonTickerCount() const { return pistonTickers.size(); }
-  std::size_t pendingPistonTickerCount() const {
-    return pendingPistonTickers.size();
-  }
+  std::size_t pistonEntityCount() const noexcept;
+  bool hasMovingPistons() const noexcept;
+  std::size_t pistonTickerCount() const;
+  std::size_t pendingPistonTickerCount() const;
   void mergePendingPistonTickers();
   void sweepPistonTickers();
 
-  // 容器/漏斗睡眠优化与传输统计计数器，用于验证空闲漏斗跳过与事件唤醒效果。
-  struct ContainerTickStats {
-    std::uint64_t activeTicks = 0;
-    std::uint64_t sleepingSkippedTicks = 0;
-    std::uint64_t sleepTransitions = 0;
-    std::uint64_t wakeups = 0;
-    std::uint64_t cachedEmptyChecks = 0;
-    std::uint64_t cachedFullChecks = 0;
-    std::uint64_t cachedNoOpTransfers = 0;
-  };
-  ContainerTickStats containerTickStats;
   void setContainerEntity(Pos pos, std::shared_ptr<ContainerBlockEntity> entity,
                           bool registerTicker = false);
   void removeContainerEntity(Pos pos, bool dropContents = false,
@@ -394,16 +361,6 @@ public:
   void watchHopperBlock(Pos pos, const std::shared_ptr<HopperBlockEntity> &hopper);
   void watchHopperItemSection(std::uint64_t sectionKey,
                               const std::shared_ptr<HopperBlockEntity> &hopper);
-  PosMap<ContainerTickerSlot *> containerTickerSlots;
-  std::vector<std::unique_ptr<ContainerTickerSlot>> containerTickers;
-  std::vector<std::unique_ptr<ContainerTickerSlot>> pendingContainerTickers;
-  bool tickingContainerBlockEntities = false;
-  std::size_t currentContainerTickerIndex_ = 0;
-  phmap::flat_hash_map<std::uint64_t,
-                       std::vector<std::weak_ptr<HopperBlockEntity>>,
-                       ChunkKeyHash>
-      hopperItemWatchersBySection_;
-  PosMap<std::vector<std::weak_ptr<HopperBlockEntity>>> hopperBlockWatchersByPos_;
   // 实体阶段：对应原版 `EntityTickList` 按插入序遍历活跃映射表的语义。
   // 遍历期间新加入的实体在下一 tick 才开始执行；`tickEntities()` 遍历当前快照并跳过已移除实体。
   std::shared_ptr<Entity> addEntity(std::shared_ptr<Entity> entity);
@@ -573,22 +530,6 @@ public:
   void explode(Entity *source, Vec3 center, float radius, bool fire,
                const DamageSource *damageSource = nullptr);
   void explodeTriggerBlock(Entity *source, Vec3 center, float radius);
-  // `ServerExplosion.calculateExplodedPositions` 的工作计数器（按 `World` 生命周期累计）。
-  // 模拟逻辑本身从不读取这些计数器；它们仅用于测试夹具量化单次爆炸实际触发了多少次方块探测、
-  // 产生了多少候选条目，以及最终排序去重丢弃了多少冗余条目。
-  struct ExplosionStats {
-    std::uint64_t explosions = 0;
-    // 未命中直映缓存而真正读取方块状态的探测次数（probe）。
-    std::uint64_t probes = 0;
-    // 去重前追加到待破坏列表的候选条目数（射线步进进入新位置且仍有剩余能量时记入）。
-    std::uint64_t candidates = 0;
-    // 经 sort + unique 后实际送入 `interactWithBlocks` 的最终破坏数。
-    std::uint64_t destroyed = 0;
-  };
-  ExplosionStats explosionStats;
-  // `BlockGetter.traverseBlocks` 射线步进统计计数器（用途同上：量化射线裁剪调用次数与探测格数）。
-  std::uint64_t clipCalls = 0;
-  std::uint64_t clipCells = 0;
   // 仅用于差分测试：关闭爆炸的栈上 2-bit 网格快路径，强制逐格读取区段缓存。
   // 默认 false；开关只影响读取路径，射线消耗的随机数与判定结果必须完全一致。
   bool disableExplosionGrid = false;
@@ -676,28 +617,6 @@ public:
   // nullptr 表示调用方未挂载世界生成注册表，此时运行期不刷怪
   // （写入 skippedNoRegistries 统计，不静默成功）。由 server_worlds 注入。
   const worldgen::WorldgenRegistries *spawnRegistries = nullptr;
-  // 对应 ServerChunkCache.tickChunks 的刷怪段统计（naturalSpawnCount +
-  // tickSpawningChunks）。仅用于测试/S-6 诊断；模拟逻辑从不读取它。
-  struct NaturalSpawnStats {
-    std::uint64_t ticks = 0;
-    std::uint64_t skippedNoPlayers = 0;
-    std::uint64_t skippedDisabled = 0;
-    std::uint64_t skippedNoRegistries = 0;
-    std::uint64_t stateBuilds = 0;
-    std::uint64_t spawnableChunkCount = 0;
-    std::uint64_t candidates = 0;
-    // 当前 tick 通过过滤的刷怪类别数（对应 spawningCategories.size()）。
-    std::uint64_t categories = 0;
-    std::uint64_t chunksVisited = 0;
-    std::uint64_t chunksSpawned = 0;
-    std::uint64_t skippedNoLight = 0;
-    std::uint64_t skippedNotEntityTicking = 0;
-    std::uint64_t spawned = 0;
-    std::array<std::uint64_t, kMobCategoryCount> categorySpawns{};
-    std::uint64_t lastTickNs = 0;
-    void reset() { *this = {}; }
-  };
-  NaturalSpawnStats naturalSpawnStats;
   // 对应 ServerChunkCache.tickChunks 的 tickSpawningChunks 段：
   // 无玩家/规则关闭时零分配提前返回；否则复用 scratch 容器构建
   // SpawnState、洗牌候选区块并逐块刷怪。World::tick() 经
@@ -708,10 +627,10 @@ public:
   // spawnEnemies = difficulty != Peaceful && spawnMobs && spawnMonsters。
   void tickCustomSpawners(bool spawnEnemies);
   worldgen::CustomSpawnerSet &customSpawners() noexcept {
-    return customSpawners_;
+    return *customSpawners_;
   }
   const worldgen::CustomSpawnerSet &customSpawners() const noexcept {
-    return customSpawners_;
+    return *customSpawners_;
   }
   // 对应 Level.getCurrentDifficultyAt(pos) 的受限实现（见 DifficultyInstance 注释）。
   DifficultyInstance currentDifficultyAt(Pos pos) const noexcept {
@@ -745,20 +664,6 @@ public:
                                : normalizeDimensionId(dimensionId);
   }
   bool anyPlayerCloseEnoughForFireSpread(Pos pos) const;
-  struct RandomTickStats {
-    std::uint64_t chunksVisited = 0;
-    std::uint64_t sectionsVisited = 0;
-    std::uint64_t sectionsSparsePath = 0;
-    std::uint64_t sectionsDensePath = 0;
-    std::uint64_t positionsProbed = 0;
-    std::uint64_t blocksTicked = 0;
-    std::uint64_t fluidsTicked = 0;
-    std::uint64_t ticksApplied = 0;
-    std::uint64_t ticksUnsupported = 0;
-    std::uint64_t lastTickNs = 0;
-    void reset() { *this = {}; }
-  };
-  RandomTickStats randomTickStats;
   // 从已发布的 `LightService` 快照或持久化区块光照数据中读取局部原始总亮度 `max(block, sky)` 与方块光 `LightLayer::BLOCK`。
   std::optional<int> rawBrightness(Pos pos) const;
   // 独立的单层读取（对应 `Level.getBrightness(LightLayer, BlockPos)`）：
@@ -791,23 +696,6 @@ private:
   std::shared_ptr<const LootTableRegistry> lootTables_;
   std::shared_ptr<RandomSequences> randomSequences_;
   std::optional<std::int64_t> randomSequenceSeedOverride_;
-  struct Update {
-    enum class Kind { Simple, Full, Multi, Shape } kind;
-    Pos pos;
-    // 更新队列条目仅保存源方块的轻量身份句柄（`BlockRef`），而非持有字符串拷贝。
-    BlockRef source;
-    std::optional<Direction> skip;
-    int index = 0;
-    Direction direction = Direction::Down;
-    BlockState neighbor;
-    BlockState capturedState;
-    bool movedByPiston = false;
-    Pos neighborPos;
-    int flags = 0, limit = 0;
-  };
-  void enqueue(Update update);
-  void runUpdates();
-  bool runNext(Update &update);
   void executeNeighbor(Pos pos, const BlockState &state,
                        const BlockRef &source, bool movedByPiston);
   BlockState updateShapeState(Pos pos, const BlockState &state,
@@ -915,6 +803,7 @@ private:
                                  int sectionIdx, bool sectionTicking);
   void reconcilePoiFromChunk(int cx, int cz, const Chunk &chunk);
   void tickChunks();
+  void tickRandomTickingChunks();
   // S-4：DistanceManager.getNaturalSpawnChunkCount 的零分配版本（复用 keys）。
   int spawnableChunkCountInto(std::vector<std::uint64_t> &keys) const;
   // S-4：ChunkMap.collectSpawningChunks 的复用缓冲版本（输出按 (x,z) 升序）。
@@ -924,8 +813,8 @@ private:
   // 跨刻复用的刷怪容器（候选区块、类别表、SpawnState、
   // LocalMobCapCalculator）；懒初始化，无玩家时永不分配。
   std::unique_ptr<worldgen::NaturalSpawnScratch> naturalSpawnScratch_;
-  // S-5 的五个 CustomSpawner 与可观察统计；按值持有，无堆分配。
-  worldgen::CustomSpawnerSet customSpawners_;
+  // S-5 的五个 CustomSpawner 与可观察统计；以不透明指针持有以移除重头文件依赖。
+  std::unique_ptr<worldgen::CustomSpawnerSet> customSpawners_;
   void tickSparseRandomTickHit(int chunkX, int sectionBaseY, int chunkZ,
                                Section &section, int nth,
                                RandomTickAccess &access);
@@ -945,7 +834,7 @@ private:
   void notifyEntityRemoved(Entity &entity);
   void onPlayerMoved(Entity &player);
   void onPlayerSpectatorChanged(Entity &player);
-  int minY_, maxY_, maxUpdates_, updateCount_ = 0;
+  int minY_, maxY_;
   DimensionTypeSpec dimension_ = overworldDimensionType();
   std::string dimensionId_ = "minecraft:overworld";
   std::string worldSpawnDimension_ = "minecraft:overworld";
@@ -956,7 +845,6 @@ private:
   std::optional<std::int64_t> dayTime_;
   // 对应 `Level.nextSubTickCount`：单调递增的微刻序号，仅用于同刻同优先级计划刻的确定性排序，不持久化。
   std::int64_t subTickCount_ = 0;
-  std::vector<Update> stack_, added_;
   // 对应 `LevelChunkTicks<ScheduledTick>`（按 `DRAIN_ORDER` 排序的逐区块优先队列 + `(pos, target)` 去重哈希集）
   // 与 `LevelTicks<ScheduledTick>`（区块容器索引、`nextTickForContainer` 与 `containersToTick`/`toRunThisTick` 排空状态）。
   // `ServerLevel` 为方块和流体各持有一份独立实例，故在 `engine.cpp` 中以模板完整定义以隐藏容器细节。
@@ -967,20 +855,8 @@ private:
   std::unique_ptr<LightService> lightService_;
   // 生成期光照接管次数（安装路径诊断/测试可见）。
   std::uint64_t generatedLightAdoptions_ = 0;
-  struct CleanupRegistryHandle {
-    std::shared_ptr<PeriodicCleanupManager> manager;
-    bool autoAdvance = true;
-    PeriodicCleanupManager::TaskId blockTickTaskId = 0;
-    PeriodicCleanupManager::TaskId fluidTickTaskId = 0;
-    PeriodicCleanupManager::TaskId lightTaskId = 0;
-    ~CleanupRegistryHandle();
-    CleanupRegistryHandle() = default;
-    CleanupRegistryHandle(const CleanupRegistryHandle &) = delete;
-    CleanupRegistryHandle &operator=(const CleanupRegistryHandle &) = delete;
-    CleanupRegistryHandle(CleanupRegistryHandle &&) noexcept = default;
-    CleanupRegistryHandle &operator=(CleanupRegistryHandle &&other) noexcept;
-    void unregisterAll();
-  } cleanup_;
+  struct CleanupRegistryHandle;
+  std::unique_ptr<CleanupRegistryHandle> cleanup_;
   void registerTickCleanupTasks();
   void registerLightCleanupTask();
   void unregisterLightCleanupTask();
@@ -1044,6 +920,17 @@ private:
   std::unique_ptr<BlockEventQueue> blockEventQueue_;
   std::vector<BlockEvent> blockEventsToReschedule_;
   std::int64_t nextSubTickCount();
+
+  struct NeighborUpdaterDeleter {
+    void operator()(NeighborUpdater *p) const noexcept;
+  };
+  static std::unique_ptr<NeighborUpdater, NeighborUpdaterDeleter>
+  makeNeighborUpdater(int maxUpdates);
+  friend struct NeighborUpdater;
+  std::unique_ptr<NeighborUpdater, NeighborUpdaterDeleter> neighborUpdater_;
+
+  std::unique_ptr<WorldDiagnostics> diagnostics_;
+  std::unique_ptr<BlockEntityTickManager> blockEntityTickers_;
 
   struct ExplosionWorkspaceDeleter {
     void operator()(ExplosionWorkspace *p) const noexcept;

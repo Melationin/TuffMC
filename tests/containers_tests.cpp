@@ -1,6 +1,8 @@
 #include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/level/block_entity_tickers.hpp"
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/fluid/fluid.hpp"
 #include "redstone/world/chunk/litematic.hpp"
@@ -349,14 +351,15 @@ void testLithiumSleepingTickerAndWakeups() {
   }
   // Settle initial tick -> all 50 transition to SleepIndefinite.
   tickN(w, 5);
-  assert(w.containerTickStats.sleepTransitions >= 50);
+  auto &cStats = w.diagnostics().containerTickStats;
+  assert(cStats.sleepTransitions >= 50);
 
   // Reset counters and run 200 ticks: ZERO active hopper ticks should occur!
-  const auto activeBefore = w.containerTickStats.activeTicks;
-  const auto skippedBefore = w.containerTickStats.sleepingSkippedTicks;
+  const auto activeBefore = cStats.activeTicks;
+  const auto skippedBefore = cStats.sleepingSkippedTicks;
   tickN(w, 200);
-  assert(w.containerTickStats.activeTicks == activeBefore);
-  assert(w.containerTickStats.sleepingSkippedTicks - skippedBefore >= 50ULL * 200ULL);
+  assert(cStats.activeTicks == activeBefore);
+  assert(cStats.sleepingSkippedTicks - skippedBefore >= 50ULL * 200ULL);
 
   // Wakeup 1: spawning ItemEntity above sleeping hopper {5, 64, 2}.
   w.spawnItemAt({5.5, 65.2, 2.5}, "diamond");
@@ -368,11 +371,11 @@ void testLithiumSleepingTickerAndWakeups() {
   // Wakeup 2: placing a chest above sleeping hopper {8, 64, 2} and inserting into chest via setChanged.
   w.setBlock({8, 65, 2}, Blocks::CHEST.defaultState().with("facing", "north"), 3);
   tickN(w, 5); // hopper sees empty chest and goes back to sleep!
-  const auto wakesBeforeChest = w.containerTickStats.wakeups;
+  const auto wakesBeforeChest = cStats.wakeups;
   auto feedChest = chestEntityAt(w, {8, 65, 2});
   feedChest->setItem(0, itemStack("iron_ingot", 3));
   feedChest->setChanged(w);
-  assert(w.containerTickStats.wakeups > wakesBeforeChest);
+  assert(cStats.wakeups > wakesBeforeChest);
   tickN(w, 30);
   auto wokeByChest = hopperEntityAt(w, {8, 64, 2});
   assert(wokeByChest && wokeByChest->getItem(0).id == "minecraft:iron_ingot" &&
@@ -389,10 +392,10 @@ void testLithiumSleepingTickerAndWakeups() {
     fullDst->setItem(s, itemStack("smooth_stone", 64));
   fullDst->setChanged(w);
   tickN(w, 12); // settles & sleeps on full dest chest (cache hit!).
-  assert(w.containerTickStats.cachedFullChecks > 0);
-  const auto activeAfterFullSleep = w.containerTickStats.activeTicks;
+  assert(cStats.cachedFullChecks > 0);
+  const auto activeAfterFullSleep = cStats.activeTicks;
   tickN(w, 20);
-  assert(w.containerTickStats.activeTicks == activeAfterFullSleep);
+  assert(cStats.activeTicks == activeAfterFullSleep);
 
   // Drain one slot from dest chest -> wakes hopper immediately and resumes pushing!
   fullDst->removeItemNoUpdate(0);
@@ -627,11 +630,12 @@ void testUnifiedBlockEntitySkeleton() {
                               });
   assert(countInChunk == 1);
 
-  w.genericBlockEntityTickers.push_back(World::GenericBlockEntityTicker{
-      placedComp, Pos{2, 64, 2},
-      [](World &, Pos, const BlockState &, BlockEntity &be) {
-        static_cast<ComparatorBlockEntity &>(be).outputSignal += 1;
-      }});
+  w.blockEntityTickers().genericBlockEntityTickers.push_back(
+      GenericBlockEntityTicker{
+          placedComp, Pos{2, 64, 2},
+          [](World &, Pos, const BlockState &, BlockEntity &be) {
+            static_cast<ComparatorBlockEntity &>(be).outputSignal += 1;
+          }});
   w.tick();
   assert(w.comparatorOutput({2, 64, 2}) == 10);
 
@@ -640,7 +644,7 @@ void testUnifiedBlockEntitySkeleton() {
   assert(w.getBlockEntity({2, 64, 2}) == nullptr);
   assert(w.comparatorOutput({2, 64, 2}) == 0);
   w.tick();
-  assert(w.genericBlockEntityTickers.empty());
+  assert(w.blockEntityTickers().genericBlockEntityTickers.empty());
 }
 
 void testDispenserRegistryAndBehaviors() {

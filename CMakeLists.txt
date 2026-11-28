@@ -83,6 +83,7 @@ add_library(redstone_core
   src/world/level/chunk_map.cpp
   src/world/level/block_updates.cpp
   src/world/level/random_tick_world.cpp
+  src/world/level/world_tick.cpp
   src/world/level/weather.cpp
   src/world/block/block_behaviours.cpp
   src/world/block/entity_behaviours.cpp

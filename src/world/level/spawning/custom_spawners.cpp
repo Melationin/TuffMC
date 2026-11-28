@@ -573,7 +573,7 @@ void redstone::World::tickCustomSpawners(bool spawnEnemies) {
   if (!customSpawnersEnabled)
     return;
   const auto start = std::chrono::steady_clock::now();
-  worldgen::CustomSpawnerStats &stats = customSpawners_.stats;
+  worldgen::CustomSpawnerStats &stats = customSpawners_->stats;
   ++stats.ticks;
   // ServerChunkCache.tickChunks 只在 doMobSpawning 为真时调用 customSpawners。
   if (!rules.spawnMobs) {
@@ -584,7 +584,7 @@ void redstone::World::tickCustomSpawners(bool spawnEnemies) {
             .count());
     return;
   }
-  customSpawners_.tick(*this, spawnEnemies);
+  customSpawners_->tick(*this, spawnEnemies);
   stats.lastTickNs = static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now() - start)
