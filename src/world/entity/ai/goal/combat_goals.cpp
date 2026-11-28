@@ -1,7 +1,7 @@
 #include "redstone/world/entity/ai/goal/combat_goals.hpp"
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/player.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 
 #include <algorithm>
 

@@ -10,7 +10,7 @@
 #include "redstone/world/item/potion.hpp"
 #include "redstone/world/item/potion_brewing.hpp"
 #include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 
 #include <cassert>
 #include <cmath>

@@ -5,7 +5,7 @@
 #include "redstone/core/hash.hpp"
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 
 #include <algorithm>
 #include <array>

@@ -9,7 +9,7 @@
 //   - 不得跨区块卸载/重载存活：chunk 释放后窗口里的 BlockSection* 会悬空。
 
 #include "redstone/world/chunk/chunk_section.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 
 #include <array>
 #include <cmath>

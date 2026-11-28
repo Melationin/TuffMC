@@ -15,7 +15,7 @@
 //
 // 所有输出都是实测值；未达标时只打印 FAIL 与数值，绝不为达标调整夹具或跳过计时。
 #include "redstone/world/block/block.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/mob.hpp"

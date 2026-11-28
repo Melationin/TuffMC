@@ -2,7 +2,7 @@
 
 #include "picojson.h"
 #include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/core/hash.hpp"
 #include "redstone/world/levelgen/chunk_generator.hpp"
 #include "redstone/world/levelgen/noise_chunk_generator.hpp"

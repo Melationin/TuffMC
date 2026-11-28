@@ -1,6 +1,6 @@
 #include "redstone/world/entity/ai/navigation/wall_climber_navigation.hpp"
 #include "redstone/world/entity/mob.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 
 #include <algorithm>
 #include <cmath>

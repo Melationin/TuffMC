@@ -1,7 +1,7 @@
 #include "redstone/world/levelgen/chunk_generator.hpp"
 
 #include "redstone/world/level/chunk_map.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/light/chunk_input.hpp"
 #include "redstone/world/light/initial_chunk_lighter.hpp"
 #include "redstone/world/light/service.hpp"

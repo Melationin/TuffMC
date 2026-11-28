@@ -5,7 +5,7 @@
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/loot/loot_context.hpp"
 #include "redstone/world/loot/loot_table.hpp"
 #include "redstone/world/loot/loot_table_registry.hpp"

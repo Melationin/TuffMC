@@ -2,7 +2,7 @@
 // 口径遵循 docs/spawn/mob_spawning_testing_plan.md 第 1 节：
 //   * 硬不变量（禁刷/上限/24 格圈/门控）用确定性断言；
 //   * 随机行为用「同夹具多刻统计收敛」验证，不锁随机序列。
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/player.hpp"

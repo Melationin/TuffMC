@@ -10,7 +10,7 @@
 #include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_use.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 
 #include <algorithm>
 #include <cassert>

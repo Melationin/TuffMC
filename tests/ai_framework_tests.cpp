@@ -6,7 +6,7 @@
 #include "redstone/world/entity/ai/goal/goal_selector.hpp"
 #include "redstone/world/entity/ai/sensing/sensing.hpp"
 #include "redstone/world/entity/mob.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/level/world_diagnostics.hpp"
 
 #include <cmath>

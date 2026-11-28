@@ -1,7 +1,7 @@
 #pragma once
 // 轻量调试客户端纹理管理器：基于 Windows WIC 解码方块 PNG 并上传为 OpenGL 1.1 2D 纹理，
 // 同时提供方块状态到各面贴图文件名的轻量映射（无需解析完整原版 JSON 模型）。
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 // Windows 的 OpenGL 1.1 头文件依赖 Win32 调用约定宏，必须在 <gl/GL.h> 之前引入 <windows.h>。
 // clang-format off
 #include <windows.h>

@@ -1,6 +1,6 @@
 #pragma once
 // 模拟引擎内部共享头文件：定义分区块计划刻队列（TickQueueOf / ChunkTicksOf）、开放寻址哈希容器、方块事件队列与原版更新顺序常量，仅由 src/engine/*.cpp 包含。
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/core/periodic_cleanup.hpp"
 #include "redstone/world/level/block_entity_tickers.hpp"
 #include "redstone/world/level/spawning/custom_spawners.hpp"

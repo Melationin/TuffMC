@@ -6,7 +6,7 @@
 #include "redstone/world/entity/ai/goal/target_goals.hpp"
 #include "redstone/world/entity/player.hpp"
 #include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/level/spawning/spawn_placement.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 

@@ -3,7 +3,7 @@
 // 存在原因：将对齐原版 26.1 的 BlockUtil、PortalShape 与 PortalForcer 行为从方块交互和实体刻中
 // 解耦，供打火石点燃、实体碰撞跨维及传送门生成/复用测试共同调用。
 
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/entity/entity.hpp"
 
 #include <cstdint>

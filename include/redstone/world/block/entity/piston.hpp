@@ -1,7 +1,7 @@
 #pragma once
 // 活塞推进与移动方块实体系统：定义 36 号方块对应的 `PistonMovingBlockEntity`、
 // 遵循 12 格上限的 `PistonStructureResolver` 结构解析器，以及活塞事件与实体推动入口。
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include <memory>
 #include <span>
 #include <vector>

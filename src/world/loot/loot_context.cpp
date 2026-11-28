@@ -1,6 +1,6 @@
 #include "redstone/world/loot/loot_context.hpp"
 
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>

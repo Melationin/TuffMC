@@ -1,7 +1,7 @@
 // S-2：SpawnPlacements / isValidSpawn / mobsAt 判定层回归测试（P-01 ~ P-07）。
 // 全部为确定性硬断言；唯一涉及随机的地方用「大样本必有一次命中」的统计断言，
 // 不锁定随机序列（见 docs/spawn/mob_spawning_testing_plan.md 第 1 节三原则）。
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/player.hpp"

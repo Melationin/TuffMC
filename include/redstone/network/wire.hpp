@@ -1,7 +1,7 @@
 #pragma once
 // 协议 775 线格式（Wire Format）底层编解码原语：定义字节流 Writer/Reader、包帧封装、
 // 协议注册表映射、线程安全的冻结区块/光照快照以及异步延迟发包描述符 OutPacket。
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include <filesystem>
 #include <functional>
 #include <span>

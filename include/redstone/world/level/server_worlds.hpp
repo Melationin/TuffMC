@@ -1,7 +1,7 @@
 #pragma once
 // 多维度服务端世界管理：封装各维度的运行时实例（DimensionLevel）与跨维度协同入口（ServerWorldSet）。
 #include "redstone/world/level/dimension.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/level/portal.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include "redstone/world/level/world_chunk_manager.hpp"

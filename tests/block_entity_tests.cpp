@@ -5,7 +5,7 @@
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/level/block_entity_tickers.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #ifdef REDSTONE_HAVE_PROTOCOL
 #include "redstone/network/session.hpp"
 #include "redstone/network/wire.hpp"

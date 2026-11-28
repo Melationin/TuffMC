@@ -1,7 +1,7 @@
 #pragma once
 // 红石元件与信号系统接口：声明计划刻优先级常量、原版红石信号/模拟量查询函数、
 // 红石元件放置与交互辅助函数，以及绑定到 `BlockBehaviours` 的原版 `BlockBehaviour` 回调。
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 
 namespace redstone {
 

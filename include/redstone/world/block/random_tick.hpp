@@ -2,7 +2,7 @@
 // 随机刻世界访问抽象接口：将随机刻方块逻辑（草方块蔓延、火蔓延、树苗生长、蘑菇存活等）
 // 与 `World` 存储解耦，并在光照、流体或标签等系统未就绪时通过 `std::nullopt` 显式上报缺失。
 
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 
 namespace redstone {
 // 面向未来完整 `ServerLevel` 集成的随机刻查询与写入抽象接口。

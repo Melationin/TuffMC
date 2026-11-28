@@ -1,7 +1,7 @@
 #pragma once
 // 流体流动模拟与含水方块交互逻辑，对齐原版 `FlowingFluid.java` 与 `LiquidBlock.java`。
 // 所有读写均经由 `World` 的标准方块级接口进行，确保流体刻遵守常规的邻接更新与计划刻链。
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/fluid/fluid.hpp"
 
 // 对应 `net/minecraft/world/level/material/FlowingFluid.java`。

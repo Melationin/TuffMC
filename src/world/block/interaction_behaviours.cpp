@@ -5,7 +5,7 @@
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/fluid/fluid_flow.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/levelgen/feature.hpp"
 
 #include <algorithm>

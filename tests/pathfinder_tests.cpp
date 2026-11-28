@@ -7,7 +7,7 @@
 #include "redstone/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
 #include "redstone/world/block/block.hpp"
 #include "redstone/world/entity/entity.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 
 #include <cassert>
 #include <cmath>

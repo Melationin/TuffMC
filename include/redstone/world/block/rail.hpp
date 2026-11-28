@@ -1,7 +1,7 @@
 #pragma once
 // 铁轨方块系统：提供 `RailShape` 形状辅助查询、矿车沿轨寻路出口计算，
 // 以及普通/动力/探测/激活铁轨的放置、信号与交互回调。
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include <string>
 
 namespace redstone {

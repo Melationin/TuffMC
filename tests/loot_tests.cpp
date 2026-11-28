@@ -14,7 +14,7 @@
 #include "redstone/world/entity/mob/piglin_bartering.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/level/server_worlds.hpp"
 #include "redstone/world/loot/loot_context.hpp"
 #include "redstone/world/loot/loot_table.hpp"

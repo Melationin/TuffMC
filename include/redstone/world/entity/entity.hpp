@@ -4,7 +4,7 @@
 ///
 /// 该头文件是整个实体子系统的根基，汇总了空间分桶索引（`EntitySectionBucket` 联动）、
 /// 物理碰撞、骑乘树、传送门状态机与同步元数据访问等公共契约，并在末尾统一引入各派生实体头文件。
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/entity/entity_data.hpp"
 #include "redstone/core/nbt.hpp"
 #include "redstone/world/block/rail.hpp"

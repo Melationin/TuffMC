@@ -1,7 +1,7 @@
 #pragma once
 // 方块体素形状与几何连接更新：提供按状态缓存的碰撞/轮廓 `VoxelShape`、
 // 面支撑强度（`SupportType`）判定，以及墙、栅栏、铁栏杆/玻璃板、楼梯的形状更新逻辑。
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include <vector>
 namespace redstone {
 // 对应原版 `SupportType`：分别检查方块面是否覆盖整面（`Full`）、

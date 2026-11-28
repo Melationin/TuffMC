@@ -5,7 +5,7 @@
 // 为在线服务端提供接近原版 ServerChunkCache/ChunkMap 的驻留与安全持久化协调层。
 
 #include "redstone/world/level/chunk_lifecycle.hpp"
-#include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world.hpp"
 #include "redstone/world/level/tickets.hpp"
 
 #include <atomic>
