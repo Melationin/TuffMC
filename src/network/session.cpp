@@ -6,6 +6,7 @@
 #include "redstone/world/entity/vehicle/boat.hpp"
 #include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/item/item_use.hpp"
+#include "redstone/world/item/item_wire_codec.hpp"
 #include <cmath>
 #include <numbers>
 #include "redstone/world/level/world_observers.hpp"
@@ -897,199 +898,26 @@ void Session::switchOrRespawnDimension(World &targetWorld,
 }
 void Session::encodeItemComponents(
     const ItemStack &item, std::vector<std::pair<int, Writer>> &encoded) const {
-  if (!item.components)
-    return;
-  const ItemComponentData &c = *item.components;
-  // Serialize primitive DataComponentType IDs matching 26.1 DataComponents.java.
-  if (c.maxStackSize) {
-    Writer w;
-    w.varInt(*c.maxStackSize);
-    encoded.emplace_back(1, std::move(w));
-  }
-  if (c.maxDamage) {
-    Writer w;
-    w.varInt(*c.maxDamage);
-    encoded.emplace_back(2, std::move(w));
-  }
-  if (c.damage > 0) {
-    Writer w;
-    w.varInt(c.damage);
-    encoded.emplace_back(3, std::move(w));
-  }
-  if (c.unbreakable) {
-    encoded.emplace_back(4, Writer{});
-  }
-  if (c.customName && !c.customName->empty()) {
-    Writer w;
-    nbtText(w, *c.customName);
-    encoded.emplace_back(6, std::move(w));
-  }
-  if (c.itemName && !c.itemName->empty()) {
-    Writer w;
-    nbtText(w, *c.itemName);
-    encoded.emplace_back(9, std::move(w));
-  }
-  if (!c.enchantments.empty()) {
-    Writer w;
-    std::vector<std::pair<int, int>> pairs;
-    for (const auto &[enchKey, lvl] : c.enchantments) {
-      if (lvl <= 0)
-        continue;
-      const int eid = data_.registry.enchantmentId(enchKey);
-      if (eid >= 0)
-        pairs.emplace_back(eid, lvl);
-    }
-    if (!pairs.empty()) {
-      w.varInt(static_cast<int>(pairs.size()));
-      for (const auto &[eid, lvl] : pairs) {
-        w.varInt(eid);
-        w.varInt(lvl);
-      }
-      encoded.emplace_back(13, std::move(w));
-    }
-  }
-  if (c.repairCost) {
-    Writer w;
-    w.varInt(*c.repairCost);
-    encoded.emplace_back(19, std::move(w));
-  }
-  if (!c.storedEnchantments.empty()) {
-    Writer w;
-    std::vector<std::pair<int, int>> pairs;
-    for (const auto &[enchKey, lvl] : c.storedEnchantments) {
-      if (lvl <= 0)
-        continue;
-      const int eid = data_.registry.enchantmentId(enchKey);
-      if (eid >= 0)
-        pairs.emplace_back(eid, lvl);
-    }
-    if (!pairs.empty()) {
-      w.varInt(static_cast<int>(pairs.size()));
-      for (const auto &[eid, lvl] : pairs) {
-        w.varInt(eid);
-        w.varInt(lvl);
-      }
-      encoded.emplace_back(42, std::move(w));
-    }
-  }
-  if (c.dyedColor) {
-    Writer w;
-    w.i32(static_cast<std::int32_t>(*c.dyedColor));
-    encoded.emplace_back(44, std::move(w));
-  }
-  if (!c.chargedProjectiles.empty()) {
-    Writer w;
-    std::vector<const ItemStack *> nonEmpty;
-    for (const auto &proj : c.chargedProjectiles) {
-      if (!proj.empty())
-        nonEmpty.push_back(&proj);
-    }
-    if (!nonEmpty.empty()) {
-      w.varInt(static_cast<int>(nonEmpty.size()));
-      for (const ItemStack *proj : nonEmpty) {
-        w.varInt(data_.registry.itemId(proj->id));
-        w.varInt(proj->count);
-        writeComponentPatch(w, *proj);
-      }
-      encoded.emplace_back(49, std::move(w));
-    }
-  }
-  if (!c.potionId.empty() || c.potionCustomColor ||
-      !c.potionCustomEffects.empty() || c.potionCustomName) {
-    const PotionDef *def =
-        !c.potionId.empty() ? potionByName(c.potionId) : nullptr;
-    if (def || c.potionCustomColor || !c.potionCustomEffects.empty() ||
-        c.potionCustomName) {
-      Writer w;
-      w.bool_(def != nullptr);
-      if (def)
-        w.varInt(def->registryId);
-      w.bool_(c.potionCustomColor.has_value());
-      if (c.potionCustomColor)
-        w.i32(*c.potionCustomColor);
-      const std::size_t effLimit =
-          std::min<std::size_t>(c.potionCustomEffects.size(), 256);
-      w.varInt(static_cast<int>(effLimit));
-      auto writeDetails = [&](const MobEffectInstance &eff, auto &self) -> void {
-        w.varInt(std::clamp(eff.amplifier, 0, 255));
-        w.varInt(eff.duration);
-        w.bool_(eff.ambient);
-        w.bool_(eff.visible);
-        w.bool_(eff.showIcon);
-        w.bool_(eff.hiddenEffect != nullptr);
-        if (eff.hiddenEffect)
-          self(*eff.hiddenEffect, self);
-      };
-      for (std::size_t i = 0; i < effLimit; ++i) {
-        const MobEffectInstance &eff = c.potionCustomEffects[i];
-        w.varInt(mobEffectRegistryId(eff.effect));
-        writeDetails(eff, writeDetails);
-      }
-      w.bool_(c.potionCustomName.has_value());
-      if (c.potionCustomName)
-        w.string(*c.potionCustomName);
-      encoded.emplace_back(51, std::move(w));
-    }
-  }
-  if (!c.containerItems.empty()) {
-    Writer w;
-    const std::size_t limit = std::min<std::size_t>(c.containerItems.size(), 256);
-    w.varInt(static_cast<int>(limit));
-    for (std::size_t i = 0; i < limit; ++i) {
-      const ItemStack &sub = c.containerItems[i];
-      if (sub.empty()) {
-        w.bool_(false);
-      } else {
-        w.bool_(true);
-        w.varInt(data_.registry.itemId(sub.id));
-        w.varInt(sub.count);
-        writeComponentPatch(w, sub);
-      }
-    }
-    encoded.emplace_back(75, std::move(w));
-  }
-  if (!c.blockState.empty()) {
-    Writer w;
-    w.varInt(static_cast<int>(c.blockState.size()));
-    for (const auto &[k, v] : c.blockState) {
-      w.string(k);
-      w.string(v);
-    }
-    encoded.emplace_back(76, std::move(w));
-  }
-  // TODO(Batch1): serialize remaining extraComponents (trim, instrument,
-  // banner_patterns, etc.) when full DataComponent STREAM_CODECs are added.
+  if (item.components)
+    redstone::net::encodeItemComponents(data_.registry, *item.components,
+                                        encoded);
 }
 
 void Session::writeExactComponents(Writer &out, const ItemStack &item) const {
-  std::vector<std::pair<int, Writer>> encoded;
-  encodeItemComponents(item, encoded);
-  out.varInt(static_cast<int>(encoded.size()));
-  for (const auto &[cid, w] : encoded) {
-    out.varInt(cid);
-    out.raw(w.data);
-  }
+  redstone::net::writeExactComponents(out, data_.registry, item);
 }
 
 void Session::writeComponentPatch(Writer &out, const ItemStack &item) const {
-  std::vector<std::pair<int, Writer>> encoded;
-  encodeItemComponents(item, encoded);
-  out.varInt(static_cast<int>(encoded.size()));
-  out.varInt(0);
-  for (const auto &[cid, w] : encoded) {
-    out.varInt(cid);
-    out.raw(w.data);
+  if (item.components) {
+    redstone::net::writeComponentPatch(out, data_.registry, *item.components);
+  } else {
+    out.varInt(0);
+    out.varInt(0);
   }
 }
 
 void Session::stack(Writer &out, const ItemStack &item) const {
-  if (item.empty()) {
-    out.varInt(0);
-    return;
-  }
-  out.varInt(item.count);
-  out.varInt(data_.registry.itemId(item.id));
-  writeComponentPatch(out, item);
+  redstone::net::writeItemStack(out, data_.registry, item);
 }
 void Session::syncHeldEquipment() {
   if (!playerEntity_)

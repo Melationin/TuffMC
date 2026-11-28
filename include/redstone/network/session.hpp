@@ -16,6 +16,7 @@ class WorldClocks;
 enum class BuiltinWorldClock : std::uint8_t;
 }
 namespace redstone::net {
+struct MenuClickContext;
 // 由固定版本的原版编解码器导出的不可变协议数据（对齐 26.1 / 协议 775）。
 // 所有网络注册表 ID 均严格来自该导出数据，绝不从本模拟器较小的内置注册表中推断。
 struct ProtocolData {
@@ -292,6 +293,44 @@ private:
   void containerClick(Reader &);
   void containerButtonClick(Reader &);
   void containerClose(Reader &);
+  ItemStack getMenuSlot(const MenuClickContext &ctx, int menuSlot) const;
+  void setMenuSlot(MenuClickContext &ctx, int menuSlot, const ItemStack &val);
+  bool canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,
+                          const ItemStack &st) const;
+  bool canTakeFromMenuSlot(const MenuClickContext &ctx, int menuSlot) const;
+  int menuSlotMaxStack(const MenuClickContext &ctx, int menuSlot,
+                       const ItemStack &st) const;
+  void insertMenuRange(MenuClickContext &ctx, ItemStack &moving, int startSlot,
+                       int endExclusive, bool reverse = false);
+  int spaceForMenuStackInRange(const MenuClickContext &ctx, const ItemStack &st,
+                               int startSlot, int endExclusive) const;
+  void closePlayerInventoryMenu();
+  std::optional<ItemStack> performOneCraft(MenuClickContext &ctx);
+  void handleCraftingPickupOutput(MenuClickContext &ctx, int buttonNum);
+  void handleCraftingSwapOutput(MenuClickContext &ctx, int invIdx);
+  void handleCraftingThrowOutput(MenuClickContext &ctx);
+  void handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
+                                ItemStack &moving);
+  void handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
+                                   ItemStack &moving);
+  void handleStationQuickMove(MenuClickContext &ctx, int slotNum,
+                              ItemStack &moving);
+  void awardFurnaceXpOnOutputTake(int furnaceSlot2Before,
+                                  const MenuClickContext &ctx);
+  std::optional<ItemStack> performOneMerchantTrade();
+  void handleMerchantPickupOutput(int buttonNum);
+  void handleMerchantQuickMove(MenuClickContext &ctx, int slotNum,
+                               ItemStack &moving);
+  void handleMerchantSwapOutput(int invIdx);
+  void handleMerchantThrowOutput();
+  void handleMenuPickupClick(MenuClickContext &ctx, int slotNum, int buttonNum);
+  void handleMenuQuickMoveClick(MenuClickContext &ctx, int slotNum);
+  void handleMenuSwapClick(MenuClickContext &ctx, int slotNum, int buttonNum);
+  void handleMenuCloneClick(MenuClickContext &ctx, int slotNum);
+  void handleMenuThrowClick(MenuClickContext &ctx, int slotNum, int buttonNum);
+  void handleMenuQuickCraftClick(MenuClickContext &ctx, int slotNum,
+                                 int buttonNum);
+  void handleMenuPickupAllClick(MenuClickContext &ctx);
   void detachPlayerEntity();
   void runCommand(std::string_view line);
   void sendSuggestions(int requestId, std::string_view line);

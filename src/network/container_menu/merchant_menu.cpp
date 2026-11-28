@@ -1,0 +1,344 @@
+#include "network/container_menu/menu_internal.hpp"
+#include "redstone/world/entity/mob/villager.hpp"
+#include "redstone/world/entity/npc/merchant_offers.hpp"
+
+#include <algorithm>
+#include <optional>
+
+namespace redstone::net {
+
+AbstractVillager *Session::findOpenMerchant() const {
+  if (!openContainer_ || !openContainer_->isMerchantMenu || !world_)
+    return nullptr;
+  for (const auto &e : world_->entities) {
+    if (e && e->id == openContainer_->merchantEntityId && !e->isRemoved()) {
+      return dynamic_cast<AbstractVillager *>(e.get());
+    }
+  }
+  return nullptr;
+}
+
+void Session::openMerchantScreen(AbstractVillager &merchant) {
+  if (phase_ != Phase::Play || !world_)
+    return;
+  if (openContainer_)
+    closeOpenContainer(true);
+  const int cid = nextContainerId_;
+  nextContainerId_ = (nextContainerId_ % 100) + 1;
+
+  OpenContainer opened;
+  opened.containerId = cid;
+  opened.menuTypeId = 19; // MenuType.MERCHANT
+  opened.slotCount = 3;
+  opened.stateId = 1;
+  opened.isMerchantMenu = true;
+  opened.merchantEntityId = merchant.id;
+  openContainer_ = std::move(opened);
+
+  Writer openOut;
+  openOut.varInt(cid);
+  openOut.varInt(19);
+  nbtText(openOut, merchant.typeName() == "minecraft:wandering_trader"
+                       ? "Wandering Trader"
+                       : "Villager");
+  send("open_screen", std::move(openOut));
+  sendMerchantOffers(merchant);
+  sendContainerContent();
+}
+
+void Session::sendMerchantOffers(AbstractVillager &merchant) {
+  if (!openContainer_ || !openContainer_->isMerchantMenu ||
+      phase_ != Phase::Play || !world_) {
+    return;
+  }
+  const MerchantOffers &offers = merchant.getOffers(*world_);
+  const auto *villager = dynamic_cast<const Villager *>(&merchant);
+  const int level = villager ? villager->getVillagerData().level : 1;
+  const int xp = merchant.getVillagerXp();
+  const bool showProgress = (villager != nullptr);
+  const bool canRestock = merchant.canRestock();
+
+  auto writeItemCost = [&](Writer &out, const ItemStack &cost) {
+    out.varInt(data_.registry.itemId(cost.id));
+    out.varInt(std::max(1, cost.count));
+    writeExactComponents(out, cost);
+  };
+
+  Writer out;
+  out.varInt(openContainer_->containerId);
+  out.varInt(static_cast<int>(offers.offers.size()));
+  for (const MerchantOffer &offer : offers.offers) {
+    writeItemCost(out, offer.baseCostA);
+    stack(out, offer.result);
+    if (offer.costB.empty()) {
+      out.bool_(false);
+    } else {
+      out.bool_(true);
+      writeItemCost(out, offer.costB);
+    }
+    out.bool_(offer.isOutOfStock());
+    out.i32(offer.uses);
+    out.i32(offer.maxUses);
+    out.i32(offer.xp);
+    out.i32(offer.specialPriceDiff);
+    out.f32(offer.priceMultiplier);
+    out.i32(offer.demand);
+  }
+  out.varInt(level);
+  out.varInt(xp);
+  out.bool_(showProgress);
+  out.bool_(canRestock);
+  send("merchant_offers", std::move(out));
+
+  openContainer_->lastMerchantOffersCount = offers.offers.size();
+  openContainer_->lastMerchantXp = xp;
+  openContainer_->lastMerchantLevel = level;
+}
+
+void Session::updateMerchantSellItem() {
+  if (!openContainer_ || !openContainer_->isMerchantMenu || !world_)
+    return;
+  AbstractVillager *merchant = findOpenMerchant();
+  if (!merchant) {
+    openContainer_->merchantSlots[2] = {};
+    openContainer_->activeMerchantOfferIdx.reset();
+    return;
+  }
+  const ItemStack &s0 = openContainer_->merchantSlots[0];
+  const ItemStack &s1 = openContainer_->merchantSlots[1];
+  ItemStack buyA;
+  ItemStack buyB;
+  if (s0.empty()) {
+    buyA = s1;
+  } else {
+    buyA = s0;
+    buyB = s1;
+  }
+  if (buyA.empty()) {
+    openContainer_->merchantSlots[2] = {};
+    openContainer_->activeMerchantOfferIdx.reset();
+    return;
+  }
+  const auto &offers = merchant->getOffers(*world_).offers;
+  std::optional<std::size_t> matchedIdx;
+  const int hint = openContainer_->merchantSelectionHint;
+  if (hint >= 0 && static_cast<std::size_t>(hint) < offers.size()) {
+    const auto idx = static_cast<std::size_t>(hint);
+    if (offers[idx].satisfiedBy(buyA, buyB) ||
+        offers[idx].satisfiedBy(buyB, buyA)) {
+      matchedIdx = idx;
+    }
+  }
+  if (!matchedIdx) {
+    for (std::size_t i = 0; i < offers.size(); ++i) {
+      if (offers[i].satisfiedBy(buyA, buyB) ||
+          offers[i].satisfiedBy(buyB, buyA)) {
+        matchedIdx = i;
+        break;
+      }
+    }
+  }
+  if (matchedIdx && !offers[*matchedIdx].isOutOfStock()) {
+    openContainer_->merchantSlots[2] = offers[*matchedIdx].assemble();
+    openContainer_->activeMerchantOfferIdx = matchedIdx;
+  } else {
+    openContainer_->merchantSlots[2] = {};
+    openContainer_->activeMerchantOfferIdx.reset();
+  }
+}
+
+void Session::selectTrade(int tradeIndex) {
+  if (!openContainer_ || !openContainer_->isMerchantMenu || !world_ ||
+      phase_ != Phase::Play) {
+    return;
+  }
+  AbstractVillager *merchant = findOpenMerchant();
+  if (!merchant) {
+    closeOpenContainer(true);
+    return;
+  }
+  openContainer_->merchantSelectionHint = tradeIndex;
+  const auto &offers = merchant->getOffers(*world_).offers;
+  if (tradeIndex >= 0 && static_cast<std::size_t>(tradeIndex) < offers.size()) {
+    auto moveBackToInv = [&](int paySlot) -> bool {
+      ItemStack s =
+          openContainer_->merchantSlots[static_cast<std::size_t>(paySlot)];
+      if (s.empty())
+        return true;
+      auto mergeRange = [&](int start, int end) {
+        for (int i = start; i <= end && !s.empty(); ++i) {
+          if (!inventory_[i].empty() &&
+              inventory_[i].isSameItemSameComponents(s) &&
+              inventory_[i].count < inventory_[i].maxStackSize()) {
+            const int add = std::min(s.count, inventory_[i].maxStackSize() -
+                                                  inventory_[i].count);
+            inventory_[i].count += add;
+            s.count -= add;
+          }
+        }
+      };
+      auto emptyRange = [&](int start, int end) {
+        for (int i = start; i <= end && !s.empty(); ++i) {
+          if (inventory_[i].empty()) {
+            const int take = std::min(s.count, s.maxStackSize());
+            ItemStack placed = s;
+            placed.count = take;
+            inventory_[i] = std::move(placed);
+            s.count -= take;
+          }
+        }
+      };
+      mergeRange(9, 35);
+      mergeRange(0, 8);
+      emptyRange(9, 35);
+      emptyRange(0, 8);
+      openContainer_->merchantSlots[static_cast<std::size_t>(paySlot)] =
+          s.count > 0 ? std::move(s) : ItemStack{};
+      return openContainer_->merchantSlots[static_cast<std::size_t>(paySlot)]
+          .empty();
+    };
+
+    if (moveBackToInv(0) && moveBackToInv(1)) {
+      const MerchantOffer &offer = offers[static_cast<std::size_t>(tradeIndex)];
+      auto moveCostFromInv = [&](int paySlot, const ItemStack &cost) {
+        if (cost.empty())
+          return;
+        auto pullRange = [&](int start, int end) {
+          for (int i = start; i <= end; ++i) {
+            ItemStack &inv = inventory_[i];
+            if (inv.empty() || !itemMatchesCost(cost, inv))
+              continue;
+            ItemStack &cur =
+                openContainer_->merchantSlots[static_cast<std::size_t>(paySlot)];
+            if (cur.empty() || cur.isSameItemSameComponents(inv)) {
+              const int maxS = inv.maxStackSize();
+              const int curC = cur.empty() ? 0 : cur.count;
+              const int moveC = std::min(maxS - curC, inv.count);
+              if (moveC > 0) {
+                ItemStack nextCur = inv;
+                nextCur.count = curC + moveC;
+                cur = std::move(nextCur);
+                inv.count -= moveC;
+                if (inv.count <= 0)
+                  inv = {};
+                if (cur.count >= maxS)
+                  return;
+              }
+            }
+          }
+        };
+        pullRange(9, 35);
+        pullRange(0, 8);
+      };
+      moveCostFromInv(0, offer.baseCostA);
+      if (!offer.costB.empty())
+        moveCostFromInv(1, offer.costB);
+    }
+  }
+  updateMerchantSellItem();
+  ++openContainer_->stateId;
+  sendContainerContent();
+}
+
+std::optional<ItemStack> Session::performOneMerchantTrade() {
+  AbstractVillager *merchant = findOpenMerchant();
+  if (!merchant || !openContainer_->activeMerchantOfferIdx)
+    return std::nullopt;
+  auto &offers = merchant->mutableOffers().offers;
+  const std::size_t idx = *openContainer_->activeMerchantOfferIdx;
+  if (idx >= offers.size())
+    return std::nullopt;
+  MerchantOffer &offer = offers[idx];
+  if (offer.isOutOfStock())
+    return std::nullopt;
+  ItemStack &s0 = openContainer_->merchantSlots[0];
+  ItemStack &s1 = openContainer_->merchantSlots[1];
+  if (!offer.take(s0, s1) && !offer.take(s1, s0))
+    return std::nullopt;
+  ItemStack out = offer.assemble();
+  merchant->notifyTrade(*world_, offer, playerEntity_.get());
+  return out;
+}
+
+void Session::handleMerchantPickupOutput(int buttonNum) {
+  const ItemStack &preview = openContainer_->merchantSlots[2];
+  const bool canHold =
+      carriedItem_.empty() ||
+      (carriedItem_.isSameItemSameComponents(preview) &&
+       carriedItem_.count + preview.count <= carriedItem_.maxStackSize());
+  if ((buttonNum == 0 || buttonNum == 1) && canHold) {
+    if (auto bought = performOneMerchantTrade()) {
+      if (carriedItem_.empty())
+        carriedItem_ = std::move(*bought);
+      else
+        carriedItem_.count += bought->count;
+      updateMerchantSellItem();
+      if (AbstractVillager *merchant = findOpenMerchant())
+        sendMerchantOffers(*merchant);
+    }
+  }
+}
+
+void Session::handleMerchantQuickMove(MenuClickContext &ctx, int slotNum,
+                                      ItemStack &moving) {
+  if (slotNum == 2) {
+    bool tradedAny = false;
+    while (canTakeFromMenuSlot(ctx, 2)) {
+      const ItemStack preview = openContainer_->merchantSlots[2];
+      if (spaceForMenuStackInRange(ctx, preview, ctx.externalCount,
+                                   ctx.totalSlots) < preview.count) {
+        break;
+      }
+      auto bought = performOneMerchantTrade();
+      if (!bought)
+        break;
+      tradedAny = true;
+      insertMenuRange(ctx, *bought, ctx.externalCount, ctx.totalSlots);
+      updateMerchantSellItem();
+    }
+    if (tradedAny) {
+      if (AbstractVillager *merchant = findOpenMerchant())
+        sendMerchantOffers(*merchant);
+    }
+    return;
+  }
+  if (slotNum < ctx.externalCount) {
+    insertMenuRange(ctx, moving, ctx.externalCount, ctx.totalSlots);
+    setMenuSlot(ctx, slotNum, moving);
+    return;
+  }
+  insertMenuRange(ctx, moving, 0, 2);
+  if (!moving.empty()) {
+    if (slotNum < ctx.externalCount + 27)
+      insertMenuRange(ctx, moving, ctx.externalCount + 27, ctx.totalSlots);
+    else
+      insertMenuRange(ctx, moving, ctx.externalCount, ctx.externalCount + 27);
+  }
+  setMenuSlot(ctx, slotNum, moving);
+}
+
+void Session::handleMerchantSwapOutput(int invIdx) {
+  if (!inventory_[invIdx].empty())
+    return;
+  if (auto bought = performOneMerchantTrade()) {
+    inventory_[invIdx] = std::move(*bought);
+    updateMerchantSellItem();
+    if (AbstractVillager *merchant = findOpenMerchant())
+      sendMerchantOffers(*merchant);
+  }
+}
+
+void Session::handleMerchantThrowOutput() {
+  if (!world_->isChunkLoaded(chunkCoord(position_.x),
+                             chunkCoord(position_.z))) {
+    return;
+  }
+  if (auto bought = performOneMerchantTrade()) {
+    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(*bought));
+    updateMerchantSellItem();
+    if (AbstractVillager *merchant = findOpenMerchant())
+      sendMerchantOffers(*merchant);
+  }
+}
+
+} // namespace redstone::net

@@ -298,9 +298,14 @@ include(CTest)
 option(REDSTONE_BUILD_VANILLA_SERVER "Build the optional protocol 775 native server" OFF)
 if(REDSTONE_BUILD_VANILLA_SERVER)
   add_library(redstone_protocol
+    src/world/item/item_wire_codec.cpp
     src/network/wire.cpp
     src/network/session.cpp
-    src/network/session_interaction.cpp
+    src/network/session_world_interaction.cpp
+    src/network/container_menu/container_menu.cpp
+    src/network/container_menu/crafting_menu.cpp
+    src/network/container_menu/station_menu.cpp
+    src/network/container_menu/merchant_menu.cpp
     src/network/session_tracking.cpp)
   target_include_directories(redstone_protocol PRIVATE src)
   target_link_libraries(redstone_protocol PUBLIC redstone_core)

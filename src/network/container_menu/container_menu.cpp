@@ -1,0 +1,977 @@
+#include "network/container_menu/menu_internal.hpp"
+#include "redstone/world/entity/mob/villager.hpp"
+#include "redstone/world/item/item_wire_codec.hpp"
+
+#include <algorithm>
+#include <array>
+#include <vector>
+
+namespace redstone::net {
+
+void Session::sendContainerContent() {
+  if (!openContainer_ || phase_ != Phase::Play)
+    return;
+  if (openContainer_->isEnchantmentMenu) {
+    Writer out;
+    out.varInt(openContainer_->containerId);
+    out.varInt(openContainer_->stateId);
+    out.varInt(2 + 36);
+    stack(out, openContainer_->transientSlots[0]);
+    stack(out, openContainer_->transientSlots[1]);
+    for (int i = 9; i <= 35; ++i)
+      stack(out, inventory_[i]);
+    for (int i = 0; i <= 8; ++i)
+      stack(out, inventory_[i]);
+    stack(out, carriedItem_);
+    send("container_set_content", std::move(out));
+    return;
+  }
+  if (openContainer_->isMerchantMenu) {
+    Writer out;
+    out.varInt(openContainer_->containerId);
+    out.varInt(openContainer_->stateId);
+    out.varInt(3 + 36);
+    for (int i = 0; i < 3; ++i)
+      stack(out, openContainer_->merchantSlots[static_cast<std::size_t>(i)]);
+    for (int i = 9; i <= 35; ++i)
+      stack(out, inventory_[i]);
+    for (int i = 0; i <= 8; ++i)
+      stack(out, inventory_[i]);
+    stack(out, carriedItem_);
+    send("container_set_content", std::move(out));
+    return;
+  }
+  if (openContainer_->isCraftingMenu) {
+    Writer out;
+    out.varInt(openContainer_->containerId);
+    out.varInt(openContainer_->stateId);
+    out.varInt(10 + 36);
+    for (int i = 0; i < 10; ++i)
+      stack(out, openContainer_->craftingSlots[static_cast<std::size_t>(i)]);
+    for (int i = 9; i <= 35; ++i)
+      stack(out, inventory_[i]);
+    for (int i = 0; i <= 8; ++i)
+      stack(out, inventory_[i]);
+    stack(out, carriedItem_);
+    send("container_set_content", std::move(out));
+    return;
+  }
+  ResolvedContainerView view =
+      resolveContainerView(*world_, openContainer_->pos, false);
+  if (!view.valid() || view.size() != openContainer_->slotCount) {
+    closeOpenContainer(true);
+    return;
+  }
+  const int n = openContainer_->slotCount;
+  Writer out;
+  out.varInt(openContainer_->containerId);
+  out.varInt(openContainer_->stateId);
+  out.varInt(n + 36);
+  for (int i = 0; i < n; ++i)
+    stack(out, view.getItem(i));
+  for (int i = 9; i <= 35; ++i)
+    stack(out, inventory_[i]);
+  for (int i = 0; i <= 8; ++i)
+    stack(out, inventory_[i]);
+  stack(out, carriedItem_);
+  send("container_set_content", std::move(out));
+  openContainer_->lastSeenModCount = viewModSignature(view);
+}
+
+void Session::openContainerScreen(Pos pos, const BlockState &state) {
+  if (state.is(Blocks::ENCHANTING_TABLE)) {
+    if (openContainer_)
+      closeOpenContainer(false);
+    const int cid = nextContainerId_;
+    nextContainerId_ = (nextContainerId_ % 100) + 1;
+    OpenContainer opened;
+    opened.containerId = cid;
+    opened.menuTypeId = 13; // MenuType.ENCHANTMENT
+    opened.pos = pos;
+    opened.slotCount = 2;
+    opened.stateId = 1;
+    opened.isEnchantmentMenu = true;
+    opened.enchantmentSeed =
+        playerEntity_ ? playerEntity_->enchantmentSeed
+                      : static_cast<int>(world_->random.nextInt());
+    openContainer_ = std::move(opened);
+    Writer openOut;
+    openOut.varInt(cid);
+    openOut.varInt(13);
+    nbtText(openOut, "Enchant");
+    send("open_screen", std::move(openOut));
+    sendContainerContent();
+    sendEnchantmentMenuData();
+    return;
+  }
+  if (state.is(Blocks::CRAFTING_TABLE)) {
+    if (openContainer_)
+      closeOpenContainer(false);
+    const int cid = nextContainerId_;
+    nextContainerId_ = (nextContainerId_ % 100) + 1;
+    OpenContainer opened;
+    opened.containerId = cid;
+    opened.menuTypeId = 12; // MenuType.CRAFTING
+    opened.pos = pos;
+    opened.slotCount = 10;
+    opened.stateId = 1;
+    opened.isCraftingMenu = true;
+    openContainer_ = std::move(opened);
+    Writer openOut;
+    openOut.varInt(cid);
+    openOut.varInt(12);
+    nbtText(openOut, "Crafting");
+    send("open_screen", std::move(openOut));
+    sendContainerContent();
+    return;
+  }
+  const BlockEntityType beType = blockEntityTypeForBlock(state);
+  const BlockEntityTypeDesc &desc = blockEntityTypeDesc(beType);
+  if (!desc.isContainer())
+    return;
+  ensureContainerBlockEntity(*world_, pos, state);
+  ResolvedContainerView view =
+      resolveContainerView(*world_, pos, false, false);
+  if (!view.valid())
+    return;
+  if (playerEntity_ && playerEntity_->spectator &&
+      ((view.first && view.first->lootTable.has_value()) ||
+       (view.second && view.second->lootTable.has_value()))) {
+    return;
+  }
+  if (view.first)
+    view.first->unpackLootTable(*world_, playerEntity_.get());
+  if (view.second)
+    view.second->unpackLootTable(*world_, playerEntity_.get());
+  if (openContainer_)
+    closeOpenContainer(false);
+
+  const int slotCount = view.size();
+  const int menuId = desc.menuTypeId(slotCount);
+  const int cid = nextContainerId_;
+  nextContainerId_ = (nextContainerId_ % 100) + 1;
+
+  OpenContainer opened;
+  opened.containerId = cid;
+  opened.menuTypeId = menuId;
+  opened.pos = pos;
+  opened.type = beType;
+  opened.slotCount = slotCount;
+  opened.stateId = 1;
+  opened.lastSeenModCount = viewModSignature(view);
+  openContainer_ = std::move(opened);
+
+  containerUpdateOpenCount(*world_, pos, state, +1);
+  if (playerEntity_ && !playerEntity_->creative && !playerEntity_->spectator &&
+      isGuardedByPiglins(state)) {
+    PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, false);
+  }
+
+  Writer openOut;
+  openOut.varInt(cid);
+  openOut.varInt(menuId);
+  nbtText(openOut, std::string(desc.menuTitle(slotCount)));
+  send("open_screen", std::move(openOut));
+  sendContainerContent();
+  if (beType == BlockEntityType::BrewingStand)
+    sendBrewingStandMenuData(true);
+  else if (isFurnaceType(beType))
+    sendFurnaceMenuData(true);
+}
+
+void Session::returnItemToInventory(ItemStack stack) {
+  for (int i = 0; i <= 35 && !stack.empty(); ++i) {
+    if (!inventory_[i].empty() &&
+        inventory_[i].isSameItemSameComponents(stack) &&
+        inventory_[i].count < inventory_[i].maxStackSize()) {
+      const int add = std::min(stack.count,
+                               inventory_[i].maxStackSize() - inventory_[i].count);
+      inventory_[i].count += add;
+      stack.count -= add;
+    }
+  }
+  for (int i = 0; i <= 35 && !stack.empty(); ++i) {
+    if (inventory_[i].empty()) {
+      const int take = std::min(stack.count, stack.maxStackSize());
+      ItemStack placed = stack;
+      placed.count = take;
+      inventory_[i] = std::move(placed);
+      stack.count -= take;
+    }
+  }
+  if (!stack.empty() && world_->isChunkLoaded(chunkCoord(position_.x),
+                                              chunkCoord(position_.z))) {
+    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(stack));
+  }
+}
+
+void Session::closeOpenContainer(bool sendPacket) {
+  if (!openContainer_)
+    return;
+  const int cid = openContainer_->containerId;
+  const Pos pos = openContainer_->pos;
+  std::array<ItemStack, 2> returnedEnchantSlots;
+  const bool wasEnchantmentMenu = openContainer_->isEnchantmentMenu;
+  if (wasEnchantmentMenu)
+    returnedEnchantSlots = std::move(openContainer_->transientSlots);
+  const bool wasMerchantMenu = openContainer_->isMerchantMenu;
+  std::array<ItemStack, 2> returnedMerchantSlots;
+  AbstractVillager *merchant = wasMerchantMenu ? findOpenMerchant() : nullptr;
+  if (wasMerchantMenu) {
+    returnedMerchantSlots[0] = std::move(openContainer_->merchantSlots[0]);
+    returnedMerchantSlots[1] = std::move(openContainer_->merchantSlots[1]);
+  }
+  const bool wasCraftingMenu = openContainer_->isCraftingMenu;
+  std::array<ItemStack, 9> returnedCraftingSlots;
+  if (wasCraftingMenu) {
+    for (int i = 0; i < 9; ++i) {
+      returnedCraftingSlots[static_cast<std::size_t>(i)] = std::move(
+          openContainer_->craftingSlots[static_cast<std::size_t>(i + 1)]);
+    }
+  }
+  openContainer_.reset();
+  if (wasEnchantmentMenu) {
+    for (ItemStack &s : returnedEnchantSlots) {
+      if (!s.empty())
+        returnItemToInventory(std::move(s));
+    }
+  }
+  if (wasMerchantMenu) {
+    if (merchant)
+      merchant->setTradingPlayer(nullptr);
+    for (ItemStack &s : returnedMerchantSlots) {
+      if (!s.empty()) {
+        if (!playerEntity_ || !playerEntity_->isAlive()) {
+          if (world_->isChunkLoaded(chunkCoord(position_.x),
+                                    chunkCoord(position_.z))) {
+            world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(s));
+          }
+        } else {
+          returnItemToInventory(std::move(s));
+        }
+      }
+    }
+  }
+  if (wasCraftingMenu) {
+    for (ItemStack &s : returnedCraftingSlots) {
+      if (!s.empty()) {
+        if (!playerEntity_ || !playerEntity_->isAlive()) {
+          if (world_->isChunkLoaded(chunkCoord(position_.x),
+                                    chunkCoord(position_.z))) {
+            world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(s));
+          }
+        } else {
+          returnItemToInventory(std::move(s));
+        }
+      }
+    }
+  }
+  if (!carriedItem_.empty()) {
+    returnItemToInventory(std::move(carriedItem_));
+    carriedItem_ = {};
+  }
+  if (!wasEnchantmentMenu && !wasMerchantMenu && !wasCraftingMenu &&
+      world_->isLoaded(pos)) {
+    const BlockState state = world_->getBlock(pos);
+    if (isContainerBlockEntityType(blockEntityTypeForBlock(state)))
+      containerUpdateOpenCount(*world_, pos, state, -1);
+  }
+  if (sendPacket && phase_ == Phase::Play) {
+    Writer out;
+    out.varInt(cid);
+    send("container_close", std::move(out));
+  }
+  // Sync player hotbar/main inventory after closing a container menu.
+  for (int i = 0; i <= 35; ++i)
+    setSlot(i, inventory_[i]);
+}
+
+void Session::syncOpenContainer() {
+  if (!openContainer_ || phase_ != Phase::Play)
+    return;
+  if (openContainer_->isMerchantMenu) {
+    AbstractVillager *merchant = findOpenMerchant();
+    if (!merchant || !merchant->isAlive() || !playerEntity_ ||
+        merchant->getTradingPlayer().get() != playerEntity_.get() ||
+        (merchant->position - playerEntity_->position).lengthSqr() > 64.0) {
+      closeOpenContainer(true);
+      return;
+    }
+    const int level = [&]() {
+      if (const auto *v = dynamic_cast<const Villager *>(merchant))
+        return v->getVillagerData().level;
+      return 1;
+    }();
+    const int xp = merchant->getVillagerXp();
+    const std::size_t offerCount = merchant->offers().offers.size();
+    if (offerCount != openContainer_->lastMerchantOffersCount ||
+        xp != openContainer_->lastMerchantXp ||
+        level != openContainer_->lastMerchantLevel) {
+      sendMerchantOffers(*merchant);
+    }
+    return;
+  }
+  if (!world_->isLoaded(openContainer_->pos) || !hasChunk(openContainer_->pos)) {
+    closeOpenContainer(true);
+    return;
+  }
+  const BlockState state = world_->getBlock(openContainer_->pos);
+  if (openContainer_->isEnchantmentMenu) {
+    if (!state.is(Blocks::ENCHANTING_TABLE))
+      closeOpenContainer(true);
+    return;
+  }
+  if (openContainer_->isCraftingMenu) {
+    if (!state.is(Blocks::CRAFTING_TABLE))
+      closeOpenContainer(true);
+    return;
+  }
+  const BlockEntityType beType = blockEntityTypeForBlock(state);
+  if (!isContainerBlockEntityType(beType) || beType != openContainer_->type) {
+    closeOpenContainer(true);
+    return;
+  }
+  const ResolvedContainerView view =
+      resolveContainerView(*world_, openContainer_->pos, false);
+  if (!view.valid() || view.size() != openContainer_->slotCount) {
+    closeOpenContainer(true);
+    return;
+  }
+  const std::uint64_t sig = viewModSignature(view);
+  if (sig != openContainer_->lastSeenModCount) {
+    ++openContainer_->stateId;
+    sendContainerContent();
+  }
+  if (openContainer_->type == BlockEntityType::BrewingStand)
+    sendBrewingStandMenuData(false);
+  else if (isFurnaceType(openContainer_->type))
+    sendFurnaceMenuData(false);
+}
+
+void Session::containerClose(Reader &in) {
+  const int cid = in.varInt();
+  if (!in.empty())
+    throw ProtocolError("invalid container_close");
+  if (openContainer_ && cid == openContainer_->containerId) {
+    closeOpenContainer(false);
+  } else if (cid == 0 && !openContainer_) {
+    closePlayerInventoryMenu();
+  }
+}
+
+ItemStack Session::getMenuSlot(const MenuClickContext &ctx, int menuSlot) const {
+  if (ctx.isPlayerInv) {
+    if (menuSlot == 0)
+      return craftingOutput_;
+    if (menuSlot >= 1 && menuSlot <= 4)
+      return craftingGrid_[static_cast<std::size_t>(menuSlot - 1)];
+    if (menuSlot >= 5 && menuSlot <= 8)
+      return inventory_[39 - (menuSlot - 5)];
+    if (menuSlot >= 9 && menuSlot <= 35)
+      return inventory_[menuSlot];
+    if (menuSlot >= 36 && menuSlot <= 44)
+      return inventory_[menuSlot - 36];
+    if (menuSlot == 45)
+      return inventory_[40];
+    return {};
+  }
+  if (menuSlot >= 0 && menuSlot < ctx.externalCount) {
+    if (ctx.isEnchantmentMenu)
+      return openContainer_->transientSlots[static_cast<std::size_t>(menuSlot)];
+    if (ctx.isMerchantMenu)
+      return openContainer_->merchantSlots[static_cast<std::size_t>(menuSlot)];
+    if (ctx.isCraftingMenu)
+      return openContainer_->craftingSlots[static_cast<std::size_t>(menuSlot)];
+    return ctx.view.getItem(menuSlot);
+  }
+  if (menuSlot >= ctx.externalCount && menuSlot < ctx.externalCount + 27)
+    return inventory_[9 + (menuSlot - ctx.externalCount)];
+  if (menuSlot >= ctx.externalCount + 27 && menuSlot < ctx.totalSlots)
+    return inventory_[menuSlot - (ctx.externalCount + 27)];
+  return {};
+}
+
+void Session::setMenuSlot(MenuClickContext &ctx, int menuSlot,
+                          const ItemStack &val) {
+  if (ctx.isPlayerInv) {
+    if (menuSlot == 0)
+      return;
+    if (menuSlot >= 1 && menuSlot <= 4)
+      craftingGrid_[static_cast<std::size_t>(menuSlot - 1)] = val;
+    else if (menuSlot >= 5 && menuSlot <= 8)
+      inventory_[39 - (menuSlot - 5)] = val;
+    else if (menuSlot >= 9 && menuSlot <= 35)
+      inventory_[menuSlot] = val;
+    else if (menuSlot >= 36 && menuSlot <= 44)
+      inventory_[menuSlot - 36] = val;
+    else if (menuSlot == 45)
+      inventory_[40] = val;
+    return;
+  }
+  if (menuSlot >= 0 && menuSlot < ctx.externalCount) {
+    if (ctx.isEnchantmentMenu) {
+      openContainer_->transientSlots[static_cast<std::size_t>(menuSlot)] = val;
+    } else if (ctx.isMerchantMenu) {
+      openContainer_->merchantSlots[static_cast<std::size_t>(menuSlot)] = val;
+    } else if (ctx.isCraftingMenu) {
+      if (menuSlot == 0)
+        return;
+      openContainer_->craftingSlots[static_cast<std::size_t>(menuSlot)] = val;
+    } else {
+      ctx.view.setItem(*world_, menuSlot, val);
+    }
+    ctx.containerMutated = true;
+  } else if (menuSlot >= ctx.externalCount &&
+             menuSlot < ctx.externalCount + 27) {
+    inventory_[9 + (menuSlot - ctx.externalCount)] = val;
+  } else if (menuSlot >= ctx.externalCount + 27 && menuSlot < ctx.totalSlots) {
+    inventory_[menuSlot - (ctx.externalCount + 27)] = val;
+  }
+}
+
+bool Session::canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,
+                                 const ItemStack &st) const {
+  if (st.empty())
+    return true;
+  if (ctx.isPlayerInv) {
+    if (menuSlot == 0)
+      return false;
+    if (menuSlot >= 5 && menuSlot <= 8)
+      return canEquipInPlayerArmorSlot(menuSlot, st);
+    return true;
+  }
+  if (ctx.isEnchantmentMenu) {
+    if (menuSlot == 1)
+      return st.id == "minecraft:lapis_lazuli";
+    return true;
+  }
+  if (ctx.isMerchantMenu)
+    return menuSlot == 0 || menuSlot == 1;
+  if (ctx.isCraftingMenu)
+    return menuSlot != 0;
+  if (menuSlot >= 0 && menuSlot < ctx.externalCount) {
+    if (openContainer_->type == BlockEntityType::ShulkerBox &&
+        isShulkerBoxItem(st)) {
+      return false;
+    }
+    if (openContainer_->type == BlockEntityType::BrewingStand ||
+        isFurnaceType(openContainer_->type)) {
+      return canPlaceInStationSlot(openContainer_->type, menuSlot, st);
+    }
+  }
+  return true;
+}
+
+bool Session::canTakeFromMenuSlot(const MenuClickContext &ctx,
+                                  int menuSlot) const {
+  if (ctx.isPlayerInv && menuSlot >= 5 && menuSlot <= 8 && !ctx.creativeMode) {
+    if (EnchantmentHelper::hasBindingCurse(getMenuSlot(ctx, menuSlot)))
+      return false;
+  }
+  if (ctx.isMerchantMenu && menuSlot == 2) {
+    return !openContainer_->merchantSlots[2].empty() &&
+           openContainer_->activeMerchantOfferIdx.has_value();
+  }
+  if ((ctx.isPlayerInv || ctx.isCraftingMenu) && menuSlot == 0)
+    return !getMenuSlot(ctx, 0).empty();
+  return true;
+}
+
+int Session::menuSlotMaxStack(const MenuClickContext &ctx, int menuSlot,
+                              const ItemStack &st) const {
+  if (ctx.isPlayerInv && menuSlot >= 5 && menuSlot <= 8)
+    return 1;
+  if (ctx.isEnchantmentMenu && menuSlot == 0)
+    return 1;
+  if (!ctx.isPlayerInv && !ctx.isEnchantmentMenu &&
+      openContainer_->type == BlockEntityType::BrewingStand &&
+      menuSlot >= 0 && menuSlot <= 2) {
+    return 1;
+  }
+  return st.maxStackSize();
+}
+
+void Session::insertMenuRange(MenuClickContext &ctx, ItemStack &moving,
+                              int startSlot, int endExclusive, bool reverse) {
+  auto mergeSlot = [&](int s) {
+    if (!canPlaceInMenuSlot(ctx, s, moving))
+      return;
+    ItemStack cur = getMenuSlot(ctx, s);
+    const int maxS = menuSlotMaxStack(ctx, s, cur);
+    if (!cur.empty() && cur.isSameItemSameComponents(moving) &&
+        cur.count < maxS) {
+      const int add = std::min(moving.count, maxS - cur.count);
+      if (add > 0) {
+        cur.count += add;
+        moving.count -= add;
+        if (moving.count <= 0)
+          moving = {};
+        setMenuSlot(ctx, s, cur);
+      }
+    }
+  };
+  auto fillSlot = [&](int s) {
+    if (!canPlaceInMenuSlot(ctx, s, moving))
+      return;
+    if (getMenuSlot(ctx, s).empty()) {
+      const int maxS = menuSlotMaxStack(ctx, s, moving);
+      if (moving.count <= maxS) {
+        setMenuSlot(ctx, s, moving);
+        moving = {};
+      } else {
+        ItemStack part = moving;
+        part.count = maxS;
+        moving.count -= maxS;
+        setMenuSlot(ctx, s, std::move(part));
+      }
+    }
+  };
+  if (!reverse) {
+    for (int s = startSlot; s < endExclusive && !moving.empty(); ++s)
+      mergeSlot(s);
+    for (int s = startSlot; s < endExclusive && !moving.empty(); ++s)
+      fillSlot(s);
+  } else {
+    for (int s = endExclusive - 1; s >= startSlot && !moving.empty(); --s)
+      mergeSlot(s);
+    for (int s = endExclusive - 1; s >= startSlot && !moving.empty(); --s)
+      fillSlot(s);
+  }
+}
+
+int Session::spaceForMenuStackInRange(const MenuClickContext &ctx,
+                                      const ItemStack &st, int startSlot,
+                                      int endExclusive) const {
+  if (st.empty())
+    return 0;
+  int room = 0;
+  for (int s = startSlot; s < endExclusive; ++s) {
+    const ItemStack cur = getMenuSlot(ctx, s);
+    if (cur.empty()) {
+      room += menuSlotMaxStack(ctx, s, st);
+    } else if (cur.isSameItemSameComponents(st)) {
+      const int maxS = menuSlotMaxStack(ctx, s, cur);
+      if (cur.count < maxS)
+        room += maxS - cur.count;
+    }
+  }
+  return room;
+}
+
+void Session::handleMenuPickupClick(MenuClickContext &ctx, int slotNum,
+                                    int buttonNum) {
+  if ((ctx.isPlayerInv || ctx.isCraftingMenu) && slotNum == 0 &&
+      canTakeFromMenuSlot(ctx, 0)) {
+    handleCraftingPickupOutput(ctx, buttonNum);
+    return;
+  }
+  if (ctx.isMerchantMenu && slotNum == 2 && canTakeFromMenuSlot(ctx, 2)) {
+    handleMerchantPickupOutput(buttonNum);
+    return;
+  }
+  if (slotNum == -999 && !carriedItem_.empty() &&
+      world_->isChunkLoaded(chunkCoord(position_.x),
+                            chunkCoord(position_.z))) {
+    const int dropCount = (buttonNum == 0) ? carriedItem_.count : 1;
+    ItemStack drop = carriedItem_;
+    drop.count = dropCount;
+    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+    carriedItem_.count -= dropCount;
+    if (carriedItem_.count <= 0)
+      carriedItem_ = {};
+    return;
+  }
+  if (slotNum < 0 || slotNum >= ctx.totalSlots ||
+      !canTakeFromMenuSlot(ctx, slotNum)) {
+    return;
+  }
+  ItemStack slotStack = getMenuSlot(ctx, slotNum);
+  if (buttonNum == 0) {
+    if (carriedItem_.empty()) {
+      if (!slotStack.empty()) {
+        carriedItem_ = slotStack;
+        setMenuSlot(ctx, slotNum, {});
+      }
+    } else if (slotStack.empty()) {
+      if (canPlaceInMenuSlot(ctx, slotNum, carriedItem_)) {
+        const int maxS = menuSlotMaxStack(ctx, slotNum, carriedItem_);
+        if (carriedItem_.count <= maxS) {
+          setMenuSlot(ctx, slotNum, carriedItem_);
+          carriedItem_ = {};
+        } else {
+          ItemStack part = carriedItem_;
+          part.count = maxS;
+          carriedItem_.count -= maxS;
+          setMenuSlot(ctx, slotNum, std::move(part));
+        }
+      }
+    } else if (canPlaceInMenuSlot(ctx, slotNum, carriedItem_) &&
+               slotStack.isSameItemSameComponents(carriedItem_) &&
+               slotStack.count < menuSlotMaxStack(ctx, slotNum, slotStack)) {
+      const int maxS = menuSlotMaxStack(ctx, slotNum, slotStack);
+      const int add = std::min(carriedItem_.count, maxS - slotStack.count);
+      slotStack.count += add;
+      carriedItem_.count -= add;
+      if (carriedItem_.count <= 0)
+        carriedItem_ = {};
+      setMenuSlot(ctx, slotNum, slotStack);
+    } else if (canPlaceInMenuSlot(ctx, slotNum, carriedItem_) &&
+               carriedItem_.count <=
+                   menuSlotMaxStack(ctx, slotNum, carriedItem_)) {
+      setMenuSlot(ctx, slotNum, carriedItem_);
+      carriedItem_ = slotStack;
+    }
+  } else if (buttonNum == 1) {
+    if (carriedItem_.empty() && !slotStack.empty()) {
+      const int take = (slotStack.count + 1) / 2;
+      ItemStack split = slotStack;
+      split.count = take;
+      carriedItem_ = std::move(split);
+      slotStack.count -= take;
+      setMenuSlot(ctx, slotNum, slotStack.count > 0 ? slotStack : ItemStack{});
+    } else if (!carriedItem_.empty() &&
+               canPlaceInMenuSlot(ctx, slotNum, carriedItem_)) {
+      if (slotStack.empty()) {
+        ItemStack single = carriedItem_;
+        single.count = 1;
+        setMenuSlot(ctx, slotNum, std::move(single));
+        if (--carriedItem_.count <= 0)
+          carriedItem_ = {};
+      } else if (slotStack.isSameItemSameComponents(carriedItem_) &&
+                 slotStack.count < menuSlotMaxStack(ctx, slotNum, slotStack)) {
+        slotStack.count += 1;
+        setMenuSlot(ctx, slotNum, slotStack);
+        if (--carriedItem_.count <= 0)
+          carriedItem_ = {};
+      } else if (carriedItem_.count <=
+                 menuSlotMaxStack(ctx, slotNum, carriedItem_)) {
+        setMenuSlot(ctx, slotNum, carriedItem_);
+        carriedItem_ = slotStack;
+      }
+    }
+  }
+}
+
+void Session::handleMenuQuickMoveClick(MenuClickContext &ctx, int slotNum) {
+  if (slotNum < 0 || slotNum >= ctx.totalSlots ||
+      !canTakeFromMenuSlot(ctx, slotNum)) {
+    return;
+  }
+  ItemStack moving = getMenuSlot(ctx, slotNum);
+  if (moving.empty())
+    return;
+  if (ctx.isPlayerInv) {
+    handlePlayerInvQuickMove(ctx, slotNum, moving);
+    return;
+  }
+  if (ctx.isCraftingMenu) {
+    handleCraftingMenuQuickMove(ctx, slotNum, moving);
+    return;
+  }
+  if (ctx.isMerchantMenu) {
+    handleMerchantQuickMove(ctx, slotNum, moving);
+    return;
+  }
+  if (ctx.isEnchantmentMenu ||
+      openContainer_->type == BlockEntityType::BrewingStand ||
+      isFurnaceType(openContainer_->type)) {
+    handleStationQuickMove(ctx, slotNum, moving);
+    return;
+  }
+  if (slotNum < ctx.externalCount)
+    insertMenuRange(ctx, moving, ctx.externalCount, ctx.totalSlots);
+  else
+    insertMenuRange(ctx, moving, 0, ctx.externalCount);
+  setMenuSlot(ctx, slotNum, moving);
+}
+
+void Session::handleMenuSwapClick(MenuClickContext &ctx, int slotNum,
+                                  int buttonNum) {
+  if (slotNum < 0 || slotNum >= ctx.totalSlots ||
+      !canTakeFromMenuSlot(ctx, slotNum)) {
+    return;
+  }
+  const int invIdx = (buttonNum >= 0 && buttonNum <= 8)
+                         ? buttonNum
+                         : (buttonNum == 40 ? 40 : -1);
+  if (invIdx < 0)
+    return;
+  if ((ctx.isPlayerInv || ctx.isCraftingMenu) && slotNum == 0) {
+    handleCraftingSwapOutput(ctx, invIdx);
+    return;
+  }
+  if (ctx.isMerchantMenu && slotNum == 2) {
+    handleMerchantSwapOutput(invIdx);
+    return;
+  }
+  ItemStack a = getMenuSlot(ctx, slotNum);
+  ItemStack b = inventory_[invIdx];
+  if ((b.empty() ||
+       (canPlaceInMenuSlot(ctx, slotNum, b) &&
+        b.count <= menuSlotMaxStack(ctx, slotNum, b))) &&
+      (!ctx.isPlayerInv || slotNum != 0)) {
+    // Avoid writing to the same backing slot if slotNum maps to invIdx.
+    const int hotbarMenuSlot =
+        ctx.isPlayerInv ? (invIdx == 40 ? 45 : 36 + invIdx)
+                        : (invIdx <= 8 ? ctx.externalCount + 27 + invIdx : -1);
+    if (hotbarMenuSlot != slotNum) {
+      inventory_[invIdx] = a;
+      setMenuSlot(ctx, slotNum, b);
+    }
+  }
+}
+
+void Session::handleMenuCloneClick(MenuClickContext &ctx, int slotNum) {
+  if (!ctx.creativeMode || slotNum < 0 || slotNum >= ctx.totalSlots ||
+      !carriedItem_.empty()) {
+    return;
+  }
+  ItemStack s = getMenuSlot(ctx, slotNum);
+  if (!s.empty()) {
+    ItemStack cloned = s;
+    cloned.count = cloned.maxStackSize();
+    carriedItem_ = std::move(cloned);
+  }
+}
+
+void Session::handleMenuThrowClick(MenuClickContext &ctx, int slotNum,
+                                   int buttonNum) {
+  if (slotNum < 0 || slotNum >= ctx.totalSlots || !carriedItem_.empty() ||
+      !canTakeFromMenuSlot(ctx, slotNum)) {
+    return;
+  }
+  if ((ctx.isPlayerInv || ctx.isCraftingMenu) && slotNum == 0) {
+    handleCraftingThrowOutput(ctx);
+    return;
+  }
+  if (ctx.isMerchantMenu && slotNum == 2) {
+    handleMerchantThrowOutput();
+    return;
+  }
+  ItemStack s = getMenuSlot(ctx, slotNum);
+  if (!s.empty() && world_->isChunkLoaded(chunkCoord(position_.x),
+                                          chunkCoord(position_.z))) {
+    const int dropCount = (buttonNum == 1) ? s.count : 1;
+    ItemStack drop = s;
+    drop.count = dropCount;
+    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+    s.count -= dropCount;
+    setMenuSlot(ctx, slotNum, s.count > 0 ? s : ItemStack{});
+  }
+}
+
+void Session::handleMenuQuickCraftClick(MenuClickContext &ctx, int slotNum,
+                                        int buttonNum) {
+  const int header = buttonNum & 3;
+  if (header == 0) {
+    *ctx.qcMode = 1;
+    *ctx.qcEvent = (buttonNum >> 2) & 3;
+    ctx.qcSlots->clear();
+  } else if (header == 1 && *ctx.qcMode == 1 && slotNum >= 0 &&
+             slotNum < ctx.totalSlots) {
+    if (std::find(ctx.qcSlots->begin(), ctx.qcSlots->end(), slotNum) ==
+        ctx.qcSlots->end()) {
+      ctx.qcSlots->push_back(slotNum);
+    }
+  } else if (header == 2 && *ctx.qcMode == 1) {
+    const bool allowQuickCraft = (*ctx.qcEvent != 2) || ctx.creativeMode;
+    if (allowQuickCraft && !carriedItem_.empty() && !ctx.qcSlots->empty()) {
+      std::vector<int> eligible;
+      for (int s : *ctx.qcSlots) {
+        if (!canPlaceInMenuSlot(ctx, s, carriedItem_))
+          continue;
+        ItemStack cur = getMenuSlot(ctx, s);
+        if (cur.empty() ||
+            (canMergeStacks(cur, carriedItem_) &&
+             cur.count < menuSlotMaxStack(ctx, s, cur))) {
+          eligible.push_back(s);
+        }
+      }
+      if (!eligible.empty()) {
+        const int count = static_cast<int>(eligible.size());
+        for (int s : eligible) {
+          if (carriedItem_.empty())
+            break;
+          int add = 0;
+          if (*ctx.qcEvent == 0)
+            add = std::max(1, carriedItem_.count / count);
+          else if (*ctx.qcEvent == 1)
+            add = 1;
+          else
+            add = carriedItem_.maxStackSize();
+          ItemStack cur = getMenuSlot(ctx, s);
+          const int maxS = menuSlotMaxStack(ctx, s, carriedItem_);
+          const int cap = cur.empty() ? maxS : maxS - cur.count;
+          const int place =
+              *ctx.qcEvent == 2 ? cap : std::min({add, cap, carriedItem_.count});
+          if (place > 0) {
+            ItemStack placed = carriedItem_;
+            placed.count = (cur.empty() ? 0 : cur.count) + place;
+            setMenuSlot(ctx, s, std::move(placed));
+            if (*ctx.qcEvent != 2)
+              carriedItem_.count -= place;
+          }
+        }
+        if (*ctx.qcEvent == 2 || carriedItem_.count <= 0)
+          carriedItem_ = {};
+      }
+    }
+    *ctx.qcMode = -1;
+    ctx.qcSlots->clear();
+  }
+}
+
+void Session::handleMenuPickupAllClick(MenuClickContext &ctx) {
+  if (carriedItem_.empty())
+    return;
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int s = 0;
+         s < ctx.totalSlots && carriedItem_.count < carriedItem_.maxStackSize();
+         ++s) {
+      if ((ctx.isPlayerInv && s == 0) || (ctx.isCraftingMenu && s == 0) ||
+          (ctx.isMerchantMenu && s == 2) || !canTakeFromMenuSlot(ctx, s)) {
+        continue;
+      }
+      ItemStack cur = getMenuSlot(ctx, s);
+      if (cur.empty() || !cur.isSameItemSameComponents(carriedItem_))
+        continue;
+      if (pass == 0 && cur.count == cur.maxStackSize())
+        continue;
+      const int take = std::min(
+          cur.count, carriedItem_.maxStackSize() - carriedItem_.count);
+      carriedItem_.count += take;
+      cur.count -= take;
+      setMenuSlot(ctx, s, cur.count > 0 ? cur : ItemStack{});
+    }
+  }
+}
+
+void Session::containerClick(Reader &in) {
+  const int cid = in.varInt();
+  (void)in.varInt(); // stateId
+  const int slotNum = in.i16();
+  const int buttonNum = static_cast<int>(static_cast<std::int8_t>(in.u8()));
+  const int input = in.varInt();
+  const int changedCount = in.varInt();
+  if (changedCount < 0 || changedCount > 128)
+    throw ProtocolError("invalid container_click slot count");
+  for (int i = 0; i < changedCount; ++i) {
+    (void)in.i16();
+    skipHashedStack(in);
+  }
+  skipHashedStack(in); // carried item
+  if (!in.empty())
+    throw ProtocolError("trailing container_click data");
+
+  const bool isPlayerInv = (cid == 0 && !openContainer_);
+  if (!isPlayerInv && (!openContainer_ || cid != openContainer_->containerId))
+    return;
+
+  MenuClickContext ctx;
+  ctx.isPlayerInv = isPlayerInv;
+  ctx.isEnchantmentMenu = !isPlayerInv && openContainer_->isEnchantmentMenu;
+  ctx.isMerchantMenu = !isPlayerInv && openContainer_->isMerchantMenu;
+  ctx.isCraftingMenu = !isPlayerInv && openContainer_->isCraftingMenu;
+  if (!isPlayerInv) {
+    if (ctx.isMerchantMenu) {
+      AbstractVillager *merchant = findOpenMerchant();
+      if (!merchant || !merchant->isAlive() || !playerEntity_ ||
+          merchant->getTradingPlayer().get() != playerEntity_.get()) {
+        closeOpenContainer(true);
+        return;
+      }
+      ctx.externalCount = 3;
+    } else if (!world_->isLoaded(openContainer_->pos)) {
+      closeOpenContainer(true);
+      return;
+    } else if (ctx.isEnchantmentMenu) {
+      if (!world_->getBlock(openContainer_->pos).is(Blocks::ENCHANTING_TABLE)) {
+        closeOpenContainer(true);
+        return;
+      }
+      ctx.externalCount = 2;
+    } else if (ctx.isCraftingMenu) {
+      if (!world_->getBlock(openContainer_->pos).is(Blocks::CRAFTING_TABLE)) {
+        closeOpenContainer(true);
+        return;
+      }
+      ctx.externalCount = 10;
+    } else {
+      ctx.view = resolveContainerView(*world_, openContainer_->pos, false);
+      if (!ctx.view.valid() || ctx.view.size() != openContainer_->slotCount) {
+        closeOpenContainer(true);
+        return;
+      }
+      ctx.externalCount = openContainer_->slotCount;
+    }
+  }
+
+  ctx.totalSlots = isPlayerInv ? 46 : (ctx.externalCount + 36);
+  ctx.creativeMode =
+      playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+  ctx.qcMode =
+      isPlayerInv ? &invQuickCraftMode_ : &openContainer_->quickCraftMode;
+  ctx.qcEvent =
+      isPlayerInv ? &invQuickCraftEvent_ : &openContainer_->quickCraftEvent;
+  ctx.qcSlots =
+      isPlayerInv ? &invQuickCraftSlots_ : &openContainer_->quickCraftSlots;
+
+  const int furnaceSlot2Before =
+      (!isPlayerInv && openContainer_ && isFurnaceType(openContainer_->type))
+          ? ([&]() {
+              const ItemStack st = getMenuSlot(ctx, 2);
+              return st.empty() ? 0 : st.count;
+            }())
+          : 0;
+
+  switch (input) {
+  case 0: // PICKUP
+    handleMenuPickupClick(ctx, slotNum, buttonNum);
+    break;
+  case 1: // QUICK_MOVE
+    handleMenuQuickMoveClick(ctx, slotNum);
+    break;
+  case 2: // SWAP
+    handleMenuSwapClick(ctx, slotNum, buttonNum);
+    break;
+  case 3: // CLONE
+    handleMenuCloneClick(ctx, slotNum);
+    break;
+  case 4: // THROW
+    handleMenuThrowClick(ctx, slotNum, buttonNum);
+    break;
+  case 5: // QUICK_CRAFT
+    handleMenuQuickCraftClick(ctx, slotNum, buttonNum);
+    break;
+  case 6: // PICKUP_ALL
+    handleMenuPickupAllClick(ctx);
+    break;
+  default:
+    break;
+  }
+
+  awardFurnaceXpOnOutputTake(furnaceSlot2Before, ctx);
+  syncHeldEquipment();
+  if (isPlayerInv) {
+    sendPlayerInventoryContent();
+  } else {
+    if (ctx.isEnchantmentMenu) {
+      if (ctx.containerMutated)
+        updateEnchantmentMenuSlots();
+    } else if (ctx.isMerchantMenu) {
+      if (ctx.containerMutated)
+        updateMerchantSellItem();
+    } else if (ctx.isCraftingMenu) {
+      if (ctx.containerMutated)
+        updateCraftingOutput();
+    } else if (ctx.containerMutated) {
+      ctx.view.setChanged(*world_);
+    }
+    ++openContainer_->stateId;
+    sendContainerContent();
+    if (isFurnaceType(openContainer_->type))
+      sendFurnaceMenuData(false);
+  }
+}
+
+} // namespace redstone::net

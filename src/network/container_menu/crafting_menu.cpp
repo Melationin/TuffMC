@@ -1,0 +1,217 @@
+#include "network/container_menu/menu_internal.hpp"
+
+#include <algorithm>
+#include <optional>
+#include <span>
+
+namespace redstone::net {
+
+void Session::updateCraftingOutput() {
+  if (openContainer_ && openContainer_->isCraftingMenu) {
+    std::span<const ItemStack> grid(openContainer_->craftingSlots.data() + 1, 9);
+    auto match = defaultRecipeRegistry().matchCrafting(3, 3, grid);
+    openContainer_->craftingSlots[0] =
+        match ? std::move(match->result) : ItemStack{};
+    return;
+  }
+  auto match = defaultRecipeRegistry().matchCrafting(2, 2, craftingGrid_);
+  craftingOutput_ = match ? std::move(match->result) : ItemStack{};
+}
+
+void Session::sendPlayerInventoryContent() {
+  if (phase_ != Phase::Play)
+    return;
+  updateCraftingOutput();
+  Writer out;
+  out.varInt(0);
+  out.varInt(0);
+  out.varInt(46);
+  stack(out, craftingOutput_);
+  for (int i = 0; i < 4; ++i)
+    stack(out, craftingGrid_[static_cast<std::size_t>(i)]);
+  for (int i = 5; i <= 8; ++i)
+    stack(out, inventory_[39 - (i - 5)]);
+  for (int i = 9; i <= 35; ++i)
+    stack(out, inventory_[i]);
+  for (int i = 0; i <= 8; ++i)
+    stack(out, inventory_[i]);
+  stack(out, inventory_[40]);
+  stack(out, carriedItem_);
+  send("container_set_content", std::move(out));
+}
+
+void Session::closePlayerInventoryMenu() {
+  if (!carriedItem_.empty()) {
+    returnItemToInventory(std::move(carriedItem_));
+    carriedItem_ = {};
+  }
+  for (auto &craftSlot : craftingGrid_) {
+    if (!craftSlot.empty()) {
+      returnItemToInventory(std::move(craftSlot));
+      craftSlot = {};
+    }
+  }
+  craftingOutput_ = {};
+  invQuickCraftMode_ = -1;
+  invQuickCraftSlots_.clear();
+  syncHeldEquipment();
+  sendPlayerInventoryContent();
+}
+
+std::optional<ItemStack> Session::performOneCraft(MenuClickContext &ctx) {
+  if (!ctx.isPlayerInv && !ctx.isCraftingMenu)
+    return std::nullopt;
+  std::span<ItemStack> grid =
+      ctx.isCraftingMenu
+          ? std::span<ItemStack>(openContainer_->craftingSlots.data() + 1, 9)
+          : std::span<ItemStack>(craftingGrid_);
+  auto match = ctx.isCraftingMenu
+                   ? defaultRecipeRegistry().matchCrafting(3, 3, grid)
+                   : defaultRecipeRegistry().matchCrafting(2, 2, grid);
+  if (!match || match->result.empty())
+    return std::nullopt;
+  std::vector<ItemStack> rems =
+      RecipeRegistry::remainingItemsForCrafting(grid, match->repairSpecial);
+  for (std::size_t i = 0; i < grid.size(); ++i) {
+    if (!grid[i].empty()) {
+      --grid[i].count;
+      if (grid[i].count <= 0)
+        grid[i] = {};
+    }
+    if (i < rems.size() && !rems[i].empty()) {
+      if (grid[i].empty()) {
+        grid[i] = std::move(rems[i]);
+      } else if (grid[i].isSameItemSameComponents(rems[i]) &&
+                 grid[i].count + rems[i].count <=
+                     menuSlotMaxStack(ctx, static_cast<int>(i) + 1, grid[i])) {
+        grid[i].count += rems[i].count;
+      } else {
+        returnItemToInventory(std::move(rems[i]));
+      }
+    }
+  }
+  if (ctx.isCraftingMenu)
+    ctx.containerMutated = true;
+  updateCraftingOutput();
+  return match->result;
+}
+
+void Session::handleCraftingPickupOutput(MenuClickContext &ctx, int buttonNum) {
+  const ItemStack preview = getMenuSlot(ctx, 0);
+  const bool canHold =
+      carriedItem_.empty() ||
+      (carriedItem_.isSameItemSameComponents(preview) &&
+       carriedItem_.count + preview.count <= carriedItem_.maxStackSize());
+  if ((buttonNum == 0 || buttonNum == 1) && canHold) {
+    if (auto crafted = performOneCraft(ctx)) {
+      if (carriedItem_.empty())
+        carriedItem_ = std::move(*crafted);
+      else
+        carriedItem_.count += crafted->count;
+    }
+  }
+}
+
+void Session::handleCraftingSwapOutput(MenuClickContext &ctx, int invIdx) {
+  if (!inventory_[invIdx].empty())
+    return;
+  if (auto crafted = performOneCraft(ctx))
+    inventory_[invIdx] = std::move(*crafted);
+}
+
+void Session::handleCraftingThrowOutput(MenuClickContext &ctx) {
+  if (!world_->isChunkLoaded(chunkCoord(position_.x),
+                             chunkCoord(position_.z))) {
+    return;
+  }
+  if (auto crafted = performOneCraft(ctx))
+    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(*crafted));
+}
+
+void Session::handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
+                                       ItemStack &moving) {
+  if (slotNum == 0) {
+    std::optional<ItemStack> expected;
+    while (canTakeFromMenuSlot(ctx, 0)) {
+      const ItemStack preview = getMenuSlot(ctx, 0);
+      if (expected && !preview.isSameItemSameComponents(*expected))
+        break;
+      if (spaceForMenuStackInRange(ctx, preview, 9, 45) < preview.count)
+        break;
+      auto crafted = performOneCraft(ctx);
+      if (!crafted)
+        break;
+      if (!expected)
+        expected = *crafted;
+      insertMenuRange(ctx, *crafted, 9, 45, /*reverse=*/true);
+      if (!crafted->empty())
+        returnItemToInventory(std::move(*crafted));
+    }
+    return;
+  }
+  if ((slotNum >= 1 && slotNum <= 8) || slotNum == 45) {
+    insertMenuRange(ctx, moving, 9, 45);
+    setMenuSlot(ctx, slotNum, moving);
+    return;
+  }
+  // Try equipping into an empty compatible armor slot first.
+  for (int a = 5; a <= 8 && !moving.empty(); ++a) {
+    if (getMenuSlot(ctx, a).empty() && canPlaceInMenuSlot(ctx, a, moving)) {
+      ItemStack one = moving;
+      one.count = 1;
+      setMenuSlot(ctx, a, std::move(one));
+      --moving.count;
+      if (moving.count <= 0)
+        moving = {};
+    }
+  }
+  if (!moving.empty()) {
+    if (slotNum < 36)
+      insertMenuRange(ctx, moving, 36, 45);
+    else
+      insertMenuRange(ctx, moving, 9, 36);
+  }
+  setMenuSlot(ctx, slotNum, moving);
+}
+
+void Session::handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
+                                          ItemStack &moving) {
+  if (slotNum == 0) {
+    std::optional<ItemStack> expected;
+    while (canTakeFromMenuSlot(ctx, 0)) {
+      const ItemStack preview = getMenuSlot(ctx, 0);
+      if (expected && !preview.isSameItemSameComponents(*expected))
+        break;
+      if (spaceForMenuStackInRange(ctx, preview, ctx.externalCount,
+                                   ctx.totalSlots) < preview.count) {
+        break;
+      }
+      auto crafted = performOneCraft(ctx);
+      if (!crafted)
+        break;
+      if (!expected)
+        expected = *crafted;
+      insertMenuRange(ctx, *crafted, ctx.externalCount, ctx.totalSlots,
+                      /*reverse=*/true);
+      if (!crafted->empty())
+        returnItemToInventory(std::move(*crafted));
+    }
+    return;
+  }
+  if (slotNum < ctx.externalCount) {
+    insertMenuRange(ctx, moving, ctx.externalCount, ctx.totalSlots);
+    setMenuSlot(ctx, slotNum, moving);
+    return;
+  }
+  const int beforeCount = moving.count;
+  insertMenuRange(ctx, moving, 1, ctx.externalCount);
+  if (moving.count == beforeCount) {
+    if (slotNum < ctx.externalCount + 27)
+      insertMenuRange(ctx, moving, ctx.externalCount + 27, ctx.totalSlots);
+    else
+      insertMenuRange(ctx, moving, ctx.externalCount, ctx.externalCount + 27);
+  }
+  setMenuSlot(ctx, slotNum, moving);
+}
+
+} // namespace redstone::net
