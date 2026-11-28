@@ -599,7 +599,9 @@ void bindInteractionBehaviours(Block &block) {
     i.useWithoutItem = &composterUseWithoutItem;
   } else if (block.isChest() || &block == &Blocks::BARREL ||
              &block == &Blocks::DISPENSER || &block == &Blocks::DROPPER ||
-             &block == &Blocks::HOPPER || &block == &Blocks::BREWING_STAND) {
+             &block == &Blocks::HOPPER || &block == &Blocks::BREWING_STAND ||
+             &block == &Blocks::FURNACE || &block == &Blocks::BLAST_FURNACE ||
+             &block == &Blocks::SMOKER) {
     i.useWithoutItem = [](World &, Pos p, const BlockState &s,
                           const BlockUseContext &ctx) {
       if (ctx.openContainer)
@@ -613,7 +615,8 @@ void bindInteractionBehaviours(Block &block) {
         ctx.openContainer(ctx.userData, p, s);
       return true;
     };
-  } else if (&block == &Blocks::ENCHANTING_TABLE) {
+  } else if (&block == &Blocks::ENCHANTING_TABLE ||
+             &block == &Blocks::CRAFTING_TABLE) {
     i.useWithoutItem = [](World &, Pos p, const BlockState &s,
                           const BlockUseContext &ctx) {
       if (ctx.openContainer)

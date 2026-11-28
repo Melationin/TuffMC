@@ -1,8 +1,13 @@
 #include "redstone/network/session.hpp"
+#include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include "redstone/world/entity/item/experience_orb.hpp"
+#include "redstone/world/entity/item/item_entity.hpp"
 #include "redstone/world/entity/mob/overworld_monsters.hpp"
+#include "redstone/world/entity/mob/villager.hpp"
+#include "redstone/world/entity/npc/merchant_offers.hpp"
+#include "redstone/world/entity/vehicle/boat.hpp"
 #include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/item/potion.hpp"
 #include "redstone/world/level/portal.hpp"
@@ -1530,6 +1535,389 @@ int main(int argc, char **argv) {
   testBatch2SyncAndCombat(data);
   testBatch2DeathKeepInventoryAndRespawn(data);
   testBatch2AdventureBedAndConsumables(data);
+
+  // Batch 3: Vehicles (move_vehicle, paddle_boat, pick_item_from_entity),
+  // arm swing broadcast, Villager trading, 2x2/3x3 CraftingMenu, and FurnaceMenu.
+  {
+    const int animateId = data.packet("play", "clientbound", "animate");
+    const int moveVehicleS2CId =
+        data.packet("play", "clientbound", "move_vehicle");
+    const int openScreenId = data.packet("play", "clientbound", "open_screen");
+    const int merchantOffersId =
+        data.packet("play", "clientbound", "merchant_offers");
+    const int containerDataId =
+        data.packet("play", "clientbound", "container_set_data");
+    const int containerContentId =
+        data.packet("play", "clientbound", "container_set_content");
+
+    World world;
+    for (int cx = -1; cx <= 1; ++cx) {
+      for (int cz = -1; cz <= 1; ++cz) {
+        world.loadChunk(cx, cz);
+        for (int lx = 0; lx < 16; ++lx)
+          for (int lz = 0; lz < 16; ++lz)
+            world.setBlock({cx * 16 + lx, 63, cz * 16 + lz},
+                           defaultState("stone"), 2);
+      }
+    }
+    std::vector<Session *> sessions;
+    wireObservers(world, sessions);
+
+    ServerOptions opts;
+    opts.spawn = {4.5, 64.0, 4.5};
+    opts.chunks = {{0, 0}};
+    opts.playerId = 7001;
+    opts.spawnPlayerEntity = true;
+    Session sessionA(world, data, opts);
+    sessions.push_back(&sessionA);
+    joinPlayer(sessionA, data, "Batch3A");
+    sessionA.tick();
+    (void)drainPackets(sessionA);
+
+    ServerOptions optsB = opts;
+    optsB.spawn = {6.5, 64.0, 4.5};
+    optsB.chunks = {{0, 0}};
+    optsB.playerId = 7002;
+    optsB.spawnPlayerEntity = true;
+    Session sessionB(world, data, optsB);
+    sessions.push_back(&sessionB);
+    joinPlayer(sessionB, data, "Batch3B");
+    sessionB.tick();
+    sessionA.tick();
+    (void)drainPackets(sessionA);
+    (void)drainPackets(sessionB);
+
+    auto sendClick = [&](Session &s, int cid, int slot, int btn, int mode) {
+      Writer w;
+      w.varInt(cid);
+      w.varInt(1);
+      w.i16(static_cast<std::int16_t>(slot));
+      w.u8(static_cast<std::uint8_t>(btn));
+      w.varInt(mode);
+      w.varInt(0);
+      w.bool_(false);
+      s.receive(
+          frame(data.packet("play", "serverbound", "container_click"), w.data));
+    };
+
+    // 1. Arm swing broadcast (other tracking session receives animate 0/3; self does not).
+    {
+      Writer w;
+      w.varInt(0);
+      sessionA.receive(
+          frame(data.packet("play", "serverbound", "swing"), w.data));
+      Writer wOff;
+      wOff.varInt(1);
+      sessionA.receive(
+          frame(data.packet("play", "serverbound", "swing"), wOff.data));
+
+      for (const auto &p : drainPackets(sessionA))
+        assert(p.id != animateId);
+      bool sawMain = false, sawOff = false;
+      for (const auto &p : drainPackets(sessionB)) {
+        if (p.id == animateId) {
+          Reader r(p.payload);
+          if (r.varInt() == 7001) {
+            const int act = r.u8();
+            if (act == 0)
+              sawMain = true;
+            if (act == 3)
+              sawOff = true;
+          }
+        }
+      }
+      assert(sawMain && sawOff);
+    }
+
+    // 2. Boat mount, move_vehicle, paddle_boat, and anti-cheat move rejection.
+    auto boat = std::make_shared<Boat>(world, Vec3{4.5, 64.0, 6.5});
+    world.addEntity(boat);
+    assert(sessionA.playerEntity()->startRiding(*boat, true));
+    assert(boat->getControllingPassenger().get() == sessionA.playerEntity().get());
+    (void)drainPackets(sessionA);
+
+    {
+      Writer pad;
+      pad.bool_(true);
+      pad.bool_(false);
+      sessionA.receive(
+          frame(data.packet("play", "serverbound", "paddle_boat"), pad.data));
+      assert(boat->paddleLeft && !boat->paddleRight);
+
+      Writer mv;
+      mv.f64(7.5);
+      mv.f64(64.0);
+      mv.f64(6.5);
+      mv.f32(90.0f);
+      mv.f32(0.0f);
+      mv.bool_(true);
+      sessionA.receive(
+          frame(data.packet("play", "serverbound", "move_vehicle"), mv.data));
+      assert(std::abs(boat->position.x - 7.5) < 1e-4);
+      assert(std::abs(sessionA.playerPosition().x - 7.5) < 1e-4);
+
+      // In survival, jumping >10 blocks (>100 sq dist) in one move_vehicle must reject & correct back.
+      sessionA.setGameMode(0);
+      Writer badMv;
+      badMv.f64(50.0);
+      badMv.f64(64.0);
+      badMv.f64(6.5);
+      badMv.f32(90.0f);
+      badMv.f32(0.0f);
+      badMv.bool_(true);
+      sessionA.receive(frame(data.packet("play", "serverbound", "move_vehicle"),
+                             badMv.data));
+      assert(std::abs(boat->position.x - 7.5) < 1e-4);
+      bool sawCorrection = false;
+      for (const auto &p : drainPackets(sessionA)) {
+        if (p.id == moveVehicleS2CId)
+          sawCorrection = true;
+      }
+      assert(sawCorrection);
+      sessionA.playerEntity()->stopRiding();
+      sessionA.setGameMode(1);
+    }
+
+    // 3. pick_item_from_entity on Boat and ItemEntity.
+    {
+      boat->position = {5.5, 64.0, 5.5};
+      sessionA.playerEntity()->position = {4.5, 64.0, 4.5};
+      Writer pk;
+      pk.varInt(boat->id);
+      pk.bool_(false);
+      sessionA.receive(
+          frame(data.packet("play", "serverbound", "pick_item_from_entity"),
+                pk.data));
+      bool hasOakBoat = false;
+      for (const auto &st : sessionA.inventory()) {
+        if (st.id == "minecraft:oak_boat")
+          hasOakBoat = true;
+      }
+      assert(hasOakBoat);
+
+      auto dropped = std::make_shared<ItemEntity>(
+          world, Vec3{5.0, 64.0, 5.0}, itemStack("minecraft:diamond_block", 4));
+      dropped->pickupDelay = 32767;
+      world.addEntity(dropped);
+      Writer pkItem;
+      pkItem.varInt(dropped->id);
+      pkItem.bool_(false);
+      sessionA.receive(
+          frame(data.packet("play", "serverbound", "pick_item_from_entity"),
+                pkItem.data));
+      bool hasDiamondBlock = false;
+      for (const auto &st : sessionA.inventory()) {
+        if (st.id == "minecraft:diamond_block")
+          hasDiamondBlock = true;
+      }
+      assert(hasDiamondBlock);
+    }
+
+    // 4. Villager trading protocol (open_screen 19, merchant_offers, select_trade, trade, level-up, close).
+    {
+      auto villager = std::make_shared<Villager>();
+      villager->setPos({5.5, 64.0, 4.5});
+      VillagerDataValue vdata = villager->getVillagerData();
+      vdata.profession = static_cast<int>(VillagerProfessionId::Farmer);
+      vdata.level = 1;
+      villager->setVillagerData(vdata);
+      MerchantOffers customOffers;
+      MerchantOffer o;
+      o.baseCostA = itemStack("minecraft:emerald", 2);
+      o.result = itemStack("minecraft:bread", 6);
+      o.maxUses = 16;
+      o.xp = 10; // enough to trigger villager level 2 threshold (10 xp)
+      customOffers.offers.push_back(o);
+      villager->setOffers(customOffers);
+      world.addEntity(villager);
+      (void)drainPackets(sessionA);
+
+      Writer inter;
+      inter.varInt(villager->id);
+      inter.varInt(0);
+      inter.u8(0);
+      inter.bool_(false);
+      sessionA.receive(
+          frame(data.packet("play", "serverbound", "interact"), inter.data));
+      assert(sessionA.openContainerId() > 0);
+      const int cid = sessionA.openContainerId();
+
+      bool sawMerchantOpen = false, sawOffers = false;
+      for (const auto &p : drainPackets(sessionA)) {
+        if (p.id == openScreenId) {
+          Reader r(p.payload);
+          assert(r.varInt() == cid);
+          assert(r.varInt() == 19);
+          sawMerchantOpen = true;
+        } else if (p.id == merchantOffersId) {
+          Reader r(p.payload);
+          assert(r.varInt() == cid);
+          assert(r.varInt() == 1);
+          sawOffers = true;
+        }
+      }
+      assert(sawMerchantOpen && sawOffers);
+
+      // Put 5 emeralds into hotbar slot 0 (menu slot 3 + 27 = 30), then QUICK_MOVE into trade slot 0.
+      setCreativeSlotHelper(sessionA, data, 36, "minecraft:emerald", 5);
+      sendClick(sessionA, cid, 30, 0, 1); // shift-click hotbar[0] -> merchant slot 0
+      Writer sel;
+      sel.varInt(0);
+      sessionA.receive(
+          frame(data.packet("play", "serverbound", "select_trade"), sel.data));
+      // PICKUP trade result (slot 2)
+      sendClick(sessionA, cid, 2, 0, 0);
+      assert(sessionA.carriedItem().id == "minecraft:bread" &&
+             sessionA.carriedItem().count == 6);
+      assert(villager->getVillagerXp() >= 10);
+      // Put bread into hotbar slot 1 (menu slot 31), and test syncOpenContainer offer refresh.
+      sendClick(sessionA, cid, 31, 0, 0);
+      (void)drainPackets(sessionA);
+      {
+        MerchantOffers extra = villager->offers();
+        MerchantOffer o2;
+        o2.baseCostA = itemStack("minecraft:emerald", 1);
+        o2.result = itemStack("minecraft:apple", 4);
+        o2.maxUses = 12;
+        extra.offers.push_back(o2);
+        villager->setOffers(extra);
+      }
+      sessionA.tick();
+      bool sawRefreshedOffers = false;
+      for (const auto &p : drainPackets(sessionA)) {
+        if (p.id == merchantOffersId)
+          sawRefreshedOffers = true;
+      }
+      assert(sawRefreshedOffers);
+
+      // Close returns leftover 3 emeralds in slot 0 back to inventory & clears tradingPlayer.
+      Writer closeW;
+      closeW.varInt(cid);
+      sessionA.receive(
+          frame(data.packet("play", "serverbound", "container_close"),
+                closeW.data));
+      assert(sessionA.openContainerId() == 0);
+      assert(villager->getTradingPlayer() == nullptr);
+      int emeraldCount = 0;
+      for (const auto &st : sessionA.inventory())
+        if (st.id == "minecraft:emerald")
+          emeraldCount += st.count;
+      assert(emeraldCount == 3);
+      for (int t = 0; t < 40; ++t)
+        world.tick();
+      assert(villager->getVillagerData().level == 2);
+    }
+
+    // 5. 2x2 inventory crafting & 3x3 CraftingMenu protocol.
+    {
+      setCreativeSlotHelper(sessionA, data, 36, "minecraft:oak_log", 2);
+      // Click hotbar[0] (slot 36) -> cursor, place 2 logs into 2x2 slot 1, shift-click slot 0!
+      sendClick(sessionA, 0, 36, 0, 0);
+      sendClick(sessionA, 0, 1, 0, 0);
+      sendClick(sessionA, 0, 0, 0, 1); // QUICK_MOVE crafts all 8 planks
+      int plankCount = 0;
+      for (const auto &st : sessionA.inventory())
+        if (st.id == "minecraft:oak_planks")
+          plankCount += st.count;
+      assert(plankCount >= 8);
+
+      // 3x3 Crafting Table open & craft crafting_table
+      const Pos tablePos{5, 64, 5};
+      world.setBlock(tablePos, Blocks::CRAFTING_TABLE.defaultState(), 3);
+      sendUseItemOn(sessionA, data, tablePos, Direction::Up);
+      const int cid = sessionA.openContainerId();
+      assert(cid > 0);
+      bool sawCraftingScreen = false;
+      for (const auto &p : drainPackets(sessionA)) {
+        if (p.id == openScreenId) {
+          Reader r(p.payload);
+          (void)r.varInt();
+          if (r.varInt() == 12)
+            sawCraftingScreen = true;
+        }
+      }
+      assert(sawCraftingScreen);
+      // Put 8 oak_planks in hotbar slot 0 (menu slot 10+27 = 37) and place into 1,2,4,5.
+      setCreativeSlotHelper(sessionA, data, 36, "minecraft:oak_planks", 8);
+      sendClick(sessionA, cid, 37, 0, 0);
+      for (int s : {1, 2, 4, 5})
+        sendClick(sessionA, cid, s, 1, 0); // right click places 1 plank per slot
+      sendClick(sessionA, cid, 37, 0, 0); // drop remaining planks back to hotbar[0]
+      sendClick(sessionA, cid, 0, 0, 0);  // PICKUP result from slot 0
+      assert(sessionA.carriedItem().id == "minecraft:crafting_table" &&
+             sessionA.carriedItem().count == 1);
+      sendClick(sessionA, cid, 38, 0, 0); // place in hotbar[1]
+      Writer closeW;
+      closeW.varInt(cid);
+      sessionA.receive(
+          frame(data.packet("play", "serverbound", "container_close"),
+                closeW.data));
+      assert(sessionA.openContainerId() == 0);
+    }
+
+    // 6. FurnaceMenu protocol: open_screen(14), container_set_data(0..3), tick, take output + XP orb.
+    {
+      const Pos furPos{3, 64, 5};
+      world.setBlock(furPos, Blocks::FURNACE.defaultState(), 3);
+      (void)drainPackets(sessionA);
+      sendUseItemOn(sessionA, data, furPos, Direction::Up);
+      const int cid = sessionA.openContainerId();
+      assert(cid > 0);
+      bool sawFurnaceScreen = false, sawSetData = false;
+      for (const auto &p : drainPackets(sessionA)) {
+        if (p.id == openScreenId) {
+          Reader r(p.payload);
+          (void)r.varInt();
+          if (r.varInt() == 14)
+            sawFurnaceScreen = true;
+        } else if (p.id == containerDataId) {
+          sawSetData = true;
+        }
+      }
+      assert(sawFurnaceScreen && sawSetData);
+
+      auto furnace = furnaceEntityAt(world, furPos);
+      assert(furnace != nullptr);
+      // Place 2 raw_iron (ensures deterministic >= 1 XP) & coal via inventory quick-move.
+      setCreativeSlotHelper(sessionA, data, 36, "minecraft:raw_iron", 2);
+      setCreativeSlotHelper(sessionA, data, 37, "minecraft:coal", 1);
+      sendClick(sessionA, cid, 30, 0, 1);
+      sendClick(sessionA, cid, 31, 0, 1);
+      assert(furnace->getItem(0).id == "minecraft:raw_iron" &&
+             furnace->getItem(0).count == 2);
+      assert(furnace->getItem(1).id == "minecraft:coal");
+
+      for (int t = 0; t < 400; ++t) {
+        world.tick();
+        sessionA.tick();
+      }
+      assert(furnace->getItem(2).id == "minecraft:iron_ingot" &&
+             furnace->getItem(2).count == 2);
+      bool sawProgressOrContent = false;
+      for (const auto &p : drainPackets(sessionA)) {
+        if (p.id == containerDataId || p.id == containerContentId)
+          sawProgressOrContent = true;
+      }
+      assert(sawProgressOrContent);
+
+      // Take smelted iron_ingot from slot 2 -> awards XP orb
+      sendClick(sessionA, cid, 2, 0, 0);
+      assert(sessionA.carriedItem().id == "minecraft:iron_ingot" &&
+             sessionA.carriedItem().count == 2);
+      bool sawOrb = false;
+      for (const auto &e : world.entities) {
+        if (!e->isRemoved() && e->typeName() == "minecraft:experience_orb")
+          sawOrb = true;
+      }
+      assert(sawOrb);
+      Writer closeW;
+      closeW.varInt(cid);
+      sessionA.receive(
+          frame(data.packet("play", "serverbound", "container_close"),
+                closeW.data));
+    }
+    sessions.clear();
+  }
 
   return 0;
 }

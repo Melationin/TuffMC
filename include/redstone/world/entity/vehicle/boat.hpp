@@ -35,6 +35,7 @@ public:
   bool canAddPassenger(const Entity &) const override {
     return passengers_.size() < static_cast<std::size_t>(maxPassengers());
   }
+  std::shared_ptr<Entity> getControllingPassenger() const override;
   Vec3 getPassengerAttachmentPoint(const Entity &passenger,
                                    EntityDimensions dims,
                                    float scale) const override;

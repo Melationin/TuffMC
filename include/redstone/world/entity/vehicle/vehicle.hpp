@@ -31,6 +31,7 @@ public:
   explicit VehicleEntity(std::string typeName);
   void syncDataFields() override;
   bool hurt(World &world, DamageKind kind, float amount) override;
+  std::string vehicleItemId() const { return dropItemId(); }
 
   int hurtTime = 0;
   int hurtDir = 1;

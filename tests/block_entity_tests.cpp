@@ -670,6 +670,50 @@ void testBlockEntityTypeDescHooksAndMetadata() {
   assert(loadedStand != nullptr && loadedStand->brewTime == 240 &&
          loadedStand->fuel == 17 &&
          loadedStand->brewingIngredient == "minecraft:nether_wart");
+
+  // Furnace / BlastFurnace / Smoker descriptors, supported(), analogOutput, and NBT round-trip.
+  assert(Blocks::FURNACE.supported() && Blocks::BLAST_FURNACE.supported() &&
+         Blocks::SMOKER.supported());
+  assert(blockEntityTypeById("minecraft:furnace") == BlockEntityType::Furnace);
+  assert(blockEntityTypeById("minecraft:blast_furnace") ==
+         BlockEntityType::BlastFurnace);
+  assert(blockEntityTypeById("minecraft:smoker") == BlockEntityType::Smoker);
+  assert(blockEntityTypeDesc(BlockEntityType::Furnace).singleMenuTypeId == 14);
+  assert(blockEntityTypeDesc(BlockEntityType::BlastFurnace).singleMenuTypeId ==
+         10);
+  assert(blockEntityTypeDesc(BlockEntityType::Smoker).singleMenuTypeId == 22);
+
+  const Pos furnacePos{7, 64, 5};
+  world.setBlock(furnacePos, Blocks::FURNACE.defaultState(), 3);
+  assert(hasAnalogOutputSignal(world.getBlock(furnacePos)));
+  auto furnace = furnaceEntityAt(world, furnacePos);
+  assert(furnace != nullptr);
+  furnace->litTimeRemaining = 1200;
+  furnace->litTotalTime = 1600;
+  furnace->cookingTimer = 75;
+  furnace->cookingTotalTime = 200;
+  furnace->recipesUsed["minecraft:iron_ingot_from_smelting_raw_iron"] = 3;
+  furnace->setItem(0, itemStack("minecraft:raw_iron", 4));
+  furnace->setItem(1, itemStack("minecraft:coal", 2));
+  furnace->setItem(2, itemStack("minecraft:iron_ingot", 3));
+  furnace->cookingTimer = 75; // preserve after setItem(0)
+
+  const nbt::Tag savedFurnace = saveBlockEntityWithId(*furnace);
+  auto loadedFurnaceBe =
+      loadBlockEntityFromNbt(savedFurnace, world.getBlock(furnacePos));
+  auto *loadedFurnace =
+      blockEntityCast<AbstractFurnaceBlockEntity>(loadedFurnaceBe.get());
+  assert(loadedFurnace != nullptr);
+  assert(loadedFurnace->type == BlockEntityType::Furnace);
+  assert(loadedFurnace->litTimeRemaining == 1200);
+  assert(loadedFurnace->litTotalTime == 1600);
+  assert(loadedFurnace->cookingTimer == 75);
+  assert(loadedFurnace->cookingTotalTime == 200);
+  assert(loadedFurnace->recipesUsed.at(
+             "minecraft:iron_ingot_from_smelting_raw_iron") == 3);
+  assert(loadedFurnace->getItem(0).id == "minecraft:raw_iron");
+  assert(loadedFurnace->getItem(1).id == "minecraft:coal");
+  assert(loadedFurnace->getItem(2).id == "minecraft:iron_ingot");
 }
 
 } // namespace

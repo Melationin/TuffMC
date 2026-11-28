@@ -144,7 +144,7 @@ std::optional<float> floatField(const nbt::Tag &c, std::string_view key) {
   return std::nullopt;
 }
 
-bool itemMatchesCost(const ItemStack &cost, const ItemStack &input) {
+bool itemMatchesCostImpl(const ItemStack &cost, const ItemStack &input) {
   if (cost.empty() || input.empty())
     return false;
   if (cost.hasNonEmptyComponents())
@@ -881,6 +881,10 @@ PoiTypeId poiForProfession(VillagerProfessionId profession) noexcept {
 // ---------------------------------------------------------------------------
 // MerchantOffer & MerchantOffers
 // ---------------------------------------------------------------------------
+bool itemMatchesCost(const ItemStack &cost, const ItemStack &input) {
+  return itemMatchesCostImpl(cost, input);
+}
+
 ItemStack MerchantOffer::getCostA() const {
   if (baseCostA.empty())
     return {};

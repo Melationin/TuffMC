@@ -1,8 +1,10 @@
 #include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/entity/item/experience_orb.hpp"
 #include "redstone/world/entity/player.hpp"
 #include "redstone/world/fluid/fluid_flow.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/potion_brewing.hpp"
+#include "redstone/world/item/recipe.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/loot/loot_table.hpp"
 #include "redstone/world/loot/loot_table_registry.hpp"
@@ -253,6 +255,17 @@ bool canPlaceItemFromFace(const ContainerBlockEntity &dest,
       if (slot != 0 && slot != 1 && slot != 2 && slot != 4)
         return false;
     }
+  } else if (AbstractFurnaceBlockEntity::matchesType(dest.type)) {
+    if (from == Direction::Up) {
+      if (slot != 0)
+        return false;
+    } else if (from == Direction::Down) {
+      if (slot != 1 && slot != 2)
+        return false;
+    } else {
+      if (slot != 1)
+        return false;
+    }
   }
   return dest.canPlaceItem(slot, stack);
 }
@@ -279,6 +292,16 @@ bool canTakeItemFromContainer(const ContainerBlockEntity &dest,
       return slot == 3 ? stack.id == "minecraft:glass_bottle" : true;
     }
     return slot == 0 || slot == 1 || slot == 2 || slot == 4;
+  } else if (AbstractFurnaceBlockEntity::matchesType(src.type)) {
+    if (dir == Direction::Down) {
+      if (slot == 1)
+        return stack.id == "minecraft:water_bucket" ||
+               stack.id == "minecraft:bucket";
+      return slot == 2;
+    }
+    if (dir == Direction::Up)
+      return slot == 0;
+    return slot == 1;
   }
   return true;
 }
@@ -697,6 +720,10 @@ const ItemStack &ContainerBlockEntity::getItem(int slot) const {
 void ContainerBlockEntity::setItem(int slot, const ItemStack &stack) {
   if (slot < 0 || slot >= containerSize())
     return;
+  const bool furnaceSlot0 =
+      AbstractFurnaceBlockEntity::matchesType(type) && slot == 0;
+  const bool sameFurnaceInput =
+      furnaceSlot0 && !stack.empty() && items[0].isSameItemSameComponents(stack);
   if (stack.empty()) {
     items[static_cast<std::size_t>(slot)] = {};
   } else {
@@ -705,6 +732,20 @@ void ContainerBlockEntity::setItem(int slot, const ItemStack &stack) {
     if (clamped.count > maxS)
       clamped.count = maxS;
     items[static_cast<std::size_t>(slot)] = std::move(clamped);
+  }
+  if (furnaceSlot0 && !sameFurnaceInput) {
+    auto *furnace = static_cast<AbstractFurnaceBlockEntity *>(this);
+    const RecipeKind kind =
+        type == BlockEntityType::BlastFurnace
+            ? RecipeKind::Blasting
+            : (type == BlockEntityType::Smoker ? RecipeKind::Smoking
+                                               : RecipeKind::Smelting);
+    const CookingRecipe *recipe =
+        items[0].empty()
+            ? nullptr
+            : defaultRecipeRegistry().matchCooking(kind, items[0]);
+    furnace->cookingTotalTime = recipe ? recipe->cookingTime : 200;
+    furnace->cookingTimer = 0;
   }
   markMutated();
 }
@@ -885,6 +926,15 @@ bool ContainerBlockEntity::canPlaceItem(int slot,
              getItem(slot).empty();
     }
     return false;
+  }
+  if (AbstractFurnaceBlockEntity::matchesType(type)) {
+    if (slot == 2)
+      return false;
+    if (slot != 1)
+      return true;
+    const ItemStack &fuelSlot = getItem(1);
+    return isFuelItem(stack) ||
+           (stack.id == "minecraft:bucket" && fuelSlot.id != "minecraft:bucket");
   }
   (void)slot;
   (void)stack;
@@ -1163,6 +1213,118 @@ void tickContainerBlockEntities(World &world) {
         if (updated != state)
           world.setBlock(pos, updated, 2);
       }
+      continue;
+    }
+    if (state.is(Blocks::FURNACE) || state.is(Blocks::BLAST_FURNACE) ||
+        state.is(Blocks::SMOKER)) {
+      if (!AbstractFurnaceBlockEntity::matchesType(slot.entity->type))
+        continue;
+      auto furnace =
+          std::static_pointer_cast<AbstractFurnaceBlockEntity>(slot.entity);
+      const RecipeKind kind =
+          furnace->type == BlockEntityType::BlastFurnace
+              ? RecipeKind::Blasting
+              : (furnace->type == BlockEntityType::Smoker ? RecipeKind::Smoking
+                                                          : RecipeKind::Smelting);
+      bool changed = false;
+      bool wasLit = false;
+      bool isLit = false;
+      if (furnace->litTimeRemaining > 0) {
+        wasLit = true;
+        --furnace->litTimeRemaining;
+        isLit = furnace->litTimeRemaining > 0;
+      }
+      ItemStack fuel = furnace->getItem(1);
+      ItemStack ingredient = furnace->getItem(0);
+      const bool hasIngredient = !ingredient.empty();
+      const bool hasFuel = !fuel.empty();
+      if (isLit || (hasFuel && hasIngredient)) {
+        if (hasIngredient) {
+          const CookingRecipe *recipe =
+              defaultRecipeRegistry().matchCooking(kind, ingredient);
+          auto canBurn = [&](const ItemStack &burnResult) {
+            if (burnResult.empty())
+              return false;
+            const ItemStack &resultSlot = furnace->getItem(2);
+            if (resultSlot.empty())
+              return true;
+            if (!resultSlot.isSameItemSameComponents(burnResult))
+              return false;
+            const int maxResultCount =
+                std::min(64, effectiveMaxStack(burnResult));
+            return resultSlot.count + burnResult.count <= maxResultCount;
+          };
+          if (recipe && canBurn(recipe->result)) {
+            if (!isLit) {
+              int newLitTime = itemFuelBurnTime(fuel);
+              if (furnace->type == BlockEntityType::BlastFurnace ||
+                  furnace->type == BlockEntityType::Smoker) {
+                newLitTime /= 2;
+              }
+              furnace->litTimeRemaining = newLitTime;
+              furnace->litTotalTime = newLitTime;
+              if (newLitTime > 0) {
+                const Item *fuelItem = fuel.item();
+                --fuel.count;
+                if (fuel.count <= 0) {
+                  const std::string_view remId =
+                      fuelItem ? fuelItem->craftingRemainderItem()
+                               : std::string_view{};
+                  furnace->setItem(
+                      1, remId.empty() ? ItemStack{}
+                                       : itemStack(std::string(remId), 1));
+                } else {
+                  furnace->setItem(1, fuel);
+                }
+                isLit = true;
+                changed = true;
+              }
+            }
+            if (isLit) {
+              if (furnace->cookingTotalTime <= 0)
+                furnace->cookingTotalTime = recipe->cookingTime;
+              ++furnace->cookingTimer;
+              if (furnace->cookingTimer == furnace->cookingTotalTime) {
+                furnace->cookingTimer = 0;
+                furnace->cookingTotalTime = recipe->cookingTime;
+                ItemStack resultSlot = furnace->getItem(2);
+                if (resultSlot.empty()) {
+                  furnace->setItem(2, recipe->result);
+                } else {
+                  resultSlot.count += recipe->result.count;
+                  furnace->setItem(2, resultSlot);
+                }
+                if (ingredient.id == "minecraft:wet_sponge" &&
+                    furnace->getItem(1).id == "minecraft:bucket") {
+                  furnace->setItem(1, itemStack("minecraft:water_bucket", 1));
+                }
+                --ingredient.count;
+                // Avoid resetting cookingTimer/total via setItem(0) when remaining > 0;
+                // cookingTimer is already 0 and cookingTotalTime already set above.
+                furnace->setItem(0, ingredient.count > 0 ? ingredient : ItemStack{});
+                ++furnace->recipesUsed[recipe->id];
+                changed = true;
+              }
+            } else {
+              furnace->cookingTimer = 0;
+            }
+          } else {
+            furnace->cookingTimer = 0;
+          }
+        } else {
+          furnace->cookingTimer = 0;
+        }
+      } else if (furnace->cookingTimer > 0) {
+        furnace->cookingTimer =
+            std::clamp(furnace->cookingTimer - 2, 0, furnace->cookingTotalTime);
+      }
+
+      if (wasLit != isLit) {
+        changed = true;
+        world.setBlock(pos, state.with("lit", isLit ? "true" : "false"), 3);
+      }
+      if (changed)
+        furnace->setChanged(world);
       continue;
     }
     if (!state.is(Blocks::HOPPER))
@@ -2392,6 +2554,41 @@ void brewingStandAffectRemoval(World &world, Pos pos, const BlockState &state,
   world.updateNeighbourForOutputSignal(pos, state.block());
 }
 
+void furnaceOnPlace(World &world, Pos pos, const BlockState &state,
+                    const BlockState &, bool) {
+  ensureContainerBlockEntity(world, pos, state);
+}
+
+void furnaceAffectRemoval(World &world, Pos pos, const BlockState &state,
+                          bool) {
+  world.updateNeighbourForOutputSignal(pos, state.block());
+}
+
+void awardFurnaceXpAndClear(World &world, AbstractFurnaceBlockEntity &furnace,
+                            Vec3 dropPos) {
+  if (furnace.recipesUsed.empty())
+    return;
+  const RecipeRegistry &recipes = defaultRecipeRegistry();
+  for (const auto &[recipeId, amount] : furnace.recipesUsed) {
+    if (amount <= 0)
+      continue;
+    const float xpPerCraft = recipes.cookingRecipeExperience(recipeId);
+    const double total =
+        static_cast<double>(amount) * static_cast<double>(xpPerCraft);
+    int xpReward = static_cast<int>(std::floor(total));
+    const double frac = total - std::floor(total);
+    if (frac != 0.0 && world.random.nextFloat() < static_cast<float>(frac))
+      ++xpReward;
+    const int cx = static_cast<int>(std::floor(dropPos.x)) >> 4;
+    const int cz = static_cast<int>(std::floor(dropPos.z)) >> 4;
+    if (xpReward > 0 && world.isChunkLoaded(cx, cz)) {
+      world.addEntity(
+          std::make_shared<ExperienceOrb>(world, dropPos, xpReward));
+    }
+  }
+  furnace.recipesUsed.clear();
+}
+
 // ---------------------------------------------------------------------------
 // Typed Accessors
 // ---------------------------------------------------------------------------
@@ -2415,6 +2612,11 @@ std::shared_ptr<BarrelBlockEntity> barrelEntityAt(const World &world, Pos pos) {
 std::shared_ptr<BrewingStandBlockEntity> brewingStandEntityAt(const World &world,
                                                               Pos pos) {
   return blockEntityCast<BrewingStandBlockEntity>(world.containerEntity(pos));
+}
+
+std::shared_ptr<AbstractFurnaceBlockEntity> furnaceEntityAt(const World &world,
+                                                            Pos pos) {
+  return blockEntityCast<AbstractFurnaceBlockEntity>(world.containerEntity(pos));
 }
 
 } // namespace redstone

@@ -121,6 +121,25 @@ struct BrewingStandBlockEntity final : ContainerBlockEntity {
   bool potionCountInitialized = false;
 };
 
+// 熔炉/高炉/烟熏炉通用方块实体（固定 3 槽：0=原料，1=燃料，2=输出），
+// 对应原版 AbstractFurnaceBlockEntity（无虚表实现）。
+struct AbstractFurnaceBlockEntity final : ContainerBlockEntity {
+  AbstractFurnaceBlockEntity(BlockEntityType type, Pos pos)
+      : ContainerBlockEntity(type, pos, 3) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Furnace ||
+           t == BlockEntityType::BlastFurnace ||
+           t == BlockEntityType::Smoker;
+  }
+
+  int litTimeRemaining = 0;
+  int litTotalTime = 0;
+  int cookingTimer = 0;
+  int cookingTotalTime = 0;
+  std::map<std::string, int> recipesUsed;
+};
+
 // 发射器/投掷器方块实体（固定 9 槽）。
 struct DispenserBlockEntity final : ContainerBlockEntity {
   explicit DispenserBlockEntity(Pos pos, bool dropper = false)
@@ -167,6 +186,7 @@ static_assert(!std::is_polymorphic_v<BarrelBlockEntity>);
 static_assert(!std::is_polymorphic_v<DispenserBlockEntity>);
 static_assert(!std::is_polymorphic_v<HopperBlockEntity>);
 static_assert(!std::is_polymorphic_v<BrewingStandBlockEntity>);
+static_assert(!std::is_polymorphic_v<AbstractFurnaceBlockEntity>);
 
 // 容器方块分类辅助函数。
 bool isAnyChestBlock(const BlockState &state);
@@ -265,6 +285,13 @@ void brewingStandOnPlace(World &world, Pos pos, const BlockState &state,
 void brewingStandAffectRemoval(World &world, Pos pos, const BlockState &state,
                                bool movedByPiston);
 
+void furnaceOnPlace(World &world, Pos pos, const BlockState &state,
+                    const BlockState &oldState, bool movedByPiston);
+void furnaceAffectRemoval(World &world, Pos pos, const BlockState &state,
+                          bool movedByPiston);
+void awardFurnaceXpAndClear(World &world, AbstractFurnaceBlockEntity &furnace,
+                            Vec3 dropPos);
+
 // 供存档序列化与单元测试直接获取强类型容器方块实体的辅助函数。
 std::shared_ptr<HopperBlockEntity> hopperEntityAt(const World &world, Pos pos);
 std::shared_ptr<DispenserBlockEntity> dispenserEntityAt(const World &world,
@@ -273,6 +300,8 @@ std::shared_ptr<ChestBlockEntity> chestEntityAt(const World &world, Pos pos);
 std::shared_ptr<BarrelBlockEntity> barrelEntityAt(const World &world, Pos pos);
 std::shared_ptr<BrewingStandBlockEntity> brewingStandEntityAt(const World &world,
                                                               Pos pos);
+std::shared_ptr<AbstractFurnaceBlockEntity> furnaceEntityAt(const World &world,
+                                                            Pos pos);
 
 // 统一容器库存视图句柄：将单容器与双箱（CompoundContainer）封装为统一接口，供 GUI 与漏斗访问。
 struct ContainerSlotRef {

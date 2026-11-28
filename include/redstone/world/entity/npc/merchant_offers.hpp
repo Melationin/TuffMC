@@ -82,6 +82,8 @@ constexpr int maxXpPerLevel(int level) noexcept {
              : 0;
 }
 
+bool itemMatchesCost(const ItemStack &cost, const ItemStack &input);
+
 /// 单条交易报价，对齐 26.1 `net.minecraft.world.item.trading.MerchantOffer`。
 struct MerchantOffer {
   ItemStack baseCostA;

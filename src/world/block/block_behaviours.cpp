@@ -907,6 +907,10 @@ void bindBlockBehaviours(Block &block) {
   } else if (&block == &Blocks::BREWING_STAND) {
     b.onPlace = &brewingStandOnPlace;
     b.affectNeighborsAfterRemoval = &brewingStandAffectRemoval;
+  } else if (&block == &Blocks::FURNACE || &block == &Blocks::BLAST_FURNACE ||
+             &block == &Blocks::SMOKER) {
+    b.onPlace = &furnaceOnPlace;
+    b.affectNeighborsAfterRemoval = &furnaceAffectRemoval;
   } else if (&block == &Blocks::COMPOSTER) {
     b.onPlace = &composterOnPlace;
     b.tick = &composterTick;

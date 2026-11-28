@@ -11,6 +11,7 @@
 #include <set>
 
 namespace redstone {
+class AbstractVillager;
 class WorldClocks;
 enum class BuiltinWorldClock : std::uint8_t;
 }
@@ -228,6 +229,9 @@ private:
   void returnItemToInventory(ItemStack stack);
   void sendPlayerInventoryContent();
   std::optional<ItemStack> findOrConsumeArrow(bool consume);
+  void encodeItemComponents(
+      const ItemStack &, std::vector<std::pair<int, Writer>> &encoded) const;
+  void writeExactComponents(Writer &, const ItemStack &) const;
   void writeComponentPatch(Writer &, const ItemStack &) const;
   void stack(Writer &, const ItemStack &) const;
   void syncEntities();
@@ -265,6 +269,7 @@ private:
   void syncPlayerMobEffects();
   void syncSelfEntityData();
   void sendOverlayTranslation(std::string_view key);
+  void tryPickItem(const ItemStack &wanted);
   void cancelActiveUse();
   void setLivingUseFlags(bool active, bool offHand);
   void handlePlayerDied(const DamageSource &source);
@@ -275,7 +280,14 @@ private:
                                 Vec3 deltaMovement, std::uint8_t dataToKeep);
   void sendEnchantmentMenuData();
   void sendBrewingStandMenuData(bool force = false);
+  void sendFurnaceMenuData(bool force = false);
   void updateEnchantmentMenuSlots();
+  void updateCraftingOutput();
+  AbstractVillager *findOpenMerchant() const;
+  void openMerchantScreen(AbstractVillager &merchant);
+  void sendMerchantOffers(AbstractVillager &merchant);
+  void updateMerchantSellItem();
+  void selectTrade(int tradeIndex);
   void containerClick(Reader &);
   void containerButtonClick(Reader &);
   void containerClose(Reader &);
@@ -344,12 +356,27 @@ private:
     int enchantmentSeed = 0;
     int lastBrewTime = -1;
     int lastFuel = -1;
+    bool isMerchantMenu = false;
+    int merchantEntityId = 0;
+    std::array<ItemStack, 3> merchantSlots{};
+    int merchantSelectionHint = -1;
+    std::optional<std::size_t> activeMerchantOfferIdx;
+    std::size_t lastMerchantOffersCount = 0;
+    int lastMerchantXp = 0;
+    int lastMerchantLevel = 0;
+    bool isCraftingMenu = false;
+    std::array<ItemStack, 10> craftingSlots{};
+    int lastFurnaceLitTime = -1;
+    int lastFurnaceLitTotal = -1;
+    int lastFurnaceCookTime = -1;
+    int lastFurnaceCookTotal = -1;
   };
   std::optional<OpenContainer> openContainer_;
   bool syncingPlayerEquipment_ = false;
   int nextContainerId_ = 1;
   ItemStack carriedItem_;
   std::array<ItemStack, 4> craftingGrid_{};
+  ItemStack craftingOutput_;
   int invQuickCraftMode_ = -1;
   int invQuickCraftEvent_ = 0;
   std::vector<int> invQuickCraftSlots_;

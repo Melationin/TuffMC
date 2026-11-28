@@ -1,6 +1,9 @@
 #include "network/session_internal.hpp"
 #include "redstone/world/entity/attributes.hpp"
 #include "redstone/world/entity/item/experience_orb.hpp"
+#include "redstone/world/entity/item/item_entity.hpp"
+#include "redstone/world/entity/mob/villager.hpp"
+#include "redstone/world/entity/vehicle/boat.hpp"
 #include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/item/item_use.hpp"
 #include <cmath>
@@ -882,15 +885,12 @@ void Session::switchOrRespawnDimension(World &targetWorld,
   else
     joinPositionPending_ = true;
 }
-void Session::writeComponentPatch(Writer &out, const ItemStack &item) const {
-  if (!item.components) {
-    out.varInt(0);
-    out.varInt(0);
+void Session::encodeItemComponents(
+    const ItemStack &item, std::vector<std::pair<int, Writer>> &encoded) const {
+  if (!item.components)
     return;
-  }
   const ItemComponentData &c = *item.components;
   // Serialize primitive DataComponentType IDs matching 26.1 DataComponents.java.
-  std::vector<std::pair<int, Writer>> encoded;
   if (c.maxStackSize) {
     Writer w;
     w.varInt(*c.maxStackSize);
@@ -1049,6 +1049,21 @@ void Session::writeComponentPatch(Writer &out, const ItemStack &item) const {
   }
   // TODO(Batch1): serialize remaining extraComponents (trim, instrument,
   // banner_patterns, etc.) when full DataComponent STREAM_CODECs are added.
+}
+
+void Session::writeExactComponents(Writer &out, const ItemStack &item) const {
+  std::vector<std::pair<int, Writer>> encoded;
+  encodeItemComponents(item, encoded);
+  out.varInt(static_cast<int>(encoded.size()));
+  for (const auto &[cid, w] : encoded) {
+    out.varInt(cid);
+    out.raw(w.data);
+  }
+}
+
+void Session::writeComponentPatch(Writer &out, const ItemStack &item) const {
+  std::vector<std::pair<int, Writer>> encoded;
+  encodeItemComponents(item, encoded);
   out.varInt(static_cast<int>(encoded.size()));
   out.varInt(0);
   for (const auto &[cid, w] : encoded) {
@@ -1174,7 +1189,14 @@ void Session::playerInteract(Reader &in) {
           playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
       if (afterMainHand != beforeMainHand)
         setSlot(selectedSlot_, afterMainHand);
-      if (!entityHandled) {
+      if (entityHandled) {
+        if (auto *merchant = dynamic_cast<AbstractVillager *>(ptr.get());
+            merchant &&
+            merchant->getTradingPlayer().get() == playerEntity_.get()) {
+          openMerchantScreen(*merchant);
+        }
+      } else {
+        // TODO: WanderingTrader trading once WanderingTrader inherits AbstractVillager.
         if (auto *living = dynamic_cast<LivingEntity *>(ptr.get())) {
           ItemStack held = inventory_[handSlot];
           if (!held.empty()) {
@@ -1261,66 +1283,52 @@ void Session::play(int id, Reader &in) {
     if (!in.empty())
       throw ProtocolError("invalid pick");
     const std::string itemName = blockItem(world_->getBlock(p));
-    if (canInteract(p) && !itemName.empty()) {
-      const ItemStack wanted = itemStack(itemName);
-      const bool creativeMode =
-          playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
-      // Search existing inventory 0..35 first (ServerGamePacketListenerImpl.handlePickItemFromBlock).
-      int foundSlot = -1;
-      for (int i = 0; i <= 35; ++i) {
-        if (!inventory_[i].empty() &&
-            inventory_[i].isSameItemSameComponents(wanted)) {
-          foundSlot = i;
-          break;
+    if (canInteract(p) && !itemName.empty())
+      tryPickItem(itemStack(itemName));
+  } else if (is("pick_item_from_entity")) {
+    const int targetId = in.varInt();
+    const bool includeData = in.bool_();
+    (void)includeData;
+    if (!in.empty())
+      throw ProtocolError("invalid pick entity");
+    if (!playerEntity_ || playerEntity_->isRemoved() || teleportPending_)
+      return;
+    const double maxDistSq = playerEntity_->creative ? 64.0 : 36.0;
+    for (const auto &ptr : world_->entities) {
+      if (!ptr || ptr->id != targetId || ptr->isRemoved())
+        continue;
+      if ((ptr->position - playerEntity_->position).lengthSqr() > maxDistSq)
+        return;
+      std::optional<ItemStack> picked;
+      if (const auto *veh = dynamic_cast<const VehicleEntity *>(ptr.get())) {
+        const std::string itemId = veh->vehicleItemId();
+        if (!itemId.empty())
+          picked = itemStack(itemId);
+      } else if (const auto *ie = dynamic_cast<const ItemEntity *>(ptr.get())) {
+        if (!ie->item.empty()) {
+          picked = ie->item;
+          picked->count = 1;
+        }
+      } else {
+        const std::string_view typeId = ptr->typeName();
+        if (typeId == "minecraft:armor_stand" ||
+            typeId == "minecraft:item_frame" ||
+            typeId == "minecraft:glow_item_frame" ||
+            typeId == "minecraft:end_crystal" ||
+            typeId == "minecraft:painting" ||
+            typeId == "minecraft:arrow" ||
+            typeId == "minecraft:spectral_arrow" ||
+            typeId == "minecraft:tnt") {
+          picked = itemStack(std::string(typeId));
+        } else {
+          const std::string eggId = std::string(typeId) + "_spawn_egg";
+          if (const Item *egg = itemByName(eggId))
+            picked = itemStack(*egg, 1);
         }
       }
-      if (foundSlot >= 0 && foundSlot <= 8) {
-        if (foundSlot != selectedSlot_) {
-          selectedSlot_ = foundSlot;
-          syncHeldEquipment();
-          Writer out;
-          out.varInt(selectedSlot_);
-          send("set_held_slot", out);
-        }
-      } else if (foundSlot >= 9 && foundSlot <= 35) {
-        int dstSlot = -1;
-        for (int i = 0; i <= 8; ++i) {
-          if (inventory_[i].empty()) {
-            dstSlot = i;
-            break;
-          }
-        }
-        if (dstSlot < 0)
-          dstSlot = selectedSlot_;
-        ItemStack picked = inventory_[foundSlot];
-        setSlot(foundSlot, inventory_[dstSlot]);
-        setSlot(dstSlot, std::move(picked));
-        if (dstSlot != selectedSlot_) {
-          selectedSlot_ = dstSlot;
-          syncHeldEquipment();
-          Writer out;
-          out.varInt(selectedSlot_);
-          send("set_held_slot", out);
-        }
-      } else if (creativeMode) {
-        int dstSlot = selectedSlot_;
-        if (!inventory_[dstSlot].empty()) {
-          for (int i = 0; i <= 8; ++i) {
-            if (inventory_[i].empty()) {
-              dstSlot = i;
-              break;
-            }
-          }
-        }
-        setSlot(dstSlot, wanted);
-        if (dstSlot != selectedSlot_) {
-          selectedSlot_ = dstSlot;
-          syncHeldEquipment();
-          Writer out;
-          out.varInt(selectedSlot_);
-          send("set_held_slot", out);
-        }
-      }
+      if (picked && !picked->empty())
+        tryPickItem(*picked);
+      return;
     }
   } else if (is("use_item")) {
     useItem(in);
@@ -1546,9 +1554,81 @@ void Session::play(int id, Reader &in) {
       if (playerEntity_->flying)
         playerEntity_->resetFallDistance();
     }
+  } else if (is("select_trade")) {
+    const int tradeIdx = in.varInt();
+    if (!in.empty())
+      throw ProtocolError("invalid select_trade");
+    selectTrade(tradeIdx);
+  } else if (is("move_vehicle")) {
+    Vec3 pos{in.f64(), in.f64(), in.f64()};
+    const float yaw = in.f32();
+    const float pitch = in.f32();
+    const bool onGroundNow = in.bool_();
+    if (!in.empty())
+      throw ProtocolError("invalid move_vehicle");
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) ||
+        !std::isfinite(pos.z) || !std::isfinite(yaw) ||
+        !std::isfinite(pitch) || std::abs(pos.x) > 29999984 ||
+        std::abs(pos.z) > 29999984 || std::abs(pos.y) > 20000000) {
+      throw ProtocolError("invalid vehicle movement");
+    }
+    if (teleportPending_ || !playerEntity_ || playerEntity_->isRemoved())
+      return;
+    Entity &root = playerEntity_->getRootVehicle();
+    if (&root == playerEntity_.get() ||
+        root.getControllingPassenger().get() != playerEntity_.get()) {
+      return;
+    }
+    const double movedDist = (pos - root.position).lengthSqr();
+    const double expectedDist = root.deltaMovement.lengthSqr();
+    if (!playerEntity_->creative && movedDist - expectedDist > 100.0) {
+      Writer mv;
+      mv.f64(root.position.x);
+      mv.f64(root.position.y);
+      mv.f64(root.position.z);
+      mv.f32(root.yaw);
+      mv.f32(root.pitch);
+      send("move_vehicle", std::move(mv));
+      return;
+    }
+    const Vec3 prevRoot = root.position;
+    root.oldPosition = prevRoot;
+    root.yaw = std::remainder(yaw, 360.0f);
+    root.pitch = std::clamp(pitch, -90.0f, 90.0f);
+    root.onGround = onGroundNow;
+    root.setPos(pos);
+    world_->synchronizeEntityAfterMove(root, prevRoot);
+    for (const auto &p : root.getPassengers()) {
+      if (p && !p->isRemoved())
+        root.positionRider(*p);
+    }
+    position_ = playerEntity_->position;
+    root.applyEffectsFromBlocks(*world_, prevRoot, pos);
+  } else if (is("paddle_boat")) {
+    const bool left = in.bool_();
+    const bool right = in.bool_();
+    if (!in.empty())
+      throw ProtocolError("invalid paddle_boat");
+    if (playerEntity_ && !playerEntity_->isRemoved()) {
+      if (const auto veh = playerEntity_->getVehicle()) {
+        if (auto *boat = dynamic_cast<AbstractBoat *>(veh.get());
+            boat && boat->getControllingPassenger().get() == playerEntity_.get()) {
+          boat->setPaddleState(left, right);
+        }
+      }
+    }
+  } else if (is("swing")) {
+    const int hand = in.varInt();
+    if (hand < 0 || hand > 1 || !in.empty())
+      throw ProtocolError("invalid swing");
+    if (playerEntity_ && !playerEntity_->isRemoved()) {
+      const std::uint8_t action = (hand == 0) ? 0 : 3;
+      if (world_->entityAnimateObserver)
+        world_->entityAnimateObserver(playerEntity_->id, action);
+    }
   } else if (is("client_tick_end") || is("player_loaded") ||
              is("client_information") || is("custom_payload") ||
-             is("swing") || is("chat_session_update") || is("pong")) {
+             is("chat_session_update") || is("pong")) {
     // These packets do not modify simulated world state.
   } else if (diagnostic)
     diagnostic("TODO: unsupported play packet ignored");
@@ -1694,6 +1774,69 @@ void Session::sendGameEvent(std::uint8_t event, float param) {
   out.f32(param);
   send("game_event", std::move(out));
 }
+void Session::tryPickItem(const ItemStack &wanted) {
+  if (wanted.empty())
+    return;
+  const bool creativeMode =
+      playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+  // Search existing inventory 0..35 first (ServerGamePacketListenerImpl.tryPickItem).
+  int foundSlot = -1;
+  for (int i = 0; i <= 35; ++i) {
+    if (!inventory_[i].empty() &&
+        inventory_[i].isSameItemSameComponents(wanted)) {
+      foundSlot = i;
+      break;
+    }
+  }
+  if (foundSlot >= 0 && foundSlot <= 8) {
+    if (foundSlot != selectedSlot_) {
+      selectedSlot_ = foundSlot;
+      syncHeldEquipment();
+      Writer out;
+      out.varInt(selectedSlot_);
+      send("set_held_slot", out);
+    }
+  } else if (foundSlot >= 9 && foundSlot <= 35) {
+    int dstSlot = -1;
+    for (int i = 0; i <= 8; ++i) {
+      if (inventory_[i].empty()) {
+        dstSlot = i;
+        break;
+      }
+    }
+    if (dstSlot < 0)
+      dstSlot = selectedSlot_;
+    ItemStack picked = inventory_[foundSlot];
+    setSlot(foundSlot, inventory_[dstSlot]);
+    setSlot(dstSlot, std::move(picked));
+    if (dstSlot != selectedSlot_) {
+      selectedSlot_ = dstSlot;
+      syncHeldEquipment();
+      Writer out;
+      out.varInt(selectedSlot_);
+      send("set_held_slot", out);
+    }
+  } else if (creativeMode) {
+    int dstSlot = selectedSlot_;
+    if (!inventory_[dstSlot].empty()) {
+      for (int i = 0; i <= 8; ++i) {
+        if (inventory_[i].empty()) {
+          dstSlot = i;
+          break;
+        }
+      }
+    }
+    setSlot(dstSlot, wanted);
+    if (dstSlot != selectedSlot_) {
+      selectedSlot_ = dstSlot;
+      syncHeldEquipment();
+      Writer out;
+      out.varInt(selectedSlot_);
+      send("set_held_slot", out);
+    }
+  }
+}
+
 void Session::setGameMode(int mode) {
   if (mode < 0 || mode > 3)
     return;
@@ -1757,6 +1900,7 @@ void Session::handlePlayerDied(const DamageSource &) {
         craft = {};
       }
     }
+    craftingOutput_ = {};
     syncHeldEquipment();
     sendPlayerInventoryContent();
 

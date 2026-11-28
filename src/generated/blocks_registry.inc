@@ -321,7 +321,7 @@ const Block WHEAT{"minecraft:wheat", BlockMetadata{0.0f, false, PushReaction::De
     StateDefinition{{Property{"age", {"0", "1", "2", "3", "4", "5", "6", "7"}, "0"}}}};
 const Block FARMLAND{"minecraft:farmland", BlockMetadata{0.6f, false, PushReaction::Normal, false, 0.6f, 1.0f, 0.6f, false, false, false, false, false, Instrument::Harp, 0x0ULL},
     StateDefinition{{Property{"moisture", {"0", "1", "2", "3", "4", "5", "6", "7"}, "0"}}}};
-const Block FURNACE{"minecraft:furnace", BlockMetadata{3.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3.5f, false, false, false, false, false, Instrument::Basedrum, 0x800000000ULL},
+const Block FURNACE{"minecraft:furnace", BlockMetadata{3.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.5f, false, false, false, false, false, Instrument::Basedrum, 0x800000000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"lit", {"true", "false"}, "false"}}}};
 const Block OAK_SIGN{"minecraft:oak_sign", BlockMetadata{1.0f, false, PushReaction::Normal, false, 0.6f, 1.0f, 1.0f, false, true, true, false, true, Instrument::Bass, 0xc00002000ULL},
     StateDefinition{{Property{"rotation", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"}, "8"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
@@ -1390,9 +1390,9 @@ const Block LOOM{"minecraft:loom", BlockMetadata{2.5f, true, PushReaction::Norma
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}}}};
 const Block BARREL{"minecraft:barrel", BlockMetadata{2.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x800000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "north"}, Property{"open", {"true", "false"}, "false"}}}};
-const Block SMOKER{"minecraft:smoker", BlockMetadata{3.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3.5f, false, false, false, false, false, Instrument::Basedrum, 0x800000000ULL},
+const Block SMOKER{"minecraft:smoker", BlockMetadata{3.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.5f, false, false, false, false, false, Instrument::Basedrum, 0x800000000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"lit", {"true", "false"}, "false"}}}};
-const Block BLAST_FURNACE{"minecraft:blast_furnace", BlockMetadata{3.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3.5f, false, false, false, false, false, Instrument::Basedrum, 0x800000000ULL},
+const Block BLAST_FURNACE{"minecraft:blast_furnace", BlockMetadata{3.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.5f, false, false, false, false, false, Instrument::Basedrum, 0x800000000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"lit", {"true", "false"}, "false"}}}};
 const Block CARTOGRAPHY_TABLE{"minecraft:cartography_table", BlockMetadata{2.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL}};
 const Block FLETCHING_TABLE{"minecraft:fletching_table", BlockMetadata{2.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL}};

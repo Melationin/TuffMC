@@ -134,6 +134,16 @@ void AbstractBoat::setPaddleState(bool left, bool right) {
   syncDataFields();
 }
 
+std::shared_ptr<Entity> AbstractBoat::getControllingPassenger() const {
+  if (!passengers_.empty()) {
+    if (auto first = passengers_.front().lock();
+        first && !first->isRemoved() && first->isLiving()) {
+      return first;
+    }
+  }
+  return nullptr;
+}
+
 Vec3 AbstractBoat::getPassengerAttachmentPoint(const Entity &passenger,
                                                EntityDimensions,
                                                float scale) const {

@@ -799,6 +799,10 @@ void Session::sendHurtAnimation(int entityId, float hurtDir) {
 void Session::sendAnimate(int entityId, std::uint8_t action) {
   if (phase_ != Phase::Play || closed())
     return;
+  if ((action == 0 || action == 3) && playerEntity_ &&
+      playerEntity_->id == entityId) {
+    return;
+  }
   if (!trackedEntities_.contains(entityId) &&
       (!playerEntity_ || playerEntity_->id != entityId))
     return;

@@ -514,7 +514,8 @@ void testUnifiedBlockEntitySkeleton() {
   assert(blockEntityTypeById("hopper") == BlockEntityType::Hopper);
   assert(blockEntityTypeById("minecraft:comparator") ==
          BlockEntityType::Comparator);
-  assert(blockEntityTypeById("minecraft:furnace") == BlockEntityType::Unknown);
+  assert(blockEntityTypeById("minecraft:furnace") == BlockEntityType::Furnace);
+  assert(blockEntityTypeById("minecraft:lectern") == BlockEntityType::Unknown);
   assert(blockEntityTypeForBlock(Blocks::COMPARATOR.defaultState()) ==
          BlockEntityType::Comparator);
   assert(blockEntityTypeForBlock(Blocks::WAXED_COPPER_CHEST.defaultState()) ==
@@ -1308,6 +1309,122 @@ void testBrewingStandSidedHoppers() {
   assert(stand->getItem(3).id == "minecraft:nether_wart");
 }
 
+void testFurnaceBlastFurnaceAndSmoker() {
+  World w;
+  setupPlatform(w, 63);
+
+  // 1. Vanilla Furnace: raw_iron + coal (200 ticks, lit toggles true -> false when done),
+  //    wet_sponge + empty bucket -> water_bucket, and XP orb drop on break.
+  const Pos fPos{6, 64, 6};
+  w.setBlock(fPos, Blocks::FURNACE.defaultState(), 3);
+  auto furnace = furnaceEntityAt(w, fPos);
+  assert(furnace != nullptr);
+  assert(w.getBlock(fPos).getView("lit") == "false");
+  furnace->setItem(0, itemStack("minecraft:raw_iron", 2));
+  furnace->setItem(1, itemStack("minecraft:coal", 1));
+  assert(furnace->cookingTotalTime == 200);
+
+  w.tick();
+  assert(w.getBlock(fPos).getView("lit") == "true");
+  assert(furnace->litTotalTime == 1600);
+  assert(furnace->litTimeRemaining == 1600);
+  assert(furnace->cookingTimer == 1);
+  assert(furnace->getItem(1).empty());
+
+  tickN(w, 399);
+  assert(furnace->getItem(0).empty());
+  assert(furnace->getItem(2).id == "minecraft:iron_ingot" &&
+         furnace->getItem(2).count == 2);
+  assert(furnace->recipesUsed.at("minecraft:iron_ingot_from_smelting_raw_iron") ==
+         2);
+  assert(containerComparatorSignal(w, fPos, w.getBlock(fPos)) > 0);
+
+  // Wet sponge + empty bucket in slot 1 -> water_bucket
+  furnace->setItem(1, itemStack("minecraft:bucket", 1));
+  furnace->setItem(0, itemStack("minecraft:wet_sponge", 1));
+  tickN(w, 200);
+  assert(furnace->getItem(2).id == "minecraft:iron_ingot" ||
+         furnace->getItem(0).empty());
+  // Reset output slot so wet_sponge smelts into sponge & turns bucket into water_bucket.
+  furnace->setItem(2, {});
+  furnace->setItem(1, itemStack("minecraft:bucket", 1));
+  furnace->setItem(0, itemStack("minecraft:wet_sponge", 1));
+  tickN(w, 200);
+  assert(furnace->getItem(2).id == "minecraft:sponge");
+  assert(furnace->getItem(1).id == "minecraft:water_bucket");
+
+  // Break furnace -> drops contents and spawns ExperienceOrb for stored XP.
+  w.setBlock(fPos, airState(), 3);
+  bool sawXpOrb = false;
+  for (const auto &e : w.entities) {
+    if (!e->isRemoved() && e->typeName() == "minecraft:experience_orb")
+      sawXpOrb = true;
+  }
+  assert(sawXpOrb);
+  assert(countItemEntities(w, "minecraft:sponge") == 1);
+  assert(countItemEntities(w, "minecraft:water_bucket") == 1);
+
+  // 2. BlastFurnace: raw_iron cooks in 100 ticks and fuel duration is halved (coal=800);
+  //    lava_bucket leaves empty bucket remainder; food (beef) is ignored.
+  const Pos bPos{10, 64, 6};
+  w.setBlock(bPos, Blocks::BLAST_FURNACE.defaultState(), 3);
+  auto blast = furnaceEntityAt(w, bPos);
+  assert(blast != nullptr);
+  blast->setItem(0, itemStack("minecraft:beef", 1));
+  blast->setItem(1, itemStack("minecraft:coal", 1));
+  tickN(w, 10);
+  assert(blast->getItem(1).id == "minecraft:coal"); // never ignited for food
+  assert(w.getBlock(bPos).getView("lit") == "false");
+
+  blast->setItem(0, itemStack("minecraft:raw_iron", 1));
+  blast->setItem(1, itemStack("minecraft:lava_bucket", 1));
+  w.tick();
+  assert(blast->litTotalTime == 10000); // 20000 / 2
+  assert(blast->getItem(1).id == "minecraft:bucket");
+  tickN(w, 99);
+  assert(blast->getItem(2).id == "minecraft:iron_ingot" &&
+         blast->getItem(2).count == 1);
+
+  // 3. Smoker + Sided Hoppers: Top->input(0), Side->fuel(1), Bottom->extract output(2) or bucket(1).
+  const Pos sPos{15, 64, 6};
+  w.setBlock(sPos, Blocks::SMOKER.defaultState(), 3);
+  auto smoker = furnaceEntityAt(w, sPos);
+  assert(smoker != nullptr);
+
+  const Pos topH{15, 65, 6};
+  w.setBlock(topH, Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+  auto topHopper = hopperEntityAt(w, topH);
+  topHopper->setItem(0, itemStack("minecraft:beef", 1));
+  topHopper->setChanged(w);
+
+  const Pos sideH{16, 64, 6};
+  w.setBlock(sideH, Blocks::HOPPER.defaultState().with("facing", "west"), 3);
+  auto sideHopper = hopperEntityAt(w, sideH);
+  sideHopper->setItem(0, itemStack("minecraft:lava_bucket", 1));
+  sideHopper->setChanged(w);
+
+  const Pos botH{15, 63, 6};
+  w.setBlock(botH, Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+  auto botHopper = hopperEntityAt(w, botH);
+
+  // First let hoppers insert & smoker ignite lava_bucket, turning slot 1 into bucket.
+  tickN(w, 20);
+  assert(smoker->getItem(0).id == "minecraft:beef" ||
+         smoker->cookingTimer > 0);
+  assert(smoker->litTotalTime == 10000);
+  // Empty bucket from slot 1 MUST be extractable downward by botHopper!
+  tickN(w, 120);
+  bool sawBucket = false, sawCookedBeef = false;
+  for (int i = 0; i < botHopper->containerSize(); ++i) {
+    const auto &st = botHopper->getItem(i);
+    if (st.id == "minecraft:bucket")
+      sawBucket = true;
+    if (st.id == "minecraft:cooked_beef")
+      sawCookedBeef = true;
+  }
+  assert(sawBucket && sawCookedBeef);
+}
+
 } // namespace
 
 int main() {
@@ -1321,6 +1438,7 @@ int main() {
   testDispenserRegistryAndBehaviors();
   testContainerLootTableLazyUnpackAndPersistence();
   testBrewingStandSidedHoppers();
+  testFurnaceBlastFurnaceAndSmoker();
   std::cout << "container block entities and Lithium sleeping ticker tests passed\n";
   return 0;
 }

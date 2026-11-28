@@ -24,6 +24,7 @@ static_assert(!std::is_polymorphic_v<BarrelBlockEntity>);
 static_assert(!std::is_polymorphic_v<DispenserBlockEntity>);
 static_assert(!std::is_polymorphic_v<HopperBlockEntity>);
 static_assert(!std::is_polymorphic_v<ShulkerBoxBlockEntity>);
+static_assert(!std::is_polymorphic_v<AbstractFurnaceBlockEntity>);
 static_assert(!std::is_polymorphic_v<ComparatorBlockEntity>);
 static_assert(!std::is_polymorphic_v<UnknownBlockEntity>);
 
@@ -157,6 +158,15 @@ constexpr std::array<std::string_view, 1> kComparatorNbtFields{
     "OutputSignal"};
 constexpr std::array<std::string_view, 5> kBrewingStandNbtFields{
     "Items", "LootTable", "LootTableSeed", "BrewTime", "Fuel"};
+constexpr std::array<std::string_view, 8> kFurnaceNbtFields{
+    "Items",
+    "LootTable",
+    "LootTableSeed",
+    "cooking_time_spent",
+    "cooking_total_time",
+    "lit_time_remaining",
+    "lit_total_time",
+    "RecipesUsed"};
 
 void defaultNotifyMutation(World &world, Pos pos) {
   if (world.blockEntityMutationObserver)
@@ -308,6 +318,27 @@ void brewingStandSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
                    makeIntTag(1, static_cast<std::int8_t>(stand.fuel)));
 }
 
+void furnaceSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
+  containerSaveAdditional(be, out);
+  const auto &furnace = static_cast<const AbstractFurnaceBlockEntity &>(be);
+  auto clampShort = [](int v) -> std::int16_t {
+    return static_cast<std::int16_t>(std::clamp(v, -32768, 32767));
+  };
+  setCompoundField(out, "cooking_time_spent",
+                   makeIntTag(2, clampShort(furnace.cookingTimer)));
+  setCompoundField(out, "cooking_total_time",
+                   makeIntTag(2, clampShort(furnace.cookingTotalTime)));
+  setCompoundField(out, "lit_time_remaining",
+                   makeIntTag(2, clampShort(furnace.litTimeRemaining)));
+  setCompoundField(out, "lit_total_time",
+                   makeIntTag(2, clampShort(furnace.litTotalTime)));
+  nbt::Tag recipesTag;
+  recipesTag.type = 10;
+  for (const auto &[recipeId, count] : furnace.recipesUsed)
+    setCompoundField(recipesTag, recipeId, makeIntTag(3, count));
+  setCompoundField(out, "RecipesUsed", std::move(recipesTag));
+}
+
 void containerLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   auto &c = static_cast<ContainerBlockEntity &>(be);
   for (int i = 0; i < c.containerSize(); ++i)
@@ -368,6 +399,28 @@ void brewingStandLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   }
 }
 
+void furnaceLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
+  containerLoadAdditional(be, in);
+  auto &furnace = static_cast<AbstractFurnaceBlockEntity &>(be);
+  auto readIntField = [&](const char *key, int fallback = 0) {
+    const nbt::Tag *tag = in.get(key);
+    return (tag && tag->type >= 1 && tag->type <= 4)
+               ? static_cast<int>(tag->number)
+               : fallback;
+  };
+  furnace.cookingTimer = readIntField("cooking_time_spent", 0);
+  furnace.cookingTotalTime = readIntField("cooking_total_time", 0);
+  furnace.litTimeRemaining = readIntField("lit_time_remaining", 0);
+  furnace.litTotalTime = readIntField("lit_total_time", 0);
+  furnace.recipesUsed.clear();
+  if (const nbt::Tag *ru = in.get("RecipesUsed"); ru && ru->type == 10) {
+    for (const auto &[recipeId, val] : ru->compound) {
+      if (val.type >= 1 && val.type <= 4 && val.number > 0)
+        furnace.recipesUsed[recipeId] = static_cast<int>(val.number);
+    }
+  }
+}
+
 void containerPreRemove(World &world, Pos pos, const BlockState &,
                         BlockEntity &be, bool dropItems) {
   auto &container = static_cast<ContainerBlockEntity &>(be);
@@ -377,6 +430,18 @@ void containerPreRemove(World &world, Pos pos, const BlockState &,
   }
   container.removed = true;
   container.wakeWatchers(world);
+}
+
+void furnacePreRemove(World &world, Pos pos, const BlockState &oldState,
+                      BlockEntity &be, bool dropItems) {
+  containerPreRemove(world, pos, oldState, be, dropItems);
+  auto &furnace = static_cast<AbstractFurnaceBlockEntity &>(be);
+  if (dropItems) {
+    awardFurnaceXpAndClear(
+        world, furnace, Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5});
+  } else {
+    furnace.recipesUsed.clear();
+  }
 }
 
 void shulkerBoxPreRemove(World &world, Pos pos, const BlockState &,
@@ -522,6 +587,31 @@ constexpr BlockEntityTypeDesc makeBrewingStandDesc() {
   return d;
 }
 
+template <BlockEntityType TypeVal>
+std::shared_ptr<BlockEntity> createFurnaceBlockEntity(Pos pos,
+                                                      const BlockState &) {
+  return std::make_shared<AbstractFurnaceBlockEntity>(TypeVal, pos);
+}
+
+template <BlockEntityType TypeVal>
+constexpr BlockEntityTypeDesc makeFurnaceDesc(std::string_view id, int menuId,
+                                              std::string_view title) {
+  BlockEntityTypeDesc d = makeContainerDesc(
+      TypeVal, id, &createFurnaceBlockEntity<TypeVal>, menuId, menuId, title,
+      title, nullptr, &furnacePreRemove);
+  d.flags = BlockEntityFlags::IsContainer | BlockEntityFlags::HasCustomTicker |
+            BlockEntityFlags::AutoEnsureOnPlace;
+  d.saveAdditional = &furnaceSaveAdditional;
+  d.loadAdditional = &furnaceLoadAdditional;
+  d.registerTicker = [](World &world, const std::shared_ptr<BlockEntity> &e) {
+    world.registerContainerTicker(e->pos,
+                                  blockEntityCast<ContainerBlockEntity>(e));
+  };
+  d.unregisterTicker = &hopperUnregisterTicker;
+  d.knownNbtFields = kFurnaceNbtFields;
+  return d;
+}
+
 // ---------------------------------------------------------------------------
 // Static descriptor table indexed by uint8_t(BlockEntityType)
 // ---------------------------------------------------------------------------
@@ -601,6 +691,11 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                       "Shulker Box", "Shulker Box", nullptr,
                       &shulkerBoxPreRemove),
     makeBrewingStandDesc(),
+    makeFurnaceDesc<BlockEntityType::Furnace>("minecraft:furnace", 14,
+                                              "Furnace"),
+    makeFurnaceDesc<BlockEntityType::BlastFurnace>("minecraft:blast_furnace",
+                                                   10, "Blast Furnace"),
+    makeFurnaceDesc<BlockEntityType::Smoker>("minecraft:smoker", 22, "Smoker"),
 };
 
 } // namespace
@@ -627,6 +722,12 @@ void bindBlockEntityType(Block &block) {
     block.blockEntityType_ = BlockEntityType::ShulkerBox;
   else if (&block == &Blocks::BREWING_STAND)
     block.blockEntityType_ = BlockEntityType::BrewingStand;
+  else if (&block == &Blocks::FURNACE)
+    block.blockEntityType_ = BlockEntityType::Furnace;
+  else if (&block == &Blocks::BLAST_FURNACE)
+    block.blockEntityType_ = BlockEntityType::BlastFurnace;
+  else if (&block == &Blocks::SMOKER)
+    block.blockEntityType_ = BlockEntityType::Smoker;
   else
     block.blockEntityType_ = BlockEntityType::Unknown;
 }
