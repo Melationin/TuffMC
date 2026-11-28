@@ -17,4 +17,4 @@
 - 公开 API：`WorldClocks::load/saveIfDirty/dirty`、`RandomSequences::load/saveIfDirty/toNbt/fromNbt/dirty/setDirty` 签名不变；错误语义不变（文件缺失返回默认值，`DataVersion != 4786` 抛 `nbt::Error`）。
 - 测试：`ninja -C build` 0 error；`ctest --test-dir build --output-on-failure -j8` **93/93 通过**（含 world_clock、loot、tickets、storage、safesave_order_parity、codec）。
 - 明确没做：Phase 5（次级值对象 Codec 收口、剩余 NBT 样板清理）、`game_rules`/`world_gen_settings` 收编为 SavedData 子类、通用 DataFixer。
-- commit: PENDING_HASH
+- commit: 2ddcd06
