@@ -784,6 +784,70 @@ void Session::sendEntityEvent(int entityId, std::uint8_t eventId) {
   send("entity_event", std::move(out));
 }
 
+void Session::sendHurtAnimation(int entityId, float hurtDir) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  if (!trackedEntities_.contains(entityId) &&
+      (!playerEntity_ || playerEntity_->id != entityId))
+    return;
+  Writer out;
+  out.varInt(entityId);
+  out.f32(hurtDir);
+  send("hurt_animation", std::move(out));
+}
+
+void Session::sendAnimate(int entityId, std::uint8_t action) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  if (!trackedEntities_.contains(entityId) &&
+      (!playerEntity_ || playerEntity_->id != entityId))
+    return;
+  Writer out;
+  out.varInt(entityId);
+  out.u8(action);
+  send("animate", std::move(out));
+}
+
+void Session::sendCooldown(std::string_view itemId, int durationTicks) {
+  if (phase_ != Phase::Play || closed() || itemId.empty())
+    return;
+  std::string normalized(itemId);
+  if (normalized.find(':') == std::string::npos)
+    normalized.insert(0, "minecraft:");
+  Writer out;
+  out.string(normalized);
+  out.varInt(std::max(0, durationTicks));
+  send("cooldown", std::move(out));
+}
+
+void Session::sendSetHealth() {
+  if (phase_ != Phase::Play || closed() || !playerEntity_)
+    return;
+  Writer out;
+  out.f32(playerEntity_->health());
+  out.varInt(playerEntity_->foodData.foodLevel);
+  out.f32(playerEntity_->foodData.saturationLevel);
+  send("set_health", std::move(out));
+  lastSentHealth_ = playerEntity_->health();
+  lastSentFoodLevel_ = playerEntity_->foodData.foodLevel;
+  lastSentSaturation_ = playerEntity_->foodData.saturationLevel;
+  hasSentHealth_ = true;
+}
+
+void Session::syncSelfEntityData() {
+  if (phase_ != Phase::Play || closed() || !playerEntity_ ||
+      playerEntity_->isRemoved()) {
+    return;
+  }
+  playerEntity_->syncDataFields();
+  const auto dirty =
+      playerEntity_->entityData().dirtySince(lastSelfDataRevision_);
+  if (!dirty.empty()) {
+    sendEntityDataValues(playerEntity_->id, dirty);
+    lastSelfDataRevision_ = playerEntity_->entityData().revision();
+  }
+}
+
 void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
   const auto *player = dynamic_cast<const ServerPlayer *>(&e);
   // 非玩家实体使用真实的持久化 UUID（存档里就是它）；玩家仍沿用离线 UUID，

@@ -978,6 +978,8 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
   addBoolRule("block_explosion_drop_decay",
               &WorldGameRules::blockExplosionDropDecay,
               &World::blockExplosionDropDecay);
+  addBoolRule("keep_inventory", &WorldGameRules::keepInventory,
+              &World::keepInventoryEnabled);
 
   const auto addIntRule = [&](const char *name, int WorldGameRules::*rulesField,
                               int World::*worldField, int minVal, int maxVal,
@@ -1040,6 +1042,7 @@ void registerGameModeCommand(Dispatcher &dispatcher) {
   } kModes[] = {
       {"survival", 0},
       {"creative", 1},
+      {"adventure", 2},
       {"spectator", 3},
   };
   for (const auto &entry : kModes) {

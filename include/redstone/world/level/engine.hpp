@@ -295,6 +295,8 @@ public:
   std::function<void(int collectorId, int targetId, int amount)>
       entityTakenObserver;
   std::function<void(int entityId, std::uint8_t eventId)> entityEventObserver;
+  std::function<void(int entityId, float hurtDir)> hurtAnimationObserver;
+  std::function<void(int entityId, std::uint8_t action)> entityAnimateObserver;
   std::function<void()> nightSkippedObserver;
   std::function<void(std::uint8_t event, float param, bool dimensionOnly)>
       weatherEventObserver;
@@ -640,6 +642,7 @@ public:
   bool blockDropsEnabled = true;
   bool mobDropsEnabled = true;
   bool blockExplosionDropDecay = true;
+  bool keepInventoryEnabled = false;
   // 对应 `GameRules.WATER_SOURCE_CONVERSION` / `LAVA_SOURCE_CONVERSION`。
   // 原版 26.1 默认水开启、熔岩关闭；由 `FlowingFluid.canConvertToSource` 读取。
   bool waterSourceConversion = true;

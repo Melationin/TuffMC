@@ -799,10 +799,23 @@ void difficultyGameRuleGameModeSummonCommands() {
   require(rules.playersNetherPortalCreativeDelay == 4 &&
               world.playersNetherPortalCreativeDelay == 4,
           "players_nether_portal_creative_delay propagated");
+  require(dispatcher.run("gamerule keep_inventory", adminSrc, ctx) == 0,
+          "keep_inventory defaults to false");
+  require(dispatcher.run("gamerule keep_inventory true", adminSrc, ctx) == 1,
+          "gamerule keep_inventory true executes");
+  require(rules.keepInventory && world.keepInventoryEnabled,
+          "keep_inventory true propagated");
+  require(dispatcher.run("gamerule keep_inventory false", adminSrc, ctx) == 0,
+          "gamerule keep_inventory false executes");
+  require(!rules.keepInventory && !world.keepInventoryEnabled,
+          "keep_inventory false propagated");
 
   require(dispatcher.run("gamemode spectator", adminSrc, ctx) == 1,
           "gamemode spectator executes");
   require(observedMode == 3, "gamemode spectator sets mode 3");
+  require(dispatcher.run("gamemode adventure", adminSrc, ctx) == 1,
+          "gamemode adventure executes");
+  require(observedMode == 2, "gamemode adventure sets mode 2");
   require(dispatcher.run("gamemode survival", adminSrc, ctx) == 1,
           "gamemode survival executes");
   require(observedMode == 0, "gamemode survival sets mode 0");

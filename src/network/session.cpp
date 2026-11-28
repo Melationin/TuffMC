@@ -1,6 +1,9 @@
 #include "network/session_internal.hpp"
 #include "redstone/world/entity/attributes.hpp"
+#include "redstone/world/entity/item/experience_orb.hpp"
 #include "redstone/world/item/enchantment.hpp"
+#include "redstone/world/item/item_use.hpp"
+#include <cmath>
 #include <numbers>
 
 namespace redstone::net {
@@ -248,6 +251,8 @@ void Session::attachPlayerEntity() {
   player->creative = (gameMode_ == 1);
   player->setSpectator(gameMode_ == 3);
   player->noPhysics = (gameMode_ == 3);
+  player->mayBuild = (gameMode_ == 0 || gameMode_ == 1);
+  player->flying = (gameMode_ == 1 || gameMode_ == 3);
   player->onItemPickup = [this](const ItemStack &item) -> int {
     if (item.empty() || phase_ != Phase::Play)
       return 0;
@@ -297,6 +302,13 @@ void Session::attachPlayerEntity() {
     syncSlotFromPlayer(39, EquipmentSlot::Head);
   };
   player->onExperienceChanged = [this]() { sendExperience(); };
+  player->cooldowns.onCooldownChanged = [this](std::string_view itemId,
+                                               int ticks) {
+    sendCooldown(itemId, ticks);
+  };
+  player->onDied = [this](const DamageSource &source) {
+    handlePlayerDied(source);
+  };
   player->onMobEffectAdded = [this](const MobEffectInstance &inst) {
     if (phase_ == Phase::Play && playerEntity_)
       sendMobEffectUpdate(options_.playerId, inst);
@@ -316,6 +328,8 @@ void Session::detachPlayerEntity() {
   playerEntity_->onItemPickup = {};
   playerEntity_->onEquipmentChanged = {};
   playerEntity_->onExperienceChanged = {};
+  playerEntity_->cooldowns.onCooldownChanged = {};
+  playerEntity_->onDied = {};
   playerEntity_->onMobEffectAdded = {};
   playerEntity_->onMobEffectRemoved = {};
   if (!playerEntity_->isRemoved() && world_) {
@@ -609,7 +623,10 @@ void Session::resetDimensionViewState() {
   sentChunkBlockLight_.clear();
   sentChunkSkyLight_.clear();
   chunkCenter_.reset();
-  activeUse_.reset();
+  cancelActiveUse();
+  lastSelfDataRevision_ = 0;
+  hasSentHealth_ = false;
+  wasSleeping_ = false;
   awaitingChunkBatch_ = false;
   joinPositionPending_ = false;
 }
@@ -709,6 +726,14 @@ void Session::finishJoin() {
     setSlot(i, itemStack(initial[i], 64));
   if (options_.spawnPlayerEntity && !playerEntity_)
     attachPlayerEntity();
+  sendSetHealth();
+  if (playerEntity_) {
+    playerEntity_->syncDataFields();
+    const auto initData = playerEntity_->entityData().getNonDefaultValues();
+    if (!initData.empty())
+      sendEntityDataValues(playerEntity_->id, initData);
+    lastSelfDataRevision_ = playerEntity_->entityData().revision();
+  }
   syncPlayerMobEffects();
   out = {};
   out.varInt(pendingTeleportId_);
@@ -727,6 +752,17 @@ void Session::finishRespawn() {
   positionPacket(out, position_, respawnMotion_, yaw_, pitch_);
   respawnMotion_ = {};
   send("player_position", out);
+  sendSetHealth();
+  sendExperience();
+  sendPlayerInventoryContent();
+  syncHeldEquipment();
+  if (playerEntity_) {
+    playerEntity_->syncDataFields();
+    const auto initData = playerEntity_->entityData().getNonDefaultValues();
+    if (!initData.empty())
+      sendEntityDataValues(playerEntity_->id, initData);
+    lastSelfDataRevision_ = playerEntity_->entityData().revision();
+  }
   syncPlayerMobEffects();
   broadcastEntities();
 }
@@ -734,12 +770,22 @@ void Session::finishRespawn() {
 void Session::switchDimension(World &targetWorld, const DimensionStem &stem,
                               Vec3 spawnPos, float yaw, float pitch,
                               Vec3 deltaMovement) {
+  switchOrRespawnDimension(targetWorld, stem, spawnPos, yaw, pitch,
+                           deltaMovement, 3);
+}
+
+void Session::switchOrRespawnDimension(World &targetWorld,
+                                       const DimensionStem &stem, Vec3 spawnPos,
+                                       float yaw, float pitch,
+                                       Vec3 deltaMovement,
+                                       std::uint8_t dataToKeep) {
   const int height = targetWorld.maxY() - targetWorld.minY();
   if (height < kDimensionMinHeight || (height & 15) != 0 ||
       (targetWorld.minY() & 15) != 0)
     throw ProtocolError("network dimension height must be section-aligned");
   if (openContainer_)
     closeOpenContainer(true);
+  World *const oldWorld = world_;
   if (playerEntity_ && !playerEntity_->isRemoved()) {
     playerEntity_->stopRiding();
     playerEntity_->stopSleeping();
@@ -768,7 +814,8 @@ void Session::switchDimension(World &targetWorld, const DimensionStem &stem,
     ++playerEntity_->motionRevision;
     playerEntity_->setOldPosAndRot();
     playerEntity_->clearPortalProcess();
-    playerEntity_->setChangingDimension(true);
+    if (&targetWorld != oldWorld)
+      playerEntity_->setChangingDimension(true);
     world_->addEntityWithId(playerEntity_, options_.playerId);
   }
   teleportPending_ = true;
@@ -785,7 +832,7 @@ void Session::switchDimension(World &targetWorld, const DimensionStem &stem,
   writeCommonPlayerSpawnInfo(
       out, currentDimensionId_, data_.dimensionTypeId(currentDimensionTypeId_),
       options_.hashedSeed, options_.isFlat, targetWorld.seaLevel);
-  out.u8(3); // ClientboundRespawnPacket.KEEP_ALL_DATA
+  out.u8(dataToKeep);
   send("respawn", out);
   sendDifficulty(world_->difficulty, false);
   out = {};
@@ -802,6 +849,9 @@ void Session::switchDimension(World &targetWorld, const DimensionStem &stem,
   out.f32(0.05f);
   out.f32(0.1f);
   send("player_abilities", out);
+  sendSetHealth();
+  sendExperience();
+  sendPlayerInventoryContent();
   sendSetTime();
   out = {};
   out.varInt(options_.viewDistance);
@@ -1194,8 +1244,10 @@ void Session::play(int id, Reader &in) {
     int slot = in.i16();
     if (slot < 0 || slot > 8 || !in.empty())
       throw ProtocolError("invalid held slot");
+    if (playerEntity_)
+      playerEntity_->resetAttackStrengthTicker();
     selectedSlot_ = slot;
-    activeUse_.reset();
+    cancelActiveUse();
     syncHeldEquipment();
   } else if (is("set_creative_mode_slot"))
     creativeSlot(in);
@@ -1285,34 +1337,108 @@ void Session::play(int id, Reader &in) {
           ptr.get() != playerEntity_.get()) {
         if ((ptr->position - playerEntity_->position).lengthSqr() > 36.0)
           return;
+        if (ptr->isSpectator())
+          return;
         ItemStack weapon = inventory_[selectedSlot_];
         auto source = DamageSource::fromKind(
             DamageKind::PlayerAttack, playerEntity_.get(),
             playerEntity_.get());
         source.isCreativePlayer = playerEntity_->creative;
-        float baseDamage = static_cast<float>(
+
+        float rawDamage = static_cast<float>(
             playerEntity_->attributeValue(AttributeId::AttackDamage));
         if (weapon.item())
-          baseDamage += weapon.item()->attackDamageBonus();
-        float dmg = EnchantmentHelper::modifyDamage(weapon, *ptr, source,
-                                                    baseDamage);
+          rawDamage += weapon.item()->attackDamageBonus();
+        const float attackStrengthScale =
+            playerEntity_->getAttackStrengthScale(0.5f);
+        const float magicBoost =
+            attackStrengthScale *
+            (EnchantmentHelper::modifyDamage(weapon, *ptr, source, rawDamage) -
+             rawDamage);
+        const float baseScaleFactor =
+            0.2f + attackStrengthScale * attackStrengthScale * 0.8f;
+        float baseDamage = rawDamage * baseScaleFactor;
+        playerEntity_->resetAttackStrengthTicker();
+
+        if (baseDamage <= 0.0f && magicBoost <= 0.0f)
+          return;
+
+        const bool fullStrengthAttack = attackStrengthScale > 0.9f;
+        const bool knockbackAttack =
+            playerEntity_->isSprinting() && fullStrengthAttack;
+        const bool criticalAttack =
+            fullStrengthAttack && playerEntity_->fallDistance > 0.0 &&
+            !playerEntity_->onGround && !playerEntity_->onClimbable(*world_) &&
+            !playerEntity_->isInWater(*world_) &&
+            !playerEntity_->hasEffect(MobEffectId::Blindness) &&
+            !playerEntity_->isPassenger() && ptr->isLiving() &&
+            !playerEntity_->isSprinting();
+        if (criticalAttack)
+          baseDamage *= 1.5f;
+
+        float totalDamage = baseDamage + magicBoost;
         if (playerEntity_->fallDistance > 0.0 && !playerEntity_->onGround) {
-          dmg = EnchantmentHelper::modifyFallBasedDamage(
-              weapon, *ptr, source, playerEntity_->fallDistance, dmg);
+          totalDamage = EnchantmentHelper::modifyFallBasedDamage(
+              weapon, *ptr, source, playerEntity_->fallDistance, totalDamage);
         }
-        const bool wasHurt = ptr->hurtServer(*world_, source, dmg);
+        const bool sweepAttack =
+            fullStrengthAttack && !criticalAttack && !knockbackAttack &&
+            playerEntity_->onGround && weapon.item() &&
+            weapon.item()->behavior() == ItemBehaviorKind::Sword;
+
+        const bool wasHurt = ptr->hurtServer(*world_, source, totalDamage);
         if (wasHurt) {
-          if (auto *living = dynamic_cast<LivingEntity *>(ptr.get())) {
-            const float kb =
-                EnchantmentHelper::modifyKnockback(weapon, 0.0f);
-            if (kb > 0.0f) {
-              const double radYaw =
-                  static_cast<double>(playerEntity_->yaw) *
-                  (std::numbers::pi / 180.0);
-              living->knockback(*world_, static_cast<double>(kb) * 0.5,
-                                std::sin(radYaw), -std::cos(radYaw));
+          const double radYaw =
+              static_cast<double>(playerEntity_->yaw) *
+              (std::numbers::pi / 180.0);
+          const double sinYaw = std::sin(radYaw);
+          const double cosYaw = -std::cos(radYaw);
+          const float kb =
+              EnchantmentHelper::modifyKnockback(weapon, 0.0f) * 0.5f +
+              (knockbackAttack ? 0.5f : 0.0f);
+          if (kb > 0.0f) {
+            if (auto *living = dynamic_cast<LivingEntity *>(ptr.get())) {
+              living->knockback(*world_, static_cast<double>(kb), sinYaw,
+                                cosYaw);
+            } else {
+              ptr->push(-sinYaw * static_cast<double>(kb), 0.1,
+                        -cosYaw * static_cast<double>(kb));
+            }
+            playerEntity_->setSprinting(false);
+          }
+
+          if (sweepAttack) {
+            const float sweepDamage =
+                (1.0f + EnchantmentHelper::getSweepingDamageRatio(weapon) *
+                            baseDamage) *
+                attackStrengthScale;
+            const auto nearby = world_->entitiesIn(
+                ptr->boundingBox().inflate(1.0, 0.25, 1.0));
+            for (Entity *other : nearby) {
+              if (!other || other == playerEntity_.get() ||
+                  other == ptr.get() || !other->isLiving() ||
+                  !other->isAlive() || other->isSpectator() ||
+                  other->isPassengerOfSameVehicle(*playerEntity_) ||
+                  (other->position - playerEntity_->position).lengthSqr() >=
+                      9.0) {
+                continue;
+              }
+              if (other->hurtServer(*world_, source, sweepDamage)) {
+                auto *livingOther = static_cast<LivingEntity *>(other);
+                livingOther->knockback(*world_, 0.4, sinYaw, cosYaw);
+                EnchantmentHelper::doPostAttackEffects(*world_, *livingOther,
+                                                       source);
+              }
             }
           }
+
+          if (criticalAttack) {
+            if (world_->entityAnimateObserver)
+              world_->entityAnimateObserver(ptr->id, 4);
+            else
+              sendAnimate(ptr->id, 4);
+          }
+          playerEntity_->foodData.addExhaustion(0.1f);
         }
         if (weapon.item() && weapon.item()->weaponDamagePerAttack() > 0 &&
             !playerEntity_->creative) {
@@ -1357,6 +1483,18 @@ void Session::play(int id, Reader &in) {
     containerButtonClick(in);
   } else if (is("container_close")) {
     containerClose(in);
+  } else if (is("client_command")) {
+    const int action = in.varInt();
+    if (!in.empty())
+      throw ProtocolError("invalid client command");
+    if (action == 0)
+      performRespawn();
+  } else if (is("change_game_mode")) {
+    const int mode = in.varInt();
+    if (!in.empty())
+      throw ProtocolError("invalid game mode change");
+    if (options_.commandPermissionLevel >= 2 && mode >= 0 && mode <= 3)
+      setGameMode(mode);
   } else if (is("player_command")) {
     const int eid = in.varInt();
     const int action = in.varInt();
@@ -1365,14 +1503,53 @@ void Session::play(int id, Reader &in) {
     (void)dataVal;
     if (!in.empty())
       throw ProtocolError("invalid player command");
-    if (action == 0 && playerEntity_)
-      playerEntity_->stopSleeping();
+    if (playerEntity_) {
+      if (action == 0) {
+        if (playerEntity_->isSleeping()) {
+          const auto bedOpt = playerEntity_->sleepingPos();
+          playerEntity_->stopSleeping(*world_);
+          if (bedOpt)
+            sendBlockUpdate(*bedOpt);
+          position_ = playerEntity_->position;
+          yaw_ = playerEntity_->yaw;
+          pitch_ = playerEntity_->pitch;
+          wasSleeping_ = false;
+          teleportPending_ = true;
+          ++pendingTeleportId_;
+          Writer tp;
+          tp.varInt(pendingTeleportId_);
+          positionPacket(tp, position_, {}, yaw_, pitch_);
+          send("player_position", std::move(tp));
+        }
+      } else if (action == 1) {
+        if (!playerEntity_->isRemoved())
+          playerEntity_->setSprinting(true);
+      } else if (action == 2) {
+        if (!playerEntity_->isRemoved())
+          playerEntity_->setSprinting(false);
+      } else if (action == 3 || action == 4) {
+        // TODO: mount jump handling for ServerboundPlayerCommandPacket actions 3/4.
+      } else if (action == 5) {
+        // TODO: open vehicle inventory for ServerboundPlayerCommandPacket action 5.
+      } else if (action == 6) {
+        if (playerEntity_->isAlive())
+          (void)playerEntity_->tryToStartFallFlying(*world_);
+      }
+    }
+  } else if (is("player_abilities")) {
+    const std::uint8_t flags = in.u8();
+    if (!in.empty())
+      throw ProtocolError("invalid player abilities");
+    if (playerEntity_) {
+      const bool canFly = playerEntity_->creative || playerEntity_->spectator;
+      playerEntity_->flying = ((flags & 0x02) != 0) && canFly;
+      if (playerEntity_->flying)
+        playerEntity_->resetFallDistance();
+    }
   } else if (is("client_tick_end") || is("player_loaded") ||
-             is("player_abilities") || is("client_information") ||
-             is("custom_payload") || is("swing") ||
-             is("chat_session_update") || is("pong")) {
-    // These packets do not modify this creative editor's simulated blocks.
-    // TODO: player actions, chat/session state and sprint.
+             is("client_information") || is("custom_payload") ||
+             is("swing") || is("chat_session_update") || is("pong")) {
+    // These packets do not modify simulated world state.
   } else if (diagnostic)
     diagnostic("TODO: unsupported play packet ignored");
 }
@@ -1518,13 +1695,18 @@ void Session::sendGameEvent(std::uint8_t event, float param) {
   send("game_event", std::move(out));
 }
 void Session::setGameMode(int mode) {
-  if (mode != 0 && mode != 1 && mode != 3)
+  if (mode < 0 || mode > 3)
     return;
   gameMode_ = mode;
   if (playerEntity_) {
     playerEntity_->creative = (mode == 1);
     playerEntity_->setSpectator(mode == 3);
     playerEntity_->noPhysics = (mode == 3);
+    playerEntity_->mayBuild = (mode == 0 || mode == 1);
+    if (mode != 1 && mode != 3)
+      playerEntity_->flying = false;
+    else if (mode == 3)
+      playerEntity_->flying = true;
   }
   if (phase_ != Phase::Play)
     return;
@@ -1538,6 +1720,137 @@ void Session::setGameMode(int mode) {
   abilities.f32(0.05f);
   abilities.f32(0.1f);
   send("player_abilities", abilities);
+}
+
+void Session::handlePlayerDied(const DamageSource &) {
+  if (!playerEntity_ || !world_)
+    return;
+  cancelActiveUse();
+  const Vec3 dropOrigin = playerEntity_->position + Vec3{0.0, 1.3, 0.0};
+  if (openContainer_) {
+    for (ItemStack &ts : openContainer_->transientSlots) {
+      if (!ts.empty() && !world_->keepInventoryEnabled &&
+          !EnchantmentHelper::shouldVanishOnDeath(ts)) {
+        world_->spawnItemAt(dropOrigin, std::move(ts));
+      }
+      ts = {};
+    }
+    closeOpenContainer(true);
+  }
+  if (!world_->keepInventoryEnabled) {
+    for (int i = 0; i < static_cast<int>(inventory_.size()); ++i) {
+      if (!inventory_[i].empty()) {
+        if (!EnchantmentHelper::shouldVanishOnDeath(inventory_[i]))
+          world_->spawnItemAt(dropOrigin, std::move(inventory_[i]));
+        inventory_[i] = {};
+      }
+    }
+    if (!carriedItem_.empty()) {
+      if (!EnchantmentHelper::shouldVanishOnDeath(carriedItem_))
+        world_->spawnItemAt(dropOrigin, std::move(carriedItem_));
+      carriedItem_ = {};
+    }
+    for (ItemStack &craft : craftingGrid_) {
+      if (!craft.empty()) {
+        if (!EnchantmentHelper::shouldVanishOnDeath(craft))
+          world_->spawnItemAt(dropOrigin, std::move(craft));
+        craft = {};
+      }
+    }
+    syncHeldEquipment();
+    sendPlayerInventoryContent();
+
+    const int xpReward = std::min(playerEntity_->experienceLevel * 7, 100);
+    if (xpReward > 0) {
+      world_->addEntity(std::make_shared<ExperienceOrb>(
+          *world_, playerEntity_->position, xpReward));
+    }
+    playerEntity_->experienceLevel = 0;
+    playerEntity_->experienceProgress = 0.0f;
+    playerEntity_->totalExperience = 0;
+    sendExperience();
+  }
+  sendSetHealth();
+  if (phase_ == Phase::Play && !closed()) {
+    Writer kill;
+    kill.varInt(playerEntity_->id);
+    nbtTranslate(kill, "death.attack.generic", {username_});
+    send("player_combat_kill", std::move(kill));
+  }
+}
+
+void Session::performRespawn() {
+  if (!playerEntity_ || playerEntity_->isAlive())
+    return;
+  World *targetWorld = world_;
+  DimensionStem fallbackStem;
+  fallbackStem.id = currentDimensionId_;
+  fallbackStem.typeId = currentDimensionTypeId_;
+  fallbackStem.type = world_->dimension();
+  const DimensionStem *targetStem = &fallbackStem;
+  std::function<void(Vec3)> ticketTransfer;
+  Vec3 spawnPos = options_.spawn;
+  float spawnYaw = 0.0f;
+  float spawnPitch = 0.0f;
+  bool foundValidBed = false;
+
+  if (playerEntity_->respawnPos) {
+    World *bedWorld = nullptr;
+    if (playerEntity_->respawnDimensionId == currentDimensionId_) {
+      bedWorld = world_;
+    } else if (respawnDimensionResolver_) {
+      if (auto resolved =
+              respawnDimensionResolver_(playerEntity_->respawnDimensionId)) {
+        bedWorld = resolved->world;
+        if (resolved->stem)
+          targetStem = resolved->stem;
+        ticketTransfer = std::move(resolved->transferPlayerTicket);
+      }
+    }
+    const Pos bedPos = *playerEntity_->respawnPos;
+    if (bedWorld && bedWorld->dimension().bedWorks &&
+        bedWorld->isLoaded(bedPos)) {
+      const BlockState state = bedWorld->getBlock(bedPos);
+      if (state.block().isBed()) {
+        const Direction facing =
+            directionFromString(state.getView("facing", "north"));
+        if (auto standUp = findBedStandUpPosition(
+                playerEntity_->type(), *bedWorld, bedPos, facing,
+                playerEntity_->respawnYaw)) {
+          targetWorld = bedWorld;
+          spawnPos = *standUp;
+          spawnYaw = playerEntity_->respawnYaw;
+          spawnPitch = 0.0f;
+          foundValidBed = true;
+        }
+      }
+    }
+  }
+
+  if (!foundValidBed) {
+    if (playerEntity_->respawnPos)
+      sendGameEvent(0, 0.0f); // NO_RESPAWN_BLOCK_AVAILABLE
+    ticketTransfer = {};
+    if (currentDimensionId_ != "minecraft:overworld" &&
+        respawnDimensionResolver_) {
+      if (auto ow = respawnDimensionResolver_("minecraft:overworld");
+          ow && ow->world && ow->stem) {
+        targetWorld = ow->world;
+        targetStem = ow->stem;
+        ticketTransfer = std::move(ow->transferPlayerTicket);
+      }
+    } else {
+      targetWorld = world_;
+      targetStem = &fallbackStem;
+    }
+  }
+
+  const std::uint8_t dataToKeep = world_->keepInventoryEnabled ? 1 : 0;
+  if (ticketTransfer && targetWorld != world_)
+    ticketTransfer(spawnPos);
+  playerEntity_->resetForRespawn(spawnPos, spawnYaw, spawnPitch);
+  switchOrRespawnDimension(*targetWorld, *targetStem, spawnPos, spawnYaw,
+                           spawnPitch, {}, dataToKeep);
 }
 
 void Session::tick() {
@@ -1565,6 +1878,35 @@ void Session::tick() {
     }
     if (connectionTicks_ % 20 == 0)
       sendSetTime();
+    if (activeUse_ && activeUse_->isConsumable) {
+      const bool validSlot = (activeUse_->handSlot == selectedSlot_ ||
+                              activeUse_->handSlot == 40);
+      const ItemStack held =
+          validSlot ? inventory_[activeUse_->handSlot] : ItemStack{};
+      if (!playerEntity_ || !playerEntity_->isAlive() || teleportPending_ ||
+          !validSlot || held.empty() || held.id != activeUse_->itemId) {
+        cancelActiveUse();
+      } else if (world_->gameTime() - activeUse_->startTick >=
+                 activeUse_->useDurationTicks) {
+        const ActiveItemUse active = *activeUse_;
+        cancelActiveUse();
+        ItemUseParams params;
+        params.eyePos = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
+        params.yaw = yaw_;
+        params.pitch = pitch_;
+        params.creative = playerEntity_->creative;
+        params.sneaking = sneaking_;
+        params.reach = 5.0;
+        params.player = playerEntity_.get();
+        ItemStack updated = held;
+        const ItemUseResult res = useItemInAir(*world_, updated, params);
+        if (res.consumesAction()) {
+          if (updated != held)
+            setSlot(active.handSlot, std::move(updated));
+          sendEntityEvent(playerEntity_->id, 9);
+        }
+      }
+    }
     if (playerEntity_ && !playerEntity_->isRemoved()) {
       if (playerEntity_->hurtMarked) {
         Writer out;
@@ -1573,10 +1915,34 @@ void Session::tick() {
         send("set_entity_motion", std::move(out));
         playerEntity_->hurtMarked = false;
       }
+      if (wasSleeping_ && !playerEntity_->isSleeping()) {
+        wasSleeping_ = false;
+        if (!teleportPending_ &&
+            (playerEntity_->position - position_).lengthSqr() > 1.0e-6) {
+          position_ = playerEntity_->position;
+          yaw_ = playerEntity_->yaw;
+          pitch_ = playerEntity_->pitch;
+          teleportPending_ = true;
+          ++pendingTeleportId_;
+          Writer tp;
+          tp.varInt(pendingTeleportId_);
+          positionPacket(tp, position_, {}, yaw_, pitch_);
+          send("player_position", std::move(tp));
+        }
+      } else {
+        wasSleeping_ = playerEntity_->isSleeping();
+      }
       if (!teleportPending_ &&
           (playerEntity_->position - position_).lengthSqr() > 1.0e-6) {
         position_ = playerEntity_->position;
       }
+      if (!hasSentHealth_ ||
+          playerEntity_->health() != lastSentHealth_ ||
+          playerEntity_->foodData.foodLevel != lastSentFoodLevel_ ||
+          playerEntity_->foodData.saturationLevel != lastSentSaturation_) {
+        sendSetHealth();
+      }
+      syncSelfEntityData();
     }
     refreshChunkView();
     syncOpenContainer();

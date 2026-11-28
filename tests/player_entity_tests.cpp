@@ -275,6 +275,60 @@ void testPortalDimensionTransfer() {
   assert(foundInNether && !foundInOverworld);
 }
 
+void testFallDamageSprintAndElytra() {
+  World world;
+  loadFlatArea(world, -1, 1, -1, 1, 63);
+
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{4.5, 72.0, 4.5},
+                                               "Mover");
+  player->creative = false;
+  world.addEntity(player);
+
+  // Fall 7 blocks -> takes fall damage (> 0) and resets fallDistance on landing.
+  player->applyClientMovement(world, {4.5, 72.0, 4.5}, 0.0f, 0.0f, false);
+  player->applyClientMovement(world, {4.5, 65.0, 4.5}, 0.0f, 0.0f, false);
+  assert(std::abs(player->fallDistance - 7.0) < 1e-6);
+  player->applyClientMovement(world, {4.5, 64.0, 4.5}, 0.0f, 0.0f, true);
+  assert(player->fallDistance == 0.0);
+  assert(player->health() < player->maxHealth());
+
+  // SlowFalling & flying negate fall damage and clear fallDistance.
+  const float afterFallHealth = player->health();
+  player->addEffect(MobEffectInstance{MobEffectId::SlowFalling, 100, 0});
+  player->applyClientMovement(world, {4.5, 72.0, 4.5}, 0.0f, 0.0f, false);
+  player->applyClientMovement(world, {4.5, 64.0, 4.5}, 0.0f, 0.0f, true);
+  assert(player->health() == afterFallHealth);
+  player->removeAllEffects();
+
+  player->flying = true;
+  player->applyClientMovement(world, {4.5, 72.0, 4.5}, 0.0f, 0.0f, false);
+  player->applyClientMovement(world, {4.5, 64.0, 4.5}, 0.0f, 0.0f, true);
+  assert(player->health() == afterFallHealth);
+  player->flying = false;
+
+  // Sprint adds +30% speed modifier, ground sprinting adds exhaustion, low food stops sprint.
+  player->setSprinting(true);
+  assert(player->isSprinting());
+  assert(std::abs(player->attributeValue(AttributeId::MovementSpeed) - 0.13) <
+         1e-6);
+  const float beforeEx = player->foodData.exhaustionLevel;
+  player->applyClientMovement(world, {8.5, 64.0, 4.5}, 0.0f, 0.0f, true);
+  assert(player->foodData.exhaustionLevel > beforeEx + 0.35f);
+  player->foodData.foodLevel = 6;
+  player->tick(world);
+  assert(!player->isSprinting());
+
+  // Elytra: requires airborne + intact glider on chest; landing stops fall flying.
+  player->setItemSlot(EquipmentSlot::Chest, itemStack("minecraft:elytra", 1));
+  player->applyClientMovement(world, {4.5, 70.0, 4.5}, 0.0f, 0.0f, false);
+  assert(player->tryToStartFallFlying(world));
+  assert(player->isFallFlying());
+  assert(player->pose() == Pose::FallFlying);
+  player->applyClientMovement(world, {4.5, 64.0, 4.5}, 0.0f, 0.0f, true);
+  assert(!player->isFallFlying());
+  assert(player->pose() == Pose::Standing);
+}
+
 } // namespace
 
 int main() {
@@ -284,5 +338,6 @@ int main() {
   testPistonPushAndRidingDetectorRail();
   testBedSleepSkipsNight();
   testPortalDimensionTransfer();
+  testFallDamageSprintAndElytra();
   return 0;
 }

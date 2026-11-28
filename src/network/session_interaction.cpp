@@ -1,6 +1,7 @@
 #include "network/session_internal.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/mob/monster.hpp"
 #include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/item/potion_brewing.hpp"
 
@@ -318,7 +319,10 @@ void Session::playerAction(Reader &in) {
   if (action <= 2) {
     const bool creative = !playerEntity_ || playerEntity_->creative;
     const bool spectator = playerEntity_ && playerEntity_->spectator;
-    const bool survival = !creative && !spectator;
+    const bool adventure =
+        playerEntity_ ? (!playerEntity_->mayBuild && !creative && !spectator)
+                      : (gameMode_ == 2);
+    const bool survival = !creative && !spectator && !adventure;
 
     auto currentHeld = [&]() -> ItemStack {
       ItemStack held = inventory_[selectedSlot_];
@@ -401,7 +405,8 @@ void Session::playerAction(Reader &in) {
       }
     };
 
-    if (canInteract(p) && !spectator) {
+    // TODO: Adventure mode can_break component whitelist.
+    if (canInteract(p) && !spectator && !adventure) {
       const auto old = world_->getBlock(p);
       if (action == 0) {
         if (creative) {
@@ -444,8 +449,8 @@ void Session::playerAction(Reader &in) {
   } else if (action == 5) {
     if (activeUse_) {
       const ActiveItemUse active = *activeUse_;
-      activeUse_.reset();
-      if (!teleportPending_ && active.handSlot >= 0 &&
+      cancelActiveUse();
+      if (!active.isConsumable && !teleportPending_ && active.handSlot >= 0 &&
           active.handSlot < static_cast<int>(inventory_.size())) {
         ItemStack held = inventory_[active.handSlot];
         if (!held.empty() && held.id == active.itemId) {
@@ -472,13 +477,13 @@ void Session::playerAction(Reader &in) {
       }
     }
   } else if (action == 6) {
-    activeUse_.reset();
+    cancelActiveUse();
     const auto held = inventory_[selectedSlot_];
     setSlot(selectedSlot_, inventory_[40]);
     setSlot(40, held);
   } else if (action == 3 || action == 4) {
     if (activeUse_ && activeUse_->handSlot == selectedSlot_)
-      activeUse_.reset();
+      cancelActiveUse();
     auto item = inventory_[selectedSlot_];
     if (!item.empty() && !teleportPending_ &&
         world_->isChunkLoaded(chunkCoord(position_.x),
@@ -565,8 +570,7 @@ void Session::useItemOn(Reader &in) {
     };
     useCtx.sleepInBed = [](void *ud, Pos p) {
       auto *self = static_cast<Session *>(ud);
-      if (self->playerEntity_)
-        (void)self->playerEntity_->sleepInBedAt(*self->world_, p);
+      (void)self->trySleepInBed(p);
     };
     const bool usedItemOn = old.block().useItemOn(*world_, clicked, old, useCtx);
     if (usedItemOn && old.is(Blocks::COMPOSTER) && !creativeMode &&
@@ -582,8 +586,12 @@ void Session::useItemOn(Reader &in) {
   const Item *heldItemDef = held.empty() ? nullptr : held.item();
   const bool hasBlockToPlace =
       heldItemDef && !heldItemDef->primaryBlockName().empty();
+  const bool mayBuild =
+      playerEntity_ ? playerEntity_->mayBuild : (gameMode_ == 0 || gameMode_ == 1);
   if (blockConsumed) {
     // Handled via Block::useItemOn / Block::useWithoutItem.
+  } else if (!mayBuild) {
+    // TODO: Adventure mode can_place_on component whitelist.
   } else if (canInteract(clicked) && tryItemUseOn(clicked)) {
     // Handled via 26.1 Item::useOn (Axe, Shovel, Hoe, Honeycomb, FlintAndSteel,
     // FireCharge, BoneMeal, Minecart, ArmorStand, ItemFrame, EndCrystal,
@@ -713,6 +721,31 @@ void Session::useItem(Reader &in) {
   const int handSlot = hand ? 40 : selectedSlot_;
   const auto held = inventory_[handSlot];
   if (!held.empty() && !teleportPending_) {
+    const Item *heldDef = held.item();
+    const bool isTimedConsumable =
+        heldDef && (heldDef->isFood() || heldDef == &Items::POTION ||
+                    heldDef == &Items::MILK_BUCKET);
+    if (isTimedConsumable) {
+      const bool onCooldown =
+          playerEntity_ && playerEntity_->cooldowns.isOnCooldown(held.id);
+      const bool creativeMode = !playerEntity_ || playerEntity_->creative;
+      const bool needsFoodOrAlways =
+          (heldDef == &Items::POTION || heldDef == &Items::MILK_BUCKET) ||
+          !playerEntity_ || creativeMode || heldDef->canAlwaysEat() ||
+          playerEntity_->foodData.needsFood();
+      if (!onCooldown && needsFoodOrAlways) {
+        const int useTicks =
+            (heldDef->consumeSeconds() > 0.0f)
+                ? static_cast<int>(std::lround(heldDef->consumeSeconds() * 20.0f))
+                : 32;
+        activeUse_ = ActiveItemUse{handSlot, world_->gameTime(), held.id,
+                                   useTicks, true};
+        setLivingUseFlags(true, hand == 1);
+      }
+      acknowledge(sequence);
+      return;
+    }
+
     ItemUseParams params;
     params.eyePos = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
     params.yaw = yaw_;
@@ -770,14 +803,15 @@ void Session::useItem(Reader &in) {
       if (updated != held)
         setSlot(handSlot, std::move(updated));
       if (res.outcome == InteractionOutcome::Consume) {
-        const Item *heldDef = held.item();
         if (heldDef &&
             (heldDef->behavior() == ItemBehaviorKind::Bow ||
              heldDef->behavior() == ItemBehaviorKind::Trident ||
              (heldDef->behavior() == ItemBehaviorKind::Crossbow &&
               (!held.components ||
                held.components->chargedProjectiles.empty())))) {
-          activeUse_ = ActiveItemUse{handSlot, world_->gameTime(), held.id};
+          activeUse_ = ActiveItemUse{handSlot, world_->gameTime(), held.id, 0,
+                                     false};
+          setLivingUseFlags(true, hand == 1);
         }
       }
     }
@@ -1784,5 +1818,140 @@ void Session::containerButtonClick(Reader &in) {
   sendContainerContent();
   if (playerEntity_)
     sendExperience();
+}
+
+void Session::sendOverlayTranslation(std::string_view key) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  Writer out;
+  nbtTranslate(out, std::string(key), {});
+  out.bool_(true); // overlay = true
+  send("system_chat", std::move(out));
+}
+
+void Session::setLivingUseFlags(bool active, bool offHand) {
+  if (!playerEntity_)
+    return;
+  std::int8_t flags = playerEntity_->entityData().get<std::int8_t>(
+      LivingEntity::kDataLivingFlagsId);
+  if (active) {
+    flags = static_cast<std::int8_t>(flags | LivingEntity::kLivingFlagIsUsing);
+    if (offHand)
+      flags = static_cast<std::int8_t>(flags | LivingEntity::kLivingFlagOffHand);
+    else
+      flags = static_cast<std::int8_t>(flags & ~LivingEntity::kLivingFlagOffHand);
+  } else {
+    flags = static_cast<std::int8_t>(
+        flags & ~(LivingEntity::kLivingFlagIsUsing |
+                  LivingEntity::kLivingFlagOffHand));
+  }
+  playerEntity_->entityData().set(LivingEntity::kDataLivingFlagsId, flags);
+}
+
+void Session::cancelActiveUse() {
+  activeUse_.reset();
+  setLivingUseFlags(false, false);
+}
+
+bool Session::trySleepInBed(Pos bedPos) {
+  if (!playerEntity_ || !world_ || !playerEntity_->isAlive() ||
+      playerEntity_->isSpectator() || playerEntity_->isSleeping()) {
+    return false;
+  }
+  BlockState state = world_->getBlock(bedPos);
+  if (!state.block().isBed())
+    return false;
+  Direction facing = directionFromString(state.getView("facing", "north"));
+  if (state.getView("part", "foot") != "head") {
+    bedPos = bedPos.relative(facing);
+    state = world_->getBlock(bedPos);
+    if (!state.block().isBed() || state.getView("part", "foot") != "head")
+      return false;
+    facing = directionFromString(state.getView("facing", "north"));
+  }
+
+  if (!world_->dimension().bedWorks) {
+    world_->removeBlock(bedPos);
+    sendBlockUpdate(bedPos);
+    const Pos footPos = bedPos.relative(opposite(facing));
+    if (world_->getBlock(footPos).block().isBed()) {
+      world_->removeBlock(footPos);
+      sendBlockUpdate(footPos);
+    }
+    DamageSource dmg = DamageSource::fromKind(DamageKind::Explosion);
+    dmg.isExplosion = true;
+    world_->explode(nullptr,
+                    {static_cast<double>(bedPos.x) + 0.5,
+                     static_cast<double>(bedPos.y) + 0.5,
+                     static_cast<double>(bedPos.z) + 0.5},
+                    5.0f, true, &dmg);
+    return true;
+  }
+
+  if (propertyValue(state, PropertyKind::Occupied, 0) != 0) {
+    bool kickedVillager = false;
+    for (const auto &e : world_->entities) {
+      if (e && e->typeName() == "minecraft:villager") {
+        if (auto *living = dynamic_cast<LivingEntity *>(e.get());
+            living && living->isSleeping() && living->sleepingPos() == bedPos) {
+          living->stopSleeping(*world_);
+          kickedVillager = true;
+          break;
+        }
+      }
+    }
+    if (!kickedVillager) {
+      sendOverlayTranslation("block.minecraft.bed.occupied");
+      return false;
+    }
+  }
+
+  const bool spawnChanged =
+      !playerEntity_->respawnPos || *playerEntity_->respawnPos != bedPos ||
+      playerEntity_->respawnDimensionId != currentDimensionId_;
+  playerEntity_->respawnPos = bedPos;
+  playerEntity_->respawnDimensionId = currentDimensionId_;
+  playerEntity_->respawnYaw = yaw_;
+  if (spawnChanged) {
+    Writer chat;
+    nbtTranslate(chat, "block.minecraft.set_spawn", {});
+    chat.bool_(false);
+    send("system_chat", std::move(chat));
+  }
+
+  const std::int64_t rawTime =
+      worldClocks_ ? worldClocks_->state(BuiltinWorldClock::Overworld).totalTicks
+                   : world_->dayTime();
+  const std::int64_t tod = ((rawTime % 24000) + 24000) % 24000;
+  const bool canSleepTime =
+      world_->isThundering() ||
+      (world_->isRaining() ? (tod >= 12010 && tod <= 23991)
+                           : (tod >= 12542 && tod <= 23459));
+  if (!canSleepTime) {
+    sendOverlayTranslation("block.minecraft.bed.no_sleep");
+    return false;
+  }
+
+  if (!playerEntity_->creative) {
+    const Vec3 bedCenter{static_cast<double>(bedPos.x) + 0.5,
+                         static_cast<double>(bedPos.y),
+                         static_cast<double>(bedPos.z) + 0.5};
+    const Aabb monsterBox{bedCenter.x - 8.0, bedCenter.y - 5.0,
+                          bedCenter.z - 8.0, bedCenter.x + 8.0,
+                          bedCenter.y + 5.0, bedCenter.z + 8.0};
+    for (Entity *e : world_->entitiesIn(monsterBox)) {
+      if (e && e->isAlive() && dynamic_cast<const Monster *>(e)) {
+        sendOverlayTranslation("block.minecraft.bed.not_safe");
+        return false;
+      }
+    }
+  }
+
+  if (!playerEntity_->sleepInBedAt(*world_, bedPos))
+    return false;
+  position_ = playerEntity_->position;
+  wasSleeping_ = true;
+  sendBlockUpdate(bedPos);
+  return true;
 }
 } // namespace redstone::net

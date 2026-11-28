@@ -561,6 +561,8 @@ public:
       world->entityRemovedObserver = {};
       world->entityTakenObserver = {};
       world->entityEventObserver = {};
+      world->hurtAnimationObserver = {};
+      world->entityAnimateObserver = {};
       world->explosionObserver = {};
       world->fallingBlockLandObserver = {};
       world->weatherEventObserver = {};
@@ -1474,6 +1476,22 @@ int runServer(int argc, char **argv) {
                 writer.submit(c, c->session.takeOutputItems());
               }
           };
+      targetWorld.hurtAnimationObserver =
+          [&, wp](int entityId, float hurtDir) {
+            for (auto &c : connections)
+              if (!c->dead && &c->session.world() == wp) {
+                c->session.sendHurtAnimation(entityId, hurtDir);
+                writer.submit(c, c->session.takeOutputItems());
+              }
+          };
+      targetWorld.entityAnimateObserver =
+          [&, wp](int entityId, std::uint8_t action) {
+            for (auto &c : connections)
+              if (!c->dead && &c->session.world() == wp) {
+                c->session.sendAnimate(entityId, action);
+                writer.submit(c, c->session.takeOutputItems());
+              }
+          };
     };
     if (worldSet) {
       teardown.trackWorldSet(&*worldSet);
@@ -1628,6 +1646,10 @@ int runServer(int argc, char **argv) {
               rules.playersNetherPortalDefaultDelay;
           level->world->playersNetherPortalCreativeDelay =
               rules.playersNetherPortalCreativeDelay;
+          level->world->blockDropsEnabled = rules.blockDrops;
+          level->world->mobDropsEnabled = rules.mobDrops;
+          level->world->blockExplosionDropDecay = rules.blockExplosionDropDecay;
+          level->world->keepInventoryEnabled = rules.keepInventory;
           if (level->generator) {
             auto ctx = level->generator->spawnContext();
             ctx.spawnMobs = rules.spawnMobs;
@@ -1792,10 +1814,55 @@ int runServer(int argc, char **argv) {
               std::move(socket), world, data, std::move(sessionOptions)));
           writer.add(connections.back());
           connections.back()->session.attachCommands(&commands, &commandContext);
-          if (worldSet)
+          if (worldSet) {
             connections.back()->session.setWorldClockSource(
                 worldSet->metadata().worldClocks,
                 worldSet->metadata().gameRules.advanceTime);
+            auto *session = &connections.back()->session;
+            session->setRespawnDimensionResolver(
+                [&, session](std::string_view dimId)
+                    -> std::optional<net::Session::RespawnDimensionTarget> {
+                  DimensionLevel *targetLevel = worldSet->find(dimId);
+                  if (!targetLevel || !targetLevel->world)
+                    targetLevel = worldSet->overworld();
+                  if (!targetLevel || !targetLevel->world)
+                    return std::nullopt;
+                  World *srcWorld = &session->world();
+                  WorldChunkManager *srcMgr = nullptr;
+                  for (const auto &lvl : worldSet->levels()) {
+                    if (lvl && lvl->world.get() == srcWorld) {
+                      srcMgr = lvl->chunkManager.get();
+                      break;
+                    }
+                  }
+                  WorldChunkManager *dstMgr = targetLevel->chunkManager.get();
+                  return net::Session::RespawnDimensionTarget{
+                      targetLevel->world.get(),
+                      &targetLevel->stem,
+                      [srcMgr, dstMgr, session](Vec3 targetPos) {
+                        const auto pid =
+                            static_cast<std::uint64_t>(session->playerId());
+                        if (srcMgr)
+                          (void)srcMgr->removePlayer(pid);
+                        if (dstMgr) {
+                          const ChunkTicketPos center{
+                              static_cast<int>(std::floor(targetPos.x)) >> 4,
+                              static_cast<int>(std::floor(targetPos.z)) >> 4};
+                          (void)dstMgr->setPlayer(pid, true, center);
+                          (void)dstMgr->pump();
+                          session->setManagedResidencyProvider(
+                              [dstMgr](int x, int z) {
+                                return dstMgr->isManaged({x, z});
+                              },
+                              [dstMgr]() { return dstMgr->managedChunks(); },
+                              /*syncImmediately=*/false);
+                        } else {
+                          session->setManagedResidencyProvider(
+                              {}, {}, /*syncImmediately=*/false);
+                        }
+                      }};
+                });
+          }
           if (primaryTicketedLevel && primaryTicketedLevel->chunkManager) {
             auto *manager = primaryTicketedLevel->chunkManager.get();
             auto *session = &connections.back()->session;

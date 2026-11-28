@@ -92,6 +92,10 @@ public:
   }
   void sendTakeItemEntity(int collectorId, int targetId, int amount);
   void sendEntityEvent(int entityId, std::uint8_t eventId);
+  void sendHurtAnimation(int entityId, float hurtDir);
+  void sendAnimate(int entityId, std::uint8_t action);
+  void sendCooldown(std::string_view itemId, int durationTicks);
+  void sendSetHealth();
   // 仅用于受管加载票世界（ticketed-world）：该指针在 Session 生命周期内归服务端所有。
   // 离线投影会话保持不设置，从而沿用旧版空的 set_time 映射语义。
   void setWorldClockSource(const WorldClocks &, bool advanceTime);
@@ -141,6 +145,16 @@ public:
   void switchDimension(World &targetWorld, const DimensionStem &stem,
                        Vec3 spawnPos, float yaw = 0, float pitch = 0,
                        Vec3 deltaMovement = {});
+  struct RespawnDimensionTarget {
+    World *world = nullptr;
+    const DimensionStem *stem = nullptr;
+    std::function<void(Vec3)> transferPlayerTicket;
+  };
+  void setRespawnDimensionResolver(
+      std::function<std::optional<RespawnDimensionTarget>(std::string_view)>
+          resolver) {
+    respawnDimensionResolver_ = std::move(resolver);
+  }
   // 发送 ClientboundTickingStatePacket / ClientboundTickingStepPacket 同步服务端 tick 速率/步进状态。
   void sendTickingState(const TickRateManager &);
   void sendTickingStep(const TickRateManager &);
@@ -249,6 +263,16 @@ private:
                            bool blend = false);
   void sendMobEffectRemove(int entityId, MobEffectId id);
   void syncPlayerMobEffects();
+  void syncSelfEntityData();
+  void sendOverlayTranslation(std::string_view key);
+  void cancelActiveUse();
+  void setLivingUseFlags(bool active, bool offHand);
+  void handlePlayerDied(const DamageSource &source);
+  void performRespawn();
+  bool trySleepInBed(Pos bedPos);
+  void switchOrRespawnDimension(World &targetWorld, const DimensionStem &stem,
+                                Vec3 spawnPos, float yaw, float pitch,
+                                Vec3 deltaMovement, std::uint8_t dataToKeep);
   void sendEnchantmentMenuData();
   void sendBrewingStandMenuData(bool force = false);
   void updateEnchantmentMenuSlots();
@@ -289,8 +313,18 @@ private:
     int handSlot = -1;
     std::int64_t startTick = 0;
     std::string itemId;
+    int useDurationTicks = 0;
+    bool isConsumable = false;
   };
   std::optional<ActiveItemUse> activeUse_;
+  std::uint64_t lastSelfDataRevision_ = 0;
+  float lastSentHealth_ = -1.0f;
+  int lastSentFoodLevel_ = -1;
+  float lastSentSaturation_ = -1.0f;
+  bool hasSentHealth_ = false;
+  bool wasSleeping_ = false;
+  std::function<std::optional<RespawnDimensionTarget>(std::string_view)>
+      respawnDimensionResolver_;
   struct OpenContainer {
     int containerId = 0;
     int menuTypeId = 0;

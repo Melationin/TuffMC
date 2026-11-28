@@ -584,6 +584,8 @@ findStandUpPositionAtOffsets(const EntityType &type, World &world, Pos base,
   return std::nullopt;
 }
 
+} // namespace
+
 // 26.1 BedBlock.findStandUpPosition(EntityType, CollisionGetter, BlockPos, Direction, float)
 std::optional<Vec3> findBedStandUpPosition(const EntityType &type, World &world,
                                            Pos pos, Direction forward,
@@ -657,8 +659,6 @@ std::optional<Vec3> findBedStandUpPosition(const EntityType &type, World &world,
   }
   return findStandUpPositionAtOffsets(type, world, pos, allOffsets, false);
 }
-
-} // namespace
 
 void LivingEntity::setPosToBed(Pos bedPos) {
   setPos(static_cast<double>(bedPos.x) + 0.5,
@@ -1517,6 +1517,8 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
         zd = source.causingEntity->position.z - position.z;
       }
       knockback(world, 0.4, xd, zd);
+      if (!wasBlocked)
+        indicateDamage(world, xd, zd);
     }
   }
 
@@ -1641,6 +1643,12 @@ void LivingEntity::knockback(World &world, double power, double xd, double zd) {
       deltaMovement.x / 2.0 - nx,
       onGround ? std::min(0.4, deltaMovement.y / 2.0 + power) : deltaMovement.y,
       deltaMovement.z / 2.0 - nz};
+}
+
+void LivingEntity::indicateDamage(World &world, double xd, double zd) {
+  hurtDir_ = static_cast<float>(std::atan2(zd, xd) * 180.0 / kPi - yaw);
+  if (world.hurtAnimationObserver)
+    world.hurtAnimationObserver(id, hurtDir_);
 }
 
 int LivingEntity::calculateFallDamage(double distance,

@@ -1,5 +1,10 @@
 #include "redstone/network/session.hpp"
+#include "redstone/world/block/redstone.hpp"
 #include "redstone/world/chunk/storage.hpp"
+#include "redstone/world/entity/item/experience_orb.hpp"
+#include "redstone/world/entity/mob/overworld_monsters.hpp"
+#include "redstone/world/item/enchantment.hpp"
+#include "redstone/world/item/potion.hpp"
 #include "redstone/world/level/portal.hpp"
 #include "redstone/world/level/server_worlds.hpp"
 #include "redstone/world/level/tickets.hpp"
@@ -119,6 +124,733 @@ void wireObservers(World &world, std::vector<Session *> &sessions) {
       if (!s->closed())
         s->sendTakeItemEntity(collectorId, targetId, amount);
   };
+  world.hurtAnimationObserver = [&](int entityId, float hurtDir) {
+    for (Session *s : sessions)
+      if (!s->closed())
+        s->sendHurtAnimation(entityId, hurtDir);
+  };
+  world.entityAnimateObserver = [&](int entityId, std::uint8_t action) {
+    for (Session *s : sessions)
+      if (!s->closed())
+        s->sendAnimate(entityId, action);
+  };
+  world.entityEventObserver = [&](int entityId, std::uint8_t eventId) {
+    for (Session *s : sessions)
+      if (!s->closed())
+        s->sendEntityEvent(entityId, eventId);
+  };
+}
+
+void setCreativeSlotHelper(Session &session, const ProtocolData &data, int slot,
+                           const std::string &itemId, int count = 1) {
+  Writer w;
+  w.i16(static_cast<std::int16_t>(slot));
+  w.varInt(count);
+  w.varInt(data.registry.itemId(itemId));
+  w.varInt(0);
+  w.varInt(0);
+  session.receive(
+      frame(data.packet("play", "serverbound", "set_creative_mode_slot"),
+            w.data));
+}
+
+void sendUseItemOn(Session &session, const ProtocolData &data, Pos pos,
+                   Direction face, int hand = 0, int seq = 1) {
+  Writer w;
+  w.varInt(hand);
+  w.position(pos);
+  w.varInt(static_cast<int>(face));
+  w.f32(0.5f);
+  w.f32(0.5f);
+  w.f32(0.5f);
+  w.bool_(false);
+  w.bool_(false);
+  w.varInt(seq);
+  session.receive(
+      frame(data.packet("play", "serverbound", "use_item_on"), w.data));
+}
+
+void sendUseItemAir(Session &session, const ProtocolData &data, int hand = 0,
+                    int seq = 1, float yaw = 0.0f, float pitch = 0.0f) {
+  Writer w;
+  w.varInt(hand);
+  w.varInt(seq);
+  w.f32(yaw);
+  w.f32(pitch);
+  session.receive(
+      frame(data.packet("play", "serverbound", "use_item"), w.data));
+}
+
+void sendPlayerAction(Session &session, const ProtocolData &data, int action,
+                      Pos pos, Direction face = Direction::Up, int seq = 1) {
+  Writer w;
+  w.varInt(action);
+  w.position(pos);
+  w.u8(static_cast<std::uint8_t>(face));
+  w.varInt(seq);
+  session.receive(
+      frame(data.packet("play", "serverbound", "player_action"), w.data));
+}
+
+void sendMove(Session &session, const ProtocolData &data, Vec3 pos, float yaw,
+              float pitch, bool onGround) {
+  Writer w;
+  w.f64(pos.x);
+  w.f64(pos.y);
+  w.f64(pos.z);
+  w.f32(yaw);
+  w.f32(pitch);
+  w.u8(onGround ? 1 : 0);
+  session.receive(
+      frame(data.packet("play", "serverbound", "move_player_pos_rot"), w.data));
+}
+
+void testBatch2SyncAndCombat(const ProtocolData &data) {
+  const int setHealthId = data.packet("play", "clientbound", "set_health");
+  const int setEntityDataId =
+      data.packet("play", "clientbound", "set_entity_data");
+  const int cooldownId = data.packet("play", "clientbound", "cooldown");
+  const int hurtAnimId = data.packet("play", "clientbound", "hurt_animation");
+  const int animateId = data.packet("play", "clientbound", "animate");
+
+  World world;
+  for (int cx = -1; cx <= 1; ++cx) {
+    for (int cz = -1; cz <= 1; ++cz) {
+      world.loadChunk(cx, cz);
+      for (int lx = 0; lx < 16; ++lx)
+        for (int lz = 0; lz < 16; ++lz)
+          world.setBlock({cx * 16 + lx, 63, cz * 16 + lz},
+                         defaultState("stone"), 2);
+    }
+  }
+  std::vector<Session *> sessions;
+  wireObservers(world, sessions);
+
+  ServerOptions opts;
+  opts.spawn = {4.5, 64.0, 4.5};
+  opts.chunks = {{0, 0}};
+  opts.playerId = 2001;
+  opts.spawnPlayerEntity = true;
+  Session session(world, data, opts);
+  sessions.push_back(&session);
+  joinPlayer(session, data, "CombatPlayer");
+  session.setGameMode(0);
+  auto sp = session.playerEntity();
+  assert(sp != nullptr);
+  (void)drainPackets(session);
+
+  // HUD set_health sync + cooldown + hurt_animation + self set_entity_data.
+  sp->foodData.foodLevel = 14;
+  sp->setSprinting(true);
+  session.tick();
+  bool sawHealth14 = false;
+  bool sawSelfData = false;
+  for (const auto &p : drainPackets(session)) {
+    if (p.id == setHealthId) {
+      Reader r(p.payload);
+      assert(std::abs(r.f32() - 20.0f) < 1e-4f);
+      assert(r.varInt() == 14);
+      sawHealth14 = true;
+    } else if (p.id == setEntityDataId) {
+      Reader r(p.payload);
+      if (r.varInt() == sp->id)
+        sawSelfData = true;
+    }
+  }
+  assert(sawHealth14 && sawSelfData);
+  sp->setSprinting(false);
+  sp->foodData.foodLevel = 20;
+
+  sp->cooldowns.addCooldown("ender_pearl", 20);
+  bool sawCdStart = false;
+  for (const auto &p : drainPackets(session)) {
+    if (p.id == cooldownId) {
+      Reader r(p.payload);
+      assert(r.string() == "minecraft:ender_pearl");
+      assert(r.varInt() == 20);
+      sawCdStart = true;
+    }
+  }
+  assert(sawCdStart);
+  for (int i = 0; i < 20; ++i)
+    sp->cooldowns.tick();
+  bool sawCdEnd = false;
+  for (const auto &p : drainPackets(session)) {
+    if (p.id == cooldownId) {
+      Reader r(p.payload);
+      assert(r.string() == "minecraft:ender_pearl");
+      assert(r.varInt() == 0);
+      sawCdEnd = true;
+    }
+  }
+  assert(sawCdEnd);
+
+  // hurt_animation packet sent on non-blocked damage.
+  auto attacker = std::make_shared<Zombie>("minecraft:zombie");
+  attacker->setPos({6.5, 64.0, 4.5});
+  world.addEntity(attacker);
+  DamageSource src =
+      DamageSource::fromKind(DamageKind::MobAttack, attacker.get(), attacker.get());
+  assert(sp->hurtServer(world, src, 2.0f));
+  bool sawHurtAnim = false;
+  for (const auto &p : drainPackets(session)) {
+    if (p.id == hurtAnimId) {
+      Reader r(p.payload);
+      assert(r.varInt() == sp->id);
+      (void)r.f32();
+      sawHurtAnim = true;
+    }
+  }
+  assert(sawHurtAnim);
+  attacker->discard();
+  sp->invulnerableTime = 0;
+
+  // Equip diamond_sword in slot 0 via creative slot then back to survival.
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 36, "minecraft:diamond_sword", 1);
+  session.setGameMode(0);
+  assert(std::abs(sp->attributeValue(AttributeId::AttackSpeed) - 1.6) < 1e-4);
+
+  auto spawnTarget = [&](Vec3 pos, float hp = 40.0f) {
+    auto z = std::make_shared<Zombie>("minecraft:zombie");
+    z->setPos(pos);
+    z->setNoAi(true);
+    z->attributes().ensure(AttributeId::Armor).setBaseValue(0.0);
+    z->attributes().setBaseValue(AttributeId::MaxHealth, hp);
+    z->setHealth(hp);
+    world.addEntity(z);
+    world.tick();
+    session.tick();
+    (void)drainPackets(session);
+    return z;
+  };
+  auto sendAttack = [&](int targetId) {
+    Writer w;
+    w.varInt(targetId);
+    session.receive(frame(data.packet("play", "serverbound", "attack"), w.data));
+  };
+
+  // Uncharged attack (ticker == 0): weak scaled damage.
+  auto weakTarget = spawnTarget({5.5, 64.0, 4.5});
+  sp->resetAttackStrengthTicker();
+  sendAttack(weakTarget->id);
+  assert(weakTarget->health() > 37.0f && weakTarget->health() < 40.0f);
+
+  // Full-charge critical hit: 1.5x damage + animate(action=4) + exhaustion.
+  auto critTarget = spawnTarget({5.5, 64.0, 4.5});
+  for (int t = 0; t < 15; ++t)
+    world.tick();
+  sendMove(session, data, {4.5, 65.0, 4.5}, 0.0f, 0.0f, false);
+  sendMove(session, data, {4.5, 64.6, 4.5}, 0.0f, 0.0f, false);
+  (void)drainPackets(session);
+  const float exBefore = sp->foodData.exhaustionLevel;
+  sendAttack(critTarget->id);
+  assert(std::abs((40.0f - critTarget->health()) - 10.5f) < 0.1f);
+  assert(sp->foodData.exhaustionLevel >= exBefore + 0.1f);
+  bool sawCritAnimate = false;
+  for (const auto &p : drainPackets(session)) {
+    if (p.id == animateId) {
+      Reader r(p.payload);
+      if (r.varInt() == critTarget->id && r.u8() == 4)
+        sawCritAnimate = true;
+    }
+  }
+  assert(sawCritAnimate);
+
+  // Return to ground and test sprint knockback (clears sprint).
+  sendMove(session, data, {4.5, 64.0, 4.5}, 0.0f, 0.0f, true);
+  auto sprintTarget = spawnTarget({5.5, 64.0, 4.5});
+  for (int t = 0; t < 15; ++t)
+    world.tick();
+  {
+    Writer pc;
+    pc.varInt(sp->id);
+    pc.varInt(1); // START_SPRINTING
+    pc.varInt(0);
+    session.receive(
+        frame(data.packet("play", "serverbound", "player_command"), pc.data));
+  }
+  assert(sp->isSprinting());
+  sendAttack(sprintTarget->id);
+  assert(!sp->isSprinting());
+  assert(std::hypot(sprintTarget->deltaMovement.x,
+                    sprintTarget->deltaMovement.z) > 0.3);
+
+  // Sweeping edge on ground with Sword: damages nearby mob within 3 blocks.
+  weakTarget->discard();
+  critTarget->discard();
+  sprintTarget->discard();
+  sp->setItemSlot(
+      EquipmentSlot::MainHand,
+      withItemEnchantment(itemStack("minecraft:diamond_sword", 1),
+                          "minecraft:sweeping_edge", 1));
+  auto mainTarget = spawnTarget({5.5, 64.0, 4.5});
+  auto sideTarget = spawnTarget({5.5, 64.0, 5.4});
+  for (int t = 0; t < 15; ++t)
+    world.tick();
+  sendAttack(mainTarget->id);
+  assert(mainTarget->health() < 34.0f);
+  assert(sideTarget->health() < 40.0f);
+}
+
+void testBatch2DeathKeepInventoryAndRespawn(const ProtocolData &data) {
+  const int setHealthId = data.packet("play", "clientbound", "set_health");
+  const int combatKillId =
+      data.packet("play", "clientbound", "player_combat_kill");
+  const int respawnId = data.packet("play", "clientbound", "respawn");
+  const int gameEventId = data.packet("play", "clientbound", "game_event");
+
+  World world;
+  for (int cx = -1; cx <= 1; ++cx) {
+    for (int cz = -1; cz <= 1; ++cz) {
+      world.loadChunk(cx, cz);
+      for (int lx = 0; lx < 16; ++lx)
+        for (int lz = 0; lz < 16; ++lz)
+          world.setBlock({cx * 16 + lx, 63, cz * 16 + lz},
+                         defaultState("stone"), 2);
+    }
+  }
+  // Place a bed at (8, 64, 5) facing North -> head at (8, 64, 4).
+  world.setBlock(
+      {8, 64, 5},
+      Blocks::RED_BED.defaultState()
+          .with("facing", "north")
+          .with("part", "foot"),
+      3);
+  world.setBlock(
+      {8, 64, 4},
+      Blocks::RED_BED.defaultState()
+          .with("facing", "north")
+          .with("part", "head"),
+      3);
+
+  ServerOptions opts;
+  opts.spawn = {2.5, 64.0, 2.5};
+  opts.chunks = {{0, 0}};
+  opts.playerId = 2002;
+  opts.spawnPlayerEntity = true;
+  Session session(world, data, opts);
+  joinPlayer(session, data, "DeathPlayer");
+  session.setGameMode(0);
+  auto sp = session.playerEntity();
+  assert(sp != nullptr);
+
+  // Give normal item + vanishing_curse helmet + XP level 5 + bed respawn.
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 36, "minecraft:diamond_sword", 1);
+  session.setGameMode(0);
+  sp->setItemSlot(
+      EquipmentSlot::Head,
+      withItemEnchantment(itemStack("minecraft:iron_helmet", 1),
+                          "minecraft:vanishing_curse", 1));
+  sp->giveExperienceLevels(5);
+  sp->respawnPos = Pos{8, 64, 4};
+  sp->respawnDimensionId = "minecraft:overworld";
+  (void)drainPackets(session);
+
+  DamageSource lethal = DamageSource::fromKind(DamageKind::Generic);
+  lethal.bypassesArmor = true;
+  lethal.bypassesInvulnerability = true;
+  assert(sp->hurtServer(world, lethal, 100.0f));
+  assert(!sp->isAlive());
+  assert(session.inventory()[0].empty());
+
+  bool sawZeroHealth = false, sawCombatKill = false;
+  for (const auto &p : drainPackets(session)) {
+    if (p.id == setHealthId) {
+      Reader r(p.payload);
+      if (r.f32() == 0.0f)
+        sawZeroHealth = true;
+    } else if (p.id == combatKillId) {
+      Reader r(p.payload);
+      if (r.varInt() == sp->id)
+        sawCombatKill = true;
+    }
+  }
+  assert(sawZeroHealth && sawCombatKill);
+
+  bool foundDroppedSword = false, foundHelmet = false, foundXp = false;
+  for (const auto &e : world.entities) {
+    if (const auto *itemEnt = dynamic_cast<const ItemEntity *>(e.get())) {
+      if (itemEnt->item.id == "minecraft:diamond_sword")
+        foundDroppedSword = true;
+      if (itemEnt->item.id == "minecraft:iron_helmet")
+        foundHelmet = true;
+    } else if (const auto *orb =
+                   dynamic_cast<const ExperienceOrb *>(e.get())) {
+      if (orb->xpValue == 35)
+        foundXp = true;
+    }
+  }
+  assert(foundDroppedSword && !foundHelmet && foundXp);
+
+  // Respawn to valid bed.
+  {
+    Writer cc;
+    cc.varInt(0); // PERFORM_RESPAWN
+    session.receive(
+        frame(data.packet("play", "serverbound", "client_command"), cc.data));
+  }
+  assert(sp->isAlive());
+  assert(sp->health() == sp->maxHealth());
+  assert(std::abs(sp->position.x - 8.5) < 3.0 &&
+         std::abs(sp->position.z - 4.5) < 3.0);
+  bool sawRespawnNoKeep = false;
+  for (const auto &p : drainPackets(session)) {
+    if (p.id == respawnId) {
+      Reader r(p.payload);
+      (void)r.varInt();
+      (void)r.string();
+      (void)r.i64();
+      (void)r.u8();
+      (void)r.u8();
+      (void)r.bool_();
+      (void)r.bool_();
+      (void)r.bool_();
+      (void)r.varInt();
+      (void)r.varInt();
+      assert(r.u8() == 0); // dataToKeep = 0
+      sawRespawnNoKeep = true;
+    }
+  }
+  assert(sawRespawnNoKeep);
+
+  // Break bed -> missing respawn block falls back to options_.spawn + game_event(0).
+  world.removeBlock({8, 64, 4});
+  world.removeBlock({8, 64, 5});
+  sp->invulnerableTime = 0;
+  assert(sp->hurtServer(world, lethal, 100.0f));
+  {
+    Writer cc;
+    cc.varInt(0);
+    session.receive(
+        frame(data.packet("play", "serverbound", "client_command"), cc.data));
+  }
+  assert((sp->position - opts.spawn).lengthSqr() < 0.01);
+  bool sawNoRespawnBlock = false;
+  for (const auto &p : drainPackets(session)) {
+    if (p.id == gameEventId) {
+      Reader r(p.payload);
+      if (r.u8() == 0)
+        sawNoRespawnBlock = true;
+    }
+  }
+  assert(sawNoRespawnBlock);
+
+  // keep_inventory = true preserves items, XP, and sets dataToKeep = 1.
+  world.keepInventoryEnabled = true;
+  sp->respawnPos.reset();
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 36, "minecraft:golden_apple", 2);
+  session.setGameMode(0);
+  sp->giveExperienceLevels(4);
+  sp->invulnerableTime = 0;
+  assert(sp->hurtServer(world, lethal, 100.0f));
+  assert(session.inventory()[0].id == "minecraft:golden_apple" &&
+         session.inventory()[0].count == 2);
+  {
+    Writer cc;
+    cc.varInt(0);
+    session.receive(
+        frame(data.packet("play", "serverbound", "client_command"), cc.data));
+  }
+  assert(session.inventory()[0].id == "minecraft:golden_apple");
+  assert(sp->experienceLevel == 4);
+  bool sawRespawnKeep = false;
+  for (const auto &p : drainPackets(session)) {
+    if (p.id == respawnId) {
+      Reader r(p.payload);
+      (void)r.varInt();
+      (void)r.string();
+      (void)r.i64();
+      (void)r.u8();
+      (void)r.u8();
+      (void)r.bool_();
+      (void)r.bool_();
+      (void)r.bool_();
+      (void)r.varInt();
+      (void)r.varInt();
+      assert(r.u8() == 1);
+      sawRespawnKeep = true;
+    }
+  }
+  assert(sawRespawnKeep);
+}
+
+void testBatch2AdventureBedAndConsumables(const ProtocolData &data) {
+  const int entityEventId = data.packet("play", "clientbound", "entity_event");
+  const int explosionId = data.packet("play", "clientbound", "explode");
+
+  World world;
+  for (int cx = -1; cx <= 1; ++cx) {
+    for (int cz = -1; cz <= 1; ++cz) {
+      world.loadChunk(cx, cz);
+      for (int lx = 0; lx < 16; ++lx)
+        for (int lz = 0; lz < 16; ++lz)
+          world.setBlock({cx * 16 + lx, 63, cz * 16 + lz},
+                         defaultState("stone"), 2);
+    }
+  }
+  world.setBlock({6, 64, 5}, Blocks::STONE.defaultState(), 3);
+  world.setBlock({7, 64, 5}, Blocks::CHEST.defaultState(), 3);
+  world.setBlock(
+      {5, 64, 6},
+      Blocks::RED_BED.defaultState()
+          .with("facing", "north")
+          .with("part", "foot"),
+      3);
+  world.setBlock(
+      {5, 64, 5},
+      Blocks::RED_BED.defaultState()
+          .with("facing", "north")
+          .with("part", "head"),
+      3);
+
+  std::vector<Session *> sessions;
+  wireObservers(world, sessions);
+  world.explosionObserver = [&](Vec3 c, float r, int bc) {
+    for (Session *s : sessions)
+      if (!s->closed())
+        s->explosion(c, r, bc);
+  };
+
+  ServerOptions opts;
+  opts.spawn = {4.5, 64.0, 4.5};
+  opts.chunks = {{0, 0}};
+  opts.playerId = 2003;
+  opts.spawnPlayerEntity = true;
+  opts.commandPermissionLevel = 2;
+  Session session(world, data, opts);
+  sessions.push_back(&session);
+  joinPlayer(session, data, "AdventurePlayer");
+  auto sp = session.playerEntity();
+  assert(sp != nullptr);
+
+  // Switch to Adventure via change_game_mode packet; blocks break/place, allows chest.
+  {
+    Writer gm;
+    gm.varInt(2);
+    session.receive(
+        frame(data.packet("play", "serverbound", "change_game_mode"), gm.data));
+  }
+  assert(session.gameMode() == 2);
+  assert(!sp->mayBuild);
+  sendPlayerAction(session, data, 0, {6, 64, 5});
+  assert(world.getBlock({6, 64, 5}).is(Blocks::STONE));
+  sendUseItemOn(session, data, {6, 63, 5}, Direction::Up, 0, 2);
+  assert(world.getBlock({6, 64, 5}).is(Blocks::STONE)); // hotbar 0 smooth_stone not placed at 6,64,6?
+  sendUseItemOn(session, data, {6, 64, 5}, Direction::Up, 0, 3);
+  assert(world.getBlock({6, 65, 5}).isAir());
+  sendUseItemOn(session, data, {7, 64, 5}, Direction::Up, 0, 4);
+  assert(session.openContainerId() > 0);
+  {
+    Writer cc;
+    cc.varInt(session.openContainerId());
+    session.receive(
+        frame(data.packet("play", "serverbound", "container_close"), cc.data));
+  }
+
+  // player_abilities flying ignored in Survival, honored in Creative.
+  session.setGameMode(0);
+  {
+    Writer ab;
+    ab.u8(0x02);
+    session.receive(
+        frame(data.packet("play", "serverbound", "player_abilities"), ab.data));
+    assert(!sp->flying);
+    session.setGameMode(1);
+    session.receive(
+        frame(data.packet("play", "serverbound", "player_abilities"), ab.data));
+    assert(sp->flying);
+  }
+  session.setGameMode(0);
+
+  // Bed validation: day -> set_spawn + no_sleep; night w/ monster -> not_safe; safe night -> sleep + wake.
+  world.setDayTime(6000);
+  (void)drainPackets(session);
+  sendUseItemOn(session, data, {5, 64, 6}, Direction::Up, 0, 5);
+  assert(sp->respawnPos == std::optional<Pos>(Pos{5, 64, 5}));
+  assert(!sp->isSleeping());
+
+  world.setDayTime(13000);
+  auto monster = std::make_shared<Zombie>("minecraft:zombie");
+  monster->setPos({8.5, 64.0, 5.5});
+  world.addEntity(monster);
+  sendUseItemOn(session, data, {5, 64, 6}, Direction::Up, 0, 6);
+  assert(!sp->isSleeping());
+  world.removeEntity(monster);
+
+  sendUseItemOn(session, data, {5, 64, 6}, Direction::Up, 0, 7);
+  assert(sp->isSleeping());
+  assert(sp->sleepingPos() == std::optional<Pos>(Pos{5, 64, 5}));
+  assert(propertyValue(world.getBlock({5, 64, 5}), PropertyKind::Occupied, 0) ==
+         1);
+  {
+    (void)drainPackets(session);
+    Writer wake;
+    wake.varInt(sp->id);
+    wake.varInt(0); // STOP_SLEEPING
+    wake.varInt(0);
+    session.receive(
+        frame(data.packet("play", "serverbound", "player_command"), wake.data));
+    const int playerPosId = data.packet("play", "clientbound", "player_position");
+    int wakeTpId = -1;
+    for (const auto &p : drainPackets(session)) {
+      if (p.id == playerPosId) {
+        Reader r(p.payload);
+        wakeTpId = r.varInt();
+      }
+    }
+    assert(wakeTpId > 0);
+    Writer ack;
+    ack.varInt(wakeTpId);
+    session.receive(
+        frame(data.packet("play", "serverbound", "accept_teleportation"),
+              ack.data));
+  }
+  assert(!sp->isSleeping());
+  assert(propertyValue(world.getBlock({5, 64, 5}), PropertyKind::Occupied, 0) ==
+         0);
+
+  // Timed Food, Drinkable Potion, Milk Bucket.
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 36, "minecraft:cooked_beef", 2);
+  setCreativeSlotHelper(session, data, 37, "minecraft:dried_kelp", 1);
+  setCreativeSlotHelper(session, data, 38, "minecraft:milk_bucket", 1);
+  session.setGameMode(0);
+  sp->foodData.foodLevel = 10;
+  sp->foodData.saturationLevel = 0.0f;
+
+  // Start eating cooked_beef, then release early -> NOT consumed!
+  sendUseItemAir(session, data, 0, 8);
+  assert((sp->entityData().get<std::int8_t>(LivingEntity::kDataLivingFlagsId) &
+          LivingEntity::kLivingFlagIsUsing) != 0);
+  for (int t = 0; t < 10; ++t) {
+    world.tick();
+    session.tick();
+  }
+  assert(session.inventory()[0].count == 2);
+  sendPlayerAction(session, data, 5, {0, 0, 0}); // RELEASE_USE_ITEM
+  assert((sp->entityData().get<std::int8_t>(LivingEntity::kDataLivingFlagsId) &
+          LivingEntity::kLivingFlagIsUsing) == 0);
+  assert(session.inventory()[0].count == 2);
+  assert(sp->foodData.foodLevel == 10);
+
+  // Complete full 32 ticks -> consumed + entity_event(9).
+  sendUseItemAir(session, data, 0, 9);
+  (void)drainPackets(session);
+  for (int t = 0; t < 32; ++t) {
+    world.tick();
+    session.tick();
+  }
+  assert(session.inventory()[0].count == 1);
+  assert(sp->foodData.foodLevel == 18);
+  bool sawFinishUse = false;
+  for (const auto &p : drainPackets(session)) {
+    if (p.id == entityEventId) {
+      Reader r(p.payload);
+      if (r.i32() == sp->id && r.u8() == 9)
+        sawFinishUse = true;
+    }
+  }
+  assert(sawFinishUse);
+
+  // Drink potion (slot 3) -> glass_bottle + effect, then milk_bucket (slot 2) -> bucket + effects cleared.
+  session.setGameMode(1);
+  // Select slot 1 (dried_kelp) first -> 16 ticks.
+  {
+    Writer s1;
+    s1.i16(1);
+    session.receive(
+        frame(data.packet("play", "serverbound", "set_carried_item"), s1.data));
+  }
+  session.setGameMode(0);
+  sendUseItemAir(session, data, 0, 10);
+  for (int t = 0; t < 16; ++t) {
+    world.tick();
+    session.tick();
+  }
+  assert(session.inventory()[1].empty());
+  assert(sp->foodData.foodLevel == 19);
+
+  // Give drinkable minecraft:potion (swiftness) via set_creative_mode_slot in slot 3.
+  session.setGameMode(1);
+  {
+    Writer cw;
+    cw.i16(static_cast<std::int16_t>(36 + 3));
+    cw.varInt(1);
+    cw.varInt(data.registry.itemId("minecraft:potion"));
+    cw.varInt(1); // added component count
+    cw.varInt(0); // removed component count
+    Writer c51;
+    c51.bool_(true);
+    c51.varInt(potionByName("minecraft:swiftness")->registryId);
+    c51.bool_(false); // no custom_color
+    c51.varInt(0);    // 0 custom_effects
+    c51.bool_(false); // no custom_name
+    cw.varInt(51);
+    cw.varInt(static_cast<int>(c51.data.size()));
+    cw.raw(c51.data);
+    session.receive(
+        frame(data.packet("play", "serverbound", "set_creative_mode_slot"),
+              cw.data));
+    Writer s3;
+    s3.i16(3);
+    session.receive(
+        frame(data.packet("play", "serverbound", "set_carried_item"), s3.data));
+  }
+  session.setGameMode(0);
+  sendUseItemAir(session, data, 0, 11);
+  for (int t = 0; t < 32; ++t) {
+    world.tick();
+    session.tick();
+  }
+  assert(session.inventory()[3].id == "minecraft:glass_bottle");
+  assert(sp->hasEffect(MobEffectId::Speed));
+
+  // Drink milk_bucket in slot 2 -> bucket + clears Speed effect.
+  {
+    Writer s2;
+    s2.i16(2);
+    session.receive(
+        frame(data.packet("play", "serverbound", "set_carried_item"), s2.data));
+  }
+  sendUseItemAir(session, data, 0, 12);
+  for (int t = 0; t < 32; ++t) {
+    world.tick();
+    session.tick();
+  }
+  assert(session.inventory()[2].id == "minecraft:bucket");
+  assert(!sp->hasEffect(MobEffectId::Speed));
+
+  // Nether bed explodes!
+  World netherWorld(netherDimensionType(), 1000, "minecraft:the_nether");
+  netherWorld.loadChunk(0, 0);
+  netherWorld.setBlock(
+      {5, 64, 6},
+      Blocks::RED_BED.defaultState()
+          .with("facing", "north")
+          .with("part", "foot"),
+      3);
+  netherWorld.setBlock(
+      {5, 64, 5},
+      Blocks::RED_BED.defaultState()
+          .with("facing", "north")
+          .with("part", "head"),
+      3);
+  bool netherExploded = false;
+  netherWorld.explosionObserver = [&](Vec3, float radius, int) {
+    if (std::abs(radius - 5.0f) < 1e-4f)
+      netherExploded = true;
+  };
+  Session netherSession(netherWorld, data, opts);
+  joinPlayer(netherSession, data, "NetherBed");
+  (void)drainPackets(netherSession);
+  sendUseItemOn(netherSession, data, {5, 64, 6}, Direction::Up, 0, 12);
+  assert(netherExploded);
+  assert(netherWorld.getBlock({5, 64, 5}).isAir());
+  assert(netherWorld.getBlock({5, 64, 6}).isAir());
+  (void)explosionId;
 }
 
 } // namespace
@@ -794,6 +1526,10 @@ int main(int argc, char **argv) {
     }
     assert(sawBackRespawn && sawBackCreativeAbilities && sawBackPos);
   }
+
+  testBatch2SyncAndCombat(data);
+  testBatch2DeathKeepInventoryAndRespawn(data);
+  testBatch2AdventureBedAndConsumables(data);
 
   return 0;
 }

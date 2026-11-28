@@ -55,11 +55,12 @@ struct WorldGameRules {
   // GameRules.PLAYERS_NETHER_PORTAL_CREATIVE_DELAY (default 0, min 0).
   int playersNetherPortalDefaultDelay = 80;
   int playersNetherPortalCreativeDelay = 0;
-  // 26.1 GameRules.BLOCK_DROPS / MOB_DROPS / BLOCK_EXPLOSION_DROP_DECAY
-  // (legacy doTileDrops / doMobLoot / blockExplosionDropDecay).
+  // 26.1 GameRules.BLOCK_DROPS / MOB_DROPS / BLOCK_EXPLOSION_DROP_DECAY / KEEP_INVENTORY
+  // (legacy doTileDrops / doMobLoot / blockExplosionDropDecay / keepInventory).
   bool blockDrops = true;
   bool mobDrops = true;
   bool blockExplosionDropDecay = true;
+  bool keepInventory = false;
 };
 
 // 表示单个世界时钟的运行时状态（总刻数、子刻小数进度、倍率与暂停标志）。

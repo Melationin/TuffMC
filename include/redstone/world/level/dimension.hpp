@@ -88,6 +88,7 @@ struct DimensionTypeSpec {
   bool hasWeather = true;
   bool customSpawnersEnabled = true;
   bool netherPortalSpawnsPiglins = true;
+  bool bedWorks = true;
   // 26.1 `DimensionType.monsterSettings`。`DimensionType.MonsterSettings.CODEC` 是
   // `dimension_type` JSON 的 `monster_spawn_light_level` / `monster_spawn_block_light_limit`
   // 两个必填字段；本仓库尚无 `dimension_type` JSON 解析器（见 docs/spawn/

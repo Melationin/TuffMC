@@ -171,6 +171,8 @@ public:
   virtual void startSleeping(World &world, Pos bedPos);
   virtual void stopSleeping(World &world);
   virtual void stopSleeping();
+  virtual void indicateDamage(World &world, double xd, double zd);
+  float hurtDir() const noexcept { return hurtDir_; }
 
   bool isAffectedByFluids() const { return true; }
   virtual bool isSensitiveToWater() const { return false; }
@@ -331,8 +333,13 @@ protected:
   std::weak_ptr<Entity> lastHurtByPlayer_;
   std::weak_ptr<LivingEntity> lastHurtByMob_;
   int lastHurtByMobTimestamp_ = 0;
+  float hurtDir_ = 0.0f;
   bool dead_ = false;
   World *lastWorld_ = nullptr;
 };
+
+std::optional<Vec3> findBedStandUpPosition(const EntityType &type, World &world,
+                                           Pos pos, Direction forward,
+                                           float yaw);
 
 } // namespace redstone

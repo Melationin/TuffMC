@@ -62,6 +62,7 @@ const DimensionTypeSpec &overworldDimensionType() {
       .hasWeather = true,
       .customSpawnersEnabled = true,
       .netherPortalSpawnsPiglins = true,
+      .bedWorks = true,
       // DimensionTypes.OVERWORLD: new MonsterSettings(UniformInt.of(0, 7), 0)
       .monsterSettings = {MonsterSpawnLightTest::uniformBetween(0, 7), 0},
   };
@@ -89,6 +90,7 @@ const DimensionTypeSpec &overworldCavesDimensionType() {
       .hasWeather = false,
       .customSpawnersEnabled = false,
       .netherPortalSpawnsPiglins = true,
+      .bedWorks = true,
       // DimensionTypes.OVERWORLD_CAVES: new MonsterSettings(UniformInt.of(0, 7), 0)
       .monsterSettings = {MonsterSpawnLightTest::uniformBetween(0, 7), 0},
   };
@@ -116,6 +118,7 @@ const DimensionTypeSpec &netherDimensionType() {
       .hasWeather = false,
       .customSpawnersEnabled = false,
       .netherPortalSpawnsPiglins = false,
+      .bedWorks = false,
       // DimensionTypes.THE_NETHER: new MonsterSettings(ConstantInt.of(7), 15)
       .monsterSettings = {MonsterSpawnLightTest::constant(7), 15},
   };
@@ -143,6 +146,7 @@ const DimensionTypeSpec &endDimensionType() {
       .hasWeather = false,
       .customSpawnersEnabled = false,
       .netherPortalSpawnsPiglins = false,
+      .bedWorks = false,
       // DimensionTypes.THE_END: new MonsterSettings(ConstantInt.of(15), 0)
       .monsterSettings = {MonsterSpawnLightTest::constant(15), 0},
   };

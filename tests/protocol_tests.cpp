@@ -2654,6 +2654,8 @@ int main(int argc, char **argv) {
     victimPig->setHealth(40.0f);
     ew.addEntity(victimPig);
     select(es, swordHotbarSlot);
+    for (int t = 0; t < 13; ++t)
+      ew.tick();
     Writer atk;
     atk.varInt(victimPig->id);
     es.receive(frame(data.packet("play", "serverbound", "attack"), atk.data));

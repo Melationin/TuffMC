@@ -40,6 +40,7 @@ public:
   int remainingTicks(std::string_view itemId) const;
   void addCooldown(std::string itemId, int ticks);
   void removeCooldown(std::string_view itemId);
+  std::function<void(std::string_view itemId, int ticks)> onCooldownChanged;
 
 private:
   int tickCount_ = 0;
@@ -86,12 +87,26 @@ public:
 
   EntityDimensions getDimensions(Pose pose) const override;
   void syncDataFields() override;
+  void setSprinting(bool value) override;
   void setItemSlot(EquipmentSlot slot, ItemStack stack) override;
   void tick(World &world) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
   void hurtArmor(const DamageSource &source, float damage) override;
+  bool causeFallDamage(World &world, double distance, float damageMultiplier,
+                       DamageKind kind) override;
+  bool shouldDropLoot(const World &) const override { return false; }
+  void die(World &world, const DamageSource &source) override;
+  void stopSleeping(World &world) override;
   void stopSleeping() override;
+
+  float getCurrentItemAttackStrengthDelay() const noexcept;
+  float getAttackStrengthScale(float adjustTicks = 0.5f) const noexcept;
+  void resetAttackStrengthTicker() noexcept { attackStrengthTicker = 0; }
+  bool canGlideWithChest() const;
+  bool tryToStartFallFlying(World &world);
+  void stopFallFlying(World &world);
+  void resetForRespawn(Vec3 spawnPos, float newYaw, float newPitch);
 
   int getXpNeededForNextLevel() const noexcept;
   void giveExperiencePoints(int points);
@@ -111,7 +126,12 @@ public:
   std::string username;
   bool creative = true;
   bool spectator = false;
+  bool flying = false;
   bool mayBuild = true;
+  int attackStrengthTicker = 0;
+  std::optional<Pos> respawnPos;
+  std::string respawnDimensionId = "minecraft:overworld";
+  float respawnYaw = 0.0f;
   int sleepCounter = 0;
   // S-5：TIME_SINCE_REST 统计的受限替代（本仓库没有 stats 系统）。
   // 语义对照 ServerPlayer.tick 的 awardStat(Stats.TIME_SINCE_REST)：
@@ -129,6 +149,11 @@ public:
   /// 装备/手持槽位被世界系统修改（如 Mending 修补、Thorns 耗耐久、/enchant）时通知会话层同步背包。
   std::function<void(EquipmentSlot, const ItemStack &)> onEquipmentChanged;
   std::function<void()> onExperienceChanged;
+  std::function<void(const DamageSource &)> onDied;
+  std::function<void()> onStopSleeping;
+
+protected:
+  void tickDeath(World &world) override;
 
 private:
   bool changingDimension_ = false;

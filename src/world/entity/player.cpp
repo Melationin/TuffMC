@@ -69,10 +69,14 @@ void PlayerFoodData::tick(World &world, ServerPlayer &player, bool naturalRegen,
 void ItemCooldowns::tick() {
   ++tickCount_;
   for (auto it = endTicks_.begin(); it != endTicks_.end();) {
-    if (it->second <= tickCount_)
+    if (it->second <= tickCount_) {
+      std::string expired = it->first;
       it = endTicks_.erase(it);
-    else
+      if (onCooldownChanged)
+        onCooldownChanged(expired, 0);
+    } else {
       ++it;
+    }
   }
 }
 
@@ -90,13 +94,20 @@ int ItemCooldowns::remainingTicks(std::string_view itemId) const {
 void ItemCooldowns::addCooldown(std::string itemId, int ticks) {
   if (itemId.empty() || ticks <= 0)
     return;
-  endTicks_[std::move(itemId)] = tickCount_ + ticks;
+  auto [it, _] =
+      endTicks_.insert_or_assign(std::move(itemId), tickCount_ + ticks);
+  if (onCooldownChanged)
+    onCooldownChanged(it->first, ticks);
 }
 
 void ItemCooldowns::removeCooldown(std::string_view itemId) {
   const auto it = endTicks_.find(itemId);
-  if (it != endTicks_.end())
+  if (it != endTicks_.end()) {
+    std::string removed = it->first;
     endTicks_.erase(it);
+    if (onCooldownChanged)
+      onCooldownChanged(removed, 0);
+  }
 }
 
 ServerPlayer::ServerPlayer(World &world, Vec3 pos, std::string name)
@@ -146,6 +157,29 @@ void ServerPlayer::syncDataFields() {
   entityData_.set(kDataPlayerAbsorptionId, absorptionAmount_);
 }
 
+void ServerPlayer::setSprinting(bool value) {
+  Entity::setSprinting(value);
+  auto &speedAttr = attributes_.ensure(AttributeId::MovementSpeed);
+  if (value) {
+    speedAttr.addOrUpdateTransientModifier(AttributeModifier{
+        "minecraft:sprinting", 0.3, AttributeOp::AddMultipliedTotal});
+  } else {
+    speedAttr.removeModifier("minecraft:sprinting");
+  }
+  setSpeed(static_cast<float>(speedAttr.getValue()));
+}
+
+void ServerPlayer::stopSleeping(World &world) {
+  sleepCounter = 0;
+  LivingEntity::stopSleeping(world);
+  if (isShiftKeyDown()) {
+    setPose(Pose::Crouching);
+    refreshDimensions(world);
+  }
+  if (onStopSleeping)
+    onStopSleeping();
+}
+
 void ServerPlayer::stopSleeping() {
   sleepCounter = 0;
   LivingEntity::stopSleeping();
@@ -153,6 +187,8 @@ void ServerPlayer::stopSleeping() {
     setPose(Pose::Crouching);
     refreshDimensions();
   }
+  if (onStopSleeping)
+    onStopSleeping();
 }
 
 bool ServerPlayer::sleepInBedAt(World &world, Pos bedPos) {
@@ -161,22 +197,111 @@ bool ServerPlayer::sleepInBedAt(World &world, Pos bedPos) {
   const BlockState state = world.getBlock(bedPos);
   if (!isBedBlock(state))
     return false;
-  lastWorld_ = &world;
-  setSleepingPos(bedPos);
+  LivingEntity::startSleeping(world, bedPos);
   // 对应 ServerPlayer.startSleeping：resetStat(TIME_SINCE_REST)。
   timeSinceRest = 0;
-  setPose(Pose::Sleeping);
-  refreshDimensions();
-  setPos({bedPos.x + 0.5, bedPos.y + 0.6875, bedPos.z + 0.5});
-  deltaMovement = {};
   sleepCounter = 0;
   return true;
 }
 
 void ServerPlayer::setItemSlot(EquipmentSlot slot, ItemStack stack) {
   LivingEntity::setItemSlot(slot, std::move(stack));
+  const ItemStack &stored = equipment_[static_cast<std::size_t>(slot)];
+  if (slot == EquipmentSlot::MainHand) {
+    auto &attackSpeed = attributes_.ensure(AttributeId::AttackSpeed);
+    if (!stored.empty() && stored.item() &&
+        stored.item()->attackSpeedModifier() != 0.0f) {
+      attackSpeed.addOrUpdateTransientModifier(AttributeModifier{
+          "minecraft:base_attack_speed",
+          static_cast<double>(stored.item()->attackSpeedModifier()),
+          AttributeOp::AddValue});
+    } else {
+      attackSpeed.removeModifier("minecraft:base_attack_speed");
+    }
+  }
   if (onEquipmentChanged)
-    onEquipmentChanged(slot, equipment_[static_cast<std::size_t>(slot)]);
+    onEquipmentChanged(slot, stored);
+}
+
+float ServerPlayer::getCurrentItemAttackStrengthDelay() const noexcept {
+  const double speed = attributes_.getValue(AttributeId::AttackSpeed);
+  if (speed <= 0.0)
+    return 20.0f;
+  return static_cast<float>(1.0 / speed * 20.0);
+}
+
+float ServerPlayer::getAttackStrengthScale(float adjustTicks) const noexcept {
+  const float delay = getCurrentItemAttackStrengthDelay();
+  if (delay <= 0.0f)
+    return 1.0f;
+  return std::clamp(
+      (static_cast<float>(attackStrengthTicker) + adjustTicks) / delay, 0.0f,
+      1.0f);
+}
+
+bool ServerPlayer::canGlideWithChest() const {
+  const ItemStack &chest = getItemBySlot(EquipmentSlot::Chest);
+  if (chest.empty() || !chest.item() || !chest.item()->glider())
+    return false;
+  if (chest.isDamageableItem() && chest.damageValue() >= chest.maxDamage() - 1)
+    return false;
+  return true;
+}
+
+bool ServerPlayer::tryToStartFallFlying(World &world) {
+  if (onGround || isFallFlying() || isInWater(world) ||
+      hasEffect(MobEffectId::Levitation) || !canGlideWithChest()) {
+    return false;
+  }
+  setSharedFlag(kFlagFallFlying, true);
+  setPose(Pose::FallFlying);
+  refreshDimensions(world);
+  return true;
+}
+
+void ServerPlayer::stopFallFlying(World &world) {
+  if (!isFallFlying() && pose() != Pose::FallFlying)
+    return;
+  setSharedFlag(kFlagFallFlying, false);
+  if (!isSleeping()) {
+    setPose(isShiftKeyDown() ? Pose::Crouching : Pose::Standing);
+    refreshDimensions(world);
+  }
+}
+
+void ServerPlayer::resetForRespawn(Vec3 spawnPos, float newYaw,
+                                   float newPitch) {
+  dead_ = false;
+  deathTime = 0;
+  setHealth(maxHealth());
+  setAbsorptionAmount(0.0f);
+  foodData = PlayerFoodData{};
+  removeAllEffects();
+  clearFire();
+  resetFallDistance();
+  setPortalCooldown(0);
+  clearPortalProcess();
+  flying = false;
+  setSprinting(false);
+  setSharedFlag(kFlagFallFlying, false);
+  stopSleeping();
+  invulnerableTime = 60;
+  hurtTime = 0;
+  hurtDuration = 0;
+  lastHurt = 0.0f;
+  attackStrengthTicker = 0;
+  setPos(spawnPos);
+  oldPosition = spawnPos;
+  yaw = newYaw;
+  pitch = newPitch;
+  setYHeadRot(newYaw);
+  yHeadRotO = newYaw;
+  yBodyRot = newYaw;
+  yBodyRotO = newYaw;
+  setDeltaMovement({});
+  ++motionRevision;
+  setPose(Pose::Standing);
+  refreshDimensions();
 }
 
 int ServerPlayer::getXpNeededForNextLevel() const noexcept {
@@ -259,6 +384,33 @@ bool ServerPlayer::hurtServer(World &world, const DamageSource &source,
   return LivingEntity::hurtServer(world, source, amount);
 }
 
+bool ServerPlayer::causeFallDamage(World &world, double distance,
+                                   float damageMultiplier, DamageKind kind) {
+  if (creative || spectator || flying ||
+      hasEffect(MobEffectId::SlowFalling)) {
+    return false;
+  }
+  return LivingEntity::causeFallDamage(world, distance, damageMultiplier, kind);
+}
+
+void ServerPlayer::die(World &world, const DamageSource &source) {
+  if (dead_)
+    return;
+  LivingEntity::die(world, source);
+  clearFire();
+  stopFallFlying(world);
+  setSprinting(false);
+  if (isSleeping())
+    stopSleeping(world);
+  if (onDied)
+    onDied(source);
+}
+
+void ServerPlayer::tickDeath(World &) {
+  if (deathTime < 20)
+    ++deathTime;
+}
+
 void ServerPlayer::hurtArmor(const DamageSource &source, float damage) {
   (void)source;
   if (damage <= 0.0f || creative || spectator)
@@ -317,6 +469,8 @@ void ServerPlayer::touchNearbyEntities(World &world) {
 void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
                                        float newPitch, bool onGroundNow) {
   const Vec3 prev = position;
+  const double dy = pos.y - prev.y;
+  const double horizDist = std::hypot(pos.x - prev.x, pos.z - prev.z);
   oldPosition = prev;
   yaw = newYaw;
   pitch = newPitch;
@@ -326,12 +480,36 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   }
   setPos(pos);
   world.synchronizeEntityAfterMove(*this, prev);
-  if (isShiftKeyDown() && !isSleeping()) {
+  if (isSprinting() && onGroundNow && horizDist > 0.0 && !creative &&
+      !spectator && !flying) {
+    foodData.addExhaustion(0.1f * static_cast<float>(horizDist));
+  }
+  if (isFallFlying() && (onGroundNow || isInWater(world))) {
+    stopFallFlying(world);
+  }
+  if (creative || spectator || flying || isInWater(world) || isInLava(world) ||
+      onClimbable(world) || hasEffect(MobEffectId::SlowFalling)) {
+    resetFallDistance();
+  } else {
+    if (!onGroundNow && dy < 0.0) {
+      fallDistance += -dy;
+    }
+    if (onGroundNow) {
+      if (fallDistance > 0.0) {
+        causeFallDamage(world, fallDistance, 1.0f, DamageKind::Fall);
+      }
+      resetFallDistance();
+    }
+  }
+  if (isFallFlying()) {
+    setPose(Pose::FallFlying);
+    refreshDimensions(world);
+  } else if (isShiftKeyDown() && !isSleeping()) {
     setPose(Pose::Crouching);
-    refreshDimensions();
+    refreshDimensions(world);
   } else if (!isSleeping()) {
     setPose(Pose::Standing);
-    refreshDimensions();
+    refreshDimensions(world);
   }
   applyEffectsFromBlocks(world, prev, pos);
   updateLocationEnchantments(world);
@@ -339,6 +517,7 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
 }
 
 void ServerPlayer::tick(World &world) {
+  ++attackStrengthTicker;
   if (invulnerableTime > 0)
     --invulnerableTime;
   if (takeXpDelay > 0)
@@ -346,7 +525,16 @@ void ServerPlayer::tick(World &world) {
   cooldowns.tick();
 
   baseTick(world);
-  if (!creative && !spectator && isAlive())
+  if (!isAlive())
+    return;
+  if (isSprinting() &&
+      ((!creative && !spectator && !foodData.hasEnoughFood()) || isSleeping())) {
+    setSprinting(false);
+  }
+  if (isFallFlying() && (onGround || isInWater(world) || !canGlideWithChest())) {
+    stopFallFlying(world);
+  }
+  if (!creative && !spectator)
     foodData.tick(world, *this);
 
   if (!isSleeping())
