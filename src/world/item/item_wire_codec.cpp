@@ -459,6 +459,32 @@ bool decodeComponentPatch(Reader &in, const Registry &registry, bool delimited,
                                   hasUnsupportedComponent, 0);
 }
 
+ItemStack readItemStack(Reader &in, const Registry &registry) {
+  const int count = in.varInt();
+  if (count <= 0)
+    return ItemStack{};
+  const int itemId = in.varInt();
+  ItemStack item = itemStack(registry.itemName(itemId), count);
+  ItemComponentData compData;
+  // 与 `writeComponentPatch` 对称：组件载荷不定长，因此 delimited=false。
+  // 返回 false 表示载荷无法完整解析（未知组件/越界），此时读取位置已不可信。
+  if (!decodeComponentPatch(in, registry, /*delimited=*/false, compData))
+    throw ProtocolError("unsupported item components");
+  if (!compData.empty())
+    item = withItemComponents(std::move(item), std::move(compData));
+  return item;
+}
+
+codec::CodecResult<ItemStack>
+StreamCodec<ItemStack>::read(Reader &in, const Registry &registry) {
+  try {
+    return codec::CodecResult<ItemStack>::ok(readItemStack(in, registry));
+  } catch (const ProtocolError &e) {
+    return codec::CodecResult<ItemStack>::fail(codec::CodecErrorCode::Corrupt,
+                                               e.what());
+  }
+}
+
 void skipHashedStack(Reader &in) {
   if (!in.bool_())
     return;

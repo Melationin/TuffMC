@@ -53,6 +53,7 @@ add_library(redstone_core
   src/world/block/blocks.cpp
   src/world/block/block_tags.cpp
   src/world/item/items.cpp
+  src/world/item/item_nbt_codec.cpp
   src/world/item/item_tags.cpp
   src/world/item/item_use.cpp
   src/world/item/enchantment.cpp

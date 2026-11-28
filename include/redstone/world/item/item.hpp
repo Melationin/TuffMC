@@ -3,6 +3,7 @@
 // Item 注册表索引、方块-物品映射、工具挖掘/掉落评估及 ItemStack NBT 编解码接口。
 #include "redstone/world/block/block.hpp"
 #include "redstone/world/entity/mob_effects.hpp"
+#include "redstone/world/item/item_nbt_codec.hpp"
 #include "redstone/world/item/item_stack.hpp"
 #include "redstone/core/nbt.hpp"
 #include <cstdint>
@@ -371,9 +372,5 @@ ItemStack withItemBlockState(ItemStack stack,
 ItemStack withItemEnchantment(ItemStack stack, std::string enchantmentId,
                               int level);
 ItemStack withItemComponents(ItemStack stack, ItemComponentData data);
-
-/// 原版 26.1 ItemStack NBT 编解码（包含 `"components"` 复合标签），用于容器持久化与存档交互。
-nbt::Tag encodeItemStackNbt(const ItemStack &stack, bool modernLowercase = true);
-std::optional<ItemStack> decodeItemStackNbt(const nbt::Tag &tag);
 
 } // namespace redstone

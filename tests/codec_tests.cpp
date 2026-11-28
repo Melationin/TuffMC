@@ -1,4 +1,5 @@
 #include "redstone/core/codec.hpp"
+#include "redstone/world/item/item.hpp"
 
 #include <cassert>
 #include <concepts>
@@ -479,6 +480,273 @@ void testNbtCodableContract() {
   assert(outOfRangeResult.code() == codec::CodecErrorCode::InvalidValue);
 }
 
+// ---- 1.3 第 5 组：领域类型 ItemStack / MobEffectInstance 的 NbtCodec 往返 ----
+
+void testItemStackNbtCodec() {
+  static_assert(codec::NbtCodable<ItemStack>);
+  static_assert(codec::NbtCodable<MobEffectInstance>);
+
+  // 空栈编码为**空** Compound（没有 id / count），因此不再满足 decode 的最低契约：
+  // 「空标签」按计划归为 InvalidType，既有 decodeItemStackNbt 也随之返回 nullopt。
+  const nbt::Tag emptyTag = codec::encodeNbt(ItemStack{});
+  assert(emptyTag.type == 10);
+  assert(emptyTag.compound.empty());
+  const auto emptyDecoded = codec::decodeNbt<ItemStack>(emptyTag);
+  assert(!emptyDecoded.hasValue());
+  assert(emptyDecoded.code() == codec::CodecErrorCode::InvalidType);
+  assert(!decodeItemStackNbt(emptyTag).has_value());
+
+  // 26.1 键名/类型：id(String) + count(Int) + components(Compound)。
+  ItemStack plain = itemStack("minecraft:diamond_pickaxe", 1);
+  const nbt::Tag plainTag = codec::encodeNbt(plain);
+  assert(plainTag.compound.at("id").type == 8);
+  assert(plainTag.compound.at("id").text == "minecraft:diamond_pickaxe");
+  assert(plainTag.compound.at("count").type == 3);
+  assert(plainTag.compound.at("count").number == 1);
+  assert(nbt_util::getField(plainTag, "components") == nullptr);
+
+  // 旧存档口径：Count(Byte) 键。
+  const nbt::Tag legacyTag = codec::encodeNbt(plain, ItemStackNbtOptions{false});
+  assert(legacyTag.compound.at("Count").type == 1);
+  assert(nbt_util::getField(legacyTag, "count") == nullptr);
+  const auto legacyDecoded = codec::decodeNbt<ItemStack>(legacyTag);
+  assert(legacyDecoded.hasValue());
+  assert(legacyDecoded.value() == plain);
+
+  // --- 耐久 + 附魔 + 自定义名往返 ---
+  ItemStack pick = withItemCustomName(
+      withItemDamage(itemStack("minecraft:diamond_pickaxe", 1), 42), "Miner");
+  pick = withItemEnchantment(pick, "minecraft:efficiency", 5);
+  pick = withItemEnchantment(pick, "minecraft:unbreaking", 3);
+  const nbt::Tag pickTag = codec::encodeNbt(pick);
+  const nbt::Tag &pickComp = pickTag.compound.at("components");
+  assert(pickComp.type == 10);
+  assert(pickComp.compound.at("minecraft:damage").type == 3);
+  assert(pickComp.compound.at("minecraft:damage").number == 42);
+  assert(pickComp.compound.at("minecraft:custom_name").text == "Miner");
+  const nbt::Tag &enchants = pickComp.compound.at("minecraft:enchantments");
+  assert(enchants.type == 10);
+  assert(enchants.compound.at("minecraft:efficiency").number == 5);
+  assert(enchants.compound.at("minecraft:unbreaking").number == 3);
+  const auto pickDecoded = codec::decodeNbt<ItemStack>(pickTag);
+  assert(pickDecoded.hasValue());
+  assert(pickDecoded.value() == pick);
+  assert(pickDecoded.value().damageValue() == 42);
+  assert(pickDecoded.value().enchantmentLevel("minecraft:efficiency") == 5);
+
+  // --- 药水内容（含递归 hidden_effect）往返 ---
+  ItemComponentData potionComp;
+  potionComp.potionId = "minecraft:healing";
+  potionComp.potionCustomColor = 0x123456;
+  potionComp.potionCustomName = "custom_elixir";
+  MobEffectInstance hidden(MobEffectId::Speed, 200, 0, true, false, false);
+  MobEffectInstance top(MobEffectId::Speed, 100, 1, false, true, true);
+  top.hiddenEffect = std::make_unique<MobEffectInstance>(hidden);
+  potionComp.potionCustomEffects.push_back(std::move(top));
+  ItemStack potion =
+      withItemComponents(itemStack("minecraft:potion", 1), potionComp);
+  const nbt::Tag potionTag = codec::encodeNbt(potion);
+  const nbt::Tag &contents =
+      potionTag.compound.at("components").compound.at("minecraft:potion_contents");
+  assert(contents.type == 10);
+  assert(contents.compound.at("potion").text == "minecraft:healing");
+  assert(contents.compound.at("custom_color").number == 0x123456);
+  assert(contents.compound.at("custom_name").text == "custom_elixir");
+  const nbt::Tag &effects = contents.compound.at("custom_effects");
+  assert(effects.type == 9 && effects.listElementType == 10);
+  assert(effects.list.size() == 1);
+  assert(effects.list[0].compound.at("id").text == "minecraft:speed");
+  assert(effects.list[0].compound.at("amplifier").type == 1);
+  const auto potionDecoded = codec::decodeNbt<ItemStack>(potionTag);
+  assert(potionDecoded.hasValue());
+  assert(potionDecoded.value() == potion);
+  const auto &decodedEffects =
+      potionDecoded.value().components->potionCustomEffects;
+  assert(decodedEffects.size() == 1);
+  assert(decodedEffects[0].hiddenEffect != nullptr);
+  assert(decodedEffects[0].hiddenEffect->duration == 200);
+  assert(decodedEffects[0].hiddenEffect->ambient);
+  assert(!decodedEffects[0].hiddenEffect->visible);
+  assert(!decodedEffects[0].hiddenEffect->showIcon);
+
+  // --- 潜影盒容器（含嵌套物品与其自身组件）往返 ---
+  ItemComponentData boxComp;
+  boxComp.containerItems.resize(3);
+  boxComp.containerItems[0] = itemStack("minecraft:diamond", 12);
+  boxComp.containerItems[2] = withItemCustomName(
+      withItemDamage(itemStack("minecraft:iron_sword", 1), 7), "Blade");
+  ItemStack shulker =
+      withItemComponents(itemStack("minecraft:shulker_box", 1), boxComp);
+  const nbt::Tag shulkerTag = codec::encodeNbt(shulker);
+  const nbt::Tag &container =
+      shulkerTag.compound.at("components").compound.at("minecraft:container");
+  assert(container.type == 9 && container.listElementType == 10);
+  // 空槽位（index 1）不写入，只有两个条目。
+  assert(container.list.size() == 2);
+  assert(container.list[0].compound.at("slot").number == 0);
+  assert(container.list[0].compound.at("item").compound.at("count").number == 12);
+  assert(container.list[1].compound.at("slot").number == 2);
+  const auto shulkerDecoded = codec::decodeNbt<ItemStack>(shulkerTag);
+  assert(shulkerDecoded.hasValue());
+  assert(shulkerDecoded.value() == shulker);
+  const auto &slots = shulkerDecoded.value().components->containerItems;
+  assert(slots.size() == 3);
+  assert(slots[0].is("minecraft:diamond") && slots[0].count == 12);
+  assert(slots[1].empty());
+  assert(slots[2].components->customName == "Blade");
+  assert(slots[2].components->damage == 7);
+
+  // --- 未知组件原样保留并回写（不丢失 26.1 未来组件） ---
+  ItemComponentData extra;
+  nbt::Tag future = nbt_util::compoundTag();
+  nbt_util::putTag(future, "level", nbt_util::int32Tag(9));
+  extra.extraComponents.emplace("minecraft:future_component", future);
+  ItemStack withExtra =
+      withItemComponents(itemStack("minecraft:stone", 4), extra);
+  const auto extraDecoded = codec::decodeNbt<ItemStack>(codec::encodeNbt(withExtra));
+  assert(extraDecoded.hasValue());
+  assert(extraDecoded.value().components->extraComponents.size() == 1);
+  const nbt::Tag reencoded = codec::encodeNbt(extraDecoded.value());
+  const nbt::Tag &rewritten =
+      reencoded.compound.at("components").compound.at("minecraft:future_component");
+  assert(rewritten.compound.at("level").number == 9);
+
+  // --- 错误语义：非 Compound / 缺 id / 空 id ---
+  const auto notCompound = codec::decodeNbt<ItemStack>(nbt_util::strTag("nope"));
+  assert(!notCompound.hasValue());
+  assert(notCompound.code() == codec::CodecErrorCode::InvalidType);
+  const nbt::Tag listRoot = [] {
+    nbt::Tag t;
+    t.type = 9;
+    t.listElementType = 10;
+    return t;
+  }();
+  assert(codec::decodeNbt<ItemStack>(listRoot).code() ==
+         codec::CodecErrorCode::InvalidType);
+
+  nbt::Tag noId = nbt_util::compoundTag();
+  nbt_util::putTag(noId, "count", nbt_util::int32Tag(1));
+  const auto missingId = codec::decodeNbt<ItemStack>(noId);
+  assert(!missingId.hasValue());
+  assert(missingId.code() == codec::CodecErrorCode::Missing);
+  assert(!missingId.error().message.empty());
+
+  nbt::Tag nonStringId = nbt_util::compoundTag();
+  nbt_util::putTag(nonStringId, "id", nbt_util::int32Tag(3));
+  assert(codec::decodeNbt<ItemStack>(nonStringId).code() ==
+         codec::CodecErrorCode::InvalidType);
+
+  nbt::Tag emptyId = nbt_util::compoundTag();
+  nbt_util::putTag(emptyId, "id", nbt_util::strTag(""));
+  assert(codec::decodeNbt<ItemStack>(emptyId).code() ==
+         codec::CodecErrorCode::InvalidValue);
+
+  // --- 既有语义：count <= 0 得到空栈；未知 id 得到空栈 ---
+  nbt::Tag zeroCount = nbt_util::compoundTag();
+  nbt_util::putTag(zeroCount, "id", nbt_util::strTag("minecraft:stone"));
+  nbt_util::putTag(zeroCount, "count", nbt_util::int32Tag(0));
+  const auto zeroDecoded = codec::decodeNbt<ItemStack>(zeroCount);
+  assert(zeroDecoded.hasValue());
+  assert(zeroDecoded.value().empty());
+
+  nbt::Tag unknownId = nbt_util::compoundTag();
+  nbt_util::putTag(unknownId, "id", nbt_util::strTag("minecraft:no_such_item"));
+  nbt_util::putTag(unknownId, "count", nbt_util::int32Tag(1));
+  const auto unknownDecoded = codec::decodeNbt<ItemStack>(unknownId);
+  assert(unknownDecoded.hasValue());
+  assert(unknownDecoded.value().empty());
+
+  // 默认 count 缺省为 1。
+  nbt::Tag noCount = nbt_util::compoundTag();
+  nbt_util::putTag(noCount, "id", nbt_util::strTag("minecraft:stone"));
+  const auto noCountDecoded = codec::decodeNbt<ItemStack>(noCount);
+  assert(noCountDecoded.hasValue());
+  assert(noCountDecoded.value().is("minecraft:stone"));
+  assert(noCountDecoded.value().count == 1);
+
+  // --- 兼容入口与 NbtCodec 完全一致 ---
+  assert(nbt_util::tagsEqual(encodeItemStackNbt(pick, true),
+                             codec::NbtCodec<ItemStack>::encode(pick)));
+  assert(nbt_util::tagsEqual(encodeItemStackNbt(plain, false), legacyTag));
+  assert(decodeItemStackNbt(pickTag).has_value());
+  assert(*decodeItemStackNbt(pickTag) == pick);
+  assert(!decodeItemStackNbt(nbt_util::strTag("nope")).has_value());
+
+  // 编码后再写盘、解析，仍语义等值（保持 compoundOrder 与键类型）。
+  const nbt::RootTag root{std::string{"stack"}, codec::encodeNbt(shulker)};
+  const nbt::RootTag reparsed = nbt::parseRoot(nbt::writeRoot(root));
+  assert(nbt_util::tagsEqual(reparsed.value, codec::encodeNbt(shulker)));
+  const auto fromBinary = codec::decodeNbt<ItemStack>(reparsed.value);
+  assert(fromBinary.hasValue());
+  assert(fromBinary.value() == shulker);
+
+  // --- MobEffectInstance 独立编解码 ---
+  MobEffectInstance solo(MobEffectId::Regeneration, 600, 2, true, true, false);
+  solo.hiddenEffect =
+      std::make_unique<MobEffectInstance>(MobEffectId::Regeneration, 300, 1);
+  const nbt::Tag soloTag = codec::encodeNbt(solo);
+  assert(soloTag.compound.at("id").text == "minecraft:regeneration");
+  assert(soloTag.compound.at("duration").type == 3);
+  assert(soloTag.compound.at("duration").number == 600);
+  assert(soloTag.compound.at("amplifier").type == 1);
+  assert(soloTag.compound.at("show_icon").number == 0);
+  const auto soloDecoded = codec::decodeNbt<MobEffectInstance>(soloTag);
+  assert(soloDecoded.hasValue());
+  assert(soloDecoded.value() == solo);
+
+  // 缺省值：无 amplifier / duration / ambient / show_particles / show_icon。
+  nbt::Tag minimalEffect = nbt_util::compoundTag();
+  nbt_util::putTag(minimalEffect, "id", nbt_util::strTag("minecraft:speed"));
+  const auto minimalDecoded = codec::decodeNbt<MobEffectInstance>(minimalEffect);
+  assert(minimalDecoded.hasValue());
+  assert(minimalDecoded.value().effect == MobEffectId::Speed);
+  assert(minimalDecoded.value().duration == 0);
+  assert(minimalDecoded.value().amplifier == 0);
+  assert(!minimalDecoded.value().ambient);
+  assert(minimalDecoded.value().visible);
+  assert(minimalDecoded.value().showIcon);
+
+  // 错误语义：非 Compound / 缺 id / 未知 id / 隐藏效果损坏。
+  assert(codec::decodeNbt<MobEffectInstance>(nbt_util::strTag("x")).code() ==
+         codec::CodecErrorCode::InvalidType);
+  const auto missingEffectId =
+      codec::decodeNbt<MobEffectInstance>(nbt_util::compoundTag());
+  assert(!missingEffectId.hasValue());
+  assert(missingEffectId.code() == codec::CodecErrorCode::Missing);
+  nbt::Tag unknownEffect = nbt_util::compoundTag();
+  nbt_util::putTag(unknownEffect, "id", nbt_util::strTag("minecraft:no_effect"));
+  assert(codec::decodeNbt<MobEffectInstance>(unknownEffect).code() ==
+         codec::CodecErrorCode::InvalidValue);
+  // 嵌套 hidden_effect 损坏时只丢弃嵌套效果（保持迁移前的解码语义）。
+  nbt::Tag brokenHidden = nbt_util::compoundTag();
+  nbt_util::putTag(brokenHidden, "id", nbt_util::strTag("minecraft:speed"));
+  nbt_util::putTag(brokenHidden, "hidden_effect", nbt_util::strTag("bad"));
+  const auto brokenHiddenDecoded = codec::decodeNbt<MobEffectInstance>(brokenHidden);
+  assert(brokenHiddenDecoded.hasValue());
+  assert(brokenHiddenDecoded.value().effect == MobEffectId::Speed);
+  assert(brokenHiddenDecoded.value().hiddenEffect == nullptr);
+
+  // 同一语义也适用于物品组件内的 custom_effects。
+  nbt::Tag pot = nbt_util::compoundTag();
+  nbt::Tag effList;
+  effList.type = 9;
+  effList.listElementType = 10;
+  effList.list.push_back(brokenHidden);
+  nbt_util::putTag(pot, "custom_effects", std::move(effList));
+  nbt::Tag stackTag = nbt_util::compoundTag();
+  nbt_util::putTag(stackTag, "id", nbt_util::strTag("minecraft:potion"));
+  nbt_util::putTag(stackTag, "count", nbt_util::int32Tag(1));
+  nbt::Tag compTag = nbt_util::compoundTag();
+  nbt_util::putTag(compTag, "minecraft:potion_contents", std::move(pot));
+  nbt_util::putTag(stackTag, "components", std::move(compTag));
+  const auto lenientPotion = codec::decodeNbt<ItemStack>(stackTag);
+  assert(lenientPotion.hasValue());
+  assert(lenientPotion.value().components != nullptr);
+  assert(lenientPotion.value().components->potionCustomEffects.size() == 1);
+  assert(lenientPotion.value().components->potionCustomEffects[0].hiddenEffect ==
+         nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -491,6 +759,7 @@ int main() {
   testTagsEqualArraysAndUnmodeled();
   testNbtUtilAccessors();
   testNbtCodableContract();
+  testItemStackNbtCodec();
   std::cout << "codec_tests passed\n";
   return 0;
 }

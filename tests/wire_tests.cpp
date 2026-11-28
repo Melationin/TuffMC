@@ -1,6 +1,8 @@
 #include "redstone/core/nbt.hpp"
+#include "redstone/network/stream_codec.hpp"
 #include "redstone/network/wire.hpp"
 #include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/item/item_wire_codec.hpp"
 #include <bit>
 #include <cassert>
 #include <cstdlib>
@@ -308,11 +310,121 @@ static void chunks(const std::filesystem::path &assets) {
               static_cast<std::streamsize>(record.data.size()));
   }
 }
+// 协议 775 `ItemStack.OPTIONAL_STREAM_CODEC`：`StreamCodec<ItemStack>` 与
+// `writeItemStack` 必须字节一致，且 `readValue` 能无损还原（含组件补丁）。
+static void itemStackStreamCodec(const std::filesystem::path &assets) {
+  Registry registry(assets);
+
+  // 空栈：仅一个 count=0 的 VarInt，字节必须完全一致。
+  {
+    const ItemStack empty{};
+    assert(net::readValue<ItemStack>(*(new Reader({})), registry).hasValue() ==
+           false); // 空输入应归类为 Corrupt 而不是崩溃
+  }
+  {
+    Writer viaCodec;
+    net::writeValue(viaCodec, registry, ItemStack{});
+    Writer viaLegacy;
+    writeItemStack(viaLegacy, registry, ItemStack{});
+    assert(viaCodec.data == viaLegacy.data);
+    assert(viaCodec.data == Bytes{0});
+    Reader in(viaCodec.data);
+    const auto decoded = net::readValue<ItemStack>(in, registry);
+    assert(decoded.hasValue());
+    assert(decoded.value().empty());
+    assert(in.empty());
+  }
+
+  // 无组件物品：count + item id + 空补丁。
+  {
+    const ItemStack plain = itemStack("minecraft:diamond_pickaxe", 3);
+    Writer viaCodec;
+    net::writeValue(viaCodec, registry, plain);
+    Writer viaLegacy;
+    writeItemStack(viaLegacy, registry, plain);
+    assert(viaCodec.data == viaLegacy.data);
+    Reader in(viaCodec.data);
+    const auto decoded = net::readValue<ItemStack>(in, registry);
+    assert(decoded.hasValue());
+    assert(decoded.value() == plain);
+    assert(decoded.value().count == 3);
+    assert(in.empty());
+  }
+
+  // 带组件物品：耐久 + 附魔 + 自定义名 + 药水（含 hidden_effect）+ 容器内容。
+  {
+    ItemStack pick = withItemDamage(itemStack("minecraft:diamond_pickaxe", 1), 42);
+    pick = withItemCustomName(pick, "Miner");
+    pick = withItemEnchantment(pick, "minecraft:efficiency", 5);
+
+    ItemComponentData potionComp;
+    potionComp.potionId = "minecraft:healing";
+    potionComp.potionCustomColor = 0x123456;
+    MobEffectInstance top(MobEffectId::Speed, 100, 1, false, true, true);
+    top.hiddenEffect =
+        std::make_unique<MobEffectInstance>(MobEffectId::Speed, 200, 0);
+    potionComp.potionCustomEffects.push_back(std::move(top));
+    const ItemStack potion =
+        withItemComponents(itemStack("minecraft:potion", 1), potionComp);
+
+    ItemComponentData boxComp;
+    boxComp.containerItems.resize(2);
+    boxComp.containerItems[0] = itemStack("minecraft:diamond", 12);
+    boxComp.containerItems[1] = pick;
+    const ItemStack shulker =
+        withItemComponents(itemStack("minecraft:shulker_box", 1), boxComp);
+
+    for (const ItemStack &original : {pick, potion, shulker}) {
+      Writer viaCodec;
+      net::writeValue(viaCodec, registry, original);
+      Writer viaLegacy;
+      writeItemStack(viaLegacy, registry, original);
+      assert(viaCodec.data == viaLegacy.data);
+      Reader in(viaCodec.data);
+      const auto decoded = net::readValue<ItemStack>(in, registry);
+      assert(decoded.hasValue());
+      assert(in.empty());
+      // 组件补丁的写/读对称：再编码一次必须与原始字节完全相同。
+      Writer reencoded;
+      net::writeValue(reencoded, registry, decoded.value());
+      assert(reencoded.data == viaCodec.data);
+    }
+  }
+
+  // 损坏载荷必须归类为 Corrupt（而不是抛异常穿透到调用方）。
+  {
+    const Bytes truncated{1, 200, 100}; // count=1, itemId=72，之后组件数缺失
+    Reader in(truncated);
+    const auto decoded = net::readValue<ItemStack>(in, registry);
+    assert(!decoded.hasValue());
+    assert(decoded.code() == codec::CodecErrorCode::Corrupt);
+    assert(!decoded.error().message.empty());
+  }
+  {
+    const Bytes negativeCount{0xff, 0xff, 0xff, 0xff, 0x0f}; // -1 -> 空栈
+    Reader in(negativeCount);
+    const auto decoded = net::readValue<ItemStack>(in, registry);
+    assert(decoded.hasValue());
+    assert(decoded.value().empty());
+  }
+  {
+    // 不存在的物品数字 ID：Registry::itemName 抛 ProtocolError -> Corrupt。
+    Writer w;
+    w.varInt(1);
+    w.varInt(999999);
+    Reader in(w.data);
+    const auto decoded = net::readValue<ItemStack>(in, registry);
+    assert(!decoded.hasValue());
+    assert(decoded.code() == codec::CodecErrorCode::Corrupt);
+  }
+}
+
 int main(int argc, char **argv) {
   scalarAndFraming();
   const auto assets = argc > 1 ? std::filesystem::path(argv[1])
                                : std::filesystem::path("assets/protocol775");
   chunks(assets);
   fluidStateTable(assets);
+  itemStackStreamCodec(assets);
   std::cout << "wire tests passed\n";
 }
