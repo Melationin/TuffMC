@@ -747,6 +747,306 @@ void testItemStackNbtCodec() {
          nullptr);
 }
 
+// ---- 1.4 Phase 3：15 个已建模组件的 NBT 描述表整体往返 ----
+
+// 构造含**全部 15 个组件 + 1 个未知 extraComponents** 的物品栈，验证静态描述表
+// (`kComponentNbtTable`) 的往返不丢字段，且组件写盘顺序与重构前逐字节一致。
+void testAllComponentsNbtRoundTrip() {
+  MobEffectInstance hidden(MobEffectId::Speed, 200, 0, true, false, false);
+  MobEffectInstance top(MobEffectId::Speed, 100, 1, false, true, true);
+  top.hiddenEffect = std::make_unique<MobEffectInstance>(hidden);
+
+  ItemComponentData comp;
+  comp.maxStackSize = 16;                                        // 1
+  comp.maxDamage = 250;                                          // 2
+  comp.damage = 7;                                               // 3
+  comp.unbreakable = true;                                       // 4
+  comp.customName = "All Components";                            // 6
+  comp.itemName = "All Components Item Name";                    // 9
+  comp.enchantments = {{"minecraft:efficiency", 5},
+                       {"minecraft:unbreaking", 3}};             // 13
+  comp.repairCost = 12;                                          // 19
+  comp.storedEnchantments = {{"minecraft:sharpness", 4},
+                             {"minecraft:mending", 1}};          // 42
+  comp.dyedColor = 0x12345678u;                                  // 44
+  comp.chargedProjectiles.push_back(itemStack("minecraft:arrow", 64));
+  comp.chargedProjectiles.push_back(
+      itemStack("minecraft:spectral_arrow", 1));                 // 49
+  comp.potionId = "minecraft:healing";                           // 51
+  comp.potionCustomColor = 0x0A0B0C;
+  comp.potionCustomName = "all_components_brew";
+  comp.potionCustomEffects.push_back(top);
+  comp.potionCustomEffects.push_back(
+      MobEffectInstance(MobEffectId::Regeneration, 600, 2, true, true, false));
+  // 空槽位不写盘，因此槽位列表以最后一个非空槽位结尾（中间空槽位照常保留）。
+  comp.containerItems.resize(3);                                 // 75
+  comp.containerItems[0] = itemStack("minecraft:diamond", 12);
+  comp.containerItems[2] = withItemCustomName(
+      withItemDamage(itemStack("minecraft:iron_sword", 1), 7), "Blade");
+  comp.bundleContents.push_back(itemStack("minecraft:stone", 3));   // // TODO Wire
+  comp.bundleContents.push_back(itemStack("minecraft:dirt", 1));
+  comp.blockState = {{"facing", "north"},
+                     {"waterlogged", "true"}};                   // 76
+  nbt::Tag future = nbt_util::compoundTag();
+  nbt_util::putTag(future, "level", nbt_util::int32Tag(9));
+  nbt_util::putTag(future, "tags", nbt_util::strTag("abc"));
+  comp.extraComponents.emplace("custom:foo", future);
+
+  const ItemStack original =
+      withItemComponents(itemStack("minecraft:diamond_pickaxe", 1), comp);
+
+  // 15 个 26.1 组件键必须全部出现，且不产生重复。
+  const nbt::Tag encoded = codec::encodeNbt(original);
+  const nbt::Tag &comps = encoded.compound.at("components");
+  const std::vector<std::string_view> expectedKeys = {
+      "minecraft:max_stack_size",   "minecraft:max_damage",
+      "minecraft:damage",           "minecraft:unbreakable",
+      "minecraft:custom_name",      "minecraft:item_name",
+      "minecraft:repair_cost",      "minecraft:enchantments",
+      "minecraft:stored_enchantments", "minecraft:block_state",
+      "minecraft:potion_contents",  "minecraft:dyed_color",
+      "minecraft:container",        "minecraft:bundle_contents",
+      "minecraft:charged_projectiles"};
+  assert(expectedKeys.size() == 15);
+  for (std::string_view key : expectedKeys)
+    assert(comps.compound.count(std::string(key)) == 1);
+  // 未知组件必须原样回写。
+  assert(comps.compound.count("custom:foo") == 1);
+  assert(comps.compound.at("custom:foo").compound.at("level").number == 9);
+  // 组件写盘顺序 = 描述表物理顺序（与重构前逐字节一致），未知组件追加在末尾。
+  const std::vector<std::string> expectedOrder = [&] {
+    std::vector<std::string> order;
+    order.reserve(16);
+    for (std::string_view key : expectedKeys)
+      order.emplace_back(key);
+    order.emplace_back("custom:foo");
+    return order;
+  }();
+  assert(comps.compoundOrder == expectedOrder);
+
+  // NBT 往返：语义相等 + 每个字段逐一核对。
+  const auto decoded = codec::decodeNbt<ItemStack>(encoded);
+  assert(decoded.hasValue());
+  const ItemStack &back = decoded.value();
+  assert(back == original);
+  assert(back.components);
+  const ItemComponentData &d = *back.components;
+  assert(d.maxStackSize == 16);
+  assert(d.maxDamage == 250);
+  assert(d.damage == 7);
+  assert(d.unbreakable);
+  assert(d.customName == "All Components");
+  assert(d.itemName == "All Components Item Name");
+  assert(d.enchantments == comp.enchantments);
+  assert(d.repairCost == 12);
+  assert(d.storedEnchantments == comp.storedEnchantments);
+  assert(d.dyedColor == 0x12345678u);
+  assert(d.chargedProjectiles.size() == 2);
+  assert(d.chargedProjectiles[0].is("minecraft:arrow") &&
+         d.chargedProjectiles[0].count == 64);
+  assert(d.chargedProjectiles[1].is("minecraft:spectral_arrow"));
+  assert(d.potionId == "minecraft:healing");
+  assert(d.potionCustomColor == 0x0A0B0C);
+  assert(d.potionCustomName == "all_components_brew");
+  assert(d.potionCustomEffects.size() == 2);
+  assert(d.potionCustomEffects[0].hiddenEffect != nullptr);
+  assert(d.potionCustomEffects[0].hiddenEffect->duration == 200);
+  assert(d.containerItems.size() == 3);
+  assert(d.containerItems[0].is("minecraft:diamond"));
+  assert(d.containerItems[1].empty());
+  assert(d.containerItems[2].components->customName == "Blade");
+  assert(d.containerItems[2].components->damage == 7);
+  assert(d.bundleContents.size() == 2);
+  assert(d.bundleContents[0].is("minecraft:stone") &&
+         d.bundleContents[0].count == 3);
+  assert(d.blockState == comp.blockState);
+  assert(d.extraComponents.size() == 1);
+  assert(d.extraComponents.at("custom:foo").compound.at("level").number == 9);
+
+  // 二进制写盘再解析，仍然逐字节一致（compoundOrder 与 Tag 类型都被保留）。
+  const nbt::RootTag root{std::string{"stack"}, encoded};
+  const nbt::RootTag reparsed = nbt::parseRoot(nbt::writeRoot(root));
+  assert(reparsed.value.compound.at("components").compoundOrder ==
+         comps.compoundOrder);
+  assert(nbt_util::tagsEqual(reparsed.value, encoded));
+}
+
+// 未建模组件与「Tag 类型与该组件不匹配」的组件都必须原样落到 extraComponents，
+// 保持重构前「类型不符则走 else 分支」的宽容行为。
+void testComponentNbtTypeMismatchFallsBackToExtra() {
+  nbt::Tag comps = nbt_util::compoundTag();
+  nbt_util::putTag(comps, "minecraft:custom_name", nbt_util::int32Tag(1));
+  nbt_util::putTag(comps, "minecraft:enchantments", nbt_util::strTag("nope"));
+  nbt::Tag stackTag = nbt_util::compoundTag();
+  nbt_util::putTag(stackTag, "id", nbt_util::strTag("minecraft:stone"));
+  nbt_util::putTag(stackTag, "count", nbt_util::int32Tag(1));
+  nbt_util::putTag(stackTag, "components", std::move(comps));
+
+  const auto decoded = codec::decodeNbt<ItemStack>(stackTag);
+  assert(decoded.hasValue());
+  const ItemComponentData &d = *decoded.value().components;
+  assert(!d.customName.has_value());
+  assert(d.enchantments.empty());
+  assert(d.extraComponents.size() == 2);
+  assert(d.extraComponents.at("minecraft:custom_name").type == 3);
+  assert(d.extraComponents.at("minecraft:enchantments").type == 8);
+
+  // unbreakable 在迁移前不校验类型，任何 Tag 都置位（保持现状，不引入行为变化）。
+  nbt::Tag comps2 = nbt_util::compoundTag();
+  nbt_util::putTag(comps2, "minecraft:unbreakable", nbt_util::strTag("anything"));
+  nbt::Tag stackTag2 = nbt_util::compoundTag();
+  nbt_util::putTag(stackTag2, "id", nbt_util::strTag("minecraft:stone"));
+  nbt_util::putTag(stackTag2, "count", nbt_util::int32Tag(1));
+  nbt_util::putTag(stackTag2, "components", std::move(comps2));
+  const auto decoded2 = codec::decodeNbt<ItemStack>(stackTag2);
+  assert(decoded2.hasValue());
+  assert(decoded2.value().components->unbreakable);
+  assert(decoded2.value().components->extraComponents.empty());
+}
+
+// 旧存档的 `enchantments:{levels:{...}}` 嵌套写法必须继续被识别。
+void testLegacyNestedEnchantmentLevels() {
+  nbt::Tag levels = nbt_util::compoundTag();
+  nbt_util::putTag(levels, "efficiency", nbt_util::int32Tag(4));
+  nbt_util::putTag(levels, "unbreaking", nbt_util::shortTag(2));
+  nbt::Tag ench = nbt_util::compoundTag();
+  nbt_util::putTag(ench, "levels", levels);
+  nbt::Tag comps = nbt_util::compoundTag();
+  nbt_util::putTag(comps, "minecraft:enchantments", ench);
+
+  nbt::Tag stackTag = nbt_util::compoundTag();
+  nbt_util::putTag(stackTag, "id", nbt_util::strTag("minecraft:stone"));
+  nbt_util::putTag(stackTag, "count", nbt_util::int32Tag(1));
+  nbt_util::putTag(stackTag, "components", std::move(comps));
+
+  const auto decoded = codec::decodeNbt<ItemStack>(stackTag);
+  assert(decoded.hasValue());
+  const ItemComponentData &d = *decoded.value().components;
+  assert(d.enchantments.size() == 2);
+  assert(d.enchantments.at("minecraft:efficiency") == 4);
+  assert(d.enchantments.at("minecraft:unbreaking") == 2);
+  assert(d.extraComponents.empty());
+}
+
+// 各解码宽容分支：clamp、max(0,..)、`{rgb}` 复合色、纯字符串药水、
+// 坏效果/越界槽位/坏物品的「跳过而非整体失败」。
+void testComponentNbtLenientDecode() {
+  auto decodeWith = [](nbt::Tag comps) {
+    nbt::Tag stackTag = nbt_util::compoundTag();
+    nbt_util::putTag(stackTag, "id", nbt_util::strTag("minecraft:stone"));
+    nbt_util::putTag(stackTag, "count", nbt_util::int32Tag(1));
+    nbt_util::putTag(stackTag, "components", std::move(comps));
+    return codec::decodeNbt<ItemStack>(stackTag);
+  };
+
+  { // max_stack_size 夹到 [1, 99]
+    nbt::Tag c = nbt_util::compoundTag();
+    nbt_util::putTag(c, "minecraft:max_stack_size", nbt_util::int32Tag(500));
+    const auto r = decodeWith(std::move(c));
+    assert(r.hasValue() && r.value().components->maxStackSize == 99);
+  }
+  { // max_damage / damage 取非负
+    nbt::Tag c = nbt_util::compoundTag();
+    nbt_util::putTag(c, "minecraft:max_damage", nbt_util::int32Tag(-9));
+    nbt_util::putTag(c, "minecraft:damage", nbt_util::int32Tag(-3));
+    const auto r = decodeWith(std::move(c));
+    assert(r.hasValue() && r.value().components->maxDamage == 0);
+    assert(r.value().components->damage == 0);
+  }
+  { // dyed_color 复合 {rgb:Int}
+    nbt::Tag rgb = nbt_util::compoundTag();
+    nbt_util::putTag(rgb, "rgb", nbt_util::int32Tag(0x00FF00));
+    nbt::Tag c = nbt_util::compoundTag();
+    nbt_util::putTag(c, "minecraft:dyed_color", std::move(rgb));
+    const auto r = decodeWith(std::move(c));
+    assert(r.hasValue() && r.value().components->dyedColor == 0x00FF00u);
+  }
+  { // dyed_color 整数
+    nbt::Tag c = nbt_util::compoundTag();
+    nbt_util::putTag(c, "minecraft:dyed_color", nbt_util::int32Tag(0x0000FF));
+    const auto r = decodeWith(std::move(c));
+    assert(r.hasValue() && r.value().components->dyedColor == 0x0000FFu);
+  }
+  { // potion_contents 纯字符串老格式
+    nbt::Tag c = nbt_util::compoundTag();
+    nbt_util::putTag(c, "minecraft:potion_contents",
+                     nbt_util::strTag("minecraft:healing"));
+    const auto r = decodeWith(std::move(c));
+    assert(r.hasValue());
+    assert(r.value().components->potionId == "minecraft:healing");
+  }
+  { // custom_effects 中坏条目跳过，好条目保留
+    nbt::Tag good = nbt_util::compoundTag();
+    nbt_util::putTag(good, "id", nbt_util::strTag("minecraft:speed"));
+    nbt_util::putTag(good, "duration", nbt_util::int32Tag(50));
+    nbt::Tag broken = nbt_util::compoundTag();
+    nbt_util::putTag(broken, "id", nbt_util::strTag("minecraft:no_such_effect"));
+    nbt::Tag effects;
+    effects.type = 9;
+    effects.listElementType = 10;
+    effects.list.push_back(good);
+    effects.list.push_back(broken);
+    nbt::Tag pot = nbt_util::compoundTag();
+    nbt_util::putTag(pot, "custom_effects", std::move(effects));
+    nbt::Tag c = nbt_util::compoundTag();
+    nbt_util::putTag(c, "minecraft:potion_contents", std::move(pot));
+    const auto r = decodeWith(std::move(c));
+    assert(r.hasValue());
+    assert(r.value().components->potionCustomEffects.size() == 1);
+    assert(r.value().components->potionCustomEffects[0].duration == 50);
+  }
+  { // container 越界槽位（>255 / <0）与坏物品条目都要跳过
+    nbt::Tag list;
+    list.type = 9;
+    list.listElementType = 10;
+    for (int slot : {0, 300, -1, 2}) {
+      nbt::Tag entry = nbt_util::compoundTag();
+      nbt_util::putTag(entry, "slot", nbt_util::int32Tag(slot));
+      nbt::Tag item = nbt_util::compoundTag();
+      nbt_util::putTag(item, "id", nbt_util::strTag("minecraft:apple"));
+      nbt_util::putTag(item, "count", nbt_util::int32Tag(1));
+      nbt_util::putTag(entry, "item", std::move(item));
+      list.list.push_back(std::move(entry));
+    }
+    nbt::Tag c = nbt_util::compoundTag();
+    nbt_util::putTag(c, "minecraft:container", std::move(list));
+    const auto r = decodeWith(std::move(c));
+    assert(r.hasValue());
+    const auto &slots = r.value().components->containerItems;
+    assert(slots.size() == 3);
+    assert(slots[0].is("minecraft:apple"));
+    assert(slots[1].empty());
+    assert(slots[2].is("minecraft:apple"));
+  }
+  { // bundle_contents / charged_projectiles：条目位置保持不变，解码失败的条目留空
+    // （既有语义：`decodeStackList` 只在解码成功时 push_back，不压缩列表）。
+    nbt::Tag list;
+    list.type = 9;
+    list.listElementType = 10;
+    nbt::Tag bad = nbt_util::compoundTag();
+    nbt_util::putTag(bad, "id", nbt_util::strTag("minecraft:no_such_item"));
+    nbt_util::putTag(bad, "count", nbt_util::int32Tag(1));
+    list.list.push_back(std::move(bad));
+    nbt::Tag good = nbt_util::compoundTag();
+    nbt_util::putTag(good, "id", nbt_util::strTag("minecraft:apple"));
+    nbt_util::putTag(good, "count", nbt_util::int32Tag(2));
+    list.list.push_back(std::move(good));
+    nbt::Tag c = nbt_util::compoundTag();
+    nbt_util::putTag(c, "minecraft:bundle_contents", list);
+    nbt_util::putTag(c, "minecraft:charged_projectiles", list);
+    const auto r = decodeWith(std::move(c));
+    assert(r.hasValue());
+    const auto &bundle = r.value().components->bundleContents;
+    assert(bundle.size() == 2);
+    assert(bundle[0].empty());
+    assert(bundle[1].is("minecraft:apple") && bundle[1].count == 2);
+    const auto &proj = r.value().components->chargedProjectiles;
+    assert(proj.size() == 2);
+    assert(proj[0].empty());
+    assert(proj[1].is("minecraft:apple"));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -760,6 +1060,10 @@ int main() {
   testNbtUtilAccessors();
   testNbtCodableContract();
   testItemStackNbtCodec();
+  testAllComponentsNbtRoundTrip();
+  testComponentNbtTypeMismatchFallsBackToExtra();
+  testLegacyNestedEnchantmentLevels();
+  testComponentNbtLenientDecode();
   std::cout << "codec_tests passed\n";
   return 0;
 }

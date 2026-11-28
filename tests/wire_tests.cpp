@@ -419,6 +419,114 @@ static void itemStackStreamCodec(const std::filesystem::path &assets) {
   }
 }
 
+// 全部 14 个受 Wire 支持的组件一起编码：既验证描述表往返完全一致，也钉死
+// `kComponentWireTable` 的物理顺序（协议 ID 升序）与重构前逐字节相同。
+static void allWireComponentsRoundTrip(const std::filesystem::path &assets) {
+  Registry registry(assets);
+
+  ItemComponentData comp;
+  comp.maxStackSize = 16;                                   // 1
+  comp.maxDamage = 250;                                     // 2
+  comp.damage = 7;                                          // 3
+  comp.unbreakable = true;                                  // 4
+  comp.customName = "All Components";                       // 6
+  comp.itemName = "All Components Item Name";               // 9
+  comp.enchantments = {{"minecraft:efficiency", 5},
+                       {"minecraft:unbreaking", 3}};        // 13
+  comp.repairCost = 12;                                     // 19
+  comp.storedEnchantments = {{"minecraft:sharpness", 4},
+                             {"minecraft:mending", 1}};     // 42
+  comp.dyedColor = 0x12345678u;                             // 44
+  comp.chargedProjectiles.push_back(itemStack("minecraft:arrow", 64));
+  comp.chargedProjectiles.push_back(
+      itemStack("minecraft:spectral_arrow", 1));            // 49
+  comp.potionId = "minecraft:healing";                      // 51
+  comp.potionCustomColor = 0x0A0B0C;
+  comp.potionCustomName = "all_wire_brew";
+  {
+    MobEffectInstance top(MobEffectId::Speed, 100, 1, false, true, true);
+    top.hiddenEffect =
+        std::make_unique<MobEffectInstance>(MobEffectId::Speed, 200, 0, true,
+                                            false, false);
+    comp.potionCustomEffects.push_back(std::move(top));
+    comp.potionCustomEffects.push_back(
+        MobEffectInstance(MobEffectId::Regeneration, 600, 2, true, true, false));
+  }
+  comp.containerItems.resize(3);                            // 75
+  comp.containerItems[0] = itemStack("minecraft:diamond", 12);
+  comp.containerItems[1] = itemStack("minecraft:iron_sword", 1);
+  comp.containerItems[2] = withItemCustomName(
+      withItemDamage(itemStack("minecraft:iron_sword", 1), 7), "Blade");
+  comp.blockState = {{"facing", "north"}, {"waterlogged", "true"}}; // 76
+  // 未建模的 bundle_contents 不属于 14 个 Wire 组件（计划标 // TODO），
+  // 它只会写 NBT，不会出现在协议载荷里。
+  comp.bundleContents.push_back(itemStack("minecraft:stone", 3));
+
+  const ItemStack original =
+      withItemComponents(itemStack("minecraft:diamond_pickaxe", 1), comp);
+
+  Writer encoded;
+  net::writeValue(encoded, registry, original);
+  Writer legacy;
+  writeItemStack(legacy, registry, original);
+  assert(encoded.data == legacy.data);
+
+  // 组件 ID 必须按协议 ID 升序出现（与重构前一致）。
+  {
+    std::vector<std::pair<int, Writer>> parts;
+    encodeItemComponents(registry, *original.components, parts);
+    const std::vector<int> expected = {1, 2, 3, 4, 6, 9, 13, 19, 42, 44, 49,
+                                       51, 75, 76};
+    assert(parts.size() == expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i)
+      assert(parts[i].first == expected[i]);
+  }
+
+  Reader in(encoded.data);
+  const auto decoded = net::readValue<ItemStack>(in, registry);
+  assert(decoded.hasValue());
+  assert(in.empty());
+  const ItemStack &back = decoded.value();
+  assert(back.count == original.count);
+  assert(back.item() == original.item());
+  assert(back.components);
+  const ItemComponentData &d = *back.components;
+  assert(d.maxStackSize == 16);
+  assert(d.maxDamage == 250);
+  assert(d.damage == 7);
+  assert(d.unbreakable);
+  assert(d.customName == "All Components");
+  assert(d.itemName == "All Components Item Name");
+  assert(d.enchantments == comp.enchantments);
+  assert(d.repairCost == 12);
+  assert(d.storedEnchantments == comp.storedEnchantments);
+  assert(d.dyedColor == 0x12345678u);
+  assert(d.chargedProjectiles.size() == 2);
+  assert(d.chargedProjectiles[0].is("minecraft:arrow"));
+  assert(d.chargedProjectiles[0].count == 64);
+  assert(d.potionId == "minecraft:healing");
+  assert(d.potionCustomColor == 0x0A0B0C);
+  assert(d.potionCustomName == "all_wire_brew");
+  assert(d.potionCustomEffects.size() == 2);
+  assert(d.potionCustomEffects[0].hiddenEffect != nullptr);
+  assert(d.containerItems.size() == 3);
+  assert(d.containerItems[0].is("minecraft:diamond"));
+  assert(d.containerItems[2].components->customName == "Blade");
+  assert(d.blockState == comp.blockState);
+  // Wire 侧不支持 bundle_contents：往返后不得凭空出现该组件。
+  assert(d.bundleContents.empty());
+
+  // 再编码一次必须与原字节完全相同（写/读完全对称）。
+  Writer reencoded;
+  net::writeValue(reencoded, registry, back);
+  assert(reencoded.data == encoded.data);
+
+  // 二进制往返后仍与原始组件语义相等（bundle_contents 不在 Wire 上）。
+  ItemComponentData wireOnly = comp;
+  wireOnly.bundleContents.clear();
+  assert(d == wireOnly);
+}
+
 int main(int argc, char **argv) {
   scalarAndFraming();
   const auto assets = argc > 1 ? std::filesystem::path(argv[1])
@@ -426,5 +534,6 @@ int main(int argc, char **argv) {
   chunks(assets);
   fluidStateTable(assets);
   itemStackStreamCodec(assets);
+  allWireComponentsRoundTrip(assets);
   std::cout << "wire tests passed\n";
 }
