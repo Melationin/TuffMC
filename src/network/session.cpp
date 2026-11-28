@@ -674,7 +674,7 @@ void Session::join() {
   uuid(out, uuid_);
   out.string(username_);
   out.varInt(0);
-  out.varInt(1);
+  out.varInt(gameMode_);
   out.bool_(true);
   send("player_info_update", out);
   out = {};
@@ -695,6 +695,15 @@ void Session::join() {
   out.varInt(options_.viewDistance);
   send("set_chunk_cache_radius", out);
   sendCommands();
+  {
+    // 26.1 PlayerList.sendPlayerPermissionLevel: entity_event 24..28 notifies
+    // the client of its OP permission level (required for F3+F4 switcher).
+    const int clampedPerm = std::clamp(options_.commandPermissionLevel, 0, 4);
+    Writer permOut;
+    permOut.i32(options_.playerId);
+    permOut.u8(static_cast<std::uint8_t>(24 + clampedPerm));
+    send("entity_event", std::move(permOut));
+  }
   if (commandContext_ && commandContext_->ticks) {
     // ServerTickRateManager.updateJoiningPlayer.
     sendTickingState(*commandContext_->ticks);
@@ -1857,8 +1866,16 @@ void Session::setGameMode(int mode) {
   event.u8(3);
   event.f32(static_cast<float>(mode));
   send("game_event", event);
+  Writer info;
+  info.u8(0x04); // UPDATE_GAME_MODE
+  info.varInt(1);
+  uuid(info, uuid_);
+  info.varInt(mode);
+  send("player_info_update", std::move(info));
   Writer abilities;
-  const std::uint8_t flags = (mode == 1) ? 0x0F : ((mode == 3) ? 0x07 : 0x00);
+  std::uint8_t flags = (mode == 1) ? 0x0D : ((mode == 3) ? 0x07 : 0x00);
+  if ((mode == 1 || mode == 3) && (!playerEntity_ || playerEntity_->flying))
+    flags |= 0x02;
   abilities.u8(flags);
   abilities.f32(0.05f);
   abilities.f32(0.1f);

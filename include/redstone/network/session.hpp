@@ -173,6 +173,7 @@ public:
   const std::string &error() const { return error_; }
   Vec3 playerPosition() const { return position_; }
   int playerId() const { return options_.playerId; }
+  const std::string &username() const { return username_; }
   const std::array<ItemStack, 41> &inventory() const { return inventory_; }
   int openContainerId() const {
     return openContainer_ ? openContainer_->containerId : 0;

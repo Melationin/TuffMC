@@ -618,6 +618,10 @@ int Dispatcher::run(std::string_view line, Source &source,
           if (!resourceValue(*child, token, resource))
             continue;
           value = resource;
+        } else if (child->argumentKind == Node::ArgumentKind::Players) {
+          if (token.empty())
+            continue;
+          strings[child->name] = std::string(token);
         } else {
           std::string identifier;
           if (!normalizeIdentifier(token, identifier))
@@ -1046,17 +1050,45 @@ void registerGameModeCommand(Dispatcher &dispatcher) {
       {"spectator", 3},
   };
   for (const auto &entry : kModes) {
-    literal(gm, entry.name).executes =
-        [name = entry.name, mode = entry.mode](
-            const Context &, Source &source, const auto &) {
-          if (!source.setGameMode) {
-            source.failure("commands.gamemode.failed");
-            return 0;
+    Node &modeNode = literal(gm, entry.name);
+    modeNode.executes = [name = entry.name, mode = entry.mode](
+                            const Context &, Source &source, const auto &) {
+      if (!source.setGameMode) {
+        source.failure("commands.gamemode.failed");
+        return 0;
+      }
+      source.setGameMode(mode);
+      source.success("commands.gamemode.success.self",
+                     {std::string("gameMode.") + name}, true);
+      return 1;
+    };
+    Node &targetNode =
+        argument(modeNode, "target", Node::ArgumentKind::Players, 0);
+    targetNode.suggestions = {"@s", "@p", "@a"};
+    targetNode.executesWithStrings =
+        [name = entry.name, mode = entry.mode](const Context &context,
+                                               Source &source, const auto &,
+                                               const auto &strings) {
+          const std::string &target = strings.at("target");
+          if (target == "@s" ||
+              (!source.name.empty() && target == source.name)) {
+            if (source.setGameMode) {
+              source.setGameMode(mode);
+              source.success("commands.gamemode.success.self",
+                             {std::string("gameMode.") + name}, true);
+              return 1;
+            }
           }
-          source.setGameMode(mode);
-          source.success("commands.gamemode.success.self",
-                         {std::string("gameMode.") + name}, true);
-          return 1;
+          if (context.setPlayerGameMode) {
+            const int updated = context.setPlayerGameMode(target, mode);
+            if (updated > 0) {
+              source.success("commands.gamemode.success.other",
+                             {target, std::string("gameMode.") + name}, true);
+              return updated;
+            }
+          }
+          source.failure("argument.entity.notfound.player");
+          return 0;
         };
   }
 }

@@ -819,6 +819,24 @@ void difficultyGameRuleGameModeSummonCommands() {
   require(dispatcher.run("gamemode survival", adminSrc, ctx) == 1,
           "gamemode survival executes");
   require(observedMode == 0, "gamemode survival sets mode 0");
+  std::string targetedPlayer;
+  int targetedMode = -1;
+  ctx.setPlayerGameMode = [&](std::string_view target, int mode) -> int {
+    if (target == "Steve" || target == "@a") {
+      targetedPlayer = std::string(target);
+      targetedMode = mode;
+      return 1;
+    }
+    return 0;
+  };
+  require(dispatcher.run("gamemode creative @s", adminSrc, ctx) == 1 &&
+              observedMode == 1,
+          "gamemode creative @s updates self");
+  require(dispatcher.run("gamemode survival Steve", adminSrc, ctx) == 1 &&
+              targetedPlayer == "Steve" && targetedMode == 0,
+          "gamemode survival <player> updates target player");
+  require(dispatcher.run("gamemode adventure Nobody", adminSrc, ctx) == 0,
+          "gamemode adventure unknown player fails");
 
   require(dispatcher.run("summon minecraft:cow 5 64 5", adminSrc, ctx) == 1,
           "summon cow with coords executes");

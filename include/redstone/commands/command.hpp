@@ -41,6 +41,7 @@ struct Context {
   std::function<void()> gameRulesChanged;
   std::function<void(int clearTime, int rainTime, bool raining, bool thundering)>
       weatherChanged;
+  std::function<int(std::string_view target, int mode)> setPlayerGameMode;
   std::int64_t averageTickTimeNanos = 0;
   // 对应 MinecraftServer.tickTimesNanos：长度为 100 的环形计时样本数组，启动时清零。
   std::array<std::int64_t, 100> tickTimes{};
@@ -69,9 +70,9 @@ struct Completion {
 // 以便服务端本地解析执行与协议侧编码 ClientboundCommandsPacket 共用同一棵树。
 struct Node {
   enum class Kind { Root, Literal, Argument };
-  // /tick 与 /time 使用的参数解析类型；协议编码器会将其映射到官方解析器 ID
-  //（float=1, time=43, resource=46）。
-  enum class ArgumentKind { Float, Time, Resource, Identifier };
+  // /tick、/time、/gamemode 使用的参数解析类型；协议编码器映射到官方解析器 ID
+  //（float=1, entity(players)=6, resource_location=36, time=43, resource=46）。
+  enum class ArgumentKind { Float, Time, Resource, Identifier, Players };
 
   Kind kind = Kind::Root;
   std::string name;

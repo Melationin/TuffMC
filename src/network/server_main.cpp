@@ -1613,6 +1613,25 @@ int runServer(int argc, char **argv) {
           writer.submit(c, c->session.takeOutputItems());
         }
     };
+    commandContext.setPlayerGameMode = [&](std::string_view target,
+                                           int mode) -> int {
+      int updated = 0;
+      const bool matchAll = (target == "@a");
+      const bool matchFirst = (target == "@p");
+      for (auto &c : connections) {
+        if (c->dead || c->session.closed() ||
+            c->session.phase() != Phase::Play)
+          continue;
+        if (matchAll || matchFirst || c->session.username() == target) {
+          c->session.setGameMode(mode);
+          writer.submit(c, c->session.takeOutputItems());
+          ++updated;
+          if (matchFirst)
+            break;
+        }
+      }
+      return updated;
+    };
     if (worldSet) {
       command::registerTimeCommand(commands);
       commandContext.worldClocks = &worldSet->metadata().worldClocks;

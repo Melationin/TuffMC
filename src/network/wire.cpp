@@ -207,6 +207,10 @@ Bytes encodeCommandTree(const redstone::command::Node &root) {
         // ResourceKey as an Identifier.
         out.varInt(46); // minecraft:resource
         out.string(node->resourceRegistry);
+      } else if (node->argumentKind ==
+                 redstone::command::Node::ArgumentKind::Players) {
+        out.varInt(6); // minecraft:entity (EntityArgument.players())
+        out.u8(0x02);  // FLAG_PLAYERS_ONLY
       } else {
         out.varInt(36); // minecraft:resource_location
         // SingletonArgumentInfo.contextFree(IdentifierArgument::id) has no
