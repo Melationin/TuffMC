@@ -27,41 +27,7 @@ struct SavedTickData {
   // 从而避免两种排序规则混用（见 LitematicaSchematic.java:1498,2834）。
   std::optional<std::int64_t> subTick;
 };
-// 封装当前模拟核心依赖的原版游戏规则子集，避免业务层直接耦合 game_rules.dat 的 NBT 结构。
-struct WorldGameRules {
-  bool advanceTime = true;
-  bool advanceWeather = true;
-  int maxSnowAccumulationHeight = 1;
-  bool tntExplodes = true;
-  bool waterSourceConversion = true;
-  bool lavaSourceConversion = false;
-  int randomTickSpeed = 3;
-  // 26.1 `GameRules.SPAWN_MOBS` / `GameRules.SPAWN_MONSTERS`（键名
-  // `minecraft:spawn_mobs` / `minecraft:spawn_monsters`，默认均为 true）。
-  // 二者是 S-3/S-4 的刷怪总开关：
-  //   * `spawnMobs` 关闭时 `ServerChunkCache.tickChunks` 得到空的刷怪类别表（全类别停刷），
-  //     同时区块生成期 `spawnMobsForChunkGeneration` 直接返回；
-  //   * `spawnMonsters` 关闭时只门控敌对类别（`ServerChunkCache.spawnEnemies`），
-  //     动物/环境/水生类别不受影响。
-  bool spawnMobs = true;
-  bool spawnMonsters = true;
-  // 26.1 GameRules.SPAWN_PATROLS / SPAWN_PHANTOMS / SPAWN_WANDERING_TRADERS，默认均为 true。
-  // 三者只门控 S-5 的 CustomSpawner；spawnMobs 仍是最高层开关（ServerChunkCache 只在
-  // doMobSpawning 为真时调用 tickCustomSpawners）。
-  bool spawnPatrols = true;
-  bool spawnPhantoms = true;
-  bool spawnWanderingTraders = true;
-  // 26.1 GameRules.PLAYERS_NETHER_PORTAL_DEFAULT_DELAY (default 80, min 0) and
-  // GameRules.PLAYERS_NETHER_PORTAL_CREATIVE_DELAY (default 0, min 0).
-  int playersNetherPortalDefaultDelay = 80;
-  int playersNetherPortalCreativeDelay = 0;
-  // 26.1 GameRules.BLOCK_DROPS / MOB_DROPS / BLOCK_EXPLOSION_DROP_DECAY / KEEP_INVENTORY
-  // (legacy doTileDrops / doMobLoot / blockExplosionDropDecay / keepInventory).
-  bool blockDrops = true;
-  bool mobDrops = true;
-  bool blockExplosionDropDecay = true;
-  bool keepInventory = false;
-};
+#include "redstone/world/level/world_game_rules.hpp"
 
 // 表示单个世界时钟的运行时状态（总刻数、子刻小数进度、倍率与暂停标志）。
 struct WorldClockState {

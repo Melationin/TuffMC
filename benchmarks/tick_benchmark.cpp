@@ -2,6 +2,7 @@
 // parity.
 #include "redstone/core/allocator.hpp"
 #include "redstone/world/entity/entity.hpp"
+#include "redstone/world/level/world_observers.hpp"
 #include "redstone/world/chunk/litematic.hpp"
 #include "redstone/world/block/entity/piston.hpp"
 #include <algorithm>
@@ -460,7 +461,7 @@ int main(int argc, char **argv) {
     bindMain();
     Hash events;
     if (fingerprints)
-      world.blockEventObserver = [&](const BlockEvent &e) {
+      world.observers().blockEventObserver = [&](const BlockEvent &e) {
         events.add(world.gameTime());
         events.pos(e.pos);
         events.text(e.block.view());

@@ -15,6 +15,7 @@
 #include <limits>
 #include <string>
 #include <utility>
+#include "redstone/world/level/world_observers.hpp"
 
 namespace redstone {
 namespace {
@@ -972,8 +973,8 @@ void ContainerBlockEntity::setChanged(World &world) {
     const BlockState state = world.getBlock(pos);
     world.updateNeighbourForOutputSignal(pos, state.block());
   }
-  if (world.blockEntityMutationObserver)
-    world.blockEntityMutationObserver(pos);
+  if (world.observers().blockEntityMutationObserver)
+    world.observers().blockEntityMutationObserver(pos);
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,7 +1137,7 @@ void tickContainerBlockEntities(World &world) {
     const Pos pos = slot.pos;
     if (!world.isLoaded(pos))
       continue;
-    if (world.blockTickPositionReady && !world.blockTickPositionReady(pos))
+    if (world.observers().blockTickPositionReady && !world.observers().blockTickPositionReady(pos))
       continue;
     const BlockState state = world.getBlock(pos);
     if (state.is(Blocks::BREWING_STAND)) {
@@ -1352,8 +1353,8 @@ void tickContainerBlockEntities(World &world) {
       }
     }
     if (prevCooldown > 0 && hopper->cooldownTime != prevCooldown &&
-        world.blockEntityMutationObserver) {
-      world.blockEntityMutationObserver(pos);
+        world.observers().blockEntityMutationObserver) {
+      world.observers().blockEntityMutationObserver(pos);
     }
   }
   world.tickingContainerBlockEntities = false;
@@ -1739,7 +1740,7 @@ bool canSurviveFireAt(World &world, Pos p, bool soul) {
 
 ItemStack dispenseTnt(const DispenseSource &source, const Item &item,
                       ItemStack stack) {
-  if (!source.world.tntExplodes)
+  if (!source.world.rules.tntExplodes)
     return stack;
   const Pos target = source.pos.relative(source.facing);
   source.world.spawnPrimedTnt(

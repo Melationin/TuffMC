@@ -258,8 +258,8 @@ int computeSpreadDelay(World &world, Pos pos, const Fluid &self,
 // Dispatches virtually through Fluid::canConvertToSource (WaterFluid.java:77,
 // LavaFluid.java:198).
 bool fluidCanConvertToSource(World &world, const Fluid &self) {
-  return self.canConvertToSource(world.waterSourceConversion,
-                                 world.lavaSourceConversion);
+  return self.canConvertToSource(world.rules.waterSourceConversion,
+                                 world.rules.lavaSourceConversion);
 }
 
 // FlowingFluid.getSlopeDistance visits at most one cell beyond the registered

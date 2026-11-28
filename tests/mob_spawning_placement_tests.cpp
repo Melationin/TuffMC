@@ -356,7 +356,7 @@ void testP03LightRules() {
       allowed += isDarkEnoughToSpawn(world, pos, random) ? 1 : 0;
     require(allowed > 0, "P-03 thunder must sometimes allow monsters");
     world.setThundering(false);
-    require(world.thundering == false, "P-03 thundering flag resets");
+    require(world.weather().thundering == false, "P-03 thundering flag resets");
 
     // 和平难度恒拒。
     world.setDifficulty(Difficulty::Peaceful);

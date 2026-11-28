@@ -775,12 +775,12 @@ void difficultyGameRuleGameModeSummonCommands() {
 
   require(dispatcher.run("gamerule spawn_mobs false", adminSrc, ctx) == 0,
           "gamerule spawn_mobs false executes");
-  require(!rules.spawnMobs && !world.spawnMobs, "spawn_mobs disabled");
+  require(!rules.spawnMobs && !world.rules.spawnMobs, "spawn_mobs disabled");
   require(dispatcher.run("gamerule spawn_mobs", adminSrc, ctx) == 0,
           "gamerule spawn_mobs query returns 0");
   require(dispatcher.run("gamerule spawn_mobs true", adminSrc, ctx) == 1,
           "gamerule spawn_mobs true executes");
-  require(rules.spawnMobs && world.spawnMobs, "spawn_mobs enabled");
+  require(rules.spawnMobs && world.rules.spawnMobs, "spawn_mobs enabled");
   require(dispatcher.run("gamerule players_nether_portal_default_delay", adminSrc,
                          ctx) == 80,
           "default portal delay queries 80");
@@ -788,7 +788,7 @@ void difficultyGameRuleGameModeSummonCommands() {
                          adminSrc, ctx) == 15,
           "gamerule sets players_nether_portal_default_delay");
   require(rules.playersNetherPortalDefaultDelay == 15 &&
-              world.playersNetherPortalDefaultDelay == 15,
+              world.rules.playersNetherPortalDefaultDelay == 15,
           "players_nether_portal_default_delay propagated");
   require(dispatcher.run("gamerule players_nether_portal_creative_delay",
                          adminSrc, ctx) == 0,
@@ -797,17 +797,17 @@ void difficultyGameRuleGameModeSummonCommands() {
                          adminSrc, ctx) == 4,
           "gamerule sets players_nether_portal_creative_delay");
   require(rules.playersNetherPortalCreativeDelay == 4 &&
-              world.playersNetherPortalCreativeDelay == 4,
+              world.rules.playersNetherPortalCreativeDelay == 4,
           "players_nether_portal_creative_delay propagated");
   require(dispatcher.run("gamerule keep_inventory", adminSrc, ctx) == 0,
           "keep_inventory defaults to false");
   require(dispatcher.run("gamerule keep_inventory true", adminSrc, ctx) == 1,
           "gamerule keep_inventory true executes");
-  require(rules.keepInventory && world.keepInventoryEnabled,
+  require(rules.keepInventory && world.rules.keepInventory,
           "keep_inventory true propagated");
   require(dispatcher.run("gamerule keep_inventory false", adminSrc, ctx) == 0,
           "gamerule keep_inventory false executes");
-  require(!rules.keepInventory && !world.keepInventoryEnabled,
+  require(!rules.keepInventory && !world.rules.keepInventory,
           "keep_inventory false propagated");
 
   require(dispatcher.run("gamemode spectator", adminSrc, ctx) == 1,

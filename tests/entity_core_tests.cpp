@@ -5,6 +5,7 @@
 #include "redstone/world/entity/mob.hpp"
 #include "redstone/world/entity/player.hpp"
 #include "redstone/world/entity/vehicles.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -530,7 +531,7 @@ void testImmediateOnMoveAndOnRemoveLifecycle() {
   world.loadChunk(1, 0);
 
   std::vector<int> removedIds;
-  world.entityRemovedObserver = [&](int id) { removedIds.push_back(id); };
+  world.observers().entityRemovedObserver = [&](int id) { removedIds.push_back(id); };
 
   auto boat =
       std::make_shared<Boat>(world, Vec3{2.5, 65.0, 2.5}, "minecraft:oak_boat",
@@ -649,7 +650,7 @@ void testWorldMovePreservesEntityLifecycleCallbacks() {
 
   World w2(std::move(w1));
   std::vector<int> removedIds;
-  w2.entityRemovedObserver = [&](int id) { removedIds.push_back(id); };
+  w2.observers().entityRemovedObserver = [&](int id) { removedIds.push_back(id); };
 
   // Cross-section move on moved-to World updates storage cleanly.
   mob->setPos(18.5, 65.0, 2.5);

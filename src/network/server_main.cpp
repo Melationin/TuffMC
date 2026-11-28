@@ -44,6 +44,7 @@
 #include <memory>
 #include <sstream>
 #include <utility>
+#include "redstone/world/level/world_observers.hpp"
 
 using namespace redstone;
 using namespace redstone::net;
@@ -551,21 +552,21 @@ public:
       worldSet_ = nullptr;
     }
     for (World *world : worlds_) {
-      world->lightPublicationObserver = {};
-      world->lightChunkLifecycleObserver = {};
-      world->blockUpdateObserver = {};
-      world->blockEventObserver = {};
-      world->blockUpdatesBroadcastObserver = {};
-      world->entityTrackingBroadcastObserver = {};
-      world->entityAddedObserver = {};
-      world->entityRemovedObserver = {};
-      world->entityTakenObserver = {};
-      world->entityEventObserver = {};
-      world->hurtAnimationObserver = {};
-      world->entityAnimateObserver = {};
-      world->explosionObserver = {};
-      world->fallingBlockLandObserver = {};
-      world->weatherEventObserver = {};
+      world->observers().lightPublicationObserver = {};
+      world->observers().lightChunkLifecycleObserver = {};
+      world->observers().blockUpdateObserver = {};
+      world->observers().blockEventObserver = {};
+      world->observers().blockUpdatesBroadcastObserver = {};
+      world->observers().entityTrackingBroadcastObserver = {};
+      world->observers().entityAddedObserver = {};
+      world->observers().entityRemovedObserver = {};
+      world->observers().entityTakenObserver = {};
+      world->observers().entityEventObserver = {};
+      world->observers().hurtAnimationObserver = {};
+      world->observers().entityAnimateObserver = {};
+      world->observers().explosionObserver = {};
+      world->observers().fallingBlockLandObserver = {};
+      world->observers().weatherEventObserver = {};
     }
     for (WorldChunkManager *manager : managers_) {
       manager->managedChunkInstalled = {};
@@ -928,10 +929,10 @@ int runServer(int argc, char **argv) {
       World &pw = *primaryTicketedLevel->world;
       std::cout << "TICKETED_GAME_RULES advanceTime="
                 << worldSet->metadata().gameRules.advanceTime
-                << " tntExplodes=" << pw.tntExplodes
-                << " waterSourceConversion=" << pw.waterSourceConversion
-                << " lavaSourceConversion=" << pw.lavaSourceConversion
-                << " randomTickSpeed=" << pw.randomTickSpeed
+                << " tntExplodes=" << pw.rules.tntExplodes
+                << " waterSourceConversion=" << pw.rules.waterSourceConversion
+                << " lavaSourceConversion=" << pw.rules.lavaSourceConversion
+                << " randomTickSpeed=" << pw.rules.randomTickSpeed
                 << std::endl;
       for (const BuiltinWorldClock clock :
            {BuiltinWorldClock::Overworld, BuiltinWorldClock::TheEnd}) {
@@ -1359,7 +1360,7 @@ int runServer(int argc, char **argv) {
               c->session.managedChunkResidency(p.x, p.z, false);
         };
       }
-      targetWorld.lightPublicationObserver =
+      targetWorld.observers().lightPublicationObserver =
           [&, wp](std::shared_ptr<const LightChunkSnapshot> snapshot) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
@@ -1367,7 +1368,7 @@ int runServer(int argc, char **argv) {
                 writer.submit(c, c->session.takeOutputItems());
               }
           };
-      targetWorld.lightChunkLifecycleObserver = [&, wp](int x, int z,
+      targetWorld.observers().lightChunkLifecycleObserver = [&, wp](int x, int z,
                                                         bool loaded) {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
@@ -1375,20 +1376,20 @@ int runServer(int argc, char **argv) {
             writer.submit(c, c->session.takeOutputItems());
           }
       };
-      targetWorld.blockUpdateObserver = [&, wp](Pos p, const BlockState &s,
+      targetWorld.observers().blockUpdateObserver = [&, wp](Pos p, const BlockState &s,
                                                 int) {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp)
             c->session.blockUpdate(p, s);
       };
-      targetWorld.blockEventObserver = [&, wp](const BlockEvent &e) {
+      targetWorld.observers().blockEventObserver = [&, wp](const BlockEvent &e) {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
             c->session.blockEvent(e);
             writer.submit(c, c->session.takeOutputItems());
           }
       };
-      targetWorld.blockEntitySyncObserver = [&, wp](const BlockEntity &be) {
+      targetWorld.observers().blockEntitySyncObserver = [&, wp](const BlockEntity &be) {
         if (be.removed)
           return;
         const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be.type);
@@ -1408,35 +1409,35 @@ int runServer(int argc, char **argv) {
             writer.submit(c, c->session.takeOutputItems());
           }
       };
-      targetWorld.blockUpdatesBroadcastObserver = [&, wp] {
+      targetWorld.observers().blockUpdatesBroadcastObserver = [&, wp] {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
             c->session.flushBlockUpdates();
             writer.submit(c, c->session.takeOutputItems());
           }
       };
-      targetWorld.entityTrackingBroadcastObserver = [&, wp] {
+      targetWorld.observers().entityTrackingBroadcastObserver = [&, wp] {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
             c->session.broadcastEntities();
             writer.submit(c, c->session.takeOutputItems());
           }
       };
-      targetWorld.entityAddedObserver = [&, wp](const Entity &entity) {
+      targetWorld.observers().entityAddedObserver = [&, wp](const Entity &entity) {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
             c->session.entityAdded(entity);
             writer.submit(c, c->session.takeOutputItems());
           }
       };
-      targetWorld.entityRemovedObserver = [&, wp](int id) {
+      targetWorld.observers().entityRemovedObserver = [&, wp](int id) {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
             c->session.entityRemoved(id);
             writer.submit(c, c->session.takeOutputItems());
           }
       };
-      targetWorld.weatherEventObserver =
+      targetWorld.observers().weatherEventObserver =
           [&, wp](std::uint8_t event, float param, bool dimensionOnly) {
             for (auto &c : connections)
               if (!c->dead && (!dimensionOnly || &c->session.world() == wp)) {
@@ -1444,7 +1445,7 @@ int runServer(int argc, char **argv) {
                 writer.submit(c, c->session.takeOutputItems());
               }
           };
-      targetWorld.explosionObserver = [&, wp](Vec3 center, float radius,
+      targetWorld.observers().explosionObserver = [&, wp](Vec3 center, float radius,
                                               int blockCount) {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
@@ -1452,7 +1453,7 @@ int runServer(int argc, char **argv) {
             writer.submit(c, c->session.takeOutputItems());
           }
       };
-      targetWorld.fallingBlockLandObserver =
+      targetWorld.observers().fallingBlockLandObserver =
           [&, wp](int entityId, Pos pos, const BlockState &state) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
@@ -1460,7 +1461,7 @@ int runServer(int argc, char **argv) {
                 writer.submit(c, c->session.takeOutputItems());
               }
           };
-      targetWorld.entityTakenObserver =
+      targetWorld.observers().entityTakenObserver =
           [&, wp](int collectorId, int targetId, int amount) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
@@ -1468,7 +1469,7 @@ int runServer(int argc, char **argv) {
                 writer.submit(c, c->session.takeOutputItems());
               }
           };
-      targetWorld.entityEventObserver =
+      targetWorld.observers().entityEventObserver =
           [&, wp](int entityId, std::uint8_t eventId) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
@@ -1476,7 +1477,7 @@ int runServer(int argc, char **argv) {
                 writer.submit(c, c->session.takeOutputItems());
               }
           };
-      targetWorld.hurtAnimationObserver =
+      targetWorld.observers().hurtAnimationObserver =
           [&, wp](int entityId, float hurtDir) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
@@ -1484,7 +1485,7 @@ int runServer(int argc, char **argv) {
                 writer.submit(c, c->session.takeOutputItems());
               }
           };
-      targetWorld.entityAnimateObserver =
+      targetWorld.observers().entityAnimateObserver =
           [&, wp](int entityId, std::uint8_t action) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
@@ -1591,9 +1592,9 @@ int runServer(int argc, char **argv) {
           ow->world->setWeatherParameters(clearTime, rainTime, isRaining,
                                           isThundering);
           setWorldMetadataWeather(worldSet->metadata(),
-                                  ow->world->clearWeatherTime,
-                                  ow->world->rainTime, ow->world->thunderTime,
-                                  ow->world->raining, ow->world->thundering);
+                                  ow->world->weather().clearWeatherTime,
+                                  ow->world->weather().rainTime, ow->world->weather().thunderTime,
+                                  ow->world->weather().raining, ow->world->weather().thundering);
         }
       } else {
         world.setWeatherParameters(clearTime, rainTime, isRaining,
@@ -1649,26 +1650,7 @@ int runServer(int argc, char **argv) {
         for (const auto &level : worldSet->levels()) {
           if (!level || !level->world)
             continue;
-          level->world->tntExplodes = rules.tntExplodes;
-          level->world->advanceWeather = rules.advanceWeather;
-          level->world->maxSnowAccumulationHeight =
-              rules.maxSnowAccumulationHeight;
-          level->world->waterSourceConversion = rules.waterSourceConversion;
-          level->world->lavaSourceConversion = rules.lavaSourceConversion;
-          level->world->randomTickSpeed = rules.randomTickSpeed;
-          level->world->spawnMobs = rules.spawnMobs;
-          level->world->spawnMonsters = rules.spawnMonsters;
-          level->world->spawnPatrols = rules.spawnPatrols;
-          level->world->spawnPhantoms = rules.spawnPhantoms;
-          level->world->spawnWanderingTraders = rules.spawnWanderingTraders;
-          level->world->playersNetherPortalDefaultDelay =
-              rules.playersNetherPortalDefaultDelay;
-          level->world->playersNetherPortalCreativeDelay =
-              rules.playersNetherPortalCreativeDelay;
-          level->world->blockDropsEnabled = rules.blockDrops;
-          level->world->mobDropsEnabled = rules.mobDrops;
-          level->world->blockExplosionDropDecay = rules.blockExplosionDropDecay;
-          level->world->keepInventoryEnabled = rules.keepInventory;
+          level->world->applyGameRules(rules);
           if (level->generator) {
             auto ctx = level->generator->spawnContext();
             ctx.spawnMobs = rules.spawnMobs;

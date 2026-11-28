@@ -1,4 +1,5 @@
 #include "redstone/world/entity/entity_section_manager.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include "redstone/world/entity/entity.hpp"
 
@@ -646,8 +647,8 @@ void EntitySectionManager::onEntityRemove(Entity &entity) {
   knownUuids_.erase(entity.uuid);
   pendingEntitySweep_ = true;
   if (world_ != nullptr) {
-    if (world_->managedEntityMutationObserver && !entity.isPlayer()) {
-      world_->managedEntityMutationObserver(entity.position, entity.position,
+    if (world_->observers().managedEntityMutationObserver && !entity.isPlayer()) {
+      world_->observers().managedEntityMutationObserver(entity.position, entity.position,
                                             entity.uuid, true);
     }
     world_->notifyEntityRemoved(entity);

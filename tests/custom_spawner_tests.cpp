@@ -196,7 +196,7 @@ void testRuleGates() {
     world.setDifficulty(Difficulty::Normal);
     prepareArea(world, 0, 0, 0, 0, 69, Blocks::STONE);
     spawnPlayer(world, {8.5, 70.0, 8.5});
-    world.spawnMobs = false;
+    world.rules.spawnMobs = false;
     resetTimers(world);
     runTicks(world, 1);
     const auto &stats = world.customSpawners().stats;
@@ -224,9 +224,9 @@ void testRuleGates() {
     prepareArea(world, 0, 0, 0, 0, 69, Blocks::STONE);
     auto player = spawnPlayer(world, {8.5, 70.0, 8.5});
     player->timeSinceRest = 1000000;
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     resetTimers(world);
     for (int i = 0; i < 200; ++i) {
       resetTimers(world);
@@ -250,10 +250,10 @@ void testRuleGates() {
     World world(-64, 320);
     world.spawnRegistries = nullptr;
     world.setDifficulty(Difficulty::Normal);
-    world.spawnPatrols = false;
-    world.spawnWanderingTraders = false;
-    world.spawnPhantoms = true;
-    world.randomTickSpeed = 0;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnWanderingTraders = false;
+    world.rules.spawnPhantoms = true;
+    world.rules.randomTickSpeed = 0;
     world.skyDarken = 10;
     prepareArea(world, 0, 1, 0, 1, 69, Blocks::STONE);
     for (int cx = 0; cx <= 1; ++cx)
@@ -287,8 +287,8 @@ void testWanderingTrader() {
     auto player = spawnPlayer(world, {56.5, 70.0, 56.5});
     // 在玩家附近放一个 meeting POI：referencePos 应为该 POI，而不是玩家脚下。
     world.pois().addWithTickets(PoiPos{80, 70, 80}, PoiTypeId::Meeting, 0);
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
     auto &spawner = world.customSpawners().wanderingTrader;
     require(spawner.tickDelay() == 1200 && spawner.spawnDelay() == 24000 &&
                 spawner.spawnChance() == 25,
@@ -377,8 +377,8 @@ void testPatrol() {
     world.skyDarken = 0; // isBrightOutside
     prepareArea(world, -1, 8, -1, 8, 69, Blocks::STONE);
     spawnPlayer(world, {56.5, 70.0, 56.5});
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     auto &patrol = world.customSpawners().patrol;
     patrol.setNextTickForTesting(1);
     world.tickCustomSpawners(true);
@@ -400,8 +400,8 @@ void testPatrol() {
     world.skyDarken = 0;
     prepareArea(world, -1, 8, -1, 8, 69, Blocks::STONE);
     auto player = spawnPlayer(world, {56.5, 70.0, 56.5});
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     auto &patrol = world.customSpawners().patrol;
     std::vector<int> groupSizes;
     std::uint64_t lastPillagers = 0;
@@ -455,7 +455,7 @@ void testPatrol() {
     world.skyDarken = 0;
     prepareArea(world, 0, 1, 0, 1, 69, Blocks::STONE);
     spawnPlayer(world, {12.5, 70.0, 12.5});
-    world.spawnMonsters = false;
+    world.rules.spawnMonsters = false;
     for (int i = 0; i < 200; ++i) {
       world.customSpawners().patrol.setNextTickForTesting(1);
       world.tickCustomSpawners(false);
@@ -464,7 +464,7 @@ void testPatrol() {
             "spawnEnemies=false must not even advance the patrol timer");
     require(countMobs(world, "minecraft:pillager") == 0,
             "spawnEnemies=false must never spawn pillagers");
-    world.spawnMonsters = true;
+    world.rules.spawnMonsters = true;
     world.setDifficulty(Difficulty::Peaceful);
     for (int i = 0; i < 200; ++i) {
       world.customSpawners().patrol.setNextTickForTesting(1);
@@ -491,8 +491,8 @@ void testPhantom() {
       for (int cz = 0; cz <= 2; ++cz)
         setChunkSkyLight(world, cx, cz, 15);
     auto player = spawnPlayer(world, {24.5, 70.0, 24.5});
-    world.spawnPatrols = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnWanderingTraders = false;
     player->timeSinceRest = 72000; // nextInt(72000) < 72000 恒真 -> 永不生成
     for (int i = 0; i < 200; ++i) {
       world.customSpawners().phantom.setNextTickForTesting(0);
@@ -604,9 +604,9 @@ void testCatAndSiege() {
     world.setDifficulty(Difficulty::Normal);
     prepareArea(world, -2, 4, -2, 4, 69, Blocks::STONE);
     spawnPlayer(world, {24.5, 70.0, 24.5});
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     for (int i = 0; i < 200; ++i) {
       world.customSpawners().cat.setNextTickForTesting(1);
       world.tickCustomSpawners(true);
@@ -628,9 +628,9 @@ void testCatAndSiege() {
     for (int x = 8; x <= 40; x += 8)
       for (int z = 8; z <= 40; z += 8)
         world.pois().addWithTickets(PoiPos{x, 70, z}, PoiTypeId::Home, 0);
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     for (int i = 0; i < 50; ++i) {
       world.customSpawners().cat.setNextTickForTesting(1);
       world.tickCustomSpawners(true);
@@ -653,9 +653,9 @@ void testCatAndSiege() {
     world.skyDarken = 10;
     prepareArea(world, 0, 2, 0, 2, 69, Blocks::STONE);
     spawnPlayer(world, {24.5, 70.0, 24.5});
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     world.customSpawners().cat.setNextTickForTesting(1000000);
     for (int i = 0; i < 50; ++i)
       runTicks(world, 1);

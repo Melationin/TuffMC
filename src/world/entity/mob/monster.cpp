@@ -58,7 +58,7 @@ float Monster::getWalkTargetValue(World &world, Pos pos) const {
 }
 
 bool Monster::shouldDropLoot(const World &world) const {
-  return world.mobDropsEnabled;
+  return world.rules.mobDrops;
 }
 
 void Monster::registerGoals() {

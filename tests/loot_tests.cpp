@@ -1307,7 +1307,7 @@ void testLt3BlockDropsIntegration() {
       for (int x = 1; x <= 7; ++x)
         for (int z = 1; z <= 7; ++z)
           expWorld.setBlock({x, 63, z}, Blocks::STONE.defaultState(), 3);
-      expWorld.blockExplosionDropDecay = decay;
+      expWorld.rules.blockExplosionDropDecay = decay;
       expWorld.explode(nullptr, {4.5, 64.5, 4.5}, 4.0f, false, nullptr);
       int remaining = 0;
       for (int x = 1; x <= 7; ++x)
@@ -1335,7 +1335,7 @@ void testLt3BlockDropsIntegration() {
     World noDropWorld;
     noDropWorld.setSeed(999);
     noDropWorld.loadChunk(0, 0);
-    noDropWorld.blockDropsEnabled = false;
+    noDropWorld.rules.blockDrops = false;
     noDropWorld.dropBlockLoot({4, 64, 4}, Blocks::STONE.defaultState());
     assert(noDropWorld.entities.empty());
   }
@@ -1541,7 +1541,7 @@ void testLt4EntityDropsAndShearingIntegration() {
     World wDisabled;
     wDisabled.setSeed(701);
     wDisabled.loadChunk(0, 0);
-    wDisabled.mobDropsEnabled = false;
+    wDisabled.rules.mobDrops = false;
     auto golem = std::make_shared<IronGolem>();
     golem->setPos({4.5, 64.0, 4.5});
     wDisabled.addEntity(golem);

@@ -1,5 +1,6 @@
 #include "redstone/world/level/engine.hpp"
 #include "redstone/world/fluid/fluid.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -85,7 +86,7 @@ void phaseOrderWithinOneTick() {
   world.traceUpdates = true;
 
   // The chunk broadcast has no built-in trace entry, so record it in place.
-  world.blockUpdatesBroadcastObserver = [&world] {
+  world.observers().blockUpdatesBroadcastObserver = [&world] {
     world.log.push_back({"broadcast", {}, ""});
   };
   // A note block event, which runEvents accepts and traces as "block_event".

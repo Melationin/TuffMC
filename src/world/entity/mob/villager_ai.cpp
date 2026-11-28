@@ -1429,7 +1429,7 @@ public:
 
 protected:
   bool checkExtraStartConditions(World &world, LivingEntity &body) override {
-    if (!world.mobGriefing)
+    if (!world.rules.mobGriefing)
       return false;
     auto *villager = dynamic_cast<Villager *>(&body);
     if (!villager || villager->profession() != VillagerProfessionId::Farmer)

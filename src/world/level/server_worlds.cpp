@@ -170,42 +170,16 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     level->world->setWorldSpawnDimension(set.metadata_.spawnDimension);
     level->world->setSeaLevel(level->generator ? level->generator->seaLevel()
                                                : stem.type.defaultSeaLevel);
-    level->world->tntExplodes = set.metadata_.gameRules.tntExplodes;
-    level->world->advanceWeather = set.metadata_.gameRules.advanceWeather;
-    level->world->maxSnowAccumulationHeight =
-        set.metadata_.gameRules.maxSnowAccumulationHeight;
+    level->world->applyGameRules(set.metadata_.gameRules);
     if (level->world->canHaveWeather()) {
-      level->world->clearWeatherTime = set.metadata_.clearWeatherTime;
-      level->world->rainTime = set.metadata_.rainTime;
-      level->world->thunderTime = set.metadata_.thunderTime;
-      level->world->raining = set.metadata_.raining;
-      level->world->thundering = set.metadata_.thundering;
+      auto &w = level->world->weather();
+      w.clearWeatherTime = set.metadata_.clearWeatherTime;
+      w.rainTime = set.metadata_.rainTime;
+      w.thunderTime = set.metadata_.thunderTime;
+      w.raining = set.metadata_.raining;
+      w.thundering = set.metadata_.thundering;
       level->world->prepareWeather();
     }
-    level->world->waterSourceConversion =
-        set.metadata_.gameRules.waterSourceConversion;
-    level->world->lavaSourceConversion =
-        set.metadata_.gameRules.lavaSourceConversion;
-    level->world->randomTickSpeed = set.metadata_.gameRules.randomTickSpeed;
-    // S-4：运行期刷怪开关只读这里的快照，绝不每刻重读 game_rules.dat。
-    // spawn_monsters 只门控敌对类别（ServerChunkCache.spawnEnemies），
-    // spawn_mobs 关闭时全类别停刷（与区块生成期 SpawnContext 同源）。
-    level->world->spawnMobs = set.metadata_.gameRules.spawnMobs;
-    level->world->spawnMonsters = set.metadata_.gameRules.spawnMonsters;
-    // S-5：三个 CustomSpawner 规则的运行期快照。
-    level->world->spawnPatrols = set.metadata_.gameRules.spawnPatrols;
-    level->world->spawnPhantoms = set.metadata_.gameRules.spawnPhantoms;
-    level->world->spawnWanderingTraders =
-        set.metadata_.gameRules.spawnWanderingTraders;
-    level->world->playersNetherPortalDefaultDelay =
-        set.metadata_.gameRules.playersNetherPortalDefaultDelay;
-    level->world->playersNetherPortalCreativeDelay =
-        set.metadata_.gameRules.playersNetherPortalCreativeDelay;
-    level->world->blockDropsEnabled = set.metadata_.gameRules.blockDrops;
-    level->world->mobDropsEnabled = set.metadata_.gameRules.mobDrops;
-    level->world->blockExplosionDropDecay =
-        set.metadata_.gameRules.blockExplosionDropDecay;
-    level->world->keepInventoryEnabled = set.metadata_.gameRules.keepInventory;
     // S-4：群系 spawners / spawn_costs 与结构 spawn_overrides 的只读来源。
     // 生命周期由 ServerWorldSet 的 shared_ptr 持有；未挂载 --worldgen 时为 nullptr，
     // 运行期据此跳过刷怪并计数。
@@ -364,11 +338,12 @@ void ServerWorldSet::tick(bool runsNormally, bool tickChunks) {
   processPendingPortalTransfers(*this, {}, playerPortalTransferHandler_);
   metadata_.gameTime = nextTime;
   if (const DimensionLevel *ow = overworld(); ow && ow->world) {
-    metadata_.clearWeatherTime = ow->world->clearWeatherTime;
-    metadata_.rainTime = ow->world->rainTime;
-    metadata_.thunderTime = ow->world->thunderTime;
-    metadata_.raining = ow->world->raining;
-    metadata_.thundering = ow->world->thundering;
+    const auto &w = ow->world->weather();
+    metadata_.clearWeatherTime = w.clearWeatherTime;
+    metadata_.rainTime = w.rainTime;
+    metadata_.thunderTime = w.thunderTime;
+    metadata_.raining = w.raining;
+    metadata_.thundering = w.thundering;
   }
   if (runsNormally && tickChunks && cleanupManager_) {
     const double elapsedMs =
@@ -394,9 +369,9 @@ void ServerWorldSet::saveMetadataAndTickets() {
   if (worldDir_.empty())
     return;
   if (const DimensionLevel *ow = overworld(); ow && ow->world) {
-    setWorldMetadataWeather(metadata_, ow->world->clearWeatherTime,
-                            ow->world->rainTime, ow->world->thunderTime,
-                            ow->world->raining, ow->world->thundering);
+    const auto &w = ow->world->weather();
+    setWorldMetadataWeather(metadata_, w.clearWeatherTime, w.rainTime,
+                            w.thunderTime, w.raining, w.thundering);
   }
   setWorldMetadataTime(metadata_, metadata_.gameTime);
   saveWorldMetadata(worldDir_, metadata_);

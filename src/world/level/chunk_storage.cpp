@@ -6,6 +6,7 @@
 // S-4：World 的 naturalSpawnScratch_ 是指向未完整类型的 unique_ptr，
 // 析构函数在本编译单元定义，因此必须在这里看到完整定义。
 #include "redstone/world/level/spawning/natural_spawner.hpp"
+#include "redstone/world/level/world_observers.hpp"
 #include "redstone/world/loot/loot_table_registry.hpp"
 #include "redstone/world/loot/random_sequences.hpp"
 
@@ -78,6 +79,7 @@ bool decodeGeneratedEntityTags(World &world, std::span<const nbt::Tag> tags,
 World::World(int minY, int maxY, int maxNeighborUpdates)
     : randomSequences_(std::make_shared<RandomSequences>()),
       chunkMap_(std::make_unique<ChunkMap>(this)),
+      observers_(std::make_unique<WorldObservers>()),
       entityManager_(std::make_unique<EntitySectionManager>(this)), minY_(minY),
       maxY_(maxY), maxUpdates_(maxNeighborUpdates),
       tickQueue_(std::make_unique<BlockTickQueue>()),
@@ -205,12 +207,12 @@ void World::setDimension(DimensionTypeSpec dimension,
   customSpawnersEnabled = dimension_.customSpawnersEnabled;
   waterEvaporates = dimension_.waterEvaporates;
   fastLava = dimension_.fastLava;
-  baseSkyLightLevel_ = dimension_.defaultBaseSkyLightLevel;
+  weather_.baseSkyLightLevel = dimension_.defaultBaseSkyLightLevel;
   if (!canHaveWeather()) {
-    oRainLevel = 0.0f;
-    rainLevel = 0.0f;
-    oThunderLevel = 0.0f;
-    thunderLevel = 0.0f;
+    weather_.oRainLevel = 0.0f;
+    weather_.rainLevel = 0.0f;
+    weather_.oThunderLevel = 0.0f;
+    weather_.thunderLevel = 0.0f;
   }
   updateSkyBrightness();
 }
@@ -224,37 +226,7 @@ World::~World() {
 }
 World::World(World &&other) noexcept
     : log(std::move(other.log)),
-      blockEntityTicker(std::move(other.blockEntityTicker)),
-      blockUpdateObserver(std::move(other.blockUpdateObserver)),
-      fallingBlockLandObserver(std::move(other.fallingBlockLandObserver)),
-      blockEventObserver(std::move(other.blockEventObserver)),
-      lightPublicationObserver(std::move(other.lightPublicationObserver)),
-      lightChunkLifecycleObserver(std::move(other.lightChunkLifecycleObserver)),
-      blockUpdatesBroadcastObserver(
-          std::move(other.blockUpdatesBroadcastObserver)),
-      entityTrackingBroadcastObserver(
-          std::move(other.entityTrackingBroadcastObserver)),
-      entityAddedObserver(std::move(other.entityAddedObserver)),
-      entityRemovedObserver(std::move(other.entityRemovedObserver)),
-      entityTakenObserver(std::move(other.entityTakenObserver)),
-      nightSkippedObserver(std::move(other.nightSkippedObserver)),
-      weatherEventObserver(std::move(other.weatherEventObserver)),
-      explosionObserver(std::move(other.explosionObserver)),
-      unsupportedRandomTickObserver(
-          std::move(other.unsupportedRandomTickObserver)),
-      managedBlockMutationObserver(
-          std::move(other.managedBlockMutationObserver)),
-      tickMutationObserver(std::move(other.tickMutationObserver)),
-      pistonEntityMutationObserver(
-          std::move(other.pistonEntityMutationObserver)),
-      blockEntityMutationObserver(
-          std::move(other.blockEntityMutationObserver)),
-      managedEntityMutationObserver(
-          std::move(other.managedEntityMutationObserver)),
-      enderPearlTicketObserver(std::move(other.enderPearlTicketObserver)),
       minecartImprovements(other.minecartImprovements),
-      blockTickPositionReady(std::move(other.blockTickPositionReady)),
-      entityTickPositionReady(std::move(other.entityTickPositionReady)),
       heightmapScanStats(other.heightmapScanStats),
       genericBlockEntityTickers(std::move(other.genericBlockEntityTickers)),
       pendingGenericBlockEntityTickers_(
@@ -280,17 +252,12 @@ World::World(World &&other) noexcept
       explosionStats(other.explosionStats),
       clipCalls(other.clipCalls),
       clipCells(other.clipCells),
+      disableExplosionGrid(other.disableExplosionGrid),
       pistonNoClip(other.pistonNoClip),
-      pistonCompletionObserver(std::move(other.pistonCompletionObserver)),
-      tntExplodes(other.tntExplodes),
-      waterSourceConversion(other.waterSourceConversion),
-      lavaSourceConversion(other.lavaSourceConversion),
-      spreadVines(other.spreadVines),
-      fireSpreadRadiusAroundPlayer(other.fireSpreadRadiusAroundPlayer),
+      rules(other.rules),
       waterEvaporates(other.waterEvaporates),
       fastLava(other.fastLava),
       fireSpreadPlayerPositions(std::move(other.fireSpreadPlayerPositions)),
-      randomTickSpeed(other.randomTickSpeed),
       traceUpdates(other.traceUpdates),
       difficulty(other.difficulty),
       worldSpawn(other.worldSpawn),
@@ -299,23 +266,7 @@ World::World(World &&other) noexcept
       // naturalSpawnScratch_ 故意不迁移（内部持有指向旧 World
       // 的 Entity*/World* 坐标缓存，不能跨实例复用），新实例会懒创建。
       seaLevel(other.seaLevel),
-      clearWeatherTime(other.clearWeatherTime),
-      raining(other.raining),
-      rainTime(other.rainTime),
-      thundering(other.thundering),
-      thunderTime(other.thunderTime),
-      oRainLevel(other.oRainLevel),
-      rainLevel(other.rainLevel),
-      oThunderLevel(other.oThunderLevel),
-      thunderLevel(other.thunderLevel),
-      advanceWeather(other.advanceWeather),
-      maxSnowAccumulationHeight(other.maxSnowAccumulationHeight),
       surfaceSlimeSpawnChance(other.surfaceSlimeSpawnChance),
-      spawnMobs(other.spawnMobs),
-      spawnMonsters(other.spawnMonsters),
-      spawnPatrols(other.spawnPatrols),
-      spawnPhantoms(other.spawnPhantoms),
-      spawnWanderingTraders(other.spawnWanderingTraders),
       customSpawnersEnabled(other.customSpawnersEnabled),
       spawnRegistries(other.spawnRegistries),
       naturalSpawnStats(other.naturalSpawnStats),
@@ -332,8 +283,8 @@ World::World(World &&other) noexcept
       loadedChunksSorted_(std::move(other.loadedChunksSorted_)),
       cachedWorldIndexRevision_(other.cachedWorldIndexRevision_),
       randomTickingDirty_(other.randomTickingDirty_),
-      baseSkyLightLevel_(other.baseSkyLightLevel_),
-      lastUpdatedSkyDarken_(other.lastUpdatedSkyDarken_),
+      weather_(other.weather_),
+      observers_(std::move(other.observers_)),
       randValue_(other.randValue_),
       entityManager_(std::move(other.entityManager_)),
       playerGrid_(std::move(other.playerGrid_)),
@@ -349,6 +300,7 @@ World::World(World &&other) noexcept
       fluidDispatches_(other.fluidDispatches_),
       fluidWrites_(other.fluidWrites_),
       time_(other.time_),
+      dayTime_(other.dayTime_),
       subTickCount_(other.subTickCount_),
       stack_(std::move(other.stack_)),
       added_(std::move(other.added_)),
@@ -365,13 +317,9 @@ World::World(World &&other) noexcept
       recentTorchToggles_(std::move(other.recentTorchToggles_)),
       pendingLightCells_(std::move(other.pendingLightCells_)),
       pendingLightChunkKeys_(std::move(other.pendingLightChunkKeys_)),
-      managedLightPublishedObserver(
-          std::move(other.managedLightPublishedObserver)),
       blockEventQueue_(std::move(other.blockEventQueue_)),
       blockEventsToReschedule_(std::move(other.blockEventsToReschedule_)),
-      explosionCache_(other.explosionCache_),
-      explosionGeneration_(other.explosionGeneration_),
-      explosionTargets_(std::move(other.explosionTargets_)) {
+      explosionWorkspace_(std::move(other.explosionWorkspace_)) {
   if (chunkMap_)
     chunkMap_->rebindWorld(this);
   if (entityManager_)
@@ -706,8 +654,8 @@ bool World::installGeneratedProtoChunk(
         // ProtoChunk 句柄切到 World 直读；没有句柄时该请求是廉价空操作。
         (void)lightService_->rebindChunkGeometry(pos.x, pos.z);
       }
-      if (lightChunkLifecycleObserver)
-        lightChunkLifecycleObserver(pos.x, pos.z, true);
+      if (observers_->lightChunkLifecycleObserver)
+        observers_->lightChunkLifecycleObserver(pos.x, pos.z, true);
     } else {
       if (auto input = makeLightChunkInput(pos.x, pos.z)) {
         const std::uint64_t seq = lightService_->submitChunk(std::move(*input));
@@ -716,8 +664,8 @@ bool World::installGeneratedProtoChunk(
               std::max(chunk->requiredLightGeneration, seq);
         chunk->persistedLight.reset();
       }
-      if (lightChunkLifecycleObserver)
-        lightChunkLifecycleObserver(pos.x, pos.z, true);
+      if (observers_->lightChunkLifecycleObserver)
+        observers_->lightChunkLifecycleObserver(pos.x, pos.z, true);
     }
   }
   reconcilePoiFromChunk(pos.x, pos.z, *chunk);
@@ -932,8 +880,8 @@ void World::loadChunk(int x, int z, bool registerLight,
         c.persistedLight.reset();
       }
     }
-    if (!wasLoaded && lightChunkLifecycleObserver)
-      lightChunkLifecycleObserver(x, z, true);
+    if (!wasLoaded && observers_->lightChunkLifecycleObserver)
+      observers_->lightChunkLifecycleObserver(x, z, true);
   }
 }
 
@@ -946,8 +894,8 @@ void World::unloadChunk(int x, int z) {
     // The lifecycle tombstone invalidates both full snapshots and queued owned
     // cell records from this loaded lifetime.
     lightService_->unloadChunk(x, z);
-    if (wasLoaded && lightChunkLifecycleObserver)
-      lightChunkLifecycleObserver(x, z, false);
+    if (wasLoaded && observers_->lightChunkLifecycleObserver)
+      observers_->lightChunkLifecycleObserver(x, z, false);
   }
 }
 
@@ -1006,10 +954,11 @@ void World::enableLighting(LightWorkerOptions options) {
   registerLightCleanupTask();
   lightService_->setPublishCallback(
       [this](std::shared_ptr<const LightChunkSnapshot> snapshot) {
-        if (managedLightPublishedObserver && snapshot)
-          managedLightPublishedObserver(snapshot->chunkX, snapshot->chunkZ);
-        if (lightPublicationObserver)
-          lightPublicationObserver(std::move(snapshot));
+        if (observers_->managedLightPublishedObserver && snapshot)
+          observers_->managedLightPublishedObserver(snapshot->chunkX,
+                                                    snapshot->chunkZ);
+        if (observers_->lightPublicationObserver)
+          observers_->lightPublicationObserver(std::move(snapshot));
       });
   refreshLightSnapshots();
 }
@@ -1492,9 +1441,9 @@ void World::rawSetBlock(Pos p, BlockState state) {
       poiStorage_->onBlockStateChange(PoiPos{p.x, p.y, p.z}, previous,
                                       state.id());
     }
-    if (managedBlockMutationObserver) {
+    if (observers_->managedBlockMutationObserver) {
       const BlockState old = BlockState::fromId(previous);
-      managedBlockMutationObserver(p, old, state);
+      observers_->managedBlockMutationObserver(p, old, state);
     }
     if (lightService_ &&
         lightOptical_->classForState(previous) !=

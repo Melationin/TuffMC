@@ -1,8 +1,34 @@
 #include "world/entity/internal.hpp"
 #include "redstone/world/block/random_tick.hpp"
 #include "redstone/world/chunk/local_section_cache.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 namespace redstone {
+
+// `ServerExplosion.calculateExplodedPositions` 的逐方块探测记忆化缓存：
+// 爆炸射线壳层会反复穿过同一批方块坐标；缓存跨多次爆炸复用，并以递增的代次戳 `generation` 替代每次清零全表。
+struct ExplosionWorkspace {
+  struct CacheEntry {
+    std::uint64_t key = 0;
+    std::uint32_t generation = 0;
+    float resistance = 0.0f;
+    std::uint32_t stateId = 0;
+    bool air = true;
+    bool fluid = false;
+    bool loaded = false;
+  };
+  static constexpr std::size_t kCacheSize = 512;
+  std::array<CacheEntry, kCacheSize> cache{};
+  std::uint32_t generation = 0;
+  // 复用爆炸目标位置暂存缓冲区，在多次爆炸之间保留已分配容量。
+  std::vector<Pos> targets;
+};
+
+void World::ExplosionWorkspaceDeleter::operator()(
+    ExplosionWorkspace *p) const noexcept {
+  delete p;
+}
+
 namespace {
 LivingEntity *indirectExplosionSource(World &world, Entity *source) {
   if (!source)
@@ -398,20 +424,22 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
                    : DamageSource::fromKind(DamageKind::Explosion,
                                             indirectExplosionSource(*this, source),
                                             source, center);
-  std::vector<Pos> &toBlow = explosionTargets_;
+  if (!explosionWorkspace_)
+    explosionWorkspace_.reset(new ExplosionWorkspace());
+  std::vector<Pos> &toBlow = explosionWorkspace_->targets;
   toBlow.clear();
   ++explosionStats.explosions;
   // Lithium-style direct-mapped cache: the ray shell samples the same block
   // positions many times, so the state/fluid/resistance lookup is memoised
   // instead of hitting the chunk map on every step. The table outlives a single
   // explosion, so a generation stamp replaces the per-call zero fill.
-  if (++explosionGeneration_ == 0) {
-    for (auto &entry : explosionCache_)
+  if (++explosionWorkspace_->generation == 0) {
+    for (auto &entry : explosionWorkspace_->cache)
       entry.generation = 0;
-    explosionGeneration_ = 1;
+    explosionWorkspace_->generation = 1;
   }
-  const std::uint32_t generation = explosionGeneration_;
-  auto &blockCache = explosionCache_;
+  const std::uint32_t generation = explosionWorkspace_->generation;
+  auto &blockCache = explosionWorkspace_->cache;
   constexpr std::uint64_t kBlockCacheShift = 55; // 64 - 9
   const auto blockKey = [](Pos p) {
     return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.x)) &
@@ -499,7 +527,7 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
             } else {
               const Pos pos{blockX, blockY, blockZ};
               const std::uint64_t key = blockKey(pos);
-              ExplosionCacheEntry &cached =
+              ExplosionWorkspace::CacheEntry &cached =
                   blockCache[(key * 0x9E3779B97F4A7C15ull) >> kBlockCacheShift];
               if (cached.generation != generation || cached.key != key) {
                 ++explosionStats.probes;
@@ -618,7 +646,7 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
   std::vector<ExplosionStack> stacks;
   ExplosionHitContext destroyCtx;
   destroyCtx.interaction = ExplosionBlockInteraction::Destroy;
-  if (blockExplosionDropDecay)
+  if (rules.blockExplosionDropDecay)
     destroyCtx.explosionRadius = radius;
   destroyCtx.sourceEntity = source;
   destroyCtx.dropUserData = &stacks;
@@ -644,8 +672,8 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
       }
     }
   }
-  if (explosionObserver)
-    explosionObserver(center, radius, static_cast<int>(toBlow.size()));
+  if (observers().explosionObserver)
+    observers().explosionObserver(center, radius, static_cast<int>(toBlow.size()));
 }
 
 void World::explodeTriggerBlock(Entity *source, Vec3 center, float radius) {
@@ -690,8 +718,8 @@ void World::explodeTriggerBlock(Entity *source, Vec3 center, float radius) {
     const double knockback = (1.0 - dist) * exposure * 1.22;
     entity->push(dir * knockback);
   }
-  if (explosionObserver)
-    explosionObserver(center, radius, 0);
+  if (observers().explosionObserver)
+    observers().explosionObserver(center, radius, 0);
 }
 
 } // namespace redstone

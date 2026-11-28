@@ -3,6 +3,7 @@
 #include "redstone/world/entity/decorative_entities.hpp"
 #include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/item/item.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -140,8 +141,8 @@ void ExperienceOrb::playerTouch(World &world, ServerPlayer &player) {
   const int remaining = repairPlayerItems(world, player, xpValue);
   if (remaining > 0)
     player.giveExperiencePoints(remaining);
-  if (world.entityTakenObserver)
-    world.entityTakenObserver(player.id, id, 1);
+  if (world.observers().entityTakenObserver)
+    world.observers().entityTakenObserver(player.id, id, 1);
   --count;
   if (count <= 0)
     discard();

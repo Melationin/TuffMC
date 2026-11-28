@@ -570,7 +570,7 @@ void MinecartTNT::activateMinecart(World &, Pos, bool powered) {
 }
 
 void MinecartTNT::explode(World &world, double speedSqr) {
-  if (!world.tntExplodes) {
+  if (!world.rules.tntExplodes) {
     if (isPrimed())
       discard();
     return;

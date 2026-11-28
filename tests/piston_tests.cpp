@@ -4,6 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <tuple>
+#include "redstone/world/level/world_observers.hpp"
 using namespace redstone;
 void require(bool condition, const char *message) {
   if (!condition)
@@ -402,7 +403,7 @@ void tickerRebindingAndPending() {
   w.setPistonEntity(first, completing);
   w.setPistonEntity(rebound, stale);
   w.setPistonEntity(removed, staleRemoved);
-  w.pistonCompletionObserver = [&](World &world, Pos p) {
+  w.observers().pistonCompletionObserver = [&](World &world, Pos p) {
     if (p != first)
       return;
     world.setPistonEntity(rebound, replacement);
@@ -416,7 +417,7 @@ void tickerRebindingAndPending() {
   require(staleRemoved->progress == 0 && afterRemoval->progress == 0 &&
               newlyAdded->progress == 0,
           "removed ticker and new tickers wait until next pass");
-  w.pistonCompletionObserver = {};
+  w.observers().pistonCompletionObserver = {};
   pistonTickBlockEntities(w);
   require(afterRemoval->progress == 0.5f && newlyAdded->progress == 0.5f,
           "pending tickers advance on next pass");

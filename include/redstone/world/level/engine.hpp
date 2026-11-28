@@ -11,14 +11,18 @@
 #include "redstone/world/entity/mob_category.hpp"
 #include "redstone/core/periodic_cleanup.hpp"
 #include "redstone/world/level/spawning/custom_spawners.hpp"
+#include "redstone/world/level/weather.hpp"
+#include "redstone/world/level/world_game_rules.hpp"
 #include <bit>
 #include <type_traits>
 
 namespace redstone {
 
 struct DamageSource;
+struct ExplosionWorkspace;
 class LootTableRegistry;
 class RandomSequences;
+struct WorldObservers;
 
 // 26.1 方块掉落求值选项（对应 `BlockBehaviour.getDrops` 的 `LootParams` 构建参数）。
 struct BlockLootOptions {
@@ -276,49 +280,8 @@ public:
   std::uint64_t fluidDispatchCount() const { return fluidDispatches_; }
   std::uint64_t fluidWriteCount() const { return fluidWrites_; }
   std::vector<LogEntry> log;
-  std::function<void(World &)> blockEntityTicker;
-  // 位于 `Level.sendBlockUpdated` / `doBlockEvent` 处的只读观测钩子（供网络广播使用）。
-  // 消费方严禁在这些回调内部反向修改模拟状态。
-  std::function<void(Pos, const BlockState &, int)> blockUpdateObserver;
-  // `FallingBlockEntity` 在成功落地并放置方块后、销毁自身之前向追踪者发送的即时位置/状态修正通知。
-  std::function<void(int, Pos, const BlockState &)> fallingBlockLandObserver;
-  std::function<void(const BlockEvent &)> blockEventObserver;
-  // 在完整光照批次发布到主线程之后、且 `ChunkHolder.broadcastChanges` 排空普通方块更新之前执行。
-  std::function<void(std::shared_ptr<const LightChunkSnapshot>)>
-      lightPublicationObserver;
-  // 显式 `World` 加载/卸载通知（独立于玩家会话视距追踪边界），在光照服务接受生命周期变更后于主线程触发。
-  std::function<void(int, int, bool)> lightChunkLifecycleObserver;
-  std::function<void()> blockUpdatesBroadcastObserver;
-  std::function<void()> entityTrackingBroadcastObserver;
-  std::function<void(const Entity &)> entityAddedObserver;
-  std::function<void(int)> entityRemovedObserver;
-  std::function<void(int collectorId, int targetId, int amount)>
-      entityTakenObserver;
-  std::function<void(int entityId, std::uint8_t eventId)> entityEventObserver;
-  std::function<void(int entityId, float hurtDir)> hurtAnimationObserver;
-  std::function<void(int entityId, std::uint8_t action)> entityAnimateObserver;
-  std::function<void()> nightSkippedObserver;
-  std::function<void(std::uint8_t event, float param, bool dimensionOnly)>
-      weatherEventObserver;
-  std::function<void(Vec3, float, int)> explosionObserver;
-  std::function<void(Pos, BlockState, bool isFluid)> unsupportedRandomTickObserver;
-  // 可选安装的 `WorldChunkManager` 脏标钩子：每次实际改变状态的写入（含嵌套 `setBlock`）都会汇报前后状态。
-  std::function<void(Pos, const BlockState &, const BlockState &)>
-      managedBlockMutationObserver;
-  // 计划刻的调度、恢复、执行或移除时触发，汇报受影响的方块位置以便标脏。
-  std::function<void(Pos)> tickMutationObserver;
-  // 移动活塞推进、创建或移除时失效所属区块的持久化方块实体视图。
-  std::function<void(Pos)> pistonEntityMutationObserver;
-  // 任意方块实体（容器、比较器、未知实体等）创建、修改或移除时通知管理器标脏。
-  std::function<void(Pos)> blockEntityMutationObserver;
-  // 方块实体客户端同步更新通知钩子（对应 `ServerLevel.sendBlockUpdated` / `BlockEntity.getUpdatePacket` 广播）。
-  std::function<void(const BlockEntity &)> blockEntitySyncObserver;
-  // 运行时实体刻/增删观测器：同时传递旧坐标与新坐标，使托管管理器只需标脏源区块和目标区块；
-  // 持久 UUID 用于在跨区块移交时独立于运行时实体 ID 追踪实体归属。
-  std::function<void(Vec3, Vec3, const std::array<std::int32_t, 4> &, bool)>
-      managedEntityMutationObserver;
-  // 可选安装的 `TicketType::EnderPearl` 钩子，由 `WorldChunkManager` 注入以在珍珠落点区块续期加载票。
-  std::function<std::int64_t(int chunkX, int chunkZ)> enderPearlTicketObserver;
+  WorldObservers &observers() noexcept { return *observers_; }
+  const WorldObservers &observers() const noexcept { return *observers_; }
   // 可选的 26.1 `MINECART_IMPROVEMENTS` 实验性矿车行为开关。
   bool minecartImprovements = false;
   // 当世界机制（如活塞、传送、水流等）在实体自身 tick 之外移动了实体时，立即同步更新其区段空间索引，
@@ -326,9 +289,6 @@ public:
   void synchronizeEntityAfterMove(Entity &entity, Vec3 previousPosition);
   // 仅用于测试夹具：模拟两次 tick 之间的显式桶迁移，并用稳定的持久 UUID 触发生产跨边界观测回调。
   void moveEntityForManagedTest(const Entity &entity, Vec3 to);
-  // 钩子为空时保持旧版离线测试行为；在线模式下由 `WorldChunkManager` 安装基于票据缓存的位置就绪谓词。
-  std::function<bool(Pos)> blockTickPositionReady;
-  std::function<bool(Pos)> entityTickPositionReady;
   // 高度图直扫柱面的诊断计数器。生产路径默认关闭，仅测试夹具针对长跨度场景开启以验证跳过空区段效果。
   struct HeightmapScanStats {
     bool enabled = false;
@@ -635,25 +595,12 @@ public:
   // 对应 `PistonMovingBlockEntity` 的 `ThreadLocal` `NOCLIP` 守卫。
   // 置位期间，运动方向匹配的移动活塞在碰撞查询中对被推动实体忽略其已移动状态的碰撞形状。
   std::optional<Direction> pistonNoClip;
-  // 可选测试/观测钩子：在移动活塞实体完成推进并被移除后触发。
-  std::function<void(World &, Pos)> pistonCompletionObserver;
-  bool tntExplodes = true;
-  bool mobGriefing = true;
-  bool blockDropsEnabled = true;
-  bool mobDropsEnabled = true;
-  bool blockExplosionDropDecay = true;
-  bool keepInventoryEnabled = false;
-  // 对应 `GameRules.WATER_SOURCE_CONVERSION` / `LAVA_SOURCE_CONVERSION`。
-  // 原版 26.1 默认水开启、熔岩关闭；由 `FlowingFluid.canConvertToSource` 读取。
-  bool waterSourceConversion = true;
-  bool lavaSourceConversion = false;
-  bool spreadVines = true;
-  int fireSpreadRadiusAroundPlayer = 128;
+  // 26.1 游戏规则运行时快照（由 `ServerWorldSet` / `/gamerule` 注入，保持按值访问零间接开销）。
+  WorldGameRules rules{};
+  void applyGameRules(const WorldGameRules &r) noexcept { rules = r; }
   bool waterEvaporates = false;
   bool fastLava = false;
   std::vector<Vec3> fireSpreadPlayerPositions;
-  int randomTickSpeed = 3;
-  int maxEntityCramming = 24;
   bool traceUpdates = false;
   // === S-0：运行期自然刷怪（`NaturalSpawner` / `Mob.checkDespawn`）的世界级前置状态 ===
   // 对应 `Level.getDifficulty()` / `LevelData.getDifficulty()`。
@@ -677,27 +624,17 @@ public:
   // TODO(S-3): 尚未从 NoiseGeneratorSettings / level.dat 接线，由调用方（server_worlds）显式设置。
   int seaLevel = 63;
   void setSeaLevel(int value) noexcept { seaLevel = value; }
-  // 对应 26.1 `WeatherData`（持久化天气计时与状态）及 `Level` 运行时平滑强度。
-  int clearWeatherTime = 0;
-  bool raining = false;
-  int rainTime = 0;
-  // 对应 Level.isThundering() / WeatherData.isThundering()。
-  bool thundering = false;
-  int thunderTime = 0;
-  float oRainLevel = 0.0f;
-  float rainLevel = 0.0f;
-  float oThunderLevel = 0.0f;
-  float thunderLevel = 0.0f;
-  // 对应 26.1 `GameRules.ADVANCE_WEATHER` 与 `GameRules.MAX_SNOW_ACCUMULATION_HEIGHT`。
-  bool advanceWeather = true;
-  int maxSnowAccumulationHeight = 1;
+  WeatherState &weather() noexcept { return weather_; }
+  const WeatherState &weather() const noexcept { return weather_; }
 
   bool canHaveWeather() const noexcept;
   float getRainLevel(float partial = 1.0f) const noexcept {
-    return oRainLevel + partial * (rainLevel - oRainLevel);
+    return weather_.oRainLevel +
+           partial * (weather_.rainLevel - weather_.oRainLevel);
   }
   float getThunderLevel(float partial = 1.0f) const noexcept {
-    return (oThunderLevel + partial * (thunderLevel - oThunderLevel)) *
+    return (weather_.oThunderLevel +
+            partial * (weather_.thunderLevel - weather_.oThunderLevel)) *
            getRainLevel(partial);
   }
   void setRainLevel(float value) noexcept;
@@ -713,11 +650,14 @@ public:
   void prepareWeather() noexcept;
   void resetWeatherCycle() noexcept;
   void advanceWeatherCycle();
-  void setThundering(bool value) noexcept { thundering = value; }
+  void setThundering(bool value) noexcept { weather_.thundering = value; }
   void setBaseSkyLightLevel(float value) noexcept {
-    baseSkyLightLevel_ = value < 0.0f ? 0.0f : (value > 15.0f ? 15.0f : value);
+    weather_.baseSkyLightLevel =
+        value < 0.0f ? 0.0f : (value > 15.0f ? 15.0f : value);
   }
-  float baseSkyLightLevel() const noexcept { return baseSkyLightLevel_; }
+  float baseSkyLightLevel() const noexcept {
+    return weather_.baseSkyLightLevel;
+  }
   void updateSkyBrightness() noexcept;
   int getHeight(HeightmapType type, int blockX, int blockZ) const;
   bool canSeeSky(Pos pos) const;
@@ -730,21 +670,6 @@ public:
   // 原版由 moon phase 时间线调制为 MOON_BRIGHTNESS_PER_PHASE[phase] * 0.5F（0.0..0.5）。
   // TODO(S-5): 月相/时间线（Timelines.MOON）未实现，这里保存可配置的当前值，默认满月 0.5。
   float surfaceSlimeSpawnChance = 0.5f;
-  // === S-4：运行期自然刷怪（NaturalSpawner）===
-  // 对应 GameRules.SPAWN_MOBS / GameRules.SPAWN_MONSTERS 的运行期快照。
-  // 由 ServerWorldSet::open 从 WorldGameRules 注入一次；运行期绝不重读
-  // game_rules.dat（规则变化时由调用方重新赋值）。
-  bool spawnMobs = true;
-  bool spawnMonsters = true;
-  // S-5：GameRules.SPAWN_PATROLS / SPAWN_PHANTOMS / SPAWN_WANDERING_TRADERS 的运行期快照。
-  // 由 ServerWorldSet::open 从 WorldGameRules 注入一次，运行期绝不重读 game_rules.dat。
-  bool spawnPatrols = true;
-  bool spawnPhantoms = true;
-  bool spawnWanderingTraders = true;
-  // 26.1 GameRules.PLAYERS_NETHER_PORTAL_DEFAULT_DELAY /
-  // PLAYERS_NETHER_PORTAL_CREATIVE_DELAY 的运行期快照。
-  int playersNetherPortalDefaultDelay = 80;
-  int playersNetherPortalCreativeDelay = 0;
   // S-5：CustomSpawnerSet 在原版只挂载在 minecraft:overworld（由 setDimension 维护）。
   bool customSpawnersEnabled = true;
   // 刷怪表来源（群系 spawners / spawn_costs、结构 spawn_overrides）。
@@ -804,8 +729,8 @@ public:
   // `skyDarken` 的合法区间是 0..15（15 - skyLightLevel）。
   void setSkyDarken(int value) noexcept {
     skyDarken = value < 0 ? 0 : (value > 15 ? 15 : value);
-    baseSkyLightLevel_ = 15.0f - static_cast<float>(skyDarken);
-    lastUpdatedSkyDarken_ = skyDarken;
+    weather_.baseSkyLightLevel = 15.0f - static_cast<float>(skyDarken);
+    weather_.lastUpdatedSkyDarken = skyDarken;
   }
   // 逐刻推进天空光衰减。原版的推进来源（时间/天气）尚未实现，
   // 因此这里只做状态推进，供夹具与后续环境属性系统调用。
@@ -980,8 +905,8 @@ private:
   std::vector<TickingChunkEntry> loadedChunksSorted_;
   std::uint64_t cachedWorldIndexRevision_ = ~std::uint64_t{0};
   bool randomTickingDirty_ = false;
-  float baseSkyLightLevel_ = 15.0f;
-  int lastUpdatedSkyDarken_ = 0;
+  WeatherState weather_{};
+  std::unique_ptr<WorldObservers> observers_;
   std::uint32_t randValue_ = 0x61c88647u;
   int nextRandomBlockIndex();
   void addRandomTickingChunk(Chunk &chunk, std::uint64_t key);
@@ -1113,7 +1038,6 @@ private:
   bool managedChunkPersistenceState(int x, int z, std::string &reason) const;
   bool managedChunkTransientUnloadState(int x, int z,
                                         std::string &reason) const;
-  std::function<void(int, int)> managedLightPublishedObserver;
 
   // 对应 `ServerLevel.blockEvents`（`ObjectLinkedOpenHashSet`）与重调度列表。
   struct BlockEventQueue;
@@ -1121,21 +1045,10 @@ private:
   std::vector<BlockEvent> blockEventsToReschedule_;
   std::int64_t nextSubTickCount();
 
-  // `ServerExplosion.calculateExplodedPositions` 的逐方块探测记忆化缓存：
-  // 爆炸射线壳层会反复穿过同一批方块坐标；缓存跨多次爆炸复用，并以递增的代次戳 `generation` 替代每次清零全表。
-  struct ExplosionCacheEntry {
-    std::uint64_t key = 0;
-    std::uint32_t generation = 0;
-    float resistance = 0.0f;
-    std::uint32_t stateId = 0;
-    bool air = true;
-    bool fluid = false;
-    bool loaded = false;
+  struct ExplosionWorkspaceDeleter {
+    void operator()(ExplosionWorkspace *p) const noexcept;
   };
-  static constexpr std::size_t kExplosionCacheSize = 512;
-  std::array<ExplosionCacheEntry, kExplosionCacheSize> explosionCache_{};
-  std::uint32_t explosionGeneration_ = 0;
-  // 复用爆炸目标位置暂存缓冲区，在多次爆炸之间保留已分配容量。
-  std::vector<Pos> explosionTargets_;
+  std::unique_ptr<ExplosionWorkspace, ExplosionWorkspaceDeleter>
+      explosionWorkspace_;
 };
 } // namespace redstone

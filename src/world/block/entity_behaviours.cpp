@@ -162,7 +162,7 @@ void pointedDripstoneProjectileHit(World &world, const BlockState &state,
 // ---- onExplosionHit ----
 void defaultExplosionDestroy(World &world, Pos pos, const BlockState &state,
                              const ExplosionHitContext &ctx) {
-  if (ctx.onDrop && world.blockDropsEnabled) {
+  if (ctx.onDrop && world.rules.blockDrops) {
     BlockLootOptions opts;
     opts.breaker = ctx.sourceEntity;
     opts.explosionRadius = ctx.explosionRadius;
@@ -187,7 +187,7 @@ void tntExplosionHit(World &world, Pos pos, const BlockState &,
   if (ctx.interaction != ExplosionBlockInteraction::Destroy)
     return;
   world.setBlock(pos, airState(), 3);
-  if (world.tntExplodes) {
+  if (world.rules.tntExplodes) {
     constexpr int fuse = 80;
     const int randomized = world.random.nextInt(fuse / 4) + fuse / 8;
     world.spawnPrimedTnt({pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5},

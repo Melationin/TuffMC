@@ -170,7 +170,7 @@ int countCatsNear(World &world, Pos center, double horizontal, double vertical) 
 void WanderingTraderSpawner::tick(World &world, bool spawnEnemies,
                                   CustomSpawnerStats &stats) {
   (void)spawnEnemies; // 原版该 spawner 不读取 spawnEnemies
-  if (!world.spawnWanderingTraders)
+  if (!world.rules.spawnWanderingTraders)
     return;
   ++stats.traderTimerTicks;
   if (--tickDelay_ > 0)
@@ -281,7 +281,7 @@ bool WanderingTraderSpawner::spawn(World &world, CustomSpawnerStats &stats) {
 // ===========================================================================
 void PatrolSpawner::tick(World &world, bool spawnEnemies,
                          CustomSpawnerStats &stats) {
-  if (!spawnEnemies || !world.spawnPatrols)
+  if (!spawnEnemies || !world.rules.spawnPatrols)
     return;
   ++stats.patrolTimerTicks;
   if (--nextTick_ > 0)
@@ -381,7 +381,7 @@ bool PatrolSpawner::spawnPatrolMember(World &world, Pos pos, bool leader,
 // ===========================================================================
 void PhantomSpawner::tick(World &world, bool spawnEnemies,
                           CustomSpawnerStats &stats) {
-  if (!spawnEnemies || !world.spawnPhantoms)
+  if (!spawnEnemies || !world.rules.spawnPhantoms)
     return;
   ++stats.phantomTimerTicks;
   if (--nextTick_ > 0)
@@ -576,7 +576,7 @@ void redstone::World::tickCustomSpawners(bool spawnEnemies) {
   worldgen::CustomSpawnerStats &stats = customSpawners_.stats;
   ++stats.ticks;
   // ServerChunkCache.tickChunks 只在 doMobSpawning 为真时调用 customSpawners。
-  if (!spawnMobs) {
+  if (!rules.spawnMobs) {
     ++stats.skippedSpawnMobsDisabled;
     stats.lastTickNs = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(

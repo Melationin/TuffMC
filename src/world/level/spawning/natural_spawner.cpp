@@ -1,4 +1,5 @@
 #include "redstone/world/level/spawning/natural_spawner.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include "redstone/world/chunk/local_section_cache.hpp"
 #include "redstone/world/level/engine.hpp"
@@ -704,7 +705,7 @@ bool canSpawnEntitiesInChunk(World &world, int chunkX, int chunkZ) {
   if (!world.isChunkLoaded(chunkX, chunkZ))
     return false;
   const Pos anchor{chunkX * 16, world.minY(), chunkZ * 16};
-  if (world.entityTickPositionReady && !world.entityTickPositionReady(anchor))
+  if (world.observers().entityTickPositionReady && !world.observers().entityTickPositionReady(anchor))
     return false;
   // WorldBorder.isWithinBounds(ChunkPos)：本仓库只有内置默认边界，覆盖区块的两个角。
   return isWithinWorldBorder(anchor) &&
@@ -944,7 +945,7 @@ void redstone::World::tickNaturalSpawning() {
             .count());
     return;
   }
-  if (!spawnMobs) {
+  if (!rules.spawnMobs) {
     // 原版仍会构建 SpawnState 再得到空类别表；这里直接跳过（无可观察刷怪差异），
     // 避免在规则关闭时白付 O(E) 遍历。
     ++stats.skippedDisabled;
@@ -971,7 +972,7 @@ void redstone::World::tickNaturalSpawning() {
   stats.spawnableChunkCount = static_cast<std::uint64_t>(chunkCount);
 
   const bool spawnEnemies =
-      difficulty != Difficulty::Peaceful && spawnMobs && spawnMonsters;
+      difficulty != Difficulty::Peaceful && rules.spawnMobs && rules.spawnMonsters;
   // 对应 this.level.getGameTime() % 400L == 0L（tickChunks 在 +1 之后调用，
   // 与 World::time_ 的当前刻一致）。
   const bool spawnPersistent = (gameTime() % 400) == 0;
@@ -1002,7 +1003,7 @@ void redstone::World::tickNaturalSpawning() {
     // 对应 tickSpawningChunk 的 canSpawnEntitiesInChunk（票据/边界门控）。
     const Pos anchor{chunkX * 16, minY_, chunkZ * 16};
     if (!centerChunk ||
-        (entityTickPositionReady && !entityTickPositionReady(anchor)) ||
+        (observers().entityTickPositionReady && !observers().entityTickPositionReady(anchor)) ||
         !isWithinWorldBorder(anchor) ||
         !isWithinWorldBorder(
             Pos{chunkX * 16 + 15, maxY_ - 1, chunkZ * 16 + 15})) {

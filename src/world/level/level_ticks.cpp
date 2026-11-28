@@ -1,4 +1,5 @@
 #include "world/level/internal.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 namespace redstone {
 bool ScheduledTickDrainOrder::operator()(const ScheduledTick &a,
@@ -45,15 +46,15 @@ void World::scheduleTick(Pos p, const BlockRef &block, int delay,
 bool World::scheduleTick(const ScheduledTick &tick) {
   const auto key = chunkKey(chunkIndex(tick.pos.x), chunkIndex(tick.pos.z));
   const bool changed = tickQueue_->schedule(key, tick, tick.block.block());
-  if (changed && tickMutationObserver)
-    tickMutationObserver(tick.pos);
+  if (changed && observers().tickMutationObserver)
+    observers().tickMutationObserver(tick.pos);
   return changed;
 }
 bool World::restoreScheduledTick(const ScheduledTick &tick) {
   const auto key = chunkKey(chunkIndex(tick.pos.x), chunkIndex(tick.pos.z));
   const bool changed = tickQueue_->restore(key, tick, tick.block.block());
-  if (changed && tickMutationObserver)
-    tickMutationObserver(tick.pos);
+  if (changed && observers().tickMutationObserver)
+    observers().tickMutationObserver(tick.pos);
   return changed;
 }
 bool World::hasScheduledTick(Pos p, const BlockRef &block) const {
@@ -136,8 +137,8 @@ ChunkTickSnapshot World::takeChunkTicks(int chunkX, int chunkZ) {
     (*container)->releaseStorage();
     fluidTickQueue_->nextTickForContainer.erase(key);
   }
-  if (tickMutationObserver)
-    tickMutationObserver({chunkX * 16, minY_, chunkZ * 16});
+  if (observers().tickMutationObserver)
+    observers().tickMutationObserver({chunkX * 16, minY_, chunkZ * 16});
   return result;
 }
 
@@ -163,8 +164,8 @@ bool World::scheduleFluidTick(const ScheduledTick &tick, const FluidRef &fluid) 
     return false;
   const auto key = chunkKey(chunkIndex(tick.pos.x), chunkIndex(tick.pos.z));
   const bool changed = fluidTickQueue_->schedule(key, tick, fluid.fluid());
-  if (changed && tickMutationObserver)
-    tickMutationObserver(tick.pos);
+  if (changed && observers().tickMutationObserver)
+    observers().tickMutationObserver(tick.pos);
   return changed;
 }
 bool World::restoreFluidTick(const ScheduledTick &tick, const FluidRef &fluid) {
@@ -172,8 +173,8 @@ bool World::restoreFluidTick(const ScheduledTick &tick, const FluidRef &fluid) {
     return false;
   const auto key = chunkKey(chunkIndex(tick.pos.x), chunkIndex(tick.pos.z));
   const bool changed = fluidTickQueue_->restore(key, tick, fluid.fluid());
-  if (changed && tickMutationObserver)
-    tickMutationObserver(tick.pos);
+  if (changed && observers().tickMutationObserver)
+    observers().tickMutationObserver(tick.pos);
   return changed;
 }
 bool World::hasFluidTick(Pos p, const FluidRef &fluid) const {
@@ -224,8 +225,8 @@ void World::observerNotify(Pos p, const BlockState &s) {
 // ServerLevel.tickBlock: re-read the position and only dispatch when the block
 // identity still matches. A stale tick silently does nothing.
 void World::tickBlockAt(Pos pos, const Block *expected) {
-  if (tickMutationObserver)
-    tickMutationObserver(pos);
+  if (observers().tickMutationObserver)
+    observers().tickMutationObserver(pos);
   if (traceUpdates)
     log.push_back({"scheduled_tick", pos,
                    expected ? expected->name() : std::string{}});
@@ -241,8 +242,8 @@ void World::tickBlockAt(Pos pos, const Block *expected) {
 // versa. Flow behaviour itself is task F-3; until then a due tick only records
 // itself so the queue can be exercised.
 void World::tickFluidAt(Pos pos, const Fluid *expected) {
-  if (tickMutationObserver)
-    tickMutationObserver(pos);
+  if (observers().tickMutationObserver)
+    observers().tickMutationObserver(pos);
   ++fluidDispatches_;
   if (!expected)
     return;
@@ -289,7 +290,7 @@ void World::runEvents() {
     BlockEvent e;
     blockEventQueue_->removeFirst(e);
     if (!isLoaded(e.pos) ||
-        (blockTickPositionReady && !blockTickPositionReady(e.pos))) {
+        (observers().blockTickPositionReady && !observers().blockTickPositionReady(e.pos))) {
       blockEventsToReschedule_.push_back(std::move(e));
       continue;
     }
@@ -300,8 +301,8 @@ void World::runEvents() {
       continue;
     const bool accepted =
         s.block().triggerEvent(*this, e.pos, s, e.type, e.data);
-    if (accepted && blockEventObserver)
-      blockEventObserver(e);
+    if (accepted && observers().blockEventObserver)
+      observers().blockEventObserver(e);
   }
   for (auto &e : blockEventsToReschedule_)
     blockEventQueue_->add(e);

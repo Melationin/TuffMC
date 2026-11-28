@@ -12,6 +12,7 @@
 #include <thread>
 #include <tuple>
 #include <vector>
+#include "redstone/world/level/world_observers.hpp"
 using namespace redstone;
 namespace {
 struct GrassTickFixture : RandomTickAccess {
@@ -684,7 +685,7 @@ void lowMemorySectionCompaction() {
   // Sparse random ticking works across bit-packed storage.
   w.loadChunk(2, 0);
   w.setSeed(77);
-  w.randomTickSpeed = 400;
+  w.rules.randomTickSpeed = 400;
   w.rawSetBlock({32, 64, 0}, Blocks::GRASS_BLOCK.defaultState());
   w.rawSetBlock({32, 65, 0}, Blocks::WATER.defaultState());
   assert(w.sectionStorageBitsForTest(2, secY, 0) == 2);
@@ -1008,7 +1009,7 @@ int main() {
   events.loadChunk(0, 0);
   events.rawSetBlock({0, 0, 0}, defaultState("note_block"));
   bool saw = false;
-  events.blockEntityTicker = [&](World &v) {
+  events.observers().blockEntityTicker = [&](World &v) {
     assert(!v.isHandlingTick());
     for (auto &e : v.log)
       if (e.kind == "note")
@@ -1426,7 +1427,7 @@ int main() {
 
     // 1. Empty chunk & randomTickSpeed == 0 are O(1) skipped.
     rw.rawSetBlock({1, 64, 1}, Blocks::STONE.defaultState());
-    rw.randomTickSpeed = 100;
+    rw.rules.randomTickSpeed = 100;
     rw.tick();
     assert(rw.randomTickStats.chunksVisited == 0);
     assert(rw.randomTickStats.sectionsVisited == 0);
@@ -1449,27 +1450,27 @@ int main() {
 
     // 3. randomTickSpeed == 0 skips even when ticking blocks exist.
     rw.randomTickStats.reset();
-    rw.randomTickSpeed = 0;
+    rw.rules.randomTickSpeed = 0;
     rw.tick();
     assert(rw.randomTickStats.chunksVisited == 0);
 
     // 4. Unload removes chunk from randomTickingChunks_; reload restores it.
     rw.unloadChunk(0, 0);
-    rw.randomTickSpeed = 10;
+    rw.rules.randomTickSpeed = 10;
     rw.tick();
     assert(rw.randomTickStats.chunksVisited == 0);
     rw.loadChunk(0, 0);
 
     // 5. entityTickPositionReady gates chunk random ticking.
     bool allowEntityTick = false;
-    rw.entityTickPositionReady = [&](Pos) { return allowEntityTick; };
+    rw.observers().entityTickPositionReady = [&](Pos) { return allowEntityTick; };
     rw.tick();
     assert(rw.randomTickStats.chunksVisited == 0);
     allowEntityTick = true;
     rw.tick();
     assert(rw.randomTickStats.chunksVisited == 1);
     assert(rw.randomTickStats.sectionsSparsePath == 1);
-    rw.entityTickPositionReady = {};
+    rw.observers().entityTickPositionReady = {};
 
     // 6. 8->16 bit palette widening preserves ticking counts & sparse lookup.
     std::vector<BlockState> wideStates;
@@ -1497,7 +1498,7 @@ int main() {
     gw.loadChunk(0, 0);
     gw.rawSetBlock({4, 64, 4}, Blocks::GRASS_BLOCK.defaultState());
     gw.rawSetBlock({4, 65, 4}, Blocks::WATER.defaultState());
-    gw.randomTickSpeed = 400;
+    gw.rules.randomTickSpeed = 400;
     for (int t = 0; t < 200 && gw.getBlock({4, 64, 4}).is(Blocks::GRASS_BLOCK); ++t)
       gw.tick();
     assert(gw.getBlock({4, 64, 4}).is(Blocks::DIRT));
@@ -1521,7 +1522,7 @@ int main() {
     assert(bright.has_value() && *bright >= 9);
 
     gw.randomTickStats.reset();
-    gw.randomTickSpeed = 500;
+    gw.rules.randomTickSpeed = 500;
     for (int t = 0;
          t < 200 && (!gw.getBlock({7, 64, 8}).is(Blocks::GRASS_BLOCK) ||
                      !gw.getBlock({9, 64, 8}).is(Blocks::GRASS_BLOCK));
@@ -1551,7 +1552,7 @@ int main() {
       }
     }
     assert(dw.sectionTickingBlockCountForTest(0, 4, 0) == 450);
-    dw.randomTickSpeed = 3;
+    dw.rules.randomTickSpeed = 3;
     dw.tick();
     assert(dw.randomTickStats.sectionsDensePath == 1);
     assert(dw.randomTickStats.sectionsSparsePath == 0);
@@ -1563,7 +1564,7 @@ int main() {
     lw.setSeed(11);
     lw.loadChunk(0, 0);
     lw.rawSetBlock({1, 64, 1}, Blocks::LAVA.defaultState());
-    lw.randomTickSpeed = 4000;
+    lw.rules.randomTickSpeed = 4000;
     lw.tick();
     assert(lw.randomTickStats.blocksTicked > 0);
     assert(lw.randomTickStats.fluidsTicked == lw.randomTickStats.blocksTicked);
@@ -1582,8 +1583,8 @@ int main() {
       fw.enableLighting();
       fw.lightService()->waitIdleForTesting();
       fw.lightService()->drainPublished();
-      fw.fireSpreadRadiusAroundPlayer = 128; // no players -> no fire
-      fw.randomTickSpeed = 4096;
+      fw.rules.fireSpreadRadiusAroundPlayer = 128; // no players -> no fire
+      fw.rules.randomTickSpeed = 4096;
       fw.tick();
       assert(!fw.getBlock({8, 66, 8}).is(Blocks::FIRE));
       fw.fireSpreadPlayerPositions.push_back({8.0, 64.0, 8.0});
@@ -1608,7 +1609,7 @@ int main() {
       sw.enableLighting();
       sw.lightService()->waitIdleForTesting();
       sw.lightService()->drainPublished();
-      sw.randomTickSpeed = 4096;
+      sw.rules.randomTickSpeed = 4096;
       for (int i = 0; i < 4; ++i)
         sw.tick();
       assert(sw.getBlock({4, 64, 4}).is(Blocks::SNOW));
@@ -1632,7 +1633,7 @@ int main() {
       mw.enableLighting();
       mw.lightService()->waitIdleForTesting();
       mw.lightService()->drainPublished();
-      mw.randomTickSpeed = 4096;
+      mw.rules.randomTickSpeed = 4096;
       bool grewOnStone = false;
       for (int i = 0; i < 600 && !grewOnStone; ++i) {
         mw.tick();
@@ -1694,7 +1695,7 @@ int main() {
       pw.enableLighting();
       pw.lightService()->waitIdleForTesting();
       pw.lightService()->drainPublished();
-      pw.randomTickSpeed = 4096;
+      pw.rules.randomTickSpeed = 4096;
       for (int i = 0; i < 300; ++i)
         pw.tick();
 

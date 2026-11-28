@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cmath>
 #include <vector>
+#include "redstone/world/level/world_observers.hpp"
 
 using namespace redstone;
 
@@ -110,7 +111,7 @@ void testItemAndXpPickup() {
   world.addEntity(player);
 
   std::vector<std::tuple<int, int, int>> taken;
-  world.entityTakenObserver = [&](int collectorId, int targetId, int amount) {
+  world.observers().entityTakenObserver = [&](int collectorId, int targetId, int amount) {
     taken.emplace_back(collectorId, targetId, amount);
   };
 
@@ -198,7 +199,7 @@ void testBedSleepSkipsNight() {
   world.addEntity(player);
 
   int skippedCount = 0;
-  world.nightSkippedObserver = [&]() { ++skippedCount; };
+  world.observers().nightSkippedObserver = [&]() { ++skippedCount; };
   player->timeSinceRest = 80000;
   assert(player->timeSinceRest == 80000);
   assert(player->sleepInBedAt(world, {3, 64, 3}));

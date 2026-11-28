@@ -2086,7 +2086,7 @@ std::vector<ItemStack> World::evaluateBlockLoot(Pos pos, const BlockState &state
   params.blockEntity = be;
   params.tool = options.tool ? options.tool : &emptyTool;
   params.thisEntity = options.breaker;
-  if (options.explosionRadius.has_value() && blockExplosionDropDecay)
+  if (options.explosionRadius.has_value() && rules.blockExplosionDropDecay)
     params.explosionRadius = options.explosionRadius;
   params.dynamicDropUserData = const_cast<BlockEntity *>(be);
   params.dynamicDropCallback = [](void *ud, std::string_view location,
@@ -2121,7 +2121,7 @@ std::vector<ItemStack> World::evaluateBlockLoot(Pos pos, const BlockState &state
 
 void World::dropBlockLoot(Pos pos, const BlockState &state,
                           const BlockLootOptions &options) {
-  if (options.checkGameRule && !blockDropsEnabled)
+  if (options.checkGameRule && !rules.blockDrops)
     return;
   for (const auto &drop : evaluateBlockLoot(pos, state, options)) {
     spawnItem(pos, drop);

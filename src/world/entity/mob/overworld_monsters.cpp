@@ -237,7 +237,7 @@ public:
   bool canUse(World &world) override {
     if (!enderman_.getCarriedBlock().has_value())
       return false;
-    if (!world.mobGriefing)
+    if (!world.rules.mobGriefing)
       return false;
     const int chance = reducedTickDelay(2000);
     return chance <= 0 || world.random.nextInt(chance) == 0;
@@ -294,7 +294,7 @@ public:
   bool canUse(World &world) override {
     if (enderman_.getCarriedBlock().has_value())
       return false;
-    if (!world.mobGriefing)
+    if (!world.rules.mobGriefing)
       return false;
     const int chance = reducedTickDelay(20);
     return chance <= 0 || world.random.nextInt(chance) == 0;

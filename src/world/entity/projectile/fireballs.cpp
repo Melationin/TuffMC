@@ -260,7 +260,7 @@ void SmallFireball::onHitBlock(World &world, const BlockHitResult &hit) {
   AbstractHurtingProjectile::onHitBlock(world, hit);
   Entity *owner = getOwner(world);
   const bool isMobOwner = dynamic_cast<Mob *>(owner) != nullptr;
-  if (!isMobOwner || world.mobGriefing) {
+  if (!isMobOwner || world.rules.mobGriefing) {
     const Pos firePos = hit.pos.relative(hit.direction);
     if (world.isLoaded(firePos) && isAirState(world.getBlock(firePos))) {
       const BlockState state = firePlacementState(world, firePos);
@@ -285,12 +285,12 @@ bool LargeFireball::shouldBlockExplode(const World &world, Pos pos,
   (void)pos;
   (void)state;
   (void)power;
-  return world.mobGriefing;
+  return world.rules.mobGriefing;
 }
 
 void LargeFireball::explodeAndDiscard(World &world) {
   world.explode(this, position, static_cast<float>(explosionPower_),
-                world.mobGriefing);
+                world.rules.mobGriefing);
   discard();
 }
 

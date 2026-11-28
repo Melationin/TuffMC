@@ -1,5 +1,6 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -216,8 +217,8 @@ void FallingBlockEntity::tick(World &world) {
               world.log.push_back({"anvil_land", pos, finalState.name()});
             if (blockData.has_value())
               restoreFallingBlockData(world, pos, finalState, *blockData);
-            if (world.fallingBlockLandObserver)
-              world.fallingBlockLandObserver(id, pos, world.getBlock(pos));
+            if (world.observers().fallingBlockLandObserver)
+              world.observers().fallingBlockLandObserver(id, pos, world.getBlock(pos));
             discard();
           } else if (dropItem) {
             discard();

@@ -666,12 +666,12 @@ void testSnowGolemRangedTrailWaterUltrawarmShearsAndNbt() {
     world.addEntity(sgMob);
 
     // mobGriefing=false leaves no snow.
-    world.mobGriefing = false;
+    world.rules.mobGriefing = false;
     world.tick();
     O3_CHECK(world.getBlock(Pos{0, 64, 0}).isAir());
 
     // mobGriefing=true places snow trail under feet.
-    world.mobGriefing = true;
+    world.rules.mobGriefing = true;
     world.tick();
     O3_CHECK(world.getBlock(Pos{0, 64, 0}).is(Blocks::SNOW));
 

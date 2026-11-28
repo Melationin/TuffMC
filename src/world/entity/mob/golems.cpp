@@ -278,7 +278,7 @@ void SnowGolem::aiStep(World &world) {
   if (shouldSnowGolemMelt(world, blockPosition())) {
     hurtServer(world, DamageSource::fromKind(DamageKind::Fire), 1.0f);
   }
-  if (!world.mobGriefing) {
+  if (!world.rules.mobGriefing) {
     return;
   }
   const BlockState snow = Blocks::SNOW.defaultState();

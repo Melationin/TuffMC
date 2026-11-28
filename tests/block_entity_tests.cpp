@@ -8,6 +8,7 @@
 #ifdef REDSTONE_HAVE_PROTOCOL
 #include "redstone/network/session.hpp"
 #include "redstone/network/wire.hpp"
+#include "redstone/world/level/world_observers.hpp"
 #endif
 
 #include <cassert>
@@ -473,7 +474,7 @@ void testProtocolBlockEntitySync(const std::filesystem::path &assetsDir) {
   Session watching(world, data, nearOpts);
   Session far(world, data, farOpts);
   std::vector<Session *> sessions{&watching, &far};
-  world.blockEntitySyncObserver = [&](const BlockEntity &be) {
+  world.observers().blockEntitySyncObserver = [&](const BlockEntity &be) {
     for (Session *s : sessions)
       if (!s->closed())
         s->blockEntityUpdated(be);

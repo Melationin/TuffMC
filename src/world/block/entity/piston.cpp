@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "redstone/world/level/world_observers.hpp"
 
 namespace redstone {
 namespace {
@@ -615,7 +616,7 @@ void pistonTickBlockEntities(World &w) {
     PistonMovingBlockEntity &e = *slot.entity;
     if (e.removed || !w.isLoaded(e.pos))
       continue;
-    if (w.blockTickPositionReady && !w.blockTickPositionReady(e.pos))
+    if (w.observers().blockTickPositionReady && !w.observers().blockTickPositionReady(e.pos))
       continue;
     e.lastTicked = w.gameTime();
     e.progressO = e.progress;
@@ -623,8 +624,8 @@ void pistonTickBlockEntities(World &w) {
       eraseEntity(w, e.pos);
       if (w.traceUpdates)
         w.log.push_back({"piston_entity_remove", e.pos, ""});
-      if (w.pistonCompletionObserver)
-        w.pistonCompletionObserver(w, e.pos);
+      if (w.observers().pistonCompletionObserver)
+        w.observers().pistonCompletionObserver(w, e.pos);
       if (w.getBlock(e.pos).is(Blocks::MOVING_PISTON)) {
         if (w.traceUpdates)
           w.log.push_back({"piston_shape_resolve", e.pos, ""});
@@ -652,8 +653,8 @@ void pistonTickBlockEntities(World &w) {
       moveCollidedEntities(w, e.pos, next, e);
       moveStuckEntities(w, e.pos, next, e);
       e.progress = std::min(1.0f, next);
-      if (w.pistonEntityMutationObserver)
-        w.pistonEntityMutationObserver(e.pos);
+      if (w.observers().pistonEntityMutationObserver)
+        w.observers().pistonEntityMutationObserver(e.pos);
     }
   }
   w.sweepPistonTickers();

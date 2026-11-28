@@ -152,7 +152,7 @@ void testNetherPortalRandomTick() {
   // Overworld + Normal difficulty spawns zombified_piglin with portal cooldown.
   {
     World w = makePortalWorld(Difficulty::Normal, overworldDimensionType());
-    w.randomTickSpeed = 4096;
+    w.rules.randomTickSpeed = 4096;
     for (int t = 0; t < 200 && countPiglins(w) == 0; ++t)
       w.tick();
     require(countPiglins(w) > 0,
@@ -168,7 +168,7 @@ void testNetherPortalRandomTick() {
   // Peaceful difficulty spawns 0.
   {
     World w = makePortalWorld(Difficulty::Peaceful, overworldDimensionType());
-    w.randomTickSpeed = 4096;
+    w.rules.randomTickSpeed = 4096;
     for (int t = 0; t < 50; ++t)
       w.tick();
     require(countPiglins(w) == 0,
@@ -178,7 +178,7 @@ void testNetherPortalRandomTick() {
   // Nether dimension spawns 0 (NETHER_PORTAL_SPAWNS_PIGLINS == false).
   {
     World w = makePortalWorld(Difficulty::Hard, netherDimensionType());
-    w.randomTickSpeed = 4096;
+    w.rules.randomTickSpeed = 4096;
     for (int t = 0; t < 50; ++t)
       w.tick();
     require(countPiglins(w) == 0,
@@ -316,7 +316,7 @@ void testChorusFlowerRandomTick() {
     w.loadChunk(0, 0);
     w.rawSetBlock({8, 63, 8}, Blocks::END_STONE.defaultState());
     w.rawSetBlock({8, 64, 8}, Blocks::CHORUS_FLOWER.defaultState());
-    w.randomTickSpeed = 4096;
+    w.rules.randomTickSpeed = 4096;
     for (int t = 0; t < 10 && w.getBlock({8, 64, 8}).is(Blocks::CHORUS_FLOWER);
          ++t) {
       w.tick();
@@ -336,7 +336,7 @@ void testChorusFlowerRandomTick() {
     w.rawSetBlock({8, 63, 8}, Blocks::END_STONE.defaultState());
     w.rawSetBlock({8, 64, 8}, Blocks::CHORUS_FLOWER.defaultState().with("age", "0"));
     w.rawSetBlock({8, 66, 8}, Blocks::END_STONE.defaultState()); // blocks pos.above(2)
-    w.randomTickSpeed = 4096;
+    w.rules.randomTickSpeed = 4096;
     for (int t = 0; t < 20 && w.getBlock({8, 64, 8}).is(Blocks::CHORUS_FLOWER);
          ++t) {
       w.tick();
@@ -370,7 +370,7 @@ void testChorusFlowerRandomTick() {
     w.rawSetBlock({8, 63, 8}, Blocks::END_STONE.defaultState());
     w.rawSetBlock({8, 64, 8}, Blocks::CHORUS_FLOWER.defaultState().with("age", "4"));
     w.rawSetBlock({8, 66, 8}, Blocks::END_STONE.defaultState()); // blocks pos.above(2)
-    w.randomTickSpeed = 4096;
+    w.rules.randomTickSpeed = 4096;
     for (int t = 0; t < 10 && w.getBlock({8, 64, 8}).getView("age") != "5";
          ++t) {
       w.tick();
@@ -387,7 +387,7 @@ void testLeavesAndSnowDrops() {
     World w;
     w.setSeed(801);
     w.loadChunk(0, 0);
-    w.randomTickSpeed = 4096;
+    w.rules.randomTickSpeed = 4096;
     int saplings = 0, sticks = 0, apples = 0;
     for (int trial = 0; trial < 40; ++trial) {
       for (int x = 2; x <= 13; ++x)
@@ -418,7 +418,7 @@ void testLeavesAndSnowDrops() {
     World w;
     w.setSeed(802);
     w.loadChunk(0, 0);
-    w.randomTickSpeed = 4096;
+    w.rules.randomTickSpeed = 4096;
     int propagules = 0, sticks = 0;
     for (int trial = 0; trial < 10; ++trial) {
       for (int x = 2; x <= 13; ++x)
@@ -453,7 +453,7 @@ void testLeavesAndSnowDrops() {
     w.enableLighting();
     w.lightService()->waitIdleForTesting();
     w.lightService()->drainPublished();
-    w.randomTickSpeed = 4096;
+    w.rules.randomTickSpeed = 4096;
     for (int t = 0; t < 10 && w.getBlock({6, 64, 6}).is(Blocks::SNOW); ++t)
       w.tick();
     require(w.getBlock({6, 64, 6}).isAir(),

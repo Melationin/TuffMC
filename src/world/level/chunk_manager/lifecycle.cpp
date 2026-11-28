@@ -4,6 +4,7 @@
 #include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/levelgen/chunk_generator.hpp"
 #include "redstone/world/levelgen/worldgen_scheduler.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -153,59 +154,59 @@ WorldChunkManager::~WorldChunkManager() noexcept {
 }
 
 void WorldChunkManager::installWorldCallbacks() {
-  world_.managedBlockMutationObserver =
+  world_.observers().managedBlockMutationObserver =
       [this](Pos pos, const BlockState &oldState,
              const BlockState &newState) {
         recordBlockMutation(pos, oldState, newState);
       };
-  world_.tickMutationObserver = [this](Pos pos) { recordTickMutation(pos); };
-  world_.pistonEntityMutationObserver =
+  world_.observers().tickMutationObserver = [this](Pos pos) { recordTickMutation(pos); };
+  world_.observers().pistonEntityMutationObserver =
       [this](Pos pos) { recordPistonMutation(pos); };
-  world_.blockEntityMutationObserver =
+  world_.observers().blockEntityMutationObserver =
       [this](Pos pos) { recordBlockEntityMutation(pos); };
-  world_.managedEntityMutationObserver =
+  world_.observers().managedEntityMutationObserver =
       [this](Vec3 oldPosition, Vec3 newPosition,
              const std::array<std::int32_t, 4> &uuid, bool removed) {
         recordEntityMutation(oldPosition, newPosition, uuid, removed);
       };
-  world_.blockTickPositionReady = [this](Pos pos) {
+  world_.observers().blockTickPositionReady = [this](Pos pos) {
     const ChunkTicketPos key{pos.x >> 4, pos.z >> 4};
     auto found = readiness_.find(key);
     return found != readiness_.end() && found->second.blockTicking;
   };
-  world_.entityTickPositionReady = [this](Pos pos) {
+  world_.observers().entityTickPositionReady = [this](Pos pos) {
     const ChunkTicketPos key{pos.x >> 4, pos.z >> 4};
     auto found = readiness_.find(key);
     return found != readiness_.end() && found->second.entityTicking;
   };
-  world_.managedLightPublishedObserver = [this](int chunkX, int chunkZ) {
+  world_.observers().managedLightPublishedObserver = [this](int chunkX, int chunkZ) {
     recordLightPublished(chunkX, chunkZ);
   };
-  world_.enderPearlTicketObserver = [this](int chunkX, int chunkZ) {
+  world_.observers().enderPearlTicketObserver = [this](int chunkX, int chunkZ) {
     addEnderPearlTicket({chunkX, chunkZ}, 2);
     return ticket_types::EnderPearl.timeout;
   };
 }
 
 void WorldChunkManager::detachWorldCallbacks() {
-  world_.managedBlockMutationObserver = {};
-  world_.tickMutationObserver = {};
-  world_.pistonEntityMutationObserver = {};
-  world_.blockEntityMutationObserver = {};
-  world_.managedEntityMutationObserver = {};
-  world_.blockTickPositionReady = {};
-  world_.entityTickPositionReady = {};
-  world_.managedLightPublishedObserver = {};
-  world_.enderPearlTicketObserver = {};
-  world_.managedLightPublishedObserver = {};
+  world_.observers().managedBlockMutationObserver = {};
+  world_.observers().tickMutationObserver = {};
+  world_.observers().pistonEntityMutationObserver = {};
+  world_.observers().blockEntityMutationObserver = {};
+  world_.observers().managedEntityMutationObserver = {};
+  world_.observers().blockTickPositionReady = {};
+  world_.observers().entityTickPositionReady = {};
+  world_.observers().managedLightPublishedObserver = {};
+  world_.observers().enderPearlTicketObserver = {};
+  world_.observers().managedLightPublishedObserver = {};
 }
 
 void WorldChunkManager::initializeCallbacks() {
-  if (world_.managedBlockMutationObserver || world_.tickMutationObserver ||
-      world_.pistonEntityMutationObserver ||
-      world_.blockEntityMutationObserver ||
-      world_.managedEntityMutationObserver || world_.blockTickPositionReady ||
-      world_.entityTickPositionReady || world_.managedLightPublishedObserver)
+  if (world_.observers().managedBlockMutationObserver || world_.observers().tickMutationObserver ||
+      world_.observers().pistonEntityMutationObserver ||
+      world_.observers().blockEntityMutationObserver ||
+      world_.observers().managedEntityMutationObserver || world_.observers().blockTickPositionReady ||
+      world_.observers().entityTickPositionReady || world_.observers().managedLightPublishedObserver)
     throw std::logic_error("World already has a managed chunk owner");
 }
 

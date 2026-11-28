@@ -23,6 +23,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "redstone/world/level/world_observers.hpp"
 
 using namespace redstone;
 using namespace redstone::net;
@@ -109,37 +110,37 @@ void joinPlayer(Session &session, const ProtocolData &data,
 }
 
 void wireObservers(World &world, std::vector<Session *> &sessions) {
-  world.entityAddedObserver = [&](const Entity &entity) {
+  world.observers().entityAddedObserver = [&](const Entity &entity) {
     for (Session *s : sessions)
       if (!s->closed())
         s->entityAdded(entity);
   };
-  world.entityRemovedObserver = [&](int entityId) {
+  world.observers().entityRemovedObserver = [&](int entityId) {
     for (Session *s : sessions)
       if (!s->closed())
         s->entityRemoved(entityId);
   };
-  world.entityTrackingBroadcastObserver = [&]() {
+  world.observers().entityTrackingBroadcastObserver = [&]() {
     for (Session *s : sessions)
       if (!s->closed())
         s->broadcastEntities();
   };
-  world.entityTakenObserver = [&](int collectorId, int targetId, int amount) {
+  world.observers().entityTakenObserver = [&](int collectorId, int targetId, int amount) {
     for (Session *s : sessions)
       if (!s->closed())
         s->sendTakeItemEntity(collectorId, targetId, amount);
   };
-  world.hurtAnimationObserver = [&](int entityId, float hurtDir) {
+  world.observers().hurtAnimationObserver = [&](int entityId, float hurtDir) {
     for (Session *s : sessions)
       if (!s->closed())
         s->sendHurtAnimation(entityId, hurtDir);
   };
-  world.entityAnimateObserver = [&](int entityId, std::uint8_t action) {
+  world.observers().entityAnimateObserver = [&](int entityId, std::uint8_t action) {
     for (Session *s : sessions)
       if (!s->closed())
         s->sendAnimate(entityId, action);
   };
-  world.entityEventObserver = [&](int entityId, std::uint8_t eventId) {
+  world.observers().entityEventObserver = [&](int entityId, std::uint8_t eventId) {
     for (Session *s : sessions)
       if (!s->closed())
         s->sendEntityEvent(entityId, eventId);
@@ -543,7 +544,7 @@ void testBatch2DeathKeepInventoryAndRespawn(const ProtocolData &data) {
   assert(sawNoRespawnBlock);
 
   // keep_inventory = true preserves items, XP, and sets dataToKeep = 1.
-  world.keepInventoryEnabled = true;
+  world.rules.keepInventory = true;
   sp->respawnPos.reset();
   session.setGameMode(1);
   setCreativeSlotHelper(session, data, 36, "minecraft:golden_apple", 2);
@@ -613,7 +614,7 @@ void testBatch2AdventureBedAndConsumables(const ProtocolData &data) {
 
   std::vector<Session *> sessions;
   wireObservers(world, sessions);
-  world.explosionObserver = [&](Vec3 c, float r, int bc) {
+  world.observers().explosionObserver = [&](Vec3 c, float r, int bc) {
     for (Session *s : sessions)
       if (!s->closed())
         s->explosion(c, r, bc);
@@ -844,7 +845,7 @@ void testBatch2AdventureBedAndConsumables(const ProtocolData &data) {
           .with("part", "head"),
       3);
   bool netherExploded = false;
-  netherWorld.explosionObserver = [&](Vec3, float radius, int) {
+  netherWorld.observers().explosionObserver = [&](Vec3, float radius, int) {
     if (std::abs(radius - 5.0f) < 1e-4f)
       netherExploded = true;
   };

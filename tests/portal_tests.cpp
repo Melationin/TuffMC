@@ -1074,8 +1074,8 @@ void testPlayerPortalTransitionDelayAndDecay() {
                      overworldDimensionType()};
     owLevel->world = std::make_unique<World>();
     owLevel->world->setDimension(owLevel->stem.type, owLevel->stem.id);
-    owLevel->world->playersNetherPortalDefaultDelay = defaultDelay;
-    owLevel->world->playersNetherPortalCreativeDelay = creativeDelay;
+    owLevel->world->rules.playersNetherPortalDefaultDelay = defaultDelay;
+    owLevel->world->rules.playersNetherPortalCreativeDelay = creativeDelay;
     owLevel->world->loadChunk(0, 0);
 
     auto netherLevel = std::make_unique<DimensionLevel>();
@@ -1084,8 +1084,8 @@ void testPlayerPortalTransitionDelayAndDecay() {
     netherLevel->world = std::make_unique<World>(0, 256);
     netherLevel->world->setDimension(netherLevel->stem.type,
                                      netherLevel->stem.id);
-    netherLevel->world->playersNetherPortalDefaultDelay = defaultDelay;
-    netherLevel->world->playersNetherPortalCreativeDelay = creativeDelay;
+    netherLevel->world->rules.playersNetherPortalDefaultDelay = defaultDelay;
+    netherLevel->world->rules.playersNetherPortalCreativeDelay = creativeDelay;
     netherLevel->world->loadChunk(0, 0);
 
     World &ow = *owLevel->world;

@@ -353,7 +353,7 @@ ItemStack Piglin::equipItemIfPossible(World &world, const ItemStack &stack) {
 }
 
 bool Piglin::wantsToPickUp(World &world, const ItemStack &stack) const {
-  return world.mobGriefing && canPickUpLoot() &&
+  return world.rules.mobGriefing && canPickUpLoot() &&
          PiglinAi::wantsToPickup(*this, stack);
 }
 
@@ -400,7 +400,7 @@ bool Piglin::checkSpawnRules(World &world, EntitySpawnReason reason) const {
 
 void Piglin::aiStep(World &world) {
   AbstractPiglin::aiStep(world);
-  if (!isAlive() || isNoAi() || !world.mobGriefing || !canPickUpLoot())
+  if (!isAlive() || isNoAi() || !world.rules.mobGriefing || !canPickUpLoot())
     return;
   const Aabb searchBox = boundingBox().inflate(1.0, 0.0, 1.0);
   for (Entity *e : world.entitiesIn(searchBox)) {
@@ -570,14 +570,14 @@ PiglinArmPose PiglinBrute::getArmPose() const {
 }
 
 bool PiglinBrute::wantsToPickUp(World &world, const ItemStack &stack) const {
-  return world.mobGriefing && canPickUpLoot() && !stack.empty() &&
+  return world.rules.mobGriefing && canPickUpLoot() && !stack.empty() &&
          stack.id == "minecraft:golden_axe" &&
          getItemBySlot(EquipmentSlot::MainHand).empty();
 }
 
 void PiglinBrute::aiStep(World &world) {
   AbstractPiglin::aiStep(world);
-  if (!isAlive() || isNoAi() || !world.mobGriefing || !canPickUpLoot())
+  if (!isAlive() || isNoAi() || !world.rules.mobGriefing || !canPickUpLoot())
     return;
   if (!getItemBySlot(EquipmentSlot::MainHand).empty())
     return;

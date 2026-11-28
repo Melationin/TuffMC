@@ -1,6 +1,7 @@
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/mob/slime.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/item/enchantment.hpp"
@@ -811,7 +812,7 @@ void LivingEntity::tickDeath(World &world) {
 }
 
 bool LivingEntity::shouldDropLoot(const World &world) const {
-  return !isBaby() && world.mobDropsEnabled;
+  return !isBaby() && world.rules.mobDrops;
 }
 
 std::string LivingEntity::getLootTableId() const {
@@ -916,7 +917,7 @@ void LivingEntity::die(World &world, const DamageSource &source) {
   if (!isRemoved()) {
     dropAllDeathLoot(world, source);
     if (hasEffect(MobEffectId::Oozing) && !dynamic_cast<const Slime *>(this)) {
-      const int maxCramming = world.maxEntityCramming;
+      const int maxCramming = world.rules.maxEntityCramming;
       int toSpawn = 2;
       if (maxCramming >= 1) {
         int nearbySlimes = 0;
@@ -944,7 +945,7 @@ void LivingEntity::die(World &world, const DamageSource &source) {
       }
     }
     if (hasEffect(MobEffectId::Weaving) &&
-        (isPlayer() || world.mobGriefing)) {
+        (isPlayer() || world.rules.mobGriefing)) {
       const int cobwebCount = 2 + world.random.nextInt(2);
       const Pos origin = blockPosition();
       std::vector<Pos> placed;
@@ -1411,7 +1412,7 @@ void LivingEntity::pushEntities(World &world) {
   const int crammingCount = world.pushLivingEntities(
       *this, boundingBox(), applyPush, selfCanReceivePush, selfPassenger,
       selfRoot, position.x, position.z, selfAccX, selfAccZ, anySelfPush);
-  const int maxCramming = world.maxEntityCramming;
+  const int maxCramming = world.rules.maxEntityCramming;
   if (maxCramming >= 1 && crammingCount > maxCramming - 1 &&
       world.random.nextInt(4) == 0) {
     hurtServer(world, DamageSource::fromKind(DamageKind::Cramming), 6.0f);
@@ -1647,8 +1648,8 @@ void LivingEntity::knockback(World &world, double power, double xd, double zd) {
 
 void LivingEntity::indicateDamage(World &world, double xd, double zd) {
   hurtDir_ = static_cast<float>(std::atan2(zd, xd) * 180.0 / kPi - yaw);
-  if (world.hurtAnimationObserver)
-    world.hurtAnimationObserver(id, hurtDir_);
+  if (world.observers().hurtAnimationObserver)
+    world.observers().hurtAnimationObserver(id, hurtDir_);
 }
 
 int LivingEntity::calculateFallDamage(double distance,

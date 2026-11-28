@@ -739,11 +739,11 @@ void testDispenserRegistryAndBehaviors() {
 
   // 2. TNT: respects tntExplodes gamerule.
   clearEntities();
-  w.tntExplodes = false;
+  w.rules.tntExplodes = false;
   fireDispenser(itemStack(Items::TNT, 1));
   assert(countEntitiesByType("minecraft:tnt") == 0);
   assert(disp->getItem(0).id == "minecraft:tnt" && disp->getItem(0).count == 1);
-  w.tntExplodes = true;
+  w.rules.tntExplodes = true;
   fireDispenser(itemStack(Items::TNT, 1));
   assert(countEntitiesByType("minecraft:tnt") == 1);
   assert(disp->getItem(0).empty());

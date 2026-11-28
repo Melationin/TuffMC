@@ -5,6 +5,7 @@
 #include "redstone/core/nbt.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/level/world_chunk_manager.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -225,7 +226,7 @@ void testProjectilesTargetWoodenButtonEnderPearlAndWindCharge() {
   // ThrownEnderpearl invokes enderPearlTicketObserver and teleports owner on hit.
   int ticketCalls = 0;
   int lastTicketCx = -999;
-  world.enderPearlTicketObserver = [&](int cx, int cz) -> std::int64_t {
+  world.observers().enderPearlTicketObserver = [&](int cx, int cz) -> std::int64_t {
     (void)cz;
     ++ticketCalls;
     lastTicketCx = cx;
@@ -401,11 +402,11 @@ void testEnderPearlChunkTicketIntegration() {
         return EntityChunkDataResult{EntityChunkDataResult::Status::Empty, {}};
       });
   wcm.addPlayer(1, ChunkTicketPos{0, 0});
-  for (int i = 0; i < 40 && !world.entityTickPositionReady(Pos{2, 70, 2}); ++i) {
+  for (int i = 0; i < 40 && !world.observers().entityTickPositionReady(Pos{2, 70, 2}); ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     wcm.pump();
   }
-  assert(world.entityTickPositionReady(Pos{2, 70, 2}));
+  assert(world.observers().entityTickPositionReady(Pos{2, 70, 2}));
 
   auto owner = std::make_shared<LivingProbeEntity>();
   owner->setPos(0.5, 64.0, 0.5);
@@ -451,7 +452,7 @@ void testPhase3VirtualHooksAndMinecartTntRailProtection() {
   world.addEntity(orb);
 
   int takenCallbacks = 0;
-  world.entityTakenObserver = [&](int, int, int) { ++takenCallbacks; };
+  world.observers().entityTakenObserver = [&](int, int, int) { ++takenCallbacks; };
   player->touchNearbyEntities(world);
   assert(pickedItems == 4);
   assert(dropped->isRemoved());

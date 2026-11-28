@@ -1,4 +1,5 @@
 #include "world/level/internal.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 namespace redstone {
 
@@ -183,12 +184,12 @@ void World::ensureBlockEntity(Pos pos, const BlockState &state) {
 }
 
 void World::notifyBlockEntityUpdate(Pos pos) {
-  if (!blockEntitySyncObserver)
+  if (!observers().blockEntitySyncObserver)
     return;
   const std::shared_ptr<BlockEntity> be = getBlockEntity(pos);
   if (!be || be->removed)
     return;
-  blockEntitySyncObserver(*be);
+  observers().blockEntitySyncObserver(*be);
 }
 
 void World::tickGenericBlockEntities() {
@@ -217,7 +218,7 @@ void World::tickGenericBlockEntities() {
     }
     if (!isLoaded(entry.pos))
       continue;
-    if (blockTickPositionReady && !blockTickPositionReady(entry.pos))
+    if (observers().blockTickPositionReady && !observers().blockTickPositionReady(entry.pos))
       continue;
     entry.tickServer(*this, entry.pos, getBlock(entry.pos), *be);
     if (be->removed)
@@ -277,8 +278,8 @@ void World::removePistonEntity(Pos pos, bool notify) {
     it->second->removed = true;
     pistonTickerSlots.erase(it);
   }
-  if (notify && pistonEntityMutationObserver)
-    pistonEntityMutationObserver(pos);
+  if (notify && observers().pistonEntityMutationObserver)
+    observers().pistonEntityMutationObserver(pos);
 }
 void World::mergePendingPistonTickers() {
   if (pendingPistonTickers.empty())
@@ -513,8 +514,8 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
        fastPoiTypeForState(state.id()) != PoiTypeId::None)) {
     poiStorage_->onBlockStateChange(PoiPos{p.x, p.y, p.z}, old.id(), state.id());
   }
-  if (managedBlockMutationObserver)
-    managedBlockMutationObserver(p, old, state);
+  if (observers().managedBlockMutationObserver)
+    observers().managedBlockMutationObserver(p, old, state);
   if (!changedChunk->heightmaps.initialized())
     changedChunk->heightmaps.init(minY_, sectionCount() * 16);
   // The regular 16-aligned layout keeps section grouping and local indices in
@@ -640,8 +641,8 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
   if (old != state)
     wakeHopperBlockWatchers(p);
   if (getBlock(p) == state) {
-    if ((flags & 2) && blockUpdateObserver)
-      blockUpdateObserver(p, state, flags);
+    if ((flags & 2) && observers().blockUpdateObserver)
+      observers().blockUpdateObserver(p, state, flags);
     if (flags & 1)
       updateNeighborsAt(p, old.block());
     if (!(flags & 16) && limit > 0) {
@@ -953,8 +954,8 @@ void World::setComparatorOutput(Pos pos, int value) {
     const bool changed = it->second->removed || comp->outputSignal != value;
     it->second->removed = false;
     comp->outputSignal = value;
-    if (changed && blockEntityMutationObserver)
-      blockEntityMutationObserver(pos);
+    if (changed && observers().blockEntityMutationObserver)
+      observers().blockEntityMutationObserver(pos);
     return;
   }
   setBlockEntity(

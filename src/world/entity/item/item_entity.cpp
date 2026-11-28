@@ -1,6 +1,7 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "redstone/world/item/item.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -125,8 +126,8 @@ void ItemEntity::playerTouch(World &world, ServerPlayer &player) {
     accepted = std::clamp(player.onItemPickup(item), 0, originalCount);
   if (accepted <= 0)
     return;
-  if (world.entityTakenObserver)
-    world.entityTakenObserver(player.id, id, accepted);
+  if (world.observers().entityTakenObserver)
+    world.observers().entityTakenObserver(player.id, id, accepted);
   item.count -= accepted;
   if (item.count <= 0)
     discard();

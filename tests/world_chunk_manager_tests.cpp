@@ -4,6 +4,7 @@
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include "redstone/world/level/world_chunk_manager.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -609,13 +610,13 @@ void testRealWorldDiskCycle(const std::filesystem::path &sourceRegion,
   world.enableLighting();
   int lightLoads = 0, lightUnloads = 0;
   std::vector<std::uint64_t> publishedLightEpochs;
-  world.lightChunkLifecycleObserver = [&](int, int, bool loaded) {
+  world.observers().lightChunkLifecycleObserver = [&](int, int, bool loaded) {
     if (loaded)
       ++lightLoads;
     else
       ++lightUnloads;
   };
-  world.lightPublicationObserver =
+  world.observers().lightPublicationObserver =
       [&](std::shared_ptr<const LightChunkSnapshot> snapshot) {
         if (snapshot->chunkX == -1 && snapshot->chunkZ == -1)
           publishedLightEpochs.push_back(snapshot->lifecycleEpoch);
@@ -1638,16 +1639,16 @@ void testOfflineAndBlockEventGate() {
               world.blockEventCount() == 0,
           "empty readiness hooks preserve legacy offline tick/event behavior");
 
-  world.blockTickPositionReady = [](Pos) { return false; };
+  world.observers().blockTickPositionReady = [](Pos) { return false; };
   world.blockEvent({0, 0, 0}, BlockRef(Blocks::STONE), 0, 0);
   world.tick();
   require(world.blockEventCount() == 1,
           "unready block event is retained for later rescheduling");
-  world.blockTickPositionReady = [](Pos) { return true; };
+  world.observers().blockTickPositionReady = [](Pos) { return true; };
   world.tick();
   require(world.blockEventCount() == 0,
           "rescheduled block event runs when readiness returns");
-  world.blockTickPositionReady = {};
+  world.observers().blockTickPositionReady = {};
 }
 
 void testTimeoutAgesDirtyDuringInFlightSave() {
@@ -2646,7 +2647,7 @@ void testInjectedStorePistonProgressMarksDirty() {
     require(manager.close().complete,
             "injected-store piston manager closes");
   }
-  require(!world.pistonEntityMutationObserver,
+  require(!world.observers().pistonEntityMutationObserver,
           "manager close detaches piston mutation observer");
 }
 
@@ -2847,7 +2848,7 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
     require(manager.close().complete,
             "full BE lifecycle manager closes cleanly");
   }
-  require(!world.blockEntityMutationObserver,
+  require(!world.observers().blockEntityMutationObserver,
           "manager close detaches blockEntityMutationObserver");
 }
 
@@ -3150,7 +3151,7 @@ void testTntAndItemShareEntityStoreLifecycle() {
     // This follows the same public managed movement hook used by a real tick;
     // the TNT record itself does not have an item-specific age counter.
     const Vec3 tntPosition = loadedTnt->position;
-    world.managedEntityMutationObserver(tntPosition, tntPosition,
+    world.observers().managedEntityMutationObserver(tntPosition, tntPosition,
                                         loadedTnt->uuid, false);
     manager.serverTick(true, true);
     require(waitManager(manager, [&] {

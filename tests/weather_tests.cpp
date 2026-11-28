@@ -5,6 +5,7 @@
 #include "redstone/world/chunk/storage.hpp"
 #ifdef REDSTONE_HAVE_PROTOCOL
 #include "redstone/network/session.hpp"
+#include "redstone/world/level/world_observers.hpp"
 #endif
 
 #include <algorithm>
@@ -38,19 +39,19 @@ void setChunkUniformBiome(World &world, int chunkX, int chunkZ,
 
 void testFreshWorldStaysClear() {
   World world(-64, 320);
-  require(!world.raining && !world.thundering, "fresh world is not raining/thundering");
-  require(world.rainLevel == 0.0f && world.thunderLevel == 0.0f,
+  require(!world.weather().raining && !world.weather().thundering, "fresh world is not raining/thundering");
+  require(world.weather().rainLevel == 0.0f && world.weather().thunderLevel == 0.0f,
           "fresh world levels start at 0");
   require(!world.isRaining() && !world.isThundering(),
           "fresh world isRaining/isThundering false");
 
   for (int i = 0; i < 100; ++i) {
     world.tick();
-    require(!world.raining && !world.isRaining(),
+    require(!world.weather().raining && !world.isRaining(),
             "fresh world does not spontaneously start raining on early ticks");
-    require(world.rainTime >= 11900,
+    require(world.weather().rainTime >= 11900,
             "fresh world rolls RAIN_DELAY >= 12000 on tick 1");
-    require(world.thunderTime >= 11900,
+    require(world.weather().thunderTime >= 11900,
             "fresh world rolls THUNDER_DELAY >= 12000 on tick 1");
   }
 }
@@ -58,7 +59,7 @@ void testFreshWorldStaysClear() {
 void testWeatherTransitionsSkyDarkenAndDimensions() {
   World world(-64, 320);
   std::vector<std::tuple<std::uint8_t, float, bool>> emitted;
-  world.weatherEventObserver = [&](std::uint8_t event, float param,
+  world.observers().weatherEventObserver = [&](std::uint8_t event, float param,
                                    bool dimOnly) {
     emitted.emplace_back(event, param, dimOnly);
   };
@@ -68,9 +69,9 @@ void testWeatherTransitionsSkyDarkenAndDimensions() {
   for (int i = 1; i <= 25; ++i) {
     world.tick();
     const float expected = std::min(1.0f, 0.01f * static_cast<float>(i));
-    require(std::abs(world.rainLevel - expected) < 1e-5f,
+    require(std::abs(world.weather().rainLevel - expected) < 1e-5f,
             "rainLevel ramps by 0.01f/tick");
-    require(world.thunderLevel == 0.0f, "thunderLevel stays 0 during rain");
+    require(world.weather().thunderLevel == 0.0f, "thunderLevel stays 0 during rain");
   }
   require(world.isRaining(), "isRaining() becomes true when rainLevel > 0.2");
   require(!world.isThundering(), "not thundering during rain");
@@ -79,7 +80,7 @@ void testWeatherTransitionsSkyDarkenAndDimensions() {
   // skyLight = 15 + 0.3125 * (4 - 15) = 11.5625 => skyDarken = (int)(15 - 11.5625) = 3.
   for (int i = 26; i <= 100; ++i)
     world.tick();
-  require(std::abs(world.rainLevel - 1.0f) < 1e-5f, "rainLevel reaches 1.0");
+  require(std::abs(world.weather().rainLevel - 1.0f) < 1e-5f, "rainLevel reaches 1.0");
   require(world.skyDarken == 3, "full rain at noon gives skyDarken == 3");
 
   // Check emitted events include START_RAINING (1) and RAIN_LEVEL_CHANGE (7).
@@ -98,7 +99,7 @@ void testWeatherTransitionsSkyDarkenAndDimensions() {
   world.setWeatherParameters(0, 6000, true, true);
   for (int i = 1; i <= 100; ++i)
     world.tick();
-  require(std::abs(world.thunderLevel - 1.0f) < 1e-5f,
+  require(std::abs(world.weather().thunderLevel - 1.0f) < 1e-5f,
           "thunderLevel reaches 1.0");
   require(world.isThundering(), "isThundering() true at full thunder");
   require(world.skyDarken == 5, "full thunder at noon gives skyDarken == 5");
@@ -113,7 +114,7 @@ void testWeatherTransitionsSkyDarkenAndDimensions() {
   world.setWeatherParameters(6000, 0, false, false);
   for (int i = 1; i <= 101; ++i)
     world.tick();
-  require(world.rainLevel == 0.0f && world.thunderLevel == 0.0f,
+  require(world.weather().rainLevel == 0.0f && world.weather().thunderLevel == 0.0f,
           "clear ramps both levels back to 0");
   require(!world.isRaining() && !world.isThundering(),
           "clear ends rain and thunder");
@@ -132,7 +133,7 @@ void testWeatherTransitionsSkyDarkenAndDimensions() {
   require(!nether.canHaveWeather() && !nether.isRaining() &&
               !nether.isThundering(),
           "Nether ignores weather");
-  require(nether.rainLevel == 0.0f && nether.thunderLevel == 0.0f,
+  require(nether.weather().rainLevel == 0.0f && nether.weather().thunderLevel == 0.0f,
           "Nether keeps rain/thunder levels at 0");
 
   World end(endDimensionType(), 100000, "minecraft:the_end");
@@ -141,7 +142,7 @@ void testWeatherTransitionsSkyDarkenAndDimensions() {
     end.tick();
   require(!end.canHaveWeather() && !end.isRaining() && !end.isThundering(),
           "End ignores weather");
-  require(end.rainLevel == 0.0f && end.thunderLevel == 0.0f,
+  require(end.weather().rainLevel == 0.0f && end.weather().thunderLevel == 0.0f,
           "End keeps rain/thunder levels at 0");
 }
 
@@ -187,7 +188,7 @@ void testIsRainingAtAndFarmland() {
           "snowy_plains precipitationAt returns Snow");
 
   // Farmland randomTick behavior via World::tick with high randomTickSpeed.
-  world.randomTickSpeed = 4096;
+  world.rules.randomTickSpeed = 4096;
   for (int i = 0; i < 40; ++i)
     world.tick();
 
@@ -235,7 +236,7 @@ void testTickPrecipitationIceSnowAndCauldron() {
   world.setBlock({6, 62, 6}, Blocks::STONE.defaultState(), 0);
   world.setWeatherParameters(0, 6000, true, false);
   world.setRainLevel(1.0f);
-  world.maxSnowAccumulationHeight = 3;
+  world.rules.maxSnowAccumulationHeight = 3;
 
   for (int step = 1; step <= 5; ++step) {
     world.tickPrecipitation({6, 0, 6});
@@ -293,16 +294,16 @@ void testLevelDatWeatherPersistence(const std::filesystem::path &scratchRoot) {
     ServerWorldSet worlds = ServerWorldSet::open(dir, opts);
     DimensionLevel *ow = worlds.overworld();
     require(ow && ow->world, "overworld opened");
-    require(ow->world->raining && ow->world->thundering,
+    require(ow->world->weather().raining && ow->world->weather().thundering,
             "ServerWorldSet applies raining/thundering");
-    require(ow->world->rainLevel == 1.0f && ow->world->thunderLevel == 1.0f,
+    require(ow->world->weather().rainLevel == 1.0f && ow->world->weather().thunderLevel == 1.0f,
             "ServerWorldSet prepareWeather sets levels to 1.0f when loaded raining/thundering");
-    require(!ow->world->advanceWeather &&
-                ow->world->maxSnowAccumulationHeight == 5,
+    require(!ow->world->rules.advanceWeather &&
+                ow->world->rules.maxSnowAccumulationHeight == 5,
             "ServerWorldSet applies weather gamerules");
 
     ow->world->setWeatherParameters(50, 0, false, false);
-    ow->world->advanceWeather = true;
+    ow->world->rules.advanceWeather = true;
     worlds.tick(true, true);
     worlds.saveMetadataAndTickets();
   }
@@ -334,33 +335,33 @@ void testWeatherAndGameruleCommands(const std::filesystem::path &protocolDir) {
 
   require(dispatcher.run("weather rain 10s", admin, ctx) == 200,
           "/weather rain 10s returns 200 ticks");
-  require(world.raining && !world.thundering && world.rainTime == 200 &&
-              world.clearWeatherTime == 0,
+  require(world.weather().raining && !world.weather().thundering && world.weather().rainTime == 200 &&
+              world.weather().clearWeatherTime == 0,
           "/weather rain 10s sets rain state");
 
   require(dispatcher.run("weather thunder 50", admin, ctx) == 50,
           "/weather thunder 50 returns 50");
-  require(world.raining && world.thundering && world.rainTime == 50 &&
-              world.thunderTime == 50,
+  require(world.weather().raining && world.weather().thundering && world.weather().rainTime == 50 &&
+              world.weather().thunderTime == 50,
           "/weather thunder 50 sets thunder state");
 
   require(dispatcher.run("weather clear 100", admin, ctx) == 100,
           "/weather clear 100 returns 100");
-  require(!world.raining && !world.thundering && world.clearWeatherTime == 100,
+  require(!world.weather().raining && !world.weather().thundering && world.weather().clearWeatherTime == 100,
           "/weather clear 100 sets clear state");
 
   require(dispatcher.run("weather rain", admin, ctx) >= 12000,
           "/weather rain default samples RAIN_DURATION >= 12000");
-  require(world.raining, "/weather rain default enables rain");
+  require(world.weather().raining, "/weather rain default enables rain");
 
   require(dispatcher.run("gamerule advance_weather false", admin, ctx) == 0,
           "/gamerule advance_weather false executes");
-  require(!rules.advanceWeather && !world.advanceWeather,
+  require(!rules.advanceWeather && !world.rules.advanceWeather,
           "advance_weather disabled on rules and world");
   require(dispatcher.run("gamerule max_snow_accumulation_height 4", admin, ctx) == 4,
           "/gamerule max_snow_accumulation_height 4 executes");
   require(rules.maxSnowAccumulationHeight == 4 &&
-              world.maxSnowAccumulationHeight == 4,
+              world.rules.maxSnowAccumulationHeight == 4,
           "max_snow_accumulation_height updated to 4");
 
 #ifdef REDSTONE_HAVE_PROTOCOL
@@ -378,7 +379,7 @@ void testWeatherAndGameruleCommands(const std::filesystem::path &protocolDir) {
     net::Session session(netWorld, protoData, opts);
     session.attachCommands(&dispatcher, &ctx);
 
-    netWorld.weatherEventObserver = [&](std::uint8_t ev, float param, bool) {
+    netWorld.observers().weatherEventObserver = [&](std::uint8_t ev, float param, bool) {
       session.sendGameEvent(ev, param);
     };
 
@@ -461,14 +462,14 @@ void testWeatherAndGameruleCommands(const std::filesystem::path &protocolDir) {
 
 void testTickChunksPrecipitationLoadUnloadRefresh() {
   World world(-64, 320);
-  world.randomTickSpeed = 1;
+  world.rules.randomTickSpeed = 1;
   world.setWeatherParameters(0, 6000, true, false);
   // Ramp rainLevel > 0.2 so isRaining() is true, or set directly via setRainLevel.
   world.setRainLevel(1.0f);
   require(world.isRaining(), "rainLevel 1.0 makes world.isRaining() true");
 
   std::vector<std::pair<int, int>> visitedChunks;
-  world.blockTickPositionReady = [&](Pos p) {
+  world.observers().blockTickPositionReady = [&](Pos p) {
     visitedChunks.emplace_back(p.x >> 4, p.z >> 4);
     return true;
   };

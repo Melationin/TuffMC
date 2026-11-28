@@ -5,6 +5,7 @@
 #include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/core/shapes.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -487,8 +488,8 @@ void ThrownEnderpearl::tick(World &world) {
     lastTicketChunkX_ = cx;
     lastTicketChunkZ_ = cz;
     hasTicketChunk_ = true;
-    if (world.enderPearlTicketObserver)
-      ticketTimer_ = world.enderPearlTicketObserver(cx, cz);
+    if (world.observers().enderPearlTicketObserver)
+      ticketTimer_ = world.observers().enderPearlTicketObserver(cx, cz);
     else
       ticketTimer_ = 40;
   }

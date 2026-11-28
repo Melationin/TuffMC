@@ -5,6 +5,7 @@
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_tags.hpp"
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1953,14 +1954,14 @@ void PiglinAi::pickUpItem(World &world, Piglin &body, ItemEntity &itemEntity) {
   ItemStack taken;
   if (itemEntity.item.id == "minecraft:gold_nugget") {
     taken = itemEntity.item;
-    if (world.entityTakenObserver)
-      world.entityTakenObserver(body.id, itemEntity.id, taken.count);
+    if (world.observers().entityTakenObserver)
+      world.observers().entityTakenObserver(body.id, itemEntity.id, taken.count);
     itemEntity.discard();
   } else {
     taken = itemEntity.item;
     taken.count = 1;
-    if (world.entityTakenObserver)
-      world.entityTakenObserver(body.id, itemEntity.id, 1);
+    if (world.observers().entityTakenObserver)
+      world.observers().entityTakenObserver(body.id, itemEntity.id, 1);
     --itemEntity.item.count;
     if (itemEntity.item.count <= 0)
       itemEntity.discard();

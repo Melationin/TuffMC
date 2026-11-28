@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include "redstone/world/level/world_observers.hpp"
 
 using namespace redstone;
 using namespace redstone::net;
@@ -299,13 +300,13 @@ void fallingLandingPacketOrder(const ProtocolData &data) {
   options.chunks = {{0, 0}};
   Session session(world, data, options);
   join(session, data);
-  world.blockUpdateObserver = [&](Pos p, const BlockState &state, int) {
+  world.observers().blockUpdateObserver = [&](Pos p, const BlockState &state, int) {
     session.blockUpdate(p, state);
   };
-  world.blockUpdatesBroadcastObserver = [&] { session.flushBlockUpdates(); };
-  world.entityTrackingBroadcastObserver = [&] { session.broadcastEntities(); };
-  world.entityRemovedObserver = [&](int id) { session.entityRemoved(id); };
-  world.fallingBlockLandObserver = [&](int id, Pos p, const BlockState &state) {
+  world.observers().blockUpdatesBroadcastObserver = [&] { session.flushBlockUpdates(); };
+  world.observers().entityTrackingBroadcastObserver = [&] { session.broadcastEntities(); };
+  world.observers().entityRemovedObserver = [&](int id) { session.entityRemoved(id); };
+  world.observers().fallingBlockLandObserver = [&](int id, Pos p, const BlockState &state) {
     session.fallingBlockLanded(id, p, state);
   };
   world.tick();
@@ -370,12 +371,12 @@ void tntPacketOrder(const ProtocolData &data) {
 
   const Pos chained{-2, 70, 8};
   world.rawSetBlock(chained, defaultState("tnt"));
-  world.entityRemovedObserver = [&](int id) { session.entityRemoved(id); };
-  world.entityAddedObserver = [&](const Entity &e) { session.entityAdded(e); };
-  world.explosionObserver = [&](Vec3 center, float radius, int count) {
+  world.observers().entityRemovedObserver = [&](int id) { session.entityRemoved(id); };
+  world.observers().entityAddedObserver = [&](const Entity &e) { session.entityAdded(e); };
+  world.observers().explosionObserver = [&](Vec3 center, float radius, int count) {
     session.explosion(center, radius, count);
   };
-  world.blockUpdateObserver = [&](Pos p, const BlockState &state, int) {
+  world.observers().blockUpdateObserver = [&](Pos p, const BlockState &state, int) {
     session.blockUpdate(p, state);
   };
   tnt.fuse = 1;
@@ -465,11 +466,11 @@ void entityBroadcastPhase(const ProtocolData &data) {
   Entity *entity = world.entities.front().get();
   const int entityId = entity->id;
   entity->position.x += 1;
-  world.entityTrackingBroadcastObserver = [&] { session.broadcastEntities(); };
-  world.entityAddedObserver = [&](const Entity &e) { session.entityAdded(e); };
-  world.entityRemovedObserver = [&](int id) { session.entityRemoved(id); };
+  world.observers().entityTrackingBroadcastObserver = [&] { session.broadcastEntities(); };
+  world.observers().entityAddedObserver = [&](const Entity &e) { session.entityAdded(e); };
+  world.observers().entityRemovedObserver = [&](int id) { session.entityRemoved(id); };
   int newEntityId = 0;
-  world.blockEntityTicker = [&](World &w) {
+  world.observers().blockEntityTicker = [&](World &w) {
     entity->discard();
     w.spawnItem({10, 70, 8}, "white_carpet");
     newEntityId = w.entities.back()->id;
@@ -531,7 +532,7 @@ void sessionOutputLimit(const ProtocolData &data) {
   assert(slow.error() == "Connection output backlog exceeded");
   assert(slow.takeOutputItems().empty());
   bool completed = false;
-  world.blockEntityTicker = [&](World &) { completed = true; };
+  world.observers().blockEntityTicker = [&](World &) { completed = true; };
   world.tick();
   other.sendTickTime(1.0, 1);
   assert(completed && !other.closed());
@@ -630,17 +631,17 @@ static void fluidTicksAndPistonSameTick(const ProtocolData &data) {
       packets.push_back({tick, std::string(phase), std::move(*body)});
     }
   };
-  world.blockUpdateObserver = [&](Pos pos, const BlockState &state, int) {
+  world.observers().blockUpdateObserver = [&](Pos pos, const BlockState &state, int) {
     session.blockUpdate(pos, state);
   };
-  world.blockEventObserver = [&](const BlockEvent &event) {
+  world.observers().blockEventObserver = [&](const BlockEvent &event) {
     eventTicks.push_back(tickIndex);
     // Exactly the production order: send the successful event, then let the
     // event's own writes reach blockUpdateObserver for the next broadcast.
     session.blockEvent(event);
     take(tickIndex, "event");
   };
-  world.blockUpdatesBroadcastObserver = [&] {
+  world.observers().blockUpdatesBroadcastObserver = [&] {
     session.flushBlockUpdates();
     liveAtBroadcast[tickIndex].clear();
     for (Pos p : watched)
@@ -671,9 +672,9 @@ static void fluidTicksAndPistonSameTick(const ProtocolData &data) {
   // One last production broadcast for anything the last tick left dirty.
   session.flushBlockUpdates();
   take(6, "final");
-  world.blockUpdateObserver = nullptr;
-  world.blockEventObserver = nullptr;
-  world.blockUpdatesBroadcastObserver = nullptr;
+  world.observers().blockUpdateObserver = nullptr;
+  world.observers().blockEventObserver = nullptr;
+  world.observers().blockUpdatesBroadcastObserver = nullptr;
 
   assert(!eventTicks.empty() && eventTicks.front() == 5);
   const auto blockUpdateId =
@@ -1977,14 +1978,14 @@ int main(int argc, char **argv) {
   ServerOptions options;
   options.chunks = {{0, 0}};
   Session session(world, data, options);
-  world.blockUpdateObserver = [&](Pos p, const BlockState &s, int) {
+  world.observers().blockUpdateObserver = [&](Pos p, const BlockState &s, int) {
     session.blockUpdate(p, s);
   };
-  world.blockEventObserver = [&](const BlockEvent &e) {
+  world.observers().blockEventObserver = [&](const BlockEvent &e) {
     session.blockEvent(e);
   };
-  world.blockUpdatesBroadcastObserver = [&] { session.flushBlockUpdates(); };
-  world.entityTrackingBroadcastObserver = [&] { session.broadcastEntities(); };
+  world.observers().blockUpdatesBroadcastObserver = [&] { session.flushBlockUpdates(); };
+  world.observers().entityTrackingBroadcastObserver = [&] { session.broadcastEntities(); };
   join(session, data);
   assert(session.inventory()[1].id == "minecraft:sticky_piston");
   use(session, {8, 64, 8}, Direction::Up);
@@ -2318,7 +2319,7 @@ int main(int argc, char **argv) {
     world.setBlock({6, 65, 11}, BlockState("minecraft:unmapped_test_state"),
                    2);
     bool completed = false;
-    world.blockEntityTicker = [&](World &) { completed = true; };
+    world.observers().blockEntityTicker = [&](World &) { completed = true; };
     world.tick();
     assert(completed && session.closed());
   }

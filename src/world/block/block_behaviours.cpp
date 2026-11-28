@@ -220,7 +220,7 @@ struct WorldBehaviours {
 
   static void tntNeighborChanged(World &world, Pos p, const BlockState &,
                                  const BlockRef &, bool) {
-    if (world.hasNeighborSignal(p) && world.tntExplodes)
+    if (world.hasNeighborSignal(p) && world.rules.tntExplodes)
       world.primeTntBlock(p);
   }
 
@@ -538,7 +538,7 @@ struct WorldBehaviours {
       } else {
         world.removeBlock(pos, false);
       }
-      if (oldState.is(Blocks::TNT) && world.tntExplodes) {
+      if (oldState.is(Blocks::TNT) && world.rules.tntExplodes) {
         world.spawnPrimedTnt({pos.x + 0.5, double(pos.y), pos.z + 0.5}, 80);
       }
     }

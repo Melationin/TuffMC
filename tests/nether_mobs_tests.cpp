@@ -98,7 +98,7 @@ void testSmallAndLargeFireballs() {
     N1_CHECK(target->remainingFireTicks >= 95);
 
     // Block hit with mobGriefing=true places fire.
-    world.mobGriefing = true;
+    world.rules.mobGriefing = true;
     auto blazeOwner = createMob(world, "minecraft:blaze");
     blazeOwner->setPos({-5.5, 64.0, 5.5});
     world.addEntity(blazeOwner);
@@ -117,7 +117,7 @@ void testSmallAndLargeFireballs() {
     N1_CHECK(world.getBlock(Pos{0, 64, 0}).is(Blocks::FIRE));
 
     // Mob owner with mobGriefing=false does NOT place fire.
-    world.mobGriefing = false;
+    world.rules.mobGriefing = false;
     auto noGriefFb = std::make_shared<SmallFireball>();
     noGriefFb->setOwner(blazeOwner.get());
     noGriefFb->setPos({3.5, 65.2, 3.5});
@@ -152,7 +152,7 @@ void testSmallAndLargeFireballs() {
   {
     World world;
     world.setSeed(4102);
-    world.mobGriefing = true;
+    world.rules.mobGriefing = true;
     fillFloor(world, Blocks::NETHERRACK.defaultState(), -16, 16, 63, -16, 16);
 
     auto ghast = createMob(world, "minecraft:ghast");

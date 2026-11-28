@@ -3,6 +3,7 @@
 #include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -169,8 +170,8 @@ constexpr std::array<std::string_view, 8> kFurnaceNbtFields{
     "RecipesUsed"};
 
 void defaultNotifyMutation(World &world, Pos pos) {
-  if (world.blockEntityMutationObserver)
-    world.blockEntityMutationObserver(pos);
+  if (world.observers().blockEntityMutationObserver)
+    world.observers().blockEntityMutationObserver(pos);
 }
 
 // ---------------------------------------------------------------------------
@@ -646,8 +647,8 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
           static_cast<PistonMovingBlockEntity &>(be).lastTicked = -1;
         },
         .notifyMutation = [](World &world, Pos pos) {
-          if (world.pistonEntityMutationObserver)
-            world.pistonEntityMutationObserver(pos);
+          if (world.observers().pistonEntityMutationObserver)
+            world.observers().pistonEntityMutationObserver(pos);
         },
         .knownNbtFields = kPistonNbtFields,
     },

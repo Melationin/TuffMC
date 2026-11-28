@@ -1,5 +1,6 @@
 #include "redstone/network/session.hpp"
 #include "redstone/core/hash.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -265,7 +266,7 @@ void strictInitialDynamicClearAndReload(const ProtocolData &data) {
   options.viewDistance = 2;
   options.sendChunksBeforeLightReady = false;
   Session session(world, data, options);
-  world.lightPublicationObserver =
+  world.observers().lightPublicationObserver =
       [&](std::shared_ptr<const LightChunkSnapshot> snapshot) {
         session.lightPublished(std::move(snapshot));
       };
@@ -397,7 +398,7 @@ void readyIncompleteReadyDelta(const ProtocolData &data) {
   options.viewDistance = 2;
   options.sendChunksBeforeLightReady = false;
   Session session(world, data, options);
-  world.lightPublicationObserver =
+  world.observers().lightPublicationObserver =
       [&](std::shared_ptr<const LightChunkSnapshot> snapshot) {
         session.lightPublished(std::move(snapshot));
       };
@@ -474,7 +475,7 @@ void evictedReadyBaseFallsBack(const ProtocolData &data) {
   options.viewDistance = 2;
   options.sendChunksBeforeLightReady = false;
   Session session(world, data, options);
-  world.lightPublicationObserver =
+  world.observers().lightPublicationObserver =
       [&](std::shared_ptr<const LightChunkSnapshot> snapshot) {
         session.lightPublished(std::move(snapshot));
       };
@@ -554,7 +555,7 @@ void managedResidencyProviderDuringHandshake(const ProtocolData &data) {
   session.managedChunkResidency(2, 0, true);
   require(drain(session).empty(),
           "provider install and configuration residency emit no Play packet");
-  world.lightPublicationObserver =
+  world.observers().lightPublicationObserver =
       [&](std::shared_ptr<const LightChunkSnapshot> snapshot) {
         session.lightPublished(std::move(snapshot));
       };
@@ -593,7 +594,7 @@ void managedResidencyAvailability(const ProtocolData &data) {
   options.spawn = {8.5, 70, 8.5};
   options.viewDistance = 2;
   Session session(world, data, options);
-  world.lightPublicationObserver =
+  world.observers().lightPublicationObserver =
       [&](std::shared_ptr<const LightChunkSnapshot> snapshot) {
         session.lightPublished(std::move(snapshot));
       };
@@ -623,11 +624,11 @@ void explicitWorldLifecycleIsolation(const ProtocolData &data) {
   options.viewDistance = 2;
   options.sendChunksBeforeLightReady = false;
   Session session(world, data, options);
-  world.lightPublicationObserver =
+  world.observers().lightPublicationObserver =
       [&](std::shared_ptr<const LightChunkSnapshot> snapshot) {
         session.lightPublished(std::move(snapshot));
       };
-  world.lightChunkLifecycleObserver = [&](int x, int z, bool loaded) {
+  world.observers().lightChunkLifecycleObserver = [&](int x, int z, bool loaded) {
     session.lightChunkLifecycle(x, z, loaded);
   };
   (void)join(session, data);
@@ -889,7 +890,7 @@ void unpublishedLightDefersJoin(const ProtocolData &data) {
   options.viewDistance = 2;
   options.sendChunksBeforeLightReady = false;
   Session session(world, data, options);
-  world.lightPublicationObserver =
+  world.observers().lightPublicationObserver =
       [&](std::shared_ptr<const LightChunkSnapshot> snapshot) {
         session.lightPublished(std::move(snapshot));
       };
@@ -1036,7 +1037,7 @@ void immediateChunkSendThenLightUpdateAndForgetSkip(const ProtocolData &data) {
   require(options.sendChunksBeforeLightReady,
           "sendChunksBeforeLightReady defaults to true");
   Session session(world, data, options);
-  world.lightPublicationObserver =
+  world.observers().lightPublicationObserver =
       [&](std::shared_ptr<const LightChunkSnapshot> snapshot) {
         session.lightPublished(std::move(snapshot));
       };

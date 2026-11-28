@@ -945,7 +945,7 @@ void Villager::aiStep(World &world) {
     zza = 0.0f;
   }
   AbstractVillager::aiStep(world);
-  if (!isAlive() || isNoAi() || !world.mobGriefing || !canPickUpLoot() ||
+  if (!isAlive() || isNoAi() || !world.rules.mobGriefing || !canPickUpLoot() ||
       isSleeping()) {
     return;
   }

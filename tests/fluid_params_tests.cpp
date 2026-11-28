@@ -85,13 +85,13 @@ void sourceConversionSwitch() {
   world.rawSetBlock({2, 64, 0}, waterLevel(0));
   const Pos gap{1, 64, 0};
 
-  require(world.waterSourceConversion, "water source conversion defaults on");
-  require(!world.lavaSourceConversion, "lava source conversion defaults off");
+  require(world.rules.waterSourceConversion, "water source conversion defaults on");
+  require(!world.rules.lavaSourceConversion, "lava source conversion defaults off");
   require(fluidNewLiquid(world, gap, world.getBlock(gap), Fluids::water())
               .isSource(),
           "two sources convert the gap while the rule is on");
 
-  world.waterSourceConversion = false;
+  world.rules.waterSourceConversion = false;
   const FluidState off =
       fluidNewLiquid(world, gap, world.getBlock(gap), Fluids::water());
   require(!off.isSource(), "the gap stops converting with the rule off");
@@ -106,7 +106,7 @@ void sourceConversionSwitch() {
   require(!fluidNewLiquid(lava, gap, lava.getBlock(gap), Fluids::lava())
                .isSource(),
           "lava does not convert by default");
-  lava.lavaSourceConversion = true;
+  lava.rules.lavaSourceConversion = true;
   require(fluidNewLiquid(lava, gap, lava.getBlock(gap), Fluids::lava())
               .isSource(),
           "lava converts once the rule is enabled");

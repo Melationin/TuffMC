@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <random>
 
@@ -57,19 +58,19 @@ std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
     playerGrid_.add(*entity);
   if (entity->isItemEntity())
     wakeHopperItemWatchers(entity->position);
-  if (managedEntityMutationObserver && !entity->isPlayer())
-    managedEntityMutationObserver(entity->position, entity->position,
+  if (observers().managedEntityMutationObserver && !entity->isPlayer())
+    observers().managedEntityMutationObserver(entity->position, entity->position,
                                   entity->uuid, false);
-  if (entityAddedObserver)
-    entityAddedObserver(*entity);
+  if (observers().entityAddedObserver)
+    observers().entityAddedObserver(*entity);
   return entity;
 }
 void World::notifyEntityRemoved(Entity &entity) {
   if (entity.isPlayer())
     playerGrid_.remove(entity);
-  if (entityRemovedObserver && !entity.removalObserved_) {
+  if (observers().entityRemovedObserver && !entity.removalObserved_) {
     entity.removalObserved_ = true;
-    entityRemovedObserver(entity.id);
+    observers().entityRemovedObserver(entity.id);
   }
 }
 void World::onPlayerMoved(Entity &player) {
@@ -83,8 +84,8 @@ void World::removeEntity(const std::shared_ptr<Entity> &entity) {
     entity->discard();
 }
 void World::broadcastEntityEvent(const Entity &entity, std::uint8_t eventId) {
-  if (entity.id > 0 && entityEventObserver)
-    entityEventObserver(entity.id, eventId);
+  if (entity.id > 0 && observers().entityEventObserver)
+    observers().entityEventObserver(entity.id, eventId);
 }
 bool World::detachEntityForDimensionTransfer(
     const std::shared_ptr<Entity> &entity) {
@@ -93,8 +94,8 @@ bool World::detachEntityForDimensionTransfer(
   auto it = std::find(entities.begin(), entities.end(), entity);
   if (it == entities.end())
     return false;
-  if (managedEntityMutationObserver && !entity->isPlayer())
-    managedEntityMutationObserver(entity->position, entity->position,
+  if (observers().managedEntityMutationObserver && !entity->isPlayer())
+    observers().managedEntityMutationObserver(entity->position, entity->position,
                                   entity->uuid, true);
   if (entity->isPlayer())
     playerGrid_.remove(*entity);
@@ -427,8 +428,8 @@ void World::synchronizeEntityAfterMove(Entity &entity, Vec3 previousPosition) {
   entityManager_->updateEntity(entity);
   if (entity.isItemEntity())
     wakeHopperItemWatchers(entity.position);
-  if (managedEntityMutationObserver && !entity.isPlayer())
-    managedEntityMutationObserver(previousPosition, entity.position, entity.uuid,
+  if (observers().managedEntityMutationObserver && !entity.isPlayer())
+    observers().managedEntityMutationObserver(previousPosition, entity.position, entity.uuid,
                                   entity.isRemoved());
 }
 
@@ -443,8 +444,8 @@ void World::moveEntityForManagedTest(const Entity &entity, Vec3 to) {
     throw std::logic_error("fixture entity is not registered in World");
   (*mutableEntity)->setPos(to);
   entityManager_->updateEntity(**mutableEntity);
-  if (managedEntityMutationObserver && !(*mutableEntity)->isPlayer())
-    managedEntityMutationObserver(from, (*mutableEntity)->position,
+  if (observers().managedEntityMutationObserver && !(*mutableEntity)->isPlayer())
+    observers().managedEntityMutationObserver(from, (*mutableEntity)->position,
                                   (*mutableEntity)->uuid, false);
 }
 
@@ -616,8 +617,8 @@ void tickPassengerEntity(World &world, Entity &vehicle, Entity &passenger) {
   const int chunkZ = static_cast<int>(std::floor(passenger.position.z / 16));
   if (!world.isChunkLoaded(chunkX, chunkZ))
     return;
-  if (world.entityTickPositionReady &&
-      !world.entityTickPositionReady(
+  if (world.observers().entityTickPositionReady &&
+      !world.observers().entityTickPositionReady(
           {static_cast<int>(std::floor(passenger.position.x)),
            static_cast<int>(std::floor(passenger.position.y)),
            static_cast<int>(std::floor(passenger.position.z))}))
@@ -666,8 +667,8 @@ void World::tickEntities() {
     const int chunkZ = blockToSection(entity.position.z);
     if (!isChunkLoaded(chunkX, chunkZ))
       return;
-    if (entityTickPositionReady &&
-        !entityTickPositionReady(
+    if (observers().entityTickPositionReady &&
+        !observers().entityTickPositionReady(
             {static_cast<int>(std::floor(entity.position.x)),
              static_cast<int>(std::floor(entity.position.y)),
              static_cast<int>(std::floor(entity.position.z))}))
@@ -686,8 +687,8 @@ void World::tickEntities() {
     // 兜底同步：罕见绕过 `setPos` 直接改写 `position` 或标志位的路径。
     if (!entity.isRemoved()) {
       entityManager_->updateEntity(entity);
-      if (managedEntityMutationObserver && !entity.isPlayer())
-        managedEntityMutationObserver(previousPosition, entity.position,
+      if (observers().managedEntityMutationObserver && !entity.isPlayer())
+        observers().managedEntityMutationObserver(previousPosition, entity.position,
                                       entity.uuid, false);
     }
   });
@@ -1734,7 +1735,7 @@ void World::spawnMinecart(Vec3 pos) {
                  "minecraft:minecart"});
 }
 bool World::primeTntBlock(Pos pos) {
-  if (!tntExplodes)
+  if (!rules.tntExplodes)
     return false;
   spawnPrimedTnt({pos.x + 0.5, double(pos.y), pos.z + 0.5}, 80);
   setBlock(pos, airState(), 3);

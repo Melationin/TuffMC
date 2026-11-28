@@ -8,6 +8,7 @@
 #include "redstone/world/item/item_use.hpp"
 #include <cmath>
 #include <numbers>
+#include "redstone/world/level/world_observers.hpp"
 
 namespace redstone::net {
 ProtocolData::ProtocolData(const std::filesystem::path &directory)
@@ -1450,8 +1451,8 @@ void Session::play(int id, Reader &in) {
           }
 
           if (criticalAttack) {
-            if (world_->entityAnimateObserver)
-              world_->entityAnimateObserver(ptr->id, 4);
+            if (world_->observers().entityAnimateObserver)
+              world_->observers().entityAnimateObserver(ptr->id, 4);
             else
               sendAnimate(ptr->id, 4);
           }
@@ -1632,8 +1633,8 @@ void Session::play(int id, Reader &in) {
       throw ProtocolError("invalid swing");
     if (playerEntity_ && !playerEntity_->isRemoved()) {
       const std::uint8_t action = (hand == 0) ? 0 : 3;
-      if (world_->entityAnimateObserver)
-        world_->entityAnimateObserver(playerEntity_->id, action);
+      if (world_->observers().entityAnimateObserver)
+        world_->observers().entityAnimateObserver(playerEntity_->id, action);
     }
   } else if (is("client_tick_end") || is("player_loaded") ||
              is("client_information") || is("custom_payload") ||
@@ -1889,7 +1890,7 @@ void Session::handlePlayerDied(const DamageSource &) {
   const Vec3 dropOrigin = playerEntity_->position + Vec3{0.0, 1.3, 0.0};
   if (openContainer_) {
     for (ItemStack &ts : openContainer_->transientSlots) {
-      if (!ts.empty() && !world_->keepInventoryEnabled &&
+      if (!ts.empty() && !world_->rules.keepInventory &&
           !EnchantmentHelper::shouldVanishOnDeath(ts)) {
         world_->spawnItemAt(dropOrigin, std::move(ts));
       }
@@ -1897,7 +1898,7 @@ void Session::handlePlayerDied(const DamageSource &) {
     }
     closeOpenContainer(true);
   }
-  if (!world_->keepInventoryEnabled) {
+  if (!world_->rules.keepInventory) {
     for (int i = 0; i < static_cast<int>(inventory_.size()); ++i) {
       if (!inventory_[i].empty()) {
         if (!EnchantmentHelper::shouldVanishOnDeath(inventory_[i]))
@@ -2006,7 +2007,7 @@ void Session::performRespawn() {
     }
   }
 
-  const std::uint8_t dataToKeep = world_->keepInventoryEnabled ? 1 : 0;
+  const std::uint8_t dataToKeep = world_->rules.keepInventory ? 1 : 0;
   if (ticketTransfer && targetWorld != world_)
     ticketTransfer(spawnPos);
   playerEntity_->resetForRespawn(spawnPos, spawnYaw, spawnPitch);

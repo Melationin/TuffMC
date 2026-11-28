@@ -4,6 +4,7 @@
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/fluid/fluid.hpp"
 #include "redstone/world/fluid/fluid_flow.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -276,7 +277,7 @@ void equalDistanceWriteOrder() {
   world.rawSetBlock(source, waterLevel(0));
 
   auto written = std::vector<Pos>{};
-  world.blockUpdateObserver = [&written](Pos pos, const BlockState &state,
+  world.observers().blockUpdateObserver = [&written](Pos pos, const BlockState &state,
                                          int) {
     if (state.is(Blocks::WATER))
       written.push_back(pos);
@@ -459,7 +460,7 @@ void soliditySemantics() {
 
   bool sawDropAtWrite = false;
   bool sawWrite = false;
-  carpet.blockUpdateObserver = [&](Pos pos, const BlockState &state, int) {
+  carpet.observers().blockUpdateObserver = [&](Pos pos, const BlockState &state, int) {
     if (pos != carpetCell || !state.is(Blocks::WATER))
       return;
     sawWrite = true;

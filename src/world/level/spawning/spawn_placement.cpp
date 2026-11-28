@@ -814,7 +814,7 @@ bool isDarkEnoughToSpawn(World &world, Pos pos, Random &random) {
   if (blockLightLimit < 15 && blockLightAt(world, pos) > blockLightLimit)
     return false;
   const int brightness =
-      world.thundering ? world.maxLocalRawBrightness(pos, 10)
+      world.weather().thundering ? world.maxLocalRawBrightness(pos, 10)
                        : world.maxLocalRawBrightness(pos);
   return brightness <=
          world.dimension().monsterSettings.monsterSpawnLightTest.sample(random);

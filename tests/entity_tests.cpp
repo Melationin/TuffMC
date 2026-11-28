@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <vector>
+#include "redstone/world/level/world_observers.hpp"
 
 using namespace redstone;
 
@@ -374,7 +375,7 @@ void tntBlockPriming() {
 }
 void tntDisabledRule() {
   auto world = floorWorld();
-  world.tntExplodes = false;
+  world.rules.tntExplodes = false;
   world.rawSetBlock({-1, 64, 0}, defaultState("redstone_block"));
   world.setBlock({0, 64, 0}, defaultState("tnt"));
   require(world.getBlock({0, 64, 0}).name() == "minecraft:tnt",
@@ -530,7 +531,7 @@ void fallingBlock() {
       FallingBlockEntity::fall(world, {0, 64, 0}, defaultState("smooth_stone"));
   require(entity != nullptr, "falling block entity created");
   int landingPackets = 0;
-  world.fallingBlockLandObserver = [&](int id, Pos pos, const BlockState &state) {
+  world.observers().fallingBlockLandObserver = [&](int id, Pos pos, const BlockState &state) {
     require(id == entity->id, "landing correction identifies the tracked entity");
     require(!entity->isRemoved(), "landing correction precedes entity discard");
     require(pos == Pos{0, 61, 0} && state == world.getBlock(pos),
@@ -576,7 +577,7 @@ void sandPistonCompletion() {
   obstructed.rawSetBlock({4, 64, 4}, defaultState("white_carpet"));
   FallingBlockEntity::fall(obstructed, {4, 67, 4}, defaultState("sand"));
   int corrections = 0;
-  obstructed.fallingBlockLandObserver = [&](int, Pos, const BlockState &) { ++corrections; };
+  obstructed.observers().fallingBlockLandObserver = [&](int, Pos, const BlockState &) { ++corrections; };
   for (int i = 0; i < 30; ++i) obstructed.tick();
   bool droppedSand = false;
   for (auto &entry : obstructed.entities) {
@@ -1049,7 +1050,7 @@ void entityHeightBoundaries() {
           "a falling item eventually crosses the void threshold");
   // PrimedTnt.tick intentionally doesn't call Entity.baseTick in vanilla:
   // TNT below the void threshold keeps counting down instead of void-killing.
-  world.tntExplodes = false;
+  world.rules.tntExplodes = false;
   auto tnt = std::make_shared<PrimedTnt>(world, Vec3{.5, -129, .5});
   tnt->fuse = 2;
   world.addEntity(tnt);

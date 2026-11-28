@@ -2,6 +2,7 @@
 #include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/block/redstone.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -435,8 +436,8 @@ int ServerPlayer::portalTransitionTime(const World &world) const {
   // player.getAbilities().invulnerable ? PLAYERS_NETHER_PORTAL_CREATIVE_DELAY : PLAYERS_NETHER_PORTAL_DEFAULT_DELAY
   // GameType.updatePlayerAbilities sets invulnerable=true for Creative and Spectator.
   const bool invulnerable = creative || spectator;
-  return std::max(0, invulnerable ? world.playersNetherPortalCreativeDelay
-                                  : world.playersNetherPortalDefaultDelay);
+  return std::max(0, invulnerable ? world.rules.playersNetherPortalCreativeDelay
+                                  : world.rules.playersNetherPortalDefaultDelay);
 }
 
 void ServerPlayer::processPortalCooldown() {
@@ -544,8 +545,8 @@ void ServerPlayer::tick(World &world) {
     ++sleepCounter;
     if (sleepCounter > kSleepDurationTicks)
       sleepCounter = kSleepDurationTicks;
-    if (world.nightSkippedObserver && allPlayersSleptThroughNight(world)) {
-      world.nightSkippedObserver();
+    if (world.observers().nightSkippedObserver && allPlayersSleptThroughNight(world)) {
+      world.observers().nightSkippedObserver();
       world.playerGrid().forEachPlayer([](Entity &e) {
         if (auto *p = dynamic_cast<ServerPlayer *>(&e)) {
           if (p->isSleeping())

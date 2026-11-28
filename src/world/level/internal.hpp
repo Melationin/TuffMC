@@ -1,6 +1,7 @@
 #pragma once
 // 模拟引擎内部共享头文件：定义分区块计划刻队列（TickQueueOf / ChunkTicksOf）、开放寻址哈希容器、方块事件队列与原版更新顺序常量，仅由 src/engine/*.cpp 包含。
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world_observers.hpp"
 #include "redstone/world/block/block_tags.hpp"
 #include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/entity/entity.hpp"
@@ -454,8 +455,8 @@ template <class Target> struct TickQueueOf {
       // 对应 LevelTicks tickCheck：未处于可刻状态的区块仍保留其容器注册（待区块恢复 ticking 时继续执行待处理刻）。
       if (!world.isChunkLoaded(headPos.x >> 4, headPos.z >> 4))
         continue;
-      if (world.blockTickPositionReady &&
-          !world.blockTickPositionReady(headPos)) {
+      if (world.observers().blockTickPositionReady &&
+          !world.observers().blockTickPositionReady(headPos)) {
         // 将到期刻继续留在堆顶；当区块管理器的就绪状态变为可刻后即可直接执行，无需重建队列或扫描整个世界。
         updateContainerScheduling(key, head->trigger);
         continue;

@@ -181,7 +181,7 @@ void testTrialChambersEffects() {
     check(spawnedSlimes == 2, "oozing spawns 2 slimes");
 
     // Cramming cap = 2 prevents spawning additional slimes near existing 2 slimes.
-    w.maxEntityCramming = 2;
+    w.rules.maxEntityCramming = 2;
     auto zombie2 = std::make_shared<Zombie>("minecraft:zombie");
     zombie2->setPos({0.5, 64.0, 0.5});
     zombie2->addEffect(MobEffectInstance{MobEffectId::Oozing, 100, 0});
@@ -192,7 +192,7 @@ void testTrialChambersEffects() {
       if (dynamic_cast<Slime *>(ent.get()))
         ++afterCapSlimes;
     }
-    check(afterCapSlimes == 2, "oozing respects world.maxEntityCramming");
+    check(afterCapSlimes == 2, "oozing respects world.rules.maxEntityCramming");
   }
 
   // 2) Weaving places 2..3 cobwebs on die and halves cobweb slowdown.

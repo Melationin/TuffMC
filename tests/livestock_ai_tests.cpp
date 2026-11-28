@@ -7,6 +7,7 @@
 #include "redstone/world/level/engine.hpp"
 #ifdef REDSTONE_HAVE_PROTOCOL
 #include "redstone/network/session.hpp"
+#include "redstone/world/level/world_observers.hpp"
 #endif
 
 #include <cmath>
@@ -119,7 +120,7 @@ void testPigTemptBreedFollowAndGrowth() {
     fillFloor(world, Blocks::GRASS_BLOCK.defaultState(), -16, 16, 63, -16, 16);
 
     std::vector<std::pair<int, std::uint8_t>> events;
-    world.entityEventObserver = [&](int eid, std::uint8_t ev) {
+    world.observers().entityEventObserver = [&](int eid, std::uint8_t ev) {
       events.emplace_back(eid, ev);
     };
 
@@ -306,7 +307,7 @@ void testSheepEatGrassShearAndBreed() {
     world.setBlock(Pos{0, 64, 0}, Blocks::SHORT_GRASS.defaultState(), 18);
 
     std::vector<std::pair<int, std::uint8_t>> events;
-    world.entityEventObserver = [&](int eid, std::uint8_t ev) {
+    world.observers().entityEventObserver = [&](int eid, std::uint8_t ev) {
       events.emplace_back(eid, ev);
     };
 
@@ -518,10 +519,10 @@ void testProtocol775LivestockHooks(const std::filesystem::path &protocolDir) {
   opts.spawnPlayerEntity = true;
 
   net::Session session(world, data, opts);
-  world.entityAddedObserver = [&](const Entity &e) { session.entityAdded(e); };
-  world.entityRemovedObserver = [&](int id) { session.entityRemoved(id); };
-  world.entityTrackingBroadcastObserver = [&]() { session.broadcastEntities(); };
-  world.entityEventObserver = [&](int id, std::uint8_t ev) {
+  world.observers().entityAddedObserver = [&](const Entity &e) { session.entityAdded(e); };
+  world.observers().entityRemovedObserver = [&](int id) { session.entityRemoved(id); };
+  world.observers().entityTrackingBroadcastObserver = [&]() { session.broadcastEntities(); };
+  world.observers().entityEventObserver = [&](int id, std::uint8_t ev) {
     session.sendEntityEvent(id, ev);
   };
 

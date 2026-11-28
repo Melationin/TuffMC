@@ -17,6 +17,7 @@
 #include "redstone/world/chunk/region.hpp"
 #include "redstone/world/level/world_chunk_manager.hpp"
 #include "redstone/world/level/server_worlds.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -195,9 +196,9 @@ void testN01GlobalCap() {
   {
     World world(-64, 320);
     // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     std::vector<std::pair<int, int>> chunks;
@@ -243,9 +244,9 @@ void testN01GlobalCap() {
   {
     World world(-64, 320);
     // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     std::vector<std::pair<int, int>> chunks;
@@ -271,9 +272,9 @@ void testN01GlobalCap() {
   {
     World world(-64, 320);
     // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     std::vector<std::pair<int, int>> chunks;
@@ -308,9 +309,9 @@ void testN01GlobalCap() {
 void testN02LocalCap() {
   World world(-64, 320);
   // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-  world.spawnPatrols = false;
-  world.spawnPhantoms = false;
-  world.spawnWanderingTraders = false;
+  world.rules.spawnPatrols = false;
+  world.rules.spawnPhantoms = false;
+  world.rules.spawnWanderingTraders = false;
   world.spawnRegistries = gRegistries;
   world.setDifficulty(Difficulty::Normal);
   std::vector<std::pair<int, int>> chunks;
@@ -390,9 +391,9 @@ void testN03Potential() {
   {
     World world(-64, 320);
     // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     std::vector<std::pair<int, int>> chunks = {{2, 2}};
@@ -432,9 +433,9 @@ void testN03Potential() {
   {
     World world(-64, 320);
     // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     std::vector<std::pair<int, int>> chunks = {{2, 2}};
     prepareChunks(world, chunks, -63, Blocks::STONE, "minecraft:plains");
@@ -465,9 +466,9 @@ bool categoryIncluded(const std::vector<MobCategory> &categories,
 void testN04CategoryGating() {
   World world(-64, 320);
   // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-  world.spawnPatrols = false;
-  world.spawnPhantoms = false;
-  world.spawnWanderingTraders = false;
+  world.rules.spawnPatrols = false;
+  world.rules.spawnPhantoms = false;
+  world.rules.spawnWanderingTraders = false;
   world.spawnRegistries = gRegistries;
   world.setDifficulty(Difficulty::Normal);
   prepareChunks(world, {{0, 0}}, -63, Blocks::STONE, "minecraft:plains");
@@ -516,9 +517,9 @@ void testN04CategoryGating() {
 void testN04RuleAndDifficultyGates() {
   World world(-64, 320);
   // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-  world.spawnPatrols = false;
-  world.spawnPhantoms = false;
-  world.spawnWanderingTraders = false;
+  world.rules.spawnPatrols = false;
+  world.rules.spawnPhantoms = false;
+  world.rules.spawnWanderingTraders = false;
   world.spawnRegistries = gRegistries;
   std::vector<std::pair<int, int>> chunks;
   for (int chunkX = 0; chunkX <= 6; ++chunkX)
@@ -537,15 +538,15 @@ void testN04RuleAndDifficultyGates() {
 
   // (b) spawnMonsters=false：敌对类别 0 怪。
   world.setDifficulty(Difficulty::Normal);
-  world.spawnMonsters = false;
+  world.rules.spawnMonsters = false;
   world.naturalSpawnStats.reset();
   runTicks(world, 100);
   require(categorySpawnCount(world, MobCategory::Monster) == 0,
           "spawnMonsters=false must not spawn monsters");
-  world.spawnMonsters = true;
+  world.rules.spawnMonsters = true;
 
   // (c) spawnMobs=false：全类别 0 刷出，且不构建 SpawnState。
-  world.spawnMobs = false;
+  world.rules.spawnMobs = false;
   world.naturalSpawnStats.reset();
   runTicks(world, 20);
   require(world.naturalSpawnStats.spawned == 0,
@@ -556,16 +557,16 @@ void testN04RuleAndDifficultyGates() {
           "spawnMobs=false must be observable per tick");
   require(world.naturalSpawnStats.categories == 0,
           "spawnMobs=false must expose an empty category list");
-  world.spawnMobs = true;
+  world.rules.spawnMobs = true;
   std::cout << "[N-04] difficulty/rule gates hold" << std::endl;
 }
 
 void testN04CreaturePeriod() {
   World world(-64, 320);
   // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-  world.spawnPatrols = false;
-  world.spawnPhantoms = false;
-  world.spawnWanderingTraders = false;
+  world.rules.spawnPatrols = false;
+  world.rules.spawnPhantoms = false;
+  world.rules.spawnWanderingTraders = false;
   world.spawnRegistries = gRegistries;
   world.setDifficulty(Difficulty::Normal);
   std::vector<std::pair<int, int>> chunks;
@@ -627,9 +628,9 @@ void testN05Rings() {
   {
     World world(-64, 320);
     // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     prepareChunks(world, {{0, 0}}, -63, Blocks::STONE, "minecraft:plains");
@@ -650,9 +651,9 @@ void testN05Rings() {
   {
     World world(-64, 320);
     // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     prepareChunks(world, {{2, 0}}, -63, Blocks::STONE, "minecraft:plains");
@@ -672,9 +673,9 @@ void testN05Rings() {
   {
     World world(-64, 320);
     // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     std::vector<std::pair<int, int>> chunks;
@@ -682,13 +683,13 @@ void testN05Rings() {
       chunks.emplace_back(chunkX, 0);
     prepareChunks(world, chunks, -63, Blocks::STONE, "minecraft:plains");
     spawnPlayer(world, {8.5, -62.0, 8.5});
-    world.entityTickPositionReady = [](Pos pos) {
+    world.observers().entityTickPositionReady = [](Pos pos) {
       const int chunkX = pos.x >> 4;
       const int chunkZ = pos.z >> 4;
       return !(chunkX == 2 && chunkZ == 0);
     };
     int spawnedInNonTickingChunk = 0;
-    world.entityAddedObserver = [&](const Entity &entity) {
+    world.observers().entityAddedObserver = [&](const Entity &entity) {
       if (dynamic_cast<const Mob *>(&entity) == nullptr)
         return;
       const int cx = static_cast<int>(std::floor(entity.position.x)) >> 4;
@@ -698,7 +699,7 @@ void testN05Rings() {
     };
     world.naturalSpawnStats.reset();
     runTicks(world, 300);
-    world.entityAddedObserver = nullptr;
+    world.observers().entityAddedObserver = nullptr;
     require(world.naturalSpawnStats.skippedNotEntityTicking > 0,
             "non entity-ticking chunk must be observed and skipped");
     require(spawnedInNonTickingChunk == 0,
@@ -717,9 +718,9 @@ void testN06OrderAndNoPlayer() {
   {
     World world(-64, 320);
     // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     std::vector<std::pair<int, int>> chunks;
@@ -727,7 +728,7 @@ void testN06OrderAndNoPlayer() {
       chunks.emplace_back(chunkX, 0);
     prepareChunks(world, chunks, -63, Blocks::STONE, "minecraft:plains");
     spawnPlayer(world, {8.5, -62.0, 8.5});
-    world.randomTickSpeed = 0;
+    world.rules.randomTickSpeed = 0;
     bool sawSpawn = false;
     for (int tick = 0; tick < 60 && !sawSpawn; ++tick) {
       std::set<int> before;
@@ -760,9 +761,9 @@ void testN06OrderAndNoPlayer() {
   {
     World world(-64, 320);
     // S-5：本测试只断言 NaturalSpawner；CustomSpawner 有独立 CTest。
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     prepareChunks(world, {{0, 0}}, -63, Blocks::STONE, "minecraft:plains");
@@ -977,9 +978,9 @@ void testBugFixesAndStructurePersistence() {
   // 2. spawnCategoryForPosition: isRedstoneConductor vs non-conductor full block (OAK_LEAVES).
   {
     World world(-64, 320);
-    world.spawnPatrols = false;
-    world.spawnPhantoms = false;
-    world.spawnWanderingTraders = false;
+    world.rules.spawnPatrols = false;
+    world.rules.spawnPhantoms = false;
+    world.rules.spawnWanderingTraders = false;
     world.spawnRegistries = gRegistries;
     world.setDifficulty(Difficulty::Normal);
     prepareChunks(world, {{2, 0}}, 63, Blocks::STONE, "minecraft:plains");

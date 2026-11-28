@@ -1,5 +1,6 @@
 #include "redstone/core/allocator.hpp"
 #include "redstone/world/level/engine.hpp"
+#include "redstone/world/level/world_observers.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include "redstone/world/chunk/terrain_codec.hpp"
 
@@ -227,7 +228,7 @@ int main(int argc, char **argv) {
     }
 
     world.primeHeightmaps();
-    world.randomTickSpeed = opt.randomTickSpeed;
+    world.rules.randomTickSpeed = opt.randomTickSpeed;
     const auto loadEnd = Clock::now();
     const double loadMs =
         std::chrono::duration<double, std::milli>(loadEnd - loadStart).count();
@@ -239,8 +240,8 @@ int main(int argc, char **argv) {
     world.randomTickStats.reset();
     std::unordered_map<std::string, std::uint64_t> unsupportedCounts;
     if (opt.diag) {
-      world.unsupportedRandomTickObserver = [&](Pos pos, BlockState state,
-                                                bool isFluid) {
+      world.observers().unsupportedRandomTickObserver =
+          [&](Pos pos, BlockState state, bool isFluid) {
         std::string key = (isFluid ? "fluid:" : "block:") +
                           std::string(state.block().name());
         if (!isFluid && state.is(Blocks::GRASS_BLOCK)) {
