@@ -371,6 +371,10 @@ public:
     return remainingFireTicks > 0 || getSharedFlag(kFlagOnFire);
   }
   bool isShiftKeyDown() const { return getSharedFlag(kFlagShiftKeyDown); }
+  // 对应 `Entity.isDescending()`（`Entity.java:2641-2643`）：`return isShiftKeyDown()`。
+  // `CollisionContext.of(entity)` / `placementContext(player)` 依赖它给
+  // `isDescending()` 赋值（脚手架与细雪的碰撞形状据此判定）。
+  virtual bool isDescending() const { return isShiftKeyDown(); }
   void setShiftKeyDown(bool value) { setSharedFlag(kFlagShiftKeyDown, value); }
   virtual bool isCrouching() const { return pose() == Pose::Crouching; }
   virtual bool isDiscrete() const { return isCrouching(); }

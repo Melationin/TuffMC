@@ -1,4 +1,5 @@
 #include "redstone/world/level/world.hpp"
+#include "redstone/core/shapes.hpp"
 
 #include "redstone/world/block/block_nbt_codec.hpp"
 
@@ -611,6 +612,9 @@ void registerBlock(Block &block) {
   bindRedstoneBehaviours(block);
   bindEntityBlockBehaviours(block);
   bindInteractionBehaviours(block);
+  // 形状覆写槽位放在 `shapes.hpp` 的 `BlockShapeBehaviours` 里（`block.hpp` 不能
+  // 依赖 `VoxelShape`），因此必须在所有 `bind*` 之后单独绑定。
+  bindBlockShapeBehaviours(block);
 }
 
 std::uint32_t internState(const Block *block) {

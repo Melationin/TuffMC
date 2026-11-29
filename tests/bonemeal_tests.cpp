@@ -1,0 +1,368 @@
+// Batch 2 / M8：`BonemealableBlock` 两段式契约回归。
+//
+// 这里独立断言 `isValidBonemealTarget` / `isBonemealSuccess` / `performBonemeal`
+// 三段的分工，尤其是从 `performBonemeal` 迁出的 0.45 随机门。
+#include "redstone/world/block/block.hpp"
+#include "redstone/world/block/block_tags.hpp"
+#include "redstone/world/block/bonemeal.hpp"
+#include "redstone/world/level/world.hpp"
+
+#include <cassert>
+#include <cstdio>
+#include <vector>
+
+using namespace redstone;
+
+namespace {
+
+int parseIntProp(const BlockState &state, std::string_view key) {
+  const std::string_view v = state.getView(key);
+  int out = 0;
+  for (char c : v) {
+    if (c < '0' || c > '9')
+      return -1;
+    out = out * 10 + (c - '0');
+  }
+  return v.empty() ? -1 : out;
+}
+
+void testCropTwoPhaseContract() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{2, 64, 2};
+
+  // 未绑定骨粉槽位的方块：三段全部拒绝（等价于不实现 `BonemealableBlock`）。
+  world.rawSetBlock(pos, Blocks::STONE.defaultState());
+  assert(!Blocks::STONE.isValidBonemealTarget(world, pos,
+                                              world.getBlock(pos)));
+  assert(!Blocks::STONE.isBonemealSuccess(world, world.random, pos,
+                                          world.getBlock(pos)));
+  assert(!Blocks::STONE.performBonemeal(world, pos, world.getBlock(pos)));
+
+  // 作物：age 0 可催熟、恒成功、performBonemeal 推进 age。
+  world.rawSetBlock(pos, Blocks::WHEAT.defaultState().with("age", "0"));
+  assert(Blocks::WHEAT.isValidBonemealTarget(world, pos, world.getBlock(pos)));
+  assert(Blocks::WHEAT.isBonemealSuccess(world, world.random, pos,
+                                         world.getBlock(pos)));
+  assert(Blocks::WHEAT.performBonemeal(world, pos, world.getBlock(pos)));
+  const int age = parseIntProp(world.getBlock(pos), "age");
+  // `CropBlock.getBonemealAgeIncrease` = `Mth.nextInt(random, 2, 5)` -> age 2..5。
+  assert(age >= 2 && age <= 5);
+
+  // 满龄作物：`isValidBonemealTarget` 必须为 false，但 `performBonemeal` 自身
+  // 也保持保守（返回 false，不写块）。
+  world.rawSetBlock(pos, Blocks::WHEAT.defaultState().with("age", "7"));
+  assert(!Blocks::WHEAT.isValidBonemealTarget(world, pos,
+                                              world.getBlock(pos)));
+  assert(!Blocks::WHEAT.performBonemeal(world, pos, world.getBlock(pos)));
+  assert(parseIntProp(world.getBlock(pos), "age") == 7);
+}
+
+void testSaplingSuccessRollMoved() {
+  // 0.45 判定已从 `performBonemeal` 迁到 `isBonemealSuccess`。
+  // 逐字节等价校验：
+  //   1) `isValidBonemealTarget` 只做高度判定，与随机无关（多次调用结果稳定）；
+  //   2) `isBonemealSuccess` 是唯一消费 `random.nextFloat()` 的环节，
+  //      在固定种子下与 `nextFloat() < 0.45f` 完全一致；
+  //   3) `performBonemeal` 幂等推进 stage（不再有随机门）。
+  World world;
+  world.loadChunk(0, 0);
+  for (int x = -2; x <= 2; ++x)
+    for (int z = -2; z <= 2; ++z)
+      world.rawSetBlock({x, 63, z}, Blocks::DIRT.defaultState());
+  const Pos pos{0, 64, 0};
+  world.rawSetBlock(pos, Blocks::OAK_SAPLING.defaultState());
+
+  // 1) 高度判定稳定。
+  for (int i = 0; i < 8; ++i)
+    assert(Blocks::OAK_SAPLING.isValidBonemealTarget(world, pos,
+                                                     world.getBlock(pos)));
+
+  // 2) `isBonemealSuccess` 与 `nextFloat() < 0.45f` 逐次一致。
+  //    用同一颗种子起两个序列：一个走方块回调，一个直接取 `nextFloat`。
+  world.random.setSeed(424242);
+  std::vector<bool> fromBlock;
+  for (int i = 0; i < 64; ++i)
+    fromBlock.push_back(Blocks::OAK_SAPLING.isBonemealSuccess(
+        world, world.random, pos, world.getBlock(pos)));
+
+  world.random.setSeed(424242);
+  std::vector<bool> fromFormula;
+  for (int i = 0; i < 64; ++i)
+    fromFormula.push_back(world.random.nextFloat() < 0.45f);
+
+  assert(fromBlock == fromFormula);
+  // 同时确认这个序列既不是恒 true 也不是恒 false（否则上面的等价断言会退化）。
+  bool sawTrue = false, sawFalse = false;
+  for (bool b : fromBlock) {
+    sawTrue = sawTrue || b;
+    sawFalse = sawFalse || !b;
+  }
+  assert(sawTrue && sawFalse);
+
+  // 3) `performBonemeal` 对 stage=0 的树苗只做 stage 0 -> 1，与随机无关。
+  world.rawSetBlock(pos, Blocks::OAK_SAPLING.defaultState().with("stage", "0"));
+  for (int i = 0; i < 3; ++i) {
+    world.rawSetBlock(pos,
+                      Blocks::OAK_SAPLING.defaultState().with("stage", "0"));
+    assert(Blocks::OAK_SAPLING.performBonemeal(world, pos,
+                                               world.getBlock(pos)));
+    assert(world.getBlock(pos).getView("stage") == "1");
+  }
+}
+
+void testNetherFungusSuccessRoll() {
+  // `NetherFungusBlock.isBonemealSuccess` 是 `nextFloat() < 0.4`。
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{4, 64, 4};
+  world.rawSetBlock(pos, Blocks::CRIMSON_FUNGUS.defaultState());
+  world.random.setSeed(987654);
+  std::vector<bool> fromBlock;
+  for (int i = 0; i < 64; ++i)
+    fromBlock.push_back(Blocks::CRIMSON_FUNGUS.isBonemealSuccess(
+        world, world.random, pos, world.getBlock(pos)));
+  world.random.setSeed(987654);
+  std::vector<bool> fromFormula;
+  for (int i = 0; i < 64; ++i)
+    fromFormula.push_back(world.random.nextFloat() < 0.4f);
+  assert(fromBlock == fromFormula);
+}
+
+void testNewBonemealBranches() {
+  World world;
+  world.loadChunk(0, 0);
+
+  // SeaPickle：`isValidBonemealTarget` 要求含水且下方属 `coral_blocks`。
+  const Pos picklePos{6, 64, 6};
+  world.rawSetBlock({6, 63, 6}, Blocks::TUBE_CORAL_BLOCK.defaultState());
+  world.rawSetBlock(picklePos,
+                    Blocks::SEA_PICKLE.defaultState()
+                        .with("waterlogged", "true")
+                        .with("pickles", "1"));
+  assert(Blocks::SEA_PICKLE.isValidBonemealTarget(world, picklePos,
+                                                  world.getBlock(picklePos)));
+  // 失活（非含水）时必须拒绝。
+  world.rawSetBlock(picklePos, Blocks::SEA_PICKLE.defaultState()
+                                  .with("waterlogged", "false")
+                                  .with("pickles", "1"));
+  assert(!Blocks::SEA_PICKLE.isValidBonemealTarget(world, picklePos,
+                                                   world.getBlock(picklePos)));
+  // 下方不是珊瑚块时也必须拒绝。
+  world.rawSetBlock(picklePos, Blocks::SEA_PICKLE.defaultState()
+                                  .with("waterlogged", "true")
+                                  .with("pickles", "1"));
+  world.rawSetBlock({6, 63, 6}, Blocks::STONE.defaultState());
+  assert(!Blocks::SEA_PICKLE.isValidBonemealTarget(world, picklePos,
+                                                   world.getBlock(picklePos)));
+  // `performBonemeal` 把 pickles 置为 4。
+  world.rawSetBlock({6, 63, 6}, Blocks::TUBE_CORAL_BLOCK.defaultState());
+  assert(Blocks::SEA_PICKLE.performBonemeal(world, picklePos,
+                                            world.getBlock(picklePos)));
+  assert(world.getBlock(picklePos).getView("pickles") == "4");
+
+  // RootedDirt：下方为空气时可催熟，`performBonemeal` 生成垂根。
+  const Pos dirtPos{8, 64, 8};
+  world.rawSetBlock(dirtPos, Blocks::ROOTED_DIRT.defaultState());
+  assert(Blocks::ROOTED_DIRT.isValidBonemealTarget(world, dirtPos,
+                                                   world.getBlock(dirtPos)));
+  assert(Blocks::ROOTED_DIRT.performBonemeal(world, dirtPos,
+                                             world.getBlock(dirtPos)));
+  assert(world.getBlock({8, 63, 8}).is(Blocks::HANGING_ROOTS));
+  // 下方被占用时必须拒绝。
+  world.rawSetBlock(dirtPos, Blocks::ROOTED_DIRT.defaultState());
+  world.rawSetBlock({8, 63, 8}, Blocks::STONE.defaultState());
+  assert(!Blocks::ROOTED_DIRT.isValidBonemealTarget(world, dirtPos,
+                                                    world.getBlock(dirtPos)));
+
+  // ShortDryGrass -> TallDryGrass。
+  const Pos dryPos{10, 64, 10};
+  world.rawSetBlock({10, 63, 10}, Blocks::SAND.defaultState());
+  world.rawSetBlock(dryPos, Blocks::SHORT_DRY_GRASS.defaultState());
+  assert(Blocks::SHORT_DRY_GRASS.isValidBonemealTarget(world, dryPos,
+                                                       world.getBlock(dryPos)));
+  assert(Blocks::SHORT_DRY_GRASS.performBonemeal(world, dryPos,
+                                                 world.getBlock(dryPos)));
+  assert(world.getBlock(dryPos).is(Blocks::TALL_DRY_GRASS));
+
+  // ShortGrass / Fern -> 高植物（lower + upper）。
+  const Pos grassPos{12, 64, 10};
+  world.rawSetBlock({12, 63, 10}, Blocks::DIRT.defaultState());
+  world.rawSetBlock(grassPos, Blocks::SHORT_GRASS.defaultState());
+  assert(Blocks::SHORT_GRASS.performBonemeal(world, grassPos,
+                                             world.getBlock(grassPos)));
+  assert(world.getBlock(grassPos).is(Blocks::TALL_GRASS));
+  assert(world.getBlock(grassPos).getView("half") == "lower");
+  assert(world.getBlock({12, 65, 10}).getView("half") == "upper");
+
+  // Seagrass -> TallSeagrass（上下两半）。
+  // 注意 `setBlock` 会触发 updateShape 链，高海草的 `half=upper` 只能在
+  // `lower` 已经就位、且下方是实心支撑时稳定存在，因此这里给出完整的
+  // 水下 + 实心底座环境，并按原版顺序先写 lower 再写 upper。
+  const Pos seaPos{14, 62, 10};
+  world.rawSetBlock({14, 61, 10}, Blocks::SAND.defaultState());
+  world.rawSetBlock(seaPos, Blocks::SEAGRASS.defaultState());
+  world.rawSetBlock({14, 63, 10}, Blocks::WATER.defaultState());
+  assert(Blocks::SEAGRASS.isValidBonemealTarget(world, seaPos,
+                                                world.getBlock(seaPos)));
+  assert(Blocks::SEAGRASS.performBonemeal(world, seaPos,
+                                          world.getBlock(seaPos)));
+  assert(world.getBlock(seaPos).is(Blocks::TALL_SEAGRASS));
+  assert(world.getBlock(seaPos).getView("half") == "lower");
+  assert(world.getBlock({14, 63, 10}).is(Blocks::TALL_SEAGRASS));
+  assert(world.getBlock({14, 63, 10}).getView("half") == "upper");
+
+  // Netherrack：邻域内有菌岩时转为对应菌岩。
+  const Pos netherrackPos{2, 64, 14};
+  world.rawSetBlock(netherrackPos, Blocks::NETHERRACK.defaultState());
+  world.rawSetBlock({3, 64, 14}, Blocks::CRIMSON_NYLIUM.defaultState());
+  assert(Blocks::NETHERRACK.isValidBonemealTarget(
+      world, netherrackPos, world.getBlock(netherrackPos)));
+  assert(Blocks::NETHERRACK.performBonemeal(world, netherrackPos,
+                                            world.getBlock(netherrackPos)));
+  assert(world.getBlock(netherrackPos).is(Blocks::CRIMSON_NYLIUM));
+}
+
+void testSpreadableNeighbourPos() {
+  World world;
+  // `findSpreadableNeighbourPos` 的候选包含 x=-1 / z=-1，落在区块 (-1,0) / (0,-1)
+  // 内；`World::setBlock` 对未加载区块返回 false，因此这里必须把 3x3 区块全部载入。
+  for (int cx = -1; cx <= 1; ++cx)
+    for (int cz = -1; cz <= 1; ++cz)
+      world.loadChunk(cx, cz);
+  for (int x = -2; x <= 4; ++x)
+    for (int z = -2; z <= 4; ++z)
+      world.rawSetBlock({x, 63, z}, Blocks::DIRT.defaultState());
+
+  // `TallDryGrassBlock.isValidBonemealTarget` 同时要求
+  //「有可蔓延的邻居」与「上方是空气」（`TallDryGrassBlock.java:39-44`）。
+  const Pos centre{0, 64, 0};
+  world.rawSetBlock(centre, Blocks::TALL_DRY_GRASS.defaultState());
+  assert(Blocks::TALL_DRY_GRASS.isValidBonemealTarget(
+      world, centre, world.getBlock(centre)));
+
+  // 上方被挡住时必须拒绝（上方这一条是独立于蔓延判定的门槛）。
+  world.rawSetBlock({0, 65, 0}, Blocks::STONE.defaultState());
+  assert(!Blocks::TALL_DRY_GRASS.isValidBonemealTarget(
+      world, centre, world.getBlock(centre)));
+  world.rawSetBlock({0, 65, 0}, Blocks::AIR.defaultState());
+
+  // `performBonemeal` 把短干燥草丛放到某个可蔓延的邻居上（水平方向之一）。
+  const BlockState before = world.getBlock(centre);
+  assert(Blocks::TALL_DRY_GRASS.performBonemeal(world, centre, before));
+  int placed = 0;
+  for (const Pos n :
+       {Pos{1, 64, 0}, Pos{-1, 64, 0}, Pos{0, 64, 1}, Pos{0, 64, -1}}) {
+    if (world.getBlock(n).is(Blocks::SHORT_DRY_GRASS))
+      ++placed;
+  }
+  assert(placed == 1);
+  // 自身不被 `performBonemeal` 改写（原版只放邻居）。
+  assert(world.getBlock(centre).is(Blocks::TALL_DRY_GRASS));
+
+  // `ShortDryGrassBlock` 没有任何蔓延判定，只判上方空气。
+  const Pos shortPos{0, 68, 0};
+  world.rawSetBlock({0, 67, 0}, Blocks::SAND.defaultState());
+  world.rawSetBlock(shortPos, Blocks::SHORT_DRY_GRASS.defaultState());
+  for (const Pos n :
+       {Pos{1, 68, 0}, Pos{-1, 68, 0}, Pos{0, 68, 1}, Pos{0, 68, -1}})
+    world.rawSetBlock(n, Blocks::STONE.defaultState());
+  assert(Blocks::SHORT_DRY_GRASS.isValidBonemealTarget(
+      world, shortPos, world.getBlock(shortPos)));
+  // `BushBlock` 走同一 `findSpreadableNeighbourPos`。
+  world.rawSetBlock(centre, Blocks::BUSH.defaultState());
+  assert(Blocks::BUSH.isValidBonemealTarget(world, centre,
+                                            world.getBlock(centre)));
+  assert(Blocks::BUSH.performBonemeal(world, centre, world.getBlock(centre)));
+  assert(world.getBlock({1, 64, 0}).is(Blocks::BUSH));
+}
+
+void testHugeMushroomValidityIgnoresFeature() {
+  // `MushroomBlock.isValidBonemealTarget` 只做高度判定：
+  // `isInsideBuildHeight(pos.above(4 + foliageRadius))`。
+  // 红蘑菇 foliage_radius=2 -> +6；棕色 foliage_radius=3 -> +7。
+  World world;
+  world.loadChunk(0, 0);
+  const Pos red{0, 64, 0};
+  const Pos brown{2, 64, 0};
+  world.rawSetBlock(red, Blocks::RED_MUSHROOM.defaultState());
+  world.rawSetBlock(brown, Blocks::BROWN_MUSHROOM.defaultState());
+  assert(Blocks::RED_MUSHROOM.isValidBonemealTarget(world, red,
+                                                    world.getBlock(red)));
+  assert(Blocks::BROWN_MUSHROOM.isValidBonemealTarget(world, brown,
+                                                      world.getBlock(brown)));
+  // 世界顶附近必须拒绝：`isInsideBuildHeight(pos.above(4 + foliageRadius))`。
+  // 红蘑菇需要 y + 6 < maxY（默认 maxY = 320），因此 y = maxY-2 越界、
+  // y = maxY-7 仍在界内。
+  const Pos justOutside{0, world.maxY() - 2, 0};
+  world.rawSetBlock(justOutside, Blocks::RED_MUSHROOM.defaultState());
+  assert(!Blocks::RED_MUSHROOM.isValidBonemealTarget(
+      world, justOutside, world.getBlock(justOutside)));
+  const Pos justInside{0, world.maxY() - 7, 0};
+  world.rawSetBlock(justInside, Blocks::RED_MUSHROOM.defaultState());
+  assert(Blocks::RED_MUSHROOM.isValidBonemealTarget(
+      world, justInside, world.getBlock(justInside)));
+  // 红/棕两种蘑菇的半径差 1：同一高度 y = maxY-7 上红菌合法
+  // （需 y+6 < maxY）、棕菌越界（需 y+7 < maxY）。
+  const Pos sharedEdge{2, world.maxY() - 7, 0};
+  world.rawSetBlock(sharedEdge, Blocks::RED_MUSHROOM.defaultState());
+  assert(Blocks::RED_MUSHROOM.isValidBonemealTarget(
+      world, sharedEdge, world.getBlock(sharedEdge)));
+  world.rawSetBlock(sharedEdge, Blocks::BROWN_MUSHROOM.defaultState());
+  assert(!Blocks::BROWN_MUSHROOM.isValidBonemealTarget(
+      world, sharedEdge, world.getBlock(sharedEdge)));
+  // `isBonemealSuccess` 是 `nextFloat() < 0.4`。
+  world.random.setSeed(13579);
+  std::vector<bool> fromBlock;
+  for (int i = 0; i < 64; ++i)
+    fromBlock.push_back(Blocks::RED_MUSHROOM.isBonemealSuccess(
+        world, world.random, red, world.getBlock(red)));
+  world.random.setSeed(13579);
+  std::vector<bool> fromFormula;
+  for (int i = 0; i < 64; ++i)
+    fromFormula.push_back(world.random.nextFloat() < 0.4f);
+  assert(fromBlock == fromFormula);
+}
+
+void testGrowWaterPlantConsumesOnlyInWater() {
+  World world;
+  world.loadChunk(0, 0);
+  // 干地：返回 false（骨粉不消耗）。
+  const Pos dry{0, 64, 0};
+  world.rawSetBlock(dry, Blocks::AIR.defaultState());
+  assert(!growWaterPlant(world, dry, std::nullopt));
+
+  // 满格水：返回 true（骨粉消耗），并至少在邻域内生成一株水下植物。
+  const Pos waterPos{0, 64, 0};
+  for (int x = -2; x <= 2; ++x)
+    for (int y = 62; y <= 66; ++y)
+      for (int z = -2; z <= 2; ++z)
+        world.rawSetBlock({x, y, z}, Blocks::WATER.defaultState());
+  world.rawSetBlock({0, 61, 0}, Blocks::SAND.defaultState());
+  assert(growWaterPlant(world, waterPos, Direction::Up));
+  bool foundPlant = false;
+  for (int x = -3; x <= 3 && !foundPlant; ++x)
+    for (int y = 61; y <= 68 && !foundPlant; ++y)
+      for (int z = -3; z <= 3 && !foundPlant; ++z) {
+        const BlockState s = world.getBlock({x, y, z});
+        if (s.is(Blocks::SEAGRASS) || blockHasTag(s, "minecraft:corals")
+                                         .value_or(false) ||
+            blockHasTag(s, "minecraft:wall_corals").value_or(false))
+          foundPlant = true;
+      }
+  assert(foundPlant);
+}
+
+} // namespace
+
+int main() {
+  testCropTwoPhaseContract();
+  testSaplingSuccessRollMoved();
+  testNetherFungusSuccessRoll();
+  testNewBonemealBranches();
+  testSpreadableNeighbourPos();
+  testHugeMushroomValidityIgnoresFeature();
+  testGrowWaterPlantConsumesOnlyInWater();
+  std::puts("bonemeal tests passed");
+  return 0;
+}

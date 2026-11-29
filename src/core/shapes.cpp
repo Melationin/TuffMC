@@ -1,5 +1,10 @@
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/entity/entity.hpp"
+#include "redstone/world/entity/living_entity.hpp"
+#include "redstone/world/entity/mob.hpp"
+#include "redstone/world/fluid/fluid.hpp"
+#include "redstone/world/item/item.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -50,7 +55,106 @@ makeCollisionKindFlags() {
   return flags;
 }
 constinit auto gCollisionKindStorage = makeCollisionKindFlags();
+
+// ---------------------------------------------------------------------------
+// `CollisionContext` 依赖的 26.1 形状常量
+// ---------------------------------------------------------------------------
+//
+// `ScaffoldingBlock.java:31-39` 的四张形状表，逐条照抄（像素单位 0..16）：
+//   SHAPE_STABLE          = `Block.column(16, 14, 16)` 并上四个角柱
+//                           `rotateHorizontal(Block.box(0,0,0,2,16,2))`
+//   SHAPE_UNSTABLE_BOTTOM = `Block.column(16, 0, 2)`
+//   SHAPE_UNSTABLE        = SHAPE_STABLE 并上 SHAPE_UNSTABLE_BOTTOM 与
+//                           `rotateHorizontal(Block.boxZ(16, 0, 2, 0, 2))`
+//   SHAPE_BELOW_BLOCK     = `Shapes.block().move(0, -1, 0)`
+const VoxelShape kScaffoldingStable = [] {
+  VoxelShape shape;
+  shape.emplace_back(0.0, 14.0, 0.0, 16.0, 16.0, 16.0); // column(16, 14, 16)
+  shape.emplace_back(0.0, 0.0, 0.0, 2.0, 16.0, 2.0);
+  shape.emplace_back(14.0, 0.0, 0.0, 16.0, 16.0, 2.0);
+  shape.emplace_back(0.0, 0.0, 14.0, 2.0, 16.0, 16.0);
+  shape.emplace_back(14.0, 0.0, 14.0, 16.0, 16.0, 16.0);
+  return shape;
+}();
+const VoxelShape kScaffoldingUnstableBottom = [] {
+  VoxelShape shape;
+  shape.emplace_back(0.0, 0.0, 0.0, 16.0, 2.0, 16.0); // column(16, 0, 2)
+  return shape;
+}();
+const VoxelShape kScaffoldingUnstable = [] {
+  VoxelShape shape = kScaffoldingStable;
+  shape.emplace_back(0.0, 0.0, 0.0, 16.0, 2.0, 16.0);
+  // Block.boxZ(16, 0, 2, 0, 2) 的四个水平旋转：四条 2x2 的竖条贴边。
+  shape.emplace_back(0.0, 0.0, 0.0, 2.0, 16.0, 2.0);
+  shape.emplace_back(14.0, 0.0, 0.0, 16.0, 16.0, 2.0);
+  shape.emplace_back(0.0, 0.0, 14.0, 2.0, 16.0, 16.0);
+  shape.emplace_back(14.0, 0.0, 14.0, 16.0, 16.0, 16.0);
+  return shape;
+}();
+const VoxelShape kScaffoldingBelowBlock = [] {
+  VoxelShape shape;
+  shape.emplace_back(0.0, -16.0, 0.0, 16.0, 0.0, 16.0);
+  return shape;
+}();
+// `PowderSnowBlock.java:50`：`Shapes.box(0, 0, 0, 1, 0.9F, 1)`。
+const VoxelShape kPowderSnowFallingCollision = [] {
+  VoxelShape shape;
+  shape.emplace_back(0.0, 0.0, 0.0, 16.0, 14.4, 16.0);
+  return shape;
+}();
+
+// 整方块形状（1x1x1）。本文件后段的 `fullCubeShape()` 在此之前尚不可见，
+// 因此这里另立一个同值引用，供 `CollisionContext` 的 `isAbove` 基准使用。
+const VoxelShape &unitCubeShape() {
+  static const VoxelShape shape{ShapeBox{0.0, 0.0, 0.0, 16.0, 16.0, 16.0}};
+  return shape;
+}
+
+int parseIntStateProp(const BlockState &state, std::string_view key,
+                      int fallback) {
+  const std::string_view v = state.getView(key);
+  if (v.empty())
+    return fallback;
+  int out = 0;
+  for (char c : v) {
+    if (c < '0' || c > '9')
+      return fallback;
+    out = out * 10 + (c - '0');
+  }
+  return out;
+}
+
+// 对应 `PowderSnowBlock.canEntityWalkOnPowderSnow(Entity)`
+//（`PowderSnowBlock.java:133-141`）。
+bool canEntityWalkOnPowderSnow(const Entity &entity) {
+  // `#minecraft:powder_snow_walkable_mobs`：兔子、末影螨、蠹虫、狐狸。
+  const std::string &typeId = entity.type().name;
+  if (typeId == "minecraft:rabbit" || typeId == "minecraft:endermite" ||
+      typeId == "minecraft:silverfish" || typeId == "minecraft:fox") {
+    return true;
+  }
+  const auto *living = dynamic_cast<const LivingEntity *>(&entity);
+  if (living == nullptr)
+    return false;
+  return living->getItemBySlot(EquipmentSlot::Feet).is(
+      "minecraft:leather_boots");
+}
+
+// 形状覆写表按方块索引寻址（方块身份等同于 `Block::index()`）。
+// `detail::bindBlockShapeBehaviours` 逐方块写入，此后只读。
+std::vector<BlockShapeBehaviours> gBlockShapeBehaviours;
+BlockShapeBehaviours gEmptyBlockShapeBehaviours;
 } // namespace
+
+// 形状覆写表的公开查询入口。在 `bindBlockShapeBehaviours` 之前调用会得到全
+// `nullptr` 的空表，等价于「该方块没有覆写」。
+const BlockShapeBehaviours &blockShapeBehaviours(const Block &block) {
+  const std::size_t index = static_cast<std::size_t>(block.index());
+  if (index < gBlockShapeBehaviours.size())
+    return gBlockShapeBehaviours[index];
+  return gEmptyBlockShapeBehaviours;
+}
+
 namespace detail {
 const std::uint8_t *const gRandomTickStateFlags = kRandomTickFlags.data();
 const std::uint32_t gRandomTickStateCount =
@@ -58,6 +162,94 @@ const std::uint32_t gRandomTickStateCount =
 const std::uint8_t *const gCollisionKindFlags = gCollisionKindStorage.data();
 const std::uint32_t gCollisionKindCount =
     static_cast<std::uint32_t>(gCollisionKindStorage.size());
+void bindBlockShapeBehaviours(Block &block) {
+  const std::size_t index = static_cast<std::size_t>(block.index());
+  if (index >= gBlockShapeBehaviours.size())
+    gBlockShapeBehaviours.resize(index + 1);
+  BlockShapeBehaviours &b = gBlockShapeBehaviours[index];
+
+  // ---- ScaffoldingBlock（`ScaffoldingBlock.java:140-149`）----
+  if (block.is(Blocks::SCAFFOLDING)) {
+    b.getCollisionShape = [](World &, Pos pos, const BlockState &state,
+                             const CollisionContext &ctx) -> VoxelShape {
+      if (ctx.isPlacement())
+        return VoxelShape{};
+      if (ctx.isAbove(unitCubeShape(), pos, true) && !ctx.isDescending())
+        return kScaffoldingStable;
+      const int distance = parseIntStateProp(state, "distance", 7);
+      if (distance != 0 && state.getView("bottom") == "true" &&
+          ctx.isAbove(kScaffoldingBelowBlock, pos, true)) {
+        return kScaffoldingUnstableBottom;
+      }
+      return VoxelShape{};
+    };
+    // `ScaffoldingBlock.getShape`：持脚手架物品时整方块，否则按 `bottom` 二选一。
+    b.getShape = [](World &, Pos, const BlockState &state,
+                    const CollisionContext &ctx) -> VoxelShape {
+      const Item *scaffoldingItem = itemForBlock(Blocks::SCAFFOLDING);
+      if (scaffoldingItem == nullptr ||
+          !ctx.isHoldingItem(*scaffoldingItem)) {
+        return state.getView("bottom") == "true" ? kScaffoldingUnstable
+                                                 : kScaffoldingStable;
+      }
+      return unitCubeShape();
+    };
+    return;
+  }
+
+  // ---- PowderSnowBlock（`PowderSnowBlock.java:115-131`）----
+  if (block.is(Blocks::POWDER_SNOW)) {
+    b.getCollisionShape = [](World &, Pos pos, const BlockState &state,
+                             const CollisionContext &ctx) -> VoxelShape {
+      if (!ctx.isPlacement() && ctx.entity() != nullptr) {
+        if (ctx.entity()->fallDistance > 2.5)
+          return kPowderSnowFallingCollision;
+        if (canEntityWalkOnPowderSnow(*ctx.entity()) &&
+            ctx.isAbove(unitCubeShape(), pos, false) && !ctx.isDescending()) {
+          return collisionShape(state);
+        }
+      }
+      return VoxelShape{};
+    };
+    return;
+  }
+
+  // ---- LightBlock（`LightBlock.java:66-69`）----
+  if (block.is(Blocks::LIGHT)) {
+    b.getShape = [](World &, Pos, const BlockState &,
+                    const CollisionContext &ctx) -> VoxelShape {
+      const Item *lightItem = itemByName("minecraft:light");
+      return (lightItem != nullptr && ctx.isHoldingItem(*lightItem))
+                 ? unitCubeShape()
+                 : VoxelShape{};
+    };
+    return;
+  }
+
+  // ---- LiquidBlock（`LiquidBlock.java:79-93`）----
+  if (block.isLiquid()) {
+    b.getCollisionShape = [](World &world, Pos pos, const BlockState &state,
+                             const CollisionContext &ctx) -> VoxelShape {
+      if (ctx.alwaysCollideWithFluid())
+        return unitCubeShape();
+      if (parseIntStateProp(state, "level", 0) != 0)
+        return VoxelShape{};
+      const auto *mob = dynamic_cast<const Mob *>(ctx.entity());
+      if (mob == nullptr)
+        return VoxelShape{};
+      const VoxelShape liquidShape = mob->getLiquidCollisionShape();
+      const FluidState aboveFluid =
+          fluidStateOf(world.getBlock(pos.relative(Direction::Up)));
+      if (ctx.isAbove(liquidShape, pos, true) &&
+          ctx.canStandOnFluid(aboveFluid, fluidStateOf(state))) {
+        return liquidShape;
+      }
+      return VoxelShape{};
+    };
+    return;
+  }
+}
+
 void markDynamicCollisionStateRange(std::uint32_t first, std::uint32_t count) {
   const std::uint32_t end =
       std::min(first + count, static_cast<std::uint32_t>(gCollisionKindStorage.size()));
@@ -102,7 +294,7 @@ bool blocksMotion(const BlockState &state) {
 }
 namespace {
 bool wall(const BlockState &s) { return isWallBlock(s); }
-ShapeBox orient(ShapeBox b, Direction d) {
+[[maybe_unused]] ShapeBox orient(ShapeBox b, Direction d) {
   // Rotate north-facing shape around block center.
   switch (d) {
   case Direction::North:
@@ -287,9 +479,10 @@ const VoxelShape &collisionShape(const BlockState &s) {
   }
   return fullCubeShape();
 }
-VoxelShape collisionShape(World &w, Pos p, const BlockState &s) {
-  if (!s.is(Blocks::MOVING_PISTON))
-    return collisionShape(s);
+namespace {
+// 活塞动态形状与 `CollisionContext` 无关（`PistonMovingBlockEntity.getCollisionShape`
+// 只读进度与方向），因此两条入口共用同一段实现。
+VoxelShape movingPistonCollisionShape(World &w, Pos p) {
   auto e = w.pistonEntityAt(p);
   if (!e)
     return {};
@@ -327,6 +520,36 @@ VoxelShape collisionShape(World &w, Pos p, const BlockState &s) {
         {b.x0 + dx, b.y0 + dy, b.z0 + dz, b.x1 + dx, b.y1 + dy, b.z1 + dz});
   return result;
 }
+} // namespace
+
+VoxelShape collisionShape(World &w, Pos p, const BlockState &s) {
+  return collisionShape(w, p, s, CollisionContext::empty());
+}
+
+// 对应 `BlockBehaviour.BlockStateBase.getCollisionShape(BlockGetter, BlockPos,
+// CollisionContext)`：依次尝试 `getCollisionShape` -> `getShape` -> 静态形状，
+// 等价于原版 `hasCollision ? state.getShape(level, pos) : Shapes.empty()`
+//（本引擎的 `noCollision()` 已落进静态空形状）。
+VoxelShape collisionShape(World &w, Pos p, const BlockState &s,
+                          const CollisionContext &context) {
+  if (s.is(Blocks::MOVING_PISTON))
+    return movingPistonCollisionShape(w, p);
+  const BlockShapeBehaviours &b = blockShapeBehaviours(s.block());
+  if (b.getCollisionShape)
+    return b.getCollisionShape(w, p, s, context);
+  if (b.getShape)
+    return b.getShape(w, p, s, context);
+  return collisionShape(s);
+}
+
+VoxelShape outlineShape(World &w, Pos p, const BlockState &s,
+                        const CollisionContext &context) {
+  const BlockShapeBehaviours &b = blockShapeBehaviours(s.block());
+  if (b.getShape)
+    return b.getShape(w, p, s, context);
+  return outlineShape(s);
+}
+
 bool faceSturdy(const BlockState &s, Direction d, SupportType type) {
   return sturdyShape(collisionShape(s), d, type);
 }
@@ -335,6 +558,14 @@ bool faceSturdy(World &w, Pos p, const BlockState &s, Direction d,
   if (!s.is(Blocks::MOVING_PISTON))
     return faceSturdy(s, d, type);
   return sturdyShape(collisionShape(w, p, s), d, type);
+}
+bool faceSturdy(World &w, Pos p, const BlockState &s, Direction d,
+                const CollisionContext &context, SupportType type) {
+  if (!s.is(Blocks::MOVING_PISTON) &&
+      blockShapeBehaviours(s.block()).getCollisionShape == nullptr) {
+    return faceSturdy(s, d, type);
+  }
+  return sturdyShape(collisionShape(w, p, s, context), d, type);
 }
 bool coralCanSurvive(World &w, Pos p, const BlockState &state) {
   const auto facing = isDeadCoralWallFan(state)

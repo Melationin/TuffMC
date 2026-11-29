@@ -6,6 +6,9 @@
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/fluid/fluid_flow.hpp"
 #include "redstone/world/level/world.hpp"
+#include "redstone/world/block/bonemeal.hpp"
+#include "redstone/world/item/item.hpp"
+#include "redstone/world/item/item_stack.hpp"
 #include "redstone/world/levelgen/feature.hpp"
 
 #include <algorithm>
@@ -456,32 +459,27 @@ bool cropBonemeal(World &world, Pos pos, const BlockState &state) {
   return true;
 }
 
-bool bambooBonemeal(World &world, Pos pos, const BlockState &) {
-  Pos top = pos;
-  for (int i = 0; i < 16; ++i) {
-    if (!world.getBlock(top.relative(Direction::Up)).is(Blocks::BAMBOO))
-      break;
-    top = top.relative(Direction::Up);
-  }
-  const Pos above = top.relative(Direction::Up);
-  if (world.getBlock(above).isAir()) {
-    world.setBlock(above, Blocks::BAMBOO.defaultState(), 3);
-    return true;
-  }
-  return false;
-}
-
-bool saplingBonemeal(World &world, Pos pos, const BlockState &state) {
+// 对应 `SaplingBlock.isValidBonemealTarget`（`SaplingBlock.java:59-67`）。
+bool saplingIsValidBonemealTarget(const World &world, Pos pos,
+                                  const BlockState &state) {
   const int minHeight =
       worldgen::saplingTreeMinimumHeight(world, state).value_or(0);
-  if (!isInsideWorldY(world, pos.y + minHeight))
-    return false;
-  if (world.random.nextFloat() < 0.45f) {
-    if (state.getView("stage") == "0") {
-      world.setBlock(pos, state.with("stage", "1"), 260);
-    } else {
-      (void)worldgen::growSaplingTreeInWorld(world, pos, state, world.random);
-    }
+  return isInsideWorldY(world, pos.y + minHeight);
+}
+
+// 对应 `SaplingBlock.isBonemealSuccess`（`SaplingBlock.java:69-73`）：
+// `level.getRandom().nextFloat() < 0.45`。原版读的是 **Level 的随机源**。
+bool saplingIsBonemealSuccess(World &world, Random &, Pos, const BlockState &) {
+  return world.random.nextFloat() < 0.45f;
+}
+
+// 对应 `SaplingBlock.performBonemeal` -> `advanceTree`（`SaplingBlock.java:125-134`）。
+// 这里**不再**包含 0.45 随机门：它已移到 `saplingIsBonemealSuccess`。
+bool saplingBonemeal(World &world, Pos pos, const BlockState &state) {
+  if (state.getView("stage") == "0") {
+    world.setBlock(pos, state.with("stage", "1"), 260);
+  } else {
+    (void)worldgen::growSaplingTreeInWorld(world, pos, state, world.random);
   }
   return true;
 }
@@ -497,16 +495,23 @@ bool mangrovePropaguleBonemeal(World &world, Pos pos, const BlockState &state) {
   return saplingBonemeal(world, pos, state);
 }
 
-bool azaleaBonemeal(World &world, Pos pos, const BlockState &state) {
+// 对应 `AzaleaBlock.isValidBonemealTarget`（`AzaleaBlock.java:42-50`）。
+bool azaleaIsValidBonemealTarget(const World &world, Pos pos,
+                                 const BlockState &state) {
   const int minHeight =
       worldgen::saplingTreeMinimumHeight(world, state).value_or(0);
-  if (!isInsideWorldY(world, pos.y + minHeight + 2) ||
-      !fluidStateOf(world.getBlock(pos.relative(Direction::Up))).isEmpty()) {
-    return false;
-  }
-  if (world.random.nextFloat() < 0.45f) {
-    (void)worldgen::growSaplingTreeInWorld(world, pos, state, world.random);
-  }
+  return isInsideWorldY(world, pos.y + minHeight + 2) &&
+         fluidStateOf(world.getBlock(pos.relative(Direction::Up))).isEmpty();
+}
+
+// 对应 `AzaleaBlock.isBonemealSuccess`（`AzaleaBlock.java:52-55`）。
+bool azaleaIsBonemealSuccess(World &world, Random &, Pos, const BlockState &) {
+  return world.random.nextFloat() < 0.45f;
+}
+
+// 对应 `AzaleaBlock.performBonemeal`（`AzaleaBlock.java:57-60`）：无条件生长。
+bool azaleaBonemeal(World &world, Pos pos, const BlockState &state) {
+  (void)worldgen::growSaplingTreeInWorld(world, pos, state, world.random);
   return true;
 }
 
@@ -565,6 +570,727 @@ bool tryBoneMealGrowingPlant(World &world, Pos pos, const BlockState &state,
     grewAny = true;
   }
   return grewAny || blocksToGrow == 0;
+}
+
+
+
+// ---- isValidBonemealTarget / isBonemealSuccess ----
+// 以下实现逐条对照 `BonemealableBlock` 的 26.1 实现类。槽位保持 nullptr 表示该方块
+// 未实现 `BonemealableBlock`（等价于原版 `! instanceof BonemealableBlock`）。
+//
+// 仍留 TODO 的 `BonemealableBlock` 实现类（原因见 `docs/batch2-bonemeal-collision.md`）：
+//   `GlowLichenBlock`  —— 需要完整 `MultifaceSpreader.canSpreadInAnyDirection`
+//                        （`MultifaceSpreader.java` 的 `SpreadDirection` 状态机）；
+//   `MossyCarpetBlock` —— 需要 `getUpdatedState` / `createTopperWithSideChance`
+//                        这一整套 carpet 侧壁状态机（属 Batch 7「植物族」）；
+//   `BonemealableFeaturePlacerBlock` / `GrassBlock` / `NyliumBlock` /
+//   `MushroomBlock` / `NetherFungusBlock` —— `isValidBonemealTarget` 已精确实现，
+//                        但 `performBonemeal` 需要在实时 `World` 上放置
+//                        `ConfiguredFeature`，而这要先让 `ConfiguredFeature::place`
+//                        接受 `FeatureBlockAccess&` 而不是 `WorldGenRegion&`。
+//                        这些方块因此**只绑定 isValid / isSuccess**，不绑定
+//                        `performBonemeal`，绝不静默成功。
+
+// ---- 骨粉分支依赖的方块辅助 ----
+
+// `BigDripleafBlock.canReplace`（`BigDripleafBlock.java:113-115`）：
+// `air || WATER || SMALL_DRIPLEAF`。
+bool bigDripleafCanReplace(const BlockState &oldState) {
+  return oldState.isAir() || oldState.is(Blocks::WATER) ||
+         oldState.is(Blocks::SMALL_DRIPLEAF);
+}
+// `BigDripleafBlock.canGrowInto`（`BigDripleafBlock.java:121-124`）。
+bool bigDripleafCanGrowInto(const World &world, Pos pos) {
+  return isInsideWorldY(world, pos.y) &&
+         bigDripleafCanReplace(world.getBlock(pos));
+}
+// `BigDripleafBlock.canPlaceAt`（`BigDripleafBlock.java:117-119`）——原版就是直接
+// 委托 `canGrowInto`。
+bool bigDripleafCanPlaceAt(const World &world, Pos pos) {
+  return bigDripleafCanGrowInto(world, pos);
+}
+// `BigDripleafStemBlock.place`（`BigDripleafStemBlock.java:67-70`）。
+bool bigDripleafPlaceStem(World &world, Pos pos, const FluidState &fluidState,
+                          Direction facing) {
+  const BlockState newState =
+      Blocks::BIG_DRIPLEAF_STEM.defaultState()
+          .with("waterlogged", fluidState.getType().is(Fluids::water())
+                                   ? "true"
+                                   : "false")
+          .with("facing", directionName(facing));
+  return world.setBlock(pos, newState, 3);
+}
+// `BigDripleafBlock.place`（`BigDripleafBlock.java:126-129`）。
+bool bigDripleafPlace(World &world, Pos pos, const FluidState &fluidState,
+                      Direction facing) {
+  const BlockState newState =
+      Blocks::BIG_DRIPLEAF.defaultState()
+          .with("waterlogged", fluidState.getType().is(Fluids::water())
+                                   ? "true"
+                                   : "false")
+          .with("facing", directionName(facing));
+  return world.setBlock(pos, newState, 3);
+}
+// `BigDripleafBlock.placeWithRandomHeight`（`BigDripleafBlock.java:92-111`）。
+void bigDripleafPlaceWithRandomHeight(World &world, Random &random,
+                                      Pos stemBottomPos, Direction facing) {
+  // `Mth.nextInt(random, 2, 5)`
+  const int desiredHeight = 2 + random.nextInt(4);
+  Pos pos = stemBottomPos;
+  int height = 0;
+  while (height < desiredHeight && bigDripleafCanPlaceAt(world, pos)) {
+    ++height;
+    pos = pos.relative(Direction::Up);
+  }
+  const int leafY = stemBottomPos.y + height - 1;
+  pos = stemBottomPos;
+  while (pos.y < leafY) {
+    bigDripleafPlaceStem(world, pos, fluidStateOf(world.getBlock(pos)), facing);
+    pos = pos.relative(Direction::Up);
+  }
+  bigDripleafPlace(world, pos, fluidStateOf(world.getBlock(pos)), facing);
+}
+
+// ---- isValidBonemealTarget / isBonemealSuccess ----
+// 以下实现逐条对照 `BonemealableBlock` 的 26.1 实现类。槽位保持 nullptr 表示该方块
+// 未实现 `BonemealableBlock`（等价于原版 `! instanceof BonemealableBlock`）。
+
+// `CropBlock.isValidBonemealTarget`（`CropBlock.java:173-176`）：`!isMaxAge(state)`。
+template <int MaxAge>
+bool cropIsValidBonemealTarget(const World &, Pos, const BlockState &state) {
+  const int age = parseIntProp(state, "age", -1);
+  return age >= 0 && age < MaxAge;
+}
+// `CropBlock.isBonemealSuccess`（`CropBlock.java:178-181`）：恒 true。
+bool alwaysBonemealSuccess(World &, Random &, Pos, const BlockState &) {
+  return true;
+}
+// 恒 true 的 `isValidBonemealTarget`：`TallFlowerBlock`（`TallFlowerBlock.java:25-28`）、
+// `FlowerBedBlock`（`FlowerBedBlock.java:84-87`）、
+// `SmallDripleafBlock`（`SmallDripleafBlock.java:114-117`）。
+bool alwaysValidBonemealTarget(const World &, Pos, const BlockState &) {
+  return true;
+}
+
+// `StemBlock.isValidBonemealTarget`（`StemBlock.java:114-117`）：`AGE != 7`。
+bool stemIsValidBonemealTarget(const World &, Pos, const BlockState &state) {
+  return parseIntProp(state, "age", -1) != 7;
+}
+
+// `SweetBerryBushBlock.isValidBonemealTarget`（`SweetBerryBushBlock.java:147-150`）。
+bool sweetBerryBushIsValidBonemealTarget(const World &world, Pos pos,
+                                         const BlockState &state) {
+  const int age = parseIntProp(state, "age", -1);
+  return age >= 0 && age < 3 &&
+         world.getBlock(pos.relative(Direction::Up)).isAir() &&
+         isInsideWorldY(world, pos.y + 1);
+}
+
+// `CocoaBlock.isValidBonemealTarget`（`CocoaBlock.java:107-110`）：`AGE < 2`。
+bool cocoaIsValidBonemealTarget(const World &, Pos, const BlockState &state) {
+  const int age = parseIntProp(state, "age", -1);
+  return age >= 0 && age < 2;
+}
+
+// `BambooSaplingBlock.isValidBonemealTarget`（`BambooSaplingBlock.java:76-79`）。
+bool bambooSaplingIsValidBonemealTarget(const World &world, Pos pos,
+                                        const BlockState &) {
+  return world.getBlock(pos.relative(Direction::Up)).isAir() &&
+         isInsideWorldY(world, pos.y + 1);
+}
+
+// `BambooStalkBlock.getHeightAboveUpToMax` / `getHeightBelowUpToMax`
+//（`BambooStalkBlock.java:196-215`）：向上/下最多数 16 格同类竹子。
+int bambooHeightAboveUpToMax(const World &world, Pos pos) {
+  int height = 0;
+  while (height < 16 &&
+         world.getBlock(pos.relative(Direction::Up)).is(Blocks::BAMBOO)) {
+    ++height;
+    pos = pos.relative(Direction::Up);
+  }
+  return height;
+}
+int bambooHeightBelowUpToMax(const World &world, Pos pos) {
+  int height = 0;
+  while (height < 16 &&
+         world.getBlock(pos.relative(Direction::Down)).is(Blocks::BAMBOO)) {
+    ++height;
+    pos = pos.relative(Direction::Down);
+  }
+  return height;
+}
+// `BambooStalkBlock.isValidBonemealTarget`（`BambooStalkBlock.java:157-166`）。
+bool bambooStalkIsValidBonemealTarget(const World &world, Pos pos,
+                                      const BlockState &) {
+  const int heightAbove = bambooHeightAboveUpToMax(world, pos);
+  const int heightBelow = bambooHeightBelowUpToMax(world, pos);
+  const Pos topPos{pos.x, pos.y + heightAbove, pos.z};
+  const Pos growthPos{pos.x, pos.y + heightAbove + 1, pos.z};
+  return heightAbove + heightBelow + 1 < 16 &&
+         world.getBlock(topPos).getView("stage") != "1" &&
+         isInsideWorldY(world, growthPos.y) &&
+         world.getBlock(growthPos).isAir();
+}
+
+// `GrowingPlantHeadBlock.isValidBonemealTarget`（`GrowingPlantHeadBlock.java:113-117`）。
+bool growingPlantHeadIsValidBonemealTarget(const World &world, Pos pos,
+                                           Direction growthDir, bool inWater) {
+  const Pos growthPos = pos.relative(growthDir);
+  const BlockState target = world.getBlock(growthPos);
+  const bool canGrowInto = inWater ? target.is(Blocks::WATER) : target.isAir();
+  return canGrowInto && isInsideWorldY(world, growthPos.y);
+}
+
+// `GrowingPlantBodyBlock.getHeadPos`（`GrowingPlantBodyBlock.java:92-94`）：
+// `BlockUtil.getTopConnectedBlock`，沿 `growthDir` 找 `headBlock`。
+std::optional<Pos> growingPlantHeadPos(const World &world, Pos pos,
+                                       const Block &bodyBlock,
+                                       const Block &headBlock,
+                                       Direction growthDir) {
+  Pos cur = pos;
+  for (int i = 0; i < 384; ++i) {
+    const Pos next = cur.relative(growthDir);
+    if (!isInsideWorldY(world, next.y))
+      return std::nullopt;
+    const BlockState s = world.getBlock(next);
+    if (s.is(headBlock))
+      return next;
+    if (!s.is(bodyBlock))
+      return std::nullopt;
+    cur = next;
+  }
+  return std::nullopt;
+}
+
+// `TallGrassBlock.isValidBonemealTarget`（`TallGrassBlock.java:33-36`）。
+bool tallGrassIsValidBonemealTarget(const World &world, Pos pos,
+                                    const BlockState &state) {
+  const BlockState grown = state.is(Blocks::FERN)
+                               ? Blocks::LARGE_FERN.defaultState()
+                               : Blocks::TALL_GRASS.defaultState();
+  // `canSurvive` 在本引擎里是非 const 成员（需要 `World&` 读取邻居）。
+  // 原版对应的是只读 `LevelReader`；这里的 `const_cast` 不会让被调方写入世界。
+  return grown.block().canSurvive(const_cast<World &>(world), pos, grown) &&
+         world.getBlock(pos.relative(Direction::Up)).isAir() &&
+         isInsideWorldY(world, pos.y + 1);
+}
+
+// `SeagrassBlock.isValidBonemealTarget`（`SeagrassBlock.java:76-79`）。
+bool seagrassIsValidBonemealTarget(const World &world, Pos pos,
+                                   const BlockState &) {
+  return world.getBlock(pos.relative(Direction::Up)).is(Blocks::WATER);
+}
+
+// `SeaPickleBlock.isValidBonemealTarget`（`SeaPickleBlock.java:124-127`）。
+bool seaPickleIsValidBonemealTarget(const World &world, Pos pos,
+                                    const BlockState &state) {
+  // `isDead(state)` = `!WATERLOGGED`（`SeaPickleBlock.java:60-62`）。
+  if (state.getView("waterlogged") != "true")
+    return false;
+  return blockHasTag(world.getBlock(pos.relative(Direction::Down)),
+                     "minecraft:coral_blocks")
+      .value_or(false);
+}
+
+// `RootedDirtBlock.isValidBonemealTarget`（`RootedDirtBlock.java:24-27`）。
+bool rootedDirtIsValidBonemealTarget(const World &world, Pos pos,
+                                     const BlockState &) {
+  return world.getBlock(pos.relative(Direction::Down)).isAir() &&
+         isInsideWorldY(world, pos.y - 1);
+}
+
+// `HangingMossBlock.getTip`（`HangingMossBlock.java:110-120`）。
+Pos hangingMossTip(const World &world, Pos pos) {
+  Pos cur = pos;
+  for (int i = 0; i < 384; ++i) {
+    const Pos next = cur.relative(Direction::Down);
+    if (!isInsideWorldY(world, next.y))
+      return cur;
+    if (!world.getBlock(next).is(Blocks::PALE_HANGING_MOSS))
+      return cur;
+    cur = next;
+  }
+  return cur;
+}
+// `HangingMossBlock.isValidBonemealTarget`（`HangingMossBlock.java:100-104`）。
+bool hangingMossIsValidBonemealTarget(const World &world, Pos pos,
+                                      const BlockState &) {
+  const Pos growPos = hangingMossTip(world, pos).relative(Direction::Down);
+  return world.getBlock(growPos).isAir() && isInsideWorldY(world, growPos.y);
+}
+
+// `BushBlock.isValidBonemealTarget`（`BushBlock.java:33-36`）与
+// `FireflyBushBlock.isValidBonemealTarget`（`FireflyBushBlock.java:50-53`）：
+// `BonemealableBlock.hasSpreadableNeighbourPos`。
+bool bushSpreadIsValidBonemealTarget(const World &world, Pos pos,
+                                     const BlockState &state) {
+  return hasSpreadableNeighbourPos(world, pos, state);
+}
+
+// `ShortDryGrassBlock.isValidBonemealTarget`（`ShortDryGrassBlock.java:39-42`）。
+bool shortDryGrassIsValidBonemealTarget(const World &world, Pos pos,
+                                        const BlockState &) {
+  return world.getBlock(pos.relative(Direction::Up)).isAir() &&
+         isInsideWorldY(world, pos.y + 1);
+}
+
+// `TallDryGrassBlock.isValidBonemealTarget`（`TallDryGrassBlock.java:39-44`）。
+bool tallDryGrassIsValidBonemealTarget(const World &world, Pos pos,
+                                       const BlockState &) {
+  return hasSpreadableNeighbourPos(world, pos,
+                                   Blocks::SHORT_DRY_GRASS.defaultState()) &&
+         world.getBlock(pos.relative(Direction::Up)).isAir() &&
+         isInsideWorldY(world, pos.y + 1);
+}
+
+// `MushroomBlock.isValidBonemealTarget`（`MushroomBlock.java:103-124`）：
+// 需解析到 `AbstractHugeMushroomFeature` 且 `foliage_radius` 已知，
+// 判定 `isInsideBuildHeight(pos.above(4 + foliageRadius))`。
+// 26.1 导出配置：`huge_red_mushroom.json` foliage_radius=2、
+// `huge_brown_mushroom.json` foliage_radius=3。
+bool mushroomIsValidBonemealTarget(const World &world, Pos pos,
+                                   const BlockState &state) {
+  const int foliageRadius = state.is(Blocks::RED_MUSHROOM) ? 2 : 3;
+  return isInsideWorldY(world, pos.y + 4 + foliageRadius);
+}
+
+// `NetherFungusBlock.isValidBonemealTarget`（`NetherFungusBlock.java:67-71`）。
+bool netherFungusIsValidBonemealTarget(const World &world, Pos pos,
+                                       const BlockState &state) {
+  const Block &required = state.is(Blocks::CRIMSON_FUNGUS)
+                              ? Blocks::CRIMSON_NYLIUM
+                              : Blocks::WARPED_NYLIUM;
+  return world.getBlock(pos.relative(Direction::Down)).is(required) &&
+         isInsideWorldY(world, pos.y + 1);
+}
+
+// `NetherFungusBlock.isBonemealSuccess`（`NetherFungusBlock.java:73-76`）。
+bool netherFungusIsBonemealSuccess(World &world, Random &, Pos,
+                                   const BlockState &) {
+  return world.random.nextFloat() < 0.4f;
+}
+
+// `BigDripleafBlock.isValidBonemealTarget`（`BigDripleafBlock.java:172-175`）。
+bool bigDripleafIsValidBonemealTarget(const World &world, Pos pos,
+                                      const BlockState &) {
+  const Pos above = pos.relative(Direction::Up);
+  return bigDripleafCanGrowInto(world, above);
+}
+
+
+// `NyliumBlock.isValidBonemealTarget`（`NyliumBlock.java:47-50`）与
+// `GrassBlock.isValidBonemealTarget`（`GrassBlock.java:34-37`）同构。
+bool aboveAirAndInsideBuildHeight(const World &world, Pos pos,
+                                  const BlockState &) {
+  const Pos above = pos.relative(Direction::Up);
+  return world.getBlock(above).isAir() && isInsideWorldY(world, above.y);
+}
+
+// `NetherrackBlock.isValidBonemealTarget`（`NetherrackBlock.java:26-39`）。
+bool netherrackIsValidBonemealTarget(const World &world, Pos pos,
+                                     const BlockState &) {
+  if (!lightPropertiesOf(world.getBlock(pos.relative(Direction::Up)))
+           .propagatesSkylightDown) {
+    return false;
+  }
+  for (int dx = -1; dx <= 1; ++dx) {
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dz = -1; dz <= 1; ++dz) {
+        if (blockHasTag(world.getBlock({pos.x + dx, pos.y + dy, pos.z + dz}),
+                        "minecraft:nylium")
+                .value_or(false)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// `BonemealableFeaturePlacerBlock.isValidBonemealTarget`
+//（`BonemealableFeaturePlacerBlock.java:34-37`）：`above().isAir()`。
+bool featurePlacerIsValidBonemealTarget(const World &world, Pos pos,
+                                        const BlockState &) {
+  return world.getBlock(pos.relative(Direction::Up)).isAir();
+}
+
+
+// ---- GrowingPlant / CaveVines / 其余骨粉辅助 ----
+
+// `GrowingPlantHeadBlock.isValidBonemealTarget` 与
+// `GrowingPlantBodyBlock.isValidBonemealTarget` 的统一入口。
+// 26.1 里 `KelpBlock` / `WeepingVinesBlock` / `TwistingVinesBlock` 继承
+// `GrowingPlantHeadBlock`，`*PlantBlock` 继承 `GrowingPlantBodyBlock`：
+//   kelp           -> 向上，长进 `WATER`
+//   weeping_vines  -> 向下，长进 `AIR`
+//   twisting_vines -> 向上，长进 `AIR`
+bool kelpIsValidBonemealTarget(const World &world, Pos pos,
+                               const BlockState &state) {
+  if (state.is(Blocks::KELP))
+    return growingPlantHeadIsValidBonemealTarget(world, pos, Direction::Up,
+                                                 true);
+  const auto headPos = growingPlantHeadPos(
+      world, pos, Blocks::KELP_PLANT, Blocks::KELP, Direction::Up);
+  return headPos && growingPlantHeadIsValidBonemealTarget(world, *headPos,
+                                                          Direction::Up, true);
+}
+bool weepingVinesIsValidBonemealTarget(const World &world, Pos pos,
+                                       const BlockState &state) {
+  if (state.is(Blocks::WEEPING_VINES))
+    return growingPlantHeadIsValidBonemealTarget(world, pos, Direction::Down,
+                                                 false);
+  const auto headPos = growingPlantHeadPos(
+      world, pos, Blocks::WEEPING_VINES_PLANT, Blocks::WEEPING_VINES,
+      Direction::Down);
+  return headPos && growingPlantHeadIsValidBonemealTarget(world, *headPos,
+                                                          Direction::Down,
+                                                          false);
+}
+bool twistingVinesIsValidBonemealTarget(const World &world, Pos pos,
+                                        const BlockState &state) {
+  if (state.is(Blocks::TWISTING_VINES))
+    return growingPlantHeadIsValidBonemealTarget(world, pos, Direction::Up,
+                                                 false);
+  const auto headPos = growingPlantHeadPos(
+      world, pos, Blocks::TWISTING_VINES_PLANT, Blocks::TWISTING_VINES,
+      Direction::Up);
+  return headPos && growingPlantHeadIsValidBonemealTarget(world, *headPos,
+                                                          Direction::Up, false);
+}
+
+// `CaveVinesBlock` / `CaveVinesPlantBlock`：26.1 覆写
+// `isValidBonemealTarget` 为 `!BERRIES`。
+bool caveVinesIsValidBonemealTarget(const World &, Pos,
+                                    const BlockState &state) {
+  return state.getView("berries") != "true";
+}
+bool caveVinesBonemeal(World &world, Pos pos, const BlockState &state) {
+  if (state.getView("berries") == "true")
+    return false;
+  world.setBlock(pos, state.with("berries", "true"), 2);
+  return true;
+}
+
+// `KelpBlock` / `KelpPlantBlock` 的 `performBonemeal` 共用
+// `tryBoneMealGrowingPlant`（本文件上文已实现，等价于
+// `GrowingPlantHeadBlock.performBonemeal` 与 `GrowingPlantBodyBlock` 的委托）。
+bool kelpBonemeal(World &world, Pos pos, const BlockState &state) {
+  return tryBoneMealGrowingPlant(world, pos, state, Blocks::KELP,
+                                 Blocks::KELP_PLANT, Direction::Up, true, false);
+}
+bool weepingVinesBonemeal(World &world, Pos pos, const BlockState &state) {
+  return tryBoneMealGrowingPlant(world, pos, state, Blocks::WEEPING_VINES,
+                                 Blocks::WEEPING_VINES_PLANT, Direction::Down,
+                                 false, true);
+}
+bool twistingVinesBonemeal(World &world, Pos pos, const BlockState &state) {
+  return tryBoneMealGrowingPlant(world, pos, state, Blocks::TWISTING_VINES,
+                                 Blocks::TWISTING_VINES_PLANT, Direction::Up,
+                                 false, true);
+}
+
+// `MushroomBlock.isBonemealSuccess`（`MushroomBlock.java:126-129`）：
+// `random.nextFloat() < 0.4`。
+bool mushroomIsBonemealSuccess(World &world, Random &, Pos,
+                               const BlockState &) {
+  return world.random.nextFloat() < 0.4f;
+}
+
+// `BigDripleafStemBlock.isValidBonemealTarget`（`BigDripleafStemBlock.java:101-105`）。
+bool bigDripleafStemIsValidBonemealTarget(const World &world, Pos pos,
+                                          const BlockState &) {
+  const auto headPos = growingPlantHeadPos(
+      world, pos, Blocks::BIG_DRIPLEAF_STEM, Blocks::BIG_DRIPLEAF,
+      Direction::Up);
+  if (!headPos)
+    return false;
+  return bigDripleafCanPlaceAt(world, headPos->relative(Direction::Up));
+}
+
+// `BigDripleafStemBlock.performBonemeal`（`BigDripleafStemBlock.java:112-122`）。
+bool bigDripleafStemBonemeal(World &world, Pos pos, const BlockState &state) {
+  const auto forwardPos = growingPlantHeadPos(
+      world, pos, Blocks::BIG_DRIPLEAF_STEM, Blocks::BIG_DRIPLEAF,
+      Direction::Up);
+  if (!forwardPos)
+    return false;
+  const Pos headPos = *forwardPos;
+  const Pos placeHeadPos = headPos.relative(Direction::Up);
+  const Direction facing = directionOf(state);
+  bigDripleafPlaceStem(world, headPos, fluidStateOf(world.getBlock(headPos)),
+                       facing);
+  bigDripleafPlace(world, placeHeadPos,
+                   fluidStateOf(world.getBlock(placeHeadPos)), facing);
+  return true;
+}
+
+// `NetherrackBlock.performBonemeal`（`NetherrackBlock.java:46-73`）。
+bool netherrackBonemeal(World &world, Pos pos, const BlockState &) {
+  bool foundRed = false;
+  bool foundBlue = false;
+  for (int dx = -1; dx <= 1; ++dx) {
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dz = -1; dz <= 1; ++dz) {
+        const BlockState s =
+            world.getBlock({pos.x + dx, pos.y + dy, pos.z + dz});
+        if (s.is(Blocks::WARPED_NYLIUM))
+          foundBlue = true;
+        if (s.is(Blocks::CRIMSON_NYLIUM))
+          foundRed = true;
+        if (foundBlue && foundRed)
+          break;
+      }
+      if (foundBlue && foundRed)
+        break;
+    }
+    if (foundBlue && foundRed)
+      break;
+  }
+  if (foundBlue && foundRed) {
+    world.setBlock(pos, (world.random.nextInt() < 0)
+                            ? Blocks::WARPED_NYLIUM.defaultState()
+                            : Blocks::CRIMSON_NYLIUM.defaultState(),
+                   3);
+  } else if (foundBlue) {
+    world.setBlock(pos, Blocks::WARPED_NYLIUM.defaultState(), 3);
+  } else if (foundRed) {
+    world.setBlock(pos, Blocks::CRIMSON_NYLIUM.defaultState(), 3);
+  }
+  return true;
+}
+
+// ---- performBonemeal（新增分支） ----
+
+// `StemBlock.performBonemeal`（`StemBlock.java:124-132`）：
+// `Math.min(7, AGE + Mth.nextInt(random, 2, 5))`；到 7 时原版会立刻调用一次
+// `newState.randomTick`。
+// TODO(Batch 3 / StemBlock.java:129-131)：这里的即时 `randomTick` 需要
+// `RandomTickAccess`（当前签名还不带 `Random&`），因此只做状态推进；果实生成
+// 会由下一次随机刻补上，与「已到 7 但不立刻结果」存在一个随机刻粒度的 observable 差异。
+bool stemBonemeal(World &world, Pos pos, const BlockState &state) {
+  const int age = parseIntProp(state, "age", -1);
+  if (age < 0 || age >= 7)
+    return false;
+  const int nextAge = std::min(7, age + 2 + world.random.nextInt(4));
+  world.setBlock(pos, state.with("age", std::to_string(nextAge)), 2);
+  return true;
+}
+
+// `SweetBerryBushBlock.performBonemeal`（`SweetBerryBushBlock.java:157-161`）：
+// `Math.min(3, AGE + 1)`。
+bool sweetBerryBushBonemeal(World &world, Pos pos, const BlockState &state) {
+  const int age = parseIntProp(state, "age", -1);
+  if (age < 0)
+    return false;
+  world.setBlock(pos, state.with("age", std::to_string(std::min(3, age + 1))),
+                 2);
+  return true;
+}
+
+// `CocoaBlock.performBonemeal`（`CocoaBlock.java:117-120`）：`AGE + 1`。
+bool cocoaBonemeal(World &world, Pos pos, const BlockState &state) {
+  const int age = parseIntProp(state, "age", -1);
+  if (age < 0)
+    return false;
+  world.setBlock(pos, state.with("age", std::to_string(age + 1)), 2);
+  return true;
+}
+
+// `BambooSaplingBlock.performBonemeal` -> `growBamboo`
+//（`BambooSaplingBlock.java:86-93`）：在上方放置 `bamboo[leaves=small]`。
+bool bambooSaplingBonemeal(World &world, Pos pos, const BlockState &) {
+  world.setBlock(pos.relative(Direction::Up),
+                 Blocks::BAMBOO.defaultState().with("leaves", "small"), 3);
+  return true;
+}
+
+// `BambooStalkBlock.performBonemeal`（`BambooStalkBlock.java:173-192`）与
+// `BambooStalkBlock.growBamboo`（`BambooStalkBlock.java:217-236`）。
+// 26.1 的 `growBamboo` 依 `heightAbove` 决定 `leaves`：最顶格 `large`、
+// 次顶格 `small`、其余 `none`，并按 `age` 与高度产出 `stage`。
+bool bambooStalkBonemeal(World &world, Pos pos, const BlockState &) {
+  int heightAbove = bambooHeightAboveUpToMax(world, pos);
+  const int heightBelow = bambooHeightBelowUpToMax(world, pos);
+  int totalHeight = heightAbove + heightBelow + 1;
+  const int newBamboo = 1 + world.random.nextInt(2);
+  bool grewAny = false;
+  for (int i = 0; i < newBamboo; ++i) {
+    const Pos topPos{pos.x, pos.y + heightAbove, pos.z};
+    const BlockState topState = world.getBlock(topPos);
+    const Pos growthPos{topPos.x, topPos.y + 1, topPos.z};
+    if (totalHeight >= 16 || topState.getView("stage") == "1" ||
+        !world.getBlock(growthPos).isAir() ||
+        !isInsideWorldY(world, growthPos.y)) {
+      break;
+    }
+    // `growBamboo`：顶端新格 `leaves=large`，整株最顶以下一格为 `small`。
+    world.setBlock(topPos, topState.with("leaves", "small"), 3);
+    world.setBlock(growthPos,
+                   topState.with("leaves", "large")
+                       .with("age", totalHeight >= 11 ? "true" : "false"),
+                   3);
+    ++heightAbove;
+    ++totalHeight;
+    grewAny = true;
+  }
+  return grewAny;
+}
+
+// `SeagrassBlock.performBonemeal`（`SeagrassBlock.java:91-99`）：
+// 把海草替换成一整株高海草（lower + upper）。
+bool seagrassBonemeal(World &world, Pos pos, const BlockState &) {
+  const Pos above = pos.relative(Direction::Up);
+  world.setBlock(pos,
+                 Blocks::TALL_SEAGRASS.defaultState().with("half", "lower"), 2);
+  world.setBlock(above,
+                 Blocks::TALL_SEAGRASS.defaultState().with("half", "upper"), 2);
+  return true;
+}
+
+// `TallGrassBlock.performBonemeal`（`TallGrassBlock.java:43-46`）：
+// `DoublePlantBlock.placeAt(level, grown.defaultBlockState(), pos, 2)`。
+bool tallGrassBonemeal(World &world, Pos pos, const BlockState &state) {
+  const BlockState grown = state.is(Blocks::FERN)
+                               ? Blocks::LARGE_FERN.defaultState()
+                               : Blocks::TALL_GRASS.defaultState();
+  world.setBlock(pos, grown.with("half", "lower"), 3);
+  world.setBlock(pos.relative(Direction::Up), grown.with("half", "upper"), 3);
+  return true;
+}
+
+// `TallFlowerBlock.performBonemeal`（`TallFlowerBlock.java:35-38`）：
+// `popResource(level, pos, new ItemStack(this))`——掉落自身物品。
+bool tallFlowerBonemeal(World &world, Pos pos, const BlockState &state) {
+  const Item *item = itemForBlock(state.block());
+  if (!item)
+    return false;
+  world.spawnItem(pos, itemStack(item->name(), 1));
+  return true;
+}
+
+// `FlowerBedBlock.performBonemeal`（`FlowerBedBlock.java:94-102`）：
+// `AMOUNT < 4` 时 +1，否则掉落自身。
+bool flowerBedBonemeal(World &world, Pos pos, const BlockState &state) {
+  const int amount = parseIntProp(state, "flower_amount", 1);
+  if (amount < 4) {
+    world.setBlock(pos, state.with("flower_amount", std::to_string(amount + 1)),
+                   2);
+    return true;
+  }
+  const Item *item = itemForBlock(state.block());
+  if (!item)
+    return false;
+  world.spawnItem(pos, itemStack(item->name(), 1));
+  return true;
+}
+
+// `BushBlock.performBonemeal`（`BushBlock.java:43-46`）与
+// `FireflyBushBlock.performBonemeal`（`FireflyBushBlock.java:60-63`）：
+// `findSpreadableNeighbourPos(...).ifPresent(p -> setBlockAndUpdate(p, defaultBlockState()))`。
+bool bushSpreadBonemeal(World &world, Pos pos, const BlockState &state) {
+  const auto target = findSpreadableNeighbourPos(world, pos, state);
+  if (!target)
+    return false;
+  world.setBlock(*target, state.block().defaultState(), 3);
+  return true;
+}
+
+// `TallDryGrassBlock.performBonemeal`（`TallDryGrassBlock.java:51-55`）。
+bool tallDryGrassBonemeal(World &world, Pos pos, const BlockState &) {
+  const auto target = findSpreadableNeighbourPos(
+      world, pos, Blocks::SHORT_DRY_GRASS.defaultState());
+  if (!target)
+    return false;
+  world.setBlock(*target, Blocks::SHORT_DRY_GRASS.defaultState(), 3);
+  return true;
+}
+
+// `ShortDryGrassBlock.performBonemeal`（`ShortDryGrassBlock.java:49-52`）。
+bool shortDryGrassBonemeal(World &world, Pos pos, const BlockState &) {
+  world.setBlock(pos, Blocks::TALL_DRY_GRASS.defaultState(), 3);
+  return true;
+}
+
+// `RootedDirtBlock.performBonemeal`（`RootedDirtBlock.java:34-37`）。
+bool rootedDirtBonemeal(World &world, Pos pos, const BlockState &) {
+  world.setBlock(pos.relative(Direction::Down),
+                 Blocks::HANGING_ROOTS.defaultState(), 3);
+  return true;
+}
+
+// `SeaPickleBlock.performBonemeal`（`SeaPickleBlock.java:134-170`）。
+bool seaPickleBonemeal(World &world, Pos pos, const BlockState &state) {
+  const int span = 5;
+  int zSpan = 1;
+  int count = 0;
+  const int xStart = pos.x - 2;
+  int zOffSet = 0;
+  for (int x = 0; x < span; ++x) {
+    for (int z = 0; z < zSpan; ++z) {
+      const int endY = 2 + pos.y - 1;
+      for (int startY = endY - 2; startY < endY; ++startY) {
+        const Pos p{xStart + x, startY, pos.z - zOffSet + z};
+        if (p != pos && world.random.nextInt(6) == 0 &&
+            world.getBlock(p).is(Blocks::WATER)) {
+          if (blockHasTag(world.getBlock(p.relative(Direction::Down)),
+                          "minecraft:coral_blocks")
+                  .value_or(false)) {
+            world.setBlock(
+                p, Blocks::SEA_PICKLE.defaultState().with(
+                       "pickles", std::to_string(world.random.nextInt(4) + 1)),
+                3);
+          }
+        }
+      }
+    }
+    if (count < 2) {
+      zSpan += 2;
+      ++zOffSet;
+    } else {
+      zSpan -= 2;
+      --zOffSet;
+    }
+    ++count;
+  }
+  world.setBlock(pos, state.with("pickles", "4"), 2);
+  return true;
+}
+
+// `HangingMossBlock.performBonemeal`（`HangingMossBlock.java:127-133`）。
+bool hangingMossBonemeal(World &world, Pos pos, const BlockState &state) {
+  const Pos tipPos = hangingMossTip(world, pos).relative(Direction::Down);
+  if (!world.getBlock(tipPos).isAir())
+    return false;
+  world.setBlock(tipPos, state.with("tip", "true"), 3);
+  return true;
+}
+
+// `BigDripleafBlock.performBonemeal`（`BigDripleafBlock.java:182-191`）。
+bool bigDripleafBonemeal(World &world, Pos pos, const BlockState &state) {
+  const Pos abovePos = pos.relative(Direction::Up);
+  if (!bigDripleafCanPlaceAt(world, abovePos))
+    return false;
+  const Direction facing = directionOf(state);
+  bigDripleafPlaceStem(world, pos, fluidStateOf(world.getBlock(pos)), facing);
+  bigDripleafPlace(world, abovePos, fluidStateOf(world.getBlock(abovePos)),
+                   facing);
+  return true;
+}
+
+// `SmallDripleafBlock.performBonemeal`（`SmallDripleafBlock.java:124-136`）。
+bool smallDripleafBonemeal(World &world, Pos pos, const BlockState &state) {
+  if (state.getView("half") == "lower") {
+    const Pos above = pos.relative(Direction::Up);
+    // `level.setBlock(above, level.getFluidState(above).createLegacyBlock(), 18)`
+    const FluidState aboveFluid = fluidStateOf(world.getBlock(above));
+    world.setBlock(above, aboveFluid.getType().createLegacyBlock(aboveFluid),
+                   18);
+    bigDripleafPlaceWithRandomHeight(world, world.random, pos,
+                                     directionOf(state));
+    return true;
+  }
+  const Pos below = pos.relative(Direction::Down);
+  return smallDripleafBonemeal(world, below, world.getBlock(below));
 }
 
 } // namespace
@@ -757,54 +1483,168 @@ void bindInteractionBehaviours(Block &block) {
     i.playerWillDestroy = &pistonHeadPlayerWillDestroy;
   }
 
-  // performBonemeal
+  // isValidBonemealTarget / isBonemealSuccess / performBonemeal
+  //
+  // 原版 `BonemealableBlock` 是一个接口，三个方法必须一起实现，因此每个分支都同时
+  // 给出三个槽位。`isValidBonemealTarget` 缺失会让骨粉完全无效——这正是
+  // `BoneMealItem.growCrop`（`BoneMealItem.java:66-81`）的语义。
   if (&block == &Blocks::WHEAT || &block == &Blocks::CARROTS ||
-      &block == &Blocks::POTATOES || &block == &Blocks::PUMPKIN_STEM ||
-      &block == &Blocks::MELON_STEM) {
+      &block == &Blocks::POTATOES) {
+    i.isValidBonemealTarget = &cropIsValidBonemealTarget<7>;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
     i.performBonemeal = &cropBonemeal<7>;
-  } else if (&block == &Blocks::BEETROOTS ||
-             &block == &Blocks::SWEET_BERRY_BUSH) {
+  } else if (&block == &Blocks::BEETROOTS) {
+    i.isValidBonemealTarget = &cropIsValidBonemealTarget<3>;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
     i.performBonemeal = &cropBonemeal<3>;
+  } else if (&block == &Blocks::PUMPKIN_STEM || &block == &Blocks::MELON_STEM) {
+    // `StemBlock`：AGE 上限 7，`performBonemeal` 走 `Mth.nextInt(random, 2, 5)`
+    // 并在到达 7 时触发一次 `randomTick`。
+    i.isValidBonemealTarget = &stemIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &stemBonemeal;
+  } else if (&block == &Blocks::SWEET_BERRY_BUSH) {
+    i.isValidBonemealTarget = &sweetBerryBushIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &sweetBerryBushBonemeal;
   } else if (&block == &Blocks::COCOA) {
-    i.performBonemeal = &cropBonemeal<2>;
-  } else if (&block == &Blocks::BAMBOO_SAPLING || &block == &Blocks::BAMBOO) {
-    i.performBonemeal = &bambooBonemeal;
+    i.isValidBonemealTarget = &cocoaIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &cocoaBonemeal;
+  } else if (&block == &Blocks::BAMBOO_SAPLING) {
+    i.isValidBonemealTarget = &bambooSaplingIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &bambooSaplingBonemeal;
+  } else if (&block == &Blocks::BAMBOO) {
+    i.isValidBonemealTarget = &bambooStalkIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &bambooStalkBonemeal;
   } else if (&block == &Blocks::MANGROVE_PROPAGULE) {
+    // `MangrovePropaguleBlock` 只覆写 `performBonemeal`，判定沿用 `SaplingBlock`。
+    i.isValidBonemealTarget = &saplingIsValidBonemealTarget;
+    i.isBonemealSuccess = &saplingIsBonemealSuccess;
     i.performBonemeal = &mangrovePropaguleBonemeal;
   } else if (block.isSapling()) {
+    i.isValidBonemealTarget = &saplingIsValidBonemealTarget;
+    i.isBonemealSuccess = &saplingIsBonemealSuccess;
     i.performBonemeal = &saplingBonemeal;
   } else if (&block == &Blocks::AZALEA || &block == &Blocks::FLOWERING_AZALEA) {
+    i.isValidBonemealTarget = &azaleaIsValidBonemealTarget;
+    i.isBonemealSuccess = &azaleaIsBonemealSuccess;
     i.performBonemeal = &azaleaBonemeal;
   } else if (&block == &Blocks::CAVE_VINES ||
              &block == &Blocks::CAVE_VINES_PLANT) {
-    i.performBonemeal = [](World &w, Pos p, const BlockState &s) {
-      if (s.getView("berries") == "true")
-        return false;
-      w.setBlock(p, s.with("berries", "true"), 2);
-      return true;
-    };
+    i.isValidBonemealTarget = &caveVinesIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &caveVinesBonemeal;
   } else if (&block == &Blocks::KELP || &block == &Blocks::KELP_PLANT) {
-    i.performBonemeal = [](World &w, Pos p, const BlockState &s) {
-      return tryBoneMealGrowingPlant(w, p, s, Blocks::KELP, Blocks::KELP_PLANT,
-                                     Direction::Up, true, false);
-    };
+    i.isValidBonemealTarget = &kelpIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &kelpBonemeal;
   } else if (&block == &Blocks::WEEPING_VINES ||
              &block == &Blocks::WEEPING_VINES_PLANT) {
-    i.performBonemeal = [](World &w, Pos p, const BlockState &s) {
-      return tryBoneMealGrowingPlant(w, p, s, Blocks::WEEPING_VINES,
-                                     Blocks::WEEPING_VINES_PLANT,
-                                     Direction::Down, false, true);
-    };
+    i.isValidBonemealTarget = &weepingVinesIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &weepingVinesBonemeal;
   } else if (&block == &Blocks::TWISTING_VINES ||
              &block == &Blocks::TWISTING_VINES_PLANT) {
-    i.performBonemeal = [](World &w, Pos p, const BlockState &s) {
-      return tryBoneMealGrowingPlant(w, p, s, Blocks::TWISTING_VINES,
-                                     Blocks::TWISTING_VINES_PLANT,
-                                     Direction::Up, false, true);
-    };
+    i.isValidBonemealTarget = &twistingVinesIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &twistingVinesBonemeal;
+  } else if (&block == &Blocks::SHORT_GRASS || &block == &Blocks::FERN) {
+    i.isValidBonemealTarget = &tallGrassIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &tallGrassBonemeal;
+  } else if (&block == &Blocks::SEAGRASS) {
+    i.isValidBonemealTarget = &seagrassIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &seagrassBonemeal;
+  } else if (&block == &Blocks::SEA_PICKLE) {
+    i.isValidBonemealTarget = &seaPickleIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &seaPickleBonemeal;
+  } else if (&block == &Blocks::SUNFLOWER || &block == &Blocks::LILAC ||
+             &block == &Blocks::ROSE_BUSH || &block == &Blocks::PEONY ||
+             &block == &Blocks::PITCHER_PLANT) {
+    i.isValidBonemealTarget = &alwaysValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &tallFlowerBonemeal;
+  } else if (&block == &Blocks::PINK_PETALS || &block == &Blocks::WILDFLOWERS) {
+    i.isValidBonemealTarget = &alwaysValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &flowerBedBonemeal;
+  } else if (&block == &Blocks::BUSH || &block == &Blocks::FIREFLY_BUSH) {
+    i.isValidBonemealTarget = &bushSpreadIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &bushSpreadBonemeal;
+  } else if (&block == &Blocks::SHORT_DRY_GRASS) {
+    i.isValidBonemealTarget = &shortDryGrassIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &shortDryGrassBonemeal;
+  } else if (&block == &Blocks::TALL_DRY_GRASS) {
+    i.isValidBonemealTarget = &tallDryGrassIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &tallDryGrassBonemeal;
+  } else if (&block == &Blocks::ROOTED_DIRT) {
+    i.isValidBonemealTarget = &rootedDirtIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &rootedDirtBonemeal;
+  } else if (&block == &Blocks::PALE_HANGING_MOSS) {
+    i.isValidBonemealTarget = &hangingMossIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &hangingMossBonemeal;
+  } else if (&block == &Blocks::BIG_DRIPLEAF) {
+    i.isValidBonemealTarget = &bigDripleafIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &bigDripleafBonemeal;
+  } else if (&block == &Blocks::BIG_DRIPLEAF_STEM) {
+    i.isValidBonemealTarget = &bigDripleafStemIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &bigDripleafStemBonemeal;
+  } else if (&block == &Blocks::SMALL_DRIPLEAF) {
+    i.isValidBonemealTarget = &alwaysValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &smallDripleafBonemeal;
+  } else if (&block == &Blocks::NETHERRACK) {
+    // `NetherrackBlock` 的 `performBonemeal` 只做纯方块替换，无地物依赖。
+    i.isValidBonemealTarget = &netherrackIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+    i.performBonemeal = &netherrackBonemeal;
+  } else if (&block == &Blocks::RED_MUSHROOM ||
+             &block == &Blocks::BROWN_MUSHROOM) {
+    // TODO(Batch 2)：`performBonemeal` 需在实时世界放置
+    // `huge_red_mushroom` / `huge_brown_mushroom`。
+    // 阻塞点见 `docs/batch2-bonemeal-collision.md`：`ConfiguredFeature::place` 的
+    // 形参是 `WorldGenRegion&`，实时世界无法构造（需要 `ProtoChunk` 中心区块）。
+    i.isValidBonemealTarget = &mushroomIsValidBonemealTarget;
+    i.isBonemealSuccess = &mushroomIsBonemealSuccess;
+  } else if (&block == &Blocks::CRIMSON_FUNGUS ||
+             &block == &Blocks::WARPED_FUNGUS) {
+    // TODO(Batch 2)：`performBonemeal` 需放置 `crimson/warped_fungus` 地物。
+    i.isValidBonemealTarget = &netherFungusIsValidBonemealTarget;
+    i.isBonemealSuccess = &netherFungusIsBonemealSuccess;
+  } else if (&block == &Blocks::CRIMSON_NYLIUM ||
+             &block == &Blocks::WARPED_NYLIUM) {
+    // TODO(Batch 2)：`performBonemeal` 需放置 `*_forest_vegetation_bonemeal`、
+    // `nether_sprouts_bonemeal`、`twisting_vines_bonemeal` 三个地物。
+    i.isValidBonemealTarget = &aboveAirAndInsideBuildHeight;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+  } else if (&block == &Blocks::GRASS_BLOCK) {
+    // TODO(Batch 2)：`GrassBlock.performBonemeal` 的 128 次草原扩散需要
+    // `grass_bonemeal`（placed feature）与生物群系 `getBoneMealFeatures`。
+    i.isValidBonemealTarget = &aboveAirAndInsideBuildHeight;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
+  } else if (&block == &Blocks::MOSS_BLOCK ||
+             &block == &Blocks::PALE_MOSS_BLOCK) {
+    // TODO(Batch 2)：`BonemealableFeaturePlacerBlock.performBonemeal` 需放置
+    // `moss_patch_bonemeal` / `pale_moss_patch_bonemeal`（`VegetationPatch`）。
+    i.isValidBonemealTarget = &featurePlacerIsValidBonemealTarget;
+    i.isBonemealSuccess = &alwaysBonemealSuccess;
   }
-  // TODO: MossBlock/PaleMossBlock spread, GrassBlock/Nylium vegetation
-  // generation, SeaPickle/RootedDirt/TallFlower/BigDripleaf bonemeal.
+  // TODO(Batch 7)：`PALE_MOSS_CARPET`（`MossyCarpetBlock`）的
+  // `createTopperWithSideChance` 侧壁状态机尚未建模，因此不绑定骨粉槽位。
+  // TODO(Batch 7)：`GLOW_LICHEN`（`GlowLichenBlock`）的
+  // `MultifaceSpreader.canSpreadInAnyDirection` 尚未建模。
 }
 } // namespace detail
 
@@ -850,6 +1690,18 @@ void Block::playerWillDestroy(World &world, Pos pos, const BlockState &state,
                               bool creative) const {
   if (interactionBehaviours_.playerWillDestroy)
     interactionBehaviours_.playerWillDestroy(world, pos, state, creative);
+}
+
+bool Block::isValidBonemealTarget(const World &world, Pos pos,
+                                   const BlockState &state) const {
+  return interactionBehaviours_.isValidBonemealTarget &&
+         interactionBehaviours_.isValidBonemealTarget(world, pos, state);
+}
+
+bool Block::isBonemealSuccess(World &world, Random &random, Pos pos,
+                              const BlockState &state) const {
+  return interactionBehaviours_.isBonemealSuccess &&
+         interactionBehaviours_.isBonemealSuccess(world, random, pos, state);
 }
 
 bool Block::performBonemeal(World &world, Pos pos,

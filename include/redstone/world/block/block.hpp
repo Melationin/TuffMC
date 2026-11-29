@@ -471,6 +471,14 @@ struct BlockBehaviours {
                                      const BlockState &state,
                                      const ItemStack &tool,
                                      bool dropExperience);
+  // 对应 `BlockBehaviour.BlockStateBase.getCollisionShape(BlockGetter, BlockPos,
+  // CollisionContext)`（26.1）与 `getShape(...)` 的方块覆写槽位。
+  //
+  // 槽位放在 `BlockBehavioursContext`（`src/core/shapes.cpp` 的注册期绑定表）里，
+  // 而不是这里：`block.hpp` 不能依赖 `engine_types.hpp` 的 `VoxelShape`
+  //（`engine_types.hpp` 反过来包含 `block.hpp`），因此这两个槽位由
+  // `include/redstone/core/shapes.hpp` 的 `BlockShapeBehaviours` 承载。
+  using GetCollisionShapeFnMarker = void;
 
   OnPlaceFn onPlace = nullptr;
   AffectRemovalFn affectNeighborsAfterRemoval = nullptr;
@@ -552,6 +560,16 @@ struct BlockInteractionBehaviours {
                                  const BlockState &state);
   using PlayerWillDestroyFn = void (*)(World &world, Pos pos,
                                        const BlockState &state, bool creative);
+  // 对应 `BonemealableBlock` 的两段式契约（`BonemealableBlock.java:14-18`）：
+  // `isValidBonemealTarget(LevelReader, BlockPos, BlockState)` 判定是否可催熟，
+  // `isBonemealSuccess(Level, RandomSource, BlockPos, BlockState)` 判定本次是否真正生效
+  //（例如树苗的 `random.nextFloat() < 0.45F`），`performBonemeal` 只负责执行生长，
+  // 不再内含随机门。三者由 `BoneMealItem.growCrop` 依序调用
+  //（`BoneMealItem.java:66-81`）。
+  using IsValidBonemealTargetFn = bool (*)(const World &world, Pos pos,
+                                           const BlockState &state);
+  using IsBonemealSuccessFn = bool (*)(World &world, Random &random, Pos pos,
+                                       const BlockState &state);
   using PerformBonemealFn = bool (*)(World &world, Pos pos,
                                      const BlockState &state);
 
@@ -562,6 +580,8 @@ struct BlockInteractionBehaviours {
   CanSurviveFn canSurvive = nullptr;
   SetPlacedByFn setPlacedBy = nullptr;
   PlayerWillDestroyFn playerWillDestroy = nullptr;
+  IsValidBonemealTargetFn isValidBonemealTarget = nullptr;
+  IsBonemealSuccessFn isBonemealSuccess = nullptr;
   PerformBonemealFn performBonemeal = nullptr;
 };
 
@@ -720,6 +740,13 @@ public:
   void setPlacedBy(World &world, Pos pos, const BlockState &state) const;
   void playerWillDestroy(World &world, Pos pos, const BlockState &state,
                          bool creative) const;
+  // 对应 `BonemealableBlock.isValidBonemealTarget`：未绑定槽位时返回 false
+  //（相当于该方块未实现 `BonemealableBlock`）。
+  bool isValidBonemealTarget(const World &world, Pos pos,
+                             const BlockState &state) const;
+  // 对应 `BonemealableBlock.isBonemealSuccess`：未绑定槽位时返回 false。
+  bool isBonemealSuccess(World &world, Random &random, Pos pos,
+                         const BlockState &state) const;
   bool performBonemeal(World &world, Pos pos, const BlockState &state) const;
 
 private:

@@ -132,6 +132,11 @@ public:
   std::function<void(MobEffectId)> onMobEffectRemoved;
 
   const ItemStack &getItemBySlot(EquipmentSlot slot) const;
+  // 对应 `LivingEntity.getLiquidCollisionShape()`（`LivingEntity.java:2394`）：
+  // 默认返回整方块形状；`Strider` 覆写为更薄的立足面
+  //（`Strider.java:332`）。`LiquidBlock.getCollisionShape` 用它做
+  // `canStandOnFluid` + `isAbove` 判定。
+  virtual VoxelShape getLiquidCollisionShape() const;
   virtual void setItemSlot(EquipmentSlot slot, ItemStack stack);
   int armorValue() const;
 

@@ -1070,4 +1070,5 @@ void Block::spawnAfterBreak(World &world, Pos pos, const BlockState &state,
   if (behaviours_.spawnAfterBreak)
     behaviours_.spawnAfterBreak(world, pos, state, tool, dropExperience);
 }
+
 } // namespace redstone

@@ -1,4 +1,6 @@
 #include "redstone/world/item/item_use.hpp"
+#include "redstone/core/shapes.hpp"
+#include "redstone/world/block/bonemeal.hpp"
 #include "redstone/world/item/potion.hpp"
 #include "redstone/world/block/block_tags.hpp"
 #include "redstone/world/entity/entity.hpp"
@@ -8,6 +10,7 @@
 #include "redstone/world/level/portal.hpp"
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/levelgen/feature.hpp"
+#include "redstone/world/block/bonemeal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -401,9 +404,19 @@ copperOxidationChain() {
   return pairs;
 }
 
-bool tryBoneMealCrop(World &world, Pos pos) {
+// 对应 `BoneMealItem.growCrop`（`BoneMealItem.java:66-81`）：
+// 第一步 `isValidBonemealTarget`，第二步 `isBonemealSuccess`，第三步 `performBonemeal`。
+// 返回 true 表示骨粉被消耗（即使 `isBonemealSuccess` 为 false，原版也同样
+// `itemStack.shrink(1)` 并返回 `InteractionResult.SUCCESS`）。
+bool growCrop(World &world, Pos pos) {
   const BlockState state = world.getBlock(pos);
-  return state.block().performBonemeal(world, pos, state);
+  const Block &block = state.block();
+  if (!block.isValidBonemealTarget(world, pos, state))
+    return false;
+  if (block.isBonemealSuccess(world, world.random, pos, state)) {
+    (void)block.performBonemeal(world, pos, state);
+  }
+  return true;
 }
 
 void applyUseCooldown(const Item &item, ServerPlayer *player) {
@@ -582,14 +595,36 @@ ItemUseResult flameUseOn(World &world, const Item &, ItemStack &stack,
   return result;
 }
 
+// 对应 `BoneMealItem.useOn`（`BoneMealItem.java:36-64`）。
 ItemUseResult boneMealUseOn(World &world, const Item &, ItemStack &stack,
                             const ItemUseOnParams &params) {
   ItemUseResult result;
   const Pos pos = params.clickedPos;
-  if (tryBoneMealCrop(world, pos)) {
+  if (growCrop(world, pos)) {
+    // TODO(Batch 6 / GameEvent)：`boneMealStack.causeUseVibration(context.getPlayer(),
+    // GameEvent.ITEM_INTERACT_FINISH)`（`BoneMealItem.java:44`）需要 GameEvent
+    // 注册表与振动系统，属 Batch 6。此处保留位置，不伪造调用。
+    // TODO(Batch 11 / levelEvent)：`level.levelEvent(1505, pos, 15)`
+    //（`BoneMealItem.java:45`）是纯表现层事件，属 Batch 11。
     shrinkOne(stack, params.creative);
     result.outcome = InteractionOutcome::Success;
     result.updatedBlocks.push_back(pos);
+    return result;
+  }
+
+  // `BoneMealItem.java:51-53`：`clickedState.isFaceSturdy(level, pos,
+  // context.getClickedFace())` 成立时才尝试水下骨粉，作用于**被点击面的相邻格**。
+  const BlockState clickedState = world.getBlock(pos);
+  const Pos relative = pos.relative(params.clickedFace);
+  if (faceSturdy(world, pos, clickedState, params.clickedFace) &&
+      growWaterPlant(world, relative, params.clickedFace)) {
+    // TODO(Batch 6 / GameEvent)：同上（`BoneMealItem.java:55`）。
+    // TODO(Batch 11 / levelEvent)：`level.levelEvent(1505, relative, 15)`
+    //（`BoneMealItem.java:56`）。
+    shrinkOne(stack, params.creative);
+    result.outcome = InteractionOutcome::Success;
+    result.updatedBlocks.push_back(relative);
+    return result;
   }
   return result;
 }

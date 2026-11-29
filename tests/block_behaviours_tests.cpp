@@ -436,17 +436,43 @@ void testInteractionPlacementSurvivalAndBonemeal() {
   assert(world.getBlock(basePos).isAir());
 
   // performBonemeal
+  //
+  // Batch 2 起骨粉改为 `BonemealableBlock` 的两段式契约：
+  //   `isValidBonemealTarget` -> `isBonemealSuccess` -> `performBonemeal`
+  // `performBonemeal` 本身不再做「是否可催熟」的守卫（原版 `CropBlock` 也不做），
+  // 因此这里同步改成先断言两段判定，再断言执行结果。
   const Pos wheatPos{8, 64, 8};
   world.rawSetBlock(wheatPos, Blocks::WHEAT.defaultState().with("age", "0"));
+  assert(Blocks::WHEAT.isValidBonemealTarget(world, wheatPos,
+                                             world.getBlock(wheatPos)));
+  assert(Blocks::WHEAT.isBonemealSuccess(world, world.random, wheatPos,
+                                         world.getBlock(wheatPos)));
   assert(Blocks::WHEAT.performBonemeal(world, wheatPos, world.getBlock(wheatPos)));
   assert(propertyValue(world.getBlock(wheatPos), PropertyKind::Age) > 0);
+
+  // 满龄作物：`isValidBonemealTarget` 为 false（`CropBlock.java:173-176`）。
+  world.rawSetBlock(wheatPos, Blocks::WHEAT.defaultState().with("age", "7"));
+  assert(!Blocks::WHEAT.isValidBonemealTarget(world, wheatPos,
+                                              world.getBlock(wheatPos)));
+
+  // 未实现 `BonemealableBlock` 的方块三段全部为 false。
+  world.rawSetBlock(wheatPos, Blocks::STONE.defaultState());
+  assert(!Blocks::STONE.isValidBonemealTarget(world, wheatPos,
+                                              world.getBlock(wheatPos)));
+  assert(!Blocks::STONE.performBonemeal(world, wheatPos,
+                                        world.getBlock(wheatPos)));
 
   const Pos vinePos{9, 64, 8};
   world.rawSetBlock(vinePos,
                     Blocks::CAVE_VINES.defaultState().with("berries", "false"));
+  assert(Blocks::CAVE_VINES.isValidBonemealTarget(world, vinePos,
+                                                  world.getBlock(vinePos)));
   assert(Blocks::CAVE_VINES.performBonemeal(world, vinePos,
                                             world.getBlock(vinePos)));
   assert(world.getBlock(vinePos).getView("berries") == "true");
+  // 已有浆果时不可再催熟。
+  assert(!Blocks::CAVE_VINES.isValidBonemealTarget(world, vinePos,
+                                                   world.getBlock(vinePos)));
 }
 
 void testPushReactionEnumAndClassFlags() {

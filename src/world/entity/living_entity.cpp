@@ -376,6 +376,13 @@ const MobEffectInstance *LivingEntity::getEffect(MobEffectId id) const {
   return it == activeEffects_.end() ? nullptr : &it->second;
 }
 
+// 对应 `LivingEntity.getLiquidCollisionShape()`（`LivingEntity.java:2394`）：
+// 默认整方块。`Strider` 覆写为更薄的立足面（`Strider.java:332`），本引擎的
+// `Strider` 尚未覆写（见 docs 的 TODO）。
+VoxelShape LivingEntity::getLiquidCollisionShape() const {
+  return VoxelShape{ShapeBox{0.0, 0.0, 0.0, 16.0, 16.0, 16.0}};
+}
+
 const ItemStack &LivingEntity::getItemBySlot(EquipmentSlot slot) const {
   return equipment_[static_cast<std::size_t>(slot)];
 }
