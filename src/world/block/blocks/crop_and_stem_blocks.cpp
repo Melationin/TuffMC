@@ -22,13 +22,17 @@ void farmlandTick(World &world, Pos pos, const BlockState &, Random &) {
           .value_or(false);
   if (!blocksMotion(aboveState) || maintain)
     return;
-  world.setBlock(pos, Blocks::DIRT.defaultState(), 3);
-  // TODO: `GameEvent.BLOCK_CHANGE`（Batch 6）。
+  const BlockState newState = Blocks::DIRT.defaultState();
+  world.setBlock(pos, newState, 3);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(newState));
 }
 
 void dirtPathTick(World &world, Pos pos, const BlockState &, Random &) {
-  world.setBlock(pos, Blocks::DIRT.defaultState(), 3);
-  // TODO: `GameEvent.BLOCK_CHANGE`（Batch 6）。
+  const BlockState newState = Blocks::DIRT.defaultState();
+  world.setBlock(pos, newState, 3);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(newState));
 }
 
 // ---------------------------------------------------------------------------
@@ -103,8 +107,12 @@ RandomTickResult farmlandRandomTick(RandomTickAccess &level, Pos pos,
     const auto maintains = level.hasBlockTag(
         level.getBlock(pos.relative(Direction::Up)),
         "minecraft:maintains_farmland");
-    if (!maintains || !*maintains)
-      level.setBlockAndUpdate(pos, Blocks::DIRT.defaultState());
+    if (!maintains || !*maintains) {
+      const BlockState newState = Blocks::DIRT.defaultState();
+      level.setBlockAndUpdate(pos, newState);
+      level.gameEvent(GameEventId::BlockChange, pos,
+                      GameEventContext::of(newState));
+    }
   }
   return RandomTickResult::Applied;
 }

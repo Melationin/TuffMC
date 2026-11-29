@@ -5,6 +5,7 @@
 #include "world/block/blocks/block_families_internal.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/item/item_stack.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 
 #include <algorithm>
 #include <array>
@@ -54,7 +55,9 @@ void fenceGateNeighborChanged(World &world, Pos p, const BlockState &state,
                    2);
     if (openOf(state) != signal) {
       (void)world.random.nextFloat();
-      // TODO: fence gate sound and BLOCK_OPEN/BLOCK_CLOSE game events.
+      world.gameEvent(signal ? GameEventId::BlockOpen : GameEventId::BlockClose,
+                      p);
+      // TODO(Batch 11): fence gate sound event.
     }
   }
 }
@@ -170,12 +173,14 @@ bool fenceGateUseWithoutItem(World &world, Pos pos, const BlockState &state,
   }
   world.setBlock(pos, next, 10);
   (void)world.random.nextFloat();
-  // TODO: fence gate sound and BLOCK_OPEN/BLOCK_CLOSE game events.
+  world.gameEvent(openOf(next) ? GameEventId::BlockOpen : GameEventId::BlockClose,
+                  pos, GameEventContext::of(ctx.sourceEntity));
+  // TODO(Batch 11): fence gate sound event.
   return true;
 }
 
 bool doorUseWithoutItem(World &world, Pos pos, const BlockState &state,
-                        const BlockUseContext &) {
+                        const BlockUseContext &ctx) {
   if (state.is(Blocks::IRON_DOOR))
     return false;
   const std::uint8_t nextOpen = openOf(state) ? 0 : 1;
@@ -186,19 +191,23 @@ bool doorUseWithoutItem(World &world, Pos pos, const BlockState &state,
   const BlockState other = world.getBlock(otherHalf);
   if (other.sameBlock(state))
     world.setBlock(otherHalf, other.with(PropertyKind::Open, nextOpen), 10);
-  // TODO: door sound and BLOCK_OPEN/BLOCK_CLOSE game events.
+  world.gameEvent(nextOpen ? GameEventId::BlockOpen : GameEventId::BlockClose,
+                  pos, GameEventContext::of(ctx.sourceEntity));
+  // TODO(Batch 11): door sound event.
   return true;
 }
 
 bool trapdoorUseWithoutItem(World &world, Pos pos, const BlockState &state,
-                            const BlockUseContext &) {
+                            const BlockUseContext &ctx) {
   if (state.is(Blocks::IRON_TRAPDOOR))
     return false;
   const std::uint8_t nextOpen = openOf(state) ? 0 : 1;
   world.setBlock(pos, state.with(PropertyKind::Open, nextOpen), 2);
   if (state.getView("waterlogged", "false") == "true")
     world.scheduleFluidTick(pos, Fluids::water(), 5);
-  // TODO: trapdoor sound and BLOCK_OPEN/BLOCK_CLOSE game events.
+  world.gameEvent(nextOpen ? GameEventId::BlockOpen : GameEventId::BlockClose,
+                  pos, GameEventContext::of(ctx.sourceEntity));
+  // TODO(Batch 11): trapdoor sound event.
   return true;
 }
 

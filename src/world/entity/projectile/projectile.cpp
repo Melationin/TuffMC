@@ -5,6 +5,7 @@
 #include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/core/shapes.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
@@ -91,7 +92,6 @@ void Projectile::shoot(World &world, double dx, double dy, double dz,
                              std::numbers::pi);
   oldYaw = yaw;
   oldPitch = pitch;
-  hasBeenShot_ = true;
 }
 
 void Projectile::shootFromRotation(World &world, float p, float y, float roll,
@@ -130,6 +130,11 @@ bool Projectile::canHitEntity(const Entity &target) const {
 }
 
 void Projectile::tick(World &world) {
+  if (!hasBeenShot_) {
+    world.gameEvent(GameEventId::ProjectileShoot, position,
+                    GameEventContext::of(getOwner(world)));
+    hasBeenShot_ = true;
+  }
   if (!leftOwner_) {
     Entity *owner = getOwner(world);
     if (!owner) {
@@ -146,9 +151,14 @@ void Projectile::tick(World &world) {
 void Projectile::onHitBlock(World &world, const BlockHitResult &hit) {
   const BlockState state = world.getBlock(hit.pos);
   state.block().onProjectileHit(world, state, hit, *this);
+  world.gameEvent(GameEventId::ProjectileLand, hit.pos,
+                  GameEventContext::of(this, state));
 }
 
-void Projectile::onHitEntity(World &, const EntityHitResult &) {}
+void Projectile::onHitEntity(World &world, const EntityHitResult &hit) {
+  world.gameEvent(GameEventId::ProjectileLand, hit.location,
+                  GameEventContext::of(this));
+}
 
 AbstractArrow::AbstractArrow(std::string typeName)
     : Projectile(std::move(typeName)) {
@@ -236,6 +246,7 @@ void AbstractArrow::onHitEntity(World &world, const EntityHitResult &hit) {
     return;
   if (piercingIgnoreIds_.contains(hit.entity->id))
     return;
+  Projectile::onHitEntity(world, hit);
   const DamageSource src =
       DamageSource::fromKind(DamageKind::Projectile, getOwner(world), this);
   double arrowDamage = baseDamage_;
@@ -370,6 +381,7 @@ void ThrownTrident::onHitBlock(World &world, const BlockHitResult &hit) {
 void ThrownTrident::onHitEntity(World &world, const EntityHitResult &hit) {
   if (dealtDamage_ || !hit.entity || hit.entity->isRemoved())
     return;
+  Projectile::onHitEntity(world, hit);
   float dmg = 8.0f;
   const DamageSource src =
       DamageSource::fromKind(DamageKind::Projectile, getOwner(world), this);
@@ -436,6 +448,7 @@ Snowball::Snowball()
                               itemStack("minecraft:snowball", 1)) {}
 
 void Snowball::onHitEntity(World &world, const EntityHitResult &hit) {
+  Projectile::onHitEntity(world, hit);
   if (hit.entity)
     hit.entity->hurt(world, DamageKind::Projectile, 0.0f);
   discard();
@@ -445,6 +458,7 @@ ThrownEgg::ThrownEgg()
     : ThrowableItemProjectile("minecraft:egg", itemStack("minecraft:egg", 1)) {}
 
 void ThrownEgg::onHitEntity(World &world, const EntityHitResult &hit) {
+  Projectile::onHitEntity(world, hit);
   if (hit.entity)
     hit.entity->hurt(world, DamageKind::Projectile, 0.0f);
   discard();
@@ -471,6 +485,7 @@ void ThrownEnderpearl::onHitBlock(World &world, const BlockHitResult &hit) {
 }
 
 void ThrownEnderpearl::onHitEntity(World &world, const EntityHitResult &hit) {
+  Projectile::onHitEntity(world, hit);
   if (hit.entity)
     hit.entity->hurt(world, DamageKind::Projectile, 0.0f);
   teleportOwnerOnHit(world, position);
@@ -519,7 +534,7 @@ void ThrownExperienceBottle::onHitBlock(World &world,
 
 void ThrownExperienceBottle::onHitEntity(World &world,
                                          const EntityHitResult &hit) {
-  (void)hit;
+  Projectile::onHitEntity(world, hit);
   shatter(world);
 }
 
@@ -536,6 +551,7 @@ void WindCharge::onHitBlock(World &world, const BlockHitResult &hit) {
 }
 
 void WindCharge::onHitEntity(World &world, const EntityHitResult &hit) {
+  Projectile::onHitEntity(world, hit);
   if (hit.entity)
     hit.entity->hurt(world, DamageKind::Projectile, 1.0f);
   explodeAt(world, position);

@@ -2,6 +2,7 @@
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/chunk/local_section_cache.hpp"
 #include "redstone/world/item/item.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/world/loot/loot_table.hpp"
 #include "redstone/world/loot/loot_table_registry.hpp"
 
@@ -281,6 +282,8 @@ void Entity::checkFallDamage(World &world, double ya, bool onGroundNow) {
       const Pos onPos = getOnPosLegacy(world);
       const BlockState onState = world.getBlock(onPos);
       onState.block().fallOn(world, onPos, onState, *this, fallDistance);
+      world.gameEvent(GameEventId::HitGround, position,
+                      GameEventContext::of(this, onState));
     }
     resetFallDistance();
   } else if (ya < 0.0) {
@@ -783,6 +786,9 @@ void Entity::move(World &world, MoverType moverType, Vec3 movement) {
   const float speedFactor = getBlockSpeedFactor(world);
   deltaMovement.x *= speedFactor;
   deltaMovement.z *= speedFactor;
+  // TODO(GameEvent): Step / Swim / Splash / Flap / ElytraGlide / InstrumentPlay /
+  // LightningStrike emitters remain deferred until step-distance sound hooks,
+  // water splash hooks, elytra/goat-horn item use, and lightning bolt entities exist.
 }
 void Entity::moveTowardsClosestSpace(World &world, double x, double y,
                                      double z) {

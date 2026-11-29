@@ -1,6 +1,7 @@
 #include "world/entity/internal.hpp"
 #include "redstone/world/block/random_tick.hpp"
 #include "redstone/world/chunk/local_section_cache.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
@@ -415,6 +416,7 @@ void addExplosionStack(std::vector<ExplosionStack> &stacks,
 void World::explode(Entity *source, Vec3 center, float radius, bool fire,
                     const DamageSource *damageSource) {
   entityManager_->flushAllPendingPushes();
+  gameEvent(GameEventId::Explode, center, GameEventContext::of(source));
   // ServerExplosion.calculateExplodedPositions. The Java HashSet iteration
   // order is deliberately not reproduced (see docs/compatibility.md): positions
   // are deduplicated with a hash set and then sorted, reproducing the previous
@@ -679,7 +681,7 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
 }
 
 void World::explodeTriggerBlock(Entity *source, Vec3 center, float radius) {
-  (void)source;
+  gameEvent(GameEventId::Explode, center, GameEventContext::of(source));
   const int r = static_cast<int>(std::ceil(radius));
   const Pos c{static_cast<int>(std::floor(center.x)),
               static_cast<int>(std::floor(center.y)),

@@ -2,11 +2,15 @@
 
 #include "redstone/world/block/block.hpp"
 #include "redstone/world/block/entity/block_entity.hpp"
+#include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/block/entity/storage_entities.hpp"
 #include "redstone/world/block/property.hpp"
 #include "redstone/world/entity/entity.hpp"
+#include "redstone/world/item/item_use.hpp"
 #include "redstone/world/level/world.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <memory>
 #include <vector>
@@ -495,6 +499,428 @@ void testSculkCatalystAndSpreader() {
   assert(world.gameEventDispatcher().listenerCount() == 0);
 }
 
+void testWirelessRedstoneLeverResonanceToCalibratedSensor() {
+  World world;
+  load5x5Chunks(world, 0, 0);
+
+  for (int x = -2; x <= 14; ++x) {
+    for (int z = -2; z <= 3; ++z) {
+      world.setBlock({x, 63, z}, Blocks::STONE.defaultState(), 3);
+    }
+  }
+
+  const Pos leverPos{0, 64, 0};
+  const Pos sensorPos{3, 64, 0};
+  const Pos amethystPos{3, 64, 1};
+  const Pos calPos{10, 64, 0};
+  const Pos compPos{9, 64, 0};
+  const Pos cakePos{8, 64, 0};
+
+  world.setBlock(
+      leverPos,
+      Blocks::LEVER.defaultState().with("face", "floor").with("facing", "east"),
+      3);
+  world.setBlock(sensorPos, Blocks::SCULK_SENSOR.defaultState(), 3);
+  world.setBlock(amethystPos, Blocks::AMETHYST_BLOCK.defaultState(), 3);
+  // Calibrated sensor faces East -> back is West (compPos).
+  world.setBlock(calPos,
+                 Blocks::CALIBRATED_SCULK_SENSOR.defaultState().with("facing",
+                                                                     "east"),
+                 3);
+  world.setBlock(compPos,
+                 Blocks::COMPARATOR.defaultState().with("facing", "west"), 3);
+  world.setBlock(cakePos, Blocks::CAKE.defaultState().with("bites", "2"), 3);
+  for (int i = 0; i < 4; ++i)
+    world.tick();
+  assert(world.getSignal(compPos, Direction::West) == 10);
+
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 1.5});
+  player->id = world.nextEntityId++;
+  world.addEntity(player);
+
+  BlockUseContext useCtx;
+  useCtx.sourceEntity = player.get();
+  assert(Blocks::LEVER.useWithoutItem(world, leverPos, world.getBlock(leverPos),
+                                      useCtx));
+  assert(world.getBlock(leverPos).getView("powered") == "true");
+
+  // 3 ticks for Lever(0,64,0)->Sensor(3,64,0), then 7 ticks for Amethyst(3,64,1)->Calibrated(10,64,0).
+  for (int i = 0; i < 12; ++i)
+    world.tick();
+
+  assert(world.getBlock(sensorPos).getView("sculk_sensor_phase") == "active");
+  auto calBe = world.getBlockEntity<CalibratedSculkSensorBlockEntity>(calPos);
+  assert(calBe != nullptr);
+  assert(world.getBlock(calPos).getView("sculk_sensor_phase") == "active");
+  assert(calBe->lastVibrationFrequency == 10);
+
+  // Wait for cooldown on both sensors.
+  for (int i = 0; i < 65; ++i)
+    world.tick();
+  assert(world.getBlock(sensorPos).getView("sculk_sensor_phase") == "inactive");
+  assert(world.getBlock(calPos).getView("sculk_sensor_phase") == "inactive");
+
+  // Change comparator input to 14 (CAKE bites=0): Resonate10 must be rejected.
+  world.setBlock(cakePos, Blocks::CAKE.defaultState().with("bites", "0"), 3);
+  for (int i = 0; i < 4; ++i)
+    world.tick();
+  assert(world.getSignal(compPos, Direction::West) == 14);
+
+  assert(Blocks::LEVER.useWithoutItem(world, leverPos, world.getBlock(leverPos),
+                                      useCtx));
+  assert(world.getBlock(leverPos).getView("powered") == "false");
+  for (int i = 0; i < 12; ++i)
+    world.tick();
+
+  assert(world.getBlock(sensorPos).getView("sculk_sensor_phase") == "active");
+  assert(world.getBlock(calPos).getView("sculk_sensor_phase") == "inactive");
+}
+
+void testWoolDampeningBlockPlaceAndDestroyAndOcclusion() {
+  World world;
+  load5x5Chunks(world, 0, 0);
+  world.setBlock({0, 63, 0}, Blocks::STONE.defaultState(), 3);
+  world.setBlock({4, 63, 0}, Blocks::STONE.defaultState(), 3);
+
+  const Pos sensorPos{0, 64, 0};
+  world.setBlock(sensorPos, Blocks::SCULK_SENSOR.defaultState(), 3);
+
+  std::vector<GameEventId> observed;
+  world.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                            const GameEventContext &) {
+    observed.push_back(id);
+  };
+
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{2.5, 64.0, 1.5});
+  player->id = world.nextEntityId++;
+  world.addEntity(player);
+
+  // Placing/destroying wool emits GameEvents with affectedState in #dampens_vibrations,
+  // so SculkSensor suppresses them.
+  const BlockState wool = Blocks::WHITE_WOOL.defaultState();
+  world.setBlock({2, 64, 0}, wool, 3);
+  world.gameEvent(GameEventId::BlockPlace, Pos{2, 64, 0},
+                  GameEventContext::of(player.get(), wool));
+  world.setBlock({2, 64, 0}, Blocks::AIR.defaultState(), 3);
+  world.gameEvent(GameEventId::BlockDestroy, Pos{2, 64, 0},
+                  GameEventContext::of(player.get(), wool));
+
+  for (int i = 0; i < 5; ++i)
+    world.tick();
+  assert(observed.size() == 2);
+  assert(observed[0] == GameEventId::BlockPlace);
+  assert(observed[1] == GameEventId::BlockDestroy);
+  assert(world.getBlock(sensorPos).getView("sculk_sensor_phase") == "inactive");
+
+  // Physical wool block between Lever(4,64,0) and Sensor(0,64,0) occludes vibration.
+  world.setBlock({2, 64, 0}, wool, 3);
+  world.setBlock(
+      {4, 64, 0},
+      Blocks::LEVER.defaultState().with("face", "floor").with("facing", "east"),
+      3);
+  BlockUseContext useCtx;
+  useCtx.sourceEntity = player.get();
+  assert(Blocks::LEVER.useWithoutItem(world, {4, 64, 0},
+                                      world.getBlock({4, 64, 0}), useCtx));
+  for (int i = 0; i < 8; ++i)
+    world.tick();
+  assert(world.getBlock(sensorPos).getView("sculk_sensor_phase") == "inactive");
+}
+
+void testPlayerLeverChainToSculkShrieker() {
+  World world;
+  load5x5Chunks(world, 0, 0);
+  world.setDifficulty(Difficulty::Normal);
+
+  world.setBlock({0, 63, 0}, Blocks::STONE.defaultState(), 3);
+  const Pos leverPos{0, 64, 0};
+  const Pos sensorPos{2, 64, 0};
+  const Pos shriekerPos{5, 64, 0};
+
+  world.setBlock(
+      leverPos,
+      Blocks::LEVER.defaultState().with("face", "floor").with("facing", "east"),
+      3);
+  world.setBlock(sensorPos, Blocks::SCULK_SENSOR.defaultState(), 3);
+  world.setBlock(
+      shriekerPos,
+      Blocks::SCULK_SHRIEKER.defaultState().with("can_summon", "true"), 3);
+
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{5.5, 64.0, 2.5});
+  player->id = world.nextEntityId++;
+  player->creative = false;
+  world.addEntity(player);
+
+  BlockUseContext useCtx;
+  useCtx.sourceEntity = player.get();
+  assert(Blocks::LEVER.useWithoutItem(world, leverPos, world.getBlock(leverPos),
+                                      useCtx));
+
+  // Tick enough for Lever->Sensor (2t) -> TendrilsClicking->Shrieker (3t).
+  for (int i = 0; i < 10; ++i)
+    world.tick();
+
+  assert(world.getBlock(sensorPos).getView("sculk_sensor_phase") == "active");
+  assert(world.getBlock(shriekerPos).getView("shrieking") == "true");
+  assert(player->wardenSpawnTracker.warningLevel == 1);
+
+  for (int i = 0; i < 90; ++i)
+    world.tick();
+  assert(world.getBlock(shriekerPos).getView("shrieking") == "false");
+  assert(player->hasEffect(MobEffectId::Darkness));
+}
+
+void testMobHurtAndDieTriggersCatalystAndSpreader() {
+  World world;
+  load5x5Chunks(world, 0, 0);
+
+  for (int x = -5; x <= 5; ++x) {
+    for (int z = -5; z <= 5; ++z) {
+      world.setBlock({x, 63, z}, Blocks::STONE.defaultState(), 3);
+    }
+  }
+
+  const Pos catPos{0, 64, 0};
+  world.setBlock(catPos, Blocks::SCULK_CATALYST.defaultState(), 3);
+  auto catBe = world.getBlockEntity<SculkCatalystBlockEntity>(catPos);
+  assert(catBe != nullptr);
+
+  auto mob = std::make_shared<TestMob>();
+  mob->id = world.nextEntityId++;
+  mob->setPos({1.5, 64.0, 0.5});
+  world.addEntity(mob);
+
+  bool sawDamage = false;
+  bool sawDie = false;
+  world.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                            const GameEventContext &ctx) {
+    if (id == GameEventId::EntityDamage && ctx.sourceEntity == mob.get())
+      sawDamage = true;
+    if (id == GameEventId::EntityDie && ctx.sourceEntity == mob.get())
+      sawDie = true;
+  };
+
+  assert(mob->hurt(world, DamageKind::Generic, 100.0f));
+  assert(sawDamage);
+  assert(sawDie);
+  assert(mob->wasExperienceConsumed());
+  assert(world.getBlock(catPos).getView("bloom") == "true");
+  assert(catBe->spreader.cursors.size() == 1);
+
+  for (int i = 0; i < 8; ++i)
+    world.tick();
+  assert(world.getBlock(catPos).getView("bloom") == "false");
+
+  for (int i = 0; i < 20; ++i)
+    world.tick();
+  bool sawSculk = false;
+  for (int x = -5; x <= 5; ++x) {
+    for (int z = -5; z <= 5; ++z) {
+      if (world.getBlock({x, 63, z}).is(Blocks::SCULK) ||
+          world.getBlock({x, 64, z}).is(Blocks::SCULK_VEIN)) {
+        sawSculk = true;
+      }
+    }
+  }
+  assert(sawSculk);
+}
+
+void testPhase3GameEventEmittersCoverage() {
+  World world;
+  load5x5Chunks(world, 0, 0);
+
+  std::vector<GameEventId> events;
+  world.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                            const GameEventContext &) {
+    events.push_back(id);
+  };
+  auto hasEvent = [&](GameEventId target) {
+    return std::find(events.begin(), events.end(), target) != events.end();
+  };
+
+  // Floor setup
+  for (int x = -4; x <= 12; ++x) {
+    for (int z = -4; z <= 8; ++z) {
+      world.setBlock({x, 63, z}, Blocks::STONE.defaultState(), 3);
+    }
+  }
+
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5});
+  player->id = world.nextEntityId++;
+  world.addEntity(player);
+  BlockUseContext useCtx;
+  useCtx.sourceEntity = player.get();
+
+  // Button: Activate on use, Deactivate on scheduled tick.
+  events.clear();
+  const Pos btnPos{0, 64, 0};
+  world.setBlock(
+      btnPos,
+      Blocks::STONE_BUTTON.defaultState().with("face", "floor").with("facing",
+                                                                     "east"),
+      3);
+  assert(Blocks::STONE_BUTTON.useWithoutItem(world, btnPos,
+                                             world.getBlock(btnPos), useCtx));
+  assert(hasEvent(GameEventId::BlockActivate));
+  events.clear();
+  for (int i = 0; i < 20; ++i)
+    world.tick();
+  assert(hasEvent(GameEventId::BlockDeactivate));
+
+  // Door, Trapdoor, FenceGate: Open & Close.
+  events.clear();
+  const Pos doorLow{2, 64, 0};
+  world.setBlock(doorLow,
+                 Blocks::OAK_DOOR.defaultState().with("half", "lower"), 3);
+  world.setBlock(doorLow.relative(Direction::Up),
+                 Blocks::OAK_DOOR.defaultState().with("half", "upper"), 3);
+  assert(Blocks::OAK_DOOR.useWithoutItem(world, doorLow,
+                                         world.getBlock(doorLow), useCtx));
+  assert(hasEvent(GameEventId::BlockOpen));
+  events.clear();
+  assert(Blocks::OAK_DOOR.useWithoutItem(world, doorLow,
+                                         world.getBlock(doorLow), useCtx));
+  assert(hasEvent(GameEventId::BlockClose));
+
+  events.clear();
+  const Pos tdPos{3, 64, 0};
+  world.setBlock(tdPos, Blocks::OAK_TRAPDOOR.defaultState(), 3);
+  assert(Blocks::OAK_TRAPDOOR.useWithoutItem(world, tdPos,
+                                             world.getBlock(tdPos), useCtx));
+  assert(hasEvent(GameEventId::BlockOpen));
+  events.clear();
+  assert(Blocks::OAK_TRAPDOOR.useWithoutItem(world, tdPos,
+                                             world.getBlock(tdPos), useCtx));
+  assert(hasEvent(GameEventId::BlockClose));
+
+  events.clear();
+  const Pos fgPos{4, 64, 0};
+  world.setBlock(fgPos, Blocks::OAK_FENCE_GATE.defaultState(), 3);
+  assert(Blocks::OAK_FENCE_GATE.useWithoutItem(world, fgPos,
+                                               world.getBlock(fgPos), useCtx));
+  assert(hasEvent(GameEventId::BlockOpen));
+  events.clear();
+  assert(Blocks::OAK_FENCE_GATE.useWithoutItem(world, fgPos,
+                                               world.getBlock(fgPos), useCtx));
+  assert(hasEvent(GameEventId::BlockClose));
+
+  // NoteBlock: NoteBlockPlay.
+  events.clear();
+  const Pos notePos{5, 64, 0};
+  world.setBlock(notePos, Blocks::NOTE_BLOCK.defaultState(), 3);
+  assert(Blocks::NOTE_BLOCK.useWithoutItem(world, notePos,
+                                           world.getBlock(notePos), useCtx));
+  assert(hasEvent(GameEventId::NoteBlockPlay));
+
+  // Bell: BlockChange.
+  events.clear();
+  const Pos bellPos{6, 64, 0};
+  world.setBlock(bellPos, Blocks::BELL.defaultState(), 3);
+  assert(bellAttemptToRing(world, bellPos, world.getBlock(bellPos),
+                           Direction::North));
+  assert(hasEvent(GameEventId::BlockChange));
+
+  // Piston: Activate, BlockDestroy (pushing into Torch), and Deactivate.
+  events.clear();
+  const Pos pistonPos{0, 64, 3};
+  const Pos powerBlockPos{-1, 64, 3};
+  const Pos torchPos{1, 64, 3};
+  world.setBlock(torchPos, Blocks::TORCH.defaultState(), 3);
+  world.setBlock(pistonPos,
+                 Blocks::PISTON.defaultState().with("facing", "east"), 3);
+  world.setBlock(powerBlockPos, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+  world.tick(); // executes piston extend block event
+  assert(hasEvent(GameEventId::BlockActivate));
+  assert(hasEvent(GameEventId::BlockDestroy));
+  events.clear();
+  world.setBlock(powerBlockPos, Blocks::AIR.defaultState(), 3);
+  world.tick(); // executes piston retract block event
+  assert(hasEvent(GameEventId::BlockDeactivate));
+
+  // Container open / close (Chest).
+  events.clear();
+  const Pos chestPos{8, 64, 0};
+  world.setBlock(chestPos, Blocks::CHEST.defaultState(), 3);
+  containerUpdateOpenCount(world, chestPos, world.getBlock(chestPos), +1);
+  assert(hasEvent(GameEventId::ContainerOpen));
+  events.clear();
+  containerUpdateOpenCount(world, chestPos, world.getBlock(chestPos), -1);
+  assert(hasEvent(GameEventId::ContainerClose));
+
+  // Jukebox play & stop play.
+  events.clear();
+  const Pos jukePos{9, 64, 0};
+  world.setBlock(jukePos, Blocks::JUKEBOX.defaultState(), 3);
+  ItemStack disc = itemStack("minecraft:music_disc_13", 1);
+  BlockUseContext discCtx = useCtx;
+  discCtx.heldItem = &disc;
+  assert(Blocks::JUKEBOX.useItemOn(world, jukePos, world.getBlock(jukePos),
+                                   discCtx));
+  world.tick();
+  assert(hasEvent(GameEventId::JukeboxPlay));
+  events.clear();
+  assert(Blocks::JUKEBOX.useWithoutItem(world, jukePos, world.getBlock(jukePos),
+                                        useCtx));
+  assert(hasEvent(GameEventId::JukeboxStopPlay));
+
+  // Composter + BoneMeal.
+  events.clear();
+  const Pos composterPos{10, 64, 0};
+  world.setBlock(composterPos, Blocks::COMPOSTER.defaultState(), 3);
+  ItemStack seeds = itemStack("minecraft:wheat_seeds", 1);
+  BlockUseContext compCtx = useCtx;
+  compCtx.heldItem = &seeds;
+  assert(Blocks::COMPOSTER.useItemOn(world, composterPos,
+                                     world.getBlock(composterPos), compCtx));
+  assert(hasEvent(GameEventId::BlockChange));
+
+  events.clear();
+  world.setBlock({11, 63, 0}, Blocks::FARMLAND.defaultState(), 3);
+  world.setBlock({11, 64, 0}, Blocks::WHEAT.defaultState(), 3);
+  ItemStack boneMeal = itemStack("minecraft:bone_meal", 1);
+  ItemUseOnParams bmParams;
+  bmParams.clickedPos = {11, 64, 0};
+  bmParams.clickedFace = Direction::Up;
+  bmParams.player = player.get();
+  bmParams.creative = true;
+  const ItemUseResult bmRes = useItemOnBlock(world, boneMeal, bmParams);
+  assert(bmRes.outcome == InteractionOutcome::Success);
+  assert(hasEvent(GameEventId::ItemInteractFinish));
+
+  // TNT PrimeFuse & Explode.
+  events.clear();
+  const Pos tntPos{0, 64, 6};
+  world.setBlock(tntPos, Blocks::TNT.defaultState(), 3);
+  assert(world.primeTntBlock(tntPos));
+  assert(hasEvent(GameEventId::PrimeFuse));
+  events.clear();
+  for (int i = 0; i < 82; ++i)
+    world.tick();
+  assert(hasEvent(GameEventId::Explode));
+
+  // Projectile shoot & land.
+  events.clear();
+  auto arrow = std::make_shared<Arrow>();
+  arrow->id = world.nextEntityId++;
+  arrow->uuid = generateEntityUuid();
+  arrow->setOwner(player.get());
+  arrow->setPos({2.5, 65.5, 6.5});
+  arrow->shoot(world, 0.0, -1.0, 0.0, 1.5f, 0.0f);
+  world.addEntity(arrow);
+  for (int i = 0; i < 5; ++i)
+    world.tick();
+  assert(hasEvent(GameEventId::ProjectileShoot));
+  assert(hasEvent(GameEventId::ProjectileLand));
+
+  // Farmland -> Dirt tick emits BlockChange.
+  events.clear();
+  world.setBlock({3, 63, 6}, Blocks::FARMLAND.defaultState(), 3);
+  world.setBlock({3, 64, 6}, Blocks::STONE.defaultState(), 3);
+  Random rng(1);
+  Blocks::FARMLAND.tick(world, {3, 63, 6}, world.getBlock({3, 63, 6}), rng);
+  assert(hasEvent(GameEventId::BlockChange));
+}
+
 } // namespace
 
 int main() {
@@ -502,5 +928,10 @@ int main() {
   testCalibratedSculkSensorFilteringAndSignal();
   testSculkShriekerAndWardenSpawnTracker();
   testSculkCatalystAndSpreader();
+  testWirelessRedstoneLeverResonanceToCalibratedSensor();
+  testWoolDampeningBlockPlaceAndDestroyAndOcclusion();
+  testPlayerLeverChainToSculkShrieker();
+  testMobHurtAndDieTriggersCatalystAndSpreader();
+  testPhase3GameEventEmittersCoverage();
   return 0;
 }

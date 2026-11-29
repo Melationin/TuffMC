@@ -1,5 +1,6 @@
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/fluid/fluid.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/core/shapes.hpp"
 
 namespace redstone {
@@ -41,6 +42,8 @@ void doorNeighborChanged(World &world, Pos pos, const BlockState &state,
             .with(PropertyKind::Open,
                   signal ? std::uint8_t{1} : std::uint8_t{0});
     world.setBlock(pos, next, 2);
+    world.gameEvent(signal ? GameEventId::BlockOpen : GameEventId::BlockClose,
+                    pos);
   }
 }
 
@@ -72,10 +75,15 @@ void trapdoorNeighborChanged(World &world, Pos pos, const BlockState &state,
     BlockState next =
         state.with(PropertyKind::Powered,
                    signal ? std::uint8_t{1} : std::uint8_t{0});
-    if (openOf(state) != signal)
+    if (openOf(state) != signal) {
       next = next.with(PropertyKind::Open,
                        signal ? std::uint8_t{1} : std::uint8_t{0});
-    world.setBlock(pos, next, 2);
+      world.setBlock(pos, next, 2);
+      world.gameEvent(signal ? GameEventId::BlockOpen : GameEventId::BlockClose,
+                      pos);
+    } else {
+      world.setBlock(pos, next, 2);
+    }
     if (waterloggedOf(next))
       world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
                               Fluids::water().tickDelay());

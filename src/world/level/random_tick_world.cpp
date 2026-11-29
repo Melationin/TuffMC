@@ -195,6 +195,10 @@ public:
   void scheduleTick(Pos pos, const BlockRef &block, int delay) override {
     world_.scheduleTick(pos, block, delay);
   }
+  void gameEvent(GameEventId event, Pos pos,
+                 const GameEventContext &ctx) override {
+    world_.gameEvent(event, pos, ctx);
+  }
   bool hasScheduledTick(Pos pos, const BlockRef &block) const override {
     return world_.hasScheduledTick(pos, block);
   }

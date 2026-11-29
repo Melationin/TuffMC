@@ -304,11 +304,15 @@ int bigDripleafTiltDelay(int tilt) {
 
 void bigDripleafSetTilt(World &world, Pos pos, const BlockState &state,
                         int tilt) {
+  const int previousTilt =
+      static_cast<int>(propertyValue(state, PropertyKind::Tilt, 0));
   world.setBlock(
       pos, state.with(PropertyKind::Tilt, static_cast<std::uint8_t>(tilt)), 2);
-  // TODO: `tilt.causesVibration() && tilt != previousTilt` 时的
-  // `GameEvent.BLOCK_CHANGE`（Batch 6）；`playTiltSound` /
-  // `playSound(BIG_DRIPLEAF_TILT_UP|DOWN)`（Batch 11）。
+  // `Tilt.UNSTABLE` (1) has `causesVibration == false` in 26.1 `Tilt.java`.
+  if (tilt != 1 && tilt != previousTilt) {
+    world.gameEvent(GameEventId::BlockChange, pos);
+  }
+  // TODO: `playTiltSound` / `playSound(BIG_DRIPLEAF_TILT_UP|DOWN)`（Batch 11）。
 }
 
 void bigDripleafTick(World &world, Pos pos, const BlockState &state, Random &) {

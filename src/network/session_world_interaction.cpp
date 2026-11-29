@@ -4,6 +4,7 @@
 #include "redstone/world/entity/mob/villager.hpp"
 #include "redstone/world/item/enchantment.hpp"
 #include "redstone/world/item/item_wire_codec.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 
 namespace redstone::net {
 
@@ -147,6 +148,10 @@ void Session::playerAction(Reader &in) {
       // ServerPlayerGameMode.destroyBlock -> Level.removeBlock(pos, false):
       // creative breaking keeps the water of a waterlogged host.
       const bool removed = world_->removeBlock(targetPos);
+      if (removed && !old.isAir()) {
+        world_->gameEvent(GameEventId::BlockDestroy, targetPos,
+                          GameEventContext::of(playerEntity_.get(), old));
+      }
       if (survival && removed && !old.isAir()) {
         ItemStack held = currentHeld();
         if (blockCanHarvestWithTool(old, held)) {
@@ -348,6 +353,7 @@ void Session::useItemOn(Reader &in) {
     useCtx.creative = creativeMode;
     useCtx.heldItem = held.empty() ? nullptr : &held;
     useCtx.consumeHeldItem = &consumeHeld;
+    useCtx.sourceEntity = playerEntity_.get();
     useCtx.userData = this;
     useCtx.openContainer = [](void *ud, Pos p, const BlockState &s) {
       static_cast<Session *>(ud)->openContainerScreen(p, s);
@@ -404,6 +410,7 @@ void Session::useItemOn(Reader &in) {
       placeCtx.sneaking = sneaking_;
       placeCtx.replacingClickedOnBlock = clickedReplaceable;
       placeCtx.heldItem = &held;
+      placeCtx.sourceEntity = playerEntity_.get();
       const Block &placeBlock = blockByName(placeBlockId);
       auto placedState = placeBlock.getStateForPlacement(*world_, placeCtx);
       bool valid = placedState.has_value() &&
@@ -433,6 +440,8 @@ void Session::useItemOn(Reader &in) {
           state = applyItemBlockStateComponent(held, state);
           world_->setBlock(target, state, 11);
           state.block().setPlacedBy(*world_, target, state);
+          world_->gameEvent(GameEventId::BlockPlace, target,
+                            GameEventContext::of(playerEntity_.get(), state));
           if (held.components && !held.components->empty() &&
               isContainerBlockEntityType(blockEntityTypeForBlock(state))) {
             ensureContainerBlockEntity(*world_, target, state);

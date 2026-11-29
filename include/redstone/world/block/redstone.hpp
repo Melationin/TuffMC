@@ -50,8 +50,10 @@ bool comparatorUse(World &world, Pos pos, const BlockState &state);
 
 // 拉杆、按钮、压力板与标靶辅助函数。
 bool leverCanAttach(World &world, Pos pos, const BlockState &state);
-bool leverUse(World &world, Pos pos, const BlockState &state);
-bool buttonUse(World &world, Pos pos, const BlockState &state);
+bool leverUse(World &world, Pos pos, const BlockState &state,
+              Entity *source = nullptr);
+bool buttonUse(World &world, Pos pos, const BlockState &state,
+               Entity *source = nullptr);
 bool pressurePlateCanSurvive(World &world, Pos pos);
 void targetHit(World &world, Pos pos, const BlockState &state, int power,
                int duration = 8);

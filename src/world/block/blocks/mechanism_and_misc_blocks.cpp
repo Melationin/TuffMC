@@ -11,6 +11,7 @@
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/item/item_stack.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/world/level/portal.hpp"
 
 #include <algorithm>
@@ -64,6 +65,14 @@ template <bool (*Fn)(World &, Pos, const BlockState &), bool ForceTrue = true>
 bool useWithoutItemWrap(World &world, Pos pos, const BlockState &state,
                         const BlockUseContext &) {
   const bool ok = Fn(world, pos, state);
+  return ForceTrue ? true : ok;
+}
+
+template <bool (*Fn)(World &, Pos, const BlockState &, Entity *),
+          bool ForceTrue = true>
+bool useWithoutItemSourceWrap(World &world, Pos pos, const BlockState &state,
+                              const BlockUseContext &ctx) {
+  const bool ok = Fn(world, pos, state, ctx.sourceEntity);
   return ForceTrue ? true : ok;
 }
 
@@ -201,8 +210,10 @@ void noteBlockNeighborChanged(World &world, Pos p, const BlockState &state,
   const bool signal = world.hasNeighborSignal(p);
   const bool powered = poweredOf(state);
   if (signal != powered) {
-    if (signal && world.getBlock(p.relative(Direction::Up)).isAir())
+    if (signal && world.getBlock(p.relative(Direction::Up)).isAir()) {
       world.blockEvent(p, state.block(), 0, 0);
+      world.gameEvent(GameEventId::NoteBlockPlay, p);
+    }
     world.setBlock(
         p,
         state.with(PropertyKind::Powered,
@@ -309,11 +320,27 @@ void lightningRodTick(World &world, Pos pos, const BlockState &state,
   world.updateNeighborsAt(pos.relative(front), state.block());
 }
 
+void emitTripwireHookState(World &world, Pos pos, bool attached, bool powered,
+                           bool wasAttached, bool wasPowered) {
+  if (powered && !wasPowered) {
+    world.gameEvent(GameEventId::BlockActivate, pos);
+  } else if (!powered && wasPowered) {
+    world.gameEvent(GameEventId::BlockDeactivate, pos);
+  } else if (attached && !wasAttached) {
+    world.gameEvent(GameEventId::BlockAttach, pos);
+  } else if (!attached && wasAttached) {
+    world.gameEvent(GameEventId::BlockDetach, pos);
+  }
+  // TODO(Batch 11): `playSound`（`TRIPWIRE_CLICK_ON|OFF` / `TRIPWIRE_ATTACH|DETACH`）。
+}
+
 void tripWireHookCalculateState(World &world, Pos pos,
                                 const BlockState &state) {
   const Direction direction = directionOf(state);
   const bool wasAttached =
       propertyValue(state, PropertyKind::Attached, 0) != 0;
+  const bool wasPowered =
+      propertyValue(state, PropertyKind::Powered, 0) != 0;
   const Block &block = state.block();
   bool attached = true;
   bool powered = false;
@@ -373,10 +400,10 @@ void tripWireHookCalculateState(World &world, Pos pos,
         notifyNeighbors(pos, direction);
       return;
     }
-    // TODO: `emitState` 的 `playSound` / `GameEvent`（Batch 6 / Batch 11）。
+    emitTripwireHookState(world, testPos, attached, powered, wasAttached,
+                          wasPowered);
   }
-  // TODO: `emitState` 的 `playSound` / `GameEvent`（Batch 6 / Batch 11）；
-  // `TRIPWIRE_DETACH` 的 `level.getRandom().nextFloat()` 音高也不消耗随机数。
+  emitTripwireHookState(world, pos, attached, powered, wasAttached, wasPowered);
   world.setBlock(pos,
                  newState.with(PropertyKind::Facing,
                                static_cast<std::uint8_t>(direction)),
@@ -422,10 +449,11 @@ bool composterUseItemOn(World &world, Pos pos, const BlockState &state,
     const float chance = composterChance(ctx.heldItem->id());
     if ((level == 0 && chance > 0.0f) || world.random.nextDouble() < chance) {
       const int nextLevel = level + 1;
-      world.setBlock(
-          pos,
-          state.with(PropertyKind::Level, static_cast<std::uint8_t>(nextLevel)),
-          3);
+      const BlockState newState = state.with(
+          PropertyKind::Level, static_cast<std::uint8_t>(nextLevel));
+      world.setBlock(pos, newState, 3);
+      world.gameEvent(GameEventId::BlockChange, pos,
+                      GameEventContext::of(ctx.sourceEntity, newState));
       if (nextLevel == 7)
         world.scheduleTick(pos, Blocks::COMPOSTER, 20);
     }
@@ -476,19 +504,26 @@ bool daylightDetectorUseWithoutItem(World &world, Pos pos,
 }
 
 bool noteBlockUseWithoutItem(World &world, Pos pos, const BlockState &state,
-                             const BlockUseContext &) {
+                             const BlockUseContext &ctx) {
   const std::uint8_t nextNote = static_cast<std::uint8_t>(
       (propertyValue(state, PropertyKind::Note, 0) + 1) % 25);
   world.setBlock(pos, state.with(PropertyKind::Note, nextNote), 3);
-  if (world.getBlock(pos.relative(Direction::Up)).isAir())
+  if (world.getBlock(pos.relative(Direction::Up)).isAir()) {
     world.blockEvent(pos, state.name(), 0, 0);
+    world.gameEvent(GameEventId::NoteBlockPlay, pos,
+                    GameEventContext::of(ctx.sourceEntity));
+  }
   return true;
 }
 
 bool composterUseWithoutItem(World &world, Pos pos, const BlockState &state,
-                             const BlockUseContext &) {
+                             const BlockUseContext &ctx) {
   if (propertyValue(state, PropertyKind::Level, 0) == 8) {
-    world.setBlock(pos, state.with(PropertyKind::Level, std::uint8_t{0}), 3);
+    const BlockState newState =
+        state.with(PropertyKind::Level, std::uint8_t{0});
+    world.setBlock(pos, newState, 3);
+    world.gameEvent(GameEventId::BlockChange, pos,
+                    GameEventContext::of(ctx.sourceEntity, newState));
     world.spawnItemAt({pos.x + 0.5, pos.y + 1.01, pos.z + 0.5},
                       "minecraft:bone_meal", 1);
     return true;
@@ -889,7 +924,7 @@ void bindMechanismAndMiscInteractions(Block &block,
        }},
       {&Blocks::LEVER,
        [](Block &, BlockInteractionBehaviours &ib) {
-         ib.useWithoutItem = &useWithoutItemWrap<leverUse>;
+         ib.useWithoutItem = &useWithoutItemSourceWrap<leverUse>;
          ib.getStateForPlacement = &faceAttachedGetStateForPlacement;
          ib.canSurvive = &leverCanAttach;
        }},
@@ -960,7 +995,7 @@ void bindMechanismAndMiscInteractions(Block &block,
       buildBinderMap(std::span<const BlockInteractionEntry>(kEntries));
   if (!bindFromMap(kMap, block, i)) {
     if (block.isButton()) {
-      i.useWithoutItem = &useWithoutItemWrap<buttonUse>;
+      i.useWithoutItem = &useWithoutItemSourceWrap<buttonUse>;
       i.getStateForPlacement = &faceAttachedGetStateForPlacement;
       i.canSurvive = &leverCanAttach;
     } else if (block.isPressurePlate()) {

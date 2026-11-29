@@ -1,5 +1,6 @@
 #include "world/block/redstone/internal.hpp"
 #include "redstone/world/entity/entity.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/core/shapes.hpp"
 
 #include <algorithm>
@@ -77,6 +78,11 @@ void pressurePlateApplySignal(World &world, Pos pos, const BlockState &state,
                               signal > 0 ? std::uint8_t{1} : std::uint8_t{0});
     world.setBlock(pos, next, 2);
     pressurePlateUpdateNeighbours(world, pos, next);
+    if (oldSignal == 0 && signal > 0) {
+      world.gameEvent(GameEventId::BlockActivate, pos);
+    } else if (oldSignal > 0 && signal == 0) {
+      world.gameEvent(GameEventId::BlockDeactivate, pos);
+    }
   }
   if (signal > 0)
     world.scheduleTick(pos, state.block(), pressurePlatePressedTime(state));
@@ -91,7 +97,7 @@ bool leverCanAttach(World &world, Pos pos, const BlockState &state) {
                     SupportType::Full);
 }
 
-bool leverUse(World &world, Pos pos, const BlockState &state) {
+bool leverUse(World &world, Pos pos, const BlockState &state, Entity *source) {
   if (!state.is(Blocks::LEVER))
     return false;
   const BlockState next =
@@ -99,18 +105,23 @@ bool leverUse(World &world, Pos pos, const BlockState &state) {
                  poweredOf(state) ? std::uint8_t{0} : std::uint8_t{1});
   world.setBlock(pos, next, 3);
   faceAttachedUpdateNeighbours(world, pos, next);
-  // TODO: lever sound and game event.
+  world.gameEvent(poweredOf(next) ? GameEventId::BlockActivate
+                                  : GameEventId::BlockDeactivate,
+                  pos, GameEventContext::of(source));
+  // TODO(Batch 11): lever sound.
   return true;
 }
 
-bool buttonUse(World &world, Pos pos, const BlockState &state) {
+bool buttonUse(World &world, Pos pos, const BlockState &state, Entity *source) {
   if (!state.block().isButton() || poweredOf(state))
     return false;
   const BlockState next = state.with(PropertyKind::Powered, std::uint8_t{1});
   world.setBlock(pos, next, 3);
   faceAttachedUpdateNeighbours(world, pos, next);
   world.scheduleTick(pos, next.block(), buttonPressedTime(next));
-  // TODO: button sound and game event.
+  world.gameEvent(GameEventId::BlockActivate, pos,
+                  GameEventContext::of(source));
+  // TODO(Batch 11): button sound.
   return true;
 }
 
@@ -180,7 +191,8 @@ void buttonTick(World &world, Pos pos, const BlockState &state, Random &) {
   const BlockState next = state.with(PropertyKind::Powered, std::uint8_t{0});
   world.setBlock(pos, next, 3);
   faceAttachedUpdateNeighbours(world, pos, next);
-  // TODO: button sound and game event.
+  world.gameEvent(GameEventId::BlockDeactivate, pos);
+  // TODO(Batch 11): button sound.
 }
 
 void targetOnPlace(World &world, Pos pos, const BlockState &state,

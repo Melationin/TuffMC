@@ -7,6 +7,7 @@
 #include "redstone/world/fluid/fluid_flow.hpp"
 #include "redstone/world/item/item_tags.hpp"
 #include "redstone/world/block/random_tick.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/world/level/portal.hpp"
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/levelgen/feature.hpp"
@@ -462,6 +463,8 @@ ItemUseResult axeUseOn(World &world, const Item &, ItemStack &stack,
   if (!next)
     return result;
   world.setBlock(pos, *next, 11);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(params.player, *next));
   hurtItemOne(stack, params.creative, &world.random);
   result.outcome = InteractionOutcome::Success;
   result.updatedBlocks.push_back(pos);
@@ -491,6 +494,8 @@ ItemUseResult shovelUseOn(World &world, const Item &, ItemStack &stack,
   if (!updated)
     return result;
   world.setBlock(pos, *updated, 11);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(params.player, *updated));
   hurtItemOne(stack, params.creative, &world.random);
   result.outcome = InteractionOutcome::Success;
   result.updatedBlocks.push_back(pos);
@@ -520,6 +525,8 @@ ItemUseResult hoeUseOn(World &world, const Item &, ItemStack &stack,
   if (!updated)
     return result;
   world.setBlock(pos, *updated, 11);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(params.player, *updated));
   if (droppedItem) {
     const Pos rel = pos.relative(params.clickedFace);
     world.spawnItemAt({rel.x + 0.5, rel.y + 0.5, rel.z + 0.5},
@@ -539,6 +546,8 @@ ItemUseResult honeycombUseOn(World &world, const Item &, ItemStack &stack,
   if (!waxed)
     return result;
   world.setBlock(pos, *waxed, 11);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(params.player, *waxed));
   shrinkOne(stack, params.creative);
   result.outcome = InteractionOutcome::Success;
   result.updatedBlocks.push_back(pos);
@@ -559,6 +568,8 @@ ItemUseResult flameUseOn(World &world, const Item &, ItemStack &stack,
   };
   if (canLightFlameTarget(clickedState)) {
     world.setBlock(pos, clickedState.with("lit", "true"), 11);
+    world.gameEvent(GameEventId::BlockChange, pos,
+                    GameEventContext::of(params.player));
     spend();
     result.outcome = InteractionOutcome::Success;
     result.updatedBlocks.push_back(pos);
@@ -585,6 +596,8 @@ ItemUseResult flameUseOn(World &world, const Item &, ItemStack &stack,
                    soul ? Blocks::SOUL_FIRE.defaultState()
                         : Blocks::FIRE.defaultState(),
                    11);
+    world.gameEvent(GameEventId::BlockPlace, IsFlint ? pos : rel,
+                    GameEventContext::of(params.player));
     spend();
     result.outcome = InteractionOutcome::Success;
     result.placedPos = rel;
@@ -601,9 +614,12 @@ ItemUseResult boneMealUseOn(World &world, const Item &, ItemStack &stack,
   ItemUseResult result;
   const Pos pos = params.clickedPos;
   if (growCrop(world, pos)) {
-    // TODO(Batch 6 / GameEvent)：`boneMealStack.causeUseVibration(context.getPlayer(),
-    // GameEvent.ITEM_INTERACT_FINISH)`（`BoneMealItem.java:44`）需要 GameEvent
-    // 注册表与振动系统，属 Batch 6。此处保留位置，不伪造调用。
+    if (params.player) {
+      world.gameEvent(GameEventId::ItemInteractFinish, params.player->position,
+                      GameEventContext::of(params.player));
+    } else {
+      world.gameEvent(GameEventId::ItemInteractFinish, pos);
+    }
     // TODO(Batch 11 / levelEvent)：`level.levelEvent(1505, pos, 15)`
     //（`BoneMealItem.java:45`）是纯表现层事件，属 Batch 11。
     shrinkOne(stack, params.creative);
@@ -618,7 +634,12 @@ ItemUseResult boneMealUseOn(World &world, const Item &, ItemStack &stack,
   const Pos relative = pos.relative(params.clickedFace);
   if (faceSturdy(world, pos, clickedState, params.clickedFace) &&
       growWaterPlant(world, relative, params.clickedFace)) {
-    // TODO(Batch 6 / GameEvent)：同上（`BoneMealItem.java:55`）。
+    if (params.player) {
+      world.gameEvent(GameEventId::ItemInteractFinish, params.player->position,
+                      GameEventContext::of(params.player));
+    } else {
+      world.gameEvent(GameEventId::ItemInteractFinish, relative);
+    }
     // TODO(Batch 11 / levelEvent)：`level.levelEvent(1505, relative, 15)`
     //（`BoneMealItem.java:56`）。
     shrinkOne(stack, params.creative);
@@ -637,6 +658,11 @@ ItemUseResult minecartUseOn(World &world, const Item &item, ItemStack &stack,
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
+  world.gameEvent(
+      GameEventId::EntityPlace, params.clickedPos,
+      GameEventContext::of(
+          params.player,
+          world.getBlock(params.clickedPos.relative(Direction::Down))));
   shrinkOne(stack, params.creative);
   result.outcome = InteractionOutcome::Success;
   return result;
@@ -681,6 +707,8 @@ ItemUseResult armorStandUseOn(World &world, const Item &, ItemStack &stack,
   stand->yaw = snapYaw;
   stand->pitch = 0.0f;
   world.addEntity(std::move(stand));
+  world.gameEvent(GameEventId::EntityPlace, spawnPos,
+                  GameEventContext::of(params.player));
   shrinkOne(stack, params.creative);
   result.outcome = InteractionOutcome::Success;
   result.placedPos = placePos;
@@ -705,7 +733,10 @@ ItemUseResult itemFrameUseOn(World &world, const Item &, ItemStack &stack,
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
+  const Vec3 framePos = frame->position;
   world.addEntity(std::move(frame));
+  world.gameEvent(GameEventId::EntityPlace, framePos,
+                  GameEventContext::of(params.player));
   shrinkOne(stack, params.creative);
   result.outcome = InteractionOutcome::Success;
   result.placedPos = attachPos;
@@ -738,6 +769,8 @@ ItemUseResult endCrystalUseOn(World &world, const Item &, ItemStack &stack,
   crystal->showBottom = false;
   crystal->syncDataFields();
   world.addEntity(std::move(crystal));
+  world.gameEvent(GameEventId::EntityPlace, above,
+                  GameEventContext::of(params.player));
   shrinkOne(stack, params.creative);
   result.outcome = InteractionOutcome::Success;
   result.placedPos = above;
@@ -766,6 +799,8 @@ ItemUseResult solidBucketUseOn(World &world, const Item &item, ItemStack &stack,
     return result;
   }
   world.setBlock(target, block->defaultState(), 11);
+  world.gameEvent(GameEventId::FluidPlace, target,
+                  GameEventContext::of(params.player));
   consumeOrGiveRemainder(world, stack, params.player, params.creative,
                          "minecraft:bucket");
   result.outcome = InteractionOutcome::Success;
@@ -791,6 +826,8 @@ ItemUseResult boatUse(World &world, const Item &item, ItemStack &stack,
     return result;
   }
   world.addEntity(std::move(boat));
+  world.gameEvent(GameEventId::EntityPlace, hit.location,
+                  GameEventContext::of(params.player));
   shrinkOne(stack, params.creative);
   result.outcome = InteractionOutcome::Success;
   return result;
@@ -819,6 +856,8 @@ ItemUseResult placeOnWaterBlockUse(World &world, const Item &item,
   const BlockState placed =
       applyItemBlockStateComponent(stack, block->defaultState());
   world.setBlock(placePos, placed, 11);
+  world.gameEvent(GameEventId::BlockPlace, placePos,
+                  GameEventContext::of(params.player, placed));
   shrinkOne(stack, params.creative);
   result.outcome = InteractionOutcome::Success;
   result.placedPos = placePos;
@@ -902,6 +941,8 @@ ItemUseResult emptyBucketUse(World &world, const Item &, ItemStack &stack,
   }
   if (taken.empty())
     return result;
+  world.gameEvent(GameEventId::FluidPickup, hit.pos,
+                  GameEventContext::of(params.player));
   const ItemStack filled = itemStack(taken, 1);
   if (params.creative) {
     if (params.creativeGiveItem)
@@ -964,6 +1005,10 @@ bool tryPlaceFluidBucket(World &world, const ItemUseParams &params,
     return ok;
   };
   const bool emptied = tryEmpty(tryEmpty, initialPos, true);
+  if (emptied) {
+    world.gameEvent(GameEventId::FluidPlace, outPlacedPos,
+                    GameEventContext::of(params.player));
+  }
   if (std::find(result.updatedBlocks.begin(), result.updatedBlocks.end(),
                 hit.pos) == result.updatedBlocks.end()) {
     result.updatedBlocks.push_back(hit.pos);
@@ -1074,6 +1119,8 @@ ItemUseResult spawnEggUseOn(World &world, const Item &item, ItemStack &stack,
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
+  world.gameEvent(GameEventId::EntityPlace, target,
+                  GameEventContext::of(params.player));
   result.outcome = InteractionOutcome::Success;
   result.placedPos = target;
   return result;
@@ -1107,6 +1154,8 @@ ItemUseResult spawnEggUse(World &world, const Item &item, ItemStack &stack,
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
+  world.gameEvent(GameEventId::EntityPlace, hit.pos,
+                  GameEventContext::of(params.player));
   result.outcome = InteractionOutcome::Success;
   result.placedPos = hit.pos;
   return result;
@@ -1194,8 +1243,11 @@ ItemUseResult mobBucketUse(World &world, const Item &item, ItemStack &stack,
 
 ItemUseResult milkBucketUse(World &world, const Item &, ItemStack &stack,
                             const ItemUseParams &params) {
-  if (params.player)
+  if (params.player) {
     params.player->removeAllEffects();
+    world.gameEvent(GameEventId::Drink, params.player->position,
+                    GameEventContext::of(params.player));
+  }
   consumeOrGiveRemainder(world, stack, params.player, params.creative,
                          "minecraft:bucket");
   ItemUseResult result;
@@ -1211,6 +1263,8 @@ ItemUseResult potionUse(World &world, const Item &, ItemStack &stack,
       applyPotionEffects(world, *params.player, effects, params.player,
                          params.player, 1.0);
     }
+    world.gameEvent(GameEventId::Drink, params.player->position,
+                    GameEventContext::of(params.player));
   }
   consumeOrGiveRemainder(world, stack, params.player, params.creative,
                          "minecraft:glass_bottle");
@@ -1303,6 +1357,8 @@ ItemUseResult shearsUseOn(World &world, const Item &, ItemStack &stack,
       pos, Blocks::CARVED_PUMPKIN.defaultState().with("facing",
                                                       directionName(facing)),
       11);
+  world.gameEvent(GameEventId::Shear, pos,
+                  GameEventContext::of(params.player));
   const Pos step = Pos{}.relative(facing);
   const Vec3 dropPos{pos.x + 0.5 + step.x * 0.65, pos.y + 0.1,
                      pos.z + 0.5 + step.z * 0.65};
@@ -1319,7 +1375,7 @@ ItemUseResult shearsUseOn(World &world, const Item &, ItemStack &stack,
 }
 
 ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
-                                         ItemStack &stack, ServerPlayer &,
+                                         ItemStack &stack, ServerPlayer &player,
                                          LivingEntity &target, bool creative) {
   ItemUseResult result;
   if (auto *sheep = dynamic_cast<Sheep *>(&target)) {
@@ -1341,6 +1397,8 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
             }
           });
       sheep->setSheared(true);
+      world.gameEvent(GameEventId::Shear, sheep->position,
+                      GameEventContext::of(&player));
       hurtItemOne(stack, creative, &world.random);
       result.outcome = InteractionOutcome::Success;
     }
@@ -1354,6 +1412,8 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
                               drop);
           });
       golem->setPumpkin(false);
+      world.gameEvent(GameEventId::Shear, golem->position,
+                      GameEventContext::of(&player));
       hurtItemOne(stack, creative, &world.random);
       result.outcome = InteractionOutcome::Success;
     }
@@ -1719,6 +1779,8 @@ void applyChorusFruitTeleport(World &world, ServerPlayer &player) {
       const Vec3 prevPos = player.position;
       player.setPos({xx, y, zz});
       world.synchronizeEntityAfterMove(player, prevPos);
+      world.gameEvent(GameEventId::Teleport, prevPos,
+                      GameEventContext::of(&player));
       player.resetFallDistance();
       world.broadcastEntityEvent(player, 46);
       break;
@@ -2065,6 +2127,11 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
       }
     }
     applyUseCooldown(*item, player);
+    const GameEventId foodEvent =
+        (item == &Items::MILK_BUCKET || item == &Items::HONEY_BOTTLE)
+            ? GameEventId::Drink
+            : GameEventId::Eat;
+    world.gameEvent(foodEvent, player->position, GameEventContext::of(player));
   }
   consumeOrGiveRemainder(world, stack, player, creative,
                          item->useRemainderItem());

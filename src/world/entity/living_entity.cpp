@@ -5,6 +5,7 @@
 
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/item/enchantment.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/world/level/spawning/spawn_placement.hpp"
 #include "redstone/world/loot/loot_table.hpp"
 #include "redstone/world/loot/loot_table_registry.hpp"
@@ -922,6 +923,8 @@ void LivingEntity::die(World &world, const DamageSource &source) {
   // Charged Creeper skull drops (`minecraft:charged_creeper/*`, requires tracking
   // explosion source as a powered Creeper before `canDropMobsSkull` + drop).
   if (!isRemoved()) {
+    world.gameEvent(GameEventId::EntityDie, position,
+                    GameEventContext::of(this));
     dropAllDeathLoot(world, source);
     if (hasEffect(MobEffectId::Oozing) && !dynamic_cast<const Slime *>(this)) {
       const int maxCramming = world.rules.maxEntityCramming;
@@ -1624,14 +1627,16 @@ float LivingEntity::getDamageAfterMagicAbsorb(const DamageSource &source,
 
 void LivingEntity::actuallyHurt(World &world, const DamageSource &source,
                                 float damage) {
-  (void)world;
   damage = getDamageAfterArmorAbsorb(source, damage);
   damage = getDamageAfterMagicAbsorb(source, damage);
   const float beforeAbsorb = damage;
   damage = std::max(damage - absorptionAmount_, 0.0f);
   setAbsorptionAmount(absorptionAmount_ - (beforeAbsorb - damage));
-  if (damage > 0.0f)
+  if (damage > 0.0f) {
     setHealth(health() - damage);
+    world.gameEvent(GameEventId::EntityDamage, position,
+                    GameEventContext::of(this));
+  }
 }
 
 void LivingEntity::knockback(World &world, double power, double xd, double zd) {

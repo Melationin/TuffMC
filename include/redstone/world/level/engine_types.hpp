@@ -627,6 +627,8 @@ struct ExplosionHitContext {
   void (*onDrop)(void *userData, Pos pos, const ItemStack &stack) = nullptr;
 };
 
+class Entity;
+
 // `Block::useItemOn` / `Block::useWithoutItem` 玩家交互上下文：通过回调解耦容器界面打开与睡眠逻辑，
 // 使 `world/block` 层不依赖 `network/session`。
 struct BlockUseContext {
@@ -641,6 +643,7 @@ struct BlockUseContext {
   bool creative = true;
   const ItemStack *heldItem = nullptr;
   bool *consumeHeldItem = nullptr;
+  Entity *sourceEntity = nullptr;
   void *userData = nullptr;
   void (*openContainer)(void *userData, Pos pos,
                         const BlockState &state) = nullptr;
@@ -661,6 +664,7 @@ struct BlockPlaceContext {
   bool sneaking = false;
   bool replacingClickedOnBlock = false;
   const ItemStack *heldItem = nullptr;
+  Entity *sourceEntity = nullptr;
 };
 
 // 对应原版 `Direction.orderedByNearest`：按偏航/俯仰角计算视线向量分量大小排序的 6 个方向。

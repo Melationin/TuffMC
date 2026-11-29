@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
@@ -1740,6 +1741,7 @@ bool World::primeTntBlock(Pos pos) {
   if (!rules.tntExplodes)
     return false;
   spawnPrimedTnt({pos.x + 0.5, double(pos.y), pos.z + 0.5}, 80);
+  gameEvent(GameEventId::PrimeFuse, pos);
   setBlock(pos, airState(), 3);
   return true;
 }

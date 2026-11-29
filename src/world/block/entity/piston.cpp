@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include "redstone/world/level/block_entity_tickers.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
 namespace redstone {
@@ -320,8 +321,8 @@ bool moveBlocks(World &w, Pos p, Direction f, bool extending, bool stickyBase) {
     auto s = w.getBlock(*it);
     destroyedUpdates.push_back(s);
     w.dropBlockLoot(*it, s);
-    // TODO: destruction game event.
     w.setBlock(*it, airState(), 18);
+    w.gameEvent(GameEventId::BlockDestroy, *it, GameEventContext::of(s));
   }
   for (int i = static_cast<int>(push.size()) - 1; i >= 0; --i) {
     auto s = w.getBlock(push[i]);
@@ -405,6 +406,7 @@ bool pistonBlockEvent(World &w, Pos p, const BlockState &s, int type,
     if (!moveBlocks(w, p, f, true, isSticky))
       return false;
     w.setBlock(p, extended, 67);
+    w.gameEvent(GameEventId::BlockActivate, p, GameEventContext::of(extended));
   } else if (type == 1 || type == 2) {
     auto arm = p.relative(f);
     finalTick(w, entityAt(w, arm));
@@ -436,8 +438,9 @@ bool pistonBlockEvent(World &w, Pos p, const BlockState &s, int type,
         moveBlocks(w, p, f, false, true);
     } else
       w.setBlock(arm, airState(), 3);
+    w.gameEvent(GameEventId::BlockDeactivate, p, GameEventContext::of(m));
   }
-  // TODO: piston sounds and block activation/deactivation game events.
+  // TODO(Batch 11): piston sounds.
   return true;
 }
 namespace {

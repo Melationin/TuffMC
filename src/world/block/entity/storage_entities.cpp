@@ -4,6 +4,7 @@
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_tags.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/world/level/world.hpp"
 #include "redstone/world/level/world_observers.hpp"
 #include "storage_entities_detail.hpp"
@@ -1122,7 +1123,8 @@ bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
     return false;
   const Direction dir = direction.value_or(directionOf(state));
   bell->onHit(world, pos, state, dir);
-  // TODO(Batch 6 / Batch 11): sound Events.BELL_BLOCK & gameEvent BLOCK_CHANGE.
+  world.gameEvent(GameEventId::BlockChange, pos);
+  // TODO(Batch 11): sound Events.BELL_BLOCK.
   return true;
 }
 
@@ -1136,6 +1138,11 @@ void enderChestUpdateOpenCount(World &world, Pos pos, const BlockState &,
   if (ec->openCount != previous) {
     // TODO: hook into per-player EnderChestContainer UI when implemented.
     world.blockEvent(pos, Blocks::ENDER_CHEST, 1, ec->openCount);
+    if (previous == 0 && ec->openCount > 0) {
+      world.gameEvent(GameEventId::ContainerOpen, pos);
+    } else if (previous > 0 && ec->openCount == 0) {
+      world.gameEvent(GameEventId::ContainerClose, pos);
+    }
   }
 }
 
@@ -1404,8 +1411,16 @@ void jukeboxTickServer(World &world, Pos pos, const BlockState &state,
   auto &jukebox = static_cast<JukeboxBlockEntity &>(be);
   if (propertyValue(state, PropertyKind::HasRecord, 0) == 0)
     return;
-  if (jukebox.tickSong())
+  if (!jukebox.isPlaying())
+    return;
+  const std::int64_t tickBefore = jukebox.ticksSinceSongStarted;
+  if (jukebox.tickSong()) {
+    world.gameEvent(GameEventId::JukeboxStopPlay, pos,
+                    GameEventContext::of(state));
     storageSetChanged(world, pos, BlockEntityType::Jukebox);
+  } else if (tickBefore % 20 == 0) {
+    world.gameEvent(GameEventId::JukeboxPlay, pos, GameEventContext::of(state));
+  }
 }
 
 // 推进 `BellBlockEntity.tick` 摇铃计时。
@@ -1563,10 +1578,12 @@ bool signUseItemOn(World &world, Pos pos, const BlockState &state,
   if (!changed)
     return false;
   storageSetChanged(world, pos, sign->type);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(ctx.sourceEntity, state));
   if (ctx.consumeHeldItem)
     *ctx.consumeHeldItem = true;
-  // TODO(Batch 6/11)：`GameEvent.BLOCK_CHANGE` 与
-  // `WAXED_SIGN_INTERACT_FAIL` / `GLOW_INK_SAC_USE` / `DYE_USE` / `INK_SAC_USE` 音效。
+  // TODO(Batch 11)：`WAXED_SIGN_INTERACT_FAIL` / `GLOW_INK_SAC_USE` /
+  // `DYE_USE` / `INK_SAC_USE` 音效。
   return true;
 }
 
@@ -1643,8 +1660,13 @@ bool jukeboxUseWithoutItem(World &world, Pos pos, const BlockState &state,
   // `popOutTheItem()`：从 `Vec3.atLowerCornerWithOffset(pos, 0.5, 1.01, 0.5)` 弹出。
   const Vec3 dropPos{pos.x + 0.5, pos.y + 1.01, pos.z + 0.5};
   const ItemStack popped = jukebox->item;
+  const bool wasPlaying = jukebox->isPlaying();
   jukebox->item = {};
   jukebox->stopSong();
+  if (wasPlaying) {
+    world.gameEvent(GameEventId::JukeboxStopPlay, pos,
+                    GameEventContext::of(state));
+  }
   world.spawnItemAt(dropPos, popped);
   world.setBlock(pos, state.with(PropertyKind::HasRecord, std::uint8_t{0}), 2);
   // `onSongChanged()`：`updateNeighborsAt(pos, block)`
@@ -1678,6 +1700,8 @@ bool lecternUseItemOn(World &world, Pos pos, const BlockState &state,
   const BlockState next = state.with(PropertyKind::HasBook, std::uint8_t{1})
                               .with(PropertyKind::Powered, std::uint8_t{0});
   world.setBlock(pos, next, 3);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(ctx.sourceEntity, next));
   // `updateBelow(level, pos, state)`
   world.updateNeighborsAt(pos.relative(Direction::Down), BlockRef(state.block()));
   storageSetChanged(world, pos, BlockEntityType::Lectern);
@@ -1762,6 +1786,7 @@ void chiseledBookshelfUpdateState(World &world, Pos pos, BlockState state,
                        static_cast<std::uint8_t>(occupied ? 1 : 0));
   }
   world.setBlock(pos, state, 3);
+  world.gameEvent(GameEventId::BlockChange, pos, GameEventContext::of(state));
 }
 
 bool chiseledBookshelfUseItemOn(World &world, Pos pos, const BlockState &state,
@@ -1812,6 +1837,8 @@ bool chiseledBookshelfUseWithoutItem(World &world, Pos pos,
   if (!retrieved.empty())
     world.spawnItem(pos, retrieved);
   storageSetChanged(world, pos, BlockEntityType::ChiseledBookshelf);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(ctx.sourceEntity));
   return true;
 }
 
@@ -1844,6 +1871,8 @@ bool shelfUseItemOn(World &world, Pos pos, const BlockState &state,
   if (!previous.empty())
     world.spawnItem(pos, previous);
   storageSetChanged(world, pos, BlockEntityType::Shelf);
+  world.gameEvent(GameEventId::ItemInteractFinish, pos,
+                  GameEventContext::of(state));
   if (held != nullptr && ctx.consumeHeldItem)
     *ctx.consumeHeldItem = true;
   // TODO(Batch 11)：`SHELF_TAKE_ITEM` / `SHELF_SINGLE_SWAP` / `SHELF_PLACE_ITEM` 音效。
@@ -1881,15 +1910,20 @@ bool decoratedPotUseItemOn(World &world, Pos pos, const BlockState &state,
   }
   pot->wobble(world, pos, state, DecoratedPotWobbleStyle::Positive);
   storageSetChanged(world, pos, BlockEntityType::DecoratedPot);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(ctx.sourceEntity));
   if (ctx.consumeHeldItem)
     *ctx.consumeHeldItem = true;
   return true;
 }
 
 bool decoratedPotUseWithoutItem(World &world, Pos pos, const BlockState &state,
-                                const BlockUseContext &) {
-  if (auto pot = decoratedPotEntityAt(world, pos))
+                                const BlockUseContext &ctx) {
+  if (auto pot = decoratedPotEntityAt(world, pos)) {
     pot->wobble(world, pos, state, DecoratedPotWobbleStyle::Negative);
+    world.gameEvent(GameEventId::BlockChange, pos,
+                    GameEventContext::of(ctx.sourceEntity));
+  }
   return true;
 }
 

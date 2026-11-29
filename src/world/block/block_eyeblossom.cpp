@@ -4,6 +4,7 @@
 // 采样退化为「维度 + 游戏刻」判定，理由见 `block_eyeblossom.hpp`。
 
 #include "redstone/world/block/block_eyeblossom.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 
 #include <array>
 #include <cmath>
@@ -59,6 +60,9 @@ struct RandomTickEyeblossomHost {
   void scheduleTick(Pos pos, const Block &block, int delay) {
     level.scheduleTick(pos, block, delay);
   }
+  void gameEvent(GameEventId event, Pos pos, const GameEventContext &ctx) {
+    level.gameEvent(event, pos, ctx);
+  }
 };
 
 struct WorldEyeblossomHost {
@@ -68,6 +72,9 @@ struct WorldEyeblossomHost {
   void setBlock(Pos pos, BlockState state) { world.setBlock(pos, state, 3); }
   void scheduleTick(Pos pos, const Block &block, int delay) {
     world.scheduleTick(pos, block, delay);
+  }
+  void gameEvent(GameEventId event, Pos pos, const GameEventContext &ctx) {
+    world.gameEvent(event, pos, ctx);
   }
 };
 
@@ -81,7 +88,7 @@ bool eyeblossomTryChangeState(Host &host, Pos pos, const BlockState &state,
   if (eyeblossomShouldBeOpen(state, host.open()) == isOpen)
     return false;
   host.setBlock(pos, eyeblossomOppositeState(state));
-  // TODO(Batch 6): `level.gameEvent(GameEvent.BLOCK_CHANGE, pos, Context.of(state))`。
+  host.gameEvent(GameEventId::BlockChange, pos, GameEventContext::of(state));
   // TODO(Batch 11): `newType.spawnTransformParticle(level, pos, random)` 与
   // `playSound(null, pos, longSwitchSound, BLOCKS, 1.0F, 1.0F)`。原版在排邻近刻之前会先
   // 消费 4 个 `nextDouble()` 用于粒子；本仓库尚无粒子系统，粒子落地时必须把这一步补回

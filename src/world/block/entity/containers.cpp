@@ -16,6 +16,7 @@
 #include <string>
 #include <utility>
 #include "redstone/world/level/block_entity_tickers.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/world/level/world_diagnostics.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
@@ -1491,6 +1492,11 @@ void containerUpdateOpenCount(World &world, Pos pos, const BlockState &state,
     const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity->type);
     if (desc.onOpenCountChanged)
       desc.onOpenCountChanged(world, pos, state, *entity);
+    if (previous == 0 && entity->openCount > 0) {
+      world.gameEvent(GameEventId::ContainerOpen, pos);
+    } else if (previous > 0 && entity->openCount == 0) {
+      world.gameEvent(GameEventId::ContainerClose, pos);
+    }
   }
 }
 

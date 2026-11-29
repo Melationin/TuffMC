@@ -5,6 +5,7 @@
 #include "redstone/world/block/block.hpp"
 #include "redstone/world/block/random_tick.hpp"
 #include "redstone/world/fluid/fluid.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/world/level/world.hpp"
 
 #include "parallel_hashmap/phmap.h"
@@ -178,11 +179,12 @@ inline void destroyBlockWithFluidFallback(World &world, Pos pos, bool drop) {
     return;
   if (drop)
     world.dropBlockLoot(pos, current);
-  // TODO: `Level.destroyBlock` 的 `gameEvent(GameEvent.BLOCK_DESTROY)` 与破坏粒子/
-  // 音效依赖 Batch 6（GameEvent）与 Batch 11（levelEvent）。掉落本身已按
+  // TODO: 破坏粒子/音效依赖 Batch 11（levelEvent）。掉落本身已按
   // `Block.dropResources` 走战利品表，与原版可观测的物品产出一致。
   const FluidState fluidState = fluidStateOf(current);
-  world.setBlock(pos, fluidState.getType().createLegacyBlock(fluidState), 3);
+  if (world.setBlock(pos, fluidState.getType().createLegacyBlock(fluidState), 3))
+    world.gameEvent(GameEventId::BlockDestroy, pos,
+                    GameEventContext::of(current));
 }
 
 inline bool alwaysBonemealSuccess(World &, Random &, Pos, const BlockState &) {

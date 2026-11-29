@@ -238,6 +238,7 @@ void Fireball::readAdditionalSaveData(const nbt::Tag &compound) {
 SmallFireball::SmallFireball() : Fireball("minecraft:small_fireball") {}
 
 void SmallFireball::onHitEntity(World &world, const EntityHitResult &hit) {
+  Projectile::onHitEntity(world, hit);
   if (hit.entity && !hit.entity->isRemoved()) {
     Entity *target = hit.entity;
     Entity *owner = getOwner(world);
@@ -295,6 +296,7 @@ void LargeFireball::explodeAndDiscard(World &world) {
 }
 
 void LargeFireball::onHitEntity(World &world, const EntityHitResult &hit) {
+  Projectile::onHitEntity(world, hit);
   if (hit.entity && !hit.entity->isRemoved()) {
     Entity *owner = getOwner(world);
     const DamageSource src = makeFireballDamageSource(this, owner);

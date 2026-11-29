@@ -6,6 +6,7 @@
 #include "redstone/world/entity/ai/goal/target_goals.hpp"
 #include "redstone/world/entity/player.hpp"
 #include "redstone/world/fluid/fluid.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/world/level/world.hpp"
 #include "redstone/world/level/spawning/spawn_placement.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
@@ -77,6 +78,7 @@ bool randomTeleportEntity(Mob &mob, World &world, double xx, double yy,
   mob.resetFallDistance();
   mob.navigation().stop();
   world.synchronizeEntityAfterMove(mob, prev);
+  world.gameEvent(GameEventId::Teleport, prev, GameEventContext::of(&mob));
   return true;
 }
 
