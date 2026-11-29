@@ -17,16 +17,16 @@
 #include <utility>
 #include <vector>
 
-#include "redstone/core/hash.hpp"
-#include "redstone/world/light/service.hpp"
-#include "redstone/world/light/snapshot.hpp"
-#include "redstone/world/light/types.hpp"
+#include "tuff/core/hash.hpp"
+#include "tuff/world/light/service.hpp"
+#include "tuff/world/light/snapshot.hpp"
+#include "tuff/world/light/types.hpp"
 
-namespace redstone {
+namespace tuff {
 const BlockLightProperties &unsupportedLightProperties() noexcept;
 }
 
-namespace redstone::light_internal {
+namespace tuff::light_internal {
 
 // 直读低内存模式下记录在工作线程中的区块元数据（无需保存几何单元，仅保留坐标与生命周期代次）。
 // 把实时 `BaseChunk` 的单个区段包装成直读视图：与 `World::sectionToLightView`
@@ -581,4 +581,4 @@ private:
   mutable std::array<DirectSectionCacheEntry, 512> directSectionCache_{};
 };
 
-} // namespace redstone::light_internal
+} // namespace tuff::light_internal

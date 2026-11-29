@@ -1,11 +1,11 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/entity/entity_codec.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/entity/mob_category.hpp"
-#include "redstone/core/nbt.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/entity/mob_category.hpp"
+#include "tuff/core/nbt.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,13 +22,13 @@
 #include <string_view>
 #include <vector>
 
-#ifdef REDSTONE_HAVE_PROTOCOL
-#include "redstone/network/session.hpp"
+#ifdef TUFF_HAVE_PROTOCOL
+#include "tuff/network/session.hpp"
 #endif
 
-using namespace redstone;
-using namespace redstone::entity_codec;
-namespace worldgen_ns = redstone::worldgen;
+using namespace tuff;
+using namespace tuff::entity_codec;
+namespace worldgen_ns = tuff::worldgen;
 
 namespace {
 
@@ -530,11 +530,11 @@ void testFactoryUsesEntityTypeMetadata() {
   std::cout << "mob_spawning factory_metadata=1" << std::endl;
 }
 
-#ifdef REDSTONE_HAVE_PROTOCOL
+#ifdef TUFF_HAVE_PROTOCOL
 // ===========================================================================
 // E-05：协议 775 严格解帧
 // ===========================================================================
-using namespace redstone::net;
+using namespace tuff::net;
 
 std::vector<Bytes> drainFrames(Session &session,
                               std::vector<Bytes> *capture = nullptr) {
@@ -1044,7 +1044,7 @@ void testProtocolEquipmentBabyAndJockey(const std::filesystem::path &protocolDir
           "chicken jockey set_passengers must carry valid non-zero zombie id");
   std::cout << "mob_spawning protocol_slot16_equip_jockey=1" << std::endl;
 }
-#endif // REDSTONE_HAVE_PROTOCOL
+#endif // TUFF_HAVE_PROTOCOL
 
 void testAquaticSurvivalAndCategoryDespawn() {
   // 1. Aquatic mobs survive >400 ticks underwater without drowning; zombie drowns.
@@ -1233,7 +1233,7 @@ int main(int argc, char **argv) {
     testFactoryUsesEntityTypeMetadata();
     testAquaticSurvivalAndCategoryDespawn();
     testAquaticAndFluidCheckSpawnObstruction();
-#ifdef REDSTONE_HAVE_PROTOCOL
+#ifdef TUFF_HAVE_PROTOCOL
     require(argc >= 3, "protocol775 asset directory is required");
     testSerializerRegistryMatchesAssets(argv[2]);
     testProtocolSync(argv[2]);

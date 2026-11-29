@@ -1,5 +1,5 @@
-#include "redstone/world/level/chunk_lifecycle.hpp"
-#include "redstone/core/flat_hash_map.hpp"
+#include "tuff/world/level/chunk_lifecycle.hpp"
+#include "tuff/core/flat_hash_map.hpp"
 #include <atomic>
 
 #include <algorithm>
@@ -13,7 +13,7 @@
 #include <thread>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 bool rootMatchesPosition(const nbt::RootTag &root,
@@ -1673,4 +1673,4 @@ bool ChunkLifecycleController::accepting() const {
 
 void ChunkLifecycleController::close() { impl_->close(); }
 
-} // namespace redstone
+} // namespace tuff

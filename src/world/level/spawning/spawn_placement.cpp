@@ -1,14 +1,14 @@
-#include "redstone/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
 
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/chunk/local_section_cache.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/levelgen/chunk_generator.hpp"
-#include "redstone/world/levelgen/noise_router.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/chunk/local_section_cache.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -16,7 +16,7 @@
 #include <optional>
 #include <string>
 
-namespace redstone {
+namespace tuff {
 // S-3 的生成期判定统一使用 worldgen 的区域视图；不写全局 `using namespace`，
 // 只引入这一个类型名，避免判定代码里反复出现限定名。
 using worldgen::WorldGenRegion;
@@ -1255,4 +1255,4 @@ int spawnClusterSize(const EntityType &type) {
   return spec ? spec->maxSpawnClusterSize : 4;
 }
 
-} // namespace redstone
+} // namespace tuff

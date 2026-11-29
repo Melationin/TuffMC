@@ -1,5 +1,5 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -14,8 +14,8 @@
 
 namespace {
 
-using namespace redstone;
-using namespace redstone::worldgen;
+using namespace tuff;
+using namespace tuff::worldgen;
 
 std::string stateKey(const BlockState &s) {
   std::string out = s.name();
@@ -314,7 +314,7 @@ int main(int argc, char **argv) {
     assert(neSettings != nullptr);
     auto neBiomes = std::make_shared<MultiNoiseBiomeSource>(
         MultiNoiseBiomeSource::createNether());
-    NoiseBasedChunkGenerator gen(reg, *neSettings, neBiomes, redstone::netherDimensionType().minY, redstone::netherDimensionType().height);
+    NoiseBasedChunkGenerator gen(reg, *neSettings, neBiomes, tuff::netherDimensionType().minY, tuff::netherDimensionType().height);
     ChunkGenerationPipeline pipe(gen, kSeed1);
     BaseChunk &c00 = pipe.ensureStatus(ChunkTicketPos{0, 0}, ChunkStatusId::Surface);
     assertColumn(c00, gen, kSeed1, 4, 11, 127, 127, 128, "minecraft:nether_wastes",
@@ -334,7 +334,7 @@ int main(int argc, char **argv) {
     const auto *enSettings = reg.findNoiseSettings("minecraft:end");
     assert(enSettings != nullptr);
     auto enBiomes = std::make_shared<TheEndBiomeSource>();
-    NoiseBasedChunkGenerator gen(reg, *enSettings, enBiomes, redstone::endDimensionType().minY, redstone::endDimensionType().height);
+    NoiseBasedChunkGenerator gen(reg, *enSettings, enBiomes, tuff::endDimensionType().minY, tuff::endDimensionType().height);
     ChunkGenerationPipeline pipe(gen, kSeed1);
     BaseChunk &c00 = pipe.ensureStatus(ChunkTicketPos{0, 0}, ChunkStatusId::Surface);
     assertColumn(c00, gen, kSeed1, 2, 3, 63, 63, 64, "minecraft:the_end",

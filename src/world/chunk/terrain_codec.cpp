@@ -1,4 +1,4 @@
-#include "redstone/world/chunk/terrain_codec.hpp"
+#include "tuff/world/chunk/terrain_codec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,7 +9,7 @@
 #include <set>
 #include <tuple>
 
-namespace redstone::terrain {
+namespace tuff::terrain {
 namespace {
 
 constexpr std::int32_t kDataVersion = 4786;
@@ -1643,4 +1643,4 @@ std::vector<std::uint8_t> encodeChunkNbt(const DecodedChunk &chunk) {
   return encodeChunkNbt(chunk.root);
 }
 
-} // namespace redstone::terrain
+} // namespace tuff::terrain

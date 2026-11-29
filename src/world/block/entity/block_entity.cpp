@@ -1,14 +1,14 @@
-#include "redstone/world/block/entity/block_entity.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/block/entity/storage_entities.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "storage_entities_detail.hpp"
-#include "redstone/world/block/entity/sculk_entities.hpp"
+#include "tuff/world/block/entity/sculk_entities.hpp"
 #include "sculk_entities_detail.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/level/block_entity_tickers.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/block_entity_tickers.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 
 // 编译期验证：所有 BlockEntity 基类及 concrete 子类均无虚表（zero vtable / RTTI）。
 static_assert(!std::is_polymorphic_v<BlockEntity>);
@@ -1613,4 +1613,4 @@ std::shared_ptr<BlockEntity> loadBlockEntityFromNbt(const nbt::Tag &tag,
   return be;
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,7 +1,7 @@
-#include "redstone/core/allocator.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/chunk/storage.hpp"
+#include "tuff/core/allocator.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/chunk/storage.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -36,7 +36,7 @@ std::string quoted(std::string_view s) {
   }
   return out + '"';
 }
-void snapshot(const redstone::World &world) {
+void snapshot(const tuff::World &world) {
   std::cout << "{\"time\":" << world.gameTime() << ",\"blocks\":[";
   bool first = true;
   for (auto &[p, s] : world.allBlocks()) {
@@ -69,14 +69,14 @@ void snapshot(const redstone::World &world) {
               << ",\"vx\":" << entity->deltaMovement.x
               << ",\"vy\":" << entity->deltaMovement.y
               << ",\"vz\":" << entity->deltaMovement.z;
-    if (auto *item = dynamic_cast<redstone::ItemEntity *>(entity.get()))
+    if (auto *item = dynamic_cast<tuff::ItemEntity *>(entity.get()))
       std::cout << ",\"item\":" << quoted(item->item.id())
                 << ",\"count\":" << item->item.count
                 << ",\"age\":" << item->age;
-    else if (auto *tnt = dynamic_cast<redstone::PrimedTnt *>(entity.get()))
+    else if (auto *tnt = dynamic_cast<tuff::PrimedTnt *>(entity.get()))
       std::cout << ",\"fuse\":" << tnt->fuse;
     else if (auto *falling =
-                 dynamic_cast<redstone::FallingBlockEntity *>(entity.get()))
+                 dynamic_cast<tuff::FallingBlockEntity *>(entity.get()))
       std::cout << ",\"block\":" << quoted(falling->blockState.name());
     std::cout << "}";
   }
@@ -103,7 +103,7 @@ int main(int argc, char **argv) {
       else if (arg == "--region")
         regionDir = next();
       else if (arg == "--dimension")
-        dimensionId = redstone::normalizeDimensionId(next());
+        dimensionId = tuff::normalizeDimensionId(next());
       else if (arg == "--ticks")
         ticks = number(next());
       else if (arg == "--min-y") {
@@ -121,10 +121,10 @@ int main(int argc, char **argv) {
         dump = true;
       else if (arg == "--help") {
         std::cout
-            << "redstone_cli --world <save> [--dimension <ns:path>] "
+            << "tuff_cli --world <save> [--dimension <ns:path>] "
                "[--region <dimension/region>] "
                "[--force <cx> <cz>] [--ticks N] [--dump]\n"
-               "redstone_cli --demo [--ticks N] [--dump]\n"
+               "tuff_cli --demo [--ticks N] [--dump]\n"
                "--force may repeat; default loads every chunk found. --dump "
                "writes JSON snapshots to stdout.\n";
         return 0;
@@ -135,14 +135,14 @@ int main(int argc, char **argv) {
       throw std::runtime_error("invalid tick count or build height");
     if (demo == !worldDir.empty())
       throw std::runtime_error("specify exactly one of --demo or --world");
-    std::optional<redstone::DimensionStem> selectedStem;
+    std::optional<tuff::DimensionStem> selectedStem;
     if (!demo && !dimensionId.empty()) {
-      const auto meta = redstone::loadWorldMetadata(worldDir);
+      const auto meta = tuff::loadWorldMetadata(worldDir);
       if (const auto *found = meta.findDimension(dimensionId)) {
         selectedStem = *found;
       } else if (const auto builtin =
-                     redstone::findBuiltinDimensionType(dimensionId)) {
-        selectedStem = redstone::DimensionStem{dimensionId, dimensionId, *builtin};
+                     tuff::findBuiltinDimensionType(dimensionId)) {
+        selectedStem = tuff::DimensionStem{dimensionId, dimensionId, *builtin};
       } else {
         throw std::runtime_error("unknown dimension: " + dimensionId);
       }
@@ -151,10 +151,10 @@ int main(int argc, char **argv) {
         maxY = selectedStem->type.maxY();
       }
     }
-    redstone::World world =
+    tuff::World world =
         (selectedStem && !explicitBounds)
-            ? redstone::World(selectedStem->type, 1000000, selectedStem->id)
-            : redstone::World(minY, maxY);
+            ? tuff::World(selectedStem->type, 1000000, selectedStem->id)
+            : tuff::World(minY, maxY);
     if (selectedStem && explicitBounds) {
       auto adjusted = selectedStem->type;
       adjusted.minY = minY;
@@ -162,25 +162,25 @@ int main(int argc, char **argv) {
       adjusted.logicalHeight = std::min(adjusted.logicalHeight, adjusted.height);
       world.setDimension(adjusted, selectedStem->id);
     }
-    std::cerr << "allocator=" << redstone::memory::backend() << '\n';
+    std::cerr << "allocator=" << tuff::memory::backend() << '\n';
     if (demo) {
       world.loadChunk(0, 0);
       world.rawSetBlock(
-          {4, 0, 4}, redstone::defaultState("observer").with("facing", "east"));
+          {4, 0, 4}, tuff::defaultState("observer").with("facing", "east"));
       world.rawSetBlock({2, 0, 4},
-                        redstone::defaultState("piston").with("facing", "up"));
-      world.rawSetBlock({3, 0, 4}, redstone::defaultState("smooth_stone"));
-      world.setBlock({5, 0, 4}, redstone::defaultState("smooth_stone"));
+                        tuff::defaultState("piston").with("facing", "up"));
+      world.rawSetBlock({3, 0, 4}, tuff::defaultState("smooth_stone"));
+      world.setBlock({5, 0, 4}, tuff::defaultState("smooth_stone"));
     } else {
       if (regionDir.empty()) {
         regionDir = selectedStem
-                        ? redstone::dimensionRegionDirectory(worldDir,
+                        ? tuff::dimensionRegionDirectory(worldDir,
                                                              selectedStem->id)
-                        : redstone::defaultRegionDirectory(worldDir);
+                        : tuff::defaultRegionDirectory(worldDir);
       }
-      auto data = redstone::loadAnvilWorld(worldDir, regionDir, minY, maxY);
+      auto data = tuff::loadAnvilWorld(worldDir, regionDir, minY, maxY);
       if (!forced.empty()) {
-        auto wanted = [&](redstone::Pos p) {
+        auto wanted = [&](tuff::Pos p) {
           return forced.contains({chunk(p.x), chunk(p.z)});
         };
         std::erase_if(data.chunks, [&](auto c) { return !forced.contains(c); });
@@ -197,11 +197,11 @@ int main(int argc, char **argv) {
         // importWorld validates/clamps entity Pos and checks loaded X/Z
         // chunks. Do not cast untrusted raw NBT doubles to int here.
       }
-      redstone::importWorld(data, world);
+      tuff::importWorld(data, world);
       std::size_t unsupported = 0, fluid = 0, otherBE = 0, otherEntities = 0;
       std::size_t importedEntities = world.entities.size();
       for (auto &[p, s] : data.blocks)
-        if (!redstone::isSupportedBlock(s.name()))
+        if (!tuff::isSupportedBlock(s.name()))
           ++unsupported;
       for (auto &t : data.ticks)
         if (t.fluid)

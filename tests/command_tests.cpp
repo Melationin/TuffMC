@@ -1,15 +1,15 @@
 // /tick and its command skeleton. The dispatcher, the tick rate manager and the
 // clientbound command tree are checked against the vanilla TickCommand /
 // ServerTickRateManager behaviour this simulator mirrors.
-#include "redstone/commands/command.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/item/item_entity.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/network/wire.hpp"
-#include "redstone/world/chunk/storage.hpp"
+#include "tuff/commands/command.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/network/wire.hpp"
+#include "tuff/world/chunk/storage.hpp"
 #include <cassert>
 #include <algorithm>
 #include <cmath>
@@ -19,8 +19,8 @@
 #include <string>
 #include <vector>
 
-using namespace redstone;
-using namespace redstone::command;
+using namespace tuff;
+using namespace tuff::command;
 
 namespace {
 void require(bool condition, const char *message) {
@@ -580,7 +580,7 @@ void permissionAndSyntax() {
           "level 0 cannot run /tick");
 }
 
-#if REDSTONE_HAVE_PROTOCOL
+#if TUFF_HAVE_PROTOCOL
 void commandTreeEncoding() {
   Dispatcher dispatcher;
   registerTickCommand(dispatcher);
@@ -655,7 +655,7 @@ void commandTreeEncoding() {
 }
 #endif
 
-#if REDSTONE_HAVE_PROTOCOL
+#if TUFF_HAVE_PROTOCOL
 void timeCommandTreeEncoding() {
   Dispatcher dispatcher;
   registerTickCommand(dispatcher);
@@ -1052,7 +1052,7 @@ int main() {
     timeMarkersAndTimelines();
     numericGrammar();
     permissionAndSyntax();
-#if REDSTONE_HAVE_PROTOCOL
+#if TUFF_HAVE_PROTOCOL
     commandTreeEncoding();
     timeCommandTreeEncoding();
 #endif

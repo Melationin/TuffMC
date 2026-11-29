@@ -1,13 +1,13 @@
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/block/random_tick.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/block/random_tick.hpp"
+#include "tuff/core/shapes.hpp"
 
 #include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 // Level.canonicalName lives in engine.hpp; fluids must stay free of the World
 // header, so normalise here. Fluid names are all in the default namespace.
@@ -362,9 +362,9 @@ const std::string &FluidRef::str() const {
   return fluid_ ? fluid_->name() : kEmpty;
 }
 
-} // namespace redstone
+} // namespace tuff
 
-namespace redstone {
+namespace tuff {
 // FluidTags.WATER / FluidTags.LAVA. Only the four flowing/source entries carry a
 // tag; minecraft:empty belongs to none.
 bool fluidHasTag(const Fluid &fluid, FluidTag tag) {
@@ -376,4 +376,4 @@ bool fluidHasTag(const Fluid &fluid, FluidTag tag) {
   }
   return false;
 }
-} // namespace redstone
+} // namespace tuff

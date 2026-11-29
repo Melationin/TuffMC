@@ -3,14 +3,14 @@
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/world/item/item_stack.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 
 #include <algorithm>
 #include <array>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // ---- BlockBehaviours ----
@@ -361,4 +361,4 @@ void bindBuildingInteractions(Block &block, BlockInteractionBehaviours &i) {
 }
 
 } // namespace detail
-} // namespace redstone
+} // namespace tuff

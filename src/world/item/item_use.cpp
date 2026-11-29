@@ -1,24 +1,24 @@
-#include "redstone/world/item/item_use.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/block/bonemeal.hpp"
-#include "redstone/world/item/potion.hpp"
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/fluid/fluid_flow.hpp"
-#include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/block/random_tick.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/world/level/portal.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/levelgen/feature.hpp"
-#include "redstone/world/block/bonemeal.hpp"
+#include "tuff/world/item/item_use.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/block/bonemeal.hpp"
+#include "tuff/world/item/potion.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/block/random_tick.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/portal.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/levelgen/feature.hpp"
+#include "tuff/world/block/bonemeal.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 BlockState copyMatchingProperties(const BlockState &from, const Block &to) {
@@ -2166,4 +2166,4 @@ ItemUseResult releaseUsingItem(World &world, ItemStack &stack,
               : ItemUseResult{};
 }
 
-} // namespace redstone
+} // namespace tuff

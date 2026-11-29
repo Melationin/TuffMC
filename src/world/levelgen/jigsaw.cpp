@@ -1,12 +1,12 @@
-#include "redstone/world/levelgen/jigsaw.hpp"
+#include "tuff/world/levelgen/jigsaw.hpp"
 
 #include "picojson.h"
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/block/block_transform.hpp"
-#include "redstone/world/levelgen/biome_source.hpp"
-#include "redstone/world/levelgen/noise_chunk_generator.hpp"
-#include "redstone/world/levelgen/noise_router.hpp"
-#include "redstone/world/levelgen/surface_rules.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/block/block_transform.hpp"
+#include "tuff/world/levelgen/biome_source.hpp"
+#include "tuff/world/levelgen/noise_chunk_generator.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
+#include "tuff/world/levelgen/surface_rules.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,7 +22,7 @@
 #include <string>
 #include <vector>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 std::string normId(std::string_view id) {
@@ -1581,4 +1581,4 @@ bool placeStructureTemplateWithProcessors(
                            useRngForBlockRot, flags);
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

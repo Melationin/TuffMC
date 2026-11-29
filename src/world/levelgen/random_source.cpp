@@ -1,11 +1,11 @@
-#include "redstone/world/levelgen/random_source.hpp"
+#include "tuff/world/levelgen/random_source.hpp"
 
 #include <array>
 #include <bit>
 #include <cmath>
 #include <stdexcept>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 constexpr std::array<std::uint32_t, 64> kMd5K{
@@ -489,4 +489,4 @@ void setLargeFeatureWithSalt(RandomSource &random, std::int64_t worldSeed,
 
 } // namespace worldgen_random
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

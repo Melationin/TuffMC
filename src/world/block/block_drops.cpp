@@ -1,15 +1,15 @@
-#include "redstone/world/block/block_drops.hpp"
+#include "tuff/world/block/block_drops.hpp"
 
 #include "world/level/internal.hpp"
-#include "redstone/world/block/block_transform.hpp"
-#include "redstone/world/entity/item/experience_orb.hpp"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/item/item.hpp"
+#include "tuff/world/block/block_transform.hpp"
+#include "tuff/world/entity/item/experience_orb.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item.hpp"
 
 #include <array>
 #include <cstdint>
 
-namespace redstone {
+namespace tuff {
 namespace detail {
 void bindBlockDropsBehaviours(Block &block);
 } // namespace detail
@@ -193,4 +193,4 @@ void bindBlockDropsBehaviours(Block &block) {
 }
 } // namespace detail
 
-} // namespace redstone
+} // namespace tuff

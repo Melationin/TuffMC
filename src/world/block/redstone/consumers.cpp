@@ -1,9 +1,9 @@
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/core/shapes.hpp"
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 void copperBulbCheckAndFlip(World &world, Pos pos, const BlockState &state) {
@@ -101,4 +101,4 @@ void copperBulbNeighborChanged(World &world, Pos pos, const BlockState &state,
   copperBulbCheckAndFlip(world, pos, state);
 }
 
-} // namespace redstone
+} // namespace tuff

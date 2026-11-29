@@ -1,7 +1,7 @@
 #include "world/level/internal.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
-namespace redstone {
+namespace tuff {
 bool ScheduledTickDrainOrder::operator()(const ScheduledTick &a,
                                          const ScheduledTick &b) const {
   if (a.trigger != b.trigger)
@@ -313,4 +313,4 @@ void World::runEvents() {
   for (auto &e : blockEventsToReschedule_)
     blockEventQueue_->add(e);
 }
-} // namespace redstone
+} // namespace tuff

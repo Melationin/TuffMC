@@ -1,13 +1,13 @@
-#include "redstone/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
 
-#include "redstone/world/level/chunk_map.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/light/chunk_input.hpp"
-#include "redstone/world/light/initial_chunk_lighter.hpp"
-#include "redstone/world/light/service.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/levelgen/biome_source.hpp"
-#include "redstone/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/level/chunk_map.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/light/chunk_input.hpp"
+#include "tuff/world/light/initial_chunk_lighter.hpp"
+#include "tuff/world/light/service.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/levelgen/biome_source.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,7 +15,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 bool needsPostProcess(const BlockState &state) {
@@ -885,4 +885,4 @@ bool installProtoChunkIntoWorld(std::shared_ptr<ProtoChunk> protoPtr,
   return world.installGeneratedProtoChunk(std::move(protoPtr));
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

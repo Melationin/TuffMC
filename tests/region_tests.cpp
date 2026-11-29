@@ -1,5 +1,5 @@
-#include "redstone/world/chunk/region.hpp"
-#include "redstone/core/nbt.hpp"
+#include "tuff/world/chunk/region.hpp"
+#include "tuff/core/nbt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-using namespace redstone::region;
+using namespace tuff::region;
 
 namespace {
 void require(bool condition, const char *message) {
@@ -357,7 +357,7 @@ int main(int argc, char **argv) {
       const auto javaA = readChunkNbt(javaDir, -1, -1);
       require(javaA.status == ReadStatus::Found,
               "Java 26.1 RegionFile slot is readable by C++");
-      const auto parsed = redstone::nbt::parse(javaA.nbt);
+      const auto parsed = tuff::nbt::parse(javaA.nbt);
       require(parsed.get("probe") && parsed.get("probe")->type == 3 &&
                   static_cast<int>(parsed.get("probe")->number) == -11 &&
                   parsed.get("name") && parsed.get("name")->type == 8 &&

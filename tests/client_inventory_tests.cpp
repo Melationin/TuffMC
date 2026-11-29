@@ -1,8 +1,8 @@
 #include "../src/client/client_inventory.hpp"
 #include <cassert>
 #include <climits>
-using namespace redstone;
-using namespace redstone::client;
+using namespace tuff;
+using namespace tuff::client;
 int main() {
   Inventory inventory;
   inventory.scroll(1);

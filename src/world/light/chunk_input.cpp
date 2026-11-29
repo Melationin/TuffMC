@@ -1,10 +1,10 @@
-#include "redstone/world/light/chunk_input.hpp"
+#include "tuff/world/light/chunk_input.hpp"
 
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 
 LightChunkInput buildLightChunkInput(
     const BaseChunk &chunk, std::optional<PersistedChunkLight> persistedLight,
@@ -30,4 +30,4 @@ LightChunkInput buildLightChunkInput(
   return input;
 }
 
-} // namespace redstone
+} // namespace tuff

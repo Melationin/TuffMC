@@ -1,6 +1,6 @@
-#include "redstone/commands/command.hpp"
-#include "redstone/network/session.hpp"
-#include "redstone/world/chunk/storage.hpp"
+#include "tuff/commands/command.hpp"
+#include "tuff/network/session.hpp"
+#include "tuff/world/chunk/storage.hpp"
 #include <array>
 #include <chrono>
 #include <cassert>
@@ -12,8 +12,8 @@
 #include <iterator>
 #include <vector>
 
-using namespace redstone;
-using namespace redstone::net;
+using namespace tuff;
+using namespace tuff::net;
 
 namespace {
 struct ClockWire {

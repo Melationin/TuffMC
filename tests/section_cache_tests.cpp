@@ -1,12 +1,12 @@
-#include "redstone/world/chunk/local_section_cache.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/fluid/fluid_flow.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
-#include "redstone/world/levelgen/proto_chunk.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/living_entity.hpp"
+#include "tuff/world/chunk/local_section_cache.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
+#include "tuff/world/levelgen/proto_chunk.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/living_entity.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -17,7 +17,7 @@
 #include <vector>
 
 namespace {
-using namespace redstone;
+using namespace tuff;
 
 [[noreturn]] void fail(const std::string &message) {
   throw std::runtime_error(message);

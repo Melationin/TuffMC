@@ -1,15 +1,15 @@
-#include "redstone/world/level/spawning/mobs_at.hpp"
+#include "tuff/world/level/spawning/mobs_at.hpp"
 
-#include "redstone/world/chunk/local_section_cache.hpp"
-#include "redstone/world/levelgen/random_source.hpp"
+#include "tuff/world/chunk/local_section_cache.hpp"
+#include "tuff/world/levelgen/random_source.hpp"
 
-#include "redstone/world/level/chunk_map.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/level/chunk_map.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <string>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // 从区块坐标读取结构缓存；区块未加载或没有结构数据时返回 nullptr。
@@ -62,7 +62,7 @@ bool weightedSpawnListContains(
 }
 
 namespace {
-// 两种随机源（运行期 `redstone::Random` 与生成期 `worldgen::RandomSource`）共用
+// 两种随机源（运行期 `tuff::Random` 与生成期 `worldgen::RandomSource`）共用
 // 同一个「权重累减」抽样算法，避免两份实现漂移。
 template <typename NextInt>
 std::optional<worldgen::MobSpawnerData>
@@ -255,4 +255,4 @@ WeightedSpawnList mobsAt(World &world,
       mobsAtEntries(world, registries, category, pos, biome, nullptr));
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,18 +1,18 @@
-#include "redstone/world/entity/projectiles.hpp"
+#include "tuff/world/entity/projectiles.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
-#include "redstone/world/entity/decorative_entities.hpp"
-#include "redstone/world/entity/attributes.hpp"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/entity/decorative_entities.hpp"
+#include "tuff/world/entity/attributes.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 namespace {
 float wrapDeg(float deg) {
   float r = std::fmod(deg, 360.0f);
@@ -657,4 +657,4 @@ void ThrowableItemProjectile::readAdditionalSaveData(const nbt::Tag &compound) {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

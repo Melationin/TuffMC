@@ -1,12 +1,12 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/entity/mob_category.hpp"
-#include "redstone/world/level/spawning/natural_spawner.hpp"
-#include "redstone/world/level/spawning/spawn_placement.hpp"
-#include "redstone/core/nbt.hpp"
-#include "redstone/world/chunk/storage.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/mob_category.hpp"
+#include "tuff/world/level/spawning/natural_spawner.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
+#include "tuff/core/nbt.hpp"
+#include "tuff/world/chunk/storage.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,8 +24,8 @@
 
 namespace {
 
-using namespace redstone;
-using namespace redstone::worldgen;
+using namespace tuff;
+using namespace tuff::worldgen;
 
 void require(bool condition, const std::string &message) {
   if (!condition)

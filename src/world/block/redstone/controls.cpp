@@ -1,11 +1,11 @@
 #include "world/block/redstone/internal.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/core/shapes.hpp"
 
 #include <algorithm>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 using redstone_detail::faceAttachedConnectedDirection;
@@ -327,4 +327,4 @@ void redstoneOreTick(World &world, Pos pos, const BlockState &state,
     world.setBlock(pos, state.with(PropertyKind::Lit, std::uint8_t{0}), 3);
 }
 
-} // namespace redstone
+} // namespace tuff

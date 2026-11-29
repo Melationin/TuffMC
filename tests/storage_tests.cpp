@@ -1,6 +1,6 @@
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/chunk/storage.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/chunk/storage.hpp"
 #include <algorithm>
 #include <cassert>
 #include <bit>
@@ -13,7 +13,7 @@
 #include <lz4.h>
 #include <xxhash.h>
 #include <zlib.h>
-using namespace redstone;
+using namespace tuff;
 using Bytes = std::vector<uint8_t>;
 static void u32(Bytes &b, uint32_t v) {
   for (int i = 3; i >= 0; --i)

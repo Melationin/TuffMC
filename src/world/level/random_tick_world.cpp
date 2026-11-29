@@ -1,16 +1,16 @@
 #include "world/level/internal.hpp"
-#include "redstone/world/block/block_eyeblossom.hpp"
+#include "tuff/world/block/block_eyeblossom.hpp"
 
-#include "redstone/world/entity/living_entity.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/level/spawning/spawn_placement.hpp"
-#include "redstone/world/levelgen/feature.hpp"
+#include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/levelgen/feature.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 namespace {
 void dispatchRandomTickCell(World &world, RandomTickAccess &access, Pos pos,
                             const BlockState &state) {
@@ -607,4 +607,4 @@ BlockState fireStateWithAge(World &world, Pos pos, int age) {
   }
   return placed;
 }
-} // namespace redstone
+} // namespace tuff

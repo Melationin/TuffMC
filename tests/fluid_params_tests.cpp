@@ -1,6 +1,6 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/fluid/fluid_flow.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -10,7 +10,7 @@
 // L-01..L-03 cover water and the shared parameters, M-01..M-03 the lava-only
 // rules (random spread delay and the reaction table).
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 void require(bool condition, const char *message) {

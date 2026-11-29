@@ -1,12 +1,12 @@
-#include "redstone/world/levelgen/density_function.hpp"
-#include "redstone/core/flat_hash_map.hpp"
+#include "tuff/world/levelgen/density_function.hpp"
+#include "tuff/core/flat_hash_map.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 float linearExtendFloat(float input, const std::vector<float> &locations,
@@ -1543,4 +1543,4 @@ bool dependsOnY(const DensityNode *node) noexcept {
 
 } // namespace density_functions
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

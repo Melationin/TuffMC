@@ -1,4 +1,4 @@
-#include "redstone/world/levelgen/value_providers.hpp"
+#include "tuff/world/levelgen/value_providers.hpp"
 
 #include "picojson.h"
 
@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 std::string normalizeProviderId(std::string_view id) {
@@ -460,4 +460,4 @@ HeightProvider parseHeightProviderJson(const picojson::value &v,
                            std::string(ctx));
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

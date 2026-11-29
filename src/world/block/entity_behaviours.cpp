@@ -1,19 +1,19 @@
-#include "redstone/world/block/block.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/block/entity/storage_entities.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
-#include "redstone/world/block/rail.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/fluid/fluid_flow.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/block/rail.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <string>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // ---- entityInside ----
@@ -494,4 +494,4 @@ void Block::handlePrecipitation(World &world, Pos pos, const BlockState &state,
     entityBehaviours_.handlePrecipitation(world, pos, state, precipitation);
 }
 
-} // namespace redstone
+} // namespace tuff

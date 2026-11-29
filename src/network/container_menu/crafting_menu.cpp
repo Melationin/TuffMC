@@ -4,7 +4,7 @@
 #include <optional>
 #include <span>
 
-namespace redstone::net {
+namespace tuff::net {
 
 void Session::updateCraftingOutput() {
   if (openContainer_ && openContainer_->isCraftingMenu) {
@@ -214,4 +214,4 @@ void Session::handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
   setMenuSlot(ctx, slotNum, moving);
 }
 
-} // namespace redstone::net
+} // namespace tuff::net

@@ -1,4 +1,4 @@
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 using Clock = std::chrono::steady_clock;
 
 namespace {

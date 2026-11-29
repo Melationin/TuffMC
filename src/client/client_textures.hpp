@@ -1,7 +1,7 @@
 #pragma once
 // 轻量调试客户端纹理管理器：基于 Windows WIC 解码方块 PNG 并上传为 OpenGL 1.1 2D 纹理，
 // 同时提供方块状态到各面贴图文件名的轻量映射（无需解析完整原版 JSON 模型）。
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/level/world.hpp"
 // Windows 的 OpenGL 1.1 头文件依赖 Win32 调用约定宏，必须在 <gl/GL.h> 之前引入 <windows.h>。
 // clang-format off
 #include <windows.h>
@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-namespace redstone::client {
+namespace tuff::client {
 // COM 接口指针的 std::unique_ptr 自定义删除器，保证 WIC 对象在任意早退路径下都能自动释放引用计数。
 template <class T> struct ReleaseCom {
   void operator()(T *p) const {
@@ -35,7 +35,7 @@ public:
     GetModuleFileNameW(nullptr, exe, 32768);
     root_ = std::filesystem::path(exe).parent_path() / L"assets/textures/block";
     if (!std::filesystem::exists(root_))
-      root_ = std::filesystem::path(REDSTONE_ASSET_DIR) / "textures/block";
+      root_ = std::filesystem::path(TUFF_ASSET_DIR) / "textures/block";
   }
   void clear() {
     for (auto &[name, id] : loaded_)
@@ -119,9 +119,9 @@ public:
 };
 // 将方块状态及指定朝向面映射为对应的 PNG 贴图基名，用于调试客户端在未接入原版 JSON 模型时
 // 正确显示多面贴图与红石状态（如观察者、活塞、铁轨、红石灯、TNT 等）。
-inline std::string faceTexture(const redstone::BlockState &s,
-                               redstone::Direction d) {
-  using namespace redstone;
+inline std::string faceTexture(const tuff::BlockState &s,
+                               tuff::Direction d) {
+  using namespace tuff;
   std::string n = s.name().starts_with("minecraft:") ? s.name().substr(10) : s.name();
   if (isWoolCarpet(s))
     return n.substr(0, n.size() - 7) + "_wool";
@@ -186,4 +186,4 @@ inline std::string faceTexture(const redstone::BlockState &s,
   }
   return n;
 }
-} // namespace redstone::client
+} // namespace tuff::client

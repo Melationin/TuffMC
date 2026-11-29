@@ -1,5 +1,5 @@
-#include "redstone/world/item/item_wire_codec.hpp"
-#include "redstone/world/item/potion.hpp"
+#include "tuff/world/item/item_wire_codec.hpp"
+#include "tuff/world/item/potion.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -7,7 +7,7 @@
 #include <optional>
 #include <string>
 
-namespace redstone::net {
+namespace tuff::net {
 namespace {
 
 void writeWireTextComponent(Writer &out, const std::string &text) {
@@ -666,4 +666,4 @@ void skipHashedStack(Reader &in) {
     (void)in.varInt();
 }
 
-} // namespace redstone::net
+} // namespace tuff::net

@@ -1,5 +1,5 @@
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/level/world.hpp"
 #include <cassert>
 #include <chrono>
 #include <fstream>
@@ -10,7 +10,7 @@
 #include <vector>
 #include <zlib.h>
 
-using namespace redstone;
+using namespace tuff;
 namespace {
 void zipPack(const std::filesystem::path &path, const std::string &name,
              const std::string &contents, bool compressed) {

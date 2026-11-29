@@ -1,16 +1,16 @@
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/mob/aquatic_mobs.hpp"
-#include "redstone/world/entity/ai/control/smooth_swimming_move_control.hpp"
-#include "redstone/world/entity/ai/goal/common_goals.hpp"
-#include "redstone/world/entity/ai/goal/ranged_and_special_goals.hpp"
-#include "redstone/world/entity/ai/goal/target_goals.hpp"
-#include "redstone/world/entity/ai/goal/water_goals.hpp"
-#include "redstone/world/entity/ai/navigation/water_bound_path_navigation.hpp"
-#include "redstone/world/entity/ai/util/random_pos.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/aquatic_mobs.hpp"
+#include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
+#include "tuff/world/entity/ai/goal/water_goals.hpp"
+#include "tuff/world/entity/ai/navigation/water_bound_path_navigation.hpp"
+#include "tuff/world/entity/ai/util/random_pos.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/world.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -20,7 +20,7 @@
 #include <numbers>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr double kPi = std::numbers::pi;
@@ -1527,4 +1527,4 @@ void Guardian::syncDataFields() {
   entityData_.set(kDataIdAttackTarget, activeAttackTargetId());
 }
 
-} // namespace redstone
+} // namespace tuff

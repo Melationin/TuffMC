@@ -1,13 +1,13 @@
-#include "redstone/world/level/gameevent/vibration_system.hpp"
+#include "tuff/world/level/gameevent/vibration_system.hpp"
 
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/item/item_entity.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/entity/projectiles.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectiles.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 

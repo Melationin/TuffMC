@@ -1,9 +1,9 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/block/random_tick.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/block/random_tick.hpp"
+#include "tuff/core/shapes.hpp"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -13,8 +13,8 @@
 #include <thread>
 #include <tuple>
 #include <vector>
-#include "redstone/world/level/world_observers.hpp"
-using namespace redstone;
+#include "tuff/world/level/world_observers.hpp"
+using namespace tuff;
 namespace {
 struct GrassTickFixture : RandomTickAccess {
   std::map<Pos, BlockState> blocks;

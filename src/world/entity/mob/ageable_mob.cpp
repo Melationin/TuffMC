@@ -1,18 +1,18 @@
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/entity/ai/goal/animal_goals.hpp"
-#include "redstone/world/entity/ai/goal/common_goals.hpp"
-#include "redstone/world/entity/ai/navigation/ground_path_navigation.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/item/item_tags.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/entity/ai/goal/animal_goals.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/ai/navigation/ground_path_navigation.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/item/item_tags.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <limits>
 #include <memory>
 
-namespace redstone {
+namespace tuff {
 
 AgeableMob::AgeableMob(std::string_view typeId) : PathfinderMob(typeId) {
   entityData_.define(kDataBabyId, EntityDataSerializer::Boolean, false);
@@ -398,4 +398,4 @@ void Strider::tick(World &world) {
 
 void Strider::syncDataFields() { Animal::syncDataFields(); }
 
-} // namespace redstone
+} // namespace tuff

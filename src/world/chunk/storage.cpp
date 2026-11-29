@@ -1,8 +1,8 @@
-#include "redstone/world/chunk/storage.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/levelgen/structure.hpp"
+#include "tuff/world/chunk/storage.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/levelgen/structure.hpp"
 #include <algorithm>
 #include <bit>
 #include <climits>
@@ -15,7 +15,7 @@
 #include <regex>
 #include <set>
 #include <xxhash.h>
-namespace redstone {
+namespace tuff {
 namespace {
 using nbt::Tag;
 std::vector<uint8_t> file(const std::filesystem::path &p,
@@ -539,7 +539,7 @@ std::filesystem::path ticketDataPath(const std::filesystem::path &regionDirector
 
 // 本文件中所有 SavedData 目标（level.dat、chunk_tickets、world_clocks、
 // game_rules、world_gen_settings）的写盘统一走 level/saved_data.cpp 的
-// `redstone::saved_data::writeGzipNbtAtomic`：同目录独占临时文件 + rename
+// `tuff::saved_data::writeGzipNbtAtomic`：同目录独占临时文件 + rename
 // 原子替换 + 失败清理，不再各写一份。
 
 namespace {
@@ -2084,4 +2084,4 @@ std::int64_t obfuscateSeed(std::int64_t seed) noexcept {
     out |= static_cast<std::uint64_t>(digest8[i]) << (8 * i);
   return static_cast<std::int64_t>(out);
 }
-} // namespace redstone
+} // namespace tuff

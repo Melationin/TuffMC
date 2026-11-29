@@ -1,5 +1,5 @@
-#include "redstone/world/chunk/litematic.hpp"
-#include "redstone/world/block/entity/containers.hpp"
+#include "tuff/world/chunk/litematic.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -9,7 +9,7 @@
 #include <limits>
 #include <map>
 
-namespace redstone {
+namespace tuff {
 namespace {
 int chunkCoord(int coordinate) {
   int result = coordinate / 16;
@@ -343,4 +343,4 @@ LitematicImport loadLitematic(const std::filesystem::path &path,
     throw nbt::Error("failed reading schematic");
   return loadLitematic(nbt::parse(nbt::decompress(bytes, 31)), options);
 }
-} // namespace redstone
+} // namespace tuff

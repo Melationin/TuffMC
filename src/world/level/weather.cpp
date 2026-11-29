@@ -1,14 +1,14 @@
 #include "world/level/internal.hpp"
 
-#include "redstone/world/level/weather.hpp"
-#include "redstone/world/level/world_observers.hpp"
-#include "redstone/world/level/spawning/natural_spawner.hpp"
-#include "redstone/world/levelgen/climate.hpp"
+#include "tuff/world/level/weather.hpp"
+#include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/level/spawning/natural_spawner.hpp"
+#include "tuff/world/levelgen/climate.hpp"
 
 #include <algorithm>
 #include <string_view>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 int sampleUniformInt(Random &random, int minInclusive, int maxInclusive) {
@@ -353,4 +353,4 @@ void World::tickPrecipitation(Pos pos) {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

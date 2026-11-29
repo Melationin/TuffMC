@@ -1,14 +1,14 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/core/shapes.hpp"
 
 #include <cassert>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 

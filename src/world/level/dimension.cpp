@@ -1,11 +1,11 @@
-#include "redstone/world/level/dimension.hpp"
+#include "tuff/world/level/dimension.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 bool isValidNamespaceChar(unsigned char c) {
@@ -316,4 +316,4 @@ resolveDimensionDataDirectory(const std::filesystem::path &regionDirectory) {
   return regionDirectory;
 }
 
-} // namespace redstone
+} // namespace tuff

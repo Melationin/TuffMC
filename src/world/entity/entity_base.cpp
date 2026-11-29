@@ -1,17 +1,17 @@
 #include "world/entity/internal.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/chunk/local_section_cache.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/world/loot/loot_table.hpp"
-#include "redstone/world/loot/loot_table_registry.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/chunk/local_section_cache.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <string_view>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 #include "../loot/requires_correct_tool.inc"
@@ -912,7 +912,7 @@ void EntityFluidInteraction::update(World &world, const Entity &entity,
     const Pos pos{x, y, z};
     const double fluidBottom = static_cast<double>(y);
     const double fluidTop =
-        fluidBottom + static_cast<double>(redstone::fluidHeight(world, pos, fs));
+        fluidBottom + static_cast<double>(tuff::fluidHeight(world, pos, fs));
     if (fluidTop < box.minY)
       return;
     EntityFluidTracker &tracker = isLava ? lava_ : water_;
@@ -1180,4 +1180,4 @@ bool Entity::hasIndirectPassenger(const Entity &e) const {
   }
   return false;
 }
-} // namespace redstone
+} // namespace tuff

@@ -1,15 +1,15 @@
 #include "world/level/internal.hpp"
 
-#include "redstone/world/entity/entity_codec.hpp"
-#include "redstone/world/light/chunk_input.hpp"
-#include "redstone/world/levelgen/biome_source.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/light/chunk_input.hpp"
+#include "tuff/world/levelgen/biome_source.hpp"
 // S-4：World 的 naturalSpawnScratch_ 是指向未完整类型的 unique_ptr，
 // 析构函数在本编译单元定义，因此必须在这里看到完整定义。
-#include "redstone/world/level/spawning/natural_spawner.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/world/level/world_observers.hpp"
-#include "redstone/world/loot/loot_table_registry.hpp"
-#include "redstone/world/loot/random_sequences.hpp"
+#include "tuff/world/level/spawning/natural_spawner.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
+#include "tuff/world/loot/random_sequences.hpp"
 
 #include <iostream>
 #include <set>
@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // 生成期实体标签 -> 主线程实体对象。对应 26.1 `ChunkStatusTasks.postLoadProtoChunk`
@@ -586,7 +586,7 @@ bool World::installGeneratedProtoChunk(
       proto != nullptr && !proto->entities().empty()) {
     if (!decodeGeneratedEntityTags(*this, proto->entities(), generatedEntities,
                                    entityError)) {
-      std::cerr << "redstone: generated chunk (" << pos.x << "," << pos.z
+      std::cerr << "tuff: generated chunk (" << pos.x << "," << pos.z
                 << ") entity materialization failed: " << entityError << '\n';
       return false;
     }
@@ -1518,4 +1518,4 @@ std::map<Pos, BlockState> World::allBlocks() const {
   }
   return result;
 }
-} // namespace redstone
+} // namespace tuff

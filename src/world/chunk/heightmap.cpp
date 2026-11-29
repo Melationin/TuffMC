@@ -1,13 +1,13 @@
-#include "redstone/world/chunk/heightmap.hpp"
+#include "tuff/world/chunk/heightmap.hpp"
 
-#include "redstone/world/fluid/fluid.hpp"
+#include "tuff/world/fluid/fluid.hpp"
 
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <string>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 bool leavesBlock(const BlockState &state) {
@@ -87,7 +87,7 @@ bool heightmapIsLive(HeightmapType type) {
 }
 
 bool heightmapMatches(HeightmapType type, const BlockState &state) {
-  return redstone::matches(type, state);
+  return tuff::matches(type, state);
 }
 
 Heightmap::Heightmap(HeightmapType type, int minY, int height)
@@ -166,7 +166,7 @@ void Heightmap::reset() {
 }
 
 bool Heightmap::matches(const BlockState &state) const {
-  return redstone::matches(type_, state);
+  return tuff::matches(type_, state);
 }
 
 bool Heightmap::update(int localX, int localY, int localZ,
@@ -370,4 +370,4 @@ std::array<bool, 4> ChunkHeightmaps::matchesFinalMaps(
   return finalMapMatches(state);
 }
 
-} // namespace redstone
+} // namespace tuff

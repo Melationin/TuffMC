@@ -1,10 +1,10 @@
 #include "world/block/blocks/block_families_internal.hpp"
-#include "redstone/world/block/entity/sculk_entities.hpp"
-#include "redstone/world/block/property.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/item/item.hpp"
+#include "tuff/world/block/entity/sculk_entities.hpp"
+#include "tuff/world/block/property.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/item/item.hpp"
 
-namespace redstone::detail {
+namespace tuff::detail {
 namespace {
 
 bool sculkSensorIsActive(const BlockState &state) noexcept {
@@ -225,4 +225,4 @@ void bindSculkRedstoneBehaviours(Block &block, BlockSignalBehaviours &s) {
   }
 }
 
-} // namespace redstone::detail
+} // namespace tuff::detail

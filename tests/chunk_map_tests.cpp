@@ -1,8 +1,8 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
-#include "redstone/world/levelgen/noise_chunk_generator.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
+#include "tuff/world/levelgen/noise_chunk_generator.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -14,8 +14,8 @@
 
 namespace {
 
-using namespace redstone;
-using namespace redstone::worldgen;
+using namespace tuff;
+using namespace tuff::worldgen;
 
 void require(bool cond, const char *msg) {
   if (!cond) {

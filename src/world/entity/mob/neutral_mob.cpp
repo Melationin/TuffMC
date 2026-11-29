@@ -1,12 +1,12 @@
-#include "redstone/world/entity/mob/neutral_mob.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/mob/neutral_mob.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/level/world.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
 
-namespace redstone {
+namespace tuff {
 
 namespace {
 
@@ -170,4 +170,4 @@ void NeutralMobState::startPersistentAngerTimer(Random &random, int minTicks,
       minTicks + random.nextInt(maxTicks - minTicks + 1);
 }
 
-} // namespace redstone
+} // namespace tuff

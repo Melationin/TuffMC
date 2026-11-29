@@ -1,11 +1,11 @@
-#include "redstone/commands/command.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/block/random_tick.hpp"
-#include "redstone/world/level/server_worlds.hpp"
-#include "redstone/world/chunk/storage.hpp"
-#ifdef REDSTONE_HAVE_PROTOCOL
-#include "redstone/network/session.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/commands/command.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/block/random_tick.hpp"
+#include "tuff/world/level/server_worlds.hpp"
+#include "tuff/world/chunk/storage.hpp"
+#ifdef TUFF_HAVE_PROTOCOL
+#include "tuff/network/session.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #endif
 
 #include <algorithm>
@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 
@@ -364,7 +364,7 @@ void testWeatherAndGameruleCommands(const std::filesystem::path &protocolDir) {
               world.rules.maxSnowAccumulationHeight == 4,
           "max_snow_accumulation_height updated to 4");
 
-#ifdef REDSTONE_HAVE_PROTOCOL
+#ifdef TUFF_HAVE_PROTOCOL
   if (!protocolDir.empty() && std::filesystem::exists(protocolDir)) {
     const net::ProtocolData protoData(protocolDir);
     const int gameEventId = protoData.packet("play", "clientbound", "game_event");

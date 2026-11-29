@@ -1,9 +1,9 @@
-#include "redstone/world/entity/entity.hpp"
+#include "tuff/world/entity/entity.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 nbt::Tag encodeRotations(const Rotations3f &r) {
@@ -240,4 +240,4 @@ void ArmorStand::readAdditionalSaveData(const nbt::Tag &compound) {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

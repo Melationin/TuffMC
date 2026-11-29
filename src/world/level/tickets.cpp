@@ -1,4 +1,4 @@
-#include "redstone/world/level/tickets.hpp"
+#include "tuff/world/level/tickets.hpp"
 
 #include <algorithm>
 #include <array>
@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 int sourceLevel(const std::vector<Ticket> &tickets, TicketDemand demand) {
@@ -1164,4 +1164,4 @@ TicketSourceManager::tick(const TicketHolderLookup &holders) {
   return tickets_.purgeTimedTickets(holders);
 }
 
-} // namespace redstone
+} // namespace tuff

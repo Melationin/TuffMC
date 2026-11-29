@@ -1,6 +1,6 @@
-#include "redstone/world/entity/ai/goal/goal_selector.hpp"
+#include "tuff/world/entity/ai/goal/goal_selector.hpp"
 
-namespace redstone {
+namespace tuff {
 
 void GoalSelector::addGoal(int priority, std::unique_ptr<Goal> goal) {
   if (!goal)
@@ -153,4 +153,4 @@ bool GoalSelector::hasRunningGoalWithFlag(Goal::Flag flag) const noexcept {
   return false;
 }
 
-} // namespace redstone
+} // namespace tuff

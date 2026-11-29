@@ -1,11 +1,11 @@
-#include "redstone/world/level/poi.hpp"
+#include "tuff/world/level/poi.hpp"
 
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/core/nbt.hpp"
-#include "redstone/world/chunk/region.hpp"
-#include "redstone/world/chunk/storage.hpp"
-#include "redstone/world/level/world_chunk_manager.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/core/nbt.hpp"
+#include "tuff/world/chunk/region.hpp"
+#include "tuff/world/chunk/storage.hpp"
+#include "tuff/world/level/world_chunk_manager.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -17,7 +17,7 @@
 
 namespace {
 
-using namespace redstone;
+using namespace tuff;
 
 BlockState stateWithProp(const Block &block, std::string_view key,
                          std::string_view value) {

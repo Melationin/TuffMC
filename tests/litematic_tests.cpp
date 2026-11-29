@@ -1,9 +1,9 @@
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/chunk/litematic.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/chunk/litematic.hpp"
 #include <cassert>
 #include <iostream>
 
-using namespace redstone;
+using namespace tuff;
 using nbt::Tag;
 static Tag integer(int value) {
   Tag t;

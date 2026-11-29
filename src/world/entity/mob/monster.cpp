@@ -1,15 +1,15 @@
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/ai/goal/combat_goals.hpp"
-#include "redstone/world/entity/ai/goal/common_goals.hpp"
-#include "redstone/world/entity/ai/goal/ranged_and_special_goals.hpp"
-#include "redstone/world/entity/ai/goal/target_goals.hpp"
-#include "redstone/world/entity/ai/navigation/wall_climber_navigation.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/ai/goal/combat_goals.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
+#include "tuff/world/entity/ai/navigation/wall_climber_navigation.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
 #include <memory>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 class SpiderAttackGoal final : public MeleeAttackGoal {
@@ -430,4 +430,4 @@ bool Drowned::checkSpawnObstruction(World &world) const {
   return isSpawnUnobstructed(world);
 }
 
-} // namespace redstone
+} // namespace tuff

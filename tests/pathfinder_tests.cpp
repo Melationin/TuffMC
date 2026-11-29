@@ -1,13 +1,13 @@
-#include "redstone/world/entity/ai/pathfinder/binary_heap.hpp"
-#include "redstone/world/entity/ai/pathfinder/node.hpp"
-#include "redstone/world/entity/ai/pathfinder/node_evaluator.hpp"
-#include "redstone/world/entity/ai/pathfinder/path.hpp"
-#include "redstone/world/entity/ai/pathfinder/path_finder.hpp"
-#include "redstone/world/entity/ai/pathfinder/path_type.hpp"
-#include "redstone/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/ai/pathfinder/binary_heap.hpp"
+#include "tuff/world/entity/ai/pathfinder/node.hpp"
+#include "tuff/world/entity/ai/pathfinder/node_evaluator.hpp"
+#include "tuff/world/entity/ai/pathfinder/path.hpp"
+#include "tuff/world/entity/ai/pathfinder/path_finder.hpp"
+#include "tuff/world/entity/ai/pathfinder/path_type.hpp"
+#include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -16,7 +16,7 @@
 #include <vector>
 
 namespace {
-using namespace redstone;
+using namespace tuff;
 
 void loadArea(World &world, int minX, int maxX, int minZ, int maxZ) {
   for (int cx = (minX >> 4) - 1; cx <= (maxX >> 4) + 1; ++cx) {

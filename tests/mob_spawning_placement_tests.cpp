@@ -1,12 +1,12 @@
 // S-2：SpawnPlacements / isValidSpawn / mobsAt 判定层回归测试（P-01 ~ P-07）。
 // 全部为确定性硬断言；唯一涉及随机的地方用「大样本必有一次命中」的统计断言，
 // 不锁定随机序列（见 docs/spawn/mob_spawning_testing_plan.md 第 1 节三原则）。
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/light/snapshot.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/light/snapshot.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,8 +22,8 @@
 
 namespace {
 
-using namespace redstone;
-using namespace redstone::worldgen;
+using namespace tuff;
+using namespace tuff::worldgen;
 
 void require(bool condition, const std::string &message) {
   if (!condition)

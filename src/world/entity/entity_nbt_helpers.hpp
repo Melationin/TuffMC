@@ -4,15 +4,15 @@
 ///
 /// Phase 5 起，通用标签读写（`addTag` / `intTag` / `realTag` / `strTag` / `field` /
 /// `integerField` / `realField`）与方块状态编解码（`encodeBlockStateTag` /
-/// `decodeBlockStateTag`）全部**薄转发**到 `redstone::nbt_util::*` 与
+/// `decodeBlockStateTag`）全部**薄转发**到 `tuff::nbt_util::*` 与
 /// `codec::NbtCodec<BlockState>`。保留 `entity_nbt::` 旧名称，避免大面积改动实体子类源码，
 /// 同时保证仓库内只剩一份行为实现。
 
-#include "redstone/core/codec.hpp"
-#include "redstone/core/nbt.hpp"
-#include "redstone/world/block/block_nbt_codec.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/item/item.hpp"
+#include "tuff/core/codec.hpp"
+#include "tuff/core/nbt.hpp"
+#include "tuff/world/block/block_nbt_codec.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/item/item.hpp"
 
 #include <cstdint>
 #include <initializer_list>
@@ -21,7 +21,7 @@
 #include <string_view>
 #include <utility>
 
-namespace redstone::entity_nbt {
+namespace tuff::entity_nbt {
 
 /// 向 Compound 写入字段并维护 `compoundOrder`。
 ///
@@ -161,4 +161,4 @@ inline constexpr std::pair<EquipmentSlot, const char *> kEquipmentSlotNames[] = 
     {EquipmentSlot::Body, "body"},         {EquipmentSlot::Saddle, "saddle"},
 };
 
-} // namespace redstone::entity_nbt
+} // namespace tuff::entity_nbt

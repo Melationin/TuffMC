@@ -1,10 +1,10 @@
-#include "redstone/core/periodic_cleanup.hpp"
+#include "tuff/core/periodic_cleanup.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 
 bool CleanupExecutionGate::tryAcquire() noexcept {
   bool expected = false;
@@ -216,4 +216,4 @@ PeriodicCleanupStats PeriodicCleanupManager::stats() const {
   return out;
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,11 +1,11 @@
-#include "redstone/world/entity/ai/control/body_rotation_control.hpp"
-#include "redstone/world/entity/ai/control/look_control.hpp"
-#include "redstone/world/entity/mob.hpp"
+#include "tuff/world/entity/ai/control/body_rotation_control.hpp"
+#include "tuff/world/entity/ai/control/look_control.hpp"
+#include "tuff/world/entity/mob.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 
 BodyRotationControl::BodyRotationControl(Mob &mob) : mob_(mob) {}
 
@@ -67,4 +67,4 @@ bool BodyRotationControl::isMoving() const {
   return xd * xd + zd * zd > static_cast<double>(2.5000003e-7f);
 }
 
-} // namespace redstone
+} // namespace tuff

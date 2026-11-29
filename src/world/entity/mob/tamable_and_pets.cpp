@@ -1,14 +1,14 @@
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/mob/tamable_and_pets.hpp"
-#include "redstone/world/entity/ai/goal/animal_goals.hpp"
-#include "redstone/world/entity/ai/goal/combat_goals.hpp"
-#include "redstone/world/entity/ai/goal/common_goals.hpp"
-#include "redstone/world/entity/ai/goal/ranged_and_special_goals.hpp"
-#include "redstone/world/entity/ai/goal/target_goals.hpp"
-#include "redstone/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
+#include "tuff/world/entity/ai/goal/animal_goals.hpp"
+#include "tuff/world/entity/ai/goal/combat_goals.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
+#include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/world.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -18,7 +18,7 @@
 #include <memory>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr std::array<std::string_view, 16> kDyeItemNames{
@@ -1738,4 +1738,4 @@ void Rabbit::readAdditionalSaveData(const nbt::Tag &compound) {
   Animal::readAdditionalSaveData(compound);
 }
 
-} // namespace redstone
+} // namespace tuff

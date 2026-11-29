@@ -1,16 +1,16 @@
-#include "redstone/world/entity/ai/goal/ranged_and_special_goals.hpp"
-#include "redstone/world/entity/ai/navigation/ground_path_navigation.hpp"
-#include "redstone/world/entity/ai/util/random_pos.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
+#include "tuff/world/entity/ai/navigation/ground_path_navigation.hpp"
+#include "tuff/world/entity/ai/util/random_pos.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 
 namespace {
 
@@ -497,4 +497,4 @@ void AvoidEntityGoal::tick(World &world) {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

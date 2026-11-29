@@ -1,8 +1,8 @@
-#include "redstone/world/entity/ai/sensing/sensing.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/ai/sensing/sensing.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/level/world.hpp"
 
-namespace redstone {
+namespace tuff {
 
 Sensing::Sensing(Mob &mob) : mob_(mob) {}
 
@@ -29,4 +29,4 @@ bool Sensing::hasLineOfSight(World &world, const Entity &target) {
   return los;
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -7,12 +7,12 @@
 #include "world/block/block_transform_overrides.hpp"
 
 #include "world/level/internal.hpp"
-#include "redstone/world/block/block_transform.hpp"
+#include "tuff/world/block/block_transform.hpp"
 
 #include <string>
 #include <string_view>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 void setShape(BlockState &state, std::string_view shape) {
@@ -144,4 +144,4 @@ void bindBlockTransformOverrides(Block &block) {
 }
 } // namespace detail
 
-} // namespace redstone
+} // namespace tuff

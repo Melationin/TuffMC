@@ -1,15 +1,15 @@
 #include "world/level/internal.hpp"
 
-#include "redstone/world/level/spawning/natural_spawner.hpp"
-#include "redstone/world/levelgen/biome_source.hpp"
-#include "redstone/world/levelgen/climate.hpp"
-#include "redstone/world/levelgen/noise_router.hpp"
+#include "tuff/world/level/spawning/natural_spawner.hpp"
+#include "tuff/world/levelgen/biome_source.hpp"
+#include "tuff/world/levelgen/climate.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 namespace {
 int readNibbleLight(const std::optional<std::array<std::uint8_t, 2048>> &layer,
                     Pos pos) {
@@ -598,4 +598,4 @@ void World::tick() {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

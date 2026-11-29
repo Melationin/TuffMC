@@ -1,9 +1,9 @@
-#include "redstone/world/chunk/terrain_codec.hpp"
-#include "redstone/world/block/entity/block_entity.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/block/entity/storage_entities.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/item/item.hpp"
+#include "tuff/world/chunk/terrain_codec.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/item/item.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,8 +16,8 @@
 #include <string>
 #include <vector>
 
-using namespace redstone;
-using namespace redstone::terrain;
+using namespace tuff;
+using namespace tuff::terrain;
 
 namespace {
 void require(bool condition, const char *message) {

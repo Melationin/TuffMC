@@ -1,12 +1,12 @@
-#include "redstone/world/block/block_transform.hpp"
+#include "tuff/world/block/block_transform.hpp"
 
-#include "redstone/world/level/engine_types.hpp"
-#include "redstone/world/levelgen/structure.hpp"
+#include "tuff/world/level/engine_types.hpp"
+#include "tuff/world/levelgen/structure.hpp"
 
 #include <string>
 #include <string_view>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // 对应 Rotation.rotate(Direction)：Y 轴朝向不随绕 Y 旋转改变。
@@ -385,4 +385,4 @@ BlockState blockTransformApply(const BlockState &state, Mirror mirror,
   return blockTransformRotate(blockTransformMirror(state, mirror), rotation);
 }
 
-} // namespace redstone
+} // namespace tuff

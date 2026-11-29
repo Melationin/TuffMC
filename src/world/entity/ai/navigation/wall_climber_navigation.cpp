@@ -1,11 +1,11 @@
-#include "redstone/world/entity/ai/navigation/wall_climber_navigation.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/ai/navigation/wall_climber_navigation.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 
 WallClimberNavigation::WallClimberNavigation(Mob &mob)
     : GroundPathNavigation(mob) {}
@@ -71,4 +71,4 @@ void WallClimberNavigation::tick(World &world) {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

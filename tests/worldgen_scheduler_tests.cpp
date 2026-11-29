@@ -1,7 +1,7 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/light/chunk_input.hpp"
-#include "redstone/world/chunk/terrain_codec.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/light/chunk_input.hpp"
+#include "tuff/world/chunk/terrain_codec.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,8 +21,8 @@
 
 namespace {
 
-using namespace redstone;
-using namespace redstone::worldgen;
+using namespace tuff;
+using namespace tuff::worldgen;
 
 std::uint64_t hashChunkBlocksAndBiomes(const BaseChunk &chunk) {
   std::uint64_t h = 14695981039346656037ULL;
@@ -153,7 +153,7 @@ void testClusteredLightService(const WorldgenRegistries &reg) {
   const auto *endSettings = reg.findNoiseSettings("minecraft:end");
   assert(endSettings != nullptr);
   auto endBiomes = std::make_shared<TheEndBiomeSource>();
-  NoiseBasedChunkGenerator gen(reg, *endSettings, endBiomes, redstone::endDimensionType().minY, redstone::endDimensionType().height);
+  NoiseBasedChunkGenerator gen(reg, *endSettings, endBiomes, tuff::endDimensionType().minY, tuff::endDimensionType().height);
 
   World world(0, 256);
   LightWorkerOptions lopts;
@@ -1392,8 +1392,8 @@ void testAsyncWorldGenLightNonBlocking(const WorldgenRegistries &reg) {
   assert(endSettings != nullptr);
   auto endBiomes = std::make_shared<TheEndBiomeSource>();
   NoiseBasedChunkGenerator gen(reg, *endSettings, endBiomes,
-                               redstone::endDimensionType().minY,
-                               redstone::endDimensionType().height);
+                               tuff::endDimensionType().minY,
+                               tuff::endDimensionType().height);
 
   World world(0, 256);
   LightWorkerOptions lopts;

@@ -11,10 +11,10 @@
 //   * --sync-light：在生成 worker 内联算光（config.asyncWorldGenLight=false），
 //     用于对比同步算光的吞吐与实体产出。
 
-#include "redstone/core/allocator.hpp"
-#include "redstone/world/level/dimension.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
+#include "tuff/core/allocator.hpp"
+#include "tuff/world/level/dimension.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
 #include <array>
@@ -38,8 +38,8 @@
 
 namespace {
 
-using namespace redstone;
-using namespace redstone::worldgen;
+using namespace tuff;
+using namespace tuff::worldgen;
 
 std::unique_ptr<NoiseBasedChunkGenerator>
 makeGenerator(const WorldgenRegistries &registries, const std::string &dim) {
@@ -100,7 +100,7 @@ long statusKb(const char *field) {
 long peakRssKb() { return statusKb("VmHWM:"); }
 long currentRssKb() { return statusKb("VmRSS:"); }
 
-#ifdef REDSTONE_USE_JEMALLOC
+#ifdef TUFF_USE_JEMALLOC
 std::size_t jemallocStat(const char *name) {
   std::size_t value = 0;
   std::size_t len = sizeof(value);
@@ -110,7 +110,7 @@ std::size_t jemallocStat(const char *name) {
 }
 #endif
 
-#ifdef REDSTONE_USE_JEMALLOC
+#ifdef TUFF_USE_JEMALLOC
 bool dumpJemallocHeapProfile(const char *path) {
   const char *name = path;
   return je_mallctl("prof.dump", nullptr, nullptr, &name, sizeof(name)) == 0;
@@ -983,7 +983,7 @@ int main(int argc, char **argv) {
               lightChecksum += value;
         }
         // 诊断用：把每块的光照校验和逐行写出，便于两次运行逐块 diff。
-        if (const char *dumpPath = std::getenv("REDSTONE_LIGHT_DUMP")) {
+        if (const char *dumpPath = std::getenv("TUFF_LIGHT_DUMP")) {
           for (int s = 0; s < proto->sectionCount(); ++s) {
             const ProtoChunkSection &sec = proto->section(s);
             std::uint64_t blockSum = 0;
@@ -1192,7 +1192,7 @@ int main(int argc, char **argv) {
       printMemLine("non-chunk (caches/arena)",
                    rssTotal > chunkBytes ? rssTotal - chunkBytes : 0,
                    rssBytes);
-#ifdef REDSTONE_USE_JEMALLOC
+#ifdef TUFF_USE_JEMALLOC
       std::printf("  jemalloc: allocated=%.1f MB active=%.1f MB "
                   "resident=%.1f MB mapped=%.1f MB metadata=%.1f MB\n",
                   jemallocStat("stats.allocated") / 1048576.0,
@@ -1203,7 +1203,7 @@ int main(int argc, char **argv) {
 #endif
       std::fflush(stdout);
     }
-#ifdef REDSTONE_USE_JEMALLOC
+#ifdef TUFF_USE_JEMALLOC
     if (jemallocDumpPath != nullptr)
       dumpJemallocStats(jemallocDumpPath);
     if (heapProfilePath != nullptr &&

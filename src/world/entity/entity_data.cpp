@@ -1,7 +1,7 @@
-#include "redstone/world/entity/entity_data.hpp"
+#include "tuff/world/entity/entity_data.hpp"
 #include <stdexcept>
 
-namespace redstone {
+namespace tuff {
 
 void SynchedEntityData::defineRaw(std::uint8_t id,
                                   EntityDataSerializer serializer,
@@ -105,4 +105,4 @@ std::vector<EntityDataEntry> SynchedEntityData::getAllValues() const {
   return result;
 }
 
-} // namespace redstone
+} // namespace tuff

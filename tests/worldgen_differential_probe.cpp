@@ -1,5 +1,5 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -16,8 +16,8 @@
 
 namespace {
 
-using namespace redstone;
-using namespace redstone::worldgen;
+using namespace tuff;
+using namespace tuff::worldgen;
 
 struct ProbeRequest {
   std::int64_t seed = 0;
@@ -102,8 +102,8 @@ makeGenerator(const WorldgenRegistries &reg, const std::string &dim) {
         reg, *settings,
         std::make_shared<MultiNoiseBiomeSource>(
             MultiNoiseBiomeSource::createNether()),
-        redstone::netherDimensionType().minY,
-        redstone::netherDimensionType().height);
+        tuff::netherDimensionType().minY,
+        tuff::netherDimensionType().height);
   }
   if (dim == "minecraft:the_end") {
     const auto *settings = reg.findNoiseSettings("minecraft:end");
@@ -111,8 +111,8 @@ makeGenerator(const WorldgenRegistries &reg, const std::string &dim) {
       throw std::runtime_error("missing minecraft:end noise settings");
     return std::make_unique<NoiseBasedChunkGenerator>(
         reg, *settings, std::make_shared<TheEndBiomeSource>(),
-        redstone::endDimensionType().minY,
-        redstone::endDimensionType().height);
+        tuff::endDimensionType().minY,
+        tuff::endDimensionType().height);
   }
   throw std::invalid_argument("unsupported dimension: " + dim);
 }

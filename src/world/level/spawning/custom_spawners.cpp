@@ -9,17 +9,17 @@
 //
 // 未实现项全部显式 TODO(S-5) 并写入 docs/spawn/mob_spawning_implementation.md。
 
-#include "redstone/world/level/spawning/custom_spawners.hpp"
+#include "tuff/world/level/spawning/custom_spawners.hpp"
 
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/level/poi.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/level/spawning/mobs_at.hpp"
-#include "redstone/world/levelgen/noise_router.hpp"
-#include "redstone/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/level/poi.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/level/spawning/mobs_at.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -29,7 +29,7 @@
 #include <string>
 #include <vector>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 const EntityType *typeOrNull(std::string_view id) {
@@ -212,7 +212,7 @@ bool WanderingTraderSpawner::spawn(World &world, CustomSpawnerStats &stats) {
   const EntityType *llamaType = typeOrNull("minecraft:trader_llama");
   if (traderType == nullptr || llamaType == nullptr) {
     // 类型注册表缺项属于构建错误，显式失败而不是静默。
-    std::cerr << "redstone: custom spawner missing entity type for wandering "
+    std::cerr << "tuff: custom spawner missing entity type for wandering "
                  "trader\n";
     return false;
   }
@@ -546,7 +546,7 @@ void VillageSiege::tick(World &world, bool spawnEnemies,
   static bool logged = false;
   if (!logged) {
     logged = true;
-    std::cerr << "redstone: S-5 VillageSiege is explicitly unimplemented "
+    std::cerr << "tuff: S-5 VillageSiege is explicitly unimplemented "
                  "(no village DistanceTracker / ROLL_VILLAGE_SIEGE clock "
                  "marker); no siege zombies will be spawned\n";
   }
@@ -564,12 +564,12 @@ void CustomSpawnerSet::tick(World &world, bool spawnEnemies) {
   villageSiege.tick(world, spawnEnemies, stats);
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen
 
 // ===========================================================================
 // World::tickCustomSpawners：对应 ServerLevel.tickCustomSpawners
 // ===========================================================================
-void redstone::World::tickCustomSpawners(bool spawnEnemies) {
+void tuff::World::tickCustomSpawners(bool spawnEnemies) {
   if (!customSpawnersEnabled)
     return;
   const auto start = std::chrono::steady_clock::now();

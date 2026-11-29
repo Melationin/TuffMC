@@ -1,5 +1,5 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/light/light.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/light/light.hpp"
 
 #include <iostream>
 #include <sstream>
@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 

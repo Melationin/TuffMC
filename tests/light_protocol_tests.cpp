@@ -1,6 +1,6 @@
-#include "redstone/network/session.hpp"
-#include "redstone/core/hash.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/network/session.hpp"
+#include "tuff/core/hash.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,8 +13,8 @@
 #include <string_view>
 #include <vector>
 
-using namespace redstone;
-using namespace redstone::net;
+using namespace tuff;
+using namespace tuff::net;
 
 namespace {
 std::vector<Bytes> records;
@@ -1150,7 +1150,7 @@ int main(int argc, char **argv) {
     unknownOpticsRemainUnpublished(data);
     immediateChunkSendThenLightUpdateAndForgetSkip(data);
     lightBackpressure(data);
-    if (const char *path = std::getenv("REDSTONE_PLAY_FIXTURE")) {
+    if (const char *path = std::getenv("TUFF_PLAY_FIXTURE")) {
       std::ofstream file(path, std::ios::binary);
       for (const auto &body : records) {
         Writer record;

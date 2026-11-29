@@ -1,8 +1,8 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
-#include "redstone/world/entity/vehicles.hpp"
+#include "tuff/world/entity/vehicles.hpp"
 
-namespace redstone {
+namespace tuff {
 Minecart::Minecart(World &world, Vec3 pos, std::string typeName)
     : VehicleEntity(std::move(typeName)) {
   blocksBuilding = true;
@@ -865,4 +865,4 @@ bool MinecartFurnace::readAdditionalSaveDataChecked(World &world,
     pushForce = {px.value_or(0.0), 0.0, pz.value_or(0.0)};
   return true;
 }
-} // namespace redstone
+} // namespace tuff

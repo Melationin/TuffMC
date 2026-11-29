@@ -1,13 +1,13 @@
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/block/block_leaves.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/block_leaves.hpp"
+#include "tuff/world/level/world.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 
 #include <array>
 #include <cmath>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 
 std::array<Direction, 6> lookingDirections(float yaw, float pitch) {
   const double yr = yaw * std::numbers::pi / 180.0;
@@ -157,4 +157,4 @@ bool Block::performBonemeal(World &world, Pos pos,
          interactionBehaviours_.performBonemeal(world, pos, state);
 }
 
-} // namespace redstone
+} // namespace tuff

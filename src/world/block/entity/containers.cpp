@@ -1,26 +1,26 @@
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/entity/item/experience_orb.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/fluid/fluid_flow.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/potion_brewing.hpp"
-#include "redstone/world/item/recipe.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/world/loot/loot_table.hpp"
-#include "redstone/world/loot/loot_table_registry.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/entity/item/experience_orb.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/potion_brewing.hpp"
+#include "tuff/world/item/recipe.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
+#include "tuff/core/shapes.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <string>
 #include <utility>
-#include "redstone/world/level/block_entity_tickers.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/block_entity_tickers.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 inline double randomTriangle(Random &rng, double origin, double deviation) {
@@ -2632,4 +2632,4 @@ std::shared_ptr<AbstractFurnaceBlockEntity> furnaceEntityAt(const World &world,
   return blockEntityCast<AbstractFurnaceBlockEntity>(world.containerEntity(pos));
 }
 
-} // namespace redstone
+} // namespace tuff

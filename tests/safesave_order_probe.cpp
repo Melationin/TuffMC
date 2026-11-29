@@ -1,5 +1,5 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/block/entity/piston.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/block/entity/piston.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -7,7 +7,7 @@
 #include <map>
 #include <string>
 #include <vector>
-using namespace redstone;
+using namespace tuff;
 namespace {
 void load(World &w) {
   for (int c : {-1, 0, 1, 511, 512})

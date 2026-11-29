@@ -1,15 +1,15 @@
-#include "redstone/world/block/entity/block_entity.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/level/block_entity_tickers.hpp"
-#include "redstone/world/level/world.hpp"
-#ifdef REDSTONE_HAVE_PROTOCOL
-#include "redstone/network/session.hpp"
-#include "redstone/network/wire.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/block_entity_tickers.hpp"
+#include "tuff/world/level/world.hpp"
+#ifdef TUFF_HAVE_PROTOCOL
+#include "tuff/network/session.hpp"
+#include "tuff/network/wire.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #endif
 
 #include <cassert>
@@ -20,7 +20,7 @@
 #include <type_traits>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 
 // Compile-time zero-vtable verification across all BlockEntity types.
 static_assert(!std::is_polymorphic_v<BlockEntity>);
@@ -281,8 +281,8 @@ void testWorldLifecycleAndFlags256() {
   assert(world.blockEntityTickers().genericBlockEntityTickers.empty());
 }
 
-#ifdef REDSTONE_HAVE_PROTOCOL
-using namespace redstone::net;
+#ifdef TUFF_HAVE_PROTOCOL
+using namespace tuff::net;
 
 struct CapturedPacket {
   int id = -1;
@@ -731,7 +731,7 @@ int main(int argc, char **argv) {
   testDescriptorsAndCast();
   testWorldLifecycleAndFlags256();
   testBlockEntityTypeDescHooksAndMetadata();
-#ifdef REDSTONE_HAVE_PROTOCOL
+#ifdef TUFF_HAVE_PROTOCOL
   if (argc < 2) {
     std::cerr << "missing protocol775 assets directory argument\n";
     return 1;

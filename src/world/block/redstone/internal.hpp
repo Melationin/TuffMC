@@ -2,13 +2,13 @@
 // 红石实现模块内部共享辅助工具：集中提供 `src/redstone/*.cpp` 通用的红石粉连接常量、
 // 方向表/旋转、快速位域属性读取及掉落拆除辅助函数，避免在各子模块中重复样板代码。
 
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/block/redstone.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/block/redstone.hpp"
 
 #include <array>
 #include <cstdint>
 
-namespace redstone::redstone_detail {
+namespace tuff::redstone_detail {
 
 // 红石粉四向连接的规范枚举取值，对应 `property.cpp` 中 `WallNorth`/`WallEast`/`WallSouth`/`WallWest`
 // 与墙体共用的规范取值索引（`0=none`、`5=side`、`6=up`），以便直接对 `packed()` 做整数读写。
@@ -123,4 +123,4 @@ inline void dropAndRemoveBlock(World &world, Pos pos, const BlockState &state) {
   world.removeBlock(pos, false);
 }
 
-} // namespace redstone::redstone_detail
+} // namespace tuff::redstone_detail

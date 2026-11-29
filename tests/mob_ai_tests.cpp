@@ -1,9 +1,9 @@
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -13,7 +13,7 @@
 #include <vector>
 
 namespace {
-using namespace redstone;
+using namespace tuff;
 
 void require(bool cond, const char *expr, int line) {
   if (!cond) {

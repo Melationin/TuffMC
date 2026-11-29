@@ -1,9 +1,9 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/light/light.hpp"
-#include "redstone/world/light/chunk_input.hpp"
-#include "redstone/world/light/initial_chunk_lighter.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
-#include "redstone/world/chunk/storage.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/light/light.hpp"
+#include "tuff/world/light/chunk_input.hpp"
+#include "tuff/world/light/initial_chunk_lighter.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
+#include "tuff/world/chunk/storage.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +19,7 @@
 #include <unordered_set>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 void require(bool condition, const char *message) {

@@ -1,7 +1,7 @@
-#include "redstone/network/wire.hpp"
-#include "redstone/commands/command.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/item/item.hpp"
+#include "tuff/network/wire.hpp"
+#include "tuff/commands/command.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/item/item.hpp"
 #include <algorithm>
 #include <bit>
 #include <deque>
@@ -10,7 +10,7 @@
 #include <map>
 #include <sstream>
 
-namespace redstone::net {
+namespace tuff::net {
 void Writer::u8(std::uint8_t v) { data.push_back(v); }
 void Writer::bool_(bool v) { u8(v ? 1 : 0); }
 void Writer::i16(std::int16_t v) {
@@ -140,15 +140,15 @@ Bytes frame(int id, std::span<const std::uint8_t> payload) {
   w.raw(b.data);
   return std::move(w.data);
 }
-Bytes encodeCommandTree(const redstone::command::Node &root) {
+Bytes encodeCommandTree(const tuff::command::Node &root) {
   // ClientboundCommandsPacket enumerates nodes breadth first and then writes the
   // root index; children refer to the ids assigned in that same order.
-  std::vector<const redstone::command::Node *> order;
-  std::map<const redstone::command::Node *, int> ids;
-  std::deque<const redstone::command::Node *> queue;
+  std::vector<const tuff::command::Node *> order;
+  std::map<const tuff::command::Node *, int> ids;
+  std::deque<const tuff::command::Node *> queue;
   queue.push_back(&root);
   while (!queue.empty()) {
-    const redstone::command::Node *node = queue.front();
+    const tuff::command::Node *node = queue.front();
     queue.pop_front();
     if (ids.contains(node))
       continue;
@@ -162,19 +162,19 @@ Bytes encodeCommandTree(const redstone::command::Node &root) {
   constexpr std::uint8_t kFlagRestricted = 32;
   Writer out;
   out.varInt(static_cast<std::int32_t>(order.size()));
-  for (const redstone::command::Node *node : order) {
+  for (const tuff::command::Node *node : order) {
     const bool hasCustomSuggestions =
-        node->kind == redstone::command::Node::Kind::Argument &&
+        node->kind == tuff::command::Node::Kind::Argument &&
         (!node->suggestions.empty() ||
          static_cast<bool>(node->dynamicSuggestions));
     std::uint8_t flags = 0;
     switch (node->kind) {
-    case redstone::command::Node::Kind::Root:
+    case tuff::command::Node::Kind::Root:
       break;
-    case redstone::command::Node::Kind::Literal:
+    case tuff::command::Node::Kind::Literal:
       flags = 1;
       break;
-    case redstone::command::Node::Kind::Argument:
+    case tuff::command::Node::Kind::Argument:
       flags = 2;
       break;
     }
@@ -188,28 +188,28 @@ Bytes encodeCommandTree(const redstone::command::Node &root) {
     out.varInt(static_cast<std::int32_t>(node->children.size()));
     for (const auto &child : node->children)
       out.varInt(ids.at(child.get()));
-    if (node->kind == redstone::command::Node::Kind::Literal) {
+    if (node->kind == tuff::command::Node::Kind::Literal) {
       out.string(node->name);
-    } else if (node->kind == redstone::command::Node::Kind::Argument) {
+    } else if (node->kind == tuff::command::Node::Kind::Argument) {
       out.string(node->name);
-      if (node->argumentKind == redstone::command::Node::ArgumentKind::Float) {
+      if (node->argumentKind == tuff::command::Node::ArgumentKind::Float) {
         out.varInt(1); // brigadier:float
         out.u8(3);     // ArgumentUtils.createNumberFlags(true, true)
         out.f32(static_cast<float>(node->minimum));
         out.f32(static_cast<float>(node->maximum));
       } else if (node->argumentKind ==
-                 redstone::command::Node::ArgumentKind::Time) {
+                 tuff::command::Node::ArgumentKind::Time) {
         out.varInt(43); // minecraft:time
         out.i32(static_cast<std::int32_t>(node->minimum));
       } else if (node->argumentKind ==
-                 redstone::command::Node::ArgumentKind::Resource) {
+                 tuff::command::Node::ArgumentKind::Resource) {
         // Official 26.1 ArgumentTypeInfos / BuiltInRegistries probe:
         // minecraft:resource=46 and ResourceArgument.Info writes its registry
         // ResourceKey as an Identifier.
         out.varInt(46); // minecraft:resource
         out.string(node->resourceRegistry);
       } else if (node->argumentKind ==
-                 redstone::command::Node::ArgumentKind::Players) {
+                 tuff::command::Node::ArgumentKind::Players) {
         out.varInt(6); // minecraft:entity (EntityArgument.players())
         out.u8(0x02);  // FLAG_PLAYERS_ONLY
       } else {
@@ -1025,4 +1025,4 @@ Bytes encodeLightUpdate(const ProtocolLightUpdate &update) {
   appendLightSections(out, update);
   return std::move(out.data);
 }
-} // namespace redstone::net
+} // namespace tuff::net

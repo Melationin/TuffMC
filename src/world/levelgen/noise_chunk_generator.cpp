@@ -1,16 +1,16 @@
-#include "redstone/world/levelgen/noise_chunk_generator.hpp"
+#include "tuff/world/levelgen/noise_chunk_generator.hpp"
 
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/levelgen/jigsaw.hpp"
-#include "redstone/world/level/spawning/natural_spawner.hpp"
-#include "redstone/world/levelgen/random_source.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/jigsaw.hpp"
+#include "tuff/world/level/spawning/natural_spawner.hpp"
+#include "tuff/world/levelgen/random_source.hpp"
 
 #include <algorithm>
 #include <iostream>
 #include <set>
 #include <stdexcept>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 // 结构缓存类型 ChunkStructureData 已提升到 worldgen/structure.hpp（S-2），
@@ -727,7 +727,7 @@ void NoiseBasedChunkGenerator::spawnOriginalMobs(WorldGenRegion &region,
   if (biomeSettings == nullptr) {
     // 原版群系必然在注册表里；缺失说明资产/注册表不一致，按「无刷怪表」保守处理
     //（不伪造空表以外的语义，也不静默生成）。
-    std::cerr << "redstone: chunk-generation spawn skipped: unknown biome "
+    std::cerr << "tuff: chunk-generation spawn skipped: unknown biome "
               << biome << '\n';
     return;
   }
@@ -956,4 +956,4 @@ BaseChunk::OpaqueUniquePtr cloneChunkStructureDataRaw(const void *raw) {
                                     &deleteChunkStructureData);
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

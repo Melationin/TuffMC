@@ -1,6 +1,6 @@
-#include "redstone/world/entity/mob.hpp"
+#include "tuff/world/entity/mob.hpp"
 
-namespace redstone {
+namespace tuff {
 
 WaterAnimal::WaterAnimal(std::string_view typeId) : PathfinderMob(typeId) {}
 
@@ -15,4 +15,4 @@ bool AgeableWaterCreature::checkSpawnObstruction(World &world) const {
   return isSpawnUnobstructed(world);
 }
 
-} // namespace redstone
+} // namespace tuff

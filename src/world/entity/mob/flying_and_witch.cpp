@@ -1,10 +1,10 @@
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/mob/flying_and_witch.hpp"
-#include "redstone/world/entity/ai/goal/common_goals.hpp"
-#include "redstone/world/entity/ai/goal/target_goals.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/entity/projectile/thrown_potion.hpp"
-#include "redstone/world/item/item.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/flying_and_witch.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/thrown_potion.hpp"
+#include "tuff/world/item/item.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -13,7 +13,7 @@
 #include <numbers>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr float kDegToRadF = static_cast<float>(std::numbers::pi) / 180.0f;
@@ -878,4 +878,4 @@ void Witch::performRangedAttack(World &world, LivingEntity &target,
   world.addEntity(std::move(potion));
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,12 +1,12 @@
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/block/entity/block_entity.hpp"
-#include "redstone/world/block/entity/storage_entities.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/world/entity/projectiles.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/world/entity/projectiles.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 
 // Batch 5：「纯存储型」方块实体（13 种）的行为断言。
 //

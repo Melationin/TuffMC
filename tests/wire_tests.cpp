@@ -1,8 +1,8 @@
-#include "redstone/core/nbt.hpp"
-#include "redstone/network/stream_codec.hpp"
-#include "redstone/network/wire.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/item/item_wire_codec.hpp"
+#include "tuff/core/nbt.hpp"
+#include "tuff/network/stream_codec.hpp"
+#include "tuff/network/wire.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/item/item_wire_codec.hpp"
 #include <bit>
 #include <cassert>
 #include <cstdlib>
@@ -12,8 +12,8 @@
 #include <limits>
 #include <thread>
 
-using namespace redstone;
-using namespace redstone::net;
+using namespace tuff;
+using namespace tuff::net;
 template <class F> void rejects(F f) {
   bool caught = false;
   try {
@@ -294,7 +294,7 @@ static void chunks(const std::filesystem::path &assets) {
     BlockState("minecraft:registry_growth_" + std::to_string(i));
   encoder.join();
   // Optional binary fixture, decoded by the actual Java 26.1 PLAY codec.
-  if (const char *file = std::getenv("REDSTONE_WIRE_FIXTURE")) {
+  if (const char *file = std::getenv("TUFF_WIRE_FIXTURE")) {
     Writer record, packet;
     packet.varInt(45);
     packet.raw(bytes);

@@ -1,8 +1,8 @@
-#include "redstone/world/level/poi.hpp"
+#include "tuff/world/level/poi.hpp"
 
-#include "redstone/world/level/world.hpp"
-#include "redstone/core/nbt.hpp"
-#include "redstone/world/chunk/region.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/core/nbt.hpp"
+#include "tuff/world/chunk/region.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +14,7 @@
 #include <tuple>
 #include <unordered_map>
 
-namespace redstone {
+namespace tuff {
 namespace detail {
 const std::uint8_t *gPoiStateData = nullptr;
 std::uint32_t gPoiStateCount = 0;
@@ -1544,4 +1544,4 @@ PoiStorage::findClosestPortal(PoiPos center, int radius,
   return flushGuaranteedPrefix(std::numeric_limits<std::int64_t>::max());
 }
 
-} // namespace redstone
+} // namespace tuff

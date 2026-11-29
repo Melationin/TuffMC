@@ -1,17 +1,17 @@
-#include "redstone/world/block/entity/sculk_entities.hpp"
+#include "tuff/world/block/entity/sculk_entities.hpp"
 #include "world/block/entity/sculk_entities_detail.hpp"
 
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/block/property.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/item/item_entity.hpp"
-#include "redstone/world/entity/living_entity.hpp"
-#include "redstone/world/entity/mob_effects.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/entity/projectiles.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/block/property.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/mob_effects.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectiles.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -23,7 +23,7 @@
 #include <string_view>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr std::array<Direction, 6> kAllDirections{
@@ -1286,4 +1286,4 @@ void sculkCatalystOnDetach(World &world, BlockEntity &be) {
 
 } // namespace sculk_detail
 
-} // namespace redstone
+} // namespace tuff

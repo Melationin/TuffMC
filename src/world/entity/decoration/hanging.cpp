@@ -1,12 +1,12 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
-#include "redstone/world/entity/decorative_entities.hpp"
-#include "redstone/world/block/redstone.hpp"
+#include "tuff/world/entity/decorative_entities.hpp"
+#include "tuff/world/block/redstone.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 Vec3 dirStepVec(Direction direction) {
@@ -251,4 +251,4 @@ bool ItemFrame::readAdditionalSaveDataChecked(World &world,
   return true;
 }
 
-} // namespace redstone
+} // namespace tuff

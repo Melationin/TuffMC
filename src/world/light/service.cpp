@@ -14,9 +14,9 @@
 
 #include "world/light/block_light_engine.hpp"
 
-#include "redstone/world/chunk/chunk_section.hpp"
+#include "tuff/world/chunk/chunk_section.hpp"
 
-namespace redstone {
+namespace tuff {
 
 using light_internal::applyThreadAffinity;
 using light_internal::chunkKey;
@@ -2282,4 +2282,4 @@ bool LightService::processChunkBatchForTesting(int chunkX, int chunkZ) {
 }
 void LightService::close() { impl_->close(); }
 
-} // namespace redstone
+} // namespace tuff

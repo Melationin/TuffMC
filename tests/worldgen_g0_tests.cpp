@@ -1,9 +1,9 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/light/service.hpp"
-#include "redstone/core/nbt.hpp"
-#include "redstone/world/chunk/region.hpp"
-#include "redstone/world/chunk/terrain_codec.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/light/service.hpp"
+#include "tuff/core/nbt.hpp"
+#include "tuff/world/chunk/region.hpp"
+#include "tuff/world/chunk/terrain_codec.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
 
 #include <cassert>
 #include <filesystem>
@@ -20,8 +20,8 @@ void require(bool cond, const char *msg) {
     throw std::runtime_error(msg);
 }
 
-using namespace redstone;
-using namespace redstone::worldgen;
+using namespace tuff;
+using namespace tuff::worldgen;
 
 class TestTerrainGenerator final : public ChunkGenerator {
 public:

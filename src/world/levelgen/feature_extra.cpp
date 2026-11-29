@@ -1,10 +1,10 @@
-#include "redstone/world/levelgen/feature.hpp"
+#include "tuff/world/levelgen/feature.hpp"
 
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/levelgen/chunk_generator.hpp"
-#include "redstone/world/levelgen/jigsaw.hpp"
-#include "redstone/world/levelgen/noise_chunk_generator.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/levelgen/jigsaw.hpp"
+#include "tuff/world/levelgen/noise_chunk_generator.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 using feature_detail::regionGetBlockState;
@@ -3236,4 +3236,4 @@ bool placeExtraConfiguredFeature(const ConfiguredFeature &cf,
   }
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

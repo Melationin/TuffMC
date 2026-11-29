@@ -1,16 +1,16 @@
-#include "redstone/world/entity/ai/util/random_pos.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/ai/navigation/path_navigation.hpp"
-#include "redstone/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/ai/util/random_pos.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/ai/navigation/path_navigation.hpp"
+#include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <cmath>
 #include <limits>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 
 namespace {
 
@@ -353,4 +353,4 @@ std::optional<Pos> LandRandomPos::movePosUpOutOfSolid(World &world,
              : std::nullopt;
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,13 +1,13 @@
-#include "redstone/world/entity/ai/goal/target_goals.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 
-namespace redstone {
+namespace tuff {
 
 // ===========================================================================
 // TargetingConditions
@@ -283,4 +283,4 @@ void NearestAttackableTargetGoal::start(World &world) {
   TargetGoal::start(world);
 }
 
-} // namespace redstone
+} // namespace tuff

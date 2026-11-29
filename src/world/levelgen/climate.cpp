@@ -1,6 +1,6 @@
-#include "redstone/world/levelgen/climate.hpp"
+#include "tuff/world/levelgen/climate.hpp"
 
-#include "redstone/world/levelgen/noise_router.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 constexpr int kChildrenPerNode = 6;
@@ -403,4 +403,4 @@ Pos ClimateSpawnFinder::findSpawnPosition(
   return best.location;
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

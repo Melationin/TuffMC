@@ -1,9 +1,9 @@
-#include "redstone/world/level/world.hpp"
-#ifdef REDSTONE_HAVE_PROTOCOL
-#include "redstone/network/wire.hpp"
+#include "tuff/world/level/world.hpp"
+#ifdef TUFF_HAVE_PROTOCOL
+#include "tuff/network/wire.hpp"
 #endif
-#include "redstone/world/levelgen/worldgen.hpp"
-#include "redstone/world/level/world_chunk_manager.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
+#include "tuff/world/level/world_chunk_manager.hpp"
 
 #include <array>
 #include <bit>
@@ -17,7 +17,7 @@
 
 namespace {
 
-using namespace redstone::worldgen;
+using namespace tuff::worldgen;
 
 void require(bool cond, const std::string &msg) {
   if (!cond)
@@ -119,8 +119,8 @@ constexpr std::array<QuartExpect, 14> kEndGolden = {{
     {-987654321LL, 800, 16, 600, "minecraft:end_midlands"},
 }};
 
-#ifdef REDSTONE_HAVE_PROTOCOL
-std::vector<int> readWirePaletted(redstone::net::Reader &r, int count,
+#ifdef TUFF_HAVE_PROTOCOL
+std::vector<int> readWirePaletted(tuff::net::Reader &r, int count,
                                   int globalBits) {
   const int bits = r.u8();
   if (bits == 0)
@@ -186,12 +186,12 @@ void testPresetsAndVanillaProbes(const std::filesystem::path &worldgenDir) {
 
   for (const std::int64_t seed : {123456789LL, -987654321LL}) {
     const RandomState owRs = RandomState::create(*owSettings, reg, seed);
-    const redstone::Pos spawn = owRs.sampler().findSpawnPosition();
+    const tuff::Pos spawn = owRs.sampler().findSpawnPosition();
     if (seed == 123456789LL) {
-      require(spawn == (redstone::Pos{67, 0, -37}),
+      require(spawn == (tuff::Pos{67, 0, -37}),
               "spawn seed 123456789 mismatch");
     } else {
-      require(spawn == (redstone::Pos{-38, 0, -294}),
+      require(spawn == (tuff::Pos{-38, 0, -294}),
               "spawn seed -987654321 mismatch");
     }
 
@@ -325,7 +325,7 @@ void testProtoChunkWorldAndWireRoundtrip(
   };
 
   TestBiomeGenerator gen(owBiomes, rs.sampler());
-  redstone::World world(-64, 320);
+  tuff::World world(-64, 320);
   ChunkGenerationPipeline pipeline(gen, 123456789LL, nullptr, &world);
   require(pipeline.generateAndInstallIntoWorld({250, 250}, world),
           "generateAndInstallIntoWorld with biomes");
@@ -338,9 +338,9 @@ void testProtoChunkWorldAndWireRoundtrip(
   require(world.getNoiseBiome(250 * 4, -10, 250 * 4) == "minecraft:pale_garden",
           "world.getNoiseBiome deep pale_garden");
 
-#ifdef REDSTONE_HAVE_PROTOCOL
-  const redstone::net::Registry netReg(protocolDir);
-  const redstone::net::Bytes pkt = redstone::net::encodeChunk(
+#ifdef TUFF_HAVE_PROTOCOL
+  const tuff::net::Registry netReg(protocolDir);
+  const tuff::net::Bytes pkt = tuff::net::encodeChunk(
       world.snapshotChunk(250, 250), 250, 250, netReg);
 
   const std::array<const char *, 12> kTestBiomes = {
@@ -350,7 +350,7 @@ void testProtoChunkWorldAndWireRoundtrip(
       "minecraft:jungle",       "minecraft:meadow",      "minecraft:cherry_grove",
   };
 
-  redstone::net::Reader r(pkt);
+  tuff::net::Reader r(pkt);
   require(r.i32() == 250 && r.i32() == 250, "wire chunk coords");
   const int hmCount = r.varInt();
   for (int h = 0; h < hmCount; ++h) {
@@ -360,7 +360,7 @@ void testProtoChunkWorldAndWireRoundtrip(
       (void)r.i64();
   }
   const auto secBytes = r.raw(r.varInt());
-  redstone::net::Reader secReader(secBytes);
+  tuff::net::Reader secReader(secBytes);
   const int globalBlockBits = netReg.stateBits();
   const int globalBiomeBits = netReg.biomeBits();
   for (int secIdx = 0; secIdx < 24; ++secIdx) {

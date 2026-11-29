@@ -12,7 +12,7 @@ STATES_TSV = ROOT / "assets/block26_1/block_state_basics.tsv"
 PROTOCOL_STATES_TSV = ROOT / "assets/protocol775/block_states.tsv"
 BLOCKS_CPP = ROOT / "src/world/block/blocks.cpp"
 
-DECL_INC = ROOT / "include/redstone/world/block/blocks_decl.inc"
+DECL_INC = ROOT / "include/tuff/world/block/blocks_decl.inc"
 REG_INC = ROOT / "src/generated/blocks_registry.inc"
 SHAPES_INC = ROOT / "src/generated/block_shapes.inc"
 

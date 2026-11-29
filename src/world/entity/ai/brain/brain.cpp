@@ -1,11 +1,11 @@
-#include "redstone/world/entity/ai/brain/brain.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/ai/brain/brain.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 bool isEmptyMemoryCollection(const MemoryValue &value) noexcept {
@@ -515,4 +515,4 @@ bool Brain::activityRequirementsAreMet(Activity activity) const {
   return true;
 }
 
-} // namespace redstone
+} // namespace tuff

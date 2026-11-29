@@ -1,6 +1,6 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,7 +8,7 @@
 #include <string>
 #include <string_view>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 bool isAnvilBlock(const BlockState &state) {
@@ -298,4 +298,4 @@ bool FallingBlockEntity::readAdditionalSaveDataChecked(World &world,
   return true;
 }
 
-} // namespace redstone
+} // namespace tuff

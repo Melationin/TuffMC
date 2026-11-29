@@ -1,6 +1,6 @@
-#include "redstone/world/entity/entity_codec.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/mob.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include <algorithm>
 
 #include <cmath>
@@ -9,7 +9,7 @@
 #include <optional>
 #include <set>
 
-namespace redstone::entity_codec {
+namespace tuff::entity_codec {
 namespace {
 
 constexpr std::int32_t kDataVersion = 4786;
@@ -1180,4 +1180,4 @@ std::vector<std::uint8_t> encodeEntityChunk(const nbt::RootTag &root) {
   return nbt::writeRoot(root);
 }
 
-} // namespace redstone::entity_codec
+} // namespace tuff::entity_codec

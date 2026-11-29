@@ -1,14 +1,14 @@
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/entity/ai/goal/combat_goals.hpp"
-#include "redstone/world/entity/ai/goal/common_goals.hpp"
-#include "redstone/world/entity/ai/goal/target_goals.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/entity/ai/goal/combat_goals.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -17,7 +17,7 @@
 #include <memory>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr std::string_view kEndermanAttackingModifierId = "minecraft:attacking";
@@ -831,4 +831,4 @@ void Enderman::readAdditionalSaveData(const nbt::Tag &compound) {
   Monster::readAdditionalSaveData(compound);
 }
 
-} // namespace redstone
+} // namespace tuff

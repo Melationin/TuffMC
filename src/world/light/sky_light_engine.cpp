@@ -7,7 +7,7 @@
 #include <bit>
 #include <utility>
 
-namespace redstone::light_internal {
+namespace tuff::light_internal {
 namespace {
 
 template <class Visitor>
@@ -1523,4 +1523,4 @@ void SkyLightPropagator::enqueueDecrease(LightPos position, std::uint8_t level,
     decreaseQueue.push(std::move(task));
 }
 
-} // namespace redstone::light_internal
+} // namespace tuff::light_internal

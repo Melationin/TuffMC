@@ -1,8 +1,8 @@
-#include "redstone/world/levelgen/worldgen_scheduler.hpp"
+#include "tuff/world/levelgen/worldgen_scheduler.hpp"
 
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/light/service.hpp"
-#include "redstone/world/chunk/terrain_codec.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/light/service.hpp"
+#include "tuff/world/chunk/terrain_codec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +16,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 constexpr int kMaxDistBucket = 31;
@@ -1277,4 +1277,4 @@ WorldGenSchedulerStats WorldGenScheduler::stats() const {
   return out;
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

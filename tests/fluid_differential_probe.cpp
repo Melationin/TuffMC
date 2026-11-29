@@ -1,12 +1,12 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/fluid/fluid.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/fluid/fluid.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
-using namespace redstone;
+using namespace tuff;
 // Mirror of validation/vanilla26_1/fluid_validation.py.
 static constexpr int X0 = -2, X1 = 6, Y = 80, Z = 0;
 static std::string stateAt(const BlockState &s) {

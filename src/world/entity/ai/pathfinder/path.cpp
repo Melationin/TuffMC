@@ -1,8 +1,8 @@
-#include "redstone/world/entity/ai/pathfinder/path.hpp"
+#include "tuff/world/entity/ai/pathfinder/path.hpp"
 
-#include "redstone/world/entity/entity.hpp"
+#include "tuff/world/entity/entity.hpp"
 
-namespace redstone {
+namespace tuff {
 
 Path::Path(std::vector<Node> nodes, Pos target, bool reached)
     : nodes_(std::move(nodes)), target_(target), reached_(reached) {
@@ -47,4 +47,4 @@ Path Path::copy() const {
   return result;
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,13 +1,13 @@
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/mob/villager.hpp"
-#include "redstone/world/entity/item/experience_orb.hpp"
-#include "redstone/world/entity/item/item_entity.hpp"
-#include "redstone/world/entity/mob/golems.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
+#include "tuff/world/entity/item/experience_orb.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/mob/golems.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/world.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -16,7 +16,7 @@
 #include <memory>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr std::int64_t kTicksPerDay = 24000;
@@ -1586,4 +1586,4 @@ void ZombieVillager::readAdditionalSaveData(const nbt::Tag &compound) {
   Zombie::readAdditionalSaveData(compound);
 }
 
-} // namespace redstone
+} // namespace tuff

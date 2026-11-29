@@ -1,16 +1,16 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
-#include "redstone/world/entity/decorative_entities.hpp"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/entity/decorative_entities.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 
 ExperienceOrb::ExperienceOrb(World &world, Vec3 pos, int xp)
     : Entity("minecraft:experience_orb"), xpValue(xp) {
@@ -168,4 +168,4 @@ void ExperienceOrb::readAdditionalSaveData(const nbt::Tag &compound) {
     count = std::max(1, static_cast<int>(*cnt));
 }
 
-} // namespace redstone
+} // namespace tuff

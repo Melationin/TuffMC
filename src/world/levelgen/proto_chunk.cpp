@@ -1,14 +1,14 @@
-#include "redstone/world/levelgen/proto_chunk.hpp"
+#include "tuff/world/levelgen/proto_chunk.hpp"
 
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/levelgen/structure.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/structure.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <stdexcept>
 #include <unordered_map>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 unsigned biomeBitsForPaletteSize(std::size_t size) noexcept {
@@ -1025,7 +1025,7 @@ LifecycleLoadedChunk promoteProtoChunkToLoaded(
           packed, source.pos(), sectionY));
     }
   }
-  auto &base = static_cast<redstone::BaseChunk &>(source);
+  auto &base = static_cast<tuff::BaseChunk &>(source);
   if (source.isLightCorrect()) {
     // 带持久化光照的原型（例如磁盘恢复后继续生成）：保留 terrain 视图，
     // 让安装路径按 isLightOn 还原光照层。
@@ -1070,4 +1070,4 @@ LifecycleLoadedChunk promoteProtoChunkToLoaded(
   return out;
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

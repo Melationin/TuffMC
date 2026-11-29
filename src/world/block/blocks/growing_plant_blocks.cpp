@@ -3,7 +3,7 @@
 // `SugarCaneBlock`、`ChorusPlantBlock` 与 `ChorusFlowerBlock` 实现。
 
 #include "world/block/blocks/block_families_internal.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/core/shapes.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +11,7 @@
 #include <string>
 #include <string_view>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -883,4 +883,4 @@ void bindGrowingPlantInteractions(Block &block, BlockInteractionBehaviours &i) {
 }
 
 } // namespace detail
-} // namespace redstone
+} // namespace tuff

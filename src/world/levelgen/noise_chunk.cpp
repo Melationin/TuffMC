@@ -1,11 +1,11 @@
-#include "redstone/world/levelgen/noise_chunk.hpp"
+#include "tuff/world/levelgen/noise_chunk.hpp"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <stdexcept>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 int floorDiv(int a, int b) noexcept {
@@ -818,4 +818,4 @@ double NoiseChunk::getInterpolatedDensity() {
   return fullNoiseDensity_ ? fullNoiseDensity_->compute(currentContext()) : 0.0;
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

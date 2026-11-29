@@ -1,8 +1,8 @@
-#include "redstone/world/light/initial_chunk_lighter.hpp"
+#include "tuff/world/light/initial_chunk_lighter.hpp"
 
 #include "world/light/common.hpp"
 #include "world/light/spsc_ring.hpp"
-#include "redstone/world/levelgen/proto_chunk.hpp"
+#include "tuff/world/levelgen/proto_chunk.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +13,7 @@
 #include <shared_mutex>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 using light_internal::emptyLightProperties;
@@ -867,4 +867,4 @@ std::shared_ptr<PrecomputedChunkLight> computeInitialChunkLight(
   return result;
 }
 
-} // namespace redstone
+} // namespace tuff

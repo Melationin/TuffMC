@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-namespace redstone::light_internal {
+namespace tuff::light_internal {
 
 // 固定容量的单生产者单消费者（SPSC）无锁环形缓冲区。
 // 存在原因：用于无需动态扩容的轻量 SPSC 场景，以 `acquire`/`release` 内存序避免互斥锁开销。
@@ -250,4 +250,4 @@ private:
   std::size_t mask_ = 0;
 };
 
-} // namespace redstone::light_internal
+} // namespace tuff::light_internal

@@ -1,14 +1,14 @@
-#include "redstone/world/levelgen/aquifer.hpp"
+#include "tuff/world/levelgen/aquifer.hpp"
 
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/levelgen/noise_chunk.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/levelgen/noise_chunk.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 int floorDivInt(int a, int b) noexcept {
@@ -594,4 +594,4 @@ BlockStateFiller createOreVeinifier(const DensityNodePtr &veinToggle,
   };
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

@@ -1,22 +1,22 @@
-#include "redstone/world/entity/area_effect_cloud.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/mob/monster.hpp"
-#include "redstone/world/entity/mob/slime.hpp"
-#include "redstone/world/entity/mob_effects.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/entity/projectile/thrown_potion.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_use.hpp"
-#include "redstone/world/item/potion.hpp"
-#include "redstone/world/item/potion_brewing.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/area_effect_cloud.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/world/entity/mob/slime.hpp"
+#include "tuff/world/entity/mob_effects.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/thrown_potion.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_use.hpp"
+#include "tuff/world/item/potion.hpp"
+#include "tuff/world/item/potion_brewing.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <cassert>
 #include <cmath>
 #include <iostream>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 

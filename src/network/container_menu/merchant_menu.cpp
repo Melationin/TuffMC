@@ -1,11 +1,11 @@
 #include "network/container_menu/menu_internal.hpp"
-#include "redstone/world/entity/mob/villager.hpp"
-#include "redstone/world/entity/npc/merchant_offers.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
+#include "tuff/world/entity/npc/merchant_offers.hpp"
 
 #include <algorithm>
 #include <optional>
 
-namespace redstone::net {
+namespace tuff::net {
 
 AbstractVillager *Session::findOpenMerchant() const {
   if (!openContainer_ || !openContainer_->isMerchantMenu || !world_)
@@ -341,4 +341,4 @@ void Session::handleMerchantThrowOutput() {
   }
 }
 
-} // namespace redstone::net
+} // namespace tuff::net

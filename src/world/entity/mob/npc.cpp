@@ -1,7 +1,7 @@
-#include "redstone/world/entity/mob.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
-namespace redstone {
+namespace tuff {
 
 WanderingTrader::WanderingTrader(std::string_view typeId)
     : AgeableMob(typeId) {}
@@ -35,4 +35,4 @@ void WanderingTrader::readAdditionalSaveData(const nbt::Tag &compound) {
   AgeableMob::readAdditionalSaveData(compound);
 }
 
-} // namespace redstone
+} // namespace tuff

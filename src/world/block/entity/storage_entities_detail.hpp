@@ -8,11 +8,11 @@
 // 就能同时满足两点：表是 constexpr 的，实现是普通运行期代码。
 //
 // 本头文件不属于公共 API，只在 `world/block/entity` 内部使用。
-#include "redstone/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
 
 #include <memory>
 
-namespace redstone::storage_detail {
+namespace tuff::storage_detail {
 
 // `BlockEntityTypeDesc::CreateFn`
 std::shared_ptr<BlockEntity> createSign(Pos pos, const BlockState &state);
@@ -125,4 +125,4 @@ bool bellTriggerEvent(World &world, Pos pos, const BlockState &state,
 bool enderChestTriggerEvent(World &world, Pos pos, const BlockState &state,
                             BlockEntity &be, int type, int data);
 
-} // namespace redstone::storage_detail
+} // namespace tuff::storage_detail

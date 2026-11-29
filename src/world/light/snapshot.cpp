@@ -1,11 +1,11 @@
-#include "redstone/world/light/snapshot.hpp"
+#include "tuff/world/light/snapshot.hpp"
 
 #include <stdexcept>
 #include <utility>
 
 #include "world/light/common.hpp"
 
-namespace redstone {
+namespace tuff {
 
 LightLayerSnapshot::LightLayerSnapshot() = default;
 
@@ -240,4 +240,4 @@ int LightChunkSnapshot::lightValue(LightLayer layer, int x, int y,
   return 15;
 }
 
-} // namespace redstone
+} // namespace tuff

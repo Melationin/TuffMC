@@ -1,9 +1,9 @@
-#include "redstone/world/item/recipe.hpp"
+#include "tuff/world/item/recipe.hpp"
 
 #include "picojson.h"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_tags.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -12,7 +12,7 @@
 #include <map>
 #include <unordered_set>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 std::string normalizeId(std::string_view raw) {
@@ -713,8 +713,8 @@ float RecipeRegistry::cookingRecipeExperience(std::string_view recipeId) const {
 
 std::filesystem::path discoverDefaultRecipeDirectory() {
   std::vector<std::filesystem::path> candidates;
-#ifdef REDSTONE_ASSET_DIR
-  candidates.push_back(std::filesystem::path(REDSTONE_ASSET_DIR) / "recipe26_1");
+#ifdef TUFF_ASSET_DIR
+  candidates.push_back(std::filesystem::path(TUFF_ASSET_DIR) / "recipe26_1");
 #endif
   candidates.push_back("assets/recipe26_1");
   candidates.push_back("../assets/recipe26_1");
@@ -735,4 +735,4 @@ const RecipeRegistry &defaultRecipeRegistry() {
   return *instance;
 }
 
-} // namespace redstone
+} // namespace tuff

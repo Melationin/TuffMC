@@ -1,13 +1,13 @@
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/ai/goal/animal_goals.hpp"
-#include "redstone/world/entity/entity_codec.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/level/world.hpp"
-#ifdef REDSTONE_HAVE_PROTOCOL
-#include "redstone/network/session.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/ai/goal/animal_goals.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/world.hpp"
+#ifdef TUFF_HAVE_PROTOCOL
+#include "tuff/network/session.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #endif
 
 #include <cmath>
@@ -21,7 +21,7 @@
 #include <vector>
 
 namespace {
-using namespace redstone;
+using namespace tuff;
 
 void require(bool cond, const char *expr, int line) {
   if (!cond) {
@@ -448,7 +448,7 @@ void testSheepEatGrassShearAndBreed() {
   }
 }
 
-#ifdef REDSTONE_HAVE_PROTOCOL
+#ifdef TUFF_HAVE_PROTOCOL
 struct CapturedPacket {
   int id = -1;
   net::Bytes payload;
@@ -643,7 +643,7 @@ int main(int argc, char **argv) {
   testPigTemptBreedFollowAndGrowth();
   testCowTemptPanicAndBreed();
   testSheepEatGrassShearAndBreed();
-#ifdef REDSTONE_HAVE_PROTOCOL
+#ifdef TUFF_HAVE_PROTOCOL
   if (argc >= 2 && std::filesystem::exists(argv[1])) {
     testProtocol775LivestockHooks(argv[1]);
   }

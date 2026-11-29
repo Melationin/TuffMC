@@ -2,23 +2,23 @@
 // 口径遵循 docs/spawn/mob_spawning_testing_plan.md 第 1 节：
 //   * 硬不变量（禁刷/上限/24 格圈/门控）用确定性断言；
 //   * 随机行为用「同夹具多刻统计收敛」验证，不锁随机序列。
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/light/service.hpp"
-#include "redstone/world/light/snapshot.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
-#include "redstone/world/level/spawning/mobs_at.hpp"
-#include "redstone/world/levelgen/proto_chunk.hpp"
-#include "redstone/world/level/spawning/spawn_placement.hpp"
-#include "redstone/world/levelgen/structure.hpp"
-#include "redstone/world/chunk/terrain_codec.hpp"
-#include "redstone/world/chunk/region.hpp"
-#include "redstone/world/level/world_chunk_manager.hpp"
-#include "redstone/world/level/server_worlds.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/light/service.hpp"
+#include "tuff/world/light/snapshot.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
+#include "tuff/world/level/spawning/mobs_at.hpp"
+#include "tuff/world/levelgen/proto_chunk.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/levelgen/structure.hpp"
+#include "tuff/world/chunk/terrain_codec.hpp"
+#include "tuff/world/chunk/region.hpp"
+#include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/level/server_worlds.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -42,8 +42,8 @@
 
 namespace {
 
-using namespace redstone;
-using namespace redstone::worldgen;
+using namespace tuff;
+using namespace tuff::worldgen;
 
 const WorldgenRegistries *gRegistries = nullptr;
 

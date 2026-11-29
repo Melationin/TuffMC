@@ -1,12 +1,12 @@
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/entity_codec.hpp"
-#include "redstone/core/nbt.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/world/level/world_chunk_manager.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/core/nbt.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -17,7 +17,7 @@
 #include <vector>
 
 namespace {
-using namespace redstone;
+using namespace tuff;
 
 class LivingProbeEntity final : public Entity {
 public:

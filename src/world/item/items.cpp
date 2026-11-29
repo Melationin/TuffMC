@@ -1,14 +1,14 @@
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/loot/loot_table.hpp"
-#include "redstone/world/loot/loot_table_registry.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 struct ItemRegistryStorage {
@@ -469,4 +469,4 @@ ItemStack withItemComponents(ItemStack stack, ItemComponentData data) {
   return stack;
 }
 
-} // namespace redstone
+} // namespace tuff

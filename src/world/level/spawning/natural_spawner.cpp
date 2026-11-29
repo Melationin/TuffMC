@@ -1,18 +1,18 @@
-#include "redstone/world/level/spawning/natural_spawner.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/spawning/natural_spawner.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
-#include "redstone/world/chunk/local_section_cache.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/living_entity.hpp"
-#include "redstone/world/light/service.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/entity_codec.hpp"
-#include "redstone/world/levelgen/chunk_generator.hpp"
-#include "redstone/world/level/spawning/mobs_at.hpp"
-#include "redstone/world/levelgen/random_source.hpp"
-#include "redstone/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/chunk/local_section_cache.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/light/service.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/level/spawning/mobs_at.hpp"
+#include "tuff/world/levelgen/random_source.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,7 +26,7 @@
 #include <utility>
 #include <vector>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 // S-3 诊断：缺少本区块光照数据的 SPAWN 次数（跨线程原子计数）。
@@ -51,7 +51,7 @@ int floorToBlock(double value) {
 void logGenerationSpawnIssue(const std::string &message) {
   static std::atomic<int> remaining{8};
   if (remaining.fetch_sub(1, std::memory_order_relaxed) > 0)
-    std::cerr << "redstone: chunk-generation spawn: " << message << '\n';
+    std::cerr << "tuff: chunk-generation spawn: " << message << '\n';
 }
 
 // 对应 `Entity.snapTo(x, y, z, yRot, xRot)`：写入位置与朝向，并把旧值对齐
@@ -928,13 +928,13 @@ void NaturalSpawnScratch::clear() noexcept {
   state.clear();
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen
 
 // ===========================================================================
 // World::tickNaturalSpawning：对应 ServerChunkCache.tickChunks 的刷怪段。
 // 无玩家 / spawnMobs 关闭 / 无注册表时提前返回，绝不构建 SpawnState 或候选列表。
 // ===========================================================================
-void redstone::World::tickNaturalSpawning() {
+void tuff::World::tickNaturalSpawning() {
   const auto startTime = std::chrono::steady_clock::now();
   NaturalSpawnStats &stats = diagnostics().naturalSpawnStats;
   ++stats.ticks;

@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -487,4 +487,4 @@ void bindDripstoneAndCrystalRandomTick(Block &block, BlockBehaviours &b) {
 }
 
 } // namespace detail
-} // namespace redstone
+} // namespace tuff

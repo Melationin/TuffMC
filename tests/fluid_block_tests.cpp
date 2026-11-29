@@ -1,7 +1,7 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/fluid/fluid_flow.hpp"
-#include "redstone/world/block/entity/piston.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
+#include "tuff/world/block/entity/piston.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -11,7 +11,7 @@
 // separate places (onPlace, neighborChanged, updateShape) and the waterlogged
 // hosts need their own fluid state and solidity.
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 void require(bool condition, const char *message) {

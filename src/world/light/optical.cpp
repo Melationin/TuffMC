@@ -1,5 +1,5 @@
-#include "redstone/world/light/optical.hpp"
-#include "redstone/world/light/snapshot.hpp"
+#include "tuff/world/light/optical.hpp"
+#include "tuff/world/light/snapshot.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -14,7 +14,7 @@
 
 #include "world/light/common.hpp"
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 struct OfficialLightState {
@@ -183,7 +183,7 @@ const std::array<std::uint8_t, kLightOcclusionShapeTableSize>
 LightOpticalTable::LightOpticalTable() {
   classes_.push_back({{}, false}); // conservative unsupported sentinel
   stateClasses_.resize(detail::gStateCount, 0);
-  if (std::getenv("REDSTONE_LIGHT_DEBUG") != nullptr) {
+  if (std::getenv("TUFF_LIGHT_DEBUG") != nullptr) {
     std::size_t unsupportedStates = 0;
     std::vector<const Block *> unsupportedBlocks;
     for (BlockState::Id stateId = 0; stateId < detail::gStateCount; ++stateId) {
@@ -296,4 +296,4 @@ bool hasDifferentSectionLightProperties(bool wasEmpty, bool isEmpty) {
   return wasEmpty != isEmpty;
 }
 
-} // namespace redstone
+} // namespace tuff

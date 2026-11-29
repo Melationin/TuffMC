@@ -1,5 +1,5 @@
-#include "redstone/world/levelgen/noise.hpp"
-#include "redstone/world/levelgen/random_source.hpp"
+#include "tuff/world/levelgen/noise.hpp"
+#include "tuff/world/levelgen/random_source.hpp"
 
 #include <bit>
 #include <cstdint>
@@ -10,7 +10,7 @@
 
 namespace {
 
-using namespace redstone::worldgen;
+using namespace tuff::worldgen;
 
 std::uint64_t bitsOf(double v) noexcept {
   return std::bit_cast<std::uint64_t>(v);

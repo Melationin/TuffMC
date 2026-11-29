@@ -1,8 +1,8 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
-#include "redstone/world/entity/decorative_entities.hpp"
+#include "tuff/world/entity/decorative_entities.hpp"
 
-namespace redstone {
+namespace tuff {
 
 EndCrystal::EndCrystal(World &world, Vec3 pos)
     : Entity("minecraft:end_crystal") {
@@ -55,4 +55,4 @@ void EndCrystal::readAdditionalSaveData(const nbt::Tag &compound) {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

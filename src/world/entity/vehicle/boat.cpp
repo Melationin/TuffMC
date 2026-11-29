@@ -1,12 +1,12 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
-#include "redstone/world/entity/vehicles.hpp"
+#include "tuff/world/entity/vehicles.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 
 int ContainerEntity::comparatorSignal() const {
   const int size = containerSize();
@@ -179,7 +179,7 @@ AbstractBoat::Status AbstractBoat::computeStatus(World &world) const {
         const Pos p{x, y, z};
         const FluidState fs = resolveEntityFluidState(world.getBlock(p));
         if (entity_internal::isWaterFluidState(fs) &&
-            box.maxY + 0.001 < y + redstone::fluidHeight(world, p, fs)) {
+            box.maxY + 0.001 < y + tuff::fluidHeight(world, p, fs)) {
           if (!fs.isSource())
             return Status::UnderFlowingWater;
           under = true;
@@ -197,7 +197,7 @@ AbstractBoat::Status AbstractBoat::computeStatus(World &world) const {
         const Pos p{x, y, z};
         const FluidState fs = resolveEntityFluidState(world.getBlock(p));
         if (entity_internal::isWaterFluidState(fs)) {
-          const double h = y + redstone::fluidHeight(world, p, fs);
+          const double h = y + tuff::fluidHeight(world, p, fs);
           if (box.minY < h)
             inWater = true;
         }
@@ -227,7 +227,7 @@ double AbstractBoat::getWaterLevelAbove(World &world) const {
           maxWater = std::max(
               maxWater,
               static_cast<double>(y) +
-                  static_cast<double>(redstone::fluidHeight(world, p, fs)));
+                  static_cast<double>(tuff::fluidHeight(world, p, fs)));
         }
       }
     if (!foundWater)
@@ -413,4 +413,4 @@ bool ChestBoat::readAdditionalSaveDataChecked(World &world,
   return true;
 }
 
-} // namespace redstone
+} // namespace tuff

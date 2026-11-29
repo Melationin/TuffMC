@@ -1,7 +1,7 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/entity_codec.hpp"
-#include "redstone/world/chunk/region.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/chunk/region.hpp"
 
 #include <cmath>
 #include <filesystem>
@@ -10,8 +10,8 @@
 #include <stdexcept>
 #include <string>
 
-using namespace redstone;
-using namespace redstone::entity_codec;
+using namespace tuff;
+using namespace tuff::entity_codec;
 
 namespace {
 void require(bool condition, const std::string &message) {

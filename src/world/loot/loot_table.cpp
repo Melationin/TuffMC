@@ -1,21 +1,21 @@
-#include "redstone/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table.hpp"
 
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/block/entity/block_entity.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/living_entity.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/mob/livestock.hpp"
-#include "redstone/world/entity/mob/slime.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/item/potion.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/loot/loot_table_registry.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/livestock.hpp"
+#include "tuff/world/entity/mob/slime.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/item/potion.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,7 +24,7 @@
 #include <limits>
 #include <string_view>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 int javaMathRound(float value) noexcept {
@@ -2155,4 +2155,4 @@ void World::dropBlockLoot(Pos pos, const BlockState &state,
   spawnAfterBreak(pos, state, options.tool, true);
 }
 
-} // namespace redstone
+} // namespace tuff

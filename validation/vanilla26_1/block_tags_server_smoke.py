@@ -6,7 +6,7 @@ import gzip
 import struct
 from pathlib import Path
 
-with tempfile.TemporaryDirectory(prefix='redstone-tag-reload-') as tmp:
+with tempfile.TemporaryDirectory(prefix='tuff-tag-reload-') as tmp:
     path = Path(tmp) / 'data/minecraft/tags/block'
     path.mkdir(parents=True)
     (path / 'snow.json').write_text('{"replace":true,"values":["minecraft:stone"]}', encoding='utf-8')
@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory(prefix='redstone-tag-reload-') as tmp:
         raise SystemExit(f'block tag reload failed: {result.returncode}\n{result.stdout}\n{result.stderr}')
     print('explicit data pack and console tag reload passed')
 
-with tempfile.TemporaryDirectory(prefix='redstone-world-tags-') as tmp:
+with tempfile.TemporaryDirectory(prefix='tuff-world-tags-') as tmp:
     world = Path(tmp)
     (world / 'region').mkdir()
     tags = world / 'datapacks/example/data/minecraft/tags/block'

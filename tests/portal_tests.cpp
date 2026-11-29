@@ -1,15 +1,15 @@
-#include "redstone/world/level/portal.hpp"
+#include "tuff/world/level/portal.hpp"
 
-#include "redstone/core/nbt.hpp"
-#include "redstone/world/entity/mob/villager.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/level/poi.hpp"
-#include "redstone/world/chunk/region.hpp"
-#include "redstone/world/level/server_worlds.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/level/tickets.hpp"
-#include "redstone/world/level/world_chunk_manager.hpp"
-#include "redstone/world/levelgen/chunk_generator.hpp"
+#include "tuff/core/nbt.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/level/poi.hpp"
+#include "tuff/world/chunk/region.hpp"
+#include "tuff/world/level/server_worlds.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/level/tickets.hpp"
+#include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -20,7 +20,7 @@
 #include <string>
 #include <thread>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 

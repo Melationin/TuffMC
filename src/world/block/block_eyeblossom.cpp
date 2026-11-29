@@ -3,13 +3,13 @@
 // `randomTick`、`tick` 与花盆变体共用同一份状态机与邻近重排刻算法，因此集中在此文件；
 // 采样退化为「维度 + 游戏刻」判定，理由见 `block_eyeblossom.hpp`。
 
-#include "redstone/world/block/block_eyeblossom.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
+#include "tuff/world/block/block_eyeblossom.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 
 #include <array>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 namespace {
 // 26.1 的 `EyeblossomBlock` 只读取一个环境属性 `EnvironmentAttributes.EYEBLOSSOM_OPEN`
 // （`EnvironmentAttributes.java:128-130`，`TriState`，默认 `TriState.DEFAULT`）。
@@ -164,4 +164,4 @@ std::optional<bool> eyeblossomOpenIn(const World &world) {
 }
 
 
-} // namespace redstone
+} // namespace tuff

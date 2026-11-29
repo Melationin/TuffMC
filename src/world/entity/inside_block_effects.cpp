@@ -1,11 +1,11 @@
 #include "world/entity/internal.hpp"
-#include "redstone/world/chunk/local_section_cache.hpp"
-#include "redstone/world/fluid/fluid_flow.hpp"
-#include "redstone/world/block/redstone.hpp"
+#include "tuff/world/chunk/local_section_cache.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
+#include "tuff/world/block/redstone.hpp"
 #include <array>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 void applyBuiltinEffect(InsideBlockEffectType type, Entity &entity,
@@ -374,7 +374,7 @@ int Entity::checkInsideBlocksSegment(
         bool insideBlock = !state.isAir() && collidedAlongVector(fromBox, travel, cellBox);
         bool insideFluid = false;
         if (!fs.isEmpty()) {
-          const float fh = redstone::fluidHeight(world, pos, fs);
+          const float fh = tuff::fluidHeight(world, pos, fs);
           if (fh > 0.0f) {
             const Aabb fluidBox{double(pos.x),     double(pos.y),
                                 double(pos.z),     double(pos.x + 1),
@@ -445,7 +445,7 @@ void Entity::applyEffectsFromBlocksList(
         bool insideFluid = false;
         const Pos pos{x, y, z};
         if (!fs.isEmpty()) {
-          const float fh = redstone::fluidHeight(world, pos, fs);
+          const float fh = tuff::fluidHeight(world, pos, fs);
           if (fh > 0.0f) {
             const Aabb fluidBox{double(x),      double(y),
                                 double(z),      double(x + 1),
@@ -631,4 +631,4 @@ void Entity::applyEffectsFromBlocksForLastMovements(World &world) {
   applyEffectsFromBlocksList(world, finalMovementsThisTick_);
 }
 
-} // namespace redstone
+} // namespace tuff

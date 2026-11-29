@@ -1,11 +1,11 @@
-#include "redstone/world/block/random_tick.hpp"
-#include "redstone/world/block/block_eyeblossom.hpp"
-#include "redstone/world/block/block_leaves.hpp"
+#include "tuff/world/block/random_tick.hpp"
+#include "tuff/world/block/block_eyeblossom.hpp"
+#include "tuff/world/block/block_leaves.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 
 #include <array>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 RandomTickResult leavesRandomTick(RandomTickAccess &level, Pos pos,
@@ -119,4 +119,4 @@ RandomTickResult BlockState::randomTick(RandomTickAccess &level, Pos pos,
     return RandomTickResult::Applied;
   return block().randomTick(level, pos, *this, random);
 }
-} // namespace redstone
+} // namespace tuff

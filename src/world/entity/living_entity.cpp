@@ -1,14 +1,14 @@
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/mob/slime.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob/slime.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/world/level/spawning/spawn_placement.hpp"
-#include "redstone/world/loot/loot_table.hpp"
-#include "redstone/world/loot/loot_table_registry.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +16,7 @@
 #include <limits>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr double kDrowningDamageIntervalStop = -20.0;
@@ -1734,4 +1734,4 @@ void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

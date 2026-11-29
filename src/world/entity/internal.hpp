@@ -1,10 +1,10 @@
 #pragma once
 // 实体子系统内部辅助工具：封装流体判断、UUID 生成、爆炸射线步长、AABB/体素碰撞、
 // 支撑判定及区块区段空间索引等共用实现细节，避免在多个实体实现文件间重复代码。
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/fluid/fluid_flow.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
+#include "tuff/core/shapes.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -16,14 +16,14 @@
 #include <string_view>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 namespace entity_internal {
 // 判断流体状态是否为非空的水，供实体浮力、熄火及水下状态逻辑复用。
 inline bool isWaterFluidState(const FluidState &fs) {
   return !fs.isEmpty() && fs.getType().isSame(Fluids::water());
 }
 
-// `generateEntityUuid` 已上移到实体层（`redstone/entity.hpp`）：世界生成 worker 也需要
+// `generateEntityUuid` 已上移到实体层（`tuff/world/entity/entity.hpp`）：世界生成 worker 也需要
 // 在不持有 `World` 的情况下为生成期实体分配可持久化 UUID。`entity.hpp` 已由本头文件包含。
 
 constexpr double EPS = 1.0e-7;
@@ -256,4 +256,4 @@ inline std::optional<BoxHitInfo> clipSegmentBox(Vec3 from, Vec3 to, double x0,
 }
 } // namespace entity_internal
 using namespace entity_internal;
-} // namespace redstone
+} // namespace tuff

@@ -1,9 +1,9 @@
-#include "redstone/world/level/gameevent/vibration_system.hpp"
+#include "tuff/world/level/gameevent/vibration_system.hpp"
 
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/projectile/projectile.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +11,7 @@
 #include <limits>
 #include <string>
 
-namespace redstone {
+namespace tuff {
 namespace {
 using entity_codec::EntityUuid;
 
@@ -581,4 +581,4 @@ NbtCodec<VibrationData>::decode(const nbt::Tag &tag) {
 
 } // namespace codec
 
-} // namespace redstone
+} // namespace tuff

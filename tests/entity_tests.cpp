@@ -1,9 +1,9 @@
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/chunk/storage.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/chunk/storage.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -12,9 +12,9 @@
 #include <memory>
 #include <stdexcept>
 #include <vector>
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 void require(bool condition, const char *message) {

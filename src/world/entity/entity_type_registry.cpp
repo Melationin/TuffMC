@@ -3,7 +3,7 @@
 #include <array>
 #include <stdexcept>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // 157 条 26.1 `EntityType` 刷怪元数据，按 `entityRegistry()` 的注册顺序（= 协议 id）排列。
@@ -391,4 +391,4 @@ const EntityType *entityTypeByProtocolId(int protocolId) {
     return nullptr;
   return &entries[static_cast<std::size_t>(protocolId)];
 }
-} // namespace redstone
+} // namespace tuff

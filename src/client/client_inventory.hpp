@@ -1,13 +1,13 @@
 #pragma once
 // 轻量调试客户端本地物品栏与方块拾取目录：提供方块反查物品、创造模式物品表与快捷栏操作。
-#include "redstone/world/entity/entity.hpp"
+#include "tuff/world/entity/entity.hpp"
 #include <algorithm>
 #include <array>
 #include <string>
 #include <utility>
 #include <vector>
 
-namespace redstone::client {
+namespace tuff::client {
 // 获取方块对应的物品名称；返回空字符串表示该方块没有可直接选取的物品。
 inline std::string itemForBlock(const BlockState &state) {
   if (state.is(Blocks::PISTON_HEAD))
@@ -68,4 +68,4 @@ struct Inventory {
     return true;
   }
 };
-} // namespace redstone::client
+} // namespace tuff::client

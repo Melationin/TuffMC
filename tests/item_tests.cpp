@@ -1,7 +1,7 @@
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/item/item_use.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/item/item_use.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -12,7 +12,7 @@
 #include <type_traits>
 #include <utility>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 

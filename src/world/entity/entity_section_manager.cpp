@@ -1,13 +1,13 @@
-#include "redstone/world/entity/entity_section_manager.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
-#include "redstone/world/entity/entity.hpp"
+#include "tuff/world/entity/entity.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 
 namespace {
 inline bool computeSimplePushTarget(const Entity &entity, bool isActive,
@@ -752,4 +752,4 @@ void EntitySectionManager::decrementChunkEntityCount(
     entityCountsByChunk_.erase(count);
 }
 
-} // namespace redstone
+} // namespace tuff

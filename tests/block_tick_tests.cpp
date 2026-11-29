@@ -7,11 +7,11 @@
 // BubbleColumnBlock,GrowingPlantBlock,ScaffoldingBlock,BigDripleafBlock,
 // BigDripleafStemBlock,FrogspawnBlock,CactusBlock,SugarCaneBlock,FarmlandBlock,
 // CoralBlock,DirtPathBlock,HangingMossBlock,LightningRodBlock,TripWireHookBlock}.java
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/block/random_tick.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/random_tick.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 

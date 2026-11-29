@@ -1,10 +1,10 @@
 #include "world/block/redstone/internal.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/core/shapes.hpp"
 
 #include <algorithm>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 using redstone_detail::clockWise;
@@ -297,4 +297,4 @@ void comparatorTick(World &world, Pos pos, const BlockState &state,
   comparatorRefreshOutputState(world, pos, state);
 }
 
-} // namespace redstone
+} // namespace tuff

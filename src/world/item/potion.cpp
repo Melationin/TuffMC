@@ -1,14 +1,14 @@
-#include "redstone/world/item/potion.hpp"
-#include "redstone/core/hash.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/item/item.hpp"
+#include "tuff/world/item/potion.hpp"
+#include "tuff/core/hash.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/item/item.hpp"
 
 #include <algorithm>
 #include <array>
 #include <string>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 bool isUndeadForPotion(std::string_view typeName) noexcept {
@@ -332,4 +332,4 @@ void applyPotionEffects(World &world, LivingEntity &target,
   }
 }
 
-} // namespace redstone
+} // namespace tuff

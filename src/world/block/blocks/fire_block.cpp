@@ -1,8 +1,8 @@
 // `BaseFireBlock` / `FireBlock` / `SoulFireBlock` 行为实现与 O(1) 可燃性查找表。
 
 #include "world/block/blocks/block_families_internal.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/level/portal.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/level/portal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 struct FireFlammabilityEntry {
@@ -483,4 +483,4 @@ void bindFireBlockBehaviours(Block &block, BlockBehaviours &b) {
 }
 
 } // namespace detail
-} // namespace redstone
+} // namespace tuff

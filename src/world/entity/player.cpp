@@ -1,13 +1,13 @@
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 
 bool isBedBlock(const BlockState &state) {
   return state.block().isBed();
@@ -730,4 +730,4 @@ NbtCodec<WardenSpawnTracker>::decode(const nbt::Tag &tag) {
 
 } // namespace codec
 
-} // namespace redstone
+} // namespace tuff

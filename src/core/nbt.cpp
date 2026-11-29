@@ -1,11 +1,11 @@
-#include "redstone/core/nbt.hpp"
+#include "tuff/core/nbt.hpp"
 #include <array>
 #include <bit>
 #include <cstring>
 #include <limits>
 #include <set>
 #include <zlib.h>
-namespace redstone::nbt {
+namespace tuff::nbt {
 const Tag *Tag::get(const std::string &key) const {
   auto found = compound.find(key);
   return found == compound.end() ? nullptr : &found->second;
@@ -362,4 +362,4 @@ std::vector<uint8_t> decompress(std::span<const uint8_t> data, int bits,
     throw Error("trailing compressed data");
   return out;
 }
-} // namespace redstone::nbt
+} // namespace tuff::nbt

@@ -1,5 +1,5 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -11,8 +11,8 @@
 
 namespace {
 
-using namespace redstone;
-using namespace redstone::worldgen;
+using namespace tuff;
+using namespace tuff::worldgen;
 
 std::string stateKey(const BlockState &s) {
   std::string out = s.name();
@@ -115,7 +115,7 @@ int main(int argc, char **argv) {
     assert(neSettings != nullptr);
     auto neBiomes = std::make_shared<MultiNoiseBiomeSource>(
         MultiNoiseBiomeSource::createNether());
-    NoiseBasedChunkGenerator gen(reg, *neSettings, neBiomes, redstone::netherDimensionType().minY, redstone::netherDimensionType().height);
+    NoiseBasedChunkGenerator gen(reg, *neSettings, neBiomes, tuff::netherDimensionType().minY, tuff::netherDimensionType().height);
     ChunkGenerationPipeline pipe(gen, kSeed);
     BaseChunk &c =
         pipe.ensureStatus(ChunkTicketPos{-1, 0}, ChunkStatusId::Carvers);

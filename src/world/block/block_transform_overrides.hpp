@@ -6,7 +6,7 @@
 // 这样默认槽位可以放心表达“通用属性变换”，而族级特例集中在
 // src/world/block/block_transform_overrides.cpp 一处。
 
-namespace redstone {
+namespace tuff {
 
 class Block;
 
@@ -14,4 +14,4 @@ namespace detail {
 void bindBlockTransformOverrides(Block &block);
 } // namespace detail
 
-} // namespace redstone
+} // namespace tuff

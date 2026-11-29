@@ -1,10 +1,10 @@
-#include "redstone/world/loot/loot_table_registry.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include "picojson.h"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/level/engine_types.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/engine_types.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -14,7 +14,7 @@
 #include <stdexcept>
 #include <zlib.h>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 bool isValidIdentifier(std::string &id) {
@@ -2175,9 +2175,9 @@ const LootTable *LootTableRegistry::find(std::string_view id) const {
 
 std::filesystem::path discoverDefaultLootDirectory() {
   std::error_code ec;
-#ifdef REDSTONE_ASSET_DIR
+#ifdef TUFF_ASSET_DIR
   {
-    const auto p = std::filesystem::path(REDSTONE_ASSET_DIR) / "loot26_1";
+    const auto p = std::filesystem::path(TUFF_ASSET_DIR) / "loot26_1";
     if (std::filesystem::is_directory(p, ec))
       return p;
   }
@@ -2203,4 +2203,4 @@ const LootTableRegistry &defaultLootTableRegistry() {
   return *instance;
 }
 
-} // namespace redstone
+} // namespace tuff

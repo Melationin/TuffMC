@@ -1,9 +1,9 @@
-#include "redstone/core/allocator.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
-#include "redstone/world/level/world_observers.hpp"
-#include "redstone/world/chunk/storage.hpp"
-#include "redstone/world/chunk/terrain_codec.hpp"
+#include "tuff/core/allocator.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
+#include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/chunk/storage.hpp"
+#include "tuff/world/chunk/terrain_codec.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -26,7 +26,7 @@
 #include <time.h>
 #endif
 
-using namespace redstone;
+using namespace tuff;
 using Clock = std::chrono::steady_clock;
 
 namespace {

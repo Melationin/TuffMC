@@ -1,7 +1,7 @@
 #include "world/block/redstone/internal.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/core/shapes.hpp"
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 using redstone_detail::isHorizontal;
@@ -110,4 +110,4 @@ void redstoneTorchTick(World &world, Pos pos, const BlockState &state,
   }
 }
 
-} // namespace redstone
+} // namespace tuff

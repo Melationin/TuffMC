@@ -1,9 +1,9 @@
-#include "redstone/world/entity/ai/pathfinder/node.hpp"
+#include "tuff/world/entity/ai/pathfinder/node.hpp"
 
 #include <cmath>
 #include <cstdint>
 
-namespace redstone {
+namespace tuff {
 
 Node::Node(int x, int y, int z) noexcept
     : x(x), y(y), z(z), hash(createHash(x, y, z)) {}
@@ -75,4 +75,4 @@ float Node::distanceManhattan(const Pos &pos) const noexcept {
   return xd + yd + zd;
 }
 
-} // namespace redstone
+} // namespace tuff

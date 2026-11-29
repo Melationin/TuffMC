@@ -1,5 +1,5 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -12,17 +12,17 @@
 
 namespace {
 
-using namespace redstone::worldgen;
+using namespace tuff::worldgen;
 
-std::string stateHashKey(const redstone::BlockState &s) {
+std::string stateHashKey(const tuff::BlockState &s) {
   std::string key = s.name();
-  if (s.is(redstone::Blocks::WATER) || s.is(redstone::Blocks::LAVA)) {
+  if (s.is(tuff::Blocks::WATER) || s.is(tuff::Blocks::LAVA)) {
     key += "[level=" + s.get("level", "0") + "]";
   }
   return key;
 }
 
-std::uint64_t fnvHashChunk(const redstone::BaseChunk &chunk, int minY,
+std::uint64_t fnvHashChunk(const tuff::BaseChunk &chunk, int minY,
                            int height) {
   std::uint64_t h = 0xcbf29ce484222325ULL;
   const int baseX = chunk.pos().x << 4;
@@ -74,7 +74,7 @@ int main(int argc, char **argv) {
   assert(strongholdSet != nullptr);
   const auto *rings = structState.getRingPositionsFor(*strongholdSet);
   assert(rings != nullptr && rings->size() == 128);
-  const std::vector<redstone::ChunkTicketPos> expectedStrongholds = {
+  const std::vector<tuff::ChunkTicketPos> expectedStrongholds = {
       {-70, -100}, {154, -7},  {-57, 102}, {174, 236},  {-127, 269},
       {-299, 26},  {-204, -291}, {139, -301}, {347, -38}, {513, 119},
   };
@@ -90,8 +90,8 @@ int main(int argc, char **argv) {
       registries.findStructureSet("minecraft:buried_treasures");
   assert(villageSet && outpostSet && treasureSet);
 
-  std::vector<redstone::ChunkTicketPos> villageChunks;
-  std::vector<redstone::ChunkTicketPos> outpostChunks;
+  std::vector<tuff::ChunkTicketPos> villageChunks;
+  std::vector<tuff::ChunkTicketPos> outpostChunks;
   for (int cx = -24; cx <= 36; ++cx) {
     for (int cz = -24; cz <= 36; ++cz) {
       if (villageChunks.size() < 6 &&
@@ -104,11 +104,11 @@ int main(int argc, char **argv) {
       }
     }
   }
-  assert((villageChunks == std::vector<redstone::ChunkTicketPos>{
+  assert((villageChunks == std::vector<tuff::ChunkTicketPos>{
              {-22, -22}, {-17, 10}, {21, 23}, {23, -13}}));
-  assert((outpostChunks == std::vector<redstone::ChunkTicketPos>{{8, -11}}));
+  assert((outpostChunks == std::vector<tuff::ChunkTicketPos>{{8, -11}}));
 
-  std::vector<redstone::ChunkTicketPos> treasureChunks;
+  std::vector<tuff::ChunkTicketPos> treasureChunks;
   for (int cx = 0; cx <= 40 && treasureChunks.size() < 6; ++cx) {
     for (int cz = 0; cz <= 40 && treasureChunks.size() < 6; ++cz) {
       if (structState.isStructureChunk(*treasureSet, cx, cz)) {
@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
       }
     }
   }
-  assert((treasureChunks == std::vector<redstone::ChunkTicketPos>{
+  assert((treasureChunks == std::vector<tuff::ChunkTicketPos>{
              {4, 0}, {5, 0}, {6, 38}, {7, 10}, {7, 25}, {9, 20}}));
 
   // 3. Full Jigsaw placement + Beardifier parity at (-51, -62) against server-26.1.jar
@@ -124,7 +124,7 @@ int main(int argc, char **argv) {
       registries.findStructure("minecraft:village_plains");
   assert(plainsVillage != nullptr);
   auto &rs = owGen.randomStateForSeed(kSeed);
-  const redstone::ChunkTicketPos vPos{-51, -62};
+  const tuff::ChunkTicketPos vPos{-51, -62};
   auto start = generateStructureStart(*plainsVillage, owGen, rs, structState,
                                       kSeed, vPos, owGen.minY(), owGen.height());
   assert(start.has_value() && start->isValid());
@@ -146,7 +146,7 @@ int main(int argc, char **argv) {
   assert(start->pieces.size() == 98);
   assert(totalBB.minX == -892 && totalBB.minY == 58 && totalBB.minZ == -1084 &&
          totalBB.maxX == -773 && totalBB.maxY == 139 && totalBB.maxZ == -915);
-  assert(start->pieces[0].rotation == redstone::Rotation::Clockwise180);
+  assert(start->pieces[0].rotation == tuff::Rotation::Clockwise180);
   assert(start->pieces[0].boundingBox.minX == -824 &&
          start->pieces[0].boundingBox.minY == 93 &&
          start->pieces[0].boundingBox.minZ == -1000 &&
@@ -164,7 +164,7 @@ int main(int argc, char **argv) {
 
   // Check Noise chunk hash via ChunkGenerationPipeline WITH StructureStarts / Beardifier
   ChunkGenerationPipeline pipeline(owGen, kSeed);
-  redstone::BaseChunk &generated =
+  tuff::BaseChunk &generated =
       pipeline.ensureStatus(vPos, ChunkStatusId::Noise);
   const std::uint64_t hash =
       fnvHashChunk(generated, owGen.minY(), owGen.height());

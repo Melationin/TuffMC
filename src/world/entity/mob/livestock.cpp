@@ -1,14 +1,14 @@
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/ai/goal/animal_goals.hpp"
-#include "redstone/world/entity/ai/goal/common_goals.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/item/item.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/ai/goal/animal_goals.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/item.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <array>
 #include <memory>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr std::array<std::string_view, 16> kWoolItemNames{
@@ -401,4 +401,4 @@ void Chicken::readAdditionalSaveData(const nbt::Tag &compound) {
   Animal::readAdditionalSaveData(compound);
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,14 +1,14 @@
-#include "redstone/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr std::uint8_t kVibrations =
@@ -410,4 +410,4 @@ void World::gameEvent(GameEventId event, Pos pos, const GameEventContext &ctx) {
   gameEvent(event, Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5}, ctx);
 }
 
-} // namespace redstone
+} // namespace tuff

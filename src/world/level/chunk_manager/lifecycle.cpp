@@ -1,10 +1,10 @@
-#include "redstone/world/level/world_chunk_manager.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/levelgen/chunk_generator.hpp"
-#include "redstone/world/levelgen/worldgen_scheduler.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/levelgen/worldgen_scheduler.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -14,7 +14,7 @@
 #include <thread>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 ChunkGenerationStats
@@ -1509,4 +1509,4 @@ ChunkGenerationStats WorldChunkManager::generationStats() const {
     return readSchedulerStats(*scheduler);
   return lastGenerationStats_;
 }
-} // namespace redstone
+} // namespace tuff

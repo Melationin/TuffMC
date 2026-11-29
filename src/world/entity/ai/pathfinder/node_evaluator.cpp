@@ -1,14 +1,14 @@
-#include "redstone/world/entity/ai/pathfinder/node_evaluator.hpp"
+#include "tuff/world/entity/ai/pathfinder/node_evaluator.hpp"
 
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 
 namespace {
 
@@ -105,4 +105,4 @@ bool NodeEvaluator::isBurningBlock(const BlockState &state) {
          state.is(Blocks::LAVA_CAULDRON);
 }
 
-} // namespace redstone
+} // namespace tuff

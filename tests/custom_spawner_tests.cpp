@@ -3,16 +3,16 @@
 //   * 硬不变量（规则门控、难度/光照/时间阈值、数量区间）用确定性断言；
 //   * 随机行为（1/5 概率、5% 幼体、1% 骷髅骑士、0.25% 鸡骑士）用大样本统计收敛；
 //   * 不锁随机序列，不伪造原版逐随机步等价。
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/spawning/custom_spawners.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/entity/entity_codec.hpp"
-#include "redstone/world/light/snapshot.hpp"
-#include "redstone/world/level/poi.hpp"
-#include "redstone/world/chunk/storage.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/spawning/custom_spawners.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/light/snapshot.hpp"
+#include "tuff/world/level/poi.hpp"
+#include "tuff/world/chunk/storage.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
 #include <array>
@@ -30,8 +30,8 @@
 
 namespace {
 
-using namespace redstone;
-using namespace redstone::worldgen;
+using namespace tuff;
+using namespace tuff::worldgen;
 
 const WorldgenRegistries *gRegistries = nullptr;
 

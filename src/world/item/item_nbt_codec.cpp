@@ -1,8 +1,8 @@
-#include "redstone/world/item/item_nbt_codec.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
 
 // `ItemComponentData` 的完整定义在 `item.hpp` 中（后者 include 本文件的头以复用编码器），
 // 因此实现文件必须额外包含它。这里不存在循环包含：头文件只依赖 `ItemStack`/`MobEffectInstance`。
-#include "redstone/world/item/item.hpp"
+#include "tuff/world/item/item.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +11,7 @@
 #include <string_view>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 /// 补齐 `minecraft:` 命名空间前缀，与物品/附魔/药水 ID 的规范化口径保持一致。
@@ -551,4 +551,4 @@ std::optional<ItemStack> decodeItemStackNbt(const nbt::Tag &tag) {
   return codec::NbtCodec<ItemStack>::decode(tag).toOptional();
 }
 
-} // namespace redstone
+} // namespace tuff

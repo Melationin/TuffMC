@@ -1,6 +1,6 @@
-#include "redstone/world/levelgen/surface_rules.hpp"
+#include "tuff/world/levelgen/surface_rules.hpp"
 
-#include "redstone/world/levelgen/noise_router.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
 
 #include <algorithm>
 #include <array>
@@ -8,7 +8,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 BlockState stateFromNameOrDefault(const char *name) {
@@ -1001,4 +1001,4 @@ std::optional<BlockState> SurfaceSystem::topMaterial(
                            blockX, blockY, blockZ);
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

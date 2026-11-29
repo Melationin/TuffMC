@@ -1,13 +1,13 @@
-#include "redstone/world/entity/ai/brain/brain.hpp"
-#include "redstone/world/entity/ai/control/body_rotation_control.hpp"
-#include "redstone/world/entity/ai/control/jump_control.hpp"
-#include "redstone/world/entity/ai/control/look_control.hpp"
-#include "redstone/world/entity/ai/goal/goal.hpp"
-#include "redstone/world/entity/ai/goal/goal_selector.hpp"
-#include "redstone/world/entity/ai/sensing/sensing.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
+#include "tuff/world/entity/ai/brain/brain.hpp"
+#include "tuff/world/entity/ai/control/body_rotation_control.hpp"
+#include "tuff/world/entity/ai/control/jump_control.hpp"
+#include "tuff/world/entity/ai/control/look_control.hpp"
+#include "tuff/world/entity/ai/goal/goal.hpp"
+#include "tuff/world/entity/ai/goal/goal_selector.hpp"
+#include "tuff/world/entity/ai/sensing/sensing.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -16,7 +16,7 @@
 #include <vector>
 
 namespace {
-using namespace redstone;
+using namespace tuff;
 
 void require(bool cond, const char *expr, int line) {
   if (!cond) {

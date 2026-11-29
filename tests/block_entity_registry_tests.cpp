@@ -1,9 +1,9 @@
-#include "redstone/world/block/entity/block_entity.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/block/entity/storage_entities.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 
 // Batch 4：BlockEntityType 注册表扩容（13 -> 49）的回归保护。
 //

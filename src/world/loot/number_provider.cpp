@@ -1,12 +1,12 @@
-#include "redstone/world/loot/number_provider.hpp"
+#include "tuff/world/loot/number_provider.hpp"
 
-#include "redstone/world/loot/loot_context.hpp"
+#include "tuff/world/loot/loot_context.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 int javaMathRound(float value) noexcept {
@@ -122,4 +122,4 @@ bool IntRange::test(LootContext &context, int value) const {
   return value >= min_->getInt(context) && value <= max_->getInt(context);
 }
 
-} // namespace redstone
+} // namespace tuff

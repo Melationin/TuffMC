@@ -1,12 +1,12 @@
-#include "redstone/world/entity/projectile/shulker_bullet.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/entity/projectile/shulker_bullet.hpp"
+#include "tuff/core/shapes.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr int stepX(Direction dir) noexcept {
@@ -386,4 +386,4 @@ void ShulkerBullet::readAdditionalSaveData(const nbt::Tag &compound) {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

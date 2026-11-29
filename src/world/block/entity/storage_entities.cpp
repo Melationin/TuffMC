@@ -1,12 +1,12 @@
-#include "redstone/world/block/entity/storage_entities.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 
-#include "redstone/core/codec.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/core/codec.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "storage_entities_detail.hpp"
 
 #include <algorithm>
@@ -21,7 +21,7 @@
 #include <utility>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // ItemStack.CODEC 的 MAP_CODEC（id + count + components）由 item_nbt_codec 提供。
@@ -2113,4 +2113,4 @@ void bindStorageAnalogOutput(Block &block) {
 }
 
 } // namespace detail
-} // namespace redstone
+} // namespace tuff

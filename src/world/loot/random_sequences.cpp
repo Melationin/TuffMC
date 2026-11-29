@@ -1,13 +1,13 @@
-#include "redstone/world/loot/random_sequences.hpp"
+#include "tuff/world/loot/random_sequences.hpp"
 
-#include "redstone/world/level/engine_types.hpp"
+#include "tuff/world/level/engine_types.hpp"
 
 #include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 void setCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
@@ -320,4 +320,4 @@ void RandomSequences::saveToDocument(nbt::RootTag &document) const {
   document = toNbt();
 }
 
-} // namespace redstone
+} // namespace tuff

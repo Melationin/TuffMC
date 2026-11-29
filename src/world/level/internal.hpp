@@ -1,22 +1,22 @@
 #pragma once
 // 模拟引擎内部共享头文件：定义分区块计划刻队列（TickQueueOf / ChunkTicksOf）、开放寻址哈希容器、方块事件队列与原版更新顺序常量，仅由 src/engine/*.cpp 包含。
-#include "redstone/world/level/world.hpp"
-#include "redstone/core/periodic_cleanup.hpp"
-#include "redstone/world/level/block_entity_tickers.hpp"
-#include "redstone/world/level/spawning/custom_spawners.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
-#include "redstone/world/level/world_observers.hpp"
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/fluid/fluid_flow.hpp"
-#include "redstone/world/light/light.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/level/portal.hpp"
-#include "redstone/world/block/rail.hpp"
-#include "redstone/world/block/random_tick.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/core/periodic_cleanup.hpp"
+#include "tuff/world/level/block_entity_tickers.hpp"
+#include "tuff/world/level/spawning/custom_spawners.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
+#include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
+#include "tuff/world/light/light.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/level/portal.hpp"
+#include "tuff/world/block/rail.hpp"
+#include "tuff/world/block/random_tick.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/core/shapes.hpp"
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -28,7 +28,7 @@
 #include <utility>
 
 
-namespace redstone {
+namespace tuff {
 namespace engine_internal {
 // Java 的 long 算术按 2^64 模回绕（包括 subTickCount++）；通过无符号加法 + bit_cast 复现该语义并规避 C++ 有符号溢出未定义行为。
 inline std::int64_t nextSubTick(std::int64_t value) {
@@ -567,4 +567,4 @@ struct World::CleanupRegistryHandle {
   void unregisterAll();
 };
 
-} // namespace redstone
+} // namespace tuff

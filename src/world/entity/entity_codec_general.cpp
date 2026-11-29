@@ -1,6 +1,6 @@
-#include "redstone/world/entity/entity_codec.hpp"
-#include "redstone/core/hash.hpp"
-#include "redstone/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/core/hash.hpp"
+#include "tuff/world/entity/entity.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 using EntityFactoryFn = std::shared_ptr<Entity> (*)(World &, std::string_view,
@@ -244,12 +244,12 @@ const std::vector<std::string_view> &registeredEntityFactoryIds() {
   return kIds;
 }
 
-} // namespace redstone
+} // namespace tuff
 
-namespace redstone::entity_codec {
+namespace tuff::entity_codec {
 namespace {
 
-using namespace redstone::entity_nbt;
+using namespace tuff::entity_nbt;
 
 constexpr int kDataVersion = 4786;
 constexpr int kMaxPassengerDepth = 32;
@@ -592,4 +592,4 @@ void addEntityTreeToWorld(World &world, const std::shared_ptr<Entity> &root) {
   }
 }
 
-} // namespace redstone::entity_codec
+} // namespace tuff::entity_codec

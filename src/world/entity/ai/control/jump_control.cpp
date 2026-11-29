@@ -1,7 +1,7 @@
-#include "redstone/world/entity/ai/control/jump_control.hpp"
-#include "redstone/world/entity/mob.hpp"
+#include "tuff/world/entity/ai/control/jump_control.hpp"
+#include "tuff/world/entity/mob.hpp"
 
-namespace redstone {
+namespace tuff {
 
 JumpControl::JumpControl(Mob &mob) : mob_(mob) {}
 
@@ -10,4 +10,4 @@ void JumpControl::tick() {
   jump_ = false;
 }
 
-} // namespace redstone
+} // namespace tuff

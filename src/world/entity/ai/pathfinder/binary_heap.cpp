@@ -1,9 +1,9 @@
-#include "redstone/world/entity/ai/pathfinder/binary_heap.hpp"
+#include "tuff/world/entity/ai/pathfinder/binary_heap.hpp"
 
 #include <limits>
 #include <stdexcept>
 
-namespace redstone {
+namespace tuff {
 
 Node *BinaryHeap::insert(Node *node) {
   if (node == nullptr) {
@@ -134,4 +134,4 @@ void BinaryHeap::downHeap(int idx) {
   node->heapIdx = idx;
 }
 
-} // namespace redstone
+} // namespace tuff

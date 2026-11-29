@@ -1,12 +1,12 @@
 #include "network/session_internal.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/mob/monster.hpp"
-#include "redstone/world/entity/mob/villager.hpp"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/item/item_wire_codec.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item_wire_codec.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 
-namespace redstone::net {
+namespace tuff::net {
 
 void Session::acknowledge(int sequence) {
   if (sequence < 0)
@@ -762,4 +762,4 @@ bool Session::trySleepInBed(Pos bedPos) {
   return true;
 }
 
-} // namespace redstone::net
+} // namespace tuff::net

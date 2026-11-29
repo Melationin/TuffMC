@@ -1,9 +1,9 @@
 #pragma once
 // Internal declarations connecting sculk_entities.cpp to block_entity.cpp's registry table.
 
-#include "redstone/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
 
-namespace redstone::sculk_detail {
+namespace tuff::sculk_detail {
 
 std::shared_ptr<BlockEntity> createSculkSensor(Pos pos,
                                                const BlockState &state);
@@ -38,4 +38,4 @@ void sculkCatalystTickServer(World &world, Pos pos, const BlockState &state,
 void sculkCatalystOnAttach(World &world, BlockEntity &be);
 void sculkCatalystOnDetach(World &world, BlockEntity &be);
 
-} // namespace redstone::sculk_detail
+} // namespace tuff::sculk_detail

@@ -1,17 +1,17 @@
 #include "network/session_internal.hpp"
-#include "redstone/world/entity/attributes.hpp"
-#include "redstone/world/entity/item/experience_orb.hpp"
-#include "redstone/world/entity/item/item_entity.hpp"
-#include "redstone/world/entity/mob/villager.hpp"
-#include "redstone/world/entity/vehicle/boat.hpp"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/item/item_use.hpp"
-#include "redstone/world/item/item_wire_codec.hpp"
+#include "tuff/world/entity/attributes.hpp"
+#include "tuff/world/entity/item/experience_orb.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
+#include "tuff/world/entity/vehicle/boat.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item_use.hpp"
+#include "tuff/world/item/item_wire_codec.hpp"
 #include <cmath>
 #include <numbers>
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
-namespace redstone::net {
+namespace tuff::net {
 ProtocolData::ProtocolData(const std::filesystem::path &directory)
     : registry(directory) {
   std::ifstream ids(directory / "packet_ids.tsv");
@@ -508,9 +508,9 @@ void Session::handle(Reader &in) {
     if (id == 0 && in.empty()) {
       Writer out;
       out.string("{\"version\":{\"name\":\"26.1 "
-                 "C++\",\"protocol\":775},\"players\":{\"max\":8,\"online\":0},"
-                 "\"description\":{\"text\":\"C++ redstone "
-                 "simulator\"},\"enforcesSecureChat\":false}");
+                 "Tuff\",\"protocol\":775},\"players\":{\"max\":8,\"online\":0},"
+                 "\"description\":{\"text\":\"Tuff — Minecraft 26.1 C++20 "
+                 "Server\"},\"enforcesSecureChat\":false}");
       send("status_response", out);
     } else if (id == 1) {
       Writer out;
@@ -899,17 +899,17 @@ void Session::switchOrRespawnDimension(World &targetWorld,
 void Session::encodeItemComponents(
     const ItemStack &item, std::vector<std::pair<int, Writer>> &encoded) const {
   if (item.components)
-    redstone::net::encodeItemComponents(data_.registry, *item.components,
+    tuff::net::encodeItemComponents(data_.registry, *item.components,
                                         encoded);
 }
 
 void Session::writeExactComponents(Writer &out, const ItemStack &item) const {
-  redstone::net::writeExactComponents(out, data_.registry, item);
+  tuff::net::writeExactComponents(out, data_.registry, item);
 }
 
 void Session::writeComponentPatch(Writer &out, const ItemStack &item) const {
   if (item.components) {
-    redstone::net::writeComponentPatch(out, data_.registry, *item.components);
+    tuff::net::writeComponentPatch(out, data_.registry, *item.components);
   } else {
     out.varInt(0);
     out.varInt(0);
@@ -917,7 +917,7 @@ void Session::writeComponentPatch(Writer &out, const ItemStack &item) const {
 }
 
 void Session::stack(Writer &out, const ItemStack &item) const {
-  redstone::net::writeItemStack(out, data_.registry, item);
+  tuff::net::writeItemStack(out, data_.registry, item);
 }
 void Session::syncHeldEquipment() {
   if (!playerEntity_)
@@ -1947,4 +1947,4 @@ void Session::tick() {
     disconnect("Unsupported entity state for protocol 775");
   }
 }
-} // namespace redstone::net
+} // namespace tuff::net

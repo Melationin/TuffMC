@@ -1,4 +1,4 @@
-#include "redstone/world/block/block_tags.hpp"
+#include "tuff/world/block/block_tags.hpp"
 #include <algorithm>
 #include <fstream>
 #include <functional>
@@ -9,7 +9,7 @@
 #include <zlib.h>
 #include "picojson.h"
 
-namespace redstone {
+namespace tuff {
 namespace {
 struct TagEntry { std::string_view name; std::size_t offset; std::size_t count; };
 #include "generated/block_tags.inc"
@@ -303,4 +303,4 @@ BlockTagRegistry::ReloadResult BlockTagRegistry::reload(const std::vector<std::f
   }
   return result;
 }
-} // namespace redstone
+} // namespace tuff

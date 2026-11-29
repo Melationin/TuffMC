@@ -1,13 +1,13 @@
-#include "redstone/world/levelgen/generator_factory.hpp"
+#include "tuff/world/levelgen/generator_factory.hpp"
 
-#include "redstone/world/levelgen/biome_source.hpp"
-#include "redstone/world/levelgen/noise_chunk_generator.hpp"
-#include "redstone/world/levelgen/noise_router.hpp"
+#include "tuff/world/levelgen/biome_source.hpp"
+#include "tuff/world/levelgen/noise_chunk_generator.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
 
 #include <stdexcept>
 #include <string>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 std::shared_ptr<ChunkGenerator>
@@ -64,4 +64,4 @@ createVanillaChunkGenerator(const WorldgenRegistries &registries,
   return nullptr;
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

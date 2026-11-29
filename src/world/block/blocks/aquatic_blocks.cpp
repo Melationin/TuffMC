@@ -3,14 +3,14 @@
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
-#include "redstone/world/fluid/fluid_flow.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
 
 #include <algorithm>
 #include <array>
 #include <string>
 #include <string_view>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // ---- LiquidBlock hooks ----
@@ -371,7 +371,7 @@ bool frogspawnMayPlaceOn(World &world, Pos pos) {
 // 阻塞点：`minecraft:tadpole` 在 `src/world/entity/mob.cpp:126` 的 `kMobTypeSpecs`
 // 里**没有** `MobSpecFlag::Supported`（只有 `kBaby16 | kWater`），
 // 因此 `createMob("minecraft:tadpole")` 会走到
-// `redstone: createMob rejected non-mob or unsupported type` 分支并返回 nullptr。
+// `tuff: createMob rejected non-mob or unsupported type` 分支并返回 nullptr。
 // 也就是说本仓库把蝌蚪登记成「已知但未实现行为」的生物，不能生成。
 // 强行生成只会打印错误并返回空，属于用空实现冒充，因此这里保留 TODO，
 // **不做**部分实现、也不消耗 `random.nextInt(2, 6)` 等随机数（否则会改变随机流）。
@@ -770,4 +770,4 @@ void bindAquaticInteractions(Block &block, BlockInteractionBehaviours &i) {
 }
 
 } // namespace detail
-} // namespace redstone
+} // namespace tuff

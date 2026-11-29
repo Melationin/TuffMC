@@ -4,7 +4,7 @@
 #include <cmath>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 
 PrimedTnt::PrimedTnt(World &world, Vec3 pos) : Entity("minecraft:tnt") {
   blocksBuilding = true;
@@ -118,4 +118,4 @@ bool PrimedTnt::readAdditionalSaveDataChecked(World &world,
   return true;
 }
 
-} // namespace redstone
+} // namespace tuff

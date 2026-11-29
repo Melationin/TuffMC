@@ -1,15 +1,15 @@
-#include "redstone/world/entity/ai/brain/villager_schedule.hpp"
+#include "tuff/world/entity/ai/brain/villager_schedule.hpp"
 
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <array>
 #include <limits>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr std::int64_t kTicksPerDay = 24000;
@@ -302,4 +302,4 @@ void SecondaryPoiSensor::doTick(World &world, LivingEntity &body) {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

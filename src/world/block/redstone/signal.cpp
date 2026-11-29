@@ -1,9 +1,9 @@
 #include "world/block/redstone/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/entity/entity.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/entity/entity.hpp"
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 using redstone_detail::faceAttachedConnectedDirection;
@@ -343,4 +343,4 @@ int comparatorAnalogOutput(World &world, Pos pos, const BlockState &state,
   return state.block().getAnalogOutputSignal(world, pos, state, direction);
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,11 +1,11 @@
-#include "redstone/world/level/portal.hpp"
+#include "tuff/world/level/portal.hpp"
 
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/entity/living_entity.hpp"
-#include "redstone/world/level/poi.hpp"
-#include "redstone/world/level/server_worlds.hpp"
-#include "redstone/world/level/tickets.hpp"
-#include "redstone/world/level/world_chunk_manager.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/level/poi.hpp"
+#include "tuff/world/level/server_worlds.hpp"
+#include "tuff/world/level/tickets.hpp"
+#include "tuff/world/level/world_chunk_manager.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +14,7 @@
 #include <numbers>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 
 namespace {
 
@@ -1146,4 +1146,4 @@ std::size_t processPendingPortalTransfers(
   return transferred;
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,13 +1,13 @@
 #pragma once
 // 容器/工作台/功能站/交易界面子系统内部共享辅助工具与点击上下文。
 #include "network/session_internal.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/item/recipe.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/recipe.hpp"
 #include <cstdint>
 #include <vector>
 
-namespace redstone::net {
+namespace tuff::net {
 
 struct MenuClickContext {
   ResolvedContainerView view;
@@ -85,4 +85,4 @@ bool canPlaceInStationSlot(BlockEntityType type, int menuSlot,
 } // namespace menu_internal
 using namespace menu_internal;
 
-} // namespace redstone::net
+} // namespace tuff::net

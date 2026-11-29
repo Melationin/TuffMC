@@ -1,22 +1,22 @@
-#include "redstone/network/session.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/potion.hpp"
-#include "redstone/world/entity/area_effect_cloud.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/entity/projectiles.hpp"
-#include "redstone/world/entity/vehicles.hpp"
+#include "tuff/network/session.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/potion.hpp"
+#include "tuff/world/entity/area_effect_cloud.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectiles.hpp"
+#include "tuff/world/entity/vehicles.hpp"
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
-using namespace redstone;
-using namespace redstone::net;
+using namespace tuff;
+using namespace tuff::net;
 namespace {
 std::vector<Bytes> allPlay;
 std::vector<int> drain(Session &session, bool capture = false) {
@@ -2774,7 +2774,7 @@ int main(int argc, char **argv) {
       assert(es.openContainerId() == 0);
     }
   }
-  if (const char *path = std::getenv("REDSTONE_PLAY_FIXTURE")) {
+  if (const char *path = std::getenv("TUFF_PLAY_FIXTURE")) {
     std::ofstream file(path, std::ios::binary);
     for (const auto &body : allPlay) {
       Writer record;

@@ -1,0 +1,539 @@
+#pragma once
+// Batch 5：「纯存储型」方块实体（Batch 4 的 36 个骨架子集中的 13 种）。
+//
+// 设计边界（逐条对照 26.1 的 `net/minecraft/world/level/block/entity/*.java`）：
+//  * 每个结构体只持有 Java 里**真正被 `saveAdditional`/`loadAdditional` 持久化**的成员；
+//    transient 字段（`SignBlockEntity.playerWhoMayEdit`、`JukeboxSongPlayer.song`、
+//    `BrushableBlockEntity.brushCount` 等）按原版语义不进 NBT，也不在这里冒充持久状态。
+//  * 未识别的子标签一律整棵保留（`rawFallback`），保证「读入 → 写回」对任意载荷恒等。
+//  * 仍然零虚表 / 零 RTTI：每类提供 `static constexpr bool matchesType(...)`，
+//    由 `blockEntityCast<T>()` 做编译期分派。
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_stack.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace tuff {
+
+class Block;
+class World;
+struct BlockUseContext;
+
+// ---------------------------------------------------------------------------
+// 通用小工具
+// ---------------------------------------------------------------------------
+
+// 把 `ItemStack` 按原版 `Containers.dropItemStack` 语义散落为物品实体。
+void storageDropItem(World &world, Pos pos, const ItemStack &stack);
+
+// 对应 `BlockEntity.setChanged()`：标脏区块并刷新比较器/输出信号。
+void storageSetChanged(World &world, Pos pos, BlockEntityType type);
+
+// `ContainerHelper.saveAllItems(output, items, true)`：始终写出 `Items`
+//（即使为空列表，`listElementType` 固定为 10）。
+nbt::Tag encodeItemsList(const std::vector<ItemStack> &items);
+// 对应 `ContainerHelper.loadAllItems`：读 `Items`，越界槽位丢弃。
+void decodeItemsList(const nbt::Tag &in, std::vector<ItemStack> &items);
+
+// `ItemStack.CODEC` 的复合标签编解码（与 `containers.cpp` 共用同一实现）。
+nbt::Tag encodeItemStackField(const ItemStack &stack);
+std::optional<ItemStack> decodeItemStackField(const nbt::Tag &tag);
+
+// ---------------------------------------------------------------------------
+// 1. SignText / SignBlockEntity（`SignText.java`、`SignBlockEntity.java`）
+//
+// SignText.DIRECT_CODEC 的键序（RecordCodecBuilder 字段声明顺序）：
+//   messages（Component[]，定长 4）、filtered_messages（可选，仅在与 messages 不同时写出）、
+//   color（DyeColor 名，缺省 black）、has_glowing_text（缺省 false）。
+// Component 在 NBT 里既可能是 TAG_String（纯文本）也可能是 TAG_Compound（带样式），
+// 因此这里按**原始 Tag** 保存，不做任何文本化。
+// ---------------------------------------------------------------------------
+struct SignTextData {
+  static constexpr int kLines = 4;
+  // 4 行的原始 Component tag；`type == 0`（TAG_End）表示该行缺失。
+  std::array<nbt::Tag, kLines> messages{};
+  // 过滤后文本；仅在 `filteredDiffers()` 为真时写盘（对应 lenientOptionalFieldOf）。
+  std::array<nbt::Tag, kLines> filteredMessages{};
+  std::string color = "black";
+  bool hasGlowingText = false;
+  // `color` / `has_glowing_text` 是否在原始 NBT 中出现过：原版写盘时**总是**写出这两个键
+  //（`fieldOf("color").orElse(...)`），区分"缺省"只为诊断，不影响编码。
+  bool hasExplicitColor = false;
+  bool hasExplicitGlowing = false;
+  // 原版 `loadAdditional` 用 `orElseGet(SignText::new)` 兜底：没有 front_text 时是空文本。
+  bool present = false;
+  // 字段形状非法（messages 不是 4 元列表等）时整棵保留，写盘时原样回写而不是"修补"。
+  std::optional<nbt::Tag> rawFallback;
+
+  // 对应 `SignText` 的默认构造：4 行 `CommonComponents.EMPTY`，color = black，
+  // hasGlowingText = false。`SignBlockEntity` 的构造函数对 front/back 都调
+  // `createDefaultSignText()`，因此**默认构造就已经是"存在"的空文本**，
+  // 不是 `present == false`。
+  SignTextData();
+  SignTextData(const SignTextData &) = default;
+  SignTextData &operator=(const SignTextData &) = default;
+  SignTextData(SignTextData &&) noexcept = default;
+  SignTextData &operator=(SignTextData &&) noexcept = default;
+  ~SignTextData() = default;
+
+  bool filteredDiffers() const;
+  // 对应 `SignText.hasMessage(Player)`：4 行中任意一行非空。
+  bool hasMessage() const;
+  // 重置成默认空文本（对应 `new SignText()`）。
+  void reset();
+  static SignTextData fromTag(const nbt::Tag &tag);
+  nbt::Tag toTag() const;
+  // 用一组纯文本行覆盖（对应 `SignBlockEntity.setMessages` 的纯文本分支）。
+  void setLiteralMessages(const std::array<std::string, kLines> &lines);
+};
+
+struct SignBlockEntity final : BlockEntity {
+  SignBlockEntity() : BlockEntity(BlockEntityType::Sign) {}
+  explicit SignBlockEntity(BlockEntityType type, Pos pos,
+                           BlockState cachedState = {})
+      : BlockEntity(type, pos, cachedState) {}
+
+  static bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Sign || t == BlockEntityType::HangingSign;
+  }
+
+  SignTextData frontText;
+  SignTextData backText;
+  bool isWaxed = false;
+
+  SignTextData &text(bool isFront) { return isFront ? frontText : backText; }
+  const SignTextData &text(bool isFront) const {
+    return isFront ? frontText : backText;
+  }
+  // 对应 `SignBlockEntity.setWaxed`：仅当值变化时返回 true（调用方据此更新状态/发包）。
+  bool setWaxed(bool waxed);
+};
+
+// ---------------------------------------------------------------------------
+// 2. BannerBlockEntity（`BannerBlockEntity.java`）
+// `patterns` = BannerPatternLayers：`[{pattern: <id>, color: <dye>}]`，DyeColor 名为字符串，
+// BannerPattern 是注册表 holder（写盘是资源位置字符串）。
+// ---------------------------------------------------------------------------
+struct BannerPatternLayer {
+  std::string patternId;
+  std::string color = "white";
+};
+
+struct BannerBlockEntity final : BlockEntity {
+  BannerBlockEntity() : BlockEntity(BlockEntityType::Banner) {}
+  explicit BannerBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Banner, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Banner;
+  }
+
+  static constexpr int kMaxPatterns = 6;
+
+  // 原版 `getPatterns()` / `setPatterns()`（BannerBlockEntity 只对外暴露 getPatterns，
+  // setPatterns 由 `applyImplicitComponents` 与命令写入；这里两者都提供）。
+  const std::vector<BannerPatternLayer> &getPatterns() const { return patterns; }
+  void setPatterns(std::vector<BannerPatternLayer> layers);
+  bool patternsEmpty() const { return patterns.empty(); }
+
+  // `CustomName` 是 Component，按原始 Tag 保存（`storeNullable`）。
+  std::optional<nbt::Tag> customName;
+  std::vector<BannerPatternLayer> patterns;
+  // `patterns` 不是期望形状时整棵保留。
+  std::optional<nbt::Tag> rawPatterns;
+};
+
+// ---------------------------------------------------------------------------
+// 3. SkullBlockEntity（`SkullBlockEntity.java`）
+// profile / note_block_sound / custom_name 三键全部 `storeNullable`。
+// `animationTickCount` / `isAnimating` 是 transient（`animation()` 刻内更新，不落盘）。
+// ---------------------------------------------------------------------------
+struct SkullBlockEntity final : BlockEntity {
+  SkullBlockEntity() : BlockEntity(BlockEntityType::Skull) {}
+  explicit SkullBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Skull, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Skull;
+  }
+
+  // `ResolvableProfile.CODEC`：既可能是 `{name:...}`/`{id:...}`/`{properties:[...]}` 复合标签，
+  // 也可能是资源位置字符串。原样保存 Tag 即可无损往返。
+  // TODO(Batch 5)：尚未建模强类型 `ResolvableProfile`（需要 GameProfile 与皮肤属性表），
+  // 因此 `getOwnerProfile()` 目前只返回原始 Tag。
+  std::optional<nbt::Tag> profile;
+  std::optional<std::string> noteBlockSound;
+  std::optional<nbt::Tag> customName;
+
+  const nbt::Tag *getOwnerProfile() const { return profile ? &*profile : nullptr; }
+  const std::optional<std::string> &getNoteBlockSound() const {
+    return noteBlockSound;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// 4. BedBlockEntity（`BedBlockEntity.java`）
+// **原版没有任何 saveAdditional/loadAdditional 覆写**：颜色是 `final DyeColor color`，
+// 由构造期的 `((BedBlock)blockState.getBlock()).getColor()` 推导，NBT 里没有 `color` 键
+//（Java 源码已逐行确认；Batch 4 把 `color` 登记为 knownNbtFields 是错的，本批次改正）。
+// ---------------------------------------------------------------------------
+struct BedBlockEntity final : BlockEntity {
+  BedBlockEntity() : BlockEntity(BlockEntityType::Bed) {}
+  explicit BedBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Bed, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Bed;
+  }
+
+  // 对应 `BedBlockEntity.getColor()`：颜色来自方块类型名（`<color>_bed`）。
+  // 原版把颜色存成 `final` 成员；本引擎直接由 `cachedState` 推导，避免第二真值源。
+  // TODO(Batch 5)：`DyeColor` 尚未建模为强类型枚举，返回小写颜色名。
+  std::string getColor() const;
+};
+
+// ---------------------------------------------------------------------------
+// 5. CampfireBlockEntity（`CampfireBlockEntity.java`）
+// `ContainerHelper.saveAllItems(..., true)` + `CookingTimes`(IntArray) + `CookingTotalTimes`(IntArray)。
+// ---------------------------------------------------------------------------
+struct CampfireBlockEntity final : BlockEntity {
+  CampfireBlockEntity() : BlockEntity(BlockEntityType::Campfire) {}
+  explicit CampfireBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Campfire, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Campfire;
+  }
+
+  static constexpr int kSlots = 4;
+
+  std::array<ItemStack, kSlots> items{};
+  std::array<int, kSlots> cookingProgress{};
+  std::array<int, kSlots> cookingTime{};
+
+  // 对应 `CampfireBlockEntity.cooldownTick`（熄灭后的进度回退，每次 -2）。
+  // 返回 true 表示有槽位进度变化。
+  bool cooldownTick();
+
+  // TODO(Batch 5)：`cookTick` / `placeFood` 需要 `RecipeType.CAMPFIRE_COOKING`
+  //（`CampfireCookingRecipe.cookingTime()` 与 `assemble`）。当前 `recipe.cpp` 的
+  // `campfire_cooking` 类型仍落在 deferred 分支，且该文件的 JSON 解析属于本批次红线，
+  // 因此这两条路径保持未实现（见 docs/batch5-storage-block-entities.md 的「明确没做的事」）。
+};
+
+// ---------------------------------------------------------------------------
+// 6. BeehiveBlockEntity（`BeehiveBlockEntity.java`）
+// `bees`（小写）是 Occupant 列表：`{entity_data, ticks_in_hive, min_ticks_in_hive}`；
+// `flower_pos` 是 BlockPos（写盘为 IntArray[3]），`storeNullable`。
+// ---------------------------------------------------------------------------
+struct BeehiveBlockEntity final : BlockEntity {
+  BeehiveBlockEntity() : BlockEntity(BlockEntityType::Beehive) {}
+  explicit BeehiveBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Beehive, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Beehive;
+  }
+
+  static constexpr int kMaxOccupants = 3;
+
+  // 逐条原始 Occupant 复合标签（保持 listElementType 与键序）。
+  std::vector<nbt::Tag> bees;
+  std::optional<std::array<int, 3>> flowerPos;
+
+  std::size_t occupantCount() const { return bees.size(); }
+  // TODO(Batch 5)：`angerNearbyBees` / `releaseOccupant` / 剪蜜脾与取蜜需要 Bee 实体
+  //（`net/minecraft/world/entity/animal/bee/Bee.java`），本引擎尚未建模蜜蜂实体。
+};
+
+// ---------------------------------------------------------------------------
+// 7. LecternBlockEntity（`LecternBlockEntity.java`）
+// `Book`(ItemStack, 仅当非空) + `Page`(Int, 仅当书写出)；`pageCount` 由书的 components 推导。
+// ---------------------------------------------------------------------------
+struct LecternBlockEntity final : BlockEntity {
+  LecternBlockEntity() : BlockEntity(BlockEntityType::Lectern) {}
+  explicit LecternBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Lectern, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Lectern;
+  }
+
+  ItemStack book;
+  int page = 0;
+
+  // 对应 `LecternBlockEntity.hasBook()`：带 WRITTEN_BOOK_CONTENT 或 WRITABLE_BOOK_CONTENT。
+  bool hasBook() const;
+  // 对应 `LecternBlockEntity.getPageCount(ItemStack)`。
+  static int pageCountOf(const ItemStack &stack);
+  int pageCount() const { return pageCountOf(book); }
+  // 对应私有 `setPage`：clamp 到 [0, pageCount-1]，变化时标脏并发出翻页信号。
+  bool setPage(World &world, Pos pos, int newPage);
+  // 对应 `setBook`：写入书本并把 page 归零、重算 pageCount。
+  void setBook(const ItemStack &stack);
+  // 对应 `getRedstoneSignal()`：`floor(pageProgress * 14) + (hasBook ? 1 : 0)`。
+  int getRedstoneSignal() const;
+};
+
+// ---------------------------------------------------------------------------
+// 8. JukeboxBlockEntity（`JukeboxBlockEntity.java`）
+// `RecordItem`(ItemStack, 仅当非空) + `ticks_since_song_started`(Long, 仅当有歌)。
+// ---------------------------------------------------------------------------
+struct JukeboxBlockEntity final : BlockEntity {
+  JukeboxBlockEntity() : BlockEntity(BlockEntityType::Jukebox) {}
+  explicit JukeboxBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Jukebox, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Jukebox;
+  }
+
+  ItemStack item;
+  // 对应 `JukeboxSongPlayer.song != null`。这是**独立于唱片槽位**的状态：
+  // 原版只有在 `setTheItem`/`play` 或 `loadAdditional` 里 `setSongWithoutPlaying`
+  // 成功时才把 song 置上；仅仅"槽里有唱片"并不等于"正在播放"。
+  // 例如磁盘上 `ticks_since_song_started` 缺失或已 `hasFinished` 时，
+  // `setSongWithoutPlaying` 不生效，载入后 `isPlaying()` 就是 false。
+  bool songActive = false;
+  std::int64_t ticksSinceSongStarted = 0;
+
+  // 对应 `JukeboxSong.fromStack(stack)`：读 `jukebox_playable` 组件的 `song` 资源位置。
+  static std::string songIdOf(const ItemStack &stack);
+  // `JukeboxSongPlayer.isPlaying()`：song != null（= `songActive`）。
+  bool isPlaying() const;
+  // 对应 `JukeboxSongPlayer.play(level, song)`：重置进度并开始播放。
+  void playSong();
+  // 对应 `getComparatorOutput()`：歌曲注册表项的 `comparator_output`。
+  int getComparatorOutput() const;
+  // 对应 `JukeboxSongPlayer.tick`：推进播放位置，播完即停（返回 true 表示状态改变）。
+  bool tickSong();
+  void stopSong();
+};
+
+// ---------------------------------------------------------------------------
+// 9. DecoratedPotBlockEntity（`DecoratedPotBlockEntity.java`）
+// `sherds`（PotDecorations：4 个物品 id 的列表，brick 表示空）+ `item`（单物品容器）
+// + RandomizableContainer 的 `LootTable` / `LootTableSeed`。
+// ---------------------------------------------------------------------------
+enum class DecoratedPotWobbleStyle : std::uint8_t {
+  Positive = 0,
+  Negative = 1,
+};
+
+struct DecoratedPotBlockEntity final : BlockEntity {
+  DecoratedPotBlockEntity() : BlockEntity(BlockEntityType::DecoratedPot) {}
+  explicit DecoratedPotBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::DecoratedPot, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::DecoratedPot;
+  }
+
+  static constexpr int kSides = 4;
+
+  // PotDecorations.ordered() 顺序：back / left / right / front；空位用 `minecraft:brick`。
+  std::array<std::string, kSides> sherds{};
+  bool hasSherds = false;
+  ItemStack item;
+  std::optional<std::string> lootTable;
+  std::int64_t lootTableSeed = 0;
+
+  // 非持久化晃动动画状态（DecoratedPotBlockEntity.wobble / triggerEvent）。
+  std::int64_t wobbleStartedAtTick = 0;
+  std::optional<DecoratedPotWobbleStyle> lastWobbleStyle;
+
+  bool decorationsEmpty() const;
+  // 对应 `RandomizableContainer.tryLoadLootTable` / `trySaveLootTable`。
+  bool tryLoadLootTable(const nbt::Tag &in);
+  bool trySaveLootTable(nbt::Tag &out) const;
+  // 对应容器比较器信号（`AbstractContainerMenu.getRedstoneSignalFromContainer` 的单格版本）。
+  int comparatorSignal() const;
+  void wobble(World &world, Pos pos, const BlockState &state,
+              DecoratedPotWobbleStyle style) const;
+};
+
+// ---------------------------------------------------------------------------
+// 10. ChiseledBookShelfBlockEntity（`ChiseledBookShelfBlockEntity.java`）
+// `ContainerHelper.saveAllItems(..., true)` + `last_interacted_slot`(Int)。
+// ---------------------------------------------------------------------------
+struct ChiseledBookShelfBlockEntity final : BlockEntity {
+  ChiseledBookShelfBlockEntity()
+      : BlockEntity(BlockEntityType::ChiseledBookshelf) {}
+  explicit ChiseledBookShelfBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::ChiseledBookshelf, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::ChiseledBookshelf;
+  }
+
+  static constexpr int kSlots = 6;
+  static constexpr int kDefaultLastInteractedSlot = -1;
+
+  std::array<ItemStack, kSlots> items{};
+  int lastInteractedSlot = kDefaultLastInteractedSlot;
+
+  // 对应 `getAnalogOutputSignal`：`lastInteractedSlot + 1`。
+  int getRedstoneSignal() const { return lastInteractedSlot + 1; }
+  int occupiedCount() const;
+};
+
+// ---------------------------------------------------------------------------
+// 11. ShelfBlockEntity（`ShelfBlockEntity.java`）
+// `ContainerHelper.saveAllItems(..., true)` + `align_items_to_bottom`(Boolean)。
+// ---------------------------------------------------------------------------
+struct ShelfBlockEntity final : BlockEntity {
+  ShelfBlockEntity() : BlockEntity(BlockEntityType::Shelf) {}
+  explicit ShelfBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Shelf, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Shelf;
+  }
+
+  static constexpr int kSlots = 3;
+
+  std::array<ItemStack, kSlots> items{};
+  bool alignItemsToBottom = false;
+};
+
+// ---------------------------------------------------------------------------
+// 12. BrushableBlockEntity（`BrushableBlockEntity.java`）
+// `item` / `hit_direction` / 战利品表三键；`brushCount`、`brushCountResetsAtTick`、
+// `coolDownEndsAtTick` 均为 transient（不落盘，见 Java 的 getUpdateTag 只带 hit_direction 与 item）。
+// ---------------------------------------------------------------------------
+struct BrushableBlockEntity final : BlockEntity {
+  BrushableBlockEntity() : BlockEntity(BlockEntityType::BrushableBlock) {}
+  explicit BrushableBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::BrushableBlock, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::BrushableBlock;
+  }
+
+  ItemStack item;
+  std::optional<Direction> hitDirection;
+  std::optional<std::string> lootTable;
+  std::int64_t lootTableSeed = 0;
+
+  bool tryLoadLootTable(const nbt::Tag &in);
+  bool trySaveLootTable(nbt::Tag &out) const;
+  // TODO(Batch 5)：`brush()` / `checkReset()` 需要刷子物品行为
+  //（`BrushItem` + `ItemBehaviorKind::Brush` 已注册，但 item_use.cpp 里仍是 TODO）。
+};
+
+// ---------------------------------------------------------------------------
+// 13. CopperGolemStatueBlockEntity（`CopperGolemStatueBlockEntity.java`）
+// **没有**任何 saveAdditional/loadAdditional 覆写：pose 在 `POSE` 方块属性里，
+// 自定义名走 `components`（`DataComponents.CUSTOM_NAME`），不在 BE 自有字段。
+// ---------------------------------------------------------------------------
+struct CopperGolemStatueBlockEntity final : BlockEntity {
+  CopperGolemStatueBlockEntity()
+      : BlockEntity(BlockEntityType::CopperGolemStatue) {}
+  explicit CopperGolemStatueBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::CopperGolemStatue, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::CopperGolemStatue;
+  }
+  // TODO(Batch 5)：`createStatue(CopperGolem)` / `removeStatue(state)` 需要
+  // CopperGolem 实体（`net/minecraft/world/entity/animal/golem/CopperGolem.java`）。
+};
+
+static_assert(!std::is_polymorphic_v<SignBlockEntity>);
+static_assert(!std::is_polymorphic_v<BannerBlockEntity>);
+static_assert(!std::is_polymorphic_v<SkullBlockEntity>);
+static_assert(!std::is_polymorphic_v<BedBlockEntity>);
+static_assert(!std::is_polymorphic_v<CampfireBlockEntity>);
+static_assert(!std::is_polymorphic_v<BeehiveBlockEntity>);
+static_assert(!std::is_polymorphic_v<LecternBlockEntity>);
+static_assert(!std::is_polymorphic_v<JukeboxBlockEntity>);
+static_assert(!std::is_polymorphic_v<DecoratedPotBlockEntity>);
+static_assert(!std::is_polymorphic_v<ChiseledBookShelfBlockEntity>);
+static_assert(!std::is_polymorphic_v<ShelfBlockEntity>);
+static_assert(!std::is_polymorphic_v<BrushableBlockEntity>);
+// ---------------------------------------------------------------------------
+// 14. BellBlockEntity（`BellBlockEntity.java`）
+// 原版没有 saveAdditional/loadAdditional 覆写；状态均为运行期摇铃/共鸣计时。
+// ---------------------------------------------------------------------------
+struct BellBlockEntity final : BlockEntity {
+  BellBlockEntity() : BlockEntity(BlockEntityType::Bell) {}
+  explicit BellBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Bell, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Bell;
+  }
+
+  int ticks = 0;
+  bool shaking = false;
+  Direction clickDirection = Direction::North;
+  bool resonating = false;
+  int resonationTicks = 0;
+
+  void onHit(World &world, Pos pos, const BlockState &state, Direction dir);
+};
+
+// ---------------------------------------------------------------------------
+// 15. EnderChestBlockEntity（`EnderChestBlockEntity.java`）
+// 原版没有 saveAdditional/loadAdditional 覆写；物品存放在玩家实体上。
+// ---------------------------------------------------------------------------
+struct EnderChestBlockEntity final : BlockEntity {
+  EnderChestBlockEntity() : BlockEntity(BlockEntityType::EnderChest) {}
+  explicit EnderChestBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::EnderChest, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::EnderChest;
+  }
+
+  int openCount = 0;
+  bool lidShouldBeOpen = false;
+};
+
+static_assert(!std::is_polymorphic_v<CopperGolemStatueBlockEntity>);
+static_assert(!std::is_polymorphic_v<BellBlockEntity>);
+static_assert(!std::is_polymorphic_v<EnderChestBlockEntity>);
+
+// 世界侧强类型访问器（对应原版 `level.getBlockEntity(pos) instanceof X`）。
+std::shared_ptr<SignBlockEntity> signEntityAt(const World &world, Pos pos);
+std::shared_ptr<BannerBlockEntity> bannerEntityAt(const World &world, Pos pos);
+std::shared_ptr<SkullBlockEntity> skullEntityAt(const World &world, Pos pos);
+std::shared_ptr<CampfireBlockEntity> campfireEntityAt(const World &world, Pos pos);
+std::shared_ptr<LecternBlockEntity> lecternEntityAt(const World &world, Pos pos);
+std::shared_ptr<JukeboxBlockEntity> jukeboxEntityAt(const World &world, Pos pos);
+std::shared_ptr<DecoratedPotBlockEntity> decoratedPotEntityAt(const World &world,
+                                                             Pos pos);
+std::shared_ptr<ChiseledBookShelfBlockEntity>
+chiseledBookshelfEntityAt(const World &world, Pos pos);
+std::shared_ptr<ShelfBlockEntity> shelfEntityAt(const World &world, Pos pos);
+std::shared_ptr<BrushableBlockEntity> brushableEntityAt(const World &world,
+                                                       Pos pos);
+std::shared_ptr<BellBlockEntity> bellEntityAt(const World &world, Pos pos);
+std::shared_ptr<EnderChestBlockEntity> enderChestEntityAt(const World &world,
+                                                          Pos pos);
+
+// 敲响钟（对应 `BellBlock.attemptToRing`）。
+bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
+                       std::optional<Direction> direction);
+
+// 更新末影箱开启计数并发送 BlockEvent(1, openCount)。
+void enderChestUpdateOpenCount(World &world, Pos pos, const BlockState &state,
+                               int delta);
+
+// 把 Batch 5 的 13 种方块实体的 useItemOn / useWithoutItem 挂到方块行为表。
+// 由 `bindInteractionBehaviours()` 在注册期调用（见 interaction_behaviours.cpp）。
+void bindStorageBlockInteractions(Block &block);
+
+// 把讲台 / 唱片机 / 雕纹书架 / 饰纹陶罐的模拟输出接到方块红石行为表。
+// 由 `bindRedstoneBehaviours()` 在注册期调用（见 redstone/signal.cpp）。
+void bindStorageAnalogOutput(Block &block);
+
+} // namespace tuff

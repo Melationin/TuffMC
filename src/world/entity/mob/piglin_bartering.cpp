@@ -1,19 +1,19 @@
-#include "redstone/world/entity/mob/piglin_bartering.hpp"
+#include "tuff/world/entity/mob/piglin_bartering.hpp"
 
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/loot/loot_context.hpp"
-#include "redstone/world/loot/loot_table.hpp"
-#include "redstone/world/loot/loot_table_registry.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/loot/loot_context.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <stdexcept>
 #include <string_view>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr std::string_view kPiglinBarteringTableId =
@@ -104,4 +104,4 @@ bool isPiglinWeaponItem(const Item &item) noexcept {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

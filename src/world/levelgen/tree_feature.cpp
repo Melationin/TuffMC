@@ -1,12 +1,12 @@
-#include "redstone/world/levelgen/feature.hpp"
+#include "tuff/world/levelgen/feature.hpp"
 
 #include "picojson.h"
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/core/hash.hpp"
-#include "redstone/world/levelgen/chunk_generator.hpp"
-#include "redstone/world/levelgen/noise_chunk_generator.hpp"
-#include "redstone/world/levelgen/noise_router.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/core/hash.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/levelgen/noise_chunk_generator.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,7 +22,7 @@
 #include <string_view>
 #include <vector>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 using feature_detail::blockMatchesFaceSturdyUp;
@@ -1954,8 +1954,8 @@ std::filesystem::path findConfiguredFeatureDir() {
       fs::path("assets/worldgen26_1/configured_feature"),
       fs::path("../assets/worldgen26_1/configured_feature"),
       fs::path("../../assets/worldgen26_1/configured_feature"),
-#ifdef REDSTONE_ASSET_DIR
-      fs::path(REDSTONE_ASSET_DIR) / "worldgen26_1" / "configured_feature",
+#ifdef TUFF_ASSET_DIR
+      fs::path(TUFF_ASSET_DIR) / "worldgen26_1" / "configured_feature",
 #else
       fs::path(),
 #endif
@@ -2351,4 +2351,4 @@ bool placeHugeFungusFeature(const ConfiguredFeature::HugeFungusConfig &cfg,
   return true;
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

@@ -1,9 +1,9 @@
-#include "redstone/network/outbox.hpp"
-#include "redstone/network/tick_timing.hpp"
+#include "tuff/network/outbox.hpp"
+#include "tuff/network/tick_timing.hpp"
 #include <cassert>
 #include <limits>
 #include <thread>
-using namespace redstone::net;
+using namespace tuff::net;
 static std::vector<OutPacket> packet(int value) {
   std::vector<OutPacket> result;
   result.push_back(OutPacket{{static_cast<std::uint8_t>(value)}, value, {}});

@@ -1,6 +1,6 @@
 #include "world/light/common.hpp"
 
-#include "redstone/world/chunk/chunk_section.hpp"
+#include "tuff/world/chunk/chunk_section.hpp"
 
 #include <limits>
 
@@ -14,7 +14,7 @@
 #include <time.h>
 #endif
 
-namespace redstone::light_internal {
+namespace tuff::light_internal {
 
 double currentThreadCpuMs() {
 #ifdef _WIN32
@@ -306,4 +306,4 @@ LightEngineHost::storedLayerSnapshot(LightLayer layer,
   return found == source.end() ? empty : found->second;
 }
 
-} // namespace redstone::light_internal
+} // namespace tuff::light_internal

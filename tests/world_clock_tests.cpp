@@ -1,6 +1,6 @@
-#include "redstone/world/chunk/storage.hpp"
-#include "redstone/core/tick_rate.hpp"
-#include "redstone/world/level/server_worlds.hpp"
+#include "tuff/world/chunk/storage.hpp"
+#include "tuff/core/tick_rate.hpp"
+#include "tuff/world/level/server_worlds.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -9,11 +9,11 @@
 #include <vector>
 
 namespace {
-using redstone::BuiltinWorldClock;
-using redstone::WorldClockState;
-using redstone::WorldClocks;
-using redstone::nbt::RootTag;
-using redstone::nbt::Tag;
+using tuff::BuiltinWorldClock;
+using tuff::WorldClockState;
+using tuff::WorldClocks;
+using tuff::nbt::RootTag;
+using tuff::nbt::Tag;
 
 int failures = 0;
 void check(bool value, const char *message) {
@@ -100,7 +100,7 @@ std::vector<std::uint8_t> readBytes(const std::filesystem::path &path) {
   return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 void writeDocument(const std::filesystem::path &path, const RootTag &root) {
-  writeBytes(path, redstone::nbt::compress(redstone::nbt::writeRoot(root), 31));
+  writeBytes(path, tuff::nbt::compress(tuff::nbt::writeRoot(root), 31));
 }
 bool same(const WorldClockState &a, const WorldClockState &b) {
   return a.totalTicks == b.totalTicks && a.partialTick == b.partialTick &&
@@ -153,7 +153,7 @@ int main(int argc, char **argv) {
   check(clocks.setClock(BuiltinWorldClock::TheEnd, end), "set end rate");
 
   const auto beforeAdvanceFalse = clocks.state(BuiltinWorldClock::Overworld);
-  redstone::World independentGameTime;
+  tuff::World independentGameTime;
   independentGameTime.setGameTime(100);
   independentGameTime.tick();
   clocks.tick(true, false);
@@ -163,7 +163,7 @@ int main(int argc, char **argv) {
              clocks.state(BuiltinWorldClock::Overworld)),
         "advance_time=false preserves clocks");
 
-  redstone::TickRateManager tickRate;
+  tuff::TickRateManager tickRate;
   tickRate.setFrozen(true);
   tickRate.tick();
   const auto beforeFrozen = clocks.state(BuiltinWorldClock::Overworld);
@@ -207,8 +207,8 @@ int main(int argc, char **argv) {
   check(!clocks.dirty(), "successful save clears dirty");
   const auto savedBytes = readBytes(clocksPath);
   check(savedBytes != originalBytes, "dirty save changes bytes");
-  auto saved = redstone::nbt::parseRoot(
-      redstone::nbt::decompress(savedBytes, 31));
+  auto saved = tuff::nbt::parseRoot(
+      tuff::nbt::decompress(savedBytes, 31));
   check(saved.value.get("future_root") != nullptr,
         "unknown root field preserved");
   Tag *savedData = saved.value.get("data");
@@ -247,13 +247,13 @@ int main(int argc, char **argv) {
   put(rulesRoot, "data", std::move(rulesData));
   const auto rulesPath = scratch / "data/minecraft/game_rules.dat";
   writeDocument(rulesPath, RootTag{"", std::move(rulesRoot)});
-  const auto loadedRules = redstone::loadWorldGameRules(rulesPath);
+  const auto loadedRules = tuff::loadWorldGameRules(rulesPath);
   check(!loadedRules.advanceTime, "advance_time=false loaded");
   check(loadedRules.randomTickSpeed == 7,
         "random_tick_speed=7 loaded");
-  check(redstone::WorldGameRules{}.advanceTime,
+  check(tuff::WorldGameRules{}.advanceTime,
         "advance_time defaults true");
-  check(redstone::WorldGameRules{}.randomTickSpeed == 3,
+  check(tuff::WorldGameRules{}.randomTickSpeed == 3,
         "random_tick_speed defaults 3");
 
   const auto corruptPath = scratch / "corrupt.dat";
@@ -314,9 +314,9 @@ int main(int argc, char **argv) {
     const auto worldDir = std::filesystem::temp_directory_path() /
                           "redstone_world_clock_daytime_sync";
     std::filesystem::remove_all(worldDir, ignored);
-    check(redstone::ensureWorldDirectory(worldDir, 26100),
+    check(tuff::ensureWorldDirectory(worldDir, 26100),
           "ensureWorldDirectory for dayTime sync test");
-    redstone::ServerWorldSet sws = redstone::ServerWorldSet::open(worldDir);
+    tuff::ServerWorldSet sws = tuff::ServerWorldSet::open(worldDir);
     auto *ow = sws.overworld();
     check(ow != nullptr && ow->world != nullptr,
           "ServerWorldSet overworld exists");

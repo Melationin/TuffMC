@@ -1,4 +1,4 @@
-#include "redstone/world/levelgen/noise.hpp"
+#include "tuff/world/levelgen/noise.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 std::pair<int, std::vector<double>>
@@ -595,4 +595,4 @@ double BlendedNoise::compute(int blockX, int blockY, int blockZ) const noexcept 
          128.0;
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

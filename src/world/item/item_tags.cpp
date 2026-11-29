@@ -1,10 +1,10 @@
-#include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/item/item.hpp"
 
 #include <algorithm>
 #include <unordered_map>
 
-namespace redstone {
+namespace tuff {
 namespace {
 #include "generated/item_tags.inc"
 
@@ -71,4 +71,4 @@ std::vector<std::string_view> itemsInTag(std::string_view tag) {
   return out;
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,14 +1,14 @@
-#include "redstone/world/level/chunk_map.hpp"
+#include "tuff/world/level/chunk_map.hpp"
 
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/levelgen/noise_chunk_generator.hpp"
-#include "redstone/world/levelgen/worldgen_scheduler.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/noise_chunk_generator.hpp"
+#include "tuff/world/levelgen/worldgen_scheduler.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <type_traits>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 std::uint8_t computeNineColor(ChunkTicketPos pos) noexcept {
@@ -529,4 +529,4 @@ LightSectionView ChunkMap::directReadSectionCallback(const void *context,
 
 std::size_t ChunkMap::holderCount() const { return holders_.size(); }
 
-} // namespace redstone
+} // namespace tuff

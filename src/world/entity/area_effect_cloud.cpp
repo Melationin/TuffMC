@@ -1,12 +1,12 @@
-#include "redstone/world/entity/area_effect_cloud.hpp"
-#include "redstone/world/item/potion.hpp"
+#include "tuff/world/entity/area_effect_cloud.hpp"
+#include "tuff/world/item/potion.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr int kApplicationInterval = 5;
@@ -316,4 +316,4 @@ void AreaEffectCloud::readAdditionalSaveData(const nbt::Tag &compound) {
   refreshDimensions();
 }
 
-} // namespace redstone
+} // namespace tuff

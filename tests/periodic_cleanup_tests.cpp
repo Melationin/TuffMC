@@ -1,7 +1,7 @@
-#include "redstone/core/periodic_cleanup.hpp"
+#include "tuff/core/periodic_cleanup.hpp"
 
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/light/light.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/light/light.hpp"
 
 #include "../src/world/light/spsc_ring.hpp"
 
@@ -14,12 +14,12 @@
 #include <thread>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 
 void testTaskQueueShrinkAndFifoOrder() {
-  redstone::light_internal::TaskQueue<int> queue;
+  tuff::light_internal::TaskQueue<int> queue;
   assert(queue.capacity() == 1024);
   assert(!queue.needsCompact());
   assert(!queue.compact());

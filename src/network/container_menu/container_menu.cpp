@@ -1,12 +1,12 @@
 #include "network/container_menu/menu_internal.hpp"
-#include "redstone/world/entity/mob/villager.hpp"
-#include "redstone/world/item/item_wire_codec.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
+#include "tuff/world/item/item_wire_codec.hpp"
 
 #include <algorithm>
 #include <array>
 #include <vector>
 
-namespace redstone::net {
+namespace tuff::net {
 
 void Session::sendContainerContent() {
   if (!openContainer_ || phase_ != Phase::Play)
@@ -974,4 +974,4 @@ void Session::containerClick(Reader &in) {
   }
 }
 
-} // namespace redstone::net
+} // namespace tuff::net

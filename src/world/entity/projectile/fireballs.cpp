@@ -1,9 +1,9 @@
-#include "redstone/world/entity/projectile/fireballs.hpp"
+#include "tuff/world/entity/projectile/fireballs.hpp"
 
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/block/random_tick.hpp"
-#include "redstone/world/entity/living_entity.hpp"
-#include "redstone/world/entity/mob.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/random_tick.hpp"
+#include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -11,7 +11,7 @@
 #include <numbers>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr double kMaxDistanceFromLoadedChunks = 200.0;
@@ -326,4 +326,4 @@ void LargeFireball::readAdditionalSaveData(const nbt::Tag &compound) {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

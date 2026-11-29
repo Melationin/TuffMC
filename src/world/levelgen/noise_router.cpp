@@ -1,8 +1,8 @@
-#include "redstone/world/levelgen/noise_router.hpp"
-#include "redstone/world/levelgen/feature.hpp"
-#include "redstone/world/levelgen/jigsaw.hpp"
-#include "redstone/world/levelgen/structure.hpp"
-#include "redstone/world/levelgen/surface_rules.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
+#include "tuff/world/levelgen/feature.hpp"
+#include "tuff/world/levelgen/jigsaw.hpp"
+#include "tuff/world/levelgen/structure.hpp"
+#include "tuff/world/levelgen/surface_rules.hpp"
 
 #include "picojson.h"
 
@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 std::string normalizeId(std::string_view raw) {
@@ -1428,4 +1428,4 @@ RandomState::getOrCreateRandomFactory(std::string_view name) {
   return factory;
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

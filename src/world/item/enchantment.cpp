@@ -1,14 +1,14 @@
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/loot/loot_context.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/loot/loot_context.hpp"
 
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/living_entity.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +16,7 @@
 #include <limits>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 using EG = EnchantmentExclGroup;
@@ -750,4 +750,4 @@ void runLocationChangedEffects(World &world, LivingEntity &entity,
 }
 
 } // namespace EnchantmentHelper
-} // namespace redstone
+} // namespace tuff

@@ -1,10 +1,10 @@
-#include "redstone/world/chunk/chunk_section.hpp"
+#include "tuff/world/chunk/chunk_section.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <stdexcept>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 unsigned biomeBitsForPaletteSize(std::size_t size) noexcept {
@@ -444,4 +444,4 @@ FluidState BaseChunk::getFluidState(int x, int y, int z) const {
   return sec.getFluidState(x & 15, y & 15, z & 15);
 }
 
-} // namespace redstone
+} // namespace tuff

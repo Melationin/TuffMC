@@ -1,8 +1,8 @@
-#include "redstone/core/codec.hpp"
-#include "redstone/world/block/block_nbt_codec.hpp"
-#include "redstone/world/entity/npc/merchant_offers.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/level/saved_data.hpp"
+#include "tuff/core/codec.hpp"
+#include "tuff/world/block/block_nbt_codec.hpp"
+#include "tuff/world/entity/npc/merchant_offers.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/saved_data.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 
@@ -44,7 +44,7 @@ struct NotCodable {};
 } // namespace
 
 // `codec::NbtCodec<T>` 的显式特化：验证领域类型只依赖 `redstone/core/codec.hpp` 即可接入。
-namespace redstone::codec {
+namespace tuff::codec {
 
 template <>
 struct NbtCodec<Dummy> {
@@ -104,7 +104,7 @@ struct NbtCodec<Dummy> {
   }
 };
 
-} // namespace redstone::codec
+} // namespace tuff::codec
 
 namespace {
 

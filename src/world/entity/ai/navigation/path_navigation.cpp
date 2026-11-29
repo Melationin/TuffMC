@@ -1,14 +1,14 @@
-#include "redstone/world/entity/ai/navigation/path_navigation.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/block/random_tick.hpp"
-#include "redstone/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/ai/navigation/path_navigation.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/random_tick.hpp"
+#include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 
 PathNavigation::PathNavigation(Mob &mob) : mob_(mob) {}
 
@@ -436,4 +436,4 @@ bool PathNavigation::shouldRecomputePath(Pos pos) const {
   return false;
 }
 
-} // namespace redstone
+} // namespace tuff

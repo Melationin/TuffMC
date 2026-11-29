@@ -2,11 +2,11 @@
 // 方块家族内部共享头：提供 SIOF 安全的函数指针绑定表与跨家族共享的轻量辅助函数。
 // 仅限 `src/world/block/` 内部使用，不对外暴露。
 
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/block/random_tick.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/random_tick.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include "parallel_hashmap/phmap.h"
 
@@ -17,7 +17,7 @@
 #include <string>
 #include <string_view>
 
-namespace redstone::detail {
+namespace tuff::detail {
 
 using BlockBehavioursBinderFn = void (*)(Block &, BlockBehaviours &);
 using BlockInteractionBinderFn = void (*)(Block &, BlockInteractionBehaviours &);
@@ -252,4 +252,4 @@ void bindSculkInteractionBehaviours(Block &block,
                                     BlockInteractionBehaviours &i);
 void bindSculkRedstoneBehaviours(Block &block, BlockSignalBehaviours &s);
 
-} // namespace redstone::detail
+} // namespace tuff::detail

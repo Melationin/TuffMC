@@ -1,5 +1,5 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/fluid/fluid.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/fluid/fluid.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 using Clock = std::chrono::steady_clock;
 
 namespace {
@@ -88,7 +88,7 @@ int main(int argc, char **argv) {
     int ticks = 1000;
     if (argc > 2)
       throw std::runtime_error(
-          "usage: redstone_fluid_perf_benchmark [positive ticks]");
+          "usage: tuff_fluid_perf_benchmark [positive ticks]");
     if (argc == 2) {
       const std::string value(argv[1]);
       std::size_t end = 0;

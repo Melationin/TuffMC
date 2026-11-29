@@ -21,9 +21,9 @@
 #include "world/light/common.hpp"
 #include "world/light/sky_light_engine.hpp"
 #include "world/light/spsc_ring.hpp"
-#include "redstone/world/light/service.hpp"
+#include "tuff/world/light/service.hpp"
 
-namespace redstone {
+namespace tuff {
 
 // `LightService` 的 Pimpl 私有实现。
 // 存在原因：在主线程与单一后台工作线程之间划分严格的数据所有权边界——主线程仅操作 `versions`/`mainVersions`/`latestBlock`/`latestSky` 及三个 SPSC 队列的生产端，工作线程独占 `directChunks`/`lastReady*`/`protocolBase*` 及两个传播器的缓冲池，并通过 `atomic::wait` + 缓存行隔离降低唤醒与统计竞争。
@@ -362,4 +362,4 @@ private:
   mutable std::atomic<std::uint32_t> statsSkyWorkerAffinityError{0};
 };
 
-} // namespace redstone
+} // namespace tuff

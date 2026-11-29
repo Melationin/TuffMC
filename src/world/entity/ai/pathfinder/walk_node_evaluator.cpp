@@ -1,16 +1,16 @@
-#include "redstone/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
+#include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
 
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 
 namespace {
 
@@ -713,4 +713,4 @@ PathType WalkNodeEvaluator::getPathTypeFromState(const World &world, Pos pos) {
                                                             : PathType::OPEN;
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,8 +1,8 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/light/service.hpp"
-#include "redstone/world/level/world_chunk_manager.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
-#include "redstone/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/light/service.hpp"
+#include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -22,7 +22,7 @@
 
 namespace {
 
-using namespace redstone;
+using namespace tuff;
 
 void require(bool condition, const std::string &message) {
   if (!condition)
@@ -595,7 +595,7 @@ void testPromotionMovesSectionStorage() {
   require(proto.setBlockState(0, -64, 0, BlockState("minecraft:stone"))
               .has_value(),
           "proto accepts a block before promotion");
-  const std::shared_ptr<redstone::SectionStorage> storage =
+  const std::shared_ptr<tuff::SectionStorage> storage =
       proto.section(0).storage;
   require(storage != nullptr, "proto section materialized storage");
   const std::uint16_t nonEmpty = proto.section(0).nonEmpty;
@@ -606,7 +606,7 @@ void testPromotionMovesSectionStorage() {
           "promotion hands over the section array itself");
   require(loaded.sections.empty(),
           "promotion no longer re-encodes sections into terrain::Section");
-  const redstone::BlockSection &moved = (*loaded.prebuiltSections)[0];
+  const tuff::BlockSection &moved = (*loaded.prebuiltSections)[0];
   require(moved.storage == storage,
           "section storage is moved, not copied");
   require(moved.nonEmpty == nonEmpty && moved.get(0) ==

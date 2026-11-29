@@ -1,4 +1,4 @@
-#include "redstone/core/allocator.hpp"
+#include "tuff/core/allocator.hpp"
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -12,5 +12,5 @@ int main() {
     void* zero=::operator new(0);
     if(!zero) return 2;
     ::operator delete(zero);
-    std::cout << "allocator backend: " << redstone::memory::backend() << "\n";
+    std::cout << "allocator backend: " << tuff::memory::backend() << "\n";
 }

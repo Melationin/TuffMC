@@ -1,6 +1,6 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/light/service.hpp"
-#include "redstone/world/levelgen/worldgen.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/light/service.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -13,8 +13,8 @@
 
 namespace {
 
-using namespace redstone;
-using namespace redstone::worldgen;
+using namespace tuff;
+using namespace tuff::worldgen;
 
 std::map<std::string, int> countBlocks(const BaseChunk &chunk) {
   std::map<std::string, int> counts;
@@ -75,7 +75,7 @@ int main(int argc, char **argv) {
     assert(endSteps[i].featureIds.size() == expectedEndCounts[i]);
   }
 
-  NoiseBasedChunkGenerator endGen(reg, *endSettings, endBiomes, redstone::endDimensionType().minY, redstone::endDimensionType().height);
+  NoiseBasedChunkGenerator endGen(reg, *endSettings, endBiomes, tuff::endDimensionType().minY, tuff::endDimensionType().height);
   ChunkGenerationPipeline endPipe(endGen, kSeed);
   BaseChunk &endChunk =
       endPipe.ensureStatus(ChunkTicketPos{2, 0}, ChunkStatusId::Features);
@@ -141,7 +141,7 @@ int main(int argc, char **argv) {
   assert(neSettings != nullptr);
   auto neBiomes = std::make_shared<MultiNoiseBiomeSource>(
       MultiNoiseBiomeSource::createNether());
-  NoiseBasedChunkGenerator neGen(reg, *neSettings, neBiomes, redstone::netherDimensionType().minY, redstone::netherDimensionType().height);
+  NoiseBasedChunkGenerator neGen(reg, *neSettings, neBiomes, tuff::netherDimensionType().minY, tuff::netherDimensionType().height);
   ChunkGenerationPipeline nePipe(neGen, kSeed);
   BaseChunk &neChunk =
       nePipe.ensureStatus(ChunkTicketPos{-1, 0}, ChunkStatusId::Features);

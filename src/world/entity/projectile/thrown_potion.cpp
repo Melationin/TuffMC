@@ -1,14 +1,14 @@
-#include "redstone/world/entity/projectile/thrown_potion.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/potion.hpp"
+#include "tuff/world/entity/projectile/thrown_potion.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/potion.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <string_view>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr double kPotionGravity = 0.05;
@@ -267,4 +267,4 @@ void ThrownPotion::onHitEntity(World &world, const EntityHitResult &hit) {
   discard();
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,11 +1,11 @@
 #include "world/entity/internal.hpp"
-#include "redstone/world/block/random_tick.hpp"
-#include "redstone/world/chunk/local_section_cache.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/block/random_tick.hpp"
+#include "tuff/world/chunk/local_section_cache.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
-namespace redstone {
+namespace tuff {
 
 // `ServerExplosion.calculateExplodedPositions` 的逐方块探测记忆化缓存：
 // 爆炸射线壳层会反复穿过同一批方块坐标；缓存跨多次爆炸复用，并以递增的代次戳 `generation` 替代每次清零全表。
@@ -726,4 +726,4 @@ void World::explodeTriggerBlock(Entity *source, Vec3 center, float radius) {
     observers().explosionObserver(center, radius, 0);
 }
 
-} // namespace redstone
+} // namespace tuff

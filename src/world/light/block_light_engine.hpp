@@ -9,7 +9,7 @@
 #include "world/light/common.hpp"
 #include "world/light/spsc_ring.hpp"
 
-namespace redstone::light_internal {
+namespace tuff::light_internal {
 
 // 方块光传播器跨批次复用的工作缓冲池。
 // 存在原因：将哈希表、任务队列与修改中区块段缓存的底层内存保留在 `LightService::Impl` 内，避免每个批次重新分配与释放大量堆内存。
@@ -159,4 +159,4 @@ private:
   mutable bool incomplete = false;
 };
 
-} // namespace redstone::light_internal
+} // namespace tuff::light_internal

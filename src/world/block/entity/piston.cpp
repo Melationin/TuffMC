@@ -1,16 +1,16 @@
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/core/shapes.hpp"
 #include <algorithm>
 #include <cmath>
 #include <map>
 #include <string>
 #include <vector>
-#include "redstone/world/level/block_entity_tickers.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/block_entity_tickers.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
-namespace redstone {
+namespace tuff {
 namespace {
 constexpr Direction directions[] = {Direction::Down,  Direction::Up,
                                     Direction::North, Direction::South,
@@ -552,7 +552,7 @@ double getMovement(const Aabb &moving, Direction movement,
   }
 }
 void moveEntityByPistonImpl(World &world, Direction pistonDirection,
-                            redstone::Entity &entity, double delta,
+                            tuff::Entity &entity, double delta,
                             Direction movement) {
   world.pistonNoClip = pistonDirection;
   const Vec3 previousPosition = entity.position;
@@ -571,14 +571,14 @@ void moveEntityByPistonImpl(World &world, Direction pistonDirection,
   world.synchronizeEntityAfterMove(entity, previousPosition);
   entity.applyEffectsFromBlocks(world);
 }
-void fixEntityWithinPistonBase(World &world, Pos pos, redstone::Entity &entity,
+void fixEntityWithinPistonBase(World &world, Pos pos, tuff::Entity &entity,
                                Direction movement, double deltaProgress) {
   Aabb entityBox = entity.boundingBox();
   Aabb pistonBox{double(pos.x), double(pos.y), double(pos.z), pos.x + 1.0,
                  pos.y + 1.0, pos.z + 1.0};
   if (!entityBox.intersects(pistonBox))
     return;
-  Direction opposite = redstone::opposite(movement);
+  Direction opposite = tuff::opposite(movement);
   double delta = getMovement(pistonBox, opposite, entityBox) + 0.01;
   Aabb intersection{std::max(entityBox.minX, pistonBox.minX),
                     std::max(entityBox.minY, pistonBox.minY),
@@ -605,8 +605,8 @@ void moveCollidedEntities(World &world, Pos pos, float newProgress,
   if (entities.empty())
     return;
   bool causeBounce = self.movedState.is(Blocks::SLIME_BLOCK);
-  for (redstone::Entity *entityPtr : entities) {
-    redstone::Entity &entity = *entityPtr;
+  for (tuff::Entity *entityPtr : entities) {
+    tuff::Entity &entity = *entityPtr;
     if (causeBounce) {
       Vec3 movementVec = entity.deltaMovement;
       if (movement == Direction::East || movement == Direction::West)
@@ -649,8 +649,8 @@ void moveStuckEntities(World &world, Pos pos, float newProgress,
   Aabb aabb = byPositionAndProgress(
       pos, {0, stickyTop, 0, 1, 1.500001, 1}, self);
   double deltaProgress = newProgress - self.progress;
-  for (redstone::Entity *entityPtr : world.entitiesIn(aabb)) {
-    redstone::Entity &entity = *entityPtr;
+  for (tuff::Entity *entityPtr : world.entitiesIn(aabb)) {
+    tuff::Entity &entity = *entityPtr;
     if (!entity.onGround)
       continue;
     if (!(entity.position.x >= aabb.minX && entity.position.x <= aabb.maxX &&
@@ -662,7 +662,7 @@ void moveStuckEntities(World &world, Pos pos, float newProgress,
 } // namespace
 
 void moveEntityByPiston(World &world, Direction pistonDirection,
-                        redstone::Entity &entity, double delta,
+                        tuff::Entity &entity, double delta,
                         Direction movement) {
   moveEntityByPistonImpl(world, pistonDirection, entity, delta, movement);
 }
@@ -759,4 +759,4 @@ void pistonForgetWorld(World &w) {
   tickers.pendingPistonTickers.clear();
   tickers.tickingPistonBlockEntities = false;
 }
-} // namespace redstone
+} // namespace tuff

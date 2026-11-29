@@ -1,6 +1,6 @@
-#include "redstone/world/chunk/region.hpp"
+#include "tuff/world/chunk/region.hpp"
 
-#include "redstone/core/nbt.hpp"
+#include "tuff/core/nbt.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -21,7 +21,7 @@
 #include <unistd.h>
 #endif
 
-namespace redstone::region {
+namespace tuff::region {
 namespace {
 
 constexpr std::uint32_t kSectorBytes = 4096;
@@ -557,4 +557,4 @@ WriteResult writeChunkNbt(const std::filesystem::path &directory, int chunkX,
           cleanupPending, warning};
 }
 
-} // namespace redstone::region
+} // namespace tuff::region

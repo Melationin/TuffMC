@@ -1,14 +1,14 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/core/shapes.hpp"
 
 #include <cassert>
 #include <cmath>
 #include <memory>
 
 namespace {
-using namespace redstone;
+using namespace tuff;
 
 void setupFloor(World &world, const BlockState &block, int minX, int maxX,
                 int y, int minZ, int maxZ) {

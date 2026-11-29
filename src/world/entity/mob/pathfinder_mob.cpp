@@ -1,9 +1,9 @@
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
 
 #include <memory>
 
-namespace redstone {
+namespace tuff {
 
 PathfinderMob::PathfinderMob(std::string_view typeId) : Mob(typeId) {}
 
@@ -27,4 +27,4 @@ void PathfinderMob::registerGoals() {
   goalSelector().addGoal(7, std::make_unique<RandomLookAroundGoal>(*this));
 }
 
-} // namespace redstone
+} // namespace tuff

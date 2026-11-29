@@ -1,14 +1,14 @@
-#include "redstone/world/levelgen/carver.hpp"
+#include "tuff/world/levelgen/carver.hpp"
 
 #include "picojson.h"
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/levelgen/aquifer.hpp"
-#include "redstone/world/levelgen/biome_source.hpp"
-#include "redstone/world/levelgen/noise_chunk.hpp"
-#include "redstone/world/levelgen/noise_router.hpp"
-#include "redstone/world/levelgen/proto_chunk.hpp"
-#include "redstone/world/levelgen/surface_rules.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/aquifer.hpp"
+#include "tuff/world/levelgen/biome_source.hpp"
+#include "tuff/world/levelgen/noise_chunk.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
+#include "tuff/world/levelgen/proto_chunk.hpp"
+#include "tuff/world/levelgen/surface_rules.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 constexpr int kCarverRange = 4;
@@ -70,7 +70,7 @@ int floorInt(double v) noexcept {
 }
 
 bool canReplaceBlock(std::string_view replaceableTag, const BlockState &state) {
-  const auto match = redstone::blockHasTag(state, replaceableTag);
+  const auto match = tuff::blockHasTag(state, replaceableTag);
   return match.value_or(false);
 }
 
@@ -520,4 +520,4 @@ ConfiguredCarver parseConfiguredCarverJson(const picojson::value &v,
   return out;
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

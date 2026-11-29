@@ -1,11 +1,11 @@
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/ai/navigation/ground_path_navigation.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/ai/navigation/ground_path_navigation.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
-#include "redstone/core/hash.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/core/hash.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +16,7 @@
 #include <string>
 #include <string_view>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 /// 对应 Mth.wrapDegrees：把角度差折叠回 (-180, 180]。
@@ -797,7 +797,7 @@ std::shared_ptr<Mob> createMob(World &world, std::string_view typeId) {
 std::shared_ptr<Mob> createMob(std::string_view typeId) {
   const MobTypeSpec *spec = findMobTypeSpec(typeId);
   if (spec == nullptr || !spec->isSupported()) {
-    std::cerr << "redstone: createMob rejected non-mob or unsupported type: "
+    std::cerr << "tuff: createMob rejected non-mob or unsupported type: "
               << canonicalName(std::string(typeId)) << '\n';
     return nullptr;
   }
@@ -815,4 +815,4 @@ std::shared_ptr<Mob> createMob(std::string_view typeId) {
   return mob;
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,13 +1,13 @@
 // Lightweight local debug client. Rendering and editor controls do not run any
-// Minecraft simulation logic: edits and ticks go through redstone::World.
+// Minecraft simulation logic: edits and ticks go through tuff::World.
 #include "client/client_inventory.hpp"
 #include "client/client_textures.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/core/allocator.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/chunk/storage.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/core/allocator.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/chunk/storage.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -24,7 +24,7 @@
 #include <windowsx.h>
 
 namespace {
-using namespace redstone;
+using namespace tuff;
 constexpr double pi = 3.14159265358979323846;
 struct V3 {
   double x{}, y{}, z{};
@@ -84,8 +84,8 @@ struct App {
   HFONT font{};
   std::unique_ptr<World> world;
   client::Textures textures;
-  redstone::client::Inventory inventory;
-  std::vector<std::string> catalog = redstone::client::creativeCatalog();
+  tuff::client::Inventory inventory;
+  std::vector<std::string> catalog = tuff::client::creativeCatalog();
   GLuint fontBase{};
   std::filesystem::path previewPath;
   std::vector<DrawBlock> blocks;
@@ -138,7 +138,7 @@ HWND control(HWND parent, const wchar_t *cls, const wchar_t *text, DWORD style,
   return c;
 }
 void App::controls() {
-  label(window, L"REDSTONE / 26.1", 16, 16, 270, 26);
+  label(window, L"TUFF / 26.1", 16, 16, 270, 26);
   runButton = control(window, L"BUTTON", L"运行 / Run", BS_PUSHBUTTON, Run, 16,
                       52, 128, 30);
   control(window, L"BUTTON", L"单步 / Step", BS_PUSHBUTTON, Step, 152, 52, 128,
@@ -767,12 +767,12 @@ void App::render() {
     if (dot(offset, offset) > 64 * 64)
       continue;
     std::array<float, 3> c;
-    if (auto *item = dynamic_cast<redstone::ItemEntity *>(entity.get()))
+    if (auto *item = dynamic_cast<tuff::ItemEntity *>(entity.get()))
       c = item->item.empty() ? std::array<float, 3>{.8f, .8f, .8f}
                              : color(defaultState(item->item.id));
-    else if (dynamic_cast<redstone::PrimedTnt *>(entity.get()))
+    else if (dynamic_cast<tuff::PrimedTnt *>(entity.get()))
       c = {.94f, .33f, .23f};
-    else if (dynamic_cast<redstone::Minecart *>(entity.get()))
+    else if (dynamic_cast<tuff::Minecart *>(entity.get()))
       c = {.42f, .48f, .55f};
     else
       c = {.63f, .66f, .69f};
@@ -1227,17 +1227,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
   WNDCLASSW wc{};
   wc.lpfnWndProc = WindowProc;
   wc.hInstance = instance;
-  wc.lpszClassName = L"RedstoneDebugClient";
+  wc.lpszClassName = L"TuffDebugClient";
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
   RegisterClassW(&wc);
   wc.lpfnWndProc = ViewProc;
-  wc.lpszClassName = L"RedstoneViewport";
+  wc.lpszClassName = L"TuffViewport";
   wc.style = CS_OWNDC;
   wc.hbrBackground = nullptr;
   RegisterClassW(&wc);
   state.window = CreateWindowW(
-      L"RedstoneDebugClient", L"Redstone 26.1 — Lightweight Debug Client",
+      L"TuffDebugClient", L"Tuff 26.1 — Lightweight Debug Client",
       WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 850, nullptr,
       nullptr, instance, nullptr);
   state.font =
@@ -1246,7 +1246,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                   DEFAULT_PITCH, L"Microsoft YaHei UI");
   state.controls();
   state.view = CreateWindowW(
-      L"RedstoneViewport", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 300, 0,
+      L"TuffViewport", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 300, 0,
       960, 800, state.window, nullptr, instance, nullptr);
   RAWINPUTDEVICE mouse{0x01, 0x02, 0, state.view};
   RegisterRawInputDevices(&mouse, 1, sizeof(mouse));

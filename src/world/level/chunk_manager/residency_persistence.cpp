@@ -1,8 +1,8 @@
-#include "redstone/world/level/world_chunk_manager.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/levelgen/noise_chunk_generator.hpp"
-#include "redstone/world/levelgen/proto_chunk.hpp"
+#include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/levelgen/noise_chunk_generator.hpp"
+#include "tuff/world/levelgen/proto_chunk.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -13,7 +13,7 @@
 #include <thread>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 namespace {
 std::int64_t wrappingAdd(std::int64_t left, std::int64_t right) {
   return static_cast<std::int64_t>(static_cast<std::uint64_t>(left) +
@@ -1183,4 +1183,4 @@ bool WorldChunkManager::transientUnloadBlocker(
                                                  reason);
 }
 
-} // namespace redstone
+} // namespace tuff

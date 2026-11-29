@@ -1,9 +1,9 @@
-#include "redstone/world/levelgen/structure.hpp"
+#include "tuff/world/levelgen/structure.hpp"
 
 #include "picojson.h"
-#include "redstone/world/chunk/chunk_section.hpp"
-#include "redstone/world/levelgen/biome_source.hpp"
-#include "redstone/world/levelgen/noise_router.hpp"
+#include "tuff/world/chunk/chunk_section.hpp"
+#include "tuff/world/levelgen/biome_source.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +19,7 @@
 #include <thread>
 #include <vector>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 constexpr double kPiDouble = 3.14159265358979323846;
@@ -915,21 +915,21 @@ void deleteChunkStructureData(void *ptr) noexcept {
   delete static_cast<ChunkStructureData *>(ptr);
 }
 
-ChunkStructureData &chunkStructureData(redstone::BaseChunk &chunk) {
+ChunkStructureData &chunkStructureData(tuff::BaseChunk &chunk) {
   if (void *cached = chunk.structureStartsRaw())
     return *static_cast<ChunkStructureData *>(cached);
   auto *data = new ChunkStructureData();
   chunk.setStructureStartsRaw(
-      redstone::BaseChunk::OpaqueUniquePtr(data, &deleteChunkStructureData));
+      tuff::BaseChunk::OpaqueUniquePtr(data, &deleteChunkStructureData));
   return *data;
 }
 
 const ChunkStructureData *
-findChunkStructureData(const redstone::BaseChunk &chunk) {
+findChunkStructureData(const tuff::BaseChunk &chunk) {
   return static_cast<const ChunkStructureData *>(chunk.structureStartsRaw());
 }
 
-bool setStructureStart(redstone::BaseChunk &chunk, StructureStart start) {
+bool setStructureStart(tuff::BaseChunk &chunk, StructureStart start) {
   if (!start.isValid())
     return false;
   const std::string id = start.structureId;
@@ -940,7 +940,7 @@ bool setStructureStart(redstone::BaseChunk &chunk, StructureStart start) {
   return true;
 }
 
-void addStructureReference(redstone::BaseChunk &chunk, std::string_view structureId,
+void addStructureReference(tuff::BaseChunk &chunk, std::string_view structureId,
                            ChunkTicketPos source) {
   auto &refs = chunkStructureData(chunk).references[std::string(structureId)];
   if (std::find(refs.begin(), refs.end(), source) == refs.end())
@@ -1121,4 +1121,4 @@ ChunkStructureData decodeChunkStructureDataTag(const nbt::Tag &structuresTag) {
   return out;
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

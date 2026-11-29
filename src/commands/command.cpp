@@ -1,14 +1,14 @@
-#include "redstone/commands/command.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/loot/loot_table.hpp"
-#include "redstone/world/loot/loot_table_registry.hpp"
-#include "redstone/world/chunk/storage.hpp"
+#include "tuff/commands/command.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
+#include "tuff/world/chunk/storage.hpp"
 #include <algorithm>
 #include <bit>
 #include <charconv>
@@ -18,7 +18,7 @@
 #include <cstring>
 #include <limits>
 
-namespace redstone::command {
+namespace tuff::command {
 namespace {
 // Locale-independent "%.1f": the process never calls setlocale, but String.format
 // uses Locale.ROOT for exactly this reason and the values reach the client.
@@ -1782,4 +1782,4 @@ void registerEffectCommand(Dispatcher &dispatcher) {
       };
   attachAmpAndHide(infiniteArg, true);
 }
-} // namespace redstone::command
+} // namespace tuff::command

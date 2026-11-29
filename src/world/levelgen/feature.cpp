@@ -1,11 +1,11 @@
-#include "redstone/world/levelgen/feature.hpp"
+#include "tuff/world/levelgen/feature.hpp"
 
 #include "picojson.h"
-#include "redstone/world/block/block_tags.hpp"
-#include "redstone/world/level/chunk_map.hpp"
-#include "redstone/world/levelgen/chunk_generator.hpp"
-#include "redstone/world/levelgen/noise_chunk_generator.hpp"
-#include "redstone/world/levelgen/noise_router.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/level/chunk_map.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/levelgen/noise_chunk_generator.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +19,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 
 namespace feature_detail {
 
@@ -2773,4 +2773,4 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
   return cf;
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

@@ -8,7 +8,7 @@ fluid-cpp-states.json in the same shape as the vanilla side.
 import json, pathlib, subprocess, sys
 
 root = pathlib.Path(__file__).resolve().parent
-exe = root.parent.parent / 'build-jemalloc' / 'Release' / 'redstone_cli.exe'
+exe = root.parent.parent / 'build-jemalloc' / 'Release' / 'tuff_cli.exe'
 
 X0, X1, Y, Z = -2, 6, 80, 0
 CELLS = [(x, Y, Z) for x in range(X0, X1 + 1)]

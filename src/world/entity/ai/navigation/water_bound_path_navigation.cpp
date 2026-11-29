@@ -1,14 +1,14 @@
-#include "redstone/world/entity/ai/navigation/water_bound_path_navigation.hpp"
+#include "tuff/world/entity/ai/navigation/water_bound_path_navigation.hpp"
 
-#include "redstone/world/block/random_tick.hpp"
-#include "redstone/world/entity/ai/pathfinder/swim_node_evaluator.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/block/random_tick.hpp"
+#include "tuff/world/entity/ai/pathfinder/swim_node_evaluator.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 
 WaterBoundPathNavigation::WaterBoundPathNavigation(Mob &mob,
                                                    bool allowBreaching)
@@ -81,4 +81,4 @@ void WaterBoundPathNavigation::followThePath(World &world) {
   doStuckDetection(mobPos);
 }
 
-} // namespace redstone
+} // namespace tuff

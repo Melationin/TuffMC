@@ -1,12 +1,12 @@
-#include "redstone/world/entity/ai/gossip/gossip_container.hpp"
+#include "tuff/world/entity/ai/gossip/gossip_container.hpp"
 
-#include "redstone/world/level/engine_types.hpp"
+#include "tuff/world/level/engine_types.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // 精确对齐 26.1 net.minecraft.world.entity.ai.gossip.GossipType 枚举定义。
@@ -292,4 +292,4 @@ void GossipContainer::load(const nbt::Tag &listTag) {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -1,6 +1,6 @@
 #include "network/session_internal.hpp"
 
-namespace redstone::net {
+namespace tuff::net {
 void Session::blockUpdate(Pos p, const BlockState &) {
   if (phase_ == Phase::Play && hasChunk(p))
     changedBlocks_.push_back({static_cast<std::uint64_t>(packSectionPos(p)),
@@ -1143,4 +1143,4 @@ void Session::entityRemoved(int entityId) {
     disconnect("Unsupported entity state for protocol 775");
   }
 }
-} // namespace redstone::net
+} // namespace tuff::net

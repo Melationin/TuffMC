@@ -1,14 +1,14 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 
 ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack)
     : ItemEntity(world, pos, std::move(stack),
@@ -280,4 +280,4 @@ bool ItemEntity::readAdditionalSaveDataChecked(World &world,
   return true;
 }
 
-} // namespace redstone
+} // namespace tuff

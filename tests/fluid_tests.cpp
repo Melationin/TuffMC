@@ -1,5 +1,5 @@
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <array>
 #include <filesystem>
@@ -11,7 +11,7 @@
 #include <thread>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 void require(bool condition, const char *message) {

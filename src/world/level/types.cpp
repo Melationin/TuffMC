@@ -1,7 +1,7 @@
 #include "world/level/internal.hpp"
-#include "redstone/world/item/item.hpp"
+#include "tuff/world/item/item.hpp"
 
-namespace redstone {
+namespace tuff {
 BlockState rotatePillar(BlockState state, Rotation rotation) {
   if (rotation != Rotation::Clockwise90 &&
       rotation != Rotation::Counterclockwise90)
@@ -195,4 +195,4 @@ const ItemType *itemType(const std::string &name) {
   auto found = byName.find(item->name());
   return found == byName.end() ? nullptr : &found->second;
 }
-} // namespace redstone
+} // namespace tuff

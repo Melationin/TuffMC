@@ -1,8 +1,8 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
-#include "redstone/world/chunk/bit_storage.hpp"
-#include "redstone/world/chunk/heightmap.hpp"
-#include "redstone/world/chunk/storage.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
+#include "tuff/world/chunk/bit_storage.hpp"
+#include "tuff/world/chunk/heightmap.hpp"
+#include "tuff/world/chunk/storage.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +13,7 @@
 #include <type_traits>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 void require(bool condition, const char *message) {

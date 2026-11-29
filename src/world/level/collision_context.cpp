@@ -2,19 +2,19 @@
 //
 // 对照源码：`net/minecraft/world/phys/shapes/CollisionContext.java` 与
 // `EntityCollisionContext.java`（26.1）。
-#include "redstone/world/level/collision_context.hpp"
+#include "tuff/world/level/collision_context.hpp"
 
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/living_entity.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_stack.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_stack.hpp"
 
 #include <algorithm>
 #include <limits>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // 对应原版 `LivingEntity.getMainHandItem()`；非生物实体持空栈，对应
@@ -126,4 +126,4 @@ bool CollisionContext::isAbove(const VoxelShape &shape, Pos pos,
          static_cast<double>(pos.y) + shapeMaxY(shape) - 1.0e-5;
 }
 
-} // namespace redstone
+} // namespace tuff

@@ -5,14 +5,14 @@
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
-#include "redstone/world/block/entity/containers.hpp"
-#include "redstone/world/block/entity/storage_entities.hpp"
-#include "redstone/world/block/rail.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/item/item_stack.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/world/level/portal.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/block/rail.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/portal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,7 +20,7 @@
 #include <numbers>
 #include <string>
 
-namespace redstone {
+namespace tuff {
 namespace detail {
 
 // `World` declares `friend struct detail::WorldBehaviours;` so observer
@@ -1018,4 +1018,4 @@ void bindMechanismAndMiscInteractions(Block &block,
 }
 
 } // namespace detail
-} // namespace redstone
+} // namespace tuff

@@ -1,12 +1,12 @@
-#include "redstone/core/nbt.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/entity_codec.hpp"
-#include "redstone/world/entity/item/item_entity.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
+#include "tuff/core/nbt.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 

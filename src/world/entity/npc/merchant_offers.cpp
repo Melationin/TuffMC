@@ -1,8 +1,8 @@
-#include "redstone/world/entity/npc/merchant_offers.hpp"
+#include "tuff/world/entity/npc/merchant_offers.hpp"
 
-#include "redstone/world/item/enchantment.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/level/engine_types.hpp"
+#include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/engine_types.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr std::array<std::string_view, kVillagerTypeCount> kVillagerTypeNames{{
@@ -1064,4 +1064,4 @@ void populateVillagerOffersForLevel(VillagerProfessionId profession,
   }
 }
 
-} // namespace redstone
+} // namespace tuff

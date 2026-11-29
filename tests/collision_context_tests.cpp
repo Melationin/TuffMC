@@ -9,18 +9,18 @@
 //   `withPosition(e, y)`    -> placement = **true**，entityBottom = y
 //   `placementContext(p)`   -> placement = true
 // 因此「非放置上下文」只能用 `of(entity)` 得到；它的 `entityBottom` 就是实体自身的 Y。
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/living_entity.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/level/collision_context.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/level/collision_context.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <cassert>
 #include <cstdio>
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 

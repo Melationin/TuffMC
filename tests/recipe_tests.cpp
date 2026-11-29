@@ -1,5 +1,5 @@
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/recipe.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/recipe.hpp"
 
 #include <array>
 #include <cassert>
@@ -8,7 +8,7 @@
 #include <vector>
 
 namespace {
-using namespace redstone;
+using namespace tuff;
 
 void testAll1515OfficialRecipesLoad() {
   const auto recipeDir = discoverDefaultRecipeDirectory();

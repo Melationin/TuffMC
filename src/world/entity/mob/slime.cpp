@@ -1,12 +1,12 @@
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/ai/goal/target_goals.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <memory>
 
-namespace redstone {
+namespace tuff {
 
 namespace {
 
@@ -312,4 +312,4 @@ void MagmaCube::setSize(int newSize, bool updateHealth) {
                            static_cast<double>(size) * 3.0);
 }
 
-} // namespace redstone
+} // namespace tuff

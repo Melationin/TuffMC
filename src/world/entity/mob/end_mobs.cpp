@@ -1,13 +1,13 @@
-#include "redstone/world/entity/mob/end_mobs.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/entity/ai/control/body_rotation_control.hpp"
-#include "redstone/world/entity/ai/control/look_control.hpp"
-#include "redstone/world/entity/ai/goal/combat_goals.hpp"
-#include "redstone/world/entity/ai/goal/common_goals.hpp"
-#include "redstone/world/entity/ai/goal/target_goals.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/entity/projectile/shulker_bullet.hpp"
-#include "redstone/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/entity/mob/end_mobs.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/entity/ai/control/body_rotation_control.hpp"
+#include "tuff/world/entity/ai/control/look_control.hpp"
+#include "tuff/world/entity/ai/goal/combat_goals.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/shulker_bullet.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -15,7 +15,7 @@
 #include <cmath>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr float kPiF = static_cast<float>(std::numbers::pi);
@@ -751,4 +751,4 @@ void Endermite::readAdditionalSaveData(const nbt::Tag &compound) {
   Monster::readAdditionalSaveData(compound);
 }
 
-} // namespace redstone
+} // namespace tuff

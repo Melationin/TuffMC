@@ -1,10 +1,10 @@
 #include "network/container_menu/menu_internal.hpp"
-#include "redstone/world/item/potion_brewing.hpp"
+#include "tuff/world/item/potion_brewing.hpp"
 
 #include <array>
 #include <vector>
 
-namespace redstone::net {
+namespace tuff::net {
 namespace menu_internal {
 
 bool canPlaceInStationSlot(BlockEntityType type, int menuSlot,
@@ -322,4 +322,4 @@ void Session::awardFurnaceXpOnOutputTake(int furnaceSlot2Before,
   }
 }
 
-} // namespace redstone::net
+} // namespace tuff::net

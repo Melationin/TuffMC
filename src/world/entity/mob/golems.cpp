@@ -1,22 +1,22 @@
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/mob/golems.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/entity/ai/goal/combat_goals.hpp"
-#include "redstone/world/entity/ai/goal/common_goals.hpp"
-#include "redstone/world/entity/ai/goal/ranged_and_special_goals.hpp"
-#include "redstone/world/entity/ai/goal/target_goals.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/entity/projectile/projectile.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/levelgen/noise_router.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/golems.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/entity/ai/goal/combat_goals.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <memory>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 bool isFallbackHotBiomeForSnowGolem(std::string_view biomeId) {
@@ -352,4 +352,4 @@ void SnowGolem::readAdditionalSaveData(const nbt::Tag &compound) {
   PathfinderMob::readAdditionalSaveData(compound);
 }
 
-} // namespace redstone
+} // namespace tuff

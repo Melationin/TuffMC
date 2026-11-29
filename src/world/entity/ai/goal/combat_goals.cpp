@@ -1,11 +1,11 @@
-#include "redstone/world/entity/ai/goal/combat_goals.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/ai/goal/combat_goals.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 
-namespace redstone {
+namespace tuff {
 
 namespace {
 
@@ -171,4 +171,4 @@ void SwellGoal::tick(World &world) {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

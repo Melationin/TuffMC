@@ -1,10 +1,10 @@
 // Offline litematic workload; fingerprints are diagnostic, not a proof of
 // parity.
-#include "redstone/core/allocator.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/level/world_observers.hpp"
-#include "redstone/world/chunk/litematic.hpp"
-#include "redstone/world/block/entity/piston.hpp"
+#include "tuff/core/allocator.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/chunk/litematic.hpp"
+#include "tuff/world/block/entity/piston.hpp"
 #include <algorithm>
 #include <bit>
 #include <charconv>
@@ -26,7 +26,7 @@
 #include <time.h>
 #endif
 
-using namespace redstone;
+using namespace tuff;
 using Clock = std::chrono::steady_clock;
 
 #ifdef _WIN32
@@ -256,7 +256,7 @@ int main(int argc, char **argv) {
   try {
     if (argc < 2)
       throw std::runtime_error(
-          "usage: redstone_tick_benchmark <litematic> [ticks] "
+          "usage: tuff_tick_benchmark <litematic> [ticks] "
           "[--fingerprint] [--lighting|--no-lighting] [--diagnose-light] "
           "[--process-affinity mask] [--main-affinity mask] "
           "[--light-affinity mask] [--light-workers 1] "
@@ -481,14 +481,14 @@ int main(int argc, char **argv) {
     if (perSecond)
       trace.reserve(static_cast<std::size_t>(ticks));
     double total = 0;
-#ifdef REDSTONE_COUNT_ALLOCATIONS
+#ifdef TUFF_COUNT_ALLOCATIONS
     std::size_t allocs = 0, bytes = 0;
 #endif
 #if defined(_WIN32) || defined(__linux__)
     const auto cpuStart = threadCpuMs();
 #endif
     for (int tick = 1; tick <= ticks; ++tick) {
-#ifdef REDSTONE_COUNT_ALLOCATIONS
+#ifdef TUFF_COUNT_ALLOCATIONS
       const auto before = memory::allocationCounts();
 #endif
       auto start = Clock::now();
@@ -497,7 +497,7 @@ int main(int argc, char **argv) {
       const double ms =
           std::chrono::duration<double, std::milli>(Clock::now() - start)
               .count();
-#ifdef REDSTONE_COUNT_ALLOCATIONS
+#ifdef TUFF_COUNT_ALLOCATIONS
       const auto after = memory::allocationCounts();
       allocs += after.allocations - before.allocations;
       bytes += after.requestedBytes - before.requestedBytes;
@@ -657,7 +657,7 @@ int main(int argc, char **argv) {
           afterDrain.skyWorkerCpuMs - initialAfterDrain.skyWorkerCpuMs,
           (unsigned long long)afterDrain.skyWorkerAffinityMask);
     }
-#ifdef REDSTONE_COUNT_ALLOCATIONS
+#ifdef TUFF_COUNT_ALLOCATIONS
     std::printf("ALLOCATIONS tick_new_calls=%zu tick_requested_bytes=%zu "
                 "(global C++ new only)\n",
                 allocs, bytes);

@@ -1,12 +1,12 @@
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/entity/mob/villager.hpp"
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/ai/util/random_pos.hpp"
-#include "redstone/world/entity/item/item_entity.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_tags.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/ai/util/random_pos.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr float kPanicSpeedModifier = 0.75f;
@@ -2414,4 +2414,4 @@ void VillagerAi::updateActivity(World &world, Villager &villager) {
   brain.setActiveActivityToFirstValid(candidates);
 }
 
-} // namespace redstone
+} // namespace tuff

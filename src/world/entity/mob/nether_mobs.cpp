@@ -1,15 +1,15 @@
-#include "redstone/world/entity/mob/nether_mobs.hpp"
+#include "tuff/world/entity/mob/nether_mobs.hpp"
 
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/entity/ai/goal/animal_goals.hpp"
-#include "redstone/world/entity/ai/goal/combat_goals.hpp"
-#include "redstone/world/entity/ai/goal/common_goals.hpp"
-#include "redstone/world/entity/ai/goal/target_goals.hpp"
-#include "redstone/world/entity/ai/util/random_pos.hpp"
-#include "redstone/world/entity/player.hpp"
-#include "redstone/world/entity/projectile/fireballs.hpp"
-#include "redstone/world/entity/projectile/projectile.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/ai/goal/animal_goals.hpp"
+#include "tuff/world/entity/ai/goal/combat_goals.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
+#include "tuff/world/entity/ai/util/random_pos.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/fireballs.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
+#include "tuff/world/level/world.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -17,7 +17,7 @@
 #include <numbers>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 constexpr float kRadToDegF = 180.0f / std::numbers::pi_v<float>;
@@ -975,4 +975,4 @@ void Hoglin::readAdditionalSaveData(const nbt::Tag &compound) {
   Animal::readAdditionalSaveData(compound);
 }
 
-} // namespace redstone
+} // namespace tuff

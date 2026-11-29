@@ -1,15 +1,15 @@
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/entity/living_entity.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/item/item.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/item/item.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <string>
-namespace redstone {
+namespace tuff {
 #include "generated/block_shapes.inc"
 namespace {
 constexpr std::size_t kRandomTickFlagCount = std::size(kStateBasicInfo);
@@ -827,4 +827,4 @@ BlockState stairUpdateShape(World &w, Pos p, const BlockState &s,
     return s;
   return computeStairShape(w, p, s, &changed, &capturedNeighbor);
 }
-} // namespace redstone
+} // namespace tuff

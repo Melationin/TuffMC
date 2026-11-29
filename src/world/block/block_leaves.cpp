@@ -4,14 +4,14 @@
 // 三个回调共用同一组算法，因此集中在同一文件；`random_tick.cpp` 只保留随机刻派发，
 // `block_behaviours.cpp` 只保留回调绑定，两者互不依赖对方的内部实现。
 
-#include "redstone/world/block/block_leaves.hpp"
-#include "redstone/world/fluid/fluid.hpp"
+#include "tuff/world/block/block_leaves.hpp"
+#include "tuff/world/fluid/fluid.hpp"
 
 #include <algorithm>
 #include <array>
 #include <string_view>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // `Direction.values()` 的固定顺序。`updateDistance` 必须逐位照抄，
@@ -131,4 +131,4 @@ BlockState leavesPlacementState(BlockState defaultState, World &world, Pos pos) 
   return leavesUpdateDistance(world, pos, state);
 }
 
-} // namespace redstone
+} // namespace tuff

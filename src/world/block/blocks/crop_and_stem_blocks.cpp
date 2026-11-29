@@ -9,7 +9,7 @@
 #include <string>
 #include <string_view>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -449,4 +449,4 @@ void bindCropAndStemInteractions(Block &block, BlockInteractionBehaviours &i) {
 }
 
 } // namespace detail
-} // namespace redstone
+} // namespace tuff

@@ -1,6 +1,6 @@
-#include "redstone/world/entity/ai/pathfinder/path_type.hpp"
+#include "tuff/world/entity/ai/pathfinder/path_type.hpp"
 
-namespace redstone {
+namespace tuff {
 
 std::string_view pathTypeName(PathType type) noexcept {
   switch (type) {
@@ -69,4 +69,4 @@ const PathfindingMalusTable &defaultPathfindingMalusTable() noexcept {
   return kDefault;
 }
 
-} // namespace redstone
+} // namespace tuff

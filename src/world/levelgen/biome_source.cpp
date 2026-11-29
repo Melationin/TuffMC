@@ -1,11 +1,11 @@
-#include "redstone/world/levelgen/biome_source.hpp"
-#include "redstone/core/hash.hpp"
+#include "tuff/world/levelgen/biome_source.hpp"
+#include "tuff/core/hash.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 constexpr int floorDiv4(int v) noexcept {
@@ -1008,4 +1008,4 @@ std::optional<BiomeSearchResult> BiomeSource::findBiomeHorizontal(
   return result;
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

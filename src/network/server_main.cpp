@@ -11,20 +11,20 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
-#include "redstone/commands/command.hpp"
-#include "redstone/world/level/dimension.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/chunk/litematic.hpp"
-#include "redstone/network/session.hpp"
-#include "redstone/network/outbox.hpp"
-#include "redstone/network/tick_timing.hpp"
-#include "redstone/world/level/portal.hpp"
-#include "redstone/world/level/server_worlds.hpp"
-#include "redstone/world/chunk/storage.hpp"
-#include "redstone/world/level/tickets.hpp"
-#include "redstone/world/level/world_chunk_manager.hpp"
-#include "redstone/world/levelgen/chunk_generator.hpp"
+#include "tuff/commands/command.hpp"
+#include "tuff/world/level/dimension.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/chunk/litematic.hpp"
+#include "tuff/network/session.hpp"
+#include "tuff/network/outbox.hpp"
+#include "tuff/network/tick_timing.hpp"
+#include "tuff/world/level/portal.hpp"
+#include "tuff/world/level/server_worlds.hpp"
+#include "tuff/world/chunk/storage.hpp"
+#include "tuff/world/level/tickets.hpp"
+#include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -44,10 +44,10 @@
 #include <memory>
 #include <sstream>
 #include <utility>
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
-using namespace redstone;
-using namespace redstone::net;
+using namespace tuff;
+using namespace tuff::net;
 namespace {
 volatile std::sig_atomic_t stopRequested = 0;
 void stop(int) { stopRequested = 1; }
@@ -593,7 +593,7 @@ public:
 } // namespace
 int runServer(int argc, char **argv) {
   try {
-    std::filesystem::path assets = REDSTONE_PROTOCOL_DIR, worldPath,
+    std::filesystem::path assets = TUFF_PROTOCOL_DIR, worldPath,
                           schematicPath, ticketedWorldPath, worldgenDirectory;
     std::optional<std::int64_t> requestedSeed;
     std::string bindHost = "127.0.0.1";
@@ -622,7 +622,7 @@ int runServer(int argc, char **argv) {
       const std::string arg = argv[i];
       if (arg == "--help") {
         std::cout
-            << "redstone_vanilla_server [--port 25565] [--bind 127.0.0.1] [--assets directory] "
+            << "tuff_server [--port 25565] [--bind 127.0.0.1] [--assets directory] "
                "[--world directory | --schematic file | "
                "--ticketed-world directory]\n"
                "  [--seed N] [--dimension namespace:path] [--chunk x,z ...] [--ticks N] "
@@ -1327,7 +1327,7 @@ int runServer(int argc, char **argv) {
                 &addressLength);
 #endif
     std::cout << "LISTENING " << bindHost << ":" << ntohs(address.sin_port)
-              << " protocol=775 allocator=" << REDSTONE_ALLOCATOR_NAME
+              << " protocol=775 allocator=" << TUFF_ALLOCATOR_NAME
               << " workers=1" << std::endl;
     std::vector<std::shared_ptr<Connection>> connections;
     TicketSourceManager ticketSources(

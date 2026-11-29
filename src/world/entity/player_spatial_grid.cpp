@@ -1,11 +1,11 @@
-#include "redstone/world/entity/player_spatial_grid.hpp"
+#include "tuff/world/entity/player_spatial_grid.hpp"
 
-#include "redstone/world/entity/entity.hpp"
+#include "tuff/world/entity/entity.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-namespace redstone {
+namespace tuff {
 
 bool PlayerSpatialGrid::isEntityRemoved(const Entity *entity) noexcept {
   return entity == nullptr || entity->isRemoved();
@@ -429,4 +429,4 @@ Entity *PlayerSpatialGrid::nearestNonSpectatorPlayer(Vec3 pos,
   return result;
 }
 
-} // namespace redstone
+} // namespace tuff

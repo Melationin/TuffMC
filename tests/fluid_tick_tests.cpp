@@ -1,6 +1,6 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -12,7 +12,7 @@
 // (`fluidState.is(type)`, ServerLevel.tickFluid), so a source tick must not fire
 // flowing logic and the two fluids must never share entries.
 
-using namespace redstone;
+using namespace tuff;
 
 namespace {
 void require(bool condition, const char *message) {

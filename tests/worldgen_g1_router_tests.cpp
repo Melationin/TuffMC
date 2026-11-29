@@ -1,6 +1,6 @@
-#include "redstone/world/levelgen/cubic_spline.hpp"
-#include "redstone/world/levelgen/density_function.hpp"
-#include "redstone/world/levelgen/noise_router.hpp"
+#include "tuff/world/levelgen/cubic_spline.hpp"
+#include "tuff/world/levelgen/density_function.hpp"
+#include "tuff/world/levelgen/noise_router.hpp"
 
 #include <array>
 #include <bit>
@@ -16,7 +16,7 @@
 
 namespace {
 
-using namespace redstone::worldgen;
+using namespace tuff::worldgen;
 
 std::uint64_t bitsOf(double v) noexcept {
   return std::bit_cast<std::uint64_t>(v);

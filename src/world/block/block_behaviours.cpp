@@ -1,13 +1,13 @@
-#include "redstone/world/block/block.hpp"
-#include "redstone/world/block/block_drops.hpp"
-#include "redstone/world/block/block_leaves.hpp"
-#include "redstone/world/block/block_transform.hpp"
-#include "redstone/world/block/entity/block_entity.hpp"
-#include "redstone/world/item/item_stack.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/block_drops.hpp"
+#include "tuff/world/block/block_leaves.hpp"
+#include "tuff/world/block/block_transform.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/item/item_stack.hpp"
 #include "world/block/block_transform_overrides.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 
-namespace redstone {
+namespace tuff {
 namespace detail {
 
 void bindBlockBehaviours(Block &block) {
@@ -119,4 +119,4 @@ void Block::spawnAfterBreak(World &world, Pos pos, const BlockState &state,
     behaviours_.spawnAfterBreak(world, pos, state, tool, dropExperience);
 }
 
-} // namespace redstone
+} // namespace tuff

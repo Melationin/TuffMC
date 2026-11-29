@@ -1,15 +1,15 @@
-#include "redstone/world/entity/ai/goal/common_goals.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/entity/ai/util/random_pos.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/world/fluid/fluid.hpp"
-#include "redstone/world/level/world.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/entity/ai/util/random_pos.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <cmath>
 #include <limits>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 
 // ===========================================================================
 // FloatGoal
@@ -322,4 +322,4 @@ void RandomLookAroundGoal::tick(World &world) {
                                mob_.position.z + relZ_);
 }
 
-} // namespace redstone
+} // namespace tuff

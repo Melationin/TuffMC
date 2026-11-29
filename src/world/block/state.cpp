@@ -1,7 +1,7 @@
-#include "redstone/world/level/world.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/core/shapes.hpp"
 
-#include "redstone/world/block/block_nbt_codec.hpp"
+#include "tuff/world/block/block_nbt_codec.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -10,7 +10,7 @@
 #include <string_view>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 std::string canonicalName(std::string n) {
   if (n.find(':') == std::string::npos)
     n = "minecraft:" + n;
@@ -24,9 +24,9 @@ struct Extension {
   std::map<std::string, std::string> properties;
 };
 } // namespace
-} // namespace redstone
+} // namespace tuff
 
-namespace redstone::detail {
+namespace tuff::detail {
 // Block/StateDefinition registry. States are stored in registration order, so a
 // registry id indexes the table directly.
 struct Tables {
@@ -53,9 +53,9 @@ const BlockState *gStateData =
     reinterpret_cast<const BlockState *>(kNullState);
 std::uint32_t gStateCount = 0;
 const Block *gAirBlock = nullptr;
-} // namespace redstone::detail
+} // namespace tuff::detail
 
-namespace redstone {
+namespace tuff {
 const Block &airBlock() {
   static const Block *air = &blockByName("minecraft:air");
   return *air;
@@ -660,7 +660,7 @@ const Block &blockByName(std::string_view name) {
   table.owned.emplace_back(std::string(name),
                            BlockMetadata{0, false, PushReaction::Normal, false},
                            StateDefinition{});
-  if (std::getenv("REDSTONE_LIGHT_DEBUG") != nullptr)
+  if (std::getenv("TUFF_LIGHT_DEBUG") != nullptr)
     std::fprintf(stderr, "unknown block at runtime: %s\n",
                  table.owned.back().name().c_str());
   return table.owned.back();
@@ -862,4 +862,4 @@ CodecResult<BlockState> NbtCodec<BlockState>::decode(const nbt::Tag &tag) {
 
 } // namespace codec
 
-} // namespace redstone
+} // namespace tuff

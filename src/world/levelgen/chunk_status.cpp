@@ -1,10 +1,10 @@
-#include "redstone/world/levelgen/chunk_status.hpp"
+#include "tuff/world/levelgen/chunk_status.hpp"
 
 #include <algorithm>
 #include <stdexcept>
 #include <string>
 
-namespace redstone::worldgen {
+namespace tuff::worldgen {
 namespace {
 
 constexpr std::uint32_t heightmapBit(HeightmapType type) {
@@ -377,4 +377,4 @@ int chunkLevelForStatus(ChunkStatusId status) {
          fullStep.getAccumulatedRadiusOf(status);
 }
 
-} // namespace redstone::worldgen
+} // namespace tuff::worldgen

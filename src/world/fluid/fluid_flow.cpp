@@ -1,19 +1,19 @@
-#include "redstone/world/fluid/fluid_flow.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/core/shapes.hpp"
 
 // net/minecraft/world/level/material/FlowingFluid.java
 //
 // The spread algorithm is a direct transcription of the Java methods; the helper
 // predicates that vanilla gets from BlockState/LiquidBlockContainer are adapted
 // to this registry and marked with TODO where a dependency is not ported yet.
-namespace redstone {
+namespace tuff {
 namespace {
 
 // WaterFluid/LavaFluid getFlowing()/getSource(): the two registry entries that
@@ -814,18 +814,18 @@ Vec3 fluidFlow(World &world, Pos pos, const FluidState &state) {
   return flow.normalize();
 }
 
-} // namespace redstone
+} // namespace tuff
 
-namespace redstone {
+namespace tuff {
 // Public wrapper: the anonymous-namespace helper above plus the same rule the
 // lava tick uses, so tests and F-5 callers share one implementation.
 int fluidSpreadDelay(World &world, Pos pos, const Fluid &self,
                      const FluidState &oldState, const FluidState &newState) {
   return computeSpreadDelay(world, pos, self, oldState, newState);
 }
-} // namespace redstone
+} // namespace tuff
 
-namespace redstone {
+namespace tuff {
 // ---------------------------------------------------------------------------
 // LiquidBlock's three request paths (F-5). They are kept separate on purpose:
 // vanilla reaches them from onPlace, neighborChanged and updateShape, and each
@@ -913,4 +913,4 @@ void liquidUpdateShape(World &world, Pos pos, const BlockState &state,
   // ...and it schedules the tile's own fluid state, not the source it found.
   requestFluidTick(world, pos, self);
 }
-} // namespace redstone
+} // namespace tuff

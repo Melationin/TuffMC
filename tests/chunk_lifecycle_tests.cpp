@@ -1,5 +1,5 @@
-#include "redstone/world/level/chunk_lifecycle.hpp"
-#include "redstone/world/levelgen/proto_chunk.hpp"
+#include "tuff/world/level/chunk_lifecycle.hpp"
+#include "tuff/world/levelgen/proto_chunk.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,8 +18,8 @@
 #include <thread>
 #include <vector>
 
-using namespace redstone;
-using namespace redstone::terrain;
+using namespace tuff;
+using namespace tuff::terrain;
 
 namespace {
 

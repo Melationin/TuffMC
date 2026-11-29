@@ -1,14 +1,14 @@
-#include "redstone/world/block/rail.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/world/entity/entity.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/block/rail.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/core/shapes.hpp"
 #include <algorithm>
 #include <cmath>
 #include <optional>
 #include <string>
 #include <vector>
 
-namespace redstone {
+namespace tuff {
 namespace {
 std::string canonical(std::string n) {
   if (n.find(':') == std::string::npos)
@@ -624,4 +624,4 @@ void railEntityInside(World &world, Pos pos, const BlockState &state,
       dynamic_cast<Minecart *>(&entity))
     detectorCheckPressed(world, pos, state);
 }
-} // namespace redstone
+} // namespace tuff

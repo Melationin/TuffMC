@@ -1,12 +1,12 @@
-#include "redstone/world/entity/ai/control/smooth_swimming_move_control.hpp"
+#include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
 
-#include "redstone/world/entity/mob.hpp"
+#include "tuff/world/entity/mob.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 
 // ===========================================================================
 // SmoothSwimmingMoveControl
@@ -175,4 +175,4 @@ void SmoothSwimmingLookControl::tick(World &world) {
   }
 }
 
-} // namespace redstone
+} // namespace tuff

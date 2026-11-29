@@ -1,10 +1,10 @@
-#include "redstone/world/item/potion_brewing.hpp"
-#include "redstone/world/item/potion.hpp"
+#include "tuff/world/item/potion_brewing.hpp"
+#include "tuff/world/item/potion.hpp"
 
 #include <array>
 #include <string>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 struct ContainerMix {
@@ -253,4 +253,4 @@ ItemStack PotionBrewing::mix(const ItemStack &ingredient,
   return source;
 }
 
-} // namespace redstone
+} // namespace tuff

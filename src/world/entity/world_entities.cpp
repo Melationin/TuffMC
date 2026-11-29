@@ -1,11 +1,11 @@
 #include "world/entity/internal.hpp"
-#include "redstone/world/level/gameevent/game_event.hpp"
-#include "redstone/world/level/world_diagnostics.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <random>
 
-namespace redstone {
+namespace tuff {
 std::array<std::int32_t, 4> generateEntityUuid() {
   static thread_local std::mt19937_64 generator([] {
     std::random_device device;
@@ -1573,7 +1573,7 @@ BlockHitResult World::clipBlock(Vec3 from, Vec3 to, bool fluidsOnly) {
     if (fluidsOnly) {
       const FluidState fs = resolveEntityFluidState(state);
       if (!fs.isEmpty() && fs.isSource()) {
-        const float h = static_cast<float>(redstone::fluidHeight(*this, p, fs));
+        const float h = static_cast<float>(tuff::fluidHeight(*this, p, fs));
         if (auto info =
                 clipSegmentBox(from, to, x, y, z, x + 1.0, y + h, z + 1.0)) {
           return BlockHitResult{true, p, info->face, info->location,
@@ -1745,4 +1745,4 @@ bool World::primeTntBlock(Pos pos) {
   setBlock(pos, airState(), 3);
   return true;
 }
-} // namespace redstone
+} // namespace tuff

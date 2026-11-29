@@ -1,10 +1,10 @@
 #include "world/block/redstone/internal.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/core/shapes.hpp"
 
 #include <algorithm>
 #include <optional>
 
-namespace redstone {
+namespace tuff {
 namespace {
 
 using redstone_detail::dropAndRemoveBlock;
@@ -329,4 +329,4 @@ BlockState redstoneWireUpdateShape(World &world, Pos pos,
           .with(wireSideProperty(direction), sideConnection));
 }
 
-} // namespace redstone
+} // namespace tuff

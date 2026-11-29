@@ -1,7 +1,7 @@
 #include "world/level/internal.hpp"
-#include "redstone/world/level/world_observers.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
-namespace redstone {
+namespace tuff {
 
 World::Chunk *World::findChunkForBlockEntity(int chunkX, int chunkZ) const {
   if (!chunkMap_)
@@ -1079,4 +1079,4 @@ void World::updateNeighbourForOutputSignal(Pos pos,
   }
 }
 
-} // namespace redstone
+} // namespace tuff

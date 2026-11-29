@@ -1,12 +1,12 @@
-#include "redstone/world/entity/ai/pathfinder/path_finder.hpp"
+#include "tuff/world/entity/ai/pathfinder/path_finder.hpp"
 
-#include "redstone/core/flat_hash_map.hpp"
+#include "tuff/core/flat_hash_map.hpp"
 
 #include <algorithm>
 #include <limits>
 #include <utility>
 
-namespace redstone {
+namespace tuff {
 
 namespace {
 
@@ -178,4 +178,4 @@ std::unique_ptr<Path> PathFinder::reconstructPath(const Node *closest,
   return std::make_unique<Path>(std::move(nodes), target, reached);
 }
 
-} // namespace redstone
+} // namespace tuff

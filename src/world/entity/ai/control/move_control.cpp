@@ -1,13 +1,13 @@
-#include "redstone/world/entity/ai/control/move_control.hpp"
-#include "redstone/world/entity/ai/control/look_control.hpp"
-#include "redstone/world/entity/mob.hpp"
-#include "redstone/core/shapes.hpp"
+#include "tuff/world/entity/ai/control/move_control.hpp"
+#include "tuff/world/entity/ai/control/look_control.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/core/shapes.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <numbers>
 
-namespace redstone {
+namespace tuff {
 
 MoveControl::MoveControl(Mob &mob) : mob_(mob) {}
 
@@ -143,4 +143,4 @@ float MoveControl::rotlerp(float a, float b, float max) const noexcept {
   return result;
 }
 
-} // namespace redstone
+} // namespace tuff

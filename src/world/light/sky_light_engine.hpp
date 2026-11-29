@@ -13,7 +13,7 @@
 #include "world/light/common.hpp"
 #include "world/light/spsc_ring.hpp"
 
-namespace redstone::light_internal {
+namespace tuff::light_internal {
 
 // 单区块 16x16=256 列的最低直射天空光起始 Y 高度表（对应原版 `ChunkSkyLightSources`）。
 using SkyColumnSources = std::array<int, 256>;
@@ -297,4 +297,4 @@ private:
   mutable bool incomplete = false;
 };
 
-} // namespace redstone::light_internal
+} // namespace tuff::light_internal

@@ -1,12 +1,12 @@
-#include "redstone/world/loot/loot_context.hpp"
+#include "tuff/world/loot/loot_context.hpp"
 
-#include "redstone/world/level/world.hpp"
-#include "redstone/world/loot/loot_table_registry.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
 #include <stdexcept>
 
-namespace redstone {
+namespace tuff {
 
 std::int32_t LootRng::nextInt() {
   if (auto *p = std::get_if<worldgen::RandomSource *>(&storage_))
@@ -183,4 +183,4 @@ void LootContext::popVisitedTable(const LootTable *table) {
     overflowVisited_.erase(it);
 }
 
-} // namespace redstone
+} // namespace tuff

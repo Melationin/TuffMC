@@ -1,15 +1,15 @@
 #pragma once
 // 协议会话子系统内部辅助工具：封装物品支持过滤、台阶替换判定、NBT/UUID 编解码、
 // 区块区段坐标打包、fastutil 风格区段变更集、LpVec3 向量压缩以及方块标签包替换。
-#include "redstone/network/session.hpp"
-#include "redstone/world/fluid/fluid_flow.hpp"
-#include "redstone/world/item/item.hpp"
-#include "redstone/world/item/item_use.hpp"
-#include "redstone/world/item/potion.hpp"
-#include "redstone/world/block/entity/piston.hpp"
-#include "redstone/world/block/redstone.hpp"
-#include "redstone/core/shapes.hpp"
-#include "redstone/world/chunk/storage.hpp"
+#include "tuff/network/session.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_use.hpp"
+#include "tuff/world/item/potion.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/block/redstone.hpp"
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/chunk/storage.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -22,7 +22,7 @@
 #include <sstream>
 #include <utility>
 
-namespace redstone::net {
+namespace tuff::net {
 namespace session_internal {
 inline bool isBucketItem(std::string_view name) {
   const Item *item = itemByName(name);
@@ -320,4 +320,4 @@ inline Bytes replaceBlockTagPacket(const Bytes &original, const ProtocolData &da
 }
 } // namespace session_internal
 using namespace session_internal;
-} // namespace redstone::net
+} // namespace tuff::net

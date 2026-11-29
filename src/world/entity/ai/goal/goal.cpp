@@ -1,6 +1,6 @@
-#include "redstone/world/entity/ai/goal/goal.hpp"
+#include "tuff/world/entity/ai/goal/goal.hpp"
 
-namespace redstone {
+namespace tuff {
 
 WrappedGoal::WrappedGoal(int priority, std::unique_ptr<Goal> goal)
     : goal_(std::move(goal)), priority_(priority) {}
@@ -44,4 +44,4 @@ void WrappedGoal::tick(World &world) {
     goal_->tick(world);
 }
 
-} // namespace redstone
+} // namespace tuff
