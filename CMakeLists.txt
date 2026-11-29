@@ -3,6 +3,14 @@ project(tuff VERSION 0.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775/manifest.json"
+   OR NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/loot26_1/manifest.json"
+   OR NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/worldgen26_1/noise_settings/overworld.json")
+  message(WARNING
+    "TuffMC vanilla 26.1 assets are not extracted yet. Run:\n"
+    "  python3 scripts/extract_assets.py --server-jar /path/to/minecraft_server_26.1.jar\n"
+    "before running tuff_server, worldgen, or the full CTest suite.")
+endif()
 find_package(Threads REQUIRED)
 set(TUFF_ALLOCATOR "jemalloc" CACHE STRING "Allocation backend: jemalloc or system")
 set_property(CACHE TUFF_ALLOCATOR PROPERTY STRINGS jemalloc system)

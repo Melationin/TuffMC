@@ -3,7 +3,8 @@ __pycache__/
 /build*/
 /third_party/
 /logs/
-/assets/textures/
+/assets/*
+!/assets/README.md
 /validation/vanilla26_1/server.jar
 /validation/vanilla26_1/world/
 /validation/vanilla26_1/*-world/

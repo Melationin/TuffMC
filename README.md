@@ -28,6 +28,24 @@
 
 ## 快速构建与测试
 
+### 0. 提取官方 Minecraft 26.1 资产（首次必需）
+
+> **版权与合规说明**：TuffMC 仓库**不分发** Mojang 官方原版资源文件（战利品表、配方、世界生成配置、方块纹理、协议/光照导出表等）。运行服务端或完整 CTest 前，请使用你自己的官方 Minecraft Java Edition **26.1** `server.jar` 执行提取脚本（需 Python 3.10+ 与 JDK 25+）：
+
+```bash
+python3 scripts/extract_assets.py --server-jar /path/to/minecraft_server_26.1.jar
+```
+
+若同时构建 Windows 调试客户端 `tuff_client`，可附加官方 26.1 客户端 JAR 提取方块纹理：
+
+```bash
+python3 scripts/extract_assets.py \
+  --server-jar /path/to/minecraft_server_26.1.jar \
+  --client-jar /path/to/26.1.jar
+```
+
+提取输出写入本地已 gitignore 的 `assets/` 目录（详见 [assets/README.md](assets/README.md)）。
+
 ### 1. WSL / Linux（Ubuntu 24.04 推荐配置）
 
 依赖工具与库：`build-essential`、`cmake`（≥ 3.24）、`ninja-build`、`zlib1g-dev`、`libjemalloc-dev`。
