@@ -16,10 +16,25 @@
   - `NoteBlock`：改用 `metadata().instrument` O(1) 查表，并处理上方生物头颅（`zombie`、`skeleton` 等）覆写音色。
 
 ### 明确未完成（待逐项实现与校验）
-- **`Block::supported()` 行为审计标记**：全量光学状态已注册；在原有 167 个方块基础上，经对齐双层台阶不可含水及建筑方块（台阶 62、楼梯 58、墙 26、栅栏 13、栅栏门 12、柱状/链 66、栏杆/玻璃板 26、带釉陶瓦 16、染色玻璃/遮光玻璃 17、混凝土 16、陶瓦 16、铜格栅 8、苔藓地毯及已审计常规建筑块）特殊放置与形状更新规则后，目前共 **547 个**方块为 `true`；其余 **621 个方块（包含仅完成 `randomTick` 分支、缺少 `updateShape` / `tick` / 掉落 / 降水 / 树生成 / 工具与容器逻辑等的方块）的 `Block::supported()` 仍保持 `false`**。
-- **逐方块 `randomTick()` 行为**：全量状态已完成 `isRandomlyTicking()` 声明；现已实现草方块/菌丝/菌岩、`LavaFluid` 火蔓延、铜全系列氧化、紫水晶母岩、蘑菇、藤蔓、滴水石柱、海带/洞穴藤蔓/垂泪藤/缠怨藤、竹子/竹笋、可可果/甘蔗/仙人掌/甜浆果/下界疣、作物/瓜茎、红石矿（灭灯）、雪层（光照 ≤ 11）、冰/霜冰、干涸恶魂（计划刻调度）及近水耕地湿润等。仍保留明确 `// TODO` 的未完成分支包括：树苗与红树胎生苗 `stage == 1` 成树、树叶衰减及高光融雪掉落（缺战利品表）、干耕地无水干涸（缺降水/生物群系）、以及 `turtle_egg`、`nether_portal`、`chorus_flower`、`open/closed_eyeblossom` 等。
-- **方块实体与交互逻辑**：箱子、熔炉、漏斗、发射器/投掷器、合成器、雕纹书架、试炼刷怪笼、铜灯等方块实体内部状态、容器交互、红石比较器输出与 `useItemOn` 尚未全量实现。
-- **特殊放置、工具、战利品、音效与火焰蔓延**：`getStateForPlacement`、破坏工具/掉落战利品表、方块音效/粒子、火焰蔓延、液体混合与跨维度机制待逐项对齐 26.1 源码与服务端差分。
+- **`Block::supported()` 行为审计标记**：全量光学状态已注册；在原有 167 个方块基础上，经对齐双层台阶不可含水及建筑方块（台阶 62、楼梯 58、墙 26、栅栏 13、栅栏门 12、柱状/链 66、栏杆/玻璃板 26、带釉陶瓦 16、染色玻璃/遮光玻璃 17、混凝土 16、陶瓦 16、铜格栅 8、苔藓地毯及已审计常规建筑块）特殊放置与形状更新规则后，目前共 **633 个**方块为 `true`；其余 **535 个**方块的 `Block::supported()` 仍保持 `false`。
+  - 计数口径：直接统计 `src/generated/blocks_registry.inc` 中每条 `BlockMetadata` 的第 4 个字段（`supported`）。旧的「547 / 621」已过期。
+  - `supported` 的语义是**存盘 / 放置 / 网络接受**的准入门槛（`src/world/chunk/terrain_codec.cpp:79`、`src/world/level/chunk_manager/residency_persistence.cpp:163`、`src/network/session_world_interaction.cpp:390`），**不是「行为已实现」标记**；许多 `supported=false` 的方块已有部分实现。
+  - `scripts/generate_blocks_data.py` 曾漏登记 23 个早期手工标记的方块（`furnace`/`blast_furnace`/`smoker`/`brewing_stand`/`enchanting_table`/`frosted_ice` + 17 个 `shulker_box`）；重跑生成器会让它们退回 `supported=false`，使已存盘区块在 `terrain_codec.cpp:79` 被拒绝读入。该缺口已在 Batch 5 补进 `SUPPORTED_BLOCKS`，重跑后 `blocks_registry.inc` **逐字节未变**（超集校验 PASS）。
+- **逐方块 `randomTick()` 行为**：全量状态已完成 `isRandomlyTicking()` 声明；现已实现草方块/菌丝/菌岩、`LavaFluid` 火蔓延、铜全系列氧化、紫水晶母岩、蘑菇、藤蔓、滴水石柱、海带/洞穴藤蔓/垂泪藤/缠怨藤、竹子/竹笋、可可果/甘蔗/仙人掌/甜浆果/下界疣、作物/瓜茎、红石矿（灭灯）、雪层（光照 ≤ 11）、冰/霜冰、干涸恶魂（计划刻调度）及近水耕地湿润等。
+  - **已核实为已实现**（曾在此处误列为未完成）：
+    - **树苗 / 红树胎生苗成树**：`TreeGrower` 完整实现 10 种树 + 2×2 巨型树（`src/world/levelgen/tree_feature.cpp:1883-2146`），随机刻入口 `src/world/block/random_tick.cpp:191-210`，骨粉入口 `src/world/block/interaction_behaviours.cpp`。
+    - **干耕地缺水干涸**：`src/world/block/random_tick.cpp:935-961` 含 `isRainingAt` 降水分支，依赖 `src/world/level/weather.cpp:254-264`（`precipitationAt`）与 `src/world/level/world_tick.cpp:402-419`（`getBiome`），二者均已实现。
+    - **掉落（含树叶 / 作物）**：战利品表完备——`assets/loot26_1/blocks/` 共 1085 张方块表，求值入口 `src/world/loot/loot_table.cpp:2066-2129`。
+  - **仍未完成**：
+    - **树叶自然衰减**：`LeavesBlock.updateShape → scheduleTick(1) → tick → updateDistance` 这条传播链完全未实现（`grep -rn '"distance"' src/` 无输出；`isLeaves()` 在 `src/world/block/` 下只有 `random_tick.cpp:1583` 一处消费），因此**树叶不会因失去原木而衰减**；只有世界生成时已写成 `distance=7` 的树叶会被 `randomTick` 移除。
+    - `turtle_egg` 孵化（阻塞于 Turtle 实体与 `EnvironmentAttributes`）；`nether_portal` 的 `getStateForPlacement`（粒子属表现层）；`open_eyeblossom`/`closed_eyeblossom` 昼夜切换（阻塞于 `EnvironmentAttributes` 通用查询未建）。
+- **方块实体与交互逻辑**：`BlockEntityType` 已由 Batch 4 从 13 种扩到 **49 种**（`include/redstone/world/block/entity/block_entity.hpp`，`kTypeDescs` 50 项按协议顺序，`bindBlockEntityType` 覆盖全部 201 个带 `has_block_entity` 标记的方块）。
+  - **已实现业务逻辑（13 种）**：`Piston`、`Chest`/`TrappedChest`、`Barrel`、`Dispenser`/`Dropper`、`Hopper`、`Comparator`、`ShulkerBox`、`BrewingStand`、`Furnace`/`BlastFurnace`/`Smoker`（以上为 Batch 4 前既有）；Batch 5 补齐 `Sign`/`HangingSign`、`Banner`、`Skull`、`Bed`、`Lectern`、`Jukebox`、`DecoratedPot`、`ChiseledBookshelf`、`CopperGolemStatue`，以及部分实现的 `Campfire`、`Beehive`、`Shelf`、`Brushable`。实现集中在 `src/world/block/entity/storage_entities.cpp` 与 `containers.cpp`。
+  - **仅 NBT 骨架（36 种）**：`crafter`、`trial_spawner`、`vault`、`sculk_sensor`/`sculk_shrieker`/`sculk_catalyst`、`command_block`、`structure_block`、`jigsaw`、`beacon`、`conduit`、`end_portal`、`enchanting_table`、`creaking_heart`、`daylight_detector` 等，能创建并能无损往返 NBT，但**无 tick / 菜单 / 比较器信号 / 掉落 / 协议同步**。
+  - **仍未实现**：协议同步 `buildUpdateTag`（只有 Piston 有，其余全部保持 `nullptr`）；`campfire` 烹饪循环（阻塞于 `CampfireCookingRecipe` 未建模）；`beehive` 取蜜 / 剪蜜脾（阻塞于 Bee 实体）；`shelf` 通电整排交换、`brushable` 刷扫（阻塞于 `BrushItem.useOn`）。
+- **特殊放置、工具、战利品、音效与火焰蔓延**：
+  - **已实现**：`getStateForPlacement`（台阶 / 楼梯 / 墙 / 栅栏 / 栅栏门 / 箱子 / 铁轨 / 告示牌朝向等，见 `src/world/block/interaction_behaviours.cpp`）；破坏工具限制（`src/world/loot/requires_correct_tool.inc` 395 项 + `src/world/entity/entity_base.cpp:49-77`）；战利品表（`assets/loot26_1/blocks/` 1085 张 + `src/world/loot/loot_table.cpp:2066-2129`）；方块经验 `spawnAfterBreak`（`src/world/block/block_drops.cpp`）；火焰蔓延可燃表 207 项与 `FireBlock.bootStrap` 逐条一致（`src/world/block/random_tick.cpp:1339-1555`）；`rotate`/`mirror` 公共接口（`src/world/block/block_transform.cpp`）。
+  - **仍未实现**：方块音效 / 粒子 / `levelEvent`（零实现）；玩家桶交互与实体推流。
 
 ---
 

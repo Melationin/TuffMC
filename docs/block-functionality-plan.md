@@ -93,3 +93,21 @@
 - 26.1 键名 / Tag 类型 / DataVersion 4786 不变
 - 不得破坏 `compoundOrder` 保序
 - 新增 BE 类型必须同步 `terrain_codec.cpp`，否则含未知 BE 的区块会被整块拒绝加载
+
+## 批次文档索引
+
+每批一个子智能体，完成后独立提交并跑全量 CTest。
+
+| 批次 | commit | 交付文档 | 测试数 |
+|---|---|---|---|
+| Batch 1 | `ed87e9a` | [batch1-infrastructure.md](batch1-infrastructure.md) | 95 |
+| Batch 2 | `1caaa16` | [batch2-bonemeal-collision.md](batch2-bonemeal-collision.md) | 97 |
+| Batch 3 | `3851698` | [batch3-tick-random-and-bindings.md](batch3-tick-random-and-bindings.md) | 98 |
+| Batch 4 | `73e077d` | [batch4-block-entity-registry.md](batch4-block-entity-registry.md) | 99 |
+| Batch 5 | `5e2c406` | [batch5-storage-block-entities.md](batch5-storage-block-entities.md) | 100 |
+
+### 与本文开头「现状校正」相关的事实
+
+- `Block::supported()` 为 **633 true / 535 false**（统计 `src/generated/blocks_registry.inc`），不是 547/621。
+- 树苗成树、耕地降水分支、战利品表**均已实现**；此前的「未实现」记录有误，已在 `BLOCK_TODO.md` 与 `docs/compatibility.md` 修正。
+- 树叶**自然衰减**确实未实现：缺 `updateShape -> scheduleTick(1) -> tick -> updateDistance` 整条链。
