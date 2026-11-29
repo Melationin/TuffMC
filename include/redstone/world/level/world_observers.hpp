@@ -13,6 +13,8 @@ namespace redstone {
 
 struct BlockEntity;
 class Entity;
+enum class GameEventId : std::uint8_t;
+struct GameEventContext;
 struct LightChunkSnapshot;
 class World;
 
@@ -24,6 +26,8 @@ struct WorldObservers {
   // `FallingBlockEntity` 在成功落地并放置方块后、销毁自身之前向追踪者发送的即时位置/状态修正通知。
   std::function<void(int, Pos, const BlockState &)> fallingBlockLandObserver;
   std::function<void(const BlockEvent &)> blockEventObserver;
+  std::function<void(GameEventId, Vec3, const GameEventContext &)>
+      gameEventObserver;
   // 在完整光照批次发布到主线程之后、且 `ChunkHolder.broadcastChanges` 排空普通方块更新之前执行。
   std::function<void(std::shared_ptr<const LightChunkSnapshot>)>
       lightPublicationObserver;

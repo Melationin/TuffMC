@@ -1,6 +1,7 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "redstone/world/item/item.hpp"
+#include "redstone/world/item/item_tags.hpp"
 #include "redstone/world/level/world_observers.hpp"
 
 #include <algorithm>
@@ -58,6 +59,12 @@ bool ItemEntity::fireImmune() const {
   if (const Item *it = item.item(); it && it->fireResistant())
     return true;
   return Entity::fireImmune();
+}
+
+bool ItemEntity::dampensVibrations() const {
+  if (item.empty())
+    return false;
+  return itemHasTag(item.id(), "minecraft:dampens_vibrations").value_or(false);
 }
 
 bool ItemEntity::hurt(World &, DamageKind kind, float damage) {

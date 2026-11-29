@@ -6,6 +6,7 @@
 // S-4：World 的 naturalSpawnScratch_ 是指向未完整类型的 unique_ptr，
 // 析构函数在本编译单元定义，因此必须在这里看到完整定义。
 #include "redstone/world/level/spawning/natural_spawner.hpp"
+#include "redstone/world/level/gameevent/game_event.hpp"
 #include "redstone/world/level/world_observers.hpp"
 #include "redstone/world/loot/loot_table_registry.hpp"
 #include "redstone/world/loot/random_sequences.hpp"
@@ -90,7 +91,8 @@ World::World(int minY, int maxY, int maxNeighborUpdates)
       blockEventQueue_(std::make_unique<BlockEventQueue>()),
       neighborUpdater_(makeNeighborUpdater(maxNeighborUpdates)),
       diagnostics_(std::make_unique<WorldDiagnostics>()),
-      blockEntityTickers_(std::make_unique<BlockEntityTickManager>()) {
+      blockEntityTickers_(std::make_unique<BlockEntityTickManager>()),
+      gameEventDispatcher_(makeGameEventDispatcher()) {
   // Chunk section storage is a fixed inline array; reject a taller dimension
   // instead of silently truncating sections or indexing out of bounds.
   if (sectionCount() > kSectionCapacity)
@@ -308,6 +310,7 @@ World::World(World &&other) noexcept
       neighborUpdater_(std::move(other.neighborUpdater_)),
       diagnostics_(std::move(other.diagnostics_)),
       blockEntityTickers_(std::move(other.blockEntityTickers_)),
+      gameEventDispatcher_(std::move(other.gameEventDispatcher_)),
       explosionWorkspace_(std::move(other.explosionWorkspace_)) {
   if (chunkMap_)
     chunkMap_->rebindWorld(this);
@@ -834,6 +837,8 @@ void World::unloadChunk(int x, int z) {
   blockReadCache_.sectionIndex = -1;
   bool wasLoaded = false;
   chunkMap_->unloadWorldChunk(x, z, wasLoaded);
+  if (gameEventDispatcher_)
+    gameEventDispatcher_->clearChunkListeners(x, z);
   if (lightService_) {
     flushPendingLightCells();
     // The lifecycle tombstone invalidates both full snapshots and queued owned

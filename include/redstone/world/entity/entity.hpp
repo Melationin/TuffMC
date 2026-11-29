@@ -378,6 +378,7 @@ public:
   void setShiftKeyDown(bool value) { setSharedFlag(kFlagShiftKeyDown, value); }
   virtual bool isCrouching() const { return pose() == Pose::Crouching; }
   virtual bool isDiscrete() const { return isCrouching(); }
+  virtual bool dampensVibrations() const { return false; }
   bool isSprinting() const { return getSharedFlag(kFlagSprinting); }
   virtual void setSprinting(bool value) { setSharedFlag(kFlagSprinting, value); }
   bool isSwimming() const { return getSharedFlag(kFlagSwimming); }

@@ -17,6 +17,9 @@ namespace redstone {
 struct BlockEntityTickManager;
 struct DamageSource;
 struct ExplosionWorkspace;
+class GameEventDispatcher;
+enum class GameEventId : std::uint8_t;
+struct GameEventContext;
 class LootTableRegistry;
 struct NeighborUpdater;
 class PeriodicCleanupManager;
@@ -247,6 +250,16 @@ public:
   void blockEvent(Pos pos, const BlockRef &block, int type, int data);
   std::size_t blockEventCount() const;
   std::vector<BlockEvent> pendingBlockEvents() const;
+  GameEventDispatcher &gameEventDispatcher() noexcept {
+    return *gameEventDispatcher_;
+  }
+  const GameEventDispatcher &gameEventDispatcher() const noexcept {
+    return *gameEventDispatcher_;
+  }
+  void gameEvent(GameEventId event, Vec3 pos);
+  void gameEvent(GameEventId event, Vec3 pos, const GameEventContext &ctx);
+  void gameEvent(GameEventId event, Pos pos);
+  void gameEvent(GameEventId event, Pos pos, const GameEventContext &ctx);
   int getDirectSignal(Pos pos, Direction direction) const;
   int getDirectSignalTo(Pos pos) const;
   int getControlInputSignal(Pos pos, Direction direction, bool diodesOnly) const;
@@ -942,6 +955,14 @@ private:
 
   std::unique_ptr<WorldDiagnostics> diagnostics_;
   std::unique_ptr<BlockEntityTickManager> blockEntityTickers_;
+
+  struct GameEventDispatcherDeleter {
+    void operator()(GameEventDispatcher *p) const noexcept;
+  };
+  static std::unique_ptr<GameEventDispatcher, GameEventDispatcherDeleter>
+  makeGameEventDispatcher();
+  std::unique_ptr<GameEventDispatcher, GameEventDispatcherDeleter>
+      gameEventDispatcher_;
 
   struct ExplosionWorkspaceDeleter {
     void operator()(ExplosionWorkspace *p) const noexcept;
