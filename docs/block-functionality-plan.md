@@ -55,8 +55,10 @@
 ### Batch 4 — M2 BlockEntity 框架扩容（最高风险，单独一批）
 - `BlockEntityType` 枚举 + `kTypeDescs` + `bindBlockEntityType` 扩到 49 种
 
-### Batch 5 — M2 纯存储型 BlockEntity
-告示牌(48)、旗帜(32)、头颅(14)、床(16)、营火、蜂巢、讲台、唱片机、饰纹陶罐、铜傀儡雕像
+### Batch 5 — M2 纯存储型 BlockEntity ✅ 已完成
+告示牌(48)、旗帜(32)、头颅(14)、床(16)、营火、蜂巢、讲台、唱片机、饰纹陶罐、
+雕纹书架、书架、可疑方块、铜傀儡雕像 — 共 13 种，
+见 `docs/batch5-storage-block-entities.md`。
 
 ### Batch 6 — M5 GameEvent 核心 + 接线
 - `GameEvent` 注册表 + Dispatcher（需新增 probe 导出）

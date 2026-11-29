@@ -1,6 +1,7 @@
 #include "redstone/world/chunk/terrain_codec.hpp"
 #include "redstone/world/block/entity/block_entity.hpp"
 #include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/block/entity/storage_entities.hpp"
 #include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/item/item.hpp"
 
@@ -691,16 +692,28 @@ void testUnifiedBlockEntitiesCodec() {
                       ->text == "minecraft:zombie",
           "mob_spawner nested NBT round-trips through the Batch 4 skeleton");
 
-  auto loadedSign = blockEntityCast<SkeletonBlockEntity>(
-      loadBlockEntityFromNbt(decoded.blockEntities[7], Blocks::OAK_SIGN.defaultState()));
+  // Batch 5：`minecraft:sign` 已是强类型 `SignBlockEntity`。夹具里的 `front_text` 只有
+  // 2 行 messages，而 26.1 的 `SignText.LINES_CODEC` 用 `Util.fixedSize(input, 4)`
+  // 强制恰好 4 行 —— 原版会因此让整个 Codec 失败并丢弃该方块实体。
+  // 本实现的策略是「不丢数据」：形状不合法的 `front_text` 整棵存进 `rawFallback`，
+  // 写盘时原样回写。所以这里断言的是**原样保留**，而不是被"修补"成 4 行。
+  auto loadedSign = blockEntityCast<SignBlockEntity>(
+      loadBlockEntityFromNbt(decoded.blockEntities[7],
+                             Blocks::OAK_SIGN.defaultState()));
   require(loadedSign && loadedSign->type == BlockEntityType::Sign &&
-              skeletonBlockEntityField(*loadedSign, "is_waxed") &&
-              skeletonBlockEntityField(*loadedSign, "is_waxed")->number == 1 &&
-              skeletonBlockEntityField(*loadedSign, "front_text") &&
-              skeletonBlockEntityField(*loadedSign, "front_text")
-                      ->get("messages")
-                      ->list.size() == 2,
-          "sign nested NBT round-trips through the Batch 4 skeleton");
+              loadedSign->isWaxed &&
+              loadedSign->frontText.rawFallback &&
+              loadedSign->frontText.rawFallback->get("messages") &&
+              loadedSign->frontText.rawFallback->get("messages")->list.size() == 2,
+          "sign NBT round-trips (malformed front_text kept verbatim)");
+  // 写回时 `is_waxed` 与原始 `front_text` 一个字节都不变。
+  const nbt::Tag resavedSign = saveBlockEntityWithId(*loadedSign);
+  require(resavedSign.get("is_waxed") &&
+              resavedSign.get("is_waxed")->number == 1 &&
+              resavedSign.get("front_text") &&
+              resavedSign.get("front_text")->get("messages") &&
+              resavedSign.get("front_text")->get("messages")->list.size() == 2,
+          "sign malformed front_text is re-emitted verbatim");
 
   // Malformed entries lacking id/x/y/z must be rejected as Corrupt.
   nbt::RootTag missingCoordRoot = root;

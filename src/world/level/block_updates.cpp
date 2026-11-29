@@ -665,10 +665,30 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
     // requests a fresh tick too; the sink's (pos, fluid) dedupe then decides.
     if (!state.isAir())
       state.block().onPlace(*this, p, state, old, (flags & 64) != 0);
-  } else {
-    if (blockEntityTypeDesc(blockEntityTypeForBlock(state)).autoEnsureOnPlace()) {
-      ensureBlockEntity(p, state);
+  }
+  // LevelChunk.java:344-356: 只要新状态带方块实体，原版就无条件创建
+  // (if (state.hasBlockEntity()) { ... newBlockEntity ... })，与 flags 无关。
+  // 这里按 AutoEnsureOnPlace 门控（Unknown 与未实现的类型不建空壳），
+  // 并且只在「当前还没有同类型存活实体」时创建：既有容器族在自己的 onPlace
+  // 里已经建过 BE（chestOnPlace / furnaceOnPlace / hopperOnPlace ...），
+  // 重复走 ensureBlockEntity 的「已存在」分支会再次触发 onBlockStateUpdated
+  // （漏斗会重新注册 ticker），那样会动到既有更新顺序，因此必须跳过。
+  const BlockEntityType stateBeType = blockEntityTypeForBlock(state);
+  if (blockEntityTypeDesc(stateBeType).autoEnsureOnPlace()) {
+    bool alreadyPresent = false;
+    if (p.y >= minY_ && p.y < maxY_) {
+      Chunk *beChunk = findChunkForBlockEntity(chunkIndex(p.x), chunkIndex(p.z));
+      if (beChunk && !beChunk->blockEntities.empty()) {
+        auto beIt = beChunk->blockEntities.find(p);
+        if (beIt != beChunk->blockEntities.end() && beIt->second &&
+            !beIt->second->removed && beIt->second->type == stateBeType) {
+          alreadyPresent = true;
+          beIt->second->cachedState = state;
+        }
+      }
     }
+    if (!alreadyPresent)
+      ensureBlockEntity(p, state);
   }
   if (old != state)
     wakeHopperBlockWatchers(p);

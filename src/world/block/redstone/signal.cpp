@@ -273,13 +273,17 @@ void bindRedstoneBehaviours(Block &block) {
     s.getAnalogOutputSignal = &candleCakeAnalogOutput;
   }
   // 仍缺方块实体支撑的模拟输出（原版逐条对照）：
-  //   - `LecternBlock`：`LecternBlockEntity.getRedstoneSignal`（Batch 5）
-  //   - `JukeboxBlock`：`JukeboxBlockEntity.getComparatorOutput`（Batch 5）
-  //   - `ChiseledBookShelfBlock`：`ChiseledBookShelfBlockEntity.getLastInteractedSlot`（Batch 9）
-  //   - `DecoratedPotBlock`：容器信号，需 `DecoratedPotBlockEntity`（Batch 5/9）
   //   - `CrafterBlock`：`CrafterBlockEntity.getRedstoneSignal`（Batch 9）
-  // 这些方块当前 `hasAnalogOutputSignal()` 返回 false，比较器读取为 0；
-  // TODO 在上述方块实体建模后按各自公式接线。
+  // 该方块当前 `hasAnalogOutputSignal()` 返回 false，比较器读取为 0。
+
+  // Batch 5：讲台 / 唱片机 / 雕纹书架 / 饰纹陶罐。
+  // 这四种方块在上面的 if/else 链里没有命中任何分支（它们都不是 `isContainerBlockEntityType`），
+  // 因此放在最后补齐不会覆盖既有绑定。各自的公式逐条对照：
+  //   lectern            → `LecternBlockEntity.getRedstoneSignal()`（scroll 进度 0..14 + 有无书）
+  //   jukebox            → `JukeboxBlockEntity.getComparatorOutput()`（歌曲注册表项）
+  //   chiseled_bookshelf → `getLastInteractedSlot() + 1`
+  //   decorated_pot      → `AbstractContainerMenu.getRedstoneSignalFromBlockEntity`
+  detail::bindStorageAnalogOutput(block);
 }
 } // namespace detail
 

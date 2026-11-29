@@ -194,3 +194,61 @@
   - 既有 97 个测试的断言**一个都没有修改**。
 - 明确没做：见 `docs/batch3-tick-random-and-bindings.md` 的「明确没做的事」；
   未运行真实 26.1 服务端差分测试，结论属于「源码对照 + C++ CTest 回归」。
+
+## Batch 5 — 纯存储型 BlockEntity 的业务逻辑（block-functionality 分支）
+
+- 范围：Batch 4 的 36 个骨架子集中，13 种「纯存储型」BE 从 `SkeletonBlockEntity`
+  改成真实结构体并补业务逻辑：`sign`/`hanging_sign`、`banner`、`skull`、`bed`、
+  `campfire`、`beehive`、`lectern`、`jukebox`、`decorated_pot`、
+  `chiseled_bookshelf`、`shelf`、`brushable_block`、`copper_golem_statue`。
+- 源码依据（逐行对照 26.1）：`world/level/block/entity/{SignBlockEntity,SignText,
+  BannerBlockEntity,BannerPatternLayers,SkullBlockEntity,BedBlockEntity,
+  CampfireBlockEntity,BeehiveBlockEntity,LecternBlockEntity,JukeboxBlockEntity,
+  JukeboxSongPlayer,DecoratedPotBlockEntity,PotDecorations,
+  ChiseledBookShelfBlockEntity,ShelfBlockEntity,BrushableBlockEntity,
+  CopperGolemStatueBlockEntity}.java`、`world/item/{SignApplicator,DyeItem,
+  GlowInkSacItem,InkSacItem,JukeboxSongs}.java`、`world/ContainerHelper.java`、
+  `world/RandomizableContainer.java`、`world/inventory/AbstractContainerMenu.java`、
+  `world/level/block/SelectableSlotContainer.java`、
+  `world/ticks/ContainerSingleItem.java`、以及对应 `block/*.java`。
+- 新增文件：
+  - `include/redstone/world/block/entity/storage_entities.hpp`（476）
+  - `src/world/block/entity/storage_entities.cpp`（1976）
+  - `src/world/block/entity/storage_entities_detail.hpp`（109，描述表函数指针声明）
+  - `tests/storage_block_entities_tests.cpp`（1627）
+  - `docs/batch5-storage-block-entities.md`（446）
+- 修改文件：`block_entity.cpp`（13 条描述符 + `bed` 键表改正 + `isSkeletonType` 36→22）、
+  `block_updates.cpp`（BE 创建改为无条件）、`block.hpp`（2 个 friend）、
+  `interaction_behaviours.cpp`、`redstone/signal.cpp`、
+  `scripts/generate_blocks_data.py`（补 `SUPPORTED_BLOCKS` 23 个漏项）、`CMakeLists.txt`。
+- 关键结论：
+  - **`bed` 的 `color` 键：原版不写**。`BedBlockEntity.java` 全文 28 行没有任何
+    `saveAdditional`/`loadAdditional`，颜色是 `final` 成员由方块类型推导。
+    Batch 4 登记为已知键会让外部写入的 `color` 被静默吞掉，本批次改正为空表。
+  - **`AutoEnsureOnPlace` 打开**，同时修正了原版对照发现的问题：26.1 的
+    `LevelChunk.setBlockState` 在 `state.hasBlockEntity()` 时**无条件**建 BE，
+    与 `flags & 512` 无关（512 只管 `onPlace`）。Batch 4 把它放在 `else` 分支是错的。
+    修正后对 `safesave_order_parity` 与 `storage` 零影响（实测 3/3 通过）：
+    probe 只用无 BE 的方块；容器族走「已存在 → 跳过」路径，不动更新顺序。
+  - **`supported` 零变更**（633 → 633）。generator 的 23 个漏项（furnace 族 3 +
+    brewing_stand + enchanting_table + frosted_ice + 17 个 shulker_box）已补进
+    `SUPPORTED_BLOCKS`，重跑后 `blocks_registry.inc` **逐字节未变**，超集校验
+    `LOST = 0`。没有把任何新方块翻成 `supported = true`——它们的方块级行为
+    （`canSurvive`/`updateShape`/音效/协议同步）并不完整，翻转即等于"用简化实现冒充完成"。
+  - **`buildUpdateTag` 一律不做**（13 种全部 `nullptr`），并在测试里加显式断言防止后人悄悄打开。
+  - 新增 4 个 `getAnalogOutputSignal`（讲台/唱片机/雕纹书架/饰纹陶罐），
+    没有重复 Batch 1 已做的 furnace 族/铜傀儡雕像/蜡烛蛋糕。
+  - `jukebox` 的 song player 状态被正确建模为独立于唱片槽位的 `songActive`：
+    `ticks_since_song_started` 只在 `song != null` 时写盘，载入时已播完则
+    `setSongWithoutPlaying` 不生效（`isPlaying()` 为 false）。
+- 留 TODO 的部分（均有明确阻塞点，见 docs D5）：`campfire` 的 `cookTick`/`placeFood`
+  （`CampfireCookingRecipe` 未建模且 `recipe.cpp` 是红线）、`beehive` 取蜜/剪蜜脾
+  （需 Bee 实体）、`shelf` 通电整排交换（`BlockUseContext` 无背包句柄）、
+  `brushable_block` 刷子交互（`BrushItem.useOn` 未就绪）、告示牌编辑界面/讲台菜单
+  （网络层界面包）、`ResolvableProfile` 强类型化、CopperGolem 实体。
+- 构建与测试：
+  - `ninja -C build`：0 error、0 新增 warning。
+  - `ctest --test-dir build --output-on-failure -j8`：**100/100 通过**
+    （原 99 + 新增 `storage_block_entities`）。
+- 明确没做：见 `docs/batch5-storage-block-entities.md` 的 D13；未运行真实 26.1
+  服务端差分测试，结论属于「源码逐行对照 + C++ CTest 回归」。

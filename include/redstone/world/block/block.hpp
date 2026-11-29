@@ -105,6 +105,8 @@ void bindEntityBlockBehaviours(Block &block);
 void bindInteractionBehaviours(Block &block);
 void bindBlockDropsBehaviours(Block &block);
 void bindBlockTransformOverrides(Block &block);
+void bindStorageBlockInteractions(Block &block);
+void bindStorageAnalogOutput(Block &block);
 std::uint32_t internState(const Block *block);
 struct Tables;
 Tables &tables();
@@ -762,6 +764,11 @@ private:
   friend void detail::bindRedstoneBehaviours(Block &block);
   friend void detail::bindEntityBlockBehaviours(Block &block);
   friend void detail::bindInteractionBehaviours(Block &block);
+  // Batch 5：13 种「存储型」方块实体所在方块的交互与模拟输出绑定。
+  // 定义在 src/world/block/entity/storage_entities.cpp（不放进 interaction_behaviours.cpp，
+  // 以免该文件被迫依赖 world/item/item_tags.hpp 与整套方块实体头文件）。
+  friend void detail::bindStorageBlockInteractions(Block &block);
+  friend void detail::bindStorageAnalogOutput(Block &block);
   friend void detail::bindBlockDropsBehaviours(Block &block);
   friend void detail::bindBlockTransformOverrides(Block &block);
   std::string name_;

@@ -1,5 +1,6 @@
 #include "redstone/world/block/entity/block_entity.hpp"
 #include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/block/entity/storage_entities.hpp"
 #include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/level/world.hpp"
@@ -244,31 +245,48 @@ void testKnownFieldsRoundTripLosslessly() {
     tag.compound.emplace("front_text", std::move(front));
     tag.compoundOrder.push_back("front_text");
 
-    auto be = blockEntityCast<SkeletonBlockEntity>(
+    // Batch 5：`sign` 已是强类型 `SignBlockEntity`，`front_text` 由
+    // `SignTextData` 解析（messages / filtered_messages / color / has_glowing_text），
+    // 不再是骨架的原始 Tag 槽位。
+    auto be = blockEntityCast<SignBlockEntity>(
         loadBlockEntityFromNbt(tag, signState));
     assert(be != nullptr && be->type == BlockEntityType::Sign);
-    const nbt::Tag *waxedOut = skeletonBlockEntityField(*be, "is_waxed");
-    assert(waxedOut && waxedOut->type == 1 && waxedOut->number == 1);
-    const nbt::Tag *frontOut = skeletonBlockEntityField(*be, "front_text");
-    assert(frontOut && frontOut->type == 10);
-    assert(frontOut->compoundOrder ==
-           (std::vector<std::string>{"has_glowing_text", "color", "messages"}));
-    assert(frontOut->get("messages")->listElementType == 8);
-    assert(frontOut->get("messages")->list.size() == 4);
-    assert(frontOut->get("messages")->list[0].text == "Line 1");
+    assert(be->isWaxed);
+    assert(be->frontText.present);
+    assert(be->frontText.messages.size() == 4);
+    assert(be->frontText.messages[0].type == 8 &&
+           be->frontText.messages[0].text == "Line 1");
+    assert(be->frontText.messages[1].text == "Line 2");
+    assert(be->frontText.messages[2].text.empty());
+    assert(be->frontText.color == "black");
+    assert(be->frontText.hasExplicitColor);
+    assert(!be->frontText.hasGlowingText);
+    // 缺省 `back_text` 时用 `SignText::new()` 兜底（4 行空文本，不写盘）。
+    assert(be->backText.present && be->backText.messages.size() == 4);
+    assert(!be->backText.hasMessage());
 
     const nbt::Tag saved = saveBlockEntityWithId(*be);
     assert(saved.get("is_waxed") && saved.get("is_waxed")->number == 1);
     assert(saved.get("front_text"));
-    assert(nbtEqual(*saved.get("front_text"), *frontOut));
-    // compoundOrder 保序：已知字段没有走 extraNbt，因此输出键序是
-    // 「id / x / y / z 在前，已知字段按 knownNbtFields 顺序追加在后」——
-    // 与 Batch 4 之前容器族写入 Items 的规则完全一致。
-    // 已知字段按 `knownNbtFields` 的声明顺序追加在 id/x/y/z 之后
-    // （SignBlockEntity 的声明顺序是 front_text, back_text, is_waxed）。
+    // 保存顺序 = `SignBlockEntity.saveAdditional` 的声明顺序。
     assert(saved.compoundOrder == (std::vector<std::string>{
                                       "id", "x", "y", "z", "front_text",
-                                      "is_waxed"}));
+                                      "back_text", "is_waxed"}));
+    const nbt::Tag *frontTag = saved.get("front_text");
+    assert(frontTag->compoundOrder == (std::vector<std::string>{
+                                          "messages", "color",
+                                          "has_glowing_text"}));
+    assert(frontTag->get("messages")->listElementType == 8);
+    assert(frontTag->get("messages")->list.size() == 4);
+    assert(frontTag->get("messages")->list[0].text == "Line 1");
+    assert(frontTag->get("color")->text == "black");
+    assert(frontTag->get("has_glowing_text")->number == 0);
+    // 二次往返必须恒等。
+    auto reloaded = blockEntityCast<SignBlockEntity>(
+        loadBlockEntityFromNbt(saved, signState));
+    assert(reloaded != nullptr && reloaded->isWaxed);
+    assert(reloaded->frontText.messages[0].text == "Line 1");
+    assert(reloaded->frontText.color == "black");
 
     // 未建模字段（不是本类型的已知键）走 extraNbt，仍原样回写。
     nbt::Tag withExtra = tag;
@@ -276,7 +294,7 @@ void testKnownFieldsRoundTripLosslessly() {
     extra.type = 9;
     extra.listElementType = 0;
     withExtra.compound.emplace("SomeModdedField", std::move(extra));
-    auto extraBe = blockEntityCast<SkeletonBlockEntity>(
+    auto extraBe = blockEntityCast<SignBlockEntity>(
         loadBlockEntityFromNbt(withExtra, signState));
     assert(extraBe != nullptr);
     assert(extraBe->extraNbt != nullptr);
@@ -295,28 +313,53 @@ void testKnownFieldsRoundTripLosslessly() {
     patterns.listElementType = 10;
     tag.compoundOrder.push_back("patterns");
     tag.compound.emplace("patterns", std::move(patterns));
-    auto be = blockEntityCast<SkeletonBlockEntity>(
+    // Batch 5：`banner` 是强类型 `BannerBlockEntity`。空的 `patterns` 列表在
+    // `getPatterns()` 里就是「没有图层」，但**写盘时不再输出**——原版
+    // `saveAdditional` 用 `if (!patterns.equals(EMPTY))` 门控，空列表不写。
+    // 这是本批次与原版对齐的一处行为变化，因此这里断言"读进来为空、写出去没有键"。
+    auto be = blockEntityCast<BannerBlockEntity>(
         loadBlockEntityFromNbt(tag, bannerState));
     assert(be != nullptr && be->type == BlockEntityType::Banner);
-    const nbt::Tag *out = skeletonBlockEntityField(*be, "patterns");
-    assert(out && out->type == 9 && out->listElementType == 10 &&
-           out->list.empty());
+    assert(be->getPatterns().empty());
+    assert(be->patternsEmpty());
+    const nbt::Tag savedBanner = saveBlockEntityWithId(*be);
+    assert(savedBanner.get("patterns") == nullptr);
+    assert(savedBanner.get("CustomName") == nullptr);
   }
 
   {
     // 床：原版 BedBlockEntity 没有 saveAdditional，颜色来自 BedBlock.getColor()，
     // 因此 NBT 里**没有** color 键。这里断言"没有"这个事实，防止后人凭想象补一个。
     nbt::Tag tag = makeTag("minecraft:bed");
-    auto be = blockEntityCast<SkeletonBlockEntity>(
+    auto be = blockEntityCast<BedBlockEntity>(
         loadBlockEntityFromNbt(tag, bedState));
     assert(be != nullptr && be->type == BlockEntityType::Bed);
+    // Batch 5 核实结论：`BedBlockEntity` **没有** saveAdditional/loadAdditional 覆写，
+    // 颜色是 `final DyeColor color` 由方块类型推导，NBT 里没有 `color` 键。
+    // Batch 4 曾把 `color` 登记成"已知键"，那会让外部写入的 `color` 被静默吞掉；
+    // 本批次已把 knownNbtFields 改为空表，`color` 现在走 extraNbt 无损保留。
     const BlockEntityTypeDesc &desc =
         blockEntityTypeDesc(BlockEntityType::Bed);
-    assert(desc.knownNbtFields.size() == 1);
-    assert(desc.knownNbtFields[0] == "color");
+    assert(desc.knownNbtFields.empty());
     assert(skeletonBlockEntityField(*be, "color") == nullptr);
     const nbt::Tag saved = saveBlockEntityWithId(*be);
     assert(saved.get("color") == nullptr);
+    // 颜色来自方块类型：`red_bed` → `red`。
+    assert(be->getColor() == "red");
+
+    // 外部写入的 `color` 不再被吞掉，而是进 extraNbt 并原样回写。
+    nbt::Tag withColor = makeTag("minecraft:bed");
+    nbt::Tag color;
+    color.type = 8;
+    color.text = "lime";
+    withColor.compoundOrder.push_back("color");
+    withColor.compound.emplace("color", std::move(color));
+    auto colored = blockEntityCast<BedBlockEntity>(
+        loadBlockEntityFromNbt(withColor, bedState));
+    assert(colored != nullptr && colored->extraNbt != nullptr);
+    assert(colored->extraNbt->get("color")->text == "lime");
+    const nbt::Tag colorSaved = saveBlockEntityWithId(*colored);
+    assert(colorSaved.get("color") && colorSaved.get("color")->text == "lime");
   }
 }
 

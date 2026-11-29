@@ -1,6 +1,8 @@
 #include "redstone/world/block/entity/block_entity.hpp"
 #include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/block/entity/storage_entities.hpp"
+#include "storage_entities_detail.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/level/block_entity_tickers.hpp"
 #include "redstone/world/level/world.hpp"
@@ -190,10 +192,13 @@ constexpr std::array<std::string_view, 2> kBannerNbtFields{"patterns",
 // SkullBlockEntity.java：storeNullable(profile / note_block_sound / custom_name)。
 constexpr std::array<std::string_view, 3> kSkullNbtFields{
     "profile", "note_block_sound", "custom_name"};
-// BedBlockEntity.java 没有任何 saveAdditional/loadAdditional 覆写：颜色由 `BedBlock.getColor()`
-// 从方块实例推导，NBT 里没有 `color` 键。但 `color` 仍登记为已知键，这样外部写入的
-// `color`（例如导出的结构或第三方数据）不会被塞进 extraNbt 后与方块状态产生歧义。
-constexpr std::array<std::string_view, 1> kBedNbtFields{"color"};
+// BedBlockEntity.java 逐行核实结论：**没有任何** saveAdditional/loadAdditional 覆写，
+// 颜色是 `private final DyeColor color`，由构造期的 `((BedBlock)blockState.getBlock())
+// .getColor()` 推导。因此原版 NBT 里**不存在** `color` 键。
+// Batch 4 曾把 `color` 登记为已知键，这是错的：登记成"已知键"会让外部写入的 `color`
+// 既不进 extraNbt、也不被任何成员消费，等于静默吞掉一个字段。Batch 5 已改正为空表：
+// `color` 现在会像任何未建模字段一样进 `extraNbt` 并原样回写。
+constexpr std::array<std::string_view, 0> kBedNbtFields{};
 // CampfireBlockEntity.java：saveAllItems(..., true) + CookingTimes + CookingTotalTimes。
 constexpr std::array<std::string_view, 3> kCampfireNbtFields{
     "Items", "CookingTimes", "CookingTotalTimes"};
@@ -889,6 +894,44 @@ constexpr BlockEntityTypeDesc makeSkeletonDesc(
   };
 }
 
+// Batch 5「存储型」方块实体描述表条目工厂。
+//
+// 与 `makeSkeletonDesc` 的差别：
+//   * `create` 指向真实结构体（`SignBlockEntity` / `CampfireBlockEntity` ...），
+//   * `saveAdditional` / `loadAdditional` 是逐条对照 Java 的实现（不再整棵 Tag 往返），
+//   * 打开 `AutoEnsureOnPlace`（放置方块即建 BE），
+//   * 可选地绑定 `preRemoveSideEffects` / `analogOutput` / `tickServer`。
+//
+// `buildUpdateTag` 保持 `nullptr`：本批次不做协议同步（见
+// docs/batch5-storage-block-entities.md）。
+constexpr BlockEntityTypeDesc makeStorageDesc(
+    BlockEntityType type, std::string_view id,
+    std::span<const std::string_view> knownNbtFields,
+    BlockEntityTypeDesc::CreateFn create,
+    BlockEntityTypeDesc::SaveAdditionalFn save,
+    BlockEntityTypeDesc::LoadAdditionalFn load,
+    BlockEntityTypeDesc::PreRemoveSideEffectsFn preRemove = nullptr,
+    BlockEntityTypeDesc::AnalogOutputFn analogOutput = nullptr,
+    BlockEntityTypeDesc::TickServerFn tickServer = nullptr,
+    bool needsGenericTicker = false) {
+  BlockEntityTypeDesc desc{};
+  desc.type = type;
+  desc.id = id;
+  desc.flags = blockEntityFlag(BlockEntityFlags::AutoEnsureOnPlace);
+  if (needsGenericTicker)
+    desc.flags |= blockEntityFlag(BlockEntityFlags::HasGenericTicker);
+  desc.create = create;
+  desc.saveAdditional = save;
+  desc.loadAdditional = load;
+  desc.preRemoveSideEffects = preRemove;
+  desc.buildUpdateTag = nullptr;
+  desc.analogOutput = analogOutput;
+  desc.tickServer = tickServer;
+  desc.notifyMutation = &defaultNotifyMutation;
+  desc.knownNbtFields = knownNbtFields;
+  return desc;
+}
+
 // ---------------------------------------------------------------------------
 // Static descriptor table indexed by uint8_t(BlockEntityType)
 // ---------------------------------------------------------------------------
@@ -921,8 +964,15 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
     makeSkeletonDesc(BlockEntityType::EnderChest, "minecraft:ender_chest",
                      kEnderChestNbtFields),
     // 5
-    makeSkeletonDesc(BlockEntityType::Jukebox, "minecraft:jukebox",
-                     kJukeboxNbtFields),
+    makeStorageDesc(BlockEntityType::Jukebox, "minecraft:jukebox",
+                    kJukeboxNbtFields,
+                    &storage_detail::createJukebox,
+                    &storage_detail::jukeboxSave,
+                    &storage_detail::jukeboxLoad,
+                    &storage_detail::jukeboxPreRemove,
+                    &storage_detail::jukeboxAnalogOutput,
+                    &storage_detail::jukeboxTickServer,
+                    /*needsGenericTicker=*/true),
     // 6
     makeContainerDesc(BlockEntityType::Dispenser, "minecraft:dispenser",
                       &createSimpleBlockEntity<DispenserBlockEntity, false>, 6,
@@ -932,10 +982,14 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                       &createSimpleBlockEntity<DispenserBlockEntity, true>, 6,
                       6, "Dropper", "Dropper"),
     // 8
-    makeSkeletonDesc(BlockEntityType::Sign, "minecraft:sign", kSignNbtFields),
+    makeStorageDesc(BlockEntityType::Sign, "minecraft:sign", kSignNbtFields,
+                    &storage_detail::createSign, &storage_detail::signSave,
+                    &storage_detail::signLoad, &storage_detail::signPreRemove),
     // 9
-    makeSkeletonDesc(BlockEntityType::HangingSign, "minecraft:hanging_sign",
-                     kSignNbtFields),
+    makeStorageDesc(BlockEntityType::HangingSign, "minecraft:hanging_sign",
+                    kSignNbtFields, &storage_detail::createHangingSign,
+                    &storage_detail::signSave, &storage_detail::signLoad,
+                    &storage_detail::signPreRemove),
     // 10
     makeSkeletonDesc(BlockEntityType::MobSpawner, "minecraft:mob_spawner",
                      kSpawnerNbtFields),
@@ -980,8 +1034,9 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
     makeSkeletonDesc(BlockEntityType::Beacon, "minecraft:beacon",
                      kBeaconNbtFields),
     // 17
-    makeSkeletonDesc(BlockEntityType::Skull, "minecraft:skull",
-                     kSkullNbtFields),
+    makeStorageDesc(BlockEntityType::Skull, "minecraft:skull", kSkullNbtFields,
+                    &storage_detail::createSkull, &storage_detail::skullSave,
+                    &storage_detail::skullLoad, &storage_detail::skullPreRemove),
     // 18
     makeSkeletonDesc(BlockEntityType::DaylightDetector,
                      "minecraft:daylight_detector",
@@ -1008,8 +1063,10 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
         .knownNbtFields = kComparatorNbtFields,
     },
     // 21
-    makeSkeletonDesc(BlockEntityType::Banner, "minecraft:banner",
-                     kBannerNbtFields),
+    makeStorageDesc(BlockEntityType::Banner, "minecraft:banner",
+                    kBannerNbtFields, &storage_detail::createBanner,
+                    &storage_detail::bannerSave, &storage_detail::bannerLoad,
+                    &storage_detail::bannerPreRemove),
     // 22
     makeSkeletonDesc(BlockEntityType::StructureBlock,
                      "minecraft:structure_block", kStructureBlockNbtFields),
@@ -1025,7 +1082,9 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                       "Shulker Box", "Shulker Box", nullptr,
                       &shulkerBoxPreRemove),
     // 26
-    makeSkeletonDesc(BlockEntityType::Bed, "minecraft:bed", kBedNbtFields),
+    makeStorageDesc(BlockEntityType::Bed, "minecraft:bed", kBedNbtFields,
+                    &storage_detail::createBed, &storage_detail::bedSave,
+                    &storage_detail::bedLoad, &storage_detail::bedPreRemove),
     // 27
     makeSkeletonDesc(BlockEntityType::Conduit, "minecraft:conduit",
                      kConduitNbtFields),
@@ -1039,19 +1098,28 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
     makeFurnaceDesc<BlockEntityType::BlastFurnace>("minecraft:blast_furnace",
                                                    10, "Blast Furnace"),
     // 31
-    makeSkeletonDesc(BlockEntityType::Lectern, "minecraft:lectern",
-                     kLecternNbtFields),
+    makeStorageDesc(BlockEntityType::Lectern, "minecraft:lectern",
+                    kLecternNbtFields, &storage_detail::createLectern,
+                    &storage_detail::lecternSave, &storage_detail::lecternLoad,
+                    &storage_detail::lecternPreRemove,
+                    &storage_detail::lecternAnalogOutput),
     // 32
     makeSkeletonDesc(BlockEntityType::Bell, "minecraft:bell", kBellNbtFields),
     // 33
     makeSkeletonDesc(BlockEntityType::Jigsaw, "minecraft:jigsaw",
                      kJigsawNbtFields),
     // 34
-    makeSkeletonDesc(BlockEntityType::Campfire, "minecraft:campfire",
-                     kCampfireNbtFields),
+    makeStorageDesc(BlockEntityType::Campfire, "minecraft:campfire",
+                    kCampfireNbtFields, &storage_detail::createCampfire,
+                    &storage_detail::campfireSave, &storage_detail::campfireLoad,
+                    &storage_detail::campfirePreRemove, nullptr,
+                    &storage_detail::campfireTickServer,
+                    /*needsGenericTicker=*/true),
     // 35
-    makeSkeletonDesc(BlockEntityType::Beehive, "minecraft:beehive",
-                     kBeehiveNbtFields),
+    makeStorageDesc(BlockEntityType::Beehive, "minecraft:beehive",
+                    kBeehiveNbtFields, &storage_detail::createBeehive,
+                    &storage_detail::beehiveSave, &storage_detail::beehiveLoad,
+                    &storage_detail::beehivePreRemove),
     // 36
     makeSkeletonDesc(BlockEntityType::SculkSensor, "minecraft:sculk_sensor",
                      kSculkSensorNbtFields),
@@ -1066,18 +1134,32 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
     makeSkeletonDesc(BlockEntityType::SculkShrieker,
                      "minecraft:sculk_shrieker", kSculkShriekerNbtFields),
     // 40
-    makeSkeletonDesc(BlockEntityType::ChiseledBookshelf,
-                     "minecraft:chiseled_bookshelf",
-                     kChiseledBookshelfNbtFields),
+    makeStorageDesc(BlockEntityType::ChiseledBookshelf,
+                    "minecraft:chiseled_bookshelf", kChiseledBookshelfNbtFields,
+                    &storage_detail::createChiseledBookshelf,
+                    &storage_detail::chiseledBookshelfSave,
+                    &storage_detail::chiseledBookshelfLoad,
+                    &storage_detail::chiseledBookshelfPreRemove,
+                    &storage_detail::chiseledBookshelfAnalogOutput),
     // 41
-    makeSkeletonDesc(BlockEntityType::Shelf, "minecraft:shelf",
-                     kShelfNbtFields),
+    makeStorageDesc(BlockEntityType::Shelf, "minecraft:shelf", kShelfNbtFields,
+                    &storage_detail::createShelf, &storage_detail::shelfSave,
+                    &storage_detail::shelfLoad, &storage_detail::shelfPreRemove),
     // 42
-    makeSkeletonDesc(BlockEntityType::BrushableBlock,
-                     "minecraft:brushable_block", kBrushableNbtFields),
+    makeStorageDesc(BlockEntityType::BrushableBlock,
+                    "minecraft:brushable_block", kBrushableNbtFields,
+                    &storage_detail::createBrushable,
+                    &storage_detail::brushableSave,
+                    &storage_detail::brushableLoad,
+                    &storage_detail::brushablePreRemove),
     // 43
-    makeSkeletonDesc(BlockEntityType::DecoratedPot, "minecraft:decorated_pot",
-                     kDecoratedPotNbtFields),
+    makeStorageDesc(BlockEntityType::DecoratedPot,
+                    "minecraft:decorated_pot", kDecoratedPotNbtFields,
+                    &storage_detail::createDecoratedPot,
+                    &storage_detail::decoratedPotSave,
+                    &storage_detail::decoratedPotLoad,
+                    &storage_detail::decoratedPotPreRemove,
+                    &storage_detail::decoratedPotAnalogOutput),
     // 44
     makeSkeletonDesc(BlockEntityType::Crafter, "minecraft:crafter",
                      kCrafterNbtFields),
@@ -1095,9 +1177,13 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                      "minecraft:test_instance_block",
                      kTestInstanceBlockFields),
     // 49
-    makeSkeletonDesc(BlockEntityType::CopperGolemStatue,
-                     "minecraft:copper_golem_statue",
-                     kCopperGolemStatueNbtFields),
+    makeStorageDesc(BlockEntityType::CopperGolemStatue,
+                    "minecraft:copper_golem_statue",
+                    kCopperGolemStatueNbtFields,
+                    &storage_detail::createCopperGolemStatue,
+                    &storage_detail::copperGolemStatueSave,
+                    &storage_detail::copperGolemStatueLoad,
+                    &storage_detail::copperGolemStatuePreRemove),
 };
 
 // 编译期校验：表下标与 `BlockEntityType` 严格对齐。
@@ -1305,44 +1391,33 @@ BlockEntityType blockEntityTypeById(std::string_view id) noexcept {
   return BlockEntityType::Unknown;
 }
 
+// Batch 4 的 36 个"骨架"类型中仍有 22 个没有业务逻辑（Batch 9/10 处理）。
+// Batch 5 已把 13 种"存储型"改成真实结构体（见 storage_entities.hpp），
+// 它们不再属于这里。
 bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   switch (t) {
-  case BlockEntityType::Sign:
-  case BlockEntityType::HangingSign:
   case BlockEntityType::MobSpawner:
   case BlockEntityType::CreakingHeart:
   case BlockEntityType::EnderChest:
-  case BlockEntityType::Jukebox:
   case BlockEntityType::EnchantingTable:
   case BlockEntityType::EndPortal:
   case BlockEntityType::Beacon:
-  case BlockEntityType::Skull:
   case BlockEntityType::DaylightDetector:
-  case BlockEntityType::Banner:
   case BlockEntityType::StructureBlock:
   case BlockEntityType::EndGateway:
   case BlockEntityType::CommandBlock:
-  case BlockEntityType::Bed:
   case BlockEntityType::Conduit:
-  case BlockEntityType::Lectern:
   case BlockEntityType::Bell:
   case BlockEntityType::Jigsaw:
-  case BlockEntityType::Campfire:
-  case BlockEntityType::Beehive:
   case BlockEntityType::SculkSensor:
   case BlockEntityType::CalibratedSculkSensor:
   case BlockEntityType::SculkCatalyst:
   case BlockEntityType::SculkShrieker:
-  case BlockEntityType::ChiseledBookshelf:
-  case BlockEntityType::Shelf:
-  case BlockEntityType::BrushableBlock:
-  case BlockEntityType::DecoratedPot:
   case BlockEntityType::Crafter:
   case BlockEntityType::TrialSpawner:
   case BlockEntityType::Vault:
   case BlockEntityType::TestBlock:
   case BlockEntityType::TestInstanceBlock:
-  case BlockEntityType::CopperGolemStatue:
     return true;
   default:
     return false;

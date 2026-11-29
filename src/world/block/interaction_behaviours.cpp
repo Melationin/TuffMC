@@ -1645,6 +1645,11 @@ void bindInteractionBehaviours(Block &block) {
   // `createTopperWithSideChance` 侧壁状态机尚未建模，因此不绑定骨粉槽位。
   // TODO(Batch 7)：`GLOW_LICHEN`（`GlowLichenBlock`）的
   // `MultifaceSpreader.canSpreadInAnyDirection` 尚未建模。
+
+  // Batch 5：13 种「存储型」方块实体所在方块的 useItemOn / useWithoutItem。
+  // 放在最后，保证它只填补上面 if/else 链没有覆盖到的方块——既有 13 种 BE 与
+  // 其它已绑定交互的方块一个字节都不受影响。
+  detail::bindStorageBlockInteractions(block);
 }
 } // namespace detail
 

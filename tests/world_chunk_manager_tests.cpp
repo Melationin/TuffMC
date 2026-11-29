@@ -1,5 +1,6 @@
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/block/entity/storage_entities.hpp"
 #include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/chunk/storage.hpp"
@@ -2711,11 +2712,17 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
   frontText.type = 10;
   add(frontText, "messages", list(8, {string("Keep Me"), string("Intact")}));
   add(signRaw, "front_text", std::move(frontText));
-  // Batch 4：sign 已是注册类型。构造时直接按骨架 BE 的加载路径建立，
-  // 保证写盘的 NBT 与 `loadBlockEntityFromNbt` 读回的内容一致。
-  auto initSign = blockEntityCast<SkeletonBlockEntity>(
+  // Batch 5：`sign` 已是强类型 `SignBlockEntity`。这里仍然用
+  // `loadBlockEntityFromNbt` 构造，保证写盘的 NBT 与读回路径一致。
+  // 注意夹具的 `front_text` 只有 2 行 messages（26.1 要求恰好 4 行），
+  // 因此它会被整棵存进 `rawFallback` 并原样回写——断言的是**不丢数据**。
+  auto initSign = blockEntityCast<SignBlockEntity>(
       loadBlockEntityFromNbt(signRaw, Blocks::OAK_SIGN.defaultState()));
-  require(initSign != nullptr, "sign skeleton BE constructed from NBT");
+  require(initSign != nullptr && initSign->isWaxed,
+          "sign BE constructed from NBT");
+  require(initSign->frontText.rawFallback &&
+              initSign->frontText.rawFallback->get("messages")->list.size() == 2,
+          "sign malformed front_text kept verbatim");
 
   std::string beErr;
   require(patchBlockEntities(
@@ -2747,7 +2754,7 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
     auto loadedChest = world.getBlockEntity<ChestBlockEntity>(chestPos);
     auto loadedHopper = world.getBlockEntity<HopperBlockEntity>(hopperPos);
     auto loadedComp = world.getBlockEntity<ComparatorBlockEntity>(compPos);
-    auto loadedSign = world.getBlockEntity<SkeletonBlockEntity>(signPos);
+    auto loadedSign = world.getBlockEntity<SignBlockEntity>(signPos);
     require(loadedChest && loadedChest->getItem(0).count == 4 &&
                 loadedChest->extraNbt &&
                 loadedChest->extraNbt->get("CustomName") &&
@@ -2760,8 +2767,10 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
     require(loadedComp && loadedComp->outputSignal == 5,
             "initial comparator OutputSignal restored");
     require(loadedSign && loadedSign->type == BlockEntityType::Sign &&
-                skeletonBlockEntityField(*loadedSign, "is_waxed") &&
-                skeletonBlockEntityField(*loadedSign, "is_waxed")->number == 1,
+                loadedSign->isWaxed &&
+                loadedSign->frontText.rawFallback &&
+                loadedSign->frontText.rawFallback->get("messages")->list.size() ==
+                    2,
             "initial sign NBT restored");
 
     // Verify dirty tracking on ContainerBlockEntity::setChanged and setComparatorOutput.
@@ -2797,7 +2806,7 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
     auto reloadedChest = world.getBlockEntity<ChestBlockEntity>(chestPos);
     auto reloadedHopper = world.getBlockEntity<HopperBlockEntity>(hopperPos);
     auto reloadedComp = world.getBlockEntity<ComparatorBlockEntity>(compPos);
-    auto reloadedSign = world.getBlockEntity<SkeletonBlockEntity>(signPos);
+    auto reloadedSign = world.getBlockEntity<SignBlockEntity>(signPos);
     require(reloadedChest && reloadedChest->getItem(0).count == 4 &&
                 reloadedChest->getItem(1).id() == "minecraft:diamond" &&
                 reloadedChest->getItem(1).count == 9 &&
@@ -2813,11 +2822,9 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
     require(reloadedComp && reloadedComp->outputSignal == 11,
             "reloaded comparator preserves modified OutputSignal");
     require(reloadedSign && reloadedSign->type == BlockEntityType::Sign &&
-                skeletonBlockEntityField(*reloadedSign, "is_waxed") &&
-                skeletonBlockEntityField(*reloadedSign, "is_waxed")->number == 1 &&
-                skeletonBlockEntityField(*reloadedSign, "front_text") &&
-                skeletonBlockEntityField(*reloadedSign, "front_text")
-                        ->get("messages")
+                reloadedSign->isWaxed &&
+                reloadedSign->frontText.rawFallback &&
+                reloadedSign->frontText.rawFallback->get("messages")
                         ->list[0]
                         .text == "Keep Me",
             "reloaded sign preserves nested NBT");

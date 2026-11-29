@@ -407,6 +407,37 @@ SUPPORTED_BLOCKS = {
     "minecraft:barrel",
     "minecraft:composter",
     "minecraft:target",
+    # Batch 5 修补：以下 23 个方块在更早的批次里是**手工**标成 supported=true 的
+    # （furnace 族的 3 个、brewing_stand、enchanting_table、frosted_ice，以及
+    # 17 个 shulker_box），但从未写进本集合。重跑 generator 会让它们的
+    # supported 退回 false，而 `terrain_codec.cpp::parseBlockStates` 对
+    # supported=false 的调色板项直接判定整段"unsupported block state"并拒绝整块
+    # ——已经存盘、含这些方块的区块会变得**无法读取**。
+    # 这里把它们补进集合，使重跑 generator 后的 supported=true 集合是改动前集合的
+    # **超集**（校验脚本见 docs/batch5-storage-block-entities.md）。
+    "minecraft:furnace",
+    "minecraft:smoker",
+    "minecraft:blast_furnace",
+    "minecraft:brewing_stand",
+    "minecraft:enchanting_table",
+    "minecraft:frosted_ice",
+    "minecraft:shulker_box",
+    "minecraft:white_shulker_box",
+    "minecraft:orange_shulker_box",
+    "minecraft:magenta_shulker_box",
+    "minecraft:light_blue_shulker_box",
+    "minecraft:yellow_shulker_box",
+    "minecraft:lime_shulker_box",
+    "minecraft:pink_shulker_box",
+    "minecraft:gray_shulker_box",
+    "minecraft:light_gray_shulker_box",
+    "minecraft:cyan_shulker_box",
+    "minecraft:purple_shulker_box",
+    "minecraft:blue_shulker_box",
+    "minecraft:brown_shulker_box",
+    "minecraft:green_shulker_box",
+    "minecraft:red_shulker_box",
+    "minecraft:black_shulker_box",
 }
 
 SUPPORTED_CLASS_FLAGS = {

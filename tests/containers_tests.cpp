@@ -1,4 +1,5 @@
 #include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/block/entity/storage_entities.hpp"
 #include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/level/block_entity_tickers.hpp"
 #include "redstone/world/level/world.hpp"
@@ -495,16 +496,15 @@ void testStorageNbtImport() {
   auto impHopper = hopperEntityAt(w, {4, 64, 5});
   auto outChest = chestEntityAt(w, {5, 64, 5});
   auto impComp = w.getBlockEntity<ComparatorBlockEntity>({6, 64, 5});
-  // Batch 4 起 `minecraft:sign` 是注册类型（BlockEntityType::Sign，骨架 BE），
-  // 不再落到 UnknownBlockEntity；告示牌的已知字段改由骨架的具名槽位承载。
-  auto impSign = w.getBlockEntity<SkeletonBlockEntity>({7, 64, 5});
+  // Batch 5 起 `minecraft:sign` 是强类型 `SignBlockEntity`（不再落到
+  // UnknownBlockEntity，也不再是骨架）；`is_waxed` 由具名成员承载。
+  auto impSign = w.getBlockEntity<SignBlockEntity>({7, 64, 5});
   assert(impChest && impHopper && outChest && impComp && impSign);
   assert(impChest->extraNbt && impChest->extraNbt->get("CustomName") &&
          impChest->extraNbt->get("CustomName")->text == "\"Import Chest\"");
   assert(impComp->outputSignal == 12);
   assert(impSign->type == BlockEntityType::Sign);
-  const nbt::Tag *impWaxed = skeletonBlockEntityField(*impSign, "is_waxed");
-  assert(impWaxed && impWaxed->number == 1);
+  assert(impSign->isWaxed);
   assert(impHopper->getItem(0).id() == "minecraft:redstone");
   assert(impHopper->getItem(0).count == 3);
   assert(impHopper->cooldownTime == 5);
@@ -610,11 +610,17 @@ void testUnifiedBlockEntitySkeleton() {
   signTag.compound["is_waxed"].number = 1;
   auto loadedSign =
       loadBlockEntityFromNbt(signTag, Blocks::STONE.defaultState());
-  auto signBe = blockEntityCast<SkeletonBlockEntity>(loadedSign);
+  auto signBe = blockEntityCast<SignBlockEntity>(loadedSign);
   assert(signBe != nullptr && signBe->type == BlockEntityType::Sign);
+  assert(signBe->isWaxed);
   nbt::Tag reSavedSign = saveBlockEntityWithId(*signBe);
   assert(reSavedSign.get("is_waxed") != nullptr &&
          reSavedSign.get("is_waxed")->number == 1);
+  // 缺省 `front_text` 时用 `new SignText()` 兜底：4 行空文本 + black + 不发光。
+  assert(signBe->frontText.present);
+  assert(!signBe->frontText.hasMessage());
+  assert(reSavedSign.get("front_text") != nullptr);
+  assert(reSavedSign.get("front_text")->get("messages")->list.size() == 4);
 
   // 3. WorldChunk::blockEntities lifecycle, flags & 512, forEach, and generic tickers.
   World w;

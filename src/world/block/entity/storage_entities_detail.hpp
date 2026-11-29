@@ -1,0 +1,109 @@
+#pragma once
+// Batch 5 内部头：把 13 种「存储型」方块实体的描述表回调暴露给
+// `block_entity.cpp` 的 `constexpr kTypeDescs` 表。
+//
+// 存在的唯一原因是 `kTypeDescs` 必须是 `constexpr auto`（用编译期断言校验
+// "表下标 == uint8_t(BlockEntityType)"），因此条目的函数指针必须能在常量表达式里出现；
+// 而 `std::make_shared` / `nbt` 操作都不是 constexpr。把"取函数地址"与"函数体实现"分开，
+// 就能同时满足两点：表是 constexpr 的，实现是普通运行期代码。
+//
+// 本头文件不属于公共 API，只在 `world/block/entity` 内部使用。
+#include "redstone/world/block/entity/block_entity.hpp"
+
+#include <memory>
+
+namespace redstone::storage_detail {
+
+// `BlockEntityTypeDesc::CreateFn`
+std::shared_ptr<BlockEntity> createSign(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createHangingSign(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createBanner(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createSkull(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createBed(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createCampfire(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createBeehive(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createLectern(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createJukebox(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createDecoratedPot(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createChiseledBookshelf(Pos pos,
+                                                     const BlockState &state);
+std::shared_ptr<BlockEntity> createShelf(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createBrushable(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createCopperGolemStatue(Pos pos,
+                                                     const BlockState &state);
+
+// `BlockEntityTypeDesc::SaveAdditionalFn` / `LoadAdditionalFn`
+void signSave(const BlockEntity &be, nbt::Tag &out);
+void signLoad(BlockEntity &be, const nbt::Tag &in);
+void bannerSave(const BlockEntity &be, nbt::Tag &out);
+void bannerLoad(BlockEntity &be, const nbt::Tag &in);
+void skullSave(const BlockEntity &be, nbt::Tag &out);
+void skullLoad(BlockEntity &be, const nbt::Tag &in);
+void bedSave(const BlockEntity &be, nbt::Tag &out);
+void bedLoad(BlockEntity &be, const nbt::Tag &in);
+void campfireSave(const BlockEntity &be, nbt::Tag &out);
+void campfireLoad(BlockEntity &be, const nbt::Tag &in);
+void beehiveSave(const BlockEntity &be, nbt::Tag &out);
+void beehiveLoad(BlockEntity &be, const nbt::Tag &in);
+void lecternSave(const BlockEntity &be, nbt::Tag &out);
+void lecternLoad(BlockEntity &be, const nbt::Tag &in);
+void jukeboxSave(const BlockEntity &be, nbt::Tag &out);
+void jukeboxLoad(BlockEntity &be, const nbt::Tag &in);
+void decoratedPotSave(const BlockEntity &be, nbt::Tag &out);
+void decoratedPotLoad(BlockEntity &be, const nbt::Tag &in);
+void chiseledBookshelfSave(const BlockEntity &be, nbt::Tag &out);
+void chiseledBookshelfLoad(BlockEntity &be, const nbt::Tag &in);
+void shelfSave(const BlockEntity &be, nbt::Tag &out);
+void shelfLoad(BlockEntity &be, const nbt::Tag &in);
+void brushableSave(const BlockEntity &be, nbt::Tag &out);
+void brushableLoad(BlockEntity &be, const nbt::Tag &in);
+void copperGolemStatueSave(const BlockEntity &be, nbt::Tag &out);
+void copperGolemStatueLoad(BlockEntity &be, const nbt::Tag &in);
+
+// `BlockEntityTypeDesc::PreRemoveSideEffectsFn`
+void signPreRemove(World &world, Pos pos, const BlockState &state,
+                   BlockEntity &be, bool dropItems);
+void bannerPreRemove(World &world, Pos pos, const BlockState &state,
+                     BlockEntity &be, bool dropItems);
+void skullPreRemove(World &world, Pos pos, const BlockState &state,
+                    BlockEntity &be, bool dropItems);
+void bedPreRemove(World &world, Pos pos, const BlockState &state,
+                  BlockEntity &be, bool dropItems);
+void campfirePreRemove(World &world, Pos pos, const BlockState &state,
+                       BlockEntity &be, bool dropItems);
+void beehivePreRemove(World &world, Pos pos, const BlockState &state,
+                      BlockEntity &be, bool dropItems);
+void lecternPreRemove(World &world, Pos pos, const BlockState &state,
+                      BlockEntity &be, bool dropItems);
+void jukeboxPreRemove(World &world, Pos pos, const BlockState &state,
+                      BlockEntity &be, bool dropItems);
+void decoratedPotPreRemove(World &world, Pos pos, const BlockState &state,
+                           BlockEntity &be, bool dropItems);
+void chiseledBookshelfPreRemove(World &world, Pos pos, const BlockState &state,
+                                BlockEntity &be, bool dropItems);
+void shelfPreRemove(World &world, Pos pos, const BlockState &state,
+                    BlockEntity &be, bool dropItems);
+void brushablePreRemove(World &world, Pos pos, const BlockState &state,
+                        BlockEntity &be, bool dropItems);
+void copperGolemStatuePreRemove(World &world, Pos pos, const BlockState &state,
+                                BlockEntity &be, bool dropItems);
+
+// `BlockEntityTypeDesc::AnalogOutputFn`
+int lecternAnalogOutput(World &world, Pos pos, const BlockState &state,
+                        const BlockEntity &be);
+int jukeboxAnalogOutput(World &world, Pos pos, const BlockState &state,
+                        const BlockEntity &be);
+int chiseledBookshelfAnalogOutput(World &world, Pos pos,
+                                  const BlockState &state,
+                                  const BlockEntity &be);
+int decoratedPotAnalogOutput(World &world, Pos pos, const BlockState &state,
+                             const BlockEntity &be);
+
+// `BlockEntityTypeDesc::TickServerFn`（营火：点燃时烹饪，熄灭时回退进度）
+void campfireTickServer(World &world, Pos pos, const BlockState &state,
+                        BlockEntity &be);
+// `BlockEntityTypeDesc::TickServerFn`（唱片机：推进播放位置）
+void jukeboxTickServer(World &world, Pos pos, const BlockState &state,
+                       BlockEntity &be);
+
+} // namespace redstone::storage_detail

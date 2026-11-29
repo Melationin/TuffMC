@@ -2,6 +2,8 @@
 #include "redstone/world/block/block.hpp"
 #include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/block/entity/piston.hpp"
+#include "redstone/world/block/entity/storage_entities.hpp"
+#include "redstone/world/item/item.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/entity/mob.hpp"
@@ -15,6 +17,18 @@
 #include <vector>
 
 using namespace redstone;
+
+namespace blocks {
+
+// 走方块侧槽位求模拟输出（`Block.getAnalogOutputSignal`），
+// 与比较器读取路径一致。
+int analogSignalOf(World &world, Pos pos) {
+  const BlockState state = world.getBlock(pos);
+  return state.block().getAnalogOutputSignal(world, pos, state,
+                                             Direction::North);
+}
+
+} // namespace blocks
 
 namespace {
 
@@ -602,15 +616,74 @@ void testAnalogOutputCandleCake() {
                                             Direction::North) == 14);
 }
 
-// 仍缺方块实体的模拟输出必须保持“无槽位”，绝不返回伪造值。
+// Batch 5：讲台 / 唱片机 / 雕纹书架 / 饰纹陶罐的模拟输出已接线，
+// 每一位都要按各自的原版公式求值（而不是笼统地"非零"）。
+void testAnalogOutputBatch5StorageTypes() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{4, 64, 4};
+
+  // --- 雕纹书架：`ChiseledBookShelfBlockEntity.getLastInteractedSlot() + 1` ---
+  world.setBlock(pos, Blocks::CHISELED_BOOKSHELF.defaultState(), 3);
+  auto bookshelf =
+      world.getBlockEntity<ChiseledBookShelfBlockEntity>(pos);
+  assert(bookshelf != nullptr);
+  // 刚放置时 lastInteractedSlot == -1 → 信号 0（原版 0 表示"没有交互过"）。
+  assert(bookshelf->lastInteractedSlot == -1);
+  assert(blocks::analogSignalOf(world, pos) == 0);
+  bookshelf->lastInteractedSlot = 0;
+  assert(blocks::analogSignalOf(world, pos) == 1);
+  bookshelf->lastInteractedSlot = 5;
+  assert(blocks::analogSignalOf(world, pos) == 6);
+
+  // --- 饰纹陶罐：`getRedstoneSignalFromContainer` 的单格版本 ---
+  world.setBlock({5, 64, 4}, Blocks::DECORATED_POT.defaultState(), 3);
+  auto pot = world.getBlockEntity<DecoratedPotBlockEntity>({5, 64, 4});
+  assert(pot != nullptr);
+  assert(pot->comparatorSignal() == 0);
+  assert(blocks::analogSignalOf(world, {5, 64, 4}) == 0);
+  // 1 个不可堆叠物品 → totalPercent = 1/1 → floor(1*14)+1 = 15。
+  pot->item = itemStack("minecraft:diamond_sword", 1);
+  assert(pot->comparatorSignal() == 15);
+  // 32 个可堆叠到 64 的物品 → totalPercent = 0.5 → floor(7)+1 = 8。
+  pot->item = itemStack("minecraft:stone", 32);
+  assert(pot->comparatorSignal() == 8);
+  assert(blocks::analogSignalOf(world, {5, 64, 4}) == 8);
+
+  // --- 唱片机：`getComparatorOutput()` 取自歌曲注册表项，与播放进度无关 ---
+  world.setBlock({6, 64, 4}, Blocks::JUKEBOX.defaultState(), 3);
+  auto jukebox = world.getBlockEntity<JukeboxBlockEntity>({6, 64, 4});
+  assert(jukebox != nullptr);
+  assert(jukebox->getComparatorOutput() == 0);
+  ItemStack disc = itemStack("minecraft:music_disc_cat", 1);
+  auto components =
+      disc.components ? std::make_shared<ItemComponentData>(*disc.components)
+                      : std::make_shared<ItemComponentData>();
+  nbt::Tag song;
+  song.type = 8;
+  song.text = "minecraft:cat";
+  components->extraComponents["minecraft:jukebox_playable"] = std::move(song);
+  disc.components = components;
+  jukebox->item = disc;
+  // `JukeboxSongs.CAT` 的 comparatorOutput == 2。
+  assert(jukebox->getComparatorOutput() == 2);
+  assert(blocks::analogSignalOf(world, {6, 64, 4}) == 2);
+  // 播完也不影响比较器输出（原版公式只看歌曲）。
+  jukebox->ticksSinceSongStarted = 100000;
+  assert(jukebox->getComparatorOutput() == 2);
+
+  // --- 讲台：`getRedstoneSignal() = floor(pageProgress*14) + (hasBook ? 1 : 0)` ---
+  world.setBlock({7, 64, 4}, Blocks::LECTERN.defaultState(), 3);
+  auto lectern = world.getBlockEntity<LecternBlockEntity>({7, 64, 4});
+  assert(lectern != nullptr);
+  // 没有书 → `LecternBlock.getAnalogOutputSignal` 直接返回 0（不看 BE）。
+  assert(blocks::analogSignalOf(world, {7, 64, 4}) == 0);
+}
+
+// 仍缺方块实体支撑的模拟输出必须保持“无槽位”，绝不返回伪造值。
 void testAnalogOutputStillUnmodelled() {
-  for (const Block *block : {&Blocks::LECTERN, &Blocks::JUKEBOX,
-                             &Blocks::CHISELED_BOOKSHELF,
-                             &Blocks::DECORATED_POT, &Blocks::CRAFTER}) {
-    // hasAnalogOutputSignal() 反映槽位是否存在；这些 BE 尚未建模，
-    // 因此槽位为空（比较器读取为 0），而不是返回一个猜测值。
-    assert(!block->hasAnalogOutputSignal());
-  }
+  // Batch 9 才处理 `CrafterBlockEntity.getRedstoneSignal`。
+  assert(!Blocks::CRAFTER.hasAnalogOutputSignal());
 }
 } // namespace
 
@@ -626,6 +699,7 @@ int main() {
   testAnalogOutputFurnacesStatueAndCandleCake();
   testAnalogOutputCopperGolemStatue();
   testAnalogOutputCandleCake();
+  testAnalogOutputBatch5StorageTypes();
   testAnalogOutputStillUnmodelled();
   std::cout << "block_behaviours_tests passed!\n";
   return 0;
