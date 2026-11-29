@@ -1382,6 +1382,15 @@ struct WorldBehaviours {
 
 void bindBlockBehaviours(Block &block) {
   auto &b = block.behaviours_;
+  if (block.isLeaves()) {
+    // `LeavesBlock.updateShape`（`LeavesBlock.java:95-104`）与 `LeavesBlock.tick`
+    // （`:81-84`）：前者只在距离需要更新时排 1 刻，后者调用 `updateDistance` 并写回。
+    // 移除只发生在 `randomTick`（`leavesDecayRandomTick`），`tick` 不 drop、不 remove。
+    // `SimpleWaterloggedBlock` 的流体刻由 `World::updateShapeState` 统一调度，
+    // 这里不再重复排刻。
+    b.updateShape = &leavesUpdateShapeHook;
+    b.tick = &leavesTickHook;
+  }
   if (&block == &Blocks::OBSERVER) {
     b.onPlace = &WorldBehaviours::observerOnPlace;
     b.affectNeighborsAfterRemoval = &WorldBehaviours::observerAffectRemoval;

@@ -4,7 +4,7 @@
 
 L-1 已实现天空光/方块光的数据层、官方方块光学元数据、主线程到单写者后台线程的快照交接和代际失效。L-2a 在同一 worker 上实现真实方块光传播；L-2b 根据每列天空入口实现满光向下、侧向衰减、共享面遮挡、跨 section/chunk、负高度和无天空光配置。L-3 已把同一加载代、完整已发布快照接入协议 775 的初始区块包和后续 `light_update`。`blockLightComplete`、`skyLightComplete`、完整 `propagationComplete` 与 `protocolReady` 是不同条件；未知光学状态不会伪装成可发送光照。
 
-`World::enableLighting()` 仍是显式的 World 级入口；native `redstone_vanilla_server` 在导入或构造固定世界后启用。核心 tick 不等待 worker，也不在方块写入时扫描区段。Anvil 的 `SkyLight`/`BlockLight`/`isLightOn` 读写仍属于 W-2/W-3。
+`World::enableLighting()` 仍是显式的 World 级入口；native `redstone_vanilla_server` 在导入或构造固定世界后启用。核心 tick 不等待 worker，也不在方块写入时扫描区段。Anvil 的 `SkyLight`/`BlockLight`/`isLightOn` 读写已在托管路径与只读导入路径上实现，见下文「Anvil 光照持久化与当前边界」；尚未覆盖的只有整图夹具与真实客户端/原版逐 tick 差分。
 
 区块自身的 16 位 block-state palette 仍是追加式实现：当前 4096 格容量不会越界，但长期反复改写同一区段可能把已经不再被任何格引用的历史状态保留到 palette。T-4/W-2 接入完整区块生命周期和持久化前必须增加空闲项复用或压缩；不能把“当前支持方块集合暂时构造不到 4097 次变更”当作完整 26.1 契约。
 

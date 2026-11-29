@@ -9,12 +9,18 @@
 // CoralBlock,DirtPathBlock,HangingMossBlock,LightningRodBlock,TripWireHookBlock}.java
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/block/block.hpp"
+#include "redstone/world/block/random_tick.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/level/world.hpp"
 
+#include <algorithm>
 #include <cassert>
+#include <map>
+#include <optional>
+#include <utility>
 #include <cstdlib>
 #include <iostream>
+#include <string>
 #include <vector>
 
 using namespace redstone;
@@ -157,10 +163,17 @@ void testNewTickBindingsPresent() {
        {&Blocks::LECTERN, &Blocks::CRAFTER, &Blocks::CREAKING_HEART,
         &Blocks::COMMAND_BLOCK, &Blocks::TEST_BLOCK, &Blocks::CHEST,
         &Blocks::ENDER_CHEST, &Blocks::SCULK_SENSOR, &Blocks::SCULK_SHRIEKER,
-        &Blocks::SCULK_CATALYST, &Blocks::SCULK_VEIN, &Blocks::TURTLE_EGG,
-        &Blocks::OPEN_EYEBLOSSOM, &Blocks::CLOSED_EYEBLOSSOM}) {
+        &Blocks::SCULK_CATALYST, &Blocks::SCULK_VEIN, &Blocks::TURTLE_EGG}) {
     require(block->behaviours().tick == nullptr,
             "blocked block keeps an empty tick slot");
+  }
+  // 眼花在本轮实现：26.1 EyeblossomBlock.tick 与 randomTick 共用 tryChangingState，
+  // 两者都必须有真实槽位（不再是空占位）。
+  for (const Block *block :
+       {&Blocks::OPEN_EYEBLOSSOM, &Blocks::CLOSED_EYEBLOSSOM}) {
+    require(block->behaviours().tick != nullptr &&
+                block->behaviours().randomTick != nullptr,
+            "eyeblossom binds both tick and randomTick");
   }
 }
 
@@ -462,6 +475,342 @@ void testTripWireHookTickRecalculates() {
           "lone tripwire hook is not attached");
 }
 
+
+// ---------------------------------------------------------------------------
+// B: LeavesBlock 衰减传播链 updateShape -> scheduleTick(1) -> tick -> updateDistance
+// ---------------------------------------------------------------------------
+// 夹具：把“原木 + 一条水平延伸的树叶走廊”放进真实 World，由 World::tick 驱动
+// 真实的计划刻队列，而不是手工调用回调。
+void testLeavesDecayPropagatesFromRemovedLog() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos logPos{4, 70, 4};
+  world.setBlock(logPos, Blocks::OAK_LOG.defaultState(), 0);
+  for (int i = 1; i <= 6; ++i)
+    world.setBlock({4 + i, 70, 4},
+                   Blocks::OAK_LEAVES.defaultState().with("persistent", "false"),
+                   0);
+  // updateDistance 只看六邻，走廊必须从左到右逐遍收敛；这里多跑几遍直到稳定。
+  for (int pass = 0; pass < 10; ++pass)
+    for (int i = 1; i <= 6; ++i) {
+      const Pos pos{4 + i, 70, 4};
+      Blocks::OAK_LEAVES.tick(world, pos, world.getBlock(pos), world.random);
+    }
+  for (int i = 1; i <= 6; ++i)
+    require(world.getBlock({4 + i, 70, 4}).getView("distance") ==
+                std::to_string(i),
+            "leaf distance equals its hop count from the log");
+  require(world.getBlock({5, 70, 4}).getView("distance") == "1",
+          "leaf next to the log has distance 1 (0 is not a leaf value)");
+
+  // 移除原木：邻居 updateShape 会为每片需要更新的树叶排 1 刻，但不同步改写 distance。
+  world.setBlock(logPos, Blocks::AIR.defaultState(), 3);
+  require(world.getBlock({5, 70, 4}).getView("distance") == "1",
+          "shape update alone must not rewrite distance synchronously");
+
+  // 走廊最终靠随机刻移除，把随机刻频率调到每刻命中全区段（与原版
+  // `randomTickSpeed` 相同的开关，测试夹具合法使用）。
+  world.rules.randomTickSpeed = 4096;
+  // 逐刻记录每片树叶的 distance 序列：原版 `updateDistance` 每刻只按当前邻居重算一次，
+  // 因此距离沿走廊逐层 +1，最后一刻才全部变 7 并被移除。
+  std::array<std::vector<int>, 7> history;
+  for (int t = 0; t < 60; ++t) {
+    world.tick();
+    for (int i = 1; i <= 6; ++i) {
+      const BlockState s = world.getBlock({4 + i, 70, 4});
+      if (!s.isAir())
+        history[static_cast<std::size_t>(i)].push_back(
+            std::stoi(std::string(s.getView("distance"))));
+    }
+  }
+  for (int i = 1; i <= 6; ++i)
+    require(world.getBlock({4 + i, 70, 4}).isAir(),
+            "every leaf in the corridor decays after the log is gone");
+  // 至少一片树叶被观测到“先 < 7、后 = 7”，证明是逐层衰减而不是一步清空。
+  bool sawRise = false;
+  for (int i = 1; i <= 6; ++i) {
+    const auto &seq = history[static_cast<std::size_t>(i)];
+    for (std::size_t k = 0; k < seq.size(); ++k)
+      if (seq[k] < 7 && k + 1 < seq.size() && seq[k + 1] == 7)
+        sawRise = true;
+  }
+  require(sawRise,
+          "corridor passes through intermediate distances before 7");
+  // 每片树叶的观测距离单调不减（`updateDistance` 只在失去原木后单调上升）。
+  for (int i = 1; i <= 6; ++i) {
+    const auto &seq = history[static_cast<std::size_t>(i)];
+    for (std::size_t k = 1; k < seq.size(); ++k)
+      require(seq[k] >= seq[k - 1],
+              "leaf distance never decreases after the log is gone");
+  }
+}
+
+void testLeavesPersistentNeverDecays() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{8, 70, 8};
+  const BlockState persistent = Blocks::OAK_LEAVES.defaultState()
+                                   .with("persistent", "true")
+                                   .with("distance", "7");
+  world.setBlock(pos, persistent, 0);
+  require(persistent.isRandomlyTicking() == false,
+          "persistent leaves are not randomly ticking");
+  for (int t = 0; t < 20; ++t) world.tick();
+  require(!world.getBlock(pos).isAir(), "persistent leaves never decay");
+  require(world.getBlock(pos).getView("persistent") == "true",
+          "persistent property survives the distance write");
+  require(Blocks::OAK_LEAVES.defaultState()
+              .with("persistent", "false")
+              .with("distance", "7")
+              .isRandomlyTicking() == true,
+          "non-persistent distance=7 leaves are randomly ticking");
+}
+
+void testLeavesAdjacentToLogStayAtDistanceOne() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos logPos{8, 70, 8};
+  world.setBlock(logPos, Blocks::OAK_LOG.defaultState(), 0);
+  const Pos leaf{9, 70, 8};
+  world.setBlock(leaf,
+                 Blocks::OAK_LEAVES.defaultState().with("persistent", "false"),
+                 0);
+  Blocks::OAK_LEAVES.tick(world, leaf, world.getBlock(leaf), world.random);
+  require(world.getBlock(leaf).getView("distance") == "1",
+          "leaves touching a log settle at distance 1");
+  // 先清空此前由 `World::setBlock`/tick 产生的排刻，再单独验证 updateShape 的判据。
+  world.tick();
+  while (world.hasScheduledTick(leaf, Blocks::OAK_LEAVES))
+    world.tick();
+  const BlockState before = world.getBlock(leaf);
+  require(before.getView("distance") == "1",
+          "leaf is still at distance 1 before the shape update");
+  // 邻居是原木：distanceFromNeighbor == 1 且自身已是 1 -> 原版不排刻。
+  const BlockState after =
+      before.block().updateShape(world, leaf, before, Direction::West, logPos,
+                                 world.getBlock(logPos));
+  require(after == before, "updateShape keeps the state unchanged");
+  require(!world.hasScheduledTick(leaf, Blocks::OAK_LEAVES),
+          "a leaf already at distance 1 next to a log schedules no tick");
+}
+
+void testLeavesPlacementIsPersistent() {
+  World world;
+  world.loadChunk(0, 0);
+  world.setBlock({8, 70, 8}, Blocks::OAK_LOG.defaultState(), 0);
+  BlockPlaceContext ctx;
+  ctx.targetPos = {9, 70, 8};
+  ctx.clickedPos = {8, 70, 8};
+  const std::optional<BlockState> placed =
+      Blocks::OAK_LEAVES.getStateForPlacement(world, ctx);
+  require(placed.has_value(), "leaves produce a placement state");
+  require(placed->getView("persistent") == "true",
+          "player-placed leaves default to persistent=true");
+  require(placed->getView("distance") == "1",
+          "player-placed leaves immediately compute their distance");
+}
+
+// ---------------------------------------------------------------------------
+// C: EyeblossomBlock 昼夜切换
+// ---------------------------------------------------------------------------
+void testEyeblossomDayNightSwitch() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{8, 70, 8};
+  world.setBlock({8, 69, 8}, Blocks::GRASS_BLOCK.defaultState(), 0);
+
+  // 26.1 Timelines.OVERWORLD_DAY：12600 -> TRUE，23401 -> FALSE（period 24000）。
+  // 也就是说眼花在夜晚打开、白天闭合（与用户口径一致：白天关闭态、夜晚打开态）。
+  world.setDayTime(6000); // 正午：EOYBLOSSOM_OPEN = FALSE
+  world.setBlock(pos, Blocks::OPEN_EYEBLOSSOM.defaultState(), 0);
+  Blocks::OPEN_EYEBLOSSOM.tick(world, pos, world.getBlock(pos), world.random);
+  require(world.getBlock(pos).is(Blocks::CLOSED_EYEBLOSSOM),
+          "daytime switches open eyeblossom to closed");
+
+  world.setDayTime(18000); // 午夜：EYEBLOSSOM_OPEN = TRUE
+  Blocks::CLOSED_EYEBLOSSOM.tick(world, pos, world.getBlock(pos), world.random);
+  require(world.getBlock(pos).is(Blocks::OPEN_EYEBLOSSOM),
+          "nighttime switches closed eyeblossom to open");
+
+  // 已经是目标状态时不得改写方块。
+  Blocks::OPEN_EYEBLOSSOM.tick(world, pos, world.getBlock(pos), world.random);
+  require(world.getBlock(pos).is(Blocks::OPEN_EYEBLOSSOM),
+          "matching state is left untouched");
+
+  // TriState 的 step 采样：左闭右开。12599 仍属白天（关闭），12600 起属夜晚（打开）。
+  world.setDayTime(12599);
+  world.setBlock(pos, Blocks::CLOSED_EYEBLOSSOM.defaultState(), 0);
+  Blocks::CLOSED_EYEBLOSSOM.tick(world, pos, world.getBlock(pos), world.random);
+  require(world.getBlock(pos).is(Blocks::CLOSED_EYEBLOSSOM),
+          "12599 is still daytime (before the 12600 keyframe)");
+  world.setDayTime(12600);
+  world.setBlock(pos, Blocks::CLOSED_EYEBLOSSOM.defaultState(), 0);
+  Blocks::CLOSED_EYEBLOSSOM.tick(world, pos, world.getBlock(pos), world.random);
+  require(world.getBlock(pos).is(Blocks::OPEN_EYEBLOSSOM),
+          "12600 opens exactly like the TriState step keyframe");
+  world.setDayTime(23400);
+  world.setBlock(pos, Blocks::CLOSED_EYEBLOSSOM.defaultState(), 0);
+  Blocks::CLOSED_EYEBLOSSOM.tick(world, pos, world.getBlock(pos), world.random);
+  require(world.getBlock(pos).is(Blocks::OPEN_EYEBLOSSOM),
+          "23400 is the last open tick (right-open interval)");
+  world.setDayTime(23401);
+  world.setBlock(pos, Blocks::OPEN_EYEBLOSSOM.defaultState(), 0);
+  Blocks::OPEN_EYEBLOSSOM.tick(world, pos, world.getBlock(pos), world.random);
+  require(world.getBlock(pos).is(Blocks::CLOSED_EYEBLOSSOM),
+          "23401 closes exactly like the TriState step keyframe");
+}
+
+void testEyeblossomSwitchSchedulesNeighbourTicks() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{8, 70, 8};
+  world.setBlock(pos, Blocks::CLOSED_EYEBLOSSOM.defaultState(), 0);
+  const Pos nearby{10, 71, 9};
+  world.setBlock(nearby, Blocks::CLOSED_EYEBLOSSOM.defaultState(), 0);
+  const Pos outside{8, 70, 12}; // z 方向超出 3 格
+  world.setBlock(outside, Blocks::CLOSED_EYEBLOSSOM.defaultState(), 0);
+  world.setDayTime(18000); // 夜晚：Closed -> Open
+  Blocks::CLOSED_EYEBLOSSOM.tick(world, pos, world.getBlock(pos), world.random);
+  require(world.getBlock(pos).is(Blocks::OPEN_EYEBLOSSOM),
+          "the source bloom switches");
+  require(world.hasScheduledTick(nearby, Blocks::CLOSED_EYEBLOSSOM),
+          "same-state neighbour inside the 7x5x7 box is rescheduled");
+  require(!world.hasScheduledTick(outside, Blocks::CLOSED_EYEBLOSSOM),
+          "blooms outside the box are not rescheduled");
+  const auto ticks = world.scheduledTicks();
+  const auto found = std::find_if(
+      ticks.begin(), ticks.end(),
+      [&](const ScheduledTick &t) { return t.pos == nearby; });
+  require(found != ticks.end(), "rescheduled tick is observable");
+  const int delay = static_cast<int>(found->trigger - world.gameTime());
+  // nextIntBetweenInclusive((int)(dist*5), (int)(dist*10))：距离 sqrt(5)≈2.236 -> [11, 22]。
+  require(delay >= 11 && delay <= 22,
+          "neighbour delay comes from the distance-based inclusive range");
+}
+
+void testPottedEyeblossomSwitchesVariant() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{8, 70, 8};
+  world.setBlock(pos, Blocks::POTTED_CLOSED_EYEBLOSSOM.defaultState(), 0);
+  world.setDayTime(18000);
+  Blocks::POTTED_CLOSED_EYEBLOSSOM.tick(world, pos, world.getBlock(pos),
+                                        world.random);
+  require(world.getBlock(pos).is(Blocks::POTTED_CLOSED_EYEBLOSSOM),
+          "potted eyeblossom has no scheduled-tick switching");
+  require(Blocks::POTTED_CLOSED_EYEBLOSSOM.defaultState()
+              .isRandomlyTicking() == true,
+          "potted eyeblossom states are randomly ticking");
+}
+
+void testEyeblossomNoSwitchInFixedTimeDimensions() {
+  // 26.1 的 #minecraft:in_nether / #minecraft:in_end 只含 #minecraft:universal，
+  // 不含 minecraft:day timeline，因此这两个维度保持 TriState.DEFAULT。
+  World nether(netherDimensionType(), 1 << 20, "minecraft:the_nether");
+  nether.loadChunk(0, 0);
+  const Pos pos{0, 70, 0};
+  nether.setBlock(pos, Blocks::CLOSED_EYEBLOSSOM.defaultState(), 0);
+  nether.setDayTime(18000);
+  Blocks::CLOSED_EYEBLOSSOM.tick(nether, pos, nether.getBlock(pos),
+                                 nether.random);
+  require(nether.getBlock(pos).is(Blocks::CLOSED_EYEBLOSSOM),
+          "the nether has no eyeblossom timeline; the state never changes");
+}
+// 最小 RandomTickAccess 替身：`eyeblossomRandomTick` 是真实随机刻入口（`World` 的
+// `WorldRandomTickAccess` 在匿名命名空间里），这里用同样的语义复刻“属性 + 写方块 + 排刻”。
+struct EyeblossomRandomTickFixture : RandomTickAccess {
+  std::map<Pos, BlockState> blocks;
+  std::vector<std::pair<Pos, int>> scheduled;
+  std::optional<bool> attribute;
+  BlockState getBlock(Pos pos) const override {
+    auto it = blocks.find(pos);
+    return it == blocks.end() ? airState() : it->second;
+  }
+  std::optional<bool> isFullFluid(Pos) const override { return false; }
+  std::optional<bool> isWaterFluid(Pos) const override { return false; }
+  std::optional<int> lightBlockIntoUp(BlockState, Pos) const override {
+    return 0;
+  }
+  std::optional<int> maxLocalRawBrightness(Pos) const override { return 15; }
+  std::optional<bool> isSnowySetting(Pos) const override { return false; }
+  void setBlockAndUpdate(Pos pos, BlockState state) override {
+    blocks[pos] = state;
+  }
+  void setBlock(Pos pos, BlockState state, int) override {
+    blocks[pos] = state;
+  }
+  void scheduleTick(Pos pos, const BlockRef &, int delay) override {
+    scheduled.emplace_back(pos, delay);
+  }
+  std::optional<bool> eyeblossomOpen() const override { return attribute; }
+  std::optional<bool> growSaplingTree(Pos, BlockState, Random &) override {
+    return std::nullopt;
+  }
+};
+
+void testEyeblossomRandomTickEntryPoint() {
+  const Pos pos{8, 70, 8};
+  Random random(4242);
+
+  // 夜晚（EYEBLOSSOM_OPEN = TRUE）：closed -> open，并重排邻近同状态花。
+  {
+    EyeblossomRandomTickFixture fixture;
+    fixture.blocks[pos] = Blocks::CLOSED_EYEBLOSSOM.defaultState();
+    fixture.blocks[{8, 70, 9}] = Blocks::CLOSED_EYEBLOSSOM.defaultState();
+    fixture.attribute = true;
+    require(Blocks::CLOSED_EYEBLOSSOM.defaultState().randomTick(
+                fixture, pos, random) == RandomTickResult::Applied,
+            "randomTick reports Applied");
+    require(fixture.blocks[pos].is(Blocks::OPEN_EYEBLOSSOM),
+            "randomTick switches closed to open at night");
+    require(fixture.scheduled.size() == 1 &&
+                fixture.scheduled[0].first == Pos{8, 70, 9},
+            "randomTick reschedules the same-state neighbour");
+    const int delay = fixture.scheduled[0].second;
+    require(delay >= 5 && delay <= 10,
+            "adjacent bloom delay is in [5, 10] for distance 1");
+  }
+
+  // 白天（FALSE）：open -> closed。
+  {
+    EyeblossomRandomTickFixture fixture;
+    fixture.blocks[pos] = Blocks::OPEN_EYEBLOSSOM.defaultState();
+    fixture.attribute = false;
+    require(Blocks::OPEN_EYEBLOSSOM.defaultState().randomTick(
+                fixture, pos, random) == RandomTickResult::Applied,
+            "randomTick reports Applied");
+    require(fixture.blocks[pos].is(Blocks::CLOSED_EYEBLOSSOM),
+            "randomTick switches open to closed in daytime");
+  }
+
+  // TriState.DEFAULT：折叠为当前类型，不切换、不排刻。
+  {
+    EyeblossomRandomTickFixture fixture;
+    fixture.blocks[pos] = Blocks::CLOSED_EYEBLOSSOM.defaultState();
+    fixture.attribute = std::nullopt;
+    require(Blocks::CLOSED_EYEBLOSSOM.defaultState().randomTick(
+                fixture, pos, random) == RandomTickResult::Applied,
+            "randomTick reports Applied");
+    require(fixture.blocks[pos].is(Blocks::CLOSED_EYEBLOSSOM) &&
+                fixture.scheduled.empty(),
+            "TriState.DEFAULT never switches and schedules nothing");
+  }
+
+  // 花盆：只换方块，不排邻近刻。
+  {
+    EyeblossomRandomTickFixture fixture;
+    fixture.blocks[pos] = Blocks::POTTED_CLOSED_EYEBLOSSOM.defaultState();
+    fixture.blocks[{8, 70, 9}] = Blocks::POTTED_CLOSED_EYEBLOSSOM.defaultState();
+    fixture.attribute = true;
+    require(Blocks::POTTED_CLOSED_EYEBLOSSOM.defaultState().randomTick(
+                fixture, pos, random) == RandomTickResult::Applied,
+            "potted randomTick reports Applied");
+    require(fixture.blocks[pos].is(Blocks::POTTED_OPEN_EYEBLOSSOM),
+            "potted randomTick swaps the potted variant");
+    require(fixture.scheduled.empty(),
+            "FlowerPotBlock never schedules neighbour ticks");
+  }
+}
 } // namespace
 
 int main() {
@@ -481,6 +830,15 @@ int main() {
   testBigDripleafStemTickBreaks();
   testBigDripleafTickProgressesTilt();
   testTripWireHookTickRecalculates();
+  testLeavesDecayPropagatesFromRemovedLog();
+  testLeavesPersistentNeverDecays();
+  testLeavesAdjacentToLogStayAtDistanceOne();
+  testLeavesPlacementIsPersistent();
+  testEyeblossomDayNightSwitch();
+  testEyeblossomSwitchSchedulesNeighbourTicks();
+  testPottedEyeblossomSwitchesVariant();
+  testEyeblossomRandomTickEntryPoint();
+  testEyeblossomNoSwitchInFixedTimeDimensions();
   std::cout << "block_tick_tests passed!\n";
   return 0;
 }

@@ -7,6 +7,7 @@
 #include "redstone/world/fluid/fluid_flow.hpp"
 #include "redstone/world/level/world.hpp"
 #include "redstone/world/block/bonemeal.hpp"
+#include "redstone/world/block/random_tick.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_stack.hpp"
 #include "redstone/world/levelgen/feature.hpp"
@@ -1425,6 +1426,13 @@ void bindInteractionBehaviours(Block &block) {
       return b.defaultState().with(
           "facing",
           directionName(lookingDirections(ctx.playerYaw, ctx.playerPitch)[0]));
+    };
+  } else if (block.isLeaves()) {
+    // `LeavesBlock.getStateForPlacement`（`LeavesBlock.java:161-166`）。
+    i.getStateForPlacement = [](World &w, const Block &b,
+                                const BlockPlaceContext &ctx)
+        -> std::optional<BlockState> {
+      return leavesPlacementState(b, w, ctx.targetPos);
     };
   } else if (block.isRail()) {
     i.getStateForPlacement = &railGetStateForPlacement;

@@ -176,16 +176,75 @@ RandomTickResult mushroomRandomTick(RandomTickAccess &level, Pos pos,
   return RandomTickResult::Applied;
 }
 
-RandomTickResult leavesRandomTick(RandomTickAccess &level, Pos pos,
-                                  const BlockState &state, Random &random) {
-  if (state.getView("distance") != "7" || state.getView("persistent") != "false")
+// ---- LeavesBlock（`LeavesBlock.java`，26.1）----
+// `distance` 是 1..7 的 `IntegerProperty`，0 只可能通过“邻居是 #prevents_nearby_leaf_decay”
+// （即原木）得到：`LeavesBlock.getOptionalDistanceAt` 对带该标签的方块返回 `OptionalInt.of(0)`，
+// 而树叶自身属性值域是 1..7，因此 0 永远不会写进树叶状态。
+constexpr int kLeavesDecayDistance = 7;
+
+// `BlockTags.PREVENTS_NEARBY_LEAF_DECAY`（原版只由 `#minecraft:logs` 提供）走世界级标签表，
+// 以便数据包重载后仍然生效；标签缺失时按原版“不在标签内”处理。
+bool preventsNearbyLeafDecay(World &world, const BlockState &state) {
+  return world.hasBlockTag(state, "minecraft:prevents_nearby_leaf_decay")
+      .value_or(false);
+}
+
+// `LeavesBlock.getOptionalDistanceAt`。返回 `std::nullopt` 等价于原版 `OptionalInt.empty()`。
+std::optional<int> leavesOptionalDistanceAt(World &world,
+                                            const BlockState &state) {
+  if (preventsNearbyLeafDecay(world, state))
+    return 0;
+  if (state.hasProperty("distance"))
+    return parseIntView(state.getView("distance"), kLeavesDecayDistance);
+  return std::nullopt;
+}
+
+int leavesDistanceAt(World &world, const BlockState &state) {
+  return leavesOptionalDistanceAt(world, state).value_or(kLeavesDecayDistance);
+}
+
+// `LeavesBlock.java:106-122` 的 `updateDistance`：六个方向取最小值再加 1，
+// 初值 7，取到 1 立即结束。`Direction.values()` 是下游方块层的固定顺序，
+// 这里必须逐位照抄，不能被 `UPDATE_SHAPE_ORDER` 替换。
+BlockState leavesUpdateDistance(World &world, Pos pos,
+                                const BlockState &state) {
+  int newDistance = kLeavesDecayDistance;
+  for (Direction direction : kAllDirections) {
+    newDistance = std::min(
+        newDistance,
+        leavesDistanceAt(world, world.getBlock(pos.relative(direction))) + 1);
+    if (newDistance == 1)
+      break;
+  }
+  return state.with("distance", intDigitView(newDistance));
+}
+
+// `LeavesBlock.java:77-79` 的 `decaying`：`persistent` 为真时永不算 distance、永不衰减。
+bool leavesDecaying(const BlockState &state) {
+  return state.getView("persistent") != "true" &&
+         parseIntView(state.getView("distance"), kLeavesDecayDistance) ==
+             kLeavesDecayDistance;
+}
+
+// `LeavesBlock.java:70-74` 的 `randomTick`：`decaying` 时 `dropResources` + `removeBlock`。
+// 这是本引擎里树叶唯一的移除路径；`tick` 只写回距离，不 drop、不 remove，
+// 因此不存在两套扣减。
+RandomTickResult leavesDecayRandomTick(RandomTickAccess &level, Pos pos,
+                                       const BlockState &state,
+                                       Random &random) {
+  if (!leavesDecaying(state))
     return RandomTickResult::Applied;
-  // Drops match 26.1 blocks/*_leaves.json for empty-tool decay; generic JSON
-  // LootTable evaluation remains a separate TODO.
   if (!level.dropBlockResources(pos, state, random))
     return RandomTickResult::Unsupported;
   level.removeBlock(pos, false);
   return RandomTickResult::Applied;
+}
+
+RandomTickResult leavesRandomTick(RandomTickAccess &level, Pos pos,
+                                  const BlockState &state, Random &random) {
+  // Drops match 26.1 blocks/*_leaves.json for empty-tool decay through
+  // `World::dropBlockLoot`; the shared path is `leavesDecayRandomTick`.
+  return leavesDecayRandomTick(level, pos, state, random);
 }
 
 RandomTickResult advanceTree(RandomTickAccess &level, Pos pos,
@@ -1334,7 +1393,172 @@ RandomTickResult chorusFlowerRandomTick(RandomTickAccess &level, Pos pos,
   }
   return RandomTickResult::Applied;
 }
+
+// ---- EyeblossomBlock / FlowerPotBlock（眼花昼夜切换）----
+// 26.1 的 `EyeblossomBlock` 只读取一个环境属性 `EnvironmentAttributes.EYEBLOSSOM_OPEN`
+// （`EnvironmentAttributes.java:128-130`，`TriState`，默认 `TriState.DEFAULT`）。
+// 该属性的唯一数据源是 `Timelines.OVERWORLD_DAY` 的 time-based track
+// （`Timelines.java:142`：12600 -> TRUE、23401 -> FALSE，`period_ticks = 24000`）；
+// `#minecraft:in_overworld` 是唯一引用该 timeline 的维度标签
+// （`in_nether`/`in_end` 只含 `#minecraft:universal`），因此：
+//   * 用 Overworld 时钟的维度按 `dayTime % 24000` 在 [12600, 23401) 内为开；
+//   * 其它维度保持 `TriState.DEFAULT`，`toBoolean(type.open)` 恒等于当前状态，永不切换。
+// 采样语义对齐 `AttributeType.TRI_STATE` 的 `LerpFunction.ofStep(1.0F)`：`TriState`
+// 不插值，关键帧之间取起始值，因此区间是左闭右开。
+constexpr std::int64_t kEyeblossomPeriod = 24000;
+constexpr std::int64_t kEyeblossomOpenStart = 12600;
+constexpr std::int64_t kEyeblossomOpenEnd = 23401;
+
+bool eyeblossomIsOpenVariant(const BlockState &state) {
+  return state.is(Blocks::OPEN_EYEBLOSSOM) ||
+         state.is(Blocks::POTTED_OPEN_EYEBLOSSOM);
+}
+
+// `EyeblossomBlock.Type.transform()` / `FlowerPotBlock.opposite(state)`。
+BlockState eyeblossomOppositeState(const BlockState &state) {
+  if (state.is(Blocks::OPEN_EYEBLOSSOM))
+    return Blocks::CLOSED_EYEBLOSSOM.defaultState();
+  if (state.is(Blocks::CLOSED_EYEBLOSSOM))
+    return Blocks::OPEN_EYEBLOSSOM.defaultState();
+  if (state.is(Blocks::POTTED_OPEN_EYEBLOSSOM))
+    return Blocks::POTTED_CLOSED_EYEBLOSSOM.defaultState();
+  if (state.is(Blocks::POTTED_CLOSED_EYEBLOSSOM))
+    return Blocks::POTTED_OPEN_EYEBLOSSOM.defaultState();
+  return state;
+}
+
+// 属性缺省（`TriState.DEFAULT`）时折叠为 `type.open`，等价于“不切换”。
+bool eyeblossomShouldBeOpen(const BlockState &state,
+                            std::optional<bool> attribute) {
+  return attribute.value_or(eyeblossomIsOpenVariant(state));
+}
+
+// `randomTick` 只拿到只读的 `RandomTickAccess`，`tick` 拿到 `World`。
+// 为避免两份状态切换逻辑漂移，用两个轻量宿主把“读属性 / 读邻格 / 写方块 / 排刻”抽象出来，
+// 下面的 `eyeblossomTryChangeState` 是唯一实现。
+struct RandomTickEyeblossomHost {
+  RandomTickAccess &level;
+  std::optional<bool> open() const { return level.eyeblossomOpen(); }
+  BlockState blockAt(Pos pos) const { return level.getBlock(pos); }
+  void setBlock(Pos pos, BlockState state) { level.setBlock(pos, state, 3); }
+  void scheduleTick(Pos pos, const Block &block, int delay) {
+    level.scheduleTick(pos, block, delay);
+  }
+};
+
+struct WorldEyeblossomHost {
+  World &world;
+  std::optional<bool> open() const { return eyeblossomOpenIn(world); }
+  BlockState blockAt(Pos pos) const { return world.getBlock(pos); }
+  void setBlock(Pos pos, BlockState state) { world.setBlock(pos, state, 3); }
+  void scheduleTick(Pos pos, const Block &block, int delay) {
+    world.scheduleTick(pos, block, delay);
+  }
+};
+
+// `EyeblossomBlock.tryChangingState`（`EyeblossomBlock.java:79-99`）：
+// 切换状态后对 `pos.offset(-3,-2,-3)`..`pos.offset(3,2,3)` 内仍为旧状态的
+// 邻近眼花按 `nextIntBetweenInclusive(sqrt(dist)*5, sqrt(dist)*10)` 重新排刻。
+template <class Host>
+bool eyeblossomTryChangeState(Host &host, Pos pos, const BlockState &state,
+                              Random &random) {
+  const bool isOpen = eyeblossomIsOpenVariant(state);
+  if (eyeblossomShouldBeOpen(state, host.open()) == isOpen)
+    return false;
+  host.setBlock(pos, eyeblossomOppositeState(state));
+  // TODO(Batch 6): `level.gameEvent(GameEvent.BLOCK_CHANGE, pos, Context.of(state))`。
+  // TODO(Batch 11): `newType.spawnTransformParticle(level, pos, random)` 与
+  // `playSound(null, pos, longSwitchSound, BLOCKS, 1.0F, 1.0F)`。原版在排邻近刻之前会先
+  // 消费 4 个 `nextDouble()` 用于粒子；本仓库尚无粒子系统，粒子落地时必须把这一步补回
+  // 同一位置，否则邻近重排刻的随机序列与带粒子的原版不一致。
+  // `BlockPos.betweenClosed`：x 最快、其次 y、最后 z。
+  for (int z = pos.z - 3; z <= pos.z + 3; ++z) {
+    for (int y = pos.y - 2; y <= pos.y + 2; ++y) {
+      for (int x = pos.x - 3; x <= pos.x + 3; ++x) {
+        const Pos nearby{x, y, z};
+        if (!(host.blockAt(nearby) == state))
+          continue;
+        const double dx = static_cast<double>(x - pos.x);
+        const double dy = static_cast<double>(y - pos.y);
+        const double dz = static_cast<double>(z - pos.z);
+        const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const int minDelay = static_cast<int>(distance * 5.0);
+        const int maxDelay = static_cast<int>(distance * 10.0);
+        const int delay = random.nextInt(maxDelay - minDelay + 1) + minDelay;
+        host.scheduleTick(nearby, state.block(), delay);
+      }
+    }
+  }
+  return true;
+}
+
+// `EyeblossomBlock.randomTick`（`EyeblossomBlock.java:57-62`）。
+// 26.1 的 `randomTick` 没有 `nextInt(n) == 0` 门控：`isRandomlyTicking` 由
+// `Blocks.OPEN_EYEBLOSSOM ... .randomTicks()` 决定，随机刻调度本身就是概率门。
+RandomTickResult eyeblossomRandomTick(RandomTickAccess &level, Pos pos,
+                                      const BlockState &state,
+                                      Random &random) {
+  RandomTickEyeblossomHost host{level};
+  eyeblossomTryChangeState(host, pos, state, random);
+  return RandomTickResult::Applied;
+}
+
+// `FlowerPotBlock.randomTick`（`FlowerPotBlock.java:139-155`）：同一属性判据，
+// 但只替换花盆方块，不扩散、不排邻近刻。
+RandomTickResult pottedEyeblossomRandomTick(RandomTickAccess &level, Pos pos,
+                                            const BlockState &state,
+                                            Random &random) {
+  RandomTickEyeblossomHost host{level};
+  const bool isOpen = eyeblossomIsOpenVariant(state);
+  if (eyeblossomShouldBeOpen(state, host.open()) == isOpen)
+    return RandomTickResult::Applied;
+  host.setBlock(pos, eyeblossomOppositeState(state));
+  // TODO(Batch 11): `newType.spawnTransformParticle` 与 `playSound(longSwitchSound)`。
+  (void)random;
+  return RandomTickResult::Applied;
+}
+
+// `EyeblossomBlock.tick`（`EyeblossomBlock.java:64-69`）；`super.tick(...)`
+// 是 `BlockBehaviour.tick` 的空实现。26.1 的 `updateShape` 没有覆写，继承
+// `VegetationBlock` 的支撑检查，因此这里也不额外绑定 `updateShape`。
+void eyeblossomTick(World &world, Pos pos, const BlockState &state,
+                    Random &random) {
+  WorldEyeblossomHost host{world};
+  eyeblossomTryChangeState(host, pos, state, random);
+}
+
 } // namespace
+
+// `LeavesBlock.updateShape`（`LeavesBlock.java:95-104`）：只在“邻居距离 +1 需要更新”时
+// 排 1 刻。原版条件是 `distanceFromNeighbor != 1 || state.DISTANCE != distanceFromNeighbor`，
+// 即“邻接原木（0+1=1）且自己已经是 1”时不排刻，其余一律排刻。
+BlockState leavesUpdateShapeHook(World &world, Pos pos,
+                                 const BlockState &state, Direction, Pos,
+                                 const BlockState &neighbor) {
+  const int distanceFromNeighbor = leavesDistanceAt(world, neighbor) + 1;
+  if (distanceFromNeighbor != 1 ||
+      parseIntView(state.getView("distance"), kLeavesDecayDistance) !=
+          distanceFromNeighbor)
+    world.scheduleTick(pos, state.block(), 1);
+  return state;
+}
+
+// `LeavesBlock.tick`（`LeavesBlock.java:81-84`）：`setBlock(pos, updateDistance(...), 3)`。
+// 写回后若已经 `decaying`，这次 `setBlock` 会把该状态登记为随机刻候选；真正移除仍由
+// `randomTick` 完成，与原版完全一致（`tick` 本身不 drop / 不 remove）。
+void leavesTickHook(World &world, Pos pos, const BlockState &state, Random &) {
+  world.setBlock(pos, leavesUpdateDistance(world, pos, state), 3);
+}
+
+// `LeavesBlock.getStateForPlacement`（`LeavesBlock.java:161-166`）：`persistent = true`
+// + `WATERLOGGED = replacedFluidState.is(Fluids.WATER)`，随后 `updateDistance`。
+BlockState leavesPlacementState(const Block &block, World &world, Pos pos) {
+  const bool waterlogged = fluidStateOf(world.getBlock(pos)).is(Fluids::water());
+  BlockState state = block.defaultState().with("persistent", "true");
+  if (state.hasProperty("waterlogged"))
+    state = state.with("waterlogged", waterlogged ? "true" : "false");
+  return leavesUpdateDistance(world, pos, state);
+}
 
 FireOdds fireFlammability(const BlockState &state) {
   if (state.hasProperty("waterlogged") &&
@@ -1576,6 +1800,20 @@ BlockState baseFireStateForPlacement(const RandomTickAccess &level, Pos pos) {
   return Blocks::FIRE.defaultState();
 }
 
+// 属性采样：随机刻抽象、方块 `tick` 与 `updateShape` 都走这唯一一份实现。
+std::optional<bool> eyeblossomOpenIn(const World &world) {
+  const DimensionTypeSpec &dim = world.dimension();
+  if (dim.hasFixedTime || dim.defaultClock != "minecraft:overworld")
+    return std::nullopt;
+  std::int64_t ticks = world.dayTime() % 24000;
+  if (ticks < 0)
+    ticks += 24000;
+  return ticks >= 12600 && ticks < 23401;
+}
+// 上面的 24000/12600/23401 与 `kEyeblossomPeriod`/`kEyeblossomOpenStart`/
+// `kEyeblossomOpenEnd` 是同一组 26.1 关键帧；常量定义在文件前部的匿名命名空间内，
+// 此处按数值直写以保持 `Timelines.OVERWORLD_DAY` 的字面量可读性。
+
 namespace detail {
 void bindRandomTickBehaviour(Block &block) {
   if (&block == &Blocks::BROWN_MUSHROOM || &block == &Blocks::RED_MUSHROOM) {
@@ -1688,8 +1926,19 @@ void bindRandomTickBehaviour(Block &block) {
              copper && copper->next) {
     block.behaviours_.randomTick = &weatheringCopperRandomTick;
   }
-  // TODO: TURTLE_EGG (EntityType.TURTLE + EnvironmentAttributes),
-  // OPEN/CLOSED_EYEBLOSSOM & POTTED_*_EYEBLOSSOM (EnvironmentAttributes).
+  // `EyeblossomBlock.java:57-69`：`randomTick` 与 `tick` 都走 `tryChangingState`。
+  // `tick` 只由本方块自己的邻近重排刻触发（`tryChangingState` 内），因此两个槽位都要
+  // 登记；`potted_*` 走 `FlowerPotBlock.randomTick` 的独立分支。
+  if (&block == &Blocks::OPEN_EYEBLOSSOM ||
+      &block == &Blocks::CLOSED_EYEBLOSSOM) {
+    block.behaviours_.randomTick = &eyeblossomRandomTick;
+    block.behaviours_.tick = &eyeblossomTick;
+  } else if (&block == &Blocks::POTTED_OPEN_EYEBLOSSOM ||
+             &block == &Blocks::POTTED_CLOSED_EYEBLOSSOM) {
+    block.behaviours_.randomTick = &pottedEyeblossomRandomTick;
+  }
+  // TODO: TURTLE_EGG（阻塞于 `EntityType.TURTLE` 与 `TURTLE_EGG_HATCH_CHANCE`
+  // 环境属性；26.1 `TurtleEggBlock.randomTick` 还需要实体查询与 `gameEvent`）。
 }
 } // namespace detail
 

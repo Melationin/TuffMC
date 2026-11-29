@@ -278,6 +278,10 @@ public:
     return true;
   }
 
+  std::optional<bool> eyeblossomOpen() const override {
+    return eyeblossomOpenIn(world_);
+  }
+
   bool dropBlockResources(Pos pos, const BlockState &state,
                           Random &random) override {
     (void)random;

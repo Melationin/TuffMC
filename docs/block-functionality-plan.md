@@ -14,8 +14,9 @@
 | 耕地干涸缺降水/生物群系 | **均已实现** | `weather.cpp:254-264`、`random_tick.cpp:935-961` |
 | 羊毛火焰传播未做 | **207 条可燃表与 Java 逐条一致** | `random_tick.cpp:1339-1555` vs `FireBlock.java:437` |
 
-**真正缺的是**：树叶 `updateShape -> updateDistance`（`grep '"distance"' src/` = 0，**树叶永不衰减**）、
-以及下文 10 类新机制。
+**真正缺的是**（分析时）：树叶 `updateShape -> updateDistance`、以及下文 10 类新机制。
+树叶整条传播链已在 `block-functionality` 分支补齐（见 [batch6-leaves-eyeblossom-light-docs.md](batch6-leaves-eyeblossom-light-docs.md)）；
+`grep -rn '"distance"' src/` 现在有输出。
 
 **另发现真 bug**：`world_tick.cpp:463-469` 的 `tickPrecipitation` Y 坐标用了 `(idx>>8)&15`，
 应为 `minY + (val>>16 & 15)`（对照 `Level.java:1071-1075`）——降水刻全部落在世界底部。
@@ -65,8 +66,9 @@
 - 门/栅栏门/活板门/按钮/拉杆/压力板的 `BLOCK_OPEN/CLOSE/ACTIVATE`
 
 ### Batch 7 — 纯方块逻辑：植物族（零新机制）
-树叶 `updateDistance`、甘蔗/仙人掌/可可果/竹子 `updateShape`、紫水晶簇、蘑菇 `canSurvive`、
+甘蔗/仙人掌/可可果/竹子 `updateShape`、紫水晶簇、蘑菇 `canSurvive`、
 海带/海带茎/气泡柱/海草、睡莲、珊瑚、海泡菜、苔藓蔓延
+（树叶 `updateDistance` 与眼花昼夜切换已提前在 Batch 6 补齐）
 
 ### Batch 8 — 纯方块逻辑：建筑与交互族（零新机制）
 门/活板门/床 `getStateForPlacement`、绊线与绊线钩 `updateShape`、阳光探测器 `tick`、
@@ -110,4 +112,4 @@
 
 - `Block::supported()` 为 **633 true / 535 false**（统计 `src/generated/blocks_registry.inc`），不是 547/621。
 - 树苗成树、耕地降水分支、战利品表**均已实现**；此前的「未实现」记录有误，已在 `BLOCK_TODO.md` 与 `docs/compatibility.md` 修正。
-- 树叶**自然衰减**确实未实现：缺 `updateShape -> scheduleTick(1) -> tick -> updateDistance` 整条链。
+- 树叶**自然衰减**在分析时尚缺 `updateShape -> scheduleTick(1) -> tick -> updateDistance` 整条链，现已实现。

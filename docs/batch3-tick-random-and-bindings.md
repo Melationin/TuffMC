@@ -24,7 +24,8 @@ void Block::tick(World &world, Pos pos, const BlockState &state,
 对照 `BlockBehaviour.tick(BlockState, ServerLevel, BlockPos, RandomSource)`。
 26.1 的 49 个 `tick` 覆写里只有 3 个真正消费 `RandomSource`：
 `FrostedIceBlock`、`EyeblossomBlock`、`FrogspawnBlock`。签名仍对所有方块统一携带随机源，
-与原版一致。
+与原版一致。（`EyeblossomBlock` 的槽位在 Batch 6 补齐，见
+[batch6-leaves-eyeblossom-light-docs.md](batch6-leaves-eyeblossom-light-docs.md)。）
 
 ### 传入的随机源与随机序列消耗顺序
 

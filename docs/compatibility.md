@@ -72,7 +72,7 @@ C++ 侧按 `LevelTicks`/`LevelChunkTicks` 实现：每个已加载区块一个�
 
 - 区块与子区块按原版 `LevelChunk`/`LevelChunkSection` 分层，子区块内部是 palette + 索引的压缩存储（单值 0 位、8 位、16 位三档切换，`hasOnlyAir` 快速路径），区块表是哈希表。四张 live heightmap 的下降回扫复用写入已定位区块，16 对齐时跳过空 section 并直接沿目标列读 `Section`，非对齐世界保留逐格路径。每个方块类型是进程级单例 `Block`（对应原版 `Blocks` 的静态字段），构造时按 `StateDefinition` 注册自身与全部状态；`BlockState` 持有 `Block*` 与 32 位注册 ID，拷贝是两个机器字，`state.is(Blocks.SAND)` 就是原版 `getBlock() == Blocks.SAND` 的指针比较，`with` 是 `StateHolder.setValue` 的变体索引转移，属性读取按属性名二分查找。详见下文“方块状态与区块存储”。
 - 尚未实现完整随机刻蔓延（如草方块/火焰烧毁蔓延）、天气、睡眠、动态世界边界动画、袭击与完整原版命令系统。多维度基础（`D-1 / D-2`：`DimensionTypeSpec` 26.1 内置/自定义维度类型校验、`world_gen_settings.dat` `dimensions` 解析与 `dimensions/<ns>/<path>` 目录解析、`ServerWorldSet` 多维度容器、共享时钟单次推进、维度 `waterEvaporates` / `fastLava` 语义与协议 775 `ClientboundRespawnPacket` 会话切维方法）、**POI 兴趣点系统（`D-3a`）**（`include/redstone/poi.hpp` / `src/poi.cpp`：21 种原版 `PoiTypes`、扁平状态查表、4 字节压缩条目与小密度线性扫/高密度开放寻址升级、每列 per-type section 位图、`findClosestPortal`、Anvil `poi/r.x.z.mca` NBT 编解码与 `World` 增量维护），以及 **下界传送门语义与跨维度传送（`D-3b`）**（`include/redstone/portal.hpp` / `src/portal.cpp`：`PortalShape` `2×3` 至 `21×21` 框架识别与 `Fire`/`SoulFire` 自动点门、`NetherPortalBlock` 轴向 `updateShape` 级联坍塌与 `entityInside`、`PortalForcer` 基于 POI 的 `16`/`128` 半径搜索及已加载区块中的寻址/平台建门、实体 `portalCooldown=300` / `PortalProcessor`、`1:8`/`8:1` 坐标缩放与 `TicketType::Portal` 半径 3 加载票）均已落地（仅完成 C++ 单元测试/回归，尚未运行真实 26.1 服务端传送门差分）。**当前仍保留 `TODO` 的边界**：目标落点区域未加载时，`PortalForcer` 与跨维传送信道不会自动建门也不会传送实体（按未加载边界安全跳过；世界生成已可用，但传送门仍只搜索已加载区块）；`WorldChunkManager` 异步 `poi/*.mca` 读写挂载、村庄 `DistanceTracker`、`NetherPortalBlock::randomTick` 僵尸猪灵生成、末地传送门/折跃门、火焰蔓延销毁刻与协议玩家物理进门等待延迟（`Session` 仍为无物理创造编辑端）仍为 `TODO`。`--ticketed-world` 可加载带 `region` 目录的多维度；启用 `--worldgen <assets/worldgen26_1>` 时，缺失区块会按加载票等级在线生成（FULL 安装进 `World`，34..44 仅推进生成缓存），生成区块由专用 I/O 线程写回 Anvil。L-1/L-2a/L-2b/L-3 的 16³ 双层数据、官方光学与方向面元数据、后台交接、四张 final-chunk 高度图、方块/天空光传播及 775 初包/增量光照包已落地，见[光照](light-engine.md)。native 服务端启用该路径；未知光学或未完成传播保持 `protocolReady=false` 并延后区块发送。已有 `/tick`（`src/command.cpp`）和核心 `/time` 命令（`--ticketed-world` 启用），不含完整原版命令树、选择器与其余命令。草方块随机蔓延/退化不在当前循环中。
-- 时间：除了从 `level.dat` 的 `Time` 恢复并持久化 `gameTime`，内置 `minecraft:overworld` 与 `minecraft:the_end` 两个 World Clocks（独立于 `gameTime`）现已支持 `world_clocks.dat` 读写、775 同步、核心 `/time`、四个内置 timeline 与六个内置时间标记；`advance_time`、`tnt_explodes`、`water_source_conversion`、`lava_source_conversion` 已接入文件读取。多维度下 `ServerWorldSet` 共享同一份时钟，每刻只推进一次。仍未实现玩家睡眠跳转、在线 gamerule 写入及自定义 datapack 时钟/非空标记。光照仍不写回 Anvil，也没有从 Anvil 光照数据恢复（属于[阶段 2](../PLAN.md#阶段-2--光照)的 L-4）。
+- 时间：除了从 `level.dat` 的 `Time` 恢复并持久化 `gameTime`，内置 `minecraft:overworld` 与 `minecraft:the_end` 两个 World Clocks（独立于 `gameTime`）现已支持 `world_clocks.dat` 读写、775 同步、核心 `/time`、四个内置 timeline 与六个内置时间标记；`advance_time`、`tnt_explodes`、`water_source_conversion`、`lava_source_conversion` 已接入文件读取。多维度下 `ServerWorldSet` 共享同一份时钟，每刻只推进一次。仍未实现玩家睡眠跳转、在线 gamerule 写入及自定义 datapack 时钟/非空标记。光照的 Anvil 读写见下文 L-4c 条目与「方块覆盖范围补充」末段。
 - 注册表覆盖本批方块、物品与实体类型，不包含全游戏内容。**碰撞与轮廓形状已全量静态导出**（`src/generated/block_shapes.inc` 覆盖 29,873 个状态，见 `BLOCK_TODO.md` 第 9 条），不再「保守按整方块处理」；但位置相关的动态形状（`getShape(state, level, pos, ctx)` / `getOffset`）只有 `moving_piston`、脚手架、细雪、光源与流体五处接了 `CollisionContext`，其余依赖位置的形状仍取静态值。未实现方的回调与硬度/推动反应不保证原版一致，因此不能用含其他机制方块的存档推断本批逻辑错误或正确。
 - 墙及活塞的盒形状实现覆盖本批方块；与未实现方块标签、特殊面的互动仍待扩充。简单实体的 AABB/方块碰撞、粘液块落地反弹、移动活塞/粘液块的实体推挤与蜂蜜粘性位移已实现；实体间碰撞与载具乘客仍为 TODO。
 - **仍未实现**：方块音效、粒子、`levelEvent` 广播、客户端通知，以及 `GameEvent`／振动系统（注意 `Session::sendGameEvent` 是 `ClientboundGameEventPacket` 的天气/重生事件，与此无关）。音符盒只保证本批范围内的更新路径；不模拟头颅自定义声音。
@@ -85,7 +85,18 @@ C++ 侧按 `LevelTicks`/`LevelChunkTicks` 实现：每个已加载区块一个�
 - 计划刻按 `LevelTicks`/`LevelChunkTicks` 的区块容器结构实现，收集与执行阶段分开；`scheduledTicks()` 只是按区块和 `DRAIN_ORDER` 排序的只读快照，不再参与模拟。直接调用 `World::unloadChunk` 时仍仅停止 tick 并保留内存容器；在 `--ticketed-world` 真实驱逐路径中，`WorldChunkManager` 会先完成脏写盘确认再移除 `World` 节点。
 - 传统 `--world` 与 `redstone_cli` 支持通过 `--dimension <ns:path>`（或显式 `--region`）选择存档中的目标维度只读导入；`--ticketed-world` 会通过 `ServerWorldSet` 发现所有带现有 `region` 目录的已配置维度并同服推进，由 `--dimension` 指定默认进入的主维度（默认 `minecraft:overworld`），详见 [读取说明](storage.md)。不会自动生成缺失的维度；启用 `--worldgen` 时缺失区块会生成。
 
-后续验收继续补真实服务端逐刻差分。状态驻留、`Block` 单例身份、palette 存储、碰撞形状缓存、计划刻区块容器、方块事件插入序哈希集合、流体刻、L-1 光照数据/线程交接、L-2a 方块光、L-2b 天空光和 L-3 协议光照已落地；随机刻已实现（见上文「方块覆盖范围补充」）；Anvil 光照导入/写回仍未实现。不得用性能优化改变更新语义。
+后续验收继续补真实服务端逐刻差分。状态驻留、`Block` 单例身份、palette 存储、碰撞形状缓存、计划刻区块容器、方块事件插入序哈希集合、流体刻、L-1 光照数据/线程交接、L-2a 方块光、L-2b 天空光和 L-3 协议光照已落地；随机刻已实现（见上文「方块覆盖范围补充」）。Anvil 光照导入/写回**已实现**，且**两条载入路径都走同一条持久化光照复用链路**：读取见
+`src/world/chunk/storage.cpp:255-291`（`isLightOn` + 每区段 `BlockLight`/`SkyLight` 半字节数组）、
+`src/world/chunk/terrain_codec.cpp:259` `parseLightLayer` → `src/world/level/chunk_map.cpp:314`
+→ `src/world/level/chunk_storage.cpp:858` → `src/world/light/service.cpp:1554`
+`applyPersistedChunkLight`；写回见 `src/world/level/chunk_manager/residency_persistence.cpp:1043-1084`
+→ `src/world/chunk/terrain_codec.cpp:1409` `patchChunkLight`（全零层省略，`isLightOn=false` 时清除
+过时的 `BlockLight`/`SkyLight`）。旧 `--world`/`--schematic` 只读导入同样经
+`World::setChunkPersistedLight` 生效：`refreshLightSnapshots()` 只是把区块重新投递给光照引擎，
+`makeLightChunkInput` 会带上该区块的 `persistedLight`，因此导入世界的初始光照来自存档而非重算
+（`world_chunk_manager` CTest 的 “importWorld preserves persisted isLightOn=1 light on enableLighting”
+覆盖该路径）。唯一仍缺的是写回：这些路径本来就不落盘。
+详见 [light-engine.md](light-engine.md#anvil-光照持久化与当前边界)。 不得用性能优化改变更新语义。
 
 ## 方块基建补记（2026-11-29，branch `block-functionality`）
 
@@ -104,7 +115,7 @@ C++ 侧按 `LevelTicks`/`LevelChunkTicks` 实现：每个已加载区块一个�
 | 存储型 BE 业务逻辑 | `include/redstone/world/block/entity/storage_entities.hpp`、`src/world/block/entity/storage_entities.cpp` | 13 种；其中 campfire 烹饪、beehive 取蜜、shelf 通电交换、brushable 刷扫仍为 TODO（阻塞点见 `docs/batch5-storage-block-entities.md`）。 |
 | BE 创建时机修正 | `src/world/level/block_updates.cpp` | 对齐 `LevelChunk.setBlockState`：`hasBlockEntity()` 时创建 BE **与 flags 512 无关**（512 只门控 `onPlace`）。 |
 
-**仍确实未实现**（本节不得被理解为已完成）：方块音效／粒子／`levelEvent`；`GameEvent`／振动；树叶自然衰减传播；BE 协议同步 `buildUpdateTag`（仅 Piston）；crafter/trial_spawner/vault/sculk/command_block/structure_block/jigsaw/beacon/conduit 等的业务逻辑；眼花昼夜切换；6 个地物依赖方块的骨粉；Anvil 光照导入/写回。
+**仍确实未实现**（本节不得被理解为已完成）：方块音效／粒子／`levelEvent`；`GameEvent`／振动；BE 协议同步 `buildUpdateTag`（仅 Piston）；crafter/trial_spawner/vault/sculk/command_block/structure_block/jigsaw/beacon/conduit 等的业务逻辑；6 个地物依赖方块的骨粉。**本轮已补**：树叶自然衰减传播、眼花昼夜切换。Anvil 光照导入/写回的两条载入路径与写回均已实现（见上文）；仍未实现的是只读路径的**写回**（这些路径不落盘）与真实 26.1 全图夹具覆盖。
 
 ## 计划刻与方块事件队列（2026-11-06，按原版结构）
 
@@ -176,9 +187,10 @@ C++ 侧按 `LevelTicks`/`LevelChunkTicks` 实现：每个已加载区块一个�
 与蘑菇 `isSolidRender()` 判定。`src/world/block/random_tick.cpp`（1758 行、26 个处理器）已覆盖
 草/菌丝/菌岩、铜氧化、紫水晶母岩、蘑菇、藤蔓、滴水石柱、海带类、竹子、可可果、甘蔗、
 仙人掌、甜浆果、下界疣、作物/瓜茎、红石矿、雪层、冰/霜冰、干涸恶魂、耕地湿润等。
-**仍待实现**：树叶自然衰减（`updateShape → scheduleTick(1) → tick → updateDistance` 传播链
-完全缺失，`grep -rn '"distance"' src/` 无输出，故树叶不会因失去原木而衰减）、
-海龟蛋孵化（阻塞于 Turtle 实体与 `EnvironmentAttributes`）、眼花昼夜切换（同上）。
+**本轮已补**：树叶自然衰减传播链（`updateShape → scheduleTick(1) → tick → updateDistance`，
+含 `LeavesBlock.getStateForPlacement` 的 `persistent=true`）与眼花昼夜切换
+（`open_eyeblossom`/`closed_eyeblossom` 及其花盆变体）。
+**仍待实现**：海龟蛋孵化（阻塞于 Turtle 实体与 `TURTLE_EGG_HATCH_CHANCE` 环境属性）。
 以上结论当前基于源码对照与 C++ 回归测试，尚未运行真实 26.1 服务端差分。
 
 方块标签默认使用官方 26.1 原版快照；世界接口可显式重载有序目录或普通 ZIP

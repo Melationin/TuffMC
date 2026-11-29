@@ -54,7 +54,7 @@ ctest --test-dir build-jemalloc -C Release --output-on-failure
 
 L-3 将光照协议夹具交给同一官方 codec 验证 **202 包通过**，其中包含初始 `level_chunk_with_light`、动态 `light_update`、drained incomplete 后的 ready 补差、被 incomplete 淘汰的未发送 ready 基准、缺层和真实 World unload/reload；既有交互/实体协议夹具另有 **490 包通过**。验证脚本会临时重导出资产，完成后恢复仓库版本。没有启动真实 Minecraft 客户端，也没有运行本轮真实 26.1 服务端逐 tick 差分，不能声称原版等价。
 
-仍有明确 TODO：真实 ServerPlayer 服务端物理与推挤、其他玩家模型/放置碰撞、动态区块跟踪、玩家拾取/容器与生存、任意物品组件/工具与完整 BlockPlaceContext、聊天与配方、其他生物群系、音效粒子和完整元数据优化。天空光/方块光传播和协议光照包已接入，但 Anvil 光照导入/写回、未支持光学的完整定义、真实客户端渲染与 L-4 生命周期/性能门槛仍未验收；`biome` 统一为 plains。流体状态和流体刻已经运行并完成 F-7 当前核心验收，剩余差分与性能补证见 [F-9a/F-9b](../PLAN.md#阶段-25--流体补充验收)及[流体验收证据](fluid-acceptance.md)。网络支持是创造编辑入口，不代表完整原版多人服务端等价。
+仍有明确 TODO：真实 ServerPlayer 服务端物理与推挤、其他玩家模型/放置碰撞、动态区块跟踪、玩家拾取/容器与生存、任意物品组件/工具与完整 BlockPlaceContext、聊天与配方、其他生物群系、音效粒子和完整元数据优化。天空光/方块光传播和协议光照包已接入；Anvil 光照导入/写回已实现（见[光照](light-engine.md#anvil-光照持久化与当前边界)），但未支持光学的完整定义、真实客户端渲染与 L-4 生命周期/性能门槛仍未验收；`biome` 统一为 plains。流体状态和流体刻已经运行并完成 F-7 当前核心验收，剩余差分与性能补证见 [F-9a/F-9b](../PLAN.md#阶段-25--流体补充验收)及[流体验收证据](fluid-acceptance.md)。网络支持是创造编辑入口，不代表完整原版多人服务端等价。
 
 ## 命令系统与 `/tick`
 
