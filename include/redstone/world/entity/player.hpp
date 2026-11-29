@@ -5,6 +5,7 @@
 /// 玩家实体虽不依赖服务端 AI，但需要处理客户端权威移动包（`applyClientMovement`）、
 /// 物品/经验球拾取、旁观者空间桶位同步与床铺睡眠进度等原版 26.1 服务端玩家逻辑。
 
+#include "redstone/core/codec.hpp"
 #include "redstone/world/entity/living_entity.hpp"
 
 #include <functional>
@@ -45,6 +46,34 @@ public:
 private:
   int tickCount_ = 0;
   std::map<std::string, int, std::less<>> endTicks_;
+};
+
+/// 对应原版 26.1 `net.minecraft.world.entity.monster.warden.WardenSpawnTracker`。
+struct WardenSpawnTracker {
+  static constexpr int kMaxWarningLevel = 4;
+  static constexpr double kPlayerSearchRadius = 16.0;
+  static constexpr int kDecreaseWarningLevelInterval = 12000;
+  static constexpr int kWarningLevelIncreaseCooldown = 200;
+
+  int ticksSinceLastWarning = 0;
+  int warningLevel = 0;
+  int cooldownTicks = 0;
+
+  void tick() noexcept;
+  void reset() noexcept {
+    ticksSinceLastWarning = 0;
+    warningLevel = 0;
+    cooldownTicks = 0;
+  }
+  bool onCooldown() const noexcept { return cooldownTicks > 0; }
+  void setWarningLevel(int level) noexcept;
+  void increaseWarningLevel() noexcept;
+  void copyFrom(const WardenSpawnTracker &other) noexcept;
+  static std::optional<int> tryWarn(World &world, Pos pos,
+                                    ServerPlayer &triggerPlayer);
+
+  friend bool operator==(const WardenSpawnTracker &,
+                         const WardenSpawnTracker &) = default;
 };
 
 /// 服务端权威玩家实体（`minecraft:player`），在构造时将 `isPlayer_` 置为 `true` 以便引擎快速识别玩家。
@@ -99,6 +128,8 @@ public:
   void die(World &world, const DamageSource &source) override;
   void stopSleeping(World &world) override;
   void stopSleeping() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
 
   float getCurrentItemAttackStrengthDelay() const noexcept;
   float getAttackStrengthScale(float adjustTicks = 0.5f) const noexcept;
@@ -144,6 +175,7 @@ public:
   int takeXpDelay = 0;
   PlayerFoodData foodData;
   ItemCooldowns cooldowns;
+  WardenSpawnTracker wardenSpawnTracker;
   /// 物品拾取回调钩子：之所以通过回调解耦，是因为实体核心库不直接持有协议玩家背包，由服务端会话层注入并返还实际收进背包的物品数量。
   std::function<int(const ItemStack &)> onItemPickup;
   /// 装备/手持槽位被世界系统修改（如 Mending 修补、Thorns 耗耐久、/enchant）时通知会话层同步背包。
@@ -163,5 +195,14 @@ private:
 bool allPlayersSleptThroughNight(const World &world);
 /// 判断方块状态是否为床方块（`*_bed`）。
 bool isBedBlock(const BlockState &state);
+
+namespace codec {
+
+template <> struct NbtCodec<WardenSpawnTracker> {
+  static nbt::Tag encode(const WardenSpawnTracker &value);
+  static CodecResult<WardenSpawnTracker> decode(const nbt::Tag &tag);
+};
+
+} // namespace codec
 
 } // namespace redstone

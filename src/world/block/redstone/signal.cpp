@@ -1,4 +1,5 @@
 #include "world/block/redstone/internal.hpp"
+#include "world/block/blocks/block_families_internal.hpp"
 #include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/entity/entity.hpp"
 
@@ -284,6 +285,7 @@ void bindRedstoneBehaviours(Block &block) {
   //   chiseled_bookshelf → `getLastInteractedSlot() + 1`
   //   decorated_pot      → `AbstractContainerMenu.getRedstoneSignalFromBlockEntity`
   detail::bindStorageAnalogOutput(block);
+  detail::bindSculkRedstoneBehaviours(block, s);
 }
 } // namespace detail
 

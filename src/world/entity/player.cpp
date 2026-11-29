@@ -524,6 +524,7 @@ void ServerPlayer::tick(World &world) {
   if (takeXpDelay > 0)
     --takeXpDelay;
   cooldowns.tick();
+  wardenSpawnTracker.tick();
 
   baseTick(world);
   if (!isAlive())
@@ -587,5 +588,146 @@ bool allPlayersSleptThroughNight(const World &world) {
   });
   return anyNonSpectator && allSlept;
 }
+
+void WardenSpawnTracker::tick() noexcept {
+  if (ticksSinceLastWarning >= kDecreaseWarningLevelInterval) {
+    setWarningLevel(warningLevel - 1);
+    ticksSinceLastWarning = 0;
+  } else {
+    ++ticksSinceLastWarning;
+  }
+
+  if (cooldownTicks > 0)
+    --cooldownTicks;
+}
+
+void WardenSpawnTracker::setWarningLevel(int level) noexcept {
+  warningLevel = std::clamp(level, 0, kMaxWarningLevel);
+}
+
+void WardenSpawnTracker::increaseWarningLevel() noexcept {
+  if (!onCooldown()) {
+    ticksSinceLastWarning = 0;
+    cooldownTicks = kWarningLevelIncreaseCooldown;
+    setWarningLevel(warningLevel + 1);
+  }
+}
+
+void WardenSpawnTracker::copyFrom(const WardenSpawnTracker &other) noexcept {
+  warningLevel = other.warningLevel;
+  cooldownTicks = other.cooldownTicks;
+  ticksSinceLastWarning = other.ticksSinceLastWarning;
+}
+
+std::optional<int> WardenSpawnTracker::tryWarn(World &world, Pos pos,
+                                               ServerPlayer &triggerPlayer) {
+  // TODO: check hasNearbyWarden(world, pos) in 48x48x48 AABB once Warden entity exists.
+  const Vec3 origin{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+  constexpr double kRadiusSq = kPlayerSearchRadius * kPlayerSearchRadius;
+
+  std::vector<ServerPlayer *> players;
+  world.playerGrid().forEachNonSpectatorPlayer([&](Entity &e) {
+    auto *p = dynamic_cast<ServerPlayer *>(&e);
+    if (!p || !p->isAlive())
+      return true;
+    if ((p->position - origin).lengthSqr() < kRadiusSq)
+      players.push_back(p);
+    return true;
+  });
+
+  if (std::find(players.begin(), players.end(), &triggerPlayer) == players.end())
+    players.push_back(&triggerPlayer);
+
+  for (ServerPlayer *p : players) {
+    if (p->wardenSpawnTracker.onCooldown())
+      return std::nullopt;
+  }
+
+  ServerPlayer *highest = players.front();
+  for (ServerPlayer *p : players) {
+    if (p->wardenSpawnTracker.warningLevel >
+        highest->wardenSpawnTracker.warningLevel) {
+      highest = p;
+    }
+  }
+
+  highest->wardenSpawnTracker.increaseWarningLevel();
+  const WardenSpawnTracker synced = highest->wardenSpawnTracker;
+  for (ServerPlayer *p : players)
+    p->wardenSpawnTracker.copyFrom(synced);
+
+  return synced.warningLevel;
+}
+
+void ServerPlayer::addAdditionalSaveData(nbt::Tag &compound) const {
+  LivingEntity::addAdditionalSaveData(compound);
+  nbt_util::putTag(compound, "warden_spawn_tracker",
+                   codec::encodeNbt(wardenSpawnTracker));
+}
+
+void ServerPlayer::readAdditionalSaveData(const nbt::Tag &compound) {
+  LivingEntity::readAdditionalSaveData(compound);
+  if (const nbt::Tag *trackerTag =
+          nbt_util::getField(compound, "warden_spawn_tracker")) {
+    if (auto decoded = codec::decodeNbt<WardenSpawnTracker>(*trackerTag);
+        decoded.hasValue()) {
+      wardenSpawnTracker = decoded.value();
+    }
+  } else {
+    wardenSpawnTracker.reset();
+  }
+}
+
+namespace codec {
+
+nbt::Tag NbtCodec<WardenSpawnTracker>::encode(const WardenSpawnTracker &value) {
+  nbt::Tag root = nbt_util::compoundTag();
+  nbt_util::putTag(root, "ticks_since_last_warning",
+                   nbt_util::int32Tag(std::max(0, value.ticksSinceLastWarning)));
+  nbt_util::putTag(root, "warning_level",
+                   nbt_util::int32Tag(std::clamp(
+                       value.warningLevel, 0, WardenSpawnTracker::kMaxWarningLevel)));
+  nbt_util::putTag(root, "cooldown_ticks",
+                   nbt_util::int32Tag(std::max(0, value.cooldownTicks)));
+  return root;
+}
+
+CodecResult<WardenSpawnTracker>
+NbtCodec<WardenSpawnTracker>::decode(const nbt::Tag &tag) {
+  if (tag.type != 10) {
+    return CodecResult<WardenSpawnTracker>::fail(
+        CodecErrorCode::InvalidType, "WardenSpawnTracker must be compound");
+  }
+  auto readNonNeg = [&](std::string_view key) -> CodecResult<int> {
+    const nbt::Tag *f = nbt_util::getField(tag, key);
+    if (!f)
+      return CodecResult<int>::ok(0);
+    if (f->type < 1 || f->type > 4 || f->number < 0) {
+      return CodecResult<int>::fail(CodecErrorCode::InvalidValue,
+                                    std::string(key) + " must be non-negative int");
+    }
+    return CodecResult<int>::ok(static_cast<int>(f->number));
+  };
+  auto since = readNonNeg("ticks_since_last_warning");
+  if (!since)
+    return CodecResult<WardenSpawnTracker>::fail(since.code(),
+                                                 since.error().message);
+  auto level = readNonNeg("warning_level");
+  if (!level)
+    return CodecResult<WardenSpawnTracker>::fail(level.code(),
+                                                 level.error().message);
+  auto cooldown = readNonNeg("cooldown_ticks");
+  if (!cooldown)
+    return CodecResult<WardenSpawnTracker>::fail(cooldown.code(),
+                                                 cooldown.error().message);
+
+  WardenSpawnTracker tracker;
+  tracker.ticksSinceLastWarning = since.value();
+  tracker.warningLevel = level.value();
+  tracker.cooldownTicks = cooldown.value();
+  return CodecResult<WardenSpawnTracker>::ok(tracker);
+}
+
+} // namespace codec
 
 } // namespace redstone

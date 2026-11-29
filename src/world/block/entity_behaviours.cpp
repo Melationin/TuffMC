@@ -2,6 +2,7 @@
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/block/entity/containers.hpp"
 #include "redstone/world/block/entity/storage_entities.hpp"
+#include "world/block/blocks/block_families_internal.hpp"
 #include "redstone/world/block/rail.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/entity/entity.hpp"
@@ -433,6 +434,8 @@ void bindEntityBlockBehaviours(Block &block) {
   } else if (&block == &Blocks::POWDER_SNOW_CAULDRON) {
     e.handlePrecipitation = &layeredCauldronHandlePrecipitation<Precipitation::Snow>;
   }
+
+  bindSculkEntityBehaviours(block, e);
 }
 } // namespace detail
 

@@ -3,6 +3,8 @@
 #include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/block/entity/storage_entities.hpp"
 #include "storage_entities_detail.hpp"
+#include "redstone/world/block/entity/sculk_entities.hpp"
+#include "sculk_entities_detail.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/level/block_entity_tickers.hpp"
 #include "redstone/world/level/world.hpp"
@@ -777,14 +779,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::Campfire>;
   case BlockEntityType::Beehive:
     return &createSkeletonBlockEntity<BlockEntityType::Beehive>;
-  case BlockEntityType::SculkSensor:
-    return &createSkeletonBlockEntity<BlockEntityType::SculkSensor>;
-  case BlockEntityType::CalibratedSculkSensor:
-    return &createSkeletonBlockEntity<BlockEntityType::CalibratedSculkSensor>;
-  case BlockEntityType::SculkCatalyst:
-    return &createSkeletonBlockEntity<BlockEntityType::SculkCatalyst>;
-  case BlockEntityType::SculkShrieker:
-    return &createSkeletonBlockEntity<BlockEntityType::SculkShrieker>;
   case BlockEntityType::ChiseledBookshelf:
     return &createSkeletonBlockEntity<BlockEntityType::ChiseledBookshelf>;
   case BlockEntityType::Shelf:
@@ -990,6 +984,25 @@ constexpr BlockEntityTypeDesc makeStorageDesc(
   return desc;
 }
 
+constexpr BlockEntityTypeDesc makeSculkDesc(
+    BlockEntityType type, std::string_view id,
+    std::span<const std::string_view> knownNbtFields,
+    BlockEntityTypeDesc::CreateFn create,
+    BlockEntityTypeDesc::SaveAdditionalFn save,
+    BlockEntityTypeDesc::LoadAdditionalFn load,
+    BlockEntityTypeDesc::TickServerFn tickServer,
+    BlockEntityTypeDesc::OnAttachFn onAttach,
+    BlockEntityTypeDesc::OnDetachFn onDetach,
+    BlockEntityTypeDesc::PreRemoveSideEffectsFn preRemove = nullptr,
+    BlockEntityTypeDesc::AnalogOutputFn analogOutput = nullptr) {
+  BlockEntityTypeDesc desc =
+      makeStorageDesc(type, id, knownNbtFields, create, save, load, preRemove,
+                      analogOutput, tickServer, /*needsGenericTicker=*/true);
+  desc.onAttach = onAttach;
+  desc.onDetach = onDetach;
+  return desc;
+}
+
 // ---------------------------------------------------------------------------
 // Static descriptor table indexed by uint8_t(BlockEntityType)
 // ---------------------------------------------------------------------------
@@ -1191,18 +1204,41 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::beehiveSave, &storage_detail::beehiveLoad,
                     &storage_detail::beehivePreRemove),
     // 36
-    makeSkeletonDesc(BlockEntityType::SculkSensor, "minecraft:sculk_sensor",
-                     kSculkSensorNbtFields),
+    makeSculkDesc(BlockEntityType::SculkSensor, "minecraft:sculk_sensor",
+                  kSculkSensorNbtFields, &sculk_detail::createSculkSensor,
+                  &sculk_detail::sculkSensorSave,
+                  &sculk_detail::sculkSensorLoad,
+                  &sculk_detail::sculkSensorTickServer,
+                  &sculk_detail::sculkSensorOnAttach,
+                  &sculk_detail::sculkSensorOnDetach, nullptr,
+                  &sculk_detail::sculkSensorAnalogOutput),
     // 37
-    makeSkeletonDesc(BlockEntityType::CalibratedSculkSensor,
-                     "minecraft:calibrated_sculk_sensor",
-                     kSculkSensorNbtFields),
+    makeSculkDesc(BlockEntityType::CalibratedSculkSensor,
+                  "minecraft:calibrated_sculk_sensor", kSculkSensorNbtFields,
+                  &sculk_detail::createCalibratedSculkSensor,
+                  &sculk_detail::sculkSensorSave,
+                  &sculk_detail::sculkSensorLoad,
+                  &sculk_detail::sculkSensorTickServer,
+                  &sculk_detail::sculkSensorOnAttach,
+                  &sculk_detail::sculkSensorOnDetach, nullptr,
+                  &sculk_detail::sculkSensorAnalogOutput),
     // 38
-    makeSkeletonDesc(BlockEntityType::SculkCatalyst,
-                     "minecraft:sculk_catalyst", kSculkCatalystNbtFields),
+    makeSculkDesc(BlockEntityType::SculkCatalyst, "minecraft:sculk_catalyst",
+                  kSculkCatalystNbtFields, &sculk_detail::createSculkCatalyst,
+                  &sculk_detail::sculkCatalystSave,
+                  &sculk_detail::sculkCatalystLoad,
+                  &sculk_detail::sculkCatalystTickServer,
+                  &sculk_detail::sculkCatalystOnAttach,
+                  &sculk_detail::sculkCatalystOnDetach),
     // 39
-    makeSkeletonDesc(BlockEntityType::SculkShrieker,
-                     "minecraft:sculk_shrieker", kSculkShriekerNbtFields),
+    makeSculkDesc(BlockEntityType::SculkShrieker, "minecraft:sculk_shrieker",
+                  kSculkShriekerNbtFields, &sculk_detail::createSculkShrieker,
+                  &sculk_detail::sculkShriekerSave,
+                  &sculk_detail::sculkShriekerLoad,
+                  &sculk_detail::sculkShriekerTickServer,
+                  &sculk_detail::sculkShriekerOnAttach,
+                  &sculk_detail::sculkShriekerOnDetach,
+                  &sculk_detail::sculkShriekerPreRemove),
     // 40
     makeStorageDesc(BlockEntityType::ChiseledBookshelf,
                     "minecraft:chiseled_bookshelf", kChiseledBookshelfNbtFields,
@@ -1478,10 +1514,6 @@ bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   case BlockEntityType::CommandBlock:
   case BlockEntityType::Conduit:
   case BlockEntityType::Jigsaw:
-  case BlockEntityType::SculkSensor:
-  case BlockEntityType::CalibratedSculkSensor:
-  case BlockEntityType::SculkCatalyst:
-  case BlockEntityType::SculkShrieker:
   case BlockEntityType::Crafter:
   case BlockEntityType::TrialSpawner:
   case BlockEntityType::Vault:

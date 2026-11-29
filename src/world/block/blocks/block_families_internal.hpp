@@ -244,4 +244,10 @@ void bindMechanismAndMiscRandomTick(Block &block, BlockBehaviours &b);
 void bindMechanismAndMiscInteractions(Block &block,
                                       BlockInteractionBehaviours &i);
 
+void bindSculkBlockBehaviours(Block &block, BlockBehaviours &b);
+void bindSculkEntityBehaviours(Block &block, BlockEntityBehaviours &e);
+void bindSculkInteractionBehaviours(Block &block,
+                                    BlockInteractionBehaviours &i);
+void bindSculkRedstoneBehaviours(Block &block, BlockSignalBehaviours &s);
+
 } // namespace redstone::detail

@@ -162,10 +162,15 @@ void testNewTickBindingsPresent() {
   for (const Block *block :
        {&Blocks::LECTERN, &Blocks::CRAFTER, &Blocks::CREAKING_HEART,
         &Blocks::COMMAND_BLOCK, &Blocks::TEST_BLOCK, &Blocks::CHEST,
-        &Blocks::ENDER_CHEST, &Blocks::SCULK_SENSOR, &Blocks::SCULK_SHRIEKER,
-        &Blocks::SCULK_CATALYST, &Blocks::SCULK_VEIN, &Blocks::TURTLE_EGG}) {
+        &Blocks::ENDER_CHEST, &Blocks::SCULK_VEIN, &Blocks::TURTLE_EGG}) {
     require(block->behaviours().tick == nullptr,
             "blocked block keeps an empty tick slot");
+  }
+  for (const Block *block :
+       {&Blocks::SCULK_SENSOR, &Blocks::CALIBRATED_SCULK_SENSOR,
+        &Blocks::SCULK_SHRIEKER, &Blocks::SCULK_CATALYST}) {
+    require(block->behaviours().tick != nullptr,
+            "sculk active/bloom blocks bind tick");
   }
   // 眼花在本轮实现：26.1 EyeblossomBlock.tick 与 randomTick 共用 tryChangingState，
   // 两者都必须有真实槽位（不再是空占位）。

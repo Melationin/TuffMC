@@ -254,6 +254,13 @@ public:
   }
 
   virtual bool isBaby() const noexcept { return false; }
+  bool wasExperienceConsumed() const noexcept { return experienceConsumed_; }
+  void skipDropExperience() noexcept { experienceConsumed_ = true; }
+  virtual bool shouldDropExperience() const { return !isBaby(); }
+  virtual int getExperienceReward(World &world) const {
+    (void)world;
+    return shouldDropExperience() ? 5 : 0;
+  }
   virtual bool shouldDropLoot(const World &world) const;
   virtual std::string getLootTableId() const;
   void dropFromLootTable(
@@ -340,6 +347,7 @@ protected:
   int lastHurtByMobTimestamp_ = 0;
   float hurtDir_ = 0.0f;
   bool dead_ = false;
+  bool experienceConsumed_ = false;
   World *lastWorld_ = nullptr;
 };
 

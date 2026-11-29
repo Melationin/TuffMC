@@ -275,6 +275,7 @@ struct BlockEntityTypeDesc {
                                     const std::shared_ptr<BlockEntity> &);
   using UnregisterTickerFn = bool (*)(World &, Pos);
   using OnLoadedFn = void (*)(BlockEntity &);
+  using OnAttachFn = void (*)(World &, BlockEntity &);
   using OnDetachFn = void (*)(World &, BlockEntity &);
   using OnBlockStateUpdatedFn = void (*)(World &, Pos, const BlockState &,
                                          const std::shared_ptr<BlockEntity> &);
@@ -297,6 +298,7 @@ struct BlockEntityTypeDesc {
   RegisterTickerFn registerTicker = nullptr;
   UnregisterTickerFn unregisterTicker = nullptr;
   OnLoadedFn onLoaded = nullptr;
+  OnAttachFn onAttach = nullptr;
   OnDetachFn onDetach = nullptr;
   OnBlockStateUpdatedFn onBlockStateUpdated = nullptr;
   NotifyMutationFn notifyMutation = nullptr;

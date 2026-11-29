@@ -68,6 +68,7 @@ void bindInteractionBehaviours(Block &block) {
   bindAquaticInteractions(block, i);
   bindBuildingInteractions(block, i);
   bindMechanismAndMiscInteractions(block, i);
+  bindSculkInteractionBehaviours(block, i);
 
   if (block.isLeaves()) {
     // `LeavesBlock.getStateForPlacement`（`LeavesBlock.java:161-166`）。

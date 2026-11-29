@@ -66,6 +66,8 @@ void World::installLoadedBlockEntity(Chunk &chunk,
     desc.onLoaded(*entity);
   current = entity;
   registerBlockEntityForTicking(entity);
+  if (desc.onAttach)
+    desc.onAttach(*this, *entity);
 }
 
 void World::clearChunkBlockEntities(Chunk &chunk) {
@@ -119,6 +121,8 @@ void World::setBlockEntity(std::shared_ptr<BlockEntity> entity) {
     entity->cachedState = getBlock(pos);
   current = entity;
   registerBlockEntityForTicking(entity);
+  if (desc.onAttach)
+    desc.onAttach(*this, *entity);
   if (desc.notifyMutation)
     desc.notifyMutation(*this, pos);
 }
@@ -645,6 +649,8 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
         if (desc.preRemoveSideEffects)
           desc.preRemoveSideEffects(*this, p, old, *be, !(flags & 256));
         be->removed = true;
+        if (desc.onDetach)
+          desc.onDetach(*this, *be);
         if (desc.notifyMutation)
           desc.notifyMutation(*this, p);
       }
