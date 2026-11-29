@@ -4,6 +4,7 @@
 #include "redstone/world/level/block_entity_tickers.hpp"
 #include "redstone/world/level/world.hpp"
 #include "redstone/world/level/world_diagnostics.hpp"
+#include "redstone/world/level/world_observers.hpp"
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/fluid/fluid.hpp"
 #include "redstone/world/chunk/litematic.hpp"
@@ -1441,6 +1442,102 @@ void testFurnaceBlastFurnaceAndSmoker() {
   assert(sawBucket && sawCookedBeef);
 }
 
+void testContainerAndShulkerBoxBlockEvents() {
+  World w;
+  setupPlatform(w);
+
+  std::vector<BlockEvent> observed;
+  w.observers().blockEventObserver = [&](const BlockEvent &e) {
+    observed.push_back(e);
+  };
+
+  // 1. ChestBlockEntity: BlockEvent(1, openCount) + lidShouldBeOpen + duplicate close ignored.
+  const Pos chestPos{3, 64, 3};
+  w.setBlock(chestPos, Blocks::CHEST.defaultState(), 3);
+  auto chest = chestEntityAt(w, chestPos);
+  assert(chest != nullptr && !chest->lidShouldBeOpen);
+
+  containerUpdateOpenCount(w, chestPos, w.getBlock(chestPos), -1);
+  assert(w.blockEventCount() == 0);
+
+  containerUpdateOpenCount(w, chestPos, w.getBlock(chestPos), +1);
+  assert(chest->openCount == 1);
+  assert(w.blockEventCount() == 1);
+  w.tick();
+  assert(chest->lidShouldBeOpen);
+  assert(observed.size() == 1 && observed.back().pos == chestPos &&
+         observed.back().type == 1 && observed.back().data == 1);
+
+  containerUpdateOpenCount(w, chestPos, w.getBlock(chestPos), -1);
+  assert(chest->openCount == 0);
+  w.tick();
+  assert(!chest->lidShouldBeOpen);
+  assert(observed.size() == 2 && observed.back().type == 1 &&
+         observed.back().data == 0);
+
+  // Unknown event type & missing BE must return false.
+  assert(!Blocks::CHEST.triggerEvent(w, chestPos, w.getBlock(chestPos), 2, 1));
+  const Pos missingChestPos{4, 64, 3};
+  w.rawSetBlock(missingChestPos, Blocks::CHEST.defaultState());
+  assert(!Blocks::CHEST.triggerEvent(w, missingChestPos,
+                                     w.getBlock(missingChestPos), 1, 1));
+
+  // 2. TrappedChestBlockEntity: emits BlockEvent(1, openCount) in addition to neighbor updates.
+  const Pos trapPos{6, 64, 3};
+  w.setBlock(trapPos, Blocks::TRAPPED_CHEST.defaultState(), 3);
+  auto trap = chestEntityAt(w, trapPos);
+  assert(trap != nullptr && !trap->lidShouldBeOpen);
+  containerUpdateOpenCount(w, trapPos, w.getBlock(trapPos), +1);
+  w.tick();
+  assert(trap->lidShouldBeOpen);
+  assert(observed.size() == 3 && observed.back().pos == trapPos &&
+         observed.back().type == 1 && observed.back().data == 1);
+  containerUpdateOpenCount(w, trapPos, w.getBlock(trapPos), -1);
+  w.tick();
+  assert(!trap->lidShouldBeOpen);
+  assert(observed.size() == 4 && observed.back().pos == trapPos &&
+         observed.back().data == 0);
+
+  // 3. ShulkerBoxBlockEntity: openCount + animationStatus Opening/Closing.
+  const Pos shulkerPos{9, 64, 3};
+  w.setBlock(shulkerPos, Blocks::SHULKER_BOX.defaultState(), 3);
+  auto box = w.getBlockEntity<ShulkerBoxBlockEntity>(shulkerPos);
+  assert(box != nullptr);
+  assert(box->animationStatus == ShulkerAnimationStatus::Closed);
+
+  containerUpdateOpenCount(w, shulkerPos, w.getBlock(shulkerPos), +1);
+  w.tick();
+  assert(box->openCount == 1);
+  assert(box->animationStatus == ShulkerAnimationStatus::Opening);
+  assert(observed.size() == 5 && observed.back().pos == shulkerPos &&
+         observed.back().type == 1 && observed.back().data == 1);
+
+  containerUpdateOpenCount(w, shulkerPos, w.getBlock(shulkerPos), +1);
+  w.tick();
+  assert(box->openCount == 2);
+  assert(observed.size() == 6 && observed.back().data == 2);
+
+  containerUpdateOpenCount(w, shulkerPos, w.getBlock(shulkerPos), -1);
+  w.tick();
+  assert(box->openCount == 1);
+  assert(observed.size() == 7 && observed.back().data == 1);
+
+  containerUpdateOpenCount(w, shulkerPos, w.getBlock(shulkerPos), -1);
+  w.tick();
+  assert(box->openCount == 0);
+  assert(box->animationStatus == ShulkerAnimationStatus::Closing);
+  assert(observed.size() == 8 && observed.back().data == 0);
+  assert(!Blocks::SHULKER_BOX.triggerEvent(w, shulkerPos,
+                                           w.getBlock(shulkerPos), 9, 1));
+
+  // Comparator (BaseEntityBlock/ComparatorBlock without BE triggerEvent) returns false.
+  const Pos compPos{11, 64, 3};
+  w.setBlock(compPos, Blocks::COMPARATOR.defaultState(), 3);
+  assert(!Blocks::COMPARATOR.triggerEvent(w, compPos, w.getBlock(compPos), 1, 0));
+
+  w.observers().blockEventObserver = nullptr;
+}
+
 } // namespace
 
 int main() {
@@ -1455,6 +1552,7 @@ int main() {
   testContainerLootTableLazyUnpackAndPersistence();
   testBrewingStandSidedHoppers();
   testFurnaceBlastFurnaceAndSmoker();
+  testContainerAndShulkerBoxBlockEvents();
   std::cout << "container block entities and Lithium sleeping ticker tests passed\n";
   return 0;
 }

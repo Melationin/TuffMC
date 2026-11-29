@@ -614,6 +614,22 @@ int DecoratedPotBlockEntity::comparatorSignal() const {
          (totalPercent > 0.0f ? 1 : 0);
 }
 
+void DecoratedPotBlockEntity::wobble(World &world, Pos pos,
+                                     const BlockState &state,
+                                     DecoratedPotWobbleStyle style) const {
+  world.blockEvent(pos, state.block(), 1, static_cast<int>(style));
+}
+
+void BellBlockEntity::onHit(World &world, Pos pos, const BlockState &state,
+                            Direction dir) {
+  clickDirection = dir;
+  if (shaking)
+    ticks = 0;
+  else
+    shaking = true;
+  world.blockEvent(pos, state.block(), 1, static_cast<int>(dir));
+}
+
 // ===========================================================================
 // ChiseledBookShelfBlockEntity / ShelfBlockEntity / BrushableBlockEntity
 // ===========================================================================
@@ -1046,6 +1062,12 @@ void brushableLoad(BlockEntity &be, const nbt::Tag &in) {
 void copperGolemStatueSave(const BlockEntity &, nbt::Tag &) {}
 void copperGolemStatueLoad(BlockEntity &, const nbt::Tag &) {}
 
+// --- Bell / EnderChest ---------------------------------------------------
+void bellSave(const BlockEntity &, nbt::Tag &) {}
+void bellLoad(BlockEntity &, const nbt::Tag &) {}
+void enderChestSave(const BlockEntity &, nbt::Tag &) {}
+void enderChestLoad(BlockEntity &, const nbt::Tag &) {}
+
 } // namespace storage_detail
 
 // ===========================================================================
@@ -1084,6 +1106,37 @@ std::shared_ptr<ShelfBlockEntity> shelfEntityAt(const World &world, Pos pos) {
 std::shared_ptr<BrushableBlockEntity> brushableEntityAt(const World &world,
                                                         Pos pos) {
   return world.getBlockEntity<BrushableBlockEntity>(pos);
+}
+std::shared_ptr<BellBlockEntity> bellEntityAt(const World &world, Pos pos) {
+  return world.getBlockEntity<BellBlockEntity>(pos);
+}
+std::shared_ptr<EnderChestBlockEntity> enderChestEntityAt(const World &world,
+                                                          Pos pos) {
+  return world.getBlockEntity<EnderChestBlockEntity>(pos);
+}
+
+bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
+                       std::optional<Direction> direction) {
+  auto bell = bellEntityAt(world, pos);
+  if (!bell)
+    return false;
+  const Direction dir = direction.value_or(directionOf(state));
+  bell->onHit(world, pos, state, dir);
+  // TODO(Batch 6 / Batch 11): sound Events.BELL_BLOCK & gameEvent BLOCK_CHANGE.
+  return true;
+}
+
+void enderChestUpdateOpenCount(World &world, Pos pos, const BlockState &,
+                               int delta) {
+  auto ec = enderChestEntityAt(world, pos);
+  if (!ec)
+    return;
+  const int previous = ec->openCount;
+  ec->openCount = std::max(0, previous + delta);
+  if (ec->openCount != previous) {
+    // TODO: hook into per-player EnderChestContainer UI when implemented.
+    world.blockEvent(pos, Blocks::ENDER_CHEST, 1, ec->openCount);
+  }
 }
 
 // ===========================================================================
@@ -1151,6 +1204,13 @@ std::shared_ptr<BlockEntity> createCopperGolemStatue(Pos pos,
                                                      const BlockState &state) {
   return createStorage<CopperGolemStatueBlockEntity>(pos, state);
 }
+std::shared_ptr<BlockEntity> createBell(Pos pos, const BlockState &state) {
+  return createStorage<BellBlockEntity>(pos, state);
+}
+std::shared_ptr<BlockEntity> createEnderChest(Pos pos,
+                                              const BlockState &state) {
+  return createStorage<EnderChestBlockEntity>(pos, state);
+}
 
 // ===========================================================================
 // preRemoveSideEffects
@@ -1169,6 +1229,7 @@ void bedPreRemove(World &, Pos, const BlockState &, BlockEntity &, bool) {}
 void beehivePreRemove(World &, Pos, const BlockState &, BlockEntity &, bool) {}
 void copperGolemStatuePreRemove(World &, Pos, const BlockState &, BlockEntity &,
                                 bool) {}
+void bellPreRemove(World &, Pos, const BlockState &, BlockEntity &, bool) {}
 
 // `CampfireBlockEntity.preRemoveSideEffects`：
 //   Containers.dropContents(level, pos, getItems());
@@ -1345,6 +1406,49 @@ void jukeboxTickServer(World &world, Pos pos, const BlockState &state,
     return;
   if (jukebox.tickSong())
     storageSetChanged(world, pos, BlockEntityType::Jukebox);
+}
+
+// 推进 `BellBlockEntity.tick` 摇铃计时。
+void bellTickServer(World &, Pos, const BlockState &, BlockEntity &be) {
+  auto &bell = static_cast<BellBlockEntity &>(be);
+  if (bell.shaking)
+    ++bell.ticks;
+  if (bell.ticks >= 50) {
+    bell.shaking = false;
+    bell.ticks = 0;
+  }
+  // TODO: raider detection / resonation / glowing effect once Raider entities exist.
+}
+
+bool decoratedPotTriggerEvent(World &world, Pos, const BlockState &,
+                              BlockEntity &be, int type, int data) {
+  auto *pot = blockEntityCast<DecoratedPotBlockEntity>(&be);
+  if (!pot || type != 1 || (data != 0 && data != 1))
+    return false;
+  pot->wobbleStartedAtTick = world.gameTime();
+  pot->lastWobbleStyle = static_cast<DecoratedPotWobbleStyle>(data);
+  return true;
+}
+
+bool bellTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
+                      int type, int data) {
+  auto *bell = blockEntityCast<BellBlockEntity>(&be);
+  if (!bell || type != 1 || data < 0 || data > 5)
+    return false;
+  bell->resonationTicks = 0;
+  bell->clickDirection = static_cast<Direction>(data);
+  bell->ticks = 0;
+  bell->shaking = true;
+  return true;
+}
+
+bool enderChestTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
+                            int type, int data) {
+  auto *ec = blockEntityCast<EnderChestBlockEntity>(&be);
+  if (!ec || type != 1)
+    return false;
+  ec->lidShouldBeOpen = (data > 0);
+  return true;
 }
 
 } // namespace storage_detail
@@ -1749,7 +1853,7 @@ bool shelfUseItemOn(World &world, Pos pos, const BlockState &state,
 // -------------------------------------------------------------------------
 // `DecoratedPotBlock.useItemOn` / `useWithoutItem`
 // -------------------------------------------------------------------------
-bool decoratedPotUseItemOn(World &world, Pos pos, const BlockState &,
+bool decoratedPotUseItemOn(World &world, Pos pos, const BlockState &state,
                            const BlockUseContext &ctx) {
   auto pot = decoratedPotEntityAt(world, pos);
   if (!pot)
@@ -1775,21 +1879,49 @@ bool decoratedPotUseItemOn(World &world, Pos pos, const BlockState &,
     // `potItem.grow(1)`
     ++pot->item.count;
   }
-  // `wobble(WobbleStyle.POSITIVE)` 走方块事件 1（`EVENT_POT_WOBBLES`），
-  // 服务端无可观测持久效果。
+  pot->wobble(world, pos, state, DecoratedPotWobbleStyle::Positive);
   storageSetChanged(world, pos, BlockEntityType::DecoratedPot);
   if (ctx.consumeHeldItem)
     *ctx.consumeHeldItem = true;
   return true;
 }
 
-bool decoratedPotUseWithoutItem(World &, Pos pos, const BlockState &,
+bool decoratedPotUseWithoutItem(World &world, Pos pos, const BlockState &state,
                                 const BlockUseContext &) {
-  // `useWithoutItem`：`DECORATED_POT_INSERT_FAIL` 音效 + `wobble(NEGATIVE)`，
-  // 两者都不改持久状态（音效为 Batch 11）。
-  // 返回 true 仅表示"方块消耗了交互"。
-  (void)pos;
+  if (auto pot = decoratedPotEntityAt(world, pos))
+    pot->wobble(world, pos, state, DecoratedPotWobbleStyle::Negative);
   return true;
+}
+
+// -------------------------------------------------------------------------
+// `BellBlock.useWithoutItem` / `isProperHit`
+// -------------------------------------------------------------------------
+bool bellIsProperHit(const BlockState &state, Direction clickedFace,
+                     double clickY) {
+  if (clickedFace == Direction::Up || clickedFace == Direction::Down ||
+      clickY > static_cast<double>(0.8124f)) {
+    return false;
+  }
+  const Direction facing = directionOf(state);
+  const auto sameAxis = [](Direction a, Direction b) {
+    return (a == Direction::North || a == Direction::South) ==
+           (b == Direction::North || b == Direction::South);
+  };
+  const std::string_view attachment = state.getView("attachment", "floor");
+  if (attachment == "floor")
+    return sameAxis(facing, clickedFace);
+  if (attachment == "single_wall" || attachment == "double_wall")
+    return !sameAxis(facing, clickedFace);
+  if (attachment == "ceiling")
+    return true;
+  return false;
+}
+
+bool bellUseWithoutItem(World &world, Pos pos, const BlockState &state,
+                        const BlockUseContext &ctx) {
+  if (!bellIsProperHit(state, ctx.clickedFace, ctx.hitY))
+    return false;
+  return bellAttemptToRing(world, pos, state, ctx.clickedFace);
 }
 
 // -------------------------------------------------------------------------
@@ -1877,6 +2009,9 @@ void bindStorageBlockInteractions(Block &block) {
   case BlockEntityType::DecoratedPot:
     i.useItemOn = &decoratedPotUseItemOn;
     i.useWithoutItem = &decoratedPotUseWithoutItem;
+    break;
+  case BlockEntityType::Bell:
+    i.useWithoutItem = &bellUseWithoutItem;
     break;
   case BlockEntityType::Campfire:
     i.useItemOn = &campfireUseItemOn;

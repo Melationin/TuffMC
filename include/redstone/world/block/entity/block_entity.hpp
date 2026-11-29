@@ -281,6 +281,8 @@ struct BlockEntityTypeDesc {
   using NotifyMutationFn = void (*)(World &, Pos);
   using OnOpenCountChangedFn = void (*)(World &, Pos, const BlockState &,
                                         ContainerBlockEntity &);
+  using TriggerEventFn = bool (*)(World &, Pos, const BlockState &,
+                                  BlockEntity &, int type, int data);
 
   BlockEntityType type = BlockEntityType::Unknown;
   std::string_view id;
@@ -299,6 +301,7 @@ struct BlockEntityTypeDesc {
   OnBlockStateUpdatedFn onBlockStateUpdated = nullptr;
   NotifyMutationFn notifyMutation = nullptr;
   OnOpenCountChangedFn onOpenCountChanged = nullptr;
+  TriggerEventFn triggerEvent = nullptr;
   std::span<const std::string_view> knownNbtFields{};
   int singleMenuTypeId = -1;
   int doubleMenuTypeId = -1;
@@ -334,6 +337,8 @@ inline bool isContainerBlockEntityType(BlockEntityType type) noexcept {
 }
 BlockEntityType blockEntityTypeById(std::string_view id) noexcept;
 BlockEntityType blockEntityTypeForBlock(const BlockState &state) noexcept;
+bool baseEntityBlockTriggerEvent(World &world, Pos pos, const BlockState &state,
+                                 int type, int data);
 
 nbt::Tag saveBlockEntityWithId(const BlockEntity &be);
 

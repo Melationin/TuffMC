@@ -2,9 +2,11 @@
 #include "redstone/world/block/entity/block_entity.hpp"
 #include "redstone/world/block/entity/storage_entities.hpp"
 #include "redstone/world/block/redstone.hpp"
+#include "redstone/world/entity/projectiles.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_tags.hpp"
 #include "redstone/world/level/world.hpp"
+#include "redstone/world/level/world_observers.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -1923,6 +1925,255 @@ void testPlainVanillaDiscAndBookOnJukeboxAndLectern() {
   assert(lectern->hasBook());
 }
 
+void testBlockEventDispatchAndAllBlockEntities() {
+  World world;
+  world.loadChunk(0, 0);
+
+  std::vector<BlockEvent> observed;
+  world.observers().blockEventObserver = [&](const BlockEvent &e) {
+    observed.push_back(e);
+  };
+
+  // 1. DecoratedPot: wobble(Positive=0) on insert, wobble(Negative=1) on empty use.
+  {
+    const Pos potPos{2, 64, 12};
+    world.setBlock(potPos, Blocks::DECORATED_POT.defaultState(), 3);
+    auto pot = decoratedPotEntityAt(world, potPos);
+    assert(pot != nullptr && !pot->lastWobbleStyle.has_value());
+
+    ItemStack stone = itemStack(Items::STONE, 2);
+    bool consumed = false;
+    BlockUseContext insertCtx;
+    insertCtx.heldItem = &stone;
+    insertCtx.consumeHeldItem = &consumed;
+    assert(Blocks::DECORATED_POT.useItemOn(
+        world, potPos, world.getBlock(potPos), insertCtx));
+    assert(consumed);
+    world.tick();
+    assert(pot->lastWobbleStyle == DecoratedPotWobbleStyle::Positive);
+    assert(pot->wobbleStartedAtTick == world.gameTime());
+    assert(!observed.empty() && observed.back().pos == potPos &&
+           observed.back().type == 1 && observed.back().data == 0);
+
+    BlockUseContext emptyCtx;
+    assert(Blocks::DECORATED_POT.useWithoutItem(
+        world, potPos, world.getBlock(potPos), emptyCtx));
+    world.tick();
+    assert(pot->lastWobbleStyle == DecoratedPotWobbleStyle::Negative);
+    assert(pot->wobbleStartedAtTick == world.gameTime());
+    assert(observed.back().pos == potPos && observed.back().type == 1 &&
+           observed.back().data == 1);
+
+    // Invalid event type / out-of-range wobble style rejected cleanly.
+    assert(!Blocks::DECORATED_POT.triggerEvent(
+        world, potPos, world.getBlock(potPos), 1, 2));
+    assert(!Blocks::DECORATED_POT.triggerEvent(
+        world, potPos, world.getBlock(potPos), 2, 0));
+    assert(pot->lastWobbleStyle == DecoratedPotWobbleStyle::Negative);
+  }
+
+  // 2. BellBlockEntity & BellBlock: AutoEnsureOnPlace, isProperHit, neighborChanged,
+  //    onProjectileHit, and 50-tick shake reset.
+  {
+    assert(!SkeletonBlockEntity::isSkeletonType(BlockEntityType::Bell));
+    assert(blockEntityTypeDesc(BlockEntityType::Bell).autoEnsureOnPlace());
+
+    const Pos bellFloor{4, 64, 12};
+    world.setBlock(bellFloor,
+                   Blocks::BELL.defaultState()
+                       .with("attachment", "floor")
+                       .with("facing", "north"),
+                   3);
+    auto bell = bellEntityAt(world, bellFloor);
+    assert(bell != nullptr && !bell->shaking && bell->ticks == 0);
+
+    // Reject vertical face, hitY > 0.8124, or wrong axis on floor.
+    BlockUseContext badFace;
+    badFace.clickedFace = Direction::Up;
+    badFace.hitY = 0.5;
+    assert(!Blocks::BELL.useWithoutItem(world, bellFloor,
+                                        world.getBlock(bellFloor), badFace));
+    BlockUseContext tooHigh;
+    tooHigh.clickedFace = Direction::North;
+    tooHigh.hitY = 0.85;
+    assert(!Blocks::BELL.useWithoutItem(world, bellFloor,
+                                        world.getBlock(bellFloor), tooHigh));
+    BlockUseContext wrongAxis;
+    wrongAxis.clickedFace = Direction::East;
+    wrongAxis.hitY = 0.5;
+    assert(!Blocks::BELL.useWithoutItem(world, bellFloor,
+                                        world.getBlock(bellFloor), wrongAxis));
+    assert(world.blockEventCount() == 0);
+
+    // Valid hit on floor (South matches North/South axis).
+    BlockUseContext goodFloor;
+    goodFloor.clickedFace = Direction::South;
+    goodFloor.hitY = 0.5;
+    assert(Blocks::BELL.useWithoutItem(world, bellFloor,
+                                       world.getBlock(bellFloor), goodFloor));
+    world.tick();
+    assert(bell->shaking && bell->clickDirection == Direction::South &&
+           bell->ticks == 1);
+    assert(observed.back().pos == bellFloor && observed.back().type == 1 &&
+           observed.back().data == static_cast<int>(Direction::South));
+
+    for (int t = 0; t < 48; ++t)
+      world.tick();
+    assert(bell->shaking && bell->ticks == 49);
+    world.tick();
+    assert(!bell->shaking && bell->ticks == 0);
+
+    // single_wall requires perpendicular face; ceiling accepts any horizontal face.
+    const Pos bellWall{6, 64, 12};
+    world.setBlock(bellWall,
+                   Blocks::BELL.defaultState()
+                       .with("attachment", "single_wall")
+                       .with("facing", "north"),
+                   3);
+    auto wallBell = bellEntityAt(world, bellWall);
+    assert(wallBell != nullptr);
+    BlockUseContext wallBad;
+    wallBad.clickedFace = Direction::North;
+    wallBad.hitY = 0.5;
+    assert(!Blocks::BELL.useWithoutItem(world, bellWall,
+                                        world.getBlock(bellWall), wallBad));
+    BlockUseContext wallGood;
+    wallGood.clickedFace = Direction::West;
+    wallGood.hitY = 0.5;
+    assert(Blocks::BELL.useWithoutItem(world, bellWall,
+                                       world.getBlock(bellWall), wallGood));
+    world.tick();
+    assert(wallBell->shaking && wallBell->clickDirection == Direction::West);
+
+    const Pos bellCeil{8, 64, 12};
+    world.setBlock(bellCeil,
+                   Blocks::BELL.defaultState()
+                       .with("attachment", "ceiling")
+                       .with("facing", "north"),
+                   3);
+    BlockUseContext ceilHit;
+    ceilHit.clickedFace = Direction::East;
+    ceilHit.hitY = 0.5;
+    assert(Blocks::BELL.useWithoutItem(world, bellCeil,
+                                       world.getBlock(bellCeil), ceilHit));
+    world.tick();
+    assert(observed.back().pos == bellCeil &&
+           observed.back().data == static_cast<int>(Direction::East));
+
+    // Redstone rising edge rings bell using its facing direction.
+    const Pos rsBellPos{10, 64, 12};
+    world.setBlock(rsBellPos,
+                   Blocks::BELL.defaultState().with("facing", "east"), 3);
+    auto rsBell = bellEntityAt(world, rsBellPos);
+    assert(rsBell != nullptr);
+    world.setBlock({10, 64, 13}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+    world.tick();
+    assert(propertyValue(world.getBlock(rsBellPos), PropertyKind::Powered, 0) ==
+           1);
+    assert(rsBell->shaking && rsBell->clickDirection == Direction::East);
+
+    // Projectile hit rings bell via hit.direction.
+    const Pos projBellPos{12, 64, 12};
+    world.setBlock(projBellPos, Blocks::BELL.defaultState(), 3);
+    auto projBell = bellEntityAt(world, projBellPos);
+    assert(projBell != nullptr);
+    Arrow arrow;
+    BlockHitResult hit;
+    hit.hit = true;
+    hit.pos = projBellPos;
+    hit.direction = Direction::West;
+    hit.location = {12.0, 64.5, 12.5};
+    Blocks::BELL.onProjectileHit(world, world.getBlock(projBellPos), hit, arrow);
+    world.tick();
+    assert(projBell->shaking && projBell->clickDirection == Direction::West);
+
+    assert(!Blocks::BELL.triggerEvent(world, projBellPos,
+                                      world.getBlock(projBellPos), 2, 0));
+    assert(!Blocks::BELL.triggerEvent(world, projBellPos,
+                                      world.getBlock(projBellPos), 1, 6));
+  }
+
+  // 3. EnderChestBlockEntity: AutoEnsureOnPlace, updateOpenCount, lidShouldBeOpen.
+  {
+    assert(!SkeletonBlockEntity::isSkeletonType(BlockEntityType::EnderChest));
+    assert(
+        blockEntityTypeDesc(BlockEntityType::EnderChest).autoEnsureOnPlace());
+
+    const Pos ecPos{2, 64, 14};
+    world.setBlock(ecPos, Blocks::ENDER_CHEST.defaultState(), 3);
+    auto ec = enderChestEntityAt(world, ecPos);
+    assert(ec != nullptr && ec->openCount == 0 && !ec->lidShouldBeOpen);
+
+    enderChestUpdateOpenCount(world, ecPos, world.getBlock(ecPos), -1);
+    assert(world.blockEventCount() == 0);
+
+    enderChestUpdateOpenCount(world, ecPos, world.getBlock(ecPos), +1);
+    world.tick();
+    assert(ec->openCount == 1 && ec->lidShouldBeOpen);
+    assert(observed.back().pos == ecPos && observed.back().type == 1 &&
+           observed.back().data == 1);
+
+    enderChestUpdateOpenCount(world, ecPos, world.getBlock(ecPos), -1);
+    world.tick();
+    assert(ec->openCount == 0 && !ec->lidShouldBeOpen);
+    assert(observed.back().pos == ecPos && observed.back().type == 1 &&
+           observed.back().data == 0);
+    assert(!Blocks::ENDER_CHEST.triggerEvent(world, ecPos,
+                                             world.getBlock(ecPos), 2, 1));
+  }
+
+  // 4. MobSpawner & EndGateway triggerEvent (SkeletonBlockEntity-backed).
+  {
+    const Pos spawnerPos{4, 64, 14};
+    world.rawSetBlock(spawnerPos, Blocks::SPAWNER.defaultState());
+    auto spawnerBe =
+        blockEntityTypeDesc(BlockEntityType::MobSpawner)
+            .create(spawnerPos, Blocks::SPAWNER.defaultState());
+    world.setBlockEntity(spawnerBe);
+
+    // Without MinSpawnDelay, Delay resets to default 200.
+    assert(Blocks::SPAWNER.triggerEvent(world, spawnerPos,
+                                        world.getBlock(spawnerPos), 1, 0));
+    const nbt::Tag *delayDefault =
+        skeletonBlockEntityField(*spawnerBe, "Delay");
+    assert(delayDefault && delayDefault->type == 2 &&
+           delayDefault->number == 200);
+
+    // With explicit MinSpawnDelay=80, Delay resets to 80.
+    nbt::Tag minTag;
+    minTag.type = 2;
+    minTag.number = 80;
+    blockEntityCast<SkeletonBlockEntity>(spawnerBe.get())
+        ->setField(1, minTag);
+    assert(Blocks::SPAWNER.triggerEvent(world, spawnerPos,
+                                        world.getBlock(spawnerPos), 1, 0));
+    const nbt::Tag *delayCustom = skeletonBlockEntityField(*spawnerBe, "Delay");
+    assert(delayCustom && delayCustom->type == 2 && delayCustom->number == 80);
+    assert(!Blocks::SPAWNER.triggerEvent(world, spawnerPos,
+                                         world.getBlock(spawnerPos), 2, 0));
+
+    const Pos gwPos{6, 64, 14};
+    world.rawSetBlock(gwPos, Blocks::END_GATEWAY.defaultState());
+    auto gwBe = blockEntityTypeDesc(BlockEntityType::EndGateway)
+                    .create(gwPos, Blocks::END_GATEWAY.defaultState());
+    world.setBlockEntity(gwBe);
+    assert(Blocks::END_GATEWAY.triggerEvent(world, gwPos,
+                                            world.getBlock(gwPos), 1, 0));
+    assert(!Blocks::END_GATEWAY.triggerEvent(world, gwPos,
+                                             world.getBlock(gwPos), 2, 0));
+  }
+
+  // 5. BaseEntityBlock missing-BE safety.
+  {
+    const Pos missingPot{8, 64, 14};
+    world.rawSetBlock(missingPot, Blocks::DECORATED_POT.defaultState());
+    assert(!Blocks::DECORATED_POT.triggerEvent(
+        world, missingPot, world.getBlock(missingPot), 1, 0));
+  }
+
+  world.observers().blockEventObserver = nullptr;
+}
+
 } // namespace
 
 int main() {
@@ -1944,6 +2195,7 @@ int main() {
   testDecoratedPotNegativeY();
   testComponentsPreservedOnPotAndBrushable();
   testPlainVanillaDiscAndBookOnJukeboxAndLectern();
+  testBlockEventDispatchAndAllBlockEntities();
   std::cout << "storage_block_entities_tests passed!\n";
   return 0;
 }

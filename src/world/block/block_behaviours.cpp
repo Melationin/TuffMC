@@ -2,6 +2,7 @@
 #include "redstone/world/block/block_drops.hpp"
 #include "redstone/world/block/block_leaves.hpp"
 #include "redstone/world/block/block_transform.hpp"
+#include "redstone/world/block/entity/block_entity.hpp"
 #include "redstone/world/item/item_stack.hpp"
 #include "world/block/block_transform_overrides.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
@@ -28,6 +29,11 @@ void bindBlockBehaviours(Block &block) {
   bindAquaticBlockBehaviours(block, b);
   bindBuildingBlockBehaviours(block, b);
   bindMechanismAndMiscBehaviours(block, b);
+
+  // BaseEntityBlock / ComparatorBlock fallback: routes Block::triggerEvent to
+  // BlockEntityTypeDesc::triggerEvent while keeping Piston and NoteBlock intact.
+  if (!b.triggerEvent && block.hasBlockEntity())
+    b.triggerEvent = &baseEntityBlockTriggerEvent;
 
   // 默认旋转/镜像：通用属性变换（facing/axis/orientation/rotation/四向连接/rail shape）。
   // 覆写这些槽位的方块族在 `bindBlockTransformBehaviours` 之外单独登记。

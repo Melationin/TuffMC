@@ -6,6 +6,7 @@
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 #include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/block/entity/storage_entities.hpp"
 #include "redstone/world/block/rail.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/entity/entity.hpp"
@@ -213,6 +214,20 @@ void noteBlockNeighborChanged(World &world, Pos p, const BlockState &state,
 void pistonNeighborChangedHook(World &world, Pos p, const BlockState &state,
                                const BlockRef &, bool) {
   pistonNeighborChanged(world, p, state);
+}
+
+void bellNeighborChanged(World &world, Pos pos, const BlockState &state,
+                         const BlockRef &, bool) {
+  const bool signal = world.hasNeighborSignal(pos);
+  if (signal != poweredOf(state)) {
+    if (signal)
+      bellAttemptToRing(world, pos, state, std::nullopt);
+    world.setBlock(
+        pos,
+        state.with(PropertyKind::Powered,
+                   signal ? std::uint8_t{1} : std::uint8_t{0}),
+        3);
+  }
 }
 
 // ---- updateShape ----
@@ -745,6 +760,10 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
       {&Blocks::TRIPWIRE_HOOK,
        [](Block &, BlockBehaviours &beh) {
          beh.tick = &tripWireHookTick;
+       }},
+      {&Blocks::BELL,
+       [](Block &, BlockBehaviours &beh) {
+         beh.neighborChanged = &bellNeighborChanged;
        }},
   });
   static const auto kMap =

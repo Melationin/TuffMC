@@ -31,6 +31,8 @@ std::shared_ptr<BlockEntity> createShelf(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createBrushable(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createCopperGolemStatue(Pos pos,
                                                      const BlockState &state);
+std::shared_ptr<BlockEntity> createBell(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createEnderChest(Pos pos, const BlockState &state);
 
 // `BlockEntityTypeDesc::SaveAdditionalFn` / `LoadAdditionalFn`
 void signSave(const BlockEntity &be, nbt::Tag &out);
@@ -59,6 +61,10 @@ void brushableSave(const BlockEntity &be, nbt::Tag &out);
 void brushableLoad(BlockEntity &be, const nbt::Tag &in);
 void copperGolemStatueSave(const BlockEntity &be, nbt::Tag &out);
 void copperGolemStatueLoad(BlockEntity &be, const nbt::Tag &in);
+void bellSave(const BlockEntity &be, nbt::Tag &out);
+void bellLoad(BlockEntity &be, const nbt::Tag &in);
+void enderChestSave(const BlockEntity &be, nbt::Tag &out);
+void enderChestLoad(BlockEntity &be, const nbt::Tag &in);
 
 // `BlockEntityTypeDesc::PreRemoveSideEffectsFn`
 void signPreRemove(World &world, Pos pos, const BlockState &state,
@@ -87,6 +93,8 @@ void brushablePreRemove(World &world, Pos pos, const BlockState &state,
                         BlockEntity &be, bool dropItems);
 void copperGolemStatuePreRemove(World &world, Pos pos, const BlockState &state,
                                 BlockEntity &be, bool dropItems);
+void bellPreRemove(World &world, Pos pos, const BlockState &state,
+                   BlockEntity &be, bool dropItems);
 
 // `BlockEntityTypeDesc::AnalogOutputFn`
 int lecternAnalogOutput(World &world, Pos pos, const BlockState &state,
@@ -105,5 +113,16 @@ void campfireTickServer(World &world, Pos pos, const BlockState &state,
 // `BlockEntityTypeDesc::TickServerFn`（唱片机：推进播放位置）
 void jukeboxTickServer(World &world, Pos pos, const BlockState &state,
                        BlockEntity &be);
+// `BlockEntityTypeDesc::TickServerFn`（钟：推进摇铃计时）
+void bellTickServer(World &world, Pos pos, const BlockState &state,
+                    BlockEntity &be);
+
+// `BlockEntityTypeDesc::TriggerEventFn`
+bool decoratedPotTriggerEvent(World &world, Pos pos, const BlockState &state,
+                              BlockEntity &be, int type, int data);
+bool bellTriggerEvent(World &world, Pos pos, const BlockState &state,
+                      BlockEntity &be, int type, int data);
+bool enderChestTriggerEvent(World &world, Pos pos, const BlockState &state,
+                            BlockEntity &be, int type, int data);
 
 } // namespace redstone::storage_detail

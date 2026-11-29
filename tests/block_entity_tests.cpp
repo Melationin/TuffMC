@@ -559,7 +559,9 @@ void testBlockEntityTypeDescHooksAndMetadata() {
   assert(trappedDesc.preRemoveSideEffects != chestDesc.preRemoveSideEffects);
   assert(trappedDesc.onOpenCountChanged != nullptr);
   assert(barrelDesc.onOpenCountChanged != nullptr);
-  assert(chestDesc.onOpenCountChanged == nullptr);
+  assert(chestDesc.onOpenCountChanged != nullptr);
+  assert(chestDesc.triggerEvent != nullptr);
+  assert(trappedDesc.triggerEvent != nullptr);
   assert(hopperDesc.registerTicker != nullptr);
   assert(hopperDesc.unregisterTicker != nullptr);
   assert(hopperDesc.onBlockStateUpdated != nullptr);

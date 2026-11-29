@@ -153,9 +153,11 @@ void setCreativeSlotHelper(Session &session, const ProtocolData &data, int slot,
   Writer w;
   w.i16(static_cast<std::int16_t>(slot));
   w.varInt(count);
-  w.varInt(data.registry.itemId(itemId));
-  w.varInt(0);
-  w.varInt(0);
+  if (count > 0) {
+    w.varInt(data.registry.itemId(itemId));
+    w.varInt(0);
+    w.varInt(0);
+  }
   session.receive(
       frame(data.packet("play", "serverbound", "set_creative_mode_slot"),
             w.data));
@@ -1953,6 +1955,149 @@ int main(int argc, char **argv) {
       auto juke = world.getBlockEntity<JukeboxBlockEntity>(jukePos);
       assert(juke != nullptr && juke->item.id() == "minecraft:music_disc_cat" &&
              juke->isPlaying());
+    }
+
+    // 7. ClientboundBlockEventPacket emission for Chest, ShulkerBox, DecoratedPot, and Bell.
+    {
+      // Flush any block events queued by earlier subtests in this world.
+      world.tick();
+      const int blockEventId =
+          data.packet("play", "clientbound", "block_event");
+      world.observers().blockEventObserver = [&](const BlockEvent &event) {
+        for (Session *s : sessions)
+          if (!s->closed())
+            s->blockEvent(event);
+      };
+
+      auto collectBlockEvents = [&](Session &s) {
+        struct DecodedEvent {
+          Pos pos;
+          int type = 0;
+          int data = 0;
+          int blockId = -1;
+        };
+        std::vector<DecodedEvent> out;
+        for (const auto &p : drainPackets(s)) {
+          if (p.id != blockEventId)
+            continue;
+          Reader r(p.payload);
+          DecodedEvent ev;
+          ev.pos = r.position();
+          ev.type = r.u8();
+          ev.data = r.u8();
+          ev.blockId = r.varInt();
+          assert(r.pos == p.payload.size());
+          out.push_back(ev);
+        }
+        return out;
+      };
+
+      const Vec3 ppos = sessionA.playerPosition();
+      const Pos chestPos{static_cast<int>(std::floor(ppos.x)),
+                         static_cast<int>(std::floor(ppos.y)),
+                         static_cast<int>(std::floor(ppos.z)) - 2};
+      const Pos shulkerPos{chestPos.x + 2, chestPos.y, chestPos.z};
+      const Pos potPos{chestPos.x + 3, chestPos.y, chestPos.z};
+      const Pos bellPos{chestPos.x - 1, chestPos.y, chestPos.z};
+
+      world.setBlock(chestPos, Blocks::CHEST.defaultState(), 3);
+      world.setBlock(shulkerPos, Blocks::SHULKER_BOX.defaultState(), 3);
+      world.setBlock(potPos, Blocks::DECORATED_POT.defaultState(), 3);
+      world.setBlock(
+          bellPos,
+          Blocks::BELL.defaultState()
+              .with("attachment", "floor")
+              .with("facing", "north"),
+          3);
+      (void)drainPackets(sessionA);
+
+      // Chest open -> block_event(1, 1); close -> block_event(1, 0).
+      sendUseItemOn(sessionA, data, chestPos, Direction::Up, 0, 60);
+      const int chestCid = sessionA.openContainerId();
+      assert(chestCid > 0);
+      world.tick();
+      auto events = collectBlockEvents(sessionA);
+      assert(events.size() == 1);
+      assert(events[0].pos == chestPos);
+      assert(events[0].type == 1);
+      assert(events[0].data == 1);
+      assert(events[0].blockId == data.blockIds.at("minecraft:chest"));
+
+      {
+        Writer closeW;
+        closeW.varInt(chestCid);
+        sessionA.receive(
+            frame(data.packet("play", "serverbound", "container_close"),
+                  closeW.data));
+      }
+      world.tick();
+      events = collectBlockEvents(sessionA);
+      assert(events.size() == 1 && events[0].pos == chestPos &&
+             events[0].type == 1 && events[0].data == 0 &&
+             events[0].blockId == data.blockIds.at("minecraft:chest"));
+
+      // ShulkerBox open -> block_event(1, 1); close -> block_event(1, 0).
+      sendUseItemOn(sessionA, data, shulkerPos, Direction::Up, 0, 61);
+      const int shulkerCid = sessionA.openContainerId();
+      assert(shulkerCid > 0);
+      world.tick();
+      events = collectBlockEvents(sessionA);
+      assert(events.size() == 1 && events[0].pos == shulkerPos &&
+             events[0].type == 1 && events[0].data == 1 &&
+             events[0].blockId == data.blockIds.at("minecraft:shulker_box"));
+
+      {
+        Writer closeW;
+        closeW.varInt(shulkerCid);
+        sessionA.receive(
+            frame(data.packet("play", "serverbound", "container_close"),
+                  closeW.data));
+      }
+      world.tick();
+      events = collectBlockEvents(sessionA);
+      assert(events.size() == 1 && events[0].pos == shulkerPos &&
+             events[0].type == 1 && events[0].data == 0 &&
+             events[0].blockId == data.blockIds.at("minecraft:shulker_box"));
+
+      // DecoratedPot insert -> wobble Positive (0); empty click -> wobble Negative (1).
+      sessionA.setGameMode(1);
+      setCreativeSlotHelper(sessionA, data, 36, "minecraft:stone", 2);
+      {
+        Writer sw;
+        sw.i16(0);
+        sessionA.receive(
+            frame(data.packet("play", "serverbound", "set_carried_item"),
+                  sw.data));
+      }
+      sessionA.setGameMode(0);
+      sendUseItemOn(sessionA, data, potPos, Direction::Up, 0, 62);
+      world.tick();
+      events = collectBlockEvents(sessionA);
+      assert(events.size() == 1 && events[0].pos == potPos &&
+             events[0].type == 1 && events[0].data == 0 &&
+             events[0].blockId == data.blockIds.at("minecraft:decorated_pot"));
+
+      // Clear hand so useWithoutItem runs on DecoratedPot & Bell.
+      sessionA.setGameMode(1);
+      setCreativeSlotHelper(sessionA, data, 36, "minecraft:air", 0);
+      sessionA.setGameMode(0);
+      sendUseItemOn(sessionA, data, potPos, Direction::Up, 0, 63);
+      world.tick();
+      events = collectBlockEvents(sessionA);
+      assert(events.size() == 1 && events[0].pos == potPos &&
+             events[0].type == 1 && events[0].data == 1 &&
+             events[0].blockId == data.blockIds.at("minecraft:decorated_pot"));
+
+      // Bell click on South face -> block_event(1, Direction::South).
+      sendUseItemOn(sessionA, data, bellPos, Direction::South, 0, 64);
+      world.tick();
+      events = collectBlockEvents(sessionA);
+      assert(events.size() == 1 && events[0].pos == bellPos &&
+             events[0].type == 1 &&
+             events[0].data == static_cast<int>(Direction::South) &&
+             events[0].blockId == data.blockIds.at("minecraft:bell"));
+
+      world.observers().blockEventObserver = nullptr;
     }
     sessions.clear();
   }

@@ -610,11 +610,68 @@ void hopperOnBlockStateUpdated(World &world, Pos pos, const BlockState &state,
   }
 }
 
+void chestOnOpenCountChanged(World &world, Pos pos, const BlockState &state,
+                             ContainerBlockEntity &entity) {
+  world.blockEvent(pos, state.block(), 1, entity.openCount);
+}
+
 void trappedChestOnOpenCountChanged(World &world, Pos pos,
                                     const BlockState &state,
-                                    ContainerBlockEntity &) {
+                                    ContainerBlockEntity &entity) {
+  chestOnOpenCountChanged(world, pos, state, entity);
   world.updateNeighborsAt(pos, state.block());
   world.updateNeighborsAt(pos.relative(Direction::Down), state.block());
+}
+
+void shulkerBoxOnOpenCountChanged(World &world, Pos pos,
+                                  const BlockState &state,
+                                  ContainerBlockEntity &entity) {
+  world.blockEvent(pos, state.block(), 1, entity.openCount);
+}
+
+bool chestTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
+                       int type, int data) {
+  auto *chest = blockEntityCast<ChestBlockEntity>(&be);
+  if (!chest || type != 1)
+    return false;
+  chest->lidShouldBeOpen = (data > 0);
+  return true;
+}
+
+bool shulkerBoxTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
+                            int type, int data) {
+  auto *box = blockEntityCast<ShulkerBoxBlockEntity>(&be);
+  if (!box || type != 1)
+    return false;
+  box->openCount = data;
+  if (data == 0)
+    box->animationStatus = ShulkerAnimationStatus::Closing;
+  if (data == 1)
+    box->animationStatus = ShulkerAnimationStatus::Opening;
+  return true;
+}
+
+bool spawnerTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
+                         int type, int) {
+  if (type != 1)
+    return false;
+  auto *skeleton = blockEntityCast<SkeletonBlockEntity>(&be);
+  if (!skeleton)
+    return false;
+  std::int16_t minSpawnDelay = 200;
+  if (const nbt::Tag *minTag = skeleton->field(1);
+      minTag && minTag->type >= 1 && minTag->type <= 4) {
+    minSpawnDelay = static_cast<std::int16_t>(minTag->number);
+  }
+  // TODO(Batch 10): track live BaseSpawner spawnDelay runtime state.
+  skeleton->setField(0, makeIntTag(2, minSpawnDelay));
+  return true;
+}
+
+bool endGatewayTriggerEvent(World &, Pos, const BlockState &, BlockEntity &,
+                            int type, int) {
+  // TODO(Batch 10): track live TheEndGatewayBlockEntity teleportCooldown.
+  return type == 1;
 }
 
 void barrelOnOpenCountChanged(World &world, Pos pos, const BlockState &state,
@@ -688,8 +745,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::MobSpawner>;
   case BlockEntityType::CreakingHeart:
     return &createSkeletonBlockEntity<BlockEntityType::CreakingHeart>;
-  case BlockEntityType::EnderChest:
-    return &createSkeletonBlockEntity<BlockEntityType::EnderChest>;
   case BlockEntityType::Jukebox:
     return &createSkeletonBlockEntity<BlockEntityType::Jukebox>;
   case BlockEntityType::EnchantingTable:
@@ -716,8 +771,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::Conduit>;
   case BlockEntityType::Lectern:
     return &createSkeletonBlockEntity<BlockEntityType::Lectern>;
-  case BlockEntityType::Bell:
-    return &createSkeletonBlockEntity<BlockEntityType::Bell>;
   case BlockEntityType::Jigsaw:
     return &createSkeletonBlockEntity<BlockEntityType::Jigsaw>;
   case BlockEntityType::Campfire:
@@ -792,7 +845,8 @@ constexpr BlockEntityTypeDesc makeContainerDesc(
     std::string_view singleTitle, std::string_view doubleTitle,
     BlockEntityTypeDesc::OnOpenCountChangedFn onOpen = nullptr,
     BlockEntityTypeDesc::PreRemoveSideEffectsFn preRemove =
-        &containerPreRemove) {
+        &containerPreRemove,
+    BlockEntityTypeDesc::TriggerEventFn triggerEvent = nullptr) {
   return {
       .type = type,
       .id = id,
@@ -807,6 +861,7 @@ constexpr BlockEntityTypeDesc makeContainerDesc(
       .onDetach = &containerOnDetach,
       .notifyMutation = &defaultNotifyMutation,
       .onOpenCountChanged = onOpen,
+      .triggerEvent = triggerEvent,
       .knownNbtFields = kContainerNbtFields,
       .singleMenuTypeId = singleMenu,
       .doubleMenuTypeId = doubleMenu,
@@ -878,7 +933,8 @@ constexpr BlockEntityTypeDesc makeFurnaceDesc(std::string_view id, int menuId,
 // 表里再做一次 type -> create 的映射。
 constexpr BlockEntityTypeDesc makeSkeletonDesc(
     BlockEntityType type, std::string_view id,
-    std::span<const std::string_view> knownNbtFields) {
+    std::span<const std::string_view> knownNbtFields,
+    BlockEntityTypeDesc::TriggerEventFn triggerEvent = nullptr) {
   return {
       .type = type,
       .id = id,
@@ -889,6 +945,7 @@ constexpr BlockEntityTypeDesc makeSkeletonDesc(
       .buildUpdateTag = nullptr,
       .analogOutput = nullptr,
       .notifyMutation = &defaultNotifyMutation,
+      .triggerEvent = triggerEvent,
       .knownNbtFields = knownNbtFields,
   };
 }
@@ -912,7 +969,8 @@ constexpr BlockEntityTypeDesc makeStorageDesc(
     BlockEntityTypeDesc::PreRemoveSideEffectsFn preRemove = nullptr,
     BlockEntityTypeDesc::AnalogOutputFn analogOutput = nullptr,
     BlockEntityTypeDesc::TickServerFn tickServer = nullptr,
-    bool needsGenericTicker = false) {
+    bool needsGenericTicker = false,
+    BlockEntityTypeDesc::TriggerEventFn triggerEvent = nullptr) {
   BlockEntityTypeDesc desc{};
   desc.type = type;
   desc.id = id;
@@ -927,6 +985,7 @@ constexpr BlockEntityTypeDesc makeStorageDesc(
   desc.analogOutput = analogOutput;
   desc.tickServer = tickServer;
   desc.notifyMutation = &defaultNotifyMutation;
+  desc.triggerEvent = triggerEvent;
   desc.knownNbtFields = knownNbtFields;
   return desc;
 }
@@ -953,15 +1012,21 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
     // 2
     makeContainerDesc(BlockEntityType::Chest, "minecraft:chest",
                       &createSimpleBlockEntity<ChestBlockEntity, false>, 2, 5,
-                      "Chest", "Large Chest"),
+                      "Chest", "Large Chest", &chestOnOpenCountChanged,
+                      &containerPreRemove, &chestTriggerEvent),
     // 3
     makeContainerDesc(BlockEntityType::TrappedChest, "minecraft:trapped_chest",
                       &createSimpleBlockEntity<ChestBlockEntity, true>, 2, 5,
                       "Trapped Chest", "Large Chest",
-                      &trappedChestOnOpenCountChanged, &trappedChestPreRemove),
+                      &trappedChestOnOpenCountChanged, &trappedChestPreRemove,
+                      &chestTriggerEvent),
     // 4
-    makeSkeletonDesc(BlockEntityType::EnderChest, "minecraft:ender_chest",
-                     kEnderChestNbtFields),
+    makeStorageDesc(BlockEntityType::EnderChest, "minecraft:ender_chest",
+                    kEnderChestNbtFields, &storage_detail::createEnderChest,
+                    &storage_detail::enderChestSave,
+                    &storage_detail::enderChestLoad, nullptr, nullptr, nullptr,
+                    /*needsGenericTicker=*/false,
+                    &storage_detail::enderChestTriggerEvent),
     // 5
     makeStorageDesc(BlockEntityType::Jukebox, "minecraft:jukebox",
                     kJukeboxNbtFields,
@@ -991,7 +1056,7 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::signPreRemove),
     // 10
     makeSkeletonDesc(BlockEntityType::MobSpawner, "minecraft:mob_spawner",
-                     kSpawnerNbtFields),
+                     kSpawnerNbtFields, &spawnerTriggerEvent),
     // 11
     makeSkeletonDesc(BlockEntityType::CreakingHeart,
                      "minecraft:creaking_heart", kCreakingHeartNbtFields),
@@ -1071,15 +1136,16 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                      "minecraft:structure_block", kStructureBlockNbtFields),
     // 23
     makeSkeletonDesc(BlockEntityType::EndGateway, "minecraft:end_gateway",
-                     kEndGatewayNbtFields),
+                     kEndGatewayNbtFields, &endGatewayTriggerEvent),
     // 24
     makeSkeletonDesc(BlockEntityType::CommandBlock, "minecraft:command_block",
                      kCommandBlockNbtFields),
     // 25
     makeContainerDesc(BlockEntityType::ShulkerBox, "minecraft:shulker_box",
                       &createSimpleBlockEntity<ShulkerBoxBlockEntity>, 20, 20,
-                      "Shulker Box", "Shulker Box", nullptr,
-                      &shulkerBoxPreRemove),
+                      "Shulker Box", "Shulker Box",
+                      &shulkerBoxOnOpenCountChanged, &shulkerBoxPreRemove,
+                      &shulkerBoxTriggerEvent),
     // 26
     makeStorageDesc(BlockEntityType::Bed, "minecraft:bed", kBedNbtFields,
                     &storage_detail::createBed, &storage_detail::bedSave,
@@ -1103,7 +1169,12 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::lecternPreRemove,
                     &storage_detail::lecternAnalogOutput),
     // 32
-    makeSkeletonDesc(BlockEntityType::Bell, "minecraft:bell", kBellNbtFields),
+    makeStorageDesc(BlockEntityType::Bell, "minecraft:bell", kBellNbtFields,
+                    &storage_detail::createBell, &storage_detail::bellSave,
+                    &storage_detail::bellLoad, &storage_detail::bellPreRemove,
+                    nullptr, &storage_detail::bellTickServer,
+                    /*needsGenericTicker=*/true,
+                    &storage_detail::bellTriggerEvent),
     // 33
     makeSkeletonDesc(BlockEntityType::Jigsaw, "minecraft:jigsaw",
                      kJigsawNbtFields),
@@ -1158,7 +1229,8 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::decoratedPotSave,
                     &storage_detail::decoratedPotLoad,
                     &storage_detail::decoratedPotPreRemove,
-                    &storage_detail::decoratedPotAnalogOutput),
+                    &storage_detail::decoratedPotAnalogOutput, nullptr, false,
+                    &storage_detail::decoratedPotTriggerEvent),
     // 44
     makeSkeletonDesc(BlockEntityType::Crafter, "minecraft:crafter",
                      kCrafterNbtFields),
@@ -1397,7 +1469,6 @@ bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   switch (t) {
   case BlockEntityType::MobSpawner:
   case BlockEntityType::CreakingHeart:
-  case BlockEntityType::EnderChest:
   case BlockEntityType::EnchantingTable:
   case BlockEntityType::EndPortal:
   case BlockEntityType::Beacon:
@@ -1406,7 +1477,6 @@ bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   case BlockEntityType::EndGateway:
   case BlockEntityType::CommandBlock:
   case BlockEntityType::Conduit:
-  case BlockEntityType::Bell:
   case BlockEntityType::Jigsaw:
   case BlockEntityType::SculkSensor:
   case BlockEntityType::CalibratedSculkSensor:
@@ -1445,6 +1515,17 @@ void SkeletonBlockEntity::setField(std::size_t index, nbt::Tag value) {
 
 BlockEntityType blockEntityTypeForBlock(const BlockState &state) noexcept {
   return state.block().blockEntityType();
+}
+
+bool baseEntityBlockTriggerEvent(World &world, Pos pos, const BlockState &state,
+                                 int type, int data) {
+  const auto be = world.getBlockEntity(pos);
+  if (!be)
+    return false;
+  const auto &desc = blockEntityTypeDesc(be->type);
+  if (!desc.triggerEvent)
+    return false;
+  return desc.triggerEvent(world, pos, state, *be, type, data);
 }
 
 nbt::Tag saveBlockEntityWithId(const BlockEntity &be) {

@@ -1,6 +1,7 @@
 #include "redstone/world/block/block.hpp"
 #include "redstone/core/shapes.hpp"
 #include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/block/entity/storage_entities.hpp"
 #include "redstone/world/block/rail.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/entity/entity.hpp"
@@ -372,8 +373,9 @@ void bindEntityBlockBehaviours(Block &block) {
   if (&block == &Blocks::TARGET) {
     e.onProjectileHit = &targetProjectileHit;
   } else if (&block == &Blocks::BELL) {
-    e.onProjectileHit = [](World &w, const BlockState &,
+    e.onProjectileHit = [](World &w, const BlockState &s,
                            const BlockHitResult &hit, Projectile &proj) {
+      (void)bellAttemptToRing(w, hit.pos, s, hit.direction);
       w.log.push_back({"bell_ring", hit.pos, proj.typeName()});
     };
   } else if (&block == &Blocks::CHORUS_FLOWER) {
@@ -411,7 +413,8 @@ void bindEntityBlockBehaviours(Block &block) {
     e.onExplosionHit = &triggerOrDestroyExplosionHit<doorExplosionTrigger>;
   } else if (&block == &Blocks::BELL) {
     e.onExplosionHit = &triggerOrDestroyExplosionHit<+[](World &w, Pos pos,
-                                                          const BlockState &) {
+                                                          const BlockState &s) {
+      (void)bellAttemptToRing(w, pos, s, std::nullopt);
       w.log.push_back({"bell_ring", pos, "wind_charge"});
     }>;
   } else if (block.isCandle()) {

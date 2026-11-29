@@ -83,6 +83,9 @@ struct ChestBlockEntity final : ContainerBlockEntity {
   static constexpr bool matchesType(BlockEntityType t) noexcept {
     return t == BlockEntityType::Chest || t == BlockEntityType::TrappedChest;
   }
+
+  // 非持久化客户端盖子目标态（ChestBlockEntity.triggerEvent(1, data > 0)）。
+  bool lidShouldBeOpen = false;
 };
 
 // 木桶方块实体（固定 27 槽）。
@@ -95,6 +98,13 @@ struct BarrelBlockEntity final : ContainerBlockEntity {
   }
 };
 
+enum class ShulkerAnimationStatus : std::uint8_t {
+  Closed = 0,
+  Opening = 1,
+  Opened = 2,
+  Closing = 3,
+};
+
 // 潜影盒方块实体（固定 27 槽）。
 struct ShulkerBoxBlockEntity final : ContainerBlockEntity {
   explicit ShulkerBoxBlockEntity(Pos pos)
@@ -103,6 +113,9 @@ struct ShulkerBoxBlockEntity final : ContainerBlockEntity {
   static constexpr bool matchesType(BlockEntityType t) noexcept {
     return t == BlockEntityType::ShulkerBox;
   }
+
+  // 非持久化动画阶段（ShulkerBoxBlockEntity.triggerEvent(1, openCount)）。
+  ShulkerAnimationStatus animationStatus = ShulkerAnimationStatus::Closed;
 };
 
 // 酿造台方块实体（固定 5 槽：0..2 药水瓶、3 原料、4 烈焰粉燃料）。
@@ -183,6 +196,7 @@ struct HopperBlockEntity final
 static_assert(!std::is_polymorphic_v<ContainerBlockEntity>);
 static_assert(!std::is_polymorphic_v<ChestBlockEntity>);
 static_assert(!std::is_polymorphic_v<BarrelBlockEntity>);
+static_assert(!std::is_polymorphic_v<ShulkerBoxBlockEntity>);
 static_assert(!std::is_polymorphic_v<DispenserBlockEntity>);
 static_assert(!std::is_polymorphic_v<HopperBlockEntity>);
 static_assert(!std::is_polymorphic_v<BrewingStandBlockEntity>);

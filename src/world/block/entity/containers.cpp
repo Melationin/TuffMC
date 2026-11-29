@@ -1485,10 +1485,13 @@ void containerUpdateOpenCount(World &world, Pos pos, const BlockState &state,
   auto entity = world.containerEntity(pos);
   if (!entity)
     return;
-  entity->openCount = std::max(0, entity->openCount + delta);
-  const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity->type);
-  if (desc.onOpenCountChanged)
-    desc.onOpenCountChanged(world, pos, state, *entity);
+  const int previous = entity->openCount;
+  entity->openCount = std::max(0, previous + delta);
+  if (entity->openCount != previous) {
+    const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity->type);
+    if (desc.onOpenCountChanged)
+      desc.onOpenCountChanged(world, pos, state, *entity);
+  }
 }
 
 // ---------------------------------------------------------------------------

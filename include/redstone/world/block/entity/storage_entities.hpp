@@ -323,6 +323,11 @@ struct JukeboxBlockEntity final : BlockEntity {
 // `sherds`（PotDecorations：4 个物品 id 的列表，brick 表示空）+ `item`（单物品容器）
 // + RandomizableContainer 的 `LootTable` / `LootTableSeed`。
 // ---------------------------------------------------------------------------
+enum class DecoratedPotWobbleStyle : std::uint8_t {
+  Positive = 0,
+  Negative = 1,
+};
+
 struct DecoratedPotBlockEntity final : BlockEntity {
   DecoratedPotBlockEntity() : BlockEntity(BlockEntityType::DecoratedPot) {}
   explicit DecoratedPotBlockEntity(Pos pos, BlockState cachedState = {})
@@ -341,12 +346,18 @@ struct DecoratedPotBlockEntity final : BlockEntity {
   std::optional<std::string> lootTable;
   std::int64_t lootTableSeed = 0;
 
+  // 非持久化晃动动画状态（DecoratedPotBlockEntity.wobble / triggerEvent）。
+  std::int64_t wobbleStartedAtTick = 0;
+  std::optional<DecoratedPotWobbleStyle> lastWobbleStyle;
+
   bool decorationsEmpty() const;
   // 对应 `RandomizableContainer.tryLoadLootTable` / `trySaveLootTable`。
   bool tryLoadLootTable(const nbt::Tag &in);
   bool trySaveLootTable(nbt::Tag &out) const;
   // 对应容器比较器信号（`AbstractContainerMenu.getRedstoneSignalFromContainer` 的单格版本）。
   int comparatorSignal() const;
+  void wobble(World &world, Pos pos, const BlockState &state,
+              DecoratedPotWobbleStyle style) const;
 };
 
 // ---------------------------------------------------------------------------
@@ -448,7 +459,48 @@ static_assert(!std::is_polymorphic_v<DecoratedPotBlockEntity>);
 static_assert(!std::is_polymorphic_v<ChiseledBookShelfBlockEntity>);
 static_assert(!std::is_polymorphic_v<ShelfBlockEntity>);
 static_assert(!std::is_polymorphic_v<BrushableBlockEntity>);
+// ---------------------------------------------------------------------------
+// 14. BellBlockEntity（`BellBlockEntity.java`）
+// 原版没有 saveAdditional/loadAdditional 覆写；状态均为运行期摇铃/共鸣计时。
+// ---------------------------------------------------------------------------
+struct BellBlockEntity final : BlockEntity {
+  BellBlockEntity() : BlockEntity(BlockEntityType::Bell) {}
+  explicit BellBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Bell, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Bell;
+  }
+
+  int ticks = 0;
+  bool shaking = false;
+  Direction clickDirection = Direction::North;
+  bool resonating = false;
+  int resonationTicks = 0;
+
+  void onHit(World &world, Pos pos, const BlockState &state, Direction dir);
+};
+
+// ---------------------------------------------------------------------------
+// 15. EnderChestBlockEntity（`EnderChestBlockEntity.java`）
+// 原版没有 saveAdditional/loadAdditional 覆写；物品存放在玩家实体上。
+// ---------------------------------------------------------------------------
+struct EnderChestBlockEntity final : BlockEntity {
+  EnderChestBlockEntity() : BlockEntity(BlockEntityType::EnderChest) {}
+  explicit EnderChestBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::EnderChest, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::EnderChest;
+  }
+
+  int openCount = 0;
+  bool lidShouldBeOpen = false;
+};
+
 static_assert(!std::is_polymorphic_v<CopperGolemStatueBlockEntity>);
+static_assert(!std::is_polymorphic_v<BellBlockEntity>);
+static_assert(!std::is_polymorphic_v<EnderChestBlockEntity>);
 
 // 世界侧强类型访问器（对应原版 `level.getBlockEntity(pos) instanceof X`）。
 std::shared_ptr<SignBlockEntity> signEntityAt(const World &world, Pos pos);
@@ -464,6 +516,17 @@ chiseledBookshelfEntityAt(const World &world, Pos pos);
 std::shared_ptr<ShelfBlockEntity> shelfEntityAt(const World &world, Pos pos);
 std::shared_ptr<BrushableBlockEntity> brushableEntityAt(const World &world,
                                                        Pos pos);
+std::shared_ptr<BellBlockEntity> bellEntityAt(const World &world, Pos pos);
+std::shared_ptr<EnderChestBlockEntity> enderChestEntityAt(const World &world,
+                                                          Pos pos);
+
+// 敲响钟（对应 `BellBlock.attemptToRing`）。
+bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
+                       std::optional<Direction> direction);
+
+// 更新末影箱开启计数并发送 BlockEvent(1, openCount)。
+void enderChestUpdateOpenCount(World &world, Pos pos, const BlockState &state,
+                               int delta);
 
 // 把 Batch 5 的 13 种方块实体的 useItemOn / useWithoutItem 挂到方块行为表。
 // 由 `bindInteractionBehaviours()` 在注册期调用（见 interaction_behaviours.cpp）。
