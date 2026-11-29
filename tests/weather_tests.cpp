@@ -525,6 +525,27 @@ void testTickChunksPrecipitationLoadUnloadRefresh() {
 // （`(blockIdx >> 8) & 15`）当成绝对 Y，导致取样永远落在 `minY_ .. minY_+15`。
 //
 // 这个测试在 y = 200 放置可积雪表面，并断言降水刻确实发生在该高度。
+// Batch 3 C3: proves tickPrecipitation never reads the passed Y; the
+// sampling height always comes from the MOTION_BLOCKING heightmap.
+void testTickPrecipitationIgnoresPassedY() {
+  World w(-64, 320);
+  w.loadChunk(5, 5);
+  setChunkUniformBiome(w, 5, 5, "minecraft:snowy_plains");
+  w.setWeatherParameters(0, 6000, true, false);
+  w.setRainLevel(1.0f);
+  w.rules.maxSnowAccumulationHeight = 3;
+  for (int x = 80; x < 96; ++x)
+    for (int z = 80; z < 96; ++z)
+      w.setBlock({x, 200, z}, Blocks::STONE.defaultState(), 0);
+  w.tickPrecipitation({80, -60, 80});
+  const bool lowY = w.getBlock({80, 201, 80}).is(Blocks::SNOW);
+  w.setBlock({80, 201, 80}, Blocks::AIR.defaultState(), 0);
+  w.tickPrecipitation({80, 300, 80});
+  const bool highY = w.getBlock({80, 201, 80}).is(Blocks::SNOW);
+  require(lowY && highY,
+          "tickPrecipitation ignores the passed Y (heightmap-driven)");
+}
+
 void testTickChunksPrecipitationSamplesHighSections() {
   World world(-64, 320);
   world.loadChunk(0, 0);
@@ -586,6 +607,7 @@ int main(int argc, char **argv) {
     testWeatherAndGameruleCommands(protocolDir);
     testTickChunksPrecipitationLoadUnloadRefresh();
     testTickChunksPrecipitationSamplesHighSections();
+  testTickPrecipitationIgnoresPassedY();
     std::cout << "weather tests passed\n";
     return 0;
   } catch (const std::exception &e) {

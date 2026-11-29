@@ -248,7 +248,8 @@ void barrelOnPlace(World &world, Pos pos, const BlockState &state,
                    const BlockState &oldState, bool movedByPiston);
 void barrelAffectRemoval(World &world, Pos pos, const BlockState &state,
                          bool movedByPiston);
-void barrelTick(World &world, Pos pos, const BlockState &state);
+void barrelTick(World &world, Pos pos, const BlockState &state,
+                  Random &random);
 
 bool shulkerBoxCanOpen(World &world, Pos pos, const BlockState &state);
 void shulkerBoxOnPlace(World &world, Pos pos, const BlockState &state,
@@ -262,8 +263,10 @@ void dispenserAffectRemoval(World &world, Pos pos, const BlockState &state,
                             bool movedByPiston);
 void dispenserNeighborChanged(World &world, Pos pos, const BlockState &state,
                               const BlockRef &source, bool movedByPiston);
-void dispenserTick(World &world, Pos pos, const BlockState &state);
-void dropperTick(World &world, Pos pos, const BlockState &state);
+void dispenserTick(World &world, Pos pos, const BlockState &state,
+                  Random &random);
+void dropperTick(World &world, Pos pos, const BlockState &state,
+                  Random &random);
 
 void hopperOnPlace(World &world, Pos pos, const BlockState &state,
                    const BlockState &oldState, bool movedByPiston);
@@ -276,7 +279,8 @@ void hopperEntityInside(World &world, Pos pos, const BlockState &state,
 
 void composterOnPlace(World &world, Pos pos, const BlockState &state,
                       const BlockState &oldState, bool movedByPiston);
-void composterTick(World &world, Pos pos, const BlockState &state);
+void composterTick(World &world, Pos pos, const BlockState &state,
+                  Random &random);
 bool isCompostableItem(std::string_view itemId);
 float composterChance(std::string_view itemId);
 

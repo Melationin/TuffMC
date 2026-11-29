@@ -465,27 +465,39 @@ void World::tickChunks() {
         //     if (random.nextInt(48) == 0)
         //       tickPrecipitation(getBlockRandomPos(minX, 0, minZ, 15));
         // `Level.getBlockRandomPos(xo, yo, zo, yMask)` 返回
-        // `(xo + (val & 15), yo + (val >> 16 & yMask), zo + (val >> 8 & 15))`。
-        // 历史实现把打包单元格索引的 Y 位（`(blockIdx >> 8) & 15`）当成绝对 Y，
-        // 于是降水刻永远落在 `minY_ .. minY_+15`（世界底部），`tickPrecipitation`
-        // 的高度图取样也就永远只作用于最低层。原版这里的 `yo` 是 0，
-        // `(val >> 16) & 15` 只是相对偏移，真正的取样高度由 `tickPrecipitation`
-        // 内部的 `getHeightmapPos(MOTION_BLOCKING, pos)` 决定，因此 X/Z 与偏移必须
-        // 来自同一组 `nextInt()/nextFloat()` 随机序列，Y 偏移保持 0..15 的相对量。
+        // `(xo + (val & 15), yo + (val >> 16 & yMask), zo + (val >> 8 & 15))`，
+        // 其中 `yo == 0`，Y 位只是 0..15 的相对偏移。
         //
-        // TODO: 原版 `ServerLevel.tickChunk` 是每 tickSpeed 次取样一次，而本循环
-        // 的 `nextRandomBlockIndex()` 与 `World::tickRandomTickingChunks` 共用同一条
-        // `randValue_` 序列（对应原版共享的 `level.randValue`）。为不改动既有随机
-        // 序列与 `docs/update-order-audit.md` 记录的更新顺序，这里保留原有取数点。
+        // Batch 3 C3 结论（**已用测试证明，不是推测**）：`World::tickPrecipitation`
+        // 完全不读入参的 Y——它只取 `pos.x` / `pos.z`，真实取样高度由
+        // `getHeight(HeightmapType::MotionBlocking, x, z)` 决定（对照
+        // `ServerLevel.tickPrecipitation` 的 `getHeightmapPos(Types.MOTION_BLOCKING, pos)`）。
+        // `tests/weather_tests.cpp` 的 `testTickPrecipitationIgnoresPassedY` 用
+        // y = -60 与 y = 300 各调用一次、断言两次都作用在同一个高度图取样点上。
+        // 因此 Batch 1 报告里担心的「Y 集中在最低区段」**没有可观测后果**：
+        // 采样点的 X/Z 是 `(blockIdx & 15)` / `((blockIdx >> 4) & 15)`，在 0..15 上均匀，
+        // 与 `getBlockRandomPos` 的 X/Z 位完全一致。
+        //
+        // 下面的 `sectionBaseY` 表达式因此是**行为惰性**的（只为保留历史取数形状）；
+        // 反过来若为了让 Y 逐 section 取样而拆分 `randValue_` 序列，
+        // 会同时改变 `nextRandomBlockIndex()` 与随机刻共用的随机流，破坏
+        // `docs/update-order-audit.md` 的审计基准，却换不到任何行为差异。
+        // 故 Batch 3 **不改**该处取数，只把结论写清楚；参见
+        // `docs/batch3-tick-random-and-bindings.md` 的 C3 节。
+        // `getBlockRandomPos(minX, 0, minZ, 15)` 的三个分量逐一对应：
+        //   x = xo + (val & 15)  -> blockIdx bits 0..3
+        //   y = yo + (val >> 16 & 15) = 0 + offset -> blockIdx bits 8..11
+        //   z = zo + (val >> 8 & 15) -> blockIdx bits 4..7
+        // 不再把 Y 位当作 section 索引：`nextRandomBlockIndex()` 打包的是
+        // `Level.getBlockRandomPos` 的 12 位单元格索引（Y 只在 bits 8..11），
+        // `blockIdx >> 16` 恒为 0，原先的 `sectionIndex` 分支是死代码。
+        // 这里直接写出与 `getBlockRandomPos(minX, 0, minZ, 15)` 逐位等价的坐标。
         for (int i = 0; i < rules.randomTickSpeed; ++i) {
           if (random.nextInt(48) != 0)
             continue;
           const int blockIdx = nextRandomBlockIndex();
-          const int sectionIndex =
-              std::min(blockIdx >> 16, sectionCount() - 1);
-          const int sectionBaseY = minY_ + sectionIndex * 16;
           tickPrecipitation(Pos{entry.x * 16 + (blockIdx & 15),
-                                sectionBaseY + ((blockIdx >> 8) & 15),
+                                (blockIdx >> 8) & 15,
                                 entry.z * 16 + ((blockIdx >> 4) & 15)});
         }
       }

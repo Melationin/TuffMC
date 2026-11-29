@@ -1619,7 +1619,7 @@ void barrelAffectRemoval(World &world, Pos pos, const BlockState &state,
   world.updateNeighbourForOutputSignal(pos, state.block());
 }
 
-void barrelTick(World &world, Pos pos, const BlockState &state) {
+void barrelTick(World &world, Pos pos, const BlockState &state, Random &) {
   auto entity = world.containerEntity(pos);
   if (entity && state.is(Blocks::BARREL)) {
     const bool open = entity->openCount > 0;
@@ -2444,7 +2444,7 @@ bool hasCustomDispenseBehavior(const Item *item) noexcept {
   return dispenserRegistry().find(item) != nullptr;
 }
 
-void dispenserTick(World &world, Pos pos, const BlockState &state) {
+void dispenserTick(World &world, Pos pos, const BlockState &state, Random &) {
   auto entity = dispenserEntityAt(world, pos);
   if (!entity)
     return;
@@ -2456,7 +2456,7 @@ void dispenserTick(World &world, Pos pos, const BlockState &state) {
   executeDispenseItem(world, pos, state, *entity, slot);
 }
 
-void dropperTick(World &world, Pos pos, const BlockState &state) {
+void dropperTick(World &world, Pos pos, const BlockState &state, Random &) {
   auto entity = dispenserEntityAt(world, pos);
   if (!entity)
     return;
@@ -2533,7 +2533,7 @@ void composterOnPlace(World &world, Pos pos, const BlockState &state,
     world.scheduleTick(pos, state.block(), 20);
 }
 
-void composterTick(World &world, Pos pos, const BlockState &state) {
+void composterTick(World &world, Pos pos, const BlockState &state, Random &) {
   if (composterLevelOf(state) == 7) {
     world.setBlock(pos, state.with("level", "8"), 3);
     world.updateNeighbourForOutputSignal(pos, state.block());

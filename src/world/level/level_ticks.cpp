@@ -235,7 +235,13 @@ void World::tickBlockAt(Pos pos, const Block *expected) {
     return;
   if (s.isAir())
     return;
-  s.block().tick(*this, pos, s);
+  // `ServerLevel.tickBlock` 把 `this.random`（服务端世界随机源）交给方块。
+  // 本引擎的 `World::random` 就是该世界唯一的 `ServerLevel.random` 等价物：
+  // 既有绑定（观察者、红石火把、中继器、比较器、按钮、压力板、绊线、
+  // 红石矿、漏斗/发射器/投掷器、堆肥桶、火、紫颂、铁轨、浮冰、下落方块）
+  // 早已直接读取 `world.random`，因此把同一个对象显式传入不会新增或跳过任何
+  // 随机数消耗——每条既有 tick 路径的 `nextInt`/`nextFloat` 调用序列逐字节不变。
+  s.block().tick(*this, pos, s, random);
 }
 // ServerLevel.tickFluid: `fluidState.is(type)` is the exact identity test, not
 // the "is a source" test, so a flowing tick must not run source logic and vice

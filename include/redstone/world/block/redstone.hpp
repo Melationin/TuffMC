@@ -83,7 +83,8 @@ BlockState redstoneWallTorchUpdateShape(World &world, Pos pos,
                                         const BlockState &state,
                                         Direction direction, Pos neighborPos,
                                         const BlockState &neighbor);
-void redstoneTorchTick(World &world, Pos pos, const BlockState &state);
+void redstoneTorchTick(World &world, Pos pos, const BlockState &state,
+                   Random &random);
 
 void repeaterOnPlace(World &world, Pos pos, const BlockState &state,
                      const BlockState &oldState, bool movedByPiston);
@@ -94,7 +95,8 @@ void repeaterNeighborChanged(World &world, Pos pos, const BlockState &state,
 BlockState repeaterUpdateShape(World &world, Pos pos, const BlockState &state,
                                Direction direction, Pos neighborPos,
                                const BlockState &neighbor);
-void repeaterTick(World &world, Pos pos, const BlockState &state);
+void repeaterTick(World &world, Pos pos, const BlockState &state,
+                   Random &random);
 
 void comparatorOnPlace(World &world, Pos pos, const BlockState &state,
                        const BlockState &oldState, bool movedByPiston);
@@ -102,7 +104,8 @@ void comparatorAffectRemoval(World &world, Pos pos, const BlockState &state,
                              bool movedByPiston);
 void comparatorNeighborChanged(World &world, Pos pos, const BlockState &state,
                                const BlockRef &source, bool movedByPiston);
-void comparatorTick(World &world, Pos pos, const BlockState &state);
+void comparatorTick(World &world, Pos pos, const BlockState &state,
+                   Random &random);
 
 void leverAffectRemoval(World &world, Pos pos, const BlockState &state,
                         bool movedByPiston);
@@ -115,11 +118,13 @@ void buttonAffectRemoval(World &world, Pos pos, const BlockState &state,
 BlockState buttonUpdateShape(World &world, Pos pos, const BlockState &state,
                              Direction direction, Pos neighborPos,
                              const BlockState &neighbor);
-void buttonTick(World &world, Pos pos, const BlockState &state);
+void buttonTick(World &world, Pos pos, const BlockState &state,
+                   Random &random);
 
 void targetOnPlace(World &world, Pos pos, const BlockState &state,
                    const BlockState &oldState, bool movedByPiston);
-void targetTick(World &world, Pos pos, const BlockState &state);
+void targetTick(World &world, Pos pos, const BlockState &state,
+                   Random &random);
 
 void pressurePlateAffectRemoval(World &world, Pos pos, const BlockState &state,
                                 bool movedByPiston);
@@ -127,15 +132,18 @@ BlockState pressurePlateUpdateShape(World &world, Pos pos,
                                     const BlockState &state,
                                     Direction direction, Pos neighborPos,
                                     const BlockState &neighbor);
-void pressurePlateTick(World &world, Pos pos, const BlockState &state);
+void pressurePlateTick(World &world, Pos pos, const BlockState &state,
+                   Random &random);
 void pressurePlateEntityInside(World &world, Pos pos, const BlockState &state,
                                Entity &entity);
 void tripWireEntityInside(World &world, Pos pos, const BlockState &state,
                           Entity &entity);
-void tripWireTick(World &world, Pos pos, const BlockState &state);
+void tripWireTick(World &world, Pos pos, const BlockState &state,
+                   Random &random);
 void redstoneOreStepOn(World &world, Pos pos, const BlockState &state,
                        Entity &entity);
-void redstoneOreTick(World &world, Pos pos, const BlockState &state);
+void redstoneOreTick(World &world, Pos pos, const BlockState &state,
+                   Random &random);
 
 void doorNeighborChanged(World &world, Pos pos, const BlockState &state,
                          const BlockRef &source, bool movedByPiston);

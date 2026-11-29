@@ -90,7 +90,8 @@ BlockState redstoneWallTorchUpdateShape(World &world, Pos pos,
   return state;
 }
 
-void redstoneTorchTick(World &world, Pos pos, const BlockState &state) {
+void redstoneTorchTick(World &world, Pos pos, const BlockState &state,
+                       Random &) {
   const bool neighborSignal = torchHasNeighborSignal(world, pos, state);
   auto &toggles = world.recentTorchToggles();
   while (!toggles.empty() && world.gameTime() - toggles.front().when > 60)

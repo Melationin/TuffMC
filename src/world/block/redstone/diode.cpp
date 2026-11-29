@@ -248,7 +248,7 @@ BlockState repeaterUpdateShape(World &world, Pos pos, const BlockState &state,
   return state;
 }
 
-void repeaterTick(World &world, Pos pos, const BlockState &state) {
+void repeaterTick(World &world, Pos pos, const BlockState &state, Random &) {
   if (!repeaterIsLocked(world, pos, state)) {
     const bool on = poweredOf(state);
     const bool shouldTurnOn = diodeGetInputSignal(world, pos, state) > 0;
@@ -292,7 +292,8 @@ void comparatorNeighborChanged(World &world, Pos pos, const BlockState &state,
   }
 }
 
-void comparatorTick(World &world, Pos pos, const BlockState &state) {
+void comparatorTick(World &world, Pos pos, const BlockState &state,
+                    Random &) {
   comparatorRefreshOutputState(world, pos, state);
 }
 

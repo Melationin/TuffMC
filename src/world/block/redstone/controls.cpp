@@ -162,7 +162,7 @@ BlockState buttonUpdateShape(World &world, Pos pos, const BlockState &state,
   return state;
 }
 
-void buttonTick(World &world, Pos pos, const BlockState &state) {
+void buttonTick(World &world, Pos pos, const BlockState &state, Random &) {
   if (!poweredOf(state))
     return;
   if (buttonPressedTime(state) == 30) {
@@ -192,7 +192,7 @@ void targetOnPlace(World &world, Pos pos, const BlockState &state,
   }
 }
 
-void targetTick(World &world, Pos pos, const BlockState &state) {
+void targetTick(World &world, Pos pos, const BlockState &state, Random &) {
   if (propertyValue(state, PropertyKind::Power) != 0)
     world.setBlock(pos, state.with(PropertyKind::Power, std::uint8_t{0}), 3);
 }
@@ -212,7 +212,8 @@ BlockState pressurePlateUpdateShape(World &world, Pos pos,
   return state;
 }
 
-void pressurePlateTick(World &world, Pos pos, const BlockState &state) {
+void pressurePlateTick(World &world, Pos pos, const BlockState &state,
+                       Random &) {
   const int oldSignal = pressurePlateSignalOf(state);
   if (oldSignal <= 0)
     return;
@@ -293,7 +294,7 @@ void tripWireEntityInside(World &world, Pos pos, const BlockState &state,
   checkTripwirePressed(world, pos, state);
 }
 
-void tripWireTick(World &world, Pos pos, const BlockState &state) {
+void tripWireTick(World &world, Pos pos, const BlockState &state, Random &) {
   if (state.getView("powered") == "true")
     checkTripwirePressed(world, pos, state);
 }
@@ -308,7 +309,8 @@ void redstoneOreStepOn(World &world, Pos pos, const BlockState &state,
   }
 }
 
-void redstoneOreTick(World &world, Pos pos, const BlockState &state) {
+void redstoneOreTick(World &world, Pos pos, const BlockState &state,
+                     Random &) {
   if (state.getView("lit") == "true")
     world.setBlock(pos, state.with(PropertyKind::Lit, std::uint8_t{0}), 3);
 }

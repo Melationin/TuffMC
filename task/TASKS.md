@@ -127,3 +127,70 @@
     `docs/update-order-audit.md` 记录的更新顺序，超出本批次约束。
   - 未运行真实 26.1 服务端差分测试；结论属于「源码对照 + C++ CTest 回归」。
 - commit: 19459ec
+
+## Batch 3 — tick 随机源与 25 个缺失 tick 绑定
+
+- 范围（block-functionality 分支 Batch 3）：
+  - C1 `ScheduledTickFn` 从 `void(World&, Pos, const BlockState&)` 改为
+    `void(World&, Pos, const BlockState&, Random&)`，同步 `Block::tick` 与
+    `World::tickBlockAt` 派发点，传入 `World::random`（= `ServerLevel.random` 等价物）。
+  - C2 补齐 14 组（21 个方块单例）的 `tick` 绑定；对阻塞于未建机制的 13 项明确留 `TODO`
+    且**不绑定空槽位**。
+  - C3 复核 Batch 1 遗留的降水刻问题。
+- 源码依据：`net/minecraft/world/level/block/{BlockBehaviour,FrostedIceBlock,BubbleColumnBlock,
+  GrowingPlantBlock,KelpBlock,ScaffoldingBlock,BigDripleafBlock,BigDripleafStemBlock,
+  FrogspawnBlock,CactusBlock,SugarCaneBlock,FarmlandBlock,CoralBlock,CoralPlantBlock,
+  CoralFanBlock,CoralWallFanBlock,DirtPathBlock,HangingMossBlock,LightningRodBlock,
+  TripWireHookBlock,TurtleEggBlock,MultifaceBlock}.java`、`ServerLevel.java`、`Level.java`。
+- 改动文件：
+  - 新增：`tests/block_tick_tests.cpp`、`docs/batch3-tick-random-and-bindings.md`。
+  - 修改：`include/redstone/world/block/block.hpp`、`include/redstone/world/block/redstone.hpp`、
+    `include/redstone/world/block/entity/containers.hpp`、`include/redstone/world/block/rail.hpp`、
+    `src/world/block/block_behaviours.cpp`、`src/world/block/redstone/torch.cpp`、
+    `src/world/block/redstone/diode.cpp`、`src/world/block/redstone/controls.cpp`、
+    `src/world/block/entity/containers.cpp`、`src/world/block/rail.cpp`、
+    `src/world/level/level_ticks.cpp`、`src/world/level/world_tick.cpp`、
+    `tests/weather_tests.cpp`、`CMakeLists.txt`。
+- C1 影响面：**21** 条既有 tick 绑定改签名（`block_behaviours.cpp` 内 6 个静态成员 +
+  15 个跨 TU 自由函数，后者 13 个名称 × 声明/定义两处）；**测试夹具 0 个**
+  （全仓库测试从不给 `behaviours().tick` 赋值，只判空与经 `Block::tick`/`World::tick` 间接调用）。
+- C1 随机序列：**未改变消耗顺序**。既有 21 条绑定本来就直接读 `world.random`，
+  传参只是把同一对象显式化；`frostedIceTick` 内 2 处 `world.random.nextInt` 改为 `random.nextInt`，
+  同一对象同一顺序。验证方式：`tests/block_tick_tests.cpp` 的 `testFrostedIceTickUsesWorldRandom`
+  对 8 个种子做双世界对照（A 调 tick / B 手工按原版顺序消费 `world.random`），断言计划刻
+  `trigger` 完全相同；另用 16 个种子断言 tick 确实推进了 `World::random`。
+  改动前后全量回归均为 97/97 → 98/98，无测试需迁就性修改。
+- C2 真实实现：`bubble_column`、`kelp`/`kelp_plant`、`scaffolding`、`big_dripleaf`、
+  `big_dripleaf_stem`、`frogspawn`（孵化部分）、`cactus`、`sugar_cane`、`farmland`、
+  `coral_block`/`coral`/`coral_fan`/`coral_wall_fan`（各 5~10 个活变体）、`dirt_path`、
+  `pale_hanging_moss`、`lightning_rod`（4 个氧化等级）、`tripwire_hook`。
+- C2 保留 `TODO`（槽位保持 `nullptr`，测试有反向断言）：
+  - `lectern` -> `LecternBlockEntity`（Batch 5/9）。
+  - `chest`/`ender_chest` -> `ChestBlockEntity.recheckOpen`（开合动画，服务端不可观测；
+    可观测的 `open` 属性与容器信号已由既有绑定覆盖）——说明后跳过，不绑空槽位。
+  - `crafter` -> `CrafterBlockEntity`（Batch 9）。
+  - `creaking_heart` -> `Creaking` 实体。
+  - `command_block` / `test_block` -> 各自 BlockEntity（Batch 10）。
+  - `open_eyeblossom`/`closed_eyeblossom` -> M9 `EnvironmentAttributes.EYEBLOSSOM_OPEN`。
+  - `sculk_sensor`/`sculk_shrieker`/`sculk_catalyst` -> Batch 6 的 `GameEvent` + `VibrationSystem`。
+  - `frogspawn` 的 `spawnTadpoles` -> `minecraft:tadpole` 在 `src/world/entity/mob.cpp:126`
+    缺 `MobSpecFlag::Supported`，`createMob` 会拒绝并返回 `nullptr`；不消耗随机数。
+  - `GameEvent`（BLOCK_CHANGE/DESTROY/ACTIVATE 系列）与 `playSound` 全部留 TODO（Batch 6/11）。
+- C2 与任务书的偏差（均有源码依据）：
+  - `turtle_egg` **没有 `tick` 覆写**（26.1 只有 `randomTick`），不需要绑定。
+  - `sculk_vein` 是 `MultifaceBlock`，**没有 `tick` 覆写**。
+  - `chest`/`ender_chest` 选「说明后跳过」而非留空 `TODO` 槽位（空实现才是冒充）。
+- C3 结论：**未改随机流**。`World::tickPrecipitation` 只读 `pos.x`/`pos.z`，取样高度来自
+  `getHeight(MotionBlocking, x, z)`，入参 Y 被完全忽略（对照 `ServerLevel.tickPrecipitation`
+  的 `getHeightmapPos(Types.MOTION_BLOCKING, pos)`）。新增
+  `tests/weather_tests.cpp::testTickPrecipitationIgnoresPassedY` 用 y=-60 与 y=300 各调一次、
+  断言两次都命中同一个高度图取样点，**证明** Batch 1 担心的「Y 集中最低区段」没有可观测后果。
+  因此不拆分 `randValue_` 序列（那只会破坏 `docs/update-order-audit.md` 的审计基准而换不到行为差异）；
+  只把 `tickChunks` 里 `blockIdx >> 16` 恒 0 的死分支收紧为与 `Level.getBlockRandomPos(minX, 0, minZ, 15)`
+  逐位等价的表达式，取数次数/顺序/消耗的随机数一个都没变。
+- 构建与测试：
+  - `ninja -C build`：0 error、0 新增 warning。
+  - `ctest --test-dir build --output-on-failure -j8`：**98/98 通过**（原 97 + 新增 `block_tick`）。
+  - 既有 97 个测试的断言**一个都没有修改**。
+- 明确没做：见 `docs/batch3-tick-random-and-bindings.md` 的「明确没做的事」；
+  未运行真实 26.1 服务端差分测试，结论属于「源码对照 + C++ CTest 回归」。

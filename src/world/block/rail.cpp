@@ -596,7 +596,8 @@ void railAffectNeighborsAfterRemoval(World &world, Pos pos,
     world.updateNeighborsAt(pos.relative(Direction::Down), state.name());
   }
 }
-void railScheduledTick(World &world, Pos pos, const BlockState &state) {
+void railScheduledTick(World &world, Pos pos, const BlockState &state,
+                       Random &) {
   if (state.is(Blocks::DETECTOR_RAIL))
     detectorCheckPressed(world, pos, state);
 }

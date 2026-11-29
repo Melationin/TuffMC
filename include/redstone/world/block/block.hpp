@@ -444,8 +444,12 @@ struct BlockBehaviours {
                                        const BlockState &state,
                                        Direction direction, Pos neighborPos,
                                        const BlockState &neighbor);
+  // 对应 `BlockBehaviour.tick(BlockState, ServerLevel, BlockPos, RandomSource)`：
+  // 26.1 里 49 个 `tick` 覆写中只有 `EyeblossomBlock` / `FrogspawnBlock` /
+  // `FrostedIceBlock` 真正消费 `RandomSource`，但签名对所有方块统一携带
+  // `ServerLevel.random`（同一个世界级随机源，不另开序列）。
   using ScheduledTickFn = void (*)(World &world, Pos pos,
-                                   const BlockState &state);
+                                   const BlockState &state, Random &random);
   using BlockEventFn = bool (*)(World &world, Pos pos, const BlockState &state,
                                 int type, int data);
   using RandomTickFn = RandomTickResult (*)(RandomTickAccess &level, Pos pos,
@@ -680,7 +684,8 @@ public:
   void updateIndirectNeighbourShapes(World &world, Pos pos,
                                      const BlockState &state, int flags,
                                      int limit) const;
-  void tick(World &world, Pos pos, const BlockState &state) const;
+  void tick(World &world, Pos pos, const BlockState &state,
+            Random &random) const;
   bool triggerEvent(World &world, Pos pos, const BlockState &state, int type,
                     int data) const;
   RandomTickResult randomTick(RandomTickAccess &level, Pos pos,

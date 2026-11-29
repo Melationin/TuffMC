@@ -25,7 +25,8 @@ void railNeighborChanged(World &world, Pos pos, const BlockState &state,
 void railAffectNeighborsAfterRemoval(World &world, Pos pos,
                                      const BlockState &state,
                                      bool movedByPiston);
-void railScheduledTick(World &world, Pos pos, const BlockState &state);
+void railScheduledTick(World &world, Pos pos, const BlockState &state,
+                       Random &random);
 // 读取探测铁轨输出的红石信号强度（激活时 15，否则 0）。
 int railSignal(const BlockState &state);
 // 检查当前位置下方方块是否满足铁轨的 `SupportType::Rigid` 刚性支撑要求。
