@@ -7,7 +7,7 @@
 #include "redstone/world/fluid/fluid_flow.hpp"
 #include "redstone/world/level/world.hpp"
 #include "redstone/world/block/bonemeal.hpp"
-#include "redstone/world/block/random_tick.hpp"
+#include "redstone/world/block/block_leaves.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_stack.hpp"
 #include "redstone/world/levelgen/feature.hpp"

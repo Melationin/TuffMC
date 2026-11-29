@@ -116,13 +116,6 @@ std::optional<bool> eyeblossomOpenIn(const World &world);
 // 对应 `LeavesBlock.updateShape`（`LeavesBlock.java:95-104`）：邻居变化时若
 // `getDistanceAt(neighbor) + 1` 与自身 `distance` 不满足“已经是 1 且邻居是原木”，
 // 就排 1 刻。含水状态的水刻由 `World::updateShapeState` 统一调度。
-// 方块回调层（`WorldBehaviours`）复用的 `LeavesBlock` 辅助入口。
-int leavesDistanceAtPublic(World &world, const BlockState &state);
-BlockState leavesUpdateDistancePublic(World &world, Pos pos,
-                                      const BlockState &state);
-int leavesDistanceOf(const BlockState &state);
-// `LeavesBlock.getStateForPlacement`：交互层放置入口（`persistent = true` + 距离计算）。
-BlockState leavesPlacementState(BlockState defaultState, World &world, Pos pos);
 
 // `EyeblossomBlock.tick` 的 `BlockBehaviours::tick` 入口（方块回调层绑定用）。
 void eyeblossomTickBlock(World &world, Pos pos, const BlockState &state, Random &random);

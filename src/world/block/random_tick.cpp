@@ -1,4 +1,5 @@
 #include "redstone/world/block/random_tick.hpp"
+#include "redstone/world/block/block_leaves.hpp"
 #include "redstone/world/fluid/fluid.hpp"
 
 #include <algorithm>
@@ -173,70 +174,6 @@ RandomTickResult mushroomRandomTick(RandomTickAccess &level, Pos pos,
     if (*survives)
       level.setBlock(candidate, state, 2);
   }
-  return RandomTickResult::Applied;
-}
-
-// ---- LeavesBlock（`LeavesBlock.java`，26.1）----
-// `distance` 是 1..7 的 `IntegerProperty`，0 只可能通过“邻居是 #prevents_nearby_leaf_decay”
-// （即原木）得到：`LeavesBlock.getOptionalDistanceAt` 对带该标签的方块返回 `OptionalInt.of(0)`，
-// 而树叶自身属性值域是 1..7，因此 0 永远不会写进树叶状态。
-constexpr int kLeavesDecayDistance = 7;
-
-// `BlockTags.PREVENTS_NEARBY_LEAF_DECAY`（原版只由 `#minecraft:logs` 提供）走世界级标签表，
-// 以便数据包重载后仍然生效；标签缺失时按原版“不在标签内”处理。
-bool preventsNearbyLeafDecay(World &world, const BlockState &state) {
-  return world.hasBlockTag(state, "minecraft:prevents_nearby_leaf_decay")
-      .value_or(false);
-}
-
-// `LeavesBlock.getOptionalDistanceAt`。返回 `std::nullopt` 等价于原版 `OptionalInt.empty()`。
-std::optional<int> leavesOptionalDistanceAt(World &world,
-                                            const BlockState &state) {
-  if (preventsNearbyLeafDecay(world, state))
-    return 0;
-  if (state.hasProperty("distance"))
-    return parseIntView(state.getView("distance"), kLeavesDecayDistance);
-  return std::nullopt;
-}
-
-int leavesDistanceAt(World &world, const BlockState &state) {
-  return leavesOptionalDistanceAt(world, state).value_or(kLeavesDecayDistance);
-}
-
-// `LeavesBlock.java:106-122` 的 `updateDistance`：六个方向取最小值再加 1，
-// 初值 7，取到 1 立即结束。`Direction.values()` 是下游方块层的固定顺序，
-// 这里必须逐位照抄，不能被 `UPDATE_SHAPE_ORDER` 替换。
-BlockState leavesUpdateDistance(World &world, Pos pos,
-                                const BlockState &state) {
-  int newDistance = kLeavesDecayDistance;
-  for (Direction direction : kAllDirections) {
-    newDistance = std::min(
-        newDistance,
-        leavesDistanceAt(world, world.getBlock(pos.relative(direction))) + 1);
-    if (newDistance == 1)
-      break;
-  }
-  return state.with("distance", intDigitView(newDistance));
-}
-
-// `LeavesBlock.java:77-79` 的 `decaying`：`persistent` 为真时永不算 distance、永不衰减。
-bool leavesDecaying(const BlockState &state) {
-  return state.getView("persistent") != "true" &&
-         parseIntView(state.getView("distance"), kLeavesDecayDistance) ==
-             kLeavesDecayDistance;
-}
-
-// `LeavesBlock.java:70-74` 的 `randomTick`：`decaying` 时 `dropResources` + `removeBlock`。
-// 这是本引擎里树叶唯一的移除路径；`tick` 只写回距离，不 drop、不 remove，
-// 因此不存在两套扣减。
-RandomTickResult leavesDecayRandomTick(RandomTickAccess &level, Pos pos,
-                                       const BlockState &state,
-                                       Random &random) {
-  if (!leavesDecaying(state))
-    return RandomTickResult::Applied;
-  if (!level.dropBlockResources(pos, state, random))
-    return RandomTickResult::Unsupported;
-  level.removeBlock(pos, false);
   return RandomTickResult::Applied;
 }
 
@@ -1533,30 +1470,6 @@ void eyeblossomTick(World &world, Pos pos, const BlockState &state,
 void eyeblossomTickBlock(World &world, Pos pos, const BlockState &state,
                          Random &random) {
   eyeblossomTick(world, pos, state, random);
-}
-
-// 方块回调层（WorldBehaviours）与交互层的公共入口：复用随机刻文件内的
-// `LeavesBlock` 辅助实现，避免同一语义出现两份拷贝。
-int leavesDistanceAtPublic(World &world, const BlockState &state) {
-  return leavesDistanceAt(world, state);
-}
-
-BlockState leavesUpdateDistancePublic(World &world, Pos pos,
-                                      const BlockState &state) {
-  return leavesUpdateDistance(world, pos, state);
-}
-
-int leavesDistanceOf(const BlockState &state) {
-  return parseIntView(state.getView("distance"), kLeavesDecayDistance);
-}
-
-BlockState leavesPlacementState(BlockState defaultState, World &world,
-                               Pos pos) {
-  const bool waterlogged = fluidStateOf(world.getBlock(pos)).is(Fluids::water());
-  BlockState state = defaultState.with("persistent", "true");
-  if (state.hasProperty("waterlogged"))
-    state = state.with("waterlogged", waterlogged ? "true" : "false");
-  return leavesUpdateDistance(world, pos, state);
 }
 
 FireOdds fireFlammability(const BlockState &state) {

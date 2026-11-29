@@ -88,6 +88,7 @@ add_library(redstone_core
   src/world/level/world_tick.cpp
   src/world/level/weather.cpp
   src/world/block/block_behaviours.cpp
+  src/world/block/block_leaves.cpp
   src/world/block/block_transform.cpp
   src/world/block/block_drops.cpp
   src/world/block/bonemeal.cpp
