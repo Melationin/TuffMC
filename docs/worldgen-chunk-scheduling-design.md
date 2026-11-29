@@ -14,7 +14,7 @@
 
 ## 1. 术语与常量
 
-### 1.1 加载等级（include/redstone/tickets.hpp:245-253）
+### 1.1 加载等级（include/tuff/tickets.hpp:245-253）
 
 | 常量 | 值 | 含义 |
 |---|---|---|
@@ -30,7 +30,7 @@
 **驻留需求** = 等级 <= 33（生成到 Full 后安装进 World）。
 **缓冲需求** = 等级 34..44（只推进到对应阶段，留在生成缓存里供邻居复用）。
 
-### 1.2 生成阶段（include/redstone/tickets.hpp:229-242，kChunkStatusCount = 12）
+### 1.2 生成阶段（include/tuff/tickets.hpp:229-242，kChunkStatusCount = 12）
 
 | 索引 | 阶段 | 写入半径 | 备注 |
 |---|---|---|---|
@@ -102,7 +102,7 @@ generationStatusForLevel(level)：level <= 33 返回 Full；34..44 返回按 Ful
 
 | 层 | 类型 | 线程 | 职责 | 代码位置 |
 |---|---|---|---|---|
-| 需求源 | TicketSourceManager | 主线程 | 等级计算、8 邻域扩散、玩家中心 | include/redstone/tickets.hpp |
+| 需求源 | TicketSourceManager | 主线程 | 等级计算、8 邻域扩散、玩家中心 | include/tuff/tickets.hpp |
 | 需求分发 | WorldChunkManager::applyTicketUpdate | 主线程 | 等级边 -> 控制器 + 生成层 | lifecycle.cpp:291-337 |
 | 生命周期 | ChunkLifecycleController | 主线程 + 1 I/O worker | 每坐标 Entry{epoch,state,demand} 状态机；读盘/生成/保存编排；安装仲裁 | src/chunk_lifecycle.cpp |
 | 生成层 | WorldChunkManager | 1 专用线程 | 需求排队、批次组装、优先级、完成记账、NBT 模板编码、缓存裁剪 | world_chunk_manager/lifecycle.cpp:1218-1579 |
@@ -312,15 +312,15 @@ build/chunk_generation_tests 的 testStaleGenerationIsDiscarded 间歇失败，�
 
 | 主题 | 位置 |
 |---|---|
-| 等级常量 | include/redstone/tickets.hpp:229-253 |
-| 阶段枚举与元数据 | include/redstone/worldgen/chunk_status.hpp:20-60、src/worldgen/chunk_status.cpp:50-81 |
+| 等级常量 | include/tuff/tickets.hpp:229-253 |
+| 阶段枚举与元数据 | include/tuff/worldgen/chunk_status.hpp:20-60、src/worldgen/chunk_status.cpp:50-81 |
 | 等级与阶段映射 | src/worldgen/chunk_status.cpp:362-378 |
 | 需求入口 | src/world_chunk_manager/lifecycle.cpp:291-337 |
 | 生命周期状态机 | src/chunk_lifecycle.cpp:393-465（updateDemand）、573-607（生成完成/失败仲裁） |
 | 生成层 | src/world_chunk_manager/lifecycle.cpp:1218-1579 |
-| 统计结构 | include/redstone/world_chunk_manager.hpp:42-50 |
-| 生成层私有成员 | include/redstone/world_chunk_manager.hpp:490-503 |
-| 调度器接口 | include/redstone/worldgen/worldgen_scheduler.hpp:41-155 |
+| 统计结构 | include/tuff/world_chunk_manager.hpp:42-50 |
+| 生成层私有成员 | include/tuff/world_chunk_manager.hpp:490-503 |
+| 调度器接口 | include/tuff/worldgen/worldgen_scheduler.hpp:41-155 |
 | 调度器实现 | src/worldgen/worldgen_scheduler.cpp（队列 79-121、arm 336-478、enqueue 480-497、worker 499-590、execute 590-734、notify/wait 816-876、裁剪 900-992） |
 | 安装 | src/world_chunk_manager/residency_persistence.cpp:77-、src/engine/chunk_storage.cpp:438- |
 | 主线程泵 | src/world_chunk_manager/lifecycle.cpp:383-406 |

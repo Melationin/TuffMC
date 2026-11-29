@@ -1,6 +1,6 @@
 # 世界生成的数学模型与查找/分配清单
 
-日期：2026-11-19。配套：[worldgen-perf-analysis.md](worldgen-perf-analysis.md)。
+日期：2026-11-19。配套：[worldgen-perf-analysis.md](archive/worldgen-perf-analysis.md)。
 数据来源：`assets/worldgen26_1`（overworld）、源码对照、perf 采样与本机基准。
 
 ## 1. 数据流

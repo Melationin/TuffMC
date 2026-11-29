@@ -191,7 +191,7 @@ C++ dedicated server 的 `--fluid-basin` 1000 tick：`STOPPED mean_ms≈0`、`ma
 ### 4.3 干态基准
 
 ```powershell
-build-f7-nmake\redstone_tick_benchmark.exe build-review-f2\workload.litematic 3000
+build-f7-nmake\tuff_tick_benchmark.exe build-review-f2\workload.litematic 3000
 ```
 
 三次同机重复的 `TOTAL`：`mean_ms=12.176/13.051/12.230`，`median_ms=6.807/9.299/7.551`，`p95_ms=60.286/65.448/63.323`；`FINAL entities=1197 scheduled=1197 moving_pistons=1995 events=0`。这是历史干态投影的 C++ 基线，**不是**与原版同阶段的对跑；机器负载和投影输入未做逐项校正，不能据此声称 5% 回归/提升。
@@ -201,8 +201,8 @@ build-f7-nmake\redstone_tick_benchmark.exe build-review-f2\workload.litematic 30
 本节比较 `96fcafd` 基线与本轮流体热路径候选。两边使用同一份基准源码、MSVC 19.51、NMake、Release、jemalloc、CPU affinity=4、High 优先级，交替运行三次。干态输入 SHA-256 为 `7ad76ac215039e66594a81feb45dae70896827c768328133d19b86d3e8d91e52`。
 
 ```powershell
-build-*/redstone_tick_benchmark.exe build-review-f2/workload.litematic 1000
-build-*/redstone_fluid_perf_benchmark.exe 1000
+build-*/tuff_tick_benchmark.exe build-review-f2/workload.litematic 1000
+build-*/tuff_fluid_perf_benchmark.exe 1000
 ```
 
 湿态驱动每刻显式派发一个位于开阔石底平台上的源水，使侧向搜索重复执行；两版均得到 `dispatches=1192`、`writes=112`、`pending=0`，终态指纹均为 `d0d9a2212b8f161d`。
@@ -262,8 +262,8 @@ build-*/redstone_fluid_perf_benchmark.exe 1000
 # 本机 DSH 沙箱下 build-jemalloc 为只读；本轮用独立 NMake 构建目录。
 $env:TMP = "$PWD\build-f7-nmake\tmp"; $env:TEMP = $env:TMP
 cmake -S . -B build-f7-nmake -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release `
-  -DREDSTONE_ALLOCATOR=jemalloc -DREDSTONE_BUILD_BENCHMARKS=ON `
-  -DREDSTONE_BUILD_VANILLA_SERVER=ON -DREDSTONE_BUILD_CLIENT=OFF `
+  -DTUFF_ALLOCATOR=jemalloc -DTUFF_BUILD_BENCHMARKS=ON `
+  -DTUFF_BUILD_VANILLA_SERVER=ON -DTUFF_BUILD_CLIENT=OFF `
   -DBUILD_TESTING=ON
 cmake --build build-f7-nmake
 ctest --test-dir build-f7-nmake -C Release --output-on-failure

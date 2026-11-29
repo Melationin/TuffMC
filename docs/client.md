@@ -1,6 +1,6 @@
 # 极轻量调试客户端
 
-运行 `build-jemalloc/Release/redstone_client.exe`。Windows 原生侧栏、系统 OpenGL 1.1 和 WIC PNG 解码，无 SDL、Qt、浏览器、材质包管理器或网络连接。Release 主程序约 1.2 MB；纹理保留在旁边的 `assets` 文件夹。客户端直接使用同一个 C++ 模拟核心，暂停时也可编辑。
+运行 `build-jemalloc/Release/tuff_client.exe`。Windows 原生侧栏、系统 OpenGL 1.1 和 WIC PNG 解码，无 SDL、Qt、浏览器、材质包管理器或网络连接。Release 主程序约 1.2 MB；纹理保留在旁边的 `assets` 文件夹。客户端直接使用同一个 C++ 模拟核心，暂停时也可编辑。
 
 ## 操作
 
@@ -31,11 +31,11 @@
 
 ```powershell
 ./scripts/import-textures.ps1 -ClientJar 'D:/Release 2.7.3/Release 2.7.3/.minecraft/versions/26.2优化/26.2优化.jar'
-cmake --build build-jemalloc --config Release --target redstone_client -j 6
-./build-jemalloc/Release/redstone_client.exe
+cmake --build build-jemalloc --config Release --target tuff_client -j 6
+./build-jemalloc/Release/tuff_client.exe
 ```
 
-CMake 默认在 Windows 构建客户端，可用 `-DREDSTONE_BUILD_CLIENT=OFF` 关闭。构建后自动复制纹理到可执行文件旁的 `assets` 文件夹；移动程序时同时带上该目录。加载缺失纹理时显示紫黑格，不伪装成已加载的原版纹理。
+CMake 默认在 Windows 构建客户端，可用 `-DTUFF_BUILD_CLIENT=OFF` 关闭。构建后自动复制纹理到可执行文件旁的 `assets` 文件夹；移动程序时同时带上该目录。加载缺失纹理时显示紫黑格，不伪装成已加载的原版纹理。
 
 ## 限制与验证
 
@@ -48,5 +48,5 @@ CMake 默认在 Windows 构建客户端，可用 `-DREDSTONE_BUILD_CLIENT=OFF` �
 开发用隐藏预览（不打开可交互窗口）：
 
 ```powershell
-./build-jemalloc/Release/redstone_client.exe --preview "$PWD/docs/client-preview.bmp"
+./build-jemalloc/Release/tuff_client.exe --preview "$PWD/docs/client-preview.bmp"
 ```

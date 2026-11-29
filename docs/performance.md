@@ -74,7 +74,7 @@ p90 12.27 / 12.23 ms，p95 37.78 / 37.67 ms，p99 39.62 / 39.59 ms，max 74.35 /
 
 对应原版 `Blocks` 的静态 Block 字段 + `BlockStateBase.getBlock()`：
 
-- 新增 [include/redstone/block.hpp](../include/redstone/block.hpp)：`Block`、`Blocks::*`、`BlockState`（`const Block *block_` + 32 位注册 ID）、`StateDefinition`/`Property`、`BlockMetadata`。
+- 新增 [include/tuff/block.hpp](../include/tuff/block.hpp)：`Block`、`Blocks::*`、`BlockState`（`const Block *block_` + 32 位注册 ID）、`StateDefinition`/`Property`、`BlockMetadata`。
 - 新增 [src/blocks.cpp](../src/blocks.cpp)：59 个进程级单例；53 个注册方块 + 6 个仅保留身份的原版方块（snow/snow_block/powder_snow/crying_obsidian/respawn_anchor/reinforced_deepslate）。声明顺序即注册顺序，`minecraft:air` 为状态 ID 0。
 - [src/state.cpp](../src/state.cpp)：注册表改为稠密状态表（`gStateData/gStateCount`），`BlockState::fromId` 是一次 clamp 索引 load；扩展状态（导入的越界属性）仍单独登记。
 - 108 处 `named(state, "xxx")` 改为 `state.is(Blocks::Xxx)`（一次指针比较）；空气三元判断改 `isAir()`；`sameRailType` 改 `sameBlock()`；客户端/协议里的方块名字比较同步替换。
@@ -149,7 +149,7 @@ p90 12.27 / 12.23 ms，p95 37.78 / 37.67 ms，p99 39.62 / 39.59 ms，max 74.35 /
 
 ```powershell
 # 构建 + 全部测试
-cmake -S . -B build-symbols -G "Visual Studio 18 2026" -A x64 -DCMAKE_PREFIX_PATH="$PWD/third_party/vcpkg-installed/x64-windows-static" -DREDSTONE_BUILD_VANILLA_SERVER=ON
+cmake -S . -B build-symbols -G "Visual Studio 18 2026" -A x64 -DCMAKE_PREFIX_PATH="$PWD/third_party/vcpkg-installed/x64-windows-static" -DTUFF_BUILD_VANILLA_SERVER=ON
 cmake --build build-symbols --config Release
 ctest --test-dir build-symbols -C Release --output-on-failure
 
@@ -162,7 +162,7 @@ cmd /c "build-symbols\build_profiled2.bat"
 build-symbols\profiled2.exe "<litematic>" 3000
 
 # 真实服务端 + 投影
-build-symbols\Release\redstone_vanilla_server.exe --schematic "<litematic>"
+build-symbols\Release\tuff_server.exe --schematic "<litematic>"
 ```
 
 ## 9. 已知限制与后续
@@ -215,20 +215,20 @@ build-symbols\Release\redstone_vanilla_server.exe --schematic "<litematic>"
 
 ```powershell
 # 使用现有 jemalloc 构建目录；不需要构建或启动客户端
-cmake -S . -B build-symbols -DREDSTONE_BUILD_BENCHMARKS=ON
-cmake --build build-symbols --config Release --target redstone_tick_benchmark
-build-symbols/Release/redstone_tick_benchmark.exe '<litematic>' 3000
+cmake -S . -B build-symbols -DTUFF_BUILD_BENCHMARKS=ON
+cmake --build build-symbols --config Release --target tuff_tick_benchmark
+build-symbols/Release/tuff_tick_benchmark.exe '<litematic>' 3000
 
 # 状态回归诊断（每 250 tick 及最终状态）
-build-symbols/Release/redstone_tick_benchmark.exe '<litematic>' 3000 --fingerprint
+build-symbols/Release/tuff_tick_benchmark.exe '<litematic>' 3000 --fingerprint
 
 # 分配计数使用独立构建目录；正常服务端没有计数开销
 cmake -S . -B build-counted -G 'Visual Studio 18 2026' -A x64 `
   -DCMAKE_PREFIX_PATH="$PWD/third_party/vcpkg-installed/x64-windows-static" `
-  -DREDSTONE_BUILD_CLIENT=OFF -DBUILD_TESTING=OFF `
-  -DREDSTONE_BUILD_BENCHMARKS=ON -DREDSTONE_BENCHMARK_COUNT_ALLOCATIONS=ON
-cmake --build build-counted --config Release --target redstone_tick_benchmark
-build-counted/Release/redstone_tick_benchmark.exe '<litematic>' 3000
+  -DTUFF_BUILD_CLIENT=OFF -DBUILD_TESTING=OFF `
+  -DTUFF_BUILD_BENCHMARKS=ON -DTUFF_BENCHMARK_COUNT_ALLOCATIONS=ON
+cmake --build build-counted --config Release --target tuff_tick_benchmark
+build-counted/Release/tuff_tick_benchmark.exe '<litematic>' 3000
 ```
 
 默认两个基准选项都关闭。输入必须在 `(2,101,3)` 有音符盒，否则报错；无网络、无实时节流。测量范围为 `World::tick()` 加 `world.log.clear()`，不含导入、强加载或输出。计数仅统计此范围内成功的全局 C++ `new/new[]` 请求次数与请求字节数，不是存活内存、峰值 RSS 或所有 C 库的 `malloc`。计数版使用独立 allocator 对象，仍通过 `allocator.hpp` 选择相同后端。
@@ -473,7 +473,7 @@ CTest **12/12 通过**（4.85 s），前后 **12 个检查点的全部指纹一�
 
 ### 17.2 对照分类：哪些适合“高频 `if/else` 热路径”，哪些适合“`Block` 函数指针”
 
-结合上表与 [BlockBehaviours](../include/redstone/block.hpp)（`src/engine.cpp` / `src/random_tick.cpp`）的实现结构：
+结合上表与 [BlockBehaviours](../include/tuff/block.hpp)（`src/engine.cpp` / `src/random_tick.cpp`）的实现结构：
 
 1. **必须走高频 `if/else` 快速路径的类别**（每 tick 触发量级从数万到数十万次，或空过率极高）：
    - **空气（`state.isAir()`）**：TNT 爆炸边缘、移动活塞周围 6 向邻居/形状通知中占比最高，收到任何回调第一时间直接 `return`。

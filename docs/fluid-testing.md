@@ -351,7 +351,7 @@ cmake --build build-jemalloc --config Release -j 6
 ctest --test-dir build-jemalloc -C Release --output-on-failure
 ```
 
-构建目录应预先配置 `BUILD_TESTING=ON`。协议分组需要 `REDSTONE_BUILD_VANILLA_SERVER=ON`，Windows 客户端仍由独立 `REDSTONE_BUILD_CLIENT` 控制。原版对照按 §3 新建 runner 后运行。基础 CTest 报告测试名、通过数和失败数，原版报告每个 case 的首差及其证据文件。阈值压力用例和大地图性能用例分档，避免默认测试下载大文件或启动真实客户端。
+构建目录应预先配置 `BUILD_TESTING=ON`。协议分组需要 `TUFF_BUILD_VANILLA_SERVER=ON`，Windows 客户端仍由独立 `TUFF_BUILD_CLIENT` 控制。原版对照按 §3 新建 runner 后运行。基础 CTest 报告测试名、通过数和失败数，原版报告每个 case 的首差及其证据文件。阈值压力用例和大地图性能用例分档，避免默认测试下载大文件或启动真实客户端。
 
 ### 7.2 性能基准
 
@@ -368,7 +368,7 @@ ctest --test-dir build-jemalloc -C Release --output-on-failure
 
 **Reviewer 性能回归。** F-2、后续修改 tick 热路径的任务和 F-7，使用同一个基准程序与输入，比较流体前的固定提交 `c8e9eb1`、待审提交；需要归因时再加前一个通过审查的提交。分别在隔离构建目录使用同版编译器、Release、相同优化/链接选项和 jemalloc。在同一台机器上交替运行，每边至少三次。常规 CTest 与性能基准分开。
 
-- 干态沿用 [历史纯服务端基准](performance.md#可复现基准) 的 800×83×800 投影、原有音符盒触发、3000 tick 和 `redstone_tick_benchmark`。比较前核对投影哈希与有效 tick 数。另跑指纹以核对原有工作量；正式计时关闭指纹、分配计数、采样和网络。历史耗时用作参考，性能结论基于同轮重跑。
+- 干态沿用 [历史纯服务端基准](performance.md#可复现基准) 的 800×83×800 投影、原有音符盒触发、3000 tick 和 `tuff_tick_benchmark`。比较前核对投影哈希与有效 tick 数。另跑指纹以核对原有工作量；正式计时关闭指纹、分配计数、采样和网络。历史耗时用作参考，性能结论基于同轮重跑。
 - 看每次的平均、每 tick 中位数、P95 及超过 50 ms 的刻数。中位数或 P95 较基线持续增加超过 5%，且高于同版本重复波动时，增加交替复测。若仍可复现且工作量相同，按回归处理。5% 是复测触发线，接近阈值或机器负载有明显噪声时报告实测范围。
 - 新增流体负载和干态基准分别报告。流体前没有对应的流动工作量，首个行为通过的版本用于建立湿态基线。若改动导致干态状态指纹或关键实体、计划刻、事件计数不同，先说明差异并确认输入与实现，随后才计算性能变化。
 

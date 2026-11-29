@@ -17,16 +17,16 @@
 | 实现 | 定义位置 | 槽位结构 | 探测 | 删除 | 扩容阈值 | 缩容 | 用在哪 |
 |---|---|---|---|---|---|---|---|
 | `std::unordered_map` / `unordered_set` | 标准库（链地址法） | 节点 + 桶数组 | 链 | 摘链 | 100% 负载 | 无 | 注册表、`World::chunks_`、调度器、实体、测试 |
-| `redstone::FlatHashMap` | [flat_hash_map.hpp:37](../include/redstone/flat_hash_map.hpp#L37) | `hash(8B) + pair + state(1B)` | 线性 | 墓碑 | 总占用 75% | 无（`clear()` 释放） | 方块实体表、POI、世界生成 memo |
+| `tuff::FlatHashMap` | [flat_hash_map.hpp:37](../include/tuff/flat_hash_map.hpp#L37) | `hash(8B) + pair + state(1B)` | 线性 | 墓碑 | 总占用 75% | 无（`clear()` 释放） | 方块实体表、POI、世界生成 memo |
 | `light_internal::FlatSet/FlatMap` | [light/common.hpp:108](../src/light/common.hpp#L108) | `states_(1B/槽) + slots_` 双数组 | 线性 + H2 标签 | 墓碑 | 总占用 70% | 仅清墓碑 | 光照引擎全部热表 |
 | `FlatChunkMap<V>` | [internal.hpp:192](../src/engine/internal.hpp#L192) | `keys_(8B) + values + state(1B)` | 线性 | 墓碑 | 总占用 66.7% | 无 | 计划刻容器、下次触发时间 |
 | `TickKeySet<T>` | [internal.hpp:87](../src/engine/internal.hpp#L87) | `keys(16B) + state(1B)` | 线性 | 墓碑 | 总占用 66.7% | 有，手动 | 计划刻去重、本刻待执行集 |
 
 四套自研实现的共同前提：**键类型必须可平凡复制**（`u64`、指针、`Pos`、`SectionPos3`），值类型要么平凡要么支持默认构造 + 移动赋值。
 
-## 3. `redstone::FlatHashMap`
+## 3. `tuff::FlatHashMap`
 
-对应原版 fastutil 的 `Object2ObjectOpenHashMap`，最早用于 `LevelChunk.blockEntities` 与 `tickersInLevel`（[注释](../include/redstone/flat_hash_map.hpp#L30-L35)）。
+对应原版 fastutil 的 `Object2ObjectOpenHashMap`，最早用于 `LevelChunk.blockEntities` 与 `tickersInLevel`（[注释](../include/tuff/flat_hash_map.hpp#L30-L35)）。
 
 ### 槽位与探测
 
@@ -39,24 +39,24 @@ struct Slot {
 ~~~
 
 - 探测序列：`index = hash & mask`，冲突时 `(index + 1) & mask`，容量恒为 2 的幂。
-- 比较时**先比 `hash` 再比 `equal_`**（[:225](../include/redstone/flat_hash_map.hpp#L225)），大多数冲突只需一次整数比较。
+- 比较时**先比 `hash` 再比 `equal_`**（[:225](../include/tuff/flat_hash_map.hpp#L225)），大多数冲突只需一次整数比较。
 
 ### 插入
 
-1. 若总占用 `(size_ + tombstones_ + 1) * 4 > slots_.size() * 3` 触发 `rehash`（[:237](../include/redstone/flat_hash_map.hpp#L237)）。
-2. 新容量从 8 起向上取 2 的幂，直到 `capacity >= 2 * (size_ + 1)`（[:238-241](../include/redstone/flat_hash_map.hpp#L238-L241)）。因此**重哈希后的有效负载约 50%**，探测链短。
-3. 探测到第一个 `Empty` 时优先回填探测链上遇到的第一个 `Deleted` 槽（`firstDeleted`，[:245-263](../include/redstone/flat_hash_map.hpp#L245-L263)），顺带把墓碑计数减一。
+1. 若总占用 `(size_ + tombstones_ + 1) * 4 > slots_.size() * 3` 触发 `rehash`（[:237](../include/tuff/flat_hash_map.hpp#L237)）。
+2. 新容量从 8 起向上取 2 的幂，直到 `capacity >= 2 * (size_ + 1)`（[:238-241](../include/tuff/flat_hash_map.hpp#L238-L241)）。因此**重哈希后的有效负载约 50%**，探测链短。
+3. 探测到第一个 `Empty` 时优先回填探测链上遇到的第一个 `Deleted` 槽（`firstDeleted`，[:245-263](../include/tuff/flat_hash_map.hpp#L245-L263)），顺带把墓碑计数减一。
 
 ### 删除与墓碑
 
-- `erase(key)` 只把状态置 `Deleted`、值置 `T{}`，键与哈希留在槽里（[:190-200](../include/redstone/flat_hash_map.hpp#L190-L200)）。
-- `findIndex` **只有遇到 `Empty` 才终止**（[:221-229](../include/redstone/flat_hash_map.hpp#L221-L229)），所以删除不会截断探测链。
+- `erase(key)` 只把状态置 `Deleted`、值置 `T{}`，键与哈希留在槽里（[:190-200](../include/tuff/flat_hash_map.hpp#L190-L200)）。
+- `findIndex` **只有遇到 `Empty` 才终止**（[:221-229](../include/tuff/flat_hash_map.hpp#L221-L229)），所以删除不会截断探测链。
 - 墓碑没有上限，只能靠下一次 `rehash` 回收；`clear()` 直接 `slots_.clear()` **丢掉容量**。
 
 ### 与标准库不同的两个语义
 
-- `operator[]` 对**已存在的键绝不触发重哈希**（[:179-187](../include/redstone/flat_hash_map.hpp#L179-L187)），照抄 fastutil `put` 的行为。
-- 支持**透明查找**：`Hash` 与 `KeyEqual` 都带 `is_transparent` 时，可以用 `std::string_view` 查 `std::string` 键（`kTransparentLookup`，[:44-51](../include/redstone/flat_hash_map.hpp#L44-L51)）。`TransparentStringHash` 是 FNV-1a 加一次 64 位混合（[:15-28](../include/redstone/flat_hash_map.hpp#L15-L28)）。
+- `operator[]` 对**已存在的键绝不触发重哈希**（[:179-187](../include/tuff/flat_hash_map.hpp#L179-L187)），照抄 fastutil `put` 的行为。
+- 支持**透明查找**：`Hash` 与 `KeyEqual` 都带 `is_transparent` 时，可以用 `std::string_view` 查 `std::string` 键（`kTransparentLookup`，[:44-51](../include/tuff/flat_hash_map.hpp#L44-L51)）。`TransparentStringHash` 是 FNV-1a 加一次 64 位混合（[:15-28](../include/tuff/flat_hash_map.hpp#L15-L28)）。
 
 ### 使用注意
 
@@ -142,24 +142,24 @@ std::uint64_t rehashEpoch_ = 1;
 | `entityType::byName` | [entity_type_registry.cpp:171](../src/entity/entity_type_registry.cpp#L171) | 首次调用 | 低 |
 | `itemType::byName` | [types.cpp:209](../src/engine/types.cpp#L209) | 首次调用 | 低 |
 | 方块 `byName` | [state.cpp:31](../src/state.cpp#L31) | 启动注册 | 低 |
-| `PropertyDefinition::valueIndex_` | [block.hpp:165](../include/redstone/block.hpp#L165) | 构建状态表 | 构建期 + 解析 |
-| `noiseInstances_` / `positionalRandoms_` | [noise_router.hpp:305-310](../include/redstone/worldgen/noise_router.hpp#L305-L310) | 建路由器 | 极高（每次密度采样） |
+| `PropertyDefinition::valueIndex_` | [block.hpp:165](../include/tuff/block.hpp#L165) | 构建状态表 | 构建期 + 解析 |
+| `noiseInstances_` / `positionalRandoms_` | [noise_router.hpp:305-310](../include/tuff/worldgen/noise_router.hpp#L305-L310) | 建路由器 | 极高（每次密度采样） |
 | `kBuiltinFactories` | [noise_router.cpp:44](../src/worldgen/noise_router.cpp#L44) | `const` 全局 | 首次解析 |
 | `byOptics` | [optical.cpp:182](../src/light/optical.cpp#L182) | 启动建表后丢弃 | 构建期折叠等价光学状态 |
-| `randomStates_` / `structureStates_` | [noise_chunk_generator.hpp:99-103](../include/redstone/worldgen/noise_chunk_generator.hpp#L99-L103) | 每个 seed 一次 | 每区块每阶段（见 §9 第 3 条） |
+| `randomStates_` / `structureStates_` | [noise_chunk_generator.hpp:99-103](../include/tuff/worldgen/noise_chunk_generator.hpp#L99-L103) | 每个 seed 一次 | 每区块每阶段（见 §9 第 3 条） |
 
 ### 8.2 读极多、写极少
 
 | 容器 | 位置 | 读 | 写 |
 |---|---|---|---|
-| `World::chunks_` | [engine.hpp:722](../include/redstone/engine.hpp#L722) | 每次 `getBlock` 缓存未命中（[chunk_storage.cpp:161-170](../src/engine/chunk_storage.cpp#L161-L170) 的 64 槽直映缓存兜底） | load / unload，整局十余处 |
+| `World::chunks_` | [engine.hpp:722](../include/tuff/engine.hpp#L722) | 每次 `getBlock` 缓存未命中（[chunk_storage.cpp:161-170](../src/engine/chunk_storage.cpp#L161-L170) 的 64 槽直映缓存兜底） | load / unload，整局十余处 |
 | `HolderShard::map`（64 分片） | [worldgen_scheduler.cpp:134](../src/worldgen/worldgen_scheduler.cpp#L134) | 每次 arm / 依赖扫描，`shared_lock` | 创建、取走、淘汰 |
-| `containerEntities` / `containerTickerSlots` | [engine.hpp:412-413](../include/redstone/engine.hpp#L412-L413) | 漏斗/箱子每刻 | 放置 / 移除 |
-| `pistonEntities` / `pistonTickerSlots` | [engine.hpp:371-373](../include/redstone/engine.hpp#L371-L373) | 活塞推进 | 活塞动作 |
-| `comparatorSignals_` | [engine.hpp:815](../include/redstone/engine.hpp#L815) | 红石比较器更新 | 信号变化 |
-| `hopperBlockWatchersByPos_` | [engine.hpp:421](../include/redstone/engine.hpp#L421) | 漏斗拉取 | 注册 / 注销 |
-| `AttributeMap::instances_` | [attributes.hpp:368](../include/redstone/entity/attributes.hpp#L368) | 每刻（移动速度等） | 极少 |
-| `LivingEntity::activeEffects_` | [living_entity.hpp:227](../include/redstone/entity/living_entity.hpp#L227) | 每刻 | 罕见 |
+| `containerEntities` / `containerTickerSlots` | [engine.hpp:412-413](../include/tuff/engine.hpp#L412-L413) | 漏斗/箱子每刻 | 放置 / 移除 |
+| `pistonEntities` / `pistonTickerSlots` | [engine.hpp:371-373](../include/tuff/engine.hpp#L371-L373) | 活塞推进 | 活塞动作 |
+| `comparatorSignals_` | [engine.hpp:815](../include/tuff/engine.hpp#L815) | 红石比较器更新 | 信号变化 |
+| `hopperBlockWatchersByPos_` | [engine.hpp:421](../include/tuff/engine.hpp#L421) | 漏斗拉取 | 注册 / 注销 |
+| `AttributeMap::instances_` | [attributes.hpp:368](../include/tuff/entity/attributes.hpp#L368) | 每刻（移动速度等） | 极少 |
+| `LivingEntity::activeEffects_` | [living_entity.hpp:227](../include/tuff/entity/living_entity.hpp#L227) | 每刻 | 罕见 |
 | 光照 `directChunks` / `versions` / `workerVersions` / `mainVersions` / `skyColumnSources` / `deferred*` / `latest*` / `lastReady*` / `persistedLightChunks` / `protocolBase*` | [service_impl.hpp:219-272](../src/light/service_impl.hpp#L219-L272) | 每次提交 / 传播 / 发布 | 仅生命周期事件 |
 | 光照传播器 `workingChunks` / `lightValues` / `dirtySections` / `sources` / `storedEligible` | [block_light_engine.hpp:17-24](../src/light/block_light_engine.hpp#L17-L24)、[sky_light_engine.hpp:37-46](../src/light/sky_light_engine.hpp#L37-L46) | 极高频（每格） | 每格 |
 | `BlockState::extensions` | [state.cpp:33](../src/state.cpp#L33) | 每次扩展属性查询 | 仅 intern 自定义状态 |
@@ -176,41 +176,41 @@ std::uint64_t rehashEpoch_ = 1;
 | `PendingChunk::ownedCells` | [common.hpp:533](../src/light/common.hpp#L533) | 光照覆盖单元 |
 | `PosSet`（`order` + `seen`） | [tree_feature.cpp:40-53](../src/worldgen/tree_feature.cpp#L40-L53) | 每个地物的临时去重 |
 | 7 个 `queued` 集合 | [tree_feature.cpp:1519](../src/worldgen/tree_feature.cpp#L1519) | 巨型蘑菇逐层扩散去重 |
-| `PoiSection::indexByLocal` | [poi.hpp:197](../include/redstone/poi.hpp#L197) | 稠密区段才启用（< 32 项走线性扫描） |
+| `PoiSection::indexByLocal` | [poi.hpp:197](../include/tuff/poi.hpp#L197) | 稠密区段才启用（< 32 项走线性扫描） |
 
 ### 8.4 写多读少 / 写后即弃
 
 | 容器 | 位置 | 形式 |
 |---|---|---|
-| `entityCountsByChunk_` | [engine.hpp:753](../include/redstone/engine.hpp#L753) | 每次实体增删 `++/--`，卸载时读一次（[world_entities.cpp:178](../src/entity/world_entities.cpp#L178)） |
-| `containerPositionsByChunk_` / `pistonPositionsByChunk_` | [engine.hpp:418](../include/redstone/engine.hpp#L418)、[:754](../include/redstone/engine.hpp#L754) | 建时 `push_back`、拆时 `erase`，读只在卸载/存盘；把全表遍历换成 O(1) |
-| `hopperItemWatchersBySection_` | [engine.hpp:419-420](../include/redstone/engine.hpp#L419-L420) | 物品移动时写，漏斗查询时读 |
+| `entityCountsByChunk_` | [engine.hpp:753](../include/tuff/engine.hpp#L753) | 每次实体增删 `++/--`，卸载时读一次（[world_entities.cpp:178](../src/entity/world_entities.cpp#L178)） |
+| `containerPositionsByChunk_` / `pistonPositionsByChunk_` | [engine.hpp:418](../include/tuff/engine.hpp#L418)、[:754](../include/tuff/engine.hpp#L754) | 建时 `push_back`、拆时 `erase`，读只在卸载/存盘；把全表遍历换成 O(1) |
+| `hopperItemWatchersBySection_` | [engine.hpp:419-420](../include/tuff/engine.hpp#L419-L420) | 物品移动时写，漏斗查询时读 |
 | `BlockEventQueue::index` | [internal.hpp:668](../src/engine/internal.hpp#L668) | 每个方块事件 insert/erase，排空后基本为空 |
 | `sweptVisited` / `visitedBlocks` | [inside_block_effects.cpp:165](../src/entity/inside_block_effects.cpp#L165)、[:510](../src/entity/inside_block_effects.cpp#L510) | 每次实体移动的临时集 |
-| `piercingIgnoreIds_` | [projectiles.hpp:117](../include/redstone/entity/projectiles.hpp#L117) | 穿透箭的小集合 |
+| `piercingIgnoreIds_` | [projectiles.hpp:117](../include/tuff/entity/projectiles.hpp#L117) | 穿透箭的小集合 |
 | `drainPublished` 的 `latestResult` | [service.cpp:479](../src/light/service.cpp#L479) | 每次 drain 的合并表，返回即销毁 |
 | `validInput` 的 `seenYs` | [service.cpp:900](../src/light/service.cpp#L900) | 校验持久化光照段 Y 是否重复 |
 | `FlatDensityCompiler::memo` / `splineMemo` | [density_function.cpp:593-594](../src/worldgen/density_function.cpp#L593-L594) | 一次编译的节点去重 |
 | `DensityMemo` / `mapAllImpl` 的 memo | [density_function.cpp:1307](../src/worldgen/density_function.cpp#L1307)、[:1540](../src/worldgen/density_function.cpp#L1540) | DAG 遍历 memo，一次调用生命周期 |
-| `NoiseChunk::wrapped_` | [noise_chunk.hpp:189](../include/redstone/worldgen/noise_chunk.hpp#L189) | 每区块包装一次 density 节点 |
-| `preliminarySurfaceLevelCache_` | [noise_chunk.hpp:190](../include/redstone/worldgen/noise_chunk.hpp#L190) | 每列一次 |
+| `NoiseChunk::wrapped_` | [noise_chunk.hpp:189](../include/tuff/worldgen/noise_chunk.hpp#L189) | 每区块包装一次 density 节点 |
+| `preliminarySurfaceLevelCache_` | [noise_chunk.hpp:190](../include/tuff/worldgen/noise_chunk.hpp#L190) | 每列一次 |
 | `MultiNoiseBiomeSource::seen` | [biome_source.cpp:727](../src/worldgen/biome_source.cpp#L727) | `possibleBiomes()` 内临时去重 |
-| `carverBiomeCache_`（32 分片，各带 mutex） | [noise_chunk_generator.hpp:89](../include/redstone/worldgen/noise_chunk_generator.hpp#L89) | 雕刻时按 (carver, biome) 缓存 |
+| `carverBiomeCache_`（32 分片，各带 mutex） | [noise_chunk_generator.hpp:89](../include/tuff/worldgen/noise_chunk_generator.hpp#L89) | 雕刻时按 (carver, biome) 缓存 |
 
 ## 9. 已知问题
 
 1. **注册表用哈希表其实是次优解。** §8.1 那些表构建后完全只读，规模几十到几千项。排序数组 + 二分（或 `string_view` 直接比较）在缓存上比哈希更好，还省掉哈希计算。当前用 `unordered_map` + `string_view` 键，代价是每次查找一次字符串哈希。
 
-2. **`World::chunks_` 不能换成扁平表。** `TickingChunkEntry::chunk` 与 `BlockReadCache` 都存裸 `Chunk*`（[engine.hpp:715-721](../include/redstone/engine.hpp#L715-L721)），依赖 `unordered_map` **重哈希时节点地址不变**。`emplace` 期间 `Chunk` 本身也不能被移动——`Chunk` 的移动构造会重置读缓存（[:703-708](../include/redstone/engine.hpp#L703-L708)）。要换扁平表，必须先把 `Chunk` 改成 `unique_ptr<Chunk>` 或多一层间接。
+2. **`World::chunks_` 不能换成扁平表。** `TickingChunkEntry::chunk` 与 `BlockReadCache` 都存裸 `Chunk*`（[engine.hpp:715-721](../include/tuff/engine.hpp#L715-L721)），依赖 `unordered_map` **重哈希时节点地址不变**。`emplace` 期间 `Chunk` 本身也不能被移动——`Chunk` 的移动构造会重置读缓存（[:703-708](../include/tuff/engine.hpp#L703-L708)）。要换扁平表，必须先把 `Chunk` 改成 `unique_ptr<Chunk>` 或多一层间接。
 
 3. **`randomStates_` / `structureStates_` 是真实的并发热点。** [noise_chunk_generator.cpp:78-104](../src/worldgen/noise_chunk_generator.cpp#L78-L104) 每次取 `RandomState` 都要拿全局 `mutex_`，而这两个表实际上只有 1 个条目（单 seed）。16 个生成线程每区块每阶段都会撞这把锁。可改为 `shared_mutex`、原子发布的 `shared_ptr` 快照，或按 seed 分片。
 
-4. **光照模块内部不一致。** [service_impl.hpp](../src/light/service_impl.hpp#L211-L290) 里 `pending`、`processedGeneration`、`readyChunks`、`neighborDeferrals` 还是 `std::unordered_*`，而紧邻的 `needsCompute` / `needsUpdate` / `directChunks` 已经是 `FlatSet` / `FlatMap`。前四个在提交与批处理路径上，其中 `processedGeneration` 和 `readyChunks` 每批都要探测。[service.hpp:188](../include/redstone/light/service.hpp#L188) 那条"避免依赖 `unordered_map` 迭代顺序"的注释也是这种混用的残留。
+4. **光照模块内部不一致。** [service_impl.hpp](../src/light/service_impl.hpp#L211-L290) 里 `pending`、`processedGeneration`、`readyChunks`、`neighborDeferrals` 还是 `std::unordered_*`，而紧邻的 `needsCompute` / `needsUpdate` / `directChunks` 已经是 `FlatSet` / `FlatMap`。前四个在提交与批处理路径上，其中 `processedGeneration` 和 `readyChunks` 每批都要探测。[service.hpp:188](../include/tuff/light/service.hpp#L188) 那条"避免依赖 `unordered_map` 迭代顺序"的注释也是这种混用的残留。
 
 5. **四套自研实现各自重写了扩容、墓碑与迭代。** `FlatHashMap`（线性 + 完整 hash 比较）、`FlatChunkMap`（线性 + 三数组）、`TickKeySet`（线性 + 手动缩容）、`FlatTable`（H2 标签 + `rehashEpoch_`）。H2 那套在探测上最优（只碰状态字节），但只有光照在用。合并成一套可参数化的实现是可选方向，代价是要保留 `TickKeySet` 的缩容与 `FlatHashMap` 的透明查找。
 
 6. **几个热表其实键是稠密枚举。** `AttributeMap::instances_`（键 `AttributeId`）和 `LivingEntity::activeEffects_`（通常 0–3 项）每刻读、几乎不写，却让每个实体背一个哈希表头。前者用定长数组或位图即可，后者用小型 `vector` 更合适。
 
-7. **`entitySections_` 用的是 `std::map` 而非哈希表**（[engine.hpp:748](../include/redstone/engine.hpp#L748)）。这是有意的：实体段遍历顺序需要确定（对应原版 `EntitySectionStorage` 的有序语义）。不要顺手换成哈希表。
+7. **`entitySections_` 用的是 `std::map` 而非哈希表**（[engine.hpp:748](../include/tuff/engine.hpp#L748)）。这是有意的：实体段遍历顺序需要确定（对应原版 `EntitySectionStorage` 的有序语义）。不要顺手换成哈希表。
 
-8. **8 个文件包含 `unordered_map` / `unordered_set` 但实际未使用**：`src/item_tags.cpp`、`src/poi.cpp`、`src/worldgen/climate.cpp`、`src/worldgen/feature.cpp`、`src/worldgen/proto_chunk.cpp`、`include/redstone/net/wire.hpp`、`include/redstone/worldgen/worldgen_scheduler.hpp`、`include/redstone/light/service.hpp`。无害，可清理。
+8. **8 个文件包含 `unordered_map` / `unordered_set` 但实际未使用**：`src/item_tags.cpp`、`src/poi.cpp`、`src/worldgen/climate.cpp`、`src/worldgen/feature.cpp`、`src/worldgen/proto_chunk.cpp`、`include/tuff/net/wire.hpp`、`include/tuff/worldgen/worldgen_scheduler.hpp`、`include/tuff/light/service.hpp`。无害，可清理。

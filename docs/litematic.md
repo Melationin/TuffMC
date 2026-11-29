@@ -3,7 +3,7 @@
 2026-11-06 已补入沙子、石砖墙、红石灯，并支持用户的 800 × 83 × 800 无沟 V3.1 投影。告示牌和其方块实体按用户要求跳过；28,764 个铁砧替换为黑曜石。原文件保持只读。
 
 ```powershell
-./build-jemalloc/Release/redstone_vanilla_server.exe --schematic 'C:/Users/zhdds/Downloads/[再灰二度] 无沟V3.1双倍速防雪世吞-997.生成导出-800x83x800.litematic' --spawn 2.5,102,-1.5
+./build-jemalloc/Release/tuff_server.exe --schematic 'C:/Users/zhdds/Downloads/[再灰二度] 无沟V3.1双倍速防雪世吞-997.生成导出-800x83x800.litematic' --spawn 2.5,102,-1.5
 ```
 
 26.1 原版客户端连接 `127.0.0.1:25565`。投影默认偏移 (0,64,0)，前端音符盒在 (2,101,3)。服务器持续 tick；初始状态保留投影快照，右键音符盒可以触发结构更新。没有自动启动客户端或接管桌面。聊天栏每秒更新一次，显示前 1 秒完成的 tick 平均毫秒耗时与样本数；包括世界模拟与连接同步准备，排除等待、tick 外 socket IO 和消息自身发送准备。

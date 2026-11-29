@@ -2,15 +2,15 @@
 
 后续已支持沙子、石砖墙和红石灯，以及完整投影快照导入，见 [投影模拟](litematic.md)。世界中的全部指定区块保持强加载，客户端采用周边视野及带 ACK 的分批传输，已取消旧版 64 区块总量限制。玩家**聊天栏**每秒更新一次 `Tick N: x.xxx ms (1s avg, M ticks)`：取报告时刻前 1 秒内完成的各 tick 耗时的算术平均，并显示样本数；边界为 `(报告时刻 − 1s, 报告时刻]`，卡顿恢复后不补发积压报告。仍逐 tick 计时，包含世界 tick 和连接同步准备，排除休眠、tick 外 socket IO 及耗时消息本身。
 
-用户选择原生 C++ 直连并要求放置/破坏方块，因此新增独立可选目标 `redstone_vanilla_server`，不依赖真实服务端桥接。默认只监听 `127.0.0.1:25565`，离线模式；协议数据来自未修改的官方 26.1 jar。26.1.2 同为 775，但它的静态 ID 和实际连接尚未独立验证。26.2 不在此协议资产支持范围。
+用户选择原生 C++ 直连并要求放置/破坏方块，因此新增独立可选目标 `tuff_server`，不依赖真实服务端桥接。默认只监听 `127.0.0.1:25565`，离线模式；协议数据来自未修改的官方 26.1 jar。26.1.2 同为 775，但它的静态 ID 和实际连接尚未独立验证。26.2 不在此协议资产支持范围。
 
 本批遵照要求没有启动真实客户端、隐藏预览或接管桌面。下列命令供用户运行；自动测试仅运行无界面 C++ 服务端和脚本 TCP 连接。
 
 ```powershell
-cmake -S . -B build-jemalloc -G "Visual Studio 18 2026" -A x64 -DCMAKE_PREFIX_PATH="$PWD/third_party/vcpkg-installed/x64-windows-static" -DREDSTONE_BUILD_VANILLA_SERVER=ON
+cmake -S . -B build-jemalloc -G "Visual Studio 18 2026" -A x64 -DCMAKE_PREFIX_PATH="$PWD/third_party/vcpkg-installed/x64-windows-static" -DTUFF_BUILD_VANILLA_SERVER=ON
 cmake --build build-jemalloc --config Release -j 6
 ctest --test-dir build-jemalloc -C Release --output-on-failure
-./build-jemalloc/Release/redstone_vanilla_server.exe
+./build-jemalloc/Release/tuff_server.exe
 ```
 
 在原版客户端中连接 `127.0.0.1:25565`。默认创造模式并允许飞行，初始九格包含平滑石、粘性活塞、粘液块、白地毯、红石块、侦测器、枯管珊瑚扇、蜂蜜块、TNT。通过原版创造列表选择本项目支持的方块；滚轮/数字键切换、左右键编辑、中键选取、Shift 绕过音符盒调音、交换副手已接入。未支持的方块和自定义组件会被服务端拒绝并修正物品栏，不会假装已经实现其机制。
@@ -18,7 +18,7 @@ ctest --test-dir build-jemalloc -C Release --output-on-failure
 不传存档时提供固定九区块的平滑石测试平台；这是显式测试夹具，当前阶段不生成缺失地图（目标形态含世界生成，见 [AGENTS.md](../AGENTS.md) 第 1 节）。运行现有只读存档可指定：
 
 ```powershell
-./build-jemalloc/Release/redstone_vanilla_server.exe --world "D:/Minecraft/saves/Test" --chunk 0,0 --chunk -1,0 --spawn 8.5,66,8.5
+./build-jemalloc/Release/tuff_server.exe --world "D:/Minecraft/saves/Test" --chunk 0,0 --chunk -1,0 --spawn 8.5,66,8.5
 ```
 
 `--chunk` 可重复；未指定则选择存档中已读取的全部区块。指定的区块必须存在，当前阶段不会因玩家移动或放置自动加载/生成区块（目标形态是加载票驱动，见 [PLAN.md](../PLAN.md) 阶段 4）。`--view-distance 3` 控制网络视野半径（2–10），独立于模拟强加载；客户端移动时发送新的中心和区块、卸载旧视野。大世界每批最多 2 区块，小场景最多 9 区块，等待 `chunk_batch_received` 再继续。当前视野为方形边界，原版圆角边界和客户端距离协商仍为 TODO。协议维度目前固定原版 overworld 高度 [-64,320)，存档仍要求 DataVersion 4786；当前阶段没有保存（目标形态见 [PLAN.md](../PLAN.md) 阶段 3）。`--port 0` 自动分配本地端口，`--ticks N` 用于有限时长自动测试，`--assets` 可选择导出资产目录。Ctrl+C 正常结束；不执行自动客户端启动。
@@ -48,7 +48,7 @@ ctest --test-dir build-jemalloc -C Release --output-on-failure
 
 ## 验证与剩余工作
 
-该协议批在 MSVC Release + jemalloc 下的 CTest 为 **14/14**（2026-11-07 记录）。除既有行为用例外，新增队列 FIFO/容量/并发、冻结快照后台编码期间注册扩容、实体广播阶段/注册/落地移除顺序、块变化去重后读取最新状态、Session 积压隔离，以及 1 秒滑动窗口平均值和报告节流断言。socket 测试实际启动有限时长的本地 C++ 服务端；慢连接压测触发 1 次输出积压断开，健康连接仍通过 ping、放置、破坏并收到递增 tick 报告，服务端完成 160 tick。投影 TCP 冒烟通过 50 个区块、视野切换与右键激活。详细结果见 [发包验证记录](../validation/performance/2026-11-07-network-sync.json)。当前全量基线见[交接文档](handover.md#当前状态2026-11-09)。
+该协议批在 MSVC Release + jemalloc 下的 CTest 为 **14/14**（2026-11-07 记录）。除既有行为用例外，新增队列 FIFO/容量/并发、冻结快照后台编码期间注册扩容、实体广播阶段/注册/落地移除顺序、块变化去重后读取最新状态、Session 积压隔离，以及 1 秒滑动窗口平均值和报告节流断言。socket 测试实际启动有限时长的本地 C++ 服务端；慢连接压测触发 1 次输出积压断开，健康连接仍通过 ping、放置、破坏并收到递增 tick 报告，服务端完成 160 tick。投影 TCP 冒烟通过 50 个区块、视野切换与右键激活。详细结果见 [发包验证记录](../validation/performance/2026-11-07-network-sync.json)。当前全量基线见[交接文档](archive/handover.md#当前状态2026-11-09)。
 
 `validation/protocol775/export.ps1` 从官方 jar 重建资产并检查版本与哈希。其 `-VerifyPlayPackets` 使用官方 GameProtocols codec 解码 C++ 测试生成的所有记录，区块继续用真实 LevelChunkSection.read 解码 24 个子区块，检查无剩余字节。来源、格式和结果见 `validation/protocol775/README.md`、`verification-result.json`。这验证编码和源码约定，不能代替真实客户端实际连接、资源加载和动画验证。
 
@@ -62,7 +62,7 @@ L-3 将光照协议夹具交给同一官方 codec 验证 **202 包通过**，其
 
 - `src/command.cpp`：字面量节点、参数节点（`brigadier:float` 与 `minecraft:time` 两种）、节点要求（`CommandNode.getRequirement`）和执行函数。解析失败返回 -1，与"未知或不完整命令"同一条路径。
 - `Source::success/failure` 产生 `{translate, with}` 形式的反馈，客户端用自身语言文件渲染；`broadcast` 对应 `sendSuccess(..., true)`。
-- `include/redstone/tick_rate.hpp`：`TickRateManager` + `ServerTickRateManager` 语义——`tick()` 决定本刻是否推进游戏元素，冻结时按 `frozenTicksToRun` 放行；`/tick sprint` 立即推进并统计；`finishTickSprint` 的报告以值返回，由服务端打印并下发。
+- `include/tuff/tick_rate.hpp`：`TickRateManager` + `ServerTickRateManager` 语义——`tick()` 决定本刻是否推进游戏元素，冻结时按 `frozenTicksToRun` 放行；`/tick sprint` 立即推进并统计；`finishTickSprint` 的报告以值返回，由服务端打印并下发。
 - 子命令：`query`、`rate <1..10000>`、`step [<time>|stop]`、`sprint <time>|stop`、`freeze`、`unfreeze`；`time` 接受 `t`/`s`/`d` 后缀，1s = 20 tick、1d = 24000 tick，与 `TimeArgument` 一致。
 - 客户端协议：进入 play 后发送 `clientbound/commands`（广度优先节点表，参数类型 id 1 = `brigadier:float`、43 = `minecraft:time`，管理员节点带 restricted 标记），随后发送 `ticking_state` / `ticking_step`，状态变化时重新广播。收到 `serverbound/chat_command` 后解析执行，反馈走 `system_chat`。
 - 补全：`serverbound/command_suggestion` → `clientbound/command_suggestions`。按 Brigadier 的方式沿已完成的词走树，未完成的词只做前缀过滤：字面量子节点给出自身名字，参数节点给出 `ArgumentCommandNode.getCustomSuggestions` 的示例值（`rate` → `20`，`step`/`sprint` 的 `time` → `1t`/`1s`、`60s`/`1d`/`3d`）。参数节点本身也做前缀匹配，所以输入 `2` 会建议 `20`。返回的 `start`/`length` 是替换区间。

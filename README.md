@@ -1,25 +1,28 @@
-# Redencraft — Minecraft 26.1 C++20 服务端模拟器
+# Tuff — Minecraft Java Edition 26.1 C++20 服务端
 
-以 **C++20** 实现、行为对齐 **Minecraft Java Edition 26.1**（协议 **775** / DataVersion **4786**）的服务端与红石核心模拟器。  
-所有机制以仓库上一级只读 26.1 Java 源码与原版导出数据为行为依据，持续逼近原版；完整长期目标见 [AGENTS.md](AGENTS.md) 与 [路线图](PLAN.md)。
+**Tuff** 是以 **C++20** 实现的高性能服务端，目标行为对齐 **Minecraft Java Edition 26.1**（协议 **775** / DataVersion **4786**）。  
+核心机制均以仓库上一级只读 26.1 Java 源码与原版导出数据为行为依据，坚持零虚表热路径数据布局、严格分阶段刻顺序与可验证的回归测试体系。完整项目约束见 [AGENTS.md](AGENTS.md)，分期路线见 [PLAN.md](PLAN.md)，文档索引见 [docs/README.md](docs/README.md)。
 
-> **状态边界提示**：本项目仍在分阶段演进中，**当前并非“全部原版等价”**。文档严格区分「目标形态」与「当前已实现边界」，未运行真实 26.1 服务端逐刻差分的系统不声称等价；已确认边界与待移植项见 [兼容性说明](docs/compatibility.md) 与 [BLOCK_TODO.md](BLOCK_TODO.md)。
+> **状态边界提示**：Tuff 仍在持续演进中，**当前并非“全部原版等价”**。文档严格区分「目标形态」与「当前已实现边界」，并明确区分 **26.1 源码对照**、**C++ CTest 回归（102 项）** 与 **真实 26.1 JVM 服务端差分**；未运行真服逐刻差分的系统不声称原版等价。详见 [兼容性边界](docs/compatibility.md)、[BLOCK_TODO.md](BLOCK_TODO.md) 与 [ITEM_TODO.md](ITEM_TODO.md)。
 
 ---
 
-## 核心能力与当前边界
+## 核心系统与当前边界
 
-| 模块 | 当前已实现边界 | 尚未完成（目标阶段） |
+| 模块 | 当前已实现边界 | 尚未完成（目标阶段 / `TODO`） |
 |---|---|---|
-| **世界与维度** | 支持 26.1 维度类型注册与 `world_gen_settings.dat` / `dimensions/<ns>/<path>` 解析（`D-1`）、`ServerWorldSet` 同服多维度与共享时钟推进、维度 `waterEvaporates` / `fastLava`（`D-2`），以及 `--dimension` 选择目标维度 | 维度传送门切换触发与跨维位置换算（`D-3`）；世界生成（`G-1 ~ G-4`） |
-| **区块加载与存档** | `redstone_cli` 与 `--world` / `--schematic` 为只读导入；`redstone_vanilla_server --ticketed-world <dir>` 支持基于加载票的异步加载/卸载与 Anvil 写回（26.1 FULL 区块、计划刻、移动活塞、简单实体、`level.dat` `Time`、内置 `world_clocks` 与持久票）；启用 `--worldgen <assets/worldgen26_1>` 时缺失区块按加载票等级在线生成（WorldGenScheduler 并行，FULL 安装进 `World`，34..44 仅推进生成缓存），生成区块由专用 I/O 线程写回 Anvil | 生成器邻居视图只读磁盘（未落盘的运行时修改不可见）；已注册但尚未实现模拟的方块作为惰性状态保存，未注册/损坏数据仍拒绝；生成期方块实体与初始生物尚未接入；生成期光照已在 `InitializeLight`/`Light` 阶段提交（生成 worker 投递、主线程泵提交，安装时接管登记） |
-| **方块、红石与刻顺序** | 按 `ServerLevel.tick` 阶段分离推进；`NeighborUpdater` / `CollectingNeighborUpdater`、`updateShape`、`neighborChanged`、方块/流体计划刻、方块事件、方块实体（移动活塞等）、容器、随机刻、26.1 方块标签与 16 色羊毛地毯 | 原版全部方块/实验性红石规则持续补齐中，进度见 [BLOCK_TODO.md](BLOCK_TODO.md) |
-| **流体** | 水与岩浆状态、传播/坡度/反应、含水宿主与 `fluid_ticks` 调度（[流体文档](docs/fluid-testing.md)） | 桶交互、实体推流及与真服逐刻全量差分（`F-9a / F-9b`） |
-| **光照** | 双光层（BlockLight + SkyLight）独立 4-bit 压缩快照、后台 worker + SPSC 无锁交接、Anvil 光照读写及协议 775 初始/增量发送（[光照文档](docs/light-engine.md)） | 独立多维度下的逐维度光学实例与全量真服差分 |
-| **实体** | 简单实体（物品、TNT、下落方块、空矿车）、4 种铁轨（`OldMinecartBehavior`）、活塞扫掠推动与粘液/蜂蜜块相互作用（[实体文档](docs/entities.md)） | 生物/玩家 AI 之外的大多数复杂实体仍仅作注册或日志占位 |
-| **网络协议（775）** | 可选原生 TCP 服务端 `redstone_vanilla_server`，支持离线登录、区块/光照分发、放置/破坏方块、容器基础交互、`/tick`、`/time` 与服务端 `ClientboundRespawnPacket` 会话切维接口 | 传送门触发的真实客户端跨维全链路验证（`D-3`） |
-| **调试客户端** | 可选 Windows 极轻量 3D OpenGL 调试客户端 `redstone_client`（[客户端说明](docs/client.md)） | 非完整游戏客户端 |
-| **内存与分配** | 默认通过 `allocator.hpp` 使用 `jemalloc`；默认开启低内存模式（区段按最小位宽压位存储、光照工作线程直读 `World` 几何不另存镜像、生成区块安装后切换为直读），`--no-low-memory` 可关闭；计划刻使用 32 B `QueuedTick` / 16 B `TickKey` 紧凑布局并支持排空回收与周期压缩 | 光照快照页进一步压缩与跨页去重 |
+| **世界与多维度** | `DimensionTypeSpec`（Overworld / Nether / End 与自定义维度）、`world_gen_settings.dat` 与 `dimensions/<ns>/<path>` 解析、`ServerWorldSet` 同服多维度共享时钟、维度 `waterEvaporates` / `fastLava`；POI 兴趣点索引（21 种原版类型与 `poi/*.mca` 编解码）；下界传送门框架识别、坍塌、POI 寻址与跨维传送 | 传送门目标区未加载时的自动加载/建门、`WorldChunkManager` 异步 `poi/*.mca` 写回、末地传送门/折跃门完整跨维流程与真服传送门差分 |
+| **加载票与存档** | `TicketSourceManager` 与 26.1 等级传播（Full=33 / BlockTicking=32 / EntityTicking=31），接入玩家视距、强加载、传送门/末影珍珠票与持久票恢复；`tuff_server --ticketed-world` 经 `WorldChunkManager` 异步加载/卸载与 Anvil `.mca` 写回；`tuff_cli` 与 `--world` / `--schematic` 只读导入；Anvil 光照层读写 | 通用 `DataFixer`、跨 region 崩溃事务原子性、完整原版 `interop-world` 全方块无损往返 |
+| **世界生成** | `WorldGenScheduler` 并行在线生成（噪声路由、密度函数、多噪声生物群系源、地表规则、雕刻器、结构与地物）；FULL 区块安装进 `World`，34..44 仅推进生成缓存，专用 I/O 线程落盘；`InitializeLight` / `Light` 阶段对接该维度唯一 `LightService` | 部分结构/地物与生成期方块实体仍在补齐；`SPAWN` 初始生物生成与真服同种逐区块全量差分；生成器邻居视图仅读磁盘 |
+| **方块、红石与事件** | 严格遵循 `ServerLevel.tick` 阶段分离：`CollectingNeighborUpdater`、`updateShape`、`neighborChanged`、方块/流体独立计划刻队列、随机刻、全量静态碰撞/轮廓形状（29,873 状态）与动态 `CollisionContext`；完整 **26.1 `BlockEvent`**（活塞、音符盒、箱子/陷阱箱、潜影盒、饰纹陶罐、钟、末影箱、刷怪笼、末地折跃门）；完整 **`GameEvent`（60 事件 / 5 标签）+ `VibrationSystem` + 幽匿系列**（感测体/校频感测体/尖啸体/催发体/幽匿脉络、紫水晶共振、`SculkSpreader`、`WardenSpawnTracker`） | 方块音效/粒子与 `LevelEvent` 广播（`Batch 11`）；`Warden` 实体本体与 `SPAWN_WARDENS` 规则；实验性红石规则；部分复杂方块交互与其余未实现方块（见 [BLOCK_TODO.md](BLOCK_TODO.md)） |
+| **方块实体与 Codec** | 零虚表 `BlockEntity` + `BlockEntityTypeDesc` O(1) 派发，覆盖 49 种协议类型注册；容器/工作站/移动活塞/比较器/钟/末影箱/饰纹陶罐/讲台/唱片机/雕纹书架/置物架/告示牌/营火/蜂箱/四个幽匿方块实体均已实装；统一 `tuff::codec::NbtCodec<T>` 与 `StreamCodec<T>` 接口体系 | 其余骨架方块实体（信标、潮涌核心、试炼刷怪笼、宝库等）的专项业务逻辑 |
+| **流体** | 水与岩浆状态模型、`FluidTags`、独立 `fluid_ticks` 队列、`FlowingFluid` 传播与坡度算法、反应规则（黑曜石/圆石/玄武岩）、含水宿主与 Anvil / Litematic 导入，核心用例已过真服差分 | 实体推流与全量真服性能/边界补证（`F-9a / F-9b`） |
+| **光照** | `LightService` 后台线程计算方块光与天空光传播、4-bit 压缩快照、无锁 SPSC 交接、零几何镜像直读 `World` 区段、Anvil 光照读写与协议 775 初始/增量光照包 | 多维度独立光学实例与 L-4 终期全量真服差分 |
+| **实体、AI 与生成** | 简单实体（物品、经验球、TNT、下落方块、4 种矿车、船、投射物、盔甲架、装饰实体）、`LivingEntity` 属性与状态效果、`ServerPlayer`；寻路与 AI 框架（`GoalSelector` / `Brain`）、牲畜、主世界/下界/末地生物、猪灵交易与村民 AI；自然刷怪与自定义刷怪器 | `Warden` / 末影龙 / 凋灵等部分 Boss 与复杂实体；玩家完整服务端生存物理与载具乘客全量对齐 |
+| **物品、战利品与合成** | 全量 26.1 物品注册与标签、`ItemStack` 零虚表紧凑布局（≤32 B）、物品使用与交互、1,085 张方块战利品表与实体验证表、合成/熔炼/切石/锻造配方、附魔与药水酿造 | 剩余未建模特殊物品行为（见 [ITEM_TODO.md](ITEM_TODO.md)） |
+| **时间与命令** | `level.dat` `Time` 与 `world_clocks.dat` 读写、内置 `minecraft:overworld` / `minecraft:the_end` 世界时钟与 775 同步；`/tick` 与核心 `/time` 命令 | 睡眠跳过夜晚、在线 `/gamerule` 写入、完整 Brigadier 命令树与选择器 |
+| **协议 775 与客户端** | 可选原生 TCP 服务端 `tuff_server`（离线登录、区块与光照分发、放置/破坏方块、容器菜单、实体追踪与同步、维度切换）；可选 Windows OpenGL 调试客户端 `tuff_client` | 完整原版多人认证/加密、实体动画与音效包全覆盖、真服客户端实机全链路验收 |
+| **内存与分配器** | 默认通过 `tuff/core/allocator.hpp` 使用 `jemalloc`；区段按最小位宽压位存储；紧凑 `QueuedTick` / `TickKey` 计划刻布局与周期压缩；`tuff_core` 与 `tuff_protocol` 严格分层零反向依赖 | 更大规模负载下的持续性能分析与快照去重 |
 
 ---
 
@@ -31,23 +34,23 @@
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DREDSTONE_BUILD_VANILLA_SERVER=ON \
-  -DREDSTONE_BUILD_BENCHMARKS=ON
+  -DTUFF_BUILD_VANILLA_SERVER=ON \
+  -DTUFF_BUILD_BENCHMARKS=ON
 cmake --build build --parallel
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure -j8
 ```
 
-- 默认要求 `jemalloc`；若要对比系统分配器，请使用独立构建目录并显式传入 `-DREDSTONE_ALLOCATOR=system`。
+- 默认要求 `jemalloc`；若要对比系统分配器，请使用独立构建目录并传入 `-DTUFF_ALLOCATOR=system`。
 - 若 `jemalloc` 安装在自定义前缀（如 `$HOME/.local`），附加 `-DCMAKE_PREFIX_PATH="$HOME/.local"`。
 
 ### 2. Windows（MSVC + 静态 jemalloc）
 
-仓库 `third_party/vcpkg-installed/x64-windows-static` 已包含静态 `jemalloc`（也可自行通过 vcpkg 安装 `jemalloc:x64-windows-static` 并指向对应前缀）：
+仓库 `third_party/vcpkg-installed/x64-windows-static` 已包含静态 `jemalloc`：
 
 ```powershell
 cmake -S . -B build-jemalloc -G "Visual Studio 18 2026" -A x64 `
   -DCMAKE_PREFIX_PATH="$PWD/third_party/vcpkg-installed/x64-windows-static" `
-  -DREDSTONE_BUILD_VANILLA_SERVER=ON
+  -DTUFF_BUILD_VANILLA_SERVER=ON
 cmake --build build-jemalloc --config Release -j 6
 ctest --test-dir build-jemalloc -C Release --output-on-failure
 ```
@@ -56,63 +59,54 @@ ctest --test-dir build-jemalloc -C Release --output-on-failure
 
 | 选项 | 默认值 | 说明 |
 |---|---|---|
-| `REDSTONE_ALLOCATOR` | `jemalloc` | 分配后端（`jemalloc` 或 `system`） |
-| `REDSTONE_BUILD_VANILLA_SERVER` | `OFF` | 构建可选协议 775 服务端 `redstone_vanilla_server` 与协议测试 |
-| `REDSTONE_BUILD_BENCHMARKS` | `OFF` | 构建离线性能基准（`redstone_tick_benchmark` 等） |
-| `REDSTONE_BUILD_CLIENT` | `ON` | 在 Windows 上构建轻量调试客户端 `redstone_client` |
-| `REDSTONE_FETCH_ZLIB` | `ON` | 系统缺少 `zlib` 时自动拉取固定版本 1.3.1 |
+| `TUFF_ALLOCATOR` | `jemalloc` | 分配后端：`jemalloc` 或 `system` |
+| `TUFF_BUILD_VANILLA_SERVER` | `OFF` | 构建可选协议 775 服务端 `tuff_server`、`tuff_protocol` 与网络测试 |
+| `TUFF_BUILD_CLIENT` | `OFF` | 构建 Windows 极轻量 3D OpenGL 调试客户端 `tuff_client` |
+| `TUFF_BUILD_BENCHMARKS` | `OFF` | 构建离线刻/流体/光照/随机刻/世界生成/刷怪基准程序 |
+| `TUFF_BENCHMARK_COUNT_ALLOCATIONS` | `OFF` | 为 `tuff_tick_benchmark` 开启全局 `new` 分配计数插桩 |
+| `TUFF_FETCH_ZLIB` | `ON` | 系统未安装 zlib 时自动拉取固定版本 zlib |
 
 ---
 
-## 常用运行示例
-
-### CLI 离线模拟（`redstone_cli`）
+## 常用命令示例
 
 ```bash
-# 运行内置示例 6 tick 并导出 JSON 快照
-./build/redstone_cli --demo --ticks 6 --dump
+# 运行内置示例并输出逐刻 JSON 快照
+./build/tuff_cli --demo --ticks 10 --dump
 
-# 只读导入指定 Anvil 存档的两个区块并推进 20 tick
-./build/redstone_cli --world /path/to/save --force 0 0 --force -1 0 --ticks 20 --dump
+# 只读导入原版 26.1 存档并推演 100 刻
+./build/tuff_cli --world /path/to/save --dimension minecraft:overworld --ticks 100
+
+# 启动原生协议 775 服务端（票驱动加载 + 在线世界生成 + Anvil 写回）
+./build/tuff_server --bind 127.0.0.1 --port 25565 \
+  --ticketed-world /path/to/save \
+  --worldgen ./assets/worldgen26_1
 ```
 
-- `--region <dir>` 可显式挂载单一维度目录（配合 `--min-y` / `--max-y`，默认 `-64..320`）。
-
-### 原生协议 775 服务端（`redstone_vanilla_server`）
-
-```bash
-# 仅内存只读模式加载 Anvil 存档（低内存模式，关闭控制台输入）
-./build/redstone_vanilla_server --world /path/to/save --skip-non-full-chunks --port 25565 --no-console
-
-# 显式启用加载票、异步加载/卸载与 Anvil 写回
-./build/redstone_vanilla_server --ticketed-world /path/to/save_copy --port 25565
-```
-
-- 常用选项：`--schematic <file>`、`--ticks <n>`（默认持续运行，传 `0` 仅加载校验）、`--view-distance <n>`、`--ticket-view-distance <n>`、`--simulation-distance <n>`、`--light-workers <n>`、`--allow-unsupported`。
+更多服务端参数、交互边界与控制台命令见 [协议 775 服务端说明](docs/protocol775.md)。
 
 ---
 
-## 代码结构
+## 目录结构与文档导航
 
-| 目录 / 文件 | 职责 |
-|---|---|
-| `include/redstone/engine.hpp`、`include/redstone/engine_types.hpp`、`src/engine/` | 世界状态、区块与区段存储（`chunk_storage.cpp`）、邻居/形状更新回调（`block_updates.cpp`）、计划刻与方块事件（`level_ticks.cpp`）、随机刻与主循环（`random_tick_world.cpp`）、方块行为分派（`block_behaviours.cpp`） |
-| `src/redstone/`、`include/redstone/redstone.hpp` | 红石信号、线、火把、中继/比较器、输入控件与用电器 |
-| `src/blocks.cpp`、`src/state.cpp`、`src/block_tags.cpp`、`src/shapes.cpp` | 26.1 方块/状态注册表、方块标签与碰撞/遮挡形状 |
-| `src/fluid.cpp`、`src/fluid_flow.cpp`、`src/random_tick.cpp` | 流体状态/传播与随机刻系统 |
-| `src/piston.cpp`、`src/rail.cpp`、`src/containers.cpp`、`src/entity/` | 活塞与移动方块实体、铁轨、容器，以及实体模块（`entity_base.cpp`、`simple_entities.cpp`、`minecart.cpp`、`world_entities.cpp`、`explosion.cpp`） |
-| `include/redstone/light/`、`src/light/` | 双光层光学表、块光/天空光传播器、异步光照服务与不可变快照 |
-| `src/storage.cpp`、`src/region.cpp`、`src/terrain_codec.cpp`、`src/entity_codec.cpp`、`src/nbt.cpp` | Anvil `.mca`、压缩 NBT、地形/实体编解码与 `level.dat` / `world_clocks` / `chunk_tickets` 持久化 |
-| `src/tickets.cpp`、`src/chunk_lifecycle.cpp`、`src/world_chunk_manager/` | 加载票（`TicketStorage`）、区块生命周期状态机与异步区块管理器（`lifecycle.cpp`、`residency_persistence.cpp`） |
-| `src/net/`（`wire.cpp`、`session.cpp`、`session_interaction.cpp`、`session_tracking.cpp`、`server_main.cpp`） | 协议 775 编解码、连接状态机、交互/容器同步、区块/光照/实体追踪与服务端主入口 |
-| `src/litematic.cpp`、`src/command.cpp`、`src/allocator.cpp` | `.litematic` 投影导入、指令解析与统一分配器封装 |
-| `validation/`、`benchmarks/`、`tests/` | 26.1 Java 离线/真服差分探针、性能基准与 CTest 回归套件 |
+```text
+├── include/tuff/          # 公共头文件（namespace tuff）
+│   ├── core/              # 分配器、NBT、统一 Codec、形状、哈希表、周期清理
+│   ├── world/             # 方块、方块实体、流体、区块、光照、世界生成、实体/AI、物品/战利品、GameEvent
+│   ├── commands/          # 服务端命令解析与执行
+│   └── network/           # 协议 775 编解码、会话、输出队列（仅 tuff_protocol）
+├── src/                   # 与 include/tuff/ 对应的实现、代码生成表与调试客户端
+├── tests/                 # CTest 单元测试与差分探针（当前 102 项注册测试）
+├── benchmarks/            # 性能基准程序
+├── assets/                # 从官方 26.1 导出的协议、方块/标签、光照、世界生成、战利品与配方数据
+├── scripts/               # 数据导出与代码生成脚本
+├── validation/            # 原版 26.1 差分验证脚本与基线数据
+└── docs/                  # 架构、子系统参考手册与归档计划（见 docs/README.md）
+```
 
----
-
-## 延伸阅读
-
-- **总体设计**：[项目约束与目标形态](AGENTS.md) · [开发路线图](PLAN.md) · [兼容性边界](docs/compatibility.md)
-- **专项详细实现规划**：[实体系统详细实现规划](docs/entity-implementation-plan.md) · [区块生成系统详细实现规划](docs/worldgen-implementation-plan.md)
-- **子系统文档**：[光照引擎](docs/light-engine.md) · [协议 775 说明](docs/protocol775.md) · [流体测试规格](docs/fluid-testing.md) · [简单实体、铁轨与物品](docs/entities.md) · [存档与投影](docs/storage.md) · [性能优化记录](docs/performance.md) · [哈希表实现与使用清单](docs/hash-tables.md)
-- **调试客户端**：[Windows 调试客户端](docs/client.md)
+### 推荐阅读
+- **架构总览**：[docs/architecture.md](docs/architecture.md)
+- **全部文档目录**：[docs/README.md](docs/README.md)
+- **项目约束与协作规范**：[AGENTS.md](AGENTS.md)
+- **兼容性与验证边界**：[docs/compatibility.md](docs/compatibility.md)
+- **开发路线图与工作日志**：[PLAN.md](PLAN.md) · [task/TASKS.md](task/TASKS.md)

@@ -4,13 +4,13 @@
 
 L-1 已实现天空光/方块光的数据层、官方方块光学元数据、主线程到单写者后台线程的快照交接和代际失效。L-2a 在同一 worker 上实现真实方块光传播；L-2b 根据每列天空入口实现满光向下、侧向衰减、共享面遮挡、跨 section/chunk、负高度和无天空光配置。L-3 已把同一加载代、完整已发布快照接入协议 775 的初始区块包和后续 `light_update`。`blockLightComplete`、`skyLightComplete`、完整 `propagationComplete` 与 `protocolReady` 是不同条件；未知光学状态不会伪装成可发送光照。
 
-`World::enableLighting()` 仍是显式的 World 级入口；native `redstone_vanilla_server` 在导入或构造固定世界后启用。核心 tick 不等待 worker，也不在方块写入时扫描区段。Anvil 的 `SkyLight`/`BlockLight`/`isLightOn` 读写已在托管路径与只读导入路径上实现，见下文「Anvil 光照持久化与当前边界」；尚未覆盖的只有整图夹具与真实客户端/原版逐 tick 差分。
+`World::enableLighting()` 仍是显式的 World 级入口；native `tuff_server` 在导入或构造固定世界后启用。核心 tick 不等待 worker，也不在方块写入时扫描区段。Anvil 的 `SkyLight`/`BlockLight`/`isLightOn` 读写已在托管路径与只读导入路径上实现，见下文「Anvil 光照持久化与当前边界」；尚未覆盖的只有整图夹具与真实客户端/原版逐 tick 差分。
 
 区块自身的 16 位 block-state palette 仍是追加式实现：当前 4096 格容量不会越界，但长期反复改写同一区段可能把已经不再被任何格引用的历史状态保留到 palette。T-4/W-2 接入完整区块生命周期和持久化前必须增加空闲项复用或压缩；不能把“当前支持方块集合暂时构造不到 4097 次变更”当作完整 26.1 契约。
 
 ## 光层数据
 
-`include/redstone/light.hpp`：
+`include/tuff/light.hpp`：
 
 - `LightLayerSnapshot` 区分 `Missing`、`Uniform`、`Mixed`；mixed 使用恰好 2048 bytes 的 nibble 数组。
 - 索引严格为 `y << 8 | z << 4 | x`；偶数索引在低半字节，奇数索引在高半字节。
@@ -98,7 +98,7 @@ L-4c 对照 26.1 `SerializableChunkData` 接入了 Anvil `BlockLight`、`SkyLigh
 - 写回阶段依据 `WorldChunkManager` 对齐最新同代已发布方块/天空光快照，按原版规则只写非全零的 2048-byte `BlockLight` / `SkyLight` 与 `isLightOn=true`；后台保存积压或不完整光照不阻塞在线 `scheduleSave` / 自动保存，`WorldChunkManager::close()` 显式等待光照队列收敛后再落盘。`isLightOn=false`（或旧代失效回写）会清除过时 `BlockLight` / `SkyLight` 标签。
 - 已覆盖：C++ 单元测试与真实 26.1 `TerrainWorldCycleFixtureProbe` 区域夹具读写循环，并用官方 `server-26.1.jar` (`RegionFile` + `NbtIo` + `DataLayer`) 回读验证 C++ 写出的 `isLightOn=true`、`BlockLight` 与 `SkyLight`。官方整图 `interop-world`（超平坦）因包含未支持方块（`minecraft:dirt`），`terrain_codec` 当前仍按 `DecodeStatus::Unsupported` 拒绝。
 
-当前 L-4c 复核（Release + `jemalloc`，五组 × 1000 tick 交错对照）下，`redstone_tick_benchmark` 主线程 `loop_thread_ms` 中位增幅为 **+8.36%**（`<10%`），平均刻墙钟 `mean_ms` 中位增幅为 **+15.09%**（关光 `2.889 ms` vs 开光 `3.325 ms`，`over50=0`）。未在真实 Minecraft 客户端运行完整端到端游戏，也未在逐 tick 维度运行原版 26.1 全服性能差分，因此不声称原版等价。
+当前 L-4c 复核（Release + `jemalloc`，五组 × 1000 tick 交错对照）下，`tuff_tick_benchmark` 主线程 `loop_thread_ms` 中位增幅为 **+8.36%**（`<10%`），平均刻墙钟 `mean_ms` 中位增幅为 **+15.09%**（关光 `2.889 ms` vs 开光 `3.325 ms`，`over50=0`）。未在真实 Minecraft 客户端运行完整端到端游戏，也未在逐 tick 维度运行原版 26.1 全服性能差分，因此不声称原版等价。
 
 ## 聚焦验证
 
@@ -125,4 +125,4 @@ runner 使用独立世界和 loopback 端口。每个阶段对四个受影响 ch
 
 `light` 还覆盖天空入口、露天满光、整块屋顶、侧漏衰减、开顶/复盖、同代权威刷新、加载顺序、负 y、顶部水层衰减、底部已分配光、稀疏缺层派生、删除最后锚块后的 raw 层释放、跨缺层下缘补光/撤光、无天空光配置和双层互不串扰；`heightmap` 覆盖六类元数据、四张 live map、bit storage、最小阈值反例、反向重扫、重复 prime、二次导入和 World/import 接线；`light_metadata_asset` 检查官方 TSV、面掩码、manifest 与两份生成 C++ 表一致；`block_light_differential` 比较官方五阶段 225 个方块光观察，`sky_light_differential` 比较官方九阶段 243 个天空光值及 72 个 raw-layer 缺席标记。
 
-`light_protocol` 严格解帧初包、动态更新、显式零层、raw Missing 留空、未发布延后、动态旧包取消、首包批次计数一致、重载和仅由光照更新触发的有界积压断开；它将 `REDSTONE_PLAY_FIXTURE` 指向的文件交给官方 26.1 PLAY codec 验证。协议数值 ID 只来自 `assets/protocol775`。该验证证明线格式和不可变快照交接，不证明真实客户端渲染，也不替代 L-4 的性能/生命周期验收。
+`light_protocol` 严格解帧初包、动态更新、显式零层、raw Missing 留空、未发布延后、动态旧包取消、首包批次计数一致、重载和仅由光照更新触发的有界积压断开；它将 `TUFF_PLAY_FIXTURE` 指向的文件交给官方 26.1 PLAY codec 验证。协议数值 ID 只来自 `assets/protocol775`。该验证证明线格式和不可变快照交接，不证明真实客户端渲染，也不替代 L-4 的性能/生命周期验收。

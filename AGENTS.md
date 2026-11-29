@@ -1,8 +1,8 @@
-﻿# 项目约束
+﻿# 项目约束（Tuff）
 
 ## 1. 技术形态
 
-**目标：用 C++20 实现一个对齐 Minecraft Java Edition 26.1 的服务端（“C++ 版我的世界”），不是只做红石模拟器。**
+**目标：以 `Tuff`（C++20，`namespace tuff`、`include/tuff/`）实现一个对齐 Minecraft Java Edition 26.1 的高性能服务端（“C++ 版我的世界”），不是只做红石模拟器。**
 
 目标系统范围（分期见 [PLAN.md](PLAN.md)）：
 
@@ -17,11 +17,12 @@
 
 **上表是目标形态，当前代码只覆盖其中一部分**，已实现与缺口如下：
 
-- 存档：`--world` / `--schematic` 仍是只读导入；`--ticketed-world` 经 `WorldChunkManager` 异步加载/卸载并写回 Anvil（FULL 区块、方块/流体计划刻、移动活塞方块实体、受支持的简单实体），生成区块由专用 I/O 线程写回。通用 DataFixer 与跨 region 的崩溃事务原子性仍未实现。
-- 加载票：`TicketSourceManager` + 26.1 等级传播（Full=33 / BlockTicking=32 / EntityTicking=31）驱动数据驻留与可刻判定，玩家视距、强制加载、传送门/末影珍珠票与持久票恢复均已接入。
-- 世界生成：`WorldGenScheduler` 并行在线生成，FULL 安装进 `World`，34..44 只推进生成缓存；`InitializeLight` / `Light` 阶段由生成 worker 投递光照输入、主线程泵提交给该维度唯一的 `LightService`。`SPAWN` 初始生物、部分结构与地物、生成期方块实体仍是 `TODO`；生成器邻居视图只读磁盘（未落盘的运行时修改不可见）；未挂载 `--worldgen` 时缺失区块不生成。
-- 光照：`LightService` 负责方块光/天空光传播、异步发布与协议增量；工作线程通过 `shared_ptr<const BaseChunk>` 句柄或 `World` 直读回调读实时区段，不再保留几何镜像；协议区块包携带真实光照数据。
-- 时间：`gameTime` 从 `level.dat` 的 `Time` 恢复（`src/storage.cpp`）并随刻推进，`world_clocks.dat` 可读写；26.1 的 `advance_time` 规则、睡眠跳转与 `/time` 语义仍未实现。
+- **存档**：`--world` / `--schematic` 仍是只读导入；`--ticketed-world` 经 `WorldChunkManager` 异步加载/卸载并写回 Anvil（FULL 区块、光照层、方块/流体计划刻、方块实体与受支持实体），生成区块由专用 I/O 线程写回。通用 DataFixer 与跨 region 崩溃事务原子性仍未实现。
+- **加载票**：`TicketSourceManager` + 26.1 等级传播（Full=33 / BlockTicking=32 / EntityTicking=31）驱动数据驻留与可刻判定，玩家视距、强制加载、传送门/末影珍珠票与持久票恢复均已接入。
+- **世界生成**：`WorldGenScheduler` 并行在线生成，FULL 安装进 `World`，34..44 只推进生成缓存；`InitializeLight` / `Light` 阶段由生成 worker 投递光照输入、主线程泵提交给该维度唯一的 `LightService`。部分结构/地物、生成期方块实体与 `SPAWN` 初始生物全量差分仍是 `TODO`；生成器邻居视图只读磁盘；未挂载 `--worldgen` 时缺失区块不生成。
+- **光照**：`LightService` 负责方块光/天空光传播、异步发布与协议增量；工作线程通过 `shared_ptr<const BaseChunk>` 句柄或 `World` 直读回调读实时区段，不再保留几何镜像；协议区块包携带真实光照数据。
+- **方块、事件与实体**：零虚表 `Block`/`BlockEntity`/`Item` 与统一 `tuff::codec::NbtCodec<T>` 已落地；`BlockEvent` 与 `GameEvent`（60 事件 + `VibrationSystem` + 幽匿系列方块/实体/`SculkSpreader`/`WardenSpawnTracker`）已接入；生物 AI、自然刷怪、战利品表、配方、附魔、药水均已具备核心实现。`LevelEvent`/音效/粒子、`Warden` 实体本体与剩余骨架方块实体逻辑仍为 `TODO`。
+- **时间**：`gameTime` 从 `level.dat` 的 `Time` 恢复（`src/world/chunk/storage.cpp`）并随刻推进，`world_clocks.dat` 读写、内置时钟与核心 `/time` 已接入；睡眠跳转、在线 gamerule 修改与自定义 datapack 时钟仍为 `TODO`。
 
 约束：
 
@@ -32,12 +33,12 @@
 ## 2. 通用约束
 
 - 所有新增或修改都限定在本目录内；上一级 Java 源码是**只读**的 26.1 行为依据。
-- C++20。用户已授权添加极轻量调试客户端，以及原生协议 775 服务端（需要放置/破坏方块）；两者保持独立可选构建，不改变模拟核心语义。
+- C++20。用户已授权添加极轻量调试客户端（`tuff_client`），以及原生协议 775 服务端（`tuff_server`，需要放置/破坏方块）；两者保持独立可选构建，`tuff_core` 严禁包含 `tuff/network/*` 头文件，不改变模拟核心语义。
 - 协议数据固定来自 26.1 原版导出，不能猜数值 ID；普通方块变化在区块广播阶段合并读取当前位置，成功方块事件立即发送。网络断连/积压不得中断核心更新链。不启动客户端或接管操作，除非用户明确要求。
 - 优先复刻源码行为，包括更新顺序和原版漏洞，不能以“合理化”为理由改变行为。
-- 分别处理 shape update、neighborChanged、放置/移除回调、方块计划刻、流体计划刻、方块事件和方块实体刻。不要将它们合成泛化的邻居刷新。
-- 简单实体（物品、TNT、下落方块、空矿车）必须实际推进；未支持实体保留注册/日志入口。方块实体不属于占位范围，移动活塞必须实际推进。
-- 内存归属使用值类型、unique_ptr/shared_ptr；分配器统一经 `allocator.hpp` 切换，默认 jemalloc。
+- 分别处理 shape update、neighborChanged、放置/移除回调、方块计划刻、流体计划刻、方块事件、游戏事件和方块实体刻。不要将它们合成泛化的邻居刷新。
+- 简单实体（物品、TNT、下落方块、矿车等）与已建模生物必须实际推进；未支持实体保留注册/日志入口。方块实体不属于占位范围，移动活塞必须实际推进。
+- 内存归属使用值类型、`unique_ptr`/`shared_ptr`；分配器统一经 `include/tuff/core/allocator.hpp` 切换，默认 `jemalloc`。
 - 修改关键更新逻辑时，添加有实际行为断言的测试；最终必须构建并运行 CTest。
 - 兼容性结论必须区分源码对照、C++ 回归测试和真实 26.1 服务端差分测试；后者未运行时不能声称原版等价。
 
