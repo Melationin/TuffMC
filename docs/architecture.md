@@ -1,6 +1,6 @@
-# Tuff 架构总览
+# TuffMC 架构总览
 
-本文档描述 **Tuff**（C++20，`namespace tuff`）的当前代码组织、模块边界与核心运行机制。具体子系统细节见 [文档索引](README.md)，行为偏差与待完成项见 [兼容性边界](compatibility.md)。
+本文档描述 **TuffMC**（C++20，`namespace tuff`、`include/tuff/`）的当前代码组织、模块边界与核心运行机制。具体子系统细节见 [文档索引](README.md)，行为偏差与待完成项见 [兼容性边界](compatibility.md)。
 
 ---
 

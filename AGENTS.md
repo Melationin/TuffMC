@@ -1,8 +1,8 @@
-﻿# 项目约束（Tuff）
+﻿# 项目约束（TuffMC）
 
 ## 1. 技术形态
 
-**目标：以 `Tuff`（C++20，`namespace tuff`、`include/tuff/`）实现一个对齐 Minecraft Java Edition 26.1 的高性能服务端（“C++ 版我的世界”），不是只做红石模拟器。**
+**目标：以 `TuffMC`（C++20，`namespace tuff`、`include/tuff/`）实现一个对齐 Minecraft Java Edition 26.1 的高性能服务端（“C++ 版我的世界”），不是只做红石模拟器。**
 
 目标系统范围（分期见 [PLAN.md](PLAN.md)）：
 

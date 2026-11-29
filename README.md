@@ -1,9 +1,9 @@
-# Tuff — Minecraft Java Edition 26.1 C++20 服务端
+# TuffMC — Minecraft Java Edition 26.1 C++20 服务端
 
-**Tuff** 是以 **C++20** 实现的高性能服务端，目标行为对齐 **Minecraft Java Edition 26.1**（协议 **775** / DataVersion **4786**）。  
+**TuffMC**（代码核心名 `Tuff`，`namespace tuff`、`include/tuff/`）是以 **C++20** 实现的高性能服务端，目标行为对齐 **Minecraft Java Edition 26.1**（协议 **775** / DataVersion **4786**）。  
 核心机制均以仓库上一级只读 26.1 Java 源码与原版导出数据为行为依据，坚持零虚表热路径数据布局、严格分阶段刻顺序与可验证的回归测试体系。完整项目约束见 [AGENTS.md](AGENTS.md)，分期路线见 [PLAN.md](PLAN.md)，文档索引见 [docs/README.md](docs/README.md)。
 
-> **状态边界提示**：Tuff 仍在持续演进中，**当前并非“全部原版等价”**。文档严格区分「目标形态」与「当前已实现边界」，并明确区分 **26.1 源码对照**、**C++ CTest 回归（102 项）** 与 **真实 26.1 JVM 服务端差分**；未运行真服逐刻差分的系统不声称原版等价。详见 [兼容性边界](docs/compatibility.md)、[BLOCK_TODO.md](BLOCK_TODO.md) 与 [ITEM_TODO.md](ITEM_TODO.md)。
+> **状态边界提示**：TuffMC 仍在持续演进中，**当前并非“全部原版等价”**。文档严格区分「目标形态」与「当前已实现边界」，并明确区分 **26.1 源码对照**、**C++ CTest 回归（102 项）** 与 **真实 26.1 JVM 服务端差分**；未运行真服逐刻差分的系统不声称原版等价。详见 [兼容性边界](docs/compatibility.md)、[BLOCK_TODO.md](BLOCK_TODO.md) 与 [ITEM_TODO.md](ITEM_TODO.md)。
 
 ---
 

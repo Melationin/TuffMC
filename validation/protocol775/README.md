@@ -9,12 +9,12 @@
 .\validation\protocol775\export.ps1 -VerifyPlayPackets C:\absolute\packet-records.bin
 ```
 
-启用 `REDSTONE_BUILD_VANILLA_SERVER` 并构建后，可以从协议测试重建 C++ 发包记录：
+启用 `TUFF_BUILD_VANILLA_SERVER` 并构建后，可以从协议测试重建 C++ 发包记录：
 
 ```powershell
-$env:REDSTONE_PLAY_FIXTURE = "$PWD/build-jemalloc/play-packets.bin"
+$env:TUFF_PLAY_FIXTURE = "$PWD/build-jemalloc/play-packets.bin"
 ./build-jemalloc/Release/protocol_tests.exe assets/protocol775
-Remove-Item Env:REDSTONE_PLAY_FIXTURE
+Remove-Item Env:TUFF_PLAY_FIXTURE
 ./validation/protocol775/export.ps1 -VerifyPlayPackets "$PWD/build-jemalloc/play-packets.bin"
 ```
 

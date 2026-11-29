@@ -108,7 +108,7 @@
 
 ## 阶段 7 — 生物生成
 
-依据 [生物生成规划](docs/spawn/mob_spawning_plan.md) 与 [生物生成测试规划](docs/spawn/mob_spawning_testing_plan.md)，按 S-0 → S-4 交付核心链路（元数据 → `Mob` 基类/持久化/协议 → `SpawnPlacements`/`mobsAt` → 区块生成期 `SPAWN` → 运行期 `NaturalSpawner` + `checkDespawn`），S-5 独立后置，S-6 做综合验收。兼容性口径仍按 `AGENTS.md` 第 2 节区分源码对照、C++ CTest、原版离线探针与真实 26.1 服务端差分；未跑真实差分不得声称原版等价。
+按 S-0 → S-4 交付核心链路（元数据 → `Mob` 基类/持久化/协议 → `SpawnPlacements`/`mobsAt` → 区块生成期 `SPAWN` → 运行期 `NaturalSpawner` + `checkDespawn`），S-5 独立后置，S-6 做综合验收（概述见 [实体、物理与刷怪](docs/entities.md)）。兼容性口径仍按 `AGENTS.md` 第 2 节区分源码对照、C++ CTest、原版离线探针与真实 26.1 服务端差分；未跑真实差分不得声称原版等价。
 
 - **S-0 元数据、配置与世界查询前置**
   新增 `MobCategory` 8 分类与参数表；`EntityType` 补 `category`、`canSpawnFarFromPlayer`、`allowedInPeaceful`、`immuneTo`；`WorldgenRegistries` 解析群系 `spawners`/`spawn_costs`/`creature_spawn_probability` 与结构 `spawn_overrides`；`WorldGameRules` 增 `spawn_mobs`/`spawn_monsters`（`game_rules.dat` 读写，并兼容旧 `level.dat` 内联规则）；`DimensionTypeSpec` 增 `MonsterSettings`；`World` 补 `Difficulty`、`worldSpawn`、`skyDarken`、独立天空/方块亮度查询、`getBiome(Pos)` 与候选区块/非旁观者玩家视图。
@@ -137,7 +137,7 @@
   `PhantomSpawner`、`PatrolSpawner`、`CatSpawner`、`VillageSiege`、`WanderingTraderSpawner` 与幼体概率、群系变体、装备、史莱姆尺寸。不阻塞 S-0～S-4；在对应 `GameRules` 与 AI 依赖到位前保持 `// TODO`。
 
 - **S-6 综合验收与性能复核**
-  按 [测试规划](docs/spawn/mob_spawning_testing_plan.md#3-ctest-目标拆分与性能门槛) 跑全量 CTest 与 10× 并发压测；在 WSL2 记录世界生成吞吐（含 `SPAWN`）与运行期 `World::tick` 基线，核对无玩家场景 0 回归、1 玩家稳态单刻开销目标 < 0.3 ms；将实测值与缺口写回 `task/TASKS.md`。不锁随机序列、不强求逐格一致，验收以硬不变量 + 统计收敛为准。
+  跑全量 CTest 与 10× 并发压测；在 WSL2 记录世界生成吞吐（含 `SPAWN`）与运行期 `World::tick` 基线，核对无玩家场景 0 回归、1 玩家稳态单刻开销目标 < 0.3 ms；将实测值与缺口写回 `task/TASKS.md`。不锁随机序列、不强求逐格一致，验收以硬不变量 + 统计收敛为准。
 
 ## 阶段 8 — 战利品表（Loot Tables）
 

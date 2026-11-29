@@ -21,20 +21,21 @@
   - `supported` 的语义是**存盘 / 放置 / 网络接受**的准入门槛（`src/world/chunk/terrain_codec.cpp:79`、`src/world/level/chunk_manager/residency_persistence.cpp:163`、`src/network/session_world_interaction.cpp:390`），**不是「行为已实现」标记**；许多 `supported=false` 的方块已有部分实现。
   - `scripts/generate_blocks_data.py` 曾漏登记 23 个早期手工标记的方块（`furnace`/`blast_furnace`/`smoker`/`brewing_stand`/`enchanting_table`/`frosted_ice` + 17 个 `shulker_box`）；重跑生成器会让它们退回 `supported=false`，使已存盘区块在 `terrain_codec.cpp:79` 被拒绝读入。该缺口已在 Batch 5 补进 `SUPPORTED_BLOCKS`，重跑后 `blocks_registry.inc` **逐字节未变**（超集校验 PASS）。
 - **逐方块 `randomTick()` 行为**：全量状态已完成 `isRandomlyTicking()` 声明；现已实现草方块/菌丝/菌岩、`LavaFluid` 火蔓延、铜全系列氧化、紫水晶母岩、蘑菇、藤蔓、滴水石柱、海带/洞穴藤蔓/垂泪藤/缠怨藤、竹子/竹笋、可可果/甘蔗/仙人掌/甜浆果/下界疣、作物/瓜茎、红石矿（灭灯）、雪层（光照 ≤ 11）、冰/霜冰、干涸恶魂（计划刻调度）及近水耕地湿润等。
-  - **已核实为已实现**（曾在此处误列为未完成）：
-    - **树苗 / 红树胎生苗成树**：`TreeGrower` 完整实现 10 种树 + 2×2 巨型树（`src/world/levelgen/tree_feature.cpp:1883-2146`），随机刻入口 `src/world/block/random_tick.cpp:191-210`，骨粉入口 `src/world/block/interaction_behaviours.cpp`。
-    - **干耕地缺水干涸**：`src/world/block/random_tick.cpp:935-961` 含 `isRainingAt` 降水分支，依赖 `src/world/level/weather.cpp:254-264`（`precipitationAt`）与 `src/world/level/world_tick.cpp:402-419`（`getBiome`），二者均已实现。
-    - **掉落（含树叶 / 作物）**：战利品表完备——`assets/loot26_1/blocks/` 共 1085 张方块表，求值入口 `src/world/loot/loot_table.cpp:2066-2129`。
+  - **已核实为已实现**（曾在此处误列或后续补齐）：
+    - **树苗 / 红树胎生苗成树**：`TreeGrower` 完整实现 10 种树 + 2×2 巨型树（`src/world/levelgen/tree_feature.cpp`），随机刻入口 `src/world/block/blocks/plant_and_flora_blocks.cpp`，骨粉入口 `src/world/block/bonemeal.cpp`。
+    - **干耕地缺水干涸**：`src/world/block/blocks/crop_and_stem_blocks.cpp` 含 `isRainingAt` 降水分支，依赖 `src/world/level/weather.cpp` 与 `src/world/level/world_tick.cpp`。
+    - **掉落（含树叶 / 作物）**：战利品表完备——`assets/loot26_1/blocks/` 共 1085 张方块表，求值入口 `src/world/loot/loot_table.cpp`。
+    - **树叶自然衰减**：`src/world/block/block_leaves.cpp` 已实现 `LeavesBlock.updateShape → scheduleTick(1) → tick → updateDistance` 与 `randomTick` 衰减。
+    - **眼球花昼夜切换**：`src/world/block/block_eyeblossom.cpp` 已实现 `open_eyeblossom` / `closed_eyeblossom` 基于维度时间与邻近连锁的开闭切换及 `GameEventId::BlockChange`（通用 `EnvironmentAttributes` 查询仍待补全）。
   - **仍未完成**：
-    - **树叶自然衰减**：`LeavesBlock.updateShape → scheduleTick(1) → tick → updateDistance` 这条传播链完全未实现（`grep -rn '"distance"' src/` 无输出；`isLeaves()` 在 `src/world/block/` 下只有 `random_tick.cpp:1583` 一处消费），因此**树叶不会因失去原木而衰减**；只有世界生成时已写成 `distance=7` 的树叶会被 `randomTick` 移除。
-    - `turtle_egg` 孵化（阻塞于 Turtle 实体与 `EnvironmentAttributes`）；`nether_portal` 的 `getStateForPlacement`（粒子属表现层）；`open_eyeblossom`/`closed_eyeblossom` 昼夜切换（阻塞于 `EnvironmentAttributes` 通用查询未建）。
-- **方块实体与交互逻辑**：`BlockEntityType` 已由 Batch 4 从 13 种扩到 **49 种**（`include/redstone/world/block/entity/block_entity.hpp`，`kTypeDescs` 50 项按协议顺序，`bindBlockEntityType` 覆盖全部 201 个带 `has_block_entity` 标记的方块）。
-  - **已实现业务逻辑（13 种）**：`Piston`、`Chest`/`TrappedChest`、`Barrel`、`Dispenser`/`Dropper`、`Hopper`、`Comparator`、`ShulkerBox`、`BrewingStand`、`Furnace`/`BlastFurnace`/`Smoker`（以上为 Batch 4 前既有）；Batch 5 补齐 `Sign`/`HangingSign`、`Banner`、`Skull`、`Bed`、`Lectern`、`Jukebox`、`DecoratedPot`、`ChiseledBookshelf`、`CopperGolemStatue`，以及部分实现的 `Campfire`、`Beehive`、`Shelf`、`Brushable`。实现集中在 `src/world/block/entity/storage_entities.cpp` 与 `containers.cpp`。
-  - **仅 NBT 骨架（36 种）**：`crafter`、`trial_spawner`、`vault`、`sculk_sensor`/`sculk_shrieker`/`sculk_catalyst`、`command_block`、`structure_block`、`jigsaw`、`beacon`、`conduit`、`end_portal`、`enchanting_table`、`creaking_heart`、`daylight_detector` 等，能创建并能无损往返 NBT，但**无 tick / 菜单 / 比较器信号 / 掉落 / 协议同步**。
-  - **仍未实现**：协议同步 `buildUpdateTag`（只有 Piston 有，其余全部保持 `nullptr`）；`campfire` 烹饪循环（阻塞于 `CampfireCookingRecipe` 未建模）；`beehive` 取蜜 / 剪蜜脾（阻塞于 Bee 实体）；`shelf` 通电整排交换、`brushable` 刷扫（阻塞于 `BrushItem.useOn`）。
+    - `turtle_egg` 孵化（阻塞于 Turtle 实体与 `EnvironmentAttributes`）；`nether_portal` 的 `getStateForPlacement`（粒子属表现层）。
+- **方块实体与事件逻辑**：`BlockEntityType` 覆盖 **49 种**协议类型（`include/tuff/world/block/entity/block_entity.hpp`，`kTypeDescs` 50 项按协议顺序，`bindBlockEntityType` 覆盖全部 201 个带 `has_block_entity` 标记的方块）；完整 26.1 **`BlockEvent`** 与 **`GameEvent` / `VibrationSystem`** 均已接入。
+  - **已实现业务逻辑**：`Piston`、`Chest`/`TrappedChest`、`Barrel`、`Dispenser`/`Dropper`、`Hopper`、`Comparator`、`ShulkerBox`、`BrewingStand`、`Furnace`/`BlastFurnace`/`Smoker`、`Sign`/`HangingSign`、`Banner`、`Skull`、`Bed`、`Lectern`、`Jukebox`、`DecoratedPot`、`ChiseledBookshelf`、`CopperGolemStatue`、`Bell`、`EnderChest`、`SculkSensor`、`CalibratedSculkSensor`、`SculkShrieker`、`SculkCatalyst`（含 `SculkSpreader` 与紫水晶共振），以及部分实现的 `Campfire`、`Beehive`、`Shelf`、`Brushable`、`MobSpawner`、`EndGateway`。实现集中在 `src/world/block/entity/{containers,storage_entities,sculk_entities,piston,block_entity}.cpp`。
+  - **仅 NBT 骨架**：`crafter`、`trial_spawner`、`vault`、`command_block`、`structure_block`、`jigsaw`、`beacon`、`conduit`、`end_portal`、`enchanting_table`、`creaking_heart`、`daylight_detector` 等，能创建并能无损往返 NBT，但无完整专项 tick/菜单/同步逻辑。
+  - **仍未实现**：协议同步 `buildUpdateTag` 多数方块实体仍为空；`campfire` 烹饪循环（待接 `CampfireCookingRecipe`）；`beehive` 蜜蜂实体进出；`shelf` 通电整排交换、`brushable` 刷扫（待接 `BrushItem.useOn`）。
 - **特殊放置、工具、战利品、音效与火焰蔓延**：
-  - **已实现**：`getStateForPlacement`（台阶 / 楼梯 / 墙 / 栅栏 / 栅栏门 / 箱子 / 铁轨 / 告示牌朝向等，见 `src/world/block/interaction_behaviours.cpp`）；破坏工具限制（`src/world/loot/requires_correct_tool.inc` 395 项 + `src/world/entity/entity_base.cpp:49-77`）；战利品表（`assets/loot26_1/blocks/` 1085 张 + `src/world/loot/loot_table.cpp:2066-2129`）；方块经验 `spawnAfterBreak`（`src/world/block/block_drops.cpp`）；火焰蔓延可燃表 207 项与 `FireBlock.bootStrap` 逐条一致（`src/world/block/random_tick.cpp:1339-1555`）；`rotate`/`mirror` 公共接口（`src/world/block/block_transform.cpp`）。
-  - **仍未实现**：方块音效 / 粒子 / `levelEvent`（零实现）；玩家桶交互与实体推流。
+  - **已实现**：`getStateForPlacement`（按方块族分布在 `src/world/block/blocks/*.cpp` 与 `interaction_behaviours.cpp`）；破坏工具限制（`src/world/loot/requires_correct_tool.inc` 395 项）；战利品表（`assets/loot26_1/blocks/` 1085 张）；方块经验 `spawnAfterBreak`（`src/world/block/block_drops.cpp`）；火焰蔓延可燃表 207 项与 `FireBlock.bootStrap` 逐条一致（`src/world/block/blocks/fire_block.cpp`）；`rotate`/`mirror` 公共接口（`src/world/block/block_transform.cpp`）；玩家桶交互（`src/world/item/item_use.cpp`）。
+  - **仍未实现**：方块音效 / 粒子 / `LevelEvent` 广播（`Batch 11`）；流体对实体推流。
 
 ---
 

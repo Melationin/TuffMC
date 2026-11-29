@@ -23,7 +23,7 @@ ctest --test-dir build-jemalloc -C Release --output-on-failure
 
 `--chunk` 可重复；未指定则选择存档中已读取的全部区块。指定的区块必须存在，当前阶段不会因玩家移动或放置自动加载/生成区块（目标形态是加载票驱动，见 [PLAN.md](../PLAN.md) 阶段 4）。`--view-distance 3` 控制网络视野半径（2–10），独立于模拟强加载；客户端移动时发送新的中心和区块、卸载旧视野。大世界每批最多 2 区块，小场景最多 9 区块，等待 `chunk_batch_received` 再继续。当前视野为方形边界，原版圆角边界和客户端距离协商仍为 TODO。协议维度目前固定原版 overworld 高度 [-64,320)，存档仍要求 DataVersion 4786；当前阶段没有保存（目标形态见 [PLAN.md](../PLAN.md) 阶段 3）。`--port 0` 自动分配本地端口，`--ticks N` 用于有限时长自动测试，`--assets` 可选择导出资产目录。Ctrl+C 正常结束；不执行自动客户端启动。
 
-协议里的时间字段只反映当前内存 `gameTime`。26.1 World Clocks、`world_clocks`、`advance_time`、睡眠跳转和 `/time` 的时钟语义尚未实现；`/tick freeze/step/sprint` 只是测试控制入口。两者都不写回 `level.dat`。L-1 的 live heightmap 数据也尚未替换当前区块包在编码时计算的三组高度表。
+`--ticketed-world <save>` 模式现已接入加载票驱动的异步区块加载/卸载与 Anvil 写回，配合 `--worldgen <assets/worldgen26_1>` 可在线生成缺失区块；内置 `minecraft:overworld` / `minecraft:the_end` World Clocks 已支持 `world_clocks.dat` 读写、协议 775 同步及 `/tick` / 核心 `/time` 命令（睡眠跳转、在线 `/gamerule` 写入与自定义 datapack 时钟仍为 `TODO`）。旧 `--world` / `--schematic` 模式保持只读导入。
 
 ## 连接与同步
 
@@ -48,7 +48,7 @@ ctest --test-dir build-jemalloc -C Release --output-on-failure
 
 ## 验证与剩余工作
 
-该协议批在 MSVC Release + jemalloc 下的 CTest 为 **14/14**（2026-11-07 记录）。除既有行为用例外，新增队列 FIFO/容量/并发、冻结快照后台编码期间注册扩容、实体广播阶段/注册/落地移除顺序、块变化去重后读取最新状态、Session 积压隔离，以及 1 秒滑动窗口平均值和报告节流断言。socket 测试实际启动有限时长的本地 C++ 服务端；慢连接压测触发 1 次输出积压断开，健康连接仍通过 ping、放置、破坏并收到递增 tick 报告，服务端完成 160 tick。投影 TCP 冒烟通过 50 个区块、视野切换与右键激活。详细结果见 [发包验证记录](../validation/performance/2026-11-07-network-sync.json)。当前全量基线见[交接文档](archive/handover.md#当前状态2026-11-09)。
+该协议批在 MSVC Release + jemalloc 下的 CTest 为 **14/14**（2026-11-07 早期记录）。除既有行为用例外，新增队列 FIFO/容量/并发、冻结快照后台编码期间注册扩容、实体广播阶段/注册/落地移除顺序、块变化去重后读取最新状态、Session 积压隔离，以及 1 秒滑动窗口平均值和报告节流断言。socket 测试实际启动有限时长的本地 C++ 服务端；慢连接压测触发 1 次输出积压断开，健康连接仍通过 ping、放置、破坏并收到递增 tick 报告，服务端完成 160 tick。投影 TCP 冒烟通过 50 个区块、视野切换与右键激活。详细结果见 [发包验证记录](../validation/performance/2026-11-07-network-sync.json)。当前全量能力与基线见 [兼容性边界](compatibility.md)。
 
 `validation/protocol775/export.ps1` 从官方 jar 重建资产并检查版本与哈希。其 `-VerifyPlayPackets` 使用官方 GameProtocols codec 解码 C++ 测试生成的所有记录，区块继续用真实 LevelChunkSection.read 解码 24 个子区块，检查无剩余字节。来源、格式和结果见 `validation/protocol775/README.md`、`verification-result.json`。这验证编码和源码约定，不能代替真实客户端实际连接、资源加载和动画验证。
 
