@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 namespace redstone {
 
@@ -22,25 +23,79 @@ class World;
 struct ContainerBlockEntity;
 
 // 方块实体类型枚举（零 RTTI 类型标签）。
+//
+// **顺序不变式**：除 `Unknown = 0` 外，枚举值必须与
+// `assets/protocol775/block_entity_types.tsv` 的协议 ID 逐行对应，即
+// `static_cast<uint8_t>(T) == protocolId(T) + 1`。协议 ID 0 是 `minecraft:furnace`，
+// 因此 `Furnace` 必须是 1。`blockEntityProtocolId()` 靠这条不变式做 O(1) 换算，
+// `tests/block_entity_tests.cpp` 对 49 项做逐行断言。
+//
+// 26.1 的 `BlockEntityType.java` 字段声明顺序与协议 id 顺序**不同**（协议按 id 排序），
+// 所以这里以导出的 TSV 为准，而不是以 Java 源码顺序为准。
 enum class BlockEntityType : std::uint8_t {
   Unknown = 0,
-  Piston,
+  Furnace = 1,
   Chest,
   TrappedChest,
-  Barrel,
+  EnderChest,
+  Jukebox,
   Dispenser,
   Dropper,
+  Sign,
+  HangingSign,
+  MobSpawner,
+  CreakingHeart,
+  Piston,
+  BrewingStand,
+  EnchantingTable,
+  EndPortal,
+  Beacon,
+  Skull,
+  DaylightDetector,
   Hopper,
   Comparator,
+  Banner,
+  StructureBlock,
+  EndGateway,
+  CommandBlock,
   ShulkerBox,
-  BrewingStand,
-  Furnace,
-  BlastFurnace,
+  Bed,
+  Conduit,
+  Barrel,
   Smoker,
+  BlastFurnace,
+  Lectern,
+  Bell,
+  Jigsaw,
+  Campfire,
+  Beehive,
+  SculkSensor,
+  CalibratedSculkSensor,
+  SculkCatalyst,
+  SculkShrieker,
+  ChiseledBookshelf,
+  Shelf,
+  BrushableBlock,
+  DecoratedPot,
+  Crafter,
+  TrialSpawner,
+  Vault,
+  TestBlock,
+  TestInstanceBlock,
+  CopperGolemStatue,
   Count,
 };
 static_assert(static_cast<std::uint8_t>(BlockEntityType::Unknown) == 0,
               "BlockEntityType::Unknown must stay 0 for zero-init in Block");
+static_assert(static_cast<std::uint8_t>(BlockEntityType::Furnace) == 1,
+              "minecraft:furnace is protocol block entity type id 0");
+static_assert(static_cast<std::uint8_t>(BlockEntityType::Count) == 50,
+              "Unknown + 49 protocol block entity types");
+
+// 协议 ID 换算：TSV 第 0 行是 furnace，故协议 ID = 枚举值 - 1。
+inline int blockEntityProtocolId(BlockEntityType type) noexcept {
+  return static_cast<int>(type) - 1;
+}
 
 // 非多态 BlockEntity 公共基类（零虚表、零 RTTI）。
 // extraNbt 用于在已知类型上无损保留未建模的扩展字段（如 CustomName/Lock/LootTable）。
@@ -79,6 +134,49 @@ struct ComparatorBlockEntity final : BlockEntity {
   int outputSignal = 0;
 };
 
+// 最小可用骨架方块实体（Batch 4 新增的 36 种类型共用）。
+//
+// 存在原因：Batch 4 只做「框架 + 类型识别 + NBT 往返」，各 BE 的具体业务逻辑分别落在
+// Batch 5 / 9 / 10。为了在不写任何业务逻辑的前提下同时满足
+//   (a) 类型能被正确识别（`type` 是具体枚举值，不是 `Unknown`），
+//   (b) 已知字段能被读出来、未建模字段一个字节都不丢，
+// 骨架把「本类型声明的已知字段」存进具名槽位表，其余字段照旧进 `BlockEntity::extraNbt`。
+//
+// 不变量：
+//   * `fields` 里只出现在 `BlockEntityTypeDesc::knownNbtFields` 中的键（这是本类型 tie
+//     到 Java `saveAdditional`/`loadAdditional` 的键集合），其它键一律留在 `extraNbt`。
+//   * `saveAdditional` 原样回写每个已知字段的**原始 Tag**（含 Tag 类型、list 元素类型、
+//     compound 键序），不做任何"规范化"，因此不丢数据。
+//   * `known` 只用于区分"读到了但类型是缺省空值"与"根本没读到"，不参与编码。
+struct SkeletonBlockEntity final : BlockEntity {
+  SkeletonBlockEntity() : BlockEntity(BlockEntityType::Unknown) {}
+  explicit SkeletonBlockEntity(BlockEntityType type, Pos pos,
+                               BlockState cachedState = {})
+      : BlockEntity(type, pos, cachedState) {}
+
+  // 骨架类型集合：Batch 4 里没有任何具体业务逻辑的 36 种。
+  static bool isSkeletonType(BlockEntityType t) noexcept;
+
+  static bool matchesType(BlockEntityType t) noexcept {
+    return isSkeletonType(t);
+  }
+
+  // 按 `knownNbtFields` 的顺序保存已知字段的原始 Tag；缺失的字段保持 `nbt::Tag{}`
+  // （`type == 0`，即 TAG_End），`saveAdditional` 跳过它们——这与 Java 的
+  // `storeNullable`/`if (!isEmpty()) store(...)` 在"没有值就不写"这一点上一致。
+  std::vector<nbt::Tag> fields;
+  // 已知字段是否在 NBT 中出现过；仅用于区分缺省值，不参与编码。
+  std::vector<bool> known;
+
+  bool hasField(std::size_t index) const noexcept {
+    return index < fields.size() && fields[index].type != 0;
+  }
+  const nbt::Tag *field(std::size_t index) const noexcept {
+    return hasField(index) ? &fields[index] : nullptr;
+  }
+  void setField(std::size_t index, nbt::Tag value);
+};
+
 // 未知方块实体占位载体：无损保留原始 NBT id 与完整复合标签，避免加载后写盘丢失。
 struct UnknownBlockEntity final : BlockEntity {
   UnknownBlockEntity() : BlockEntity(BlockEntityType::Unknown) {}
@@ -98,6 +196,7 @@ struct UnknownBlockEntity final : BlockEntity {
 
 static_assert(!std::is_polymorphic_v<BlockEntity>);
 static_assert(!std::is_polymorphic_v<ComparatorBlockEntity>);
+static_assert(!std::is_polymorphic_v<SkeletonBlockEntity>);
 static_assert(!std::is_polymorphic_v<UnknownBlockEntity>);
 
 // 零 RTTI 类型安全转换：依赖目标类型静态提供的 matchesType(BlockEntityType)。
@@ -237,6 +336,12 @@ BlockEntityType blockEntityTypeById(std::string_view id) noexcept;
 BlockEntityType blockEntityTypeForBlock(const BlockState &state) noexcept;
 
 nbt::Tag saveBlockEntityWithId(const BlockEntity &be);
+
+// 按 NBT 键名读取骨架方块实体的已知字段；不是骨架类型、或该字段在原始 NBT 里
+// 不存在时返回 nullptr。Batch 5/9/10 给骨架装上真实成员后，这些键会改由类型自己的
+// `saveAdditional`/`loadAdditional` 处理，本函数随之退化为只服务测试与调试。
+const nbt::Tag *skeletonBlockEntityField(const BlockEntity &be,
+                                         std::string_view key) noexcept;
 std::shared_ptr<BlockEntity> loadBlockEntityFromNbt(const nbt::Tag &tag,
                                                     const BlockState &state);
 

@@ -675,25 +675,32 @@ void testUnifiedBlockEntitiesCodec() {
               !loadedPiston->source,
           "moving piston round-trips through unified BE codec");
 
-  auto loadedSpawner = blockEntityCast<UnknownBlockEntity>(
+  // Batch 4：`minecraft:mob_spawner` 与 `minecraft:sign` 都已注册，
+  // 不再落到 UnknownBlockEntity。嵌套复合标签（SpawnData / front_text）由骨架的
+  // 具名槽位承载，仍然逐字段原样往返。
+  auto loadedSpawner = blockEntityCast<SkeletonBlockEntity>(
       loadBlockEntityFromNbt(decoded.blockEntities[6], Blocks::SPAWNER.defaultState()));
-  require(loadedSpawner && loadedSpawner->rawId == "minecraft:mob_spawner" &&
-              loadedSpawner->rawNbt.get("Delay") &&
-              loadedSpawner->rawNbt.get("Delay")->number == 120 &&
-              loadedSpawner->rawNbt.get("SpawnData") &&
-              loadedSpawner->rawNbt.get("SpawnData")->get("entity") &&
-              loadedSpawner->rawNbt.get("SpawnData")->get("entity")->get("id")->text ==
-                  "minecraft:zombie",
-          "unknown mob_spawner nested NBT round-trips");
+  require(loadedSpawner && loadedSpawner->type == BlockEntityType::MobSpawner &&
+              skeletonBlockEntityField(*loadedSpawner, "Delay") &&
+              skeletonBlockEntityField(*loadedSpawner, "Delay")->number == 120 &&
+              skeletonBlockEntityField(*loadedSpawner, "SpawnData") &&
+              skeletonBlockEntityField(*loadedSpawner, "SpawnData")->get("entity") &&
+              skeletonBlockEntityField(*loadedSpawner, "SpawnData")
+                      ->get("entity")
+                      ->get("id")
+                      ->text == "minecraft:zombie",
+          "mob_spawner nested NBT round-trips through the Batch 4 skeleton");
 
-  auto loadedSign = blockEntityCast<UnknownBlockEntity>(
+  auto loadedSign = blockEntityCast<SkeletonBlockEntity>(
       loadBlockEntityFromNbt(decoded.blockEntities[7], Blocks::OAK_SIGN.defaultState()));
-  require(loadedSign && loadedSign->rawId == "minecraft:sign" &&
-              loadedSign->rawNbt.get("is_waxed") &&
-              loadedSign->rawNbt.get("is_waxed")->number == 1 &&
-              loadedSign->rawNbt.get("front_text") &&
-              loadedSign->rawNbt.get("front_text")->get("messages")->list.size() == 2,
-          "unknown sign nested NBT round-trips");
+  require(loadedSign && loadedSign->type == BlockEntityType::Sign &&
+              skeletonBlockEntityField(*loadedSign, "is_waxed") &&
+              skeletonBlockEntityField(*loadedSign, "is_waxed")->number == 1 &&
+              skeletonBlockEntityField(*loadedSign, "front_text") &&
+              skeletonBlockEntityField(*loadedSign, "front_text")
+                      ->get("messages")
+                      ->list.size() == 2,
+          "sign nested NBT round-trips through the Batch 4 skeleton");
 
   // Malformed entries lacking id/x/y/z must be rejected as Corrupt.
   nbt::RootTag missingCoordRoot = root;

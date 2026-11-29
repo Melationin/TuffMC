@@ -495,14 +495,16 @@ void testStorageNbtImport() {
   auto impHopper = hopperEntityAt(w, {4, 64, 5});
   auto outChest = chestEntityAt(w, {5, 64, 5});
   auto impComp = w.getBlockEntity<ComparatorBlockEntity>({6, 64, 5});
-  auto impSign = w.getBlockEntity<UnknownBlockEntity>({7, 64, 5});
+  // Batch 4 起 `minecraft:sign` 是注册类型（BlockEntityType::Sign，骨架 BE），
+  // 不再落到 UnknownBlockEntity；告示牌的已知字段改由骨架的具名槽位承载。
+  auto impSign = w.getBlockEntity<SkeletonBlockEntity>({7, 64, 5});
   assert(impChest && impHopper && outChest && impComp && impSign);
   assert(impChest->extraNbt && impChest->extraNbt->get("CustomName") &&
          impChest->extraNbt->get("CustomName")->text == "\"Import Chest\"");
   assert(impComp->outputSignal == 12);
-  assert(impSign->rawId == "minecraft:sign" &&
-         impSign->rawNbt.get("is_waxed") &&
-         impSign->rawNbt.get("is_waxed")->number == 1);
+  assert(impSign->type == BlockEntityType::Sign);
+  const nbt::Tag *impWaxed = skeletonBlockEntityField(*impSign, "is_waxed");
+  assert(impWaxed && impWaxed->number == 1);
   assert(impHopper->getItem(0).id() == "minecraft:redstone");
   assert(impHopper->getItem(0).count == 3);
   assert(impHopper->cooldownTime == 5);
@@ -518,7 +520,11 @@ void testUnifiedBlockEntitySkeleton() {
   assert(blockEntityTypeById("minecraft:comparator") ==
          BlockEntityType::Comparator);
   assert(blockEntityTypeById("minecraft:furnace") == BlockEntityType::Furnace);
-  assert(blockEntityTypeById("minecraft:lectern") == BlockEntityType::Unknown);
+  // Batch 4：lectern 已是注册类型（骨架 BE），不再回退到 Unknown。
+  assert(blockEntityTypeById("minecraft:lectern") == BlockEntityType::Lectern);
+  // 一个确实未注册的 id 仍然回退到 Unknown。
+  assert(blockEntityTypeById("minecraft:not_a_real_block_entity") ==
+         BlockEntityType::Unknown);
   assert(blockEntityTypeForBlock(Blocks::COMPARATOR.defaultState()) ==
          BlockEntityType::Comparator);
   assert(blockEntityTypeForBlock(Blocks::WAXED_COPPER_CHEST.defaultState()) ==
@@ -604,9 +610,9 @@ void testUnifiedBlockEntitySkeleton() {
   signTag.compound["is_waxed"].number = 1;
   auto loadedSign =
       loadBlockEntityFromNbt(signTag, Blocks::STONE.defaultState());
-  auto unknownSign = blockEntityCast<UnknownBlockEntity>(loadedSign);
-  assert(unknownSign != nullptr && unknownSign->rawId == "minecraft:sign");
-  nbt::Tag reSavedSign = saveBlockEntityWithId(*unknownSign);
+  auto signBe = blockEntityCast<SkeletonBlockEntity>(loadedSign);
+  assert(signBe != nullptr && signBe->type == BlockEntityType::Sign);
+  nbt::Tag reSavedSign = saveBlockEntityWithId(*signBe);
   assert(reSavedSign.get("is_waxed") != nullptr &&
          reSavedSign.get("is_waxed")->number == 1);
 

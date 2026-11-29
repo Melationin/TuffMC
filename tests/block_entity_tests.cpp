@@ -198,12 +198,15 @@ void testWorldLifecycleAndFlags256() {
   assert(world.comparatorOutput(compPos) == 0);
 
   // UnknownBlockEntity lossless preservation.
+  // 注意：Batch 4 之后 `minecraft:banner` 已经是注册类型（BlockEntityType::Banner），
+  // 不再走 UnknownBlockEntity 路径。这里用一个**确实未注册**的 id 来覆盖未知类型的
+  // 无损保留语义；Banner 自身的往返由 tests/block_entity_registry_tests.cpp 覆盖。
   nbt::Tag rawTag;
   rawTag.type = 10;
   {
     nbt::Tag idTag;
     idTag.type = 8;
-    idTag.text = "minecraft:banner";
+    idTag.text = "minecraft:not_a_real_block_entity";
     rawTag.compound.emplace("id", std::move(idTag));
     rawTag.compoundOrder.push_back("id");
 
@@ -251,9 +254,10 @@ void testWorldLifecycleAndFlags256() {
   world.setBlockEntity(unknown);
   auto fetchedUnknown = world.getBlockEntity<UnknownBlockEntity>({2, 65, 3});
   assert(fetchedUnknown != nullptr);
-  assert(fetchedUnknown->rawId == "minecraft:banner");
+  assert(fetchedUnknown->rawId == "minecraft:not_a_real_block_entity");
   const nbt::Tag saved = saveBlockEntityWithId(*fetchedUnknown);
-  assert(saved.get("id") && saved.get("id")->text == "minecraft:banner");
+  assert(saved.get("id") &&
+         saved.get("id")->text == "minecraft:not_a_real_block_entity");
   assert(saved.get("CustomName") &&
          saved.get("CustomName")->text == "{\"text\":\"Clan\"}");
   assert(saved.get("patterns") && saved.get("patterns")->list.size() == 1);

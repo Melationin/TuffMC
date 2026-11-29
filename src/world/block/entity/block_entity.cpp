@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace redstone {
 
@@ -169,6 +170,124 @@ constexpr std::array<std::string_view, 8> kFurnaceNbtFields{
     "lit_time_remaining",
     "lit_total_time",
     "RecipesUsed"};
+
+// ---------------------------------------------------------------------------
+// Batch 4：新增 36 种 BlockEntityType 的 NBT 键集合
+//
+// 每张表都逐条抄自 26.1 Java 的 `saveAdditional`/`loadAdditional`（见
+// docs/batch4-block-entity-registry.md 的对照表）。`knownNbtFields` 的语义是
+// "本类型自己读写的键"：`captureExtraFields` 会把**不在这张表里**的键放进
+// `BlockEntity::extraNbt` 无损保留；表里的键由骨架类型存进具名槽位。
+// ---------------------------------------------------------------------------
+
+// SignBlockEntity.java saveAdditional/loadAdditional（HangingSignBlockEntity 继承同一实现）。
+constexpr std::array<std::string_view, 3> kSignNbtFields{"front_text",
+                                                         "back_text",
+                                                         "is_waxed"};
+// BannerBlockEntity.java：patterns + storeNullable(CustomName)。
+constexpr std::array<std::string_view, 2> kBannerNbtFields{"patterns",
+                                                           "CustomName"};
+// SkullBlockEntity.java：storeNullable(profile / note_block_sound / custom_name)。
+constexpr std::array<std::string_view, 3> kSkullNbtFields{
+    "profile", "note_block_sound", "custom_name"};
+// BedBlockEntity.java 没有任何 saveAdditional/loadAdditional 覆写：颜色由 `BedBlock.getColor()`
+// 从方块实例推导，NBT 里没有 `color` 键。但 `color` 仍登记为已知键，这样外部写入的
+// `color`（例如导出的结构或第三方数据）不会被塞进 extraNbt 后与方块状态产生歧义。
+constexpr std::array<std::string_view, 1> kBedNbtFields{"color"};
+// CampfireBlockEntity.java：saveAllItems(..., true) + CookingTimes + CookingTotalTimes。
+constexpr std::array<std::string_view, 3> kCampfireNbtFields{
+    "Items", "CookingTimes", "CookingTotalTimes"};
+// BeehiveBlockEntity.java：`bees`（小写）+ storeNullable(`flower_pos`)。
+constexpr std::array<std::string_view, 2> kBeehiveNbtFields{"bees",
+                                                            "flower_pos"};
+// LecternBlockEntity.java：`Book` + `Page`，空书时两者都不写。
+constexpr std::array<std::string_view, 2> kLecternNbtFields{"Book", "Page"};
+// JukeboxBlockEntity.java：`RecordItem` + `ticks_since_song_started`。
+constexpr std::array<std::string_view, 2> kJukeboxNbtFields{
+    "RecordItem", "ticks_since_song_started"};
+// DecoratedPotBlockEntity.java：`sherds` + `item` + 战利品表三键。
+constexpr std::array<std::string_view, 5> kDecoratedPotNbtFields{
+    "sherds", "item", "LootTable", "LootTableSeed", "components"};
+// ChiseledBookShelfBlockEntity.java：saveAllItems(..., true) + `last_interacted_slot`。
+constexpr std::array<std::string_view, 2> kChiseledBookshelfNbtFields{
+    "Items", "last_interacted_slot"};
+// ShelfBlockEntity.java：saveAllItems(..., true) + `align_items_to_bottom`。
+constexpr std::array<std::string_view, 2> kShelfNbtFields{
+    "Items", "align_items_to_bottom"};
+// CrafterBlockEntity.java：crafting_ticks_remaining + Items + disabled_slots + triggered。
+constexpr std::array<std::string_view, 6> kCrafterNbtFields{
+    "crafting_ticks_remaining", "Items", "LootTable", "LootTableSeed",
+    "disabled_slots", "triggered"};
+// TrialSpawner.java：TrialSpawnerStateData.Packed + TrialSpawner.FullConfig 两张 MapCodec 平铺。
+constexpr std::array<std::string_view, 11> kTrialSpawnerNbtFields{
+    "registered_players",   "current_mobs",      "cooldown_ends_at",
+    "next_mob_spawns_at",   "total_mobs_spawned", "spawn_data",
+    "ejecting_loot_table",  "normal_config",     "ominous_config",
+    "target_cooldown_length", "required_player_range"};
+// VaultBlockEntity.java：config / shared_data / server_data 三个子复合标签。
+constexpr std::array<std::string_view, 3> kVaultNbtFields{
+    "config", "shared_data", "server_data"};
+// SculkSensorBlockEntity.java：last_vibration_frequency + listener。
+// CalibratedSculkSensorBlockEntity 继承同一实现。
+constexpr std::array<std::string_view, 2> kSculkSensorNbtFields{
+    "last_vibration_frequency", "listener"};
+// SculkShriekerBlockEntity.java：warning_level + listener。
+constexpr std::array<std::string_view, 2> kSculkShriekerNbtFields{
+    "warning_level", "listener"};
+// SculkCatalystBlockEntity.java：只有 SculkSpreader 的 cursors 与派生的 stats.* 四个计数。
+constexpr std::array<std::string_view, 5> kSculkCatalystNbtFields{
+    "cursors", "stats.total", "stats.count", "stats.max", "stats.avg"};
+// CommandBlockEntity.java + BaseCommandBlock.java：两段 save/load 合并，共 9 个键。
+constexpr std::array<std::string_view, 9> kCommandBlockNbtFields{
+    "Command", "SuccessCount", "CustomName", "TrackOutput", "LastOutput",
+    "UpdateLastExecution", "LastExecution", "powered", "conditionMet"};
+constexpr std::string_view kCommandBlockAutoField = "auto";
+// StructureBlockEntity.java：19 个字段的固定 saveAdditional。
+constexpr std::array<std::string_view, 19> kStructureBlockNbtFields{
+    "name",    "author",           "metadata", "posX",    "posY",
+    "posZ",    "sizeX",            "sizeY",    "sizeZ",   "rotation",
+    "mirror",  "mode",             "ignoreEntities", "strict", "powered",
+    "showair", "showboundingbox",  "integrity", "seed"};
+// JigsawBlockEntity.java：7 个字段。
+constexpr std::array<std::string_view, 7> kJigsawNbtFields{
+    "name", "target", "pool", "final_state", "joint", "placement_priority",
+    "selection_priority"};
+// BeaconBlockEntity.java：primary_effect/secondary_effect/Levels/CustomName/lock。
+constexpr std::array<std::string_view, 5> kBeaconNbtFields{
+    "primary_effect", "secondary_effect", "Levels", "CustomName", "lock"};
+// ConduitBlockEntity.java：EntityReference.store(destroyTarget, "Target")。
+constexpr std::array<std::string_view, 1> kConduitNbtFields{"Target"};
+// EnchantingTableBlockEntity.java：storeNullable(CustomName)。
+constexpr std::array<std::string_view, 1> kEnchantingTableNbtFields{
+    "CustomName"};
+// TheEndPortalBlockEntity.java 没有覆写：NBT 里没有本类型字段。
+constexpr std::array<std::string_view, 0> kEndPortalNbtFields{};
+// TheEndGatewayBlockEntity.java：Age + exit_portal + ExactTeleport。
+constexpr std::array<std::string_view, 3> kEndGatewayNbtFields{
+    "Age", "exit_portal", "ExactTeleport"};
+// CreakingHeartBlockEntity.java：`creaking`（UUID）。
+constexpr std::array<std::string_view, 1> kCreakingHeartNbtFields{"creaking"};
+// BrushableBlockEntity.java：`item` + `hit_direction` + 战利品表三键。
+constexpr std::array<std::string_view, 5> kBrushableNbtFields{
+    "item", "hit_direction", "LootTable", "LootTableSeed", "components"};
+// CopperGolemStatueBlockEntity.java 没有覆写（姿态由 POSE 方块属性持有）。
+constexpr std::array<std::string_view, 0> kCopperGolemStatueNbtFields{};
+// DaylightDetectorBlockEntity.java / BellBlockEntity.java 没有覆写。
+constexpr std::array<std::string_view, 0> kDaylightDetectorNbtFields{};
+constexpr std::array<std::string_view, 0> kBellNbtFields{};
+// EnderChestBlockEntity.java 没有覆写（与原版一致：末影箱内容属于玩家）。
+constexpr std::array<std::string_view, 0> kEnderChestNbtFields{};
+// SpawnerBlockEntity.java -> BaseSpawner.save/load。
+constexpr std::array<std::string_view, 9> kSpawnerNbtFields{
+    "Delay",          "MinSpawnDelay",     "MaxSpawnDelay", "SpawnCount",
+    "MaxNearbyEntities", "RequiredPlayerRange", "SpawnRange", "SpawnData",
+    "SpawnPotentials"};
+// TestBlockEntity.java：mode / message / powered（无 super）。
+constexpr std::array<std::string_view, 3> kTestBlockNbtFields{
+    "mode", "message", "powered"};
+// TestInstanceBlockEntity.java：data / errors（无 super）。
+constexpr std::array<std::string_view, 2> kTestInstanceBlockFields{"data",
+                                                                   "errors"};
 
 void defaultNotifyMutation(World &world, Pos pos) {
   if (world.observers().blockEntityMutationObserver)
@@ -523,6 +642,140 @@ void comparatorLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Batch 4：36 个骨架类型的 create / save / load
+//
+// 设计要点（对应任务书 D2「未实现的字段保留原始 nbt::Tag 原样回写」）：
+//   * `knownNbtFields` 里的键由骨架按**原始 Tag** 存进 `SkeletonBlockEntity::fields`，
+//     写盘时原样回写：Tag 类型、list 的 listElementType、compound 的 compoundOrder
+//     全部保持不变，不做任何规范化。
+//   * 不在 `knownNbtFields` 里的键照旧走既有的 `captureExtraFields` ->
+//     `BlockEntity::extraNbt`，同样原样回写。
+//   * `saveAdditional` 只写"加载时确实读到过"的字段。这不改变往返：Java 的
+//     `storeNullable`/`if (!isEmpty())` 在值为缺省时本来就不写键；我们没有自己
+//     造出缺省值写入磁盘，因此"读入 -> 写回"对任意载荷都是恒等的。
+//   * 本轮**没有任何类型绑定 `buildUpdateTag`（协议同步）**：只有 Piston 有，
+//     与 Batch 4 之前完全一致。
+// ---------------------------------------------------------------------------
+std::shared_ptr<BlockEntity> createSkeleton(Pos pos, const BlockState &state,
+                                            BlockEntityType type) {
+  auto be = std::make_shared<SkeletonBlockEntity>(type, pos, state);
+  be->fields.resize(blockEntityTypeDesc(type).knownNbtFields.size());
+  be->known.assign(be->fields.size(), false);
+  return be;
+}
+
+template <BlockEntityType TypeVal>
+std::shared_ptr<BlockEntity> createSkeletonBlockEntity(Pos pos,
+                                                      const BlockState &state) {
+  return createSkeleton(pos, state, TypeVal);
+}
+
+// `kTypeDescs` 是 constexpr 数组，因此这个映射也必须是 constexpr；
+// 每个分支都直接取模板实例化后的函数指针，不做运行期分发。
+constexpr BlockEntityTypeDesc::CreateFn
+skeletonCreateFor(BlockEntityType type) noexcept {
+  switch (type) {
+  case BlockEntityType::Sign:
+    return &createSkeletonBlockEntity<BlockEntityType::Sign>;
+  case BlockEntityType::HangingSign:
+    return &createSkeletonBlockEntity<BlockEntityType::HangingSign>;
+  case BlockEntityType::MobSpawner:
+    return &createSkeletonBlockEntity<BlockEntityType::MobSpawner>;
+  case BlockEntityType::CreakingHeart:
+    return &createSkeletonBlockEntity<BlockEntityType::CreakingHeart>;
+  case BlockEntityType::EnderChest:
+    return &createSkeletonBlockEntity<BlockEntityType::EnderChest>;
+  case BlockEntityType::Jukebox:
+    return &createSkeletonBlockEntity<BlockEntityType::Jukebox>;
+  case BlockEntityType::EnchantingTable:
+    return &createSkeletonBlockEntity<BlockEntityType::EnchantingTable>;
+  case BlockEntityType::EndPortal:
+    return &createSkeletonBlockEntity<BlockEntityType::EndPortal>;
+  case BlockEntityType::Beacon:
+    return &createSkeletonBlockEntity<BlockEntityType::Beacon>;
+  case BlockEntityType::Skull:
+    return &createSkeletonBlockEntity<BlockEntityType::Skull>;
+  case BlockEntityType::DaylightDetector:
+    return &createSkeletonBlockEntity<BlockEntityType::DaylightDetector>;
+  case BlockEntityType::Banner:
+    return &createSkeletonBlockEntity<BlockEntityType::Banner>;
+  case BlockEntityType::StructureBlock:
+    return &createSkeletonBlockEntity<BlockEntityType::StructureBlock>;
+  case BlockEntityType::EndGateway:
+    return &createSkeletonBlockEntity<BlockEntityType::EndGateway>;
+  case BlockEntityType::CommandBlock:
+    return &createSkeletonBlockEntity<BlockEntityType::CommandBlock>;
+  case BlockEntityType::Bed:
+    return &createSkeletonBlockEntity<BlockEntityType::Bed>;
+  case BlockEntityType::Conduit:
+    return &createSkeletonBlockEntity<BlockEntityType::Conduit>;
+  case BlockEntityType::Lectern:
+    return &createSkeletonBlockEntity<BlockEntityType::Lectern>;
+  case BlockEntityType::Bell:
+    return &createSkeletonBlockEntity<BlockEntityType::Bell>;
+  case BlockEntityType::Jigsaw:
+    return &createSkeletonBlockEntity<BlockEntityType::Jigsaw>;
+  case BlockEntityType::Campfire:
+    return &createSkeletonBlockEntity<BlockEntityType::Campfire>;
+  case BlockEntityType::Beehive:
+    return &createSkeletonBlockEntity<BlockEntityType::Beehive>;
+  case BlockEntityType::SculkSensor:
+    return &createSkeletonBlockEntity<BlockEntityType::SculkSensor>;
+  case BlockEntityType::CalibratedSculkSensor:
+    return &createSkeletonBlockEntity<BlockEntityType::CalibratedSculkSensor>;
+  case BlockEntityType::SculkCatalyst:
+    return &createSkeletonBlockEntity<BlockEntityType::SculkCatalyst>;
+  case BlockEntityType::SculkShrieker:
+    return &createSkeletonBlockEntity<BlockEntityType::SculkShrieker>;
+  case BlockEntityType::ChiseledBookshelf:
+    return &createSkeletonBlockEntity<BlockEntityType::ChiseledBookshelf>;
+  case BlockEntityType::Shelf:
+    return &createSkeletonBlockEntity<BlockEntityType::Shelf>;
+  case BlockEntityType::BrushableBlock:
+    return &createSkeletonBlockEntity<BlockEntityType::BrushableBlock>;
+  case BlockEntityType::DecoratedPot:
+    return &createSkeletonBlockEntity<BlockEntityType::DecoratedPot>;
+  case BlockEntityType::Crafter:
+    return &createSkeletonBlockEntity<BlockEntityType::Crafter>;
+  case BlockEntityType::TrialSpawner:
+    return &createSkeletonBlockEntity<BlockEntityType::TrialSpawner>;
+  case BlockEntityType::Vault:
+    return &createSkeletonBlockEntity<BlockEntityType::Vault>;
+  case BlockEntityType::TestBlock:
+    return &createSkeletonBlockEntity<BlockEntityType::TestBlock>;
+  case BlockEntityType::TestInstanceBlock:
+    return &createSkeletonBlockEntity<BlockEntityType::TestInstanceBlock>;
+  case BlockEntityType::CopperGolemStatue:
+    return &createSkeletonBlockEntity<BlockEntityType::CopperGolemStatue>;
+  default:
+    return nullptr;
+  }
+}
+
+void skeletonSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
+  const auto &skeleton = static_cast<const SkeletonBlockEntity &>(be);
+  const auto keys = blockEntityTypeDesc(be.type).knownNbtFields;
+  for (std::size_t i = 0; i < keys.size() && i < skeleton.fields.size(); ++i) {
+    if (skeleton.fields[i].type == 0)
+      continue; // 未读到的字段（等价于 Java 的 storeNullable 给了 null）。
+    setCompoundField(out, std::string(keys[i]), skeleton.fields[i]);
+  }
+}
+
+void skeletonLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
+  auto &skeleton = static_cast<SkeletonBlockEntity &>(be);
+  const auto keys = blockEntityTypeDesc(be.type).knownNbtFields;
+  skeleton.fields.assign(keys.size(), nbt::Tag{});
+  skeleton.known.assign(keys.size(), false);
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    if (const nbt::Tag *value = in.get(std::string(keys[i]))) {
+      skeleton.fields[i] = *value;
+      skeleton.known[i] = true;
+    }
+  }
+}
+
 bool noUpdateTag(const BlockEntity &, nbt::Tag &) { return false; }
 
 int zeroAnalogOutput(World &, Pos, const BlockState &, const BlockEntity &) {
@@ -617,12 +870,33 @@ constexpr BlockEntityTypeDesc makeFurnaceDesc(std::string_view id, int menuId,
   return d;
 }
 
+// Batch 4 骨架描述表条目工厂。`create` 由调用点显式传入，避免在这张 constexpr
+// 表里再做一次 type -> create 的映射。
+constexpr BlockEntityTypeDesc makeSkeletonDesc(
+    BlockEntityType type, std::string_view id,
+    std::span<const std::string_view> knownNbtFields) {
+  return {
+      .type = type,
+      .id = id,
+      .flags = 0,
+      .create = skeletonCreateFor(type),
+      .saveAdditional = &skeletonSaveAdditional,
+      .loadAdditional = &skeletonLoadAdditional,
+      .buildUpdateTag = nullptr,
+      .analogOutput = nullptr,
+      .notifyMutation = &defaultNotifyMutation,
+      .knownNbtFields = knownNbtFields,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Static descriptor table indexed by uint8_t(BlockEntityType)
 // ---------------------------------------------------------------------------
 constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                                        static_cast<std::size_t>(
                                            BlockEntityType::Count)>{
+    // 表下标必须等于 uint8_t(BlockEntityType)，否则 blockEntityTypeDesc() 会返回
+    // 错误类型的描述符（Batch 4 之前这张表就踩过这个坑）。条目按协议 ID 顺序排列。
     BlockEntityTypeDesc{
         .type = BlockEntityType::Unknown,
         .id = "",
@@ -631,6 +905,44 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
         .analogOutput = &zeroAnalogOutput,
         .notifyMutation = &defaultNotifyMutation,
     },
+    // 1 minecraft:furnace
+    makeFurnaceDesc<BlockEntityType::Furnace>("minecraft:furnace", 14,
+                                              "Furnace"),
+    // 2
+    makeContainerDesc(BlockEntityType::Chest, "minecraft:chest",
+                      &createSimpleBlockEntity<ChestBlockEntity, false>, 2, 5,
+                      "Chest", "Large Chest"),
+    // 3
+    makeContainerDesc(BlockEntityType::TrappedChest, "minecraft:trapped_chest",
+                      &createSimpleBlockEntity<ChestBlockEntity, true>, 2, 5,
+                      "Trapped Chest", "Large Chest",
+                      &trappedChestOnOpenCountChanged, &trappedChestPreRemove),
+    // 4
+    makeSkeletonDesc(BlockEntityType::EnderChest, "minecraft:ender_chest",
+                     kEnderChestNbtFields),
+    // 5
+    makeSkeletonDesc(BlockEntityType::Jukebox, "minecraft:jukebox",
+                     kJukeboxNbtFields),
+    // 6
+    makeContainerDesc(BlockEntityType::Dispenser, "minecraft:dispenser",
+                      &createSimpleBlockEntity<DispenserBlockEntity, false>, 6,
+                      6, "Dispenser", "Dispenser"),
+    // 7
+    makeContainerDesc(BlockEntityType::Dropper, "minecraft:dropper",
+                      &createSimpleBlockEntity<DispenserBlockEntity, true>, 6,
+                      6, "Dropper", "Dropper"),
+    // 8
+    makeSkeletonDesc(BlockEntityType::Sign, "minecraft:sign", kSignNbtFields),
+    // 9
+    makeSkeletonDesc(BlockEntityType::HangingSign, "minecraft:hanging_sign",
+                     kSignNbtFields),
+    // 10
+    makeSkeletonDesc(BlockEntityType::MobSpawner, "minecraft:mob_spawner",
+                     kSpawnerNbtFields),
+    // 11
+    makeSkeletonDesc(BlockEntityType::CreakingHeart,
+                     "minecraft:creaking_heart", kCreakingHeartNbtFields),
+    // 12
     BlockEntityTypeDesc{
         .type = BlockEntityType::Piston,
         .id = "minecraft:piston",
@@ -656,23 +968,27 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
         },
         .knownNbtFields = kPistonNbtFields,
     },
-    makeContainerDesc(BlockEntityType::Chest, "minecraft:chest",
-                      &createSimpleBlockEntity<ChestBlockEntity, false>, 2, 5,
-                      "Chest", "Large Chest"),
-    makeContainerDesc(BlockEntityType::TrappedChest, "minecraft:trapped_chest",
-                      &createSimpleBlockEntity<ChestBlockEntity, true>, 2, 5,
-                      "Trapped Chest", "Large Chest",
-                      &trappedChestOnOpenCountChanged, &trappedChestPreRemove),
-    makeContainerDesc(BlockEntityType::Barrel, "minecraft:barrel",
-                      &createSimpleBlockEntity<BarrelBlockEntity>, 2, 5,
-                      "Barrel", "Barrel", &barrelOnOpenCountChanged),
-    makeContainerDesc(BlockEntityType::Dispenser, "minecraft:dispenser",
-                      &createSimpleBlockEntity<DispenserBlockEntity, false>, 6,
-                      6, "Dispenser", "Dispenser"),
-    makeContainerDesc(BlockEntityType::Dropper, "minecraft:dropper",
-                      &createSimpleBlockEntity<DispenserBlockEntity, true>, 6,
-                      6, "Dropper", "Dropper"),
+    // 13
+    makeBrewingStandDesc(),
+    // 14
+    makeSkeletonDesc(BlockEntityType::EnchantingTable,
+                     "minecraft:enchanting_table", kEnchantingTableNbtFields),
+    // 15
+    makeSkeletonDesc(BlockEntityType::EndPortal, "minecraft:end_portal",
+                     kEndPortalNbtFields),
+    // 16
+    makeSkeletonDesc(BlockEntityType::Beacon, "minecraft:beacon",
+                     kBeaconNbtFields),
+    // 17
+    makeSkeletonDesc(BlockEntityType::Skull, "minecraft:skull",
+                     kSkullNbtFields),
+    // 18
+    makeSkeletonDesc(BlockEntityType::DaylightDetector,
+                     "minecraft:daylight_detector",
+                     kDaylightDetectorNbtFields),
+    // 19
     makeHopperDesc(),
+    // 20
     BlockEntityTypeDesc{
         .type = BlockEntityType::Comparator,
         .id = "minecraft:comparator",
@@ -691,27 +1007,255 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
         .notifyMutation = &defaultNotifyMutation,
         .knownNbtFields = kComparatorNbtFields,
     },
+    // 21
+    makeSkeletonDesc(BlockEntityType::Banner, "minecraft:banner",
+                     kBannerNbtFields),
+    // 22
+    makeSkeletonDesc(BlockEntityType::StructureBlock,
+                     "minecraft:structure_block", kStructureBlockNbtFields),
+    // 23
+    makeSkeletonDesc(BlockEntityType::EndGateway, "minecraft:end_gateway",
+                     kEndGatewayNbtFields),
+    // 24
+    makeSkeletonDesc(BlockEntityType::CommandBlock, "minecraft:command_block",
+                     kCommandBlockNbtFields),
+    // 25
     makeContainerDesc(BlockEntityType::ShulkerBox, "minecraft:shulker_box",
                       &createSimpleBlockEntity<ShulkerBoxBlockEntity>, 20, 20,
                       "Shulker Box", "Shulker Box", nullptr,
                       &shulkerBoxPreRemove),
-    makeBrewingStandDesc(),
-    makeFurnaceDesc<BlockEntityType::Furnace>("minecraft:furnace", 14,
-                                              "Furnace"),
+    // 26
+    makeSkeletonDesc(BlockEntityType::Bed, "minecraft:bed", kBedNbtFields),
+    // 27
+    makeSkeletonDesc(BlockEntityType::Conduit, "minecraft:conduit",
+                     kConduitNbtFields),
+    // 28
+    makeContainerDesc(BlockEntityType::Barrel, "minecraft:barrel",
+                      &createSimpleBlockEntity<BarrelBlockEntity>, 2, 5,
+                      "Barrel", "Barrel", &barrelOnOpenCountChanged),
+    // 29
+    makeFurnaceDesc<BlockEntityType::Smoker>("minecraft:smoker", 22, "Smoker"),
+    // 30
     makeFurnaceDesc<BlockEntityType::BlastFurnace>("minecraft:blast_furnace",
                                                    10, "Blast Furnace"),
-    makeFurnaceDesc<BlockEntityType::Smoker>("minecraft:smoker", 22, "Smoker"),
+    // 31
+    makeSkeletonDesc(BlockEntityType::Lectern, "minecraft:lectern",
+                     kLecternNbtFields),
+    // 32
+    makeSkeletonDesc(BlockEntityType::Bell, "minecraft:bell", kBellNbtFields),
+    // 33
+    makeSkeletonDesc(BlockEntityType::Jigsaw, "minecraft:jigsaw",
+                     kJigsawNbtFields),
+    // 34
+    makeSkeletonDesc(BlockEntityType::Campfire, "minecraft:campfire",
+                     kCampfireNbtFields),
+    // 35
+    makeSkeletonDesc(BlockEntityType::Beehive, "minecraft:beehive",
+                     kBeehiveNbtFields),
+    // 36
+    makeSkeletonDesc(BlockEntityType::SculkSensor, "minecraft:sculk_sensor",
+                     kSculkSensorNbtFields),
+    // 37
+    makeSkeletonDesc(BlockEntityType::CalibratedSculkSensor,
+                     "minecraft:calibrated_sculk_sensor",
+                     kSculkSensorNbtFields),
+    // 38
+    makeSkeletonDesc(BlockEntityType::SculkCatalyst,
+                     "minecraft:sculk_catalyst", kSculkCatalystNbtFields),
+    // 39
+    makeSkeletonDesc(BlockEntityType::SculkShrieker,
+                     "minecraft:sculk_shrieker", kSculkShriekerNbtFields),
+    // 40
+    makeSkeletonDesc(BlockEntityType::ChiseledBookshelf,
+                     "minecraft:chiseled_bookshelf",
+                     kChiseledBookshelfNbtFields),
+    // 41
+    makeSkeletonDesc(BlockEntityType::Shelf, "minecraft:shelf",
+                     kShelfNbtFields),
+    // 42
+    makeSkeletonDesc(BlockEntityType::BrushableBlock,
+                     "minecraft:brushable_block", kBrushableNbtFields),
+    // 43
+    makeSkeletonDesc(BlockEntityType::DecoratedPot, "minecraft:decorated_pot",
+                     kDecoratedPotNbtFields),
+    // 44
+    makeSkeletonDesc(BlockEntityType::Crafter, "minecraft:crafter",
+                     kCrafterNbtFields),
+    // 45
+    makeSkeletonDesc(BlockEntityType::TrialSpawner,
+                     "minecraft:trial_spawner", kTrialSpawnerNbtFields),
+    // 46
+    makeSkeletonDesc(BlockEntityType::Vault, "minecraft:vault",
+                     kVaultNbtFields),
+    // 47
+    makeSkeletonDesc(BlockEntityType::TestBlock, "minecraft:test_block",
+                     kTestBlockNbtFields),
+    // 48
+    makeSkeletonDesc(BlockEntityType::TestInstanceBlock,
+                     "minecraft:test_instance_block",
+                     kTestInstanceBlockFields),
+    // 49
+    makeSkeletonDesc(BlockEntityType::CopperGolemStatue,
+                     "minecraft:copper_golem_statue",
+                     kCopperGolemStatueNbtFields),
 };
 
+// 编译期校验：表下标与 `BlockEntityType` 严格对齐。
+// `blockEntityTypeDesc()` 直接用下标访问，一旦错位就会静默返回别的类型的描述符
+// （既有 13 种 BE 的行为会跟着变），所以这里逐个静态断言。
+namespace {
+template <std::size_t I> constexpr bool descTypeMatches() noexcept {
+  return kTypeDescs[I].type == static_cast<BlockEntityType>(I);
+}
+template <std::size_t... I>
+constexpr bool allDescTypesMatch(std::index_sequence<I...>) noexcept {
+  return (descTypeMatches<I>() && ...);
+}
+constexpr bool kDescTableAligned =
+    allDescTypesMatch(std::make_index_sequence<kTypeDescs.size()>{});
+static_assert(kDescTableAligned,
+              "kTypeDescs index must equal uint8_t(BlockEntityType)");
+} // namespace
 } // namespace
 
 namespace detail {
+namespace {
+
+// 按方块的类别位掩码 / 命名约定把 201 个 `has_block_entity` 方块归到 49 种类型。
+// 每个分支都对应 `BlockEntityType.java` 里 `register("id", ..., Blocks.A, Blocks.B, ...)`
+// 的实参列表（见 docs/batch4-block-entity-registry.md 的逐条对照表）。
+constexpr std::string_view kCopperChestPrefix = "minecraft:copper_chest";
+constexpr std::string_view kShelfSuffix = "_shelf";
+constexpr std::string_view kBannerSuffix = "_banner";
+constexpr std::string_view kSignSuffix = "_sign";
+constexpr std::string_view kHangingSignSuffix = "_hanging_sign";
+constexpr std::string_view kWallSignSuffix = "_wall_sign";
+constexpr std::string_view kWallHangingSignSuffix = "_wall_hanging_sign";
+constexpr std::string_view kSkullSuffix = "_skull";
+constexpr std::string_view kHeadSuffix = "_head";
+constexpr std::string_view kStatueSuffix = "_copper_golem_statue";
+constexpr std::string_view kCommandBlockSuffix = "_command_block";
+
+bool endsWith(std::string_view value, std::string_view suffix) noexcept {
+  return value.size() >= suffix.size() &&
+         value.substr(value.size() - suffix.size()) == suffix;
+}
+
+bool isCopperChestName(std::string_view name) noexcept {
+  // `BlockEntityType.CHEST` 的实参是 CHEST 与 8 个铜箱子；铜箱子的命名不统一
+  // （`copper_chest` / `waxed_oxidized_copper_chest`），因此按后缀匹配，
+  // 不能按前缀匹配（前缀会是 `minecraft:copper_chest` 只在未氧化时成立）。
+  return endsWith(name, std::string_view("copper_chest"));
+}
+
+BlockEntityType blockEntityTypeByName(std::string_view name) noexcept {
+  // --- 1. 由既有 BlockClassFlag 精确判定的族（顺序与 Batch 4 之前保持一致）------
+  // 这些分支留在 `bindBlockEntityType` 主体里做指针比较，见下。
+
+  // --- 2. 名称族 -----------------------------------------------------------
+  // 告示牌：24 个 standing/wall `*_sign`；必须排除 `*_hanging_sign` / `*_wall_hanging_sign`。
+  if (endsWith(name, kWallHangingSignSuffix) ||
+      endsWith(name, kHangingSignSuffix))
+    return BlockEntityType::HangingSign;
+  if (endsWith(name, kWallSignSuffix) || endsWith(name, kSignSuffix))
+    return BlockEntityType::Sign;
+  // 旗帜：32 个 `*_banner` / `*_wall_banner`，同属 BannerBlockEntity。
+  if (endsWith(name, kBannerSuffix))
+    return BlockEntityType::Banner;
+  // 头颅：6 种 `*_skull` + 6 种 `*_head`，含各自的 wall 变体，共 14 个。
+  if (endsWith(name, kSkullSuffix) || endsWith(name, kHeadSuffix))
+    return BlockEntityType::Skull;
+  // 书架：12 个 `<wood>_shelf`。
+  if (endsWith(name, kShelfSuffix))
+    return BlockEntityType::Shelf;
+  // 铜傀儡雕像：8 个氧化/打蜡变体（`copper_golem_statue` 与 7 个变体）。
+  // 同命令方块：未氧化的那个名字没有前导下划线。
+  if (name == "minecraft:copper_golem_statue" || endsWith(name, kStatueSuffix))
+    return BlockEntityType::CopperGolemStatue;
+  // 命令方块：`command_block` / `chain_command_block` / `repeating_command_block`。
+  // 注意 `minecraft:command_block` 只有 `command_block` 后缀（前面没有下划线），
+  // 因此必须同时匹配无前缀形式，否则漏掉正牌命令方块。
+  if (name == "minecraft:command_block" || endsWith(name, kCommandBlockSuffix))
+    return BlockEntityType::CommandBlock;
+
+  // --- 3. 单例 -------------------------------------------------------------
+  if (name == "minecraft:spawner")
+    return BlockEntityType::MobSpawner;
+  if (name == "minecraft:creaking_heart")
+    return BlockEntityType::CreakingHeart;
+  if (name == "minecraft:jukebox")
+    return BlockEntityType::Jukebox;
+  if (name == "minecraft:enchanting_table")
+    return BlockEntityType::EnchantingTable;
+  if (name == "minecraft:end_portal")
+    return BlockEntityType::EndPortal;
+  if (name == "minecraft:end_gateway")
+    return BlockEntityType::EndGateway;
+  if (name == "minecraft:beacon")
+    return BlockEntityType::Beacon;
+  if (name == "minecraft:daylight_detector")
+    return BlockEntityType::DaylightDetector;
+  if (name == "minecraft:structure_block")
+    return BlockEntityType::StructureBlock;
+  if (name == "minecraft:jigsaw")
+    return BlockEntityType::Jigsaw;
+  if (name == "minecraft:campfire" || name == "minecraft:soul_campfire")
+    return BlockEntityType::Campfire;
+  if (name == "minecraft:bee_nest" || name == "minecraft:beehive")
+    return BlockEntityType::Beehive;
+  if (name == "minecraft:sculk_sensor")
+    return BlockEntityType::SculkSensor;
+  if (name == "minecraft:calibrated_sculk_sensor")
+    return BlockEntityType::CalibratedSculkSensor;
+  if (name == "minecraft:sculk_catalyst")
+    return BlockEntityType::SculkCatalyst;
+  if (name == "minecraft:sculk_shrieker")
+    return BlockEntityType::SculkShrieker;
+  if (name == "minecraft:chiseled_bookshelf")
+    return BlockEntityType::ChiseledBookshelf;
+  if (name == "minecraft:suspicious_sand" ||
+      name == "minecraft:suspicious_gravel")
+    return BlockEntityType::BrushableBlock;
+  if (name == "minecraft:decorated_pot")
+    return BlockEntityType::DecoratedPot;
+  if (name == "minecraft:crafter")
+    return BlockEntityType::Crafter;
+  if (name == "minecraft:trial_spawner")
+    return BlockEntityType::TrialSpawner;
+  if (name == "minecraft:vault")
+    return BlockEntityType::Vault;
+  if (name == "minecraft:test_block")
+    return BlockEntityType::TestBlock;
+  if (name == "minecraft:test_instance_block")
+    return BlockEntityType::TestInstanceBlock;
+  if (name == "minecraft:lectern")
+    return BlockEntityType::Lectern;
+  if (name == "minecraft:bell")
+    return BlockEntityType::Bell;
+  if (name == "minecraft:conduit")
+    return BlockEntityType::Conduit;
+  if (name == "minecraft:ender_chest")
+    return BlockEntityType::EnderChest;
+  // 床：16 种颜色，`<color>_bed`。`BlockClassFlag::Bed` 已经覆盖，这里不重复。
+  return BlockEntityType::Unknown;
+}
+
+} // namespace
+
 void bindBlockEntityType(Block &block) {
+  const std::string_view name = block.name();
+  // 顺序说明：先用指针/类别位掩码处理既有的 13 种（它们的行为必须一个字节都不变），
+  // 再用名称族补上 36 种新类型。任何分支冲突都会先命中既有类型，因此既有方块
+  // 的映射与 Batch 4 之前完全一致。
   if (&block == &Blocks::MOVING_PISTON)
     block.blockEntityType_ = BlockEntityType::Piston;
   else if (&block == &Blocks::TRAPPED_CHEST)
     block.blockEntityType_ = BlockEntityType::TrappedChest;
-  else if (block.isChest())
+  // 末影箱在 26.1 里也带 `BlockClassFlag::Chest`（它是 `ChestBlock` 的子类体系），
+  // 必须在 `isChest()` 之前判定，否则会被错标成 `BlockEntityType::Chest`。
+  else if (&block == &Blocks::ENDER_CHEST)
+    block.blockEntityType_ = BlockEntityType::EnderChest;
+  else if (block.isChest() || isCopperChestName(name))
     block.blockEntityType_ = BlockEntityType::Chest;
   else if (&block == &Blocks::BARREL)
     block.blockEntityType_ = BlockEntityType::Barrel;
@@ -733,8 +1277,10 @@ void bindBlockEntityType(Block &block) {
     block.blockEntityType_ = BlockEntityType::BlastFurnace;
   else if (&block == &Blocks::SMOKER)
     block.blockEntityType_ = BlockEntityType::Smoker;
+  else if (block.isBed())
+    block.blockEntityType_ = BlockEntityType::Bed;
   else
-    block.blockEntityType_ = BlockEntityType::Unknown;
+    block.blockEntityType_ = blockEntityTypeByName(name);
 }
 } // namespace detail
 
@@ -757,6 +1303,70 @@ BlockEntityType blockEntityTypeById(std::string_view id) noexcept {
       return kTypeDescs[i].type;
   }
   return BlockEntityType::Unknown;
+}
+
+bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
+  switch (t) {
+  case BlockEntityType::Sign:
+  case BlockEntityType::HangingSign:
+  case BlockEntityType::MobSpawner:
+  case BlockEntityType::CreakingHeart:
+  case BlockEntityType::EnderChest:
+  case BlockEntityType::Jukebox:
+  case BlockEntityType::EnchantingTable:
+  case BlockEntityType::EndPortal:
+  case BlockEntityType::Beacon:
+  case BlockEntityType::Skull:
+  case BlockEntityType::DaylightDetector:
+  case BlockEntityType::Banner:
+  case BlockEntityType::StructureBlock:
+  case BlockEntityType::EndGateway:
+  case BlockEntityType::CommandBlock:
+  case BlockEntityType::Bed:
+  case BlockEntityType::Conduit:
+  case BlockEntityType::Lectern:
+  case BlockEntityType::Bell:
+  case BlockEntityType::Jigsaw:
+  case BlockEntityType::Campfire:
+  case BlockEntityType::Beehive:
+  case BlockEntityType::SculkSensor:
+  case BlockEntityType::CalibratedSculkSensor:
+  case BlockEntityType::SculkCatalyst:
+  case BlockEntityType::SculkShrieker:
+  case BlockEntityType::ChiseledBookshelf:
+  case BlockEntityType::Shelf:
+  case BlockEntityType::BrushableBlock:
+  case BlockEntityType::DecoratedPot:
+  case BlockEntityType::Crafter:
+  case BlockEntityType::TrialSpawner:
+  case BlockEntityType::Vault:
+  case BlockEntityType::TestBlock:
+  case BlockEntityType::TestInstanceBlock:
+  case BlockEntityType::CopperGolemStatue:
+    return true;
+  default:
+    return false;
+  }
+}
+
+const nbt::Tag *skeletonBlockEntityField(const BlockEntity &be,
+                                         std::string_view key) noexcept {
+  if (!SkeletonBlockEntity::isSkeletonType(be.type))
+    return nullptr;
+  const auto &skeleton = static_cast<const SkeletonBlockEntity &>(be);
+  const auto keys = blockEntityTypeDesc(be.type).knownNbtFields;
+  for (std::size_t i = 0; i < keys.size() && i < skeleton.fields.size(); ++i) {
+    if (keys[i] == key)
+      return skeleton.field(i);
+  }
+  return nullptr;
+}
+
+void SkeletonBlockEntity::setField(std::size_t index, nbt::Tag value) {
+  if (index >= fields.size())
+    return;
+  fields[index] = std::move(value);
+  known[index] = fields[index].type != 0;
 }
 
 BlockEntityType blockEntityTypeForBlock(const BlockState &state) noexcept {

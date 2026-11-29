@@ -2711,8 +2711,11 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
   frontText.type = 10;
   add(frontText, "messages", list(8, {string("Keep Me"), string("Intact")}));
   add(signRaw, "front_text", std::move(frontText));
-  auto initSign = std::make_shared<UnknownBlockEntity>(
-      signPos, "minecraft:sign", signRaw);
+  // Batch 4：sign 已是注册类型。构造时直接按骨架 BE 的加载路径建立，
+  // 保证写盘的 NBT 与 `loadBlockEntityFromNbt` 读回的内容一致。
+  auto initSign = blockEntityCast<SkeletonBlockEntity>(
+      loadBlockEntityFromNbt(signRaw, Blocks::OAK_SIGN.defaultState()));
+  require(initSign != nullptr, "sign skeleton BE constructed from NBT");
 
   std::string beErr;
   require(patchBlockEntities(
@@ -2744,7 +2747,7 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
     auto loadedChest = world.getBlockEntity<ChestBlockEntity>(chestPos);
     auto loadedHopper = world.getBlockEntity<HopperBlockEntity>(hopperPos);
     auto loadedComp = world.getBlockEntity<ComparatorBlockEntity>(compPos);
-    auto loadedSign = world.getBlockEntity<UnknownBlockEntity>(signPos);
+    auto loadedSign = world.getBlockEntity<SkeletonBlockEntity>(signPos);
     require(loadedChest && loadedChest->getItem(0).count == 4 &&
                 loadedChest->extraNbt &&
                 loadedChest->extraNbt->get("CustomName") &&
@@ -2756,10 +2759,10 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
             "initial hopper items + TransferCooldown restored");
     require(loadedComp && loadedComp->outputSignal == 5,
             "initial comparator OutputSignal restored");
-    require(loadedSign && loadedSign->rawId == "minecraft:sign" &&
-                loadedSign->rawNbt.get("is_waxed") &&
-                loadedSign->rawNbt.get("is_waxed")->number == 1,
-            "initial unknown sign NBT restored");
+    require(loadedSign && loadedSign->type == BlockEntityType::Sign &&
+                skeletonBlockEntityField(*loadedSign, "is_waxed") &&
+                skeletonBlockEntityField(*loadedSign, "is_waxed")->number == 1,
+            "initial sign NBT restored");
 
     // Verify dirty tracking on ContainerBlockEntity::setChanged and setComparatorOutput.
     const auto dirty0 = manager.lifecycleStatus(center)->dirtyVersion;
@@ -2794,7 +2797,7 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
     auto reloadedChest = world.getBlockEntity<ChestBlockEntity>(chestPos);
     auto reloadedHopper = world.getBlockEntity<HopperBlockEntity>(hopperPos);
     auto reloadedComp = world.getBlockEntity<ComparatorBlockEntity>(compPos);
-    auto reloadedSign = world.getBlockEntity<UnknownBlockEntity>(signPos);
+    auto reloadedSign = world.getBlockEntity<SkeletonBlockEntity>(signPos);
     require(reloadedChest && reloadedChest->getItem(0).count == 4 &&
                 reloadedChest->getItem(1).id() == "minecraft:diamond" &&
                 reloadedChest->getItem(1).count == 9 &&
@@ -2809,15 +2812,15 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
             "reloaded hopper preserves items and cooldown");
     require(reloadedComp && reloadedComp->outputSignal == 11,
             "reloaded comparator preserves modified OutputSignal");
-    require(reloadedSign && reloadedSign->rawId == "minecraft:sign" &&
-                reloadedSign->rawNbt.get("is_waxed") &&
-                reloadedSign->rawNbt.get("is_waxed")->number == 1 &&
-                reloadedSign->rawNbt.get("front_text") &&
-                reloadedSign->rawNbt.get("front_text")
+    require(reloadedSign && reloadedSign->type == BlockEntityType::Sign &&
+                skeletonBlockEntityField(*reloadedSign, "is_waxed") &&
+                skeletonBlockEntityField(*reloadedSign, "is_waxed")->number == 1 &&
+                skeletonBlockEntityField(*reloadedSign, "front_text") &&
+                skeletonBlockEntityField(*reloadedSign, "front_text")
                         ->get("messages")
                         ->list[0]
                         .text == "Keep Me",
-            "reloaded unknown sign preserves nested NBT");
+            "reloaded sign preserves nested NBT");
 
     // Advance server ticks: restored hopper ticker must transfer items into chest!
     for (int t = 0; t < 10; ++t)

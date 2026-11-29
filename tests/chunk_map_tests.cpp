@@ -210,11 +210,12 @@ void testProtoPendingBlockEntitiesPromotion() {
   require(promotedComp && promotedComp->outputSignal == 9,
           "promoted WorldChunk preserves comparator OutputSignal");
 
-  auto promotedSpawner = world.getBlockEntity<UnknownBlockEntity>(spawnerPos);
-  require(promotedSpawner && promotedSpawner->rawId == "minecraft:mob_spawner" &&
-              promotedSpawner->rawNbt.get("Delay") &&
-              promotedSpawner->rawNbt.get("Delay")->number == 42,
-          "promoted WorldChunk preserves unknown mob_spawner NBT");
+  auto promotedSpawner = world.getBlockEntity<SkeletonBlockEntity>(spawnerPos);
+  require(promotedSpawner &&
+              promotedSpawner->type == BlockEntityType::MobSpawner &&
+              skeletonBlockEntityField(*promotedSpawner, "Delay") &&
+              skeletonBlockEntityField(*promotedSpawner, "Delay")->number == 42,
+          "promoted WorldChunk preserves mob_spawner NBT");
 
   require(world.getBlockEntity(outOfChunkPos) == nullptr,
           "out-of-chunk pendingBlockEntity was not installed");
