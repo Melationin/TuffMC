@@ -7,6 +7,7 @@
     <img src="https://img.shields.io/badge/Minecraft-26.1%20(Protocol%20775)-5a6360?style=flat-square" alt="Minecraft 26.1">
     <img src="https://img.shields.io/badge/C%2B%2B-20-d97742?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20">
     <img src="https://img.shields.io/badge/CTest-102%20passing-2ea043?style=flat-square" alt="CTest 102 passing">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-LGPL--3.0-blue?style=flat-square" alt="LGPL-3.0 License"></a>
     <a href="https://melationin.github.io/TuffMC-Website/"><img src="https://img.shields.io/badge/Website-TuffMC-9d6bff?style=flat-square" alt="TuffMC Website"></a>
   </p>
 
@@ -146,5 +147,9 @@ ctest --test-dir build-jemalloc -C Release --output-on-failure
 TuffMC 在高性能区块/爆炸/状态表布局与并行架构设计上参考了以下优秀开源项目的思路：
 
 - [Lithium](https://github.com/CaffeineMC/lithium) · [SteelMC](https://github.com/Steel-Foundation/SteelMC) · [C2ME](https://github.com/RelativityMC/C2ME-fabric) · [ScalableLux](https://github.com/RelativityMC/ScalableLux)
+
+## 许可证（License）
+
+本项目采用 **GNU Lesser General Public License v3.0（LGPL-3.0）** 开源，详见 [LICENSE](LICENSE)。
 
 > Minecraft 是 Mojang AB / Microsoft 的注册商标；TuffMC 为独立开源项目，与 Mojang AB 或 Microsoft 无隶属或授权关系。
