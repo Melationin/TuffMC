@@ -9,6 +9,7 @@
 
 #include "parallel_hashmap/phmap.h"
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <span>
@@ -144,6 +145,31 @@ inline BlockState applyStandardWaterlogging(const World &world, Pos target,
   return state;
 }
 
+inline std::array<Direction, 6>
+orderedPlacementDirections(const BlockPlaceContext &ctx) {
+  auto directions = lookingDirections(ctx.playerYaw, ctx.playerPitch);
+  if (ctx.targetPos != ctx.clickedPos) {
+    auto it = std::find(directions.begin(), directions.end(),
+                        opposite(ctx.clickedFace));
+    if (it != directions.end())
+      std::rotate(directions.begin(), it, it + 1);
+  }
+  return directions;
+}
+
+inline bool isTopHalfPlacement(const BlockPlaceContext &ctx) noexcept {
+  return ctx.clickedFace == Direction::Down ||
+         (ctx.clickedFace != Direction::Up && ctx.hitY > 0.5);
+}
+
+inline std::optional<BlockState>
+neighborShapeInitGetStateForPlacement(World &world, const Block &block,
+                                      const BlockPlaceContext &ctx) {
+  BlockState state =
+      world.updateFromNeighbourShapes(ctx.targetPos, block.defaultState());
+  return applyStandardWaterlogging(world, ctx.targetPos, state);
+}
+
 // 对应 `Level.destroyBlock(pos, drop)` 的方块侧子集：按 `drop` 决定是否走战利品
 // 表，然后写回该位置所属流体的遗留方块（`Level.java:276-300`）。
 inline void destroyBlockWithFluidFallback(World &world, Pos pos, bool drop) {
@@ -204,5 +230,18 @@ void bindPlantAndFloraInteractions(Block &block, BlockInteractionBehaviours &i);
 void bindGrowingPlantBehaviours(Block &block, BlockBehaviours &b);
 void bindGrowingPlantRandomTick(Block &block, BlockBehaviours &b);
 void bindGrowingPlantInteractions(Block &block, BlockInteractionBehaviours &i);
+
+// Phase B 家族绑定入口：
+void bindAquaticBlockBehaviours(Block &block, BlockBehaviours &b);
+void bindAquaticRandomTick(Block &block, BlockBehaviours &b);
+void bindAquaticInteractions(Block &block, BlockInteractionBehaviours &i);
+
+void bindBuildingBlockBehaviours(Block &block, BlockBehaviours &b);
+void bindBuildingInteractions(Block &block, BlockInteractionBehaviours &i);
+
+void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b);
+void bindMechanismAndMiscRandomTick(Block &block, BlockBehaviours &b);
+void bindMechanismAndMiscInteractions(Block &block,
+                                      BlockInteractionBehaviours &i);
 
 } // namespace redstone::detail

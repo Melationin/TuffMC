@@ -594,7 +594,7 @@ void bindPlantAndFloraInteractions(Block &block,
         ib.isBonemealSuccess = &alwaysBonemealSuccess;
       };
 
-  static constexpr std::array<BlockInteractionEntry, 28> kEntries{{
+  static constexpr std::array<BlockInteractionEntry, 30> kEntries{{
       {&Blocks::MANGROVE_PROPAGULE,
        [](Block &, BlockInteractionBehaviours &ib) {
          // `MangrovePropaguleBlock` 只覆写 `performBonemeal`，判定沿用 `SaplingBlock`。
@@ -651,7 +651,19 @@ void bindPlantAndFloraInteractions(Block &block,
       {&Blocks::WARPED_FUNGUS, kBindFungus},
       {&Blocks::CRIMSON_NYLIUM, kBindAboveAir},
       {&Blocks::WARPED_NYLIUM, kBindAboveAir},
-      {&Blocks::GRASS_BLOCK, kBindAboveAir},
+      {&Blocks::GRASS_BLOCK,
+       [](Block &b, BlockInteractionBehaviours &ib) {
+         kBindAboveAir(b, ib);
+         ib.getStateForPlacement = &neighborShapeInitGetStateForPlacement;
+       }},
+      {&Blocks::MYCELIUM,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.getStateForPlacement = &neighborShapeInitGetStateForPlacement;
+       }},
+      {&Blocks::PODZOL,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.getStateForPlacement = &neighborShapeInitGetStateForPlacement;
+       }},
       {&Blocks::MOSS_BLOCK, kBindFeaturePlacer},
       {&Blocks::PALE_MOSS_BLOCK, kBindFeaturePlacer},
   }};
