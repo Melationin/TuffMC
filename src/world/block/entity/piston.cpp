@@ -77,9 +77,11 @@ std::optional<Pos> pairedBlockPartner(const BlockState &s, Pos pos) {
   // 高植物（`DoublePlantBlock` 等）：同样的 upper/lower 结构，无其它配对属性。
   if (s.hasProperty("half") && !s.hasProperty("hinge") &&
       !s.hasProperty("facing") && !s.hasProperty("part")) {
-    const bool isUpper = s.getView("half", "lower") == "upper";
-    return isUpper ? pos.relative(Direction::Down)
-                   : pos.relative(Direction::Up);
+    const std::string_view halfVal = s.getView("half");
+    if (halfVal == "upper")
+      return pos.relative(Direction::Down);
+    if (halfVal == "lower")
+      return pos.relative(Direction::Up);
   }
   return std::nullopt;
 }

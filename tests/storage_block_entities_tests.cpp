@@ -1606,6 +1606,323 @@ void testAutoEnsureOnPlace() {
   }
 }
 
+// ===========================================================================
+// 13. 回归验证：无 BE 模拟输出判空、consumeHeldItem、负 Y 陶罐、components 往返与原版唱片/书兜底
+// ===========================================================================
+void testNullBlockEntityAnalogOutputSafe() {
+  World world;
+  world.loadChunk(0, 0);
+
+  const Pos lecternPos{2, 64, 2};
+  const Pos jukeboxPos{4, 64, 2};
+  const Pos bookshelfPos{6, 64, 2};
+  const Pos potPos{8, 64, 2};
+
+  world.rawSetBlock(lecternPos,
+                    Blocks::LECTERN.defaultState().with(PropertyKind::HasBook,
+                                                        std::uint8_t{1}));
+  world.rawSetBlock(jukeboxPos,
+                    Blocks::JUKEBOX.defaultState().with(PropertyKind::HasRecord,
+                                                        std::uint8_t{1}));
+  world.rawSetBlock(bookshelfPos, Blocks::CHISELED_BOOKSHELF.defaultState());
+  world.rawSetBlock(potPos, Blocks::DECORATED_POT.defaultState());
+
+  for (Pos p : {lecternPos, jukeboxPos, bookshelfPos, potPos}) {
+    assert(world.getBlockEntity(p) == nullptr);
+    const BlockState st = world.getBlock(p);
+    assert(st.block().getAnalogOutputSignal(world, p, st, Direction::North) ==
+           0);
+  }
+}
+
+void testStorageUseItemOnConsumptionFlags() {
+  World world;
+  world.loadChunk(0, 0);
+
+  // Sign: 成功时消耗，失败/幂等时不消耗。
+  {
+    const Pos pos{1, 65, 1};
+    world.setBlock(pos, Blocks::OAK_SIGN.defaultState(), 3);
+    auto sign = world.getBlockEntity<SignBlockEntity>(pos);
+    assert(sign != nullptr);
+    sign->frontText.setLiteralMessages({"Hello", "", "", ""});
+
+    bool consumed = false;
+    ItemStack dye = itemStack(Items::RED_DYE, 2);
+    BlockUseContext ctx;
+    ctx.playerYaw = 180.0f;
+    ctx.heldItem = &dye;
+    ctx.consumeHeldItem = &consumed;
+    assert(world.getBlock(pos).block().useItemOn(world, pos,
+                                                  world.getBlock(pos), ctx));
+    assert(consumed);
+
+    // 同色再染一次失败 -> 不消耗。
+    consumed = false;
+    assert(!world.getBlock(pos).block().useItemOn(world, pos,
+                                                   world.getBlock(pos), ctx));
+    assert(!consumed);
+
+    // 涂蜡成功 -> 消耗；涂蜡后再染失败 -> 不消耗。
+    ItemStack wax = itemStack(Items::HONEYCOMB, 2);
+    ctx.heldItem = &wax;
+    consumed = false;
+    assert(world.getBlock(pos).block().useItemOn(world, pos,
+                                                  world.getBlock(pos), ctx));
+    assert(consumed);
+
+    ItemStack blueDye = itemStack(Items::BLUE_DYE, 1);
+    ctx.heldItem = &blueDye;
+    consumed = false;
+    assert(!world.getBlock(pos).block().useItemOn(world, pos,
+                                                   world.getBlock(pos), ctx));
+    assert(!consumed);
+  }
+
+  // Jukebox: 首次插入消耗，已有唱片/非唱片不消耗。
+  {
+    const Pos pos{3, 65, 1};
+    world.setBlock(pos, Blocks::JUKEBOX.defaultState(), 3);
+    ItemStack disc = itemStack(Items::MUSIC_DISC_CAT, 1);
+    bool consumed = false;
+    BlockUseContext ctx;
+    ctx.heldItem = &disc;
+    ctx.consumeHeldItem = &consumed;
+    assert(world.getBlock(pos).block().useItemOn(world, pos,
+                                                  world.getBlock(pos), ctx));
+    assert(consumed);
+
+    consumed = false;
+    assert(!world.getBlock(pos).block().useItemOn(world, pos,
+                                                   world.getBlock(pos), ctx));
+    assert(!consumed);
+  }
+
+  // Lectern: 插入消耗，已有书不消耗。
+  {
+    const Pos pos{5, 65, 1};
+    world.setBlock(pos, Blocks::LECTERN.defaultState(), 3);
+    ItemStack book = itemStack(Items::WRITABLE_BOOK, 1);
+    bool consumed = false;
+    BlockUseContext ctx;
+    ctx.heldItem = &book;
+    ctx.consumeHeldItem = &consumed;
+    assert(world.getBlock(pos).block().useItemOn(world, pos,
+                                                  world.getBlock(pos), ctx));
+    assert(consumed);
+
+    consumed = false;
+    assert(!world.getBlock(pos).block().useItemOn(world, pos,
+                                                   world.getBlock(pos), ctx));
+    assert(!consumed);
+  }
+
+  // ChiseledBookshelf: 放入消耗，错面/满格不消耗。
+  {
+    const Pos pos{7, 65, 1};
+    world.setBlock(pos,
+                   Blocks::CHISELED_BOOKSHELF.defaultState().with("facing",
+                                                                  "south"),
+                   3);
+    ItemStack book = itemStack(Items::BOOK, 4);
+    bool consumed = false;
+    BlockUseContext ctx;
+    ctx.clickedFace = Direction::South;
+    ctx.hitX = 0.1;
+    ctx.hitY = 0.9;
+    ctx.heldItem = &book;
+    ctx.consumeHeldItem = &consumed;
+    assert(world.getBlock(pos).block().useItemOn(world, pos,
+                                                  world.getBlock(pos), ctx));
+    assert(consumed);
+
+    consumed = false;
+    assert(!world.getBlock(pos).block().useItemOn(world, pos,
+                                                   world.getBlock(pos), ctx));
+    assert(!consumed);
+  }
+
+  // DecoratedPot: 放入消耗，不同物品拒绝且不消耗。
+  {
+    const Pos pos{9, 65, 1};
+    world.setBlock(pos, Blocks::DECORATED_POT.defaultState(), 3);
+    ItemStack stone = itemStack(Items::STONE, 5);
+    bool consumed = false;
+    BlockUseContext ctx;
+    ctx.heldItem = &stone;
+    ctx.consumeHeldItem = &consumed;
+    assert(world.getBlock(pos).block().useItemOn(world, pos,
+                                                  world.getBlock(pos), ctx));
+    assert(consumed);
+
+    ItemStack dirt = itemStack(Items::DIRT, 1);
+    ctx.heldItem = &dirt;
+    consumed = false;
+    assert(!world.getBlock(pos).block().useItemOn(world, pos,
+                                                   world.getBlock(pos), ctx));
+    assert(!consumed);
+  }
+
+  // Shelf: 持物交换消耗；空手取物不消耗；通电 TODO 路径不消耗。
+  {
+    const Pos pos{11, 65, 1};
+    world.setBlock(pos, Blocks::OAK_SHELF.defaultState().with("facing", "south"),
+                   3);
+    ItemStack stick = itemStack(Items::STICK, 4);
+    bool consumed = false;
+    BlockUseContext ctx;
+    ctx.clickedFace = Direction::South;
+    ctx.hitX = 0.1;
+    ctx.hitY = 0.5;
+    ctx.heldItem = &stick;
+    ctx.consumeHeldItem = &consumed;
+    assert(world.getBlock(pos).block().useItemOn(world, pos,
+                                                  world.getBlock(pos), ctx));
+    assert(consumed);
+
+    // 空手点击取下：consumeHeldItem 保持 false。
+    ctx.heldItem = nullptr;
+    consumed = false;
+    assert(world.getBlock(pos).block().useItemOn(world, pos,
+                                                  world.getBlock(pos), ctx));
+    assert(!consumed);
+
+    // 通电状态：返回 true 但尚未实现整排交换，不能消耗物品。
+    world.setBlock(pos,
+                   Blocks::OAK_SHELF.defaultState()
+                       .with("facing", "south")
+                       .with(PropertyKind::Powered, std::uint8_t{1}),
+                   3);
+    ctx.heldItem = &stick;
+    consumed = false;
+    assert(world.getBlock(pos).block().useItemOn(world, pos,
+                                                  world.getBlock(pos), ctx));
+    assert(!consumed);
+  }
+}
+
+void testDecoratedPotNegativeY() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos negPos{2, -32, 2};
+  world.setBlock(negPos, Blocks::DECORATED_POT.defaultState(), 3);
+  BlockUseContext emptyCtx;
+  assert(world.getBlock(negPos).block().useWithoutItem(
+      world, negPos, world.getBlock(negPos), emptyCtx));
+
+  ItemStack stone = itemStack(Items::STONE, 1);
+  bool consumed = false;
+  BlockUseContext itemCtx;
+  itemCtx.heldItem = &stone;
+  itemCtx.consumeHeldItem = &consumed;
+  assert(world.getBlock(negPos).block().useItemOn(
+      world, negPos, world.getBlock(negPos), itemCtx));
+  assert(consumed);
+  auto pot = world.getBlockEntity<DecoratedPotBlockEntity>(negPos);
+  assert(pot != nullptr && pot->item.is(Items::STONE) && pot->item.count == 1);
+}
+
+void testComponentsPreservedOnPotAndBrushable() {
+  auto makeEntityNbtWithComponents = [](const char *id, const char *note) {
+    nbt::Tag tag;
+    tag.type = 10;
+    auto putStr = [&](const char *k, const char *v) {
+      nbt::Tag s;
+      s.type = 8;
+      s.text = v;
+      tag.compoundOrder.push_back(k);
+      tag.compound.emplace(k, std::move(s));
+    };
+    auto putInt = [&](const char *k, int v) {
+      nbt::Tag n;
+      n.type = 3;
+      n.number = v;
+      tag.compoundOrder.push_back(k);
+      tag.compound.emplace(k, std::move(n));
+    };
+    putStr("id", id);
+    putInt("x", 4);
+    putInt("y", 64);
+    putInt("z", 4);
+
+    nbt::Tag comps;
+    comps.type = 10;
+    nbt::Tag custom;
+    custom.type = 8;
+    custom.text = note;
+    comps.compoundOrder.push_back("minecraft:custom_name");
+    comps.compound.emplace("minecraft:custom_name", std::move(custom));
+    tag.compoundOrder.push_back("components");
+    tag.compound.emplace("components", std::move(comps));
+    return tag;
+  };
+
+  {
+    const nbt::Tag raw =
+        makeEntityNbtWithComponents("minecraft:decorated_pot", "PotName");
+    auto pot = blockEntityCast<DecoratedPotBlockEntity>(
+        loadBlockEntityFromNbt(raw, Blocks::DECORATED_POT.defaultState()));
+    assert(pot != nullptr && pot->extraNbt != nullptr);
+    assert(pot->extraNbt->get("components") != nullptr);
+    const nbt::Tag saved = saveBlockEntityWithId(*pot);
+    const nbt::Tag *comps = saved.get("components");
+    assert(comps != nullptr && comps->get("minecraft:custom_name") != nullptr);
+    assert(comps->get("minecraft:custom_name")->text == "PotName");
+  }
+  {
+    const nbt::Tag raw =
+        makeEntityNbtWithComponents("minecraft:brushable_block", "SandName");
+    auto brushable = blockEntityCast<BrushableBlockEntity>(
+        loadBlockEntityFromNbt(raw, Blocks::SUSPICIOUS_SAND.defaultState()));
+    assert(brushable != nullptr && brushable->extraNbt != nullptr);
+    assert(brushable->extraNbt->get("components") != nullptr);
+    const nbt::Tag saved = saveBlockEntityWithId(*brushable);
+    const nbt::Tag *comps = saved.get("components");
+    assert(comps != nullptr && comps->get("minecraft:custom_name") != nullptr);
+    assert(comps->get("minecraft:custom_name")->text == "SandName");
+  }
+}
+
+void testPlainVanillaDiscAndBookOnJukeboxAndLectern() {
+  World world;
+  world.loadChunk(0, 0);
+
+  // 原版默认唱片（无额外 extraComponents["minecraft:jukebox_playable"]）。
+  const Pos jukeboxPos{3, 64, 10};
+  world.setBlock(jukeboxPos, Blocks::JUKEBOX.defaultState(), 3);
+  ItemStack plainDisc = itemStack(Items::MUSIC_DISC_CAT, 1);
+  assert(JukeboxBlockEntity::songIdOf(plainDisc) == "minecraft:cat");
+  bool discConsumed = false;
+  BlockUseContext discCtx;
+  discCtx.heldItem = &plainDisc;
+  discCtx.consumeHeldItem = &discConsumed;
+  assert(world.getBlock(jukeboxPos)
+             .block()
+             .useItemOn(world, jukeboxPos, world.getBlock(jukeboxPos), discCtx));
+  assert(discConsumed);
+  auto jukebox = world.getBlockEntity<JukeboxBlockEntity>(jukeboxPos);
+  assert(jukebox != nullptr && jukebox->isPlaying());
+  assert(jukebox->getComparatorOutput() == 2);
+
+  // 原版默认可写/成书（无额外 extraComponents["minecraft:writable_book_content"]）。
+  const Pos lecternPos{5, 64, 10};
+  world.setBlock(lecternPos, Blocks::LECTERN.defaultState(), 3);
+  ItemStack plainBook = itemStack(Items::WRITABLE_BOOK, 1);
+  bool bookConsumed = false;
+  BlockUseContext bookCtx;
+  bookCtx.heldItem = &plainBook;
+  bookCtx.consumeHeldItem = &bookConsumed;
+  assert(world.getBlock(lecternPos)
+             .block()
+             .useItemOn(world, lecternPos, world.getBlock(lecternPos), bookCtx));
+  assert(bookConsumed);
+  auto lectern = world.getBlockEntity<LecternBlockEntity>(lecternPos);
+  assert(lectern != nullptr && lectern->hasBook());
+  assert(lectern->getRedstoneSignal() == 15);
+  lectern->setBook(itemStack(Items::WRITTEN_BOOK, 1));
+  assert(lectern->hasBook());
+}
+
 } // namespace
 
 int main() {
@@ -1622,6 +1939,11 @@ int main() {
   testBrushableBehaviour();
   testCopperGolemStatueBehaviour();
   testAutoEnsureOnPlace();
+  testNullBlockEntityAnalogOutputSafe();
+  testStorageUseItemOnConsumptionFlags();
+  testDecoratedPotNegativeY();
+  testComponentsPreservedOnPotAndBrushable();
+  testPlainVanillaDiscAndBookOnJukeboxAndLectern();
   std::cout << "storage_block_entities_tests passed!\n";
   return 0;
 }

@@ -1243,12 +1243,13 @@ struct WorldBehaviours {
   }
 
   // ---- HangingMossBlock.java:89 `tick`（pale_hanging_moss）----
-  // `MultifaceBlock.canAttachTo(level, UP, neighbourPos, above)` 的判定就是
-  // `above.isFaceSturdy(level, neighbourPos, UP)`；或上方仍是本方块。
+  // `MultifaceBlock.canAttachTo(level, Direction.UP, neighbourPos, above)` 的判定是
+  // `above.isFaceSturdy(level, neighbourPos, Direction.DOWN)`（上方方块的底面结实），
+  // 或上方仍是本方块。
   static bool hangingMossCanStayAtPosition(World &world, Pos pos) {
     const Pos neighbourPos = pos.relative(Direction::Up);
     const BlockState blockState = world.getBlock(neighbourPos);
-    return faceSturdy(world, neighbourPos, blockState, Direction::Up) ||
+    return faceSturdy(world, neighbourPos, blockState, Direction::Down) ||
            blockState.is(Blocks::PALE_HANGING_MOSS);
   }
 

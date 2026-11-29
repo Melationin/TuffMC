@@ -82,7 +82,7 @@ void Block::tick(World &world, Pos pos, const BlockState &state,
 | `coral_fan`（5 个活变体） | `CoralFanBlock.tick` | 同上（`deadBlock` 族为 `dead_*_coral_fan`） |
 | `coral_wall_fan`（5 个活变体） | `CoralWallFanBlock.tick` | 同上，额外保留 `FACING` |
 | `dirt_path` | `DirtPathBlock.java:62 tick` | 无条件 `turnToDirt` → `DIRT` |
-| `hanging_moss`（`pale_hanging_moss`） | `HangingMossBlock.java:89 tick` | `canStayAtPosition`：上方 `isFaceSturdy(UP)` 或仍是本方块；否则 `destroyBlock(drop=true)` |
+| `hanging_moss`（`pale_hanging_moss`） | `HangingMossBlock.java:89 tick` | `canStayAtPosition`：上方 `isFaceSturdy(DOWN)` 或仍是本方块；否则 `destroyBlock(drop=true)` |
 | `lightning_rod`（4 个氧化等级） | `LightningRodBlock.java:97 tick` | `POWERED=false` 后只通知 `pos.relative(facing.getOpposite())` |
 | `tripwire_hook` | `TripWireHookBlock.java:198 tick` | `calculateState(level, pos, state, false, true, -1, null)` 完整复刻：1..41 前向扫描、`attached &= receiverPos > 1`、`powered &= attached`、对端钩子写入 + 双向邻居通知、`wasAttached != attached` 时回写沿途绊线 `ATTACHED` |
 

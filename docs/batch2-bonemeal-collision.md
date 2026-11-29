@@ -237,8 +237,9 @@ assert(Blocks::WHEAT.performBonemeal(world, wheatPos, world.getBlock(wheatPos)))
 8. `LivingEntity.canStandOnFluid` 在本引擎里挂在 `Mob` 上（`mob.hpp:411`）而不是
    `LivingEntity`；`CollisionContext::canStandOnFluid` 因此按 `Mob` 查询。
    对 26.1 的全部可站立生物语义等价（它们都是 `Mob`），但宿主类不同，记录在此。
-9. `EntityCollisionContext.isAbove` 在原版里把形状的**像素**最大值（0..16）直接加到
-   `pos.getY()` 上而不除以 16。这是原版行为，本实现**逐字节照抄**，没有"修正"。
+9. `EntityCollisionContext.isAbove` 在原版中直接以**方块单位**（`0.0..1.0`，空形状为 `-Infinity`）
+   计算 `pos.getY() + shape.max(Axis.Y) - 1.0E-5F`。由于本仓库 `ShapeBox` 内部以像素（`0..16`）存储，
+   `shapeMaxY` 在汇总最大值后除以 `16.0`（空形状返回 `-Infinity`）以对齐原版方块单位判定。
 
 ## 验证
 

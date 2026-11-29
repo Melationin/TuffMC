@@ -210,9 +210,9 @@ constexpr std::array<std::string_view, 2> kLecternNbtFields{"Book", "Page"};
 // JukeboxBlockEntity.java：`RecordItem` + `ticks_since_song_started`。
 constexpr std::array<std::string_view, 2> kJukeboxNbtFields{
     "RecordItem", "ticks_since_song_started"};
-// DecoratedPotBlockEntity.java：`sherds` + `item` + 战利品表三键。
-constexpr std::array<std::string_view, 5> kDecoratedPotNbtFields{
-    "sherds", "item", "LootTable", "LootTableSeed", "components"};
+// DecoratedPotBlockEntity.java：`sherds` + `item` + 战利品表双键（组件属于 item 内部）。
+constexpr std::array<std::string_view, 4> kDecoratedPotNbtFields{
+    "sherds", "item", "LootTable", "LootTableSeed"};
 // ChiseledBookShelfBlockEntity.java：saveAllItems(..., true) + `last_interacted_slot`。
 constexpr std::array<std::string_view, 2> kChiseledBookshelfNbtFields{
     "Items", "last_interacted_slot"};
@@ -246,7 +246,6 @@ constexpr std::array<std::string_view, 5> kSculkCatalystNbtFields{
 constexpr std::array<std::string_view, 9> kCommandBlockNbtFields{
     "Command", "SuccessCount", "CustomName", "TrackOutput", "LastOutput",
     "UpdateLastExecution", "LastExecution", "powered", "conditionMet"};
-constexpr std::string_view kCommandBlockAutoField = "auto";
 // StructureBlockEntity.java：19 个字段的固定 saveAdditional。
 constexpr std::array<std::string_view, 19> kStructureBlockNbtFields{
     "name",    "author",           "metadata", "posX",    "posY",
@@ -272,9 +271,9 @@ constexpr std::array<std::string_view, 3> kEndGatewayNbtFields{
     "Age", "exit_portal", "ExactTeleport"};
 // CreakingHeartBlockEntity.java：`creaking`（UUID）。
 constexpr std::array<std::string_view, 1> kCreakingHeartNbtFields{"creaking"};
-// BrushableBlockEntity.java：`item` + `hit_direction` + 战利品表三键。
-constexpr std::array<std::string_view, 5> kBrushableNbtFields{
-    "item", "hit_direction", "LootTable", "LootTableSeed", "components"};
+// BrushableBlockEntity.java：`item` + `hit_direction` + 战利品表双键（组件属于 item 内部）。
+constexpr std::array<std::string_view, 4> kBrushableNbtFields{
+    "item", "hit_direction", "LootTable", "LootTableSeed"};
 // CopperGolemStatueBlockEntity.java 没有覆写（姿态由 POSE 方块属性持有）。
 constexpr std::array<std::string_view, 0> kCopperGolemStatueNbtFields{};
 // DaylightDetectorBlockEntity.java / BellBlockEntity.java 没有覆写。

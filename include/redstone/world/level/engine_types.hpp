@@ -640,6 +640,7 @@ struct BlockUseContext {
   bool sneaking = false;
   bool creative = true;
   const ItemStack *heldItem = nullptr;
+  bool *consumeHeldItem = nullptr;
   void *userData = nullptr;
   void (*openContainer)(void *userData, Pos pos,
                         const BlockState &state) = nullptr;

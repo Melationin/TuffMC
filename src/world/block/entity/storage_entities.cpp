@@ -1,5 +1,6 @@
 #include "redstone/world/block/entity/storage_entities.hpp"
 
+#include "redstone/core/codec.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/item/item.hpp"
 #include "redstone/world/item/item_tags.hpp"
@@ -21,56 +22,6 @@
 
 namespace redstone {
 namespace {
-
-// ---------------------------------------------------------------------------
-// 通用 NBT 小工具（与 block_entity.cpp 的匿名命名空间实现保持同一语义）
-// ---------------------------------------------------------------------------
-void putField(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.type = 10;
-  if (auto it = compound.compound.find(key); it != compound.compound.end()) {
-    it->second = std::move(value);
-    return;
-  }
-  compound.compoundOrder.push_back(key);
-  compound.compound.emplace(std::move(key), std::move(value));
-}
-
-nbt::Tag intTag(std::uint8_t type, std::int64_t value) {
-  nbt::Tag tag;
-  tag.type = type;
-  tag.number = value;
-  return tag;
-}
-
-nbt::Tag stringTag(std::string value) {
-  nbt::Tag tag;
-  tag.type = 8;
-  tag.text = std::move(value);
-  return tag;
-}
-
-bool isNumeric(const nbt::Tag &tag) { return tag.type >= 1 && tag.type <= 4; }
-
-bool readBool(const nbt::Tag &in, std::string_view key, bool fallback) {
-  const nbt::Tag *tag = in.get(std::string(key));
-  if (!tag || !isNumeric(*tag))
-    return fallback;
-  return tag->number != 0;
-}
-
-int readInt(const nbt::Tag &in, std::string_view key, int fallback) {
-  const nbt::Tag *tag = in.get(std::string(key));
-  if (!tag || !isNumeric(*tag))
-    return fallback;
-  return static_cast<int>(tag->number);
-}
-
-std::optional<std::string> readString(const nbt::Tag &in, std::string_view key) {
-  const nbt::Tag *tag = in.get(std::string(key));
-  if (!tag || tag->type != 8 || tag->text.empty())
-    return std::nullopt;
-  return tag->text;
-}
 
 // ItemStack.CODEC 的 MAP_CODEC（id + count + components）由 item_nbt_codec 提供。
 nbt::Tag encodeItem(const ItemStack &stack) {
@@ -331,7 +282,7 @@ SignTextData SignTextData::fromTag(const nbt::Tag &tag) {
     text.hasExplicitColor = true;
   }
   text.hasExplicitGlowing = tag.get("has_glowing_text") != nullptr;
-  text.hasGlowingText = readBool(tag, "has_glowing_text", false);
+  text.hasGlowingText = nbt_util::getBool(tag, "has_glowing_text").value_or(false);
   return text;
 }
 
@@ -375,7 +326,7 @@ nbt::Tag SignTextData::toTag() const {
       messagesTag.list.push_back(std::move(entry));
     }
   }
-  putField(out, "messages", std::move(messagesTag));
+  nbt_util::putTag(out, "messages", std::move(messagesTag));
   if (filteredDiffers()) {
     nbt::Tag filtered;
     filtered.type = 9;
@@ -401,10 +352,11 @@ nbt::Tag SignTextData::toTag() const {
         filtered.list.push_back(std::move(entry));
       }
     }
-    putField(out, "filtered_messages", std::move(filtered));
+    nbt_util::putTag(out, "filtered_messages", std::move(filtered));
   }
-  putField(out, "color", stringTag(color));
-  putField(out, "has_glowing_text", intTag(1, hasGlowingText ? 1 : 0));
+  nbt_util::putTag(out, "color", nbt_util::strTag(color));
+  nbt_util::putTag(out, "has_glowing_text",
+                   nbt_util::intTag(1, hasGlowingText ? 1 : 0));
   return out;
 }
 
@@ -476,12 +428,18 @@ bool CampfireBlockEntity::cooldownTick() {
 // LecternBlockEntity
 // ===========================================================================
 bool LecternBlockEntity::hasBook() const {
-  // `hasBook()`：`book.has(WRITTEN_BOOK_CONTENT) || book.has(WRITABLE_BOOK_CONTENT)`
-  if (book.empty() || !book.components)
+  // `hasBook()`：`book.has(WRITTEN_BOOK_CONTENT) || book.has(WRITABLE_BOOK_CONTENT)`，
+  // 对原版 `writable_book` / `written_book` 物品也返回 true（默认空书组件兜底）。
+  if (book.empty())
     return false;
-  const auto &extra = book.components->extraComponents;
-  return extra.contains("minecraft:written_book_content") ||
-         extra.contains("minecraft:writable_book_content");
+  if (book.components) {
+    const auto &extra = book.components->extraComponents;
+    if (extra.contains("minecraft:written_book_content") ||
+        extra.contains("minecraft:writable_book_content")) {
+      return true;
+    }
+  }
+  return book.is(Items::WRITABLE_BOOK) || book.is(Items::WRITTEN_BOOK);
 }
 
 int LecternBlockEntity::pageCountOf(const ItemStack &stack) {
@@ -535,18 +493,28 @@ int LecternBlockEntity::getRedstoneSignal() const {
 // JukeboxBlockEntity
 // ===========================================================================
 std::string JukeboxBlockEntity::songIdOf(const ItemStack &stack) {
-  if (stack.empty() || !stack.components)
+  if (stack.empty())
     return {};
-  const auto &extra = stack.components->extraComponents;
-  auto it = extra.find("minecraft:jukebox_playable");
-  if (it == extra.end())
-    return {};
-  // `JukeboxSong.CODEC` 是 `RegistryFixedCodec`：写盘直接是资源位置字符串。
-  if (it->second.type == 8)
-    return it->second.text;
-  // 兼容 `{song: "..."}` 形态。
-  if (const nbt::Tag *song = it->second.get("song"); song && song->type == 8)
-    return song->text;
+  if (stack.components) {
+    const auto &extra = stack.components->extraComponents;
+    if (auto it = extra.find("minecraft:jukebox_playable"); it != extra.end()) {
+      // `JukeboxSong.CODEC` 是 `RegistryFixedCodec`：写盘直接是资源位置字符串。
+      if (it->second.type == 8)
+        return it->second.text;
+      // 兼容 `{song: "..."}` 形态。
+      if (const nbt::Tag *song = it->second.get("song"); song && song->type == 8)
+        return song->text;
+      return {};
+    }
+  }
+  constexpr std::string_view kDiscPrefix = "minecraft:music_disc_";
+  const std::string_view itemId = stack.id();
+  if (itemId.starts_with(kDiscPrefix)) {
+    const std::string candidate =
+        "minecraft:" + std::string(itemId.substr(kDiscPrefix.size()));
+    if (findJukeboxSong(candidate) != nullptr)
+      return candidate;
+  }
   return {};
 }
 
@@ -615,8 +583,8 @@ bool DecoratedPotBlockEntity::tryLoadLootTable(const nbt::Tag &in) {
   // `RandomizableContainer.tryLoadLootTable`：读到 LootTable 就返回 true（item 被忽略）。
   lootTable.reset();
   lootTableSeed = 0;
-  if (auto id = readString(in, "LootTable"); id && !id->empty())
-    lootTable = std::move(*id);
+  if (auto id = nbt_util::getString(in, "LootTable"); id && !id->empty())
+    lootTable = std::string(*id);
   if (const nbt::Tag *seed = in.get("LootTableSeed");
       seed && seed->type >= 1 && seed->type <= 4)
     lootTableSeed = static_cast<std::int64_t>(seed->number);
@@ -627,16 +595,10 @@ bool DecoratedPotBlockEntity::trySaveLootTable(nbt::Tag &out) const {
   // `trySaveLootTable`：没有 lootTable 返回 false；种子为 0 时不写 LootTableSeed。
   if (!lootTable || lootTable->empty())
     return false;
-  nbt::Tag loot;
-  loot.type = 8;
-  loot.text = *lootTable;
-  putField(out, "LootTable", std::move(loot));
-  if (lootTableSeed != 0) {
-    nbt::Tag seed;
-    seed.type = 4;
-    seed.number = lootTableSeed;
-    putField(out, "LootTableSeed", std::move(seed));
-  }
+  nbt_util::putTag(out, "LootTable", nbt_util::strTag(*lootTable));
+  if (lootTableSeed != 0)
+    nbt_util::putTag(out, "LootTableSeed",
+                     nbt_util::intTag(4, lootTableSeed));
   return true;
 }
 
@@ -667,8 +629,8 @@ int ChiseledBookShelfBlockEntity::occupiedCount() const {
 bool BrushableBlockEntity::tryLoadLootTable(const nbt::Tag &in) {
   lootTable.reset();
   lootTableSeed = 0;
-  if (auto id = readString(in, "LootTable"); id && !id->empty())
-    lootTable = std::move(*id);
+  if (auto id = nbt_util::getString(in, "LootTable"); id && !id->empty())
+    lootTable = std::string(*id);
   if (const nbt::Tag *seed = in.get("LootTableSeed");
       seed && seed->type >= 1 && seed->type <= 4)
     lootTableSeed = static_cast<std::int64_t>(seed->number);
@@ -678,16 +640,10 @@ bool BrushableBlockEntity::tryLoadLootTable(const nbt::Tag &in) {
 bool BrushableBlockEntity::trySaveLootTable(nbt::Tag &out) const {
   if (!lootTable || lootTable->empty())
     return false;
-  nbt::Tag loot;
-  loot.type = 8;
-  loot.text = *lootTable;
-  putField(out, "LootTable", std::move(loot));
-  if (lootTableSeed != 0) {
-    nbt::Tag seed;
-    seed.type = 4;
-    seed.number = lootTableSeed;
-    putField(out, "LootTableSeed", std::move(seed));
-  }
+  nbt_util::putTag(out, "LootTable", nbt_util::strTag(*lootTable));
+  if (lootTableSeed != 0)
+    nbt_util::putTag(out, "LootTableSeed",
+                     nbt_util::intTag(4, lootTableSeed));
   return true;
 }
 
@@ -700,9 +656,10 @@ namespace storage_detail {
 void signSave(const BlockEntity &be, nbt::Tag &out) {
   const auto &sign = static_cast<const SignBlockEntity &>(be);
   // `SignBlockEntity.saveAdditional`：front_text / back_text / is_waxed。
-  putField(out, "front_text", sign.frontText.toTag());
-  putField(out, "back_text", sign.backText.toTag());
-  putField(out, "is_waxed", intTag(1, sign.isWaxed ? 1 : 0));
+  nbt_util::putTag(out, "front_text", sign.frontText.toTag());
+  nbt_util::putTag(out, "back_text", sign.backText.toTag());
+  nbt_util::putTag(out, "is_waxed",
+                   nbt_util::intTag(1, sign.isWaxed ? 1 : 0));
 }
 
 void signLoad(BlockEntity &be, const nbt::Tag &in) {
@@ -715,7 +672,7 @@ void signLoad(BlockEntity &be, const nbt::Tag &in) {
   sign.backText = SignTextData{};
   if (const nbt::Tag *back = in.get("back_text"))
     sign.backText = SignTextData::fromTag(*back);
-  sign.isWaxed = readBool(in, "is_waxed", false);
+  sign.isWaxed = nbt_util::getBool(in, "is_waxed").value_or(false);
 }
 
 // --- Banner ---------------------------------------------------------------
@@ -725,7 +682,7 @@ void bannerSave(const BlockEntity &be, nbt::Tag &out) {
   //   if (!patterns.equals(EMPTY)) output.store("patterns", ...);
   //   output.storeNullable("CustomName", ...);
   if (banner.rawPatterns) {
-    putField(out, "patterns", *banner.rawPatterns);
+    nbt_util::putTag(out, "patterns", *banner.rawPatterns);
   } else if (!banner.patterns.empty()) {
     nbt::Tag list;
     list.type = 9;
@@ -735,14 +692,14 @@ void bannerSave(const BlockEntity &be, nbt::Tag &out) {
       entry.type = 10;
       // `BannerPatternLayers.Layer.CODEC`：pattern 是 holder（资源位置字符串），
       // color 是 DyeColor 名。
-      putField(entry, "pattern", stringTag(layer.patternId));
-      putField(entry, "color", stringTag(layer.color));
+      nbt_util::putTag(entry, "pattern", nbt_util::strTag(layer.patternId));
+      nbt_util::putTag(entry, "color", nbt_util::strTag(layer.color));
       list.list.push_back(std::move(entry));
     }
-    putField(out, "patterns", std::move(list));
+    nbt_util::putTag(out, "patterns", std::move(list));
   }
   if (banner.customName)
-    putField(out, "CustomName", *banner.customName);
+    nbt_util::putTag(out, "CustomName", *banner.customName);
 }
 
 void bannerLoad(BlockEntity &be, const nbt::Tag &in) {
@@ -791,11 +748,12 @@ void skullSave(const BlockEntity &be, nbt::Tag &out) {
   const auto &skull = static_cast<const SkullBlockEntity &>(be);
   // `SkullBlockEntity.saveAdditional`：三键全部 storeNullable。
   if (skull.profile)
-    putField(out, "profile", *skull.profile);
+    nbt_util::putTag(out, "profile", *skull.profile);
   if (skull.noteBlockSound)
-    putField(out, "note_block_sound", stringTag(*skull.noteBlockSound));
+    nbt_util::putTag(out, "note_block_sound",
+                     nbt_util::strTag(*skull.noteBlockSound));
   if (skull.customName)
-    putField(out, "custom_name", *skull.customName);
+    nbt_util::putTag(out, "custom_name", *skull.customName);
 }
 
 void skullLoad(BlockEntity &be, const nbt::Tag &in) {
@@ -805,8 +763,9 @@ void skullLoad(BlockEntity &be, const nbt::Tag &in) {
   skull.customName.reset();
   if (const nbt::Tag *profile = in.get("profile"))
     skull.profile = *profile;
-  if (auto sound = readString(in, "note_block_sound"); sound)
-    skull.noteBlockSound = std::move(*sound);
+  if (auto sound = nbt_util::getString(in, "note_block_sound");
+      sound && !sound->empty())
+    skull.noteBlockSound = std::string(*sound);
   if (const nbt::Tag *name = in.get("custom_name"))
     skull.customName = *name;
 }
@@ -821,7 +780,7 @@ void bedLoad(BlockEntity &, const nbt::Tag &) {}
 void campfireSave(const BlockEntity &be, nbt::Tag &out) {
   const auto &campfire = static_cast<const CampfireBlockEntity &>(be);
   // `ContainerHelper.saveAllItems(output, this.items, true)`
-  putField(out, "Items", encodeItemsList(
+  nbt_util::putTag(out, "Items", encodeItemsList(
                              std::vector<ItemStack>(campfire.items.begin(),
                                                     campfire.items.end())));
   // `output.putIntArray("CookingTimes", cookingProgress)`
@@ -829,11 +788,11 @@ void campfireSave(const BlockEntity &be, nbt::Tag &out) {
   times.type = 11;
   times.ints.assign(campfire.cookingProgress.begin(),
                     campfire.cookingProgress.end());
-  putField(out, "CookingTimes", std::move(times));
+  nbt_util::putTag(out, "CookingTimes", std::move(times));
   nbt::Tag totals;
   totals.type = 11;
   totals.ints.assign(campfire.cookingTime.begin(), campfire.cookingTime.end());
-  putField(out, "CookingTotalTimes", std::move(totals));
+  nbt_util::putTag(out, "CookingTotalTimes", std::move(totals));
 }
 
 void campfireLoad(BlockEntity &be, const nbt::Tag &in) {
@@ -867,7 +826,7 @@ void beehiveSave(const BlockEntity &be, nbt::Tag &out) {
   list.type = 9;
   list.listElementType = 10;
   list.list = hive.bees;
-  putField(out, "bees", std::move(list));
+  nbt_util::putTag(out, "bees", std::move(list));
   // `output.storeNullable("flower_pos", BlockPos.CODEC, savedFlowerPos)`
   // `BlockPos.CODEC = Codec.INT_STREAM` → TAG_Int_Array[3]。
   if (hive.flowerPos) {
@@ -875,7 +834,7 @@ void beehiveSave(const BlockEntity &be, nbt::Tag &out) {
     pos.type = 11;
     pos.ints = {(*hive.flowerPos)[0], (*hive.flowerPos)[1],
                 (*hive.flowerPos)[2]};
-    putField(out, "flower_pos", std::move(pos));
+    nbt_util::putTag(out, "flower_pos", std::move(pos));
   }
 }
 
@@ -900,11 +859,8 @@ void lecternSave(const BlockEntity &be, nbt::Tag &out) {
   const auto &lectern = static_cast<const LecternBlockEntity &>(be);
   // `saveAdditional`：只有当 `!getBook().isEmpty()` 时才写 Book + Page。
   if (!lectern.book.empty()) {
-    putField(out, "Book", encodeItem(lectern.book));
-    nbt::Tag page;
-    page.type = 3;
-    page.number = lectern.page;
-    putField(out, "Page", std::move(page));
+    nbt_util::putTag(out, "Book", encodeItem(lectern.book));
+    nbt_util::putTag(out, "Page", nbt_util::intTag(3, lectern.page));
   }
 }
 
@@ -916,8 +872,9 @@ void lecternLoad(BlockEntity &be, const nbt::Tag &in) {
     lectern.book = decodeItem(*book);
   // `this.page = Mth.clamp(input.getIntOr("Page", 0), 0, this.pageCount - 1)`
   const int pageCount = lectern.pageCount();
-  lectern.page =
-      std::clamp(readInt(in, "Page", 0), 0, std::max(0, pageCount - 1));
+  lectern.page = std::clamp(
+      static_cast<int>(nbt_util::getInt(in, "Page").value_or(0)), 0,
+      std::max(0, pageCount - 1));
 }
 
 // --- Jukebox -------------------------------------------------------------
@@ -925,14 +882,12 @@ void jukeboxSave(const BlockEntity &be, nbt::Tag &out) {
   const auto &jukebox = static_cast<const JukeboxBlockEntity &>(be);
   // `if (!getTheItem().isEmpty()) output.store("RecordItem", ...)`
   if (!jukebox.item.empty())
-    putField(out, "RecordItem", encodeItem(jukebox.item));
+    nbt_util::putTag(out, "RecordItem", encodeItem(jukebox.item));
   // `if (jukeboxSongPlayer.getSong() != null) output.putLong("ticks_since_song_started", ...)`
   // "getSong() != null" 是 song player 的状态（songActive），不是「槽里有唱片」。
   if (jukebox.songActive) {
-    nbt::Tag ticks;
-    ticks.type = 4;
-    ticks.number = jukebox.ticksSinceSongStarted;
-    putField(out, "ticks_since_song_started", std::move(ticks));
+    nbt_util::putTag(out, "ticks_since_song_started",
+                     nbt_util::intTag(4, jukebox.ticksSinceSongStarted));
   }
 }
 
@@ -981,11 +936,11 @@ void decoratedPotSave(const BlockEntity &be, nbt::Tag &out) {
                                          : pot.sherds[i];
       sherds.list.push_back(std::move(entry));
     }
-    putField(out, "sherds", std::move(sherds));
+    nbt_util::putTag(out, "sherds", std::move(sherds));
   }
   // `if (!trySaveLootTable(output) && !item.isEmpty()) output.store("item", ...)`
   if (!pot.trySaveLootTable(out) && !pot.item.empty())
-    putField(out, "item", encodeItem(pot.item));
+    nbt_util::putTag(out, "item", encodeItem(pot.item));
 }
 
 void decoratedPotLoad(BlockEntity &be, const nbt::Tag &in) {
@@ -1013,13 +968,12 @@ void decoratedPotLoad(BlockEntity &be, const nbt::Tag &in) {
 // --- ChiseledBookshelf ---------------------------------------------------
 void chiseledBookshelfSave(const BlockEntity &be, nbt::Tag &out) {
   const auto &shelf = static_cast<const ChiseledBookShelfBlockEntity &>(be);
-  putField(out, "Items",
-           encodeItemsList(std::vector<ItemStack>(shelf.items.begin(),
-                                                  shelf.items.end())));
-  nbt::Tag slot;
-  slot.type = 3;
-  slot.number = shelf.lastInteractedSlot;
-  putField(out, "last_interacted_slot", std::move(slot));
+  nbt_util::putTag(
+      out, "Items",
+      encodeItemsList(std::vector<ItemStack>(shelf.items.begin(),
+                                             shelf.items.end())));
+  nbt_util::putTag(out, "last_interacted_slot",
+                   nbt_util::intTag(3, shelf.lastInteractedSlot));
 }
 
 void chiseledBookshelfLoad(BlockEntity &be, const nbt::Tag &in) {
@@ -1031,19 +985,20 @@ void chiseledBookshelfLoad(BlockEntity &be, const nbt::Tag &in) {
   for (std::size_t i = 0; i < shelf.items.size(); ++i)
     shelf.items[i] = std::move(items[i]);
   // `this.lastInteractedSlot = input.getIntOr("last_interacted_slot", -1)`
-  shelf.lastInteractedSlot = readInt(in, "last_interacted_slot", -1);
+  shelf.lastInteractedSlot = static_cast<int>(
+      nbt_util::getInt(in, "last_interacted_slot").value_or(-1));
 }
 
 // --- Shelf ---------------------------------------------------------------
 void shelfSave(const BlockEntity &be, nbt::Tag &out) {
   const auto &shelf = static_cast<const ShelfBlockEntity &>(be);
-  putField(out, "Items",
-           encodeItemsList(std::vector<ItemStack>(shelf.items.begin(),
-                                                  shelf.items.end())));
-  nbt::Tag align;
-  align.type = 1;
-  align.number = shelf.alignItemsToBottom ? 1 : 0;
-  putField(out, "align_items_to_bottom", std::move(align));
+  nbt_util::putTag(
+      out, "Items",
+      encodeItemsList(std::vector<ItemStack>(shelf.items.begin(),
+                                             shelf.items.end())));
+  nbt_util::putTag(
+      out, "align_items_to_bottom",
+      nbt_util::intTag(1, shelf.alignItemsToBottom ? 1 : 0));
 }
 
 void shelfLoad(BlockEntity &be, const nbt::Tag &in) {
@@ -1054,7 +1009,8 @@ void shelfLoad(BlockEntity &be, const nbt::Tag &in) {
   decodeItemsList(in, items);
   for (std::size_t i = 0; i < shelf.items.size(); ++i)
     shelf.items[i] = std::move(items[i]);
-  shelf.alignItemsToBottom = readBool(in, "align_items_to_bottom", false);
+  shelf.alignItemsToBottom =
+      nbt_util::getBool(in, "align_items_to_bottom").value_or(false);
 }
 
 // --- Brushable -----------------------------------------------------------
@@ -1062,13 +1018,12 @@ void brushableSave(const BlockEntity &be, nbt::Tag &out) {
   const auto &brushable = static_cast<const BrushableBlockEntity &>(be);
   // `if (!trySaveLootTable(output) && !item.isEmpty()) output.store("item", ...)`
   if (!brushable.trySaveLootTable(out) && !brushable.item.empty())
-    putField(out, "item", encodeItem(brushable.item));
+    nbt_util::putTag(out, "item", encodeItem(brushable.item));
   // `hit_direction`：Direction.LEGACY_ID_CODEC，TAG_Byte（0..5）。
   if (brushable.hitDirection) {
-    nbt::Tag dir;
-    dir.type = 1;
-    dir.number = static_cast<std::int8_t>(*brushable.hitDirection);
-    putField(out, "hit_direction", std::move(dir));
+    nbt_util::putTag(
+        out, "hit_direction",
+        nbt_util::intTag(1, static_cast<std::int8_t>(*brushable.hitDirection)));
   }
 }
 
@@ -1504,6 +1459,8 @@ bool signUseItemOn(World &world, Pos pos, const BlockState &state,
   if (!changed)
     return false;
   storageSetChanged(world, pos, sign->type);
+  if (ctx.consumeHeldItem)
+    *ctx.consumeHeldItem = true;
   // TODO(Batch 6/11)：`GameEvent.BLOCK_CHANGE` 与
   // `WAXED_SIGN_INTERACT_FAIL` / `GLOW_INK_SAC_USE` / `DYE_USE` / `INK_SAC_USE` 音效。
   return true;
@@ -1566,6 +1523,8 @@ bool jukeboxUseItemOn(World &world, Pos pos, const BlockState &state,
   world.setBlock(pos, state.with(PropertyKind::HasRecord, std::uint8_t{1}), 2);
   // TODO(Batch 11)：`levelEvent(1010, pos, songId)` 唱片音效。
   storageSetChanged(world, pos, BlockEntityType::Jukebox);
+  if (ctx.consumeHeldItem)
+    *ctx.consumeHeldItem = true;
   return true;
 }
 
@@ -1618,6 +1577,8 @@ bool lecternUseItemOn(World &world, Pos pos, const BlockState &state,
   // `updateBelow(level, pos, state)`
   world.updateNeighborsAt(pos.relative(Direction::Down), BlockRef(state.block()));
   storageSetChanged(world, pos, BlockEntityType::Lectern);
+  if (ctx.consumeHeldItem)
+    *ctx.consumeHeldItem = true;
   return true;
 }
 
@@ -1722,6 +1683,8 @@ bool chiseledBookshelfUseItemOn(World &world, Pos pos, const BlockState &state,
   shelf->items[static_cast<std::size_t>(slot)] = book;
   chiseledBookshelfUpdateState(world, pos, state, *shelf, slot);
   storageSetChanged(world, pos, BlockEntityType::ChiseledBookshelf);
+  if (ctx.consumeHeldItem)
+    *ctx.consumeHeldItem = true;
   return true;
 }
 
@@ -1777,6 +1740,8 @@ bool shelfUseItemOn(World &world, Pos pos, const BlockState &state,
   if (!previous.empty())
     world.spawnItem(pos, previous);
   storageSetChanged(world, pos, BlockEntityType::Shelf);
+  if (held != nullptr && ctx.consumeHeldItem)
+    *ctx.consumeHeldItem = true;
   // TODO(Batch 11)：`SHELF_TAKE_ITEM` / `SHELF_SINGLE_SWAP` / `SHELF_PLACE_ITEM` 音效。
   return true;
 }
@@ -1813,6 +1778,8 @@ bool decoratedPotUseItemOn(World &world, Pos pos, const BlockState &,
   // `wobble(WobbleStyle.POSITIVE)` 走方块事件 1（`EVENT_POT_WOBBLES`），
   // 服务端无可观测持久效果。
   storageSetChanged(world, pos, BlockEntityType::DecoratedPot);
+  if (ctx.consumeHeldItem)
+    *ctx.consumeHeldItem = true;
   return true;
 }
 
@@ -1821,7 +1788,8 @@ bool decoratedPotUseWithoutItem(World &, Pos pos, const BlockState &,
   // `useWithoutItem`：`DECORATED_POT_INSERT_FAIL` 音效 + `wobble(NEGATIVE)`，
   // 两者都不改持久状态（音效为 Batch 11）。
   // 返回 true 仅表示"方块消耗了交互"。
-  return pos.y >= 0;
+  (void)pos;
+  return true;
 }
 
 // -------------------------------------------------------------------------
@@ -1928,26 +1896,29 @@ namespace {
 
 int lecternBlockAnalogOutput(World &world, Pos pos, const BlockState &state,
                              Direction) {
-  return storage_detail::lecternAnalogOutput(
-      world, pos, state, *world.getBlockEntity(pos));
+  const auto be = world.getBlockEntity(pos);
+  return be ? storage_detail::lecternAnalogOutput(world, pos, state, *be) : 0;
 }
 
 int jukeboxBlockAnalogOutput(World &world, Pos pos, const BlockState &state,
                              Direction) {
-  return storage_detail::jukeboxAnalogOutput(
-      world, pos, state, *world.getBlockEntity(pos));
+  const auto be = world.getBlockEntity(pos);
+  return be ? storage_detail::jukeboxAnalogOutput(world, pos, state, *be) : 0;
 }
 
 int chiseledBookshelfBlockAnalogOutput(World &world, Pos pos,
                                        const BlockState &state, Direction) {
-  return storage_detail::chiseledBookshelfAnalogOutput(
-      world, pos, state, *world.getBlockEntity(pos));
+  const auto be = world.getBlockEntity(pos);
+  return be ? storage_detail::chiseledBookshelfAnalogOutput(world, pos, state,
+                                                            *be)
+            : 0;
 }
 
 int decoratedPotBlockAnalogOutput(World &world, Pos pos, const BlockState &state,
                                   Direction) {
-  return storage_detail::decoratedPotAnalogOutput(
-      world, pos, state, *world.getBlockEntity(pos));
+  const auto be = world.getBlockEntity(pos);
+  return be ? storage_detail::decoratedPotAnalogOutput(world, pos, state, *be)
+            : 0;
 }
 
 } // namespace

@@ -341,6 +341,26 @@ void testHangingMossTickDrops() {
                                  world.random);
   require(world.getBlock(supported).is(Blocks::PALE_HANGING_MOSS),
           "hanging moss under a sturdy face survives its tick");
+
+  // Bottom slab above pale_hanging_moss: bottom face (Direction::Down) is sturdy -> survives.
+  const Pos underBottomSlab{64, 70, 64};
+  put(world, underBottomSlab.relative(Direction::Up),
+      Blocks::OAK_SLAB.defaultState().with("type", "bottom"));
+  put(world, underBottomSlab, Blocks::PALE_HANGING_MOSS.defaultState());
+  Blocks::PALE_HANGING_MOSS.tick(world, underBottomSlab,
+                                 world.getBlock(underBottomSlab), world.random);
+  require(world.getBlock(underBottomSlab).is(Blocks::PALE_HANGING_MOSS),
+          "hanging moss under a bottom slab (sturdy bottom face) survives");
+
+  // Top slab above pale_hanging_moss: bottom face (Direction::Down) is not sturdy -> breaks.
+  const Pos underTopSlab{66, 70, 66};
+  put(world, underTopSlab.relative(Direction::Up),
+      Blocks::OAK_SLAB.defaultState().with("type", "top"));
+  put(world, underTopSlab, Blocks::PALE_HANGING_MOSS.defaultState());
+  Blocks::PALE_HANGING_MOSS.tick(world, underTopSlab,
+                                 world.getBlock(underTopSlab), world.random);
+  require(world.getBlock(underTopSlab).isAir(),
+          "hanging moss under a top slab (non-sturdy bottom face) drops");
 }
 
 // BubbleColumnBlock.tick: updateColumn derives DRAG from the block below.

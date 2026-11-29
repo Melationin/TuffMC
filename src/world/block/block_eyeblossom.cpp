@@ -150,14 +150,11 @@ std::optional<bool> eyeblossomOpenIn(const World &world) {
   const DimensionTypeSpec &dim = world.dimension();
   if (dim.hasFixedTime || dim.defaultClock != "minecraft:overworld")
     return std::nullopt;
-  std::int64_t ticks = world.dayTime() % 24000;
+  std::int64_t ticks = world.dayTime() % kEyeblossomPeriod;
   if (ticks < 0)
-    ticks += 24000;
-  return ticks >= 12600 && ticks < 23401;
+    ticks += kEyeblossomPeriod;
+  return ticks >= kEyeblossomOpenStart && ticks < kEyeblossomOpenEnd;
 }
-// 上面的 24000/12600/23401 与 `kEyeblossomPeriod`/`kEyeblossomOpenStart`/
-// `kEyeblossomOpenEnd` 是同一组 26.1 关键帧；常量定义在文件前部的匿名命名空间内，
-// 此处按数值直写以保持 `Timelines.OVERWORLD_DAY` 的字面量可读性。
 
 
 } // namespace redstone

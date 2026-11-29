@@ -335,6 +335,7 @@ void Session::useItemOn(Reader &in) {
       sneaking_ &&
       (!inventory_[selectedSlot_].empty() || !inventory_[40].empty());
   if (canInteract(clicked) && !suppressBlockUse) {
+    bool consumeHeld = false;
     BlockUseContext useCtx;
     useCtx.playerHorizontalFacing = horizontal(yaw_);
     useCtx.playerYaw = yaw_;
@@ -346,6 +347,7 @@ void Session::useItemOn(Reader &in) {
     useCtx.sneaking = sneaking_;
     useCtx.creative = creativeMode;
     useCtx.heldItem = held.empty() ? nullptr : &held;
+    useCtx.consumeHeldItem = &consumeHeld;
     useCtx.userData = this;
     useCtx.openContainer = [](void *ud, Pos p, const BlockState &s) {
       static_cast<Session *>(ud)->openContainerScreen(p, s);
@@ -355,8 +357,8 @@ void Session::useItemOn(Reader &in) {
       (void)self->trySleepInBed(p);
     };
     const bool usedItemOn = old.block().useItemOn(*world_, clicked, old, useCtx);
-    if (usedItemOn && old.is(Blocks::COMPOSTER) && !creativeMode &&
-        !held.empty()) {
+    if (usedItemOn && (consumeHeld || old.is(Blocks::COMPOSTER)) &&
+        !creativeMode && !held.empty()) {
       ItemStack nextHeld = held;
       --nextHeld.count;
       setSlot(handSlot,

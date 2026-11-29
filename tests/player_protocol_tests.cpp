@@ -1,5 +1,6 @@
 #include "redstone/network/session.hpp"
 #include "redstone/world/block/entity/containers.hpp"
+#include "redstone/world/block/entity/storage_entities.hpp"
 #include "redstone/world/block/redstone.hpp"
 #include "redstone/world/chunk/storage.hpp"
 #include "redstone/world/entity/item/experience_orb.hpp"
@@ -1916,6 +1917,42 @@ int main(int argc, char **argv) {
       sessionA.receive(
           frame(data.packet("play", "serverbound", "container_close"),
                 closeW.data));
+    }
+    // Survival useItemOn on DecoratedPot & Jukebox consumes 1 held item (no duplication).
+    {
+      const Vec3 ppos = sessionA.playerPosition();
+      const Pos potPos{static_cast<int>(std::floor(ppos.x)) + 1,
+                       static_cast<int>(std::floor(ppos.y)),
+                       static_cast<int>(std::floor(ppos.z))};
+      const Pos jukePos{potPos.x, potPos.y, potPos.z + 1};
+      world.setBlock(potPos, Blocks::DECORATED_POT.defaultState(), 3);
+      world.setBlock(jukePos, Blocks::JUKEBOX.defaultState(), 3);
+
+      sessionA.setGameMode(1);
+      setCreativeSlotHelper(sessionA, data, 36, "minecraft:stone", 3);
+      {
+        Writer sw;
+        sw.i16(0);
+        sessionA.receive(
+            frame(data.packet("play", "serverbound", "set_carried_item"),
+                  sw.data));
+      }
+      sessionA.setGameMode(0);
+      sendUseItemOn(sessionA, data, potPos, Direction::Up, 0, 50);
+      assert(sessionA.inventory()[0].id() == "minecraft:stone");
+      assert(sessionA.inventory()[0].count == 2);
+      auto pot = world.getBlockEntity<DecoratedPotBlockEntity>(potPos);
+      assert(pot != nullptr && pot->item.id() == "minecraft:stone" &&
+             pot->item.count == 1);
+
+      sessionA.setGameMode(1);
+      setCreativeSlotHelper(sessionA, data, 36, "minecraft:music_disc_cat", 1);
+      sessionA.setGameMode(0);
+      sendUseItemOn(sessionA, data, jukePos, Direction::Up, 0, 51);
+      assert(sessionA.inventory()[0].empty());
+      auto juke = world.getBlockEntity<JukeboxBlockEntity>(jukePos);
+      assert(juke != nullptr && juke->item.id() == "minecraft:music_disc_cat" &&
+             juke->isPlaying());
     }
     sessions.clear();
   }

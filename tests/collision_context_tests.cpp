@@ -112,12 +112,13 @@ void testScaffoldingCollisionContextBranches() {
   assert(collisionShape(world, pos, world.getBlock(pos), placement).empty());
 
   // 2) 非放置上下文 + 站在方块上方 + 未下蹲 -> SHAPE_STABLE。
-  //    `isAbove` 的基准是「实体底部 > pos.y + shape.max(Y) - 1e-5」，
-  //    `Shapes.block()` 的 max Y 是 16，因此实体底部需 > pos.y + 16。
-  player.position = Vec3{pos.x + 0.5, pos.y + 17.0, pos.z + 0.5};
+  //    `isAbove` 的基准是「entityBottom > pos.y + shape.max(Y) - 1e-5」（方块坐标），
+  //    `Shapes.block()` 的 max Y 是 1.0，因此站在方块顶面的 `pos.y + 1.0` 满足判定。
+  player.position = Vec3{pos.x + 0.5, pos.y + 1.0, pos.z + 0.5};
   const CollisionContext above = CollisionContext::of(&player);
   assert(!above.isPlacement());
   assert(above.isAbove(VoxelShape{ShapeBox{0, 0, 0, 16, 16, 16}}, pos, false));
+  assert(above.isAbove(VoxelShape{}, pos, false));
   const VoxelShape stable =
       collisionShape(world, pos, world.getBlock(pos), above);
   assert(!stable.empty());
@@ -129,7 +130,7 @@ void testScaffoldingCollisionContextBranches() {
   assert(collisionShape(world, pos, world.getBlock(pos), descending).empty());
   player.setDescending(false);
 
-  // 4) 实体在下（`isAbove` 不成立）-> 空形状。
+  // 4) 实体在下（`pos.y + 0.5` 不高于整方块 1.0）-> `isAbove` 不成立 -> 空形状。
   player.position = Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
   const CollisionContext below = CollisionContext::of(&player);
   assert(!below.isAbove(VoxelShape{ShapeBox{0, 0, 0, 16, 16, 16}}, pos, false));
@@ -137,12 +138,20 @@ void testScaffoldingCollisionContextBranches() {
 
   // 5) `bottom=true` + `distance != 0` + `isAbove(SHAPE_BELOW_BLOCK)`
   //    -> SHAPE_UNSTABLE_BOTTOM（仅底部 2 像素）。`SHAPE_BELOW_BLOCK` 的
-  //    max Y 是 0，因此实体底部只需 > pos.y。
+  //    max Y 是 0.0，因此实体底部在 `pos.y + 0.0` 与 `pos.y + 0.5` 时均成立，
+  //    而 `pos.y - 0.1` 不成立。
+  const VoxelShape belowBlockShape{ShapeBox{0, -16, 0, 16, 0, 16}};
+  player.position = Vec3{pos.x + 0.5, pos.y - 0.1, pos.z + 0.5};
+  assert(!CollisionContext::of(&player).isAbove(belowBlockShape, pos, false));
+  player.position = Vec3{pos.x + 0.5, pos.y + 0.0, pos.z + 0.5};
+  assert(CollisionContext::of(&player).isAbove(belowBlockShape, pos, false));
+
   world.rawSetBlock(pos, Blocks::SCAFFOLDING.defaultState()
                              .with("distance", "1")
                              .with("bottom", "true"));
   player.position = Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
   const CollisionContext unstableBottom = CollisionContext::of(&player);
+  assert(unstableBottom.isAbove(belowBlockShape, pos, false));
   const VoxelShape thin =
       collisionShape(world, pos, world.getBlock(pos), unstableBottom);
   assert(!thin.empty());
@@ -159,7 +168,7 @@ void testPowderSnowPlacementVsWalking() {
   world.rawSetBlock(pos, Blocks::POWDER_SNOW.defaultState());
 
   StubLiving player;
-  player.position = Vec3{pos.x + 0.5, pos.y + 17.0, pos.z + 0.5};
+  player.position = Vec3{pos.x + 0.5, pos.y + 1.0, pos.z + 0.5};
 
   // 1) `isPlacement()` 为 true 时碰撞恒空（细雪不阻挡放置）。
   const CollisionContext placement = CollisionContext::placementContext(&player);
@@ -271,7 +280,7 @@ void testLiquidAlwaysCollideWithFluid() {
   // 4) 默认 `canStandOnFluid` 为 false（`LivingEntity.java:2370`），
   //    因此即使实体站在上方也不产生碰撞。
   StubLiving mob;
-  mob.position = Vec3{pos.x + 0.5, pos.y + 17.0, pos.z + 0.5};
+  mob.position = Vec3{pos.x + 0.5, pos.y + 1.0, pos.z + 0.5};
   const CollisionContext standing = CollisionContext::of(&mob);
   assert(!standing.canStandOnFluid(FluidState{},
                                    fluidStateOf(world.getBlock(pos))));

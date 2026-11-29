@@ -84,11 +84,6 @@ const VoxelShape kScaffoldingUnstableBottom = [] {
 const VoxelShape kScaffoldingUnstable = [] {
   VoxelShape shape = kScaffoldingStable;
   shape.emplace_back(0.0, 0.0, 0.0, 16.0, 2.0, 16.0);
-  // Block.boxZ(16, 0, 2, 0, 2) 的四个水平旋转：四条 2x2 的竖条贴边。
-  shape.emplace_back(0.0, 0.0, 0.0, 2.0, 16.0, 2.0);
-  shape.emplace_back(14.0, 0.0, 0.0, 16.0, 16.0, 2.0);
-  shape.emplace_back(0.0, 0.0, 14.0, 2.0, 16.0, 16.0);
-  shape.emplace_back(14.0, 0.0, 14.0, 16.0, 16.0, 16.0);
   return shape;
 }();
 const VoxelShape kScaffoldingBelowBlock = [] {

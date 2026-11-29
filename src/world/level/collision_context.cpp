@@ -12,6 +12,7 @@
 #include "redstone/world/item/item_stack.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace redstone {
 namespace {
@@ -25,13 +26,15 @@ const Item *mainHandItemOf(const Entity *entity) {
   return living->getItemBySlot(EquipmentSlot::MainHand).item();
 }
 
-// 对应 `VoxelShape.max(Axis.Y)`：取形状在 Y 轴上的最大值（方块内 0..16 像素计）。
-// 空形状在原版里返回 0。
+// 对应 `VoxelShape.max(Axis.Y)`：取形状在 Y 轴上的最大值（转换为方块单位 0..1）。
+// 空形状在原版里返回 `-Infinity`。
 double shapeMaxY(const VoxelShape &shape) {
-  double maxY = 0.0;
+  if (shape.empty())
+    return -std::numeric_limits<double>::infinity();
+  double maxY = -std::numeric_limits<double>::infinity();
   for (const ShapeBox &box : shape)
     maxY = std::max(maxY, box.y1);
-  return maxY;
+  return maxY / 16.0;
 }
 
 } // namespace
@@ -117,8 +120,8 @@ bool CollisionContext::isAbove(const VoxelShape &shape, Pos pos,
   if (entity_ == nullptr)
     return defaultValue;
   // `entityBottom > pos.getY() + shape.max(Axis.Y) - 1.0E-5F`
-  // 注意 `shape.max(Axis.Y)` 的单位是方块内 0..16 像素，原版这里**没有**除以 16，
-  // 因此判定实际是 `entityBottom > pos.y + maxY(px) - 1e-5`。逐字节照抄该行为。
+  // `ShapeBox` 内部以像素（0..16）存储，而 `shapeMaxY` 已将其换算为方块坐标（0..1），
+  // 与原版 `VoxelShape.max(Axis.Y)` 语义一致。
   return entityBottom_ >
          static_cast<double>(pos.y) + shapeMaxY(shape) - 1.0e-5;
 }
