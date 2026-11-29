@@ -88,6 +88,11 @@ add_library(redstone_core
   src/world/level/world_tick.cpp
   src/world/level/weather.cpp
   src/world/block/block_behaviours.cpp
+  src/world/block/blocks/crop_and_stem_blocks.cpp
+  src/world/block/blocks/dripstone_and_crystal_blocks.cpp
+  src/world/block/blocks/fire_block.cpp
+  src/world/block/blocks/growing_plant_blocks.cpp
+  src/world/block/blocks/plant_and_flora_blocks.cpp
   src/world/block/block_leaves.cpp
   src/world/block/block_eyeblossom.cpp
   src/world/block/block_transform.cpp

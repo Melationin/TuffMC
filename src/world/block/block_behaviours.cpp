@@ -3,6 +3,7 @@
 #include "redstone/world/block/block_leaves.hpp"
 #include "redstone/world/block/block_drops.hpp"
 #include "world/block/block_transform_overrides.hpp"
+#include "world/block/blocks/block_families_internal.hpp"
 
 #include <algorithm>
 
@@ -346,33 +347,6 @@ struct WorldBehaviours {
     return survives ? state : airState();
   }
 
-  static BlockState checkSupportTag(World &world, Pos p,
-                                    const BlockState &state,
-                                    std::string_view tag) {
-    const BlockState support = world.getBlock(p.relative(Direction::Down));
-    return world.hasBlockTag(support, tag).value_or(false) ? state : airState();
-  }
-
-  static BlockState dryVegetationUpdateShape(World &world, Pos p,
-                                             const BlockState &state,
-                                             Direction, Pos,
-                                             const BlockState &) {
-    return checkSupportTag(world, p, state,
-                           "minecraft:supports_dry_vegetation");
-  }
-
-  static BlockState witherRoseUpdateShape(World &world, Pos p,
-                                          const BlockState &state, Direction,
-                                          Pos, const BlockState &) {
-    return checkSupportTag(world, p, state, "minecraft:supports_wither_rose");
-  }
-
-  static BlockState vegetationUpdateShape(World &world, Pos p,
-                                          const BlockState &state, Direction,
-                                          Pos, const BlockState &) {
-    return checkSupportTag(world, p, state, "minecraft:supports_vegetation");
-  }
-
   static BlockState carpetUpdateShape(World &world, Pos p,
                                       const BlockState &state, Direction, Pos,
                                       const BlockState &) {
@@ -389,19 +363,6 @@ struct WorldBehaviours {
                                            : Direction::Down;
     if (direction == supportDirection && !coralCanSurvive(world, p, state))
       return airState();
-    return state;
-  }
-
-  static BlockState snowyUpdateShape(World &world, Pos,
-                                     const BlockState &state,
-                                     Direction direction, Pos,
-                                     const BlockState &neighbor) {
-    if (direction == Direction::Up) {
-      const bool snowy =
-          world.hasBlockTag(neighbor, "minecraft:snow").value_or(false);
-      return state.with(PropertyKind::Snowy,
-                        snowy ? std::uint8_t{1} : std::uint8_t{0});
-    }
     return state;
   }
 
@@ -476,258 +437,6 @@ struct WorldBehaviours {
         !poweredOf(state) && !world.hasScheduledTick(p, state.block()))
       world.scheduleTick(p, state.block(), 2);
     return state;
-  }
-
-  static int parseFireAge(const BlockState &state) {
-    int age = 0;
-    for (char c : state.getView("age")) {
-      if (c < '0' || c > '9')
-        return 0;
-      age = age * 10 + (c - '0');
-    }
-    return std::clamp(age, 0, 15);
-  }
-
-  static bool fireIsValidLocation(World &world, Pos p) {
-    for (Direction d : {Direction::Down, Direction::Up, Direction::North,
-                        Direction::South, Direction::West, Direction::East}) {
-      if (fireFlammability(world.getBlock(p.relative(d))).ignite > 0)
-        return true;
-    }
-    return false;
-  }
-
-  static bool fireCanSurvive(World &world, Pos p) {
-    const Pos below = p.relative(Direction::Down);
-    const BlockState belowState = world.getBlock(below);
-    if (faceSturdy(world, below, belowState, Direction::Up, SupportType::Full))
-      return true;
-    return fireIsValidLocation(world, p);
-  }
-
-  static bool fireIsNearRain(const World &world, Pos pos) {
-    return world.isRainingAt(pos) ||
-           world.isRainingAt(pos.relative(Direction::West)) ||
-           world.isRainingAt(pos.relative(Direction::East)) ||
-           world.isRainingAt(pos.relative(Direction::North)) ||
-           world.isRainingAt(pos.relative(Direction::South));
-  }
-
-  static bool biomeHasIncreasedFireBurnout(std::string_view biomeId) {
-    return biomeId == "minecraft:bamboo_jungle" ||
-           biomeId == "minecraft:frozen_peaks" ||
-           biomeId == "minecraft:jagged_peaks" ||
-           biomeId == "minecraft:jungle" ||
-           biomeId == "minecraft:mangrove_swamp" ||
-           biomeId == "minecraft:mushroom_fields" ||
-           biomeId == "minecraft:snowy_slopes" ||
-           biomeId == "minecraft:swamp";
-  }
-
-  static int fireIgniteOddsAt(const World &world, Pos pos) {
-    if (!world.getBlock(pos).isAir())
-      return 0;
-    int odds = 0;
-    for (Direction d : {Direction::Down, Direction::Up, Direction::North,
-                        Direction::South, Direction::West, Direction::East}) {
-      odds = std::max(fireFlammability(world.getBlock(pos.relative(d))).ignite,
-                      odds);
-    }
-    return odds;
-  }
-
-  static void fireCheckBurnOut(World &world, Pos pos, int chance, int age) {
-    const int odds = fireFlammability(world.getBlock(pos)).burn;
-    if (chance > 0 && world.random.nextInt(chance) < odds) {
-      const BlockState oldState = world.getBlock(pos);
-      if (world.random.nextInt(age + 10) < 5 && !world.isRainingAt(pos)) {
-        const int newAge = std::min(age + world.random.nextInt(5) / 4, 15);
-        world.setBlock(pos, fireStateWithAge(world, pos, newAge), 3);
-      } else {
-        world.removeBlock(pos, false);
-      }
-      if (oldState.is(Blocks::TNT) && world.rules.tntExplodes) {
-        world.spawnPrimedTnt({pos.x + 0.5, double(pos.y), pos.z + 0.5}, 80);
-      }
-    }
-  }
-
-  static bool soulFireCanSurvive(World &world, Pos p) {
-    const BlockState belowState = world.getBlock(p.relative(Direction::Down));
-    return world.hasBlockTag(belowState, "minecraft:soul_fire_base_blocks")
-        .value_or(false);
-  }
-
-  static void fireOnPlace(World &world, Pos p, const BlockState &state,
-                          const BlockState &oldState, bool) {
-    if (!oldState.sameBlock(state)) {
-      if (isInPortalDimension(world)) {
-        if (auto shape =
-                PortalShape::findEmptyPortalShape(world, p, PortalAxis::X);
-            shape.has_value()) {
-          shape->createPortalBlocks(world);
-          return;
-        }
-      }
-      const bool survives = state.is(Blocks::SOUL_FIRE)
-                                ? soulFireCanSurvive(world, p)
-                                : fireCanSurvive(world, p);
-      if (!survives)
-        world.removeBlock(p, false);
-    }
-    if (state.is(Blocks::FIRE)) {
-      world.scheduleTick(p, state.block(), 30 + world.random.nextInt(10));
-    }
-  }
-
-  static BlockState fireUpdateShape(World &world, Pos p,
-                                    const BlockState &state, Direction, Pos,
-                                    const BlockState &) {
-    return fireCanSurvive(world, p)
-               ? fireStateWithAge(world, p, parseFireAge(state))
-               : airState();
-  }
-
-  static void fireTick(World &world, Pos pos, const BlockState &initialState,
-                      Random &) {
-    world.scheduleTick(pos, initialState.block(),
-                       30 + world.random.nextInt(10));
-    if (!world.anyPlayerCloseEnoughForFireSpread(pos))
-      return;
-    if (!fireCanSurvive(world, pos))
-      world.removeBlock(pos, false);
-
-    const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
-    const bool infiniBurn =
-        world.hasBlockTag(belowState, world.dimension().infiniburn)
-            .value_or(false);
-    const int age = parseFireAge(initialState);
-    if (!infiniBurn && world.isRaining() && fireIsNearRain(world, pos) &&
-        world.random.nextFloat() < 0.2f + static_cast<float>(age) * 0.03f) {
-      world.removeBlock(pos, false);
-      return;
-    }
-
-    const int newAge = std::min(15, age + world.random.nextInt(3) / 2);
-    if (age != newAge) {
-      world.setBlock(pos, initialState.with("age", std::to_string(newAge)), 260);
-    }
-
-    if (!infiniBurn) {
-      if (!fireIsValidLocation(world, pos)) {
-        const Pos below = pos.relative(Direction::Down);
-        if (!faceSturdy(world, below, world.getBlock(below), Direction::Up,
-                        SupportType::Full) ||
-            age > 3) {
-          world.removeBlock(pos, false);
-        }
-        return;
-      }
-      if (age == 15 && world.random.nextInt(4) == 0 &&
-          fireFlammability(world.getBlock(pos.relative(Direction::Down)))
-                  .ignite <= 0) {
-        world.removeBlock(pos, false);
-        return;
-      }
-    }
-
-    const bool increasedBurnout =
-        biomeHasIncreasedFireBurnout(world.getBiome(pos));
-    const int extra = increasedBurnout ? -50 : 0;
-    fireCheckBurnOut(world, pos.relative(Direction::East), 300 + extra, age);
-    fireCheckBurnOut(world, pos.relative(Direction::West), 300 + extra, age);
-    fireCheckBurnOut(world, pos.relative(Direction::Down), 250 + extra, age);
-    fireCheckBurnOut(world, pos.relative(Direction::Up), 250 + extra, age);
-    fireCheckBurnOut(world, pos.relative(Direction::North), 300 + extra, age);
-    fireCheckBurnOut(world, pos.relative(Direction::South), 300 + extra, age);
-
-    const int diffId = static_cast<int>(world.difficulty);
-    const bool raining = world.isRaining();
-    for (int xx = -1; xx <= 1; ++xx) {
-      for (int zz = -1; zz <= 1; ++zz) {
-        for (int yy = -1; yy <= 4; ++yy) {
-          if (xx == 0 && yy == 0 && zz == 0)
-            continue;
-          int rate = 100;
-          if (yy > 1)
-            rate += (yy - 1) * 100;
-          const Pos testPos{pos.x + xx, pos.y + yy, pos.z + zz};
-          const int igniteOdds = fireIgniteOddsAt(world, testPos);
-          if (igniteOdds > 0) {
-            int odds = (igniteOdds + 40 + diffId * 7) / (age + 30);
-            if (increasedBurnout)
-              odds /= 2;
-            if (odds > 0 && world.random.nextInt(rate) <= odds &&
-                (!raining || !fireIsNearRain(world, testPos))) {
-              const int spreadAge =
-                  std::min(15, age + world.random.nextInt(5) / 4);
-              world.setBlock(testPos, fireStateWithAge(world, testPos, spreadAge),
-                             3);
-            }
-          }
-        }
-      }
-    }
-  }
-
-  static BlockState soulFireUpdateShape(World &world, Pos p,
-                                        const BlockState &state, Direction, Pos,
-                                        const BlockState &) {
-    return soulFireCanSurvive(world, p) ? state : airState();
-  }
-
-  static bool chorusPlantCanSurvive(World &world, Pos pos) {
-    const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
-    const bool blockAboveOrBelow =
-        !world.getBlock(pos.relative(Direction::Up)).isAir() &&
-        !belowState.isAir();
-    for (Direction d :
-         {Direction::North, Direction::East, Direction::South, Direction::West}) {
-      const Pos neighborPos = pos.relative(d);
-      const BlockState neighborState = world.getBlock(neighborPos);
-      if (neighborState.is(Blocks::CHORUS_PLANT)) {
-        if (blockAboveOrBelow)
-          return false;
-        const BlockState below =
-            world.getBlock(neighborPos.relative(Direction::Down));
-        if (below.is(Blocks::CHORUS_PLANT) ||
-            world.hasBlockTag(below, "minecraft:supports_chorus_plant")
-                .value_or(false)) {
-          return true;
-        }
-      }
-    }
-    return belowState.is(Blocks::CHORUS_PLANT) ||
-           world.hasBlockTag(belowState, "minecraft:supports_chorus_plant")
-               .value_or(false);
-  }
-
-  static BlockState chorusPlantUpdateShape(World &world, Pos p,
-                                           const BlockState &state,
-                                           Direction dirToNeighbor, Pos,
-                                           const BlockState &neighborState) {
-    if (!chorusPlantCanSurvive(world, p)) {
-      world.scheduleTick(p, Blocks::CHORUS_PLANT.name(), 1);
-      return state;
-    }
-    const bool connect =
-        neighborState.is(Blocks::CHORUS_PLANT) ||
-        neighborState.is(Blocks::CHORUS_FLOWER) ||
-        (dirToNeighbor == Direction::Down &&
-         world.hasBlockTag(neighborState, "minecraft:supports_chorus_plant")
-             .value_or(false));
-    const std::string propName = directionName(dirToNeighbor);
-    return state.hasProperty(propName)
-               ? state.with(propName, connect ? "true" : "false")
-               : state;
-  }
-
-  static void chorusPlantTick(World &world, Pos pos, const BlockState &,
-                             Random &) {
-    if (!chorusPlantCanSurvive(world, pos)) {
-      world.dropBlockLoot(pos, world.getBlock(pos));
-      world.removeBlock(pos, false);
-    }
   }
 
   static BlockState netherPortalUpdateShape(World &world, Pos p,
@@ -816,21 +525,6 @@ struct WorldBehaviours {
   // 依赖尚未建模的机制（BlockEntity / Entity / GameEvent / EnvironmentAttributes）
   // 的方块**不绑定** tick 槽位，只在 docs/batch3-tick-random-and-bindings.md 记录
   // 阻塞点——绝不以空实现冒充已完成。
-
-  // 对应 `Level.destroyBlock(pos, drop)` 的方块侧子集：按 `drop` 决定是否走战利品
-  // 表，然后写回该位置所属流体的遗留方块（`Level.java:276-300`）。
-  static void batch3DestroyBlock(World &world, Pos pos, bool drop) {
-    const BlockState current = world.getBlock(pos);
-    if (current.isAir())
-      return;
-    if (drop)
-      world.dropBlockLoot(pos, current);
-    // TODO: `Level.destroyBlock` 的 `gameEvent(GameEvent.BLOCK_DESTROY)` 与破坏粒子/
-    // 音效依赖 Batch 6（GameEvent）与 Batch 11（levelEvent）。掉落本身已按
-    // `Block.dropResources` 走战利品表，与原版可观测的物品产出一致。
-    const FluidState fluidState = fluidStateOf(current);
-    world.setBlock(pos, fluidState.getType().createLegacyBlock(fluidState), 3);
-  }
 
   // 珊瑚族与避雷针的注册表分类。26.1 的 `Blocks.java` 里这 40 个珊瑚方块与
   // 4 个避雷针变体在命名上完全规则，无需为它们扩大 `BlockClassFlag` 位域：
@@ -922,28 +616,6 @@ struct WorldBehaviours {
     bubbleColumnUpdateColumn(world, pos);
   }
 
-  // ---- GrowingPlantBlock.java:59 `tick`（KELP 头 + KELP_PLANT 体共用）----
-  // `if (!state.canSurvive(level, pos)) level.destroyBlock(pos, true);`
-  // `canSurvive`：`attachedTo = pos.relative(growthDirection.getOpposite())`；海带的
-  // growthDirection 是 UP，故取 `pos.below()`。`KelpBlock.canAttachTo` =
-  // `!state.is(BlockTags.CANNOT_SUPPORT_KELP)`。
-  static bool kelpCanSurvive(World &world, Pos pos) {
-    const Pos attachedToPos = pos.relative(Direction::Down);
-    const BlockState attachedToState = world.getBlock(attachedToPos);
-    if (world.hasBlockTag(attachedToState, "minecraft:cannot_support_kelp")
-            .value_or(false))
-      return false;
-    if (attachedToState.is(Blocks::KELP) ||
-        attachedToState.is(Blocks::KELP_PLANT))
-      return true;
-    return faceSturdy(world, attachedToPos, attachedToState, Direction::Up);
-  }
-
-  static void kelpTick(World &world, Pos pos, const BlockState &, Random &) {
-    if (!kelpCanSurvive(world, pos))
-      batch3DestroyBlock(world, pos, true);
-  }
-
   // ---- ScaffoldingBlock.java:121 `tick` ----
   // `getDistance`：`pos.mutable().move(Direction.DOWN)` 起算；下方是脚手架则取其
   // DISTANCE，下方 `isFaceSturdy(UP)` 则直接返回 0；再对四个水平方向取
@@ -989,7 +661,7 @@ struct WorldBehaviours {
       if (static_cast<int>(propertyValue(state, PropertyKind::Distance, 7)) == 7)
         FallingBlockEntity::fall(world, pos, newState);
       else
-        batch3DestroyBlock(world, pos, true);
+        destroyBlockWithFluidFallback(world, pos, true);
     } else if (state != newState) {
       world.setBlock(pos, newState, 3);
     }
@@ -1050,7 +722,7 @@ struct WorldBehaviours {
   static void bigDripleafStemTick(World &world, Pos pos, const BlockState &,
                                   Random &) {
     if (!bigDripleafStemCanSurvive(world, pos))
-      batch3DestroyBlock(world, pos, true);
+      destroyBlockWithFluidFallback(world, pos, true);
   }
 
   // ---- FrogspawnBlock.java:85 `tick` ----
@@ -1084,84 +756,15 @@ struct WorldBehaviours {
   static void frogspawnTick(World &world, Pos pos, const BlockState &,
                             Random &random) {
     if (!frogspawnMayPlaceOn(world, pos)) {
-      batch3DestroyBlock(world, pos, false);
+      destroyBlockWithFluidFallback(world, pos, false);
       return;
     }
     // `hatchFrogspawn`：`destroyBlock(level, pos)`（不掉落）+ 音效 + 蝌蚪。
-    batch3DestroyBlock(world, pos, false);
+    destroyBlockWithFluidFallback(world, pos, false);
     // TODO: `SoundEvents.FROGSPAWN_HATCH`（Batch 11 的 playSound）；
     // `FrogspawnBlock.spawnTadpoles` 见上方 TODO——`minecraft:tadpole` 在 `mob.cpp` 里缺 `MobSpecFlag::Supported`，
     // `createMob` 会拒绝，无法生成实体。这里**不**消耗任何随机数。
     (void)random;
-  }
-
-  // ---- CactusBlock.java:48 `tick` ----
-  // `canSurvive`：四个水平方向都不能 `isSolid` 或有岩浆；下方是本方块或
-  // `#supports_cactus`；上方不能是液体。
-  static bool cactusCanSurviveWorld(World &world, Pos pos) {
-    for (Direction d : {Direction::North, Direction::South, Direction::West,
-                        Direction::East}) {
-      const BlockState neighbor = world.getBlock(pos.relative(d));
-      if (blocksMotion(neighbor) ||
-          fluidStateOf(neighbor).getType().is(Fluids::lava()))
-        return false;
-    }
-    const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
-    const bool belowOk =
-        belowState.is(Blocks::CACTUS) ||
-        world.hasBlockTag(belowState, "minecraft:supports_cactus")
-            .value_or(false);
-    return belowOk &&
-           !isLiquidBlock(world.getBlock(pos.relative(Direction::Up)));
-  }
-
-  static void cactusTick(World &world, Pos pos, const BlockState &, Random &) {
-    if (!cactusCanSurviveWorld(world, pos))
-      batch3DestroyBlock(world, pos, true);
-  }
-
-  // ---- SugarCaneBlock.java:44 `tick` ----
-  // `canSurvive`：下方同方块直接为真；下方属于 `#supports_sugar_cane` 时，下方四邻
-  // 需有 `FluidTags.SUPPORTS_SUGAR_CANE_ADJACENTLY` 流体或
-  // `BlockTags.SUPPORTS_SUGAR_CANE_ADJACENTLY` 方块。
-  static bool sugarCaneCanSurvive(World &world, Pos pos) {
-    const Pos below = pos.relative(Direction::Down);
-    const BlockState stateBelow = world.getBlock(below);
-    if (stateBelow.is(Blocks::SUGAR_CANE))
-      return true;
-    if (!world.hasBlockTag(stateBelow, "minecraft:supports_sugar_cane")
-             .value_or(false))
-      return false;
-    for (Direction d : {Direction::North, Direction::South, Direction::West,
-                        Direction::East}) {
-      const BlockState blockState = world.getBlock(below.relative(d));
-      const FluidState fluidState = fluidStateOf(blockState);
-      if (fluidHasTag(fluidState.getType(), FluidTag::Water) ||
-          world.hasBlockTag(blockState,
-                            "minecraft:supports_sugar_cane_adjacently")
-              .value_or(false))
-        return true;
-    }
-    return false;
-  }
-
-  static void sugarCaneTick(World &world, Pos pos, const BlockState &,
-                            Random &) {
-    if (!sugarCaneCanSurvive(world, pos))
-      batch3DestroyBlock(world, pos, true);
-  }
-
-  // ---- FarmlandBlock.java:88 `tick` ----
-  // 与 randomTick 的干涸路径**不同**：tick 只在上方变成实心且不维护耕地时触发。
-  static void farmlandTick(World &world, Pos pos, const BlockState &, Random &) {
-    const BlockState aboveState = world.getBlock(pos.relative(Direction::Up));
-    const bool maintain =
-        world.hasBlockTag(aboveState, "minecraft:maintains_farmland")
-            .value_or(false);
-    if (!blocksMotion(aboveState) || maintain)
-      return;
-    world.setBlock(pos, Blocks::DIRT.defaultState(), 3);
-    // TODO: `GameEvent.BLOCK_CHANGE`（Batch 6）。
   }
 
   // ---- CoralBlock.java:38 `tick` ----
@@ -1233,30 +836,6 @@ struct WorldBehaviours {
                   static_cast<std::uint8_t>(
                       propertyValue(state, PropertyKind::Facing, 0))),
         2);
-  }
-
-  // ---- DirtPathBlock.java:62 `tick` ----
-  // `FarmlandBlock.turnToDirt(null, state, level, pos)`：转为 DIRT。
-  static void dirtPathTick(World &world, Pos pos, const BlockState &, Random &) {
-    world.setBlock(pos, Blocks::DIRT.defaultState(), 3);
-    // TODO: `GameEvent.BLOCK_CHANGE`（Batch 6）。
-  }
-
-  // ---- HangingMossBlock.java:89 `tick`（pale_hanging_moss）----
-  // `MultifaceBlock.canAttachTo(level, Direction.UP, neighbourPos, above)` 的判定是
-  // `above.isFaceSturdy(level, neighbourPos, Direction.DOWN)`（上方方块的底面结实），
-  // 或上方仍是本方块。
-  static bool hangingMossCanStayAtPosition(World &world, Pos pos) {
-    const Pos neighbourPos = pos.relative(Direction::Up);
-    const BlockState blockState = world.getBlock(neighbourPos);
-    return faceSturdy(world, neighbourPos, blockState, Direction::Down) ||
-           blockState.is(Blocks::PALE_HANGING_MOSS);
-  }
-
-  static void hangingMossTick(World &world, Pos pos, const BlockState &,
-                              Random &) {
-    if (!hangingMossCanStayAtPosition(world, pos))
-      batch3DestroyBlock(world, pos, true);
   }
 
   // ---- LightningRodBlock.java:97 `tick` ----
@@ -1503,18 +1082,8 @@ void bindBlockBehaviours(Block &block) {
     b.neighborChanged = &WorldBehaviours::noteBlockNeighborChanged;
     b.updateShape = &WorldBehaviours::noteBlockUpdateShape;
     b.triggerEvent = &WorldBehaviours::noteBlockTriggerEvent;
-  } else if (&block == &Blocks::FIRE) {
-    b.onPlace = &WorldBehaviours::fireOnPlace;
-    b.updateShape = &WorldBehaviours::fireUpdateShape;
-    b.tick = &WorldBehaviours::fireTick;
-  } else if (&block == &Blocks::SOUL_FIRE) {
-    b.onPlace = &WorldBehaviours::fireOnPlace;
-    b.updateShape = &WorldBehaviours::soulFireUpdateShape;
   } else if (&block == &Blocks::NETHER_PORTAL) {
     b.updateShape = &WorldBehaviours::netherPortalUpdateShape;
-  } else if (&block == &Blocks::CHORUS_PLANT) {
-    b.updateShape = &WorldBehaviours::chorusPlantUpdateShape;
-    b.tick = &WorldBehaviours::chorusPlantTick;
   } else if (block.isFenceGate()) {
     b.neighborChanged = &WorldBehaviours::fenceGateNeighborChanged;
     b.updateShape = &WorldBehaviours::fenceGateUpdateShape;
@@ -1528,8 +1097,6 @@ void bindBlockBehaviours(Block &block) {
     b.updateShape = &WorldBehaviours::ironBarsBlockUpdateShape;
   } else if (block.isCarpet()) {
     b.updateShape = &WorldBehaviours::carpetUpdateShape;
-  } else if (block.isSnowy()) {
-    b.updateShape = &WorldBehaviours::snowyUpdateShape;
   } else if ((block.isCoralFan() || block.isCoralWallFan()) &&
              block.supported()) {
     b.updateShape = &WorldBehaviours::coralFanUpdateShape;
@@ -1537,15 +1104,6 @@ void bindBlockBehaviours(Block &block) {
     b.updateShape = &WorldBehaviours::seagrassUpdateShape;
   } else if (&block == &Blocks::TALL_SEAGRASS) {
     b.updateShape = &WorldBehaviours::tallSeagrassUpdateShape;
-  } else if (&block == &Blocks::DEAD_BUSH ||
-             &block == &Blocks::SHORT_DRY_GRASS ||
-             &block == &Blocks::TALL_DRY_GRASS) {
-    b.updateShape = &WorldBehaviours::dryVegetationUpdateShape;
-  } else if (&block == &Blocks::WITHER_ROSE) {
-    b.updateShape = &WorldBehaviours::witherRoseUpdateShape;
-  } else if (&block == &Blocks::SHORT_GRASS || &block == &Blocks::FERN ||
-             &block == &Blocks::BUSH || block.isFlower()) {
-    b.updateShape = &WorldBehaviours::vegetationUpdateShape;
   } else if (block.isRail()) {
     b.onPlace = &railOnPlace;
     b.affectNeighborsAfterRemoval = &railAffectNeighborsAfterRemoval;
@@ -1579,10 +1137,6 @@ void bindBlockBehaviours(Block &block) {
   if (&block == &Blocks::BUBBLE_COLUMN) {
     b.tick = &WorldBehaviours::bubbleColumnTick;
   }
-  // `GrowingPlantBlock.java:59`：KELP 头与 KELP_PLANT 体共用同一条 canSurvive。
-  if (&block == &Blocks::KELP || &block == &Blocks::KELP_PLANT) {
-    b.tick = &WorldBehaviours::kelpTick;
-  }
   // `ScaffoldingBlock.java:121`：距离重算 / 坍塌。
   if (&block == &Blocks::SCAFFOLDING) {
     b.tick = &WorldBehaviours::scaffoldingTick;
@@ -1596,14 +1150,6 @@ void bindBlockBehaviours(Block &block) {
   // `FrogspawnBlock.java:85`：孵化（实体侧见 TODO）。
   if (&block == &Blocks::FROGSPAWN) {
     b.tick = &WorldBehaviours::frogspawnTick;
-  }
-  // `CactusBlock.java:48` / `SugarCaneBlock.java:44` / `FarmlandBlock.java:88`。
-  if (&block == &Blocks::CACTUS) {
-    b.tick = &WorldBehaviours::cactusTick;
-  } else if (&block == &Blocks::SUGAR_CANE) {
-    b.tick = &WorldBehaviours::sugarCaneTick;
-  } else if (&block == &Blocks::FARMLAND) {
-    b.tick = &WorldBehaviours::farmlandTick;
   }
   // `CoralBlock.java:38` / `CoralPlantBlock` / `CoralFanBlock` / `CoralWallFanBlock`。
   // 用名称名单而不是类标志：本引擎没有 `CoralBlock` / `CoralPlantBlock` 的
@@ -1619,14 +1165,6 @@ void bindBlockBehaviours(Block &block) {
   } else if (WorldBehaviours::isCoralPlantBlock(block)) {
     b.tick = &WorldBehaviours::coralPlantTick;
   }
-  // `DirtPathBlock.java:62`：上方出现实心方块后变回泥土。
-  if (&block == &Blocks::DIRT_PATH) {
-    b.tick = &WorldBehaviours::dirtPathTick;
-  }
-  // `HangingMossBlock.java:89`（pale_hanging_moss）。
-  if (&block == &Blocks::PALE_HANGING_MOSS) {
-    b.tick = &WorldBehaviours::hangingMossTick;
-  }
   // `LightningRodBlock.java:97`：放电结束复位 POWERED 并通知邻居。
   // 避雷针有 4 个氧化等级（`Blocks.java` 逐一注册 `LightningRodBlock`）。
   if (WorldBehaviours::isLightningRodBlock(block)) {
@@ -1636,6 +1174,10 @@ void bindBlockBehaviours(Block &block) {
   if (&block == &Blocks::TRIPWIRE_HOOK) {
     b.tick = &WorldBehaviours::tripWireHookTick;
   }
+  bindFireBlockBehaviours(block, b);
+  bindCropAndStemBehaviours(block, b);
+  bindPlantAndFloraBehaviours(block, b);
+  bindGrowingPlantBehaviours(block, b);
   // 默认旋转/镜像：通用属性变换（facing/axis/orientation/rotation/四向连接/rail shape）。
   // 覆写这些槽位的方块族在 `bindBlockTransformBehaviours` 之外单独登记。
   if (!b.rotate)

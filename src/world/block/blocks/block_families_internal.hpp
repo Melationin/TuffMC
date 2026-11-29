@@ -1,0 +1,208 @@
+#pragma once
+// 方块家族内部共享头：提供 SIOF 安全的函数指针绑定表与跨家族共享的轻量辅助函数。
+// 仅限 `src/world/block/` 内部使用，不对外暴露。
+
+#include "redstone/world/block/block.hpp"
+#include "redstone/world/block/random_tick.hpp"
+#include "redstone/world/fluid/fluid.hpp"
+#include "redstone/world/level/world.hpp"
+
+#include "parallel_hashmap/phmap.h"
+
+#include <array>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace redstone::detail {
+
+using BlockBehavioursBinderFn = void (*)(Block &, BlockBehaviours &);
+using BlockInteractionBinderFn = void (*)(Block &, BlockInteractionBehaviours &);
+
+struct BlockBehavioursEntry {
+  const Block *block;
+  BlockBehavioursBinderFn bind;
+};
+
+struct BlockInteractionEntry {
+  const Block *block;
+  BlockInteractionBinderFn bind;
+};
+
+// SIOF 安全表构建：仅以 `&Blocks::*` 链接期地址作键，不在静态初始化期解引用未构造的 `Block`。
+template <class Entry>
+inline auto buildBinderMap(std::span<const Entry> entries) {
+  phmap::flat_hash_map<const Block *, decltype(entries.front().bind)> map;
+  map.reserve(entries.size());
+  for (const auto &entry : entries)
+    map.emplace(entry.block, entry.bind);
+  return map;
+}
+
+template <class Map, class Target>
+inline bool bindFromMap(const Map &map, Block &block, Target &target) {
+  if (const auto it = map.find(&block); it != map.end()) {
+    it->second(block, target);
+    return true;
+  }
+  return false;
+}
+
+inline constexpr std::array<Direction, 6> kAllDirections{
+    Direction::Down, Direction::Up, Direction::North,
+    Direction::South, Direction::West, Direction::East};
+
+inline constexpr std::array<Direction, 4> kHorizontalDirections{
+    Direction::North, Direction::East, Direction::South, Direction::West};
+
+inline bool isInsideWorldY(const World &world, int y) noexcept {
+  return y >= world.minY() && y < world.maxY();
+}
+
+inline std::string_view intDigitView(int value) noexcept {
+  static constexpr std::array<std::string_view, 26> kInts{
+      "0",  "1",  "2",  "3",  "4",  "5",  "6",  "7",  "8",
+      "9",  "10", "11", "12", "13", "14", "15", "16", "17",
+      "18", "19", "20", "21", "22", "23", "24", "25"};
+  return (value >= 0 && value < static_cast<int>(kInts.size()))
+             ? kInts[static_cast<std::size_t>(value)]
+             : std::string_view{};
+}
+
+inline int parseIntView(std::string_view view, int fallback = 0) noexcept {
+  if (view.empty())
+    return fallback;
+  int out = 0;
+  for (char c : view) {
+    if (c < '0' || c > '9')
+      return fallback;
+    out = out * 10 + (c - '0');
+  }
+  return out;
+}
+
+inline int parseIntProp(const BlockState &state, std::string_view key,
+                        int fallback) noexcept {
+  return parseIntView(state.getView(key), fallback);
+}
+
+inline Direction clockwise(Direction d) noexcept {
+  switch (d) {
+  case Direction::North:
+    return Direction::East;
+  case Direction::East:
+    return Direction::South;
+  case Direction::South:
+    return Direction::West;
+  case Direction::West:
+    return Direction::North;
+  default:
+    return d;
+  }
+}
+
+inline Direction counterClockwise(Direction d) noexcept {
+  switch (d) {
+  case Direction::North:
+    return Direction::West;
+  case Direction::West:
+    return Direction::South;
+  case Direction::South:
+    return Direction::East;
+  case Direction::East:
+    return Direction::North;
+  default:
+    return d;
+  }
+}
+
+inline std::string_view facePropertyName(Direction d) noexcept {
+  switch (d) {
+  case Direction::North:
+    return "north";
+  case Direction::South:
+    return "south";
+  case Direction::West:
+    return "west";
+  case Direction::East:
+    return "east";
+  case Direction::Up:
+    return "up";
+  default:
+    return {};
+  }
+}
+
+inline BlockState applyStandardWaterlogging(const World &world, Pos target,
+                                            BlockState state) {
+  if (state.block().isWaterloggedHost()) {
+    const bool wet = fluidStateOf(world.getBlock(target)).is(Fluids::water());
+    state = state.with(PropertyKind::Waterlogged,
+                       wet ? std::uint8_t{1} : std::uint8_t{0});
+  }
+  return state;
+}
+
+// 对应 `Level.destroyBlock(pos, drop)` 的方块侧子集：按 `drop` 决定是否走战利品
+// 表，然后写回该位置所属流体的遗留方块（`Level.java:276-300`）。
+inline void destroyBlockWithFluidFallback(World &world, Pos pos, bool drop) {
+  const BlockState current = world.getBlock(pos);
+  if (current.isAir())
+    return;
+  if (drop)
+    world.dropBlockLoot(pos, current);
+  // TODO: `Level.destroyBlock` 的 `gameEvent(GameEvent.BLOCK_DESTROY)` 与破坏粒子/
+  // 音效依赖 Batch 6（GameEvent）与 Batch 11（levelEvent）。掉落本身已按
+  // `Block.dropResources` 走战利品表，与原版可观测的物品产出一致。
+  const FluidState fluidState = fluidStateOf(current);
+  world.setBlock(pos, fluidState.getType().createLegacyBlock(fluidState), 3);
+}
+
+inline bool alwaysBonemealSuccess(World &, Random &, Pos, const BlockState &) {
+  return true;
+}
+
+inline bool alwaysValidBonemealTarget(const World &, Pos, const BlockState &) {
+  return true;
+}
+
+// `GrowingPlantBodyBlock.getHeadPos`（`GrowingPlantBodyBlock.java:92-94`）：
+// `BlockUtil.getTopConnectedBlock`，沿 `growthDir` 找 `headBlock`。
+inline std::optional<Pos> growingPlantHeadPos(const World &world, Pos pos,
+                                              const Block &bodyBlock,
+                                              const Block &headBlock,
+                                              Direction growthDir) {
+  Pos cur = pos;
+  for (int i = 0; i < 384; ++i) {
+    const Pos next = cur.relative(growthDir);
+    if (!isInsideWorldY(world, next.y))
+      return std::nullopt;
+    const BlockState s = world.getBlock(next);
+    if (s.is(headBlock))
+      return next;
+    if (!s.is(bodyBlock))
+      return std::nullopt;
+    cur = next;
+  }
+  return std::nullopt;
+}
+
+// Phase A 家族绑定入口：
+void bindFireBlockBehaviours(Block &block, BlockBehaviours &b);
+
+void bindDripstoneAndCrystalRandomTick(Block &block, BlockBehaviours &b);
+
+void bindCropAndStemBehaviours(Block &block, BlockBehaviours &b);
+void bindCropAndStemRandomTick(Block &block, BlockBehaviours &b);
+void bindCropAndStemInteractions(Block &block, BlockInteractionBehaviours &i);
+
+void bindPlantAndFloraBehaviours(Block &block, BlockBehaviours &b);
+void bindPlantAndFloraRandomTick(Block &block, BlockBehaviours &b);
+void bindPlantAndFloraInteractions(Block &block, BlockInteractionBehaviours &i);
+
+void bindGrowingPlantBehaviours(Block &block, BlockBehaviours &b);
+void bindGrowingPlantRandomTick(Block &block, BlockBehaviours &b);
+void bindGrowingPlantInteractions(Block &block, BlockInteractionBehaviours &i);
+
+} // namespace redstone::detail
