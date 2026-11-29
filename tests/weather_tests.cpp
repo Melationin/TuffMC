@@ -512,6 +512,63 @@ void testTickChunksPrecipitationLoadUnloadRefresh() {
                     "chunk reload restores chunk in cached precipitation list");
 }
 
+// Batch 1 A4：`tickChunks` 的降水刻必须遍历区块 section，而不能只落在世界底部。
+//
+// 对照 `ServerLevel.tickChunk`（26.1）的 `iceandsnow` 段：
+//   for (int i = 0; i < tickSpeed; i++)
+//     if (random.nextInt(48) == 0)
+//       tickPrecipitation(getBlockRandomPos(minX, 0, minZ, 15));
+// `Level.getBlockRandomPos(xo, yo, zo, yMask)` =
+//   `(xo + (val & 15), yo + (val >> 16 & yMask), zo + (val >> 8 & 15))`；
+// 高度只作为 0..15 的相对偏移给出，真实取样高度由 `tickPrecipitation` 内部的
+// `getHeightmapPos(MOTION_BLOCKING, pos)` 决定。历史实现把打包索引的 Y 位
+// （`(blockIdx >> 8) & 15`）当成绝对 Y，导致取样永远落在 `minY_ .. minY_+15`。
+//
+// 这个测试在 y = 200 放置可积雪表面，并断言降水刻确实发生在该高度。
+void testTickChunksPrecipitationSamplesHighSections() {
+  World world(-64, 320);
+  world.loadChunk(0, 0);
+  setChunkUniformBiome(world, 0, 0, "minecraft:snowy_plains");
+  world.setWeatherParameters(0, 6000, true, false);
+  world.setRainLevel(1.0f);
+  require(world.isRaining(), "rainLevel 1.0 makes world.isRaining() true");
+  world.rules.maxSnowAccumulationHeight = 3;
+
+  // 在 y = 200 铺一层石头作为雪的支撑面。
+  const int kSurfaceY = 200;
+  for (int x = 0; x < 16; ++x)
+    for (int z = 0; z < 16; ++z)
+      world.setBlock({x, kSurfaceY, z}, Blocks::STONE.defaultState(), 0);
+
+  require(world.getHeight(HeightmapType::MotionBlocking, 0, 0) == kSurfaceY + 1,
+          "heightmap reports the y=200 surface");
+
+  // 直接调用 tickPrecipitation 也应作用于 y=200（高度图取样已经正确）。
+  world.tickPrecipitation({0, 0, 0});
+  require(world.getBlock({0, kSurfaceY + 1, 0}).is(Blocks::SNOW),
+          "direct tickPrecipitation snows on the y=200 surface");
+
+  // 清空后改用 tickChunks 驱动：修复后随机刻必须能命中 y >= 200 的 section。
+  for (int x = 0; x < 16; ++x)
+    for (int z = 0; z < 16; ++z)
+      world.setBlock({x, kSurfaceY + 1, z}, Blocks::AIR.defaultState(), 0);
+
+  bool sawHighSection = false;
+  for (int i = 0; i < 4000 && !sawHighSection; ++i) {
+    world.tick();
+    for (int x = 0; x < 16 && !sawHighSection; ++x)
+      for (int z = 0; z < 16 && !sawHighSection; ++z)
+        if (world.getBlock({x, kSurfaceY + 1, z}).is(Blocks::SNOW))
+          sawHighSection = true;
+  }
+  require(sawHighSection,
+          "tickChunks precipitation reaches a y=200 surface (A4 bug fix)");
+
+  // 反证：世界底部（y = minY..minY+15）不应再被无条件写入雪。
+  // 那里没有支撑面，所以即使被采样也不会生成雪；此处只断言高度图取样点确实在 200。
+  require(world.getHeight(HeightmapType::MotionBlocking, 8, 8) == kSurfaceY + 1,
+          "heightmap still reports y=200 after ticking");
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -528,6 +585,7 @@ int main(int argc, char **argv) {
     testLevelDatWeatherPersistence(scratchDir);
     testWeatherAndGameruleCommands(protocolDir);
     testTickChunksPrecipitationLoadUnloadRefresh();
+    testTickChunksPrecipitationSamplesHighSections();
     std::cout << "weather tests passed\n";
     return 0;
   } catch (const std::exception &e) {

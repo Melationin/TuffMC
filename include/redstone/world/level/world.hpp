@@ -520,6 +520,17 @@ public:
                                            const BlockLootOptions &opts = {});
   void dropBlockLoot(Pos pos, const BlockState &state,
                      const BlockLootOptions &opts = {});
+  // 对应 `Block.getDrops(state, serverLevel, pos, blockEntity, entity, tool)`：
+  // 优先走方块的 `GetDropsFn` 覆写，没有覆写时回退到战利品表。
+  // 调用方通常应使用 `dropBlockLoot`，它同时负责生成物品实体。
+  std::vector<ItemStack> getBlockDrops(Pos pos, const BlockState &state,
+                                      const BlockLootOptions &opts = {});
+  // 对应 `BlockBehaviour.spawnAfterBreak(state, serverLevel, pos, tool,
+  // dropExperience)`：只做经验球等非物品产出的副作用，由方块自己的
+  // `SpawnAfterBreakFn` 槽位实现；物品掉落仍由 `dropBlockLoot` 负责。
+  // 受 `gameRule blockDrops` 门控（对应 `Block.popExperience` 里的检查）。
+  void spawnAfterBreak(Pos pos, const BlockState &state,
+                       const ItemStack *tool, bool dropExperience);
   void spawnPrimedTnt(Vec3 pos, int fuse = 80);
   void spawnFallingBlock(Vec3 pos, const BlockState &state);
   void spawnMinecart(Vec3 pos);

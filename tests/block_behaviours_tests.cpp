@@ -497,6 +497,95 @@ void testPushReactionEnumAndClassFlags() {
   assert(!Blocks::OAK_PLANKS.isSign());
 }
 
+// Batch 1 A3：比较器模拟输出补齐（逐条对照 26.1 源码）。
+void testAnalogOutputFurnacesStatueAndCandleCake() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{2, 64, 2};
+  const Direction dir = Direction::North;
+
+  // AbstractFurnaceBlock.getAnalogOutputSignal：
+  // AbstractContainerMenu.getRedstoneSignalFromBlockEntity -> 容器信号。
+  for (const Block *furnace :
+       {&Blocks::FURNACE, &Blocks::SMOKER, &Blocks::BLAST_FURNACE}) {
+    assert(furnace->hasAnalogOutputSignal());
+    world.setBlock(pos, furnace->defaultState(), 3);
+    assert(furnace->getAnalogOutputSignal(world, pos, world.getBlock(pos),
+                                          dir) == 0);
+  }
+  // 空熔炉读 0；放入满堆叠后应为非零容器信号（公式见 containers.cpp）。
+  world.setBlock(pos, Blocks::FURNACE.defaultState(), 3);
+  auto be = world.getBlockEntity(pos);
+  assert(be && be->type == BlockEntityType::Furnace);
+  auto *furnaceBe = blockEntityCast<AbstractFurnaceBlockEntity>(be.get());
+  assert(furnaceBe != nullptr);
+  furnaceBe->setItem(0, itemStack("minecraft:iron_ore", 64));
+  const int filled = Blocks::FURNACE.getAnalogOutputSignal(
+      world, pos, world.getBlock(pos), dir);
+  assert(filled > 0 && filled <= 15);
+  assert(filled ==
+         containerComparatorSignal(world, pos, world.getBlock(pos)));
+  furnaceBe->setItem(0, ItemStack{});
+  assert(Blocks::FURNACE.getAnalogOutputSignal(world, pos,
+                                               world.getBlock(pos), dir) == 0);
+}
+
+// CopperGolemStatueBlock.getAnalogOutputSignal == Pose.ordinal() + 1。
+void testAnalogOutputCopperGolemStatue() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{3, 64, 3};
+  const char *poses[] = {"standing", "sitting", "running", "star"};
+  for (int i = 0; i < 4; ++i) {
+    const BlockState state = Blocks::COPPER_GOLEM_STATUE.defaultState().with(
+        "copper_golem_pose", poses[i]);
+    world.setBlock(pos, state, 3);
+    assert(Blocks::COPPER_GOLEM_STATUE.hasAnalogOutputSignal());
+    assert(Blocks::COPPER_GOLEM_STATUE.getAnalogOutputSignal(
+               world, pos, state, Direction::North) == i + 1);
+  }
+  // 所有氧化变体都绑定同一个公式。
+  for (const Block *statue : {&Blocks::EXPOSED_COPPER_GOLEM_STATUE,
+                              &Blocks::WEATHERED_COPPER_GOLEM_STATUE,
+                              &Blocks::OXIDIZED_COPPER_GOLEM_STATUE}) {
+    assert(statue->hasAnalogOutputSignal());
+    const BlockState state =
+        statue->defaultState().with("copper_golem_pose", "star");
+    assert(statue->getAnalogOutputSignal(world, pos, state,
+                                         Direction::North) == 4);
+  }
+}
+
+// CandleCakeBlock.getAnalogOutputSignal == CakeBlock.FULL_CAKE_SIGNAL == 14。
+void testAnalogOutputCandleCake() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{4, 64, 4};
+  for (const Block *cake :
+       {&Blocks::CANDLE_CAKE, &Blocks::WHITE_CANDLE_CAKE,
+        &Blocks::BLACK_CANDLE_CAKE, &Blocks::RED_CANDLE_CAKE}) {
+    assert(cake->isCandleCake());
+    assert(cake->hasAnalogOutputSignal());
+    world.setBlock(pos, cake->defaultState(), 3);
+    assert(cake->getAnalogOutputSignal(world, pos, world.getBlock(pos),
+                                       Direction::North) == 14);
+  }
+  // 完整蛋糕本身也是 14（getOutputSignal(0) == (7 - 0) * 2）。
+  world.setBlock(pos, Blocks::CAKE.defaultState(), 3);
+  assert(Blocks::CAKE.getAnalogOutputSignal(world, pos, world.getBlock(pos),
+                                            Direction::North) == 14);
+}
+
+// 仍缺方块实体的模拟输出必须保持“无槽位”，绝不返回伪造值。
+void testAnalogOutputStillUnmodelled() {
+  for (const Block *block : {&Blocks::LECTERN, &Blocks::JUKEBOX,
+                             &Blocks::CHISELED_BOOKSHELF,
+                             &Blocks::DECORATED_POT, &Blocks::CRAFTER}) {
+    // hasAnalogOutputSignal() 反映槽位是否存在；这些 BE 尚未建模，
+    // 因此槽位为空（比较器读取为 0），而不是返回一个猜测值。
+    assert(!block->hasAnalogOutputSignal());
+  }
+}
 } // namespace
 
 int main() {
@@ -508,6 +597,10 @@ int main() {
   testPrecipitationDispatch();
   testInteractionPlacementSurvivalAndBonemeal();
   testPushReactionEnumAndClassFlags();
+  testAnalogOutputFurnacesStatueAndCandleCake();
+  testAnalogOutputCopperGolemStatue();
+  testAnalogOutputCandleCake();
+  testAnalogOutputStillUnmodelled();
   std::cout << "block_behaviours_tests passed!\n";
   return 0;
 }

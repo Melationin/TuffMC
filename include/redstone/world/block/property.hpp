@@ -161,6 +161,15 @@ enum class Instrument : std::uint8_t {
 };
 enum class WallSide : std::uint8_t { None, Low, Tall };
 
+// 对应 26.1 `net/minecraft/world/level/block/Mirror`：结构模板与世界内方块
+// 镜像变换的轴。定义在方块属性层，使 `BlockBehaviours::MirrorFn` 与
+// `redstone::worldgen` 的结构模板变换共用同一类型。
+enum class Mirror : std::uint8_t {
+  None,
+  LeftRight, // INVERT_Z
+  FrontBack, // INVERT_X
+};
+
 // 面向注册表与导入边界的名称解析函数：仅在方块静态注册期或外部状态解析时执行，
 // 绝不进入逐刻模拟的热路径。
 bool propertyKindFromName(std::string_view name, PropertyKind &out);

@@ -19,6 +19,7 @@ namespace redstone {
 class Block;
 class BlockRef;
 class BlockState;
+class BlockEntity;
 class Entity;
 class InsideBlockEffectApplier;
 class Projectile;
@@ -26,6 +27,8 @@ class Random;
 class RandomTickAccess;
 class World;
 enum class Direction;
+enum class Mirror : std::uint8_t;
+enum class Rotation;
 enum class Precipitation : std::uint8_t;
 enum class BlockEntityType : std::uint8_t;
 struct BlockHitResult;
@@ -100,6 +103,8 @@ void bindRandomTickBehaviour(Block &block);
 void bindRedstoneBehaviours(Block &block);
 void bindEntityBlockBehaviours(Block &block);
 void bindInteractionBehaviours(Block &block);
+void bindBlockDropsBehaviours(Block &block);
+void bindBlockTransformOverrides(Block &block);
 std::uint32_t internState(const Block *block);
 struct Tables;
 Tables &tables();
@@ -406,6 +411,16 @@ inline BlockCollisionKind stateCollisionKindId(BlockState::Id id) {
 
 bool stateBlocksMotion(const BlockState &state);
 bool stateIsRedstoneConductor(const BlockState &state);
+// 对应 `Block.getDrops` 的入参集合（`LootParams` 的方块侧子集）：
+// 由 `World::getBlockDrops` 填充后交给 `BlockBehaviours::GetDropsFn`
+// 或默认战利品表求值。
+struct BlockDropsContext {
+  const ItemStack *tool = nullptr;
+  Entity *breaker = nullptr;
+  const BlockEntity *blockEntity = nullptr;
+  std::optional<float> explosionRadius;
+};
+
 struct BlockRegistration {
   std::string name;
   BlockMetadata metadata;
@@ -439,6 +454,23 @@ struct BlockBehaviours {
   using UpdateIndirectNeighbourShapesFn = void (*)(World &world, Pos pos,
                                                    const BlockState &state,
                                                    int flags, int limit);
+  // 对应 `BlockBehaviour.rotate` / `BlockBehaviour.mirror`：在放置旋转、结构生成与
+  // 命令旋转等场景下变换方块状态。默认槽位是通用属性变换（facing/axis/
+  // orientation/rotation/四向连接/rail shape）；原版 `BlockBehaviour` 的默认实现返回
+  // 原状态，本引擎把原版分散在 60+ 个子类里的通用覆写合并进了默认实现。
+  using RotateFn = BlockState (*)(const BlockState &state, Rotation rotation);
+  using MirrorFn = BlockState (*)(const BlockState &state, Mirror mirror);
+  // 对应 `Block.getDrops(state, serverLevel, pos, blockEntity, entity, tool)`：
+  // `nullptr` 表示走战利品表（`World::evaluateBlockLoot`），非空则完全取代战利品表求值。
+  using GetDropsFn = std::vector<ItemStack> (*)(World &world, Pos pos,
+                                               const BlockState &state,
+                                               const BlockDropsContext &ctx);
+  // 对应 `BlockBehaviour.spawnAfterBreak(state, serverLevel, pos, tool, dropExperience)`：
+  // 仅做经验球等非物品产出的副作用，物品掉落由 `GetDropsFn` / 战利品表负责。
+  using SpawnAfterBreakFn = void (*)(World &world, Pos pos,
+                                     const BlockState &state,
+                                     const ItemStack &tool,
+                                     bool dropExperience);
 
   OnPlaceFn onPlace = nullptr;
   AffectRemovalFn affectNeighborsAfterRemoval = nullptr;
@@ -448,6 +480,10 @@ struct BlockBehaviours {
   ScheduledTickFn tick = nullptr;
   BlockEventFn triggerEvent = nullptr;
   RandomTickFn randomTick = nullptr;
+  RotateFn rotate = nullptr;
+  MirrorFn mirror = nullptr;
+  GetDropsFn getDrops = nullptr;
+  SpawnAfterBreakFn spawnAfterBreak = nullptr;
 };
 
 // 红石信号与比较器模拟输出行为分发表：在注册期由 `bindRedstoneBehaviours` 一次性绑定。
@@ -630,6 +666,19 @@ public:
   RandomTickResult randomTick(RandomTickAccess &level, Pos pos,
                               const BlockState &state, Random &random) const;
 
+  // 对应 `BlockBehaviour.rotate` / `BlockBehaviour.mirror`。
+  BlockState rotate(const BlockState &state, Rotation rotation) const;
+  BlockState mirror(const BlockState &state, Mirror mirror) const;
+  // 对应 `Block.getDrops(state, serverLevel, pos, blockEntity, entity, tool)`：
+  // 返回 `std::nullopt` 表示该方块没有 `getDrops` 覆写，调用方应回退到战利品表。
+  std::optional<std::vector<ItemStack>>
+  getDrops(World &world, Pos pos, const BlockState &state,
+           const BlockDropsContext &ctx) const;
+  bool hasGetDropsOverride() const { return behaviours_.getDrops != nullptr; }
+  // 对应 `BlockBehaviour.spawnAfterBreak`；默认无任何副作用。
+  void spawnAfterBreak(World &world, Pos pos, const BlockState &state,
+                       const ItemStack &tool, bool dropExperience) const;
+
   // 红石信号与模拟输出分派。
   bool isSignalSource(const World &world, const BlockState &state) const;
   int getSignal(const World &world, Pos pos, const BlockState &state,
@@ -681,6 +730,8 @@ private:
   friend void detail::bindRedstoneBehaviours(Block &block);
   friend void detail::bindEntityBlockBehaviours(Block &block);
   friend void detail::bindInteractionBehaviours(Block &block);
+  friend void detail::bindBlockDropsBehaviours(Block &block);
+  friend void detail::bindBlockTransformOverrides(Block &block);
   std::string name_;
   BlockMetadata metadata_;
   StateDefinition definition_;

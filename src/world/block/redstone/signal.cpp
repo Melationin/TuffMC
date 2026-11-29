@@ -75,6 +75,37 @@ int poweredUpDirectSignal(const World &, Pos, const BlockState &state,
   return (direction == Direction::Up && poweredOf(state)) ? 15 : 0;
 }
 
+// 对应 `AbstractFurnaceBlock.getAnalogOutputSignal` 的容器语义：
+// `AbstractContainerMenu.getRedstoneSignalFromBlockEntity` 对本引擎里已有的熔炉类
+// 容器方块实体求 `containerComparatorSignal`（与 `containers.cpp` 中其它容器一致）。
+// TODO: `AbstractFurnaceBlockEntity.getTotalCookTime` / `getCookProgress` 在本版本
+// 并不参与模拟输出计算（原版 26.1 的 `AbstractFurnaceBlock` 直接返回容器信号）；
+// 若将来需要按烧炼进度输出，应新增独立的 `getAnalogOutputSignal` 覆写而不是改动此处。
+int furnaceAnalogOutput(World &world, Pos pos, const BlockState &state,
+                        Direction) {
+  return containerComparatorSignal(world, pos, state);
+}
+
+// 对应 `CopperGolemStatueBlock.getAnalogOutputSignal`：`POSE` 枚举序号 + 1。
+int copperGolemStatueAnalogOutput(World &, Pos, const BlockState &state,
+                                  Direction) {
+  return static_cast<int>(
+             propertyValue(state, PropertyKind::CopperGolemPose, 0)) +
+         1;
+}
+
+// 对应 `CandleCakeBlock.getAnalogOutputSignal`：恒为 `CakeBlock.FULL_CAKE_SIGNAL`，
+// 即 `getOutputSignal(0) == (7 - 0) * 2 == 14`。
+int candleCakeAnalogOutput(World &, Pos, const BlockState &, Direction) {
+  return (7 - 0) * 2;
+}
+
+// `LecternBlock` / `JukeboxBlock` / `ChiseledBookShelfBlock` / `DecoratedPotBlock` /
+// `CrafterBlock` 的模拟输出都需要对应方块实体（`getRedstoneSignal` /
+// `getComparatorOutput` / `getLastInteractedSlot`），而这些 BE 尚未建模；
+// 它们保持无 `getAnalogOutputSignal` 槽位（`hasAnalogOutputSignal()` 为 false），
+// 绝不返回伪造值。见 `docs/block-functionality-plan.md` 的 Batch 5 / Batch 9。
+
 // ---- getAnalogOutputSignal ----
 int detectorRailAnalogOutput(World &world, Pos pos, const BlockState &state,
                              Direction) {
@@ -227,10 +258,28 @@ void bindRedstoneBehaviours(Block &block) {
                                  Direction) {
       return propertyValue(st, PropertyKind::Eye) != 0 ? 15 : 0;
     };
+  } else if (&block == &Blocks::FURNACE || &block == &Blocks::SMOKER ||
+             &block == &Blocks::BLAST_FURNACE) {
+    // `AbstractFurnaceBlock` 是 `BaseEntityBlock` 的子类，容器信号走方块实体；
+    // `containers.cpp` 已把三种熔炉 BE 描述符的 `analogOutput` 接到
+    // `containerComparatorSignal`，此处只需把方块侧的槽位接上。
+    s.getAnalogOutputSignal = &furnaceAnalogOutput;
+  } else if (&block == &Blocks::COPPER_GOLEM_STATUE ||
+             &block == &Blocks::EXPOSED_COPPER_GOLEM_STATUE ||
+             &block == &Blocks::WEATHERED_COPPER_GOLEM_STATUE ||
+             &block == &Blocks::OXIDIZED_COPPER_GOLEM_STATUE) {
+    s.getAnalogOutputSignal = &copperGolemStatueAnalogOutput;
+  } else if (block.isCandleCake()) {
+    s.getAnalogOutputSignal = &candleCakeAnalogOutput;
   }
-  // TODO: remaining analog-output blocks (furnace, smoker, blast_furnace,
-  // lectern, jukebox, chiseled_bookshelf, decorated_pot, crafter) still lack
-  // BlockEntity storage.
+  // 仍缺方块实体支撑的模拟输出（原版逐条对照）：
+  //   - `LecternBlock`：`LecternBlockEntity.getRedstoneSignal`（Batch 5）
+  //   - `JukeboxBlock`：`JukeboxBlockEntity.getComparatorOutput`（Batch 5）
+  //   - `ChiseledBookShelfBlock`：`ChiseledBookShelfBlockEntity.getLastInteractedSlot`（Batch 9）
+  //   - `DecoratedPotBlock`：容器信号，需 `DecoratedPotBlockEntity`（Batch 5/9）
+  //   - `CrafterBlock`：`CrafterBlockEntity.getRedstoneSignal`（Batch 9）
+  // 这些方块当前 `hasAnalogOutputSignal()` 返回 false，比较器读取为 0；
+  // TODO 在上述方块实体建模后按各自公式接线。
 }
 } // namespace detail
 

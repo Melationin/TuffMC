@@ -1,0 +1,196 @@
+#include "redstone/world/block/block_drops.hpp"
+
+#include "world/level/internal.hpp"
+#include "redstone/world/block/block_transform.hpp"
+#include "redstone/world/entity/item/experience_orb.hpp"
+#include "redstone/world/item/enchantment.hpp"
+#include "redstone/world/item/item.hpp"
+
+#include <array>
+#include <cstdint>
+
+namespace redstone {
+namespace detail {
+void bindBlockDropsBehaviours(Block &block);
+} // namespace detail
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// DropExperienceBlock 的 xpRange 表：逐条对照 26.1 `Blocks.java` 里
+// `new DropExperienceBlock(...)` 的 `IntProvider` 实参。
+//   ConstantInt.of(0)   -> 金/铁/铜矿，永远 0 经验（原版仍然调用 tryDropExperience，
+//                          但因为 experience == 0 不会生成经验球）。
+//   UniformInt.of(a, b) -> `Mth.randomBetweenInclusive`，即 `a + nextInt(b - a + 1)`。
+// ---------------------------------------------------------------------------
+struct ExperienceRange {
+  int minInclusive;
+  int maxInclusive;
+};
+
+constexpr ExperienceRange kNoExperience{0, 0};
+
+ExperienceRange oreExperienceRange(const Block &block) {
+  // coal_ore / deepslate_coal_ore: UniformInt(0, 2)
+  if (&block == &Blocks::COAL_ORE || &block == &Blocks::DEEPSLATE_COAL_ORE)
+    return {0, 2};
+  // nether_gold_ore: UniformInt(0, 1)
+  if (&block == &Blocks::NETHER_GOLD_ORE)
+    return {0, 1};
+  // lapis_ore / deepslate_lapis_ore / nether_quartz_ore: UniformInt(2, 5)
+  if (&block == &Blocks::LAPIS_ORE || &block == &Blocks::DEEPSLATE_LAPIS_ORE ||
+      &block == &Blocks::NETHER_QUARTZ_ORE)
+    return {2, 5};
+  // diamond_ore / deepslate_diamond_ore / emerald_ore / deepslate_emerald_ore:
+  // UniformInt(3, 7)
+  if (&block == &Blocks::DIAMOND_ORE ||
+      &block == &Blocks::DEEPSLATE_DIAMOND_ORE ||
+      &block == &Blocks::EMERALD_ORE ||
+      &block == &Blocks::DEEPSLATE_EMERALD_ORE)
+    return {3, 7};
+  // gold_ore / deepslate_gold_ore / iron_ore / deepslate_iron_ore /
+  // copper_ore / deepslate_copper_ore: ConstantInt(0)
+  return kNoExperience;
+}
+
+bool isDropExperienceBlock(const Block &block) {
+  return &block == &Blocks::GOLD_ORE || &block == &Blocks::DEEPSLATE_GOLD_ORE ||
+         &block == &Blocks::IRON_ORE || &block == &Blocks::DEEPSLATE_IRON_ORE ||
+         &block == &Blocks::COPPER_ORE ||
+         &block == &Blocks::DEEPSLATE_COPPER_ORE ||
+         &block == &Blocks::COAL_ORE || &block == &Blocks::DEEPSLATE_COAL_ORE ||
+         &block == &Blocks::NETHER_GOLD_ORE || &block == &Blocks::LAPIS_ORE ||
+         &block == &Blocks::DEEPSLATE_LAPIS_ORE ||
+         &block == &Blocks::NETHER_QUARTZ_ORE ||
+         &block == &Blocks::DIAMOND_ORE ||
+         &block == &Blocks::DEEPSLATE_DIAMOND_ORE ||
+         &block == &Blocks::EMERALD_ORE ||
+         &block == &Blocks::DEEPSLATE_EMERALD_ORE;
+}
+
+// 对应 `EnchantmentHelper.processBlockExperience`：26.1 里唯一带
+// `EnchantmentEffectComponents.BLOCK_EXPERIENCE` 效果的附魔是 `silk_touch`
+// （`SetValue(0.0F)`，见 `Enchantments.java:675`），因此精确值等价于"含精准采集则归零"。
+// TODO: 通用的 `EnchantmentValueEffect` / `SetValue` 数据驱动语料尚未建模；当前只覆盖
+// silk_touch 这一条真实存在的效果分量，其余附魔不携带该分量，返回原值即原版行为。
+int processBlockExperience(const ItemStack &tool, int amount) {
+  if (amount <= 0)
+    return 0;
+  if (tool.enchantmentLevel("minecraft:silk_touch") > 0)
+    return 0;
+  return amount;
+}
+
+// 对应 `Block.tryDropExperience`。
+void tryDropExperience(World &world, Pos pos, const ItemStack &tool,
+                       ExperienceRange range) {
+  const int span = range.maxInclusive - range.minInclusive + 1;
+  const int sampled = span <= 0
+                          ? range.minInclusive
+                          : world.random.nextInt(span) + range.minInclusive;
+  const int experience = processBlockExperience(tool, sampled);
+  if (experience > 0)
+    popBlockExperience(world, pos, experience);
+}
+
+// ---- spawnAfterBreak 绑定 ----
+
+void dropExperienceBlockSpawnAfterBreak(World &world, Pos pos,
+                                        const BlockState &state,
+                                        const ItemStack &tool,
+                                        bool dropExperience) {
+  if (!dropExperience)
+    return;
+  tryDropExperience(world, pos, tool, oreExperienceRange(state.block()));
+}
+
+// 对应 `SpawnerBlock.spawnAfterBreak`：`15 + nextInt(15) + nextInt(15)`。
+void spawnerSpawnAfterBreak(World &world, Pos pos, const BlockState &,
+                            const ItemStack &, bool dropExperience) {
+  if (!dropExperience)
+    return;
+  const int magicCount =
+      15 + world.random.nextInt(15) + world.random.nextInt(15);
+  popBlockExperience(world, pos, magicCount);
+}
+
+// 对应 `RedStoneOreBlock.spawnAfterBreak`：`UniformInt.of(1, 5)`。
+void redstoneOreSpawnAfterBreak(World &world, Pos pos, const BlockState &,
+                                const ItemStack &tool, bool dropExperience) {
+  if (!dropExperience)
+    return;
+  tryDropExperience(world, pos, tool, ExperienceRange{1, 5});
+}
+
+// 对应 `SculkSensorBlock` / `SculkShriekerBlock` / `SculkCatalystBlock` 的
+// `ConstantInt.of(5)`。
+void sculkConstantFiveSpawnAfterBreak(World &world, Pos pos, const BlockState &,
+                                      const ItemStack &tool,
+                                      bool dropExperience) {
+  if (!dropExperience)
+    return;
+  tryDropExperience(world, pos, tool, ExperienceRange{5, 5});
+}
+
+// 对应 `InfestedBlock.spawnAfterBreak`：掉落蠹虫的生成副作用依赖实体层，
+// 尚未建模。这里保留空实现 + TODO，而不是伪造一个"已完成"行为。
+void infestedSpawnAfterBreak(World &, Pos, const BlockState &, const ItemStack &,
+                             bool dropExperience) {
+  if (!dropExperience)
+    return;
+  // TODO: InfestedBlock.spawnInfestation —— 需要 Silverfish 实体与
+  // `EnchantmentTags.PREVENTS_INFESTED_SPAWNS` 判定。该路径未实现；
+  // 物品掉落仍由战利品表正常产出。
+}
+
+} // namespace
+
+// 对应 `ExperienceOrb.award`：按 `getExperienceValue` 的分档把总量拆成若干经验球。
+void popBlockExperience(World &world, Pos pos, int amount) {
+  if (amount <= 0)
+    return;
+  const Vec3 center{static_cast<double>(pos.x) + 0.5,
+                    static_cast<double>(pos.y) + 0.5,
+                    static_cast<double>(pos.z) + 0.5};
+  // 对应 `ExperienceOrb.getExperienceValue`：逐级取不超过剩余量的最大值；
+  // 最后一级是 `maxValue >= 3 ? 3 : 1`（不是恒为 1）。
+  static constexpr std::array<int, 9> kAwardTiers{2477, 1237, 617, 307,
+                                                 149,  73,   37,  17,
+                                                 7};
+  while (amount > 0) {
+    int split = amount >= 3 ? 3 : 1;
+    for (const int tier : kAwardTiers) {
+      if (amount >= tier) {
+        split = tier;
+        break;
+      }
+    }
+    amount -= split;
+    // TODO: `ExperienceOrb.tryMergeToExisting`（同位置 1x1x1 盒内的经验球合并）
+    // 尚未建模，当前总是生成新实体。
+    world.addEntity(std::make_shared<ExperienceOrb>(world, center, split));
+  }
+}
+
+namespace detail {
+void bindBlockDropsBehaviours(Block &block) {
+  auto &b = block.behaviours_;
+  if (isDropExperienceBlock(block)) {
+    b.spawnAfterBreak = &dropExperienceBlockSpawnAfterBreak;
+  } else if (&block == &Blocks::SPAWNER) {
+    b.spawnAfterBreak = &spawnerSpawnAfterBreak;
+  } else if (&block == &Blocks::REDSTONE_ORE ||
+             &block == &Blocks::DEEPSLATE_REDSTONE_ORE) {
+    b.spawnAfterBreak = &redstoneOreSpawnAfterBreak;
+  } else if (&block == &Blocks::SCULK_SENSOR ||
+             &block == &Blocks::CALIBRATED_SCULK_SENSOR ||
+             &block == &Blocks::SCULK_SHRIEKER ||
+             &block == &Blocks::SCULK_CATALYST) {
+    b.spawnAfterBreak = &sculkConstantFiveSpawnAfterBreak;
+  }
+  // TODO: InfestedBlock 的蠹虫生成副作用见 infestedSpawnAfterBreak 的说明；
+  // 该路径未接线，因为空实现不应伪装成已完成行为。
+}
+} // namespace detail
+
+} // namespace redstone

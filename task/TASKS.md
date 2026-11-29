@@ -78,3 +78,52 @@
     （不在计划 5.1 列表内）。
   - 未运行真实 26.1 JVM 差分测试；本阶段结论属于「源码对照 + C++ CTest 回归」，不声称原版等价。
 - commit: 0f24c5d
+
+## Batch 1 — 零依赖低风险基建（block-functionality 分支）
+
+- 范围：A1 `getDrops` 覆写槽 + `spawnAfterBreak`（方块经验）、A2 `rotate`/`mirror` 公共接口、
+  A3 `getAnalogOutputSignal` 补齐、A4 `tickPrecipitation` Y 坐标 bug、A5 活塞 `Ignore` 语义 +
+  成对方块。详细源码对照、边界与 TODO 见 [docs/batch1-infrastructure.md](docs/batch1-infrastructure.md)。
+- 源码依据（只读 26.1）：`BlockBehaviour.java` / `DropExperienceBlock.java` / `SpawnerBlock.java` /
+  `RedStoneOreBlock.java` / `Sculk*Block.java` / `ExperienceOrb.java` / `Enchantments.java`、
+  `StairBlock.java` / `DoorBlock.java` / `BaseRailBlock.java` / `VineBlock.java` / `CrossCollisionBlock.java` /
+  `StandingSignBlock.java` / `SkullBlock.java` / `BannerBlock.java` / `FrontAndTop.java`、
+  `AbstractFurnaceBlock.java` / `CopperGolemStatueBlock.java` / `CandleCakeBlock.java`、
+  `ServerLevel.tickChunk` + `Level.getBlockRandomPos`、`PistonBaseBlock.java` +
+  `PistonStructureResolver.java` + `PushReaction.java`。
+- 改动文件：
+  - 新增：`include/redstone/world/block/block_transform.hpp`、`include/redstone/world/block/block_drops.hpp`、
+    `src/world/block/block_transform.cpp`、`src/world/block/block_transform_overrides.{hpp,cpp}`、
+    `src/world/block/block_drops.cpp`、`tests/block_transform_tests.cpp`、`tests/block_drops_tests.cpp`、
+    `docs/batch1-infrastructure.md`。
+  - 修改：`include/redstone/world/block/block.hpp`、`include/redstone/world/block/property.hpp`、
+    `include/redstone/world/levelgen/structure.hpp`、`include/redstone/world/level/world.hpp`、
+    `src/world/block/block_behaviours.cpp`、`src/world/block/entity/piston.cpp`、
+    `src/world/block/redstone/signal.cpp`、`src/world/level/world_tick.cpp`、
+    `src/world/levelgen/jigsaw.cpp`、`src/world/loot/loot_table.cpp`、`CMakeLists.txt`、
+    `tests/block_behaviours_tests.cpp`、`tests/piston_tests.cpp`、`tests/weather_tests.cpp`。
+- 构建与测试：
+  - `ninja -C build`：0 error、0 新增 warning。
+  - `ctest --test-dir build --output-on-failure -j8`：**95/95 通过**（原 93 + 新增
+    `block_transform`、`block_drops`）。
+- A4 bug 修复要点：`tickPrecipitation` 的取样坐标由 `(blockIdx >> 8) & 15`（被当作绝对 Y）
+  改为 `minY + sectionBaseY + ((blockIdx >> 8) & 15)`，对齐 `ServerLevel.tickChunk` 里
+  `getBlockRandomPos(minX, 0, minZ, 15)` 的 `yo == 0` + 相对偏移语义。既有测试断言未做任何
+  迁就性修改；新增 `testTickChunksPrecipitationSamplesHighSections` 在 y=200 断言降水刻可达。
+- A5 结论：26.1 的 `PushReaction.IGNORE` **只用于实体**（`ArmorStand.isMarker` / `Display` /
+  `Interaction` / `Marker` / `OminousItemSpawner`），方块侧 0 个；`moving_piston` 与 `piston_head`
+  都是 `PushReaction.BLOCK`。成对方块（床/门/高植物）在原版没有专门的活塞分支，它们都是
+  `DESTROY`，另一半靠各自 `updateShape` 坍塌；本引擎这几族 `updateShape` 尚未建模，因此把配对
+  的另一半一并加入 `toDestroy`。活塞更新顺序未改动。
+- 明确没做：
+  - `InfestedBlock.spawnInfestation`（需蠹虫实体与 `PREVENTS_INFESTED_SPAWNS` 判定）。
+  - `ExperienceOrb.tryMergeToExisting`（经验总量正确，实体条数可能多于原版）。
+  - `EnchantmentHelper.processBlockExperience` 的通用数据驱动效果分量；当前精确覆盖 26.1 里唯一
+    真实存在的 `silk_touch -> SetValue(0)`。
+  - `lectern` / `jukebox` / `chiseled_bookshelf` / `decorated_pot` / `crafter` 的模拟输出
+    （对应 BE 未建模，保持无槽位而非伪造返回值）。
+  - `tickChunks` 降水刻仍未逐 section 取样（`nextRandomBlockIndex()` 只产生 12 位索引，
+    `>> 16 == 0`）；真正修复需要拆分与随机刻共用的 `randValue_` 序列，会改变
+    `docs/update-order-audit.md` 记录的更新顺序，超出本批次约束。
+  - 未运行真实 26.1 服务端差分测试；结论属于「源码对照 + C++ CTest 回归」。
+- commit: 19459ec

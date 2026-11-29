@@ -2119,13 +2119,40 @@ std::vector<ItemStack> World::evaluateBlockLoot(Pos pos, const BlockState &state
   return table->getRandomItems(params);
 }
 
+// 对应 `Block.getDrops(state, serverLevel, pos, blockEntity, entity, tool)`：
+// 有 `GetDropsFn` 覆写时完全取代战利品表，否则回退到 `evaluateBlockLoot`。
+std::vector<ItemStack> World::getBlockDrops(Pos pos, const BlockState &state,
+                                          const BlockLootOptions &options) {
+  BlockDropsContext ctx;
+  ctx.tool = options.tool;
+  ctx.breaker = options.breaker;
+  ctx.blockEntity = options.blockEntity;
+  ctx.explosionRadius = options.explosionRadius;
+  if (auto overridden = state.block().getDrops(*this, pos, state, ctx))
+    return std::move(*overridden);
+  return evaluateBlockLoot(pos, state, options);
+}
+
+// 对应 `BlockBehaviour.spawnAfterBreak`；`Block.popExperience` 内部同样受
+// `gameRule blockDrops` 门控，因此这里在入口处统一检查。
+void World::spawnAfterBreak(Pos pos, const BlockState &state,
+                            const ItemStack *tool, bool dropExperience) {
+  if (!rules.blockDrops)
+    return;
+  ItemStack emptyTool;
+  state.block().spawnAfterBreak(*this, pos, state,
+                                tool ? *tool : emptyTool, dropExperience);
+}
+
 void World::dropBlockLoot(Pos pos, const BlockState &state,
                           const BlockLootOptions &options) {
   if (options.checkGameRule && !rules.blockDrops)
     return;
-  for (const auto &drop : evaluateBlockLoot(pos, state, options)) {
+  for (const auto &drop : getBlockDrops(pos, state, options)) {
     spawnItem(pos, drop);
   }
+  // 对应 `Block.dropResources` 里的 `state.spawnAfterBreak(..., true)`。
+  spawnAfterBreak(pos, state, options.tool, true);
 }
 
 } // namespace redstone

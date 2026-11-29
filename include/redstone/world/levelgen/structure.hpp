@@ -110,12 +110,6 @@ enum class LiquidSettings : std::uint8_t {
   ApplyWaterlogging,
 };
 
-enum class Mirror : std::uint8_t {
-  None,
-  LeftRight,
-  FrontBack,
-};
-
 struct BoundingBox {
   int minX = 0;
   int minY = 0;

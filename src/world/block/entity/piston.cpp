@@ -55,6 +55,60 @@ bool sticks(const BlockState &a, const BlockState &b) {
 bool base(const BlockState &s) {
   return s.block().isPiston();
 }
+
+// 成对方块（床 / 门 / 高植物）的另一半位置。原版 `PistonStructureResolver` 不
+// 特殊对待这些方块：它们各自是独立的 `PushReaction.DESTROY` 方块，活塞推动
+// 其一半时另一半由各自的 `updateShape` 自行坍塌。本引擎把这条语义显式建模，
+// 以防出现“一半被推走、另一半悬空存活”的偏差。
+// 返回 `std::nullopt` 表示该状态不是成对方块。
+std::optional<Pos> pairedBlockPartner(const BlockState &s, Pos pos) {
+  // 床：`BedBlock.PART` 为 head/foot，另一半沿 FACING 方向相邻。
+  if (s.block().isBed() && s.hasProperty("part")) {
+    const Direction f = facing(s);
+    const bool isHead = s.getView("part", "foot") == "head";
+    return isHead ? pos.relative(opposite(f)) : pos.relative(f);
+  }
+  // 门：`DoorBlock.HALF` 为 upper/lower，另一半在正上方/正下方。
+  if (s.block().isDoor() && s.hasProperty("half")) {
+    const bool isUpper = s.getView("half", "lower") == "upper";
+    return isUpper ? pos.relative(Direction::Down)
+                   : pos.relative(Direction::Up);
+  }
+  // 高植物（`DoublePlantBlock` 等）：同样的 upper/lower 结构，无其它配对属性。
+  if (s.hasProperty("half") && !s.hasProperty("hinge") &&
+      !s.hasProperty("facing") && !s.hasProperty("part")) {
+    const bool isUpper = s.getView("half", "lower") == "upper";
+    return isUpper ? pos.relative(Direction::Down)
+                   : pos.relative(Direction::Up);
+  }
+  return std::nullopt;
+}
+
+// 成对方块（床 / 门 / 高植物）在活塞里都是 `PushReaction.DESTROY`：
+// `PistonStructureResolver` 只把当前这一格加入 `toDestroy`，另一半靠各自的
+// `updateShape`（`BedBlock` / `DoorBlock` / `DoublePlantBlock`）自行坍塌掉落。
+// 本引擎这几族的 `updateShape` 尚未建模（见 docs 的 Batch 7/8），因此这里显式把
+// 另一半一并纳入 `toDestroy`，得到与原版可观测结果一致的效果：两半一起消失并各自
+// 产出战利品表掉落，绝不留下悬空的半块。
+//
+// 之所以只在 `toDestroy` 路径上配对（而不是把配对写进 `isPushable`）：原版
+// `isPushable` 对 DESTROY 方块只看 `allowDestroyable`，从不为配对破例；把配对塞进
+// `isPushable` 会让本来应当被推的方块被误判为不可推。
+void addPairedHalfToDestroy(World &w, Pos pos, const BlockState &s,
+                            std::vector<Pos> &destroy) {
+  const std::optional<Pos> partner = pairedBlockPartner(s, pos);
+  if (!partner.has_value())
+    return;
+  if (!w.isLoaded(*partner))
+    return; // 未加载的另一半由后续形状更新 / 区块加载处理
+  const BlockState partnerState = w.getBlock(*partner);
+  if (!partnerState.sameBlock(s))
+    return; // 另一半已不是同种方块：交由原版 updateShape 语义处理
+  for (const Pos &existing : destroy)
+    if (eq(existing, *partner))
+      return;
+  destroy.push_back(*partner);
+}
 BlockState moving(Direction d, bool stickyType = false) {
   return Blocks::MOVING_PISTON.defaultState()
       .with(PropertyKind::Facing, static_cast<std::uint8_t>(static_cast<Facing>(d)))
@@ -120,10 +174,21 @@ bool pistonIsPushable(World &w, Pos p, const BlockState &s, Direction d,
   if (metadata.hardness == -1 || s.getView("hardness") == "-1" ||
       reaction == PushReaction::Block)
     return false;
+  // 对应 `PistonBaseBlock.isPushable` 里的 `switch (state.getPistonPushReaction())`：
+  // `IGNORE` 在该 switch 中没有分支，因此落到末尾的 `return !state.hasBlockEntity()`。
   if (reaction == PushReaction::Destroy)
     return allowDestroy;
   if (reaction == PushReaction::PushOnly)
     return d == connection;
+  // TODO: `PushReaction.IGNORE` 目前没有任何方块声明——26.1 的 `Blocks.java` 中
+  // IGNORE 只出现在实体侧（`ArmorStand.isMarker`、`Display`、`Interaction`、
+  // `Marker`、`OminousItemSpawner` 的 `getPistonPushReaction`；方块属性只有
+  // NORMAL / DESTROY / BLOCK / PUSH_ONLY 四种）。该分支显式保留，使将来引入
+  // IGNORE 方块时行为自动正确：结构解析仍把它当作可推的普通方块，只有实体层面
+  // 由 `PistonMovingBlockEntity` 跳过（实体侧尚未建模，见 docs）。
+  if (reaction == PushReaction::Ignore)
+    return !(s.block().hasBlockEntity() ||
+             s.getView("has_block_entity") == "true");
   return !(s.block().hasBlockEntity() ||
            s.getView("has_block_entity") == "true");
 }
@@ -138,6 +203,7 @@ bool PistonStructureResolver::resolve() {
   if (!pistonIsPushable(world_, start_, s, movement_, false, facing_)) {
     if (extending_ && pushReactionOf(s) == PushReaction::Destroy) {
       destroy_.push_back(start_);
+      addPairedHalfToDestroy(world_, start_, s, destroy_);
       return true;
     }
     return false;
@@ -198,6 +264,7 @@ bool PistonStructureResolver::addBlockLine(Pos start, Direction connection) {
       return false;
     if (pushReactionOf(s) == PushReaction::Destroy) {
       destroy_.push_back(p);
+      addPairedHalfToDestroy(world_, p, s, destroy_);
       return true;
     }
     if (pushCount_ >= 12)

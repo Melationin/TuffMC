@@ -1,5 +1,8 @@
 #include "world/level/internal.hpp"
+#include "redstone/world/block/block_transform.hpp"
 #include "redstone/world/block/random_tick.hpp"
+#include "redstone/world/block/block_drops.hpp"
+#include "world/block/block_transform_overrides.hpp"
 
 #include <algorithm>
 
@@ -987,6 +990,16 @@ void bindBlockBehaviours(Block &block) {
     b.updateShape = &WorldBehaviours::fallingBlockUpdateShape;
     b.tick = &WorldBehaviours::fallingBlockTick;
   }
+  // 默认旋转/镜像：通用属性变换（facing/axis/orientation/rotation/四向连接/rail shape）。
+  // 覆写这些槽位的方块族在 `bindBlockTransformBehaviours` 之外单独登记。
+  if (!b.rotate)
+    b.rotate = &blockTransformRotate;
+  if (!b.mirror)
+    b.mirror = &blockTransformMirror;
+  // 族级覆写（楼梯 / 门 / 活板门 / 栅栏门 / 十字碰撞方块）在默认通用变换之后登记，
+  // 因为它们的 mirror 在原版里有非对称的特例分支，不能靠通用推断。
+  bindBlockTransformOverrides(block);
+  bindBlockDropsBehaviours(block);
 }
 } // namespace detail
 
@@ -1034,5 +1047,27 @@ bool Block::triggerEvent(World &world, Pos pos, const BlockState &state,
                          int type, int data) const {
   return behaviours_.triggerEvent &&
          behaviours_.triggerEvent(world, pos, state, type, data);
+}
+
+BlockState Block::rotate(const BlockState &state, Rotation rotation) const {
+  return behaviours_.rotate ? behaviours_.rotate(state, rotation) : state;
+}
+
+BlockState Block::mirror(const BlockState &state, Mirror mirror) const {
+  return behaviours_.mirror ? behaviours_.mirror(state, mirror) : state;
+}
+
+std::optional<std::vector<ItemStack>>
+Block::getDrops(World &world, Pos pos, const BlockState &state,
+                const BlockDropsContext &ctx) const {
+  if (!behaviours_.getDrops)
+    return std::nullopt;
+  return behaviours_.getDrops(world, pos, state, ctx);
+}
+
+void Block::spawnAfterBreak(World &world, Pos pos, const BlockState &state,
+                            const ItemStack &tool, bool dropExperience) const {
+  if (behaviours_.spawnAfterBreak)
+    behaviours_.spawnAfterBreak(world, pos, state, tool, dropExperience);
 }
 } // namespace redstone

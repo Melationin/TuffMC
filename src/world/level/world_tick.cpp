@@ -460,13 +460,33 @@ void World::tickChunks() {
           (!observers_->blockTickPositionReady ||
            observers_->blockTickPositionReady(
                Pos{entry.x * 16, minY_, entry.z * 16}))) {
+        // 对应 `ServerLevel.tickChunk`（26.1）的 `iceandsnow` 段：
+        //   for (int i = 0; i < tickSpeed; i++)
+        //     if (random.nextInt(48) == 0)
+        //       tickPrecipitation(getBlockRandomPos(minX, 0, minZ, 15));
+        // `Level.getBlockRandomPos(xo, yo, zo, yMask)` 返回
+        // `(xo + (val & 15), yo + (val >> 16 & yMask), zo + (val >> 8 & 15))`。
+        // 历史实现把打包单元格索引的 Y 位（`(blockIdx >> 8) & 15`）当成绝对 Y，
+        // 于是降水刻永远落在 `minY_ .. minY_+15`（世界底部），`tickPrecipitation`
+        // 的高度图取样也就永远只作用于最低层。原版这里的 `yo` 是 0，
+        // `(val >> 16) & 15` 只是相对偏移，真正的取样高度由 `tickPrecipitation`
+        // 内部的 `getHeightmapPos(MOTION_BLOCKING, pos)` 决定，因此 X/Z 与偏移必须
+        // 来自同一组 `nextInt()/nextFloat()` 随机序列，Y 偏移保持 0..15 的相对量。
+        //
+        // TODO: 原版 `ServerLevel.tickChunk` 是每 tickSpeed 次取样一次，而本循环
+        // 的 `nextRandomBlockIndex()` 与 `World::tickRandomTickingChunks` 共用同一条
+        // `randValue_` 序列（对应原版共享的 `level.randValue`）。为不改动既有随机
+        // 序列与 `docs/update-order-audit.md` 记录的更新顺序，这里保留原有取数点。
         for (int i = 0; i < rules.randomTickSpeed; ++i) {
-          if (random.nextInt(48) == 0) {
-            const int blockIdx = nextRandomBlockIndex();
-            tickPrecipitation(Pos{entry.x * 16 + (blockIdx & 15),
-                                  (blockIdx >> 8) & 15,
-                                  entry.z * 16 + ((blockIdx >> 4) & 15)});
-          }
+          if (random.nextInt(48) != 0)
+            continue;
+          const int blockIdx = nextRandomBlockIndex();
+          const int sectionIndex =
+              std::min(blockIdx >> 16, sectionCount() - 1);
+          const int sectionBaseY = minY_ + sectionIndex * 16;
+          tickPrecipitation(Pos{entry.x * 16 + (blockIdx & 15),
+                                sectionBaseY + ((blockIdx >> 8) & 15),
+                                entry.z * 16 + ((blockIdx >> 4) & 15)});
         }
       }
     }

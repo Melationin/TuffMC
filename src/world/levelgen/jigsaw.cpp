@@ -2,6 +2,7 @@
 
 #include "picojson.h"
 #include "redstone/world/block/block_tags.hpp"
+#include "redstone/world/block/block_transform.hpp"
 #include "redstone/world/levelgen/biome_source.hpp"
 #include "redstone/world/levelgen/noise_chunk_generator.hpp"
 #include "redstone/world/levelgen/noise_router.hpp"
@@ -67,58 +68,20 @@ int asInt(const picojson::value &v, std::string_view ctx) {
   return static_cast<int>(asNum(v, ctx));
 }
 
-Direction rotateDirection(Direction d, Rotation rot) noexcept {
-  if (d == Direction::Up || d == Direction::Down)
-    return d;
-  auto cw = [](Direction dir) noexcept {
-    switch (dir) {
-    case Direction::North:
-      return Direction::East;
-    case Direction::East:
-      return Direction::South;
-    case Direction::South:
-      return Direction::West;
-    case Direction::West:
-      return Direction::North;
-    default:
-      return dir;
-    }
-  };
-  switch (rot) {
-  case Rotation::None:
-    return d;
-  case Rotation::Clockwise90:
-    return cw(d);
-  case Rotation::Clockwise180:
-    return opposite(d);
-  case Rotation::Counterclockwise90:
-    return cw(opposite(d));
-  }
-  return d;
+namespace {
+
+// 结构模板变换的公共实现位于 `src/world/block/block_transform.cpp`；
+// 此处仅保留 jigsaw 内部使用的薄适配层，行为与原匿名命名空间实现完全一致。
+BlockState rotateSingleState(BlockState state, Rotation rot) {
+  return blockTransformRotate(state, rot);
 }
 
-Direction mirrorDirection(Direction d, Mirror mirror) noexcept {
-  if (mirror == Mirror::FrontBack &&
-      (d == Direction::East || d == Direction::West)) {
-    return opposite(d);
-  }
-  if (mirror == Mirror::LeftRight &&
-      (d == Direction::North || d == Direction::South)) {
-    return opposite(d);
-  }
-  return d;
+BlockState mirrorSingleState(BlockState state, Mirror mirror) {
+  return blockTransformMirror(state, mirror);
 }
 
-Rotation mirrorRotationAdjustment(Direction facing, Mirror mirror) noexcept {
-  if (mirror == Mirror::LeftRight &&
-      (facing == Direction::North || facing == Direction::South)) {
-    return Rotation::Clockwise180;
-  }
-  if (mirror == Mirror::FrontBack &&
-      (facing == Direction::East || facing == Direction::West)) {
-    return Rotation::Clockwise180;
-  }
-  return Rotation::None;
+BlockState transformBlockState(BlockState state, Mirror mirror, Rotation rot) {
+  return blockTransformApply(state, mirror, rot);
 }
 
 void parseFrontAndTop(std::string_view orientation, Direction &front,
@@ -133,225 +96,7 @@ void parseFrontAndTop(std::string_view orientation, Direction &front,
   top = directionFromString(orientation.substr(sep + 1));
 }
 
-std::string formatFrontAndTop(Direction front, Direction top) {
-  return directionName(front) + "_" + directionName(top);
-}
-
-int mirrorIndexedRotation(int rot, int steps, Mirror mirror) noexcept {
-  const int half = steps / 2;
-  const int corr = rot > half ? rot - steps : rot;
-  if (mirror == Mirror::LeftRight)
-    return (half - corr + steps) % steps;
-  if (mirror == Mirror::FrontBack)
-    return (steps - corr) % steps;
-  return rot;
-}
-
-std::string rotateRailShape(std::string_view shape, Rotation rot) {
-  if (rot == Rotation::None)
-    return std::string(shape);
-  if (rot == Rotation::Clockwise180) {
-    if (shape == "ascending_east")
-      return "ascending_west";
-    if (shape == "ascending_west")
-      return "ascending_east";
-    if (shape == "ascending_north")
-      return "ascending_south";
-    if (shape == "ascending_south")
-      return "ascending_north";
-    if (shape == "south_east")
-      return "north_west";
-    if (shape == "south_west")
-      return "north_east";
-    if (shape == "north_west")
-      return "south_east";
-    if (shape == "north_east")
-      return "south_west";
-    return std::string(shape);
-  }
-  if (rot == Rotation::Counterclockwise90) {
-    if (shape == "ascending_east")
-      return "ascending_north";
-    if (shape == "ascending_west")
-      return "ascending_south";
-    if (shape == "ascending_north")
-      return "ascending_west";
-    if (shape == "ascending_south")
-      return "ascending_east";
-    if (shape == "south_east")
-      return "north_east";
-    if (shape == "south_west")
-      return "south_east";
-    if (shape == "north_west")
-      return "south_west";
-    if (shape == "north_east")
-      return "north_west";
-    if (shape == "north_south")
-      return "east_west";
-    if (shape == "east_west")
-      return "north_south";
-    return std::string(shape);
-  }
-  // Clockwise90
-  if (shape == "ascending_east")
-    return "ascending_south";
-  if (shape == "ascending_west")
-    return "ascending_north";
-  if (shape == "ascending_north")
-    return "ascending_east";
-  if (shape == "ascending_south")
-    return "ascending_west";
-  if (shape == "south_east")
-    return "south_west";
-  if (shape == "south_west")
-    return "north_west";
-  if (shape == "north_west")
-    return "north_east";
-  if (shape == "north_east")
-    return "south_east";
-  if (shape == "north_south")
-    return "east_west";
-  if (shape == "east_west")
-    return "north_south";
-  return std::string(shape);
-}
-
-BlockState rotateSingleState(BlockState state, Rotation rot) {
-  if (rot == Rotation::None || state.isAir())
-    return state;
-
-  if (state.hasProperty("axis")) {
-    state = rotatePillar(state, rot);
-  }
-  if (state.hasProperty("facing")) {
-    const Direction f = directionFromString(state.getView("facing", "north"));
-    const std::string rf = directionName(rotateDirection(f, rot));
-    if (state.block().stateDefinition().find("facing")) {
-      std::uint32_t dummy = 0;
-      if (state.block().stateDefinition().find("facing")->indexOf(rf, dummy)) {
-        state = state.with("facing", rf);
-      }
-    }
-  }
-  if (state.hasProperty("orientation")) {
-    Direction f = Direction::North;
-    Direction t = Direction::Up;
-    parseFrontAndTop(state.getView("orientation", "north_up"), f, t);
-    const std::string next = formatFrontAndTop(rotateDirection(f, rot),
-                                               rotateDirection(t, rot));
-    if (auto *prop = state.block().stateDefinition().find("orientation")) {
-      std::uint32_t dummy = 0;
-      if (prop->indexOf(next, dummy)) {
-        state = state.with("orientation", next);
-      }
-    }
-  }
-  if (state.hasProperty("rotation")) {
-    const int idx = std::stoi(std::string(state.getView("rotation", "0")));
-    int delta = 0;
-    if (rot == Rotation::Clockwise90)
-      delta = 4;
-    else if (rot == Rotation::Clockwise180)
-      delta = 8;
-    else if (rot == Rotation::Counterclockwise90)
-      delta = 12;
-    state = state.with("rotation", std::to_string((idx + delta) % 16));
-  }
-  if (state.hasProperty("north") && state.hasProperty("south") &&
-      state.hasProperty("east") && state.hasProperty("west")) {
-    const std::string n(state.getView("north"));
-    const std::string e(state.getView("east"));
-    const std::string s(state.getView("south"));
-    const std::string w(state.getView("west"));
-    if (rot == Rotation::Clockwise90) {
-      state = state.with("north", w).with("east", n).with("south", e).with(
-          "west", s);
-    } else if (rot == Rotation::Clockwise180) {
-      state = state.with("north", s).with("east", w).with("south", n).with(
-          "west", e);
-    } else if (rot == Rotation::Counterclockwise90) {
-      state = state.with("north", e).with("east", s).with("south", w).with(
-          "west", n);
-    }
-  }
-  if (state.is(Blocks::RAIL) || state.is(Blocks::POWERED_RAIL) ||
-      state.is(Blocks::DETECTOR_RAIL) || state.is(Blocks::ACTIVATOR_RAIL)) {
-    if (state.hasProperty("shape")) {
-      const std::string next = rotateRailShape(state.getView("shape"), rot);
-      if (auto *prop = state.block().stateDefinition().find("shape")) {
-        std::uint32_t dummy = 0;
-        if (prop->indexOf(next, dummy)) {
-          state = state.with("shape", next);
-        }
-      }
-    }
-  }
-  return state;
-}
-
-BlockState mirrorSingleState(BlockState state, Mirror mirror) {
-  if (mirror == Mirror::None || state.isAir())
-    return state;
-
-  if (state.hasProperty("facing")) {
-    const Direction f = directionFromString(state.getView("facing", "north"));
-    const Rotation adj = mirrorRotationAdjustment(f, mirror);
-    if (adj != Rotation::None) {
-      state = rotateSingleState(state, adj);
-      if (state.hasProperty("hinge")) {
-        const std::string_view h = state.getView("hinge", "left");
-        state = state.with("hinge", h == "left" ? "right" : "left");
-      }
-      if (state.hasProperty("shape")) {
-        const std::string_view s = state.getView("shape", "straight");
-        if (s == "inner_left")
-          state = state.with("shape", "inner_right");
-        else if (s == "inner_right")
-          state = state.with("shape", "inner_left");
-        else if (s == "outer_left")
-          state = state.with("shape", "outer_right");
-        else if (s == "outer_right")
-          state = state.with("shape", "outer_left");
-      }
-    }
-  } else if (state.hasProperty("rotation")) {
-    const int idx = std::stoi(std::string(state.getView("rotation", "0")));
-    state = state.with("rotation",
-                       std::to_string(mirrorIndexedRotation(idx, 16, mirror)));
-  }
-
-  if (state.hasProperty("orientation")) {
-    Direction f = Direction::North;
-    Direction t = Direction::Up;
-    parseFrontAndTop(state.getView("orientation", "north_up"), f, t);
-    const std::string next = formatFrontAndTop(mirrorDirection(f, mirror),
-                                               mirrorDirection(t, mirror));
-    if (auto *prop = state.block().stateDefinition().find("orientation")) {
-      std::uint32_t dummy = 0;
-      if (prop->indexOf(next, dummy)) {
-        state = state.with("orientation", next);
-      }
-    }
-  }
-
-  if (state.hasProperty("north") && state.hasProperty("south") &&
-      state.hasProperty("east") && state.hasProperty("west")) {
-    if (mirror == Mirror::LeftRight) {
-      const std::string n(state.getView("north"));
-      const std::string s(state.getView("south"));
-      state = state.with("north", s).with("south", n);
-    } else if (mirror == Mirror::FrontBack) {
-      const std::string e(state.getView("east"));
-      const std::string w(state.getView("west"));
-      state = state.with("east", w).with("west", e);
-    }
-  }
-  return state;
-}
-
-BlockState transformBlockState(BlockState state, Mirror mirror, Rotation rot) {
-  return rotateSingleState(mirrorSingleState(state, mirror), rot);
-}
+} // namespace
 
 void jigsawOrientation(const BlockState &state, Direction &front,
                        Direction &top) noexcept {

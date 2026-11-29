@@ -1,6 +1,7 @@
 #include "redstone/world/entity/entity.hpp"
 #include "redstone/world/block/entity/piston.hpp"
 #include "redstone/world/level/block_entity_tickers.hpp"
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -623,6 +624,148 @@ void pistonAffectNeighborsAfterRemovalAscendingRail() {
   require(sawAboveUpdate,
           "broken ascending rail dispatches railAffectNeighborsAfterRemoval above rail");
 }
+void pairedBlocksAndIgnoreReaction() {
+  // ---- PushReaction.IGNORE 语义 ----
+  // 26.1 的 Blocks.java 里没有任何方块声明 IGNORE（IGNORE 只出现在实体侧：
+  // ArmorStand.isMarker / Display / Interaction / Marker / OminousItemSpawner）。
+  // 因此这里断言的是：一旦某个方块带上 IGNORE，isPushable 仍按
+  // `return !state.hasBlockEntity()` 处理，而不是被当成 BLOCK 拒绝。
+  {
+    const auto countIgnore = []() {
+      int n = 0;
+      for (const BlockRegistration &reg : blockRegistry()) {
+        const Block *block = findBlockByName(reg.name);
+        if (block && block->metadata().pushReaction == PushReaction::Ignore)
+          ++n;
+      }
+      return n;
+    };
+    require(countIgnore() == 0,
+            "26.1 registers no block with PushReaction.IGNORE");
+  }
+
+  // ---- 成对方块：床 / 门 / 高植物 ----
+  {
+    World w;
+    setup(w);
+    // 床：两半沿 FACING 相邻，都是 PushReaction.DESTROY；
+    // PistonStructureResolver.resolve 应把整张床放进 toDestroy。
+    // PistonStructureResolver 的起点是 piston + 1，因此方块必须紧贴底座。
+    const Pos foot{1, 0, 0};
+    const Pos head{2, 0, 0};
+    put(w, foot, block("white_bed").with("facing", "east").with("part", "foot"));
+    put(w, head, block("white_bed").with("facing", "east").with("part", "head"));
+    PistonStructureResolver bedPush(w, {0, 0, 0}, Direction::East, true);
+    require(bedPush.resolve(), "bed resolves for piston push");
+    require(bedPush.toPush().empty(), "a bed is never pushed");
+    const auto &bedDestroy = bedPush.toDestroy();
+    require(bedDestroy.size() == 2,
+            "both bed halves enter toDestroy (paired block semantics)");
+    require(std::find(bedDestroy.begin(), bedDestroy.end(), foot) !=
+                bedDestroy.end() &&
+                std::find(bedDestroy.begin(), bedDestroy.end(), head) !=
+                bedDestroy.end(),
+            "toDestroy contains the bed foot and head");
+  }
+  {
+    World w;
+    setup(w);
+    // 门：两半上下相邻。
+    const Pos lower{1, 0, 0};
+    const Pos upper{1, 1, 0};
+    put(w, lower, block("oak_door").with("half", "lower"));
+    put(w, upper, block("oak_door").with("half", "upper"));
+    PistonStructureResolver doorPush(w, {0, 0, 0}, Direction::East, true);
+    require(doorPush.resolve(), "door resolves for piston push");
+    require(doorPush.toPush().empty(), "a door is never pushed");
+    const auto &doorDestroy = doorPush.toDestroy();
+    require(doorDestroy.size() == 2,
+            "both door halves enter toDestroy (paired block semantics)");
+    require(std::find(doorDestroy.begin(), doorDestroy.end(), lower) !=
+                doorDestroy.end() &&
+                std::find(doorDestroy.begin(), doorDestroy.end(), upper) !=
+                doorDestroy.end(),
+            "toDestroy contains the door lower and upper halves");
+  }
+  {
+    World w;
+    setup(w);
+    // 高植物：两半上下相邻，无其它配对属性。
+    const Pos lower{1, 0, 0};
+    const Pos upper{1, 1, 0};
+    put(w, lower, block("tall_grass").with("half", "lower"));
+    put(w, upper, block("tall_grass").with("half", "upper"));
+    PistonStructureResolver plantPush(w, {0, 0, 0}, Direction::East, true);
+    require(plantPush.resolve(), "tall plant resolves for piston push");
+    require(plantPush.toPush().empty(), "a tall plant is never pushed");
+    const auto &plantDestroy = plantPush.toDestroy();
+    require(plantDestroy.size() == 2,
+            "both tall-plant halves enter toDestroy");
+  }
+  {
+    World w;
+    setup(w);
+    // 只有一半时不应凭空生成另一半。
+    put(w, {1, 0, 0}, block("white_bed").with("facing", "east").with("part", "foot"));
+    PistonStructureResolver halfPush(w, {0, 0, 0}, Direction::East, true);
+    require(halfPush.resolve(), "half bed resolves");
+    require(halfPush.toDestroy().size() == 1,
+            "a lone bed half does not invent a partner");
+  }
+  {
+    World w;
+    setup(w);
+    // 另一半不是同种方块时也不应被卷进 toDestroy。
+    put(w, {1, 0, 0}, block("white_bed").with("facing", "east").with("part", "foot"));
+    put(w, {2, 0, 0}, block("stone"));
+    PistonStructureResolver mismatchPush(w, {0, 0, 0}, Direction::East, true);
+    require(mismatchPush.resolve(), "mismatched bed partner resolves");
+    // STONE 是可推方块，会进入 toPush 而不是 toDestroy。
+    require(mismatchPush.toDestroy().size() == 1,
+            "a non-matching neighbour is not treated as the bed partner");
+    // 起点本身是 DESTROY 方块，原版 resolve() 在起点就终止，
+    // 只销毁这半张床，不会继续向后推动石头。
+    require(mismatchPush.toPush().empty(),
+            "a destroyable start stops the push chain");
+    require(mismatchPush.toDestroy().size() == 1 &&
+                mismatchPush.toDestroy()[0] == Pos{1, 0, 0},
+            "only the mismatched bed half is destroyed");
+  }
+
+  // ---- 未被 IGNORE 影响的既有语义必须保持 ----
+  {
+    World w;
+    setup(w);
+    // PushReaction.BLOCK 仍然直接拒绝。
+    put(w, {1, 0, 0}, block("obsidian"));
+    PistonStructureResolver blocked(w, {0, 0, 0}, Direction::East, true);
+    require(!blocked.resolve(), "obsidian still blocks the piston");
+    require(blocked.toPush().empty() && blocked.toDestroy().empty(),
+            "a blocked piston collects nothing");
+  }
+  {
+    World w;
+    setup(w);
+    // PushReaction.PushOnly（釉面陶瓦）仅在推动方向与连接方向一致时可推。
+    put(w, {1, 0, 0}, block("white_glazed_terracotta"));
+    PistonStructureResolver pushOnly(w, {0, 0, 0}, Direction::East, true);
+    require(pushOnly.resolve(), "glazed terracotta resolves as push-only");
+    require(pushOnly.toPush().size() == 1,
+            "glazed terracotta is pushed along the push direction");
+  }
+  {
+    World w;
+    setup(w);
+    // PushReaction.DESTROY 的普通（非配对）方块只销毁自己。
+    put(w, {1, 0, 0}, block("torch"));
+    PistonStructureResolver torchPush(w, {0, 0, 0}, Direction::East, true);
+    require(torchPush.resolve(), "torch resolves as destroyable");
+    require(torchPush.toDestroy().size() == 1,
+            "a single torch only destroys itself");
+    require(torchPush.toDestroy()[0] == Pos{1, 0, 0},
+            "the destroyed position is the torch itself");
+  }
+}
 int main() {
   try {
     carpet();
@@ -647,6 +790,7 @@ int main() {
     importedFractionalProgressSweep();
     hasBlockEntityPushability();
     pistonAffectNeighborsAfterRemovalAscendingRail();
+    pairedBlocksAndIgnoreReaction();
     std::cout << "piston tests passed\n";
     return 0;
   } catch (const std::exception &e) {
