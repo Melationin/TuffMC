@@ -1,4 +1,5 @@
 #include "world/level/internal.hpp"
+#include "redstone/world/block/block_eyeblossom.hpp"
 
 #include "redstone/world/entity/living_entity.hpp"
 #include "redstone/world/entity/mob.hpp"

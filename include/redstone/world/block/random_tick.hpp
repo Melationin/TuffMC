@@ -112,7 +112,6 @@ FireOdds fireFlammability(const BlockState &state);
 //   * 其它维度返回 `TriState.DEFAULT`，`toBoolean(type.open)` 恒等于当前状态，永不切换。
 // 采样语义对齐 `AttributeType.TRI_STATE` 的 `LerpFunction.ofStep(1.0F)`：`TriState`
 // 不插值，关键帧之间取起始值，因此区间是左闭右开。
-std::optional<bool> eyeblossomOpenIn(const World &world);
 // 对应 `LeavesBlock.updateShape`（`LeavesBlock.java:95-104`）：邻居变化时若
 // `getDistanceAt(neighbor) + 1` 与自身 `distance` 不满足“已经是 1 且邻居是原木”，
 // 就排 1 刻。含水状态的水刻由 `World::updateShapeState` 统一调度。
