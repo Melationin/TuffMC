@@ -49,21 +49,26 @@
 
 ## 当前状态（Current Status）
 
-- **已实现**
-  - 原生协议 775 服务端 `tuff_server`、离线调试工具 `tuff_cli` 与 `--ticketed-world` 异步 Anvil `.mca` 读写及加载票传播（Full / BlockTicking / EntityTicking）
-  - 并行 `WorldGenScheduler`（噪声路由、密度函数、生物群系源、地表规则、雕刻器、结构与地物）与无锁 SPSC `LightService` 天空/方块光照引擎
-  - 严格分阶段的 `ServerLevel.tick` 更新流水线、全量静态形状（29,873 状态）、红石/移动活塞与通过真服核心差分的 `FlowingFluid` 流体系统
-  - 完整 26.1 `BlockEvent`、60 事件 `GameEvent` + `VibrationSystem` + 幽匿系列方块实体（感测体、校频感测体、尖啸体、催发体、`SculkSpreader`、`WardenSpawnTracker`）
-  - 零虚表 `BlockEntity`（49 种协议类型注册）与统一 `tuff::codec::NbtCodec<T>` / `StreamCodec<T>` 编解码体系
-  - 实体物理、寻路与 AI（`GoalSelector` / `Brain`、主世界/下界/末地生物、猪灵交易、村民日程）、自然/自定义刷怪器，以及 1,506 种物品、1,085 张战利品表、配方、附魔与药水
-- **尚未完成 / 请勿直接用于生产**
-  - 玩家完整生存物理、载具乘客全量对齐与 Boss/复杂实体（如 `Warden` 本体、末影龙、凋灵）尚未全部实装
-  - 无 Mojang 在线正版验证/加密，无插件 API，无通用 `DataFixer` 与跨 region 崩溃事务原子性
-  - `LevelEvent` / 方块音效与粒子广播仍为 `TODO`；睡眠跳过夜晚、在线 `/gamerule` 修改与完整 Brigadier 选择器尚未完成
-  - 部分骨架方块实体（信标、潮涌核心、试炼刷怪笼、宝库等）与长尾方块/物品交互待补齐（见 [BLOCK_TODO.md](BLOCK_TODO.md)、[ITEM_TODO.md](ITEM_TODO.md)）
-  - 真实 26.1 JVM 服务端逐刻差分仅覆盖部分核心系统，其余系统目前依赖源码对照与 102 项 C++ CTest 回归
+基于最新 C++ 源码逐项核查，各模块状态（**完成** / **完成但未经过充分测试** / **未完成**）详见 **[Implementation Tracker](https://melationin.github.io/TuffMC-Website/#tracker)**：
 
-更多进度与矩阵见 **[Implementation Tracker](https://melationin.github.io/TuffMC-Website/#tracker)** 与 [兼容性边界](docs/compatibility.md)。
+- **完成**
+  - 严格分阶段的 `ServerLevel.tick` 更新流水线、全量 1,168 方块 / 29,873 状态静态形状与光学元数据、红石/移动活塞与全量随机刻
+  - 完整 26.1 `BlockEvent`、60 项 `GameEvent` + `VibrationSystem` + 幽匿系列方块与方块实体（感测体、校频感测体、尖啸体、催发体、`SculkSpreader`、`WardenSpawnTracker`）
+  - 按维度独立的无锁 SPSC 双光层异步光照引擎（`LightService`）与协议 775 初包/增量光照包
+  - 加载票等级传播（Full=33 / BlockTicking=32 / EntityTicking=31）与异步 Anvil 持久化（`region/*.mca`、`entities/*.mca`、`level.dat`、`world_clocks.dat`、`game_rules.dat`、`chunks.dat`）
+  - 简单实体、载具骑乘、实体软挤压与 `maxEntityCramming`、65/88 种生物（含潜影贝、猪灵交易、村民日程）、寻路与 AI、自然刷怪，以及 1,506 种物品、1,085 张战利品表、配方、附魔、药水与统一 `NbtCodec<T>`
+- **完成但未经过充分测试**
+  - `FlowingFluid` 流体传播/反应与实体流体推流（`updateFluidHeightAndDoFluidPushing` 已接入实体/物品/玩家刻，尚缺实体推流单测）
+  - 多维度 `ServerWorldSet` 与下界传送门跨维传送（含未加载目标区块的按需同步加载建门）
+  - 世界时钟与 10 条核心命令（含在线 `/gamerule` 修改与落盘）
+  - 原生协议 775 服务端 `tuff_server`（离线登录、背压隔离写线程、区块/实体同步、箱子/工作台/熔炉系/附魔/酿造/交易菜单）
+- **未完成（尚不可直接用于生产）**
+  - 并行世界生成已覆盖噪声/群系/地表/雕刻器/`SPAWN` 初始刷怪与 4/16 种结构类型，其余 12 种结构与生成期刷怪笼/可刷方块/蜂巢方块实体待补
+  - 49 种注册方块实体中 33 种已完成具体逻辑，16 种骨架方块实体（信标、潮涌核心、刷怪笼、试炼刷怪笼、宝库、合成器等）与 535 个长尾方块细节待补（见 [BLOCK_TODO.md](BLOCK_TODO.md)、[ITEM_TODO.md](ITEM_TODO.md)）
+  - 服务端权威玩家碰撞/重力移动校验、爆炸对玩家击退、睡眠跳夜联动、末地传送门流程与 23 种未建模生物（含 `Warden`、末影龙、凋灵等 Boss）
+  - 通用 `LevelEvent`/音效/粒子广播、Mojang 正版认证/加密/压缩、`HashedStack` 校验、`poi/*.mca` 异步挂载、通用 `DataFixer` 与原生插件 API
+
+更多进度与验证矩阵见 **[Implementation Tracker](https://melationin.github.io/TuffMC-Website/#tracker)** 与 [兼容性边界](docs/compatibility.md)。
 
 ---
 

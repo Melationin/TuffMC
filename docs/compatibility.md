@@ -28,16 +28,17 @@
 
 ## 2. 子系统当前实现与已知边界
 
-| 子系统 | 当前已实现 | 明确未实现 / `TODO` | 验证证据 |
-|---|---|---|---|
-| **方块、红石与活塞** | 1,168 方块 / 29,873 状态注册、全量静态碰撞/轮廓形状与光学元数据；活塞 12 格上限、准连接、粘液/蜂蜜分离与实体扫掠推动、短脉冲丢块、地毯复制、侦测器/比较器/中继器/音符盒/红石线/开关/门类/铁轨；全量随机刻与树叶衰减/眼球花 | `LevelEvent` 广播、方块音效与粒子（`Batch 11`）；实验性红石规则；535 个尚未审计 `supported=true` 的复杂方块细节（见 [BLOCK_TODO.md](../BLOCK_TODO.md)） | 源码对照 + CTest + 地毯复制等真服 26.1 差分 |
-| **方块事件与游戏事件** | 全量 26.1 `BlockEvent`（活塞、音符盒、箱子/陷阱箱、潜影盒、饰纹陶罐、钟、末影箱、刷怪笼、末地折跃门）；全量 60 项 `GameEvent` / 5 标签、区段 `GameEventDispatcher`、`VibrationSystem`（6 射线 DDA 羊毛遮挡、潜行/减震、3×3 区块门控）、四个幽匿方块与方块实体、紫水晶共振、`SculkSpreader`、`WardenSpawnTracker` | `Warden` 实体本体、`SPAWN_WARDENS` 规则、振动粒子包、进度触发器，以及尚未建模的 7 项实体事件（`Step` / `Swim` / `Splash` / `Flap` / `ElytraGlide` / `InstrumentPlay` / `LightningStrike`） | 源码对照 + `game_event` / `sculk_blocks` / `block_entity` CTest（未跑真服差分） |
-| **流体** | 水/岩浆状态、独立流体计划刻、`FlowingFluid` 传播与坡度、黑曜石/圆石/玄武岩反应、含水宿主与 Anvil / Litematic 导入（见 [fluid-testing.md](fluid-testing.md)） | 流体对实体推流；F-9a / F-9b 全量真服补证与同阶段性能对跑（见 [fluid-acceptance.md](fluid-acceptance.md)） | 源码对照 + CTest + 核心用例（W-01/02, M-01/03, H-01, 双观察者）真服差分 |
-| **光照** | 双光层（方块光/天空光）后台线程 `LightService`、4-bit 压缩快照、零几何镜像直读、Anvil 光照层读写与协议 775 初包/增量包（见 [light-engine.md](light-engine.md)） | 多维度独立光学实例；L-4 终期全量真服差分与整图 `interop-world` 验收 | 源码对照 + `light` / `light_protocol` / `sky_light_differential` CTest |
-| **世界生成** | 噪声路由、密度函数、生物群系源、地表规则、雕刻器、结构/地物、`WorldGenScheduler` 并行推进与 `InitializeLight`/`Light` 对接（见 [worldgen-model.md](worldgen-model.md)） | 部分结构/地物、生成期方块实体与 `SPAWN` 初始生物全量差分；生成器邻居视图仅读磁盘 | 源码对照 + `worldgen_*` CTest（未跑整图真服差分） |
-| **多维度、加载票与存档** | 26.1 维度类型与 `ServerWorldSet`、POI 索引与 `poi/*.mca`、下界传送门识别/寻址/跨维传送；`TicketSourceManager`（33/32/31 等级）与 `WorldChunkManager` 异步 Anvil 读写（`--ticketed-world`）；`world_clocks.dat` 与 `/tick` / `/time` | 传送门目标未加载时自动加载建门、末地传送门跨维、通用 `DataFixer`、跨 region 事务原子性、睡眠跳转与在线 `/gamerule` 修改 | 源码对照 + `dimension` / `poi` / `portal` / `tickets` / `storage` / `world_clock` CTest |
-| **实体、AI 与物品** | 简单实体、投射物、载具、装饰实体、`LivingEntity`、`ServerPlayer`、寻路与 AI 框架（牲畜/主世界/下界/末地/猪灵/村民）、自然/自定义刷怪；全量 1,506 物品与 207 标签、战利品表、配方、附魔、药水与统一 `NbtCodec<T>`（见 [entities.md](entities.md)、[ITEM_TODO.md](../ITEM_TODO.md)） | `Warden` / 末影龙 / 凋灵等部分实体、完整服务端玩家生存物理、载具乘客与部分持续使用物品（盾/钓竿/刷子/鞘翅等） | 源码对照 + 对应实体/AI/物品/战利品 CTest（未跑真服差分） |
-| **协议 775 服务端** | 原生 TCP `tuff_server`：离线登录、区块与光照分批同步、方块放置/破坏与物品消耗、容器/工作站/交易菜单、实体追踪、`/tick` / `/time` 与切维（见 [protocol775.md](protocol775.md)） | 在线正版认证/加密、完整 `HashedStack` 组件流、音效/粒子全量发包与真服客户端全链路验收 | 源码对照 + `wire` / `protocol` / `protocol_socket` / `protocol_backpressure` CTest + 官方 26.1 codec 回读 |
+| 子系统 | 状态 | 当前已实现 | 明确未实现 / 待补 | 验证证据 |
+|---|---|---|---|---|
+| **方块、红石与活塞** | 完成 | 1,168 方块 / 29,873 状态注册（633 已审计支持）、全量静态碰撞/轮廓形状与光学元数据；活塞 12 格上限、准连接、粘液/蜂蜜分离与实体扫掠推动、短脉冲丢块、地毯复制、侦测器/比较器/中继器/音符盒/红石线/开关/门类/铁轨；全量随机刻与树叶衰减/眼球花 | 通用 `LevelEvent`/音效/粒子广播；实验性红石规则；剩余 535 个长尾方块细节（见 [BLOCK_TODO.md](../BLOCK_TODO.md)） | 源码对照 + CTest + 核心红石真服 26.1 差分 |
+| **方块事件与游戏事件** | 完成 | 全量 26.1 `BlockEvent`（活塞、音符盒、箱子/陷阱箱、潜影盒、饰纹陶罐、钟、末影箱、刷怪笼、末地折跃门）；全量 60 项 `GameEvent` / 5 标签、区段 `GameEventDispatcher`、`VibrationSystem`（6 射线 DDA 羊毛遮挡、潜行/减震、3×3 区块门控）、四个幽匿方块与方块实体、紫水晶共振、`SculkSpreader`、`WardenSpawnTracker` | `Warden` 实体本体、`SPAWN_WARDENS` 规则、振动粒子包、进度触发器，以及尚未建模的 7 项实体事件（`Step` / `Swim` / `Splash` / `Flap` / `ElytraGlide` / `InstrumentPlay` / `LightningStrike`） | 源码对照 + `game_event` / `sculk_blocks` / `block_entity` CTest（未跑真服差分） |
+| **光照** | 完成 | 按维度独立的双光层（方块光/天空光）后台线程 `LightService`、4-bit 压缩快照、零几何镜像直读、Anvil 光照层读写与协议 775 初包/增量包（见 [light-engine.md](light-engine.md)） | 整图规模真实 26.1 服务端逐格差分验收 | 源码对照 + `light` / `light_protocol` / `sky_light_differential` CTest |
+| **流体** | 完成但未经过充分测试 | 水/岩浆状态、独立流体计划刻、`FlowingFluid` 传播与坡度、黑曜石/圆石/玄武岩反应、含水宿主、Anvil / Litematic 导入，以及实体/物品/经验球/玩家流体推流计算（见 [fluid-testing.md](fluid-testing.md)） | 实体流体推流尚缺独立单元测试；复杂水力学边界与同负载性能对跑尚未完成全量 26.1 真服验证 | 源码对照 + CTest + 核心流体真服差分 |
+| **多维度、加载票与存档** | 完成但未经过充分测试 | 26.1 维度类型与 `ServerWorldSet`、21 种 POI 索引、下界传送门识别/寻址/未加载目标按需加载建门与跨维传送；`TicketSourceManager`（33/32/31 等级）与 `WorldChunkManager` 异步读写 `region/*.mca` / `entities/*.mca` / `level.dat` / `world_clocks.dat` / `game_rules.dat` / `chunks.dat`；10 条核心命令（含在线 `/gamerule`） | `ensureAreaLoaded` 跨维加载建门缺少独立单测；`poi/*.mca` 尚未接入异步挂载写回；末地传送门跨维、通用 `DataFixer`、跨 region 事务原子性与睡眠跳夜联动 | 源码对照 + `dimension` / `poi` / `portal` / `tickets` / `storage` / `world_clock` CTest |
+| **实体、AI 与物品** | 完成 | 简单实体、投射物、载具与骑乘、实体软挤压与拥挤伤害、`LivingEntity`、`ServerPlayer`、寻路与 AI 框架（65/88 种生物，含潜影贝、猪灵、村民）、自然/自定义刷怪；全量 1,506 物品与 207 标签、战利品表、配方、附魔、药水/滞留药水/效果云、刷子考古与统一 `NbtCodec<T>`（见 [entities.md](entities.md)、[ITEM_TODO.md](../ITEM_TODO.md)） | 剩余 23 种生物（含 `Warden` / 末影龙 / 凋灵 / 远古守卫者等）、服务端权威玩家碰撞/重力移动校验、爆炸玩家击退及部分持续使用物品（盾/钓竿/鞘翅烟花/收纳袋/成书/三叉戟激流与忠诚等） | 源码对照 + 对应实体/AI/物品/战利品 CTest（未跑真服差分） |
+| **世界生成** | 未完成 | 噪声路由、密度函数、生物群系源、地表规则、雕刻器、`WorldGenScheduler` 并行推进、`SPAWN` 阶段初始生物生成与 `InitializeLight`/`Light` 对接；4/16 种结构类型与战利品箱生成（见 [worldgen-model.md](worldgen-model.md)） | 剩余 12 种结构类型、生成期刷怪笼/可刷方块/蜂巢方块实体；生成器邻居视图仅读磁盘；整图同种子真服差分 | 源码对照 + `worldgen_*` CTest（未跑整图真服差分） |
+| **长尾方块实体** | 未完成 | 49 种协议方块实体全部注册并无损保留 `extraNbt`，33 种已完成具体逻辑 | 16 种骨架方块实体逻辑（信标、潮涌核心、刷怪笼、试炼刷怪笼、宝库、合成器、附魔台、嘎枝之心、命令方块、结构方块等） | 源码对照 + `block_entity` / `storage_block_entities` CTest |
+| **协议 775 服务端** | 完成但未经过充分测试 | 原生 TCP `tuff_server`：离线登录、区块与光照分批同步、方块放置/破坏与物品消耗、箱子/工作台/熔炉系/附魔/酿造/交易菜单、实体追踪、`/tick` / `/time` / `/gamerule` 与切维（见 [protocol775.md](protocol775.md)） | 长期多玩家真实客户端压测；在线正版认证/加密/压缩、完整 `HashedStack` 校验、铁砧/切石机/锻造台/织布机/制图台/砂轮/合成器菜单与通用音效/粒子广播 | 源码对照 + `wire` / `protocol` / `protocol_socket` / `protocol_backpressure` CTest + 官方 26.1 codec 回读 |
 
 ---
 
