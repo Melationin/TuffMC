@@ -1527,34 +1527,33 @@ void eyeblossomTick(World &world, Pos pos, const BlockState &state,
   eyeblossomTryChangeState(host, pos, state, random);
 }
 
+
 } // namespace
 
-// `LeavesBlock.updateShape`（`LeavesBlock.java:95-104`）：只在“邻居距离 +1 需要更新”时
-// 排 1 刻。原版条件是 `distanceFromNeighbor != 1 || state.DISTANCE != distanceFromNeighbor`，
-// 即“邻接原木（0+1=1）且自己已经是 1”时不排刻，其余一律排刻。
-BlockState leavesUpdateShapeHook(World &world, Pos pos,
-                                 const BlockState &state, Direction, Pos,
-                                 const BlockState &neighbor) {
-  const int distanceFromNeighbor = leavesDistanceAt(world, neighbor) + 1;
-  if (distanceFromNeighbor != 1 ||
-      parseIntView(state.getView("distance"), kLeavesDecayDistance) !=
-          distanceFromNeighbor)
-    world.scheduleTick(pos, state.block(), 1);
-  return state;
+void eyeblossomTickBlock(World &world, Pos pos, const BlockState &state,
+                         Random &random) {
+  eyeblossomTick(world, pos, state, random);
 }
 
-// `LeavesBlock.tick`（`LeavesBlock.java:81-84`）：`setBlock(pos, updateDistance(...), 3)`。
-// 写回后若已经 `decaying`，这次 `setBlock` 会把该状态登记为随机刻候选；真正移除仍由
-// `randomTick` 完成，与原版完全一致（`tick` 本身不 drop / 不 remove）。
-void leavesTickHook(World &world, Pos pos, const BlockState &state, Random &) {
-  world.setBlock(pos, leavesUpdateDistance(world, pos, state), 3);
+// 方块回调层（WorldBehaviours）与交互层的公共入口：复用随机刻文件内的
+// `LeavesBlock` 辅助实现，避免同一语义出现两份拷贝。
+int leavesDistanceAtPublic(World &world, const BlockState &state) {
+  return leavesDistanceAt(world, state);
 }
 
-// `LeavesBlock.getStateForPlacement`（`LeavesBlock.java:161-166`）：`persistent = true`
-// + `WATERLOGGED = replacedFluidState.is(Fluids.WATER)`，随后 `updateDistance`。
-BlockState leavesPlacementState(const Block &block, World &world, Pos pos) {
+BlockState leavesUpdateDistancePublic(World &world, Pos pos,
+                                      const BlockState &state) {
+  return leavesUpdateDistance(world, pos, state);
+}
+
+int leavesDistanceOf(const BlockState &state) {
+  return parseIntView(state.getView("distance"), kLeavesDecayDistance);
+}
+
+BlockState leavesPlacementState(BlockState defaultState, World &world,
+                               Pos pos) {
   const bool waterlogged = fluidStateOf(world.getBlock(pos)).is(Fluids::water());
-  BlockState state = block.defaultState().with("persistent", "true");
+  BlockState state = defaultState.with("persistent", "true");
   if (state.hasProperty("waterlogged"))
     state = state.with("waterlogged", waterlogged ? "true" : "false");
   return leavesUpdateDistance(world, pos, state);
@@ -1932,7 +1931,7 @@ void bindRandomTickBehaviour(Block &block) {
   if (&block == &Blocks::OPEN_EYEBLOSSOM ||
       &block == &Blocks::CLOSED_EYEBLOSSOM) {
     block.behaviours_.randomTick = &eyeblossomRandomTick;
-    block.behaviours_.tick = &eyeblossomTick;
+    block.behaviours_.tick = &eyeblossomTickBlock;
   } else if (&block == &Blocks::POTTED_OPEN_EYEBLOSSOM ||
              &block == &Blocks::POTTED_CLOSED_EYEBLOSSOM) {
     block.behaviours_.randomTick = &pottedEyeblossomRandomTick;

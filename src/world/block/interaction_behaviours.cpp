@@ -1432,7 +1432,7 @@ void bindInteractionBehaviours(Block &block) {
     i.getStateForPlacement = [](World &w, const Block &b,
                                 const BlockPlaceContext &ctx)
         -> std::optional<BlockState> {
-      return leavesPlacementState(b, w, ctx.targetPos);
+      return leavesPlacementState(b.defaultState(), w, ctx.targetPos);
     };
   } else if (block.isRail()) {
     i.getStateForPlacement = &railGetStateForPlacement;

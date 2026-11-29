@@ -1378,6 +1378,37 @@ struct WorldBehaviours {
         {"note", pos, s.get("instrument", "harp") + ":" + s.get("note", "0")});
     return true;
   }
+
+// `LeavesBlock.updateShape`（`LeavesBlock.java:95-104`）：只在“邻居距离 +1 需要更新”时
+// 排 1 刻。原版条件是 `distanceFromNeighbor != 1 || state.DISTANCE != distanceFromNeighbor`，
+// 即“邻接原木（0+1=1）且自己已经是 1”时不排刻，其余一律排刻。
+static BlockState leavesUpdateShape(World &world, Pos pos,
+                                 const BlockState &state, Direction, Pos,
+                                 const BlockState &neighbor) {
+  const int distanceFromNeighbor = leavesDistanceAtPublic(world, neighbor) + 1;
+  if (distanceFromNeighbor != 1 ||
+      leavesDistanceOf(state) !=
+          distanceFromNeighbor)
+    world.scheduleTick(pos, state.block(), 1);
+  return state;
+}
+
+// `LeavesBlock.tick`（`LeavesBlock.java:81-84`）：`setBlock(pos, updateDistance(...), 3)`。
+// 写回后若已经 `decaying`，这次 `setBlock` 会把该状态登记为随机刻候选；真正移除仍由
+// `randomTick` 完成，与原版完全一致（`tick` 本身不 drop / 不 remove）。
+static void leavesTick(World &world, Pos pos, const BlockState &state, Random &) {
+  world.setBlock(pos, leavesUpdateDistancePublic(world, pos, state), 3);
+}
+
+// `LeavesBlock.getStateForPlacement`（`LeavesBlock.java:161-166`）：`persistent = true`
+// + `WATERLOGGED = replacedFluidState.is(Fluids.WATER)`，随后 `updateDistance`。
+static BlockState leavesPlacement(BlockState defaultState, World &world, Pos pos) {
+  const bool waterlogged = fluidStateOf(world.getBlock(pos)).is(Fluids::water());
+  BlockState state = defaultState.with("persistent", "true");
+  if (state.hasProperty("waterlogged"))
+    state = state.with("waterlogged", waterlogged ? "true" : "false");
+  return leavesUpdateDistancePublic(world, pos, state);
+}
 };
 
 void bindBlockBehaviours(Block &block) {
@@ -1388,8 +1419,8 @@ void bindBlockBehaviours(Block &block) {
     // 移除只发生在 `randomTick`（`leavesDecayRandomTick`），`tick` 不 drop、不 remove。
     // `SimpleWaterloggedBlock` 的流体刻由 `World::updateShapeState` 统一调度，
     // 这里不再重复排刻。
-    b.updateShape = &leavesUpdateShapeHook;
-    b.tick = &leavesTickHook;
+    b.updateShape = &WorldBehaviours::leavesUpdateShape;
+    b.tick = &WorldBehaviours::leavesTick;
   }
   if (&block == &Blocks::OBSERVER) {
     b.onPlace = &WorldBehaviours::observerOnPlace;

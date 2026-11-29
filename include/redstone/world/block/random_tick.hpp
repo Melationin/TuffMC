@@ -116,16 +116,21 @@ std::optional<bool> eyeblossomOpenIn(const World &world);
 // 对应 `LeavesBlock.updateShape`（`LeavesBlock.java:95-104`）：邻居变化时若
 // `getDistanceAt(neighbor) + 1` 与自身 `distance` 不满足“已经是 1 且邻居是原木”，
 // 就排 1 刻。含水状态的水刻由 `World::updateShapeState` 统一调度。
-BlockState leavesUpdateShapeHook(World &world, Pos pos, const BlockState &state,
-                                 Direction direction, Pos neighborPos,
-                                 const BlockState &neighbor);
+// 方块回调层（`WorldBehaviours`）复用的 `LeavesBlock` 辅助入口。
+int leavesDistanceAtPublic(World &world, const BlockState &state);
+BlockState leavesUpdateDistancePublic(World &world, Pos pos,
+                                      const BlockState &state);
+int leavesDistanceOf(const BlockState &state);
+// `LeavesBlock.getStateForPlacement`：交互层放置入口（`persistent = true` + 距离计算）。
+BlockState leavesPlacementState(BlockState defaultState, World &world, Pos pos);
+
+// `EyeblossomBlock.tick` 的 `BlockBehaviours::tick` 入口（方块回调层绑定用）。
+void eyeblossomTickBlock(World &world, Pos pos, const BlockState &state, Random &random);
 // 对应 `LeavesBlock.tick`（`LeavesBlock.java:81-84`）：`setBlock(updateDistance(...), 3)`。
 // 衰减移除只发生在 `randomTick`，`tick` 本身不 drop、不 remove。
-void leavesTickHook(World &world, Pos pos, const BlockState &state,
-                    Random &random);
 // 对应 `LeavesBlock.getStateForPlacement`（`LeavesBlock.java:161-166`）：玩家放置的树叶
 // 一律 `persistent = true`，再按邻居计算距离。
-BlockState leavesPlacementState(const Block &block, World &world, Pos pos);
+
 
 // 根据周围可燃方块朝向计算在 `pos` 放置普通火（`minecraft:fire`）时的初始附着状态。
 BlockState baseFireStateForPlacement(const RandomTickAccess &level, Pos pos);
