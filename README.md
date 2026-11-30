@@ -15,7 +15,7 @@
     <a href="https://melationin.github.io/TuffMC-Website/">Website</a> ·
     <a href="docs/README.md">Documentation</a> ·
     <a href="docs/architecture.md">Architecture</a> ·
-    <a href="https://melationin.github.io/TuffMC-Website/#tracker">Implementation Tracker</a> ·
+    <a href="https://melationin.github.io/TuffMC-Website/#progress">Progress Tree</a> ·
     <a href="https://melationin.github.io/TuffMC-Website/#benchmarks">Benchmarks</a>
   </p>
 </div>
@@ -50,7 +50,7 @@
 
 ## 当前状态（Current Status）
 
-基于最新 C++ 源码逐项核查，各模块状态（**完成** / **完成但未经过充分测试** / **未完成**）详见 **[Implementation Tracker](https://melationin.github.io/TuffMC-Website/#tracker)**：
+基于最新 C++ 源码逐项核查，各模块状态（**已完成** / **未测试** / **未完成**）与跨模块依赖树详见 **[交互式进度树](https://melationin.github.io/TuffMC-Website/#progress)**（数据源：[docs/progress-tree.json](docs/progress-tree.json)）：
 
 - **完成**
   - 严格分阶段的 `ServerLevel.tick` 更新流水线、全量 1,168 方块 / 29,873 状态静态形状与光学元数据、红石/移动活塞与全量随机刻
@@ -69,7 +69,7 @@
   - 服务端权威玩家碰撞/重力移动校验、爆炸对玩家击退、睡眠跳夜联动、末地传送门流程与 23 种未建模生物（含 `Warden`、末影龙、凋灵等 Boss）
   - 通用 `LevelEvent`/音效/粒子广播、Mojang 正版认证/加密/压缩、`HashedStack` 校验、`poi/*.mca` 异步挂载、通用 `DataFixer` 与原生插件 API
 
-更多进度与验证矩阵见 **[Implementation Tracker](https://melationin.github.io/TuffMC-Website/#tracker)** 与 [兼容性边界](docs/compatibility.md)。
+更多进度与依赖关系见 **[交互式进度树](https://melationin.github.io/TuffMC-Website/#progress)** 与 [兼容性边界](docs/compatibility.md)。
 
 ---
 

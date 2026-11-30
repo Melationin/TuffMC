@@ -1,0 +1,3239 @@
+{
+  "version": "2026-11-30",
+  "mcVersion": "26.1",
+  "protocol": 775,
+  "statuses": {
+    "done": {
+      "zh": "已完成",
+      "en": "Complete",
+      "descZh": "核心功能已实现并通过对应功能测试验证",
+      "descEn": "Implemented and covered by functional tests"
+    },
+    "untested": {
+      "zh": "未测试",
+      "en": "Untested",
+      "descZh": "功能已实现，但缺少充分的单元测试或真服功能核验",
+      "descEn": "Implemented functionally, but lacks sufficient test coverage"
+    },
+    "incomplete": {
+      "zh": "未完成",
+      "en": "Incomplete",
+      "descZh": "尚未实现、仅保留骨架或存在关键功能缺失",
+      "descEn": "Not yet implemented, skeleton-only, or missing key behavior"
+    }
+  },
+  "root": {
+    "id": "tuffmc",
+    "nameZh": "TuffMC",
+    "nameEn": "TuffMC",
+    "summaryZh": "面向 Minecraft Java Edition 26.1（协议 775）的 C++20 高性能服务端功能树，覆盖方块、命令、实体与核心机制。",
+    "summaryEn": "Minecraft Java Edition 26.1 (Protocol 775) C++20 server feature tree across Blocks, Commands, Entities, and Mechanics.",
+    "children": [
+      {
+        "id": "blocks",
+        "nameZh": "方块",
+        "nameEn": "Blocks",
+        "summaryZh": "对齐 Minecraft 26.1 的 1,168 个方块、29,873 个状态、92 种状态属性、红石系统、方块家族行为与 49 类方块实体。",
+        "summaryEn": "26.1-aligned 1,168 blocks, 29,873 states, 92 state properties, redstone circuitry, block family behaviors, and 49 block entity types.",
+        "children": [
+          {
+            "id": "blocks.registry",
+            "nameZh": "注册表与核心元数据",
+            "nameEn": "Registry & Core Metadata",
+            "summaryZh": "全量方块/状态注册、碰撞与光学元数据、方块标签加载、旋转镜像变换以及行为审计覆盖率。",
+            "summaryEn": "Full block/state registration, shape & optical metadata, block tag loading, rotate/mirror transforms, and behavior audit coverage.",
+            "children": [
+              {
+                "id": "blocks.registry.states",
+                "nameZh": "全量方块与状态注册表",
+                "nameEn": "Block & State Registry",
+                "status": "done",
+                "summaryZh": "按 26.1 BuiltInRegistries.BLOCK 顺序注册全部 1,168 个方块、29,873 个状态（ID 0..29872）及全部 92 个状态属性（16 字节位打包 BlockState，零虚表 Block 单例）。",
+                "summaryEn": "Registers all 1,168 blocks, 29,873 states (IDs 0..29872), and 92 state properties in 26.1 order using 16-byte bit-packed BlockState and zero-vtable Block singletons.",
+                "evidenceZh": "blocks_registry.inc 与 state.cpp 覆盖全量状态及 PushReaction/BlockClassFlag；shapes_tests、block_behaviours_tests、engine_tests 与 block_inventory 资产校验测试全部通过。",
+                "evidenceEn": "Verified 1,168 blocks and 29,873 states in blocks_registry.inc and state.cpp; covered by shapes_tests, block_behaviours_tests, engine_tests, and CMake block_inventory check.",
+                "codeRefs": [
+                  "include/tuff/world/block/block.hpp",
+                  "src/world/block/state.cpp",
+                  "src/generated/blocks_registry.inc",
+                  "tests/block_behaviours_tests.cpp",
+                  "tests/engine_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.registry.shapes_light",
+                "nameZh": "碰撞形状与光学元数据",
+                "nameEn": "Shapes & Light Metadata",
+                "status": "done",
+                "summaryZh": "全量 29,873 个状态的静态 collisionShape/outlineShape、随机刻布尔标记、光学属性（emission/dampening/canOcclude/propagatesSkylightDown）与 6,258 个面遮挡形状。",
+                "summaryEn": "Static collisionShape/outlineShape, random-tick flags, optical properties (emission/dampening/canOcclude/propagatesSkylightDown), and 6,258 face occlusion shapes across all 29,873 states.",
+                "evidenceZh": "block_shapes.inc、light_metadata.inc 与 light_occlusion.inc 已全量生成并由 shapes_tests、light_tests 与 light_metadata_asset 验证。",
+                "evidenceEn": "Generated tables in block_shapes.inc, light_metadata.inc, and light_occlusion.inc are verified by shapes_tests, light_tests, and light_metadata_asset.",
+                "codeRefs": [
+                  "src/generated/block_shapes.inc",
+                  "src/generated/light_metadata.inc",
+                  "src/generated/light_occlusion.inc",
+                  "tests/shapes_tests.cpp",
+                  "tests/light_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.registry.tags",
+                "nameZh": "方块标签与数据包重载",
+                "nameEn": "Block Tags & Datapack Reload",
+                "status": "done",
+                "summaryZh": "内置 248 个官方 26.1 方块标签，支持按优先级加载目录与普通 ZIP 数据包解析追加/替换及控制台 reload；暂缺游戏内 /reload、ZIP64 与 pack.mcmeta 完整校验。",
+                "summaryEn": "Embeds 248 official 26.1 block tags with priority-ordered directory and standard ZIP pack reload via console; in-game /reload, ZIP64, and full pack.mcmeta validation remain pending.",
+                "evidenceZh": "block_tags.cpp 已接入 World::reloadBlockTags 与服务端配置/Play 标签同步，由 block_tags_tests、engine_tests 及 block_tags_server_smoke 覆盖。",
+                "evidenceEn": "Implemented in block_tags.cpp with World::reloadBlockTags and client tag sync; tested in block_tags_tests, engine_tests, and block_tags_server_smoke.",
+                "codeRefs": [
+                  "src/world/block/block_tags.cpp",
+                  "src/generated/block_tags.inc",
+                  "tests/block_tags_tests.cpp",
+                  "tests/engine_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.registry.transform",
+                "nameZh": "旋转与镜像变换",
+                "nameEn": "Rotate & Mirror Transforms",
+                "status": "done",
+                "summaryZh": "Block::rotate 与 Block::mirror 覆盖 facing、axis、FrontAndTop 朝向、16 向旋转、四向连接、铁轨形状及楼梯/门/活板门/栅栏门/十字碰撞方块的非对称镜像覆写。",
+                "summaryEn": "Block::rotate and Block::mirror support facing, axis, FrontAndTop orientation, 16-step rotation, quad connections, rail shapes, and asymmetric overrides for stairs, doors, trapdoors, fence gates, and cross-collision blocks.",
+                "evidenceZh": "block_transform.cpp 与 block_transform_overrides.cpp 的 9 组变换用例已在 block_transform_tests.cpp 验证并与结构模板变换一致。",
+                "evidenceEn": "Verified across 9 test suites in block_transform_tests.cpp matching structure template transform parity.",
+                "codeRefs": [
+                  "src/world/block/block_transform.cpp",
+                  "src/world/block/block_transform_overrides.cpp",
+                  "tests/block_transform_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.registry.behavior_coverage",
+                "nameZh": "全量方块行为审计标记",
+                "nameEn": "Block Behavior Audit Coverage",
+                "status": "incomplete",
+                "summaryZh": "blocks_registry.inc 中 633 个方块为 supported=true，仍有 535 个方块保持 supported=false（如树叶、树苗、作物、耕地、海带、气泡柱、海绵、铜门/灯笼/避雷针等），在受管理存档读取与生存放置时被拒绝。",
+                "summaryEn": "633 of 1,168 blocks have supported=true in blocks_registry.inc, while 535 remain supported=false (leaves, saplings, crops, farmland, kelp, bubble_column, sponge, copper doors/lanterns/lightning rods, etc.) and are rejected by managed Anvil loading and survival placement.",
+                "evidenceZh": "统计 blocks_registry.inc 共 1,168 条定义，其中 supported=true 633 项、supported=false 535 项；terrain_codec.cpp 与 session_world_interaction.cpp 按此准入。",
+                "evidenceEn": "Direct count of blocks_registry.inc shows 633 supported=true and 535 supported=false blocks; gated in terrain_codec.cpp and session_world_interaction.cpp.",
+                "codeRefs": [
+                  "src/generated/blocks_registry.inc",
+                  "BLOCK_TODO.md",
+                  "src/world/chunk/terrain_codec.cpp",
+                  "tests/engine_tests.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 4,
+              "untested": 0,
+              "incomplete": 1,
+              "total": 5
+            }
+          },
+          {
+            "id": "blocks.redstone",
+            "nameZh": "红石元件与信号系统",
+            "nameEn": "Redstone Components & Signals",
+            "summaryZh": "对齐原版更新顺序的红石粉、火把、中继器、比较器、开关控制、活塞、侦测器、铁轨与音符盒系统。",
+            "summaryEn": "Vanilla-ordered redstone wire, torches, diodes, controls, pistons, observers, rails, and note block systems.",
+            "children": [
+              {
+                "id": "blocks.redstone.wire",
+                "nameZh": "红石粉与强弱信号传播",
+                "nameEn": "Redstone Wire & Signal Propagation",
+                "status": "done",
+                "summaryZh": "RedStoneWireBlock 放置、四向 none/side/up 连接、台阶爬坡斜向断连与间接邻居形状更新、点/十字右键切换、信号强度计算及强/弱信号隔离查询。",
+                "summaryEn": "RedStoneWireBlock placement, 4-way none/side/up connections, indirect diagonal climb/cut neighbor shape updates, dot/cross toggle, power evaluation, and strong/weak signal queries.",
+                "evidenceZh": "wire.cpp 与 signal.cpp 实现完整传播链路，由 redstone_components_tests 与 block_behaviours_tests 断言。",
+                "evidenceEn": "Implemented in wire.cpp and signal.cpp and asserted in redstone_components_tests and block_behaviours_tests.",
+                "codeRefs": [
+                  "src/world/block/redstone/wire.cpp",
+                  "src/world/block/redstone/signal.cpp",
+                  "tests/redstone_components_tests.cpp",
+                  "tests/block_behaviours_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.redstone.torch_diode",
+                "nameZh": "红石火把、中继器与比较器",
+                "nameEn": "Redstone Torches, Repeaters & Comparators",
+                "status": "done",
+                "summaryZh": "站立/墙上红石火把反相与 8 次闪烁烧毁；中继器 1-4 刻延迟、锁存与脉冲；比较器比较/减法模式及容器、炼药锅、堆肥桶、蛋糕、重生锚、铜傀儡雕像、讲台、唱片机、雕纹书架、饰纹陶罐模拟输出读取。",
+                "summaryEn": "Standing/wall redstone torch inversion and 8-toggle burnout; repeater 1-4 tick delay and locking; comparator compare/subtract modes and analog output across containers, cauldrons, composters, cakes, respawn anchors, statues, lecterns, jukeboxes, chiseled bookshelves, and decorated pots.",
+                "evidenceZh": "torch.cpp、diode.cpp 与 signal.cpp 已接入优先级计划刻与比较器方体实体读取，经 redstone_components_tests 与 block_behaviours_tests 覆盖。",
+                "evidenceEn": "Implemented in torch.cpp, diode.cpp, and signal.cpp; tested in redstone_components_tests and block_behaviours_tests.",
+                "codeRefs": [
+                  "src/world/block/redstone/torch.cpp",
+                  "src/world/block/redstone/diode.cpp",
+                  "src/world/block/redstone/signal.cpp",
+                  "tests/redstone_components_tests.cpp",
+                  "tests/block_behaviours_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.redstone.controls",
+                "nameZh": "开关、压力板、标靶、铜灯与绊线钩",
+                "nameEn": "Controls, Pressure Plates, Target, Copper Bulb & Tripwire",
+                "status": "done",
+                "summaryZh": "拉杆、木/石按钮、普通与测重压力板、标靶弹射物命中强度脉冲、绊线与绊线钩重算刻、红石矿踩踏亮灯与灭灯、铜灯上升沿翻转、红石灯、TNT 点燃及避雷针重置刻。",
+                "summaryEn": "Lever, wood/stone buttons, standard/weighted pressure plates, target projectile power pulse, tripwire/hook tick recalculation, redstone ore step-on/extinguish, copper bulb rising-edge toggle, redstone lamp, TNT priming, and lightning rod reset tick.",
+                "evidenceZh": "controls.cpp、consumers.cpp 与 mechanism_and_misc_blocks.cpp 经 redstone_components_tests、block_behaviours_tests、block_tick_tests 与 engine_tests 验证。",
+                "evidenceEn": "Implemented across controls.cpp, consumers.cpp, and mechanism_and_misc_blocks.cpp; verified in redstone_components_tests, block_behaviours_tests, block_tick_tests, and engine_tests.",
+                "codeRefs": [
+                  "src/world/block/redstone/controls.cpp",
+                  "src/world/block/redstone/consumers.cpp",
+                  "src/world/block/blocks/mechanism_and_misc_blocks.cpp",
+                  "tests/redstone_components_tests.cpp",
+                  "tests/block_tick_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.redstone.piston_observer",
+                "nameZh": "活塞、移动方块与侦测器",
+                "nameEn": "Pistons, Moving Blocks & Observers",
+                "status": "done",
+                "summaryZh": "普通/粘性活塞、准连接激活、粘液/蜂蜜块粘连与 12 格上限、PushReaction 判定、PistonMovingBlockEntity 分阶段推拉与实体推动，以及侦测器 2 刻脉冲与放置/移除通知。",
+                "summaryEn": "Normal/sticky pistons, quasi-connectivity, slime/honey adhesion and 12-block limit, PushReaction rules, PistonMovingBlockEntity staged motion and entity pushing, plus Observer 2-tick pulse and placement/removal ticks.",
+                "evidenceZh": "piston.cpp 与 mechanism_and_misc_blocks.cpp 由 piston_tests（23 组测试）、redstone_components_tests 与 block_behaviours_tests 覆盖。",
+                "evidenceEn": "Implemented in piston.cpp and mechanism_and_misc_blocks.cpp; covered by 23 test functions in piston_tests plus redstone_components_tests and block_behaviours_tests.",
+                "codeRefs": [
+                  "src/world/block/entity/piston.cpp",
+                  "src/world/block/blocks/mechanism_and_misc_blocks.cpp",
+                  "tests/piston_tests.cpp",
+                  "tests/redstone_components_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.redstone.rails_noteblock",
+                "nameZh": "铁轨、音符盒与方块事件",
+                "nameEn": "Rails, Note Block & Block Events",
+                "status": "done",
+                "summaryZh": "普通/动力/探测/激活铁轨放置、T 形路口弯折、爬坡邻接刷新及探测铁轨比较器输出（命令方块矿车输出为 TODO）；音符盒 27 种乐器查表、上方头颅覆写音色与 BlockEvent 派发。",
+                "summaryEn": "Regular/powered/detector/activator rail placement, T-junction curving, ascending rail neighbor updates, and detector rail analog output (command block minecart TODO); NoteBlock 27 instruments, mob-head overrides, and BlockEvent dispatch.",
+                "evidenceZh": "rail.cpp 与 mechanism_and_misc_blocks.cpp 由 redstone_components_tests、piston_tests、player_entity_tests、engine_tests 与 fluid_flow_tests 覆盖。",
+                "evidenceEn": "Covered in redstone_components_tests, piston_tests, player_entity_tests, engine_tests, and fluid_flow_tests.",
+                "codeRefs": [
+                  "src/world/block/rail.cpp",
+                  "src/world/block/blocks/mechanism_and_misc_blocks.cpp",
+                  "tests/redstone_components_tests.cpp",
+                  "tests/piston_tests.cpp",
+                  "tests/engine_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "done",
+            "counts": {
+              "done": 5,
+              "untested": 0,
+              "incomplete": 0,
+              "total": 5
+            }
+          },
+          {
+            "id": "blocks.building",
+            "nameZh": "建筑、物理与水生方块",
+            "nameEn": "Building, Physics & Aquatic Blocks",
+            "summaryZh": "结构连接形状、门窗交互、重力/弹跳/摔落实体物理、水生植物/冰雪热力学与南瓜傀儡建造图案。",
+            "summaryEn": "Structural shape connections, doors/gates, gravity/bounce/fall entity physics, aquatic/ice/snow mechanics, and pumpkin golem patterns.",
+            "children": [
+              {
+                "id": "blocks.building.shapes_connections",
+                "nameZh": "台阶、楼梯、墙、栅栏与柱状方块",
+                "nameEn": "Slabs, Stairs, Walls, Fences & Pillars",
+                "status": "done",
+                "summaryZh": "台阶合并与双层不可含水、楼梯内外拐角形状、墙体柱面与连接、栅栏、铁/铜栏杆与玻璃板连接、带釉陶瓦 4 向放置、旋转柱轴向（含铁/铜链）、覆雪块及地毯存活更新。",
+                "summaryEn": "Slab merging and non-waterloggable double slabs, stair corner shapes, wall/fence/bar/glass-pane connections, 4-way glazed terracotta placement, rotated pillar/chain axes, snowy blocks, and carpet survival updates.",
+                "evidenceZh": "building_blocks.cpp 的放置与 updateShape 逻辑经 block_behaviours_tests、block_transform_tests、shapes_tests 与 engine_tests 验证。",
+                "evidenceEn": "Verified in block_behaviours_tests, block_transform_tests, shapes_tests, and engine_tests.",
+                "codeRefs": [
+                  "src/world/block/blocks/building_blocks.cpp",
+                  "tests/block_behaviours_tests.cpp",
+                  "tests/shapes_tests.cpp",
+                  "tests/engine_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.building.doors_gates",
+                "nameZh": "门、活板门、栅栏门与脚手架",
+                "nameEn": "Doors, Trapdoors, Fence Gates & Scaffolding",
+                "status": "done",
+                "summaryZh": "门、活板门与栅栏门右键开关、红石 neighborChanged、in_wall 更新、风弹 TriggerBlock 触发及脚手架距离坍塌计划刻（开闭音效仍待广播系统）。",
+                "summaryEn": "Door, trapdoor, and fence gate interaction, redstone neighborChanged, in_wall updates, wind-charge TriggerBlock toggling, and scaffolding distance collapse ticks (sound events pending).",
+                "evidenceZh": "building_blocks.cpp 与 consumers.cpp 由 block_behaviours_tests、block_tick_tests 与 block_transform_tests 覆盖。",
+                "evidenceEn": "Covered by block_behaviours_tests, block_tick_tests, and block_transform_tests.",
+                "codeRefs": [
+                  "src/world/block/blocks/building_blocks.cpp",
+                  "src/world/block/redstone/consumers.cpp",
+                  "tests/block_behaviours_tests.cpp",
+                  "tests/block_tick_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.building.gravity_slime_drip",
+                "nameZh": "重力下落、粘液弹跳与实体碰撞效果",
+                "nameEn": "Falling Blocks, Bounce & Entity Inside Physics",
+                "status": "done",
+                "summaryZh": "沙/砂砾/混凝土粉末/铁砧/龙蛋下落计划刻；粘液块减速与弹跳；干草块/床减伤；滴水石锥尖端摔落增伤与三叉戟击碎；仙人掌/火/岩浆/细雪/蜘蛛网 entityInside；炼药锅降水接水与模拟输出。",
+                "summaryEn": "FallingBlock scheduled ticks; slime bounce/slow; hay/bed fall damage reduction; pointed dripstone fall multiplier and trident shatter; cactus/fire/lava/powder_snow/cobweb entityInside; cauldron precipitation filling and analog output.",
+                "evidenceZh": "entity_behaviours.cpp 与 building_blocks.cpp 经 block_behaviours_tests 与 entity_tests 验证。",
+                "evidenceEn": "Implemented in entity_behaviours.cpp and building_blocks.cpp; tested in block_behaviours_tests and entity_tests.",
+                "codeRefs": [
+                  "src/world/block/entity_behaviours.cpp",
+                  "src/world/block/blocks/building_blocks.cpp",
+                  "tests/block_behaviours_tests.cpp",
+                  "tests/entity_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.building.aquatic_ice",
+                "nameZh": "水生方块、气泡柱、冰层与积雪",
+                "nameEn": "Aquatic Blocks, Bubble Columns, Ice & Snow",
+                "status": "done",
+                "summaryZh": "海草/高海草与珊瑚扇存活及失水干死刻、气泡柱更新、大垂滴叶倾斜与复位刻、霜冰融化刻、冰与雪层基于方块光的随机刻融化、液体方块挂钩与青蛙卵刻（蝌蚪孵化因蝌蚪未支持而保留 TODO）。",
+                "summaryEn": "Seagrass/tall seagrass and coral survival/drying ticks, bubble column updates, big dripleaf tilt ticks, frosted ice melting, light-based ice/snow randomTick melting, liquid hooks, and frogspawn ticks (tadpole hatching blocked on tadpole mob support).",
+                "evidenceZh": "aquatic_blocks.cpp 经 block_tick_tests、engine_tests、fluid_block_tests 与 bonemeal_tests 验证。",
+                "evidenceEn": "Verified in block_tick_tests, engine_tests, fluid_block_tests, and bonemeal_tests.",
+                "codeRefs": [
+                  "src/world/block/blocks/aquatic_blocks.cpp",
+                  "tests/block_tick_tests.cpp",
+                  "tests/engine_tests.cpp",
+                  "tests/bonemeal_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.building.golem_patterns",
+                "nameZh": "雕刻南瓜与灯笼傀儡建造图案",
+                "nameEn": "Carved Pumpkin Golem Patterns",
+                "status": "untested",
+                "summaryZh": "carvedPumpkinOnPlace 在放置雕刻南瓜或南瓜灯时检测铁傀儡与雪傀儡摆阵并生成实体；铜傀儡建造图案仍待铜傀儡实体，且该方阵生成路径在 tests/ 中缺乏专项测试。",
+                "summaryEn": "carvedPumpkinOnPlace detects and spawns Iron Golem and Snow Golem block patterns on carved_pumpkin/jack_o_lantern placement (Copper Golem pattern TODO), but lacks dedicated functional tests in tests/.",
+                "evidenceZh": "逻辑位于 mechanism_and_misc_blocks.cpp 的 carvedPumpkinOnPlace，tests/ 中未检索到方阵触发测试。",
+                "evidenceEn": "Implemented in carvedPumpkinOnPlace inside mechanism_and_misc_blocks.cpp; no pattern-spawning test exists in tests/.",
+                "codeRefs": [
+                  "src/world/block/blocks/mechanism_and_misc_blocks.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 1,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "untested",
+            "counts": {
+              "done": 4,
+              "untested": 1,
+              "incomplete": 0,
+              "total": 5
+            }
+          },
+          {
+            "id": "blocks.flora",
+            "nameZh": "植物、作物、随机刻与骨粉",
+            "nameEn": "Flora, Crops, Random Tick & Bonemeal",
+            "summaryZh": "农作物生长、树苗与树叶衰减、攀缘与奇异植物、紫水晶/滴水石锥/铜氧化随机刻、火焰蔓延与骨粉催熟。",
+            "summaryEn": "Crop growth, saplings & leaf decay, climbing plants, amethyst/dripstone/copper random ticks, fire spread, and bonemeal behaviors.",
+            "children": [
+              {
+                "id": "blocks.flora.crops_stems",
+                "nameZh": "主世界作物、耕地湿润与瓜茎",
+                "nameEn": "Overworld Crops, Farmland & Melon/Pumpkin Stems",
+                "status": "done",
+                "summaryZh": "耕地近水/降雨湿润与干涸、草径变泥土计划刻、小麦/胡萝卜/马铃薯/甜菜根/火把花/瓶子草作物与南瓜/西瓜茎随机刻及骨粉催熟。",
+                "summaryEn": "Farmland hydration/rain/drying, dirt path conversion ticks, wheat/carrot/potato/beetroot/torchflower/pitcher crop and pumpkin/melon stem randomTick growth and bonemeal.",
+                "evidenceZh": "crop_and_stem_blocks.cpp 由 engine_tests、block_tick_tests、block_behaviours_tests 与 bonemeal_tests 覆盖。",
+                "evidenceEn": "Covered by engine_tests, block_tick_tests, block_behaviours_tests, and bonemeal_tests.",
+                "codeRefs": [
+                  "src/world/block/blocks/crop_and_stem_blocks.cpp",
+                  "tests/engine_tests.cpp",
+                  "tests/block_tick_tests.cpp",
+                  "tests/bonemeal_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.flora.specialty_crops",
+                "nameZh": "可可果、甜浆果丛与下界疣",
+                "nameEn": "Cocoa, Sweet Berry Bush & Nether Wart",
+                "status": "untested",
+                "summaryZh": "crop_and_stem_blocks.cpp 已实现可可果、甜浆果丛（含光照>=9判定）与下界疣的 randomTick 生长及可可果/甜浆果骨粉催熟，但尚缺专项测试覆盖。",
+                "summaryEn": "cocoaRandomTick/cocoaBonemeal, sweetBerryBushRandomTick/sweetBerryBushBonemeal, and netherWartRandomTick are implemented in crop_and_stem_blocks.cpp, but lack dedicated tests.",
+                "evidenceZh": "已在 crop_and_stem_blocks.cpp 绑定随机刻与骨粉槽位；tests/ 中无对应生长与催熟断言。",
+                "evidenceEn": "Bound in crop_and_stem_blocks.cpp; no dedicated growth or bonemeal assertions found in tests/.",
+                "codeRefs": [
+                  "src/world/block/blocks/crop_and_stem_blocks.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 1,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.flora.trees_leaves",
+                "nameZh": "树苗成树、树叶衰减与原木剥皮",
+                "nameEn": "Saplings, Tree Growth, Leaf Decay & Log Stripping",
+                "status": "done",
+                "summaryZh": "LeavesBlock 距离传播（updateShape/tick）与随机刻衰减；10 种树及 2×2 巨型树生成；树苗、红树胎生苗与杜鹃花随机刻/骨粉成树；斧对原木/木头/竹块的剥皮交互。",
+                "summaryEn": "LeavesBlock distance propagation and decay randomTick; 10 tree types and 2x2 giant trees; sapling, mangrove propagule, and azalea growth/bonemeal; axe log/wood/bamboo stripping.",
+                "evidenceZh": "block_leaves.cpp 与 plant_and_flora_blocks.cpp 由 block_tick_tests、fire_and_growth_tests、bonemeal_tests 与 engine_tests 验证。",
+                "evidenceEn": "Verified in block_tick_tests, fire_and_growth_tests, bonemeal_tests, and engine_tests.",
+                "codeRefs": [
+                  "src/world/block/block_leaves.cpp",
+                  "src/world/block/blocks/plant_and_flora_blocks.cpp",
+                  "tests/block_tick_tests.cpp",
+                  "tests/fire_and_growth_tests.cpp",
+                  "tests/bonemeal_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.flora.climbing_plants",
+                "nameZh": "藤蔓、海带、竹子、仙人掌与紫颂花",
+                "nameEn": "Vines, Kelp, Bamboo, Cactus & Chorus Plants",
+                "status": "done",
+                "summaryZh": "藤蔓、洞穴藤蔓、垂泪藤、缠怨藤、海带、竹子/竹笋、甘蔗、仙人掌与紫颂花/紫颂植物的存活校验、计划刻、随机刻生长与骨粉交互（kelp/kelp_plant 仍标记 supported=false）。",
+                "summaryEn": "Survival checks, scheduled ticks, randomTick growth, and bonemeal for vines, cave/weeping/twisting vines, kelp, bamboo, sugar cane, cactus, and chorus plant/flower (kelp remains supported=false).",
+                "evidenceZh": "growing_plant_blocks.cpp 经 engine_tests、block_tick_tests、fire_and_growth_tests 与 bonemeal_tests 验证。",
+                "evidenceEn": "Verified in engine_tests, block_tick_tests, fire_and_growth_tests, and bonemeal_tests.",
+                "codeRefs": [
+                  "src/world/block/blocks/growing_plant_blocks.cpp",
+                  "tests/engine_tests.cpp",
+                  "tests/block_tick_tests.cpp",
+                  "tests/fire_and_growth_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.flora.flora_eyeblossom",
+                "nameZh": "地表菌毯、花草骨粉与眼球花昼夜切换",
+                "nameEn": "Grass/Mycelium/Nylium, Flora Bonemeal & Eyeblossom",
+                "status": "done",
+                "summaryZh": "草方块/菌丝蔓延退化、菌岩与蘑菇传播、眼球花与盆栽变体昼夜开闭及邻近连锁刻、水下海草/珊瑚骨粉及苔藓/花草蔓延；巨型蘑菇骨粉、苍白苔藓毯侧壁与发光地衣蔓延待补全。",
+                "summaryEn": "Grass/mycelium spread/decay, nylium/mushroom spread, eyeblossom day/night switching and neighbor chain ticks, underwater bonemeal, and moss/flora spread; huge mushroom bonemeal feature placement, pale moss carpet side topper, and glow lichen spreader remain pending.",
+                "evidenceZh": "block_eyeblossom.cpp、bonemeal.cpp 与 plant_and_flora_blocks.cpp 由 block_tick_tests、bonemeal_tests 与 engine_tests 覆盖。",
+                "evidenceEn": "Covered in block_tick_tests, bonemeal_tests, and engine_tests.",
+                "codeRefs": [
+                  "src/world/block/block_eyeblossom.cpp",
+                  "src/world/block/bonemeal.cpp",
+                  "src/world/block/blocks/plant_and_flora_blocks.cpp",
+                  "tests/block_tick_tests.cpp",
+                  "tests/bonemeal_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.flora.crystal_dripstone_copper",
+                "nameZh": "紫水晶母岩、滴水石锥生长与铜氧化",
+                "nameEn": "Budding Amethyst, Dripstone Growth & Weathering Copper",
+                "status": "done",
+                "summaryZh": "紫水晶母岩随机刻结芽、滴水石锥钟乳/石笋生长与炼药锅滴水填充、铜系列氧化阶段迁移并保持台阶/楼梯属性（斧刮除与蜜脾涂蜡物品交互仍待完善）。",
+                "summaryEn": "Budding amethyst bud growth, pointed dripstone stalactite/stalagmite growth and cauldron filling, and copper oxidation progression preserving block properties (axe scraping and honeycomb waxing item interactions pending).",
+                "evidenceZh": "dripstone_and_crystal_blocks.cpp 的 3 类随机刻已在 engine_tests.cpp 中验证状态迁移与属性保留。",
+                "evidenceEn": "All three randomTick behaviors in dripstone_and_crystal_blocks.cpp are asserted in engine_tests.cpp.",
+                "codeRefs": [
+                  "src/world/block/blocks/dripstone_and_crystal_blocks.cpp",
+                  "tests/engine_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.flora.fire_spread",
+                "nameZh": "火焰蔓延与下界传送门随机刻",
+                "nameEn": "Fire Spread & Nether Portal Random Tick",
+                "status": "done",
+                "summaryZh": "FireBlock 207 项可燃性表（与原版 FireBlock.bootStrap 逐条对齐）、火焰燃尽/蔓延/雨灭计划刻、灵魂火存活、岩浆玩家半径引燃及下界传送门随机刻生成僵尸猪灵。",
+                "summaryEn": "FireBlock 207-entry flammability table matching FireBlock.bootStrap, burn-out/spread/rain extinguish ticks, soul fire survival, lava player-proximity fire ignition, and nether portal zombified piglin randomTick.",
+                "evidenceZh": "fire_block.cpp 与 aquatic_blocks.cpp 由 fire_and_growth_tests、engine_tests 与 portal_tests 覆盖。",
+                "evidenceEn": "Covered in fire_and_growth_tests, engine_tests, and portal_tests.",
+                "codeRefs": [
+                  "src/world/block/blocks/fire_block.cpp",
+                  "src/world/block/blocks/aquatic_blocks.cpp",
+                  "tests/fire_and_growth_tests.cpp",
+                  "tests/engine_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "untested",
+            "counts": {
+              "done": 6,
+              "untested": 1,
+              "incomplete": 0,
+              "total": 7
+            }
+          },
+          {
+            "id": "blocks.entities",
+            "nameZh": "方块实体与容器",
+            "nameEn": "Block Entities & Containers",
+            "summaryZh": "覆盖 26.1 全部 49 种协议方块实体类型：33 种具象实现（含部分待补全循环的 4 种）与 16 种 NBT 骨架类型。",
+            "summaryEn": "Covers all 49 protocol block entity types: 33 concrete types (including 4 with partial gameplay loops) and 16 NBT skeleton types.",
+            "children": [
+              {
+                "id": "blocks.entities.framework",
+                "nameZh": "零虚表方块实体框架与 49 类注册表",
+                "nameEn": "Zero-Vtable Framework & 49-Type Registry",
+                "status": "done",
+                "summaryZh": "零虚表 BlockEntity 基类与 BlockEntityTypeDesc 静态派发表（kTypeDescs 50 项精确对齐 49 种协议类型），覆盖全部 201 个 has_block_entity 方块及 UnknownBlockEntity/extraNbt 无损往返。",
+                "summaryEn": "Zero-vtable BlockEntity and static BlockEntityTypeDesc table (50 entries covering all 49 protocol types), binding all 201 has_block_entity blocks with lossless UnknownBlockEntity/extraNbt round-trip.",
+                "evidenceZh": "block_entity.hpp 与 block_entity.cpp 由 block_entity_registry_tests 与 block_entity_tests 逐行断言协议顺序与 NBT 往返。",
+                "evidenceEn": "Protocol ID ordering and lossless NBT round-trip are verified across all 49 types in block_entity_registry_tests and block_entity_tests.",
+                "codeRefs": [
+                  "include/tuff/world/block/entity/block_entity.hpp",
+                  "src/world/block/entity/block_entity.cpp",
+                  "tests/block_entity_registry_tests.cpp",
+                  "tests/block_entity_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.entities.containers",
+                "nameZh": "存储容器、潜影盒与发射/投掷器",
+                "nameEn": "Storage Containers, Shulker Boxes & Dispensers",
+                "status": "done",
+                "summaryZh": "箱子/陷阱箱（含大箱子与铜箱子）、木桶、17 色潜影盒（开合动画事件）、末影箱、发射器（含发射行为注册表）与投掷器；支持战利品表延迟解包与拆方块掉落。",
+                "summaryEn": "Chests/trapped chests (double & copper chests), barrels, 17 shulker box variants (open events), ender chest, dispenser (with dispense behavior registry), and dropper, with lazy loot table unpacking and break drops.",
+                "evidenceZh": "containers.cpp 由 containers_tests 与 block_entity_tests 覆盖容器交互、发射行为、NBT 与事件。",
+                "evidenceEn": "Tested for interactions, dispense behaviors, NBT persistence, and block events in containers_tests and block_entity_tests.",
+                "codeRefs": [
+                  "src/world/block/entity/containers.cpp",
+                  "src/world/block/entity/block_entity.cpp",
+                  "tests/containers_tests.cpp",
+                  "tests/block_entity_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.entities.processing",
+                "nameZh": "漏斗、熔炉家族与酿造台",
+                "nameEn": "Hoppers, Furnaces & Brewing Stand",
+                "status": "done",
+                "summaryZh": "漏斗吸取/推送/冷却/锁存与堆肥桶交互（含睡眠刻优化）；熔炉/高炉/烟熏炉配方烧炼、燃料与经验产球及湿海绵接水；酿造台分面漏斗槽位约束与药水酿造刻。",
+                "summaryEn": "Hopper pull/push/cooldown/locking and composter transfer (with sleeping ticker); furnace/blast furnace/smoker smelting, fuel, XP, and wet sponge bucket; brewing stand sided hopper slots and brewing ticks.",
+                "evidenceZh": "containers.cpp 的加工方块实体逻辑由 containers_tests、block_entity_tests 与 block_behaviours_tests 覆盖。",
+                "evidenceEn": "Verified in containers_tests, block_entity_tests, and block_behaviours_tests.",
+                "codeRefs": [
+                  "src/world/block/entity/containers.cpp",
+                  "tests/containers_tests.cpp",
+                  "tests/block_entity_tests.cpp",
+                  "tests/block_behaviours_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.entities.decorative_storage",
+                "nameZh": "告示牌、旗帜、头颅、讲台与交互装饰实体",
+                "nameEn": "Signs, Banners, Skulls, Lectern & Decorative BEs",
+                "status": "done",
+                "summaryZh": "告示牌/悬挂告示牌、旗帜、头颅、床、讲台、唱片机、饰纹陶罐、雕纹书架、钟与铜傀儡雕像的具象结构体、NBT 往返、交互行为、BlockEvent 与比较器输出。",
+                "summaryEn": "Concrete storage entities for signs/hanging signs, banners, skulls, beds, lecterns, jukeboxes, decorated pots, chiseled bookshelves, bells, and copper golem statues with NBT round-trip, interactions, BlockEvents, and comparator signals.",
+                "evidenceZh": "storage_entities.cpp 由 storage_block_entities_tests（19 组测试）与 block_behaviours_tests 覆盖。",
+                "evidenceEn": "Covered by 19 test suites in storage_block_entities_tests and block_behaviours_tests.",
+                "codeRefs": [
+                  "src/world/block/entity/storage_entities.cpp",
+                  "tests/storage_block_entities_tests.cpp",
+                  "tests/block_behaviours_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.entities.partial_storage",
+                "nameZh": "部分实现实体：营火、蜂巢、置物架与可疑方块",
+                "nameEn": "Partial Entities: Campfire, Beehive, Shelf & Brushable",
+                "status": "incomplete",
+                "summaryZh": "Campfire、Beehive、Shelf 与 BrushableBlock 已有具象结构体与 NBT 往返，但核心玩法未补齐：营火缺烹饪配方循环、蜂巢缺蜜蜂进出、置物架缺通电整排交换、可疑沙/砂砾缺刷子 brush() 交互，且多数实体缺 buildUpdateTag 客户端同步。",
+                "summaryEn": "Campfire, Beehive, Shelf, and BrushableBlock have concrete structs and NBT persistence, but lack key gameplay loops: campfire cooking recipes, beehive bee entry/exit, shelf powered row-swap, brushable BrushItem.useOn brushing, and buildUpdateTag sync on most BEs.",
+                "evidenceZh": "storage_entities.cpp 中均标注对应 TODO（如 CampfireCookingRecipe、BrushItem.useOn、SHELF_MULTI_SWAP）。",
+                "evidenceEn": "Explicitly marked TODO in storage_entities.cpp (CampfireCookingRecipe, BrushItem.useOn, powered shelf swap, and buildUpdateTag sync).",
+                "codeRefs": [
+                  "src/world/block/entity/storage_entities.cpp",
+                  "tests/storage_block_entities_tests.cpp",
+                  "BLOCK_TODO.md"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.entities.skeleton_only",
+                "nameZh": "仅 NBT 骨架的 16 种方块实体",
+                "nameEn": "16 Skeleton-Only Block Entities",
+                "status": "incomplete",
+                "summaryZh": "刷怪笼、嘎枝之心、附魔台、末地传送门、信标、阳光探测器、结构方块、末地折跃门、命令方块、潮涌核心、拼图方块、合成器、试炼刷怪笼、宝库、测试方块与测试实例方块目前仅使用 SkeletonBlockEntity，可无损存取 NBT 但无专属 tick/红石/菜单逻辑。",
+                "summaryEn": "MobSpawner, CreakingHeart, EnchantingTable, EndPortal, Beacon, DaylightDetector, StructureBlock, EndGateway, CommandBlock, Conduit, Jigsaw, Crafter, TrialSpawner, Vault, TestBlock, and TestInstanceBlock use SkeletonBlockEntity: lossless NBT round-trip without server tick, UI, or redstone logic.",
+                "evidenceZh": "block_entity.cpp 中 SkeletonBlockEntity::isSkeletonType 精确包含上述 16 个枚举项。",
+                "evidenceEn": "SkeletonBlockEntity::isSkeletonType in block_entity.cpp lists these exact 16 types.",
+                "codeRefs": [
+                  "src/world/block/entity/block_entity.cpp",
+                  "tests/block_entity_registry_tests.cpp",
+                  "BLOCK_TODO.md"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 4,
+              "untested": 0,
+              "incomplete": 2,
+              "total": 6
+            }
+          },
+          {
+            "id": "blocks.sculk_and_drops",
+            "nameZh": "幽匿系统、掉落与未实现特性",
+            "nameEn": "Sculk Blocks, Drops & Unimplemented Features",
+            "summaryZh": "幽匿系列共振与蔓延方块、方块战利品与经验球掉落、海绵/海龟蛋等特殊方块及音效粒子广播缺口。",
+            "summaryEn": "Sculk resonance and spreading blocks, block loot & break XP, sponge/turtle egg special blocks, and sound/particle/LevelEvent gaps.",
+            "children": [
+              {
+                "id": "blocks.sculk_and_drops.sculk",
+                "nameZh": "幽匿感测体、尖啸体、催发体与幽匿脉",
+                "nameEn": "Sculk Sensors, Shrieker, Catalyst & Vein",
+                "status": "done",
+                "summaryZh": "SculkSensor 与 CalibratedSculkSensor 振动共振、频率过滤、羊毛遮挡与信号输出；SculkShrieker 警告升级与黑暗效果（监守者生成本身为 TODO）；SculkCatalyst 的 SculkSpreader 蔓延与紫水晶共振；SculkVein 放置与形状更新。",
+                "summaryEn": "SculkSensor & CalibratedSculkSensor resonance, frequency filtering, wool occlusion, and signal output; SculkShrieker warning tracking & darkness (Warden entity spawn TODO); SculkCatalyst SculkSpreader & amethyst resonance; SculkVein placement & updateShape.",
+                "evidenceZh": "sculk_blocks.cpp 与 sculk_entities.cpp 由 sculk_blocks_tests（9 组测试）完整覆盖。",
+                "evidenceEn": "Implemented in sculk_blocks.cpp and sculk_entities.cpp; verified by 9 test functions in sculk_blocks_tests.",
+                "codeRefs": [
+                  "src/world/block/blocks/sculk_blocks.cpp",
+                  "src/world/block/entity/sculk_entities.cpp",
+                  "tests/sculk_blocks_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.sculk_and_drops.drops_xp",
+                "nameZh": "方块战利品、破坏经验与精准采集",
+                "nameEn": "Block Loot, Break Experience & Silk Touch",
+                "status": "done",
+                "summaryZh": "接入 1,085 张方块战利品表与 395 项正确工具判定；spawnAfterBreak 实现矿石/刷怪笼/红石矿/幽匿方块经验掉落、精准采集归零及 ExperienceOrb 分档拆球（虫蚀方块生成蠹虫为 TODO）。",
+                "summaryEn": "1,085 block loot tables and 395 requires_correct_tool entries; spawnAfterBreak ore/spawner/redstone_ore/sculk XP drops, silk_touch suppression, and ExperienceOrb splitting (InfestedBlock silverfish spawn TODO).",
+                "evidenceZh": "block_drops.cpp、loot_table.cpp 与 requires_correct_tool.inc 由 block_drops_tests 与 loot_tests 覆盖。",
+                "evidenceEn": "Verified in block_drops_tests and loot_tests.",
+                "codeRefs": [
+                  "src/world/block/block_drops.cpp",
+                  "src/world/loot/loot_table.cpp",
+                  "src/world/loot/requires_correct_tool.inc",
+                  "tests/block_drops_tests.cpp",
+                  "tests/loot_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.sculk_and_drops.sponge_turtle_misc",
+                "nameZh": "海绵吸水、海龟蛋孵化与杂项特殊方块",
+                "nameEn": "Sponge, Turtle Egg & Misc Special Blocks",
+                "status": "incomplete",
+                "summaryZh": "海绵 BFS 吸水（最大深度 6、最多 64 格）与湿海绵维度蒸发尚未实现；海龟蛋随机刻孵化因缺 Turtle 实体与环境属性未实现；苍白苔藓毯侧壁、发光地衣蔓延及下界传送门放置槽位待补全。",
+                "summaryEn": "Sponge BFS water absorption (depth 6, max 64 blocks) and wet sponge evaporation are unimplemented; turtle egg hatching is blocked on Turtle entity and EnvironmentAttributes; pale moss carpet side topper, glow lichen spreader, and nether portal placement remain incomplete.",
+                "evidenceZh": "BLOCK_TODO.md、random_tick.cpp 与 interaction_behaviours.cpp 中均记录上述明确缺口与 TODO。",
+                "evidenceEn": "Documented as unimplemented/TODO in BLOCK_TODO.md, random_tick.cpp, and interaction_behaviours.cpp.",
+                "codeRefs": [
+                  "BLOCK_TODO.md",
+                  "src/world/block/random_tick.cpp",
+                  "src/world/block/interaction_behaviours.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              },
+              {
+                "id": "blocks.sculk_and_drops.sound_particle_events",
+                "nameZh": "方块音效、粒子与 LevelEvent 广播",
+                "nameEn": "Block Sounds, Particles & LevelEvents",
+                "status": "incomplete",
+                "summaryZh": "服务端尚未广播方块破坏/放置粒子、红石火把烧毁烟雾、音符盒/唱片机/钟/门/活板门/栅栏门/按钮/拉杆/比较器/活塞/眼球花等方块音效及通用 LevelEvent。",
+                "summaryEn": "Server-side block break/place particles, torch burnout smoke, sound events (note block, jukebox, bell, doors, gates, buttons, levers, comparator, piston, eyeblossom), and general LevelEvent broadcasts are not implemented.",
+                "evidenceZh": "block_eyeblossom.cpp、building_blocks.cpp、controls.cpp、piston.cpp、storage_entities.cpp 等多处保留音效/粒子 TODO。",
+                "evidenceEn": "Marked with sound/particle/LevelEvent TODOs across block_eyeblossom.cpp, building_blocks.cpp, controls.cpp, piston.cpp, and storage_entities.cpp.",
+                "codeRefs": [
+                  "src/world/block/block_eyeblossom.cpp",
+                  "src/world/block/blocks/building_blocks.cpp",
+                  "src/world/block/redstone/controls.cpp",
+                  "src/world/block/entity/piston.cpp",
+                  "src/world/block/entity/storage_entities.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 2,
+              "untested": 0,
+              "incomplete": 2,
+              "total": 4
+            }
+          }
+        ],
+        "status": "incomplete",
+        "counts": {
+          "done": 25,
+          "untested": 2,
+          "incomplete": 5,
+          "total": 32
+        }
+      },
+      {
+        "id": "commands",
+        "nameZh": "命令",
+        "nameEn": "Commands",
+        "summaryZh": "类 Brigadier 指令树与协议 775 同步，已注册 10 条内置指令（/tick、/time、/difficulty、/gamerule、/gamemode、/summon、/weather、/loot、/enchant、/effect）及服务端控制台命令。",
+        "summaryEn": "Brigadier-like command dispatcher and Protocol 775 sync with 10 registered commands (/tick, /time, /difficulty, /gamerule, /gamemode, /summon, /weather, /loot, /enchant, /effect) plus server console commands.",
+        "children": [
+          {
+            "id": "commands.dispatcher",
+            "nameZh": "指令分发器与协议树",
+            "nameEn": "Dispatcher & Protocol Tree",
+            "summaryZh": "Brigadier 风格节点树解析、权限裁剪、Tab 补全、协议 775 指令树编码与参数选择器能力。",
+            "summaryEn": "Brigadier-style node parsing, permission pruning, tab suggestions, Protocol 775 tree encoding, and missing selector/argument types.",
+            "children": [
+              {
+                "id": "commands.dispatcher.parser_suggestions",
+                "nameZh": "语法树解析、权限过滤与 Tab 补全",
+                "nameEn": "Tree Parsing, Permissions & Tab Suggestions",
+                "status": "done",
+                "summaryZh": "Dispatcher 支持 Root/Literal/Argument 三类节点、权限等级 requirement 裁剪、静态与动态参数补全（dynamicSuggestions）及本地化翻译键输出消息。",
+                "summaryEn": "Dispatcher supports Root/Literal/Argument nodes, permission-level requirement pruning, static and dynamic parameter suggestions, and translatable key chat responses.",
+                "evidenceZh": "command.hpp 与 command.cpp 实现分发与补全算法，由 command_tests 中的 suggestions、numericGrammar、permissionAndSyntax 与 messagesCarryTranslateKeys 验证。",
+                "evidenceEn": "Implemented in command.hpp and command.cpp; verified by suggestions, numericGrammar, permissionAndSyntax, and messagesCarryTranslateKeys in command_tests.",
+                "codeRefs": [
+                  "include/tuff/commands/command.hpp",
+                  "src/commands/command.cpp",
+                  "tests/command_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "commands.dispatcher.protocol_sync",
+                "nameZh": "协议 775 指令树同步与会话执行",
+                "nameEn": "Protocol 775 Tree Sync & Session Execution",
+                "status": "done",
+                "summaryZh": "encodeCommandTree 下发 ClientboundCommandsPacket（含 5 种参数解析器 ID），Session 处理补全请求与 chat_command 执行，server_main 提供控制台 stop/reload（多管理员广播暂只回显发送者）。",
+                "summaryEn": "encodeCommandTree serializes ClientboundCommandsPacket (5 argument parser IDs); Session handles suggestions and chat_command execution; server_main supports console stop/reload (broadcast=true currently echoes to sender only).",
+                "evidenceZh": "wire.cpp、session.cpp 与 server_main.cpp 已接入，由 command_tests 的树编码用例及 world_clock_protocol_tests 的会话指令用例验证。",
+                "evidenceEn": "Tested via commandTreeEncoding/timeCommandTreeEncoding in command_tests and session chat_command tests in world_clock_protocol_tests.",
+                "codeRefs": [
+                  "src/network/wire.cpp",
+                  "src/network/session.cpp",
+                  "src/network/server_main.cpp",
+                  "tests/command_tests.cpp",
+                  "tests/world_clock_protocol_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "commands.dispatcher.selectors_arguments",
+                "nameZh": "实体选择器与完整原版参数解析器",
+                "nameEn": "Entity Selectors & Full Vanilla Argument Types",
+                "status": "incomplete",
+                "summaryZh": "目前仅实现 Float、Time、Resource、Identifier、Players 五种参数类型，仅 /gamemode 硬编码支持 @s/@p/@a；缺少完整 EntitySelectorArgument（@e/@r/@n 及过滤谓词）、相对/局部坐标（~ / ^）、BlockStateArgument、ItemArgument、NbtTagArgument 与原生 Bool/Integer 解析器。",
+                "summaryEn": "Only 5 argument kinds exist (Float, Time, Resource, Identifier, Players) and @s/@p/@a are hardcoded only in /gamemode; full EntitySelectorArgument (@e/@r/@n and predicates), relative/local coords (~ / ^), BlockStateArgument, ItemArgument, NbtTagArgument, and Bool/Integer parsers are missing.",
+                "evidenceZh": "command.hpp 的 ArgumentKind 仅含 5 项枚举，command.cpp:1272 明确注释缺少 EntitySelectorArgument。",
+                "evidenceEn": "ArgumentKind in command.hpp has only 5 enum values and command.cpp explicitly notes missing EntitySelectorArgument.",
+                "codeRefs": [
+                  "include/tuff/commands/command.hpp",
+                  "src/commands/command.cpp",
+                  "src/network/wire.cpp",
+                  "src/network/server_main.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 2,
+              "untested": 0,
+              "incomplete": 1,
+              "total": 3
+            }
+          },
+          {
+            "id": "commands.world_time",
+            "nameZh": "时间、刻速、天气与世界规则命令",
+            "nameEn": "Tick, Time, Weather & GameRule Commands",
+            "summaryZh": "已注册并测试完成的 5 条世界全局控制指令：/tick、/time、/difficulty、/weather 与 /gamerule。",
+            "summaryEn": "5 registered and tested global world-control commands: /tick, /time, /difficulty, /weather, and /gamerule.",
+            "children": [
+              {
+                "id": "commands.world_time.tick",
+                "nameZh": "/tick 刻速率与步进控制",
+                "nameEn": "/tick Rate, Step, Sprint & Freeze",
+                "status": "done",
+                "summaryZh": "实现 /tick query（含 p50/p95/p99 百分位统计）、/tick rate <1..10000>、/tick step [<time>|stop]、/tick sprint <time>|stop、/tick freeze 与 /tick unfreeze（权限>=3）。",
+                "summaryEn": "Implements /tick query (with p50/p95/p99 percentiles), /tick rate <1..10000>, /tick step [<time>|stop], /tick sprint <time>|stop, /tick freeze, and /tick unfreeze (permission >= 3).",
+                "evidenceZh": "registerTickCommand 在 command.cpp 实现，由 command_tests.cpp 的 tickRateManager、tickRateCommands 与 commandTreeEncoding 验证。",
+                "evidenceEn": "Implemented in registerTickCommand and verified in command_tests.cpp.",
+                "codeRefs": [
+                  "src/commands/command.cpp",
+                  "tests/command_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "commands.world_time.time",
+                "nameZh": "/time 26.1 世界时钟与时间线",
+                "nameEn": "/time World Clocks, Markers & Timelines",
+                "status": "done",
+                "summaryZh": "支持 /time set <time|timemarker>、add、pause、resume、rate、query time|gametime|<timeline> [repetition] 及 /time of <clock> ...，覆盖主世界与末地内置时钟、4 条时间线与 6 个时间标记（权限>=2）。",
+                "summaryEn": "Supports /time set <time|timemarker>, add, pause, resume, rate, query time|gametime|<timeline> [repetition], and /time of <clock> ... across overworld/the_end clocks, 4 timelines, and 6 time markers (permission >= 2).",
+                "evidenceZh": "registerTimeCommand 由 command_tests（timeCommands/timeMarkersAndTimelines/timeCommandTreeEncoding）与 world_clock_protocol_tests 覆盖。",
+                "evidenceEn": "Tested in command_tests and world_clock_protocol_tests.",
+                "codeRefs": [
+                  "src/commands/command.cpp",
+                  "src/network/server_main.cpp",
+                  "tests/command_tests.cpp",
+                  "tests/world_clock_protocol_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "commands.world_time.difficulty_weather",
+                "nameZh": "/difficulty 与 /weather 命令",
+                "nameEn": "/difficulty & /weather Commands",
+                "status": "done",
+                "summaryZh": "/difficulty 查询与切换 peaceful/easy/normal/hard 并广播；/weather clear|rain|thunder [<duration>] 支持原版缺省随机时长采样与世界/元数据同步（权限>=2）。",
+                "summaryEn": "/difficulty queries and sets peaceful/easy/normal/hard with broadcast; /weather clear|rain|thunder [<duration>] supports vanilla random duration sampling and world/metadata sync (permission >= 2).",
+                "evidenceZh": "由 command_tests.cpp 与 weather_tests.cpp 的 testWeatherAndGameruleCommands 验证。",
+                "evidenceEn": "Verified in command_tests.cpp and weather_tests.cpp.",
+                "codeRefs": [
+                  "src/commands/command.cpp",
+                  "src/network/server_main.cpp",
+                  "tests/command_tests.cpp",
+                  "tests/weather_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "commands.world_time.gamerule",
+                "nameZh": "/gamerule 游戏规则命令",
+                "nameEn": "/gamerule Command",
+                "status": "done",
+                "summaryZh": "支持查询与修改 14 项布尔规则（spawn_*、advance_time/weather、tnt_explodes、流体源转换、掉落与 keep_inventory）及 4 项整数规则（random_tick_speed、max_snow_accumulation_height、下界传送门延迟），并跨维度同步；其余原版规则待扩充。",
+                "summaryEn": "Queries and updates 14 boolean rules (spawn_*, advance_time/weather, tnt_explodes, source conversion, drops, keep_inventory) and 4 integer rules (random_tick_speed, max_snow_accumulation_height, nether portal delays) across dimensions; remaining vanilla rules pending.",
+                "evidenceZh": "registerGameRuleCommand 与 server_main.cpp 跨维度回调由 command_tests.cpp 与 weather_tests.cpp 覆盖。",
+                "evidenceEn": "Covered in command_tests.cpp and weather_tests.cpp.",
+                "codeRefs": [
+                  "src/commands/command.cpp",
+                  "src/network/server_main.cpp",
+                  "tests/command_tests.cpp",
+                  "tests/weather_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "done",
+            "counts": {
+              "done": 4,
+              "untested": 0,
+              "incomplete": 0,
+              "total": 4
+            }
+          },
+          {
+            "id": "commands.player_entity",
+            "nameZh": "玩家、实体与物品命令",
+            "nameEn": "Player, Entity & Item Commands",
+            "summaryZh": "已注册并测试完成的 5 条实体与玩家指令：/gamemode、/summon、/enchant、/effect 与 /loot。",
+            "summaryEn": "5 registered and tested player/entity/item commands: /gamemode, /summon, /enchant, /effect, and /loot.",
+            "children": [
+              {
+                "id": "commands.player_entity.gamemode_summon",
+                "nameZh": "/gamemode 与 /summon 命令",
+                "nameEn": "/gamemode & /summon Commands",
+                "status": "done",
+                "summaryZh": "/gamemode 支持 survival/creative/adventure/spectator 及自身/玩家名/@s/@p/@a；/summon <entity> [<x> <y> <z>] 支持全部已注册实体并调用 finalizeSpawn（暂缺可选 NBT 与相对坐标）。",
+                "summaryEn": "/gamemode supports survival/creative/adventure/spectator for self, username, @s, @p, and @a; /summon <entity> [<x> <y> <z>] spawns registered entities with finalizeSpawn (optional NBT and relative coords pending).",
+                "evidenceZh": "registerGameModeCommand 与 registerSummonCommand 由 command_tests.cpp 的 difficultyGameRuleGameModeSummonCommands 验证。",
+                "evidenceEn": "Verified in difficultyGameRuleGameModeSummonCommands in command_tests.cpp.",
+                "codeRefs": [
+                  "src/commands/command.cpp",
+                  "src/network/server_main.cpp",
+                  "tests/command_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "commands.player_entity.enchant_effect",
+                "nameZh": "/enchant 与 /effect 命令",
+                "nameEn": "/enchant & /effect Commands",
+                "status": "done",
+                "summaryZh": "/enchant <player> <enchantment> [<level>] 校验主手物品兼容性、冲突与等级上限；/effect give/clear 支持 infinite、持续秒数、倍率、隐藏粒子与全部 40 个药水效果注册项（目标参数当前仅按玩家名匹配）。",
+                "summaryEn": "/enchant <player> <enchantment> [<level>] validates main-hand compatibility and max level; /effect give/clear supports infinite, duration, amplifier, hideParticles, and all 40 mob effect registry IDs (currently matches player by username).",
+                "evidenceZh": "registerEnchantCommand 与 registerEffectCommand 由 command_tests.cpp 的 enchantCommands 与 effectCommands 覆盖。",
+                "evidenceEn": "Covered by enchantCommands and effectCommands in command_tests.cpp.",
+                "codeRefs": [
+                  "src/commands/command.cpp",
+                  "tests/command_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "commands.player_entity.loot",
+                "nameZh": "/loot 战利品命令",
+                "nameEn": "/loot Command",
+                "status": "done",
+                "summaryZh": "已实现 /loot spawn <pos> loot <table>、/loot spawn <pos> mine <bpos> [<tool>]、/loot insert <pos> loot <table> 与 /loot give <player> loot <table>；/loot fish、replace 与 kill <target> 尚待选择器支持。",
+                "summaryEn": "Implements /loot spawn <pos> loot <table>, spawn <pos> mine <bpos> [<tool>], insert <pos> loot <table>, and give <player> loot <table>; /loot fish, replace, and kill <target> await EntitySelectorArgument.",
+                "evidenceZh": "registerLootCommand 在 command.cpp 实现，由 command_tests.cpp 的 lootCommands 测试 4 条子路径。",
+                "evidenceEn": "All 4 implemented subpaths are verified by lootCommands in command_tests.cpp.",
+                "codeRefs": [
+                  "src/commands/command.cpp",
+                  "tests/command_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "done",
+            "counts": {
+              "done": 3,
+              "untested": 0,
+              "incomplete": 0,
+              "total": 3
+            }
+          },
+          {
+            "id": "commands.missing_world",
+            "nameZh": "缺失的世界与方块命令",
+            "nameEn": "Missing World & Block Commands",
+            "summaryZh": "尚未注册的方块编辑、区块强制加载、结构定位与数据包重载类原版指令。",
+            "summaryEn": "Unregistered vanilla commands for block editing, chunk force-loading, world/structure queries, and in-game datapack reload.",
+            "children": [
+              {
+                "id": "commands.missing_world.block_edit",
+                "nameZh": "/setblock、/fill 与 /clone",
+                "nameEn": "/setblock, /fill & /clone",
+                "status": "incomplete",
+                "summaryZh": "尚未注册 /setblock、/fill 与 /clone，依赖 BlockPos（~/^）与 BlockStateArgument 解析器及 replace/destroy/keep/hollow/outline 模式。",
+                "summaryEn": "Not registered in Dispatcher; blocked on BlockPos (~/^) and BlockStateArgument parsers plus replace/destroy/keep/hollow/outline and clone modes.",
+                "evidenceZh": "include/tuff/commands/command.hpp 仅声明 10 条注册函数，无方块编辑指令。",
+                "evidenceEn": "Only 10 register*Command functions exist in include/tuff/commands/command.hpp.",
+                "codeRefs": [
+                  "include/tuff/commands/command.hpp",
+                  "src/commands/command.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              },
+              {
+                "id": "commands.missing_world.chunk_locate",
+                "nameZh": "/forceload、/locate、/place、/seed 与 /worldborder",
+                "nameEn": "/forceload, /locate, /place, /seed & /worldborder",
+                "status": "incomplete",
+                "summaryZh": "底层已具备加载票与世界生成结构/地物接口，但尚未向指令系统开放 /forceload、/locate、/place、/seed 与 /worldborder。",
+                "summaryEn": "Underlying ticket and worldgen APIs exist, but /forceload, /locate, /place, /seed, and /worldborder commands are not registered.",
+                "evidenceZh": "src/commands/command.cpp 与 server_main.cpp 未注册任何区块或世界边界指令。",
+                "evidenceEn": "No chunk, locate, place, seed, or worldborder commands are registered in command.cpp or server_main.cpp.",
+                "codeRefs": [
+                  "include/tuff/commands/command.hpp",
+                  "src/commands/command.cpp",
+                  "src/network/server_main.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              },
+              {
+                "id": "commands.missing_world.datapack_reload",
+                "nameZh": "游戏内 /reload、/datapack 与 /trigger",
+                "nameEn": "In-Game /reload, /datapack & /trigger",
+                "status": "incomplete",
+                "summaryZh": "目前仅服务端控制台裸输入 reload 可重载方块标签；游戏内 /reload、/datapack 列表/启用控制及 /trigger 均未注册。",
+                "summaryEn": "Only raw console 'reload' reloads block tags in server_main.cpp; in-game /reload, /datapack management, and /trigger are not registered.",
+                "evidenceZh": "server_main.cpp 仅在控制台分支处理 \"reload\"，Dispatcher 中未注册对应指令。",
+                "evidenceEn": "server_main.cpp handles \"reload\" only on console input; Dispatcher has no /reload or /datapack nodes.",
+                "codeRefs": [
+                  "src/network/server_main.cpp",
+                  "include/tuff/commands/command.hpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 0,
+              "untested": 0,
+              "incomplete": 3,
+              "total": 3
+            }
+          },
+          {
+            "id": "commands.missing_entity_control",
+            "nameZh": "缺失的实体、物品与控制流命令",
+            "nameEn": "Missing Entity, Item & Control-Flow Commands",
+            "summaryZh": "尚未注册的玩家/实体管理、背包物品操作与高级指令流（/execute、/data、/scoreboard、/function）。",
+            "summaryEn": "Unregistered entity/player management, inventory item manipulation, and advanced scripting/control-flow commands (/execute, /data, /scoreboard, /function).",
+            "children": [
+              {
+                "id": "commands.missing_entity_control.tp_kill_damage",
+                "nameZh": "/tp、/kill、/damage 与 /spreadplayers",
+                "nameEn": "/tp, /kill, /damage & /spreadplayers",
+                "status": "incomplete",
+                "summaryZh": "缺少传送（含跨维度）、击杀、伤害与分散实体指令，等待 EntitySelectorArgument 与三维坐标/朝向参数解析。",
+                "summaryEn": "Missing teleport (including cross-dimension), /kill, /damage, and /spreadplayers commands; blocked on EntitySelectorArgument and coordinate/rotation arguments.",
+                "evidenceZh": "command.hpp 与 command.cpp 中未实现上述实体操作指令。",
+                "evidenceEn": "None of these entity manipulation commands are present in command.hpp or command.cpp.",
+                "codeRefs": [
+                  "include/tuff/commands/command.hpp",
+                  "src/commands/command.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              },
+              {
+                "id": "commands.missing_entity_control.give_clear_item_xp",
+                "nameZh": "/give、/clear、/item 与 /xp",
+                "nameEn": "/give, /clear, /item & /xp",
+                "status": "incomplete",
+                "summaryZh": "缺少背包发放物品、清除物品、槽位替换及经验等级操作指令，等待 ItemArgument、物品组件谓词与选择器。",
+                "summaryEn": "Missing /give, /clear, /item, and /xp (/experience) commands; requires ItemArgument, item component predicates, and entity selectors.",
+                "evidenceZh": "command.hpp 与 command.cpp 中无物品发放/清除或经验指令注册入口。",
+                "evidenceEn": "No /give, /clear, /item, or /xp registration functions exist in command.hpp or command.cpp.",
+                "codeRefs": [
+                  "include/tuff/commands/command.hpp",
+                  "src/commands/command.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              },
+              {
+                "id": "commands.missing_entity_control.execute_data_scoreboard",
+                "nameZh": "/execute、/data、/scoreboard、/function 与视听指令",
+                "nameEn": "/execute, /data, /scoreboard, /function & Feedback Commands",
+                "status": "incomplete",
+                "summaryZh": "缺少 Brigadier redirect/fork 机制及 /execute、/data、/scoreboard、/tag、/team、/function、/schedule、/playsound、/particle、/title、/tellraw 等核心控制与反馈指令。",
+                "summaryEn": "Lacks Brigadier redirect/fork modifiers as well as /execute, /data, /scoreboard, /tag, /team, /function, /schedule, /playsound, /particle, /title, and /tellraw.",
+                "evidenceZh": "command.hpp 的 Node 结构尚无 redirect/fork 字段，wire.cpp 的 encodeCommandTree 亦未编码重定向边。",
+                "evidenceEn": "Node in command.hpp has no redirect/fork fields and encodeCommandTree in wire.cpp does not encode redirect flags.",
+                "codeRefs": [
+                  "include/tuff/commands/command.hpp",
+                  "src/commands/command.cpp",
+                  "src/network/wire.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 0,
+              "untested": 0,
+              "incomplete": 3,
+              "total": 3
+            }
+          }
+        ],
+        "status": "incomplete",
+        "counts": {
+          "done": 9,
+          "untested": 0,
+          "incomplete": 7,
+          "total": 16
+        }
+      },
+      {
+        "id": "entities",
+        "nameZh": "实体",
+        "nameEn": "Entities",
+        "summaryZh": "26.1 实体底座、物理碰撞、简单实体、玩家、AI 寻路、88 种生物谱系（65 已支持 / 23 未支持）及自然与自定义刷怪系统。",
+        "summaryEn": "26.1 entity foundation, physics collisions, simple entities, players, AI & pathfinding, 88-mob roster (65 supported / 23 unsupported), and natural/custom spawning.",
+        "children": [
+          {
+            "id": "entities.core",
+            "nameZh": "实体底座与空间索引",
+            "nameEn": "Entity Core & Spatial Indexing",
+            "summaryZh": "实体类型注册、NBT 编解码、EntityTickList 刻调度、区段索引及同步数据管线。",
+            "summaryEn": "EntityType registry, NBT codec, EntityTickList scheduling, section indexing, and synced data pipeline.",
+            "children": [
+              {
+                "id": "entities.core.registry_codec",
+                "nameZh": "157 种实体类型注册与 NBT 编解码",
+                "nameEn": "157 EntityType Registry & NBT Codec",
+                "status": "done",
+                "summaryZh": "按 26.1 协议顺序注册全部 157 种实体类型及刷怪元数据，通过统一 NbtCodec 完成实体 NBT 编解码，并对未建模实体保留原始 NBT。",
+                "summaryEn": "Registers all 157 EntityTypes in 26.1 protocol order with spawn metadata, serializes entity NBT via unified NbtCodec, and preserves raw NBT for unmodeled types.",
+                "evidenceZh": "entity_type_registry.cpp 含 157 条 EntitySpawnMetadataRow；entity_codec.cpp/entity_codec_general.cpp 实现 26.1 NBT 往返；由 entity_codec_tests、codec_tests 与 mob_spawning_metadata_tests 覆盖。",
+                "evidenceEn": "entity_type_registry.cpp defines 157 EntitySpawnMetadataRow entries; entity_codec.cpp and entity_codec_general.cpp handle 26.1 NBT round-trip; covered by entity_codec_tests, codec_tests, and mob_spawning_metadata_tests.",
+                "codeRefs": [
+                  "include/tuff/world/entity/entity.hpp",
+                  "include/tuff/world/entity/entity_codec.hpp",
+                  "src/world/entity/entity_type_registry.cpp",
+                  "src/world/entity/entity_codec.cpp",
+                  "src/world/entity/entity_codec_general.cpp",
+                  "tests/entity_codec_tests.cpp",
+                  "tests/codec_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.core.tick_and_sections",
+                "nameZh": "EntityTickList 刻调度与区段/玩家网格",
+                "nameEn": "EntityTickList, Section Index & Player Grid",
+                "status": "done",
+                "summaryZh": "在方块事件后、方块实体前按快照遍历推进实体，仅在 EntityTicking（等级 <= 31）区块执行，维护 16x16x16 区段索引与 PlayerSpatialGrid。",
+                "summaryEn": "Ticks entities between block events and block entities with EntityTickList snapshot semantics (EntityTicking <= 31), maintaining 16x16x16 section maps and PlayerSpatialGrid.",
+                "evidenceZh": "world_entities.cpp、entity_section_manager.cpp 与 player_spatial_grid.cpp 实现完整生命周期与虚空清除（minY - 64）；由 entity_core、entity 与 player_spatial_grid 测试覆盖。",
+                "evidenceEn": "Implemented in world_entities.cpp, entity_section_manager.cpp, and player_spatial_grid.cpp including minY - 64 void discard; covered by entity_core, entity, and player_spatial_grid tests.",
+                "codeRefs": [
+                  "src/world/entity/world_entities.cpp",
+                  "src/world/entity/entity_section_manager.cpp",
+                  "src/world/entity/player_spatial_grid.cpp",
+                  "include/tuff/world/entity/entity_section_manager.hpp",
+                  "include/tuff/world/entity/player_spatial_grid.hpp",
+                  "tests/entity_core_tests.cpp",
+                  "tests/player_spatial_grid_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.core.synched_data_and_events",
+                "nameZh": "实体同步数据与 EntityEvent 广播表",
+                "nameEn": "SynchedEntityData & EntityEvent Table",
+                "status": "incomplete",
+                "summaryZh": "EntityData 已支持 43 种序列化器与部分 EntityEvent 广播，但缺少全部 60+ 字节事件命名常量表，且 Step/Swim/Splash 等 7 项实体游戏事件仍为 TODO。",
+                "summaryEn": "EntityData supports 43 serializer IDs and partial EntityEvent broadcasts, but lacks a complete 60+ byte event constant table and 7 entity game events (Step/Swim/Splash/Flap/ElytraGlide/InstrumentPlay/LightningStrike) remain TODO.",
+                "evidenceZh": "entity_data.cpp 与 session_tracking.cpp 实现基础同步与 sendEntityEvent（livestock_ai 与 player_protocol 测试覆盖部分事件），entity_base.cpp:789 仍有 7 项 GameEvent TODO，docs/entities.md 记录字节事件表未收口。",
+                "evidenceEn": "entity_data.cpp and session_tracking.cpp implement base syncing and sendEntityEvent (partially tested in livestock_ai and player_protocol), while entity_base.cpp:789 leaves 7 GameEvents TODO and docs/entities.md notes the incomplete byte-event table.",
+                "codeRefs": [
+                  "src/world/entity/entity_data.cpp",
+                  "src/world/entity/entity_base.cpp",
+                  "src/network/session_tracking.cpp",
+                  "docs/entities.md",
+                  "tests/livestock_ai_tests.cpp",
+                  "tests/player_protocol_tests.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 2,
+              "untested": 0,
+              "incomplete": 1,
+              "total": 3
+            }
+          },
+          {
+            "id": "entities.physics",
+            "nameZh": "物理碰撞与环境交互",
+            "nameEn": "Physics, Collisions & Environment",
+            "summaryZh": "逐轴 AABB 碰撞、移动活塞扫掠、实体软挤压与拥挤伤害、流体推流及爆炸/状态效果管线。",
+            "summaryEn": "Axis-by-axis AABB collision, piston sweeping, soft pushing & cramming, fluid pushing, and explosions/status effects.",
+            "children": [
+              {
+                "id": "entities.physics.collision_and_piston",
+                "nameZh": "逐轴 AABB 碰撞与移动活塞扫掠",
+                "nameEn": "Axis-by-Axis Collision & Piston Sweeping",
+                "status": "done",
+                "summaryZh": "按 Direction.axisStepOrder 执行逐轴扫掠碰撞、方块速度因子、史莱姆反弹与踏板触发，并实现移动活塞并集 AABB 扫掠、粘液/蜂蜜块携带与基座挤出。",
+                "summaryEn": "Executes axisStepOrder collision sweeping, block velocity factors, slime bounce, stepOn triggers, and moving-piston union-AABB sweeping with slime bounce, honey carry, and retracting push-out.",
+                "evidenceZh": "entity_base.cpp、inside_block_effects.cpp 与 piston.cpp 实现 1e-7/1e-5 容差与 0.51/tick 上限；由 entity_tests、entity_core_tests 与 piston_tests 覆盖。",
+                "evidenceEn": "Implemented in entity_base.cpp, inside_block_effects.cpp, and piston.cpp with 1e-7/1e-5 tolerances and 0.51/tick piston cap; covered by entity_tests, entity_core_tests, and piston_tests.",
+                "codeRefs": [
+                  "src/world/entity/entity_base.cpp",
+                  "src/world/entity/inside_block_effects.cpp",
+                  "src/world/block/entity/piston.cpp",
+                  "tests/entity_tests.cpp",
+                  "tests/entity_core_tests.cpp",
+                  "tests/piston_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.physics.soft_push_and_cramming",
+                "nameZh": "实体软挤压与 maxEntityCramming",
+                "nameEn": "Soft Entity Pushing & Cramming Damage",
+                "status": "done",
+                "summaryZh": "实现 LivingEntity::pushEntities / doPush 实体间软碰撞推开逻辑与 maxEntityCramming 拥挤窒息伤害，并同步接入 ServerPlayer。",
+                "summaryEn": "Implements LivingEntity::pushEntities / doPush soft collision separation and maxEntityCramming suffocation damage, wired into ServerPlayer as well.",
+                "evidenceZh": "living_entity.cpp（pushEntities/doPush）与 player.cpp 已实现；由 entity_core_tests.cpp（第 451-524、895-1010 行）与 living_entity_tests.cpp 断言验证。",
+                "evidenceEn": "Implemented in living_entity.cpp and player.cpp; verified by assertions in entity_core_tests.cpp (lines 451-524, 895-1010) and living_entity_tests.cpp.",
+                "codeRefs": [
+                  "src/world/entity/living_entity.cpp",
+                  "src/world/entity/player.cpp",
+                  "tests/entity_core_tests.cpp",
+                  "tests/living_entity_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.physics.fluid_pushing",
+                "nameZh": "实体流体高度采样与推流",
+                "nameEn": "Entity Fluid Height & Current Pushing",
+                "status": "untested",
+                "summaryZh": "已在 Entity::updateFluidHeightAndDoFluidPushing / updateFluidInteraction 中实现水/岩浆高度检测、灭火、摔落重置与流速推动，但缺少专门单元测试。",
+                "summaryEn": "Implemented in Entity::updateFluidHeightAndDoFluidPushing / updateFluidInteraction for water/lava height checks, fire extinguish, fall reset, and current pushing, but lacks dedicated unit tests.",
+                "evidenceZh": "entity_base.cpp:978-1005 在 Entity::baseTick、ItemEntity、ExperienceOrb 与 ServerPlayer::tick 中调用，tests/ 中关于 updateFluidHeightAndDoFluidPushing 的直接单元测试数为 0。",
+                "evidenceEn": "Called from Entity::baseTick, ItemEntity, ExperienceOrb, and ServerPlayer::tick in entity_base.cpp:978-1005; 0 unit tests in tests/ directly cover updateFluidHeightAndDoFluidPushing.",
+                "codeRefs": [
+                  "src/world/entity/entity_base.cpp",
+                  "src/world/entity/item/item_entity.cpp",
+                  "src/world/entity/item/experience_orb.cpp",
+                  "src/world/entity/player.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 1,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.physics.explosions_and_damage",
+                "nameZh": "爆炸射线伤害、属性护甲与状态效果",
+                "nameEn": "Explosions, Attributes, Armor & Effects",
+                "status": "done",
+                "summaryZh": "World::explode 执行 16³ 射线抗性衰减、实体曝光伤害/击退、TNT 链式引信与 Explode 游戏事件；LivingEntity 实现属性修饰、护甲减伤、药水效果与不死图腾。",
+                "summaryEn": "World::explode runs 16^3 raycasts with resistance decay, exposure damage/knockback, TNT chaining, and Explode GameEvent; LivingEntity models attributes, armor reduction, MobEffects, and Totem protection.",
+                "evidenceZh": "explosion.cpp、living_entity.cpp、attributes.hpp 与 mob_effects.hpp 实现完整战斗/伤害管线；由 entity_tests、entity_core_tests 与 living_entity_tests 覆盖。",
+                "evidenceEn": "Implemented across explosion.cpp, living_entity.cpp, attributes.hpp, and mob_effects.hpp; covered by entity_tests, entity_core_tests, and living_entity_tests.",
+                "codeRefs": [
+                  "src/world/entity/explosion.cpp",
+                  "src/world/entity/living_entity.cpp",
+                  "include/tuff/world/entity/attributes.hpp",
+                  "include/tuff/world/entity/mob_effects.hpp",
+                  "tests/entity_tests.cpp",
+                  "tests/living_entity_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "untested",
+            "counts": {
+              "done": 3,
+              "untested": 1,
+              "incomplete": 0,
+              "total": 4
+            }
+          },
+          {
+            "id": "entities.simple_and_vehicles",
+            "nameZh": "简单实体、投射物与载具",
+            "nameEn": "Simple Entities, Projectiles & Vehicles",
+            "summaryZh": "非生物实体、10+ 类投射物、船/矿车骑乘系统以及装饰实体。",
+            "summaryEn": "Non-living simple entities, projectiles, boats/minecarts with riding mechanics, and decorative entities.",
+            "children": [
+              {
+                "id": "entities.simple_and_vehicles.item_xp_tnt_falling",
+                "nameZh": "掉落物、经验球、TNT、下落方块与效果云",
+                "nameEn": "ItemEntity, XP Orb, PrimedTnt, FallingBlock & Cloud",
+                "status": "done",
+                "summaryZh": "实现 ItemEntity（堆叠合并/6000t 消失/防火/羊毛减震）、ExperienceOrb（合并与吸附）、PrimedTnt、FallingBlockEntity 及 AreaEffectCloud。",
+                "summaryEn": "Implements ItemEntity (merging, 6000t despawn, fire immunity, wool dampening), ExperienceOrb, PrimedTnt, FallingBlockEntity, and AreaEffectCloud.",
+                "evidenceZh": "item/*.cpp 与 area_effect_cloud.cpp 实现核心行为；由 entity_tests、entity_stage2_tests 与 potion_tests 覆盖（容器掉落物倾倒标有 TODO）。",
+                "evidenceEn": "Implemented in item/*.cpp and area_effect_cloud.cpp; covered by entity_tests, entity_stage2_tests, and potion_tests (container-item spill on destruction remains TODO).",
+                "codeRefs": [
+                  "src/world/entity/item/item_entity.cpp",
+                  "src/world/entity/item/experience_orb.cpp",
+                  "src/world/entity/item/primed_tnt.cpp",
+                  "src/world/entity/item/falling_block.cpp",
+                  "src/world/entity/area_effect_cloud.cpp",
+                  "tests/entity_tests.cpp",
+                  "tests/entity_stage2_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.simple_and_vehicles.projectiles",
+                "nameZh": "投射物弹道、命中与效果联动",
+                "nameEn": "Projectiles & Impact Mechanics",
+                "status": "done",
+                "summaryZh": "实现箭/光灵箭、三叉戟基础投掷、雪球、鸡蛋、末影珍珠（传送与加载票）、附魔之瓶、风弹、喷溅/滞留药水、火球与潜影弹及 Shoot/Land 事件。",
+                "summaryEn": "Implements Arrow/SpectralArrow, basic Trident throw, Snowball, Egg, EnderPearl (teleport + ticket), ExperienceBottle, WindCharge, ThrownPotion, Fireballs, and ShulkerBullet with Shoot/Land events.",
+                "evidenceZh": "projectile/*.cpp 实现弹道与命中效果；由 entity_stage2_tests、end_mobs_tests、item_behaviors_tests 与 potion_tests 覆盖（烟花火箭投射与激流/引雷见物品TODO）。",
+                "evidenceEn": "Implemented in projectile/*.cpp; covered by entity_stage2_tests, end_mobs_tests, item_behaviors_tests, and potion_tests (crossbow firework & trident riptide/channeling tracked in items).",
+                "codeRefs": [
+                  "src/world/entity/projectile/projectile.cpp",
+                  "src/world/entity/projectile/fireballs.cpp",
+                  "src/world/entity/projectile/shulker_bullet.cpp",
+                  "src/world/entity/projectile/thrown_potion.cpp",
+                  "tests/entity_stage2_tests.cpp",
+                  "tests/end_mobs_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.simple_and_vehicles.vehicles_and_riding",
+                "nameZh": "矿车、船/竹筏与载具骑乘物理",
+                "nameEn": "Minecarts, Boats & Riding Mechanics",
+                "status": "done",
+                "summaryZh": "实现 startRiding/stopRiding/tickPassengerEntity 骑乘链路、4 种铁轨 OldMinecartBehavior 与容器/漏斗/TNT/熔炉矿车、全木种船/运输船/竹筏及协议移动。",
+                "summaryEn": "Implements startRiding/stopRiding/tickPassengerEntity, OldMinecartBehavior across 4 rail types (plus chest/hopper/TNT/furnace variants), boats/chest boats/rafts, and move_vehicle/paddle_boat packets.",
+                "evidenceZh": "vehicle/boat.cpp、vehicle/minecart.cpp、entity_base.cpp、world_entities.cpp 与 session.cpp 实现完整链路；由 entity_core_tests、entity_stage2_tests、portal_tests 与 player_protocol_tests 覆盖（命令方块矿车未建模）。",
+                "evidenceEn": "Implemented across boat.cpp, minecart.cpp, entity_base.cpp, world_entities.cpp, and session.cpp; covered by entity_core_tests, entity_stage2_tests, portal_tests, and player_protocol_tests (CommandBlockMinecart unmodeled).",
+                "codeRefs": [
+                  "src/world/entity/vehicle/boat.cpp",
+                  "src/world/entity/vehicle/minecart.cpp",
+                  "src/world/entity/entity_base.cpp",
+                  "src/world/entity/world_entities.cpp",
+                  "src/network/session.cpp",
+                  "tests/entity_core_tests.cpp",
+                  "tests/player_protocol_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.simple_and_vehicles.decorations",
+                "nameZh": "装饰实体（盔甲架/展示框/画/末地水晶）",
+                "nameEn": "ArmorStand, ItemFrame, Painting & EndCrystal",
+                "status": "done",
+                "summaryZh": "实现 ArmorStand、ItemFrame / GlowItemFrame、Painting 与 EndCrystal 的位置、交互、爆炸联动及 NBT 持久化。",
+                "summaryEn": "Implements ArmorStand, ItemFrame / GlowItemFrame, Painting, and EndCrystal with placement, explosion interaction, and NBT persistence.",
+                "evidenceZh": "decoration/*.cpp 实现实体类并与 item_use.cpp 对接；由 entity_stage2_tests、entity_codec_tests 与 item_behaviors_tests 覆盖。",
+                "evidenceEn": "Implemented in decoration/*.cpp and wired into item_use.cpp; covered by entity_stage2_tests, entity_codec_tests, and item_behaviors_tests.",
+                "codeRefs": [
+                  "src/world/entity/decoration/armor_stand.cpp",
+                  "src/world/entity/decoration/hanging.cpp",
+                  "src/world/entity/decoration/end_crystal.cpp",
+                  "tests/entity_stage2_tests.cpp",
+                  "tests/entity_codec_tests.cpp",
+                  "tests/item_behaviors_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "done",
+            "counts": {
+              "done": 4,
+              "untested": 0,
+              "incomplete": 0,
+              "total": 4
+            }
+          },
+          {
+            "id": "entities.players",
+            "nameZh": "玩家实体与生存物理",
+            "nameEn": "Player Entity & Survival Physics",
+            "summaryZh": "ServerPlayer 生存状态、服务端权威移动/击退校验与睡眠跳夜机制。",
+            "summaryEn": "ServerPlayer survival state, server-authoritative movement/knockback checks, and sleeping night-skip mechanics.",
+            "children": [
+              {
+                "id": "entities.players.survival_state",
+                "nameZh": "ServerPlayer 饥饿、冷却、装备与幽匿追踪",
+                "nameEn": "ServerPlayer Food, Cooldowns, Gear & Sculk Tracker",
+                "status": "done",
+                "summaryZh": "实现 ServerPlayer 的 PlayerFoodData（饥饿/饱和度/耗竭）、装备与物品栏同步、ItemCooldowns、WardenSpawnTracker 警告分级与附魔种子。",
+                "summaryEn": "Implements ServerPlayer PlayerFoodData, inventory/equipment tracking, ItemCooldowns, WardenSpawnTracker warning levels, and enchantmentSeed.",
+                "evidenceZh": "player.cpp 与 player.hpp 实现完整状态；由 player_entity_tests、sculk_blocks_tests 与 item_behaviors_tests 覆盖。",
+                "evidenceEn": "Implemented in player.cpp and player.hpp; covered by player_entity_tests, sculk_blocks_tests, and item_behaviors_tests.",
+                "codeRefs": [
+                  "include/tuff/world/entity/player.hpp",
+                  "src/world/entity/player.cpp",
+                  "tests/player_entity_tests.cpp",
+                  "tests/sculk_blocks_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.players.authoritative_physics",
+                "nameZh": "服务端权威玩家移动碰撞与爆炸击退",
+                "nameEn": "Authoritative Player Physics & Explosion Knockback",
+                "status": "incomplete",
+                "summaryZh": "Session::play 当前直接信任客户端 move_player_pos* 坐标，未运行服务端碰撞/重力 travel 校验，且 Session::explosion 缺少玩家服务端击退（TODO）。",
+                "summaryEn": "Session::play currently accepts client move_player_pos* coordinates without server-side collision/gravity travel validation, and Session::explosion lacks server-side player knockback (TODO).",
+                "evidenceZh": "session.cpp:1074-1102 直接更新坐标，session_tracking.cpp:129-131 明确标有协议玩家无服务端爆炸击退 TODO。",
+                "evidenceEn": "session.cpp:1074-1102 updates positions directly from client packets; session_tracking.cpp:129-131 explicitly notes TODO for server-side explosion knockback on protocol players.",
+                "codeRefs": [
+                  "src/network/session.cpp",
+                  "src/network/session_tracking.cpp",
+                  "src/world/entity/player.cpp",
+                  "tests/player_protocol_tests.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.players.sleeping_and_night_skip",
+                "nameZh": "床入睡计时与多人睡眠跳夜联动",
+                "nameEn": "Bed Sleeping & Multiplayer Night-Skip Wiring",
+                "status": "incomplete",
+                "summaryZh": "ServerPlayer 已实现 sleepInBedAt、100 刻 sleepCounter 与全员睡眠判定并触发 nightSkippedObserver，但 WorldClocks/ServerWorldSet 尚未挂载该回调执行跳夜。",
+                "summaryEn": "ServerPlayer implements sleepInBedAt, 100-tick sleepCounter, and allPlayersSleptThroughNight invoking nightSkippedObserver, but ServerWorldSet/WorldClocks never wires the observer to skip night.",
+                "evidenceZh": "player.cpp:195-204、545-585 触发 observers().nightSkippedObserver()；全仓检索显示 server_worlds.cpp 与 server_main.cpp 均未订阅 nightSkippedObserver。",
+                "evidenceEn": "player.cpp:195-204 and 545-585 invoke observers().nightSkippedObserver(), while neither server_worlds.cpp nor server_main.cpp registers any nightSkippedObserver handler.",
+                "codeRefs": [
+                  "src/world/entity/player.cpp",
+                  "include/tuff/world/level/world_observers.hpp",
+                  "src/world/level/server_worlds.cpp",
+                  "tests/player_entity_tests.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 1,
+              "untested": 0,
+              "incomplete": 2,
+              "total": 3
+            }
+          },
+          {
+            "id": "entities.ai",
+            "nameZh": "寻路与生物 AI 框架",
+            "nameEn": "Pathfinding & Mob AI Framework",
+            "summaryZh": "A* 寻路、三类导航器、GoalSelector 目标调度与 Brain 传感器/日程/八卦框架。",
+            "summaryEn": "A* PathFinder, 3 navigation modes, GoalSelector priority scheduler, and Brain/Sensing/Schedule/Gossip framework.",
+            "children": [
+              {
+                "id": "entities.ai.navigation_and_pathfinder",
+                "nameZh": "PathFinder A* 寻路与地面/水生/爬墙导航",
+                "nameEn": "A* PathFinder & Ground/Water/Climber Navigation",
+                "status": "done",
+                "summaryZh": "实现 BinaryHeap、WalkNodeEvaluator/SwimNodeEvaluator、PathFinder 与地面/水生/爬墙三类导航器，配套 Move/SmoothSwimming/Jump/Look/BodyRotation 控制器。",
+                "summaryEn": "Implements BinaryHeap, Walk/SwimNodeEvaluator, PathFinder, and Ground/WaterBound/WallClimber navigation with Move/SmoothSwimming/Jump/Look/BodyRotation controls.",
+                "evidenceZh": "ai/pathfinder/*、ai/navigation/*、ai/control/* 与 ai/util/random_pos.cpp 实现完整寻路与控制；由 pathfinder_tests 与 ai_framework_tests 覆盖。",
+                "evidenceEn": "Implemented across ai/pathfinder/*, ai/navigation/*, ai/control/*, and ai/util/random_pos.cpp; covered by pathfinder_tests and ai_framework_tests.",
+                "codeRefs": [
+                  "src/world/entity/ai/pathfinder/path_finder.cpp",
+                  "src/world/entity/ai/navigation/ground_path_navigation.cpp",
+                  "src/world/entity/ai/navigation/water_bound_path_navigation.cpp",
+                  "src/world/entity/ai/navigation/wall_climber_navigation.cpp",
+                  "tests/pathfinder_tests.cpp",
+                  "tests/ai_framework_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.ai.goal_selector",
+                "nameZh": "GoalSelector 调度器与通用/战斗/水生/动物目标",
+                "nameEn": "GoalSelector & Animal/Combat/Water Goal Sets",
+                "status": "done",
+                "summaryZh": "实现互斥标志位 GoalSelector 优先级调度及 common/animal/combat/target/ranged_and_special/water 六大类 Goal 集合。",
+                "summaryEn": "Implements mutex-flag GoalSelector scheduling and six Goal suites (common, animal, combat, target, ranged_and_special, water).",
+                "evidenceZh": "ai/goal/*.cpp 实现目标调度与具体目标；由 ai_framework_tests、mob_ai_tests 与 livestock_ai_tests 覆盖（少数特殊 Goal 如 BreakDoorGoal 仍标 TODO）。",
+                "evidenceEn": "Implemented in ai/goal/*.cpp; covered by ai_framework_tests, mob_ai_tests, and livestock_ai_tests (a few edge goals such as BreakDoorGoal remain TODO).",
+                "codeRefs": [
+                  "src/world/entity/ai/goal/goal_selector.cpp",
+                  "src/world/entity/ai/goal/combat_goals.cpp",
+                  "src/world/entity/ai/goal/animal_goals.cpp",
+                  "src/world/entity/ai/goal/water_goals.cpp",
+                  "tests/ai_framework_tests.cpp",
+                  "tests/mob_ai_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.ai.brain_and_sensing",
+                "nameZh": "Brain 行为树、Sensing 视野、日程与八卦系统",
+                "nameEn": "Brain, Sensing, VillagerSchedule & Gossip",
+                "status": "done",
+                "summaryZh": "实现 Brain 活动/记忆模块、Sensing 视线缓存、村民作息日程表与 GossipContainer 声望传播，支撑村民与猪灵 AI。",
+                "summaryEn": "Implements Brain activities/memories, Sensing visibility cache, VillagerSchedule, and GossipContainer reputation system powering Villager and Piglin AI.",
+                "evidenceZh": "ai/brain/*、ai/sensing/sensing.cpp 与 ai/gossip/gossip_container.cpp 实现；由 villager_ai_tests 与 piglin_ai_tests 覆盖。",
+                "evidenceEn": "Implemented in ai/brain/*, ai/sensing/sensing.cpp, and ai/gossip/gossip_container.cpp; covered by villager_ai_tests and piglin_ai_tests.",
+                "codeRefs": [
+                  "src/world/entity/ai/brain/brain.cpp",
+                  "src/world/entity/ai/sensing/sensing.cpp",
+                  "src/world/entity/ai/brain/villager_schedule.cpp",
+                  "src/world/entity/ai/gossip/gossip_container.cpp",
+                  "tests/villager_ai_tests.cpp",
+                  "tests/piglin_ai_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "done",
+            "counts": {
+              "done": 3,
+              "untested": 0,
+              "incomplete": 0,
+              "total": 3
+            }
+          },
+          {
+            "id": "entities.mobs",
+            "nameZh": "生物谱系实现（65 已支持 / 23 未支持）",
+            "nameEn": "Mob Roster (65 Supported / 23 Unsupported)",
+            "summaryZh": "对照 26.1 DefaultAttributes 共 88 种生物规格：已支持 65 种（含潜影贝），剩余 23 种（含 Boss 与 Warden）未支持。",
+            "summaryEn": "88 mob specs aligned to 26.1 DefaultAttributes: 65 supported (including Shulker) and 23 unsupported (including Bosses and Warden).",
+            "children": [
+              {
+                "id": "entities.mobs.livestock_and_pets",
+                "nameZh": "牲畜、可驯服宠物与被动动物",
+                "nameEn": "Livestock, Tamable Pets & Passive Animals",
+                "status": "done",
+                "summaryZh": "建模 Pig、Cow、Sheep、Chicken、Wolf、Cat、Ocelot、Rabbit、Strider、Bat 及繁殖/幼体/驯服逻辑与元数据。",
+                "summaryEn": "Models Pig, Cow, Sheep, Chicken, Wolf, Cat, Ocelot, Rabbit, Strider, Bat, plus ageable, breeding, and taming metadata.",
+                "evidenceZh": "mob/livestock.cpp、mob/tamable_and_pets.cpp 与 mob/ageable_mob.cpp 实现；由 livestock_ai_tests 与 entity_stage2_tests 覆盖。",
+                "evidenceEn": "Implemented in mob/livestock.cpp, mob/tamable_and_pets.cpp, and mob/ageable_mob.cpp; covered by livestock_ai_tests and entity_stage2_tests.",
+                "codeRefs": [
+                  "src/world/entity/mob/livestock.cpp",
+                  "src/world/entity/mob/tamable_and_pets.cpp",
+                  "src/world/entity/mob/ageable_mob.cpp",
+                  "tests/livestock_ai_tests.cpp",
+                  "tests/entity_stage2_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.mobs.overworld_and_aquatic",
+                "nameZh": "主世界敌对/中立生物、傀儡与水生生物",
+                "nameEn": "Overworld Monsters, Golems & Aquatic Mobs",
+                "status": "done",
+                "summaryZh": "建模僵尸系（Zombie/Drowned/Husk）、骷髅系（Skeleton/Stray/Bogged/Parched）、Creeper、Spider/CaveSpider、Enderman、Slime/MagmaCube、Phantom、Witch、铁/雪傀儡与鱼/鱿鱼/守卫者。",
+                "summaryEn": "Models Zombie/Drowned/Husk, Skeleton/Stray/Bogged/Parched, Creeper, Spider/CaveSpider, Enderman, Slime/MagmaCube, Phantom, Witch, Iron/Snow Golems, fish, squid, and Guardian.",
+                "evidenceZh": "mob/monster.cpp、overworld_monsters.cpp、aquatic_mobs.cpp、golems.cpp、slime.cpp 与 flying_and_witch.cpp 实现；由 overworld_mobs_o1/o2/o3 与 mob_ai 测试覆盖（海豚换气 AI 标有 TODO）。",
+                "evidenceEn": "Implemented in monster.cpp, overworld_monsters.cpp, aquatic_mobs.cpp, golems.cpp, slime.cpp, and flying_and_witch.cpp; covered by overworld_mobs_o1/o2/o3 and mob_ai tests (dolphin air-breathing TODO).",
+                "codeRefs": [
+                  "src/world/entity/mob/monster.cpp",
+                  "src/world/entity/mob/overworld_monsters.cpp",
+                  "src/world/entity/mob/aquatic_mobs.cpp",
+                  "src/world/entity/mob/golems.cpp",
+                  "src/world/entity/mob/slime.cpp",
+                  "src/world/entity/mob/flying_and_witch.cpp",
+                  "tests/overworld_mobs_o1_tests.cpp",
+                  "tests/overworld_mobs_o2_tests.cpp",
+                  "tests/overworld_mobs_o3_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.mobs.nether_and_end_mobs",
+                "nameZh": "下界与末地生物（含猪灵交易与潜影贝）",
+                "nameEn": "Nether & End Mobs (incl. Piglin Bartering & Shulker)",
+                "status": "done",
+                "summaryZh": "建模 Blaze、Ghast、WitherSkeleton、ZombifiedPiglin、Hoglin、Piglin/PiglinBrute（以物易物）、Endermite 与 Shulker（kSup | kNoDesp，开合与潜影弹）。",
+                "summaryEn": "Models Blaze, Ghast, WitherSkeleton, ZombifiedPiglin, Hoglin, Piglin/PiglinBrute (bartering), Endermite, and Shulker (kSup | kNoDesp with shell & ShulkerBullet).",
+                "evidenceZh": "mob/nether_mobs.cpp、piglin*.cpp 与 end_mobs.cpp 实现；由 nether_mobs_tests、piglin_ai_tests 与 end_mobs_tests 覆盖。",
+                "evidenceEn": "Implemented in nether_mobs.cpp, piglin*.cpp, and end_mobs.cpp; covered by nether_mobs_tests, piglin_ai_tests, and end_mobs_tests.",
+                "codeRefs": [
+                  "src/world/entity/mob/nether_mobs.cpp",
+                  "src/world/entity/mob/piglin.cpp",
+                  "src/world/entity/mob/piglin_ai.cpp",
+                  "src/world/entity/mob/piglin_bartering.cpp",
+                  "src/world/entity/mob/end_mobs.cpp",
+                  "tests/nether_mobs_tests.cpp",
+                  "tests/piglin_ai_tests.cpp",
+                  "tests/end_mobs_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.mobs.villagers_and_traders",
+                "nameZh": "村民作息/交易/八卦与流浪商人",
+                "nameEn": "Villagers, ZombieVillager & WanderingTrader",
+                "status": "done",
+                "summaryZh": "实现 Villager（工作站/床/钟 POI 认领、作息、补货、繁殖、八卦）、ZombieVillager、MerchantOffers 交易列表与 WanderingTrader（流浪商人交易菜单仍为 TODO）。",
+                "summaryEn": "Implements Villager (POI claim/release, schedule, restock, breeding, gossip), ZombieVillager, MerchantOffers, and WanderingTrader (WanderingTrader trading UI remains TODO).",
+                "evidenceZh": "mob/villager.cpp、villager_ai.cpp、npc/merchant_offers.cpp 与 mob/npc.cpp 实现；由 villager_ai_tests 与 player_protocol_tests 覆盖。",
+                "evidenceEn": "Implemented in villager.cpp, villager_ai.cpp, merchant_offers.cpp, and npc.cpp; covered by villager_ai_tests and player_protocol_tests.",
+                "codeRefs": [
+                  "src/world/entity/mob/villager.cpp",
+                  "src/world/entity/mob/villager_ai.cpp",
+                  "src/world/entity/npc/merchant_offers.cpp",
+                  "src/world/entity/mob/npc.cpp",
+                  "tests/villager_ai_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.mobs.unsupported_and_bosses",
+                "nameZh": "23 种未支持生物与 Boss（Warden/末影龙/凋灵等）",
+                "nameEn": "23 Unsupported Mobs & Bosses (Warden/Dragon/Wither)",
+                "status": "incomplete",
+                "summaryZh": "mob.cpp 的 88 项规格中有 23 种未支持：4 大 Boss/强敌（末影龙、凋灵、Warden、远古守卫者）、灾厄/试炼/苍白花园生物及 12 种长尾生物。",
+                "summaryEn": "23 of 88 kMobTypeSpecs are unsupported: ender_dragon, wither, warden, elder_guardian, illager/trial/pale-garden mobs (evoker, vindicator, ravager, vex, illusioner, breeze, creaking), plus 12 others.",
+                "evidenceZh": "mob.cpp:55-145 kMobTypeSpecs 实测统计 88 项中 65 项含 kSup、23 项未含 kSup（含 allay、bee、camel_husk、giant、happy_ghast、mule、silverfish、skeleton_horse、sniffer、tadpole、zoglin、zombie_nautilus 等）。",
+                "evidenceEn": "mob.cpp:55-145 kMobTypeSpecs defines 65 supported and 23 unsupported entries (including ender_dragon, wither, warden, elder_guardian, allay, bee, breeze, creaking, evoker, ravager, sniffer, tadpole, etc.).",
+                "codeRefs": [
+                  "src/world/entity/mob.cpp",
+                  "docs/entities.md",
+                  "docs/compatibility.md"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 4,
+              "untested": 0,
+              "incomplete": 1,
+              "total": 5
+            }
+          },
+          {
+            "id": "entities.spawning",
+            "nameZh": "自然刷怪与自定义刷怪器",
+            "nameEn": "Natural & Custom Mob Spawning",
+            "summaryZh": "26.1 MobCategory 配额、生成放置规则、自然刷怪循环与周期自定义刷怪器。",
+            "summaryEn": "26.1 MobCategory caps, spawn placement predicates, natural spawning loop, and periodic custom spawners.",
+            "children": [
+              {
+                "id": "entities.spawning.metadata_and_placement",
+                "nameZh": "8 类 MobCategory 配额与生成放置校验",
+                "nameEn": "8 MobCategory Caps & SpawnPlacement Rules",
+                "status": "done",
+                "summaryZh": "导入 26.1 8 类 MobCategory 全局配额（max * spawnableChunkCount / 289）、157 实体刷怪属性、群系 spawners/spawn_costs、结构 spawn_overrides 与放置判定。",
+                "summaryEn": "Imports all 8 MobCategory caps (max * spawnableChunkCount / 289), 157 entity spawn rows, biome spawners/spawn_costs, structure spawn_overrides, and SpawnPlacement predicates.",
+                "evidenceZh": "spawn_placement.cpp、mobs_at.cpp 与 entity_type_registry.cpp 实现；由 mob_spawning_metadata、mob_spawning_placement 与 mob_spawning 测试覆盖。",
+                "evidenceEn": "Implemented in spawn_placement.cpp, mobs_at.cpp, and entity_type_registry.cpp; covered by mob_spawning_metadata, mob_spawning_placement, and mob_spawning tests.",
+                "codeRefs": [
+                  "src/world/level/spawning/spawn_placement.cpp",
+                  "src/world/level/spawning/mobs_at.cpp",
+                  "src/world/entity/entity_type_registry.cpp",
+                  "tests/mob_spawning_metadata_tests.cpp",
+                  "tests/mob_spawning_placement_tests.cpp",
+                  "tests/mob_spawning_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.spawning.natural_spawner",
+                "nameZh": "运行时自然刷怪循环与游戏规则门控",
+                "nameEn": "Runtime NaturalSpawner Loop & Gamerule Gating",
+                "status": "done",
+                "summaryZh": "在 tickChunks() 随机刻前执行 NaturalSpawner，结合玩家距、光照、流体/方块碰撞及 spawn_mobs/spawn_monsters 游戏规则在区块内生成生物群组。",
+                "summaryEn": "Runs NaturalSpawner inside tickChunks() before random ticks, checking player distances, light levels, collision clearances, and spawn_mobs/spawn_monsters gamerules.",
+                "evidenceZh": "natural_spawner.cpp 与 world_tick.cpp 实现；由 natural_spawner_tests（含真实 LightService 夹具）覆盖（局部难度/月相标有 TODO）。",
+                "evidenceEn": "Implemented in natural_spawner.cpp and world_tick.cpp; covered by natural_spawner_tests with a real LightService fixture (regional difficulty / moon phase remain TODO).",
+                "codeRefs": [
+                  "src/world/level/spawning/natural_spawner.cpp",
+                  "src/world/level/world_tick.cpp",
+                  "tests/natural_spawner_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "entities.spawning.custom_spawners",
+                "nameZh": "自定义刷怪器（幻翼/巡逻队/流浪商人/猫）",
+                "nameEn": "Custom Spawners (Phantom/Patrol/Trader/Cat)",
+                "status": "done",
+                "summaryZh": "CustomSpawnerSet 在随机刻后按周期推进幻翼、灾厄巡逻队、流浪商人与村庄猫刷怪器，受 customSpawnersEnabled 与和平难度/游戏规则控制。",
+                "summaryEn": "CustomSpawnerSet runs Phantom, Patrol, WanderingTrader, and Cat spawners after random ticks, gated by customSpawnersEnabled, difficulty, and gamerules.",
+                "evidenceZh": "custom_spawners.cpp 与 world_tick.cpp 实现；由 custom_spawner_tests 覆盖（村庄距离追踪与巡逻队长不祥旗帜标有 TODO）。",
+                "evidenceEn": "Implemented in custom_spawners.cpp and world_tick.cpp; covered by custom_spawner_tests (village distance tracker and patrol ominous banner remain TODO).",
+                "codeRefs": [
+                  "src/world/level/spawning/custom_spawners.cpp",
+                  "src/world/level/world_tick.cpp",
+                  "tests/custom_spawner_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "done",
+            "counts": {
+              "done": 3,
+              "untested": 0,
+              "incomplete": 0,
+              "total": 3
+            }
+          }
+        ],
+        "status": "incomplete",
+        "counts": {
+          "done": 20,
+          "untested": 1,
+          "incomplete": 4,
+          "total": 25
+        }
+      },
+      {
+        "id": "mechanics",
+        "nameZh": "机制",
+        "nameEn": "Mechanics",
+        "summaryZh": "26.1 主刻管线、计划刻、流体、游戏事件/幽匿、维度/时钟/传送门、加载票/Anvil 存储、光照、世界生成、物品系统与协议 775 服务端。",
+        "summaryEn": "26.1 tick pipeline, scheduled ticks, fluids, game events/sculk, dimensions/clocks/portals, tickets/Anvil storage, lighting, worldgen, items/loot/recipes/enchants/potions, and Protocol 775 server.",
+        "children": [
+          {
+            "id": "mechanics.tick_and_fluid",
+            "nameZh": "主刻管线、计划刻与流体模拟",
+            "nameEn": "Tick Pipeline, Scheduled Ticks & Fluids",
+            "summaryZh": "World::tick() 阶段顺序、CollectingNeighborUpdater、方块/流体计划刻、流体传播与天气降水。",
+            "summaryEn": "World::tick() phase ordering, CollectingNeighborUpdater, block/fluid scheduled ticks, fluid flow, and weather.",
+            "children": [
+              {
+                "id": "mechanics.tick_and_fluid.world_tick_pipeline",
+                "nameZh": "World::tick() 严格阶段序与分流通知链",
+                "nameEn": "World::tick() Phase Order & Update Notifications",
+                "status": "done",
+                "summaryZh": "严格对齐 ServerLevel.tick 阶段：天气/天光 -> 时间 -> 方块刻 -> 流体刻 -> 区块源刻 -> 光照/广播 -> 方块事件 -> 实体 -> 方块实体 -> 清理；分离 neighborChanged 与 updateShape。",
+                "summaryEn": "Strictly follows ServerLevel.tick ordering: weather/sky -> time -> block ticks -> fluid ticks -> chunk source -> light/broadcasts -> block events -> entities -> block entities -> cleanup, separating neighborChanged and updateShape.",
+                "evidenceZh": "world_tick.cpp:524-599 与 block_updates.cpp 实现分流通知与 CollectingNeighborUpdater；由 engine_tests 与 block_tick_tests 覆盖。",
+                "evidenceEn": "Implemented in world_tick.cpp:524-599 and block_updates.cpp with separate CollectingNeighborUpdater/updateShape paths; covered by engine_tests and block_tick_tests.",
+                "codeRefs": [
+                  "src/world/level/world_tick.cpp",
+                  "src/world/level/block_updates.cpp",
+                  "tests/engine_tests.cpp",
+                  "tests/block_tick_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.tick_and_fluid.scheduled_ticks",
+                "nameZh": "方块与流体独立计划刻（LevelTicks / 65,536 上限）",
+                "nameEn": "Block & Fluid LevelTicks (65,536 Budget)",
+                "status": "done",
+                "summaryZh": "LevelTicks / LevelChunkTicks 维护独立方块与流体计划刻队列，共享 nextSubTickCount，按 trigger/priority/subTickOrder 收集执行并支持区块快照序列化。",
+                "summaryEn": "LevelTicks / LevelChunkTicks maintains separate block and fluid tick queues sharing nextSubTickCount, draining up to 65,536/tick by trigger/priority/subTickOrder with chunk snapshot persistence.",
+                "evidenceZh": "level_ticks.cpp 实现并在 world_tick.cpp:544-553 派发；由 engine_tests、fluid_tick_tests 与 storage_tests 覆盖。",
+                "evidenceEn": "Implemented in level_ticks.cpp and dispatched in world_tick.cpp:544-553; covered by engine_tests, fluid_tick_tests, and storage_tests.",
+                "codeRefs": [
+                  "src/world/level/level_ticks.cpp",
+                  "src/world/level/world_tick.cpp",
+                  "tests/engine_tests.cpp",
+                  "tests/fluid_tick_tests.cpp",
+                  "tests/storage_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.tick_and_fluid.fluid_simulation",
+                "nameZh": "水/岩浆 FlowingFluid 传播、坡度与混合反应",
+                "nameEn": "Water/Lava FlowingFluid Propagation & Mixing",
+                "status": "done",
+                "summaryZh": "实现水与岩浆状态、FlowingFluid 蔓延与坡度寻路、含水方块宿主及黑曜石/圆石/玄武岩混合反应。",
+                "summaryEn": "Implements water and lava states, FlowingFluid slope-based spreading, waterlogged block hosts, and obsidian/cobblestone/basalt mixing reactions.",
+                "evidenceZh": "由 fluid_tests、fluid_tick_tests、fluid_flow_tests、fluid_params_tests、fluid_block_tests 与 3 项 26.1 差分回归测试覆盖。",
+                "evidenceEn": "Covered by fluid_tests, fluid_tick_tests, fluid_flow_tests, fluid_params_tests, fluid_block_tests, and 3 checked-in 26.1 differential regression suites.",
+                "codeRefs": [
+                  "src/world/level/level_ticks.cpp",
+                  "src/world/level/block_updates.cpp",
+                  "tests/fluid_flow_tests.cpp",
+                  "tests/fluid_tick_tests.cpp",
+                  "docs/fluid-testing.md"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.tick_and_fluid.weather_and_precipitation",
+                "nameZh": "天气周期与降雪/结冰随机刻",
+                "nameEn": "Weather Cycle & Snow/Ice Precipitation Ticks",
+                "status": "done",
+                "summaryZh": "weather.cpp 与 world_tick.cpp 实现晴/雨/雷暴计时、level.dat 天气字段持久化及 MotionBlocking 高度图降雪结冰；雷暴闪电实体与骷髅马陷阱仍为 TODO。",
+                "summaryEn": "weather.cpp and world_tick.cpp implement clear/rain/thunder timers, level.dat persistence, and MotionBlocking snow/ice precipitation; thunder LightningBolt & skeleton traps remain TODO.",
+                "evidenceZh": "weather.cpp 与 world_tick.cpp:451-503 实现；由 weather_tests 覆盖，world_tick.cpp:456 标有闪电实体 TODO。",
+                "evidenceEn": "Implemented in weather.cpp and world_tick.cpp:451-503; covered by weather_tests, with LightningBolt/skeleton trap noted as TODO at world_tick.cpp:456.",
+                "codeRefs": [
+                  "src/world/level/weather.cpp",
+                  "src/world/level/world_tick.cpp",
+                  "tests/weather_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "done",
+            "counts": {
+              "done": 4,
+              "untested": 0,
+              "incomplete": 0,
+              "total": 4
+            }
+          },
+          {
+            "id": "mechanics.events_and_sculk",
+            "nameZh": "方块事件、游戏事件与幽匿系统",
+            "nameEn": "Block Events, GameEvents & Sculk",
+            "summaryZh": "BlockEvent 队列、60 项 GameEvent、3D DDA 振动射线遮挡、幽匿方块实体与通用音效粒子缺口。",
+            "summaryEn": "BlockEvent queue, 60 GameEvents, 3D DDA vibration occlusion, sculk block entities, and LevelEvent/sound/particle gap.",
+            "children": [
+              {
+                "id": "mechanics.events_and_sculk.block_events",
+                "nameZh": "BlockEvent 去重队列与方块事件触发",
+                "nameEn": "BlockEvent Deduplicated Queue & Dispatch",
+                "status": "done",
+                "summaryZh": "实现首次插入去重、执行期允许新入队、再次校验目标方块与电源的 BlockEvent 管线，覆盖活塞、音符盒、箱类/潜影盒、钟、陶罐、刷怪笼与末地折跃门。",
+                "summaryEn": "Implements first-insertion deduplicated BlockEvent queuing with re-entrant enqueueing and target revalidation for pistons, note blocks, chests, shulker boxes, bells, pots, spawners, and end gateways.",
+                "evidenceZh": "block_updates.cpp 与 block_entity.cpp 实现；成功事件立即触发 blockEventObserver；由 piston_tests、block_entity_tests 与 containers_tests 覆盖。",
+                "evidenceEn": "Implemented in block_updates.cpp and block_entity.cpp, firing blockEventObserver on success; covered by piston_tests, block_entity_tests, and containers_tests.",
+                "codeRefs": [
+                  "src/world/level/block_updates.cpp",
+                  "src/world/block/entity/block_entity.cpp",
+                  "tests/piston_tests.cpp",
+                  "tests/block_entity_tests.cpp",
+                  "tests/containers_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.events_and_sculk.game_events",
+                "nameZh": "全量 60 项 GameEvent 与 5 标签派发器",
+                "nameEn": "All 60 GameEvents, 5 Tags & Dispatcher",
+                "status": "done",
+                "summaryZh": "注册 26.1 全部 60 项 GameEventId、5 类 GameEventTag（Vibrations/WardenCanListen/ShriekerCanListen/IgnoreVibrationsSneaking/AllayCanListen）与区段索引 GameEventDispatcher。",
+                "summaryEn": "Registers all 60 vanilla 26.1 GameEventId entries, 5 GameEventTag masks, frequency tables, and section-indexed GameEventDispatcher delivery.",
+                "evidenceZh": "game_event.hpp 与 game_event.cpp 完整实现；由 game_event_tests 覆盖。",
+                "evidenceEn": "Fully implemented in game_event.hpp and game_event.cpp; covered by game_event_tests.",
+                "codeRefs": [
+                  "include/tuff/world/level/gameevent/game_event.hpp",
+                  "src/world/level/gameevent/game_event.cpp",
+                  "tests/game_event_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.events_and_sculk.vibration_and_sculk",
+                "nameZh": "VibrationSystem 射线遮挡、幽匿方块与蔓延",
+                "nameEn": "VibrationSystem DDA, Sculk Blocks & Spreader",
+                "status": "done",
+                "summaryZh": "实现 3D DDA 羊毛遮挡、潜行减震与 3x3 区块门控；完成幽匿感测体（含校频）、催发体、尖啸体、紫水晶共振与 SculkSpreader（振动粒子与 Warden 实体待补）。",
+                "summaryEn": "Implements 3D DDA wool occlusion, sneak dampening, 3x3 chunk gating, SculkSensor/CalibratedSculkSensor, SculkCatalyst, SculkShrieker, amethyst resonance, and SculkSpreader (particles/Warden pending).",
+                "evidenceZh": "vibration_system.cpp 与 sculk_entities.cpp 实现；由 game_event_tests 与 sculk_blocks_tests 覆盖。",
+                "evidenceEn": "Implemented in vibration_system.cpp and sculk_entities.cpp; covered by game_event_tests and sculk_blocks_tests.",
+                "codeRefs": [
+                  "src/world/level/gameevent/vibration_system.cpp",
+                  "src/world/block/entity/sculk_entities.cpp",
+                  "tests/game_event_tests.cpp",
+                  "tests/sculk_blocks_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.events_and_sculk.level_events_and_particles",
+                "nameZh": "通用 LevelEvent、音效与粒子广播",
+                "nameEn": "General LevelEvent, Sound & Particle Broadcast",
+                "status": "incomplete",
+                "summaryZh": "WorldObservers 目前仅含 explode、block_event、entity_event 与 game_event 钩子，尚无通用 level_event、音效或粒子广播回调与协议包发送。",
+                "summaryEn": "WorldObservers currently lacks general levelEvent, sound, and particle observer callbacks, and src/network/ emits no general level_event/sound/particle packets (only explode).",
+                "evidenceZh": "world_observers.hpp 无 levelEvent/sound/particle 回调；item_use.cpp、level_ticks.cpp、vibration_system.cpp 与生物类中多处标有 levelEvent/粒子 TODO。",
+                "evidenceEn": "world_observers.hpp defines no levelEvent/sound/particle observers; item_use.cpp, level_ticks.cpp, vibration_system.cpp, and mob files carry TODOs for levelEvent/sound/particle packets.",
+                "codeRefs": [
+                  "include/tuff/world/level/world_observers.hpp",
+                  "src/network/session_tracking.cpp",
+                  "src/world/level/gameevent/vibration_system.cpp",
+                  "src/world/level/level_ticks.cpp",
+                  "docs/compatibility.md"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 3,
+              "untested": 0,
+              "incomplete": 1,
+              "total": 4
+            }
+          },
+          {
+            "id": "mechanics.dimensions_and_portals",
+            "nameZh": "多维度、世界时钟、POI 与传送门",
+            "nameEn": "Dimensions, World Clocks, POI & Portals",
+            "summaryZh": "ServerWorldSet 多维管理、WorldClocks、21 种 POI、下界传送门跨维与末地传送门缺口。",
+            "summaryEn": "ServerWorldSet multi-dimension management, WorldClocks, 21 POI types, Nether portal travel, and End portal gaps.",
+            "children": [
+              {
+                "id": "mechanics.dimensions_and_portals.dimensions_and_worlds",
+                "nameZh": "26.1 维度类型与 ServerWorldSet 多维管理",
+                "nameEn": "26.1 Dimension Types & ServerWorldSet",
+                "status": "done",
+                "summaryZh": "实现主世界/洞穴主世界/下界/末地及自定义维度规格（坐标比例、高度、光照、天气与刷怪参数），由 ServerWorldSet 按维度隔离独立 World、生成器与 LightService。",
+                "summaryEn": "Implements Overworld, Overworld Caves, Nether, End, and custom DimensionTypeSpec with per-dimension World, seed derivation, generator, and LightService inside ServerWorldSet.",
+                "evidenceZh": "dimension.cpp 与 server_worlds.cpp 实现完整维度解析与挂载；由 dimension_tests 与 world_clock_tests 覆盖。",
+                "evidenceEn": "Implemented in dimension.cpp and server_worlds.cpp; covered by dimension_tests and world_clock_tests.",
+                "codeRefs": [
+                  "include/tuff/world/level/dimension.hpp",
+                  "src/world/level/dimension.cpp",
+                  "src/world/level/server_worlds.cpp",
+                  "tests/dimension_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.dimensions_and_portals.world_clocks",
+                "nameZh": "WorldClocks 世界时钟、天光暗化与持久化",
+                "nameEn": "WorldClocks, Sky Darkening & Persistence",
+                "status": "done",
+                "summaryZh": "实现内置 WorldClocks（Overworld/TheEnd）、24000 刻天光暗化曲线、/time 命令联动及 data/minecraft/world_clocks.dat 读写；睡眠跳夜联动与自定义数据包时钟为 TODO。",
+                "summaryEn": "Implements built-in WorldClocks, 24000-tick sky darkening curve, /time integration, and data/minecraft/world_clocks.dat persistence; sleep night-skip wiring and datapack clocks remain TODO.",
+                "evidenceZh": "server_worlds.cpp 与 chunk_storage.cpp 实现时钟推进与读写；由 world_clock_tests、world_clock_protocol_tests 与 command_tests 覆盖。",
+                "evidenceEn": "Implemented in server_worlds.cpp and chunk_storage.cpp; covered by world_clock_tests, world_clock_protocol_tests, and command_tests.",
+                "codeRefs": [
+                  "src/world/level/server_worlds.cpp",
+                  "src/world/level/chunk_storage.cpp",
+                  "tests/world_clock_tests.cpp",
+                  "tests/world_clock_protocol_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.dimensions_and_portals.poi_index",
+                "nameZh": "21 种 POI 紧凑区段索引与空间查询",
+                "nameEn": "21-Type POI Section Index & Spatial Lookup",
+                "status": "done",
+                "summaryZh": "按 16x16x16 区段维护全部 21 种原版 PoiTypeId（4 字节 PackedPoiEntry 与 32 位位掩码），支持同心环欧氏距离剪枝、票据认领/释放与 poi/r.x.z.mca 编解码。",
+                "summaryEn": "Maintains all 21 vanilla PoiTypeId entries in 16x16x16 sections (4-byte PackedPoiEntry + 32-bit masks) with concentric Euclidean search, ticket claim/release, and poi/r.x.z.mca codec.",
+                "evidenceZh": "poi.hpp 与 poi.cpp 实现；由 poi_tests、villager_ai_tests 与 portal_tests 覆盖（异步磁盘挂载另项追踪）。",
+                "evidenceEn": "Implemented in poi.hpp and poi.cpp; covered by poi_tests, villager_ai_tests, and portal_tests (async disk mount tracked separately).",
+                "codeRefs": [
+                  "include/tuff/world/level/poi.hpp",
+                  "src/world/level/poi.cpp",
+                  "tests/poi_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.dimensions_and_portals.nether_portal",
+                "nameZh": "下界传送门识别、寻址、建门与跨维传送",
+                "nameEn": "Nether Portal Shape, Lookup, Creation & Travel",
+                "status": "done",
+                "summaryZh": "实现 PortalShape 最大矩形识别、PortalForcer 128/16 半径搜索、黑曜石框生成、300t Portal 票据、1:8/8:1 坐标缩放与相对偏移/朝向旋转。",
+                "summaryEn": "Implements PortalShape rectangle detection, PortalForcer 128/16 search, obsidian frame creation, 300t Portal tickets, 1:8/8:1 scaling, and relative exit offset/yaw rotation.",
+                "evidenceZh": "portal.cpp 实现核心传送与维间转换；由 portal_tests 与 player_protocol_tests 覆盖。",
+                "evidenceEn": "Implemented in portal.cpp; covered by portal_tests and player_protocol_tests.",
+                "codeRefs": [
+                  "include/tuff/world/level/portal.hpp",
+                  "src/world/level/portal.cpp",
+                  "tests/portal_tests.cpp",
+                  "tests/player_protocol_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.dimensions_and_portals.portal_ensure_area_loaded",
+                "nameZh": "传送门目标区未加载区块按需同步加载",
+                "nameEn": "PortalForcer::ensureAreaLoaded Sync Area Loading",
+                "status": "untested",
+                "summaryZh": "已在 PortalForcer::ensureAreaLoaded 实现搜索与建门前向目标维度 WorldChunkManager 发起 sync 区块加载/按需生成，但缺少专门单元测试验证跨维未加载路径。",
+                "summaryEn": "PortalForcer::ensureAreaLoaded invokes chunkManager_->ensureChunksLoadedSync before portal search and creation, but lacks dedicated unit tests exercising unloaded cross-dimension areas.",
+                "evidenceZh": "portal.cpp:523-553、612、634 实现 ensureAreaLoaded 逻辑；tests/ 中无任何测试调用或覆盖 ensureAreaLoaded。",
+                "evidenceEn": "Implemented in portal.cpp:523-553, 612, 634; 0 unit tests in tests/ exercise ensureAreaLoaded.",
+                "codeRefs": [
+                  "src/world/level/portal.cpp",
+                  "src/world/level/chunk_manager/residency_persistence.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 1,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.dimensions_and_portals.end_portals_and_gateways",
+                "nameZh": "末地传送门、末地折跃门与自定义维度传送",
+                "nameEn": "End Portals, End Gateways & Custom Dimensions",
+                "status": "incomplete",
+                "summaryZh": "isInPortalDimension 目前仅放行主世界与下界；末地传送门、黑曜石平台生成、末地折跃门与自定义维度传送路径均标有 TODO 并返回空。",
+                "summaryEn": "isInPortalDimension currently restricts travel to Overworld <-> Nether; End portals, obsidian spawn platform, End gateways, and custom dimension portal travel return std::nullopt (TODO).",
+                "evidenceZh": "portal.cpp:959-974 明确标有 End portals / End gateways / custom dimension TODO。",
+                "evidenceEn": "portal.cpp:959-974 explicitly returns std::nullopt with TODO for End portals, End gateways, and custom dimension destinations.",
+                "codeRefs": [
+                  "src/world/level/portal.cpp",
+                  "src/world/block/entity/block_entity.cpp",
+                  "docs/compatibility.md"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 4,
+              "untested": 1,
+              "incomplete": 1,
+              "total": 6
+            }
+          },
+          {
+            "id": "mechanics.tickets_and_storage",
+            "nameZh": "加载票、区块生命周期与持久化",
+            "nameEn": "Chunk Tickets, Lifecycle & Storage",
+            "summaryZh": "TicketSourceManager 双图传播、WorldChunkManager 异步 Anvil 读写与未完成持久化环节。",
+            "summaryEn": "TicketSourceManager dual-graph propagation, WorldChunkManager async Anvil I/O, and remaining storage gaps.",
+            "children": [
+              {
+                "id": "mechanics.tickets_and_storage.ticket_system",
+                "nameZh": "TicketSourceManager 与双传播图（33/32/31 等级）",
+                "nameEn": "TicketSourceManager & Loading/Simulation Graphs",
+                "status": "done",
+                "summaryZh": "实现全部 9 种 TicketType（Forced/Portal/EnderPearl/Player* 等）、独立 Loading/Simulation 传播图、Full=33/BlockTicking=32/EntityTicking=31 判定与 chunks.dat 持久票读写。",
+                "summaryEn": "Implements all 9 TicketTypes, independent Loading/Simulation propagation graphs, Full=33/BlockTicking=32/EntityTicking=31 status mapping, and persistent ticket serialization.",
+                "evidenceZh": "tickets.hpp 与 tickets.cpp 实现；由 tickets_tests 与 world_chunk_manager_tests 覆盖。",
+                "evidenceEn": "Implemented in tickets.hpp and tickets.cpp; covered by tickets_tests and world_chunk_manager_tests.",
+                "codeRefs": [
+                  "include/tuff/world/level/tickets.hpp",
+                  "src/world/level/tickets.cpp",
+                  "tests/tickets_tests.cpp",
+                  "tests/world_chunk_manager_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.tickets_and_storage.chunk_lifecycle_and_anvil",
+                "nameZh": "WorldChunkManager 异步 Anvil 与元数据持久化",
+                "nameEn": "WorldChunkManager Async Anvil & Metadata Storage",
+                "status": "done",
+                "summaryZh": "异步加载/卸载并写回 region/*.mca（地形、计划刻、方块实体、光照层）与 entities/*.mca，及原子写入 level.dat（level.dat_old）、world_clocks.dat 与 game_rules.dat。",
+                "summaryEn": "Asynchronously loads, unloads, and saves region/*.mca (terrain, scheduled ticks, block entities, light), entities/*.mca, atomic level.dat/level.dat_old, world_clocks.dat, and game_rules.dat.",
+                "evidenceZh": "chunk_lifecycle.cpp、chunk_map.cpp、chunk_storage.cpp、lifecycle.cpp 与 residency_persistence.cpp 实现；由 region、terrain_codec、storage、chunk_lifecycle 与 world_chunk_manager 测试覆盖。",
+                "evidenceEn": "Implemented across chunk_lifecycle.cpp, chunk_map.cpp, chunk_storage.cpp, lifecycle.cpp, and residency_persistence.cpp; covered by region, terrain_codec, storage, chunk_lifecycle, and world_chunk_manager tests.",
+                "codeRefs": [
+                  "src/world/level/chunk_lifecycle.cpp",
+                  "src/world/level/chunk_map.cpp",
+                  "src/world/level/chunk_storage.cpp",
+                  "src/world/level/chunk_manager/lifecycle.cpp",
+                  "src/world/level/chunk_manager/residency_persistence.cpp",
+                  "tests/world_chunk_manager_tests.cpp",
+                  "tests/storage_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.tickets_and_storage.poi_mca_mount",
+                "nameZh": "poi/*.mca 异步加载、对账与写回挂载",
+                "nameEn": "Async poi/*.mca Load, Reconcile & Save Mount",
+                "status": "incomplete",
+                "summaryZh": "poi.cpp 已提供 poi/r.x.z.mca 编解码，但 WorldChunkManager 当前在挂载区块时直接由区段扫描内存重建 POI，尚未通过 ChunkLifecycleController 异步读写 poi/*.mca。",
+                "summaryEn": "Although poi.cpp implements the poi/r.x.z.mca region codec, WorldChunkManager currently reconciles in-memory POI from terrain sections and has not mounted async poi/*.mca load/save.",
+                "evidenceZh": "residency_persistence.cpp:594-596 明确标有 // TODO: load/reconcile/save poi/r.x.z.mca asynchronously。",
+                "evidenceEn": "residency_persistence.cpp:594-596 carries explicit // TODO: load/reconcile/save poi/r.x.z.mca asynchronously.",
+                "codeRefs": [
+                  "src/world/level/chunk_manager/residency_persistence.cpp",
+                  "src/world/level/poi.cpp",
+                  "docs/compatibility.md"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.tickets_and_storage.datafixer_and_atomicity",
+                "nameZh": "通用 DataFixer 迁移与跨 Region 崩溃原子性",
+                "nameEn": "Generic DataFixer & Cross-Region Crash Atomicity",
+                "status": "incomplete",
+                "summaryZh": "目前仅支持 26.1 目标格式与 level.dat 单文件原子替换，尚未实现历史版本存档的通用 DataFixer 升级管线及跨 region 多文件崩溃事务原子性。",
+                "summaryEn": "Only supports 26.1 schema with single-file atomic level.dat replacement; generic DataFixer schema migration for older saves and cross-region crash transaction atomicity are unimplemented.",
+                "evidenceZh": "全仓无 DataFixer 实现；AGENTS.md 与 docs/compatibility.md 明确列为未实现边界。",
+                "evidenceEn": "No DataFixer exists in codebase; AGENTS.md and docs/compatibility.md record DataFixer and cross-region crash atomicity as unimplemented.",
+                "codeRefs": [
+                  "src/world/level/chunk_storage.cpp",
+                  "AGENTS.md",
+                  "docs/compatibility.md"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 2,
+              "untested": 0,
+              "incomplete": 2,
+              "total": 4
+            }
+          },
+          {
+            "id": "mechanics.lighting",
+            "nameZh": "双层异步光照引擎",
+            "nameEn": "Dual-Layer Async Light Engine",
+            "summaryZh": "方块光/天空光传播算法、每维度无镜像异步 LightService 及 Anvil/协议 775 光照同步。",
+            "summaryEn": "Block/sky light propagation engines, zero-mirror per-dimension async LightService, and Anvil/Protocol 775 light sync.",
+            "children": [
+              {
+                "id": "mechanics.lighting.block_and_sky_propagation",
+                "nameZh": "方块光与天空光传播（Block/SkyLightEngine）",
+                "nameEn": "BlockLightEngine & SkyLightEngine Propagation",
+                "status": "done",
+                "summaryZh": "实现 26.1 方块光/天空光传播算法、方向面遮挡表（light_occlusion.inc/light_metadata.inc）与 InitialChunkLighter 首次全区块点亮。",
+                "summaryEn": "Implements 26.1 block/sky light propagation, directional face occlusion (light_occlusion.inc / light_metadata.inc), and InitialChunkLighter.",
+                "evidenceZh": "block_light_engine.cpp、sky_light_engine.cpp、optical.cpp 与 initial_chunk_lighter.cpp 实现；由 light_tests 及 block/sky_light_differential 与 light_metadata_asset 测试覆盖。",
+                "evidenceEn": "Implemented in block_light_engine.cpp, sky_light_engine.cpp, optical.cpp, and initial_chunk_lighter.cpp; covered by light_tests, block/sky_light_differential, and light_metadata_asset.",
+                "codeRefs": [
+                  "src/world/light/block_light_engine.cpp",
+                  "src/world/light/sky_light_engine.cpp",
+                  "src/world/light/optical.cpp",
+                  "src/world/light/initial_chunk_lighter.cpp",
+                  "tests/light_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.lighting.async_service_and_snapshots",
+                "nameZh": "按维度独立异步 LightService 与零镜像直读",
+                "nameEn": "Per-Dimension Async LightService & Snapshot Ring",
+                "status": "done",
+                "summaryZh": "后台光线程通过 shared_ptr<const BaseChunk> 或 World 回调直读实时区段（不保留几何镜像），经无锁 SPSC 环发布 4-bit 压缩光照快照回主线程。",
+                "summaryEn": "Background light worker reads shared_ptr<const BaseChunk> or live World sections directly (zero geometry mirror) and publishes 4-bit nibble snapshots via lock-free SPSC rings.",
+                "evidenceZh": "service.cpp、chunk_input.cpp、snapshot.cpp 与 spsc_ring.hpp 实现；由 light_tests、section_cache_tests 与 worldgen_scheduler_tests 覆盖。",
+                "evidenceEn": "Implemented in service.cpp, chunk_input.cpp, snapshot.cpp, and spsc_ring.hpp; covered by light_tests, section_cache_tests, and worldgen_scheduler_tests.",
+                "codeRefs": [
+                  "src/world/light/service.cpp",
+                  "src/world/light/chunk_input.cpp",
+                  "src/world/light/snapshot.cpp",
+                  "src/world/light/spsc_ring.hpp",
+                  "docs/light-engine.md",
+                  "tests/section_cache_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.lighting.protocol_and_anvil_sync",
+                "nameZh": "协议 775 光照初包/增量包与 Anvil 光照存取",
+                "nameEn": "Protocol 775 Light Sync & Anvil Light Storage",
+                "status": "done",
+                "summaryZh": "主线程每刻在方块广播前排空光照发布队列，向玩家发送真实光照初包与增量更新，并在 WorldChunkManager 中读写 Anvil SkyLight/BlockLight。",
+                "summaryEn": "Drains published light updates before block broadcasts each tick, sending authentic initial & incremental light packets and persisting SkyLight/BlockLight in Anvil chunks.",
+                "evidenceZh": "service.cpp、session_tracking.cpp 与 residency_persistence.cpp 实现；由 light_protocol_tests 与 storage_tests 覆盖。",
+                "evidenceEn": "Implemented in service.cpp, session_tracking.cpp, and residency_persistence.cpp; covered by light_protocol_tests and storage_tests.",
+                "codeRefs": [
+                  "src/world/light/service.cpp",
+                  "src/network/session_tracking.cpp",
+                  "src/world/level/chunk_manager/residency_persistence.cpp",
+                  "tests/light_protocol_tests.cpp",
+                  "tests/storage_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "done",
+            "counts": {
+              "done": 3,
+              "untested": 0,
+              "incomplete": 0,
+              "total": 3
+            }
+          },
+          {
+            "id": "mechanics.worldgen",
+            "nameZh": "26.1 在线世界生成管线",
+            "nameEn": "26.1 Online World Generation Pipeline",
+            "summaryZh": "噪声路由、群系源、地表规则、雕刻与地物、并行调度及结构/生成期方块实体缺口。",
+            "summaryEn": "Noise router, biome source, surface rules, carvers & features, parallel scheduler, and structure/gen-BE gaps.",
+            "children": [
+              {
+                "id": "mechanics.worldgen.noise_and_biomes",
+                "nameZh": "密度函数、噪声路由、群系源、含水层与地表规则",
+                "nameEn": "Density Functions, Noise Router, Biomes & Surface Rules",
+                "status": "done",
+                "summaryZh": "解析 26.1 世界生成数据包，实现完整密度函数图、NoiseRouter、多噪声气候生物群系源、Aquifer 含水层与 SurfaceRules 地表规则。",
+                "summaryEn": "Loads 26.1 worldgen packs and evaluates density function graphs, NoiseRouter, multi-noise BiomeSource, Aquifer, and SurfaceRules.",
+                "evidenceZh": "noise.cpp、density_function.cpp、noise_router.cpp、climate.cpp、biome_source.cpp、aquifer.cpp 与 surface_rules.cpp 实现；由 worldgen_g0/g1/g2 系列测试覆盖。",
+                "evidenceEn": "Implemented across noise.cpp, density_function.cpp, noise_router.cpp, climate.cpp, biome_source.cpp, aquifer.cpp, and surface_rules.cpp; covered by worldgen_g0/g1/g2 tests.",
+                "codeRefs": [
+                  "src/world/levelgen/noise_router.cpp",
+                  "src/world/levelgen/density_function.cpp",
+                  "src/world/levelgen/biome_source.cpp",
+                  "src/world/levelgen/aquifer.cpp",
+                  "src/world/levelgen/surface_rules.cpp",
+                  "tests/worldgen_g1_router_tests.cpp",
+                  "tests/worldgen_g2_biome_tests.cpp",
+                  "tests/worldgen_g2_terrain_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.worldgen.carvers_and_features",
+                "nameZh": "洞穴雕刻器、树木与 11 阶段地物放置",
+                "nameEn": "Carvers, Trees & 11-Step Feature Placement",
+                "status": "done",
+                "summaryZh": "实现洞穴/峡谷 Carver、树木特征与 11 个 DecorationStep 的放置修饰器及地物生成（含特征放置水/岩浆后处理调度）。",
+                "summaryEn": "Implements cave/canyon Carvers, tree features, and placed features across all 11 DecorationSteps with post-processing fluid scheduling.",
+                "evidenceZh": "carver.cpp、feature.cpp、feature_extra.cpp 与 tree_feature.cpp 实现；由 worldgen_carver_tests 与 worldgen_g3_features_tests 覆盖。",
+                "evidenceEn": "Implemented in carver.cpp, feature.cpp, feature_extra.cpp, and tree_feature.cpp; covered by worldgen_carver_tests and worldgen_g3_features_tests.",
+                "codeRefs": [
+                  "src/world/levelgen/carver.cpp",
+                  "src/world/levelgen/feature.cpp",
+                  "src/world/levelgen/feature_extra.cpp",
+                  "src/world/levelgen/tree_feature.cpp",
+                  "tests/worldgen_carver_tests.cpp",
+                  "tests/worldgen_g3_features_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.worldgen.scheduler_light_and_spawn",
+                "nameZh": "WorldGenScheduler 并行状态机、光照接管与 SPAWN 阶段",
+                "nameEn": "WorldGenScheduler, Light Handoff & SPAWN Stage",
+                "status": "done",
+                "summaryZh": "并行推进 Empty..Full 区块生成状态；在 InitializeLight/Light 阶段向维度 LightService 投递光照输入，执行 SPAWN 阶段初始生物生成，并在 FULL 时安装进 World 与写盘。",
+                "summaryEn": "Advances Empty..Full chunk statuses in parallel, submits InitializeLight/Light inputs to LightService, runs SPAWN initial mob placement, and installs/saves FULL chunks.",
+                "evidenceZh": "worldgen_scheduler.cpp、chunk_status.cpp 与 noise_chunk_generator.cpp 实现；由 worldgen_scheduler_tests、worldgen_spawn_stage_tests 与 chunk_generation_tests 覆盖。",
+                "evidenceEn": "Implemented in worldgen_scheduler.cpp, chunk_status.cpp, and noise_chunk_generator.cpp; covered by worldgen_scheduler_tests, worldgen_spawn_stage_tests, and chunk_generation_tests.",
+                "codeRefs": [
+                  "src/world/levelgen/worldgen_scheduler.cpp",
+                  "src/world/levelgen/noise_chunk_generator.cpp",
+                  "src/world/levelgen/chunk_status.cpp",
+                  "tests/worldgen_scheduler_tests.cpp",
+                  "tests/worldgen_spawn_stage_tests.cpp",
+                  "tests/chunk_generation_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.worldgen.structures",
+                "nameZh": "结构生成（4/16 StructureType 已实现，12 种未实现）",
+                "nameEn": "Structures (4/16 StructureTypes Implemented)",
+                "status": "incomplete",
+                "summaryZh": "已实现 StructurePlacement、Beardifier 地形适应、模板池及 4/16 种结构（Jigsaw、BuriedTreasure、Igloo、NetherFossil）；其余 12 种（矿井/要塞/神殿/海底神殿/末地城等）返回空。",
+                "summaryEn": "Implements StructurePlacement, Beardifier, template pools, and 4/16 StructureTypes (Jigsaw, BuriedTreasure, Igloo, NetherFossil); the remaining 12 (Mineshaft, Stronghold, Fortress, OceanMonument, EndCity, etc.) return nullopt.",
+                "evidenceZh": "structure.hpp:77-94 定义 16 种 StructureType，jigsaw.cpp:1316-1428 仅实现 4 种并明确对 Mineshaft/Stronghold/Fortress 等 12 种标有 TODO。",
+                "evidenceEn": "structure.hpp:77-94 defines 16 StructureTypes; jigsaw.cpp:1316-1428 implements 4 and returns std::nullopt with TODO for the other 12.",
+                "codeRefs": [
+                  "include/tuff/world/levelgen/structure.hpp",
+                  "src/world/levelgen/structure.cpp",
+                  "src/world/levelgen/jigsaw.cpp",
+                  "tests/worldgen_g3_structures_tests.cpp"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.worldgen.generation_block_entities",
+                "nameZh": "生成期方块实体写入（缺可刷方块/刷怪笼/蜂巢）",
+                "nameEn": "Gen-Time BlockEntities (Missing Brushable/Spawner/Beehive)",
+                "status": "incomplete",
+                "summaryZh": "生成期箱子已支持写入 LootTable/LootTableSeed，但可刷方块（BrushableBlockEntity）、地牢箱战利品与刷怪笼（SpawnerBlockEntity）及蜂巢（BeehiveBlockEntity）尚未写入 ProtoChunk。",
+                "summaryEn": "Generation-time chests emit LootTable/LootTableSeed, but BrushableBlockEntity, dungeon loot/SpawnerBlockEntity, and BeehiveBlockEntity are not written into ProtoChunk/World yet.",
+                "evidenceZh": "feature_extra.cpp:658-665 写入箱子 LootTable，但第 917/2081/2091 行与 tree_feature.cpp:1339 明确标有 Brushable/Spawner/Beehive TODO。",
+                "evidenceEn": "feature_extra.cpp:658-665 emits chest LootTable, while lines 917/2081/2091 and tree_feature.cpp:1339 carry explicit TODOs for Brushable, Spawner, and Beehive BlockEntities.",
+                "codeRefs": [
+                  "src/world/levelgen/feature_extra.cpp",
+                  "src/world/levelgen/tree_feature.cpp",
+                  "docs/compatibility.md"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 3,
+              "untested": 0,
+              "incomplete": 2,
+              "total": 5
+            }
+          },
+          {
+            "id": "mechanics.items_and_progression",
+            "nameZh": "物品、数据组件、战利品、配方、附魔与药水",
+            "nameEn": "Items, Components, Loot, Recipes, Enchants & Potions",
+            "summaryZh": "1,506 种物品、207 标签、1,326 战利品表、配方、43 附魔、46 药水与高级物品交互缺口。",
+            "summaryEn": "1,506 items, 207 tags, 1,326 loot tables, recipes, 43 enchantments, 46 potions, and advanced item gaps.",
+            "children": [
+              {
+                "id": "mechanics.items_and_progression.registry_tags_components",
+                "nameZh": "1,506 物品、207 标签、1,092 方块映射与组件 NbtCodec",
+                "nameEn": "1,506 Items, 207 Tags, 1,092 Block Maps & NbtCodec",
+                "status": "done",
+                "summaryZh": "注册全部 1,506 原版物品、207 个物品标签、1,092 个 Item::BY_BLOCK、115 种堆肥、280 种燃料、81 条挖掘规则，并以写时复制组件与 NbtCodec<ItemStack> 保真读写。",
+                "summaryEn": "Registers all 1,506 vanilla items, 207 item tags, 1,092 Item::BY_BLOCK entries, 115 composter weights, 280 fuels, 81 tool rules, and copy-on-write components via NbtCodec<ItemStack>.",
+                "evidenceZh": "items.cpp、item_tags.cpp、item_tags.inc（207 条）与 item_nbt_codec.cpp 实现；由 item_tests 与 codec_tests 覆盖。",
+                "evidenceEn": "Implemented in items.cpp, item_tags.cpp, item_tags.inc (207 tags), and item_nbt_codec.cpp; covered by item_tests and codec_tests.",
+                "codeRefs": [
+                  "src/world/item/items.cpp",
+                  "src/world/item/item_tags.cpp",
+                  "src/world/item/item_nbt_codec.cpp",
+                  "include/tuff/world/item/item_stack.hpp",
+                  "tests/item_tests.cpp",
+                  "tests/codec_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.items_and_progression.loot_tables",
+                "nameZh": "战利品表引擎（1,326 表，含 1,085 方块表）",
+                "nameEn": "Loot Table Engine (1,326 Tables incl. 1,085 Blocks)",
+                "status": "done",
+                "summaryZh": "加载并执行全套 1,326 张原版 26.1 战利品表（含 1,085 张方块表、108 张实体表、56 张箱子表等），支持 12 种条件、19 种函数与 RandomSequences 确定性。",
+                "summaryEn": "Loads and evaluates all 1,326 vanilla 26.1 loot tables (incl. 1,085 block, 108 entity, and 56 chest tables) with 12 conditions, 19 functions, and deterministic RandomSequences.",
+                "evidenceZh": "loot_table.cpp、loot_context.cpp 与 loot_table_registry.cpp 实现；由 loot_tests.cpp（assert(registry.size() == 1326)）全面覆盖。",
+                "evidenceEn": "Implemented in loot_table.cpp, loot_context.cpp, and loot_table_registry.cpp; covered by loot_tests.cpp (asserting 1,326 tables, 12 conditions, 19 functions).",
+                "codeRefs": [
+                  "src/world/loot/loot_table.cpp",
+                  "src/world/loot/loot_context.cpp",
+                  "src/world/loot/loot_table_registry.cpp",
+                  "tests/loot_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.items_and_progression.recipes",
+                "nameZh": "合成与熔炼配方引擎（缺切石/锻造/特殊配方）",
+                "nameEn": "Crafting & Smelting Recipes (Missing Stonecutting/Smithing)",
+                "status": "incomplete",
+                "summaryZh": "支持工作台有序/无序合成、工具修复与熔炉/高炉/烟熏炉配方，但切石（stonecutting）、锻造（smithing_transform/trim）、篝火与染色/烟花/盾牌纹饰等特殊配方仍为 TODO。",
+                "summaryEn": "Supports shaped/shapeless crafting, repair_item, and smelting/blasting/smoking recipes, while stonecutting, smithing_transform/trim, campfire_cooking, dyeing, and special recipes remain TODO.",
+                "evidenceZh": "recipe.cpp 加载 assets/recipe26_1（1,515 份），由 recipe_tests 覆盖核心合成/熔炼；recipe.cpp:523 明确记录上述 deferred TODO。",
+                "evidenceEn": "recipe.cpp loads assets/recipe26_1 (1,515 files) and recipe_tests verifies crafting/cooking; recipe.cpp:523 lists deferred stonecutting/smithing/campfire/special recipes as TODO.",
+                "codeRefs": [
+                  "src/world/item/recipe.cpp",
+                  "tests/recipe_tests.cpp",
+                  "ITEM_TODO.md"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.items_and_progression.enchantments_and_potions",
+                "nameZh": "43 种附魔体系与 46 种药水/酿造配方",
+                "nameEn": "43 Enchantments & 46 Potions / Brewing",
+                "status": "done",
+                "summaryZh": "实现全部 43 种原版附魔、冲突与书架/附魔台/铁砧附魔计算，以及全部 46 种药水、酿造台配方、喷溅/滞留药水与 AreaEffectCloud 效果。",
+                "summaryEn": "Implements all 43 vanilla enchantments (compatibility, enchanting table, anvil math) and all 46 potions, brewing recipes, splash/lingering throws, and AreaEffectCloud.",
+                "evidenceZh": "enchantment.cpp（43 项 kVanillaEnchantments）、potion.cpp（46 种）与 potion_brewing.cpp 实现；由 enchantment_tests 与 potion_tests 覆盖。",
+                "evidenceEn": "Implemented in enchantment.cpp (43 kVanillaEnchantments), potion.cpp (46 potions), and potion_brewing.cpp; covered by enchantment_tests and potion_tests.",
+                "codeRefs": [
+                  "src/world/item/enchantment.cpp",
+                  "src/world/item/potion.cpp",
+                  "src/world/item/potion_brewing.cpp",
+                  "tests/enchantment_tests.cpp",
+                  "tests/potion_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.items_and_progression.core_item_interactions",
+                "nameZh": "核心物品右击、工具改造与发射器行为",
+                "nameEn": "Core Item Use, Tool Actions & Dispenser Behaviors",
+                "status": "done",
+                "summaryZh": "实现斧（去皮/除锈/除蜡）、锹、锄、蜜脾涂蜡、打火石/火焰弹、骨粉、剪刀、桶/瓶/奶、食物/图腾、弓/弩/三叉戟基础投射、护甲快捷穿戴及发射器逻辑。",
+                "summaryEn": "Implements Axe/Shovel/Hoe/Honeycomb/FlintAndSteel/FireCharge/BoneMeal/Shears, buckets/bottles/milk, food/totem, basic Bow/Crossbow/Trident, armor equip, and dispenser actions.",
+                "evidenceZh": "item_use.cpp 与 containers.cpp 实现；由 item_behaviors_tests、item_tests 与 bonemeal_tests 覆盖。",
+                "evidenceEn": "Implemented in item_use.cpp and containers.cpp; covered by item_behaviors_tests, item_tests, and bonemeal_tests.",
+                "codeRefs": [
+                  "src/world/item/item_use.cpp",
+                  "src/world/block/entity/containers.cpp",
+                  "tests/item_behaviors_tests.cpp",
+                  "tests/item_tests.cpp",
+                  "tests/bonemeal_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.items_and_progression.advanced_item_mechanics",
+                "nameZh": "高级持续使用与特殊物品（盾/钓竿/鞘翅/收纳袋/成书/激流）",
+                "nameEn": "Advanced Items (Shield/FishingRod/Elytra/Bundle/Books/Riptide)",
+                "status": "incomplete",
+                "summaryZh": "尚缺盾牌格挡、钓鱼竿浮漂、鞘翅烟花推进、收纳袋槽位交互、书与笔/成书编辑、三叉戟激流/忠诚/引雷、望远镜、刷子考古、山羊角及地图/磁石指南针。",
+                "summaryEn": "Missing Shield blocking, FishingRod bobber, Elytra firework boost, Bundle slot mechanics, Writable/Written books, Trident Riptide/Loyalty/Channeling, Spyglass, Brush, GoatHorn, and maps/lodestone.",
+                "evidenceZh": "item_use.cpp:1647,1650,1965、item_wire_codec.cpp:492 与 ITEM_TODO.md:25-31 明确标为 TODO。",
+                "evidenceEn": "Explicitly marked TODO in item_use.cpp:1647,1650,1965, item_wire_codec.cpp:492, and ITEM_TODO.md:25-31.",
+                "codeRefs": [
+                  "src/world/item/item_use.cpp",
+                  "src/world/item/item_wire_codec.cpp",
+                  "ITEM_TODO.md",
+                  "docs/compatibility.md"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 4,
+              "untested": 0,
+              "incomplete": 2,
+              "total": 6
+            }
+          },
+          {
+            "id": "mechanics.protocol775",
+            "nameZh": "协议 775 服务端与网络同步",
+            "nameEn": "Protocol 775 Server & Networking",
+            "summaryZh": "tuff_server 线协议编解码、区块/实体同步、容器菜单及认证/压缩/HashedStack 缺口。",
+            "summaryEn": "tuff_server wire framing, chunk/entity sync, container menus, and auth/compression/HashedStack gaps.",
+            "children": [
+              {
+                "id": "mechanics.protocol775.wire_and_chunk_sync",
+                "nameZh": "775 线协议、登录配置流与区块分批同步",
+                "nameEn": "775 Wire Codec, Config Flow & Chunk Batch Sync",
+                "status": "done",
+                "summaryZh": "实现 VarInt/NBT/256 包表帧编解码、离线登录与配置阶段协商、chunk_batch_start/finished 区块与真实光照包流及跨维 respawn。",
+                "summaryEn": "Implements VarInt/NBT/packet framing, offline login & configuration handshake, chunk_batch_start/finished chunk+light streaming, and dimension respawn.",
+                "evidenceZh": "wire.cpp、session.cpp 与 session_tracking.cpp 实现；由 wire_tests、protocol_tests、light_protocol_tests、protocol_socket 与 protocol_backpressure 覆盖。",
+                "evidenceEn": "Implemented in wire.cpp, session.cpp, and session_tracking.cpp; covered by wire_tests, protocol_tests, light_protocol_tests, protocol_socket, and protocol_backpressure.",
+                "codeRefs": [
+                  "src/network/wire.cpp",
+                  "src/network/session.cpp",
+                  "src/network/session_tracking.cpp",
+                  "tests/wire_tests.cpp",
+                  "tests/protocol_tests.cpp",
+                  "docs/protocol775.md"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.protocol775.entity_and_world_sync",
+                "nameZh": "实体追踪、爆炸包与玩家放置/破坏同步",
+                "nameEn": "Entity Tracking, Explosions & Block Interaction Sync",
+                "status": "done",
+                "summaryZh": "实现 add_entity/move_entity_*/set_entity_data/remove_entities 实体追踪同步、explode 广播、生存/创造方块挖掘放置与物品消耗及 use_item/interact。",
+                "summaryEn": "Implements add_entity/move_entity_*/set_entity_data/remove_entities tracking, explode broadcast, survival/creative block breaking/placing with item consumption, and use_item/interact.",
+                "evidenceZh": "session_tracking.cpp 与 session_world_interaction.cpp 实现；由 player_protocol_tests、protocol_tests 与 block_tags_server_smoke 覆盖。",
+                "evidenceEn": "Implemented in session_tracking.cpp and session_world_interaction.cpp; covered by player_protocol_tests, protocol_tests, and block_tags_server_smoke.",
+                "codeRefs": [
+                  "src/network/session_tracking.cpp",
+                  "src/network/session_world_interaction.cpp",
+                  "tests/player_protocol_tests.cpp",
+                  "tests/protocol_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.protocol775.supported_menus",
+                "nameZh": "已接入容器与功能站菜单（箱/合成/熔炉/附魔/酿造/交易）",
+                "nameEn": "Supported Menus (Chest/Craft/Furnace/Enchant/Brew/Trade)",
+                "status": "done",
+                "summaryZh": "支持玩家背包、箱子/木桶/潜影盒/漏斗/发射器/投掷器、工作台、熔炉/高炉/烟熏炉、附魔台、酿造台与村民交易菜单及点击/拖拽同步。",
+                "summaryEn": "Supports player inventory, chest/barrel/shulker/hopper/dispenser/dropper, crafting table, furnace/blast furnace/smoker, enchanting table, brewing stand, and villager merchant menus.",
+                "evidenceZh": "container_menu/*.cpp 实现完整槽位与数据同步；由 player_protocol_tests 与 protocol_tests 覆盖。",
+                "evidenceEn": "Implemented across container_menu/*.cpp; covered by player_protocol_tests and protocol_tests.",
+                "codeRefs": [
+                  "src/network/container_menu/container_menu.cpp",
+                  "src/network/container_menu/crafting_menu.cpp",
+                  "src/network/container_menu/station_menu.cpp",
+                  "src/network/container_menu/merchant_menu.cpp",
+                  "tests/player_protocol_tests.cpp"
+                ],
+                "counts": {
+                  "done": 1,
+                  "untested": 0,
+                  "incomplete": 0,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.protocol775.missing_station_menus",
+                "nameZh": "缺失 7 类功能站菜单（铁砧/切石/锻造/织布/制图/砂轮/合成器）",
+                "nameEn": "7 Missing Station Menus (Anvil/Stonecutter/Smithing/Loom/etc.)",
+                "status": "incomplete",
+                "summaryZh": "铁砧、切石机、锻造台、织布机、制图台、砂轮与合成器 7 类功能站尚未接入协议 775 open_screen 与服务端槽位/产物同步。",
+                "summaryEn": "Anvil, Stonecutter, Smithing Table, Loom, Cartography Table, Grindstone, and Crafter menus lack Protocol 775 open_screen and server-side slot/result handlers.",
+                "evidenceZh": "container_menu/*.cpp 仅处理箱类、工作台、熔炉系、附魔、酿造与交易；docs/compatibility.md 明确列出上述 7 类菜单待补。",
+                "evidenceEn": "container_menu/*.cpp only handles containers, crafting, furnaces, enchanting, brewing, and merchant screens; docs/compatibility.md lists all 7 station menus as unimplemented.",
+                "codeRefs": [
+                  "src/network/container_menu/container_menu.cpp",
+                  "src/network/container_menu/station_menu.cpp",
+                  "docs/compatibility.md",
+                  "docs/protocol775.md"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              },
+              {
+                "id": "mechanics.protocol775.auth_compression_and_hashed_stack",
+                "nameZh": "在线正版认证/加密、压缩与 HashedStack 组件校验",
+                "nameEn": "Online Auth/Encryption, Compression & HashedStack Validation",
+                "status": "incomplete",
+                "summaryZh": "登录固定走 offlineUuid 直发 login_finished（无 Mojang 在线认证/AES 加密与 set_compression），容器点击调用 skipHashedStack 跳过组件哈希校验，部分扩展组件线编解码仍为 TODO。",
+                "summaryEn": "Login uses offlineUuid -> login_finished with no online Mojang auth, AES encryption, or set_compression; container clicks call skipHashedStack without validating component hashes, and extraComponents wire serialization has a TODO.",
+                "evidenceZh": "session.cpp:536-541、container_menu.cpp:860-862 与 item_wire_codec.cpp:565,650-667 可直接验证上述缺口。",
+                "evidenceEn": "Directly observed in session.cpp:536-541, container_menu.cpp:860-862, and item_wire_codec.cpp:565,650-667.",
+                "codeRefs": [
+                  "src/network/session.cpp",
+                  "src/network/container_menu/container_menu.cpp",
+                  "src/world/item/item_wire_codec.cpp",
+                  "docs/protocol775.md"
+                ],
+                "counts": {
+                  "done": 0,
+                  "untested": 0,
+                  "incomplete": 1,
+                  "total": 1
+                }
+              }
+            ],
+            "status": "incomplete",
+            "counts": {
+              "done": 3,
+              "untested": 0,
+              "incomplete": 2,
+              "total": 5
+            }
+          }
+        ],
+        "status": "incomplete",
+        "counts": {
+          "done": 26,
+          "untested": 1,
+          "incomplete": 10,
+          "total": 37
+        }
+      }
+    ],
+    "status": "incomplete",
+    "counts": {
+      "done": 80,
+      "untested": 4,
+      "incomplete": 26,
+      "total": 110
+    }
+  },
+  "dependencies": [
+    {
+      "from": "blocks.registry.behavior_coverage",
+      "to": "mechanics.tickets_and_storage.chunk_lifecycle_and_anvil",
+      "labelZh": "未支持方块准入门槛",
+      "labelEn": "Unsupported block admission gate"
+    },
+    {
+      "from": "blocks.redstone.piston_observer",
+      "to": "entities.physics.collision_and_piston",
+      "labelZh": "活塞推动实体",
+      "labelEn": "Piston entity pushing"
+    },
+    {
+      "from": "blocks.building.aquatic_ice",
+      "to": "mechanics.tick_and_fluid.fluid_simulation",
+      "labelZh": "流体调度与状态依赖",
+      "labelEn": "Fluid ticks & state queries"
+    },
+    {
+      "from": "blocks.flora.trees_leaves",
+      "to": "mechanics.worldgen.carvers_and_features",
+      "labelZh": "成树地物生成",
+      "labelEn": "TreeGrower feature generation"
+    },
+    {
+      "from": "blocks.flora.fire_spread",
+      "to": "mechanics.dimensions_and_portals.nether_portal",
+      "labelZh": "下界传送门交互",
+      "labelEn": "Nether portal tick & updates"
+    },
+    {
+      "from": "blocks.entities.containers",
+      "to": "mechanics.items_and_progression.loot_tables",
+      "labelZh": "战利品表与容器菜单",
+      "labelEn": "Loot tables & container menus"
+    },
+    {
+      "from": "blocks.entities.processing",
+      "to": "mechanics.items_and_progression.recipes",
+      "labelZh": "熔炼配方与药水酿造",
+      "labelEn": "Smelting recipes & potion brewing"
+    },
+    {
+      "from": "blocks.entities.partial_storage",
+      "to": "mechanics.items_and_progression.recipes",
+      "labelZh": "营火配方与刷扫物品交互",
+      "labelEn": "Campfire recipes & brush item use"
+    },
+    {
+      "from": "blocks.sculk_and_drops.sculk",
+      "to": "mechanics.events_and_sculk.vibration_and_sculk",
+      "labelZh": "游戏事件与振动传播",
+      "labelEn": "GameEvent & vibration system"
+    },
+    {
+      "from": "blocks.sculk_and_drops.sculk",
+      "to": "entities.mobs.unsupported_and_bosses",
+      "labelZh": "监守者实体生成阻塞",
+      "labelEn": "Warden entity spawn dependency"
+    },
+    {
+      "from": "blocks.sculk_and_drops.sponge_turtle_misc",
+      "to": "entities.mobs.overworld_and_aquatic",
+      "labelZh": "海龟实体与环境属性阻塞",
+      "labelEn": "Turtle entity & attributes dependency"
+    },
+    {
+      "from": "blocks.sculk_and_drops.sound_particle_events",
+      "to": "mechanics.events_and_sculk.level_events_and_particles",
+      "labelZh": "音效粒子协议广播",
+      "labelEn": "Sound/particle/LevelEvent broadcast"
+    },
+    {
+      "from": "commands.world_time.time",
+      "to": "mechanics.dimensions_and_portals.world_clocks",
+      "labelZh": "世界时钟状态同步",
+      "labelEn": "WorldClocks state & sync"
+    },
+    {
+      "from": "commands.world_time.gamerule",
+      "to": "mechanics.tick_and_fluid.world_tick_pipeline",
+      "labelZh": "游戏规则跨维度生效",
+      "labelEn": "Cross-dimension gamerule sync"
+    },
+    {
+      "from": "commands.player_entity.gamemode_summon",
+      "to": "entities.core.registry_codec",
+      "labelZh": "实体工厂与召唤初始化",
+      "labelEn": "Entity factory & finalizeSpawn"
+    },
+    {
+      "from": "commands.player_entity.enchant_effect",
+      "to": "mechanics.items_and_progression.enchantments_and_potions",
+      "labelZh": "附魔与状态效果注册表",
+      "labelEn": "Enchantments & MobEffects"
+    },
+    {
+      "from": "commands.player_entity.loot",
+      "to": "blocks.entities.containers",
+      "labelZh": "战利品插入方块容器",
+      "labelEn": "Container insertion for /loot insert"
+    },
+    {
+      "from": "commands.dispatcher.selectors_arguments",
+      "to": "entities.core.tick_and_sections",
+      "labelZh": "实体选择器查询依赖",
+      "labelEn": "Entity selector query dependency"
+    },
+    {
+      "from": "entities.physics.fluid_pushing",
+      "to": "mechanics.tick_and_fluid.fluid_simulation",
+      "labelZh": "实体流体推流与浮力计算读取流体高度、状态与流速",
+      "labelEn": "Entity fluid pushing reads fluid state, height, and current flow"
+    },
+    {
+      "from": "entities.mobs.villagers_and_traders",
+      "to": "mechanics.dimensions_and_portals.poi_index",
+      "labelZh": "村民认领与释放床、工作站及钟兴趣点（POI）",
+      "labelEn": "Villagers claim and release bed, job site, and bell POIs"
+    },
+    {
+      "from": "entities.core.tick_and_sections",
+      "to": "mechanics.tickets_and_storage.ticket_system",
+      "labelZh": "实体仅在达到 EntityTicking（等级 <= 31）的加载区块内推进",
+      "labelEn": "Entities tick only inside chunks at EntityTicking ticket level (<= 31)"
+    },
+    {
+      "from": "entities.simple_and_vehicles.vehicles_and_riding",
+      "to": "mechanics.dimensions_and_portals.nether_portal",
+      "labelZh": "载具骑乘链路参与传送门准入校验与跨维传票生成",
+      "labelEn": "Riding/passenger state participates in portal travel checks and ticket creation"
+    },
+    {
+      "from": "mechanics.dimensions_and_portals.nether_portal",
+      "to": "mechanics.dimensions_and_portals.poi_index",
+      "labelZh": "PortalForcer 通过 NetherPortal POI 索引查找既有传送门",
+      "labelEn": "PortalForcer locates existing portals via NetherPortal POI index"
+    },
+    {
+      "from": "mechanics.dimensions_and_portals.portal_ensure_area_loaded",
+      "to": "mechanics.tickets_and_storage.chunk_lifecycle_and_anvil",
+      "labelZh": "跨维搜索与建门前通过 WorldChunkManager 同步加载目标区区块",
+      "labelEn": "Portal search/creation loads target chunks synchronously via WorldChunkManager"
+    },
+    {
+      "from": "entities.mobs.unsupported_and_bosses",
+      "to": "mechanics.events_and_sculk.vibration_and_sculk",
+      "labelZh": "Warden 本体生成与感知依赖幽匿尖啸体及振动系统",
+      "labelEn": "Warden spawning and sensing depend on SculkShrieker and VibrationSystem"
+    },
+    {
+      "from": "entities.players.survival_state",
+      "to": "mechanics.events_and_sculk.vibration_and_sculk",
+      "labelZh": "ServerPlayer::wardenSpawnTracker 由幽匿尖啸体触发警告等级累积",
+      "labelEn": "ServerPlayer::wardenSpawnTracker accumulates warnings from SculkShrieker"
+    },
+    {
+      "from": "entities.players.authoritative_physics",
+      "to": "mechanics.protocol775.entity_and_world_sync",
+      "labelZh": "服务端权威玩家碰撞、重力与爆炸击退需接入协议 775 会话包同步",
+      "labelEn": "Authoritative player physics and explosion knockback integrate with Protocol 775 session sync"
+    },
+    {
+      "from": "entities.players.sleeping_and_night_skip",
+      "to": "mechanics.dimensions_and_portals.world_clocks",
+      "labelZh": "玩家全员入睡跳夜回调需接线至 WorldClocks 与天气重置",
+      "labelEn": "Player nightSkippedObserver must wire into WorldClocks and weather reset"
+    },
+    {
+      "from": "entities.spawning.natural_spawner",
+      "to": "mechanics.tickets_and_storage.ticket_system",
+      "labelZh": "自然刷怪范围受玩家加载/模拟距离与活跃可刷怪区块集合门控",
+      "labelEn": "Natural spawning is gated by player simulation distance and active spawnable chunks"
+    },
+    {
+      "from": "entities.spawning.natural_spawner",
+      "to": "mechanics.lighting.block_and_sky_propagation",
+      "labelZh": "自然刷怪光照判定查询 LightService 的方块光与天空光快照",
+      "labelEn": "Natural spawning queries block and sky light levels from LightService"
+    },
+    {
+      "from": "mechanics.worldgen.scheduler_light_and_spawn",
+      "to": "mechanics.lighting.async_service_and_snapshots",
+      "labelZh": "世界生成 InitializeLight/Light 阶段向异步 LightService 投递并移交光照代次",
+      "labelEn": "InitializeLight/Light worldgen stages feed LightService and hand off light generations"
+    },
+    {
+      "from": "mechanics.worldgen.scheduler_light_and_spawn",
+      "to": "entities.spawning.metadata_and_placement",
+      "labelZh": "SPAWN 阶段依据生物放置规则与群系刷怪表执行初始生物生成",
+      "labelEn": "SPAWN stage places initial mobs using SpawnPlacement and biome spawner tables"
+    },
+    {
+      "from": "mechanics.protocol775.supported_menus",
+      "to": "mechanics.items_and_progression.registry_tags_components",
+      "labelZh": "容器菜单槽位读写依赖 ItemStack 数据组件与物品编解码",
+      "labelEn": "Container menu slots rely on ItemStack component data and codecs"
+    },
+    {
+      "from": "mechanics.protocol775.supported_menus",
+      "to": "mechanics.items_and_progression.recipes",
+      "labelZh": "工作台与熔炉类菜单依赖 RecipeRegistry 配方匹配",
+      "labelEn": "Crafting and furnace menus query RecipeRegistry for recipe matching"
+    },
+    {
+      "from": "mechanics.protocol775.supported_menus",
+      "to": "mechanics.items_and_progression.enchantments_and_potions",
+      "labelZh": "附魔台与酿造台菜单分别调用 EnchantmentHelper 与 PotionBrewing",
+      "labelEn": "Enchanting and brewing menus invoke EnchantmentHelper and PotionBrewing"
+    },
+    {
+      "from": "mechanics.protocol775.auth_compression_and_hashed_stack",
+      "to": "mechanics.items_and_progression.registry_tags_components",
+      "labelZh": "HashedStack 点击校验依赖完整物品组件哈希与线协议序列化",
+      "labelEn": "HashedStack validation requires full ItemStack component hashing and wire serialization"
+    },
+    {
+      "from": "entities.physics.explosions_and_damage",
+      "to": "mechanics.events_and_sculk.game_events",
+      "labelZh": "爆炸与实体受击/死亡触发 Explode、EntityDamage 与 EntityDie 游戏事件",
+      "labelEn": "Explosions and entity damage/death emit Explode, EntityDamage, and EntityDie GameEvents"
+    },
+    {
+      "from": "mechanics.items_and_progression.loot_tables",
+      "to": "entities.physics.explosions_and_damage",
+      "labelZh": "生物死亡战利品掉落根据伤害来源与抢夺上下文求解实体战利品表",
+      "labelEn": "Mob death drops evaluate entity loot tables from damage/looting context"
+    },
+    {
+      "from": "mechanics.dimensions_and_portals.poi_index",
+      "to": "mechanics.tickets_and_storage.poi_mca_mount",
+      "labelZh": "POI 索引磁盘持久化的异步加载写回依赖 poi/*.mca 挂载",
+      "labelEn": "Async disk persistence of POI index depends on poi/*.mca mounting"
+    },
+    {
+      "from": "mechanics.tick_and_fluid.world_tick_pipeline",
+      "to": "mechanics.events_and_sculk.level_events_and_particles",
+      "labelZh": "WorldObservers 需补全 LevelEvent/音效/粒子观察钩子以驱动网络广播",
+      "labelEn": "WorldObservers requires LevelEvent/sound/particle hooks wired to network broadcast"
+    },
+    {
+      "from": "blocks.redstone.rails_noteblock",
+      "to": "mechanics.events_and_sculk.block_events",
+      "labelZh": "音符盒触发 BlockEvent 队列广播",
+      "labelEn": "Note blocks dispatch through the BlockEvent queue"
+    },
+    {
+      "from": "blocks.entities.processing",
+      "to": "mechanics.items_and_progression.enchantments_and_potions",
+      "labelZh": "酿造台依赖药水配方与酿造混合逻辑",
+      "labelEn": "Brewing stand depends on potion brewing mixes"
+    },
+    {
+      "from": "commands.dispatcher.protocol_sync",
+      "to": "mechanics.protocol775.wire_and_chunk_sync",
+      "labelZh": "命令树通过协议 775 同步给客户端",
+      "labelEn": "Command tree syncs to clients over Protocol 775"
+    },
+    {
+      "from": "blocks.building.golem_patterns",
+      "to": "entities.mobs.overworld_and_aquatic",
+      "labelZh": "南瓜建造图案触发铁傀儡与雪傀儡实体生成",
+      "labelEn": "Carved pumpkin patterns spawn Iron & Snow Golems"
+    }
+  ]
+}
