@@ -684,6 +684,13 @@ PoiChunkColumn &PoiStorage::getOrCreateColumn(int chunkX, int chunkZ) {
   return columns_[chunkKey(chunkX, chunkZ)];
 }
 
+void PoiStorage::markColumnDirty(int chunkX, int chunkZ, PoiChunkColumn &col) {
+  col.dirty = true;
+  ++col.revision;
+  if (dirtyObserver_)
+    dirtyObserver_(chunkX, chunkZ);
+}
+
 void PoiStorage::refreshColumnSectionMasks(PoiChunkColumn &col,
                                            int sectionIndex) {
   const std::uint32_t secBit = std::uint32_t{1} << sectionIndex;
@@ -754,7 +761,7 @@ bool PoiStorage::addWithTickets(PoiPos pos, PoiTypeId type,
   if (!sec.add(lp, type, freeTickets))
     return false;
   refreshColumnSectionMasks(col, si);
-  col.dirty = true;
+  markColumnDirty(cx, cz, col);
   return true;
 }
 
@@ -774,7 +781,7 @@ bool PoiStorage::remove(PoiPos pos) {
   if (!sec || !sec->remove(localPosFor(pos, si)))
     return false;
   refreshColumnSectionMasks(*col, si);
-  col->dirty = true;
+  markColumnDirty(cx, cz, *col);
   return true;
 }
 
@@ -809,12 +816,13 @@ void PoiStorage::markSectionValidEmpty(int chunkX, int chunkZ,
   PoiChunkColumn *col = &colIt->second;
   const std::uint32_t secBit = std::uint32_t{1} << sectionIndex;
   if (PoiSection *sec = col->sections[sectionIndex].get()) {
-    if (!sec->empty()) {
+    const bool changed = !sec->empty() || !sec->valid;
+    if (!sec->empty())
       sec->clear();
-      col->dirty = true;
-    }
     sec->valid = true;
     refreshColumnSectionMasks(*col, sectionIndex);
+    if (changed)
+      markColumnDirty(chunkX, chunkZ, *col);
   } else {
     col->validMask |= secBit;
   }
@@ -852,7 +860,7 @@ void PoiStorage::reconcileSectionFromScan(
   sec.valid = true;
   refreshColumnSectionMasks(col, sectionIndex);
   if (markDirtyOnChange)
-    col.dirty = true;
+    markColumnDirty(chunkX, chunkZ, col);
 }
 
 void PoiStorage::applyDecodedChunk(int chunkX, int chunkZ,
@@ -953,7 +961,7 @@ bool PoiStorage::acquireTicket(PoiPos pos) {
   if (ft == 0)
     return false;
   entry.setFreeTickets(static_cast<std::uint8_t>(ft - 1u));
-  col->dirty = true;
+  markColumnDirty(pos.x >> 4, pos.z >> 4, *col);
   return true;
 }
 
@@ -979,7 +987,7 @@ bool PoiStorage::releaseTicket(PoiPos pos) {
   if (ft >= maxT)
     return false;
   entry.setFreeTickets(static_cast<std::uint8_t>(ft + 1u));
-  col->dirty = true;
+  markColumnDirty(pos.x >> 4, pos.z >> 4, *col);
   return true;
 }
 

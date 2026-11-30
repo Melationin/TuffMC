@@ -68,11 +68,14 @@ WorldChunkManager::WorldChunkManager(
     World &world, std::filesystem::path regionDirectory, int viewDistance,
     int simulationDistance, EntityChunkDataProbe entityProbe,
     std::shared_ptr<RawEntityStore> entityStore,
-    std::shared_ptr<worldgen::ChunkGenerator> generator)
+    std::shared_ptr<worldgen::ChunkGenerator> generator,
+    std::shared_ptr<RawChunkStore> poiStore)
     : world_(world), tickets_(viewDistance, simulationDistance) {
   initializeCallbacks();
   const std::filesystem::path entityDirectory =
       regionDirectory.parent_path() / "entities";
+  const std::filesystem::path poiDirectory =
+      regionDirectory.parent_path() / "poi";
   // I/O worker 与世界生成线程共享同一个串行化 store，避免并发改写 region 头部。
   generationStore_ = std::make_shared<SerializedChunkStore>(
       std::make_shared<RegionFileStore>(std::move(regionDirectory)));
@@ -80,8 +83,13 @@ WorldChunkManager::WorldChunkManager(
   entityStore_ = std::move(entityStore);
   if (!entityStore_)
     entityStore_ = std::make_shared<RegionEntityStore>(entityDirectory);
+  poiStore_ = std::move(poiStore);
+  if (!poiStore_)
+    poiStore_ = std::make_shared<RegionFileStore>(poiDirectory);
   (void)entityProbe;
   generator_ = std::move(generator);
+  const int minPoiSecY = world_.pois().minSectionY();
+  const int maxPoiSecY = minPoiSecY + world_.pois().sectionCount() - 1;
   controller_ = std::make_unique<ChunkLifecycleController>(
       terrainStore_,
       ChunkResidentCallbacks{
@@ -96,7 +104,7 @@ WorldChunkManager::WorldChunkManager(
             return requestChunkGeneration(position, epoch, loadingLevel);
           },
       },
-      entityStore_);
+      entityStore_, poiStore_, minPoiSecY, maxPoiSecY);
   installWorldCallbacks();
 }
 
@@ -104,10 +112,12 @@ WorldChunkManager::WorldChunkManager(
     World &world, std::shared_ptr<RawChunkStore> store, int viewDistance,
     int simulationDistance, EntityChunkDataProbe entityProbe,
     std::shared_ptr<RawEntityStore> entityStore,
-    std::shared_ptr<worldgen::ChunkGenerator> generator)
+    std::shared_ptr<worldgen::ChunkGenerator> generator,
+    std::shared_ptr<RawChunkStore> poiStore)
     : world_(world), tickets_(viewDistance, simulationDistance) {
   initializeCallbacks();
   entityStore_ = std::move(entityStore);
+  poiStore_ = std::move(poiStore);
   generator_ = std::move(generator);
   generationStore_ = std::make_shared<SerializedChunkStore>(std::move(store));
   if (entityStore_) {
@@ -126,6 +136,8 @@ WorldChunkManager::WorldChunkManager(
     terrainStore_ = std::make_shared<EntityReadStore>(
         generationStore_, std::move(resolvedProbe));
   }
+  const int minPoiSecY = world_.pois().minSectionY();
+  const int maxPoiSecY = minPoiSecY + world_.pois().sectionCount() - 1;
   controller_ = std::make_unique<ChunkLifecycleController>(
       terrainStore_,
       ChunkResidentCallbacks{
@@ -140,7 +152,7 @@ WorldChunkManager::WorldChunkManager(
             return requestChunkGeneration(position, epoch, loadingLevel);
           },
       },
-      entityStore_);
+      entityStore_, poiStore_, minPoiSecY, maxPoiSecY);
   installWorldCallbacks();
 }
 
@@ -186,6 +198,9 @@ void WorldChunkManager::installWorldCallbacks() {
     addEnderPearlTicket({chunkX, chunkZ}, 2);
     return ticket_types::EnderPearl.timeout;
   };
+  world_.pois().setDirtyObserver([this](int chunkX, int chunkZ) {
+    recordPoiMutation(chunkX, chunkZ);
+  });
 }
 
 void WorldChunkManager::detachWorldCallbacks() {
@@ -198,7 +213,7 @@ void WorldChunkManager::detachWorldCallbacks() {
   world_.observers().entityTickPositionReady = {};
   world_.observers().managedLightPublishedObserver = {};
   world_.observers().enderPearlTicketObserver = {};
-  world_.observers().managedLightPublishedObserver = {};
+  world_.pois().setDirtyObserver({});
 }
 
 void WorldChunkManager::initializeCallbacks() {
@@ -566,8 +581,7 @@ void WorldChunkManager::processSaveCompletions() {
       continue;
 
     const std::uint64_t completedVersion = chunk.inFlightVersion;
-    chunk.inFlightVersion = 0;
-    chunk.inFlightPatch.reset();
+    finishInFlightSave(position, chunk, succeeded);
     savingInFlight_.erase(position);
     const bool newerDirty =
         status->dirtyVersion > status->savedDirtyVersion ||
@@ -576,8 +590,6 @@ void WorldChunkManager::processSaveCompletions() {
     if (succeeded) {
       // The worker root now contains the accepted patch. A version accepted
       // while it was in flight remains in pendingEdits and becomes a new patch.
-      chunk.retainedPatch.reset();
-      chunk.failedVersion = 0;
       chunk.dynamicBlocked = false;
       if (newerDirty) {
         if (status->demand) {
@@ -1088,6 +1100,18 @@ ChunkShutdownResult WorldChunkManager::close() {
       (void)light->flushAndWait(std::chrono::milliseconds{5000});
     }
     drain();
+    if (poiStore_) {
+      for (auto &[position, chunk] : managed_) {
+        if (const PoiChunkColumn *poiCol =
+                world_.pois().findColumn(position.x, position.z);
+            poiCol != nullptr && poiCol->dirty && !chunk.poiDirty) {
+          chunk.poiDirty = true;
+          chunk.poiDirtyRevision = poiCol->revision;
+          ++chunk.dirtyVersion;
+          (void)controller_->markDirty(position, chunk.dirtyVersion);
+        }
+      }
+    }
     for (;;) {
       bool queued = false;
       bool waiting = false;
@@ -1097,17 +1121,14 @@ ChunkShutdownResult WorldChunkManager::close() {
           continue;
         if (chunk.inFlightVersion != 0 &&
             status->savedDirtyVersion >= chunk.inFlightVersion) {
-          chunk.inFlightVersion = 0;
-          chunk.inFlightPatch.reset();
-          chunk.retainedPatch.reset();
-          chunk.failedVersion = 0;
+          finishInFlightSave(position, chunk, true);
         } else if (chunk.inFlightVersion != 0 &&
                    status->state == ChunkResidencyState::Resident &&
                    status->failure == ChunkLoadFailure::Io &&
                    status->savedDirtyVersion < chunk.inFlightVersion) {
-          chunk.failedVersion = chunk.inFlightVersion;
-          chunk.inFlightVersion = 0;
-          chunk.inFlightPatch.reset();
+          const std::uint64_t failedVer = chunk.inFlightVersion;
+          finishInFlightSave(position, chunk, false);
+          chunk.failedVersion = failedVer;
         }
         if (!chunk.blocker.empty())
           continue;
@@ -1159,17 +1180,14 @@ ChunkShutdownResult WorldChunkManager::close() {
             continue;
           if (chunk.inFlightVersion != 0 &&
               refreshed->savedDirtyVersion >= chunk.inFlightVersion) {
-            chunk.inFlightVersion = 0;
-            chunk.inFlightPatch.reset();
-            chunk.retainedPatch.reset();
-            chunk.failedVersion = 0;
+            finishInFlightSave(position, chunk, true);
           } else if (chunk.inFlightVersion != 0 &&
                      refreshed->state == ChunkResidencyState::Resident &&
                      refreshed->failure == ChunkLoadFailure::Io &&
                      refreshed->savedDirtyVersion < chunk.inFlightVersion) {
-            chunk.failedVersion = chunk.inFlightVersion;
-            chunk.inFlightVersion = 0;
-            chunk.inFlightPatch.reset();
+            const std::uint64_t failedVer = chunk.inFlightVersion;
+            finishInFlightSave(position, chunk, false);
+            chunk.failedVersion = failedVer;
           }
           if (chunk.inFlightVersion != 0 ||
               (refreshed->state == ChunkResidencyState::Saving)) {

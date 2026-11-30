@@ -591,14 +591,11 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     chunk.persistedLight = std::move(persisted);
   }
   try {
-    // TODO: load/reconcile/save poi/r.x.z.mca asynchronously through
-    // ChunkLifecycleController (World::installManagedChunk currently reconciles
-    // in-memory PoiStorage directly from terrain sections with Valid=true).
     if (!world_.installManagedChunk(position.x, position.z,
                                     std::move(chunk), restoredBlockTicks,
                                     restoredFluidTicks, movingPistons,
                                     storedEntities, {},
-                                    loaded.blockEntities)) {
+                                    loaded.blockEntities, loaded.poiData)) {
       errors_[position] = "World already has a chunk node at this position";
       return false;
     }
@@ -627,6 +624,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       entityData.status == EntityChunkDataResult::Status::Empty ||
       !loaded.entityRecords.empty();
   managed.entitySlotPresent = loaded.entitySlotPresent;
+  managed.poiSlotPresent = loaded.poiSlotPresent;
   managed.entityDataDetail = std::move(entityData.detail);
   managed.writableSections = std::move(writableSections);
   managed.initialLightComplete = loaded.isLightOn;
@@ -635,16 +633,36 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
   if (managed.needsLightSave)
     pendingLightSave_.insert(position);
   managed_.emplace(position, std::move(managed));
+  const bool deferGeneratedLightDirty =
+      loaded.generated && world_.lightingEnabled() && !loaded.isLightOn;
   if (loaded.generated) {
     // 生成区块还没有任何存档副本：
-    // - 开启 saveOnlyOnUnload_ 时直接标脏但不入积极自动保存队列，仅在卸载/手动保存/关服时落盘；
-    // - 关闭 saveOnlyOnUnload_ 时若无光照或已完成初始光照则立即入队自动保存，否则等光照首次收敛后保存。
-    if (saveOnlyOnUnload_ || !world_.lightingEnabled() || loaded.isLightOn) {
+    // - 若光照已关闭或已完成初始光照，立即标脏给生命周期控制器（saveOnlyOnUnload_ 仅推迟积极自动保存，
+    //   仍在卸载/关服时落盘）；
+    // - 若仍在等待异步光照首次收敛，则暂不提前触发无光落盘，待 processLightSaveCompletions 或 close() 一次性落盘。
+    if (!deferGeneratedLightDirty) {
       ManagedChunk &fresh = managed_.at(position);
-      ++fresh.dirtyVersion;
+      fresh.terrainDirtyVersion = ++fresh.dirtyVersion;
       (void)controller_->markDirty(position, fresh.dirtyVersion);
       if (!saveOnlyOnUnload_)
         enqueueAutosaveCandidate(position);
+    } else if (saveOnlyOnUnload_) {
+      ManagedChunk &fresh = managed_.at(position);
+      fresh.terrainDirtyVersion = ++fresh.dirtyVersion;
+    }
+  }
+  if (poiStore_) {
+    if (const PoiChunkColumn *poiCol =
+            world_.pois().findColumn(position.x, position.z);
+        poiCol != nullptr && poiCol->dirty) {
+      ManagedChunk &fresh = managed_.at(position);
+      fresh.poiDirty = true;
+      fresh.poiDirtyRevision = poiCol->revision;
+      if (!deferGeneratedLightDirty) {
+        ++fresh.dirtyVersion;
+        (void)controller_->markDirty(position, fresh.dirtyVersion);
+        enqueueAutosaveCandidate(position);
+      }
     }
   }
   if (blockCount != 0 || fluidCount != 0)
@@ -745,7 +763,7 @@ void WorldChunkManager::recordBlockMutation(Pos pos,
     chunk.blocker = "edited block state is outside the persistent codec support";
     errors_[position] = chunk.blocker;
   }
-  ++chunk.dirtyVersion;
+  chunk.terrainDirtyVersion = ++chunk.dirtyVersion;
   const std::uint16_t localIndex =
       static_cast<std::uint16_t>(((pos.y & 15) << 8) |
                                  ((pos.z & 15) << 4) | (pos.x & 15));
@@ -772,7 +790,7 @@ void WorldChunkManager::recordTickMutation(Pos pos) {
     tickTimeSensitive_.insert(position);
   else
     tickTimeSensitive_.erase(position);
-  ++chunk.dirtyVersion;
+  chunk.terrainDirtyVersion = ++chunk.dirtyVersion;
   (void)controller_->markDirty(position, chunk.dirtyVersion);
   enqueueAutosaveCandidate(position);
 }
@@ -845,7 +863,7 @@ void WorldChunkManager::processLightSaveCompletions() {
       chunk.needsLightSave = false;
       chunk.initialLightBaselineRecorded = true;
       pendingLightSave_.erase(position);
-      ++chunk.dirtyVersion;
+      chunk.terrainDirtyVersion = ++chunk.dirtyVersion;
       (void)controller_->markDirty(position, chunk.dirtyVersion);
       if (!saveOnlyOnUnload_)
         enqueueAutosaveCandidate(position);
@@ -878,7 +896,7 @@ void WorldChunkManager::recordEntityMutation(
     auto found = managed_.find(position);
     if (found == managed_.end())
       return;
-    ++found->second.dirtyVersion;
+    found->second.terrainDirtyVersion = ++found->second.dirtyVersion;
     (void)controller_->markDirty(position, found->second.dirtyVersion);
     enqueueAutosaveCandidate(position);
   };
@@ -898,9 +916,59 @@ void WorldChunkManager::recordBlockEntityMutation(Pos pos) {
   auto found = managed_.find(position);
   if (found == managed_.end())
     return;
-  ++found->second.dirtyVersion;
+  found->second.terrainDirtyVersion = ++found->second.dirtyVersion;
   (void)controller_->markDirty(position, found->second.dirtyVersion);
   enqueueAutosaveCandidate(position);
+}
+
+void WorldChunkManager::recordPoiMutation(int chunkX, int chunkZ) {
+  if (!accepting() || !poiStore_)
+    return;
+  const ChunkTicketPos position{chunkX, chunkZ};
+  auto found = managed_.find(position);
+  if (found == managed_.end())
+    return;
+  ManagedChunk &chunk = found->second;
+  const PoiChunkColumn *col = world_.pois().findColumn(chunkX, chunkZ);
+  chunk.poiDirty = true;
+  if (col)
+    chunk.poiDirtyRevision = col->revision;
+  ++chunk.dirtyVersion;
+  (void)controller_->markDirty(position, chunk.dirtyVersion);
+  enqueueAutosaveCandidate(position);
+}
+
+void WorldChunkManager::finishInFlightSave(const ChunkTicketPos &position,
+                                           ManagedChunk &chunk,
+                                           bool succeeded) {
+  if (succeeded) {
+    if (chunk.inFlightTerrainVersion != 0) {
+      chunk.savedTerrainVersion =
+          std::max(chunk.savedTerrainVersion, chunk.inFlightTerrainVersion);
+      chunk.inFlightTerrainVersion = 0;
+      chunk.retainedPatch.reset();
+    }
+    if (chunk.inFlightPoiVersion != 0) {
+      chunk.poiSlotPresent = true;
+      const PoiChunkColumn *poiCol =
+          world_.pois().findColumn(position.x, position.z);
+      if (!poiCol || poiCol->revision == chunk.inFlightPoiRevision) {
+        chunk.poiDirty = false;
+        world_.pois().clearChunkDirty(position.x, position.z);
+      }
+      chunk.inFlightPoiVersion = 0;
+      chunk.inFlightPoiRevision = 0;
+    }
+    chunk.inFlightVersion = 0;
+    chunk.inFlightPatch.reset();
+    chunk.failedVersion = 0;
+  } else {
+    chunk.inFlightTerrainVersion = 0;
+    chunk.inFlightPoiVersion = 0;
+    chunk.inFlightPoiRevision = 0;
+    chunk.inFlightVersion = 0;
+    chunk.inFlightPatch.reset();
+  }
 }
 
 void WorldChunkManager::observeTickTime() {
@@ -926,7 +994,7 @@ void WorldChunkManager::observeTickTime() {
       it = tickTimeSensitive_.erase(it);
       continue;
     }
-    ++chunk.dirtyVersion;
+    chunk.terrainDirtyVersion = ++chunk.dirtyVersion;
     (void)controller_->markDirty(position, chunk.dirtyVersion);
     enqueueAutosaveCandidate(position);
     ++it;
@@ -965,124 +1033,153 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
   }
   chunk.dynamicBlocked = false;
 
-  ChunkLifecycleController::ChunkEditPatch editPatch = chunk.retainedPatch;
-  if (!chunk.pendingEdits.empty())
-    editPatch = makeEditPatch(chunk.pendingEdits, chunk.retainedPatch);
+  const PoiChunkColumn *poiCol =
+      world_.pois().findColumn(position.x, position.z);
+  const bool needTerrainSave =
+      chunk.terrainDirtyVersion > chunk.savedTerrainVersion ||
+      !chunk.pendingEdits.empty() || chunk.retainedPatch != nullptr;
+  const bool needPoiSave =
+      poiStore_ != nullptr &&
+      (chunk.poiDirty || (poiCol != nullptr && poiCol->dirty));
 
-  const std::int64_t snapshotTime = world_.gameTime();
-  chunk.lastObservedGameTime = snapshotTime;
-  const ChunkTickSnapshot tickSnapshot =
-      world_.snapshotChunkTicks(position.x, position.z);
   ChunkLifecycleController::ChunkSavePayload payload;
-  payload.edits = editPatch;
-  payload.blockEntities =
-      world_.snapshotChunkBlockEntities(position.x, position.z);
-  World::ItemEntitySnapshotResult itemSnapshot =
-      world_.snapshotChunkItemEntities(position.x, position.z);
-  if (itemSnapshot.hasUnsupported) {
-    noteDynamicBlocker(position, std::move(itemSnapshot.detail));
-    return false;
-  }
-  if (!entityStore_ && !itemSnapshot.records.empty()) {
-    noteDynamicBlocker(position, "entity store is unavailable");
-    return false;
-  }
-  if (!itemSnapshot.records.empty() || chunk.entitySlotPresent) {
-    if (!itemSnapshot.records.empty())
-      chunk.entitySlotPresent = true;
-    payload.entityRecords = std::move(itemSnapshot.records);
-  }
-  ChunkLifecycleController::ChunkTickSaveData tickSave;
-  tickSave.snapshotTime = snapshotTime;
-  tickSave.ticks.blockTicks.emplace();
-  tickSave.ticks.fluidTicks.emplace();
-  tickSave.ticks.blockTicks->reserve(tickSnapshot.blockTicks.size());
-  for (const ScheduledTick &tick : tickSnapshot.blockTicks) {
-    tickSave.ticks.blockTicks->push_back(
-        {tick.block.str(), tick.pos.x, tick.pos.y, tick.pos.z,
-         savedDelay(tick.trigger, snapshotTime), tick.priority});
-  }
-  tickSave.ticks.fluidTicks->reserve(tickSnapshot.fluidTicks.size());
-  for (const auto &[tick, fluid] : tickSnapshot.fluidTicks) {
-    tickSave.ticks.fluidTicks->push_back(
-        {fluid.str(), tick.pos.x, tick.pos.y, tick.pos.z,
-         savedDelay(tick.trigger, snapshotTime), tick.priority});
-  }
-  payload.ticks = std::move(tickSave);
+  payload.writeTerrain = needTerrainSave;
+  ChunkLifecycleController::ChunkEditPatch editPatch;
 
-  if (LightService *light = world_.lightService()) {
-    world_.flushPendingLightCells();
-    const World::Chunk *worldChunk = world_.chunkAt(position.x, position.z);
-    const std::uint64_t requiredGen =
-        worldChunk ? worldChunk->requiredLightGeneration : 0;
-    const LightService::ChunkStatus lstatus =
-        light->chunkStatus(position.x, position.z);
-    const auto blockSnap =
-        light->latestLayerChunk(LightLayer::Block, position.x, position.z);
-    const bool skyEnabled = blockSnap ? blockSnap->skyLightEnabled : true;
-    const auto skySnap =
-        skyEnabled
-            ? light->latestLayerChunk(LightLayer::Sky, position.x, position.z)
-            : nullptr;
-    const std::uint64_t satisfiedGen =
-        skyEnabled
-            ? std::min(lstatus.publishedBlockGeneration,
-                       lstatus.publishedSkyGeneration)
-            : lstatus.publishedBlockGeneration;
-    const bool lightReady =
-        worldChunk && lstatus.loaded && !lstatus.pending &&
-        lstatus.complete &&
-        lstatus.lifecycleEpoch == worldChunk->lightLifecycleEpoch &&
-        satisfiedGen >= requiredGen && blockSnap &&
-        blockSnap->lifecycleEpoch == worldChunk->lightLifecycleEpoch &&
-        (!skyEnabled ||
-         (skySnap &&
-          skySnap->lifecycleEpoch == worldChunk->lightLifecycleEpoch));
-    terrain::ChunkLightPatch lightPatch;
-    if (lightReady) {
-      lightPatch.isLightOn = true;
-      const int minLightSec = blockSnap->minLightSectionY();
-      const int maxLightSec =
-          blockSnap->minBlockSectionY + blockSnap->blockSectionCount;
-      lightPatch.sections.reserve(
-          static_cast<std::size_t>(maxLightSec - minLightSec + 1));
-      auto extractLayer = [](const LightSectionSnapshot *sec,
-                             LightLayer layer,
-                             std::optional<std::array<std::uint8_t, 2048>> &out) {
-        if (!sec)
-          return;
-        const auto &ref = sec->layers[static_cast<std::size_t>(layer)];
-        if (ref.isUniform() && ref.uniformValue() != 0) {
-          const std::uint8_t byte = static_cast<std::uint8_t>(
-              ref.uniformValue() | (ref.uniformValue() << 4));
-          out.emplace().fill(byte);
-        } else if (ref.isMixed() && ref.shared()) {
-          auto &arr = out.emplace();
-          for (std::size_t i = 0; i < 2048; ++i)
-            arr[i] = ref.shared()->bytes[i].load(std::memory_order_relaxed);
+  if (needTerrainSave) {
+    editPatch = chunk.retainedPatch;
+    if (!chunk.pendingEdits.empty())
+      editPatch = makeEditPatch(chunk.pendingEdits, chunk.retainedPatch);
+
+    const std::int64_t snapshotTime = world_.gameTime();
+    chunk.lastObservedGameTime = snapshotTime;
+    const ChunkTickSnapshot tickSnapshot =
+        world_.snapshotChunkTicks(position.x, position.z);
+    payload.edits = editPatch;
+    payload.blockEntities =
+        world_.snapshotChunkBlockEntities(position.x, position.z);
+    World::ItemEntitySnapshotResult itemSnapshot =
+        world_.snapshotChunkItemEntities(position.x, position.z);
+    if (itemSnapshot.hasUnsupported) {
+      noteDynamicBlocker(position, std::move(itemSnapshot.detail));
+      return false;
+    }
+    if (!entityStore_ && !itemSnapshot.records.empty()) {
+      noteDynamicBlocker(position, "entity store is unavailable");
+      return false;
+    }
+    if (!itemSnapshot.records.empty() || chunk.entitySlotPresent) {
+      if (!itemSnapshot.records.empty())
+        chunk.entitySlotPresent = true;
+      payload.entityRecords = std::move(itemSnapshot.records);
+    }
+    ChunkLifecycleController::ChunkTickSaveData tickSave;
+    tickSave.snapshotTime = snapshotTime;
+    tickSave.ticks.blockTicks.emplace();
+    tickSave.ticks.fluidTicks.emplace();
+    tickSave.ticks.blockTicks->reserve(tickSnapshot.blockTicks.size());
+    for (const ScheduledTick &tick : tickSnapshot.blockTicks) {
+      tickSave.ticks.blockTicks->push_back(
+          {tick.block.str(), tick.pos.x, tick.pos.y, tick.pos.z,
+           savedDelay(tick.trigger, snapshotTime), tick.priority});
+    }
+    tickSave.ticks.fluidTicks->reserve(tickSnapshot.fluidTicks.size());
+    for (const auto &[tick, fluid] : tickSnapshot.fluidTicks) {
+      tickSave.ticks.fluidTicks->push_back(
+          {fluid.str(), tick.pos.x, tick.pos.y, tick.pos.z,
+           savedDelay(tick.trigger, snapshotTime), tick.priority});
+    }
+    payload.ticks = std::move(tickSave);
+
+    if (LightService *light = world_.lightService()) {
+      world_.flushPendingLightCells();
+      const World::Chunk *worldChunk = world_.chunkAt(position.x, position.z);
+      const std::uint64_t requiredGen =
+          worldChunk ? worldChunk->requiredLightGeneration : 0;
+      const LightService::ChunkStatus lstatus =
+          light->chunkStatus(position.x, position.z);
+      const auto blockSnap =
+          light->latestLayerChunk(LightLayer::Block, position.x, position.z);
+      const bool skyEnabled = blockSnap ? blockSnap->skyLightEnabled : true;
+      const auto skySnap =
+          skyEnabled
+              ? light->latestLayerChunk(LightLayer::Sky, position.x, position.z)
+              : nullptr;
+      const std::uint64_t satisfiedGen =
+          skyEnabled
+              ? std::min(lstatus.publishedBlockGeneration,
+                         lstatus.publishedSkyGeneration)
+              : lstatus.publishedBlockGeneration;
+      const bool lightReady =
+          worldChunk && lstatus.loaded && !lstatus.pending &&
+          lstatus.complete &&
+          lstatus.lifecycleEpoch == worldChunk->lightLifecycleEpoch &&
+          satisfiedGen >= requiredGen && blockSnap &&
+          blockSnap->lifecycleEpoch == worldChunk->lightLifecycleEpoch &&
+          (!skyEnabled ||
+           (skySnap &&
+            skySnap->lifecycleEpoch == worldChunk->lightLifecycleEpoch));
+      terrain::ChunkLightPatch lightPatch;
+      if (lightReady) {
+        lightPatch.isLightOn = true;
+        const int minLightSec = blockSnap->minLightSectionY();
+        const int maxLightSec =
+            blockSnap->minBlockSectionY + blockSnap->blockSectionCount;
+        lightPatch.sections.reserve(
+            static_cast<std::size_t>(maxLightSec - minLightSec + 1));
+        auto extractLayer = [](const LightSectionSnapshot *sec,
+                               LightLayer layer,
+                               std::optional<std::array<std::uint8_t, 2048>> &out) {
+          if (!sec)
+            return;
+          const auto &ref = sec->layers[static_cast<std::size_t>(layer)];
+          if (ref.isUniform() && ref.uniformValue() != 0) {
+            const std::uint8_t byte = static_cast<std::uint8_t>(
+                ref.uniformValue() | (ref.uniformValue() << 4));
+            out.emplace().fill(byte);
+          } else if (ref.isMixed() && ref.shared()) {
+            auto &arr = out.emplace();
+            for (std::size_t i = 0; i < 2048; ++i)
+              arr[i] = ref.shared()->bytes[i].load(std::memory_order_relaxed);
+          }
+        };
+        for (int secY = minLightSec; secY <= maxLightSec; ++secY) {
+          terrain::SectionLightPatch secPatch;
+          secPatch.y = static_cast<std::int8_t>(secY);
+          extractLayer(blockSnap->section(secY), LightLayer::Block,
+                       secPatch.blockLight);
+          if (skyEnabled && skySnap)
+            extractLayer(skySnap->section(secY), LightLayer::Sky,
+                         secPatch.skyLight);
+          lightPatch.sections.push_back(std::move(secPatch));
         }
-      };
-      for (int secY = minLightSec; secY <= maxLightSec; ++secY) {
-        terrain::SectionLightPatch secPatch;
-        secPatch.y = static_cast<std::int8_t>(secY);
-        extractLayer(blockSnap->section(secY), LightLayer::Block,
-                     secPatch.blockLight);
-        if (skyEnabled && skySnap)
-          extractLayer(skySnap->section(secY), LightLayer::Sky,
-                       secPatch.skyLight);
-        lightPatch.sections.push_back(std::move(secPatch));
+        chunk.savedBlockLightRevision = blockSnap->revision;
+        chunk.savedSkyLightRevision = skySnap ? skySnap->revision : 0;
+        chunk.initialLightBaselineRecorded = true;
+        chunk.needsLightSave = false;
+        pendingLightSave_.erase(position);
+        payload.light = std::move(lightPatch);
+      } else if (!chunk.initialLightComplete) {
+        lightPatch.isLightOn = false;
+        chunk.needsLightSave = true;
+        pendingLightSave_.insert(position);
+        payload.light = std::move(lightPatch);
       }
-      chunk.savedBlockLightRevision = blockSnap->revision;
-      chunk.savedSkyLightRevision = skySnap ? skySnap->revision : 0;
-      chunk.initialLightBaselineRecorded = true;
-      chunk.needsLightSave = false;
-      pendingLightSave_.erase(position);
-      payload.light = std::move(lightPatch);
-    } else if (!chunk.initialLightComplete) {
-      lightPatch.isLightOn = false;
-      chunk.needsLightSave = true;
-      pendingLightSave_.insert(position);
-      payload.light = std::move(lightPatch);
+    }
+  }
+
+  std::uint64_t poiRevision = 0;
+  if (needPoiSave) {
+    poiRevision = poiCol ? poiCol->revision : chunk.poiDirtyRevision;
+    if (poiCol) {
+      payload.poiBytes = encodePoiChunk(
+          position.x, position.z, world_.pois().minSectionY(),
+          world_.pois().sectionCount(), *poiCol);
+    } else {
+      const PoiChunkColumn emptyCol;
+      payload.poiBytes = encodePoiChunk(
+          position.x, position.z, world_.pois().minSectionY(),
+          world_.pois().sectionCount(), emptyCol);
     }
   }
 
@@ -1092,9 +1189,16 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
     errors_[position] = "snapshot version was rejected by lifecycle owner";
     return false;
   }
-  chunk.retainedPatch = std::move(editPatch);
-  chunk.inFlightPatch = chunk.retainedPatch;
-  chunk.pendingEdits.clear();
+  if (needTerrainSave) {
+    chunk.retainedPatch = std::move(editPatch);
+    chunk.inFlightPatch = chunk.retainedPatch;
+    chunk.pendingEdits.clear();
+    chunk.inFlightTerrainVersion = snapshotVersion;
+  }
+  if (needPoiSave) {
+    chunk.inFlightPoiVersion = snapshotVersion;
+    chunk.inFlightPoiRevision = poiRevision;
+  }
   chunk.inFlightVersion = snapshotVersion;
   savingInFlight_.insert(position);
   errors_.erase(position);

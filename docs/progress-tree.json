@@ -2406,20 +2406,22 @@
                 "id": "mechanics.tickets_and_storage.poi_mca_mount",
                 "nameZh": "poi/*.mca 异步加载、对账与写回挂载",
                 "nameEn": "Async poi/*.mca Load, Reconcile & Save Mount",
-                "status": "incomplete",
-                "summaryZh": "poi.cpp 已提供 poi/r.x.z.mca 编解码，但 WorldChunkManager 当前在挂载区块时直接由区段扫描内存重建 POI，尚未通过 ChunkLifecycleController 异步读写 poi/*.mca。",
-                "summaryEn": "Although poi.cpp implements the poi/r.x.z.mca region codec, WorldChunkManager currently reconciles in-memory POI from terrain sections and has not mounted async poi/*.mca load/save.",
-                "evidenceZh": "residency_persistence.cpp:594-596 明确标有 // TODO: load/reconcile/save poi/r.x.z.mca asynchronously。",
-                "evidenceEn": "residency_persistence.cpp:594-596 carries explicit // TODO: load/reconcile/save poi/r.x.z.mca asynchronously.",
+                "status": "done",
+                "summaryZh": "已通过 ChunkLifecycleController 与 WorldChunkManager 挂载异步 poi/r.x.z.mca 读写：I/O 线程解码、主线程按 Valid 标记与区块方块对账（保留 freeTickets）、独立 POI 脏版本追踪并在卸载/自动保存/关闭时异步写回（支持 Overworld/Nether/End 多维路径）。",
+                "summaryEn": "Mounted async poi/r.x.z.mca load, terrain reconciliation (preserving freeTickets on Valid=true sections and scanning missing/Valid=false sections), separate POI dirty revision tracking, and async save across Overworld/Nether/End via ChunkLifecycleController and WorldChunkManager.",
+                "evidenceZh": "已通过 poi_tests 新增 4 项异步持久化/对账/多维测试及全量 103/103 CTest 回归。",
+                "evidenceEn": "Verified by 4 new async POI persistence/reconciliation/multi-dimension integration tests in poi_tests and full 103/103 CTest pass.",
                 "codeRefs": [
-                  "src/world/level/chunk_manager/residency_persistence.cpp",
+                  "include/tuff/world/level/poi.hpp",
                   "src/world/level/poi.cpp",
-                  "docs/compatibility.md"
+                  "src/world/level/chunk_lifecycle.cpp",
+                  "src/world/level/chunk_manager/residency_persistence.cpp",
+                  "tests/poi_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               },
@@ -2447,9 +2449,9 @@
             ],
             "status": "incomplete",
             "counts": {
-              "done": 2,
+              "done": 3,
               "untested": 0,
-              "incomplete": 2,
+              "incomplete": 1,
               "total": 4
             }
           },
@@ -2958,18 +2960,18 @@
         ],
         "status": "incomplete",
         "counts": {
-          "done": 28,
+          "done": 29,
           "untested": 1,
-          "incomplete": 8,
+          "incomplete": 7,
           "total": 37
         }
       }
     ],
     "status": "incomplete",
     "counts": {
-      "done": 83,
+      "done": 84,
       "untested": 4,
-      "incomplete": 23,
+      "incomplete": 22,
       "total": 110
     }
   },

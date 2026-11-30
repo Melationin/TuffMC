@@ -467,6 +467,410 @@ void testWorldIntegrationAndDimensionIsolation(
   assert(overworld.pois().getType(PoiPos{6, 68, 5}) == PoiTypeId::Meeting);
 }
 
+std::vector<std::uint8_t> makeEditableChunkNbt(int chunkX, int chunkZ,
+                                               int minSecY = -4,
+                                               int secCount = 24) {
+  nbt::RootTag root;
+  root.value.type = 10;
+  root.value.compound["DataVersion"] = makeIntTag(4786);
+  root.value.compound["xPos"] = makeIntTag(chunkX);
+  root.value.compound["zPos"] = makeIntTag(chunkZ);
+  root.value.compound["Status"] = makeStringTag("minecraft:full");
+  root.value.compound["isLightOn"] = makeByteTag(1);
+
+  nbt::Tag sections;
+  sections.type = 9;
+  sections.listElementType = 10;
+  for (int i = 0; i < secCount; ++i) {
+    nbt::Tag airEntry;
+    airEntry.type = 10;
+    airEntry.compound["Name"] = makeStringTag("minecraft:air");
+    nbt::Tag palette;
+    palette.type = 9;
+    palette.listElementType = 10;
+    palette.list.push_back(std::move(airEntry));
+
+    nbt::Tag blockStates;
+    blockStates.type = 10;
+    blockStates.compound["palette"] = std::move(palette);
+
+    nbt::Tag section;
+    section.type = 10;
+    section.compound["Y"] = makeByteTag(static_cast<std::int8_t>(minSecY + i));
+    section.compound["block_states"] = std::move(blockStates);
+    sections.list.push_back(std::move(section));
+  }
+  root.value.compound["sections"] = std::move(sections);
+  return nbt::writeRoot(root);
+}
+
+bool waitForChunkLoaded(WorldChunkManager &mgr, const World &world, int cx,
+                        int cz) {
+  for (int i = 0; i < 1000; ++i) {
+    mgr.pump();
+    if (world.isChunkLoaded(cx, cz))
+      return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return world.isChunkLoaded(cx, cz);
+}
+
+bool waitForChunkEvicted(WorldChunkManager &mgr, const World &world, int cx,
+                         int cz) {
+  for (int i = 0; i < 1000; ++i) {
+    mgr.pump();
+    if (!world.isChunkLoaded(cx, cz) && !mgr.isManaged(ChunkTicketPos{cx, cz}))
+      return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return !world.isChunkLoaded(cx, cz) && !mgr.isManaged(ChunkTicketPos{cx, cz});
+}
+
+void testAsyncPoiMcaPersistenceAndTicketPreservation(
+    const std::filesystem::path &dir) {
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const auto regionDir = dir / "region";
+  const auto poiDir = dir / "poi";
+  std::filesystem::create_directories(regionDir, ec);
+  assert(region::writeChunkNbt(regionDir, 0, 0, makeEditableChunkNbt(0, 0))
+             .wrote);
+  assert(!std::filesystem::exists(poiDir));
+
+  const Pos bedPos{4, 64, 5};
+  const Pos lecternPos{6, 64, 5};
+  const Pos portalPos{8, 64, 5};
+
+  // Phase 1: Load chunk, place bed/workstation/portal, claim tickets, unload -> writes poi/r.0.0.mca.
+  {
+    World world(-64, 320);
+    WorldChunkManager mgr(world, regionDir, 2);
+    (void)mgr.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(mgr, world, 0, 0));
+
+    const BlockState bedHead = stateWithProp(Blocks::RED_BED, "part", "head");
+    assert(mgr.setBlock(bedPos, bedHead, 2));
+    assert(mgr.setBlock(lecternPos, Blocks::LECTERN.defaultState(), 2));
+    assert(mgr.setBlock(portalPos, Blocks::NETHER_PORTAL.defaultState(), 2));
+
+    assert(world.pois().getType({bedPos.x, bedPos.y, bedPos.z}) ==
+           PoiTypeId::Home);
+    assert(world.pois().getType({lecternPos.x, lecternPos.y, lecternPos.z}) ==
+           PoiTypeId::Librarian);
+    assert(world.pois().getType({portalPos.x, portalPos.y, portalPos.z}) ==
+           PoiTypeId::NetherPortal);
+    assert(world.pois().acquireTicket({bedPos.x, bedPos.y, bedPos.z}));
+    assert(world.pois().acquireTicket({lecternPos.x, lecternPos.y, lecternPos.z}));
+    assert(world.pois().freeTickets({bedPos.x, bedPos.y, bedPos.z}) == 0);
+    assert(world.pois().freeTickets({lecternPos.x, lecternPos.y, lecternPos.z}) ==
+           0);
+
+    (void)mgr.setForced(ChunkTicketPos{0, 0}, false);
+    assert(waitForChunkEvicted(mgr, world, 0, 0));
+    assert(mgr.close().complete);
+  }
+
+  // Verify real poi/r.0.0.mca was created with Valid=true and claimed freeTickets==0.
+  assert(std::filesystem::is_regular_file(poiDir / "r.0.0.mca"));
+  const DecodedPoiChunk onDisk = loadPoiChunkFromRegion(poiDir, 0, 0, -4, 19);
+  assert(onDisk.status == DecodedPoiChunk::Status::Ok);
+  assert(onDisk.sections.size() == 1);
+  assert(onDisk.sections[0].sectionY == 4);
+  assert(onDisk.sections[0].valid);
+  assert(onDisk.sections[0].entries.size() == 3);
+
+  // Phase 2: Fresh World + WorldChunkManager reloads asynchronously and preserves freeTickets==0.
+  {
+    World world2(-64, 320);
+    WorldChunkManager mgr2(world2, regionDir, 2);
+    (void)mgr2.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(mgr2, world2, 0, 0));
+
+    assert(world2.pois().getType({bedPos.x, bedPos.y, bedPos.z}) ==
+           PoiTypeId::Home);
+    assert(world2.pois().freeTickets({bedPos.x, bedPos.y, bedPos.z}) == 0);
+    assert(world2.pois().getType({lecternPos.x, lecternPos.y, lecternPos.z}) ==
+           PoiTypeId::Librarian);
+    assert(world2.pois().freeTickets({lecternPos.x, lecternPos.y, lecternPos.z}) ==
+           0);
+    assert(world2.pois().getType({portalPos.x, portalPos.y, portalPos.z}) ==
+           PoiTypeId::NetherPortal);
+    // Clean reload of Valid=true sections must not mark POI dirty.
+    assert(!world2.pois().hasDirtyChunks());
+    assert(mgr2.close().complete);
+  }
+
+  std::filesystem::remove_all(dir, ec);
+}
+
+void testTicketOnlyMutationSavesAndSurvivesReload(
+    const std::filesystem::path &dir) {
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const auto regionDir = dir / "region";
+  const auto poiDir = dir / "poi";
+  std::filesystem::create_directories(regionDir, ec);
+  assert(region::writeChunkNbt(regionDir, 0, 0, makeEditableChunkNbt(0, 0))
+             .wrote);
+
+  const Pos composterPos{3, 64, 3};
+  const Pos bellPos{7, 64, 7};
+
+  // Seed chunk with composter & bell, save cleanly with full free tickets.
+  {
+    World seed(-64, 320);
+    WorldChunkManager mgr(seed, regionDir, 2);
+    (void)mgr.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(mgr, seed, 0, 0));
+    assert(mgr.setBlock(composterPos, Blocks::COMPOSTER.defaultState(), 2));
+    assert(mgr.setBlock(bellPos, Blocks::BELL.defaultState(), 2));
+    assert(mgr.close().complete);
+  }
+
+  // Reload and perform ticket-only mutations (NO block edits!), then unload.
+  {
+    World world(-64, 320);
+    WorldChunkManager mgr(world, regionDir, 2);
+    (void)mgr.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(mgr, world, 0, 0));
+
+    assert(world.pois().freeTickets({composterPos.x, composterPos.y,
+                                     composterPos.z}) == 1);
+    assert(world.pois().freeTickets({bellPos.x, bellPos.y, bellPos.z}) == 32);
+
+    const auto taken = world.pois().take(
+        PoiPos{composterPos.x, composterPos.y, composterPos.z}, 4,
+        poiTypeMask(PoiTypeId::Farmer));
+    assert(taken.has_value());
+    assert((*taken == PoiPos{composterPos.x, composterPos.y, composterPos.z}));
+    assert(world.pois().acquireTicket({bellPos.x, bellPos.y, bellPos.z}));
+    assert(world.pois().acquireTicket({bellPos.x, bellPos.y, bellPos.z}));
+    assert(world.pois().releaseTicket({bellPos.x, bellPos.y, bellPos.z}));
+    assert(world.pois().freeTickets({bellPos.x, bellPos.y, bellPos.z}) == 31);
+
+    (void)mgr.setForced(ChunkTicketPos{0, 0}, false);
+    assert(waitForChunkEvicted(mgr, world, 0, 0));
+    assert(mgr.close().complete);
+  }
+
+  // Reload and verify ticket-only mutations survived on disk, then release on close().
+  {
+    World world2(-64, 320);
+    WorldChunkManager mgr2(world2, regionDir, 2);
+    (void)mgr2.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(mgr2, world2, 0, 0));
+
+    assert(world2.pois().freeTickets({composterPos.x, composterPos.y,
+                                      composterPos.z}) == 0);
+    assert(world2.pois().freeTickets({bellPos.x, bellPos.y, bellPos.z}) == 31);
+
+    // Release ticket without block edit and persist via close() shutdown path.
+    assert(world2.pois().releaseTicket(
+        {composterPos.x, composterPos.y, composterPos.z}));
+    assert(mgr2.close().complete);
+  }
+
+  // Final reload confirms releaseTicket persisted through close().
+  {
+    World world3(-64, 320);
+    WorldChunkManager mgr3(world3, regionDir, 2);
+    (void)mgr3.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(mgr3, world3, 0, 0));
+    assert(world3.pois().freeTickets({composterPos.x, composterPos.y,
+                                      composterPos.z}) == 1);
+    assert(world3.pois().freeTickets({bellPos.x, bellPos.y, bellPos.z}) == 31);
+    assert(mgr3.close().complete);
+  }
+
+  std::filesystem::remove_all(dir, ec);
+}
+
+void testValidFalseReconciliationOnAsyncLoad(
+    const std::filesystem::path &dir) {
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const auto regionDir = dir / "region";
+  const auto poiDir = dir / "poi";
+  std::filesystem::create_directories(regionDir, ec);
+  assert(region::writeChunkNbt(regionDir, 0, 0, makeEditableChunkNbt(0, 0))
+             .wrote);
+
+  const Pos composterPos{4, 64, 3};
+  const Pos bellPos{5, 64, 3};
+  const Pos staleLodestone{8, 64, 8};
+  const Pos stalePortal{2, 82, 2};
+
+  // Seed terrain with composter + bell (no lodestone, no portal).
+  {
+    World seed(-64, 320);
+    WorldChunkManager mgr(seed, regionDir, 2);
+    (void)mgr.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(mgr, seed, 0, 0));
+    assert(mgr.setBlock(composterPos, Blocks::COMPOSTER.defaultState(), 2));
+    assert(mgr.setBlock(bellPos, Blocks::BELL.defaultState(), 2));
+    assert(mgr.close().complete);
+  }
+
+  // Overwrite poi/r.0.0.mca with Valid=false sections:
+  // - Section 4 (y=64..79): bell with freeTickets=25, stale lodestone, missing composter.
+  // - Section 5 (y=80..95): stale nether_portal in an all-air terrain section.
+  {
+    PoiStorage bad(-64, 320);
+    assert(bad.addWithTickets({bellPos.x, bellPos.y, bellPos.z},
+                              PoiTypeId::Meeting, 25));
+    assert(bad.add({staleLodestone.x, staleLodestone.y, staleLodestone.z},
+                   PoiTypeId::Lodestone));
+    assert(bad.add({stalePortal.x, stalePortal.y, stalePortal.z},
+                   PoiTypeId::NetherPortal));
+    const PoiChunkColumn *col = bad.findColumn(0, 0);
+    assert(col != nullptr);
+    const std::vector<std::uint8_t> encoded = encodePoiChunk(0, 0, -4, 24, *col);
+    nbt::RootTag root = nbt::parseRoot(encoded);
+    nbt::Tag &secs = root.value.compound.at("Sections");
+    for (auto &[key, secTag] : secs.compound) {
+      (void)key;
+      secTag.compound["Valid"] = makeByteTag(0);
+    }
+    const std::vector<std::uint8_t> invalidBytes = nbt::writeRoot(root);
+    assert(region::writeChunkNbt(poiDir, 0, 0, invalidBytes).wrote);
+  }
+
+  // Async load must reconcile Valid=false against terrain blocks and write back Valid=true.
+  {
+    World world(-64, 320);
+    WorldChunkManager mgr(world, regionDir, 2);
+    (void)mgr.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(mgr, world, 0, 0));
+
+    assert(world.pois().getType({composterPos.x, composterPos.y,
+                                 composterPos.z}) == PoiTypeId::Farmer);
+    assert(world.pois().freeTickets({composterPos.x, composterPos.y,
+                                     composterPos.z}) == 1);
+    assert(world.pois().getType({bellPos.x, bellPos.y, bellPos.z}) ==
+           PoiTypeId::Meeting);
+    assert(world.pois().freeTickets({bellPos.x, bellPos.y, bellPos.z}) == 25);
+    assert(!world.pois().exists({staleLodestone.x, staleLodestone.y,
+                                 staleLodestone.z}));
+    assert(!world.pois().exists({stalePortal.x, stalePortal.y, stalePortal.z}));
+    assert(world.pois().isSectionValid(0, 0, (64 - (-64)) >> 4));
+    assert(world.pois().isSectionValid(0, 0, (80 - (-64)) >> 4));
+
+    (void)mgr.setForced(ChunkTicketPos{0, 0}, false);
+    assert(waitForChunkEvicted(mgr, world, 0, 0));
+    assert(mgr.close().complete);
+  }
+
+  const DecodedPoiChunk healed = loadPoiChunkFromRegion(poiDir, 0, 0, -4, 19);
+  assert(healed.status == DecodedPoiChunk::Status::Ok);
+  assert(healed.sections.size() == 1);
+  assert(healed.sections[0].sectionY == 4);
+  assert(healed.sections[0].valid);
+  assert(healed.sections[0].entries.size() == 2);
+
+  // Confirm healed Valid=true file preserves bell freeTickets=25 & discovered composter.
+  {
+    World verify(-64, 320);
+    verify.pois().applyDecodedChunk(0, 0, healed);
+    assert(verify.pois().freeTickets({bellPos.x, bellPos.y, bellPos.z}) == 25);
+    assert(verify.pois().getType({composterPos.x, composterPos.y,
+                                  composterPos.z}) == PoiTypeId::Farmer);
+    assert(!verify.pois().exists({staleLodestone.x, staleLodestone.y,
+                                  staleLodestone.z}));
+    assert(!verify.pois().exists({stalePortal.x, stalePortal.y, stalePortal.z}));
+  }
+
+  std::filesystem::remove_all(dir, ec);
+}
+
+void testMultiDimensionAndMissingPoiDirInteraction(
+    const std::filesystem::path &dir) {
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+
+  const auto owRegion = dir / "region";
+  const auto netherRegion = dir / "DIM-1" / "region";
+  const auto endRegion = dir / "DIM1" / "region";
+  std::filesystem::create_directories(owRegion, ec);
+  std::filesystem::create_directories(netherRegion, ec);
+  std::filesystem::create_directories(endRegion, ec);
+
+  assert(region::writeChunkNbt(owRegion, 0, 0,
+                               makeEditableChunkNbt(0, 0, -4, 24))
+             .wrote);
+  assert(region::writeChunkNbt(netherRegion, 0, 0,
+                               makeEditableChunkNbt(0, 0, 0, 8))
+             .wrote);
+  assert(region::writeChunkNbt(endRegion, 0, 0,
+                               makeEditableChunkNbt(0, 0, 0, 16))
+             .wrote);
+
+  // 1. Loading & unloading an Overworld chunk with no POIs when poi/ doesn't exist
+  // succeeds cleanly without creating a spurious poi/ directory.
+  {
+    World ow(-64, 320);
+    WorldChunkManager owMgr(ow, owRegion, 2);
+    (void)owMgr.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(owMgr, ow, 0, 0));
+    assert(ow.pois().chunkCount() == 0);
+    assert(owMgr.close().complete);
+    assert(!std::filesystem::exists(dir / "poi"));
+  }
+
+  // 2. Nether (minY=0, maxY=128 -> DIM-1/poi) and End (minY=0, maxY=256 -> DIM1/poi)
+  // persist independent poi/r.0.0.mca files matching their dimension height bounds.
+  const Pos netherPortalPos{2, 64, 2};
+  const Pos endLodestonePos{9, 70, 9};
+  {
+    World nether(netherDimensionType(), 10000, "minecraft:the_nether");
+    WorldChunkManager netherMgr(nether, netherRegion, 2);
+    (void)netherMgr.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(netherMgr, nether, 0, 0));
+    assert(netherMgr.setBlock(netherPortalPos,
+                              Blocks::NETHER_PORTAL.defaultState(), 2));
+    assert(netherMgr.close().complete);
+
+    World end(endDimensionType(), 10000, "minecraft:the_end");
+    WorldChunkManager endMgr(end, endRegion, 2);
+    (void)endMgr.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(endMgr, end, 0, 0));
+    assert(endMgr.setBlock(endLodestonePos, Blocks::LODESTONE.defaultState(),
+                           2));
+    assert(endMgr.close().complete);
+  }
+
+  assert(std::filesystem::is_regular_file(dir / "DIM-1" / "poi" / "r.0.0.mca"));
+  assert(std::filesystem::is_regular_file(dir / "DIM1" / "poi" / "r.0.0.mca"));
+
+  {
+    World nether2(netherDimensionType(), 10000, "minecraft:the_nether");
+    WorldChunkManager netherMgr2(nether2, netherRegion, 2);
+    (void)netherMgr2.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(netherMgr2, nether2, 0, 0));
+    assert(nether2.pois().getType(
+               {netherPortalPos.x, netherPortalPos.y, netherPortalPos.z}) ==
+           PoiTypeId::NetherPortal);
+    assert(netherMgr2.close().complete);
+
+    // Also test store-based constructor with explicit poiStore.
+    World end2(endDimensionType(), 10000, "minecraft:the_end");
+    auto endTerrainStore = std::make_shared<RegionFileStore>(endRegion);
+    auto endEntityStore =
+        std::make_shared<RegionEntityStore>(dir / "DIM1" / "entities");
+    auto endPoiStore = std::make_shared<RegionFileStore>(dir / "DIM1" / "poi");
+    WorldChunkManager endMgr2(end2, endTerrainStore, 2, 10,
+                              EntityChunkDataProbe{}, endEntityStore, {},
+                              endPoiStore);
+    (void)endMgr2.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(endMgr2, end2, 0, 0));
+    assert(end2.pois().getType(
+               {endLodestonePos.x, endLodestonePos.y, endLodestonePos.z}) ==
+           PoiTypeId::Lodestone);
+    assert(endMgr2.close().complete);
+  }
+
+  std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -481,6 +885,10 @@ int main(int argc, char **argv) {
   testFindClosestPortalSemantics();
   testRegionCodecAndValidZeroReconciliation(scratch);
   testWorldIntegrationAndDimensionIsolation(scratch / "managed");
+  testAsyncPoiMcaPersistenceAndTicketPreservation(scratch / "async-persist");
+  testTicketOnlyMutationSavesAndSurvivesReload(scratch / "ticket-only");
+  testValidFalseReconciliationOnAsyncLoad(scratch / "reconcile-valid-false");
+  testMultiDimensionAndMissingPoiDirInteraction(scratch / "multi-dim");
 
   std::cout << "poi tests passed\n";
   return 0;

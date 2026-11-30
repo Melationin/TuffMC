@@ -434,7 +434,8 @@ bool World::installManagedChunk(
     std::span<const std::shared_ptr<PistonMovingBlockEntity>> pistons,
     std::span<const std::shared_ptr<Entity>> itemEntities,
     std::span<const std::shared_ptr<Entity>> tntEntities,
-    std::span<const nbt::Tag> blockEntityTags) {
+    std::span<const nbt::Tag> blockEntityTags,
+    const std::optional<DecodedPoiChunk> &decodedPoi) {
   if (!chunk)
     return false;
   const std::uint64_t key = chunkKey(x, z);
@@ -538,8 +539,15 @@ bool World::installManagedChunk(
       if (status.loaded && status.lifecycleEpoch != 0)
         chunk->lightLifecycleEpoch = status.lifecycleEpoch;
     }
-    reconcilePoiFromChunk(x, z, *chunk);
+    if (poiStorage_) {
+      poiStorage_->removeChunk(x, z);
+      if (decodedPoi.has_value())
+        poiStorage_->applyDecodedChunk(x, z, *decodedPoi);
+    }
+    reconcilePoiFromChunk(x, z, *chunk, /*markDirtyOnChange=*/true);
   } catch (...) {
+    if (poiStorage_)
+      poiStorage_->removeChunk(x, z);
     std::vector<std::shared_ptr<Entity>> insertedEntities;
     insertedEntities.reserve(itemEntities.size() + tntEntities.size());
     insertedEntities.insert(insertedEntities.end(), itemEntities.begin(),
@@ -1273,12 +1281,17 @@ World::snapshotChunkBlockEntities(int chunkX, int chunkZ) const {
   }
   return result;
 }
-void World::reconcilePoiFromChunk(int cx, int cz, const Chunk &chunk) {
+void World::reconcilePoiFromChunk(int cx, int cz, const Chunk &chunk,
+                                  bool markDirtyOnChange) {
   if (!poiStorage_)
     return;
   const int count = sectionCount();
   std::vector<std::pair<std::uint16_t, PoiTypeId>> found;
   for (int si = 0; si < count; ++si) {
+    // 26.1 PoiSection.refresh：从 poi/*.mca 加载且已标记 Valid=true 的区段保持原记录
+    // （含村民认领后的 freeTickets）不变，不重新扫描覆盖。
+    if (poiStorage_->isSectionValid(cx, cz, si))
+      continue;
     const Section &sec = chunk.sections[static_cast<std::size_t>(si)];
     if (!sec.storage) {
       const PoiTypeId singlePoi = fastPoiTypeForState(sec.single);
@@ -1290,7 +1303,8 @@ void World::reconcilePoiFromChunk(int cx, int cz, const Chunk &chunk) {
       for (int i = 0; i < kLightVolume; ++i)
         found[static_cast<std::size_t>(i)] = {
             static_cast<std::uint16_t>(i), singlePoi};
-      poiStorage_->reconcileSectionFromScan(cx, cz, si, found, false);
+      poiStorage_->reconcileSectionFromScan(cx, cz, si, found,
+                                            markDirtyOnChange);
       continue;
     }
 
@@ -1319,7 +1333,8 @@ void World::reconcilePoiFromChunk(int cx, int cz, const Chunk &chunk) {
     if (!hasAnyPoi) {
       poiStorage_->markSectionValidEmpty(cx, cz, si);
     } else {
-      poiStorage_->reconcileSectionFromScan(cx, cz, si, found, false);
+      poiStorage_->reconcileSectionFromScan(cx, cz, si, found,
+                                            markDirtyOnChange);
     }
   }
 }

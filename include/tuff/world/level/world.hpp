@@ -852,7 +852,8 @@ private:
   void removeRandomTickingChunk(Chunk &chunk);
   void updateChunkRandomTickMask(Chunk &chunk, std::uint64_t key,
                                  int sectionIdx, bool sectionTicking);
-  void reconcilePoiFromChunk(int cx, int cz, const Chunk &chunk);
+  void reconcilePoiFromChunk(int cx, int cz, const Chunk &chunk,
+                             bool markDirtyOnChange = false);
   void tickChunks();
   void tickRandomTickingChunks();
   // S-4：DistanceManager.getNaturalSpawnChunkCount 的零分配版本（复用 keys）。
@@ -947,7 +948,8 @@ private:
       std::span<const std::shared_ptr<PistonMovingBlockEntity>> pistons = {},
       std::span<const std::shared_ptr<Entity>> itemEntities = {},
       std::span<const std::shared_ptr<Entity>> tntEntities = {},
-      std::span<const nbt::Tag> blockEntityTags = {});
+      std::span<const nbt::Tag> blockEntityTags = {},
+      const std::optional<DecodedPoiChunk> &decodedPoi = std::nullopt);
   bool installManagedChunk(
       int x, int z, Chunk &&chunk,
       const std::vector<ScheduledTick> &blockTicks,
@@ -955,10 +957,11 @@ private:
       std::span<const std::shared_ptr<PistonMovingBlockEntity>> pistons = {},
       std::span<const std::shared_ptr<Entity>> itemEntities = {},
       std::span<const std::shared_ptr<Entity>> tntEntities = {},
-      std::span<const nbt::Tag> blockEntityTags = {}) {
+      std::span<const nbt::Tag> blockEntityTags = {},
+      const std::optional<DecodedPoiChunk> &decodedPoi = std::nullopt) {
     return installManagedChunk(
         x, z, std::make_shared<Chunk>(std::move(chunk)), blockTicks, fluidTicks,
-        pistons, itemEntities, tntEntities, blockEntityTags);
+        pistons, itemEntities, tntEntities, blockEntityTags, decodedPoi);
   }
   bool removeManagedChunk(int x, int z, std::string &error,
                           bool allowTransientDrop = false);

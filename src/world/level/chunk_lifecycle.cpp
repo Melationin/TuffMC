@@ -379,8 +379,13 @@ private:
 public:
   Impl(std::shared_ptr<RawChunkStore> store,
        std::shared_ptr<RawEntityStore> entityStore,
+       std::shared_ptr<RawChunkStore> poiStore,
+       int minSectionY,
+       int maxSectionYInclusive,
        ChunkResidentCallbacks callbacks)
       : store_(std::move(store)), entityStore_(std::move(entityStore)),
+        poiStore_(std::move(poiStore)), minSectionY_(minSectionY),
+        maxSectionYInclusive_(maxSectionYInclusive),
         callbacks_(std::move(callbacks)),
         hasGenerator_(static_cast<bool>(callbacks_.requestGeneration)) {
     if (!store_)
@@ -536,6 +541,8 @@ public:
     command.blockEntities = std::move(payload.blockEntities);
     command.entityRecords = std::move(payload.entityRecords);
     command.light = std::move(payload.light);
+    command.poiBytes = std::move(payload.poiBytes);
+    command.writeTerrain = payload.writeTerrain;
     if (!enqueue(std::move(command)))
       return false;
     ++entry.inFlightSaves;
@@ -767,6 +774,8 @@ private:
     std::optional<std::vector<nbt::Tag>> blockEntities;
     std::optional<std::vector<entity_codec::EntityRecord>> entityRecords;
     std::optional<terrain::ChunkLightPatch> light;
+    std::optional<std::vector<std::uint8_t>> poiBytes;
+    bool writeTerrain = true;
 
     static Command load(const ChunkTicketPos &position, std::uint64_t epoch) {
       Command result;
@@ -1149,6 +1158,23 @@ private:
         return;
       }
     }
+    std::optional<DecodedPoiChunk> poiData;
+    bool poiSlotPresent = false;
+    if (poiStore_) {
+      StoreReadResult poiRaw;
+      try {
+        poiRaw = poiStore_->readChunk(command.position);
+      } catch (const std::exception &) {
+        poiRaw.status = StoreReadStatus::Io;
+      }
+      if (poiRaw.status == StoreReadStatus::Found) {
+        poiSlotPresent = true;
+        DecodedPoiChunk decodedPoi =
+            decodePoiChunk(poiRaw.nbt, minSectionY_, maxSectionYInclusive_);
+        if (decodedPoi.status == DecodedPoiChunk::Status::Ok)
+          poiData = std::move(decodedPoi);
+      }
+    }
     templates_[command.position] =
         WorkerTemplate{command.epoch, std::move(decoded.root)};
     Result result;
@@ -1179,6 +1205,8 @@ private:
     result.loaded.blockEntityError = std::move(decoded.blockEntityError);
     result.loaded.entityRecords = std::move(entityRecords);
     result.loaded.entitySlotPresent = entitySlotPresent;
+    result.loaded.poiData = std::move(poiData);
+    result.loaded.poiSlotPresent = poiSlotPresent;
     result.loaded.entities = std::move(decoded.entities);
     result.loaded.structuresTag = std::move(decoded.structuresTag);
     post(std::move(result));
@@ -1289,125 +1317,141 @@ private:
     StoreWriteResult write;
     std::optional<std::vector<std::uint8_t>> entityBytes;
     try {
-      if (command.edits && !command.edits->empty()) {
-        terrain::PatchResult patch =
-            terrain::patchBlockStatesCompact(found->second.root,
-                                             *command.edits);
-        if (!patch.edited && !patch.error.empty()) {
-          Result result;
-          result.kind = ResultKind::SaveDone;
-          result.position = command.position;
-          result.epoch = command.epoch;
-          result.dirtyVersion = command.dirtyVersion;
-          result.detail = std::move(patch.error);
-          post(std::move(result));
-          return;
-        }
-      }
-      if (command.blockEntities) {
-        std::string blockEntityError;
-        if (!terrain::patchBlockEntities(
-                found->second.root, *command.blockEntities,
-                blockEntityError)) {
-          Result result;
-          result.kind = ResultKind::SaveDone;
-          result.position = command.position;
-          result.epoch = command.epoch;
-          result.dirtyVersion = command.dirtyVersion;
-          result.detail = std::move(blockEntityError);
-          post(std::move(result));
-          return;
-        }
-      } else if (command.movingPistons) {
-        std::string blockEntityError;
-        if (!terrain::patchMovingPistonEntities(
-                found->second.root, *command.movingPistons,
-                blockEntityError)) {
-          Result result;
-          result.kind = ResultKind::SaveDone;
-          result.position = command.position;
-          result.epoch = command.epoch;
-          result.dirtyVersion = command.dirtyVersion;
-          result.detail = std::move(blockEntityError);
-          post(std::move(result));
-          return;
-        }
-      }
-      if (command.ticks) {
-        std::string tickError;
-        if (!terrain::patchChunkTicks(found->second.root,
-                                      command.ticks->ticks, tickError)) {
-          Result result;
-          result.kind = ResultKind::SaveDone;
-          result.position = command.position;
-          result.epoch = command.epoch;
-          result.dirtyVersion = command.dirtyVersion;
-          result.detail = std::move(tickError);
-          post(std::move(result));
-          return;
-        }
-      }
-      if (command.light) {
-        std::string lightError;
-        if (!terrain::patchChunkLight(found->second.root, *command.light,
-                                      lightError)) {
-          Result result;
-          result.kind = ResultKind::SaveDone;
-          result.position = command.position;
-          result.epoch = command.epoch;
-          result.dirtyVersion = command.dirtyVersion;
-          result.detail = std::move(lightError);
-          post(std::move(result));
-          return;
-        }
-      }
-
-      if (command.entityRecords && entityStore_) {
-        nbt::RootTag *entityRoot = nullptr;
-        auto existingEntity = entityTemplates_.find(command.position);
-        nbt::RootTag freshEntity;
-        if (existingEntity != entityTemplates_.end() &&
-            existingEntity->second.epoch == command.epoch) {
-          entityRoot = &existingEntity->second.root;
-        } else {
-          freshEntity = entity_codec::emptyEntityRoot(
-              command.position.x, command.position.z);
-          entityRoot = &freshEntity;
-        }
-        std::string entityError;
-        if (!entity_codec::patchEntitySequence(*entityRoot,
-                                               *command.entityRecords,
-                                               entityError)) {
-          Result result;
-          result.kind = ResultKind::SaveDone;
-          result.position = command.position;
-          result.epoch = command.epoch;
-          result.dirtyVersion = command.dirtyVersion;
-          result.detail = std::move(entityError);
-          post(std::move(result));
-          return;
-        }
-        entityBytes = entity_codec::encodeEntityChunk(*entityRoot);
-        if (existingEntity == entityTemplates_.end() ||
-            existingEntity->second.epoch != command.epoch)
-          entityTemplates_[command.position] =
-              WorkerEntityTemplate{command.epoch, std::move(freshEntity)};
-      }
-
-      std::vector<std::uint8_t> bytes =
-          terrain::encodeChunkNbt(found->second.root);
       const int timestamp = static_cast<int>(std::time(nullptr));
-      write = store_->writeChunk(command.position, bytes, timestamp);
-      if (write.wrote && entityBytes) {
-        StoreWriteResult entityWrite = entityStore_->writeEntities(
-            command.position, *entityBytes, timestamp);
+      if (command.writeTerrain) {
+        if (command.edits && !command.edits->empty()) {
+          terrain::PatchResult patch =
+              terrain::patchBlockStatesCompact(found->second.root,
+                                               *command.edits);
+          if (!patch.edited && !patch.error.empty()) {
+            Result result;
+            result.kind = ResultKind::SaveDone;
+            result.position = command.position;
+            result.epoch = command.epoch;
+            result.dirtyVersion = command.dirtyVersion;
+            result.detail = std::move(patch.error);
+            post(std::move(result));
+            return;
+          }
+        }
+        if (command.blockEntities) {
+          std::string blockEntityError;
+          if (!terrain::patchBlockEntities(
+                  found->second.root, *command.blockEntities,
+                  blockEntityError)) {
+            Result result;
+            result.kind = ResultKind::SaveDone;
+            result.position = command.position;
+            result.epoch = command.epoch;
+            result.dirtyVersion = command.dirtyVersion;
+            result.detail = std::move(blockEntityError);
+            post(std::move(result));
+            return;
+          }
+        } else if (command.movingPistons) {
+          std::string blockEntityError;
+          if (!terrain::patchMovingPistonEntities(
+                  found->second.root, *command.movingPistons,
+                  blockEntityError)) {
+            Result result;
+            result.kind = ResultKind::SaveDone;
+            result.position = command.position;
+            result.epoch = command.epoch;
+            result.dirtyVersion = command.dirtyVersion;
+            result.detail = std::move(blockEntityError);
+            post(std::move(result));
+            return;
+          }
+        }
+        if (command.ticks) {
+          std::string tickError;
+          if (!terrain::patchChunkTicks(found->second.root,
+                                        command.ticks->ticks, tickError)) {
+            Result result;
+            result.kind = ResultKind::SaveDone;
+            result.position = command.position;
+            result.epoch = command.epoch;
+            result.dirtyVersion = command.dirtyVersion;
+            result.detail = std::move(tickError);
+            post(std::move(result));
+            return;
+          }
+        }
+        if (command.light) {
+          std::string lightError;
+          if (!terrain::patchChunkLight(found->second.root, *command.light,
+                                        lightError)) {
+            Result result;
+            result.kind = ResultKind::SaveDone;
+            result.position = command.position;
+            result.epoch = command.epoch;
+            result.dirtyVersion = command.dirtyVersion;
+            result.detail = std::move(lightError);
+            post(std::move(result));
+            return;
+          }
+        }
+
+        if (command.entityRecords && entityStore_) {
+          nbt::RootTag *entityRoot = nullptr;
+          auto existingEntity = entityTemplates_.find(command.position);
+          nbt::RootTag freshEntity;
+          if (existingEntity != entityTemplates_.end() &&
+              existingEntity->second.epoch == command.epoch) {
+            entityRoot = &existingEntity->second.root;
+          } else {
+            freshEntity = entity_codec::emptyEntityRoot(
+                command.position.x, command.position.z);
+            entityRoot = &freshEntity;
+          }
+          std::string entityError;
+          if (!entity_codec::patchEntitySequence(*entityRoot,
+                                                 *command.entityRecords,
+                                                 entityError)) {
+            Result result;
+            result.kind = ResultKind::SaveDone;
+            result.position = command.position;
+            result.epoch = command.epoch;
+            result.dirtyVersion = command.dirtyVersion;
+            result.detail = std::move(entityError);
+            post(std::move(result));
+            return;
+          }
+          entityBytes = entity_codec::encodeEntityChunk(*entityRoot);
+          if (existingEntity == entityTemplates_.end() ||
+              existingEntity->second.epoch != command.epoch)
+            entityTemplates_[command.position] =
+                WorkerEntityTemplate{command.epoch, std::move(freshEntity)};
+        }
+
+        std::vector<std::uint8_t> bytes =
+            terrain::encodeChunkNbt(found->second.root);
+        write = store_->writeChunk(command.position, bytes, timestamp);
+        if (write.wrote && entityBytes) {
+          StoreWriteResult entityWrite = entityStore_->writeEntities(
+              command.position, *entityBytes, timestamp);
+          write.cleanupPending =
+              write.cleanupPending || entityWrite.cleanupPending;
+          if (!entityWrite.wrote) {
+            write.wrote = false;
+            write.detail = entityWrite.detail.empty()
+                               ? "entity region write failed"
+                               : std::move(entityWrite.detail);
+          }
+        }
+      } else {
+        write.wrote = true;
+      }
+      if (write.wrote && command.poiBytes && poiStore_) {
+        StoreWriteResult poiWrite =
+            poiStore_->writeChunk(command.position, *command.poiBytes, timestamp);
         write.cleanupPending =
-            write.cleanupPending || entityWrite.cleanupPending;
-        if (!entityWrite.wrote) {
+            write.cleanupPending || poiWrite.cleanupPending;
+        if (!poiWrite.wrote) {
           write.wrote = false;
-          write.detail = entityWrite.detail.empty()
-                             ? "entity region write failed"
-                             : std::move(entityWrite.detail);
+          write.detail = poiWrite.detail.empty()
+                             ? "poi region write failed"
+                             : std::move(poiWrite.detail);
         }
       }
     } catch (const std::exception &error) {
@@ -1446,6 +1490,7 @@ private:
       entries_.erase(position);
       return;
     }
+    entry.resident = true;
     bool installed = false;
     try {
       installed = callbacks_.install &&
@@ -1454,6 +1499,8 @@ private:
       entry.status.detail = error.what();
     }
     if (!installed) {
+      entry.resident = false;
+      entry.status.dirtyVersion = 0;
       entry.status.state = ChunkResidencyState::Failed;
       entry.status.failure = ChunkLoadFailure::InstallRejected;
       if (entry.status.detail.empty())
@@ -1461,7 +1508,6 @@ private:
       enqueue(Command::drop(position, entry.status.epoch));
       return;
     }
-    entry.resident = true;
     entry.status.state = ChunkResidencyState::Resident;
     entry.status.failure = ChunkLoadFailure::None;
     entry.status.detail.clear();
@@ -1552,6 +1598,9 @@ private:
 
   std::shared_ptr<RawChunkStore> store_;
   std::shared_ptr<RawEntityStore> entityStore_;
+  std::shared_ptr<RawChunkStore> poiStore_;
+  int minSectionY_ = -4;
+  int maxSectionYInclusive_ = 19;
   ChunkResidentCallbacks callbacks_;
 
   mutable std::mutex commandMutex_;
@@ -1581,18 +1630,26 @@ private:
 };
 
 ChunkLifecycleController::ChunkLifecycleController(
-    std::filesystem::path regionDirectory, ChunkResidentCallbacks callbacks) {
+    std::filesystem::path regionDirectory, ChunkResidentCallbacks callbacks,
+    int minSectionY, int maxSectionYInclusive) {
   const auto entityDirectory = regionDirectory.parent_path() / "entities";
+  const auto poiDirectory = regionDirectory.parent_path() / "poi";
   impl_ = std::make_unique<Impl>(
       std::make_shared<RegionFileStore>(std::move(regionDirectory)),
       std::make_shared<RegionEntityStore>(entityDirectory),
+      std::make_shared<RegionFileStore>(poiDirectory),
+      minSectionY, maxSectionYInclusive,
       std::move(callbacks));
 }
 
 ChunkLifecycleController::ChunkLifecycleController(
     std::shared_ptr<RawChunkStore> store, ChunkResidentCallbacks callbacks,
-    std::shared_ptr<RawEntityStore> entityStore)
+    std::shared_ptr<RawEntityStore> entityStore,
+    std::shared_ptr<RawChunkStore> poiStore,
+    int minSectionY, int maxSectionYInclusive)
     : impl_(std::make_unique<Impl>(std::move(store), std::move(entityStore),
+                                   std::move(poiStore), minSectionY,
+                                   maxSectionYInclusive,
                                    std::move(callbacks))) {}
 
 ChunkLifecycleController::~ChunkLifecycleController() = default;

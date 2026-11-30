@@ -176,6 +176,8 @@ struct LifecycleLoadedChunk {
   std::string blockEntityError;
   std::vector<entity_codec::EntityRecord> entityRecords;
   bool entitySlotPresent = false;
+  std::optional<DecodedPoiChunk> poiData;
+  bool poiSlotPresent = false;
   // 由世界生成产出的区块（promoteProtoChunkToLoaded）标记为 true：管理器据此在安装后
   // 把区块纳入待落盘状态，使专用 I/O 线程把这次生成真正写回 Anvil。
   bool generated = false;
@@ -241,11 +243,16 @@ struct ChunkLifecycleStatus {
 class ChunkLifecycleController {
 public:
   ChunkLifecycleController(std::filesystem::path regionDirectory,
-                           ChunkResidentCallbacks callbacks);
+                           ChunkResidentCallbacks callbacks,
+                           int minSectionY = -4,
+                           int maxSectionYInclusive = 19);
   ChunkLifecycleController(
       std::shared_ptr<RawChunkStore> store,
       ChunkResidentCallbacks callbacks,
-      std::shared_ptr<RawEntityStore> entityStore = {});
+      std::shared_ptr<RawEntityStore> entityStore = {},
+      std::shared_ptr<RawChunkStore> poiStore = nullptr,
+      int minSectionY = -4,
+      int maxSectionYInclusive = 19);
   ~ChunkLifecycleController();
 
   ChunkLifecycleController(const ChunkLifecycleController &) = delete;
@@ -285,6 +292,10 @@ public:
     // `nullopt` 保留现有的 `isLightOn` 与区段光照半字节数组；
     // 有值时原子替换 `isLightOn` 与 `BlockLight`/`SkyLight` 数组。
     std::optional<terrain::ChunkLightPatch> light;
+    // `nullopt` 保持 poi 存储槽位不动；有值时将编码后的 poi/r.x.z.mca NBT 写入 poiStore_。
+    std::optional<std::vector<std::uint8_t>> poiBytes;
+    // 为 false 时表示本次仅刷写附属存储（例如仅 POI 票据变更），跳过地形重编码与写盘。
+    bool writeTerrain = true;
   };
 
   // `snapshotVersion` 精确标识本次请求所对应的快照版本（未必等于当前最新脏版本号）。

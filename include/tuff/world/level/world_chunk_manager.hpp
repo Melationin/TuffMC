@@ -138,12 +138,14 @@ public:
                     int viewDistance = 3, int simulationDistance = 10,
                     EntityChunkDataProbe entityProbe = {},
                     std::shared_ptr<RawEntityStore> entityStore = {},
-                    std::shared_ptr<worldgen::ChunkGenerator> generator = {});
+                    std::shared_ptr<worldgen::ChunkGenerator> generator = {},
+                    std::shared_ptr<RawChunkStore> poiStore = nullptr);
   WorldChunkManager(World &world, std::shared_ptr<RawChunkStore> store,
                     int viewDistance = 3, int simulationDistance = 10,
                     EntityChunkDataProbe entityProbe = {},
                     std::shared_ptr<RawEntityStore> entityStore = {},
-                    std::shared_ptr<worldgen::ChunkGenerator> generator = {});
+                    std::shared_ptr<worldgen::ChunkGenerator> generator = {},
+                    std::shared_ptr<RawChunkStore> poiStore = nullptr);
   ~WorldChunkManager() noexcept;
 
   WorldChunkManager(const WorldChunkManager &) = delete;
@@ -293,6 +295,14 @@ private:
     std::uint64_t dirtyVersion = 0;
     std::uint64_t inFlightVersion = 0;
     std::uint64_t failedVersion = 0;
+    std::uint64_t terrainDirtyVersion = 0;
+    std::uint64_t savedTerrainVersion = 0;
+    std::uint64_t inFlightTerrainVersion = 0;
+    bool poiSlotPresent = false;
+    bool poiDirty = false;
+    std::uint64_t poiDirtyRevision = 0;
+    std::uint64_t inFlightPoiVersion = 0;
+    std::uint64_t inFlightPoiRevision = 0;
     std::int64_t lastObservedGameTime = 0;
     std::int64_t transientEventRetryTime = 0;
     bool transientEventRetryScheduled = false;
@@ -327,8 +337,11 @@ private:
   void recordTickMutation(Pos pos);
   void recordPistonMutation(Pos pos);
   void recordBlockEntityMutation(Pos pos);
+  void recordPoiMutation(int chunkX, int chunkZ);
   void recordLightPublished(int chunkX, int chunkZ);
   void processLightSaveCompletions();
+  void finishInFlightSave(const ChunkTicketPos &position, ManagedChunk &chunk,
+                          bool succeeded);
 
   // 对齐原版 26.1 PersistentEntitySectionManager：仅按实体位置变更标脏涉及区块，
   // 不做跨区块保存顺序阻塞，各区块独立快照并在卸载/关服时统一 flush。
@@ -390,6 +403,7 @@ private:
   TicketSourceManager tickets_;
   std::shared_ptr<RawChunkStore> terrainStore_;
   std::shared_ptr<RawEntityStore> entityStore_;
+  std::shared_ptr<RawChunkStore> poiStore_;
   std::unique_ptr<ChunkLifecycleController> controller_;
   std::map<ChunkTicketPos, ManagedChunk> managed_;
   // 由驻留代际共享的单调生命周期令牌。不按坐标保留历史标记；失败的安装仅在

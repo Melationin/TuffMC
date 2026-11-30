@@ -298,3 +298,20 @@
   - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**。
 - 明确没做：
   - 部分未支持实体生成点（如 `OceanMonument` 远古守卫者、`WoodlandMansion` 卫道士/唤魔者/悦灵、`EndCity` 潜影贝/展示框鞘翅）保留明确 `// TODO`；未运行真实 26.1 JVM 服务端同种子整图逐格差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」。
+
+---
+
+### 2026-11-30 — `poi/*.mca` 异步加载、对账与写回挂载
+
+- 范围：通过 `ChunkLifecycleController` 与 `WorldChunkManager` 挂载 `poi/r.x.z.mca` 异步读取、地形一致性对账与脏写回（解决 `residency_persistence.cpp` 遗留 TODO），支持多维度路径与纯票据变更写回。
+- 源码依据（只读 26.1 Java 源码）：`world/entity/ai/village/poi/PoiManager.java`、`world/level/chunk/storage/SectionStorage.java`、`server/level/ChunkMap.java`。
+- 关键改动：
+  - `include/tuff/world/level/poi.hpp`、`src/world/level/poi.cpp`：新增单调递增 `PoiChunkColumn::revision` 与 `PoiStorage::setDirtyObserver`，覆盖区段 `Valid=false -> true` 切换与 `acquireTicket`/`releaseTicket` 脏标。
+  - `include/tuff/world/level/chunk_lifecycle.hpp`、`src/world/level/chunk_lifecycle.cpp`：自动挂载 `<regionDir>/../poi`（或外部注入 `poiStore`），I/O 线程异步加载并 `decodePoiChunk`（缺失/损坏安全回退对账），`ChunkSavePayload` 增加 `poiBytes` 与 `writeTerrain` 标志避免纯 POI 写回重压地形区块。
+  - `include/tuff/world/level/world.hpp`、`src/world/level/chunk_storage.cpp`：`installManagedChunk` 接收可选 `decodedPoi`，优先恢复持久化 `freeTickets`，仅对缺失或 `Valid=false` 区段执行 `reconcilePoiFromChunk`。
+  - `include/tuff/world/level/world_chunk_manager.hpp`、`src/world/level/chunk_manager/{lifecycle,residency_persistence}.cpp`：分离地形与 POI 脏/在途版本追踪（写回期间并发修改不丢脏标），移除 TODO。
+  - `tests/poi_tests.cpp`：新增 4 项异步持久化/票据保留/`Valid=false` 对账/多维路径集成测试；同步更新 `docs/progress-tree.json`（已完成 83 → 84 / 110）、`README.md` 与 `docs/compatibility.md`。
+- 构建与验证：
+  - `cmake --build build --parallel`：0 错误、0 新增警告。
+  - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**（22.93s）。
+- 明确没做：村庄 `DistanceTracker`（0..6 区段追踪）保留原 `poi.hpp` TODO；未运行真实 26.1 JVM 服务端差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」。

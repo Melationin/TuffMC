@@ -219,6 +219,7 @@ struct PoiChunkColumn {
   std::array<std::uint32_t, kPoiTypeCount> sectionMasksByType{};
   std::array<std::unique_ptr<PoiSection>, kPoiSectionCapacity> sections{};
   bool dirty = false;
+  std::uint64_t revision = 0;
 
   std::uint32_t candidateSections(std::uint32_t queryTypeMask) const noexcept;
 };
@@ -300,6 +301,10 @@ public:
                              const std::function<bool(PoiTypeId, PoiPos)> &filter = {});
 
   // 用于 poi/r.x.z.mca 持久化的脏区块追踪
+  using DirtyObserver = std::function<void(int chunkX, int chunkZ)>;
+  void setDirtyObserver(DirtyObserver observer) {
+    dirtyObserver_ = std::move(observer);
+  }
   bool hasDirtyChunks() const noexcept;
   std::vector<std::pair<int, int>> dirtyChunks() const;
   void clearChunkDirty(int chunkX, int chunkZ) noexcept;
@@ -391,6 +396,7 @@ private:
   }
 
   PoiChunkColumn &getOrCreateColumn(int chunkX, int chunkZ);
+  void markColumnDirty(int chunkX, int chunkZ, PoiChunkColumn &col);
   void refreshColumnSectionMasks(PoiChunkColumn &col, int sectionIndex);
   PoiSection &getOrCreateSection(PoiChunkColumn &col, int sectionIndex,
                                  bool markValid = true);
@@ -403,6 +409,7 @@ private:
   int maxY_ = 320;
   int sectionCount_ = 24;
   FlatHashMap<std::uint64_t, PoiChunkColumn, ChunkKeyHash> columns_;
+  DirtyObserver dirtyObserver_;
   mutable std::vector<QueuedSection> scratchSections_;
   mutable std::vector<PoiMatch> scratchMatches_;
 };
