@@ -3,7 +3,12 @@
 /// @brief 26.1 原版配方注册表与合成/熔炼匹配（`assets/recipe26_1/`）。
 ///
 /// 源码对照：`net.minecraft.world.item.crafting.{RecipeManager,ShapedRecipe,
-/// ShapelessRecipe,TransmuteRecipe,ImbueRecipe,RepairItemRecipe,AbstractCookingRecipe}`。
+/// ShapelessRecipe,TransmuteRecipe,ImbueRecipe,RepairItemRecipe,
+/// AbstractCookingRecipe,CampfireCookingRecipe,StonecutterRecipe,
+/// SmithingTransformRecipe,SmithingTrimRecipe,DyeRecipe,DecoratedPotRecipe,
+/// BannerDuplicateRecipe,BookCloningRecipe,FireworkRocketRecipe,
+/// FireworkStarRecipe,FireworkStarFadeRecipe,MapExtendingRecipe,
+/// ShieldDecorationRecipe}`。
 
 #include "tuff/world/entity/entity_data.hpp"
 
@@ -24,9 +29,22 @@ enum class RecipeKind : std::uint8_t {
   CraftingTransmute,
   CraftingImbue,
   CraftingRepairItem,
+  CraftingDye,
+  CraftingDecoratedPot,
+  CraftingSpecialBannerDuplicate,
+  CraftingSpecialBookCloning,
+  CraftingSpecialFireworkRocket,
+  CraftingSpecialFireworkStar,
+  CraftingSpecialFireworkStarFade,
+  CraftingSpecialMapExtending,
+  CraftingSpecialShieldDecoration,
   Smelting,
   Blasting,
   Smoking,
+  CampfireCooking,
+  Stonecutting,
+  SmithingTransform,
+  SmithingTrim,
 };
 
 struct RecipeIngredient {
@@ -52,6 +70,27 @@ struct CraftingRecipe {
   bool addMaterialCountToResult = false;
   RecipeIngredient imbueSource;
   RecipeIngredient imbueMaterial;
+  // CraftingDye / CraftingSpecialFireworkStarFade / CraftingSpecialShieldDecoration
+  RecipeIngredient targetIngredient;
+  // CraftingDye / CraftingSpecialFireworkStar / CraftingSpecialFireworkStarFade
+  RecipeIngredient dyeIngredient;
+  // CraftingDecoratedPot
+  RecipeIngredient potBack;
+  RecipeIngredient potLeft;
+  RecipeIngredient potRight;
+  RecipeIngredient potFront;
+  // CraftingSpecialBannerDuplicate / CraftingSpecialShieldDecoration
+  RecipeIngredient bannerIngredient;
+  // CraftingSpecialBookCloning / CraftingSpecialMapExtending
+  int minAllowedGeneration = 0;
+  int maxAllowedGeneration = 1;
+  // CraftingSpecialFireworkRocket / CraftingSpecialFireworkStar
+  RecipeIngredient shellIngredient;
+  RecipeIngredient fuelIngredient;
+  RecipeIngredient starIngredient;
+  RecipeIngredient trailIngredient;
+  RecipeIngredient twinkleIngredient;
+  std::map<std::string, RecipeIngredient> fireworkShapes;
   ItemStack result;
 };
 
@@ -64,10 +103,33 @@ struct CookingRecipe {
   int cookingTime = 200;
 };
 
+struct StonecutterRecipe {
+  std::string id;
+  RecipeIngredient ingredient;
+  ItemStack result;
+};
+
+struct SmithingRecipe {
+  std::string id;
+  RecipeKind kind = RecipeKind::SmithingTransform;
+  std::optional<RecipeIngredient> templateIngredient;
+  RecipeIngredient baseIngredient;
+  std::optional<RecipeIngredient> additionIngredient;
+  ItemStack result;
+  std::string pattern; // Used by SmithingTrim
+};
+
 struct CraftingRecipeMatch {
   std::string recipeId;
   ItemStack result;
   bool repairSpecial = false;
+  RecipeKind kind = RecipeKind::CraftingShaped;
+};
+
+struct SmithingRecipeMatch {
+  std::string recipeId;
+  RecipeKind kind = RecipeKind::SmithingTransform;
+  ItemStack result;
 };
 
 class RecipeRegistry {
@@ -95,9 +157,19 @@ public:
                                     const ItemStack &input) const;
   float cookingRecipeExperience(std::string_view recipeId) const;
 
+  std::vector<const StonecutterRecipe *>
+  matchStonecutting(const ItemStack &input) const;
+
+  std::optional<SmithingRecipeMatch>
+  matchSmithing(const ItemStack &templateSlot, const ItemStack &baseSlot,
+                const ItemStack &additionSlot) const;
+
   static std::vector<ItemStack>
   remainingItemsForCrafting(std::span<const ItemStack> slots,
                             bool repairSpecial = false);
+  static std::vector<ItemStack>
+  remainingItemsForCrafting(std::span<const ItemStack> slots,
+                            const CraftingRecipeMatch &match);
 
   std::size_t craftingRecipeCount() const noexcept {
     return craftingRecipes_.size();
@@ -105,12 +177,20 @@ public:
   std::size_t cookingRecipeCount() const noexcept {
     return cookingRecipes_.size();
   }
+  std::size_t stonecutterRecipeCount() const noexcept {
+    return stonecutterRecipes_.size();
+  }
+  std::size_t smithingRecipeCount() const noexcept {
+    return smithingRecipes_.size();
+  }
   bool hasRepairItemRecipe() const noexcept { return hasRepairItemRecipe_; }
   const Diagnostics &diagnostics() const noexcept { return diagnostics_; }
 
 private:
   std::vector<CraftingRecipe> craftingRecipes_;
   std::vector<CookingRecipe> cookingRecipes_;
+  std::vector<StonecutterRecipe> stonecutterRecipes_;
+  std::vector<SmithingRecipe> smithingRecipes_;
   bool hasRepairItemRecipe_ = false;
   Diagnostics diagnostics_;
 };

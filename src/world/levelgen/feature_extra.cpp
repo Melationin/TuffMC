@@ -46,6 +46,55 @@ inline bool setBlock(WorldGenRegion &region, Pos p, const BlockState &state,
   return regionSetBlockState(region, p.x, p.y, p.z, state, flags);
 }
 
+nbt::Tag makeIntTag(std::int32_t v) {
+  nbt::Tag t;
+  t.type = 3;
+  t.number = v;
+  return t;
+}
+
+nbt::Tag makeShortTag(std::int16_t v) {
+  nbt::Tag t;
+  t.type = 2;
+  t.number = v;
+  return t;
+}
+
+nbt::Tag makeLongTag(std::int64_t v) {
+  nbt::Tag t;
+  t.type = 4;
+  t.number = v;
+  return t;
+}
+
+nbt::Tag makeStringTag(std::string s) {
+  nbt::Tag t;
+  t.type = 8;
+  t.text = std::move(s);
+  return t;
+}
+
+void putCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
+  compound.type = 10;
+  compound.compoundOrder.push_back(key);
+  compound.compound.emplace(std::move(key), std::move(value));
+}
+
+// Matches `BlockPos.asLong(x, y, z)` in 26.1 Java (`BlockPos.java:112-117`).
+std::int64_t blockPosAsLong(Pos p) noexcept {
+  constexpr std::uint64_t kHorizontalMask = (1ULL << 26) - 1ULL;
+  constexpr std::uint64_t kYMask = (1ULL << 12) - 1ULL;
+  const std::uint64_t ux =
+      static_cast<std::uint64_t>(static_cast<std::int64_t>(p.x)) &
+      kHorizontalMask;
+  const std::uint64_t uy =
+      static_cast<std::uint64_t>(static_cast<std::int64_t>(p.y)) & kYMask;
+  const std::uint64_t uz =
+      static_cast<std::uint64_t>(static_cast<std::int64_t>(p.z)) &
+      kHorizontalMask;
+  return static_cast<std::int64_t>((ux << 38) | (uz << 12) | uy);
+}
+
 inline bool isOutsideBuildHeight(const WorldGenRegion &region, int y) noexcept {
   return y < region.minY() || y >= region.maxY();
 }
@@ -913,9 +962,18 @@ bool placeDesertWell(WorldGenRegion &region, RandomSource &rng, Pos origin) {
       origin, origin.relative(Direction::East), origin.relative(Direction::South),
       origin.relative(Direction::West), origin.relative(Direction::North)};
   auto placeSusSand = [&](Pos p) {
-    setBlock(region, p, Blocks::SUSPICIOUS_SAND.defaultState(), 3);
-    // TODO(G-3 Feature): `ProtoChunk`/`World` 尚未支持写入 `BrushableBlockEntity`
-    // 考古战利品表 (`minecraft:archaeology/desert_well`)。
+    if (!setBlock(region, p, Blocks::SUSPICIOUS_SAND.defaultState(), 3))
+      return;
+    nbt::Tag tag;
+    tag.type = 10;
+    putCompoundField(tag, "id", makeStringTag("minecraft:brushable_block"));
+    putCompoundField(tag, "x", makeIntTag(p.x));
+    putCompoundField(tag, "y", makeIntTag(p.y));
+    putCompoundField(tag, "z", makeIntTag(p.z));
+    putCompoundField(tag, "LootTable",
+                     makeStringTag("minecraft:archaeology/desert_well"));
+    putCompoundField(tag, "LootTableSeed", makeLongTag(blockPosAsLong(p)));
+    (void)region.addPendingBlockEntity(std::move(tag));
   };
   placeSusSand(posBelow(waterPositions[static_cast<std::size_t>(rng.nextInt(5))], 1));
   placeSusSand(posBelow(waterPositions[static_cast<std::size_t>(rng.nextInt(5))], 2));
@@ -2086,10 +2144,40 @@ bool placeMonsterRoom(WorldGenRegion &region, RandomSource &rng, Pos origin) {
     }
   }
 
+  static constexpr std::array<std::string_view, 4> kMonsterRoomMobs{
+      "minecraft:skeleton",
+      "minecraft:zombie",
+      "minecraft:zombie",
+      "minecraft:spider",
+  };
   safeSetMonsterRoom(origin, Blocks::SPAWNER.defaultState());
-  (void)rng.nextInt(4); // MOBS: [SKELETON, ZOMBIE, ZOMBIE, SPIDER]
-  // TODO(G-3 Feature): `ProtoChunk`/`World` 尚未支持写入 `SpawnerBlockEntity`
-  // 的刷怪笼实体类型 (`SpawnData` / `SpawnPotentials`)。
+  if (getBlock(region, origin).is(Blocks::SPAWNER)) {
+    const std::string_view mobId =
+        kMonsterRoomMobs[static_cast<std::size_t>(rng.nextInt(4))];
+    nbt::Tag entityTag;
+    entityTag.type = 10;
+    putCompoundField(entityTag, "id", makeStringTag(std::string(mobId)));
+
+    nbt::Tag spawnData;
+    spawnData.type = 10;
+    putCompoundField(spawnData, "entity", std::move(entityTag));
+
+    nbt::Tag spawnerTag;
+    spawnerTag.type = 10;
+    putCompoundField(spawnerTag, "id", makeStringTag("minecraft:mob_spawner"));
+    putCompoundField(spawnerTag, "x", makeIntTag(origin.x));
+    putCompoundField(spawnerTag, "y", makeIntTag(origin.y));
+    putCompoundField(spawnerTag, "z", makeIntTag(origin.z));
+    putCompoundField(spawnerTag, "Delay", makeShortTag(20));
+    putCompoundField(spawnerTag, "MinSpawnDelay", makeShortTag(200));
+    putCompoundField(spawnerTag, "MaxSpawnDelay", makeShortTag(800));
+    putCompoundField(spawnerTag, "SpawnCount", makeShortTag(4));
+    putCompoundField(spawnerTag, "MaxNearbyEntities", makeShortTag(6));
+    putCompoundField(spawnerTag, "RequiredPlayerRange", makeShortTag(16));
+    putCompoundField(spawnerTag, "SpawnRange", makeShortTag(4));
+    putCompoundField(spawnerTag, "SpawnData", std::move(spawnData));
+    (void)region.addPendingBlockEntity(std::move(spawnerTag));
+  }
   return true;
 }
 

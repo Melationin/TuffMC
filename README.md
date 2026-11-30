@@ -57,14 +57,14 @@
   - 完整 26.1 `BlockEvent`、60 项 `GameEvent` + `VibrationSystem` + 幽匿系列方块与方块实体（感测体、校频感测体、尖啸体、催发体、`SculkSpreader`、`WardenSpawnTracker`），以及通用 `LevelEvent`（全量 82 常量）、音效、实体音效与 12 类粒子载荷广播管线（已过官方 26.1 编码回读）
   - 按维度独立的无锁 SPSC 双光层异步光照引擎（`LightService`）与协议 775 初包/增量光照包
   - 加载票等级传播（Full=33 / BlockTicking=32 / EntityTicking=31）与异步 Anvil 持久化（`region/*.mca`、`entities/*.mca`、`poi/*.mca`、`level.dat`、`world_clocks.dat`、`game_rules.dat`、`chunks.dat`）
-  - 简单实体、载具骑乘、实体软挤压与 `maxEntityCramming`、65/88 种生物（含潜影贝、猪灵交易、村民日程）、寻路与 AI、自然刷怪，以及 1,506 种物品、1,085 张战利品表、配方、附魔、药水与统一 `NbtCodec<T>`
+  - 简单实体、载具骑乘、实体软挤压与 `maxEntityCramming`、65/88 种生物（含潜影贝、猪灵交易、村民日程）、寻路与 AI、自然刷怪，以及 1,506 种物品、1,085 张战利品表、全量 21 类 1,515 份配方（含切石/锻造/营火/全部特殊配方）、附魔、药水与统一 `NbtCodec<T>`
+  - 并行世界生成（`WorldGenScheduler`）：噪声/群系/地表/雕刻器/`SPAWN` 初始刷怪、全部 **16/16** 种原版 `StructureType` 及生成期方块实体（战利品箱/可刷方块/刷怪笼/蜂巢）
 - **完成但未经过充分测试**
   - `FlowingFluid` 流体传播/反应与实体流体推流（`updateFluidHeightAndDoFluidPushing` 已接入实体/物品/玩家刻，尚缺实体推流单测）
   - 多维度 `ServerWorldSet` 与下界传送门跨维传送（含未加载目标区块的按需同步加载建门）
   - 世界时钟与 10 条核心命令（含在线 `/gamerule` 修改与落盘）
   - 原生协议 775 服务端 `tuff_server`（离线登录、背压隔离写线程、区块/实体同步、箱子/工作台/熔炉系/附魔/酿造/交易菜单）
 - **未完成（尚不可直接用于生产）**
-  - 并行世界生成已覆盖噪声/群系/地表/雕刻器/`SPAWN` 初始刷怪与全部 **16/16** 种原版 `StructureType`（含村庄、试炼密室、古代城市、沙漠/丛林神殿、沼泽小屋、沉船、海底废墟、废弃传送门、废弃矿井、下界要塞、要塞、海底神殿、末地城、林地府邸等）；生成期刷怪笼/可刷方块/蜂巢方块实体与整图同种子真服差分待补
   - 49 种注册方块实体中 33 种已完成具体逻辑，16 种骨架方块实体（信标、潮涌核心、刷怪笼、试炼刷怪笼、宝库、合成器等）与 535 个长尾方块细节待补（见 [BLOCK_TODO.md](BLOCK_TODO.md)、[ITEM_TODO.md](ITEM_TODO.md)）
   - 服务端权威玩家碰撞/重力移动校验、爆炸对玩家击退、睡眠跳夜联动、末地传送门流程与 23 种未建模生物（含 `Warden`、末影龙、凋灵等 Boss）
   - Mojang 正版认证/加密/压缩、`HashedStack` 校验、通用 `DataFixer` 与原生插件 API

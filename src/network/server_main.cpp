@@ -615,6 +615,7 @@ int runServer(int argc, char **argv) {
     int entityCramCount = 100;
     bool explicitSpawn = false, explicitOffset = false;
     bool explicitViewDistance = false, explicitTicketViewDistance = false;
+    bool tickReportEnabled = true;
     bool consoleEnabled = true, fluidFixture = false, entityFixture = false,
          singlePlatform = false;
     LitematicOptions schematicOptions;
@@ -649,6 +650,10 @@ int runServer(int argc, char **argv) {
       }
       if (arg == "--no-console") {
         consoleEnabled = false;
+        continue;
+      }
+      if (arg == "--no-tick-report") {
+        tickReportEnabled = false;
         continue;
       }
       if (arg == "--no-network-limit") {
@@ -2067,7 +2072,7 @@ int runServer(int argc, char **argv) {
         // excluded.
         for (auto &c : connections)
           if (!c->dead) {
-            if (timingReport)
+            if (timingReport && tickReportEnabled)
               c->session.sendTickTime(timingReport->milliseconds, world.gameTime(), timingReport->ticks);
             writer.submit(c, c->session.takeOutputItems());
             if (c->session.closed())

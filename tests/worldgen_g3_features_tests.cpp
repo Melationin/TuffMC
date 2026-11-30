@@ -1,3 +1,5 @@
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/light/service.hpp"
 #include "tuff/world/levelgen/worldgen.hpp"
@@ -8,7 +10,11 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
+#include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -942,6 +948,208 @@ int main(int argc, char **argv) {
     ConfiguredFeature::TreeConfig directCfg;
     assert(directCfg.trunkPlacer == TrunkPlacerKind::Straight);
     assert(directCfg.foliagePlacer == FoliagePlacerKind::Blob);
+  }
+
+  // 9. Generation-time BlockEntity emission + ProtoChunk -> World promotion
+  {
+    auto blockPosAsLong = [](Pos p) -> std::int64_t {
+      constexpr std::uint64_t kHorizontalMask = (1ULL << 26) - 1ULL;
+      constexpr std::uint64_t kYMask = (1ULL << 12) - 1ULL;
+      const std::uint64_t ux =
+          static_cast<std::uint64_t>(static_cast<std::int64_t>(p.x)) &
+          kHorizontalMask;
+      const std::uint64_t uy =
+          static_cast<std::uint64_t>(static_cast<std::int64_t>(p.y)) & kYMask;
+      const std::uint64_t uz =
+          static_cast<std::uint64_t>(static_cast<std::int64_t>(p.z)) &
+          kHorizontalMask;
+      return static_cast<std::int64_t>((ux << 38) | (uz << 12) | uy);
+    };
+
+    auto runFeatureShared = [&](const char *cfId, Pos origin,
+                                std::int64_t rngSeed, auto &&setupFn) {
+      std::vector<std::shared_ptr<ProtoChunk>> chunks;
+      chunks.reserve(9);
+      for (int dz = -1; dz <= 1; ++dz) {
+        for (int dx = -1; dx <= 1; ++dx) {
+          auto pc = std::make_shared<ProtoChunk>(
+              ChunkTicketPos{dx, dz}, owGen.minY(), owGen.height());
+          pc->primeHeightmaps(ChunkStatus::features().heightmapsAfter());
+          pc->setPersistedStatus(ChunkStatusId::Carvers);
+          chunks.push_back(std::move(pc));
+        }
+      }
+      setupFn(chunks);
+      std::vector<BaseChunk *> grid(9, nullptr);
+      for (std::size_t i = 0; i < 9; ++i)
+        grid[i] = chunks[i].get();
+      const auto &step =
+          ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Features);
+      WorldGenRegion region(step, *chunks[4], grid, 1, kSeed);
+      const ConfiguredFeature *cf = reg.findConfiguredFeature(cfId);
+      assert(cf != nullptr);
+      XoroshiroRandomSource rng(rngSeed);
+      assert(cf->place(region, owGen, kSeed, rng, origin));
+      return chunks[4];
+    };
+
+    auto fillChunks = [](auto &chunks, int minY, int maxY,
+                         const BlockState &st) {
+      for (auto &pc : chunks) {
+        for (int lx = 0; lx < 16; ++lx) {
+          for (int lz = 0; lz < 16; ++lz) {
+            for (int y = minY; y <= maxY; ++y)
+              pc->setBlockState(lx, y, lz, st);
+          }
+        }
+      }
+    };
+
+    // 9a. DesertWell -> BrushableBlockEntity
+    {
+      auto center = runFeatureShared(
+          "minecraft:desert_well", Pos{8, 68, 8}, kSeed + 11,
+          [&](auto &chunks) {
+            fillChunks(chunks, 60, 63, Blocks::SAND.defaultState());
+          });
+      std::vector<std::pair<Pos, std::int64_t>> brushablePositions;
+      for (const nbt::Tag &tag : center->pendingBlockEntities()) {
+        const nbt::Tag *id = tag.get("id");
+        if (!id || id->type != 8 || id->text != "minecraft:brushable_block")
+          continue;
+        const Pos p{static_cast<int>(tag.get("x")->number),
+                    static_cast<int>(tag.get("y")->number),
+                    static_cast<int>(tag.get("z")->number)};
+        assert(center->getBlockState(p.x, p.y, p.z).is(Blocks::SUSPICIOUS_SAND));
+        const nbt::Tag *lt = tag.get("LootTable");
+        assert(lt && lt->type == 8 &&
+               lt->text == "minecraft:archaeology/desert_well");
+        const nbt::Tag *seedTag = tag.get("LootTableSeed");
+        assert(seedTag && seedTag->type == 4);
+        assert(seedTag->number == blockPosAsLong(p));
+        brushablePositions.emplace_back(p, seedTag->number);
+      }
+      assert(brushablePositions.size() == 2);
+
+      World world(owGen.minY(), owGen.minY() + owGen.height());
+      assert(world.installGeneratedProtoChunk(center));
+      for (const auto &[p, expectedSeed] : brushablePositions) {
+        assert(world.getBlock(p).is(Blocks::SUSPICIOUS_SAND));
+        auto be = world.getBlockEntity<BrushableBlockEntity>(p);
+        assert(be != nullptr);
+        assert(be->lootTable.has_value());
+        assert(*be->lootTable == "minecraft:archaeology/desert_well");
+        assert(be->lootTableSeed == expectedSeed);
+      }
+    }
+
+    // 9b. MonsterRoom -> SpawnerBlockEntity
+    {
+      auto isDungeonMob = [](std::string_view mobId) {
+        return mobId == "minecraft:zombie" || mobId == "minecraft:skeleton" ||
+               mobId == "minecraft:spider";
+      };
+      std::set<std::string> seenMobs;
+      for (int attempt = 0; attempt < 24; ++attempt) {
+        auto center = runFeatureShared(
+            "minecraft:monster_room", Pos{8, 30, 8}, kSeed + 200 + attempt,
+            [&](auto &chunks) {
+              fillChunks(chunks, 25, 36, Blocks::STONE.defaultState());
+              for (int dx = -4; dx <= -2; ++dx) {
+                chunks[4]->setBlockState(8 + dx, 30, 8,
+                                         Blocks::AIR.defaultState());
+                chunks[4]->setBlockState(8 + dx, 31, 8,
+                                         Blocks::AIR.defaultState());
+              }
+            });
+        std::string mobId;
+        for (const nbt::Tag &tag : center->pendingBlockEntities()) {
+          const nbt::Tag *id = tag.get("id");
+          if (!id || id->type != 8 || id->text != "minecraft:mob_spawner")
+            continue;
+          const Pos p{static_cast<int>(tag.get("x")->number),
+                      static_cast<int>(tag.get("y")->number),
+                      static_cast<int>(tag.get("z")->number)};
+          assert(p == (Pos{8, 30, 8}));
+          const nbt::Tag *sd = tag.get("SpawnData");
+          assert(sd && sd->type == 10);
+          const nbt::Tag *ent = sd->get("entity");
+          assert(ent && ent->type == 10);
+          const nbt::Tag *entId = ent->get("id");
+          assert(entId && entId->type == 8 && isDungeonMob(entId->text));
+          mobId = entId->text;
+        }
+        assert(!mobId.empty());
+        seenMobs.insert(mobId);
+
+        World world(owGen.minY(), owGen.minY() + owGen.height());
+        assert(world.installGeneratedProtoChunk(center));
+        assert(world.getBlock(Pos{8, 30, 8}).is(Blocks::SPAWNER));
+        auto be = world.getBlockEntity(Pos{8, 30, 8});
+        assert(be != nullptr && be->type == BlockEntityType::MobSpawner);
+        const nbt::Tag *sd = skeletonBlockEntityField(*be, "SpawnData");
+        assert(sd && sd->type == 10);
+        const nbt::Tag *ent = sd->get("entity");
+        assert(ent && ent->type == 10);
+        const nbt::Tag *entId = ent->get("id");
+        assert(entId && entId->type == 8 && entId->text == mobId);
+      }
+      assert(seenMobs.size() >= 2);
+    }
+
+    // 9c. Tree BeehiveDecorator -> BeehiveBlockEntity
+    {
+      auto center = runFeatureShared(
+          "minecraft:super_birch_bees", Pos{8, 64, 8}, kSeed + 300,
+          [&](auto &chunks) {
+            fillChunks(chunks, 48, 62, Blocks::STONE.defaultState());
+            fillChunks(chunks, 63, 63, Blocks::GRASS_BLOCK.defaultState());
+          });
+      std::optional<Pos> hivePos;
+      std::vector<std::int32_t> expectedTicks;
+      for (const nbt::Tag &tag : center->pendingBlockEntities()) {
+        const nbt::Tag *id = tag.get("id");
+        if (!id || id->type != 8 || id->text != "minecraft:beehive")
+          continue;
+        const Pos p{static_cast<int>(tag.get("x")->number),
+                    static_cast<int>(tag.get("y")->number),
+                    static_cast<int>(tag.get("z")->number)};
+        const BlockState st = center->getBlockState(p.x, p.y, p.z);
+        assert(st.is(Blocks::BEE_NEST));
+        assert(st.getView("facing") == "south");
+        const nbt::Tag *bees = tag.get("bees");
+        assert(bees && bees->type == 9);
+        assert(bees->list.size() >= 2 && bees->list.size() <= 3);
+        for (const nbt::Tag &occ : bees->list) {
+          assert(occ.type == 10);
+          const nbt::Tag *ed = occ.get("entity_data");
+          assert(ed && ed->type == 10);
+          const nbt::Tag *eid = ed->get("id");
+          assert(eid && eid->type == 8 && eid->text == "minecraft:bee");
+          const nbt::Tag *ticks = occ.get("ticks_in_hive");
+          assert(ticks && ticks->type == 3 && ticks->number >= 0 &&
+                 ticks->number <= 598);
+          const nbt::Tag *minTicks = occ.get("min_ticks_in_hive");
+          assert(minTicks && minTicks->type == 3 && minTicks->number == 600);
+          expectedTicks.push_back(static_cast<std::int32_t>(ticks->number));
+        }
+        hivePos = p;
+      }
+      assert(hivePos.has_value());
+
+      World world(owGen.minY(), owGen.minY() + owGen.height());
+      assert(world.installGeneratedProtoChunk(center));
+      assert(world.getBlock(*hivePos).is(Blocks::BEE_NEST));
+      auto hive = world.getBlockEntity<BeehiveBlockEntity>(*hivePos);
+      assert(hive != nullptr);
+      assert(hive->occupantCount() == expectedTicks.size());
+      for (std::size_t i = 0; i < expectedTicks.size(); ++i) {
+        const nbt::Tag &occ = hive->bees[i];
+        assert(occ.get("entity_data")->get("id")->text == "minecraft:bee");
+        assert(occ.get("ticks_in_hive")->number == expectedTicks[i]);
+        assert(occ.get("min_ticks_in_hive")->number == 600);
+      }
+    }
   }
 
   std::cout << "worldgen_g3_features_tests passed!\n";

@@ -315,3 +315,22 @@
   - `cmake --build build --parallel`：0 错误、0 新增警告。
   - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**（22.93s）。
 - 明确没做：村庄 `DistanceTracker`（0..6 区段追踪）保留原 `poi.hpp` TODO；未运行真实 26.1 JVM 服务端差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」。
+
+---
+
+### 2026-12-01 — 生成期方块实体写入（可刷方块/刷怪笼/蜂巢）+ 全量 21 类 26.1 配方引擎
+
+- 范围：
+  1. 补齐世界生成期 `BrushableBlockEntity`（沙漠水井）、`SpawnerBlockEntity`（地牢刷怪笼）与 `BeehiveBlockEntity`（树木蜂巢）的 `ProtoChunk` 待物化 NBT 写入与 `World` 晋升校验，清零全部 3 处 `TODO(G-3 Feature)`。
+  2. 补全 `RecipeRegistry` 剩余 13 类原版 26.1 配方（`campfire_cooking`、`stonecutting`、`smithing_transform`、`smithing_trim`、`crafting_dye`、`crafting_decorated_pot`、`bannerduplicate`、`bookcloning`、`firework_rocket`、`firework_star`、`firework_star_fade`、`mapextending`、`shielddecoration`），使全部 **21 类 / 1,515 份**原版配方零跳过加载与匹配。
+- 源码依据（只读 26.1 Java 源码）：
+  - `world/level/levelgen/feature/{DesertWellFeature,MonsterRoomFeature}.java`、`treedecorators/BeehiveDecorator.java`、`world/level/block/entity/BeehiveBlockEntity.java`
+  - `world/item/crafting/{CampfireCookingRecipe,StonecutterRecipe,SmithingTransformRecipe,SmithingTrimRecipe,DyeRecipe,DecoratedPotRecipe,BannerDuplicateRecipe,BookCloningRecipe,FireworkRocketRecipe,FireworkStarRecipe,FireworkStarFadeRecipe,MapExtendingRecipe,ShieldDecorationRecipe}.java`
+- 关键改动：
+  - `src/world/levelgen/feature_extra.cpp`、`src/world/levelgen/tree_feature.cpp`、`tests/worldgen_g3_features_tests.cpp`
+  - `include/tuff/world/item/recipe.hpp`、`src/world/item/recipe.cpp`、`tests/recipe_tests.cpp`
+  - `docs/progress-tree.json`（已完成 84 → 86 / 110，`mechanics.worldgen` 整支 5/5 全绿）、`README.md`、`docs/compatibility.md`
+- 构建与验证：
+  - `cmake --build build --parallel` 零错误。
+  - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**（`recipe` 全量 1,515 配方 `parseErrors==0` / `deferredCounts.empty()`，`worldgen_g3_features` 覆盖可刷方块/刷怪笼/蜂巢物化断言）。
+- 明确没做：未运行真实 26.1 JVM 服务端逐刻差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」。

@@ -2649,31 +2649,31 @@
               },
               {
                 "id": "mechanics.worldgen.generation_block_entities",
-                "nameZh": "生成期方块实体写入（缺可刷方块/刷怪笼/蜂巢）",
-                "nameEn": "Gen-Time BlockEntities (Missing Brushable/Spawner/Beehive)",
-                "status": "incomplete",
-                "summaryZh": "生成期箱子已支持写入 LootTable/LootTableSeed，但可刷方块（BrushableBlockEntity）、地牢箱战利品与刷怪笼（SpawnerBlockEntity）及蜂巢（BeehiveBlockEntity）尚未写入 ProtoChunk。",
-                "summaryEn": "Generation-time chests emit LootTable/LootTableSeed, but BrushableBlockEntity, dungeon loot/SpawnerBlockEntity, and BeehiveBlockEntity are not written into ProtoChunk/World yet.",
-                "evidenceZh": "feature_extra.cpp:658-665 写入箱子 LootTable，但第 917/2081/2091 行与 tree_feature.cpp:1339 明确标有 Brushable/Spawner/Beehive TODO。",
-                "evidenceEn": "feature_extra.cpp:658-665 emits chest LootTable, while lines 917/2081/2091 and tree_feature.cpp:1339 carry explicit TODOs for Brushable, Spawner, and Beehive BlockEntities.",
+                "nameZh": "生成期方块实体写入（箱子/可刷方块/刷怪笼/蜂巢）",
+                "nameEn": "Generation-Time BlockEntities (Chests/Brushable/Spawners/Beehives)",
+                "status": "done",
+                "summaryZh": "已完整写入生成期战利品箱、沙漠水井与神殿/废墟可刷方块（BrushableBlockEntity）、地牢/矿井/要塞刷怪笼（MobSpawner SpawnData）与树木蜂巢（BeehiveBlockEntity 2..3 只蜜蜂），并在 ProtoChunk 晋升入 World 时完整物化。",
+                "summaryEn": "Emits generation-time loot chests, DesertWell/structure BrushableBlockEntities, MonsterRoom/structure MobSpawners (SpawnData), and BeehiveDecorator BeehiveBlockEntities (2..3 bees), all cleanly materialized on ProtoChunk promotion into World.",
+                "evidenceZh": "已通过 worldgen_g3_features 新增第 9 节与 worldgen_g3_structures CTest 端到端校验，全量 103/103 CTest 通过。",
+                "evidenceEn": "Verified end-to-end by worldgen_g3_features section 9 and worldgen_g3_structures CTests; full 103/103 CTest suite passes.",
                 "codeRefs": [
                   "src/world/levelgen/feature_extra.cpp",
                   "src/world/levelgen/tree_feature.cpp",
-                  "docs/compatibility.md"
+                  "tests/worldgen_g3_features_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 4,
+              "done": 5,
               "untested": 0,
-              "incomplete": 1,
+              "incomplete": 0,
               "total": 5
             }
           },
@@ -2732,22 +2732,22 @@
               },
               {
                 "id": "mechanics.items_and_progression.recipes",
-                "nameZh": "合成与熔炼配方引擎（缺切石/锻造/特殊配方）",
-                "nameEn": "Crafting & Smelting Recipes (Missing Stonecutting/Smithing)",
-                "status": "incomplete",
-                "summaryZh": "支持工作台有序/无序合成、工具修复与熔炉/高炉/烟熏炉配方，但切石（stonecutting）、锻造（smithing_transform/trim）、篝火与染色/烟花/盾牌纹饰等特殊配方仍为 TODO。",
-                "summaryEn": "Supports shaped/shapeless crafting, repair_item, and smelting/blasting/smoking recipes, while stonecutting, smithing_transform/trim, campfire_cooking, dyeing, and special recipes remain TODO.",
-                "evidenceZh": "recipe.cpp 加载 assets/recipe26_1（1,515 份），由 recipe_tests 覆盖核心合成/熔炼；recipe.cpp:523 明确记录上述 deferred TODO。",
-                "evidenceEn": "recipe.cpp loads assets/recipe26_1 (1,515 files) and recipe_tests verifies crafting/cooking; recipe.cpp:523 lists deferred stonecutting/smithing/campfire/special recipes as TODO.",
+                "nameZh": "全量 21 类 26.1 配方引擎（合成/熔炼/营火/切石/锻造/特殊配方）",
+                "nameEn": "Full 21-Type 26.1 Recipe Engine (Crafting/Cooking/Stonecutting/Smithing/Special)",
+                "status": "done",
+                "summaryZh": "已加载并匹配 assets/recipe26_1/ 全部 1,515 份原版 26.1 配方（21 种类型零跳过、零解析错误），覆盖有序/无序/嬗变/附魔箭/修复、熔炼/高炉/烟熏/营火、切石机（275）、锻造升级与纹饰（30）以及染色/饰纹陶罐/旗帜复制/成书克隆/烟花/地图扩展/盾牌装饰全部特殊配方。",
+                "summaryEn": "Loads and matches all 1,515 vanilla 26.1 recipes across all 21 types with 0 parse errors and 0 deferred recipes, covering shaped/shapeless/transmute/imbue/repair, smelting/blasting/smoking/campfire_cooking, stonecutting (275), smithing transform & trim (30), and all special crafting recipes (dye, decorated pot, banner duplicate, book cloning, firework rocket/star/fade, map extending, shield decoration).",
+                "evidenceZh": "已通过 recipe_tests 全量加载校验（1,515 配方零跳过）与全部 21 类配方正反向行为断言及 remainingItems 测试。",
+                "evidenceEn": "Verified by recipe_tests full-directory load check (1,515 recipes, 0 deferred) plus positive/negative matching and remaining-items assertions across all 21 types.",
                 "codeRefs": [
+                  "include/tuff/world/item/recipe.hpp",
                   "src/world/item/recipe.cpp",
-                  "tests/recipe_tests.cpp",
-                  "ITEM_TODO.md"
+                  "tests/recipe_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               },
@@ -2822,9 +2822,9 @@
             ],
             "status": "incomplete",
             "counts": {
-              "done": 4,
+              "done": 5,
               "untested": 0,
-              "incomplete": 2,
+              "incomplete": 1,
               "total": 6
             }
           },
@@ -2960,18 +2960,18 @@
         ],
         "status": "incomplete",
         "counts": {
-          "done": 29,
+          "done": 31,
           "untested": 1,
-          "incomplete": 7,
+          "incomplete": 5,
           "total": 37
         }
       }
     ],
     "status": "incomplete",
     "counts": {
-      "done": 84,
+      "done": 86,
       "untested": 4,
-      "incomplete": 22,
+      "incomplete": 20,
       "total": 110
     }
   },

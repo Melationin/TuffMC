@@ -2,6 +2,7 @@
 
 #include "picojson.h"
 #include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/core/hash.hpp"
 #include "tuff/world/levelgen/chunk_generator.hpp"
@@ -1272,11 +1273,45 @@ template <typename T> void javaUtilShuffle(std::vector<T> &vec, RandomSource &rn
   }
 }
 
+nbt::Tag makeIntTag(std::int32_t v) {
+  nbt::Tag t;
+  t.type = 3;
+  t.number = v;
+  return t;
+}
+
+nbt::Tag makeStringTag(std::string s) {
+  nbt::Tag t;
+  t.type = 8;
+  t.text = std::move(s);
+  return t;
+}
+
+void putCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
+  compound.type = 10;
+  compound.compoundOrder.push_back(key);
+  compound.compound.emplace(std::move(key), std::move(value));
+}
+
+// Matches `BeehiveBlockEntity.Occupant.create(ticksInHive)` (`min_ticks_in_hive = 600`).
+nbt::Tag makeBeeOccupantTag(std::int32_t ticksInHive) {
+  nbt::Tag entityData;
+  entityData.type = 10;
+  putCompoundField(entityData, "id", makeStringTag("minecraft:bee"));
+
+  nbt::Tag occupant;
+  occupant.type = 10;
+  putCompoundField(occupant, "entity_data", std::move(entityData));
+  putCompoundField(occupant, "ticks_in_hive", makeIntTag(ticksInHive));
+  putCompoundField(occupant, "min_ticks_in_hive", makeIntTag(600));
+  return occupant;
+}
+
 void runTreeDecorators(
     const std::vector<ConfiguredFeature::TreeDecoratorConfig> &decorators,
     FeatureBlockAccess &region, const NoiseBasedChunkGenerator *generator,
     std::int64_t worldSeed, RandomSource &rng, PosSet &trunks, PosSet &foliage,
-    PosSet &roots, PosSet &decorations) {
+    PosSet &roots, PosSet &decorations, World *liveWorld = nullptr) {
   if (decorators.empty())
     return;
   const std::vector<Pos> logsList = sortedByY(trunks);
@@ -1334,13 +1369,38 @@ void runTreeDecorators(
       javaUtilShuffle(candidates, rng);
       for (const Pos &cand : candidates) {
         if (isAirAt(cand) && isAirAt(cand.relative(Direction::South))) {
-          setDec(cand,
-                 Blocks::BEE_NEST.defaultState().with("facing", "south"));
-          // TODO(G-3 Feature): `ProtoChunk` 尚未存储 `BeehiveBlockEntity`
-          // 蜂群 occupant NBT，此处消耗 `random.nextInt` 与原版保持一致后跳过 BE。
-          const int numBees = 2 + rng.nextInt(2);
-          for (int c = 0; c < numBees; ++c)
-            (void)rng.nextInt(599);
+          if (regionSetBlockState(
+                  region, cand.x, cand.y, cand.z,
+                  Blocks::BEE_NEST.defaultState().with("facing", "south"),
+                  19)) {
+            decorations.add(cand);
+            const int numBees = 2 + rng.nextInt(2);
+            std::vector<nbt::Tag> occupants;
+            occupants.reserve(static_cast<std::size_t>(numBees));
+            for (int c = 0; c < numBees; ++c)
+              occupants.push_back(makeBeeOccupantTag(rng.nextInt(599)));
+            if (WorldGenRegion *wgr = region.asWorldGenRegion()) {
+              nbt::Tag beesList;
+              beesList.type = 9;
+              beesList.listElementType = 10;
+              beesList.list = std::move(occupants);
+
+              nbt::Tag hiveTag;
+              hiveTag.type = 10;
+              putCompoundField(hiveTag, "id",
+                               makeStringTag("minecraft:beehive"));
+              putCompoundField(hiveTag, "x", makeIntTag(cand.x));
+              putCompoundField(hiveTag, "y", makeIntTag(cand.y));
+              putCompoundField(hiveTag, "z", makeIntTag(cand.z));
+              putCompoundField(hiveTag, "bees", std::move(beesList));
+              (void)wgr->addPendingBlockEntity(std::move(hiveTag));
+            } else if (liveWorld != nullptr) {
+              if (auto hive =
+                      liveWorld->getBlockEntity<BeehiveBlockEntity>(cand)) {
+                hive->bees = std::move(occupants);
+              }
+            }
+          }
           break;
         }
       }
@@ -1718,7 +1778,7 @@ bool placeTreeFeatureImpl(const ConfiguredFeature::TreeConfig &cfg,
                           FeatureBlockAccess &region,
                           const NoiseBasedChunkGenerator *generator,
                           std::int64_t worldSeed, RandomSource &rng,
-                          Pos origin) {
+                          Pos origin, World *liveWorld = nullptr) {
   const int treeHeight = cfg.baseHeight + rng.nextInt(cfg.heightRandA + 1) +
                          rng.nextInt(cfg.heightRandB + 1);
   int foliageHeight = cfg.foliageHeight;
@@ -1793,7 +1853,7 @@ bool placeTreeFeatureImpl(const ConfiguredFeature::TreeConfig &cfg,
     return false;
 
   runTreeDecorators(cfg.decorators, region, generator, worldSeed, rng, trunks,
-                    foliage, roots, decorations);
+                    foliage, roots, decorations, liveWorld);
 
   int bMinX = std::numeric_limits<int>::max(), bMinY = bMinX, bMinZ = bMinX;
   int bMaxX = std::numeric_limits<int>::min(), bMaxY = bMaxX, bMaxZ = bMaxX;
@@ -2109,7 +2169,7 @@ std::optional<bool> growSaplingTreeInWorld(World &world, Pos pos,
             world.setBlock(p01, air, 260);
             world.setBlock(p11, air, 260);
             if (placeTreeFeatureImpl(megaFeature->tree, access, nullptr, 0,
-                                     rngAdapter, p00)) {
+                                     rngAdapter, p00, &world)) {
               return true;
             }
             world.setBlock(p00, state, 260);
@@ -2138,7 +2198,7 @@ std::optional<bool> growSaplingTreeInWorld(World &world, Pos pos,
   const BlockState emptyBlock = fs.getType().createLegacyBlock(fs);
   world.setBlock(pos, emptyBlock, 260);
   if (placeTreeFeatureImpl(feature->tree, access, nullptr, 0, rngAdapter,
-                           pos)) {
+                           pos, &world)) {
     return true;
   }
   world.setBlock(pos, state, 260);

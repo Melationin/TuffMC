@@ -1,6 +1,7 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/recipe.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -10,6 +11,32 @@
 namespace {
 using namespace tuff;
 
+nbt::Tag makeBannerPatterns(std::size_t count) {
+  nbt::Tag list;
+  list.type = 9;
+  list.listElementType = 10;
+  for (std::size_t i = 0; i < count; ++i) {
+    nbt::Tag entry = nbt_util::compoundTag();
+    nbt_util::putTag(entry, "pattern", nbt_util::strTag("minecraft:stripe_top"));
+    nbt_util::putTag(entry, "color", nbt_util::strTag("white"));
+    list.list.push_back(std::move(entry));
+  }
+  return list;
+}
+
+ItemStack makeWrittenBook(int generation, std::string title = "Guide") {
+  ItemStack book = itemStack("minecraft:written_book", 1);
+  ItemComponentData comp;
+  nbt::Tag wb = nbt_util::compoundTag();
+  nbt::Tag titleTag = nbt_util::compoundTag();
+  nbt_util::putTag(titleTag, "raw", nbt_util::strTag(std::move(title)));
+  nbt_util::putTag(wb, "title", std::move(titleTag));
+  nbt_util::putTag(wb, "author", nbt_util::strTag("Steve"));
+  nbt_util::putTag(wb, "generation", nbt_util::int32Tag(generation));
+  comp.extraComponents["minecraft:written_book_content"] = std::move(wb);
+  return withItemComponents(std::move(book), std::move(comp));
+}
+
 void testAll1515OfficialRecipesLoad() {
   const auto recipeDir = discoverDefaultRecipeDirectory();
   RecipeRegistry reg;
@@ -17,9 +44,14 @@ void testAll1515OfficialRecipesLoad() {
   const auto &diag = reg.diagnostics();
   assert(diag.filesScanned == 1515);
   assert(diag.parseErrors == 0);
+  assert(diag.deferredCounts.empty());
+  assert(diag.loadedCount == diag.filesScanned);
+  assert(diag.typeCounts.size() == 21);
   assert(diag.errors.empty());
-  assert(reg.craftingRecipeCount() > 1050);
-  assert(reg.cookingRecipeCount() == 107);
+  assert(reg.craftingRecipeCount() == 1093);
+  assert(reg.cookingRecipeCount() == 116);
+  assert(reg.stonecutterRecipeCount() == 275);
+  assert(reg.smithingRecipeCount() == 30);
   assert(reg.hasRepairItemRecipe());
 }
 
@@ -205,6 +237,429 @@ void testCookingLookups() {
          std::abs(smokeBeef->experience - 0.35f) < 1e-4f);
   assert(reg.matchCooking(RecipeKind::Smoking,
                           itemStack("minecraft:raw_iron", 1)) == nullptr);
+
+  // CampfireCooking: vanilla 600 ticks + default 100 ticks when omitted
+  const auto *campPotato = reg.matchCooking(RecipeKind::CampfireCooking,
+                                            itemStack("minecraft:potato", 1));
+  assert(campPotato && campPotato->result.id() == "minecraft:baked_potato" &&
+         campPotato->cookingTime == 600 &&
+         std::abs(campPotato->experience - 0.35f) < 1e-4f);
+  assert(reg.matchCooking(RecipeKind::CampfireCooking,
+                          itemStack("minecraft:raw_iron", 1)) == nullptr);
+
+  RecipeRegistry customCamp;
+  std::string err;
+  assert(customCamp.loadSingleJson(
+      "minecraft:test_campfire_default",
+      R"({"type":"minecraft:campfire_cooking","ingredient":"minecraft:beef","result":{"id":"minecraft:cooked_beef"}})",
+      err));
+  const auto *campDefault = customCamp.matchCooking(
+      RecipeKind::CampfireCooking, itemStack("minecraft:beef", 1));
+  assert(campDefault && campDefault->cookingTime == 100);
+}
+
+void testStonecuttingAndSmithing() {
+  const RecipeRegistry &reg = defaultRecipeRegistry();
+
+  // Stonecutting
+  {
+    auto matches = reg.matchStonecutting(itemStack("minecraft:andesite", 1));
+    assert(matches.size() >= 4);
+    bool foundSlab = false;
+    bool foundStairs = false;
+    for (const StonecutterRecipe *r : matches) {
+      if (r->result.id() == "minecraft:andesite_slab") {
+        assert(r->result.count == 2);
+        foundSlab = true;
+      }
+      if (r->result.id() == "minecraft:andesite_stairs") {
+        assert(r->result.count == 1);
+        foundStairs = true;
+      }
+    }
+    assert(foundSlab && foundStairs);
+    assert(reg.matchStonecutting(itemStack("minecraft:stick", 1)).empty());
+    assert(reg.matchStonecutting(ItemStack{}).empty());
+  }
+
+  // SmithingTransform: diamond_pickaxe -> netherite_pickaxe preserving components
+  {
+    ItemStack pick = withItemDamage(itemStack("minecraft:diamond_pickaxe", 1), 42);
+    pick = withItemEnchantment(pick, "minecraft:efficiency", 5);
+    pick = withItemCustomName(pick, "Tunnel Bore");
+
+    auto m = reg.matchSmithing(
+        itemStack("minecraft:netherite_upgrade_smithing_template", 1), pick,
+        itemStack("minecraft:netherite_ingot", 1));
+    assert(m && m->kind == RecipeKind::SmithingTransform);
+    assert(m->result.id() == "minecraft:netherite_pickaxe" &&
+           m->result.count == 1);
+    assert(m->result.damageValue() == 42);
+    assert(m->result.enchantmentLevel("minecraft:efficiency") == 5);
+    assert(m->result.components && m->result.components->customName &&
+           *m->result.components->customName == "Tunnel Bore");
+
+    // Missing template or wrong addition -> no match
+    assert(!reg.matchSmithing(ItemStack{}, pick,
+                              itemStack("minecraft:netherite_ingot", 1)));
+    assert(!reg.matchSmithing(
+        itemStack("minecraft:netherite_upgrade_smithing_template", 1), pick,
+        itemStack("minecraft:diamond", 1)));
+  }
+
+  // SmithingTrim: bolt trim + emerald on enchanted chestplate; identical trim rejected
+  {
+    ItemStack chest =
+        withItemEnchantment(itemStack("minecraft:diamond_chestplate", 1),
+                            "minecraft:protection", 4);
+    auto m = reg.matchSmithing(
+        itemStack("minecraft:bolt_armor_trim_smithing_template", 1), chest,
+        itemStack("minecraft:emerald", 1));
+    assert(m && m->kind == RecipeKind::SmithingTrim);
+    assert(m->result.id() == "minecraft:diamond_chestplate" &&
+           m->result.count == 1);
+    assert(m->result.enchantmentLevel("minecraft:protection") == 4);
+    assert(m->result.components);
+    const auto &extra = m->result.components->extraComponents;
+    auto trimIt = extra.find("minecraft:trim");
+    assert(trimIt != extra.end() && trimIt->second.type == 10);
+    assert(nbt_util::getString(trimIt->second, "material") ==
+           "minecraft:emerald");
+    assert(nbt_util::getString(trimIt->second, "pattern") ==
+           "minecraft:bolt");
+
+    // Re-applying identical trim returns nullopt
+    assert(!reg.matchSmithing(
+        itemStack("minecraft:bolt_armor_trim_smithing_template", 1), m->result,
+        itemStack("minecraft:emerald", 1)));
+
+    // Applying a different material/pattern succeeds and replaces trim
+    auto m2 = reg.matchSmithing(
+        itemStack("minecraft:silence_armor_trim_smithing_template", 1),
+        m->result, itemStack("minecraft:diamond", 1));
+    assert(m2 && m2->kind == RecipeKind::SmithingTrim);
+    const auto &trim2 =
+        m2->result.components->extraComponents.at("minecraft:trim");
+    assert(nbt_util::getString(trim2, "material") == "minecraft:diamond");
+    assert(nbt_util::getString(trim2, "pattern") == "minecraft:silence");
+  }
+}
+
+void testCraftingDyeAndDecoratedPot() {
+  const RecipeRegistry &reg = defaultRecipeRegistry();
+
+  // CraftingDye: single dye + cumulative mixing math matching DyedItemColor.applyDyes
+  {
+    ItemStack boots = withItemDamage(itemStack("minecraft:leather_boots", 1), 7);
+    boots = withItemCustomName(boots, "Swift Boots");
+    std::array<ItemStack, 4> grid1{
+        boots,
+        itemStack("minecraft:red_dye", 1),
+        {},
+        {},
+    };
+    auto m1 = reg.matchCrafting(2, 2, grid1);
+    assert(m1 && m1->kind == RecipeKind::CraftingDye &&
+           m1->result.id() == "minecraft:leather_boots");
+    assert(m1->result.damageValue() == 7);
+    assert(m1->result.components && m1->result.components->customName &&
+           *m1->result.components->customName == "Swift Boots");
+    // Red dye diffuse color: 11546150 (0xB02E26: r=176, g=46, b=38)
+    assert(m1->result.components->dyedColor == 11546150u);
+
+    // Re-dye with blue_dye (0x3C44AA: r=60, g=68, b=170):
+    // avg = (118, 57, 104), avgInt = (176+170)/2 = 173, resInt = 118
+    // -> r = (int)(118*173/118) = 173, g = (int)(57*173/118) = 83, b = (int)(104*173/118) = 152
+    std::array<ItemStack, 4> grid2{
+        m1->result,
+        itemStack("minecraft:blue_dye", 1),
+        {},
+        {},
+    };
+    auto m2 = reg.matchCrafting(2, 2, grid2);
+    assert(m2 && m2->result.components && m2->result.components->dyedColor);
+    const std::uint32_t expectedMixed = (173u << 16) | (83u << 8) | 152u;
+    assert(*m2->result.components->dyedColor == expectedMixed);
+
+    // Negative: two leather boots cannot dye together
+    std::array<ItemStack, 4> bad{
+        itemStack("minecraft:leather_boots", 1),
+        itemStack("minecraft:leather_boots", 1),
+        itemStack("minecraft:red_dye", 1),
+        {},
+    };
+    assert(!reg.matchCrafting(2, 2, bad));
+  }
+
+  // DecoratedPot: 3x3 cross (1,0)=back, (0,1)=left, (2,1)=right, (1,2)=front
+  {
+    std::array<ItemStack, 9> potGrid{{
+        {},
+        itemStack("minecraft:angler_pottery_sherd", 1),
+        {},
+        itemStack("minecraft:brick", 1),
+        {},
+        itemStack("minecraft:blade_pottery_sherd", 1),
+        {},
+        itemStack("minecraft:prize_pottery_sherd", 1),
+        {},
+    }};
+    auto m = reg.matchCrafting(3, 3, potGrid);
+    assert(m && m->kind == RecipeKind::CraftingDecoratedPot);
+    assert(m->result.id() == "minecraft:decorated_pot" && m->result.count == 1);
+    assert(m->result.components);
+    const auto &dec =
+        m->result.components->extraComponents.at("minecraft:pot_decorations");
+    assert(dec.type == 9 && dec.list.size() == 4);
+    assert(dec.list[0].text == "minecraft:angler_pottery_sherd");
+    assert(dec.list[1].text == "minecraft:brick");
+    assert(dec.list[2].text == "minecraft:blade_pottery_sherd");
+    assert(dec.list[3].text == "minecraft:prize_pottery_sherd");
+
+    // Negative: extra item in corner invalidates cross
+    potGrid[0] = itemStack("minecraft:brick", 1);
+    assert(!reg.matchCrafting(3, 3, potGrid));
+  }
+}
+
+void testBannerBookAndShieldSpecials() {
+  const RecipeRegistry &reg = defaultRecipeRegistry();
+
+  // BannerDuplicate
+  {
+    ItemStack patterned = itemStack("minecraft:red_banner", 1);
+    patterned = withItemCustomName(patterned, "Royal Standard");
+    ItemComponentData pComp = *patterned.components;
+    pComp.extraComponents["minecraft:banner_patterns"] = makeBannerPatterns(2);
+    patterned = withItemComponents(patterned, std::move(pComp));
+
+    ItemStack blank = itemStack("minecraft:red_banner", 1);
+    std::array<ItemStack, 4> grid{blank, patterned, {}, {}};
+    auto m = reg.matchCrafting(2, 2, grid);
+    assert(m && m->kind == RecipeKind::CraftingSpecialBannerDuplicate);
+    assert(m->result.id() == "minecraft:red_banner" && m->result.count == 1);
+    assert(m->result.components && m->result.components->customName &&
+           *m->result.components->customName == "Royal Standard");
+    assert(m->result.components->extraComponents.at("minecraft:banner_patterns")
+               .list.size() == 2);
+
+    auto rems = RecipeRegistry::remainingItemsForCrafting(grid, *m);
+    assert(rems.size() == 4);
+    assert(rems[0].empty());
+    assert(rems[1].id() == "minecraft:red_banner" && rems[1].count == 1);
+    assert(rems[1].components &&
+           rems[1].components->extraComponents.at("minecraft:banner_patterns")
+               .list.size() == 2);
+
+    // Negative: > 6 layers, two blank, or mismatched color
+    ItemStack over7 = itemStack("minecraft:red_banner", 1);
+    ItemComponentData c7;
+    c7.extraComponents["minecraft:banner_patterns"] = makeBannerPatterns(7);
+    over7 = withItemComponents(over7, std::move(c7));
+    std::array<ItemStack, 4> bad7{blank, over7, {}, {}};
+    assert(!reg.matchCrafting(2, 2, bad7));
+    std::array<ItemStack, 4> badBlank{blank, blank, {}, {}};
+    assert(!reg.matchCrafting(2, 2, badBlank));
+    std::array<ItemStack, 4> badColor{itemStack("minecraft:blue_banner", 1),
+                                      patterned, {}, {}};
+    assert(!reg.matchCrafting(2, 2, badColor));
+  }
+
+  // BookCloning
+  {
+    ItemStack orig = makeWrittenBook(0, "Redstone Manual");
+    orig = withItemCustomName(orig, "Signed Copy");
+    std::array<ItemStack, 4> grid{
+        itemStack("minecraft:writable_book", 1),
+        orig,
+        itemStack("minecraft:writable_book", 1),
+        itemStack("minecraft:writable_book", 1),
+    };
+    auto m = reg.matchCrafting(2, 2, grid);
+    assert(m && m->kind == RecipeKind::CraftingSpecialBookCloning);
+    assert(m->result.id() == "minecraft:written_book" && m->result.count == 3);
+    assert(m->result.components && m->result.components->customName &&
+           *m->result.components->customName == "Signed Copy");
+    const auto &wb =
+        m->result.components->extraComponents.at("minecraft:written_book_content");
+    assert(nbt_util::getInt(wb, "generation") == 1);
+
+    auto rems = RecipeRegistry::remainingItemsForCrafting(grid, *m);
+    assert(rems[0].empty());
+    assert(rems[1].id() == "minecraft:written_book" && rems[1].count == 1);
+    assert(nbt_util::getInt(
+               rems[1].components->extraComponents.at("minecraft:written_book_content"),
+               "generation") == 0);
+    assert(rems[2].empty() && rems[3].empty());
+
+    // Generation 2 cannot be cloned
+    ItemStack gen2 = makeWrittenBook(2, "Copy of Copy");
+    std::array<ItemStack, 4> badGen{gen2, itemStack("minecraft:writable_book", 1),
+                                    {}, {}};
+    assert(!reg.matchCrafting(2, 2, badGen));
+  }
+
+  // ShieldDecoration
+  {
+    ItemStack shield = withItemDamage(itemStack("minecraft:shield", 1), 15);
+    shield = withItemEnchantment(shield, "minecraft:unbreaking", 3);
+    ItemStack banner = itemStack("minecraft:blue_banner", 1);
+    ItemComponentData bComp;
+    bComp.extraComponents["minecraft:banner_patterns"] = makeBannerPatterns(1);
+    banner = withItemComponents(banner, std::move(bComp));
+
+    std::array<ItemStack, 4> grid{shield, banner, {}, {}};
+    auto m = reg.matchCrafting(2, 2, grid);
+    assert(m && m->kind == RecipeKind::CraftingSpecialShieldDecoration);
+    assert(m->result.id() == "minecraft:shield" && m->result.count == 1);
+    assert(m->result.damageValue() == 15);
+    assert(m->result.enchantmentLevel("minecraft:unbreaking") == 3);
+    assert(m->result.components);
+    const auto &sExtra = m->result.components->extraComponents;
+    assert(sExtra.at("minecraft:base_color").text == "blue");
+    assert(sExtra.at("minecraft:banner_patterns").list.size() == 1);
+
+    // Already decorated shield cannot be decorated again
+    std::array<ItemStack, 4> bad{m->result, banner, {}, {}};
+    assert(!reg.matchCrafting(2, 2, bad));
+  }
+}
+
+void testFireworksAndMapExtending() {
+  const RecipeRegistry &reg = defaultRecipeRegistry();
+
+  // FireworkStar
+  ItemStack star;
+  {
+    std::array<ItemStack, 9> starGrid{
+        itemStack("minecraft:gunpowder", 1),
+        itemStack("minecraft:red_dye", 1),
+        itemStack("minecraft:blue_dye", 1),
+        itemStack("minecraft:gold_nugget", 1),
+        itemStack("minecraft:diamond", 1),
+        itemStack("minecraft:glowstone_dust", 1),
+        {},
+        {},
+        {},
+    };
+    auto m = reg.matchCrafting(3, 3, starGrid);
+    assert(m && m->kind == RecipeKind::CraftingSpecialFireworkStar);
+    assert(m->result.id() == "minecraft:firework_star" && m->result.count == 1);
+    assert(m->result.components);
+    const auto &exp =
+        m->result.components->extraComponents.at("minecraft:firework_explosion");
+    assert(nbt_util::getString(exp, "shape") == "star");
+    const nbt::Tag *colors = nbt_util::getField(exp, "colors");
+    assert(colors && colors->type == 9 && colors->list.size() == 2);
+    assert(colors->list[0].number == 11743532); // red firework color
+    assert(colors->list[1].number == 2437522);  // blue firework color
+    assert(nbt_util::getBool(exp, "has_trail").value_or(false));
+    assert(nbt_util::getBool(exp, "has_twinkle").value_or(false));
+    star = m->result;
+
+    // Negative: two shape modifiers invalid
+    starGrid[6] = itemStack("minecraft:feather", 1);
+    assert(!reg.matchCrafting(3, 3, starGrid));
+  }
+
+  // FireworkStarFade
+  ItemStack fadedStar;
+  {
+    std::array<ItemStack, 4> fadeGrid{
+        star,
+        itemStack("minecraft:lime_dye", 1),
+        itemStack("minecraft:yellow_dye", 1),
+        {},
+    };
+    auto m = reg.matchCrafting(2, 2, fadeGrid);
+    assert(m && m->kind == RecipeKind::CraftingSpecialFireworkStarFade);
+    assert(m->result.id() == "minecraft:firework_star" && m->result.count == 1);
+    const auto &exp =
+        m->result.components->extraComponents.at("minecraft:firework_explosion");
+    assert(nbt_util::getString(exp, "shape") == "star");
+    const nbt::Tag *fade = nbt_util::getField(exp, "fade_colors");
+    assert(fade && fade->type == 9 && fade->list.size() == 2);
+    assert(fade->list[0].number == 4312372);
+    assert(fade->list[1].number == 14602026);
+    fadedStar = m->result;
+  }
+
+  // FireworkRocket
+  {
+    std::array<ItemStack, 4> rocketGrid{
+        itemStack("minecraft:paper", 1),
+        itemStack("minecraft:gunpowder", 1),
+        itemStack("minecraft:gunpowder", 1),
+        fadedStar,
+    };
+    auto m = reg.matchCrafting(2, 2, rocketGrid);
+    assert(m && m->kind == RecipeKind::CraftingSpecialFireworkRocket);
+    assert(m->result.id() == "minecraft:firework_rocket" && m->result.count == 3);
+    const auto &fw =
+        m->result.components->extraComponents.at("minecraft:fireworks");
+    assert(nbt_util::getInt(fw, "flight_duration") == 2);
+    const nbt::Tag *exps = nbt_util::getField(fw, "explosions");
+    assert(exps && exps->type == 9 && exps->list.size() == 1);
+
+    // Negative: 4 gunpowder (> 3) invalid
+    std::array<ItemStack, 9> tooMuchFuel{
+        itemStack("minecraft:paper", 1),
+        itemStack("minecraft:gunpowder", 1),
+        itemStack("minecraft:gunpowder", 1),
+        itemStack("minecraft:gunpowder", 1),
+        itemStack("minecraft:gunpowder", 1),
+        {}, {}, {}, {},
+    };
+    assert(!reg.matchCrafting(3, 3, tooMuchFuel));
+  }
+
+  // MapExtending
+  {
+    ItemStack map = itemStack("minecraft:filled_map", 1);
+    ItemComponentData mComp;
+    mComp.extraComponents["minecraft:map_id"] = nbt_util::int32Tag(17);
+    nbt::Tag cdata = nbt_util::compoundTag();
+    nbt_util::putTag(cdata, "scale", nbt_util::int32Tag(1));
+    mComp.extraComponents["minecraft:custom_data"] = cdata;
+    map = withItemComponents(map, std::move(mComp));
+
+    std::array<ItemStack, 9> mapGrid{
+        itemStack("minecraft:paper", 1),
+        itemStack("minecraft:paper", 1),
+        itemStack("minecraft:paper", 1),
+        itemStack("minecraft:paper", 1),
+        map,
+        itemStack("minecraft:paper", 1),
+        itemStack("minecraft:paper", 1),
+        itemStack("minecraft:paper", 1),
+        itemStack("minecraft:paper", 1),
+    };
+    auto m = reg.matchCrafting(3, 3, mapGrid);
+    assert(m && m->kind == RecipeKind::CraftingSpecialMapExtending);
+    assert(m->result.id() == "minecraft:filled_map" && m->result.count == 1);
+    assert(m->result.components);
+    const auto &mExtra = m->result.components->extraComponents;
+    assert(mExtra.at("minecraft:map_id").number == 17);
+    assert(mExtra.at("minecraft:map_post_processing").number == 1);
+
+    // Negative: scale >= 4 rejected
+    ItemStack maxScale = map;
+    ItemComponentData maxComp = *maxScale.components;
+    nbt_util::putTag(maxComp.extraComponents["minecraft:custom_data"], "scale",
+                     nbt_util::int32Tag(4));
+    maxScale = withItemComponents(maxScale, std::move(maxComp));
+    mapGrid[4] = maxScale;
+    assert(!reg.matchCrafting(3, 3, mapGrid));
+
+    // Negative: locked map rejected
+    ItemStack lockedMap = map;
+    ItemComponentData lockComp = *lockedMap.components;
+    nbt_util::putTag(lockComp.extraComponents["minecraft:custom_data"],
+                     "locked", nbt_util::byteTag(1));
+    lockedMap = withItemComponents(lockedMap, std::move(lockComp));
+    mapGrid[4] = lockedMap;
+    assert(!reg.matchCrafting(3, 3, mapGrid));
+  }
 }
 
 } // namespace
@@ -214,6 +669,10 @@ int main() {
   testCrafting2x2And3x3ShapedShapelessAndMirror();
   testRemaindersTransmuteImbueAndRepairSpecial();
   testCookingLookups();
+  testStonecuttingAndSmithing();
+  testCraftingDyeAndDecoratedPot();
+  testBannerBookAndShieldSpecials();
+  testFireworksAndMapExtending();
   std::cout << "recipe tests passed\n";
   return 0;
 }
