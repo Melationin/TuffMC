@@ -845,7 +845,8 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
             if (startIt == srcStarts->end() || !startIt->second.isValid())
               continue;
             for (const StructurePiece &piece : startIt->second.pieces) {
-              if (!piece.templateId.empty() &&
+              if (piece.kind != StructurePiece::Kind::ProceduralPiece &&
+                  !piece.templateId.empty() &&
                   templates->getOrLoad(piece.templateId) == nullptr) {
                 if (const PlacedFeature *pf =
                         registries_.findPlacedFeature(piece.templateId);

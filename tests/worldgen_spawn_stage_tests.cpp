@@ -427,13 +427,18 @@ void testG02CreatureSpawns() {
             << " with spawns, " << fixture.totalEntities << " entities total"
             << std::endl;
 
-  // 所有产出类型都必须属于「该区块群系」的 CREATURE 表（用生成期完全相同的取点）。
+  // 所有 SPAWN 阶段产出生物都必须属于「该区块群系」的 CREATURE 表；
+  // FEATURES 阶段结构（如废弃矿井）可能额外写入非生物载具实体（例如 minecraft:chest_minecart）。
+  std::size_t creatureEntities = 0;
   for (const auto &[pos, entities] : fixture.perChunk) {
     const BiomeSpawnSettings *settings =
         gRegistries->findBiomeSpawnSettings(fixture.biomeByChunk.at(pos));
     require(settings != nullptr, "biome settings missing");
     const auto &table = settings->spawns(MobCategory::Creature);
     for (const SpawnedEntity &entity : entities) {
+      if (entity.type == "minecraft:chest_minecart")
+        continue;
+      ++creatureEntities;
       require(typeInCreatureTable(table, entity.type),
               entity.type + " is not in the CREATURE table of " +
                   fixture.biomeByChunk.at(pos));
@@ -443,6 +448,8 @@ void testG02CreatureSpawns() {
               "generation-time entity must be a supported mob");
     }
   }
+  require(creatureEntities > 0,
+          "expected at least one SPAWN-stage CREATURE entity across grid");
 
   // 同一 seed 重复生成结果稳定：只比较几何与朝向（UUID 使用线程本地随机源，
   // 按测试规划不锁定）。用全新 pipeline 重生成一个已知有产出的区块。
@@ -518,6 +525,8 @@ void testG03Geometry() {
     const int xo = pos.x * 16;
     const int zo = pos.z * 16;
     for (const SpawnedEntity &entity : entities) {
+      if (entity.type == "minecraft:chest_minecart")
+        continue;
       const EntityType &type = typeOf(entity.type);
       const double width = static_cast<double>(type.width);
       // (1) 坐标夹紧在中心区块 [xo + w, xo + 16 - w]。
@@ -646,7 +655,8 @@ void testG04ConcurrentScheduler() {
                       (static_cast<int>(std::floor(parsed->z)) >> 4) ==
                           proto.pos().z,
                   "scheduler worker wrote an entity outside its own chunk");
-          require(isSupportedMobType(parsed->type),
+          require(isSupportedMobType(parsed->type) ||
+                      parsed->type == "minecraft:chest_minecart",
                   "scheduler worker produced an unsupported entity type");
           ++validatedEntities;
         }
@@ -687,7 +697,14 @@ void testG05Materialization(const std::filesystem::path &scratch) {
         BaseChunk &chunk = pipeline->ensureStatus(pos, ChunkStatusId::Full);
         auto entities = collectSpawnedEntities(
             static_cast<const ProtoChunk &>(chunk));
-        if (!entities.empty()) {
+        bool hasMob = false;
+        for (const auto &e : entities) {
+          if (isSupportedMobType(e.type)) {
+            hasMob = true;
+            break;
+          }
+        }
+        if (hasMob) {
           target = pos;
           expected = std::move(entities);
         }
@@ -756,10 +773,14 @@ void testG05Materialization(const std::filesystem::path &scratch) {
     // 选一个已知会产出生成期生物的区块（与 GridFixture 同一 seed/取点）。
     std::optional<ChunkTicketPos> spawnTarget;
     for (const auto &[pos, entities] : grid().perChunk) {
-      if (!entities.empty()) {
-        spawnTarget = pos;
-        break;
+      for (const auto &e : entities) {
+        if (isSupportedMobType(e.type)) {
+          spawnTarget = pos;
+          break;
+        }
       }
+      if (spawnTarget.has_value())
+        break;
     }
     require(spawnTarget.has_value(), "grid must contain a chunk with spawns");
     const ChunkTicketPos target = *spawnTarget;

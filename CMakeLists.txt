@@ -232,6 +232,11 @@ add_library(tuff_core
   src/world/levelgen/value_providers.cpp
   src/world/levelgen/carver.cpp
   src/world/levelgen/structure.cpp
+  src/world/levelgen/structure_pieces_common.cpp
+  src/world/levelgen/structures/surface_structures.cpp
+  src/world/levelgen/structures/dungeon_structures.cpp
+  src/world/levelgen/structures/monument_structure.cpp
+  src/world/levelgen/structures/mansion_endcity_structures.cpp
   src/world/levelgen/jigsaw.cpp
   src/world/levelgen/feature.cpp
   src/world/levelgen/feature_extra.cpp

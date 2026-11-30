@@ -160,11 +160,78 @@ struct JigsawJunction {
   bool destProjectionRigid = true;
 };
 
+enum class ProceduralPieceType : std::uint8_t {
+  None = 0,
+
+  // Surface / template-assisted
+  DesertPyramid,
+  JungleTemple,
+  SwampHut,
+  Shipwreck,
+  OceanRuin,
+  RuinedPortal,
+  EndCity,
+  WoodlandMansion,
+
+  // Mineshaft (4)
+  MineshaftRoom,
+  MineshaftCorridor,
+  MineshaftCrossing,
+  MineshaftStairs,
+
+  // NetherFortress (15)
+  FortressBridgeCrossing,
+  FortressBridgeEndFiller,
+  FortressBridgeStraight,
+  FortressCastleCorridorStairs,
+  FortressCastleCorridorTBalcony,
+  FortressCastleEntrance,
+  FortressCastleSmallCorridor,
+  FortressCastleSmallCorridorCrossing,
+  FortressCastleSmallCorridorLeftTurn,
+  FortressCastleSmallCorridorRightTurn,
+  FortressCastleStalkRoom,
+  FortressMonsterThrone,
+  FortressRoomCrossing,
+  FortressStairsRoom,
+  FortressStart,
+
+  // Stronghold (13)
+  StrongholdChestCorridor,
+  StrongholdFillerCorridor,
+  StrongholdFiveCrossing,
+  StrongholdLeftTurn,
+  StrongholdLibrary,
+  StrongholdPortalRoom,
+  StrongholdPrisonHall,
+  StrongholdRightTurn,
+  StrongholdRoomCrossing,
+  StrongholdStairsDown,
+  StrongholdStart,
+  StrongholdStraight,
+  StrongholdStraightStairsDown,
+
+  // OceanMonument (12)
+  MonumentBuilding,
+  MonumentCoreRoom,
+  MonumentDoubleXRoom,
+  MonumentDoubleXYRoom,
+  MonumentDoubleYRoom,
+  MonumentDoubleYZRoom,
+  MonumentDoubleZRoom,
+  MonumentEntryRoom,
+  MonumentPenthouse,
+  MonumentSimpleRoom,
+  MonumentSimpleTopRoom,
+  MonumentWingRoom,
+};
+
 struct StructurePiece {
   enum class Kind : std::uint8_t {
     PoolElement,
     SimpleBoxFill,
     TemplatePlacement,
+    ProceduralPiece,
   };
 
   Kind kind = Kind::PoolElement;
@@ -182,6 +249,16 @@ struct StructurePiece {
   std::string processorListId;
   BlockState fillBlock; // used when kind == SimpleBoxFill
   std::vector<JigsawJunction> junctions;
+
+  // Procedural piece fields (used when kind == ProceduralPiece)
+  ProceduralPieceType proceduralType = ProceduralPieceType::None;
+  Direction orientation = Direction::North;
+  int genDepth = 0;
+  int variant = 0;
+  std::uint32_t flags = 0;
+  float integrity = 1.0f;
+  std::string lootTable;
+  std::vector<int> extraData;
 
   bool isCloseToChunk(ChunkTicketPos pos, int padding) const noexcept {
     const int minBlockX = pos.x * 16 - padding;
@@ -301,6 +378,7 @@ struct StructureDefinition {
   float largeProbability = 0.3f;
   float clusterProbability = 0.9f;
   std::string oceanRuinTemp = "cold";
+  std::string mineshaftType = "normal";
   struct RuinedPortalSetup {
     std::string placement = "on_land_surface";
     float airPocketProbability = 0.5f;

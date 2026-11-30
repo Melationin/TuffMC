@@ -12,10 +12,12 @@
 
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -208,5 +210,26 @@ bool placeStructureTemplateWithProcessors(
     const StructureTemplateCache &templates,
     const WorldgenRegistries &registries, WorldGenRegion &region,
     RandomSource &rng, bool useRngForBlockRot, int flags = 18);
+
+// 在指定变换下应用自定义内联处理器列表（可选同时叠加注册处理器列表）放置结构模板，
+// 供 Shipwreck / OceanRuin / RuinedPortal / EndCity / WoodlandMansion 复用。
+bool placeStructureTemplateWithCustomProcessors(
+    std::string_view templateId,
+    std::span<const StructureProcessor> inlineProcessors, Pos position,
+    Rotation rotation, Mirror mirror, Pos pivot, const BoundingBox &clipBounds,
+    LiquidSettings liquidSettings, const StructureTemplateCache &templates,
+    const WorldgenRegistries &registries, WorldGenRegion &region,
+    RandomSource &rng, bool overwriteAirOnly = false,
+    bool useRngForBlockRot = false, int flags = 18,
+    std::string_view processorListId = {});
+
+// 遍历结构模板中落入 clipBounds 的 `minecraft:structure_block`（`mode == "DATA"`）数据标记，
+// 供 `TemplateStructurePiece::handleDataMarker` 放置战利品箱与结构实体。
+void forEachTemplateDataMarker(
+    std::string_view templateId, Pos position, Rotation rotation, Mirror mirror,
+    Pos pivot, const BoundingBox &clipBounds,
+    const StructureTemplateCache &templates,
+    const std::function<void(std::string_view metadata, Pos worldPos)>
+        &callback);
 
 } // namespace tuff::worldgen

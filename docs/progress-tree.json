@@ -2622,23 +2622,26 @@
               },
               {
                 "id": "mechanics.worldgen.structures",
-                "nameZh": "结构生成（4/16 StructureType 已实现，12 种未实现）",
-                "nameEn": "Structures (4/16 StructureTypes Implemented)",
-                "status": "incomplete",
-                "summaryZh": "已实现 StructurePlacement、Beardifier 地形适应、模板池及 4/16 种结构（Jigsaw、BuriedTreasure、Igloo、NetherFossil）；其余 12 种（矿井/要塞/神殿/海底神殿/末地城等）返回空。",
-                "summaryEn": "Implements StructurePlacement, Beardifier, template pools, and 4/16 StructureTypes (Jigsaw, BuriedTreasure, Igloo, NetherFossil); the remaining 12 (Mineshaft, Stronghold, Fortress, OceanMonument, EndCity, etc.) return nullopt.",
-                "evidenceZh": "structure.hpp:77-94 定义 16 种 StructureType，jigsaw.cpp:1316-1428 仅实现 4 种并明确对 Mineshaft/Stronghold/Fortress 等 12 种标有 TODO。",
-                "evidenceEn": "structure.hpp:77-94 defines 16 StructureTypes; jigsaw.cpp:1316-1428 implements 4 and returns std::nullopt with TODO for the other 12.",
+                "nameZh": "全量 16 种结构类型生成（16/16 StructureType）",
+                "nameEn": "All 16 Vanilla StructureTypes (16/16 Complete)",
+                "status": "done",
+                "summaryZh": "已补齐 Minecraft 26.1 全部 16 种 StructureType（Jigsaw、埋藏宝藏、雪屋、下界化石、沙漠神殿、丛林神庙、沼泽小屋、沉船、海底废墟、废弃传送门、废弃矿井普通与恶地、下界要塞、要塞与末地传送门室、海底神殿、末地城与末地船、林地府邸）。",
+                "summaryEn": "Implemented all 16 vanilla 26.1 StructureTypes (Jigsaw, BuriedTreasure, Igloo, NetherFossil, DesertPyramid, JungleTemple, SwampHut, Shipwreck, OceanRuin, RuinedPortal, Mineshaft normal/mesa, NetherFortress, Stronghold with PortalRoom, OceanMonument, EndCity with End Ship, and WoodlandMansion).",
+                "evidenceZh": "已通过 worldgen_g3_structures CTest 逐项验证全部 16 种结构生成与特征方块放置（含要塞 12 传送门框架、神殿 8 金块、沙漠神殿 9 TNT 与 4 箱等），全量 103 项 CTest 通过。",
+                "evidenceEn": "Verified all 16 StructureTypes end-to-end in worldgen_g3_structures CTest (including Stronghold 12 End Portal Frames, Monument 8 Gold Blocks, DesertPyramid 9 TNT & 4 chests, etc.); all 103 CTests pass.",
                 "codeRefs": [
-                  "include/tuff/world/levelgen/structure.hpp",
-                  "src/world/levelgen/structure.cpp",
-                  "src/world/levelgen/jigsaw.cpp",
+                  "include/tuff/world/levelgen/structure_pieces_common.hpp",
+                  "src/world/levelgen/structure_pieces_common.cpp",
+                  "src/world/levelgen/structures/surface_structures.cpp",
+                  "src/world/levelgen/structures/dungeon_structures.cpp",
+                  "src/world/levelgen/structures/monument_structure.cpp",
+                  "src/world/levelgen/structures/mansion_endcity_structures.cpp",
                   "tests/worldgen_g3_structures_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               },
@@ -2666,9 +2669,9 @@
             ],
             "status": "incomplete",
             "counts": {
-              "done": 3,
+              "done": 4,
               "untested": 0,
-              "incomplete": 2,
+              "incomplete": 1,
               "total": 5
             }
           },
@@ -2955,18 +2958,18 @@
         ],
         "status": "incomplete",
         "counts": {
-          "done": 27,
+          "done": 28,
           "untested": 1,
-          "incomplete": 9,
+          "incomplete": 8,
           "total": 37
         }
       }
     ],
     "status": "incomplete",
     "counts": {
-      "done": 82,
+      "done": 83,
       "untested": 4,
-      "incomplete": 24,
+      "incomplete": 23,
       "total": 110
     }
   },

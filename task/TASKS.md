@@ -276,3 +276,25 @@
   - 官方 26.1 编解码回读（`VerifyPackets.java` + 原版 26.1 `server.jar`）：**22/22** 个 `level_event` / `sound` / `sound_entity` / 全部 12 类 `level_particles` 数据包零尾字节校验通过。
 - 明确没做：
   - `RandomTickAccess` 离线宿主中眼球花 `playSound` 暂留 TODO；`doorNeighborChanged`/`trapdoorNeighborChanged` 红石触发侧门音效与未建模长尾方块音效后续按需补齐；未运行真实 26.1 客户端联机逐刻差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归 + 官方 26.1 编解码器回读校验」。
+
+---
+
+### 2026-11-30 — 补全全部 12 种缺失世界生成结构（16/16 `StructureType` 全覆盖）
+
+- 范围：建立通用程序化 `StructurePiece` 基础层（`Kind::ProceduralPiece`、53 种 `ProceduralPieceType`、坐标/旋转/箱子/发射器/刷怪笼/地形对齐/NBT 持久化）并完整移植剩余 12 种 26.1 `StructureType`，实现原版全部 16/16 种结构生成与区块放置。
+- 源码依据（只读 26.1 Java 源码）：
+  - `world/level/levelgen/structure/{Structure,StructurePiece,ScatteredFeaturePiece}.java`、`pieces/StructurePiecesBuilder.java`
+  - `world/level/levelgen/structure/structures/{DesertPyramid*,JungleTemple*,SwampHut*,Shipwreck*,OceanRuin*,RuinedPortal*,Mineshaft*,NetherFortress*,Stronghold*,OceanMonument*,EndCity*,WoodlandMansion*}.java`
+- 关键改动：
+  - 基础层与分发：`include/tuff/world/levelgen/structure.hpp`、`src/world/levelgen/structure.cpp`（解析 `mineshaft_type` 与 `ProceduralPiece` NBT 往返）、`include/tuff/world/levelgen/structure_pieces_common.hpp`、`src/world/levelgen/structure_pieces_common.cpp`、`include/tuff/world/levelgen/jigsaw.hpp`、`src/world/levelgen/jigsaw.cpp`、`src/world/levelgen/noise_chunk_generator.cpp`、`CMakeLists.txt`。
+  - 4 个模块化结构实现（约 9,800 行 C++20）：
+    - `src/world/levelgen/structures/surface_structures.cpp`：`DesertPyramid`、`JungleTemple`、`SwampHut`、`Shipwreck`、`OceanRuin`、`RuinedPortal`
+    - `src/world/levelgen/structures/dungeon_structures.cpp`：`Mineshaft`（普通 + 恶地）、`NetherFortress`（15 种组件）、`Stronghold`（13 种组件 + 必含传送门室与 12 末地传送门框架）
+    - `src/world/levelgen/structures/monument_structure.cpp`：`OceanMonument`（5×5×3 房间连通图 + 12 种神殿壳体/核心金块房/湿海绵房组件）
+    - `src/world/levelgen/structures/mansion_endcity_structures.cpp`：`EndCity`（4 组递归生成器 + 末地船）与 `WoodlandMansion`（3 层 `MansionGrid` + 73 模板拼接 + 圆石地基填充）
+  - 测试与文档：扩展 `tests/worldgen_g3_structures_tests.cpp` 端到端覆盖全部 16/16 种结构并校验特征方块；更新 `tests/worldgen_spawn_stage_tests.cpp` 区分 `FEATURES` 阶段废弃矿井产生的 `minecraft:chest_minecart` 与 `SPAWN` 阶段 `CREATURE` 生物；更新 `docs/progress-tree.json`（已完成 82 → 83 / 110）、`README.md` 与 `docs/compatibility.md`。
+- 构建与验证：
+  - `cmake --build build --parallel` 零错误、新增结构文件零警告通过。
+  - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**。
+- 明确没做：
+  - 部分未支持实体生成点（如 `OceanMonument` 远古守卫者、`WoodlandMansion` 卫道士/唤魔者/悦灵、`EndCity` 潜影贝/展示框鞘翅）保留明确 `// TODO`；未运行真实 26.1 JVM 服务端同种子整图逐格差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」。

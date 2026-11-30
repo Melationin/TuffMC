@@ -801,6 +801,9 @@ StructureDefinition parseStructureDefinitionJson(const picojson::value &v,
         static_cast<float>(asNum(req(obj, "large_probability", id), id));
     def.clusterProbability =
         static_cast<float>(asNum(req(obj, "cluster_probability", id), id));
+  } else if (def.type == StructureType::Mineshaft) {
+    if (auto it = obj.find("mineshaft_type"); it != obj.end())
+      def.mineshaftType = asStr(it->second, id);
   } else if (def.type == StructureType::RuinedPortal) {
     if (auto it = obj.find("setups");
         it != obj.end() && it->second.is<picojson::array>()) {
@@ -967,11 +970,37 @@ nbt::Tag encodeChunkStructureDataTag(
     t.text = std::move(s);
     return t;
   };
+  auto makeFloat = [](float v) {
+    nbt::Tag t;
+    t.type = 5;
+    t.real = v;
+    return t;
+  };
+  auto makeIntArray = [](std::vector<std::int32_t> vals) {
+    nbt::Tag t;
+    t.type = 11;
+    t.ints = std::move(vals);
+    return t;
+  };
   auto makeBb = [](const BoundingBox &bb) {
     nbt::Tag t;
     t.type = 11;
     t.ints = {bb.minX, bb.minY, bb.minZ, bb.maxX, bb.maxY, bb.maxZ};
     return t;
+  };
+  auto dirToVanilla2D = [](Direction d) noexcept -> std::int32_t {
+    switch (d) {
+    case Direction::South:
+      return 0;
+    case Direction::West:
+      return 1;
+    case Direction::North:
+      return 2;
+    case Direction::East:
+      return 3;
+    default:
+      return -1;
+    }
   };
 
   nbt::Tag structuresTag;
@@ -1003,6 +1032,49 @@ nbt::Tag encodeChunkStructureDataTag(
                  makeStr(piece.templateId.empty() ? "redstone:piece"
                                                   : piece.templateId));
         addField(child, "BB", makeBb(piece.boundingBox));
+        if (piece.kind == StructurePiece::Kind::ProceduralPiece) {
+          addField(child, "O", makeInt(dirToVanilla2D(piece.orientation)));
+          addField(child, "GD", makeInt(piece.genDepth));
+          addField(child, "TuffKind",
+                   makeInt(static_cast<std::int32_t>(piece.kind)));
+          addField(child, "TuffProc",
+                   makeInt(static_cast<std::int32_t>(piece.proceduralType)));
+          addField(child, "TuffDir",
+                   makeInt(static_cast<std::int32_t>(piece.orientation)));
+          addField(child, "TuffVariant", makeInt(piece.variant));
+          addField(child, "TuffFlags",
+                   makeInt(static_cast<std::int32_t>(piece.flags)));
+          addField(child, "TuffIntegrity", makeFloat(piece.integrity));
+          if (!piece.lootTable.empty())
+            addField(child, "TuffLoot", makeStr(piece.lootTable));
+          if (!piece.extraData.empty()) {
+            std::vector<std::int32_t> extra(piece.extraData.begin(),
+                                            piece.extraData.end());
+            addField(child, "TuffExtra", makeIntArray(std::move(extra)));
+          }
+          if (piece.rotation != Rotation::None)
+            addField(child, "TuffRot",
+                     makeInt(static_cast<std::int32_t>(piece.rotation)));
+          if (piece.mirror != Mirror::None)
+            addField(child, "TuffMir",
+                     makeInt(static_cast<std::int32_t>(piece.mirror)));
+          if (piece.position.x != 0 || piece.position.y != 0 ||
+              piece.position.z != 0) {
+            addField(child, "TuffPos",
+                     makeIntArray(
+                         {piece.position.x, piece.position.y, piece.position.z}));
+          }
+          if (piece.pivot.x != 0 || piece.pivot.y != 0 || piece.pivot.z != 0) {
+            addField(child, "TuffPivot",
+                     makeIntArray({piece.pivot.x, piece.pivot.y, piece.pivot.z}));
+          }
+          if (!piece.processorListId.empty())
+            addField(child, "TuffProcList", makeStr(piece.processorListId));
+          if (piece.liquidSettings != LiquidSettings::ApplyWaterlogging) {
+            addField(child, "TuffLiq",
+                     makeInt(static_cast<std::int32_t>(piece.liquidSettings)));
+          }
+        }
         children.list.push_back(std::move(child));
       }
       addField(entry, "Children", std::move(children));
@@ -1085,8 +1157,93 @@ ChunkStructureData decodeChunkStructureDataTag(const nbt::Tag &structuresTag) {
             continue;
           StructurePiece piece;
           piece.boundingBox = bb;
-          if (const nbt::Tag *pid = child.get("id"); pid && pid->type == 8)
+          if (const nbt::Tag *pid = child.get("id");
+              pid && pid->type == 8 && pid->text != "redstone:piece") {
             piece.templateId = pid->text;
+          }
+          if (const nbt::Tag *kt = child.get("TuffKind");
+              kt && kt->type == 3 && kt->number >= 0 &&
+              kt->number <=
+                  static_cast<std::int64_t>(
+                      StructurePiece::Kind::ProceduralPiece)) {
+            piece.kind = static_cast<StructurePiece::Kind>(kt->number);
+          }
+          if (const nbt::Tag *pt = child.get("TuffProc");
+              pt && pt->type == 3 && pt->number >= 0 &&
+              pt->number <=
+                  static_cast<std::int64_t>(
+                      ProceduralPieceType::MonumentWingRoom)) {
+            piece.proceduralType = static_cast<ProceduralPieceType>(pt->number);
+          }
+          if (const nbt::Tag *dt = child.get("TuffDir");
+              dt && dt->type == 3 && dt->number >= 0 && dt->number <= 5) {
+            piece.orientation = static_cast<Direction>(dt->number);
+          } else if (const nbt::Tag *ot = child.get("O"); ot && ot->type == 3) {
+            switch (ot->number) {
+            case 0:
+              piece.orientation = Direction::South;
+              break;
+            case 1:
+              piece.orientation = Direction::West;
+              break;
+            case 2:
+              piece.orientation = Direction::North;
+              break;
+            case 3:
+              piece.orientation = Direction::East;
+              break;
+            default:
+              piece.orientation = Direction::Down;
+              break;
+            }
+          }
+          if (const nbt::Tag *gd = child.get("GD"); gd && gd->type == 3)
+            piece.genDepth = static_cast<int>(gd->number);
+          if (const nbt::Tag *vt = child.get("TuffVariant");
+              vt && vt->type == 3) {
+            piece.variant = static_cast<int>(vt->number);
+          }
+          if (const nbt::Tag *ft = child.get("TuffFlags");
+              ft && ft->type == 3) {
+            piece.flags = static_cast<std::uint32_t>(
+                static_cast<std::int32_t>(ft->number));
+          }
+          if (const nbt::Tag *it = child.get("TuffIntegrity");
+              it && (it->type == 5 || it->type == 6)) {
+            piece.integrity = static_cast<float>(it->real);
+          }
+          if (const nbt::Tag *lt = child.get("TuffLoot");
+              lt && lt->type == 8) {
+            piece.lootTable = lt->text;
+          }
+          if (const nbt::Tag *et = child.get("TuffExtra");
+              et && et->type == 11) {
+            piece.extraData.assign(et->ints.begin(), et->ints.end());
+          }
+          if (const nbt::Tag *rt = child.get("TuffRot");
+              rt && rt->type == 3 && rt->number >= 0 && rt->number <= 3) {
+            piece.rotation = static_cast<Rotation>(rt->number);
+          }
+          if (const nbt::Tag *mt = child.get("TuffMir");
+              mt && mt->type == 3 && mt->number >= 0 && mt->number <= 2) {
+            piece.mirror = static_cast<Mirror>(mt->number);
+          }
+          if (const nbt::Tag *ptag = child.get("TuffPos");
+              ptag && ptag->type == 11 && ptag->ints.size() == 3) {
+            piece.position = Pos{ptag->ints[0], ptag->ints[1], ptag->ints[2]};
+          }
+          if (const nbt::Tag *pvtag = child.get("TuffPivot");
+              pvtag && pvtag->type == 11 && pvtag->ints.size() == 3) {
+            piece.pivot = Pos{pvtag->ints[0], pvtag->ints[1], pvtag->ints[2]};
+          }
+          if (const nbt::Tag *plt = child.get("TuffProcList");
+              plt && plt->type == 8) {
+            piece.processorListId = plt->text;
+          }
+          if (const nbt::Tag *lqt = child.get("TuffLiq");
+              lqt && lqt->type == 3 && (lqt->number == 0 || lqt->number == 1)) {
+            piece.liquidSettings = static_cast<LiquidSettings>(lqt->number);
+          }
           start.pieces.push_back(std::move(piece));
         }
       }

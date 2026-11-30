@@ -6,6 +6,10 @@
 #include "tuff/world/levelgen/biome_source.hpp"
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
+#include "tuff/world/levelgen/structures/dungeon_structures.hpp"
+#include "tuff/world/levelgen/structures/mansion_endcity_structures.hpp"
+#include "tuff/world/levelgen/structures/monument_structure.hpp"
+#include "tuff/world/levelgen/structures/surface_structures.hpp"
 #include "tuff/world/levelgen/surface_rules.hpp"
 
 #include <algorithm>
@@ -1421,19 +1425,39 @@ std::optional<StructureStart> generateStructureStart(
     }
   }
 
-  // TODO(G-3): 其余独立程序/半程序结构类型（Mineshaft、Stronghold、Fortress、
-  // OceanMonument、WoodlandMansion、EndCity、RuinedPortal、Shipwreck、OceanRuin、
-  // DesertPyramid、JungleTemple、SwampHut）当前尚未逐子类移植完整随机子件构造，
-  // 待后续增量补全，此处不伪造假方块返回 std::nullopt。
-  return std::nullopt;
+  switch (def.type) {
+  case StructureType::DesertPyramid:
+  case StructureType::JungleTemple:
+  case StructureType::SwampHut:
+  case StructureType::Shipwreck:
+  case StructureType::OceanRuin:
+  case StructureType::RuinedPortal:
+    return generateSurfaceStructureStart(def, gen, rs, structState, worldSeed,
+                                         chunkPos, minY, height);
+  case StructureType::Mineshaft:
+  case StructureType::Fortress:
+  case StructureType::Stronghold:
+    return generateDungeonStructureStart(def, gen, rs, structState, worldSeed,
+                                         chunkPos, minY, height);
+  case StructureType::OceanMonument:
+    return generateOceanMonumentStart(def, gen, rs, structState, worldSeed,
+                                      chunkPos, minY, height);
+  case StructureType::EndCity:
+  case StructureType::WoodlandMansion:
+    return generateMansionOrEndCityStart(def, gen, rs, structState, worldSeed,
+                                         chunkPos, minY, height);
+  default:
+    return std::nullopt;
+  }
 }
 
 namespace {
 
 bool placeTemplateCore(std::string_view templateId,
-                       std::string_view processorListId, Pos position,
-                       Rotation rotation, Mirror mirror, Pos pivot,
-                       const BoundingBox &clipBounds,
+                       std::string_view processorListId,
+                       std::span<const StructureProcessor> inlineProcessors,
+                       Pos position, Rotation rotation, Mirror mirror,
+                       Pos pivot, const BoundingBox &clipBounds,
                        LiquidSettings liquidSettings, bool overwriteAirOnly,
                        bool rigidProjection,
                        const StructureTemplateCache &templates,
@@ -1516,6 +1540,10 @@ bool placeTemplateCore(std::string_view templateId,
       }
     }
   }
+  for (const auto &proc : inlineProcessors) {
+    applyProcessorRulePass(proc, region, position, position, processed,
+                           originals, removed, rng, useRngForBlockRot);
+  }
 
   bool anyPlaced = false;
   for (std::size_t i = 0; i < processed.size(); ++i) {
@@ -1536,6 +1564,41 @@ bool placeTemplateCore(std::string_view templateId,
     if (region.setBlockState(info.pos.x, info.pos.y, info.pos.z, targetState,
                              flags)) {
       anyPlaced = true;
+      if (info.nbt.has_value() && info.nbt->type == 10 &&
+          info.nbt->get("LootTable") != nullptr) {
+        nbt::Tag beTag = *info.nbt;
+        auto setField = [&](std::string key, nbt::Tag val) {
+          if (auto it = beTag.compound.find(key); it != beTag.compound.end()) {
+            it->second = std::move(val);
+          } else {
+            beTag.compoundOrder.push_back(key);
+            beTag.compound.emplace(std::move(key), std::move(val));
+          }
+        };
+        auto mkInt = [](std::int32_t v) {
+          nbt::Tag t;
+          t.type = 3;
+          t.number = v;
+          return t;
+        };
+        setField("x", mkInt(info.pos.x));
+        setField("y", mkInt(info.pos.y));
+        setField("z", mkInt(info.pos.z));
+        if (beTag.get("id") == nullptr) {
+          nbt::Tag idTag;
+          idTag.type = 8;
+          if (targetState.is(Blocks::BARREL))
+            idTag.text = "minecraft:barrel";
+          else if (targetState.is(Blocks::DISPENSER))
+            idTag.text = "minecraft:dispenser";
+          else if (targetState.is(Blocks::DROPPER))
+            idTag.text = "minecraft:dropper";
+          else
+            idTag.text = "minecraft:chest";
+          setField("id", std::move(idTag));
+        }
+        (void)region.addPendingBlockEntity(std::move(beTag));
+      }
     }
   }
   return anyPlaced;
@@ -1561,11 +1624,83 @@ void placeStructurePieceBlocks(const StructurePiece &piece,
     return;
   }
 
+  if (piece.kind == StructurePiece::Kind::ProceduralPiece) {
+    switch (piece.proceduralType) {
+    case ProceduralPieceType::None:
+      return;
+    case ProceduralPieceType::DesertPyramid:
+    case ProceduralPieceType::JungleTemple:
+    case ProceduralPieceType::SwampHut:
+    case ProceduralPieceType::Shipwreck:
+    case ProceduralPieceType::OceanRuin:
+    case ProceduralPieceType::RuinedPortal:
+      placeSurfaceStructurePiece(piece, templates, registries, region,
+                                 chunkBounds, rng);
+      return;
+    case ProceduralPieceType::MineshaftRoom:
+    case ProceduralPieceType::MineshaftCorridor:
+    case ProceduralPieceType::MineshaftCrossing:
+    case ProceduralPieceType::MineshaftStairs:
+    case ProceduralPieceType::FortressBridgeCrossing:
+    case ProceduralPieceType::FortressBridgeEndFiller:
+    case ProceduralPieceType::FortressBridgeStraight:
+    case ProceduralPieceType::FortressCastleCorridorStairs:
+    case ProceduralPieceType::FortressCastleCorridorTBalcony:
+    case ProceduralPieceType::FortressCastleEntrance:
+    case ProceduralPieceType::FortressCastleSmallCorridor:
+    case ProceduralPieceType::FortressCastleSmallCorridorCrossing:
+    case ProceduralPieceType::FortressCastleSmallCorridorLeftTurn:
+    case ProceduralPieceType::FortressCastleSmallCorridorRightTurn:
+    case ProceduralPieceType::FortressCastleStalkRoom:
+    case ProceduralPieceType::FortressMonsterThrone:
+    case ProceduralPieceType::FortressRoomCrossing:
+    case ProceduralPieceType::FortressStairsRoom:
+    case ProceduralPieceType::FortressStart:
+    case ProceduralPieceType::StrongholdChestCorridor:
+    case ProceduralPieceType::StrongholdFillerCorridor:
+    case ProceduralPieceType::StrongholdFiveCrossing:
+    case ProceduralPieceType::StrongholdLeftTurn:
+    case ProceduralPieceType::StrongholdLibrary:
+    case ProceduralPieceType::StrongholdPortalRoom:
+    case ProceduralPieceType::StrongholdPrisonHall:
+    case ProceduralPieceType::StrongholdRightTurn:
+    case ProceduralPieceType::StrongholdRoomCrossing:
+    case ProceduralPieceType::StrongholdStairsDown:
+    case ProceduralPieceType::StrongholdStart:
+    case ProceduralPieceType::StrongholdStraight:
+    case ProceduralPieceType::StrongholdStraightStairsDown:
+      placeDungeonStructurePiece(piece, templates, registries, region,
+                                 chunkBounds, rng);
+      return;
+    case ProceduralPieceType::MonumentBuilding:
+    case ProceduralPieceType::MonumentCoreRoom:
+    case ProceduralPieceType::MonumentDoubleXRoom:
+    case ProceduralPieceType::MonumentDoubleXYRoom:
+    case ProceduralPieceType::MonumentDoubleYRoom:
+    case ProceduralPieceType::MonumentDoubleYZRoom:
+    case ProceduralPieceType::MonumentDoubleZRoom:
+    case ProceduralPieceType::MonumentEntryRoom:
+    case ProceduralPieceType::MonumentPenthouse:
+    case ProceduralPieceType::MonumentSimpleRoom:
+    case ProceduralPieceType::MonumentSimpleTopRoom:
+    case ProceduralPieceType::MonumentWingRoom:
+      placeOceanMonumentPiece(piece, templates, registries, region, chunkBounds,
+                              rng);
+      return;
+    case ProceduralPieceType::EndCity:
+    case ProceduralPieceType::WoodlandMansion:
+      placeMansionOrEndCityPiece(piece, templates, registries, region,
+                                 chunkBounds, rng);
+      return;
+    }
+    return;
+  }
+
   (void)placeTemplateCore(
-      piece.templateId, piece.processorListId, piece.position, piece.rotation,
-      piece.mirror, piece.pivot, chunkBounds, piece.liquidSettings,
-      piece.overwriteAirOnly, piece.rigidProjection, templates, registries,
-      region, rng, false, 18);
+      piece.templateId, piece.processorListId, {}, piece.position,
+      piece.rotation, piece.mirror, piece.pivot, chunkBounds,
+      piece.liquidSettings, piece.overwriteAirOnly, piece.rigidProjection,
+      templates, registries, region, rng, false, 18);
 }
 
 bool placeStructureTemplateWithProcessors(
@@ -1575,10 +1710,54 @@ bool placeStructureTemplateWithProcessors(
     const StructureTemplateCache &templates,
     const WorldgenRegistries &registries, WorldGenRegion &region,
     RandomSource &rng, bool useRngForBlockRot, int flags) {
-  return placeTemplateCore(templateId, processorListId, position, rotation,
+  return placeTemplateCore(templateId, processorListId, {}, position, rotation,
                            mirror, pivot, clipBounds, liquidSettings, false,
                            true, templates, registries, region, rng,
                            useRngForBlockRot, flags);
+}
+
+bool placeStructureTemplateWithCustomProcessors(
+    std::string_view templateId,
+    std::span<const StructureProcessor> inlineProcessors, Pos position,
+    Rotation rotation, Mirror mirror, Pos pivot, const BoundingBox &clipBounds,
+    LiquidSettings liquidSettings, const StructureTemplateCache &templates,
+    const WorldgenRegistries &registries, WorldGenRegion &region,
+    RandomSource &rng, bool overwriteAirOnly, bool useRngForBlockRot,
+    int flags, std::string_view processorListId) {
+  return placeTemplateCore(templateId, processorListId, inlineProcessors,
+                           position, rotation, mirror, pivot, clipBounds,
+                           liquidSettings, overwriteAirOnly, true, templates,
+                           registries, region, rng, useRngForBlockRot, flags);
+}
+
+void forEachTemplateDataMarker(
+    std::string_view templateId, Pos position, Rotation rotation, Mirror mirror,
+    Pos pivot, const BoundingBox &clipBounds,
+    const StructureTemplateCache &templates,
+    const std::function<void(std::string_view metadata, Pos worldPos)>
+        &callback) {
+  if (!callback)
+    return;
+  const auto *tmpl = templates.getOrLoad(templateId);
+  if (!tmpl || tmpl->palettes.empty())
+    return;
+  for (const auto &b : tmpl->palettes.front().blocks) {
+    if (!b.state.is(Blocks::STRUCTURE_BLOCK) || !b.nbt.has_value())
+      continue;
+    const nbt::Tag *modeTag = b.nbt->get("mode");
+    if (!modeTag || modeTag->type != 8 || modeTag->text != "DATA")
+      continue;
+    const Pos tp =
+        StructureTemplate::transformPos(b.pos, mirror, rotation, pivot);
+    const Pos worldPos{tp.x + position.x, tp.y + position.y, tp.z + position.z};
+    if (!clipBounds.isInside(worldPos.x, worldPos.y, worldPos.z))
+      continue;
+    const nbt::Tag *metaTag = b.nbt->get("metadata");
+    const std::string_view metadata =
+        (metaTag && metaTag->type == 8) ? std::string_view(metaTag->text)
+                                        : std::string_view{};
+    callback(metadata, worldPos);
+  }
 }
 
 } // namespace tuff::worldgen
