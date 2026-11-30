@@ -114,6 +114,10 @@ public:
   void blockUpdate(Pos, const BlockState &);
   void flushBlockUpdates();
   void blockEvent(const BlockEvent &);
+  void levelEvent(const LevelEventBroadcast &event, bool sameDimension = true);
+  void playSound(const SoundBroadcast &event);
+  void playEntitySound(const EntitySoundBroadcast &event);
+  void sendParticles(const ParticleBroadcast &event);
   void sendBlockEntityData(Pos pos, int typeId, const Bytes &networkNbt);
   void blockEntityUpdated(const BlockEntity &be);
   void explosion(Vec3 center, float radius, int blockCount);

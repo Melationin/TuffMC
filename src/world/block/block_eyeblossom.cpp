@@ -63,6 +63,13 @@ struct RandomTickEyeblossomHost {
   void gameEvent(GameEventId event, Pos pos, const GameEventContext &ctx) {
     level.gameEvent(event, pos, ctx);
   }
+  void spawnTransformParticle(Pos, bool, Random &random) {
+    // 保持与原版一致的 4 次 `nextDouble()` 消费；TODO: `RandomTickAccess` 尚未提供粒子广播接口。
+    (void)random.nextDouble();
+    (void)random.nextDouble();
+    (void)random.nextDouble();
+    (void)random.nextDouble();
+  }
 };
 
 struct WorldEyeblossomHost {
@@ -75,6 +82,19 @@ struct WorldEyeblossomHost {
   }
   void gameEvent(GameEventId event, Pos pos, const GameEventContext &ctx) {
     world.gameEvent(event, pos, ctx);
+  }
+  void spawnTransformParticle(Pos pos, bool nowOpen, Random &random) {
+    const Vec3 start{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+    const double lifetime = 0.5 + random.nextDouble();
+    const double vx = random.nextDouble() - 0.5;
+    const double vy = random.nextDouble() + 1.0;
+    const double vz = random.nextDouble() - 0.5;
+    const Vec3 target{start.x + vx * lifetime, start.y + vy * lifetime,
+                      start.z + vz * lifetime};
+    const std::int32_t rgb = nowOpen ? 16545810 : 6250335;
+    const std::int32_t duration = static_cast<std::int32_t>(20.0 * lifetime);
+    world.sendParticles("minecraft:trail", start, 1, Vec3{0.0, 0.0, 0.0}, 0.0f,
+                        TrailParticlePayload{target, rgb, duration});
   }
 };
 
@@ -89,10 +109,7 @@ bool eyeblossomTryChangeState(Host &host, Pos pos, const BlockState &state,
     return false;
   host.setBlock(pos, eyeblossomOppositeState(state));
   host.gameEvent(GameEventId::BlockChange, pos, GameEventContext::of(state));
-  // TODO(Batch 11): `newType.spawnTransformParticle(level, pos, random)` 与
-  // `playSound(null, pos, longSwitchSound, BLOCKS, 1.0F, 1.0F)`。原版在排邻近刻之前会先
-  // 消费 4 个 `nextDouble()` 用于粒子；本仓库尚无粒子系统，粒子落地时必须把这一步补回
-  // 同一位置，否则邻近重排刻的随机序列与带粒子的原版不一致。
+  host.spawnTransformParticle(pos, !isOpen, random);
   // `BlockPos.betweenClosed`：x 最快、其次 y、最后 z。
   for (int z = pos.z - 3; z <= pos.z + 3; ++z) {
     for (int y = pos.y - 2; y <= pos.y + 2; ++y) {
@@ -137,8 +154,8 @@ RandomTickResult pottedEyeblossomRandomTick(RandomTickAccess &level, Pos pos,
   if (eyeblossomShouldBeOpen(state, host.open()) == isOpen)
     return RandomTickResult::Applied;
   host.setBlock(pos, eyeblossomOppositeState(state));
-  // TODO(Batch 11): `newType.spawnTransformParticle` 与 `playSound(longSwitchSound)`。
-  (void)random;
+  host.spawnTransformParticle(pos, !isOpen, random);
+  // TODO: `RandomTickAccess` 尚未提供 `playSound` 接口以播放 `longSwitchSound`。
   return RandomTickResult::Applied;
 }
 
@@ -148,7 +165,12 @@ RandomTickResult pottedEyeblossomRandomTick(RandomTickAccess &level, Pos pos,
 void eyeblossomTick(World &world, Pos pos, const BlockState &state,
                     Random &random) {
   WorldEyeblossomHost host{world};
-  eyeblossomTryChangeState(host, pos, state, random);
+  if (eyeblossomTryChangeState(host, pos, state, random)) {
+    const bool nowOpen = !eyeblossomIsOpenVariant(state);
+    world.playSound(nowOpen ? "minecraft:block.eyeblossom.open"
+                            : "minecraft:block.eyeblossom.close",
+                    SoundSource::Blocks, pos, 1.0f, 1.0f);
+  }
 }
 
 

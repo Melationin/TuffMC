@@ -302,6 +302,19 @@ int bigDripleafTiltDelay(int tilt) {
   return -1;
 }
 
+float dripleafTiltPitch(Pos pos, std::int64_t gameTime) noexcept {
+  std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.x)) |
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.y)) << 21) |
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.z)) << 42);
+  x ^= static_cast<std::uint64_t>(gameTime) * 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  x ^= (x >> 31);
+  const float unit =
+      static_cast<float>((x >> 40) & 0xFFFFFFu) / static_cast<float>(1u << 24);
+  return 0.8f + unit * 0.4f;
+}
+
 void bigDripleafSetTilt(World &world, Pos pos, const BlockState &state,
                         int tilt) {
   const int previousTilt =
@@ -312,7 +325,14 @@ void bigDripleafSetTilt(World &world, Pos pos, const BlockState &state,
   if (tilt != 1 && tilt != previousTilt) {
     world.gameEvent(GameEventId::BlockChange, pos);
   }
-  // TODO: `playTiltSound` / `playSound(BIG_DRIPLEAF_TILT_UP|DOWN)`（Batch 11）。
+  if (tilt == 0 && previousTilt != 0) {
+    world.playSound("minecraft:block.big_dripleaf.tilt_up", SoundSource::Blocks,
+                    pos, 1.0f, dripleafTiltPitch(pos, world.gameTime()));
+  } else if (tilt == 2 || tilt == 3) {
+    world.playSound("minecraft:block.big_dripleaf.tilt_down",
+                    SoundSource::Blocks, pos, 1.0f,
+                    dripleafTiltPitch(pos, world.gameTime()));
+  }
 }
 
 void bigDripleafTick(World &world, Pos pos, const BlockState &state, Random &) {
@@ -383,8 +403,9 @@ void frogspawnTick(World &world, Pos pos, const BlockState &, Random &random) {
   }
   // `hatchFrogspawn`：`destroyBlock(level, pos)`（不掉落）+ 音效 + 蝌蚪。
   detail::destroyBlockWithFluidFallback(world, pos, false);
-  // TODO: `SoundEvents.FROGSPAWN_HATCH`（Batch 11 的 playSound）；
-  // `FrogspawnBlock.spawnTadpoles` 见上方 TODO——`minecraft:tadpole` 在 `mob.cpp` 里缺 `MobSpecFlag::Supported`，
+  world.playSound("minecraft:block.frogspawn.hatch", SoundSource::Blocks, pos,
+                  1.0f, 1.0f);
+  // TODO: `FrogspawnBlock.spawnTadpoles` 见上方 TODO——`minecraft:tadpole` 在 `mob.cpp` 里缺 `MobSpecFlag::Supported`，
   // `createMob` 会拒绝，无法生成实体。这里**不**消耗任何随机数。
   (void)random;
 }

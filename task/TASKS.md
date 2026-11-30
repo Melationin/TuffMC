@@ -252,3 +252,27 @@
     （原 99 + 新增 `storage_block_entities`）。
 - 明确没做：见 `docs/batch5-storage-block-entities.md` 的 D13；未运行真实 26.1
   服务端差分测试，结论属于「源码逐行对照 + C++ CTest 回归」。
+
+---
+
+### 2026-11-30 — 通用 LevelEvent、音效与粒子广播管线（核心 API + 协议 775 + 全量发射点）
+
+- 范围：实现对齐 Minecraft 26.1 的通用 `LevelEvent`、位置音效、实体音效与粒子广播体系，贯通官方协议 775 导出、`tuff_core` 无网络耦合观察者接口、`tuff_protocol`/`tuff_server` 广播编码与全部预留发射点。
+- 源码依据（只读 26.1 Java 源码）：
+  - `world/level/block/LevelEvent.java`、`sounds/{SoundEvent,SoundSource}.java`
+  - `core/particles/{ParticleTypes,BlockParticleOption,ItemParticleOption,ColorParticleOption,DustParticleOptions,DustColorTransitionOptions,PowerParticleOption,SpellParticleOption,SculkChargeParticleOptions,ShriekParticleOption,VibrationParticleOption,TrailParticleOption}.java`
+  - `world/level/gameevent/{PositionSource,PositionSourceType,BlockPositionSource,EntityPositionSource}.java`
+  - `network/protocol/game/{ClientboundLevelEventPacket,ClientboundSoundPacket,ClientboundSoundEntityPacket,ClientboundLevelParticlesPacket}.java`
+  - `server/level/ServerLevel.java`（`levelEvent` 64 格、`globalLevelEvent` 32 格夹紧与跨维广播、`playSeededSound`、`sendParticles` 32/512 格门槛）及各对应方块/流体/生物/幽匿 Java 源码。
+- 关键改动：
+  - 协议 775 官方导出：`validation/protocol775/ExportProtocol.java` 新增导出 `sound_events.tsv`（1,902 项）、`particle_types.tsv`（117 项）、`position_source_types.tsv`（2 项）。
+  - `tuff_core`（零 `tuff/network/*` 依赖）：新增 `include/tuff/world/level/level_effects.hpp` 与 `src/world/level/level_effects.cpp`（全量 82 个 `LevelEvents` 常量、`SoundSource`、零虚表 `LevelEventBroadcast` / `SoundBroadcast` / `EntitySoundBroadcast` / `ParticleBroadcast` 及全部 12 类 `ParticlePayload`）；扩展 `WorldObservers`（4 个观测钩子）、`World`（7 个发射 API 与独立 `soundSeedGenerator_` 不扰动 `World::random`）与 `global_sound_events` 游戏规则。
+  - `tuff_protocol` / `tuff_server`：`wire.hpp`/`wire.cpp` 加载新 TSV 并实现 4 个精确 26.1 协议包编码器；`session_tracking.cpp` 实现距离/排除/全局 32 格夹紧与方块状态解析；`server_main.cpp` 完成绑定与清理（含 `globalEvent` 跨维扇出）。
+  - 发射点接通：`fluid_flow.cpp`、`torch.cpp`、`controls.cpp`、`piston.cpp`、`level_ticks.cpp`、`mechanism_and_misc_blocks.cpp`、`building_blocks.cpp`、`aquatic_blocks.cpp`、`block_eyeblossom.cpp`、`block_families_internal.hpp`、`storage_entities.cpp`、`item_use.cpp`、`vibration_system.cpp`、`sculk_blocks.cpp`、`sculk_entities.cpp`、`nether_mobs.cpp`、`aquatic_mobs.cpp`、`animal_goals.cpp`。
+  - 进度树与文档：同步更新 `docs/progress-tree.json`（已完成叶节点 80 → 82 / 110）、`README.md`、`docs/compatibility.md`。
+- 构建与验证：
+  - `cmake --build build --parallel` 零错误通过。
+  - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**（新增 `level_effects` 回归与 `wire`/`protocol` 协议测试）。
+  - 官方 26.1 编解码回读（`VerifyPackets.java` + 原版 26.1 `server.jar`）：**22/22** 个 `level_event` / `sound` / `sound_entity` / 全部 12 类 `level_particles` 数据包零尾字节校验通过。
+- 明确没做：
+  - `RandomTickAccess` 离线宿主中眼球花 `playSound` 暂留 TODO；`doorNeighborChanged`/`trapdoorNeighborChanged` 红石触发侧门音效与未建模长尾方块音效后续按需补齐；未运行真实 26.1 客户端联机逐刻差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归 + 官方 26.1 编解码器回读校验」。

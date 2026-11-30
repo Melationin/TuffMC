@@ -565,6 +565,10 @@ public:
       world->observers().hurtAnimationObserver = {};
       world->observers().entityAnimateObserver = {};
       world->observers().explosionObserver = {};
+      world->observers().levelEventObserver = {};
+      world->observers().soundObserver = {};
+      world->observers().soundEntityObserver = {};
+      world->observers().particleObserver = {};
       world->observers().fallingBlockLandObserver = {};
       world->observers().weatherEventObserver = {};
     }
@@ -1453,6 +1457,42 @@ int runServer(int argc, char **argv) {
             writer.submit(c, c->session.takeOutputItems());
           }
       };
+      targetWorld.observers().levelEventObserver =
+          [&, wp](const LevelEventBroadcast &event) {
+            for (auto &c : connections) {
+              if (c->dead)
+                continue;
+              const bool sameDimension = (&c->session.world() == wp);
+              if (!event.globalEvent && !sameDimension)
+                continue;
+              c->session.levelEvent(event, sameDimension);
+              writer.submit(c, c->session.takeOutputItems());
+            }
+          };
+      targetWorld.observers().soundObserver =
+          [&, wp](const SoundBroadcast &event) {
+            for (auto &c : connections)
+              if (!c->dead && &c->session.world() == wp) {
+                c->session.playSound(event);
+                writer.submit(c, c->session.takeOutputItems());
+              }
+          };
+      targetWorld.observers().soundEntityObserver =
+          [&, wp](const EntitySoundBroadcast &event) {
+            for (auto &c : connections)
+              if (!c->dead && &c->session.world() == wp) {
+                c->session.playEntitySound(event);
+                writer.submit(c, c->session.takeOutputItems());
+              }
+          };
+      targetWorld.observers().particleObserver =
+          [&, wp](const ParticleBroadcast &event) {
+            for (auto &c : connections)
+              if (!c->dead && &c->session.world() == wp) {
+                c->session.sendParticles(event);
+                writer.submit(c, c->session.takeOutputItems());
+              }
+          };
       targetWorld.observers().fallingBlockLandObserver =
           [&, wp](int entityId, Pos pos, const BlockState &state) {
             for (auto &c : connections)

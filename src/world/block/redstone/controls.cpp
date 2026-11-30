@@ -66,6 +66,56 @@ void pressurePlateUpdateNeighbours(World &world, Pos pos,
   world.updateNeighborsAt(pos.relative(Direction::Down), state.block());
 }
 
+std::string_view buttonSoundId(const BlockState &state, bool pressed) {
+  if (state.is(Blocks::STONE_BUTTON) ||
+      state.is(Blocks::POLISHED_BLACKSTONE_BUTTON)) {
+    return pressed ? "minecraft:block.stone_button.click_on"
+                   : "minecraft:block.stone_button.click_off";
+  }
+  if (state.is(Blocks::CHERRY_BUTTON)) {
+    return pressed ? "minecraft:block.cherry_wood_button.click_on"
+                   : "minecraft:block.cherry_wood_button.click_off";
+  }
+  if (state.is(Blocks::CRIMSON_BUTTON) || state.is(Blocks::WARPED_BUTTON)) {
+    return pressed ? "minecraft:block.nether_wood_button.click_on"
+                   : "minecraft:block.nether_wood_button.click_off";
+  }
+  if (state.is(Blocks::BAMBOO_BUTTON)) {
+    return pressed ? "minecraft:block.bamboo_wood_button.click_on"
+                   : "minecraft:block.bamboo_wood_button.click_off";
+  }
+  return pressed ? "minecraft:block.wooden_button.click_on"
+                 : "minecraft:block.wooden_button.click_off";
+}
+
+std::string_view pressurePlateSoundId(const BlockState &state, bool pressed) {
+  if (state.is(Blocks::STONE_PRESSURE_PLATE) ||
+      state.is(Blocks::POLISHED_BLACKSTONE_PRESSURE_PLATE)) {
+    return pressed ? "minecraft:block.stone_pressure_plate.click_on"
+                   : "minecraft:block.stone_pressure_plate.click_off";
+  }
+  if (state.is(Blocks::LIGHT_WEIGHTED_PRESSURE_PLATE) ||
+      state.is(Blocks::HEAVY_WEIGHTED_PRESSURE_PLATE)) {
+    return pressed ? "minecraft:block.metal_pressure_plate.click_on"
+                   : "minecraft:block.metal_pressure_plate.click_off";
+  }
+  if (state.is(Blocks::CHERRY_PRESSURE_PLATE)) {
+    return pressed ? "minecraft:block.cherry_wood_pressure_plate.click_on"
+                   : "minecraft:block.cherry_wood_pressure_plate.click_off";
+  }
+  if (state.is(Blocks::CRIMSON_PRESSURE_PLATE) ||
+      state.is(Blocks::WARPED_PRESSURE_PLATE)) {
+    return pressed ? "minecraft:block.nether_wood_pressure_plate.click_on"
+                   : "minecraft:block.nether_wood_pressure_plate.click_off";
+  }
+  if (state.is(Blocks::BAMBOO_PRESSURE_PLATE)) {
+    return pressed ? "minecraft:block.bamboo_wood_pressure_plate.click_on"
+                   : "minecraft:block.bamboo_wood_pressure_plate.click_off";
+  }
+  return pressed ? "minecraft:block.wooden_pressure_plate.click_on"
+                 : "minecraft:block.wooden_pressure_plate.click_off";
+}
+
 void pressurePlateApplySignal(World &world, Pos pos, const BlockState &state,
                               int oldSignal, int signal) {
   if (oldSignal != signal) {
@@ -79,8 +129,12 @@ void pressurePlateApplySignal(World &world, Pos pos, const BlockState &state,
     world.setBlock(pos, next, 2);
     pressurePlateUpdateNeighbours(world, pos, next);
     if (oldSignal == 0 && signal > 0) {
+      world.playSound(pressurePlateSoundId(next, true), SoundSource::Blocks, pos,
+                      1.0f, 1.0f);
       world.gameEvent(GameEventId::BlockActivate, pos);
     } else if (oldSignal > 0 && signal == 0) {
+      world.playSound(pressurePlateSoundId(next, false), SoundSource::Blocks,
+                      pos, 1.0f, 1.0f);
       world.gameEvent(GameEventId::BlockDeactivate, pos);
     }
   }
@@ -105,10 +159,11 @@ bool leverUse(World &world, Pos pos, const BlockState &state, Entity *source) {
                  poweredOf(state) ? std::uint8_t{0} : std::uint8_t{1});
   world.setBlock(pos, next, 3);
   faceAttachedUpdateNeighbours(world, pos, next);
+  world.playSound("minecraft:block.lever.click", SoundSource::Blocks, pos, 0.3f,
+                  poweredOf(next) ? 0.6f : 0.5f);
   world.gameEvent(poweredOf(next) ? GameEventId::BlockActivate
                                   : GameEventId::BlockDeactivate,
                   pos, GameEventContext::of(source));
-  // TODO(Batch 11): lever sound.
   return true;
 }
 
@@ -119,9 +174,13 @@ bool buttonUse(World &world, Pos pos, const BlockState &state, Entity *source) {
   world.setBlock(pos, next, 3);
   faceAttachedUpdateNeighbours(world, pos, next);
   world.scheduleTick(pos, next.block(), buttonPressedTime(next));
+  const std::optional<int> excludePlayer =
+      (source && source->isPlayer()) ? std::optional<int>(source->id)
+                                     : std::nullopt;
+  world.playSound(buttonSoundId(next, true), SoundSource::Blocks, pos, 1.0f,
+                  1.0f, excludePlayer);
   world.gameEvent(GameEventId::BlockActivate, pos,
                   GameEventContext::of(source));
-  // TODO(Batch 11): button sound.
   return true;
 }
 
@@ -191,8 +250,9 @@ void buttonTick(World &world, Pos pos, const BlockState &state, Random &) {
   const BlockState next = state.with(PropertyKind::Powered, std::uint8_t{0});
   world.setBlock(pos, next, 3);
   faceAttachedUpdateNeighbours(world, pos, next);
+  world.playSound(buttonSoundId(next, false), SoundSource::Blocks, pos, 1.0f,
+                  1.0f);
   world.gameEvent(GameEventId::BlockDeactivate, pos);
-  // TODO(Batch 11): button sound.
 }
 
 void targetOnPlace(World &world, Pos pos, const BlockState &state,

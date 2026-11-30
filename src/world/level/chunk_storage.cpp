@@ -372,6 +372,8 @@ void World::setRandomSequences(std::shared_ptr<RandomSequences> sequences) {
 void World::setSeed(std::uint64_t value) {
   seed = value;
   random.setSeed(static_cast<std::int64_t>(value));
+  soundSeedGenerator_.setSeed(
+      static_cast<std::int64_t>(value ^ 0x5EED500D12345678ULL));
   randValue_ = static_cast<std::uint32_t>(
       (value ^ (value >> 32)) * 0x9E3779B9u + 1013904223u);
 }

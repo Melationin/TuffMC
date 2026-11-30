@@ -5,6 +5,7 @@
 #include "tuff/world/level/chunk_map.hpp"
 #include "tuff/world/chunk/chunk_section.hpp"
 #include "tuff/world/level/engine_types.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/player_spatial_grid.hpp"
 #include "tuff/world/light/chunk_input.hpp"
@@ -260,6 +261,29 @@ public:
   void gameEvent(GameEventId event, Vec3 pos, const GameEventContext &ctx);
   void gameEvent(GameEventId event, Pos pos);
   void gameEvent(GameEventId event, Pos pos, const GameEventContext &ctx);
+  // 26.1 世界级视觉与听觉广播（经 `WorldObservers` 解耦派发给协议层；无观测器时零开销）。
+  void levelEvent(int type, Pos pos, int data = 0,
+                  std::optional<int> excludeEntityId = std::nullopt);
+  void levelEventBlockState(int type, Pos pos, const BlockState &state,
+                            std::optional<int> excludeEntityId = std::nullopt);
+  void globalLevelEvent(int type, Pos pos, int data = 0);
+  void playSound(std::string_view soundId, SoundSource source, Vec3 pos,
+                 float volume = 1.0f, float pitch = 1.0f,
+                 std::optional<int> excludeEntityId = std::nullopt,
+                 std::optional<float> fixedRange = std::nullopt);
+  void playSound(std::string_view soundId, SoundSource source, Pos pos,
+                 float volume = 1.0f, float pitch = 1.0f,
+                 std::optional<int> excludeEntityId = std::nullopt);
+  void playEntitySound(std::string_view soundId, SoundSource source,
+                       const Entity &entity, float volume = 1.0f,
+                       float pitch = 1.0f,
+                       std::optional<int> excludeEntityId = std::nullopt,
+                       std::optional<float> fixedRange = std::nullopt);
+  void sendParticles(std::string_view particleId, Vec3 pos, int count,
+                     Vec3 dist, float maxSpeed,
+                     ParticlePayload payload = SimpleParticlePayload{},
+                     bool overrideLimiter = false, bool alwaysShow = false,
+                     std::optional<int> targetEntityId = std::nullopt);
   int getDirectSignal(Pos pos, Direction direction) const;
   int getDirectSignalTo(Pos pos) const;
   int getControlInputSignal(Pos pos, Direction direction, bool diodesOnly) const;
@@ -819,6 +843,9 @@ private:
   bool randomTickingDirty_ = false;
   WeatherState weather_{};
   std::unique_ptr<WorldObservers> observers_;
+  // 对应 26.1 `Level.soundSeedGenerator`：独立于模拟主随机流 `World::random`，
+  // 避免在挂载网络观测器时因播放音效改变红石/生物/流体随机序列。
+  Random soundSeedGenerator_{0};
   std::uint32_t randValue_ = 0x61c88647u;
   int nextRandomBlockIndex();
   void addRandomTickingChunk(Chunk &chunk, std::uint64_t key);

@@ -1019,6 +1019,9 @@ WorldGameRules loadWorldGameRulesFromLevel(const nbt::RootTag &levelRoot) {
   (void)readLegacyRuleBool(
       *rules, {"minecraft:keep_inventory", "keepInventory"},
       result.keepInventory);
+  (void)readLegacyRuleBool(
+      *rules, {"minecraft:global_sound_events", "globalSoundEvents"},
+      result.globalSoundEvents);
   return result;
 }
 
@@ -1068,6 +1071,7 @@ WorldGameRules loadWorldGameRules(const std::filesystem::path &path) {
   readBool("minecraft:spawn_wandering_traders",
            result.spawnWanderingTraders);
   readBool("minecraft:keep_inventory", result.keepInventory);
+  readBool("minecraft:global_sound_events", result.globalSoundEvents);
   if (const Tag *tickSpeed = data.get("minecraft:random_tick_speed")) {
     if (tickSpeed->type != 3 || tickSpeed->number < 0)
       throw nbt::Error("invalid game rule minecraft:random_tick_speed");
@@ -1911,6 +1915,7 @@ void saveWorldGameRules(const std::filesystem::path &worldDir,
   writeBool("minecraft:block_explosion_drop_decay",
             rules.blockExplosionDropDecay);
   writeBool("minecraft:keep_inventory", rules.keepInventory);
+  writeBool("minecraft:global_sound_events", rules.globalSoundEvents);
   // game_rules.dat 是 SavedData：未建模的规则键与顶层未知字段原样保留，
   // 因此这里只覆盖已建模键，不做整体重写。
   saved_data::writeGzipNbtAtomic(path, document);

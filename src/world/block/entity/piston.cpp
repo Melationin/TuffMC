@@ -390,6 +390,20 @@ void pistonOnPlace(World &w, Pos p, const BlockState &s,
   if (base(s) && !old.sameBlock(s) && !entityAt(w, p))
     check(w, p, s);
 }
+namespace {
+float deterministicPitchUnit(Pos p, std::int64_t gameTime, int salt) noexcept {
+  std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.x)) |
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.y)) << 21) |
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.z)) << 42);
+  x ^= static_cast<std::uint64_t>(gameTime) * 0x9E3779B97F4A7C15ULL;
+  x ^= static_cast<std::uint64_t>(salt) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  x ^= (x >> 31);
+  return static_cast<float>((x >> 40) & 0xFFFFFFu) / static_cast<float>(1u << 24);
+}
+} // namespace
+
 bool pistonBlockEvent(World &w, Pos p, const BlockState &s, int type,
                       int data) {
   auto f = facing(s);
@@ -406,6 +420,10 @@ bool pistonBlockEvent(World &w, Pos p, const BlockState &s, int type,
     if (!moveBlocks(w, p, f, true, isSticky))
       return false;
     w.setBlock(p, extended, 67);
+    const float pitch =
+        deterministicPitchUnit(p, w.gameTime(), 0) * 0.25f + 0.6f;
+    w.playSound("minecraft:block.piston.extend", SoundSource::Blocks, p, 0.5f,
+                pitch);
     w.gameEvent(GameEventId::BlockActivate, p, GameEventContext::of(extended));
   } else if (type == 1 || type == 2) {
     auto arm = p.relative(f);
@@ -438,9 +456,12 @@ bool pistonBlockEvent(World &w, Pos p, const BlockState &s, int type,
         moveBlocks(w, p, f, false, true);
     } else
       w.setBlock(arm, airState(), 3);
+    const float pitch =
+        deterministicPitchUnit(p, w.gameTime(), 1) * 0.15f + 0.6f;
+    w.playSound("minecraft:block.piston.contract", SoundSource::Blocks, p, 0.5f,
+                pitch);
     w.gameEvent(GameEventId::BlockDeactivate, p, GameEventContext::of(m));
   }
-  // TODO(Batch 11): piston sounds.
   return true;
 }
 namespace {

@@ -83,29 +83,30 @@ struct JukeboxSongInfo {
   std::string_view id;
   int lengthInSeconds;
   int comparatorOutput;
+  int registryId;
 };
 constexpr std::array<JukeboxSongInfo, 21> kJukeboxSongs{{
-    {"minecraft:13", 178, 1},
-    {"minecraft:cat", 185, 2},
-    {"minecraft:blocks", 345, 3},
-    {"minecraft:chirp", 185, 4},
-    {"minecraft:far", 174, 5},
-    {"minecraft:mall", 197, 6},
-    {"minecraft:mellohi", 96, 7},
-    {"minecraft:stal", 150, 8},
-    {"minecraft:strad", 188, 9},
-    {"minecraft:ward", 251, 10},
-    {"minecraft:11", 71, 11},
-    {"minecraft:wait", 238, 12},
-    {"minecraft:pigstep", 149, 13},
-    {"minecraft:otherside", 195, 14},
-    {"minecraft:5", 178, 15},
-    {"minecraft:relic", 218, 14},
-    {"minecraft:precipice", 299, 13},
-    {"minecraft:creator", 176, 12},
-    {"minecraft:creator_music_box", 73, 11},
-    {"minecraft:tears", 175, 10},
-    {"minecraft:lava_chicken", 134, 9},
+    {"minecraft:13", 178, 1, 1},
+    {"minecraft:cat", 185, 2, 4},
+    {"minecraft:blocks", 345, 3, 3},
+    {"minecraft:chirp", 185, 4, 5},
+    {"minecraft:far", 174, 5, 8},
+    {"minecraft:mall", 197, 6, 10},
+    {"minecraft:mellohi", 96, 7, 11},
+    {"minecraft:stal", 150, 8, 16},
+    {"minecraft:strad", 188, 9, 17},
+    {"minecraft:ward", 251, 10, 20},
+    {"minecraft:11", 71, 11, 0},
+    {"minecraft:wait", 238, 12, 19},
+    {"minecraft:pigstep", 149, 13, 13},
+    {"minecraft:otherside", 195, 14, 12},
+    {"minecraft:5", 178, 15, 2},
+    {"minecraft:relic", 218, 14, 15},
+    {"minecraft:precipice", 299, 13, 14},
+    {"minecraft:creator", 176, 12, 6},
+    {"minecraft:creator_music_box", 73, 11, 7},
+    {"minecraft:tears", 175, 10, 18},
+    {"minecraft:lava_chicken", 134, 9, 9},
 }};
 
 const JukeboxSongInfo *findJukeboxSong(std::string_view id) {
@@ -1123,8 +1124,9 @@ bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
     return false;
   const Direction dir = direction.value_or(directionOf(state));
   bell->onHit(world, pos, state, dir);
+  world.playSound("minecraft:block.bell.use", SoundSource::Blocks, pos, 2.0f,
+                  1.0f);
   world.gameEvent(GameEventId::BlockChange, pos);
-  // TODO(Batch 11): sound Events.BELL_BLOCK.
   return true;
 }
 
@@ -1255,22 +1257,38 @@ void campfirePreRemove(World &world, Pos pos, const BlockState &,
 }
 
 // `JukeboxBlockEntity.preRemoveSideEffects`：`popOutTheItem()`
-void jukeboxPreRemove(World &world, Pos pos, const BlockState &,
+void jukeboxPreRemove(World &world, Pos pos, const BlockState &state,
                       BlockEntity &be, bool dropItems) {
   auto &jukebox = static_cast<JukeboxBlockEntity &>(be);
+  const bool wasPlaying = jukebox.isPlaying();
   if (!dropItems) {
     jukebox.item = {};
     jukebox.stopSong();
+    if (wasPlaying) {
+      world.gameEvent(GameEventId::JukeboxStopPlay, pos,
+                      GameEventContext::of(state));
+      world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
+    }
     return;
   }
   if (jukebox.item.empty()) {
     jukebox.stopSong();
+    if (wasPlaying) {
+      world.gameEvent(GameEventId::JukeboxStopPlay, pos,
+                      GameEventContext::of(state));
+      world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
+    }
     return;
   }
   const Vec3 dropPos{pos.x + 0.5, pos.y + 1.01, pos.z + 0.5};
   const ItemStack popped = jukebox.item;
   jukebox.item = {};
   jukebox.stopSong();
+  if (wasPlaying) {
+    world.gameEvent(GameEventId::JukeboxStopPlay, pos,
+                    GameEventContext::of(state));
+    world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
+  }
   world.spawnItemAt(dropPos, popped);
 }
 
@@ -1417,9 +1435,20 @@ void jukeboxTickServer(World &world, Pos pos, const BlockState &state,
   if (jukebox.tickSong()) {
     world.gameEvent(GameEventId::JukeboxStopPlay, pos,
                     GameEventContext::of(state));
+    world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
     storageSetChanged(world, pos, BlockEntityType::Jukebox);
   } else if (tickBefore % 20 == 0) {
     world.gameEvent(GameEventId::JukeboxPlay, pos, GameEventContext::of(state));
+    const std::uint64_t hash =
+        static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.x)) *
+            0x9E3779B97F4A7C15ULL ^
+        static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.z)) *
+            0xBF58476D1CE4E5B9ULL ^
+        static_cast<std::uint64_t>(tickBefore);
+    const float randomColor = static_cast<float>((hash >> 32) & 3ULL) / 24.0f;
+    world.sendParticles("minecraft:note",
+                        Vec3{pos.x + 0.5, pos.y + 1.2, pos.z + 0.5}, 0,
+                        Vec3{static_cast<double>(randomColor), 0.0, 0.0}, 1.0f);
   }
 }
 
@@ -1577,13 +1606,23 @@ bool signUseItemOn(World &world, Pos pos, const BlockState &state,
   }
   if (!changed)
     return false;
+  if (isHoneycomb) {
+    world.levelEvent(LevelEvents::PARTICLES_AND_SOUND_WAX_ON, pos, 0);
+  } else if (isGlowInk) {
+    world.playSound("minecraft:item.glow_ink_sac.use", SoundSource::Blocks, pos,
+                    1.0f, 1.0f);
+  } else if (isInk) {
+    world.playSound("minecraft:item.ink_sac.use", SoundSource::Blocks, pos,
+                    1.0f, 1.0f);
+  } else {
+    world.playSound("minecraft:item.dye.use", SoundSource::Blocks, pos, 1.0f,
+                    1.0f);
+  }
   storageSetChanged(world, pos, sign->type);
   world.gameEvent(GameEventId::BlockChange, pos,
                   GameEventContext::of(ctx.sourceEntity, state));
   if (ctx.consumeHeldItem)
     *ctx.consumeHeldItem = true;
-  // TODO(Batch 11)：`WAXED_SIGN_INTERACT_FAIL` / `GLOW_INK_SAC_USE` /
-  // `DYE_USE` / `INK_SAC_USE` 音效。
   return true;
 }
 
@@ -1595,7 +1634,10 @@ bool signUseWithoutItem(World &world, Pos pos, const BlockState &state,
     return false;
   const bool isFront = signPlayerSeesFront(state, ctx);
   if (sign->isWaxed) {
-    // 原版：播放 `WAXED_SIGN_INTERACT_FAIL` 后返回 SUCCESS_SERVER（音效为 Batch 11）。
+    world.playSound(sign->type == BlockEntityType::HangingSign
+                        ? "minecraft:block.hanging_sign.waxed_interact_fail"
+                        : "minecraft:block.sign.waxed_interact_fail",
+                    SoundSource::Blocks, pos, 1.0f, 1.0f);
     return true;
   }
   // `hasEditableText`：4 行必须全是空文本或纯文本 Component。
@@ -1632,7 +1674,8 @@ bool jukeboxUseItemOn(World &world, Pos pos, const BlockState &state,
   if (!held)
     return false;
   // `JukeboxPlayable.tryInsertIntoJukebox`：物品必须带 `JUKEBOX_PLAYABLE` 组件。
-  if (JukeboxBlockEntity::songIdOf(*held).empty())
+  const std::string songId = JukeboxBlockEntity::songIdOf(*held);
+  if (songId.empty())
     return false;
   // `jukebox.setTheItem(inserted)`：插入后立即播放（`jukeboxSongPlayer.play`）。
   ItemStack inserted = *held;
@@ -1640,9 +1683,12 @@ bool jukeboxUseItemOn(World &world, Pos pos, const BlockState &state,
   jukebox->item = inserted;
   // setTheItem -> jukeboxSongPlayer.play(level, song)（song != null 即开始播放）。
   jukebox->playSong();
+  if (const JukeboxSongInfo *song = findJukeboxSong(songId)) {
+    world.levelEvent(LevelEvents::SOUND_PLAY_JUKEBOX_SONG, pos,
+                     song->registryId);
+  }
   // `notifyItemChangedInJukebox(true)`：`setBlock(.., HAS_RECORD=true, 2)`
   world.setBlock(pos, state.with(PropertyKind::HasRecord, std::uint8_t{1}), 2);
-  // TODO(Batch 11)：`levelEvent(1010, pos, songId)` 唱片音效。
   storageSetChanged(world, pos, BlockEntityType::Jukebox);
   if (ctx.consumeHeldItem)
     *ctx.consumeHeldItem = true;
@@ -1666,6 +1712,7 @@ bool jukeboxUseWithoutItem(World &world, Pos pos, const BlockState &state,
   if (wasPlaying) {
     world.gameEvent(GameEventId::JukeboxStopPlay, pos,
                     GameEventContext::of(state));
+    world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
   }
   world.spawnItemAt(dropPos, popped);
   world.setBlock(pos, state.with(PropertyKind::HasRecord, std::uint8_t{0}), 2);
@@ -1875,7 +1922,16 @@ bool shelfUseItemOn(World &world, Pos pos, const BlockState &state,
                   GameEventContext::of(state));
   if (held != nullptr && ctx.consumeHeldItem)
     *ctx.consumeHeldItem = true;
-  // TODO(Batch 11)：`SHELF_TAKE_ITEM` / `SHELF_SINGLE_SWAP` / `SHELF_PLACE_ITEM` 音效。
+  const bool hadPrevious = !previous.empty();
+  const bool hasHeld = held != nullptr && !held->empty();
+  if (hadPrevious) {
+    world.playSound(hasHeld ? "minecraft:block.shelf.single_swap"
+                            : "minecraft:block.shelf.take_item",
+                    SoundSource::Blocks, pos, 1.0f, 1.0f);
+  } else if (hasHeld) {
+    world.playSound("minecraft:block.shelf.place_item", SoundSource::Blocks,
+                    pos, 1.0f, 1.0f);
+  }
   return true;
 }
 

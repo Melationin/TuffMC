@@ -441,7 +441,7 @@ void spreadTo(World &world, Pos pos, const BlockState &state,
       fluidHasTag(fluidStateOf(world.getBlock(pos)).getType(), FluidTag::Water)) {
     if (isLiquidBlock(state))
       world.setBlock(pos, Blocks::STONE.defaultState(), 3);
-    // TODO: fizz (levelEvent 1501) needs the event/sound layer.
+    world.levelEvent(LevelEvents::LAVA_FIZZ, pos, 0);
     return;
   }
   // FlowingFluid.java:271-281: a LiquidBlockContainer takes the fluid through
@@ -459,8 +459,9 @@ void spreadTo(World &world, Pos pos, const BlockState &state,
     // LavaFluid.java:144-146).
     if (self.isSame(Fluids::water())) {
       world.dropBlockLoot(pos, state);
+    } else if (fluidHasTag(self, FluidTag::Lava)) {
+      world.levelEvent(LevelEvents::LAVA_FIZZ, pos, 0);
     }
-    // TODO: lava's fizz (levelEvent 1501) needs the event/sound layer.
   }
   world.setBlock(pos, target.getType().createLegacyBlock(target), 3);
 }
@@ -700,7 +701,7 @@ bool liquidShouldSpreadLiquid(World &world, Pos pos, const BlockState &state) {
                                        ? Blocks::OBSIDIAN.defaultState()
                                        : Blocks::COBBLESTONE.defaultState();
       world.setBlock(pos, convertTo, 3);
-      // TODO: fizz (levelEvent 1501) needs the event/sound layer.
+      world.levelEvent(LevelEvents::LAVA_FIZZ, pos, 0);
       return false;
     }
     if (overSoulSoil &&
@@ -710,7 +711,7 @@ bool liquidShouldSpreadLiquid(World &world, Pos pos, const BlockState &state) {
                      Blocks::BASALT.defaultState().with(
                          PropertyKind::Axis, std::uint8_t{1}),
                      3);
-      // TODO: fizz (levelEvent 1501) needs the event/sound layer.
+      world.levelEvent(LevelEvents::LAVA_FIZZ, pos, 0);
       return false;
     }
   }

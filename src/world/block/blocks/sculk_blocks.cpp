@@ -40,11 +40,29 @@ void sculkSensorOnPlace(World &world, Pos pos, const BlockState &state,
   }
 }
 
+float sculkSensorClickStopPitch(Pos pos, std::int64_t gameTime) noexcept {
+  std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.x)) |
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.y)) << 21) |
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.z)) << 42);
+  x ^= static_cast<std::uint64_t>(gameTime) * 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  x ^= (x >> 31);
+  const float unit =
+      static_cast<float>((x >> 40) & 0xFFFFFFu) / static_cast<float>(1u << 24);
+  return 0.8f + unit * 0.2f;
+}
+
 void sculkSensorTick(World &world, Pos pos, const BlockState &state, Random &) {
   if (sculkSensorIsActive(state)) {
     sculkSensorDeactivate(world, pos, state);
   } else if (sculkSensorIsCooldown(state)) {
     world.setBlock(pos, state.with("sculk_sensor_phase", "inactive"), 3);
+    if (state.getView("waterlogged", "false") != "true") {
+      world.playSound("minecraft:block.sculk_sensor.clicking_stop",
+                      SoundSource::Blocks, pos, 1.0f,
+                      sculkSensorClickStopPitch(pos, world.gameTime()));
+    }
   }
 }
 

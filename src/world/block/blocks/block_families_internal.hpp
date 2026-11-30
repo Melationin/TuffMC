@@ -177,10 +177,11 @@ inline void destroyBlockWithFluidFallback(World &world, Pos pos, bool drop) {
   const BlockState current = world.getBlock(pos);
   if (current.isAir())
     return;
+  if (!current.is(Blocks::FIRE) && !current.is(Blocks::SOUL_FIRE))
+    world.levelEventBlockState(LevelEvents::PARTICLES_DESTROY_BLOCK, pos,
+                               current);
   if (drop)
     world.dropBlockLoot(pos, current);
-  // TODO: 破坏粒子/音效依赖 Batch 11（levelEvent）。掉落本身已按
-  // `Block.dropResources` 走战利品表，与原版可观测的物品产出一致。
   const FluidState fluidState = fluidStateOf(current);
   if (world.setBlock(pos, fluidState.getType().createLegacyBlock(fluidState), 3))
     world.gameEvent(GameEventId::BlockDestroy, pos,

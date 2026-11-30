@@ -101,7 +101,7 @@ void redstoneTorchTick(World &world, Pos pos, const BlockState &state,
     if (neighborSignal) {
       world.setBlock(pos, state.with(PropertyKind::Lit, std::uint8_t{0}), 3);
       if (torchIsToggledTooFrequently(world, pos, true)) {
-        // TODO: levelEvent(1502) burnout sound & smoke particles.
+        world.levelEvent(LevelEvents::REDSTONE_TORCH_BURNOUT, pos, 0);
         world.scheduleTick(pos, world.getBlock(pos).block(), 160);
       }
     }

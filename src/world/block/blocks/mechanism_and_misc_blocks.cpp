@@ -320,18 +320,38 @@ void lightningRodTick(World &world, Pos pos, const BlockState &state,
   world.updateNeighborsAt(pos.relative(front), state.block());
 }
 
+float tripwireDetachPitchUnit(Pos pos, std::int64_t gameTime) noexcept {
+  std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.x)) |
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.y)) << 21) |
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.z)) << 42);
+  x ^= static_cast<std::uint64_t>(gameTime) * 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  x ^= (x >> 31);
+  return static_cast<float>((x >> 40) & 0xFFFFFFu) / static_cast<float>(1u << 24);
+}
+
 void emitTripwireHookState(World &world, Pos pos, bool attached, bool powered,
                            bool wasAttached, bool wasPowered) {
   if (powered && !wasPowered) {
+    world.playSound("minecraft:block.tripwire.click_on", SoundSource::Blocks,
+                    pos, 0.4f, 0.6f);
     world.gameEvent(GameEventId::BlockActivate, pos);
   } else if (!powered && wasPowered) {
+    world.playSound("minecraft:block.tripwire.click_off", SoundSource::Blocks,
+                    pos, 0.4f, 0.5f);
     world.gameEvent(GameEventId::BlockDeactivate, pos);
   } else if (attached && !wasAttached) {
+    world.playSound("minecraft:block.tripwire.attach", SoundSource::Blocks, pos,
+                    0.4f, 0.7f);
     world.gameEvent(GameEventId::BlockAttach, pos);
   } else if (!attached && wasAttached) {
+    const float pitch =
+        1.2f / (tripwireDetachPitchUnit(pos, world.gameTime()) * 0.2f + 0.9f);
+    world.playSound("minecraft:block.tripwire.detach", SoundSource::Blocks, pos,
+                    0.4f, pitch);
     world.gameEvent(GameEventId::BlockDetach, pos);
   }
-  // TODO(Batch 11): `playSound`（`TRIPWIRE_CLICK_ON|OFF` / `TRIPWIRE_ATTACH|DETACH`）。
 }
 
 void tripWireHookCalculateState(World &world, Pos pos,
@@ -432,10 +452,104 @@ void tripWireHookTick(World &world, Pos pos, const BlockState &state,
   tripWireHookCalculateState(world, pos, state);
 }
 
+std::optional<std::string_view> noteBlockInstrumentSound(Instrument inst,
+                                                        bool &tunable) noexcept {
+  tunable = true;
+  switch (inst) {
+  case Instrument::Harp:
+    return "minecraft:block.note_block.harp";
+  case Instrument::Basedrum:
+    return "minecraft:block.note_block.basedrum";
+  case Instrument::Snare:
+    return "minecraft:block.note_block.snare";
+  case Instrument::Hat:
+    return "minecraft:block.note_block.hat";
+  case Instrument::Bass:
+    return "minecraft:block.note_block.bass";
+  case Instrument::Flute:
+    return "minecraft:block.note_block.flute";
+  case Instrument::Bell:
+    return "minecraft:block.note_block.bell";
+  case Instrument::Guitar:
+    return "minecraft:block.note_block.guitar";
+  case Instrument::Chime:
+    return "minecraft:block.note_block.chime";
+  case Instrument::Xylophone:
+    return "minecraft:block.note_block.xylophone";
+  case Instrument::IronXylophone:
+    return "minecraft:block.note_block.iron_xylophone";
+  case Instrument::CowBell:
+    return "minecraft:block.note_block.cow_bell";
+  case Instrument::Didgeridoo:
+    return "minecraft:block.note_block.didgeridoo";
+  case Instrument::Bit:
+    return "minecraft:block.note_block.bit";
+  case Instrument::Banjo:
+    return "minecraft:block.note_block.banjo";
+  case Instrument::Pling:
+    return "minecraft:block.note_block.pling";
+  case Instrument::Trumpet:
+    return "minecraft:block.note_block.trumpet";
+  case Instrument::TrumpetExposed:
+    return "minecraft:block.note_block.trumpet_exposed";
+  case Instrument::TrumpetOxidized:
+    return "minecraft:block.note_block.trumpet_oxidized";
+  case Instrument::TrumpetWeathered:
+    return "minecraft:block.note_block.trumpet_weathered";
+  case Instrument::Zombie:
+    tunable = false;
+    return "minecraft:block.note_block.imitate.zombie";
+  case Instrument::Skeleton:
+    tunable = false;
+    return "minecraft:block.note_block.imitate.skeleton";
+  case Instrument::Creeper:
+    tunable = false;
+    return "minecraft:block.note_block.imitate.creeper";
+  case Instrument::Dragon:
+    tunable = false;
+    return "minecraft:block.note_block.imitate.ender_dragon";
+  case Instrument::WitherSkeleton:
+    tunable = false;
+    return "minecraft:block.note_block.imitate.wither_skeleton";
+  case Instrument::Piglin:
+    tunable = false;
+    return "minecraft:block.note_block.imitate.piglin";
+  case Instrument::CustomHead:
+    tunable = false;
+    return std::nullopt;
+  }
+  return "minecraft:block.note_block.harp";
+}
+
 bool noteBlockTriggerEvent(World &world, Pos pos, const BlockState &s, int,
                            int) {
+  const auto inst = static_cast<Instrument>(
+      propertyValue(s, PropertyKind::Instrument, 0));
+  bool tunable = true;
+  const auto baseSound = noteBlockInstrumentSound(inst, tunable);
+  float pitch = 1.0f;
+  if (tunable) {
+    const int note = static_cast<int>(propertyValue(s, PropertyKind::Note, 0));
+    pitch = static_cast<float>(std::pow(2.0, (note - 12) / 12.0));
+    world.sendParticles(
+        "minecraft:note",
+        Vec3{pos.x + 0.5, pos.y + 1.2, pos.z + 0.5}, 0,
+        Vec3{static_cast<double>(note) / 24.0, 0.0, 0.0}, 1.0f);
+  }
+  std::string_view soundId;
+  if (inst == Instrument::CustomHead) {
+    const auto skull = skullEntityAt(world, pos.relative(Direction::Up));
+    if (!skull || !skull->noteBlockSound || skull->noteBlockSound->empty())
+      return false;
+    soundId = *skull->noteBlockSound;
+  } else if (baseSound) {
+    soundId = *baseSound;
+  } else {
+    return false;
+  }
   world.log.push_back(
       {"note", pos, s.get("instrument", "harp") + ":" + s.get("note", "0")});
+  world.playSound(soundId, SoundSource::Records, pos, 3.0f, pitch);
   return true;
 }
 

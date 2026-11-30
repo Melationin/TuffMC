@@ -527,6 +527,263 @@ static void allWireComponentsRoundTrip(const std::filesystem::path &assets) {
   assert(d == wireOnly);
 }
 
+static void levelEffectsWireCodecs(const std::filesystem::path &assets) {
+  Registry registry(assets);
+  assert(registry.soundEventCount() >= 1900);
+  assert(registry.particleTypeCount() >= 110);
+  assert(registry.positionSourceTypeCount() == 2);
+  assert(registry.soundEventId("minecraft:block.stone.break") >= 0);
+  assert(registry.soundEventId("block.stone.break") ==
+         registry.soundEventId("minecraft:block.stone.break"));
+  assert(registry.particleTypeId("minecraft:smoke") >= 0);
+  assert(registry.particleTypeId("smoke") ==
+         registry.particleTypeId("minecraft:smoke"));
+  assert(registry.positionSourceTypeId("minecraft:block") == 0);
+  assert(registry.positionSourceTypeId("minecraft:entity") == 1);
+
+  // 1. LevelEvent (plain + blockStateData resolution)
+  {
+    LevelEventBroadcast ev;
+    ev.type = LevelEvents::PARTICLES_DESTROY_BLOCK;
+    ev.pos = Pos{3, 64, -5};
+    ev.blockStateData = defaultState("stone");
+    const Bytes payload = encodeLevelEventPayload(ev, ev.pos, registry);
+    Reader r(payload);
+    assert(r.i32() == LevelEvents::PARTICLES_DESTROY_BLOCK);
+    assert((r.position() == Pos{3, 64, -5}));
+    assert(r.i32() == registry.stateId(defaultState("stone")));
+    assert(!r.bool_());
+    assert(r.empty());
+  }
+
+  // 2. Sound (registry holder + inline direct holder with fixedRange)
+  {
+    SoundBroadcast ev;
+    ev.soundId = "minecraft:block.stone.break";
+    ev.source = SoundSource::Blocks;
+    ev.pos = Vec3{10.5, 65.25, -4.125};
+    ev.volume = 0.8f;
+    ev.pitch = 1.2f;
+    ev.seed = 0x1122334455667788LL;
+    const Bytes payload = encodeSoundPayload(ev, registry);
+    Reader r(payload);
+    assert(r.varInt() == registry.soundEventId(ev.soundId) + 1);
+    assert(r.varInt() == static_cast<int>(SoundSource::Blocks));
+    assert(r.i32() == static_cast<int>(10.5 * 8.0));
+    assert(r.i32() == static_cast<int>(65.25 * 8.0));
+    assert(r.i32() == static_cast<int>(-4.125 * 8.0));
+    assert(r.f32() == 0.8f);
+    assert(r.f32() == 1.2f);
+    assert(r.i64() == 0x1122334455667788LL);
+    assert(r.empty());
+
+    SoundBroadcast inlineEv = ev;
+    inlineEv.soundId = "tuff:custom.chime";
+    inlineEv.fixedRange = 24.0f;
+    const Bytes inlinePayload = encodeSoundPayload(inlineEv, registry);
+    Reader ri(inlinePayload);
+    assert(ri.varInt() == 0);
+    assert(ri.string() == "tuff:custom.chime");
+    assert(ri.bool_() == true);
+    assert(ri.f32() == 24.0f);
+    assert(ri.varInt() == static_cast<int>(SoundSource::Blocks));
+    (void)ri.i32();
+    (void)ri.i32();
+    (void)ri.i32();
+    assert(ri.f32() == 0.8f);
+    assert(ri.f32() == 1.2f);
+    assert(ri.i64() == 0x1122334455667788LL);
+    assert(ri.empty());
+  }
+
+  // 3. EntitySound
+  {
+    EntitySoundBroadcast ev;
+    ev.soundId = "minecraft:entity.zombie.ambient";
+    ev.source = SoundSource::Hostile;
+    ev.entityId = 42;
+    ev.volume = 1.0f;
+    ev.pitch = 0.95f;
+    ev.seed = -987654321LL;
+    const Bytes payload = encodeSoundEntityPayload(ev, registry);
+    Reader r(payload);
+    assert(r.varInt() == registry.soundEventId(ev.soundId) + 1);
+    assert(r.varInt() == static_cast<int>(SoundSource::Hostile));
+    assert(r.varInt() == 42);
+    assert(r.f32() == 1.0f);
+    assert(r.f32() == 0.95f);
+    assert(r.i64() == -987654321LL);
+    assert(r.empty());
+  }
+
+  // 4. All 12 ParticlePayload variants
+  auto checkHeader = [](Reader &r, const ParticleBroadcast &ev,
+                        const Registry &reg) {
+    assert(r.bool_() == ev.overrideLimiter);
+    assert(r.bool_() == ev.alwaysShow);
+    assert(r.f64() == ev.pos.x);
+    assert(r.f64() == ev.pos.y);
+    assert(r.f64() == ev.pos.z);
+    assert(r.f32() == static_cast<float>(ev.dist.x));
+    assert(r.f32() == static_cast<float>(ev.dist.y));
+    assert(r.f32() == static_cast<float>(ev.dist.z));
+    assert(r.f32() == ev.maxSpeed);
+    assert(r.i32() == ev.count);
+    assert(r.varInt() == reg.particleTypeId(ev.particleId));
+  };
+  auto makeBase = [](std::string id, ParticlePayload payload) {
+    ParticleBroadcast ev;
+    ev.particleId = std::move(id);
+    ev.payload = std::move(payload);
+    ev.pos = Vec3{1.5, 64.5, 2.5};
+    ev.dist = Vec3{0.25, 0.5, 0.75};
+    ev.maxSpeed = 0.125f;
+    ev.count = 5;
+    ev.overrideLimiter = true;
+    ev.alwaysShow = false;
+    return ev;
+  };
+  {
+    auto ev = makeBase("minecraft:smoke", SimpleParticlePayload{});
+    Bytes b = encodeLevelParticlesPayload(ev, registry);
+    Reader r(b);
+    checkHeader(r, ev, registry);
+    assert(r.empty());
+  }
+  {
+    auto ev = makeBase("minecraft:block",
+                       BlockParticlePayload{defaultState("oak_planks")});
+    Bytes b = encodeLevelParticlesPayload(ev, registry);
+    Reader r(b);
+    checkHeader(r, ev, registry);
+    assert(r.varInt() == registry.stateId(defaultState("oak_planks")));
+    assert(r.empty());
+  }
+  {
+    auto ev = makeBase("minecraft:item",
+                       ItemParticlePayload{itemStack("minecraft:diamond", 1)});
+    Bytes b = encodeLevelParticlesPayload(ev, registry);
+    Reader r(b);
+    checkHeader(r, ev, registry);
+    assert(r.varInt() == registry.itemId("minecraft:diamond"));
+    assert(r.varInt() == 1);
+    assert(r.varInt() == 0);
+    assert(r.varInt() == 0);
+    assert(r.empty());
+  }
+  {
+    auto ev = makeBase("minecraft:entity_effect",
+                       ColorParticlePayload{static_cast<std::int32_t>(0xFF112233u)});
+    Bytes b = encodeLevelParticlesPayload(ev, registry);
+    Reader r(b);
+    checkHeader(r, ev, registry);
+    assert(r.i32() == static_cast<std::int32_t>(0xFF112233u));
+    assert(r.empty());
+  }
+  {
+    auto ev = makeBase("minecraft:dust", DustParticlePayload{0xFF0000, 1.5f});
+    Bytes b = encodeLevelParticlesPayload(ev, registry);
+    Reader r(b);
+    checkHeader(r, ev, registry);
+    assert(r.i32() == 0xFF0000);
+    assert(r.f32() == 1.5f);
+    assert(r.empty());
+  }
+  {
+    auto ev = makeBase("minecraft:dust_color_transition",
+                       DustColorTransitionPayload{0x39D6E0, 0xFF0000, 2.0f});
+    Bytes b = encodeLevelParticlesPayload(ev, registry);
+    Reader r(b);
+    checkHeader(r, ev, registry);
+    assert(r.i32() == 0x39D6E0);
+    assert(r.i32() == 0xFF0000);
+    assert(r.f32() == 2.0f);
+    assert(r.empty());
+  }
+  {
+    auto ev = makeBase("minecraft:dragon_breath", PowerParticlePayload{1.25f});
+    Bytes b = encodeLevelParticlesPayload(ev, registry);
+    Reader r(b);
+    checkHeader(r, ev, registry);
+    assert(r.f32() == 1.25f);
+    assert(r.empty());
+  }
+  {
+    auto ev = makeBase("minecraft:effect", SpellParticlePayload{0x00FFAA, 0.75f});
+    Bytes b = encodeLevelParticlesPayload(ev, registry);
+    Reader r(b);
+    checkHeader(r, ev, registry);
+    assert(r.i32() == 0x00FFAA);
+    assert(r.f32() == 0.75f);
+    assert(r.empty());
+  }
+  {
+    auto ev = makeBase("minecraft:sculk_charge", SculkChargeParticlePayload{0.5f});
+    Bytes b = encodeLevelParticlesPayload(ev, registry);
+    Reader r(b);
+    checkHeader(r, ev, registry);
+    assert(r.f32() == 0.5f);
+    assert(r.empty());
+  }
+  {
+    auto ev = makeBase("minecraft:shriek", ShriekParticlePayload{20});
+    Bytes b = encodeLevelParticlesPayload(ev, registry);
+    Reader r(b);
+    checkHeader(r, ev, registry);
+    assert(r.varInt() == 20);
+    assert(r.empty());
+  }
+  {
+    VibrationParticlePayload vp{};
+    vp.isEntity = false;
+    vp.blockPos = Pos{12, 65, -3};
+    vp.arrivalInTicks = 14;
+    auto ev = makeBase("minecraft:vibration", vp);
+    Bytes b = encodeLevelParticlesPayload(ev, registry);
+    Reader r(b);
+    checkHeader(r, ev, registry);
+    assert(r.varInt() == 0);
+    assert((r.position() == Pos{12, 65, -3}));
+    assert(r.varInt() == 14);
+    assert(r.empty());
+  }
+  {
+    VibrationParticlePayload vp{};
+    vp.isEntity = true;
+    vp.entityId = 77;
+    vp.yOffset = 1.25f;
+    vp.arrivalInTicks = 9;
+    auto ev = makeBase("minecraft:vibration", vp);
+    Bytes b = encodeLevelParticlesPayload(ev, registry);
+    Reader r(b);
+    checkHeader(r, ev, registry);
+    assert(r.varInt() == 1);
+    assert(r.varInt() == 77);
+    assert(r.f32() == 1.25f);
+    assert(r.varInt() == 9);
+    assert(r.empty());
+  }
+  {
+    auto ev = makeBase("minecraft:trail",
+                       TrailParticlePayload{Vec3{5.0, 70.0, -2.0}, 0xAABBCC, 12});
+    Bytes b = encodeLevelParticlesPayload(ev, registry);
+    Reader r(b);
+    checkHeader(r, ev, registry);
+    assert(r.f64() == 5.0 && r.f64() == 70.0 && r.f64() == -2.0);
+    assert(r.i32() == 0xAABBCC);
+    assert(r.varInt() == 12);
+    assert(r.empty());
+  }
+  rejects([&] {
+    auto bad = makeBase("minecraft:not_a_real_particle", SimpleParticlePayload{});
+    (void)encodeLevelParticlesPayload(bad, registry);
+  });
+  rejects([&] {
+    auto bad = makeBase("minecraft:item", ItemParticlePayload{});
+    (void)encodeLevelParticlesPayload(bad, registry);
+  });
+}
+
 int main(int argc, char **argv) {
   scalarAndFraming();
   const auto assets = argc > 1 ? std::filesystem::path(argv[1])
@@ -535,5 +792,6 @@ int main(int argc, char **argv) {
   fluidStateTable(assets);
   itemStackStreamCodec(assets);
   allWireComponentsRoundTrip(assets);
+  levelEffectsWireCodecs(assets);
   std::cout << "wire tests passed\n";
 }

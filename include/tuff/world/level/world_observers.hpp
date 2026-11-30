@@ -13,9 +13,13 @@ namespace tuff {
 
 struct BlockEntity;
 class Entity;
+struct EntitySoundBroadcast;
 enum class GameEventId : std::uint8_t;
 struct GameEventContext;
+struct LevelEventBroadcast;
 struct LightChunkSnapshot;
+struct ParticleBroadcast;
+struct SoundBroadcast;
 class World;
 
 struct WorldObservers {
@@ -46,6 +50,10 @@ struct WorldObservers {
   std::function<void(std::uint8_t event, float param, bool dimensionOnly)>
       weatherEventObserver;
   std::function<void(Vec3, float, int)> explosionObserver;
+  std::function<void(const LevelEventBroadcast &)> levelEventObserver;
+  std::function<void(const SoundBroadcast &)> soundObserver;
+  std::function<void(const EntitySoundBroadcast &)> soundEntityObserver;
+  std::function<void(const ParticleBroadcast &)> particleObserver;
   std::function<void(Pos, BlockState, bool isFluid)>
       unsupportedRandomTickObserver;
   // 可选安装的 `WorldChunkManager` 脏标钩子：每次实际改变状态的写入（含嵌套 `setBlock`）都会汇报前后状态。

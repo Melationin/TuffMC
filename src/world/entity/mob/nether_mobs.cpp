@@ -145,7 +145,10 @@ public:
 
         if (attackStep_ > 1) {
           const double sqd = std::sqrt(std::sqrt(distSqr)) * 0.5;
-          // TODO: emit world levelEvent(1018) / blaze shoot sound once levelEvent broadcast exists
+          if (!blaze_.isSilent()) {
+            world.levelEvent(LevelEvents::SOUND_BLAZE_FIREBALL,
+                             blaze_.blockPosition(), 0);
+          }
           const double spread = 2.297 * sqd;
           const double dx =
               xd + (world.random.nextDouble() - world.random.nextDouble()) *
@@ -349,8 +352,9 @@ public:
     if (target->distanceToSqr(ghast_) < 4096.0 &&
         ghast_.hasLineOfSight(world, *target)) {
       ++chargeTime_;
-      if (chargeTime_ == 10) {
-        // TODO: emit world levelEvent(1015) / ghast warn sound once levelEvent broadcast exists
+      if (chargeTime_ == 10 && !ghast_.isSilent()) {
+        world.levelEvent(LevelEvents::SOUND_GHAST_WARNING,
+                         ghast_.blockPosition(), 0);
       }
       if (chargeTime_ == 20) {
         const double yawRad = static_cast<double>(-ghast_.yaw) * kDegToRad;
@@ -369,7 +373,10 @@ public:
              static_cast<double>(target->dimensions().height) * 0.5) -
                 spawnY,
             target->position.z - spawnZ};
-        // TODO: emit world levelEvent(1016) / ghast shoot sound once levelEvent broadcast exists
+        if (!ghast_.isSilent()) {
+          world.levelEvent(LevelEvents::SOUND_GHAST_FIREBALL,
+                           ghast_.blockPosition(), 0);
+        }
         auto fireball =
             std::make_shared<LargeFireball>(ghast_.getExplosionPower());
         fireball->setOwner(&ghast_);

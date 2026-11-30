@@ -346,7 +346,17 @@ void tickVibrationSystem(World &world, VibrationData &data,
       data.currentVibration = std::move(*chosen);
       data.travelTimeInTicks =
           user.computeTravelTime(data.currentVibration->distance);
-      // TODO: emit ClientboundLevelParticlesPacket(VibrationParticleOption) to tracking players.
+      const Vec3 origin = data.currentVibration->pos;
+      const Pos destBlock =
+          user.positionFn
+              ? blockPosContaining(user.resolvePosition(world).value_or(origin))
+              : user.pos;
+      VibrationParticlePayload payload;
+      payload.isEntity = false;
+      payload.blockPos = destBlock;
+      payload.arrivalInTicks = data.travelTimeInTicks;
+      world.sendParticles("minecraft:vibration", origin, 1,
+                          Vec3{0.0, 0.0, 0.0}, 0.0f, payload);
       if (user.onDataChanged)
         user.onDataChanged(user.userData);
       data.selectionStrategy.startOver();
@@ -356,7 +366,26 @@ void tickVibrationSystem(World &world, VibrationData &data,
   if (data.currentVibration) {
     bool hasChanged = data.travelTimeInTicks > 0;
     if (data.reloadVibrationParticle) {
-      // TODO: reload VibrationParticleOption for tracking players when vibration particles are wired.
+      const Vec3 origin = data.currentVibration->pos;
+      const Vec3 destination = user.resolvePosition(world).value_or(origin);
+      const int travelTimeInTicks = data.travelTimeInTicks;
+      const int initialTravelTime =
+          user.computeTravelTime(data.currentVibration->distance);
+      const double alpha =
+          initialTravelTime > 0
+              ? 1.0 - static_cast<double>(travelTimeInTicks) /
+                          static_cast<double>(initialTravelTime)
+              : 1.0;
+      const Vec3 reloadPos{mthLerp(alpha, origin.x, destination.x),
+                           mthLerp(alpha, origin.y, destination.y),
+                           mthLerp(alpha, origin.z, destination.z)};
+      VibrationParticlePayload payload;
+      payload.isEntity = false;
+      payload.blockPos =
+          user.positionFn ? blockPosContaining(destination) : user.pos;
+      payload.arrivalInTicks = travelTimeInTicks;
+      world.sendParticles("minecraft:vibration", reloadPos, 1,
+                          Vec3{0.0, 0.0, 0.0}, 0.0f, payload);
       data.reloadVibrationParticle = false;
     }
 

@@ -2,6 +2,7 @@
 #include "tuff/commands/command.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_wire_codec.hpp"
 #include <algorithm>
 #include <bit>
 #include <deque>
@@ -378,6 +379,36 @@ Registry::Registry(const std::filesystem::path &dir) {
   loadNames(dir / "entities.tsv", entities_);
   loadNames(dir / "biomes.tsv", biomes_, false);
   loadNames(dir / "block_entity_types.tsv", blockEntities_, false);
+  loadNames(dir / "particle_types.tsv", particleTypes_, false);
+  loadNames(dir / "position_source_types.tsv", positionSourceTypes_, false);
+  {
+    std::ifstream soundFile(dir / "sound_events.tsv");
+    if (soundFile) {
+      std::string soundLine;
+      while (std::getline(soundFile, soundLine)) {
+        if (soundLine.empty() || soundLine[0] == '#')
+          continue;
+        if (soundLine.back() == '\r')
+          soundLine.pop_back();
+        const auto t1 = soundLine.find('\t');
+        if (t1 == std::string::npos)
+          throw ProtocolError("invalid sound_events.tsv row");
+        const auto t2 = soundLine.find('\t', t1 + 1);
+        const int id = std::stoi(soundLine.substr(0, t1));
+        const std::string name =
+            t2 == std::string::npos
+                ? soundLine.substr(t1 + 1)
+                : soundLine.substr(t1 + 1, t2 - t1 - 1);
+        if (id < 0 || !soundEvents_.emplace(name, id).second)
+          throw ProtocolError("duplicate sound event: " + name);
+        if (t2 != std::string::npos && t2 + 1 < soundLine.size()) {
+          const std::string rangeStr = soundLine.substr(t2 + 1);
+          if (!rangeStr.empty())
+            soundFixedRanges_.emplace(name, std::stof(rangeStr));
+        }
+      }
+    }
+  }
   {
     std::ifstream regFile(dir / "registry_ids.tsv");
     if (regFile) {
@@ -484,6 +515,58 @@ std::string Registry::enchantmentName(int id) const {
   auto i = enchantmentNames_.find(id);
   return i == enchantmentNames_.end() ? std::string{} : i->second;
 }
+int Registry::soundEventId(std::string_view name) const {
+  if (name.empty())
+    return -1;
+  auto i = soundEvents_.find(name);
+  if (i != soundEvents_.end())
+    return i->second;
+  if (name.find(':') == std::string_view::npos) {
+    auto j = soundEvents_.find("minecraft:" + std::string(name));
+    if (j != soundEvents_.end())
+      return j->second;
+  }
+  return -1;
+}
+std::optional<float> Registry::soundFixedRange(std::string_view name) const {
+  if (name.empty())
+    return std::nullopt;
+  auto i = soundFixedRanges_.find(name);
+  if (i != soundFixedRanges_.end())
+    return i->second;
+  if (name.find(':') == std::string_view::npos) {
+    auto j = soundFixedRanges_.find("minecraft:" + std::string(name));
+    if (j != soundFixedRanges_.end())
+      return j->second;
+  }
+  return std::nullopt;
+}
+int Registry::particleTypeId(std::string_view name) const {
+  if (name.empty())
+    return -1;
+  auto i = particleTypes_.find(name);
+  if (i != particleTypes_.end())
+    return i->second;
+  if (name.find(':') == std::string_view::npos) {
+    auto j = particleTypes_.find("minecraft:" + std::string(name));
+    if (j != particleTypes_.end())
+      return j->second;
+  }
+  return -1;
+}
+int Registry::positionSourceTypeId(std::string_view name) const {
+  if (name.empty())
+    return -1;
+  auto i = positionSourceTypes_.find(name);
+  if (i != positionSourceTypes_.end())
+    return i->second;
+  if (name.find(':') == std::string_view::npos) {
+    auto j = positionSourceTypes_.find("minecraft:" + std::string(name));
+    if (j != positionSourceTypes_.end())
+      return j->second;
+  }
+  return -1;
+}
 int Registry::entityTypeId(const std::string &n) const {
   return lookup(entities_, n);
 }
@@ -572,6 +655,156 @@ std::optional<Bytes> encodeBlockEntityUpdatePacket(const BlockEntity &be,
   if (!desc.buildUpdateTag(be, tag))
     return std::nullopt;
   return encodeBlockEntityData(be.pos, typeId, encodeNetworkNbt(tag));
+}
+
+namespace {
+void writeSoundEventHolder(Writer &out, std::string_view soundId,
+                           const std::optional<float> &fixedRange,
+                           const Registry &registry) {
+  const int regId = registry.soundEventId(soundId);
+  const auto regFixedRange = registry.soundFixedRange(soundId);
+  if (regId >= 0 && (!fixedRange.has_value() || regFixedRange == fixedRange)) {
+    // ByteBufCodecs.holder: REFERENCE -> VarInt(id + 1); 0 is reserved for DIRECT.
+    out.varInt(regId + 1);
+    return;
+  }
+  // DIRECT Holder<SoundEvent>: VarInt(0) + Identifier + Optional<Float>.
+  out.varInt(0);
+  out.string(soundId);
+  out.bool_(fixedRange.has_value());
+  if (fixedRange.has_value())
+    out.f32(*fixedRange);
+}
+} // namespace
+
+Bytes encodeLevelEventPayload(int type, Pos pos, int data, bool globalEvent) {
+  Writer out;
+  out.i32(type);
+  out.position(pos);
+  out.i32(data);
+  out.bool_(globalEvent);
+  return std::move(out.data);
+}
+
+Bytes encodeLevelEventPayload(const LevelEventBroadcast &event,
+                              Pos effectivePos, const Registry &registry) {
+  const int wireData = event.blockStateData
+                           ? registry.stateId(*event.blockStateData)
+                           : event.data;
+  return encodeLevelEventPayload(event.type, effectivePos, wireData,
+                                 event.globalEvent);
+}
+
+Bytes encodeSoundPayload(const SoundBroadcast &event,
+                         const Registry &registry) {
+  Writer out;
+  writeSoundEventHolder(out, event.soundId, event.fixedRange, registry);
+  out.varInt(static_cast<std::int32_t>(event.source));
+  out.i32(static_cast<std::int32_t>(event.pos.x * 8.0));
+  out.i32(static_cast<std::int32_t>(event.pos.y * 8.0));
+  out.i32(static_cast<std::int32_t>(event.pos.z * 8.0));
+  out.f32(event.volume);
+  out.f32(event.pitch);
+  out.i64(event.seed);
+  return std::move(out.data);
+}
+
+Bytes encodeSoundEntityPayload(const EntitySoundBroadcast &event,
+                               const Registry &registry) {
+  Writer out;
+  writeSoundEventHolder(out, event.soundId, event.fixedRange, registry);
+  out.varInt(static_cast<std::int32_t>(event.source));
+  out.varInt(event.entityId);
+  out.f32(event.volume);
+  out.f32(event.pitch);
+  out.i64(event.seed);
+  return std::move(out.data);
+}
+
+Bytes encodeLevelParticlesPayload(const ParticleBroadcast &event,
+                                  const Registry &registry) {
+  const int typeId = registry.particleTypeId(event.particleId);
+  if (typeId < 0)
+    throw ProtocolError("unknown particle type: " + event.particleId);
+  Writer out;
+  out.bool_(event.overrideLimiter);
+  out.bool_(event.alwaysShow);
+  out.f64(event.pos.x);
+  out.f64(event.pos.y);
+  out.f64(event.pos.z);
+  out.f32(static_cast<float>(event.dist.x));
+  out.f32(static_cast<float>(event.dist.y));
+  out.f32(static_cast<float>(event.dist.z));
+  out.f32(event.maxSpeed);
+  out.i32(event.count);
+  // ParticleTypes.STREAM_CODEC: ByteBufCodecs.registry(PARTICLE_TYPE).dispatch(...)
+  out.varInt(typeId);
+  std::visit(
+      [&](const auto &payload) {
+        using T = std::decay_t<decltype(payload)>;
+        if constexpr (std::is_same_v<T, SimpleParticlePayload>) {
+          // SimpleParticleType: empty payload.
+        } else if constexpr (std::is_same_v<T, BlockParticlePayload>) {
+          out.varInt(registry.stateId(payload.state));
+        } else if constexpr (std::is_same_v<T, ItemParticlePayload>) {
+          if (payload.item.empty() || !payload.item.item())
+            throw ProtocolError("item particle requires a non-empty item");
+          // ItemStackTemplate.STREAM_CODEC: Item holderRegistry + count + DataComponentPatch.
+          out.varInt(registry.itemId(payload.item.item()));
+          out.varInt(payload.item.count > 0 ? payload.item.count : 1);
+          if (payload.item.components) {
+            writeComponentPatch(out, registry, *payload.item.components);
+          } else {
+            out.varInt(0);
+            out.varInt(0);
+          }
+        } else if constexpr (std::is_same_v<T, ColorParticlePayload>) {
+          out.i32(payload.argb);
+        } else if constexpr (std::is_same_v<T, DustParticlePayload>) {
+          out.i32(payload.rgb);
+          out.f32(payload.scale);
+        } else if constexpr (std::is_same_v<T, DustColorTransitionPayload>) {
+          out.i32(payload.fromRgb);
+          out.i32(payload.toRgb);
+          out.f32(payload.scale);
+        } else if constexpr (std::is_same_v<T, PowerParticlePayload>) {
+          out.f32(payload.power);
+        } else if constexpr (std::is_same_v<T, SpellParticlePayload>) {
+          out.i32(payload.rgb);
+          out.f32(payload.power);
+        } else if constexpr (std::is_same_v<T, SculkChargeParticlePayload>) {
+          out.f32(payload.roll);
+        } else if constexpr (std::is_same_v<T, ShriekParticlePayload>) {
+          out.varInt(payload.delay);
+        } else if constexpr (std::is_same_v<T, VibrationParticlePayload>) {
+          // PositionSource.STREAM_CODEC + VarInt(arrivalInTicks)
+          if (!payload.isEntity) {
+            const int srcTypeId =
+                registry.positionSourceTypeId("minecraft:block");
+            if (srcTypeId < 0)
+              throw ProtocolError("missing minecraft:block position source type");
+            out.varInt(srcTypeId);
+            out.position(payload.blockPos);
+          } else {
+            const int srcTypeId =
+                registry.positionSourceTypeId("minecraft:entity");
+            if (srcTypeId < 0)
+              throw ProtocolError("missing minecraft:entity position source type");
+            out.varInt(srcTypeId);
+            out.varInt(payload.entityId);
+            out.f32(payload.yOffset);
+          }
+          out.varInt(payload.arrivalInTicks);
+        } else if constexpr (std::is_same_v<T, TrailParticlePayload>) {
+          out.f64(payload.target.x);
+          out.f64(payload.target.y);
+          out.f64(payload.target.z);
+          out.i32(payload.rgb);
+          out.varInt(payload.duration);
+        }
+      },
+      event.payload);
+  return std::move(out.data);
 }
 namespace {
 void setBit(std::vector<std::uint64_t> &bits, int index) {

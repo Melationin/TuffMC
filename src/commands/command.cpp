@@ -968,6 +968,7 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
   addBoolRule("block_explosion_drop_decay",
               &WorldGameRules::blockExplosionDropDecay);
   addBoolRule("keep_inventory", &WorldGameRules::keepInventory);
+  addBoolRule("global_sound_events", &WorldGameRules::globalSoundEvents);
 
   const auto addIntRule = [&](const char *name, int WorldGameRules::*rulesField,
                               int minVal, int maxVal, int fallback,

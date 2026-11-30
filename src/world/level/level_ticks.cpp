@@ -287,7 +287,6 @@ void World::tickFluidAt(Pos pos, const Fluid *expected) {
   }
   insideFluidTick_ = false;
 }
-// TODO: note particles, sound, game events, skull sounds and event broadcasts.
 void World::runEvents() {
   // ServerLevel.runBlockEvents: drain the insertion-ordered set, defer events
   // for chunks that are not ticking, then re-add the deferred ones.

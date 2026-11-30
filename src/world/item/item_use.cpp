@@ -620,8 +620,7 @@ ItemUseResult boneMealUseOn(World &world, const Item &, ItemStack &stack,
     } else {
       world.gameEvent(GameEventId::ItemInteractFinish, pos);
     }
-    // TODO(Batch 11 / levelEvent)：`level.levelEvent(1505, pos, 15)`
-    //（`BoneMealItem.java:45`）是纯表现层事件，属 Batch 11。
+    world.levelEvent(LevelEvents::PARTICLES_AND_SOUND_PLANT_GROWTH, pos, 15);
     shrinkOne(stack, params.creative);
     result.outcome = InteractionOutcome::Success;
     result.updatedBlocks.push_back(pos);
@@ -640,8 +639,8 @@ ItemUseResult boneMealUseOn(World &world, const Item &, ItemStack &stack,
     } else {
       world.gameEvent(GameEventId::ItemInteractFinish, relative);
     }
-    // TODO(Batch 11 / levelEvent)：`level.levelEvent(1505, relative, 15)`
-    //（`BoneMealItem.java:56`）。
+    world.levelEvent(LevelEvents::PARTICLES_AND_SOUND_PLANT_GROWTH, relative,
+                     15);
     shrinkOne(stack, params.creative);
     result.outcome = InteractionOutcome::Success;
     result.updatedBlocks.push_back(relative);

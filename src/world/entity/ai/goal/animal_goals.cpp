@@ -2,6 +2,7 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <algorithm>
@@ -334,15 +335,25 @@ void EatBlockGoal::tick(World &world) {
   eatAnimationTick_ = std::max(0, eatAnimationTick_ - 1);
   if (eatAnimationTick_ == adjustedTickDelay(4)) {
     const Pos pos = mob_.blockPosition();
-    if (isEdible(world, world.getBlock(pos))) {
-      // TODO: gate terrain destruction on GameRules::MOB_GRIEFING when modeled on World.
-      world.setBlock(pos, airState(), 3);
+    const BlockState currentState = world.getBlock(pos);
+    if (isEdible(world, currentState)) {
+      if (world.rules.mobGriefing) {
+        world.levelEventBlockState(LevelEvents::PARTICLES_DESTROY_BLOCK, pos,
+                                   currentState);
+        if (world.removeBlock(pos, false)) {
+          world.gameEvent(GameEventId::BlockDestroy, pos,
+                          GameEventContext::of(currentState));
+        }
+      }
       mob_.ate(world);
     } else {
       const Pos below = pos.relative(Direction::Down);
       if (world.getBlock(below).is(Blocks::GRASS_BLOCK)) {
-        // TODO: gate terrain conversion on GameRules::MOB_GRIEFING & emit levelEvent 2001.
-        world.setBlock(below, Blocks::DIRT.defaultState(), 2);
+        if (world.rules.mobGriefing) {
+          world.levelEventBlockState(LevelEvents::PARTICLES_DESTROY_BLOCK,
+                                     below, Blocks::GRASS_BLOCK.defaultState());
+          world.setBlock(below, Blocks::DIRT.defaultState(), 2);
+        }
         mob_.ate(world);
       }
     }

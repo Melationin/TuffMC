@@ -97,6 +97,126 @@ void Session::blockEvent(const BlockEvent &event) {
   out.varInt(block->second);
   send("block_event", std::move(out));
 }
+void Session::levelEvent(const LevelEventBroadcast &event, bool sameDimension) {
+  if (phase_ != Phase::Play)
+    return;
+  Pos effectivePos = event.pos;
+  if (event.globalEvent) {
+    // 对应 ServerLevel.globalLevelEvent：同维 >= 32 格按方向截断至 32 格，跨维落于玩家当前位置。
+    Vec3 soundPos;
+    if (sameDimension) {
+      const Vec3 centerOfBlock{static_cast<double>(event.pos.x) + 0.5,
+                               static_cast<double>(event.pos.y) + 0.5,
+                               static_cast<double>(event.pos.z) + 0.5};
+      const Vec3 diff = centerOfBlock - position_;
+      const double distSqr = diff.lengthSqr();
+      if (distSqr < 32.0 * 32.0) {
+        soundPos = centerOfBlock;
+      } else {
+        const double dist = std::sqrt(distSqr);
+        const Vec3 dir = dist < 1.0e-5
+                             ? Vec3{}
+                             : Vec3{diff.x / dist, diff.y / dist, diff.z / dist};
+        soundPos = position_ + Vec3{dir.x * 32.0, dir.y * 32.0, dir.z * 32.0};
+      }
+    } else {
+      soundPos = position_;
+    }
+    effectivePos = Pos{static_cast<int>(std::floor(soundPos.x)),
+                       static_cast<int>(std::floor(soundPos.y)),
+                       static_cast<int>(std::floor(soundPos.z))};
+  } else {
+    if (!sameDimension)
+      return;
+    if (event.excludeEntityId && *event.excludeEntityId == options_.playerId)
+      return;
+    const Vec3 origin{static_cast<double>(event.pos.x),
+                      static_cast<double>(event.pos.y),
+                      static_cast<double>(event.pos.z)};
+    if ((position_ - origin).lengthSqr() >= 64.0 * 64.0)
+      return;
+  }
+  try {
+    Writer out;
+    out.data = encodeLevelEventPayload(event, effectivePos, data_.registry);
+    send("level_event", std::move(out));
+  } catch (const ProtocolError &e) {
+    if (diagnostic)
+      diagnostic(e.what());
+  }
+}
+void Session::playSound(const SoundBroadcast &event) {
+  if (phase_ != Phase::Play)
+    return;
+  if (event.excludeEntityId && *event.excludeEntityId == options_.playerId)
+    return;
+  float range = event.volume > 1.0f ? 16.0f * event.volume : 16.0f;
+  if (event.fixedRange) {
+    range = *event.fixedRange;
+  } else if (const auto regRange =
+                 data_.registry.soundFixedRange(event.soundId)) {
+    range = *regRange;
+  }
+  const double rangeD = static_cast<double>(range);
+  if ((position_ - event.pos).lengthSqr() >= rangeD * rangeD)
+    return;
+  try {
+    Writer out;
+    out.data = encodeSoundPayload(event, data_.registry);
+    send("sound", std::move(out));
+  } catch (const ProtocolError &e) {
+    if (diagnostic)
+      diagnostic(e.what());
+  }
+}
+void Session::playEntitySound(const EntitySoundBroadcast &event) {
+  if (phase_ != Phase::Play)
+    return;
+  if (event.excludeEntityId && *event.excludeEntityId == options_.playerId)
+    return;
+  float range = event.volume > 1.0f ? 16.0f * event.volume : 16.0f;
+  if (event.fixedRange) {
+    range = *event.fixedRange;
+  } else if (const auto regRange =
+                 data_.registry.soundFixedRange(event.soundId)) {
+    range = *regRange;
+  }
+  const double rangeD = static_cast<double>(range);
+  if ((position_ - event.entityPos).lengthSqr() >= rangeD * rangeD)
+    return;
+  try {
+    Writer out;
+    out.data = encodeSoundEntityPayload(event, data_.registry);
+    send("sound_entity", std::move(out));
+  } catch (const ProtocolError &e) {
+    if (diagnostic)
+      diagnostic(e.what());
+  }
+}
+void Session::sendParticles(const ParticleBroadcast &event) {
+  if (phase_ != Phase::Play)
+    return;
+  if (event.targetEntityId && *event.targetEntityId != options_.playerId)
+    return;
+  // 对应 ServerLevel.sendParticles -> BlockPos.closerToCenterThan(pos, overrideLimiter ? 512 : 32)。
+  const Pos playerBlockPos{static_cast<int>(std::floor(position_.x)),
+                           static_cast<int>(std::floor(position_.y)),
+                           static_cast<int>(std::floor(position_.z))};
+  const double dx = static_cast<double>(playerBlockPos.x) + 0.5 - event.pos.x;
+  const double dy = static_cast<double>(playerBlockPos.y) + 0.5 - event.pos.y;
+  const double dz = static_cast<double>(playerBlockPos.z) + 0.5 - event.pos.z;
+  const double maxDist = event.overrideLimiter ? 512.0 : 32.0;
+  if (dx * dx + dy * dy + dz * dz >= maxDist * maxDist)
+    return;
+  try {
+    Writer out;
+    out.data = encodeLevelParticlesPayload(event, data_.registry);
+    send("level_particles", std::move(out));
+  } catch (const ProtocolError &e) {
+    if (diagnostic)
+      diagnostic(e.what());
+  }
+}
 void Session::sendBlockEntityData(Pos pos, int typeId,
                                   const Bytes &networkNbt) {
   if (phase_ != Phase::Play || typeId < 0 || !hasChunk(pos))

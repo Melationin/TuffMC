@@ -638,6 +638,20 @@ int salmonVariantFromName(std::string_view name) noexcept {
   return 1;
 }
 
+Vec3 rotateSquidVector(Vec3 vec, float xBodyRotO, float yBodyRotO) noexcept {
+  const float xRad = xBodyRotO * (kPiF / 180.0f);
+  const float xCos = std::cos(xRad);
+  const float xSin = std::sin(xRad);
+  const double x1 = vec.x;
+  const double y1 = vec.y * xCos + vec.z * xSin;
+  const double z1 = vec.z * xCos - vec.y * xSin;
+
+  const float yRad = -yBodyRotO * (kPiF / 180.0f);
+  const float yCos = std::cos(yRad);
+  const float ySin = std::sin(yRad);
+  return Vec3{x1 * yCos + z1 * ySin, y1, z1 * yCos - x1 * ySin};
+}
+
 } // namespace
 
 // ===========================================================================
@@ -1266,8 +1280,32 @@ void Squid::travel(World &world, Vec3 input) {
 }
 
 void Squid::spawnInk(World &world) {
-  // TODO: broadcast ink particles / sound when particle packets are modeled.
-  (void)world;
+  const bool isGlow = dynamic_cast<const GlowSquid *>(this) != nullptr;
+  if (!isSilent()) {
+    const float pitch =
+        (getRandom().nextFloat() - getRandom().nextFloat()) * 0.2f +
+        (isBaby() ? 1.5f : 1.0f);
+    world.playSound(
+        isGlow ? "minecraft:entity.glow_squid.squirt"
+               : "minecraft:entity.squid.squirt",
+        SoundSource::Neutral, position, 0.4f, pitch);
+  }
+  const Vec3 pos =
+      rotateSquidVector(Vec3{0.0, -1.0, 0.0}, xBodyRotO, yBodyRotO) + position;
+  const std::string_view inkParticle =
+      isGlow ? "minecraft:glow_squid_ink" : "minecraft:squid_ink";
+  const float inkPosOffsetScale = isBaby() ? 0.1f : 0.3f;
+  for (int i = 0; i < 30; ++i) {
+    const double rx = static_cast<double>(getRandom().nextFloat()) * 0.6 - 0.3;
+    const double rz = static_cast<double>(getRandom().nextFloat()) * 0.6 - 0.3;
+    const Vec3 dir =
+        rotateSquidVector(Vec3{rx, -1.0, rz}, xBodyRotO, yBodyRotO);
+    const Vec3 dirOffset =
+        dir * (static_cast<double>(inkPosOffsetScale) +
+               static_cast<double>(getRandom().nextFloat()) * 2.0);
+    world.sendParticles(inkParticle, Vec3{pos.x, pos.y + 0.5, pos.z}, 0,
+                        dirOffset, 0.1f);
+  }
 }
 
 bool Squid::hurtServer(World &world, const DamageSource &source, float amount) {

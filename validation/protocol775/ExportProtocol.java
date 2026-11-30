@@ -47,6 +47,18 @@ public class ExportProtocol {
     try(var w=writer("blocks.tsv")) { for(var v:BuiltInRegistries.BLOCK) w.println(BuiltInRegistries.BLOCK.getId(v)+"\t"+BuiltInRegistries.BLOCK.getKey(v)); }
     try(var w=writer("block_entity_types.tsv")) { for(var v:BuiltInRegistries.BLOCK_ENTITY_TYPE) w.println(BuiltInRegistries.BLOCK_ENTITY_TYPE.getId(v)+"\t"+BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(v)); }
     try(var w=writer("entities.tsv")) { for(var v:BuiltInRegistries.ENTITY_TYPE) w.println(BuiltInRegistries.ENTITY_TYPE.getId(v)+"\t"+BuiltInRegistries.ENTITY_TYPE.getKey(v)); }
+    try(var w=writer("sound_events.tsv")) {
+      for(var v:BuiltInRegistries.SOUND_EVENT)
+        w.println(BuiltInRegistries.SOUND_EVENT.getId(v)+"\t"+BuiltInRegistries.SOUND_EVENT.getKey(v)+"\t"+v.fixedRange().map(Object::toString).orElse(""));
+    }
+    try(var w=writer("particle_types.tsv")) {
+      for(var v:BuiltInRegistries.PARTICLE_TYPE)
+        w.println(BuiltInRegistries.PARTICLE_TYPE.getId(v)+"\t"+BuiltInRegistries.PARTICLE_TYPE.getKey(v));
+    }
+    try(var w=writer("position_source_types.tsv")) {
+      for(var v:BuiltInRegistries.POSITION_SOURCE_TYPE)
+        w.println(BuiltInRegistries.POSITION_SOURCE_TYPE.getId(v)+"\t"+BuiltInRegistries.POSITION_SOURCE_TYPE.getKey(v));
+    }
     try(var w=writer("explosion_effects.tsv")) {
       for(var name:List.of("explosion", "explosion_emitter", "poof", "smoke"))
         w.println(name+"\t"+BuiltInRegistries.PARTICLE_TYPE.getId(BuiltInRegistries.PARTICLE_TYPE.getValue(Identifier.withDefaultNamespace(name))));

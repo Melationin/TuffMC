@@ -4,14 +4,95 @@
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/world/block/redstone.hpp"
+#include "tuff/world/entity/entity.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 
 #include <algorithm>
 #include <array>
+#include <string_view>
 
 namespace tuff {
 namespace {
+
+float deterministicBuildingSoundUnit(Pos pos, std::int64_t gameTime) noexcept {
+  std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.x)) |
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.y)) << 21) |
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.z)) << 42);
+  x ^= static_cast<std::uint64_t>(gameTime) * 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  x ^= (x >> 31);
+  return static_cast<float>((x >> 40) & 0xFFFFFFu) / static_cast<float>(1u << 24);
+}
+
+std::string_view fenceGateSoundId(const BlockState &state, bool open) {
+  if (state.is(Blocks::CHERRY_FENCE_GATE)) {
+    return open ? "minecraft:block.cherry_wood_fence_gate.open"
+                : "minecraft:block.cherry_wood_fence_gate.close";
+  }
+  if (state.is(Blocks::CRIMSON_FENCE_GATE) ||
+      state.is(Blocks::WARPED_FENCE_GATE)) {
+    return open ? "minecraft:block.nether_wood_fence_gate.open"
+                : "minecraft:block.nether_wood_fence_gate.close";
+  }
+  if (state.is(Blocks::BAMBOO_FENCE_GATE)) {
+    return open ? "minecraft:block.bamboo_wood_fence_gate.open"
+                : "minecraft:block.bamboo_wood_fence_gate.close";
+  }
+  return open ? "minecraft:block.fence_gate.open"
+              : "minecraft:block.fence_gate.close";
+}
+
+std::string_view doorSoundId(const BlockState &state, bool open) {
+  if (state.is(Blocks::IRON_DOOR)) {
+    return open ? "minecraft:block.iron_door.open"
+                : "minecraft:block.iron_door.close";
+  }
+  if (state.block().shortName().ends_with("copper_door")) {
+    return open ? "minecraft:block.copper_door.open"
+                : "minecraft:block.copper_door.close";
+  }
+  if (state.is(Blocks::CHERRY_DOOR)) {
+    return open ? "minecraft:block.cherry_wood_door.open"
+                : "minecraft:block.cherry_wood_door.close";
+  }
+  if (state.is(Blocks::CRIMSON_DOOR) || state.is(Blocks::WARPED_DOOR)) {
+    return open ? "minecraft:block.nether_wood_door.open"
+                : "minecraft:block.nether_wood_door.close";
+  }
+  if (state.is(Blocks::BAMBOO_DOOR)) {
+    return open ? "minecraft:block.bamboo_wood_door.open"
+                : "minecraft:block.bamboo_wood_door.close";
+  }
+  return open ? "minecraft:block.wooden_door.open"
+              : "minecraft:block.wooden_door.close";
+}
+
+std::string_view trapdoorSoundId(const BlockState &state, bool open) {
+  if (state.is(Blocks::IRON_TRAPDOOR)) {
+    return open ? "minecraft:block.iron_trapdoor.open"
+                : "minecraft:block.iron_trapdoor.close";
+  }
+  if (state.block().shortName().ends_with("copper_trapdoor")) {
+    return open ? "minecraft:block.copper_trapdoor.open"
+                : "minecraft:block.copper_trapdoor.close";
+  }
+  if (state.is(Blocks::CHERRY_TRAPDOOR)) {
+    return open ? "minecraft:block.cherry_wood_trapdoor.open"
+                : "minecraft:block.cherry_wood_trapdoor.close";
+  }
+  if (state.is(Blocks::CRIMSON_TRAPDOOR) || state.is(Blocks::WARPED_TRAPDOOR)) {
+    return open ? "minecraft:block.nether_wood_trapdoor.open"
+                : "minecraft:block.nether_wood_trapdoor.close";
+  }
+  if (state.is(Blocks::BAMBOO_TRAPDOOR)) {
+    return open ? "minecraft:block.bamboo_wood_trapdoor.open"
+                : "minecraft:block.bamboo_wood_trapdoor.close";
+  }
+  return open ? "minecraft:block.wooden_trapdoor.open"
+              : "minecraft:block.wooden_trapdoor.close";
+}
 
 // ---- BlockBehaviours ----
 void fallingBlockOnPlace(World &world, Pos p, const BlockState &state,
@@ -54,10 +135,11 @@ void fenceGateNeighborChanged(World &world, Pos p, const BlockState &state,
                              signal ? std::uint8_t{1} : std::uint8_t{0}),
                    2);
     if (openOf(state) != signal) {
-      (void)world.random.nextFloat();
+      const float pitch = world.random.nextFloat() * 0.1f + 0.9f;
+      world.playSound(fenceGateSoundId(state, signal), SoundSource::Blocks, p,
+                      1.0f, pitch);
       world.gameEvent(signal ? GameEventId::BlockOpen : GameEventId::BlockClose,
                       p);
-      // TODO(Batch 11): fence gate sound event.
     }
   }
 }
@@ -172,10 +254,16 @@ bool fenceGateUseWithoutItem(World &world, Pos pos, const BlockState &state,
     next = next.with(PropertyKind::Open, std::uint8_t{1});
   }
   world.setBlock(pos, next, 10);
-  (void)world.random.nextFloat();
-  world.gameEvent(openOf(next) ? GameEventId::BlockOpen : GameEventId::BlockClose,
+  const bool opens = openOf(next);
+  const float pitch = world.random.nextFloat() * 0.1f + 0.9f;
+  const std::optional<int> excludePlayer =
+      (ctx.sourceEntity && ctx.sourceEntity->isPlayer())
+          ? std::optional<int>(ctx.sourceEntity->id)
+          : std::nullopt;
+  world.playSound(fenceGateSoundId(next, opens), SoundSource::Blocks, pos, 1.0f,
+                  pitch, excludePlayer);
+  world.gameEvent(opens ? GameEventId::BlockOpen : GameEventId::BlockClose,
                   pos, GameEventContext::of(ctx.sourceEntity));
-  // TODO(Batch 11): fence gate sound event.
   return true;
 }
 
@@ -191,9 +279,16 @@ bool doorUseWithoutItem(World &world, Pos pos, const BlockState &state,
   const BlockState other = world.getBlock(otherHalf);
   if (other.sameBlock(state))
     world.setBlock(otherHalf, other.with(PropertyKind::Open, nextOpen), 10);
+  const float pitch =
+      deterministicBuildingSoundUnit(pos, world.gameTime()) * 0.1f + 0.9f;
+  const std::optional<int> excludePlayer =
+      (ctx.sourceEntity && ctx.sourceEntity->isPlayer())
+          ? std::optional<int>(ctx.sourceEntity->id)
+          : std::nullopt;
+  world.playSound(doorSoundId(state, nextOpen != 0), SoundSource::Blocks, pos,
+                  1.0f, pitch, excludePlayer);
   world.gameEvent(nextOpen ? GameEventId::BlockOpen : GameEventId::BlockClose,
                   pos, GameEventContext::of(ctx.sourceEntity));
-  // TODO(Batch 11): door sound event.
   return true;
 }
 
@@ -205,9 +300,16 @@ bool trapdoorUseWithoutItem(World &world, Pos pos, const BlockState &state,
   world.setBlock(pos, state.with(PropertyKind::Open, nextOpen), 2);
   if (state.getView("waterlogged", "false") == "true")
     world.scheduleFluidTick(pos, Fluids::water(), 5);
+  const float pitch =
+      deterministicBuildingSoundUnit(pos, world.gameTime()) * 0.1f + 0.9f;
+  const std::optional<int> excludePlayer =
+      (ctx.sourceEntity && ctx.sourceEntity->isPlayer())
+          ? std::optional<int>(ctx.sourceEntity->id)
+          : std::nullopt;
+  world.playSound(trapdoorSoundId(state, nextOpen != 0), SoundSource::Blocks,
+                  pos, 1.0f, pitch, excludePlayer);
   world.gameEvent(nextOpen ? GameEventId::BlockOpen : GameEventId::BlockClose,
                   pos, GameEventContext::of(ctx.sourceEntity));
-  // TODO(Batch 11): trapdoor sound event.
   return true;
 }
 

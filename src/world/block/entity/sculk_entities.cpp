@@ -90,6 +90,22 @@ int distManhattan(Pos a, Pos b) noexcept {
   return std::abs(a.x - b.x) + std::abs(a.y - b.y) + std::abs(a.z - b.z);
 }
 
+std::uint64_t sculkEffectHash(Pos pos, std::int64_t gameTime, int salt) noexcept {
+  std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.x)) |
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.y)) << 21) |
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.z)) << 42);
+  x ^= static_cast<std::uint64_t>(gameTime) * 0x9E3779B97F4A7C15ULL;
+  x ^= static_cast<std::uint64_t>(salt) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  return x ^ (x >> 31);
+}
+
+float sculkSoundUnit(Pos pos, std::int64_t gameTime, int salt) noexcept {
+  const std::uint64_t h = sculkEffectHash(pos, gameTime, salt);
+  return static_cast<float>((h >> 40) & 0xFFFFFFu) / static_cast<float>(1u << 24);
+}
+
 bool posCloserThan(Pos a, Pos b, int radius) noexcept {
   const double dx = static_cast<double>(a.x) - static_cast<double>(b.x);
   const double dy = static_cast<double>(a.y) - static_cast<double>(b.y);
@@ -347,6 +363,8 @@ bool sculkVeinAttemptPlaceSculk(World &world, Pos pos, Random &random,
 
     const BlockState defaultSculk = Blocks::SCULK.defaultState();
     world.setBlock(supportPos, defaultSculk, 3);
+    world.playSound("minecraft:block.sculk.spread", SoundSource::Blocks,
+                    supportPos, 1.0f, 1.0f);
     spreadSculkVeinAll(world, supportPos, defaultSculk, false);
 
     const Direction skip = opposite(support);
@@ -432,6 +450,10 @@ int sculkBlockAttemptUseCharge(SculkChargeCursor &cursor, World &world,
           growthState = growthState.with("waterlogged", "true");
         }
         world.setBlock(growthPos, growthState, 3);
+        world.playSound(growthState.is(Blocks::SCULK_SHRIEKER)
+                            ? "minecraft:block.sculk_shrieker.place"
+                            : "minecraft:block.sculk_sensor.place",
+                        SoundSource::Blocks, chargePos, 1.0f, 1.0f);
       }
       return std::max(0, charge - xpCost);
     }
@@ -517,25 +539,34 @@ void updateCursorStep(SculkChargeCursor &cursor, World &world, Pos originPos,
   SculkKind kind = classifySculkKind(currentState);
 
   if (spreadVeins) {
+    bool veinSpread = false;
     if (kind == SculkKind::Default) {
       if (!cursor.facingsMask.has_value()) {
-        spreadSculkVeinAll(world, cursor.pos, currentState, true);
+        veinSpread = spreadSculkVeinAll(world, cursor.pos, currentState, true) > 0;
       } else if (*cursor.facingsMask != 0) {
         if (currentState.isAir() ||
             fluidStateOf(currentState).is(Fluids::water())) {
-          sculkVeinRegrow(world, cursor.pos, currentState, *cursor.facingsMask);
+          veinSpread = sculkVeinRegrow(world, cursor.pos, currentState,
+                                       *cursor.facingsMask);
         }
       } else {
-        spreadSculkVeinAll(world, cursor.pos, currentState, false);
+        veinSpread =
+            spreadSculkVeinAll(world, cursor.pos, currentState, false) > 0;
       }
       currentState = world.getBlock(cursor.pos);
       kind = classifySculkKind(currentState);
     } else if (kind == SculkKind::SculkVein) {
-      spreadSculkVeinAll(world, cursor.pos, currentState, false);
+      veinSpread =
+          spreadSculkVeinAll(world, cursor.pos, currentState, false) > 0;
       currentState = world.getBlock(cursor.pos);
       kind = classifySculkKind(currentState);
     } else {
-      spreadSculkVeinAll(world, cursor.pos, currentState, false);
+      veinSpread =
+          spreadSculkVeinAll(world, cursor.pos, currentState, false) > 0;
+    }
+    if (veinSpread) {
+      world.playSound("minecraft:block.sculk.spread", SoundSource::Blocks,
+                      cursor.pos, 1.0f, 1.0f);
     }
   }
 
@@ -673,6 +704,12 @@ bool sculkShriekerHandleGameEvent(World &world, GameEventId event,
 void sculkCatalystBloom(World &world, Pos pos, const BlockState &state) {
   world.setBlock(pos, state.with("bloom", "true"), 3);
   world.scheduleTick(pos, state.block(), SculkCatalystBlockEntity::kPulseTicks);
+  world.sendParticles("minecraft:sculk_soul",
+                      Vec3{pos.x + 0.5, pos.y + 1.15, pos.z + 0.5}, 2,
+                      Vec3{0.2, 0.0, 0.2}, 0.0f);
+  const float pitch = 0.6f + sculkSoundUnit(pos, world.gameTime(), 3) * 0.4f;
+  world.playSound("minecraft:block.sculk_catalyst.bloom", SoundSource::Blocks,
+                  pos, 2.0f, pitch);
 }
 
 bool sculkCatalystHandleGameEvent(World &world, GameEventId event,
@@ -899,16 +936,21 @@ void SculkSpreader::updateCursors(World &world, Pos originPos, Random &random,
   processed.reserve(cursors.size());
   PosMap<std::size_t> mergeIndex;
   mergeIndex.reserve(cursors.size());
+  PosMap<int> chargeMap;
+  chargeMap.reserve(cursors.size());
 
   for (SculkChargeCursor &cursor : cursors) {
     if (distChessboard(cursor.pos, originPos) > kMaxCursorDistance)
       continue;
 
     updateCursorStep(cursor, world, originPos, random, *this, spreadVeins);
-    if (cursor.charge <= 0)
+    if (cursor.charge <= 0) {
+      world.levelEvent(LevelEvents::PARTICLES_SCULK_CHARGE, cursor.pos, 0);
       continue;
+    }
 
     const Pos cPos = cursor.pos;
+    chargeMap[cPos] += cursor.charge;
     auto it = mergeIndex.find(cPos);
     if (it == mergeIndex.end()) {
       mergeIndex.emplace(cPos, processed.size());
@@ -928,6 +970,23 @@ void SculkSpreader::updateCursors(World &world, Pos originPos, Random &random,
           it->second = newIdx;
       }
     }
+  }
+
+  for (const auto &[pos, totalCharge] : chargeMap) {
+    if (totalCharge <= 0)
+      continue;
+    const auto it = mergeIndex.find(pos);
+    if (it == mergeIndex.end())
+      continue;
+    const SculkChargeCursor &rep = processed[it->second];
+    if (!rep.facingsMask.has_value())
+      continue;
+    const int numParticles =
+        static_cast<int>(std::log1p(static_cast<float>(totalCharge)) / 2.3f) +
+        1;
+    const int data =
+        (numParticles << 6) + static_cast<int>(*rep.facingsMask);
+    world.levelEvent(LevelEvents::PARTICLES_SCULK_CHARGE, pos, data);
   }
 
   cursors = std::move(processed);
@@ -1004,6 +1063,7 @@ void SculkShriekerBlockEntity::tryShriek(World &world, ServerPlayer *player) {
   if (shouldShriek) {
     world.setBlock(pos, state.with("shrieking", "true"), 2);
     world.scheduleTick(pos, state.block(), kShriekingTicks);
+    world.levelEvent(LevelEvents::PARTICLES_SCULK_SHRIEK, pos, 0);
     world.gameEvent(GameEventId::Shriek, pos, GameEventContext::of(player));
   }
 }
@@ -1018,6 +1078,23 @@ void SculkShriekerBlockEntity::tryRespond(World &world,
     if (warningLevel >= 4) {
       // TODO: spawn EntityType::Warden (20 attempts in +-5 XZ, +-6 Y) once Warden entity exists.
     }
+    static constexpr std::array<std::string_view, 4> kReplySounds{
+        "minecraft:entity.warden.nearby_close",
+        "minecraft:entity.warden.nearby_closer",
+        "minecraft:entity.warden.nearby_closest",
+        "minecraft:entity.warden.listening_angry",
+    };
+    const std::size_t idx =
+        static_cast<std::size_t>(std::clamp(warningLevel, 1, 4) - 1);
+    const std::uint64_t h = sculkEffectHash(pos, world.gameTime(), warningLevel);
+    const int dx = static_cast<int>(h % 21) - 10;
+    const int dy = static_cast<int>((h >> 8) % 21) - 10;
+    const int dz = static_cast<int>((h >> 16) % 21) - 10;
+    world.playSound(kReplySounds[idx], SoundSource::Hostile,
+                    Vec3{static_cast<double>(pos.x + dx),
+                         static_cast<double>(pos.y + dy),
+                         static_cast<double>(pos.z + dz)},
+                    5.0f, 1.0f);
     applyDarknessAround(world, Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5},
                         kDarknessRadius);
   }
@@ -1048,12 +1125,24 @@ void activateSculkSensor(World &world, Pos pos, const BlockState &state,
       if (const auto res = resonanceEventForFrequency(vibrationFrequency)) {
         world.gameEvent(*res, relPos,
                         GameEventContext::of(sourceEntity, relState));
+        static constexpr std::array<int, 16> kToneMap{
+            0, 0, 2, 4, 6, 7, 9, 10, 12, 14, 15, 18, 19, 21, 22, 24};
+        const int freqIdx = std::clamp(vibrationFrequency, 0, 15);
+        const float pitch = static_cast<float>(std::pow(
+            2.0, (kToneMap[static_cast<std::size_t>(freqIdx)] - 12) / 12.0));
+        world.playSound("minecraft:block.amethyst_block.resonate",
+                        SoundSource::Blocks, relPos, 1.0f, pitch);
       }
     }
   }
 
   world.gameEvent(GameEventId::SculkSensorTendrilsClicking, pos,
                   GameEventContext::of(sourceEntity));
+  if (state.getView("waterlogged", "false") != "true") {
+    const float pitch = 0.8f + sculkSoundUnit(pos, world.gameTime(), 1) * 0.2f;
+    world.playSound("minecraft:block.sculk_sensor.clicking",
+                    SoundSource::Blocks, pos, 1.0f, pitch);
+  }
 }
 
 void sculkSensorStepOn(World &world, Pos pos, const BlockState &onState,

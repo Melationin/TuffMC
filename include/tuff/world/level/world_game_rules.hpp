@@ -41,6 +41,8 @@ struct WorldGameRules {
   bool mobDrops = true;
   bool blockExplosionDropDecay = true;
   bool keepInventory = false;
+  // 26.1 GameRules.GLOBAL_SOUND_EVENTS (`minecraft:global_sound_events`，默认 true)。
+  bool globalSoundEvents = true;
 };
 
 } // namespace tuff

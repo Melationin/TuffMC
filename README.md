@@ -6,7 +6,7 @@
   <p>
     <img src="https://img.shields.io/badge/Minecraft-26.1%20(Protocol%20775)-5a6360?style=flat-square" alt="Minecraft 26.1">
     <img src="https://img.shields.io/badge/C%2B%2B-20-d97742?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20">
-    <img src="https://img.shields.io/badge/CTest-102%20passing-2ea043?style=flat-square" alt="CTest 102 passing">
+    <img src="https://img.shields.io/badge/CTest-103%20passing-2ea043?style=flat-square" alt="CTest 103 passing">
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-LGPL--3.0-blue?style=flat-square" alt="LGPL-3.0 License"></a>
     <a href="https://melationin.github.io/TuffMC-Website/"><img src="https://img.shields.io/badge/Website-TuffMC-9d6bff?style=flat-square" alt="TuffMC Website"></a>
   </p>
@@ -21,7 +21,7 @@
 </div>
 
 > [!IMPORTANT]
-> **当前处于积极开发中的 Alpha 阶段**：TuffMC 严格区分 **26.1 Java 源码对照**、**C++ CTest 回归（102 项）** 与 **真实 26.1 JVM 服务端差分**。核心模拟与多数子系统尚未经过全量线上多人验收，**尚不可直接作为生产原版服务端替代品**；详细边界见 [兼容性说明](docs/compatibility.md)。
+> **当前处于积极开发中的 Alpha 阶段**：TuffMC 严格区分 **26.1 Java 源码对照**、**C++ CTest 回归（103 项）** 与 **真实 26.1 JVM 服务端差分**。核心模拟与多数子系统尚未经过全量线上多人验收，**尚不可直接作为生产原版服务端替代品**；详细边界见 [兼容性说明](docs/compatibility.md)。
 
 ---
 
@@ -54,7 +54,7 @@
 
 - **完成**
   - 严格分阶段的 `ServerLevel.tick` 更新流水线、全量 1,168 方块 / 29,873 状态静态形状与光学元数据、红石/移动活塞与全量随机刻
-  - 完整 26.1 `BlockEvent`、60 项 `GameEvent` + `VibrationSystem` + 幽匿系列方块与方块实体（感测体、校频感测体、尖啸体、催发体、`SculkSpreader`、`WardenSpawnTracker`）
+  - 完整 26.1 `BlockEvent`、60 项 `GameEvent` + `VibrationSystem` + 幽匿系列方块与方块实体（感测体、校频感测体、尖啸体、催发体、`SculkSpreader`、`WardenSpawnTracker`），以及通用 `LevelEvent`（全量 82 常量）、音效、实体音效与 12 类粒子载荷广播管线（已过官方 26.1 编码回读）
   - 按维度独立的无锁 SPSC 双光层异步光照引擎（`LightService`）与协议 775 初包/增量光照包
   - 加载票等级传播（Full=33 / BlockTicking=32 / EntityTicking=31）与异步 Anvil 持久化（`region/*.mca`、`entities/*.mca`、`level.dat`、`world_clocks.dat`、`game_rules.dat`、`chunks.dat`）
   - 简单实体、载具骑乘、实体软挤压与 `maxEntityCramming`、65/88 种生物（含潜影贝、猪灵交易、村民日程）、寻路与 AI、自然刷怪，以及 1,506 种物品、1,085 张战利品表、配方、附魔、药水与统一 `NbtCodec<T>`
@@ -67,7 +67,7 @@
   - 并行世界生成已覆盖噪声/群系/地表/雕刻器/`SPAWN` 初始刷怪与 4/16 种结构类型，其余 12 种结构与生成期刷怪笼/可刷方块/蜂巢方块实体待补
   - 49 种注册方块实体中 33 种已完成具体逻辑，16 种骨架方块实体（信标、潮涌核心、刷怪笼、试炼刷怪笼、宝库、合成器等）与 535 个长尾方块细节待补（见 [BLOCK_TODO.md](BLOCK_TODO.md)、[ITEM_TODO.md](ITEM_TODO.md)）
   - 服务端权威玩家碰撞/重力移动校验、爆炸对玩家击退、睡眠跳夜联动、末地传送门流程与 23 种未建模生物（含 `Warden`、末影龙、凋灵等 Boss）
-  - 通用 `LevelEvent`/音效/粒子广播、Mojang 正版认证/加密/压缩、`HashedStack` 校验、`poi/*.mca` 异步挂载、通用 `DataFixer` 与原生插件 API
+  - Mojang 正版认证/加密/压缩、`HashedStack` 校验、`poi/*.mca` 异步挂载、通用 `DataFixer` 与原生插件 API
 
 更多进度与依赖关系见 **[交互式进度树](https://melationin.github.io/TuffMC-Website/#progress)** 与 [兼容性边界](docs/compatibility.md)。
 

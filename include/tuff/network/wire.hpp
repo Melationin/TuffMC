@@ -80,6 +80,15 @@ public:
   int biomeId(const std::string &) const;
   int enchantmentId(std::string_view name) const;
   std::string enchantmentName(int id) const;
+  int soundEventId(std::string_view name) const;
+  std::optional<float> soundFixedRange(std::string_view name) const;
+  int particleTypeId(std::string_view name) const;
+  int positionSourceTypeId(std::string_view name) const;
+  std::size_t soundEventCount() const noexcept { return soundEvents_.size(); }
+  std::size_t particleTypeCount() const noexcept { return particleTypes_.size(); }
+  std::size_t positionSourceTypeCount() const noexcept {
+    return positionSourceTypes_.size();
+  }
   int stateBits() const;
   int biomeBits() const;
   StateFlags stateFlags(int stateId) const;
@@ -94,6 +103,10 @@ private:
   std::map<std::string, int> stateIds_, items_, entities_, biomes_;
   std::map<std::string, int, std::less<>> blockEntities_;
   std::map<std::string, int, std::less<>> enchantments_;
+  std::map<std::string, int, std::less<>> soundEvents_;
+  std::map<std::string, float, std::less<>> soundFixedRanges_;
+  std::map<std::string, int, std::less<>> particleTypes_;
+  std::map<std::string, int, std::less<>> positionSourceTypes_;
   std::map<int, std::string> itemNames_;
   std::map<int, std::string> enchantmentNames_;
   std::map<int, StateFlags> flags_;
@@ -115,6 +128,15 @@ Bytes encodeBlockEntityData(Pos pos, int typeId,
 // 若无需同步或未注册协议类型则返回 std::nullopt。
 std::optional<Bytes> encodeBlockEntityUpdatePacket(const BlockEntity &be,
                                                    const Registry &registry);
+// 26.1 世界级事件/音效/粒子协议包载荷编码器（严格对齐官方 Clientbound*Packet）。
+Bytes encodeLevelEventPayload(int type, Pos pos, int data, bool globalEvent);
+Bytes encodeLevelEventPayload(const LevelEventBroadcast &event,
+                              Pos effectivePos, const Registry &registry);
+Bytes encodeSoundPayload(const SoundBroadcast &event, const Registry &registry);
+Bytes encodeSoundEntityPayload(const EntitySoundBroadcast &event,
+                               const Registry &registry);
+Bytes encodeLevelParticlesPayload(const ParticleBroadcast &event,
+                                  const Registry &registry);
 // 在世界线程冻结的不可变区块协议快照：区段内已预转换为协议状态 ID，且方块实体 NBT 已转为
 // 独立拥有的字节数组，使写线程编码区块包时完全不触碰可变状态注册表或世界数据。
 struct ProtocolChunkSnapshot {

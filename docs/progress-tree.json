@@ -803,40 +803,40 @@
                 "id": "blocks.sculk_and_drops.sound_particle_events",
                 "nameZh": "方块音效、粒子与 LevelEvent 广播",
                 "nameEn": "Block Sounds, Particles & LevelEvents",
-                "status": "incomplete",
-                "summaryZh": "服务端尚未广播方块破坏/放置粒子、红石火把烧毁烟雾、音符盒/唱片机/钟/门/活板门/栅栏门/按钮/拉杆/比较器/活塞/眼球花等方块音效及通用 LevelEvent。",
-                "summaryEn": "Server-side block break/place particles, torch burnout smoke, sound events (note block, jukebox, bell, doors, gates, buttons, levers, comparator, piston, eyeblossom), and general LevelEvent broadcasts are not implemented.",
-                "evidenceZh": "block_eyeblossom.cpp、building_blocks.cpp、controls.cpp、piston.cpp、storage_entities.cpp 等多处保留音效/粒子 TODO。",
-                "evidenceEn": "Marked with sound/particle/LevelEvent TODOs across block_eyeblossom.cpp, building_blocks.cpp, controls.cpp, piston.cpp, and storage_entities.cpp.",
+                "status": "done",
+                "summaryZh": "已接通红石元件、活塞、音符盒、门/活板门/栅栏门、流体嘶嘶声、骨粉、破坏粒子、唱片机、钟、告示牌、置物架、眼球花、垂滴叶、蛙卵、幽匿全系列与振动粒子广播。",
+                "summaryEn": "Wired sound, particle, and LevelEvent emissions across redstone controls, pistons, note blocks, doors/trapdoors/gates, fluid fizz, bonemeal, block break, jukebox, bell, signs, shelves, eyeblossom, dripleaf, frogspawn, Sculk blocks, and VibrationSystem particles.",
+                "evidenceZh": "已接通全部方块、流体、物品与幽匿振动视听挂载点，112 项音效与粒子 ID 经协议 775 官方 TSV 校验，并通过 level_effects CTest 回归。",
+                "evidenceEn": "Cleared all block/fluid/vibration audio-visual hooks; 112 sound and particle IDs verified verbatim against official Protocol 775 TSVs and covered by level_effects CTest.",
                 "codeRefs": [
-                  "src/world/block/block_eyeblossom.cpp",
-                  "src/world/block/blocks/building_blocks.cpp",
+                  "src/world/fluid/fluid_flow.cpp",
                   "src/world/block/redstone/controls.cpp",
-                  "src/world/block/entity/piston.cpp",
-                  "src/world/block/entity/storage_entities.cpp"
+                  "src/world/block/entity/storage_entities.cpp",
+                  "src/world/level/gameevent/vibration_system.cpp",
+                  "tests/level_effects_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
             "status": "incomplete",
             "counts": {
-              "done": 2,
+              "done": 3,
               "untested": 0,
-              "incomplete": 2,
+              "incomplete": 1,
               "total": 4
             }
           }
         ],
         "status": "incomplete",
         "counts": {
-          "done": 25,
+          "done": 26,
           "untested": 2,
-          "incomplete": 5,
+          "incomplete": 4,
           "total": 32
         }
       },
@@ -2176,31 +2176,31 @@
                 "id": "mechanics.events_and_sculk.level_events_and_particles",
                 "nameZh": "通用 LevelEvent、音效与粒子广播",
                 "nameEn": "General LevelEvent, Sound & Particle Broadcast",
-                "status": "incomplete",
-                "summaryZh": "WorldObservers 目前仅含 explode、block_event、entity_event 与 game_event 钩子，尚无通用 level_event、音效或粒子广播回调与协议包发送。",
-                "summaryEn": "WorldObservers currently lacks general levelEvent, sound, and particle observer callbacks, and src/network/ emits no general level_event/sound/particle packets (only explode).",
-                "evidenceZh": "world_observers.hpp 无 levelEvent/sound/particle 回调；item_use.cpp、level_ticks.cpp、vibration_system.cpp 与生物类中多处标有 levelEvent/粒子 TODO。",
-                "evidenceEn": "world_observers.hpp defines no levelEvent/sound/particle observers; item_use.cpp, level_ticks.cpp, vibration_system.cpp, and mob files carry TODOs for levelEvent/sound/particle packets.",
+                "status": "done",
+                "summaryZh": "已落地全量 82 项 26.1 LevelEvent 常量、SoundSource、零虚表音效与 12 类粒子载荷、World/WorldObservers 广播链与协议 775 编解码（level_event/sound/sound_entity/level_particles）及官方 26.1 编码回读校验。",
+                "summaryEn": "Implemented all 82 vanilla 26.1 LevelEvents, SoundSource, zero-vtable sound & 12 particle payload variants, World/WorldObservers broadcast pipeline, Protocol 775 packets (level_event/sound/sound_entity/level_particles), and official 26.1 codec round-trip verification.",
+                "evidenceZh": "已通过 level_effects / wire / protocol CTest 及官方 26.1 VerifyPackets.java 22/22 编解码零尾字节校验，导出 1,902 音效与 117 粒子类型。",
+                "evidenceEn": "Verified by level_effects / wire / protocol CTests and 22/22 zero-trailing-byte official 26.1 VerifyPackets.java codec round-trips across 1,902 sounds and 117 particle types.",
                 "codeRefs": [
-                  "include/tuff/world/level/world_observers.hpp",
+                  "include/tuff/world/level/level_effects.hpp",
+                  "src/world/level/level_effects.cpp",
+                  "src/network/wire.cpp",
                   "src/network/session_tracking.cpp",
-                  "src/world/level/gameevent/vibration_system.cpp",
-                  "src/world/level/level_ticks.cpp",
-                  "docs/compatibility.md"
+                  "tests/level_effects_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 3,
+              "done": 4,
               "untested": 0,
-              "incomplete": 1,
+              "incomplete": 0,
               "total": 4
             }
           },
@@ -2955,18 +2955,18 @@
         ],
         "status": "incomplete",
         "counts": {
-          "done": 26,
+          "done": 27,
           "untested": 1,
-          "incomplete": 10,
+          "incomplete": 9,
           "total": 37
         }
       }
     ],
     "status": "incomplete",
     "counts": {
-      "done": 80,
+      "done": 82,
       "untested": 4,
-      "incomplete": 26,
+      "incomplete": 24,
       "total": 110
     }
   },

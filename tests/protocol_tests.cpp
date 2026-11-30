@@ -2773,6 +2773,169 @@ int main(int argc, char **argv) {
       es.receive(frame(data.packet("play", "serverbound", "container_close"), closeBrew.data));
       assert(es.openContainerId() == 0);
     }
+
+    // LevelEvent / Sound / EntitySound / Particle broadcast pipeline end-to-end.
+    {
+      const int levelEventId = data.packet("play", "clientbound", "level_event");
+      const int soundId = data.packet("play", "clientbound", "sound");
+      const int soundEntityId = data.packet("play", "clientbound", "sound_entity");
+      const int particlesId = data.packet("play", "clientbound", "level_particles");
+
+      // Attach observers directly to ew -> es.
+      ew.observers().levelEventObserver = [&](const LevelEventBroadcast &ev) {
+        es.levelEvent(ev, true);
+      };
+      ew.observers().soundObserver = [&](const SoundBroadcast &ev) {
+        es.playSound(ev);
+      };
+      ew.observers().soundEntityObserver = [&](const EntitySoundBroadcast &ev) {
+        es.playEntitySound(ev);
+      };
+      ew.observers().particleObserver = [&](const ParticleBroadcast &ev) {
+        es.sendParticles(ev);
+      };
+      es.takeOutput();
+
+      const Vec3 pPos = es.playerPosition();
+      const Pos nearPos{static_cast<int>(std::floor(pPos.x)) + 2,
+                        static_cast<int>(std::floor(pPos.y)),
+                        static_cast<int>(std::floor(pPos.z))};
+
+      // Non-global levelEvent: within 64 blocks sent, excluded player skipped, >=64 skipped.
+      ew.levelEvent(LevelEvents::SOUND_DISPENSER_DISPENSE, nearPos, 0);
+      ew.levelEvent(LevelEvents::SOUND_DISPENSER_FAIL, nearPos, 0, es.playerId());
+      ew.levelEvent(LevelEvents::SOUND_DISPENSER_DISPENSE,
+                    Pos{nearPos.x + 100, nearPos.y, nearPos.z}, 0);
+      ew.levelEventBlockState(LevelEvents::PARTICLES_DESTROY_BLOCK, nearPos,
+                              Blocks::STONE.defaultState());
+      auto pkts = drain(es, true);
+      assert(pkts.size() == 2 && pkts[0] == levelEventId && pkts[1] == levelEventId);
+
+      // Global levelEvent: same-dim far (>=32) clamps to 32 blocks; other-dim uses player pos;
+      // globalSoundEvents=false falls back to local 64-block check.
+      ew.rules.globalSoundEvents = true;
+      ew.globalLevelEvent(LevelEvents::SOUND_WITHER_BOSS_SPAWN,
+                          Pos{nearPos.x + 200, nearPos.y, nearPos.z}, 0);
+      auto outRaw = es.takeOutput();
+      assert(outRaw.size() == 1);
+      {
+        auto body = popFrame(outRaw[0]);
+        assert(body);
+        allPlay.push_back(*body);
+        Reader r(*body);
+        assert(r.varInt() == levelEventId);
+        assert(r.i32() == LevelEvents::SOUND_WITHER_BOSS_SPAWN);
+        const Pos clamped = r.position();
+        assert(clamped.x == static_cast<int>(std::floor(pPos.x + 32.0)));
+        assert(r.i32() == 0);
+        assert(r.bool_() == true);
+        assert(r.empty());
+      }
+      // Cross-dimension globalLevelEvent lands on player's current position.
+      {
+        LevelEventBroadcast cross;
+        cross.type = LevelEvents::SOUND_DRAGON_DEATH;
+        cross.pos = Pos{500, 70, 500};
+        cross.globalEvent = true;
+        es.levelEvent(cross, /*sameDimension=*/false);
+        auto crossOut = es.takeOutput();
+        assert(crossOut.size() == 1);
+        auto body = popFrame(crossOut[0]);
+        assert(body);
+        allPlay.push_back(*body);
+        Reader r(*body);
+        assert(r.varInt() == levelEventId);
+        assert(r.i32() == LevelEvents::SOUND_DRAGON_DEATH);
+        assert((r.position() == Pos{static_cast<int>(std::floor(pPos.x)),
+                                    static_cast<int>(std::floor(pPos.y)),
+                                    static_cast<int>(std::floor(pPos.z))}));
+        assert(r.i32() == 0);
+        assert(r.bool_() == true);
+      }
+      // globalSoundEvents = false falls back to non-global 64-block range.
+      ew.rules.globalSoundEvents = false;
+      ew.globalLevelEvent(LevelEvents::SOUND_END_PORTAL_SPAWN,
+                          Pos{nearPos.x + 200, nearPos.y, nearPos.z}, 0);
+      assert(es.takeOutput().empty());
+      ew.rules.globalSoundEvents = true;
+
+      // Sound: verify RNG independence from ew.random, range cutoff, exclusion, inline sound.
+      const int rngBefore = ew.random.nextInt();
+      ew.setSeed(12345);
+      const int expectedNext = ew.random.nextInt();
+      ew.setSeed(12345);
+      ew.playSound("minecraft:block.stone.break", SoundSource::Blocks, nearPos, 1.0f, 1.0f);
+      ew.playSound("minecraft:block.stone.break", SoundSource::Blocks,
+                   Vec3{pPos.x + 20.0, pPos.y, pPos.z}, 1.0f, 1.0f); // >16 blocks -> skipped
+      ew.playSound("minecraft:block.stone.break", SoundSource::Blocks,
+                   Vec3{pPos.x + 20.0, pPos.y, pPos.z}, 2.0f, 1.0f); // range=32 -> sent
+      ew.playSound("minecraft:block.stone.break", SoundSource::Blocks, nearPos,
+                   1.0f, 1.0f, es.playerId()); // excluded -> skipped
+      ew.playSound("tuff:custom.signal", SoundSource::Records, pPos, 1.0f, 1.0f,
+                   std::nullopt, 48.0f); // inline with fixedRange
+      assert(ew.random.nextInt() == expectedNext);
+      (void)rngBefore;
+      pkts = drain(es, true);
+      assert(pkts.size() == 3 && pkts[0] == soundId && pkts[1] == soundId &&
+             pkts[2] == soundId);
+
+      // EntitySound: near sent, excluded skipped, far skipped.
+      auto soundMob = std::make_shared<ItemEntity>(
+          ew, Vec3{pPos.x + 1.0, pPos.y, pPos.z}, itemStack("minecraft:stone", 1));
+      ew.addEntity(soundMob);
+      es.takeOutput();
+      ew.playEntitySound("minecraft:entity.item.pickup", SoundSource::Players,
+                         *soundMob, 0.2f, 1.5f);
+      ew.playEntitySound("minecraft:entity.item.pickup", SoundSource::Players,
+                         *soundMob, 0.2f, 1.5f, es.playerId());
+      soundMob->position = Vec3{pPos.x + 50.0, pPos.y, pPos.z};
+      ew.playEntitySound("minecraft:entity.item.pickup", SoundSource::Players,
+                         *soundMob, 1.0f, 1.0f);
+      pkts = drain(es, true);
+      assert(pkts.size() == 1 && pkts[0] == soundEntityId);
+
+      // Particles: all 12 payload types + distance cutoff (32 vs 512) + targetEntityId filter.
+      ew.sendParticles("minecraft:smoke", pPos, 3, Vec3{0.1, 0.2, 0.1}, 0.05f);
+      ew.sendParticles("minecraft:smoke", Vec3{pPos.x + 40.0, pPos.y, pPos.z},
+                       1, Vec3{}, 0.0f, SimpleParticlePayload{}, false, false); // >32 -> skipped
+      ew.sendParticles("minecraft:smoke", Vec3{pPos.x + 40.0, pPos.y, pPos.z},
+                       1, Vec3{}, 0.0f, SimpleParticlePayload{}, true, false); // override -> sent
+      ew.sendParticles("minecraft:smoke", pPos, 1, Vec3{}, 0.0f,
+                       SimpleParticlePayload{}, false, false, es.playerId() + 1); // wrong target
+      ew.sendParticles("minecraft:block", pPos, 2, Vec3{}, 0.0f,
+                       BlockParticlePayload{Blocks::STONE.defaultState()});
+      ew.sendParticles("minecraft:item", pPos, 2, Vec3{}, 0.0f,
+                       ItemParticlePayload{itemStack("minecraft:apple", 1)});
+      ew.sendParticles("minecraft:entity_effect", pPos, 1, Vec3{}, 0.0f,
+                       ColorParticlePayload{static_cast<std::int32_t>(0xFF336699u)});
+      ew.sendParticles("minecraft:dust", pPos, 1, Vec3{}, 0.0f,
+                       DustParticlePayload{0xFF0000, 1.0f});
+      ew.sendParticles("minecraft:dust_color_transition", pPos, 1, Vec3{}, 0.0f,
+                       DustColorTransitionPayload{0x00FF00, 0x0000FF, 1.0f});
+      ew.sendParticles("minecraft:dragon_breath", pPos, 1, Vec3{}, 0.0f,
+                       PowerParticlePayload{1.0f});
+      ew.sendParticles("minecraft:effect", pPos, 1, Vec3{}, 0.0f,
+                       SpellParticlePayload{0xFFAA00, 1.0f});
+      ew.sendParticles("minecraft:sculk_charge", pPos, 1, Vec3{}, 0.0f,
+                       SculkChargeParticlePayload{0.25f});
+      ew.sendParticles("minecraft:shriek", pPos, 1, Vec3{}, 0.0f,
+                       ShriekParticlePayload{10});
+      ew.sendParticles("minecraft:vibration", pPos, 1, Vec3{}, 0.0f,
+                       VibrationParticlePayload{false, nearPos, 0, 0.0f, 15});
+      ew.sendParticles("minecraft:vibration", pPos, 1, Vec3{}, 0.0f,
+                       VibrationParticlePayload{true, Pos{}, es.playerId(), 0.5f, 8});
+      ew.sendParticles("minecraft:trail", pPos, 1, Vec3{}, 0.0f,
+                       TrailParticlePayload{pPos + Vec3{2.0, 1.0, 0.0}, 0x123456, 20});
+      pkts = drain(es, true);
+      assert(pkts.size() == 14);
+      for (int pid : pkts)
+        assert(pid == particlesId);
+
+      ew.observers().levelEventObserver = {};
+      ew.observers().soundObserver = {};
+      ew.observers().soundEntityObserver = {};
+      ew.observers().particleObserver = {};
+    }
   }
   if (const char *path = std::getenv("TUFF_PLAY_FIXTURE")) {
     std::ofstream file(path, std::ios::binary);
