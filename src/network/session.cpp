@@ -1500,6 +1500,34 @@ void Session::sendCommandMessage(const command::Message &message) {
   out.bool_(false); // ClientboundSystemChatPacket(component, overlay=false).
   send("system_chat", out);
 }
+void Session::sendSystemChat(std::string_view text) {
+  if (phase_ != Phase::Play)
+    return;
+  Writer out;
+  nbtText(out, std::string(text));
+  out.bool_(false);
+  send("system_chat", out);
+}
+void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
+  position_ = pos;
+  yaw_ = yaw;
+  pitch_ = pitch;
+  if (playerEntity_) {
+    playerEntity_->position = pos;
+    playerEntity_->yaw = yaw;
+    playerEntity_->pitch = pitch;
+    playerEntity_->yHeadRot = yaw;
+    playerEntity_->oldPosition = pos;
+  }
+  if (phase_ != Phase::Play)
+    return;
+  teleportPending_ = true;
+  ++pendingTeleportId_;
+  Writer tp;
+  tp.varInt(pendingTeleportId_);
+  positionPacket(tp, position_, {}, yaw_, pitch_);
+  send("player_position", std::move(tp));
+}
 void Session::runCommand(std::string_view line) {
   if (!commands_ || !commandContext_)
     return;
@@ -1510,6 +1538,9 @@ void Session::runCommand(std::string_view line) {
   source.name = username_;
   source.world = world_;
   source.position = position_;
+  source.yaw = yaw_;
+  source.pitch = pitch_;
+  source.entity = playerEntity_.get();
   source.setGameMode = [this](int mode) { setGameMode(mode); };
   if (commands_->run(line, source, *commandContext_) < 0) {
     // The client parses against the exported tree before sending, so this is a
@@ -1552,6 +1583,11 @@ void Session::sendSuggestions(int requestId, std::string_view line) {
     command::Source source;
     source.permissionLevel = options_.commandPermissionLevel;
     source.name = username_;
+    source.world = world_;
+    source.position = position_;
+    source.yaw = yaw_;
+    source.pitch = pitch_;
+    source.entity = playerEntity_.get();
     auto completion = commands_->suggestions(body, source);
     if (slash)
       ++completion.start;
@@ -1681,6 +1717,7 @@ void Session::setGameMode(int mode) {
   gameMode_ = mode;
   if (playerEntity_) {
     playerEntity_->creative = (mode == 1);
+    playerEntity_->adventure = (mode == 2);
     playerEntity_->setSpectator(mode == 3);
     playerEntity_->noPhysics = (mode == 3);
     playerEntity_->mayBuild = (mode == 0 || mode == 1);

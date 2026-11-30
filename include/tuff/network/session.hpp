@@ -170,6 +170,10 @@ public:
   int gameMode() const noexcept { return gameMode_; }
   // 发送单条指令反馈消息（ClientboundSystemChatPacket）。
   void sendCommandMessage(const command::Message &);
+  // 发送纯文本系统聊天消息（用于 /say 广播等）。
+  void sendSystemChat(std::string_view text);
+  // 服务端主动传送当前玩家到指定坐标与朝向并同步 player_position。
+  void teleportPlayer(Vec3 pos, float yaw, float pitch);
   std::vector<Bytes> takeOutput();
   // 排空尚未组帧的 OutPacket 工作项，交由网络写线程编码发送。
   std::vector<OutPacket> takeOutputItems();

@@ -252,7 +252,12 @@ add_library(tuff_core
   src/world/loot/loot_table.cpp
   src/world/loot/loot_table_registry.cpp
   src/world/chunk/litematic.cpp
+  src/commands/string_reader.cpp
+  src/commands/command_arguments.cpp
+  src/commands/command_dispatcher.cpp
   src/commands/command.cpp
+  src/commands/builtin/world_commands.cpp
+  src/commands/builtin/entity_and_execute_commands.cpp
   vendor/lz4/lz4.c
   vendor/lz4/xxhash.c)
 set_source_files_properties(src/world/light/optical.cpp PROPERTIES

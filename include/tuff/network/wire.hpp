@@ -115,8 +115,8 @@ private:
 // prepareChunkSnapshot 及其冻结快照重载，避免跨线程访问可变世界状态。
 Bytes encodeChunk(const ChunkSnapshot &, int chunkX, int chunkZ,
                   const Registry &);
-// 编码 ClientboundCommandsPacket 包体：按广度优先顺序输出节点条目并在末尾附加根节点索引；
-// 当前仅支持 /tick 与 /time 所需字面量以及 brigadier:float、minecraft:time、minecraft:resource 参数。
+// 编码 ClientboundCommandsPacket 包体：按广度优先顺序输出节点条目（含 redirect 目标）并在末尾附加根节点索引；
+// 支持全部 26.1 Brigadier 与 Minecraft 原版参数解析器（ID 对齐 assets/protocol775/command_argument_types.tsv）。
 Bytes encodeCommandTree(const tuff::command::Node &root);
 Bytes encodeMovingPistonNbt(const PistonSnapshot &);
 // 按 26.1 FriendlyByteBuf::writeNbt / NbtIo::writeAnyTag 格式编码无名根 NBT（TAG_Compound 0x0A + 条目 + 0x00，或 TAG_End 0x00）。

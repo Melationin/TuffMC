@@ -157,6 +157,14 @@ public:
   std::string username;
   bool creative = true;
   bool spectator = false;
+  bool adventure = false;
+  int effectiveGameMode() const noexcept {
+    if (spectator)
+      return 3;
+    if (creative)
+      return 1;
+    return adventure ? 2 : 0;
+  }
   bool flying = false;
   bool mayBuild = true;
   int attackStrengthTicker = 0;

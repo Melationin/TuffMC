@@ -142,8 +142,9 @@ Bytes frame(int id, std::span<const std::uint8_t> payload) {
   return std::move(w.data);
 }
 Bytes encodeCommandTree(const tuff::command::Node &root) {
-  // ClientboundCommandsPacket enumerates nodes breadth first and then writes the
-  // root index; children refer to the ids assigned in that same order.
+  // ClientboundCommandsPacket enumerates nodes breadth first (including redirect
+  // targets) and then writes the root index; children and redirects refer to
+  // the ids assigned in that same order.
   std::vector<const tuff::command::Node *> order;
   std::map<const tuff::command::Node *, int> ids;
   std::deque<const tuff::command::Node *> queue;
@@ -157,8 +158,11 @@ Bytes encodeCommandTree(const tuff::command::Node &root) {
     order.push_back(node);
     for (const auto &child : node->children)
       queue.push_back(child.get());
+    if (node->redirectTarget != nullptr)
+      queue.push_back(node->redirectTarget);
   }
   constexpr std::uint8_t kFlagExecutable = 4;
+  constexpr std::uint8_t kFlagRedirect = 8;
   constexpr std::uint8_t kFlagCustomSuggestions = 16;
   constexpr std::uint8_t kFlagRestricted = 32;
   Writer out;
@@ -167,7 +171,9 @@ Bytes encodeCommandTree(const tuff::command::Node &root) {
     const bool hasCustomSuggestions =
         node->kind == tuff::command::Node::Kind::Argument &&
         (!node->suggestions.empty() ||
-         static_cast<bool>(node->dynamicSuggestions));
+         static_cast<bool>(node->dynamicSuggestions) ||
+         static_cast<bool>(node->suggestsCallback) ||
+         !node->suggestionProviderId.empty());
     std::uint8_t flags = 0;
     switch (node->kind) {
     case tuff::command::Node::Kind::Root:
@@ -181,6 +187,8 @@ Bytes encodeCommandTree(const tuff::command::Node &root) {
     }
     if (node->executable())
       flags |= kFlagExecutable;
+    if (node->redirectTarget != nullptr)
+      flags |= kFlagRedirect;
     if (hasCustomSuggestions)
       flags |= kFlagCustomSuggestions;
     if (node->restricted())
@@ -189,37 +197,189 @@ Bytes encodeCommandTree(const tuff::command::Node &root) {
     out.varInt(static_cast<std::int32_t>(node->children.size()));
     for (const auto &child : node->children)
       out.varInt(ids.at(child.get()));
+    if (node->redirectTarget != nullptr)
+      out.varInt(ids.at(node->redirectTarget));
     if (node->kind == tuff::command::Node::Kind::Literal) {
       out.string(node->name);
     } else if (node->kind == tuff::command::Node::Kind::Argument) {
       out.string(node->name);
-      if (node->argumentKind == tuff::command::Node::ArgumentKind::Float) {
+      using AK = tuff::command::Node::ArgumentKind;
+      switch (node->argumentKind) {
+      case AK::Bool:
+        out.varInt(0); // brigadier:bool
+        break;
+      case AK::Float: {
         out.varInt(1); // brigadier:float
-        out.u8(3);     // ArgumentUtils.createNumberFlags(true, true)
-        out.f32(static_cast<float>(node->minimum));
-        out.f32(static_cast<float>(node->maximum));
-      } else if (node->argumentKind ==
-                 tuff::command::Node::ArgumentKind::Time) {
+        const bool legacyRange =
+            !node->hasMinimum && !node->hasMaximum &&
+            (node->minimum != 0.0 || node->maximum != 0.0);
+        const bool hasMin = node->hasMinimum || legacyRange;
+        const bool hasMax = node->hasMaximum || legacyRange;
+        out.u8(static_cast<std::uint8_t>((hasMin ? 1 : 0) | (hasMax ? 2 : 0)));
+        if (hasMin)
+          out.f32(static_cast<float>(node->minimum));
+        if (hasMax)
+          out.f32(static_cast<float>(node->maximum));
+        break;
+      }
+      case AK::Double: {
+        out.varInt(2); // brigadier:double
+        const bool hasMin = node->hasMinimum;
+        const bool hasMax = node->hasMaximum;
+        out.u8(static_cast<std::uint8_t>((hasMin ? 1 : 0) | (hasMax ? 2 : 0)));
+        if (hasMin)
+          out.f64(node->minimum);
+        if (hasMax)
+          out.f64(node->maximum);
+        break;
+      }
+      case AK::Integer: {
+        out.varInt(3); // brigadier:integer
+        const bool hasMin = node->hasMinimum;
+        const bool hasMax = node->hasMaximum;
+        out.u8(static_cast<std::uint8_t>((hasMin ? 1 : 0) | (hasMax ? 2 : 0)));
+        if (hasMin)
+          out.i32(static_cast<std::int32_t>(node->minimum));
+        if (hasMax)
+          out.i32(static_cast<std::int32_t>(node->maximum));
+        break;
+      }
+      case AK::Long: {
+        out.varInt(4); // brigadier:long
+        const bool hasMin = node->hasMinimum;
+        const bool hasMax = node->hasMaximum;
+        out.u8(static_cast<std::uint8_t>((hasMin ? 1 : 0) | (hasMax ? 2 : 0)));
+        if (hasMin)
+          out.i64(static_cast<std::int64_t>(node->minimum));
+        if (hasMax)
+          out.i64(static_cast<std::int64_t>(node->maximum));
+        break;
+      }
+      case AK::StringWord:
+        out.varInt(5); // brigadier:string
+        out.varInt(0); // SINGLE_WORD
+        break;
+      case AK::StringQuotable:
+        out.varInt(5); // brigadier:string
+        out.varInt(1); // QUOTABLE_PHRASE
+        break;
+      case AK::StringGreedy:
+        out.varInt(5); // brigadier:string
+        out.varInt(2); // GREEDY_PHRASE
+        break;
+      case AK::EntitySingle:
+        out.varInt(6); // minecraft:entity
+        out.u8(0x01);  // FLAG_SINGLE
+        break;
+      case AK::Entities:
+        out.varInt(6); // minecraft:entity
+        out.u8(0x00);
+        break;
+      case AK::PlayerSingle:
+        out.varInt(6); // minecraft:entity
+        out.u8(0x03);  // FLAG_SINGLE | FLAG_PLAYERS_ONLY
+        break;
+      case AK::Players:
+        out.varInt(6); // minecraft:entity
+        out.u8(0x02);  // FLAG_PLAYERS_ONLY
+        break;
+      case AK::BlockPos:
+        out.varInt(8); // minecraft:block_pos
+        break;
+      case AK::ColumnPos:
+        out.varInt(9); // minecraft:column_pos
+        break;
+      case AK::Vec3:
+        out.varInt(10); // minecraft:vec3
+        break;
+      case AK::Vec2:
+        out.varInt(11); // minecraft:vec2
+        break;
+      case AK::BlockState:
+        out.varInt(12); // minecraft:block_state
+        break;
+      case AK::BlockPredicate:
+        out.varInt(13); // minecraft:block_predicate
+        break;
+      case AK::ItemStack:
+        out.varInt(14); // minecraft:item_stack
+        break;
+      case AK::ItemPredicate:
+        out.varInt(15); // minecraft:item_predicate
+        break;
+      case AK::Color:
+        out.varInt(16); // minecraft:color
+        break;
+      case AK::Message:
+        out.varInt(20); // minecraft:message
+        break;
+      case AK::NbtCompoundTag:
+        out.varInt(21); // minecraft:nbt_compound_tag
+        break;
+      case AK::NbtTag:
+        out.varInt(22); // minecraft:nbt_tag
+        break;
+      case AK::Particle:
+        out.varInt(27); // minecraft:particle
+        break;
+      case AK::Angle:
+        out.varInt(28); // minecraft:angle
+        break;
+      case AK::Rotation:
+        out.varInt(29); // minecraft:rotation
+        break;
+      case AK::Swizzle:
+        out.varInt(32); // minecraft:swizzle
+        break;
+      case AK::Identifier:
+        out.varInt(36); // minecraft:resource_location
+        break;
+      case AK::EntityAnchor:
+        out.varInt(38); // minecraft:entity_anchor
+        break;
+      case AK::IntRange:
+        out.varInt(39); // minecraft:int_range
+        break;
+      case AK::FloatRange:
+        out.varInt(40); // minecraft:float_range
+        break;
+      case AK::Dimension:
+        out.varInt(41); // minecraft:dimension
+        break;
+      case AK::GameMode:
+        out.varInt(42); // minecraft:gamemode
+        break;
+      case AK::Time:
         out.varInt(43); // minecraft:time
         out.i32(static_cast<std::int32_t>(node->minimum));
-      } else if (node->argumentKind ==
-                 tuff::command::Node::ArgumentKind::Resource) {
-        // Official 26.1 ArgumentTypeInfos / BuiltInRegistries probe:
-        // minecraft:resource=46 and ResourceArgument.Info writes its registry
-        // ResourceKey as an Identifier.
+        break;
+      case AK::ResourceOrTag:
+        out.varInt(44); // minecraft:resource_or_tag
+        out.string(node->resourceRegistry);
+        break;
+      case AK::Resource:
         out.varInt(46); // minecraft:resource
         out.string(node->resourceRegistry);
-      } else if (node->argumentKind ==
-                 tuff::command::Node::ArgumentKind::Players) {
-        out.varInt(6); // minecraft:entity (EntityArgument.players())
-        out.u8(0x02);  // FLAG_PLAYERS_ONLY
-      } else {
-        out.varInt(36); // minecraft:resource_location
-        // SingletonArgumentInfo.contextFree(IdentifierArgument::id) has no
-        // network payload.
+        break;
+      case AK::ResourceKey:
+        out.varInt(47); // minecraft:resource_key
+        out.string(node->resourceRegistry);
+        break;
+      case AK::TemplateMirror:
+        out.varInt(49); // minecraft:template_mirror
+        break;
+      case AK::TemplateRotation:
+        out.varInt(50); // minecraft:template_rotation
+        break;
+      case AK::Uuid:
+        out.varInt(56); // minecraft:uuid
+        break;
       }
-      if (hasCustomSuggestions)
-        out.string("minecraft:ask_server");
+      if (hasCustomSuggestions) {
+        out.string(node->suggestionProviderId.empty()
+                       ? std::string_view("minecraft:ask_server")
+                       : std::string_view(node->suggestionProviderId));
+      }
     }
   }
   out.varInt(0); // root index

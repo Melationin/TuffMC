@@ -1,24 +1,34 @@
 #pragma once
-// 服务端指令系统接口：实现类似 Brigadier 的指令节点树、解析/执行/补全分发器，
-// 并定义 /tick 与 /time 等内置指令依赖的上下文与权限执行源。
-#include "tuff/world/level/engine_types.hpp"
+// 服务端指令系统接口：对齐 Mojang Brigadier 26.1 指令节点树、参数类型、
+// redirect/fork 执行链、类型化 CommandContext 与流式构造器（Fluent Builder）。
+
+#include "tuff/commands/command_arguments.hpp"
 #include "tuff/core/tick_rate.hpp"
+#include "tuff/world/level/engine_types.hpp"
+
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace tuff {
+class Entity;
+class ServerWorldSet;
 class World;
+class WorldChunkManager;
 class WorldClocks;
 struct WorldGameRules;
 enum class BuiltinWorldClock : std::uint8_t;
-}
+} // namespace tuff
+
 namespace tuff::command {
+
 // 指令产生的一条聊天输出行。原版通过可翻译文本组件（translatable component）发送给客户端解析，
 // 因此服务端仅需保存并传输翻译键及其参数列表。
 struct Message {
@@ -29,7 +39,8 @@ struct Message {
   // 查看指令的玩家，false 表示仅发送给指令发起者。
   bool broadcast = false;
 };
-// 供 /tick 与 /time 指令访问与修改的服务端状态；由调用方在每个 tick 刷新耗时统计。
+
+// 供内置指令访问与修改的服务端状态；由调用方在每个 tick 刷新耗时统计并注入跨维度/会话回调。
 struct Context {
   TickRateManager *ticks = nullptr;
   World *world = nullptr;
@@ -45,8 +56,19 @@ struct Context {
   std::int64_t averageTickTimeNanos = 0;
   // 对应 MinecraftServer.tickTimesNanos：长度为 100 的环形计时样本数组，启动时清零。
   std::array<std::int64_t, 100> tickTimes{};
+
+  // Stage 1 扩展字段：多维度世界集合、区块管理器查询、种子、传送与聊天广播。
+  ServerWorldSet *worlds = nullptr;
+  std::function<WorldChunkManager *(World *)> chunkManagerForWorld;
+  std::int64_t worldSeed = 0;
+  std::function<void(Entity &, World &, Vec3, float, float)> teleportEntity;
+  std::function<void(std::string_view message)> broadcastChat;
+  std::function<void(int)> setDefaultGameMode;
+  std::function<int()> getDefaultGameMode;
+  std::function<void(Pos, float)> setWorldSpawn;
 };
-// 指令执行源（对应 CommandSourceStack 的权限校验与输出收集部分）。
+
+// 指令执行源（对应 CommandSourceStack 的权限、位置/朝向/锚点与输出收集）。
 struct Source {
   // 权限等级：0 全员，2 游戏管理员，3 管理员，4 服主（对应 Commands.LEVEL_*）。
   int permissionLevel = 0;
@@ -55,10 +77,28 @@ struct Source {
   Vec3 position{0.0, 64.0, 0.0};
   std::function<void(int)> setGameMode;
   std::vector<Message> messages;
+
+  Entity *entity = nullptr;
+  float yaw = 0.0f;
+  float pitch = 0.0f;
+  bool anchorEyes = false;
+  bool silent = false;
+
   void success(std::string key, std::vector<std::string> args = {},
                bool broadcast = false);
   void failure(std::string key, std::vector<std::string> args = {});
+
+  Vec3 anchorPosition() const;
+  Source withWorld(World *w) const;
+  Source withPosition(Vec3 pos) const;
+  Source withRotation(float newYaw, float newPitch) const;
+  Source withEntity(Entity *e) const;
+  Source withPermission(int level) const;
+  Source withAnchor(bool eyes) const;
+  Source withAnchor(EntityAnchor anchor) const;
+  Source withSuppressedOutput(bool sup = true) const;
 };
+
 // 对应 CommandDispatcher.getCompletionSuggestions 的返回结果：调用方据此把替换范围和
 // 候选字符串写入 ClientboundCommandSuggestions 协议包。
 struct Completion {
@@ -66,46 +106,432 @@ struct Completion {
   int length = 0;
   std::vector<std::string> texts;
 };
-// 指令语法树节点：通过枚举区分根节点、字面量与参数，同时承载权限过滤、自定义补全与执行回调，
-// 以便服务端本地解析执行与协议侧编码 ClientboundCommandsPacket 共用同一棵树。
+
+/// 已解析指令参数的类型安全只读视图（对应 Brigadier `CommandContext`）。
+class CommandContext {
+public:
+  bool has(std::string_view name) const noexcept;
+
+  template <typename T> const T &get(std::string_view name) const {
+    const auto it = values_.find(name);
+    if (it == values_.end())
+      throw std::out_of_range("missing command argument");
+    return std::get<T>(it->second);
+  }
+
+  template <typename T> const T *find(std::string_view name) const noexcept {
+    const auto it = values_.find(name);
+    if (it == values_.end())
+      return nullptr;
+    return std::get_if<T>(&it->second);
+  }
+
+  bool getBool(std::string_view name) const;
+  int getInt(std::string_view name) const;
+  std::int64_t getLong(std::string_view name) const;
+  float getFloat(std::string_view name) const;
+  double getDouble(std::string_view name) const;
+  const std::string &getString(std::string_view name) const;
+  const Coordinates &getCoords(std::string_view name) const;
+  const RotationCoord &getRotation(std::string_view name) const;
+  const RelativeCoord &getAngle(std::string_view name) const;
+  const EntitySelector &getSelector(std::string_view name) const;
+  const BlockStateInput &getBlockState(std::string_view name) const;
+  const BlockPredicateInput &getBlockPredicate(std::string_view name) const;
+  const ItemInput &getItem(std::string_view name) const;
+  const ItemPredicateInput &getItemPredicate(std::string_view name) const;
+  const ParticleInput &getParticle(std::string_view name) const;
+  const nbt::Tag &getNbt(std::string_view name) const;
+  const NumberRange &getRange(std::string_view name) const;
+  SwizzleMask getSwizzle(std::string_view name) const;
+  EntityAnchor getAnchor(std::string_view name) const;
+  GameMode getGameMode(std::string_view name) const;
+  TemplateRotation getTemplateRotation(std::string_view name) const;
+  TemplateMirror getTemplateMirror(std::string_view name) const;
+  const UuidValue &getUuid(std::string_view name) const;
+
+  std::string_view rawInput(std::string_view name) const noexcept;
+
+  void set(std::string name, ArgumentValue value, std::string raw = {});
+  void setNumericCompat(std::string name, double value);
+  void setStringCompat(std::string name, std::string value);
+
+  const std::map<std::string, ArgumentValue, std::less<>> &
+  arguments() const noexcept {
+    return values_;
+  }
+  const std::map<std::string, double> &legacyValues() const noexcept {
+    return legacyValues_;
+  }
+  const std::map<std::string, std::string> &legacyStrings() const noexcept {
+    return legacyStrings_;
+  }
+
+private:
+  std::map<std::string, ArgumentValue, std::less<>> values_;
+  std::map<std::string, std::string, std::less<>> raw_;
+  std::map<std::string, double> legacyValues_;
+  std::map<std::string, std::string> legacyStrings_;
+};
+
+// 指令语法树节点：区分根节点、字面量与参数，承载权限过滤、自定义补全、redirect/fork
+// 以及执行回调，使本地解析执行与协议侧 ClientboundCommandsPacket 共用同一棵树。
 struct Node {
   enum class Kind { Root, Literal, Argument };
-  // /tick、/time、/gamemode 使用的参数解析类型；协议编码器映射到官方解析器 ID
-  //（float=1, entity(players)=6, resource_location=36, time=43, resource=46）。
-  enum class ArgumentKind { Float, Time, Resource, Identifier, Players };
+  enum class ArgumentKind {
+    Bool,
+    Float,
+    Double,
+    Integer,
+    Long,
+    StringWord,
+    StringQuotable,
+    StringGreedy,
+    EntitySingle,
+    Entities,
+    PlayerSingle,
+    Players,
+    BlockPos,
+    ColumnPos,
+    Vec3,
+    Vec2,
+    BlockState,
+    BlockPredicate,
+    ItemStack,
+    ItemPredicate,
+    Color,
+    Message,
+    NbtCompoundTag,
+    NbtTag,
+    Swizzle,
+    Rotation,
+    EntityAnchor,
+    IntRange,
+    FloatRange,
+    Dimension,
+    GameMode,
+    Time,
+    Identifier,
+    Particle,
+    Resource,
+    ResourceOrTag,
+    ResourceKey,
+    Uuid,
+    Angle,
+    TemplateRotation,
+    TemplateMirror,
+  };
+
+  using RedirectModifier = std::function<std::vector<Source>(
+      const Context &, const Source &, const CommandContext &)>;
+  using TypedExecutor = std::function<int(const Context &, Source &,
+                                          const CommandContext &)>;
+  using SuggestsCallback = std::function<std::vector<std::string>(
+      const Context *, const Source &, const CommandContext &)>;
 
   Kind kind = Kind::Root;
   std::string name;
   // 对应 CommandNode.getRequirement：仅当该条件返回 true 时，节点才对执行源可见/可达。
   std::function<bool(const Source &)> requirement;
   ArgumentKind argumentKind = ArgumentKind::Float;
-  double minimum = 0, maximum = 0;
-  // 对应 ResourceArgument.Info 载荷，同时限定当前指令树可解析的注册表候选集合。
+  double minimum = 0.0;
+  double maximum = 0.0;
+  bool hasMinimum = false;
+  bool hasMaximum = false;
+  // 对应 ResourceArgument / ResourceOrTagArgument / ResourceKeyArgument 的注册表键。
   std::string resourceRegistry;
   std::map<std::string, int> resourceValues;
-  // 对应 ArgumentCommandNode.getCustomSuggestions：原版为参数提供的固定示例建议
-  //（例如 /tick rate -> "20"，step/sprint 时间参数 -> "1t", "1s", ...）。
+  // 固定示例建议与动态建议回调。
   std::vector<std::string> suggestions;
-  // 依赖前置已解析参数的动态补全（例如根据已选时钟筛选兼容的时间线 timeline）。
   std::function<std::vector<std::string>(
       const std::map<std::string, double> &)>
       dynamicSuggestions;
+  SuggestsCallback suggestsCallback;
+  std::string suggestionProviderId;
+
+  // 对应 Brigadier CommandNode.redirect / isFork / redirectModifier。
+  const Node *redirectTarget = nullptr;
+  bool isFork = false;
+  RedirectModifier redirectModifier;
+
+  // 新版类型化执行回调（优先于旧版兼容回调调用）。
+  TypedExecutor executesTyped;
+  // 保留旧版回调以便 Stage 1 期间已有 10 条指令无需改动即可继续编译通过。
   std::function<int(const Context &, Source &,
                     const std::map<std::string, double> &)>
       executes;
-  // IdentifierArgument 保留归一化后的字符串文本，供 /time set <timemarker> 等按名称查询的指令使用。
   std::function<int(const Context &, Source &,
                     const std::map<std::string, double> &,
                     const std::map<std::string, std::string> &)>
       executesWithStrings;
+
   std::vector<std::unique_ptr<Node>> children;
 
+  Node &addChild(std::unique_ptr<Node> child);
+
   bool executable() const {
-    return static_cast<bool>(executes) ||
+    return static_cast<bool>(executesTyped) || static_cast<bool>(executes) ||
            static_cast<bool>(executesWithStrings);
   }
   bool restricted() const { return static_cast<bool>(requirement); }
 };
+
+class LiteralBuilder;
+class ArgumentBuilder;
+
+/// 流式指令节点构造器基类（CRTP，同时支持左值与右值链式调用）。
+template <class Derived> class CommandBuilderBase {
+public:
+  Derived &require(std::function<bool(const Source &)> pred) & {
+    node_->requirement = std::move(pred);
+    return self();
+  }
+  Derived &&require(std::function<bool(const Source &)> pred) && {
+    node_->requirement = std::move(pred);
+    return std::move(self());
+  }
+
+  Derived &requiresPermission(int minLevel) & {
+    node_->requirement = [minLevel](const Source &s) {
+      return s.permissionLevel >= minLevel;
+    };
+    return self();
+  }
+  Derived &&requiresPermission(int minLevel) && {
+    node_->requirement = [minLevel](const Source &s) {
+      return s.permissionLevel >= minLevel;
+    };
+    return std::move(self());
+  }
+
+  Derived &executes(Node::TypedExecutor fn) & {
+    node_->executesTyped = std::move(fn);
+    return self();
+  }
+  Derived &&executes(Node::TypedExecutor fn) && {
+    node_->executesTyped = std::move(fn);
+    return std::move(self());
+  }
+
+  Derived &redirect(const Node *target, Node::RedirectModifier modifier = {}) & {
+    node_->redirectTarget = target;
+    node_->isFork = false;
+    node_->redirectModifier = std::move(modifier);
+    return self();
+  }
+  Derived &&redirect(const Node *target,
+                     Node::RedirectModifier modifier = {}) && {
+    node_->redirectTarget = target;
+    node_->isFork = false;
+    node_->redirectModifier = std::move(modifier);
+    return std::move(self());
+  }
+  Derived &redirect(const Node &target, Node::RedirectModifier modifier = {}) & {
+    return redirect(&target, std::move(modifier));
+  }
+  Derived &&redirect(const Node &target,
+                     Node::RedirectModifier modifier = {}) && {
+    return std::move(redirect(&target, std::move(modifier)));
+  }
+
+  Derived &fork(const Node *target, Node::RedirectModifier modifier) & {
+    node_->redirectTarget = target;
+    node_->isFork = true;
+    node_->redirectModifier = std::move(modifier);
+    return self();
+  }
+  Derived &&fork(const Node *target, Node::RedirectModifier modifier) && {
+    node_->redirectTarget = target;
+    node_->isFork = true;
+    node_->redirectModifier = std::move(modifier);
+    return std::move(self());
+  }
+  Derived &fork(const Node &target, Node::RedirectModifier modifier) & {
+    return fork(&target, std::move(modifier));
+  }
+  Derived &&fork(const Node &target, Node::RedirectModifier modifier) && {
+    return std::move(fork(&target, std::move(modifier)));
+  }
+
+  Derived &suggests(std::vector<std::string> fixed) & {
+    node_->suggestions = std::move(fixed);
+    return self();
+  }
+  Derived &&suggests(std::vector<std::string> fixed) && {
+    node_->suggestions = std::move(fixed);
+    return std::move(self());
+  }
+
+  Derived &suggests(Node::SuggestsCallback cb) & {
+    node_->suggestsCallback = std::move(cb);
+    return self();
+  }
+  Derived &&suggests(Node::SuggestsCallback cb) && {
+    node_->suggestsCallback = std::move(cb);
+    return std::move(self());
+  }
+
+  Derived &suggests(std::function<std::vector<std::string>(
+                        const Source &, const CommandContext &)>
+                        cb) & {
+    node_->suggestsCallback =
+        [fn = std::move(cb)](const Context *, const Source &src,
+                             const CommandContext &ctx) {
+          return fn(src, ctx);
+        };
+    return self();
+  }
+  Derived &&suggests(std::function<std::vector<std::string>(
+                         const Source &, const CommandContext &)>
+                         cb) && {
+    node_->suggestsCallback =
+        [fn = std::move(cb)](const Context *, const Source &src,
+                             const CommandContext &ctx) {
+          return fn(src, ctx);
+        };
+    return std::move(self());
+  }
+
+  Derived &suggestsProvider(std::string providerId) & {
+    node_->suggestionProviderId = std::move(providerId);
+    return self();
+  }
+  Derived &&suggestsProvider(std::string providerId) && {
+    node_->suggestionProviderId = std::move(providerId);
+    return std::move(self());
+  }
+
+  Derived &then(std::unique_ptr<Node> child) & {
+    if (child)
+      node_->addChild(std::move(child));
+    return self();
+  }
+  Derived &&then(std::unique_ptr<Node> child) && {
+    if (child)
+      node_->addChild(std::move(child));
+    return std::move(self());
+  }
+
+  Derived &then(LiteralBuilder child) &;
+  Derived &&then(LiteralBuilder child) &&;
+  Derived &then(ArgumentBuilder child) &;
+  Derived &&then(ArgumentBuilder child) &&;
+
+  std::unique_ptr<Node> build() { return std::move(node_); }
+  Node &node() noexcept { return *node_; }
+  const Node &node() const noexcept { return *node_; }
+
+protected:
+  explicit CommandBuilderBase(std::unique_ptr<Node> n) : node_(std::move(n)) {}
+  Derived &self() noexcept { return static_cast<Derived &>(*this); }
+  std::unique_ptr<Node> node_;
+};
+
+/// 字面量节点构造器。
+class LiteralBuilder final : public CommandBuilderBase<LiteralBuilder> {
+public:
+  explicit LiteralBuilder(std::string name)
+      : CommandBuilderBase(makeNode(std::move(name))) {}
+
+private:
+  static std::unique_ptr<Node> makeNode(std::string name) {
+    auto n = std::make_unique<Node>();
+    n->kind = Node::Kind::Literal;
+    n->name = std::move(name);
+    return n;
+  }
+};
+
+/// 参数节点构造器，支持数值上下界与注册表键配置。
+class ArgumentBuilder final : public CommandBuilderBase<ArgumentBuilder> {
+public:
+  ArgumentBuilder(std::string name, Node::ArgumentKind kind)
+      : CommandBuilderBase(makeNode(std::move(name), kind)) {}
+
+  ArgumentBuilder &min(double v) & {
+    node_->minimum = v;
+    node_->hasMinimum = true;
+    return *this;
+  }
+  ArgumentBuilder &&min(double v) && {
+    node_->minimum = v;
+    node_->hasMinimum = true;
+    return std::move(*this);
+  }
+
+  ArgumentBuilder &max(double v) & {
+    node_->maximum = v;
+    node_->hasMaximum = true;
+    return *this;
+  }
+  ArgumentBuilder &&max(double v) && {
+    node_->maximum = v;
+    node_->hasMaximum = true;
+    return std::move(*this);
+  }
+
+  ArgumentBuilder &bounds(double minV, double maxV) & {
+    node_->minimum = minV;
+    node_->maximum = maxV;
+    node_->hasMinimum = true;
+    node_->hasMaximum = true;
+    return *this;
+  }
+  ArgumentBuilder &&bounds(double minV, double maxV) && {
+    node_->minimum = minV;
+    node_->maximum = maxV;
+    node_->hasMinimum = true;
+    node_->hasMaximum = true;
+    return std::move(*this);
+  }
+
+  ArgumentBuilder &registry(std::string regName,
+                            std::map<std::string, int> values = {}) & {
+    node_->resourceRegistry = std::move(regName);
+    node_->resourceValues = std::move(values);
+    return *this;
+  }
+  ArgumentBuilder &&registry(std::string regName,
+                             std::map<std::string, int> values = {}) && {
+    node_->resourceRegistry = std::move(regName);
+    node_->resourceValues = std::move(values);
+    return std::move(*this);
+  }
+
+private:
+  static std::unique_ptr<Node> makeNode(std::string name,
+                                        Node::ArgumentKind kind) {
+    auto n = std::make_unique<Node>();
+    n->kind = Node::Kind::Argument;
+    n->name = std::move(name);
+    n->argumentKind = kind;
+    return n;
+  }
+};
+
+template <class Derived>
+Derived &CommandBuilderBase<Derived>::then(LiteralBuilder child) & {
+  return then(child.build());
+}
+template <class Derived>
+Derived &&CommandBuilderBase<Derived>::then(LiteralBuilder child) && {
+  return std::move(then(child.build()));
+}
+template <class Derived>
+Derived &CommandBuilderBase<Derived>::then(ArgumentBuilder child) & {
+  return then(child.build());
+}
+template <class Derived>
+Derived &&CommandBuilderBase<Derived>::then(ArgumentBuilder child) && {
+  return std::move(then(child.build()));
+}
+
+inline LiteralBuilder literal(std::string name) {
+  return LiteralBuilder(std::move(name));
+}
+inline ArgumentBuilder argument(std::string name, Node::ArgumentKind kind) {
+  return ArgumentBuilder(std::move(name), kind);
+}
 
 // 指令树管理与解析分发器：负责命令行匹配执行及 Tab 补全建议计算。
 class Dispatcher {
@@ -113,6 +539,8 @@ public:
   Dispatcher();
   Node &root();
   const Node &root() const;
+  Node &registerCommand(LiteralBuilder builder);
+  Node &registerCommand(std::unique_ptr<Node> node);
   // 解析并执行不含前导斜杠的命令行；返回指令执行结果，若无节点接受该输入（未知/不完整指令
   // 或执行源未满足 requirement）则返回 -1。
   int run(std::string_view line, Source &, const Context &) const;
@@ -135,4 +563,5 @@ void registerWeatherCommand(Dispatcher &);
 void registerLootCommand(Dispatcher &);
 void registerEnchantCommand(Dispatcher &);
 void registerEffectCommand(Dispatcher &);
+
 } // namespace tuff::command

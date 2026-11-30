@@ -350,6 +350,15 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
     addTag(tag, "CustomName", strTag(*name));
   if (entity.isCustomNameVisible())
     addTag(tag, "CustomNameVisible", intTag(1, 1));
+  if (!entity.commandTags.empty()) {
+    nbt::Tag tagsList;
+    tagsList.type = 9;
+    tagsList.listElementType = 8;
+    tagsList.list.reserve(entity.commandTags.size());
+    for (const std::string &t : entity.commandTags)
+      tagsList.list.push_back(strTag(t));
+    addTag(tag, "Tags", std::move(tagsList));
+  }
 
   entity.addAdditionalSaveData(tag);
 
@@ -472,6 +481,12 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
   }
   if (auto v = integerField(tag, "CustomNameVisible"))
     ent->setCustomNameVisible(*v != 0);
+  if (const nbt::Tag *tags = field(tag, "Tags"); tags && tags->type == 9) {
+    for (const nbt::Tag &entry : tags->list) {
+      if (entry.type == 8 && !entry.text.empty())
+        ent->commandTags.insert(entry.text);
+    }
+  }
   ent->syncDataFields();
 
   out.status = DecodeStatus::Ok;

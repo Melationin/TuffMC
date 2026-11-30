@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+#include "tuff/commands/builtin_commands.hpp"
 #include "tuff/commands/command.hpp"
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/entity/entity.hpp"
@@ -1614,22 +1615,111 @@ int runServer(int argc, char **argv) {
 #ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
 #endif
-    // MinecraftServer's command dispatcher and tick rate manager. /tick is
-    // always available; /time is added when the ticketed world owns clocks.
+    // MinecraftServer's Brigadier-style command dispatcher and tick rate manager.
     command::Dispatcher commands;
-    command::registerTickCommand(commands);
-    command::registerDifficultyCommand(commands);
-    command::registerGameRuleCommand(commands);
-    command::registerGameModeCommand(commands);
-    command::registerSummonCommand(commands);
-    command::registerWeatherCommand(commands);
-    command::registerLootCommand(commands);
-    command::registerEnchantCommand(commands);
-    command::registerEffectCommand(commands);
+    command::registerVanillaCommands(commands);
     TickRateManager tickRate;
+    int defaultGameMode = 1;
     command::Context commandContext;
     commandContext.ticks = &tickRate;
     commandContext.world = &world;
+    commandContext.worlds = worldSet ? &*worldSet : nullptr;
+    commandContext.worldSeed = worldSet ? worldSet->metadata().seed : 0;
+    commandContext.chunkManagerForWorld = [&](World *w) -> WorldChunkManager * {
+      if (!worldSet || !w)
+        return nullptr;
+      for (const auto &level : worldSet->levels()) {
+        if (level && level->world.get() == w)
+          return level->chunkManager.get();
+      }
+      return nullptr;
+    };
+    commandContext.teleportEntity = [&](Entity &entity, World &targetWorld,
+                                        Vec3 pos, float yaw, float pitch) {
+      std::shared_ptr<Connection> owner;
+      for (auto &c : connections) {
+        if (!c->dead && !c->session.closed() &&
+            c->session.playerEntity().get() == &entity) {
+          owner = c;
+          break;
+        }
+      }
+      if (owner) {
+        if (&owner->session.world() != &targetWorld && worldSet) {
+          DimensionLevel *targetLevel = nullptr;
+          DimensionLevel *sourceLevel = nullptr;
+          for (const auto &level : worldSet->levels()) {
+            if (!level || !level->world)
+              continue;
+            if (level->world.get() == &targetWorld)
+              targetLevel = level.get();
+            if (level->world.get() == &owner->session.world())
+              sourceLevel = level.get();
+          }
+          if (targetLevel) {
+            const auto pid =
+                static_cast<std::uint64_t>(owner->session.playerId());
+            if (sourceLevel && sourceLevel->chunkManager)
+              (void)sourceLevel->chunkManager->removePlayer(pid);
+            if (targetLevel->chunkManager) {
+              const ChunkTicketPos targetCenter{
+                  static_cast<int>(std::floor(pos.x)) >> 4,
+                  static_cast<int>(std::floor(pos.z)) >> 4};
+              (void)targetLevel->chunkManager->setPlayer(pid, true,
+                                                         targetCenter);
+              (void)targetLevel->chunkManager->pump();
+              auto *targetMgr = targetLevel->chunkManager.get();
+              owner->session.setManagedResidencyProvider(
+                  [targetMgr](int x, int z) {
+                    return targetMgr->isManaged({x, z});
+                  },
+                  [targetMgr]() { return targetMgr->managedChunks(); },
+                  /*syncImmediately=*/false);
+            } else {
+              owner->session.setManagedResidencyProvider(
+                  {}, {}, /*syncImmediately=*/false);
+            }
+            owner->session.switchDimension(*targetLevel->world,
+                                           targetLevel->stem, pos, yaw, pitch,
+                                           {});
+            writer.submit(owner, owner->session.takeOutputItems());
+            return;
+          }
+        }
+        owner->session.teleportPlayer(pos, yaw, pitch);
+        writer.submit(owner, owner->session.takeOutputItems());
+        return;
+      }
+      entity.position = pos;
+      entity.oldPosition = pos;
+      entity.yaw = yaw;
+      entity.pitch = pitch;
+      if (auto *living = dynamic_cast<LivingEntity *>(&entity))
+        living->yHeadRot = yaw;
+    };
+    commandContext.broadcastChat = [&](std::string_view message) {
+      if (consoleEnabled)
+        std::cout << message << std::endl;
+      for (auto &c : connections) {
+        if (!c->dead && !c->session.closed() &&
+            c->session.phase() == Phase::Play) {
+          c->session.sendSystemChat(message);
+          writer.submit(c, c->session.takeOutputItems());
+        }
+      }
+    };
+    commandContext.setDefaultGameMode = [&](int mode) {
+      if (mode >= 0 && mode <= 3)
+        defaultGameMode = mode;
+    };
+    commandContext.getDefaultGameMode = [&]() { return defaultGameMode; };
+    commandContext.setWorldSpawn = [&](Pos pos, float /*angle*/) {
+      options.spawn = {static_cast<double>(pos.x) + 0.5,
+                       static_cast<double>(pos.y),
+                       static_cast<double>(pos.z) + 0.5};
+      if (worldSet)
+        worldSet->metadata().spawnPos = pos;
+    };
     commandContext.weatherChanged = [&](int clearTime, int rainTime,
                                         bool isRaining, bool isThundering) {
       if (worldSet) {
@@ -1662,24 +1752,19 @@ int runServer(int argc, char **argv) {
     commandContext.setPlayerGameMode = [&](std::string_view target,
                                            int mode) -> int {
       int updated = 0;
-      const bool matchAll = (target == "@a");
-      const bool matchFirst = (target == "@p");
       for (auto &c : connections) {
         if (c->dead || c->session.closed() ||
             c->session.phase() != Phase::Play)
           continue;
-        if (matchAll || matchFirst || c->session.username() == target) {
+        if (c->session.username() == target) {
           c->session.setGameMode(mode);
           writer.submit(c, c->session.takeOutputItems());
           ++updated;
-          if (matchFirst)
-            break;
         }
       }
       return updated;
     };
     if (worldSet) {
-      command::registerTimeCommand(commands);
       commandContext.worldClocks = &worldSet->metadata().worldClocks;
       commandContext.gameRules = &worldSet->metadata().gameRules;
       commandContext.worldClockChanged = [&](BuiltinWorldClock clock) {
@@ -1771,19 +1856,8 @@ int runServer(int argc, char **argv) {
           }
           if (line.empty())
             continue;
-          if (line == "help" || line == "?") {
-            std::cout << "Commands: /tick query | /tick rate <1..10000> | "
-                         "/tick step [<time>|stop] | /tick sprint "
-                         "<time>|stop | /tick freeze | /tick unfreeze"
-                      << (worldSet
-                              ? " | /time set <duration|marker> | /time add "
-                                "<duration> | /time pause|resume|rate <rate> | "
-                                "/time query time|gametime|<timeline> "
-                                "[repetition] | /time of <clock> ..."
-                              : "")
-                      << std::endl;
-            continue;
-          }
+          if (line == "?")
+            line = "help";
           command::Source source;
           source.permissionLevel = 4;
           source.name = "Server";

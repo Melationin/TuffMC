@@ -334,3 +334,28 @@
   - `cmake --build build --parallel` 零错误。
   - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**（`recipe` 全量 1,515 配方 `parseErrors==0` / `deferredCounts.empty()`，`worldgen_g3_features` 覆盖可刷方块/刷怪笼/蜂巢物化断言）。
 - 明确没做：未运行真实 26.1 JVM 服务端逐刻差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」。
+
+---
+
+### 2026-12-01 — 原版 Brigadier 模式命令系统重构与核心内置指令补全
+
+- 范围：
+  1. 重构指令骨架对齐 Minecraft 26.1 Mojang Brigadier 模式：`StringReader`、类型化 `CommandContext`、不可变 `Source`（`CommandSourceStack`）执行栈、`redirect`/`fork` 多源分叉与流式 `literal()`/`argument()` 节点构造器，并导出官方 26.1 57 项参数解析器注册表（`assets/protocol775/command_argument_types.tsv`）更新 `encodeCommandTree`（支持全部 41 类参数属性与 `kFlagRedirect=8`）。
+  2. 实现 41 类原版参数类型与完整实体选择器（`@p`/`@r`/`@a`/`@e`/`@s`/`@n`、玩家名/UUID、全部方括号过滤谓词、`~`/`^` 坐标及原版 `Mth.sin/cos` LUT、BlockState/BlockPredicate、Item/ItemPredicate、Particle、完整 SNBT 与匹配、NumberRange、Rotation、Swizzle、EntityAnchor、GameMode 等）；为 `Entity` 新增 `commandTags` 并接入 Anvil `"Tags"` 持久化。
+  3. 迁移全部 10 条既有命令并消除 `/gamemode` 等硬编码特判；新增 21 条模块化内置指令（含重定向别名共 **33** 个顶层命令入口）：`/setblock`、`/fill`、`/clone`、`/forceload`、`/seed`、`/particle`、`/playsound`、`/setworldspawn`、`/defaultgamemode`、`/help`、`/teleport`+`/tp`、`/kill`、`/damage`、`/give`、`/clear`、`/experience`+`/xp`、`/tag`、`/ride`、`/say`、`/list`、`/execute`（真正基于 `redirect`/`fork` 的 `as`/`at`/`positioned`/`rotated`/`in`/`anchored`/`facing`/`align`/`if|unless` [`block`/`blocks`/`entity`/`dimension`/`loaded`]/`run`），并接线至 `tuff_server` / `Session`。
+- 源码依据（只读 26.1 Java 源码）：
+  - `commands/{Commands,CommandSourceStack,arguments/EntityArgument,arguments/selector/EntitySelectorParser,arguments/coordinates/*,arguments/blocks/*,arguments/item/*,arguments/ParticleArgument,arguments/NbtTagArgument}.java`
+  - `server/commands/{SetBlockCommand,FillCommand,CloneCommand,ForceLoadCommand,SeedCommand,ParticleCommand,PlaySoundCommand,SetSpawnCommand,DefaultGameModeCommand,HelpCommand,TeleportCommand,KillCommand,DamageCommand,GiveCommand,ClearInventoryCommands,ExperienceCommand,TagCommand,RideCommand,SayCommand,ListPlayersCommand,ExecuteCommand,GameModeCommand,SummonCommand,EffectCommands,EnchantCommand}.java`
+  - `network/protocol/game/ClientboundCommandsPacket.java`
+- 关键改动：
+  - 资产导出：`validation/protocol775/ExportProtocol.java`、`assets/protocol775/command_argument_types.tsv`
+  - 核心框架：`include/tuff/commands/{string_reader,command_arguments,command,builtin_commands}.hpp`、`src/commands/{string_reader,command_arguments,command_dispatcher,command}.cpp`
+  - 内置命令：`src/commands/builtin/{world_commands,entity_and_execute_commands}.cpp`
+  - 实体与协议接线：`include/tuff/world/entity/{entity,player}.hpp`、`src/world/entity/entity_codec_general.cpp`、`src/network/{wire,session,server_main}.cpp`、`include/tuff/network/session.hpp`、`CMakeLists.txt`
+  - 测试与文档：`tests/command_tests.cpp`、`tests/wire_tests.cpp`、`docs/progress-tree.json`（已完成 86 → 89 / 110，`commands.dispatcher` 3/3 全绿）、`README.md`、`docs/compatibility.md`
+- 构建与验证：
+  - `cmake --build build --parallel`：0 错误。
+  - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**（含全 33 命令行为单测与全 33 命令协议树 `ClientboundCommandsPacket` 端到端字节流解码校验）。
+  - 确认 `include/tuff/commands/` 与 `src/commands/` 零 `#include "tuff/network/` 引用。
+- 明确没做：
+  - 依赖尚未实现子系统的命令（`/scoreboard`、`/team`、`/data`、`/function`、`/schedule`、`/advancement`、`/datapack`、`/worldborder`、`/locate`、`/place`、`/item`、`/title`、`/tellraw`、`/spreadplayers`）按约定暂不实现；`/clear` 对 `Session` 41 格全背包清理保留明确 `// TODO`；未运行真实 26.1 JVM 服务端逐刻差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」。

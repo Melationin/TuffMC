@@ -1,25 +1,34 @@
 #include "tuff/commands/command.hpp"
+#include "tuff/commands/builtin_commands.hpp"
 #include "tuff/world/block/entity/containers.hpp"
-#include "tuff/world/level/world.hpp"
+#include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/level/world.hpp"
 #include "tuff/world/loot/loot_table.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
-#include "tuff/world/chunk/storage.hpp"
+
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace tuff::command {
 namespace {
+
 // Locale-independent "%.1f": the process never calls setlocale, but String.format
 // uses Locale.ROOT for exactly this reason and the values reach the client.
 std::string oneDecimal(double value) {
@@ -27,120 +36,58 @@ std::string oneDecimal(double value) {
   std::snprintf(buffer, sizeof buffer, "%.1f", value);
   return buffer;
 }
+
 std::string nanosToMilis(std::int64_t nanos) {
   return oneDecimal(static_cast<double>(nanos) / 1.0e6);
 }
-// Brigadier's StringReader.readFloat consumes only digits, '-', and '.'. It
-// does not accept exponents, hexadecimal floats, signs like '+', NaN or
-// Infinity. Parse the same lexical prefix, then require a finite float.
-bool parseNumberPrefix(std::string_view token, float &out,
-                       std::size_t &consumed) {
-  consumed = 0;
-  while (consumed < token.size()) {
-    const char c = token[consumed];
-    if ((c < '0' || c > '9') && c != '-' && c != '.')
-      break;
-    ++consumed;
+
+std::string_view stripMinecraftPrefix(std::string_view id) {
+  if (id.starts_with("minecraft:"))
+    id.remove_prefix(10);
+  return id;
+}
+
+bool iequalsAscii(std::string_view a, std::string_view b) {
+  if (a.size() != b.size())
+    return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const char ca =
+        (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
+    const char cb =
+        (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + 32) : b[i];
+    if (ca != cb)
+      return false;
   }
-  if (consumed == 0)
-    return false;
-  const std::string text(token.substr(0, consumed));
-  char *end = nullptr;
-  const float value = std::strtof(text.c_str(), &end);
-  if (end == text.c_str() || *end != '\0' || !std::isfinite(value))
-    return false;
-  out = value;
   return true;
 }
-bool parseFloat(std::string_view token, float &out) {
-  std::size_t consumed = 0;
-  return parseNumberPrefix(token, out, consumed) && consumed == token.size();
+
+World *resolveWorld(const Context &context, const Source &source) noexcept {
+  return source.world ? source.world : context.world;
 }
-bool normalizeIdentifier(std::string_view token, std::string &out) {
-  if (token.empty())
-    return false;
-  const auto colon = token.find(':');
-  if (colon != std::string_view::npos &&
-      token.find(':', colon + 1) != std::string_view::npos)
-    return false;
-  const auto valid = [](char c, bool path) {
-    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-           c == '_' || c == '-' || c == '.' || (path && c == '/');
-  };
-  std::string_view ns, path;
-  if (colon == std::string_view::npos) {
-    ns = "minecraft";
-    path = token;
-  } else {
-    ns = token.substr(0, colon);
-    path = token.substr(colon + 1);
+
+std::string entityDisplayName(const Entity &entity) {
+  if (const auto *sp = dynamic_cast<const ServerPlayer *>(&entity))
+    return sp->username;
+  if (const auto &custom = entity.customName(); custom.has_value())
+    return *custom;
+  return entity.typeName();
+}
+
+ServerPlayer *findPlayerByName(World *world, std::string_view name) {
+  if (!world || name.empty())
+    return nullptr;
+  const std::string_view wanted = stripMinecraftPrefix(name);
+  for (Entity *e : world->players()) {
+    auto *sp = dynamic_cast<ServerPlayer *>(e);
+    if (sp && iequalsAscii(sp->username, wanted))
+      return sp;
   }
-  if (ns.empty() || path.empty() ||
-      !std::all_of(ns.begin(), ns.end(), [&](char c) { return valid(c, false); }) ||
-      !std::all_of(path.begin(), path.end(), [&](char c) { return valid(c, true); }))
-    return false;
-  out.assign(ns);
-  out.push_back(':');
-  out.append(path);
-  return true;
+  return nullptr;
 }
-int javaRoundFloat(float value) {
-  if (std::isnan(value))
-    return 0;
-  const double rounded = std::floor(static_cast<double>(value) + 0.5);
-  if (rounded <= std::numeric_limits<int>::min())
-    return std::numeric_limits<int>::min();
-  if (rounded >= std::numeric_limits<int>::max())
-    return std::numeric_limits<int>::max();
-  return static_cast<int>(rounded);
-}
-// TimeArgument: a float followed by "d", "s", "t" or nothing. The multiply
-// remains float and Math.round(float) uses floor(value + 0.5), including its
-// tie direction for negative values and int saturation.
-bool parseTime(std::string_view token, int &out) {
-  float value = 0;
-  std::size_t consumed = 0;
-  if (!parseNumberPrefix(token, value, consumed))
-    return false;
-  const std::string unit(token.substr(consumed));
-  const int factor = unit == "d" ? 24000
-                     : unit == "s" ? 20
-                     : unit == "t" ? 1
-                     : unit.empty() ? 1
-                                    : 0;
-  if (factor == 0)
-    return false;
-  out = javaRoundFloat(value * static_cast<float>(factor));
-  return true;
-}
-bool resourceValue(const Node &node, std::string_view token, int &out) {
-  std::string key(token);
-  auto found = node.resourceValues.find(key);
-  if (found == node.resourceValues.end() && key.find(':') == std::string::npos)
-    found = node.resourceValues.find("minecraft:" + key);
-  if (found == node.resourceValues.end())
-    return false;
-  out = found->second;
-  return true;
-}
-Node &literal(Node &parent, std::string name) {
-  parent.children.push_back(std::make_unique<Node>());
-  Node &node = *parent.children.back();
-  node.kind = Node::Kind::Literal;
-  node.name = std::move(name);
-  return node;
-}
-Node &argument(Node &parent, std::string name, Node::ArgumentKind kind,
-               double minimum, double maximum = 0) {
-  parent.children.push_back(std::make_unique<Node>());
-  Node &node = *parent.children.back();
-  node.kind = Node::Kind::Argument;
-  node.name = std::move(name);
-  node.argumentKind = kind;
-  node.minimum = minimum;
-  node.maximum = maximum;
-  return node;
-}
+
+// ---------------------------------------------------------------------------
+// /tick helpers
+// ---------------------------------------------------------------------------
 
 // TickCommand.setTickingRate.
 int setTickingRate(const Context &context, Source &source, float rate) {
@@ -148,6 +95,7 @@ int setTickingRate(const Context &context, Source &source, float rate) {
   source.success("commands.tick.rate.success", {oneDecimal(rate)}, true);
   return static_cast<int>(rate);
 }
+
 // TickCommand.tickQuery.
 int tickQuery(const Context &context, Source &source) {
   const TickRateManager &manager = *context.ticks;
@@ -164,21 +112,22 @@ int tickQuery(const Context &context, Source &source) {
       source.success("commands.tick.status.lagging");
     else
       source.success("commands.tick.status.running");
-    source.success("commands.tick.query.rate.running",
-                   {tickRateString, busyTime,
-                    nanosToMilis(manager.nanosecondsPerTick())});
+    source.success(
+        "commands.tick.query.rate.running",
+        {tickRateString, busyTime, nanosToMilis(manager.nanosecondsPerTick())});
   }
   auto samples = context.tickTimes;
   std::sort(samples.begin(), samples.end());
   source.success("commands.tick.query.percentiles",
                  {nanosToMilis(samples[samples.size() / 2]),
                   nanosToMilis(samples[static_cast<std::size_t>(
-                      samples.size() * 0.95)]),
+                      static_cast<double>(samples.size()) * 0.95)]),
                   nanosToMilis(samples[static_cast<std::size_t>(
-                      samples.size() * 0.99)]),
+                      static_cast<double>(samples.size()) * 0.99)]),
                   std::to_string(samples.size())});
   return static_cast<int>(manager.tickrate());
 }
+
 // TickCommand.sprint.
 int sprint(const Context &context, Source &source, int time) {
   if (context.ticks->requestGameToSprint(time))
@@ -186,6 +135,7 @@ int sprint(const Context &context, Source &source, int time) {
   source.success("commands.tick.status.sprinting", {}, true);
   return 1;
 }
+
 // TickCommand.setFreeze.
 int setFreeze(const Context &context, Source &source, bool freeze) {
   TickRateManager &manager = *context.ticks;
@@ -201,6 +151,7 @@ int setFreeze(const Context &context, Source &source, bool freeze) {
                  {}, true);
   return freeze ? 1 : 0;
 }
+
 // TickCommand.step.
 int step(const Context &context, Source &source, int advance) {
   if (context.ticks->stepGameIfPaused(advance))
@@ -210,6 +161,7 @@ int step(const Context &context, Source &source, int advance) {
     source.failure("commands.tick.step.fail");
   return 1;
 }
+
 int stopStepping(const Context &context, Source &source) {
   if (context.ticks->stopStepping()) {
     source.success("commands.tick.step.stop.success", {}, true);
@@ -218,6 +170,7 @@ int stopStepping(const Context &context, Source &source) {
   source.failure("commands.tick.step.stop.fail");
   return 0;
 }
+
 int stopSprinting(const Context &context, Source &source) {
   if (context.ticks->stopSprinting()) {
     source.success("commands.tick.sprint.stop.success", {}, true);
@@ -226,17 +179,24 @@ int stopSprinting(const Context &context, Source &source) {
   source.failure("commands.tick.sprint.stop.fail");
   return 0;
 }
+
+// ---------------------------------------------------------------------------
+// /time helpers
+// ---------------------------------------------------------------------------
+
 struct TimelineDefinition {
   const char *id;
   BuiltinWorldClock clock;
   int periodTicks; // zero means no period (absolute ticks)
 };
+
 constexpr std::array<TimelineDefinition, 4> kTimelines{{
     {"minecraft:day", BuiltinWorldClock::Overworld, 24000},
     {"minecraft:early_game", BuiltinWorldClock::Overworld, 0},
     {"minecraft:moon", BuiltinWorldClock::Overworld, 24000 * 8},
     {"minecraft:villager_schedule", BuiltinWorldClock::Overworld, 24000},
 }};
+
 struct MarkerDefinition {
   const char *id;
   BuiltinWorldClock clock;
@@ -244,6 +204,7 @@ struct MarkerDefinition {
   int periodTicks;
   bool showInCommands;
 };
+
 // All six registered 26.1 markers are supplied by the overworld day timeline.
 constexpr std::array<MarkerDefinition, 6> kTimeMarkers{{
     {"minecraft:day", BuiltinWorldClock::Overworld, 1000, 24000, true},
@@ -255,26 +216,38 @@ constexpr std::array<MarkerDefinition, 6> kTimeMarkers{{
     {"minecraft:roll_village_siege", BuiltinWorldClock::Overworld, 18000,
      24000, false},
 }};
-BuiltinWorldClock clockFrom(const std::map<std::string, double> &values) {
-  const auto found = values.find("clock");
-  const int index = found == values.end() ? 0 : static_cast<int>(found->second);
-  return index == 1 ? BuiltinWorldClock::TheEnd : BuiltinWorldClock::Overworld;
+
+BuiltinWorldClock clockFrom(const CommandContext &cmd) {
+  if (!cmd.has("clock"))
+    return BuiltinWorldClock::Overworld;
+  return cmd.getString("clock") == "minecraft:the_end"
+             ? BuiltinWorldClock::TheEnd
+             : BuiltinWorldClock::Overworld;
 }
+
 const char *clockName(BuiltinWorldClock clock) {
   return clock == BuiltinWorldClock::TheEnd ? "minecraft:the_end"
-                                             : "minecraft:overworld";
+                                            : "minecraft:overworld";
 }
+
 void clockChanged(const Context &context, BuiltinWorldClock clock) {
   if (context.worldClockChanged)
     context.worldClockChanged(clock);
 }
+
 int wrapTime(std::int64_t value) {
   return static_cast<int>(value % 2147483647LL);
 }
-const TimelineDefinition &timelineFrom(
-    const std::map<std::string, double> &values) {
-  return kTimelines.at(static_cast<std::size_t>(values.at("timeline")));
+
+const TimelineDefinition &timelineFrom(const CommandContext &cmd) {
+  const std::string &id = cmd.getString("timeline");
+  for (const TimelineDefinition &def : kTimelines) {
+    if (def.id == id)
+      return def;
+  }
+  return kTimelines.front();
 }
+
 const MarkerDefinition *markerById(std::string_view id,
                                    BuiltinWorldClock clock) {
   for (const MarkerDefinition &marker : kTimeMarkers)
@@ -282,6 +255,7 @@ const MarkerDefinition *markerById(std::string_view id,
       return &marker;
   return nullptr;
 }
+
 std::int64_t moveToMarker(std::int64_t totalTicks,
                           const MarkerDefinition &marker) {
   if (marker.periodTicks == 0)
@@ -292,35 +266,34 @@ std::int64_t moveToMarker(std::int64_t totalTicks,
       forward > 0 ? forward : marker.periodTicks + forward;
   // ClockTimeMarker.resolveTimeToMoveTo uses Java long addition. Preserve its
   // modulo-2^64 wrap instead of invoking C++ signed-overflow UB.
-  return static_cast<std::int64_t>(
-      static_cast<std::uint64_t>(totalTicks) +
-      static_cast<std::uint64_t>(offset));
+  return static_cast<std::int64_t>(static_cast<std::uint64_t>(totalTicks) +
+                                   static_cast<std::uint64_t>(offset));
 }
-std::vector<std::string> visibleMarkerSuggestions(
-    const std::map<std::string, double> &values) {
-  const BuiltinWorldClock clock = clockFrom(values);
+
+std::vector<std::string> visibleMarkerSuggestions(const CommandContext &cmd) {
+  const BuiltinWorldClock clock = clockFrom(cmd);
   std::vector<std::string> result;
   for (const MarkerDefinition &marker : kTimeMarkers)
     if (marker.clock == clock && marker.showInCommands)
       result.emplace_back(marker.id);
   return result;
 }
-std::vector<std::string> timelineSuggestions(
-    const std::map<std::string, double> &values) {
-  const BuiltinWorldClock clock = clockFrom(values);
+
+std::vector<std::string> timelineSuggestions(const CommandContext &cmd) {
+  const BuiltinWorldClock clock = clockFrom(cmd);
   std::vector<std::string> result;
   for (const TimelineDefinition &timeline : kTimelines)
     if (timeline.clock == clock)
       result.emplace_back(timeline.id);
   return result;
 }
+
 int timeSetMarker(const Context &context, Source &source,
-                  const std::map<std::string, double> &values,
-                  const std::map<std::string, std::string> &strings) {
+                  const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(values);
-  const std::string &id = strings.at("timemarker");
+  const BuiltinWorldClock clock = clockFrom(cmd);
+  const std::string &id = cmd.getString("timemarker");
   const MarkerDefinition *marker = markerById(id, clock);
   if (!marker) {
     source.failure("commands.time.no_time_marker_found",
@@ -333,16 +306,16 @@ int timeSetMarker(const Context &context, Source &source,
   state.partialTick = 0.0f;
   (void)context.worldClocks->setClock(clock, state);
   clockChanged(context, clock);
-  source.success("commands.time.set.time_marker",
-                 {clockName(clock), id}, true);
+  source.success("commands.time.set.time_marker", {clockName(clock), id}, true);
   return wrapTime(state.totalTicks);
 }
+
 int timeQueryTimeline(const Context &context, Source &source,
-                      const std::map<std::string, double> &values) {
+                      const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(values);
-  const TimelineDefinition &timeline = timelineFrom(values);
+  const BuiltinWorldClock clock = clockFrom(cmd);
+  const TimelineDefinition &timeline = timelineFrom(cmd);
   if (timeline.clock != clock) {
     source.failure("commands.time.wrong_timeline_for_clock",
                    {timeline.id, clockName(clock)});
@@ -355,13 +328,13 @@ int timeQueryTimeline(const Context &context, Source &source,
                  {timeline.id, std::to_string(current)});
   return wrapTime(current);
 }
-int timeQueryTimelineRepetitions(
-    const Context &context, Source &source,
-    const std::map<std::string, double> &values) {
+
+int timeQueryTimelineRepetitions(const Context &context, Source &source,
+                                 const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(values);
-  const TimelineDefinition &timeline = timelineFrom(values);
+  const BuiltinWorldClock clock = clockFrom(cmd);
+  const TimelineDefinition &timeline = timelineFrom(cmd);
   if (timeline.clock != clock) {
     source.failure("commands.time.wrong_timeline_for_clock",
                    {timeline.id, clockName(clock)});
@@ -373,38 +346,41 @@ int timeQueryTimelineRepetitions(
         context.worldClocks->state(clock).totalTicks / timeline.periodTicks;
     // Timeline.getPeriodCount returns an int narrowed from the long quotient;
     // queryTimelineRepetitions then sign-extends that int back to long.
-    const auto bits = static_cast<std::uint32_t>(
-        static_cast<std::uint64_t>(quotient));
+    const auto bits =
+        static_cast<std::uint32_t>(static_cast<std::uint64_t>(quotient));
     repetitions = static_cast<std::int64_t>(std::bit_cast<std::int32_t>(bits));
   }
   source.success("commands.time.query.timeline.repetitions",
                  {timeline.id, std::to_string(repetitions)});
   return wrapTime(repetitions);
 }
+
 int timeQueryGameTime(const Context &context, Source &source) {
-  if (!context.world)
+  World *target = context.world ? context.world : source.world;
+  if (!target)
     return 0;
-  const std::int64_t time = context.world->gameTime();
+  const std::int64_t time = target->gameTime();
   source.success("commands.time.query.gametime", {std::to_string(time)});
   return wrapTime(time);
 }
+
 int timeQuery(const Context &context, Source &source,
-              const std::map<std::string, double> &values) {
+              const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(values);
+  const BuiltinWorldClock clock = clockFrom(cmd);
   const std::int64_t total = context.worldClocks->state(clock).totalTicks;
   source.success("commands.time.query.absolute",
                  {clockName(clock), std::to_string(total)});
   return wrapTime(total);
 }
-int timeSet(const Context &context, Source &source,
-            const std::map<std::string, double> &values) {
+
+int timeSet(const Context &context, Source &source, const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(values);
+  const BuiltinWorldClock clock = clockFrom(cmd);
   WorldClockState state = context.worldClocks->state(clock);
-  const int ticks = static_cast<int>(values.at("time"));
+  const int ticks = cmd.getInt("time");
   state.totalTicks = ticks;
   state.partialTick = 0.0f;
   (void)context.worldClocks->setClock(clock, state);
@@ -413,13 +389,13 @@ int timeSet(const Context &context, Source &source,
                  {clockName(clock), std::to_string(ticks)}, true);
   return ticks;
 }
-int timeAdd(const Context &context, Source &source,
-            const std::map<std::string, double> &values) {
+
+int timeAdd(const Context &context, Source &source, const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(values);
+  const BuiltinWorldClock clock = clockFrom(cmd);
   WorldClockState state = context.worldClocks->state(clock);
-  const int delta = static_cast<int>(values.at("time"));
+  const int delta = cmd.getInt("time");
   state.totalTicks = static_cast<std::int64_t>(
       static_cast<std::uint64_t>(state.totalTicks) +
       static_cast<std::uint64_t>(static_cast<std::int64_t>(delta)));
@@ -431,11 +407,12 @@ int timeAdd(const Context &context, Source &source,
                  {clockName(clock), std::to_string(state.totalTicks)}, true);
   return wrapTime(state.totalTicks);
 }
-int timePause(const Context &context, Source &source,
-              const std::map<std::string, double> &values, bool paused) {
+
+int timePause(const Context &context, Source &source, const CommandContext &cmd,
+              bool paused) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(values);
+  const BuiltinWorldClock clock = clockFrom(cmd);
   WorldClockState state = context.worldClocks->state(clock);
   state.paused = paused;
   (void)context.worldClocks->setClock(clock, state);
@@ -444,6 +421,7 @@ int timePause(const Context &context, Source &source,
                  {clockName(clock)}, true);
   return 1;
 }
+
 std::string floatText(float value) {
   char buffer[64];
   const auto converted = std::to_chars(
@@ -466,372 +444,99 @@ std::string floatText(float value) {
     power.erase(power.begin());
   return mantissa + "E" + (negative ? "-" : "") + power;
 }
+
 int timeRate(const Context &context, Source &source,
-             const std::map<std::string, double> &values) {
+             const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(values);
+  const BuiltinWorldClock clock = clockFrom(cmd);
   WorldClockState state = context.worldClocks->state(clock);
-  state.rate = static_cast<float>(values.at("rate"));
+  state.rate = cmd.getFloat("rate");
   (void)context.worldClocks->setClock(clock, state);
   clockChanged(context, clock);
   source.success("commands.time.rate",
                  {clockName(clock), floatText(state.rate)}, true);
   return 1;
 }
-Node &ensureLiteral(Node &parent, const std::string &name) {
-  for (auto &child : parent.children)
-    if (child->kind == Node::Kind::Literal && child->name == name)
-      return *child;
-  return literal(parent, name);
-}
-void addClockActions(Node &parent) {
-  Node &set = ensureLiteral(parent, "set");
-  Node &setTime = argument(set, "time", Node::ArgumentKind::Time, 0);
-  setTime.suggestions = {"0d", "0s", "0t", "0"};
-  setTime.executes = [](const Context &context, Source &source,
-                        const auto &values) {
-    return timeSet(context, source, values);
-  };
-  Node &marker = argument(set, "timemarker",
-                          Node::ArgumentKind::Identifier, 0);
-  marker.dynamicSuggestions = visibleMarkerSuggestions;
-  marker.executesWithStrings =
-      [](const Context &context, Source &source, const auto &values,
-         const auto &strings) {
-        return timeSetMarker(context, source, values, strings);
-      };
 
-  Node &add = ensureLiteral(parent, "add");
-  Node &addTime =
-      argument(add, "time", Node::ArgumentKind::Time,
-               static_cast<double>(std::numeric_limits<int>::min()));
-  addTime.suggestions = {"0d", "0s", "0t", "0"};
-  addTime.executes = [](const Context &context, Source &source,
-                        const auto &values) {
-    return timeAdd(context, source, values);
-  };
+template <class Builder> void addClockActions(Builder &parent) {
+  parent.then(
+      literal("set")
+          .then(argument("time", Node::ArgumentKind::Time)
+                    .min(0)
+                    .suggests({"0d", "0s", "0t", "0"})
+                    .executes([](const Context &ctx, Source &src,
+                                 const CommandContext &cmd) {
+                      return timeSet(ctx, src, cmd);
+                    }))
+          .then(argument("timemarker", Node::ArgumentKind::Identifier)
+                    .suggests([](const Source &, const CommandContext &cmd) {
+                      return visibleMarkerSuggestions(cmd);
+                    })
+                    .executes([](const Context &ctx, Source &src,
+                                 const CommandContext &cmd) {
+                      return timeSetMarker(ctx, src, cmd);
+                    })));
 
-  ensureLiteral(parent, "pause").executes =
-      [](const Context &context, Source &source, const auto &values) {
-        return timePause(context, source, values, true);
-      };
-  ensureLiteral(parent, "resume").executes =
-      [](const Context &context, Source &source, const auto &values) {
-        return timePause(context, source, values, false);
-      };
+  parent.then(literal("add").then(
+      argument("time", Node::ArgumentKind::Time)
+          .min(static_cast<double>(std::numeric_limits<int>::min()))
+          .suggests({"0d", "0s", "0t", "0"})
+          .executes(
+              [](const Context &ctx, Source &src, const CommandContext &cmd) {
+                return timeAdd(ctx, src, cmd);
+              })));
 
-  Node &rate = ensureLiteral(parent, "rate");
-  Node &rateValue =
-      argument(rate, "rate", Node::ArgumentKind::Float, 1.0e-5, 1000.0);
-  rateValue.suggestions = {"1.0"};
-  rateValue.executes = [](const Context &context, Source &source,
-                          const auto &values) {
-    return timeRate(context, source, values);
-  };
+  parent.then(literal("pause").executes(
+      [](const Context &ctx, Source &src, const CommandContext &cmd) {
+        return timePause(ctx, src, cmd, true);
+      }));
 
-  Node &query = ensureLiteral(parent, "query");
-  ensureLiteral(query, "time").executes =
-      [](const Context &context, Source &source, const auto &values) {
-        return timeQuery(context, source, values);
-      };
-  Node &timeline =
-      argument(query, "timeline", Node::ArgumentKind::Resource, 0);
-  timeline.resourceRegistry = "minecraft:timeline";
-  timeline.resourceValues = {
-      {"minecraft:day", 0},
-      {"minecraft:early_game", 1},
-      {"minecraft:moon", 2},
-      {"minecraft:villager_schedule", 3},
-  };
-  timeline.dynamicSuggestions = timelineSuggestions;
-  timeline.executes = [](const Context &context, Source &source,
-                         const auto &values) {
-    return timeQueryTimeline(context, source, values);
-  };
-  ensureLiteral(timeline, "repetition").executes =
-      [](const Context &context, Source &source, const auto &values) {
-        return timeQueryTimelineRepetitions(context, source, values);
-      };
-}
-} // namespace
+  parent.then(literal("resume").executes(
+      [](const Context &ctx, Source &src, const CommandContext &cmd) {
+        return timePause(ctx, src, cmd, false);
+      }));
 
-void Source::success(std::string key, std::vector<std::string> args,
-                     bool broadcast) {
-  messages.push_back(
-      Message{std::move(key), std::move(args), false, broadcast});
-}
-void Source::failure(std::string key, std::vector<std::string> args) {
-  messages.push_back(Message{std::move(key), std::move(args), true, false});
+  parent.then(literal("rate").then(
+      argument("rate", Node::ArgumentKind::Float)
+          .bounds(1.0e-5, 1000.0)
+          .suggests({"1.0"})
+          .executes(
+              [](const Context &ctx, Source &src, const CommandContext &cmd) {
+                return timeRate(ctx, src, cmd);
+              })));
+
+  parent.then(
+      literal("query")
+          .then(literal("time").executes([](const Context &ctx, Source &src,
+                                            const CommandContext &cmd) {
+            return timeQuery(ctx, src, cmd);
+          }))
+          .then(
+              argument("timeline", Node::ArgumentKind::Resource)
+                  .registry("minecraft:timeline",
+                            {{"minecraft:day", 0},
+                             {"minecraft:early_game", 1},
+                             {"minecraft:moon", 2},
+                             {"minecraft:villager_schedule", 3}})
+                  .suggests([](const Source &, const CommandContext &cmd) {
+                    return timelineSuggestions(cmd);
+                  })
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &cmd) {
+                    return timeQueryTimeline(ctx, src, cmd);
+                  })
+                  .then(literal("repetition")
+                            .executes([](const Context &ctx, Source &src,
+                                         const CommandContext &cmd) {
+                              return timeQueryTimelineRepetitions(ctx, src,
+                                                                  cmd);
+                            }))));
 }
 
-Dispatcher::Dispatcher() : root_(std::make_unique<Node>()) {}
-Node &Dispatcher::root() { return *root_; }
-const Node &Dispatcher::root() const { return *root_; }
-
-int Dispatcher::run(std::string_view line, Source &source,
-                    const Context &context) const {
-  std::vector<std::string_view> tokens;
-  for (std::size_t i = 0; i < line.size();) {
-    while (i < line.size() && line[i] == ' ')
-      ++i;
-    const std::size_t start = i;
-    while (i < line.size() && line[i] != ' ')
-      ++i;
-    if (i > start)
-      tokens.push_back(line.substr(start, i - start));
-  }
-  if (tokens.empty())
-    return -1;
-  std::map<std::string, double> values;
-  std::map<std::string, std::string> strings;
-  const Node *node = root_.get();
-  for (const auto &token : tokens) {
-    const Node *next = nullptr;
-    for (const auto &child : node->children) {
-      if (child->kind == Node::Kind::Literal && child->name == token) {
-        next = child.get();
-        break;
-      }
-    }
-    if (!next) {
-      for (const auto &child : node->children) {
-        if (child->kind != Node::Kind::Argument)
-          continue;
-        if (child->requirement && !child->requirement(source))
-          continue;
-        double value = 0;
-        if (child->argumentKind == Node::ArgumentKind::Float) {
-          float parsed = 0;
-          if (!parseFloat(token, parsed) ||
-              parsed < static_cast<float>(child->minimum) ||
-              parsed > static_cast<float>(child->maximum))
-            continue;
-          value = parsed;
-        } else if (child->argumentKind == Node::ArgumentKind::Time) {
-          int ticks = 0;
-          if (!parseTime(token, ticks) || ticks < child->minimum)
-            continue;
-          value = ticks;
-        } else if (child->argumentKind == Node::ArgumentKind::Resource) {
-          int resource = 0;
-          if (!resourceValue(*child, token, resource))
-            continue;
-          value = resource;
-        } else if (child->argumentKind == Node::ArgumentKind::Players) {
-          if (token.empty())
-            continue;
-          strings[child->name] = std::string(token);
-        } else {
-          std::string identifier;
-          if (!normalizeIdentifier(token, identifier))
-            continue;
-          strings[child->name] = std::move(identifier);
-        }
-        values[child->name] = value;
-        next = child.get();
-        break;
-      }
-    }
-    if (!next)
-      return -1;
-    // Brigadier prunes children whose requirement fails, so an unreachable node
-    // answers exactly like an unknown command.
-    if (next->requirement && !next->requirement(source))
-      return -1;
-    node = next;
-  }
-  if (node->executesWithStrings)
-    return node->executesWithStrings(context, source, values, strings);
-  if (!node->executes)
-    return -1;
-  return node->executes(context, source, values);
-}
-
-Completion Dispatcher::suggestions(std::string_view line,
-                                   const Source &source) const {
-  // Brigadier parses the whole input, stops at the first error, and offers the
-  // children of the deepest reachable node. The builder then keeps the entries
-  // that start with the unfinished word.
-  Completion completion;
-  const std::size_t lastSpace = line.find_last_of(' ');
-  const std::size_t wordStart =
-      lastSpace == std::string_view::npos ? 0 : lastSpace + 1;
-  const std::string_view word = line.substr(wordStart);
-  completion.start = static_cast<int>(wordStart);
-  completion.length = static_cast<int>(word.size());
-  const std::string_view completed = line.substr(0, wordStart);
-
-  std::vector<std::string_view> tokens;
-  for (std::size_t i = 0; i < completed.size();) {
-    while (i < completed.size() && completed[i] == ' ')
-      ++i;
-    const std::size_t start = i;
-    while (i < completed.size() && completed[i] != ' ')
-      ++i;
-    if (i > start)
-      tokens.push_back(completed.substr(start, i - start));
-  }
-  const Node *node = root_.get();
-  std::map<std::string, double> values;
-  if (node->requirement && !node->requirement(source))
-    return completion;
-  for (const auto &token : tokens) {
-    const Node *next = nullptr;
-    for (const auto &child : node->children) {
-      if (child->kind != Node::Kind::Literal || child->name != token)
-        continue;
-      if (child->requirement && !child->requirement(source))
-        continue;
-      next = child.get();
-      break;
-    }
-    if (!next) {
-      for (const auto &child : node->children) {
-        if (child->kind != Node::Kind::Argument)
-          continue;
-        if (child->requirement && !child->requirement(source))
-          continue;
-        bool accepted = false;
-        if (child->argumentKind == Node::ArgumentKind::Float) {
-          float value = 0;
-          accepted = parseFloat(token, value) &&
-                     value >= static_cast<float>(child->minimum) &&
-                     value <= static_cast<float>(child->maximum);
-        } else if (child->argumentKind == Node::ArgumentKind::Time) {
-          int ticks = 0;
-          accepted = parseTime(token, ticks) && ticks >= child->minimum;
-        } else if (child->argumentKind == Node::ArgumentKind::Resource) {
-          int resource = 0;
-          accepted = resourceValue(*child, token, resource);
-        } else {
-          std::string identifier;
-          accepted = normalizeIdentifier(token, identifier);
-        }
-        if (!accepted)
-          continue;
-        if (child->argumentKind == Node::ArgumentKind::Float ||
-            child->argumentKind == Node::ArgumentKind::Time) {
-          // The executed command reparses the completed word; suggestions only
-          // need it to select the node path.
-        } else if (child->argumentKind == Node::ArgumentKind::Resource) {
-          int resource = 0;
-          (void)resourceValue(*child, token, resource);
-          values[child->name] = resource;
-        }
-        next = child.get();
-        break;
-      }
-    }
-    // An unterminated last word is not parsed here: the suggestion range covers
-    // it, and brigadier stops at the first error anyway.
-    if (!next)
-      return completion;
-    node = next;
-  }
-  for (const auto &child : node->children) {
-    if (child->requirement && !child->requirement(source))
-      continue;
-    if (child->kind == Node::Kind::Literal) {
-      if (child->name.starts_with(word))
-        completion.texts.push_back(child->name);
-      continue;
-    }
-    // Resource-dependent and fixed suggestions are filtered against the
-    // unfinished word. Marker/timeline lists depend on the already selected
-    // clock.
-    const auto candidates = child->dynamicSuggestions
-                                ? child->dynamicSuggestions(values)
-                                : child->suggestions;
-    for (const auto &suggestion : candidates)
-      if (suggestion.starts_with(word))
-        completion.texts.push_back(suggestion);
-  }
-  return completion;
-}
-
-void registerTickCommand(Dispatcher &dispatcher) {
-  Node &tick = literal(dispatcher.root(), "tick");
-  // Commands.hasPermission(Commands.LEVEL_ADMINS).
-  tick.requirement = [](const Source &source) { return source.permissionLevel >= 3; };
-
-  literal(tick, "query").executes =
-      [](const Context &context, Source &source, const auto &) {
-        return tickQuery(context, source);
-      };
-
-  Node &rate = literal(tick, "rate");
-  Node &rateArg =
-      argument(rate, "rate", Node::ArgumentKind::Float, 1.0, 10000.0);
-  rateArg.suggestions = {"20"};
-  rateArg.executes =
-      [](const Context &context, Source &source, const auto &values) {
-        return setTickingRate(context, source,
-                              static_cast<float>(values.at("rate")));
-      };
-
-  Node &stepNode = literal(tick, "step");
-  stepNode.executes = [](const Context &context, Source &source, const auto &) {
-    return step(context, source, 1);
-  };
-  literal(stepNode, "stop").executes =
-      [](const Context &context, Source &source, const auto &) {
-        return stopStepping(context, source);
-      };
-  Node &stepTime = argument(stepNode, "time", Node::ArgumentKind::Time, 1);
-  stepTime.suggestions = {"1t", "1s"};
-  stepTime.executes =
-      [](const Context &context, Source &source, const auto &values) {
-        return step(context, source, static_cast<int>(values.at("time")));
-      };
-
-  Node &sprintNode = literal(tick, "sprint");
-  literal(sprintNode, "stop").executes =
-      [](const Context &context, Source &source, const auto &) {
-        return stopSprinting(context, source);
-      };
-  Node &sprintTime =
-      argument(sprintNode, "time", Node::ArgumentKind::Time, 1);
-  sprintTime.suggestions = {"60s", "1d", "3d"};
-  sprintTime.executes =
-      [](const Context &context, Source &source, const auto &values) {
-        return sprint(context, source, static_cast<int>(values.at("time")));
-      };
-
-  literal(tick, "unfreeze").executes =
-      [](const Context &context, Source &source, const auto &) {
-        return setFreeze(context, source, false);
-      };
-  literal(tick, "freeze").executes =
-      [](const Context &context, Source &source, const auto &) {
-        return setFreeze(context, source, true);
-      };
-}
-
-void registerTimeCommand(Dispatcher &dispatcher) {
-  Node &time = literal(dispatcher.root(), "time");
-  // Commands.hasPermission(Commands.LEVEL_GAMEMASTERS).
-  time.requirement = [](const Source &source) {
-    return source.permissionLevel >= 2;
-  };
-  addClockActions(time);
-
-  Node &query = ensureLiteral(time, "query");
-  ensureLiteral(query, "gametime").executes =
-      [](const Context &context, Source &source, const auto &) {
-        return timeQueryGameTime(context, source);
-      };
-
-  Node &of = literal(time, "of");
-  Node &clock = argument(of, "clock", Node::ArgumentKind::Resource, 0);
-  clock.resourceRegistry = "minecraft:world_clock";
-  clock.resourceValues = {{"minecraft:overworld", 0},
-                          {"minecraft:the_end", 1}};
-  clock.suggestions = {"minecraft:overworld", "minecraft:the_end"};
-  addClockActions(clock);
-}
-
-namespace {
+// ---------------------------------------------------------------------------
+// /difficulty helpers
+// ---------------------------------------------------------------------------
 
 const char *difficultyKey(Difficulty d) {
   switch (d) {
@@ -850,8 +555,8 @@ const char *difficultyKey(Difficulty d) {
 int setDifficultyCmd(const Context &context, Source &source, Difficulty d) {
   if (context.difficultyChanged) {
     context.difficultyChanged(d);
-  } else if (context.world) {
-    context.world->setDifficulty(d);
+  } else if (World *w = resolveWorld(context, source)) {
+    w->setDifficulty(d);
   } else {
     source.failure("commands.difficulty.failure");
     return 0;
@@ -860,13 +565,214 @@ int setDifficultyCmd(const Context &context, Source &source, Difficulty d) {
   return static_cast<int>(d);
 }
 
-int summonAt(const Context &context, Source &source, const std::string &entityId,
-             Vec3 pos) {
-  World *targetWorld = source.world ? source.world : context.world;
+// ---------------------------------------------------------------------------
+// /gamemode helpers
+// ---------------------------------------------------------------------------
+
+const char *gameModeName(GameMode mode) noexcept {
+  switch (mode) {
+  case GameMode::Survival:
+    return "survival";
+  case GameMode::Creative:
+    return "creative";
+  case GameMode::Adventure:
+    return "adventure";
+  case GameMode::Spectator:
+    return "spectator";
+  }
+  return "survival";
+}
+
+void applyGameModeToPlayer(ServerPlayer &sp, GameMode gm) {
+  const int mode = static_cast<int>(gm);
+  sp.creative = (mode == 1);
+  sp.setSpectator(mode == 3);
+  sp.adventure = (mode == 2);
+  sp.noPhysics = (mode == 3);
+  sp.mayBuild = (mode == 0 || mode == 1);
+  if (mode != 1 && mode != 3)
+    sp.flying = false;
+  else if (mode == 3)
+    sp.flying = true;
+}
+
+int setGameModeSelf(const Context &context, Source &source, GameMode gm) {
+  const int mode = static_cast<int>(gm);
+  const std::string modeKey = std::string("gameMode.") + gameModeName(gm);
+
+  ServerPlayer *selfPlayer = dynamic_cast<ServerPlayer *>(source.entity);
+  if (!selfPlayer && !source.name.empty())
+    selfPlayer = findPlayerByName(resolveWorld(context, source), source.name);
+
+  if (selfPlayer) {
+    applyGameModeToPlayer(*selfPlayer, gm);
+    if (source.setGameMode)
+      source.setGameMode(mode);
+    else if (context.setPlayerGameMode && !selfPlayer->username.empty())
+      (void)context.setPlayerGameMode(selfPlayer->username, mode);
+    source.success("commands.gamemode.success.self", {modeKey}, true);
+    return 1;
+  }
+
+  if (source.setGameMode) {
+    source.setGameMode(mode);
+    source.success("commands.gamemode.success.self", {modeKey}, true);
+    return 1;
+  }
+
+  if (context.setPlayerGameMode && !source.name.empty() &&
+      context.setPlayerGameMode(source.name, mode) > 0) {
+    source.success("commands.gamemode.success.self", {modeKey}, true);
+    return 1;
+  }
+
+  source.failure("commands.gamemode.failed");
+  return 0;
+}
+
+int setGameModeTargets(const Context &context, Source &source,
+                       const CommandContext &cmd) {
+  const GameMode gm = cmd.getGameMode("gamemode");
+  const int mode = static_cast<int>(gm);
+  const std::string modeKey = std::string("gameMode.") + gameModeName(gm);
+  const EntitySelector &sel = cmd.getSelector("target");
+
+  const std::vector<ServerPlayer *> players = sel.findPlayers(context, source);
+  if (!players.empty()) {
+    for (ServerPlayer *sp : players) {
+      applyGameModeToPlayer(*sp, gm);
+      const bool isSelf =
+          (sp == source.entity) ||
+          (!source.name.empty() && iequalsAscii(sp->username, source.name));
+      if (isSelf && source.setGameMode) {
+        source.setGameMode(mode);
+      } else if (context.setPlayerGameMode && !sp->username.empty()) {
+        (void)context.setPlayerGameMode(sp->username, mode);
+      }
+      if (isSelf) {
+        source.success("commands.gamemode.success.self", {modeKey}, true);
+      } else {
+        source.success("commands.gamemode.success.other",
+                       {sp->username, modeKey}, true);
+      }
+    }
+    return static_cast<int>(players.size());
+  }
+
+  // Fallback for session/hook-driven servers or unit tests where ServerPlayer
+  // instances are not attached to source.entity or World::players().
+  if (sel.isSelfSelector() ||
+      (sel.playerName && !source.name.empty() &&
+       iequalsAscii(*sel.playerName, source.name))) {
+    if (source.setGameMode) {
+      source.setGameMode(mode);
+      source.success("commands.gamemode.success.self", {modeKey}, true);
+      return 1;
+    }
+  }
+
+  if (context.setPlayerGameMode) {
+    const std::string targetToken =
+        sel.playerName ? *sel.playerName : std::string(cmd.rawInput("target"));
+    const int updated = context.setPlayerGameMode(targetToken, mode);
+    if (updated > 0) {
+      source.success("commands.gamemode.success.other", {targetToken, modeKey},
+                     true);
+      return updated;
+    }
+  }
+
+  source.failure("argument.entity.notfound.player");
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// /summon helpers
+// ---------------------------------------------------------------------------
+
+nbt::Tag makeDoublePosList(Vec3 pos) {
+  nbt::Tag list;
+  list.type = 9;
+  list.listElementType = 6;
+  for (double coord : {pos.x, pos.y, pos.z}) {
+    nbt::Tag elem;
+    elem.type = 6;
+    elem.real = coord;
+    list.list.push_back(elem);
+  }
+  return list;
+}
+
+void injectMissingSummonPositions(nbt::Tag &compound, Vec3 pos) {
+  if (compound.type != 10)
+    return;
+  if (!compound.get("Pos"))
+    compound.compound["Pos"] = makeDoublePosList(pos);
+  if (auto it = compound.compound.find("Passengers");
+      it != compound.compound.end() && it->second.type == 9) {
+    for (nbt::Tag &passenger : it->second.list)
+      injectMissingSummonPositions(passenger, pos);
+  }
+}
+
+bool isValidSpawnPosition(Vec3 pos) noexcept {
+  return std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z) &&
+         pos.x >= -30000000.0 && pos.x <= 30000000.0 &&
+         pos.z >= -30000000.0 && pos.z <= 30000000.0 &&
+         pos.y >= -20000000.0 && pos.y <= 20000000.0;
+}
+
+int summonAt(const Context &context, Source &source,
+             const std::string &entityId, Vec3 pos,
+             const nbt::Tag *customNbt) {
+  World *targetWorld = resolveWorld(context, source);
   if (!targetWorld) {
     source.failure("commands.summon.failed");
     return 0;
   }
+  if (!isValidSpawnPosition(pos)) {
+    source.failure("commands.summon.invalidPosition");
+    return 0;
+  }
+
+  if (customNbt) {
+    nbt::Tag tag = *customNbt;
+    tag.type = 10;
+    nbt::Tag idTag;
+    idTag.type = 8;
+    idTag.text = entityId;
+    tag.compound["id"] = std::move(idTag);
+    injectMissingSummonPositions(tag, pos);
+
+    entity_codec::DecodedGeneralEntity decoded =
+        entity_codec::decodeEntityNbt(*targetWorld, tag);
+    if (decoded.status != entity_codec::DecodeStatus::Ok || !decoded.entity) {
+      source.failure("commands.summon.failed");
+      return 0;
+    }
+
+    std::vector<std::array<std::int32_t, 4>> seenUuids;
+    for (const auto &ent : decoded.entities) {
+      if (!ent)
+        continue;
+      if (ent->uuid != std::array<std::int32_t, 4>{}) {
+        if (targetWorld->hasEntityUuid(ent->uuid) ||
+            std::find(seenUuids.begin(), seenUuids.end(), ent->uuid) !=
+                seenUuids.end()) {
+          source.failure("commands.summon.failed.uuid");
+          return 0;
+        }
+        seenUuids.push_back(ent->uuid);
+      }
+    }
+
+    decoded.entity->setPos(pos);
+    decoded.entity->oldPosition = pos;
+    entity_codec::addEntityTreeToWorld(*targetWorld, decoded.entity);
+    source.success("commands.summon.success", {entityId}, true);
+    return 1;
+  }
+
   std::shared_ptr<Entity> entity =
       createEntityById(*targetWorld, entityId, pos);
   if (!entity) {
@@ -883,226 +789,10 @@ int summonAt(const Context &context, Source &source, const std::string &entityId
   return 1;
 }
 
-} // namespace
+// ---------------------------------------------------------------------------
+// /weather helpers
+// ---------------------------------------------------------------------------
 
-void registerDifficultyCommand(Dispatcher &dispatcher) {
-  Node &diff = literal(dispatcher.root(), "difficulty");
-  diff.requirement = [](const Source &source) {
-    return source.permissionLevel >= 2;
-  };
-  diff.executes = [](const Context &context, Source &source, const auto &) {
-    if (!context.world) {
-      source.failure("commands.difficulty.failure");
-      return 0;
-    }
-    const Difficulty d = context.world->difficulty;
-    source.success("commands.difficulty.query", {difficultyKey(d)});
-    return static_cast<int>(d);
-  };
-  const struct {
-    const char *name;
-    Difficulty value;
-  } kDiffs[] = {
-      {"peaceful", Difficulty::Peaceful},
-      {"easy", Difficulty::Easy},
-      {"normal", Difficulty::Normal},
-      {"hard", Difficulty::Hard},
-  };
-  for (const auto &entry : kDiffs) {
-    literal(diff, entry.name).executes =
-        [val = entry.value](const Context &context, Source &source,
-                            const auto &) {
-          return setDifficultyCmd(context, source, val);
-        };
-  }
-}
-
-void registerGameRuleCommand(Dispatcher &dispatcher) {
-  Node &rule = literal(dispatcher.root(), "gamerule");
-  rule.requirement = [](const Source &source) {
-    return source.permissionLevel >= 2;
-  };
-  const auto addBoolRule = [&](const char *name,
-                               bool WorldGameRules::*rulesField) {
-    Node &node = literal(rule, name);
-    node.executes = [name, rulesField](const Context &context, Source &source,
-                                       const auto &) {
-      bool cur = true;
-      if (context.gameRules)
-        cur = context.gameRules->*rulesField;
-      else if (context.world)
-        cur = context.world->rules.*rulesField;
-      source.success("commands.gamerule.query",
-                     {name, cur ? "true" : "false"});
-      return cur ? 1 : 0;
-    };
-    for (const bool bval : {true, false}) {
-      literal(node, bval ? "true" : "false").executes =
-          [name, rulesField, bval](const Context &context, Source &source,
-                                   const auto &) {
-            if (context.gameRules)
-              context.gameRules->*rulesField = bval;
-            if (context.world)
-              context.world->rules.*rulesField = bval;
-            if (context.gameRulesChanged)
-              context.gameRulesChanged();
-            source.success("commands.gamerule.set",
-                           {name, bval ? "true" : "false"}, true);
-            return bval ? 1 : 0;
-          };
-    }
-  };
-
-  addBoolRule("spawn_mobs", &WorldGameRules::spawnMobs);
-  addBoolRule("spawn_monsters", &WorldGameRules::spawnMonsters);
-  addBoolRule("spawn_patrols", &WorldGameRules::spawnPatrols);
-  addBoolRule("spawn_phantoms", &WorldGameRules::spawnPhantoms);
-  addBoolRule("spawn_wandering_traders", &WorldGameRules::spawnWanderingTraders);
-  addBoolRule("advance_time", &WorldGameRules::advanceTime);
-  addBoolRule("advance_weather", &WorldGameRules::advanceWeather);
-  addBoolRule("tnt_explodes", &WorldGameRules::tntExplodes);
-  addBoolRule("water_source_conversion", &WorldGameRules::waterSourceConversion);
-  addBoolRule("lava_source_conversion", &WorldGameRules::lavaSourceConversion);
-  addBoolRule("block_drops", &WorldGameRules::blockDrops);
-  addBoolRule("mob_drops", &WorldGameRules::mobDrops);
-  addBoolRule("block_explosion_drop_decay",
-              &WorldGameRules::blockExplosionDropDecay);
-  addBoolRule("keep_inventory", &WorldGameRules::keepInventory);
-  addBoolRule("global_sound_events", &WorldGameRules::globalSoundEvents);
-
-  const auto addIntRule = [&](const char *name, int WorldGameRules::*rulesField,
-                              int minVal, int maxVal, int fallback,
-                              std::initializer_list<const char *> sugs) {
-    Node &node = literal(rule, name);
-    node.executes = [name, rulesField, fallback](const Context &context,
-                                                 Source &source, const auto &) {
-      int cur = fallback;
-      if (context.gameRules)
-        cur = context.gameRules->*rulesField;
-      else if (context.world)
-        cur = context.world->rules.*rulesField;
-      source.success("commands.gamerule.query", {name, std::to_string(cur)});
-      return cur;
-    };
-    Node &valNode =
-        argument(node, "value", Node::ArgumentKind::Float, minVal, maxVal);
-    for (const char *s : sugs)
-      valNode.suggestions.emplace_back(s);
-    valNode.executes = [name, rulesField, minVal, maxVal](const Context &context,
-                                                          Source &source,
-                                                          const auto &values) {
-      const int val =
-          std::clamp(static_cast<int>(values.at("value")), minVal, maxVal);
-      if (context.gameRules)
-        context.gameRules->*rulesField = val;
-      if (context.world)
-        context.world->rules.*rulesField = val;
-      if (context.gameRulesChanged)
-        context.gameRulesChanged();
-      source.success("commands.gamerule.set", {name, std::to_string(val)}, true);
-      return val;
-    };
-  };
-
-  addIntRule("random_tick_speed", &WorldGameRules::randomTickSpeed, 0, 4096, 3,
-             {"3", "0"});
-  addIntRule("max_snow_accumulation_height",
-             &WorldGameRules::maxSnowAccumulationHeight, 0, 8, 1,
-             {"1", "0", "8"});
-  addIntRule("players_nether_portal_default_delay",
-             &WorldGameRules::playersNetherPortalDefaultDelay, 0,
-             std::numeric_limits<int>::max(), 80, {"80", "0"});
-  addIntRule("players_nether_portal_creative_delay",
-             &WorldGameRules::playersNetherPortalCreativeDelay, 0,
-             std::numeric_limits<int>::max(), 0, {"0", "1"});
-}
-
-void registerGameModeCommand(Dispatcher &dispatcher) {
-  Node &gm = literal(dispatcher.root(), "gamemode");
-  gm.requirement = [](const Source &source) {
-    return source.permissionLevel >= 2;
-  };
-  const struct {
-    const char *name;
-    int mode;
-  } kModes[] = {
-      {"survival", 0},
-      {"creative", 1},
-      {"adventure", 2},
-      {"spectator", 3},
-  };
-  for (const auto &entry : kModes) {
-    Node &modeNode = literal(gm, entry.name);
-    modeNode.executes = [name = entry.name, mode = entry.mode](
-                            const Context &, Source &source, const auto &) {
-      if (!source.setGameMode) {
-        source.failure("commands.gamemode.failed");
-        return 0;
-      }
-      source.setGameMode(mode);
-      source.success("commands.gamemode.success.self",
-                     {std::string("gameMode.") + name}, true);
-      return 1;
-    };
-    Node &targetNode =
-        argument(modeNode, "target", Node::ArgumentKind::Players, 0);
-    targetNode.suggestions = {"@s", "@p", "@a"};
-    targetNode.executesWithStrings =
-        [name = entry.name, mode = entry.mode](const Context &context,
-                                               Source &source, const auto &,
-                                               const auto &strings) {
-          const std::string &target = strings.at("target");
-          if (target == "@s" ||
-              (!source.name.empty() && target == source.name)) {
-            if (source.setGameMode) {
-              source.setGameMode(mode);
-              source.success("commands.gamemode.success.self",
-                             {std::string("gameMode.") + name}, true);
-              return 1;
-            }
-          }
-          if (context.setPlayerGameMode) {
-            const int updated = context.setPlayerGameMode(target, mode);
-            if (updated > 0) {
-              source.success("commands.gamemode.success.other",
-                             {target, std::string("gameMode.") + name}, true);
-              return updated;
-            }
-          }
-          source.failure("argument.entity.notfound.player");
-          return 0;
-        };
-  }
-}
-
-void registerSummonCommand(Dispatcher &dispatcher) {
-  Node &summon = literal(dispatcher.root(), "summon");
-  summon.requirement = [](const Source &source) {
-    return source.permissionLevel >= 2;
-  };
-  Node &entity =
-      argument(summon, "entity", Node::ArgumentKind::Identifier, 0);
-  for (std::string_view entityId : registeredEntityFactoryIds())
-    entity.suggestions.emplace_back(entityId);
-  entity.executesWithStrings =
-      [](const Context &context, Source &source, const auto &,
-         const auto &strings) {
-        return summonAt(context, source, strings.at("entity"), source.position);
-      };
-  constexpr double kMinCoord = -30000000.0;
-  constexpr double kMaxCoord = 30000000.0;
-  Node &x = argument(entity, "x", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
-  Node &y = argument(x, "y", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
-  Node &z = argument(y, "z", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
-  z.executesWithStrings =
-      [](const Context &context, Source &source, const auto &values,
-         const auto &strings) {
-        return summonAt(context, source, strings.at("entity"),
-                        Vec3{values.at("x"), values.at("y"), values.at("z")});
-      };
-}
-
-namespace {
 enum class WeatherCmdKind { Clear, Rain, Thunder };
 
 int setWeatherCmd(const Context &context, Source &source, WeatherCmdKind kind,
@@ -1114,7 +804,8 @@ int setWeatherCmd(const Context &context, Source &source, WeatherCmdKind kind,
   }
   const auto sampleBetween = [&](int minInclusive, int maxInclusive) {
     if (target)
-      return minInclusive + target->random.nextInt(maxInclusive - minInclusive + 1);
+      return minInclusive +
+             target->random.nextInt(maxInclusive - minInclusive + 1);
     Random fallback;
     return minInclusive + fallback.nextInt(maxInclusive - minInclusive + 1);
   };
@@ -1154,44 +845,16 @@ int setWeatherCmd(const Context &context, Source &source, WeatherCmdKind kind,
   source.success(key, {}, true);
   return resolved;
 }
-} // namespace
 
-void registerWeatherCommand(Dispatcher &dispatcher) {
-  Node &weather = literal(dispatcher.root(), "weather");
-  weather.requirement = [](const Source &source) {
-    return source.permissionLevel >= 2;
-  };
-  const struct {
-    const char *name;
-    WeatherCmdKind kind;
-  } kModes[] = {
-      {"clear", WeatherCmdKind::Clear},
-      {"rain", WeatherCmdKind::Rain},
-      {"thunder", WeatherCmdKind::Thunder},
-  };
-  for (const auto &entry : kModes) {
-    Node &modeNode = literal(weather, entry.name);
-    modeNode.executes = [kind = entry.kind](const Context &context,
-                                            Source &source, const auto &) {
-      return setWeatherCmd(context, source, kind, -1);
-    };
-    Node &durNode = argument(modeNode, "duration", Node::ArgumentKind::Time, 1);
-    durNode.suggestions = {"1t", "1s", "1d"};
-    durNode.executes = [kind = entry.kind](const Context &context,
-                                           Source &source,
-                                           const auto &values) {
-      return setWeatherCmd(context, source, kind,
-                           static_cast<int>(values.at("duration")));
-    };
-  }
-}
-
-namespace {
+// ---------------------------------------------------------------------------
+// /loot helpers
+// ---------------------------------------------------------------------------
 
 std::vector<ItemStack> evaluateCommandLootTable(World &world,
                                                 std::string_view tableId,
                                                 Vec3 origin,
-                                                Entity *sourceEntity = nullptr) {
+                                                Entity *sourceEntity = nullptr,
+                                                const ItemStack *tool = nullptr) {
   const LootTable *table = world.lootTables().find(tableId);
   if (!table)
     return {};
@@ -1199,6 +862,7 @@ std::vector<ItemStack> evaluateCommandLootTable(World &world,
   params.world = &world;
   params.origin = origin;
   params.thisEntity = sourceEntity;
+  params.tool = tool;
   return table->getRandomItems(params);
 }
 
@@ -1234,26 +898,6 @@ bool distributeToContainerView(World &world, ResolvedContainerView &view,
   return changed;
 }
 
-std::string_view stripMinecraftPrefix(std::string_view id) {
-  if (id.starts_with("minecraft:"))
-    id.remove_prefix(10);
-  return id;
-}
-
-bool iequalsAscii(std::string_view a, std::string_view b) {
-  if (a.size() != b.size())
-    return false;
-  for (std::size_t i = 0; i < a.size(); ++i) {
-    const char ca =
-        (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
-    const char cb =
-        (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + 32) : b[i];
-    if (ca != cb)
-      return false;
-  }
-  return true;
-}
-
 int lootDropReport(Source &source, int droppedStacks) {
   if (droppedStacks == 1)
     source.success("commands.drop.success.single", {"1", "1"}, true);
@@ -1263,524 +907,1075 @@ int lootDropReport(Source &source, int droppedStacks) {
   return droppedStacks;
 }
 
-} // namespace
-
-void registerLootCommand(Dispatcher &dispatcher) {
-  // 源码对照 `net.minecraft.server.commands.LootCommand`：
-  // 支持 `/loot spawn <x> <y> <z> loot <table>`、
-  // `/loot spawn <x> <y> <z> mine <bx> <by> <bz> [<tool>]`、
-  // `/loot insert <x> <y> <z> loot <table>` 与 `/loot give <player> loot <table>`。
-  // TODO(LT-5): `/loot fish`、`/loot replace ...`、实体选择器 `@e/@p/@s` 与 `kill <target>`
-  // 暂未完整接入（命令解析器当前尚未支持 EntitySelectorArgument）。
-  Node &loot = literal(dispatcher.root(), "loot");
-  loot.requirement = [](const Source &source) {
-    return source.permissionLevel >= 2;
-  };
-  constexpr double kMinCoord = -30000000.0;
-  constexpr double kMaxCoord = 30000000.0;
-
-  // /loot spawn <x> <y> <z> (loot <table> | mine <bx> <by> <bz> [<tool>])
-  {
-    Node &spawn = literal(loot, "spawn");
-    Node &sx = argument(spawn, "x", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
-    Node &sy = argument(sx, "y", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
-    Node &sz = argument(sy, "z", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
-
-    Node &spawnLoot = literal(sz, "loot");
-    Node &tableArg =
-        argument(spawnLoot, "loot_table", Node::ArgumentKind::Identifier, 0);
-    tableArg.executesWithStrings =
-        [](const Context &context, Source &source, const auto &values,
-           const auto &strings) {
-          World *target = context.world ? context.world : source.world;
-          if (!target) {
-            source.failure("commands.loot.failed");
-            return 0;
-          }
-          const Vec3 pos{values.at("x"), values.at("y"), values.at("z")};
-          const auto drops = evaluateCommandLootTable(
-              *target, strings.at("loot_table"), pos);
-          int count = 0;
-          for (const auto &drop : drops) {
-            if (!drop.empty()) {
-              target->spawnItemAt(pos, drop);
-              ++count;
-            }
-          }
-          return lootDropReport(source, count);
-        };
-
-    Node &spawnMine = literal(sz, "mine");
-    Node &bx = argument(spawnMine, "bx", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
-    Node &by = argument(bx, "by", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
-    Node &bz = argument(by, "bz", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
-    auto runMine = [](const Context &context, Source &source, const auto &values,
-                      std::optional<std::string_view> toolId) {
-      World *target = context.world ? context.world : source.world;
-      if (!target) {
-        source.failure("commands.loot.failed");
-        return 0;
-      }
-      const Vec3 dropPos{values.at("x"), values.at("y"), values.at("z")};
-      const Pos blockPos{static_cast<int>(std::floor(values.at("bx"))),
-                         static_cast<int>(std::floor(values.at("by"))),
-                         static_cast<int>(std::floor(values.at("bz")))};
-      const BlockState state = target->getBlock(blockPos);
-      if (state.isAir())
-        return lootDropReport(source, 0);
-      ItemStack tool = toolId ? itemStack(std::string(*toolId), 1) : ItemStack{};
-      BlockLootOptions opts;
-      opts.tool = &tool;
-      const auto drops = target->evaluateBlockLoot(blockPos, state, opts);
-      int count = 0;
-      for (const auto &drop : drops) {
-        if (!drop.empty()) {
-          target->spawnItemAt(dropPos, drop);
-          ++count;
-        }
-      }
-      return lootDropReport(source, count);
-    };
-    bz.executesWithStrings =
-        [runMine](const Context &context, Source &source, const auto &values,
-                  const auto &) {
-          return runMine(context, source, values, std::nullopt);
-        };
-    Node &toolArg =
-        argument(bz, "tool", Node::ArgumentKind::Identifier, 0);
-    toolArg.executesWithStrings =
-        [runMine](const Context &context, Source &source, const auto &values,
-                  const auto &strings) {
-          return runMine(context, source, values, strings.at("tool"));
-        };
+std::optional<int> parseContainerSlot(std::string_view token) {
+  if (token.starts_with("container."))
+    token.remove_prefix(10);
+  if (token.empty())
+    return std::nullopt;
+  int slot = -1;
+  const auto res =
+      std::from_chars(token.data(), token.data() + token.size(), slot);
+  if (res.ec != std::errc{} || res.ptr != token.data() + token.size() ||
+      slot < 0) {
+    return std::nullopt;
   }
-
-  // /loot insert <x> <y> <z> loot <table>
-  {
-    Node &insert = literal(loot, "insert");
-    Node &ix = argument(insert, "x", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
-    Node &iy = argument(ix, "y", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
-    Node &iz = argument(iy, "z", Node::ArgumentKind::Float, kMinCoord, kMaxCoord);
-    Node &insertLoot = literal(iz, "loot");
-    Node &tableArg =
-        argument(insertLoot, "loot_table", Node::ArgumentKind::Identifier, 0);
-    tableArg.executesWithStrings =
-        [](const Context &context, Source &source, const auto &values,
-           const auto &strings) {
-          World *target = context.world ? context.world : source.world;
-          if (!target) {
-            source.failure("commands.loot.failed");
-            return 0;
-          }
-          const Pos blockPos{static_cast<int>(std::floor(values.at("x"))),
-                             static_cast<int>(std::floor(values.at("y"))),
-                             static_cast<int>(std::floor(values.at("z")))};
-          ResolvedContainerView view =
-              resolveContainerView(*target, blockPos, true, true, nullptr);
-          if (!view.valid()) {
-            source.failure("commands.item.target.not_a_container");
-            return 0;
-          }
-          const Vec3 origin{static_cast<double>(blockPos.x) + 0.5,
-                            static_cast<double>(blockPos.y) + 0.5,
-                            static_cast<double>(blockPos.z) + 0.5};
-          const auto drops = evaluateCommandLootTable(
-              *target, strings.at("loot_table"), origin);
-          int inserted = 0;
-          for (const auto &drop : drops) {
-            if (distributeToContainerView(*target, view, drop))
-              ++inserted;
-          }
-          return lootDropReport(source, inserted);
-        };
-  }
-
-  // /loot give <player> loot <table>
-  {
-    Node &give = literal(loot, "give");
-    Node &playerArg =
-        argument(give, "player", Node::ArgumentKind::Identifier, 0);
-    Node &giveLoot = literal(playerArg, "loot");
-    Node &tableArg =
-        argument(giveLoot, "loot_table", Node::ArgumentKind::Identifier, 0);
-    tableArg.executesWithStrings =
-        [](const Context &context, Source &source, const auto &,
-           const auto &strings) {
-          World *target = context.world ? context.world : source.world;
-          if (!target) {
-            source.failure("commands.loot.failed");
-            return 0;
-          }
-          const std::string_view wanted =
-              stripMinecraftPrefix(strings.at("player"));
-          ServerPlayer *matched = nullptr;
-          for (Entity *e : target->players()) {
-            auto *sp = dynamic_cast<ServerPlayer *>(e);
-            if (sp && iequalsAscii(sp->username, wanted)) {
-              matched = sp;
-              break;
-            }
-          }
-          if (!matched) {
-            source.failure("argument.entity.notfound.player");
-            return 0;
-          }
-          const auto drops = evaluateCommandLootTable(
-              *target, strings.at("loot_table"), matched->position, matched);
-          int count = 0;
-          for (const auto &drop : drops) {
-            if (drop.empty())
-              continue;
-            int picked = 0;
-            if (matched->onItemPickup)
-              picked = matched->onItemPickup(drop);
-            if (picked < drop.count) {
-              ItemStack rem = drop;
-              rem.count -= picked;
-              target->spawnItemAt(matched->position, rem);
-            }
-            ++count;
-          }
-          return lootDropReport(source, count);
-        };
-  }
+  return slot;
 }
 
-void registerEnchantCommand(Dispatcher &dispatcher) {
-  // 源码对照 `net.minecraft.server.commands.EnchantCommand`：
-  // `/enchant <player> <enchantment> [<level>]`。
-  Node &enchant = literal(dispatcher.root(), "enchant");
-  enchant.requirement = [](const Source &source) {
-    return source.permissionLevel >= 2;
-  };
-  Node &playerArg =
-      argument(enchant, "player", Node::ArgumentKind::Identifier, 0);
-  Node &enchArg =
-      argument(playerArg, "enchantment", Node::ArgumentKind::Resource, 0);
-  enchArg.resourceRegistry = "minecraft:enchantment";
-  for (const auto &spec : allEnchantments()) {
-    enchArg.resourceValues.emplace(std::string(spec.id), spec.registryId);
+std::optional<EquipmentSlot> parseEntityEquipmentSlot(std::string_view token) {
+  if (token == "weapon.mainhand" || token == "mainhand" || token == "weapon")
+    return EquipmentSlot::MainHand;
+  if (token == "weapon.offhand" || token == "offhand")
+    return EquipmentSlot::OffHand;
+  if (token == "armor.feet" || token == "feet")
+    return EquipmentSlot::Feet;
+  if (token == "armor.legs" || token == "legs")
+    return EquipmentSlot::Legs;
+  if (token == "armor.chest" || token == "chest")
+    return EquipmentSlot::Chest;
+  if (token == "armor.head" || token == "head")
+    return EquipmentSlot::Head;
+  if (token == "armor.body" || token == "body")
+    return EquipmentSlot::Body;
+  if (token == "saddle")
+    return EquipmentSlot::Saddle;
+  return std::nullopt;
+}
+
+enum class LootTargetKind {
+  Spawn,
+  Insert,
+  Give,
+  ReplaceBlock,
+  ReplaceEntity,
+};
+
+enum class LootSourceKind {
+  LootTable,
+  Mine,
+  Kill,
+  Fish,
+};
+
+enum class LootToolMode {
+  None,
+  ExplicitItem,
+  MainHand,
+  OffHand,
+};
+
+std::optional<ItemStack> resolveSourceHandTool(Source &source,
+                                               EquipmentSlot slot) {
+  if (!source.entity) {
+    source.failure("commands.drop.no_held_items", {source.name});
+    return std::nullopt;
+  }
+  auto *living = dynamic_cast<LivingEntity *>(source.entity);
+  if (!living) {
+    source.failure("commands.drop.no_held_items",
+                   {entityDisplayName(*source.entity)});
+    return std::nullopt;
+  }
+  return living->getItemBySlot(slot);
+}
+
+std::optional<std::vector<ItemStack>>
+evaluateLootSource(const Context &context, Source &source,
+                   const CommandContext &cmd, World &world,
+                   LootSourceKind srcKind, LootToolMode toolMode) {
+  ItemStack tool;
+  if (toolMode == LootToolMode::ExplicitItem) {
+    tool = cmd.getItem("tool").createStack(1);
+  } else if (toolMode == LootToolMode::MainHand) {
+    auto hand = resolveSourceHandTool(source, EquipmentSlot::MainHand);
+    if (!hand)
+      return std::nullopt;
+    tool = *hand;
+  } else if (toolMode == LootToolMode::OffHand) {
+    auto hand = resolveSourceHandTool(source, EquipmentSlot::OffHand);
+    if (!hand)
+      return std::nullopt;
+    tool = *hand;
   }
 
-  auto runEnchant = [](const Context &context, Source &source,
-                       const std::map<std::string, double> &values,
-                       const std::map<std::string, std::string> &strings,
-                       std::optional<double> explicitLevel) -> int {
-    World *targetWorld = context.world ? context.world : source.world;
-    if (!targetWorld) {
-      source.failure("commands.enchant.failed");
-      return 0;
-    }
-    const int regId = static_cast<int>(values.at("enchantment"));
-    const auto specs = allEnchantments();
-    const EnchantmentSpec *spec = nullptr;
-    for (const auto &candidate : specs) {
-      if (candidate.registryId == regId) {
-        spec = &candidate;
-        break;
-      }
-    }
-    if (!spec) {
-      source.failure("commands.enchant.failed");
-      return 0;
-    }
-    int level = 1;
-    if (explicitLevel) {
-      const double raw = *explicitLevel;
-      const double floored = std::floor(raw);
-      if (!std::isfinite(raw) || raw != floored || raw < 0.0 ||
-          raw > 2147483647.0) {
-        source.failure("commands.enchant.failed");
-        return 0;
-      }
-      level = static_cast<int>(floored);
-    }
-    if (level > spec->maxLevel) {
-      source.failure("commands.enchant.failed.level",
-                     {std::to_string(level), std::to_string(spec->maxLevel)});
-      return 0;
-    }
-    if (level < 1) {
-      source.failure("commands.enchant.failed");
-      return 0;
-    }
+  switch (srcKind) {
+  case LootSourceKind::LootTable:
+    return evaluateCommandLootTable(world, cmd.getString("loot_table"),
+                                    source.position, source.entity);
 
-    const std::string_view wanted = stripMinecraftPrefix(strings.at("player"));
-    ServerPlayer *matched = nullptr;
-    for (Entity *e : targetWorld->players()) {
-      auto *sp = dynamic_cast<ServerPlayer *>(e);
-      if (sp && iequalsAscii(sp->username, wanted)) {
-        matched = sp;
-        break;
+  case LootSourceKind::Fish: {
+    const Pos pos = cmd.getCoords("pos").resolveBlockPos(source);
+    const Vec3 origin{static_cast<double>(pos.x) + 0.5,
+                      static_cast<double>(pos.y) + 0.5,
+                      static_cast<double>(pos.z) + 0.5};
+    return evaluateCommandLootTable(world, cmd.getString("loot_table"), origin,
+                                    source.entity, &tool);
+  }
+
+  case LootSourceKind::Mine: {
+    const Pos blockPos = cmd.getCoords("pos").resolveBlockPos(source);
+    const BlockState state = world.getBlock(blockPos);
+    if (state.isAir())
+      return std::vector<ItemStack>{};
+    BlockLootOptions opts;
+    opts.tool = &tool;
+    return world.evaluateBlockLoot(blockPos, state, opts);
+  }
+
+  case LootSourceKind::Kill: {
+    CommandSyntaxError err;
+    Entity *victim = cmd.getSelector("target").findSingleEntity(context, source,
+                                                                &err);
+    if (!victim) {
+      source.failure(err.key.empty() ? "argument.entity.notfound.entity"
+                                     : err.key);
+      return std::nullopt;
+    }
+    auto *living = dynamic_cast<LivingEntity *>(victim);
+    if (!living) {
+      source.failure("commands.drop.no_loot_table.entity",
+                     {entityDisplayName(*victim)});
+      return std::nullopt;
+    }
+    const std::string tableId = living->getLootTableId();
+    if (tableId.empty()) {
+      source.failure("commands.drop.no_loot_table.entity",
+                     {entityDisplayName(*victim)});
+      return std::nullopt;
+    }
+    return evaluateCommandLootTable(world, tableId, source.position, victim);
+  }
+  }
+  return std::vector<ItemStack>{};
+}
+
+int applyLootTarget(const Context &context, Source &source,
+                    const CommandContext &cmd, LootTargetKind targetKind,
+                    LootSourceKind srcKind, LootToolMode toolMode) {
+  World *world = resolveWorld(context, source);
+  if (!world) {
+    source.failure("commands.loot.failed");
+    return 0;
+  }
+
+  // Validate target preconditions before evaluating loot where appropriate.
+  switch (targetKind) {
+  case LootTargetKind::Spawn: {
+    const Vec3 dropPos = cmd.getCoords("targetPos").resolve(source);
+    auto drops =
+        evaluateLootSource(context, source, cmd, *world, srcKind, toolMode);
+    if (!drops)
+      return 0;
+    int count = 0;
+    for (const auto &drop : *drops) {
+      if (!drop.empty()) {
+        world->spawnItemAt(dropPos, drop);
+        ++count;
       }
     }
-    if (!matched) {
+    return lootDropReport(source, count);
+  }
+
+  case LootTargetKind::Insert: {
+    const Pos blockPos = cmd.getCoords("targetPos").resolveBlockPos(source);
+    ResolvedContainerView view =
+        resolveContainerView(*world, blockPos, true, true, nullptr);
+    if (!view.valid()) {
+      source.failure("commands.item.target.not_a_container");
+      return 0;
+    }
+    auto drops =
+        evaluateLootSource(context, source, cmd, *world, srcKind, toolMode);
+    if (!drops)
+      return 0;
+    int inserted = 0;
+    for (const auto &drop : *drops) {
+      if (distributeToContainerView(*world, view, drop))
+        ++inserted;
+    }
+    return lootDropReport(source, inserted);
+  }
+
+  case LootTargetKind::Give: {
+    const std::vector<ServerPlayer *> players =
+        cmd.getSelector("players").findPlayers(context, source);
+    if (players.empty()) {
       source.failure("argument.entity.notfound.player");
       return 0;
     }
-
-    ItemStack held = matched->getItemBySlot(EquipmentSlot::MainHand);
-    if (held.empty()) {
-      source.failure("commands.enchant.failed.itemless", {matched->username});
+    auto drops =
+        evaluateLootSource(context, source, cmd, *world, srcKind, toolMode);
+    if (!drops)
       return 0;
+    int count = 0;
+    for (ServerPlayer *sp : players) {
+      for (const auto &drop : *drops) {
+        if (drop.empty())
+          continue;
+        int picked = 0;
+        if (sp->onItemPickup)
+          picked = sp->onItemPickup(drop);
+        if (picked < drop.count) {
+          ItemStack rem = drop;
+          rem.count -= picked;
+          world->spawnItemAt(sp->position, rem);
+        }
+        ++count;
+      }
+    }
+    return lootDropReport(source, count);
+  }
+
+  case LootTargetKind::ReplaceBlock: {
+    const Pos blockPos = cmd.getCoords("targetPos").resolveBlockPos(source);
+    ResolvedContainerView view =
+        resolveContainerView(*world, blockPos, true, true, nullptr);
+    if (!view.valid()) {
+      source.failure("commands.item.target.not_a_container");
+      return 0;
+    }
+    const auto startSlot = parseContainerSlot(cmd.getString("slot"));
+    if (!startSlot || *startSlot >= view.size()) {
+      source.failure("commands.item.target.no_such_slot",
+                     {cmd.getString("slot")});
+      return 0;
+    }
+    auto drops =
+        evaluateLootSource(context, source, cmd, *world, srcKind, toolMode);
+    if (!drops)
+      return 0;
+    const int slotCount = cmd.has("count") ? cmd.getInt("count")
+                                           : static_cast<int>(drops->size());
+    int replaced = 0;
+    for (int i = 0; i < slotCount && (*startSlot + i) < view.size(); ++i) {
+      const ItemStack toSet =
+          static_cast<std::size_t>(i) < drops->size()
+              ? (*drops)[static_cast<std::size_t>(i)]
+              : ItemStack{};
+      view.setItem(*world, *startSlot + i, toSet);
+      ++replaced;
+    }
+    if (replaced > 0)
+      view.setChanged(*world);
+    return lootDropReport(source, replaced);
+  }
+
+  case LootTargetKind::ReplaceEntity: {
+    const std::vector<Entity *> entities =
+        cmd.getSelector("entities").findEntities(context, source);
+    if (entities.empty()) {
+      source.failure("argument.entity.notfound.entity");
+      return 0;
+    }
+    const auto eqSlot = parseEntityEquipmentSlot(cmd.getString("slot"));
+    if (!eqSlot) {
+      source.failure("commands.item.target.no_such_slot",
+                     {cmd.getString("slot")});
+      return 0;
+    }
+    auto drops =
+        evaluateLootSource(context, source, cmd, *world, srcKind, toolMode);
+    if (!drops)
+      return 0;
+    const int slotCount = cmd.has("count") ? cmd.getInt("count")
+                                           : static_cast<int>(drops->size());
+    int replaced = 0;
+    if (slotCount >= 1) {
+      const ItemStack toSet = drops->empty() ? ItemStack{} : drops->front();
+      for (Entity *ent : entities) {
+        if (auto *living = dynamic_cast<LivingEntity *>(ent)) {
+          living->setItemSlot(*eqSlot, toSet);
+          ++replaced;
+        }
+      }
+    }
+    return lootDropReport(source, replaced);
+  }
+  }
+  return 0;
+}
+
+template <class Builder>
+Builder attachLootSources(Builder builder, LootTargetKind targetKind) {
+  auto makeExec = [targetKind](LootSourceKind srcKind, LootToolMode toolMode) {
+    return [targetKind, srcKind, toolMode](const Context &ctx, Source &src,
+                                           const CommandContext &cmd) {
+      return applyLootTarget(ctx, src, cmd, targetKind, srcKind, toolMode);
+    };
+  };
+
+  builder.then(
+      literal("loot").then(
+          argument("loot_table", Node::ArgumentKind::Resource)
+              .registry("minecraft:loot_table")
+              .executes(makeExec(LootSourceKind::LootTable,
+                                 LootToolMode::None))));
+
+  builder.then(
+      literal("mine").then(
+          argument("pos", Node::ArgumentKind::BlockPos)
+              .executes(makeExec(LootSourceKind::Mine, LootToolMode::None))
+              .then(argument("tool", Node::ArgumentKind::ItemStack)
+                        .executes(makeExec(LootSourceKind::Mine,
+                                           LootToolMode::ExplicitItem)))
+              .then(literal("mainhand")
+                        .executes(makeExec(LootSourceKind::Mine,
+                                           LootToolMode::MainHand)))
+              .then(literal("offhand")
+                        .executes(makeExec(LootSourceKind::Mine,
+                                           LootToolMode::OffHand)))));
+
+  builder.then(
+      literal("kill").then(
+          argument("target", Node::ArgumentKind::EntitySingle)
+              .executes(makeExec(LootSourceKind::Kill, LootToolMode::None))));
+
+  builder.then(
+      literal("fish").then(
+          argument("loot_table", Node::ArgumentKind::Resource)
+              .registry("minecraft:loot_table")
+              .then(argument("pos", Node::ArgumentKind::BlockPos)
+                        .executes(makeExec(LootSourceKind::Fish,
+                                           LootToolMode::None))
+                        .then(argument("tool", Node::ArgumentKind::ItemStack)
+                                  .executes(makeExec(LootSourceKind::Fish,
+                                                     LootToolMode::ExplicitItem)))
+                        .then(literal("mainhand")
+                                  .executes(makeExec(LootSourceKind::Fish,
+                                                     LootToolMode::MainHand)))
+                        .then(literal("offhand")
+                                  .executes(makeExec(LootSourceKind::Fish,
+                                                     LootToolMode::OffHand))))));
+
+  return builder;
+}
+
+// ---------------------------------------------------------------------------
+// /enchant helpers
+// ---------------------------------------------------------------------------
+
+std::map<std::string, int> enchantmentRegistryValues() {
+  std::map<std::string, int> values;
+  for (const auto &spec : allEnchantments())
+    values.emplace(std::string(spec.id), spec.registryId);
+  return values;
+}
+
+int runEnchant(const Context &context, Source &source,
+               const CommandContext &cmd, int level) {
+  World *targetWorld = resolveWorld(context, source);
+  if (!targetWorld) {
+    source.failure("commands.enchant.failed");
+    return 0;
+  }
+
+  const EnchantmentSpec *spec =
+      findEnchantmentSpec(cmd.getString("enchantment"));
+  if (!spec) {
+    source.failure("commands.enchant.failed");
+    return 0;
+  }
+  if (level > spec->maxLevel) {
+    source.failure("commands.enchant.failed.level",
+                   {std::to_string(level), std::to_string(spec->maxLevel)});
+    return 0;
+  }
+  if (level < 1) {
+    source.failure("commands.enchant.failed");
+    return 0;
+  }
+
+  const EntitySelector &sel = cmd.getSelector("targets");
+  const std::vector<Entity *> targets = sel.findEntities(context, source);
+  if (targets.empty()) {
+    source.failure(sel.playersOnlyType || sel.playerName
+                       ? "argument.entity.notfound.player"
+                       : "argument.entity.notfound.entity");
+    return 0;
+  }
+
+  int success = 0;
+  for (Entity *entity : targets) {
+    auto *living = dynamic_cast<LivingEntity *>(entity);
+    if (!living) {
+      if (targets.size() == 1) {
+        source.failure("commands.enchant.failed.entity",
+                       {entityDisplayName(*entity)});
+        return 0;
+      }
+      continue;
+    }
+    ItemStack held = living->getItemBySlot(EquipmentSlot::MainHand);
+    if (held.empty()) {
+      if (targets.size() == 1) {
+        source.failure("commands.enchant.failed.itemless",
+                       {entityDisplayName(*living)});
+        return 0;
+      }
+      continue;
     }
     if (!enchantmentCanApplyToItem(*spec, held, false) ||
         !enchantmentCompatibleWithExisting(held, spec->id)) {
-      source.failure("commands.enchant.failed.incompatible",
-                     {std::string(held.id())});
-      return 0;
+      if (targets.size() == 1) {
+        source.failure("commands.enchant.failed.incompatible",
+                       {std::string(held.id())});
+        return 0;
+      }
+      continue;
     }
     ItemComponentData data =
         held.components ? *held.components : ItemComponentData{};
     data.enchantments[std::string(spec->id)] = level;
     held = withItemComponents(std::move(held), std::move(data));
-    matched->setItemSlot(EquipmentSlot::MainHand, std::move(held));
+    living->setItemSlot(EquipmentSlot::MainHand, std::move(held));
+    ++success;
+  }
 
-    source.success("commands.enchant.success.single",
-                   {std::string(spec->id), matched->username}, true);
-    return 1;
+  if (success == 0) {
+    source.failure("commands.enchant.failed");
+    return 0;
+  }
+  if (targets.size() == 1) {
+    source.success(
+        "commands.enchant.success.single",
+        {std::string(spec->id), entityDisplayName(*targets.front())}, true);
+  } else {
+    source.success("commands.enchant.success.multiple",
+                   {std::string(spec->id), std::to_string(targets.size())},
+                   true);
+  }
+  return success;
+}
+
+// ---------------------------------------------------------------------------
+// /effect helpers
+// ---------------------------------------------------------------------------
+
+std::map<std::string, int> mobEffectRegistryValues() {
+  std::map<std::string, int> values;
+  for (int i = 0; i < static_cast<int>(MobEffectId::Count); ++i) {
+    if (const auto id = mobEffectByRegistryId(i))
+      values.emplace(std::string(mobEffectDef(*id).name), i);
+  }
+  return values;
+}
+
+std::vector<Entity *> resolveEffectTargets(const Context &context,
+                                           Source &source,
+                                           const CommandContext &cmd) {
+  if (cmd.has("targets")) {
+    const EntitySelector &sel = cmd.getSelector("targets");
+    auto entities = sel.findEntities(context, source);
+    if (entities.empty()) {
+      source.failure(sel.playersOnlyType || sel.playerName
+                         ? "argument.entity.notfound.player"
+                         : "argument.entity.notfound.entity");
+    }
+    return entities;
+  }
+  if (source.entity)
+    return {source.entity};
+  if (ServerPlayer *sp =
+          findPlayerByName(resolveWorld(context, source), source.name))
+    return {sp};
+  source.failure("argument.entity.notfound.player");
+  return {};
+}
+
+int clearAllEffectsCmd(const Context &context, Source &source,
+                       const CommandContext &cmd) {
+  const auto targets = resolveEffectTargets(context, source, cmd);
+  if (targets.empty())
+    return 0;
+  int count = 0;
+  for (Entity *ent : targets) {
+    if (auto *living = dynamic_cast<LivingEntity *>(ent)) {
+      if (living->removeAllEffects())
+        ++count;
+    }
+  }
+  if (count == 0) {
+    source.failure("commands.effect.clear.everything.failed");
+    return 0;
+  }
+  if (targets.size() == 1) {
+    source.success("commands.effect.clear.everything.success.single",
+                   {entityDisplayName(*targets.front())}, true);
+  } else {
+    source.success("commands.effect.clear.everything.success.multiple",
+                   {std::to_string(targets.size())}, true);
+  }
+  return count;
+}
+
+int clearSpecificEffectCmd(const Context &context, Source &source,
+                           const CommandContext &cmd) {
+  const auto targets = resolveEffectTargets(context, source, cmd);
+  if (targets.empty())
+    return 0;
+  const auto id = mobEffectIdFromName(cmd.getString("effect"));
+  if (!id) {
+    source.failure("commands.effect.clear.specific.failed");
+    return 0;
+  }
+  int count = 0;
+  for (Entity *ent : targets) {
+    if (auto *living = dynamic_cast<LivingEntity *>(ent)) {
+      if (living->removeEffect(*id))
+        ++count;
+    }
+  }
+  if (count == 0) {
+    source.failure("commands.effect.clear.specific.failed");
+    return 0;
+  }
+  const std::string effectName(mobEffectDef(*id).name);
+  if (targets.size() == 1) {
+    source.success("commands.effect.clear.specific.success.single",
+                   {effectName, entityDisplayName(*targets.front())}, true);
+  } else {
+    source.success("commands.effect.clear.specific.success.multiple",
+                   {effectName, std::to_string(targets.size())}, true);
+  }
+  return count;
+}
+
+int giveEffectCmd(const Context &context, Source &source,
+                  const CommandContext &cmd, bool infinite) {
+  const auto targets = resolveEffectTargets(context, source, cmd);
+  if (targets.empty())
+    return 0;
+  const auto id = mobEffectIdFromName(cmd.getString("effect"));
+  if (!id) {
+    source.failure("commands.effect.give.failed");
+    return 0;
+  }
+
+  int duration = 0;
+  if (infinite) {
+    duration = MobEffectInstance::kInfiniteDuration;
+  } else if (cmd.has("seconds")) {
+    const int sec = cmd.getInt("seconds");
+    duration = mobEffectDef(*id).instantaneous ? sec : sec * 20;
+  } else {
+    duration = mobEffectDef(*id).instantaneous ? 1 : 600;
+  }
+
+  const int amplifier = cmd.has("amplifier") ? cmd.getInt("amplifier") : 0;
+  const bool visible =
+      cmd.has("hideParticles") ? !cmd.getBool("hideParticles") : true;
+
+  int count = 0;
+  for (Entity *ent : targets) {
+    if (auto *living = dynamic_cast<LivingEntity *>(ent)) {
+      MobEffectInstance inst{*id, duration, amplifier, false, visible, true};
+      if (living->addEffect(std::move(inst)))
+        ++count;
+    }
+  }
+  if (count == 0) {
+    source.failure("commands.effect.give.failed");
+    return 0;
+  }
+
+  const std::string effectName(mobEffectDef(*id).name);
+  const std::string durText = std::to_string(
+      duration == MobEffectInstance::kInfiniteDuration ? -1 : duration / 20);
+  if (targets.size() == 1) {
+    source.success(
+        "commands.effect.give.success.single",
+        {effectName, entityDisplayName(*targets.front()), durText}, true);
+  } else {
+    source.success("commands.effect.give.success.multiple",
+                   {effectName, std::to_string(targets.size()), durText}, true);
+  }
+  return count;
+}
+
+template <class Builder>
+Builder attachEffectDurationTail(Builder parent, bool isInfinite) {
+  auto exec = [isInfinite](const Context &ctx, Source &src,
+                           const CommandContext &cmd) {
+    return giveEffectCmd(ctx, src, cmd, isInfinite);
+  };
+  parent.executes(exec).then(
+      argument("amplifier", Node::ArgumentKind::Integer)
+          .bounds(0, 255)
+          .suggests({"0", "1", "2"})
+          .executes(exec)
+          .then(argument("hideParticles", Node::ArgumentKind::Bool)
+                    .executes(exec)));
+  return parent;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Core 10 Command Registrations (Stage 1 Brigadier Fluent Builder API)
+// ---------------------------------------------------------------------------
+
+void registerTickCommand(Dispatcher &dispatcher) {
+  dispatcher.registerCommand(
+      literal("tick")
+          // Commands.hasPermission(Commands.LEVEL_ADMINS).
+          .requiresPermission(3)
+          .then(literal("query").executes(
+              [](const Context &ctx, Source &src, const CommandContext &) {
+                return tickQuery(ctx, src);
+              }))
+          .then(literal("rate").then(
+              argument("rate", Node::ArgumentKind::Float)
+                  .bounds(1.0, 10000.0)
+                  .suggests({"20"})
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &cmd) {
+                    return setTickingRate(ctx, src, cmd.getFloat("rate"));
+                  })))
+          .then(literal("step")
+                    .executes([](const Context &ctx, Source &src,
+                                 const CommandContext &) {
+                      return step(ctx, src, 1);
+                    })
+                    .then(literal("stop").executes(
+                        [](const Context &ctx, Source &src,
+                           const CommandContext &) {
+                          return stopStepping(ctx, src);
+                        }))
+                    .then(argument("time", Node::ArgumentKind::Time)
+                              .min(1)
+                              .suggests({"1t", "1s"})
+                              .executes([](const Context &ctx, Source &src,
+                                           const CommandContext &cmd) {
+                                return step(ctx, src, cmd.getInt("time"));
+                              })))
+          .then(literal("sprint")
+                    .then(literal("stop").executes(
+                        [](const Context &ctx, Source &src,
+                           const CommandContext &) {
+                          return stopSprinting(ctx, src);
+                        }))
+                    .then(argument("time", Node::ArgumentKind::Time)
+                              .min(1)
+                              .suggests({"60s", "1d", "3d"})
+                              .executes([](const Context &ctx, Source &src,
+                                           const CommandContext &cmd) {
+                                return sprint(ctx, src, cmd.getInt("time"));
+                              })))
+          .then(literal("unfreeze")
+                    .executes([](const Context &ctx, Source &src,
+                                 const CommandContext &) {
+                      return setFreeze(ctx, src, false);
+                    }))
+          .then(literal("freeze").executes([](const Context &ctx, Source &src,
+                                              const CommandContext &) {
+            return setFreeze(ctx, src, true);
+          })));
+}
+
+void registerTimeCommand(Dispatcher &dispatcher) {
+  // Commands.hasPermission(Commands.LEVEL_GAMEMASTERS).
+  LiteralBuilder time = literal("time").requiresPermission(2);
+  addClockActions(time);
+  time.then(literal("query").then(literal("gametime").executes(
+      [](const Context &ctx, Source &src, const CommandContext &) {
+        return timeQueryGameTime(ctx, src);
+      })));
+
+  ArgumentBuilder clock =
+      argument("clock", Node::ArgumentKind::Resource)
+          .registry("minecraft:world_clock",
+                    {{"minecraft:overworld", 0}, {"minecraft:the_end", 1}})
+          .suggests({"minecraft:overworld", "minecraft:the_end"});
+  addClockActions(clock);
+  time.then(literal("of").then(std::move(clock)));
+
+  dispatcher.registerCommand(std::move(time));
+}
+
+void registerDifficultyCommand(Dispatcher &dispatcher) {
+  LiteralBuilder diff =
+      literal("difficulty")
+          .requiresPermission(2)
+          .executes([](const Context &ctx, Source &src,
+                       const CommandContext &) {
+            World *w = resolveWorld(ctx, src);
+            if (!w) {
+              src.failure("commands.difficulty.failure");
+              return 0;
+            }
+            const Difficulty d = w->difficulty;
+            src.success("commands.difficulty.query", {difficultyKey(d)});
+            return static_cast<int>(d);
+          });
+
+  constexpr struct {
+    const char *name;
+    Difficulty value;
+  } kDiffs[] = {
+      {"peaceful", Difficulty::Peaceful},
+      {"easy", Difficulty::Easy},
+      {"normal", Difficulty::Normal},
+      {"hard", Difficulty::Hard},
+  };
+  for (const auto &entry : kDiffs) {
+    diff.then(literal(entry.name)
+                  .executes([val = entry.value](const Context &ctx, Source &src,
+                                                const CommandContext &) {
+                    return setDifficultyCmd(ctx, src, val);
+                  }));
+  }
+
+  dispatcher.registerCommand(std::move(diff));
+}
+
+void registerGameRuleCommand(Dispatcher &dispatcher) {
+  LiteralBuilder rule = literal("gamerule").requiresPermission(2);
+
+  const auto addBoolRule = [&](const char *name,
+                               bool WorldGameRules::*rulesField) {
+    rule.then(
+        literal(name)
+            .executes([name, rulesField](const Context &ctx, Source &src,
+                                         const CommandContext &) {
+              bool cur = true;
+              if (ctx.gameRules)
+                cur = ctx.gameRules->*rulesField;
+              else if (ctx.world)
+                cur = ctx.world->rules.*rulesField;
+              src.success("commands.gamerule.query",
+                          {name, cur ? "true" : "false"});
+              return cur ? 1 : 0;
+            })
+            .then(argument("value", Node::ArgumentKind::Bool)
+                      .executes([name, rulesField](const Context &ctx,
+                                                   Source &src,
+                                                   const CommandContext &cmd) {
+                        const bool bval = cmd.getBool("value");
+                        if (ctx.gameRules)
+                          ctx.gameRules->*rulesField = bval;
+                        if (ctx.world)
+                          ctx.world->rules.*rulesField = bval;
+                        if (ctx.gameRulesChanged)
+                          ctx.gameRulesChanged();
+                        src.success("commands.gamerule.set",
+                                    {name, bval ? "true" : "false"}, true);
+                        return bval ? 1 : 0;
+                      })));
   };
 
-  enchArg.executesWithStrings =
-      [runEnchant](const Context &context, Source &source,
-                   const auto &values, const auto &strings) {
-        return runEnchant(context, source, values, strings, std::nullopt);
-      };
+  addBoolRule("spawn_mobs", &WorldGameRules::spawnMobs);
+  addBoolRule("spawn_monsters", &WorldGameRules::spawnMonsters);
+  addBoolRule("spawn_patrols", &WorldGameRules::spawnPatrols);
+  addBoolRule("spawn_phantoms", &WorldGameRules::spawnPhantoms);
+  addBoolRule("spawn_wandering_traders",
+              &WorldGameRules::spawnWanderingTraders);
+  addBoolRule("advance_time", &WorldGameRules::advanceTime);
+  addBoolRule("advance_weather", &WorldGameRules::advanceWeather);
+  addBoolRule("tnt_explodes", &WorldGameRules::tntExplodes);
+  addBoolRule("water_source_conversion",
+              &WorldGameRules::waterSourceConversion);
+  addBoolRule("lava_source_conversion", &WorldGameRules::lavaSourceConversion);
+  addBoolRule("block_drops", &WorldGameRules::blockDrops);
+  addBoolRule("mob_drops", &WorldGameRules::mobDrops);
+  addBoolRule("block_explosion_drop_decay",
+              &WorldGameRules::blockExplosionDropDecay);
+  addBoolRule("keep_inventory", &WorldGameRules::keepInventory);
+  addBoolRule("global_sound_events", &WorldGameRules::globalSoundEvents);
 
-  Node &levelArg =
-      argument(enchArg, "level", Node::ArgumentKind::Float, 0.0, 255.0);
-  levelArg.suggestions = {"1", "2", "3", "4", "5"};
-  levelArg.executesWithStrings =
-      [runEnchant](const Context &context, Source &source,
-                   const auto &values, const auto &strings) {
-        return runEnchant(context, source, values, strings, values.at("level"));
-      };
+  const auto addIntRule = [&](const char *name, int WorldGameRules::*rulesField,
+                              int minVal, int maxVal, int fallback,
+                              std::vector<std::string> sugs) {
+    rule.then(
+        literal(name)
+            .executes([name, rulesField, fallback](const Context &ctx,
+                                                   Source &src,
+                                                   const CommandContext &) {
+              int cur = fallback;
+              if (ctx.gameRules)
+                cur = ctx.gameRules->*rulesField;
+              else if (ctx.world)
+                cur = ctx.world->rules.*rulesField;
+              src.success("commands.gamerule.query",
+                          {name, std::to_string(cur)});
+              return cur;
+            })
+            .then(argument("value", Node::ArgumentKind::Integer)
+                      .bounds(minVal, maxVal)
+                      .suggests(std::move(sugs))
+                      .executes([name, rulesField, minVal, maxVal](
+                                    const Context &ctx, Source &src,
+                                    const CommandContext &cmd) {
+                        const int val =
+                            std::clamp(cmd.getInt("value"), minVal, maxVal);
+                        if (ctx.gameRules)
+                          ctx.gameRules->*rulesField = val;
+                        if (ctx.world)
+                          ctx.world->rules.*rulesField = val;
+                        if (ctx.gameRulesChanged)
+                          ctx.gameRulesChanged();
+                        src.success("commands.gamerule.set",
+                                    {name, std::to_string(val)}, true);
+                        return val;
+                      })));
+  };
+
+  addIntRule("random_tick_speed", &WorldGameRules::randomTickSpeed, 0, 4096, 3,
+             {"3", "0"});
+  addIntRule("max_snow_accumulation_height",
+             &WorldGameRules::maxSnowAccumulationHeight, 0, 8, 1,
+             {"1", "0", "8"});
+  addIntRule("players_nether_portal_default_delay",
+             &WorldGameRules::playersNetherPortalDefaultDelay, 0,
+             std::numeric_limits<int>::max(), 80, {"80", "0"});
+  addIntRule("players_nether_portal_creative_delay",
+             &WorldGameRules::playersNetherPortalCreativeDelay, 0,
+             std::numeric_limits<int>::max(), 0, {"0", "1"});
+
+  dispatcher.registerCommand(std::move(rule));
+}
+
+void registerGameModeCommand(Dispatcher &dispatcher) {
+  dispatcher.registerCommand(
+      literal("gamemode")
+          .requiresPermission(2)
+          .then(argument("gamemode", Node::ArgumentKind::GameMode)
+                    .executes([](const Context &ctx, Source &src,
+                                 const CommandContext &cmd) {
+                      return setGameModeSelf(ctx, src,
+                                             cmd.getGameMode("gamemode"));
+                    })
+                    .then(argument("target", Node::ArgumentKind::Players)
+                              .executes([](const Context &ctx, Source &src,
+                                           const CommandContext &cmd) {
+                                return setGameModeTargets(ctx, src, cmd);
+                              }))));
+}
+
+void registerSummonCommand(Dispatcher &dispatcher) {
+  std::vector<std::string> entitySuggestions;
+  const auto &ids = registeredEntityFactoryIds();
+  entitySuggestions.reserve(ids.size());
+  for (std::string_view id : ids)
+    entitySuggestions.emplace_back(id);
+
+  dispatcher.registerCommand(
+      literal("summon")
+          .requiresPermission(2)
+          .then(
+              argument("entity", Node::ArgumentKind::Resource)
+                  .registry("minecraft:entity_type")
+                  .suggests(std::move(entitySuggestions))
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &cmd) {
+                    return summonAt(ctx, src, cmd.getString("entity"),
+                                    src.position, nullptr);
+                  })
+                  .then(argument("pos", Node::ArgumentKind::Vec3)
+                            .executes([](const Context &ctx, Source &src,
+                                         const CommandContext &cmd) {
+                              return summonAt(ctx, src, cmd.getString("entity"),
+                                              cmd.getCoords("pos").resolve(src),
+                                              nullptr);
+                            })
+                            .then(argument("nbt",
+                                           Node::ArgumentKind::NbtCompoundTag)
+                                      .executes([](const Context &ctx,
+                                                   Source &src,
+                                                   const CommandContext &cmd) {
+                                        return summonAt(
+                                            ctx, src, cmd.getString("entity"),
+                                            cmd.getCoords("pos").resolve(src),
+                                            &cmd.getNbt("nbt"));
+                                      })))));
+}
+
+void registerWeatherCommand(Dispatcher &dispatcher) {
+  LiteralBuilder weather = literal("weather").requiresPermission(2);
+
+  constexpr struct {
+    const char *name;
+    WeatherCmdKind kind;
+  } kModes[] = {
+      {"clear", WeatherCmdKind::Clear},
+      {"rain", WeatherCmdKind::Rain},
+      {"thunder", WeatherCmdKind::Thunder},
+  };
+  for (const auto &entry : kModes) {
+    weather.then(
+        literal(entry.name)
+            .executes([kind = entry.kind](const Context &ctx, Source &src,
+                                          const CommandContext &) {
+              return setWeatherCmd(ctx, src, kind, -1);
+            })
+            .then(argument("duration", Node::ArgumentKind::Time)
+                      .min(1)
+                      .suggests({"1t", "1s", "1d"})
+                      .executes([kind = entry.kind](const Context &ctx,
+                                                    Source &src,
+                                                    const CommandContext &cmd) {
+                        return setWeatherCmd(ctx, src, kind,
+                                             cmd.getInt("duration"));
+                      })));
+  }
+
+  dispatcher.registerCommand(std::move(weather));
+}
+
+void registerLootCommand(Dispatcher &dispatcher) {
+  LiteralBuilder loot = literal("loot").requiresPermission(2);
+
+  loot.then(literal("spawn").then(
+      attachLootSources(argument("targetPos", Node::ArgumentKind::Vec3),
+                        LootTargetKind::Spawn)));
+
+  loot.then(literal("insert").then(
+      attachLootSources(argument("targetPos", Node::ArgumentKind::BlockPos),
+                        LootTargetKind::Insert)));
+
+  loot.then(literal("give").then(
+      attachLootSources(argument("players", Node::ArgumentKind::Players),
+                        LootTargetKind::Give)));
+
+  loot.then(
+      literal("replace")
+          .then(
+              literal("block").then(
+                  argument("targetPos", Node::ArgumentKind::BlockPos)
+                      .then(
+                          attachLootSources(
+                              argument("slot", Node::ArgumentKind::StringWord),
+                              LootTargetKind::ReplaceBlock)
+                              .then(attachLootSources(
+                                  argument("count",
+                                           Node::ArgumentKind::Integer)
+                                      .min(0),
+                                  LootTargetKind::ReplaceBlock)))))
+          .then(
+              literal("entity").then(
+                  argument("entities", Node::ArgumentKind::Entities)
+                      .then(
+                          attachLootSources(
+                              argument("slot", Node::ArgumentKind::StringWord)
+                                  .suggests({"weapon.mainhand",
+                                             "weapon.offhand", "armor.head",
+                                             "armor.chest", "armor.legs",
+                                             "armor.feet", "armor.body",
+                                             "saddle"}),
+                              LootTargetKind::ReplaceEntity)
+                              .then(attachLootSources(
+                                  argument("count",
+                                           Node::ArgumentKind::Integer)
+                                      .min(0),
+                                  LootTargetKind::ReplaceEntity))))));
+
+  dispatcher.registerCommand(std::move(loot));
+}
+
+void registerEnchantCommand(Dispatcher &dispatcher) {
+  dispatcher.registerCommand(
+      literal("enchant")
+          .requiresPermission(2)
+          .then(argument("targets", Node::ArgumentKind::Entities)
+                    .then(argument("enchantment", Node::ArgumentKind::Resource)
+                              .registry("minecraft:enchantment",
+                                        enchantmentRegistryValues())
+                              .executes([](const Context &ctx, Source &src,
+                                           const CommandContext &cmd) {
+                                return runEnchant(ctx, src, cmd, 1);
+                              })
+                              .then(argument("level",
+                                             Node::ArgumentKind::Integer)
+                                        .min(0)
+                                        .suggests({"1", "2", "3", "4", "5"})
+                                        .executes([](const Context &ctx,
+                                                     Source &src,
+                                                     const CommandContext &cmd) {
+                                          return runEnchant(
+                                              ctx, src, cmd,
+                                              cmd.getInt("level"));
+                                        })))));
 }
 
 void registerEffectCommand(Dispatcher &dispatcher) {
-  // 源码对照 `net.minecraft.server.commands.EffectCommands`：
-  // `/effect give <player> <effect> [<seconds>|infinite] [<amplifier>] [<hideParticles>]`
-  // `/effect clear [<player>] [<effect>]`
-  Node &effectRoot = literal(dispatcher.root(), "effect");
-  effectRoot.requirement = [](const Source &source) {
-    return source.permissionLevel >= 2;
-  };
+  auto effectValues = mobEffectRegistryValues();
 
-  auto resolvePlayer = [](const Context &context, Source &source,
-                          std::string_view nameToken) -> ServerPlayer * {
-    World *targetWorld = context.world ? context.world : source.world;
-    if (!targetWorld || nameToken.empty())
-      return nullptr;
-    const std::string_view wanted = stripMinecraftPrefix(nameToken);
-    for (Entity *e : targetWorld->players()) {
-      auto *sp = dynamic_cast<ServerPlayer *>(e);
-      if (sp && iequalsAscii(sp->username, wanted))
-        return sp;
-    }
-    return nullptr;
-  };
+  LiteralBuilder clearNode =
+      literal("clear")
+          .executes([](const Context &ctx, Source &src,
+                       const CommandContext &cmd) {
+            return clearAllEffectsCmd(ctx, src, cmd);
+          })
+          .then(argument("targets", Node::ArgumentKind::Entities)
+                    .executes([](const Context &ctx, Source &src,
+                                 const CommandContext &cmd) {
+                      return clearAllEffectsCmd(ctx, src, cmd);
+                    })
+                    .then(argument("effect", Node::ArgumentKind::Resource)
+                              .registry("minecraft:mob_effect", effectValues)
+                              .executes([](const Context &ctx, Source &src,
+                                           const CommandContext &cmd) {
+                                return clearSpecificEffectCmd(ctx, src, cmd);
+                              })));
 
-  auto addEffectArg = [](Node &parent) -> Node & {
-    Node &effArg =
-        argument(parent, "effect", Node::ArgumentKind::Resource, 0);
-    effArg.resourceRegistry = "minecraft:mob_effect";
-    for (int i = 0; i < 40; ++i) {
-      if (const auto id = mobEffectByRegistryId(i))
-        effArg.resourceValues.emplace(std::string(mobEffectDef(*id).name), i);
-    }
-    return effArg;
-  };
+  LiteralBuilder giveNode = literal("give").then(
+      argument("targets", Node::ArgumentKind::Entities)
+          .then(argument("effect", Node::ArgumentKind::Resource)
+                    .registry("minecraft:mob_effect", std::move(effectValues))
+                    .executes([](const Context &ctx, Source &src,
+                                 const CommandContext &cmd) {
+                      return giveEffectCmd(ctx, src, cmd, false);
+                    })
+                    .then(attachEffectDurationTail(
+                        argument("seconds", Node::ArgumentKind::Integer)
+                            .bounds(1, 1000000)
+                            .suggests({"30", "60", "120"}),
+                        false))
+                    .then(attachEffectDurationTail(literal("infinite"),
+                                                   true))));
 
-  // ---- /effect clear ----
-  Node &clearNode = literal(effectRoot, "clear");
-  clearNode.executes = [resolvePlayer](const Context &context, Source &source,
-                                       const auto &) -> int {
-    ServerPlayer *matched = resolvePlayer(context, source, source.name);
-    if (!matched) {
-      source.failure("argument.entity.notfound.player");
-      return 0;
-    }
-    if (!matched->removeAllEffects()) {
-      source.failure("commands.effect.clear.everything.failed");
-      return 0;
-    }
-    source.success("commands.effect.clear.everything.success.single",
-                   {matched->username}, true);
-    return 1;
-  };
-
-  Node &clearPlayer =
-      argument(clearNode, "player", Node::ArgumentKind::Identifier, 0);
-  clearPlayer.executesWithStrings =
-      [resolvePlayer](const Context &context, Source &source, const auto &,
-                      const auto &strings) -> int {
-    ServerPlayer *matched =
-        resolvePlayer(context, source, strings.at("player"));
-    if (!matched) {
-      source.failure("argument.entity.notfound.player");
-      return 0;
-    }
-    if (!matched->removeAllEffects()) {
-      source.failure("commands.effect.clear.everything.failed");
-      return 0;
-    }
-    source.success("commands.effect.clear.everything.success.single",
-                   {matched->username}, true);
-    return 1;
-  };
-
-  Node &clearEffect = addEffectArg(clearPlayer);
-  clearEffect.executesWithStrings =
-      [resolvePlayer](const Context &context, Source &source,
-                      const auto &values, const auto &strings) -> int {
-    ServerPlayer *matched =
-        resolvePlayer(context, source, strings.at("player"));
-    if (!matched) {
-      source.failure("argument.entity.notfound.player");
-      return 0;
-    }
-    const auto id =
-        mobEffectByRegistryId(static_cast<int>(values.at("effect")));
-    if (!id || !matched->removeEffect(*id)) {
-      source.failure("commands.effect.clear.specific.failed");
-      return 0;
-    }
-    source.success("commands.effect.clear.specific.success.single",
-                   {std::string(mobEffectDef(*id).name), matched->username},
-                   true);
-    return 1;
-  };
-
-  // ---- /effect give ----
-  Node &giveNode = literal(effectRoot, "give");
-  Node &givePlayer =
-      argument(giveNode, "player", Node::ArgumentKind::Identifier, 0);
-  Node &giveEffect = addEffectArg(givePlayer);
-
-  auto runGive = [resolvePlayer](const Context &context, Source &source,
-                                 const std::map<std::string, double> &values,
-                                 const std::map<std::string, std::string> &strings,
-                                 bool infinite, std::optional<double> rawSec,
-                                 std::optional<double> rawAmp,
-                                 std::optional<std::string> hideOpt) -> int {
-    ServerPlayer *matched =
-        resolvePlayer(context, source, strings.at("player"));
-    if (!matched) {
-      source.failure("argument.entity.notfound.player");
-      return 0;
-    }
-    const auto id =
-        mobEffectByRegistryId(static_cast<int>(values.at("effect")));
-    if (!id) {
-      source.failure("commands.effect.give.failed");
-      return 0;
-    }
-    int duration = 0;
-    if (infinite) {
-      duration = MobEffectInstance::kInfiniteDuration;
-    } else if (rawSec) {
-      const double floored = std::floor(*rawSec);
-      if (!std::isfinite(*rawSec) || *rawSec != floored || *rawSec < 1.0 ||
-          *rawSec > 1000000.0) {
-        source.failure("commands.effect.give.failed");
-        return 0;
-      }
-      const int sec = static_cast<int>(floored);
-      duration = mobEffectDef(*id).instantaneous ? sec : sec * 20;
-    } else {
-      duration = mobEffectDef(*id).instantaneous ? 1 : 600;
-    }
-
-    int amplifier = 0;
-    if (rawAmp) {
-      const double floored = std::floor(*rawAmp);
-      if (!std::isfinite(*rawAmp) || *rawAmp != floored || *rawAmp < 0.0 ||
-          *rawAmp > 255.0) {
-        source.failure("commands.effect.give.failed");
-        return 0;
-      }
-      amplifier = static_cast<int>(floored);
-    }
-
-    bool visible = true;
-    if (hideOpt) {
-      const std::string_view token = stripMinecraftPrefix(*hideOpt);
-      if (iequalsAscii(token, "true")) {
-        visible = false;
-      } else if (iequalsAscii(token, "false")) {
-        visible = true;
-      } else {
-        source.failure("commands.effect.give.failed");
-        return 0;
-      }
-    }
-
-    MobEffectInstance inst{*id, duration, amplifier, false, visible, true};
-    if (!matched->addEffect(std::move(inst))) {
-      source.failure("commands.effect.give.failed");
-      return 0;
-    }
-    source.success(
-        "commands.effect.give.success.single",
-        {std::string(mobEffectDef(*id).name), matched->username,
-         std::to_string(duration == MobEffectInstance::kInfiniteDuration
-                            ? -1
-                            : duration / 20)},
-        true);
-    return 1;
-  };
-
-  giveEffect.executesWithStrings =
-      [runGive](const Context &context, Source &source, const auto &values,
-                const auto &strings) {
-        return runGive(context, source, values, strings, false, std::nullopt,
-                       std::nullopt, std::nullopt);
-      };
-
-  auto attachAmpAndHide = [runGive](Node &durationParent, bool isInfinite) {
-    Node &ampArg =
-        argument(durationParent, "amplifier", Node::ArgumentKind::Float, 0.0, 255.0);
-    ampArg.suggestions = {"0", "1", "2"};
-    ampArg.executesWithStrings =
-        [runGive, isInfinite](const Context &context, Source &source,
-                              const auto &values, const auto &strings) {
-          const auto sec = isInfinite ? std::nullopt
-                                      : std::optional<double>(values.at("seconds"));
-          return runGive(context, source, values, strings, isInfinite, sec,
-                         values.at("amplifier"), std::nullopt);
-        };
-
-    Node &hideArg =
-        argument(ampArg, "hideParticles", Node::ArgumentKind::Identifier, 0);
-    hideArg.suggestions = {"true", "false"};
-    hideArg.executesWithStrings =
-        [runGive, isInfinite](const Context &context, Source &source,
-                              const auto &values, const auto &strings) {
-          const auto sec = isInfinite ? std::nullopt
-                                      : std::optional<double>(values.at("seconds"));
-          return runGive(context, source, values, strings, isInfinite, sec,
-                         values.at("amplifier"), strings.at("hideParticles"));
-        };
-  };
-
-  Node &secondsArg =
-      argument(giveEffect, "seconds", Node::ArgumentKind::Float, 1.0, 1000000.0);
-  secondsArg.suggestions = {"30", "60", "120"};
-  secondsArg.executesWithStrings =
-      [runGive](const Context &context, Source &source, const auto &values,
-                const auto &strings) {
-        return runGive(context, source, values, strings, false,
-                       values.at("seconds"), std::nullopt, std::nullopt);
-      };
-  attachAmpAndHide(secondsArg, false);
-
-  Node &infiniteArg = literal(giveEffect, "infinite");
-  infiniteArg.executesWithStrings =
-      [runGive](const Context &context, Source &source, const auto &values,
-                const auto &strings) {
-        return runGive(context, source, values, strings, true, std::nullopt,
-                       std::nullopt, std::nullopt);
-      };
-  attachAmpAndHide(infiniteArg, true);
+  dispatcher.registerCommand(literal("effect")
+                                 .requiresPermission(2)
+                                 .then(std::move(clearNode))
+                                 .then(std::move(giveNode)));
 }
+
+void registerVanillaCommands(Dispatcher &d) {
+  // Core 10 commands
+  registerTickCommand(d);
+  registerTimeCommand(d);
+  registerDifficultyCommand(d);
+  registerGameRuleCommand(d);
+  registerGameModeCommand(d);
+  registerSummonCommand(d);
+  registerWeatherCommand(d);
+  registerLootCommand(d);
+  registerEnchantCommand(d);
+  registerEffectCommand(d);
+
+  // World, block, and audio-visual commands
+  registerSetBlockCommand(d);
+  registerFillCommand(d);
+  registerCloneCommand(d);
+  registerForceLoadCommand(d);
+  registerSeedCommand(d);
+  registerParticleCommand(d);
+  registerPlaySoundCommand(d);
+  registerSetWorldSpawnCommand(d);
+  registerDefaultGameModeCommand(d);
+  registerHelpCommand(d);
+
+  // Entity, inventory, messaging, and /execute commands
+  registerTeleportCommand(d);
+  registerKillCommand(d);
+  registerDamageCommand(d);
+  registerGiveCommand(d);
+  registerClearCommand(d);
+  registerExperienceCommand(d);
+  registerTagCommand(d);
+  registerRideCommand(d);
+  registerSayCommand(d);
+  registerListCommand(d);
+  registerExecuteCommand(d);
+}
+
 } // namespace tuff::command

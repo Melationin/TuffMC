@@ -59,6 +59,10 @@ public class ExportProtocol {
       for(var v:BuiltInRegistries.POSITION_SOURCE_TYPE)
         w.println(BuiltInRegistries.POSITION_SOURCE_TYPE.getId(v)+"\t"+BuiltInRegistries.POSITION_SOURCE_TYPE.getKey(v));
     }
+    try(var w=writer("command_argument_types.tsv")) {
+      for(var v:BuiltInRegistries.COMMAND_ARGUMENT_TYPE)
+        w.println(BuiltInRegistries.COMMAND_ARGUMENT_TYPE.getId(v)+"\t"+BuiltInRegistries.COMMAND_ARGUMENT_TYPE.getKey(v));
+    }
     try(var w=writer("explosion_effects.tsv")) {
       for(var name:List.of("explosion", "explosion_emitter", "poof", "smoke"))
         w.println(name+"\t"+BuiltInRegistries.PARTICLE_TYPE.getId(BuiltInRegistries.PARTICLE_TYPE.getValue(Identifier.withDefaultNamespace(name))));

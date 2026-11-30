@@ -2,8 +2,16 @@
 // clientbound command tree are checked against the vanilla TickCommand /
 // ServerTickRateManager behaviour this simulator mirrors.
 #include "tuff/commands/command.hpp"
+#include "tuff/commands/builtin_commands.hpp"
+#include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/level/dimension.hpp"
+#include "tuff/world/level/level_effects.hpp"
+#include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -12,11 +20,13 @@
 #include "tuff/world/chunk/storage.hpp"
 #include <cassert>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace tuff;
@@ -1041,6 +1051,1277 @@ void effectCommands() {
   require(dispatcher.run("effect give steve speed", low, ctx) == -1,
           "low permission cannot run /effect");
 }
+
+void testStringReader() {
+  {
+    StringReader r("42 -17 1.5 -2.25 true false \"hello \\\"world\\\"\" 'a\\'b' unquoted_1+2");
+    require(r.readInt() == 42, "readInt 42");
+    r.skipWhitespace();
+    require(r.readInt() == -17, "readInt -17");
+    r.skipWhitespace();
+    require(std::abs(*r.readFloat() - 1.5f) < 1e-5f, "readFloat 1.5");
+    r.skipWhitespace();
+    require(std::abs(*r.readDouble() - (-2.25)) < 1e-9, "readDouble -2.25");
+    r.skipWhitespace();
+    require(r.readBoolean() == true, "readBoolean true");
+    r.skipWhitespace();
+    require(r.readBoolean() == false, "readBoolean false");
+    r.skipWhitespace();
+    require(r.readQuotedString() == "hello \"world\"", "readQuotedString double");
+    r.skipWhitespace();
+    require(r.readString() == "a'b", "readString single quoted");
+    r.skipWhitespace();
+    require(r.readUnquotedString() == "unquoted_1+2", "readUnquotedString");
+    require(!r.canRead(), "all consumed");
+  }
+  {
+    StringReader badInt("1.5");
+    require(!badInt.readInt().has_value() && badInt.cursor() == 0,
+            "readInt rejects float and restores cursor");
+    StringReader badPlus("+5");
+    require(!badPlus.readDouble().has_value() && badPlus.cursor() == 0,
+            "readDouble rejects '+'");
+    StringReader badExp("1e2");
+    require(badExp.readDouble() == 1.0 && badExp.getRemaining() == "e2",
+            "readDouble stops before 'e'");
+    StringReader unclosed("\"abc");
+    require(!unclosed.readQuotedString().has_value(),
+            "readQuotedString rejects unclosed quote");
+    StringReader until("hello|rest");
+    require(until.readStringUntil('|') == "hello" &&
+                until.getRemaining() == "rest",
+            "readStringUntil stops after terminator");
+    StringReader id("oak_planks");
+    require(id.readIdentifier() == "minecraft:oak_planks",
+            "readIdentifier normalizes namespace");
+  }
+}
+
+void testCoordinatesAndRanges() {
+  World world;
+  auto player =
+      std::make_shared<ServerPlayer>(world, Vec3{10.0, 64.0, 20.0}, "coord");
+  Source src;
+  src.world = &world;
+  src.entity = player.get();
+  src.position = {10.0, 64.0, 20.0};
+  src.yaw = 0.0f;   // facing +Z (South)
+  src.pitch = 0.0f;
+
+  // Vec3 integer centering vs BlockPos non-centering
+  {
+    StringReader r("5 64 -3");
+    auto v = parseVec3(r, true);
+    require(v.has_value(), "parseVec3 absolute");
+    Vec3 resolved = v->resolve(src);
+    require(std::abs(resolved.x - 5.5) < 1e-6 &&
+                std::abs(resolved.y - 64.0) < 1e-6 &&
+                std::abs(resolved.z - (-2.5)) < 1e-6,
+            "Vec3 centers X/Z integer coords by +0.5");
+
+    StringReader rb("5 64 -3");
+    auto bp = parseBlockPos(rb);
+    require(bp.has_value(), "parseBlockPos absolute");
+    Pos p = bp->resolveBlockPos(src);
+    require(p == (Pos{5, 64, -3}), "BlockPos does not center");
+  }
+
+  // Relative ~ coordinates
+  {
+    StringReader r("~1 ~-2 ~");
+    auto v = parseVec3(r, true);
+    require(v.has_value(), "parseVec3 relative");
+    Vec3 resolved = v->resolve(src);
+    require(std::abs(resolved.x - 11.0) < 1e-6 &&
+                std::abs(resolved.y - 62.0) < 1e-6 &&
+                std::abs(resolved.z - 20.0) < 1e-6,
+            "relative ~ coords add to source.position");
+  }
+
+  // Local ^ caret coordinates (yaw=0 -> +Z forwards, +X left, +Y up)
+  {
+    StringReader r("^1 ^2 ^3");
+    auto v = parseVec3(r, true);
+    require(v.has_value() && v->local, "parseVec3 local caret");
+    Vec3 resolved = v->resolve(src);
+    require(std::abs(resolved.x - 11.0) < 1e-4 &&
+                std::abs(resolved.y - 66.0) < 1e-4 &&
+                std::abs(resolved.z - 23.0) < 1e-4,
+            "local ^ coords at yaw=0 pitch=0");
+
+    // Eye anchor adds eyeHeight
+    Source eyesSrc = src.withAnchor(EntityAnchor::Eyes);
+    Vec3 eyeResolved = v->resolve(eyesSrc);
+    require(std::abs(eyeResolved.y - (66.0 + player->eyeHeight())) < 1e-4,
+            "anchored eyes adds entity eyeHeight");
+  }
+
+  // RotationCoord
+  {
+    Source rotSrc = src.withRotation(90.0f, 15.0f);
+    StringReader rr("~-45 30");
+    auto rot = parseRotation(rr);
+    require(rot.has_value(), "parseRotation");
+    auto [yaw, pitch] = rot->resolve(rotSrc);
+    require(std::abs(yaw - 45.0f) < 1e-4f && std::abs(pitch - 30.0f) < 1e-4f,
+            "RotationCoord resolves yRot xRot");
+  }
+
+  // NumberRange
+  {
+    StringReader r1("5");
+    auto exact = parseIntRange(r1);
+    require(exact && exact->matches(5) && !exact->matches(4) && !exact->matches(6),
+            "exact range 5");
+    StringReader r2("5..");
+    auto atLeast = parseFloatRange(r2);
+    require(atLeast && atLeast->matches(5.0) && atLeast->matches(100.0) &&
+                !atLeast->matches(4.9),
+            "open max range 5..");
+    StringReader r3("..5");
+    auto atMost = parseIntRange(r3);
+    require(atMost && atMost->matches(5) && atMost->matches(-10) &&
+                !atMost->matches(6),
+            "open min range ..5");
+    StringReader r4("1.5..3.5");
+    auto between = parseFloatRange(r4);
+    require(between && between->matches(2.0) && !between->matches(1.0) &&
+                !between->matches(4.0),
+            "between range 1.5..3.5");
+    StringReader r5("5..1");
+    require(!parseIntRange(r5).has_value(), "swapped bounds rejected");
+  }
+}
+
+void testEntitySelectorsAndNbt() {
+  World world;
+  world.loadChunk(0, 0);
+
+  auto p1 = std::make_shared<ServerPlayer>(world, Vec3{2.0, 64.0, 0.0}, "Alice");
+  p1->creative = true;
+  p1->experienceLevel = 10;
+  p1->commandTags.insert("vip");
+  world.addEntity(p1);
+
+  auto p2 = std::make_shared<ServerPlayer>(world, Vec3{15.0, 64.0, 0.0}, "Bob");
+  p2->creative = false;
+  p2->spectator = false;
+  p2->experienceLevel = 3;
+  world.addEntity(p2);
+
+  auto zombie = createEntityById(world, "minecraft:zombie", Vec3{4.0, 64.0, 0.0});
+  require(zombie != nullptr, "zombie created");
+  zombie->setCustomName("Grumpy");
+  zombie->commandTags.insert("boss");
+  zombie->yaw = 90.0f;
+  zombie->pitch = 10.0f;
+  world.addEntity(zombie);
+
+  auto skeleton = createEntityById(world, "minecraft:skeleton", Vec3{8.0, 64.0, 0.0});
+  require(skeleton != nullptr, "skeleton created");
+  world.addEntity(skeleton);
+
+  Source src;
+  src.world = &world;
+  src.entity = p1.get();
+  src.position = {0.0, 64.0, 0.0};
+  src.permissionLevel = 2;
+  Context ctx;
+  ctx.world = &world;
+
+  // @s, @p, @a, @e, @n, @r, player name, UUID
+  {
+    StringReader rs("@s");
+    auto selS = parseEntitySelector(rs, true, true);
+    require(selS && selS->findSinglePlayer(ctx, src) == p1.get(),
+            "@s resolves self player");
+
+    StringReader rp("@p");
+    auto selP = parseEntitySelector(rp, true, true);
+    require(selP && selP->findSinglePlayer(ctx, src) == p1.get(),
+            "@p resolves nearest player");
+
+    StringReader rn("@n[type=!minecraft:player]");
+    auto selN = parseEntitySelector(rn, true, false);
+    require(selN && selN->findSingleEntity(ctx, src) == zombie.get(),
+            "@n[type=!player] resolves nearest zombie");
+
+    StringReader rName("Bob");
+    auto selName = parseEntitySelector(rName, true, true);
+    require(selName && selName->findSinglePlayer(ctx, src) == p2.get(),
+            "player name lookup");
+
+    StringReader rTag("@e[type=#minecraft:undead,tag=boss,name=\"Grumpy\",nbt={CustomName:\"Grumpy\"}]");
+    auto selTag = parseEntitySelector(rTag, false, false);
+    require(selTag.has_value(), "complex selector parsed");
+    auto hits = selTag->findEntities(ctx, src);
+    require(hits.size() == 1 && hits[0] == zombie.get(),
+            "complex selector matched zombie via #undead + tag + name + nbt");
+
+    StringReader rGm("@a[gamemode=!creative,level=1..5]");
+    auto selGm = parseEntitySelector(rGm, false, true);
+    require(selGm.has_value(), "gamemode+level selector parsed");
+    auto players = selGm->findPlayers(ctx, src);
+    require(players.size() == 1 && players[0] == p2.get(),
+            "@a[gamemode=!creative,level=1..5] matched Bob");
+
+    StringReader rBox("@e[x=7,y=63,z=-1,dx=2,dy=2,dz=2,distance=..5,sort=furthest,limit=1]");
+    auto selBox = parseEntitySelector(rBox, true, false);
+    require(selBox.has_value(), "box+distance+sort+limit selector parsed");
+    require(selBox->findSingleEntity(ctx, src) == skeleton.get(),
+            "box selector matched skeleton");
+
+    StringReader rRot("@e[y_rotation=80..100,x_rotation=0..20]");
+    auto selRot = parseEntitySelector(rRot, false, false);
+    require(selRot.has_value(), "rotation selector parsed");
+    auto rotHits = selRot->findEntities(ctx, src);
+    require(rotHits.size() == 1 && rotHits[0] == zombie.get(),
+            "rotation selector matched zombie");
+
+    // Validation checks: @a rejected for singleOnly, @e rejected for playersOnly
+    StringReader badSingle("@a");
+    require(!parseEntitySelector(badSingle, true, true).has_value(),
+            "@a rejected for singleOnly");
+    StringReader badPlayers("@e");
+    require(!parseEntitySelector(badPlayers, false, true).has_value(),
+            "@e rejected for playersOnly");
+  }
+
+  // SNBT round-trip check
+  {
+    StringReader sr("{a:1b, b:2s, c:3, d:4L, e:1.5f, f:2.25d, flag:true, arr:[I;10,20], nested:{k:\"v\"}}");
+    auto tag = parseSnbtCompound(sr);
+    require(tag && tag->type == 10, "SNBT compound parsed");
+    require(tag->get("a")->type == 1 && tag->get("a")->number == 1, "byte");
+    require(tag->get("b")->type == 2 && tag->get("b")->number == 2, "short");
+    require(tag->get("c")->type == 3 && tag->get("c")->number == 3, "int");
+    require(tag->get("d")->type == 4 && tag->get("d")->number == 4, "long");
+    require(tag->get("e")->type == 5 &&
+                std::abs(tag->get("e")->real - 1.5) < 1e-6,
+            "float");
+    require(tag->get("f")->type == 6 &&
+                std::abs(tag->get("f")->real - 2.25) < 1e-9,
+            "double");
+    require(tag->get("flag")->type == 1 && tag->get("flag")->number == 1,
+            "bool true");
+    require(tag->get("arr")->type == 11 &&
+                tag->get("arr")->ints == std::vector<int>({10, 20}),
+            "int array");
+    require(tag->get("nested")->get("k")->text == "v", "nested string");
+  }
+}
+
+void testBlockItemParticleAndEnumInputs() {
+  World world;
+  world.loadChunk(0, 0);
+
+  // BlockStateInput + place + BlockPredicateInput
+  {
+    StringReader r("oak_stairs[facing=north,half=top]");
+    auto bs = parseBlockStateInput(r);
+    require(bs.has_value(), "parseBlockStateInput oak_stairs");
+    require(bs->state.is(Blocks::OAK_STAIRS) &&
+                bs->state.getView("facing") == "north" &&
+                bs->state.getView("half") == "top",
+            "parsed exact oak_stairs state");
+    require(bs->place(world, {1, 64, 1}, 3), "placed oak_stairs");
+
+    StringReader rp1("oak_stairs[facing=north]");
+    auto bp1 = parseBlockPredicateInput(rp1);
+    require(bp1 && bp1->matches(world, {1, 64, 1}),
+            "BlockPredicateInput partial properties match");
+
+    StringReader rp2("#minecraft:stairs[half=top]");
+    auto bp2 = parseBlockPredicateInput(rp2);
+    require(bp2 && bp2->matches(world, {1, 64, 1}),
+            "BlockPredicateInput #tag + property matches");
+    require(!bp2->matches(world, {0, 64, 0}),
+            "BlockPredicateInput does not match air");
+
+    StringReader rBad("oak_stairs[facing=invalid_dir]");
+    require(!parseBlockStateInput(rBad).has_value(),
+            "invalid block property value rejected");
+  }
+
+  // Chest with NBT
+  {
+    StringReader r("chest[facing=east]{CustomName:\"Treasure\"}");
+    auto bs = parseBlockStateInput(r);
+    require(bs && bs->nbt.has_value(), "chest with SNBT parsed");
+    require(bs->place(world, {2, 64, 2}, 3), "placed chest with NBT");
+
+    StringReader rp("chest{CustomName:\"Treasure\"}");
+    auto bp = parseBlockPredicateInput(rp);
+    require(bp && bp->matches(world, {2, 64, 2}),
+            "BlockPredicateInput matches chest NBT");
+  }
+
+  // ItemInput & ItemPredicateInput
+  {
+    StringReader ri("diamond_sword[damage=10,enchantments={sharpness:5}]");
+    auto itemIn = parseItemInput(ri);
+    require(itemIn.has_value(), "parseItemInput with components");
+    ItemStack sword = itemIn->createStack(1);
+    require(sword.is("minecraft:diamond_sword") && sword.damageValue() == 10 &&
+                sword.enchantmentLevel("minecraft:sharpness") == 5,
+            "ItemInput created stack with damage + enchantment");
+
+    StringReader rAny("*");
+    auto predAny = parseItemPredicateInput(rAny);
+    require(predAny && predAny->matches(sword) && !predAny->matches(ItemStack{}),
+            "* matches non-empty stack");
+
+    StringReader rTag("#minecraft:swords");
+    auto predTag = parseItemPredicateInput(rTag);
+    require(predTag && predTag->matches(sword) &&
+                !predTag->matches(itemStack("minecraft:stone", 1)),
+            "#minecraft:swords matches diamond_sword");
+  }
+
+  // ParticleInput
+  {
+    StringReader p1("smoke");
+    auto r1 = parseParticleInput(p1);
+    require(r1 && r1->particleId == "minecraft:smoke" &&
+                std::holds_alternative<SimpleParticlePayload>(r1->payload),
+            "simple particle");
+
+    StringReader p2("block{block_state:\"stone\"}");
+    auto r2 = parseParticleInput(p2);
+    require(r2 && std::holds_alternative<BlockParticlePayload>(r2->payload) &&
+                std::get<BlockParticlePayload>(r2->payload).state.is(Blocks::STONE),
+            "block particle");
+
+    StringReader p3("dust{color:[1.0,0.0,0.0],scale:1.5f}");
+    auto r3 = parseParticleInput(p3);
+    require(r3 && std::holds_alternative<DustParticlePayload>(r3->payload),
+            "dust particle");
+    const auto &dp = std::get<DustParticlePayload>(r3->payload);
+    require(dp.rgb == 0xFF0000 && std::abs(dp.scale - 1.5f) < 1e-5f,
+            "dust particle rgb & scale");
+
+    StringReader p4("trail{target:[1.0,2.0,3.0],color:65280,duration:10}");
+    auto r4 = parseParticleInput(p4);
+    require(r4 && std::holds_alternative<TrailParticlePayload>(r4->payload),
+            "trail particle");
+  }
+
+  // Swizzle, Anchor, GameMode, TemplateRotation, TemplateMirror, UUID
+  {
+    StringReader sw("xz");
+    auto swRes = parseSwizzle(sw);
+    require(swRes && swRes->hasX() && !swRes->hasY() && swRes->hasZ(),
+            "swizzle xz");
+    StringReader swBad("xx");
+    require(!parseSwizzle(swBad).has_value(), "duplicate swizzle rejected");
+
+    StringReader anc("eyes");
+    require(parseEntityAnchor(anc) == EntityAnchor::Eyes, "anchor eyes");
+
+    StringReader gm("adventure");
+    require(parseGameMode(gm) == GameMode::Adventure, "gamemode adventure");
+
+    StringReader tr("clockwise_90");
+    require(parseTemplateRotation(tr) == TemplateRotation::Clockwise90,
+            "template rotation");
+
+    StringReader tm("left_right");
+    require(parseTemplateMirror(tm) == TemplateMirror::LeftRight,
+            "template mirror");
+
+    StringReader uu("dd12be42-52a9-4a91-a8a1-11c01849e498");
+    auto uRes = parseUuid(uu);
+    require(uRes && uRes->canonical == "dd12be42-52a9-4a91-a8a1-11c01849e498",
+            "uuid parsed");
+  }
+}
+
+void testFluentBuilderRedirectForkAndSuggestions() {
+  Dispatcher dispatcher;
+  World world;
+  world.loadChunk(0, 0);
+
+  auto p1 = std::make_shared<ServerPlayer>(world, Vec3{0.0, 64.0, 0.0}, "Hero");
+  world.addEntity(p1);
+  auto cow = createEntityById(world, "minecraft:cow", Vec3{5.0, 64.0, 0.0});
+  world.addEntity(cow);
+  auto pig = createEntityById(world, "minecraft:pig", Vec3{10.0, 64.0, 0.0});
+  world.addEntity(pig);
+
+  // Build /ping <pos> <msg> and /exec (redirect/fork demo) and /alias -> /ping
+  command::Node &pingNode = dispatcher.registerCommand(
+      literal("ping")
+          .requiresPermission(2)
+          .then(argument("pos", command::Node::ArgumentKind::BlockPos)
+                    .then(argument("msg", command::Node::ArgumentKind::Message)
+                              .executes([](const Context &, Source &s,
+                                           const CommandContext &cmd) {
+                                Pos p = cmd.getCoords("pos").resolveBlockPos(s);
+                                s.success("ping.ok",
+                                          {std::to_string(p.x),
+                                           std::to_string(p.y),
+                                           std::to_string(p.z),
+                                           cmd.getString("msg")});
+                                return 1;
+                              }))));
+
+  dispatcher.registerCommand(literal("p_alias").redirect(pingNode));
+
+  command::Node &execNode = dispatcher.registerCommand(
+      literal("exec").requiresPermission(2));
+  execNode.addChild(
+      literal("as")
+          .then(argument("targets", command::Node::ArgumentKind::Entities)
+                    .fork(execNode,
+                          [](const Context &c, const Source &s,
+                             const CommandContext &cmd) {
+                            std::vector<Source> out;
+                            for (Entity *e :
+                                 cmd.getSelector("targets").findEntities(c, s)) {
+                              out.push_back(s.withEntity(e));
+                            }
+                            return out;
+                          }))
+          .build());
+  execNode.addChild(
+      literal("positioned")
+          .then(argument("pos", command::Node::ArgumentKind::Vec3)
+                    .redirect(execNode,
+                              [](const Context &, const Source &s,
+                                 const CommandContext &cmd) {
+                                return std::vector<Source>{
+                                    s.withPosition(cmd.getCoords("pos").resolve(s))};
+                              }))
+          .build());
+  execNode.addChild(literal("run").redirect(dispatcher.root()).build());
+
+  Source src;
+  src.permissionLevel = 2;
+  src.world = &world;
+  src.entity = p1.get();
+  src.position = {1.0, 64.0, 1.0};
+  Context ctx;
+  ctx.world = &world;
+
+  // Redirect alias /p_alias -> /ping
+  require(dispatcher.run("p_alias ~2 ~1 ~-1 hello world", src, ctx) == 1,
+          "redirect alias runs multi-word BlockPos + greedy Message");
+  require(src.messages.back().key == "ping.ok" &&
+              src.messages.back().args ==
+                  (std::vector<std::string>{"3", "65", "0", "hello world"}),
+          "redirect alias resolved relative pos + greedy message");
+
+  // Chained fork + redirect: /exec as @e[type=!player] positioned ~ ~5 ~ run ping ~ ~ ~ hi
+  src.messages.clear();
+  const int forks = dispatcher.run(
+      "exec as @e[type=!minecraft:player] positioned ~ ~5 ~ run ping ~ ~ ~ hi",
+      src, ctx);
+  require(forks == 2, "fork executed once per non-player entity (cow + pig)");
+  require(src.messages.size() == 2 &&
+              src.messages[0].args ==
+                  (std::vector<std::string>{"1", "69", "1", "hi"}),
+          "forked sources propagated position offset and messages");
+
+  // Tab completion across redirect
+  auto comp = dispatcher.suggestions("p_alias ", src);
+  require(comp.texts.empty() && comp.start == 8,
+          "redirect suggestion walks into pingNode");
+  auto execSug = dispatcher.suggestions("exec as @e[type=!minecraft:player] ", src);
+  require(std::find(execSug.texts.begin(), execSug.texts.end(), "run") !=
+              execSug.texts.end(),
+          "fork target suggestions include 'run'");
+}
+
+struct NullChunkStore final : RawChunkStore {
+  StoreReadResult readChunk(const ChunkTicketPos &) override {
+    StoreReadResult res;
+    res.status = StoreReadStatus::Missing;
+    return res;
+  }
+  StoreWriteResult writeChunk(const ChunkTicketPos &,
+                              std::span<const std::uint8_t>, int) override {
+    return {true, false, {}};
+  }
+};
+
+void testWorldBlockAndAudioVisualCommands() {
+  Dispatcher dispatcher;
+  registerVanillaCommands(dispatcher);
+
+  World world;
+  world.setSeed(987654321ULL);
+  world.loadChunk(0, 0);
+  world.loadChunk(1, 0);
+  world.loadChunk(0, 1);
+  world.loadChunk(1, 1);
+
+  auto player =
+      std::make_shared<ServerPlayer>(world, Vec3{4.0, 64.0, 4.0}, "Builder");
+  world.addEntity(player);
+
+  Context ctx;
+  ctx.world = &world;
+  ctx.worldSeed = 1234567890123LL;
+
+  Source adminSrc;
+  adminSrc.permissionLevel = 2;
+  adminSrc.name = "Builder";
+  adminSrc.world = &world;
+  adminSrc.entity = player.get();
+  adminSrc.position = {4.0, 64.0, 4.0};
+
+  auto runAs = [&](Source &src, const std::string &line) {
+    src.messages.clear();
+    return dispatcher.run(line, src, ctx);
+  };
+  auto run = [&](const std::string &line) { return runAs(adminSrc, line); };
+
+  // --- 1. /setblock ---
+  require(run("setblock ~1 ~ ~ minecraft:oak_stairs[facing=east,half=top]") == 1,
+          "/setblock relative coords with block state properties");
+  {
+    const BlockState st = world.getBlock({5, 64, 4});
+    require(st.is(Blocks::OAK_STAIRS) && st.getView("facing") == "east" &&
+                st.getView("half") == "top",
+            "/setblock placed oak_stairs[facing=east,half=top]");
+  }
+  // Unchanged failure when same block
+  require(run("setblock 5 64 4 minecraft:oak_stairs[facing=east,half=top]") == 0 &&
+              has(adminSrc, "commands.setblock.failed"),
+          "/setblock fails when placing identical block state");
+  // keep mode fails on occupied, succeeds on air
+  require(run("setblock 5 64 4 minecraft:stone keep") == 0 &&
+              has(adminSrc, "commands.setblock.failed"),
+          "/setblock keep rejects non-air");
+  require(run("setblock 6 64 4 minecraft:stone keep") == 1 &&
+              world.getBlock({6, 64, 4}).is(Blocks::STONE),
+          "/setblock keep places on air");
+  // replace mode overwrites
+  require(run("setblock 6 64 4 minecraft:dirt replace") == 1 &&
+              world.getBlock({6, 64, 4}).is(Blocks::DIRT),
+          "/setblock replace overwrites existing block");
+  // destroy mode destroys existing block (emitting block-destroy event/drops)
+  std::vector<LevelEventBroadcast> levelEvents;
+  world.observers().levelEventObserver = [&](const LevelEventBroadcast &ev) {
+    levelEvents.push_back(ev);
+  };
+  const std::size_t entitiesBeforeDestroy = world.entities.size();
+  require(run("setblock 6 64 4 minecraft:cobblestone destroy") == 1 &&
+              world.getBlock({6, 64, 4}).is(Blocks::COBBLESTONE),
+          "/setblock destroy replaces block");
+  require(world.entities.size() > entitiesBeforeDestroy && !levelEvents.empty() &&
+              levelEvents.back().type == LevelEvents::PARTICLES_DESTROY_BLOCK,
+          "/setblock destroy drops loot and emits destroy particle level event");
+  world.observers().levelEventObserver = {};
+  // strict mode places without triggering neighbor updates
+  int neighborUpdatesObserved = 0;
+  int blockEventsObserved = 0;
+  world.observers().blockUpdateObserver = [&](Pos, const BlockState &, int flags) {
+    // Track update calls; strict uses flags 2|816 (suppresses neighbor notifications)
+    if ((flags & 1) != 0)
+      ++neighborUpdatesObserved;
+  };
+  world.observers().blockEventObserver = [&](const BlockEvent &) {
+    ++blockEventsObserved;
+  };
+  require(run("setblock 8 64 4 minecraft:piston[facing=up] replace") == 1,
+          "place piston for strict check");
+  require(run("setblock 9 64 4 minecraft:redstone_block strict") == 1 &&
+              world.getBlock({9, 64, 4}).is(Blocks::REDSTONE_BLOCK),
+          "/setblock strict placed redstone_block");
+  require(world.getBlock({8, 64, 4}).getView("extended") != "true" &&
+              blockEventsObserved == 0,
+          "/setblock strict suppressed neighbor update to adjacent piston");
+  require(neighborUpdatesObserved == 0,
+          "/setblock strict did not fire neighbor-update flag");
+  world.observers().blockUpdateObserver = {};
+  world.observers().blockEventObserver = {};
+
+  // --- 2. /fill ---
+  // Clear a 3x3x3 region to air first, then test outline, hollow, filter, keep, destroy, >32768 cap
+  require(run("fill 0 70 0 2 72 2 minecraft:stone replace") == 27,
+          "/fill replace 3x3x3 stone");
+  // Place distinctive core block (1,71,1) = gold_block, then fill outline with glass
+  require(run("setblock 1 71 1 minecraft:gold_block") == 1,
+          "set interior block before outline");
+  require(run("fill 0 70 0 2 72 2 minecraft:glass outline") == 26,
+          "/fill outline modifies only 26 outer shell blocks");
+  require(world.getBlock({1, 71, 1}).is(Blocks::GOLD_BLOCK),
+          "/fill outline preserves interior block");
+  require(world.getBlock({0, 70, 0}).is(Blocks::GLASS) &&
+              world.getBlock({2, 72, 2}).is(Blocks::GLASS),
+          "/fill outline sets shell blocks");
+
+  // hollow sets interior to air
+  require(run("fill 0 70 0 2 72 2 minecraft:oak_planks hollow") == 27,
+          "/fill hollow modifies all 27 blocks (26 shell + 1 air core)");
+  require(world.getBlock({1, 71, 1}).isAir() &&
+              world.getBlock({0, 70, 0}).is(Blocks::OAK_PLANKS),
+          "/fill hollow clears interior to air and sets shell");
+
+  // keep only fills air blocks (only 1 air block at 1,71,1)
+  require(run("fill 0 70 0 2 72 2 minecraft:emerald_block keep") == 1,
+          "/fill keep only fills air blocks");
+  require(world.getBlock({1, 71, 1}).is(Blocks::EMERALD_BLOCK) &&
+              world.getBlock({0, 70, 0}).is(Blocks::OAK_PLANKS),
+          "/fill keep left non-air blocks untouched");
+
+  // replace <filter>
+  require(run("fill 0 70 0 2 72 2 minecraft:iron_block replace minecraft:oak_planks") == 26,
+          "/fill replace <filter> replaces matching oak_planks only");
+  require(world.getBlock({1, 71, 1}).is(Blocks::EMERALD_BLOCK) &&
+              world.getBlock({0, 70, 0}).is(Blocks::IRON_BLOCK),
+          "/fill replace <filter> kept emerald_block interior");
+
+  // destroy mode
+  const std::size_t beforeFillDestroy = world.entities.size();
+  require(run("fill 0 70 0 0 70 1 minecraft:air destroy") == 2 &&
+              world.getBlock({0, 70, 0}).isAir() &&
+              world.getBlock({0, 70, 1}).isAir(),
+          "/fill destroy clears target blocks");
+  require(world.entities.size() > beforeFillDestroy,
+          "/fill destroy dropped block items");
+
+  // volume cap > 32768 rejection (inside single loaded chunk 0,0: 16 * 151 * 16 = 38656)
+  require(run("fill 0 0 0 15 150 15 minecraft:stone") == 0 &&
+              has(adminSrc, "commands.fill.toobig"),
+          "/fill rejects volume > 32768");
+
+  // --- 3. /clone ---
+  require(run("fill 0 80 0 2 81 2 minecraft:air") >= 0, "clear clone src");
+  require(run("fill 10 80 10 12 81 12 minecraft:air") >= 0, "clear clone dst");
+  require(run("setblock 0 80 0 minecraft:stone") == 1, "src stone");
+  require(run("setblock 1 80 0 minecraft:granite") == 1, "src granite");
+  require(run("setblock 2 81 2 minecraft:gold_block") == 1, "src gold");
+  // Pre-populate destination with glass to test masked vs replace
+  require(run("setblock 10 80 11 minecraft:glass") == 1, "dst glass");
+
+  // masked skips air in source, preserving dst glass at (10,80,11)
+  require(run("clone 0 80 0 2 81 2 10 80 10 masked") == 3,
+          "/clone masked copies only 3 non-air blocks");
+  require(world.getBlock({10, 80, 10}).is(Blocks::STONE) &&
+              world.getBlock({11, 80, 10}).is(Blocks::GRANITE) &&
+              world.getBlock({12, 81, 12}).is(Blocks::GOLD_BLOCK) &&
+              world.getBlock({10, 80, 11}).is(Blocks::GLASS),
+          "/clone masked copied non-air and preserved dst glass");
+
+  // filtered <filter>
+  require(run("fill 20 80 20 22 81 22 minecraft:air") >= 0, "clear filtered dst");
+  require(run("clone 0 80 0 2 81 2 20 80 20 filtered minecraft:granite") == 1,
+          "/clone filtered copies only matching granite");
+  require(world.getBlock({21, 80, 20}).is(Blocks::GRANITE) &&
+              world.getBlock({20, 80, 20}).isAir(),
+          "/clone filtered copied only granite");
+
+  // overlap rejection without force
+  require(run("clone 0 80 0 2 81 2 1 80 0") == 0 &&
+              has(adminSrc, "commands.clone.overlap"),
+          "/clone rejects overlapping boxes without force/move");
+  // overlap allowed with replace force (note: vanilla grammar requires replace|masked|filtered before force/move)
+  require(run("clone 0 80 0 2 81 2 1 80 0 force") == -1,
+          "/clone rejects bare force without filter mode");
+  require(run("clone 0 80 0 2 81 2 1 80 0 replace force") > 0,
+          "/clone replace force allows overlapping clone");
+  require(world.getBlock({1, 80, 0}).is(Blocks::STONE) &&
+              world.getBlock({2, 80, 0}).is(Blocks::GRANITE),
+          "/clone force shifted blocks cleanly");
+
+  // move mode clears source
+  require(run("fill 20 80 20 23 81 22 minecraft:air") >= 0, "clear move dst");
+  require(run("clone 0 80 0 2 81 2 20 80 20 replace move") > 0,
+          "/clone move succeeds");
+  require(world.getBlock({1, 80, 0}).isAir() &&
+              world.getBlock({2, 80, 0}).isAir() &&
+              world.getBlock({21, 80, 20}).is(Blocks::STONE) &&
+              world.getBlock({22, 80, 20}).is(Blocks::GRANITE),
+          "/clone move cleared source and placed at destination");
+
+  // --- 4. /forceload ---
+  // Without chunkManagerForWorld: clean failure
+  require(run("forceload add 0 0") == 0 &&
+              has(adminSrc, "commands.forceload.added.failure"),
+          "/forceload add fails cleanly without chunkManager");
+  require(run("forceload query") == 0 &&
+              has(adminSrc, "commands.forceload.added.none"),
+          "/forceload query fails cleanly without chunkManager");
+  require(run("forceload remove 0 0") == 0 &&
+              has(adminSrc, "commands.forceload.removed.failure"),
+          "/forceload remove fails cleanly without chunkManager");
+  require(run("forceload remove all") == 0 &&
+              has(adminSrc, "commands.forceload.removed.failure"),
+          "/forceload remove all fails cleanly without chunkManager");
+
+  // With real WorldChunkManager backed by NullChunkStore
+  {
+    World managedWorld;
+    auto store = std::make_shared<NullChunkStore>();
+    WorldChunkManager wcm(managedWorld, store, 2, 4);
+    Context managedCtx = ctx;
+    managedCtx.world = &managedWorld;
+    managedCtx.chunkManagerForWorld = [&](World *w) -> WorldChunkManager * {
+      return w == &managedWorld ? &wcm : nullptr;
+    };
+    Source mSrc = adminSrc;
+    mSrc.world = &managedWorld;
+    auto runManaged = [&](const std::string &line) {
+      mSrc.messages.clear();
+      return dispatcher.run(line, mSrc, managedCtx);
+    };
+
+    require(runManaged("forceload add 0 0") == 1 &&
+                has(mSrc, "commands.forceload.added.single"),
+            "/forceload add single chunk");
+    require(runManaged("forceload add 0 0 32 32") == 8 &&
+                has(mSrc, "commands.forceload.added.multiple"),
+            "/forceload add 3x3 chunk range adds remaining 8 chunks");
+    require(runManaged("forceload query") == 9 &&
+                has(mSrc, "commands.forceload.list.multiple"),
+            "/forceload query reports 9 forced chunks");
+    require(runManaged("forceload query 16 16") == 1 &&
+                has(mSrc, "commands.forceload.query.success"),
+            "/forceload query specific forced chunk succeeds");
+    require(runManaged("forceload remove 16 16") == 1 &&
+                has(mSrc, "commands.forceload.removed.single"),
+            "/forceload remove single chunk");
+    require(runManaged("forceload query 16 16") == 0 &&
+                has(mSrc, "commands.forceload.query.failure"),
+            "/forceload query removed chunk fails");
+    require(runManaged("forceload remove all") == 0 &&
+                has(mSrc, "commands.forceload.removed.all"),
+            "/forceload remove all succeeds");
+    require(runManaged("forceload query") == 0 &&
+                has(mSrc, "commands.forceload.added.none"),
+            "/forceload query after remove all reports none");
+    wcm.close();
+  }
+
+  // --- 5. /seed ---
+  {
+    Source lowSrc;
+    lowSrc.permissionLevel = 0;
+    lowSrc.world = &world;
+    require(runAs(lowSrc, "seed") == static_cast<int>(ctx.worldSeed) &&
+                has(lowSrc, "commands.seed.success") &&
+                find(lowSrc, "commands.seed.success").args[0] ==
+                    "1234567890123",
+            "/seed works at permission 0 and reports ctx.worldSeed");
+  }
+
+  // --- 6. /particle ---
+  std::vector<ParticleBroadcast> particles;
+  world.observers().particleObserver = [&](const ParticleBroadcast &ev) {
+    particles.push_back(ev);
+  };
+  // Normal within 32 blocks of Builder(4,64,4)
+  require(run("particle minecraft:smoke 5 65 5 0.1 0.2 0.3 0.5 10 normal") == 1,
+          "/particle smoke normal within range");
+  require(particles.size() == 1 &&
+              particles.back().particleId == "minecraft:smoke" &&
+              std::abs(particles.back().pos.x - 5.5) < 1e-6 &&
+              std::abs(particles.back().pos.y - 65.0) < 1e-6 &&
+              std::abs(particles.back().pos.z - 5.5) < 1e-6 &&
+              std::abs(particles.back().dist.x - 0.1) < 1e-6 &&
+              std::abs(particles.back().dist.y - 0.2) < 1e-6 &&
+              std::abs(particles.back().dist.z - 0.3) < 1e-6 &&
+              std::abs(particles.back().maxSpeed - 0.5f) < 1e-5f &&
+              particles.back().count == 10 &&
+              !particles.back().overrideLimiter,
+          "/particle normal forwarded exact parameters");
+  // Out of 32-block range fails with normal, succeeds with force
+  particles.clear();
+  require(run("particle minecraft:flame 100.0 64.0 100.0 0 0 0 0.1 5 normal") == 0 &&
+              particles.empty(),
+          "/particle normal filters out players > 32 blocks away");
+  require(run("particle minecraft:dust{color:[1.0,0.0,0.0],scale:2.0f} 100.0 64.0 100.0 0.25 0.5 0.75 0.1 3 force @a") == 1 &&
+              particles.size() == 1,
+          "/particle dust force succeeds up to 512 blocks");
+  {
+    const auto &p = particles.back();
+    require(p.particleId == "minecraft:dust" && p.overrideLimiter &&
+                p.count == 3 && std::abs(p.maxSpeed - 0.1f) < 1e-5f &&
+                std::abs(p.pos.x - 100.0) < 1e-6 &&
+                std::holds_alternative<DustParticlePayload>(p.payload),
+            "/particle dust force preserved overrideLimiter and DustParticlePayload");
+    const auto &dust = std::get<DustParticlePayload>(p.payload);
+    require(dust.rgb == 0xFF0000 && std::abs(dust.scale - 2.0f) < 1e-5f,
+            "/particle dust payload rgb and scale");
+  }
+  world.observers().particleObserver = {};
+
+  // --- 7. /playsound ---
+  std::vector<SoundBroadcast> sounds;
+  world.observers().soundObserver = [&](const SoundBroadcast &ev) {
+    sounds.push_back(ev);
+  };
+  require(run("playsound minecraft:block.stone.break block @a 4.0 65.0 4.0 0.8 1.25") == 1 &&
+              sounds.size() == 1,
+          "/playsound emits sound");
+  {
+    const auto &s = sounds.back();
+    require(s.soundId == "minecraft:block.stone.break" &&
+                s.source == SoundSource::Blocks &&
+                std::abs(s.pos.x - 4.0) < 1e-6 &&
+                std::abs(s.pos.y - 65.0) < 1e-6 &&
+                std::abs(s.pos.z - 4.0) < 1e-6 &&
+                std::abs(s.volume - 0.8f) < 1e-5f &&
+                std::abs(s.pitch - 1.25f) < 1e-5f,
+            "/playsound observer received exact sound, category, pos, volume, pitch");
+  }
+  world.observers().soundObserver = {};
+
+  // --- 8. /setworldspawn ---
+  Pos spawnPos{};
+  float spawnAngle = -1.0f;
+  ctx.setWorldSpawn = [&](Pos p, float angle) {
+    spawnPos = p;
+    spawnAngle = angle;
+  };
+  require(run("setworldspawn 12 70 -8 45.0") == 1 &&
+              has(adminSrc, "commands.setworldspawn.success"),
+          "/setworldspawn with pos and angle");
+  require(spawnPos == (Pos{12, 70, -8}) && std::abs(spawnAngle - 45.0f) < 1e-4f &&
+              world.worldSpawn == (Pos{12, 70, -8}),
+          "/setworldspawn updated worldSpawn and invoked ctx.setWorldSpawn");
+
+  // --- 9. /defaultgamemode ---
+  int defaultGm = -1;
+  ctx.setDefaultGameMode = [&](int m) { defaultGm = m; };
+  require(run("defaultgamemode adventure") == 1 &&
+              defaultGm == static_cast<int>(GameMode::Adventure) &&
+              has(adminSrc, "commands.defaultgamemode.success"),
+          "/defaultgamemode invoked ctx.setDefaultGameMode");
+
+  // --- 10. /help ---
+  {
+    const int listed = run("help");
+    require(listed >= 30, "/help lists all registered vanilla commands");
+    auto hasHelpPrefix = [&](const std::string &prefix) {
+      for (const auto &m : adminSrc.messages) {
+        if (m.key.rfind(prefix, 0) == 0)
+          return true;
+      }
+      return false;
+    };
+    require(hasHelpPrefix("/setblock ") && hasHelpPrefix("/execute ") &&
+                hasHelpPrefix("/teleport "),
+            "/help output includes setblock, execute, and teleport");
+    require(run("help setblock") >= 1 && hasHelpPrefix("/setblock "),
+            "/help setblock shows setblock usage");
+    require(run("help nonexistent_command_xyz") == 0 &&
+                has(adminSrc, "commands.help.failed"),
+            "/help unknown command fails");
+  }
+}
+
+void testEntityInventoryMessagingAndExecuteCommands() {
+  Dispatcher dispatcher;
+  registerVanillaCommands(dispatcher);
+
+  ServerWorldSet worldSet;
+  auto owLevel = std::make_unique<DimensionLevel>();
+  owLevel->stem.id = "minecraft:overworld";
+  owLevel->world = std::make_unique<World>(overworldDimensionType(), 1000000,
+                                           "minecraft:overworld");
+  auto netherLevel = std::make_unique<DimensionLevel>();
+  netherLevel->stem.id = "minecraft:the_nether";
+  netherLevel->world = std::make_unique<World>(netherDimensionType(), 1000000,
+                                               "minecraft:the_nether");
+
+  World &world = *owLevel->world;
+  World &nether = *netherLevel->world;
+  worldSet.levels().push_back(std::move(owLevel));
+  worldSet.levels().push_back(std::move(netherLevel));
+
+  for (int cx = -1; cx <= 2; ++cx) {
+    for (int cz = -1; cz <= 2; ++cz) {
+      world.loadChunk(cx, cz);
+      nether.loadChunk(cx, cz);
+    }
+  }
+
+  auto p1 = std::make_shared<ServerPlayer>(world, Vec3{0.0, 64.0, 0.0}, "Alice");
+  auto p2 = std::make_shared<ServerPlayer>(world, Vec3{8.0, 64.0, 0.0}, "Bob");
+  world.addEntity(p1);
+  world.addEntity(p2);
+
+  auto cow1 = createEntityById(world, "minecraft:cow", Vec3{3.0, 64.0, 0.0});
+  auto cow2 = createEntityById(world, "minecraft:cow", Vec3{6.0, 64.0, 0.0});
+  auto pig1 = createEntityById(world, "minecraft:pig", Vec3{4.0, 65.0, 2.0});
+  auto pig2 = createEntityById(world, "minecraft:pig", Vec3{12.0, 66.0, -3.0});
+  auto sheep = createEntityById(world, "minecraft:sheep", Vec3{2.0, 64.0, 5.0});
+  world.addEntity(cow1);
+  world.addEntity(cow2);
+  world.addEntity(pig1);
+  world.addEntity(pig2);
+  world.addEntity(sheep);
+
+  Context ctx;
+  ctx.world = &world;
+  ctx.worlds = &worldSet;
+
+  Source src;
+  src.permissionLevel = 2;
+  src.name = "Alice";
+  src.world = &world;
+  src.entity = p1.get();
+  src.position = p1->position;
+
+  auto run = [&](const std::string &line) {
+    src.messages.clear();
+    return dispatcher.run(line, src, ctx);
+  };
+
+  // --- 1. /teleport & /tp ---
+  require(run("teleport 2.5 70.0 -1.5") == 1 &&
+              std::abs(p1->position.x - 2.5) < 1e-6 &&
+              std::abs(p1->position.y - 70.0) < 1e-6 &&
+              std::abs(p1->position.z - (-1.5)) < 1e-6,
+          "/teleport self to absolute coords");
+  src.position = p1->position;
+  require(run("tp ~1 ~-6 ~0.5") == 1 &&
+              std::abs(p1->position.x - 3.5) < 1e-6 &&
+              std::abs(p1->position.y - 64.0) < 1e-6 &&
+              std::abs(p1->position.z - (-1.0)) < 1e-6,
+          "/tp redirect self with relative ~ coords");
+  src.position = p1->position;
+  src.yaw = 0.0f;
+  src.pitch = 0.0f;
+  require(run("tp ^ ^1 ^2") == 1 &&
+              std::abs(p1->position.x - 3.5) < 1e-4 &&
+              std::abs(p1->position.y - 65.0) < 1e-4 &&
+              std::abs(p1->position.z - 1.0) < 1e-4,
+          "/tp self with local ^ coords");
+  require(run("teleport @e[type=minecraft:sheep] 5.0 64.0 5.0 90.0 15.0") == 1 &&
+              std::abs(sheep->position.x - 5.0) < 1e-6 &&
+              std::abs(sheep->yaw - 90.0f) < 1e-4f &&
+              std::abs(sheep->pitch - 15.0f) < 1e-4f,
+          "/teleport entity selector with explicit yaw/pitch");
+  // entity to entity
+  require(run("tp @e[type=minecraft:sheep] Bob") == 1 &&
+              std::abs(sheep->position.x - p2->position.x) < 1e-6 &&
+              std::abs(sheep->position.z - p2->position.z) < 1e-6,
+          "/tp entity to entity");
+  // facing <pos>
+  require(run("teleport @e[type=minecraft:sheep] 0.0 64.0 0.0 facing 10.0 64.0 0.0") == 1 &&
+              std::abs(sheep->yaw - (-90.0f)) < 1e-3f &&
+              std::abs(sheep->pitch) < 1e-3f,
+          "/teleport facing <pos> computes yaw/pitch toward +X");
+  // facing entity <target> eyes
+  p2->setPos({0.0, 64.0, 10.0});
+  require(run("teleport @e[type=minecraft:sheep] 0.0 64.0 0.0 facing entity Bob eyes") == 1 &&
+              std::abs(sheep->yaw) < 1e-3f && sheep->pitch < -1.0f,
+          "/teleport facing entity <target> eyes aims upward toward Bob's eyes");
+  // ctx.teleportEntity hook invocation
+  int hookCalls = 0;
+  Vec3 hookPos{};
+  float hookYaw = 0.0f;
+  ctx.teleportEntity = [&](Entity &ent, World &, Vec3 pos, float yaw, float pitch) {
+    ++hookCalls;
+    hookPos = pos;
+    hookYaw = yaw;
+    ent.setPos(pos);
+    ent.yaw = yaw;
+    ent.pitch = pitch;
+  };
+  require(run("tp @e[type=minecraft:sheep] 1.0 64.0 1.0 45.0 0.0") == 1 &&
+              hookCalls == 1 && std::abs(hookPos.x - 1.0) < 1e-6 &&
+              std::abs(hookYaw - 45.0f) < 1e-4f,
+          "/tp invokes ctx.teleportEntity hook");
+  ctx.teleportEntity = {};
+
+  // --- 2. /damage ---
+  auto *cowLiving = dynamic_cast<LivingEntity *>(cow1.get());
+  require(cowLiving != nullptr, "cow1 is LivingEntity");
+  const float initialCowHp = cowLiving->health();
+  require(run("damage @n[type=minecraft:cow] 3.5 minecraft:player_attack by Alice") == 1 &&
+              has(src, "commands.damage.success") &&
+              cowLiving->health() < initialCowHp &&
+              std::abs(cowLiving->health() - (initialCowHp - 3.5f)) < 1e-4f,
+          "/damage with type and by attacker reduces mob health");
+  // /damage at <pos> (on cow2)
+  auto *cow2Living = dynamic_cast<LivingEntity *>(cow2.get());
+  const float cow2Hp = cow2Living->health();
+  require(run("damage @n[type=minecraft:cow,sort=furthest] 2.0 minecraft:generic at 0 64 0") == 1 &&
+              std::abs(cow2Living->health() - (cow2Hp - 2.0f)) < 1e-4f,
+          "/damage at <pos> reduces target health");
+
+  // --- 3. /kill ---
+  require(run("kill @e[type=minecraft:cow]") == 2 &&
+              cow1->isRemoved() && cow2->isRemoved() &&
+              !pig1->isRemoved() && !sheep->isRemoved(),
+          "/kill @e[type=minecraft:cow] removes only cows");
+  // Default /kill kills self
+  auto tempVictim = createEntityById(world, "minecraft:sheep", Vec3{0.0, 64.0, 0.0});
+  world.addEntity(tempVictim);
+  {
+    Source victimSrc = src.withEntity(tempVictim.get());
+    require(dispatcher.run("kill", victimSrc, ctx) == 1 &&
+                tempVictim->isRemoved(),
+            "/kill with no args kills source entity");
+  }
+
+  // --- 4. /give ---
+  std::vector<ItemStack> pickedItems;
+  p2->onItemPickup = [&](const ItemStack &st) {
+    pickedItems.push_back(st);
+    return st.count;
+  };
+  require(run("give Bob minecraft:diamond 5") == 1 &&
+              pickedItems.size() == 1 &&
+              pickedItems.front().is("minecraft:diamond") &&
+              pickedItems.front().count == 5,
+          "/give delivers stack to player via onItemPickup");
+  // Overflow / no-pickup drops ItemEntity into world
+  p2->onItemPickup = {};
+  const std::size_t beforeGiveDrop = world.entities.size();
+  require(run("give @a[name=Bob] minecraft:emerald 3") == 1 &&
+              world.entities.size() == beforeGiveDrop + 1,
+          "/give drops ItemEntity when onItemPickup does not absorb");
+  auto *dropped = dynamic_cast<ItemEntity *>(world.entities.back().get());
+  require(dropped != nullptr && dropped->item.is("minecraft:emerald") &&
+              dropped->item.count == 3,
+          "/give spawned ItemEntity with exact item and count");
+
+  // --- 5. /clear ---
+  p1->setItemSlot(EquipmentSlot::MainHand, itemStack("minecraft:iron_ingot", 10));
+  p1->setItemSlot(EquipmentSlot::OffHand, itemStack("minecraft:gold_ingot", 4));
+  // dry run maxCount=0 counts without removing
+  require(run("clear Alice minecraft:iron_ingot 0") == 10 &&
+              has(src, "commands.clear.test.single") &&
+              p1->getItemBySlot(EquipmentSlot::MainHand).count == 10,
+          "/clear maxCount=0 dry-runs and preserves stack");
+  // maxCount>0 removes partial count
+  require(run("clear Alice minecraft:iron_ingot 4") == 4 &&
+              has(src, "commands.clear.success.single") &&
+              p1->getItemBySlot(EquipmentSlot::MainHand).count == 6,
+          "/clear maxCount=4 removes exact count");
+  // wildcard * clears all remaining slots
+  require(run("clear Alice *") == 10 &&
+              p1->getItemBySlot(EquipmentSlot::MainHand).empty() &&
+              p1->getItemBySlot(EquipmentSlot::OffHand).empty(),
+          "/clear * removes all remaining items");
+
+  // --- 6. /experience & /xp ---
+  require(run("experience set Bob 0 levels") == 1, "reset Bob levels");
+  require(run("experience set Bob 0 points") == 1, "reset Bob points");
+  require(run("experience add Bob 10 points") == 1,
+          "/experience add points");
+  require(run("xp query Bob levels") == 1 &&
+              has(src, "commands.experience.query.levels"),
+          "/xp query levels after adding 10 points (level 1, 3 pts)");
+  require(run("xp query Bob points") == 3 &&
+              has(src, "commands.experience.query.points"),
+          "/xp query points returns 3");
+  require(run("xp add Bob 4 levels") == 1 && p2->experienceLevel == 5,
+          "/xp add levels");
+  require(run("experience set Bob 2 levels") == 1 && p2->experienceLevel == 2,
+          "/experience set levels");
+  require(run("experience set Bob 5 points") == 1 &&
+              run("xp query Bob points") == 5,
+          "/experience set points");
+  require(run("experience set Bob 99999 points") == 0 &&
+              has(src, "commands.experience.set.points.invalid"),
+          "/experience set points >= needed fails");
+
+  // --- 7. /tag ---
+  require(run("tag @e[type=minecraft:sheep] add boss") == 1 &&
+              has(src, "commands.tag.add.success.single"),
+          "/tag add boss");
+  require(run("tag @e[tag=boss] list") == 1 &&
+              has(src, "commands.tag.list.single.success"),
+          "@e[tag=boss] matches after /tag add");
+  require(run("tag @e[tag=boss] remove boss") == 1 &&
+              has(src, "commands.tag.remove.success.single"),
+          "/tag remove boss");
+  require(run("tag @e[tag=boss] list") == 0 &&
+              has(src, "argument.entity.notfound.entity"),
+          "@e[tag=boss] stops matching after /tag remove");
+
+  // --- 8. /ride ---
+  require(run("ride @n[type=minecraft:sheep] mount @n[type=minecraft:pig]") == 1 &&
+              has(src, "commands.ride.mount.success") &&
+              sheep->getVehicle().get() == pig1.get(),
+          "/ride mount attaches passenger to vehicle");
+  require(run("ride @n[type=minecraft:sheep] dismount") == 1 &&
+              has(src, "commands.ride.dismount.success") &&
+              sheep->getVehicle() == nullptr,
+          "/ride dismount detaches passenger");
+  // Reject self-mount and player-as-vehicle
+  require(run("ride @n[type=minecraft:sheep] mount @n[type=minecraft:sheep]") == 0 &&
+              has(src, "commands.ride.mount.failure.loop"),
+          "/ride rejects self-mount");
+  require(run("ride @n[type=minecraft:sheep] mount Bob") == 0 &&
+              has(src, "commands.ride.mount.failure.cant_ride_players"),
+          "/ride rejects player-as-vehicle");
+
+  // --- 9. /say ---
+  std::string chatOut;
+  ctx.broadcastChat = [&](std::string_view msg) { chatOut = std::string(msg); };
+  require(run("say hello world 123") == 1 && chatOut == "[Alice] hello world 123" &&
+              has(src, "chat.type.announcement"),
+          "/say broadcasts [SenderName] message");
+  ctx.broadcastChat = {};
+
+  // --- 10. /list & /list uuids ---
+  require(run("list") == 2 && has(src, "commands.list.players") &&
+              find(src, "commands.list.players").args[0] == "2" &&
+              find(src, "commands.list.players").args[2].find("Alice") !=
+                  std::string::npos &&
+              find(src, "commands.list.players").args[2].find("Bob") !=
+                  std::string::npos,
+          "/list reports online players");
+  require(run("list uuids") == 2 &&
+              find(src, "commands.list.players").args[2].find('(') !=
+                  std::string::npos,
+          "/list uuids includes player UUIDs");
+
+  // --- 11. /execute ---
+  // 11a. as @e[type=pig] at @s run setblock ~ ~-1 ~ gold_block
+  require(run("execute as @e[type=minecraft:pig] at @s run setblock ~ ~-1 ~ minecraft:gold_block") == 2,
+          "/execute as @e[type=pig] at @s forks for both pigs");
+  require(world.getBlock({4, 64, 2}).is(Blocks::GOLD_BLOCK) &&
+              world.getBlock({12, 65, -3}).is(Blocks::GOLD_BLOCK),
+          "each pig placed gold_block under its own position");
+
+  // 11b. positioned + align xyz
+  require(run("execute positioned 10.75 70.9 10.25 align xyz run setblock ~ ~ ~ minecraft:diamond_block") == 1 &&
+              world.getBlock({10, 70, 10}).is(Blocks::DIAMOND_BLOCK),
+          "/execute positioned + align xyz floors to (10, 70, 10)");
+
+  // 11c. anchored eyes positioned ^ ^ ^2 (yaw=0 -> +Z, y = pos.y + eyeHeight)
+  p1->setPos({0.0, 64.0, 0.0});
+  p1->yaw = 0.0f;
+  p1->pitch = 0.0f;
+  src.position = p1->position;
+  src.yaw = 0.0f;
+  src.pitch = 0.0f;
+  const int expectedEyeY = static_cast<int>(std::floor(64.0 + p1->eyeHeight()));
+  require(run("execute anchored eyes positioned ^ ^ ^2 run setblock ~ ~ ~ minecraft:emerald_block") == 1 &&
+              world.getBlock({0, expectedEyeY, 2}).is(Blocks::EMERALD_BLOCK),
+          "/execute anchored eyes positioned ^ ^ ^2 uses eye height");
+
+  // 11d. rotated 90 0 positioned ^ ^ ^3 (yaw=90 -> -X)
+  require(run("execute positioned 5.0 68.0 5.0 rotated 90 0 positioned ^ ^ ^3 run setblock ~ ~ ~ minecraft:iron_block") == 1 &&
+              world.getBlock({2, 68, 5}).is(Blocks::IRON_BLOCK),
+          "/execute rotated 90 0 positioned ^ ^ ^3 moves -3 along X");
+
+  // 11e. facing 10 64 0 positioned ^ ^ ^2 (from 0,64,0 toward 10,64,0 -> +X)
+  require(run("execute positioned 0.0 64.0 0.0 facing 10.0 64.0 0.0 positioned ^ ^ ^2 run setblock ~ ~ ~ minecraft:lapis_block") == 1 &&
+              world.getBlock({2, 64, 0}).is(Blocks::LAPIS_BLOCK),
+          "/execute facing <pos> positioned ^ ^ ^2 moves +2 along X");
+
+  // 11f. if block / unless block + bare conditional
+  require(run("execute if block 10 70 10 minecraft:diamond_block run setblock 10 71 10 minecraft:torch") == 1 &&
+              world.getBlock({10, 71, 10}).is(Blocks::TORCH),
+          "/execute if block succeeds when matched");
+  require(run("execute unless block 10 70 10 minecraft:diamond_block run setblock 10 72 10 minecraft:stone") == 0 &&
+              world.getBlock({10, 72, 10}).isAir(),
+          "/execute unless block skips when matched");
+  require(run("execute if block 10 70 10 minecraft:diamond_block") == 1 &&
+              has(src, "commands.execute.conditional.pass"),
+          "bare /execute if block returns 1 on pass");
+  require(run("execute if block 10 70 10 minecraft:dirt") == 0 &&
+              has(src, "commands.execute.conditional.fail"),
+          "bare /execute if block returns 0 on fail");
+
+  // 11g. if blocks all / masked
+  require(run("setblock 1 75 1 minecraft:stone") == 1 &&
+              run("setblock 1 75 2 minecraft:air") >= 0 &&
+              run("setblock 5 75 1 minecraft:stone") == 1 &&
+              run("setblock 5 75 2 minecraft:cobblestone") == 1,
+          "setup blocks for if blocks");
+  require(run("execute if blocks 1 75 1 1 75 2 5 75 1 all") == 0,
+          "/execute if blocks all fails when air vs cobblestone differs");
+  require(run("execute if blocks 1 75 1 1 75 2 5 75 1 masked run setblock 5 76 1 minecraft:gold_block") == 1 &&
+              world.getBlock({5, 76, 1}).is(Blocks::GOLD_BLOCK),
+          "/execute if blocks masked ignores source air and runs");
+
+  // 11h. if entity / unless entity
+  pig1->commandTags.insert("boss");
+  require(run("execute if entity @e[tag=boss] run setblock 4 68 2 minecraft:redstone_block") == 1 &&
+              world.getBlock({4, 68, 2}).is(Blocks::REDSTONE_BLOCK),
+          "/execute if entity matches @e[tag=boss]");
+  require(run("execute unless entity @e[tag=boss] run setblock 4 69 2 minecraft:redstone_block") == 0 &&
+              world.getBlock({4, 69, 2}).isAir(),
+          "/execute unless entity skips when @e[tag=boss] exists");
+
+  // 11i. if loaded
+  require(run("execute if loaded 0 64 0") == 1,
+          "/execute if loaded passes on loaded chunk");
+  require(run("execute if loaded 1000 64 1000") == 0,
+          "/execute if loaded fails on unloaded chunk");
+
+  // 11j. if dimension & in <dim>
+  require(run("execute if dimension minecraft:overworld") == 1 &&
+              run("execute unless dimension minecraft:the_nether") == 1,
+          "/execute if/unless dimension");
+  require(run("execute in minecraft:the_nether run setblock 3 64 3 minecraft:netherrack") == 1 &&
+              nether.getBlock({3, 64, 3}).is(Blocks::NETHERRACK) &&
+              world.getBlock({3, 64, 3}).isAir(),
+          "/execute in minecraft:the_nether executes in nether world");
+}
+
+void testMigratedCommandsWithRealSelectors() {
+  Dispatcher dispatcher;
+  registerVanillaCommands(dispatcher);
+
+  World world;
+  world.loadChunk(0, 0);
+
+  auto alice =
+      std::make_shared<ServerPlayer>(world, Vec3{0.0, 64.0, 0.0}, "Alice");
+  alice->creative = true;
+  world.addEntity(alice);
+
+  auto cow = createEntityById(world, "minecraft:cow", Vec3{3.0, 64.0, 0.0});
+  world.addEntity(cow);
+
+  Context ctx;
+  ctx.world = &world;
+  Source src;
+  src.permissionLevel = 2;
+  src.name = "Console";
+  src.world = &world;
+  src.position = {4.0, 64.0, 4.0};
+
+  // /gamemode survival @a[name=Alice]
+  require(dispatcher.run("gamemode survival @a[name=Alice]", src, ctx) == 1 &&
+              !alice->creative && !alice->isSpectator() && !alice->adventure &&
+              alice->mayBuild,
+          "/gamemode survival @a[name=Alice] resolved selector cleanly");
+
+  // /summon minecraft:pig ~1 ~ ~ {NoAI:1b}
+  src.messages.clear();
+  require(dispatcher.run("summon minecraft:pig ~1 ~ ~ {NoAI:1b}", src, ctx) == 1 &&
+              has(src, "commands.summon.success"),
+          "/summon minecraft:pig ~1 ~ ~ {NoAI:1b} succeeded");
+  Mob *summonedPig = nullptr;
+  for (const auto &ent : world.entities) {
+    if (ent && ent->typeName() == "minecraft:pig") {
+      summonedPig = dynamic_cast<Mob *>(ent.get());
+      break;
+    }
+  }
+  require(summonedPig != nullptr &&
+              std::abs(summonedPig->position.x - 5.0) < 1e-6 &&
+              std::abs(summonedPig->position.y - 64.0) < 1e-6 &&
+              std::abs(summonedPig->position.z - 4.0) < 1e-6 &&
+              summonedPig->isNoAi(),
+          "/summon placed pig at ~1 ~ ~ with NoAI=true");
+
+  // /effect give @e[type=minecraft:cow] minecraft:speed 10 1 true
+  src.messages.clear();
+  require(dispatcher.run("effect give @e[type=minecraft:cow] minecraft:speed 10 1 true",
+                         src, ctx) == 1 &&
+              has(src, "commands.effect.give.success.single"),
+          "/effect give on @e[type=minecraft:cow]");
+  auto *cowLiving = dynamic_cast<LivingEntity *>(cow.get());
+  require(cowLiving != nullptr, "cow is LivingEntity");
+  const auto *eff = cowLiving->getEffect(MobEffectId::Speed);
+  require(eff != nullptr && eff->duration == 200 && eff->amplifier == 1 &&
+              !eff->visible,
+          "/effect give applied speed for 200 ticks, amp 1, hideParticles=true");
+}
 } // namespace
 
 int main() {
@@ -1061,6 +2342,14 @@ int main() {
     lootCommands();
     enchantCommands();
     effectCommands();
+    testStringReader();
+    testCoordinatesAndRanges();
+    testEntitySelectorsAndNbt();
+    testBlockItemParticleAndEnumInputs();
+    testFluentBuilderRedirectForkAndSuggestions();
+    testWorldBlockAndAudioVisualCommands();
+    testEntityInventoryMessagingAndExecuteCommands();
+    testMigratedCommandsWithRealSelectors();
     std::cout << "command tests passed\n";
     return 0;
   } catch (const std::exception &e) {

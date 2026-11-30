@@ -1,0 +1,1102 @@
+#include "tuff/commands/command.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/level/world.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace tuff::command {
+
+// ---------------------------------------------------------------------------
+// Source
+// ---------------------------------------------------------------------------
+
+void Source::success(std::string key, std::vector<std::string> args,
+                     bool broadcast) {
+  if (silent)
+    return;
+  messages.push_back(
+      Message{std::move(key), std::move(args), false, broadcast});
+}
+
+void Source::failure(std::string key, std::vector<std::string> args) {
+  if (silent)
+    return;
+  messages.push_back(Message{std::move(key), std::move(args), true, false});
+}
+
+Vec3 Source::anchorPosition() const {
+  if (anchorEyes && entity)
+    return position + Vec3{0.0, entity->eyeHeight(), 0.0};
+  return position;
+}
+
+Source Source::withWorld(World *w) const {
+  Source copy = *this;
+  copy.world = w;
+  return copy;
+}
+
+Source Source::withPosition(Vec3 pos) const {
+  Source copy = *this;
+  copy.position = pos;
+  return copy;
+}
+
+Source Source::withRotation(float newYaw, float newPitch) const {
+  Source copy = *this;
+  copy.yaw = newYaw;
+  copy.pitch = newPitch;
+  return copy;
+}
+
+Source Source::withEntity(Entity *e) const {
+  Source copy = *this;
+  copy.entity = e;
+  return copy;
+}
+
+Source Source::withPermission(int level) const {
+  Source copy = *this;
+  copy.permissionLevel = level;
+  return copy;
+}
+
+Source Source::withAnchor(bool eyes) const {
+  Source copy = *this;
+  copy.anchorEyes = eyes;
+  return copy;
+}
+
+Source Source::withAnchor(EntityAnchor anchor) const {
+  return withAnchor(anchor == EntityAnchor::Eyes);
+}
+
+Source Source::withSuppressedOutput(bool sup) const {
+  Source copy = *this;
+  copy.silent = sup;
+  return copy;
+}
+
+// ---------------------------------------------------------------------------
+// CommandContext
+// ---------------------------------------------------------------------------
+
+bool CommandContext::has(std::string_view name) const noexcept {
+  return values_.contains(name);
+}
+
+bool CommandContext::getBool(std::string_view name) const {
+  return get<bool>(name);
+}
+
+int CommandContext::getInt(std::string_view name) const {
+  const auto it = values_.find(name);
+  if (it == values_.end())
+    throw std::out_of_range("missing command argument");
+  if (const auto *i = std::get_if<int>(&it->second))
+    return *i;
+  if (const auto *l = std::get_if<std::int64_t>(&it->second))
+    return static_cast<int>(*l);
+  if (const auto *f = std::get_if<float>(&it->second))
+    return static_cast<int>(*f);
+  if (const auto *d = std::get_if<double>(&it->second))
+    return static_cast<int>(*d);
+  if (const auto *gm = std::get_if<GameMode>(&it->second))
+    return static_cast<int>(*gm);
+  throw std::bad_variant_access{};
+}
+
+std::int64_t CommandContext::getLong(std::string_view name) const {
+  const auto it = values_.find(name);
+  if (it == values_.end())
+    throw std::out_of_range("missing command argument");
+  if (const auto *l = std::get_if<std::int64_t>(&it->second))
+    return *l;
+  if (const auto *i = std::get_if<int>(&it->second))
+    return static_cast<std::int64_t>(*i);
+  throw std::bad_variant_access{};
+}
+
+float CommandContext::getFloat(std::string_view name) const {
+  const auto it = values_.find(name);
+  if (it == values_.end())
+    throw std::out_of_range("missing command argument");
+  if (const auto *f = std::get_if<float>(&it->second))
+    return *f;
+  if (const auto *d = std::get_if<double>(&it->second))
+    return static_cast<float>(*d);
+  if (const auto *i = std::get_if<int>(&it->second))
+    return static_cast<float>(*i);
+  throw std::bad_variant_access{};
+}
+
+double CommandContext::getDouble(std::string_view name) const {
+  const auto it = values_.find(name);
+  if (it == values_.end())
+    throw std::out_of_range("missing command argument");
+  if (const auto *d = std::get_if<double>(&it->second))
+    return *d;
+  if (const auto *f = std::get_if<float>(&it->second))
+    return static_cast<double>(*f);
+  if (const auto *i = std::get_if<int>(&it->second))
+    return static_cast<double>(*i);
+  if (const auto *l = std::get_if<std::int64_t>(&it->second))
+    return static_cast<double>(*l);
+  throw std::bad_variant_access{};
+}
+
+const std::string &CommandContext::getString(std::string_view name) const {
+  if (const auto it = values_.find(name); it != values_.end()) {
+    if (const auto *s = std::get_if<std::string>(&it->second))
+      return *s;
+  }
+  if (const auto rit = raw_.find(name); rit != raw_.end())
+    return rit->second;
+  throw std::out_of_range("missing string command argument");
+}
+
+const Coordinates &CommandContext::getCoords(std::string_view name) const {
+  return get<Coordinates>(name);
+}
+
+const RotationCoord &CommandContext::getRotation(std::string_view name) const {
+  return get<RotationCoord>(name);
+}
+
+const RelativeCoord &CommandContext::getAngle(std::string_view name) const {
+  return get<RelativeCoord>(name);
+}
+
+const EntitySelector &CommandContext::getSelector(std::string_view name) const {
+  return get<EntitySelector>(name);
+}
+
+const BlockStateInput &
+CommandContext::getBlockState(std::string_view name) const {
+  return get<BlockStateInput>(name);
+}
+
+const BlockPredicateInput &
+CommandContext::getBlockPredicate(std::string_view name) const {
+  return get<BlockPredicateInput>(name);
+}
+
+const ItemInput &CommandContext::getItem(std::string_view name) const {
+  return get<ItemInput>(name);
+}
+
+const ItemPredicateInput &
+CommandContext::getItemPredicate(std::string_view name) const {
+  return get<ItemPredicateInput>(name);
+}
+
+const ParticleInput &CommandContext::getParticle(std::string_view name) const {
+  return get<ParticleInput>(name);
+}
+
+const nbt::Tag &CommandContext::getNbt(std::string_view name) const {
+  return get<nbt::Tag>(name);
+}
+
+const NumberRange &CommandContext::getRange(std::string_view name) const {
+  return get<NumberRange>(name);
+}
+
+SwizzleMask CommandContext::getSwizzle(std::string_view name) const {
+  return get<SwizzleMask>(name);
+}
+
+EntityAnchor CommandContext::getAnchor(std::string_view name) const {
+  return get<EntityAnchor>(name);
+}
+
+GameMode CommandContext::getGameMode(std::string_view name) const {
+  return get<GameMode>(name);
+}
+
+TemplateRotation
+CommandContext::getTemplateRotation(std::string_view name) const {
+  return get<TemplateRotation>(name);
+}
+
+TemplateMirror CommandContext::getTemplateMirror(std::string_view name) const {
+  return get<TemplateMirror>(name);
+}
+
+const UuidValue &CommandContext::getUuid(std::string_view name) const {
+  return get<UuidValue>(name);
+}
+
+std::string_view CommandContext::rawInput(std::string_view name) const noexcept {
+  const auto it = raw_.find(name);
+  return it == raw_.end() ? std::string_view{} : std::string_view(it->second);
+}
+
+void CommandContext::set(std::string name, ArgumentValue value,
+                         std::string raw) {
+  raw_[name] = std::move(raw);
+  values_[std::move(name)] = std::move(value);
+}
+
+void CommandContext::setNumericCompat(std::string name, double value) {
+  legacyValues_[std::move(name)] = value;
+}
+
+void CommandContext::setStringCompat(std::string name, std::string value) {
+  legacyStrings_[std::move(name)] = std::move(value);
+}
+
+// ---------------------------------------------------------------------------
+// Node & Dispatcher
+// ---------------------------------------------------------------------------
+
+Node &Node::addChild(std::unique_ptr<Node> child) {
+  if (child->kind == Kind::Literal) {
+    for (auto &existing : children) {
+      if (existing->kind == Kind::Literal && existing->name == child->name) {
+        if (!existing->requirement && child->requirement)
+          existing->requirement = std::move(child->requirement);
+        if (!existing->executesTyped && child->executesTyped)
+          existing->executesTyped = std::move(child->executesTyped);
+        if (!existing->executes && child->executes)
+          existing->executes = std::move(child->executes);
+        if (!existing->executesWithStrings && child->executesWithStrings)
+          existing->executesWithStrings = std::move(child->executesWithStrings);
+        if (!existing->redirectTarget && child->redirectTarget) {
+          existing->redirectTarget = child->redirectTarget;
+          existing->isFork = child->isFork;
+          existing->redirectModifier = std::move(child->redirectModifier);
+        }
+        for (auto &grandchild : child->children)
+          existing->addChild(std::move(grandchild));
+        return *existing;
+      }
+    }
+  }
+  children.push_back(std::move(child));
+  return *children.back();
+}
+
+Dispatcher::Dispatcher() : root_(std::make_unique<Node>()) {}
+Node &Dispatcher::root() { return *root_; }
+const Node &Dispatcher::root() const { return *root_; }
+
+Node &Dispatcher::registerCommand(LiteralBuilder builder) {
+  return root_->addChild(builder.build());
+}
+
+Node &Dispatcher::registerCommand(std::unique_ptr<Node> node) {
+  return root_->addChild(std::move(node));
+}
+
+namespace {
+
+bool checkMinBounds(const Node &node, double value) {
+  if (node.hasMinimum)
+    return value >= node.minimum;
+  if (!node.hasMaximum && (node.minimum != 0.0 || node.maximum != 0.0))
+    return value >= node.minimum;
+  return true;
+}
+
+bool checkMaxBounds(const Node &node, double value) {
+  if (node.hasMaximum)
+    return value <= node.maximum;
+  if (!node.hasMinimum && (node.minimum != 0.0 || node.maximum != 0.0))
+    return value <= node.maximum;
+  return true;
+}
+
+bool parseArgumentInto(const Node &node, StringReader &reader,
+                       CommandContext &ctx) {
+  const std::size_t start = reader.cursor();
+  CommandSyntaxError err;
+  bool isGreedy = false;
+
+  switch (node.argumentKind) {
+  case Node::ArgumentKind::Bool: {
+    auto v = reader.readBoolean(&err);
+    if (!v)
+      return false;
+    ctx.set(node.name, *v,
+            reader.string().substr(start, reader.cursor() - start));
+    ctx.setNumericCompat(node.name, *v ? 1.0 : 0.0);
+    break;
+  }
+  case Node::ArgumentKind::Float: {
+    auto v = reader.readFloat(&err);
+    if (!v)
+      return false;
+    const double d = static_cast<double>(*v);
+    if (!checkMinBounds(node, static_cast<double>(*v)) ||
+        !checkMaxBounds(node, static_cast<double>(*v))) {
+      // Match legacy float comparison precision
+      if (node.hasMinimum && *v < static_cast<float>(node.minimum)) {
+        reader.setCursor(start);
+        return false;
+      }
+      if (node.hasMaximum && *v > static_cast<float>(node.maximum)) {
+        reader.setCursor(start);
+        return false;
+      }
+      if (!node.hasMinimum && !node.hasMaximum &&
+          (node.minimum != 0.0 || node.maximum != 0.0) &&
+          (*v < static_cast<float>(node.minimum) ||
+           *v > static_cast<float>(node.maximum))) {
+        reader.setCursor(start);
+        return false;
+      }
+    }
+    ctx.set(node.name, *v,
+            reader.string().substr(start, reader.cursor() - start));
+    ctx.setNumericCompat(node.name, d);
+    break;
+  }
+  case Node::ArgumentKind::Double: {
+    auto v = reader.readDouble(&err);
+    if (!v || !checkMinBounds(node, *v) || !checkMaxBounds(node, *v)) {
+      reader.setCursor(start);
+      return false;
+    }
+    ctx.set(node.name, *v,
+            reader.string().substr(start, reader.cursor() - start));
+    ctx.setNumericCompat(node.name, *v);
+    break;
+  }
+  case Node::ArgumentKind::Integer: {
+    auto v = reader.readInt(&err);
+    if (!v || !checkMinBounds(node, static_cast<double>(*v)) ||
+        !checkMaxBounds(node, static_cast<double>(*v))) {
+      reader.setCursor(start);
+      return false;
+    }
+    ctx.set(node.name, *v,
+            reader.string().substr(start, reader.cursor() - start));
+    ctx.setNumericCompat(node.name, static_cast<double>(*v));
+    break;
+  }
+  case Node::ArgumentKind::Long: {
+    auto v = reader.readLong(&err);
+    if (!v || !checkMinBounds(node, static_cast<double>(*v)) ||
+        !checkMaxBounds(node, static_cast<double>(*v))) {
+      reader.setCursor(start);
+      return false;
+    }
+    ctx.set(node.name, *v,
+            reader.string().substr(start, reader.cursor() - start));
+    ctx.setNumericCompat(node.name, static_cast<double>(*v));
+    break;
+  }
+  case Node::ArgumentKind::StringWord: {
+    std::string s = reader.readUnquotedString();
+    if (s.empty()) {
+      reader.setCursor(start);
+      return false;
+    }
+    ctx.set(node.name, s, s);
+    ctx.setStringCompat(node.name, s);
+    break;
+  }
+  case Node::ArgumentKind::StringQuotable: {
+    if (!reader.canRead())
+      return false;
+    const bool quoted = StringReader::isQuotedStringStart(reader.peek());
+    auto s = reader.readString(&err);
+    if (!s || (!quoted && s->empty())) {
+      reader.setCursor(start);
+      return false;
+    }
+    ctx.set(node.name, *s,
+            reader.string().substr(start, reader.cursor() - start));
+    ctx.setStringCompat(node.name, *s);
+    break;
+  }
+  case Node::ArgumentKind::StringGreedy:
+  case Node::ArgumentKind::Message: {
+    const std::string_view rem = reader.getRemaining();
+    if (rem.empty())
+      return false;
+    std::string s(rem);
+    reader.setCursor(reader.totalLength());
+    ctx.set(node.name, s, s);
+    ctx.setStringCompat(node.name, s);
+    isGreedy = true;
+    break;
+  }
+  case Node::ArgumentKind::EntitySingle: {
+    auto sel = parseEntitySelector(reader, true, false, &err);
+    if (!sel)
+      return false;
+    const std::string raw =
+        reader.string().substr(start, reader.cursor() - start);
+    ctx.set(node.name, std::move(*sel), raw);
+    ctx.setStringCompat(node.name, raw);
+    break;
+  }
+  case Node::ArgumentKind::Entities: {
+    auto sel = parseEntitySelector(reader, false, false, &err);
+    if (!sel)
+      return false;
+    const std::string raw =
+        reader.string().substr(start, reader.cursor() - start);
+    ctx.set(node.name, std::move(*sel), raw);
+    ctx.setStringCompat(node.name, raw);
+    break;
+  }
+  case Node::ArgumentKind::PlayerSingle: {
+    auto sel = parseEntitySelector(reader, true, true, &err);
+    if (!sel)
+      return false;
+    const std::string raw =
+        reader.string().substr(start, reader.cursor() - start);
+    ctx.set(node.name, std::move(*sel), raw);
+    ctx.setStringCompat(node.name, raw);
+    break;
+  }
+  case Node::ArgumentKind::Players: {
+    auto sel = parseEntitySelector(reader, false, true, &err);
+    if (!sel)
+      return false;
+    const std::string raw =
+        reader.string().substr(start, reader.cursor() - start);
+    ctx.set(node.name, std::move(*sel), raw);
+    ctx.setStringCompat(node.name, raw);
+    break;
+  }
+  case Node::ArgumentKind::BlockPos: {
+    auto pos = parseBlockPos(reader, &err);
+    if (!pos)
+      return false;
+    ctx.set(node.name, *pos,
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::ColumnPos: {
+    auto pos = parseColumnPos(reader, &err);
+    if (!pos)
+      return false;
+    ctx.set(node.name, *pos,
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::Vec3: {
+    auto pos = parseVec3(reader, true, &err);
+    if (!pos)
+      return false;
+    ctx.set(node.name, *pos,
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::Vec2: {
+    auto pos = parseVec2(reader, true, &err);
+    if (!pos)
+      return false;
+    ctx.set(node.name, *pos,
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::BlockState: {
+    auto bs = parseBlockStateInput(reader, true, &err);
+    if (!bs)
+      return false;
+    ctx.set(node.name, std::move(*bs),
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::BlockPredicate: {
+    auto bp = parseBlockPredicateInput(reader, &err);
+    if (!bp)
+      return false;
+    ctx.set(node.name, std::move(*bp),
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::ItemStack: {
+    auto item = parseItemInput(reader, &err);
+    if (!item)
+      return false;
+    ctx.set(node.name, std::move(*item),
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::ItemPredicate: {
+    auto pred = parseItemPredicateInput(reader, &err);
+    if (!pred)
+      return false;
+    ctx.set(node.name, std::move(*pred),
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::Color: {
+    auto c = parseColor(reader, &err);
+    if (!c)
+      return false;
+    ctx.set(node.name, *c, *c);
+    ctx.setStringCompat(node.name, *c);
+    break;
+  }
+  case Node::ArgumentKind::NbtCompoundTag: {
+    auto tag = parseSnbtCompound(reader, &err);
+    if (!tag)
+      return false;
+    ctx.set(node.name, std::move(*tag),
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::NbtTag: {
+    auto tag = parseSnbtTag(reader, &err);
+    if (!tag)
+      return false;
+    ctx.set(node.name, std::move(*tag),
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::Swizzle: {
+    auto sw = parseSwizzle(reader, &err);
+    if (!sw)
+      return false;
+    ctx.set(node.name, *sw,
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::Rotation: {
+    auto rot = parseRotation(reader, &err);
+    if (!rot)
+      return false;
+    ctx.set(node.name, *rot,
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::EntityAnchor: {
+    auto anc = parseEntityAnchor(reader, &err);
+    if (!anc)
+      return false;
+    ctx.set(node.name, *anc,
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::IntRange: {
+    auto r = parseIntRange(reader, &err);
+    if (!r)
+      return false;
+    ctx.set(node.name, *r,
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::FloatRange: {
+    auto r = parseFloatRange(reader, &err);
+    if (!r)
+      return false;
+    ctx.set(node.name, *r,
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::Dimension: {
+    auto id = reader.readIdentifier(&err);
+    if (!id)
+      return false;
+    ctx.set(node.name, *id, *id);
+    ctx.setStringCompat(node.name, *id);
+    break;
+  }
+  case Node::ArgumentKind::GameMode: {
+    auto gm = parseGameMode(reader, &err);
+    if (!gm)
+      return false;
+    ctx.set(node.name, *gm,
+            reader.string().substr(start, reader.cursor() - start));
+    ctx.setNumericCompat(node.name, static_cast<double>(static_cast<int>(*gm)));
+    break;
+  }
+  case Node::ArgumentKind::Time: {
+    auto ticks = parseTimeDuration(reader, static_cast<int>(node.minimum), &err);
+    if (!ticks)
+      return false;
+    ctx.set(node.name, *ticks,
+            reader.string().substr(start, reader.cursor() - start));
+    ctx.setNumericCompat(node.name, static_cast<double>(*ticks));
+    break;
+  }
+  case Node::ArgumentKind::Identifier: {
+    auto id = reader.readIdentifier(&err);
+    if (!id)
+      return false;
+    ctx.set(node.name, *id, *id);
+    ctx.setStringCompat(node.name, *id);
+    break;
+  }
+  case Node::ArgumentKind::Particle: {
+    auto p = parseParticleInput(reader, &err);
+    if (!p)
+      return false;
+    ctx.set(node.name, std::move(*p),
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::Resource: {
+    auto id = reader.readIdentifier(&err);
+    if (!id)
+      return false;
+    if (!node.resourceValues.empty()) {
+      const auto found = node.resourceValues.find(*id);
+      if (found == node.resourceValues.end()) {
+        reader.setCursor(start);
+        return false;
+      }
+      ctx.setNumericCompat(node.name, static_cast<double>(found->second));
+    }
+    ctx.set(node.name, *id, *id);
+    ctx.setStringCompat(node.name, *id);
+    break;
+  }
+  case Node::ArgumentKind::ResourceOrTag: {
+    bool isTag = false;
+    if (reader.canRead() && reader.peek() == '#') {
+      isTag = true;
+      reader.skip();
+    }
+    auto id = reader.readIdentifier(&err);
+    if (!id) {
+      reader.setCursor(start);
+      return false;
+    }
+    const std::string val = isTag ? ("#" + *id) : *id;
+    if (!isTag && !node.resourceValues.empty()) {
+      const auto found = node.resourceValues.find(*id);
+      if (found == node.resourceValues.end()) {
+        reader.setCursor(start);
+        return false;
+      }
+      ctx.setNumericCompat(node.name, static_cast<double>(found->second));
+    }
+    ctx.set(node.name, val, val);
+    ctx.setStringCompat(node.name, val);
+    break;
+  }
+  case Node::ArgumentKind::ResourceKey: {
+    auto id = reader.readIdentifier(&err);
+    if (!id)
+      return false;
+    if (!node.resourceValues.empty()) {
+      const auto found = node.resourceValues.find(*id);
+      if (found == node.resourceValues.end()) {
+        reader.setCursor(start);
+        return false;
+      }
+      ctx.setNumericCompat(node.name, static_cast<double>(found->second));
+    }
+    ctx.set(node.name, *id, *id);
+    ctx.setStringCompat(node.name, *id);
+    break;
+  }
+  case Node::ArgumentKind::Uuid: {
+    auto u = parseUuid(reader, &err);
+    if (!u)
+      return false;
+    ctx.set(node.name, *u, u->canonical);
+    break;
+  }
+  case Node::ArgumentKind::Angle: {
+    auto a = parseAngle(reader, &err);
+    if (!a)
+      return false;
+    ctx.set(node.name, *a,
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::TemplateRotation: {
+    auto r = parseTemplateRotation(reader, &err);
+    if (!r)
+      return false;
+    ctx.set(node.name, *r,
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  case Node::ArgumentKind::TemplateMirror: {
+    auto m = parseTemplateMirror(reader, &err);
+    if (!m)
+      return false;
+    ctx.set(node.name, *m,
+            reader.string().substr(start, reader.cursor() - start));
+    break;
+  }
+  }
+
+  if (!isGreedy && reader.canRead() && reader.peek() != ' ') {
+    reader.setCursor(start);
+    return false;
+  }
+  return true;
+}
+
+struct ParsedStage {
+  const Node *node = nullptr;
+  CommandContext cmdCtx;
+};
+
+struct ParseResult {
+  std::vector<ParsedStage> stages;
+};
+
+bool parseRecursive(const Node *node, StringReader &reader,
+                    const Source &source, CommandContext currentCtx,
+                    std::vector<ParsedStage> &stages, ParseResult &out,
+                    int redirectDepth) {
+  if (redirectDepth > 64)
+    return false;
+
+  // Skip spaces between tokens.
+  while (reader.canRead() && reader.peek() == ' ')
+    reader.skip();
+
+  if (!reader.canRead()) {
+    if (!node->executable())
+      return false;
+    stages.push_back({node, std::move(currentCtx)});
+    out.stages = stages;
+    stages.pop_back();
+    return true;
+  }
+
+  // If this node redirects and we have more input (and no matching child, or
+  // Brigadier follows redirect before/without local children): in Brigadier,
+  // redirect nodes have no children of their own, or redirectTarget handles
+  // subsequent tokens. Check children first if any, then redirectTarget.
+  const std::size_t tokenPos = reader.cursor();
+
+  // 1. Try literal children first (exact word match delimited by space or EOF).
+  std::size_t wordEnd = tokenPos;
+  while (wordEnd < reader.totalLength() && reader.string()[wordEnd] != ' ')
+    ++wordEnd;
+  const std::string_view literalWord =
+      std::string_view(reader.string()).substr(tokenPos, wordEnd - tokenPos);
+
+  for (const auto &child : node->children) {
+    if (child->kind != Node::Kind::Literal || child->name != literalWord)
+      continue;
+    if (child->requirement && !child->requirement(source))
+      continue;
+    reader.setCursor(wordEnd);
+    CommandContext nextCtx = currentCtx;
+    if (parseRecursive(child.get(), reader, source, std::move(nextCtx), stages,
+                       out, redirectDepth)) {
+      return true;
+    }
+    reader.setCursor(tokenPos);
+  }
+
+  // 2. Try argument children in registration order.
+  for (const auto &child : node->children) {
+    if (child->kind != Node::Kind::Argument)
+      continue;
+    if (child->requirement && !child->requirement(source))
+      continue;
+    CommandContext nextCtx = currentCtx;
+    if (!parseArgumentInto(*child, reader, nextCtx)) {
+      reader.setCursor(tokenPos);
+      continue;
+    }
+    if (parseRecursive(child.get(), reader, source, std::move(nextCtx), stages,
+                       out, redirectDepth)) {
+      return true;
+    }
+    reader.setCursor(tokenPos);
+  }
+
+  // 3. Follow redirect/fork if present and node has no matching child.
+  if (node->redirectTarget != nullptr) {
+    const Node *target = node->redirectTarget;
+    if (target->requirement && !target->requirement(source))
+      return false;
+    stages.push_back({node, std::move(currentCtx)});
+    CommandContext freshCtx;
+    const bool ok = parseRecursive(target, reader, source, std::move(freshCtx),
+                                   stages, out, redirectDepth + 1);
+    stages.pop_back();
+    if (ok)
+      return true;
+    reader.setCursor(tokenPos);
+  }
+
+  return false;
+}
+
+int invokeExecutable(const Node &node, const Context &context, Source &source,
+                     const CommandContext &cmdCtx) {
+  if (node.executesTyped)
+    return node.executesTyped(context, source, cmdCtx);
+  if (node.executesWithStrings) {
+    return node.executesWithStrings(context, source, cmdCtx.legacyValues(),
+                                    cmdCtx.legacyStrings());
+  }
+  if (node.executes)
+    return node.executes(context, source, cmdCtx.legacyValues());
+  return -1;
+}
+
+std::vector<std::string> defaultSuggestionsForArgument(const Node &node) {
+  switch (node.argumentKind) {
+  case Node::ArgumentKind::Bool:
+    return {"true", "false"};
+  case Node::ArgumentKind::GameMode:
+    return {"survival", "creative", "adventure", "spectator"};
+  case Node::ArgumentKind::EntityAnchor:
+    return {"feet", "eyes"};
+  case Node::ArgumentKind::TemplateRotation:
+    return {"none", "clockwise_90", "180", "counterclockwise_90"};
+  case Node::ArgumentKind::TemplateMirror:
+    return {"none", "left_right", "front_back"};
+  case Node::ArgumentKind::Color:
+    return vanillaColorNames();
+  case Node::ArgumentKind::Dimension:
+    return {"minecraft:overworld", "minecraft:the_nether",
+            "minecraft:the_end"};
+  case Node::ArgumentKind::EntitySingle:
+  case Node::ArgumentKind::Entities:
+  case Node::ArgumentKind::PlayerSingle:
+  case Node::ArgumentKind::Players:
+    return {"@p", "@a", "@r", "@e", "@s", "@n"};
+  case Node::ArgumentKind::Swizzle:
+    return {"x", "y", "z", "xy", "xz", "yz", "xyz"};
+  case Node::ArgumentKind::Resource:
+  case Node::ArgumentKind::ResourceOrTag:
+  case Node::ArgumentKind::ResourceKey: {
+    std::vector<std::string> out;
+    out.reserve(node.resourceValues.size());
+    for (const auto &[k, _] : node.resourceValues)
+      out.push_back(k);
+    return out;
+  }
+  default:
+    return {};
+  }
+}
+
+bool matchSuggestionPrefix(std::string_view candidate,
+                           std::string_view prefix) {
+  if (candidate.starts_with(prefix))
+    return true;
+  if (prefix.find(':') == std::string_view::npos &&
+      candidate.starts_with("minecraft:")) {
+    return candidate.substr(10).starts_with(prefix);
+  }
+  return false;
+}
+
+} // namespace
+
+int Dispatcher::run(std::string_view line, Source &source,
+                    const Context &context) const {
+  if (root_->requirement && !root_->requirement(source))
+    return -1;
+
+  StringReader reader(line);
+  while (reader.canRead() && reader.peek() == ' ')
+    reader.skip();
+  if (!reader.canRead())
+    return -1;
+
+  std::vector<ParsedStage> scratch;
+  ParseResult parsed;
+  if (!parseRecursive(root_.get(), reader, source, CommandContext{}, scratch,
+                      parsed, 0)) {
+    return -1;
+  }
+  if (parsed.stages.empty())
+    return -1;
+
+  // Single-stage direct execution without redirect/fork avoids copying Source.
+  if (parsed.stages.size() == 1) {
+    const ParsedStage &finalStage = parsed.stages.front();
+    return invokeExecutable(*finalStage.node, context, source,
+                            finalStage.cmdCtx);
+  }
+
+  // Execute redirect/fork chain across stages.
+  bool forked = false;
+  std::vector<Source> activeSources;
+  Source seed = source;
+  seed.messages.clear();
+  activeSources.push_back(std::move(seed));
+
+  for (std::size_t i = 0; i + 1 < parsed.stages.size(); ++i) {
+    const ParsedStage &stage = parsed.stages[i];
+    if (stage.node->isFork)
+      forked = true;
+    if (!stage.node->redirectModifier)
+      continue;
+    std::vector<Source> nextSources;
+    for (const Source &src : activeSources) {
+      auto produced = stage.node->redirectModifier(context, src, stage.cmdCtx);
+      for (auto &ps : produced)
+        nextSources.push_back(std::move(ps));
+    }
+    activeSources = std::move(nextSources);
+    if (activeSources.empty())
+      return 0;
+  }
+
+  const ParsedStage &finalStage = parsed.stages.back();
+  int totalResult = 0;
+  for (Source &branchSrc : activeSources) {
+    branchSrc.messages.clear();
+    const int res = invokeExecutable(*finalStage.node, context, branchSrc,
+                                     finalStage.cmdCtx);
+    if (res > 0 || !forked)
+      totalResult += res;
+    if (!branchSrc.silent) {
+      for (auto &msg : branchSrc.messages) {
+        if (forked && msg.failure)
+          continue;
+        source.messages.push_back(std::move(msg));
+      }
+    }
+  }
+  return totalResult;
+}
+
+Completion Dispatcher::suggestions(std::string_view line,
+                                   const Source &source) const {
+  Completion completion;
+  if (root_->requirement && !root_->requirement(source))
+    return completion;
+
+  StringReader reader(line);
+  const Node *node = root_.get();
+  CommandContext cmdCtx;
+  int redirectDepth = 0;
+
+  // Walk as many complete space-terminated tokens/arguments as possible.
+  while (reader.canRead() && redirectDepth <= 64) {
+    while (reader.canRead() && reader.peek() == ' ')
+      reader.skip();
+    if (!reader.canRead())
+      break;
+
+    const std::size_t tokenPos = reader.cursor();
+    const Node *next = nullptr;
+    CommandContext nextCtx = cmdCtx;
+
+    // Complete literal only if followed by at least one space (otherwise we
+    // are still typing/completing this token at parent `node`).
+    std::size_t wordEnd = tokenPos;
+    while (wordEnd < line.size() && line[wordEnd] != ' ')
+      ++wordEnd;
+    if (wordEnd < line.size() && line[wordEnd] == ' ') {
+      const std::string_view literalWord =
+          line.substr(tokenPos, wordEnd - tokenPos);
+      for (const auto &child : node->children) {
+        if (child->kind != Node::Kind::Literal || child->name != literalWord)
+          continue;
+        if (child->requirement && !child->requirement(source))
+          continue;
+        next = child.get();
+        reader.setCursor(wordEnd);
+        break;
+      }
+      if (!next) {
+        for (const auto &child : node->children) {
+          if (child->kind != Node::Kind::Argument)
+            continue;
+          if (child->requirement && !child->requirement(source))
+            continue;
+          CommandContext probeCtx = cmdCtx;
+          reader.setCursor(tokenPos);
+          if (!parseArgumentInto(*child, reader, probeCtx))
+            continue;
+          if (reader.canRead() && reader.peek() == ' ') {
+            next = child.get();
+            nextCtx = std::move(probeCtx);
+            break;
+          }
+        }
+      }
+    }
+
+    if (!next) {
+      // Check if we can redirect from `node` before stopping!
+      if (node->redirectTarget != nullptr) {
+        const Node *target = node->redirectTarget;
+        if (!target->requirement || target->requirement(source)) {
+          node = target;
+          cmdCtx = CommandContext{};
+          reader.setCursor(tokenPos);
+          ++redirectDepth;
+          continue;
+        }
+      }
+      reader.setCursor(tokenPos);
+      break;
+    }
+
+    node = next;
+    cmdCtx = std::move(nextCtx);
+
+    // If `node` redirects and there is text (even just a trailing space) after
+    // it, advance into `redirectTarget` when there's a trailing space.
+    if (node->redirectTarget != nullptr && reader.canRead() &&
+        reader.peek() == ' ') {
+      const std::size_t afterToken = reader.cursor();
+      reader.skipWhitespace();
+      // Always move to redirectTarget so suggestions after `/execute ... `
+      // or `/tp ` come from the target node!
+      const Node *target = node->redirectTarget;
+      if (!target->requirement || target->requirement(source)) {
+        node = target;
+        cmdCtx = CommandContext{};
+        ++redirectDepth;
+        (void)afterToken;
+      }
+    }
+  }
+
+  // Determine the partial word being completed from `reader.cursor()`.
+  const std::size_t wordStart = reader.cursor();
+  const std::string_view word = line.substr(wordStart);
+  completion.start = static_cast<int>(wordStart);
+  completion.length = static_cast<int>(word.size());
+
+  // If `word` contains spaces (unfinished multi-word argument like `~ ~1`),
+  // move completion range to the last space-delimited subword for cleaner UX,
+  // unless node has custom suggestions matching full `word`.
+  const std::size_t innerSpace = word.find_last_of(' ');
+  const bool hasInnerSpace = (innerSpace != std::string_view::npos);
+  const std::string_view subWord =
+      hasInnerSpace ? word.substr(innerSpace + 1) : word;
+  if (hasInnerSpace) {
+    completion.start = static_cast<int>(wordStart + innerSpace + 1);
+    completion.length = static_cast<int>(subWord.size());
+  }
+
+  for (const auto &child : node->children) {
+    if (child->requirement && !child->requirement(source))
+      continue;
+    if (child->kind == Node::Kind::Literal) {
+      if (!hasInnerSpace && child->name.starts_with(word))
+        completion.texts.push_back(child->name);
+      continue;
+    }
+    std::vector<std::string> candidates;
+    if (child->suggestsCallback) {
+      candidates = child->suggestsCallback(nullptr, source, cmdCtx);
+    } else if (child->dynamicSuggestions) {
+      candidates = child->dynamicSuggestions(cmdCtx.legacyValues());
+    } else if (!child->suggestions.empty()) {
+      candidates = child->suggestions;
+    } else {
+      candidates = defaultSuggestionsForArgument(*child);
+    }
+
+    const std::string_view prefix = hasInnerSpace ? subWord : word;
+    for (const auto &candidate : candidates) {
+      if (matchSuggestionPrefix(candidate, prefix))
+        completion.texts.push_back(candidate);
+    }
+  }
+  return completion;
+}
+
+} // namespace tuff::command

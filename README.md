@@ -59,10 +59,11 @@
   - 加载票等级传播（Full=33 / BlockTicking=32 / EntityTicking=31）与异步 Anvil 持久化（`region/*.mca`、`entities/*.mca`、`poi/*.mca`、`level.dat`、`world_clocks.dat`、`game_rules.dat`、`chunks.dat`）
   - 简单实体、载具骑乘、实体软挤压与 `maxEntityCramming`、65/88 种生物（含潜影贝、猪灵交易、村民日程）、寻路与 AI、自然刷怪，以及 1,506 种物品、1,085 张战利品表、全量 21 类 1,515 份配方（含切石/锻造/营火/全部特殊配方）、附魔、药水与统一 `NbtCodec<T>`
   - 并行世界生成（`WorldGenScheduler`）：噪声/群系/地表/雕刻器/`SPAWN` 初始刷怪、全部 **16/16** 种原版 `StructureType` 及生成期方块实体（战利品箱/可刷方块/刷怪笼/蜂巢）
+  - 对齐 26.1 Brigadier 模式的命令系统：`StringReader` / `CommandContext` / 不可变 `Source` 执行栈、`redirect`/`fork` 链、41 类原版参数与完整实体选择器（`@p`/`@r`/`@a`/`@e`/`@s`/`@n`），33 个顶层内置命令入口（含 `/execute`、`/setblock`、`/fill`、`/clone`、`/tp`、`/kill`、`/damage`、`/give`、`/clear`、`/xp`、`/tag`、`/ride`、`/particle`、`/playsound`、`/forceload` 等）及协议 775 指令树同步
 - **完成但未经过充分测试**
   - `FlowingFluid` 流体传播/反应与实体流体推流（`updateFluidHeightAndDoFluidPushing` 已接入实体/物品/玩家刻，尚缺实体推流单测）
   - 多维度 `ServerWorldSet` 与下界传送门跨维传送（含未加载目标区块的按需同步加载建门）
-  - 世界时钟与 10 条核心命令（含在线 `/gamerule` 修改与落盘）
+  - 世界时钟（`WorldClocks` 跨维同步与 `/time` 时间线控制）
   - 原生协议 775 服务端 `tuff_server`（离线登录、背压隔离写线程、区块/实体同步、箱子/工作台/熔炉系/附魔/酿造/交易菜单）
 - **未完成（尚不可直接用于生产）**
   - 49 种注册方块实体中 33 种已完成具体逻辑，16 种骨架方块实体（信标、潮涌核心、刷怪笼、试炼刷怪笼、宝库、合成器等）与 535 个长尾方块细节待补（见 [BLOCK_TODO.md](BLOCK_TODO.md)、[ITEM_TODO.md](ITEM_TODO.md)）

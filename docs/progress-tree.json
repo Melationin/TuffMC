@@ -844,28 +844,30 @@
         "id": "commands",
         "nameZh": "命令",
         "nameEn": "Commands",
-        "summaryZh": "类 Brigadier 指令树与协议 775 同步，已注册 10 条内置指令（/tick、/time、/difficulty、/gamerule、/gamemode、/summon、/weather、/loot、/enchant、/effect）及服务端控制台命令。",
-        "summaryEn": "Brigadier-like command dispatcher and Protocol 775 sync with 10 registered commands (/tick, /time, /difficulty, /gamerule, /gamemode, /summon, /weather, /loot, /enchant, /effect) plus server console commands.",
+        "summaryZh": "对齐 26.1 Brigadier 模式的指令分发器、41 类原版参数与完整实体选择器（@p/@r/@a/@e/@s/@n），已统一注册 33 个顶层内置指令入口（含 /execute、/setblock、/fill、/clone、/tp、/kill、/damage、/give、/clear、/xp、/tag、/ride、/particle、/playsound、/forceload 等）与协议 775 指令树同步。",
+        "summaryEn": "Minecraft 26.1 Brigadier-style command dispatcher with 41 vanilla argument types, full entity selectors (@p/@r/@a/@e/@s/@n), 33 registered top-level command roots (including /execute, /setblock, /fill, /clone, /tp, /kill, /damage, /give, /clear, /xp, /tag, /ride, /particle, /playsound, /forceload), and Protocol 775 tree sync.",
         "children": [
           {
             "id": "commands.dispatcher",
             "nameZh": "指令分发器与协议树",
             "nameEn": "Dispatcher & Protocol Tree",
-            "summaryZh": "Brigadier 风格节点树解析、权限裁剪、Tab 补全、协议 775 指令树编码与参数选择器能力。",
-            "summaryEn": "Brigadier-style node parsing, permission pruning, tab suggestions, Protocol 775 tree encoding, and missing selector/argument types.",
+            "summaryZh": "Brigadier 风格节点树、StringReader/CommandContext/Source 执行栈、redirect/fork 链、41 类原版参数、实体选择器与协议 775 指令树编码。",
+            "summaryEn": "Brigadier-style node tree, StringReader/CommandContext/Source stack, redirect/fork chaining, 41 vanilla argument parsers, entity selectors, and Protocol 775 tree encoding.",
             "children": [
               {
                 "id": "commands.dispatcher.parser_suggestions",
                 "nameZh": "语法树解析、权限过滤与 Tab 补全",
                 "nameEn": "Tree Parsing, Permissions & Tab Suggestions",
                 "status": "done",
-                "summaryZh": "Dispatcher 支持 Root/Literal/Argument 三类节点、权限等级 requirement 裁剪、静态与动态参数补全（dynamicSuggestions）及本地化翻译键输出消息。",
-                "summaryEn": "Dispatcher supports Root/Literal/Argument nodes, permission-level requirement pruning, static and dynamic parameter suggestions, and translatable key chat responses.",
-                "evidenceZh": "command.hpp 与 command.cpp 实现分发与补全算法，由 command_tests 中的 suggestions、numericGrammar、permissionAndSyntax 与 messagesCarryTranslateKeys 验证。",
-                "evidenceEn": "Implemented in command.hpp and command.cpp; verified by suggestions, numericGrammar, permissionAndSyntax, and messagesCarryTranslateKeys in command_tests.",
+                "summaryZh": "基于 StringReader、CommandContext、不可变 Source 执行栈与流式 literal()/argument() 构造器的 Brigadier 分发器，支持 Root/Literal/Argument 节点、权限 requirement 裁剪、redirect/fork 多源分叉链、静态/动态 Tab 补全与可翻译文本键输出。",
+                "summaryEn": "Brigadier-style dispatcher with StringReader, typed CommandContext, immutable Source stack, and fluent literal()/argument() builders; supports Root/Literal/Argument nodes, permission requirements, redirect/fork multi-source chains, static/dynamic tab suggestions, and translatable key output.",
+                "evidenceZh": "string_reader.{hpp,cpp}、command_dispatcher.cpp 与 command.hpp 实现；由 command_tests 全量覆盖解析、补全与 redirect/fork 链。",
+                "evidenceEn": "Implemented in string_reader.{hpp,cpp}, command_dispatcher.cpp, and command.hpp; covered by command_tests.",
                 "codeRefs": [
+                  "include/tuff/commands/string_reader.hpp",
                   "include/tuff/commands/command.hpp",
-                  "src/commands/command.cpp",
+                  "src/commands/string_reader.cpp",
+                  "src/commands/command_dispatcher.cpp",
                   "tests/command_tests.cpp"
                 ],
                 "counts": {
@@ -880,14 +882,16 @@
                 "nameZh": "协议 775 指令树同步与会话执行",
                 "nameEn": "Protocol 775 Tree Sync & Session Execution",
                 "status": "done",
-                "summaryZh": "encodeCommandTree 下发 ClientboundCommandsPacket（含 5 种参数解析器 ID），Session 处理补全请求与 chat_command 执行，server_main 提供控制台 stop/reload（多管理员广播暂只回显发送者）。",
-                "summaryEn": "encodeCommandTree serializes ClientboundCommandsPacket (5 argument parser IDs); Session handles suggestions and chat_command execution; server_main supports console stop/reload (broadcast=true currently echoes to sender only).",
-                "evidenceZh": "wire.cpp、session.cpp 与 server_main.cpp 已接入，由 command_tests 的树编码用例及 world_clock_protocol_tests 的会话指令用例验证。",
-                "evidenceEn": "Tested via commandTreeEncoding/timeCommandTreeEncoding in command_tests and session chat_command tests in world_clock_protocol_tests.",
+                "summaryZh": "encodeCommandTree 对齐 26.1 官方 57 项参数解析器表（command_argument_types.tsv），编码全部 41 类已实现参数属性与 kFlagRedirect（8）重定向边；Session 注入玩家实体/朝向执行并下发完整 33 指令树，server_main 接线跨维传送、聊天广播、区块强制加载与世界出生点回调。",
+                "summaryEn": "encodeCommandTree encodes all 41 implemented official 26.1 argument parser IDs/properties (from command_argument_types.tsv) and kFlagRedirect (8); Session injects player entity/rotation into Source and syncs the full 33-command tree; server_main wires teleport, chat broadcast, forceload, and world spawn hooks.",
+                "evidenceZh": "wire.cpp、session.cpp 与 server_main.cpp 接入；由 wire_tests（commandTreeAllArgumentsAndRedirect / commandTreeFullVanilla）与 command_tests / world_clock_protocol_tests 验证。",
+                "evidenceEn": "Verified by wire_tests (commandTreeAllArgumentsAndRedirect and commandTreeFullVanilla), command_tests, and world_clock_protocol_tests.",
                 "codeRefs": [
+                  "assets/protocol775/command_argument_types.tsv",
                   "src/network/wire.cpp",
                   "src/network/session.cpp",
                   "src/network/server_main.cpp",
+                  "tests/wire_tests.cpp",
                   "tests/command_tests.cpp",
                   "tests/world_clock_protocol_tests.cpp"
                 ],
@@ -902,30 +906,31 @@
                 "id": "commands.dispatcher.selectors_arguments",
                 "nameZh": "实体选择器与完整原版参数解析器",
                 "nameEn": "Entity Selectors & Full Vanilla Argument Types",
-                "status": "incomplete",
-                "summaryZh": "目前仅实现 Float、Time、Resource、Identifier、Players 五种参数类型，仅 /gamemode 硬编码支持 @s/@p/@a；缺少完整 EntitySelectorArgument（@e/@r/@n 及过滤谓词）、相对/局部坐标（~ / ^）、BlockStateArgument、ItemArgument、NbtTagArgument 与原生 Bool/Integer 解析器。",
-                "summaryEn": "Only 5 argument kinds exist (Float, Time, Resource, Identifier, Players) and @s/@p/@a are hardcoded only in /gamemode; full EntitySelectorArgument (@e/@r/@n and predicates), relative/local coords (~ / ^), BlockStateArgument, ItemArgument, NbtTagArgument, and Bool/Integer parsers are missing.",
-                "evidenceZh": "command.hpp 的 ArgumentKind 仅含 5 项枚举，command.cpp:1272 明确注释缺少 EntitySelectorArgument。",
-                "evidenceEn": "ArgumentKind in command.hpp has only 5 enum values and command.cpp explicitly notes missing EntitySelectorArgument.",
+                "status": "done",
+                "summaryZh": "完整实现 41 种原版参数解析器：EntitySelector（@p/@r/@a/@e/@s/@n、玩家名、UUID 及 distance/x/y/z/dx/dy/dz/type/tag/name/gamemode/level/limit/sort/x_rotation/y_rotation/predicate/nbt 过滤）、相对 ~ 与局部 ^ 坐标（对齐原版 Mth.sin/cos LUT）、BlockState/BlockPredicate、Item/ItemPredicate、Particle、完整 SNBT 与匹配、NumberRange、Rotation、Swizzle、EntityAnchor、GameMode、Angle、TemplateRotation/Mirror。",
+                "summaryEn": "Implements 41 vanilla argument parsers: EntitySelector (@p/@r/@a/@e/@s/@n, player names, UUIDs, and all bracket filters including distance/volume/type/tag/name/gamemode/level/limit/sort/rotation/nbt), relative ~ and local ^ coordinates (vanilla Mth.sin/cos LUT), BlockState/BlockPredicate, Item/ItemPredicate, Particle, full SNBT parsing/matching, NumberRange, Rotation, Swizzle, EntityAnchor, GameMode, Angle, and TemplateRotation/Mirror.",
+                "evidenceZh": "command_arguments.{hpp,cpp} 实现，Entity::commandTags 已接入 Anvil Tags 持久化；由 command_tests 与 wire_tests 全量参数回归验证。",
+                "evidenceEn": "Implemented in command_arguments.{hpp,cpp} with Entity::commandTags Anvil persistence; verified in command_tests and wire_tests.",
                 "codeRefs": [
-                  "include/tuff/commands/command.hpp",
-                  "src/commands/command.cpp",
-                  "src/network/wire.cpp",
-                  "src/network/server_main.cpp"
+                  "include/tuff/commands/command_arguments.hpp",
+                  "src/commands/command_arguments.cpp",
+                  "src/world/entity/entity_codec_general.cpp",
+                  "tests/command_tests.cpp",
+                  "tests/wire_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 2,
+              "done": 3,
               "untested": 0,
-              "incomplete": 1,
+              "incomplete": 0,
               "total": 3
             }
           },
@@ -1043,8 +1048,8 @@
                 "nameZh": "/gamemode 与 /summon 命令",
                 "nameEn": "/gamemode & /summon Commands",
                 "status": "done",
-                "summaryZh": "/gamemode 支持 survival/creative/adventure/spectator 及自身/玩家名/@s/@p/@a；/summon <entity> [<x> <y> <z>] 支持全部已注册实体并调用 finalizeSpawn（暂缺可选 NBT 与相对坐标）。",
-                "summaryEn": "/gamemode supports survival/creative/adventure/spectator for self, username, @s, @p, and @a; /summon <entity> [<x> <y> <z>] spawns registered entities with finalizeSpawn (optional NBT and relative coords pending).",
+                "summaryZh": "/gamemode 已移除硬编码特判，统一通过原版 GameMode 与 EntitySelector 参数支持 survival/creative/adventure/spectator 及任意玩家选择器；/summon <entity> [<pos>] [<nbt>] 支持相对/局部坐标、可选 SNBT 合并与 finalizeSpawn。",
+                "summaryEn": "/gamemode migrated off ad-hoc special casing onto standard GameMode + EntitySelector arguments; /summon <entity> [<pos>] [<nbt>] supports relative/local coordinates, optional SNBT merge, and finalizeSpawn.",
                 "evidenceZh": "registerGameModeCommand 与 registerSummonCommand 由 command_tests.cpp 的 difficultyGameRuleGameModeSummonCommands 验证。",
                 "evidenceEn": "Verified in difficultyGameRuleGameModeSummonCommands in command_tests.cpp.",
                 "codeRefs": [
@@ -1064,8 +1069,8 @@
                 "nameZh": "/enchant 与 /effect 命令",
                 "nameEn": "/enchant & /effect Commands",
                 "status": "done",
-                "summaryZh": "/enchant <player> <enchantment> [<level>] 校验主手物品兼容性、冲突与等级上限；/effect give/clear 支持 infinite、持续秒数、倍率、隐藏粒子与全部 40 个药水效果注册项（目标参数当前仅按玩家名匹配）。",
-                "summaryEn": "/enchant <player> <enchantment> [<level>] validates main-hand compatibility and max level; /effect give/clear supports infinite, duration, amplifier, hideParticles, and all 40 mob effect registry IDs (currently matches player by username).",
+                "summaryZh": "/enchant <targets> <enchantment> [<level>] 与 /effect give|clear <targets> ... 均已迁移至统一 EntitySelector 与 Brigadier 流式节点树，支持任意实体/玩家选择器、附魔兼容性校验、infinite/持续秒数/倍率/隐藏粒子与全部 40 个药水效果。",
+                "summaryEn": "/enchant and /effect give|clear migrated onto EntitySelector and fluent Brigadier builders, supporting full entity/player selectors, enchantment compatibility checks, infinite/duration/amplifier/hideParticles, and all 40 mob effects.",
                 "evidenceZh": "registerEnchantCommand 与 registerEffectCommand 由 command_tests.cpp 的 enchantCommands 与 effectCommands 覆盖。",
                 "evidenceEn": "Covered by enchantCommands and effectCommands in command_tests.cpp.",
                 "codeRefs": [
@@ -1110,43 +1115,44 @@
           },
           {
             "id": "commands.missing_world",
-            "nameZh": "缺失的世界与方块命令",
-            "nameEn": "Missing World & Block Commands",
-            "summaryZh": "尚未注册的方块编辑、区块强制加载、结构定位与数据包重载类原版指令。",
-            "summaryEn": "Unregistered vanilla commands for block editing, chunk force-loading, world/structure queries, and in-game datapack reload.",
+            "nameZh": "世界、方块编辑与环境命令",
+            "nameEn": "World, Block Editing & Environment Commands",
+            "summaryZh": "方块编辑（/setblock、/fill、/clone）及 /forceload、/seed、/setworldspawn、/defaultgamemode、/help 已实现；结构定位、世界边界与数据包管理指令待补。",
+            "summaryEn": "Block editing (/setblock, /fill, /clone) plus /forceload, /seed, /setworldspawn, /defaultgamemode, and /help are implemented; locate, worldborder, and datapack commands remain pending.",
             "children": [
               {
                 "id": "commands.missing_world.block_edit",
                 "nameZh": "/setblock、/fill 与 /clone",
                 "nameEn": "/setblock, /fill & /clone",
-                "status": "incomplete",
-                "summaryZh": "尚未注册 /setblock、/fill 与 /clone，依赖 BlockPos（~/^）与 BlockStateArgument 解析器及 replace/destroy/keep/hollow/outline 模式。",
-                "summaryEn": "Not registered in Dispatcher; blocked on BlockPos (~/^) and BlockStateArgument parsers plus replace/destroy/keep/hollow/outline and clone modes.",
-                "evidenceZh": "include/tuff/commands/command.hpp 仅声明 10 条注册函数，无方块编辑指令。",
-                "evidenceEn": "Only 10 register*Command functions exist in include/tuff/commands/command.hpp.",
+                "status": "done",
+                "summaryZh": "完整实现 /setblock（replace/keep/destroy/strict）、/fill（replace/destroy/keep/hollow/outline、过滤谓词与 32,768 方块上限）与 /clone（replace/masked/filtered、force/move/normal 与重叠校验），支持相对/局部坐标与带属性/方块实体 SNBT 的 BlockStateInput。",
+                "summaryEn": "Implements /setblock (replace/keep/destroy/strict), /fill (replace/destroy/keep/hollow/outline, filter predicates, and 32,768 volume cap), and /clone (replace/masked/filtered, force/move/normal, and overlap checks) with ~/^ coordinates and BlockStateInput.",
+                "evidenceZh": "src/commands/builtin/world_commands.cpp 实现，由 command_tests 的 testWorldBlockAndAudioVisualCommands 与 wire_tests 覆盖。",
+                "evidenceEn": "Implemented in src/commands/builtin/world_commands.cpp; verified by testWorldBlockAndAudioVisualCommands in command_tests and wire_tests.",
                 "codeRefs": [
-                  "include/tuff/commands/command.hpp",
-                  "src/commands/command.cpp"
+                  "include/tuff/commands/builtin_commands.hpp",
+                  "src/commands/builtin/world_commands.cpp",
+                  "tests/command_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               },
               {
                 "id": "commands.missing_world.chunk_locate",
-                "nameZh": "/forceload、/locate、/place、/seed 与 /worldborder",
-                "nameEn": "/forceload, /locate, /place, /seed & /worldborder",
+                "nameZh": "/forceload、/seed、/setworldspawn 已就绪，缺 /locate、/place 与 /worldborder",
+                "nameEn": "/forceload, /seed, /setworldspawn Ready; Missing /locate, /place & /worldborder",
                 "status": "incomplete",
-                "summaryZh": "底层已具备加载票与世界生成结构/地物接口，但尚未向指令系统开放 /forceload、/locate、/place、/seed 与 /worldborder。",
-                "summaryEn": "Underlying ticket and worldgen APIs exist, but /forceload, /locate, /place, /seed, and /worldborder commands are not registered.",
-                "evidenceZh": "src/commands/command.cpp 与 server_main.cpp 未注册任何区块或世界边界指令。",
-                "evidenceEn": "No chunk, locate, place, seed, or worldborder commands are registered in command.cpp or server_main.cpp.",
+                "summaryZh": "已实现 /forceload（add/remove/remove all/query 对接 WorldChunkManager）、/seed、/setworldspawn、/defaultgamemode 与 /help；尚未注册 /locate（structure/biome/poi）、/place 与依赖世界边界系统的 /worldborder。",
+                "summaryEn": "Implemented /forceload (add/remove/remove all/query wired to WorldChunkManager), /seed, /setworldspawn, /defaultgamemode, and /help; /locate (structure/biome/poi), /place, and /worldborder (world border subsystem not yet built) remain unregistered.",
+                "evidenceZh": "world_commands.cpp 已实现上述 5 条指令并经 command_tests 验证；/locate、/place 与 /worldborder 尚未注册。",
+                "evidenceEn": "5 commands implemented and tested in world_commands.cpp/command_tests; /locate, /place, and /worldborder are not yet registered.",
                 "codeRefs": [
-                  "include/tuff/commands/command.hpp",
-                  "src/commands/command.cpp",
+                  "src/commands/builtin/world_commands.cpp",
+                  "tests/command_tests.cpp",
                   "src/network/server_main.cpp"
                 ],
                 "counts": {
@@ -1179,51 +1185,52 @@
             ],
             "status": "incomplete",
             "counts": {
-              "done": 0,
+              "done": 1,
               "untested": 0,
-              "incomplete": 3,
+              "incomplete": 2,
               "total": 3
             }
           },
           {
             "id": "commands.missing_entity_control",
-            "nameZh": "缺失的实体、物品与控制流命令",
-            "nameEn": "Missing Entity, Item & Control-Flow Commands",
-            "summaryZh": "尚未注册的玩家/实体管理、背包物品操作与高级指令流（/execute、/data、/scoreboard、/function）。",
-            "summaryEn": "Unregistered entity/player management, inventory item manipulation, and advanced scripting/control-flow commands (/execute, /data, /scoreboard, /function).",
+            "nameZh": "实体控制、物品、视听与脚本流命令",
+            "nameEn": "Entity Control, Item, Audio-Visual & Control-Flow Commands",
+            "summaryZh": "已实现 /tp、/kill、/damage、/tag、/ride、/give、/clear、/xp、/say、/list、/particle、/playsound 与核心 /execute 链；/item、/data、/scoreboard、/function 等待补。",
+            "summaryEn": "Implemented /tp, /kill, /damage, /tag, /ride, /give, /clear, /xp, /say, /list, /particle, /playsound, and core /execute chains; /item, /data, /scoreboard, and /function remain pending.",
             "children": [
               {
                 "id": "commands.missing_entity_control.tp_kill_damage",
-                "nameZh": "/tp、/kill、/damage 与 /spreadplayers",
-                "nameEn": "/tp, /kill, /damage & /spreadplayers",
-                "status": "incomplete",
-                "summaryZh": "缺少传送（含跨维度）、击杀、伤害与分散实体指令，等待 EntitySelectorArgument 与三维坐标/朝向参数解析。",
-                "summaryEn": "Missing teleport (including cross-dimension), /kill, /damage, and /spreadplayers commands; blocked on EntitySelectorArgument and coordinate/rotation arguments.",
-                "evidenceZh": "command.hpp 与 command.cpp 中未实现上述实体操作指令。",
-                "evidenceEn": "None of these entity manipulation commands are present in command.hpp or command.cpp.",
+                "nameZh": "/tp、/kill、/damage、/tag 与 /ride",
+                "nameEn": "/tp, /kill, /damage, /tag & /ride",
+                "status": "done",
+                "summaryZh": "实现 /teleport 与重定向别名 /tp（坐标/实体/相对与局部坐标/旋转/facing 与跨维回调）、/kill、/damage（伤害类型/by/from/at）、/tag（add/remove/list 联动 Entity::commandTags 与 @e[tag=...]）及 /ride（mount/dismount 与合法性校验）。",
+                "summaryEn": "Implements /teleport + redirect alias /tp (coords/entities/~/^/rotation/facing + cross-dimension hook), /kill, /damage (type/by/from/at), /tag (add/remove/list linked to Entity::commandTags and @e[tag=...]), and /ride (mount/dismount with validation).",
+                "evidenceZh": "src/commands/builtin/entity_and_execute_commands.cpp 实现，由 command_tests 的 testEntityInventoryMessagingAndExecuteCommands 覆盖。",
+                "evidenceEn": "Implemented in src/commands/builtin/entity_and_execute_commands.cpp; verified in command_tests.",
                 "codeRefs": [
-                  "include/tuff/commands/command.hpp",
-                  "src/commands/command.cpp"
+                  "include/tuff/commands/builtin_commands.hpp",
+                  "src/commands/builtin/entity_and_execute_commands.cpp",
+                  "tests/command_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               },
               {
                 "id": "commands.missing_entity_control.give_clear_item_xp",
-                "nameZh": "/give、/clear、/item 与 /xp",
-                "nameEn": "/give, /clear, /item & /xp",
+                "nameZh": "/give、/clear、/xp 已实现，缺 /item 与完整 41 格背包清除",
+                "nameEn": "/give, /clear, /xp Implemented; Missing /item & Full 41-Slot Clear",
                 "status": "incomplete",
-                "summaryZh": "缺少背包发放物品、清除物品、槽位替换及经验等级操作指令，等待 ItemArgument、物品组件谓词与选择器。",
-                "summaryEn": "Missing /give, /clear, /item, and /xp (/experience) commands; requires ItemArgument, item component predicates, and entity selectors.",
-                "evidenceZh": "command.hpp 与 command.cpp 中无物品发放/清除或经验指令注册入口。",
-                "evidenceEn": "No /give, /clear, /item, or /xp registration functions exist in command.hpp or command.cpp.",
+                "summaryZh": "已实现 /give（支持 ItemInput 与堆叠发放）、/experience 与重定向别名 /xp（add/set/query points|levels）及基础 /clear（含 maxCount=0 试算与谓词过滤）；因 tuff_core 与 Session 41 格背包分离，/clear 对非装备槽完整清理保留 TODO，/item 槽位修饰指令尚未实现。",
+                "summaryEn": "Implemented /give (ItemInput with count), /experience + redirect alias /xp (add/set/query points|levels), and core /clear (with maxCount=0 dry-run and predicates); full 41-slot Session inventory clearing in /clear remains TODO due to tuff_core/network separation, and /item is not yet implemented.",
+                "evidenceZh": "entity_and_execute_commands.cpp 实现 /give、/clear、/experience(/xp) 并由 command_tests 覆盖，/clear 背包边界标有明确 TODO。",
+                "evidenceEn": "/give, /clear, and /experience(/xp) tested in command_tests; /clear full Session inventory bridge marked TODO.",
                 "codeRefs": [
-                  "include/tuff/commands/command.hpp",
-                  "src/commands/command.cpp"
+                  "src/commands/builtin/entity_and_execute_commands.cpp",
+                  "tests/command_tests.cpp"
                 ],
                 "counts": {
                   "done": 0,
@@ -1234,17 +1241,19 @@
               },
               {
                 "id": "commands.missing_entity_control.execute_data_scoreboard",
-                "nameZh": "/execute、/data、/scoreboard、/function 与视听指令",
-                "nameEn": "/execute, /data, /scoreboard, /function & Feedback Commands",
+                "nameZh": "/execute 与视听命令已就绪，缺 /data、/scoreboard、/function 与 /spreadplayers",
+                "nameEn": "/execute & Audio-Visual Ready; Missing /data, /scoreboard, /function & /spreadplayers",
                 "status": "incomplete",
-                "summaryZh": "缺少 Brigadier redirect/fork 机制及 /execute、/data、/scoreboard、/tag、/team、/function、/schedule、/playsound、/particle、/title、/tellraw 等核心控制与反馈指令。",
-                "summaryEn": "Lacks Brigadier redirect/fork modifiers as well as /execute, /data, /scoreboard, /tag, /team, /function, /schedule, /playsound, /particle, /title, and /tellraw.",
-                "evidenceZh": "command.hpp 的 Node 结构尚无 redirect/fork 字段，wire.cpp 的 encodeCommandTree 亦未编码重定向边。",
-                "evidenceEn": "Node in command.hpp has no redirect/fork fields and encodeCommandTree in wire.cpp does not encode redirect flags.",
+                "summaryZh": "已实现 Brigadier redirect/fork 驱动的 /execute（as/at/positioned/rotated/in/anchored/facing/align/if|unless [block|blocks|entity|dimension|loaded]/run）、/particle（含 dust 等结构化载荷）、/playsound、/say 与 /list；依赖未建子系统的 /data、/scoreboard、/team、/function、/schedule、/advancement、/title、/tellraw 与 /spreadplayers 尚未实现。",
+                "summaryEn": "Implements Brigadier redirect/fork-backed /execute (as/at/positioned/rotated/in/anchored/facing/align/if|unless [block|blocks|entity|dimension|loaded]/run), /particle (including structured payloads like dust), /playsound, /say, and /list; /data, /scoreboard, /team, /function, /schedule, /advancement, /title, /tellraw, and /spreadplayers await their underlying subsystems.",
+                "evidenceZh": "entity_and_execute_commands.cpp 与 world_commands.cpp 实现并经 command_tests / wire_tests 覆盖；其余命令待计分板/函数/数据包子系统。",
+                "evidenceEn": "Verified in command_tests and wire_tests; remaining commands depend on unimplemented scoreboard/function/datapack/component subsystems.",
                 "codeRefs": [
-                  "include/tuff/commands/command.hpp",
-                  "src/commands/command.cpp",
-                  "src/network/wire.cpp"
+                  "src/commands/command_dispatcher.cpp",
+                  "src/commands/builtin/world_commands.cpp",
+                  "src/commands/builtin/entity_and_execute_commands.cpp",
+                  "tests/command_tests.cpp",
+                  "tests/wire_tests.cpp"
                 ],
                 "counts": {
                   "done": 0,
@@ -1256,18 +1265,18 @@
             ],
             "status": "incomplete",
             "counts": {
-              "done": 0,
+              "done": 1,
               "untested": 0,
-              "incomplete": 3,
+              "incomplete": 2,
               "total": 3
             }
           }
         ],
         "status": "incomplete",
         "counts": {
-          "done": 9,
+          "done": 12,
           "untested": 0,
-          "incomplete": 7,
+          "incomplete": 4,
           "total": 16
         }
       },
@@ -2969,9 +2978,9 @@
     ],
     "status": "incomplete",
     "counts": {
-      "done": 86,
+      "done": 89,
       "untested": 4,
-      "incomplete": 20,
+      "incomplete": 17,
       "total": 110
     }
   },
@@ -3240,5 +3249,6 @@
       "labelZh": "南瓜建造图案触发铁傀儡与雪傀儡实体生成",
       "labelEn": "Carved pumpkin patterns spawn Iron & Snow Golems"
     }
-  ]
+  ],
+  "generatedAt": "2026-12-01"
 }

@@ -1,3 +1,5 @@
+#include "tuff/commands/command.hpp"
+#include "tuff/commands/builtin_commands.hpp"
 #include "tuff/core/nbt.hpp"
 #include "tuff/network/stream_codec.hpp"
 #include "tuff/network/wire.hpp"
@@ -784,6 +786,385 @@ static void levelEffectsWireCodecs(const std::filesystem::path &assets) {
   });
 }
 
+static void commandTreeAllArgumentsAndRedirect(const std::filesystem::path &assets) {
+  // Load official exported command_argument_types.tsv to verify parser IDs.
+  std::map<std::string, int> officialArgIds;
+  {
+    std::ifstream in(assets / "command_argument_types.tsv");
+    assert(in.is_open());
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.empty())
+        continue;
+      if (line.back() == '\r')
+        line.pop_back();
+      const auto tab = line.find('\t');
+      assert(tab != std::string::npos);
+      const int id = std::stoi(line.substr(0, tab));
+      const std::string name = line.substr(tab + 1);
+      officialArgIds.emplace(name, id);
+    }
+  }
+  assert(officialArgIds.size() == 57);
+
+  using AK = tuff::command::Node::ArgumentKind;
+  tuff::command::Dispatcher dispatcher;
+
+  // Register a target literal command and an alias literal redirecting to it.
+  auto &targetCmd = dispatcher.registerCommand(
+      tuff::command::literal("all_args")
+          .requiresPermission(2)
+          .then(tuff::command::argument("b", AK::Bool))
+          .then(tuff::command::argument("f", AK::Float).bounds(-1.5, 2.5))
+          .then(tuff::command::argument("d", AK::Double).min(0.0))
+          .then(tuff::command::argument("i", AK::Integer).max(100))
+          .then(tuff::command::argument("l", AK::Long))
+          .then(tuff::command::argument("sw", AK::StringWord))
+          .then(tuff::command::argument("sq", AK::StringQuotable))
+          .then(tuff::command::argument("sg", AK::StringGreedy))
+          .then(tuff::command::argument("es", AK::EntitySingle))
+          .then(tuff::command::argument("ee", AK::Entities))
+          .then(tuff::command::argument("ps", AK::PlayerSingle))
+          .then(tuff::command::argument("pp", AK::Players))
+          .then(tuff::command::argument("bp", AK::BlockPos))
+          .then(tuff::command::argument("cp", AK::ColumnPos))
+          .then(tuff::command::argument("v3", AK::Vec3))
+          .then(tuff::command::argument("v2", AK::Vec2))
+          .then(tuff::command::argument("bs", AK::BlockState))
+          .then(tuff::command::argument("bpr", AK::BlockPredicate))
+          .then(tuff::command::argument("is", AK::ItemStack))
+          .then(tuff::command::argument("ipr", AK::ItemPredicate))
+          .then(tuff::command::argument("col", AK::Color))
+          .then(tuff::command::argument("msg", AK::Message))
+          .then(tuff::command::argument("nbtc", AK::NbtCompoundTag))
+          .then(tuff::command::argument("nbtt", AK::NbtTag))
+          .then(tuff::command::argument("swz", AK::Swizzle))
+          .then(tuff::command::argument("rot", AK::Rotation))
+          .then(tuff::command::argument("anc", AK::EntityAnchor))
+          .then(tuff::command::argument("ir", AK::IntRange))
+          .then(tuff::command::argument("fr", AK::FloatRange))
+          .then(tuff::command::argument("dim", AK::Dimension))
+          .then(tuff::command::argument("gm", AK::GameMode))
+          .then(tuff::command::argument("tm", AK::Time).min(1))
+          .then(tuff::command::argument("id", AK::Identifier))
+          .then(tuff::command::argument("pt", AK::Particle))
+          .then(tuff::command::argument("res", AK::Resource).registry("minecraft:item"))
+          .then(tuff::command::argument("rotg", AK::ResourceOrTag).registry("minecraft:block"))
+          .then(tuff::command::argument("rkey", AK::ResourceKey).registry("minecraft:worldgen/biome"))
+          .then(tuff::command::argument("uid", AK::Uuid))
+          .then(tuff::command::argument("ang", AK::Angle))
+          .then(tuff::command::argument("trot", AK::TemplateRotation))
+          .then(tuff::command::argument("tmir", AK::TemplateMirror)));
+
+  dispatcher.registerCommand(
+      tuff::command::literal("alias_args")
+          .redirect(targetCmd)
+          .executes([](const tuff::command::Context &, tuff::command::Source &,
+                       const tuff::command::CommandContext &) { return 0; }));
+
+  const Bytes body = encodeCommandTree(dispatcher.root());
+  Reader r(body);
+  const int count = r.varInt();
+  assert(count == 44); // root + all_args + 41 args + alias_args
+
+  struct WireNode {
+    std::uint8_t flags = 0;
+    std::vector<int> children;
+    int redirect = -1;
+    std::string name;
+    int parserId = -1;
+  };
+  std::vector<WireNode> nodes(static_cast<std::size_t>(count));
+  std::map<std::string, int> parsedParsers;
+  for (int i = 0; i < count; ++i) {
+    WireNode &wn = nodes[static_cast<std::size_t>(i)];
+    wn.flags = r.u8();
+    const int cc = r.varInt();
+    for (int c = 0; c < cc; ++c)
+      wn.children.push_back(r.varInt());
+    if ((wn.flags & 8) != 0)
+      wn.redirect = r.varInt();
+    if ((wn.flags & 3) == 1) {
+      wn.name = r.string();
+    } else if ((wn.flags & 3) == 2) {
+      wn.name = r.string();
+      wn.parserId = r.varInt();
+      parsedParsers[wn.name] = wn.parserId;
+      // Consume parser-specific wire properties.
+      if (wn.parserId == officialArgIds.at("brigadier:float")) {
+        const std::uint8_t nf = r.u8();
+        if (nf & 1) (void)r.f32();
+        if (nf & 2) (void)r.f32();
+      } else if (wn.parserId == officialArgIds.at("brigadier:double")) {
+        const std::uint8_t nf = r.u8();
+        if (nf & 1) (void)r.f64();
+        if (nf & 2) (void)r.f64();
+      } else if (wn.parserId == officialArgIds.at("brigadier:integer")) {
+        const std::uint8_t nf = r.u8();
+        if (nf & 1) (void)r.i32();
+        if (nf & 2) (void)r.i32();
+      } else if (wn.parserId == officialArgIds.at("brigadier:long")) {
+        const std::uint8_t nf = r.u8();
+        if (nf & 1) (void)r.i64();
+        if (nf & 2) (void)r.i64();
+      } else if (wn.parserId == officialArgIds.at("brigadier:string")) {
+        (void)r.varInt();
+      } else if (wn.parserId == officialArgIds.at("minecraft:entity")) {
+        (void)r.u8();
+      } else if (wn.parserId == officialArgIds.at("minecraft:time")) {
+        assert(r.i32() == 1);
+      } else if (wn.parserId == officialArgIds.at("minecraft:resource") ||
+                 wn.parserId == officialArgIds.at("minecraft:resource_or_tag") ||
+                 wn.parserId == officialArgIds.at("minecraft:resource_key")) {
+        assert(!r.string().empty());
+      }
+      if ((wn.flags & 16) != 0)
+        (void)r.string();
+    }
+  }
+  assert(r.varInt() == 0);
+  assert(r.empty());
+
+  assert(parsedParsers.at("b") == officialArgIds.at("brigadier:bool"));
+  assert(parsedParsers.at("f") == officialArgIds.at("brigadier:float"));
+  assert(parsedParsers.at("d") == officialArgIds.at("brigadier:double"));
+  assert(parsedParsers.at("i") == officialArgIds.at("brigadier:integer"));
+  assert(parsedParsers.at("l") == officialArgIds.at("brigadier:long"));
+  assert(parsedParsers.at("sw") == officialArgIds.at("brigadier:string"));
+  assert(parsedParsers.at("es") == officialArgIds.at("minecraft:entity"));
+  assert(parsedParsers.at("bp") == officialArgIds.at("minecraft:block_pos"));
+  assert(parsedParsers.at("cp") == officialArgIds.at("minecraft:column_pos"));
+  assert(parsedParsers.at("v3") == officialArgIds.at("minecraft:vec3"));
+  assert(parsedParsers.at("v2") == officialArgIds.at("minecraft:vec2"));
+  assert(parsedParsers.at("bs") == officialArgIds.at("minecraft:block_state"));
+  assert(parsedParsers.at("bpr") == officialArgIds.at("minecraft:block_predicate"));
+  assert(parsedParsers.at("is") == officialArgIds.at("minecraft:item_stack"));
+  assert(parsedParsers.at("ipr") == officialArgIds.at("minecraft:item_predicate"));
+  assert(parsedParsers.at("col") == officialArgIds.at("minecraft:color"));
+  assert(parsedParsers.at("msg") == officialArgIds.at("minecraft:message"));
+  assert(parsedParsers.at("nbtc") == officialArgIds.at("minecraft:nbt_compound_tag"));
+  assert(parsedParsers.at("nbtt") == officialArgIds.at("minecraft:nbt_tag"));
+  assert(parsedParsers.at("swz") == officialArgIds.at("minecraft:swizzle"));
+  assert(parsedParsers.at("rot") == officialArgIds.at("minecraft:rotation"));
+  assert(parsedParsers.at("anc") == officialArgIds.at("minecraft:entity_anchor"));
+  assert(parsedParsers.at("ir") == officialArgIds.at("minecraft:int_range"));
+  assert(parsedParsers.at("fr") == officialArgIds.at("minecraft:float_range"));
+  assert(parsedParsers.at("dim") == officialArgIds.at("minecraft:dimension"));
+  assert(parsedParsers.at("gm") == officialArgIds.at("minecraft:gamemode"));
+  assert(parsedParsers.at("tm") == officialArgIds.at("minecraft:time"));
+  assert(parsedParsers.at("id") == officialArgIds.at("minecraft:resource_location"));
+  assert(parsedParsers.at("pt") == officialArgIds.at("minecraft:particle"));
+  assert(parsedParsers.at("res") == officialArgIds.at("minecraft:resource"));
+  assert(parsedParsers.at("rotg") == officialArgIds.at("minecraft:resource_or_tag"));
+  assert(parsedParsers.at("rkey") == officialArgIds.at("minecraft:resource_key"));
+  assert(parsedParsers.at("uid") == officialArgIds.at("minecraft:uuid"));
+  assert(parsedParsers.at("ang") == officialArgIds.at("minecraft:angle"));
+  assert(parsedParsers.at("trot") == officialArgIds.at("minecraft:template_rotation"));
+  assert(parsedParsers.at("tmir") == officialArgIds.at("minecraft:template_mirror"));
+
+  // Verify redirect flag & target index
+  int allArgsIdx = -1, aliasIdx = -1;
+  for (int i = 0; i < count; ++i) {
+    if (nodes[static_cast<std::size_t>(i)].name == "all_args")
+      allArgsIdx = i;
+    if (nodes[static_cast<std::size_t>(i)].name == "alias_args")
+      aliasIdx = i;
+  }
+  assert(allArgsIdx > 0 && aliasIdx > 0);
+  assert((nodes[static_cast<std::size_t>(aliasIdx)].flags & 8) != 0);
+  assert(nodes[static_cast<std::size_t>(aliasIdx)].redirect == allArgsIdx);
+}
+
+static void commandTreeFullVanilla(const std::filesystem::path &assets) {
+  std::map<std::string, int> officialArgIds;
+  std::map<int, std::string> idToName;
+  {
+    std::ifstream in(assets / "command_argument_types.tsv");
+    assert(in.is_open());
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.empty())
+        continue;
+      if (line.back() == '\r')
+        line.pop_back();
+      const auto tab = line.find('\t');
+      assert(tab != std::string::npos);
+      const int id = std::stoi(line.substr(0, tab));
+      const std::string name = line.substr(tab + 1);
+      officialArgIds.emplace(name, id);
+      idToName.emplace(id, name);
+    }
+  }
+  assert(officialArgIds.size() == 57);
+
+  tuff::command::Dispatcher fullDispatcher;
+  tuff::command::registerVanillaCommands(fullDispatcher);
+
+  const Bytes body = encodeCommandTree(fullDispatcher.root());
+  Reader r(body);
+  const int count = r.varInt();
+  assert(count > 50);
+
+  struct WireNode {
+    std::uint8_t flags = 0;
+    std::vector<int> children;
+    int redirect = -1;
+    std::string name;
+    int parserId = -1;
+    std::string suggestionProvider;
+  };
+  std::vector<WireNode> nodes(static_cast<std::size_t>(count));
+
+  for (int i = 0; i < count; ++i) {
+    WireNode &wn = nodes[static_cast<std::size_t>(i)];
+    wn.flags = r.u8();
+    assert((wn.flags & ~0x3f) == 0);
+    const std::uint8_t kind = wn.flags & 3;
+    if (i == 0) {
+      assert(kind == 0);
+    } else {
+      assert(kind == 1 || kind == 2);
+    }
+
+    const int cc = r.varInt();
+    assert(cc >= 0 && cc <= count);
+    for (int c = 0; c < cc; ++c) {
+      const int childIdx = r.varInt();
+      assert(childIdx > 0 && childIdx < count);
+      wn.children.push_back(childIdx);
+    }
+
+    if ((wn.flags & 8) != 0) {
+      wn.redirect = r.varInt();
+      assert(wn.redirect >= 0 && wn.redirect < count);
+    }
+
+    if (kind == 1) {
+      wn.name = r.string();
+      assert(!wn.name.empty());
+    } else if (kind == 2) {
+      wn.name = r.string();
+      assert(!wn.name.empty());
+      wn.parserId = r.varInt();
+      assert(idToName.contains(wn.parserId));
+      const std::string &parserName = idToName.at(wn.parserId);
+
+      if (parserName == "brigadier:float") {
+        const std::uint8_t nf = r.u8();
+        assert((nf & ~3) == 0);
+        float mn = 0.0f, mx = 0.0f;
+        if (nf & 1) mn = r.f32();
+        if (nf & 2) mx = r.f32();
+        if ((nf & 3) == 3) assert(mn <= mx);
+      } else if (parserName == "brigadier:double") {
+        const std::uint8_t nf = r.u8();
+        assert((nf & ~3) == 0);
+        double mn = 0.0, mx = 0.0;
+        if (nf & 1) mn = r.f64();
+        if (nf & 2) mx = r.f64();
+        if ((nf & 3) == 3) assert(mn <= mx);
+      } else if (parserName == "brigadier:integer") {
+        const std::uint8_t nf = r.u8();
+        assert((nf & ~3) == 0);
+        std::int32_t mn = 0, mx = 0;
+        if (nf & 1) mn = r.i32();
+        if (nf & 2) mx = r.i32();
+        if ((nf & 3) == 3) assert(mn <= mx);
+      } else if (parserName == "brigadier:long") {
+        const std::uint8_t nf = r.u8();
+        assert((nf & ~3) == 0);
+        std::int64_t mn = 0, mx = 0;
+        if (nf & 1) mn = r.i64();
+        if (nf & 2) mx = r.i64();
+        if ((nf & 3) == 3) assert(mn <= mx);
+      } else if (parserName == "brigadier:string") {
+        const int mode = r.varInt();
+        assert(mode >= 0 && mode <= 2);
+      } else if (parserName == "minecraft:entity") {
+        const std::uint8_t ef = r.u8();
+        assert((ef & ~3) == 0);
+      } else if (parserName == "minecraft:score_holder") {
+        const std::uint8_t sf = r.u8();
+        assert((sf & ~1) == 0);
+      } else if (parserName == "minecraft:time") {
+        (void)r.i32();
+      } else if (parserName == "minecraft:resource" ||
+                 parserName == "minecraft:resource_or_tag" ||
+                 parserName == "minecraft:resource_or_tag_key" ||
+                 parserName == "minecraft:resource_key" ||
+                 parserName == "minecraft:resource_selector") {
+        assert(!r.string().empty());
+      } else if (parserName == "minecraft:hex_color" ||
+                 parserName == "minecraft:bool") {
+        // no extra payload
+      }
+
+      if ((wn.flags & 16) != 0) {
+        wn.suggestionProvider = r.string();
+        assert(!wn.suggestionProvider.empty());
+      }
+    }
+  }
+
+  assert(r.varInt() == 0); // root index == 0
+  assert(r.empty());
+
+  // Verify root children contain all vanilla commands and check tp/xp/execute redirects.
+  std::map<std::string, int> topLevel;
+  for (int childIdx : nodes[0].children) {
+    const WireNode &child = nodes[static_cast<std::size_t>(childIdx)];
+    assert((child.flags & 3) == 1);
+    topLevel[child.name] = childIdx;
+  }
+
+  for (const char *cmdName :
+       {"tick",       "time",       "difficulty", "gamerule",      "gamemode",
+        "summon",     "weather",    "loot",       "enchant",       "effect",
+        "setblock",   "fill",       "clone",      "forceload",     "seed",
+        "particle",   "playsound",  "setworldspawn", "defaultgamemode", "help",
+        "teleport",   "tp",         "kill",       "damage",        "give",
+        "clear",      "experience", "xp",         "tag",           "ride",
+        "say",        "list",       "execute"}) {
+    assert(topLevel.contains(cmdName));
+  }
+
+  const int teleportIdx = topLevel.at("teleport");
+  const int tpIdx = topLevel.at("tp");
+  assert((nodes[static_cast<std::size_t>(tpIdx)].flags & 8) != 0);
+  assert(nodes[static_cast<std::size_t>(tpIdx)].redirect == teleportIdx);
+
+  const int experienceIdx = topLevel.at("experience");
+  const int xpIdx = topLevel.at("xp");
+  assert((nodes[static_cast<std::size_t>(xpIdx)].flags & 8) != 0);
+  assert(nodes[static_cast<std::size_t>(xpIdx)].redirect == experienceIdx);
+
+  const int executeIdx = topLevel.at("execute");
+  int executeRunIdx = -1;
+  int executeSubRedirectsToExec = 0;
+  std::vector<int> stack{executeIdx};
+  std::set<int> visited;
+  while (!stack.empty()) {
+    const int cur = stack.back();
+    stack.pop_back();
+    if (!visited.insert(cur).second)
+      continue;
+    const WireNode &wn = nodes[static_cast<std::size_t>(cur)];
+    if (cur != executeIdx && (wn.flags & 8) != 0) {
+      if (wn.name == "run" && (wn.flags & 3) == 1) {
+        executeRunIdx = cur;
+        assert(wn.redirect == 0);
+      } else {
+        assert(wn.redirect == executeIdx);
+        ++executeSubRedirectsToExec;
+      }
+    }
+    for (int ch : wn.children)
+      stack.push_back(ch);
+  }
+  assert(executeRunIdx > 0);
+  assert(executeSubRedirectsToExec >= 15);
+}
+
 int main(int argc, char **argv) {
   scalarAndFraming();
   const auto assets = argc > 1 ? std::filesystem::path(argv[1])
@@ -793,5 +1174,7 @@ int main(int argc, char **argv) {
   itemStackStreamCodec(assets);
   allWireComponentsRoundTrip(assets);
   levelEffectsWireCodecs(assets);
+  commandTreeAllArgumentsAndRedirect(assets);
+  commandTreeFullVanilla(assets);
   std::cout << "wire tests passed\n";
 }
