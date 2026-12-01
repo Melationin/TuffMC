@@ -29,18 +29,34 @@ struct StageScheduleSpec {
   int waitRadius = 0;
   ChunkStatusId waitStatus = ChunkStatusId::Empty;
   std::uint8_t writeRadius = 0;
+  bool spatialSelfLock = false;
 };
 
 StageScheduleSpec scheduleSpecForStage(ChunkStatusId stage, bool loadingPath) noexcept {
-  if (loadingPath)
-    return stage == ChunkStatusId::Light ? StageScheduleSpec{true, 1, ChunkStatusId::InitializeLight, 0} : StageScheduleSpec{};
+  if (loadingPath) {
+    switch (stage) {
+    case ChunkStatusId::InitializeLight:
+      return {false, 0, ChunkStatusId::Empty, 0, true};
+    case ChunkStatusId::Light:
+      return {true, 1, ChunkStatusId::InitializeLight, 0, false};
+    default:
+      return {};
+    }
+  }
   switch (stage) {
   case ChunkStatusId::Noise:
-  case ChunkStatusId::Surface:  return {true, 1, ChunkStatusId::Biomes, 0};
-  case ChunkStatusId::Spawn:    return {true, 1, ChunkStatusId::InitializeLight, 0};
-  case ChunkStatusId::Features: return {true, 1, ChunkStatusId::Carvers, 1};
-  case ChunkStatusId::Light:    return {true, 1, ChunkStatusId::InitializeLight, 0};
-  default:                      return {};
+  case ChunkStatusId::Surface:
+    return {true, 1, ChunkStatusId::Biomes, 0, false};
+  case ChunkStatusId::Spawn:
+    return {true, 1, ChunkStatusId::InitializeLight, 0, false};
+  case ChunkStatusId::Features:
+    return {true, 1, ChunkStatusId::Carvers, 1, false};
+  case ChunkStatusId::InitializeLight:
+    return {false, 0, ChunkStatusId::Empty, 0, true};
+  case ChunkStatusId::Light:
+    return {true, 1, ChunkStatusId::InitializeLight, 0, false};
+  default:
+    return {};
   }
 }
 
@@ -704,7 +720,8 @@ bool WorldGenScheduler::tryAcquireSpatial3x3OrDefer(
         regionHolders[i]->writeRegionLockedAtomic.store(true, std::memory_order_release);
       }
       spatialGuard.arm(regionHolders, regionCount);
-      coloredDispatches_.fetch_add(1, std::memory_order_relaxed);
+      if (regionCount > 1)
+        coloredDispatches_.fetch_add(1, std::memory_order_relaxed);
       return true;
     }
   }
@@ -766,11 +783,15 @@ void WorldGenScheduler::executeHolder(const std::shared_ptr<ChunkHolder> &holder
         }
         depsMissing = depsMissing || validCount < expected;
       }
-      if (!depFailed && !depsMissing && spec.writeRadius > 0) {
-        regionHolders[regionCount++] = holder;
-        for (const auto &dep : gen.stagePinnedDeps)
-          if (dep.holder && std::abs(dep.dx) <= 1 && std::abs(dep.dz) <= 1 && !(dep.dx == 0 && dep.dz == 0) && regionCount < 9)
-            regionHolders[regionCount++] = dep.holder;
+      if (!depFailed && !depsMissing) {
+        if (spec.writeRadius > 0) {
+          regionHolders[regionCount++] = holder;
+          for (const auto &dep : gen.stagePinnedDeps)
+            if (dep.holder && std::abs(dep.dx) <= 1 && std::abs(dep.dz) <= 1 && !(dep.dx == 0 && dep.dz == 0) && regionCount < 9)
+              regionHolders[regionCount++] = dep.holder;
+        } else if (spec.spatialSelfLock) {
+          regionHolders[regionCount++] = holder;
+        }
       }
     }
     if (depFailed) { failHolder("neighbor dependency stage failed"); return; }
@@ -780,10 +801,10 @@ void WorldGenScheduler::executeHolder(const std::shared_ptr<ChunkHolder> &holder
     }
 
     SpatialRegionGuard spatialGuard(*this);
-    if (spec.writeRadius > 0 && !tryAcquireSpatial3x3OrDefer(holder, gen, regionHolders, regionCount, nextStage, spatialGuard)) return;
+    if (regionCount > 0 && !tryAcquireSpatial3x3OrDefer(holder, gen, regionHolders, regionCount, nextStage, spatialGuard)) return;
     try { runSingleStage(*holder, nextEnum, pyramid, loadingPath, spec.waitRadius, spec.writeRadius); }
     catch (const std::exception &error) { spatialGuard.release(); failHolder(error.what()); return; }
-    spatialGuard.release(); // Release 3x3 lock immediately after Features before InitializeLight.
+    spatialGuard.release(); // Release spatial lock after Features / InitializeLight.
     stepsExecuted_.fetch_add(1, std::memory_order_relaxed);
 
     std::vector<ChunkHolder::GenTaskState::WaiterRef> waiters;

@@ -1232,6 +1232,7 @@ void Session::syncEntities() {
   }
 }
 void Session::broadcastEntities() {
+  assertWorldThread("Session::broadcastEntities");
   if (phase_ != Phase::Play)
     return;
   try {
@@ -1241,6 +1242,7 @@ void Session::broadcastEntities() {
   }
 }
 void Session::entityAdded(const Entity &entity) {
+  assertWorldThread("Session::entityAdded");
   const int ecx = chunkCoord(entity.position.x);
   const int ecz = chunkCoord(entity.position.z);
   if (phase_ != Phase::Play || entity.id == options_.playerId ||
@@ -1264,6 +1266,7 @@ void Session::entityAdded(const Entity &entity) {
   }
 }
 void Session::entityRemoved(int entityId) {
+  assertWorldThread("Session::entityRemoved");
   if (phase_ != Phase::Play)
     return;
   const auto tracked = trackedEntities_.find(entityId);

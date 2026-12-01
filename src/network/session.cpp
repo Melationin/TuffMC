@@ -10,6 +10,8 @@
 #include "tuff/world/item/item_wire_codec.hpp"
 #include "tuff/world/level/map_data.hpp"
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numbers>
 #include "tuff/world/level/world_observers.hpp"
@@ -321,6 +323,7 @@ int ProtocolData::dimensionTypeId(std::string_view id) const {
 
 Session::Session(World &world, const ProtocolData &data, ServerOptions options)
     : world_(&world), data_(data), options_(std::move(options)),
+      worldThreadId_(std::this_thread::get_id()),
       currentDimensionId_(options_.dimensionId.empty()
                                 ? world.dimensionId()
                                 : normalizeDimensionId(options_.dimensionId)),
@@ -341,10 +344,40 @@ Session::Session(World &world, const ProtocolData &data, ServerOptions options)
     chunksPerBatch_ = chunkBatchLimit_ = 2;
   }
 }
-Session::~Session() { detachPlayerEntity(); }
+Session::~Session() {
+  assertWorldThread("Session::~Session");
+  detachFromWorld();
+}
+
+void Session::assertWorldThread(const char *context) const noexcept {
+  if (std::this_thread::get_id() != worldThreadId_) {
+    std::fprintf(stderr, "FATAL: %s invoked off world/main thread\n", context);
+    std::abort();
+  }
+}
+
+void Session::detachFromWorld() {
+  assertWorldThread("Session::detachFromWorld");
+  if (worldDetached_ || detachingFromWorld_)
+    return;
+  detachingFromWorld_ = true;
+  detachPlayerEntity();
+  closeOpenContainer(false);
+  for (auto &[_, token] : chunkGenerations_) {
+    if (token)
+      token->store(false, std::memory_order_release);
+  }
+  chunkGenerations_.clear();
+  managedResidency_ = {};
+  managedChunks_ = {};
+  respawnDimensionResolver_ = {};
+  worldDetached_ = true;
+  detachingFromWorld_ = false;
+}
 
 void Session::attachPlayerEntity() {
-  if (playerEntity_ && !playerEntity_->isRemoved())
+  assertWorldThread("Session::attachPlayerEntity");
+  if (worldDetached_ || (playerEntity_ && !playerEntity_->isRemoved()))
     return;
   auto player = std::make_shared<ServerPlayer>(
       *world_, position_, username_.empty() ? std::string("Player") : username_);
@@ -433,21 +466,22 @@ void Session::attachPlayerEntity() {
 }
 
 void Session::detachPlayerEntity() {
+  assertWorldThread("Session::detachPlayerEntity");
   if (!playerEntity_)
     return;
-  playerEntity_->onItemPickup = {};
-  playerEntity_->onEquipmentChanged = {};
-  playerEntity_->onExperienceChanged = {};
-  playerEntity_->cooldowns.onCooldownChanged = {};
-  playerEntity_->onDied = {};
-  playerEntity_->onMobEffectAdded = {};
-  playerEntity_->onMobEffectRemoved = {};
-  if (!playerEntity_->isRemoved() && world_) {
-    playerEntity_->stopRiding();
-    playerEntity_->stopSleeping();
-    world_->removeEntity(playerEntity_);
+  auto player = std::move(playerEntity_);
+  player->onItemPickup = {};
+  player->onEquipmentChanged = {};
+  player->onExperienceChanged = {};
+  player->cooldowns.onCooldownChanged = {};
+  player->onDied = {};
+  player->onMobEffectAdded = {};
+  player->onMobEffectRemoved = {};
+  if (!player->isRemoved() && world_) {
+    player->stopRiding();
+    player->stopSleeping();
+    world_->removeEntity(player);
   }
-  playerEntity_.reset();
 }
 void Session::setWorldClockSource(const WorldClocks &clocks,
                                   bool advanceTime) {
@@ -510,7 +544,9 @@ void Session::enqueue(OutPacket item) {
     output_.clear();
     outputBytes_ = 0;
     error_ = "Connection output backlog exceeded";
+    backpressureClosed_ = true;
     phase_ = Phase::Closed;
+    detachFromWorld();
     if (diagnostic)
       diagnostic(error_);
     return;
@@ -561,10 +597,10 @@ std::vector<Bytes> Session::takeOutput() {
   return packets;
 }
 void Session::disconnect(const std::string &reason) {
-  if (closed())
+  assertWorldThread("Session::disconnect");
+  if (closed() || detachingFromWorld_)
     return;
-  detachPlayerEntity();
-  closeOpenContainer(false);
+  detachFromWorld();
   error_ = reason;
   Writer payload;
   if (phase_ == Phase::Login) {
@@ -579,6 +615,7 @@ void Session::disconnect(const std::string &reason) {
     diagnostic(reason);
 }
 void Session::receive(std::span<const std::uint8_t> bytes) {
+  assertWorldThread("Session::receive");
   if (closed())
     return;
   try {
@@ -2059,6 +2096,7 @@ void Session::performRespawn() {
 }
 
 void Session::tick() {
+  assertWorldThread("Session::tick");
   if (closed())
     return;
   try {

@@ -88,23 +88,29 @@ StoreWriteResult RegionFileStore::writeChunk(
 
 struct SerializedChunkStore::Impl {
   struct CacheEntry {
+    ChunkTicketPos position;
     std::vector<std::uint8_t> bytes;
     int timestampSeconds = 0;
-    std::uint64_t generation = 0;
+    std::uint64_t version = 0;
     bool flushed = false;
+    bool failed = false;
+    bool queued = false;
   };
   struct PendingWrite {
     ChunkTicketPos position;
     std::uint64_t key = 0;
-    std::uint64_t generation = 0;
+    std::uint64_t version = 0;
+    std::size_t autoRetriesRemaining = 0;
   };
   struct FlushedRef {
     std::uint64_t key = 0;
-    std::uint64_t generation = 0;
+    std::uint64_t version = 0;
   };
 
-  Impl(std::shared_ptr<RawChunkStore> innerStore, std::size_t retained)
-      : inner(std::move(innerStore)), retainedChunks(retained) {
+  Impl(std::shared_ptr<RawChunkStore> innerStore, std::size_t retained,
+       std::size_t maxRetries)
+      : inner(std::move(innerStore)), retainedChunks(retained),
+        maxAutoRetries(maxRetries) {
     if (!inner)
       throw std::invalid_argument("serialized chunk store requires inner store");
     worker = std::thread([this] { runWriter(); });
@@ -127,33 +133,37 @@ struct SerializedChunkStore::Impl {
            static_cast<std::uint32_t>(position.z);
   }
 
-  std::uint64_t putCacheLocked(std::uint64_t key,
+  std::uint64_t putCacheLocked(const ChunkTicketPos &position,
+                               std::uint64_t key,
                                std::vector<std::uint8_t> bytes,
                                int timestampSeconds) {
-    const std::uint64_t gen = ++nextGeneration;
+    const std::uint64_t ver = ++latestVersions[key];
     auto [it, inserted] = cache.try_emplace(key);
     if (!inserted && it->second.flushed)
       --flushedCount;
+    it->second.position = position;
     it->second.bytes = std::move(bytes);
     it->second.timestampSeconds = timestampSeconds;
-    it->second.generation = gen;
+    it->second.version = ver;
     it->second.flushed = false;
-    return gen;
+    it->second.failed = false;
+    return ver;
   }
 
-  void markFlushedLocked(std::uint64_t key, std::uint64_t gen) {
+  void markFlushedLocked(std::uint64_t key, std::uint64_t ver) {
     auto it = cache.find(key);
-    if (it != cache.end() && it->second.generation == gen &&
+    if (it != cache.end() && it->second.version == ver &&
         !it->second.flushed) {
       it->second.flushed = true;
-      flushedQueue.push_back({key, gen});
+      it->second.failed = false;
+      flushedQueue.push_back({key, ver});
       ++flushedCount;
     }
     while (!flushedQueue.empty()) {
       const FlushedRef &front = flushedQueue.front();
       auto fit = cache.find(front.key);
       const bool live = fit != cache.end() &&
-                        fit->second.generation == front.generation &&
+                        fit->second.version == front.version &&
                         fit->second.flushed;
       if (!live) {
         flushedQueue.pop_front();
@@ -166,6 +176,37 @@ struct SerializedChunkStore::Impl {
         continue;
       }
       break;
+    }
+  }
+
+  void markWriteOutcomeLocked(std::uint64_t key, const ChunkTicketPos &position,
+                              std::uint64_t version, bool wrote,
+                              const std::string &detail) {
+    const auto vit = latestVersions.find(key);
+    if (vit != latestVersions.end() && version < vit->second) {
+      // Stale older version completion must never clear a newer failure or
+      // overwrite a newer version's outcome.
+      return;
+    }
+    if (wrote) {
+      failures.erase(key);
+      markFlushedLocked(key, version);
+      return;
+    }
+    auto [fit, inserted] = failures.try_emplace(key);
+    if (inserted || fit->second.version != version) {
+      fit->second.position = position;
+      fit->second.version = version;
+      fit->second.attempts = 1;
+    } else {
+      ++fit->second.attempts;
+    }
+    fit->second.detail =
+        detail.empty() ? "chunk store write returned wrote=false" : detail;
+    auto it = cache.find(key);
+    if (it != cache.end() && it->second.version == version) {
+      it->second.flushed = false;
+      it->second.failed = true;
     }
   }
 
@@ -184,11 +225,11 @@ struct SerializedChunkStore::Impl {
                               std::span<const std::uint8_t> bytes,
                               int timestampSeconds) {
     const std::uint64_t key = packKey(position);
-    std::uint64_t gen = 0;
+    std::uint64_t ver = 0;
     {
       std::lock_guard lock(mutex);
-      gen = putCacheLocked(
-          key, std::vector<std::uint8_t>(bytes.begin(), bytes.end()),
+      ver = putCacheLocked(
+          position, key, std::vector<std::uint8_t>(bytes.begin(), bytes.end()),
           timestampSeconds);
     }
     std::lock_guard ioLock(ioMutex);
@@ -197,17 +238,34 @@ struct SerializedChunkStore::Impl {
     {
       std::lock_guard lock(mutex);
       auto it = cache.find(key);
-      if (it == cache.end() || it->second.generation != gen)
+      if (it == cache.end() || it->second.version != ver)
         return {true, false, {}};
       localBytes = it->second.bytes;
       localTs = it->second.timestampSeconds;
     }
-    StoreWriteResult result = inner->writeChunk(position, localBytes, localTs);
-    if (result.wrote) {
-      std::lock_guard lock(mutex);
-      markFlushedLocked(key, gen);
+    try {
+      StoreWriteResult result =
+          inner->writeChunk(position, localBytes, localTs);
+      {
+        std::lock_guard lock(mutex);
+        markWriteOutcomeLocked(key, position, ver, result.wrote,
+                               result.detail);
+      }
+      return result;
+    } catch (const std::exception &error) {
+      {
+        std::lock_guard lock(mutex);
+        markWriteOutcomeLocked(key, position, ver, false, error.what());
+      }
+      throw;
+    } catch (...) {
+      {
+        std::lock_guard lock(mutex);
+        markWriteOutcomeLocked(key, position, ver, false,
+                               "unknown exception during chunk write");
+      }
+      throw;
     }
-    return result;
   }
 
   void writeChunkAsync(const ChunkTicketPos &position,
@@ -217,17 +275,63 @@ struct SerializedChunkStore::Impl {
     std::lock_guard lock(mutex);
     if (stopping)
       return;
-    const std::uint64_t gen =
-        putCacheLocked(key, std::move(bytes), timestampSeconds);
-    pendingWrites.push_back({position, key, gen});
+    const std::uint64_t ver =
+        putCacheLocked(position, key, std::move(bytes), timestampSeconds);
+    cache[key].queued = true;
+    pendingWrites.push_back({position, key, ver, maxAutoRetries});
     cv.notify_one();
   }
 
-  void flushPending() {
+  bool flushPending() {
     std::unique_lock lock(mutex);
     cv.wait(lock, [this] {
       return pendingWrites.empty() && activeWrites == 0;
     });
+    return failures.empty();
+  }
+
+  bool hasFailedWrites() const {
+    std::lock_guard lock(mutex);
+    return !failures.empty();
+  }
+
+  std::vector<AsyncChunkWriteFailure> failedWrites() const {
+    std::vector<AsyncChunkWriteFailure> out;
+    {
+      std::lock_guard lock(mutex);
+      out.reserve(failures.size());
+      for (const auto &[_, f] : failures)
+        out.push_back(f);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const AsyncChunkWriteFailure &a,
+                 const AsyncChunkWriteFailure &b) {
+                return a.position.x != b.position.x
+                           ? a.position.x < b.position.x
+                           : a.position.z < b.position.z;
+              });
+    return out;
+  }
+
+  std::size_t retryFailed() {
+    std::lock_guard lock(mutex);
+    if (stopping)
+      return 0;
+    std::size_t retried = 0;
+    for (const auto &[key, failure] : failures) {
+      auto it = cache.find(key);
+      if (it == cache.end() || it->second.version != failure.version ||
+          it->second.flushed || it->second.queued)
+        continue;
+      it->second.queued = true;
+      it->second.failed = false;
+      pendingWrites.push_back(
+          {it->second.position, key, it->second.version, maxAutoRetries});
+      ++retried;
+    }
+    if (retried > 0)
+      cv.notify_all();
+    return retried;
   }
 
   void runWriter() {
@@ -242,6 +346,10 @@ struct SerializedChunkStore::Impl {
           break;
         item = pendingWrites.front();
         pendingWrites.pop_front();
+        if (auto it = cache.find(item.key);
+            it != cache.end() && it->second.version == item.version) {
+          it->second.queued = false;
+        }
         ++activeWrites;
       }
 
@@ -253,21 +361,50 @@ struct SerializedChunkStore::Impl {
         {
           std::lock_guard lock(mutex);
           auto it = cache.find(item.key);
-          if (it != cache.end() && it->second.generation == item.generation) {
+          if (it != cache.end() && it->second.version == item.version) {
             localBytes = it->second.bytes;
             localTs = it->second.timestampSeconds;
             shouldWrite = true;
           }
         }
         if (shouldWrite) {
+          bool wrote = false;
+          std::string detail;
           try {
             StoreWriteResult result =
                 inner->writeChunk(item.position, localBytes, localTs);
-            if (result.wrote) {
-              std::lock_guard lock(mutex);
-              markFlushedLocked(item.key, item.generation);
-            }
+            wrote = result.wrote;
+            detail = std::move(result.detail);
+          } catch (const std::exception &error) {
+            wrote = false;
+            detail = error.what();
           } catch (...) {
+            wrote = false;
+            detail = "unknown exception during async chunk write";
+          }
+          {
+            std::lock_guard lock(mutex);
+            const auto vit = latestVersions.find(item.key);
+            const bool isLatest =
+                vit == latestVersions.end() || item.version >= vit->second;
+            if (!wrote && isLatest && item.autoRetriesRemaining > 0 &&
+                !stopping) {
+              auto it = cache.find(item.key);
+              if (it != cache.end() && it->second.version == item.version &&
+                  !it->second.queued) {
+                it->second.queued = true;
+                pendingWrites.push_back(
+                    {item.position, item.key, item.version,
+                     item.autoRetriesRemaining - 1});
+                cv.notify_one();
+              } else {
+                markWriteOutcomeLocked(item.key, item.position, item.version,
+                                       false, detail);
+              }
+            } else {
+              markWriteOutcomeLocked(item.key, item.position, item.version,
+                                     wrote, detail);
+            }
           }
         }
       }
@@ -282,22 +419,26 @@ struct SerializedChunkStore::Impl {
 
   std::shared_ptr<RawChunkStore> inner;
   std::size_t retainedChunks = kDefaultRetainedChunks;
+  std::size_t maxAutoRetries = 0;
   std::mutex ioMutex;
-  std::mutex mutex;
+  mutable std::mutex mutex;
   std::condition_variable cv;
+  FlatHashMap<std::uint64_t, std::uint64_t> latestVersions;
   FlatHashMap<std::uint64_t, CacheEntry> cache;
+  FlatHashMap<std::uint64_t, AsyncChunkWriteFailure> failures;
   std::deque<FlushedRef> flushedQueue;
   std::size_t flushedCount = 0;
   std::deque<PendingWrite> pendingWrites;
-  std::uint64_t nextGeneration = 0;
   std::size_t activeWrites = 0;
   bool stopping = false;
   std::thread worker;
 };
 
 SerializedChunkStore::SerializedChunkStore(
-    std::shared_ptr<RawChunkStore> inner, std::size_t retainedChunks)
-    : impl_(std::make_unique<Impl>(std::move(inner), retainedChunks)) {}
+    std::shared_ptr<RawChunkStore> inner, std::size_t retainedChunks,
+    std::size_t maxAutoRetries)
+    : impl_(std::make_unique<Impl>(std::move(inner), retainedChunks,
+                                   maxAutoRetries)) {}
 
 SerializedChunkStore::~SerializedChunkStore() = default;
 
@@ -318,7 +459,20 @@ void SerializedChunkStore::writeChunkAsync(const ChunkTicketPos &position,
   impl_->writeChunkAsync(position, std::move(bytes), timestampSeconds);
 }
 
-void SerializedChunkStore::flushPending() { impl_->flushPending(); }
+bool SerializedChunkStore::flushPending() { return impl_->flushPending(); }
+
+bool SerializedChunkStore::hasFailedWrites() const {
+  return impl_->hasFailedWrites();
+}
+
+std::vector<AsyncChunkWriteFailure>
+SerializedChunkStore::failedWrites() const {
+  return impl_->failedWrites();
+}
+
+std::size_t SerializedChunkStore::retryFailed() {
+  return impl_->retryFailed();
+}
 
 RegionEntityStore::RegionEntityStore(
     std::filesystem::path entityDirectory)

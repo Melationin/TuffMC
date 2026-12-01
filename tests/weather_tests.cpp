@@ -3,9 +3,9 @@
 #include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/chunk/storage.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #ifdef TUFF_HAVE_PROTOCOL
 #include "tuff/network/session.hpp"
-#include "tuff/world/level/world_observers.hpp"
 #endif
 
 #include <algorithm>

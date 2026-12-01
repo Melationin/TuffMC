@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -44,6 +45,8 @@ struct BuildStats {
   std::vector<std::string> notes;
 };
 
+constexpr std::string_view kWorldOwnershipMarker = ".tuff_test_world";
+
 bool isSafeOutputPath(const std::filesystem::path &path) {
   if (path.empty())
     return false;
@@ -53,11 +56,30 @@ bool isSafeOutputPath(const std::filesystem::path &path) {
     return false;
   if (norm == norm.root_path())
     return false;
+  for (const auto &part : norm) {
+    if (part == "..")
+      return false;
+  }
   std::error_code ec;
   const std::filesystem::path abs = std::filesystem::weakly_canonical(norm, ec);
   if (!ec && (abs.empty() || abs == abs.root_path()))
     return false;
   return true;
+}
+
+void writeOwnershipMarker(const std::filesystem::path &outputDir) {
+  const std::filesystem::path markerPath = outputDir / kWorldOwnershipMarker;
+  std::ofstream out(markerPath, std::ios::binary | std::ios::trunc);
+  if (!out) {
+    throw std::runtime_error("failed to write test world ownership marker: " +
+                             markerPath.string());
+  }
+  out << "created_by=tuff_create_test_world\nseed=" << kWorldSeed << '\n';
+  out.flush();
+  if (!out) {
+    throw std::runtime_error("failed to flush test world ownership marker: " +
+                             markerPath.string());
+  }
 }
 
 void preseedEmptyChunks(const std::filesystem::path &regionDir) {
@@ -881,10 +903,30 @@ void forceLoadAndPumpAll(ServerWorldSet &worldSet, DimensionLevel &ow) {
 
 int main(int argc, char **argv) {
   try {
-    const std::filesystem::path outputDir =
-        (argc > 1 && argv[1] && argv[1][0] != '\0')
-            ? std::filesystem::path(argv[1])
-            : std::filesystem::path("run/ai-items-test");
+    std::filesystem::path outputDir = "run/ai-items-test";
+    bool hasExplicitOutputDir = false;
+    bool forceOverwrite = false;
+    for (int i = 1; i < argc; ++i) {
+      const std::string_view arg = argv[i] ? argv[i] : "";
+      if (arg.empty())
+        continue;
+      if (arg == "--force" || arg == "--overwrite") {
+        forceOverwrite = true;
+      } else if (arg.rfind("--", 0) == 0) {
+        std::cerr << "Unknown option: '" << arg
+                  << "'. Usage: tuff_create_test_world [<output_dir>] [--force|--overwrite]"
+                  << std::endl;
+        return 1;
+      } else if (!hasExplicitOutputDir) {
+        outputDir = std::filesystem::path(arg);
+        hasExplicitOutputDir = true;
+      } else {
+        std::cerr << "Unexpected extra argument: '" << arg
+                  << "'. Usage: tuff_create_test_world [<output_dir>] [--force|--overwrite]"
+                  << std::endl;
+        return 1;
+      }
+    }
 
     if (!isSafeOutputPath(outputDir)) {
       std::cerr << "Refusing unsafe output directory: '" << outputDir.string()
@@ -892,13 +934,54 @@ int main(int argc, char **argv) {
       return 1;
     }
 
-    if (std::filesystem::exists(outputDir)) {
-      std::filesystem::remove_all(outputDir);
+    std::error_code fsEc;
+    const std::filesystem::file_status st =
+        std::filesystem::symlink_status(outputDir, fsEc);
+    if (fsEc && fsEc != std::errc::no_such_file_or_directory) {
+      std::cerr << "Failed to inspect output directory '" << outputDir.string()
+                << "': " << fsEc.message() << std::endl;
+      return 1;
+    }
+    if (std::filesystem::exists(st) ||
+        st.type() == std::filesystem::file_type::symlink) {
+      if (!std::filesystem::is_directory(st)) {
+        std::cerr << "Refusing non-directory output path: '"
+                  << outputDir.string() << "'" << std::endl;
+        return 1;
+      }
+      const bool empty = std::filesystem::is_empty(outputDir, fsEc);
+      if (fsEc) {
+        std::cerr << "Failed to inspect directory contents of '"
+                  << outputDir.string() << "': " << fsEc.message() << std::endl;
+        return 1;
+      }
+      if (!empty) {
+        const std::filesystem::path markerPath =
+            outputDir / kWorldOwnershipMarker;
+        std::error_code markerEc;
+        const bool hasMarker =
+            std::filesystem::is_regular_file(markerPath, markerEc) && !markerEc;
+        if (!hasMarker) {
+          std::cerr << "Refusing to overwrite non-empty directory without "
+                    << kWorldOwnershipMarker << " ownership marker: '"
+                    << outputDir.string() << "'" << std::endl;
+          return 1;
+        }
+        if (!forceOverwrite) {
+          std::cerr << "Output directory already contains a test world ("
+                    << kWorldOwnershipMarker
+                    << " present); pass --force or --overwrite to regenerate: '"
+                    << outputDir.string() << "'" << std::endl;
+          return 1;
+        }
+        std::filesystem::remove_all(outputDir);
+      }
     }
 
     if (!ensureWorldDirectory(outputDir, kWorldSeed)) {
       throw std::runtime_error("ensureWorldDirectory returned false for fresh path");
     }
+    writeOwnershipMarker(outputDir);
 
     const std::filesystem::path overworldRegionDir =
         dimensionRegionDirectory(outputDir, "minecraft:overworld");

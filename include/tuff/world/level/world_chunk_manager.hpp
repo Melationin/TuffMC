@@ -241,6 +241,9 @@ public:
   // 世界生成是否挂载、累计统计与当前生成缓存大小（测试与诊断用）。
   bool chunkGenerationEnabled() const { return generator_ != nullptr; }
   ChunkGenerationStats generationStats() const;
+  bool hasFailedGenerationWrites() const;
+  std::vector<AsyncChunkWriteFailure> failedGenerationWrites() const;
+  std::size_t retryFailedGenerationWrites();
   // 生成缓存回收：向流式调度器发起异步裁剪请求，主线程不阻塞等待。
   void requestGenerationCacheTrimForTest();
   // 并行生成线程数；0 = 自动（hardware_concurrency/2 夹在 1..8）。

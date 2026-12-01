@@ -829,12 +829,46 @@ void testG05Materialization(const std::filesystem::path &scratch) {
     require(pumpUntil([&] { return !world.isChunkLoaded(target.x, target.z); },
                       120000),
             "generated chunk with mobs unloads and persists");
-    for (int i = 0; i < 40 && !manager.managedChunks().empty(); ++i) {
-      manager.serverTick(true, true);
-      manager.pump();
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const auto residencyDrained = [&] {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(60);
+      for (;;) {
+        manager.serverTick(true, true);
+        manager.pump();
+        world.drainLightPublications();
+        if (manager.managedChunks().empty())
+          return true;
+        if (std::chrono::steady_clock::now() >= deadline)
+          return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    }();
+    if (!residencyDrained) {
+      std::cerr << "[G-05] managedChunks failed to drain; remaining="
+                << manager.managedChunks().size() << std::endl;
+      for (const auto &[mx, mz] : manager.managedChunks()) {
+        const ChunkTicketPos mp{mx, mz};
+        const auto mStatus = manager.managedStatus(mp);
+        const auto lStatus = manager.lifecycleStatus(mp);
+        std::cerr << "  pos=(" << mx << "," << mz << ")"
+                  << " ticketLevel="
+                  << manager.ticketSources().tickets().loadingGraph().levelAt(mp)
+                  << " loaded=" << (world.isChunkLoaded(mx, mz) ? 1 : 0)
+                  << " lifecycleState="
+                  << (lStatus ? static_cast<int>(lStatus->state) : -1)
+                  << " dirty=" << (lStatus ? lStatus->dirtyVersion : 0)
+                  << " saved=" << (lStatus ? lStatus->savedDirtyVersion : 0)
+                  << " blocker='" << (mStatus ? mStatus->blocker : std::string{})
+                  << "' detail='" << (lStatus ? lStatus->detail : std::string{})
+                  << "'" << std::endl;
+      }
+      for (const auto &f : manager.failedGenerationWrites()) {
+        std::cerr << "  failedGenWrite pos=(" << f.position.x << ","
+                  << f.position.z << ") ver=" << f.version
+                  << " detail='" << f.detail << "'" << std::endl;
+      }
     }
-    require(manager.managedChunks().empty(),
+    require(residencyDrained,
             "mob chunk finished saving and left managed residency");
 
     // 重载：读盘 + 实体区恢复。

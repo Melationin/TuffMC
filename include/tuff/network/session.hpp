@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <thread>
 
 namespace tuff {
 class AbstractVillager;
@@ -154,6 +155,10 @@ public:
   void tick();
   // 若当前世界尚无活跃的玩家实体，则按 options_.playerId 为本会话挂载一个权威 ServerPlayer 实体。
   void attachPlayerEntity();
+  // 在主/世界线程上幂等、可重入地解除本会话与世界的所有绑定（关闭打开容器、移除玩家实体、作废区块生成令牌）。
+  void detachFromWorld();
+  bool isWorldDetached() const noexcept { return worldDetached_; }
+  std::thread::id worldThreadId() const noexcept { return worldThreadId_; }
   std::shared_ptr<ServerPlayer> playerEntity() const noexcept {
     return playerEntity_;
   }
@@ -247,6 +252,7 @@ public:
   bool hasPendingOutput() const noexcept { return !output_.empty(); }
   Phase phase() const { return phase_; }
   bool closed() const { return phase_ == Phase::Closed; }
+  bool closedByBackpressure() const noexcept { return backpressureClosed_; }
   const std::string &error() const { return error_; }
   Vec3 playerPosition() const { return position_; }
   int playerId() const { return options_.playerId; }
@@ -407,12 +413,17 @@ private:
   void handleMenuQuickCraftClick(MenuClickContext &ctx, int slotNum,
                                  int buttonNum);
   void handleMenuPickupAllClick(MenuClickContext &ctx);
+  void assertWorldThread(const char *context) const noexcept;
   void detachPlayerEntity();
   void runCommand(std::string_view line);
   void sendSuggestions(int requestId, std::string_view line);
   World *world_;
   const ProtocolData &data_;
   ServerOptions options_;
+  std::thread::id worldThreadId_;
+  bool worldDetached_ = false;
+  bool detachingFromWorld_ = false;
+  bool backpressureClosed_ = false;
   std::shared_ptr<ServerPlayer> playerEntity_;
   phmap::flat_hash_map<int, Uuid> knownPlayerInfo_;
   std::string currentDimensionId_;

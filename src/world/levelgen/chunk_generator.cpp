@@ -737,6 +737,7 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
     }
     break;
   case ChunkStatusId::Light:
+    proto.flushDirtyHeightmaps();
     if (lightContext != nullptr) {
       if (const auto optical = lightContext->get()) {
         if (asyncWorldGenLight) {
@@ -821,6 +822,7 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
     }
     break;
   case ChunkStatusId::Spawn: {
+    proto.flushDirtyHeightmaps();
     // 生成期刷怪开关必须由主线程显式提供（`ChunkGenerator::setSpawnContext`），
     // 这里把不可变快照交给 worker 本地的 `WorldGenRegion`，绝不读取全局状态。
     const SpawnContext spawnCtx = generator.spawnContext();

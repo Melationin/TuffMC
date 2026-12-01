@@ -1,3 +1,4 @@
+#include "tuff/network/outbox.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
@@ -17,11 +18,14 @@
 #include "tuff/world/level/tickets.hpp"
 #include "tuff/world/level/world_chunk_manager.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -861,6 +865,205 @@ void testBatch2AdventureBedAndConsumables(const ProtocolData &data) {
   assert(netherWorld.getBlock({5, 64, 5}).isAir());
   assert(netherWorld.getBlock({5, 64, 6}).isAir());
   (void)explosionId;
+}
+
+void testSessionWorldDetachmentAndThreadAffinity(const ProtocolData &data) {
+  const std::thread::id worldThreadId = std::this_thread::get_id();
+
+  struct TransportStub {
+    OutboundQueue<> outbox;
+    std::atomic<bool> dead{false};
+    std::atomic<bool> closing{false};
+    std::atomic<bool> flushed{false};
+  };
+
+  World world;
+  world.loadChunk(0, 0);
+  for (int x = 0; x < 16; ++x)
+    for (int z = 0; z < 16; ++z)
+      world.rawSetBlock({x, 63, z}, defaultState("stone"));
+
+  struct RemovalRecord {
+    int entityId = 0;
+    std::thread::id threadId;
+  };
+  std::vector<RemovalRecord> removals;
+  std::vector<std::unique_ptr<Session>> ownedSessions;
+
+  world.observers().entityAddedObserver = [&](const Entity &entity) {
+    assert(std::this_thread::get_id() == worldThreadId);
+    for (auto &s : ownedSessions)
+      if (s && !s->closed() && !s->isWorldDetached())
+        s->entityAdded(entity);
+  };
+  world.observers().entityRemovedObserver = [&](int entityId) {
+    assert(std::this_thread::get_id() == worldThreadId);
+    removals.push_back({entityId, std::this_thread::get_id()});
+    for (auto &s : ownedSessions)
+      if (s && !s->closed() && !s->isWorldDetached())
+        s->entityRemoved(entityId);
+  };
+
+  auto makeOpts = [&](int pid, Vec3 spawn) {
+    ServerOptions opts;
+    opts.spawn = spawn;
+    opts.chunks = {{0, 0}};
+    opts.playerId = pid;
+    opts.spawnPlayerEntity = true;
+    return opts;
+  };
+
+  // Part 1: Normal disconnect + observer + idempotent detachFromWorld while
+  // writer thread still holds TransportStub handle until after ~Session().
+  auto aliceTransport = std::make_shared<TransportStub>();
+  auto bobTransport = std::make_shared<TransportStub>();
+
+  std::mutex writerMutex;
+  std::condition_variable writerCv;
+  std::vector<std::shared_ptr<TransportStub>> writerActive{aliceTransport,
+                                                           bobTransport};
+  bool writerStop = false;
+  std::atomic<std::thread::id> writerThreadId{};
+  std::thread writerThread([&] {
+    writerThreadId.store(std::this_thread::get_id(), std::memory_order_release);
+    OutboundQueue<>::Batch batch;
+    for (;;) {
+      std::vector<std::shared_ptr<TransportStub>> snapshot;
+      {
+        std::unique_lock lock(writerMutex);
+        writerCv.wait(lock, [&] {
+          return writerStop ||
+                 std::any_of(writerActive.begin(), writerActive.end(),
+                             [](const auto &t) {
+                               return t && !t->outbox.empty();
+                             });
+        });
+        snapshot = writerActive;
+        if (writerStop &&
+            std::all_of(snapshot.begin(), snapshot.end(), [](const auto &t) {
+              return !t || t->outbox.empty();
+            })) {
+          break;
+        }
+      }
+      for (auto &t : snapshot) {
+        if (!t)
+          continue;
+        while (t->outbox.tryPop(batch)) {
+          for (auto &pkt : batch.packets) {
+            if (pkt.stillValid && !pkt.stillValid())
+              continue;
+            if (pkt.deferred)
+              (void)pkt.deferred();
+          }
+          t->outbox.complete(batch);
+        }
+        if (t->closing.load(std::memory_order_acquire))
+          t->flushed.store(true, std::memory_order_release);
+      }
+    }
+  });
+
+  const int aliceId = world.allocateEntityId();
+  const int bobId = world.allocateEntityId();
+  ownedSessions.push_back(
+      std::make_unique<Session>(world, data, makeOpts(aliceId, {4.5, 64.0, 4.5})));
+  ownedSessions.push_back(
+      std::make_unique<Session>(world, data, makeOpts(bobId, {6.5, 64.0, 6.5})));
+
+  joinPlayer(*ownedSessions[0], data, "Alice");
+  joinPlayer(*ownedSessions[1], data, "Bob");
+  world.tick();
+  ownedSessions[0]->tick();
+  ownedSessions[1]->tick();
+
+  // Hand output items to the writer thread via OutboundQueue SPSC producer.
+  {
+    auto items = ownedSessions[0]->takeOutputItems();
+    assert(aliceTransport->outbox.tryPush(items, false));
+    auto bobItems = ownedSessions[1]->takeOutputItems();
+    assert(bobTransport->outbox.tryPush(bobItems, false));
+    writerCv.notify_one();
+  }
+
+  assert(world.entities.size() == 2);
+  assert(ownedSessions[0]->playerEntity() != nullptr);
+  assert(ownedSessions[1]->playerEntity() != nullptr);
+
+  // Simulate transport disconnect (EOF / write error) on Alice while
+  // writerThread still retains aliceTransport: detachFromWorld() must run on
+  // worldThreadId, be idempotent, and destroy Session on worldThreadId before
+  // writerThread drops aliceTransport.
+  aliceTransport->dead.store(true, std::memory_order_release);
+  auto aliceEntity = ownedSessions[0]->playerEntity();
+  assert(aliceEntity != nullptr);
+  ownedSessions[0]->detachFromWorld();
+  assert(ownedSessions[0]->isWorldDetached());
+  assert(ownedSessions[0]->playerEntity() == nullptr);
+  assert(aliceEntity->isRemoved());
+  ownedSessions[0]->detachFromWorld(); // Idempotent second call.
+  assert(removals.size() == 1 && removals[0].entityId == aliceId &&
+         removals[0].threadId == worldThreadId);
+
+  // Destroy Alice's Session on world thread while writerThread still holds
+  // aliceTransport.
+  ownedSessions[0].reset();
+  world.tick();
+  assert(world.entities.size() == 1);
+  assert(world.entities[0]->id == bobId);
+
+  // Only now allow writerThread to drop aliceTransport off-thread.
+  {
+    std::lock_guard lock(writerMutex);
+    writerActive[0].reset();
+    writerCv.notify_one();
+  }
+  aliceTransport.reset();
+
+  // Part 2: Output backlog overflow detaches immediately on worldThreadId.
+  const int charlieId = world.allocateEntityId();
+  auto charlieSession =
+      std::make_unique<Session>(world, data, makeOpts(charlieId, {8.5, 64.0, 8.5}));
+  joinPlayer(*charlieSession, data, "Charlie");
+  auto charlieEntity = charlieSession->playerEntity();
+  assert(charlieEntity != nullptr);
+  assert(world.entities.size() == 2);
+  const std::string bigChat(64 * 1024, 'x');
+  for (int i = 0; i < 128 && !charlieSession->closed(); ++i)
+    charlieSession->sendSystemChat(bigChat);
+  assert(charlieSession->closed());
+  assert(charlieSession->isWorldDetached());
+  assert(charlieSession->playerEntity() == nullptr);
+  assert(charlieEntity->isRemoved());
+  assert(removals.size() == 2 && removals[1].entityId == charlieId &&
+         removals[1].threadId == worldThreadId);
+  charlieSession.reset();
+  world.tick();
+  assert(world.entities.size() == 1);
+
+  // Part 3: Server shutdown handoff detaches remaining active sessions (Bob) on
+  // worldThreadId BEFORE writerThread stops and drops bobTransport.
+  auto bobEntity = ownedSessions[1]->playerEntity();
+  assert(bobEntity != nullptr);
+  ownedSessions[1]->detachFromWorld();
+  assert(ownedSessions[1]->isWorldDetached());
+  assert(ownedSessions[1]->playerEntity() == nullptr);
+  assert(bobEntity->isRemoved());
+  ownedSessions[1].reset();
+  ownedSessions.clear();
+  world.tick();
+  assert(world.entities.empty());
+  assert(removals.size() == 3 && removals[2].entityId == bobId &&
+         removals[2].threadId == worldThreadId);
+
+  {
+    std::lock_guard lock(writerMutex);
+    writerStop = true;
+    writerCv.notify_all();
+  }
+  writerThread.join();
+  assert(writerThreadId.load(std::memory_order_acquire) != std::thread::id{});
+  assert(writerThreadId.load(std::memory_order_acquire) != worldThreadId);
 }
 
 void testStage3AAdvancedItemProtocol(const ProtocolData &data) {
@@ -2489,6 +2692,7 @@ int main(int argc, char **argv) {
   }
 
   testStage3AAdvancedItemProtocol(data);
+  testSessionWorldDetachmentAndThreadAffinity(data);
 
   return 0;
 }

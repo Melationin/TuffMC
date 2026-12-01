@@ -5,9 +5,9 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #ifdef TUFF_HAVE_PROTOCOL
 #include "tuff/network/session.hpp"
-#include "tuff/world/level/world_observers.hpp"
 #endif
 
 #include <cmath>

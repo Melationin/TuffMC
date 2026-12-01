@@ -471,3 +471,30 @@
     - `nbt_write_terrain`：96.28（232B 基线）→ 25.96（32B）→ **19.93 µs**（3,748 MiB/s，累计 **4.83×**）
     - 真实 130 KiB Overworld 区块：`parseRoot` 纯解析 **47.59 → 32.94 µs（3.85 GiB/s）**，Callgrind 总指令 `Ir` **68.95M → 37.12M（-46.2%）**；`writeRoot + ~vector` **15.60 → 13.34 µs（9.52 GiB/s）**。
 - 明确没做：未修改 `TAG_Byte_Array`/`TAG_Int_Array`/`TAG_Long_Array`/`TAG_List` 为 Arena 存储（以保持 `std::vector<T>&` 公共 API 零破坏，剩余 162 次分配主要为这 73 个数组 + 52 个列表 + 33 个长字符串）；未运行真实 26.1 JVM 服务端差分。
+
+---
+
+### 2026-12-02 — 全仓源码审查（`9cbb376`）全部 6 项发现修复（3×P1 + 3×P2）
+
+- 范围（对照审查报告 `TuffMC-全仓源码审查-9cbb376.md` 逐项闭环）：
+  1. **P1-1 · 写线程析构 `Session` 触发世界实体清理**（`include/tuff/network/{outbox,session}.hpp`、`src/network/{session,session_tracking,server_main}.cpp`、`tests/player_protocol_tests.cpp`）：
+     - 拆分 `ConnectionTransport`（仅传输与出队状态供 `NetworkWriter` 共享）与 `Connection`（主线程独占 `std::unique_ptr<Session>`），从结构上杜绝 `~Session()` 在写线程运行。
+     - 新增幂等可重入 `Session::detachFromWorld()`，覆盖所有断连/背压/超时/关服/异常展开路径，并在实体移除、世界观察者与 SPSC 队列入口加入线程归属断言及回归测试。
+  2. **P1-2 · `FEATURES` 与 `INITIALIZE_LIGHT` 高度图并发竞争**（`include/tuff/world/levelgen/proto_chunk.hpp`、`src/world/levelgen/{proto_chunk,worldgen_scheduler,chunk_generator}.cpp`、`tests/worldgen_scheduler_tests.cpp`）：
+     - 为 `InitializeLight` 接入 1×1 自区空间锁（复用 `Features` 3×3 同一空间锁表，无死锁风险），并在 `ProtoChunk` 内部新增 `HeightmapMutex` 保护 `heightmaps_`/脏列掩码；在 `Light`/`Spawn`/`Full` 前刷清邻区后置写入产生的脏高度图列。
+     - 新增单线程固定顺序与 4-worker 并发高度图一致性回归，断言全部 4 张持久化高度图与终态方块逐列一致且零残留脏列。
+  3. **P1-3 · 生成中间区块异步写失败静默吞掉**（`include/tuff/world/level/{chunk_lifecycle,world_chunk_manager}.hpp`、`src/world/level/chunk_lifecycle.cpp`、`src/world/level/chunk_manager/lifecycle.cpp`、`tests/{chunk_lifecycle,world_chunk_manager}_tests.cpp`）：
+     - `GeneratedChunkStorage` 新增按坐标单调 `uint64_t` 版本号（防旧版本完成/失败覆写新版本状态）、`AsyncChunkWriteFailure` 台账、未落盘载荷保留与有限自动重试、`hasFailedWrites()`/`failedWrites()`/`retryFailed()` 及 `bool flushPending()`。
+     - `WorldChunkManager::close()` 自动重推一次非托管异步失败，并将持续失败汇总至 `ChunkShutdownResult::unsavedChunks`（`complete = false`）；补充 fake-store 瞬时恢复/永久失败/陈旧版本/关服可见性回归。
+  4. **P2-1 · 默认测试构建（`TUFF_BUILD_VANILLA_SERVER=OFF`）编译错误**（`tests/{weather,livestock_ai,block_entity}_tests.cpp`）：
+     - 将 `tuff/world/level/world_observers.hpp` 移出 `#ifdef TUFF_HAVE_PROTOCOL`，并实测全新关闭服务端构建与 CTest（95/95 全过）。
+  5. **P2-2 · `protocol_backpressure` 计数校准与 `worldgen_spawn_stage` G-05 并行稳定性**（`include/tuff/network/session.hpp`、`src/network/{session,server_main}.cpp`、`tests/worldgen_spawn_stage_tests.cpp`、`src/world/level/chunk_manager/lifecycle.cpp`、`CMakeLists.txt`）：
+     - 新增 `Session::closedByBackpressure()`、`ConnectionTransport::backpressureCounted` 与原子 `NetworkWriter::recordBackpressureDisconnect(...)`，统一覆盖 `Session::enqueue`、`NetworkWriter::submit`、`NetworkWriter::run` 与 `flush/detach` 全部路径且保证每连接精确计一次。
+     - 为 G-05 增加失败时逐区块驻留/票据/生命周期/异步失败诊断输出并采用合理排空窗口；修复 `WorldChunkManager::processAutosaveBudget()` 在高并发抢占下 `candidateChecks == 0` 即超时跳过的边界问题。
+  6. **P2-3 · `tuff_create_test_world` 目录覆盖安全保护**（`tools/create_test_world.cpp`、`validation/create_test_world_safety_test.py`、`CMakeLists.txt`）：
+     - 生成目录写入 `.tuff_test_world` 归属标记，拒绝含 `..` 路径；允许新建或空目录，**无条件拒绝无标记非空目录**（即使带 `--force`/`--overwrite`），有标记非空目录必须显式传 `--force`/`--overwrite`；新增 CTest `create_test_world_safety`。
+- 构建与验证：
+  - `cmake --build build --parallel 8`（`TUFF_BUILD_VANILLA_SERVER=ON`）：0 错误、0 新增告警；`tuff_core` 网络隔离防火墙无新增违例。
+  - 独立 `TUFF_BUILD_VANILLA_SERVER=OFF` 全量构建与 CTest：**95/95 通过**。
+  - 全量 CTest（`build/`）：`-j8` **104/104 通过**，`-j4` **104/104 通过**；`protocol_backpressure`、`worldgen_spawn_stage` 及全部新增回归均连续 3 轮全过。
+- 明确没做：跨 region 断电崩溃事务原子性、离线登录与服务器权威移动校验属于报告明确列出的已知边界（未在本轮范围）；未运行 TSan 或真实 26.1 JVM 服务端差分。

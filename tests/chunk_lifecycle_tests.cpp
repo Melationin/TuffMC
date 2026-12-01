@@ -1072,8 +1072,8 @@ void testSerializedChunkStoreRetainedQueueAndPartialLoad() {
       ++readCalls;
       auto it = data.find(position);
       if (it == data.end())
-        return {StoreReadStatus::Missing, {}, "missing"};
-      return {StoreReadStatus::Found, it->second, {}};
+        return {StoreReadStatus::Missing, {}, "missing", std::nullopt};
+      return {StoreReadStatus::Found, it->second, {}, std::nullopt};
     }
     StoreWriteResult writeChunk(const ChunkTicketPos &position,
                                 std::span<const std::uint8_t> bytes,
@@ -1211,6 +1211,211 @@ void testSerializedChunkStoreRetainedQueueAndPartialLoad() {
     controllerWithGen.close();
   }
 }
+
+void testSerializedChunkStoreFailureTrackingAndVersioning() {
+  struct ProgrammableStore final : RawChunkStore {
+    struct Behavior {
+      int remainingFailures = 0;
+      bool alwaysFail = false;
+      bool throwOnFail = false;
+      std::string failDetail = "injected write failure";
+      bool blockThisWrite = false;
+    };
+
+    StoreReadResult readChunk(const ChunkTicketPos &position) override {
+      std::lock_guard lock(mutex);
+      auto it = data.find(position);
+      if (it == data.end())
+        return {StoreReadStatus::Missing, {}, "missing", std::nullopt};
+      return {StoreReadStatus::Found, it->second, {}, std::nullopt};
+    }
+
+    StoreWriteResult writeChunk(const ChunkTicketPos &position,
+                                std::span<const std::uint8_t> bytes,
+                                int) override {
+      std::unique_lock lock(mutex);
+      ++writeCalls;
+      if (auto bit = behaviors.find(position); bit != behaviors.end()) {
+        auto &b = bit->second;
+        if (b.blockThisWrite) {
+          b.blockThisWrite = false;
+          enteredBlockedPos = position;
+          cv.notify_all();
+          cv.wait(lock, [this] { return releaseBlocked; });
+        }
+        // Re-lookup after possible mutation while blocked.
+        auto bitAfter = behaviors.find(position);
+        if (bitAfter != behaviors.end()) {
+          auto &ba = bitAfter->second;
+          if (ba.alwaysFail || ba.remainingFailures > 0) {
+            if (!ba.alwaysFail)
+              --ba.remainingFailures;
+            const std::string detail = ba.failDetail;
+            const bool shouldThrow = ba.throwOnFail;
+            if (shouldThrow)
+              throw std::runtime_error(detail);
+            return {false, false, detail};
+          }
+        }
+      }
+      data[position].assign(bytes.begin(), bytes.end());
+      return {true, false, {}};
+    }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::map<ChunkTicketPos, Behavior> behaviors;
+    std::map<ChunkTicketPos, std::vector<std::uint8_t>> data;
+    std::optional<ChunkTicketPos> enteredBlockedPos;
+    bool releaseBlocked = false;
+    int writeCalls = 0;
+  };
+
+  // 1. Transient failure (wrote=false and thrown exception) + payload retention + retryFailed() recovery.
+  {
+    auto raw = std::make_shared<ProgrammableStore>();
+    raw->behaviors[{1, 0}] = {1, false, false, "transient io"};
+    raw->behaviors[{2, 0}] = {1, false, true, "disk full exception"};
+
+    SerializedChunkStore store(raw, /*retainedChunks=*/4, /*maxAutoRetries=*/0);
+    const auto p1 = makeChunkNbt({1, 0});
+    const auto p2 = makeChunkNbt({2, 0});
+    store.writeChunkAsync({1, 0}, p1, 100);
+    store.writeChunkAsync({2, 0}, p2, 101);
+    require(!store.flushPending(),
+            "flushPending returns false when async writes fail");
+    require(store.hasFailedWrites(), "hasFailedWrites reports transient failures");
+    auto fails = store.failedWrites();
+    require(fails.size() == 2, "two failed writes recorded");
+    require(fails[0].position == ChunkTicketPos(1, 0) &&
+                fails[0].version == 1 &&
+                fails[0].detail == "transient io" &&
+                fails[0].attempts == 1,
+            "first failure preserves coordinate, version, detail, attempts");
+    require(fails[1].position == ChunkTicketPos(2, 0) &&
+                fails[1].version == 1 &&
+                fails[1].detail == "disk full exception" &&
+                fails[1].attempts == 1,
+            "thrown exception is captured as failure detail");
+    {
+      std::lock_guard lock(raw->mutex);
+      require(raw->data.empty(), "failed writes did not reach backing store");
+    }
+
+    // Write > retainedChunks other chunks to verify failed entries are NOT evicted from cache.
+    for (int i = 10; i < 20; ++i)
+      store.writeChunkAsync({i, 0}, makeChunkNbt({i, 0}), 200 + i);
+    require(!store.flushPending(),
+            "flushPending remains false while earlier failures remain unretried");
+    require(store.readChunk({1, 0}).status == StoreReadStatus::Found,
+            "failed entry payload remains retained in cache for retry");
+
+    require(store.retryFailed() == 2, "retryFailed re-queues both failed chunks");
+    require(store.flushPending(), "flushPending succeeds after transient retry");
+    require(!store.hasFailedWrites() && store.failedWrites().empty(),
+            "failed writes cleared after retry recovery");
+    {
+      std::lock_guard lock(raw->mutex);
+      require(raw->data.at({1, 0}) == p1 && raw->data.at({2, 0}) == p2,
+              "backing store receives both recovered chunks");
+    }
+  }
+
+  // 2. Bounded auto-retry recovers automatically within retry budget.
+  {
+    auto raw = std::make_shared<ProgrammableStore>();
+    raw->behaviors[{3, 0}] = {2, false, false, "blip"};
+    SerializedChunkStore store(raw, 16, /*maxAutoRetries=*/2);
+    const auto p3 = makeChunkNbt({3, 0});
+    store.writeChunkAsync({3, 0}, p3, 300);
+    require(store.flushPending(), "bounded auto-retry recovers from 2 transient failures");
+    require(!store.hasFailedWrites(), "no failure recorded after auto-retry recovery");
+    std::lock_guard lock(raw->mutex);
+    require(raw->data.at({3, 0}) == p3, "auto-retried payload persisted");
+  }
+
+  // 3. Permanent failure remains observable with coordinate, version, and detail.
+  {
+    auto raw = std::make_shared<ProgrammableStore>();
+    raw->behaviors[{4, 0}] = {0, true, false, "read-only filesystem"};
+    SerializedChunkStore store(raw, 16, /*maxAutoRetries=*/1);
+    store.writeChunkAsync({4, 0}, makeChunkNbt({4, 0}), 400);
+    require(!store.flushPending(), "permanent failure makes flushPending return false");
+    require(store.hasFailedWrites(), "permanent failure remains observable");
+    auto fails = store.failedWrites();
+    require(fails.size() == 1 &&
+                fails[0].position == ChunkTicketPos(4, 0) &&
+                fails[0].version == 1 &&
+                fails[0].detail == "read-only filesystem",
+            "permanent failure detail preserved");
+    require(store.retryFailed() == 1, "permanent failure can still be explicitly retried");
+    require(!store.flushPending(), "permanent failure persists across retry");
+    fails = store.failedWrites();
+    require(fails.size() == 1 && fails[0].attempts >= 2,
+            "retry attempt count incremented on repeated failure");
+  }
+
+  // 4a. Stale version ordering: older v1 succeeding must NOT clear newer v2 failure.
+  {
+    auto raw = std::make_shared<ProgrammableStore>();
+    raw->behaviors[{5, 0}] = {0, false, false, {}, /*blockThisWrite=*/true};
+    SerializedChunkStore store(raw, 16, 0);
+    const auto v1Bytes = makeChunkNbt({5, 0});
+    std::vector<std::uint8_t> v2Bytes = v1Bytes;
+    v2Bytes.push_back(0x42);
+
+    store.writeChunkAsync({5, 0}, v1Bytes, 500);
+    {
+      std::unique_lock lock(raw->mutex);
+      require(raw->cv.wait_for(lock, std::chrono::seconds(5),
+                               [&] { return raw->enteredBlockedPos == ChunkTicketPos(5, 0); }),
+              "v1 write entered backing store");
+      // While v1 is inside inner->writeChunk, configure v2 to fail and queue v2.
+      raw->behaviors[{5, 0}] = {0, true, false, "v2 write failed", false};
+    }
+    store.writeChunkAsync({5, 0}, v2Bytes, 501);
+    {
+      std::lock_guard lock(raw->mutex);
+      raw->releaseBlocked = true;
+      raw->cv.notify_all();
+    }
+    require(!store.flushPending(),
+            "older v1 completing must not clear newer v2 failure");
+    const auto fails = store.failedWrites();
+    require(fails.size() == 1 && fails[0].position == ChunkTicketPos(5, 0) &&
+                fails[0].version == 2 && fails[0].detail == "v2 write failed",
+            "failure ledger records v2 failure without being overwritten by stale v1");
+  }
+
+  // 4b. Stale version ordering: older v1 failing must NOT overwrite newer v2 success.
+  {
+    auto raw = std::make_shared<ProgrammableStore>();
+    raw->behaviors[{6, 0}] = {1, false, false, "stale v1 error", /*blockThisWrite=*/true};
+    SerializedChunkStore store(raw, 16, 0);
+    const auto v1Bytes = makeChunkNbt({6, 0});
+    auto v2Bytes = makeChunkNbt({6, 0});
+    v2Bytes.push_back(0x99);
+
+    store.writeChunkAsync({6, 0}, v1Bytes, 600);
+    {
+      std::unique_lock lock(raw->mutex);
+      require(raw->cv.wait_for(lock, std::chrono::seconds(5),
+                               [&] { return raw->enteredBlockedPos == ChunkTicketPos(6, 0); }),
+              "v1 write entered backing store for failure test");
+    }
+    store.writeChunkAsync({6, 0}, v2Bytes, 601);
+    {
+      std::lock_guard lock(raw->mutex);
+      raw->releaseBlocked = true;
+      raw->cv.notify_all();
+    }
+    require(store.flushPending(),
+            "newer v2 succeeds and stale v1 failure does not poison state");
+    require(!store.hasFailedWrites(), "stale v1 failure ignored after v2 queued");
+    std::lock_guard lock(raw->mutex);
+    require(raw->data.at({6, 0}) == v2Bytes, "backing store holds v2 bytes");
+  }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1237,6 +1442,7 @@ int main(int argc, char **argv) {
     testLightPatchRoundTrip();
     testGeneratedChunkHandoffAndTemplate();
     testSerializedChunkStoreRetainedQueueAndPartialLoad();
+    testSerializedChunkStoreFailureTrackingAndVersioning();
     if (argc == 3)
       testRealDiskFixture(argv[2], scratch);
     std::cout << "chunk lifecycle tests passed"

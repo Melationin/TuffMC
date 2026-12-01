@@ -79,6 +79,13 @@ struct StoreWriteResult {
   std::string detail;
 };
 
+struct AsyncChunkWriteFailure {
+  ChunkTicketPos position;
+  std::uint64_t version = 0;
+  std::string detail;
+  std::size_t attempts = 0;
+};
+
 // 供后台 worker 使用的原始地形存储边界。一个控制器只拥有一个 I/O worker，
 // 因此即使同一 region 内有多个区块同时读写，所有存储方法也严格串行调用；
 // 实现不得在外部并发打开静态 region 状态。
@@ -94,7 +101,10 @@ public:
                                int timestampSeconds) {
     (void)writeChunk(position, nbt, timestampSeconds);
   }
-  virtual void flushPending() {}
+  virtual bool flushPending() { return true; }
+  virtual bool hasFailedWrites() const { return false; }
+  virtual std::vector<AsyncChunkWriteFailure> failedWrites() const { return {}; }
+  virtual std::size_t retryFailed() { return 0; }
 };
 
 // 控制器在同一条单 I/O worker 线程上串行执行地形（`region/`）与实体（`entities/`）读写。
@@ -140,7 +150,8 @@ public:
 
   explicit SerializedChunkStore(
       std::shared_ptr<RawChunkStore> inner,
-      std::size_t retainedChunks = kDefaultRetainedChunks);
+      std::size_t retainedChunks = kDefaultRetainedChunks,
+      std::size_t maxAutoRetries = 0);
   ~SerializedChunkStore() override;
 
   StoreReadResult readChunk(const ChunkTicketPos &position) override;
@@ -150,7 +161,10 @@ public:
   void writeChunkAsync(const ChunkTicketPos &position,
                        std::vector<std::uint8_t> nbt,
                        int timestampSeconds) override;
-  void flushPending() override;
+  bool flushPending() override;
+  bool hasFailedWrites() const override;
+  std::vector<AsyncChunkWriteFailure> failedWrites() const override;
+  std::size_t retryFailed() override;
 
 private:
   struct Impl;

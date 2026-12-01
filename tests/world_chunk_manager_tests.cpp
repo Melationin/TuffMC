@@ -6,6 +6,7 @@
 #include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/level/world_chunk_manager.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -5372,6 +5373,96 @@ void testPlayerMoveDoesNotBlockChunkSaves() {
           "player crossing chunk boundary must not block chunk saves");
 }
 
+void testAsyncGeneratedChunkWriteFailureSurfacedOnClose() {
+  class MinimalGen final : public worldgen::ChunkGenerator {
+  public:
+    int minY() const noexcept override { return -64; }
+    int height() const noexcept override { return 384; }
+    void fillFromNoise(worldgen::WorldGenRegion &, worldgen::ProtoChunk &chunk,
+                       std::int64_t) override {
+      const int bx = chunk.pos().x << 4;
+      const int bz = chunk.pos().z << 4;
+      const BlockState stone("minecraft:stone");
+      for (int lz = 0; lz < 16; ++lz)
+        for (int lx = 0; lx < 16; ++lx)
+          chunk.setBlockState(bx + lx, 0, bz + lz, stone, 3);
+    }
+  };
+
+  class SelectiveFailStore final : public RawChunkStore {
+  public:
+    StoreReadResult readChunk(const ChunkTicketPos &position) override {
+      std::lock_guard lock(mutex);
+      auto it = payloads.find(position);
+      if (it == payloads.end())
+        return {StoreReadStatus::Missing, {}, "missing", std::nullopt};
+      return {StoreReadStatus::Found, it->second, {}, std::nullopt};
+    }
+    StoreWriteResult writeChunk(const ChunkTicketPos &position,
+                                std::span<const std::uint8_t> bytes,
+                                int) override {
+      std::lock_guard lock(mutex);
+      const int dist0 = std::max(std::abs(position.x), std::abs(position.z));
+      // Fail writes for intermediate buffer chunks generated around {0, 0}
+      // (Chebyshev distance 3..12), while letting resident chunks persist.
+      if (dist0 >= 3 && dist0 <= 12)
+        return {false, false, "injected save failure"};
+      payloads[position].assign(bytes.begin(), bytes.end());
+      return {true, false, {}};
+    }
+
+  private:
+    std::mutex mutex;
+    std::map<ChunkTicketPos, std::vector<std::uint8_t>> payloads;
+  };
+
+  auto store = std::make_shared<SelectiveFailStore>();
+  auto entities = std::make_shared<FakeEntityStore>();
+  auto gen = std::make_shared<MinimalGen>();
+  World world(-64, 320);
+  WorldChunkManager manager(world, store, 2, 4, {}, entities, gen);
+  manager.setGenerationThreadsForTest(2);
+
+  // Trigger generation around {0, 0} (resident + buffer ring), then move far
+  // away so {0, 0} unloads cleanly and buffer chunks evict to writeChunkAsync.
+  manager.addPlayer(1, {0, 0});
+  require(waitManager(manager, [&] {
+            return world.isChunkLoaded(0, 0);
+          }),
+          "initial generated chunk installs");
+  manager.movePlayer(1, {40, 40});
+  require(waitManager(manager, [&] {
+            return world.isChunkLoaded(40, 40) && !world.isChunkLoaded(0, 0);
+          }),
+          "player moves far away and initial chunks unload");
+  for (int i = 0; i < 60 && !manager.hasFailedGenerationWrites(); ++i) {
+    manager.requestGenerationCacheTrimForTest();
+    manager.pump();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  require(manager.hasFailedGenerationWrites(),
+          "async generated-chunk write failures are visible before shutdown");
+  const auto preCloseFailures = manager.failedGenerationWrites();
+  require(!preCloseFailures.empty() &&
+              preCloseFailures[0].detail == "injected save failure",
+          "pre-close failure reports coordinate and detail");
+
+  const ChunkShutdownResult shutdown = manager.close();
+  require(!shutdown.complete && shutdown.workerStopped &&
+              !shutdown.unsavedChunks.empty(),
+          "WorldChunkManager::close surfaces async generated-chunk write failures");
+  bool sawPreCloseCoord = false;
+  for (const ChunkShutdownIssue &issue : shutdown.unsavedChunks) {
+    if (issue.position == preCloseFailures[0].position &&
+        issue.error == "injected save failure") {
+      sawPreCloseCoord = true;
+      break;
+    }
+  }
+  require(sawPreCloseCoord,
+          "shutdown unsavedChunks includes failed async generated-chunk coordinate");
+}
+
 } // namespace
 
 
@@ -5629,6 +5720,7 @@ int main(int argc, char **argv) {
     testDuplicateItemUuidRejectsSecondChunk();
     testGenerationPinPreventsTransientEviction();
     testPlayerMoveDoesNotBlockChunkSaves();
+    testAsyncGeneratedChunkWriteFailureSurfacedOnClose();
     if (argc >= 5)
       testRealMovingPistonLifecycle(argv[4], scratch);
     if (argc == 6) {

@@ -1447,6 +1447,175 @@ void testAsyncWorldGenLightNonBlocking(const WorldgenRegistries &reg) {
   }
 }
 
+void verifyChunkFinalHeightmapsMatchBlocks(ProtoChunk &proto) {
+  assert(!proto.hasDirtyHeightmaps());
+  static constexpr std::array<HeightmapType, 4> kFinalTypes = {
+      HeightmapType::WorldSurface,
+      HeightmapType::OceanFloor,
+      HeightmapType::MotionBlocking,
+      HeightmapType::MotionBlockingNoLeaves,
+  };
+  const int bx0 = proto.pos().x << 4;
+  const int bz0 = proto.pos().z << 4;
+  const int minY = proto.minY();
+  const int maxY = proto.maxY();
+
+  const nbt::RootTag encodedRoot = encodeProtoChunkToNbt(proto, 0);
+  const std::vector<std::uint8_t> encodedBytes =
+      terrain::encodeChunkNbt(encodedRoot);
+  std::string decodeErr;
+  std::optional<ProtoChunk> decoded = decodeProtoChunkNbt(
+      encodedBytes, minY, proto.height(), decodeErr);
+  assert(decoded.has_value());
+  assert(!decoded->hasDirtyHeightmaps());
+
+  for (HeightmapType type : kFinalTypes) {
+    const Heightmap *hm = proto.findHeightmap(type);
+    const Heightmap *persistedHm = decoded->findHeightmap(type);
+    assert(hm != nullptr);
+    assert(persistedHm != nullptr);
+    for (int lz = 0; lz < 16; ++lz) {
+      for (int lx = 0; lx < 16; ++lx) {
+        int expectedAvail = minY;
+        for (int y = maxY - 1; y >= minY; --y) {
+          const BlockState st = proto.getBlockState(bx0 + lx, y, bz0 + lz);
+          if (heightmapMatches(type, st)) {
+            expectedAvail = y + 1;
+            break;
+          }
+        }
+        assert(hm->firstAvailable(lx, lz) == expectedAvail);
+        assert(proto.getHeight(type, bx0 + lx, bz0 + lz) ==
+               expectedAvail - 1);
+        assert(persistedHm->firstAvailable(lx, lz) == expectedAvail);
+      }
+    }
+  }
+  assert(!proto.hasDirtyHeightmaps());
+}
+
+void testHeightmapAccuracySingleThreadFeaturesToFull(
+    const WorldgenRegistries &reg) {
+  constexpr std::int64_t kSeed = 20260401LL;
+  const auto *owSettings = reg.findNoiseSettings("minecraft:overworld");
+  assert(owSettings != nullptr);
+  auto owBiomes = std::make_shared<MultiNoiseBiomeSource>(
+      MultiNoiseBiomeSource::createOverworld());
+
+  NoiseBasedChunkGenerator gen(reg, *owSettings, owBiomes);
+  ChunkGenerationPipeline pipe(gen, kSeed);
+  for (int cz = 0; cz < 3; ++cz) {
+    for (int cx = 0; cx < 3; ++cx) {
+      BaseChunk &c = pipe.ensureStatus({cx, cz}, ChunkStatusId::Full);
+      assert(c.isProtoChunk());
+      verifyChunkFinalHeightmapsMatchBlocks(static_cast<ProtoChunk &>(c));
+    }
+  }
+}
+
+class CrossChunkFeatureStressGenerator final : public ChunkGenerator {
+public:
+  int minY() const noexcept override { return -64; }
+  int height() const noexcept override { return 384; }
+
+  void fillFromNoise(WorldGenRegion &, ProtoChunk &chunk,
+                     std::int64_t) override {
+    const int bx = chunk.pos().x << 4;
+    const int bz = chunk.pos().z << 4;
+    const BlockState bedrock("minecraft:bedrock");
+    const BlockState stone("minecraft:stone");
+    for (int lz = 0; lz < 16; ++lz) {
+      for (int lx = 0; lx < 16; ++lx) {
+        chunk.setBlockState(bx + lx, -64, bz + lz, bedrock, 3);
+        chunk.setBlockState(bx + lx, 0, bz + lz, stone, 3);
+      }
+    }
+  }
+
+  void applyBiomeDecoration(WorldGenRegion &region, ProtoChunk &chunk,
+                            std::int64_t) override {
+    const ChunkTicketPos pos = chunk.pos();
+    const int bx0 = pos.x << 4;
+    const int bz0 = pos.z << 4;
+    const BlockState stone("minecraft:stone");
+    const BlockState water("minecraft:water");
+    const BlockState leaves("minecraft:oak_leaves");
+    const BlockState glass("minecraft:glass");
+
+    // Write distinct heightmap-affecting blocks into self AND all 8 neighbors
+    // so neighbor FEATURES actively contend with neighbor INITIALIZE_LIGHT.
+    const int hBase = 20 + ((std::abs(pos.x) * 7 + std::abs(pos.z) * 11) % 30);
+    for (int dz = -1; dz <= 1; ++dz) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        const int tx = bx0 + dx * 16 + ((pos.x & 3) * 3 + 2);
+        const int tz = bz0 + dz * 16 + ((pos.z & 3) * 3 + 2);
+        region.setBlockState(tx, hBase, tz, stone, 3);
+        region.setBlockState(tx + 1, hBase + 4, tz, water, 3);
+        region.setBlockState(tx, hBase + 8, tz + 1, leaves, 3);
+        region.setBlockState(tx + 1, hBase + 12, tz + 1, glass, 3);
+        if ((dx == 0 && dz == 0) || ((pos.x + pos.z) & 1) == 0)
+          std::this_thread::yield();
+      }
+    }
+  }
+};
+
+void testConcurrentFeaturesInitializeLightHeightmapParity(
+    const WorldgenRegistries &reg) {
+  // Part A: High-contention cross-chunk FEATURES vs INITIALIZE_LIGHT stress
+  // across 4 workers.
+  for (int iter = 0; iter < 4; ++iter) {
+    CrossChunkFeatureStressGenerator stressGen;
+    WorldGenSchedulerConfig cfg;
+    cfg.threadCount = 4;
+    cfg.asyncWorldGenLight = false;
+    WorldGenScheduler sched(stressGen, 777LL + iter, nullptr, nullptr, nullptr,
+                            nullptr, cfg);
+    std::vector<ChunkBatchRequest> batch;
+    for (int dz = 0; dz < 5; ++dz) {
+      for (int dx = 0; dx < 5; ++dx) {
+        batch.push_back({{dx, dz}, ChunkStatusId::Full});
+      }
+    }
+    sched.ensureStatusBatch(batch, {2, 2});
+    for (const auto &req : batch) {
+      BaseChunk *c = sched.findChunk(req.pos);
+      assert(c != nullptr && c->isProtoChunk());
+      assert(chunkPersistedStatus(*c) == ChunkStatusId::Full);
+      verifyChunkFinalHeightmapsMatchBlocks(*static_cast<ProtoChunk *>(c));
+    }
+  }
+
+  // Part B: Real Overworld 4x4 batch on 4 workers verifying all 4 heightmaps
+  // match freshly recomputed block heights with 0 leftover dirty columns.
+  {
+    constexpr std::int64_t kSeed = 99887766LL;
+    const auto *owSettings = reg.findNoiseSettings("minecraft:overworld");
+    assert(owSettings != nullptr);
+    auto owBiomes = std::make_shared<MultiNoiseBiomeSource>(
+        MultiNoiseBiomeSource::createOverworld());
+    NoiseBasedChunkGenerator gen(reg, *owSettings, owBiomes);
+    WorldGenSchedulerConfig cfg;
+    cfg.threadCount = 4;
+    cfg.asyncWorldGenLight = false;
+    WorldGenScheduler sched(gen, kSeed, nullptr, nullptr, nullptr, nullptr,
+                            cfg);
+    std::vector<ChunkBatchRequest> batch;
+    for (int dz = 0; dz < 4; ++dz) {
+      for (int dx = 0; dx < 4; ++dx) {
+        batch.push_back({{dx, dz}, ChunkStatusId::Full});
+      }
+    }
+    sched.ensureStatusBatch(batch, {1, 1});
+    for (const auto &req : batch) {
+      BaseChunk *c = sched.findChunk(req.pos);
+      assert(c != nullptr && c->isProtoChunk());
+      assert(chunkPersistedStatus(*c) == ChunkStatusId::Full);
+      verifyChunkFinalHeightmapsMatchBlocks(*static_cast<ProtoChunk *>(c));
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1469,6 +1638,8 @@ int main(int argc, char **argv) {
   testParallelNbtEncodeSafety(reg);
   testCancelAndRearmWhileRunningDoesNotRace(reg);
   testArmHoldersCancelRearmNoDeadlock();
+  testHeightmapAccuracySingleThreadFeaturesToFull(reg);
+  testConcurrentFeaturesInitializeLightHeightmapParity(reg);
 
   std::cout << "worldgen_scheduler_tests passed\n";
   return 0;

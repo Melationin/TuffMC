@@ -291,9 +291,12 @@ public:
 private:
   SocketHandle handle_;
 };
-struct Connection {
+// Transport/IO half of a connection shared between the world/main thread (socket
+// reads, OutboundQueue producer) and NetworkWriter (OutboundQueue consumer,
+// packet framing/deferred encoding, socket writes). Holds NO Session or World
+// references, so it is structurally impossible for ~Session() to run off-thread.
+struct ConnectionTransport {
   Socket socket;
-  Session session;
   // One main-thread producer, one network-thread consumer. Session hands owned
   // payloads/snapshots over through NetworkWriter::submit; only the writer
   // touches encoding/pending buffers or compacts already-sent bytes.
@@ -304,20 +307,35 @@ struct Connection {
   std::size_t sent = 0;
   std::atomic<bool> dead{false};
   std::atomic<bool> closing{false};
+  std::atomic<bool> backpressureCounted{false};
   // Set by the writer once a closing connection's last byte was sent.
   std::atomic<bool> flushed{false};
   std::array<char, 256> diagnosticMessage{};
   std::atomic<bool> diagnosticReady{false};
+  explicit ConnectionTransport(Socket accepted) : socket(std::move(accepted)) {}
+};
+
+// Main/world-thread connection state: Session is owned exclusively on the
+// main/world thread and detached/reset there before dropping the connection.
+struct Connection {
+  std::shared_ptr<ConnectionTransport> transport;
+  std::unique_ptr<Session> session;
+  bool detached = false;
   Connection(Socket accepted, World &world, const ProtocolData &data,
              ServerOptions options)
-      : socket(std::move(accepted)), session(world, data, std::move(options)) {
-    session.diagnostic = [this](std::string_view message) {
+      : transport(std::make_shared<ConnectionTransport>(std::move(accepted))),
+        session(std::make_unique<Session>(world, data, std::move(options))) {
+    std::weak_ptr<ConnectionTransport> weakTransport = transport;
+    session->diagnostic = [weakTransport](std::string_view message) {
+      auto t = weakTransport.lock();
+      if (!t)
+        return;
       // One bounded message slot: diagnostic IO must not stall a world callback.
-      if (diagnosticReady.load(std::memory_order_acquire)) return;
-      const auto length = std::min(message.size(), diagnosticMessage.size() - 1);
-      std::copy_n(message.data(), length, diagnosticMessage.data());
-      diagnosticMessage[length] = '\0';
-      diagnosticReady.store(true, std::memory_order_release);
+      if (t->diagnosticReady.load(std::memory_order_acquire)) return;
+      const auto length = std::min(message.size(), t->diagnosticMessage.size() - 1);
+      std::copy_n(message.data(), length, t->diagnosticMessage.data());
+      t->diagnosticMessage[length] = '\0';
+      t->diagnosticReady.store(true, std::memory_order_release);
     };
   }
 };
@@ -328,107 +346,133 @@ struct Connection {
 class NetworkWriter {
 public:
   explicit NetworkWriter(bool unlimitedNetwork = false)
-      : unlimitedNetwork_(unlimitedNetwork) {}
+      : unlimitedNetwork_(unlimitedNetwork),
+        producerThreadId_(std::this_thread::get_id()) {}
   ~NetworkWriter() { stop(); }
-  void start() { thread_ = std::thread([this] { run(); }); }
+  void start() {
+    assertProducerThread("NetworkWriter::start");
+    thread_ = std::thread([this] { run(); });
+  }
   void stop() {
     stopping_.store(true, std::memory_order_release);
     wake_.notify_one();
     if (thread_.joinable()) thread_.join();
   }
   // Only connection acceptance uses this lock, outside the simulation tick.
-  void add(const std::shared_ptr<Connection> &connection) {
+  void add(const std::shared_ptr<ConnectionTransport> &transport) {
+    assertProducerThread("NetworkWriter::add");
     {
       std::lock_guard lock(mutex_);
-      added_.push_back(connection);
+      added_.push_back(transport);
     }
     wake_.notify_one();
   }
-  void submit(const std::shared_ptr<Connection> &connection,
+  void submit(const std::shared_ptr<ConnectionTransport> &transport,
               std::vector<OutPacket> packets) noexcept {
-    if (packets.empty() || connection->dead.load(std::memory_order_acquire)) return;
-    if (!connection->outbox.tryPush(packets, !unlimitedNetwork_)) {
-      if (!connection->dead.exchange(true, std::memory_order_acq_rel))
-        ++backpressureDisconnects_;
+    assertProducerThread("NetworkWriter::submit");
+    if (packets.empty() || transport->dead.load(std::memory_order_acquire)) return;
+    if (!transport->outbox.tryPush(packets, !unlimitedNetwork_)) {
+      recordBackpressureDisconnect(*transport);
       return;
     }
     wake_.notify_one();
   }
-  std::size_t backpressureDisconnects() const noexcept { return backpressureDisconnects_; }
+  void recordBackpressureDisconnect(ConnectionTransport &transport) noexcept {
+    transport.dead.store(true, std::memory_order_release);
+    if (!transport.backpressureCounted.exchange(true, std::memory_order_acq_rel))
+      backpressureDisconnects_.fetch_add(1, std::memory_order_relaxed);
+  }
+  std::size_t backpressureDisconnects() const noexcept {
+    return backpressureDisconnects_.load(std::memory_order_acquire);
+  }
 private:
-  static void discard(Connection &connection) {
-    if (!connection.encoding.packets.empty())
-      connection.outbox.complete(connection.encoding);
-    while (connection.outbox.tryPop(connection.encoding))
-      connection.outbox.complete(connection.encoding);
-    connection.nextPacket = 0;
+  void assertProducerThread(const char *op) const noexcept {
+    if (std::this_thread::get_id() != producerThreadId_) {
+      std::fprintf(stderr, "FATAL: %s invoked off producer thread\n", op);
+      std::abort();
+    }
+  }
+  void assertWriterThread(const char *op) const noexcept {
+    if (std::this_thread::get_id() != writerThreadId_) {
+      std::fprintf(stderr, "FATAL: %s invoked off writer thread\n", op);
+      std::abort();
+    }
+  }
+  static void discard(ConnectionTransport &transport) {
+    if (!transport.encoding.packets.empty())
+      transport.outbox.complete(transport.encoding);
+    while (transport.outbox.tryPop(transport.encoding))
+      transport.outbox.complete(transport.encoding);
+    transport.nextPacket = 0;
   }
   void run() {
-    std::vector<std::shared_ptr<Connection>> active, added;
+    writerThreadId_ = std::this_thread::get_id();
+    std::vector<std::shared_ptr<ConnectionTransport>> active, added;
     for (;;) {
+      assertWriterThread("NetworkWriter::run");
       {
         std::lock_guard lock(mutex_);
         added.swap(added_);
       }
-      for (auto &connection : added) active.push_back(std::move(connection));
+      for (auto &transport : added) active.push_back(std::move(transport));
       added.clear();
       if (stopping_.load(std::memory_order_acquire)) {
-        for (auto &connection : active) discard(*connection);
+        for (auto &transport : active) discard(*transport);
         break;
       }
       for (auto &ptr : active) {
-        auto &connection = *ptr;
-        if (connection.diagnosticReady.load(std::memory_order_acquire)) {
-          std::fprintf(stderr, "connection: %s\n", connection.diagnosticMessage.data());
-          connection.diagnosticReady.store(false, std::memory_order_release);
+        auto &transport = *ptr;
+        if (transport.diagnosticReady.load(std::memory_order_acquire)) {
+          std::fprintf(stderr, "connection: %s\n", transport.diagnosticMessage.data());
+          transport.diagnosticReady.store(false, std::memory_order_release);
         }
-        if (connection.dead.load(std::memory_order_acquire)) {
-          discard(connection);
+        if (transport.dead.load(std::memory_order_acquire)) {
+          discard(transport);
           continue;
         }
-        if (connection.sent == connection.pending.size()) {
-          connection.pending.clear();
-          connection.sent = 0;
-        } else if (connection.sent >= 65536 &&
-                   connection.sent >= connection.pending.size() / 2) {
-          connection.pending.erase(connection.pending.begin(),
-                                   connection.pending.begin() + connection.sent);
-          connection.sent = 0;
+        if (transport.sent == transport.pending.size()) {
+          transport.pending.clear();
+          transport.sent = 0;
+        } else if (transport.sent >= 65536 &&
+                   transport.sent >= transport.pending.size() / 2) {
+          transport.pending.erase(transport.pending.begin(),
+                                  transport.pending.begin() + transport.sent);
+          transport.sent = 0;
         }
         // Netty-style writable watermark: retain ordered work rather than
         // repeatedly encoding more data for a socket that cannot drain.
         if (!unlimitedNetwork_ &&
-            connection.pending.size() - connection.sent >= 1024 * 1024)
+            transport.pending.size() - transport.sent >= 1024 * 1024)
           continue;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
         for (int count = 0; unlimitedNetwork_ || count < 64; ++count) {
-          if (connection.encoding.packets.empty()) {
-            if (!connection.outbox.tryPop(connection.encoding)) break;
-            connection.nextPacket = 0;
+          if (transport.encoding.packets.empty()) {
+            if (!transport.outbox.tryPop(transport.encoding)) break;
+            transport.nextPacket = 0;
           }
-          auto &packet = connection.encoding.packets[connection.nextPacket];
+          auto &packet = transport.encoding.packets[transport.nextPacket];
           try {
             if (packet.stillValid && !packet.stillValid()) {
-              if (++connection.nextPacket == connection.encoding.packets.size())
-                connection.outbox.complete(connection.encoding);
+              if (++transport.nextPacket == transport.encoding.packets.size())
+                transport.outbox.complete(transport.encoding);
               continue;
             }
             if (!packet.deferred && packet.packetId >= 0) {
               const std::size_t estSize = packet.bytes.size() + 10;
               if (!unlimitedNetwork_ &&
                   (estSize > maxQueuedOutputBytes ||
-                   connection.pending.size() - connection.sent >
+                   transport.pending.size() - transport.sent >
                        maxQueuedOutputBytes - estSize)) {
-                connection.dead.store(true, std::memory_order_release);
+                recordBackpressureDisconnect(transport);
                 break;
               }
-              const std::size_t prevSize = connection.pending.size();
-              frameInto(connection.pending, packet.packetId, packet.bytes);
+              const std::size_t prevSize = transport.pending.size();
+              frameInto(transport.pending, packet.packetId, packet.bytes);
               if (!unlimitedNetwork_ &&
-                  connection.pending.size() - connection.sent >
+                  transport.pending.size() - transport.sent >
                       maxQueuedOutputBytes) {
-                connection.pending.resize(prevSize);
-                connection.dead.store(true, std::memory_order_release);
+                transport.pending.resize(prevSize);
+                recordBackpressureDisconnect(transport);
                 break;
               }
             } else {
@@ -436,29 +480,29 @@ private:
                                                : std::move(packet.bytes);
               if (!unlimitedNetwork_ &&
                   (produced.size() > maxQueuedOutputBytes ||
-                   connection.pending.size() - connection.sent >
+                   transport.pending.size() - transport.sent >
                        maxQueuedOutputBytes - produced.size())) {
-                connection.dead.store(true, std::memory_order_release);
+                recordBackpressureDisconnect(transport);
                 break;
               }
               if (!produced.empty()) {
-                if (connection.pending.size() == connection.sent) {
-                  connection.pending = std::move(produced);
-                  connection.sent = 0;
+                if (transport.pending.size() == transport.sent) {
+                  transport.pending = std::move(produced);
+                  transport.sent = 0;
                 } else {
-                  connection.pending.insert(connection.pending.end(),
-                                            produced.begin(), produced.end());
+                  transport.pending.insert(transport.pending.end(),
+                                           produced.begin(), produced.end());
                 }
               }
             }
           } catch (...) {
-            connection.dead.store(true, std::memory_order_release);
+            transport.dead.store(true, std::memory_order_release);
             break;
           }
-          if (++connection.nextPacket == connection.encoding.packets.size())
-            connection.outbox.complete(connection.encoding);
+          if (++transport.nextPacket == transport.encoding.packets.size())
+            transport.outbox.complete(transport.encoding);
           if (!unlimitedNetwork_ &&
-              (connection.pending.size() - connection.sent >= 1024 * 1024 ||
+              (transport.pending.size() - transport.sent >= 1024 * 1024 ||
                std::chrono::steady_clock::now() >= deadline))
             break;
         }
@@ -467,11 +511,11 @@ private:
       FD_ZERO(&writes);
       SocketHandle largest = invalidSocket;
       bool waiting = false;
-      for (const auto &connection : active) {
-        if (connection->dead.load() || connection->sent == connection->pending.size()) continue;
-        FD_SET(connection->socket.get(), &writes);
-        largest = largest == invalidSocket ? connection->socket.get()
-                  : std::max(largest, connection->socket.get());
+      for (const auto &transport : active) {
+        if (transport->dead.load() || transport->sent == transport->pending.size()) continue;
+        FD_SET(transport->socket.get(), &writes);
+        largest = largest == invalidSocket ? transport->socket.get()
+                  : std::max(largest, transport->socket.get());
         waiting = true;
       }
       if (waiting) {
@@ -479,24 +523,24 @@ private:
         timeout.tv_usec = 2000;
         (void)select(static_cast<int>(largest + 1), nullptr, &writes, nullptr, &timeout);
       }
-      for (auto &connection : active) {
-        if (connection->dead.load() || connection->sent == connection->pending.size() ||
-            !FD_ISSET(connection->socket.get(), &writes)) continue;
-        const int count = static_cast<int>(::send(connection->socket.get(),
-            reinterpret_cast<const char *>(connection->pending.data() + connection->sent),
-            static_cast<int>(connection->pending.size() - connection->sent), 0));
-        if (count > 0) connection->sent += static_cast<std::size_t>(count);
-        else if (!wouldBlock()) connection->dead.store(true, std::memory_order_release);
+      for (auto &transport : active) {
+        if (transport->dead.load() || transport->sent == transport->pending.size() ||
+            !FD_ISSET(transport->socket.get(), &writes)) continue;
+        const int count = static_cast<int>(::send(transport->socket.get(),
+            reinterpret_cast<const char *>(transport->pending.data() + transport->sent),
+            static_cast<int>(transport->pending.size() - transport->sent), 0));
+        if (count > 0) transport->sent += static_cast<std::size_t>(count);
+        else if (!wouldBlock()) transport->dead.store(true, std::memory_order_release);
       }
-      std::erase_if(active, [](const auto &connection) {
-        if (connection->dead.load()) {
-          discard(*connection);
+      std::erase_if(active, [](const auto &transport) {
+        if (transport->dead.load()) {
+          discard(*transport);
           return true;
         }
-        if (connection->closing.load(std::memory_order_acquire) &&
-            connection->sent == connection->pending.size() &&
-            connection->encoding.packets.empty() && connection->outbox.empty()) {
-          connection->flushed.store(true, std::memory_order_release);
+        if (transport->closing.load(std::memory_order_acquire) &&
+            transport->sent == transport->pending.size() &&
+            transport->encoding.packets.empty() && transport->outbox.empty()) {
+          transport->flushed.store(true, std::memory_order_release);
           return true;
         }
         return false;
@@ -504,21 +548,23 @@ private:
       std::unique_lock lock(mutex_);
       wake_.wait_for(lock, std::chrono::milliseconds(2), [&] {
         if (stopping_.load(std::memory_order_acquire) || !added_.empty()) return true;
-        return std::any_of(active.begin(), active.end(), [this](const auto &connection) {
-          return connection->dead.load() || connection->closing.load() ||
-                 ((!connection->outbox.empty() || !connection->encoding.packets.empty()) &&
+        return std::any_of(active.begin(), active.end(), [this](const auto &transport) {
+          return transport->dead.load() || transport->closing.load() ||
+                 ((!transport->outbox.empty() || !transport->encoding.packets.empty()) &&
                   (unlimitedNetwork_ ||
-                   connection->pending.size() - connection->sent < 1024 * 1024));
+                   transport->pending.size() - transport->sent < 1024 * 1024));
         });
       });
     }
   }
   std::mutex mutex_;
   std::condition_variable wake_;
-  std::vector<std::shared_ptr<Connection>> added_;
+  std::vector<std::shared_ptr<ConnectionTransport>> added_;
   std::atomic<bool> stopping_{false};
   bool unlimitedNetwork_ = false;
-  std::size_t backpressureDisconnects_ = 0; // world-thread only
+  std::thread::id producerThreadId_;
+  std::thread::id writerThreadId_{};
+  std::atomic<std::size_t> backpressureDisconnects_{0};
   std::thread thread_;
 };
 
@@ -1383,6 +1429,13 @@ int runServer(int argc, char **argv) {
     std::cout << "LISTENING " << bindHost << ":" << ntohs(address.sin_port)
               << " protocol=775 allocator=" << TUFF_ALLOCATOR_NAME
               << " workers=1" << std::endl;
+    const std::thread::id mainThreadId = std::this_thread::get_id();
+    const auto assertMainThread = [&](const char *context) {
+      if (std::this_thread::get_id() != mainThreadId) {
+        std::fprintf(stderr, "FATAL: %s invoked off main/world thread\n", context);
+        std::abort();
+      }
+    };
     std::vector<std::shared_ptr<Connection>> connections;
     TicketSourceManager ticketSources(
         std::clamp(options.ticketViewDistance,
@@ -1393,18 +1446,64 @@ int runServer(int argc, char **argv) {
     // encoding and socket writes happen on the writer thread.
     NetworkWriter writer(options.unlimitedNetwork);
     writer.start();
+    const auto isConnectionActive = [](const Connection &c) noexcept {
+      return !c.detached && c.session &&
+             !c.transport->dead.load(std::memory_order_acquire);
+    };
+    const auto detachConnection = [&](Connection &c) {
+      assertMainThread("detachConnection");
+      if (c.detached)
+        return;
+      c.detached = true;
+      if (c.session) {
+        if (c.session->closedByBackpressure() && c.transport)
+          writer.recordBackpressureDisconnect(*c.transport);
+        const auto pid = static_cast<std::uint64_t>(c.session->playerId());
+        if (worldSet) {
+          for (const auto &level : worldSet->levels())
+            if (level->chunkManager)
+              (void)level->chunkManager->removePlayer(pid);
+        } else {
+          (void)ticketSources.removePlayer(pid);
+        }
+        c.session->detachFromWorld();
+        c.session.reset();
+      }
+    };
+    struct ConnectionsDetachGuard {
+      std::vector<std::shared_ptr<Connection>> &list;
+      decltype(detachConnection) &detach;
+      ~ConnectionsDetachGuard() {
+        for (auto &c : list)
+          if (c)
+            detach(*c);
+        list.clear();
+      }
+    } connectionsGuard{connections, detachConnection};
     const auto flushConnection = [&](const std::shared_ptr<Connection> &c) {
-      if (c->session.hasPendingOutput())
-        writer.submit(c, c->session.takeOutputItems());
-      if (c->session.closed())
-        c->closing = true;
+      if (!c->session)
+        return;
+      if (c->session->closedByBackpressure()) {
+        writer.recordBackpressureDisconnect(*c->transport);
+        return;
+      }
+      if (c->session->hasPendingOutput())
+        writer.submit(c->transport, c->session->takeOutputItems());
+      if (c->session->closed())
+        c->transport->closing.store(true, std::memory_order_release);
     };
     const auto flushIfBurst = [&](const std::shared_ptr<Connection> &c) {
-      if (c->session.pendingOutputCount() >= 64 || c->session.closed()) {
-        if (c->session.hasPendingOutput())
-          writer.submit(c, c->session.takeOutputItems());
-        if (c->session.closed())
-          c->closing = true;
+      if (!c->session)
+        return;
+      if (c->session->closedByBackpressure()) {
+        writer.recordBackpressureDisconnect(*c->transport);
+        return;
+      }
+      if (c->session->pendingOutputCount() >= 64 || c->session->closed()) {
+        if (c->session->hasPendingOutput())
+          writer.submit(c->transport, c->session->takeOutputItems());
+        if (c->session->closed())
+          c->transport->closing.store(true, std::memory_order_release);
       }
     };
     NetworkTeardownGuard teardown;
@@ -1415,49 +1514,56 @@ int runServer(int argc, char **argv) {
       World *wp = &targetWorld;
       if (manager) {
         manager->managedChunkInstalled = [&, wp](const ChunkTicketPos &p) {
+          assertMainThread("managedChunkInstalled");
           ++ticketedInstalls;
           for (auto &c : connections)
-            if (!c->dead && &c->session.world() == wp) {
-              c->session.managedChunkResidency(p.x, p.z, true);
+            if (isConnectionActive(*c) && &c->session->world() == wp) {
+              c->session->managedChunkResidency(p.x, p.z, true);
               flushIfBurst(c);
             }
         };
         manager->managedChunkRemoved = [&, wp](const ChunkTicketPos &p) {
+          assertMainThread("managedChunkRemoved");
           for (auto &c : connections)
-            if (!c->dead && &c->session.world() == wp)
-              c->session.managedChunkResidency(p.x, p.z, false);
+            if (isConnectionActive(*c) && &c->session->world() == wp)
+              c->session->managedChunkResidency(p.x, p.z, false);
         };
       }
       targetWorld.observers().lightPublicationObserver =
           [&, wp](std::shared_ptr<const LightChunkSnapshot> snapshot) {
+            assertMainThread("lightPublicationObserver");
             for (auto &c : connections)
-              if (!c->dead && &c->session.world() == wp) {
-                c->session.lightPublished(snapshot);
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->lightPublished(snapshot);
                 flushIfBurst(c);
               }
           };
       targetWorld.observers().lightChunkLifecycleObserver = [&, wp](int x, int z,
                                                         bool loaded) {
+        assertMainThread("lightChunkLifecycleObserver");
         for (auto &c : connections)
-          if (!c->dead && &c->session.world() == wp) {
-            c->session.lightChunkLifecycle(x, z, loaded);
+          if (isConnectionActive(*c) && &c->session->world() == wp) {
+            c->session->lightChunkLifecycle(x, z, loaded);
             flushIfBurst(c);
           }
       };
       targetWorld.observers().blockUpdateObserver = [&, wp](Pos p, const BlockState &s,
                                                 int) {
+        assertMainThread("blockUpdateObserver");
         for (auto &c : connections)
-          if (!c->dead && &c->session.world() == wp)
-            c->session.blockUpdate(p, s);
+          if (isConnectionActive(*c) && &c->session->world() == wp)
+            c->session->blockUpdate(p, s);
       };
       targetWorld.observers().blockEventObserver = [&, wp](const BlockEvent &e) {
+        assertMainThread("blockEventObserver");
         for (auto &c : connections)
-          if (!c->dead && &c->session.world() == wp) {
-            c->session.blockEvent(e);
+          if (isConnectionActive(*c) && &c->session->world() == wp) {
+            c->session->blockEvent(e);
             flushIfBurst(c);
           }
       };
       targetWorld.observers().blockEntitySyncObserver = [&, wp](const BlockEntity &be) {
+        assertMainThread("blockEntitySyncObserver");
         if (be.removed)
           return;
         const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be.type);
@@ -1471,128 +1577,143 @@ int runServer(int argc, char **argv) {
           return;
         const Bytes networkNbt = encodeNetworkNbt(tag);
         for (auto &c : connections)
-          if (!c->dead && &c->session.world() == wp) {
-            c->session.sendBlockEntityData(be.pos, typeId, networkNbt);
+          if (isConnectionActive(*c) && &c->session->world() == wp) {
+            c->session->sendBlockEntityData(be.pos, typeId, networkNbt);
             flushIfBurst(c);
           }
       };
       targetWorld.observers().blockUpdatesBroadcastObserver = [&, wp] {
+        assertMainThread("blockUpdatesBroadcastObserver");
         for (auto &c : connections)
-          if (!c->dead && &c->session.world() == wp) {
-            c->session.flushBlockUpdates();
+          if (isConnectionActive(*c) && &c->session->world() == wp) {
+            c->session->flushBlockUpdates();
             flushConnection(c);
           }
       };
       targetWorld.observers().entityTrackingBroadcastObserver = [&, wp] {
+        assertMainThread("entityTrackingBroadcastObserver");
         for (auto &c : connections)
-          if (!c->dead && &c->session.world() == wp) {
-            c->session.broadcastEntities();
+          if (isConnectionActive(*c) && &c->session->world() == wp) {
+            c->session->broadcastEntities();
             flushConnection(c);
           }
       };
       targetWorld.observers().entityAddedObserver = [&, wp](const Entity &entity) {
+        assertMainThread("entityAddedObserver");
         for (auto &c : connections)
-          if (!c->dead && &c->session.world() == wp) {
-            c->session.entityAdded(entity);
+          if (isConnectionActive(*c) && &c->session->world() == wp) {
+            c->session->entityAdded(entity);
             flushIfBurst(c);
           }
       };
       targetWorld.observers().entityRemovedObserver = [&, wp](int id) {
+        assertMainThread("entityRemovedObserver");
         for (auto &c : connections)
-          if (!c->dead && &c->session.world() == wp) {
-            c->session.entityRemoved(id);
+          if (isConnectionActive(*c) && &c->session->world() == wp) {
+            c->session->entityRemoved(id);
             flushIfBurst(c);
           }
       };
       targetWorld.observers().weatherEventObserver =
           [&, wp](std::uint8_t event, float param, bool dimensionOnly) {
+            assertMainThread("weatherEventObserver");
             for (auto &c : connections)
-              if (!c->dead && (!dimensionOnly || &c->session.world() == wp)) {
-                c->session.sendGameEvent(event, param);
+              if (isConnectionActive(*c) && (!dimensionOnly || &c->session->world() == wp)) {
+                c->session->sendGameEvent(event, param);
                 flushIfBurst(c);
               }
           };
       targetWorld.observers().explosionObserver = [&, wp](Vec3 center, float radius,
                                               int blockCount) {
+        assertMainThread("explosionObserver");
         for (auto &c : connections)
-          if (!c->dead && &c->session.world() == wp) {
-            c->session.explosion(center, radius, blockCount);
+          if (isConnectionActive(*c) && &c->session->world() == wp) {
+            c->session->explosion(center, radius, blockCount);
             flushIfBurst(c);
           }
       };
       targetWorld.observers().levelEventObserver =
           [&, wp](const LevelEventBroadcast &event) {
+            assertMainThread("levelEventObserver");
             for (auto &c : connections) {
-              if (c->dead)
+              if (!isConnectionActive(*c))
                 continue;
-              const bool sameDimension = (&c->session.world() == wp);
+              const bool sameDimension = (&c->session->world() == wp);
               if (!event.globalEvent && !sameDimension)
                 continue;
-              c->session.levelEvent(event, sameDimension);
+              c->session->levelEvent(event, sameDimension);
               flushIfBurst(c);
             }
           };
       targetWorld.observers().soundObserver =
           [&, wp](const SoundBroadcast &event) {
+            assertMainThread("soundObserver");
             for (auto &c : connections)
-              if (!c->dead && &c->session.world() == wp) {
-                c->session.playSound(event);
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->playSound(event);
                 flushIfBurst(c);
               }
           };
       targetWorld.observers().soundEntityObserver =
           [&, wp](const EntitySoundBroadcast &event) {
+            assertMainThread("soundEntityObserver");
             for (auto &c : connections)
-              if (!c->dead && &c->session.world() == wp) {
-                c->session.playEntitySound(event);
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->playEntitySound(event);
                 flushIfBurst(c);
               }
           };
       targetWorld.observers().particleObserver =
           [&, wp](const ParticleBroadcast &event) {
+            assertMainThread("particleObserver");
             for (auto &c : connections)
-              if (!c->dead && &c->session.world() == wp) {
-                c->session.sendParticles(event);
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->sendParticles(event);
                 flushIfBurst(c);
               }
           };
       targetWorld.observers().fallingBlockLandObserver =
           [&, wp](int entityId, Pos pos, const BlockState &state) {
+            assertMainThread("fallingBlockLandObserver");
             for (auto &c : connections)
-              if (!c->dead && &c->session.world() == wp) {
-                c->session.fallingBlockLanded(entityId, pos, state);
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->fallingBlockLanded(entityId, pos, state);
                 flushIfBurst(c);
               }
           };
       targetWorld.observers().entityTakenObserver =
           [&, wp](int collectorId, int targetId, int amount) {
+            assertMainThread("entityTakenObserver");
             for (auto &c : connections)
-              if (!c->dead && &c->session.world() == wp) {
-                c->session.sendTakeItemEntity(collectorId, targetId, amount);
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->sendTakeItemEntity(collectorId, targetId, amount);
                 flushIfBurst(c);
               }
           };
       targetWorld.observers().entityEventObserver =
           [&, wp](int entityId, std::uint8_t eventId) {
+            assertMainThread("entityEventObserver");
             for (auto &c : connections)
-              if (!c->dead && &c->session.world() == wp) {
-                c->session.sendEntityEvent(entityId, eventId);
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->sendEntityEvent(entityId, eventId);
                 flushIfBurst(c);
               }
           };
       targetWorld.observers().hurtAnimationObserver =
           [&, wp](int entityId, float hurtDir) {
+            assertMainThread("hurtAnimationObserver");
             for (auto &c : connections)
-              if (!c->dead && &c->session.world() == wp) {
-                c->session.sendHurtAnimation(entityId, hurtDir);
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->sendHurtAnimation(entityId, hurtDir);
                 flushIfBurst(c);
               }
           };
       targetWorld.observers().entityAnimateObserver =
           [&, wp](int entityId, std::uint8_t action) {
+            assertMainThread("entityAnimateObserver");
             for (auto &c : connections)
-              if (!c->dead && &c->session.world() == wp) {
-                c->session.sendAnimate(entityId, action);
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->sendAnimate(entityId, action);
                 flushIfBurst(c);
               }
           };
@@ -1607,8 +1728,8 @@ int runServer(int argc, char **argv) {
               return false;
             std::shared_ptr<Connection> owner;
             for (auto &c : connections) {
-              if (!c->dead && !c->session.closed() &&
-                  c->session.playerEntity().get() == req.playerEntity.get()) {
+              if (isConnectionActive(*c) && !c->session->closed() &&
+                  c->session->playerEntity().get() == req.playerEntity.get()) {
                 owner = c;
                 break;
               }
@@ -1621,7 +1742,7 @@ int runServer(int argc, char **argv) {
               return false;
 
             const auto pid =
-                static_cast<std::uint64_t>(owner->session.playerId());
+                static_cast<std::uint64_t>(owner->session->playerId());
             if (req.sourceChunkManager)
               (void)req.sourceChunkManager->removePlayer(pid);
             if (req.targetChunkManager) {
@@ -1643,14 +1764,14 @@ int runServer(int argc, char **argv) {
               (void)req.targetChunkManager->setPlayer(pid, true, targetCenter);
               (void)req.targetChunkManager->pump();
               auto *targetMgr = req.targetChunkManager;
-              owner->session.setManagedResidencyProvider(
+              owner->session->setManagedResidencyProvider(
                   [targetMgr](int x, int z) {
                     return targetMgr->isManaged({x, z});
                   },
                   [targetMgr]() { return targetMgr->managedChunks(); },
                   /*syncImmediately=*/false);
             } else {
-              owner->session.setManagedResidencyProvider(
+              owner->session->setManagedResidencyProvider(
                   {}, {}, /*syncImmediately=*/false);
             }
 
@@ -1658,7 +1779,7 @@ int runServer(int argc, char **argv) {
                 req.playerEntity->yaw + req.transition.yawDelta, 360.0f);
             const float clampedPitch =
                 std::clamp(req.playerEntity->pitch, -90.0f, 90.0f);
-            owner->session.switchDimension(
+            owner->session->switchDimension(
                 *targetLevel->world, targetLevel->stem, req.transition.position,
                 newYaw, clampedPitch, req.transition.deltaMovement);
             flushConnection(owner);
@@ -1695,14 +1816,14 @@ int runServer(int argc, char **argv) {
                                         Vec3 pos, float yaw, float pitch) {
       std::shared_ptr<Connection> owner;
       for (auto &c : connections) {
-        if (!c->dead && !c->session.closed() &&
-            c->session.playerEntity().get() == &entity) {
+        if (isConnectionActive(*c) && !c->session->closed() &&
+            c->session->playerEntity().get() == &entity) {
           owner = c;
           break;
         }
       }
       if (owner) {
-        if (&owner->session.world() != &targetWorld && worldSet) {
+        if (&owner->session->world() != &targetWorld && worldSet) {
           DimensionLevel *targetLevel = nullptr;
           DimensionLevel *sourceLevel = nullptr;
           for (const auto &level : worldSet->levels()) {
@@ -1710,12 +1831,12 @@ int runServer(int argc, char **argv) {
               continue;
             if (level->world.get() == &targetWorld)
               targetLevel = level.get();
-            if (level->world.get() == &owner->session.world())
+            if (level->world.get() == &owner->session->world())
               sourceLevel = level.get();
           }
           if (targetLevel) {
             const auto pid =
-                static_cast<std::uint64_t>(owner->session.playerId());
+                static_cast<std::uint64_t>(owner->session->playerId());
             if (sourceLevel && sourceLevel->chunkManager)
               (void)sourceLevel->chunkManager->removePlayer(pid);
             if (targetLevel->chunkManager) {
@@ -1726,24 +1847,24 @@ int runServer(int argc, char **argv) {
                                                          targetCenter);
               (void)targetLevel->chunkManager->pump();
               auto *targetMgr = targetLevel->chunkManager.get();
-              owner->session.setManagedResidencyProvider(
+              owner->session->setManagedResidencyProvider(
                   [targetMgr](int x, int z) {
                     return targetMgr->isManaged({x, z});
                   },
                   [targetMgr]() { return targetMgr->managedChunks(); },
                   /*syncImmediately=*/false);
             } else {
-              owner->session.setManagedResidencyProvider(
+              owner->session->setManagedResidencyProvider(
                   {}, {}, /*syncImmediately=*/false);
             }
-            owner->session.switchDimension(*targetLevel->world,
-                                           targetLevel->stem, pos, yaw, pitch,
-                                           {});
+            owner->session->switchDimension(*targetLevel->world,
+                                            targetLevel->stem, pos, yaw, pitch,
+                                            {});
             flushConnection(owner);
             return;
           }
         }
-        owner->session.teleportPlayer(pos, yaw, pitch);
+        owner->session->teleportPlayer(pos, yaw, pitch);
         flushConnection(owner);
         return;
       }
@@ -1758,9 +1879,9 @@ int runServer(int argc, char **argv) {
       if (consoleEnabled)
         std::cout << message << std::endl;
       for (auto &c : connections) {
-        if (!c->dead && !c->session.closed() &&
-            c->session.phase() == Phase::Play) {
-          c->session.sendSystemChat(message);
+        if (isConnectionActive(*c) && !c->session->closed() &&
+            c->session->phase() == Phase::Play) {
+          c->session->sendSystemChat(message);
           flushConnection(c);
         }
       }
@@ -1801,8 +1922,8 @@ int runServer(int argc, char **argv) {
       }
       const bool locked = worldSet ? worldSet->metadata().difficultyLocked : false;
       for (auto &c : connections)
-        if (!c->dead && !c->session.closed()) {
-          c->session.sendDifficulty(d, locked);
+        if (isConnectionActive(*c) && !c->session->closed()) {
+          c->session->sendDifficulty(d, locked);
           flushConnection(c);
         }
     };
@@ -1810,11 +1931,11 @@ int runServer(int argc, char **argv) {
                                            int mode) -> int {
       int updated = 0;
       for (auto &c : connections) {
-        if (c->dead || c->session.closed() ||
-            c->session.phase() != Phase::Play)
+        if (!isConnectionActive(*c) || c->session->closed() ||
+            c->session->phase() != Phase::Play)
           continue;
-        if (c->session.username() == target) {
-          c->session.setGameMode(mode);
+        if (c->session->username() == target) {
+          c->session->setGameMode(mode);
           flushConnection(c);
           ++updated;
         }
@@ -1827,8 +1948,8 @@ int runServer(int argc, char **argv) {
       commandContext.worldClockChanged = [&](BuiltinWorldClock clock) {
         worldSet->syncSkyDarken();
         for (auto &c : connections)
-          if (!c->dead && !c->session.closed()) {
-            c->session.sendWorldClockUpdate(clock);
+          if (isConnectionActive(*c) && !c->session->closed()) {
+            c->session->sendWorldClockUpdate(clock);
             flushConnection(c);
           }
       };
@@ -1845,9 +1966,9 @@ int runServer(int argc, char **argv) {
           }
         }
         for (auto &c : connections)
-          if (!c->dead && !c->session.closed()) {
-            c->session.setWorldClockSource(worldSet->metadata().worldClocks,
-                                           rules.advanceTime);
+          if (isConnectionActive(*c) && !c->session->closed()) {
+            c->session->setWorldClockSource(worldSet->metadata().worldClocks,
+                                            rules.advanceTime);
             flushConnection(c);
           }
       };
@@ -1872,7 +1993,7 @@ int runServer(int argc, char **argv) {
       if (worldSet) {
         worldSet->pumpAll();
         for (auto &c : connections)
-          if (!c->dead)
+          if (isConnectionActive(*c))
             flushConnection(c);
       }
       // Console commands run on the server thread between ticks, so they can
@@ -1907,8 +2028,8 @@ int runServer(int argc, char **argv) {
               std::cout << "BLOCK_TAGS reload failed; previous snapshot retained" << std::endl;
             } else {
               for (auto &c : connections)
-                if (!c->dead && !c->session.closed()) {
-                  c->session.sendBlockTagUpdate();
+                if (isConnectionActive(*c) && !c->session->closed()) {
+                  c->session->sendBlockTagUpdate();
                   flushConnection(c);
                 }
               std::cout << "BLOCK_TAGS reload complete" << std::endl;
@@ -1934,8 +2055,8 @@ int runServer(int argc, char **argv) {
             // A broadcast line reaches connected players, like a vanilla server.
             if (message.broadcast)
               for (auto &c : connections)
-                if (!c->dead) {
-                  c->session.sendCommandMessage(message);
+                if (isConnectionActive(*c)) {
+                  c->session->sendCommandMessage(message);
                   flushConnection(c);
                 }
           }
@@ -1949,9 +2070,9 @@ int runServer(int argc, char **argv) {
       FD_SET(listener.get(), &reads);
       SocketHandle largest = listener.get();
       for (auto &c : connections)
-        if (!c->dead.load() && !c->session.closed()) {
-          FD_SET(c->socket.get(), &reads);
-          largest = std::max(largest, c->socket.get());
+        if (isConnectionActive(*c) && !c->session->closed()) {
+          FD_SET(c->transport->socket.get(), &reads);
+          largest = std::max(largest, c->transport->socket.get());
         }
       timeval timeout{};
       // A sprinting server polls without waiting, like MinecraftServer.run:
@@ -1994,13 +2115,13 @@ int runServer(int argc, char **argv) {
           }
           connections.push_back(std::make_shared<Connection>(
               std::move(socket), world, data, std::move(sessionOptions)));
-          writer.add(connections.back());
-          connections.back()->session.attachCommands(&commands, &commandContext);
+          writer.add(connections.back()->transport);
+          connections.back()->session->attachCommands(&commands, &commandContext);
           if (worldSet) {
-            connections.back()->session.setWorldClockSource(
+            connections.back()->session->setWorldClockSource(
                 worldSet->metadata().worldClocks,
                 worldSet->metadata().gameRules.advanceTime);
-            auto *session = &connections.back()->session;
+            auto *session = connections.back()->session.get();
             session->setRespawnDimensionResolver(
                 [&, session](std::string_view dimId)
                     -> std::optional<net::Session::RespawnDimensionTarget> {
@@ -2047,7 +2168,7 @@ int runServer(int argc, char **argv) {
           }
           if (primaryTicketedLevel && primaryTicketedLevel->chunkManager) {
             auto *manager = primaryTicketedLevel->chunkManager.get();
-            auto *session = &connections.back()->session;
+            auto *session = connections.back()->session.get();
             session->setManagedResidencyProvider(
                 [manager](int x, int z) {
                   return manager->isManaged({x, z});
@@ -2059,32 +2180,37 @@ int runServer(int argc, char **argv) {
         }
       }
       for (auto &c : connections) {
-        if (!c->dead.load() && !c->session.closed() && FD_ISSET(c->socket.get(), &reads)) {
+        if (isConnectionActive(*c) && !c->session->closed() &&
+            FD_ISSET(c->transport->socket.get(), &reads)) {
           std::uint8_t buffer[65536];
-          int count = recv(c->socket.get(), reinterpret_cast<char *>(buffer),
+          int count = recv(c->transport->socket.get(),
+                           reinterpret_cast<char *>(buffer),
                            sizeof(buffer), 0);
           if (count > 0)
-            c->session.receive({buffer, static_cast<std::size_t>(count)});
+            c->session->receive({buffer, static_cast<std::size_t>(count)});
           else if (!count || !wouldBlock())
-            c->dead = true;
+            c->transport->dead.store(true, std::memory_order_release);
         }
         flushConnection(c);
       }
       for (const auto &connection : connections) {
+        if (!connection->session)
+          continue;
         const bool present = ticketPlayerDemandActive(
-            connection->session.phase() == Phase::Play,
-            connection->dead.load(), connection->closing.load(),
-            connection->session.closed());
-        const auto position = connection->session.playerPosition();
+            connection->session->phase() == Phase::Play,
+            connection->transport->dead.load(std::memory_order_acquire),
+            connection->transport->closing.load(std::memory_order_acquire),
+            connection->session->closed());
+        const auto position = connection->session->playerPosition();
         const ChunkTicketPos center{
             static_cast<int>(std::floor(position.x)) >> 4,
             static_cast<int>(std::floor(position.z)) >> 4};
-        const auto pid = static_cast<std::uint64_t>(connection->session.playerId());
+        const auto pid = static_cast<std::uint64_t>(connection->session->playerId());
         if (worldSet) {
           for (const auto &level : worldSet->levels()) {
             if (!level->chunkManager)
               continue;
-            if (level->world.get() == &connection->session.world())
+            if (level->world.get() == &connection->session->world())
               (void)level->chunkManager->setPlayer(pid, present, center);
             else
               (void)level->chunkManager->removePlayer(pid);
@@ -2105,22 +2231,16 @@ int runServer(int argc, char **argv) {
       if (worldSet) {
         worldSet->pumpAll();
         for (auto &c : connections)
-          if (!c->dead)
+          if (isConnectionActive(*c))
             flushConnection(c);
       }
       std::erase_if(connections, [&](const auto &c) {
         const bool remove =
-            c->dead.load() || (c->closing.load() && c->flushed.load());
-        if (remove) {
-          const auto pid = static_cast<std::uint64_t>(c->session.playerId());
-          if (worldSet) {
-            for (const auto &level : worldSet->levels())
-              if (level->chunkManager)
-                (void)level->chunkManager->removePlayer(pid);
-          } else {
-            (void)ticketSources.removePlayer(pid);
-          }
-        }
+            c->transport->dead.load(std::memory_order_acquire) ||
+            (c->transport->closing.load(std::memory_order_acquire) &&
+             c->transport->flushed.load(std::memory_order_acquire));
+        if (remove)
+          detachConnection(*c);
         return remove;
       });
       auto now = std::chrono::steady_clock::now();
@@ -2137,11 +2257,11 @@ int runServer(int argc, char **argv) {
             nextTick - now > targetInterval)
           nextTick = now + targetInterval;
         for (auto &c : connections)
-          if (!c->dead) {
+          if (isConnectionActive(*c)) {
             if (stateChanged)
-              c->session.sendTickingState(tickRate);
+              c->session->sendTickingState(tickRate);
             if (stepChanged)
-              c->session.sendTickingStep(tickRate);
+              c->session->sendTickingStep(tickRate);
             flushConnection(c);
           }
       };
@@ -2167,8 +2287,8 @@ int runServer(int argc, char **argv) {
           world.drainLightPublications();
         }
         for (auto &c : connections)
-          if (!c->dead.load()) {
-            c->session.tick();
+          if (isConnectionActive(*c)) {
+            c->session->tick();
             flushIfBurst(c);
           }
         if (tickRate.runsNormally()) {
@@ -2212,9 +2332,9 @@ int runServer(int argc, char **argv) {
         // Idle waiting, socket IO outside the tick and this display are
         // excluded.
         for (auto &c : connections)
-          if (!c->dead) {
+          if (isConnectionActive(*c)) {
             if (timingReport && tickReportEnabled)
-              c->session.sendTickTime(timingReport->milliseconds, world.gameTime(), timingReport->ticks);
+              c->session->sendTickTime(timingReport->milliseconds, world.gameTime(), timingReport->ticks);
             flushConnection(c);
           }
         ++ticks;
@@ -2246,8 +2366,8 @@ int runServer(int argc, char **argv) {
                   << " ms_per_tick=" << text.str()
                   << std::endl;
         for (auto &c : connections)
-          if (!c->dead) {
-            c->session.sendCommandMessage(
+          if (isConnectionActive(*c)) {
+            c->session->sendCommandMessage(
                 command::Message{"commands.tick.sprint.report",
                                  {std::to_string(report->ticksPerSecond),
                                   text.str()},
@@ -2256,6 +2376,13 @@ int runServer(int argc, char **argv) {
           }
       }
     }
+    // Detach and destroy all Sessions on the main/world thread while World and
+    // observers are still intact, before closing chunk managers or stopping
+    // NetworkWriter (which holds only ConnectionTransport).
+    for (auto &c : connections)
+      if (c)
+        detachConnection(*c);
+    connections.clear();
     if (worldSet) {
       if (!prewarmTickets.empty() && primaryTicketedLevel &&
           primaryTicketedLevel->chunkManager) {
@@ -2371,9 +2498,8 @@ int runServer(int argc, char **argv) {
               << " mean_ms=" << (ticks ? totalTickMilliseconds / ticks : 0)
               << " max_ms=" << maxTickMilliseconds
               << " backpressure_disconnects=" << writer.backpressureDisconnects() << '\n';
-    // NetworkWriter owns connection handles until its final join. Release
-    // Session/World references before the manager and World leave scope.
-    connections.clear();
+    // NetworkWriter holds only ConnectionTransport handles until its final join;
+    // all Sessions were already detached and cleared on the main/world thread.
     return 0;
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

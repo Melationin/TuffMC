@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -214,6 +215,7 @@ public:
                         const std::vector<std::uint64_t> &rawData);
   void primeHeightmaps(std::span<const HeightmapType> types);
   void flushDirtyHeightmaps() const;
+  bool hasDirtyHeightmaps() const;
 
   CarvingMask *carvingMask() noexcept {
     return carvingMask_ ? &*carvingMask_ : nullptr;
@@ -286,8 +288,20 @@ public:
 
 protected:
   void recomputeHeightmapColumn(Heightmap &hm, int lx, int lz);
-  void flushDirtyHeightmapColumns(std::uint8_t mask) const;
-  void flushDirtyHeightmapSingleColumn(int lx, int lz, std::uint8_t mask) const;
+  void flushDirtyHeightmapColumnsLocked(std::uint8_t mask) const;
+  void flushDirtyHeightmapSingleColumnLocked(int lx, int lz,
+                                             std::uint8_t mask) const;
+  Heightmap &getOrCreateHeightmapUnprimedLocked(HeightmapType type);
+  void primeHeightmapsLocked(std::span<const HeightmapType> types);
+
+  struct HeightmapMutex {
+    mutable std::mutex m;
+    HeightmapMutex() noexcept = default;
+    HeightmapMutex(const HeightmapMutex &) = delete;
+    HeightmapMutex &operator=(const HeightmapMutex &) = delete;
+    HeightmapMutex(HeightmapMutex &&) noexcept {}
+    HeightmapMutex &operator=(HeightmapMutex &&) noexcept { return *this; }
+  };
 
   struct AtomicChunkStatus {
     std::atomic<ChunkStatusId> value{ChunkStatusId::Empty};
@@ -381,6 +395,7 @@ protected:
   AtomicU64 blockMutationSeq_;
   AtomicSharedSlot<PrecomputedChunkLight> precomputedLight_;
   OpaqueUniquePtr cachedNoiseChunk_{nullptr, +[](void *) {}};
+  HeightmapMutex heightmapMutex_;
   mutable std::array<std::optional<Heightmap>, 6> heightmaps_{};
   std::uint8_t createdHeightmapMask_ = 0;
   mutable std::uint8_t dirtyHeightmapSummaryMask_ = 0;

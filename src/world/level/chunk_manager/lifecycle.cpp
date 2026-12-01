@@ -58,6 +58,17 @@ public:
                               int timestampSeconds) override {
     return inner_->writeChunk(position, nbt, timestampSeconds);
   }
+  void writeChunkAsync(const ChunkTicketPos &position,
+                       std::vector<std::uint8_t> nbt,
+                       int timestampSeconds) override {
+    inner_->writeChunkAsync(position, std::move(nbt), timestampSeconds);
+  }
+  bool flushPending() override { return inner_->flushPending(); }
+  bool hasFailedWrites() const override { return inner_->hasFailedWrites(); }
+  std::vector<AsyncChunkWriteFailure> failedWrites() const override {
+    return inner_->failedWrites();
+  }
+  std::size_t retryFailed() override { return inner_->retryFailed(); }
 
 private:
   std::shared_ptr<RawChunkStore> inner_;
@@ -919,7 +930,7 @@ void WorldChunkManager::processAutosaveBudget() {
          autosaveStats_.submissions < autosaveLimits_.maxSubmissions &&
          savingInFlight_.size() < autosaveLimits_.maxInFlightSaves) {
     const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline)
+    if (autosaveStats_.candidateChecks > 0 && now >= deadline)
       break;
     if (!heldSaveCooldowns_.empty() &&
         heldSaveCooldowns_.begin()->first <= now) {
@@ -1297,8 +1308,36 @@ ChunkShutdownResult WorldChunkManager::close() {
     if (!unsaved.contains(position))
       result.savedChunks.push_back(position);
   }
-  if (generationStore_)
-    generationStore_->flushPending();
+  if (generationStore_) {
+    (void)generationStore_->flushPending();
+    bool hasUnmanagedFailure = false;
+    for (const AsyncChunkWriteFailure &failure :
+         generationStore_->failedWrites()) {
+      if (!unsaved.contains(failure.position)) {
+        hasUnmanagedFailure = true;
+        break;
+      }
+    }
+    if (hasUnmanagedFailure) {
+      (void)generationStore_->retryFailed();
+      (void)generationStore_->flushPending();
+    }
+    for (const AsyncChunkWriteFailure &failure :
+         generationStore_->failedWrites()) {
+      if (unsaved.contains(failure.position))
+        continue;
+      unsaved.insert(failure.position);
+      ChunkShutdownIssue issue;
+      issue.position = failure.position;
+      issue.state = ChunkResidencyState::Absent;
+      issue.dirtyVersion = failure.version;
+      issue.savedDirtyVersion = 0;
+      issue.error = failure.detail.empty()
+                        ? "async generated-chunk write failed"
+                        : failure.detail;
+      result.unsavedChunks.push_back(std::move(issue));
+    }
+  }
   result.complete = result.workerStopped && result.unsavedChunks.empty() &&
                     result.fatalError.empty();
   closed_ = true;
@@ -1526,5 +1565,19 @@ ChunkGenerationStats WorldChunkManager::generationStats() const {
   if (const auto *scheduler = world_.chunkMap().scheduler())
     return readSchedulerStats(*scheduler);
   return lastGenerationStats_;
+}
+
+bool WorldChunkManager::hasFailedGenerationWrites() const {
+  return generationStore_ && generationStore_->hasFailedWrites();
+}
+
+std::vector<AsyncChunkWriteFailure>
+WorldChunkManager::failedGenerationWrites() const {
+  return generationStore_ ? generationStore_->failedWrites()
+                          : std::vector<AsyncChunkWriteFailure>{};
+}
+
+std::size_t WorldChunkManager::retryFailedGenerationWrites() {
+  return generationStore_ ? generationStore_->retryFailed() : 0;
 }
 } // namespace tuff
