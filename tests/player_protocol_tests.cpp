@@ -11,6 +11,7 @@
 #include "tuff/world/entity/vehicle/boat.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/potion.hpp"
+#include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/portal.hpp"
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/tickets.hpp"
@@ -860,6 +861,404 @@ void testBatch2AdventureBedAndConsumables(const ProtocolData &data) {
   assert(netherWorld.getBlock({5, 64, 5}).isAir());
   assert(netherWorld.getBlock({5, 64, 6}).isAir());
   (void)explosionId;
+}
+
+void testStage3AAdvancedItemProtocol(const ProtocolData &data) {
+  const int openBookId = data.packet("play", "clientbound", "open_book");
+  const int mapItemDataId =
+      data.packet("play", "clientbound", "map_item_data");
+
+  World world;
+  for (int cx = -1; cx <= 1; ++cx) {
+    for (int cz = -1; cz <= 1; ++cz) {
+      world.loadChunk(cx, cz);
+      for (int lx = 0; lx < 16; ++lx) {
+        for (int lz = 0; lz < 16; ++lz) {
+          world.setBlock({cx * 16 + lx, 63, cz * 16 + lz},
+                         defaultState("grass_block"), 2);
+        }
+      }
+    }
+  }
+  std::vector<Session *> sessions;
+  wireObservers(world, sessions);
+  std::vector<std::string> playedSounds;
+  world.observers().soundObserver = [&](const SoundBroadcast &ev) {
+    playedSounds.push_back(ev.soundId);
+  };
+
+  ServerOptions opts;
+  opts.spawn = {4.5, 64.0, 4.5};
+  opts.chunks = {{0, 0}};
+  opts.playerId = 3001;
+  opts.spawnPlayerEntity = true;
+  Session session(world, data, opts);
+  sessions.push_back(&session);
+  joinPlayer(session, data, "Stage3Player");
+  auto sp = session.playerEntity();
+  assert(sp != nullptr);
+  (void)drainPackets(session);
+
+  auto sendInvClick = [&](int slot, int btn, int mode = 0) {
+    Writer w;
+    w.varInt(0);
+    w.varInt(1);
+    w.i16(static_cast<std::int16_t>(slot));
+    w.u8(static_cast<std::uint8_t>(btn));
+    w.varInt(mode);
+    w.varInt(0);
+    w.bool_(false);
+    session.receive(
+        frame(data.packet("play", "serverbound", "container_click"), w.data));
+  };
+  auto sendBundleSelect = [&](int slotId, int selectedIdx) {
+    Writer w;
+    w.varInt(slotId);
+    w.varInt(selectedIdx);
+    session.receive(frame(
+        data.packet("play", "serverbound", "bundle_item_selected"), w.data));
+  };
+  auto selectHotbar = [&](int slot) {
+    Writer w;
+    w.i16(static_cast<std::int16_t>(slot));
+    session.receive(
+        frame(data.packet("play", "serverbound", "set_carried_item"), w.data));
+  };
+
+  // 1. Bundle: bundle_item_selected + container_click insert & extract.
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 36, "minecraft:bundle", 1);
+  setCreativeSlotHelper(session, data, 37, "minecraft:diamond", 3);
+  setCreativeSlotHelper(session, data, 38, "minecraft:emerald", 2);
+  setCreativeSlotHelper(session, data, 39, "minecraft:air", 0);
+  session.setGameMode(0);
+
+  // Pick up diamonds (slot 37) and insert into bundle (slot 36) via left click.
+  sendInvClick(37, 0);
+  assert(session.carriedItem().id() == "minecraft:diamond" &&
+         session.carriedItem().count == 3);
+  sendInvClick(36, 0);
+  assert(session.carriedItem().empty());
+  assert(session.inventory()[1].empty());
+
+  // Pick up emeralds (slot 38) and insert into bundle (slot 36) via left click.
+  sendInvClick(38, 0);
+  assert(session.carriedItem().id() == "minecraft:emerald" &&
+         session.carriedItem().count == 2);
+  sendInvClick(36, 0);
+  assert(session.carriedItem().empty());
+  assert(session.inventory()[0].components &&
+         session.inventory()[0].components->bundleContents.size() == 2);
+  assert(session.inventory()[0].components->bundleContents[0].id() ==
+         "minecraft:emerald");
+  assert(session.inventory()[0].components->bundleContents[1].id() ==
+         "minecraft:diamond");
+
+  // Select index 1 (diamond) via bundle_item_selected, then right-click extract.
+  sendBundleSelect(36, 1);
+  sendInvClick(36, 1);
+  assert(session.carriedItem().id() == "minecraft:diamond" &&
+         session.carriedItem().count == 3);
+  assert(session.inventory()[0].components &&
+         session.inventory()[0].components->bundleContents.size() == 1);
+  assert(session.inventory()[0].components->bundleContents[0].id() ==
+         "minecraft:emerald");
+  // Place diamonds in slot 37.
+  sendInvClick(37, 0);
+  assert(session.carriedItem().empty());
+  assert(session.inventory()[1].id() == "minecraft:diamond" &&
+         session.inventory()[1].count == 3);
+
+  // Pick up bundle with left click, insert diamonds from slot 37, extract to slot 39.
+  sendInvClick(36, 0);
+  assert(session.carriedItem().id() == "minecraft:bundle");
+  sendInvClick(37, 0);
+  assert(session.inventory()[1].empty());
+  assert(session.carriedItem().components &&
+         session.carriedItem().components->bundleContents.size() == 2);
+  sendBundleSelect(39, -1); // reset selection should be accepted cleanly
+  sendInvClick(39, 1);      // right-click empty slot extracts top item (diamond)
+  assert(session.inventory()[3].id() == "minecraft:diamond" &&
+         session.inventory()[3].count == 3);
+  sendInvClick(36, 0); // put bundle back in slot 36
+  assert(session.carriedItem().empty());
+
+  // 2. Writable Book -> open_book -> edit_book draft -> sign to written_book.
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 36, "minecraft:writable_book", 1);
+  session.setGameMode(0);
+  selectHotbar(0);
+  (void)drainPackets(session);
+
+  sendUseItemAir(session, data, 0, 1);
+  bool sawOpenBook = false;
+  for (const auto &p : drainPackets(session)) {
+    if (p.id == openBookId) {
+      Reader r(p.payload);
+      assert(r.varInt() == 0);
+      assert(r.empty());
+      sawOpenBook = true;
+    }
+  }
+  assert(sawOpenBook);
+
+  // Draft update via edit_book (no title).
+  {
+    Writer w;
+    w.varInt(0); // slot 0
+    w.varInt(2); // 2 pages
+    w.string("Draft Page 1");
+    w.string("Draft Page 2");
+    w.bool_(false); // no title
+    session.receive(
+        frame(data.packet("play", "serverbound", "edit_book"), w.data));
+  }
+  assert(session.inventory()[0].id() == "minecraft:writable_book");
+  assert(session.inventory()[0].components &&
+         session.inventory()[0].components->writableBookPages.size() == 2);
+  assert(session.inventory()[0].components->writableBookPages[0] ==
+         "Draft Page 1");
+
+  // Sign book via edit_book (with title).
+  {
+    Writer w;
+    w.varInt(0);
+    w.varInt(2);
+    w.string("Chapter 1");
+    w.string("The End");
+    w.bool_(true);
+    w.string("Tuff Book");
+    session.receive(
+        frame(data.packet("play", "serverbound", "edit_book"), w.data));
+  }
+  assert(session.inventory()[0].id() == "minecraft:written_book");
+  assert(session.inventory()[0].components &&
+         session.inventory()[0].components->writtenBookContent.has_value());
+  assert(session.inventory()[0].components->writtenBookContent->title ==
+         "Tuff Book");
+  assert(session.inventory()[0].components->writtenBookContent->author ==
+         "Stage3Player");
+  assert(session.inventory()[0].components->writtenBookContent->generation == 0);
+  assert(session.inventory()[0].components->writtenBookContent->pages.size() ==
+         2);
+
+  // Use signed written_book -> receives open_book and resolves content.
+  (void)drainPackets(session);
+  sendUseItemAir(session, data, 0, 2);
+  bool sawSignedOpenBook = false;
+  for (const auto &p : drainPackets(session)) {
+    if (p.id == openBookId) {
+      Reader r(p.payload);
+      assert(r.varInt() == 0);
+      assert(r.empty());
+      sawSignedOpenBook = true;
+    }
+  }
+  assert(sawSignedOpenBook);
+  assert(session.inventory()[0].components->writtenBookContent->resolved);
+
+  // 3. Map: use_item on minecraft:map -> filled_map + valid map_item_data packet.
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 36, "minecraft:map", 1);
+  session.setGameMode(0);
+  (void)drainPackets(session);
+
+  sendUseItemAir(session, data, 0, 3);
+  assert(session.inventory()[0].id() == "minecraft:filled_map");
+  assert(session.inventory()[0].components &&
+         session.inventory()[0].components->mapId.has_value());
+  const int createdMapId = *session.inventory()[0].components->mapId;
+
+  auto assertValidMapPacket = [&](const std::vector<CapturedPacket> &pkts) {
+    bool sawMapData = false;
+    for (const auto &p : pkts) {
+      if (p.id != mapItemDataId)
+        continue;
+      Reader r(p.payload);
+      assert(r.varInt() == createdMapId);
+      assert(r.u8() == 0); // scale 0
+      assert(!r.bool_());   // not locked
+      if (r.bool_()) {
+        const int decCount = r.varInt();
+        for (int i = 0; i < decCount; ++i) {
+          (void)r.varInt();
+          (void)r.u8();
+          (void)r.u8();
+          (void)r.u8();
+          if (r.bool_()) {
+            const std::uint8_t tag = r.u8();
+            assert(tag == 8);
+            const std::int16_t len = r.i16();
+            (void)r.raw(static_cast<std::size_t>(len));
+          }
+        }
+      }
+      assert(r.u8() == 128);
+      assert(r.u8() == 128);
+      assert(r.u8() == 0);
+      assert(r.u8() == 0);
+      const int byteLen = r.varInt();
+      assert(byteLen == 128 * 128);
+      const auto pixels = r.raw(static_cast<std::size_t>(byteLen));
+      assert(r.empty());
+      bool hasNonZeroColor = false;
+      for (std::uint8_t c : pixels) {
+        if (c != 0) {
+          hasNonZeroColor = true;
+          break;
+        }
+      }
+      assert(hasNonZeroColor);
+      sawMapData = true;
+    }
+    assert(sawMapData);
+  };
+  assertValidMapPacket(drainPackets(session));
+
+  // Periodic tick updates held map every 10 game ticks.
+  while (world.gameTime() % 10 != 9)
+    world.tick();
+  (void)drainPackets(session);
+  world.tick();
+  session.tick();
+  assertValidMapPacket(drainPackets(session));
+
+  // 4. Shield continuous-use & RELEASE_USE_ITEM.
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 36, "minecraft:shield", 1);
+  session.setGameMode(0);
+  sendUseItemAir(session, data, 0, 4);
+  assert((sp->entityData().get<std::int8_t>(LivingEntity::kDataLivingFlagsId) &
+          LivingEntity::kLivingFlagIsUsing) != 0);
+  assert(sp->isUsingItem());
+  for (int t = 0; t < 6; ++t) {
+    world.tick();
+    session.tick();
+  }
+  assert(sp->isBlocking());
+  sendPlayerAction(session, data, 5, {0, 0, 0}); // RELEASE_USE_ITEM
+  assert((sp->entityData().get<std::int8_t>(LivingEntity::kDataLivingFlagsId) &
+          LivingEntity::kLivingFlagIsUsing) == 0);
+  assert(!sp->isUsingItem());
+  assert(!sp->isBlocking());
+
+  // 5. Spyglass continuous-use & RELEASE_USE_ITEM sound.
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 36, "minecraft:spyglass", 1);
+  session.setGameMode(0);
+  playedSounds.clear();
+  sendUseItemAir(session, data, 0, 5);
+  assert(sp->isUsingItem());
+  assert(std::find(playedSounds.begin(), playedSounds.end(),
+                   "minecraft:item.spyglass.use") != playedSounds.end());
+  sendPlayerAction(session, data, 5, {0, 0, 0});
+  assert(!sp->isUsingItem());
+  assert(std::find(playedSounds.begin(), playedSounds.end(),
+                   "minecraft:item.spyglass.stop_using") !=
+         playedSounds.end());
+
+  // 6. Brush use_item_on + tick progression to completion.
+  const Pos susPos{4, 64, 2};
+  world.setBlock(susPos, Blocks::SUSPICIOUS_SAND.defaultState(), 3);
+  if (auto be = brushableEntityAt(world, susPos)) {
+    be->item = itemStack("minecraft:diamond", 1);
+  }
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 36, "minecraft:brush", 1);
+  session.setGameMode(0);
+  sendUseItemOn(session, data, susPos, Direction::Up, 0, 6);
+  assert((sp->entityData().get<std::int8_t>(LivingEntity::kDataLivingFlagsId) &
+          LivingEntity::kLivingFlagIsUsing) != 0);
+  for (int t = 0; t < 100; ++t) {
+    world.tick();
+    session.tick();
+  }
+  assert(world.getBlock(susPos).is(Blocks::SAND));
+  assert(session.inventory()[0].damageValue() == 1);
+  sendPlayerAction(session, data, 5, {0, 0, 0});
+  assert(!sp->isUsingItem());
+
+  // 7. Elytra START_FALL_FLYING via player_command.
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 6, "minecraft:elytra", 1);
+  session.setGameMode(0);
+  sendMove(session, data, {4.5, 68.0, 4.5}, 0.0f, 0.0f, false);
+  {
+    Writer pc;
+    pc.varInt(sp->id);
+    pc.varInt(6); // START_FALL_FLYING
+    pc.varInt(0);
+    session.receive(
+        frame(data.packet("play", "serverbound", "player_command"), pc.data));
+  }
+  assert(sp->isFallFlying());
+  sendMove(session, data, {4.5, 64.0, 4.5}, 0.0f, 0.0f, true);
+
+  // 8. Offhand book open & edit_book (slot 40), Goat Horn auto-end (140 ticks),
+  //    and Lodestone Compass tick sync.
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 45, "minecraft:writable_book", 1);
+  session.setGameMode(0);
+  (void)drainPackets(session);
+  sendUseItemAir(session, data, 1, 7);
+  {
+    bool sawOffhandOpenBook = false;
+    for (const auto &p : drainPackets(session)) {
+      if (p.id == openBookId) {
+        Reader r(p.payload);
+        assert(r.varInt() == 1);
+        assert(r.empty());
+        sawOffhandOpenBook = true;
+      }
+    }
+    assert(sawOffhandOpenBook);
+  }
+  {
+    Writer w;
+    w.varInt(40); // offhand
+    w.varInt(1);
+    w.string("Offhand Page");
+    w.bool_(true);
+    w.string("Offhand Title");
+    session.receive(
+        frame(data.packet("play", "serverbound", "edit_book"), w.data));
+  }
+  assert(session.inventory()[40].id() == "minecraft:written_book");
+  assert(session.inventory()[40].components &&
+         session.inventory()[40].components->writtenBookContent &&
+         session.inventory()[40].components->writtenBookContent->title ==
+             "Offhand Title");
+
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 36, "minecraft:goat_horn", 1);
+  session.setGameMode(0);
+  playedSounds.clear();
+  sendUseItemAir(session, data, 0, 8);
+  assert(sp->isUsingItem());
+  assert(std::find(playedSounds.begin(), playedSounds.end(),
+                   "minecraft:item.goat_horn.sound.0") != playedSounds.end());
+  for (int t = 0; t < 140; ++t) {
+    world.tick();
+    session.tick();
+  }
+  assert(!sp->isUsingItem());
+
+  // Wait out goat_horn cooldown if needed, then test lodestone compass tickLodestoneCompass.
+  const Pos lodePos{5, 64, 2};
+  world.setBlock(lodePos, Blocks::LODESTONE.defaultState(), 3);
+  session.setGameMode(1);
+  setCreativeSlotHelper(session, data, 36, "minecraft:compass", 1);
+  session.setGameMode(0);
+  sendUseItemOn(session, data, lodePos, Direction::Up, 0, 9);
+  assert(session.inventory()[0].components &&
+         session.inventory()[0].components->lodestoneTracker &&
+         session.inventory()[0].components->lodestoneTracker->target.has_value());
+  world.removeBlock(lodePos);
+  (void)drainPackets(session);
+  session.tick();
+  assert(session.inventory()[0].components &&
+         session.inventory()[0].components->lodestoneTracker &&
+         !session.inventory()[0].components->lodestoneTracker->target.has_value());
 }
 
 } // namespace
@@ -2101,6 +2500,8 @@ int main(int argc, char **argv) {
     }
     sessions.clear();
   }
+
+  testStage3AAdvancedItemProtocol(data);
 
   return 0;
 }

@@ -80,6 +80,8 @@ public:
   int biomeId(const std::string &) const;
   int enchantmentId(std::string_view name) const;
   std::string enchantmentName(int id) const;
+  int instrumentId(std::string_view name) const;
+  std::string instrumentName(int id) const;
   int soundEventId(std::string_view name) const;
   std::optional<float> soundFixedRange(std::string_view name) const;
   int particleTypeId(std::string_view name) const;
@@ -103,12 +105,14 @@ private:
   std::map<std::string, int> stateIds_, items_, entities_, biomes_;
   std::map<std::string, int, std::less<>> blockEntities_;
   std::map<std::string, int, std::less<>> enchantments_;
+  std::map<std::string, int, std::less<>> instruments_;
   std::map<std::string, int, std::less<>> soundEvents_;
   std::map<std::string, float, std::less<>> soundFixedRanges_;
   std::map<std::string, int, std::less<>> particleTypes_;
   std::map<std::string, int, std::less<>> positionSourceTypes_;
   std::map<int, std::string> itemNames_;
   std::map<int, std::string> enchantmentNames_;
+  std::map<int, std::string> instrumentNames_;
   std::map<int, StateFlags> flags_;
 };
 // 同步兼容编码入口（不含包 ID）；后台写线程异步编码必须改用在世界线程创建的

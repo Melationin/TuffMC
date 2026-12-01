@@ -421,10 +421,13 @@ static void itemStackStreamCodec(const std::filesystem::path &assets) {
   }
 }
 
-// 全部 14 个受 Wire 支持的组件一起编码：既验证描述表往返完全一致，也钉死
-// `kComponentWireTable` 的物理顺序（协议 ID 升序）与重构前逐字节相同。
+// 全部 22 个受 Wire 支持的组件一起编码：既验证描述表往返完全一致，也钉死
+// `kComponentWireTable` 的物理顺序（协议 ID 升序）。
 static void allWireComponentsRoundTrip(const std::filesystem::path &assets) {
   Registry registry(assets);
+  assert(registry.instrumentId("minecraft:ponder_goat_horn") == 4);
+  assert(registry.instrumentId("ponder_goat_horn") == 4);
+  assert(registry.instrumentName(4) == "minecraft:ponder_goat_horn");
 
   ItemComponentData comp;
   comp.maxStackSize = 16;                                   // 1
@@ -439,9 +442,13 @@ static void allWireComponentsRoundTrip(const std::filesystem::path &assets) {
   comp.storedEnchantments = {{"minecraft:sharpness", 4},
                              {"minecraft:mending", 1}};     // 42
   comp.dyedColor = 0x12345678u;                             // 44
+  comp.mapId = 42;                                          // 46
   comp.chargedProjectiles.push_back(itemStack("minecraft:arrow", 64));
   comp.chargedProjectiles.push_back(
       itemStack("minecraft:spectral_arrow", 1));            // 49
+  comp.bundleContents.push_back(
+      withItemCustomName(itemStack("minecraft:stone", 3), "Packed")); // 50
+  comp.bundleContents.push_back(itemStack("minecraft:diamond", 2));
   comp.potionId = "minecraft:healing";                      // 51
   comp.potionCustomColor = 0x0A0B0C;
   comp.potionCustomName = "all_wire_brew";
@@ -454,15 +461,36 @@ static void allWireComponentsRoundTrip(const std::filesystem::path &assets) {
     comp.potionCustomEffects.push_back(
         MobEffectInstance(MobEffectId::Regeneration, 600, 2, true, true, false));
   }
+  comp.writableBookPages = {"Draft page 1", "Draft page 2"}; // 54
+  comp.writtenBookContent = WrittenBookContent{
+      "Chronicle",
+      "Alex",
+      1,
+      {"Chapter 1", "Chapter 2"},
+      true,
+  };                                                        // 55
+  comp.instrumentId = "minecraft:ponder_goat_horn";         // 61
+  comp.lodestoneTracker = LodestoneTracker{
+      LodestoneTracker::GlobalPos{"minecraft:the_nether", Pos{12, 64, -34}},
+      true,
+  };                                                        // 67
+  comp.fireworkExplosion = FireworkExplosionData{
+      2,
+      {11743532, 2437522},
+      {4312372},
+      true,
+      true,
+  };                                                        // 68
+  comp.fireworks = FireworksData{
+      3,
+      {FireworkExplosionData{1, {16711680}, {255}, false, true}},
+  };                                                        // 69
   comp.containerItems.resize(3);                            // 75
   comp.containerItems[0] = itemStack("minecraft:diamond", 12);
   comp.containerItems[1] = itemStack("minecraft:iron_sword", 1);
   comp.containerItems[2] = withItemCustomName(
       withItemDamage(itemStack("minecraft:iron_sword", 1), 7), "Blade");
   comp.blockState = {{"facing", "north"}, {"waterlogged", "true"}}; // 76
-  // 未建模的 bundle_contents 不属于 14 个 Wire 组件（计划标 // TODO），
-  // 它只会写 NBT，不会出现在协议载荷里。
-  comp.bundleContents.push_back(itemStack("minecraft:stone", 3));
 
   const ItemStack original =
       withItemComponents(itemStack("minecraft:diamond_pickaxe", 1), comp);
@@ -473,12 +501,13 @@ static void allWireComponentsRoundTrip(const std::filesystem::path &assets) {
   writeItemStack(legacy, registry, original);
   assert(encoded.data == legacy.data);
 
-  // 组件 ID 必须按协议 ID 升序出现（与重构前一致）。
+  // 组件 ID 必须按协议 ID 升序出现。
   {
     std::vector<std::pair<int, Writer>> parts;
     encodeItemComponents(registry, *original.components, parts);
-    const std::vector<int> expected = {1, 2, 3, 4, 6, 9, 13, 19, 42, 44, 49,
-                                       51, 75, 76};
+    const std::vector<int> expected = {1,  2,  3,  4,  6,  9,  13, 19,
+                                       42, 44, 46, 49, 50, 51, 54, 55,
+                                       61, 67, 68, 69, 75, 76};
     assert(parts.size() == expected.size());
     for (std::size_t i = 0; i < expected.size(); ++i)
       assert(parts[i].first == expected[i]);
@@ -503,30 +532,77 @@ static void allWireComponentsRoundTrip(const std::filesystem::path &assets) {
   assert(d.repairCost == 12);
   assert(d.storedEnchantments == comp.storedEnchantments);
   assert(d.dyedColor == 0x12345678u);
+  assert(d.mapId == 42);
   assert(d.chargedProjectiles.size() == 2);
   assert(d.chargedProjectiles[0].is("minecraft:arrow"));
   assert(d.chargedProjectiles[0].count == 64);
+  assert(d.bundleContents.size() == 2);
+  assert(d.bundleContents[0].is("minecraft:stone"));
+  assert(d.bundleContents[0].components->customName == "Packed");
   assert(d.potionId == "minecraft:healing");
   assert(d.potionCustomColor == 0x0A0B0C);
   assert(d.potionCustomName == "all_wire_brew");
   assert(d.potionCustomEffects.size() == 2);
   assert(d.potionCustomEffects[0].hiddenEffect != nullptr);
+  assert(d.writableBookPages == comp.writableBookPages);
+  assert(d.writtenBookContent == comp.writtenBookContent);
+  assert(d.instrumentId == "minecraft:ponder_goat_horn");
+  assert(d.lodestoneTracker == comp.lodestoneTracker);
+  assert(d.fireworkExplosion == comp.fireworkExplosion);
+  assert(d.fireworks == comp.fireworks);
   assert(d.containerItems.size() == 3);
   assert(d.containerItems[0].is("minecraft:diamond"));
   assert(d.containerItems[2].components->customName == "Blade");
   assert(d.blockState == comp.blockState);
-  // Wire 侧不支持 bundle_contents：往返后不得凭空出现该组件。
-  assert(d.bundleContents.empty());
 
   // 再编码一次必须与原字节完全相同（写/读完全对称）。
   Writer reencoded;
   net::writeValue(reencoded, registry, back);
   assert(reencoded.data == encoded.data);
 
-  // 二进制往返后仍与原始组件语义相等（bundle_contents 不在 Wire 上）。
-  ItemComponentData wireOnly = comp;
-  wireOnly.bundleContents.clear();
-  assert(d == wireOnly);
+  // 二进制往返后与原始组件完全相等。
+  assert(d == comp);
+
+  // Extra edge cases: LodestoneTracker with nullopt target & compound text page in WrittenBookContent.
+  {
+    ItemComponentData edge;
+    edge.lodestoneTracker = LodestoneTracker{std::nullopt, false};
+    const ItemStack compass =
+        withItemComponents(itemStack("minecraft:compass", 1), edge);
+    Writer ew;
+    writeItemStack(ew, registry, compass);
+    Reader er(ew.data);
+    const ItemStack backCompass = readItemStack(er, registry);
+    assert(er.empty());
+    assert(backCompass.components &&
+           backCompass.components->lodestoneTracker == edge.lodestoneTracker);
+
+    // Manually encode written_book_content with TAG_Compound {text:"P1"} page followed by resolved=true.
+    Writer bw;
+    bw.varInt(1); // count
+    bw.varInt(registry.itemId(&Items::WRITTEN_BOOK));
+    bw.varInt(1); // added
+    bw.varInt(0); // removed
+    bw.varInt(55);
+    bw.string("Book");
+    bw.bool_(false);
+    bw.string("Author");
+    bw.varInt(0);
+    bw.varInt(1); // 1 page
+    nbt::Tag pageNbt = nbt_util::compoundTag();
+    nbt_util::putTag(pageNbt, "text", nbt_util::strTag("P1"));
+    const Bytes netNbt = nbt::writeNetwork(pageNbt);
+    bw.raw(netNbt);
+    bw.bool_(false); // no filtered page
+    bw.bool_(true);  // resolved
+    Reader br(bw.data);
+    const ItemStack backBook = readItemStack(br, registry);
+    assert(br.empty());
+    assert(backBook.components && backBook.components->writtenBookContent);
+    assert(backBook.components->writtenBookContent->pages ==
+           std::vector<std::string>{"P1"});
+    assert(backBook.components->writtenBookContent->resolved == true);
+  }
 }
 
 static void levelEffectsWireCodecs(const std::filesystem::path &assets) {

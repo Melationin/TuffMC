@@ -358,7 +358,19 @@ void testItemBehavioursDispatchTable() {
          Items::BOW.behaviours().use != nullptr &&
          Items::BOW.behaviours().releaseUsing != nullptr);
   assert(Items::SHIELD.behaviours().useOn == nullptr &&
-         Items::SHIELD.behaviours().use == nullptr);
+         Items::SHIELD.behaviours().use != nullptr);
+  assert(Items::FISHING_ROD.behaviours().use != nullptr &&
+         Items::SPYGLASS.behaviours().use != nullptr &&
+         Items::GOAT_HORN.behaviours().use != nullptr &&
+         Items::BRUSH.behaviours().useOn != nullptr &&
+         Items::BRUSH.behaviours().onUseTick != nullptr &&
+         Items::BUNDLE.behaviours().use != nullptr &&
+         Items::WRITABLE_BOOK.behaviours().use != nullptr &&
+         Items::WRITTEN_BOOK.behaviours().use != nullptr &&
+         Items::MAP.behaviours().use != nullptr &&
+         Items::COMPASS.behaviours().useOn != nullptr &&
+         Items::FIREWORK_ROCKET.behaviours().use != nullptr &&
+         Items::FIREWORK_ROCKET.behaviours().useOn != nullptr);
 
   // 4. End-to-end Item::useOn / Item::use dispatch parity
   World world;
@@ -565,6 +577,125 @@ void testItemStackPointerAndAirNormalization() {
   assert(zeroCount.id() == "");
 }
 
+void testStage1ComponentsNbtAndWorldMaps() {
+  // 1. All 8 new components NBT round-trip + withItem* helpers
+  {
+    ItemStack filledMap = withItemMapId(itemStack(Items::FILLED_MAP, 1), 17);
+    auto mapBack = decodeItemStackNbt(encodeItemStackNbt(filledMap, true));
+    assert(mapBack && mapBack->components && mapBack->components->mapId == 17);
+
+    ItemStack writable = withItemWritableBook(
+        itemStack(Items::WRITABLE_BOOK, 1), {"Hello", "World"});
+    auto writableBack = decodeItemStackNbt(encodeItemStackNbt(writable, true));
+    assert(writableBack && writableBack->components);
+    assert((writableBack->components->writableBookPages ==
+            std::vector<std::string>{"Hello", "World"}));
+
+    WrittenBookContent wbContent{"Title", "Author", 2, {"P1", "P2"}, true};
+    ItemStack written =
+        withItemWrittenBook(itemStack(Items::WRITTEN_BOOK, 1), wbContent);
+    auto writtenBack = decodeItemStackNbt(encodeItemStackNbt(written, true));
+    assert(writtenBack && writtenBack->components &&
+           writtenBack->components->writtenBookContent == wbContent);
+
+    ItemStack horn =
+        withItemInstrument(itemStack(Items::GOAT_HORN, 1), "seek_goat_horn");
+    auto hornBack = decodeItemStackNbt(encodeItemStackNbt(horn, true));
+    assert(hornBack && hornBack->components &&
+           hornBack->components->instrumentId == "minecraft:seek_goat_horn");
+
+    LodestoneTracker tracker{
+        LodestoneTracker::GlobalPos{"minecraft:overworld", Pos{10, 70, -20}},
+        false};
+    ItemStack compass =
+        withItemLodestoneTracker(itemStack(Items::COMPASS, 1), tracker);
+    auto compassBack = decodeItemStackNbt(encodeItemStackNbt(compass, true));
+    assert(compassBack && compassBack->components &&
+           compassBack->components->lodestoneTracker == tracker);
+
+    FireworkExplosionData starExp{3, {16711680, 65280}, {255}, true, false};
+    ItemComponentData starComp;
+    starComp.fireworkExplosion = starExp;
+    ItemStack star =
+        withItemComponents(itemStack(Items::FIREWORK_STAR, 1), starComp);
+    auto starBack = decodeItemStackNbt(encodeItemStackNbt(star, true));
+    assert(starBack && starBack->components &&
+           starBack->components->fireworkExplosion == starExp);
+
+    FireworksData fwData{2, {starExp}};
+    ItemStack rocket =
+        withItemFireworks(itemStack(Items::FIREWORK_ROCKET, 3), fwData);
+    auto rocketBack = decodeItemStackNbt(encodeItemStackNbt(rocket, true));
+    assert(rocketBack && rocketBack->count == 3 && rocketBack->components &&
+           rocketBack->components->fireworks == fwData);
+
+    ItemStack bundle = withItemBundleContents(
+        itemStack(Items::BUNDLE, 1),
+        {itemStack(Items::APPLE, 4), itemStack(Items::AIR, 1),
+         withItemCustomName(itemStack(Items::STICK, 2), "Wand")});
+    auto bundleBack = decodeItemStackNbt(encodeItemStackNbt(bundle, true));
+    assert(bundleBack && bundleBack->components &&
+           bundleBack->components->bundleContents.size() == 2);
+    assert(bundleBack->components->bundleContents[1].components->customName ==
+           "Wand");
+  }
+
+  // 2. ItemUseParams targetBlock fields + onUseTickItem / finishUsingItem
+  {
+    World world;
+    ItemStack stick = itemStack(Items::STICK, 1);
+    ItemUseParams params;
+    params.targetBlockPos = Pos{1, 64, 2};
+    params.targetBlockFace = Direction::North;
+    params.hasTargetBlock = true;
+    onUseTickItem(world, stick, params, 10);
+    auto res = finishUsingItem(world, stick, params);
+    assert(res.outcome == InteractionOutcome::Pass);
+  }
+
+  // 3. MapItemSavedData + World map registry
+  {
+    World world;
+    world.loadChunk(0, 0);
+    for (int x = 0; x < 16; ++x) {
+      for (int z = 0; z < 16; ++z) {
+        world.setBlock(Pos{x, 63, z}, Blocks::GRASS_BLOCK.defaultState(), 18);
+      }
+    }
+    world.setBlock(Pos{4, 63, 4}, Blocks::WATER.defaultState(), 18);
+
+    MapItemSavedData data = MapItemSavedData::createFresh(
+        0.0, 0.0, 0, true, false, "minecraft:overworld");
+    assert(data.centerX == 0 && data.centerZ == 0);
+    const int mapId = world.allocateMapId(data);
+    assert(mapId == 0);
+    MapItemSavedData *stored = world.getMapData(mapId);
+    assert(stored != nullptr);
+    stored->sampleWorldColors(world, Pos{4, 64, 4}, 8);
+
+    // Grass (colorId=1 -> packed 4..7) at (2,2) -> img (66,66)
+    const std::uint8_t grassPacked = stored->colors[66 + 66 * 128];
+    assert((grassPacked >> 2) == 1);
+    // Water (colorId=12 -> packed 48..51) at (4,4) -> img (68,68)
+    const std::uint8_t waterPacked = stored->colors[68 + 68 * 128];
+    assert((waterPacked >> 2) == 12);
+
+    // Locked map ignores subsequent sampling
+    stored->locked = true;
+    world.setBlock(Pos{2, 63, 2}, Blocks::GOLD_BLOCK.defaultState(), 18);
+    stored->sampleWorldColors(world, Pos{4, 64, 4}, 8);
+    assert(stored->colors[66 + 66 * 128] == grassPacked);
+
+    MapItemSavedData custom;
+    custom.centerX = 128;
+    custom.centerZ = -128;
+    world.setMapData(5, custom);
+    assert(world.getMapData(5) != nullptr);
+    assert(world.getMapData(5)->centerX == 128);
+    assert(world.allocateMapId(custom) == 6);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -574,6 +705,7 @@ int main() {
   testItemUseOnAndInAir();
   testItemBehavioursDispatchTable();
   testItemStackPointerAndAirNormalization();
+  testStage1ComponentsNbtAndWorldMaps();
   std::cout << "item_tests passed\n";
   return 0;
 }

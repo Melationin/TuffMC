@@ -5,6 +5,7 @@
 #include "tuff/world/entity/mob_effects.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/level/engine_types.hpp"
 #include "tuff/core/nbt.hpp"
 #include <cstdint>
 #include <map>
@@ -45,12 +46,20 @@ struct ItemBehaviours {
                                            ItemStack &stack,
                                            const ItemUseParams &params,
                                            int useTicks);
-  // TODO: extend with FinishUsingItemFn / MineBlockFn as remaining vanilla
+  using OnUseTickFn = void (*)(World &world, const Item &item, ItemStack &stack,
+                               const ItemUseParams &params,
+                               int remainingUseTicks);
+  using FinishUsingFn = ItemUseResult (*)(World &world, const Item &item,
+                                          ItemStack &stack,
+                                          const ItemUseParams &params);
+  // TODO: extend with MineBlockFn as remaining vanilla
   // item subclasses are implemented.
   UseOnFn useOn = nullptr;
   UseFn use = nullptr;
   InteractLivingEntityFn interactLivingEntity = nullptr;
   ReleaseUsingFn releaseUsing = nullptr;
+  OnUseTickFn onUseTick = nullptr;
+  FinishUsingFn finishUsing = nullptr;
 };
 
 namespace detail {
@@ -222,6 +231,45 @@ struct ItemMetadata {
   std::uint16_t toolRuleCount = 0;
 };
 
+// 成书内容组件（对应 26.1 `WrittenBookContent`）。
+struct WrittenBookContent {
+  std::string title;
+  std::string author;
+  int generation = 0;
+  std::vector<std::string> pages;
+  bool resolved = false;
+  bool operator==(const WrittenBookContent &) const = default;
+};
+
+// 磁石指南针追踪目标组件（对应 26.1 `LodestoneTracker`）。
+struct LodestoneTracker {
+  struct GlobalPos {
+    std::string dimension;
+    Pos pos{};
+    bool operator==(const GlobalPos &) const = default;
+  };
+  std::optional<GlobalPos> target;
+  bool tracked = true;
+  bool operator==(const LodestoneTracker &) const = default;
+};
+
+// 烟火之星爆炸形态组件（对应 26.1 `FireworkExplosion`）。
+struct FireworkExplosionData {
+  std::uint8_t shape = 0;
+  std::vector<std::int32_t> colors;
+  std::vector<std::int32_t> fadeColors;
+  bool hasTrail = false;
+  bool hasTwinkle = false;
+  bool operator==(const FireworkExplosionData &) const = default;
+};
+
+// 烟花火箭组件（对应 26.1 `Fireworks`）。
+struct FireworksData {
+  std::uint8_t flightDuration = 1;
+  std::vector<FireworkExplosionData> explosions;
+  bool operator==(const FireworksData &) const = default;
+};
+
 // 单个 ItemStack 的可变组件数据（对应 26.1 DataComponents），用于表示附魔、耐久损耗、
 // 自定义名称、预设方块状态、容器内容及未显式建模的扩展 NBT 组件。
 struct ItemComponentData {
@@ -243,6 +291,13 @@ struct ItemComponentData {
   std::vector<ItemStack> containerItems;
   std::vector<ItemStack> bundleContents;
   std::vector<ItemStack> chargedProjectiles;
+  std::optional<int> mapId;
+  std::vector<std::string> writableBookPages;
+  std::optional<WrittenBookContent> writtenBookContent;
+  std::optional<std::string> instrumentId;
+  std::optional<LodestoneTracker> lodestoneTracker;
+  std::optional<FireworkExplosionData> fireworkExplosion;
+  std::optional<FireworksData> fireworks;
   std::map<std::string, nbt::Tag> extraComponents;
 
   bool empty() const noexcept {
@@ -252,7 +307,9 @@ struct ItemComponentData {
            potionId.empty() && !potionCustomColor &&
            potionCustomEffects.empty() && !potionCustomName && !dyedColor &&
            containerItems.empty() && bundleContents.empty() &&
-           chargedProjectiles.empty() && extraComponents.empty();
+           chargedProjectiles.empty() && !mapId && writableBookPages.empty() &&
+           !writtenBookContent && !instrumentId && !lodestoneTracker &&
+           !fireworkExplosion && !fireworks && extraComponents.empty();
   }
   bool operator==(const ItemComponentData &other) const;
 };
@@ -330,6 +387,10 @@ public:
                                      bool creative = false) const;
   ItemUseResult releaseUsing(World &world, ItemStack &stack,
                              const ItemUseParams &params, int useTicks) const;
+  void onUseTick(World &world, ItemStack &stack, const ItemUseParams &params,
+                 int remainingUseTicks) const;
+  ItemUseResult finishUsing(World &world, ItemStack &stack,
+                            const ItemUseParams &params) const;
 
 private:
   friend void detail::bindItemBehaviours(Item &item);
@@ -371,6 +432,14 @@ ItemStack withItemBlockState(ItemStack stack,
                              std::map<std::string, std::string> props);
 ItemStack withItemEnchantment(ItemStack stack, std::string enchantmentId,
                               int level);
+ItemStack withItemMapId(ItemStack stack, int mapId);
+ItemStack withItemWritableBook(ItemStack stack,
+                               std::vector<std::string> pages);
+ItemStack withItemWrittenBook(ItemStack stack, WrittenBookContent content);
+ItemStack withItemInstrument(ItemStack stack, std::string instrumentId);
+ItemStack withItemLodestoneTracker(ItemStack stack, LodestoneTracker tracker);
+ItemStack withItemFireworks(ItemStack stack, FireworksData fireworks);
+ItemStack withItemBundleContents(ItemStack stack, std::vector<ItemStack> items);
 ItemStack withItemComponents(ItemStack stack, ItemComponentData data);
 
 } // namespace tuff

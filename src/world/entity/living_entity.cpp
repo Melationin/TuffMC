@@ -5,6 +5,8 @@
 
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
 #include "tuff/world/loot/loot_table.hpp"
@@ -139,6 +141,36 @@ bool checkTotemDeathProtection(LivingEntity &self, World &world,
   return false;
 }
 
+bool damageBypassesShield(const DamageSource &source) {
+  if (source.bypassesArmor || source.bypassesInvulnerability || source.isFire ||
+      source.isFall || source.isFreezing || source.isLightning) {
+    return true;
+  }
+  switch (source.kind) {
+  case DamageKind::Fire:
+  case DamageKind::Lava:
+  case DamageKind::Anvil:
+  case DamageKind::FallingStalactite:
+  case DamageKind::Magic:
+  case DamageKind::Fall:
+  case DamageKind::Cramming:
+  case DamageKind::Drown:
+  case DamageKind::Freeze:
+  case DamageKind::Starve:
+  case DamageKind::Cactus:
+  case DamageKind::SweetBerryBush:
+  case DamageKind::EnderPearl:
+  case DamageKind::InWall:
+  case DamageKind::OutOfBorder:
+  case DamageKind::Wither:
+  case DamageKind::GenericKill:
+  case DamageKind::LightningBolt:
+    return true;
+  default:
+    return false;
+  }
+}
+
 } // namespace
 
 DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
@@ -264,6 +296,136 @@ void LivingEntity::onSyncedDataUpdated(std::uint8_t id) {
   if (id == kDataHealthId) {
     cachedHealth_ = entityData_.get<float>(kDataHealthId);
     syncSectionPushable();
+  } else if (id == kDataLivingFlagsId) {
+    cachedLivingFlags_ = entityData_.get<std::int8_t>(kDataLivingFlagsId);
+  }
+}
+
+void LivingEntity::setLivingFlag(std::int8_t flag, bool value) {
+  std::int8_t next = cachedLivingFlags_;
+  if (value)
+    next = static_cast<std::int8_t>(next | flag);
+  else
+    next = static_cast<std::int8_t>(next & ~flag);
+  cachedLivingFlags_ = next;
+  entityData_.set(kDataLivingFlagsId, next);
+}
+
+void LivingEntity::startUsingItem(EquipmentSlot hand, ItemStack stack,
+                                  int durationTicks) {
+  if (stack.empty() || isUsingItem())
+    return;
+  usedItemHand_ =
+      (hand == EquipmentSlot::OffHand) ? EquipmentSlot::OffHand : EquipmentSlot::MainHand;
+  useItem_ = std::move(stack);
+  useItemDuration_ = std::max(0, durationTicks);
+  useItemRemainingTicks_ = useItemDuration_;
+  hadItemInHandAtStart_ = !getItemBySlot(usedItemHand_).empty();
+  setLivingFlag(kLivingFlagIsUsing, true);
+  setLivingFlag(kLivingFlagOffHand, usedItemHand_ == EquipmentSlot::OffHand);
+}
+
+void LivingEntity::stopUsingItem() {
+  setLivingFlag(kLivingFlagIsUsing, false);
+  useItem_ = {};
+  useItemDuration_ = 0;
+  useItemRemainingTicks_ = 0;
+  hadItemInHandAtStart_ = false;
+}
+
+bool LivingEntity::isBlocking() const noexcept {
+  return isUsingItem() && useItem_.item() && useItem_.item()->blocksAttacks() &&
+         ticksUsingItem() >= 5;
+}
+
+void LivingEntity::startAutoSpinAttack(int ticks, float dmg, ItemStack weapon) {
+  autoSpinAttackTicks_ = std::max(0, ticks);
+  autoSpinAttackDmg_ = dmg;
+  autoSpinAttackItemStack_ = std::move(weapon);
+  setLivingFlag(kLivingFlagAutoSpinAttack, autoSpinAttackTicks_ > 0);
+}
+
+void LivingEntity::updatingUsingItem(World &world) {
+  if (!isUsingItem())
+    return;
+  if (hadItemInHandAtStart_) {
+    const ItemStack &inHand = getItemBySlot(usedItemHand_);
+    if (!inHand.isSameItem(useItem_)) {
+      stopUsingItem();
+      return;
+    }
+    useItem_ = inHand;
+  }
+
+  ItemUseParams params;
+  params.eyePos = eyePosition();
+  params.yaw = yaw;
+  params.pitch = pitch;
+  params.sneaking = isShiftKeyDown();
+  if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
+    params.player = sp;
+    params.creative = sp->creative;
+  }
+  if (useItem_.item() && useItem_.item()->behaviours().onUseTick) {
+    useItem_.item()->onUseTick(world, useItem_, params, useItemRemainingTicks_);
+  }
+
+  if (--useItemRemainingTicks_ <= 0) {
+    const bool useOnRelease =
+        useItem_.item() &&
+        useItem_.item()->behavior() == ItemBehaviorKind::Crossbow;
+    if (!useOnRelease) {
+      if (useItem_.item() && useItem_.item()->behaviours().finishUsing) {
+        (void)useItem_.item()->finishUsing(world, useItem_, params);
+        if (hadItemInHandAtStart_)
+          setItemSlot(usedItemHand_, useItem_);
+      }
+      stopUsingItem();
+    }
+  }
+}
+
+void LivingEntity::doAutoAttackOnTouch(World &world, LivingEntity &target) {
+  if (autoSpinAttackDmg_ > 0.0f) {
+    target.hurtServer(
+        world,
+        DamageSource::fromKind(isPlayer() ? DamageKind::PlayerAttack
+                                          : DamageKind::MobAttack,
+                               this, this),
+        autoSpinAttackDmg_);
+  }
+}
+
+void LivingEntity::checkAutoSpinAttack(World &world, const Aabb &oldBox,
+                                       const Aabb &currentBox) {
+  const Aabb minmax{
+      std::min(oldBox.minX, currentBox.minX),
+      std::min(oldBox.minY, currentBox.minY),
+      std::min(oldBox.minZ, currentBox.minZ),
+      std::max(oldBox.maxX, currentBox.maxX),
+      std::max(oldBox.maxY, currentBox.maxY),
+      std::max(oldBox.maxZ, currentBox.maxZ),
+  };
+  bool hitLiving = false;
+  for (Entity *ent : world.entitiesIn(minmax)) {
+    if (!ent || ent == this || ent->isRemoved() || !ent->isLiving())
+      continue;
+    auto *target = static_cast<LivingEntity *>(ent);
+    if (!target->isAlive())
+      continue;
+    doAutoAttackOnTouch(world, *target);
+    autoSpinAttackTicks_ = 0;
+    deltaMovement = deltaMovement * -0.2;
+    hitLiving = true;
+    break;
+  }
+  if (!hitLiving && horizontalCollision)
+    autoSpinAttackTicks_ = 0;
+
+  if (autoSpinAttackTicks_ <= 0) {
+    setLivingFlag(kLivingFlagAutoSpinAttack, false);
+    autoSpinAttackDmg_ = 0.0f;
+    autoSpinAttackItemStack_ = {};
   }
 }
 
@@ -742,6 +904,7 @@ void LivingEntity::stopSleeping() {
 
 void LivingEntity::tick(World &world) {
   baseTick(world);
+  updatingUsingItem(world);
   if (!isRemoved())
     aiStep(world);
 }
@@ -1144,6 +1307,7 @@ void LivingEntity::aiStep(World &world) {
   zza *= 0.98f;
   const Vec3 travelInput{static_cast<double>(xxa), static_cast<double>(yya),
                          static_cast<double>(zza)};
+  const Aabb beforeTravelBox = boundingBox();
   if (isPassenger()) {
     // Wait for vehicle positioning in World::tick.
   } else {
@@ -1151,6 +1315,10 @@ void LivingEntity::aiStep(World &world) {
   }
 
   applyEffectsFromBlocks(world);
+  if (autoSpinAttackTicks_ > 0) {
+    --autoSpinAttackTicks_;
+    checkAutoSpinAttack(world, beforeTravelBox, boundingBox());
+  }
   pushEntities(world);
   if (isSensitiveToWater()) {
     const Pos feet = blockPosition();
@@ -1473,7 +1641,85 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
   if (damage < 0.0f)
     damage = 0.0f;
 
-  const float blocked = applyItemBlocking(world, source, damage);
+  float blocked = applyItemBlocking(world, source, damage);
+  if (blocked <= 0.0f && isBlocking() && damage > 0.0f &&
+      !damageBypassesShield(source)) {
+    bool pierced = false;
+    if (source.isProjectile && source.directEntity) {
+      if (const auto *arrow =
+              dynamic_cast<const AbstractArrow *>(source.directEntity);
+          arrow && arrow->pierceLevel() > 0) {
+        pierced = true;
+      }
+    }
+    if (!pierced) {
+      std::optional<Vec3> srcPos = source.sourcePosition;
+      if (!srcPos && source.directEntity)
+        srcPos = source.directEntity->position;
+      else if (!srcPos && source.causingEntity)
+        srcPos = source.causingEntity->position;
+
+      bool inFrontArc = false;
+      if (srcPos.has_value()) {
+        const double dx = srcPos->x - position.x;
+        const double dz = srcPos->z - position.z;
+        const double horizLen = std::hypot(dx, dz);
+        if (horizLen > 1.0e-7) {
+          const double rad = static_cast<double>(yaw) * (kPi / 180.0);
+          const double lookX = -std::sin(rad);
+          const double lookZ = std::cos(rad);
+          const double dot = (dx / horizLen) * lookX + (dz / horizLen) * lookZ;
+          inFrontArc = (dot > 0.0);
+        }
+      }
+
+      if (inFrontArc) {
+        blocked = damage;
+        auto *sp = dynamic_cast<ServerPlayer *>(this);
+        const bool creative = sp ? sp->creative : false;
+        const int itemDmg = (damage >= 3.0f)
+                                ? (1 + static_cast<int>(std::floor(damage)))
+                                : 0;
+        bool broken = false;
+        if (itemDmg > 0) {
+          ItemStack shield = getItemBySlot(usedItemHand_);
+          if (!shield.empty()) {
+            broken = shield.hurtAndBreak(itemDmg, creative, &world.random);
+            setItemSlot(usedItemHand_, shield);
+            if (broken) {
+              stopUsingItem();
+            } else if (isUsingItem()) {
+              useItem_ = shield;
+            }
+          }
+        }
+        world.playSound(broken ? "minecraft:item.shield.break"
+                               : "minecraft:item.shield.block",
+                        SoundSource::Players, position, broken ? 0.8f : 1.0f,
+                        0.8f + world.random.nextFloat() * 0.4f);
+
+        if (!source.isProjectile && source.directEntity &&
+            source.directEntity->isLiving()) {
+          auto *attacker = static_cast<LivingEntity *>(source.directEntity);
+          attacker->knockback(world, 0.5, position.x - attacker->position.x,
+                              position.z - attacker->position.z);
+          const ItemStack &weapon =
+              attacker->getItemBySlot(EquipmentSlot::MainHand);
+          if (!weapon.empty() && weapon.item() &&
+              itemHasTag(*weapon.item(), "minecraft:axes").value_or(false)) {
+            if (sp)
+              sp->cooldowns.addCooldown("minecraft:shield", 100);
+            stopUsingItem();
+            if (!broken) {
+              world.playSound("minecraft:item.shield.break",
+                              SoundSource::Players, position, 0.8f,
+                              0.8f + world.random.nextFloat() * 0.4f);
+            }
+          }
+        }
+      }
+    }
+  }
   damage -= blocked;
   const bool wasBlocked = blocked > 0.0f;
 

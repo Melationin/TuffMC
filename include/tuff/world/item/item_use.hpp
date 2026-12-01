@@ -55,6 +55,10 @@ struct ItemUseParams {
   // 可选护甲快捷穿戴回调（供会话层交换 36..39 装备栏槽位）；为空且 player 非空时直接经 player->getItemBySlot/setItemSlot 交换。
   std::function<std::optional<ItemStack>(EquipSlotKind, const ItemStack &)>
       swapEquipment;
+  // 可选目标方块坐标与朝向（供 BrushItem::onUseTick 等持续使用行为读取玩家指向方块）。
+  Pos targetBlockPos{};
+  Direction targetBlockFace = Direction::Up;
+  bool hasTargetBlock = false;
 };
 
 // 物品交互执行结果：携带交互结果码、需通知客户端刷新的方块位置及新放置方块坐标。
@@ -115,6 +119,14 @@ ItemUseResult interactItemOnLivingEntity(World &world, ItemStack &stack,
 /// 涵盖 `BowItem`、`CrossbowItem` 与 `TridentItem`。
 ItemUseResult releaseUsingItem(World &world, ItemStack &stack,
                                const ItemUseParams &params, int useTicks);
+
+/// 评估对齐原版 26.1 的持续使用逐刻回调（`onUseTick`）。
+void onUseTickItem(World &world, ItemStack &stack, const ItemUseParams &params,
+                   int remainingUseTicks);
+
+/// 评估对齐原版 26.1 的持续使用完成回调（`finishUsingItem`）。
+ItemUseResult finishUsingItem(World &world, ItemStack &stack,
+                              const ItemUseParams &params);
 
 /// 应用即时或蓄力完成后的食物消耗效果（更新 `FoodData` 并处理 `use_remainder` 返还容器）。
 InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,

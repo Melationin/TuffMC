@@ -41,7 +41,7 @@ public:
 
 protected:
   void updateRotation();
-  bool canHitEntity(const Entity &target) const;
+  virtual bool canHitEntity(const Entity &target) const;
   virtual void onHitBlock(World &world, const BlockHitResult &hit);
   virtual void onHitEntity(World &world, const EntityHitResult &hit);
 
@@ -94,6 +94,8 @@ public:
   void setBaseDamage(double damage) { baseDamage_ = damage; }
   int life() const noexcept { return life_; }
   void setLife(int value) noexcept { life_ = value; }
+  int inGroundTime() const noexcept { return inGroundTime_; }
+  void playerTouch(World &world, ServerPlayer &player) override;
   std::optional<Pos> inBlockPos() const noexcept { return inBlockPos_; }
   void setFiredFromWeapon(ItemStack weapon) {
     firedFromWeapon_ = std::move(weapon);
@@ -108,6 +110,8 @@ public:
 protected:
   void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
+  virtual bool tryPickup(ServerPlayer &player);
+  virtual bool shouldDespawnOnLife() const { return true; }
   void doKnockback(World &world, LivingEntity &mob,
                    const DamageSource &damageSource);
   virtual void doPostHurtEffects(World &world, LivingEntity &target) {
@@ -162,24 +166,37 @@ public:
   int duration = 200;
 };
 
-/// 投掷出的三叉戟（`minecraft:trident`），保留忠诚等级与附魔光效标志，并覆写水中阻力以在水中畅行。
+/// 投掷出的三叉戟（`minecraft:trident`），保留忠诚等级与附魔光效标志，并覆写水中阻力以在水中畅行；
+/// 支持忠诚回返、引雷落雷及持久化状态保存。
 class ThrownTrident final : public AbstractArrow {
 public:
   static constexpr std::uint8_t kDataLoyaltyId = 11;
   static constexpr std::uint8_t kDataFoilId = 12;
 
   ThrownTrident();
+  void tick(World &world) override;
   void syncDataFields() override;
+  void playerTouch(World &world, ServerPlayer &player) override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+  bool dealtDamage() const noexcept { return dealtDamage_; }
+  void setDealtDamage(bool value) noexcept { dealtDamage_ = value; }
 
   std::uint8_t loyalty = 0;
   bool foil = false;
+  int clientSideReturnTridentTickCount = 0;
 
 protected:
   double waterInertia() const override { return 0.99; }
+  bool canHitEntity(const Entity &target) const override;
+  bool shouldDespawnOnLife() const override;
+  bool tryPickup(ServerPlayer &player) override;
   void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
 
 private:
+  void tryTriggerChanneling(World &world, Pos targetPos, bool isLightningRodBlock);
   bool dealtDamage_ = false;
 };
 
@@ -263,6 +280,123 @@ private:
   void explodeAt(World &world, Vec3 pos);
   /// 生成后的不可偏转保护刻数（原版默认 5 刻），防止发射瞬间被玩家自身攻击判定反弹。
   int noDeflectTicks_ = 5;
+};
+
+/// 闪电束（`minecraft:lightning_bolt`），对齐 26.1 `LightningBolt`：
+/// 首刻发出雷声/撞击声与游戏事件、生成火焰、充能避雷针与清除铜块氧化层，并对范围内实体造成雷击伤害与引燃。
+class LightningBolt final : public Entity {
+public:
+  LightningBolt();
+  void tick(World &world) override;
+  bool hurtServer(World &world, const DamageSource &source,
+                  float damage) override;
+  bool canSerialize() const override { return false; }
+
+  void setVisualOnly(bool value) noexcept { visualOnly = value; }
+  void setCause(ServerPlayer *player) noexcept { cause = player; }
+
+  int life = 2;
+  std::int64_t seed = 0;
+  int flashes = 1;
+  bool visualOnly = false;
+  ServerPlayer *cause = nullptr;
+  int blocksSetOnFire = 0;
+
+private:
+  void spawnFire(World &world, int additionalSources);
+  void powerLightningRod(World &world);
+  void clearCopperOnLightningStrike(World &world, Pos struckPos);
+};
+
+/// 钓鱼浮标（`minecraft:fishing_bobber`），对齐 26.1 `FishingHook`：
+/// 维护飞行/钩中实体/漂浮咬钩状态机，支持开阔水域判定、诱饵与海之眷顾、收杆拉拽与战利品表垂钓。
+class FishingHook final : public Projectile {
+public:
+  enum class State : std::uint8_t {
+    Flying = 0,
+    HookedInEntity = 1,
+    Bobbing = 2,
+  };
+
+  static constexpr std::uint8_t kDataHookedEntityId = 8;
+  static constexpr std::uint8_t kDataBitingId = 9;
+
+  FishingHook();
+  FishingHook(World &world, ServerPlayer &player, int luck = 0,
+              int lureSpeed = 0);
+
+  void tick(World &world) override;
+  void syncDataFields() override;
+  bool canSerialize() const override { return false; }
+  bool canUsePortal(bool allowVehicles = false) const override {
+    (void)allowVehicles;
+    return false;
+  }
+
+  int retrieve(World &world, ItemStack &rodStack);
+  bool isOpenWaterFishing() const noexcept { return openWater_; }
+
+  State currentState = State::Flying;
+  int luck = 0;
+  int lureSpeed = 0;
+  int nibble = 0;
+  int timeUntilLured = 0;
+  int timeUntilHooked = 0;
+  int life = 0;
+  std::optional<int> hookedInEntityId;
+  bool biting = false;
+
+protected:
+  bool canHitEntity(const Entity &target) const override;
+  void onHitBlock(World &world, const BlockHitResult &hit) override;
+  void onHitEntity(World &world, const EntityHitResult &hit) override;
+
+private:
+  bool shouldStopFishing(World &world, ServerPlayer &owner);
+  void catchingFish(World &world, Pos blockPos);
+  bool calculateOpenWater(const World &world, Pos blockPos) const;
+  void clearOwnerHook(World &world);
+
+  float fishAngle_ = 0.0f;
+  int outOfWaterTime_ = 0;
+  bool openWater_ = true;
+};
+
+/// 烟花火箭实体（`minecraft:firework_rocket`），对齐 26.1 `FireworkRocketEntity`：
+/// 支持附着滑翔玩家推进与自由飞行、碰撞/定时引爆及烟火之星范围伤害。
+class FireworkRocketEntity final : public Projectile {
+public:
+  static constexpr std::uint8_t kDataFireworksItemId = 8;
+  static constexpr std::uint8_t kDataAttachedToTargetId = 9;
+  static constexpr std::uint8_t kDataShotAtAngleId = 10;
+
+  FireworkRocketEntity();
+  FireworkRocketEntity(World &world, Vec3 pos, ItemStack stack);
+  FireworkRocketEntity(World &world, Vec3 pos, ItemStack stack,
+                       const Entity *owner, bool shotAtAngleValue = false);
+  FireworkRocketEntity(World &world, ItemStack stack, LivingEntity &attached);
+
+  void tick(World &world) override;
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  void explode(World &world);
+  void markLaunchSoundPlayed() noexcept { launchSoundPlayed_ = true; }
+
+  ItemStack item;
+  int life = 0;
+  int lifetime = 0;
+  std::optional<int> attachedToEntityId;
+  bool shotAtAngle = false;
+
+protected:
+  void onHitBlock(World &world, const BlockHitResult &hit) override;
+  void onHitEntity(World &world, const EntityHitResult &hit) override;
+
+private:
+  void initFromStack(World &world, const ItemStack &stack);
+  void dealExplosionDamage(World &world);
+  bool launchSoundPlayed_ = false;
 };
 
 } // namespace tuff

@@ -681,10 +681,10 @@
                 "nameZh": "部分实现实体：营火、蜂巢、置物架与可疑方块",
                 "nameEn": "Partial Entities: Campfire, Beehive, Shelf & Brushable",
                 "status": "incomplete",
-                "summaryZh": "Campfire、Beehive、Shelf 与 BrushableBlock 已有具象结构体与 NBT 往返，但核心玩法未补齐：营火缺烹饪配方循环、蜂巢缺蜜蜂进出、置物架缺通电整排交换、可疑沙/砂砾缺刷子 brush() 交互，且多数实体缺 buildUpdateTag 客户端同步。",
-                "summaryEn": "Campfire, Beehive, Shelf, and BrushableBlock have concrete structs and NBT persistence, but lack key gameplay loops: campfire cooking recipes, beehive bee entry/exit, shelf powered row-swap, brushable BrushItem.useOn brushing, and buildUpdateTag sync on most BEs.",
-                "evidenceZh": "storage_entities.cpp 中均标注对应 TODO（如 CampfireCookingRecipe、BrushItem.useOn、SHELF_MULTI_SWAP）。",
-                "evidenceEn": "Explicitly marked TODO in storage_entities.cpp (CampfireCookingRecipe, BrushItem.useOn, powered shelf swap, and buildUpdateTag sync).",
+                "summaryZh": "Campfire、Beehive、Shelf 与 BrushableBlock 已有具象结构体与 NBT 往返；BrushableBlock 刷子考古刷扫与复位刻已补全，但营火烹饪循环、蜂巢蜜蜂进出、置物架通电整排交换及部分 buildUpdateTag 同步仍待补齐。",
+                "summaryEn": "Campfire, Beehive, Shelf, and BrushableBlock have concrete structs and NBT persistence; BrushableBlock archaeology brushing and reset ticks are implemented, while campfire cooking loop, beehive bee entry/exit, shelf powered row-swap, and some buildUpdateTag syncs remain pending.",
+                "evidenceZh": "BrushableBlockEntity::brush 已在 storage_entities.cpp 实现并由 item_behaviors_tests 覆盖；营火/蜂巢/置物架对应 TODO 仍保留在 storage_entities.cpp。",
+                "evidenceEn": "BrushableBlockEntity::brush is implemented in storage_entities.cpp and covered in item_behaviors_tests; campfire/beehive/shelf TODOs remain in storage_entities.cpp.",
                 "codeRefs": [
                   "src/world/block/entity/storage_entities.cpp",
                   "tests/storage_block_entities_tests.cpp",
@@ -2690,8 +2690,8 @@
             "id": "mechanics.items_and_progression",
             "nameZh": "物品、数据组件、战利品、配方、附魔与药水",
             "nameEn": "Items, Components, Loot, Recipes, Enchants & Potions",
-            "summaryZh": "1,506 种物品、207 标签、1,326 战利品表、配方、43 附魔、46 药水与高级物品交互缺口。",
-            "summaryEn": "1,506 items, 207 tags, 1,326 loot tables, recipes, 43 enchantments, 46 potions, and advanced item gaps.",
+            "summaryZh": "全量 1,506 物品与 207 标签、22 项核心数据组件 NBT/线协议编解码、全量 21 类 1,515 份配方、附魔/药水/战利品表，以及盾/钓竿/鞘翅/收纳袋/成书/激流/考古/地图/磁石指南针等高级持续使用与特殊物品。",
+            "summaryEn": "All 1,506 items & 207 tags, 22 DataComponent NBT/wire codecs, all 21 recipe types (1,515 recipes), enchantments/potions/loot tables, plus advanced continuous-use & special items (shield, fishing rod, elytra, bundle, books, riptide/loyalty/channeling, archaeology brush, goat horn, maps, lodestone compass).",
             "children": [
               {
                 "id": "mechanics.items_and_progression.registry_tags_components",
@@ -2810,30 +2810,34 @@
                 "id": "mechanics.items_and_progression.advanced_item_mechanics",
                 "nameZh": "高级持续使用与特殊物品（盾/钓竿/鞘翅/收纳袋/成书/激流）",
                 "nameEn": "Advanced Items (Shield/FishingRod/Elytra/Bundle/Books/Riptide)",
-                "status": "incomplete",
-                "summaryZh": "尚缺盾牌格挡、钓鱼竿浮漂、鞘翅烟花推进、收纳袋槽位交互、书与笔/成书编辑、三叉戟激流/忠诚/引雷、望远镜、刷子考古、山羊角及地图/磁石指南针。",
-                "summaryEn": "Missing Shield blocking, FishingRod bobber, Elytra firework boost, Bundle slot mechanics, Writable/Written books, Trident Riptide/Loyalty/Channeling, Spyglass, Brush, GoatHorn, and maps/lodestone.",
-                "evidenceZh": "item_use.cpp:1647,1650,1965、item_wire_codec.cpp:492 与 ITEM_TODO.md:25-31 明确标为 TODO。",
-                "evidenceEn": "Explicitly marked TODO in item_use.cpp:1647,1650,1965, item_wire_codec.cpp:492, and ITEM_TODO.md:25-31.",
+                "status": "done",
+                "summaryZh": "完整实现盾牌格挡与斧头破盾冷却、钓鱼竿与 FishingHook 浮漂状态机/战利品拉取、鞘翅滑翔与烟花火箭推进/爆炸、收纳袋有理权重槽位交互与协议选定、书与笔/成书编辑签署、三叉戟激流/忠诚回飞/引雷闪电、望远镜、刷子考古（BrushableBlockEntity::brush）、8 种山羊角、地图采样与 map_item_data 同步及磁石指南针跟踪，并补齐 8 项 26.1 DataComponent 的 NBT 与协议 775 线编解码。",
+                "summaryEn": "Implements Shield blocking & axe disable cooldown, FishingRod & FishingHook bobber/loot/pull mechanics, Elytra gliding & FireworkRocket boost/explosion, Bundle rational-weight slot interaction & selection packet, Writable/Written Book editing & signing, Trident Riptide/Loyalty/Channeling & LightningBolt, Spyglass, Brush archaeology (BrushableBlockEntity::brush), all 8 Goat Horns, Map color sampling & map_item_data sync, Lodestone Compass tracking, plus NBT and Protocol 775 wire codecs for all 8 DataComponents.",
+                "evidenceZh": "由 item_combat_use.cpp、item_special_use.cpp、bundle.cpp、map_data.cpp、projectile.cpp、living_entity.cpp、storage_entities.cpp、item_wire_codec.cpp 与 session/container_menu 实现，经 item_behaviors_tests（456 项断言）、player_protocol_tests、wire_tests、item_tests 与 living_entity_tests 验证。",
+                "evidenceEn": "Implemented across item_combat_use.cpp, item_special_use.cpp, bundle.cpp, map_data.cpp, projectile.cpp, living_entity.cpp, storage_entities.cpp, item_wire_codec.cpp, and session/container_menu; verified by item_behaviors_tests (456 assertions), player_protocol_tests, wire_tests, item_tests, and living_entity_tests.",
                 "codeRefs": [
-                  "src/world/item/item_use.cpp",
+                  "src/world/item/item_combat_use.cpp",
+                  "src/world/item/item_special_use.cpp",
+                  "src/world/item/bundle.cpp",
                   "src/world/item/item_wire_codec.cpp",
-                  "ITEM_TODO.md",
-                  "docs/compatibility.md"
+                  "src/world/level/map_data.cpp",
+                  "src/world/entity/projectile/projectile.cpp",
+                  "tests/item_behaviors_tests.cpp",
+                  "tests/player_protocol_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 5,
+              "done": 6,
               "untested": 0,
-              "incomplete": 1,
+              "incomplete": 0,
               "total": 6
             }
           },
@@ -2969,18 +2973,18 @@
         ],
         "status": "incomplete",
         "counts": {
-          "done": 31,
+          "done": 32,
           "untested": 1,
-          "incomplete": 5,
+          "incomplete": 4,
           "total": 37
         }
       }
     ],
     "status": "incomplete",
     "counts": {
-      "done": 89,
+      "done": 90,
       "untested": 4,
-      "incomplete": 17,
+      "incomplete": 16,
       "total": 110
     }
   },

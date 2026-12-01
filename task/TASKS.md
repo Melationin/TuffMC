@@ -359,3 +359,29 @@
   - 确认 `include/tuff/commands/` 与 `src/commands/` 零 `#include "tuff/network/` 引用。
 - 明确没做：
   - 依赖尚未实现子系统的命令（`/scoreboard`、`/team`、`/data`、`/function`、`/schedule`、`/advancement`、`/datapack`、`/worldborder`、`/locate`、`/place`、`/item`、`/title`、`/tellraw`、`/spreadplayers`）按约定暂不实现；`/clear` 对 `Session` 41 格全背包清理保留明确 `// TODO`；未运行真实 26.1 JVM 服务端逐刻差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」。
+
+---
+
+### 2026-12-01 — 高级持续使用与特殊物品（盾/钓竿/鞘翅/收纳袋/成书/激流/望远镜/刷子/山羊角/地图/磁石指南针）
+
+- 范围：
+  1. 补齐 8 项 26.1 `DataComponents` 的类型化存储、NBT 与协议 775 线编解码：`map_id`（46）、`bundle_contents`（50，清零 `item_wire_codec.cpp:492` TODO）、`writable_book_content`（54）、`written_book_content`（55）、`instrument`（61）、`lodestone_tracker`（67）、`firework_explosion`（68）、`fireworks`（69），并在 `LivingEntity` 上接入持续使用状态机、`isBlocking()`（5 tick 延迟）与 `autoSpinAttack`。
+  2. 实现战斗/弹射物/滑翔高级物品：盾牌格挡与 `#minecraft:axes` 100 tick 破盾冷却；三叉戟激流（水/雨检查、旋转冲刺与碰撞伤害）、忠诚（无物理回飞与拾取/掉落）、引雷（雷暴天气与避雷针召唤 `LightningBolt`）；`FishingHook` 浮漂状态机（上钩拉拽实体、`nibble` 咬钩滚动 `minecraft:gameplay/fishing` 战利品表与经验球）；`FireworkRocketEntity` 自由飞行与附着鞘翅滑翔推进/爆炸伤害，及 `ServerPlayer` 滑翔耐久与 `GameEventId::ElytraGlide`。
+  3. 实现特殊工具、容器与协议交互：`SpyglassItem` 持续使用、`GoatHorn` 全 8 种山羊角（`GameEventId::InstrumentPlay` 与 140 tick 冷却）、`BrushItem` + `BrushableBlockEntity::brush` / `checkReset` 考古刷扫（清零 `storage_entities.cpp:2052` TODO）、`BundleItem` 1/64 有理权重与 `bundle_item_selected` + 容器槽位点击交互、`WritableBookItem`/`WrittenBookItem` + `open_book`/`edit_book` 协议包、`MapItemSavedData` 地表色彩采样 + `map_item_data` 同步、以及 `CompassItem` 磁石锁定与失效清理。
+- 源码依据（只读 26.1 Java 源码）：
+  - `core/component/DataComponents.java`、`world/item/component/{BundleContents,WritableBookContent,WrittenBookContent,InstrumentComponent,LodestoneTracker,FireworkExplosion,Fireworks,BlocksAttacks}.java`
+  - `world/item/{ShieldItem,TridentItem,FishingRodItem,FireworkRocketItem,SpyglassItem,InstrumentItem,Instruments,BrushItem,BundleItem,WritableBookItem,WrittenBookItem,EmptyMapItem,MapItem,CompassItem}.java`
+  - `world/entity/{LivingEntity,LightningBolt,projectile/ThrownTrident,projectile/FishingHook,projectile/FireworkRocketEntity}.java`
+  - `world/level/block/entity/BrushableBlockEntity.java`、`world/level/saveddata/maps/MapItemSavedData.java`
+  - `network/protocol/game/{ServerboundSelectBundleItemPacket,ServerboundEditBookPacket,ClientboundOpenBookPacket,ClientboundMapItemDataPacket}.java`
+- 关键改动：
+  - `include/tuff/world/item/{item,item_use,bundle,item_combat_use,item_special_use}.hpp`、`src/world/item/{items,item_nbt_codec,item_wire_codec,item_use,bundle,item_combat_use,item_special_use}.cpp`
+  - `include/tuff/world/level/{map_data,world}.hpp`、`src/world/level/{map_data,chunk_storage}.cpp`
+  - `include/tuff/world/entity/{living_entity,player,projectile/projectile}.hpp`、`src/world/entity/{living_entity,player,entity_codec_general,projectile/projectile}.cpp`
+  - `include/tuff/world/block/entity/storage_entities.hpp`、`src/world/block/entity/storage_entities.cpp`
+  - `include/tuff/network/{wire,session}.hpp`、`src/network/{wire,session,session_world_interaction,container_menu/container_menu}.cpp`、`CMakeLists.txt`
+  - 测试与文档：`tests/{item_behaviors_tests,player_protocol_tests,wire_tests,item_tests,living_entity_tests}.cpp`、`docs/progress-tree.json`（已完成 89 → 90 / 110，`mechanics.items_and_progression` 6/6 全绿）、`ITEM_TODO.md`、`README.md`、`docs/compatibility.md`
+- 构建与验证：
+  - `cmake --build build --parallel`：0 错误。
+  - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**（`item_behaviors` 456 项断言、`player_protocol`、`wire`、`item`、`living_entity` 全绿）。
+- 明确没做：`DebugStickItem`、`KnowledgeBookItem`、`PlayerHead` 在线档案解析、`OminousBottle`/`TippedArrow` 及地图磁盘 `data/map_<id>.dat` 持久化仍保留后续空间；未运行真实 26.1 JVM 服务端逐刻差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」。

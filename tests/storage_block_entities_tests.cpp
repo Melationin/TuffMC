@@ -1491,7 +1491,7 @@ void testBrushableBehaviour() {
     }
   }
 
-  // --- 刷子交互：item_use 未就绪，必须返回 false（不用简化实现冒充完成） ---
+  // --- 刷子交互：已接入 BrushableBlockEntity::brush 考古刷扫，非刷子物品仍返回 false ---
   {
     World world;
     world.loadChunk(0, 0);
@@ -1501,8 +1501,11 @@ void testBrushableBehaviour() {
     assert(held.item() && held.item()->behavior() == ItemBehaviorKind::Brush);
     BlockUseContext ctx;
     ctx.heldItem = &held;
-    assert(!world.getBlock(pos).block().useItemOn(world, pos,
-                                                  world.getBlock(pos), ctx));
+    ctx.clickedFace = Direction::Up;
+    assert(world.getBlock(pos).block().useItemOn(world, pos,
+                                                 world.getBlock(pos), ctx));
+    auto be = brushableEntityAt(world, pos);
+    assert(be && be->brushCount == 1);
     // 非刷子物品同样不处理。
     ItemStack stone = itemStack("minecraft:stone", 1);
     BlockUseContext ctx2;

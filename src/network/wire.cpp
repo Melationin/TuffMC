@@ -584,14 +584,18 @@ Registry::Registry(const std::filesystem::path &dir) {
         const auto t2 = regLine.find('\t', t1 + 1);
         if (t2 == std::string::npos)
           continue;
-        if (std::string_view(regLine).substr(0, t1) != "minecraft:enchantment")
-          continue;
-        const int enchId =
+        const std::string_view regKind = std::string_view(regLine).substr(0, t1);
+        const int entryId =
             std::stoi(regLine.substr(t1 + 1, t2 - t1 - 1));
-        const std::string enchName = regLine.substr(t2 + 1);
-        if (enchId >= 0 && !enchName.empty()) {
-          enchantments_.emplace(enchName, enchId);
-          enchantmentNames_.emplace(enchId, enchName);
+        const std::string entryName = regLine.substr(t2 + 1);
+        if (entryId < 0 || entryName.empty())
+          continue;
+        if (regKind == "minecraft:enchantment") {
+          enchantments_.emplace(entryName, entryId);
+          enchantmentNames_.emplace(entryId, entryName);
+        } else if (regKind == "minecraft:instrument") {
+          instruments_.emplace(entryName, entryId);
+          instrumentNames_.emplace(entryId, entryName);
         }
       }
     }
@@ -674,6 +678,23 @@ int Registry::enchantmentId(std::string_view name) const {
 std::string Registry::enchantmentName(int id) const {
   auto i = enchantmentNames_.find(id);
   return i == enchantmentNames_.end() ? std::string{} : i->second;
+}
+int Registry::instrumentId(std::string_view name) const {
+  if (name.empty())
+    return -1;
+  auto i = instruments_.find(name);
+  if (i != instruments_.end())
+    return i->second;
+  if (name.find(':') == std::string_view::npos) {
+    auto j = instruments_.find("minecraft:" + std::string(name));
+    if (j != instruments_.end())
+      return j->second;
+  }
+  return -1;
+}
+std::string Registry::instrumentName(int id) const {
+  auto i = instrumentNames_.find(id);
+  return i == instrumentNames_.end() ? std::string{} : i->second;
 }
 int Registry::soundEventId(std::string_view name) const {
   if (name.empty())

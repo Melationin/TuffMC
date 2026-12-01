@@ -393,6 +393,80 @@ void testHasLineOfSightFastPathParity() {
   }
 }
 
+void testContinuousUseBlockingAndAutoSpinAttack() {
+  World world(-64, 320);
+  setupFloor(world, Blocks::STONE.defaultState(), -8, 8, 63, -8, 8);
+
+  auto player =
+      std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Shielder");
+  assert(!player->fishingHookId.has_value());
+  player->fishingHookId = 99;
+  assert(player->fishingHookId == 99);
+  world.addEntity(player);
+
+  // Shield blocking requires >= 5 ticks of continuous use.
+  const ItemStack shield = itemStack(Items::SHIELD, 1);
+  player->setItemSlot(EquipmentSlot::OffHand, shield);
+  player->startUsingItem(EquipmentSlot::OffHand, shield, 72000);
+  assert(player->isUsingItem());
+  assert(player->isUsingOffHand());
+  assert(player->usedItemHand() == EquipmentSlot::OffHand);
+  assert(player->useItem().is(Items::SHIELD));
+  assert(player->useItemRemainingTicks() == 72000);
+  assert(player->ticksUsingItem() == 0);
+  assert(!player->isBlocking());
+  assert((player->entityData().get<std::int8_t>(LivingEntity::kDataLivingFlagsId) &
+          (LivingEntity::kLivingFlagIsUsing | LivingEntity::kLivingFlagOffHand)) ==
+         (LivingEntity::kLivingFlagIsUsing | LivingEntity::kLivingFlagOffHand));
+
+  for (int i = 0; i < 4; ++i)
+    world.tick();
+  assert(player->ticksUsingItem() == 4);
+  assert(!player->isBlocking());
+
+  world.tick();
+  assert(player->ticksUsingItem() == 5);
+  assert(player->useItemRemainingTicks() == 71995);
+  assert(player->isBlocking());
+
+  player->stopUsingItem();
+  assert(!player->isUsingItem());
+  assert(!player->isUsingOffHand());
+  assert(!player->isBlocking());
+  assert(player->useItemRemainingTicks() == 0);
+  assert((player->entityData().get<std::int8_t>(LivingEntity::kDataLivingFlagsId) &
+          LivingEntity::kLivingFlagIsUsing) == 0);
+
+  // Finite-duration item auto-completes and stops when remaining hits 0.
+  player->startUsingItem(EquipmentSlot::MainHand, itemStack(Items::APPLE, 1), 3);
+  assert(!player->isUsingOffHand());
+  world.tick();
+  world.tick();
+  assert(player->isUsingItem());
+  assert(player->useItemRemainingTicks() == 1);
+  world.tick();
+  assert(!player->isUsingItem());
+
+  // AutoSpinAttack advances ticks, syncs flag, and hits intersecting LivingEntity.
+  auto target = std::make_shared<LivingEntity>("minecraft:armor_stand");
+  target->setPos({1.2, 64.0, 0.5});
+  target->setHealth(20.0f);
+  world.addEntity(target);
+
+  player->setPos({0.5, 64.0, 0.5});
+  player->deltaMovement = {0.8, 0.0, 0.0};
+  player->startAutoSpinAttack(10, 8.0f, itemStack(Items::TRIDENT, 1));
+  assert(player->isAutoSpinAttack());
+  assert(player->autoSpinAttackTicks() == 10);
+  assert((player->entityData().get<std::int8_t>(LivingEntity::kDataLivingFlagsId) &
+          LivingEntity::kLivingFlagAutoSpinAttack) != 0);
+
+  world.tick();
+  assert(!player->isAutoSpinAttack());
+  assert(player->autoSpinAttackTicks() == 0);
+  assert(target->health() == 12.0f);
+}
+
 } // namespace
 
 int main() {
@@ -403,5 +477,6 @@ int main() {
   testArmorStandAndStonePressurePlate();
   testIsInWallAndSuffocation();
   testHasLineOfSightFastPathParity();
+  testContinuousUseBlockingAndAutoSpinAttack();
   return 0;
 }

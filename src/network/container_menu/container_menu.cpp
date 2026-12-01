@@ -1,5 +1,6 @@
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
+#include "tuff/world/item/bundle.hpp"
 #include "tuff/world/item/item_wire_codec.hpp"
 
 #include <algorithm>
@@ -230,6 +231,7 @@ void Session::closeOpenContainer(bool sendPacket) {
     }
   }
   openContainer_.reset();
+  bundleSelectedItems_.clear();
   if (wasEnchantmentMenu) {
     for (ItemStack &s : returnedEnchantSlots) {
       if (!s.empty())
@@ -355,6 +357,7 @@ void Session::containerClose(Reader &in) {
   if (openContainer_ && cid == openContainer_->containerId) {
     closeOpenContainer(false);
   } else if (cid == 0 && !openContainer_) {
+    bundleSelectedItems_.clear();
     closePlayerInventoryMenu();
   }
 }
@@ -586,6 +589,26 @@ void Session::handleMenuPickupClick(MenuClickContext &ctx, int slotNum,
     return;
   }
   ItemStack slotStack = getMenuSlot(ctx, slotNum);
+  if ((buttonNum == 0 || buttonNum == 1) &&
+      (isBundleItem(carriedItem_) || isBundleItem(slotStack))) {
+    const auto selIt = bundleSelectedItems_.find(slotNum);
+    const int selectedIdx =
+        (selIt != bundleSelectedItems_.end()) ? selIt->second : -1;
+    ItemStack carriedBefore = carriedItem_;
+    ItemStack slotBefore = slotStack;
+    if (bundleHandleSlotClick(carriedItem_, slotStack, buttonNum == 1,
+                              selectedIdx)) {
+      if (slotBefore.empty() && !slotStack.empty() &&
+          !canPlaceInMenuSlot(ctx, slotNum, slotStack)) {
+        carriedItem_ = std::move(carriedBefore);
+        return;
+      }
+      setMenuSlot(ctx, slotNum, slotStack);
+      if (buttonNum == 1)
+        bundleSelectedItems_.erase(slotNum);
+      return;
+    }
+  }
   if (buttonNum == 0) {
     if (carriedItem_.empty()) {
       if (!slotStack.empty()) {

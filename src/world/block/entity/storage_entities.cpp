@@ -1,12 +1,19 @@
 #include "tuff/world/block/entity/storage_entities.hpp"
 
 #include "tuff/core/codec.hpp"
+#include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/redstone.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/loot/loot_context.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 #include "storage_entities_detail.hpp"
 
 #include <algorithm>
@@ -435,6 +442,10 @@ bool LecternBlockEntity::hasBook() const {
   if (book.empty())
     return false;
   if (book.components) {
+    if (book.components->writtenBookContent ||
+        !book.components->writableBookPages.empty()) {
+      return true;
+    }
     const auto &extra = book.components->extraComponents;
     if (extra.contains("minecraft:written_book_content") ||
         extra.contains("minecraft:writable_book_content")) {
@@ -448,6 +459,10 @@ int LecternBlockEntity::pageCountOf(const ItemStack &stack) {
   // `getPageCount`：优先 `written_book_content.pages.size()`，否则 `writable_book_content`。
   if (stack.empty() || !stack.components)
     return 0;
+  if (stack.components->writtenBookContent)
+    return static_cast<int>(stack.components->writtenBookContent->pages.size());
+  if (!stack.components->writableBookPages.empty())
+    return static_cast<int>(stack.components->writableBookPages.size());
   const auto &extra = stack.components->extraComponents;
   for (std::string_view key :
        {"minecraft:written_book_content", "minecraft:writable_book_content"}) {
@@ -644,6 +659,14 @@ int ChiseledBookShelfBlockEntity::occupiedCount() const {
   return count;
 }
 
+int BrushableBlockEntity::completionState() const noexcept {
+  if (brushCount == 0)
+    return 0;
+  if (brushCount < 3)
+    return 1;
+  return brushCount < 6 ? 2 : 3;
+}
+
 bool BrushableBlockEntity::tryLoadLootTable(const nbt::Tag &in) {
   lootTable.reset();
   lootTableSeed = 0;
@@ -663,6 +686,135 @@ bool BrushableBlockEntity::trySaveLootTable(nbt::Tag &out) const {
     nbt_util::putTag(out, "LootTableSeed",
                      nbt_util::intTag(4, lootTableSeed));
   return true;
+}
+
+bool BrushableBlockEntity::brush(World &world, Pos pos, ServerPlayer &player,
+                                 Direction hitDir, ItemStack &brushStack) {
+  return brush(world, pos, &player, hitDir, brushStack);
+}
+
+bool BrushableBlockEntity::brush(World &world, Pos pos, ServerPlayer *player,
+                                 Direction hitDir,
+                                 const ItemStack &brushStack) {
+  if (!hitDirection)
+    hitDirection = hitDir;
+  const std::int64_t gameTime = world.gameTime();
+  brushCountResetsAtTick = gameTime + 40;
+  if (gameTime < coolDownEndsAtTick)
+    return false;
+  coolDownEndsAtTick = gameTime + 10;
+
+  if (lootTable && !lootTable->empty() && item.empty()) {
+    const std::string tableId = *lootTable;
+    const std::int64_t seed = lootTableSeed;
+    lootTable.reset();
+    lootTableSeed = 0;
+    if (const LootTable *table = world.lootTables().find(tableId)) {
+      LootParams params;
+      params.world = &world;
+      params.origin = Vec3{static_cast<double>(pos.x) + 0.5,
+                           static_cast<double>(pos.y) + 0.5,
+                           static_cast<double>(pos.z) + 0.5};
+      params.thisEntity = player;
+      params.tool = &brushStack;
+      if (player) {
+        params.luck = static_cast<float>(
+            player->attributes().getValue(AttributeId::Luck));
+      }
+      std::vector<ItemStack> loot = table->getRandomItems(params, seed);
+      item = loot.empty() ? ItemStack{} : std::move(loot.front());
+    } else {
+      item = {};
+    }
+    storageSetChanged(world, pos, BlockEntityType::BrushableBlock);
+  }
+
+  const int prevCompletionState = completionState();
+  ++brushCount;
+  if (brushCount >= 10) {
+    if (!item.empty()) {
+      const Direction dropDir = hitDirection.value_or(Direction::Up);
+      const Pos dropPos = pos.relative(dropDir);
+      constexpr double kItemWidth = 0.25;
+      constexpr double kItemHeight = 0.25;
+      constexpr double kCenterRange = 1.0 - kItemWidth;
+      constexpr double kHalfSize = kItemWidth / 2.0;
+      const Vec3 dropVec{
+          static_cast<double>(dropPos.x) + 0.5 * kCenterRange + kHalfSize,
+          static_cast<double>(dropPos.y) + 0.5 + kItemHeight / 2.0,
+          static_cast<double>(dropPos.z) + 0.5 * kCenterRange + kHalfSize};
+      const int roll = world.random.nextInt(21) + 10;
+      const int splitCount = std::min(item.count, roll);
+      ItemStack dropped = item;
+      dropped.count = splitCount;
+      auto itemEntity = std::make_shared<ItemEntity>(
+          world, dropVec, dropped, Vec3{0.0, 0.0, 0.0});
+      itemEntity->pickupDelay = 10;
+      world.addEntity(itemEntity);
+      world.log.push_back(
+          {"entity_spawn", dropPos,
+           "minecraft:item:" + std::string(dropped.id())});
+      item = {};
+    }
+
+    const BlockState curState = world.getBlock(pos);
+    world.levelEventBlockState(
+        LevelEvents::PARTICLES_AND_SOUND_BRUSH_BLOCK_COMPLETE, pos, curState);
+    if (curState.is(Blocks::SUSPICIOUS_SAND)) {
+      world.playSound("minecraft:block.suspicious_sand.break",
+                      SoundSource::Blocks, pos, 1.0f, 1.0f);
+    } else if (curState.is(Blocks::SUSPICIOUS_GRAVEL)) {
+      world.playSound("minecraft:block.suspicious_gravel.break",
+                      SoundSource::Blocks, pos, 1.0f, 1.0f);
+    }
+
+    BlockState turnsInto = Blocks::AIR.defaultState();
+    if (curState.is(Blocks::SUSPICIOUS_SAND))
+      turnsInto = Blocks::SAND.defaultState();
+    else if (curState.is(Blocks::SUSPICIOUS_GRAVEL))
+      turnsInto = Blocks::GRAVEL.defaultState();
+    world.setBlock(pos, turnsInto, 3);
+    return true;
+  }
+
+  const BlockState curState = world.getBlock(pos);
+  world.scheduleTick(pos, curState.block(), 2);
+  const int nextCompletionState = completionState();
+  if (prevCompletionState != nextCompletionState &&
+      curState.hasProperty("dusted")) {
+    world.setBlock(
+        pos,
+        curState.with(PropertyKind::Dusted,
+                      static_cast<std::uint8_t>(nextCompletionState)),
+        3);
+  }
+  return false;
+}
+
+void BrushableBlockEntity::checkReset(World &world, Pos pos) {
+  const BlockState curState = world.getBlock(pos);
+  if (brushCount != 0 && world.gameTime() >= brushCountResetsAtTick) {
+    const int prevCompletionState = completionState();
+    brushCount = std::max(0, brushCount - 2);
+    const int nextCompletionState = completionState();
+    if (prevCompletionState != nextCompletionState &&
+        curState.hasProperty("dusted")) {
+      world.setBlock(
+          pos,
+          curState.with(PropertyKind::Dusted,
+                        static_cast<std::uint8_t>(nextCompletionState)),
+          3);
+    }
+    brushCountResetsAtTick = world.gameTime() + 4;
+  }
+
+  if (brushCount == 0) {
+    hitDirection.reset();
+    brushCountResetsAtTick = 0;
+    coolDownEndsAtTick = 0;
+  } else {
+    world.scheduleTick(pos, curState.block(), 2);
+  }
 }
 
 // ===========================================================================
@@ -1049,6 +1201,9 @@ void brushableLoad(BlockEntity &be, const nbt::Tag &in) {
   auto &brushable = static_cast<BrushableBlockEntity &>(be);
   brushable.item = {};
   brushable.hitDirection.reset();
+  brushable.brushCount = 0;
+  brushable.brushCountResetsAtTick = 0;
+  brushable.coolDownEndsAtTick = 0;
   if (!brushable.tryLoadLootTable(in)) {
     if (const nbt::Tag *item = in.get("item"))
       brushable.item = decodeItem(*item);
@@ -2038,7 +2193,7 @@ bool campfireUseItemOn(World &world, Pos pos, const BlockState &state,
 }
 
 // -------------------------------------------------------------------------
-// `BrushableBlock`：刷子交互
+// `BrushableBlock`：刷子交互与重置/下落计划刻
 // -------------------------------------------------------------------------
 bool brushableUseItemOn(World &world, Pos pos, const BlockState &,
                         const BlockUseContext &ctx) {
@@ -2049,17 +2204,49 @@ bool brushableUseItemOn(World &world, Pos pos, const BlockState &,
   if (!held || !held->item() ||
       held->item()->behavior() != ItemBehaviorKind::Brush)
     return false;
-  // TODO(Batch 5)：`BrushableBlockEntity.brush(gameTime, level, user, direction, brush)`
-  // 需要 transient 的 `brushCount` / `brushCountResetsAtTick` / `coolDownEndsAtTick`
-  // 与 `level.scheduleTick(pos, block, 2)` 的重置刻；同时 `item_use.cpp` 里
-  // `BrushItem` 的 `useOn` 仍是 TODO。两条路径都未就绪，显式返回 false。
-  (void)world;
-  (void)pos;
-  (void)brushable;
-  return false;
+  brushable->brush(world, pos, dynamic_cast<ServerPlayer *>(ctx.sourceEntity),
+                   ctx.clickedFace, *held);
+  return true;
+}
+
+void brushableBlockOnPlace(World &world, Pos pos, const BlockState &state,
+                           const BlockState &, bool) {
+  world.scheduleTick(pos, state.block(), 2);
+}
+
+BlockState brushableBlockUpdateShape(World &world, Pos pos,
+                                     const BlockState &state, Direction, Pos,
+                                     const BlockState &) {
+  world.scheduleTick(pos, state.block(), 2);
+  return state;
+}
+
+bool brushableBelowIsFree(const World &world, const BlockState &below) {
+  return below.isAir() ||
+         world.hasBlockTag(below, "minecraft:fire").value_or(false) ||
+         below.block().isLiquid() || below.block().metadata().replaceable;
+}
+
+void brushableBlockTick(World &world, Pos pos, const BlockState &state,
+                        Random &) {
+  if (auto brushable = brushableEntityAt(world, pos))
+    brushable->checkReset(world, pos);
+  if (pos.y >= world.minY() &&
+      brushableBelowIsFree(world, world.getBlock(pos.relative(Direction::Down)))) {
+    if (FallingBlockEntity *falling =
+            FallingBlockEntity::fall(world, pos, state)) {
+      falling->cancelDrop = true;
+    }
+  }
 }
 
 } // namespace
+
+void tickBrushableBlock(World &world, Pos pos) {
+  const BlockState state = world.getBlock(pos);
+  if (state.is(Blocks::SUSPICIOUS_SAND) || state.is(Blocks::SUSPICIOUS_GRAVEL))
+    brushableBlockTick(world, pos, state, world.random);
+}
 
 // ===========================================================================
 // 注册期绑定：把上面这些回调挂到 Block 行为表
@@ -2108,6 +2295,9 @@ void bindStorageBlockInteractions(Block &block) {
     break;
   case BlockEntityType::BrushableBlock:
     i.useItemOn = &brushableUseItemOn;
+    block.behaviours_.onPlace = &brushableBlockOnPlace;
+    block.behaviours_.updateShape = &brushableBlockUpdateShape;
+    block.behaviours_.tick = &brushableBlockTick;
     break;
   default:
     break;

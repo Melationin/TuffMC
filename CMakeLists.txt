@@ -64,6 +64,9 @@ add_library(tuff_core
   src/world/item/item_nbt_codec.cpp
   src/world/item/item_tags.cpp
   src/world/item/item_use.cpp
+  src/world/item/bundle.cpp
+  src/world/item/item_combat_use.cpp
+  src/world/item/item_special_use.cpp
   src/world/item/enchantment.cpp
   src/world/item/potion.cpp
   src/world/item/potion_brewing.cpp
@@ -96,6 +99,7 @@ add_library(tuff_core
   src/world/level/world_tick.cpp
   src/world/level/level_effects.cpp
   src/world/level/weather.cpp
+  src/world/level/map_data.cpp
   src/world/level/gameevent/game_event.cpp
   src/world/level/gameevent/vibration_system.cpp
   src/world/block/block_behaviours.cpp

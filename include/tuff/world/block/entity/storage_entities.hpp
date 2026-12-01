@@ -24,6 +24,7 @@
 namespace tuff {
 
 class Block;
+class ServerPlayer;
 class World;
 struct BlockUseContext;
 
@@ -423,10 +424,19 @@ struct BrushableBlockEntity final : BlockEntity {
   std::optional<std::string> lootTable;
   std::int64_t lootTableSeed = 0;
 
+  // 非持久化刷扫进度与冷却状态（`BrushableBlockEntity.java`）。
+  int brushCount = 0;
+  std::int64_t brushCountResetsAtTick = 0;
+  std::int64_t coolDownEndsAtTick = 0;
+
+  int completionState() const noexcept;
   bool tryLoadLootTable(const nbt::Tag &in);
   bool trySaveLootTable(nbt::Tag &out) const;
-  // TODO(Batch 5)：`brush()` / `checkReset()` 需要刷子物品行为
-  //（`BrushItem` + `ItemBehaviorKind::Brush` 已注册，但 item_use.cpp 里仍是 TODO）。
+  bool brush(World &world, Pos pos, ServerPlayer &player, Direction hitDir,
+             ItemStack &brushStack);
+  bool brush(World &world, Pos pos, ServerPlayer *player, Direction hitDir,
+             const ItemStack &brushStack);
+  void checkReset(World &world, Pos pos);
 };
 
 // ---------------------------------------------------------------------------
@@ -527,6 +537,9 @@ bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
 // 更新末影箱开启计数并发送 BlockEvent(1, openCount)。
 void enderChestUpdateOpenCount(World &world, Pos pos, const BlockState &state,
                                int delta);
+
+// 驱动可疑方块计划刻（`BrushableBlock.tick`：执行重置回退与重力下落检查）。
+void tickBrushableBlock(World &world, Pos pos);
 
 // 把 Batch 5 的 13 种方块实体的 useItemOn / useWithoutItem 挂到方块行为表。
 // 由 `bindInteractionBehaviours()` 在注册期调用（见 interaction_behaviours.cpp）。

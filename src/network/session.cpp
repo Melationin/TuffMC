@@ -5,8 +5,10 @@
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/vehicle/boat.hpp"
 #include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item_special_use.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/item/item_wire_codec.hpp"
+#include "tuff/world/level/map_data.hpp"
 #include <cmath>
 #include <numbers>
 #include "tuff/world/level/world_observers.hpp"
@@ -629,6 +631,7 @@ void Session::resetDimensionViewState() {
   sentChunkSkyLight_.clear();
   chunkCenter_.reset();
   cancelActiveUse();
+  bundleSelectedItems_.clear();
   lastSelfDataRevision_ = 0;
   hasSentHealth_ = false;
   wasSleeping_ = false;
@@ -941,6 +944,35 @@ void Session::sendExperience() {
   out.varInt(playerEntity_->experienceLevel);
   out.varInt(playerEntity_->totalExperience);
   send("set_experience", std::move(out));
+}
+
+void Session::sendMapItemData(int mapId, const MapItemSavedData &data) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  Writer out;
+  out.varInt(mapId);
+  out.u8(data.scale);
+  out.bool_(data.locked);
+  out.bool_(!data.decorations.empty());
+  if (!data.decorations.empty()) {
+    out.varInt(static_cast<int>(data.decorations.size()));
+    for (const auto &dec : data.decorations) {
+      out.varInt(dec.type);
+      out.u8(static_cast<std::uint8_t>(dec.x));
+      out.u8(static_cast<std::uint8_t>(dec.y));
+      out.u8(static_cast<std::uint8_t>(dec.rot & 15));
+      out.bool_(dec.name.has_value());
+      if (dec.name.has_value())
+        nbtText(out, *dec.name);
+    }
+  }
+  out.u8(128);
+  out.u8(128);
+  out.u8(0);
+  out.u8(0);
+  out.varInt(static_cast<int>(data.colors.size()));
+  out.raw(data.colors);
+  send("map_item_data", std::move(out));
 }
 
 void Session::sendMobEffectUpdate(int entityId,
@@ -1378,8 +1410,10 @@ void Session::play(int id, Reader &in) {
       } else if (action == 5) {
         // TODO: open vehicle inventory for ServerboundPlayerCommandPacket action 5.
       } else if (action == 6) {
-        if (playerEntity_->isAlive())
-          (void)playerEntity_->tryToStartFallFlying(*world_);
+        if (playerEntity_->isAlive()) {
+          if (!playerEntity_->tryToStartFallFlying(*world_))
+            playerEntity_->stopFallFlying(*world_);
+        }
       }
     }
   } else if (is("player_abilities")) {
@@ -1397,6 +1431,34 @@ void Session::play(int id, Reader &in) {
     if (!in.empty())
       throw ProtocolError("invalid select_trade");
     selectTrade(tradeIdx);
+  } else if (is("bundle_item_selected")) {
+    const int slotId = in.varInt();
+    const int selectedItemIndex = in.varInt();
+    if (!in.empty() || (selectedItemIndex < 0 && selectedItemIndex != -1))
+      throw ProtocolError("invalid bundle_item_selected");
+    if (selectedItemIndex < 0)
+      bundleSelectedItems_.erase(slotId);
+    else
+      bundleSelectedItems_[slotId] = selectedItemIndex;
+  } else if (is("edit_book")) {
+    const int slot = in.varInt();
+    const int pageCount = in.varInt();
+    if (pageCount < 0 || pageCount > 200)
+      throw ProtocolError("invalid edit_book page count");
+    std::vector<std::string> pages;
+    pages.reserve(static_cast<std::size_t>(pageCount));
+    for (int i = 0; i < pageCount; ++i)
+      pages.push_back(in.string(1024 * 3));
+    std::optional<std::string> title;
+    if (in.bool_())
+      title = in.string(32 * 3);
+    if (!in.empty())
+      throw ProtocolError("invalid edit_book");
+    if ((slot >= 0 && slot <= 8) || slot == 40) {
+      ItemStack slotStack = inventory_[slot];
+      if (editBookItem(slotStack, pages, title, username_))
+        setSlot(slot, std::move(slotStack));
+    }
   } else if (is("move_vehicle")) {
     Vec3 pos{in.f64(), in.f64(), in.f64()};
     const float yaw = in.f32();
@@ -1905,7 +1967,7 @@ void Session::tick() {
     }
     if (connectionTicks_ % 20 == 0)
       sendSetTime();
-    if (activeUse_ && activeUse_->isConsumable) {
+    if (activeUse_) {
       const bool validSlot = (activeUse_->handSlot == selectedSlot_ ||
                               activeUse_->handSlot == 40);
       const ItemStack held =
@@ -1913,25 +1975,99 @@ void Session::tick() {
       if (!playerEntity_ || !playerEntity_->isAlive() || teleportPending_ ||
           !validSlot || held.empty() || held.id() != activeUse_->itemId) {
         cancelActiveUse();
-      } else if (world_->gameTime() - activeUse_->startTick >=
-                 activeUse_->useDurationTicks) {
-        const ActiveItemUse active = *activeUse_;
-        cancelActiveUse();
-        ItemUseParams params;
-        params.eyePos = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
-        params.yaw = yaw_;
-        params.pitch = pitch_;
-        params.creative = playerEntity_->creative;
-        params.sneaking = sneaking_;
-        params.reach = 5.0;
-        params.player = playerEntity_.get();
-        ItemStack updated = held;
-        const ItemUseResult res = useItemInAir(*world_, updated, params);
-        if (res.consumesAction()) {
-          if (updated != held)
-            setSlot(active.handSlot, std::move(updated));
-          sendEntityEvent(playerEntity_->id, 9);
+      } else {
+        const std::int64_t elapsed64 = std::max<std::int64_t>(
+            0, world_->gameTime() - activeUse_->startTick);
+        if (activeUse_->isConsumable) {
+          if (elapsed64 >= activeUse_->useDurationTicks) {
+            const ActiveItemUse active = *activeUse_;
+            cancelActiveUse();
+            ItemUseParams params;
+            params.eyePos = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
+            params.yaw = yaw_;
+            params.pitch = pitch_;
+            params.creative = playerEntity_->creative;
+            params.sneaking = sneaking_;
+            params.reach = 5.0;
+            params.player = playerEntity_.get();
+            ItemStack updated = held;
+            const ItemUseResult res = useItemInAir(*world_, updated, params);
+            if (res.consumesAction()) {
+              if (updated != held)
+                setSlot(active.handSlot, std::move(updated));
+              sendEntityEvent(playerEntity_->id, 9);
+            }
+          }
+        } else {
+          const Item *heldDef = held.item();
+          ItemUseParams params;
+          params.eyePos = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
+          params.yaw = yaw_;
+          params.pitch = pitch_;
+          params.creative = playerEntity_->creative;
+          params.sneaking = sneaking_;
+          params.reach = 5.0;
+          params.player = playerEntity_.get();
+          params.canVisitBlock = [&](Pos p) {
+            return world_->isLoaded(p) && hasChunk(p);
+          };
+          params.canInteract = [&](Pos p) { return canInteract(p); };
+          params.targetBlockPos = activeUse_->targetBlockPos;
+          params.targetBlockFace = activeUse_->targetBlockFace;
+          params.hasTargetBlock = activeUse_->hasTargetBlock;
+
+          if (heldDef && heldDef->behavior() == ItemBehaviorKind::Brush) {
+            const int remainingTicks = std::max(
+                0, activeUse_->useDurationTicks - static_cast<int>(elapsed64));
+            ItemStack updated = held;
+            onUseTickItem(*world_, updated, params, remainingTicks);
+            if (updated != held)
+              setSlot(activeUse_->handSlot, std::move(updated));
+            if (activeUse_ && !playerEntity_->isUsingItem())
+              setLivingUseFlags(true, activeUse_->handSlot == 40);
+          }
+
+          if (activeUse_ && activeUse_->useDurationTicks > 0 &&
+              elapsed64 >= activeUse_->useDurationTicks) {
+            const ActiveItemUse active = *activeUse_;
+            const bool alreadyStoppedInWorldTick = !playerEntity_->isUsingItem();
+            cancelActiveUse();
+            if (!alreadyStoppedInWorldTick ||
+                (heldDef && heldDef->behavior() != ItemBehaviorKind::Spyglass)) {
+              ItemStack updated = inventory_[active.handSlot];
+              if (!updated.empty() && updated.id() == active.itemId) {
+                const ItemUseResult res =
+                    finishUsingItem(*world_, updated, params);
+                if (res.consumesAction() &&
+                    updated != inventory_[active.handSlot]) {
+                  setSlot(active.handSlot, std::move(updated));
+                }
+              }
+            }
+          }
         }
+      }
+    }
+    if (playerEntity_ && !playerEntity_->isRemoved() && !teleportPending_ &&
+        world_->gameTime() % 10 == 0) {
+      for (int handSlot : {selectedSlot_, 40}) {
+        ItemStack mapStack = inventory_[handSlot];
+        if (mapStack.is(Items::FILLED_MAP) &&
+            updateHeldMap(*world_, *playerEntity_, mapStack) &&
+            mapStack.components && mapStack.components->mapId) {
+          if (const MapItemSavedData *mapData =
+                  world_->getMapData(*mapStack.components->mapId)) {
+            sendMapItemData(*mapStack.components->mapId, *mapData);
+          }
+        }
+      }
+    }
+    for (int handSlot : {selectedSlot_, 40}) {
+      if (inventory_[handSlot].is(Items::COMPASS)) {
+        ItemStack updated = inventory_[handSlot];
+        tickLodestoneCompass(*world_, updated);
+        if (updated != inventory_[handSlot])
+          setSlot(handSlot, std::move(updated));
       }
     }
     if (playerEntity_ && !playerEntity_->isRemoved()) {

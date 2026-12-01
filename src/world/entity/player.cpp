@@ -2,6 +2,7 @@
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/block/redstone.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
@@ -261,6 +262,7 @@ bool ServerPlayer::tryToStartFallFlying(World &world) {
 }
 
 void ServerPlayer::stopFallFlying(World &world) {
+  fallFlyTicks = 0;
   if (!isFallFlying() && pose() != Pose::FallFlying)
     return;
   setSharedFlag(kFlagFallFlying, false);
@@ -274,6 +276,7 @@ void ServerPlayer::resetForRespawn(Vec3 spawnPos, float newYaw,
                                    float newPitch) {
   dead_ = false;
   deathTime = 0;
+  fallFlyTicks = 0;
   setHealth(maxHealth());
   setAbsorptionAmount(0.0f);
   foodData = PlayerFoodData{};
@@ -485,7 +488,9 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
       !spectator && !flying) {
     foodData.addExhaustion(0.1f * static_cast<float>(horizDist));
   }
-  if (isFallFlying() && (onGroundNow || isInWater(world))) {
+  if (isFallFlying() &&
+      (onGroundNow || isInWater(world) || hasEffect(MobEffectId::Levitation) ||
+       !canGlideWithChest())) {
     stopFallFlying(world);
   }
   if (creative || spectator || flying || isInWater(world) || isInLava(world) ||
@@ -527,14 +532,37 @@ void ServerPlayer::tick(World &world) {
   wardenSpawnTracker.tick();
 
   baseTick(world);
+  updatingUsingItem(world);
   if (!isAlive())
     return;
   if (isSprinting() &&
       ((!creative && !spectator && !foodData.hasEnoughFood()) || isSleeping())) {
     setSprinting(false);
   }
-  if (isFallFlying() && (onGround || isInWater(world) || !canGlideWithChest())) {
-    stopFallFlying(world);
+  if (isFallFlying()) {
+    if (onGround || isInWater(world) || hasEffect(MobEffectId::Levitation) ||
+        !canGlideWithChest()) {
+      stopFallFlying(world);
+    } else {
+      if ((fallFlyTicks + 1) % 20 == 0 && !creative && !spectator) {
+        ItemStack chest = getItemBySlot(EquipmentSlot::Chest);
+        if (!chest.empty() && chest.item() && chest.item()->glider() &&
+            chest.isDamageableItem()) {
+          chest.hurtAndBreak(1, false, &world.random);
+          setItemSlot(EquipmentSlot::Chest, std::move(chest));
+        }
+      }
+      ++fallFlyTicks;
+      if (fallFlyTicks % 10 == 0) {
+        world.gameEvent(GameEventId::ElytraGlide, position,
+                        GameEventContext::of(this));
+      }
+      if (!canGlideWithChest()) {
+        stopFallFlying(world);
+      }
+    }
+  } else {
+    fallFlyTicks = 0;
   }
   if (!creative && !spectator)
     foodData.tick(world, *this);
@@ -559,12 +587,17 @@ void ServerPlayer::tick(World &world) {
 
   // ServerPlayer driven externally by client packets skips passive wander
   // unless non-zero impulse/velocity is active (e.g. knockback/riding).
+  const Aabb beforeTravelBox = boundingBox();
   if (hurtMarked || !isPassenger()) {
     if (deltaMovement.lengthSqr() > 1.0e-7) {
       travel(world, {static_cast<double>(xxa), static_cast<double>(yya),
                      static_cast<double>(zza)});
     }
     applyEffectsFromBlocks(world);
+  }
+  if (autoSpinAttackTicks_ > 0) {
+    --autoSpinAttackTicks_;
+    checkAutoSpinAttack(world, beforeTravelBox, boundingBox());
   }
   if (!isSpectator())
     pushEntities(world);

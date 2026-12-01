@@ -407,8 +407,292 @@ void decodeChargedProjectilesNbt(const nbt::Tag &val, ItemComponentData &out) {
     decodeStackList(val, out.chargedProjectiles);
 }
 
-/// 26.1 DataComponent -> NBT 键描述表（15 项）。顺序即写盘顺序，见上文说明。
-constexpr std::array<ComponentNbtCodecEntry, 15> kComponentNbtTable{{
+constexpr std::array<std::string_view, 5> kFireworkShapeNames{{
+    "small_ball",
+    "large_ball",
+    "star",
+    "creeper",
+    "burst",
+}};
+
+std::string_view fireworkShapeName(std::uint8_t shape) noexcept {
+  return shape < kFireworkShapeNames.size() ? kFireworkShapeNames[shape]
+                                            : "small_ball";
+}
+
+std::uint8_t fireworkShapeFromName(std::string_view name) noexcept {
+  for (std::uint8_t i = 0; i < kFireworkShapeNames.size(); ++i) {
+    if (kFireworkShapeNames[i] == name)
+      return i;
+  }
+  return 0;
+}
+
+void encodeInt32ListTag(nbt::Tag &out, const std::vector<std::int32_t> &vals) {
+  out.type = 9;
+  out.listElementType = 3;
+  for (std::int32_t v : vals)
+    out.list.push_back(nbt_util::int32Tag(v));
+}
+
+void decodeInt32Seq(const nbt::Tag &tag, std::vector<std::int32_t> &out) {
+  if (tag.type == 11) {
+    out.assign(tag.ints.begin(), tag.ints.end());
+  } else if (tag.type == 9) {
+    out.reserve(tag.list.size());
+    for (const nbt::Tag &elem : tag.list) {
+      if (isNumericTag(elem))
+        out.push_back(static_cast<std::int32_t>(elem.number));
+    }
+  }
+}
+
+nbt::Tag encodeFilterableString(const std::string &raw) {
+  nbt::Tag entry = nbt_util::compoundTag();
+  nbt_util::putTag(entry, "raw", nbt_util::strTag(raw));
+  return entry;
+}
+
+std::optional<std::string> decodeFilterableText(const nbt::Tag &val) {
+  if (val.type == 8)
+    return val.text;
+  if (val.type == 10) {
+    if (const nbt::Tag *raw = nbt_util::getField(val, "raw")) {
+      if (raw->type == 8)
+        return raw->text;
+      if (raw->type == 10) {
+        if (auto txt = nbt_util::getString(*raw, "text"))
+          return std::string(*txt);
+      }
+    }
+    if (auto txt = nbt_util::getString(val, "text"))
+      return std::string(*txt);
+  }
+  return std::nullopt;
+}
+
+nbt::Tag encodeFireworkExplosionTag(const FireworkExplosionData &exp) {
+  nbt::Tag tag = nbt_util::compoundTag();
+  nbt_util::putTag(tag, "shape",
+                   nbt_util::strTag(std::string(fireworkShapeName(exp.shape))));
+  if (!exp.colors.empty()) {
+    nbt::Tag list;
+    encodeInt32ListTag(list, exp.colors);
+    nbt_util::putTag(tag, "colors", std::move(list));
+  }
+  if (!exp.fadeColors.empty()) {
+    nbt::Tag list;
+    encodeInt32ListTag(list, exp.fadeColors);
+    nbt_util::putTag(tag, "fade_colors", std::move(list));
+  }
+  if (exp.hasTrail)
+    nbt_util::putTag(tag, "has_trail", nbt_util::byteTag(1));
+  if (exp.hasTwinkle)
+    nbt_util::putTag(tag, "has_twinkle", nbt_util::byteTag(1));
+  return tag;
+}
+
+void decodeFireworkExplosionTag(const nbt::Tag &val,
+                                FireworkExplosionData &out) {
+  if (auto shape = nbt_util::getString(val, "shape"))
+    out.shape = fireworkShapeFromName(*shape);
+  if (const nbt::Tag *colors = nbt_util::getField(val, "colors"))
+    decodeInt32Seq(*colors, out.colors);
+  if (const nbt::Tag *fade = nbt_util::getField(val, "fade_colors"))
+    decodeInt32Seq(*fade, out.fadeColors);
+  out.hasTrail = nbt_util::getBool(val, "has_trail").value_or(false);
+  out.hasTwinkle = nbt_util::getBool(val, "has_twinkle").value_or(false);
+}
+
+void encodeMapIdNbt(const ItemComponentData &c, nbt::Tag &compOut) {
+  if (c.mapId)
+    nbt_util::putTag(compOut, "minecraft:map_id", nbt_util::int32Tag(*c.mapId));
+}
+void decodeMapIdNbt(const nbt::Tag &val, ItemComponentData &out) {
+  if (isNumericTag(val))
+    out.mapId = static_cast<int>(val.number);
+}
+
+void encodeWritableBookNbt(const ItemComponentData &c, nbt::Tag &compOut) {
+  if (c.writableBookPages.empty())
+    return;
+  nbt::Tag book = nbt_util::compoundTag();
+  nbt::Tag pages;
+  pages.type = 9;
+  pages.listElementType = 10;
+  const std::size_t limit =
+      std::min<std::size_t>(c.writableBookPages.size(), 100);
+  for (std::size_t i = 0; i < limit; ++i)
+    pages.list.push_back(encodeFilterableString(c.writableBookPages[i]));
+  nbt_util::putTag(book, "pages", std::move(pages));
+  nbt_util::putTag(compOut, "minecraft:writable_book_content", std::move(book));
+}
+void decodeWritableBookNbt(const nbt::Tag &val, ItemComponentData &out) {
+  if (val.type != 10)
+    return;
+  if (const nbt::Tag *pages = nbt_util::getField(val, "pages");
+      pages && pages->type == 9) {
+    for (const nbt::Tag &entry : pages->list) {
+      if (out.writableBookPages.size() >= 100)
+        break;
+      if (auto text = decodeFilterableText(entry))
+        out.writableBookPages.push_back(std::move(*text));
+    }
+  }
+}
+
+void encodeWrittenBookNbt(const ItemComponentData &c, nbt::Tag &compOut) {
+  if (!c.writtenBookContent)
+    return;
+  const WrittenBookContent &wb = *c.writtenBookContent;
+  nbt::Tag tag = nbt_util::compoundTag();
+  nbt_util::putTag(tag, "title", encodeFilterableString(wb.title));
+  nbt_util::putTag(tag, "author", nbt_util::strTag(wb.author));
+  nbt_util::putTag(tag, "generation",
+                   nbt_util::int32Tag(std::clamp(wb.generation, 0, 3)));
+  if (!wb.pages.empty()) {
+    nbt::Tag pages;
+    pages.type = 9;
+    pages.listElementType = 10;
+    for (const std::string &page : wb.pages)
+      pages.list.push_back(encodeFilterableString(page));
+    nbt_util::putTag(tag, "pages", std::move(pages));
+  }
+  nbt_util::putTag(tag, "resolved", nbt_util::byteTag(wb.resolved ? 1 : 0));
+  nbt_util::putTag(compOut, "minecraft:written_book_content", std::move(tag));
+}
+void decodeWrittenBookNbt(const nbt::Tag &val, ItemComponentData &out) {
+  if (val.type != 10)
+    return;
+  WrittenBookContent wb;
+  if (const nbt::Tag *titleTag = nbt_util::getField(val, "title")) {
+    if (auto title = decodeFilterableText(*titleTag))
+      wb.title = std::move(*title);
+  }
+  if (auto author = nbt_util::getString(val, "author"))
+    wb.author = std::string(*author);
+  wb.generation = std::clamp<int>(
+      static_cast<int>(nbt_util::getInt(val, "generation").value_or(0)), 0, 3);
+  if (const nbt::Tag *pages = nbt_util::getField(val, "pages");
+      pages && pages->type == 9) {
+    for (const nbt::Tag &entry : pages->list) {
+      if (auto text = decodeFilterableText(entry))
+        wb.pages.push_back(std::move(*text));
+    }
+  }
+  wb.resolved = nbt_util::getBool(val, "resolved").value_or(false);
+  out.writtenBookContent = std::move(wb);
+}
+
+void encodeInstrumentNbt(const ItemComponentData &c, nbt::Tag &compOut) {
+  if (c.instrumentId && !c.instrumentId->empty())
+    nbt_util::putTag(compOut, "minecraft:instrument",
+                     nbt_util::strTag(*c.instrumentId));
+}
+void decodeInstrumentNbt(const nbt::Tag &val, ItemComponentData &out) {
+  if (val.type == 8 && !val.text.empty())
+    out.instrumentId = canonicalId(val.text);
+}
+
+void encodeLodestoneTrackerNbt(const ItemComponentData &c, nbt::Tag &compOut) {
+  if (!c.lodestoneTracker)
+    return;
+  const LodestoneTracker &lt = *c.lodestoneTracker;
+  nbt::Tag tag = nbt_util::compoundTag();
+  if (lt.target) {
+    nbt::Tag target = nbt_util::compoundTag();
+    nbt_util::putTag(target, "dimension",
+                     nbt_util::strTag(lt.target->dimension));
+    nbt::Tag posArr;
+    posArr.type = 11;
+    posArr.ints = {lt.target->pos.x, lt.target->pos.y, lt.target->pos.z};
+    nbt_util::putTag(target, "pos", std::move(posArr));
+    nbt_util::putTag(tag, "target", std::move(target));
+  }
+  nbt_util::putTag(tag, "tracked", nbt_util::byteTag(lt.tracked ? 1 : 0));
+  nbt_util::putTag(compOut, "minecraft:lodestone_tracker", std::move(tag));
+}
+void decodeLodestoneTrackerNbt(const nbt::Tag &val, ItemComponentData &out) {
+  if (val.type != 10)
+    return;
+  LodestoneTracker lt;
+  if (const nbt::Tag *targetTag = nbt_util::getField(val, "target");
+      targetTag && targetTag->type == 10) {
+    LodestoneTracker::GlobalPos gp;
+    if (auto dim = nbt_util::getString(*targetTag, "dimension"))
+      gp.dimension = canonicalId(*dim);
+    if (const nbt::Tag *posTag = nbt_util::getField(*targetTag, "pos")) {
+      if (posTag->type == 11 && posTag->ints.size() == 3) {
+        gp.pos = Pos{posTag->ints[0], posTag->ints[1], posTag->ints[2]};
+      } else if (posTag->type == 9 && posTag->list.size() == 3 &&
+                 isNumericTag(posTag->list[0]) &&
+                 isNumericTag(posTag->list[1]) &&
+                 isNumericTag(posTag->list[2])) {
+        gp.pos = Pos{static_cast<int>(posTag->list[0].number),
+                     static_cast<int>(posTag->list[1].number),
+                     static_cast<int>(posTag->list[2].number)};
+      }
+    }
+    lt.target = std::move(gp);
+  }
+  lt.tracked = nbt_util::getBool(val, "tracked").value_or(true);
+  out.lodestoneTracker = std::move(lt);
+}
+
+void encodeFireworkExplosionNbt(const ItemComponentData &c, nbt::Tag &compOut) {
+  if (c.fireworkExplosion)
+    nbt_util::putTag(compOut, "minecraft:firework_explosion",
+                     encodeFireworkExplosionTag(*c.fireworkExplosion));
+}
+void decodeFireworkExplosionNbt(const nbt::Tag &val, ItemComponentData &out) {
+  if (val.type != 10)
+    return;
+  FireworkExplosionData exp;
+  decodeFireworkExplosionTag(val, exp);
+  out.fireworkExplosion = std::move(exp);
+}
+
+void encodeFireworksNbt(const ItemComponentData &c, nbt::Tag &compOut) {
+  if (!c.fireworks)
+    return;
+  const FireworksData &fw = *c.fireworks;
+  nbt::Tag tag = nbt_util::compoundTag();
+  nbt_util::putTag(tag, "flight_duration",
+                   nbt_util::byteTag(static_cast<std::int8_t>(fw.flightDuration)));
+  if (!fw.explosions.empty()) {
+    nbt::Tag list;
+    list.type = 9;
+    list.listElementType = 10;
+    const std::size_t limit = std::min<std::size_t>(fw.explosions.size(), 256);
+    for (std::size_t i = 0; i < limit; ++i)
+      list.list.push_back(encodeFireworkExplosionTag(fw.explosions[i]));
+    nbt_util::putTag(tag, "explosions", std::move(list));
+  }
+  nbt_util::putTag(compOut, "minecraft:fireworks", std::move(tag));
+}
+void decodeFireworksNbt(const nbt::Tag &val, ItemComponentData &out) {
+  if (val.type != 10)
+    return;
+  FireworksData fw;
+  const auto dur = nbt_util::getInt(val, "flight_duration").value_or(0);
+  fw.flightDuration = static_cast<std::uint8_t>(std::clamp<std::int64_t>(dur, 0, 255));
+  if (const nbt::Tag *exps = nbt_util::getField(val, "explosions");
+      exps && exps->type == 9) {
+    for (const nbt::Tag &entry : exps->list) {
+      if (fw.explosions.size() >= 256)
+        break;
+      if (entry.type != 10)
+        continue;
+      FireworkExplosionData exp;
+      decodeFireworkExplosionTag(entry, exp);
+      fw.explosions.push_back(std::move(exp));
+    }
+  }
+  out.fireworks = std::move(fw);
+}
+
+/// 26.1 DataComponent -> NBT 键描述表（22 项）。顺序即写盘顺序，新组件一律追加到表尾。
+constexpr std::array<ComponentNbtCodecEntry, 22> kComponentNbtTable{{
     {"minecraft:max_stack_size", encodeMaxStackSizeNbt, acceptsNumericTag, decodeMaxStackSizeNbt},
     {"minecraft:max_damage", encodeMaxDamageNbt, acceptsNumericTag, decodeMaxDamageNbt},
     {"minecraft:damage", encodeDamageNbt, acceptsNumericTag, decodeDamageNbt},
@@ -428,6 +712,17 @@ constexpr std::array<ComponentNbtCodecEntry, 15> kComponentNbtTable{{
      decodeBundleContentsNbt},
     {"minecraft:charged_projectiles", encodeChargedProjectilesNbt, acceptsListTag,
      decodeChargedProjectilesNbt},
+    {"minecraft:map_id", encodeMapIdNbt, acceptsNumericTag, decodeMapIdNbt},
+    {"minecraft:writable_book_content", encodeWritableBookNbt, acceptsCompoundTag,
+     decodeWritableBookNbt},
+    {"minecraft:written_book_content", encodeWrittenBookNbt, acceptsCompoundTag,
+     decodeWrittenBookNbt},
+    {"minecraft:instrument", encodeInstrumentNbt, acceptsStringTag, decodeInstrumentNbt},
+    {"minecraft:lodestone_tracker", encodeLodestoneTrackerNbt, acceptsCompoundTag,
+     decodeLodestoneTrackerNbt},
+    {"minecraft:firework_explosion", encodeFireworkExplosionNbt, acceptsCompoundTag,
+     decodeFireworkExplosionNbt},
+    {"minecraft:fireworks", encodeFireworksNbt, acceptsCompoundTag, decodeFireworksNbt},
 }};
 
 /// 按 `components` 复合标签中的单个组件分发到描述表；未建模的组件原样保留到

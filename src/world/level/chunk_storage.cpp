@@ -311,7 +311,9 @@ World::World(World &&other) noexcept
       diagnostics_(std::move(other.diagnostics_)),
       blockEntityTickers_(std::move(other.blockEntityTickers_)),
       gameEventDispatcher_(std::move(other.gameEventDispatcher_)),
-      explosionWorkspace_(std::move(other.explosionWorkspace_)) {
+      explosionWorkspace_(std::move(other.explosionWorkspace_)),
+      maps_(std::move(other.maps_)),
+      nextMapId_(other.nextMapId_) {
   if (chunkMap_)
     chunkMap_->rebindWorld(this);
   if (entityManager_)

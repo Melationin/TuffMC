@@ -5,6 +5,7 @@
 #include "tuff/world/level/chunk_map.hpp"
 #include "tuff/world/chunk/chunk_section.hpp"
 #include "tuff/world/level/engine_types.hpp"
+#include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/player_spatial_grid.hpp"
@@ -311,6 +312,12 @@ public:
   void setDayTime(std::int64_t value) { dayTime_ = value; }
   void clearDayTimeOverride() noexcept { dayTime_.reset(); }
   bool isHandlingTick() const { return handlingTick_; }
+
+  // 26.1 地图持久化数据注册表（对应 `ServerLevel.getFreeMapId` / `getMapData` / `setMapData`）。
+  int allocateMapId(MapItemSavedData data);
+  MapItemSavedData *getMapData(int mapId);
+  const MapItemSavedData *getMapData(int mapId) const;
+  void setMapData(int mapId, MapItemSavedData data);
   // 基准测试使用的轻量工作计数器：派发计数包含传给 `tickFluidAt` 的陈旧/空条目，
   // 写入计数统计从已派发流体刻内部成功发起的 `setBlock` 次数。
   std::uint64_t fluidDispatchCount() const { return fluidDispatches_; }
@@ -999,5 +1006,7 @@ private:
   };
   std::unique_ptr<ExplosionWorkspace, ExplosionWorkspaceDeleter>
       explosionWorkspace_;
+  std::map<int, MapItemSavedData> maps_;
+  int nextMapId_ = 0;
 };
 } // namespace tuff

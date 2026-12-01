@@ -79,6 +79,7 @@ public:
   static constexpr std::int8_t kLivingFlagIsUsing = 1;
   static constexpr std::int8_t kLivingFlagOffHand = 2;
   static constexpr std::int8_t kLivingFlagSpinAttack = 4;
+  static constexpr std::int8_t kLivingFlagAutoSpinAttack = 4;
   static constexpr int kInvulnerableDuration = 20;
 
   explicit LivingEntity(std::string_view typeId);
@@ -139,6 +140,30 @@ public:
   virtual VoxelShape getLiquidCollisionShape() const;
   virtual void setItemSlot(EquipmentSlot slot, ItemStack stack);
   int armorValue() const;
+
+  void startUsingItem(EquipmentSlot hand, ItemStack stack, int durationTicks);
+  void stopUsingItem();
+  bool isUsingItem() const noexcept {
+    return (cachedLivingFlags_ & kLivingFlagIsUsing) != 0;
+  }
+  bool isUsingOffHand() const noexcept {
+    return isUsingItem() && (cachedLivingFlags_ & kLivingFlagOffHand) != 0;
+  }
+  int useItemRemainingTicks() const noexcept { return useItemRemainingTicks_; }
+  int ticksUsingItem() const noexcept {
+    return isUsingItem()
+               ? std::max(0, useItemDuration_ - useItemRemainingTicks_)
+               : 0;
+  }
+  const ItemStack &useItem() const noexcept { return useItem_; }
+  EquipmentSlot usedItemHand() const noexcept { return usedItemHand_; }
+  bool isBlocking() const noexcept;
+
+  void startAutoSpinAttack(int ticks, float dmg, ItemStack weapon);
+  bool isAutoSpinAttack() const noexcept {
+    return (cachedLivingFlags_ & kLivingFlagAutoSpinAttack) != 0;
+  }
+  int autoSpinAttackTicks() const noexcept { return autoSpinAttackTicks_; }
 
   virtual void setSpeed(float value) noexcept { speed_ = value; }
   float speed() const noexcept { return speed_; }
@@ -329,11 +354,25 @@ protected:
   void jumpOutOfFluid(World &world, double oldY);
   void jumpFromGround(World &world);
   void jumpInLiquid(bool isWater);
+  void setLivingFlag(std::int8_t flag, bool value);
+  void updatingUsingItem(World &world);
+  void checkAutoSpinAttack(World &world, const Aabb &oldBox,
+                           const Aabb &currentBox);
+  virtual void doAutoAttackOnTouch(World &world, LivingEntity &target);
 
   AttributeMap attributes_;
   phmap::flat_hash_map<MobEffectId, MobEffectInstance> activeEffects_;
   std::array<ItemStack, static_cast<std::size_t>(EquipmentSlot::Count)>
       equipment_{};
+  std::int8_t cachedLivingFlags_ = 0;
+  ItemStack useItem_;
+  EquipmentSlot usedItemHand_ = EquipmentSlot::MainHand;
+  int useItemDuration_ = 0;
+  int useItemRemainingTicks_ = 0;
+  bool hadItemInHandAtStart_ = false;
+  int autoSpinAttackTicks_ = 0;
+  float autoSpinAttackDmg_ = 0.0f;
+  ItemStack autoSpinAttackItemStack_;
   std::optional<Pos> lastClimbablePos_;
   std::optional<Pos> lastPos_;
   float absorptionAmount_ = 0.0f;

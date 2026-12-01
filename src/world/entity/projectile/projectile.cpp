@@ -3,12 +3,17 @@
 #include "tuff/world/entity/decorative_entities.hpp"
 #include "tuff/world/entity/attributes.hpp"
 #include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item_use.hpp"
 #include "tuff/world/block/redstone.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
 
@@ -291,7 +296,7 @@ void AbstractArrow::tick(World &world) {
     } else {
       ++inGroundTime_;
       ++life_;
-      if (life_ >= 1200)
+      if (shouldDespawnOnLife() && life_ >= 1200)
         discard();
     }
     return;
@@ -361,6 +366,34 @@ void Arrow::doPostHurtEffects(World &world, LivingEntity &target) {
 
 SpectralArrow::SpectralArrow() : AbstractArrow("minecraft:spectral_arrow") {}
 
+bool AbstractArrow::tryPickup(ServerPlayer &player) {
+  if (pickup == Pickup::Allowed) {
+    ItemStack pickupItem =
+        (firedFromWeapon_ && !firedFromWeapon_->empty())
+            ? *firedFromWeapon_
+            : itemStack(Items::ARROW, 1);
+    pickupItem.count = 1;
+    if (player.onItemPickup) {
+      return player.onItemPickup(pickupItem) > 0;
+    }
+    return true;
+  }
+  if (pickup == Pickup::CreativeOnly) {
+    return player.creative;
+  }
+  return false;
+}
+
+void AbstractArrow::playerTouch(World &world, ServerPlayer &player) {
+  if (isRemoved() || (!inGround_ && !noPhysics) || shakeTime > 0)
+    return;
+  if (tryPickup(player)) {
+    if (world.observers().entityTakenObserver)
+      world.observers().entityTakenObserver(player.id, id, 1);
+    discard();
+  }
+}
+
 ThrownTrident::ThrownTrident() : AbstractArrow("minecraft:trident") {
   entityData_.define(kDataLoyaltyId, EntityDataSerializer::Byte,
                      std::int8_t{0});
@@ -374,8 +407,157 @@ void ThrownTrident::syncDataFields() {
   entityData_.set(kDataFoilId, foil);
 }
 
+bool ThrownTrident::canHitEntity(const Entity &target) const {
+  return !dealtDamage_ && Projectile::canHitEntity(target);
+}
+
+bool ThrownTrident::shouldDespawnOnLife() const {
+  return pickup != Pickup::Allowed || loyalty == 0;
+}
+
+bool ThrownTrident::tryPickup(ServerPlayer &player) {
+  const bool owned =
+      (ownerId_ != 0 && player.id == ownerId_) ||
+      (ownerUuid_ != std::array<std::int32_t, 4>{} && player.uuid == ownerUuid_);
+  ItemStack pickupItem =
+      (firedFromWeapon() && !firedFromWeapon()->empty())
+          ? *firedFromWeapon()
+          : itemStack(Items::TRIDENT, 1);
+  pickupItem.count = 1;
+
+  if (pickup == Pickup::Allowed) {
+    if (player.onItemPickup)
+      return player.onItemPickup(pickupItem) > 0;
+    return true;
+  }
+  if (pickup == Pickup::CreativeOnly) {
+    return player.creative;
+  }
+  if (noPhysics && owned) {
+    if (player.creative)
+      return true;
+    if (player.onItemPickup)
+      return player.onItemPickup(pickupItem) > 0;
+    return true;
+  }
+  return false;
+}
+
+void ThrownTrident::playerTouch(World &world, ServerPlayer &player) {
+  const bool owned =
+      (ownerId_ != 0 && player.id == ownerId_) ||
+      (ownerUuid_ != std::array<std::int32_t, 4>{} && player.uuid == ownerUuid_);
+  const bool noOwner =
+      ownerId_ == 0 && ownerUuid_ == std::array<std::int32_t, 4>{};
+  if (owned || noOwner) {
+    AbstractArrow::playerTouch(world, player);
+  }
+}
+
+void ThrownTrident::tick(World &world) {
+  if (inGroundTime() > 4)
+    dealtDamage_ = true;
+
+  Entity *currentOwner = getOwner(world);
+  if (loyalty > 0 && (dealtDamage_ || isInGround() || noPhysics)) {
+    const bool acceptableOwner =
+        currentOwner != nullptr && currentOwner->isAlive() &&
+        !currentOwner->isSpectator();
+    if (!acceptableOwner) {
+      if (pickup == Pickup::Allowed) {
+        ItemStack dropItem =
+            (firedFromWeapon() && !firedFromWeapon()->empty())
+                ? *firedFromWeapon()
+                : itemStack(Items::TRIDENT, 1);
+        dropItem.count = 1;
+        spawnAtLocation(world, dropItem);
+      }
+      discard();
+      return;
+    }
+
+    if (!currentOwner->isPlayer()) {
+      const double thresh =
+          static_cast<double>(currentOwner->dimensions().width) + 1.0;
+      if (distanceToSqr(currentOwner->eyePosition()) < thresh * thresh) {
+        discard();
+        return;
+      }
+    }
+
+    setInGround(false);
+    setNoPhysics(true);
+    const Vec3 toOwner = currentOwner->eyePosition() - position;
+    setPos(position.x,
+           position.y + toOwner.y * 0.015 * static_cast<double>(loyalty),
+           position.z);
+    const double len = std::sqrt(toOwner.lengthSqr());
+    const Vec3 dir =
+        len > 1.0e-7 ? toOwner * (1.0 / len) : Vec3{0.0, 1.0, 0.0};
+    const double accel = 0.05 * static_cast<double>(loyalty);
+    setDeltaMovement(deltaMovement * 0.95 + dir * accel);
+    if (clientSideReturnTridentTickCount == 0) {
+      world.playSound("minecraft:item.trident.return", SoundSource::Players,
+                      position, 10.0f, 1.0f);
+    }
+    ++clientSideReturnTridentTickCount;
+  }
+
+  AbstractArrow::tick(world);
+
+  if (!isRemoved() && loyalty > 0 && noPhysics && currentOwner &&
+      currentOwner->isPlayer()) {
+    auto *sp = static_cast<ServerPlayer *>(currentOwner);
+    if (distanceToSqr(sp->eyePosition()) < 1.5 * 1.5 ||
+        distanceToSqr(sp->position) < 1.5 * 1.5 ||
+        boundingBox().intersects(sp->boundingBox())) {
+      shakeTime = 0;
+      playerTouch(world, *sp);
+    }
+  }
+}
+
+void ThrownTrident::tryTriggerChanneling(World &world, Pos targetPos,
+                                         bool isLightningRodBlock) {
+  if (!world.canHaveWeather() ||
+      (!world.isThundering() && !world.weather().thundering)) {
+    return;
+  }
+  if (!firedFromWeapon() ||
+      firedFromWeapon()->enchantmentLevel("minecraft:channeling") <= 0) {
+    return;
+  }
+  const bool canSee =
+      world.canSeeSky(targetPos) ||
+      (isLightningRodBlock && world.canSeeSky(targetPos.relative(Direction::Up)));
+  if (!canSee)
+    return;
+
+  auto bolt = std::make_shared<LightningBolt>();
+  if (isLightningRodBlock) {
+    bolt->setPos(static_cast<double>(targetPos.x) + 0.5,
+                 static_cast<double>(targetPos.y + 1),
+                 static_cast<double>(targetPos.z) + 0.5);
+  } else {
+    bolt->setPos(static_cast<double>(targetPos.x) + 0.5,
+                 static_cast<double>(targetPos.y),
+                 static_cast<double>(targetPos.z) + 0.5);
+  }
+  bolt->oldPosition = bolt->position;
+  bolt->setCause(dynamic_cast<ServerPlayer *>(getOwner(world)));
+  world.addEntity(std::move(bolt));
+  world.playSound("minecraft:item.trident.thunder", SoundSource::Players,
+                  position, 5.0f, 1.0f);
+}
+
 void ThrownTrident::onHitBlock(World &world, const BlockHitResult &hit) {
+  const BlockState state = world.getBlock(hit.pos);
   AbstractArrow::onHitBlock(world, hit);
+  world.playSound("minecraft:item.trident.hit_ground", SoundSource::Players,
+                  position, 1.0f, 1.0f);
+  if (state.block().shortName().ends_with("lightning_rod")) {
+    tryTriggerChanneling(world, hit.pos, true);
+  }
 }
 
 void ThrownTrident::onHitEntity(World &world, const EntityHitResult &hit) {
@@ -383,13 +565,15 @@ void ThrownTrident::onHitEntity(World &world, const EntityHitResult &hit) {
     return;
   Projectile::onHitEntity(world, hit);
   float dmg = 8.0f;
-  const DamageSource src =
-      DamageSource::fromKind(DamageKind::Projectile, getOwner(world), this);
+  Entity *owner = getOwner(world);
+  const DamageSource src = DamageSource::fromKind(
+      DamageKind::Projectile, owner ? owner : this, this);
   if (firedFromWeapon() && !firedFromWeapon()->empty()) {
     dmg = EnchantmentHelper::modifyDamage(*firedFromWeapon(), *hit.entity, src,
                                           dmg);
   }
   dealtDamage_ = true;
+  const Pos targetPos = hit.entity->blockPosition();
   if (hit.entity->hurtServer(world, src, dmg)) {
     if (hit.entity->typeName() == "minecraft:enderman")
       return;
@@ -398,8 +582,11 @@ void ThrownTrident::onHitEntity(World &world, const EntityHitResult &hit) {
       doPostHurtEffects(world, *living);
     }
   }
+  tryTriggerChanneling(world, targetPos, false);
   setDeltaMovement(deltaMovement.x * 0.02, deltaMovement.y * 0.2,
                    deltaMovement.z * 0.02);
+  world.playSound("minecraft:item.trident.hit", SoundSource::Players, position,
+                  1.0f, 1.0f);
 }
 
 ThrowableItemProjectile::ThrowableItemProjectile(std::string typeName,
@@ -655,6 +842,894 @@ void ThrowableItemProjectile::readAdditionalSaveData(const nbt::Tag &compound) {
     if (decodeItemStackTag(*it, stack))
       item = std::move(stack);
   }
+}
+
+void ThrownTrident::addAdditionalSaveData(nbt::Tag &compound) const {
+  AbstractArrow::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "DealtDamage",
+                     entity_nbt::intTag(1, dealtDamage_ ? 1 : 0));
+}
+
+void ThrownTrident::readAdditionalSaveData(const nbt::Tag &compound) {
+  AbstractArrow::readAdditionalSaveData(compound);
+  if (auto dd = entity_nbt::integerField(compound, "DealtDamage"))
+    dealtDamage_ = (*dd != 0);
+  if (firedFromWeapon() && !firedFromWeapon()->empty()) {
+    loyalty = static_cast<std::uint8_t>(std::clamp(
+        firedFromWeapon()->enchantmentLevel("minecraft:loyalty"), 0, 127));
+    foil = firedFromWeapon()->components &&
+           !firedFromWeapon()->components->enchantments.empty();
+  }
+}
+
+// ============================================================================
+// LightningBolt (`minecraft:lightning_bolt`)
+// ============================================================================
+
+LightningBolt::LightningBolt() : Entity("minecraft:lightning_bolt") {
+  life = 2;
+  seed = random_.nextLong();
+  flashes = 1 + random_.nextInt(3);
+}
+
+bool LightningBolt::hurtServer(World &, const DamageSource &, float) {
+  return false;
+}
+
+void LightningBolt::powerLightningRod(World &world) {
+  const Pos strikePos{static_cast<int>(std::floor(position.x)),
+                      static_cast<int>(std::floor(position.y - 1.0e-6)),
+                      static_cast<int>(std::floor(position.z))};
+  if (!world.isLoaded(strikePos))
+    return;
+  const BlockState state = world.getBlock(strikePos);
+  if (!state.block().shortName().ends_with("lightning_rod"))
+    return;
+  world.setBlock(strikePos, state.with(PropertyKind::Powered, std::uint8_t{1}),
+                 3);
+  const Direction facing = directionOf(state);
+  const Direction front = opposite(facing);
+  world.updateNeighborsAt(strikePos.relative(front), state.block());
+  world.scheduleTick(strikePos, state.block(), 8);
+  const int axisOrdinal =
+      (facing == Direction::West || facing == Direction::East)   ? 0
+      : (facing == Direction::Down || facing == Direction::Up)   ? 1
+                                                                 : 2;
+  world.levelEvent(LevelEvents::PARTICLES_ELECTRIC_SPARK, strikePos,
+                   axisOrdinal);
+}
+
+void LightningBolt::clearCopperOnLightningStrike(World &world, Pos struckPos) {
+  if (!world.isLoaded(struckPos))
+    return;
+  const BlockState struckState = world.getBlock(struckPos);
+  const bool isWaxed = blockStateForCopperWaxOff(struckState).has_value();
+  const auto firstScraped = blockStateForCopperScrape(struckState);
+  if (!firstScraped && !isWaxed)
+    return;
+
+  if (firstScraped) {
+    BlockState clean = struckState;
+    while (auto prev = blockStateForCopperScrape(clean))
+      clean = *prev;
+    world.setBlock(struckPos, clean, 3);
+  }
+
+  const int strikesCount = 3 + world.random.nextInt(3);
+  for (int strike = 0; strike < strikesCount; ++strike) {
+    const int stepCount = 1 + world.random.nextInt(8);
+    Pos workPos = struckPos;
+    for (int step = 0; step < stepCount; ++step) {
+      bool stepped = false;
+      for (int attempt = 0; attempt < 10; ++attempt) {
+        const Pos cand{workPos.x + world.random.nextInt(3) - 1,
+                       workPos.y + world.random.nextInt(3) - 1,
+                       workPos.z + world.random.nextInt(3) - 1};
+        if (!world.isLoaded(cand))
+          continue;
+        if (auto prev = blockStateForCopperScrape(world.getBlock(cand))) {
+          world.setBlock(cand, *prev, 3);
+          world.levelEvent(LevelEvents::PARTICLES_ELECTRIC_SPARK, cand, -1);
+          workPos = cand;
+          stepped = true;
+          break;
+        }
+      }
+      if (!stepped)
+        break;
+    }
+  }
+}
+
+void LightningBolt::spawnFire(World &world, int additionalSources) {
+  if (visualOnly || !world.anyPlayerCloseEnoughForFireSpread(blockPosition()))
+    return;
+  auto tryPlaceFire = [&](Pos p) {
+    if (!world.isLoaded(p) || !world.getBlock(p).isAir())
+      return;
+    const Pos below = p.relative(Direction::Down);
+    const BlockState belowState = world.getBlock(below);
+    const bool soulBase =
+        world.hasBlockTag(belowState, "minecraft:soul_fire_base_blocks")
+            .value_or(false);
+    if (soulBase) {
+      world.setBlock(p, Blocks::SOUL_FIRE.defaultState(), 3);
+      ++blocksSetOnFire;
+      return;
+    }
+    bool canSurvive = faceSturdy(world, below, belowState, Direction::Up);
+    if (!canSurvive) {
+      for (Direction d : {Direction::Down, Direction::Up, Direction::North,
+                          Direction::South, Direction::West, Direction::East}) {
+        if (world.getBlock(p.relative(d)).block().metadata().ignitedByLava) {
+          canSurvive = true;
+          break;
+        }
+      }
+    }
+    if (canSurvive) {
+      world.setBlock(p, Blocks::FIRE.defaultState(), 3);
+      ++blocksSetOnFire;
+    }
+  };
+
+  const Pos basePos = blockPosition();
+  tryPlaceFire(basePos);
+  for (int i = 0; i < additionalSources; ++i) {
+    const Pos nearby{
+        basePos.x + world.random.nextInt(3) - 1,
+        basePos.y + world.random.nextInt(3) - 1,
+        basePos.z + world.random.nextInt(3) - 1,
+    };
+    tryPlaceFire(nearby);
+  }
+}
+
+void LightningBolt::tick(World &world) {
+  baseTick(world);
+  if (life == 2) {
+    world.playSound("minecraft:entity.lightning_bolt.thunder",
+                    SoundSource::Weather, position, 10000.0f,
+                    0.8f + world.random.nextFloat() * 0.2f);
+    world.playSound("minecraft:entity.lightning_bolt.impact",
+                    SoundSource::Weather, position, 2.0f,
+                    0.5f + world.random.nextFloat() * 0.2f);
+    if (world.difficulty >= Difficulty::Normal)
+      spawnFire(world, 4);
+    powerLightningRod(world);
+    const Pos strikePos{static_cast<int>(std::floor(position.x)),
+                        static_cast<int>(std::floor(position.y - 1.0e-6)),
+                        static_cast<int>(std::floor(position.z))};
+    clearCopperOnLightningStrike(world, strikePos);
+    world.gameEvent(GameEventId::LightningStrike, position,
+                    GameEventContext::of(this));
+  }
+
+  --life;
+  if (life < 0) {
+    if (flashes == 0) {
+      discard();
+      return;
+    }
+    if (life < -world.random.nextInt(10)) {
+      --flashes;
+      life = 1;
+      seed = world.random.nextLong();
+      if (world.difficulty >= Difficulty::Normal)
+        spawnFire(world, 0);
+    }
+  }
+
+  if (life >= 0 && !visualOnly) {
+    const Aabb box{position.x - 3.0, position.y - 3.0, position.z - 3.0,
+                   position.x + 3.0, position.y + 6.0 + 3.0, position.z + 3.0};
+    const DamageSource src = DamageSource::fromKind(
+        DamageKind::LightningBolt, this, this, position);
+    for (Entity *entity : world.entitiesIn(box)) {
+      if (!entity || entity == this || !entity->isAlive())
+        continue;
+      if (!entity->fireImmune())
+        entity->igniteForSeconds(8.0f);
+      entity->hurtServer(world, src, 5.0f);
+    }
+  }
+}
+
+// ============================================================================
+// FishingHook (`minecraft:fishing_bobber`)
+// ============================================================================
+
+namespace {
+Entity *findWorldEntityById(World &world, int entityId) {
+  for (const auto &e : world.entities) {
+    if (e && !e->isRemoved() && e->id == entityId)
+      return e.get();
+  }
+  return nullptr;
+}
+} // namespace
+
+FishingHook::FishingHook() : Projectile("minecraft:fishing_bobber") {
+  entityData_.define(kDataHookedEntityId, EntityDataSerializer::Int, 0);
+  entityData_.define(kDataBitingId, EntityDataSerializer::Boolean, false);
+}
+
+FishingHook::FishingHook(World &world, ServerPlayer &player, int luckValue,
+                         int lureSpeedValue)
+    : FishingHook() {
+  luck = std::max(0, luckValue);
+  lureSpeed = std::max(0, lureSpeedValue);
+  setOwner(&player);
+
+  const float xRot1 = player.pitch;
+  const float yRot1 = player.yaw;
+  constexpr double degToRad = std::numbers::pi / 180.0;
+  const float yCos =
+      std::cos(-yRot1 * static_cast<float>(degToRad) -
+               static_cast<float>(std::numbers::pi));
+  const float ySin =
+      std::sin(-yRot1 * static_cast<float>(degToRad) -
+               static_cast<float>(std::numbers::pi));
+  const float xCos = -std::cos(-xRot1 * static_cast<float>(degToRad));
+  const float xSin = std::sin(-xRot1 * static_cast<float>(degToRad));
+  const double x1 = player.position.x - static_cast<double>(ySin) * 0.3;
+  const double y1 = player.eyePosition().y;
+  const double z1 = player.position.z - static_cast<double>(yCos) * 0.3;
+  setPos(x1, y1, z1);
+  yaw = yRot1;
+  pitch = xRot1;
+  setOldPosAndRot();
+
+  const double safeXCos =
+      std::abs(static_cast<double>(xCos)) < 1.0e-5 ? 1.0e-5 : xCos;
+  Vec3 newMov{
+      -static_cast<double>(ySin),
+      std::clamp(-static_cast<double>(xSin) / safeXCos, -5.0, 5.0),
+      -static_cast<double>(yCos),
+  };
+  const double dist = std::sqrt(newMov.lengthSqr());
+  auto tri = [&]() {
+    return 0.5 +
+           (world.random.nextDouble() - world.random.nextDouble()) * 0.0103365;
+  };
+  if (dist > 1.0e-7) {
+    newMov = {
+        newMov.x * (0.6 / dist + tri()),
+        newMov.y * (0.6 / dist + tri()),
+        newMov.z * (0.6 / dist + tri()),
+    };
+  }
+  setDeltaMovement(newMov);
+  const double horiz = std::sqrt(newMov.x * newMov.x + newMov.z * newMov.z);
+  yaw = static_cast<float>(std::atan2(newMov.x, newMov.z) * 180.0 /
+                           std::numbers::pi);
+  pitch = static_cast<float>(std::atan2(newMov.y, horiz) * 180.0 /
+                             std::numbers::pi);
+  oldYaw = yaw;
+  oldPitch = pitch;
+}
+
+void FishingHook::syncDataFields() {
+  entityData_.set(kDataHookedEntityId,
+                  hookedInEntityId ? (*hookedInEntityId + 1) : 0);
+  entityData_.set(kDataBitingId, biting);
+}
+
+bool FishingHook::canHitEntity(const Entity &target) const {
+  return Projectile::canHitEntity(target) ||
+         (!target.isRemoved() && target.isAlive() && target.isItemEntity());
+}
+
+void FishingHook::onHitEntity(World &world, const EntityHitResult &hit) {
+  Projectile::onHitEntity(world, hit);
+  if (hit.entity && !hit.entity->isRemoved()) {
+    hookedInEntityId = hit.entity->id;
+    syncDataFields();
+  }
+}
+
+void FishingHook::onHitBlock(World &world, const BlockHitResult &hit) {
+  Projectile::onHitBlock(world, hit);
+  const Vec3 diff = hit.location - position;
+  const double len = std::sqrt(deltaMovement.lengthSqr());
+  if (len > 1.0e-7) {
+    const double d = std::sqrt(diff.lengthSqr());
+    setDeltaMovement(deltaMovement * (d / len));
+  } else {
+    setDeltaMovement(0.0, 0.0, 0.0);
+  }
+}
+
+void FishingHook::clearOwnerHook(World &world) {
+  if (auto *owner = dynamic_cast<ServerPlayer *>(getOwner(world))) {
+    if (owner->fishingHookId == id)
+      owner->fishingHookId.reset();
+  }
+}
+
+bool FishingHook::shouldStopFishing(World &, ServerPlayer &owner) {
+  if (!owner.isRemoved() && owner.isAlive() && !owner.isSpectator()) {
+    const bool mainRod =
+        owner.getItemBySlot(EquipmentSlot::MainHand).is(Items::FISHING_ROD);
+    const bool offRod =
+        owner.getItemBySlot(EquipmentSlot::OffHand).is(Items::FISHING_ROD);
+    if ((mainRod || offRod) && distanceToSqr(owner) <= 1024.0)
+      return false;
+  }
+  if (owner.fishingHookId == id)
+    owner.fishingHookId.reset();
+  discard();
+  return true;
+}
+
+bool FishingHook::calculateOpenWater(const World &world, Pos blockPos) const {
+  // 26.1 FishingHook.calculateOpenWater: check 5x4x5 layers y in [-1..2].
+  enum class LayerType { AboveWater, InsideWater, Invalid };
+  auto classifyBlock = [&](Pos p) -> LayerType {
+    if (!world.isLoaded(p))
+      return LayerType::Invalid;
+    const BlockState s = world.getBlock(p);
+    if (s.isAir() || s.is(Blocks::LILY_PAD))
+      return LayerType::AboveWater;
+    const FluidState fs = fluidStateOf(s);
+    if (fluidHasTag(fs.getType(), FluidTag::Water) && fs.isSource() &&
+        collisionShape(s).empty()) {
+      return LayerType::InsideWater;
+    }
+    return LayerType::Invalid;
+  };
+
+  std::optional<LayerType> previousLayer;
+  for (int y = -1; y <= 2; ++y) {
+    std::optional<LayerType> layer;
+    for (int dx = -2; dx <= 2; ++dx) {
+      for (int dz = -2; dz <= 2; ++dz) {
+        const LayerType t =
+            classifyBlock({blockPos.x + dx, blockPos.y + y, blockPos.z + dz});
+        if (!layer.has_value())
+          layer = t;
+        else if (*layer != t)
+          layer = LayerType::Invalid;
+        if (*layer == LayerType::Invalid)
+          return false;
+      }
+    }
+    if (!layer.has_value() || *layer == LayerType::Invalid)
+      return false;
+    if (*layer == LayerType::AboveWater &&
+        (!previousLayer.has_value() || *previousLayer == LayerType::Invalid)) {
+      return false;
+    }
+    if (*layer == LayerType::InsideWater && previousLayer.has_value() &&
+        *previousLayer == LayerType::AboveWater) {
+      return false;
+    }
+    previousLayer = *layer;
+  }
+  return true;
+}
+
+void FishingHook::catchingFish(World &world, Pos blockPos) {
+  int fishingSpeed = 1;
+  const Pos above = blockPos.relative(Direction::Up);
+  if (world.random.nextFloat() < 0.25f && world.isRainingAt(above))
+    ++fishingSpeed;
+  if (world.random.nextFloat() < 0.5f && !world.canSeeSky(above))
+    --fishingSpeed;
+
+  if (nibble > 0) {
+    --nibble;
+    if (nibble <= 0) {
+      timeUntilLured = 0;
+      timeUntilHooked = 0;
+      biting = false;
+      entityData_.set(kDataBitingId, false);
+    }
+  } else if (timeUntilHooked > 0) {
+    timeUntilHooked -= fishingSpeed;
+    if (timeUntilHooked > 0) {
+      const double tri =
+          (world.random.nextDouble() - world.random.nextDouble()) * 9.188;
+      fishAngle_ += static_cast<float>(tri);
+      const float rad = fishAngle_ * static_cast<float>(std::numbers::pi / 180.0);
+      const float sinA = std::sin(rad);
+      const float cosA = std::cos(rad);
+      const double fishX = position.x + static_cast<double>(sinA) *
+                                            static_cast<double>(timeUntilHooked) *
+                                            0.1;
+      const double fishY = std::floor(position.y) + 1.0;
+      const double fishZ = position.z + static_cast<double>(cosA) *
+                                            static_cast<double>(timeUntilHooked) *
+                                            0.1;
+      const Pos splashPos{static_cast<int>(std::floor(fishX)),
+                          static_cast<int>(std::floor(fishY - 1.0)),
+                          static_cast<int>(std::floor(fishZ))};
+      if (world.isLoaded(splashPos) &&
+          world.getBlock(splashPos).is(Blocks::WATER)) {
+        if (world.random.nextFloat() < 0.15f) {
+          world.sendParticles("minecraft:bubble", {fishX, fishY - 0.1, fishZ},
+                              1, {sinA, 0.1, cosA}, 0.0f);
+        }
+        const float xOffset = sinA * 0.04f;
+        const float zOffset = cosA * 0.04f;
+        world.sendParticles("minecraft:fishing", {fishX, fishY, fishZ}, 0,
+                            {zOffset, 0.01, -xOffset}, 1.0f);
+        world.sendParticles("minecraft:fishing", {fishX, fishY, fishZ}, 0,
+                            {-zOffset, 0.01, xOffset}, 1.0f);
+      }
+    } else {
+      world.playSound("minecraft:entity.fishing_bobber.splash",
+                      SoundSource::Neutral, position, 0.25f,
+                      1.0f + (world.random.nextFloat() -
+                              world.random.nextFloat()) *
+                                 0.4f);
+      const double y = std::floor(position.y) + 0.5;
+      const double w = static_cast<double>(dimensions().width);
+      const int count = static_cast<int>(1.0 + w * 20.0);
+      world.sendParticles("minecraft:bubble", {position.x, y, position.z},
+                          count, {w, 0.0, w}, 0.2f);
+      world.sendParticles("minecraft:fishing", {position.x, y, position.z},
+                          count, {w, 0.0, w}, 0.2f);
+      nibble = 20 + world.random.nextInt(21);
+      biting = true;
+      entityData_.set(kDataBitingId, true);
+    }
+  } else if (timeUntilLured > 0) {
+    timeUntilLured -= fishingSpeed;
+    float teaseChance = 0.15f;
+    if (timeUntilLured < 20)
+      teaseChance += static_cast<float>(20 - timeUntilLured) * 0.05f;
+    else if (timeUntilLured < 40)
+      teaseChance += static_cast<float>(40 - timeUntilLured) * 0.02f;
+    else if (timeUntilLured < 60)
+      teaseChance += static_cast<float>(60 - timeUntilLured) * 0.01f;
+
+    if (world.random.nextFloat() < teaseChance) {
+      const float angle = (world.random.nextFloat() * 360.0f) *
+                          static_cast<float>(std::numbers::pi / 180.0);
+      const float dist = 25.0f + world.random.nextFloat() * 35.0f;
+      const double fishX = position.x + std::sin(angle) * dist * 0.1;
+      const double fishY = std::floor(position.y) + 1.0;
+      const double fishZ = position.z + std::cos(angle) * dist * 0.1;
+      const Pos splashPos{static_cast<int>(std::floor(fishX)),
+                          static_cast<int>(std::floor(fishY - 1.0)),
+                          static_cast<int>(std::floor(fishZ))};
+      if (world.isLoaded(splashPos) &&
+          world.getBlock(splashPos).is(Blocks::WATER)) {
+        world.sendParticles("minecraft:splash", {fishX, fishY, fishZ},
+                            2 + world.random.nextInt(2), {0.1, 0.0, 0.1}, 0.0f);
+      }
+    }
+
+    if (timeUntilLured <= 0) {
+      fishAngle_ = world.random.nextFloat() * 360.0f;
+      timeUntilHooked = 20 + world.random.nextInt(61);
+    }
+  } else {
+    timeUntilLured = 100 + world.random.nextInt(501) - lureSpeed;
+  }
+}
+
+void FishingHook::tick(World &world) {
+  Projectile::tick(world);
+  auto *owner = dynamic_cast<ServerPlayer *>(getOwner(world));
+  if (!owner) {
+    discard();
+    return;
+  }
+  if (shouldStopFishing(world, *owner))
+    return;
+
+  if (onGround) {
+    ++life;
+    if (life >= 1200) {
+      clearOwnerHook(world);
+      discard();
+      return;
+    }
+  } else {
+    life = 0;
+  }
+
+  float liquidH = 0.0f;
+  const Pos bpos = blockPosition();
+  const BlockState bstate = world.getBlock(bpos);
+  const FluidState fstate = fluidStateOf(bstate);
+  if (fluidHasTag(fstate.getType(), FluidTag::Water)) {
+    liquidH = tuff::fluidHeight(world, bpos, fstate);
+  }
+  const bool inWater = liquidH > 0.0f;
+
+  if (currentState == State::Flying) {
+    if (hookedInEntityId.has_value()) {
+      setDeltaMovement(0.0, 0.0, 0.0);
+      currentState = State::HookedInEntity;
+      return;
+    }
+    if (inWater) {
+      setDeltaMovement(deltaMovement.x * 0.3, deltaMovement.y * 0.2,
+                       deltaMovement.z * 0.3);
+      currentState = State::Bobbing;
+      return;
+    }
+
+    const Vec3 cur = position;
+    Vec3 next = cur + deltaMovement;
+    const BlockHitResult blockHit = world.clipBlock(cur, next, false);
+    if (blockHit.hit)
+      next = blockHit.location;
+    const Aabb searchBox = boundingBox().expandTowards(next - cur).inflate(1.0);
+    const auto entityHit =
+        world.clipEntity(this, cur, next, searchBox,
+                         [&](const Entity &e) { return canHitEntity(e); });
+    if (entityHit.has_value()) {
+      onHitEntity(world, *entityHit);
+    } else if (blockHit.hit) {
+      onHitBlock(world, blockHit);
+    }
+  } else if (currentState == State::HookedInEntity) {
+    if (hookedInEntityId.has_value()) {
+      Entity *target = findWorldEntityById(world, *hookedInEntityId);
+      if (target && !target->isRemoved() && target->isAlive()) {
+        setPos(target->position.x,
+               target->position.y +
+                   static_cast<double>(target->dimensions().height) * 0.8,
+               target->position.z);
+      } else {
+        hookedInEntityId.reset();
+        syncDataFields();
+        currentState = State::Flying;
+      }
+    }
+    return;
+  } else if (currentState == State::Bobbing) {
+    const Vec3 mov = deltaMovement;
+    double force = position.y + mov.y - static_cast<double>(bpos.y) -
+                   static_cast<double>(liquidH);
+    if (std::abs(force) < 0.01) {
+      const double sign = force > 0.0 ? 1.0 : (force < 0.0 ? -1.0 : 0.0);
+      force += sign * 0.1;
+    }
+    setDeltaMovement(
+        mov.x * 0.9,
+        mov.y - force * static_cast<double>(world.random.nextFloat()) * 0.2,
+        mov.z * 0.9);
+    if (nibble <= 0 && timeUntilHooked <= 0) {
+      openWater_ = true;
+    } else {
+      openWater_ = openWater_ && outOfWaterTime_ < 10 &&
+                   calculateOpenWater(world, bpos);
+    }
+
+    if (inWater) {
+      outOfWaterTime_ = std::max(0, outOfWaterTime_ - 1);
+      if (biting) {
+        deltaMovement.y += -0.1 * static_cast<double>(world.random.nextFloat()) *
+                           static_cast<double>(world.random.nextFloat());
+      }
+      catchingFish(world, bpos);
+    } else {
+      outOfWaterTime_ = std::min(10, outOfWaterTime_ + 1);
+    }
+  }
+
+  if (!inWater && !onGround && !hookedInEntityId.has_value()) {
+    deltaMovement.y -= 0.03;
+  }
+
+  move(world, MoverType::Self, deltaMovement);
+  applyEffectsFromBlocks(world);
+  updateRotation();
+  if (currentState == State::Flying && (onGround || horizontalCollision)) {
+    setDeltaMovement(0.0, 0.0, 0.0);
+  }
+  deltaMovement = deltaMovement * 0.92;
+  reapplyPosition();
+}
+
+int FishingHook::retrieve(World &world, ItemStack &rodStack) {
+  auto *owner = dynamic_cast<ServerPlayer *>(getOwner(world));
+  if (!owner || shouldStopFishing(world, *owner))
+    return 0;
+
+  int dmg = 0;
+  if (hookedInEntityId.has_value()) {
+    if (Entity *target = findWorldEntityById(world, *hookedInEntityId)) {
+      const Vec3 delta = (owner->position - position) * 0.1;
+      target->addDeltaMovement(delta);
+      world.broadcastEntityEvent(*this, 31);
+      dmg = target->isItemEntity() ? 3 : 5;
+    }
+  } else if (nibble > 0) {
+    if (const LootTable *table =
+            world.lootTables().find("minecraft:gameplay/fishing")) {
+      LootParams params;
+      params.world = &world;
+      params.origin = position;
+      params.thisEntity = this;
+      params.tool = &rodStack;
+      params.luck = static_cast<float>(luck) +
+                    static_cast<float>(
+                        owner->attributes().getValue(AttributeId::Luck));
+      for (ItemStack &caught : table->getRandomItems(params)) {
+        if (caught.empty())
+          continue;
+        auto itemEnt = std::make_shared<ItemEntity>(world, position, caught);
+        const double xa = owner->position.x - position.x;
+        const double ya = owner->position.y - position.y;
+        const double za = owner->position.z - position.z;
+        const double dist = std::sqrt(xa * xa + ya * ya + za * za);
+        itemEnt->setDeltaMovement(xa * 0.1,
+                                  ya * 0.1 + std::sqrt(dist) * 0.08,
+                                  za * 0.1);
+        world.addEntity(std::move(itemEnt));
+        const int xp = 1 + world.random.nextInt(6);
+        world.addEntity(std::make_shared<ExperienceOrb>(
+            world,
+            Vec3{owner->position.x, owner->position.y + 0.5,
+                 owner->position.z + 0.5},
+            xp));
+      }
+    }
+    dmg = 1;
+  }
+
+  if (onGround)
+    dmg = 2;
+
+  clearOwnerHook(world);
+  discard();
+  return dmg;
+}
+
+// ============================================================================
+// FireworkRocketEntity (`minecraft:firework_rocket`)
+// ============================================================================
+
+FireworkRocketEntity::FireworkRocketEntity()
+    : Projectile("minecraft:firework_rocket"),
+      item(itemStack(Items::FIREWORK_ROCKET, 1)) {
+  entityData_.define(kDataFireworksItemId, EntityDataSerializer::ItemStack,
+                     item);
+  entityData_.define(kDataAttachedToTargetId,
+                     EntityDataSerializer::OptionalUnsignedInt,
+                     std::optional<std::uint32_t>{});
+  entityData_.define(kDataShotAtAngleId, EntityDataSerializer::Boolean, false);
+}
+
+void FireworkRocketEntity::initFromStack(World &world, const ItemStack &stack) {
+  item = stack.empty() ? itemStack(Items::FIREWORK_ROCKET, 1) : stack;
+  item.count = 1;
+  int flightCount = 1;
+  if (item.components && item.components->fireworks) {
+    flightCount += static_cast<int>(item.components->fireworks->flightDuration);
+  }
+  auto tri = [&]() {
+    return (world.random.nextDouble() - world.random.nextDouble()) * 0.002297;
+  };
+  setDeltaMovement(tri(), 0.05, tri());
+  lifetime = 10 * flightCount + world.random.nextInt(6) +
+             world.random.nextInt(7);
+  syncDataFields();
+}
+
+FireworkRocketEntity::FireworkRocketEntity(World &world, Vec3 pos,
+                                           ItemStack stack)
+    : FireworkRocketEntity() {
+  life = 0;
+  setPos(pos);
+  oldPosition = pos;
+  initFromStack(world, stack);
+}
+
+FireworkRocketEntity::FireworkRocketEntity(World &world, Vec3 pos,
+                                           ItemStack stack, const Entity *owner,
+                                           bool shotAtAngleValue)
+    : FireworkRocketEntity(world, pos, std::move(stack)) {
+  setOwner(owner);
+  shotAtAngle = shotAtAngleValue;
+  syncDataFields();
+}
+
+FireworkRocketEntity::FireworkRocketEntity(World &world, ItemStack stack,
+                                           LivingEntity &attached)
+    : FireworkRocketEntity(world, attached.position, std::move(stack),
+                           &attached, false) {
+  attachedToEntityId = attached.id;
+  syncDataFields();
+}
+
+void FireworkRocketEntity::syncDataFields() {
+  entityData_.set(kDataFireworksItemId, item);
+  if (attachedToEntityId.has_value() && *attachedToEntityId >= 0) {
+    entityData_.set(
+        kDataAttachedToTargetId,
+        std::optional<std::uint32_t>{static_cast<std::uint32_t>(*attachedToEntityId)});
+  } else {
+    entityData_.set(kDataAttachedToTargetId, std::optional<std::uint32_t>{});
+  }
+  entityData_.set(kDataShotAtAngleId, shotAtAngle);
+}
+
+void FireworkRocketEntity::onHitEntity(World &world, const EntityHitResult &hit) {
+  Projectile::onHitEntity(world, hit);
+  explode(world);
+}
+
+void FireworkRocketEntity::onHitBlock(World &world, const BlockHitResult &hit) {
+  Projectile::onHitBlock(world, hit);
+  if (item.components && item.components->fireworks &&
+      !item.components->fireworks->explosions.empty()) {
+    explode(world);
+  }
+}
+
+void FireworkRocketEntity::dealExplosionDamage(World &world) {
+  if (!item.components || !item.components->fireworks ||
+      item.components->fireworks->explosions.empty()) {
+    return;
+  }
+  const float damageAmount =
+      5.0f +
+      static_cast<float>(item.components->fireworks->explosions.size()) * 2.0f;
+  DamageSource src = DamageSource::fromKind(DamageKind::Explosion,
+                                            getOwner(world), this, position);
+  src.canBreakArmorStand = true;
+
+  if (attachedToEntityId.has_value()) {
+    if (Entity *e = findWorldEntityById(world, *attachedToEntityId);
+        e && e->isLiving() && e->isAlive()) {
+      e->hurtServer(world, src, damageAmount);
+    }
+  }
+
+  const Aabb aoe = boundingBox().inflate(5.0);
+  for (Entity *target : world.entitiesIn(aoe)) {
+    if (!target || !target->isLiving() || !target->isAlive())
+      continue;
+    if (attachedToEntityId.has_value() && target->id == *attachedToEntityId)
+      continue;
+    const double distSq = distanceToSqr(*target);
+    if (distSq > 25.0)
+      continue;
+    bool canSee = false;
+    for (int testStep = 0; testStep < 2; ++testStep) {
+      const Vec3 to{
+          target->position.x,
+          target->position.y +
+              0.5 * static_cast<double>(testStep) *
+                  static_cast<double>(target->dimensions().height),
+          target->position.z,
+      };
+      if (!world.clipBlock(position, to, false).hit) {
+        canSee = true;
+        break;
+      }
+    }
+    if (canSee) {
+      const double dist = std::sqrt(distSq);
+      const float scaledDamage =
+          damageAmount *
+          static_cast<float>(std::sqrt(std::max(0.0, (5.0 - dist) / 5.0)));
+      target->hurtServer(world, src, scaledDamage);
+    }
+  }
+}
+
+void FireworkRocketEntity::explode(World &world) {
+  world.broadcastEntityEvent(*this, 17);
+  world.playSound("minecraft:entity.firework_rocket.blast", SoundSource::Ambient,
+                  position, 3.0f, 1.0f);
+  world.gameEvent(GameEventId::Explode, position,
+                  GameEventContext::of(getOwner(world)));
+  dealExplosionDamage(world);
+  discard();
+}
+
+void FireworkRocketEntity::tick(World &world) {
+  Projectile::tick(world);
+  std::optional<EntityHitResult> entityHit;
+  BlockHitResult blockHit;
+
+  if (attachedToEntityId.has_value()) {
+    Entity *raw = findWorldEntityById(world, *attachedToEntityId);
+    auto *target = dynamic_cast<LivingEntity *>(raw);
+    if (target && target->isAlive()) {
+      if (target->isFallFlying()) {
+        constexpr double degToRad = std::numbers::pi / 180.0;
+        const double rx = static_cast<double>(target->pitch) * degToRad;
+        const double ry = -static_cast<double>(target->yaw) * degToRad;
+        const double cosP = std::cos(rx);
+        const Vec3 look{std::sin(ry) * cosP, -std::sin(rx),
+                        std::cos(ry) * cosP};
+        const Vec3 mov = target->deltaMovement;
+        target->setDeltaMovement(
+            mov + Vec3{look.x * 0.1 + (look.x * 1.5 - mov.x) * 0.5,
+                       look.y * 0.1 + (look.y * 1.5 - mov.y) * 0.5,
+                       look.z * 0.1 + (look.z * 1.5 - mov.z) * 0.5});
+        ++target->motionRevision;
+      }
+      setPos(target->position);
+      setDeltaMovement(target->deltaMovement);
+    }
+    const Vec3 cur = position;
+    const Vec3 next = cur + deltaMovement;
+    blockHit = world.clipBlock(cur, next, false);
+    const Vec3 clipEnd = blockHit.hit ? blockHit.location : next;
+    const Aabb searchBox =
+        boundingBox().expandTowards(clipEnd - cur).inflate(1.0);
+    entityHit = world.clipEntity(
+        this, cur, clipEnd, searchBox,
+        [&](const Entity &e) { return canHitEntity(e); });
+  } else {
+    if (!shotAtAngle) {
+      const double horizAccel = horizontalCollision ? 1.0 : 1.15;
+      deltaMovement = {deltaMovement.x * horizAccel, deltaMovement.y + 0.04,
+                       deltaMovement.z * horizAccel};
+    }
+    const Vec3 movement = deltaMovement;
+    const Vec3 cur = position;
+    const Vec3 next = cur + movement;
+    blockHit = world.clipBlock(cur, next, false);
+    const Vec3 clipEnd = blockHit.hit ? blockHit.location : next;
+    const Aabb searchBox =
+        boundingBox().expandTowards(clipEnd - cur).inflate(1.0);
+    entityHit = world.clipEntity(
+        this, cur, clipEnd, searchBox,
+        [&](const Entity &e) { return canHitEntity(e); });
+    move(world, MoverType::Self, movement);
+    applyEffectsFromBlocks(world);
+    setDeltaMovement(movement);
+  }
+
+  if (!noPhysics && isAlive()) {
+    if (entityHit.has_value()) {
+      onHitEntity(world, *entityHit);
+    } else if (blockHit.hit) {
+      onHitBlock(world, blockHit);
+    }
+  }
+  if (isRemoved())
+    return;
+
+  updateRotation();
+  if (life == 0 && !launchSoundPlayed_ && !isSilent()) {
+    launchSoundPlayed_ = true;
+    world.playSound("minecraft:entity.firework_rocket.launch",
+                    SoundSource::Ambient, position, 3.0f, 1.0f);
+  }
+  ++life;
+  world.sendParticles("minecraft:firework", position, 1, {0.0, 0.0, 0.0},
+                      0.05f);
+  if (life > lifetime) {
+    explode(world);
+  }
+}
+
+void FireworkRocketEntity::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  Projectile::addAdditionalSaveData(compound);
+  addTag(compound, "Life", intTag(3, life));
+  addTag(compound, "LifeTime", intTag(3, lifetime));
+  if (!item.empty())
+    addTag(compound, "FireworksItem", encodeItemStackTag(item));
+  addTag(compound, "ShotAtAngle", intTag(1, shotAtAngle ? 1 : 0));
+}
+
+void FireworkRocketEntity::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  Projectile::readAdditionalSaveData(compound);
+  if (auto l = integerField(compound, "Life"))
+    life = static_cast<int>(*l);
+  if (auto lt = integerField(compound, "LifeTime"))
+    lifetime = static_cast<int>(*lt);
+  if (const nbt::Tag *it = field(compound, "FireworksItem")) {
+    ItemStack stack;
+    if (decodeItemStackTag(*it, stack))
+      item = std::move(stack);
+  }
+  if (auto sa = integerField(compound, "ShotAtAngle"))
+    shotAtAngle = (*sa != 0);
 }
 
 } // namespace tuff

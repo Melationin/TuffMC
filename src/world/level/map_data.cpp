@@ -1,0 +1,419 @@
+#include "tuff/world/level/map_data.hpp"
+
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/level/world.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <string_view>
+#include <utility>
+
+namespace tuff {
+namespace {
+
+constexpr std::array<std::pair<std::string_view, std::uint8_t>, 16>
+    kDyeColorMapIds{{
+        {"white", 3},
+        {"orange", 15},
+        {"magenta", 16},
+        {"light_blue", 17},
+        {"yellow", 18},
+        {"lime", 19},
+        {"pink", 20},
+        {"gray", 21},
+        {"light_gray", 22},
+        {"cyan", 23},
+        {"purple", 24},
+        {"blue", 25},
+        {"brown", 26},
+        {"green", 27},
+        {"red", 28},
+        {"black", 29},
+    }};
+
+constexpr std::array<std::pair<std::string_view, std::uint8_t>, 16>
+    kTerracottaColorMapIds{{
+        {"white", 36},
+        {"orange", 37},
+        {"magenta", 38},
+        {"light_blue", 39},
+        {"yellow", 40},
+        {"lime", 41},
+        {"pink", 42},
+        {"gray", 43},
+        {"light_gray", 44},
+        {"cyan", 45},
+        {"purple", 46},
+        {"blue", 47},
+        {"brown", 48},
+        {"green", 49},
+        {"red", 50},
+        {"black", 51},
+    }};
+
+std::optional<std::uint8_t> matchColorPrefix(
+    std::string_view name,
+    const std::array<std::pair<std::string_view, std::uint8_t>, 16> &table) {
+  for (const auto &[prefix, colorId] : table) {
+    if (name.starts_with(prefix) && name.size() > prefix.size() &&
+        name[prefix.size()] == '_') {
+      return colorId;
+    }
+  }
+  return std::nullopt;
+}
+
+std::pair<int, BlockState> findTopSurfaceBlock(const World &world, int x,
+                                               int z) {
+  const int minY = world.minY();
+  const int maxY = world.maxY();
+  const int cx = x >> 4;
+  const int cz = z >> 4;
+  if (!world.isChunkLoaded(cx, cz))
+    return {minY, Blocks::AIR.defaultState()};
+
+  int y = world.height(HeightmapType::WorldSurface, x, z);
+  if (y < minY || y >= maxY)
+    y = maxY - 1;
+  // Fallback when chunks were populated via rawSetBlock without priming heightmaps.
+  if (y == minY && world.getBlock(Pos{x, y, z}).isAir()) {
+    const int topSec = (maxY - 1 - minY) >> 4;
+    for (int si = topSec; si >= 0; --si) {
+      const int secY = minY + si * 16;
+      const BlockSection *sec = world.loadedSectionAt(Pos{x, secY, z});
+      if (!sec || sec->hasOnlyAir())
+        continue;
+      y = std::min(maxY - 1, secY + 15);
+      break;
+    }
+  }
+
+  for (; y >= minY; --y) {
+    const BlockState s = world.getBlock(Pos{x, y, z});
+    if (blockMapColorId(s) != 0)
+      return {y, s};
+  }
+  return {minY, Blocks::BEDROCK.defaultState()};
+}
+
+} // namespace
+
+std::uint8_t blockMapColorId(const BlockState &state) {
+  if (state.isAir())
+    return 0;
+
+  const Block &blk = state.block();
+  const std::string_view shortName = state.shortName();
+
+  // Water / fluids
+  if (state.is(Blocks::WATER) || state.is(Blocks::BUBBLE_COLUMN) ||
+      state.is(Blocks::KELP) || state.is(Blocks::KELP_PLANT) ||
+      state.is(Blocks::SEAGRASS) || state.is(Blocks::TALL_SEAGRASS) ||
+      state.getView("waterlogged") == "true") {
+    return 12; // WATER
+  }
+  if (state.is(Blocks::LAVA) || state.is(Blocks::FIRE) ||
+      state.is(Blocks::SOUL_FIRE) || state.is(Blocks::REDSTONE_BLOCK) ||
+      state.is(Blocks::TNT)) {
+    return 4; // FIRE
+  }
+
+  // Transparent non-map-colored blocks (MapColor.NONE = 0)
+  if (state.is(Blocks::GLASS) || state.is(Blocks::GLASS_PANE) ||
+      state.is(Blocks::BARRIER) || state.is(Blocks::LIGHT) ||
+      state.is(Blocks::STRUCTURE_VOID) || state.is(Blocks::TORCH) ||
+      state.is(Blocks::WALL_TORCH) || state.is(Blocks::SOUL_TORCH) ||
+      state.is(Blocks::SOUL_WALL_TORCH) || state.is(Blocks::REDSTONE_TORCH) ||
+      state.is(Blocks::REDSTONE_WALL_TORCH) || state.is(Blocks::REDSTONE_WIRE) ||
+      state.is(Blocks::LADDER) || state.is(Blocks::SCAFFOLDING) ||
+      blk.isRail() || blk.isButton() || blk.isIronBars()) {
+    return 0;
+  }
+
+  if (state.is(Blocks::GRASS_BLOCK) || state.is(Blocks::SLIME_BLOCK))
+    return 1; // GRASS
+  if (state.is(Blocks::SAND) || state.is(Blocks::SUSPICIOUS_SAND) ||
+      state.is(Blocks::SANDSTONE) || state.is(Blocks::CHISELED_SANDSTONE) ||
+      state.is(Blocks::CUT_SANDSTONE) || state.is(Blocks::SMOOTH_SANDSTONE) ||
+      state.is(Blocks::END_STONE) || state.is(Blocks::END_STONE_BRICKS) ||
+      state.is(Blocks::GLOWSTONE) || state.is(Blocks::BONE_BLOCK) ||
+      state.is(Blocks::BIRCH_PLANKS) || state.is(Blocks::BIRCH_LOG) ||
+      state.is(Blocks::BIRCH_WOOD) || state.is(Blocks::HAY_BLOCK) ||
+      state.is(Blocks::SPONGE) || state.is(Blocks::WET_SPONGE)) {
+    return 2; // SAND
+  }
+  if (state.is(Blocks::COBWEB) || state.is(Blocks::MUSHROOM_STEM))
+    return 3; // WOOL
+  if (state.is(Blocks::ICE) || state.is(Blocks::PACKED_ICE) ||
+      state.is(Blocks::BLUE_ICE) || state.is(Blocks::FROSTED_ICE)) {
+    return 5; // ICE
+  }
+  if (state.is(Blocks::IRON_BLOCK) || state.is(Blocks::RAW_IRON_BLOCK))
+    return state.is(Blocks::RAW_IRON_BLOCK) ? 60 : 6; // RAW_IRON / METAL
+  if (state.is(Blocks::HEAVY_WEIGHTED_PRESSURE_PLATE) ||
+      state.is(Blocks::ANVIL) || state.is(Blocks::CHIPPED_ANVIL) ||
+      state.is(Blocks::DAMAGED_ANVIL) || state.is(Blocks::BREWING_STAND) ||
+      state.is(Blocks::PISTON_HEAD)) {
+    return 6; // METAL
+  }
+  if (blk.isLeaves() || blk.isSapling() || blk.isFlower() ||
+      blk.isVegetation() || state.is(Blocks::CACTUS) ||
+      state.is(Blocks::SUGAR_CANE) || state.is(Blocks::VINE) ||
+      state.is(Blocks::LILY_PAD) || state.is(Blocks::BAMBOO) ||
+      state.is(Blocks::MELON) || state.is(Blocks::MOSS_BLOCK) ||
+      state.is(Blocks::MOSS_CARPET)) {
+    return 7; // PLANT
+  }
+  if (state.is(Blocks::SNOW) || state.is(Blocks::SNOW_BLOCK) ||
+      state.is(Blocks::POWDER_SNOW) || state.is(Blocks::WHITE_CONCRETE)) {
+    return 8; // SNOW
+  }
+  if (state.is(Blocks::CLAY) || state.is(Blocks::INFESTED_STONE))
+    return 9; // CLAY
+  if (state.is(Blocks::DIRT) || state.is(Blocks::COARSE_DIRT) ||
+      state.is(Blocks::ROOTED_DIRT) || state.is(Blocks::FARMLAND) ||
+      state.is(Blocks::DIRT_PATH) || state.is(Blocks::GRANITE) ||
+      state.is(Blocks::POLISHED_GRANITE) || state.is(Blocks::JUNGLE_PLANKS) ||
+      state.is(Blocks::JUNGLE_LOG) || state.is(Blocks::JUNGLE_WOOD) ||
+      state.is(Blocks::PACKED_MUD) || state.is(Blocks::MUD_BRICKS)) {
+    return 10; // DIRT
+  }
+  if (state.is(Blocks::OAK_PLANKS) || state.is(Blocks::OAK_LOG) ||
+      state.is(Blocks::OAK_WOOD) || state.is(Blocks::CHEST) ||
+      state.is(Blocks::TRAPPED_CHEST) || state.is(Blocks::BARREL) ||
+      state.is(Blocks::CRAFTING_TABLE) || state.is(Blocks::BOOKSHELF)) {
+    return 13; // WOOD
+  }
+  if (state.is(Blocks::QUARTZ_BLOCK) || state.is(Blocks::SMOOTH_QUARTZ) ||
+      state.is(Blocks::QUARTZ_PILLAR) || state.is(Blocks::DIORITE) ||
+      state.is(Blocks::POLISHED_DIORITE) || state.is(Blocks::CALCITE) ||
+      state.is(Blocks::SEA_LANTERN) || state.is(Blocks::BIRCH_LOG)) {
+    return 14; // QUARTZ
+  }
+  if (state.is(Blocks::GOLD_BLOCK) || state.is(Blocks::RAW_GOLD_BLOCK) ||
+      state.is(Blocks::LIGHT_WEIGHTED_PRESSURE_PLATE)) {
+    return 30; // GOLD
+  }
+  if (state.is(Blocks::DIAMOND_BLOCK) || state.is(Blocks::BEACON) ||
+      state.is(Blocks::PRISMARINE_BRICKS) || state.is(Blocks::DARK_PRISMARINE)) {
+    return 31; // DIAMOND
+  }
+  if (state.is(Blocks::LAPIS_BLOCK))
+    return 32; // LAPIS
+  if (state.is(Blocks::EMERALD_BLOCK))
+    return 33; // EMERALD
+  if (state.is(Blocks::PODZOL) || state.is(Blocks::SPRUCE_PLANKS) ||
+      state.is(Blocks::SPRUCE_LOG) || state.is(Blocks::SPRUCE_WOOD) ||
+      state.is(Blocks::SOUL_SAND) || state.is(Blocks::SOUL_SOIL)) {
+    return 34; // PODZOL
+  }
+  if (state.is(Blocks::NETHERRACK) || state.is(Blocks::NETHER_BRICKS) ||
+      state.is(Blocks::RED_NETHER_BRICKS) || state.is(Blocks::NETHER_QUARTZ_ORE) ||
+      state.is(Blocks::NETHER_GOLD_ORE) || state.is(Blocks::MAGMA_BLOCK)) {
+    return 35; // NETHER
+  }
+  if (state.is(Blocks::CRIMSON_NYLIUM))
+    return 52;
+  if (state.is(Blocks::CRIMSON_STEM) || state.is(Blocks::CRIMSON_PLANKS))
+    return 53;
+  if (state.is(Blocks::CRIMSON_HYPHAE))
+    return 54;
+  if (state.is(Blocks::WARPED_NYLIUM))
+    return 55;
+  if (state.is(Blocks::WARPED_STEM) || state.is(Blocks::WARPED_PLANKS))
+    return 56;
+  if (state.is(Blocks::WARPED_HYPHAE))
+    return 57;
+  if (state.is(Blocks::WARPED_WART_BLOCK))
+    return 58;
+  if (shortName.find("deepslate") != std::string_view::npos ||
+      state.is(Blocks::TUFF) || state.is(Blocks::POLISHED_TUFF)) {
+    return 59; // DEEPSLATE
+  }
+  if (state.is(Blocks::GLOW_LICHEN))
+    return 61;
+
+  if (shortName.find("terracotta") != std::string_view::npos) {
+    if (auto c = matchColorPrefix(shortName, kTerracottaColorMapIds))
+      return *c;
+    return 15; // COLOR_ORANGE (plain terracotta)
+  }
+  if (shortName.find("stained_glass") != std::string_view::npos)
+    return 0;
+  if (blk.isWool() || blk.isCarpet() || blk.isBed() || blk.isShulkerBox() ||
+      shortName.find("_concrete") != std::string_view::npos ||
+      shortName.find("_wool") != std::string_view::npos ||
+      shortName.find("_carpet") != std::string_view::npos ||
+      shortName.find("_shulker_box") != std::string_view::npos) {
+    if (auto c = matchColorPrefix(shortName, kDyeColorMapIds))
+      return *c;
+  }
+  if (state.is(Blocks::OBSIDIAN) || state.is(Blocks::CRYING_OBSIDIAN) ||
+      state.is(Blocks::BLACKSTONE) || state.is(Blocks::BASALT) ||
+      state.is(Blocks::NETHERITE_BLOCK) || state.is(Blocks::COAL_BLOCK)) {
+    return 29; // COLOR_BLACK
+  }
+  if (state.is(Blocks::MYCELIUM))
+    return 24; // COLOR_PURPLE
+  if (state.is(Blocks::PRISMARINE))
+    return 23; // COLOR_CYAN
+  if (state.is(Blocks::ACACIA_PLANKS) || state.is(Blocks::ACACIA_LOG) ||
+      state.is(Blocks::COPPER_BLOCK) || state.is(Blocks::RED_SAND) ||
+      state.is(Blocks::RED_SANDSTONE) || state.is(Blocks::PUMPKIN)) {
+    return 15; // COLOR_ORANGE
+  }
+  if (state.is(Blocks::DARK_OAK_PLANKS) || state.is(Blocks::DARK_OAK_LOG) ||
+      state.is(Blocks::DARK_OAK_WOOD)) {
+    return 26; // COLOR_BROWN
+  }
+
+  return 11; // STONE default for other opaque/solid blocks
+}
+
+MapItemSavedData MapItemSavedData::createFresh(
+    double originX, double originZ, std::uint8_t scale, bool trackingPosition,
+    bool unlimitedTracking, std::string dimension) {
+  const std::uint8_t clampedScale = std::min<std::uint8_t>(scale, 4);
+  const int size = 128 * (1 << clampedScale);
+  const int areaX = static_cast<int>(std::floor((originX + 64.0) / size));
+  const int areaZ = static_cast<int>(std::floor((originZ + 64.0) / size));
+  MapItemSavedData data;
+  data.centerX = areaX * size + size / 2 - 64;
+  data.centerZ = areaZ * size + size / 2 - 64;
+  data.scale = clampedScale;
+  data.trackingPosition = trackingPosition;
+  data.unlimitedTracking = unlimitedTracking;
+  data.locked = false;
+  data.dimension = std::move(dimension);
+  return data;
+}
+
+void MapItemSavedData::sampleWorldColors(const World &world, Pos playerPos,
+                                         int radius) {
+  if (locked || (!dimension.empty() && world.dimensionId() != dimension))
+    return;
+
+  const int stepScale = 1 << std::min<std::uint8_t>(scale, 4);
+  int effectiveRadius = radius > 0 ? radius : (128 / stepScale);
+  if (world.dimension().hasCeiling && radius <= 0)
+    effectiveRadius /= 2;
+  if (effectiveRadius <= 0)
+    return;
+
+  const int playerImgX =
+      static_cast<int>(std::floor(playerPos.x - centerX)) / stepScale + 64;
+  const int playerImgZ =
+      static_cast<int>(std::floor(playerPos.z - centerZ)) / stepScale + 64;
+  const int radiusSq = effectiveRadius * effectiveRadius;
+
+  for (int imgX = std::max(0, playerImgX - effectiveRadius + 1);
+       imgX < std::min(128, playerImgX + effectiveRadius); ++imgX) {
+    double previousAvgHeight = 0.0;
+    for (int imgZ = std::max(-1, playerImgZ - effectiveRadius - 1);
+         imgZ < std::min(128, playerImgZ + effectiveRadius); ++imgZ) {
+      const int dx = imgX - playerImgX;
+      const int dz = imgZ - playerImgZ;
+      const int distSq = dx * dx + dz * dz;
+      const int areaMinX = (centerX / stepScale + imgX - 64) * stepScale;
+      const int areaMinZ = (centerZ / stepScale + imgZ - 64) * stepScale;
+      if (!world.isChunkLoaded(areaMinX >> 4, areaMinZ >> 4))
+        continue;
+
+      std::array<int, 64> counts{};
+      int waterDepth = 0;
+      double avgHeight = 0.0;
+      if (world.dimension().hasCeiling) {
+        int noise = areaMinX + areaMinZ * 231871;
+        noise = noise * noise * 31287121 + noise * 11;
+        if (((noise >> 20) & 1) == 0)
+          counts[10] += 10; // DIRT
+        else
+          counts[11] += 100; // STONE
+        avgHeight = 100.0;
+      } else {
+        for (int ax = 0; ax < stepScale; ++ax) {
+          for (int az = 0; az < stepScale; ++az) {
+            const int wx = areaMinX + ax;
+            const int wz = areaMinZ + az;
+            auto [topY, topState] = findTopSurfaceBlock(world, wx, wz);
+            if (topY > world.minY() && !fluidStateOf(topState).isEmpty()) {
+              int solidY = topY - 1;
+              while (solidY > world.minY() &&
+                     !fluidStateOf(world.getBlock(Pos{wx, solidY, wz}))
+                          .isEmpty()) {
+                ++waterDepth;
+                --solidY;
+              }
+              ++waterDepth;
+            }
+            avgHeight += static_cast<double>(topY) / (stepScale * stepScale);
+            const std::uint8_t cid = blockMapColorId(topState);
+            if (cid < counts.size())
+              ++counts[cid];
+          }
+        }
+      }
+
+      waterDepth /= (stepScale * stepScale);
+      std::uint8_t bestColor = 0;
+      int bestCount = 0;
+      for (std::uint8_t cid = 0; cid < counts.size(); ++cid) {
+        if (counts[cid] > bestCount) {
+          bestCount = counts[cid];
+          bestColor = cid;
+        }
+      }
+
+      // MapColor.Brightness: 0=LOW, 1=NORMAL, 2=HIGH
+      std::uint8_t brightness = 1;
+      if (bestColor == 12) { // WATER
+        const double diff =
+            waterDepth * 0.1 + static_cast<double>((imgX + imgZ) & 1) * 0.2;
+        if (diff < 0.5)
+          brightness = 2;
+        else if (diff > 0.9)
+          brightness = 0;
+      } else {
+        const double diff =
+            (avgHeight - previousAvgHeight) * 4.0 / (stepScale + 4) +
+            (static_cast<double>((imgX + imgZ) & 1) - 0.5) * 0.4;
+        if (diff > 0.6)
+          brightness = 2;
+        else if (diff < -0.6)
+          brightness = 0;
+      }
+
+      previousAvgHeight = avgHeight;
+      if (imgZ >= 0 && distSq < radiusSq) {
+        colors[static_cast<std::size_t>(imgX + imgZ * 128)] =
+            static_cast<std::uint8_t>((bestColor << 2) | (brightness & 3));
+      }
+    }
+  }
+}
+
+int World::allocateMapId(MapItemSavedData data) {
+  const int id = nextMapId_++;
+  maps_.insert_or_assign(id, std::move(data));
+  return id;
+}
+
+MapItemSavedData *World::getMapData(int mapId) {
+  auto it = maps_.find(mapId);
+  return it == maps_.end() ? nullptr : &it->second;
+}
+
+const MapItemSavedData *World::getMapData(int mapId) const {
+  auto it = maps_.find(mapId);
+  return it == maps_.end() ? nullptr : &it->second;
+}
+
+void World::setMapData(int mapId, MapItemSavedData data) {
+  if (mapId >= nextMapId_)
+    nextMapId_ = mapId + 1;
+  maps_.insert_or_assign(mapId, std::move(data));
+}
+
+} // namespace tuff

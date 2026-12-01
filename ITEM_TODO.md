@@ -23,9 +23,9 @@
   - **协议 775 集成（[session.hpp](include/tuff/network/session.hpp)、[session.cpp](src/network/session.cpp)、[session_world_interaction.cpp](src/network/session_world_interaction.cpp)、[item_wire_codec.cpp](src/world/item/item_wire_codec.cpp)）**：支持创造栏、护甲与装备槽、容器/工作站/交易菜单、`use_item` / `RELEASE_USE_ITEM`、`interact` 及方块放置/破坏与物品消耗。
 
 ### 明确未完成（`// TODO` 与待逐项实现边界）
-- **部分工作站与高级消耗品**：织布机/制图台/部分特殊合成、`LingeringPotionItem` 滞留云完整联动、`OMINOUS_BOTTLE`、`SUSPICIOUS_STEW` 完整效果表与药水箭（`tipped_arrow`）仍待补全（`// TODO`）。
-- **其他持续使用物品**：`ShieldItem` 举盾格挡与 `blocks_attacks` 伤害减免、`FishingRodItem` 浮漂实体、`SpyglassItem`、`BrushItem` 考古刷扫、`GoatHorn` 号角（`InstrumentPlay`）、`Elytra` 滑翔推进（`FireworkRocketItem` / `ElytraGlide`）、三叉戟激流/忠诚回飞尚未实现（`// TODO`）。
-- **容器内嵌交互与文字/地图工具**：`BundleItem` 收纳袋槽位叠加、`WritableBookItem` / `WrittenBookItem` 书页编辑、地图与探险家地图绘制、`CompassItem` 磁石指针跟踪、`DebugStickItem` 状态切换、`KnowledgeBookItem` 与 `PlayerHead` 玩家档案解析尚未实现（`// TODO`）。
+- **部分工作站与高级消耗品**：织布机/制图台/铁砧等 7 类功能站网络菜单、`LingeringPotionItem` 滞留云完整联动、`OMINOUS_BOTTLE`、`SUSPICIOUS_STEW` 完整效果表与药水箭（`tipped_arrow`）仍待补全（`// TODO`）。
+- **已补全的高级持续使用与特殊物品（2026-12-01 完成）**：`ShieldItem` 举盾格挡/斧头破盾冷却、`FishingRodItem` 与 `FishingHook` 浮漂/战利品拉取、`SpyglassItem`、`BrushItem` 与 `BrushableBlockEntity::brush` 考古刷扫、`GoatHorn` 全 8 种号角（`InstrumentPlay`）、`Elytra` 滑翔与 `FireworkRocketEntity` 烟花推进/爆炸、三叉戟激流/忠诚/引雷（`LightningBolt`）、`BundleItem` 收纳袋权重与容器槽位交互、`WritableBookItem`/`WrittenBookItem` 书页编辑签署、`EmptyMapItem`/`FilledMapItem` 地图采样与 `map_item_data` 同步、`CompassItem` 磁石指针跟踪，以及对应 8 项 DataComponent 的 NBT/协议 775 线编解码。
+- **其余杂项工具**：`DebugStickItem` 状态切换、`KnowledgeBookItem` 与 `PlayerHead` 玩家档案解析仍待补全（`// TODO`）。
 - **未支持实体与召唤物**：缺少数未实现实体（如 `warden_spawn_egg`、`tadpole_bucket`、`copper_golem`、`command_block_minecart` 等）以及马鞍/马铠/羊驼地毯/狼铠装备交互（`// TODO`）。
 - **协议复杂组件与完整 `DataComponentPatch` 哈希**：客户端点击包的 `HashedStack` 组件哈希校验与其余复杂组件的全量 775 线协议流编解码待后续补全。
 - **真实 26.1 服务端差分**：以上实现仅完成源码对照、生成表交叉核对与 C++ CTest 单元测试，**尚未运行真实 26.1 官方服务端逐刻物品差分测试**，不能声称与原版完全等价。

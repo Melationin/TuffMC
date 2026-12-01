@@ -1,4 +1,6 @@
 #include "tuff/world/item/item_use.hpp"
+#include "tuff/world/item/item_combat_use.hpp"
+#include "tuff/world/item/item_special_use.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/bonemeal.hpp"
 #include "tuff/world/item/potion.hpp"
@@ -1624,49 +1626,6 @@ ItemUseResult crossbowReleaseUsing(World &, const Item &, ItemStack &stack,
   return result;
 }
 
-ItemUseResult tridentUse(World &, const Item &, ItemStack &stack,
-                         const ItemUseParams &) {
-  ItemUseResult result;
-  if (stack.isDamageableItem() && stack.damageValue() >= stack.maxDamage() - 1) {
-    result.outcome = InteractionOutcome::Fail;
-    return result;
-  }
-  result.outcome = InteractionOutcome::Consume;
-  return result;
-}
-
-ItemUseResult tridentReleaseUsing(World &world, const Item &, ItemStack &stack,
-                                  const ItemUseParams &params, int useTicks) {
-  ItemUseResult result;
-  if (useTicks < 10)
-    return result;
-  if (stack.isDamageableItem() && stack.damageValue() >= stack.maxDamage() - 1)
-    return result;
-  if (stack.enchantmentLevel("minecraft:riptide") > 0) {
-    // TODO: Riptide spin/dash launch and water/rain check.
-  }
-  if (stack.enchantmentLevel("minecraft:channeling") > 0) {
-    // TODO: Channeling lightning bolt summon during thunderstorm.
-  }
-  auto trident = std::make_shared<ThrownTrident>();
-  if (params.player)
-    trident->setOwner(params.player);
-  trident->setFiredFromWeapon(stack);
-  trident->setPos(params.eyePos);
-  trident->shootFromRotation(world, params.pitch, params.yaw, 0.0f, 2.5f, 1.0f);
-  trident->pickup = params.creative ? AbstractArrow::Pickup::CreativeOnly
-                                    : AbstractArrow::Pickup::Allowed;
-  trident->loyalty = static_cast<std::uint8_t>(
-      std::clamp(stack.enchantmentLevel("minecraft:loyalty"), 0, 255));
-  trident->foil = stack.components && !stack.components->enchantments.empty();
-  trident->syncDataFields();
-  hurtItemOne(stack, params.creative, &world.random);
-  world.addEntity(std::move(trident));
-  shrinkOne(stack, params.creative);
-  result.outcome = InteractionOutcome::Success;
-  return result;
-}
-
 std::optional<EquipmentSlot> toHumanoidArmorSlot(EquipSlotKind kind) {
   switch (kind) {
   case EquipSlotKind::Feet:
@@ -1909,8 +1868,47 @@ void bindItemBehaviours(Item &item) {
     b.releaseUsing = &crossbowReleaseUsing;
     break;
   case ItemBehaviorKind::Trident:
-    b.use = &tridentUse;
-    b.releaseUsing = &tridentReleaseUsing;
+    b.use = &tridentUseWithRiptide;
+    b.releaseUsing = &tridentReleaseUsingFull;
+    break;
+  case ItemBehaviorKind::Shield:
+    b.use = &shieldUse;
+    break;
+  case ItemBehaviorKind::FishingRod:
+    b.use = &fishingRodUse;
+    break;
+  case ItemBehaviorKind::FireworkRocket:
+    b.use = &fireworkRocketUse;
+    b.useOn = &fireworkRocketUseOn;
+    break;
+  case ItemBehaviorKind::Spyglass:
+    b.use = &spyglassUse;
+    b.releaseUsing = &spyglassReleaseUsing;
+    b.finishUsing = &spyglassFinishUsing;
+    break;
+  case ItemBehaviorKind::Instrument:
+    b.use = &goatHornUse;
+    break;
+  case ItemBehaviorKind::Brush:
+    b.useOn = &brushUseOn;
+    b.onUseTick = &brushOnUseTick;
+    break;
+  case ItemBehaviorKind::Bundle:
+    b.use = &bundleUse;
+    break;
+  case ItemBehaviorKind::WritableBook:
+    b.use = &writableBookUse;
+    break;
+  case ItemBehaviorKind::WrittenBook:
+    b.use = &writtenBookUse;
+    break;
+  case ItemBehaviorKind::Map:
+  case ItemBehaviorKind::EmptyMap:
+    if (&item == &Items::MAP)
+      b.use = &emptyMapUse;
+    break;
+  case ItemBehaviorKind::Compass:
+    b.useOn = &compassUseOn;
     break;
   case ItemBehaviorKind::Potion:
   case ItemBehaviorKind::SplashPotion:
@@ -1961,8 +1959,6 @@ void bindItemBehaviours(Item &item) {
     break;
 
   default:
-    // TODO: ShieldItem block, SpyglassItem / BrushItem / FishingRodItem /
-    // InstrumentItem continuous use, FireworkRocketItem.
     break;
   }
 
@@ -2054,6 +2050,20 @@ ItemUseResult Item::releaseUsing(World &world, ItemStack &stack,
   if (!behaviours_.releaseUsing)
     return {};
   return behaviours_.releaseUsing(world, *this, stack, params, useTicks);
+}
+
+void Item::onUseTick(World &world, ItemStack &stack, const ItemUseParams &params,
+                     int remainingUseTicks) const {
+  if (!behaviours_.onUseTick)
+    return;
+  behaviours_.onUseTick(world, *this, stack, params, remainingUseTicks);
+}
+
+ItemUseResult Item::finishUsing(World &world, ItemStack &stack,
+                                const ItemUseParams &params) const {
+  if (!behaviours_.finishUsing)
+    return {};
+  return behaviours_.finishUsing(world, *this, stack, params);
 }
 
 ItemUseResult useItemOnBlock(World &world, ItemStack &stack,
@@ -2163,6 +2173,22 @@ ItemUseResult releaseUsingItem(World &world, ItemStack &stack,
   const Item *item = stack.item();
   return item ? item->releaseUsing(world, stack, params, useTicks)
               : ItemUseResult{};
+}
+
+void onUseTickItem(World &world, ItemStack &stack, const ItemUseParams &params,
+                   int remainingUseTicks) {
+  if (stack.empty())
+    return;
+  if (const Item *item = stack.item())
+    item->onUseTick(world, stack, params, remainingUseTicks);
+}
+
+ItemUseResult finishUsingItem(World &world, ItemStack &stack,
+                              const ItemUseParams &params) {
+  if (stack.empty())
+    return {};
+  const Item *item = stack.item();
+  return item ? item->finishUsing(world, stack, params) : ItemUseResult{};
 }
 
 } // namespace tuff

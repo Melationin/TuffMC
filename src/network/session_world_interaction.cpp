@@ -3,8 +3,10 @@
 #include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item_special_use.hpp"
 #include "tuff/world/item/item_wire_codec.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/map_data.hpp"
 
 namespace tuff::net {
 
@@ -248,6 +250,10 @@ void Session::playerAction(Reader &in) {
           params.sneaking = sneaking_;
           params.reach = 5.0;
           params.player = playerEntity_.get();
+          params.canVisitBlock = [&](Pos pos) {
+            return world_->isLoaded(pos) && hasChunk(pos);
+          };
+          params.canInteract = [&](Pos pos) { return canInteract(pos); };
           params.findOrConsumeProjectile = [&](bool consume) {
             return findOrConsumeArrow(consume);
           };
@@ -259,6 +265,8 @@ void Session::playerAction(Reader &in) {
           }
         }
       }
+    } else if (playerEntity_ && playerEntity_->isUsingItem()) {
+      playerEntity_->stopUsingItem();
     }
   } else if (action == 6) {
     cancelActiveUse();
@@ -331,6 +339,18 @@ void Session::useItemOn(Reader &in) {
     }
     for (Pos p : res.updatedBlocks)
       sendBlockUpdate(p);
+    if (res.outcome == InteractionOutcome::Consume && held.item() &&
+        held.item()->behavior() == ItemBehaviorKind::Brush) {
+      activeUse_ = ActiveItemUse{handSlot,
+                                 world_->gameTime(),
+                                 std::string(held.id()),
+                                 200,
+                                 false,
+                                 usePos,
+                                 face,
+                                 true};
+      setLivingUseFlags(true, hand == 1);
+    }
     return true;
   };
   bool blockConsumed = false;
@@ -339,7 +359,11 @@ void Session::useItemOn(Reader &in) {
   const bool suppressBlockUse =
       sneaking_ &&
       (!inventory_[selectedSlot_].empty() || !inventory_[40].empty());
-  if (canInteract(clicked) && !suppressBlockUse) {
+  const bool bypassBrushableBlockUse =
+      !held.empty() && held.item() &&
+      held.item()->behavior() == ItemBehaviorKind::Brush &&
+      old.block().blockEntityType() == BlockEntityType::BrushableBlock;
+  if (canInteract(clicked) && !suppressBlockUse && !bypassBrushableBlockUse) {
     bool consumeHeld = false;
     BlockUseContext useCtx;
     useCtx.playerHorizontalFacing = horizontal(yaw_);
@@ -554,10 +578,29 @@ void Session::useItem(Reader &in) {
       return world_->isLoaded(p) && hasChunk(p);
     };
     params.canInteract = [&](Pos p) { return canInteract(p); };
+    std::set<int> mapIdsBefore;
+    if (heldDef == &Items::MAP) {
+      for (const ItemStack &slotItem : inventory_) {
+        if (slotItem.is(Items::FILLED_MAP) && slotItem.components &&
+            slotItem.components->mapId) {
+          mapIdsBefore.insert(*slotItem.components->mapId);
+        }
+      }
+    }
+    std::optional<int> createdMapId;
     params.creativeGiveItem = [&](const ItemStack &filled) {
-      bool present = inventory_[40].isSameItem(filled);
-      for (int i = 0; i <= 35 && !present; ++i)
-        present = inventory_[i].isSameItem(filled);
+      if (filled.is(Items::FILLED_MAP) && filled.components &&
+          filled.components->mapId) {
+        createdMapId = filled.components->mapId;
+      }
+      bool present = filled.is(Items::FILLED_MAP)
+                         ? inventory_[40].isSameItemSameComponents(filled)
+                         : inventory_[40].isSameItem(filled);
+      for (int i = 0; i <= 35 && !present; ++i) {
+        present = filled.is(Items::FILLED_MAP)
+                      ? inventory_[i].isSameItemSameComponents(filled)
+                      : inventory_[i].isSameItem(filled);
+      }
       if (!present) {
         for (int i = 0; i <= 35; ++i) {
           if (inventory_[i].empty()) {
@@ -598,15 +641,58 @@ void Session::useItem(Reader &in) {
     if (res.consumesAction()) {
       if (updated != held)
         setSlot(handSlot, std::move(updated));
-      if (res.outcome == InteractionOutcome::Consume) {
-        if (heldDef &&
-            (heldDef->behavior() == ItemBehaviorKind::Bow ||
-             heldDef->behavior() == ItemBehaviorKind::Trident ||
-             (heldDef->behavior() == ItemBehaviorKind::Crossbow &&
-              (!held.components ||
-               held.components->chargedProjectiles.empty())))) {
+      if (heldDef &&
+          (heldDef->behavior() == ItemBehaviorKind::WritableBook ||
+           heldDef->behavior() == ItemBehaviorKind::WrittenBook)) {
+        Writer ob;
+        ob.varInt(hand);
+        send("open_book", std::move(ob));
+      }
+      if (heldDef == &Items::MAP) {
+        if (inventory_[handSlot].is(Items::FILLED_MAP) &&
+            inventory_[handSlot].components &&
+            inventory_[handSlot].components->mapId) {
+          createdMapId = inventory_[handSlot].components->mapId;
+        } else if (!createdMapId) {
+          for (int i = 0; i <= 40; ++i) {
+            const ItemStack &s = inventory_[i];
+            if (s.is(Items::FILLED_MAP) && s.components && s.components->mapId &&
+                !mapIdsBefore.contains(*s.components->mapId)) {
+              createdMapId = s.components->mapId;
+              break;
+            }
+          }
+        }
+        if (createdMapId) {
+          if (const MapItemSavedData *mapData =
+                  world_->getMapData(*createdMapId)) {
+            sendMapItemData(*createdMapId, *mapData);
+          }
+        }
+      }
+      if (res.outcome == InteractionOutcome::Consume && heldDef) {
+        const ItemBehaviorKind bk = heldDef->behavior();
+        int durationTicks = 0;
+        bool shouldActivate = false;
+        if (bk == ItemBehaviorKind::Bow || bk == ItemBehaviorKind::Trident ||
+            (bk == ItemBehaviorKind::Crossbow &&
+             (!held.components ||
+              held.components->chargedProjectiles.empty()))) {
+          shouldActivate = true;
+        } else if (bk == ItemBehaviorKind::Shield) {
+          shouldActivate = true;
+          durationTicks = 72000;
+        } else if (bk == ItemBehaviorKind::Spyglass) {
+          shouldActivate = true;
+          durationTicks = 1200;
+        } else if (bk == ItemBehaviorKind::Instrument) {
+          shouldActivate = true;
+          durationTicks = 140;
+        }
+        if (shouldActivate) {
           activeUse_ = ActiveItemUse{handSlot, world_->gameTime(),
-                                     std::string(held.id()), 0, false};
+                                     std::string(held.id()), durationTicks,
+                                     false};
           setLivingUseFlags(true, hand == 1);
         }
       }
@@ -657,6 +743,8 @@ void Session::setLivingUseFlags(bool active, bool offHand) {
 
 void Session::cancelActiveUse() {
   activeUse_.reset();
+  if (playerEntity_)
+    playerEntity_->stopUsingItem();
   setLivingUseFlags(false, false);
 }
 

@@ -125,6 +125,12 @@ bool ItemComponentData::operator==(const ItemComponentData &other) const {
       dyedColor != other.dyedColor || containerItems != other.containerItems ||
       bundleContents != other.bundleContents ||
       chargedProjectiles != other.chargedProjectiles ||
+      mapId != other.mapId || writableBookPages != other.writableBookPages ||
+      writtenBookContent != other.writtenBookContent ||
+      instrumentId != other.instrumentId ||
+      lodestoneTracker != other.lodestoneTracker ||
+      fireworkExplosion != other.fireworkExplosion ||
+      fireworks != other.fireworks ||
       extraComponents.size() != other.extraComponents.size())
     return false;
   for (const auto &[k, v] : extraComponents) {
@@ -455,6 +461,74 @@ ItemStack withItemEnchantment(ItemStack stack, std::string enchantmentId,
     data->enchantments.erase(key);
   else
     data->enchantments[key] = level;
+  stack.components = data->empty() ? nullptr : std::move(data);
+  return stack;
+}
+
+ItemStack withItemMapId(ItemStack stack, int mapId) {
+  if (stack.empty())
+    return stack;
+  auto data = cloneOrCreateComponents(stack);
+  data->mapId = mapId;
+  stack.components = data->empty() ? nullptr : std::move(data);
+  return stack;
+}
+
+ItemStack withItemWritableBook(ItemStack stack,
+                               std::vector<std::string> pages) {
+  if (stack.empty())
+    return stack;
+  auto data = cloneOrCreateComponents(stack);
+  data->writableBookPages = std::move(pages);
+  stack.components = data->empty() ? nullptr : std::move(data);
+  return stack;
+}
+
+ItemStack withItemWrittenBook(ItemStack stack, WrittenBookContent content) {
+  if (stack.empty())
+    return stack;
+  auto data = cloneOrCreateComponents(stack);
+  data->writtenBookContent = std::move(content);
+  stack.components = data->empty() ? nullptr : std::move(data);
+  return stack;
+}
+
+ItemStack withItemInstrument(ItemStack stack, std::string instrumentId) {
+  if (stack.empty())
+    return stack;
+  auto data = cloneOrCreateComponents(stack);
+  if (instrumentId.empty())
+    data->instrumentId.reset();
+  else
+    data->instrumentId = canonicalId(instrumentId);
+  stack.components = data->empty() ? nullptr : std::move(data);
+  return stack;
+}
+
+ItemStack withItemLodestoneTracker(ItemStack stack, LodestoneTracker tracker) {
+  if (stack.empty())
+    return stack;
+  auto data = cloneOrCreateComponents(stack);
+  data->lodestoneTracker = std::move(tracker);
+  stack.components = data->empty() ? nullptr : std::move(data);
+  return stack;
+}
+
+ItemStack withItemFireworks(ItemStack stack, FireworksData fireworks) {
+  if (stack.empty())
+    return stack;
+  auto data = cloneOrCreateComponents(stack);
+  data->fireworks = std::move(fireworks);
+  stack.components = data->empty() ? nullptr : std::move(data);
+  return stack;
+}
+
+ItemStack withItemBundleContents(ItemStack stack, std::vector<ItemStack> items) {
+  if (stack.empty())
+    return stack;
+  auto data = cloneOrCreateComponents(stack);
+  std::erase_if(items, [](const ItemStack &s) { return s.empty(); });
+  data->bundleContents = std::move(items);
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }

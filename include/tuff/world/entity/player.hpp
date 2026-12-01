@@ -168,6 +168,7 @@ public:
   bool flying = false;
   bool mayBuild = true;
   int attackStrengthTicker = 0;
+  int fallFlyTicks = 0;
   std::optional<Pos> respawnPos;
   std::string respawnDimensionId = "minecraft:overworld";
   float respawnYaw = 0.0f;
@@ -184,6 +185,7 @@ public:
   PlayerFoodData foodData;
   ItemCooldowns cooldowns;
   WardenSpawnTracker wardenSpawnTracker;
+  std::optional<int> fishingHookId;
   /// 物品拾取回调钩子：之所以通过回调解耦，是因为实体核心库不直接持有协议玩家背包，由服务端会话层注入并返还实际收进背包的物品数量。
   std::function<int(const ItemStack &)> onItemPickup;
   /// 装备/手持槽位被世界系统修改（如 Mending 修补、Thorns 耗耐久、/enchant）时通知会话层同步背包。

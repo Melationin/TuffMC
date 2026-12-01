@@ -16,26 +16,115 @@ void writeWireTextComponent(Writer &out, const std::string &text) {
   out.raw({reinterpret_cast<const std::uint8_t *>(text.data()), text.size()});
 }
 
-bool readTextComponentString(Reader &cr, std::string &out) {
-  const std::uint8_t tagType = cr.u8();
-  if (tagType == 8) {
-    const std::uint16_t len = static_cast<std::uint16_t>(cr.i16());
-    const auto strBytes = cr.raw(len);
-    out = std::string(reinterpret_cast<const char *>(strBytes.data()),
-                      strBytes.size());
+bool readNetworkNbtPayload(Reader &cr, std::uint8_t tagType, nbt::Tag &out,
+                           int depth) {
+  if (depth > 32)
+    return false;
+  out = nbt::Tag{};
+  out.type = tagType;
+  switch (tagType) {
+  case 0:
+    return true;
+  case 1:
+    out.number = static_cast<std::int8_t>(cr.u8());
+    return true;
+  case 2:
+    out.number = cr.i16();
+    return true;
+  case 3:
+    out.number = cr.i32();
+    return true;
+  case 4:
+    out.number = cr.i64();
+    return true;
+  case 5:
+    out.real = cr.f32();
+    return true;
+  case 6:
+    out.real = cr.f64();
+    return true;
+  case 7: {
+    const std::int32_t n = cr.i32();
+    if (n < 0 || static_cast<std::size_t>(n) > cr.remaining())
+      return false;
+    const auto bytes = cr.raw(static_cast<std::size_t>(n));
+    out.bytes.assign(bytes.begin(), bytes.end());
     return true;
   }
-  if (tagType == 10) {
-    const auto rest = cr.raw(cr.remaining());
-    Bytes wrapped;
-    wrapped.reserve(rest.size() + 3);
-    wrapped.push_back(10);
-    wrapped.push_back(0);
-    wrapped.push_back(0);
-    wrapped.insert(wrapped.end(), rest.begin(), rest.end());
-    const nbt::Tag root = nbt::parse(wrapped);
-    const nbt::Tag *textTag = root.get("text");
-    if (textTag && textTag->type == 8 && root.compound.size() == 1) {
+  case 8: {
+    const std::uint16_t len = static_cast<std::uint16_t>(cr.i16());
+    const auto strBytes = cr.raw(len);
+    out.text.assign(reinterpret_cast<const char *>(strBytes.data()),
+                    strBytes.size());
+    return true;
+  }
+  case 9: {
+    const std::uint8_t elemType = cr.u8();
+    const std::int32_t n = cr.i32();
+    if (n < 0 || elemType > 12 || (elemType == 0 && n > 0))
+      return false;
+    out.listElementType = elemType;
+    for (std::int32_t i = 0; i < n; ++i) {
+      nbt::Tag elem;
+      if (!readNetworkNbtPayload(cr, elemType, elem, depth + 1))
+        return false;
+      out.list.push_back(std::move(elem));
+    }
+    return true;
+  }
+  case 10: {
+    for (;;) {
+      const std::uint8_t entryType = cr.u8();
+      if (entryType == 0)
+        return true;
+      if (entryType > 12)
+        return false;
+      const std::uint16_t keyLen = static_cast<std::uint16_t>(cr.i16());
+      const auto keyBytes = cr.raw(keyLen);
+      std::string key(reinterpret_cast<const char *>(keyBytes.data()),
+                      keyBytes.size());
+      nbt::Tag val;
+      if (!readNetworkNbtPayload(cr, entryType, val, depth + 1))
+        return false;
+      out.compoundOrder.push_back(key);
+      out.compound.insert_or_assign(std::move(key), std::move(val));
+    }
+  }
+  case 11: {
+    const std::int32_t n = cr.i32();
+    if (n < 0 || static_cast<std::size_t>(n) > cr.remaining() / 4)
+      return false;
+    out.ints.reserve(static_cast<std::size_t>(n));
+    for (std::int32_t i = 0; i < n; ++i)
+      out.ints.push_back(cr.i32());
+    return true;
+  }
+  case 12: {
+    const std::int32_t n = cr.i32();
+    if (n < 0 || static_cast<std::size_t>(n) > cr.remaining() / 8)
+      return false;
+    out.longs.reserve(static_cast<std::size_t>(n));
+    for (std::int32_t i = 0; i < n; ++i)
+      out.longs.push_back(cr.i64());
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
+bool readTextComponentString(Reader &cr, std::string &out) {
+  const std::uint8_t tagType = cr.u8();
+  nbt::Tag tag;
+  if (!readNetworkNbtPayload(cr, tagType, tag, 0))
+    return false;
+  if (tag.type == 8) {
+    out = std::move(tag.text);
+    return true;
+  }
+  if (tag.type == 10) {
+    const nbt::Tag *textTag = tag.get("text");
+    if (textTag && textTag->type == 8 && tag.compound.size() == 1) {
       out = textTag->text;
       return true;
     }
@@ -242,32 +331,46 @@ void decodeDyedColorWire(Reader &cr, const Registry &, ItemComponentData &out,
   out.dyedColor = static_cast<std::uint32_t>(cr.i32());
 }
 
-// ---- 49: charged_projectiles -----------------------------------------------
-void encodeChargedProjectilesWire(const Registry &registry,
-                                  const ItemComponentData &c,
-                                  std::vector<std::pair<int, Writer>> &out) {
-  if (c.chargedProjectiles.empty())
+// ---- 46: map_id -------------------------------------------------------------
+void encodeMapIdWire(const Registry &, const ItemComponentData &c,
+                     std::vector<std::pair<int, Writer>> &out) {
+  if (!c.mapId)
+    return;
+  Writer w;
+  w.varInt(*c.mapId);
+  out.emplace_back(46, std::move(w));
+}
+void decodeMapIdWire(Reader &cr, const Registry &, ItemComponentData &out,
+                     bool &, int) {
+  out.mapId = cr.varInt();
+}
+
+// ---- 49 / 50: charged_projectiles / bundle_contents ------------------------
+void writeNestedStackList(const Registry &registry,
+                          const std::vector<ItemStack> &stacks, int compId,
+                          std::vector<std::pair<int, Writer>> &out) {
+  if (stacks.empty())
     return;
   Writer w;
   std::vector<const ItemStack *> nonEmpty;
-  for (const auto &proj : c.chargedProjectiles) {
-    if (!proj.empty())
-      nonEmpty.push_back(&proj);
+  for (const auto &entry : stacks) {
+    if (!entry.empty())
+      nonEmpty.push_back(&entry);
   }
   if (nonEmpty.empty())
     return;
   w.varInt(static_cast<int>(nonEmpty.size()));
-  for (const ItemStack *proj : nonEmpty) {
-    w.varInt(registry.itemId(proj->item()));
-    w.varInt(proj->count);
-    if (proj->components) {
-      writeComponentPatch(w, registry, *proj->components);
+  for (const ItemStack *entry : nonEmpty) {
+    w.varInt(registry.itemId(entry->item()));
+    w.varInt(entry->count);
+    if (entry->components) {
+      writeComponentPatch(w, registry, *entry->components);
     } else {
       w.varInt(0);
       w.varInt(0);
     }
   }
-  out.emplace_back(49, std::move(w));
+  out.emplace_back(compId, std::move(w));
 }
 
 // `depth` / 递归保护与 `decodeComponentPatchImpl` 共用同一计数（见后者的前向声明）。
@@ -275,7 +378,7 @@ bool decodeComponentPatchImpl(Reader &in, const Registry &registry,
                               bool delimited, ItemComponentData &compData,
                               bool &hasUnsupportedComponent, int depth);
 
-/// 读取一个嵌套物品栈的组件补丁并附加到 `sub`（49/75 共用）。
+/// 读取一个嵌套物品栈的组件补丁并附加到 `sub`（49/50/75 共用）。
 void readNestedComponents(Reader &cr, const Registry &registry,
                           ItemStack &sub, bool &hasUnsupported, int depth) {
   ItemComponentData subComp;
@@ -300,11 +403,11 @@ bool readNestedItem(Reader &cr, const Registry &registry, ItemStack &sub,
   return true;
 }
 
-void decodeChargedProjectilesWire(Reader &cr, const Registry &registry,
-                                  ItemComponentData &out, bool &hasUnsupported,
-                                  int depth) {
+void decodeNestedStackList(Reader &cr, const Registry &registry,
+                           std::vector<ItemStack> &dst, bool &hasUnsupported,
+                           int depth, int maxCount) {
   const int n = cr.varInt();
-  if (n < 0 || n > 64) {
+  if (n < 0 || n > maxCount) {
     hasUnsupported = true;
     return;
   }
@@ -313,8 +416,34 @@ void decodeChargedProjectilesWire(Reader &cr, const Registry &registry,
     if (!readNestedItem(cr, registry, sub, hasUnsupported))
       return;
     readNestedComponents(cr, registry, sub, hasUnsupported, depth);
-    out.chargedProjectiles.push_back(std::move(sub));
+    dst.push_back(std::move(sub));
   }
+}
+
+void encodeChargedProjectilesWire(const Registry &registry,
+                                  const ItemComponentData &c,
+                                  std::vector<std::pair<int, Writer>> &out) {
+  writeNestedStackList(registry, c.chargedProjectiles, 49, out);
+}
+
+void decodeChargedProjectilesWire(Reader &cr, const Registry &registry,
+                                  ItemComponentData &out, bool &hasUnsupported,
+                                  int depth) {
+  decodeNestedStackList(cr, registry, out.chargedProjectiles, hasUnsupported,
+                        depth, 64);
+}
+
+void encodeBundleContentsWire(const Registry &registry,
+                              const ItemComponentData &c,
+                              std::vector<std::pair<int, Writer>> &out) {
+  writeNestedStackList(registry, c.bundleContents, 50, out);
+}
+
+void decodeBundleContentsWire(Reader &cr, const Registry &registry,
+                              ItemComponentData &out, bool &hasUnsupported,
+                              int depth) {
+  decodeNestedStackList(cr, registry, out.bundleContents, hasUnsupported, depth,
+                        256);
 }
 
 // ---- 51: potion_contents ---------------------------------------------------
@@ -415,6 +544,250 @@ void decodePotionContentsWire(Reader &cr, const Registry &,
     out.potionCustomName = cr.string();
 }
 
+// ---- 54: writable_book_content ---------------------------------------------
+void encodeWritableBookWire(const Registry &, const ItemComponentData &c,
+                            std::vector<std::pair<int, Writer>> &out) {
+  if (c.writableBookPages.empty())
+    return;
+  Writer w;
+  const std::size_t limit =
+      std::min<std::size_t>(c.writableBookPages.size(), 100);
+  w.varInt(static_cast<int>(limit));
+  for (std::size_t i = 0; i < limit; ++i) {
+    w.string(c.writableBookPages[i]);
+    w.bool_(false);
+  }
+  out.emplace_back(54, std::move(w));
+}
+void decodeWritableBookWire(Reader &cr, const Registry &,
+                            ItemComponentData &out, bool &hasUnsupported, int) {
+  const int n = cr.varInt();
+  if (n < 0 || n > 100) {
+    hasUnsupported = true;
+    return;
+  }
+  for (int i = 0; i < n; ++i) {
+    std::string raw = cr.string(1024 * 3);
+    if (cr.bool_())
+      (void)cr.string(1024 * 3);
+    out.writableBookPages.push_back(std::move(raw));
+  }
+}
+
+// ---- 55: written_book_content ----------------------------------------------
+void encodeWrittenBookWire(const Registry &, const ItemComponentData &c,
+                           std::vector<std::pair<int, Writer>> &out) {
+  if (!c.writtenBookContent)
+    return;
+  const WrittenBookContent &wb = *c.writtenBookContent;
+  Writer w;
+  w.string(wb.title);
+  w.bool_(false);
+  w.string(wb.author);
+  w.varInt(std::clamp(wb.generation, 0, 3));
+  w.varInt(static_cast<int>(wb.pages.size()));
+  for (const std::string &page : wb.pages) {
+    writeWireTextComponent(w, page);
+    w.bool_(false);
+  }
+  w.bool_(wb.resolved);
+  out.emplace_back(55, std::move(w));
+}
+void decodeWrittenBookWire(Reader &cr, const Registry &, ItemComponentData &out,
+                           bool &hasUnsupported, int) {
+  WrittenBookContent wb;
+  wb.title = cr.string(32 * 3);
+  if (cr.bool_())
+    (void)cr.string(32 * 3);
+  wb.author = cr.string();
+  wb.generation = cr.varInt();
+  if (wb.generation < 0 || wb.generation > 3) {
+    hasUnsupported = true;
+    return;
+  }
+  const int pageCount = cr.varInt();
+  if (pageCount < 0 || pageCount > 1024) {
+    hasUnsupported = true;
+    return;
+  }
+  wb.pages.reserve(static_cast<std::size_t>(pageCount));
+  for (int i = 0; i < pageCount; ++i) {
+    std::string page;
+    if (!readTextComponentString(cr, page)) {
+      hasUnsupported = true;
+      return;
+    }
+    if (cr.bool_()) {
+      std::string filtered;
+      if (!readTextComponentString(cr, filtered)) {
+        hasUnsupported = true;
+        return;
+      }
+    }
+    wb.pages.push_back(std::move(page));
+  }
+  wb.resolved = cr.bool_();
+  out.writtenBookContent = std::move(wb);
+}
+
+// ---- 61: instrument --------------------------------------------------------
+void encodeInstrumentWire(const Registry &registry, const ItemComponentData &c,
+                          std::vector<std::pair<int, Writer>> &out) {
+  if (!c.instrumentId || c.instrumentId->empty())
+    return;
+  const int regId = registry.instrumentId(*c.instrumentId);
+  if (regId < 0)
+    return;
+  Writer w;
+  w.varInt(regId + 1);
+  out.emplace_back(61, std::move(w));
+}
+void decodeInstrumentWire(Reader &cr, const Registry &registry,
+                          ItemComponentData &out, bool &hasUnsupported, int) {
+  const int idPlusOne = cr.varInt();
+  if (idPlusOne > 0) {
+    std::string name = registry.instrumentName(idPlusOne - 1);
+    if (name.empty()) {
+      hasUnsupported = true;
+      return;
+    }
+    out.instrumentId = std::move(name);
+    return;
+  }
+  if (idPlusOne == 0) {
+    // DIRECT Instrument: Holder<SoundEvent> + float useDuration + float range + Component description.
+    const int soundPlusOne = cr.varInt();
+    if (soundPlusOne == 0) {
+      (void)cr.string();
+      if (cr.bool_())
+        (void)cr.f32();
+    }
+    (void)cr.f32();
+    (void)cr.f32();
+    std::string desc;
+    (void)readTextComponentString(cr, desc);
+    hasUnsupported = true;
+    return;
+  }
+  hasUnsupported = true;
+}
+
+// ---- 67: lodestone_tracker -------------------------------------------------
+void encodeLodestoneTrackerWire(const Registry &, const ItemComponentData &c,
+                                std::vector<std::pair<int, Writer>> &out) {
+  if (!c.lodestoneTracker)
+    return;
+  const LodestoneTracker &lt = *c.lodestoneTracker;
+  Writer w;
+  w.bool_(lt.target.has_value());
+  if (lt.target) {
+    w.string(lt.target->dimension);
+    w.position(lt.target->pos);
+  }
+  w.bool_(lt.tracked);
+  out.emplace_back(67, std::move(w));
+}
+void decodeLodestoneTrackerWire(Reader &cr, const Registry &,
+                                ItemComponentData &out, bool &, int) {
+  LodestoneTracker lt;
+  if (cr.bool_()) {
+    LodestoneTracker::GlobalPos gp;
+    gp.dimension = cr.string();
+    gp.pos = cr.position();
+    lt.target = std::move(gp);
+  }
+  lt.tracked = cr.bool_();
+  out.lodestoneTracker = std::move(lt);
+}
+
+// ---- 68 / 69: firework_explosion / fireworks -------------------------------
+void writeFireworkExplosionWire(Writer &w, const FireworkExplosionData &exp) {
+  w.varInt(exp.shape <= 4 ? static_cast<int>(exp.shape) : 0);
+  w.varInt(static_cast<int>(exp.colors.size()));
+  for (std::int32_t color : exp.colors)
+    w.i32(color);
+  w.varInt(static_cast<int>(exp.fadeColors.size()));
+  for (std::int32_t fade : exp.fadeColors)
+    w.i32(fade);
+  w.bool_(exp.hasTrail);
+  w.bool_(exp.hasTwinkle);
+}
+
+bool readFireworkExplosionWire(Reader &cr, FireworkExplosionData &exp) {
+  const int rawShape = cr.varInt();
+  exp.shape =
+      (rawShape >= 0 && rawShape <= 4) ? static_cast<std::uint8_t>(rawShape) : 0;
+  const int colorCount = cr.varInt();
+  if (colorCount < 0 || colorCount > 256)
+    return false;
+  exp.colors.reserve(static_cast<std::size_t>(colorCount));
+  for (int i = 0; i < colorCount; ++i)
+    exp.colors.push_back(cr.i32());
+  const int fadeCount = cr.varInt();
+  if (fadeCount < 0 || fadeCount > 256)
+    return false;
+  exp.fadeColors.reserve(static_cast<std::size_t>(fadeCount));
+  for (int i = 0; i < fadeCount; ++i)
+    exp.fadeColors.push_back(cr.i32());
+  exp.hasTrail = cr.bool_();
+  exp.hasTwinkle = cr.bool_();
+  return true;
+}
+
+void encodeFireworkExplosionWire(const Registry &, const ItemComponentData &c,
+                                 std::vector<std::pair<int, Writer>> &out) {
+  if (!c.fireworkExplosion)
+    return;
+  Writer w;
+  writeFireworkExplosionWire(w, *c.fireworkExplosion);
+  out.emplace_back(68, std::move(w));
+}
+void decodeFireworkExplosionWire(Reader &cr, const Registry &,
+                                 ItemComponentData &out, bool &hasUnsupported,
+                                 int) {
+  FireworkExplosionData exp;
+  if (!readFireworkExplosionWire(cr, exp)) {
+    hasUnsupported = true;
+    return;
+  }
+  out.fireworkExplosion = std::move(exp);
+}
+
+void encodeFireworksWire(const Registry &, const ItemComponentData &c,
+                         std::vector<std::pair<int, Writer>> &out) {
+  if (!c.fireworks)
+    return;
+  const FireworksData &fw = *c.fireworks;
+  Writer w;
+  w.varInt(static_cast<int>(fw.flightDuration));
+  const std::size_t limit = std::min<std::size_t>(fw.explosions.size(), 256);
+  w.varInt(static_cast<int>(limit));
+  for (std::size_t i = 0; i < limit; ++i)
+    writeFireworkExplosionWire(w, fw.explosions[i]);
+  out.emplace_back(69, std::move(w));
+}
+void decodeFireworksWire(Reader &cr, const Registry &, ItemComponentData &out,
+                         bool &hasUnsupported, int) {
+  FireworksData fw;
+  const int dur = cr.varInt();
+  fw.flightDuration = static_cast<std::uint8_t>(std::clamp(dur, 0, 255));
+  const int n = cr.varInt();
+  if (n < 0 || n > 256) {
+    hasUnsupported = true;
+    return;
+  }
+  fw.explosions.reserve(static_cast<std::size_t>(n));
+  for (int i = 0; i < n; ++i) {
+    FireworkExplosionData exp;
+    if (!readFireworkExplosionWire(cr, exp)) {
+      hasUnsupported = true;
+      return;
+    }
+    fw.explosions.push_back(std::move(exp));
+  }
+  out.fireworks = std::move(fw);
+}
+
 // ---- 75: container ---------------------------------------------------------
 void encodeContainerWire(const Registry &registry, const ItemComponentData &c,
                          std::vector<std::pair<int, Writer>> &out) {
@@ -488,9 +861,8 @@ void decodeBlockStateWire(Reader &cr, const Registry &, ItemComponentData &out,
   }
 }
 
-/// 14 个受支持组件的 Wire 描述表（按协议 775 数值 ID 升序）。
-/// `BundleContents` 暂无协议实现（计划标 // TODO：暂仅 NBT，不写 Wire）。
-constexpr std::array<ComponentWireCodecEntry, 14> kComponentWireTable{{
+/// 22 个受支持组件的 Wire 描述表（按协议 775 数值 ID 升序）。
+constexpr std::array<ComponentWireCodecEntry, 22> kComponentWireTable{{
     {1, encodeMaxStackSizeWire, decodeMaxStackSizeWire},
     {2, encodeMaxDamageWire, decodeMaxDamageWire},
     {3, encodeDamageWire, decodeDamageWire},
@@ -501,8 +873,16 @@ constexpr std::array<ComponentWireCodecEntry, 14> kComponentWireTable{{
     {19, encodeRepairCostWire, decodeRepairCostWire},
     {42, encodeStoredEnchantmentsWire, decodeStoredEnchantmentsWire},
     {44, encodeDyedColorWire, decodeDyedColorWire},
+    {46, encodeMapIdWire, decodeMapIdWire},
     {49, encodeChargedProjectilesWire, decodeChargedProjectilesWire},
+    {50, encodeBundleContentsWire, decodeBundleContentsWire},
     {51, encodePotionContentsWire, decodePotionContentsWire},
+    {54, encodeWritableBookWire, decodeWritableBookWire},
+    {55, encodeWrittenBookWire, decodeWrittenBookWire},
+    {61, encodeInstrumentWire, decodeInstrumentWire},
+    {67, encodeLodestoneTrackerWire, decodeLodestoneTrackerWire},
+    {68, encodeFireworkExplosionWire, decodeFireworkExplosionWire},
+    {69, encodeFireworksWire, decodeFireworksWire},
     {75, encodeContainerWire, decodeContainerWire},
     {76, encodeBlockStateWire, decodeBlockStateWire},
 }};

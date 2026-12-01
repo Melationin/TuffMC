@@ -13,6 +13,7 @@
 namespace tuff {
 class AbstractVillager;
 class WorldClocks;
+struct MapItemSavedData;
 enum class BuiltinWorldClock : std::uint8_t;
 }
 namespace tuff::net {
@@ -98,6 +99,7 @@ public:
   void sendAnimate(int entityId, std::uint8_t action);
   void sendCooldown(std::string_view itemId, int durationTicks);
   void sendSetHealth();
+  void sendMapItemData(int mapId, const MapItemSavedData &data);
   // 仅用于受管加载票世界（ticketed-world）：该指针在 Session 生命周期内归服务端所有。
   // 离线投影会话保持不设置，从而沿用旧版空的 set_time 映射语义。
   void setWorldClockSource(const WorldClocks &, bool advanceTime);
@@ -375,6 +377,9 @@ private:
     std::string itemId;
     int useDurationTicks = 0;
     bool isConsumable = false;
+    Pos targetBlockPos{};
+    Direction targetBlockFace = Direction::Up;
+    bool hasTargetBlock = false;
   };
   std::optional<ActiveItemUse> activeUse_;
   std::uint64_t lastSelfDataRevision_ = 0;
@@ -423,6 +428,7 @@ private:
   bool syncingPlayerEquipment_ = false;
   int nextContainerId_ = 1;
   ItemStack carriedItem_;
+  std::map<int, int> bundleSelectedItems_;
   std::array<ItemStack, 4> craftingGrid_{};
   ItemStack craftingOutput_;
   int invQuickCraftMode_ = -1;

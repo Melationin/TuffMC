@@ -1,13 +1,20 @@
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectiles.hpp"
+#include "tuff/world/item/bundle.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_special_use.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/item/potion.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/level_effects.hpp"
+#include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #ifdef TUFF_HAVE_PROTOCOL
 #include "tuff/network/session.hpp"
 #endif
@@ -525,6 +532,979 @@ void testSpecialFoodsAndTotemOfUndying() {
   CHECK(player->hasEffect(MobEffectId::FireResistance));
 }
 
+struct RecordedGameEvent {
+  GameEventId id = GameEventId::Step;
+  Vec3 pos{};
+};
+
+struct WorldEventCapture {
+  std::vector<SoundBroadcast> sounds;
+  std::vector<RecordedGameEvent> gameEvents;
+  std::vector<LevelEventBroadcast> levelEvents;
+
+  void attach(World &world) {
+    world.observers().soundObserver = [this](const SoundBroadcast &s) {
+      sounds.push_back(s);
+    };
+    world.observers().gameEventObserver = [this](GameEventId id, Vec3 pos,
+                                                 const GameEventContext &) {
+      gameEvents.push_back({id, pos});
+    };
+    world.observers().levelEventObserver = [this](const LevelEventBroadcast &e) {
+      levelEvents.push_back(e);
+    };
+  }
+
+  void clear() {
+    sounds.clear();
+    gameEvents.clear();
+    levelEvents.clear();
+  }
+
+  const SoundBroadcast *findSound(std::string_view id) const {
+    for (const auto &s : sounds) {
+      if (s.soundId == id)
+        return &s;
+    }
+    return nullptr;
+  }
+
+  int countGameEvents(GameEventId id) const {
+    int count = 0;
+    for (const auto &ge : gameEvents) {
+      if (ge.id == id)
+        ++count;
+    }
+    return count;
+  }
+};
+
+void testShieldBlockingAndAxeDisable() {
+  World world;
+  loadFloor(world);
+  WorldEventCapture cap;
+  cap.attach(world);
+
+  auto player = makePlayer(world, {4.5, 64.0, 4.5}, false);
+  player->yaw = 0.0f; // looking +Z
+  player->setItemSlot(EquipmentSlot::MainHand, itemStack(Items::SHIELD, 1));
+
+  ItemStack shield = player->getItemBySlot(EquipmentSlot::MainHand);
+  ItemUseParams up;
+  up.player = player.get();
+  up.creative = false;
+  CHECK(useItemInAir(world, shield, up).outcome == InteractionOutcome::Consume);
+  CHECK(player->isUsingItem());
+  CHECK(!player->isBlocking());
+
+  // < 5 ticks does NOT block damage
+  for (int t = 0; t < 4; ++t) {
+    world.tick();
+    CHECK(!player->isBlocking());
+  }
+
+  auto zombie = createMob(world, "minecraft:zombie");
+  CHECK(zombie != nullptr);
+  zombie->setPos({4.5, 64.0, 6.5}); // in front (+Z)
+  zombie->onGround = true;
+  world.addEntity(zombie);
+
+  const float healthBeforeEarly = player->health();
+  CHECK(player->hurtServer(
+      world, DamageSource::fromKind(DamageKind::MobAttack, zombie.get(), zombie.get()),
+      6.0f));
+  CHECK(player->health() < healthBeforeEarly);
+  CHECK(player->getItemBySlot(EquipmentSlot::MainHand).damageValue() == 0);
+
+  // Tick once more -> 5 ticks reached, isBlocking() becomes true
+  player->setHealth(player->maxHealth());
+  player->invulnerableTime = 0;
+  player->lastHurt = 0.0f;
+  world.tick();
+  CHECK(player->ticksUsingItem() >= 5);
+  CHECK(player->isBlocking());
+
+  // Frontal melee attack blocked, shield takes 1 + floor(6) = 7 damage, attacker knocked back
+  cap.clear();
+  zombie->setDeltaMovement(0.0, 0.0, 0.0);
+  const bool frontalBlocked = !player->hurtServer(
+      world, DamageSource::fromKind(DamageKind::MobAttack, zombie.get(), zombie.get()),
+      6.0f);
+  CHECK(frontalBlocked);
+  CHECK(player->health() == player->maxHealth());
+  CHECK(player->getItemBySlot(EquipmentSlot::MainHand).damageValue() == 7);
+  CHECK(zombie->deltaMovement.z > 0.1);
+  CHECK(cap.findSound("minecraft:item.shield.block") != nullptr);
+
+  // Frontal projectile attack blocked, shield takes 1 + floor(4) = 5 more damage
+  cap.clear();
+  player->invulnerableTime = 0;
+  player->lastHurt = 0.0f;
+  auto arrow = std::make_shared<Arrow>();
+  arrow->setPos({4.5, 65.0, 6.5});
+  world.addEntity(arrow);
+  const bool projBlocked = !player->hurtServer(
+      world, DamageSource::fromKind(DamageKind::Projectile, zombie.get(), arrow.get()),
+      4.0f);
+  CHECK(projBlocked);
+  CHECK(player->health() == player->maxHealth());
+  CHECK(player->getItemBySlot(EquipmentSlot::MainHand).damageValue() == 12);
+  CHECK(cap.findSound("minecraft:item.shield.block") != nullptr);
+
+  // Frontal weak attack (< 3.0 damage) is blocked with 0 shield durability loss
+  player->invulnerableTime = 0;
+  player->lastHurt = 0.0f;
+  CHECK(!player->hurtServer(
+      world, DamageSource::fromKind(DamageKind::MobAttack, zombie.get(), zombie.get()),
+      2.0f));
+  CHECK(player->health() == player->maxHealth());
+  CHECK(player->getItemBySlot(EquipmentSlot::MainHand).damageValue() == 12);
+
+  // Backstab attack (behind player, -Z) bypasses shield and deals full damage
+  player->invulnerableTime = 0;
+  player->lastHurt = 0.0f;
+  auto backAttacker = createMob(world, "minecraft:zombie");
+  CHECK(backAttacker != nullptr);
+  backAttacker->setPos({4.5, 64.0, 2.5});
+  world.addEntity(backAttacker);
+  CHECK(player->hurtServer(
+      world,
+      DamageSource::fromKind(DamageKind::MobAttack, backAttacker.get(),
+                             backAttacker.get()),
+      6.0f));
+  CHECK(player->health() < player->maxHealth());
+  CHECK(player->getItemBySlot(EquipmentSlot::MainHand).damageValue() == 12);
+
+  // Attacker holding minecraft:iron_axe disables shield (~100 ticks) and emits shield.break
+  player->setHealth(player->maxHealth());
+  player->invulnerableTime = 0;
+  player->lastHurt = 0.0f;
+  zombie->setPos({4.5, 64.0, 6.5});
+  zombie->setItemSlot(EquipmentSlot::MainHand, itemStack(Items::IRON_AXE, 1));
+  cap.clear();
+  CHECK(!player->hurtServer(
+      world, DamageSource::fromKind(DamageKind::MobAttack, zombie.get(), zombie.get()),
+      5.0f));
+  CHECK(player->health() == player->maxHealth());
+  CHECK(player->cooldowns.isOnCooldown("minecraft:shield"));
+  CHECK(!player->isUsingItem());
+  CHECK(!player->isBlocking());
+  CHECK(cap.findSound("minecraft:item.shield.break") != nullptr);
+
+  // Cannot immediately re-raise shield while on cooldown (~100 ticks)
+  ItemStack shieldAfter = player->getItemBySlot(EquipmentSlot::MainHand);
+  CHECK(useItemInAir(world, shieldAfter, up).outcome == InteractionOutcome::Fail);
+  for (int t = 0; t < 99; ++t)
+    player->cooldowns.tick();
+  CHECK(player->cooldowns.isOnCooldown("minecraft:shield"));
+  player->cooldowns.tick();
+  CHECK(!player->cooldowns.isOnCooldown("minecraft:shield"));
+  CHECK(useItemInAir(world, shieldAfter, up).outcome ==
+        InteractionOutcome::Consume);
+}
+
+void testTridentRiptideLoyaltyAndChanneling() {
+  // 1. Riptide: fails when dry & clear; succeeds in water and rain; spin attack hits mob
+  {
+    World world;
+    loadFloor(world);
+    WorldEventCapture cap;
+    cap.attach(world);
+    world.setWeatherParameters(6000, 0, false, false);
+    world.prepareWeather();
+
+    auto player = makePlayer(world, {4.5, 64.0, 4.5}, false);
+    player->yaw = 0.0f;
+    player->pitch = 0.0f;
+    ItemStack riptide =
+        withItemEnchantment(itemStack(Items::TRIDENT, 1), "minecraft:riptide", 3);
+    ItemUseParams up;
+    up.eyePos = player->eyePosition();
+    up.yaw = player->yaw;
+    up.pitch = player->pitch;
+    up.player = player.get();
+    up.creative = false;
+
+    // Dry + clear -> Fail
+    CHECK(useItemInAir(world, riptide, up).outcome == InteractionOutcome::Fail);
+
+    // Water -> Consume + release launches player + spin attack damages mob
+    world.setBlock({4, 64, 4}, Blocks::WATER.defaultState(), 3);
+    player->setPos({4.5, 64.0, 4.5});
+    player->setItemSlot(EquipmentSlot::MainHand, riptide);
+    CHECK(useItemInAir(world, riptide, up).outcome ==
+          InteractionOutcome::Consume);
+
+    auto pig = createMob(world, "minecraft:pig");
+    CHECK(pig != nullptr);
+    pig->setPos({4.5, 65.0, 6.0});
+    world.addEntity(pig);
+    const std::size_t beforeEntities = world.entities.size();
+
+    CHECK(releaseUsingItem(world, riptide, up, 15).outcome ==
+          InteractionOutcome::Success);
+    CHECK(riptide.damageValue() == 1);
+    CHECK(world.entities.size() == beforeEntities); // no ThrownTrident spawned
+    CHECK(player->isAutoSpinAttack());
+    CHECK(player->deltaMovement.z > 1.0);
+    CHECK(cap.findSound("minecraft:item.trident.riptide_3") != nullptr);
+
+    const float pigHealthBefore = pig->health();
+    for (int t = 0; t < 10 && pig->health() == pigHealthBefore; ++t)
+      world.tick();
+    CHECK(pig->health() < pigHealthBefore);
+
+    // Rain also allows riptide
+    world.setWeatherParameters(0, 6000, true, false);
+    world.prepareWeather();
+    auto rainPlayer = makePlayer(world, {10.5, 64.0, 10.5}, false);
+    rainPlayer->yaw = 0.0f;
+    rainPlayer->pitch = 0.0f;
+    ItemStack rainTrident =
+        withItemEnchantment(itemStack(Items::TRIDENT, 1), "minecraft:riptide", 1);
+    ItemUseParams rainUp;
+    rainUp.eyePos = rainPlayer->eyePosition();
+    rainUp.yaw = 0.0f;
+    rainUp.pitch = 0.0f;
+    rainUp.player = rainPlayer.get();
+    CHECK(useItemInAir(world, rainTrident, rainUp).outcome ==
+          InteractionOutcome::Consume);
+    CHECK(releaseUsingItem(world, rainTrident, rainUp, 12).outcome ==
+          InteractionOutcome::Success);
+    CHECK(rainPlayer->isAutoSpinAttack());
+  }
+
+  // 2. Loyalty 3: hits block, sets noPhysics, emits return sound, steers back and returns to owner
+  {
+    World world;
+    loadFloor(world);
+    WorldEventCapture cap;
+    cap.attach(world);
+
+    // Wall at z=9
+    for (int y = 64; y <= 67; ++y) {
+      for (int x = 2; x <= 6; ++x)
+        world.setBlock({x, y, 9}, Blocks::STONE.defaultState(), 3);
+    }
+
+    auto player = makePlayer(world, {4.5, 64.0, 2.5}, false);
+    player->yaw = 0.0f;
+    player->pitch = 0.0f;
+    std::vector<ItemStack> pickedUp;
+    player->onItemPickup = [&](const ItemStack &picked) -> int {
+      pickedUp.push_back(picked);
+      return picked.count;
+    };
+
+    ItemStack loyaltyTrident =
+        withItemEnchantment(itemStack(Items::TRIDENT, 1), "minecraft:loyalty", 3);
+    ItemUseParams up;
+    up.eyePos = player->eyePosition();
+    up.yaw = 0.0f;
+    up.pitch = 0.0f;
+    up.player = player.get();
+    CHECK(useItemInAir(world, loyaltyTrident, up).outcome ==
+          InteractionOutcome::Consume);
+    CHECK(releaseUsingItem(world, loyaltyTrident, up, 15).outcome ==
+          InteractionOutcome::Success);
+    CHECK(loyaltyTrident.empty());
+
+    auto *thrown = dynamic_cast<ThrownTrident *>(world.entities.back().get());
+    CHECK(thrown != nullptr);
+    CHECK(thrown->loyalty == 3);
+
+    bool sawNoPhysics = false;
+    bool sawReturnSound = false;
+    double maxZ = thrown->position.z;
+    bool steeredCloser = false;
+    for (int t = 0; t < 80 && !thrown->isRemoved(); ++t) {
+      world.tick();
+      if (thrown->position.z > maxZ)
+        maxZ = thrown->position.z;
+      if (thrown->noPhysics) {
+        sawNoPhysics = true;
+        if (thrown->position.z < maxZ - 0.1)
+          steeredCloser = true;
+      }
+      if (cap.findSound("minecraft:item.trident.return") != nullptr)
+        sawReturnSound = true;
+    }
+    CHECK(sawNoPhysics);
+    CHECK(sawReturnSound);
+    CHECK(steeredCloser);
+    CHECK(thrown->isRemoved());
+    CHECK(pickedUp.size() == 1);
+    CHECK(pickedUp[0].is(Items::TRIDENT));
+    CHECK(pickedUp[0].enchantmentLevel("minecraft:loyalty") == 3);
+
+    // Loyalty 3 hitting an entity also sets noPhysics and returns to owner
+    pickedUp.clear();
+    cap.clear();
+    auto targetCow = createMob(world, "minecraft:cow");
+    CHECK(targetCow != nullptr);
+    targetCow->setPos({4.5, 64.0, 6.5});
+    world.addEntity(targetCow);
+    ItemStack entLoyalty =
+        withItemEnchantment(itemStack(Items::TRIDENT, 1), "minecraft:loyalty", 3);
+    CHECK(useItemInAir(world, entLoyalty, up).outcome ==
+          InteractionOutcome::Consume);
+    CHECK(releaseUsingItem(world, entLoyalty, up, 15).outcome ==
+          InteractionOutcome::Success);
+    auto *entThrown = dynamic_cast<ThrownTrident *>(world.entities.back().get());
+    CHECK(entThrown != nullptr);
+    bool entSawNoPhysics = false;
+    bool entSawReturn = false;
+    for (int t = 0; t < 80 && !entThrown->isRemoved(); ++t) {
+      world.tick();
+      if (entThrown->noPhysics)
+        entSawNoPhysics = true;
+      if (cap.findSound("minecraft:item.trident.return") != nullptr)
+        entSawReturn = true;
+    }
+    CHECK(entSawNoPhysics);
+    CHECK(entSawReturn);
+    CHECK(entThrown->isRemoved());
+    CHECK(pickedUp.size() == 1);
+  }
+
+  // 3. Channeling: thunderstorm + open sky -> hitting entity & lightning_rod spawns LightningBolt
+  {
+    World world;
+    loadFloor(world);
+    WorldEventCapture cap;
+    cap.attach(world);
+    world.setWeatherParameters(0, 6000, true, true);
+    world.prepareWeather();
+
+    auto player = makePlayer(world, {4.5, 64.0, 2.5}, false);
+    player->yaw = 0.0f;
+    player->pitch = 0.0f;
+
+    auto cow = createMob(world, "minecraft:cow");
+    CHECK(cow != nullptr);
+    cow->setPos({4.5, 64.0, 7.5});
+    world.addEntity(cow);
+
+    auto bystander = createMob(world, "minecraft:pig");
+    CHECK(bystander != nullptr);
+    bystander->setPos({5.5, 64.0, 7.5});
+    world.addEntity(bystander);
+
+    ItemStack chTrident = withItemEnchantment(
+        itemStack(Items::TRIDENT, 1), "minecraft:channeling", 1);
+    ItemUseParams up;
+    up.eyePos = player->eyePosition();
+    up.yaw = 0.0f;
+    up.pitch = 0.0f;
+    up.player = player.get();
+    CHECK(useItemInAir(world, chTrident, up).outcome ==
+          InteractionOutcome::Consume);
+    CHECK(releaseUsingItem(world, chTrident, up, 15).outcome ==
+          InteractionOutcome::Success);
+
+    LightningBolt *spawnedBolt = nullptr;
+    for (int t = 0; t < 20 && !spawnedBolt; ++t) {
+      world.tick();
+      for (const auto &e : world.entities) {
+        if (auto *bolt = dynamic_cast<LightningBolt *>(e.get())) {
+          spawnedBolt = bolt;
+          break;
+        }
+      }
+    }
+    CHECK(spawnedBolt != nullptr);
+    CHECK(cap.findSound("minecraft:item.trident.thunder") != nullptr);
+
+    const float bystanderBefore = bystander->health();
+    for (int t = 0; t < 4; ++t)
+      world.tick();
+    CHECK(cap.findSound("minecraft:entity.lightning_bolt.thunder") != nullptr);
+    CHECK(cap.countGameEvents(GameEventId::LightningStrike) >= 1);
+    CHECK(bystander->health() < bystanderBefore);
+
+    // Channeling hitting minecraft:lightning_rod
+    cap.clear();
+    world.setBlock({10, 64, 7}, Blocks::LIGHTNING_ROD.defaultState(), 3);
+    auto rodTrident = std::make_shared<ThrownTrident>();
+    rodTrident->setOwner(player.get());
+    rodTrident->setFiredFromWeapon(withItemEnchantment(
+        itemStack(Items::TRIDENT, 1), "minecraft:channeling", 1));
+    rodTrident->setPos({10.5, 65.5, 6.2});
+    rodTrident->setDeltaMovement(0.0, -0.6, 0.8);
+    world.addEntity(rodTrident);
+
+    std::size_t boltCount = 0;
+    for (int t = 0; t < 10; ++t) {
+      world.tick();
+      boltCount = 0;
+      for (const auto &e : world.entities) {
+        if (dynamic_cast<LightningBolt *>(e.get()))
+          ++boltCount;
+      }
+      if (boltCount >= 2)
+        break;
+    }
+    CHECK(boltCount >= 2);
+    CHECK(cap.findSound("minecraft:item.trident.thunder") != nullptr);
+  }
+}
+
+void testFishingRodAndHook() {
+  World world;
+  loadFloor(world);
+  WorldEventCapture cap;
+  cap.attach(world);
+
+  auto player = makePlayer(world, {4.5, 64.0, 4.5}, false);
+  player->yaw = 0.0f;
+  player->pitch = 0.0f;
+  ItemStack rod = itemStack(Items::FISHING_ROD, 1);
+  player->setItemSlot(EquipmentSlot::MainHand, rod);
+
+  ItemUseParams up;
+  up.eyePos = player->eyePosition();
+  up.yaw = player->yaw;
+  up.pitch = player->pitch;
+  up.player = player.get();
+  up.creative = false;
+
+  // 1. First use casts FishingHook
+  CHECK(useItemInAir(world, rod, up).outcome == InteractionOutcome::Success);
+  CHECK(player->fishingHookId.has_value());
+  CHECK(cap.findSound("minecraft:entity.fishing_bobber.throw") != nullptr);
+  auto *hook = dynamic_cast<FishingHook *>(world.entities.back().get());
+  CHECK(hook != nullptr);
+  CHECK(hook->id == *player->fishingHookId);
+
+  // First tick emits ProjectileShoot from Projectile::tick
+  world.tick();
+  CHECK(cap.countGameEvents(GameEventId::ProjectileShoot) >= 1);
+
+  // 2. Hooked entity reel-in pulls entity, deals durability, clears fishingHookId
+  auto targetPig = createMob(world, "minecraft:pig");
+  CHECK(targetPig != nullptr);
+  targetPig->setPos({4.5, 64.0, 9.5});
+  world.addEntity(targetPig);
+  hook->setPos({4.5, 64.5, 9.5});
+  hook->hookedInEntityId = targetPig->id;
+  hook->currentState = FishingHook::State::HookedInEntity;
+  targetPig->setDeltaMovement(0.0, 0.0, 0.0);
+
+  cap.clear();
+  CHECK(useItemInAir(world, rod, up).outcome == InteractionOutcome::Success);
+  CHECK(targetPig->deltaMovement.z < -0.1);
+  CHECK(rod.damageValue() == 5);
+  CHECK(!player->fishingHookId.has_value());
+  CHECK(hook->isRemoved());
+  CHECK(cap.findSound("minecraft:entity.fishing_bobber.retrieve") != nullptr);
+
+  // 3. Bobbing hook with nibble > 0 rolls minecraft:gameplay/fishing -> ItemEntity + ExperienceOrb
+  for (int dx = 2; dx <= 7; ++dx) {
+    for (int dz = 8; dz <= 13; ++dz) {
+      world.setBlock({dx, 63, dz}, Blocks::WATER.defaultState(), 3);
+    }
+  }
+  ItemStack rod2 = itemStack(Items::FISHING_ROD, 1);
+  player->setItemSlot(EquipmentSlot::MainHand, rod2);
+  cap.clear();
+  CHECK(useItemInAir(world, rod2, up).outcome == InteractionOutcome::Success);
+  CHECK(player->fishingHookId.has_value());
+  auto *bobHook = dynamic_cast<FishingHook *>(world.entities.back().get());
+  CHECK(bobHook != nullptr);
+  bobHook->setPos({4.5, 63.8, 10.5});
+  bobHook->setDeltaMovement(0.0, 0.0, 0.0);
+  bobHook->currentState = FishingHook::State::Bobbing;
+  bobHook->timeUntilLured = 0;
+  bobHook->timeUntilHooked = 1;
+  bobHook->nibble = 0;
+  world.tick();
+  CHECK(bobHook->nibble > 0);
+  CHECK(bobHook->biting);
+
+  const std::size_t beforeCatch = world.entities.size();
+  cap.clear();
+  CHECK(useItemInAir(world, rod2, up).outcome == InteractionOutcome::Success);
+  CHECK(!player->fishingHookId.has_value());
+  CHECK(bobHook->isRemoved());
+  CHECK(rod2.damageValue() == 1);
+  CHECK(cap.findSound("minecraft:entity.fishing_bobber.retrieve") != nullptr);
+
+  bool sawItemDrop = false;
+  bool sawXpOrb = false;
+  for (std::size_t i = beforeCatch; i < world.entities.size(); ++i) {
+    if (dynamic_cast<ItemEntity *>(world.entities[i].get()))
+      sawItemDrop = true;
+    if (dynamic_cast<ExperienceOrb *>(world.entities[i].get()))
+      sawXpOrb = true;
+  }
+  CHECK(sawItemDrop);
+  CHECK(sawXpOrb);
+}
+
+void testElytraGlidingAndFireworks() {
+  World world;
+  loadFloor(world);
+  WorldEventCapture cap;
+  cap.attach(world);
+
+  auto player = makePlayer(world, {4.5, 110.0, 4.5}, false);
+  player->onGround = false;
+  player->yaw = 0.0f;
+  player->pitch = 0.0f;
+  player->setDeltaMovement(0.0, 0.0, 0.4);
+  player->setItemSlot(EquipmentSlot::Chest, itemStack(Items::ELYTRA, 1));
+
+  CHECK(player->tryToStartFallFlying(world));
+  CHECK(player->isFallFlying());
+
+  ItemStack rocket = itemStack(Items::FIREWORK_ROCKET, 2);
+  ItemUseParams up;
+  up.eyePos = player->eyePosition();
+  up.yaw = 0.0f;
+  up.pitch = 0.0f;
+  up.player = player.get();
+  up.creative = false;
+
+  CHECK(useItemInAir(world, rocket, up).outcome == InteractionOutcome::Success);
+  CHECK(rocket.count == 1);
+  CHECK(cap.findSound("minecraft:entity.firework_rocket.launch") != nullptr);
+  auto *attachedRocket =
+      dynamic_cast<FireworkRocketEntity *>(world.entities.back().get());
+  CHECK(attachedRocket != nullptr);
+  CHECK(attachedRocket->attachedToEntityId == player->id);
+
+  const double speedBefore = player->deltaMovement.z;
+  world.tick();
+  CHECK(player->deltaMovement.z > speedBefore);
+
+  // Tick to reach 20 fallFlyTicks -> ElytraGlide at 10 & 20, elytra damaged by 1 at tick 20
+  for (int t = 1; t < 20; ++t) {
+    player->onGround = false;
+    world.tick();
+  }
+  CHECK(cap.countGameEvents(GameEventId::ElytraGlide) >= 2);
+  CHECK(player->getItemBySlot(EquipmentSlot::Chest).damageValue() == 1);
+
+  // Free-flight firework via fireworkRocketUseOn + explosion AoE damage on expiry
+  auto bystander = createMob(world, "minecraft:zombie");
+  CHECK(bystander != nullptr);
+  bystander->setPos({10.5, 65.5, 10.5});
+  world.addEntity(bystander);
+
+  FireworksData fw;
+  fw.flightDuration = 0;
+  fw.explosions.push_back(FireworkExplosionData{0, {0xFF0000}, {}, false, false});
+  ItemStack boomRocket =
+      withItemFireworks(itemStack(Items::FIREWORK_ROCKET, 2), fw);
+  ItemUseOnParams on;
+  on.clickedPos = {10, 63, 10};
+  on.clickedFace = Direction::Up;
+  on.clickLocation = {10.5, 64.0, 10.5};
+  on.player = nullptr;
+  on.creative = false;
+
+  cap.clear();
+  CHECK(useItemOnBlock(world, boomRocket, on).outcome ==
+        InteractionOutcome::Success);
+  CHECK(boomRocket.count == 1);
+  CHECK(cap.findSound("minecraft:entity.firework_rocket.launch") != nullptr);
+  auto *freeRocket =
+      dynamic_cast<FireworkRocketEntity *>(world.entities.back().get());
+  CHECK(freeRocket != nullptr);
+  CHECK(!freeRocket->attachedToEntityId.has_value());
+
+  const float healthBeforeBlast = bystander->health();
+  for (int t = 0; t < 30 && !freeRocket->isRemoved(); ++t)
+    world.tick();
+  CHECK(freeRocket->isRemoved());
+  CHECK(cap.findSound("minecraft:entity.firework_rocket.blast") != nullptr);
+  CHECK(bystander->health() < healthBeforeBlast);
+}
+
+void testSpyglassAndGoatHorn() {
+  World world;
+  loadFloor(world);
+  WorldEventCapture cap;
+  cap.attach(world);
+
+  auto player = makePlayer(world, {4.5, 64.0, 4.5}, false);
+  ItemUseParams up;
+  up.eyePos = player->eyePosition();
+  up.player = player.get();
+
+  // Spyglass
+  ItemStack spyglass = itemStack(Items::SPYGLASS, 1);
+  player->setItemSlot(EquipmentSlot::MainHand, spyglass);
+  CHECK(useItemInAir(world, spyglass, up).outcome ==
+        InteractionOutcome::Consume);
+  CHECK(player->isUsingItem());
+  CHECK(player->useItemRemainingTicks() == 1200);
+  CHECK(cap.findSound("minecraft:item.spyglass.use") != nullptr);
+  CHECK(cap.countGameEvents(GameEventId::ItemInteractStart) >= 1);
+
+  CHECK(releaseUsingItem(world, spyglass, up, 10).outcome ==
+        InteractionOutcome::Success);
+  CHECK(cap.findSound("minecraft:item.spyglass.stop_using") != nullptr);
+  player->stopUsingItem();
+
+  // Goat Horn variants
+  const std::pair<std::string_view, std::string_view> hornCases[] = {
+      {"minecraft:ponder_goat_horn", "minecraft:item.goat_horn.sound.0"},
+      {"minecraft:sing_goat_horn", "minecraft:item.goat_horn.sound.1"},
+      {"minecraft:admire_goat_horn", "minecraft:item.goat_horn.sound.4"},
+      {"minecraft:dream_goat_horn", "minecraft:item.goat_horn.sound.7"},
+  };
+  for (const auto &[variantId, expectedSound] : hornCases) {
+    auto hornPlayer = makePlayer(world, {6.5, 64.0, 6.5}, false);
+    ItemStack horn = withItemInstrument(itemStack(Items::GOAT_HORN, 1),
+                                        std::string(variantId));
+    hornPlayer->setItemSlot(EquipmentSlot::MainHand, horn);
+    ItemUseParams hup;
+    hup.eyePos = hornPlayer->eyePosition();
+    hup.player = hornPlayer.get();
+
+    cap.clear();
+    CHECK(useItemInAir(world, horn, hup).outcome ==
+          InteractionOutcome::Consume);
+    const SoundBroadcast *sb = cap.findSound(expectedSound);
+    CHECK(sb != nullptr);
+    CHECK(std::abs(sb->volume - 16.0f) < 1.0e-4f);
+    CHECK(sb->source == SoundSource::Records);
+    CHECK(cap.countGameEvents(GameEventId::InstrumentPlay) == 1);
+    CHECK(hornPlayer->cooldowns.isOnCooldown("minecraft:goat_horn"));
+
+    // Immediate second use fails due to 140-tick cooldown
+    CHECK(useItemInAir(world, horn, hup).outcome == InteractionOutcome::Fail);
+  }
+
+  // Verify 140-tick cooldown expiry
+  auto cdPlayer = makePlayer(world, {8.5, 64.0, 8.5}, false);
+  ItemStack horn = withItemInstrument(itemStack(Items::GOAT_HORN, 1),
+                                      "minecraft:ponder_goat_horn");
+  cdPlayer->setItemSlot(EquipmentSlot::MainHand, horn);
+  ItemUseParams cdup;
+  cdup.eyePos = cdPlayer->eyePosition();
+  cdup.player = cdPlayer.get();
+  CHECK(useItemInAir(world, horn, cdup).outcome == InteractionOutcome::Consume);
+  for (int t = 0; t < 139; ++t)
+    cdPlayer->cooldowns.tick();
+  CHECK(cdPlayer->cooldowns.isOnCooldown("minecraft:goat_horn"));
+  CHECK(useItemInAir(world, horn, cdup).outcome == InteractionOutcome::Fail);
+  cdPlayer->cooldowns.tick();
+  CHECK(!cdPlayer->cooldowns.isOnCooldown("minecraft:goat_horn"));
+  CHECK(useItemInAir(world, horn, cdup).outcome == InteractionOutcome::Consume);
+}
+
+void testBrushArchaeologyAndReset() {
+  World world;
+  loadFloor(world);
+
+  const Pos sandPos{4, 64, 4};
+  world.setBlock(sandPos, Blocks::SUSPICIOUS_SAND.defaultState(), 3);
+  auto be = std::make_shared<BrushableBlockEntity>(sandPos, world.getBlock(sandPos));
+  be->item = itemStack(Items::DIAMOND, 1);
+  world.setBlockEntity(be);
+
+  auto player = makePlayer(world, {4.5, 64.0, 2.5}, false);
+  ItemStack brush = itemStack(Items::BRUSH, 1);
+  ItemUseOnParams on;
+  on.clickedPos = sandPos;
+  on.clickedFace = Direction::Up;
+  on.player = player.get();
+  on.creative = false;
+  CHECK(useItemOnBlock(world, brush, on).outcome == InteractionOutcome::Consume);
+  // Drive onUseTickItem explicitly so brush stack is updated directly
+  player->stopUsingItem();
+
+  ItemUseParams tickParams;
+  tickParams.eyePos = player->eyePosition();
+  tickParams.player = player.get();
+  tickParams.creative = false;
+  tickParams.hasTargetBlock = true;
+  tickParams.targetBlockPos = sandPos;
+  tickParams.targetBlockFace = Direction::Up;
+
+  bool sawDusted0 = world.getBlock(sandPos).getView("dusted") == "0";
+  bool sawDusted1 = false;
+  bool sawDusted2 = false;
+  bool sawDusted3 = false;
+  const std::size_t beforeDrop = world.entities.size();
+  for (int t = 0; t < 100; ++t) {
+    onUseTickItem(world, brush, tickParams, 200 - t);
+    const BlockState st = world.getBlock(sandPos);
+    if (st.is(Blocks::SUSPICIOUS_SAND)) {
+      const std::string_view d = st.getView("dusted");
+      if (d == "1")
+        sawDusted1 = true;
+      else if (d == "2")
+        sawDusted2 = true;
+      else if (d == "3")
+        sawDusted3 = true;
+    }
+    world.tick();
+    if (world.getBlock(sandPos).is(Blocks::SAND))
+      break;
+  }
+  CHECK(sawDusted0);
+  CHECK(sawDusted1);
+  CHECK(sawDusted2);
+  CHECK(sawDusted3);
+  CHECK(world.getBlock(sandPos).is(Blocks::SAND));
+  CHECK(brush.damageValue() == 1);
+
+  bool spawnedDiamond = false;
+  for (std::size_t i = beforeDrop; i < world.entities.size(); ++i) {
+    if (auto *drop = dynamic_cast<ItemEntity *>(world.entities[i].get())) {
+      if (drop->item.is(Items::DIAMOND) && drop->item.count == 1)
+        spawnedDiamond = true;
+    }
+  }
+  CHECK(spawnedDiamond);
+
+  // Partial brushing followed by advancing world.tick() decays dusted back to 0
+  const Pos resetPos{6, 64, 4};
+  world.setBlock(resetPos, Blocks::SUSPICIOUS_SAND.defaultState(), 3);
+  auto be2 =
+      std::make_shared<BrushableBlockEntity>(resetPos, world.getBlock(resetPos));
+  be2->item = itemStack(Items::EMERALD, 1);
+  world.setBlockEntity(be2);
+  tickParams.targetBlockPos = resetPos;
+  for (int t = 0; t < 30; ++t) {
+    onUseTickItem(world, brush, tickParams, 200 - t);
+    world.tick();
+  }
+  CHECK(world.getBlock(resetPos).is(Blocks::SUSPICIOUS_SAND));
+  CHECK(be2->brushCount == 3);
+  CHECK(world.getBlock(resetPos).getView("dusted") == "2");
+
+  for (int t = 0; t < 60; ++t)
+    world.tick();
+  CHECK(be2->brushCount == 0);
+  CHECK(world.getBlock(resetPos).getView("dusted") == "0");
+}
+
+void testBundleMechanics() {
+  // Weight math
+  CHECK(bundleItemWeight(itemStack(Items::DIRT, 1)) == 1);
+  CHECK(bundleItemWeight(itemStack(Items::ENDER_PEARL, 1)) == 4);
+  CHECK(bundleItemWeight(itemStack(Items::DIAMOND_SWORD, 1)) == 64);
+
+  ItemStack inner = itemStack(Items::BUNDLE, 1);
+  CHECK(bundleItemWeight(inner) == kBundleNestingWeight);
+  ItemStack innerDirt = itemStack(Items::DIRT, 3);
+  CHECK(bundleTryInsert(inner, innerDirt) == 3);
+  CHECK(bundleOccupancy(inner) == 3);
+  CHECK(bundleItemWeight(inner) == kBundleNestingWeight + 3);
+
+  // Shulker box rejected
+  ItemStack shulker = itemStack(Items::SHULKER_BOX, 1);
+  CHECK(!bundleCanInsertItem(shulker));
+  ItemStack bundle = itemStack(Items::BUNDLE, 1);
+  CHECK(bundleTryInsert(bundle, shulker) == 0);
+
+  // LIFO insert + merge + partial overflow
+  ItemStack dirt10 = itemStack(Items::DIRT, 10);
+  CHECK(bundleTryInsert(bundle, dirt10) == 10);
+  CHECK(dirt10.empty());
+  ItemStack pearls2 = itemStack(Items::ENDER_PEARL, 2);
+  CHECK(bundleTryInsert(bundle, pearls2) == 2); // weight 8 -> total 18
+  CHECK(bundleOccupancy(bundle) == 18);
+  ItemStack dirt5 = itemStack(Items::DIRT, 5);
+  CHECK(bundleTryInsert(bundle, dirt5) == 5); // merges with dirt -> moves to front
+  CHECK(bundle.components && bundle.components->bundleContents.size() == 2);
+  CHECK(bundle.components->bundleContents[0].is(Items::DIRT));
+  CHECK(bundle.components->bundleContents[0].count == 15);
+  CHECK(bundle.components->bundleContents[1].is(Items::ENDER_PEARL));
+  CHECK(bundleOccupancy(bundle) == 23);
+
+  // Nested bundle insert & selectedIndex removal
+  ItemStack outer = itemStack(Items::BUNDLE, 1);
+  ItemStack baseStone = itemStack(Items::STONE, 10);
+  CHECK(bundleTryInsert(outer, baseStone) == 10);
+  CHECK(bundleTryInsert(outer, inner) == 1);
+  CHECK(inner.empty());
+  // inner had 3 dirt -> nested weight = 4 + 3 = 7, plus 10 stone = 17
+  CHECK(bundleOccupancy(outer) == 17);
+  ItemStack extractedSelected = bundleRemoveOne(outer, 1);
+  CHECK(extractedSelected.is(Items::STONE));
+  CHECK(extractedSelected.count == 10);
+  CHECK(bundleOccupancy(outer) == 7);
+
+  // Capacity limit (64 - 23 = 41 remaining)
+  ItemStack pearls12 = itemStack(Items::ENDER_PEARL, 12);
+  CHECK(bundleTryInsert(bundle, pearls12) == 10); // 10 * 4 = 40 -> 63/64
+  CHECK(pearls12.count == 2);
+  CHECK(bundleOccupancy(bundle) == 63);
+
+  ItemStack removed = bundleRemoveOne(bundle);
+  CHECK(removed.is(Items::ENDER_PEARL));
+  CHECK(removed.count == 12);
+  CHECK(bundleOccupancy(bundle) == 15);
+
+  // bundleHandleSlotClick (carried bundle & slot bundle)
+  ItemStack carried = bundle;
+  ItemStack slotStone = itemStack(Items::STONE, 8);
+  CHECK(bundleHandleSlotClick(carried, slotStone, false));
+  CHECK(slotStone.empty());
+  CHECK(bundleOccupancy(carried) == 23);
+
+  ItemStack emptySlot;
+  CHECK(bundleHandleSlotClick(carried, emptySlot, true));
+  CHECK(emptySlot.is(Items::STONE));
+  CHECK(emptySlot.count == 8);
+
+  ItemStack slotBundle = carried;
+  ItemStack carriedEmpty;
+  CHECK(bundleHandleSlotClick(carriedEmpty, slotBundle, true));
+  CHECK(carriedEmpty.is(Items::DIRT));
+  CHECK(carriedEmpty.count == 15);
+  CHECK(bundleOccupancy(slotBundle) == 0);
+
+  // bundleUse drops contents into world
+  World world;
+  loadFloor(world);
+  WorldEventCapture cap;
+  cap.attach(world);
+  auto player = makePlayer(world, {4.5, 64.0, 4.5}, false);
+  ItemStack dropBundle = itemStack(Items::BUNDLE, 1);
+  ItemStack gold = itemStack(Items::GOLD_INGOT, 4);
+  ItemStack apple = itemStack(Items::APPLE, 2);
+  CHECK(bundleTryInsert(dropBundle, gold) == 4);
+  CHECK(bundleTryInsert(dropBundle, apple) == 2);
+
+  ItemUseParams up;
+  up.eyePos = player->eyePosition();
+  up.player = player.get();
+  const std::size_t beforeDrop = world.entities.size();
+  CHECK(useItemInAir(world, dropBundle, up).outcome ==
+        InteractionOutcome::Success);
+  CHECK(bundleOccupancy(dropBundle) == 0);
+  CHECK(cap.findSound("minecraft:item.bundle.drop_contents") != nullptr);
+  int droppedStacks = 0;
+  for (std::size_t i = beforeDrop; i < world.entities.size(); ++i) {
+    if (dynamic_cast<ItemEntity *>(world.entities[i].get()))
+      ++droppedStacks;
+  }
+  CHECK(droppedStacks == 2);
+}
+
+void testBooksMapsAndLodestoneCompass() {
+  // 1. Writable Book & Written Book
+  {
+    ItemStack book = itemStack(Items::WRITABLE_BOOK, 1);
+    std::vector<std::string> manyPages(105, "x");
+    manyPages[0] = std::string(1100, 'a');
+    CHECK(editBookItem(book, manyPages, std::nullopt, "Tester"));
+    CHECK(book.is(Items::WRITABLE_BOOK));
+    CHECK(book.components && book.components->writableBookPages.size() == 100);
+    CHECK(book.components->writableBookPages[0].size() == 1024);
+
+    CHECK(editBookItem(book, {"Page 1", "Page 2"}, std::string("My Story"),
+                       "Tester"));
+    CHECK(book.is(Items::WRITTEN_BOOK));
+    CHECK(book.components && book.components->writtenBookContent.has_value());
+    CHECK(book.components->writtenBookContent->generation == 0);
+    CHECK(book.components->writtenBookContent->author == "Tester");
+    CHECK(book.components->writtenBookContent->title == "My Story");
+    CHECK(book.components->writtenBookContent->pages.size() == 2);
+    CHECK(!book.components->writtenBookContent->resolved);
+
+    World world;
+    ItemUseParams up;
+    CHECK(useItemInAir(world, book, up).outcome == InteractionOutcome::Success);
+    CHECK(book.components->writtenBookContent->resolved);
+  }
+
+  // 2. Maps & Lodestone Compass
+  {
+    World world;
+    loadFloor(world);
+    WorldEventCapture cap;
+    cap.attach(world);
+    for (int x = 0; x < 16; ++x) {
+      for (int z = 0; z < 16; ++z) {
+        world.setBlock({x, 63, z}, Blocks::GRASS_BLOCK.defaultState(), 3);
+      }
+    }
+
+    auto player = makePlayer(world, {4.5, 64.0, 4.5}, false);
+    ItemStack emptyMap = itemStack(Items::MAP, 1);
+    ItemUseParams up;
+    up.eyePos = player->eyePosition();
+    up.player = player.get();
+    up.creative = false;
+
+    CHECK(useItemInAir(world, emptyMap, up).outcome ==
+          InteractionOutcome::Success);
+    CHECK(emptyMap.is(Items::FILLED_MAP));
+    CHECK(emptyMap.components && emptyMap.components->mapId.has_value());
+    const MapItemSavedData *mapData =
+        world.getMapData(*emptyMap.components->mapId);
+    CHECK(mapData != nullptr);
+    bool hasNonZeroColor = false;
+    for (std::uint8_t c : mapData->colors) {
+      if (c != 0) {
+        hasNonZeroColor = true;
+        break;
+      }
+    }
+    CHECK(hasNonZeroColor);
+
+    // updateHeldMap refreshes color after world terrain modification
+    const int imgX = 4 - mapData->centerX + 64;
+    const int imgZ = 4 - mapData->centerZ + 64;
+    const int pixelIdx = imgX + imgZ * 128;
+    const std::uint8_t beforeColor =
+        mapData->colors[static_cast<std::size_t>(pixelIdx)];
+    world.setBlock({4, 65, 4}, Blocks::GOLD_BLOCK.defaultState(), 3);
+    CHECK(updateHeldMap(world, *player, emptyMap));
+    CHECK(mapData->colors[static_cast<std::size_t>(pixelIdx)] != beforeColor);
+
+    // Lodestone Compass (count == 1)
+    const Pos lodePos{5, 64, 5};
+    world.setBlock(lodePos, Blocks::LODESTONE.defaultState(), 3);
+    ItemStack compass1 = itemStack(Items::COMPASS, 1);
+    ItemUseOnParams on;
+    on.clickedPos = lodePos;
+    on.clickedFace = Direction::Up;
+    on.player = player.get();
+    on.creative = false;
+
+    cap.clear();
+    CHECK(useItemOnBlock(world, compass1, on).outcome ==
+          InteractionOutcome::Success);
+    CHECK(cap.findSound("minecraft:item.lodestone_compass.lock") != nullptr);
+    CHECK(compass1.components && compass1.components->lodestoneTracker);
+    CHECK(compass1.components->lodestoneTracker->tracked);
+    CHECK(compass1.components->lodestoneTracker->target.has_value());
+    CHECK(compass1.components->lodestoneTracker->target->pos == lodePos);
+    CHECK(compass1.components->lodestoneTracker->target->dimension ==
+          world.dimensionId());
+
+    // Lodestone Compass (count > 1 split)
+    std::vector<ItemStack> splitGiven;
+    player->onItemPickup = [&](const ItemStack &picked) -> int {
+      splitGiven.push_back(picked);
+      return picked.count;
+    };
+    ItemStack compass3 = itemStack(Items::COMPASS, 3);
+    CHECK(useItemOnBlock(world, compass3, on).outcome ==
+          InteractionOutcome::Success);
+    CHECK(compass3.count == 2);
+    CHECK(!compass3.components || !compass3.components->lodestoneTracker);
+    CHECK(splitGiven.size() == 1);
+    CHECK(splitGiven[0].is(Items::COMPASS) && splitGiven[0].count == 1);
+    CHECK(splitGiven[0].components && splitGiven[0].components->lodestoneTracker);
+    CHECK(splitGiven[0].components->lodestoneTracker->target->pos == lodePos);
+
+    // Breaking lodestone and calling tickLodestoneCompass clears target
+    world.setBlock(lodePos, Blocks::AIR.defaultState(), 3);
+    tickLodestoneCompass(world, compass1);
+    CHECK(compass1.components && compass1.components->lodestoneTracker);
+    CHECK(!compass1.components->lodestoneTracker->target.has_value());
+  }
+}
+
 #ifdef TUFF_HAVE_PROTOCOL
 struct CapturedPacket {
   int id = -1;
@@ -962,6 +1942,14 @@ int main(int argc, char **argv) {
   testCowDyeNameTagShearsAndCarvedPumpkin();
   testBowCrossbowTridentAndArmorSwap();
   testSpecialFoodsAndTotemOfUndying();
+  testShieldBlockingAndAxeDisable();
+  testTridentRiptideLoyaltyAndChanneling();
+  testFishingRodAndHook();
+  testElytraGlidingAndFireworks();
+  testSpyglassAndGoatHorn();
+  testBrushArchaeologyAndReset();
+  testBundleMechanics();
+  testBooksMapsAndLodestoneCompass();
 #ifdef TUFF_HAVE_PROTOCOL
   if (argc >= 2 && std::filesystem::exists(argv[1])) {
     testProtocol775SessionItems(argv[1]);
