@@ -200,6 +200,7 @@ static_assert(sizeof(CompactString) == 24);
 #endif
 
 class Compound;
+class NbtArena;
 
 // 32 字节紧凑 NBT 标签节点（Scheme B：`uint8_t type_ + union Payload`）。
 // 存在原因：通过保留空列表元素类型与复合标签原始键序，支持读入未知扩展字段并在
@@ -453,7 +454,13 @@ private:
     ~Payload() {}
   } payload_;
 
+  friend class Compound;
+  friend class NbtArena;
+  friend struct Reader;
+
   void destroyPayload() noexcept;
+  void destroyPayloadBatched(NbtArena *&batchArena,
+                             std::uint32_t &batchCount) noexcept;
   void copyFrom(const Tag &other);
   void moveFrom(Tag &&other) noexcept;
 };
@@ -464,43 +471,37 @@ static_assert(sizeof(Tag) == 32);
 
 // 有序紧凑复合标签容器：合并原 `std::map` + `compoundOrder` 为单份键存储，
 // 条目数 <= 16 时连续线性扫描（零哈希表分配），> 16 时启用惰性 `phmap` 透明索引。
+// 解析路径下的 `Compound` 及其初始 `entries_` 由文档级 `NbtArena` 线性 bump 分配，
+// 支持零开销子树逃逸（原子引用计数批量释放）与按需写时升级至常规堆数组。
 class Compound {
 public:
   using value_type = std::pair<std::string, Tag>;
-  using iterator = std::vector<value_type>::iterator;
-  using const_iterator = std::vector<value_type>::const_iterator;
+  using iterator = value_type *;
+  using const_iterator = const value_type *;
   using IndexMap = phmap::flat_hash_map<std::string, std::size_t,
                                         AnkerlStringHash, std::equal_to<>>;
 
   static constexpr std::size_t kIndexThreshold = 16;
 
-  Compound() = default;
-  ~Compound() = default;
+  Compound() noexcept = default;
+  ~Compound();
   Compound(const Compound &other);
-  Compound(Compound &&) noexcept = default;
+  Compound(Compound &&other);
   Compound &operator=(const Compound &other);
-  Compound &operator=(Compound &&) noexcept = default;
+  Compound &operator=(Compound &&other);
 
-  std::size_t size() const noexcept { return entries_.size(); }
-  bool empty() const noexcept { return entries_.empty(); }
+  std::size_t size() const noexcept { return size_; }
+  bool empty() const noexcept { return size_ == 0; }
 
-  void clear() noexcept {
-    entries_.clear();
-    index_.reset();
-  }
+  void clear() noexcept;
+  void reserve(std::size_t n);
 
-  void reserve(std::size_t n) {
-    entries_.reserve(n);
-    if (index_)
-      index_->reserve(n);
-  }
-
-  iterator begin() noexcept { return entries_.begin(); }
-  iterator end() noexcept { return entries_.end(); }
-  const_iterator begin() const noexcept { return entries_.begin(); }
-  const_iterator end() const noexcept { return entries_.end(); }
-  const_iterator cbegin() const noexcept { return entries_.cbegin(); }
-  const_iterator cend() const noexcept { return entries_.cend(); }
+  iterator begin() noexcept { return entries_; }
+  iterator end() noexcept { return entries_ + size_; }
+  const_iterator begin() const noexcept { return entries_; }
+  const_iterator end() const noexcept { return entries_ + size_; }
+  const_iterator cbegin() const noexcept { return entries_; }
+  const_iterator cend() const noexcept { return entries_ + size_; }
 
   const Tag *get(std::string_view key) const noexcept {
     const std::size_t idx = findIndex(key);
@@ -514,14 +515,12 @@ public:
 
   const_iterator find(std::string_view key) const noexcept {
     const std::size_t idx = findIndex(key);
-    return idx == kNpos ? entries_.end()
-                        : entries_.begin() + static_cast<std::ptrdiff_t>(idx);
+    return idx == kNpos ? end() : entries_ + idx;
   }
 
   iterator find(std::string_view key) noexcept {
     const std::size_t idx = findIndex(key);
-    return idx == kNpos ? entries_.end()
-                        : entries_.begin() + static_cast<std::ptrdiff_t>(idx);
+    return idx == kNpos ? end() : entries_ + idx;
   }
 
   bool contains(std::string_view key) const noexcept {
@@ -536,14 +535,25 @@ public:
   bool operator==(const Compound &other) const;
 
 private:
-  static constexpr std::size_t kNpos = static_cast<std::size_t>(-1);
+  friend class Tag;
+  friend struct Reader;
 
-  std::vector<value_type> entries_;
+  static constexpr std::size_t kNpos = static_cast<std::size_t>(-1);
+  static constexpr std::uint32_t kHeapEntriesFlag = std::uint32_t{1} << 31;
+  static constexpr std::uint32_t kCapMask = ~kHeapEntriesFlag;
+
+  value_type *entries_ = nullptr;
+  std::uint32_t size_ = 0;
+  std::uint32_t cap_ = 0;
+  NbtArena *arena_ = nullptr;
   std::unique_ptr<IndexMap> index_;
+
+  std::uint32_t capacity() const noexcept { return cap_ & kCapMask; }
+  bool isHeapEntries() const noexcept { return (cap_ & kHeapEntriesFlag) != 0; }
 
   std::size_t findIndex(std::string_view key) const noexcept {
     if (!index_) {
-      for (std::size_t i = 0; i < entries_.size(); ++i) {
+      for (std::size_t i = 0; i < size_; ++i) {
         if (entries_[i].first == key)
           return i;
       }
@@ -553,8 +563,15 @@ private:
     return it == index_->end() ? kNpos : it->second;
   }
 
+  void ensureCapacityForAppend();
   void ensureIndexForGrow();
+  void destroyEntriesBatched(NbtArena *&batchArena,
+                             std::uint32_t &batchCount) noexcept;
 };
+
+#if INTPTR_MAX == INT64_MAX && (!defined(_MSC_VER) || !defined(_DEBUG))
+static_assert(sizeof(Compound) == 32);
+#endif
 
 // `Tag` 内联析构、移动与复合标签快捷方法（依赖完整 `Compound` 与 `Tag` 定义）。
 inline Tag::~Tag() {

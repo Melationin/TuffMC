@@ -450,3 +450,24 @@
     - `e2e_chunk_load`：840.43（232B+zlib）→ 708.93（32B+zlib）→ **482.09 µs**（32B+LZ4，**1.74×**，1,971 chunks/s）
     - `e2e_chunk_save`：2,589.46（232B+zlib）→ 2,469.44（32B+zlib）→ **495.71 µs**（32B+LZ4，**5.22×**，1,952 chunks/s；总载荷 33.9 KiB → 45.9 KiB）
 - 明确没做：未运行真实 26.1 JVM 服务端对 TuffMC 写出的 LZ4 `.mca` 文件互读差分验证（当前结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」）；剩余热点 `terrain_decode_overhead`（50.6%）与 `terrain_patch+encode`（57.1%）留待后续优化。
+
+---
+
+### 2026-12-02 — 文档级 `NbtArena`（方案 C）、消除数组 `memset(0)` 与单遍 `FastByteWriter`
+
+- 范围：
+  1. **消除解析与写出数组冗余 `memset(0)` + 单遍 `FastByteWriter`**（`src/core/nbt.cpp`）：
+     - `Reader` 改用特化 `readU8`/`readBe16`/`readBe32`/`readBe64`；`TAG_Byte_Array` 改用指针范围构造、`TAG_Int_Array`/`TAG_Long_Array` 改用零 UB `BigEndianArrayIter` 随机访问迭代器直接原地大端解码，彻底消除 `parseRoot` 内部 178k 次 `memset` D1mw。
+     - `writeRoot`/`writeNetwork` 改用 4 KiB L1 热栈缓冲的单遍 `FastByteWriter` + 智适应预留（192 KiB 地形 / 4 KiB 通用），彻底消除 `resize()` 零初始化与 2 次扩容搬迁（`writeRoot` Callgrind `Ir` 降 51.8%、`D refs` 降 79.8%、分配 2.88 → 1.00 次）。
+  2. **文档级线性池 `NbtArena`（方案 C）**（`include/tuff/core/nbt.hpp`、`src/core/nbt.cpp`、`tests/codec_tests.cpp`）：
+     - 保持 `sizeof(Tag) == 32` 与 `sizeof(Compound) == 32` 不变；`parseRoot` 内所有 `Compound` 及精确大小的 `entries_` 数组从单块 slab（最大 96 KiB，超限链式扩容）顺序 bump 分配，配合 `thread_local` 栈帧暂存 + 原地解析 `payloadInto`，将真实 130 KiB 区块 `parseRoot` 堆分配从 **1,024.4 次降至 162.9 次（-84.1%）**、临时重分配清零（242.4 → 0）。
+     - 采用构建期免原子计数 + 析构期 `destroyPayloadBatched` 批量归还机制：整棵 `RootTag` 析构仅需 1 次原子减与 1 次 slab 释放；若子 `Compound` 或 `List<Compound>` 被移出 `RootTag`，`NbtArena` 自动保活至所有逃逸子树析构完成，写时追加自动平滑升级为堆数组。
+     - 在 `tests/codec_tests.cpp` 新增 `testNbtArenaLifecycleAndEscapeSafety`，覆盖根逃逸、子 `Compound`/`List<Compound>` 逃逸与写时升级、直接 `Compound&&` 搬迁、跨 Arena 混装及异常安全。
+- 构建、验证与基准（Release + jemalloc）：
+  - ASan + UBSan 独立多 slab / 逃逸 / 异常压力测试：`ASAN_UBSAN_ARENA_OK`（0 泄漏、0 UAF、0 UB）。
+  - `cmake --build build --parallel 8`：0 错误、改动文件 0 告警；`ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**。
+  - `tuff_storage_codec_benchmark --chunks 64 --rounds 10`（中位数，校验和 `0x00000000c9380373` 一致）：
+    - `nbt_parse_terrain`：171.65（232B 基线）→ 89.62（32B）→ **53.52 µs**（1,506 MiB/s，再提速 **1.67×**，累计 **3.21×**）
+    - `nbt_write_terrain`：96.28（232B 基线）→ 25.96（32B）→ **19.93 µs**（3,748 MiB/s，累计 **4.83×**）
+    - 真实 130 KiB Overworld 区块：`parseRoot` 纯解析 **47.59 → 32.94 µs（3.85 GiB/s）**，Callgrind 总指令 `Ir` **68.95M → 37.12M（-46.2%）**；`writeRoot + ~vector` **15.60 → 13.34 µs（9.52 GiB/s）**。
+- 明确没做：未修改 `TAG_Byte_Array`/`TAG_Int_Array`/`TAG_Long_Array`/`TAG_List` 为 Arena 存储（以保持 `std::vector<T>&` 公共 API 零破坏，剩余 162 次分配主要为这 73 个数组 + 52 个列表 + 33 个长字符串）；未运行真实 26.1 JVM 服务端差分。

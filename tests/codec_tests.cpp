@@ -1779,6 +1779,129 @@ void testCompactNbtLayoutAndRuleOfFive() {
   }
 }
 
+void testNbtArenaLifecycleAndEscapeSafety() {
+  // 构造含多层嵌套 Compound、List<Compound> 与 >16 键 Compound 的测试文档。
+  nbt::Tag doc = nbt::Tag::makeCompound();
+  nbt::Tag nested = nbt::Tag::makeCompound();
+  nested.put("name", nbt::Tag::makeString("escaped_child_with_long_heap_string_value"));
+  nested.put("val", nbt::Tag::makeInt(12345));
+  nested.put("arr", nbt::Tag::makeLongArray({1LL, -2LL, 0x0102030405060708LL}));
+  doc.put("child", std::move(nested));
+
+  nbt::Tag items = nbt::Tag::makeList(10);
+  for (int i = 0; i < 64; ++i) {
+    nbt::Tag entry = nbt::Tag::makeCompound();
+    entry.put("id", nbt::Tag::makeInt(i));
+    entry.put("label", nbt::Tag::makeString("item_" + std::to_string(i)));
+    nbt::Tag sub = nbt::Tag::makeCompound();
+    sub.put("flag", nbt::Tag::makeByte(static_cast<std::int8_t>(i & 1)));
+    entry.put("sub", std::move(sub));
+    items.asList().push_back(std::move(entry));
+  }
+  doc.put("items", std::move(items));
+
+  nbt::Tag big = nbt::Tag::makeCompound();
+  for (int i = 0; i < 24; ++i)
+    big.put("k_" + std::to_string(i), nbt::Tag::makeInt(i * 10));
+  doc.put("big", std::move(big));
+
+  const auto bytes = nbt::writeRoot(nbt::RootTag{"arena_doc", doc});
+
+  // 1. parse() 直接返回 Tag（RootTag 临时对象立即析构）。
+  {
+    nbt::Tag parsed = nbt::parse(bytes);
+    assert(parsed == doc);
+    assert(parsed.get("big")->asCompound().size() == 24);
+    assert(parsed.get("big")->get("k_23")->asNumber() == 230);
+  }
+
+  // 2. 移出子 Compound 与 List<Compound>（甚至绕过 Tag::moveFrom 直接 move vector）后先销毁 RootTag。
+  {
+    nbt::Tag escapedChild;
+    std::vector<nbt::Tag> escapedList;
+    {
+      nbt::RootTag root = nbt::parseRoot(bytes);
+      escapedChild = std::move(*root.value.get("child"));
+      escapedList = std::move(root.value.get("items")->asList());
+    } // root 在此处析构，但 Arena 必须继续存活以支撑 escapedChild 与 escapedList！
+    assert(escapedChild.get("val")->asNumber() == 12345);
+    assert(escapedChild.get("name")->asStringView() ==
+           "escaped_child_with_long_heap_string_value");
+    assert(escapedList.size() == 64);
+    assert(escapedList[63].get("id")->asNumber() == 63);
+    assert(escapedList[63].get("sub")->get("flag")->asNumber() == 1);
+
+    // 对逃逸的 Arena Compound 执行扩容写时升级、删除与清空。
+    escapedChild.put("extra_1", nbt::Tag::makeInt(1));
+    escapedChild.put("extra_2", nbt::Tag::makeString("promoted_to_heap_entries"));
+    assert(escapedChild.asCompound().size() == 5);
+    assert(escapedChild.erase("val"));
+    assert(!escapedChild.contains("val"));
+    escapedChild.asCompound().clear();
+    assert(escapedChild.asCompound().empty());
+    escapedChild.put("reused", nbt::Tag::makeInt(99));
+    assert(escapedChild.get("reused")->asNumber() == 99);
+  }
+
+  // 3. 直接移动 Compound 对象本身离开 Arena（Compound(Compound&&) 必须安全拷贝到堆）。
+  {
+    nbt::Compound standalone;
+    {
+      nbt::RootTag root = nbt::parseRoot(bytes);
+      standalone = std::move(root.value.asCompound());
+    }
+    assert(standalone.get("child")->get("val")->asNumber() == 12345);
+    assert(standalone.get("big")->get("k_19")->asNumber() == 190);
+  }
+
+  // 4. 跨 Arena 混装（把 docB 的子树移进 docA），先销毁 docB 再销毁 docA。
+  {
+    nbt::RootTag docA = nbt::parseRoot(bytes);
+    {
+      nbt::RootTag docB = nbt::parseRoot(bytes);
+      docA.value.put("from_b", std::move(*docB.value.get("child")));
+    }
+    assert(docA.value.get("from_b")->get("val")->asNumber() == 12345);
+    assert(docA.value.get("child")->get("val")->asNumber() == 12345);
+  }
+
+  // 5. 解析异常安全：截断流 / 尾部冗余字节 / 重复键，均不得泄漏 Arena 或下溢引用计数。
+  {
+    bool threwTrunc = false;
+    try {
+      (void)nbt::parseRoot(std::span<const std::uint8_t>(bytes.data(), bytes.size() / 2));
+    } catch (const nbt::Error &) {
+      threwTrunc = true;
+    }
+    assert(threwTrunc);
+
+    auto withTrailing = bytes;
+    withTrailing.push_back(0x42);
+    bool threwTrailing = false;
+    try {
+      (void)nbt::parseRoot(withTrailing);
+    } catch (const nbt::Error &) {
+      threwTrailing = true;
+    }
+    assert(threwTrailing);
+
+    // 手工构造含重复键 "a" 的最小 NBT 字节流
+    const std::vector<std::uint8_t> dupBytes = {
+        0x0A, 0x00, 0x00,                   // root ""
+        0x01, 0x00, 0x01, 'a', 0x01,        // Byte "a" = 1
+        0x01, 0x00, 0x01, 'a', 0x02,        // duplicate Byte "a" = 2
+        0x00
+    };
+    bool threwDup = false;
+    try {
+      (void)nbt::parseRoot(dupBytes);
+    } catch (const nbt::Error &) {
+      threwDup = true;
+    }
+    assert(threwDup);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1800,6 +1923,7 @@ int main() {
   testBlockStateNbtCodec();
   testSavedDataContract();
   testCompactNbtLayoutAndRuleOfFive();
+  testNbtArenaLifecycleAndEscapeSafety();
   std::cout << "codec_tests passed\n";
   return 0;
 }

@@ -1,13 +1,117 @@
 #include "tuff/core/nbt.hpp"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <new>
 #include <zlib.h>
 
 namespace tuff::nbt {
+
+// 文档级 Bump Arena：单次 `parseRoot` 内的所有 `Compound` 对象与其精确大小的 `entries_`
+// 数组共享同一块连续 slab（1 次分配），析构时按批次归还原子引用计数，整棵树仅需 1 次原子减与 1 次释放；
+// 若调用方将子树（甚至 `List<Compound>`）移出 `RootTag`，Arena 自动存活至所有逃逸子树析构完成。
+class NbtArena {
+public:
+  struct Slab {
+    Slab *next = nullptr;
+    std::size_t capacity = 0;
+  };
+
+  static NbtArena *create(std::size_t initialSlabBytes) {
+    initialSlabBytes = (initialSlabBytes + 7u) & ~std::size_t{7u};
+    const std::size_t total = sizeof(NbtArena) + initialSlabBytes;
+    void *mem = ::operator new(total);
+    auto *arena = new (mem) NbtArena();
+    arena->cur_ = reinterpret_cast<uint8_t *>(arena + 1);
+    arena->end_ = arena->cur_ + initialSlabBytes;
+    arena->nextSlabSize_ = std::min<std::size_t>(
+        std::max<std::size_t>(initialSlabBytes * 2, 16384), 1024 * 1024);
+    return arena;
+  }
+
+  void *allocate(std::size_t bytes, std::size_t alignment) {
+    const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(cur_);
+    const std::uintptr_t aligned = (addr + (alignment - 1)) & ~(alignment - 1);
+    uint8_t *ptr = reinterpret_cast<uint8_t *>(aligned);
+    if (ptr + bytes <= end_) {
+      cur_ = ptr + bytes;
+      return ptr;
+    }
+    return allocateSlow(bytes, alignment);
+  }
+
+  template <typename T> T *allocArray(std::size_t count) {
+    if (count == 0)
+      return nullptr;
+    return static_cast<T *>(allocate(count * sizeof(T), alignof(T)));
+  }
+
+  void finishBuilding(std::uint32_t totalCompounds) noexcept {
+    building_ = false;
+    liveCount_.store(totalCompounds, std::memory_order_release);
+  }
+
+  bool isBuilding() const noexcept { return building_; }
+
+  void release(std::uint32_t count) noexcept {
+    if (count == 0)
+      return;
+    if (liveCount_.fetch_sub(count, std::memory_order_acq_rel) == count)
+      destroySelf(this);
+  }
+
+  static void destroySelf(NbtArena *arena) noexcept {
+    Slab *s = arena->extraSlabs_;
+    while (s) {
+      Slab *next = s->next;
+      ::operator delete(s);
+      s = next;
+    }
+    arena->~NbtArena();
+    ::operator delete(arena);
+  }
+
+private:
+  void *allocateSlow(std::size_t bytes, std::size_t alignment) {
+    const std::size_t minNeed = bytes + alignment;
+    const std::size_t slabCap = std::max(nextSlabSize_, minNeed);
+    nextSlabSize_ = std::min<std::size_t>(slabCap * 2, 1024 * 1024);
+    void *mem = ::operator new(sizeof(Slab) + slabCap);
+    auto *slab = new (mem) Slab{extraSlabs_, slabCap};
+    extraSlabs_ = slab;
+    uint8_t *base = reinterpret_cast<uint8_t *>(slab + 1);
+    const std::uintptr_t aligned =
+        (reinterpret_cast<std::uintptr_t>(base) + (alignment - 1)) &
+        ~(alignment - 1);
+    uint8_t *ptr = reinterpret_cast<uint8_t *>(aligned);
+    cur_ = ptr + bytes;
+    end_ = base + slabCap;
+    return ptr;
+  }
+
+  std::atomic<std::uint32_t> liveCount_{0};
+  bool building_ = true;
+  uint8_t *cur_ = nullptr;
+  uint8_t *end_ = nullptr;
+  Slab *extraSlabs_ = nullptr;
+  std::size_t nextSlabSize_ = 65536;
+};
+
+namespace {
+inline void flushArenaBatch(NbtArena *&batchArena,
+                            std::uint32_t &batchCount) noexcept {
+  if (batchArena && batchCount > 0)
+    batchArena->release(batchCount);
+  batchArena = nullptr;
+  batchCount = 0;
+}
+} // namespace
 
 void CompactString::assign(std::string_view sv) {
   if (sv.size() <= kSmallCap) {
@@ -49,7 +153,8 @@ Tag Tag::makeCompound() {
   return t;
 }
 
-void Tag::destroyPayload() noexcept {
+void Tag::destroyPayloadBatched(NbtArena *&batchArena,
+                                std::uint32_t &batchCount) noexcept {
   switch (type_) {
   case 7:
     std::destroy_at(&payload_.bytes);
@@ -58,11 +163,32 @@ void Tag::destroyPayload() noexcept {
     std::destroy_at(&payload_.text);
     break;
   case 9:
+    for (Tag &el : payload_.list) {
+      if (el.type_ >= 7)
+        el.destroyPayloadBatched(batchArena, batchCount);
+    }
     std::destroy_at(&payload_.list);
     break;
-  case 10:
-    delete payload_.compound;
+  case 10: {
+    Compound *c = payload_.compound;
+    c->destroyEntriesBatched(batchArena, batchCount);
+    NbtArena *a = c->arena_;
+    if (!a) {
+      delete c;
+    } else {
+      c->index_.reset();
+      if (!a->isBuilding()) {
+        if (batchArena == a) {
+          ++batchCount;
+        } else {
+          flushArenaBatch(batchArena, batchCount);
+          batchArena = a;
+          batchCount = 1;
+        }
+      }
+    }
     break;
+  }
   case 11:
     std::destroy_at(&payload_.ints);
     break;
@@ -75,6 +201,13 @@ void Tag::destroyPayload() noexcept {
   type_ = 0;
   listElementType_ = 0;
   payload_.number = 0;
+}
+
+void Tag::destroyPayload() noexcept {
+  NbtArena *batchArena = nullptr;
+  std::uint32_t batchCount = 0;
+  destroyPayloadBatched(batchArena, batchCount);
+  flushArenaBatch(batchArena, batchCount);
 }
 
 void Tag::copyFrom(const Tag &other) {
@@ -204,15 +337,118 @@ bool Tag::operator==(const Tag &other) const {
   }
 }
 
-Compound::Compound(const Compound &other) : entries_(other.entries_) {
+Compound::~Compound() {
+  NbtArena *batchArena = nullptr;
+  std::uint32_t batchCount = 0;
+  destroyEntriesBatched(batchArena, batchCount);
+  flushArenaBatch(batchArena, batchCount);
+}
+
+void Compound::destroyEntriesBatched(NbtArena *&batchArena,
+                                     std::uint32_t &batchCount) noexcept {
+  for (std::uint32_t i = 0; i < size_; ++i) {
+    entries_[i].first.~basic_string();
+    if (entries_[i].second.type_ >= 7)
+      entries_[i].second.destroyPayloadBatched(batchArena, batchCount);
+  }
+  if (isHeapEntries())
+    ::operator delete(entries_);
+  entries_ = nullptr;
+  size_ = 0;
+  cap_ = 0;
+}
+
+void Compound::clear() noexcept {
+  NbtArena *batchArena = nullptr;
+  std::uint32_t batchCount = 0;
+  for (std::uint32_t i = 0; i < size_; ++i) {
+    entries_[i].first.~basic_string();
+    if (entries_[i].second.type_ >= 7)
+      entries_[i].second.destroyPayloadBatched(batchArena, batchCount);
+  }
+  flushArenaBatch(batchArena, batchCount);
+  size_ = 0;
+  index_.reset();
+}
+
+void Compound::reserve(std::size_t n) {
+  if (n <= capacity())
+    return;
+  if (n > kCapMask)
+    throw std::length_error("Compound capacity overflow");
+  auto *newEntries =
+      static_cast<value_type *>(::operator new(n * sizeof(value_type)));
+  std::uninitialized_move_n(entries_, size_, newEntries);
+  std::destroy_n(entries_, size_);
+  if (isHeapEntries())
+    ::operator delete(entries_);
+  entries_ = newEntries;
+  cap_ = static_cast<std::uint32_t>(n) | kHeapEntriesFlag;
+  if (index_)
+    index_->reserve(n);
+}
+
+void Compound::ensureCapacityForAppend() {
+  const std::uint32_t curCap = capacity();
+  if (size_ < curCap)
+    return;
+  const std::size_t newCap = curCap == 0 ? 2u : static_cast<std::size_t>(curCap) * 2u;
+  reserve(newCap);
+}
+
+Compound::Compound(const Compound &other) {
+  if (other.size_ > 0) {
+    auto *mem = static_cast<value_type *>(
+        ::operator new(other.size_ * sizeof(value_type)));
+    try {
+      std::uninitialized_copy_n(other.entries_, other.size_, mem);
+    } catch (...) {
+      ::operator delete(mem);
+      throw;
+    }
+    entries_ = mem;
+    size_ = other.size_;
+    cap_ = other.size_ | kHeapEntriesFlag;
+  }
   if (other.index_)
     index_ = std::make_unique<IndexMap>(*other.index_);
+}
+
+Compound::Compound(Compound &&other) {
+  if (other.entries_ == nullptr || other.isHeapEntries()) {
+    entries_ = other.entries_;
+    size_ = other.size_;
+    cap_ = other.cap_;
+    index_ = std::move(other.index_);
+    other.entries_ = nullptr;
+    other.size_ = 0;
+    other.cap_ = 0;
+    return;
+  }
+  // `other.entries_` 指向某 `NbtArena`：为独立的堆/栈目标分配堆缓冲以保证生命周期安全。
+  if (other.size_ > 0) {
+    auto *mem = static_cast<value_type *>(
+        ::operator new(other.size_ * sizeof(value_type)));
+    std::uninitialized_move_n(other.entries_, other.size_, mem);
+    std::destroy_n(other.entries_, other.size_);
+    entries_ = mem;
+    size_ = other.size_;
+    cap_ = other.size_ | kHeapEntriesFlag;
+    other.size_ = 0;
+  }
+  index_ = std::move(other.index_);
 }
 
 Compound &Compound::operator=(const Compound &other) {
   if (this == &other)
     return *this;
-  entries_ = other.entries_;
+  clear();
+  if (other.size_ > 0) {
+    if (other.size_ > capacity())
+      reserve(other.size_);
+    std::uninitialized_copy_n(other.entries_, other.size_, entries_);
+    size_ = other.size_;
+  }
   if (other.index_)
     index_ = std::make_unique<IndexMap>(*other.index_);
   else
@@ -220,12 +456,44 @@ Compound &Compound::operator=(const Compound &other) {
   return *this;
 }
 
+Compound &Compound::operator=(Compound &&other) {
+  if (this == &other)
+    return *this;
+  NbtArena *batchArena = nullptr;
+  std::uint32_t batchCount = 0;
+  destroyEntriesBatched(batchArena, batchCount);
+  flushArenaBatch(batchArena, batchCount);
+  index_.reset();
+  if (other.entries_ == nullptr || other.isHeapEntries()) {
+    entries_ = other.entries_;
+    size_ = other.size_;
+    cap_ = other.cap_;
+    index_ = std::move(other.index_);
+    other.entries_ = nullptr;
+    other.size_ = 0;
+    other.cap_ = 0;
+    return *this;
+  }
+  if (other.size_ > 0) {
+    auto *mem = static_cast<value_type *>(
+        ::operator new(other.size_ * sizeof(value_type)));
+    std::uninitialized_move_n(other.entries_, other.size_, mem);
+    std::destroy_n(other.entries_, other.size_);
+    entries_ = mem;
+    size_ = other.size_;
+    cap_ = other.size_ | kHeapEntriesFlag;
+    other.size_ = 0;
+  }
+  index_ = std::move(other.index_);
+  return *this;
+}
+
 void Compound::ensureIndexForGrow() {
-  if (entries_.size() <= kIndexThreshold || index_)
+  if (size_ <= kIndexThreshold || index_)
     return;
   auto map = std::make_unique<IndexMap>();
-  map->reserve(entries_.size());
-  for (std::size_t i = 0; i < entries_.size(); ++i)
+  map->reserve(size_);
+  for (std::size_t i = 0; i < size_; ++i)
     map->emplace(entries_[i].first, i);
   index_ = std::move(map);
 }
@@ -236,9 +504,11 @@ Tag &Compound::put(std::string key, Tag value) {
     entries_[existing].second = std::move(value);
     return entries_[existing].second;
   }
-  const std::size_t idx = entries_.size();
-  entries_.emplace_back(std::move(key), std::move(value));
-  if (entries_.size() > kIndexThreshold) {
+  ensureCapacityForAppend();
+  const std::uint32_t idx = size_;
+  std::construct_at(entries_ + idx, std::move(key), std::move(value));
+  ++size_;
+  if (size_ > kIndexThreshold) {
     if (!index_)
       ensureIndexForGrow();
     else
@@ -251,25 +521,29 @@ std::pair<Compound::iterator, bool> Compound::emplace(std::string key,
                                                       Tag value) {
   const std::size_t existing = findIndex(key);
   if (existing != kNpos)
-    return {entries_.begin() + static_cast<std::ptrdiff_t>(existing), false};
-  const std::size_t idx = entries_.size();
-  entries_.emplace_back(std::move(key), std::move(value));
-  if (entries_.size() > kIndexThreshold) {
+    return {entries_ + existing, false};
+  ensureCapacityForAppend();
+  const std::uint32_t idx = size_;
+  std::construct_at(entries_ + idx, std::move(key), std::move(value));
+  ++size_;
+  if (size_ > kIndexThreshold) {
     if (!index_)
       ensureIndexForGrow();
     else
       index_->emplace(entries_[idx].first, idx);
   }
-  return {entries_.begin() + static_cast<std::ptrdiff_t>(idx), true};
+  return {entries_ + idx, true};
 }
 
 Tag &Compound::operator[](std::string_view key) {
   const std::size_t existing = findIndex(key);
   if (existing != kNpos)
     return entries_[existing].second;
-  const std::size_t idx = entries_.size();
-  entries_.emplace_back(std::string(key), Tag{});
-  if (entries_.size() > kIndexThreshold) {
+  ensureCapacityForAppend();
+  const std::uint32_t idx = size_;
+  std::construct_at(entries_ + idx, std::string(key), Tag{});
+  ++size_;
+  if (size_ > kIndexThreshold) {
     if (!index_)
       ensureIndexForGrow();
     else
@@ -284,11 +558,14 @@ bool Compound::erase(std::string_view key) {
     return false;
   if (index_)
     index_->erase(key);
-  entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(idx));
-  if (entries_.size() <= kIndexThreshold) {
+  for (std::size_t i = idx + 1; i < size_; ++i)
+    entries_[i - 1] = std::move(entries_[i]);
+  --size_;
+  std::destroy_at(entries_ + size_);
+  if (size_ <= kIndexThreshold) {
     index_.reset();
   } else if (index_) {
-    for (std::size_t i = idx; i < entries_.size(); ++i)
+    for (std::size_t i = idx; i < size_; ++i)
       (*index_)[entries_[i].first] = i;
   }
   return true;
@@ -296,18 +573,18 @@ bool Compound::erase(std::string_view key) {
 
 std::vector<std::string> Compound::keys() const {
   std::vector<std::string> out;
-  out.reserve(entries_.size());
-  for (const auto &[k, _] : entries_)
-    out.push_back(k);
+  out.reserve(size_);
+  for (std::uint32_t i = 0; i < size_; ++i)
+    out.push_back(entries_[i].first);
   return out;
 }
 
 bool Compound::operator==(const Compound &other) const {
-  if (entries_.size() != other.entries_.size())
+  if (size_ != other.size_)
     return false;
-  for (const auto &[k, v] : entries_) {
-    const Tag *rhs = other.get(k);
-    if (!rhs || v != *rhs)
+  for (std::uint32_t i = 0; i < size_; ++i) {
+    const Tag *rhs = other.get(entries_[i].first);
+    if (!rhs || entries_[i].second != *rhs)
       return false;
   }
   return true;
@@ -317,6 +594,16 @@ namespace {
 
 constexpr std::size_t kMaxCollectionEntries = 16'000'000;
 constexpr std::size_t kMaxNodes = 4'000'000;
+
+inline std::uint16_t bswap16(std::uint16_t v) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_bswap16(v);
+#elif defined(_MSC_VER)
+  return _byteswap_ushort(v);
+#else
+  return static_cast<std::uint16_t>((v >> 8) | (v << 8));
+#endif
+}
 
 inline std::uint32_t bswap32(std::uint32_t v) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
@@ -346,127 +633,295 @@ inline std::uint64_t bswap64(std::uint64_t v) noexcept {
 #endif
 }
 
+// 随机访问转换迭代器：用于 `std::vector<int32_t/int64_t>(first, last)` 直接一次分配并
+// 原地大端解码，避免 `vector(n)` 先 `memset(0)` 再覆写导致的冗余写缓存缺失（D1mw）。
+template <typename IntT> struct BigEndianArrayIter {
+  using iterator_category = std::random_access_iterator_tag;
+  using value_type = IntT;
+  using difference_type = std::ptrdiff_t;
+  using pointer = const IntT *;
+  using reference = IntT;
+
+  const uint8_t *ptr = nullptr;
+
+  IntT operator*() const noexcept {
+    if constexpr (sizeof(IntT) == 4) {
+      uint32_t be;
+      std::memcpy(&be, ptr, 4);
+      if constexpr (std::endian::native == std::endian::little)
+        be = bswap32(be);
+      return static_cast<IntT>(be);
+    } else {
+      uint64_t be;
+      std::memcpy(&be, ptr, 8);
+      if constexpr (std::endian::native == std::endian::little)
+        be = bswap64(be);
+      return static_cast<IntT>(be);
+    }
+  }
+
+  IntT operator[](difference_type n) const noexcept { return *(*this + n); }
+  BigEndianArrayIter &operator++() noexcept {
+    ptr += sizeof(IntT);
+    return *this;
+  }
+  BigEndianArrayIter operator++(int) noexcept {
+    auto copy = *this;
+    ptr += sizeof(IntT);
+    return copy;
+  }
+  BigEndianArrayIter &operator--() noexcept {
+    ptr -= sizeof(IntT);
+    return *this;
+  }
+  BigEndianArrayIter &operator+=(difference_type n) noexcept {
+    ptr += n * static_cast<difference_type>(sizeof(IntT));
+    return *this;
+  }
+  BigEndianArrayIter &operator-=(difference_type n) noexcept {
+    ptr -= n * static_cast<difference_type>(sizeof(IntT));
+    return *this;
+  }
+  friend BigEndianArrayIter operator+(BigEndianArrayIter it,
+                                      difference_type n) noexcept {
+    it += n;
+    return it;
+  }
+  friend BigEndianArrayIter operator-(BigEndianArrayIter it,
+                                      difference_type n) noexcept {
+    it -= n;
+    return it;
+  }
+  friend difference_type operator-(BigEndianArrayIter a,
+                                   BigEndianArrayIter b) noexcept {
+    return (a.ptr - b.ptr) / static_cast<difference_type>(sizeof(IntT));
+  }
+  friend bool operator==(BigEndianArrayIter a, BigEndianArrayIter b) noexcept {
+    return a.ptr == b.ptr;
+  }
+  friend auto operator<=>(BigEndianArrayIter a, BigEndianArrayIter b) noexcept {
+    return a.ptr <=> b.ptr;
+  }
+};
+
+} // namespace
+
 struct Reader {
   std::span<const uint8_t> d;
+  NbtArena *arena = nullptr;
+  std::vector<Compound::value_type> *scratch = nullptr;
   size_t p = 0, nodes = 0;
+  std::uint32_t arenaCompounds = 0;
 
-  uint64_t read(int n) {
-    if (n < 0 || size_t(n) > d.size() - p)
+  uint8_t readU8() {
+    if (p >= d.size())
       throw Error("truncated NBT");
-    uint64_t v = 0;
-    while (n--)
-      v = (v << 8) | d[p++];
+    return d[p++];
+  }
+
+  uint16_t readBe16() {
+    if (d.size() - p < 2)
+      throw Error("truncated NBT");
+    uint16_t v;
+    std::memcpy(&v, d.data() + p, 2);
+    p += 2;
+    if constexpr (std::endian::native == std::endian::little)
+      v = bswap16(v);
+    return v;
+  }
+
+  uint32_t readBe32() {
+    if (d.size() - p < 4)
+      throw Error("truncated NBT");
+    uint32_t v;
+    std::memcpy(&v, d.data() + p, 4);
+    p += 4;
+    if constexpr (std::endian::native == std::endian::little)
+      v = bswap32(v);
+    return v;
+  }
+
+  uint64_t readBe64() {
+    if (d.size() - p < 8)
+      throw Error("truncated NBT");
+    uint64_t v;
+    std::memcpy(&v, d.data() + p, 8);
+    p += 8;
+    if constexpr (std::endian::native == std::endian::little)
+      v = bswap64(v);
     return v;
   }
 
   std::string_view strView() {
-    auto n = read(2);
+    const size_t n = readBe16();
     if (n > d.size() - p)
       throw Error("truncated NBT string");
-    std::string_view sv(reinterpret_cast<const char *>(d.data() + p), size_t(n));
-    p += size_t(n);
+    std::string_view sv(reinterpret_cast<const char *>(d.data() + p), n);
+    p += n;
     return sv;
   }
 
   std::string str() { return std::string(strView()); }
 
   size_t count(size_t width = 1) {
-    auto n = static_cast<int32_t>(read(4));
+    auto n = static_cast<int32_t>(readBe32());
     if (n < 0 || size_t(n) > (d.size() - p) / width ||
         static_cast<size_t>(n) > kMaxCollectionEntries)
       throw Error("invalid NBT length");
     return size_t(n);
   }
 
-  Tag payload(uint8_t t, int depth) {
+  void payloadInto(uint8_t t, int depth, Tag &out) {
     if (depth > 64 || ++nodes > kMaxNodes)
       throw Error("NBT complexity limit exceeded");
     switch (t) {
     case 1:
-      return Tag::makeByte(static_cast<int8_t>(read(1)));
+      out.type_ = 1;
+      out.payload_.number = static_cast<int8_t>(readU8());
+      return;
     case 2:
-      return Tag::makeShort(static_cast<int16_t>(read(2)));
+      out.type_ = 2;
+      out.payload_.number = static_cast<int16_t>(readBe16());
+      return;
     case 3:
-      return Tag::makeInt(static_cast<int32_t>(read(4)));
+      out.type_ = 3;
+      out.payload_.number = static_cast<int32_t>(readBe32());
+      return;
     case 4:
-      return Tag::makeLong(std::bit_cast<int64_t>(read(8)));
-    case 5: {
-      auto x = static_cast<uint32_t>(read(4));
-      return Tag::makeFloat(std::bit_cast<float>(x));
-    }
-    case 6: {
-      auto x = read(8);
-      return Tag::makeDouble(std::bit_cast<double>(x));
-    }
+      out.type_ = 4;
+      out.payload_.number = static_cast<int64_t>(readBe64());
+      return;
+    case 5:
+      out.type_ = 5;
+      out.payload_.real =
+          static_cast<double>(std::bit_cast<float>(readBe32()));
+      return;
+    case 6:
+      out.type_ = 6;
+      out.payload_.real = std::bit_cast<double>(readBe64());
+      return;
     case 7: {
       auto n = count();
-      std::vector<int8_t> bytes(n);
-      if (n > 0) {
-        std::memcpy(bytes.data(), d.data() + p, n);
-        p += n;
-      }
-      return Tag::makeByteArray(std::move(bytes));
+      const auto *src = reinterpret_cast<const int8_t *>(d.data() + p);
+      std::construct_at(&out.payload_.bytes, src, src + n);
+      out.type_ = 7;
+      p += n;
+      return;
     }
-    case 8:
-      return Tag::makeString(strView());
+    case 8: {
+      const auto sv = strView();
+      std::construct_at(&out.payload_.text, sv);
+      out.type_ = 8;
+      return;
+    }
     case 9: {
-      auto e = static_cast<uint8_t>(read(1));
+      auto e = readU8();
       auto n = count();
       if (e > 12 || (e == 0 && n))
         throw Error("invalid NBT list type");
-      std::vector<Tag> list;
-      list.reserve(n);
-      while (n--)
-        list.push_back(payload(e, depth + 1));
-      return Tag::makeList(e, std::move(list));
+      std::construct_at(&out.payload_.list);
+      out.type_ = 9;
+      out.listElementType_ = e;
+      out.payload_.list.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        out.payload_.list.emplace_back();
+        payloadInto(e, depth + 1, out.payload_.list.back());
+      }
+      return;
     }
     case 10: {
-      Tag tag = Tag::makeCompound();
-      Compound &comp = tag.asCompound();
+      auto &buf = *scratch;
+      const std::size_t base = buf.size();
+      struct ScratchFrameGuard {
+        std::vector<Compound::value_type> &s;
+        std::size_t baseIdx;
+        ~ScratchFrameGuard() {
+          if (s.size() > baseIdx)
+            s.erase(s.begin() + static_cast<std::ptrdiff_t>(baseIdx), s.end());
+        }
+      } frameGuard{buf, base};
+
+      std::unique_ptr<Compound::IndexMap> localIndex;
       for (;;) {
-        auto e = static_cast<uint8_t>(read(1));
+        auto e = readU8();
         if (!e)
           break;
         if (e > 12)
           throw Error("invalid NBT tag type");
-        auto name = str();
-        auto val = payload(e, depth + 1);
-        if (!comp.emplace(std::move(name), std::move(val)).second)
+        const std::string_view nameSv = strView();
+        const std::size_t curCount = buf.size() - base;
+        if (!localIndex) {
+          for (std::size_t i = base; i < buf.size(); ++i) {
+            if (buf[i].first == nameSv)
+              throw Error("duplicate NBT key");
+          }
+        } else if (localIndex->contains(nameSv)) {
           throw Error("duplicate NBT key");
+        }
+
+        if (e == 9 || e == 10) {
+          // 嵌套容器可能递归向 `scratch` 压栈触发扩容，先在局部 `Tag` 完成解析再压入。
+          Tag child;
+          payloadInto(e, depth + 1, child);
+          buf.emplace_back(std::string(nameSv), std::move(child));
+        } else {
+          buf.emplace_back(std::string(nameSv), Tag{});
+          payloadInto(e, depth + 1, buf.back().second);
+        }
+
+        const std::size_t newCount = curCount + 1;
+        if (newCount > Compound::kIndexThreshold) {
+          if (!localIndex) {
+            localIndex = std::make_unique<Compound::IndexMap>();
+            localIndex->reserve(newCount * 2);
+            for (std::size_t i = 0; i < newCount; ++i)
+              localIndex->emplace(buf[base + i].first, i);
+          } else {
+            localIndex->emplace(buf[base + curCount].first, curCount);
+          }
+        }
       }
-      return tag;
+
+      const std::size_t n = buf.size() - base;
+      if (n > Compound::kCapMask)
+        throw Error("NBT compound too large");
+
+      void *compMem = arena->allocate(sizeof(Compound), alignof(Compound));
+      Compound *comp = new (compMem) Compound();
+      comp->arena_ = arena;
+      ++arenaCompounds;
+
+      if (n > 0) {
+        auto *dst = arena->allocArray<Compound::value_type>(n);
+        std::uninitialized_move_n(buf.data() + base, n, dst);
+        comp->entries_ = dst;
+        comp->size_ = static_cast<std::uint32_t>(n);
+        comp->cap_ = static_cast<std::uint32_t>(n); // kHeapEntriesFlag = 0 (arena-owned)
+      }
+      if (localIndex)
+        comp->index_ = std::move(localIndex);
+
+      out.payload_.compound = comp;
+      out.type_ = 10;
+      return;
     }
     case 11: {
       auto n = count(4);
-      std::vector<int32_t> ints(n);
-      if (n > 0) {
-        const uint8_t *src = d.data() + p;
-        for (size_t i = 0; i < n; ++i) {
-          uint32_t be;
-          std::memcpy(&be, src + i * 4, 4);
-          if constexpr (std::endian::native == std::endian::little)
-            be = bswap32(be);
-          ints[i] = static_cast<int32_t>(be);
-        }
-        p += n * 4;
-      }
-      return Tag::makeIntArray(std::move(ints));
+      const uint8_t *src = d.data() + p;
+      std::construct_at(&out.payload_.ints, BigEndianArrayIter<int32_t>{src},
+                        BigEndianArrayIter<int32_t>{src + n * 4});
+      out.type_ = 11;
+      p += n * 4;
+      return;
     }
     case 12: {
       auto n = count(8);
-      std::vector<int64_t> longs(n);
-      if (n > 0) {
-        const uint8_t *src = d.data() + p;
-        for (size_t i = 0; i < n; ++i) {
-          uint64_t be;
-          std::memcpy(&be, src + i * 8, 8);
-          if constexpr (std::endian::native == std::endian::little)
-            be = bswap64(be);
-          longs[i] = static_cast<int64_t>(be);
-        }
-        p += n * 8;
-      }
-      return Tag::makeLongArray(std::move(longs));
+      const uint8_t *src = d.data() + p;
+      std::construct_at(&out.payload_.longs, BigEndianArrayIter<int64_t>{src},
+                        BigEndianArrayIter<int64_t>{src + n * 8});
+      out.type_ = 12;
+      p += n * 8;
+      return;
     }
     default:
       throw Error("invalid NBT tag type");
@@ -474,18 +929,37 @@ struct Reader {
   }
 };
 
-} // namespace
-
 RootTag parseRoot(std::span<const uint8_t> data) {
-  Reader r{data};
-  auto t = r.read(1);
+  thread_local std::vector<Compound::value_type> tlScratch;
+  if (tlScratch.capacity() < 128)
+    tlScratch.reserve(128);
+
+  const std::size_t initialSlab =
+      std::clamp<std::size_t>(data.size(), 2048, 98304);
+  NbtArena *arena = NbtArena::create(initialSlab);
+  struct ArenaGuard {
+    NbtArena *a;
+    ~ArenaGuard() {
+      if (a)
+        NbtArena::destroySelf(a);
+    }
+    void dismiss() noexcept { a = nullptr; }
+  } arenaGuard{arena};
+
+  Reader r{data, arena, &tlScratch};
+  auto t = r.readU8();
   if (t != 10)
     throw Error("NBT root must be a compound");
   RootTag result;
   result.name = r.str();
-  result.value = r.payload(10, 0);
+  r.payloadInto(10, 0, result.value);
   if (r.p != data.size())
     throw Error("trailing NBT data");
+  arena->finishBuilding(r.arenaCompounds);
+  arenaGuard.dismiss();
+  if (tlScratch.capacity() > 4096) {
+    std::vector<Compound::value_type>().swap(tlScratch);
+  }
   return result;
 }
 
@@ -493,154 +967,220 @@ Tag parse(std::span<const uint8_t> data) { return parseRoot(data).value; }
 
 namespace {
 
-void u16(std::vector<uint8_t> &out, std::size_t value) {
-  if (value > 0xffff)
-    throw Error("NBT string too long");
-  out.push_back(static_cast<uint8_t>(value >> 8));
-  out.push_back(static_cast<uint8_t>(value));
-}
-
-void u32(std::vector<uint8_t> &out, uint32_t value) {
-  for (int shift = 24; shift >= 0; shift -= 8)
-    out.push_back(static_cast<uint8_t>(value >> shift));
-}
-
-void u64(std::vector<uint8_t> &out, uint64_t value) {
-  for (int shift = 56; shift >= 0; shift -= 8)
-    out.push_back(static_cast<uint8_t>(value >> shift));
-}
-
-void str(std::vector<uint8_t> &out, std::string_view value) {
-  if (value.size() > std::numeric_limits<std::uint16_t>::max())
-    throw Error("NBT string too long");
-  u16(out, value.size());
-  if (!value.empty()) {
-    const auto *raw = reinterpret_cast<const uint8_t *>(value.data());
-    out.insert(out.end(), raw, raw + value.size());
+// 单遍无清零快速 NBT 写入器：通过 L1 热的 4 KiB 栈暂存缓冲合并所有小写入（tag/key/标量），
+// 仅在满块或大数组时批量 `insert` 到 `out_`，彻底消除 `resize()` 零初始化与逐字段 `_M_range_insert` 开销。
+class FastByteWriter {
+public:
+  explicit FastByteWriter(std::size_t reserveBytes) {
+    out_.reserve(reserveBytes);
   }
-}
 
-void collectionCount(std::vector<uint8_t> &out, std::size_t count) {
-  if (count > kMaxCollectionEntries ||
-      count > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
-    throw Error("NBT collection too large");
-  u32(out, static_cast<std::uint32_t>(count));
-}
-
-void payload(std::vector<uint8_t> &out, const Tag &tag, int depth,
-             std::size_t &nodes) {
-  if (depth > 64 || ++nodes > kMaxNodes)
-    throw Error("NBT write complexity limit exceeded");
-  switch (tag.type()) {
-  case 1:
-    out.push_back(static_cast<uint8_t>(tag.asNumber()));
-    break;
-  case 2:
-    out.push_back(static_cast<uint8_t>(tag.asNumber() >> 8));
-    out.push_back(static_cast<uint8_t>(tag.asNumber()));
-    break;
-  case 3:
-    u32(out, static_cast<uint32_t>(tag.asNumber()));
-    break;
-  case 4:
-    u64(out, static_cast<uint64_t>(tag.asNumber()));
-    break;
-  case 5:
-    u32(out, std::bit_cast<uint32_t>(static_cast<float>(tag.asReal())));
-    break;
-  case 6:
-    u64(out, std::bit_cast<uint64_t>(tag.asReal()));
-    break;
-  case 7: {
-    const auto &bytes = tag.asBytes();
-    collectionCount(out, bytes.size());
-    if (!bytes.empty()) {
-      const std::size_t oldSize = out.size();
-      out.resize(oldSize + bytes.size());
-      std::memcpy(out.data() + oldSize, bytes.data(), bytes.size());
+  void flush() {
+    if (pos_ > 0) {
+      out_.insert(out_.end(), buf_, buf_ + pos_);
+      pos_ = 0;
     }
-    break;
   }
-  case 8:
-    str(out, tag.asStringView());
-    break;
-  case 9: {
-    const auto &list = tag.asList();
-    uint8_t elementType = tag.listElementType();
-    if (!elementType && !list.empty())
-      elementType = list.front().type();
-    if (elementType > 12 || (elementType == 0 && !list.empty()))
-      throw Error("invalid NBT list type");
-    for (const Tag &value : list)
-      if (value.type() != elementType)
-        throw Error("heterogeneous NBT list");
-    out.push_back(elementType);
-    collectionCount(out, list.size());
-    for (const Tag &value : list)
-      payload(out, value, depth + 1, nodes);
-    break;
+
+  void putU8(uint8_t v) {
+    if (pos_ == kBufSize)
+      flush();
+    buf_[pos_++] = v;
   }
-  case 10: {
-    for (const auto &[name, value] : tag.asCompound()) {
-      const uint8_t t = value.type();
-      if (t == 0 || t > 12)
-        throw Error("invalid NBT compound tag");
-      out.push_back(t);
-      str(out, name);
-      payload(out, value, depth + 1, nodes);
+
+  void putBe16(uint16_t v) {
+    if (pos_ + 2 > kBufSize)
+      flush();
+    if constexpr (std::endian::native == std::endian::little)
+      v = bswap16(v);
+    std::memcpy(buf_ + pos_, &v, 2);
+    pos_ += 2;
+  }
+
+  void putBe32(uint32_t v) {
+    if (pos_ + 4 > kBufSize)
+      flush();
+    if constexpr (std::endian::native == std::endian::little)
+      v = bswap32(v);
+    std::memcpy(buf_ + pos_, &v, 4);
+    pos_ += 4;
+  }
+
+  void putBe64(uint64_t v) {
+    if (pos_ + 8 > kBufSize)
+      flush();
+    if constexpr (std::endian::native == std::endian::little)
+      v = bswap64(v);
+    std::memcpy(buf_ + pos_, &v, 8);
+    pos_ += 8;
+  }
+
+  void putStr(std::string_view value) {
+    const std::size_t n = value.size();
+    if (n > std::numeric_limits<std::uint16_t>::max())
+      throw Error("NBT string too long");
+    if (pos_ + 2 + n <= kBufSize) {
+      uint16_t be = static_cast<uint16_t>(n);
+      if constexpr (std::endian::native == std::endian::little)
+        be = bswap16(be);
+      std::memcpy(buf_ + pos_, &be, 2);
+      if (n > 0)
+        std::memcpy(buf_ + pos_ + 2, value.data(), n);
+      pos_ += 2 + n;
+      return;
     }
-    out.push_back(0);
-    break;
+    putBe16(static_cast<uint16_t>(n));
+    putRaw(value.data(), n);
   }
-  case 11: {
-    const auto &ints = tag.asInts();
-    collectionCount(out, ints.size());
-    if (!ints.empty()) {
-      const std::size_t oldSize = out.size();
-      out.resize(oldSize + ints.size() * 4);
-      uint8_t *dst = out.data() + oldSize;
-      for (std::size_t i = 0; i < ints.size(); ++i) {
-        uint32_t be = static_cast<uint32_t>(ints[i]);
-        if constexpr (std::endian::native == std::endian::little)
-          be = bswap32(be);
-        std::memcpy(dst + i * 4, &be, 4);
+
+  void putCollectionCount(std::size_t count) {
+    if (count > kMaxCollectionEntries ||
+        count > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+      throw Error("NBT collection too large");
+    putBe32(static_cast<uint32_t>(count));
+  }
+
+  void putRaw(const void *src, std::size_t n) {
+    if (n == 0)
+      return;
+    if (pos_ + n <= kBufSize) {
+      std::memcpy(buf_ + pos_, src, n);
+      pos_ += n;
+      return;
+    }
+    flush();
+    const auto *raw = static_cast<const uint8_t *>(src);
+    out_.insert(out_.end(), raw, raw + n);
+  }
+
+  void putPayload(const Tag &tag, int depth, std::size_t &nodes) {
+    if (depth > 64 || ++nodes > kMaxNodes)
+      throw Error("NBT write complexity limit exceeded");
+    switch (tag.type()) {
+    case 1:
+      putU8(static_cast<uint8_t>(tag.asNumber()));
+      break;
+    case 2:
+      putBe16(static_cast<uint16_t>(tag.asNumber()));
+      break;
+    case 3:
+      putBe32(static_cast<uint32_t>(tag.asNumber()));
+      break;
+    case 4:
+      putBe64(static_cast<uint64_t>(tag.asNumber()));
+      break;
+    case 5:
+      putBe32(std::bit_cast<uint32_t>(static_cast<float>(tag.asReal())));
+      break;
+    case 6:
+      putBe64(std::bit_cast<uint64_t>(tag.asReal()));
+      break;
+    case 7: {
+      const auto &bytes = tag.asBytes();
+      putCollectionCount(bytes.size());
+      putRaw(bytes.data(), bytes.size());
+      break;
+    }
+    case 8:
+      putStr(tag.asStringView());
+      break;
+    case 9: {
+      const auto &list = tag.asList();
+      uint8_t elementType = tag.listElementType();
+      if (!elementType && !list.empty())
+        elementType = list.front().type();
+      if (elementType > 12 || (elementType == 0 && !list.empty()))
+        throw Error("invalid NBT list type");
+      putU8(elementType);
+      putCollectionCount(list.size());
+      for (const Tag &value : list) {
+        if (value.type() != elementType)
+          throw Error("heterogeneous NBT list");
+        putPayload(value, depth + 1, nodes);
       }
+      break;
     }
-    break;
-  }
-  case 12: {
-    const auto &longs = tag.asLongs();
-    collectionCount(out, longs.size());
-    if (!longs.empty()) {
-      const std::size_t oldSize = out.size();
-      out.resize(oldSize + longs.size() * 8);
-      uint8_t *dst = out.data() + oldSize;
-      for (std::size_t i = 0; i < longs.size(); ++i) {
-        uint64_t be = static_cast<uint64_t>(longs[i]);
-        if constexpr (std::endian::native == std::endian::little)
-          be = bswap64(be);
-        std::memcpy(dst + i * 8, &be, 8);
+    case 10: {
+      for (const auto &[name, value] : tag.asCompound()) {
+        const uint8_t t = value.type();
+        if (t == 0 || t > 12)
+          throw Error("invalid NBT compound tag");
+        putU8(t);
+        putStr(name);
+        putPayload(value, depth + 1, nodes);
       }
+      putU8(0);
+      break;
     }
-    break;
+    case 11: {
+      const auto &ints = tag.asInts();
+      putCollectionCount(ints.size());
+      if (!ints.empty()) {
+        flush();
+        constexpr std::size_t kIntsPerBuf = kBufSize / 4;
+        for (std::size_t off = 0; off < ints.size(); off += kIntsPerBuf) {
+          const std::size_t n = std::min(kIntsPerBuf, ints.size() - off);
+          for (std::size_t i = 0; i < n; ++i) {
+            uint32_t be = static_cast<uint32_t>(ints[off + i]);
+            if constexpr (std::endian::native == std::endian::little)
+              be = bswap32(be);
+            std::memcpy(buf_ + i * 4, &be, 4);
+          }
+          out_.insert(out_.end(), buf_, buf_ + n * 4);
+        }
+      }
+      break;
+    }
+    case 12: {
+      const auto &longs = tag.asLongs();
+      putCollectionCount(longs.size());
+      if (!longs.empty()) {
+        flush();
+        constexpr std::size_t kLongsPerBuf = kBufSize / 8;
+        for (std::size_t off = 0; off < longs.size(); off += kLongsPerBuf) {
+          const std::size_t n = std::min(kLongsPerBuf, longs.size() - off);
+          for (std::size_t i = 0; i < n; ++i) {
+            uint64_t be = static_cast<uint64_t>(longs[off + i]);
+            if constexpr (std::endian::native == std::endian::little)
+              be = bswap64(be);
+            std::memcpy(buf_ + i * 8, &be, 8);
+          }
+          out_.insert(out_.end(), buf_, buf_ + n * 8);
+        }
+      }
+      break;
+    }
+    default:
+      throw Error("invalid NBT tag type");
+    }
   }
-  default:
-    throw Error("invalid NBT tag type");
+
+  std::vector<uint8_t> finish() {
+    flush();
+    return std::move(out_);
   }
-}
+
+private:
+  static constexpr std::size_t kBufSize = 4096;
+  std::vector<uint8_t> out_;
+  std::size_t pos_ = 0;
+  uint8_t buf_[kBufSize];
+};
 
 } // namespace
 
 std::vector<uint8_t> writeRoot(const RootTag &root) {
   if (!root.value.isCompound())
     throw Error("NBT root must be a compound");
-  std::vector<uint8_t> out;
-  out.reserve(std::size_t{1} << 16);
-  out.push_back(10);
-  str(out, root.name);
+  const auto &comp = root.value.asCompound();
+  const std::size_t initialReserve =
+      comp.contains("sections") ? (std::size_t{192} << 10) : (std::size_t{4} << 10);
+  FastByteWriter writer(initialReserve);
+  writer.putU8(10);
+  writer.putStr(root.name);
   std::size_t nodes = 0;
-  payload(out, root.value, 0, nodes);
-  return out;
+  writer.putPayload(root.value, 0, nodes);
+  return writer.finish();
 }
 
 std::vector<uint8_t> writeNetwork(const Tag &tag) {
@@ -648,11 +1188,11 @@ std::vector<uint8_t> writeNetwork(const Tag &tag) {
     return {0};
   if (!tag.isCompound())
     throw Error("network NBT root must be a compound");
-  std::vector<uint8_t> out;
-  out.push_back(10);
+  FastByteWriter writer(1024);
+  writer.putU8(10);
   std::size_t nodes = 0;
-  payload(out, tag, 0, nodes);
-  return out;
+  writer.putPayload(tag, 0, nodes);
+  return writer.finish();
 }
 
 std::vector<uint8_t> compress(std::span<const uint8_t> data, int bits) {
