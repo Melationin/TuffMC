@@ -111,6 +111,23 @@ bool nbtEqual(const nbt::Tag &a, const nbt::Tag &b) {
   return true;
 }
 
+bool isClientSyncedBlockEntity(BlockEntityType type) noexcept {
+  switch (type) {
+  case BlockEntityType::Piston:
+  case BlockEntityType::Sign:
+  case BlockEntityType::HangingSign:
+  case BlockEntityType::Banner:
+  case BlockEntityType::Skull:
+  case BlockEntityType::Campfire:
+  case BlockEntityType::Shelf:
+  case BlockEntityType::BrushableBlock:
+  case BlockEntityType::DecoratedPot:
+    return true;
+  default:
+    return false;
+  }
+}
+
 // 1. 协议顺序、枚举顺序、描述表下标三者必须严格对齐。
 void testProtocolOrderMatchesEnum() {
   assert(static_cast<std::size_t>(BlockEntityType::Count) ==
@@ -122,10 +139,19 @@ void testProtocolOrderMatchesEnum() {
     assert(desc.type == type);
     assert(desc.id == kProtocolBlockEntityIds[i]);
     assert(blockEntityTypeById(kProtocolBlockEntityIds[i]) == type);
-    // 任务书 D1.5：只有 Piston 真正产出协议同步 tag。
-    // 既有容器族保留 Batch 4 之前就有的 `noUpdateTag` 桩（恒返回 false，不产生包），
-    // 新增的 36 种骨架类型则一律 `buildUpdateTag == nullptr`。
-    if (type != BlockEntityType::Piston) {
+    // Piston 与 8 种需要客户端渲染数据的存储型方块实体（Sign / HangingSign /
+    // Banner / Skull / Campfire / Shelf / BrushableBlock / DecoratedPot）绑定
+    // buildUpdateTag 并标记 ClientSynced；其余容器族保留 noUpdateTag 桩（恒返回
+    // false），未建模骨架与纯服务端 BE（Beehive / Bed / Lectern / Jukebox /
+    // ChiseledBookshelf / Bell 等）保持 buildUpdateTag == nullptr。
+    const bool expectedSynced = isClientSyncedBlockEntity(type);
+    assert(desc.clientSynced() == expectedSynced);
+    if (expectedSynced) {
+      assert(desc.buildUpdateTag != nullptr);
+      nbt::Tag scratch;
+      scratch.type = 10;
+      assert(desc.buildUpdateTag(*desc.create({0, 0, 0}, airState()), scratch));
+    } else {
       const bool producesPacket =
           desc.buildUpdateTag != nullptr &&
           [&] {
@@ -137,7 +163,7 @@ void testProtocolOrderMatchesEnum() {
       assert(!producesPacket);
     }
   }
-  // 新增的 36 种骨架类型一律没有协议同步槽位。
+  // 剩余骨架类型一律没有协议同步槽位。
   for (std::size_t i = 1; i <= kProtocolBlockEntityCount; ++i) {
     const auto type = static_cast<BlockEntityType>(i);
     if (SkeletonBlockEntity::isSkeletonType(type))

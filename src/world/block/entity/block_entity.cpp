@@ -944,16 +944,75 @@ constexpr BlockEntityTypeDesc makeSkeletonDesc(
   };
 }
 
+bool signBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  storage_detail::signSave(be, out);
+  return true;
+}
+
+bool bannerBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  storage_detail::bannerSave(be, out);
+  return true;
+}
+
+bool skullBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  storage_detail::skullSave(be, out);
+  return true;
+}
+
+bool campfireBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  const auto &campfire = static_cast<const CampfireBlockEntity &>(be);
+  setCompoundField(out, "Items",
+                   encodeItemsList(std::vector<ItemStack>(
+                       campfire.items.begin(), campfire.items.end())));
+  return true;
+}
+
+bool shelfBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  storage_detail::shelfSave(be, out);
+  return true;
+}
+
+bool brushableBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  const auto &brushable = static_cast<const BrushableBlockEntity &>(be);
+  if (brushable.hitDirection) {
+    setCompoundField(
+        out, "hit_direction",
+        makeIntTag(1, static_cast<std::int8_t>(*brushable.hitDirection)));
+  }
+  if (!brushable.item.empty()) {
+    setCompoundField(out, "item", encodeItemStackField(brushable.item));
+  }
+  return true;
+}
+
+bool decoratedPotBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  const auto &pot = static_cast<const DecoratedPotBlockEntity &>(be);
+  if (!pot.decorationsEmpty()) {
+    nbt::Tag sherds;
+    sherds.type = 9;
+    sherds.listElementType = 8;
+    std::size_t last = 0;
+    for (std::size_t i = 0; i < pot.sherds.size(); ++i) {
+      if (!pot.sherds[i].empty() && pot.sherds[i] != "minecraft:brick")
+        last = i + 1;
+    }
+    for (std::size_t i = 0; i < last; ++i) {
+      sherds.list.push_back(makeStringTag(
+          pot.sherds[i].empty() ? std::string("minecraft:brick")
+                                : pot.sherds[i]));
+    }
+    setCompoundField(out, "sherds", std::move(sherds));
+  }
+  return true;
+}
+
 // Batch 5「存储型」方块实体描述表条目工厂。
 //
 // 与 `makeSkeletonDesc` 的差别：
 //   * `create` 指向真实结构体（`SignBlockEntity` / `CampfireBlockEntity` ...），
 //   * `saveAdditional` / `loadAdditional` 是逐条对照 Java 的实现（不再整棵 Tag 往返），
 //   * 打开 `AutoEnsureOnPlace`（放置方块即建 BE），
-//   * 可选地绑定 `preRemoveSideEffects` / `analogOutput` / `tickServer`。
-//
-// `buildUpdateTag` 保持 `nullptr`：本批次不做协议同步（见
-// docs/batch5-storage-block-entities.md）。
+//   * 可选地绑定 `preRemoveSideEffects` / `analogOutput` / `tickServer` / `buildUpdateTag`。
 constexpr BlockEntityTypeDesc makeStorageDesc(
     BlockEntityType type, std::string_view id,
     std::span<const std::string_view> knownNbtFields,
@@ -964,18 +1023,21 @@ constexpr BlockEntityTypeDesc makeStorageDesc(
     BlockEntityTypeDesc::AnalogOutputFn analogOutput = nullptr,
     BlockEntityTypeDesc::TickServerFn tickServer = nullptr,
     bool needsGenericTicker = false,
-    BlockEntityTypeDesc::TriggerEventFn triggerEvent = nullptr) {
+    BlockEntityTypeDesc::TriggerEventFn triggerEvent = nullptr,
+    BlockEntityTypeDesc::BuildUpdateTagFn buildUpdateTag = nullptr) {
   BlockEntityTypeDesc desc{};
   desc.type = type;
   desc.id = id;
   desc.flags = blockEntityFlag(BlockEntityFlags::AutoEnsureOnPlace);
   if (needsGenericTicker)
     desc.flags |= blockEntityFlag(BlockEntityFlags::HasGenericTicker);
+  if (buildUpdateTag != nullptr)
+    desc.flags |= blockEntityFlag(BlockEntityFlags::ClientSynced);
   desc.create = create;
   desc.saveAdditional = save;
   desc.loadAdditional = load;
   desc.preRemoveSideEffects = preRemove;
-  desc.buildUpdateTag = nullptr;
+  desc.buildUpdateTag = buildUpdateTag;
   desc.analogOutput = analogOutput;
   desc.tickServer = tickServer;
   desc.notifyMutation = &defaultNotifyMutation;
@@ -1061,12 +1123,14 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
     // 8
     makeStorageDesc(BlockEntityType::Sign, "minecraft:sign", kSignNbtFields,
                     &storage_detail::createSign, &storage_detail::signSave,
-                    &storage_detail::signLoad, &storage_detail::signPreRemove),
+                    &storage_detail::signLoad, &storage_detail::signPreRemove,
+                    nullptr, nullptr, false, nullptr, &signBuildUpdateTag),
     // 9
     makeStorageDesc(BlockEntityType::HangingSign, "minecraft:hanging_sign",
                     kSignNbtFields, &storage_detail::createHangingSign,
                     &storage_detail::signSave, &storage_detail::signLoad,
-                    &storage_detail::signPreRemove),
+                    &storage_detail::signPreRemove, nullptr, nullptr, false,
+                    nullptr, &signBuildUpdateTag),
     // 10
     makeSkeletonDesc(BlockEntityType::MobSpawner, "minecraft:mob_spawner",
                      kSpawnerNbtFields, &spawnerTriggerEvent),
@@ -1113,7 +1177,8 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
     // 17
     makeStorageDesc(BlockEntityType::Skull, "minecraft:skull", kSkullNbtFields,
                     &storage_detail::createSkull, &storage_detail::skullSave,
-                    &storage_detail::skullLoad, &storage_detail::skullPreRemove),
+                    &storage_detail::skullLoad, &storage_detail::skullPreRemove,
+                    nullptr, nullptr, false, nullptr, &skullBuildUpdateTag),
     // 18
     makeSkeletonDesc(BlockEntityType::DaylightDetector,
                      "minecraft:daylight_detector",
@@ -1143,7 +1208,8 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
     makeStorageDesc(BlockEntityType::Banner, "minecraft:banner",
                     kBannerNbtFields, &storage_detail::createBanner,
                     &storage_detail::bannerSave, &storage_detail::bannerLoad,
-                    &storage_detail::bannerPreRemove),
+                    &storage_detail::bannerPreRemove, nullptr, nullptr, false,
+                    nullptr, &bannerBuildUpdateTag),
     // 22
     makeSkeletonDesc(BlockEntityType::StructureBlock,
                      "minecraft:structure_block", kStructureBlockNbtFields),
@@ -1197,12 +1263,16 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::campfireSave, &storage_detail::campfireLoad,
                     &storage_detail::campfirePreRemove, nullptr,
                     &storage_detail::campfireTickServer,
-                    /*needsGenericTicker=*/true),
+                    /*needsGenericTicker=*/true, nullptr,
+                    &campfireBuildUpdateTag),
     // 35
     makeStorageDesc(BlockEntityType::Beehive, "minecraft:beehive",
                     kBeehiveNbtFields, &storage_detail::createBeehive,
                     &storage_detail::beehiveSave, &storage_detail::beehiveLoad,
-                    &storage_detail::beehivePreRemove),
+                    &storage_detail::beehivePreRemove,
+                    &storage_detail::beehiveAnalogOutput,
+                    &storage_detail::beehiveTickServer,
+                    /*needsGenericTicker=*/true),
     // 36
     makeSculkDesc(BlockEntityType::SculkSensor, "minecraft:sculk_sensor",
                   kSculkSensorNbtFields, &sculk_detail::createSculkSensor,
@@ -1250,14 +1320,16 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
     // 41
     makeStorageDesc(BlockEntityType::Shelf, "minecraft:shelf", kShelfNbtFields,
                     &storage_detail::createShelf, &storage_detail::shelfSave,
-                    &storage_detail::shelfLoad, &storage_detail::shelfPreRemove),
+                    &storage_detail::shelfLoad, &storage_detail::shelfPreRemove,
+                    nullptr, nullptr, false, nullptr, &shelfBuildUpdateTag),
     // 42
     makeStorageDesc(BlockEntityType::BrushableBlock,
                     "minecraft:brushable_block", kBrushableNbtFields,
                     &storage_detail::createBrushable,
                     &storage_detail::brushableSave,
                     &storage_detail::brushableLoad,
-                    &storage_detail::brushablePreRemove),
+                    &storage_detail::brushablePreRemove, nullptr, nullptr, false,
+                    nullptr, &brushableBuildUpdateTag),
     // 43
     makeStorageDesc(BlockEntityType::DecoratedPot,
                     "minecraft:decorated_pot", kDecoratedPotNbtFields,
@@ -1266,7 +1338,8 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::decoratedPotLoad,
                     &storage_detail::decoratedPotPreRemove,
                     &storage_detail::decoratedPotAnalogOutput, nullptr, false,
-                    &storage_detail::decoratedPotTriggerEvent),
+                    &storage_detail::decoratedPotTriggerEvent,
+                    &decoratedPotBuildUpdateTag),
     // 44
     makeSkeletonDesc(BlockEntityType::Crafter, "minecraft:crafter",
                      kCrafterNbtFields),

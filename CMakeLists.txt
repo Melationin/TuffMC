@@ -143,6 +143,7 @@ add_library(tuff_core
   src/world/entity/mob/pathfinder_mob.cpp
   src/world/entity/mob/ageable_mob.cpp
   src/world/entity/mob/livestock.cpp
+  src/world/entity/mob/bee.cpp
   src/world/entity/mob/water_animal.cpp
   src/world/entity/mob/npc.cpp
   src/world/entity/npc/merchant_offers.cpp

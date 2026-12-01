@@ -1,6 +1,7 @@
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/core/hash.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob/bee.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -172,6 +173,15 @@ constexpr auto kNonMobFactories = std::to_array<EntityFactoryEntry>({
      [](World &world, std::string_view, Vec3 pos,
         bool) -> std::shared_ptr<Entity> {
        return std::make_shared<ArmorStand>(world, pos);
+     }},
+    {"minecraft:bee",
+     [](World &, std::string_view, Vec3 pos,
+        bool) -> std::shared_ptr<Entity> {
+       auto bee = std::make_shared<Bee>();
+       bee->setPos(pos);
+       bee->oldPosition = pos;
+       bee->ensureAiInitialized();
+       return bee;
      }},
 });
 

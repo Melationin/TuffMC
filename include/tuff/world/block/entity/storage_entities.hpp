@@ -24,6 +24,8 @@
 namespace tuff {
 
 class Block;
+class Entity;
+class LivingEntity;
 class ServerPlayer;
 class World;
 struct BlockUseContext;
@@ -224,10 +226,12 @@ struct CampfireBlockEntity final : BlockEntity {
   // 返回 true 表示有槽位进度变化。
   bool cooldownTick();
 
-  // TODO(Batch 5)：`cookTick` / `placeFood` 需要 `RecipeType.CAMPFIRE_COOKING`
-  //（`CampfireCookingRecipe.cookingTime()` 与 `assemble`）。当前 `recipe.cpp` 的
-  // `campfire_cooking` 类型仍落在 deferred 分支，且该文件的 JSON 解析属于本批次红线，
-  // 因此这两条路径保持未实现（见 docs/batch5-storage-block-entities.md 的「明确没做的事」）。
+  // 对应 `CampfireBlockEntity.placeFood`：匹配 `RecipeKind::CampfireCooking`
+  // 并将 1 个物品放入首个空槽位。
+  bool placeFood(World &world, Pos pos, ItemStack &stack, bool creative);
+
+  // 对应 `CampfireBlockEntity.cookTick`：点燃状态下推进烹饪进度并在完成时掉落产物。
+  bool cookTick(World &world, Pos pos, const BlockState &state);
 };
 
 // ---------------------------------------------------------------------------
@@ -235,6 +239,12 @@ struct CampfireBlockEntity final : BlockEntity {
 // `bees`（小写）是 Occupant 列表：`{entity_data, ticks_in_hive, min_ticks_in_hive}`；
 // `flower_pos` 是 BlockPos（写盘为 IntArray[3]），`storeNullable`。
 // ---------------------------------------------------------------------------
+enum class BeeReleaseStatus {
+  HoneyDelivered,
+  BeeReleased,
+  Emergency,
+};
+
 struct BeehiveBlockEntity final : BlockEntity {
   BeehiveBlockEntity() : BlockEntity(BlockEntityType::Beehive) {}
   explicit BeehiveBlockEntity(Pos pos, BlockState cachedState = {})
@@ -251,8 +261,21 @@ struct BeehiveBlockEntity final : BlockEntity {
   std::optional<std::array<int, 3>> flowerPos;
 
   std::size_t occupantCount() const { return bees.size(); }
-  // TODO(Batch 5)：`angerNearbyBees` / `releaseOccupant` / 剪蜜脾与取蜜需要 Bee 实体
-  //（`net/minecraft/world/entity/animal/bee/Bee.java`），本引擎尚未建模蜜蜂实体。
+  bool isEmpty() const noexcept { return bees.empty(); }
+  bool isFull() const noexcept { return bees.size() >= kMaxOccupants; }
+
+  // 对应 `CampfireBlock.isSmokeyPos(level, pos)`：下方 5 格内有未遮挡的点燃营火。
+  static bool isSedated(const World &world, Pos pos);
+
+  bool addOccupant(World &world, Pos pos, Entity &beeEntity, bool hasNectar);
+  bool releaseOccupant(
+      World &world, Pos pos, const BlockState &state, const nbt::Tag &occupant,
+      BeeReleaseStatus status,
+      std::vector<std::shared_ptr<Entity>> *releasedOut = nullptr);
+  std::vector<std::shared_ptr<Entity>>
+  emptyAllLivingFromHive(World &world, Pos pos, const BlockState &state,
+                         LivingEntity *attacker, BeeReleaseStatus status);
+  void angerNearbyBees(World &world, Pos pos, LivingEntity *attacker);
 };
 
 // ---------------------------------------------------------------------------
@@ -517,6 +540,7 @@ std::shared_ptr<SignBlockEntity> signEntityAt(const World &world, Pos pos);
 std::shared_ptr<BannerBlockEntity> bannerEntityAt(const World &world, Pos pos);
 std::shared_ptr<SkullBlockEntity> skullEntityAt(const World &world, Pos pos);
 std::shared_ptr<CampfireBlockEntity> campfireEntityAt(const World &world, Pos pos);
+std::shared_ptr<BeehiveBlockEntity> beehiveEntityAt(const World &world, Pos pos);
 std::shared_ptr<LecternBlockEntity> lecternEntityAt(const World &world, Pos pos);
 std::shared_ptr<JukeboxBlockEntity> jukeboxEntityAt(const World &world, Pos pos);
 std::shared_ptr<DecoratedPotBlockEntity> decoratedPotEntityAt(const World &world,
@@ -545,8 +569,15 @@ void tickBrushableBlock(World &world, Pos pos);
 // 由 `bindInteractionBehaviours()` 在注册期调用（见 interaction_behaviours.cpp）。
 void bindStorageBlockInteractions(Block &block);
 
-// 把讲台 / 唱片机 / 雕纹书架 / 饰纹陶罐的模拟输出接到方块红石行为表。
+// 把讲台 / 唱片机 / 雕纹书架 / 饰纹陶罐 / 蜂箱的模拟输出接到方块红石行为表。
 // 由 `bindRedstoneBehaviours()` 在注册期调用（见 redstone/signal.cpp）。
 void bindStorageAnalogOutput(Block &block);
+
+namespace storage_detail {
+void beehiveTickServer(World &world, Pos pos, const BlockState &state,
+                       BlockEntity &be);
+int beehiveAnalogOutput(World &world, Pos pos, const BlockState &state,
+                        const BlockEntity &be);
+} // namespace storage_detail
 
 } // namespace tuff

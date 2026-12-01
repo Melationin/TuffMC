@@ -31,6 +31,7 @@
 #include "tuff/world/chunk/heightmap.hpp"
 #include "tuff/world/light/light.hpp"
 #include "tuff/world/entity/mob_category.hpp"
+#include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/poi.hpp"
 
 namespace tuff {
@@ -648,6 +649,10 @@ struct BlockUseContext {
   void (*openContainer)(void *userData, Pos pos,
                         const BlockState &state) = nullptr;
   void (*sleepInBed)(void *userData, Pos pos) = nullptr;
+  int selectedHotbarSlot = 0;
+  std::function<ItemStack(int hotbarSlot)> getHotbarSlot;
+  std::function<void(int hotbarSlot, ItemStack)> setHotbarSlot;
+  std::function<bool(const ItemStack &)> giveItem;
 };
 
 // `Block::canBeReplaced` / `Block::getStateForPlacement` 放置上下文（对应原版 `BlockPlaceContext`）。

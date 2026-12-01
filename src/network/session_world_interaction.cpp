@@ -386,6 +386,44 @@ void Session::useItemOn(Reader &in) {
       auto *self = static_cast<Session *>(ud);
       (void)self->trySleepInBed(p);
     };
+    useCtx.selectedHotbarSlot = selectedSlot_;
+    useCtx.getHotbarSlot = [this](int slot) -> ItemStack {
+      if (slot < 0 || slot > 8)
+        return {};
+      return inventory_[slot];
+    };
+    useCtx.setHotbarSlot = [this](int slot, ItemStack stack) {
+      if (slot < 0 || slot > 8)
+        return;
+      setSlot(slot, std::move(stack));
+    };
+    useCtx.giveItem = [this](const ItemStack &stack) -> bool {
+      if (stack.empty())
+        return true;
+      ItemStack rem = stack;
+      for (int i = 0; i <= 35 && !rem.empty(); ++i) {
+        if (!inventory_[i].empty() &&
+            inventory_[i].isSameItemSameComponents(rem) &&
+            inventory_[i].count < inventory_[i].maxStackSize()) {
+          const int add = std::min(
+              rem.count, inventory_[i].maxStackSize() - inventory_[i].count);
+          ItemStack updated = inventory_[i];
+          updated.count += add;
+          setSlot(i, std::move(updated));
+          rem.count -= add;
+        }
+      }
+      for (int i = 0; i <= 35 && !rem.empty(); ++i) {
+        if (inventory_[i].empty()) {
+          const int take = std::min(rem.count, rem.maxStackSize());
+          ItemStack placed = rem;
+          placed.count = take;
+          setSlot(i, std::move(placed));
+          rem.count -= take;
+        }
+      }
+      return rem.empty();
+    };
     const bool usedItemOn = old.block().useItemOn(*world_, clicked, old, useCtx);
     if (usedItemOn && (consumeHeld || old.is(Blocks::COMPOSTER)) &&
         !creativeMode && !held.empty()) {

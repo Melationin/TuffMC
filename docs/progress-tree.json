@@ -678,22 +678,26 @@
               },
               {
                 "id": "blocks.entities.partial_storage",
-                "nameZh": "部分实现实体：营火、蜂巢、置物架与可疑方块",
-                "nameEn": "Partial Entities: Campfire, Beehive, Shelf & Brushable",
-                "status": "incomplete",
-                "summaryZh": "Campfire、Beehive、Shelf 与 BrushableBlock 已有具象结构体与 NBT 往返；BrushableBlock 刷子考古刷扫与复位刻已补全，但营火烹饪循环、蜂巢蜜蜂进出、置物架通电整排交换及部分 buildUpdateTag 同步仍待补齐。",
-                "summaryEn": "Campfire, Beehive, Shelf, and BrushableBlock have concrete structs and NBT persistence; BrushableBlock archaeology brushing and reset ticks are implemented, while campfire cooking loop, beehive bee entry/exit, shelf powered row-swap, and some buildUpdateTag syncs remain pending.",
-                "evidenceZh": "BrushableBlockEntity::brush 已在 storage_entities.cpp 实现并由 item_behaviors_tests 覆盖；营火/蜂巢/置物架对应 TODO 仍保留在 storage_entities.cpp。",
-                "evidenceEn": "BrushableBlockEntity::brush is implemented in storage_entities.cpp and covered in item_behaviors_tests; campfire/beehive/shelf TODOs remain in storage_entities.cpp.",
+                "nameZh": "营火、蜂巢、置物架、可疑方块与客户端同步",
+                "nameEn": "Campfire, Beehive, Shelf, Brushable & Client Sync",
+                "status": "done",
+                "summaryZh": "完整实现营火烹饪（placeFood/cookTick 对接 CampfireCooking 配方）、蜜蜂实体（Bee 完整飞行 AI/授粉/蜇刺）与蜂巢进出/昼夜降雨/着火紧急释放/篝火镇静与剪刀玻璃瓶采蜜（比较器 0..5）、置物架通电 SideChainPart（最多 3 联）与 3/6/9 格热键栏整排交换（block.shelf.multi_swap）、可疑沙/砂砾刷子考古与复位刻，以及 8 类客户端同步存储方块实体（Sign/HangingSign/Banner/Skull/Campfire/Shelf/BrushableBlock/DecoratedPot）的 buildUpdateTag 网络同步。",
+                "summaryEn": "Completes Campfire cooking (placeFood/cookTick via CampfireCooking recipes), Bee mob + Beehive full lifecycle (entry/exit, rain/night/fire emergency, campfire sedation, shears/bottle harvesting, 0..5 comparator), Shelf powered SideChainPart (up to 3 connected shelves) & 3/6/9-slot hotbar row-swap (block.shelf.multi_swap), BrushableBlock archaeology & reset ticks, and buildUpdateTag client sync across all 8 client-synced storage BEs (Sign, HangingSign, Banner, Skull, Campfire, Shelf, BrushableBlock, DecoratedPot).",
+                "evidenceZh": "storage_entities.cpp、block_entity.cpp、bee.cpp 与 session_world_interaction.cpp 实现；由 storage_block_entities_tests（testCampfireCookingLifecycle/testBeeAndBeehiveLifecycle/testShelfSideChainAndHotbarSwap/testStorageBlockEntityClientSync）、block_entity_registry_tests 与 item_behaviors_tests 验证。",
+                "evidenceEn": "Implemented in storage_entities.cpp, block_entity.cpp, bee.cpp, and session_world_interaction.cpp; verified by storage_block_entities_tests, block_entity_registry_tests, and item_behaviors_tests.",
                 "codeRefs": [
+                  "include/tuff/world/block/entity/storage_entities.hpp",
                   "src/world/block/entity/storage_entities.cpp",
+                  "src/world/block/entity/block_entity.cpp",
+                  "include/tuff/world/entity/mob/bee.hpp",
+                  "src/world/entity/mob/bee.cpp",
                   "tests/storage_block_entities_tests.cpp",
-                  "BLOCK_TODO.md"
+                  "tests/block_entity_registry_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               },
@@ -721,9 +725,9 @@
             ],
             "status": "incomplete",
             "counts": {
-              "done": 4,
+              "done": 5,
               "untested": 0,
-              "incomplete": 2,
+              "incomplete": 1,
               "total": 6
             }
           },
@@ -834,9 +838,9 @@
         ],
         "status": "incomplete",
         "counts": {
-          "done": 26,
+          "done": 27,
           "untested": 2,
-          "incomplete": 4,
+          "incomplete": 3,
           "total": 32
         }
       },
@@ -1877,11 +1881,11 @@
               },
               {
                 "id": "entities.mobs.unsupported_and_bosses",
-                "nameZh": "23 种未支持生物与 Boss（Warden/末影龙/凋灵等）",
-                "nameEn": "23 Unsupported Mobs & Bosses (Warden/Dragon/Wither)",
+                "nameZh": "22 种未支持生物与 Boss（Warden/末影龙/凋灵等）",
+                "nameEn": "22 Unsupported Mobs & Bosses (Warden/Dragon/Wither)",
                 "status": "incomplete",
-                "summaryZh": "mob.cpp 的 88 项规格中有 23 种未支持：4 大 Boss/强敌（末影龙、凋灵、Warden、远古守卫者）、灾厄/试炼/苍白花园生物及 12 种长尾生物。",
-                "summaryEn": "23 of 88 kMobTypeSpecs are unsupported: ender_dragon, wither, warden, elder_guardian, illager/trial/pale-garden mobs (evoker, vindicator, ravager, vex, illusioner, breeze, creaking), plus 12 others.",
+                "summaryZh": "mob.cpp 的 88 项规格中有 22 种未支持：4 大 Boss/强敌（末影龙、凋灵、Warden、远古守卫者）、灾厄/试炼/苍白花园生物及 12 种长尾生物。",
+                "summaryEn": "22 of 88 kMobTypeSpecs are unsupported: ender_dragon, wither, warden, elder_guardian, illager/trial/pale-garden mobs (evoker, vindicator, ravager, vex, illusioner, breeze, creaking), plus 12 others.",
                 "evidenceZh": "mob.cpp:55-145 kMobTypeSpecs 实测统计 88 项中 65 项含 kSup、23 项未含 kSup（含 allay、bee、camel_husk、giant、happy_ghast、mule、silverfish、skeleton_horse、sniffer、tadpole、zoglin、zombie_nautilus 等）。",
                 "evidenceEn": "mob.cpp:55-145 kMobTypeSpecs defines 65 supported and 23 unsupported entries (including ender_dragon, wither, warden, elder_guardian, allay, bee, breeze, creaking, evoker, ravager, sniffer, tadpole, etc.).",
                 "codeRefs": [
@@ -2982,9 +2986,9 @@
     ],
     "status": "incomplete",
     "counts": {
-      "done": 90,
+      "done": 91,
       "untested": 4,
-      "incomplete": 16,
+      "incomplete": 15,
       "total": 110
     }
   },

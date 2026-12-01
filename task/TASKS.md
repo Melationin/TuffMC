@@ -385,3 +385,23 @@
   - `cmake --build build --parallel`：0 错误。
   - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**（`item_behaviors` 456 项断言、`player_protocol`、`wire`、`item`、`living_entity` 全绿）。
 - 明确没做：`DebugStickItem`、`KnowledgeBookItem`、`PlayerHead` 在线档案解析、`OminousBottle`/`TippedArrow` 及地图磁盘 `data/map_<id>.dat` 持久化仍保留后续空间；未运行真实 26.1 JVM 服务端逐刻差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」。
+
+---
+
+### 2026-12-01 — 营火烹饪、蜜蜂与蜂巢全周期、置物架通电整排交换与存储方块实体客户端同步
+
+- 范围：补齐 `blocks.entities.partial_storage` 全部剩余玩法与客户端同步：
+  1. **营火烹饪**：实现 `CampfireBlockEntity::placeFood` 与 `cookTick`（对接 `RecipeKind::CampfireCooking` 配方），接入 `campfireUseItemOn` 与 `campfireTickServer`，清零全部营火 `TODO`。
+  2. **蜜蜂实体（`Bee`）与蜂巢全周期**：新建 `minecraft:bee` 实体（飞行寻路与全部 16 个原版目标、授粉/采蜜/入巢/蜇刺中毒/刺后死亡与 Anvil NBT），补齐 `BeehiveBlockEntity` 入巢/昼夜降雨门控出巢/着火紧急释放/篝火镇静（`isSedated`）/剪刀与玻璃瓶采蜜/比较器输出（0..5）及 `beehiveTickServer`。
+  3. **置物架通电联动与整排热键栏交换**：实现 26.1 `SideChainPart` 最多 3 联同向通电置物架状态机，以及 `BlockUseContext` 热键栏回调（`Session::useItemOn` 同步接线），支持 3/6/9 格热键栏整排互换与 `minecraft:block.shelf.multi_swap` 音效。
+  4. **存储方块实体客户端同步**：为 `Sign`/`HangingSign`/`Banner`/`Skull`/`Campfire`/`Shelf`/`BrushableBlock`/`DecoratedPot` 全部 8 类客户端可见存储 BE 实现 `buildUpdateTag`（`ClientSynced`），并在 `storageSetChanged` 中触发 `world.notifyBlockEntityUpdate(pos)`。
+- 源码依据（只读 26.1 Java 源码）：
+  - `world/entity/animal/bee/Bee.java`、`world/level/block/entity/{CampfireBlockEntity,BeehiveBlockEntity,ShelfBlockEntity}.java`、`world/level/block/{CampfireBlock,BeehiveBlock,ShelfBlock,SideChainPart}.java`
+- 关键改动：
+  - `include/tuff/world/entity/mob/bee.hpp`、`src/world/entity/mob/bee.cpp`、`src/world/entity/entity_codec_general.cpp`、`CMakeLists.txt`
+  - `include/tuff/world/level/engine_types.hpp`、`include/tuff/world/block/entity/storage_entities.hpp`、`src/world/block/entity/{storage_entities,block_entity}.cpp`、`src/network/session_world_interaction.cpp`
+  - `tests/{storage_block_entities_tests,block_entity_registry_tests}.cpp`、`docs/progress-tree.json`（已完成 90 → 91 / 110，`blocks.entities.partial_storage` 标绿）、`README.md`、`docs/compatibility.md`
+- 构建与验证：
+  - `cmake --build build --parallel` 零错误。
+  - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**。
+- 明确没做：未运行真实 26.1 JVM 服务端逐刻差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」。

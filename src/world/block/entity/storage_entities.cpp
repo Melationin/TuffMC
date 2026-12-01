@@ -1,12 +1,17 @@
 #include "tuff/world/block/entity/storage_entities.hpp"
 
 #include "tuff/core/codec.hpp"
+#include "tuff/core/shapes.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/item/recipe.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world.hpp"
@@ -155,6 +160,7 @@ void storageSetChanged(World &world, Pos pos, BlockEntityType type) {
   const BlockState state = world.getBlock(pos);
   if (!state.isAir())
     world.updateNeighbourForOutputSignal(pos, BlockRef(state.block()));
+  world.notifyBlockEntityUpdate(pos);
 }
 
 nbt::Tag encodeItemsList(const std::vector<ItemStack> &items) {
@@ -431,6 +437,420 @@ bool CampfireBlockEntity::cooldownTick() {
     progress = std::clamp(progress - 2, 0, upper);
   }
   return changed;
+}
+
+bool CampfireBlockEntity::placeFood(World &world, Pos pos, ItemStack &stack,
+                                    bool creative) {
+  if (stack.empty())
+    return false;
+  for (int slot = 0; slot < kSlots; ++slot) {
+    ItemStack &slotStack = items[static_cast<std::size_t>(slot)];
+    if (!slotStack.empty())
+      continue;
+    const CookingRecipe *recipe =
+        defaultRecipeRegistry().matchCooking(RecipeKind::CampfireCooking, stack);
+    if (!recipe)
+      return false;
+    cookingTime[static_cast<std::size_t>(slot)] = recipe->cookingTime;
+    cookingProgress[static_cast<std::size_t>(slot)] = 0;
+    ItemStack placed = stack;
+    placed.count = 1;
+    slotStack = std::move(placed);
+    if (!creative) {
+      --stack.count;
+      if (stack.count <= 0)
+        stack = {};
+    }
+    world.gameEvent(GameEventId::BlockChange, pos,
+                    GameEventContext::of(world.getBlock(pos)));
+    storageSetChanged(world, pos, BlockEntityType::Campfire);
+    return true;
+  }
+  return false;
+}
+
+bool CampfireBlockEntity::cookTick(World &world, Pos pos,
+                                   const BlockState &state) {
+  if (!litOf(state))
+    return false;
+  bool anyProgressed = false;
+  bool anyFinished = false;
+  for (int slot = 0; slot < kSlots; ++slot) {
+    ItemStack &slotStack = items[static_cast<std::size_t>(slot)];
+    if (slotStack.empty())
+      continue;
+    anyProgressed = true;
+    int &progress = cookingProgress[static_cast<std::size_t>(slot)];
+    int &total = cookingTime[static_cast<std::size_t>(slot)];
+    ++progress;
+    if (progress >= total) {
+      const CookingRecipe *recipe =
+          defaultRecipeRegistry().matchCooking(RecipeKind::CampfireCooking,
+                                               slotStack);
+      ItemStack result = recipe ? recipe->result : slotStack;
+      world.spawnItemAt(Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5}, result);
+      slotStack = {};
+      progress = 0;
+      total = 0;
+      anyFinished = true;
+      world.gameEvent(GameEventId::BlockChange, pos,
+                      GameEventContext::of(state));
+    }
+  }
+  if (anyFinished) {
+    storageSetChanged(world, pos, BlockEntityType::Campfire);
+  } else if (anyProgressed) {
+    if (world.observers().blockEntityMutationObserver)
+      world.observers().blockEntityMutationObserver(pos);
+  }
+  return anyProgressed;
+}
+
+// ===========================================================================
+// BeehiveBlockEntity
+// ===========================================================================
+namespace {
+
+constexpr std::array<std::string_view, 27> kIgnoredBeeTags{
+    "Air",
+    "drop_chances",
+    "equipment",
+    "Brain",
+    "CanPickUpLoot",
+    "DeathTime",
+    "fall_distance",
+    "FallDistance",
+    "FallFlying",
+    "Fire",
+    "HurtByTimestamp",
+    "HurtTime",
+    "LeftHanded",
+    "Motion",
+    "NoGravity",
+    "OnGround",
+    "PortalCooldown",
+    "Pos",
+    "Rotation",
+    "sleeping_pos",
+    "CannotEnterHiveTicks",
+    "TicksSincePollination",
+    "CropsGrownSincePollination",
+    "hive_pos",
+    "Passengers",
+    "leash",
+    "UUID",
+};
+
+void stripIgnoredBeeTags(nbt::Tag &tag) {
+  if (tag.type != 10)
+    return;
+  for (std::string_view key : kIgnoredBeeTags) {
+    tag.compound.erase(std::string(key));
+  }
+  std::erase_if(tag.compoundOrder, [&](const std::string &k) {
+    return !tag.compound.contains(k);
+  });
+}
+
+bool isLitCampfireBlock(const World &world, const BlockState &state) {
+  if (!state.hasProperty("lit") || propertyValue(state, PropertyKind::Lit, 0) == 0)
+    return false;
+  return world.hasBlockTag(state, "minecraft:campfires")
+      .value_or(state.is(Blocks::CAMPFIRE) || state.is(Blocks::SOUL_CAMPFIRE));
+}
+
+bool isHiveFireOrLavaBlock(const World &world, const BlockState &state) {
+  return world.hasBlockTag(state, "minecraft:fire")
+             .value_or(state.is(Blocks::FIRE) || state.is(Blocks::SOUL_FIRE)) ||
+         state.is(Blocks::LAVA);
+}
+
+bool isBeehiveNearFireOrLava(const World &world, Pos pos) {
+  for (int dx = -1; dx <= 1; ++dx) {
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dz = -1; dz <= 1; ++dz) {
+        const Pos checkPos{pos.x + dx, pos.y + dy, pos.z + dz};
+        if (isHiveFireOrLavaBlock(world, world.getBlock(checkPos)))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool isCreativeOrSpectatorPlayer(const Entity *entity) {
+  const auto *player = dynamic_cast<const ServerPlayer *>(entity);
+  return player && (player->creative || player->spectator);
+}
+
+void angerEntityViaNbtAndTarget(Entity &beeEntity, LivingEntity &attacker) {
+  nbt::Tag beeNbt;
+  beeNbt.type = 10;
+  beeEntity.addAdditionalSaveData(beeNbt);
+  nbt_util::putTag(beeNbt, "AngerTime", nbt_util::intTag(3, 400));
+  nbt::Tag angryAt;
+  angryAt.type = 11;
+  angryAt.ints = {attacker.uuid[0], attacker.uuid[1], attacker.uuid[2],
+                  attacker.uuid[3]};
+  nbt_util::putTag(beeNbt, "AngryAt", std::move(angryAt));
+  beeEntity.readAdditionalSaveData(beeNbt);
+  if (auto *mob = dynamic_cast<Mob *>(&beeEntity)) {
+    if (auto sharedAttacker = std::dynamic_pointer_cast<LivingEntity>(
+            attacker.weak_from_this().lock())) {
+      mob->setTarget(std::move(sharedAttacker));
+    }
+  }
+}
+
+} // namespace
+
+bool BeehiveBlockEntity::isSedated(const World &world, Pos pos) {
+  // `CampfireBlock.isSmokeyPos`: SHAPE_VIRTUAL_POST = Block.column(4.0, 0.0, 16.0)
+  // in 0..16 pixel coords -> [6, 0, 6] .. [10, 16, 10].
+  for (int i = 1; i <= 5; ++i) {
+    const Pos posToCheck{pos.x, pos.y - i, pos.z};
+    const BlockState state = world.getBlock(posToCheck);
+    if (isLitCampfireBlock(world, state))
+      return true;
+    const VoxelShape &shape = collisionShape(state);
+    bool smokeBlocked = false;
+    for (const ShapeBox &box : shape) {
+      if (box.x0 < 10.0 && box.x1 > 6.0 && box.y0 < 16.0 && box.y1 > 0.0 &&
+          box.z0 < 10.0 && box.z1 > 6.0) {
+        smokeBlocked = true;
+        break;
+      }
+    }
+    if (smokeBlocked) {
+      const BlockState belowState = world.getBlock(posToCheck.relative(Direction::Down));
+      return isLitCampfireBlock(world, belowState);
+    }
+  }
+  return false;
+}
+
+bool BeehiveBlockEntity::addOccupant(World &world, Pos pos, Entity &beeEntity,
+                                     bool hasNectar) {
+  if (isFull())
+    return false;
+  std::string err;
+  nbt::Tag entityData = entity_codec::encodeEntityNbt(beeEntity, err);
+  if (entityData.type != 10) {
+    entityData = nbt::Tag{};
+    entityData.type = 10;
+    nbt_util::putTag(entityData, "id", nbt_util::strTag(beeEntity.typeName()));
+    beeEntity.addAdditionalSaveData(entityData);
+  }
+  stripIgnoredBeeTags(entityData);
+  nbt_util::putTag(entityData, "HasNectar",
+                   nbt_util::intTag(1, hasNectar ? 1 : 0));
+
+  if (const nbt::Tag *fp = entityData.get("flower_pos");
+      fp && fp->type == 11 && fp->ints.size() >= 3 &&
+      (!flowerPos || world.random.nextInt(2) == 0)) {
+    flowerPos = std::array<int, 3>{fp->ints[0], fp->ints[1], fp->ints[2]};
+  }
+
+  nbt::Tag occupant;
+  occupant.type = 10;
+  nbt_util::putTag(occupant, "entity_data", std::move(entityData));
+  nbt_util::putTag(occupant, "ticks_in_hive", nbt_util::intTag(3, 0));
+  nbt_util::putTag(occupant, "min_ticks_in_hive",
+                   nbt_util::intTag(3, hasNectar ? 2400 : 600));
+  bees.push_back(std::move(occupant));
+
+  beeEntity.discard();
+  world.playSound("minecraft:block.beehive.enter", SoundSource::Blocks, pos,
+                  1.0f, 1.0f);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(&beeEntity, world.getBlock(pos)));
+  storageSetChanged(world, pos, BlockEntityType::Beehive);
+  return true;
+}
+
+bool BeehiveBlockEntity::releaseOccupant(
+    World &world, Pos pos, const BlockState &state, const nbt::Tag &occupant,
+    BeeReleaseStatus status,
+    std::vector<std::shared_ptr<Entity>> *releasedOut) {
+  if (status != BeeReleaseStatus::Emergency) {
+    const std::int64_t timeOfDay =
+        ((world.dayTime() % 24000) + 24000) % 24000;
+    const bool isNight =
+        (timeOfDay >= 12542 && timeOfDay < 23460) || world.skyDarken >= 4;
+    if (world.weather().raining || world.isRaining() || isNight)
+      return false;
+  }
+
+  const Direction facing = directionOf(state, Direction::North);
+  const Pos facingPos = pos.relative(facing);
+  const BlockState facingState = world.getBlock(facingPos);
+  const bool frontBlocked =
+      !collisionShape(world, facingPos, facingState).empty();
+  if (frontBlocked && status != BeeReleaseStatus::Emergency)
+    return false;
+
+  const nbt::Tag *entityDataTag = occupant.get("entity_data");
+  if (!entityDataTag || entityDataTag->type != 10)
+    return false;
+  std::string typeId = "minecraft:bee";
+  if (const nbt::Tag *idTag = entityDataTag->get("id");
+      idTag && idTag->type == 8 && !idTag->text.empty()) {
+    typeId = idTag->text;
+  }
+
+  const int ticksInHive =
+      static_cast<int>(nbt_util::getInt(occupant, "ticks_in_hive").value_or(0));
+  nbt::Tag entityData = *entityDataTag;
+  stripIgnoredBeeTags(entityData);
+  const bool hadNectar =
+      nbt_util::getBool(entityData, "HasNectar").value_or(false);
+
+  nbt_util::putTag(entityData, "CannotEnterHiveTicks", nbt_util::intTag(3, 400));
+  {
+    nbt::Tag hp;
+    hp.type = 11;
+    hp.ints = {pos.x, pos.y, pos.z};
+    nbt_util::putTag(entityData, "hive_pos", std::move(hp));
+  }
+  if (flowerPos && !entityData.get("flower_pos") &&
+      world.random.nextFloat() < 0.9f) {
+    nbt::Tag fp;
+    fp.type = 11;
+    fp.ints = {(*flowerPos)[0], (*flowerPos)[1], (*flowerPos)[2]};
+    nbt_util::putTag(entityData, "flower_pos", std::move(fp));
+  }
+
+  if (status == BeeReleaseStatus::HoneyDelivered && hadNectar) {
+    nbt_util::putTag(entityData, "HasNectar", nbt_util::intTag(1, 0));
+    nbt_util::putTag(entityData, "TicksSincePollination", nbt_util::intTag(3, 0));
+    nbt_util::putTag(entityData, "CropsGrownSincePollination",
+                     nbt_util::intTag(3, 0));
+    if (state.hasProperty("honey_level")) {
+      const int honeyLevel = propertyValue(state, PropertyKind::HoneyLevel, 0);
+      if (honeyLevel < 5) {
+        int levelIncrease = (world.random.nextInt(100) == 0) ? 2 : 1;
+        if (honeyLevel + levelIncrease > 5)
+          --levelIncrease;
+        world.setBlock(
+            pos,
+            state.with(PropertyKind::HoneyLevel,
+                       static_cast<std::uint8_t>(honeyLevel + levelIncrease)),
+            3);
+      }
+    }
+  }
+
+  if (ticksInHive > 0) {
+    const bool ageLocked =
+        nbt_util::getBool(entityData, "AgeLocked").value_or(false);
+    if (!ageLocked) {
+      if (auto age = nbt_util::getInt(entityData, "Age")) {
+        if (*age < 0) {
+          nbt_util::putTag(
+              entityData, "Age",
+              nbt_util::intTag(3, std::min<std::int64_t>(0, *age + ticksInHive)));
+        } else if (*age > 0) {
+          nbt_util::putTag(
+              entityData, "Age",
+              nbt_util::intTag(3, std::max<std::int64_t>(0, *age - ticksInHive)));
+        }
+      }
+    }
+    if (auto inLove = nbt_util::getInt(entityData, "InLove")) {
+      nbt_util::putTag(
+          entityData, "InLove",
+          nbt_util::intTag(3, std::max<std::int64_t>(0, *inLove - ticksInHive)));
+    }
+  }
+
+  const Pos step = Pos{0, 0, 0}.relative(facing);
+  const Vec3 initialPos{pos.x + 0.5 + 0.6 * step.x, pos.y + 0.5,
+                        pos.z + 0.5 + 0.6 * step.z};
+  std::shared_ptr<Entity> ent = createEntityById(world, typeId, initialPos, false);
+  if (!ent)
+    return false;
+  ent->readAdditionalSaveData(entityData);
+  ent->setNoGravity(true);
+  ent->syncDataFields();
+
+  const EntityDimensions dims = ent->dimensions();
+  const double delta =
+      frontBlocked ? 0.0 : (0.55 + static_cast<double>(dims.width) / 2.0);
+  const Vec3 spawnPos{pos.x + 0.5 + delta * step.x,
+                      pos.y + 0.5 - static_cast<double>(dims.height) / 2.0,
+                      pos.z + 0.5 + delta * step.z};
+  ent->setPos(spawnPos);
+  ent->oldPosition = spawnPos;
+
+  world.playSound("minecraft:block.beehive.exit", SoundSource::Blocks, pos,
+                  1.0f, 1.0f);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(ent.get(), world.getBlock(pos)));
+  if (releasedOut)
+    releasedOut->push_back(ent);
+  world.addEntity(ent);
+  storageSetChanged(world, pos, BlockEntityType::Beehive);
+  return true;
+}
+
+std::vector<std::shared_ptr<Entity>> BeehiveBlockEntity::emptyAllLivingFromHive(
+    World &world, Pos pos, const BlockState &state, LivingEntity *attacker,
+    BeeReleaseStatus status) {
+  std::vector<std::shared_ptr<Entity>> released;
+  for (auto it = bees.begin(); it != bees.end();) {
+    if (releaseOccupant(world, pos, world.getBlock(pos), *it, status, &released)) {
+      it = bees.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (!released.empty()) {
+    storageSetChanged(world, pos, BlockEntityType::Beehive);
+  }
+  if (attacker && !isCreativeOrSpectatorPlayer(attacker) &&
+      !isSedated(world, pos)) {
+    for (const auto &ent : released) {
+      if (ent && ent->typeName() == "minecraft:bee")
+        angerEntityViaNbtAndTarget(*ent, *attacker);
+    }
+  }
+  (void)state;
+  return released;
+}
+
+void BeehiveBlockEntity::angerNearbyBees(World &world, Pos pos,
+                                         LivingEntity *attacker) {
+  if (attacker && isCreativeOrSpectatorPlayer(attacker))
+    return;
+  const Aabb area{pos.x - 8.0, pos.y - 6.0, pos.z - 8.0,
+                  pos.x + 9.0, pos.y + 7.0, pos.z + 9.0};
+  const std::vector<Entity *> nearby = world.entitiesIn(area);
+  std::vector<LivingEntity *> targets;
+  if (attacker) {
+    targets.push_back(attacker);
+  } else {
+    for (Entity *e : nearby) {
+      if (!e || e->isRemoved())
+        continue;
+      if (auto *player = dynamic_cast<ServerPlayer *>(e)) {
+        if (!player->creative && !player->spectator && player->isAlive())
+          targets.push_back(player);
+      }
+    }
+  }
+  if (targets.empty())
+    return;
+  for (Entity *e : nearby) {
+    if (!e || e->isRemoved() || e->typeName() != "minecraft:bee")
+      continue;
+    auto *mob = dynamic_cast<Mob *>(e);
+    if (mob && mob->getTarget() != nullptr)
+      continue;
+    LivingEntity *chosen =
+        targets[static_cast<std::size_t>(
+            world.random.nextInt(static_cast<int>(targets.size())))];
+    angerEntityViaNbtAndTarget(*e, *chosen);
+  }
 }
 
 // ===========================================================================
@@ -1243,6 +1663,10 @@ std::shared_ptr<CampfireBlockEntity> campfireEntityAt(const World &world,
                                                       Pos pos) {
   return world.getBlockEntity<CampfireBlockEntity>(pos);
 }
+std::shared_ptr<BeehiveBlockEntity> beehiveEntityAt(const World &world,
+                                                    Pos pos) {
+  return world.getBlockEntity<BeehiveBlockEntity>(pos);
+}
 std::shared_ptr<LecternBlockEntity> lecternEntityAt(const World &world, Pos pos) {
   return world.getBlockEntity<LecternBlockEntity>(pos);
 }
@@ -1554,27 +1978,74 @@ int decoratedPotAnalogOutput(World &world, Pos pos, const BlockState &,
   return pot ? pot->comparatorSignal() : 0;
 }
 
+int beehiveAnalogOutput(World &, Pos, const BlockState &state,
+                        const BlockEntity &) {
+  return propertyValue(state, PropertyKind::HoneyLevel, 0);
+}
+
 // ===========================================================================
 // 方块实体刻
 // ===========================================================================
 // `CampfireBlock.getTicker`（服务端分支）：
-//   点燃 → `CampfireBlockEntity.cookTick`（需要 `CAMPFIRE_COOKING` 配方）
+//   点燃 → `CampfireBlockEntity.cookTick`
 //   熄灭 → `CampfireBlockEntity.cooldownTick`
 void campfireTickServer(World &world, Pos pos, const BlockState &state,
                         BlockEntity &be) {
   auto &campfire = static_cast<CampfireBlockEntity &>(be);
   if (litOf(state)) {
-    // TODO(Batch 5)：`cookTick` 需要 `CampfireCookingRecipe`（含 `cookingTime()` 与
-    // `assemble(input)`）。`RecipeKind::CampfireCooking` 尚未建模，且 `recipe.cpp` 的
-    // JSON 解析属于本批次红线，因此烹饪循环保持未实现；这里只维持刻注册本身，
-    // 不做任何伪造的进度推进。
-    (void)world;
-    (void)pos;
-    (void)campfire;
+    (void)campfire.cookTick(world, pos, state);
     return;
   }
   if (campfire.cooldownTick())
     storageSetChanged(world, pos, BlockEntityType::Campfire);
+}
+
+void beehiveTickServer(World &world, Pos pos, const BlockState &state,
+                       BlockEntity &be) {
+  auto &hive = static_cast<BeehiveBlockEntity &>(be);
+  if (isBeehiveNearFireOrLava(world, pos) && !hive.bees.empty()) {
+    hive.emptyAllLivingFromHive(world, pos, state, nullptr,
+                                BeeReleaseStatus::Emergency);
+  } else {
+    bool changed = false;
+    for (auto it = hive.bees.begin(); it != hive.bees.end();) {
+      nbt::Tag &occ = *it;
+      if (occ.type != 10) {
+        it = hive.bees.erase(it);
+        changed = true;
+        continue;
+      }
+      int ticksInHive =
+          static_cast<int>(nbt_util::getInt(occ, "ticks_in_hive").value_or(0));
+      const int minTicksInHive = static_cast<int>(
+          nbt_util::getInt(occ, "min_ticks_in_hive").value_or(600));
+      ++ticksInHive;
+      nbt_util::putTag(occ, "ticks_in_hive", nbt_util::intTag(3, ticksInHive));
+      if (ticksInHive >= minTicksInHive) {
+        const nbt::Tag *entityData = occ.get("entity_data");
+        const bool hasNectar =
+            entityData && nbt_util::getBool(*entityData, "HasNectar").value_or(false);
+        const BeeReleaseStatus releaseStatus =
+            hasNectar ? BeeReleaseStatus::HoneyDelivered
+                      : BeeReleaseStatus::BeeReleased;
+        if (hive.releaseOccupant(world, pos, world.getBlock(pos), occ,
+                                 releaseStatus)) {
+          changed = true;
+          it = hive.bees.erase(it);
+          continue;
+        }
+      }
+      ++it;
+    }
+    if (changed)
+      storageSetChanged(world, pos, BlockEntityType::Beehive);
+  }
+  if (!hive.bees.empty() && world.random.nextDouble() < 0.005) {
+    world.playSound(
+        "minecraft:block.beehive.work", SoundSource::Blocks,
+        Vec3{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5}, 1.0f,
+        1.0f);
+  }
 }
 
 // `JukeboxBlock.getTicker`：只在 `HAS_RECORD` 时注册；`JukeboxBlockEntity.tick`
@@ -2045,8 +2516,310 @@ bool chiseledBookshelfUseWithoutItem(World &world, Pos pos,
 }
 
 // -------------------------------------------------------------------------
-// `ShelfBlock.useItemOn`
+// `ShelfBlock` 侧链状态机与交互（`ShelfBlock.java` / `SideChainPartBlock.java`）
 // -------------------------------------------------------------------------
+enum class SideChainPart : std::uint8_t {
+  Unconnected = 0,
+  Right = 1,
+  Center = 2,
+  Left = 3,
+};
+
+constexpr int kMaxShelfChainLength = 3;
+
+Direction shelfClockWise(Direction d) noexcept {
+  switch (d) {
+  case Direction::North:
+    return Direction::East;
+  case Direction::East:
+    return Direction::South;
+  case Direction::South:
+    return Direction::West;
+  case Direction::West:
+    return Direction::North;
+  default:
+    return d;
+  }
+}
+
+Direction shelfCounterClockWise(Direction d) noexcept {
+  switch (d) {
+  case Direction::North:
+    return Direction::West;
+  case Direction::West:
+    return Direction::South;
+  case Direction::South:
+    return Direction::East;
+  case Direction::East:
+    return Direction::North;
+  default:
+    return d;
+  }
+}
+
+bool isShelfConnectable(const BlockState &state) {
+  return state.block().blockEntityType() == BlockEntityType::Shelf &&
+         state.hasProperty("powered") &&
+         propertyValue(state, PropertyKind::Powered, 0) != 0;
+}
+
+SideChainPart shelfSideChainPart(const BlockState &state) {
+  const auto val = propertyValue(state, PropertyKind::SideChain, 0);
+  return val <= 3 ? static_cast<SideChainPart>(val) : SideChainPart::Unconnected;
+}
+
+bool sideChainIsConnected(SideChainPart p) noexcept {
+  return p != SideChainPart::Unconnected;
+}
+
+bool sideChainConnectsTowards(SideChainPart p, SideChainPart endPart) noexcept {
+  return p == SideChainPart::Center || p == endPart;
+}
+
+bool sideChainIsChainEnd(SideChainPart p) noexcept {
+  return p != SideChainPart::Center;
+}
+
+SideChainPart sideChainWhenConnectedToRight(SideChainPart p) noexcept {
+  switch (p) {
+  case SideChainPart::Unconnected:
+  case SideChainPart::Left:
+    return SideChainPart::Left;
+  case SideChainPart::Right:
+  case SideChainPart::Center:
+    return SideChainPart::Center;
+  }
+  return p;
+}
+
+SideChainPart sideChainWhenConnectedToLeft(SideChainPart p) noexcept {
+  switch (p) {
+  case SideChainPart::Unconnected:
+  case SideChainPart::Right:
+    return SideChainPart::Right;
+  case SideChainPart::Center:
+  case SideChainPart::Left:
+    return SideChainPart::Center;
+  }
+  return p;
+}
+
+SideChainPart sideChainWhenDisconnectedFromRight(SideChainPart p) noexcept {
+  switch (p) {
+  case SideChainPart::Unconnected:
+  case SideChainPart::Left:
+    return SideChainPart::Unconnected;
+  case SideChainPart::Right:
+  case SideChainPart::Center:
+    return SideChainPart::Right;
+  }
+  return p;
+}
+
+SideChainPart sideChainWhenDisconnectedFromLeft(SideChainPart p) noexcept {
+  switch (p) {
+  case SideChainPart::Unconnected:
+  case SideChainPart::Right:
+    return SideChainPart::Unconnected;
+  case SideChainPart::Center:
+  case SideChainPart::Left:
+    return SideChainPart::Left;
+  }
+  return p;
+}
+
+void setShelfPart(World &world, Pos pos, SideChainPart newPart) {
+  const BlockState state = world.getBlock(pos);
+  if (state.block().blockEntityType() != BlockEntityType::Shelf)
+    return;
+  if (shelfSideChainPart(state) != newPart) {
+    world.setBlock(
+        pos,
+        state.with(PropertyKind::SideChain, static_cast<std::uint8_t>(newPart)),
+        3);
+  }
+}
+
+std::vector<Pos> getAllShelvesConnectedTo(const World &world, Pos pos) {
+  const BlockState state = world.getBlock(pos);
+  if (!isShelfConnectable(state))
+    return {};
+  const Direction facing = directionOf(state, Direction::North);
+  const Direction leftDir = shelfClockWise(facing);
+  const Direction rightDir = shelfCounterClockWise(facing);
+
+  std::vector<Pos> leftList;
+  for (int steps = 1; steps < kMaxShelfChainLength; ++steps) {
+    const Pos step = Pos{0, 0, 0}.relative(leftDir);
+    const Pos np{pos.x + step.x * steps, pos.y, pos.z + step.z * steps};
+    const BlockState ns = world.getBlock(np);
+    if (!isShelfConnectable(ns) || directionOf(ns, Direction::North) != facing)
+      break;
+    const SideChainPart part = shelfSideChainPart(ns);
+    if (sideChainConnectsTowards(part, SideChainPart::Left))
+      leftList.push_back(np);
+    if (sideChainIsChainEnd(part))
+      break;
+  }
+
+  std::vector<Pos> results;
+  for (auto it = leftList.rbegin(); it != leftList.rend(); ++it)
+    results.push_back(*it);
+  results.push_back(pos);
+
+  for (int steps = 1; steps < kMaxShelfChainLength; ++steps) {
+    const Pos step = Pos{0, 0, 0}.relative(rightDir);
+    const Pos np{pos.x + step.x * steps, pos.y, pos.z + step.z * steps};
+    const BlockState ns = world.getBlock(np);
+    if (!isShelfConnectable(ns) || directionOf(ns, Direction::North) != facing)
+      break;
+    const SideChainPart part = shelfSideChainPart(ns);
+    if (sideChainConnectsTowards(part, SideChainPart::Right))
+      results.push_back(np);
+    if (sideChainIsChainEnd(part))
+      break;
+  }
+  return results;
+}
+
+void updateShelfNeighborsAfterPoweringDown(World &world, Pos pos,
+                                           const BlockState &state) {
+  const Direction facing = directionOf(state, Direction::North);
+  const Pos leftPos = pos.relative(shelfClockWise(facing));
+  const Pos rightPos = pos.relative(shelfCounterClockWise(facing));
+  const BlockState leftState = world.getBlock(leftPos);
+  if (isShelfConnectable(leftState) &&
+      directionOf(leftState, Direction::North) == facing) {
+    setShelfPart(
+        world, leftPos,
+        sideChainWhenDisconnectedFromRight(shelfSideChainPart(leftState)));
+  }
+  const BlockState rightState = world.getBlock(rightPos);
+  if (isShelfConnectable(rightState) &&
+      directionOf(rightState, Direction::North) == facing) {
+    setShelfPart(
+        world, rightPos,
+        sideChainWhenDisconnectedFromLeft(shelfSideChainPart(rightState)));
+  }
+}
+
+void updateShelfSelfAndNeighborsOnPoweringUp(World &world, Pos pos,
+                                             const BlockState &state,
+                                             const BlockState &oldState) {
+  if (!isShelfConnectable(state))
+    return;
+  const bool isGettingConnected = sideChainIsConnected(shelfSideChainPart(state));
+  const bool hasBeenConnectedBefore =
+      isShelfConnectable(oldState) &&
+      sideChainIsConnected(shelfSideChainPart(oldState));
+  if (isGettingConnected || hasBeenConnectedBefore)
+    return;
+
+  const Direction facing = directionOf(state, Direction::North);
+  const Pos leftPos = pos.relative(shelfClockWise(facing));
+  const Pos rightPos = pos.relative(shelfCounterClockWise(facing));
+  const BlockState leftState = world.getBlock(leftPos);
+  const BlockState rightState = world.getBlock(rightPos);
+
+  const bool leftConnectable =
+      isShelfConnectable(leftState) &&
+      directionOf(leftState, Direction::North) == facing;
+  const bool rightConnectable =
+      isShelfConnectable(rightState) &&
+      directionOf(rightState, Direction::North) == facing;
+
+  const int existingChainOnLeft =
+      leftConnectable
+          ? static_cast<int>(getAllShelvesConnectedTo(world, leftPos).size())
+          : 0;
+  const int existingChainOnRight =
+      rightConnectable
+          ? static_cast<int>(getAllShelvesConnectedTo(world, rightPos).size())
+          : 0;
+
+  SideChainPart newPartForSelf = SideChainPart::Unconnected;
+  int currentChainLength = 1;
+  if (existingChainOnLeft > 0 &&
+      currentChainLength + existingChainOnLeft <= kMaxShelfChainLength) {
+    newPartForSelf = sideChainWhenConnectedToLeft(newPartForSelf);
+    setShelfPart(world, leftPos,
+                 sideChainWhenConnectedToRight(shelfSideChainPart(leftState)));
+    currentChainLength += existingChainOnLeft;
+  }
+  if (existingChainOnRight > 0 &&
+      currentChainLength + existingChainOnRight <= kMaxShelfChainLength) {
+    newPartForSelf = sideChainWhenConnectedToRight(newPartForSelf);
+    setShelfPart(world, rightPos,
+                 sideChainWhenConnectedToLeft(shelfSideChainPart(rightState)));
+  }
+  setShelfPart(world, pos, newPartForSelf);
+}
+
+std::optional<BlockState> shelfGetStateForPlacement(World &world,
+                                                    const Block &block,
+                                                    const BlockPlaceContext &ctx) {
+  BlockState placed =
+      block.defaultState()
+          .with("facing", directionName(opposite(ctx.horizontalFacing)))
+          .with(PropertyKind::Powered,
+                world.hasNeighborSignal(ctx.targetPos) ? std::uint8_t{1}
+                                                       : std::uint8_t{0});
+  if (block.isWaterloggedHost()) {
+    const bool wet =
+        fluidStateOf(world.getBlock(ctx.targetPos)).is(Fluids::water());
+    placed = placed.with(PropertyKind::Waterlogged,
+                         wet ? std::uint8_t{1} : std::uint8_t{0});
+  }
+  return placed;
+}
+
+void shelfOnPlace(World &world, Pos pos, const BlockState &state,
+                  const BlockState &oldState, bool) {
+  if (propertyValue(state, PropertyKind::Powered, 0) != 0) {
+    updateShelfSelfAndNeighborsOnPoweringUp(world, pos, state, oldState);
+  } else {
+    updateShelfNeighborsAfterPoweringDown(world, pos, state);
+  }
+}
+
+void shelfAffectNeighborsAfterRemoval(World &world, Pos pos,
+                                      const BlockState &state, bool) {
+  world.updateNeighbourForOutputSignal(pos, BlockRef(state.block()));
+  updateShelfNeighborsAfterPoweringDown(world, pos, state);
+}
+
+void shelfNeighborChanged(World &world, Pos pos, const BlockState &state,
+                          const BlockRef &, bool) {
+  const bool signal = world.hasNeighborSignal(pos);
+  const bool currentlyPowered =
+      propertyValue(state, PropertyKind::Powered, 0) != 0;
+  if (currentlyPowered != signal) {
+    BlockState newState = state.with(
+        PropertyKind::Powered, signal ? std::uint8_t{1} : std::uint8_t{0});
+    if (!signal) {
+      newState = newState.with(
+          PropertyKind::SideChain,
+          static_cast<std::uint8_t>(SideChainPart::Unconnected));
+    }
+    world.setBlock(pos, newState, 3);
+    world.playSound(signal ? "minecraft:block.shelf.activate"
+                           : "minecraft:block.shelf.deactivate",
+                    SoundSource::Blocks, pos, 1.0f, 1.0f);
+    world.gameEvent(
+        signal ? GameEventId::BlockActivate : GameEventId::BlockDeactivate,
+        pos, GameEventContext::of(newState));
+  }
+}
+
+BlockState shelfUpdateShape(World &world, Pos pos, const BlockState &state,
+                            Direction, Pos, const BlockState &) {
+  if (state.hasProperty("waterlogged") &&
+      propertyValue(state, PropertyKind::Waterlogged, 0) != 0) {
+    world.scheduleFluidTick(pos, Fluids::water(), 5);
+  }
+  return state;
+}
+
 bool shelfUseItemOn(World &world, Pos pos, const BlockState &state,
                     const BlockUseContext &ctx) {
   auto shelf = shelfEntityAt(world, pos);
@@ -2057,10 +2830,45 @@ bool shelfUseItemOn(World &world, Pos pos, const BlockState &state,
   if (slot < 0 || slot >= ShelfBlockEntity::kSlots)
     return false;
   if (propertyValue(state, PropertyKind::Powered, 0) != 0) {
-    // `swapHotbar`：需要 `Player.getInventory().getSelectedSlot()` 与热键栏整排轮换。
-    // BlockUseContext 不携带背包句柄。
-    // TODO(Batch 5)：通电书架的整排交换（含 `SHELF_MULTI_SWAP` 音效）。
-    // 返回 true 表示"方块处理了这次交互"，不伪造任何物品移动。
+    if (!ctx.getHotbarSlot || !ctx.setHotbarSlot)
+      return true;
+    const std::vector<Pos> connectedBlocks = getAllShelvesConnectedTo(world, pos);
+    if (connectedBlocks.empty())
+      return true;
+    bool anySwapped = false;
+    const int connectedCount = static_cast<int>(connectedBlocks.size());
+    for (int shelfPartIndex = 0; shelfPartIndex < connectedCount;
+         ++shelfPartIndex) {
+      const Pos partPos = connectedBlocks[static_cast<std::size_t>(shelfPartIndex)];
+      auto shelfPart = shelfEntityAt(world, partPos);
+      if (!shelfPart)
+        continue;
+      bool partChanged = false;
+      for (int s = 0; s < ShelfBlockEntity::kSlots; ++s) {
+        const int inventorySlot =
+            9 - (connectedCount - shelfPartIndex) * ShelfBlockEntity::kSlots + s;
+        if (inventorySlot < 0 || inventorySlot >= 9)
+          continue;
+        ItemStack hotbarStack = ctx.getHotbarSlot(inventorySlot);
+        ItemStack &shelfStack = shelfPart->items[static_cast<std::size_t>(s)];
+        if (!hotbarStack.empty() || !shelfStack.empty()) {
+          ItemStack removedShelfItem = std::move(shelfStack);
+          shelfStack = std::move(hotbarStack);
+          ctx.setHotbarSlot(inventorySlot, std::move(removedShelfItem));
+          anySwapped = true;
+          partChanged = true;
+        }
+      }
+      if (partChanged) {
+        storageSetChanged(world, partPos, BlockEntityType::Shelf);
+      }
+    }
+    if (anySwapped) {
+      world.playSound("minecraft:block.shelf.multi_swap", SoundSource::Blocks,
+                      pos, 1.0f, 1.0f);
+      world.gameEvent(GameEventId::ItemInteractFinish, pos,
+                      GameEventContext::of(ctx.sourceEntity, state));
+    }
     return true;
   }
   // `swapSingleItem`：命中格与手持物品互换，被换下的物品进玩家背包（这里散落到世界）。
@@ -2172,7 +2980,7 @@ bool bellUseWithoutItem(World &world, Pos pos, const BlockState &state,
 // -------------------------------------------------------------------------
 // `CampfireBlock.useItemOn`
 // -------------------------------------------------------------------------
-bool campfireUseItemOn(World &world, Pos pos, const BlockState &state,
+bool campfireUseItemOn(World &world, Pos pos, const BlockState &,
                        const BlockUseContext &ctx) {
   auto campfire = campfireEntityAt(world, pos);
   if (!campfire)
@@ -2180,16 +2988,82 @@ bool campfireUseItemOn(World &world, Pos pos, const BlockState &state,
   const ItemStack *held = heldOf(ctx);
   if (!held || !held->item())
     return false;
-  // `level.recipeAccess().propertySet(CAMPFIRE_INPUT).test(itemInHand)`——
-  // CAMPFIRE_INPUT 是「存在 campfire_cooking 配方」的输入集合。
-  // TODO(Batch 5)：`RecipeKind::CampfireCooking` 尚未建模（`recipe.cpp` 的
-  // `campfire_cooking` 仍走 deferred 分支，且该文件的 JSON 解析是本批次红线），
-  // 因此无法判定输入是否可烤。这里**不**用"任何食物"之类近似判定冒充实现。
-  (void)world;
-  (void)pos;
-  (void)state;
-  (void)campfire;
-  return false;
+  if (!defaultRecipeRegistry().matchCooking(RecipeKind::CampfireCooking, *held))
+    return false;
+  ItemStack stack = *held;
+  if (campfire->placeFood(world, pos, stack, ctx.creative)) {
+    if (!ctx.creative && ctx.consumeHeldItem)
+      *ctx.consumeHeldItem = true;
+    return true;
+  }
+  // 有效烤制输入但营火已满 4 格：对应原版 InteractionResult.CONSUME（不放置方块也不消耗物品）。
+  return true;
+}
+
+// -------------------------------------------------------------------------
+// `BeehiveBlock`：取蜜/剪蜜脾交互与火邻接驱散
+// -------------------------------------------------------------------------
+bool beehiveUseItemOn(World &world, Pos pos, const BlockState &state,
+                      const BlockUseContext &ctx) {
+  const int honeyLevel = propertyValue(state, PropertyKind::HoneyLevel, 0);
+  if (honeyLevel < 5)
+    return false;
+  const ItemStack *held = heldOf(ctx);
+  if (!held || !held->item())
+    return false;
+
+  bool hiveEmptied = false;
+  if (held->is(Items::SHEARS)) {
+    world.spawnItem(pos, itemStack(Items::HONEYCOMB, 3));
+    world.playSound("minecraft:block.beehive.shear", SoundSource::Blocks, pos,
+                    1.0f, 1.0f);
+    world.gameEvent(GameEventId::Shear, pos,
+                    GameEventContext::of(ctx.sourceEntity, state));
+    hiveEmptied = true;
+  } else if (held->is(Items::GLASS_BOTTLE)) {
+    const ItemStack honeyBottle = itemStack(Items::HONEY_BOTTLE, 1);
+    if (!ctx.giveItem || !ctx.giveItem(honeyBottle)) {
+      world.spawnItem(pos, honeyBottle);
+    }
+    if (ctx.consumeHeldItem)
+      *ctx.consumeHeldItem = true;
+    world.playSound("minecraft:item.bottle.fill", SoundSource::Blocks, pos,
+                    1.0f, 1.0f);
+    world.gameEvent(GameEventId::FluidPickup, pos,
+                    GameEventContext::of(ctx.sourceEntity, state));
+    hiveEmptied = true;
+  }
+
+  if (!hiveEmptied)
+    return false;
+
+  const BlockState resetState =
+      state.with(PropertyKind::HoneyLevel, std::uint8_t{0});
+  world.setBlock(pos, resetState, 3);
+  if (!BeehiveBlockEntity::isSedated(world, pos)) {
+    if (auto hive = beehiveEntityAt(world, pos)) {
+      auto *attacker = dynamic_cast<LivingEntity *>(ctx.sourceEntity);
+      if (!hive->isEmpty()) {
+        hive->angerNearbyBees(world, pos, attacker);
+      }
+      hive->emptyAllLivingFromHive(world, pos, resetState, attacker,
+                                   BeeReleaseStatus::Emergency);
+    }
+  }
+  return true;
+}
+
+BlockState beehiveUpdateShape(World &world, Pos pos, const BlockState &state,
+                              Direction, Pos neighborPos,
+                              const BlockState &neighbor) {
+  if (isHiveFireOrLavaBlock(world, neighbor)) {
+    if (auto hive = beehiveEntityAt(world, pos)) {
+      hive->emptyAllLivingFromHive(world, pos, state, nullptr,
+                                   BeeReleaseStatus::Emergency);
+    }
+  }
+  (void)neighborPos;
+  return state;
 }
 
 // -------------------------------------------------------------------------
@@ -2280,8 +3154,15 @@ void bindStorageBlockInteractions(Block &block) {
     i.useWithoutItem = &chiseledBookshelfUseWithoutItem;
     break;
   case BlockEntityType::Shelf:
-    if (endsWith(name, "_shelf"))
+    if (endsWith(name, "_shelf")) {
       i.useItemOn = &shelfUseItemOn;
+      i.getStateForPlacement = &shelfGetStateForPlacement;
+      block.behaviours_.onPlace = &shelfOnPlace;
+      block.behaviours_.affectNeighborsAfterRemoval =
+          &shelfAffectNeighborsAfterRemoval;
+      block.behaviours_.neighborChanged = &shelfNeighborChanged;
+      block.behaviours_.updateShape = &shelfUpdateShape;
+    }
     break;
   case BlockEntityType::DecoratedPot:
     i.useItemOn = &decoratedPotUseItemOn;
@@ -2292,6 +3173,10 @@ void bindStorageBlockInteractions(Block &block) {
     break;
   case BlockEntityType::Campfire:
     i.useItemOn = &campfireUseItemOn;
+    break;
+  case BlockEntityType::Beehive:
+    i.useItemOn = &beehiveUseItemOn;
+    block.behaviours_.updateShape = &beehiveUpdateShape;
     break;
   case BlockEntityType::BrushableBlock:
     i.useItemOn = &brushableUseItemOn;
@@ -2336,6 +3221,14 @@ int decoratedPotBlockAnalogOutput(World &world, Pos pos, const BlockState &state
             : 0;
 }
 
+int beehiveBlockAnalogOutput(World &world, Pos pos, const BlockState &state,
+                             Direction) {
+  const auto be = world.getBlockEntity(pos);
+  if (be)
+    return storage_detail::beehiveAnalogOutput(world, pos, state, *be);
+  return propertyValue(state, PropertyKind::HoneyLevel, 0);
+}
+
 } // namespace
 
 void bindStorageAnalogOutput(Block &block) {
@@ -2352,6 +3245,9 @@ void bindStorageAnalogOutput(Block &block) {
     break;
   case BlockEntityType::DecoratedPot:
     s.getAnalogOutputSignal = &decoratedPotBlockAnalogOutput;
+    break;
+  case BlockEntityType::Beehive:
+    s.getAnalogOutputSignal = &beehiveBlockAnalogOutput;
     break;
   default:
     break;

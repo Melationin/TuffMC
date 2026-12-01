@@ -2,9 +2,14 @@
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/block/redstone.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/mob/bee.hpp"
+#include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
@@ -1373,7 +1378,7 @@ void testShelfBehaviour() {
     assert(droppedStick);
   }
 
-  // --- 通电时整排交换未实现：返回 true 但不改内容 ---
+  // --- 通电但未提供快捷栏回调时：返回 true 且不修改书架内容 ---
   {
     World world;
     world.loadChunk(0, 0);
@@ -1393,7 +1398,6 @@ void testShelfBehaviour() {
     ctx.heldItem = &held;
     assert(world.getBlock(pos).block().useItemOn(world, pos,
                                                  world.getBlock(pos), ctx));
-    // TODO 路径：内容物不变（不伪造整排交换）。
     assert(shelf->items[0].id() == "minecraft:apple");
   }
 
@@ -1591,7 +1595,23 @@ void testAutoEnsureOnPlace() {
     ++index;
   }
 
-  // 每种描述符都必须打开 AutoEnsureOnPlace 且**不**绑定 buildUpdateTag。
+  // 每种描述符都必须打开 AutoEnsureOnPlace；8 种需要客户端同步的存储 BE
+  // 绑定 buildUpdateTag 与 ClientSynced，其余 6 种保持 buildUpdateTag == nullptr。
+  auto isClientSyncedStorage = [](BlockEntityType type) noexcept {
+    switch (type) {
+    case BlockEntityType::Sign:
+    case BlockEntityType::HangingSign:
+    case BlockEntityType::Banner:
+    case BlockEntityType::Skull:
+    case BlockEntityType::Campfire:
+    case BlockEntityType::Shelf:
+    case BlockEntityType::BrushableBlock:
+    case BlockEntityType::DecoratedPot:
+      return true;
+    default:
+      return false;
+    }
+  };
   for (const BlockEntityType type :
        {BlockEntityType::Sign, BlockEntityType::HangingSign,
         BlockEntityType::Banner, BlockEntityType::Skull, BlockEntityType::Bed,
@@ -1602,13 +1622,21 @@ void testAutoEnsureOnPlace() {
         BlockEntityType::CopperGolemStatue}) {
     const BlockEntityTypeDesc &desc = blockEntityTypeDesc(type);
     assert(desc.autoEnsureOnPlace());
-    assert(desc.buildUpdateTag == nullptr);
+    if (isClientSyncedStorage(type)) {
+      assert(desc.buildUpdateTag != nullptr);
+      assert(desc.clientSynced());
+    } else {
+      assert(desc.buildUpdateTag == nullptr);
+      assert(!desc.clientSynced());
+    }
     assert(desc.create != nullptr);
     assert(desc.saveAdditional != nullptr);
     assert(desc.loadAdditional != nullptr);
     // Batch 5 的类型不再是骨架。
     assert(!SkeletonBlockEntity::isSkeletonType(type));
   }
+  assert(blockEntityTypeDesc(BlockEntityType::Bell).buildUpdateTag == nullptr);
+  assert(!blockEntityTypeDesc(BlockEntityType::Bell).clientSynced());
 }
 
 // ===========================================================================
@@ -1792,7 +1820,7 @@ void testStorageUseItemOnConsumptionFlags() {
                                                   world.getBlock(pos), ctx));
     assert(!consumed);
 
-    // 通电状态：返回 true 但尚未实现整排交换，不能消耗物品。
+    // 通电状态且未提供快捷栏回调：返回 true 且不消耗手持物品。
     world.setBlock(pos,
                    Blocks::OAK_SHELF.defaultState()
                        .with("facing", "south")
@@ -2177,6 +2205,925 @@ void testBlockEventDispatchAndAllBlockEntities() {
   world.observers().blockEventObserver = nullptr;
 }
 
+// ===========================================================================
+// 14. 营火烹饪完整周期（placeFood / cookTick / cooldownTick / 同步与事件）
+// ===========================================================================
+void testCampfireCookingLifecycle() {
+  World world;
+  world.loadChunk(0, 0);
+
+  std::vector<std::pair<GameEventId, Pos>> gameEvents;
+  world.observers().gameEventObserver = [&](GameEventId id, Vec3 pos,
+                                            const GameEventContext &) {
+    gameEvents.emplace_back(
+        id, Pos{static_cast<int>(std::floor(pos.x)),
+                static_cast<int>(std::floor(pos.y)),
+                static_cast<int>(std::floor(pos.z))});
+  };
+  std::vector<std::pair<BlockEntityType, Pos>> synced;
+  world.observers().blockEntitySyncObserver = [&](const BlockEntity &be) {
+    synced.emplace_back(be.type, be.pos);
+  };
+
+  const Pos pos{2, 64, 2};
+  world.setBlock(
+      pos, Blocks::CAMPFIRE.defaultState().with(PropertyKind::Lit, std::uint8_t{1}),
+      3);
+  auto campfire = world.getBlockEntity<CampfireBlockEntity>(pos);
+  assert(campfire != nullptr);
+
+  // 非可烤物（石头）被拒绝，不消耗。
+  {
+    ItemStack stone = itemStack("minecraft:stone", 4);
+    bool consumed = false;
+    BlockUseContext ctx;
+    ctx.creative = false;
+    ctx.heldItem = &stone;
+    ctx.consumeHeldItem = &consumed;
+    assert(!world.getBlock(pos).block().useItemOn(world, pos,
+                                                  world.getBlock(pos), ctx));
+    assert(!consumed);
+    assert(!campfire->placeFood(world, pos, stone, false));
+    assert(campfire->items[0].empty());
+  }
+
+  // 可烤生肉 / 土豆被接受：cookingTime == 600，触发 BlockChange 与 Sync。
+  gameEvents.clear();
+  synced.clear();
+  {
+    ItemStack beef = itemStack("minecraft:beef", 3);
+    bool consumed = false;
+    BlockUseContext ctx;
+    ctx.creative = false;
+    ctx.heldItem = &beef;
+    ctx.consumeHeldItem = &consumed;
+    assert(world.getBlock(pos).block().useItemOn(world, pos,
+                                                 world.getBlock(pos), ctx));
+    assert(consumed);
+    assert(campfire->items[0].id() == "minecraft:beef");
+    assert(campfire->items[0].count == 1);
+    assert(campfire->cookingTime[0] == 600);
+    assert(campfire->cookingProgress[0] == 0);
+    assert(!gameEvents.empty() &&
+           gameEvents.back().first == GameEventId::BlockChange &&
+           gameEvents.back().second == pos);
+    assert(!synced.empty() && synced.back().first == BlockEntityType::Campfire &&
+           synced.back().second == pos);
+  }
+
+  // 填满剩余 3 格（potato）。
+  for (int slot = 1; slot < CampfireBlockEntity::kSlots; ++slot) {
+    ItemStack potato = itemStack("minecraft:potato", 1);
+    bool consumed = false;
+    BlockUseContext ctx;
+    ctx.creative = false;
+    ctx.heldItem = &potato;
+    ctx.consumeHeldItem = &consumed;
+    assert(world.getBlock(pos).block().useItemOn(world, pos,
+                                                 world.getBlock(pos), ctx));
+    assert(consumed);
+    assert(campfire->items[static_cast<std::size_t>(slot)].id() ==
+           "minecraft:potato");
+    assert(campfire->cookingTime[static_cast<std::size_t>(slot)] == 600);
+  }
+
+  // 第 5 个可烤物品被拒绝放入（placeFood == false；useItemOn 返回 CONSUME=true 但不消耗）。
+  {
+    ItemStack extraBeef = itemStack("minecraft:beef", 2);
+    bool consumed = false;
+    BlockUseContext ctx;
+    ctx.creative = false;
+    ctx.heldItem = &extraBeef;
+    ctx.consumeHeldItem = &consumed;
+    assert(world.getBlock(pos).block().useItemOn(world, pos,
+                                                 world.getBlock(pos), ctx));
+    assert(!consumed);
+    assert(!campfire->placeFood(world, pos, extraBeef, false));
+    assert(extraBeef.count == 2);
+  }
+
+  // 单独放一个新点燃营火，完整运行 600 tick 烹饪出 cooked_beef。
+  const Pos cookPos{4, 64, 4};
+  world.setBlock(
+      cookPos,
+      Blocks::CAMPFIRE.defaultState().with(PropertyKind::Lit, std::uint8_t{1}),
+      3);
+  auto cookCampfire = world.getBlockEntity<CampfireBlockEntity>(cookPos);
+  assert(cookCampfire != nullptr);
+  {
+    ItemStack beef = itemStack("minecraft:beef", 1);
+    bool consumed = false;
+    BlockUseContext ctx;
+    ctx.creative = false;
+    ctx.heldItem = &beef;
+    ctx.consumeHeldItem = &consumed;
+    assert(world.getBlock(cookPos).block().useItemOn(
+        world, cookPos, world.getBlock(cookPos), ctx));
+    assert(consumed);
+    assert(cookCampfire->cookingTime[0] == 600);
+  }
+
+  for (int t = 0; t < 599; ++t) {
+    world.tick();
+  }
+  assert(cookCampfire->cookingProgress[0] == 599);
+  assert(cookCampfire->items[0].id() == "minecraft:beef");
+
+  gameEvents.clear();
+  synced.clear();
+  world.tick(); // 第 600 tick 完成烹饪
+  assert(cookCampfire->items[0].empty());
+  assert(cookCampfire->cookingProgress[0] == 0);
+  assert(cookCampfire->cookingTime[0] == 0);
+
+  bool foundCookedBeef = false;
+  for (const auto &ent : world.entities) {
+    if (auto *itemEnt = dynamic_cast<ItemEntity *>(ent.get());
+        itemEnt && !itemEnt->isRemoved()) {
+      if (itemEnt->item.id() == "minecraft:cooked_beef" &&
+          itemEnt->item.count == 1) {
+        foundCookedBeef = true;
+      }
+    }
+  }
+  assert(foundCookedBeef);
+
+  bool hadBlockChangeAtCook = false;
+  for (const auto &[ev, evPos] : gameEvents) {
+    if (ev == GameEventId::BlockChange && evPos == cookPos)
+      hadBlockChangeAtCook = true;
+  }
+  assert(hadBlockChangeAtCook);
+
+  bool hadSyncAtCook = false;
+  for (const auto &[ty, syncPos] : synced) {
+    if (ty == BlockEntityType::Campfire && syncPos == cookPos)
+      hadSyncAtCook = true;
+  }
+  assert(hadSyncAtCook);
+
+  // 熄灭营火通过 world.tick() 运行 cooldownTick（每 tick -2）。
+  const Pos unlitPos{6, 64, 6};
+  world.setBlock(
+      unlitPos,
+      Blocks::CAMPFIRE.defaultState().with(PropertyKind::Lit, std::uint8_t{0}),
+      3);
+  auto unlitCampfire = world.getBlockEntity<CampfireBlockEntity>(unlitPos);
+  assert(unlitCampfire != nullptr);
+  unlitCampfire->items[0] = itemStack("minecraft:beef", 1);
+  unlitCampfire->cookingTime[0] = 600;
+  unlitCampfire->cookingProgress[0] = 5;
+  world.tick();
+  assert(unlitCampfire->cookingProgress[0] == 3);
+  world.tick();
+  assert(unlitCampfire->cookingProgress[0] == 1);
+  world.tick();
+  assert(unlitCampfire->cookingProgress[0] == 0);
+
+  world.observers().gameEventObserver = nullptr;
+  world.observers().blockEntitySyncObserver = nullptr;
+}
+
+// ===========================================================================
+// 15. 蜜蜂实体 + 蜂巢完整生命周期与采集
+// ===========================================================================
+void testBeeAndBeehiveLifecycle() {
+  // --- 15a. createEntityById("minecraft:bee") 与 NBT 往返 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto ent = createEntityById(world, "minecraft:bee", Vec3{2.5, 65.0, 2.5});
+    auto bee = std::dynamic_pointer_cast<Bee>(ent);
+    assert(bee != nullptr);
+
+    nbt::Tag nbtIn;
+    nbtIn.type = 10;
+    auto putInt = [&](const char *k, int type, std::int64_t val) {
+      nbt::Tag t;
+      t.type = type;
+      t.number = val;
+      nbtIn.compoundOrder.push_back(k);
+      nbtIn.compound.emplace(k, std::move(t));
+    };
+    auto putIntArray = [&](const char *k, std::initializer_list<std::int32_t> v) {
+      nbt::Tag t;
+      t.type = 11;
+      t.ints.assign(v.begin(), v.end());
+      nbtIn.compoundOrder.push_back(k);
+      nbtIn.compound.emplace(k, std::move(t));
+    };
+    putInt("HasNectar", 1, 1);
+    putInt("HasStung", 1, 1);
+    putInt("TicksSincePollination", 3, 123);
+    putInt("CannotEnterHiveTicks", 3, 350);
+    putIntArray("hive_pos", {10, 64, 12});
+    putIntArray("flower_pos", {14, 65, 16});
+    putInt("AngerTime", 3, 420);
+
+    bee->readAdditionalSaveData(nbtIn);
+    assert(bee->hasNectar());
+    assert(bee->hasStung());
+    assert(bee->ticksWithoutNectarSinceExitingHive() == 123);
+    assert(bee->stayOutOfHiveCountdown() == 350);
+    assert(bee->hivePos() == (Pos{10, 64, 12}));
+    assert(bee->savedFlowerPos() == (Pos{14, 65, 16}));
+    assert(bee->remainingPersistentAngerTime() == 420);
+
+    nbt::Tag nbtOut;
+    nbtOut.type = 10;
+    bee->addAdditionalSaveData(nbtOut);
+    assert(nbtOut.get("HasNectar") && nbtOut.get("HasNectar")->number == 1);
+    assert(nbtOut.get("HasStung") && nbtOut.get("HasStung")->number == 1);
+    assert(nbtOut.get("TicksSincePollination") &&
+           nbtOut.get("TicksSincePollination")->number == 123);
+    assert(nbtOut.get("CannotEnterHiveTicks") &&
+           nbtOut.get("CannotEnterHiveTicks")->number == 350);
+    assert(nbtOut.get("hive_pos") && nbtOut.get("hive_pos")->ints ==
+                                         (std::vector<std::int32_t>{10, 64, 12}));
+    assert(nbtOut.get("flower_pos") &&
+           nbtOut.get("flower_pos")->ints ==
+               (std::vector<std::int32_t>{14, 65, 16}));
+    assert(nbtOut.get("AngerTime") && nbtOut.get("AngerTime")->number == 420);
+
+    std::string err;
+    nbt::Tag encoded = entity_codec::encodeEntityNbt(*bee, err);
+    assert(err.empty() && encoded.type == 10);
+    assert(encoded.get("HasNectar") && encoded.get("HasNectar")->number == 1);
+    assert(encoded.get("HasStung") && encoded.get("HasStung")->number == 1);
+    assert(encoded.get("TicksSincePollination") &&
+           encoded.get("TicksSincePollination")->number == 123);
+    assert(encoded.get("CannotEnterHiveTicks") &&
+           encoded.get("CannotEnterHiveTicks")->number == 350);
+    assert(encoded.get("hive_pos") && encoded.get("flower_pos"));
+    assert(encoded.get("AngerTime") && encoded.get("AngerTime")->number == 420);
+  }
+
+  // --- 15b. Bee 蜇伤目标：Poison + hasStung + entity.bee.sting + 毒刺后死亡 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.setDifficulty(Difficulty::Normal);
+    // 用石墙围出 3x3x3 封闭空腔，防止蜜蜂在 1200 tick 倒计时期间飞出已加载区块 (0,0)。
+    for (int x = 3; x <= 7; ++x) {
+      for (int y = 63; y <= 67; ++y) {
+        for (int z = 3; z <= 7; ++z) {
+          const bool wall =
+              (x == 3 || x == 7 || y == 63 || y == 67 || z == 3 || z == 7);
+          if (wall) {
+            world.rawSetBlock(Pos{x, y, z}, Blocks::STONE.defaultState());
+          }
+        }
+      }
+    }
+
+    std::vector<std::string> sounds;
+    world.observers().soundObserver = [&](const SoundBroadcast &s) {
+      sounds.push_back(s.soundId);
+    };
+
+    auto bee = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{5.5, 65.0, 5.5}));
+    assert(bee != nullptr);
+    auto victim = std::make_shared<ServerPlayer>(
+        world, Vec3{5.5, 65.0, 5.5}, "BeeVictim");
+    victim->creative = false;
+    world.addEntity(bee);
+    world.addEntity(victim);
+
+    assert(bee->doHurtTarget(world, *victim));
+    assert(bee->hasStung());
+    assert(victim->getEffect(MobEffectId::Poison) != nullptr);
+    assert(std::find(sounds.begin(), sounds.end(), "minecraft:entity.bee.sting") !=
+           sounds.end());
+
+    for (int t = 0; t < Bee::kStingDeathCountdown + 5 && bee->isAlive(); ++t) {
+      world.tick();
+    }
+    assert(!bee->isAlive());
+    world.observers().soundObserver = nullptr;
+  }
+
+  // --- 15c. addOccupant（入巢 / 音效 / 3 格上限）与晴朗白天出巢 + 产蜜 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.setDayTime(6000);
+    world.weather().raining = false;
+    world.weather().thundering = false;
+    world.weather().clearWeatherTime = 20000;
+
+    std::vector<std::string> sounds;
+    world.observers().soundObserver = [&](const SoundBroadcast &s) {
+      sounds.push_back(s.soundId);
+    };
+
+    const Pos capHivePos{8, 64, 8};
+    world.setBlock(capHivePos,
+                   Blocks::BEEHIVE.defaultState().with("facing", "south"), 3);
+    auto capHive = beehiveEntityAt(world, capHivePos);
+    assert(capHive != nullptr);
+
+    auto b1 = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{8.5, 64.5, 9.5}));
+    auto b2 = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{8.5, 64.5, 9.5}));
+    auto b3 = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{8.5, 64.5, 9.5}));
+    auto b4 = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{8.5, 64.5, 9.5}));
+    b1->setHasNectar(true);
+    world.addEntity(b1);
+    world.addEntity(b2);
+    world.addEntity(b3);
+    world.addEntity(b4);
+
+    assert(capHive->addOccupant(world, capHivePos, *b1, true));
+    assert(b1->isRemoved());
+    assert(capHive->occupantCount() == 1);
+    assert(std::find(sounds.begin(), sounds.end(),
+                     "minecraft:block.beehive.enter") != sounds.end());
+    assert(capHive->addOccupant(world, capHivePos, *b2, false));
+    assert(capHive->addOccupant(world, capHivePos, *b3, true));
+    assert(capHive->occupantCount() == 3);
+    assert(capHive->isFull());
+    assert(!capHive->addOccupant(world, capHivePos, *b4, true));
+    assert(!b4->isRemoved());
+    assert(capHive->occupantCount() == 3);
+
+    // 独立蜂巢：晴朗白天达到 min_ticks_in_hive (2400) 后自动释放并增加 honey_level。
+    const Pos relHivePos{12, 64, 12};
+    world.setBlock(relHivePos,
+                   Blocks::BEEHIVE.defaultState().with("facing", "south"), 3);
+    auto relHive = beehiveEntityAt(world, relHivePos);
+    assert(relHive != nullptr);
+    auto nectarBee = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{12.5, 64.5, 13.5}));
+    nectarBee->setHasNectar(true);
+    world.addEntity(nectarBee);
+    assert(relHive->addOccupant(world, relHivePos, *nectarBee, true));
+    assert(relHive->occupantCount() == 1);
+
+    for (int t = 0; t < 2399; ++t) {
+      world.tick();
+    }
+    assert(relHive->occupantCount() == 1);
+
+    sounds.clear();
+    world.tick(); // 第 2400 tick
+    assert(relHive->occupantCount() == 0);
+    const int honey = propertyValue(world.getBlock(relHivePos),
+                                    PropertyKind::HoneyLevel, 0);
+    assert(honey == 1 || honey == 2);
+    assert(Blocks::BEEHIVE.getAnalogOutputSignal(
+               world, relHivePos, world.getBlock(relHivePos),
+               Direction::North) == honey);
+    assert(std::find(sounds.begin(), sounds.end(),
+                     "minecraft:block.beehive.exit") != sounds.end());
+
+    std::shared_ptr<Bee> releasedBee;
+    for (const auto &e : world.entities) {
+      if (auto cand = std::dynamic_pointer_cast<Bee>(e);
+          cand && !cand->isRemoved() && cand->hivePos() == relHivePos) {
+        releasedBee = cand;
+      }
+    }
+    assert(releasedBee != nullptr);
+    assert(!releasedBee->hasNectar());
+    assert(releasedBee->stayOutOfHiveCountdown() == 400);
+
+    world.observers().soundObserver = nullptr;
+  }
+
+  // --- 15d. 雨天/夜晚阻止正常出巢；邻近火焰触发 Emergency 紧急出巢 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos hivePos{10, 64, 10};
+    world.setBlock(hivePos,
+                   Blocks::BEEHIVE.defaultState().with("facing", "south"), 3);
+    auto hive = beehiveEntityAt(world, hivePos);
+    assert(hive != nullptr);
+
+    auto bee = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{10.5, 64.5, 11.5}));
+    bee->setHasNectar(true);
+    assert(hive->addOccupant(world, hivePos, *bee, true));
+    nbt_util::putTag(hive->bees[0], "ticks_in_hive", nbt_util::intTag(3, 2400));
+
+    // 下雨阻止释放。
+    world.setDayTime(6000);
+    world.weather().raining = true;
+    world.weather().rainTime = 1000;
+    world.tick();
+    assert(hive->occupantCount() == 1);
+
+    // 夜晚阻止释放。
+    world.weather().raining = false;
+    world.weather().clearWeatherTime = 10000;
+    world.setDayTime(18000);
+    world.tick();
+    assert(hive->occupantCount() == 1);
+
+    // 周围有火时在 beehiveTickServer 中以 Emergency 释放。
+    world.rawSetBlock(Pos{11, 64, 10}, Blocks::FIRE.defaultState());
+    world.tick();
+    assert(hive->occupantCount() == 0);
+  }
+
+  // --- 15e. honey_level == 5 采集（有营火安抚 vs 无营火激怒）与比较器输出 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.setDifficulty(Difficulty::Normal);
+    std::vector<std::string> sounds;
+    world.observers().soundObserver = [&](const SoundBroadcast &s) {
+      sounds.push_back(s.soundId);
+    };
+
+    // 比较器信号 0..5。
+    const Pos cmpPos{2, 64, 10};
+    world.setBlock(cmpPos, Blocks::BEEHIVE.defaultState(), 3);
+    for (int lvl = 0; lvl <= 5; ++lvl) {
+      world.setBlock(
+          cmpPos,
+          Blocks::BEEHIVE.defaultState().with(PropertyKind::HoneyLevel,
+                                              static_cast<std::uint8_t>(lvl)),
+          3);
+      assert(Blocks::BEEHIVE.getAnalogOutputSignal(
+                 world, cmpPos, world.getBlock(cmpPos), Direction::North) == lvl);
+    }
+
+    // 有点燃营火安抚：剪刀掉 3 蜜脾、玻璃瓶给蜂蜜瓶，蜜蜂留在巢内。
+    const Pos campPos{6, 64, 10};
+    const Pos sedHivePos{6, 66, 10};
+    world.setBlock(
+        campPos,
+        Blocks::CAMPFIRE.defaultState().with(PropertyKind::Lit, std::uint8_t{1}),
+        3);
+    world.setBlock(sedHivePos,
+                   Blocks::BEEHIVE.defaultState()
+                       .with("facing", "south")
+                       .with(PropertyKind::HoneyLevel, std::uint8_t{5}),
+                   3);
+    assert(BeehiveBlockEntity::isSedated(world, sedHivePos));
+    auto sedHive = beehiveEntityAt(world, sedHivePos);
+    assert(sedHive != nullptr);
+    auto sedBee = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{6.5, 66.5, 11.5}));
+    assert(sedHive->addOccupant(world, sedHivePos, *sedBee, false));
+
+    {
+      ItemStack shears = itemStack("minecraft:shears", 1);
+      BlockUseContext ctx;
+      ctx.creative = false;
+      ctx.heldItem = &shears;
+      sounds.clear();
+      assert(Blocks::BEEHIVE.useItemOn(
+          world, sedHivePos, world.getBlock(sedHivePos), ctx));
+      assert(propertyValue(world.getBlock(sedHivePos), PropertyKind::HoneyLevel,
+                           -1) == 0);
+      assert(sedHive->occupantCount() == 1);
+      assert(std::find(sounds.begin(), sounds.end(),
+                       "minecraft:block.beehive.shear") != sounds.end());
+      bool droppedHoneycomb3 = false;
+      for (const auto &e : world.entities) {
+        if (auto *ie = dynamic_cast<ItemEntity *>(e.get());
+            ie && !ie->isRemoved() && ie->item.id() == "minecraft:honeycomb" &&
+            ie->item.count == 3) {
+          droppedHoneycomb3 = true;
+        }
+      }
+      assert(droppedHoneycomb3);
+    }
+
+    world.setBlock(sedHivePos,
+                   Blocks::BEEHIVE.defaultState()
+                       .with("facing", "south")
+                       .with(PropertyKind::HoneyLevel, std::uint8_t{5}),
+                   3);
+    {
+      ItemStack bottle = itemStack("minecraft:glass_bottle", 2);
+      bool consumed = false;
+      ItemStack given;
+      BlockUseContext ctx;
+      ctx.creative = false;
+      ctx.heldItem = &bottle;
+      ctx.consumeHeldItem = &consumed;
+      ctx.giveItem = [&](const ItemStack &stack) {
+        given = stack;
+        return true;
+      };
+      sounds.clear();
+      assert(Blocks::BEEHIVE.useItemOn(
+          world, sedHivePos, world.getBlock(sedHivePos), ctx));
+      assert(consumed);
+      assert(given.id() == "minecraft:honey_bottle" && given.count == 1);
+      assert(propertyValue(world.getBlock(sedHivePos), PropertyKind::HoneyLevel,
+                           -1) == 0);
+      assert(sedHive->occupantCount() == 1);
+      assert(std::find(sounds.begin(), sounds.end(),
+                       "minecraft:item.bottle.fill") != sounds.end());
+    }
+
+    // 无营火安抚：采集清空蜂巢并激怒蜂群攻击玩家。
+    const Pos angryHivePos{12, 66, 10};
+    world.setBlock(angryHivePos,
+                   Blocks::BEEHIVE.defaultState()
+                       .with("facing", "south")
+                       .with(PropertyKind::HoneyLevel, std::uint8_t{5}),
+                   3);
+    assert(!BeehiveBlockEntity::isSedated(world, angryHivePos));
+    auto angryHive = beehiveEntityAt(world, angryHivePos);
+    assert(angryHive != nullptr);
+    auto angryBeeInHive = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{12.5, 66.5, 11.5}));
+    assert(angryHive->addOccupant(world, angryHivePos, *angryBeeInHive, false));
+
+    auto player = std::make_shared<ServerPlayer>(
+        world, Vec3{12.5, 66.0, 12.0}, "HoneyThief");
+    player->creative = false;
+    world.addEntity(player);
+
+    ItemStack shears = itemStack("minecraft:shears", 1);
+    BlockUseContext angryCtx;
+    angryCtx.creative = false;
+    angryCtx.heldItem = &shears;
+    angryCtx.sourceEntity = player.get();
+    assert(Blocks::BEEHIVE.useItemOn(
+        world, angryHivePos, world.getBlock(angryHivePos), angryCtx));
+    assert(angryHive->occupantCount() == 0);
+
+    std::shared_ptr<Bee> releasedAngryBee;
+    for (const auto &e : world.entities) {
+      if (auto cand = std::dynamic_pointer_cast<Bee>(e);
+          cand && !cand->isRemoved() && cand->hivePos() == angryHivePos) {
+        releasedAngryBee = cand;
+      }
+    }
+    assert(releasedAngryBee != nullptr);
+    assert(releasedAngryBee->isAngry());
+    assert(releasedAngryBee->isAngryAt(*player, world));
+    assert(releasedAngryBee->getTarget().get() == player.get());
+
+    world.observers().soundObserver = nullptr;
+  }
+}
+
+// ===========================================================================
+// 16. 展示架（Shelf）侧链状态机与通电快捷栏整排交换
+// ===========================================================================
+void testShelfSideChainAndHotbarSwap() {
+  World world;
+  world.loadChunk(0, 0);
+  world.loadChunk(1, 0);
+  world.loadChunk(0, 1);
+  world.loadChunk(1, 1);
+
+  std::vector<std::string> sounds;
+  world.observers().soundObserver = [&](const SoundBroadcast &s) {
+    sounds.push_back(s.soundId);
+  };
+  std::vector<std::pair<GameEventId, Pos>> gameEvents;
+  world.observers().gameEventObserver = [&](GameEventId id, Vec3 pos,
+                                            const GameEventContext &) {
+    gameEvents.emplace_back(
+        id, Pos{static_cast<int>(std::floor(pos.x)),
+                static_cast<int>(std::floor(pos.y)),
+                static_cast<int>(std::floor(pos.z))});
+  };
+
+  auto sideChainOf = [&](Pos p) {
+    return world.getBlock(p).getView("side_chain");
+  };
+
+  const BlockState poweredNorth =
+      Blocks::OAK_SHELF.defaultState()
+          .with("facing", "north")
+          .with(PropertyKind::Powered, std::uint8_t{1});
+
+  // 1) 放置 1 / 2 / 3 个水平邻接同朝向通电 Shelf 的 side_chain 变化（facing=north）。
+  // 用下方红石块真实供电，避免邻接更新时 neighborChanged 把强制置位的 powered=1 熄灭。
+  const Pos s1{2, 64, 20};
+  const Pos s2{3, 64, 20};
+  const Pos s3{4, 64, 20};
+  world.setBlock(Pos{2, 63, 20}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+  world.setBlock(Pos{3, 63, 20}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+  world.setBlock(Pos{4, 63, 20}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+  world.setBlock(s1, poweredNorth, 3);
+  assert(sideChainOf(s1) == "unconnected");
+
+  world.setBlock(s2, poweredNorth, 3);
+  assert(sideChainOf(s1) == "right");
+  assert(sideChainOf(s2) == "left");
+
+  world.setBlock(s3, poweredNorth, 3);
+  assert(sideChainOf(s1) == "right");
+  assert(sideChainOf(s2) == "center");
+  assert(sideChainOf(s3) == "left");
+
+  // 辅助快捷栏回调。
+  std::array<ItemStack, 9> hotbar{};
+  auto makeHotbarCtx = [&](BlockUseContext &ctx, Direction face) {
+    ctx.clickedFace = face;
+    ctx.hitX = 0.5;
+    ctx.hitY = 0.5;
+    ctx.getHotbarSlot = [&](int slot) -> ItemStack {
+      return (slot >= 0 && slot < 9) ? hotbar[static_cast<std::size_t>(slot)]
+                                     : ItemStack{};
+    };
+    ctx.setHotbarSlot = [&](int slot, ItemStack stack) {
+      if (slot >= 0 && slot < 9)
+        hotbar[static_cast<std::size_t>(slot)] = std::move(stack);
+    };
+  };
+
+  // 2) 3 连通电展示架整排交换全部 9 个快捷栏槽位（0..8）。
+  {
+    auto be1 = shelfEntityAt(world, s1);
+    auto be2 = shelfEntityAt(world, s2);
+    auto be3 = shelfEntityAt(world, s3);
+    // facing=north 时：s3(left, 0..2), s2(center, 3..5), s1(right, 6..8)。
+    be3->items = {itemStack("minecraft:stone", 1), itemStack("minecraft:dirt", 1),
+                  itemStack("minecraft:cobblestone", 1)};
+    be2->items = {itemStack("minecraft:oak_planks", 1),
+                  itemStack("minecraft:sand", 1),
+                  itemStack("minecraft:gravel", 1)};
+    be1->items = {itemStack("minecraft:stick", 1), itemStack("minecraft:apple", 1),
+                  itemStack("minecraft:coal", 1)};
+    for (int i = 0; i < 9; ++i)
+      hotbar[static_cast<std::size_t>(i)] = itemStack("minecraft:iron_ingot", i + 1);
+
+    BlockUseContext ctx;
+    makeHotbarCtx(ctx, Direction::North);
+    sounds.clear();
+    gameEvents.clear();
+    assert(Blocks::OAK_SHELF.useItemOn(world, s2, world.getBlock(s2), ctx));
+    assert(hotbar[0].id() == "minecraft:stone");
+    assert(hotbar[1].id() == "minecraft:dirt");
+    assert(hotbar[2].id() == "minecraft:cobblestone");
+    assert(hotbar[3].id() == "minecraft:oak_planks");
+    assert(hotbar[4].id() == "minecraft:sand");
+    assert(hotbar[5].id() == "minecraft:gravel");
+    assert(hotbar[6].id() == "minecraft:stick");
+    assert(hotbar[7].id() == "minecraft:apple");
+    assert(hotbar[8].id() == "minecraft:coal");
+    assert(be3->items[0].id() == "minecraft:iron_ingot" &&
+           be3->items[0].count == 1);
+    assert(be1->items[2].id() == "minecraft:iron_ingot" &&
+           be1->items[2].count == 9);
+    assert(std::find(sounds.begin(), sounds.end(),
+                     "minecraft:block.shelf.multi_swap") != sounds.end());
+    assert(!gameEvents.empty() &&
+           gameEvents.back().first == GameEventId::ItemInteractFinish &&
+           gameEvents.back().second == s2);
+  }
+
+  // 3) 1 连通电展示架仅交换 6..8；2 连通电展示架仅交换 3..8。
+  {
+    const Pos singlePos{8, 64, 20};
+    world.setBlock(Pos{8, 63, 20}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+    world.setBlock(singlePos, poweredNorth, 3);
+    assert(sideChainOf(singlePos) == "unconnected");
+    auto singleBe = shelfEntityAt(world, singlePos);
+    singleBe->items = {itemStack("minecraft:diamond", 1),
+                       itemStack("minecraft:emerald", 1),
+                       itemStack("minecraft:gold_ingot", 1)};
+    for (int i = 0; i < 9; ++i)
+      hotbar[static_cast<std::size_t>(i)] = itemStack("minecraft:glass", 1);
+
+    BlockUseContext ctx;
+    makeHotbarCtx(ctx, Direction::North);
+    sounds.clear();
+    gameEvents.clear();
+    assert(Blocks::OAK_SHELF.useItemOn(
+        world, singlePos, world.getBlock(singlePos), ctx));
+    for (int i = 0; i < 6; ++i)
+      assert(hotbar[static_cast<std::size_t>(i)].id() == "minecraft:glass");
+    assert(hotbar[6].id() == "minecraft:diamond");
+    assert(hotbar[7].id() == "minecraft:emerald");
+    assert(hotbar[8].id() == "minecraft:gold_ingot");
+    assert(std::find(sounds.begin(), sounds.end(),
+                     "minecraft:block.shelf.multi_swap") != sounds.end());
+    assert(!gameEvents.empty() &&
+           gameEvents.back().first == GameEventId::ItemInteractFinish);
+  }
+  {
+    const Pos pairA{12, 64, 20};
+    const Pos pairB{13, 64, 20};
+    world.setBlock(Pos{12, 63, 20}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+    world.setBlock(Pos{13, 63, 20}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+    world.setBlock(pairA, poweredNorth, 3);
+    world.setBlock(pairB, poweredNorth, 3);
+    assert(sideChainOf(pairA) == "right");
+    assert(sideChainOf(pairB) == "left");
+    auto beA = shelfEntityAt(world, pairA);
+    auto beB = shelfEntityAt(world, pairB);
+    beB->items = {itemStack("minecraft:beef", 1), itemStack("minecraft:porkchop", 1),
+                  itemStack("minecraft:chicken", 1)};
+    beA->items = {itemStack("minecraft:bread", 1), itemStack("minecraft:apple", 1),
+                  itemStack("minecraft:carrot", 1)};
+    for (int i = 0; i < 9; ++i)
+      hotbar[static_cast<std::size_t>(i)] = itemStack("minecraft:clay_ball", 1);
+
+    BlockUseContext ctx;
+    makeHotbarCtx(ctx, Direction::North);
+    sounds.clear();
+    gameEvents.clear();
+    assert(Blocks::OAK_SHELF.useItemOn(world, pairA, world.getBlock(pairA), ctx));
+    for (int i = 0; i < 3; ++i)
+      assert(hotbar[static_cast<std::size_t>(i)].id() == "minecraft:clay_ball");
+    assert(hotbar[3].id() == "minecraft:beef");
+    assert(hotbar[4].id() == "minecraft:porkchop");
+    assert(hotbar[5].id() == "minecraft:chicken");
+    assert(hotbar[6].id() == "minecraft:bread");
+    assert(hotbar[7].id() == "minecraft:apple");
+    assert(hotbar[8].id() == "minecraft:carrot");
+    assert(std::find(sounds.begin(), sounds.end(),
+                     "minecraft:block.shelf.multi_swap") != sounds.end());
+    assert(!gameEvents.empty() &&
+           gameEvents.back().first == GameEventId::ItemInteractFinish);
+  }
+
+  // 4) 红石断电：中间展示架断电后自身复位 unconnected 并断开左右邻居。
+  {
+    const Pos u1{2, 64, 24};
+    const Pos u2{3, 64, 24};
+    const Pos u3{4, 64, 24};
+    world.setBlock(Pos{2, 64, 25}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+    world.setBlock(Pos{3, 64, 25}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+    world.setBlock(Pos{4, 64, 25}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+    world.setBlock(u1, poweredNorth, 3);
+    world.setBlock(u2, poweredNorth, 3);
+    world.setBlock(u3, poweredNorth, 3);
+    assert(sideChainOf(u1) == "right");
+    assert(sideChainOf(u2) == "center");
+    assert(sideChainOf(u3) == "left");
+
+    // 撤除中间红石块 -> u2 断电并复位 unconnected，u1/u3 同步退回 unconnected。
+    world.setBlock(Pos{3, 64, 25}, airState(), 3);
+    assert(propertyValue(world.getBlock(u2), PropertyKind::Powered, 1) == 0);
+    assert(sideChainOf(u2) == "unconnected");
+    assert(sideChainOf(u1) == "unconnected");
+    assert(sideChainOf(u3) == "unconnected");
+  }
+
+  world.observers().soundObserver = nullptr;
+  world.observers().gameEventObserver = nullptr;
+}
+
+// ===========================================================================
+// 17. 8 种存储型 BE 的 buildUpdateTag 协议同步标签与 blockEntitySyncObserver
+// ===========================================================================
+void testStorageBlockEntityClientSync() {
+  auto buildTag = [](const BlockEntity &be) {
+    const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be.type);
+    assert(desc.clientSynced());
+    assert(desc.buildUpdateTag != nullptr);
+    nbt::Tag out;
+    out.type = 10;
+    assert(desc.buildUpdateTag(be, out));
+    return out;
+  };
+
+  // 1. Sign & HangingSign: front_text / back_text / is_waxed
+  {
+    SignBlockEntity sign(BlockEntityType::Sign, Pos{1, 64, 1},
+                         Blocks::OAK_SIGN.defaultState());
+    sign.frontText.setLiteralMessages({"Front", "", "", ""});
+    sign.backText.setLiteralMessages({"Back", "", "", ""});
+    sign.isWaxed = true;
+    const nbt::Tag tag = buildTag(sign);
+    assert(tag.get("front_text") != nullptr);
+    assert(tag.get("back_text") != nullptr);
+    assert(tag.get("is_waxed") && tag.get("is_waxed")->number == 1);
+
+    SignBlockEntity hanging(BlockEntityType::HangingSign, Pos{1, 65, 1},
+                            Blocks::OAK_HANGING_SIGN.defaultState());
+    hanging.frontText.setLiteralMessages({"Hang", "", "", ""});
+    const nbt::Tag hTag = buildTag(hanging);
+    assert(hTag.get("front_text") != nullptr);
+    assert(hTag.get("back_text") != nullptr);
+    assert(hTag.get("is_waxed") != nullptr);
+  }
+
+  // 2. Banner: patterns
+  {
+    BannerBlockEntity banner(Pos{2, 64, 1}, Blocks::WHITE_BANNER.defaultState());
+    banner.setPatterns({{"minecraft:stripe_top", "red"}});
+    const nbt::Tag tag = buildTag(banner);
+    assert(tag.get("patterns") && tag.get("patterns")->list.size() == 1);
+  }
+
+  // 3. Skull: profile / note_block_sound
+  {
+    SkullBlockEntity skull(Pos{3, 64, 1}, Blocks::SKELETON_SKULL.defaultState());
+    skull.noteBlockSound = "minecraft:entity.creeper.primed";
+    const nbt::Tag tag = buildTag(skull);
+    assert(tag.get("note_block_sound") &&
+           tag.get("note_block_sound")->text ==
+               "minecraft:entity.creeper.primed");
+  }
+
+  // 4. Campfire: Items（不含 CookingTimes）
+  {
+    CampfireBlockEntity campfire(Pos{4, 64, 1}, Blocks::CAMPFIRE.defaultState());
+    campfire.items[0] = itemStack("minecraft:beef", 1);
+    campfire.cookingProgress[0] = 120;
+    campfire.cookingTime[0] = 600;
+    const nbt::Tag tag = buildTag(campfire);
+    assert(tag.get("Items") && tag.get("Items")->list.size() == 1);
+    assert(tag.get("CookingTimes") == nullptr);
+  }
+
+  // 5. Shelf: Items + align_items_to_bottom
+  {
+    ShelfBlockEntity shelf(Pos{5, 64, 1}, Blocks::OAK_SHELF.defaultState());
+    shelf.items[1] = itemStack("minecraft:apple", 1);
+    shelf.alignItemsToBottom = true;
+    const nbt::Tag tag = buildTag(shelf);
+    assert(tag.get("Items") && tag.get("Items")->list.size() == 1);
+    assert(tag.get("align_items_to_bottom") &&
+           tag.get("align_items_to_bottom")->number == 1);
+  }
+
+  // 6. BrushableBlock: item / hit_direction
+  {
+    BrushableBlockEntity brushable(Pos{6, 64, 1},
+                                   Blocks::SUSPICIOUS_SAND.defaultState());
+    brushable.item = itemStack("minecraft:diamond", 1);
+    brushable.hitDirection = Direction::East;
+    const nbt::Tag tag = buildTag(brushable);
+    assert(tag.get("item") != nullptr);
+    assert(tag.get("hit_direction") &&
+           tag.get("hit_direction")->number ==
+               static_cast<int>(Direction::East));
+  }
+
+  // 7. DecoratedPot: sherds
+  {
+    DecoratedPotBlockEntity pot(Pos{7, 64, 1},
+                                Blocks::DECORATED_POT.defaultState());
+    pot.sherds = {"minecraft:arms_up_pottery_sherd", "minecraft:brick",
+                  "minecraft:brick", "minecraft:prize_pottery_sherd"};
+    pot.hasSherds = true;
+    const nbt::Tag tag = buildTag(pot);
+    assert(tag.get("sherds") && tag.get("sherds")->list.size() == 4);
+  }
+
+  // 8. World blockEntitySyncObserver 在修改操作时触发。
+  {
+    World world;
+    world.loadChunk(0, 0);
+    std::vector<std::pair<BlockEntityType, Pos>> syncLog;
+    world.observers().blockEntitySyncObserver = [&](const BlockEntity &be) {
+      syncLog.emplace_back(be.type, be.pos);
+    };
+
+    const Pos signPos{1, 65, 2};
+    world.setBlock(signPos, Blocks::OAK_SIGN.defaultState(), 3);
+    auto signBe = world.getBlockEntity<SignBlockEntity>(signPos);
+    assert(signBe != nullptr);
+    signBe->frontText.setLiteralMessages({"Sync", "", "", ""});
+    ItemStack dye = itemStack("minecraft:red_dye", 1);
+    BlockUseContext signCtx;
+    signCtx.playerYaw = 180.0f;
+    signCtx.heldItem = &dye;
+    assert(Blocks::OAK_SIGN.useItemOn(world, signPos, world.getBlock(signPos),
+                                      signCtx));
+    assert(!syncLog.empty() && syncLog.back().first == BlockEntityType::Sign &&
+           syncLog.back().second == signPos);
+
+    syncLog.clear();
+    const Pos potPos{3, 65, 2};
+    world.setBlock(potPos, Blocks::DECORATED_POT.defaultState(), 3);
+    ItemStack stone = itemStack("minecraft:stone", 1);
+    BlockUseContext potCtx;
+    potCtx.heldItem = &stone;
+    assert(Blocks::DECORATED_POT.useItemOn(world, potPos,
+                                           world.getBlock(potPos), potCtx));
+    assert(!syncLog.empty() &&
+           syncLog.back().first == BlockEntityType::DecoratedPot &&
+           syncLog.back().second == potPos);
+
+    syncLog.clear();
+    const Pos shelfPos{5, 65, 2};
+    world.setBlock(shelfPos,
+                   Blocks::OAK_SHELF.defaultState().with("facing", "south"), 3);
+    ItemStack stick = itemStack("minecraft:stick", 1);
+    BlockUseContext shelfCtx;
+    shelfCtx.clickedFace = Direction::South;
+    shelfCtx.hitX = 0.1;
+    shelfCtx.hitY = 0.5;
+    shelfCtx.heldItem = &stick;
+    assert(Blocks::OAK_SHELF.useItemOn(world, shelfPos,
+                                       world.getBlock(shelfPos), shelfCtx));
+    assert(!syncLog.empty() && syncLog.back().first == BlockEntityType::Shelf &&
+           syncLog.back().second == shelfPos);
+
+    world.observers().blockEntitySyncObserver = nullptr;
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2199,6 +3146,10 @@ int main() {
   testComponentsPreservedOnPotAndBrushable();
   testPlainVanillaDiscAndBookOnJukeboxAndLectern();
   testBlockEventDispatchAndAllBlockEntities();
+  testCampfireCookingLifecycle();
+  testBeeAndBeehiveLifecycle();
+  testShelfSideChainAndHotbarSwap();
+  testStorageBlockEntityClientSync();
   std::cout << "storage_block_entities_tests passed!\n";
   return 0;
 }
