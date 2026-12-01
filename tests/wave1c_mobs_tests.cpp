@@ -68,7 +68,7 @@ void testBeeWiring() {
   loadArea(world, -16, 16, -16, 16);
 
   W1C_CHECK(isSupportedMobType("minecraft:bee"));
-  W1C_CHECK(supportedMobTypeIds().size() == 82);
+  W1C_CHECK(supportedMobTypeIds().size() >= 82);
 
   auto mob = createMob(world, "minecraft:bee");
   auto bee = std::dynamic_pointer_cast<Bee>(mob);

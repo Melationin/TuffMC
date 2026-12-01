@@ -138,8 +138,8 @@ private:
 };
 
 /// 女巫实体（`minecraft:witch`），对应原版 26.1 `Witch.java`。
-/// 支持自饮药水（水肺/抗火/治疗/迅捷与饮用减速）、85% 魔法减伤以及投掷 `ThrownPotion` 远程攻击。
-class Witch final : public Monster, public RangedAttackMob {
+/// 支持自饮药水（水肺/抗火/治疗/迅捷与饮用减速）、85% 魔法减伤以及投掷 `ThrownPotion` 远程攻击，继承 `Raider` 以参与袭击波次与治疗友方袭击者。
+class Witch final : public Raider, public RangedAttackMob {
 public:
   static constexpr std::uint8_t kDataUsingItem = 17;
   static constexpr std::string_view kSpeedModifierDrinkingId =
@@ -153,6 +153,16 @@ public:
   }
   bool isDrinkingPotion() const { return isUsingItem(); }
   int usingTime() const noexcept { return usingTime_; }
+
+  bool canBeLeader() const noexcept override { return false; }
+  void applyRaidBuffs(World &world, int wave, bool always) override {
+    (void)world;
+    (void)wave;
+    (void)always;
+  }
+  using Raider::finalizeSpawn;
+  SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
+                               EntitySpawnReason reason) override;
 
   void aiStep(World &world) override;
   bool hurtServer(World &world, const DamageSource &source,

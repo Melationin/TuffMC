@@ -31,7 +31,8 @@ bool TargetingConditions::test(World &world, Mob *targeter,
       return false;
     }
   } else {
-    if (isCombat && !targeter->canAttack(world, target)) {
+    if (isCombat &&
+        (!targeter->canAttack(world, target) || targeter->isAlliedTo(&target))) {
       return false;
     }
     if (range > 0.0) {

@@ -195,11 +195,18 @@ public:
   std::function<void(const DamageSource &)> onDied;
   std::function<void()> onStopSleeping;
 
+  std::optional<Pos> raidOmenPosition() const noexcept {
+    return raidOmenPosition_;
+  }
+  void setRaidOmenPosition(Pos pos) noexcept { raidOmenPosition_ = pos; }
+  void clearRaidOmenPosition() noexcept { raidOmenPosition_.reset(); }
+
 protected:
   void tickDeath(World &world) override;
 
 private:
   bool changingDimension_ = false;
+  std::optional<Pos> raidOmenPosition_;
 };
 
 /// 当世界中至少存在一名存活的非旁观者玩家，且所有非旁观者玩家的 `sleepCounter` 均达到 `ServerPlayer::kSleepDurationTicks` 时返回 `true`。

@@ -43,6 +43,8 @@ struct WorldGameRules {
   bool keepInventory = false;
   // 26.1 GameRules.GLOBAL_SOUND_EVENTS (`minecraft:global_sound_events`，默认 true)。
   bool globalSoundEvents = true;
+  // 26.1 GameRules.RAIDS (`minecraft:raids`，默认 true)。
+  bool raids = true;
 };
 
 } // namespace tuff

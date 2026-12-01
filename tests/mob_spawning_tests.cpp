@@ -83,13 +83,14 @@ void testSupportedTypesCoverAssets(const std::filesystem::path &worldgenDir) {
   // Wave 1A 启用 elder_guardian / warden / wither，
   // Wave 1B 启用 breeze / creaking / giant / silverfish / zoglin，
   // Wave 1C 启用 bee / allay / sniffer / tadpole / mule / skeleton_horse / happy_ghast / camel_husk / zombie_nautilus，
-  // 因此支持表为资产集 + 27。
+  // Stage 2 启用 evoker / illusioner / ravager / vex / vindicator，
+  // 因此支持表为资产集 + 32。
   require(assetTypes.size() == 55,
           "assets must expose 55 spawnable mob types, got " +
               std::to_string(assetTypes.size()));
-  require(supportedMobTypeIds().size() == assetTypes.size() + 27,
+  require(supportedMobTypeIds().size() == assetTypes.size() + 32,
           "supportedMobTypeIds must be the asset set plus the three S-5 "
-          "custom-spawner types, cave_spider, golems, E-1 end mobs, piglin_brute, villager, and Wave 1A/1B/1C mobs");
+          "custom-spawner types, cave_spider, golems, E-1 end mobs, piglin_brute, villager, Wave 1A/1B/1C, and Stage 2 Illagers");
   for (const char *extra : {"minecraft:allay",
                             "minecraft:bee",
                             "minecraft:breeze",
@@ -98,12 +99,15 @@ void testSupportedTypesCoverAssets(const std::filesystem::path &worldgenDir) {
                             "minecraft:creaking",
                             "minecraft:elder_guardian",
                             "minecraft:endermite",
+                            "minecraft:evoker",
                             "minecraft:giant",
                             "minecraft:happy_ghast",
+                            "minecraft:illusioner",
                             "minecraft:iron_golem",
                             "minecraft:mule",
                             "minecraft:phantom",
                             "minecraft:piglin_brute",
+                            "minecraft:ravager",
                             "minecraft:shulker",
                             "minecraft:silverfish",
                             "minecraft:skeleton_horse",
@@ -111,7 +115,9 @@ void testSupportedTypesCoverAssets(const std::filesystem::path &worldgenDir) {
                             "minecraft:snow_golem",
                             "minecraft:tadpole",
                             "minecraft:trader_llama",
+                            "minecraft:vex",
                             "minecraft:villager",
+                            "minecraft:vindicator",
                             "minecraft:wandering_trader",
                             "minecraft:warden",
                             "minecraft:wither",
@@ -528,8 +534,11 @@ void testFactoryUsesEntityTypeMetadata() {
   require(warden && !warden->type().allowedInPeaceful,
           "warden is supported and disallowed in peaceful (26.1)");
   const auto vex = createMob(world, "minecraft:vex");
-  require(vex == nullptr,
-          "vex is outside the current mob support table");
+  require(vex && !vex->type().allowedInPeaceful,
+          "vex is supported and disallowed in peaceful (26.1)");
+  const auto enderDragon = createMob(world, "minecraft:ender_dragon");
+  require(enderDragon == nullptr,
+          "ender_dragon is the only mob outside the current mob support table");
   const auto zombified = createMob(world, "minecraft:zombified_piglin");
   require(zombified && zombified->type().fireImmune,
           "zombified piglin fire immunity from EntityType");

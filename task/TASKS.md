@@ -525,3 +525,21 @@
   - `cmake --build build --parallel 8`：0 错误、改动文件 0 新增告警；`tuff_core` 防火墙干净。
   - `ctest --test-dir build --output-on-failure -j8`：**107/107 全部通过**（含新增 `boss_and_warden`、`wave1b_mobs`、`wave1c_mobs`）。
 - 明确没做：剩余 6 种生物（5 种灾厄村民 + `ender_dragon`）与劫掠/龙战系统将在阶段 2、阶段 3 完成；`CreakingHeartBlockEntity` 仍为骨架并保留 `// TODO`；未运行真实 26.1 JVM 服务端差分。
+
+---
+
+### 2026-12-02 — 阶段 2：补齐灾厄村民家族（5 种 + 掠夺者升级）与 26.1 劫掠系统（已支持 82 → 87 / 88）
+
+- 范围（对照 26.1 Java 源码 `monster/illager/`、`raid/Raid.java`、`raid/Raids.java`）：
+  1. **灾厄村民与袭击者谱系（`include/tuff/world/entity/mob/illagers.hpp`、`src/world/entity/mob/illagers.cpp`）**：
+     - `PatrollingMonster`、`Raider`、`AbstractIllager`、`SpellcasterIllager` 基类链，以及 `EvokerFangs`（`minecraft:evoker_fangs` 延迟咬击 + `entity_codec_general.cpp` 注册）。
+     - 升级 `Pillager`（弩/快速装填附魔/5 格背包/劫掠增益）与 `Witch`（继承 `Raider`、`NearestHealableRaiderGoal` 治疗友方袭击者）。
+     - 新增 `Vindicator`（铁斧、活跃劫掠破门、`Johnny` 彩蛋）、`Evoker`（尖牙/召唤恼鬼/Wololo 染羊法术、不死图腾掉落）、`Vex`（穿墙飞行冲锋、`bound_pos`/`life_ticks`/`owner`）、`Illusioner`（弓箭、困难模式失明法术、隐身分身法术）、`Ravager`（100 HP、撞碎树叶、盾牌反震眩晕与咆哮击飞 AoE、可骑乘与鞍掉落）。
+     - 配套基类钩子：`Entity::isAlliedTo`/`considersEntityAsAlly`/`setCustomName`、`LivingEntity::blockedByItem`、`Mob::dropChance`、`#minecraft:illager_friends` 友军判定、`Items::OMINOUS_BOTTLE` 饮用赋予 `BadOmen`、`minecraft:raider` 战利品谓词。
+  2. **26.1 劫掠系统（`include/tuff/world/level/raid.hpp`、`src/world/level/raid.cpp`、`world_tick.cpp`、`chunk_storage.cpp`）**：
+     - 完整 26.1 触发链：`BadOmen` → 进入村庄 POI 转为 `RaidOmen`（记录 `ServerPlayer::raid_omen_position`）→ `RaidOmen` 到期触发 `Raids::createOrExtendRaid`。
+     - 难度波次人数与劫掠兽骑手、村庄中心漂移与失守判定、胜利赋予 `HeroOfTheVillage` 与庆祝状态、禁用劫掠 gamerule、`raids.dat` NBT 持久化。
+- 构建与验证：
+  - `cmake --build build --parallel 8`：0 错误、0 新增告警；`tuff_core` 防火墙干净。
+  - `ctest --test-dir build --output-on-failure -j8`：**108/108 全部通过**（含新增 `illagers_and_raid` 及同步更新的 `mob_spawning`/`item_behaviors`/`wave1c_mobs`）。
+- 明确没做：仅剩 `minecraft:ender_dragon` 与 `EndDragonFight` 将在阶段 3 完成；未运行真实 26.1 JVM 服务端差分。

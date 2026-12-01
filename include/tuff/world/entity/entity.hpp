@@ -459,7 +459,7 @@ public:
   const std::optional<std::string> &customName() const {
     return entityData_.get<std::optional<std::string>>(kDataCustomNameId);
   }
-  void setCustomName(std::optional<std::string> name) {
+  virtual void setCustomName(std::optional<std::string> name) {
     entityData_.set(kDataCustomNameId, std::move(name));
   }
   bool isCustomNameVisible() const {
@@ -629,6 +629,17 @@ public:
     if (!isPassenger() && !other.isPassenger())
       return false;
     return &getRootVehicle() == &other.getRootVehicle();
+  }
+  virtual bool isAlliedTo(const Entity *other) const {
+    return other == nullptr
+               ? false
+               : (this == other || considersEntityAsAlly(*other) ||
+                  other->considersEntityAsAlly(*this));
+  }
+  bool isAlliedTo(const Entity &other) const { return isAlliedTo(&other); }
+  virtual bool considersEntityAsAlly(const Entity &other) const {
+    (void)other;
+    return false;
   }
 
   /// 实体单次位移片段记录，供每刻结束后沿实际轨迹统一触发方块内效果（如绊线、压力板、火与水）。

@@ -25,6 +25,8 @@ struct GameEventContext;
 class LootTableRegistry;
 struct NeighborUpdater;
 class PeriodicCleanupManager;
+class Raid;
+class Raids;
 class RandomSequences;
 struct WorldDiagnostics;
 struct WorldObservers;
@@ -688,6 +690,19 @@ public:
   const worldgen::CustomSpawnerSet &customSpawners() const noexcept {
     return *customSpawners_;
   }
+  // 26.1 ServerLevel 村庄袭击管理器与村庄 POI 判定（Raid / Raids）。
+  Raids &raids() noexcept { return *raids_; }
+  const Raids &raids() const noexcept { return *raids_; }
+  Raid *getRaidAt(Pos pos);
+  const Raid *getRaidAt(Pos pos) const;
+  bool isRaided(Pos pos) const;
+  bool isVillage(Pos pos) const;
+  bool isCloseToVillage(Pos pos, int sectionDistance) const;
+  bool canStartRaidAt(Pos pos) const noexcept {
+    (void)pos;
+    return dimension_.bedWorks && !dimension_.waterEvaporates &&
+           !dimension_.hasEnderDragonFight;
+  }
   // 对应 Level.getCurrentDifficultyAt(pos) 的受限实现（见 DifficultyInstance 注释）。
   DifficultyInstance currentDifficultyAt(Pos pos) const noexcept {
     (void)pos; // TODO(S-5): 局部难度需要 inhabitedTime / 月相，当前按基础难度计算。
@@ -1007,6 +1022,7 @@ private:
   };
   std::unique_ptr<ExplosionWorkspace, ExplosionWorkspaceDeleter>
       explosionWorkspace_;
+  std::unique_ptr<Raids> raids_;
   phmap::flat_hash_map<int, MapItemSavedData> maps_;
   int nextMapId_ = 0;
 };

@@ -7,6 +7,7 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/mob/livestock.hpp"
 #include "tuff/world/entity/mob/slime.hpp"
 #include "tuff/world/fluid/fluid.hpp"
@@ -672,8 +673,15 @@ bool matchEntityPredicate(World *world, const std::optional<Vec3> &origin,
         return false;
       }
     } else if (pred.typeSpecificType == "minecraft:raider") {
-      // TODO: Raider entity subclass (`hasRaid` / `isCaptain`) not yet modeled in C++.
-      return false;
+      const auto *raider = dynamic_cast<const Raider *>(entity);
+      if (!raider)
+        return false;
+      const bool expectedHasRaid = pred.raiderHasRaid.value_or(false);
+      const bool expectedIsCaptain = pred.raiderIsCaptain.value_or(false);
+      if (raider->hasRaid() != expectedHasRaid ||
+          raider->isCaptain() != expectedIsCaptain) {
+        return false;
+      }
     } else if (pred.typeSpecificType == "minecraft:fishing_hook") {
       // TODO: FishingHook entity (`isOpenWaterFishing`) not yet modeled in C++.
       return false;

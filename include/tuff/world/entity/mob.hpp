@@ -423,6 +423,12 @@ public:
     homeRadius_ = radius;
   }
   void clearHome() noexcept { homeRadius_ = -1; }
+  float dropChance(EquipmentSlot slot) const noexcept {
+    return dropChances_[static_cast<std::size_t>(slot)];
+  }
+  void setDropChance(EquipmentSlot slot, float chance) noexcept {
+    dropChances_[static_cast<std::size_t>(slot)] = chance;
+  }
   bool isWithinHome(Pos pos) const noexcept;
   bool isWithinHome(Vec3 pos) const noexcept;
 
@@ -497,6 +503,8 @@ private:
   std::unique_ptr<Sensing> sensing_;
   PathfindingMalusTable pathfindingMalus_;
   std::weak_ptr<LivingEntity> target_;
+  std::array<float, 9> dropChances_{
+      0.085f, 0.085f, 0.085f, 0.085f, 0.085f, 0.085f, 0.085f, 0.085f, 0.085f};
 };
 
 /// 通用生物工厂：按 `EntityType` 元数据构造受支持的 `Mob` 及其具体 OOP 子类。
@@ -523,6 +531,7 @@ std::shared_ptr<Mob> createMob(std::string_view typeId);
 #include "tuff/world/entity/mob/end_mobs.hpp"
 #include "tuff/world/entity/mob/slime.hpp"
 #include "tuff/world/entity/mob/aquatic_mobs.hpp"
+#include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/mob/flying_and_witch.hpp"
 #include "tuff/world/entity/mob/tamable_and_pets.hpp"
 #include "tuff/world/entity/mob/golems.hpp"

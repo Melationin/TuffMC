@@ -333,6 +333,7 @@ protected:
     (void)damage;
     return 0.0f;
   }
+  virtual void blockedByItem(World &world, LivingEntity &defender);
   virtual void pushEntities(World &world);
   virtual void doPush(Entity &other);
   virtual void onAttributeUpdated(AttributeId id);

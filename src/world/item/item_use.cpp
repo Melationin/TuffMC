@@ -1967,8 +1967,8 @@ void bindItemBehaviours(Item &item) {
   if (&item == &Items::LILY_PAD || &item == &Items::FROGSPAWN)
     b.use = &placeOnWaterBlockUse;
 
-  // items_registry.inc classifies MILK_BUCKET as ItemBehaviorKind::Item.
-  if (&item == &Items::MILK_BUCKET)
+  // items_registry.inc classifies MILK_BUCKET & OMINOUS_BOTTLE as ItemBehaviorKind::Item.
+  if (&item == &Items::MILK_BUCKET || &item == &Items::OMINOUS_BOTTLE)
     b.use = &milkBucketUse;
 
   if (!b.use && item.equipSwappable() &&
@@ -2083,7 +2083,8 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
   const Item *item = stack.item();
   if (!item)
     return InteractionOutcome::Pass;
-  if (!item->isFood() && item->useRemainderItem().empty())
+  if (!item->isFood() && item->useRemainderItem().empty() &&
+      item != &Items::OMINOUS_BOTTLE)
     return InteractionOutcome::Pass;
 
   if (player && item->isFood()) {
@@ -2112,6 +2113,18 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
       applyChorusFruitTeleport(world, *player);
     } else if (item == &Items::HONEY_BOTTLE) {
       player->removeEffect(MobEffectId::Poison);
+    } else if (item == &Items::OMINOUS_BOTTLE) {
+      int amp = 0;
+      if (stack.components) {
+        if (auto it = stack.components->extraComponents.find(
+                "minecraft:ominous_bottle_amplifier");
+            it != stack.components->extraComponents.end() &&
+            it->second.isInteger()) {
+          amp = std::clamp(static_cast<int>(it->second.asNumber()), 0, 4);
+        }
+      }
+      player->addEffect(MobEffectInstance{MobEffectId::BadOmen, 120000, amp},
+                        player);
     } else if (item == &Items::ROTTEN_FLESH) {
       if (world.random.nextFloat() < 0.8f) {
         player->addEffect(MobEffectInstance{MobEffectId::Hunger, 600, 0},
@@ -2137,7 +2150,8 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
     }
     applyUseCooldown(*item, player);
     const GameEventId foodEvent =
-        (item == &Items::MILK_BUCKET || item == &Items::HONEY_BOTTLE)
+        (item == &Items::MILK_BUCKET || item == &Items::HONEY_BOTTLE ||
+         item == &Items::OMINOUS_BOTTLE)
             ? GameEventId::Drink
             : GameEventId::Eat;
     world.gameEvent(foodEvent, player->position, GameEventContext::of(player));

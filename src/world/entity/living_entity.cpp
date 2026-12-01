@@ -8,6 +8,7 @@
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/raid.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
 #include "tuff/world/loot/loot_table.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
@@ -107,7 +108,10 @@ bool shouldApplyPeriodicEffect(MobEffectId id, int duration, int amplifier) {
   case MobEffectId::Absorption:
   case MobEffectId::InstantHealth:
   case MobEffectId::InstantDamage:
+  case MobEffectId::BadOmen:
     return true;
+  case MobEffectId::RaidOmen:
+    return duration == 1;
   default:
     return false;
   }
@@ -1155,6 +1159,7 @@ void LivingEntity::die(World &world, const DamageSource &source) {
 void LivingEntity::tickEffects(World &world) {
   std::vector<MobEffectId> expired;
   std::vector<MobEffectId> forceRemoved;
+  std::vector<MobEffectInstance> pendingAddEffects;
   for (auto &[id, inst] : activeEffects_) {
     if (shouldApplyPeriodicEffect(id, inst.duration, inst.amplifier)) {
       if (id == MobEffectId::Regeneration) {
@@ -1188,9 +1193,31 @@ void LivingEntity::tickEffects(World &world) {
           hurtServer(world, DamageSource::fromKind(DamageKind::Magic),
                      static_cast<float>(std::max(6 << inst.amplifier, 0)));
         }
-      } else if (id == MobEffectId::BadOmen || id == MobEffectId::RaidOmen ||
-                 id == MobEffectId::TrialOmen) {
-        // TODO: BadOmen/RaidOmen/TrialOmen raid & trial spawner triggers not modeled.
+      } else if (id == MobEffectId::BadOmen) {
+        if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
+          if (!sp->isSpectator() && world.difficulty != Difficulty::Peaceful &&
+              world.isVillage(sp->blockPosition())) {
+            Raid *raid = world.getRaidAt(sp->blockPosition());
+            if (!raid || raid->raidOmenLevel() < raid->getMaxRaidOmenLevel()) {
+              pendingAddEffects.push_back(MobEffectInstance{
+                  MobEffectId::RaidOmen, 600, inst.amplifier});
+              sp->setRaidOmenPosition(sp->blockPosition());
+              forceRemoved.push_back(id);
+            }
+          }
+        }
+      } else if (id == MobEffectId::RaidOmen) {
+        if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
+          if (!sp->isSpectator()) {
+            if (const auto pos = sp->raidOmenPosition(); pos.has_value()) {
+              world.raids().createOrExtendRaid(world, *sp, *pos);
+              sp->clearRaidOmenPosition();
+              forceRemoved.push_back(id);
+            }
+          }
+        }
+      } else if (id == MobEffectId::TrialOmen) {
+        // TODO: TrialOmen trial spawner trigger not modeled.
       }
     }
     const int remaining = inst.tickDownDuration();
@@ -1236,6 +1263,9 @@ void LivingEntity::tickEffects(World &world) {
       for (MobEffectId id : removedIds)
         onMobEffectRemoved(id);
     }
+  }
+  for (MobEffectInstance &next : pendingAddEffects) {
+    addEffect(std::move(next), this);
   }
 }
 
@@ -1621,6 +1651,11 @@ void LivingEntity::doPush(Entity &other) {
     other.push(dx, 0.0, dz);
 }
 
+void LivingEntity::blockedByItem(World &world, LivingEntity &defender) {
+  knockback(world, 0.5, defender.position.x - position.x,
+            defender.position.z - position.z);
+}
+
 bool LivingEntity::hurt(World &world, DamageKind kind, float amount) {
   return hurtServer(world, DamageSource::fromKind(kind), amount);
 }
@@ -1701,8 +1736,7 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
         if (!source.isProjectile && source.directEntity &&
             source.directEntity->isLiving()) {
           auto *attacker = static_cast<LivingEntity *>(source.directEntity);
-          attacker->knockback(world, 0.5, position.x - attacker->position.x,
-                              position.z - attacker->position.z);
+          attacker->blockedByItem(world, *this);
           const ItemStack &weapon =
               attacker->getItemBySlot(EquipmentSlot::MainHand);
           const float disableSeconds = attacker->getSecondsToDisableBlocking();

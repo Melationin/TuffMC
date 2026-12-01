@@ -217,11 +217,11 @@ void testSpawnEggsAndMobBuckets() {
   }
 
   // Unsupported spawn egg fails cleanly
-  ItemStack vexEgg = itemStack(Items::VEX_SPAWN_EGG, 1);
+  ItemStack dragonEgg = itemStack(Items::ENDER_DRAGON_SPAWN_EGG, 1);
   on.clickedPos = {10, 63, 4};
-  CHECK(useItemOnBlock(world, vexEgg, on).outcome ==
+  CHECK(useItemOnBlock(world, dragonEgg, on).outcome ==
         InteractionOutcome::Fail);
-  CHECK(vexEgg.count == 1);
+  CHECK(dragonEgg.count == 1);
 
   // Spawn egg use on water
   world.setBlock({2, 63, 10}, Blocks::WATER.defaultState(), 3);

@@ -708,6 +708,12 @@ void ServerPlayer::addAdditionalSaveData(nbt::Tag &compound) const {
   LivingEntity::addAdditionalSaveData(compound);
   nbt_util::putTag(compound, "warden_spawn_tracker",
                    codec::encodeNbt(wardenSpawnTracker));
+  if (raidOmenPosition_.has_value()) {
+    nbt_util::putTag(compound, "raid_omen_position",
+                     nbt::Tag::makeIntArray({raidOmenPosition_->x,
+                                             raidOmenPosition_->y,
+                                             raidOmenPosition_->z}));
+  }
 }
 
 void ServerPlayer::readAdditionalSaveData(const nbt::Tag &compound) {
@@ -720,6 +726,14 @@ void ServerPlayer::readAdditionalSaveData(const nbt::Tag &compound) {
     }
   } else {
     wardenSpawnTracker.reset();
+  }
+  if (const nbt::Tag *ropTag =
+          nbt_util::getField(compound, "raid_omen_position");
+      ropTag && ropTag->isIntArray() && ropTag->asInts().size() == 3) {
+    const auto &ints = ropTag->asInts();
+    raidOmenPosition_ = Pos{ints[0], ints[1], ints[2]};
+  } else {
+    raidOmenPosition_.reset();
   }
 }
 

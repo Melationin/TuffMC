@@ -79,7 +79,7 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:ender_dragon", kNoDesp, {200.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:enderman", kSup, {40.0, 0.3, 64.0, 7.0, 0.0, 1.0}),
     makeMobSpec("minecraft:endermite", kSup, {8.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:evoker", kNone, {24.0, 0.5, 12.0, 2.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:evoker", kSup, {24.0, 0.5, 12.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:fox", kAge, {10.0, 0.3, 32.0, 2.0, 0.0, 0.6}, 4, 1.0f, {0.6f, 0.0f, 0.0f, 0.2975f}),
     makeMobSpec("minecraft:frog", kAge, {10.0, 1.0, 16.0, 10.0, 0.0, 1.0}),
     makeMobSpec("minecraft:ghast", kSup, {10.0, 0.7, 100.0, 2.0, 0.0, 0.6}, 1),
@@ -91,7 +91,7 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:hoglin", kAge, {40.0, 0.3, 16.0, 6.0, 0.0, 0.6}),
     makeMobSpec("minecraft:horse", kAge, {53.0, 0.225, 16.0, 2.0, 0.0, 1.0}, 6, 1.0f, kHorseBabyDims),
     makeMobSpec("minecraft:husk", kZom, {20.0, 0.23, 35.0, 3.0, 2.0, 0.6}, 4, 1.0f, kZombieBabyDims),
-    makeMobSpec("minecraft:illusioner", kNone, {32.0, 0.5, 18.0, 2.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:illusioner", kSup, {32.0, 0.5, 18.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:iron_golem", kSup | kNoDesp, {100.0, 0.25, 16.0, 15.0, 0.0, 1.0}),
     makeMobSpec("minecraft:llama", kAge, {53.0, 0.175, 16.0, 2.0, 0.0, 1.0}, 6),
     makeMobSpec("minecraft:magma_cube", kSup | F::SlimeFamily | F::MagmaCube, {1.0, 0.3, 16.0, 1.0, 3.0, 0.6}, 4, 4.0f),
@@ -110,7 +110,7 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:polar_bear", kAge, {30.0, 0.25, 20.0, 6.0, 0.0, 0.6}),
     makeMobSpec("minecraft:pufferfish", kSup | kWater, {3.0, 0.7, 16.0, 2.0, 0.0, 0.6}, 8),
     makeMobSpec("minecraft:rabbit", kAge, {3.0, 0.3, 16.0, 3.0, 0.0, 0.6}, 4, 1.0f, {0.5f, 0.24f, 0.4f, 0.39f}),
-    makeMobSpec("minecraft:ravager", kNone, {100.0, 0.3, 32.0, 12.0, 0.0, 1.0}),
+    makeMobSpec("minecraft:ravager", kSup, {100.0, 0.3, 32.0, 12.0, 0.0, 1.0}),
     makeMobSpec("minecraft:salmon", kSup | kWater, {3.0, 0.7, 16.0, 2.0, 0.0, 0.6}, 5),
     makeMobSpec("minecraft:sheep", kAge, {8.0, 0.23, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:shulker", kSup | kNoDesp, {30.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
@@ -128,9 +128,9 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:trader_llama", kAge, {53.0, 0.175, 16.0, 2.0, 0.0, 1.0}, 6),
     makeMobSpec("minecraft:tropical_fish", kSup | kWater, {3.0, 0.7, 16.0, 2.0, 0.0, 0.6}, 8),
     makeMobSpec("minecraft:turtle", kAge | kWater, {30.0, 0.25, 16.0, 2.0, 0.0, 1.0}, 4, 1.0f, {0.3f, 0.0f, 0.0f, -1.0f}),
-    makeMobSpec("minecraft:vex", kNone, {14.0, 0.7, 16.0, 4.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:vex", kSup, {14.0, 0.7, 16.0, 4.0, 0.0, 0.6}),
     makeMobSpec("minecraft:villager", kSup | kBaby16 | kNoDesp, {20.0, 0.5, 16.0, 2.0, 0.0, 0.6}, 4, 1.0f, {0.5f, 0.49f, 0.99f, 0.63f}),
-    makeMobSpec("minecraft:vindicator", kNone, {24.0, 0.35, 12.0, 5.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:vindicator", kSup, {24.0, 0.35, 12.0, 5.0, 0.0, 0.6}),
     makeMobSpec("minecraft:wandering_trader", kSup | kBaby16 | F::WanderingTrader | kNoDesp, {20.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:warden", kSup | kNoDesp, {500.0, 0.3, 24.0, 30.0, 0.0, 0.6}),
     makeMobSpec("minecraft:witch", kSup, {26.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
@@ -210,7 +210,12 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:creeper", &makeMobOf<Creeper>);
     map.emplace("minecraft:enderman", &makeMobOf<Enderman>);
     map.emplace("minecraft:parched", &makeMobOf<Parched>);
-    map.emplace("minecraft:pillager", &makeMobOf<Monster>);
+    map.emplace("minecraft:pillager", &makeMobOf<Pillager>);
+    map.emplace("minecraft:vindicator", &makeMobOf<Vindicator>);
+    map.emplace("minecraft:evoker", &makeMobOf<Evoker>);
+    map.emplace("minecraft:vex", &makeMobOf<Vex>);
+    map.emplace("minecraft:illusioner", &makeMobOf<Illusioner>);
+    map.emplace("minecraft:ravager", &makeMobOf<Ravager>);
     map.emplace("minecraft:skeleton", &makeMobOf<Skeleton>);
     map.emplace("minecraft:stray", &makeMobOf<Stray>);
     map.emplace("minecraft:witch", &makeMobOf<Witch>);

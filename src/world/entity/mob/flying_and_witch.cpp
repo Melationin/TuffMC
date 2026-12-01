@@ -701,11 +701,54 @@ void Phantom::readAdditionalSaveData(const nbt::Tag &compound) {
 // Witch
 // ===========================================================================
 
-Witch::Witch(std::string_view typeId) : Monster(typeId) {
+namespace {
+
+class NearestHealableRaiderGoal final : public NearestAttackableTargetGoal {
+public:
+  explicit NearestHealableRaiderGoal(Witch &witch)
+      : NearestAttackableTargetGoal(
+            witch, TargetClass::Living, 500, true, false,
+            [&witch](const LivingEntity &e, World &) {
+              return witch.hasActiveRaid() &&
+                     dynamic_cast<const Raider *>(&e) != nullptr &&
+                     e.typeName() != "minecraft:witch";
+            }),
+        witch_(witch) {}
+
+  bool canUse(World &world) override {
+    if (world.gameTime() < cooldownUntilTick_ || !witch_.hasActiveRaid())
+      return false;
+    if (world.random.nextInt(2) != 0)
+      return false;
+    findTarget(world);
+    return !target_.expired();
+  }
+
+  void start(World &world) override {
+    cooldownUntilTick_ = world.gameTime() + 200;
+    NearestAttackableTargetGoal::start(world);
+  }
+
+private:
+  Witch &witch_;
+  std::int64_t cooldownUntilTick_ = 0;
+};
+
+} // namespace
+
+Witch::Witch(std::string_view typeId) : Raider(typeId) {
   entityData_.define(kDataUsingItem, EntityDataSerializer::Boolean, false);
 }
 
+SpawnGroupData Witch::finalizeSpawn(World &world, SpawnGroupData groupData,
+                                    EntitySpawnReason reason) {
+  SpawnGroupData out = Raider::finalizeSpawn(world, groupData, reason);
+  setCanJoinRaid(reason != EntitySpawnReason::Natural);
+  return out;
+}
+
 void Witch::registerGoals() {
+  Raider::registerGoals();
   goalSelector().addGoal(1, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(
       2, std::make_unique<RangedAttackGoal>(*this, *this, 1.0, 60, 10.0f));
@@ -715,12 +758,14 @@ void Witch::registerGoals() {
   goalSelector().addGoal(3, std::make_unique<RandomLookAroundGoal>(*this));
   targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
   targetSelector().addGoal(
-      2, std::make_unique<NearestAttackableTargetGoal>(
+      2, std::make_unique<NearestHealableRaiderGoal>(*this));
+  targetSelector().addGoal(
+      3, std::make_unique<NearestAttackableTargetGoal>(
              *this, NearestAttackableTargetGoal::TargetClass::Player, true));
 }
 
 void Witch::syncDataFields() {
-  Monster::syncDataFields();
+  Raider::syncDataFields();
   entityData_.set(kDataUsingItem, isUsingItem());
 }
 
@@ -805,11 +850,11 @@ void Witch::aiStep(World &world) {
     }
   }
 
-  Monster::aiStep(world);
+  Raider::aiStep(world);
 }
 
 bool Witch::hurtServer(World &world, const DamageSource &source, float amount) {
-  const bool result = Monster::hurtServer(world, source, amount);
+  const bool result = Raider::hurtServer(world, source, amount);
   if (result) {
     lastDamageWasFire_ = source.isFire || source.kind == DamageKind::Fire ||
                          source.kind == DamageKind::Lava;
@@ -820,7 +865,7 @@ bool Witch::hurtServer(World &world, const DamageSource &source, float amount) {
 
 float Witch::getDamageAfterMagicAbsorb(const DamageSource &source,
                                        float damage) {
-  damage = Monster::getDamageAfterMagicAbsorb(source, damage);
+  damage = Raider::getDamageAfterMagicAbsorb(source, damage);
   if (source.causingEntity == this) {
     damage = 0.0f;
   }

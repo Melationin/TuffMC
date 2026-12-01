@@ -150,6 +150,7 @@ constexpr auto kNonMobFactories = std::to_array<EntityFactoryEntry>({
     {"minecraft:fireball", &makePosLessEntity<LargeFireball>},
     {"minecraft:wither_skull", &makePosLessEntity<WitherSkull>},
     {"minecraft:shulker_bullet", &makePosLessEntity<ShulkerBullet>},
+    {"minecraft:evoker_fangs", &makePosLessEntity<EvokerFangs>},
     {"minecraft:item_frame",
      [](World &, std::string_view, Vec3 pos,
         bool) -> std::shared_ptr<Entity> {

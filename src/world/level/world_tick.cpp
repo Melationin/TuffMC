@@ -1,5 +1,6 @@
 #include "world/level/internal.hpp"
 
+#include "tuff/world/level/raid.hpp"
 #include "tuff/world/level/spawning/natural_spawner.hpp"
 #include "tuff/world/levelgen/biome_source.hpp"
 #include "tuff/world/levelgen/climate.hpp"
@@ -551,6 +552,8 @@ void World::tick() {
                         [this](Pos pos, const Fluid *fluid) {
                           tickFluidAt(pos, fluid);
                         });
+  if (raids_)
+    raids_->tick(*this);
   // ServerLevel.tick -> ServerChunkCache.tick -> ServerChunkCache.tickChunks:
   // random block/fluid ticks run after scheduled ticks and before broadcasting
   // dirty block updates.

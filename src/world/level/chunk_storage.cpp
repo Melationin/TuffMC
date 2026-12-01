@@ -7,6 +7,7 @@
 // 析构函数在本编译单元定义，因此必须在这里看到完整定义。
 #include "tuff/world/level/spawning/natural_spawner.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/raid.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/loot/random_sequences.hpp"
@@ -92,7 +93,8 @@ World::World(int minY, int maxY, int maxNeighborUpdates)
       neighborUpdater_(makeNeighborUpdater(maxNeighborUpdates)),
       diagnostics_(std::make_unique<WorldDiagnostics>()),
       blockEntityTickers_(std::make_unique<BlockEntityTickManager>()),
-      gameEventDispatcher_(makeGameEventDispatcher()) {
+      gameEventDispatcher_(makeGameEventDispatcher()),
+      raids_(std::make_unique<Raids>()) {
   // Chunk section storage is a fixed inline array; reject a taller dimension
   // instead of silently truncating sections or indexing out of bounds.
   if (sectionCount() > kSectionCapacity)
@@ -312,6 +314,7 @@ World::World(World &&other) noexcept
       blockEntityTickers_(std::move(other.blockEntityTickers_)),
       gameEventDispatcher_(std::move(other.gameEventDispatcher_)),
       explosionWorkspace_(std::move(other.explosionWorkspace_)),
+      raids_(std::move(other.raids_)),
       maps_(std::move(other.maps_)),
       nextMapId_(other.nextMapId_) {
   if (chunkMap_)

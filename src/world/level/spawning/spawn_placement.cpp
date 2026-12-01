@@ -1154,6 +1154,17 @@ SpawnPlacements::SpawnPlacements() {
             uncachedRuleThunk<ruleMobFallback>);
   addCached("minecraft:zombie_nautilus", none, ruleMobFallback,
             uncachedRuleThunk<ruleMobFallback>);
+  // Stage 2 (Illagers / Vex / Ravager)
+  addCached("minecraft:evoker", none, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:illusioner", none, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:ravager", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:vex", none, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:vindicator", none, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
   std::sort(entries_.begin(), entries_.end(),
             [](const SpawnPlacementEntry &a, const SpawnPlacementEntry &b) {
               return a.typeId < b.typeId;
