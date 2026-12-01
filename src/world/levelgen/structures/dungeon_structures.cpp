@@ -25,31 +25,16 @@ namespace {
 // 公共辅助（NBT / 流体计划刻 / 方块支撑判定）
 // ---------------------------------------------------------------------------
 
-nbt::Tag makeLongTag(std::int64_t v) {
-  nbt::Tag t;
-  t.type = 4;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeLongTag(std::int64_t v) { return nbt::Tag::makeLong(v); }
 
-nbt::Tag makeDoubleTag(double v) {
-  nbt::Tag t;
-  t.type = 6;
-  t.real = v;
-  return t;
-}
+nbt::Tag makeDoubleTag(double v) { return nbt::Tag::makeDouble(v); }
 
-nbt::Tag makeStringTag(std::string s) {
-  nbt::Tag t;
-  t.type = 8;
-  t.text = std::move(s);
-  return t;
-}
+nbt::Tag makeStringTag(std::string s) { return nbt::Tag::makeString(s); }
 
 void putCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.type = 10;
-  compound.compoundOrder.push_back(key);
-  compound.compound.emplace(std::move(key), std::move(value));
+  if (!compound.isCompound())
+    compound = nbt::Tag::makeCompound();
+  compound.put(std::move(key), std::move(value));
 }
 
 void scheduleFluidTick(WorldGenRegion &region, Pos pos, const Fluid &fluid,
@@ -519,19 +504,14 @@ bool createMinecartChest(WorldGenRegion &region, const StructurePiece &p,
     if (u0 == 0 && u1 == 0 && u2 == 0 && u3 == 0)
       u0 = 1;
 
-    nbt::Tag posList;
-    posList.type = 9;
-    posList.listElementType = 6;
-    posList.list.push_back(makeDoubleTag(static_cast<double>(pos.x) + 0.5));
-    posList.list.push_back(makeDoubleTag(static_cast<double>(pos.y) + 0.5));
-    posList.list.push_back(makeDoubleTag(static_cast<double>(pos.z) + 0.5));
+    nbt::Tag posList = nbt::Tag::makeList(
+        6, {makeDoubleTag(static_cast<double>(pos.x) + 0.5),
+            makeDoubleTag(static_cast<double>(pos.y) + 0.5),
+            makeDoubleTag(static_cast<double>(pos.z) + 0.5)});
 
-    nbt::Tag uuidTag;
-    uuidTag.type = 11;
-    uuidTag.ints = {u0, u1, u2, u3};
+    nbt::Tag uuidTag = nbt::Tag::makeIntArray({u0, u1, u2, u3});
 
-    nbt::Tag entityTag;
-    entityTag.type = 10;
+    nbt::Tag entityTag = nbt::Tag::makeCompound();
     putCompoundField(entityTag, "id", makeStringTag("minecraft:chest_minecart"));
     putCompoundField(entityTag, "Pos", std::move(posList));
     putCompoundField(entityTag, "UUID", std::move(uuidTag));

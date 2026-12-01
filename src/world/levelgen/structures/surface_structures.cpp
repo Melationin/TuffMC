@@ -62,38 +62,22 @@ std::int64_t blockPosAsLong(Pos p) noexcept {
   return static_cast<std::int64_t>((ux << 38) | (uz << 12) | uy);
 }
 
-nbt::Tag makeIntTag(std::int32_t v) {
-  nbt::Tag t;
-  t.type = 3;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeIntTag(std::int32_t v) { return nbt::Tag::makeInt(v); }
 
-nbt::Tag makeLongTag(std::int64_t v) {
-  nbt::Tag t;
-  t.type = 4;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeLongTag(std::int64_t v) { return nbt::Tag::makeLong(v); }
 
-nbt::Tag makeStringTag(std::string s) {
-  nbt::Tag t;
-  t.type = 8;
-  t.text = std::move(s);
-  return t;
-}
+nbt::Tag makeStringTag(std::string s) { return nbt::Tag::makeString(s); }
 
 void putCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.type = 10;
-  compound.compoundOrder.push_back(key);
-  compound.compound.emplace(std::move(key), std::move(value));
+  if (!compound.isCompound())
+    compound = nbt::Tag::makeCompound();
+  compound.put(std::move(key), std::move(value));
 }
 
 nbt::Tag makeLootBlockEntityTag(std::string_view blockEntityId, Pos pos,
                                 std::string_view lootTableId,
                                 std::int64_t lootSeed) {
-  nbt::Tag tag;
-  tag.type = 10;
+  nbt::Tag tag = nbt::Tag::makeCompound();
   putCompoundField(tag, "id", makeStringTag(std::string(blockEntityId)));
   putCompoundField(tag, "x", makeIntTag(pos.x));
   putCompoundField(tag, "y", makeIntTag(pos.y));
@@ -140,7 +124,7 @@ void spawnStructureMob(WorldGenRegion &region, Pos pos, std::string_view mobId,
   mob->uuid = generateEntityUuid();
   std::string error;
   nbt::Tag tag = entity_codec::encodeEntityNbt(*mob, error);
-  if (tag.type == 10) {
+  if (tag.isCompound()) {
     (void)region.addFreshEntity(std::move(tag), &error);
   }
 }

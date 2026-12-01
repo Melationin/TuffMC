@@ -5,12 +5,41 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace tuff::region {
+
+// 对齐原版 26.1 `RegionFileVersion` 的压缩算法编号；写入 `.mcc` 时高位置 0x80。
+enum class Compression : std::uint8_t {
+  Gzip = 1,
+  Deflate = 2,
+  None = 3,
+  Lz4 = 4,
+};
+
+// 返回当前全局默认区块写入压缩格式（默认对齐 26.1 原版 `Deflate`）。
+Compression defaultCompression() noexcept;
+// 设置全局默认区块写入压缩格式。
+void setDefaultCompression(Compression compression) noexcept;
+// 按名称（"deflate" / "lz4" / "none"）配置默认压缩格式；未知名称返回 false 且不改动状态。
+bool configureCompression(std::string_view optionName) noexcept;
+
+// 按 `net.jpountz.lz4.LZ4BlockOutputStream` 规范（64 KiB 分块 + 21B 头 + XXH32 + 21B EOF）压缩字节流。
+std::vector<std::uint8_t> compressLz4BlockStream(
+    std::span<const std::uint8_t> input);
+// 解压并校验 `LZ4Block` 帧流。
+std::vector<std::uint8_t> decompressLz4BlockStream(
+    std::span<const std::uint8_t> input);
+// 按指定算法编码或解码内存中的区块载荷。
+std::vector<std::uint8_t> compressChunkPayload(
+    std::span<const std::uint8_t> nbtBytes, Compression compression);
+std::vector<std::uint8_t> decompressChunkPayload(
+    std::span<const std::uint8_t> payload, Compression compression);
 
 // 区分区块缺失与文件损坏/压缩不受支持，防止上层将磁盘损坏误判为未生成区块。
 enum class ReadStatus {
@@ -65,12 +94,13 @@ ChunkSlot locateChunk(const std::filesystem::path &regionDirectory,
 ReadResult readChunkNbt(const std::filesystem::path &regionDirectory,
                         int chunkX, int chunkZ);
 
-// 按 26.1 默认的 deflate（版本 2）格式写入单个区块的原始 NBT 载荷，保持其他区块槽位
+// 按指定（或全局默认，默认 26.1 Deflate 版本 2）格式写入单个区块的原始 NBT 载荷，保持其他区块槽位
 // 与外部文件完好。当新载荷需要不少于 256 个扇区时写入外部 .mcc 文件，否则直接写入新分配的
 // .mca 扇区。通过目录内临时文件与重命名完成外部载荷替换（不声明提供全文件系统级原子性）。
 WriteResult writeChunkNbt(const std::filesystem::path &regionDirectory,
                           int chunkX, int chunkZ,
                           std::span<const std::uint8_t> nbt,
-                          int timestampSeconds = 0);
+                          int timestampSeconds = 0,
+                          std::optional<Compression> compression = std::nullopt);
 
 } // namespace tuff::region

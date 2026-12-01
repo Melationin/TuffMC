@@ -30,52 +30,22 @@ void writeGzipNbt(const std::filesystem::path &path, const nbt::RootTag &root) {
   assert(out.good());
 }
 
-nbt::Tag byteTag(std::int8_t v) {
-  nbt::Tag t;
-  t.type = 1;
-  t.number = v;
-  return t;
-}
+nbt::Tag byteTag(std::int8_t v) { return nbt::Tag::makeByte(v); }
 
-nbt::Tag intTag(std::int32_t v) {
-  nbt::Tag t;
-  t.type = 3;
-  t.number = v;
-  return t;
-}
+nbt::Tag intTag(std::int32_t v) { return nbt::Tag::makeInt(v); }
 
-nbt::Tag longTag(std::int64_t v) {
-  nbt::Tag t;
-  t.type = 4;
-  t.number = v;
-  return t;
-}
+nbt::Tag longTag(std::int64_t v) { return nbt::Tag::makeLong(v); }
 
-nbt::Tag floatTag(float v) {
-  nbt::Tag t;
-  t.type = 5;
-  t.real = v;
-  return t;
-}
+nbt::Tag floatTag(float v) { return nbt::Tag::makeFloat(v); }
 
-nbt::Tag doubleTag(double v) {
-  nbt::Tag t;
-  t.type = 6;
-  t.real = v;
-  return t;
-}
+nbt::Tag doubleTag(double v) { return nbt::Tag::makeDouble(v); }
 
-nbt::Tag strTag(std::string s) {
-  nbt::Tag t;
-  t.type = 8;
-  t.text = std::move(s);
-  return t;
-}
+nbt::Tag strTag(std::string s) { return nbt::Tag::makeString(s); }
 
 nbt::Tag compoundTag(std::map<std::string, nbt::Tag> entries) {
-  nbt::Tag t;
-  t.type = 10;
-  t.compound = std::move(entries);
+  nbt::Tag t = nbt::Tag::makeCompound();
+  for (auto &[k, v] : entries)
+    t.put(std::move(k), std::move(v));
   return t;
 }
 

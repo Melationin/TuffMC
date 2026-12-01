@@ -92,23 +92,52 @@ static_assert(kProtocolBlockEntityCount == 49);
 // 逐字节比较两张 NBT 树：Tag 类型、数值、文本、list 元素类型与顺序、
 // compound 的键集合与 compoundOrder 全部参与比较。
 bool nbtEqual(const nbt::Tag &a, const nbt::Tag &b) {
-  if (a.type != b.type || a.number != b.number || a.real != b.real ||
-      a.text != b.text || a.bytes != b.bytes || a.ints != b.ints ||
-      a.longs != b.longs || a.listElementType != b.listElementType ||
-      a.compoundOrder != b.compoundOrder || a.compound.size() != b.compound.size())
+  if (a.type() != b.type())
     return false;
-  if (a.list.size() != b.list.size())
-    return false;
-  for (std::size_t i = 0; i < a.list.size(); ++i)
-    if (!nbtEqual(a.list[i], b.list[i]))
+  switch (a.type()) {
+  case 0:
+    return true;
+  case 1:
+  case 2:
+  case 3:
+  case 4:
+    return a.asNumber() == b.asNumber();
+  case 5:
+  case 6:
+    return a.asReal() == b.asReal();
+  case 7:
+    return a.asBytes() == b.asBytes();
+  case 8:
+    return a.asStringView() == b.asStringView();
+  case 9: {
+    if (a.listElementType() != b.listElementType() ||
+        a.asList().size() != b.asList().size())
       return false;
-  auto ai = a.compound.begin();
-  auto bi = b.compound.begin();
-  for (; ai != a.compound.end(); ++ai, ++bi) {
-    if (ai->first != bi->first || !nbtEqual(ai->second, bi->second))
-      return false;
+    for (std::size_t i = 0; i < a.asList().size(); ++i)
+      if (!nbtEqual(a.asList()[i], b.asList()[i]))
+        return false;
+    return true;
   }
-  return true;
+  case 10: {
+    const auto &ca = a.asCompound();
+    const auto &cb = b.asCompound();
+    if (ca.size() != cb.size())
+      return false;
+    auto ai = ca.begin();
+    auto bi = cb.begin();
+    for (; ai != ca.end(); ++ai, ++bi) {
+      if (ai->first != bi->first || !nbtEqual(ai->second, bi->second))
+        return false;
+    }
+    return true;
+  }
+  case 11:
+    return a.asInts() == b.asInts();
+  case 12:
+    return a.asLongs() == b.asLongs();
+  default:
+    return true;
+  }
 }
 
 bool isClientSyncedBlockEntity(BlockEntityType type) noexcept {
@@ -148,15 +177,13 @@ void testProtocolOrderMatchesEnum() {
     assert(desc.clientSynced() == expectedSynced);
     if (expectedSynced) {
       assert(desc.buildUpdateTag != nullptr);
-      nbt::Tag scratch;
-      scratch.type = 10;
+      nbt::Tag scratch = nbt::Tag::makeCompound();
       assert(desc.buildUpdateTag(*desc.create({0, 0, 0}, airState()), scratch));
     } else {
       const bool producesPacket =
           desc.buildUpdateTag != nullptr &&
           [&] {
-            nbt::Tag scratch;
-            scratch.type = 10;
+            nbt::Tag scratch = nbt::Tag::makeCompound();
             return desc.buildUpdateTag(*desc.create({0, 0, 0}, airState()),
                                        scratch);
           }();
@@ -187,12 +214,12 @@ void testEveryTypeRoundTripsEmptyState() {
     assert(be->pos == pos);
 
     const nbt::Tag first = saveBlockEntityWithId(*be);
-    assert(first.type == 10);
-    assert(first.get("id") != nullptr && first.get("id")->type == 8);
-    assert(first.get("id")->text == kProtocolBlockEntityIds[i]);
-    assert(first.get("x") && first.get("x")->number == pos.x);
-    assert(first.get("y") && first.get("y")->number == pos.y);
-    assert(first.get("z") && first.get("z")->number == pos.z);
+    assert(first.isCompound());
+    assert(first.get("id") != nullptr && first.get("id")->isString());
+    assert(first.get("id")->asStringView() == kProtocolBlockEntityIds[i]);
+    assert(first.get("x") && first.get("x")->asNumber() == pos.x);
+    assert(first.get("y") && first.get("y")->asNumber() == pos.y);
+    assert(first.get("z") && first.get("z")->asNumber() == pos.z);
 
     std::shared_ptr<BlockEntity> loaded =
         loadBlockEntityFromNbt(first, airState());
@@ -227,49 +254,26 @@ void testKnownFieldsRoundTripLosslessly() {
   const BlockState bedState = Blocks::RED_BED.defaultState();
 
   auto makeTag = [](const char *id) {
-    nbt::Tag tag;
-    tag.type = 10;
-    nbt::Tag idTag;
-    idTag.type = 8;
-    idTag.text = id;
-    tag.compoundOrder.push_back("id");
-    tag.compound.emplace("id", std::move(idTag));
+    nbt::Tag tag = nbt::Tag::makeCompound();
+    tag.put("id", nbt::Tag::makeString(id));
     return tag;
   };
 
   {
     // 告示牌：front_text 是嵌套 compound，messages 是 TAG_List(String)，
-    // 且带 compoundOrder —— 三者都必须逐字节保持。
+    // 且带插入键序 —— 三者都必须逐字节保持。
     nbt::Tag tag = makeTag("minecraft:sign");
-    tag.compoundOrder.push_back("is_waxed");
-    nbt::Tag waxed;
-    waxed.type = 1;
-    waxed.number = 1;
-    tag.compound.emplace("is_waxed", std::move(waxed));
+    tag.put("is_waxed", nbt::Tag::makeByte(1));
 
-    nbt::Tag front;
-    front.type = 10;
-    front.compoundOrder = {"has_glowing_text", "color", "messages"};
-    nbt::Tag glow;
-    glow.type = 1;
-    glow.number = 0;
-    front.compound.emplace("has_glowing_text", std::move(glow));
-    nbt::Tag color;
-    color.type = 8;
-    color.text = "black";
-    front.compound.emplace("color", std::move(color));
-    nbt::Tag messages;
-    messages.type = 9;
-    messages.listElementType = 8;
+    nbt::Tag front = nbt::Tag::makeCompound();
+    front.put("has_glowing_text", nbt::Tag::makeByte(0));
+    front.put("color", nbt::Tag::makeString("black"));
+    nbt::Tag messages = nbt::Tag::makeList(8);
     for (const char *line : {"Line 1", "Line 2", "", ""}) {
-      nbt::Tag t;
-      t.type = 8;
-      t.text = line;
-      messages.list.push_back(std::move(t));
+      messages.asList().push_back(nbt::Tag::makeString(line));
     }
-    front.compound.emplace("messages", std::move(messages));
-    tag.compound.emplace("front_text", std::move(front));
-    tag.compoundOrder.push_back("front_text");
+    front.put("messages", std::move(messages));
+    tag.put("front_text", std::move(front));
 
     // Batch 5：`sign` 已是强类型 `SignBlockEntity`，`front_text` 由
     // `SignTextData` 解析（messages / filtered_messages / color / has_glowing_text），
@@ -280,10 +284,10 @@ void testKnownFieldsRoundTripLosslessly() {
     assert(be->isWaxed);
     assert(be->frontText.present);
     assert(be->frontText.messages.size() == 4);
-    assert(be->frontText.messages[0].type == 8 &&
-           be->frontText.messages[0].text == "Line 1");
-    assert(be->frontText.messages[1].text == "Line 2");
-    assert(be->frontText.messages[2].text.empty());
+    assert(be->frontText.messages[0].isString() &&
+           be->frontText.messages[0].asStringView() == "Line 1");
+    assert(be->frontText.messages[1].asStringView() == "Line 2");
+    assert(be->frontText.messages[2].asStringView().empty());
     assert(be->frontText.color == "black");
     assert(be->frontText.hasExplicitColor);
     assert(!be->frontText.hasGlowingText);
@@ -292,53 +296,45 @@ void testKnownFieldsRoundTripLosslessly() {
     assert(!be->backText.hasMessage());
 
     const nbt::Tag saved = saveBlockEntityWithId(*be);
-    assert(saved.get("is_waxed") && saved.get("is_waxed")->number == 1);
+    assert(saved.get("is_waxed") && saved.get("is_waxed")->asNumber() == 1);
     assert(saved.get("front_text"));
     // 保存顺序 = `SignBlockEntity.saveAdditional` 的声明顺序。
-    assert(saved.compoundOrder == (std::vector<std::string>{
-                                      "id", "x", "y", "z", "front_text",
-                                      "back_text", "is_waxed"}));
+    assert(saved.asCompound().keys() ==
+           (std::vector<std::string>{"id", "x", "y", "z", "front_text",
+                                     "back_text", "is_waxed"}));
     const nbt::Tag *frontTag = saved.get("front_text");
-    assert(frontTag->compoundOrder == (std::vector<std::string>{
-                                          "messages", "color",
-                                          "has_glowing_text"}));
-    assert(frontTag->get("messages")->listElementType == 8);
-    assert(frontTag->get("messages")->list.size() == 4);
-    assert(frontTag->get("messages")->list[0].text == "Line 1");
-    assert(frontTag->get("color")->text == "black");
-    assert(frontTag->get("has_glowing_text")->number == 0);
+    assert(frontTag->asCompound().keys() ==
+           (std::vector<std::string>{"messages", "color", "has_glowing_text"}));
+    assert(frontTag->get("messages")->listElementType() == 8);
+    assert(frontTag->get("messages")->asList().size() == 4);
+    assert(frontTag->get("messages")->asList()[0].asStringView() == "Line 1");
+    assert(frontTag->get("color")->asStringView() == "black");
+    assert(frontTag->get("has_glowing_text")->asNumber() == 0);
     // 二次往返必须恒等。
     auto reloaded = blockEntityCast<SignBlockEntity>(
         loadBlockEntityFromNbt(saved, signState));
     assert(reloaded != nullptr && reloaded->isWaxed);
-    assert(reloaded->frontText.messages[0].text == "Line 1");
+    assert(reloaded->frontText.messages[0].asStringView() == "Line 1");
     assert(reloaded->frontText.color == "black");
 
     // 未建模字段（不是本类型的已知键）走 extraNbt，仍原样回写。
     nbt::Tag withExtra = tag;
-    nbt::Tag extra;
-    extra.type = 9;
-    extra.listElementType = 0;
-    withExtra.compound.emplace("SomeModdedField", std::move(extra));
+    withExtra.put("SomeModdedField", nbt::Tag::makeList(0));
     auto extraBe = blockEntityCast<SignBlockEntity>(
         loadBlockEntityFromNbt(withExtra, signState));
     assert(extraBe != nullptr);
     assert(extraBe->extraNbt != nullptr);
     assert(extraBe->extraNbt->get("SomeModdedField") != nullptr);
-    assert(extraBe->extraNbt->get("SomeModdedField")->listElementType == 0);
+    assert(extraBe->extraNbt->get("SomeModdedField")->listElementType() == 0);
     const nbt::Tag extraSaved = saveBlockEntityWithId(*extraBe);
     assert(extraSaved.get("SomeModdedField") != nullptr);
-    assert(extraSaved.get("SomeModdedField")->listElementType == 0);
+    assert(extraSaved.get("SomeModdedField")->listElementType() == 0);
   }
 
   {
     // 旗帜：patterns 是 TAG_List(Compound)，空列表也必须保留 listElementType=10。
     nbt::Tag tag = makeTag("minecraft:banner");
-    nbt::Tag patterns;
-    patterns.type = 9;
-    patterns.listElementType = 10;
-    tag.compoundOrder.push_back("patterns");
-    tag.compound.emplace("patterns", std::move(patterns));
+    tag.put("patterns", nbt::Tag::makeList(10));
     // Batch 5：`banner` 是强类型 `BannerBlockEntity`。空的 `patterns` 列表在
     // `getPatterns()` 里就是「没有图层」，但**写盘时不再输出**——原版
     // `saveAdditional` 用 `if (!patterns.equals(EMPTY))` 门控，空列表不写。
@@ -375,17 +371,14 @@ void testKnownFieldsRoundTripLosslessly() {
 
     // 外部写入的 `color` 不再被吞掉，而是进 extraNbt 并原样回写。
     nbt::Tag withColor = makeTag("minecraft:bed");
-    nbt::Tag color;
-    color.type = 8;
-    color.text = "lime";
-    withColor.compoundOrder.push_back("color");
-    withColor.compound.emplace("color", std::move(color));
+    withColor.put("color", nbt::Tag::makeString("lime"));
     auto colored = blockEntityCast<BedBlockEntity>(
         loadBlockEntityFromNbt(withColor, bedState));
     assert(colored != nullptr && colored->extraNbt != nullptr);
-    assert(colored->extraNbt->get("color")->text == "lime");
+    assert(colored->extraNbt->get("color")->asStringView() == "lime");
     const nbt::Tag colorSaved = saveBlockEntityWithId(*colored);
-    assert(colorSaved.get("color") && colorSaved.get("color")->text == "lime");
+    assert(colorSaved.get("color") &&
+           colorSaved.get("color")->asStringView() == "lime");
   }
 }
 
@@ -496,7 +489,7 @@ void testLegacyTypesByteIdentical() {
         loadBlockEntityFromNbt(first, airState()));
     assert(loaded && loaded->outputSignal == 13);
     assert(nbtEqual(first, saveBlockEntityWithId(*loaded)));
-    assert(first.compoundOrder ==
+    assert(first.asCompound().keys() ==
            (std::vector<std::string>{"id", "x", "y", "z", "OutputSignal"}));
   }
   // 5b. Piston：5 个已知字段 + 复合 blockState 的完整往返。
@@ -513,10 +506,10 @@ void testLegacyTypesByteIdentical() {
     assert(loaded->progressO == 0.5f);
     assert(loaded->extending && !loaded->source);
     assert(nbtEqual(first, saveBlockEntityWithId(*loaded)));
-    assert(first.compoundOrder == (std::vector<std::string>{
-                                      "id", "x", "y", "z", "blockState",
-                                      "facing", "progress", "extending",
-                                      "source"}));
+    assert(first.asCompound().keys() ==
+           (std::vector<std::string>{"id", "x", "y", "z", "blockState",
+                                     "facing", "progress", "extending",
+                                     "source"}));
   }
   // 5c. 容器族：Items 的 Slot 顺序、空槽跳过、LootTable 短路都要保持。
   {
@@ -524,9 +517,9 @@ void testLegacyTypesByteIdentical() {
     chest.setItem(0, itemStack("minecraft:diamond", 3));
     chest.setItem(26, itemStack("minecraft:redstone", 17));
     const nbt::Tag first = saveBlockEntityWithId(chest);
-    assert(first.get("Items") && first.get("Items")->list.size() == 2);
-    assert(first.get("Items")->list[0].get("Slot")->number == 0);
-    assert(first.get("Items")->list[1].get("Slot")->number == 26);
+    assert(first.get("Items") && first.get("Items")->asList().size() == 2);
+    assert(first.get("Items")->asList()[0].get("Slot")->asNumber() == 0);
+    assert(first.get("Items")->asList()[1].get("Slot")->asNumber() == 26);
     auto loaded = blockEntityCast<ChestBlockEntity>(
         loadBlockEntityFromNbt(first, Blocks::CHEST.defaultState()));
     assert(loaded && loaded->getItem(0).id() == "minecraft:diamond");
@@ -539,7 +532,7 @@ void testLegacyTypesByteIdentical() {
     hopper.cooldownTime = 8;
     hopper.setItem(2, itemStack("minecraft:repeater", 5));
     const nbt::Tag first = saveBlockEntityWithId(hopper);
-    assert(first.get("TransferCooldown")->number == 8);
+    assert(first.get("TransferCooldown")->asNumber() == 8);
     auto loaded = blockEntityCast<HopperBlockEntity>(
         loadBlockEntityFromNbt(first, Blocks::HOPPER.defaultState()));
     assert(loaded && loaded->cooldownTime == 8);
@@ -555,7 +548,7 @@ void testLegacyTypesByteIdentical() {
     furnace.litTotalTime = 1600;
     furnace.recipesUsed["minecraft:iron_ingot_from_blasting_raw_iron"] = 3;
     const nbt::Tag first = saveBlockEntityWithId(furnace);
-    assert(first.get("id")->text == "minecraft:blast_furnace");
+    assert(first.get("id")->asStringView() == "minecraft:blast_furnace");
     auto loaded = blockEntityCast<AbstractFurnaceBlockEntity>(
         loadBlockEntityFromNbt(first, Blocks::BLAST_FURNACE.defaultState()));
     assert(loaded && loaded->cookingTimer == 75 &&
@@ -570,8 +563,8 @@ void testLegacyTypesByteIdentical() {
     stand.brewTime = 300;
     stand.fuel = 12;
     const nbt::Tag first = saveBlockEntityWithId(stand);
-    assert(first.get("BrewTime")->type == 2);
-    assert(first.get("Fuel")->type == 1);
+    assert(first.get("BrewTime")->type() == 2);
+    assert(first.get("Fuel")->type() == 1);
     auto loaded = blockEntityCast<BrewingStandBlockEntity>(
         loadBlockEntityFromNbt(first, Blocks::BREWING_STAND.defaultState()));
     assert(loaded && loaded->brewTime == 300 && loaded->fuel == 12);
@@ -582,19 +575,10 @@ void testLegacyTypesByteIdentical() {
 // 6. 未知 BE id 仍然被显式拒绝（既有行为，一个字节都不能变）。
 void testUnknownBlockEntityStillRejected() {
   // 6a. 真正未注册的 id 仍然走 UnknownBlockEntity 无损保留路径（不静默丢弃）。
-  nbt::Tag raw;
-  raw.type = 10;
-  nbt::Tag idTag;
-  idTag.type = 8;
-  idTag.text = "minecraft:not_a_real_block_entity";
-  raw.compoundOrder.push_back("id");
-  raw.compound.emplace("id", std::move(idTag));
+  nbt::Tag raw = nbt::Tag::makeCompound();
+  raw.put("id", nbt::Tag::makeString("minecraft:not_a_real_block_entity"));
   for (const char *coord : {"x", "y", "z"}) {
-    nbt::Tag t;
-    t.type = 3;
-    t.number = 1;
-    raw.compoundOrder.push_back(coord);
-    raw.compound.emplace(coord, std::move(t));
+    raw.put(coord, nbt::Tag::makeInt(1));
   }
   auto unknown = loadBlockEntityFromNbt(raw, airState());
   assert(unknown && unknown->type == BlockEntityType::Unknown);

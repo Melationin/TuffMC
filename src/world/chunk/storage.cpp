@@ -84,7 +84,7 @@ uint32_t be32(const uint8_t *p) {
 }
 const Tag &required(const Tag &t, const char *name, int type) {
   auto p = t.get(name);
-  if (!p || p->type != type)
+  if (!p || p->type() != type)
     throw nbt::Error(std::string("missing or invalid ") + name);
   return *p;
 }
@@ -93,32 +93,33 @@ int chunkCoord(int x) {
   return q - (x % 16 < 0);
 }
 int integer(const Tag &t, const char *n) {
-  return static_cast<int>(required(t, n, 3).number);
+  return static_cast<int>(required(t, n, 3).asNumber());
 }
 BlockState state(const Tag &t) {
-  const std::string name = required(t, "Name", 8).text;
+  const std::string name = required(t, "Name", 8).asString();
   std::map<std::string, std::string> properties;
   if (auto p = t.get("Properties")) {
-    if (p->type != 10)
+    if (!p->isCompound())
       throw nbt::Error("invalid block properties");
-    for (auto &[k, v] : p->compound) {
-      if (v.type != 8)
+    for (const auto &[k, v] : p->asCompound()) {
+      if (!v.isString())
         throw nbt::Error("invalid block property");
-      properties[k] = v.text;
+      properties.emplace(k, v.asStringView());
     }
   }
   return BlockState(name, std::move(properties));
 }
 double real(const Tag &t) {
-  if (t.type != 5 && t.type != 6)
+  if (!t.isFloat() && !t.isDouble())
     throw nbt::Error("invalid real number");
-  return t.real;
+  return t.asReal();
 }
 Vec3 vec3(const Tag &t, const char *name) {
   auto list = t.get(name);
-  if (!list || list->type != 9 || list->list.size() != 3)
+  if (!list || !list->isList() || list->asList().size() != 3)
     throw nbt::Error(std::string("invalid or missing ") + name);
-  return {real(list->list[0]), real(list->list[1]), real(list->list[2])};
+  const auto &elts = list->asList();
+  return {real(elts[0]), real(elts[1]), real(elts[2])};
 }
 Vec3 entityPosition(const Tag &tag) {
   auto pos = vec3(tag, "Pos");
@@ -140,57 +141,58 @@ int shortOr(const Tag &t, const char *name, int fallback) {
   auto value = t.get(name);
   if (!value)
     return fallback;
-  if (value->type != 2)
+  if (!value->isShort())
     throw nbt::Error(std::string("invalid ") + name);
-  return static_cast<int>(static_cast<std::int16_t>(value->number));
+  return static_cast<int>(static_cast<std::int16_t>(value->asNumber()));
 }
 int intOr(const Tag &t, const char *name, int fallback) {
   auto value = t.get(name);
   if (!value)
     return fallback;
-  if (value->type != 3)
+  if (!value->isInt())
     throw nbt::Error(std::string("invalid ") + name);
-  return static_cast<int>(value->number);
+  return static_cast<int>(value->asNumber());
 }
 bool boolOr(const Tag &t, const char *name, bool fallback) {
   auto value = t.get(name);
   if (!value)
     return fallback;
-  if (value->type != 1)
+  if (!value->isByte())
     throw nbt::Error(std::string("invalid ") + name);
-  return value->number != 0;
+  return value->asNumber() != 0;
 }
 float floatOr(const Tag &t, const char *name, float fallback) {
   auto value = t.get(name);
   if (!value)
     return fallback;
-  if (value->type != 5)
+  if (!value->isFloat())
     throw nbt::Error(std::string("invalid ") + name);
-  return static_cast<float>(value->real);
+  return static_cast<float>(value->asReal());
 }
 ItemStack itemStackTag(const Tag &t) {
   auto id = t.get("id");
-  if (!id || id->type != 8)
+  if (!id || !id->isString())
     throw nbt::Error("invalid item id");
   int count = 1;
   if (auto countTag = t.get("count")) {
-    if (countTag->type != 3 && countTag->type != 1)
+    if (!countTag->isInt() && !countTag->isByte())
       throw nbt::Error("invalid item count");
-    count = static_cast<int>(countTag->number);
+    count = static_cast<int>(countTag->asNumber());
   } else if (auto legacyCount = t.get("Count")) {
-    if (legacyCount->type != 1)
+    if (!legacyCount->isByte())
       throw nbt::Error("invalid item Count");
-    count = static_cast<int>(legacyCount->number);
+    count = static_cast<int>(legacyCount->asNumber());
   }
-  return itemStack(id->text, count);
+  return itemStack(id->asString(), count);
 }
 void applyRotation(Entity &entity, const Tag &tag) {
   entity.yaw = entity.pitch = 0;
   if (auto rotation = tag.get("Rotation"); rotation) {
-    if (rotation->type != 9 || rotation->list.size() != 2)
+    if (!rotation->isList() || rotation->asList().size() != 2)
       throw nbt::Error("invalid entity rotation");
-    entity.yaw = static_cast<float>(real(rotation->list[0]));
-    entity.pitch = static_cast<float>(real(rotation->list[1]));
+    const auto &rot = rotation->asList();
+    entity.yaw = static_cast<float>(real(rot[0]));
+    entity.pitch = static_cast<float>(real(rot[1]));
   }
   if (!std::isfinite(entity.yaw) || !std::isfinite(entity.pitch))
     throw nbt::Error("invalid entity rotation");
@@ -211,10 +213,10 @@ void applyRotation(Entity &entity, const Tag &tag) {
   entity.setOldPosAndRot();
 }
 void appendEntities(std::vector<nbt::Tag> &out, const Tag &list) {
-  if (list.type != 9)
+  if (!list.isList())
     throw nbt::Error("invalid entities");
-  for (const auto &entity : list.list) {
-    if (entity.type != 10)
+  for (const auto &entity : list.asList()) {
+    if (!entity.isCompound())
       throw nbt::Error("invalid entity");
     out.push_back(entity);
   }
@@ -241,7 +243,7 @@ void decodeAnvilChunk(AnvilChunkSink &sink, const Tag &root, int cx, int cz) {
     throw nbt::Error("chunk coordinates do not match region location");
   if (integer(root, "DataVersion") != 4786)
     throw nbt::Error("unsupported chunk DataVersion (expected 26.1: 4786)");
-  auto status = required(root, "Status", 8).text;
+  auto status = required(root, "Status", 8).asString();
   if (status != "minecraft:full" && status != "full") {
     if (sink.skipNonFullChunks) {
       ++sink.skippedNonFullChunks;
@@ -253,28 +255,29 @@ void decodeAnvilChunk(AnvilChunkSink &sink, const Tag &root, int cx, int cz) {
   if (sink.onChunkStart)
     sink.onChunkStart(cx, cz);
   const auto *lightOnTag = root.get("isLightOn");
-  const bool isLightOn = lightOnTag && lightOnTag->type == 1 && lightOnTag->number != 0;
+  const bool isLightOn = lightOnTag && lightOnTag->isByte() && lightOnTag->asNumber() != 0;
   PersistedChunkLight persistedLight;
   persistedLight.isLightOn = isLightOn;
   std::array<std::uint16_t, 4096> indices{};
   if (auto sections = root.get("sections")) {
-    if (sections->type != 9)
+    if (!sections->isList())
       throw nbt::Error("invalid sections");
-    for (auto &sec : sections->list) {
-      if (sec.type != 10)
+    for (auto &sec : sections->asList()) {
+      if (!sec.isCompound())
         throw nbt::Error("invalid section");
-      auto sy = required(sec, "Y", 1).number;
+      auto sy = required(sec, "Y", 1).asNumber();
       if (isLightOn) {
         auto readNibble = [&](const char *key)
             -> std::optional<std::array<std::uint8_t, 2048>> {
           const Tag *t = sec.get(key);
           if (!t)
             return std::nullopt;
-          if (t->type != 7 || t->bytes.size() != 2048)
+          if (!t->isByteArray() || t->asBytes().size() != 2048)
             throw nbt::Error(std::string("invalid ") + key + " nibble array");
+          const auto &src = t->asBytes();
           std::array<std::uint8_t, 2048> arr{};
           for (std::size_t i = 0; i < 2048; ++i)
-            arr[i] = static_cast<std::uint8_t>(t->bytes[i]);
+            arr[i] = static_cast<std::uint8_t>(src[i]);
           return arr;
         };
         auto bl = readNibble("BlockLight");
@@ -290,15 +293,15 @@ void decodeAnvilChunk(AnvilChunkSink &sink, const Tag &root, int cx, int cz) {
       auto bs = sec.get("block_states");
       if (!bs)
         continue;
-      if (bs->type != 10)
+      if (!bs->isCompound())
         throw nbt::Error("invalid block_states");
-      auto &pal = required(*bs, "palette", 9).list;
+      const auto &pal = required(*bs, "palette", 9).asList();
       if (pal.empty() || pal.size() > 4096)
         throw nbt::Error("invalid block palette");
       std::vector<BlockState> states;
       states.reserve(pal.size());
-      for (auto &e : pal) {
-        if (e.type != 10)
+      for (const auto &e : pal) {
+        if (!e.isCompound())
           throw nbt::Error("invalid palette entry");
         states.push_back(state(e));
       }
@@ -306,16 +309,17 @@ void decodeAnvilChunk(AnvilChunkSink &sink, const Tag &root, int cx, int cz) {
                                        static_cast<unsigned>(pal.size() - 1))));
       unsigned per = 64 / bits;
       const Tag *data = bs->get("data");
-      if (pal.size() > 1 && (!data || data->type != 12 ||
-                             data->longs.size() != (4096 + per - 1) / per))
+      if (pal.size() > 1 && (!data || !data->isLongArray() ||
+                             data->asLongs().size() != (4096 + per - 1) / per))
         throw nbt::Error("invalid block state data length");
-      if (pal.size() == 1 && data && (data->type != 12 || !data->longs.empty()))
+      if (pal.size() == 1 && data && (!data->isLongArray() || !data->asLongs().empty()))
         throw nbt::Error("unexpected single palette data");
       if (pal.size() > 1) {
+        const auto &longs = data->asLongs();
         const std::uint64_t mask = (std::uint64_t(1) << bits) - 1;
         for (int i = 0; i < 4096; i++) {
           const unsigned index =
-              (static_cast<uint64_t>(data->longs[i / per]) >>
+              (static_cast<uint64_t>(longs[i / per]) >>
                ((i % per) * bits)) &
               mask;
           if (index >= states.size())
@@ -332,20 +336,20 @@ void decodeAnvilChunk(AnvilChunkSink &sink, const Tag &root, int cx, int cz) {
     sink.onPersistedLight(cx, cz, std::move(persistedLight));
   if (sink.onStructures) {
     if (const Tag *structures = root.get("structures");
-        structures && structures->type == 10) {
+        structures && structures->isCompound()) {
       sink.onStructures(cx, cz, *structures);
     }
   }
   for (auto [name, fluid] :
        {std::pair{"block_ticks", false}, std::pair{"fluid_ticks", true}})
     if (auto ts = root.get(name)) {
-      if (ts->type != 9)
+      if (!ts->isList())
         throw nbt::Error("invalid ticks");
-      for (auto &t : ts->list) {
-        if (t.type != 10)
+      for (const auto &t : ts->asList()) {
+        if (!t.isCompound())
           throw nbt::Error("invalid tick");
         SavedTickData v{{integer(t, "x"), integer(t, "y"), integer(t, "z")},
-                        required(t, "i", 8).text,
+                        required(t, "i", 8).asString(),
                         integer(t, "t"),
                         integer(t, "p"),
                         fluid};
@@ -354,10 +358,10 @@ void decodeAnvilChunk(AnvilChunkSink &sink, const Tag &root, int cx, int cz) {
       }
     }
   if (auto es = root.get("block_entities")) {
-    if (es->type != 9)
+    if (!es->isList())
       throw nbt::Error("invalid block entities");
-    for (auto &e : es->list) {
-      if (e.type != 10)
+    for (const auto &e : es->asList()) {
+      if (!e.isCompound())
         throw nbt::Error("invalid block entity");
       sink.blockEntities.push_back(e);
     }
@@ -369,16 +373,18 @@ void decodeAnvilChunk(AnvilChunkSink &sink, const Tag &root, int cx, int cz) {
   else if (auto alias = root.get("Entities"))
     appendEntities(sink.entities, *alias);
 }
-bool isSimpleEntity(const std::string &id) {
-  auto name = id.find(':') == std::string::npos ? "minecraft:" + id : id;
-  return name == "minecraft:item" || name == "minecraft:tnt" ||
-         name == "minecraft:falling_block" || name == "minecraft:minecart";
+bool isSimpleEntity(std::string_view id) {
+  return id == "minecraft:item" || id == "item" ||
+         id == "minecraft:tnt" || id == "tnt" ||
+         id == "minecraft:falling_block" || id == "falling_block" ||
+         id == "minecraft:minecart" || id == "minecart";
 }
 void importEntity(World &world, const Tag &tag) {
   auto id = tag.get("id");
-  if (!id || id->type != 8)
+  if (!id || !id->isString())
     throw nbt::Error("invalid entity id");
-  if (!isSimpleEntity(id->text))
+  const std::string_view idView = id->asStringView();
+  if (!isSimpleEntity(idView))
     // TODO: import the remaining registered entity types (living entities,
     // boats, TNT minecarts, projectiles). They stay in LoadedWorld for
     // reporting and are not converted to entities.
@@ -387,11 +393,11 @@ void importEntity(World &world, const Tag &tag) {
   if (!world.isChunkLoaded(chunkCoord(static_cast<int>(std::floor(pos.x))),
                             chunkCoord(static_cast<int>(std::floor(pos.z)))))
     return; // Entity records never create/load terrain chunks.
-  if (id->text == "minecraft:item" || id->text == "item") {
+  if (idView == "minecraft:item" || idView == "item") {
     auto itemTag = tag.get("Item");
     ItemStack stack;
     if (itemTag) {
-      if (itemTag->type != 10)
+      if (!itemTag->isCompound())
         throw nbt::Error("invalid item entity stack");
       stack = itemStackTag(*itemTag);
     }
@@ -399,29 +405,32 @@ void importEntity(World &world, const Tag &tag) {
       return;
     auto entity = std::make_shared<ItemEntity>(world, pos, stack);
     if (auto uuid = tag.get("UUID");
-        uuid && uuid->type == 11 && uuid->ints.size() == 4)
-      entity->uuid = {uuid->ints[0], uuid->ints[1], uuid->ints[2],
-                      uuid->ints[3]};
+        uuid && uuid->isIntArray() && uuid->asInts().size() == 4) {
+      const auto &u = uuid->asInts();
+      entity->uuid = {u[0], u[1], u[2], u[3]};
+    }
     entity->age = shortOr(tag, "Age", 0);
     entity->pickupDelay = shortOr(tag, "PickupDelay", 0);
     entity->health = shortOr(tag, "Health", 5);
     if (auto th = tag.get("Thrower");
-        th && th->type == 11 && th->ints.size() == 4)
-      entity->thrower = std::array<std::int32_t, 4>{
-          th->ints[0], th->ints[1], th->ints[2], th->ints[3]};
+        th && th->isIntArray() && th->asInts().size() == 4) {
+      const auto &v = th->asInts();
+      entity->thrower = std::array<std::int32_t, 4>{v[0], v[1], v[2], v[3]};
+    }
     if (auto ow = tag.get("Owner");
-        ow && ow->type == 11 && ow->ints.size() == 4)
-      entity->owner = std::array<std::int32_t, 4>{
-          ow->ints[0], ow->ints[1], ow->ints[2], ow->ints[3]};
+        ow && ow->isIntArray() && ow->asInts().size() == 4) {
+      const auto &v = ow->asInts();
+      entity->owner = std::array<std::int32_t, 4>{v[0], v[1], v[2], v[3]};
+    }
     applyRotation(*entity, tag);
     world.addEntity(entity);
     return;
   }
-  if (id->text == "minecraft:tnt" || id->text == "tnt") {
+  if (idView == "minecraft:tnt" || idView == "tnt") {
     auto entity = std::make_shared<PrimedTnt>(world, pos);
     entity->fuse = shortOr(tag, "fuse", 80);
     if (auto block = tag.get("block_state")) {
-      if (block->type != 10)
+      if (!block->isCompound())
         throw nbt::Error("invalid tnt block_state");
       entity->blockState = state(*block);
     }
@@ -431,10 +440,10 @@ void importEntity(World &world, const Tag &tag) {
     world.addEntity(entity);
     return;
   }
-  if (id->text == "minecraft:falling_block" ||
-      id->text == "falling_block") {
+  if (idView == "minecraft:falling_block" ||
+      idView == "falling_block") {
     auto block = tag.get("BlockState");
-    if (!block || block->type != 10)
+    if (!block || !block->isCompound())
       throw nbt::Error("invalid falling_block BlockState");
     auto entity =
         std::make_shared<FallingBlockEntity>(world, pos, state(*block));
@@ -448,7 +457,7 @@ void importEntity(World &world, const Tag &tag) {
     world.addEntity(entity);
     return;
   }
-  if (id->text == "minecraft:minecart" || id->text == "minecart") {
+  if (idView == "minecraft:minecart" || idView == "minecart") {
     auto entity = std::make_shared<Minecart>(world, pos);
     entity->flipped = boolOr(tag, "FlippedRotation", false);
     // AbstractMinecart reads/writes firstTick directly as HasTicked despite
@@ -548,27 +557,17 @@ constexpr std::array<const char *, 2> kClockNames = {
 nbt::RootTag emptyWorldClockDocument() {
   nbt::RootTag root;
   root.name.clear();
-  root.value.type = 10;
-  nbt::Tag version;
-  version.type = 3;
-  version.number = 4786;
-  root.value.compound["DataVersion"] = version;
-  root.value.compoundOrder.push_back("DataVersion");
-  nbt::Tag data;
-  data.type = 10;
-  root.value.compound["data"] = std::move(data);
-  root.value.compoundOrder.push_back("data");
+  root.value = Tag::makeCompound();
+  root.value.put("DataVersion", Tag::makeInt(4786));
+  root.value.put("data", Tag::makeCompound());
   return root;
 }
-void eraseCompoundField(nbt::Tag &compound, const std::string &name) {
-  compound.compound.erase(name);
-  std::erase(compound.compoundOrder, name);
+void eraseCompoundField(nbt::Tag &compound, std::string_view name) {
+  compound.erase(name);
 }
-void setCompoundField(nbt::Tag &compound, const std::string &name,
+void setCompoundField(nbt::Tag &compound, std::string name,
                       nbt::Tag value) {
-  if (!compound.compound.contains(name))
-    compound.compoundOrder.push_back(name);
-  compound.compound[name] = std::move(value);
+  compound.put(std::move(name), std::move(value));
 }
 std::int64_t wrappingClockAdd(std::int64_t value, int increment) {
   return static_cast<std::int64_t>(
@@ -593,32 +592,32 @@ void WorldClocks::loadFromDocument(const nbt::RootTag &root) {
     const nbt::Tag *clock = data.get(kClockNames[i]);
     if (!clock)
       continue;
-    if (clock->type != 10)
+    if (!clock->isCompound())
       throw nbt::Error(std::string("invalid world clock ") + kClockNames[i]);
     WorldClockState state;
-    state.totalTicks = required(*clock, "total_ticks", 4).number;
+    state.totalTicks = required(*clock, "total_ticks", 4).asNumber();
     if (const nbt::Tag *partial = clock->get("partial_tick")) {
-      if (partial->type != 5)
+      if (!partial->isFloat())
         throw nbt::Error(std::string("invalid partial_tick for ") +
                          kClockNames[i]);
-      state.partialTick = static_cast<float>(partial->real);
+      state.partialTick = static_cast<float>(partial->asReal());
       if (!std::isfinite(state.partialTick))
         throw nbt::Error(std::string("non-finite partial_tick for ") +
                          kClockNames[i]);
     }
     if (const nbt::Tag *rate = clock->get("rate")) {
-      if (rate->type != 5)
+      if (!rate->isFloat())
         throw nbt::Error(std::string("invalid rate for ") + kClockNames[i]);
-      state.rate = static_cast<float>(rate->real);
+      state.rate = static_cast<float>(rate->asReal());
       if (!std::isfinite(state.rate) || state.rate <= 0.0f)
         throw nbt::Error(std::string("non-positive rate for ") +
                          kClockNames[i]);
     }
     if (const nbt::Tag *paused = clock->get("paused")) {
-      if (paused->type != 1 ||
-          (paused->number != 0 && paused->number != 1))
+      if (!paused->isByte() ||
+          (paused->asNumber() != 0 && paused->asNumber() != 1))
         throw nbt::Error(std::string("invalid paused for ") + kClockNames[i]);
-      state.paused = paused->number != 0;
+      state.paused = paused->asNumber() != 0;
     }
     states_[i] = state;
   }
@@ -679,41 +678,27 @@ void WorldClocks::saveToDocument(nbt::RootTag &document) const {
   for (std::size_t i = 0; i < kClockNames.size(); ++i) {
     nbt::Tag *clock = data.get(kClockNames[i]);
     if (!clock) {
-      nbt::Tag created;
-      created.type = 10;
-      setCompoundField(data, kClockNames[i], std::move(created));
+      setCompoundField(data, kClockNames[i], Tag::makeCompound());
       clock = data.get(kClockNames[i]);
     }
-    if (clock->type != 10)
+    if (!clock->isCompound())
       throw nbt::Error(std::string("invalid world clock ") + kClockNames[i]);
     const WorldClockState &state = states_[i];
-    nbt::Tag total;
-    total.type = 4;
-    total.number = state.totalTicks;
-    setCompoundField(*clock, "total_ticks", std::move(total));
+    setCompoundField(*clock, "total_ticks", Tag::makeLong(state.totalTicks));
     if (state.partialTick == 0.0f) {
       eraseCompoundField(*clock, "partial_tick");
     } else {
-      nbt::Tag partial;
-      partial.type = 5;
-      partial.real = static_cast<double>(state.partialTick);
-      setCompoundField(*clock, "partial_tick", std::move(partial));
+      setCompoundField(*clock, "partial_tick", Tag::makeFloat(state.partialTick));
     }
     if (state.rate == 1.0f) {
       eraseCompoundField(*clock, "rate");
     } else {
-      nbt::Tag rate;
-      rate.type = 5;
-      rate.real = static_cast<double>(state.rate);
-      setCompoundField(*clock, "rate", std::move(rate));
+      setCompoundField(*clock, "rate", Tag::makeFloat(state.rate));
     }
     if (!state.paused) {
       eraseCompoundField(*clock, "paused");
     } else {
-      nbt::Tag paused;
-      paused.type = 1;
-      paused.number = 1;
-      setCompoundField(*clock, "paused", std::move(paused));
+      setCompoundField(*clock, "paused", Tag::makeByte(1));
     }
   }
 }
@@ -725,16 +710,16 @@ bool readOptionalBoolTag(const Tag &compound, const char *key,
   const Tag *tag = compound.get(key);
   if (!tag)
     return defaultValue;
-  if (tag->type != 1 || (tag->number != 0 && tag->number != 1))
+  if (!tag->isByte() || (tag->asNumber() != 0 && tag->asNumber() != 1))
     throw nbt::Error(std::string("invalid boolean tag ") + key);
-  return tag->number != 0;
+  return tag->asNumber() != 0;
 }
 
 bool readRequiredBoolTag(const Tag &compound, const char *key) {
   const Tag &tag = required(compound, key, 1);
-  if (tag.number != 0 && tag.number != 1)
+  if (tag.asNumber() != 0 && tag.asNumber() != 1)
     throw nbt::Error(std::string("invalid boolean tag ") + key);
-  return tag.number != 0;
+  return tag.asNumber() != 0;
 }
 
 DimensionTypeSpec parseDimensionTypeCompound(const Tag &tag,
@@ -758,9 +743,9 @@ DimensionTypeSpec parseDimensionTypeCompound(const Tag &tag,
   spec.height = integer(tag, "height");
   spec.logicalHeight = integer(tag, "logical_height");
   if (const Tag *infiniburn = tag.get("infiniburn")) {
-    if (infiniburn->type != 8)
+    if (!infiniburn->isString())
       throw nbt::Error("invalid infiniburn");
-    std::string_view rawTag = infiniburn->text;
+    std::string_view rawTag = infiniburn->asStringView();
     if (rawTag.starts_with('#'))
       rawTag.remove_prefix(1);
     try {
@@ -774,16 +759,16 @@ DimensionTypeSpec parseDimensionTypeCompound(const Tag &tag,
   else
     throw nbt::Error("missing or invalid ambient_light");
   if (const Tag *clock = tag.get("default_clock")) {
-    if (clock->type != 8)
+    if (!clock->isString())
       throw nbt::Error("invalid default_clock");
     try {
-      spec.defaultClock = normalizeDimensionId(clock->text);
+      spec.defaultClock = normalizeDimensionId(clock->asStringView());
     } catch (const std::invalid_argument &e) {
       throw nbt::Error(e.what());
     }
   }
   if (const Tag *attrs = tag.get("attributes")) {
-    if (attrs->type != 10)
+    if (!attrs->isCompound())
       throw nbt::Error("invalid dimension attributes");
     const auto readAttrBool = [&](const char *namespaced, const char *bare,
                                   bool &out) {
@@ -814,11 +799,11 @@ DimensionTypeSpec parseDimensionTypeCompound(const Tag &tag,
 
 std::vector<DimensionStem>
 parseDimensionsCompound(const Tag &dimensionsTag) {
-  if (dimensionsTag.type != 10)
+  if (!dimensionsTag.isCompound())
     throw nbt::Error("invalid dimensions compound");
   std::vector<DimensionStem> out;
-  for (const auto &[rawKey, stemTag] : dimensionsTag.compound) {
-    if (stemTag.type != 10)
+  for (const auto &[rawKey, stemTag] : dimensionsTag.asCompound()) {
+    if (!stemTag.isCompound())
       throw nbt::Error("invalid dimension entry " + rawKey);
     std::string dimId;
     try {
@@ -831,9 +816,9 @@ parseDimensionsCompound(const Tag &dimensionsTag) {
       throw nbt::Error("missing dimension type for " + dimId);
     DimensionStem stem;
     stem.id = dimId;
-    if (typeTag->type == 8) {
+    if (typeTag->isString()) {
       try {
-        stem.typeId = normalizeDimensionId(typeTag->text);
+        stem.typeId = normalizeDimensionId(typeTag->asStringView());
       } catch (const std::invalid_argument &e) {
         throw nbt::Error(e.what());
       }
@@ -841,7 +826,7 @@ parseDimensionsCompound(const Tag &dimensionsTag) {
       if (!builtin)
         throw nbt::Error("unsupported builtin dimension type " + stem.typeId);
       stem.type = *builtin;
-    } else if (typeTag->type == 10) {
+    } else if (typeTag->isCompound()) {
       stem.typeId = dimId;
       stem.type = parseDimensionTypeCompound(*typeTag, dimId);
     } else {
@@ -900,14 +885,14 @@ bool readLegacyRuleBool(const Tag &rules,
     const Tag *tag = rules.get(name);
     if (!tag)
       continue;
-    if (tag->type == 8) {
-      value = tag->text == "true";
+    if (tag->isString()) {
+      value = tag->asStringView() == "true";
       return true;
     }
-    if (tag->type == 1) {
-      if (tag->number != 0 && tag->number != 1)
+    if (tag->isByte()) {
+      if (tag->asNumber() != 0 && tag->asNumber() != 1)
         throw nbt::Error(std::string("invalid legacy game rule ") + name);
-      value = tag->number != 0;
+      value = tag->asNumber() != 0;
       return true;
     }
     throw nbt::Error(std::string("invalid legacy game rule ") + name);
@@ -922,15 +907,15 @@ bool readLegacyRuleInt(const Tag &rules,
     const Tag *tag = rules.get(name);
     if (!tag)
       continue;
-    if (tag->type == 3) {
-      value = std::max(minValue, static_cast<int>(tag->number));
+    if (tag->isInt()) {
+      value = std::max(minValue, static_cast<int>(tag->asNumber()));
       return true;
     }
-    if (tag->type == 8) {
+    if (tag->isString()) {
       // `GameRuleRegistryFix.convertInteger` 的等价实现：旧存档把整数规则也存成字符串。
       // 解析失败视为存档畸形并报错（原版会保留旧字符串，导致随后 `Codec.INT` 解码失败）。
       try {
-        value = std::max(minValue, std::stoi(tag->text));
+        value = std::max(minValue, std::stoi(tag->asString()));
       } catch (const std::exception &) {
         throw nbt::Error(std::string("invalid legacy game rule ") + name);
       }
@@ -950,13 +935,13 @@ std::filesystem::path gameRulesPath(const std::filesystem::path &worldDir) {
 WorldGameRules loadWorldGameRulesFromLevel(const nbt::RootTag &levelRoot) {
   WorldGameRules result;
   const Tag *data = levelRoot.value.get("Data");
-  if (!data || data->type != 10)
+  if (!data || !data->isCompound())
     return result;
   // 26.1 filefix 之后的内联键是 `game_rules`（键名已命名空间化）；filefix 之前是 `GameRules`。
   const Tag *rules = data->get("game_rules");
-  if (!rules || rules->type != 10)
+  if (!rules || !rules->isCompound())
     rules = data->get("GameRules");
-  if (!rules || rules->type != 10)
+  if (!rules || !rules->isCompound())
     return result;
   (void)readLegacyRuleBool(*rules, {"minecraft:advance_time", "doDaylightCycle"},
                            result.advanceTime);
@@ -1045,19 +1030,19 @@ WorldGameRules loadWorldGameRules(const std::filesystem::path &path) {
     const Tag *tag = data.get(name);
     if (!tag)
       return;
-    if (tag->type != 1 || (tag->number != 0 && tag->number != 1))
+    if (!tag->isByte() || (tag->asNumber() != 0 && tag->asNumber() != 1))
       throw nbt::Error(std::string("invalid game rule ") + name);
-    value = tag->number != 0;
+    value = tag->asNumber() != 0;
   };
   readBool("minecraft:advance_time", result.advanceTime);
   readBool("minecraft:advance_weather", result.advanceWeather);
   if (const Tag *snowHeight =
           data.get("minecraft:max_snow_accumulation_height")) {
-    if (snowHeight->type != 3 || snowHeight->number < 0 ||
-        snowHeight->number > 8)
+    if (!snowHeight->isInt() || snowHeight->asNumber() < 0 ||
+        snowHeight->asNumber() > 8)
       throw nbt::Error(
           "invalid game rule minecraft:max_snow_accumulation_height");
-    result.maxSnowAccumulationHeight = static_cast<int>(snowHeight->number);
+    result.maxSnowAccumulationHeight = static_cast<int>(snowHeight->asNumber());
   }
   readBool("minecraft:tnt_explodes", result.tntExplodes);
   readBool("minecraft:water_source_conversion",
@@ -1073,25 +1058,25 @@ WorldGameRules loadWorldGameRules(const std::filesystem::path &path) {
   readBool("minecraft:keep_inventory", result.keepInventory);
   readBool("minecraft:global_sound_events", result.globalSoundEvents);
   if (const Tag *tickSpeed = data.get("minecraft:random_tick_speed")) {
-    if (tickSpeed->type != 3 || tickSpeed->number < 0)
+    if (!tickSpeed->isInt() || tickSpeed->asNumber() < 0)
       throw nbt::Error("invalid game rule minecraft:random_tick_speed");
-    result.randomTickSpeed = static_cast<int>(tickSpeed->number);
+    result.randomTickSpeed = static_cast<int>(tickSpeed->asNumber());
   }
   if (const Tag *portalDefaultDelay =
           data.get("minecraft:players_nether_portal_default_delay")) {
-    if (portalDefaultDelay->type != 3 || portalDefaultDelay->number < 0)
+    if (!portalDefaultDelay->isInt() || portalDefaultDelay->asNumber() < 0)
       throw nbt::Error(
           "invalid game rule minecraft:players_nether_portal_default_delay");
     result.playersNetherPortalDefaultDelay =
-        static_cast<int>(portalDefaultDelay->number);
+        static_cast<int>(portalDefaultDelay->asNumber());
   }
   if (const Tag *portalCreativeDelay =
           data.get("minecraft:players_nether_portal_creative_delay")) {
-    if (portalCreativeDelay->type != 3 || portalCreativeDelay->number < 0)
+    if (!portalCreativeDelay->isInt() || portalCreativeDelay->asNumber() < 0)
       throw nbt::Error(
           "invalid game rule minecraft:players_nether_portal_creative_delay");
     result.playersNetherPortalCreativeDelay =
-        static_cast<int>(portalCreativeDelay->number);
+        static_cast<int>(portalCreativeDelay->asNumber());
   }
   return result;
 }
@@ -1105,52 +1090,53 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
   auto &dataTag = const_cast<Tag &>(required(data, "Data", 10));
   if (integer(dataTag, "DataVersion") != 4786)
     throw nbt::Error("unsupported world DataVersion (expected 26.1: 4786)");
-  result.gameTime = required(dataTag, "Time", 4).number;
+  result.gameTime = required(dataTag, "Time", 4).asNumber();
   if (const Tag *ds = dataTag.get("difficulty_settings");
-      ds && ds->type == 10) {
-    if (const Tag *diff = ds->get("difficulty"); diff && diff->type == 8) {
-      if (diff->text == "peaceful")
+      ds && ds->isCompound()) {
+    if (const Tag *diff = ds->get("difficulty"); diff && diff->isString()) {
+      const auto diffView = diff->asStringView();
+      if (diffView == "peaceful")
         result.difficulty = Difficulty::Peaceful;
-      else if (diff->text == "easy")
+      else if (diffView == "easy")
         result.difficulty = Difficulty::Easy;
-      else if (diff->text == "hard")
+      else if (diffView == "hard")
         result.difficulty = Difficulty::Hard;
       else
         result.difficulty = Difficulty::Normal;
     }
-    if (const Tag *locked = ds->get("locked"); locked && locked->type == 1)
-      result.difficultyLocked = locked->number != 0;
+    if (const Tag *locked = ds->get("locked"); locked && locked->isByte())
+      result.difficultyLocked = locked->asNumber() != 0;
   } else if (const Tag *legacyDiff = dataTag.get("Difficulty");
-             legacyDiff && legacyDiff->type >= 1 && legacyDiff->type <= 3) {
-    const int id = std::clamp<int>(static_cast<int>(legacyDiff->number), 0, 3);
+             legacyDiff && legacyDiff->type() >= 1 && legacyDiff->type() <= 3) {
+    const int id = std::clamp<int>(static_cast<int>(legacyDiff->asNumber()), 0, 3);
     result.difficulty = static_cast<Difficulty>(id);
     if (const Tag *locked = dataTag.get("DifficultyLocked");
-        locked && locked->type == 1)
-      result.difficultyLocked = locked->number != 0;
+        locked && locked->isByte())
+      result.difficultyLocked = locked->asNumber() != 0;
   }
   if (const Tag *spawnTag = dataTag.get("spawn");
-      spawnTag && spawnTag->type == 10) {
+      spawnTag && spawnTag->isCompound()) {
     if (const Tag *posTag = spawnTag->get("pos");
-        posTag && posTag->type == 11 && posTag->ints.size() == 3) {
-      result.spawnPos =
-          Pos{posTag->ints[0], posTag->ints[1], posTag->ints[2]};
+        posTag && posTag->isIntArray() && posTag->asInts().size() == 3) {
+      const auto &p = posTag->asInts();
+      result.spawnPos = Pos{p[0], p[1], p[2]};
     }
     if (const Tag *dimTag = spawnTag->get("dimension");
-        dimTag && dimTag->type == 8 && !dimTag->text.empty()) {
-      result.spawnDimension = normalizeDimensionId(dimTag->text);
+        dimTag && dimTag->isString() && !dimTag->asStringView().empty()) {
+      result.spawnDimension = normalizeDimensionId(dimTag->asStringView());
     }
   } else {
     const Tag *sx = dataTag.get("SpawnX");
     const Tag *sy = dataTag.get("SpawnY");
     const Tag *sz = dataTag.get("SpawnZ");
-    if (sx && sy && sz && sx->type == 3 && sy->type == 3 && sz->type == 3) {
-      result.spawnPos = Pos{static_cast<int>(sx->number),
-                            static_cast<int>(sy->number),
-                            static_cast<int>(sz->number)};
+    if (sx && sy && sz && sx->isInt() && sy->isInt() && sz->isInt()) {
+      result.spawnPos = Pos{static_cast<int>(sx->asNumber()),
+                            static_cast<int>(sy->asNumber()),
+                            static_cast<int>(sz->asNumber())};
     }
     if (const Tag *dimTag = dataTag.get("SpawnDimension");
-        dimTag && dimTag->type == 8 && !dimTag->text.empty()) {
-      result.spawnDimension = normalizeDimensionId(dimTag->text);
+        dimTag && dimTag->isString() && !dimTag->asStringView().empty()) {
+      result.spawnDimension = normalizeDimensionId(dimTag->asStringView());
     }
   }
   const auto settingsPath =
@@ -1161,11 +1147,11 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
       throw nbt::Error(
           "unsupported world generation DataVersion (expected 26.1: 4786)");
     const Tag &settingsData = required(settings, "data", 10);
-    result.seed = required(settingsData, "seed", 4).number;
+    result.seed = required(settingsData, "seed", 4).asNumber();
     if (const Tag *dims = settingsData.get("dimensions"))
       result.dimensions = parseDimensionsCompound(*dims);
   } else if (auto settings = dataTag.get("WorldGenSettings")) {
-    result.seed = required(*settings, "seed", 4).number;
+    result.seed = required(*settings, "seed", 4).asNumber();
     if (const Tag *dims = settings->get("dimensions"))
       result.dimensions = parseDimensionsCompound(*dims);
   }
@@ -1205,37 +1191,37 @@ WorldDataPackSelection selectWorldDataPacks(const std::filesystem::path &worldDi
                                             const nbt::RootTag &levelRoot) {
   WorldDataPackSelection result;
   const Tag *data = levelRoot.value.get("Data");
-  const Tag *packs = data && data->type == 10 ? data->get("DataPacks") : nullptr;
+  const Tag *packs = data && data->isCompound() ? data->get("DataPacks") : nullptr;
   if (!packs) return result; // DataPackConfig.DEFAULT enables only vanilla.
-  const Tag *enabled = packs->type == 10 ? packs->get("Enabled") : nullptr;
-  if (!enabled || enabled->type != 9 ||
-      (enabled->listElementType != 8 && !enabled->list.empty())) {
+  const Tag *enabled = packs->isCompound() ? packs->get("Enabled") : nullptr;
+  if (!enabled || !enabled->isList() ||
+      (enabled->listElementType() != 8 && !enabled->asList().empty())) {
     // TODO: Match the codec's partial-error handling for malformed DataPacks.
     result.diagnostics.push_back("malformed level.dat DataPacks; using vanilla tags");
     return result;
   }
-  for (const Tag &entry : enabled->list) {
-    if (entry.type != 8) {
+  for (const Tag &entry : enabled->asList()) {
+    if (!entry.isString()) {
       result.diagnostics.push_back("malformed enabled data pack entry");
       continue;
     }
-    const std::string &id = entry.text;
+    const std::string_view id = entry.asStringView();
     if (id == "vanilla") continue; // Already included as the base layer.
     if (!id.starts_with("file/")) {
       // TODO: Discover built-in feature packs and other repository providers.
-      result.diagnostics.push_back("unsupported enabled data pack provider: " + id);
+      result.diagnostics.push_back("unsupported enabled data pack provider: " + std::string(id));
       continue;
     }
-    const std::string name = id.substr(5);
+    const std::string name(id.substr(5));
     if (name.empty() || name == "." || name == ".." ||
         name.find_first_of("/\\") != std::string::npos ||
         name.find(':') != std::string::npos) {
-      result.diagnostics.push_back("invalid enabled data pack id: " + id);
+      result.diagnostics.push_back("invalid enabled data pack id: " + std::string(id));
       continue;
     }
     auto path = worldDir / "datapacks" / std::filesystem::u8path(name);
     if (!std::filesystem::exists(path)) {
-      result.diagnostics.push_back("enabled data pack not found: " + id);
+      result.diagnostics.push_back("enabled data pack not found: " + std::string(id));
       continue;
     }
     result.paths.push_back(std::move(path));
@@ -1245,12 +1231,12 @@ WorldDataPackSelection selectWorldDataPacks(const std::filesystem::path &worldDi
 
 void setWorldMetadataTime(WorldMetadata &metadata, std::int64_t gameTime) {
   Tag *data = metadata.levelRoot.value.get("Data");
-  if (!data || data->type != 10)
+  if (!data || !data->isCompound())
     throw nbt::Error("level.dat Data root is missing");
   Tag *time = data->get("Time");
-  if (!time || time->type != 4)
+  if (!time || !time->isLong())
     throw nbt::Error("level.dat Data.Time is missing");
-  time->number = gameTime;
+  time->numberRef() = gameTime;
   metadata.gameTime = gameTime;
 }
 
@@ -1258,36 +1244,32 @@ void setWorldMetadataDifficulty(WorldMetadata &metadata,
                                 Difficulty difficulty) {
   metadata.difficulty = difficulty;
   Tag *data = metadata.levelRoot.value.get("Data");
-  if (!data || data->type != 10)
+  if (!data || !data->isCompound())
     return;
-  Tag ds;
-  ds.type = 10;
+  Tag ds = Tag::makeCompound();
   if (const Tag *existing = data->get("difficulty_settings");
-      existing && existing->type == 10) {
+      existing && existing->isCompound()) {
     ds = *existing;
   }
-  Tag diffTag;
-  diffTag.type = 8;
+  std::string_view diffName = "normal";
   switch (difficulty) {
   case Difficulty::Peaceful:
-    diffTag.text = "peaceful";
+    diffName = "peaceful";
     break;
   case Difficulty::Easy:
-    diffTag.text = "easy";
+    diffName = "easy";
     break;
   case Difficulty::Normal:
-    diffTag.text = "normal";
+    diffName = "normal";
     break;
   case Difficulty::Hard:
-    diffTag.text = "hard";
+    diffName = "hard";
     break;
   }
-  setCompoundField(ds, "difficulty", std::move(diffTag));
+  setCompoundField(ds, "difficulty", Tag::makeString(diffName));
   if (!ds.get("locked")) {
-    Tag lockedTag;
-    lockedTag.type = 1;
-    lockedTag.number = metadata.difficultyLocked ? 1 : 0;
-    setCompoundField(ds, "locked", std::move(lockedTag));
+    setCompoundField(ds, "locked",
+                     Tag::makeByte(metadata.difficultyLocked ? 1 : 0));
   }
   setCompoundField(*data, "difficulty_settings", std::move(ds));
 }
@@ -1299,33 +1281,21 @@ void setWorldMetadataSpawn(WorldMetadata &metadata, Pos pos,
                                 ? std::string("minecraft:overworld")
                                 : normalizeDimensionId(dimensionId);
   Tag *data = metadata.levelRoot.value.get("Data");
-  if (!data || data->type != 10)
+  if (!data || !data->isCompound())
     return;
-  Tag spawnTag;
-  spawnTag.type = 10;
+  Tag spawnTag = Tag::makeCompound();
   if (const Tag *existing = data->get("spawn");
-      existing && existing->type == 10) {
+      existing && existing->isCompound()) {
     spawnTag = *existing;
   }
-  Tag posTag;
-  posTag.type = 11;
-  posTag.ints = {pos.x, pos.y, pos.z};
-  setCompoundField(spawnTag, "pos", std::move(posTag));
-  Tag dimTag;
-  dimTag.type = 8;
-  dimTag.text = metadata.spawnDimension;
-  setCompoundField(spawnTag, "dimension", std::move(dimTag));
+  setCompoundField(spawnTag, "pos", Tag::makeIntArray({pos.x, pos.y, pos.z}));
+  setCompoundField(spawnTag, "dimension",
+                   Tag::makeString(metadata.spawnDimension));
   if (!spawnTag.get("yaw")) {
-    Tag yawTag;
-    yawTag.type = 5;
-    yawTag.real = 0.0;
-    setCompoundField(spawnTag, "yaw", std::move(yawTag));
+    setCompoundField(spawnTag, "yaw", Tag::makeFloat(0.0f));
   }
   if (!spawnTag.get("pitch")) {
-    Tag pitchTag;
-    pitchTag.type = 5;
-    pitchTag.real = 0.0;
-    setCompoundField(spawnTag, "pitch", std::move(pitchTag));
+    setCompoundField(spawnTag, "pitch", Tag::makeFloat(0.0f));
   }
   setCompoundField(*data, "spawn", std::move(spawnTag));
 }
@@ -1339,28 +1309,13 @@ void setWorldMetadataWeather(WorldMetadata &metadata, int clearWeatherTime,
   metadata.raining = raining;
   metadata.thundering = thundering;
   Tag *data = metadata.levelRoot.value.get("Data");
-  if (!data || data->type != 10)
+  if (!data || !data->isCompound())
     return;
-  Tag clearTag;
-  clearTag.type = 3;
-  clearTag.number = clearWeatherTime;
-  setCompoundField(*data, "clearWeatherTime", std::move(clearTag));
-  Tag rainTimeTag;
-  rainTimeTag.type = 3;
-  rainTimeTag.number = rainTime;
-  setCompoundField(*data, "rainTime", std::move(rainTimeTag));
-  Tag thunderTimeTag;
-  thunderTimeTag.type = 3;
-  thunderTimeTag.number = thunderTime;
-  setCompoundField(*data, "thunderTime", std::move(thunderTimeTag));
-  Tag rainingTag;
-  rainingTag.type = 1;
-  rainingTag.number = raining ? 1 : 0;
-  setCompoundField(*data, "raining", std::move(rainingTag));
-  Tag thunderingTag;
-  thunderingTag.type = 1;
-  thunderingTag.number = thundering ? 1 : 0;
-  setCompoundField(*data, "thundering", std::move(thunderingTag));
+  setCompoundField(*data, "clearWeatherTime", Tag::makeInt(clearWeatherTime));
+  setCompoundField(*data, "rainTime", Tag::makeInt(rainTime));
+  setCompoundField(*data, "thunderTime", Tag::makeInt(thunderTime));
+  setCompoundField(*data, "raining", Tag::makeByte(raining ? 1 : 0));
+  setCompoundField(*data, "thundering", Tag::makeByte(thundering ? 1 : 0));
 }
 
 namespace {
@@ -1375,7 +1330,7 @@ AnvilLevelHeader readAnvilLevelHeader(const std::filesystem::path &worldDir) {
   auto &data = required(root, "Data", 10);
   if (integer(data, "DataVersion") != 4786)
     throw nbt::Error("unsupported world DataVersion (expected 26.1: 4786)");
-  header.gameTime = required(data, "Time", 4).number;
+  header.gameTime = required(data, "Time", 4).asNumber();
   // 26.1 moved WorldGenSettings into namespaced SavedData. The old embedded
   // compound is accepted as a compatibility fallback for synthetic fixtures.
   const auto settingsPath = worldDir / "data" / "minecraft" / "world_gen_settings.dat";
@@ -1383,9 +1338,9 @@ AnvilLevelHeader readAnvilLevelHeader(const std::filesystem::path &worldDir) {
     auto settings = nbt::parse(nbt::decompress(file(settingsPath), 31));
     if (integer(settings, "DataVersion") != 4786)
       throw nbt::Error("unsupported world generation DataVersion (expected 26.1: 4786)");
-    header.seed = required(required(settings, "data", 10), "seed", 4).number;
+    header.seed = required(required(settings, "data", 10), "seed", 4).asNumber();
   } else if (auto settings = data.get("WorldGenSettings"))
-    header.seed = required(*settings, "seed", 4).number;
+    header.seed = required(*settings, "seed", 4).asNumber();
   // TODO: vanilla falls back to random WorldOptions when SavedData cannot be
   // read. This deterministic simulator uses zero if both seed sources are
   // absent; malformed present sources are rejected instead of randomized.
@@ -1410,7 +1365,7 @@ void readAnvilRegionsWithEntities(const std::filesystem::path &regionDir,
                 [&](const Tag &tag, int x, int z) {
                   if (integer(tag, "DataVersion") != 4786)
                     throw nbt::Error("unsupported entity DataVersion (expected 26.1: 4786)");
-                  const auto &pos = required(tag, "Position", 11).ints;
+                  const auto &pos = required(tag, "Position", 11).asInts();
                   if (pos.size() != 2 || pos[0] != x || pos[1] != z)
                     throw nbt::Error("entity chunk Position does not match region location");
                   appendEntities(sink.entities, required(tag, "Entities", 9));
@@ -1499,13 +1454,13 @@ void importWorldStateTail(World &world, std::int64_t gameTime,
   }
   for (const auto &tag : blockEntities) {
     auto id = tag.get("id");
-    if (!id || id->type != 8 || id->text.empty())
+    if (!id || !id->isString() || id->asStringView().empty())
       continue;
     const Pos bePos{integer(tag, "x"), integer(tag, "y"), integer(tag, "z")};
     if (!world.isLoaded(bePos))
       continue;
     const BlockState currentState = world.getBlock(bePos);
-    const BlockEntityType beType = blockEntityTypeById(id->text);
+    const BlockEntityType beType = blockEntityTypeById(id->asStringView());
     if (isContainerBlockEntityType(beType) &&
         blockEntityTypeForBlock(currentState) != beType) {
       continue;
@@ -1525,10 +1480,10 @@ void importWorldStateTail(World &world, std::int64_t gameTime,
   for (const auto &tag : entities) {
     std::optional<std::array<std::int32_t, 4>> key;
     auto id = tag.get("id");
-    if (id && id->type == 8 && isSimpleEntity(id->text)) {
-      if (auto uuid = tag.get("UUID"); uuid && uuid->type == 11 && uuid->ints.size() == 4) {
-        key = std::array<std::int32_t, 4>{uuid->ints[0], uuid->ints[1],
-                                        uuid->ints[2], uuid->ints[3]};
+    if (id && id->isString() && isSimpleEntity(id->asStringView())) {
+      if (auto uuid = tag.get("UUID"); uuid && uuid->isIntArray() && uuid->asInts().size() == 4) {
+        const auto &u = uuid->asInts();
+        key = std::array<std::int32_t, 4>{u[0], u[1], u[2], u[3]};
         if (importedUuids.contains(*key))
           continue; // Legacy terrain records precede modern entity storage.
       }
@@ -1717,12 +1672,12 @@ loadPersistentTickets(const std::filesystem::path &path) {
     throw nbt::Error("unsupported chunk_tickets DataVersion");
   const Tag &data = required(root.value, "data", 10);
   if (const Tag *tickets = data.get("tickets")) {
-    if (tickets->type != 9)
+    if (!tickets->isList())
       throw nbt::Error("chunk_tickets data.tickets is not a list");
-    for (const Tag &entry : tickets->list) {
-      if (entry.type != 10)
+    for (const Tag &entry : tickets->asList()) {
+      if (!entry.isCompound())
         throw nbt::Error("chunk_tickets entry is not a compound");
-      const auto &positions = required(entry, "chunk_pos", 11).ints;
+      const auto &positions = required(entry, "chunk_pos", 11).asInts();
       if (positions.size() != 2)
         throw nbt::Error("chunk_tickets chunk_pos must be IntArray[2]");
       // Level.MAX_LEVEL_SIZE is 30,000,000. Flooring that inclusive block
@@ -1734,22 +1689,22 @@ loadPersistentTickets(const std::filesystem::path &path) {
           positions[1] < kMinTicketChunkCoordinate ||
           positions[1] > kMaxTicketChunkCoordinate)
         throw nbt::Error("chunk_tickets chunk_pos is outside world bounds");
-      const auto &type = required(entry, "type", 8).text;
+      const auto type = required(entry, "type", 8).asString();
       const TicketType *ticketType = findTicketTypeByName(type);
       if (!ticketType || !ticketType->persist())
         throw nbt::Error("unsupported persistent ticket type: " + type);
-      const auto level = required(entry, "level", 3).number;
+      const auto level = required(entry, "level", 3).asNumber();
       if (level < 0 || level > std::numeric_limits<int>::max())
         throw nbt::Error("chunk_tickets level is out of range");
       std::int64_t ticksLeft = 0;
       if (const Tag *ticks = entry.get("ticks_left")) {
-        if (ticks->type != 4)
+        if (!ticks->isLong())
           throw nbt::Error("chunk_tickets ticks_left is not a Long");
         // Persisted countdowns are non-negative in normal 26.1 saves. This
         // also rejects INT64_MIN before any countdown arithmetic.
-        if (ticks->number < 0)
+        if (ticks->asNumber() < 0)
           throw nbt::Error("chunk_tickets ticks_left is negative");
-        ticksLeft = ticks->number;
+        ticksLeft = ticks->asNumber();
       }
       result.push_back({positions[0], positions[1], type,
                         static_cast<int>(level), ticksLeft});
@@ -1764,45 +1719,21 @@ void savePersistentTickets(const std::filesystem::path &path,
                            std::span<const PersistentTicketRecord> tickets) {
   nbt::RootTag root;
   root.name = "";
-  root.value.type = 10;
-  Tag &data = root.value.compound["data"];
-  data.type = 10;
-  root.value.compoundOrder.push_back("data");
-  Tag version;
-  version.type = 3;
-  version.number = 4786;
-  root.value.compound["DataVersion"] = std::move(version);
-  root.value.compoundOrder.push_back("DataVersion");
-  Tag list;
-  list.type = 9;
-  list.listElementType = 10;
+  root.value = Tag::makeCompound();
+  Tag data = Tag::makeCompound();
+  std::vector<Tag> list;
+  list.reserve(tickets.size());
   for (const PersistentTicketRecord &record : tickets) {
-    Tag entry;
-    entry.type = 10;
-    Tag pos;
-    pos.type = 11;
-    pos.ints = {record.x, record.z};
-    entry.compound["chunk_pos"] = std::move(pos);
-    entry.compoundOrder.push_back("chunk_pos");
-    Tag type;
-    type.type = 8;
-    type.text = record.type;
-    entry.compound["type"] = std::move(type);
-    entry.compoundOrder.push_back("type");
-    Tag level;
-    level.type = 3;
-    level.number = record.level;
-    entry.compound["level"] = std::move(level);
-    entry.compoundOrder.push_back("level");
-    Tag ticksLeft;
-    ticksLeft.type = 4;
-    ticksLeft.number = record.ticksLeft;
-    entry.compound["ticks_left"] = std::move(ticksLeft);
-    entry.compoundOrder.push_back("ticks_left");
-    list.list.push_back(std::move(entry));
+    Tag entry = Tag::makeCompound();
+    entry.put("chunk_pos", Tag::makeIntArray({record.x, record.z}));
+    entry.put("type", Tag::makeString(record.type));
+    entry.put("level", Tag::makeInt(record.level));
+    entry.put("ticks_left", Tag::makeLong(record.ticksLeft));
+    list.push_back(std::move(entry));
   }
-  data.compound["tickets"] = std::move(list);
-  data.compoundOrder.push_back("tickets");
+  data.put("tickets", Tag::makeList(10, std::move(list)));
+  root.value.put("data", std::move(data));
+  root.value.put("DataVersion", Tag::makeInt(4786));
   saved_data::writeGzipNbtAtomic(path, root);
 }
 
@@ -1814,57 +1745,23 @@ void saveWorldMetadata(const std::filesystem::path &worldDir,
 }
 
 namespace {
-Tag makeCompoundTag() {
-  Tag t;
-  t.type = 10;
-  return t;
+Tag makeCompoundTag() { return Tag::makeCompound(); }
+void setTag(Tag &parent, std::string key, Tag value) {
+  parent.put(std::move(key), std::move(value));
 }
-void setTag(Tag &parent, const std::string &key, Tag value) {
-  parent.compound[key] = std::move(value);
-  if (std::find(parent.compoundOrder.begin(), parent.compoundOrder.end(),
-                key) == parent.compoundOrder.end())
-    parent.compoundOrder.push_back(key);
-}
-Tag makeIntTag(std::int32_t v) {
-  Tag t;
-  t.type = 3;
-  t.number = v;
-  return t;
-}
-Tag makeLongTag(std::int64_t v) {
-  Tag t;
-  t.type = 4;
-  t.number = v;
-  return t;
-}
-Tag makeByteTag(std::int8_t v) {
-  Tag t;
-  t.type = 1;
-  t.number = v;
-  return t;
-}
-Tag makeStringTag(std::string s) {
-  Tag t;
-  t.type = 8;
-  t.text = std::move(s);
-  return t;
-}
+Tag makeIntTag(std::int32_t v) { return Tag::makeInt(v); }
+Tag makeLongTag(std::int64_t v) { return Tag::makeLong(v); }
+Tag makeByteTag(std::int8_t v) { return Tag::makeByte(v); }
+Tag makeStringTag(std::string_view s) { return Tag::makeString(s); }
 } // namespace
 
 namespace {
 nbt::RootTag emptyGameRulesDocument() {
   nbt::RootTag root;
   root.name.clear();
-  root.value.type = 10;
-  nbt::Tag version;
-  version.type = 3;
-  version.number = 4786;
-  root.value.compound["DataVersion"] = version;
-  root.value.compoundOrder.push_back("DataVersion");
-  nbt::Tag data;
-  data.type = 10;
-  root.value.compound["data"] = std::move(data);
-  root.value.compoundOrder.push_back("data");
+  root.value = Tag::makeCompound();
+  root.value.put("DataVersion", Tag::makeInt(4786));
+  root.value.put("data", Tag::makeCompound());
   return root;
 }
 } // namespace
@@ -1959,13 +1856,8 @@ bool ensureWorldDirectory(const std::filesystem::path &worldDir,
   setTag(data, "Version", std::move(version));
 
   Tag dataPacks = makeCompoundTag();
-  Tag enabled;
-  enabled.type = 9;
-  enabled.listElementType = 8;
-  enabled.list.push_back(makeStringTag("vanilla"));
-  Tag disabled;
-  disabled.type = 9;
-  disabled.listElementType = 8;
+  Tag enabled = Tag::makeList(8, {makeStringTag("vanilla")});
+  Tag disabled = Tag::makeList(8);
   setTag(dataPacks, "Enabled", std::move(enabled));
   setTag(dataPacks, "Disabled", std::move(disabled));
   setTag(data, "DataPacks", std::move(dataPacks));

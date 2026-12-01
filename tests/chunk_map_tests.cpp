@@ -150,32 +150,18 @@ void testProtoPendingBlockEntitiesPromotion() {
 
   auto chest = std::make_shared<ChestBlockEntity>(chestPos, false);
   chest->setItem(0, itemStack("minecraft:emerald", 7));
-  chest->extraNbt = std::make_unique<nbt::Tag>();
-  chest->extraNbt->type = 10;
-  nbt::Tag cname;
-  cname.type = 8;
-  cname.text = "\"Dungeon Loot\"";
-  chest->extraNbt->compoundOrder.push_back("CustomName");
-  chest->extraNbt->compound.emplace("CustomName", std::move(cname));
+  chest->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+  chest->extraNbt->put("CustomName", nbt::Tag::makeString("\"Dungeon Loot\""));
 
   auto comp = std::make_shared<ComparatorBlockEntity>(
       compPos, Blocks::COMPARATOR.defaultState(), 9);
 
-  nbt::Tag spawnerRaw;
-  spawnerRaw.type = 10;
+  nbt::Tag spawnerRaw = nbt::Tag::makeCompound();
   auto addStr = [&](nbt::Tag &t, std::string k, std::string v) {
-    nbt::Tag s;
-    s.type = 8;
-    s.text = std::move(v);
-    t.compoundOrder.push_back(k);
-    t.compound.emplace(std::move(k), std::move(s));
+    t.put(std::move(k), nbt::Tag::makeString(v));
   };
   auto addInt = [&](nbt::Tag &t, std::string k, std::int32_t v) {
-    nbt::Tag n;
-    n.type = 3;
-    n.number = v;
-    t.compoundOrder.push_back(k);
-    t.compound.emplace(std::move(k), std::move(n));
+    t.put(std::move(k), nbt::Tag::makeInt(v));
   };
   addStr(spawnerRaw, "id", "minecraft:mob_spawner");
   addInt(spawnerRaw, "x", spawnerPos.x);
@@ -202,7 +188,7 @@ void testProtoPendingBlockEntitiesPromotion() {
               promotedChest->getItem(0).count == 7 &&
               promotedChest->extraNbt &&
               promotedChest->extraNbt->get("CustomName") &&
-              promotedChest->extraNbt->get("CustomName")->text ==
+              promotedChest->extraNbt->get("CustomName")->asStringView() ==
                   "\"Dungeon Loot\"",
           "promoted WorldChunk preserves chest items and CustomName");
 
@@ -214,7 +200,7 @@ void testProtoPendingBlockEntitiesPromotion() {
   require(promotedSpawner &&
               promotedSpawner->type == BlockEntityType::MobSpawner &&
               skeletonBlockEntityField(*promotedSpawner, "Delay") &&
-              skeletonBlockEntityField(*promotedSpawner, "Delay")->number == 42,
+              skeletonBlockEntityField(*promotedSpawner, "Delay")->asNumber() == 42,
           "promoted WorldChunk preserves mob_spawner NBT");
 
   require(world.getBlockEntity(outOfChunkPos) == nullptr,

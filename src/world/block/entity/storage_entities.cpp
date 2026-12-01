@@ -50,18 +50,18 @@ ItemStack decodeItem(const nbt::Tag &tag) {
 // 对应 `SignText.getMessage(index, shouldFilter)` 的"是否有内容"判定。
 // Component 在 NBT 里：纯文本是 TAG_String；带样式是 TAG_Compound（含 text/translate/...）。
 bool tagHasText(const nbt::Tag &tag) {
-  switch (tag.type) {
+  switch (tag.type()) {
   case 0:
     return false;
   case 8:
-    return !tag.text.empty();
+    return !tag.asStringView().empty();
   case 10: {
     const nbt::Tag *text = tag.get("text");
-    if (text && text->type == 8)
-      return !text->text.empty();
+    if (text && text->isString())
+      return !text->asStringView().empty();
     for (std::string_view key :
          {"translate", "keybind", "nbt", "selector", "score", "entity"}) {
-      if (tag.get(std::string(key)))
+      if (tag.contains(key))
         return true;
     }
     return false;
@@ -164,28 +164,18 @@ void storageSetChanged(World &world, Pos pos, BlockEntityType type) {
 }
 
 nbt::Tag encodeItemsList(const std::vector<ItemStack> &items) {
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = 10;
+  nbt::Tag list = nbt::Tag::makeList(10);
+  auto &elems = list.asList();
   for (std::size_t slot = 0; slot < items.size(); ++slot) {
     const ItemStack &stack = items[slot];
     if (stack.empty())
       continue;
     nbt::Tag entry = encodeItemStackNbt(stack, true);
     // ItemStackWithSlot.CODEC：Slot 是 UNSIGNED_BYTE，缺省 0。
-    entry.type = 10;
-    if (auto it = entry.compound.find("Slot"); it != entry.compound.end()) {
-      it->second = nbt::Tag{};
-      it->second.type = 1;
-      it->second.number = static_cast<std::int8_t>(slot);
-    } else {
-      entry.compoundOrder.push_back("Slot");
-      nbt::Tag slotTag;
-      slotTag.type = 1;
-      slotTag.number = static_cast<std::int8_t>(slot);
-      entry.compound.emplace("Slot", std::move(slotTag));
-    }
-    list.list.push_back(std::move(entry));
+    if (!entry.isCompound())
+      entry = nbt::Tag::makeCompound();
+    entry.put("Slot", nbt::Tag::makeByte(static_cast<std::int8_t>(slot)));
+    elems.push_back(std::move(entry));
   }
   return list;
 }
@@ -194,18 +184,18 @@ void decodeItemsList(const nbt::Tag &in, std::vector<ItemStack> &items) {
   for (ItemStack &stack : items)
     stack = {};
   const nbt::Tag *list = in.get("Items");
-  if (!list || list->type != 9)
+  if (!list || !list->isList())
     return;
-  for (const nbt::Tag &entry : list->list) {
-    if (entry.type != 10)
+  for (const nbt::Tag &entry : list->asList()) {
+    if (!entry.isCompound())
       continue;
     const nbt::Tag *slotTag = entry.get("Slot");
-    if (!slotTag || slotTag->type < 1 || slotTag->type > 4)
+    if (!slotTag || !slotTag->isInteger())
       continue;
     const int slot =
-        slotTag->type == 1
-            ? static_cast<int>(static_cast<std::uint8_t>(slotTag->number))
-            : static_cast<int>(slotTag->number);
+        slotTag->isByte()
+            ? static_cast<int>(static_cast<std::uint8_t>(slotTag->asNumber()))
+            : static_cast<int>(slotTag->asNumber());
     if (slot < 0 || slot >= static_cast<int>(items.size()))
       continue;
     if (auto decoded = decodeItemStackNbt(entry); decoded && !decoded->empty())
@@ -218,7 +208,7 @@ nbt::Tag encodeItemStackField(const ItemStack &stack) {
 }
 
 std::optional<ItemStack> decodeItemStackField(const nbt::Tag &tag) {
-  if (tag.type != 10)
+  if (!tag.isCompound())
     return std::nullopt;
   auto decoded = decodeItemStackNbt(tag);
   if (!decoded || decoded->empty())
@@ -234,8 +224,7 @@ SignTextData::SignTextData() { reset(); }
 void SignTextData::reset() {
   for (int i = 0; i < kLines; ++i) {
     // `CommonComponents.EMPTY` 是 `Component.empty()`，序列化成空字符串。
-    nbt::Tag line;
-    line.type = 8;
+    nbt::Tag line = nbt::Tag::makeString();
     messages[static_cast<std::size_t>(i)] = line;
     filteredMessages[static_cast<std::size_t>(i)] = std::move(line);
   }
@@ -268,7 +257,7 @@ bool SignTextData::hasMessage() const {
 
 SignTextData SignTextData::fromTag(const nbt::Tag &tag) {
   SignTextData text;
-  if (tag.type != 10) {
+  if (!tag.isCompound()) {
     text.rawFallback = tag;
     return text;
   }
@@ -276,24 +265,27 @@ SignTextData SignTextData::fromTag(const nbt::Tag &tag) {
   const nbt::Tag *messagesTag = tag.get("messages");
   // `LINES_CODEC` 用 `Util.fixedSize(input, 4)`：不足或超出 4 项时整个 Codec 失败。
   // 原版会因此丢弃该方块实体；本实现不丢数据，整棵保留并原样回写。
-  if (!messagesTag || messagesTag->type != 9 || messagesTag->list.size() != 4) {
+  if (!messagesTag || !messagesTag->isList() ||
+      messagesTag->asList().size() != 4) {
     text.rawFallback = tag;
     return text;
   }
+  const auto &msgList = messagesTag->asList();
   for (int i = 0; i < kLines; ++i)
     text.messages[static_cast<std::size_t>(i)] =
-        messagesTag->list[static_cast<std::size_t>(i)];
+        msgList[static_cast<std::size_t>(i)];
   if (const nbt::Tag *filtered = tag.get("filtered_messages");
-      filtered && filtered->type == 9 && filtered->list.size() == 4) {
+      filtered && filtered->isList() && filtered->asList().size() == 4) {
+    const auto &filtList = filtered->asList();
     for (int i = 0; i < kLines; ++i)
       text.filteredMessages[static_cast<std::size_t>(i)] =
-          filtered->list[static_cast<std::size_t>(i)];
+          filtList[static_cast<std::size_t>(i)];
   } else {
     text.filteredMessages = text.messages;
   }
   if (const nbt::Tag *color = tag.get("color");
-      color && color->type == 8 && !color->text.empty()) {
-    text.color = color->text;
+      color && color->isString() && !color->asStringView().empty()) {
+    text.color = color->asString();
     text.hasExplicitColor = true;
   }
   text.hasExplicitGlowing = tag.get("has_glowing_text") != nullptr;
@@ -304,67 +296,49 @@ SignTextData SignTextData::fromTag(const nbt::Tag &tag) {
 nbt::Tag SignTextData::toTag() const {
   if (rawFallback)
     return *rawFallback;
-  nbt::Tag out;
-  out.type = 10;
+  nbt::Tag out = nbt::Tag::makeCompound();
   // `LINES_CODEC` 的元素类型是 `ComponentSerialization.CODEC`：既可以编码成
   // TAG_String（纯文本），也可以编码成 TAG_Compound（带样式）。NBT 的同质列表约束
   // 要求元素类型一致，因此统一按「有任何一个非字符串行就全用复合标签」处理。
   bool allStrings = true;
   for (const nbt::Tag &line : messages) {
-    if (line.type != 8) {
+    if (!line.isString()) {
       allStrings = false;
       break;
     }
   }
   const std::uint8_t elementType = allStrings ? 8 : 10;
-  nbt::Tag messagesTag;
-  messagesTag.type = 9;
-  messagesTag.listElementType = elementType;
+  nbt::Tag messagesTag = nbt::Tag::makeList(elementType);
+  auto &msgElems = messagesTag.asList();
   for (const nbt::Tag &line : messages) {
     if (elementType == 8) {
-      nbt::Tag entry;
-      entry.type = 8;
-      entry.text = line.text;
-      messagesTag.list.push_back(std::move(entry));
-    } else if (line.type == 10) {
-      messagesTag.list.push_back(line);
+      msgElems.push_back(nbt::Tag::makeString(line.asStringView()));
+    } else if (line.isCompound()) {
+      msgElems.push_back(line);
     } else {
-      nbt::Tag entry;
-      entry.type = 10;
-      if (line.type == 8 && !line.text.empty()) {
-        nbt::Tag text;
-        text.type = 8;
-        text.text = line.text;
-        entry.compoundOrder.push_back("text");
-        entry.compound.emplace("text", std::move(text));
+      nbt::Tag entry = nbt::Tag::makeCompound();
+      if (line.isString() && !line.asStringView().empty()) {
+        entry.put("text", nbt::Tag::makeString(line.asStringView()));
       }
-      messagesTag.list.push_back(std::move(entry));
+      msgElems.push_back(std::move(entry));
     }
   }
   nbt_util::putTag(out, "messages", std::move(messagesTag));
   if (filteredDiffers()) {
-    nbt::Tag filtered;
-    filtered.type = 9;
-    filtered.listElementType = elementType;
+    nbt::Tag filtered = nbt::Tag::makeList(elementType);
+    auto &filtElems = filtered.asList();
     for (const nbt::Tag &line : filteredMessages) {
       if (elementType == 8) {
-        nbt::Tag entry;
-        entry.type = 8;
-        entry.text = line.type == 8 ? line.text : std::string{};
-        filtered.list.push_back(std::move(entry));
-      } else if (line.type == 10) {
-        filtered.list.push_back(line);
+        filtElems.push_back(nbt::Tag::makeString(
+            line.isString() ? line.asStringView() : std::string_view{}));
+      } else if (line.isCompound()) {
+        filtElems.push_back(line);
       } else {
-        nbt::Tag entry;
-        entry.type = 10;
-        if (line.type == 8 && !line.text.empty()) {
-          nbt::Tag text;
-          text.type = 8;
-          text.text = line.text;
-          entry.compoundOrder.push_back("text");
-          entry.compound.emplace("text", std::move(text));
+        nbt::Tag entry = nbt::Tag::makeCompound();
+        if (line.isString() && !line.asStringView().empty()) {
+          entry.put("text", nbt::Tag::makeString(line.asStringView()));
         }
-        filtered.list.push_back(std::move(entry));
+        filtElems.push_back(std::move(entry));
       }
     }
     nbt_util::putTag(out, "filtered_messages", std::move(filtered));
@@ -380,9 +354,7 @@ void SignTextData::setLiteralMessages(
   rawFallback.reset();
   present = true;
   for (int i = 0; i < kLines; ++i) {
-    nbt::Tag tag;
-    tag.type = 8;
-    tag.text = lines[static_cast<std::size_t>(i)];
+    nbt::Tag tag = nbt::Tag::makeString(lines[static_cast<std::size_t>(i)]);
     messages[static_cast<std::size_t>(i)] = tag;
     filteredMessages[static_cast<std::size_t>(i)] = std::move(tag);
   }
@@ -542,14 +514,11 @@ constexpr std::array<std::string_view, 27> kIgnoredBeeTags{
 };
 
 void stripIgnoredBeeTags(nbt::Tag &tag) {
-  if (tag.type != 10)
+  if (!tag.isCompound())
     return;
   for (std::string_view key : kIgnoredBeeTags) {
-    tag.compound.erase(std::string(key));
+    tag.erase(key);
   }
-  std::erase_if(tag.compoundOrder, [&](const std::string &k) {
-    return !tag.compound.contains(k);
-  });
 }
 
 bool isLitCampfireBlock(const World &world, const BlockState &state) {
@@ -584,15 +553,12 @@ bool isCreativeOrSpectatorPlayer(const Entity *entity) {
 }
 
 void angerEntityViaNbtAndTarget(Entity &beeEntity, LivingEntity &attacker) {
-  nbt::Tag beeNbt;
-  beeNbt.type = 10;
+  nbt::Tag beeNbt = nbt::Tag::makeCompound();
   beeEntity.addAdditionalSaveData(beeNbt);
   nbt_util::putTag(beeNbt, "AngerTime", nbt_util::intTag(3, 400));
-  nbt::Tag angryAt;
-  angryAt.type = 11;
-  angryAt.ints = {attacker.uuid[0], attacker.uuid[1], attacker.uuid[2],
-                  attacker.uuid[3]};
-  nbt_util::putTag(beeNbt, "AngryAt", std::move(angryAt));
+  nbt_util::putTag(beeNbt, "AngryAt",
+                   nbt::Tag::makeIntArray({attacker.uuid[0], attacker.uuid[1],
+                                           attacker.uuid[2], attacker.uuid[3]}));
   beeEntity.readAdditionalSaveData(beeNbt);
   if (auto *mob = dynamic_cast<Mob *>(&beeEntity)) {
     if (auto sharedAttacker = std::dynamic_pointer_cast<LivingEntity>(
@@ -635,9 +601,8 @@ bool BeehiveBlockEntity::addOccupant(World &world, Pos pos, Entity &beeEntity,
     return false;
   std::string err;
   nbt::Tag entityData = entity_codec::encodeEntityNbt(beeEntity, err);
-  if (entityData.type != 10) {
-    entityData = nbt::Tag{};
-    entityData.type = 10;
+  if (!entityData.isCompound()) {
+    entityData = nbt::Tag::makeCompound();
     nbt_util::putTag(entityData, "id", nbt_util::strTag(beeEntity.typeName()));
     beeEntity.addAdditionalSaveData(entityData);
   }
@@ -646,13 +611,13 @@ bool BeehiveBlockEntity::addOccupant(World &world, Pos pos, Entity &beeEntity,
                    nbt_util::intTag(1, hasNectar ? 1 : 0));
 
   if (const nbt::Tag *fp = entityData.get("flower_pos");
-      fp && fp->type == 11 && fp->ints.size() >= 3 &&
+      fp && fp->isIntArray() && fp->asInts().size() >= 3 &&
       (!flowerPos || world.random.nextInt(2) == 0)) {
-    flowerPos = std::array<int, 3>{fp->ints[0], fp->ints[1], fp->ints[2]};
+    const auto &ints = fp->asInts();
+    flowerPos = std::array<int, 3>{ints[0], ints[1], ints[2]};
   }
 
-  nbt::Tag occupant;
-  occupant.type = 10;
+  nbt::Tag occupant = nbt::Tag::makeCompound();
   nbt_util::putTag(occupant, "entity_data", std::move(entityData));
   nbt_util::putTag(occupant, "ticks_in_hive", nbt_util::intTag(3, 0));
   nbt_util::putTag(occupant, "min_ticks_in_hive",
@@ -690,12 +655,12 @@ bool BeehiveBlockEntity::releaseOccupant(
     return false;
 
   const nbt::Tag *entityDataTag = occupant.get("entity_data");
-  if (!entityDataTag || entityDataTag->type != 10)
+  if (!entityDataTag || !entityDataTag->isCompound())
     return false;
   std::string typeId = "minecraft:bee";
   if (const nbt::Tag *idTag = entityDataTag->get("id");
-      idTag && idTag->type == 8 && !idTag->text.empty()) {
-    typeId = idTag->text;
+      idTag && idTag->isString() && !idTag->asStringView().empty()) {
+    typeId = idTag->asString();
   }
 
   const int ticksInHive =
@@ -707,17 +672,15 @@ bool BeehiveBlockEntity::releaseOccupant(
 
   nbt_util::putTag(entityData, "CannotEnterHiveTicks", nbt_util::intTag(3, 400));
   {
-    nbt::Tag hp;
-    hp.type = 11;
-    hp.ints = {pos.x, pos.y, pos.z};
-    nbt_util::putTag(entityData, "hive_pos", std::move(hp));
+    nbt_util::putTag(entityData, "hive_pos",
+                     nbt::Tag::makeIntArray({pos.x, pos.y, pos.z}));
   }
   if (flowerPos && !entityData.get("flower_pos") &&
       world.random.nextFloat() < 0.9f) {
-    nbt::Tag fp;
-    fp.type = 11;
-    fp.ints = {(*flowerPos)[0], (*flowerPos)[1], (*flowerPos)[2]};
-    nbt_util::putTag(entityData, "flower_pos", std::move(fp));
+    nbt_util::putTag(
+        entityData, "flower_pos",
+        nbt::Tag::makeIntArray(
+            {(*flowerPos)[0], (*flowerPos)[1], (*flowerPos)[2]}));
   }
 
   if (status == BeeReleaseStatus::HoneyDelivered && hadNectar) {
@@ -890,8 +853,8 @@ int LecternBlockEntity::pageCountOf(const ItemStack &stack) {
     if (it == extra.end())
       continue;
     if (const nbt::Tag *pages = it->second.get("pages");
-        pages && pages->type == 9)
-      return static_cast<int>(pages->list.size());
+        pages && pages->isList())
+      return static_cast<int>(pages->asList().size());
     return 0;
   }
   return 0;
@@ -936,11 +899,12 @@ std::string JukeboxBlockEntity::songIdOf(const ItemStack &stack) {
     const auto &extra = stack.components->extraComponents;
     if (auto it = extra.find("minecraft:jukebox_playable"); it != extra.end()) {
       // `JukeboxSong.CODEC` 是 `RegistryFixedCodec`：写盘直接是资源位置字符串。
-      if (it->second.type == 8)
-        return it->second.text;
+      if (it->second.isString())
+        return it->second.asString();
       // 兼容 `{song: "..."}` 形态。
-      if (const nbt::Tag *song = it->second.get("song"); song && song->type == 8)
-        return song->text;
+      if (const nbt::Tag *song = it->second.get("song");
+          song && song->isString())
+        return song->asString();
       return {};
     }
   }
@@ -1023,8 +987,8 @@ bool DecoratedPotBlockEntity::tryLoadLootTable(const nbt::Tag &in) {
   if (auto id = nbt_util::getString(in, "LootTable"); id && !id->empty())
     lootTable = std::string(*id);
   if (const nbt::Tag *seed = in.get("LootTableSeed");
-      seed && seed->type >= 1 && seed->type <= 4)
-    lootTableSeed = static_cast<std::int64_t>(seed->number);
+      seed && seed->isInteger())
+    lootTableSeed = seed->asNumber();
   return lootTable.has_value();
 }
 
@@ -1093,8 +1057,8 @@ bool BrushableBlockEntity::tryLoadLootTable(const nbt::Tag &in) {
   if (auto id = nbt_util::getString(in, "LootTable"); id && !id->empty())
     lootTable = std::string(*id);
   if (const nbt::Tag *seed = in.get("LootTableSeed");
-      seed && seed->type >= 1 && seed->type <= 4)
-    lootTableSeed = static_cast<std::int64_t>(seed->number);
+      seed && seed->isInteger())
+    lootTableSeed = seed->asNumber();
   return lootTable.has_value();
 }
 
@@ -1274,17 +1238,16 @@ void bannerSave(const BlockEntity &be, nbt::Tag &out) {
   if (banner.rawPatterns) {
     nbt_util::putTag(out, "patterns", *banner.rawPatterns);
   } else if (!banner.patterns.empty()) {
-    nbt::Tag list;
-    list.type = 9;
-    list.listElementType = 10;
+    nbt::Tag list = nbt::Tag::makeList(10);
+    auto &items = list.asList();
+    items.reserve(banner.patterns.size());
     for (const BannerPatternLayer &layer : banner.patterns) {
-      nbt::Tag entry;
-      entry.type = 10;
+      nbt::Tag entry = nbt::Tag::makeCompound();
       // `BannerPatternLayers.Layer.CODEC`：pattern 是 holder（资源位置字符串），
       // color 是 DyeColor 名。
       nbt_util::putTag(entry, "pattern", nbt_util::strTag(layer.patternId));
       nbt_util::putTag(entry, "color", nbt_util::strTag(layer.color));
-      list.list.push_back(std::move(entry));
+      items.push_back(std::move(entry));
     }
     nbt_util::putTag(out, "patterns", std::move(list));
   }
@@ -1297,25 +1260,25 @@ void bannerLoad(BlockEntity &be, const nbt::Tag &in) {
   banner.patterns.clear();
   banner.rawPatterns.reset();
   if (const nbt::Tag *patterns = in.get("patterns")) {
-    bool parsed = patterns->type == 9 && patterns->listElementType == 10;
+    bool parsed = patterns->isList() && patterns->listElementType() == 10;
     if (parsed) {
       std::vector<BannerPatternLayer> layers;
-      for (const nbt::Tag &entry : patterns->list) {
-        if (entry.type != 10) {
+      for (const nbt::Tag &entry : patterns->asList()) {
+        if (!entry.isCompound()) {
           parsed = false;
           break;
         }
         BannerPatternLayer layer;
         if (const nbt::Tag *pattern = entry.get("pattern")) {
-          if (pattern->type == 8)
-            layer.patternId = pattern->text;
+          if (pattern->isString())
+            layer.patternId = pattern->asString();
           else if (const nbt::Tag *id = pattern->get("id");
-                   id && id->type == 8)
-            layer.patternId = id->text; // `Holder` 的 `{id: ...}` 编码。
+                   id && id->isString())
+            layer.patternId = id->asString(); // `Holder` 的 `{id: ...}` 编码。
         }
         if (const nbt::Tag *color = entry.get("color");
-            color && color->type == 8)
-          layer.color = color->text;
+            color && color->isString())
+          layer.color = color->asString();
         if (layer.patternId.empty()) {
           parsed = false;
           break;
@@ -1374,15 +1337,14 @@ void campfireSave(const BlockEntity &be, nbt::Tag &out) {
                              std::vector<ItemStack>(campfire.items.begin(),
                                                     campfire.items.end())));
   // `output.putIntArray("CookingTimes", cookingProgress)`
-  nbt::Tag times;
-  times.type = 11;
-  times.ints.assign(campfire.cookingProgress.begin(),
-                    campfire.cookingProgress.end());
-  nbt_util::putTag(out, "CookingTimes", std::move(times));
-  nbt::Tag totals;
-  totals.type = 11;
-  totals.ints.assign(campfire.cookingTime.begin(), campfire.cookingTime.end());
-  nbt_util::putTag(out, "CookingTotalTimes", std::move(totals));
+  nbt_util::putTag(out, "CookingTimes",
+                   nbt::Tag::makeIntArray(std::vector<std::int32_t>(
+                       campfire.cookingProgress.begin(),
+                       campfire.cookingProgress.end())));
+  nbt_util::putTag(out, "CookingTotalTimes",
+                   nbt::Tag::makeIntArray(std::vector<std::int32_t>(
+                       campfire.cookingTime.begin(),
+                       campfire.cookingTime.end())));
 }
 
 void campfireLoad(BlockEntity &be, const nbt::Tag &in) {
@@ -1397,12 +1359,12 @@ void campfireLoad(BlockEntity &be, const nbt::Tag &in) {
   auto loadIntArray = [&](const char *key, std::array<int, 4> &target) {
     target.fill(0);
     const nbt::Tag *tag = in.get(key);
-    if (!tag || tag->type != 11)
+    if (!tag || !tag->isIntArray())
       return;
-    const std::size_t count =
-        std::min(target.size(), static_cast<std::size_t>(tag->ints.size()));
+    const auto &ints = tag->asInts();
+    const std::size_t count = std::min(target.size(), ints.size());
     for (std::size_t i = 0; i < count; ++i)
-      target[i] = tag->ints[i];
+      target[i] = ints[i];
   };
   loadIntArray("CookingTimes", campfire.cookingProgress);
   loadIntArray("CookingTotalTimes", campfire.cookingTime);
@@ -1412,19 +1374,14 @@ void campfireLoad(BlockEntity &be, const nbt::Tag &in) {
 void beehiveSave(const BlockEntity &be, nbt::Tag &out) {
   const auto &hive = static_cast<const BeehiveBlockEntity &>(be);
   // `output.store("bees", LIST_CODEC, getBees())`：即使为空也写（listOf 的空列表）。
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = 10;
-  list.list = hive.bees;
-  nbt_util::putTag(out, "bees", std::move(list));
+  nbt_util::putTag(out, "bees", nbt::Tag::makeList(10, hive.bees));
   // `output.storeNullable("flower_pos", BlockPos.CODEC, savedFlowerPos)`
   // `BlockPos.CODEC = Codec.INT_STREAM` → TAG_Int_Array[3]。
   if (hive.flowerPos) {
-    nbt::Tag pos;
-    pos.type = 11;
-    pos.ints = {(*hive.flowerPos)[0], (*hive.flowerPos)[1],
-                (*hive.flowerPos)[2]};
-    nbt_util::putTag(out, "flower_pos", std::move(pos));
+    nbt_util::putTag(out, "flower_pos",
+                     nbt::Tag::makeIntArray({(*hive.flowerPos)[0],
+                                             (*hive.flowerPos)[1],
+                                             (*hive.flowerPos)[2]}));
   }
 }
 
@@ -1432,16 +1389,17 @@ void beehiveLoad(BlockEntity &be, const nbt::Tag &in) {
   auto &hive = static_cast<BeehiveBlockEntity &>(be);
   hive.bees.clear();
   hive.flowerPos.reset();
-  if (const nbt::Tag *bees = in.get("bees"); bees && bees->type == 9) {
-    for (const nbt::Tag &entry : bees->list) {
-      if (entry.type == 10)
+  if (const nbt::Tag *bees = in.get("bees"); bees && bees->isList()) {
+    for (const nbt::Tag &entry : bees->asList()) {
+      if (entry.isCompound())
         hive.bees.push_back(entry);
     }
   }
   if (const nbt::Tag *pos = in.get("flower_pos");
-      pos && pos->type == 11 && pos->ints.size() >= 3)
-    hive.flowerPos =
-        std::array<int, 3>{pos->ints[0], pos->ints[1], pos->ints[2]};
+      pos && pos->isIntArray() && pos->asInts().size() >= 3) {
+    const auto &ints = pos->asInts();
+    hive.flowerPos = std::array<int, 3>{ints[0], ints[1], ints[2]};
+  }
 }
 
 // --- Lectern -------------------------------------------------------------
@@ -1490,8 +1448,8 @@ void jukeboxLoad(BlockEntity &be, const nbt::Tag &in) {
     jukebox.item = decodeItem(*record);
   // `input.getLong("ticks_since_song_started").ifPresent(ticks -> setSongWithoutPlaying(...))`
   if (const nbt::Tag *ticks = in.get("ticks_since_song_started");
-      ticks && ticks->type >= 1 && ticks->type <= 4) {
-    const std::int64_t value = ticks->number;
+      ticks && ticks->isInteger()) {
+    const std::int64_t value = ticks->asNumber();
     const std::string id = JukeboxBlockEntity::songIdOf(jukebox.item);
     const JukeboxSongInfo *song = id.empty() ? nullptr : findJukeboxSong(id);
     // `setSongWithoutPlaying` 只在 `!hasFinished(ticks)` 时记录。
@@ -1509,9 +1467,8 @@ void decoratedPotSave(const BlockEntity &be, nbt::Tag &out) {
   // `if (!decorations.equals(EMPTY)) output.store("sherds", PotDecorations.CODEC, ...)`
   // PotDecorations.CODEC = ITEM.byNameCodec().sizeLimitedListOf(4) → TAG_List(String)。
   if (!pot.decorationsEmpty()) {
-    nbt::Tag sherds;
-    sherds.type = 9;
-    sherds.listElementType = 8;
+    nbt::Tag sherds = nbt::Tag::makeList(8);
+    auto &sherdList = sherds.asList();
     // `ordered()` 把 empty 还原成 `minecraft:brick`；列表长度由最靠后的非空面决定
     //（Codec 的 sizeLimitedListOf 允许短于 4 的列表，`getItem(i)` 对越界下标返回 empty）。
     std::size_t last = 0;
@@ -1519,12 +1476,11 @@ void decoratedPotSave(const BlockEntity &be, nbt::Tag &out) {
       if (!pot.sherds[i].empty() && pot.sherds[i] != "minecraft:brick")
         last = i + 1;
     }
+    sherdList.reserve(last);
     for (std::size_t i = 0; i < last; ++i) {
-      nbt::Tag entry;
-      entry.type = 8;
-      entry.text = pot.sherds[i].empty() ? std::string("minecraft:brick")
-                                         : pot.sherds[i];
-      sherds.list.push_back(std::move(entry));
+      sherdList.push_back(nbt::Tag::makeString(
+          pot.sherds[i].empty() ? std::string_view("minecraft:brick")
+                                : std::string_view(pot.sherds[i])));
     }
     nbt_util::putTag(out, "sherds", std::move(sherds));
   }
@@ -1538,12 +1494,13 @@ void decoratedPotLoad(BlockEntity &be, const nbt::Tag &in) {
   pot.sherds = {};
   pot.hasSherds = false;
   pot.item = {};
-  if (const nbt::Tag *sherds = in.get("sherds"); sherds && sherds->type == 9) {
+  if (const nbt::Tag *sherds = in.get("sherds"); sherds && sherds->isList()) {
     pot.hasSherds = true;
-    for (std::size_t i = 0;
-         i < sherds->list.size() && i < pot.sherds.size(); ++i) {
-      if (sherds->list[i].type == 8)
-        pot.sherds[i] = sherds->list[i].text;
+    const auto &sherdList = sherds->asList();
+    for (std::size_t i = 0; i < sherdList.size() && i < pot.sherds.size();
+         ++i) {
+      if (sherdList[i].isString())
+        pot.sherds[i] = sherdList[i].asString();
     }
     if (pot.decorationsEmpty())
       pot.hasSherds = false;
@@ -1629,9 +1586,8 @@ void brushableLoad(BlockEntity &be, const nbt::Tag &in) {
       brushable.item = decodeItem(*item);
   }
   if (const nbt::Tag *dir = in.get("hit_direction");
-      dir && dir->type >= 1 && dir->type <= 4 && dir->number >= 0 &&
-      dir->number <= 5)
-    brushable.hitDirection = static_cast<Direction>(dir->number);
+      dir && dir->isInteger() && dir->asNumber() >= 0 && dir->asNumber() <= 5)
+    brushable.hitDirection = static_cast<Direction>(dir->asNumber());
 }
 
 // --- CopperGolemStatue ---------------------------------------------------
@@ -2010,7 +1966,7 @@ void beehiveTickServer(World &world, Pos pos, const BlockState &state,
     bool changed = false;
     for (auto it = hive.bees.begin(); it != hive.bees.end();) {
       nbt::Tag &occ = *it;
-      if (occ.type != 10) {
+      if (!occ.isCompound()) {
         it = hive.bees.erase(it);
         changed = true;
         continue;
@@ -2268,11 +2224,11 @@ bool signUseWithoutItem(World &world, Pos pos, const BlockState &state,
   }
   // `hasEditableText`：4 行必须全是空文本或纯文本 Component。
   for (const nbt::Tag &line : sign->text(isFront).messages) {
-    if (line.type == 0 || line.type == 8)
+    if (line.isEnd() || line.isString())
       continue;
-    if (line.type == 10) {
+    if (line.isCompound()) {
       const nbt::Tag *text = line.get("text");
-      if (text && text->type == 8)
+      if (text && text->isString())
         continue;
     }
     return false;

@@ -1015,19 +1015,19 @@ int main(int argc, char **argv) {
       std::vector<std::pair<Pos, std::int64_t>> brushablePositions;
       for (const nbt::Tag &tag : center->pendingBlockEntities()) {
         const nbt::Tag *id = tag.get("id");
-        if (!id || id->type != 8 || id->text != "minecraft:brushable_block")
+        if (!id || id->type() != 8 || id->asStringView() != "minecraft:brushable_block")
           continue;
-        const Pos p{static_cast<int>(tag.get("x")->number),
-                    static_cast<int>(tag.get("y")->number),
-                    static_cast<int>(tag.get("z")->number)};
+        const Pos p{static_cast<int>(tag.get("x")->asNumber()),
+                    static_cast<int>(tag.get("y")->asNumber()),
+                    static_cast<int>(tag.get("z")->asNumber())};
         assert(center->getBlockState(p.x, p.y, p.z).is(Blocks::SUSPICIOUS_SAND));
         const nbt::Tag *lt = tag.get("LootTable");
-        assert(lt && lt->type == 8 &&
-               lt->text == "minecraft:archaeology/desert_well");
+        assert(lt && lt->type() == 8 &&
+               lt->asStringView() == "minecraft:archaeology/desert_well");
         const nbt::Tag *seedTag = tag.get("LootTableSeed");
-        assert(seedTag && seedTag->type == 4);
-        assert(seedTag->number == blockPosAsLong(p));
-        brushablePositions.emplace_back(p, seedTag->number);
+        assert(seedTag && seedTag->type() == 4);
+        assert(seedTag->asNumber() == blockPosAsLong(p));
+        brushablePositions.emplace_back(p, seedTag->asNumber());
       }
       assert(brushablePositions.size() == 2);
 
@@ -1065,19 +1065,19 @@ int main(int argc, char **argv) {
         std::string mobId;
         for (const nbt::Tag &tag : center->pendingBlockEntities()) {
           const nbt::Tag *id = tag.get("id");
-          if (!id || id->type != 8 || id->text != "minecraft:mob_spawner")
+          if (!id || id->type() != 8 || id->asStringView() != "minecraft:mob_spawner")
             continue;
-          const Pos p{static_cast<int>(tag.get("x")->number),
-                      static_cast<int>(tag.get("y")->number),
-                      static_cast<int>(tag.get("z")->number)};
+          const Pos p{static_cast<int>(tag.get("x")->asNumber()),
+                      static_cast<int>(tag.get("y")->asNumber()),
+                      static_cast<int>(tag.get("z")->asNumber())};
           assert(p == (Pos{8, 30, 8}));
           const nbt::Tag *sd = tag.get("SpawnData");
-          assert(sd && sd->type == 10);
+          assert(sd && sd->type() == 10);
           const nbt::Tag *ent = sd->get("entity");
-          assert(ent && ent->type == 10);
+          assert(ent && ent->type() == 10);
           const nbt::Tag *entId = ent->get("id");
-          assert(entId && entId->type == 8 && isDungeonMob(entId->text));
-          mobId = entId->text;
+          assert(entId && entId->type() == 8 && isDungeonMob(entId->asStringView()));
+          mobId = entId->asString();
         }
         assert(!mobId.empty());
         seenMobs.insert(mobId);
@@ -1088,11 +1088,11 @@ int main(int argc, char **argv) {
         auto be = world.getBlockEntity(Pos{8, 30, 8});
         assert(be != nullptr && be->type == BlockEntityType::MobSpawner);
         const nbt::Tag *sd = skeletonBlockEntityField(*be, "SpawnData");
-        assert(sd && sd->type == 10);
+        assert(sd && sd->type() == 10);
         const nbt::Tag *ent = sd->get("entity");
-        assert(ent && ent->type == 10);
+        assert(ent && ent->type() == 10);
         const nbt::Tag *entId = ent->get("id");
-        assert(entId && entId->type == 8 && entId->text == mobId);
+        assert(entId && entId->type() == 8 && entId->asStringView() == mobId);
       }
       assert(seenMobs.size() >= 2);
     }
@@ -1109,29 +1109,29 @@ int main(int argc, char **argv) {
       std::vector<std::int32_t> expectedTicks;
       for (const nbt::Tag &tag : center->pendingBlockEntities()) {
         const nbt::Tag *id = tag.get("id");
-        if (!id || id->type != 8 || id->text != "minecraft:beehive")
+        if (!id || id->type() != 8 || id->asStringView() != "minecraft:beehive")
           continue;
-        const Pos p{static_cast<int>(tag.get("x")->number),
-                    static_cast<int>(tag.get("y")->number),
-                    static_cast<int>(tag.get("z")->number)};
+        const Pos p{static_cast<int>(tag.get("x")->asNumber()),
+                    static_cast<int>(tag.get("y")->asNumber()),
+                    static_cast<int>(tag.get("z")->asNumber())};
         const BlockState st = center->getBlockState(p.x, p.y, p.z);
         assert(st.is(Blocks::BEE_NEST));
         assert(st.getView("facing") == "south");
         const nbt::Tag *bees = tag.get("bees");
-        assert(bees && bees->type == 9);
-        assert(bees->list.size() >= 2 && bees->list.size() <= 3);
-        for (const nbt::Tag &occ : bees->list) {
-          assert(occ.type == 10);
+        assert(bees && bees->type() == 9);
+        assert(bees->asList().size() >= 2 && bees->asList().size() <= 3);
+        for (const nbt::Tag &occ : bees->asList()) {
+          assert(occ.type() == 10);
           const nbt::Tag *ed = occ.get("entity_data");
-          assert(ed && ed->type == 10);
+          assert(ed && ed->type() == 10);
           const nbt::Tag *eid = ed->get("id");
-          assert(eid && eid->type == 8 && eid->text == "minecraft:bee");
+          assert(eid && eid->type() == 8 && eid->asStringView() == "minecraft:bee");
           const nbt::Tag *ticks = occ.get("ticks_in_hive");
-          assert(ticks && ticks->type == 3 && ticks->number >= 0 &&
-                 ticks->number <= 598);
+          assert(ticks && ticks->type() == 3 && ticks->asNumber() >= 0 &&
+                 ticks->asNumber() <= 598);
           const nbt::Tag *minTicks = occ.get("min_ticks_in_hive");
-          assert(minTicks && minTicks->type == 3 && minTicks->number == 600);
-          expectedTicks.push_back(static_cast<std::int32_t>(ticks->number));
+          assert(minTicks && minTicks->type() == 3 && minTicks->asNumber() == 600);
+          expectedTicks.push_back(static_cast<std::int32_t>(ticks->asNumber()));
         }
         hivePos = p;
       }
@@ -1145,9 +1145,9 @@ int main(int argc, char **argv) {
       assert(hive->occupantCount() == expectedTicks.size());
       for (std::size_t i = 0; i < expectedTicks.size(); ++i) {
         const nbt::Tag &occ = hive->bees[i];
-        assert(occ.get("entity_data")->get("id")->text == "minecraft:bee");
-        assert(occ.get("ticks_in_hive")->number == expectedTicks[i]);
-        assert(occ.get("min_ticks_in_hive")->number == 600);
+        assert(occ.get("entity_data")->get("id")->asStringView() == "minecraft:bee");
+        assert(occ.get("ticks_in_hive")->asNumber() == expectedTicks[i]);
+        assert(occ.get("min_ticks_in_hive")->asNumber() == 600);
       }
     }
   }

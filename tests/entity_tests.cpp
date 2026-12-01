@@ -1071,32 +1071,17 @@ void entityHeightBoundaries() {
 void storageEntityImport() {
   LoadedWorld loaded;
   loaded.chunks = {{0, 0}};
-  nbt::Tag pos;
-  pos.type = 9;
+  nbt::Tag pos = nbt::Tag::makeList(6);
   for (double value : {0.5, 64.0, 0.5}) {
-    nbt::Tag number;
-    number.type = 6;
-    number.real = value;
-    pos.list.push_back(number);
+    pos.asList().push_back(nbt::Tag::makeDouble(value));
   }
-  nbt::Tag entity;
-  entity.type = 10;
-  nbt::Tag id;
-  id.type = 8;
-  id.text = "minecraft:item";
-  entity.compound["id"] = id;
-  entity.compound["Pos"] = pos;
-  nbt::Tag item;
-  item.type = 10;
-  nbt::Tag itemId;
-  itemId.type = 8;
-  itemId.text = "minecraft:white_carpet";
-  item.compound["id"] = itemId;
-  nbt::Tag count;
-  count.type = 3;
-  count.number = 3;
-  item.compound["count"] = count;
-  entity.compound["Item"] = item;
+  nbt::Tag entity = nbt::Tag::makeCompound();
+  entity.put("id", nbt::Tag::makeString("minecraft:item"));
+  entity.put("Pos", std::move(pos));
+  nbt::Tag item = nbt::Tag::makeCompound();
+  item.put("id", nbt::Tag::makeString("minecraft:white_carpet"));
+  item.put("count", nbt::Tag::makeInt(3));
+  entity.put("Item", std::move(item));
   loaded.entities.push_back(entity);
   World world;
   importWorld(loaded, world);

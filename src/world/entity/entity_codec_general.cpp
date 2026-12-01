@@ -270,24 +270,24 @@ constexpr int kMaxPassengerDepth = 32;
 template <std::size_t N>
 nbt::Tag makeRealList(const std::array<double, N> &values,
                       std::uint8_t elemType) {
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = elemType;
-  list.list.reserve(N);
+  nbt::Tag list = nbt::Tag::makeList(elemType);
+  auto &items = list.asList();
+  items.reserve(N);
   for (double v : values)
-    list.list.push_back(realTag(elemType, v));
+    items.push_back(realTag(elemType, v));
   return list;
 }
 
 template <std::size_t N>
 bool readRealArray(const nbt::Tag *t, std::array<double, N> &out) {
-  if (!t || t->type != 9 || t->list.size() != N)
+  if (!t || !t->isList() || t->asList().size() != N)
     return false;
+  const auto &items = t->asList();
   for (std::size_t i = 0; i < N; ++i) {
-    const nbt::Tag &e = t->list[i];
-    if ((e.type != 5 && e.type != 6) || !std::isfinite(e.real))
+    const nbt::Tag &e = items[i];
+    if ((!e.isFloat() && !e.isDouble()) || !std::isfinite(e.asReal()))
       return false;
-    out[i] = e.real;
+    out[i] = e.asReal();
   }
   return true;
 }
@@ -332,8 +332,7 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
     return {};
   }
 
-  nbt::Tag tag;
-  tag.type = 10;
+  nbt::Tag tag = nbt::Tag::makeCompound();
   addTag(tag, "id", strTag(typeId));
   addTag(tag, "UUID",
          makeIntArray({entity.uuid[0], entity.uuid[1], entity.uuid[2],
@@ -364,12 +363,11 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
   if (entity.isCustomNameVisible())
     addTag(tag, "CustomNameVisible", intTag(1, 1));
   if (!entity.commandTags.empty()) {
-    nbt::Tag tagsList;
-    tagsList.type = 9;
-    tagsList.listElementType = 8;
-    tagsList.list.reserve(entity.commandTags.size());
+    nbt::Tag tagsList = nbt::Tag::makeList(8);
+    auto &items = tagsList.asList();
+    items.reserve(entity.commandTags.size());
     for (const std::string &t : entity.commandTags)
-      tagsList.list.push_back(strTag(t));
+      items.push_back(strTag(t));
     addTag(tag, "Tags", std::move(tagsList));
   }
 
@@ -377,19 +375,18 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
 
   const auto passengers = entity.getPassengers();
   if (!passengers.empty()) {
-    nbt::Tag pList;
-    pList.type = 9;
-    pList.listElementType = 10;
-    pList.list.reserve(passengers.size());
+    nbt::Tag pList = nbt::Tag::makeList(10);
+    auto &pItems = pList.asList();
+    pItems.reserve(passengers.size());
     for (const auto &p : passengers) {
       if (!p || p->isRemoved())
         continue;
       nbt::Tag pt = encodeEntityRecursive(*p, error, depth + 1);
-      if (pt.type == 0)
+      if (pt.isEnd())
         return {};
-      pList.list.push_back(std::move(pt));
+      pItems.push_back(std::move(pt));
     }
-    if (!pList.list.empty())
+    if (!pItems.empty())
       addTag(tag, "Passengers", std::move(pList));
   }
 
@@ -404,18 +401,18 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
     out.detail = "entity Passengers depth limit exceeded";
     return out;
   }
-  if (tag.type != 10) {
+  if (!tag.isCompound()) {
     out.status = DecodeStatus::Corrupt;
     out.detail = "entity entry must be TAG_Compound";
     return out;
   }
   const nbt::Tag *idTag = field(tag, "id");
-  if (!idTag || idTag->type != 8 || idTag->text.empty()) {
+  if (!idTag || !idTag->isString() || idTag->asStringView().empty()) {
     out.status = DecodeStatus::Corrupt;
     out.detail = "entity missing id string";
     return out;
   }
-  const std::string &typeId = idTag->text;
+  const std::string typeId = idTag->asString();
 
   Vec3 pos{};
   Vec3 motion{};
@@ -461,12 +458,13 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
   // 源码对照 `Entity.load`：载入时 `setYHeadRot(getYRot())`（非生物基类为空操作）。
   ent->setYHeadRot(yaw);
   if (const nbt::Tag *u = field(tag, "UUID")) {
-    if (u->type != 11 || u->ints.size() != 4) {
+    if (!u->isIntArray() || u->asInts().size() != 4) {
       out.status = DecodeStatus::Corrupt;
       out.detail = "entity UUID must be IntArray[4]";
       return out;
     }
-    ent->uuid = {u->ints[0], u->ints[1], u->ints[2], u->ints[3]};
+    const auto &ints = u->asInts();
+    ent->uuid = {ints[0], ints[1], ints[2], ints[3]};
   }
   if (auto og = integerField(tag, "OnGround"))
     ent->onGround = *og != 0;
@@ -485,19 +483,19 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
   if (auto inv = integerField(tag, "Invisible"))
     ent->setInvisible(*inv != 0);
   if (const nbt::Tag *name = field(tag, "CustomName")) {
-    if (name->type != 8) {
+    if (!name->isString()) {
       out.status = DecodeStatus::Corrupt;
       out.detail = "entity CustomName must be TAG_String";
       return out;
     }
-    ent->setCustomName(name->text);
+    ent->setCustomName(name->asString());
   }
   if (auto v = integerField(tag, "CustomNameVisible"))
     ent->setCustomNameVisible(*v != 0);
-  if (const nbt::Tag *tags = field(tag, "Tags"); tags && tags->type == 9) {
-    for (const nbt::Tag &entry : tags->list) {
-      if (entry.type == 8 && !entry.text.empty())
-        ent->commandTags.insert(entry.text);
+  if (const nbt::Tag *tags = field(tag, "Tags"); tags && tags->isList()) {
+    for (const nbt::Tag &entry : tags->asList()) {
+      if (entry.isString() && !entry.asStringView().empty())
+        ent->commandTags.insert(entry.asString());
     }
   }
   ent->syncDataFields();
@@ -507,14 +505,14 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
   out.entities.push_back(ent);
 
   if (const nbt::Tag *passengers = field(tag, "Passengers")) {
-    if (passengers->type != 9) {
+    if (!passengers->isList()) {
       out.status = DecodeStatus::Corrupt;
       out.detail = "entity Passengers must be TAG_List";
       out.entity.reset();
       out.entities.clear();
       return out;
     }
-    for (const nbt::Tag &pTag : passengers->list) {
+    for (const nbt::Tag &pTag : passengers->asList()) {
       DecodedGeneralEntity child =
           decodeEntityRecursive(world, pTag, depth + 1);
       if (child.status != DecodeStatus::Ok || !child.entity) {
@@ -562,15 +560,15 @@ decodeGeneralEntityChunk(World &world, std::span<const std::uint8_t> bytes) {
     result.detail = "entity DataVersion is not 4786";
     return result;
   }
-  if (!position || position->type != 11 || position->ints.size() != 2 ||
-      !entities || entities->type != 9) {
+  if (!position || !position->isIntArray() || position->asInts().size() != 2 ||
+      !entities || !entities->isList()) {
     result.status = DecodeStatus::Corrupt;
     result.detail = "invalid entity chunk root Position or Entities";
     return result;
   }
-  result.chunkX = position->ints[0];
-  result.chunkZ = position->ints[1];
-  for (const nbt::Tag &entry : entities->list) {
+  result.chunkX = position->asInts()[0];
+  result.chunkZ = position->asInts()[1];
+  for (const nbt::Tag &entry : entities->asList()) {
     DecodedGeneralEntity decoded = decodeEntityNbt(world, entry);
     if (decoded.status != DecodeStatus::Ok || !decoded.entity) {
       result.status = decoded.status;
@@ -592,7 +590,7 @@ std::vector<std::uint8_t> encodeGeneralEntityChunk(
     std::span<const Entity *const> rootEntities, std::string &error) {
   error.clear();
   nbt::RootTag root = emptyEntityRoot(chunkX, chunkZ);
-  nbt::Tag &list = root.value.compound.at("Entities");
+  auto &list = root.value.get("Entities")->asList();
   std::set<std::array<std::int32_t, 4>> seenUuids;
   for (const Entity *e : rootEntities) {
     if (!e || e->isRemoved() || e->isPlayer() || e->isPassenger())
@@ -603,9 +601,9 @@ std::vector<std::uint8_t> encodeGeneralEntityChunk(
       return {};
     }
     nbt::Tag encoded = encodeEntityNbt(*e, error);
-    if (encoded.type == 0)
+    if (encoded.isEnd())
       return {};
-    list.list.push_back(std::move(encoded));
+    list.push_back(std::move(encoded));
   }
   return nbt::writeRoot(root);
 }

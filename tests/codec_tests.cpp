@@ -57,19 +57,17 @@ struct NbtCodec<Dummy> {
     nbt_util::putTag(tag, "id", nbt_util::int32Tag(value.id));
     nbt_util::putTag(tag, "name", nbt_util::strTag(value.name));
     if (options.includeWeights) {
-      nbt::Tag list;
-      list.type = 9;
-      list.listElementType = 6;
-      list.list.reserve(value.weights.size());
+      nbt::Tag list = nbt::Tag::makeList(6);
+      list.asList().reserve(value.weights.size());
       for (double weight : value.weights)
-        list.list.push_back(nbt_util::doubleTag(weight));
+        list.asList().push_back(nbt_util::doubleTag(weight));
       nbt_util::putTag(tag, "weights", std::move(list));
     }
     return tag;
   }
 
   static CodecResult<Dummy> decode(const nbt::Tag &tag) {
-    if (tag.type != 10)
+    if (!tag.isCompound())
       return CodecResult<Dummy>::fail(CodecErrorCode::InvalidType,
                                       "Dummy requires a compound tag");
     Dummy out;
@@ -88,16 +86,16 @@ struct NbtCodec<Dummy> {
     out.name = std::string(*name);
 
     if (const nbt::Tag *weights = nbt_util::getField(tag, "weights")) {
-      if (weights->type != 9 ||
-          (weights->listElementType != 6 && !weights->list.empty()))
+      if (!weights->isList() ||
+          (weights->listElementType() != 6 && !weights->asList().empty()))
         return CodecResult<Dummy>::fail(CodecErrorCode::InvalidType,
                                         "weights must be a list of doubles");
-      out.weights.reserve(weights->list.size());
-      for (const nbt::Tag &weight : weights->list) {
-        if (weight.type != 6)
+      out.weights.reserve(weights->asList().size());
+      for (const nbt::Tag &weight : weights->asList()) {
+        if (!weight.isDouble())
           return CodecResult<Dummy>::fail(CodecErrorCode::InvalidType,
                                           "weights must be a list of doubles");
-        out.weights.push_back(weight.real);
+        out.weights.push_back(weight.asReal());
       }
     }
     return CodecResult<Dummy>::ok(std::move(out));
@@ -171,24 +169,24 @@ void testCodecResultFailure() {
 
 void testPutTagMaintainsCompoundOrder() {
   nbt::Tag compound = nbt_util::compoundTag();
-  assert(compound.type == 10);
-  assert(compound.compound.empty());
-  assert(compound.compoundOrder.empty());
+  assert(compound.isCompound());
+  assert(compound.asCompound().empty());
+  assert(compound.asCompound().keys().empty());
 
   nbt_util::putTag(compound, "first", nbt_util::int32Tag(1));
   nbt_util::putTag(compound, "second", nbt_util::strTag("two"));
-  assert(compound.compound.size() == 2);
-  assert(compound.compoundOrder.size() == 2);
-  assert(compound.compoundOrder[0] == "first");
-  assert(compound.compoundOrder[1] == "second");
+  assert(compound.asCompound().size() == 2);
+  assert(compound.asCompound().keys().size() == 2);
+  assert(compound.asCompound().keys()[0] == "first");
+  assert(compound.asCompound().keys()[1] == "second");
 
   // 覆盖已有键：就地替换值，绝不重复追加顺序项。
   nbt_util::putTag(compound, "first", nbt_util::longTag(99));
-  assert(compound.compoundOrder.size() == 2);
-  assert(compound.compoundOrder[0] == "first");
-  assert(compound.compoundOrder[1] == "second");
-  assert(compound.compound.size() == 2);
-  assert(compound.compound.at("first").type == 4);
+  assert(compound.asCompound().keys().size() == 2);
+  assert(compound.asCompound().keys()[0] == "first");
+  assert(compound.asCompound().keys()[1] == "second");
+  assert(compound.asCompound().size() == 2);
+  assert(compound.get("first") != nullptr && compound.get("first")->isLong());
   const auto overwritten = nbt_util::getInt(compound, "first");
   assert(overwritten.has_value());
   assert(*overwritten == 99);
@@ -196,20 +194,20 @@ void testPutTagMaintainsCompoundOrder() {
   // 反复覆盖同一键同样不增长顺序表。
   for (int i = 0; i < 5; ++i)
     nbt_util::putTag(compound, "second", nbt_util::int32Tag(i));
-  assert(compound.compoundOrder.size() == 2);
+  assert(compound.asCompound().keys().size() == 2);
   const auto values = nbt_util::getInt(compound, "second");
   assert(values.has_value());
   assert(*values == 4);
 
   // 顺序表必须覆盖全部键，否则写盘会退化为 map 序（26.1 键序保持契约）。
-  assert(compound.compoundOrder.size() == compound.compound.size());
+  assert(compound.asCompound().keys().size() == compound.asCompound().size());
   const nbt::RootTag root{std::string{}, compound};
   const std::vector<std::uint8_t> bytes = nbt::writeRoot(root);
   const nbt::RootTag reparsed = nbt::parseRoot(bytes);
   assert(nbt_util::tagsEqual(reparsed.value, compound));
-  assert(reparsed.value.compoundOrder.size() == 2);
-  assert(reparsed.value.compoundOrder[0] == "first");
-  assert(reparsed.value.compoundOrder[1] == "second");
+  assert(reparsed.value.asCompound().keys().size() == 2);
+  assert(reparsed.value.asCompound().keys()[0] == "first");
+  assert(reparsed.value.asCompound().keys()[1] == "second");
 }
 
 // ---- 1.3 第 3 组：tagsEqual 的递归语义比较 ----
@@ -223,7 +221,7 @@ void testTagsEqualNestedCompound() {
   nbt_util::putTag(left, "inner", innerA);
   nbt_util::putTag(left, "flag", nbt_util::byteTag(1));
 
-  // 右侧刻意用相反插入顺序构造，使 compoundOrder 与左侧不同。
+  // 右侧刻意用相反插入顺序构造，使键序与左侧不同。
   nbt::Tag innerB = nbt_util::compoundTag();
   nbt_util::putTag(innerB, "y", nbt_util::strTag("why"));
   nbt_util::putTag(innerB, "x", nbt_util::int32Tag(1));
@@ -231,8 +229,8 @@ void testTagsEqualNestedCompound() {
   nbt_util::putTag(right, "flag", nbt_util::byteTag(1));
   nbt_util::putTag(right, "inner", innerB);
 
-  assert(left.compoundOrder[0] == "inner");
-  assert(right.compoundOrder[0] == "flag");
+  assert(left.asCompound().keys()[0] == "inner");
+  assert(right.asCompound().keys()[0] == "flag");
   assert(nbt_util::tagsEqual(left, right)); // 忽略键序差异
 
   assert(nbt_util::tagsEqual(nbt_util::compoundTag(), nbt_util::compoundTag()));
@@ -258,41 +256,33 @@ void testTagsEqualNestedCompound() {
 }
 
 void testTagsEqualLists() {
-  nbt::Tag listA;
-  listA.type = 9;
-  listA.listElementType = 3;
+  nbt::Tag listA = nbt::Tag::makeList(3);
   for (std::int32_t value = 0; value < 3; ++value)
-    listA.list.push_back(nbt_util::int32Tag(value));
+    listA.asList().push_back(nbt_util::int32Tag(value));
 
   nbt::Tag listB = listA;
   assert(nbt_util::tagsEqual(listA, listB));
 
-  listB.list[2] = nbt_util::int32Tag(9);
+  listB.asList()[2] = nbt_util::int32Tag(9);
   assert(!nbt_util::tagsEqual(listA, listB));
 
   listB = listA;
-  listB.list.push_back(nbt_util::int32Tag(3));
+  listB.asList().push_back(nbt_util::int32Tag(3));
   assert(!nbt_util::tagsEqual(listA, listB));
 
   // 元素类型是列表签名的一部分，即使元素内容为空也不可变。
-  nbt::Tag emptyInts;
-  emptyInts.type = 9;
-  emptyInts.listElementType = 3;
-  nbt::Tag emptyStrings;
-  emptyStrings.type = 9;
-  emptyStrings.listElementType = 8;
+  nbt::Tag emptyInts = nbt::Tag::makeList(3);
+  nbt::Tag emptyStrings = nbt::Tag::makeList(8);
   assert(!nbt_util::tagsEqual(emptyInts, emptyStrings));
 
   // 列表内嵌 Compound 时递归比较。
-  nbt::Tag nestedList;
-  nestedList.type = 9;
-  nestedList.listElementType = 10;
+  nbt::Tag nestedList = nbt::Tag::makeList(10);
   nbt::Tag element = nbt_util::compoundTag();
   nbt_util::putTag(element, "k", nbt_util::strTag("v"));
-  nestedList.list.push_back(element);
+  nestedList.asList().push_back(element);
   nbt::Tag nestedListCopy = nestedList;
   assert(nbt_util::tagsEqual(nestedList, nestedListCopy));
-  nestedListCopy.list[0] = nbt_util::compoundTag();
+  nestedListCopy.asList()[0] = nbt_util::compoundTag();
   assert(!nbt_util::tagsEqual(nestedList, nestedListCopy));
 }
 
@@ -320,28 +310,22 @@ void testTagsEqualNaN() {
 }
 
 void testTagsEqualArraysAndUnmodeled() {
-  nbt::Tag bytesA;
-  bytesA.type = 7;
-  bytesA.bytes = {1, 2, 3};
+  nbt::Tag bytesA = nbt::Tag::makeByteArray({1, 2, 3});
   nbt::Tag bytesB = bytesA;
   assert(nbt_util::tagsEqual(bytesA, bytesB));
-  bytesB.bytes.back() = 4;
+  bytesB.asBytes().back() = 4;
   assert(!nbt_util::tagsEqual(bytesA, bytesB));
 
-  nbt::Tag intsA;
-  intsA.type = 11;
-  intsA.ints = {1, 2};
+  nbt::Tag intsA = nbt::Tag::makeIntArray({1, 2});
   nbt::Tag intsB = intsA;
   assert(nbt_util::tagsEqual(intsA, intsB));
-  intsB.ints.push_back(3);
+  intsB.asInts().push_back(3);
   assert(!nbt_util::tagsEqual(intsA, intsB));
 
-  nbt::Tag longsA;
-  longsA.type = 12;
-  longsA.longs = {1LL << 33};
+  nbt::Tag longsA = nbt::Tag::makeLongArray({1LL << 33});
   nbt::Tag longsB = longsA;
   assert(nbt_util::tagsEqual(longsA, longsB));
-  longsB.longs[0] = 0;
+  longsB.asLongs()[0] = 0;
   assert(!nbt_util::tagsEqual(longsA, longsB));
 
   assert(nbt_util::tagsEqual(nbt_util::strTag("a"), nbt_util::strTag("a")));
@@ -366,7 +350,7 @@ void testNbtUtilAccessors() {
   nbt_util::putTag(tag, "zero", nbt_util::byteTag(0));
 
   assert(nbt_util::getField(tag, "short") != nullptr);
-  assert(nbt_util::getField(tag, "short")->type == 2);
+  assert(nbt_util::getField(tag, "short")->type() == 2);
   assert(nbt_util::getField(tag, "missing") == nullptr);
   // 非 Compound 标签不参与字段查找。
   assert(nbt_util::getField(nbt_util::strTag("x"), "k") == nullptr);
@@ -420,20 +404,20 @@ void testNbtCodableContract() {
 
   const Dummy original{7, "redstone", {0.5, 1.25, -3.0}};
   const nbt::Tag encoded = codec::encodeNbt(original);
-  assert(encoded.type == 10);
-  assert(encoded.compoundOrder.size() == 3);
-  assert(encoded.compoundOrder[0] == "id");
-  assert(encoded.compoundOrder[1] == "name");
-  assert(encoded.compoundOrder[2] == "weights");
-  assert(encoded.compound.at("id").type == 3);
-  assert(encoded.compound.at("id").number == 7);
-  assert(encoded.compound.at("name").type == 8);
-  assert(encoded.compound.at("name").text == "redstone");
-  const nbt::Tag &weights = encoded.compound.at("weights");
-  assert(weights.type == 9);
-  assert(weights.listElementType == 6);
-  assert(weights.list.size() == 3);
-  assert(weights.list[0].real == 0.5);
+  assert(encoded.isCompound());
+  assert(encoded.asCompound().keys().size() == 3);
+  assert(encoded.asCompound().keys()[0] == "id");
+  assert(encoded.asCompound().keys()[1] == "name");
+  assert(encoded.asCompound().keys()[2] == "weights");
+  assert(encoded.get("id")->type() == 3);
+  assert(encoded.get("id")->asNumber() == 7);
+  assert(encoded.get("name")->type() == 8);
+  assert(encoded.get("name")->asStringView() == "redstone");
+  const nbt::Tag *weights = encoded.get("weights");
+  assert(weights != nullptr && weights->isList());
+  assert(weights->listElementType() == 6);
+  assert(weights->asList().size() == 3);
+  assert(weights->asList()[0].asReal() == 0.5);
 
   // 直接往返。
   const auto decoded = codec::decodeNbt<Dummy>(encoded);
@@ -447,14 +431,14 @@ void testNbtCodableContract() {
   const nbt::RootTag reparsed = nbt::parseRoot(bytes);
   assert(reparsed.name == "dummy");
   assert(nbt_util::tagsEqual(reparsed.value, encoded));
-  assert(reparsed.value.compoundOrder.size() == 3);
+  assert(reparsed.value.asCompound().keys().size() == 3);
   const auto fromBinary = codec::decodeNbt<Dummy>(reparsed.value);
   assert(fromBinary.hasValue());
   assert(fromBinary.value() == original);
 
   // 带编码选项的重载。
   const nbt::Tag lean = codec::encodeNbt(original, DummyEncodeOptions{false});
-  assert(lean.compound.size() == 2);
+  assert(lean.asCompound().size() == 2);
   assert(nbt_util::getField(lean, "weights") == nullptr);
   const auto leanDecoded = codec::decodeNbt<Dummy>(lean);
   assert(leanDecoded.hasValue());
@@ -498,8 +482,8 @@ void testItemStackNbtCodec() {
   // 空栈编码为**空** Compound（没有 id / count），因此不再满足 decode 的最低契约：
   // 「空标签」按计划归为 InvalidType，既有 decodeItemStackNbt 也随之返回 nullopt。
   const nbt::Tag emptyTag = codec::encodeNbt(ItemStack{});
-  assert(emptyTag.type == 10);
-  assert(emptyTag.compound.empty());
+  assert(emptyTag.isCompound());
+  assert(emptyTag.asCompound().empty());
   const auto emptyDecoded = codec::decodeNbt<ItemStack>(emptyTag);
   assert(!emptyDecoded.hasValue());
   assert(emptyDecoded.code() == codec::CodecErrorCode::InvalidType);
@@ -508,15 +492,15 @@ void testItemStackNbtCodec() {
   // 26.1 键名/类型：id(String) + count(Int) + components(Compound)。
   ItemStack plain = itemStack("minecraft:diamond_pickaxe", 1);
   const nbt::Tag plainTag = codec::encodeNbt(plain);
-  assert(plainTag.compound.at("id").type == 8);
-  assert(plainTag.compound.at("id").text == "minecraft:diamond_pickaxe");
-  assert(plainTag.compound.at("count").type == 3);
-  assert(plainTag.compound.at("count").number == 1);
+  assert(plainTag.get("id")->type() == 8);
+  assert(plainTag.get("id")->asStringView() == "minecraft:diamond_pickaxe");
+  assert(plainTag.get("count")->type() == 3);
+  assert(plainTag.get("count")->asNumber() == 1);
   assert(nbt_util::getField(plainTag, "components") == nullptr);
 
   // 旧存档口径：Count(Byte) 键。
   const nbt::Tag legacyTag = codec::encodeNbt(plain, ItemStackNbtOptions{false});
-  assert(legacyTag.compound.at("Count").type == 1);
+  assert(legacyTag.get("Count")->type() == 1);
   assert(nbt_util::getField(legacyTag, "count") == nullptr);
   const auto legacyDecoded = codec::decodeNbt<ItemStack>(legacyTag);
   assert(legacyDecoded.hasValue());
@@ -528,15 +512,15 @@ void testItemStackNbtCodec() {
   pick = withItemEnchantment(pick, "minecraft:efficiency", 5);
   pick = withItemEnchantment(pick, "minecraft:unbreaking", 3);
   const nbt::Tag pickTag = codec::encodeNbt(pick);
-  const nbt::Tag &pickComp = pickTag.compound.at("components");
-  assert(pickComp.type == 10);
-  assert(pickComp.compound.at("minecraft:damage").type == 3);
-  assert(pickComp.compound.at("minecraft:damage").number == 42);
-  assert(pickComp.compound.at("minecraft:custom_name").text == "Miner");
-  const nbt::Tag &enchants = pickComp.compound.at("minecraft:enchantments");
-  assert(enchants.type == 10);
-  assert(enchants.compound.at("minecraft:efficiency").number == 5);
-  assert(enchants.compound.at("minecraft:unbreaking").number == 3);
+  const nbt::Tag *pickComp = pickTag.get("components");
+  assert(pickComp != nullptr && pickComp->isCompound());
+  assert(pickComp->get("minecraft:damage")->type() == 3);
+  assert(pickComp->get("minecraft:damage")->asNumber() == 42);
+  assert(pickComp->get("minecraft:custom_name")->asStringView() == "Miner");
+  const nbt::Tag *enchants = pickComp->get("minecraft:enchantments");
+  assert(enchants != nullptr && enchants->isCompound());
+  assert(enchants->get("minecraft:efficiency")->asNumber() == 5);
+  assert(enchants->get("minecraft:unbreaking")->asNumber() == 3);
   const auto pickDecoded = codec::decodeNbt<ItemStack>(pickTag);
   assert(pickDecoded.hasValue());
   assert(pickDecoded.value() == pick);
@@ -555,17 +539,18 @@ void testItemStackNbtCodec() {
   ItemStack potion =
       withItemComponents(itemStack("minecraft:potion", 1), potionComp);
   const nbt::Tag potionTag = codec::encodeNbt(potion);
-  const nbt::Tag &contents =
-      potionTag.compound.at("components").compound.at("minecraft:potion_contents");
-  assert(contents.type == 10);
-  assert(contents.compound.at("potion").text == "minecraft:healing");
-  assert(contents.compound.at("custom_color").number == 0x123456);
-  assert(contents.compound.at("custom_name").text == "custom_elixir");
-  const nbt::Tag &effects = contents.compound.at("custom_effects");
-  assert(effects.type == 9 && effects.listElementType == 10);
-  assert(effects.list.size() == 1);
-  assert(effects.list[0].compound.at("id").text == "minecraft:speed");
-  assert(effects.list[0].compound.at("amplifier").type == 1);
+  const nbt::Tag *contents =
+      potionTag.get("components")->get("minecraft:potion_contents");
+  assert(contents != nullptr && contents->isCompound());
+  assert(contents->get("potion")->asStringView() == "minecraft:healing");
+  assert(contents->get("custom_color")->asNumber() == 0x123456);
+  assert(contents->get("custom_name")->asStringView() == "custom_elixir");
+  const nbt::Tag *effects = contents->get("custom_effects");
+  assert(effects != nullptr && effects->isList() &&
+         effects->listElementType() == 10);
+  assert(effects->asList().size() == 1);
+  assert(effects->asList()[0].get("id")->asStringView() == "minecraft:speed");
+  assert(effects->asList()[0].get("amplifier")->type() == 1);
   const auto potionDecoded = codec::decodeNbt<ItemStack>(potionTag);
   assert(potionDecoded.hasValue());
   assert(potionDecoded.value() == potion);
@@ -587,14 +572,15 @@ void testItemStackNbtCodec() {
   ItemStack shulker =
       withItemComponents(itemStack("minecraft:shulker_box", 1), boxComp);
   const nbt::Tag shulkerTag = codec::encodeNbt(shulker);
-  const nbt::Tag &container =
-      shulkerTag.compound.at("components").compound.at("minecraft:container");
-  assert(container.type == 9 && container.listElementType == 10);
+  const nbt::Tag *container =
+      shulkerTag.get("components")->get("minecraft:container");
+  assert(container != nullptr && container->isList() &&
+         container->listElementType() == 10);
   // 空槽位（index 1）不写入，只有两个条目。
-  assert(container.list.size() == 2);
-  assert(container.list[0].compound.at("slot").number == 0);
-  assert(container.list[0].compound.at("item").compound.at("count").number == 12);
-  assert(container.list[1].compound.at("slot").number == 2);
+  assert(container->asList().size() == 2);
+  assert(container->asList()[0].get("slot")->asNumber() == 0);
+  assert(container->asList()[0].get("item")->get("count")->asNumber() == 12);
+  assert(container->asList()[1].get("slot")->asNumber() == 2);
   const auto shulkerDecoded = codec::decodeNbt<ItemStack>(shulkerTag);
   assert(shulkerDecoded.hasValue());
   assert(shulkerDecoded.value() == shulker);
@@ -616,20 +602,15 @@ void testItemStackNbtCodec() {
   assert(extraDecoded.hasValue());
   assert(extraDecoded.value().components->extraComponents.size() == 1);
   const nbt::Tag reencoded = codec::encodeNbt(extraDecoded.value());
-  const nbt::Tag &rewritten =
-      reencoded.compound.at("components").compound.at("minecraft:future_component");
-  assert(rewritten.compound.at("level").number == 9);
+  const nbt::Tag *rewritten =
+      reencoded.get("components")->get("minecraft:future_component");
+  assert(rewritten != nullptr && rewritten->get("level")->asNumber() == 9);
 
   // --- 错误语义：非 Compound / 缺 id / 空 id ---
   const auto notCompound = codec::decodeNbt<ItemStack>(nbt_util::strTag("nope"));
   assert(!notCompound.hasValue());
   assert(notCompound.code() == codec::CodecErrorCode::InvalidType);
-  const nbt::Tag listRoot = [] {
-    nbt::Tag t;
-    t.type = 9;
-    t.listElementType = 10;
-    return t;
-  }();
+  const nbt::Tag listRoot = nbt::Tag::makeList(10);
   assert(codec::decodeNbt<ItemStack>(listRoot).code() ==
          codec::CodecErrorCode::InvalidType);
 
@@ -694,11 +675,11 @@ void testItemStackNbtCodec() {
   solo.hiddenEffect =
       std::make_unique<MobEffectInstance>(MobEffectId::Regeneration, 300, 1);
   const nbt::Tag soloTag = codec::encodeNbt(solo);
-  assert(soloTag.compound.at("id").text == "minecraft:regeneration");
-  assert(soloTag.compound.at("duration").type == 3);
-  assert(soloTag.compound.at("duration").number == 600);
-  assert(soloTag.compound.at("amplifier").type == 1);
-  assert(soloTag.compound.at("show_icon").number == 0);
+  assert(soloTag.get("id")->asStringView() == "minecraft:regeneration");
+  assert(soloTag.get("duration")->type() == 3);
+  assert(soloTag.get("duration")->asNumber() == 600);
+  assert(soloTag.get("amplifier")->type() == 1);
+  assert(soloTag.get("show_icon")->asNumber() == 0);
   const auto soloDecoded = codec::decodeNbt<MobEffectInstance>(soloTag);
   assert(soloDecoded.hasValue());
   assert(soloDecoded.value() == solo);
@@ -737,10 +718,8 @@ void testItemStackNbtCodec() {
 
   // 同一语义也适用于物品组件内的 custom_effects。
   nbt::Tag pot = nbt_util::compoundTag();
-  nbt::Tag effList;
-  effList.type = 9;
-  effList.listElementType = 10;
-  effList.list.push_back(brokenHidden);
+  nbt::Tag effList = nbt::Tag::makeList(10);
+  effList.asList().push_back(brokenHidden);
   nbt_util::putTag(pot, "custom_effects", std::move(effList));
   nbt::Tag stackTag = nbt_util::compoundTag();
   nbt_util::putTag(stackTag, "id", nbt_util::strTag("minecraft:potion"));
@@ -806,7 +785,8 @@ void testAllComponentsNbtRoundTrip() {
 
   // 15 个 26.1 组件键必须全部出现，且不产生重复。
   const nbt::Tag encoded = codec::encodeNbt(original);
-  const nbt::Tag &comps = encoded.compound.at("components");
+  const nbt::Tag *comps = encoded.get("components");
+  assert(comps != nullptr && comps->isCompound());
   const std::vector<std::string_view> expectedKeys = {
       "minecraft:max_stack_size",   "minecraft:max_damage",
       "minecraft:damage",           "minecraft:unbreakable",
@@ -818,10 +798,10 @@ void testAllComponentsNbtRoundTrip() {
       "minecraft:charged_projectiles"};
   assert(expectedKeys.size() == 15);
   for (std::string_view key : expectedKeys)
-    assert(comps.compound.count(std::string(key)) == 1);
+    assert(comps->contains(key));
   // 未知组件必须原样回写。
-  assert(comps.compound.count("custom:foo") == 1);
-  assert(comps.compound.at("custom:foo").compound.at("level").number == 9);
+  assert(comps->contains("custom:foo"));
+  assert(comps->get("custom:foo")->get("level")->asNumber() == 9);
   // 组件写盘顺序 = 描述表物理顺序（与重构前逐字节一致），未知组件追加在末尾。
   const std::vector<std::string> expectedOrder = [&] {
     std::vector<std::string> order;
@@ -831,7 +811,7 @@ void testAllComponentsNbtRoundTrip() {
     order.emplace_back("custom:foo");
     return order;
   }();
-  assert(comps.compoundOrder == expectedOrder);
+  assert(comps->asCompound().keys() == expectedOrder);
 
   // NBT 往返：语义相等 + 每个字段逐一核对。
   const auto decoded = codec::decodeNbt<ItemStack>(encoded);
@@ -870,13 +850,13 @@ void testAllComponentsNbtRoundTrip() {
          d.bundleContents[0].count == 3);
   assert(d.blockState == comp.blockState);
   assert(d.extraComponents.size() == 1);
-  assert(d.extraComponents.at("custom:foo").compound.at("level").number == 9);
+  assert(d.extraComponents.at("custom:foo").get("level")->asNumber() == 9);
 
-  // 二进制写盘再解析，仍然逐字节一致（compoundOrder 与 Tag 类型都被保留）。
+  // 二进制写盘再解析，仍然逐字节一致（键序与 Tag 类型都被保留）。
   const nbt::RootTag root{std::string{"stack"}, encoded};
   const nbt::RootTag reparsed = nbt::parseRoot(nbt::writeRoot(root));
-  assert(reparsed.value.compound.at("components").compoundOrder ==
-         comps.compoundOrder);
+  assert(reparsed.value.get("components")->asCompound().keys() ==
+         comps->asCompound().keys());
   assert(nbt_util::tagsEqual(reparsed.value, encoded));
 }
 
@@ -897,8 +877,8 @@ void testComponentNbtTypeMismatchFallsBackToExtra() {
   assert(!d.customName.has_value());
   assert(d.enchantments.empty());
   assert(d.extraComponents.size() == 2);
-  assert(d.extraComponents.at("minecraft:custom_name").type == 3);
-  assert(d.extraComponents.at("minecraft:enchantments").type == 8);
+  assert(d.extraComponents.at("minecraft:custom_name").type() == 3);
+  assert(d.extraComponents.at("minecraft:enchantments").type() == 8);
 
   // unbreakable 在迁移前不校验类型，任何 Tag 都置位（保持现状，不引入行为变化）。
   nbt::Tag comps2 = nbt_util::compoundTag();
@@ -990,11 +970,9 @@ void testComponentNbtLenientDecode() {
     nbt_util::putTag(good, "duration", nbt_util::int32Tag(50));
     nbt::Tag broken = nbt_util::compoundTag();
     nbt_util::putTag(broken, "id", nbt_util::strTag("minecraft:no_such_effect"));
-    nbt::Tag effects;
-    effects.type = 9;
-    effects.listElementType = 10;
-    effects.list.push_back(good);
-    effects.list.push_back(broken);
+    nbt::Tag effects = nbt::Tag::makeList(10);
+    effects.asList().push_back(good);
+    effects.asList().push_back(broken);
     nbt::Tag pot = nbt_util::compoundTag();
     nbt_util::putTag(pot, "custom_effects", std::move(effects));
     nbt::Tag c = nbt_util::compoundTag();
@@ -1005,9 +983,7 @@ void testComponentNbtLenientDecode() {
     assert(r.value().components->potionCustomEffects[0].duration == 50);
   }
   { // container 越界槽位（>255 / <0）与坏物品条目都要跳过
-    nbt::Tag list;
-    list.type = 9;
-    list.listElementType = 10;
+    nbt::Tag list = nbt::Tag::makeList(10);
     for (int slot : {0, 300, -1, 2}) {
       nbt::Tag entry = nbt_util::compoundTag();
       nbt_util::putTag(entry, "slot", nbt_util::int32Tag(slot));
@@ -1015,7 +991,7 @@ void testComponentNbtLenientDecode() {
       nbt_util::putTag(item, "id", nbt_util::strTag("minecraft:apple"));
       nbt_util::putTag(item, "count", nbt_util::int32Tag(1));
       nbt_util::putTag(entry, "item", std::move(item));
-      list.list.push_back(std::move(entry));
+      list.asList().push_back(std::move(entry));
     }
     nbt::Tag c = nbt_util::compoundTag();
     nbt_util::putTag(c, "minecraft:container", std::move(list));
@@ -1029,17 +1005,15 @@ void testComponentNbtLenientDecode() {
   }
   { // bundle_contents / charged_projectiles：条目位置保持不变，解码失败的条目留空
     // （既有语义：`decodeStackList` 只在解码成功时 push_back，不压缩列表）。
-    nbt::Tag list;
-    list.type = 9;
-    list.listElementType = 10;
+    nbt::Tag list = nbt::Tag::makeList(10);
     nbt::Tag bad = nbt_util::compoundTag();
     nbt_util::putTag(bad, "id", nbt_util::strTag("minecraft:no_such_item"));
     nbt_util::putTag(bad, "count", nbt_util::int32Tag(1));
-    list.list.push_back(std::move(bad));
+    list.asList().push_back(std::move(bad));
     nbt::Tag good = nbt_util::compoundTag();
     nbt_util::putTag(good, "id", nbt_util::strTag("minecraft:apple"));
     nbt_util::putTag(good, "count", nbt_util::int32Tag(2));
-    list.list.push_back(std::move(good));
+    list.asList().push_back(std::move(good));
     nbt::Tag c = nbt_util::compoundTag();
     nbt_util::putTag(c, "minecraft:bundle_contents", list);
     nbt_util::putTag(c, "minecraft:charged_projectiles", list);
@@ -1078,28 +1052,28 @@ void testMerchantOfferNbtCodec() {
 
   // --- 26.1 键名 / Tag 类型 / 写出顺序 ---
   const nbt::Tag encoded = codec::encodeNbt(offer);
-  assert(encoded.type == 10);
+  assert(encoded.isCompound());
   const std::vector<std::string> expectedOrder = {
       "buy",    "buyB",        "sell",  "uses",   "maxUses",
       "rewardExp", "specialPrice", "demand", "priceMultiplier", "xp"};
-  assert(encoded.compoundOrder == expectedOrder);
-  assert(encoded.compound.at("buy").type == 10);
-  assert(encoded.compound.at("buyB").type == 10);
-  assert(encoded.compound.at("sell").type == 10);
-  assert(encoded.compound.at("uses").type == 3);
-  assert(encoded.compound.at("uses").number == 2);
-  assert(encoded.compound.at("maxUses").type == 3);
-  assert(encoded.compound.at("maxUses").number == 16);
-  assert(encoded.compound.at("rewardExp").type == 1);
-  assert(encoded.compound.at("rewardExp").number == 0);
-  assert(encoded.compound.at("specialPrice").type == 3);
-  assert(encoded.compound.at("specialPrice").number == -3);
-  assert(encoded.compound.at("demand").type == 3);
-  assert(encoded.compound.at("demand").number == 7);
-  assert(encoded.compound.at("priceMultiplier").type == 5);
-  assert(encoded.compound.at("priceMultiplier").real == 0.125);
-  assert(encoded.compound.at("xp").type == 3);
-  assert(encoded.compound.at("xp").number == 5);
+  assert(encoded.asCompound().keys() == expectedOrder);
+  assert(encoded.get("buy")->type() == 10);
+  assert(encoded.get("buyB")->type() == 10);
+  assert(encoded.get("sell")->type() == 10);
+  assert(encoded.get("uses")->type() == 3);
+  assert(encoded.get("uses")->asNumber() == 2);
+  assert(encoded.get("maxUses")->type() == 3);
+  assert(encoded.get("maxUses")->asNumber() == 16);
+  assert(encoded.get("rewardExp")->type() == 1);
+  assert(encoded.get("rewardExp")->asNumber() == 0);
+  assert(encoded.get("specialPrice")->type() == 3);
+  assert(encoded.get("specialPrice")->asNumber() == -3);
+  assert(encoded.get("demand")->type() == 3);
+  assert(encoded.get("demand")->asNumber() == 7);
+  assert(encoded.get("priceMultiplier")->type() == 5);
+  assert(encoded.get("priceMultiplier")->asReal() == 0.125);
+  assert(encoded.get("xp")->type() == 3);
+  assert(encoded.get("xp")->asNumber() == 5);
 
   // 薄转发：编码结果与 `MerchantOffer::save()` 语义完全一致。
   assert(nbt_util::tagsEqual(encoded, offer.save()));
@@ -1150,7 +1124,7 @@ void testMerchantOfferNbtCodec() {
   noB.result = itemStack("minecraft:stone", 2);
   const nbt::Tag noBTag = codec::encodeNbt(noB);
   assert(nbt_util::getField(noBTag, "buyB") == nullptr);
-  assert(noBTag.compoundOrder.size() == 9);
+  assert(noBTag.asCompound().keys().size() == 9);
   const auto noBDecoded = codec::decodeNbt<MerchantOffer>(noBTag);
   assert(noBDecoded.hasValue());
   assert(noBDecoded.value().costB.empty());
@@ -1200,24 +1174,24 @@ void testBlockStateNbtCodec() {
                            {"shape", "straight"},
                            {"waterlogged", "true"}});
   const nbt::Tag stairsTag = codec::encodeNbt(stairs);
-  assert(stairsTag.type == 10);
-  assert(stairsTag.compoundOrder ==
+  assert(stairsTag.isCompound());
+  assert(stairsTag.asCompound().keys() ==
          (std::vector<std::string>{"Name", "Properties"}));
-  assert(stairsTag.compound.at("Name").type == 8);
-  assert(stairsTag.compound.at("Name").text == "minecraft:oak_stairs");
-  const nbt::Tag &props = stairsTag.compound.at("Properties");
-  assert(props.type == 10);
+  assert(stairsTag.get("Name")->type() == 8);
+  assert(stairsTag.get("Name")->asStringView() == "minecraft:oak_stairs");
+  const nbt::Tag *props = stairsTag.get("Properties");
+  assert(props != nullptr && props->isCompound());
   // 属性一律写成 String，且顺序为 std::map 的键序（与迁移前实现一致）。
-  assert(props.compoundOrder ==
+  assert(props->asCompound().keys() ==
          (std::vector<std::string>{"facing", "half", "shape", "waterlogged"}));
-  assert(props.compound.at("facing").type == 8 &&
-         props.compound.at("facing").text == "east");
-  assert(props.compound.at("half").type == 8 &&
-         props.compound.at("half").text == "top");
-  assert(props.compound.at("shape").type == 8 &&
-         props.compound.at("shape").text == "straight");
-  assert(props.compound.at("waterlogged").type == 8 &&
-         props.compound.at("waterlogged").text == "true");
+  assert(props->get("facing")->type() == 8 &&
+         props->get("facing")->asStringView() == "east");
+  assert(props->get("half")->type() == 8 &&
+         props->get("half")->asStringView() == "top");
+  assert(props->get("shape")->type() == 8 &&
+         props->get("shape")->asStringView() == "straight");
+  assert(props->get("waterlogged")->type() == 8 &&
+         props->get("waterlogged")->asStringView() == "true");
 
   // --- 往返：状态身份（注册表 id）原样恢复 ---
   const auto stairsDecoded = codec::decodeNbt<BlockState>(stairsTag);
@@ -1230,8 +1204,8 @@ void testBlockStateNbtCodec() {
   // --- 无属性方块：只写 Name，不写空的 Properties ---
   const BlockState stone("minecraft:stone");
   const nbt::Tag stoneTag = codec::encodeNbt(stone);
-  assert(stoneTag.compound.size() == 1);
-  assert(stoneTag.compoundOrder == (std::vector<std::string>{"Name"}));
+  assert(stoneTag.asCompound().size() == 1);
+  assert(stoneTag.asCompound().keys() == (std::vector<std::string>{"Name"}));
   assert(nbt_util::getField(stoneTag, "Properties") == nullptr);
   const auto stoneDecoded = codec::decodeNbt<BlockState>(stoneTag);
   assert(stoneDecoded.hasValue());
@@ -1240,15 +1214,15 @@ void testBlockStateNbtCodec() {
 
   // --- 空气规范化：`minecraft:air` 且无 Properties ---
   const nbt::Tag airTag = codec::encodeNbt(BlockState{});
-  assert(airTag.compound.size() == 1);
-  assert(airTag.compound.at("Name").text == "minecraft:air");
+  assert(airTag.asCompound().size() == 1);
+  assert(airTag.get("Name")->asStringView() == "minecraft:air");
   const auto airDecoded = codec::decodeNbt<BlockState>(airTag);
   assert(airDecoded.hasValue());
   assert(airDecoded.value().isAir());
   // cave_air / void_air 等 air-like 状态同样规范化为 minecraft:air。
   const nbt::Tag caveAirTag =
       codec::encodeNbt(BlockState("minecraft:cave_air"));
-  assert(caveAirTag.compound.at("Name").text == "minecraft:air");
+  assert(caveAirTag.get("Name")->asStringView() == "minecraft:air");
   assert(nbt_util::tagsEqual(caveAirTag, airTag));
 
   // --- 缺省属性取 StateDefinition 默认值（与迁移前解码一致）---
@@ -1266,7 +1240,7 @@ void testBlockStateNbtCodec() {
   assert(partialState.get("waterlogged") == "false");
   // 重新编码会把缺省属性补齐（properties() 返回完整属性表）。
   const nbt::Tag partialReencoded = codec::encodeNbt(partialState);
-  assert(partialReencoded.compound.at("Properties").compound.size() == 4);
+  assert(partialReencoded.get("Properties")->asCompound().size() == 4);
 
   // --- 非法输入 ---
   // 非 Compound。
@@ -1349,17 +1323,17 @@ public:
 
   void loadFromDocument(const nbt::RootTag &root) override {
     const nbt::Tag *data = root.value.get("data");
-    if (!data || data->type != 10)
+    if (!data || !data->isCompound())
       throw nbt::Error("missing or invalid data");
     const nbt::Tag *counterTag = data->get("counter");
-    if (!counterTag || counterTag->type != 3)
+    if (!counterTag || !counterTag->isInt())
       throw nbt::Error("missing or invalid counter");
-    counter = static_cast<std::int32_t>(counterTag->number);
+    counter = static_cast<std::int32_t>(counterTag->asNumber());
   }
 
   void saveToDocument(nbt::RootTag &document) const override {
     nbt::Tag *data = document.value.get("data");
-    if (!data || data->type != 10)
+    if (!data || !data->isCompound())
       throw nbt::Error("missing or invalid data");
     nbt_util::putTag(*data, "counter", nbt_util::int32Tag(counter));
   }
@@ -1448,10 +1422,11 @@ void testSavedDataDirtySaveWritesGzip() {
   const auto document = saved_data::readGzipNbt(path);
   assert(document.has_value());
   const nbt::Tag *version = document->value.get("DataVersion");
-  assert(version && version->type == 3 && version->number == 4786);
+  assert(version && version->type() == 3 && version->asNumber() == 4786);
   const nbt::Tag *savedData = document->value.get("data");
-  assert(savedData && savedData->type == 10);
-  assert(savedData->get("counter") && savedData->get("counter")->number == 7);
+  assert(savedData && savedData->isCompound());
+  assert(savedData->get("counter") &&
+         savedData->get("counter")->asNumber() == 7);
 
   const auto beforeBytes = readSavedBytes(path);
   assert(!data.saveIfDirty(path));
@@ -1470,9 +1445,7 @@ void testSavedDataUnknownFieldsSurviveRoundTrip() {
   root.value = nbt_util::compoundTag();
   nbt_util::putTag(root.value, "DataVersion", nbt_util::int32Tag(4786));
   nbt_util::putTag(root.value, "future_root", nbt_util::strTag("keep-me"));
-  nbt::Tag futureIntArray;
-  futureIntArray.type = 11;
-  futureIntArray.ints = {1, 2, 3};
+  nbt::Tag futureIntArray = nbt::Tag::makeIntArray({1, 2, 3});
   nbt_util::putTag(root.value, "future_array", std::move(futureIntArray));
   nbt::Tag data = nbt_util::compoundTag();
   nbt_util::putTag(data, "counter", nbt_util::int32Tag(1));
@@ -1480,7 +1453,7 @@ void testSavedDataUnknownFieldsSurviveRoundTrip() {
   nbt_util::putTag(nested, "inner", nbt_util::longTag(1234567890123LL));
   nbt_util::putTag(data, "future_nested", std::move(nested));
   nbt_util::putTag(root.value, "data", std::move(data));
-  const auto originalOrder = root.value.compoundOrder;
+  const auto originalOrder = root.value.asCompound().keys();
   saved_data::writeGzipNbtAtomic(path, root);
 
   TestSavedData loaded;
@@ -1497,19 +1470,20 @@ void testSavedDataUnknownFieldsSurviveRoundTrip() {
   assert(document.has_value());
   // 根标签名、未知顶层字段与键序都保持原样。
   assert(document->name == "custom_root_name");
-  assert(document->value.compoundOrder == originalOrder);
+  assert(document->value.asCompound().keys() == originalOrder);
   const nbt::Tag *futureRoot = document->value.get("future_root");
-  assert(futureRoot && futureRoot->type == 8 && futureRoot->text == "keep-me");
+  assert(futureRoot && futureRoot->type() == 8 &&
+         futureRoot->asStringView() == "keep-me");
   const nbt::Tag *futureArray = document->value.get("future_array");
-  assert(futureArray && futureArray->type == 11 &&
-         futureArray->ints == std::vector<std::int32_t>({1, 2, 3}));
+  assert(futureArray && futureArray->type() == 11 &&
+         futureArray->asInts() == std::vector<std::int32_t>({1, 2, 3}));
   const nbt::Tag *savedData = document->value.get("data");
-  assert(savedData && savedData->type == 10);
-  assert(savedData->get("counter")->number == 2);
+  assert(savedData && savedData->type() == 10);
+  assert(savedData->get("counter")->asNumber() == 2);
   const nbt::Tag *savedNested = savedData->get("future_nested");
-  assert(savedNested && savedNested->type == 10);
+  assert(savedNested && savedNested->type() == 10);
   assert(savedNested->get("inner") &&
-         savedNested->get("inner")->number == 1234567890123LL);
+         savedNested->get("inner")->asNumber() == 1234567890123LL);
 
   // 重新加载后运行时状态同样是更新后的值，未知字段仍可再次回写。
   TestSavedData reloaded;
@@ -1538,7 +1512,7 @@ void testSavedDataRejectsBadInput() {
 
   // DataVersion 不匹配必须抛 nbt::Error，且原文件不被改写。
   nbt::RootTag oldVersion = TestSavedData::emptyDocument();
-  oldVersion.value.get("DataVersion")->number = 4785;
+  oldVersion.value.get("DataVersion")->numberRef() = 4785;
   const auto versionPath = scratch / "old-version.dat";
   saved_data::writeGzipNbtAtomic(versionPath, oldVersion);
   const auto versionBytes = readSavedBytes(versionPath);
@@ -1621,9 +1595,9 @@ void testSavedDataKeepOldBackup() {
   const auto current = saved_data::readGzipNbt(path);
   const auto backup = saved_data::readGzipNbt(scratch / "level.dat_old");
   assert(current.has_value() && backup.has_value());
-  assert(current->value.get("data")->get("counter")->number == 2);
+  assert(current->value.get("data")->get("counter")->asNumber() == 2);
   // 备份是替换前那份完整可读的旧档，而不是半截临时文件。
-  assert(backup->value.get("data")->get("counter")->number == 1);
+  assert(backup->value.get("data")->get("counter")->asNumber() == 1);
   assert(savedDataHasNoTemporaries(scratch));
 
   // keepOldBackup=false 时不产生/不更新 <name>_old。
@@ -1647,6 +1621,164 @@ void testSavedDataContract() {
   testSavedDataKeepOldBackup();
 }
 
+void testCompactNbtLayoutAndRuleOfFive() {
+#if defined(__LP64__) && !defined(_MSC_VER)
+  static_assert(sizeof(tuff::nbt::Tag) == 32);
+  static_assert(sizeof(tuff::nbt::CompactString) == 24);
+#endif
+
+  // CompactString: SSO (<=22) & Heap (>22) copy/move/self-assign transitions
+  {
+    nbt::CompactString empty;
+    assert(empty.empty());
+    assert(empty.size() == 0);
+    assert(empty.view().empty());
+
+    nbt::CompactString sso("hello_sso_22_chars_ok!");
+    assert(sso.size() == 22);
+    assert(sso == "hello_sso_22_chars_ok!");
+
+    nbt::CompactString ssoCopy(sso);
+    assert(ssoCopy == sso);
+    nbt::CompactString ssoMoved(std::move(ssoCopy));
+    assert(ssoMoved == "hello_sso_22_chars_ok!");
+    assert(ssoCopy.empty());
+
+    nbt::CompactString heap("this_is_a_heap_string_longer_than_22_bytes");
+    assert(heap.size() == 42);
+    nbt::CompactString heapCopy(heap);
+    assert(heapCopy == heap);
+    nbt::CompactString heapMoved(std::move(heapCopy));
+    assert(heapMoved == heap);
+    assert(heapCopy.empty());
+
+    // Self-assignment and cross-state assignments (SSO <-> Heap)
+    auto &selfRef = heapMoved;
+    heapMoved = selfRef;
+    assert(heapMoved == heap);
+
+    ssoMoved = heapMoved; // SSO -> Heap copy assign
+    assert(ssoMoved == heap);
+    ssoMoved = "tiny"; // Heap -> SSO assign
+    assert(ssoMoved == "tiny");
+
+    nbt::CompactString target("another_heap_string_over_twenty_two_bytes");
+    target = std::move(heapMoved); // Heap -> Heap move assign
+    assert(target == heap);
+    assert(heapMoved.empty());
+
+    target.clear();
+    assert(target.empty());
+  }
+
+  // Compound: insertion order, overwrite, erase, and >16 index threshold
+  {
+    nbt::Compound c;
+    for (int i = 0; i < 24; ++i) {
+      c.put("k_" + std::to_string(i), nbt::Tag::makeInt(i));
+    }
+    assert(c.size() == 24);
+    assert(c.contains("k_0") && c.contains("k_23"));
+    assert(c.get("k_17")->asNumber() == 17);
+
+    // Overwrite keeps insertion order
+    c.put("k_5", nbt::Tag::makeLong(500));
+    assert(c.keys()[5] == "k_5");
+    assert(c.get("k_5")->asNumber() == 500);
+
+    // Erase updates order & index cleanly
+    assert(c.erase("k_10"));
+    assert(!c.erase("k_10"));
+    assert(!c.contains("k_10"));
+    assert(c.size() == 23);
+    assert(c.keys()[10] == "k_11");
+
+    nbt::Compound cCopy(c);
+    assert(cCopy == c);
+    cCopy.put("k_0", nbt::Tag::makeInt(999));
+    assert(c.get("k_0")->asNumber() == 0);
+
+    nbt::Compound cMoved(std::move(cCopy));
+    assert(cMoved.get("k_0")->asNumber() == 999);
+    assert(cCopy.empty());
+
+    nbt::Compound cAssigned;
+    cAssigned = c;
+    assert(cAssigned == c);
+    cAssigned = std::move(cMoved);
+    assert(cAssigned.get("k_0")->asNumber() == 999);
+    assert(cMoved.empty());
+
+    // Order-independent Compound::operator==
+    nbt::Compound cRev;
+    for (int i = 23; i >= 0; --i) {
+      if (i == 10)
+        continue;
+      if (i == 5)
+        cRev.put("k_5", nbt::Tag::makeLong(500));
+      else
+        cRev.put("k_" + std::to_string(i), nbt::Tag::makeInt(i));
+    }
+    assert(c == cRev);
+    assert(c.keys() != cRev.keys());
+  }
+
+  // Tag: Rule-of-Five across all active payload types + binary/network round-trip
+  {
+    nbt::Tag root = nbt::Tag::makeCompound();
+    root.put("byte", nbt::Tag::makeByte(-7));
+    root.put("short", nbt::Tag::makeShort(-321));
+    root.put("int", nbt::Tag::makeInt(42));
+    root.put("num", nbt::Tag::makeLong(-42));
+    root.put("flt_f", nbt::Tag::makeFloat(1.5f));
+    root.put("flt", nbt::Tag::makeDouble(3.25));
+    root.put("str_sso", nbt::Tag::makeString("short"));
+    root.put("str_heap",
+             nbt::Tag::makeString("long_heap_string_exceeding_22_characters"));
+    root.put("bytes", nbt::Tag::makeByteArray({1, -2, 3}));
+    root.put("ints", nbt::Tag::makeIntArray({10, 20}));
+    root.put("longs", nbt::Tag::makeLongArray({100LL, 200LL}));
+    nbt::Tag lst = nbt::Tag::makeList(8);
+    lst.asList().push_back(nbt::Tag::makeString("elem"));
+    root.put("list", std::move(lst));
+    root.put("empty_list", nbt::Tag::makeList(10));
+
+    // Binary RootTag round-trip & network writeNetwork check
+    const std::vector<std::uint8_t> rootBytes =
+        nbt::writeRoot(nbt::RootTag{"nbt_root", root});
+    const nbt::RootTag parsedRoot = nbt::parseRoot(rootBytes);
+    assert(parsedRoot.name == "nbt_root");
+    assert(parsedRoot.value == root);
+    assert(parsedRoot.value.asCompound().keys() == root.asCompound().keys());
+    const std::vector<std::uint8_t> netBytes = nbt::writeNetwork(root);
+    assert(!netBytes.empty() && netBytes.front() == 10);
+    assert(nbt::writeNetwork(nbt::Tag::makeEnd()) == std::vector<std::uint8_t>{0});
+
+    nbt::Tag copyCtor(root);
+    assert(copyCtor == root);
+    copyCtor.put("num", nbt::Tag::makeInt(1));
+    assert(root.get("num")->asNumber() == -42);
+
+    nbt::Tag moveCtor(std::move(copyCtor));
+    assert(copyCtor.isEnd());
+    assert(moveCtor.get("num")->asNumber() == 1);
+    assert(moveCtor.get("list")->listElementType() == 8);
+
+    // Cross-type copy & move assignments
+    nbt::Tag slot = nbt::Tag::makeByteArray({9, 8, 7});
+    slot = root; // ByteArray -> Compound copy assign
+    assert(slot == root);
+    slot = nbt::Tag::makeInt(77); // Compound -> Int move assign
+    assert(slot.isInt() && slot.asNumber() == 77);
+    slot = moveCtor; // Int -> Compound copy assign
+    assert(slot.get("str_heap")->asStringView() ==
+           "long_heap_string_exceeding_22_characters");
+    slot = std::move(moveCtor); // Compound -> Compound move assign
+    assert(moveCtor.isEnd());
+    assert(slot.get("longs")->asLongs() == std::vector<std::int64_t>({100LL, 200LL}));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1667,6 +1799,7 @@ int main() {
   testMerchantOfferNbtCodec();
   testBlockStateNbtCodec();
   testSavedDataContract();
+  testCompactNbtLayoutAndRuleOfFive();
   std::cout << "codec_tests passed\n";
   return 0;
 }

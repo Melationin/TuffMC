@@ -379,9 +379,9 @@ void ShulkerBullet::readAdditionalSaveData(const nbt::Tag &compound) {
   finalTarget_.reset();
   targetUuid_.reset();
   if (const nbt::Tag *targetTag = field(compound, "Target")) {
-    if (targetTag->type == 11 && targetTag->ints.size() == 4) {
-      targetUuid_ = {targetTag->ints[0], targetTag->ints[1], targetTag->ints[2],
-                     targetTag->ints[3]};
+    if (targetTag->isIntArray() && targetTag->asInts().size() == 4) {
+      const auto &ints = targetTag->asInts();
+      targetUuid_ = {ints[0], ints[1], ints[2], ints[3]};
     }
   }
 }

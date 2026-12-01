@@ -29,27 +29,16 @@ void require(bool condition, const std::string &message) {
     throw std::runtime_error(message);
 }
 void add(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.compound.emplace(key, value);
-  compound.compoundOrder.push_back(std::move(key));
+  compound.put(std::move(key), std::move(value));
 }
 nbt::Tag number(uint8_t type, std::int64_t value) {
-  nbt::Tag tag;
-  tag.type = type;
-  tag.number = value;
-  return tag;
+  return nbt::Tag::makeIntKind(type, value);
 }
 nbt::Tag string(std::string value) {
-  nbt::Tag tag;
-  tag.type = 8;
-  tag.text = std::move(value);
-  return tag;
+  return nbt::Tag::makeString(value);
 }
 nbt::Tag list(uint8_t type, std::vector<nbt::Tag> values) {
-  nbt::Tag tag;
-  tag.type = 9;
-  tag.listElementType = type;
-  tag.list = std::move(values);
-  return tag;
+  return nbt::Tag::makeList(type, std::move(values));
 }
 std::vector<BlockState> supportedStates() {
   static const auto *known = new std::vector<const Block *>{
@@ -70,13 +59,11 @@ std::vector<BlockState> supportedStates() {
 }
 
 nbt::Tag paletteEntry(const BlockState &state) {
-  nbt::Tag result;
-  result.type = 10;
-  add(result, "Name", string(state.name()));
+  nbt::Tag result = nbt::Tag::makeCompound();
+  add(result, "Name", string(std::string(state.name())));
   const auto properties = state.properties();
   if (!properties.empty()) {
-    nbt::Tag values;
-    values.type = 10;
+    nbt::Tag values = nbt::Tag::makeCompound();
     for (const auto &[key, value] : properties)
       add(values, key, string(value));
     add(result, "Properties", std::move(values));
@@ -99,9 +86,7 @@ std::vector<std::int64_t> packedData(const std::vector<std::uint16_t> &cells,
 }
 nbt::RootTag chunkTemplate() {
   const auto supported = supportedStates();
-  nbt::RootTag root;
-  root.name = "Level";
-  root.value.type = 10;
+  nbt::RootTag root{"Level", nbt::Tag::makeCompound()};
   add(root.value, "DataVersion", number(3, 4786));
   add(root.value, "xPos", number(3, -1));
   add(root.value, "zPos", number(3, -1));
@@ -110,63 +95,46 @@ nbt::RootTag chunkTemplate() {
   add(root.value, "short_width", number(2, 1234));
   add(root.value, "long_width", number(4, 0x123456789LL));
 
-  nbt::Tag section;
-  section.type = 10;
+  nbt::Tag section = nbt::Tag::makeCompound();
   add(section, "Y", number(1, 0));
-  nbt::Tag states;
-  states.type = 10;
+  nbt::Tag states = nbt::Tag::makeCompound();
   std::vector<nbt::Tag> palette;
   for (std::size_t i = 0; i < 16; ++i)
     palette.push_back(paletteEntry(supported[i]));
   add(states, "palette", list(10, std::move(palette)));
   std::vector<std::uint16_t> cells(4096, 0);
   cells[4094] = 15;
-  nbt::Tag data;
-  data.type = 12;
-  data.longs = packedData(cells, 4);
-  add(states, "data", std::move(data));
+  add(states, "data", nbt::Tag::makeLongArray(packedData(cells, 4)));
   add(section, "block_states", std::move(states));
-  nbt::Tag biomes;
-  biomes.type = 10;
+  nbt::Tag biomes = nbt::Tag::makeCompound();
   add(biomes, "palette_empty_to_preserve", list(8, {}));
   add(section, "biomes", std::move(biomes));
-  nbt::Tag blockLight;
-  blockLight.type = 7;
-  blockLight.bytes.assign(2048, -1);
-  add(section, "BlockLight", std::move(blockLight));
+  add(section, "BlockLight",
+      nbt::Tag::makeByteArray(std::vector<std::int8_t>(2048, -1)));
 
-  nbt::Tag untouchedSection;
-  untouchedSection.type = 10;
+  nbt::Tag untouchedSection = nbt::Tag::makeCompound();
   add(untouchedSection, "Y", number(1, 1));
-  nbt::Tag untouchedStates;
-  untouchedStates.type = 10;
+  nbt::Tag untouchedStates = nbt::Tag::makeCompound();
   add(untouchedStates, "palette",
       list(10, {paletteEntry(supported[17])}));
   add(untouchedSection, "block_states", std::move(untouchedStates));
-  nbt::Tag untouchedUnknown;
-  untouchedUnknown.type = 10;
+  nbt::Tag untouchedUnknown = nbt::Tag::makeCompound();
   add(untouchedUnknown, "empty_unknown_list", list(0, {}));
   add(untouchedSection, "untouched_extension", std::move(untouchedUnknown));
-  nbt::Tag untouchedSkyLight;
-  untouchedSkyLight.type = 7;
-  untouchedSkyLight.bytes.assign(2048, 63);
-  untouchedSkyLight.bytes[123] = 17;
+  nbt::Tag untouchedSkyLight =
+      nbt::Tag::makeByteArray(std::vector<std::int8_t>(2048, 63));
+  untouchedSkyLight.asBytes()[123] = 17;
   add(untouchedSection, "SkyLight", std::move(untouchedSkyLight));
 
   nbt::Tag sections = list(10, {section, untouchedSection});
   add(root.value, "sections", std::move(sections));
 
-  nbt::Tag heightmaps;
-  heightmaps.type = 10;
-  nbt::Tag surface;
-  surface.type = 12;
-  surface.longs = {7, 8, 9};
-  add(heightmaps, "WORLD_SURFACE", std::move(surface));
+  nbt::Tag heightmaps = nbt::Tag::makeCompound();
+  add(heightmaps, "WORLD_SURFACE", nbt::Tag::makeLongArray({7, 8, 9}));
   add(root.value, "Heightmaps", std::move(heightmaps));
   add(root.value, "isLightOn", number(1, 1));
 
-  nbt::Tag tick;
-  tick.type = 10;
+  nbt::Tag tick = nbt::Tag::makeCompound();
   add(tick, "i", string("minecraft:stone"));
   add(tick, "x", number(3, -1));
   add(tick, "y", number(3, 64));
@@ -175,38 +143,29 @@ nbt::RootTag chunkTemplate() {
   add(tick, "p", number(3, 7));
   add(root.value, "block_ticks", list(10, {tick}));
   nbt::Tag fluid = tick;
-  fluid.compound["i"].text = "minecraft:water";
+  fluid.put("i", string("minecraft:water"));
   add(root.value, "fluid_ticks", list(10, {fluid}));
 
-  nbt::Tag blockEntity;
-  blockEntity.type = 10;
+  nbt::Tag blockEntity = nbt::Tag::makeCompound();
   add(blockEntity, "id", string("minecraft:chest"));
   add(blockEntity, "x", number(3, -1));
   add(blockEntity, "y", number(3, 64));
   add(blockEntity, "z", number(3, -1));
   add(root.value, "block_entities", list(10, {blockEntity}));
 
-  nbt::Tag unknown;
-  unknown.type = 10;
+  nbt::Tag unknown = nbt::Tag::makeCompound();
   add(unknown, "nested_empty", list(2, {}));
   add(root.value, "unknown_compound", std::move(unknown));
   add(root.value, "unknown_empty", list(8, {}));
   add(root.value, "structures", [&] {
-    nbt::Tag value;
-    value.type = 10;
-    add(value, "starts", [] {
-      nbt::Tag starts;
-      starts.type = 10;
-      return starts;
-    }());
+    nbt::Tag value = nbt::Tag::makeCompound();
+    add(value, "starts", nbt::Tag::makeCompound());
     return value;
   }());
   return root;
 }
 void testNbtBoundaryRoundTrip() {
-  nbt::RootTag root;
-  root.name = "NamedRoot";
-  root.value.type = 10;
+  nbt::RootTag root{"NamedRoot", nbt::Tag::makeCompound()};
   add(root.value, "byte", number(1, -3));
   add(root.value, "short", number(2, -1234));
   add(root.value, "int", number(3, -123456));
@@ -217,35 +176,31 @@ void testNbtBoundaryRoundTrip() {
   const auto bytes = nbt::writeRoot(root);
   const auto reread = nbt::parseRoot(bytes);
   require(reread.name == root.name &&
-              reread.value.compoundOrder == root.value.compoundOrder,
+              reread.value.asCompound().keys() == root.value.asCompound().keys(),
           "NBT root name and compound order round-trip");
-  require(reread.value.get("byte")->type == 1 &&
-              reread.value.get("short")->type == 2 &&
-              reread.value.get("int")->type == 3 &&
-              reread.value.get("long")->type == 4,
+  require(reread.value.get("byte")->type() == 1 &&
+              reread.value.get("short")->type() == 2 &&
+              reread.value.get("int")->type() == 3 &&
+              reread.value.get("long")->type() == 4,
           "NBT integer widths round-trip");
   require(nbt::writeRoot(reread) == bytes,
           "covered normal-value NBT document round-trips byte-identically");
-  require(reread.value.get("empty_strings")->listElementType == 8 &&
-              reread.value.get("empty_strings")->list.empty() &&
-              reread.value.get("empty_compounds")->listElementType == 10 &&
-              reread.value.get("empty_compounds")->list.empty() &&
-              reread.value.get("empty_unknown")->listElementType == 0 &&
-              reread.value.get("empty_unknown")->list.empty(),
+  require(reread.value.get("empty_strings")->listElementType() == 8 &&
+              reread.value.get("empty_strings")->asList().empty() &&
+              reread.value.get("empty_compounds")->listElementType() == 10 &&
+              reread.value.get("empty_compounds")->asList().empty() &&
+              reread.value.get("empty_unknown")->listElementType() == 0 &&
+              reread.value.get("empty_unknown")->asList().empty(),
           "empty typed lists round-trip");
 
-  nbt::RootTag duplicateOrder;
-  duplicateOrder.name = "DuplicateOrder";
-  duplicateOrder.value.type = 10;
+  nbt::RootTag duplicateOrder{"DuplicateOrder", nbt::Tag::makeCompound()};
   add(duplicateOrder.value, "value", number(1, 7));
-  duplicateOrder.value.compoundOrder.push_back("value");
+  add(duplicateOrder.value, "value", number(1, 7));
   const auto duplicateBytes = nbt::writeRoot(duplicateOrder);
-  require(nbt::parseRoot(duplicateBytes).value.get("value")->number == 7,
-          "duplicate compoundOrder entries are emitted once");
+  require(nbt::parseRoot(duplicateBytes).value.get("value")->asNumber() == 7,
+          "duplicate key writes preserve single entry");
 
-  nbt::RootTag longName;
-  longName.name = std::string(65536, 'n');
-  longName.value.type = 10;
+  nbt::RootTag longName{std::string(65536, 'n'), nbt::Tag::makeCompound()};
   bool longNameRejected = false;
   try {
     (void)nbt::writeRoot(longName);
@@ -256,8 +211,7 @@ void testNbtBoundaryRoundTrip() {
 
   nbt::Tag deep = number(1, 0);
   for (int i = 0; i < 66; ++i) {
-    nbt::Tag parent;
-    parent.type = 10;
+    nbt::Tag parent = nbt::Tag::makeCompound();
     add(parent, "child", std::move(deep));
     deep = std::move(parent);
   }
@@ -294,9 +248,9 @@ void testSavedTickPatch() {
               decoded.blockTicks[1].priority == -3,
           "tick patch preserves signed delay and clamps priority");
   const nbt::Tag *blockList = decoded.root.value.get("block_ticks");
-  require(blockList && !blockList->list.empty() &&
-              !blockList->list[0].get("SubTick") &&
-              !blockList->list[0].get("subTick"),
+  require(blockList && !blockList->asList().empty() &&
+              !blockList->asList()[0].get("SubTick") &&
+              !blockList->asList()[0].get("subTick"),
           "chunk persistence emits no invented SubTick field");
 
   TickListPatch blockOnly;
@@ -314,9 +268,8 @@ void testInPlaceBatchEdits() {
   DecodedChunk same = decodeChunkNbt(bytes);
   require(same.status == DecodeStatus::Ok, same.detail.c_str());
   const std::int8_t *untouchedSky =
-      same.root.value.get("sections")->list[1].get("SkyLight")->bytes.data();
-  const nbt::Tag *unknownNode =
-      &same.root.value.compound.at("unknown_compound");
+      same.root.value.get("sections")->asList()[1].get("SkyLight")->asBytes().data();
+  const nbt::Tag *unknownNode = same.root.value.get("unknown_compound");
   const std::array<BlockEdit, 3> sameEdits{{
       {0, 0, supported[16]},
       {0, 1, supported[17]},
@@ -327,9 +280,9 @@ void testInPlaceBatchEdits() {
               samePatch.changedCells == 3 &&
               samePatch.repackedSections == 1,
           "three edits in one section share one final repack");
-  require(same.root.value.get("sections")->list[1].get("SkyLight")->bytes.data() ==
+  require(same.root.value.get("sections")->asList()[1].get("SkyLight")->asBytes().data() ==
               untouchedSky &&
-              &same.root.value.compound.at("unknown_compound") == unknownNode,
+              same.root.value.get("unknown_compound") == unknownNode,
           "in-place section edit leaves untouched payload and root nodes owned in place");
   DecodedChunk sameChanged = decodeChunkNbt(encodeChunkNbt(same.root));
   require(sameChanged.status == DecodeStatus::Ok &&
@@ -341,7 +294,7 @@ void testInPlaceBatchEdits() {
 
   DecodedChunk different = decodeChunkNbt(bytes);
   const nbt::Tag *differentUnknown =
-      &different.root.value.compound.at("unknown_compound");
+      different.root.value.get("unknown_compound");
   const std::array<BlockEdit, 2> differentEdits{{
       {0, 2, supported[16]},
       {1, 5, supported[6]},
@@ -352,8 +305,7 @@ void testInPlaceBatchEdits() {
               differentPatch.changedCells == 2 &&
               differentPatch.repackedSections == 2,
           "edits in two sections repack each affected section once");
-  require(&different.root.value.compound.at("unknown_compound") ==
-              differentUnknown,
+  require(different.root.value.get("unknown_compound") == differentUnknown,
           "multi-section in-place edit does not replace the root DOM");
   DecodedChunk differentChanged =
       decodeChunkNbt(encodeChunkNbt(different.root));
@@ -364,10 +316,10 @@ void testInPlaceBatchEdits() {
 
   DecodedChunk noOp = decodeChunkNbt(bytes);
   const std::int8_t *noOpSky =
-      noOp.root.value.get("sections")->list[1].get("SkyLight")->bytes.data();
+      noOp.root.value.get("sections")->asList()[1].get("SkyLight")->asBytes().data();
   const std::int64_t *noOpData =
-      noOp.root.value.get("sections")->list[0].get("block_states")
-          ->get("data")->longs.data();
+      noOp.root.value.get("sections")->asList()[0].get("block_states")
+          ->get("data")->asLongs().data();
   const std::array<BlockEdit, 4> noOpEdits{{
       {0, 0, supported[16]},
       {0, 0, supported[0]},
@@ -379,10 +331,10 @@ void testInPlaceBatchEdits() {
               noOpPatch.repackedSections == 0,
           "batch no-op reports no changed or repacked sections");
   require(encodeChunkNbt(noOp.root) == bytes &&
-              noOp.root.value.get("sections")->list[1].get("SkyLight")->bytes.data() ==
+              noOp.root.value.get("sections")->asList()[1].get("SkyLight")->asBytes().data() ==
                   noOpSky &&
-              noOp.root.value.get("sections")->list[0].get("block_states")
-                      ->get("data")->longs.data() == noOpData,
+              noOp.root.value.get("sections")->asList()[0].get("block_states")
+                      ->get("data")->asLongs().data() == noOpData,
           "batch no-op preserves packed payload addresses and bytes");
 
   DecodedChunk moved = decodeChunkNbt(bytes);
@@ -462,7 +414,8 @@ void testMovingPistonCodec() {
               !decoded.hasUnsupportedBlockEntities &&
               decoded.blockEntities.size() == 1 &&
               decoded.blockEntities[0].get("id") &&
-              decoded.blockEntities[0].get("id")->text == "minecraft:piston",
+              decoded.blockEntities[0].get("id")->asStringView() ==
+                  "minecraft:piston",
           "unified decode keeps blockEntities alongside compact movingPistons");
   require(decoded.movingPistons.size() == 1 &&
               decoded.movingPistons[0].x == -1 &&
@@ -495,7 +448,7 @@ void testMovingPistonCodec() {
           "moving piston patch rejects cross-chunk records");
 
   nbt::RootTag unknown = root;
-  nbt::Tag &saved = unknown.value.compound["block_entities"].list[0];
+  nbt::Tag &saved = unknown.value.get("block_entities")->asList()[0];
   add(saved, "unexpected", number(1, 1));
   const DecodedChunk rejected = decodeChunkNbt(encodeChunkNbt(unknown));
   require(rejected.status == DecodeStatus::Ok &&
@@ -505,7 +458,8 @@ void testMovingPistonCodec() {
           "unknown moving piston fields are rejected explicitly");
 
   nbt::RootTag packed = root;
-  packed.value.compound["block_entities"].list[0].compound["keepPacked"].number = 1;
+  packed.value.get("block_entities")->asList()[0].put("keepPacked",
+                                                      number(1, 1));
   const DecodedChunk rejectedPacked = decodeChunkNbt(encodeChunkNbt(packed));
   require(rejectedPacked.hasUnsupportedBlockEntities &&
               rejectedPacked.blockEntityError.find("keepPacked") !=
@@ -513,7 +467,7 @@ void testMovingPistonCodec() {
           "keepPacked moving pistons are rejected explicitly");
 
   nbt::RootTag components = root;
-  add(components.value.compound["block_entities"].list[0].compound["components"],
+  add(*components.value.get("block_entities")->asList()[0].get("components"),
       "minecraft:custom", string("value"));
   const DecodedChunk rejectedComponents =
       decodeChunkNbt(encodeChunkNbt(components));
@@ -523,7 +477,7 @@ void testMovingPistonCodec() {
           "nonempty moving piston components are rejected explicitly");
 
   nbt::RootTag extreme = chunkTemplate();
-  extreme.value.compound["xPos"].number = std::numeric_limits<int>::max();
+  extreme.value.put("xPos", number(3, std::numeric_limits<int>::max()));
   const DecodedChunk edgeDecode = decodeChunkNbt(encodeChunkNbt(extreme));
   std::string edgeSaveError;
   require(edgeDecode.status == DecodeStatus::Unsupported &&
@@ -531,8 +485,7 @@ void testMovingPistonCodec() {
               edgeDecode.detail.find("world bounds") != std::string::npos,
           "extreme chunk coordinates are rejected before coordinate scaling");
   nbt::RootTag extremePatch = chunkTemplate();
-  extremePatch.value.compound["zPos"].number =
-      std::numeric_limits<int>::min();
+  extremePatch.value.put("zPos", number(3, std::numeric_limits<int>::min()));
   require(!patchMovingPistonEntities(extremePatch, {}, error) &&
               error.find("in-range") != std::string::npos,
           "moving piston patch rejects extreme chunk coordinates");
@@ -551,8 +504,7 @@ void testUnifiedBlockEntitiesCodec() {
   chest->cachedState = Blocks::CHEST.defaultState();
   chest->setItem(0, itemStack("minecraft:redstone", 17));
   chest->setItem(26, itemStack("minecraft:diamond", 3));
-  chest->extraNbt = std::make_unique<nbt::Tag>();
-  chest->extraNbt->type = 10;
+  chest->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
   add(*chest->extraNbt, "CustomName", string("{\"text\":\"Vault Chest\"}"));
 
   // 2. Hopper with items + TransferCooldown
@@ -581,32 +533,27 @@ void testUnifiedBlockEntitiesCodec() {
       0.5f, 0.25f);
 
   // 7. UnknownBlockEntities: mob_spawner + sign with arbitrary nested NBT
-  nbt::Tag spawnerRaw;
-  spawnerRaw.type = 10;
+  nbt::Tag spawnerRaw = nbt::Tag::makeCompound();
   add(spawnerRaw, "id", string("minecraft:mob_spawner"));
   add(spawnerRaw, "x", number(3, -11));
   add(spawnerRaw, "y", number(3, 64));
   add(spawnerRaw, "z", number(3, -16));
   add(spawnerRaw, "Delay", number(2, 120));
-  nbt::Tag spawnData;
-  spawnData.type = 10;
-  nbt::Tag entityTag;
-  entityTag.type = 10;
+  nbt::Tag spawnData = nbt::Tag::makeCompound();
+  nbt::Tag entityTag = nbt::Tag::makeCompound();
   add(entityTag, "id", string("minecraft:zombie"));
   add(spawnData, "entity", std::move(entityTag));
   add(spawnerRaw, "SpawnData", std::move(spawnData));
   auto spawner = std::make_shared<UnknownBlockEntity>(
       Pos{-11, 64, -16}, "minecraft:mob_spawner", spawnerRaw);
 
-  nbt::Tag signRaw;
-  signRaw.type = 10;
+  nbt::Tag signRaw = nbt::Tag::makeCompound();
   add(signRaw, "id", string("minecraft:sign"));
   add(signRaw, "x", number(3, -10));
   add(signRaw, "y", number(3, 64));
   add(signRaw, "z", number(3, -16));
   add(signRaw, "is_waxed", number(1, 1));
-  nbt::Tag frontText;
-  frontText.type = 10;
+  nbt::Tag frontText = nbt::Tag::makeCompound();
   add(frontText, "messages", list(8, {string("Line 1"), string("Line 2")}));
   add(signRaw, "front_text", std::move(frontText));
   auto sign = std::make_shared<UnknownBlockEntity>(
@@ -639,7 +586,7 @@ void testUnifiedBlockEntitiesCodec() {
               loadedChest->getItem(26).count == 3 &&
               loadedChest->extraNbt &&
               loadedChest->extraNbt->get("CustomName") &&
-              loadedChest->extraNbt->get("CustomName")->text ==
+              loadedChest->extraNbt->get("CustomName")->asStringView() ==
                   "{\"text\":\"Vault Chest\"}",
           "chest items and CustomName round-trip");
 
@@ -683,13 +630,13 @@ void testUnifiedBlockEntitiesCodec() {
       loadBlockEntityFromNbt(decoded.blockEntities[6], Blocks::SPAWNER.defaultState()));
   require(loadedSpawner && loadedSpawner->type == BlockEntityType::MobSpawner &&
               skeletonBlockEntityField(*loadedSpawner, "Delay") &&
-              skeletonBlockEntityField(*loadedSpawner, "Delay")->number == 120 &&
+              skeletonBlockEntityField(*loadedSpawner, "Delay")->asNumber() == 120 &&
               skeletonBlockEntityField(*loadedSpawner, "SpawnData") &&
               skeletonBlockEntityField(*loadedSpawner, "SpawnData")->get("entity") &&
               skeletonBlockEntityField(*loadedSpawner, "SpawnData")
                       ->get("entity")
                       ->get("id")
-                      ->text == "minecraft:zombie",
+                      ->asStringView() == "minecraft:zombie",
           "mob_spawner nested NBT round-trips through the Batch 4 skeleton");
 
   // Batch 5：`minecraft:sign` 已是强类型 `SignBlockEntity`。夹具里的 `front_text` 只有
@@ -704,27 +651,27 @@ void testUnifiedBlockEntitiesCodec() {
               loadedSign->isWaxed &&
               loadedSign->frontText.rawFallback &&
               loadedSign->frontText.rawFallback->get("messages") &&
-              loadedSign->frontText.rawFallback->get("messages")->list.size() == 2,
+              loadedSign->frontText.rawFallback->get("messages")->asList().size() == 2,
           "sign NBT round-trips (malformed front_text kept verbatim)");
   // 写回时 `is_waxed` 与原始 `front_text` 一个字节都不变。
   const nbt::Tag resavedSign = saveBlockEntityWithId(*loadedSign);
   require(resavedSign.get("is_waxed") &&
-              resavedSign.get("is_waxed")->number == 1 &&
+              resavedSign.get("is_waxed")->asNumber() == 1 &&
               resavedSign.get("front_text") &&
               resavedSign.get("front_text")->get("messages") &&
-              resavedSign.get("front_text")->get("messages")->list.size() == 2,
+              resavedSign.get("front_text")->get("messages")->asList().size() == 2,
           "sign malformed front_text is re-emitted verbatim");
 
   // Malformed entries lacking id/x/y/z must be rejected as Corrupt.
   nbt::RootTag missingCoordRoot = root;
-  missingCoordRoot.value.compound["block_entities"].list[0].compound.erase("y");
+  missingCoordRoot.value.get("block_entities")->asList()[0].erase("y");
   const DecodedChunk missingCoordDecoded =
       decodeChunkNbt(encodeChunkNbt(missingCoordRoot));
   require(missingCoordDecoded.status == DecodeStatus::Corrupt,
           "block entity missing y coordinate is rejected as Corrupt");
 
   nbt::RootTag missingIdRoot = root;
-  missingIdRoot.value.compound["block_entities"].list[0].compound.erase("id");
+  missingIdRoot.value.get("block_entities")->asList()[0].erase("id");
   const DecodedChunk missingIdDecoded =
       decodeChunkNbt(encodeChunkNbt(missingIdRoot));
   require(missingIdDecoded.status == DecodeStatus::Corrupt,
@@ -733,9 +680,9 @@ void testUnifiedBlockEntitiesCodec() {
   // patchBlockEntities rejects out-of-chunk coordinates without mutating root.
   nbt::RootTag badPatchRoot = root;
   nbt::Tag outOfChunk = saveBlockEntityWithId(*chest);
-  outOfChunk.compound["x"].number = 0; // chunk (-1,-1) owns [-16, -1]
+  outOfChunk.put("x", number(3, 0)); // chunk (-1,-1) owns [-16, -1]
   require(!patchBlockEntities(badPatchRoot, std::array{outOfChunk}, error) &&
-              badPatchRoot.value.compound["block_entities"].list.size() == 8,
+              badPatchRoot.value.get("block_entities")->asList().size() == 8,
           "patchBlockEntities rejects out-of-chunk BE without mutating root");
 }
 
@@ -765,8 +712,8 @@ void testChunkCodecAndEdit(const std::filesystem::path &scratch) {
           "writing the current palette state is a semantic no-op");
   require(encodeChunkNbt(noOp.root) == bytes,
           "no-op edit leaves the NBT document byte-identical");
-  require(noOp.root.value.get("isLightOn")->number == 1 &&
-              noOp.root.value.get("Heightmaps")->compound.size() == 1,
+  require(noOp.root.value.get("isLightOn")->asNumber() == 1 &&
+              noOp.root.value.get("Heightmaps")->asCompound().size() == 1,
           "no-op edit leaves derived light/heightmap state untouched");
 
   const BlockState editedState = supported[16];
@@ -779,39 +726,38 @@ void testChunkCodecAndEdit(const std::filesystem::path &scratch) {
               changed.sections[0].blockStates->cell(4094) == 15 &&
               changed.sections[0].blockStates->bitsPerEntry == 5,
           "palette growth repacks 4-bit contents into 5-bit storage");
-  require(changed.root.value.get("isLightOn")->number == 0 &&
-              changed.root.value.get("Heightmaps")->compound.empty(),
+  require(changed.root.value.get("isLightOn")->asNumber() == 0 &&
+              changed.root.value.get("Heightmaps")->asCompound().empty(),
           "derived light/heightmap state is invalidated");
   const nbt::Tag &changedSection =
-      changed.root.value.compound["sections"].list[0];
+      changed.root.value.get("sections")->asList()[0];
   require(changed.root.value.get("unknown_compound") &&
-              changed.root.value.get("unknown_empty")->listElementType == 8 &&
+              changed.root.value.get("unknown_empty")->listElementType() == 8 &&
               changed.root.value.get("structures") &&
               changedSection.get("biomes") &&
               changedSection.get("biomes")
                       ->get("palette_empty_to_preserve")
-                      ->listElementType == 8 &&
+                      ->listElementType() == 8 &&
               changedSection.get("BlockLight") &&
-              changedSection.get("BlockLight")->bytes.size() == 2048,
+              changedSection.get("BlockLight")->asBytes().size() == 2048,
           "unrecognized and unedited chunk fields remain present");
   require(!changed.blockEntities.empty() &&
-              changed.blockEntities[0].get("id")->text == "minecraft:chest",
+              changed.blockEntities[0].get("id")->asStringView() ==
+                  "minecraft:chest",
           "raw block entity tags are retained");
   const nbt::Tag &originalUntouched =
-      original.value.get("sections")->list[1];
+      original.value.get("sections")->asList()[1];
   const nbt::Tag &changedUntouched =
-      changed.root.value.get("sections")->list[1];
+      changed.root.value.get("sections")->asList()[1];
   auto encodeSection = [](const nbt::Tag &tag) {
-    nbt::RootTag wrapper;
-    wrapper.name = "section";
-    wrapper.value.type = 10;
+    nbt::RootTag wrapper{"section", nbt::Tag::makeCompound()};
     add(wrapper.value, "value", tag);
     return nbt::writeRoot(wrapper);
   };
   require(encodeSection(originalUntouched) ==
               encodeSection(changedUntouched) &&
-              changedUntouched.get("Y")->number == 1 &&
-              changedUntouched.get("SkyLight")->bytes[123] == 17,
+              changedUntouched.get("Y")->asNumber() == 1 &&
+              changedUntouched.get("SkyLight")->asBytes()[123] == 17,
           "unedited section, including unknown fields and raw sky light, "
           "is byte-identical after an edit elsewhere");
   const auto cppEdited = scratch / "cpp-edited";
@@ -819,7 +765,7 @@ void testChunkCodecAndEdit(const std::filesystem::path &scratch) {
 
 
   nbt::RootTag bad = original;
-  bad.value.compound["xPos"].number = 2;
+  bad.value.put("xPos", number(3, 2));
   const auto badRegion = scratch / "bad-coordinates";
   std::filesystem::create_directories(badRegion);
   (void)region::writeChunkNbt(badRegion, -1, -1,
@@ -828,50 +774,48 @@ void testChunkCodecAndEdit(const std::filesystem::path &scratch) {
           "xPos mismatch against the requested region slot is rejected");
 
   nbt::RootTag wrongVersion = original;
-  wrongVersion.value.compound["DataVersion"].number = 4787;
+  wrongVersion.value.put("DataVersion", number(3, 4787));
   require(decodeChunkNbt(nbt::writeRoot(wrongVersion)).status ==
               DecodeStatus::Unsupported,
           "non-4786 chunk is explicitly unsupported");
   nbt::RootTag nonFull = original;
-  nonFull.value.compound["Status"].text = "minecraft:features";
+  nonFull.value.put("Status", string("minecraft:features"));
   require(decodeChunkNbt(nbt::writeRoot(nonFull)).status ==
               DecodeStatus::Unsupported,
           "non-FULL chunk is explicitly unsupported");
 
   nbt::RootTag unsupported = original;
-  nbt::Tag &palette = unsupported.value.compound["sections"].list[0]
-                          .compound["block_states"]
-                          .compound["palette"];
-  palette.list[0].compound["Name"].text = "example:unknown_block";
+  nbt::Tag *palette = unsupported.value.get("sections")->asList()[0]
+                          .get("block_states")
+                          ->get("palette");
+  palette->asList()[0].put("Name", string("example:unknown_block"));
   require(decodeChunkNbt(nbt::writeRoot(unsupported)).status ==
               DecodeStatus::Unsupported,
           "unknown palette block is explicitly unsupported");
   nbt::RootTag unimplemented = original;
-  auto &pending = unimplemented.value.compound["sections"].list[0]
-                      .compound["block_states"].compound["palette"];
-  pending.list[0] = paletteEntry(Blocks::WHITE_BED.defaultState());
+  auto *pending = unimplemented.value.get("sections")->asList()[0]
+                      .get("block_states")->get("palette");
+  pending->asList()[0] = paletteEntry(Blocks::WHITE_BED.defaultState());
   require(decodeChunkNbt(nbt::writeRoot(unimplemented)).status ==
               DecodeStatus::Unsupported,
           "registered state with unsupported behavior is not accepted for writeback");
 
   nbt::RootTag badProperties = original;
-  nbt::Tag &badPalette = badProperties.value.compound["sections"].list[0]
-                             .compound["block_states"]
-                             .compound["palette"];
-  nbt::Tag invalidProperties;
-  invalidProperties.type = 10;
+  nbt::Tag *badPalette = badProperties.value.get("sections")->asList()[0]
+                             .get("block_states")
+                             ->get("palette");
+  nbt::Tag invalidProperties = nbt::Tag::makeCompound();
   add(invalidProperties, "not_a_stone_property", string("true"));
-  badPalette.list[0].compound["Properties"] =
-      std::move(invalidProperties);
+  badPalette->asList()[0].put("Properties", std::move(invalidProperties));
   require(decodeChunkNbt(nbt::writeRoot(badProperties)).status ==
               DecodeStatus::Unsupported,
           "known block with a non-schema palette state is unsupported");
 
   nbt::RootTag oversized = original;
-  nbt::Tag &oversizedPalette = oversized.value.compound["sections"].list[0]
-                                   .compound["block_states"]
-                                   .compound["palette"];
-  oversizedPalette.list.resize(4097, paletteEntry(supported[0]));
+  nbt::Tag *oversizedPalette = oversized.value.get("sections")->asList()[0]
+                                   .get("block_states")
+                                   ->get("palette");
+  oversizedPalette->asList().resize(4097, paletteEntry(supported[0]));
   DecodedChunk oversizedDecoded =
       decodeChunkNbt(nbt::writeRoot(oversized));
   require(oversizedDecoded.status == DecodeStatus::Corrupt &&
@@ -952,10 +896,11 @@ void testChunkCodecAndEdit(const std::filesystem::path &scratch) {
 
   // Bad nibble array length must be rejected as Corrupt.
   nbt::RootTag badLight = original;
-  badLight.value.compound["sections"]
-      .list[0]
-      .compound["BlockLight"]
-      .bytes.resize(2047);
+  badLight.value.get("sections")
+      ->asList()[0]
+      .get("BlockLight")
+      ->asBytes()
+      .resize(2047);
   require(decodeChunkNbt(nbt::writeRoot(badLight)).status ==
               DecodeStatus::Corrupt,
           "BlockLight length != 2048 is rejected as Corrupt");

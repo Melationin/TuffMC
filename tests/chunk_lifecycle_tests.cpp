@@ -29,50 +29,36 @@ void require(bool condition, const std::string &message) {
 }
 
 void add(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.compound.emplace(key, value);
-  compound.compoundOrder.push_back(std::move(key));
+  compound.put(std::move(key), std::move(value));
 }
 
 nbt::Tag number(std::uint8_t type, std::int64_t value) {
-  nbt::Tag tag;
-  tag.type = type;
-  tag.number = value;
-  return tag;
+  return nbt::Tag::makeIntKind(type, value);
 }
 
 nbt::Tag string(std::string value) {
-  nbt::Tag tag;
-  tag.type = 8;
-  tag.text = std::move(value);
-  return tag;
+  return nbt::Tag::makeString(value);
 }
 
 nbt::Tag list(std::uint8_t type, std::vector<nbt::Tag> values) {
-  nbt::Tag tag;
-  tag.type = 9;
-  tag.listElementType = type;
-  tag.list = std::move(values);
-  return tag;
+  return nbt::Tag::makeList(type, std::move(values));
 }
 
 std::vector<std::uint8_t> makeChunkNbt(const ChunkTicketPos &position) {
   nbt::RootTag root;
   root.name = "Level";
-  root.value.type = 10;
+  root.value = nbt::Tag::makeCompound();
   add(root.value, "DataVersion", number(3, 4786));
   add(root.value, "xPos", number(3, position.x));
   add(root.value, "zPos", number(3, position.z));
   add(root.value, "Status", string("minecraft:full"));
   add(root.value, "isLightOn", number(1, 1));
 
-  nbt::Tag stone;
-  stone.type = 10;
+  nbt::Tag stone = nbt::Tag::makeCompound();
   add(stone, "Name", string("minecraft:stone"));
-  nbt::Tag states;
-  states.type = 10;
+  nbt::Tag states = nbt::Tag::makeCompound();
   add(states, "palette", list(10, {std::move(stone)}));
-  nbt::Tag section;
-  section.type = 10;
+  nbt::Tag section = nbt::Tag::makeCompound();
   add(section, "Y", number(1, 0));
   add(section, "block_states", std::move(states));
   add(root.value, "sections", list(10, {std::move(section)}));
@@ -694,30 +680,30 @@ void testInvalidOwnedRootKeepsTemplate() {
   };
 
   nbt::RootTag wrongPosition = decodeChunkNbt(makeChunkNbt(position)).root;
-  wrongPosition.value.get("xPos")->number = 999;
+  wrongPosition.value.get("xPos")->numberRef() = 999;
   require(controller.requestSaveOwnedRoot(position, 1,
                                            std::move(wrongPosition)),
           "wrong-position owned root request is accepted then worker-rejected");
   require(waitRejected(), "wrong-position owned root is rejected");
 
   nbt::RootTag wrongVersion = decodeChunkNbt(makeChunkNbt(position)).root;
-  wrongVersion.value.get("DataVersion")->number = 9999;
+  wrongVersion.value.get("DataVersion")->numberRef() = 9999;
   require(controller.requestSaveOwnedRoot(position, 1,
                                            std::move(wrongVersion)),
           "bad-version owned root retry is accepted at the same snapshot");
   require(waitRejected(), "bad-version owned root is rejected");
 
   nbt::RootTag wrongStatus = decodeChunkNbt(makeChunkNbt(position)).root;
-  wrongStatus.value.get("Status")->text = "minecraft:features";
+  wrongStatus.value.get("Status")->stringRef() = "minecraft:features";
   require(controller.requestSaveOwnedRoot(position, 1,
                                            std::move(wrongStatus)),
           "non-FULL owned root retry is accepted at the same snapshot");
   require(waitRejected(), "non-FULL owned root is rejected");
 
   nbt::RootTag wrongSchema = decodeChunkNbt(makeChunkNbt(position)).root;
-  wrongSchema.value.get("sections")->list[0]
-      .get("block_states")->get("palette")->list[0]
-      .get("Name")->text = "example:unknown_block";
+  wrongSchema.value.get("sections")->asList()[0]
+      .get("block_states")->get("palette")->asList()[0]
+      .get("Name")->stringRef() = "example:unknown_block";
   require(controller.requestSaveOwnedRoot(position, 1,
                                            std::move(wrongSchema)),
           "unsupported-schema owned root retry is accepted");

@@ -327,46 +327,33 @@ void testUngeneratedDestinationAbortsWithoutPortalOrTeleport() {
 
 std::vector<std::uint8_t> makeFullAirChunkNbt(const ChunkTicketPos &position) {
   auto add = [](nbt::Tag &parent, const std::string &k, nbt::Tag val) {
-    parent.compound.emplace(k, std::move(val));
+    parent.put(k, std::move(val));
   };
   auto number = [](int type, std::int64_t v) {
-    nbt::Tag t;
-    t.type = type;
-    t.number = v;
-    return t;
+    return nbt::Tag::makeIntKind(static_cast<std::uint8_t>(type), v);
   };
   auto str = [](const std::string &s) {
-    nbt::Tag t;
-    t.type = 8;
-    t.text = s;
-    return t;
+    return nbt::Tag::makeString(s);
   };
   nbt::RootTag root;
   root.name = "Level";
-  root.value.type = 10;
+  root.value = nbt::Tag::makeCompound();
   add(root.value, "DataVersion", number(3, 4786));
   add(root.value, "xPos", number(3, position.x));
   add(root.value, "zPos", number(3, position.z));
   add(root.value, "Status", str("minecraft:full"));
   add(root.value, "isLightOn", number(1, 1));
-  nbt::Tag air;
-  air.type = 10;
+  nbt::Tag air = nbt::Tag::makeCompound();
   add(air, "Name", str("minecraft:air"));
-  nbt::Tag palette;
-  palette.type = 9;
-  palette.listElementType = 10;
-  palette.list.push_back(std::move(air));
-  nbt::Tag states;
-  states.type = 10;
+  nbt::Tag palette = nbt::Tag::makeList(10);
+  palette.asList().push_back(std::move(air));
+  nbt::Tag states = nbt::Tag::makeCompound();
   add(states, "palette", std::move(palette));
-  nbt::Tag section;
-  section.type = 10;
+  nbt::Tag section = nbt::Tag::makeCompound();
   add(section, "Y", number(1, 4));
   add(section, "block_states", std::move(states));
-  nbt::Tag sections;
-  sections.type = 9;
-  sections.listElementType = 10;
-  sections.list.push_back(std::move(section));
+  nbt::Tag sections = nbt::Tag::makeList(10);
+  sections.asList().push_back(std::move(section));
   add(root.value, "sections", std::move(sections));
   return nbt::writeRoot(root);
 }

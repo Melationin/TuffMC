@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace tuff::entity_nbt {
 
@@ -42,25 +43,21 @@ inline nbt::Tag realTag(std::uint8_t type, double value) {
   return nbt_util::realTag(type, value);
 }
 
-inline nbt::Tag strTag(std::string value) {
-  return nbt_util::strTag(std::move(value));
+inline nbt::Tag strTag(std::string_view value) {
+  return nbt_util::strTag(value);
 }
 
 inline nbt::Tag makeFloatList(std::initializer_list<float> values) {
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = 5;
-  list.list.reserve(values.size());
+  std::vector<nbt::Tag> items;
+  items.reserve(values.size());
   for (float v : values)
-    list.list.push_back(realTag(5, v));
-  return list;
+    items.push_back(realTag(5, v));
+  return nbt::Tag::makeList(5, std::move(items));
 }
 
 inline nbt::Tag makeIntArray(std::initializer_list<std::int32_t> values) {
-  nbt::Tag tag;
-  tag.type = 11;
-  tag.ints.assign(values.begin(), values.end());
-  return tag;
+  return nbt::Tag::makeIntArray(
+      std::vector<std::int32_t>(values.begin(), values.end()));
 }
 
 inline const nbt::Tag *field(const nbt::Tag &compound, std::string_view key) {
@@ -98,12 +95,12 @@ inline nbt::Tag encodeItemStackTag(const ItemStack &stack) {
 }
 
 inline bool decodeItemStackTag(const nbt::Tag &tag, ItemStack &out) {
-  if (tag.type != 10)
+  if (!tag.isCompound())
     return false;
   const nbt::Tag *idTag = field(tag, "id");
   const auto cnt = integerField(tag, "count");
-  if (!idTag || idTag->type != 8 || idTag->text.empty() || !cnt || *cnt <= 0 ||
-      *cnt > 99) {
+  if (!idTag || !idTag->isString() || idTag->asStringView().empty() || !cnt ||
+      *cnt <= 0 || *cnt > 99) {
     return false;
   }
   auto decoded = decodeItemStackNbt(tag);
@@ -115,16 +112,15 @@ inline bool decodeItemStackTag(const nbt::Tag &tag, ItemStack &out) {
 
 inline void encodeContainerItems(nbt::Tag &entityTag,
                                  const ContainerEntity &c) {
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = 10;
+  nbt::Tag list = nbt::Tag::makeList(10);
+  auto &items = list.asList();
   for (int slot = 0; slot < c.containerSize(); ++slot) {
     const ItemStack &stack = c.getContainerItem(slot);
     if (stack.empty())
       continue;
     nbt::Tag entry = encodeItemStackTag(stack);
     addTag(entry, "Slot", intTag(1, slot));
-    list.list.push_back(std::move(entry));
+    items.push_back(std::move(entry));
   }
   addTag(entityTag, "Items", std::move(list));
 }
@@ -134,12 +130,12 @@ inline bool decodeContainerItems(const nbt::Tag &entityTag, ContainerEntity &c,
   const nbt::Tag *list = field(entityTag, "Items");
   if (!list)
     return true;
-  if (list->type != 9) {
+  if (!list->isList()) {
     error = "container entity Items must be TAG_List";
     return false;
   }
   const int size = c.containerSize();
-  for (const nbt::Tag &entry : list->list) {
+  for (const nbt::Tag &entry : list->asList()) {
     const auto slot = integerField(entry, "Slot");
     ItemStack stack;
     if (!slot || *slot < 0 || *slot >= size ||

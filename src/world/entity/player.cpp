@@ -733,7 +733,7 @@ nbt::Tag NbtCodec<WardenSpawnTracker>::encode(const WardenSpawnTracker &value) {
 
 CodecResult<WardenSpawnTracker>
 NbtCodec<WardenSpawnTracker>::decode(const nbt::Tag &tag) {
-  if (tag.type != 10) {
+  if (!tag.isCompound()) {
     return CodecResult<WardenSpawnTracker>::fail(
         CodecErrorCode::InvalidType, "WardenSpawnTracker must be compound");
   }
@@ -741,11 +741,11 @@ NbtCodec<WardenSpawnTracker>::decode(const nbt::Tag &tag) {
     const nbt::Tag *f = nbt_util::getField(tag, key);
     if (!f)
       return CodecResult<int>::ok(0);
-    if (f->type < 1 || f->type > 4 || f->number < 0) {
+    if (!f->isInteger() || f->asNumber() < 0) {
       return CodecResult<int>::fail(CodecErrorCode::InvalidValue,
                                     std::string(key) + " must be non-negative int");
     }
-    return CodecResult<int>::ok(static_cast<int>(f->number));
+    return CodecResult<int>::ok(static_cast<int>(f->asNumber()));
   };
   auto since = readNonNeg("ticks_since_last_warning");
   if (!since)

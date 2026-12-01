@@ -780,8 +780,10 @@ void Projectile::addAdditionalSaveData(nbt::Tag &compound) const {
 void Projectile::readAdditionalSaveData(const nbt::Tag &compound) {
   using namespace entity_nbt;
   if (const nbt::Tag *ow = field(compound, "Owner")) {
-    if (ow->type == 11 && ow->ints.size() == 4)
-      setOwnerUuid({ow->ints[0], ow->ints[1], ow->ints[2], ow->ints[3]});
+    if (ow->isIntArray() && ow->asInts().size() == 4) {
+      const auto &ints = ow->asInts();
+      setOwnerUuid({ints[0], ints[1], ints[2], ints[3]});
+    }
   }
 }
 

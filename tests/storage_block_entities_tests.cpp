@@ -40,10 +40,8 @@ ItemStack makeDisc(std::string_view itemId, std::string_view songId) {
   auto components = disc.components
                         ? std::make_shared<ItemComponentData>(*disc.components)
                         : std::make_shared<ItemComponentData>();
-  nbt::Tag song;
-  song.type = 8;
-  song.text = std::string(songId);
-  components->extraComponents["minecraft:jukebox_playable"] = std::move(song);
+  components->extraComponents["minecraft:jukebox_playable"] =
+      nbt::Tag::makeString(songId);
   disc.components = components;
   return disc;
 }
@@ -54,32 +52,20 @@ ItemStack makeBook(std::string_view itemId, std::string_view contentComponent,
   auto components = book.components
                         ? std::make_shared<ItemComponentData>(*book.components)
                         : std::make_shared<ItemComponentData>();
-  nbt::Tag content;
-  content.type = 10;
-  nbt::Tag pagesTag;
-  pagesTag.type = 9;
-  pagesTag.listElementType = 8;
+  nbt::Tag content = nbt::Tag::makeCompound();
+  nbt::Tag pagesTag = nbt::Tag::makeList(8);
   for (int i = 0; i < pages; ++i) {
-    nbt::Tag page;
-    page.type = 8;
-    page.text = "page " + std::to_string(i);
-    pagesTag.list.push_back(std::move(page));
+    pagesTag.asList().push_back(nbt::Tag::makeString("page " + std::to_string(i)));
   }
-  content.compoundOrder.push_back("pages");
-  content.compound.emplace("pages", std::move(pagesTag));
+  content.put("pages", std::move(pagesTag));
   components->extraComponents[std::string(contentComponent)] = std::move(content);
   book.components = components;
   return book;
 }
 
 nbt::Tag makeTag(std::string_view id) {
-  nbt::Tag tag;
-  tag.type = 10;
-  nbt::Tag idTag;
-  idTag.type = 8;
-  idTag.text = std::string(id);
-  tag.compoundOrder.push_back("id");
-  tag.compound.emplace("id", std::move(idTag));
+  nbt::Tag tag = nbt::Tag::makeCompound();
+  tag.put("id", nbt::Tag::makeString(id));
   return tag;
 }
 
@@ -103,18 +89,18 @@ void testSignTextRoundTrip() {
     assert(!sign->frontText.hasMessage());
     const nbt::Tag saved = saveBlockEntityWithId(*sign);
     // `SignBlockEntity.saveAdditional` 无条件写出三键。
-    assert(saved.compoundOrder ==
+    assert(saved.asCompound().keys() ==
            (std::vector<std::string>{"id", "x", "y", "z", "front_text",
                                      "back_text", "is_waxed"}));
     const nbt::Tag *front = saved.get("front_text");
-    assert(front && front->compoundOrder ==
+    assert(front && front->asCompound().keys() ==
                         (std::vector<std::string>{"messages", "color",
                                                   "has_glowing_text"}));
-    assert(front->get("messages")->list.size() == 4);
-    assert(front->get("messages")->listElementType == 8);
-    assert(front->get("color")->text == "black");
-    assert(front->get("has_glowing_text")->number == 0);
-    assert(saved.get("is_waxed")->number == 0);
+    assert(front->get("messages")->asList().size() == 4);
+    assert(front->get("messages")->listElementType() == 8);
+    assert(front->get("color")->asStringView() == "black");
+    assert(front->get("has_glowing_text")->asNumber() == 0);
+    assert(saved.get("is_waxed")->asNumber() == 0);
 
     auto again = reload<SignBlockEntity>(*sign, signState);
     assert(again && !again->frontText.hasMessage());
@@ -138,67 +124,49 @@ void testSignTextRoundTrip() {
     assert(again->isWaxed);
     assert(again->frontText.color == "red");
     assert(again->frontText.hasGlowingText);
-    assert(again->frontText.messages[0].text == "Hello");
-    assert(again->frontText.messages[3].text == "Line 4");
-    assert(again->backText.messages[0].text == "Back");
+    assert(again->frontText.messages[0].asStringView() == "Hello");
+    assert(again->frontText.messages[3].asStringView() == "Line 4");
+    assert(again->backText.messages[0].asStringView() == "Back");
     assert(!again->backText.hasGlowingText);
   }
 
   // --- 复合标签 Component（带样式）：保持原样，且列表元素类型统一为 10 ---
   {
     nbt::Tag tag = makeTag("minecraft:sign");
-    nbt::Tag front;
-    front.type = 10;
-    nbt::Tag messages;
-    messages.type = 9;
-    messages.listElementType = 10;
+    nbt::Tag front = nbt::Tag::makeCompound();
+    nbt::Tag messages = nbt::Tag::makeList(10);
     for (int i = 0; i < 4; ++i) {
-      nbt::Tag line;
-      line.type = 10;
-      nbt::Tag text;
-      text.type = 8;
-      text.text = i == 0 ? "Styled" : "";
-      line.compoundOrder.push_back("text");
-      line.compound.emplace("text", std::move(text));
-      messages.list.push_back(std::move(line));
+      nbt::Tag line = nbt::Tag::makeCompound();
+      line.put("text", nbt::Tag::makeString(i == 0 ? "Styled" : ""));
+      messages.asList().push_back(std::move(line));
     }
-    front.compoundOrder.push_back("messages");
-    front.compound.emplace("messages", std::move(messages));
-    tag.compoundOrder.push_back("front_text");
-    tag.compound.emplace("front_text", std::move(front));
+    front.put("messages", std::move(messages));
+    tag.put("front_text", std::move(front));
 
     auto sign = blockEntityCast<SignBlockEntity>(
         loadBlockEntityFromNbt(tag, signState));
     assert(sign && sign->frontText.hasMessage());
     const nbt::Tag saved = saveBlockEntityWithId(*sign);
-    assert(saved.get("front_text")->get("messages")->listElementType == 10);
-    assert(saved.get("front_text")->get("messages")->list.size() == 4);
+    assert(saved.get("front_text")->get("messages")->listElementType() == 10);
+    assert(saved.get("front_text")->get("messages")->asList().size() == 4);
   }
 
   // --- messages 长度不是 4：整棵保留（原版会丢弃该 BE，我们选择不丢数据） ---
   {
     nbt::Tag tag = makeTag("minecraft:sign");
-    nbt::Tag front;
-    front.type = 10;
-    nbt::Tag messages;
-    messages.type = 9;
-    messages.listElementType = 8;
+    nbt::Tag front = nbt::Tag::makeCompound();
+    nbt::Tag messages = nbt::Tag::makeList(8);
     for (const char *line : {"only two", "lines"}) {
-      nbt::Tag t;
-      t.type = 8;
-      t.text = line;
-      messages.list.push_back(std::move(t));
+      messages.asList().push_back(nbt::Tag::makeString(line));
     }
-    front.compoundOrder.push_back("messages");
-    front.compound.emplace("messages", std::move(messages));
-    tag.compoundOrder.push_back("front_text");
-    tag.compound.emplace("front_text", std::move(front));
+    front.put("messages", std::move(messages));
+    tag.put("front_text", std::move(front));
 
     auto sign = blockEntityCast<SignBlockEntity>(
         loadBlockEntityFromNbt(tag, signState));
     assert(sign && sign->frontText.rawFallback);
     const nbt::Tag saved = saveBlockEntityWithId(*sign);
-    assert(saved.get("front_text")->get("messages")->list.size() == 2);
+    assert(saved.get("front_text")->get("messages")->asList().size() == 2);
   }
 
   // --- HangingSign 与 Sign 共用同一实现 ---
@@ -345,35 +313,27 @@ void testBannerSkullBedRoundTrip() {
         {"minecraft:base", "white"},
         {"minecraft:border", "red"},
     });
-    nbt::Tag name;
-    name.type = 8;
-    name.text = "My Banner";
-    banner->customName = name;
+    banner->customName = nbt::Tag::makeString("My Banner");
     auto again = reload<BannerBlockEntity>(*banner, bannerState);
     assert(again);
     assert(again->getPatterns().size() == 2);
     assert(again->getPatterns()[0].patternId == "minecraft:base");
     assert(again->getPatterns()[1].color == "red");
-    assert(again->customName && again->customName->text == "My Banner");
+    assert(again->customName &&
+           again->customName->asStringView() == "My Banner");
   }
 
   // --- 旗帜：非法 patterns 形状整棵保留 ---
   {
     nbt::Tag tag = makeTag("minecraft:banner");
-    nbt::Tag patterns;
-    patterns.type = 9;
-    patterns.listElementType = 8; // 错的元素类型（应为 10）
-    nbt::Tag patternEntry;
-    patternEntry.type = 8;
-    patternEntry.text = "minecraft:base";
-    patterns.list.push_back(std::move(patternEntry));
-    tag.compoundOrder.push_back("patterns");
-    tag.compound.emplace("patterns", std::move(patterns));
+    nbt::Tag patterns =
+        nbt::Tag::makeList(8, {nbt::Tag::makeString("minecraft:base")});
+    tag.put("patterns", std::move(patterns));
     auto banner = blockEntityCast<BannerBlockEntity>(
         loadBlockEntityFromNbt(tag, bannerState));
     assert(banner && banner->rawPatterns);
     const nbt::Tag saved = saveBlockEntityWithId(*banner);
-    assert(saved.get("patterns")->listElementType == 8);
+    assert(saved.get("patterns")->listElementType() == 8);
   }
 
   // --- 头颅：三键都是 storeNullable ---
@@ -386,28 +346,20 @@ void testBannerSkullBedRoundTrip() {
     assert(emptySaved.get("note_block_sound") == nullptr);
     assert(emptySaved.get("custom_name") == nullptr);
 
-    nbt::Tag profile;
-    profile.type = 10;
-    nbt::Tag name;
-    name.type = 8;
-    name.text = "Notch";
-    profile.compoundOrder.push_back("name");
-    profile.compound.emplace("name", std::move(name));
-    skull->profile = profile;
+    nbt::Tag profile = nbt::Tag::makeCompound();
+    profile.put("name", nbt::Tag::makeString("Notch"));
+    skull->profile = std::move(profile);
     skull->noteBlockSound = "minecraft:block.note_block.imitate.zombie";
-    nbt::Tag customName;
-    customName.type = 8;
-    customName.text = "Trophy";
-    skull->customName = customName;
+    skull->customName = nbt::Tag::makeString("Trophy");
 
     auto again = reload<SkullBlockEntity>(*skull, skullState);
     assert(again);
     assert(again->getOwnerProfile() != nullptr);
-    assert(again->getOwnerProfile()->get("name")->text == "Notch");
+    assert(again->getOwnerProfile()->get("name")->asStringView() == "Notch");
     assert(again->getNoteBlockSound() &&
            *again->getNoteBlockSound() ==
                "minecraft:block.note_block.imitate.zombie");
-    assert(again->customName && again->customName->text == "Trophy");
+    assert(again->customName && again->customName->asStringView() == "Trophy");
   }
 
   // --- 床：没有 saveAdditional，NBT 里没有 color ---
@@ -416,7 +368,8 @@ void testBannerSkullBedRoundTrip() {
     auto bed = std::make_shared<BedBlockEntity>(Pos{4, 64, 4}, bedState);
     assert(bed->getColor() == "red");
     const nbt::Tag saved = saveBlockEntityWithId(*bed);
-    assert(saved.compoundOrder == (std::vector<std::string>{"id", "x", "y", "z"}));
+    assert(saved.asCompound().keys() ==
+           (std::vector<std::string>{"id", "x", "y", "z"}));
     assert(saved.get("color") == nullptr);
     // 颜色跟着方块类型走，不依赖任何持久字段。
     auto bed2 = std::make_shared<BedBlockEntity>(Pos{5, 64, 5},
@@ -444,15 +397,15 @@ void testCampfireBehaviour() {
     campfire->cookingProgress = {0, 0, 120, 0};
     campfire->cookingTime = {600, 0, 600, 0};
     const nbt::Tag saved = saveBlockEntityWithId(*campfire);
-    assert(saved.compoundOrder ==
+    assert(saved.asCompound().keys() ==
            (std::vector<std::string>{"id", "x", "y", "z", "Items",
                                      "CookingTimes", "CookingTotalTimes"}));
-    assert(saved.get("Items")->list.size() == 2);
-    assert(saved.get("Items")->listElementType == 10);
-    assert(saved.get("CookingTimes")->type == 11);
-    assert(saved.get("CookingTimes")->ints.size() == 4);
-    assert(saved.get("CookingTimes")->ints[2] == 120);
-    assert(saved.get("CookingTotalTimes")->ints[0] == 600);
+    assert(saved.get("Items")->asList().size() == 2);
+    assert(saved.get("Items")->listElementType() == 10);
+    assert(saved.get("CookingTimes")->type() == 11);
+    assert(saved.get("CookingTimes")->asInts().size() == 4);
+    assert(saved.get("CookingTimes")->asInts()[2] == 120);
+    assert(saved.get("CookingTotalTimes")->asInts()[0] == 600);
 
     auto again = reload<CampfireBlockEntity>(*campfire, campfireState);
     assert(again);
@@ -469,9 +422,9 @@ void testCampfireBehaviour() {
         std::make_shared<CampfireBlockEntity>(Pos{2, 64, 2}, campfireState);
     const nbt::Tag saved = saveBlockEntityWithId(*campfire);
     assert(saved.get("Items") != nullptr);
-    assert(saved.get("Items")->list.empty());
-    assert(saved.get("Items")->listElementType == 10);
-    assert(saved.get("CookingTimes")->ints.size() == 4);
+    assert(saved.get("Items")->asList().empty());
+    assert(saved.get("Items")->listElementType() == 10);
+    assert(saved.get("CookingTimes")->asInts().size() == 4);
   }
 
   // --- cooldownTick：Mth.clamp(progress - 2, 0, cookingTime) ---
@@ -542,52 +495,39 @@ void testBeehiveRoundTrip() {
   {
     auto hive = std::make_shared<BeehiveBlockEntity>(Pos{1, 64, 1}, hiveState);
     const nbt::Tag saved = saveBlockEntityWithId(*hive);
-    assert(saved.compoundOrder ==
+    assert(saved.asCompound().keys() ==
            (std::vector<std::string>{"id", "x", "y", "z", "bees"}));
-    assert(saved.get("bees")->type == 9);
-    assert(saved.get("bees")->listElementType == 10);
-    assert(saved.get("bees")->list.empty());
+    assert(saved.get("bees")->type() == 9);
+    assert(saved.get("bees")->listElementType() == 10);
+    assert(saved.get("bees")->asList().empty());
     assert(saved.get("flower_pos") == nullptr);
   }
 
   // --- 有蜜蜂 + 花朵位置：flower_pos 是 IntArray[3] ---
   {
     auto hive = std::make_shared<BeehiveBlockEntity>(Pos{2, 64, 2}, hiveState);
-    nbt::Tag occupant;
-    occupant.type = 10;
-    nbt::Tag entityData;
-    entityData.type = 10;
-    nbt::Tag id;
-    id.type = 8;
-    id.text = "minecraft:bee";
-    entityData.compoundOrder.push_back("id");
-    entityData.compound.emplace("id", std::move(id));
-    occupant.compoundOrder = {"entity_data", "ticks_in_hive",
-                              "min_ticks_in_hive"};
-    occupant.compound.emplace("entity_data", std::move(entityData));
-    nbt::Tag ticks;
-    ticks.type = 3;
-    ticks.number = 42;
-    occupant.compound.emplace("ticks_in_hive", std::move(ticks));
-    nbt::Tag minTicks;
-    minTicks.type = 3;
-    minTicks.number = 600;
-    occupant.compound.emplace("min_ticks_in_hive", std::move(minTicks));
+    nbt::Tag occupant = nbt::Tag::makeCompound();
+    nbt::Tag entityData = nbt::Tag::makeCompound();
+    entityData.put("id", nbt::Tag::makeString("minecraft:bee"));
+    occupant.put("entity_data", std::move(entityData));
+    occupant.put("ticks_in_hive", nbt::Tag::makeInt(42));
+    occupant.put("min_ticks_in_hive", nbt::Tag::makeInt(600));
     hive->bees.push_back(std::move(occupant));
     hive->flowerPos = std::array<int, 3>{10, 64, 20};
 
     auto again = reload<BeehiveBlockEntity>(*hive, hiveState);
     assert(again);
     assert(again->occupantCount() == 1);
-    assert(again->bees[0].get("entity_data")->get("id")->text == "minecraft:bee");
-    assert(again->bees[0].get("ticks_in_hive")->number == 42);
+    assert(again->bees[0].get("entity_data")->get("id")->asStringView() ==
+           "minecraft:bee");
+    assert(again->bees[0].get("ticks_in_hive")->asNumber() == 42);
     assert(again->flowerPos.has_value());
     assert((*again->flowerPos)[0] == 10);
     assert((*again->flowerPos)[1] == 64);
     assert((*again->flowerPos)[2] == 20);
     const nbt::Tag saved = saveBlockEntityWithId(*again);
-    assert(saved.get("flower_pos")->type == 11);
-    assert(saved.get("flower_pos")->ints.size() == 3);
+    assert(saved.get("flower_pos")->type() == 11);
+    assert(saved.get("flower_pos")->asInts().size() == 3);
   }
 }
 
@@ -604,7 +544,8 @@ void testLecternBehaviour() {
     assert(!lectern->hasBook());
     assert(lectern->pageCount() == 0);
     const nbt::Tag saved = saveBlockEntityWithId(*lectern);
-    assert(saved.compoundOrder == (std::vector<std::string>{"id", "x", "y", "z"}));
+    assert(saved.asCompound().keys() ==
+           (std::vector<std::string>{"id", "x", "y", "z"}));
     assert(saved.get("Book") == nullptr);
     assert(saved.get("Page") == nullptr);
     // 没有书时 `getRedstoneSignal()` 是 pageProgress(1.0) * 14 = 14（不含 +1）。
@@ -623,8 +564,8 @@ void testLecternBehaviour() {
     const nbt::Tag saved = saveBlockEntityWithId(*lectern);
     assert(saved.get("Book") != nullptr);
     assert(saved.get("Page") != nullptr);
-    assert(saved.get("Page")->type == 3);
-    assert(saved.get("Page")->number == 0);
+    assert(saved.get("Page")->type() == 3);
+    assert(saved.get("Page")->asNumber() == 0);
 
     auto again = reload<LecternBlockEntity>(*lectern, lecternState);
     assert(again);
@@ -682,13 +623,8 @@ void testLecternBehaviour() {
     nbt::Tag tag = makeTag("minecraft:lectern");
     nbt::Tag book = encodeItemStackField(
         makeBook("minecraft:written_book", "minecraft:written_book_content", 2));
-    tag.compoundOrder.push_back("Book");
-    tag.compound.emplace("Book", std::move(book));
-    nbt::Tag page;
-    page.type = 3;
-    page.number = 99;
-    tag.compoundOrder.push_back("Page");
-    tag.compound.emplace("Page", std::move(page));
+    tag.put("Book", std::move(book));
+    tag.put("Page", nbt::Tag::makeInt(99));
     auto lectern = blockEntityCast<LecternBlockEntity>(
         loadBlockEntityFromNbt(tag, lecternState));
     assert(lectern && lectern->page == 1);
@@ -795,7 +731,8 @@ void testJukeboxBehaviour() {
     auto jukebox =
         std::make_shared<JukeboxBlockEntity>(Pos{1, 64, 1}, jukeboxState);
     const nbt::Tag saved = saveBlockEntityWithId(*jukebox);
-    assert(saved.compoundOrder == (std::vector<std::string>{"id", "x", "y", "z"}));
+    assert(saved.asCompound().keys() ==
+           (std::vector<std::string>{"id", "x", "y", "z"}));
     assert(saved.get("RecordItem") == nullptr);
     assert(saved.get("ticks_since_song_started") == nullptr);
     assert(jukebox->getComparatorOutput() == 0);
@@ -813,8 +750,8 @@ void testJukeboxBehaviour() {
     const nbt::Tag saved = saveBlockEntityWithId(*jukebox);
     assert(saved.get("RecordItem") != nullptr);
     assert(saved.get("ticks_since_song_started") != nullptr);
-    assert(saved.get("ticks_since_song_started")->type == 4);
-    assert(saved.get("ticks_since_song_started")->number == 1234);
+    assert(saved.get("ticks_since_song_started")->type() == 4);
+    assert(saved.get("ticks_since_song_started")->asNumber() == 1234);
 
     auto again = reload<JukeboxBlockEntity>(*jukebox, jukeboxState);
     assert(again);
@@ -830,14 +767,9 @@ void testJukeboxBehaviour() {
     nbt::Tag tag = makeTag("minecraft:jukebox");
     nbt::Tag record = encodeItemStackField(
         makeDisc("minecraft:music_disc_11", "minecraft:11"));
-    tag.compoundOrder.push_back("RecordItem");
-    tag.compound.emplace("RecordItem", std::move(record));
-    nbt::Tag ticks;
-    ticks.type = 4;
+    tag.put("RecordItem", std::move(record));
     // `minecraft:11` 长度 71 秒 → 1420 刻 + 20 = 1440 刻结束；这里给 999999。
-    ticks.number = 999999;
-    tag.compoundOrder.push_back("ticks_since_song_started");
-    tag.compound.emplace("ticks_since_song_started", std::move(ticks));
+    tag.put("ticks_since_song_started", nbt::Tag::makeLong(999999));
     auto jukebox = blockEntityCast<JukeboxBlockEntity>(
         loadBlockEntityFromNbt(tag, jukeboxState));
     assert(jukebox);
@@ -962,7 +894,8 @@ void testDecoratedPotBehaviour() {
     auto pot = std::make_shared<DecoratedPotBlockEntity>(Pos{1, 64, 1}, potState);
     assert(pot->decorationsEmpty());
     const nbt::Tag saved = saveBlockEntityWithId(*pot);
-    assert(saved.compoundOrder == (std::vector<std::string>{"id", "x", "y", "z"}));
+    assert(saved.asCompound().keys() ==
+           (std::vector<std::string>{"id", "x", "y", "z"}));
     assert(saved.get("sherds") == nullptr);
     assert(saved.get("item") == nullptr);
     assert(pot->comparatorSignal() == 0);
@@ -976,14 +909,15 @@ void testDecoratedPotBehaviour() {
                    "minecraft:brick", "minecraft:skull_pottery_sherd"};
     assert(!pot->decorationsEmpty());
     const nbt::Tag saved = saveBlockEntityWithId(*pot);
-    assert(saved.get("sherds")->type == 9);
-    assert(saved.get("sherds")->listElementType == 8);
+    assert(saved.get("sherds")->type() == 9);
+    assert(saved.get("sherds")->listElementType() == 8);
     // 4 面都参与（最后一面非空），中间的 brick 也写出。
-    assert(saved.get("sherds")->list.size() == 4);
-    assert(saved.get("sherds")->list[0].text ==
+    assert(saved.get("sherds")->asList().size() == 4);
+    assert(saved.get("sherds")->asList()[0].asStringView() ==
            "minecraft:angler_pottery_sherd");
-    assert(saved.get("sherds")->list[1].text == "minecraft:brick");
-    assert(saved.get("sherds")->list[3].text ==
+    assert(saved.get("sherds")->asList()[1].asStringView() ==
+           "minecraft:brick");
+    assert(saved.get("sherds")->asList()[3].asStringView() ==
            "minecraft:skull_pottery_sherd");
 
     auto again = reload<DecoratedPotBlockEntity>(*pot, potState);
@@ -999,7 +933,7 @@ void testDecoratedPotBehaviour() {
     pot->hasSherds = true;
     pot->sherds = {"minecraft:angler_pottery_sherd", "", "", ""};
     const nbt::Tag saved = saveBlockEntityWithId(*pot);
-    assert(saved.get("sherds")->list.size() == 1);
+    assert(saved.get("sherds")->asList().size() == 1);
   }
 
   // --- 物品：item 键；比较器按 `getRedstoneSignalFromContainer` ---
@@ -1122,14 +1056,14 @@ void testChiseledBookshelfBehaviour() {
     assert(shelf->getRedstoneSignal() == 0);
     assert(shelf->occupiedCount() == 0);
     const nbt::Tag saved = saveBlockEntityWithId(*shelf);
-    assert(saved.compoundOrder == (std::vector<std::string>{
-                                      "id", "x", "y", "z", "Items",
-                                      "last_interacted_slot"}));
+    assert(saved.asCompound().keys() == (std::vector<std::string>{
+                                            "id", "x", "y", "z", "Items",
+                                            "last_interacted_slot"}));
     assert(saved.get("Items") != nullptr);
-    assert(saved.get("Items")->list.empty());
-    assert(saved.get("Items")->listElementType == 10);
-    assert(saved.get("last_interacted_slot")->type == 3);
-    assert(saved.get("last_interacted_slot")->number == -1);
+    assert(saved.get("Items")->asList().empty());
+    assert(saved.get("Items")->listElementType() == 10);
+    assert(saved.get("last_interacted_slot")->type() == 3);
+    assert(saved.get("last_interacted_slot")->asNumber() == -1);
   }
 
   // --- 6 格装满 + last_interacted_slot 往返 ---
@@ -1313,13 +1247,13 @@ void testShelfBehaviour() {
     auto shelf = std::make_shared<ShelfBlockEntity>(Pos{1, 64, 1}, shelfState);
     assert(!shelf->alignItemsToBottom);
     const nbt::Tag saved = saveBlockEntityWithId(*shelf);
-    assert(saved.compoundOrder ==
+    assert(saved.asCompound().keys() ==
            (std::vector<std::string>{"id", "x", "y", "z", "Items",
                                      "align_items_to_bottom"}));
     assert(saved.get("Items") != nullptr);
-    assert(saved.get("Items")->list.empty());
-    assert(saved.get("align_items_to_bottom")->type == 1);
-    assert(saved.get("align_items_to_bottom")->number == 0);
+    assert(saved.get("Items")->asList().empty());
+    assert(saved.get("align_items_to_bottom")->type() == 1);
+    assert(saved.get("align_items_to_bottom")->asNumber() == 0);
   }
 
   // --- 3 格 + align_items_to_bottom 往返 ---
@@ -1434,7 +1368,8 @@ void testBrushableBehaviour() {
     auto brushable =
         std::make_shared<BrushableBlockEntity>(Pos{1, 64, 1}, sandState);
     const nbt::Tag saved = saveBlockEntityWithId(*brushable);
-    assert(saved.compoundOrder == (std::vector<std::string>{"id", "x", "y", "z"}));
+    assert(saved.asCompound().keys() ==
+           (std::vector<std::string>{"id", "x", "y", "z"}));
     assert(saved.get("item") == nullptr);
     assert(saved.get("hit_direction") == nullptr);
     assert(!brushable->hitDirection.has_value());
@@ -1448,8 +1383,8 @@ void testBrushableBehaviour() {
     brushable->hitDirection = Direction::East;
     const nbt::Tag saved = saveBlockEntityWithId(*brushable);
     assert(saved.get("item") != nullptr);
-    assert(saved.get("hit_direction")->type == 1);
-    assert(saved.get("hit_direction")->number ==
+    assert(saved.get("hit_direction")->type() == 1);
+    assert(saved.get("hit_direction")->asNumber() ==
            static_cast<std::int8_t>(Direction::East));
     auto again = reload<BrushableBlockEntity>(*brushable, sandState);
     assert(again);
@@ -1529,7 +1464,8 @@ void testCopperGolemStatueBehaviour() {
       Pos{1, 64, 1}, statueState);
   const nbt::Tag saved = saveBlockEntityWithId(*statue);
   // `CopperGolemStatueBlockEntity` 没有任何 saveAdditional 覆写。
-  assert(saved.compoundOrder == (std::vector<std::string>{"id", "x", "y", "z"}));
+  assert(saved.asCompound().keys() ==
+         (std::vector<std::string>{"id", "x", "y", "z"}));
   // 姿态来自 `POSE` 方块属性，模拟输出是 `ordinal + 1`（Batch 1 已接线）。
   World world;
   world.loadChunk(0, 0);
@@ -1857,36 +1793,15 @@ void testDecoratedPotNegativeY() {
 
 void testComponentsPreservedOnPotAndBrushable() {
   auto makeEntityNbtWithComponents = [](const char *id, const char *note) {
-    nbt::Tag tag;
-    tag.type = 10;
-    auto putStr = [&](const char *k, const char *v) {
-      nbt::Tag s;
-      s.type = 8;
-      s.text = v;
-      tag.compoundOrder.push_back(k);
-      tag.compound.emplace(k, std::move(s));
-    };
-    auto putInt = [&](const char *k, int v) {
-      nbt::Tag n;
-      n.type = 3;
-      n.number = v;
-      tag.compoundOrder.push_back(k);
-      tag.compound.emplace(k, std::move(n));
-    };
-    putStr("id", id);
-    putInt("x", 4);
-    putInt("y", 64);
-    putInt("z", 4);
+    nbt::Tag tag = nbt::Tag::makeCompound();
+    tag.put("id", nbt::Tag::makeString(id));
+    tag.put("x", nbt::Tag::makeInt(4));
+    tag.put("y", nbt::Tag::makeInt(64));
+    tag.put("z", nbt::Tag::makeInt(4));
 
-    nbt::Tag comps;
-    comps.type = 10;
-    nbt::Tag custom;
-    custom.type = 8;
-    custom.text = note;
-    comps.compoundOrder.push_back("minecraft:custom_name");
-    comps.compound.emplace("minecraft:custom_name", std::move(custom));
-    tag.compoundOrder.push_back("components");
-    tag.compound.emplace("components", std::move(comps));
+    nbt::Tag comps = nbt::Tag::makeCompound();
+    comps.put("minecraft:custom_name", nbt::Tag::makeString(note));
+    tag.put("components", std::move(comps));
     return tag;
   };
 
@@ -1900,7 +1815,7 @@ void testComponentsPreservedOnPotAndBrushable() {
     const nbt::Tag saved = saveBlockEntityWithId(*pot);
     const nbt::Tag *comps = saved.get("components");
     assert(comps != nullptr && comps->get("minecraft:custom_name") != nullptr);
-    assert(comps->get("minecraft:custom_name")->text == "PotName");
+    assert(comps->get("minecraft:custom_name")->asStringView() == "PotName");
   }
   {
     const nbt::Tag raw =
@@ -1912,7 +1827,7 @@ void testComponentsPreservedOnPotAndBrushable() {
     const nbt::Tag saved = saveBlockEntityWithId(*brushable);
     const nbt::Tag *comps = saved.get("components");
     assert(comps != nullptr && comps->get("minecraft:custom_name") != nullptr);
-    assert(comps->get("minecraft:custom_name")->text == "SandName");
+    assert(comps->get("minecraft:custom_name")->asStringView() == "SandName");
   }
 }
 
@@ -2167,19 +2082,18 @@ void testBlockEventDispatchAndAllBlockEntities() {
                                         world.getBlock(spawnerPos), 1, 0));
     const nbt::Tag *delayDefault =
         skeletonBlockEntityField(*spawnerBe, "Delay");
-    assert(delayDefault && delayDefault->type == 2 &&
-           delayDefault->number == 200);
+    assert(delayDefault && delayDefault->type() == 2 &&
+           delayDefault->asNumber() == 200);
 
     // With explicit MinSpawnDelay=80, Delay resets to 80.
-    nbt::Tag minTag;
-    minTag.type = 2;
-    minTag.number = 80;
+    nbt::Tag minTag = nbt::Tag::makeShort(80);
     blockEntityCast<SkeletonBlockEntity>(spawnerBe.get())
         ->setField(1, minTag);
     assert(Blocks::SPAWNER.triggerEvent(world, spawnerPos,
                                         world.getBlock(spawnerPos), 1, 0));
     const nbt::Tag *delayCustom = skeletonBlockEntityField(*spawnerBe, "Delay");
-    assert(delayCustom && delayCustom->type == 2 && delayCustom->number == 80);
+    assert(delayCustom && delayCustom->type() == 2 &&
+           delayCustom->asNumber() == 80);
     assert(!Blocks::SPAWNER.triggerEvent(world, spawnerPos,
                                          world.getBlock(spawnerPos), 2, 0));
 
@@ -2396,21 +2310,12 @@ void testBeeAndBeehiveLifecycle() {
     auto bee = std::dynamic_pointer_cast<Bee>(ent);
     assert(bee != nullptr);
 
-    nbt::Tag nbtIn;
-    nbtIn.type = 10;
+    nbt::Tag nbtIn = nbt::Tag::makeCompound();
     auto putInt = [&](const char *k, int type, std::int64_t val) {
-      nbt::Tag t;
-      t.type = type;
-      t.number = val;
-      nbtIn.compoundOrder.push_back(k);
-      nbtIn.compound.emplace(k, std::move(t));
+      nbtIn.put(k, nbt::Tag::makeIntKind(static_cast<std::uint8_t>(type), val));
     };
     auto putIntArray = [&](const char *k, std::initializer_list<std::int32_t> v) {
-      nbt::Tag t;
-      t.type = 11;
-      t.ints.assign(v.begin(), v.end());
-      nbtIn.compoundOrder.push_back(k);
-      nbtIn.compound.emplace(k, std::move(t));
+      nbtIn.put(k, nbt::Tag::makeIntArray(std::vector<std::int32_t>(v)));
     };
     putInt("HasNectar", 1, 1);
     putInt("HasStung", 1, 1);
@@ -2429,33 +2334,36 @@ void testBeeAndBeehiveLifecycle() {
     assert(bee->savedFlowerPos() == (Pos{14, 65, 16}));
     assert(bee->remainingPersistentAngerTime() == 420);
 
-    nbt::Tag nbtOut;
-    nbtOut.type = 10;
+    nbt::Tag nbtOut = nbt::Tag::makeCompound();
     bee->addAdditionalSaveData(nbtOut);
-    assert(nbtOut.get("HasNectar") && nbtOut.get("HasNectar")->number == 1);
-    assert(nbtOut.get("HasStung") && nbtOut.get("HasStung")->number == 1);
+    assert(nbtOut.get("HasNectar") && nbtOut.get("HasNectar")->asNumber() == 1);
+    assert(nbtOut.get("HasStung") && nbtOut.get("HasStung")->asNumber() == 1);
     assert(nbtOut.get("TicksSincePollination") &&
-           nbtOut.get("TicksSincePollination")->number == 123);
+           nbtOut.get("TicksSincePollination")->asNumber() == 123);
     assert(nbtOut.get("CannotEnterHiveTicks") &&
-           nbtOut.get("CannotEnterHiveTicks")->number == 350);
-    assert(nbtOut.get("hive_pos") && nbtOut.get("hive_pos")->ints ==
-                                         (std::vector<std::int32_t>{10, 64, 12}));
+           nbtOut.get("CannotEnterHiveTicks")->asNumber() == 350);
+    assert(nbtOut.get("hive_pos") &&
+           nbtOut.get("hive_pos")->asInts() ==
+               (std::vector<std::int32_t>{10, 64, 12}));
     assert(nbtOut.get("flower_pos") &&
-           nbtOut.get("flower_pos")->ints ==
+           nbtOut.get("flower_pos")->asInts() ==
                (std::vector<std::int32_t>{14, 65, 16}));
-    assert(nbtOut.get("AngerTime") && nbtOut.get("AngerTime")->number == 420);
+    assert(nbtOut.get("AngerTime") &&
+           nbtOut.get("AngerTime")->asNumber() == 420);
 
     std::string err;
     nbt::Tag encoded = entity_codec::encodeEntityNbt(*bee, err);
-    assert(err.empty() && encoded.type == 10);
-    assert(encoded.get("HasNectar") && encoded.get("HasNectar")->number == 1);
-    assert(encoded.get("HasStung") && encoded.get("HasStung")->number == 1);
+    assert(err.empty() && encoded.type() == 10);
+    assert(encoded.get("HasNectar") &&
+           encoded.get("HasNectar")->asNumber() == 1);
+    assert(encoded.get("HasStung") && encoded.get("HasStung")->asNumber() == 1);
     assert(encoded.get("TicksSincePollination") &&
-           encoded.get("TicksSincePollination")->number == 123);
+           encoded.get("TicksSincePollination")->asNumber() == 123);
     assert(encoded.get("CannotEnterHiveTicks") &&
-           encoded.get("CannotEnterHiveTicks")->number == 350);
+           encoded.get("CannotEnterHiveTicks")->asNumber() == 350);
     assert(encoded.get("hive_pos") && encoded.get("flower_pos"));
-    assert(encoded.get("AngerTime") && encoded.get("AngerTime")->number == 420);
+    assert(encoded.get("AngerTime") &&
+           encoded.get("AngerTime")->asNumber() == 420);
   }
 
   // --- 15b. Bee 蜇伤目标：Poison + hasStung + entity.bee.sting + 毒刺后死亡 ---
@@ -2979,8 +2887,7 @@ void testStorageBlockEntityClientSync() {
     const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be.type);
     assert(desc.clientSynced());
     assert(desc.buildUpdateTag != nullptr);
-    nbt::Tag out;
-    out.type = 10;
+    nbt::Tag out = nbt::Tag::makeCompound();
     assert(desc.buildUpdateTag(be, out));
     return out;
   };
@@ -2995,7 +2902,7 @@ void testStorageBlockEntityClientSync() {
     const nbt::Tag tag = buildTag(sign);
     assert(tag.get("front_text") != nullptr);
     assert(tag.get("back_text") != nullptr);
-    assert(tag.get("is_waxed") && tag.get("is_waxed")->number == 1);
+    assert(tag.get("is_waxed") && tag.get("is_waxed")->asNumber() == 1);
 
     SignBlockEntity hanging(BlockEntityType::HangingSign, Pos{1, 65, 1},
                             Blocks::OAK_HANGING_SIGN.defaultState());
@@ -3011,7 +2918,7 @@ void testStorageBlockEntityClientSync() {
     BannerBlockEntity banner(Pos{2, 64, 1}, Blocks::WHITE_BANNER.defaultState());
     banner.setPatterns({{"minecraft:stripe_top", "red"}});
     const nbt::Tag tag = buildTag(banner);
-    assert(tag.get("patterns") && tag.get("patterns")->list.size() == 1);
+    assert(tag.get("patterns") && tag.get("patterns")->asList().size() == 1);
   }
 
   // 3. Skull: profile / note_block_sound
@@ -3020,7 +2927,7 @@ void testStorageBlockEntityClientSync() {
     skull.noteBlockSound = "minecraft:entity.creeper.primed";
     const nbt::Tag tag = buildTag(skull);
     assert(tag.get("note_block_sound") &&
-           tag.get("note_block_sound")->text ==
+           tag.get("note_block_sound")->asStringView() ==
                "minecraft:entity.creeper.primed");
   }
 
@@ -3031,7 +2938,7 @@ void testStorageBlockEntityClientSync() {
     campfire.cookingProgress[0] = 120;
     campfire.cookingTime[0] = 600;
     const nbt::Tag tag = buildTag(campfire);
-    assert(tag.get("Items") && tag.get("Items")->list.size() == 1);
+    assert(tag.get("Items") && tag.get("Items")->asList().size() == 1);
     assert(tag.get("CookingTimes") == nullptr);
   }
 
@@ -3041,9 +2948,9 @@ void testStorageBlockEntityClientSync() {
     shelf.items[1] = itemStack("minecraft:apple", 1);
     shelf.alignItemsToBottom = true;
     const nbt::Tag tag = buildTag(shelf);
-    assert(tag.get("Items") && tag.get("Items")->list.size() == 1);
+    assert(tag.get("Items") && tag.get("Items")->asList().size() == 1);
     assert(tag.get("align_items_to_bottom") &&
-           tag.get("align_items_to_bottom")->number == 1);
+           tag.get("align_items_to_bottom")->asNumber() == 1);
   }
 
   // 6. BrushableBlock: item / hit_direction
@@ -3055,7 +2962,7 @@ void testStorageBlockEntityClientSync() {
     const nbt::Tag tag = buildTag(brushable);
     assert(tag.get("item") != nullptr);
     assert(tag.get("hit_direction") &&
-           tag.get("hit_direction")->number ==
+           tag.get("hit_direction")->asNumber() ==
                static_cast<int>(Direction::East));
   }
 
@@ -3067,7 +2974,7 @@ void testStorageBlockEntityClientSync() {
                   "minecraft:brick", "minecraft:prize_pottery_sherd"};
     pot.hasSherds = true;
     const nbt::Tag tag = buildTag(pot);
-    assert(tag.get("sherds") && tag.get("sherds")->list.size() == 4);
+    assert(tag.get("sherds") && tag.get("sherds")->asList().size() == 4);
   }
 
   // 8. World blockEntitySyncObserver 在修改操作时触发。

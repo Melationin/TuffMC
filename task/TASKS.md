@@ -425,3 +425,28 @@
   - `cmake --build build --parallel`：0 错误。
   - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**（`wire`、`protocol`、`player_protocol`、`protocol_socket`、`protocol_backpressure`、`tickets`、`world_chunk_manager`、`chunk_lifecycle`、`safesave_order_parity`、`terrain_codec` 全绿）。
 - 明确没做：协议 zlib 压缩（`set_compression`）与多人共享广播编码（同区块/同实体跨连接共享 `shared_ptr<const Bytes>`）留待后续独立里程碑；未运行真实 26.1 JVM 服务端差分。
+
+---
+
+### 2026-12-02 — 32 字节紧凑 `nbt::Tag`（`u8 + union`）、Anvil 26.1 LZ4 压缩与纯内存存储基准
+
+- 范围：
+  1. **纯内存存储编解码基准（零磁盘 I/O）**（`benchmarks/storage_codec_benchmark.cpp`、`CMakeLists.txt`）：
+     - 新增 `tuff_storage_codec_benchmark`（`TUFF_BUILD_BENCHMARKS`），预生成含真实结构（方块/生物群系/光照/BE/计划刻/实体/POI）的 64 区块内存语料（同时支持 `--worldgen` 真实 26.1 生成区块），分阶段统计 `nbt_parse/write`、`zlib_compress/decompress`、`lz4_compress/decompress`、`terrain_decode/patch_save`、`entity/poi` 及 `e2e_chunk_load/save`（zlib 与 LZ4 并排对比）的 median/p95/p99/mean、Chunks/s 与 MiB/s。
+  2. **32 字节 `tuff::nbt::Tag` 重构（方案 B：`uint8_t type_ + union Payload`）**（`include/tuff/core/nbt.hpp`、`src/core/nbt.cpp`、`include/tuff/core/codec.hpp` 及全仓调用方与测试迁移）：
+     - `sizeof(tuff::nbt::Tag)` 从 **232 B** 降至 **32 B**（7.25× 缩减），Terrain DOM 节点内存从 397.6 KiB（4.51×）降至 54.8 KiB（0.62×）。
+     - 引入 24 B `CompactString`（22 B 内联 SSO + 堆回退）；`Compound` 统一为有序 `std::vector<std::pair<std::string, Tag>>`（≤16 键线性扫描，>16 键惰性 `phmap::flat_hash_map` 索引），移除独立 `std::map` + `compoundOrder`。
+     - `src/core/nbt.cpp` 数组读写改用批量 `memcpy` / `bswap32` / `bswap64`，`TAG_String` 零临时 `std::string` 解析，并修复 `terrain::patchChunkLight` 中插入 `isLightOn` 后 `entries_` 扩容引起的引用失效。
+  3. **Anvil 26.1 LZ4 压缩（`RegionFileVersion.VERSION_LZ4 = 4`）**（`include/tuff/world/chunk/region.hpp`、`src/world/chunk/region.cpp`、`src/network/server_main.cpp`、`tests/region_tests.cpp`）：
+     - 对照 26.1 `RegionFileVersion.java` 新增 `Compression`（`Gzip=1`/`Deflate=2`/`None=3`/`Lz4=4`）、`defaultCompression()`/`setDefaultCompression()`/`configureCompression("deflate"|"lz4"|"none")`（默认保持原版 `Deflate`）与 `--region-compression` CLI 开关。
+     - 实现完整 `net.jpountz.lz4.LZ4BlockOutputStream` 线格式编码 `compressLz4BlockStream`（64 KiB 块、21 B `"LZ4Block"` 帧头、不可压缩块 `0x10` 原样回退、`XXH32(seed=0x9747b28c) & 0x0fffffff` 校验及 EOF 终止块），支持同一 `.mca` 内 `Gzip`/`Deflate`/`None`/`Lz4` 混合共存与 `.mcc` 外部文件。
+- 源码依据（只读 26.1 Java 源码）：
+  - `net/minecraft/world/level/chunk/storage/RegionFileVersion.java`、`net/minecraft/nbt/*`
+- 构建、测试与基准验证（`--chunks 64 --rounds 10`，Release + jemalloc）：
+  - `cmake --build build --parallel 8`：0 错误、无新增告警。
+  - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**（含 `codec` 新增 32B `Tag`/`CompactString`/`Compound`/Rule-of-Five 断言、`region` 新增 LZ4 多块/回退/损坏校验与混合 `.mca` 测试、`world_chunk_manager`、`terrain_codec`）。
+  - 基准对比（中位数 µs，640 样本）：
+    - `nbt_parse_terrain`：171.65 → **89.62 µs**（1.92×）；`nbt_write_terrain`：96.28 → **25.96 µs**（3.71×，3.2 GiB/s）
+    - `e2e_chunk_load`：840.43（232B+zlib）→ 708.93（32B+zlib）→ **482.09 µs**（32B+LZ4，**1.74×**，1,971 chunks/s）
+    - `e2e_chunk_save`：2,589.46（232B+zlib）→ 2,469.44（32B+zlib）→ **495.71 µs**（32B+LZ4，**5.22×**，1,952 chunks/s；总载荷 33.9 KiB → 45.9 KiB）
+- 明确没做：未运行真实 26.1 JVM 服务端对 TuffMC 写出的 LZ4 `.mca` 文件互读差分验证（当前结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」）；剩余热点 `terrain_decode_overhead`（50.6%）与 `terrain_patch+encode`（57.1%）留待后续优化。

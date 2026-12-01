@@ -13,15 +13,16 @@ nbt::Tag encodeRotations(const Rotations3f &r) {
 bool decodeRotations(const nbt::Tag *tag, Rotations3f &out) {
   if (!tag)
     return true;
-  if (tag->type != 9 || tag->list.size() != 3)
+  if (!tag->isList() || tag->asList().size() != 3)
     return false;
-  for (const nbt::Tag &e : tag->list) {
-    if ((e.type != 5 && e.type != 6) || !std::isfinite(e.real))
+  const auto &list = tag->asList();
+  for (const nbt::Tag &e : list) {
+    if ((!e.isFloat() && !e.isDouble()) || !std::isfinite(e.asReal()))
       return false;
   }
-  out = {static_cast<float>(tag->list[0].real),
-         static_cast<float>(tag->list[1].real),
-         static_cast<float>(tag->list[2].real)};
+  out = {static_cast<float>(list[0].asReal()),
+         static_cast<float>(list[1].asReal()),
+         static_cast<float>(list[2].asReal())};
   return true;
 }
 
@@ -197,8 +198,7 @@ void ArmorStand::addAdditionalSaveData(nbt::Tag &compound) const {
   addTag(compound, "Marker", intTag(1, isMarker() ? 1 : 0));
   addTag(compound, "DisabledSlots", intTag(3, disabledSlots));
 
-  nbt::Tag pose;
-  pose.type = 10;
+  nbt::Tag pose = nbt::Tag::makeCompound();
   addTag(pose, "Head", encodeRotations(headPose_));
   addTag(pose, "Body", encodeRotations(bodyPose_));
   addTag(pose, "LeftArm", encodeRotations(leftArmPose_));

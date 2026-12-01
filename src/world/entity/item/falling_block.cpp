@@ -57,8 +57,8 @@ void restoreFallingBlockData(World &world, Pos pos, const BlockState &state,
   if (!state.block().hasBlockEntity())
     return;
   if (auto container = world.containerEntity(pos)) {
-    if (const auto *items = blockData.get("Items")) {
-      for (const auto &entry : items->list) {
+    if (const auto *items = blockData.get("Items"); items && items->isList()) {
+      for (const auto &entry : items->asList()) {
         const auto *slotTag = entry.get("Slot");
         const auto *idTag = entry.get("id");
         const auto *countTag = entry.get("count");
@@ -66,11 +66,11 @@ void restoreFallingBlockData(World &world, Pos pos, const BlockState &state,
           countTag = entry.get("Count");
         if (!slotTag || !idTag)
           continue;
-        const int slot = static_cast<int>(slotTag->number);
+        const int slot = static_cast<int>(slotTag->asNumber());
         const int count =
-            countTag ? std::max(1, static_cast<int>(countTag->number)) : 1;
+            countTag ? std::max(1, static_cast<int>(countTag->asNumber())) : 1;
         if (slot >= 0 && slot < container->containerSize())
-          container->setItem(slot, itemStack(idTag->text, count));
+          container->setItem(slot, itemStack(idTag->asString(), count));
       }
       container->setChanged(world);
     }

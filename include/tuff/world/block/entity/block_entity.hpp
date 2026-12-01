@@ -169,7 +169,7 @@ struct SkeletonBlockEntity final : BlockEntity {
   std::vector<bool> known;
 
   bool hasField(std::size_t index) const noexcept {
-    return index < fields.size() && fields[index].type != 0;
+    return index < fields.size() && fields[index].type() != 0;
   }
   const nbt::Tag *field(std::size_t index) const noexcept {
     return hasField(index) ? &fields[index] : nullptr;

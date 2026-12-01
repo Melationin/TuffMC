@@ -79,45 +79,51 @@ std::optional<std::array<std::int32_t, 4>> parseUuidString(std::string_view s,
 }
 
 bool tagsEqual(const nbt::Tag &a, const nbt::Tag &b) {
-  if (a.type != b.type)
+  if (a.type() != b.type())
     return false;
-  switch (a.type) {
+  switch (a.type()) {
   case 0:
     return true;
   case 1:
   case 2:
   case 3:
   case 4:
-    return a.number == b.number;
+    return a.asNumber() == b.asNumber();
   case 5:
-    return static_cast<float>(a.real) == static_cast<float>(b.real);
+    return static_cast<float>(a.asReal()) == static_cast<float>(b.asReal());
   case 6:
-    return a.real == b.real;
+    return a.asReal() == b.asReal();
   case 7:
-    return a.bytes == b.bytes;
+    return a.asBytes() == b.asBytes();
   case 8:
-    return a.text == b.text;
-  case 9:
-    if (a.list.size() != b.list.size())
+    return a.asStringView() == b.asStringView();
+  case 9: {
+    const auto &la = a.asList();
+    const auto &lb = b.asList();
+    if (la.size() != lb.size())
       return false;
-    for (std::size_t i = 0; i < a.list.size(); ++i) {
-      if (!tagsEqual(a.list[i], b.list[i]))
+    for (std::size_t i = 0; i < la.size(); ++i) {
+      if (!tagsEqual(la[i], lb[i]))
         return false;
     }
     return true;
-  case 10:
-    if (a.compound.size() != b.compound.size())
+  }
+  case 10: {
+    const auto &ca = a.asCompound();
+    const auto &cb = b.asCompound();
+    if (ca.size() != cb.size())
       return false;
-    for (const auto &[k, v] : a.compound) {
-      const auto it = b.compound.find(k);
-      if (it == b.compound.end() || !tagsEqual(v, it->second))
+    for (const auto &[k, v] : ca) {
+      const nbt::Tag *rhs = cb.get(k);
+      if (!rhs || !tagsEqual(v, *rhs))
         return false;
     }
     return true;
+  }
   case 11:
-    return a.ints == b.ints;
+    return a.asInts() == b.asInts();
   case 12:
-    return a.longs == b.longs;
+    return a.asLongs() == b.asLongs();
   default:
     return false;
   }
@@ -127,13 +133,11 @@ bool parseNumberToken(std::string_view token, nbt::Tag &out) {
   if (token.empty())
     return false;
   if (token == "true") {
-    out.type = 1;
-    out.number = 1;
+    out = nbt::Tag::makeByte(1);
     return true;
   }
   if (token == "false") {
-    out.type = 1;
-    out.number = 0;
+    out = nbt::Tag::makeByte(0);
     return true;
   }
   const char first = token.front();
@@ -235,27 +239,23 @@ bool parseNumberToken(std::string_view token, nbt::Tag &out) {
     if (targetType == 'b') {
       if (uval > 0xFFULL)
         return false;
-      out.type = 1;
-      out.number = static_cast<std::int8_t>(signedMag);
+      out = nbt::Tag::makeByte(static_cast<std::int8_t>(signedMag));
       return true;
     }
     if (targetType == 's') {
       if (uval > 0xFFFFULL)
         return false;
-      out.type = 2;
-      out.number = static_cast<std::int16_t>(signedMag);
+      out = nbt::Tag::makeShort(static_cast<std::int16_t>(signedMag));
       return true;
     }
     if (targetType == 'i') {
       if (uval > 0xFFFFFFFFULL)
         return false;
-      out.type = 3;
-      out.number = static_cast<std::int32_t>(signedMag);
+      out = nbt::Tag::makeInt(static_cast<std::int32_t>(signedMag));
       return true;
     }
     if (targetType == 'l') {
-      out.type = 4;
-      out.number = static_cast<std::int64_t>(signedMag);
+      out = nbt::Tag::makeLong(static_cast<std::int64_t>(signedMag));
       return true;
     }
     return false;
@@ -292,23 +292,19 @@ bool parseNumberToken(std::string_view token, nbt::Tag &out) {
       if (res.ec != std::errc{} || res.ptr != clean.data() + clean.size())
         return false;
       if (targetType == 'b' && uval <= 0xFFULL) {
-        out.type = 1;
-        out.number = static_cast<std::int8_t>(uval);
+        out = nbt::Tag::makeByte(static_cast<std::int8_t>(uval));
         return true;
       }
       if (targetType == 's' && uval <= 0xFFFFULL) {
-        out.type = 2;
-        out.number = static_cast<std::int16_t>(uval);
+        out = nbt::Tag::makeShort(static_cast<std::int16_t>(uval));
         return true;
       }
       if (targetType == 'i' && uval <= 0xFFFFFFFFULL) {
-        out.type = 3;
-        out.number = static_cast<std::int32_t>(uval);
+        out = nbt::Tag::makeInt(static_cast<std::int32_t>(uval));
         return true;
       }
       if (targetType == 'l') {
-        out.type = 4;
-        out.number = static_cast<std::int64_t>(uval);
+        out = nbt::Tag::makeLong(static_cast<std::int64_t>(uval));
         return true;
       }
       return false;
@@ -322,29 +318,25 @@ bool parseNumberToken(std::string_view token, nbt::Tag &out) {
       if (sval < std::numeric_limits<std::int8_t>::min() ||
           sval > std::numeric_limits<std::int8_t>::max())
         return false;
-      out.type = 1;
-      out.number = sval;
+      out = nbt::Tag::makeByte(static_cast<std::int8_t>(sval));
       return true;
     }
     if (targetType == 's') {
       if (sval < std::numeric_limits<std::int16_t>::min() ||
           sval > std::numeric_limits<std::int16_t>::max())
         return false;
-      out.type = 2;
-      out.number = sval;
+      out = nbt::Tag::makeShort(static_cast<std::int16_t>(sval));
       return true;
     }
     if (targetType == 'i') {
       if (sval < std::numeric_limits<std::int32_t>::min() ||
           sval > std::numeric_limits<std::int32_t>::max())
         return false;
-      out.type = 3;
-      out.number = sval;
+      out = nbt::Tag::makeInt(static_cast<std::int32_t>(sval));
       return true;
     }
     if (targetType == 'l') {
-      out.type = 4;
-      out.number = sval;
+      out = nbt::Tag::makeLong(sval);
       return true;
     }
     return false;
@@ -361,12 +353,10 @@ bool parseNumberToken(std::string_view token, nbt::Tag &out) {
     const float fval = static_cast<float>(dval);
     if (!std::isfinite(fval))
       return false;
-    out.type = 5;
-    out.real = static_cast<double>(fval);
+    out = nbt::Tag::makeFloat(fval);
     return true;
   }
-  out.type = 6;
-  out.real = dval;
+  out = nbt::Tag::makeDouble(dval);
   return true;
 }
 
@@ -443,8 +433,7 @@ std::optional<nbt::Tag> parseSnbtCompoundImpl(StringReader &reader, int depth,
     reader.setCursor(start);
     return std::nullopt;
   }
-  nbt::Tag compound;
-  compound.type = 10;
+  nbt::Tag compound = nbt::Tag::makeCompound();
   reader.skipWhitespace();
   while (reader.canRead() && reader.peek() != '}') {
     reader.skipWhitespace();
@@ -476,9 +465,7 @@ std::optional<nbt::Tag> parseSnbtCompoundImpl(StringReader &reader, int depth,
       reader.setCursor(start);
       return std::nullopt;
     }
-    if (!compound.compound.contains(key))
-      compound.compoundOrder.push_back(key);
-    compound.compound[std::move(key)] = std::move(*val);
+    compound.put(std::move(key), std::move(*val));
     reader.skipWhitespace();
     if (reader.canRead() && reader.peek() == ',') {
       reader.skip();
@@ -516,23 +503,25 @@ std::optional<nbt::Tag> parseSnbtListOrArrayImpl(StringReader &reader,
     const char arrType = reader.read();
     reader.skip(); // ';'
     reader.skipWhitespace();
-    nbt::Tag arr;
-    arr.type = arrType == 'B' ? 7 : (arrType == 'I' ? 11 : 12);
+    nbt::Tag arr = arrType == 'B'
+                       ? nbt::Tag::makeByteArray()
+                       : (arrType == 'I' ? nbt::Tag::makeIntArray()
+                                         : nbt::Tag::makeLongArray());
     while (reader.canRead() && reader.peek() != ']') {
       reader.skipWhitespace();
       auto elem = parseSnbtValueImpl(reader, depth + 1, err);
-      if (!elem || elem->type < 1 || elem->type > 4) {
+      if (!elem || !elem->isInteger()) {
         reader.setCursor(start);
         reader.setError(err, "snbt.parser.invalid_array_element_type", {},
                         "Invalid typed array element");
         return std::nullopt;
       }
       if (arrType == 'B') {
-        arr.bytes.push_back(static_cast<std::int8_t>(elem->number));
+        arr.asBytes().push_back(static_cast<std::int8_t>(elem->asNumber()));
       } else if (arrType == 'I') {
-        arr.ints.push_back(static_cast<std::int32_t>(elem->number));
+        arr.asInts().push_back(static_cast<std::int32_t>(elem->asNumber()));
       } else {
-        arr.longs.push_back(elem->number);
+        arr.asLongs().push_back(elem->asNumber());
       }
       reader.skipWhitespace();
       if (reader.canRead() && reader.peek() == ',') {
@@ -552,9 +541,8 @@ std::optional<nbt::Tag> parseSnbtListOrArrayImpl(StringReader &reader,
     return arr;
   }
 
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = 0;
+  nbt::Tag list = nbt::Tag::makeList(0);
+  auto &items = list.asList();
   bool heterogeneous = false;
   while (reader.canRead() && reader.peek() != ']') {
     reader.skipWhitespace();
@@ -563,12 +551,12 @@ std::optional<nbt::Tag> parseSnbtListOrArrayImpl(StringReader &reader,
       reader.setCursor(start);
       return std::nullopt;
     }
-    if (list.list.empty()) {
-      list.listElementType = elem->type;
-    } else if (elem->type != list.listElementType) {
+    if (items.empty()) {
+      list.setListElementType(elem->type());
+    } else if (elem->type() != list.listElementType()) {
       heterogeneous = true;
     }
-    list.list.push_back(std::move(*elem));
+    items.push_back(std::move(*elem));
     reader.skipWhitespace();
     if (reader.canRead() && reader.peek() == ',') {
       reader.skip();
@@ -586,13 +574,11 @@ std::optional<nbt::Tag> parseSnbtListOrArrayImpl(StringReader &reader,
   }
   if (heterogeneous) {
     // 26.1 heterogeneous list wraps non-compound items as {"": value}.
-    list.listElementType = 10;
-    for (auto &item : list.list) {
-      if (item.type != 10) {
-        nbt::Tag wrapped;
-        wrapped.type = 10;
-        wrapped.compoundOrder.push_back("");
-        wrapped.compound[""] = std::move(item);
+    list.setListElementType(10);
+    for (auto &item : items) {
+      if (!item.isCompound()) {
+        nbt::Tag wrapped = nbt::Tag::makeCompound();
+        wrapped.put("", std::move(item));
         item = std::move(wrapped);
       }
     }
@@ -617,10 +603,7 @@ std::optional<nbt::Tag> parseSnbtValueImpl(StringReader &reader, int depth,
     auto s = parseSnbtQuotedString(reader, err);
     if (!s)
       return std::nullopt;
-    nbt::Tag t;
-    t.type = 8;
-    t.text = std::move(*s);
-    return t;
+    return nbt::Tag::makeString(*s);
   }
   const std::string token = reader.readUnquotedString();
   if (token.empty()) {
@@ -631,21 +614,20 @@ std::optional<nbt::Tag> parseSnbtValueImpl(StringReader &reader, int depth,
   nbt::Tag num;
   if (parseNumberToken(token, num))
     return num;
-  nbt::Tag str;
-  str.type = 8;
-  str.text = token;
-  return str;
+  return nbt::Tag::makeString(token);
 }
 
 // Parse a 3-element coordinate/vector SNBT list `[x, y, z]` or int RGB `[r,g,b]`.
 std::optional<std::int32_t> parseRgbColorTag(const nbt::Tag &tag) {
-  if (tag.type >= 1 && tag.type <= 4)
-    return static_cast<std::int32_t>(tag.number);
-  if (tag.type == 9 && tag.list.size() == 3) {
+  if (tag.isInteger())
+    return static_cast<std::int32_t>(tag.asNumber());
+  if (tag.isList() && tag.asList().size() == 3) {
+    const auto &items = tag.asList();
     auto comp = [&](std::size_t idx) -> int {
-      const nbt::Tag &e = tag.list[idx];
-      const double f = (e.type == 5 || e.type == 6) ? e.real
-                                                    : static_cast<double>(e.number);
+      const nbt::Tag &e = items[idx];
+      const double f = (e.isFloat() || e.isDouble())
+                           ? e.asReal()
+                           : static_cast<double>(e.asNumber());
       return std::clamp(static_cast<int>(std::round(f * 255.0)), 0, 255);
     };
     return (comp(0) << 16) | (comp(1) << 8) | comp(2);
@@ -654,17 +636,19 @@ std::optional<std::int32_t> parseRgbColorTag(const nbt::Tag &tag) {
 }
 
 std::optional<std::int32_t> parseArgbColorTag(const nbt::Tag &tag) {
-  if (tag.type >= 1 && tag.type <= 4)
-    return static_cast<std::int32_t>(tag.number);
-  if (tag.type == 9 && (tag.list.size() == 3 || tag.list.size() == 4)) {
+  if (tag.isInteger())
+    return static_cast<std::int32_t>(tag.asNumber());
+  if (tag.isList() && (tag.asList().size() == 3 || tag.asList().size() == 4)) {
+    const auto &items = tag.asList();
     auto comp = [&](std::size_t idx) -> int {
-      const nbt::Tag &e = tag.list[idx];
-      const double f = (e.type == 5 || e.type == 6) ? e.real
-                                                    : static_cast<double>(e.number);
+      const nbt::Tag &e = items[idx];
+      const double f = (e.isFloat() || e.isDouble())
+                           ? e.asReal()
+                           : static_cast<double>(e.asNumber());
       return std::clamp(static_cast<int>(std::round(f * 255.0)), 0, 255);
     };
     const int r = comp(0), g = comp(1), b = comp(2);
-    const int a = tag.list.size() == 4 ? comp(3) : 255;
+    const int a = items.size() == 4 ? comp(3) : 255;
     return static_cast<std::int32_t>(
         (static_cast<std::uint32_t>(a) << 24) |
         (static_cast<std::uint32_t>(r) << 16) |
@@ -675,26 +659,26 @@ std::optional<std::int32_t> parseArgbColorTag(const nbt::Tag &tag) {
 }
 
 double tagAsDouble(const nbt::Tag &t, double fallback = 0.0) noexcept {
-  if (t.type == 5 || t.type == 6)
-    return t.real;
-  if (t.type >= 1 && t.type <= 4)
-    return static_cast<double>(t.number);
+  if (t.isFloat() || t.isDouble())
+    return t.asReal();
+  if (t.isInteger())
+    return static_cast<double>(t.asNumber());
   return fallback;
 }
 
 std::optional<BlockState> parseBlockStateFromNbt(const nbt::Tag &tag) {
-  if (tag.type == 8) {
-    auto norm = normalizeCommandIdentifier(tag.text);
+  if (tag.isString()) {
+    auto norm = normalizeCommandIdentifier(tag.asStringView());
     if (!norm)
       return std::nullopt;
     const Block *b = findBlockByName(*norm);
     return b ? std::optional<BlockState>(b->defaultState()) : std::nullopt;
   }
-  if (tag.type == 10) {
+  if (tag.isCompound()) {
     const nbt::Tag *nameTag = tag.get("Name");
-    if (!nameTag || nameTag->type != 8)
+    if (!nameTag || !nameTag->isString())
       return std::nullopt;
-    auto norm = normalizeCommandIdentifier(nameTag->text);
+    auto norm = normalizeCommandIdentifier(nameTag->asStringView());
     if (!norm)
       return std::nullopt;
     const Block *b = findBlockByName(*norm);
@@ -702,17 +686,17 @@ std::optional<BlockState> parseBlockStateFromNbt(const nbt::Tag &tag) {
       return std::nullopt;
     BlockState state = b->defaultState();
     if (const nbt::Tag *props = tag.get("Properties");
-        props && props->type == 10) {
-      for (const auto &[k, v] : props->compound) {
-        if (v.type != 8)
+        props && props->isCompound()) {
+      for (const auto &[k, v] : props->asCompound()) {
+        if (!v.isString())
           return std::nullopt;
         const Property *prop = b->stateDefinition().find(k);
         if (!prop)
           return std::nullopt;
         std::uint32_t idx = 0;
-        if (!prop->indexOf(v.text, idx))
+        if (!prop->indexOf(v.asStringView(), idx))
           return std::nullopt;
-        state = state.with(k, v.text);
+        state = state.with(k, v.asStringView());
       }
     }
     return state;
@@ -752,78 +736,40 @@ nbt::Tag buildComparableEntityNbt(const Entity &e) {
   if (!e.isPlayer()) {
     std::string err;
     nbt::Tag tag = entity_codec::encodeEntityNbt(e, err);
-    if (tag.type == 10)
+    if (tag.isCompound())
       return tag;
   }
-  nbt::Tag tag;
-  tag.type = 10;
-  auto addStr = [&](const char *k, std::string v) {
-    nbt::Tag t;
-    t.type = 8;
-    t.text = std::move(v);
-    tag.compoundOrder.push_back(k);
-    tag.compound[k] = std::move(t);
-  };
-  addStr("id", e.typeName());
+  nbt::Tag tag = nbt::Tag::makeCompound();
+  tag.put("id", nbt::Tag::makeString(e.typeName()));
+  tag.put("UUID", nbt::Tag::makeIntArray({e.uuid[0], e.uuid[1], e.uuid[2], e.uuid[3]}));
   {
-    nbt::Tag u;
-    u.type = 11;
-    u.ints = {e.uuid[0], e.uuid[1], e.uuid[2], e.uuid[3]};
-    tag.compoundOrder.push_back("UUID");
-    tag.compound["UUID"] = std::move(u);
+    std::vector<nbt::Tag> posList;
+    posList.reserve(3);
+    for (double v : {e.position.x, e.position.y, e.position.z})
+      posList.push_back(nbt::Tag::makeDouble(v));
+    tag.put("Pos", nbt::Tag::makeList(6, std::move(posList)));
   }
   {
-    nbt::Tag p;
-    p.type = 9;
-    p.listElementType = 6;
-    for (double v : {e.position.x, e.position.y, e.position.z}) {
-      nbt::Tag dt;
-      dt.type = 6;
-      dt.real = v;
-      p.list.push_back(dt);
-    }
-    tag.compoundOrder.push_back("Pos");
-    tag.compound["Pos"] = std::move(p);
-  }
-  {
-    nbt::Tag r;
-    r.type = 9;
-    r.listElementType = 5;
-    for (float v : {e.yaw, e.pitch}) {
-      nbt::Tag ft;
-      ft.type = 5;
-      ft.real = v;
-      r.list.push_back(ft);
-    }
-    tag.compoundOrder.push_back("Rotation");
-    tag.compound["Rotation"] = std::move(r);
+    std::vector<nbt::Tag> rotList;
+    rotList.reserve(2);
+    for (float v : {e.yaw, e.pitch})
+      rotList.push_back(nbt::Tag::makeFloat(v));
+    tag.put("Rotation", nbt::Tag::makeList(5, std::move(rotList)));
   }
   if (!e.commandTags.empty()) {
-    nbt::Tag tl;
-    tl.type = 9;
-    tl.listElementType = 8;
-    for (const auto &s : e.commandTags) {
-      nbt::Tag st;
-      st.type = 8;
-      st.text = s;
-      tl.list.push_back(std::move(st));
-    }
-    tag.compoundOrder.push_back("Tags");
-    tag.compound["Tags"] = std::move(tl);
+    std::vector<nbt::Tag> tagList;
+    tagList.reserve(e.commandTags.size());
+    for (const auto &s : e.commandTags)
+      tagList.push_back(nbt::Tag::makeString(s));
+    tag.put("Tags", nbt::Tag::makeList(8, std::move(tagList)));
   }
   if (const auto &cn = e.customName(); cn.has_value())
-    addStr("CustomName", *cn);
+    tag.put("CustomName", nbt::Tag::makeString(*cn));
   if (const auto *sp = dynamic_cast<const ServerPlayer *>(&e)) {
-    nbt::Tag lvl;
-    lvl.type = 3;
-    lvl.number = sp->experienceLevel;
-    tag.compoundOrder.push_back("XpLevel");
-    tag.compound["XpLevel"] = lvl;
+    tag.put("XpLevel", nbt::Tag::makeInt(sp->experienceLevel));
     const ItemStack selected = sp->getItemBySlot(EquipmentSlot::MainHand);
-    if (!selected.empty()) {
-      tag.compoundOrder.push_back("SelectedItem");
-      tag.compound["SelectedItem"] = encodeItemStackNbt(selected);
-    }
+    if (!selected.empty())
+      tag.put("SelectedItem", encodeItemStackNbt(selected));
   }
   return tag;
 }
@@ -1345,28 +1291,30 @@ std::optional<nbt::Tag> parseSnbtTag(StringReader &reader,
 
 bool compareNbt(const nbt::Tag &expected, const nbt::Tag &actual,
                 bool partialListMatches) {
-  if (expected.type != actual.type)
+  if (expected.type() != actual.type())
     return false;
-  if (expected.type == 10) {
-    if (actual.compound.size() < expected.compound.size())
+  if (expected.isCompound()) {
+    const auto &ec = expected.asCompound();
+    const auto &ac = actual.asCompound();
+    if (ac.size() < ec.size())
       return false;
-    for (const auto &[k, ev] : expected.compound) {
-      const auto it = actual.compound.find(k);
-      if (it == actual.compound.end() ||
-          !compareNbt(ev, it->second, partialListMatches)) {
+    for (const auto &[k, ev] : ec) {
+      const nbt::Tag *av = ac.get(k);
+      if (!av || !compareNbt(ev, *av, partialListMatches))
         return false;
-      }
     }
     return true;
   }
-  if (expected.type == 9 && partialListMatches) {
-    if (expected.list.empty())
-      return actual.list.empty();
-    if (actual.list.size() < expected.list.size())
+  if (expected.isList() && partialListMatches) {
+    const auto &el = expected.asList();
+    const auto &al = actual.asList();
+    if (el.empty())
+      return al.empty();
+    if (al.size() < el.size())
       return false;
-    for (const auto &ev : expected.list) {
+    for (const auto &ev : el) {
       bool found = false;
-      for (const auto &av : actual.list) {
+      for (const auto &av : al) {
         if (compareNbt(ev, av, partialListMatches)) {
           found = true;
           break;
@@ -2050,24 +1998,13 @@ bool BlockStateInput::place(World &world, Pos pos, int flags) const {
   if (!world.setBlock(pos, state, flags))
     return false;
   if (nbt && state.block().hasBlockEntity()) {
-    nbt::Tag full = *nbt;
-    full.type = 10;
-    auto putInt = [&](const char *k, int v) {
-      nbt::Tag t;
-      t.type = 3;
-      t.number = v;
-      full.compound[k] = t;
-    };
-    putInt("x", pos.x);
-    putInt("y", pos.y);
-    putInt("z", pos.z);
+    nbt::Tag full = nbt->isCompound() ? *nbt : nbt::Tag::makeCompound();
+    full.put("x", nbt::Tag::makeInt(pos.x));
+    full.put("y", nbt::Tag::makeInt(pos.y));
+    full.put("z", nbt::Tag::makeInt(pos.z));
     const auto &desc = blockEntityTypeDesc(state.block().blockEntityType());
-    if (!desc.id.empty() && !full.get("id")) {
-      nbt::Tag idTag;
-      idTag.type = 8;
-      idTag.text = std::string(desc.id);
-      full.compound["id"] = std::move(idTag);
-    }
+    if (!desc.id.empty() && !full.get("id"))
+      full.put("id", nbt::Tag::makeString(desc.id));
     if (auto be = loadBlockEntityFromNbt(full, state))
       world.setBlockEntity(std::move(be));
   }
@@ -2404,59 +2341,57 @@ std::optional<ItemInput> parseItemInput(StringReader &reader,
           reader.setCursor(start);
           return std::nullopt;
         }
-        if (*cname == "minecraft:damage" && val->type >= 1 && val->type <= 4) {
-          compData.damage = static_cast<int>(val->number);
-        } else if (*cname == "minecraft:max_damage" && val->type >= 1 &&
-                   val->type <= 4) {
-          compData.maxDamage = static_cast<int>(val->number);
-        } else if (*cname == "minecraft:max_stack_size" && val->type >= 1 &&
-                   val->type <= 4) {
-          compData.maxStackSize = static_cast<int>(val->number);
-        } else if (*cname == "minecraft:repair_cost" && val->type >= 1 &&
-                   val->type <= 4) {
-          compData.repairCost = static_cast<int>(val->number);
+        if (*cname == "minecraft:damage" && val->isInteger()) {
+          compData.damage = static_cast<int>(val->asNumber());
+        } else if (*cname == "minecraft:max_damage" && val->isInteger()) {
+          compData.maxDamage = static_cast<int>(val->asNumber());
+        } else if (*cname == "minecraft:max_stack_size" && val->isInteger()) {
+          compData.maxStackSize = static_cast<int>(val->asNumber());
+        } else if (*cname == "minecraft:repair_cost" && val->isInteger()) {
+          compData.repairCost = static_cast<int>(val->asNumber());
         } else if (*cname == "minecraft:unbreakable") {
           compData.unbreakable = true;
-        } else if (*cname == "minecraft:custom_name" && val->type == 8) {
-          compData.customName = val->text;
-        } else if (*cname == "minecraft:item_name" && val->type == 8) {
-          compData.itemName = val->text;
-        } else if (*cname == "minecraft:dyed_color" && val->type >= 1 &&
-                   val->type <= 4) {
-          compData.dyedColor = static_cast<std::uint32_t>(val->number);
-        } else if (*cname == "minecraft:enchantments" && val->type == 10) {
-          for (const auto &[ek, ev] : val->compound) {
-            if (ev.type >= 1 && ev.type <= 4) {
+        } else if (*cname == "minecraft:custom_name" && val->isString()) {
+          compData.customName = val->asString();
+        } else if (*cname == "minecraft:item_name" && val->isString()) {
+          compData.itemName = val->asString();
+        } else if (*cname == "minecraft:dyed_color" && val->isInteger()) {
+          compData.dyedColor = static_cast<std::uint32_t>(val->asNumber());
+        } else if (*cname == "minecraft:enchantments" && val->isCompound()) {
+          for (const auto &[ek, ev] : val->asCompound()) {
+            if (ev.isInteger()) {
               auto norm = normalizeCommandIdentifier(ek);
               compData.enchantments[norm.value_or(ek)] =
-                  static_cast<int>(ev.number);
+                  static_cast<int>(ev.asNumber());
             }
           }
         } else if (*cname == "minecraft:stored_enchantments" &&
-                   val->type == 10) {
-          for (const auto &[ek, ev] : val->compound) {
-            if (ev.type >= 1 && ev.type <= 4) {
+                   val->isCompound()) {
+          for (const auto &[ek, ev] : val->asCompound()) {
+            if (ev.isInteger()) {
               auto norm = normalizeCommandIdentifier(ek);
               compData.storedEnchantments[norm.value_or(ek)] =
-                  static_cast<int>(ev.number);
+                  static_cast<int>(ev.asNumber());
             }
           }
-        } else if (*cname == "minecraft:block_state" && val->type == 10) {
-          for (const auto &[pk, pv] : val->compound) {
-            if (pv.type == 8)
-              compData.blockState[pk] = pv.text;
+        } else if (*cname == "minecraft:block_state" && val->isCompound()) {
+          for (const auto &[pk, pv] : val->asCompound()) {
+            if (pv.isString())
+              compData.blockState[pk] = pv.asString();
           }
         } else if (*cname == "minecraft:potion_contents") {
-          if (val->type == 8) {
-            compData.potionId = normalizeCommandIdentifier(val->text).value_or(val->text);
-          } else if (val->type == 10) {
-            if (const auto *pid = val->get("potion"); pid && pid->type == 8) {
-              compData.potionId =
-                  normalizeCommandIdentifier(pid->text).value_or(pid->text);
+          if (val->isString()) {
+            const std::string s = val->asString();
+            compData.potionId = normalizeCommandIdentifier(s).value_or(s);
+          } else if (val->isCompound()) {
+            if (const auto *pid = val->get("potion"); pid && pid->isString()) {
+              const std::string s = pid->asString();
+              compData.potionId = normalizeCommandIdentifier(s).value_or(s);
             }
             if (const auto *cc = val->get("custom_color");
-                cc && cc->type >= 1 && cc->type <= 4) {
-              compData.potionCustomColor = static_cast<std::int32_t>(cc->number);
+                cc && cc->isInteger()) {
+              compData.potionCustomColor =
+                  static_cast<std::int32_t>(cc->asNumber());
             }
           }
         } else {
@@ -2507,11 +2442,11 @@ bool ItemPredicateInput::matches(const ItemStack &stack) const {
       return false;
     break;
   }
-  if (componentsPredicate && componentsPredicate->type == 10) {
+  if (componentsPredicate && componentsPredicate->isCompound()) {
     const nbt::Tag encoded = encodeItemStackNbt(stack);
     const nbt::Tag *actualComps = encoded.get("components");
     if (!actualComps)
-      return componentsPredicate->compound.empty();
+      return componentsPredicate->asCompound().empty();
     if (!compareNbt(*componentsPredicate, *actualComps, true))
       return false;
   }
@@ -2569,8 +2504,7 @@ parseItemPredicateInput(StringReader &reader, CommandSyntaxError *err) {
   if (reader.canRead() && reader.peek() == '[') {
     reader.skip();
     reader.skipWhitespace();
-    nbt::Tag compPred;
-    compPred.type = 10;
+    nbt::Tag compPred = nbt::Tag::makeCompound();
     while (reader.canRead() && reader.peek() != ']') {
       reader.skipWhitespace();
       auto cname = reader.readIdentifier(err);
@@ -2587,7 +2521,7 @@ parseItemPredicateInput(StringReader &reader, CommandSyntaxError *err) {
           reader.setCursor(start);
           return std::nullopt;
         }
-        compPred.compound[*cname] = std::move(*val);
+        compPred.put(*cname, std::move(*val));
       }
       reader.skipWhitespace();
       if (reader.canRead() && reader.peek() == ',') {
@@ -2604,7 +2538,7 @@ parseItemPredicateInput(StringReader &reader, CommandSyntaxError *err) {
       reader.setCursor(start);
       return std::nullopt;
     }
-    if (!compPred.compound.empty())
+    if (!compPred.asCompound().empty())
       out.componentsPredicate = std::move(compPred);
   }
   return out;
@@ -2685,8 +2619,7 @@ std::optional<ParticleInput> parseParticleInput(StringReader &reader,
     return std::nullopt;
   }
 
-  nbt::Tag opts;
-  opts.type = 10;
+  nbt::Tag opts = nbt::Tag::makeCompound();
   if (reader.canRead() && reader.peek() == '{') {
     auto parsed = parseSnbtCompound(reader, err);
     if (!parsed) {
@@ -2714,11 +2647,11 @@ std::optional<ParticleInput> parseParticleInput(StringReader &reader,
   } else if (*id == "minecraft:item") {
     const nbt::Tag *it = opts.get("item");
     ItemStack stack;
-    if (it && it->type == 8) {
-      auto itemId = normalizeCommandIdentifier(it->text);
+    if (it && it->isString()) {
+      auto itemId = normalizeCommandIdentifier(it->asStringView());
       if (itemId)
         stack = itemStack(*itemId, 1);
-    } else if (it && it->type == 10) {
+    } else if (it && it->isCompound()) {
       if (const auto decoded = decodeItemStackNbt(*it))
         stack = *decoded;
     }
@@ -2793,11 +2726,11 @@ std::optional<ParticleInput> parseParticleInput(StringReader &reader,
                       "Expected delay option");
       return std::nullopt;
     }
-    out.payload = ShriekParticlePayload{static_cast<std::int32_t>(d->number)};
+    out.payload = ShriekParticlePayload{static_cast<std::int32_t>(d->asNumber())};
   } else if (*id == "minecraft:vibration") {
     const nbt::Tag *dest = opts.get("destination");
     const nbt::Tag *arr = opts.get("arrival_in_ticks");
-    if (!dest || dest->type != 10 || !arr) {
+    if (!dest || !dest->isCompound() || !arr) {
       reader.setCursor(start);
       reader.setError(err, "particle.invalidOptions", {*id},
                       "Expected destination and arrival_in_ticks");
@@ -2806,32 +2739,36 @@ std::optional<ParticleInput> parseParticleInput(StringReader &reader,
     VibrationParticlePayload vp;
     vp.isEntity = false;
     if (const nbt::Tag *posTag = dest->get("pos");
-        posTag && (posTag->type == 11 || posTag->type == 9)) {
-      if (posTag->type == 11 && posTag->ints.size() == 3)
-        vp.blockPos = {posTag->ints[0], posTag->ints[1], posTag->ints[2]};
-      else if (posTag->type == 9 && posTag->list.size() == 3)
-        vp.blockPos = {static_cast<int>(posTag->list[0].number),
-                       static_cast<int>(posTag->list[1].number),
-                       static_cast<int>(posTag->list[2].number)};
+        posTag && (posTag->isIntArray() || posTag->isList())) {
+      if (posTag->isIntArray() && posTag->asInts().size() == 3) {
+        const auto &ints = posTag->asInts();
+        vp.blockPos = {ints[0], ints[1], ints[2]};
+      } else if (posTag->isList() && posTag->asList().size() == 3) {
+        const auto &items = posTag->asList();
+        vp.blockPos = {static_cast<int>(items[0].asNumber()),
+                       static_cast<int>(items[1].asNumber()),
+                       static_cast<int>(items[2].asNumber())};
+      }
     }
-    vp.arrivalInTicks = static_cast<std::int32_t>(arr->number);
+    vp.arrivalInTicks = static_cast<std::int32_t>(arr->asNumber());
     out.payload = vp;
   } else if (*id == "minecraft:trail") {
     const nbt::Tag *target = opts.get("target");
     const nbt::Tag *color = opts.get("color");
     const nbt::Tag *dur = opts.get("duration");
     auto rgb = color ? parseRgbColorTag(*color) : std::nullopt;
-    if (!target || target->type != 9 || target->list.size() != 3 || !rgb ||
+    if (!target || !target->isList() || target->asList().size() != 3 || !rgb ||
         !dur) {
       reader.setCursor(start);
       reader.setError(err, "particle.invalidOptions", {*id},
                       "Expected target, color, and duration");
       return std::nullopt;
     }
+    const auto &titems = target->asList();
     out.payload = TrailParticlePayload{
-        Vec3{tagAsDouble(target->list[0]), tagAsDouble(target->list[1]),
-             tagAsDouble(target->list[2])},
-        *rgb, static_cast<std::int32_t>(dur->number)};
+        Vec3{tagAsDouble(titems[0]), tagAsDouble(titems[1]),
+             tagAsDouble(titems[2])},
+        *rgb, static_cast<std::int32_t>(dur->asNumber())};
   } else {
     out.payload = SimpleParticlePayload{};
   }

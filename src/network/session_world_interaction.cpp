@@ -519,28 +519,26 @@ void Session::useItemOn(Reader &in) {
               }
               if (held.components->customName &&
                   !held.components->customName->empty()) {
-                if (!cont->extraNbt) {
-                  cont->extraNbt = std::make_unique<nbt::Tag>();
-                  cont->extraNbt->type = 10;
+                if (!cont->extraNbt || !cont->extraNbt->isCompound()) {
+                  cont->extraNbt =
+                      std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
                 }
-                nbt::Tag cn;
-                cn.type = 8;
-                cn.text = *held.components->customName;
-                cont->extraNbt->compoundOrder.push_back("CustomName");
-                cont->extraNbt->compound["CustomName"] = std::move(cn);
+                cont->extraNbt->put(
+                    "CustomName",
+                    nbt::Tag::makeString(*held.components->customName));
               }
               if (auto clIt = held.components->extraComponents.find(
                       "minecraft:container_loot");
                   clIt != held.components->extraComponents.end() &&
-                  clIt->second.type == 10) {
+                  clIt->second.isCompound()) {
                 if (const nbt::Tag *lt = clIt->second.get("loot_table");
-                    lt && lt->type == 8 && !lt->text.empty()) {
+                    lt && lt->isString() && !lt->asStringView().empty()) {
                   std::int64_t seed = 0;
                   if (const nbt::Tag *sd = clIt->second.get("seed");
-                      sd && sd->type >= 1 && sd->type <= 4) {
-                    seed = sd->number;
+                      sd && sd->isInteger()) {
+                    seed = sd->asNumber();
                   }
-                  cont->setLootTable(lt->text, seed);
+                  cont->setLootTable(lt->asString(), seed);
                 }
               }
               cont->setChanged(*world_);

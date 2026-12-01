@@ -981,8 +981,8 @@ void Salmon::addAdditionalSaveData(nbt::Tag &compound) const {
 
 void Salmon::readAdditionalSaveData(const nbt::Tag &compound) {
   if (const nbt::Tag *typeTag = entity_nbt::field(compound, "type");
-      typeTag && typeTag->type == 8) {
-    setVariantId(salmonVariantFromName(typeTag->text));
+      typeTag && typeTag->isString()) {
+    setVariantId(salmonVariantFromName(typeTag->asStringView()));
   } else {
     setVariantId(1);
   }

@@ -303,8 +303,7 @@ void testAreaEffectCloudAndTippedArrow() {
         "cloud syncs ENTITY_EFFECT particle with opaque color");
 
   // Save/load NBT preserves AreaEffectCloud state.
-  nbt::Tag cloudTag;
-  cloudTag.type = 10;
+  nbt::Tag cloudTag = nbt::Tag::makeCompound();
   cloud->addAdditionalSaveData(cloudTag);
   AreaEffectCloud restored;
   restored.readAdditionalSaveData(cloudTag);

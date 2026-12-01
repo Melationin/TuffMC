@@ -539,9 +539,9 @@ void TamableAnimal::addAdditionalSaveData(nbt::Tag &compound) const {
 void TamableAnimal::readAdditionalSaveData(const nbt::Tag &compound) {
   Animal::readAdditionalSaveData(compound);
   const nbt::Tag *ownerTag = entity_nbt::field(compound, "Owner");
-  if (ownerTag && ownerTag->type == 11 && ownerTag->ints.size() == 4) {
-    setOwnerUuid(EntityUuid{ownerTag->ints[0], ownerTag->ints[1],
-                            ownerTag->ints[2], ownerTag->ints[3]});
+  if (ownerTag && ownerTag->isIntArray() && ownerTag->asInts().size() == 4) {
+    const auto &ints = ownerTag->asInts();
+    setOwnerUuid(EntityUuid{ints[0], ints[1], ints[2], ints[3]});
     setTame(true, false);
   } else {
     setOwnerUuid(std::nullopt);

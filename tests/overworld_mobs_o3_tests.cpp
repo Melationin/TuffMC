@@ -248,12 +248,12 @@ void testWolfTameHealBreedSitTeleportTargetAngerAndNbt() {
 
     std::string err;
     nbt::Tag tamedTag = entity_codec::encodeEntityNbt(*tamed, err);
-    O3_CHECK(err.empty() && tamedTag.type == 10);
+    O3_CHECK(err.empty() && tamedTag.type() == 10);
     O3_CHECK(tamedTag.get("Owner") != nullptr);
     O3_CHECK(tamedTag.get("Sitting") != nullptr &&
-             tamedTag.get("Sitting")->number == 1);
+             tamedTag.get("Sitting")->asNumber() == 1);
     O3_CHECK(tamedTag.get("CollarColor") != nullptr &&
-             tamedTag.get("CollarColor")->number == 3);
+             tamedTag.get("CollarColor")->asNumber() == 3);
 
     auto tamedDecoded = entity_codec::decodeEntityNbt(world, tamedTag);
     O3_CHECK(tamedDecoded.status == entity_codec::DecodeStatus::Ok);
@@ -291,7 +291,7 @@ void testWolfTameHealBreedSitTeleportTargetAngerAndNbt() {
     O3_CHECK(angry->angerState().persistentAngerTarget == attacker->uuid);
 
     nbt::Tag angryTag = entity_codec::encodeEntityNbt(*angry, err);
-    O3_CHECK(err.empty() && angryTag.type == 10);
+    O3_CHECK(err.empty() && angryTag.type() == 10);
     O3_CHECK(angryTag.get("AngerTime") != nullptr);
     O3_CHECK(angryTag.get("AngryAt") != nullptr);
 
@@ -354,7 +354,7 @@ void testCatAndOcelotTameTrustFallDespawnAndCreeperAvoidance() {
     cat->uuid = {31, 32, 33, 34};
     std::string err;
     nbt::Tag catTag = entity_codec::encodeEntityNbt(*cat, err);
-    O3_CHECK(err.empty() && catTag.type == 10);
+    O3_CHECK(err.empty() && catTag.type() == 10);
     auto catDecoded = entity_codec::decodeEntityNbt(world, catTag);
     O3_CHECK(catDecoded.status == entity_codec::DecodeStatus::Ok);
     auto *catRestored = dynamic_cast<Cat *>(catDecoded.entity.get());
@@ -397,9 +397,9 @@ void testCatAndOcelotTameTrustFallDespawnAndCreeperAvoidance() {
     ocelot->uuid = {41, 42, 43, 44};
     std::string err;
     nbt::Tag ocTag = entity_codec::encodeEntityNbt(*ocelot, err);
-    O3_CHECK(err.empty() && ocTag.type == 10);
+    O3_CHECK(err.empty() && ocTag.type() == 10);
     O3_CHECK(ocTag.get("Trusting") != nullptr &&
-             ocTag.get("Trusting")->number == 1);
+             ocTag.get("Trusting")->asNumber() == 1);
     auto ocDecoded = entity_codec::decodeEntityNbt(world, ocTag);
     O3_CHECK(ocDecoded.status == entity_codec::DecodeStatus::Ok);
     auto *ocRestored = dynamic_cast<Ocelot *>(ocDecoded.entity.get());
@@ -557,11 +557,11 @@ void testRabbitHoppingBreedingAvoidanceAndNbt() {
     r1->setMoreCarrotTicks(42);
     std::string err;
     nbt::Tag tag = entity_codec::encodeEntityNbt(*r1, err);
-    O3_CHECK(err.empty() && tag.type == 10);
+    O3_CHECK(err.empty() && tag.isCompound());
     O3_CHECK(tag.get("RabbitType") != nullptr &&
-             tag.get("RabbitType")->number == Rabbit::kVariantSalt);
+             tag.get("RabbitType")->asNumber() == Rabbit::kVariantSalt);
     O3_CHECK(tag.get("MoreCarrotTicks") != nullptr &&
-             tag.get("MoreCarrotTicks")->number == 42);
+             tag.get("MoreCarrotTicks")->asNumber() == 42);
 
     auto decoded = entity_codec::decodeEntityNbt(world, tag);
     O3_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
@@ -633,9 +633,9 @@ void testIronGolemCombatTargetingRepairImmunityAndNbt() {
   golem->angerState().persistentAngerTarget = player->uuid;
   std::string err;
   nbt::Tag tag = entity_codec::encodeEntityNbt(*golem, err);
-  O3_CHECK(err.empty() && tag.type == 10);
+  O3_CHECK(err.empty() && tag.isCompound());
   O3_CHECK(tag.get("PlayerCreated") != nullptr &&
-           tag.get("PlayerCreated")->number == 1);
+           tag.get("PlayerCreated")->asNumber() == 1);
   O3_CHECK(tag.get("AngerTime") != nullptr);
   O3_CHECK(tag.get("AngryAt") != nullptr);
 
@@ -721,8 +721,9 @@ void testSnowGolemRangedTrailWaterUltrawarmShearsAndNbt() {
     sg->uuid = {75, 76, 77, 78};
     std::string err;
     nbt::Tag tag = entity_codec::encodeEntityNbt(*sg, err);
-    O3_CHECK(err.empty() && tag.type == 10);
-    O3_CHECK(tag.get("Pumpkin") != nullptr && tag.get("Pumpkin")->number == 0);
+    O3_CHECK(err.empty() && tag.isCompound());
+    O3_CHECK(tag.get("Pumpkin") != nullptr &&
+             tag.get("Pumpkin")->asNumber() == 0);
     auto decoded = entity_codec::decodeEntityNbt(world, tag);
     O3_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
     auto *restored = dynamic_cast<SnowGolem *>(decoded.entity.get());

@@ -150,22 +150,14 @@ bool applyBlockEntityNbtAt(World &world, Pos pos, const BlockState &state,
   if (!state.block().hasBlockEntity())
     return false;
   nbt::Tag full = rawNbt;
-  full.type = 10;
-  auto putInt = [&](const char *k, int v) {
-    nbt::Tag t;
-    t.type = 3;
-    t.number = v;
-    full.compound[k] = std::move(t);
-  };
-  putInt("x", pos.x);
-  putInt("y", pos.y);
-  putInt("z", pos.z);
+  if (!full.isCompound())
+    full = nbt::Tag::makeCompound();
+  full.put("x", nbt::Tag::makeInt(pos.x));
+  full.put("y", nbt::Tag::makeInt(pos.y));
+  full.put("z", nbt::Tag::makeInt(pos.z));
   const auto &desc = blockEntityTypeDesc(state.block().blockEntityType());
   if (!desc.id.empty() && !full.get("id")) {
-    nbt::Tag idTag;
-    idTag.type = 8;
-    idTag.text = std::string(desc.id);
-    full.compound["id"] = std::move(idTag);
+    full.put("id", nbt::Tag::makeString(desc.id));
   }
   auto be = loadBlockEntityFromNbt(full, state);
   if (!be)

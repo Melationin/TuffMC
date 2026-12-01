@@ -726,28 +726,28 @@ ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
     if (!shouldCopyComponent(fn, compId))
       return;
     const nbt::Tag *src = legacyTag;
-    if (!src && beComps && beComps->type == 10)
-      src = beComps->get(std::string(compId));
+    if (!src && beComps && beComps->isCompound())
+      src = beComps->get(compId);
     if (src)
       data.extraComponents[std::string(compId)] = *src;
   };
 
   if (shouldCopyComponent(fn, "minecraft:custom_name")) {
-    if (const nbt::Tag *cn = nbt.get("CustomName"); cn && cn->type == 8) {
-      data.customName = cn->text;
-    } else if (beComps && beComps->type == 10) {
+    if (const nbt::Tag *cn = nbt.get("CustomName"); cn && cn->isString()) {
+      data.customName = cn->asString();
+    } else if (beComps && beComps->isCompound()) {
       if (const nbt::Tag *cnComp = beComps->get("minecraft:custom_name");
-          cnComp && cnComp->type == 8) {
-        data.customName = cnComp->text;
+          cnComp && cnComp->isString()) {
+        data.customName = cnComp->asString();
       }
     }
   }
 
   if (shouldCopyComponent(fn, "minecraft:item_name") && beComps &&
-      beComps->type == 10) {
+      beComps->isCompound()) {
     if (const nbt::Tag *inComp = beComps->get("minecraft:item_name");
-        inComp && inComp->type == 8) {
-      data.itemName = inComp->text;
+        inComp && inComp->isString()) {
+      data.itemName = inComp->asString();
     }
   }
 
@@ -763,15 +763,14 @@ ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
       if (anyNonEmpty)
         data.containerItems = container->items;
     } else if (const nbt::Tag *itemsTag = nbt.get("Items");
-               itemsTag && itemsTag->type == 9) {
+               itemsTag && itemsTag->isList()) {
       std::vector<ItemStack> decoded;
-      for (const auto &entry : itemsTag->list) {
-        if (entry.type != 10)
+      for (const auto &entry : itemsTag->asList()) {
+        if (!entry.isCompound())
           continue;
         int slot = 0;
-        if (const nbt::Tag *sl = entry.get("Slot");
-            sl && sl->type >= 1 && sl->type <= 4) {
-          slot = static_cast<int>(sl->number);
+        if (const nbt::Tag *sl = entry.get("Slot"); sl && sl->isInteger()) {
+          slot = static_cast<int>(sl->asNumber());
         }
         if (slot < 0 || slot > 255)
           continue;
@@ -783,17 +782,17 @@ ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
       }
       if (!decoded.empty())
         data.containerItems = std::move(decoded);
-    } else if (beComps && beComps->type == 10) {
+    } else if (beComps && beComps->isCompound()) {
       if (const nbt::Tag *cTag = beComps->get("minecraft:container");
-          cTag && cTag->type == 9) {
-        for (const auto &entry : cTag->list) {
-          if (entry.type != 10)
+          cTag && cTag->isList()) {
+        for (const auto &entry : cTag->asList()) {
+          if (!entry.isCompound())
             continue;
           const nbt::Tag *sl = entry.get("slot");
           const nbt::Tag *it = entry.get("item");
-          if (!sl || sl->type < 1 || sl->type > 4 || !it)
+          if (!sl || !sl->isInteger() || !it)
             continue;
-          const int slot = static_cast<int>(sl->number);
+          const int slot = static_cast<int>(sl->asNumber());
           if (slot < 0 || slot > 255)
             continue;
           if (auto item = decodeItemStackNbt(*it)) {
@@ -817,25 +816,22 @@ ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
   copyExtraTag("minecraft:note_block_sound", nbt.get("note_block_sound"));
 
   if (shouldCopyComponent(fn, "minecraft:container_loot")) {
-    if (const nbt::Tag *lt = nbt.get("LootTable"); lt && lt->type == 8) {
-      nbt::Tag lootComp;
-      lootComp.type = 10;
-      lootComp.compoundOrder.push_back("loot_table");
-      lootComp.compound.emplace("loot_table", *lt);
+    if (const nbt::Tag *lt = nbt.get("LootTable"); lt && lt->isString()) {
+      nbt::Tag lootComp = nbt::Tag::makeCompound();
+      lootComp.put("loot_table", *lt);
       if (const nbt::Tag *seedTag = nbt.get("LootTableSeed");
-          seedTag && seedTag->type >= 1 && seedTag->type <= 4) {
-        lootComp.compoundOrder.push_back("seed");
-        lootComp.compound.emplace("seed", *seedTag);
+          seedTag && seedTag->isInteger()) {
+        lootComp.put("seed", *seedTag);
       }
       data.extraComponents["minecraft:container_loot"] = std::move(lootComp);
-    } else if (beComps && beComps->type == 10) {
+    } else if (beComps && beComps->isCompound()) {
       if (const nbt::Tag *cl = beComps->get("minecraft:container_loot"))
         data.extraComponents["minecraft:container_loot"] = *cl;
     }
   }
 
-  if (beComps && beComps->type == 10) {
-    for (const auto &[rawKey, val] : beComps->compound) {
+  if (beComps && beComps->isCompound()) {
+    for (const auto &[rawKey, val] : beComps->asCompound()) {
       const std::string key = canonicalName(rawKey);
       if (key == "minecraft:custom_name" || key == "minecraft:item_name" ||
           key == "minecraft:container" || key == "minecraft:lock" ||
@@ -1745,26 +1741,15 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     }
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
-    nbt::Tag listTag;
+    nbt::Tag listTag = nbt::Tag::makeList(10);
     if (auto it = data.extraComponents.find("minecraft:suspicious_stew_effects");
-        it != data.extraComponents.end() && it->second.type == 9) {
+        it != data.extraComponents.end() && it->second.isList()) {
       listTag = std::move(it->second);
-    } else {
-      listTag.type = 9;
-      listTag.listElementType = 10;
     }
-    nbt::Tag effEntry;
-    effEntry.type = 10;
-    effEntry.compoundOrder = {"id", "duration"};
-    nbt::Tag idTag;
-    idTag.type = 8;
-    idTag.text = chosen.effectId;
-    nbt::Tag durTag;
-    durTag.type = 3;
-    durTag.number = duration;
-    effEntry.compound.emplace("id", std::move(idTag));
-    effEntry.compound.emplace("duration", std::move(durTag));
-    listTag.list.push_back(std::move(effEntry));
+    nbt::Tag effEntry = nbt::Tag::makeCompound();
+    effEntry.put("id", nbt::Tag::makeString(chosen.effectId));
+    effEntry.put("duration", nbt::Tag::makeInt(duration));
+    listTag.asList().push_back(std::move(effEntry));
     data.extraComponents["minecraft:suspicious_stew_effects"] =
         std::move(listTag);
     return withItemComponents(std::move(stack), std::move(data));
@@ -1781,32 +1766,16 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
     ItemStack result = itemStack("minecraft:filled_map", stack.count);
-    nbt::Tag mapIdTag;
-    mapIdTag.type = 3;
-    mapIdTag.number = 0;
-    data.extraComponents["minecraft:map_id"] = std::move(mapIdTag);
+    data.extraComponents["minecraft:map_id"] = nbt::Tag::makeInt(0);
 
-    nbt::Tag decEntry;
-    decEntry.type = 10;
-    decEntry.compoundOrder = {"type", "x", "z", "rotation"};
-    nbt::Tag typeTag;
-    typeTag.type = 8;
-    typeTag.text = fn.mapDecoration;
-    auto doubleTag = [](double v) {
-      nbt::Tag t;
-      t.type = 6;
-      t.real = v;
-      return t;
-    };
-    decEntry.compound.emplace("type", std::move(typeTag));
-    decEntry.compound.emplace("x", doubleTag(std::floor(origin.x)));
-    decEntry.compound.emplace("z", doubleTag(std::floor(origin.z)));
-    decEntry.compound.emplace("rotation", doubleTag(180.0));
+    nbt::Tag decEntry = nbt::Tag::makeCompound();
+    decEntry.put("type", nbt::Tag::makeString(fn.mapDecoration));
+    decEntry.put("x", nbt::Tag::makeDouble(std::floor(origin.x)));
+    decEntry.put("z", nbt::Tag::makeDouble(std::floor(origin.z)));
+    decEntry.put("rotation", nbt::Tag::makeDouble(180.0));
 
-    nbt::Tag decMap;
-    decMap.type = 10;
-    decMap.compoundOrder = {"+"};
-    decMap.compound.emplace("+", std::move(decEntry));
+    nbt::Tag decMap = nbt::Tag::makeCompound();
+    decMap.put("+", std::move(decEntry));
     data.extraComponents["minecraft:map_decorations"] = std::move(decMap);
     return withItemComponents(std::move(result), std::move(data));
   }
@@ -1825,11 +1794,8 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     const int amp = std::clamp(fn.numberValue.getInt(context), 0, 4);
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
-    nbt::Tag ampTag;
-    ampTag.type = 3;
-    ampTag.number = amp;
     data.extraComponents["minecraft:ominous_bottle_amplifier"] =
-        std::move(ampTag);
+        nbt::Tag::makeInt(amp);
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::SetInstrument: {
@@ -1868,10 +1834,8 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
             static_cast<std::int32_t>(candidates.size())));
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
-    nbt::Tag instTag;
-    instTag.type = 8;
-    instTag.text = std::string(candidates[pick]);
-    data.extraComponents["minecraft:instrument"] = std::move(instTag);
+    data.extraComponents["minecraft:instrument"] =
+        nbt::Tag::makeString(candidates[pick]);
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::SetComponents: {
@@ -1907,65 +1871,61 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     }
     for (const auto &[key, val] : fn.componentsToSet) {
       if (key == "minecraft:custom_name") {
-        if (val.type == 8)
-          data.customName = val.text;
-        else if (val.type == 10) {
-          if (const nbt::Tag *t = val.get("text"); t && t->type == 8)
-            data.customName = t->text;
+        if (val.isString())
+          data.customName = val.asString();
+        else if (val.isCompound()) {
+          if (const nbt::Tag *t = val.get("text"); t && t->isString())
+            data.customName = t->asString();
           else if (const nbt::Tag *tr = val.get("translate");
-                   tr && tr->type == 8)
-            data.customName = tr->text;
+                   tr && tr->isString())
+            data.customName = tr->asString();
         }
       } else if (key == "minecraft:item_name") {
-        if (val.type == 8)
-          data.itemName = val.text;
-        else if (val.type == 10) {
-          if (const nbt::Tag *t = val.get("text"); t && t->type == 8)
-            data.itemName = t->text;
+        if (val.isString())
+          data.itemName = val.asString();
+        else if (val.isCompound()) {
+          if (const nbt::Tag *t = val.get("text"); t && t->isString())
+            data.itemName = t->asString();
           else if (const nbt::Tag *tr = val.get("translate");
-                   tr && tr->type == 8)
-            data.itemName = tr->text;
+                   tr && tr->isString())
+            data.itemName = tr->asString();
         }
-      } else if (key == "minecraft:damage" && val.type >= 1 && val.type <= 4) {
-        data.damage = std::max(0, static_cast<int>(val.number));
-      } else if (key == "minecraft:max_damage" && val.type >= 1 &&
-                 val.type <= 4) {
-        data.maxDamage = std::max(1, static_cast<int>(val.number));
-      } else if (key == "minecraft:max_stack_size" && val.type >= 1 &&
-                 val.type <= 4) {
-        data.maxStackSize = std::clamp(static_cast<int>(val.number), 1, 99);
+      } else if (key == "minecraft:damage" && val.isInteger()) {
+        data.damage = std::max(0, static_cast<int>(val.asNumber()));
+      } else if (key == "minecraft:max_damage" && val.isInteger()) {
+        data.maxDamage = std::max(1, static_cast<int>(val.asNumber()));
+      } else if (key == "minecraft:max_stack_size" && val.isInteger()) {
+        data.maxStackSize = std::clamp(static_cast<int>(val.asNumber()), 1, 99);
       } else if (key == "minecraft:unbreakable") {
         data.unbreakable = true;
-      } else if (key == "minecraft:repair_cost" && val.type >= 1 &&
-                 val.type <= 4) {
-        data.repairCost = std::max(0, static_cast<int>(val.number));
+      } else if (key == "minecraft:repair_cost" && val.isInteger()) {
+        data.repairCost = std::max(0, static_cast<int>(val.asNumber()));
       } else if (key == "minecraft:dyed_color") {
-        if (val.type >= 1 && val.type <= 4)
-          data.dyedColor = static_cast<std::uint32_t>(val.number);
-        else if (val.type == 10) {
-          if (const nbt::Tag *rgb = val.get("rgb");
-              rgb && rgb->type >= 1 && rgb->type <= 4)
-            data.dyedColor = static_cast<std::uint32_t>(rgb->number);
+        if (val.isInteger())
+          data.dyedColor = static_cast<std::uint32_t>(val.asNumber());
+        else if (val.isCompound()) {
+          if (const nbt::Tag *rgb = val.get("rgb"); rgb && rgb->isInteger())
+            data.dyedColor = static_cast<std::uint32_t>(rgb->asNumber());
         }
       } else if (key == "minecraft:potion_contents") {
-        if (val.type == 8)
-          data.potionId = canonicalName(val.text);
-        else if (val.type == 10) {
-          if (const nbt::Tag *p = val.get("potion"); p && p->type == 8)
-            data.potionId = canonicalName(p->text);
+        if (val.isString())
+          data.potionId = canonicalName(val.asString());
+        else if (val.isCompound()) {
+          if (const nbt::Tag *p = val.get("potion"); p && p->isString())
+            data.potionId = canonicalName(p->asString());
         }
       } else if ((key == "minecraft:enchantments" ||
                   key == "minecraft:stored_enchantments") &&
-                 val.type == 10) {
+                 val.isCompound()) {
         const nbt::Tag *levels = val.get("levels");
         const nbt::Tag &src =
-            (levels && levels->type == 10) ? *levels : val;
+            (levels && levels->isCompound()) ? *levels : val;
         auto &dst = (key == "minecraft:stored_enchantments")
                         ? data.storedEnchantments
                         : data.enchantments;
-        for (const auto &[ek, ev] : src.compound) {
-          if (ev.type >= 1 && ev.type <= 4 && ev.number > 0)
-            dst[canonicalName(ek)] = static_cast<int>(ev.number);
+        for (const auto &[ek, ev] : src.asCompound()) {
+          if (ev.isInteger() && ev.asNumber() > 0)
+            dst[canonicalName(ek)] = static_cast<int>(ev.asNumber());
         }
       } else {
         data.extraComponents[key] = val;
@@ -2101,14 +2061,15 @@ std::vector<ItemStack> World::evaluateBlockLoot(Pos pos, const BlockState &state
     }
     const nbt::Tag tag = saveBlockEntityWithId(*pot);
     const nbt::Tag *sherds = tag.get("sherds");
-    if (sherds && sherds->type == 9 && !sherds->list.empty()) {
-      for (const auto &entry : sherds->list) {
-        if (entry.type == 8 && !entry.text.empty())
-          sink(itemStack(entry.text, 1));
+    if (sherds && sherds->isList() && !sherds->asList().empty()) {
+      const auto &sherdList = sherds->asList();
+      for (const auto &entry : sherdList) {
+        if (entry.isString() && !entry.asStringView().empty())
+          sink(itemStack(entry.asStringView(), 1));
         else
           sink(itemStack("minecraft:brick", 1));
       }
-      for (std::size_t i = sherds->list.size(); i < 4; ++i)
+      for (std::size_t i = sherdList.size(); i < 4; ++i)
         sink(itemStack("minecraft:brick", 1));
     } else {
       for (int i = 0; i < 4; ++i)

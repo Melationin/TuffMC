@@ -147,21 +147,20 @@ bool areAdjacentChunksTicking(const World &world, Pos listenerPos) {
 }
 
 nbt::Tag encodeUuid(const EntityUuid &uuid) {
-  nbt::Tag t;
-  t.type = 11;
-  t.ints.assign(uuid.begin(), uuid.end());
-  return t;
+  return nbt::Tag::makeIntArray(
+      std::vector<std::int32_t>(uuid.begin(), uuid.end()));
 }
 
 codec::CodecResult<EntityUuid> decodeUuid(const nbt::Tag &tag,
                                           std::string_view fieldName) {
-  if (tag.type != 11 || tag.ints.size() != 4) {
+  if (!tag.isIntArray() || tag.asInts().size() != 4) {
     return codec::CodecResult<EntityUuid>::fail(
         codec::CodecErrorCode::InvalidType,
         std::string(fieldName) + " must be a 4-int array");
   }
+  const auto &ints = tag.asInts();
   return codec::CodecResult<EntityUuid>::ok(
-      EntityUuid{tag.ints[0], tag.ints[1], tag.ints[2], tag.ints[3]});
+      EntityUuid{ints[0], ints[1], ints[2], ints[3]});
 }
 
 void scheduleVibration(World &world, VibrationData &data, GameEventId event,
@@ -426,12 +425,9 @@ nbt::Tag NbtCodec<VibrationInfo>::encode(const VibrationInfo &value) {
                    nbt_util::strTag(std::string(gameEventSpec(value.gameEvent).name)));
   nbt_util::putTag(root, "distance", nbt_util::floatTag(value.distance));
 
-  nbt::Tag posList;
-  posList.type = 9;
-  posList.listElementType = 6;
-  posList.list.push_back(nbt_util::doubleTag(value.pos.x));
-  posList.list.push_back(nbt_util::doubleTag(value.pos.y));
-  posList.list.push_back(nbt_util::doubleTag(value.pos.z));
+  nbt::Tag posList = nbt::Tag::makeList(
+      6, {nbt_util::doubleTag(value.pos.x), nbt_util::doubleTag(value.pos.y),
+          nbt_util::doubleTag(value.pos.z)});
   nbt_util::putTag(root, "pos", std::move(posList));
 
   if (value.uuid)
@@ -445,7 +441,7 @@ nbt::Tag NbtCodec<VibrationInfo>::encode(const VibrationInfo &value) {
 
 CodecResult<VibrationInfo>
 NbtCodec<VibrationInfo>::decode(const nbt::Tag &tag) {
-  if (tag.type != 10) {
+  if (!tag.isCompound()) {
     return CodecResult<VibrationInfo>::fail(CodecErrorCode::InvalidType,
                                             "VibrationInfo must be compound");
   }
@@ -469,17 +465,18 @@ NbtCodec<VibrationInfo>::decode(const nbt::Tag &tag) {
   }
 
   const nbt::Tag *posTag = nbt_util::getField(tag, "pos");
-  if (!posTag || posTag->type != 9 || posTag->list.size() != 3) {
+  if (!posTag || !posTag->isList() || posTag->asList().size() != 3) {
     return CodecResult<VibrationInfo>::fail(CodecErrorCode::InvalidType,
                                             "pos must be 3-element list");
   }
   std::array<double, 3> coords{};
+  const auto &posItems = posTag->asList();
   for (std::size_t i = 0; i < 3; ++i) {
-    const nbt::Tag &elem = posTag->list[i];
-    if (elem.type == 5 || elem.type == 6) {
-      coords[i] = elem.real;
-    } else if (elem.type >= 1 && elem.type <= 4) {
-      coords[i] = static_cast<double>(elem.number);
+    const nbt::Tag &elem = posItems[i];
+    if (elem.isFloat() || elem.isDouble()) {
+      coords[i] = elem.asReal();
+    } else if (elem.isInteger()) {
+      coords[i] = static_cast<double>(elem.asNumber());
     } else {
       return CodecResult<VibrationInfo>::fail(CodecErrorCode::InvalidType,
                                               "pos element must be numeric");
@@ -527,7 +524,7 @@ nbt::Tag NbtCodec<VibrationSelector>::encode(const VibrationSelector &value) {
 
 CodecResult<VibrationSelector>
 NbtCodec<VibrationSelector>::decode(const nbt::Tag &tag) {
-  if (tag.type != 10) {
+  if (!tag.isCompound()) {
     return CodecResult<VibrationSelector>::fail(
         CodecErrorCode::InvalidType, "VibrationSelector must be compound");
   }
@@ -566,7 +563,7 @@ nbt::Tag NbtCodec<VibrationData>::encode(const VibrationData &value) {
 
 CodecResult<VibrationData>
 NbtCodec<VibrationData>::decode(const nbt::Tag &tag) {
-  if (tag.type != 10) {
+  if (!tag.isCompound()) {
     return CodecResult<VibrationData>::fail(CodecErrorCode::InvalidType,
                                             "VibrationData must be compound");
   }
@@ -596,11 +593,11 @@ NbtCodec<VibrationData>::decode(const nbt::Tag &tag) {
   }
 
   if (const nbt::Tag *delayTag = nbt_util::getField(tag, "event_delay")) {
-    if (delayTag->type < 1 || delayTag->type > 4 || delayTag->number < 0) {
+    if (!delayTag->isInteger() || delayTag->asNumber() < 0) {
       return CodecResult<VibrationData>::fail(
           CodecErrorCode::InvalidValue, "event_delay must be non-negative int");
     }
-    out.travelTimeInTicks = static_cast<int>(delayTag->number);
+    out.travelTimeInTicks = static_cast<int>(delayTag->asNumber());
   } else {
     out.travelTimeInTicks = 0;
   }

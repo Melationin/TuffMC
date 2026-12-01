@@ -123,34 +123,13 @@ Direction directionFrom2DDataValue(int data) noexcept {
 
 void attachChestLoot(WorldGenRegion &region, RandomSource &rng, Pos chestPos,
                      std::string_view lootTableId) {
-  auto makeInt = [](std::int32_t v) {
-    nbt::Tag t;
-    t.type = 3;
-    t.number = v;
-    return t;
-  };
-  auto makeLong = [](std::int64_t v) {
-    nbt::Tag t;
-    t.type = 4;
-    t.number = v;
-    return t;
-  };
-  auto makeStr = [](std::string s) {
-    nbt::Tag t;
-    t.type = 8;
-    t.text = std::move(s);
-    return t;
-  };
-
-  nbt::Tag chestTag;
-  chestTag.type = 10;
-  chestTag.compoundOrder = {"id", "x", "y", "z", "LootTable", "LootTableSeed"};
-  chestTag.compound.emplace("id", makeStr("minecraft:chest"));
-  chestTag.compound.emplace("x", makeInt(chestPos.x));
-  chestTag.compound.emplace("y", makeInt(chestPos.y));
-  chestTag.compound.emplace("z", makeInt(chestPos.z));
-  chestTag.compound.emplace("LootTable", makeStr(std::string(lootTableId)));
-  chestTag.compound.emplace("LootTableSeed", makeLong(rng.nextLong()));
+  nbt::Tag chestTag = nbt::Tag::makeCompound();
+  chestTag.put("id", nbt::Tag::makeString("minecraft:chest"));
+  chestTag.put("x", nbt::Tag::makeInt(chestPos.x));
+  chestTag.put("y", nbt::Tag::makeInt(chestPos.y));
+  chestTag.put("z", nbt::Tag::makeInt(chestPos.z));
+  chestTag.put("LootTable", nbt::Tag::makeString(lootTableId));
+  chestTag.put("LootTableSeed", nbt::Tag::makeLong(rng.nextLong()));
   (void)region.addPendingBlockEntity(std::move(chestTag));
 }
 

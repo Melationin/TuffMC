@@ -38,34 +38,21 @@ static_assert(!std::is_polymorphic_v<UnknownBlockEntity>);
 namespace {
 
 void setCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.type = 10;
-  if (auto it = compound.compound.find(key); it != compound.compound.end()) {
-    it->second = std::move(value);
-    return;
-  }
-  compound.compoundOrder.push_back(key);
-  compound.compound.emplace(std::move(key), std::move(value));
+  if (!compound.isCompound())
+    compound = nbt::Tag::makeCompound();
+  compound.put(std::move(key), std::move(value));
 }
 
 nbt::Tag makeIntTag(std::uint8_t type, std::int64_t value) {
-  nbt::Tag tag;
-  tag.type = type;
-  tag.number = value;
-  return tag;
+  return nbt::Tag::makeIntKind(type, value);
 }
 
 nbt::Tag makeFloatTag(float value) {
-  nbt::Tag tag;
-  tag.type = 5;
-  tag.real = value;
-  return tag;
+  return nbt::Tag::makeFloat(value);
 }
 
 nbt::Tag makeStringTag(std::string value) {
-  nbt::Tag tag;
-  tag.type = 8;
-  tag.text = std::move(value);
-  return tag;
+  return nbt::Tag::makeString(value);
 }
 
 void setPosFields(nbt::Tag &out, Pos pos) {
@@ -75,16 +62,14 @@ void setPosFields(nbt::Tag &out, Pos pos) {
 }
 
 nbt::Tag encodeBlockStateTag(const BlockState &state) {
-  nbt::Tag tag;
-  tag.type = 10;
+  nbt::Tag tag = nbt::Tag::makeCompound();
   const BlockState effective = state.isAir() ? airState() : state;
   setCompoundField(
       tag, "Name",
       makeStringTag(effective.isAir() ? "minecraft:air" : effective.name()));
   const auto props = effective.properties();
   if (!props.empty()) {
-    nbt::Tag ptag;
-    ptag.type = 10;
+    nbt::Tag ptag = nbt::Tag::makeCompound();
     for (const auto &[k, v] : props)
       setCompoundField(ptag, k, makeStringTag(v));
     setCompoundField(tag, "Properties", std::move(ptag));
@@ -93,22 +78,22 @@ nbt::Tag encodeBlockStateTag(const BlockState &state) {
 }
 
 std::optional<BlockState> decodeBlockStateTag(const nbt::Tag &tag) {
-  if (tag.type != 10)
+  if (!tag.isCompound())
     return std::nullopt;
   const nbt::Tag *nameTag = tag.get("Name");
-  if (!nameTag || nameTag->type != 8 || nameTag->text.empty())
+  if (!nameTag || !nameTag->isString() || nameTag->asStringView().empty())
     return std::nullopt;
-  const Block *block = findBlockByName(nameTag->text);
+  const Block *block = findBlockByName(nameTag->asStringView());
   if (!block || !block->supported())
     return std::nullopt;
   std::map<std::string, std::string> props;
   if (const nbt::Tag *ptag = tag.get("Properties")) {
-    if (ptag->type != 10)
+    if (!ptag->isCompound())
       return std::nullopt;
-    for (const auto &[k, v] : ptag->compound) {
-      if (v.type != 8)
+    for (const auto &[k, v] : ptag->asCompound()) {
+      if (!v.isString())
         return std::nullopt;
-      props.emplace(k, v.text);
+      props.emplace(k, v.asString());
     }
   }
   std::uint32_t variant = 0;
@@ -127,32 +112,20 @@ bool containsKey(std::span<const std::string_view> keys, std::string_view key) {
 
 void captureExtraFields(BlockEntity &be, const nbt::Tag &src,
                         std::span<const std::string_view> knownKeys) {
-  if (src.type != 10 || src.compound.empty())
+  if (!src.isCompound() || src.asCompound().empty())
     return;
   auto appendExtra = [&](const std::string &key, const nbt::Tag &val) {
     if (key == "id" || key == "x" || key == "y" || key == "z" ||
         containsKey(knownKeys, key)) {
       return;
     }
-    if (!be.extraNbt) {
-      be.extraNbt = std::make_unique<nbt::Tag>();
-      be.extraNbt->type = 10;
+    if (!be.extraNbt || !be.extraNbt->isCompound()) {
+      be.extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
     }
     setCompoundField(*be.extraNbt, key, val);
   };
-  if (!src.compoundOrder.empty()) {
-    for (const std::string &key : src.compoundOrder) {
-      if (auto it = src.compound.find(key); it != src.compound.end())
-        appendExtra(key, it->second);
-    }
-    for (const auto &[key, val] : src.compound) {
-      if (!be.extraNbt || !be.extraNbt->compound.contains(key))
-        appendExtra(key, val);
-    }
-  } else {
-    for (const auto &[key, val] : src.compound)
-      appendExtra(key, val);
-  }
+  for (const auto &[key, val] : src.asCompound())
+    appendExtra(key, val);
 }
 
 constexpr std::array<std::string_view, 5> kPistonNbtFields{
@@ -322,26 +295,26 @@ void pistonSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
 
 void pistonLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   auto &p = static_cast<PistonMovingBlockEntity &>(be);
-  if (const nbt::Tag *bs = in.get("blockState"); bs && bs->type == 10) {
+  if (const nbt::Tag *bs = in.get("blockState"); bs && bs->isCompound()) {
     if (auto decoded = decodeBlockStateTag(*bs))
       p.movedState = *decoded;
   }
   if (const nbt::Tag *facing = in.get("facing");
-      facing && facing->type >= 1 && facing->type <= 4) {
-    if (facing->number >= 0 && facing->number <= 5)
-      p.direction = static_cast<Direction>(facing->number);
+      facing && facing->isInteger()) {
+    if (facing->asNumber() >= 0 && facing->asNumber() <= 5)
+      p.direction = static_cast<Direction>(facing->asNumber());
   }
   if (const nbt::Tag *prog = in.get("progress");
-      prog && (prog->type == 5 || prog->type == 6) && std::isfinite(prog->real)) {
-    p.progress = p.progressO = static_cast<float>(prog->real);
+      prog && (prog->isFloat() || prog->isDouble()) && std::isfinite(prog->asReal())) {
+    p.progress = p.progressO = static_cast<float>(prog->asReal());
   }
   if (const nbt::Tag *ext = in.get("extending");
-      ext && ext->type >= 1 && ext->type <= 4) {
-    p.extending = ext->number != 0;
+      ext && ext->isInteger()) {
+    p.extending = ext->asNumber() != 0;
   }
   if (const nbt::Tag *src = in.get("source");
-      src && src->type >= 1 && src->type <= 4) {
-    p.source = src->number != 0;
+      src && src->isInteger()) {
+    p.source = src->asNumber() != 0;
   }
 }
 
@@ -418,16 +391,15 @@ void containerSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
   const auto &c = static_cast<const ContainerBlockEntity &>(be);
   if (c.trySaveLootTable(out))
     return;
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = 10;
+  nbt::Tag list = nbt::Tag::makeList(10);
+  auto &elems = list.asList();
   for (int slot = 0; slot < c.containerSize(); ++slot) {
     const ItemStack &stack = c.getItem(slot);
     if (stack.empty())
       continue;
     nbt::Tag entry = encodeItemStackNbt(stack, true);
     setCompoundField(entry, "Slot", makeIntTag(1, slot));
-    list.list.push_back(std::move(entry));
+    elems.push_back(std::move(entry));
   }
   setCompoundField(out, "Items", std::move(list));
 }
@@ -461,8 +433,7 @@ void furnaceSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
                    makeIntTag(2, clampShort(furnace.litTimeRemaining)));
   setCompoundField(out, "lit_total_time",
                    makeIntTag(2, clampShort(furnace.litTotalTime)));
-  nbt::Tag recipesTag;
-  recipesTag.type = 10;
+  nbt::Tag recipesTag = nbt::Tag::makeCompound();
   for (const auto &[recipeId, count] : furnace.recipesUsed)
     setCompoundField(recipesTag, recipeId, makeIntTag(3, count));
   setCompoundField(out, "RecipesUsed", std::move(recipesTag));
@@ -474,17 +445,17 @@ void containerLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
     c.removeItemNoUpdate(i);
   if (c.tryLoadLootTable(in))
     return;
-  if (const nbt::Tag *items = in.get("Items"); items && items->type == 9) {
-    for (const nbt::Tag &entry : items->list) {
-      if (entry.type != 10)
+  if (const nbt::Tag *items = in.get("Items"); items && items->isList()) {
+    for (const nbt::Tag &entry : items->asList()) {
+      if (!entry.isCompound())
         continue;
       const nbt::Tag *slotTag = entry.get("Slot");
-      if (!slotTag || slotTag->type < 1 || slotTag->type > 4)
+      if (!slotTag || !slotTag->isInteger())
         continue;
       const int slot =
-          slotTag->type == 1
-              ? static_cast<int>(static_cast<std::uint8_t>(slotTag->number))
-              : static_cast<int>(slotTag->number);
+          slotTag->isByte()
+              ? static_cast<int>(static_cast<std::uint8_t>(slotTag->asNumber()))
+              : static_cast<int>(slotTag->asNumber());
       if (slot < 0 || slot >= c.containerSize())
         continue;
       if (auto decoded = decodeItemStackNbt(entry); decoded && !decoded->empty())
@@ -497,8 +468,8 @@ void hopperLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   containerLoadAdditional(be, in);
   auto &hopper = static_cast<HopperBlockEntity &>(be);
   if (const nbt::Tag *cd = in.get("TransferCooldown");
-      cd && cd->type >= 1 && cd->type <= 4) {
-    hopper.cooldownTime = static_cast<int>(cd->number);
+      cd && cd->isInteger()) {
+    hopper.cooldownTime = static_cast<int>(cd->asNumber());
   } else {
     hopper.cooldownTime = -1;
   }
@@ -510,8 +481,8 @@ void brewingStandLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   containerLoadAdditional(be, in);
   auto &stand = static_cast<BrewingStandBlockEntity &>(be);
   if (const nbt::Tag *bt = in.get("BrewTime");
-      bt && bt->type >= 1 && bt->type <= 4) {
-    stand.brewTime = static_cast<int>(bt->number);
+      bt && bt->isInteger()) {
+    stand.brewTime = static_cast<int>(bt->asNumber());
   } else {
     stand.brewTime = 0;
   }
@@ -521,8 +492,8 @@ void brewingStandLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
     stand.brewingIngredient.clear();
   }
   if (const nbt::Tag *fuelTag = in.get("Fuel");
-      fuelTag && fuelTag->type >= 1 && fuelTag->type <= 4) {
-    stand.fuel = static_cast<int>(fuelTag->number);
+      fuelTag && fuelTag->isInteger()) {
+    stand.fuel = static_cast<int>(fuelTag->asNumber());
   } else {
     stand.fuel = 0;
   }
@@ -533,8 +504,8 @@ void furnaceLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   auto &furnace = static_cast<AbstractFurnaceBlockEntity &>(be);
   auto readIntField = [&](const char *key, int fallback = 0) {
     const nbt::Tag *tag = in.get(key);
-    return (tag && tag->type >= 1 && tag->type <= 4)
-               ? static_cast<int>(tag->number)
+    return (tag && tag->isInteger())
+               ? static_cast<int>(tag->asNumber())
                : fallback;
   };
   furnace.cookingTimer = readIntField("cooking_time_spent", 0);
@@ -542,10 +513,10 @@ void furnaceLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   furnace.litTimeRemaining = readIntField("lit_time_remaining", 0);
   furnace.litTotalTime = readIntField("lit_total_time", 0);
   furnace.recipesUsed.clear();
-  if (const nbt::Tag *ru = in.get("RecipesUsed"); ru && ru->type == 10) {
-    for (const auto &[recipeId, val] : ru->compound) {
-      if (val.type >= 1 && val.type <= 4 && val.number > 0)
-        furnace.recipesUsed[recipeId] = static_cast<int>(val.number);
+  if (const nbt::Tag *ru = in.get("RecipesUsed"); ru && ru->isCompound()) {
+    for (const auto &[recipeId, val] : ru->asCompound()) {
+      if (val.isInteger() && val.asNumber() > 0)
+        furnace.recipesUsed[recipeId] = static_cast<int>(val.asNumber());
     }
   }
 }
@@ -662,8 +633,8 @@ bool spawnerTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
     return false;
   std::int16_t minSpawnDelay = 200;
   if (const nbt::Tag *minTag = skeleton->field(1);
-      minTag && minTag->type >= 1 && minTag->type <= 4) {
-    minSpawnDelay = static_cast<std::int16_t>(minTag->number);
+      minTag && minTag->isInteger()) {
+    minSpawnDelay = static_cast<std::int16_t>(minTag->asNumber());
   }
   // TODO(Batch 10): track live BaseSpawner spawnDelay runtime state.
   skeleton->setField(0, makeIntTag(2, minSpawnDelay));
@@ -700,8 +671,8 @@ void comparatorSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
 void comparatorLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   auto &comp = static_cast<ComparatorBlockEntity &>(be);
   if (const nbt::Tag *sig = in.get("OutputSignal");
-      sig && sig->type >= 1 && sig->type <= 4) {
-    comp.outputSignal = static_cast<int>(sig->number);
+      sig && sig->isInteger()) {
+    comp.outputSignal = static_cast<int>(sig->asNumber());
   }
 }
 
@@ -808,7 +779,7 @@ void skeletonSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
   const auto &skeleton = static_cast<const SkeletonBlockEntity &>(be);
   const auto keys = blockEntityTypeDesc(be.type).knownNbtFields;
   for (std::size_t i = 0; i < keys.size() && i < skeleton.fields.size(); ++i) {
-    if (skeleton.fields[i].type == 0)
+    if (skeleton.fields[i].isEnd())
       continue; // 未读到的字段（等价于 Java 的 storeNullable 给了 null）。
     setCompoundField(out, std::string(keys[i]), skeleton.fields[i]);
   }
@@ -988,16 +959,15 @@ bool brushableBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
 bool decoratedPotBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
   const auto &pot = static_cast<const DecoratedPotBlockEntity &>(be);
   if (!pot.decorationsEmpty()) {
-    nbt::Tag sherds;
-    sherds.type = 9;
-    sherds.listElementType = 8;
+    nbt::Tag sherds = nbt::Tag::makeList(8);
+    auto &elems = sherds.asList();
     std::size_t last = 0;
     for (std::size_t i = 0; i < pot.sherds.size(); ++i) {
       if (!pot.sherds[i].empty() && pot.sherds[i] != "minecraft:brick")
         last = i + 1;
     }
     for (std::size_t i = 0; i < last; ++i) {
-      sherds.list.push_back(makeStringTag(
+      elems.push_back(makeStringTag(
           pot.sherds[i].empty() ? std::string("minecraft:brick")
                                 : pot.sherds[i]));
     }
@@ -1615,7 +1585,7 @@ void SkeletonBlockEntity::setField(std::size_t index, nbt::Tag value) {
   if (index >= fields.size())
     return;
   fields[index] = std::move(value);
-  known[index] = fields[index].type != 0;
+  known[index] = !fields[index].isEnd();
 }
 
 BlockEntityType blockEntityTypeForBlock(const BlockState &state) noexcept {
@@ -1637,7 +1607,8 @@ nbt::Tag saveBlockEntityWithId(const BlockEntity &be) {
   if (be.type == BlockEntityType::Unknown) {
     const auto &unk = static_cast<const UnknownBlockEntity &>(be);
     nbt::Tag out = unk.rawNbt;
-    out.type = 10;
+    if (!out.isCompound())
+      out = nbt::Tag::makeCompound();
     if (!unk.rawId.empty())
       setCompoundField(out, "id", makeStringTag(unk.rawId));
     setPosFields(out, be.pos);
@@ -1645,10 +1616,9 @@ nbt::Tag saveBlockEntityWithId(const BlockEntity &be) {
   }
 
   const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be.type);
-  nbt::Tag out;
-  if (be.extraNbt && be.extraNbt->type == 10)
-    out = *be.extraNbt;
-  out.type = 10;
+  nbt::Tag out = (be.extraNbt && be.extraNbt->isCompound())
+                     ? *be.extraNbt
+                     : nbt::Tag::makeCompound();
   setCompoundField(out, "id", makeStringTag(std::string(desc.id)));
   setPosFields(out, be.pos);
   if (desc.saveAdditional)
@@ -1658,15 +1628,15 @@ nbt::Tag saveBlockEntityWithId(const BlockEntity &be) {
 
 std::shared_ptr<BlockEntity> loadBlockEntityFromNbt(const nbt::Tag &tag,
                                                     const BlockState &state) {
-  if (tag.type != 10)
+  if (!tag.isCompound())
     return nullptr;
   const nbt::Tag *idTag = tag.get("id");
-  const std::string rawId = (idTag && idTag->type == 8) ? idTag->text : "";
+  const std::string rawId =
+      (idTag && idTag->isString()) ? idTag->asString() : "";
 
   auto readCoord = [&](const char *key) -> int {
     const nbt::Tag *t = tag.get(key);
-    return (t && t->type >= 1 && t->type <= 4) ? static_cast<int>(t->number)
-                                               : 0;
+    return (t && t->isInteger()) ? static_cast<int>(t->asNumber()) : 0;
   };
   const Pos pos{readCoord("x"), readCoord("y"), readCoord("z")};
 

@@ -471,7 +471,7 @@ void testChickenSlowFallEggLayingAndBreeding() {
     chicken->setChickenJockey(true);
     std::string error;
     nbt::Tag tag = entity_codec::encodeEntityNbt(*chicken, error);
-    O1_CHECK(error.empty() && tag.type == 10);
+    O1_CHECK(error.empty() && tag.type() == 10);
     entity_codec::DecodedGeneralEntity decoded =
         entity_codec::decodeEntityNbt(world, tag);
     O1_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
@@ -663,7 +663,7 @@ void testEndermanStarePumpkinWaterProjectileAndCarryNbt() {
 
     std::string error;
     nbt::Tag tag = entity_codec::encodeEntityNbt(*em, error);
-    O1_CHECK(error.empty() && tag.type == 10);
+    O1_CHECK(error.empty() && tag.type() == 10);
     entity_codec::DecodedGeneralEntity decoded =
         entity_codec::decodeEntityNbt(world, tag);
     O1_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);

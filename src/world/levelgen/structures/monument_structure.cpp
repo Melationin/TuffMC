@@ -492,7 +492,7 @@ void spawnElder(WorldGenRegion &region, const StructurePiece &p,
   elder->uuid = generateEntityUuid();
   std::string error;
   nbt::Tag tag = entity_codec::encodeEntityNbt(*elder, error);
-  if (tag.type == 10) {
+  if (tag.isCompound()) {
     (void)region.addFreshEntity(std::move(tag), &error);
   }
 }

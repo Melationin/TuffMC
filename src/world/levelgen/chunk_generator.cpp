@@ -223,17 +223,17 @@ std::string_view WorldGenRegion::getBiome(Pos pos) const {
 }
 
 bool WorldGenRegion::addPendingBlockEntity(nbt::Tag tag) {
-  if (tag.type != 10)
+  if (!tag.isCompound())
     return false;
   const nbt::Tag *xt = tag.get("x");
   const nbt::Tag *yt = tag.get("y");
   const nbt::Tag *zt = tag.get("z");
-  if (!xt || !yt || !zt || xt->type < 1 || xt->type > 4 || yt->type < 1 ||
-      yt->type > 4 || zt->type < 1 || zt->type > 4)
+  if (!xt || !yt || !zt || !xt->isInteger() || !yt->isInteger() ||
+      !zt->isInteger())
     return false;
-  const int x = static_cast<int>(xt->number);
-  const int y = static_cast<int>(yt->number);
-  const int z = static_cast<int>(zt->number);
+  const int x = static_cast<int>(xt->asNumber());
+  const int y = static_cast<int>(yt->asNumber());
+  const int z = static_cast<int>(zt->asNumber());
   if ((x >> 4) != center_.pos().x || (z >> 4) != center_.pos().z ||
       y < center_.minY() || y >= center_.maxY()) {
     return false;
@@ -251,24 +251,26 @@ bool WorldGenRegion::addFreshEntity(nbt::Tag tag, std::string *error) {
   // 结构合法性：compound + id 已注册 + Pos[3] 有限 + UUID IntArray[4] 非零。
   // 这些字段正是主线程 `decodeEntityNbt` 物化所必需的，提前拒绝比让安装阶段
   // 整块失败更安全（绝不静默丢弃：返回 false 并带出原因）。
-  if (tag.type != 10)
+  if (!tag.isCompound())
     return fail("generation-time entity tag must be TAG_Compound");
   const nbt::Tag *id = tag.get("id");
-  if (id == nullptr || id->type != 8 || id->text.empty())
+  if (id == nullptr || !id->isString() || id->asStringView().empty())
     return fail("generation-time entity tag is missing a string id");
-  const EntityType *type = entityType(id->text);
+  const EntityType *type = entityType(id->asString());
   if (type == nullptr)
-    return fail("generation-time entity tag has unregistered type " + id->text);
+    return fail("generation-time entity tag has unregistered type " +
+                id->asString());
   const nbt::Tag *posTag = tag.get("Pos");
-  if (posTag == nullptr || posTag->type != 9 || posTag->list.size() != 3)
+  if (posTag == nullptr || !posTag->isList() || posTag->asList().size() != 3)
     return fail("generation-time entity tag is missing Pos[3]");
   double coordinates[3] = {0.0, 0.0, 0.0};
+  const auto &posList = posTag->asList();
   for (int axis = 0; axis < 3; ++axis) {
-    const nbt::Tag &component = posTag->list[static_cast<std::size_t>(axis)];
-    if ((component.type != 5 && component.type != 6) ||
-        !std::isfinite(component.real))
+    const nbt::Tag &component = posList[static_cast<std::size_t>(axis)];
+    if ((!component.isFloat() && !component.isDouble()) ||
+        !std::isfinite(component.asReal()))
       return fail("generation-time entity Pos component is not a finite number");
-    coordinates[axis] = component.real;
+    coordinates[axis] = component.asReal();
   }
   const int chunkX =
       static_cast<int>(std::floor(coordinates[0])) >> 4;
@@ -288,10 +290,11 @@ bool WorldGenRegion::addFreshEntity(nbt::Tag tag, std::string *error) {
       coordinates[1] >= static_cast<double>(center_.maxY()))
     return fail("generation-time entity Y is outside the build height");
   const nbt::Tag *uuid = tag.get("UUID");
-  if (uuid == nullptr || uuid->type != 11 || uuid->ints.size() != 4)
+  if (uuid == nullptr || !uuid->isIntArray() || uuid->asInts().size() != 4)
     return fail("generation-time entity tag UUID must be IntArray[4]");
-  if (uuid->ints[0] == 0 && uuid->ints[1] == 0 && uuid->ints[2] == 0 &&
-      uuid->ints[3] == 0)
+  const auto &uuidInts = uuid->asInts();
+  if (uuidInts[0] == 0 && uuidInts[1] == 0 && uuidInts[2] == 0 &&
+      uuidInts[3] == 0)
     return fail("generation-time entity tag has a zero UUID");
   center_.entities().push_back(std::move(tag));
   return true;

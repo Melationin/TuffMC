@@ -34,38 +34,18 @@ std::string normResourceId(std::string_view id) {
   return "minecraft:" + std::string(id);
 }
 
-nbt::Tag makeIntTag(std::int32_t v) {
-  nbt::Tag t;
-  t.type = 3;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeIntTag(std::int32_t v) { return nbt::Tag::makeInt(v); }
 
-nbt::Tag makeShortTag(std::int16_t v) {
-  nbt::Tag t;
-  t.type = 2;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeShortTag(std::int16_t v) { return nbt::Tag::makeShort(v); }
 
-nbt::Tag makeLongTag(std::int64_t v) {
-  nbt::Tag t;
-  t.type = 4;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeLongTag(std::int64_t v) { return nbt::Tag::makeLong(v); }
 
-nbt::Tag makeStringTag(std::string s) {
-  nbt::Tag t;
-  t.type = 8;
-  t.text = std::move(s);
-  return t;
-}
+nbt::Tag makeStringTag(std::string s) { return nbt::Tag::makeString(s); }
 
 void putCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.type = 10;
-  compound.compoundOrder.push_back(key);
-  compound.compound.emplace(std::move(key), std::move(value));
+  if (!compound.isCompound())
+    compound = nbt::Tag::makeCompound();
+  compound.put(std::move(key), std::move(value));
 }
 
 Direction horizontalClockWise(Direction d) noexcept {
@@ -399,8 +379,7 @@ bool createChest(WorldGenRegion &region, const BoundingBox &chunkBounds,
     return false;
 
   if (!lootTableId.empty()) {
-    nbt::Tag chestTag;
-    chestTag.type = 10;
+    nbt::Tag chestTag = nbt::Tag::makeCompound();
     putCompoundField(chestTag, "id", makeStringTag("minecraft:chest"));
     putCompoundField(chestTag, "x", makeIntTag(worldPos.x));
     putCompoundField(chestTag, "y", makeIntTag(worldPos.y));
@@ -435,8 +414,7 @@ bool createDispenser(WorldGenRegion &region, const StructurePiece &p,
              x, y, z, chunkBounds);
 
   if (!lootTableId.empty()) {
-    nbt::Tag dispTag;
-    dispTag.type = 10;
+    nbt::Tag dispTag = nbt::Tag::makeCompound();
     putCompoundField(dispTag, "id", makeStringTag("minecraft:dispenser"));
     putCompoundField(dispTag, "x", makeIntTag(pos.x));
     putCompoundField(dispTag, "y", makeIntTag(pos.y));
@@ -457,16 +435,13 @@ void placeMobSpawner(WorldGenRegion &region, const StructurePiece &p,
     return;
   placeBlock(region, p, Blocks::SPAWNER.defaultState(), x, y, z, chunkBounds);
 
-  nbt::Tag entityTag;
-  entityTag.type = 10;
+  nbt::Tag entityTag = nbt::Tag::makeCompound();
   putCompoundField(entityTag, "id", makeStringTag(normResourceId(entityId)));
 
-  nbt::Tag spawnData;
-  spawnData.type = 10;
+  nbt::Tag spawnData = nbt::Tag::makeCompound();
   putCompoundField(spawnData, "entity", std::move(entityTag));
 
-  nbt::Tag spawnerTag;
-  spawnerTag.type = 10;
+  nbt::Tag spawnerTag = nbt::Tag::makeCompound();
   putCompoundField(spawnerTag, "id", makeStringTag("minecraft:mob_spawner"));
   putCompoundField(spawnerTag, "x", makeIntTag(pos.x));
   putCompoundField(spawnerTag, "y", makeIntTag(pos.y));

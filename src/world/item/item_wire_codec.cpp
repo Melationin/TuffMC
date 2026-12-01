@@ -20,42 +20,43 @@ bool readNetworkNbtPayload(Reader &cr, std::uint8_t tagType, nbt::Tag &out,
                            int depth) {
   if (depth > 32)
     return false;
-  out = nbt::Tag{};
-  out.type = tagType;
   switch (tagType) {
   case 0:
+    out = nbt::Tag::makeEnd();
     return true;
   case 1:
-    out.number = static_cast<std::int8_t>(cr.u8());
+    out = nbt::Tag::makeByte(static_cast<std::int8_t>(cr.u8()));
     return true;
   case 2:
-    out.number = cr.i16();
+    out = nbt::Tag::makeShort(cr.i16());
     return true;
   case 3:
-    out.number = cr.i32();
+    out = nbt::Tag::makeInt(cr.i32());
     return true;
   case 4:
-    out.number = cr.i64();
+    out = nbt::Tag::makeLong(cr.i64());
     return true;
   case 5:
-    out.real = cr.f32();
+    out = nbt::Tag::makeFloat(cr.f32());
     return true;
   case 6:
-    out.real = cr.f64();
+    out = nbt::Tag::makeDouble(cr.f64());
     return true;
   case 7: {
     const std::int32_t n = cr.i32();
     if (n < 0 || static_cast<std::size_t>(n) > cr.remaining())
       return false;
     const auto bytes = cr.raw(static_cast<std::size_t>(n));
-    out.bytes.assign(bytes.begin(), bytes.end());
+    std::vector<std::int8_t> vec;
+    vec.assign(bytes.begin(), bytes.end());
+    out = nbt::Tag::makeByteArray(std::move(vec));
     return true;
   }
   case 8: {
     const std::uint16_t len = static_cast<std::uint16_t>(cr.i16());
     const auto strBytes = cr.raw(len);
-    out.text.assign(reinterpret_cast<const char *>(strBytes.data()),
-                    strBytes.size());
+    out = nbt::Tag::makeString(std::string_view(
+        reinterpret_cast<const char *>(strBytes.data()), strBytes.size()));
     return true;
   }
   case 9: {
@@ -63,16 +64,19 @@ bool readNetworkNbtPayload(Reader &cr, std::uint8_t tagType, nbt::Tag &out,
     const std::int32_t n = cr.i32();
     if (n < 0 || elemType > 12 || (elemType == 0 && n > 0))
       return false;
-    out.listElementType = elemType;
+    std::vector<nbt::Tag> elems;
+    elems.reserve(static_cast<std::size_t>(n));
     for (std::int32_t i = 0; i < n; ++i) {
       nbt::Tag elem;
       if (!readNetworkNbtPayload(cr, elemType, elem, depth + 1))
         return false;
-      out.list.push_back(std::move(elem));
+      elems.push_back(std::move(elem));
     }
+    out = nbt::Tag::makeList(elemType, std::move(elems));
     return true;
   }
   case 10: {
+    out = nbt::Tag::makeCompound();
     for (;;) {
       const std::uint8_t entryType = cr.u8();
       if (entryType == 0)
@@ -86,26 +90,29 @@ bool readNetworkNbtPayload(Reader &cr, std::uint8_t tagType, nbt::Tag &out,
       nbt::Tag val;
       if (!readNetworkNbtPayload(cr, entryType, val, depth + 1))
         return false;
-      out.compoundOrder.push_back(key);
-      out.compound.insert_or_assign(std::move(key), std::move(val));
+      out.put(std::move(key), std::move(val));
     }
   }
   case 11: {
     const std::int32_t n = cr.i32();
     if (n < 0 || static_cast<std::size_t>(n) > cr.remaining() / 4)
       return false;
-    out.ints.reserve(static_cast<std::size_t>(n));
+    std::vector<std::int32_t> ints;
+    ints.reserve(static_cast<std::size_t>(n));
     for (std::int32_t i = 0; i < n; ++i)
-      out.ints.push_back(cr.i32());
+      ints.push_back(cr.i32());
+    out = nbt::Tag::makeIntArray(std::move(ints));
     return true;
   }
   case 12: {
     const std::int32_t n = cr.i32();
     if (n < 0 || static_cast<std::size_t>(n) > cr.remaining() / 8)
       return false;
-    out.longs.reserve(static_cast<std::size_t>(n));
+    std::vector<std::int64_t> longs;
+    longs.reserve(static_cast<std::size_t>(n));
     for (std::int32_t i = 0; i < n; ++i)
-      out.longs.push_back(cr.i64());
+      longs.push_back(cr.i64());
+    out = nbt::Tag::makeLongArray(std::move(longs));
     return true;
   }
   default:
@@ -118,14 +125,14 @@ bool readTextComponentString(Reader &cr, std::string &out) {
   nbt::Tag tag;
   if (!readNetworkNbtPayload(cr, tagType, tag, 0))
     return false;
-  if (tag.type == 8) {
-    out = std::move(tag.text);
+  if (tag.isString()) {
+    out = tag.asString();
     return true;
   }
-  if (tag.type == 10) {
+  if (tag.isCompound()) {
     const nbt::Tag *textTag = tag.get("text");
-    if (textTag && textTag->type == 8 && tag.compound.size() == 1) {
-      out = textTag->text;
+    if (textTag && textTag->isString() && tag.asCompound().size() == 1) {
+      out = textTag->asString();
       return true;
     }
   }

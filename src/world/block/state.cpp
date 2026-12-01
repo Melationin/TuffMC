@@ -817,37 +817,37 @@ nbt::Tag NbtCodec<BlockState>::encode(const BlockState &state) {
 }
 
 CodecResult<BlockState> NbtCodec<BlockState>::decode(const nbt::Tag &tag) {
-  if (tag.type != 10)
+  if (!tag.isCompound())
     return CodecResult<BlockState>::fail(CodecErrorCode::InvalidType,
                                          "block state is not a compound");
   const nbt::Tag *nameTag = nbt_util::getField(tag, "Name");
   if (!nameTag)
     return CodecResult<BlockState>::fail(CodecErrorCode::Missing,
                                          "missing block state Name");
-  if (nameTag->type != 8)
+  if (!nameTag->isString())
     return CodecResult<BlockState>::fail(CodecErrorCode::InvalidType,
                                          "block state Name is not a string");
-  if (nameTag->text.empty())
+  if (nameTag->asStringView().empty())
     return CodecResult<BlockState>::fail(CodecErrorCode::InvalidValue,
                                          "empty block state Name");
   // 只重建注册表中受支持的方块：未注册或占位方块没有可信的状态定义，
   // 迁移前同样拒绝（避免凭空猜测属性组合）。
-  const Block *block = findBlockByName(nameTag->text);
+  const Block *block = findBlockByName(nameTag->asStringView());
   if (!block || !block->supported())
     return CodecResult<BlockState>::fail(CodecErrorCode::InvalidValue,
                                          "unknown or unsupported block name");
   std::map<std::string, std::string> props;
   if (const nbt::Tag *ptag = nbt_util::getField(tag, "Properties")) {
-    if (ptag->type != 10)
+    if (!ptag->isCompound())
       return CodecResult<BlockState>::fail(
           CodecErrorCode::InvalidType,
           "block state Properties is not a compound");
-    for (const auto &[key, value] : ptag->compound) {
-      if (value.type != 8)
+    for (const auto &[key, value] : ptag->asCompound()) {
+      if (!value.isString())
         return CodecResult<BlockState>::fail(
             CodecErrorCode::InvalidType,
             "block state property value is not a string");
-      props.emplace(key, value.text);
+      props.emplace(key, value.asString());
     }
   }
   std::uint32_t variant = 0;

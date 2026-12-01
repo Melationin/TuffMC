@@ -24,8 +24,7 @@ std::size_t gossipIndex(GossipType type) noexcept {
 }
 
 void addNbtTag(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.compoundOrder.push_back(key);
-  compound.compound.emplace(std::move(key), std::move(value));
+  compound.put(std::move(key), std::move(value));
 }
 
 struct GossipEntry {
@@ -234,33 +233,22 @@ void GossipContainer::putAll(const GossipContainer &other) {
 }
 
 nbt::Tag GossipContainer::save() const {
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = 10;
+  nbt::Tag list = nbt::Tag::makeList(10);
+  auto &items = list.asList();
   for (const auto &[target, eg] : gossips_) {
     for (std::size_t i = 0; i < kGossipTypeCount; ++i) {
       const int val = eg.values[i];
       if (val <= 0)
         continue;
-      nbt::Tag entry;
-      entry.type = 10;
+      nbt::Tag entry = nbt::Tag::makeCompound();
 
-      nbt::Tag targetTag;
-      targetTag.type = 11;
-      targetTag.ints.assign(target.begin(), target.end());
-      addNbtTag(entry, "Target", std::move(targetTag));
+      addNbtTag(entry, "Target",
+                nbt::Tag::makeIntArray(
+                    std::vector<std::int32_t>(target.begin(), target.end())));
+      addNbtTag(entry, "Type", nbt::Tag::makeString(kGossipTypeSpecs[i].id));
+      addNbtTag(entry, "Value", nbt::Tag::makeInt(val));
 
-      nbt::Tag typeTag;
-      typeTag.type = 8;
-      typeTag.text = std::string(kGossipTypeSpecs[i].id);
-      addNbtTag(entry, "Type", std::move(typeTag));
-
-      nbt::Tag valTag;
-      valTag.type = 3;
-      valTag.number = val;
-      addNbtTag(entry, "Value", std::move(valTag));
-
-      list.list.push_back(std::move(entry));
+      items.push_back(std::move(entry));
     }
   }
   return list;
@@ -268,27 +256,28 @@ nbt::Tag GossipContainer::save() const {
 
 void GossipContainer::load(const nbt::Tag &listTag) {
   clear();
-  if (listTag.type != 9)
+  if (!listTag.isList())
     return;
-  for (const nbt::Tag &entry : listTag.list) {
-    if (entry.type != 10)
+  for (const nbt::Tag &entry : listTag.asList()) {
+    if (!entry.isCompound())
       continue;
     const nbt::Tag *targetTag = entry.get("Target");
     const nbt::Tag *typeTag = entry.get("Type");
     const nbt::Tag *valTag = entry.get("Value");
-    if (!targetTag || targetTag->type != 11 || targetTag->ints.size() != 4)
+    if (!targetTag || !targetTag->isIntArray() ||
+        targetTag->asInts().size() != 4)
       continue;
-    if (!typeTag || typeTag->type != 8)
+    if (!typeTag || !typeTag->isString())
       continue;
-    if (!valTag || valTag->type < 1 || valTag->type > 4 || valTag->number <= 0)
+    if (!valTag || !valTag->isInteger() || valTag->asNumber() <= 0)
       continue;
-    const auto gossipType = gossipTypeFromName(typeTag->text);
+    const auto gossipType = gossipTypeFromName(typeTag->asStringView());
     if (!gossipType)
       continue;
-    EntityUuid uuid{targetTag->ints[0], targetTag->ints[1], targetTag->ints[2],
-                    targetTag->ints[3]};
+    const auto &ints = targetTag->asInts();
+    EntityUuid uuid{ints[0], ints[1], ints[2], ints[3]};
     gossips_[uuid].values[gossipIndex(*gossipType)] =
-        static_cast<int>(valTag->number);
+        static_cast<int>(valTag->asNumber());
   }
 }
 

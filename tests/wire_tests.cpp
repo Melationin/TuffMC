@@ -274,12 +274,12 @@ static void chunks(const std::filesystem::path &assets) {
   Bytes namedNbt{10, 0, 0};
   namedNbt.insert(namedNbt.end(), movingNbt.begin() + 1, movingNbt.end());
   auto tag = nbt::parse(namedNbt);
-  assert(tag.get("progress")->real == 0.5); // saves progressO, not progress
-  assert(tag.get("facing")->number == 4);
-  assert(tag.get("facing")->type == 1);
-  assert(tag.get("source")->number == 1);
-  assert(tag.get("extending")->number == 0);
-  assert(tag.get("blockState")->get("Name")->text ==
+  assert(tag.get("progress")->asReal() == 0.5); // saves progressO, not progress
+  assert(tag.get("facing")->asNumber() == 4);
+  assert(tag.get("facing")->type() == 1);
+  assert(tag.get("source")->asNumber() == 1);
+  assert(tag.get("extending")->asNumber() == 0);
+  assert(tag.get("blockState")->get("Name")->asStringView() ==
          "minecraft:white_terracotta");
   auto movingChunk = encodeChunk(world.snapshotChunk(-1, -2), -1, -2, registry);
   auto frozen = prepareChunkSnapshot(world.snapshotChunk(-1, -2), registry);

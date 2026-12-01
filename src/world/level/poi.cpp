@@ -448,18 +448,18 @@ DecodedPoiChunk decodePoiChunk(std::span<const std::uint8_t> nbtBytes,
   DecodedPoiChunk out;
   try {
     const nbt::RootTag root = nbt::parseRoot(nbtBytes);
-    if (root.value.type != 10) {
+    if (!root.value.isCompound()) {
       out.status = DecodedPoiChunk::Status::Corrupt;
       out.detail = "poi chunk root is not a compound";
       return out;
     }
     const nbt::Tag *dv = root.value.get("DataVersion");
-    if (!dv || dv->type != 3) {
+    if (!dv || !dv->isInt()) {
       out.status = DecodedPoiChunk::Status::Corrupt;
       out.detail = "poi chunk missing integer DataVersion";
       return out;
     }
-    out.dataVersion = static_cast<int>(dv->number);
+    out.dataVersion = static_cast<int>(dv->asNumber());
     if (out.dataVersion != 4786) {
       out.status = DecodedPoiChunk::Status::Unsupported;
       out.detail =
@@ -472,19 +472,19 @@ DecodedPoiChunk decodePoiChunk(std::span<const std::uint8_t> nbtBytes,
       out.status = DecodedPoiChunk::Status::Ok;
       return out;
     }
-    if (sectionsTag->type != 10) {
+    if (!sectionsTag->isCompound()) {
       out.status = DecodedPoiChunk::Status::Corrupt;
       out.detail = "poi chunk Sections is not a compound";
       return out;
     }
 
-    for (const auto &[secName, secTag] : sectionsTag->compound) {
+    for (const auto &[secName, secTag] : sectionsTag->asCompound()) {
       int secY = 0;
       if (!parseSignedIntStrict(secName, secY))
         continue;
       if (secY < minSectionY || secY > maxSectionYInclusive)
         continue;
-      if (secTag.type != 10) {
+      if (!secTag.isCompound()) {
         out.status = DecodedPoiChunk::Status::Corrupt;
         out.detail = "poi section entry is not a compound";
         return out;
@@ -493,54 +493,56 @@ DecodedPoiChunk decodePoiChunk(std::span<const std::uint8_t> nbtBytes,
       DecodedPoiSection decodedSec;
       decodedSec.sectionY = secY;
       if (const nbt::Tag *validTag = secTag.get("Valid")) {
-        if (validTag->type != 1) {
+        if (!validTag->isByte()) {
           out.status = DecodedPoiChunk::Status::Corrupt;
           out.detail = "poi section Valid tag is not a byte";
           return out;
         }
-        decodedSec.valid = validTag->number != 0;
+        decodedSec.valid = validTag->asNumber() != 0;
       }
 
       const nbt::Tag *recordsTag = secTag.get("Records");
-      if (!recordsTag || recordsTag->type != 9) {
+      if (!recordsTag || !recordsTag->isList()) {
         out.status = DecodedPoiChunk::Status::Corrupt;
         out.detail = "poi section missing Records list";
         return out;
       }
-      decodedSec.entries.reserve(recordsTag->list.size());
-      for (const nbt::Tag &recTag : recordsTag->list) {
-        if (recTag.type != 10) {
+      const auto &recordsList = recordsTag->asList();
+      decodedSec.entries.reserve(recordsList.size());
+      for (const nbt::Tag &recTag : recordsList) {
+        if (!recTag.isCompound()) {
           out.status = DecodedPoiChunk::Status::Corrupt;
           out.detail = "poi record entry is not a compound";
           return out;
         }
         const nbt::Tag *posTag = recTag.get("pos");
         const nbt::Tag *typeTag = recTag.get("type");
-        if (!posTag || posTag->type != 11 || posTag->ints.size() != 3 ||
-            !typeTag || typeTag->type != 8) {
+        if (!posTag || !posTag->isIntArray() || posTag->asInts().size() != 3 ||
+            !typeTag || !typeTag->isString()) {
           out.status = DecodedPoiChunk::Status::Corrupt;
           out.detail = "poi record malformed pos or type";
           return out;
         }
-        const PoiTypeId poiType = poiTypeFromName(typeTag->text);
+        const PoiTypeId poiType = poiTypeFromName(typeTag->asStringView());
         if (poiType == PoiTypeId::None) {
           out.status = DecodedPoiChunk::Status::Unsupported;
-          out.detail = "unsupported poi type: " + typeTag->text;
+          out.detail = "unsupported poi type: " + typeTag->asString();
           return out;
         }
         int freeTickets = 0;
         if (const nbt::Tag *ftTag = recTag.get("free_tickets")) {
-          if (ftTag->type != 3) {
+          if (!ftTag->isInt()) {
             out.status = DecodedPoiChunk::Status::Corrupt;
             out.detail = "poi record free_tickets is not an integer";
             return out;
           }
-          freeTickets = static_cast<int>(ftTag->number);
+          freeTickets = static_cast<int>(ftTag->asNumber());
         }
         freeTickets = std::clamp(freeTickets, 0, 63);
-        const int x = posTag->ints[0];
-        const int y = posTag->ints[1];
-        const int z = posTag->ints[2];
+        const auto &posInts = posTag->asInts();
+        const int x = posInts[0];
+        const int y = posInts[1];
+        const int z = posInts[2];
         const std::uint16_t localPos = static_cast<std::uint16_t>(
             ((y & 15) << 8) | ((z & 15) << 4) | (x & 15));
         decodedSec.entries.push_back(PackedPoiEntry::make(
@@ -560,12 +562,9 @@ DecodedPoiChunk decodePoiChunk(std::span<const std::uint8_t> nbtBytes,
 std::vector<std::uint8_t> encodePoiChunk(int chunkX, int chunkZ, int minSectionY,
                                          int sectionCount,
                                          const PoiChunkColumn &column) {
-  nbt::RootTag root;
-  root.name = "";
-  root.value.type = 10;
+  nbt::RootTag root{"", nbt::Tag::makeCompound()};
 
-  nbt::Tag sectionsTag;
-  sectionsTag.type = 10;
+  nbt::Tag sectionsTag = nbt::Tag::makeCompound();
   for (int si = 0; si < sectionCount && si < static_cast<int>(kPoiSectionCapacity);
        ++si) {
     const PoiSection *section = column.sections[si].get();
@@ -576,64 +575,30 @@ std::vector<std::uint8_t> encodePoiChunk(int chunkX, int chunkZ, int minSectionY
     const int secY = minSectionY + si;
     const int baseY = secY * 16;
 
-    nbt::Tag secTag;
-    secTag.type = 10;
+    nbt::Tag secTag = nbt::Tag::makeCompound();
+    secTag.put("Valid", nbt::Tag::makeByte(section->valid ? 1 : 0));
 
-    nbt::Tag validTag;
-    validTag.type = 1;
-    validTag.number = section->valid ? 1 : 0;
-    secTag.compound["Valid"] = std::move(validTag);
-    secTag.compoundOrder.push_back("Valid");
-
-    nbt::Tag recordsTag;
-    recordsTag.type = 9;
-    recordsTag.listElementType = 10;
-    recordsTag.list.reserve(section->entries.size());
+    nbt::Tag recordsTag = nbt::Tag::makeList(10);
+    auto &recordsList = recordsTag.asList();
+    recordsList.reserve(section->entries.size());
     for (PackedPoiEntry entry : section->entries) {
       const std::uint16_t lp = entry.localPos();
       const int wx = chunkX * 16 + static_cast<int>(lp & 15u);
       const int wy = baseY + static_cast<int>((lp >> 8) & 15u);
       const int wz = chunkZ * 16 + static_cast<int>((lp >> 4) & 15u);
 
-      nbt::Tag rec;
-      rec.type = 10;
-
-      nbt::Tag pos;
-      pos.type = 11;
-      pos.ints = {wx, wy, wz};
-      rec.compound["pos"] = std::move(pos);
-      rec.compoundOrder.push_back("pos");
-
-      nbt::Tag type;
-      type.type = 8;
-      type.text = std::string(poiTypeSpec(entry.type()).name);
-      rec.compound["type"] = std::move(type);
-      rec.compoundOrder.push_back("type");
-
-      nbt::Tag ft;
-      ft.type = 3;
-      ft.number = entry.freeTickets();
-      rec.compound["free_tickets"] = std::move(ft);
-      rec.compoundOrder.push_back("free_tickets");
-
-      recordsTag.list.push_back(std::move(rec));
+      nbt::Tag rec = nbt::Tag::makeCompound();
+      rec.put("pos", nbt::Tag::makeIntArray({wx, wy, wz}));
+      rec.put("type", nbt::Tag::makeString(poiTypeSpec(entry.type()).name));
+      rec.put("free_tickets", nbt::Tag::makeInt(entry.freeTickets()));
+      recordsList.push_back(std::move(rec));
     }
-    secTag.compound["Records"] = std::move(recordsTag);
-    secTag.compoundOrder.push_back("Records");
-
-    const std::string key = std::to_string(secY);
-    sectionsTag.compound[key] = std::move(secTag);
-    sectionsTag.compoundOrder.push_back(key);
+    secTag.put("Records", std::move(recordsTag));
+    sectionsTag.put(std::to_string(secY), std::move(secTag));
   }
 
-  nbt::Tag dv;
-  dv.type = 3;
-  dv.number = 4786;
-
-  root.value.compound["Sections"] = std::move(sectionsTag);
-  root.value.compoundOrder.push_back("Sections");
-  root.value.compound["DataVersion"] = std::move(dv);
-  root.value.compoundOrder.push_back("DataVersion");
+  root.value.put("Sections", std::move(sectionsTag));
+  root.value.put("DataVersion", nbt::Tag::makeInt(4786));
   return nbt::writeRoot(root);
 }
 

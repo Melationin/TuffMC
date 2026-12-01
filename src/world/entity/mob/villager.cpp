@@ -233,12 +233,11 @@ void AbstractVillager::addAdditionalSaveData(nbt::Tag &compound) const {
   if (!offers_.offers.empty()) {
     entity_nbt::addTag(compound, "Offers", offers_.save());
   }
-  nbt::Tag invList;
-  invList.type = 9;
-  invList.listElementType = 10;
+  nbt::Tag invList = nbt::Tag::makeList(10);
+  auto &invItems = invList.asList();
   for (const ItemStack &slot : inventory_) {
     if (!slot.empty())
-      invList.list.push_back(encodeItemStackNbt(slot, true));
+      invItems.push_back(encodeItemStackNbt(slot, true));
   }
   entity_nbt::addTag(compound, "Inventory", std::move(invList));
 }
@@ -251,8 +250,8 @@ void AbstractVillager::readAdditionalSaveData(const nbt::Tag &compound) {
   }
   clearInventory();
   if (const nbt::Tag *inv = entity_nbt::field(compound, "Inventory")) {
-    if (inv->type == 9) {
-      for (const nbt::Tag &entry : inv->list) {
+    if (inv->isList()) {
+      for (const nbt::Tag &entry : inv->asList()) {
         if (auto decoded = decodeItemStackNbt(entry)) {
           (void)addToInventory(std::move(*decoded));
         } else {
@@ -1182,8 +1181,7 @@ bool Villager::isAllowedAdditionalSaveField(std::string_view name) const {
 void Villager::addAdditionalSaveData(nbt::Tag &compound) const {
   AbstractVillager::addAdditionalSaveData(compound);
   const VillagerDataValue data = getVillagerData();
-  nbt::Tag vdata;
-  vdata.type = 10;
+  nbt::Tag vdata = nbt::Tag::makeCompound();
   entity_nbt::addTag(
       vdata, "type",
       entity_nbt::strTag(std::string(
@@ -1220,18 +1218,18 @@ void Villager::addAdditionalSaveData(nbt::Tag &compound) const {
 
 void Villager::readAdditionalSaveData(const nbt::Tag &compound) {
   if (const nbt::Tag *vdata = entity_nbt::field(compound, "VillagerData");
-      vdata && vdata->type == 10) {
+      vdata && vdata->isCompound()) {
     VillagerDataValue parsed{static_cast<int>(VillagerTypeId::Plains),
                              static_cast<int>(VillagerProfessionId::None), 1};
     if (const nbt::Tag *typeTag = entity_nbt::field(*vdata, "type");
-        typeTag && typeTag->type == 8) {
-      if (const auto t = villagerTypeFromName(typeTag->text)) {
+        typeTag && typeTag->isString()) {
+      if (const auto t = villagerTypeFromName(typeTag->asStringView())) {
         parsed.type = static_cast<int>(*t);
       }
     }
     if (const nbt::Tag *profTag = entity_nbt::field(*vdata, "profession");
-        profTag && profTag->type == 8) {
-      if (const auto p = villagerProfessionFromName(profTag->text)) {
+        profTag && profTag->isString()) {
+      if (const auto p = villagerProfessionFromName(profTag->asStringView())) {
         parsed.profession = static_cast<int>(*p);
       }
     }
@@ -1488,8 +1486,7 @@ bool ZombieVillager::isAllowedAdditionalSaveField(std::string_view name) const {
 void ZombieVillager::addAdditionalSaveData(nbt::Tag &compound) const {
   Zombie::addAdditionalSaveData(compound);
   const VillagerDataValue data = getVillagerData();
-  nbt::Tag vdata;
-  vdata.type = 10;
+  nbt::Tag vdata = nbt::Tag::makeCompound();
   entity_nbt::addTag(
       vdata, "type",
       entity_nbt::strTag(std::string(
@@ -1527,18 +1524,18 @@ void ZombieVillager::addAdditionalSaveData(nbt::Tag &compound) const {
 
 void ZombieVillager::readAdditionalSaveData(const nbt::Tag &compound) {
   if (const nbt::Tag *vdata = entity_nbt::field(compound, "VillagerData");
-      vdata && vdata->type == 10) {
+      vdata && vdata->isCompound()) {
     VillagerDataValue parsed{static_cast<int>(VillagerTypeId::Plains),
                              static_cast<int>(VillagerProfessionId::None), 1};
     if (const nbt::Tag *typeTag = entity_nbt::field(*vdata, "type");
-        typeTag && typeTag->type == 8) {
-      if (const auto t = villagerTypeFromName(typeTag->text)) {
+        typeTag && typeTag->isString()) {
+      if (const auto t = villagerTypeFromName(typeTag->asStringView())) {
         parsed.type = static_cast<int>(*t);
       }
     }
     if (const nbt::Tag *profTag = entity_nbt::field(*vdata, "profession");
-        profTag && profTag->type == 8) {
-      if (const auto p = villagerProfessionFromName(profTag->text)) {
+        profTag && profTag->isString()) {
+      if (const auto p = villagerProfessionFromName(profTag->asStringView())) {
         parsed.profession = static_cast<int>(*p);
       }
     }
@@ -1569,9 +1566,9 @@ void ZombieVillager::readAdditionalSaveData(const nbt::Tag &compound) {
     villagerConversionTime_ = convTime;
     entityData_.set(kDataConvertingId, true);
     if (const nbt::Tag *cp = entity_nbt::field(compound, "ConversionPlayer");
-        cp && cp->type == 11 && cp->ints.size() == 4) {
-      conversionStarter_ =
-          EntityUuid{cp->ints[0], cp->ints[1], cp->ints[2], cp->ints[3]};
+        cp && cp->isIntArray() && cp->asInts().size() == 4) {
+      const auto &ints = cp->asInts();
+      conversionStarter_ = EntityUuid{ints[0], ints[1], ints[2], ints[3]};
     } else {
       conversionStarter_.reset();
     }

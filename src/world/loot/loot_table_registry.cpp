@@ -1286,55 +1286,38 @@ bool parseEnchantOptions(const picojson::object &obj, LootFunctionNode &out,
 }
 
 nbt::Tag jsonToNbtTag(const picojson::value &v) {
-  if (v.is<bool>()) {
-    nbt::Tag t;
-    t.type = 1;
-    t.number = v.get<bool>() ? 1 : 0;
-    return t;
-  }
+  if (v.is<bool>())
+    return nbt::Tag::makeByte(v.get<bool>() ? 1 : 0);
   if (v.is<double>()) {
     const double d = v.get<double>();
-    nbt::Tag t;
     if (std::floor(d) == d &&
         d >= static_cast<double>(std::numeric_limits<std::int32_t>::min()) &&
         d <= static_cast<double>(std::numeric_limits<std::int32_t>::max())) {
-      t.type = 3;
-      t.number = static_cast<std::int64_t>(d);
-    } else {
-      t.type = 6;
-      t.real = d;
+      return nbt::Tag::makeInt(static_cast<std::int32_t>(d));
     }
-    return t;
+    return nbt::Tag::makeDouble(d);
   }
-  if (v.is<std::string>()) {
-    nbt::Tag t;
-    t.type = 8;
-    t.text = v.get<std::string>();
-    return t;
-  }
+  if (v.is<std::string>())
+    return nbt::Tag::makeString(v.get<std::string>());
   if (v.is<picojson::array>()) {
-    nbt::Tag t;
-    t.type = 9;
-    for (const auto &elem : v.get<picojson::array>())
-      t.list.push_back(jsonToNbtTag(elem));
-    if (!t.list.empty())
-      t.listElementType = t.list.front().type;
-    return t;
+    std::vector<nbt::Tag> items;
+    const auto &arr = v.get<picojson::array>();
+    items.reserve(arr.size());
+    for (const auto &elem : arr)
+      items.push_back(jsonToNbtTag(elem));
+    const std::uint8_t elemType = items.empty() ? 0 : items.front().type();
+    return nbt::Tag::makeList(elemType, std::move(items));
   }
   if (v.is<picojson::object>()) {
-    nbt::Tag t;
-    t.type = 10;
+    nbt::Tag t = nbt::Tag::makeCompound();
     for (const auto &[k, val] : v.get<picojson::object>()) {
       if (val.is<picojson::null>())
         continue;
-      t.compoundOrder.push_back(k);
-      t.compound.emplace(k, jsonToNbtTag(val));
+      t.put(k, jsonToNbtTag(val));
     }
     return t;
   }
-  nbt::Tag empty;
-  empty.type = 10;
-  return empty;
+  return nbt::Tag::makeCompound();
 }
 
 bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,

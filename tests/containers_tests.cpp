@@ -422,72 +422,58 @@ void testStorageNbtImport() {
       Blocks::CHEST.defaultState().with("facing", "north");
 
   auto makeInt = [](std::int64_t v) {
-    nbt::Tag t;
-    t.type = 3;
-    t.number = v;
-    return t;
+    return nbt::Tag::makeInt(static_cast<std::int32_t>(v));
   };
   auto makeByte = [](std::int64_t v) {
-    nbt::Tag t;
-    t.type = 1;
-    t.number = v;
-    return t;
+    return nbt::Tag::makeByte(static_cast<std::int8_t>(v));
   };
   auto makeStr = [](std::string s) {
-    nbt::Tag t;
-    t.type = 8;
-    t.text = std::move(s);
-    return t;
+    return nbt::Tag::makeString(s);
   };
   auto makeItem = [&](int slot, const std::string &id, int count) {
-    nbt::Tag item;
-    item.type = 10;
-    item.compound["Slot"] = makeByte(slot);
-    item.compound["id"] = makeStr(id);
-    item.compound["count"] = makeInt(count);
+    nbt::Tag item = nbt::Tag::makeCompound();
+    item.put("Slot", makeByte(slot));
+    item.put("id", makeStr(id));
+    item.put("count", makeInt(count));
     return item;
   };
 
-  nbt::Tag hopperBe;
-  hopperBe.type = 10;
-  hopperBe.compound["id"] = makeStr("minecraft:hopper");
-  hopperBe.compound["x"] = makeInt(4);
-  hopperBe.compound["y"] = makeInt(64);
-  hopperBe.compound["z"] = makeInt(5);
-  hopperBe.compound["TransferCooldown"] = makeInt(5);
-  hopperBe.compound["Items"].type = 9;
-  hopperBe.compound["Items"].list.push_back(
-      makeItem(0, "minecraft:redstone", 3));
+  nbt::Tag hopperBe = nbt::Tag::makeCompound();
+  hopperBe.put("id", makeStr("minecraft:hopper"));
+  hopperBe.put("x", makeInt(4));
+  hopperBe.put("y", makeInt(64));
+  hopperBe.put("z", makeInt(5));
+  hopperBe.put("TransferCooldown", makeInt(5));
+  nbt::Tag items = nbt::Tag::makeList(10);
+  items.asList().push_back(makeItem(0, "minecraft:redstone", 3));
+  hopperBe.put("Items", std::move(items));
   loaded.blockEntities.push_back(std::move(hopperBe));
 
   loaded.blocks[{4, 65, 4}] = Blocks::CHEST.defaultState();
-  nbt::Tag chestBe;
-  chestBe.type = 10;
-  chestBe.compound["id"] = makeStr("minecraft:chest");
-  chestBe.compound["x"] = makeInt(4);
-  chestBe.compound["y"] = makeInt(65);
-  chestBe.compound["z"] = makeInt(4);
-  chestBe.compound["CustomName"] = makeStr("\"Import Chest\"");
+  nbt::Tag chestBe = nbt::Tag::makeCompound();
+  chestBe.put("id", makeStr("minecraft:chest"));
+  chestBe.put("x", makeInt(4));
+  chestBe.put("y", makeInt(65));
+  chestBe.put("z", makeInt(4));
+  chestBe.put("CustomName", makeStr("\"Import Chest\""));
   loaded.blockEntities.push_back(std::move(chestBe));
 
   loaded.blocks[{6, 64, 5}] = Blocks::COMPARATOR.defaultState();
-  nbt::Tag compBe;
-  compBe.type = 10;
-  compBe.compound["id"] = makeStr("minecraft:comparator");
-  compBe.compound["x"] = makeInt(6);
-  compBe.compound["y"] = makeInt(64);
-  compBe.compound["z"] = makeInt(5);
-  compBe.compound["OutputSignal"] = makeInt(12);
+  nbt::Tag compBe = nbt::Tag::makeCompound();
+  compBe.put("id", makeStr("minecraft:comparator"));
+  compBe.put("x", makeInt(6));
+  compBe.put("y", makeInt(64));
+  compBe.put("z", makeInt(5));
+  compBe.put("OutputSignal", makeInt(12));
   loaded.blockEntities.push_back(std::move(compBe));
 
   loaded.blocks[{7, 64, 5}] = Blocks::OAK_SIGN.defaultState();
-  nbt::Tag signBe;
-  signBe.type = 10;
-  signBe.compound["id"] = makeStr("minecraft:sign");
-  signBe.compound["x"] = makeInt(7);
-  signBe.compound["y"] = makeInt(64);
-  signBe.compound["z"] = makeInt(5);
-  signBe.compound["is_waxed"] = makeByte(1);
+  nbt::Tag signBe = nbt::Tag::makeCompound();
+  signBe.put("id", makeStr("minecraft:sign"));
+  signBe.put("x", makeInt(7));
+  signBe.put("y", makeInt(64));
+  signBe.put("z", makeInt(5));
+  signBe.put("is_waxed", makeByte(1));
   loaded.blockEntities.push_back(std::move(signBe));
 
   World w;
@@ -502,7 +488,8 @@ void testStorageNbtImport() {
   auto impSign = w.getBlockEntity<SignBlockEntity>({7, 64, 5});
   assert(impChest && impHopper && outChest && impComp && impSign);
   assert(impChest->extraNbt && impChest->extraNbt->get("CustomName") &&
-         impChest->extraNbt->get("CustomName")->text == "\"Import Chest\"");
+         impChest->extraNbt->get("CustomName")->asStringView() ==
+             "\"Import Chest\"");
   assert(impComp->outputSignal == 12);
   assert(impSign->type == BlockEntityType::Sign);
   assert(impSign->isWaxed);
@@ -549,11 +536,7 @@ void testUnifiedBlockEntitySkeleton() {
   // 2. NBT save/load round-trips + extraNbt & UnknownBlockEntity preservation.
   chest->setItem(3, itemStack("minecraft:redstone", 12));
   nbt::Tag chestTag = saveBlockEntityWithId(*chest);
-  nbt::Tag customName;
-  customName.type = 8;
-  customName.text = "\"My Chest\"";
-  chestTag.compoundOrder.push_back("CustomName");
-  chestTag.compound.emplace("CustomName", customName);
+  chestTag.put("CustomName", nbt::Tag::makeString("\"My Chest\""));
   auto loadedChestBe =
       loadBlockEntityFromNbt(chestTag, Blocks::CHEST.defaultState());
   auto loadedChest = blockEntityCast<ChestBlockEntity>(loadedChestBe);
@@ -564,7 +547,7 @@ void testUnifiedBlockEntitySkeleton() {
   assert(loadedChest->extraNbt != nullptr);
   nbt::Tag reSavedChest = saveBlockEntityWithId(*loadedChest);
   assert(reSavedChest.get("CustomName") != nullptr &&
-         reSavedChest.get("CustomName")->text == "\"My Chest\"");
+         reSavedChest.get("CustomName")->asStringView() == "\"My Chest\"");
 
   hopper->cooldownTime = 6;
   hopper->setItem(1, itemStack("minecraft:stone", 4));
@@ -576,7 +559,7 @@ void testUnifiedBlockEntitySkeleton() {
   auto piston = std::make_shared<PistonMovingBlockEntity>(
       Pos{3, 64, 4}, Blocks::STONE.defaultState(), Direction::North, true,
       false, 0.5f, 0.0f);
-  nbt::Tag pistonUpdateTag;
+  nbt::Tag pistonUpdateTag = nbt::Tag::makeCompound();
   assert(blockEntityTypeDesc(BlockEntityType::Piston)
              .buildUpdateTag(*piston, pistonUpdateTag));
   assert(pistonUpdateTag.get("progress") != nullptr);
@@ -588,7 +571,7 @@ void testUnifiedBlockEntitySkeleton() {
 
   auto comp = std::make_shared<ComparatorBlockEntity>(
       Pos{5, 64, 6}, Blocks::COMPARATOR.defaultState(), 11);
-  nbt::Tag dummyUpdate;
+  nbt::Tag dummyUpdate = nbt::Tag::makeCompound();
   assert(!blockEntityTypeDesc(BlockEntityType::Comparator)
               .buildUpdateTag(*comp, dummyUpdate));
   auto loadedComp = blockEntityCast<ComparatorBlockEntity>(
@@ -596,19 +579,12 @@ void testUnifiedBlockEntitySkeleton() {
                              Blocks::COMPARATOR.defaultState()));
   assert(loadedComp != nullptr && loadedComp->outputSignal == 11);
 
-  nbt::Tag signTag;
-  signTag.type = 10;
-  signTag.compoundOrder = {"id", "x", "y", "z", "is_waxed"};
-  signTag.compound["id"].type = 8;
-  signTag.compound["id"].text = "minecraft:sign";
-  signTag.compound["x"].type = 3;
-  signTag.compound["x"].number = 7;
-  signTag.compound["y"].type = 3;
-  signTag.compound["y"].number = 64;
-  signTag.compound["z"].type = 3;
-  signTag.compound["z"].number = 8;
-  signTag.compound["is_waxed"].type = 1;
-  signTag.compound["is_waxed"].number = 1;
+  nbt::Tag signTag = nbt::Tag::makeCompound();
+  signTag.put("id", nbt::Tag::makeString("minecraft:sign"));
+  signTag.put("x", nbt::Tag::makeInt(7));
+  signTag.put("y", nbt::Tag::makeInt(64));
+  signTag.put("z", nbt::Tag::makeInt(8));
+  signTag.put("is_waxed", nbt::Tag::makeByte(1));
   auto loadedSign =
       loadBlockEntityFromNbt(signTag, Blocks::STONE.defaultState());
   auto signBe = blockEntityCast<SignBlockEntity>(loadedSign);
@@ -616,12 +592,12 @@ void testUnifiedBlockEntitySkeleton() {
   assert(signBe->isWaxed);
   nbt::Tag reSavedSign = saveBlockEntityWithId(*signBe);
   assert(reSavedSign.get("is_waxed") != nullptr &&
-         reSavedSign.get("is_waxed")->number == 1);
+         reSavedSign.get("is_waxed")->asNumber() == 1);
   // 缺省 `front_text` 时用 `new SignText()` 兜底：4 行空文本 + black + 不发光。
   assert(signBe->frontText.present);
   assert(!signBe->frontText.hasMessage());
   assert(reSavedSign.get("front_text") != nullptr);
-  assert(reSavedSign.get("front_text")->get("messages")->list.size() == 4);
+  assert(reSavedSign.get("front_text")->get("messages")->asList().size() == 4);
 
   // 3. WorldChunk::blockEntities lifecycle, flags & 512, forEach, and generic tickers.
   World w;
@@ -1220,9 +1196,10 @@ void testContainerLootTableLazyUnpackAndPersistence() {
   // Unopened save preserves LootTable + LootTableSeed and omits Items.
   const nbt::Tag unopenedTag = saveBlockEntityWithId(*chest);
   assert(unopenedTag.get("LootTable") != nullptr &&
-         unopenedTag.get("LootTable")->text == "minecraft:chests/simple_dungeon");
+         unopenedTag.get("LootTable")->asStringView() ==
+             "minecraft:chests/simple_dungeon");
   assert(unopenedTag.get("LootTableSeed") != nullptr &&
-         unopenedTag.get("LootTableSeed")->number == 12345LL);
+         unopenedTag.get("LootTableSeed")->asNumber() == 12345LL);
   assert(unopenedTag.get("Items") == nullptr);
 
   // Reloading does not populate items prematurely.

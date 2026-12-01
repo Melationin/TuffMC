@@ -843,13 +843,13 @@ void testParallelNbtEncodeSafety(const WorldgenRegistries &reg) {
     for (CompletedResidency &item : drained) {
       assert(item.ok);
       assert(item.proto != nullptr);
-      assert(item.root.value.type != 0);
+      assert(item.root.value.type() != 0);
       const auto *statusTag = item.root.value.get("Status");
-      assert(statusTag != nullptr && statusTag->text == "minecraft:full");
+      assert(statusTag != nullptr && statusTag->asStringView() == "minecraft:full");
       const auto *xTag = item.root.value.get("xPos");
       const auto *zTag = item.root.value.get("zPos");
-      assert(xTag != nullptr && xTag->number == item.pos.x);
-      assert(zTag != nullptr && zTag->number == item.pos.z);
+      assert(xTag != nullptr && xTag->asNumber() == item.pos.x);
+      assert(zTag != nullptr && zTag->asNumber() == item.pos.z);
 
       std::string err;
       assert(terrain::validateChunkRootForSave(item.root, err, true));

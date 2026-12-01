@@ -139,7 +139,7 @@ void testSmallAndLargeFireballs() {
     rtSrc->setItem(itemStack("minecraft:blaze_powder", 1));
     std::string err;
     const nbt::Tag tag = entity_codec::encodeEntityNbt(*rtSrc, err);
-    N1_CHECK(err.empty() && tag.type == 10);
+    N1_CHECK(err.empty() && tag.type() == 10);
     const auto decoded = entity_codec::decodeEntityNbt(world, tag);
     N1_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
     auto *rtDst = dynamic_cast<SmallFireball *>(decoded.entity.get());
@@ -203,7 +203,7 @@ void testSmallAndLargeFireballs() {
     rtSrc->setAccelerationPower(0.15);
     std::string err;
     const nbt::Tag tag = entity_codec::encodeEntityNbt(*rtSrc, err);
-    N1_CHECK(err.empty() && tag.type == 10);
+    N1_CHECK(err.empty() && tag.type() == 10);
     const auto decoded = entity_codec::decodeEntityNbt(world, tag);
     N1_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
     auto *rtDst = dynamic_cast<LargeFireball *>(decoded.entity.get());
@@ -385,7 +385,7 @@ void testGhastBehavior() {
   rtSrc->setExplosionPower(3);
   std::string err;
   const nbt::Tag tag = entity_codec::encodeEntityNbt(*rtSrc, err);
-  N1_CHECK(err.empty() && tag.type == 10);
+  N1_CHECK(err.empty() && tag.type() == 10);
   const auto decoded = entity_codec::decodeEntityNbt(world, tag);
   N1_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
   auto *rtDst = dynamic_cast<Ghast *>(decoded.entity.get());
@@ -490,7 +490,7 @@ void testZombifiedPiglinBehavior() {
   zp1->uuid = generateEntityUuid();
   std::string err;
   const nbt::Tag tag = entity_codec::encodeEntityNbt(*zp1, err);
-  N1_CHECK(err.empty() && tag.type == 10);
+  N1_CHECK(err.empty() && tag.type() == 10);
   const auto decoded = entity_codec::decodeEntityNbt(world, tag);
   N1_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
   auto *rtZp = dynamic_cast<ZombifiedPiglin *>(decoded.entity.get());
@@ -709,7 +709,7 @@ void testHoglinBehavior() {
     hog->setCannotBeHunted(true);
     std::string err;
     const nbt::Tag tag = entity_codec::encodeEntityNbt(*hog, err);
-    N1_CHECK(err.empty() && tag.type == 10);
+    N1_CHECK(err.empty() && tag.type() == 10);
     const auto decoded = entity_codec::decodeEntityNbt(ow, tag);
     N1_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
     auto *rtHog = dynamic_cast<Hoglin *>(decoded.entity.get());

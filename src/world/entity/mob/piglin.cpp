@@ -520,12 +520,11 @@ void Piglin::addAdditionalSaveData(nbt::Tag &compound) const {
                      entity_nbt::intTag(1, isBaby() ? 1 : 0));
   entity_nbt::addTag(compound, "CannotHunt",
                      entity_nbt::intTag(1, cannotHunt_ ? 1 : 0));
-  nbt::Tag invList;
-  invList.type = 9;
-  invList.listElementType = 10;
+  nbt::Tag invList = nbt::Tag::makeList(10);
+  auto &invItems = invList.asList();
   for (const ItemStack &slot : inventory_) {
     if (!slot.empty())
-      invList.list.push_back(encodeItemStackNbt(slot, true));
+      invItems.push_back(encodeItemStackNbt(slot, true));
   }
   entity_nbt::addTag(compound, "Inventory", std::move(invList));
 }
@@ -537,8 +536,8 @@ void Piglin::readAdditionalSaveData(const nbt::Tag &compound) {
     cannotHunt_ = (*hunt != 0);
   std::fill(inventory_.begin(), inventory_.end(), ItemStack{});
   if (const nbt::Tag *inv = entity_nbt::field(compound, "Inventory")) {
-    if (inv->type == 9) {
-      for (const nbt::Tag &entry : inv->list) {
+    if (inv->isList()) {
+      for (const nbt::Tag &entry : inv->asList()) {
         if (auto decoded = decodeItemStackNbt(entry)) {
           (void)addToInventory(std::move(*decoded));
         } else {

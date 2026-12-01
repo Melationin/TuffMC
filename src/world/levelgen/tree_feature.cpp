@@ -1273,34 +1273,22 @@ template <typename T> void javaUtilShuffle(std::vector<T> &vec, RandomSource &rn
   }
 }
 
-nbt::Tag makeIntTag(std::int32_t v) {
-  nbt::Tag t;
-  t.type = 3;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeIntTag(std::int32_t v) { return nbt::Tag::makeInt(v); }
 
-nbt::Tag makeStringTag(std::string s) {
-  nbt::Tag t;
-  t.type = 8;
-  t.text = std::move(s);
-  return t;
-}
+nbt::Tag makeStringTag(std::string s) { return nbt::Tag::makeString(s); }
 
 void putCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.type = 10;
-  compound.compoundOrder.push_back(key);
-  compound.compound.emplace(std::move(key), std::move(value));
+  if (!compound.isCompound())
+    compound = nbt::Tag::makeCompound();
+  compound.put(std::move(key), std::move(value));
 }
 
 // Matches `BeehiveBlockEntity.Occupant.create(ticksInHive)` (`min_ticks_in_hive = 600`).
 nbt::Tag makeBeeOccupantTag(std::int32_t ticksInHive) {
-  nbt::Tag entityData;
-  entityData.type = 10;
+  nbt::Tag entityData = nbt::Tag::makeCompound();
   putCompoundField(entityData, "id", makeStringTag("minecraft:bee"));
 
-  nbt::Tag occupant;
-  occupant.type = 10;
+  nbt::Tag occupant = nbt::Tag::makeCompound();
   putCompoundField(occupant, "entity_data", std::move(entityData));
   putCompoundField(occupant, "ticks_in_hive", makeIntTag(ticksInHive));
   putCompoundField(occupant, "min_ticks_in_hive", makeIntTag(600));
@@ -1380,13 +1368,9 @@ void runTreeDecorators(
             for (int c = 0; c < numBees; ++c)
               occupants.push_back(makeBeeOccupantTag(rng.nextInt(599)));
             if (WorldGenRegion *wgr = region.asWorldGenRegion()) {
-              nbt::Tag beesList;
-              beesList.type = 9;
-              beesList.listElementType = 10;
-              beesList.list = std::move(occupants);
+              nbt::Tag beesList = nbt::Tag::makeList(10, std::move(occupants));
 
-              nbt::Tag hiveTag;
-              hiveTag.type = 10;
+              nbt::Tag hiveTag = nbt::Tag::makeCompound();
               putCompoundField(hiveTag, "id",
                                makeStringTag("minecraft:beehive"));
               putCompoundField(hiveTag, "x", makeIntTag(cand.x));

@@ -218,7 +218,7 @@ void testFishSchoolingFlopSuffocationAndNbt() {
     O2_CHECK(!cod->removeWhenFarAway(10000.0));
     std::string err;
     nbt::Tag codTag = entity_codec::encodeEntityNbt(*cod, err);
-    O2_CHECK(err.empty() && codTag.type == 10);
+    O2_CHECK(err.empty() && codTag.type() == 10);
     auto codDecoded = entity_codec::decodeEntityNbt(world, codTag);
     O2_CHECK(codDecoded.status == entity_codec::DecodeStatus::Ok);
     auto *codRestored = dynamic_cast<Cod *>(codDecoded.entity.get());
@@ -237,9 +237,9 @@ void testFishSchoolingFlopSuffocationAndNbt() {
              smallSalmon->dimensions().width);
 
     nbt::Tag salTag = entity_codec::encodeEntityNbt(*largeSalmon, err);
-    O2_CHECK(err.empty() && salTag.type == 10);
+    O2_CHECK(err.empty() && salTag.type() == 10);
     O2_CHECK(salTag.get("type") != nullptr &&
-             salTag.get("type")->text == "large");
+             salTag.get("type")->asStringView() == "large");
     auto salDecoded = entity_codec::decodeEntityNbt(world, salTag);
     O2_CHECK(salDecoded.status == entity_codec::DecodeStatus::Ok);
     auto *salRestored = dynamic_cast<Salmon *>(salDecoded.entity.get());
@@ -251,7 +251,7 @@ void testFishSchoolingFlopSuffocationAndNbt() {
     constexpr int kTestVariant = 0x03050101;
     trop->setPackedVariant(kTestVariant);
     nbt::Tag tropTag = entity_codec::encodeEntityNbt(*trop, err);
-    O2_CHECK(err.empty() && tropTag.type == 10);
+    O2_CHECK(err.empty() && tropTag.type() == 10);
     auto tropDecoded = entity_codec::decodeEntityNbt(world, tropTag);
     O2_CHECK(tropDecoded.status == entity_codec::DecodeStatus::Ok);
     auto *tropRestored = dynamic_cast<TropicalFish *>(tropDecoded.entity.get());
@@ -321,7 +321,7 @@ void testPufferfishPuffScalePoisonAndNbt() {
   puff->setPuffState(Pufferfish::kStateFull);
   std::string err;
   nbt::Tag tag = entity_codec::encodeEntityNbt(*puff, err);
-  O2_CHECK(err.empty() && tag.type == 10);
+  O2_CHECK(err.empty() && tag.type() == 10);
   auto decoded = entity_codec::decodeEntityNbt(world, tag);
   O2_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
   auto *restored = dynamic_cast<Pufferfish *>(decoded.entity.get());
@@ -388,7 +388,7 @@ void testSquidAndGlowSquid() {
 
   std::string err;
   nbt::Tag glowTag = entity_codec::encodeEntityNbt(*glow, err);
-  O2_CHECK(err.empty() && glowTag.type == 10);
+  O2_CHECK(err.empty() && glowTag.isCompound());
   auto decoded = entity_codec::decodeEntityNbt(world, glowTag);
   O2_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
   auto *glowRestored = dynamic_cast<GlowSquid *>(decoded.entity.get());
@@ -655,7 +655,7 @@ void testPhantomPhasesSunburnAndNbt() {
     phantom->setPhantomSize(5);
     std::string err;
     nbt::Tag tag = entity_codec::encodeEntityNbt(*phantom, err);
-    O2_CHECK(err.empty() && tag.type == 10);
+    O2_CHECK(err.empty() && tag.type() == 10);
     auto decoded = entity_codec::decodeEntityNbt(world, tag);
     O2_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
     auto *restored = dynamic_cast<Phantom *>(decoded.entity.get());
@@ -890,7 +890,7 @@ void testWitchAndThrownPotion() {
     savePotion->setPos({1.5, 70.0, 2.5});
     std::string err;
     nbt::Tag tag = entity_codec::encodeEntityNbt(*savePotion, err);
-    O2_CHECK(err.empty() && tag.type == 10);
+    O2_CHECK(err.empty() && tag.type() == 10);
     auto decoded = entity_codec::decodeEntityNbt(world, tag);
     O2_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
     auto *restored = dynamic_cast<ThrownPotion *>(decoded.entity.get());

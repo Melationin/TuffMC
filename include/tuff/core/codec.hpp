@@ -106,65 +106,44 @@ inline CodecResult<T> decodeNbt(const nbt::Tag &tag) {
 
 namespace tuff::nbt_util {
 
-/// 向 Compound 标签写入字段并维护 `compoundOrder`（若键已存在则原地覆盖，不重复追加顺序项）。
+/// 向 Compound 标签写入字段（若键已存在则原地覆盖并保持原键序，否则追加到末尾）。
 inline void putTag(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  auto it = compound.compound.find(key);
-  if (it != compound.compound.end()) {
-    it->second = std::move(value);
-    return;
-  }
-  compound.compoundOrder.push_back(key);
-  compound.compound.emplace(std::move(key), std::move(value));
+  compound.put(std::move(key), std::move(value));
 }
 
-inline nbt::Tag compoundTag() {
-  nbt::Tag t;
-  t.type = 10;
-  return t;
-}
+inline nbt::Tag compoundTag() { return nbt::Tag::makeCompound(); }
 
 inline nbt::Tag intTag(std::uint8_t type, std::int64_t val) {
-  nbt::Tag t;
-  t.type = type;
-  t.number = val;
-  return t;
+  return nbt::Tag::makeIntKind(type, val);
 }
 
-inline nbt::Tag byteTag(std::int8_t val) { return intTag(1, val); }
-inline nbt::Tag shortTag(std::int16_t val) { return intTag(2, val); }
-inline nbt::Tag int32Tag(std::int32_t val) { return intTag(3, val); }
-inline nbt::Tag longTag(std::int64_t val) { return intTag(4, val); }
+inline nbt::Tag byteTag(std::int8_t val) { return nbt::Tag::makeByte(val); }
+inline nbt::Tag shortTag(std::int16_t val) { return nbt::Tag::makeShort(val); }
+inline nbt::Tag int32Tag(std::int32_t val) { return nbt::Tag::makeInt(val); }
+inline nbt::Tag longTag(std::int64_t val) { return nbt::Tag::makeLong(val); }
 
 inline nbt::Tag realTag(std::uint8_t type, double val) {
-  nbt::Tag t;
-  t.type = type;
-  t.real = val;
-  return t;
+  return nbt::Tag::makeRealKind(type, val);
 }
 
-inline nbt::Tag floatTag(float val) { return realTag(5, val); }
-inline nbt::Tag doubleTag(double val) { return realTag(6, val); }
+inline nbt::Tag floatTag(float val) { return nbt::Tag::makeFloat(val); }
+inline nbt::Tag doubleTag(double val) { return nbt::Tag::makeDouble(val); }
 
-inline nbt::Tag strTag(std::string val) {
-  nbt::Tag t;
-  t.type = 8;
-  t.text = std::move(val);
-  return t;
+inline nbt::Tag strTag(std::string_view val) {
+  return nbt::Tag::makeString(val);
 }
 
-inline const nbt::Tag *getField(const nbt::Tag &compound, std::string_view key) {
-  if (compound.type != 10)
-    return nullptr;
-  auto it = compound.compound.find(std::string(key));
-  return it == compound.compound.end() ? nullptr : &it->second;
+inline const nbt::Tag *getField(const nbt::Tag &compound,
+                                std::string_view key) {
+  return compound.get(key);
 }
 
 inline std::optional<std::int64_t> getInt(const nbt::Tag &compound,
                                           std::string_view key) {
   const nbt::Tag *f = getField(compound, key);
-  if (!f || f->type < 1 || f->type > 4)
+  if (!f || !f->isInteger())
     return std::nullopt;
-  return f->number;
+  return f->asNumber();
 }
 
 inline std::optional<double> getReal(const nbt::Tag &compound,
@@ -172,19 +151,19 @@ inline std::optional<double> getReal(const nbt::Tag &compound,
   const nbt::Tag *f = getField(compound, key);
   if (!f)
     return std::nullopt;
-  if (f->type == 5 || f->type == 6)
-    return f->real;
-  if (f->type >= 1 && f->type <= 4)
-    return static_cast<double>(f->number);
+  if (f->isFloat() || f->isDouble())
+    return f->asReal();
+  if (f->isInteger())
+    return static_cast<double>(f->asNumber());
   return std::nullopt;
 }
 
 inline std::optional<std::string_view> getString(const nbt::Tag &compound,
                                                  std::string_view key) {
   const nbt::Tag *f = getField(compound, key);
-  if (!f || f->type != 8)
+  if (!f || !f->isString())
     return std::nullopt;
-  return std::string_view(f->text);
+  return f->asStringView();
 }
 
 inline std::optional<bool> getBool(const nbt::Tag &compound,
@@ -195,44 +174,51 @@ inline std::optional<bool> getBool(const nbt::Tag &compound,
   return *v != 0;
 }
 
-/// 递归语义比较两个 NBT Tag（NaN 视作相等，忽略 compoundOrder 差异）。
+/// 递归语义比较两个 NBT Tag（NaN 视作相等，忽略 Compound 键序差异）。
 inline bool tagsEqual(const nbt::Tag &a, const nbt::Tag &b) {
-  if (a.type != b.type)
+  if (a.type() != b.type())
     return false;
-  switch (a.type) {
+  switch (a.type()) {
   case 1:
   case 2:
   case 3:
   case 4:
-    return a.number == b.number;
+    return a.asNumber() == b.asNumber();
   case 5:
   case 6:
-    return a.real == b.real || (std::isnan(a.real) && std::isnan(b.real));
+    return a.asReal() == b.asReal() ||
+           (std::isnan(a.asReal()) && std::isnan(b.asReal()));
   case 7:
-    return a.bytes == b.bytes;
+    return a.asBytes() == b.asBytes();
   case 8:
-    return a.text == b.text;
-  case 9:
-    if (a.listElementType != b.listElementType || a.list.size() != b.list.size())
+    return a.asStringView() == b.asStringView();
+  case 9: {
+    const auto &la = a.asList();
+    const auto &lb = b.asList();
+    if (a.listElementType() != b.listElementType() || la.size() != lb.size())
       return false;
-    for (std::size_t i = 0; i < a.list.size(); ++i) {
-      if (!tagsEqual(a.list[i], b.list[i]))
+    for (std::size_t i = 0; i < la.size(); ++i) {
+      if (!tagsEqual(la[i], lb[i]))
         return false;
     }
     return true;
-  case 10:
-    if (a.compound.size() != b.compound.size())
+  }
+  case 10: {
+    const auto &ca = a.asCompound();
+    const auto &cb = b.asCompound();
+    if (ca.size() != cb.size())
       return false;
-    for (const auto &[k, v] : a.compound) {
-      auto it = b.compound.find(k);
-      if (it == b.compound.end() || !tagsEqual(v, it->second))
+    for (const auto &[k, v] : ca) {
+      const nbt::Tag *rhs = cb.get(k);
+      if (!rhs || !tagsEqual(v, *rhs))
         return false;
     }
     return true;
+  }
   case 11:
-    return a.ints == b.ints;
+    return a.asInts() == b.asInts();
   case 12:
-    return a.longs == b.longs;
+    return a.asLongs() == b.asLongs();
   default:
     return true;
   }

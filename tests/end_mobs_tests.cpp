@@ -57,8 +57,7 @@ std::shared_ptr<ServerPlayer> spawnPlayer(World &world, Vec3 pos,
 }
 
 const nbt::Tag *findTag(const nbt::Tag &compound, std::string_view key) {
-  auto it = compound.compound.find(std::string(key));
-  return it == compound.compound.end() ? nullptr : &it->second;
+  return compound.get(key);
 }
 
 // ===========================================================================
@@ -195,7 +194,7 @@ void testShulkerBulletHomingHitAndNbt() {
 
     std::string err;
     const nbt::Tag tag = entity_codec::encodeEntityNbt(*bullet, err);
-    E1_CHECK(tag.type == 10);
+    E1_CHECK(tag.isCompound());
     E1_CHECK(findTag(tag, "Steps") != nullptr);
     E1_CHECK(findTag(tag, "TXD") != nullptr);
     E1_CHECK(findTag(tag, "TYD") != nullptr);
@@ -471,7 +470,7 @@ void testShulkerAttackTeleportDuplicateAndNbt() {
 
     std::string err;
     const nbt::Tag tag = entity_codec::encodeEntityNbt(*shulker, err);
-    E1_CHECK(tag.type == 10);
+    E1_CHECK(tag.isCompound());
     E1_CHECK(findTag(tag, "AttachFace") != nullptr);
     E1_CHECK(findTag(tag, "Peek") != nullptr);
     E1_CHECK(findTag(tag, "Color") != nullptr);
@@ -517,9 +516,9 @@ void testEndermiteLifetimeAttackAndEndermanInteraction() {
     mite->setLife(2395);
     std::string err;
     const nbt::Tag tag = entity_codec::encodeEntityNbt(*mite, err);
-    E1_CHECK(tag.type == 10);
+    E1_CHECK(tag.isCompound());
     const nbt::Tag *ltTag = findTag(tag, "Lifetime");
-    E1_CHECK(ltTag != nullptr && ltTag->number == 2395);
+    E1_CHECK(ltTag != nullptr && ltTag->asNumber() == 2395);
 
     const auto decoded = entity_codec::decodeEntityNbt(world, tag);
     E1_CHECK(decoded.status == entity_codec::DecodeStatus::Ok);

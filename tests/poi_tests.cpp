@@ -316,7 +316,7 @@ void testRegionCodecAndValidZeroReconciliation(const std::filesystem::path &dir)
   const std::vector<std::uint8_t> encoded =
       encodePoiChunk(-1, -2, -4, 24, *col);
   nbt::RootTag root = nbt::parseRoot(encoded);
-  root.value.compound["DataVersion"].number = 9999;
+  root.value.asCompound()["DataVersion"].numberRef() = 9999;
   const std::vector<std::uint8_t> badVersion = nbt::writeRoot(root);
   const DecodedPoiChunk rejected = decodePoiChunk(badVersion, -4, 19);
   assert(rejected.status == DecodedPoiChunk::Status::Unsupported);
@@ -324,75 +324,49 @@ void testRegionCodecAndValidZeroReconciliation(const std::filesystem::path &dir)
   std::filesystem::remove_all(dir, ec);
 }
 
-nbt::Tag makeIntTag(std::int32_t v) {
-  nbt::Tag t;
-  t.type = 3;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeIntTag(std::int32_t v) { return nbt::Tag::makeInt(v); }
 
-nbt::Tag makeByteTag(std::int8_t v) {
-  nbt::Tag t;
-  t.type = 1;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeByteTag(std::int8_t v) { return nbt::Tag::makeByte(v); }
 
-nbt::Tag makeStringTag(std::string s) {
-  nbt::Tag t;
-  t.type = 8;
-  t.text = std::move(s);
-  return t;
-}
+nbt::Tag makeStringTag(std::string s) { return nbt::Tag::makeString(s); }
 
 std::vector<std::uint8_t> makePortalChunkNbt(int chunkX, int chunkZ) {
   nbt::RootTag root;
-  root.value.type = 10;
-  root.value.compound["DataVersion"] = makeIntTag(4786);
-  root.value.compound["xPos"] = makeIntTag(chunkX);
-  root.value.compound["zPos"] = makeIntTag(chunkZ);
-  root.value.compound["Status"] = makeStringTag("minecraft:full");
-  root.value.compound["isLightOn"] = makeByteTag(1);
+  root.value = nbt::Tag::makeCompound();
+  root.value.put("DataVersion", makeIntTag(4786));
+  root.value.put("xPos", makeIntTag(chunkX));
+  root.value.put("zPos", makeIntTag(chunkZ));
+  root.value.put("Status", makeStringTag("minecraft:full"));
+  root.value.put("isLightOn", makeByteTag(1));
 
-  nbt::Tag airEntry;
-  airEntry.type = 10;
-  airEntry.compound["Name"] = makeStringTag("minecraft:air");
-  nbt::Tag composterEntry;
-  composterEntry.type = 10;
-  composterEntry.compound["Name"] = makeStringTag("minecraft:composter");
-  nbt::Tag props;
-  props.type = 10;
-  props.compound["level"] = makeStringTag("0");
-  composterEntry.compound["Properties"] = std::move(props);
+  nbt::Tag airEntry = nbt::Tag::makeCompound();
+  airEntry.put("Name", makeStringTag("minecraft:air"));
+  nbt::Tag composterEntry = nbt::Tag::makeCompound();
+  composterEntry.put("Name", makeStringTag("minecraft:composter"));
+  nbt::Tag props = nbt::Tag::makeCompound();
+  props.put("level", makeStringTag("0"));
+  composterEntry.put("Properties", std::move(props));
 
-  nbt::Tag palette;
-  palette.type = 9;
-  palette.listElementType = 10;
-  palette.list.push_back(std::move(airEntry));
-  palette.list.push_back(std::move(composterEntry));
+  nbt::Tag palette = nbt::Tag::makeList(10);
+  palette.asList().push_back(std::move(airEntry));
+  palette.asList().push_back(std::move(composterEntry));
 
   // Index (y=64 -> ly=0, z=3, x=4) => (0 << 8) | (3 << 4) | 4 = 52; 4 bits per entry
   // 16 entries per long => 256 longs; entry 52 is word 3, slot 4 (bits 16..19).
-  nbt::Tag dataTag;
-  dataTag.type = 12; // LongArray
-  dataTag.longs.assign(256, 0);
-  dataTag.longs[52 / 16] = std::int64_t{1} << ((52 % 16) * 4);
+  nbt::Tag dataTag = nbt::Tag::makeLongArray(std::vector<std::int64_t>(256, 0));
+  dataTag.asLongs()[52 / 16] = std::int64_t{1} << ((52 % 16) * 4);
 
-  nbt::Tag blockStates;
-  blockStates.type = 10;
-  blockStates.compound["palette"] = std::move(palette);
-  blockStates.compound["data"] = std::move(dataTag);
+  nbt::Tag blockStates = nbt::Tag::makeCompound();
+  blockStates.put("palette", std::move(palette));
+  blockStates.put("data", std::move(dataTag));
 
-  nbt::Tag section;
-  section.type = 10;
-  section.compound["Y"] = makeByteTag(4); // section y=64..79
-  section.compound["block_states"] = std::move(blockStates);
+  nbt::Tag section = nbt::Tag::makeCompound();
+  section.put("Y", makeByteTag(4)); // section y=64..79
+  section.put("block_states", std::move(blockStates));
 
-  nbt::Tag sections;
-  sections.type = 9;
-  sections.listElementType = 10;
-  sections.list.push_back(std::move(section));
-  root.value.compound["sections"] = std::move(sections);
+  nbt::Tag sections = nbt::Tag::makeList(10);
+  sections.asList().push_back(std::move(section));
+  root.value.put("sections", std::move(sections));
   return nbt::writeRoot(root);
 }
 
@@ -471,36 +445,29 @@ std::vector<std::uint8_t> makeEditableChunkNbt(int chunkX, int chunkZ,
                                                int minSecY = -4,
                                                int secCount = 24) {
   nbt::RootTag root;
-  root.value.type = 10;
-  root.value.compound["DataVersion"] = makeIntTag(4786);
-  root.value.compound["xPos"] = makeIntTag(chunkX);
-  root.value.compound["zPos"] = makeIntTag(chunkZ);
-  root.value.compound["Status"] = makeStringTag("minecraft:full");
-  root.value.compound["isLightOn"] = makeByteTag(1);
+  root.value = nbt::Tag::makeCompound();
+  root.value.put("DataVersion", makeIntTag(4786));
+  root.value.put("xPos", makeIntTag(chunkX));
+  root.value.put("zPos", makeIntTag(chunkZ));
+  root.value.put("Status", makeStringTag("minecraft:full"));
+  root.value.put("isLightOn", makeByteTag(1));
 
-  nbt::Tag sections;
-  sections.type = 9;
-  sections.listElementType = 10;
+  nbt::Tag sections = nbt::Tag::makeList(10);
   for (int i = 0; i < secCount; ++i) {
-    nbt::Tag airEntry;
-    airEntry.type = 10;
-    airEntry.compound["Name"] = makeStringTag("minecraft:air");
-    nbt::Tag palette;
-    palette.type = 9;
-    palette.listElementType = 10;
-    palette.list.push_back(std::move(airEntry));
+    nbt::Tag airEntry = nbt::Tag::makeCompound();
+    airEntry.put("Name", makeStringTag("minecraft:air"));
+    nbt::Tag palette = nbt::Tag::makeList(10);
+    palette.asList().push_back(std::move(airEntry));
 
-    nbt::Tag blockStates;
-    blockStates.type = 10;
-    blockStates.compound["palette"] = std::move(palette);
+    nbt::Tag blockStates = nbt::Tag::makeCompound();
+    blockStates.put("palette", std::move(palette));
 
-    nbt::Tag section;
-    section.type = 10;
-    section.compound["Y"] = makeByteTag(static_cast<std::int8_t>(minSecY + i));
-    section.compound["block_states"] = std::move(blockStates);
-    sections.list.push_back(std::move(section));
+    nbt::Tag section = nbt::Tag::makeCompound();
+    section.put("Y", makeByteTag(static_cast<std::int8_t>(minSecY + i)));
+    section.put("block_states", std::move(blockStates));
+    sections.asList().push_back(std::move(section));
   }
-  root.value.compound["sections"] = std::move(sections);
+  root.value.put("sections", std::move(sections));
   return nbt::writeRoot(root);
 }
 
@@ -726,10 +693,11 @@ void testValidFalseReconciliationOnAsyncLoad(
     assert(col != nullptr);
     const std::vector<std::uint8_t> encoded = encodePoiChunk(0, 0, -4, 24, *col);
     nbt::RootTag root = nbt::parseRoot(encoded);
-    nbt::Tag &secs = root.value.compound.at("Sections");
-    for (auto &[key, secTag] : secs.compound) {
+    nbt::Tag *secs = root.value.get("Sections");
+    assert(secs != nullptr && secs->isCompound());
+    for (auto &[key, secTag] : secs->asCompound()) {
       (void)key;
-      secTag.compound["Valid"] = makeByteTag(0);
+      secTag.put("Valid", makeByteTag(0));
     }
     const std::vector<std::uint8_t> invalidBytes = nbt::writeRoot(root);
     assert(region::writeChunkNbt(poiDir, 0, 0, invalidBytes).wrote);

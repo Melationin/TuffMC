@@ -138,9 +138,9 @@ void renameOver(const std::filesystem::path &from,
 
 std::int64_t integerField(const nbt::Tag &compound, const char *key) {
   const nbt::Tag *tag = compound.get(key);
-  if (!tag || tag->type != 3)
+  if (!tag || !tag->isInt())
     throw nbt::Error(std::string("missing or invalid ") + key);
-  return tag->number;
+  return tag->asNumber();
 }
 
 } // namespace

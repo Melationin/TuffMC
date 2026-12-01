@@ -12,14 +12,12 @@ namespace {
 using namespace tuff;
 
 nbt::Tag makeBannerPatterns(std::size_t count) {
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = 10;
+  nbt::Tag list = nbt::Tag::makeList(10);
   for (std::size_t i = 0; i < count; ++i) {
     nbt::Tag entry = nbt_util::compoundTag();
     nbt_util::putTag(entry, "pattern", nbt_util::strTag("minecraft:stripe_top"));
     nbt_util::putTag(entry, "color", nbt_util::strTag("white"));
-    list.list.push_back(std::move(entry));
+    list.asList().push_back(std::move(entry));
   }
   return list;
 }
@@ -322,7 +320,7 @@ void testStonecuttingAndSmithing() {
     assert(m->result.components);
     const auto &extra = m->result.components->extraComponents;
     auto trimIt = extra.find("minecraft:trim");
-    assert(trimIt != extra.end() && trimIt->second.type == 10);
+    assert(trimIt != extra.end() && trimIt->second.type() == 10);
     assert(nbt_util::getString(trimIt->second, "material") ==
            "minecraft:emerald");
     assert(nbt_util::getString(trimIt->second, "pattern") ==
@@ -410,11 +408,11 @@ void testCraftingDyeAndDecoratedPot() {
     assert(m->result.components);
     const auto &dec =
         m->result.components->extraComponents.at("minecraft:pot_decorations");
-    assert(dec.type == 9 && dec.list.size() == 4);
-    assert(dec.list[0].text == "minecraft:angler_pottery_sherd");
-    assert(dec.list[1].text == "minecraft:brick");
-    assert(dec.list[2].text == "minecraft:blade_pottery_sherd");
-    assert(dec.list[3].text == "minecraft:prize_pottery_sherd");
+    assert(dec.type() == 9 && dec.asList().size() == 4);
+    assert(dec.asList()[0].asStringView() == "minecraft:angler_pottery_sherd");
+    assert(dec.asList()[1].asStringView() == "minecraft:brick");
+    assert(dec.asList()[2].asStringView() == "minecraft:blade_pottery_sherd");
+    assert(dec.asList()[3].asStringView() == "minecraft:prize_pottery_sherd");
 
     // Negative: extra item in corner invalidates cross
     potGrid[0] = itemStack("minecraft:brick", 1);
@@ -441,7 +439,7 @@ void testBannerBookAndShieldSpecials() {
     assert(m->result.components && m->result.components->customName &&
            *m->result.components->customName == "Royal Standard");
     assert(m->result.components->extraComponents.at("minecraft:banner_patterns")
-               .list.size() == 2);
+               .asList().size() == 2);
 
     auto rems = RecipeRegistry::remainingItemsForCrafting(grid, *m);
     assert(rems.size() == 4);
@@ -449,7 +447,7 @@ void testBannerBookAndShieldSpecials() {
     assert(rems[1].id() == "minecraft:red_banner" && rems[1].count == 1);
     assert(rems[1].components &&
            rems[1].components->extraComponents.at("minecraft:banner_patterns")
-               .list.size() == 2);
+               .asList().size() == 2);
 
     // Negative: > 6 layers, two blank, or mismatched color
     ItemStack over7 = itemStack("minecraft:red_banner", 1);
@@ -516,8 +514,8 @@ void testBannerBookAndShieldSpecials() {
     assert(m->result.enchantmentLevel("minecraft:unbreaking") == 3);
     assert(m->result.components);
     const auto &sExtra = m->result.components->extraComponents;
-    assert(sExtra.at("minecraft:base_color").text == "blue");
-    assert(sExtra.at("minecraft:banner_patterns").list.size() == 1);
+    assert(sExtra.at("minecraft:base_color").asStringView() == "blue");
+    assert(sExtra.at("minecraft:banner_patterns").asList().size() == 1);
 
     // Already decorated shield cannot be decorated again
     std::array<ItemStack, 4> bad{m->result, banner, {}, {}};
@@ -550,9 +548,9 @@ void testFireworksAndMapExtending() {
         m->result.components->extraComponents.at("minecraft:firework_explosion");
     assert(nbt_util::getString(exp, "shape") == "star");
     const nbt::Tag *colors = nbt_util::getField(exp, "colors");
-    assert(colors && colors->type == 9 && colors->list.size() == 2);
-    assert(colors->list[0].number == 11743532); // red firework color
-    assert(colors->list[1].number == 2437522);  // blue firework color
+    assert(colors && colors->type() == 9 && colors->asList().size() == 2);
+    assert(colors->asList()[0].asNumber() == 11743532); // red firework color
+    assert(colors->asList()[1].asNumber() == 2437522);  // blue firework color
     assert(nbt_util::getBool(exp, "has_trail").value_or(false));
     assert(nbt_util::getBool(exp, "has_twinkle").value_or(false));
     star = m->result;
@@ -578,9 +576,9 @@ void testFireworksAndMapExtending() {
         m->result.components->extraComponents.at("minecraft:firework_explosion");
     assert(nbt_util::getString(exp, "shape") == "star");
     const nbt::Tag *fade = nbt_util::getField(exp, "fade_colors");
-    assert(fade && fade->type == 9 && fade->list.size() == 2);
-    assert(fade->list[0].number == 4312372);
-    assert(fade->list[1].number == 14602026);
+    assert(fade && fade->type() == 9 && fade->asList().size() == 2);
+    assert(fade->asList()[0].asNumber() == 4312372);
+    assert(fade->asList()[1].asNumber() == 14602026);
     fadedStar = m->result;
   }
 
@@ -599,7 +597,7 @@ void testFireworksAndMapExtending() {
         m->result.components->extraComponents.at("minecraft:fireworks");
     assert(nbt_util::getInt(fw, "flight_duration") == 2);
     const nbt::Tag *exps = nbt_util::getField(fw, "explosions");
-    assert(exps && exps->type == 9 && exps->list.size() == 1);
+    assert(exps && exps->type() == 9 && exps->asList().size() == 1);
 
     // Negative: 4 gunpowder (> 3) invalid
     std::array<ItemStack, 9> tooMuchFuel{
@@ -639,8 +637,8 @@ void testFireworksAndMapExtending() {
     assert(m->result.id() == "minecraft:filled_map" && m->result.count == 1);
     assert(m->result.components);
     const auto &mExtra = m->result.components->extraComponents;
-    assert(mExtra.at("minecraft:map_id").number == 17);
-    assert(mExtra.at("minecraft:map_post_processing").number == 1);
+    assert(mExtra.at("minecraft:map_id").asNumber() == 17);
+    assert(mExtra.at("minecraft:map_post_processing").asNumber() == 1);
 
     // Negative: scale >= 4 rejected
     ItemStack maxScale = map;

@@ -846,13 +846,11 @@ void ContainerBlockEntity::setLootTable(std::optional<std::string> id,
 
 bool ContainerBlockEntity::tryLoadLootTable(const nbt::Tag &in) {
   const nbt::Tag *lt = in.get("LootTable");
-  if (lt && lt->type == 8 && !lt->text.empty()) {
-    lootTable = lt->text;
+  if (lt && lt->isString() && !lt->asStringView().empty()) {
+    lootTable = lt->asString();
     const nbt::Tag *seedTag = in.get("LootTableSeed");
     lootTableSeed =
-        (seedTag && seedTag->type >= 1 && seedTag->type <= 4)
-            ? static_cast<std::int64_t>(seedTag->number)
-            : 0LL;
+        (seedTag && seedTag->isInteger()) ? seedTag->asNumber() : 0LL;
     return true;
   }
   lootTable.reset();
@@ -863,25 +861,9 @@ bool ContainerBlockEntity::tryLoadLootTable(const nbt::Tag &in) {
 bool ContainerBlockEntity::trySaveLootTable(nbt::Tag &out) const {
   if (!lootTable.has_value() || lootTable->empty())
     return false;
-  nbt::Tag lt;
-  lt.type = 8;
-  lt.text = *lootTable;
-  out.compoundOrder.erase(
-      std::remove(out.compoundOrder.begin(), out.compoundOrder.end(),
-                  "LootTable"),
-      out.compoundOrder.end());
-  out.compoundOrder.push_back("LootTable");
-  out.compound["LootTable"] = std::move(lt);
+  out.put("LootTable", nbt::Tag::makeString(*lootTable));
   if (lootTableSeed != 0) {
-    nbt::Tag st;
-    st.type = 4;
-    st.number = lootTableSeed;
-    out.compoundOrder.erase(
-        std::remove(out.compoundOrder.begin(), out.compoundOrder.end(),
-                    "LootTableSeed"),
-        out.compoundOrder.end());
-    out.compoundOrder.push_back("LootTableSeed");
-    out.compound["LootTableSeed"] = std::move(st);
+    out.put("LootTableSeed", nbt::Tag::makeLong(lootTableSeed));
   }
   return true;
 }

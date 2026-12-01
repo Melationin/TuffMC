@@ -11,24 +11,14 @@ namespace tuff {
 namespace {
 
 void setCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.compound[key] = std::move(value);
-  if (std::find(compound.compoundOrder.begin(), compound.compoundOrder.end(),
-                key) == compound.compoundOrder.end()) {
-    compound.compoundOrder.push_back(std::move(key));
-  }
+  compound.put(std::move(key), std::move(value));
 }
 
 nbt::RootTag emptyRandomSequencesDocument() {
-  nbt::RootTag root;
-  root.name.clear();
-  root.value.type = 10;
-  nbt::Tag version;
-  version.type = 3;
-  version.number = RandomSequences::kDataVersion;
-  setCompoundField(root.value, "DataVersion", std::move(version));
-  nbt::Tag data;
-  data.type = 10;
-  setCompoundField(root.value, "data", std::move(data));
+  nbt::RootTag root{"", nbt::Tag::makeCompound()};
+  setCompoundField(root.value, "DataVersion",
+                   nbt::Tag::makeInt(RandomSequences::kDataVersion));
+  setCompoundField(root.value, "data", nbt::Tag::makeCompound());
   return root;
 }
 
@@ -185,29 +175,29 @@ void RandomSequences::reset(std::string_view key, std::int64_t worldSeed,
 }
 
 RandomSequences RandomSequences::fromNbt(const nbt::RootTag &root) {
-  if (root.value.type != 10)
+  if (!root.value.isCompound())
     throw nbt::Error("random_sequences root must be a compound");
   const nbt::Tag *version = root.value.get("DataVersion");
-  if (!version || version->type != 3 || version->number != kDataVersion) {
+  if (!version || !version->isInt() || version->asNumber() != kDataVersion) {
     throw nbt::Error(
         "unsupported random_sequences DataVersion (expected 26.1: 4786)");
   }
   const nbt::Tag *data = root.value.get("data");
-  if (!data || data->type != 10)
+  if (!data || !data->isCompound())
     throw nbt::Error("missing or invalid random_sequences data");
 
   const nbt::Tag *saltTag = data->get("salt");
-  if (!saltTag || saltTag->type != 3)
+  if (!saltTag || !saltTag->isInt())
     throw nbt::Error("missing or invalid random_sequences.salt");
-  const std::int32_t salt = static_cast<std::int32_t>(saltTag->number);
+  const std::int32_t salt = static_cast<std::int32_t>(saltTag->asNumber());
 
   auto readOptionalBool = [&](const char *field, bool fallback) -> bool {
     const nbt::Tag *t = data->get(field);
     if (!t)
       return fallback;
-    if (t->type != 1 || (t->number != 0 && t->number != 1))
+    if (!t->isByte() || (t->asNumber() != 0 && t->asNumber() != 1))
       throw nbt::Error(std::string("invalid random_sequences.") + field);
-    return t->number != 0;
+    return t->asNumber() != 0;
   };
 
   const bool includeWorldSeed = readOptionalBool("include_world_seed", true);
@@ -217,30 +207,31 @@ RandomSequences RandomSequences::fromNbt(const nbt::RootTag &root) {
   out.document_ = root;
 
   const nbt::Tag *seqsTag = data->get("sequences");
-  if (!seqsTag || seqsTag->type != 10)
+  if (!seqsTag || !seqsTag->isCompound())
     throw nbt::Error("missing or invalid random_sequences.sequences");
 
-  for (const auto &[rawKey, entry] : seqsTag->compound) {
-    if (entry.type != 10)
+  for (const auto &[rawKey, entry] : seqsTag->asCompound()) {
+    if (!entry.isCompound())
       throw nbt::Error("invalid random sequence entry: " + rawKey);
     const nbt::Tag *sourceTag = entry.get("source");
     if (!sourceTag)
       throw nbt::Error("missing random sequence source: " + rawKey);
     std::int64_t seedLo = 0;
     std::int64_t seedHi = 0;
-    if (sourceTag->type == 12) {
-      if (sourceTag->longs.size() != 2)
+    if (sourceTag->isLongArray()) {
+      const auto &longs = sourceTag->asLongs();
+      if (longs.size() != 2)
         throw nbt::Error("random sequence source must have 2 longs: " + rawKey);
-      seedLo = sourceTag->longs[0];
-      seedHi = sourceTag->longs[1];
-    } else if (sourceTag->type == 9) {
-      if (sourceTag->list.size() != 2 || sourceTag->list[0].type != 4 ||
-          sourceTag->list[1].type != 4) {
+      seedLo = longs[0];
+      seedHi = longs[1];
+    } else if (sourceTag->isList()) {
+      const auto &list = sourceTag->asList();
+      if (list.size() != 2 || !list[0].isLong() || !list[1].isLong()) {
         throw nbt::Error("random sequence source list must have 2 longs: " +
                          rawKey);
       }
-      seedLo = sourceTag->list[0].number;
-      seedHi = sourceTag->list[1].number;
+      seedLo = list[0].asNumber();
+      seedHi = list[1].asNumber();
     } else {
       throw nbt::Error("invalid random sequence source tag type: " + rawKey);
     }
@@ -263,45 +254,28 @@ RandomSequences RandomSequences::load(const std::filesystem::path &path) {
 
 nbt::RootTag RandomSequences::toNbt() const {
   nbt::RootTag doc =
-      document_.value.type == 10 ? document_ : emptyRandomSequencesDocument();
-  nbt::Tag version;
-  version.type = 3;
-  version.number = kDataVersion;
-  setCompoundField(doc.value, "DataVersion", std::move(version));
+      document_.value.isCompound() ? document_ : emptyRandomSequencesDocument();
+  setCompoundField(doc.value, "DataVersion", nbt::Tag::makeInt(kDataVersion));
 
   nbt::Tag *data = doc.value.get("data");
-  if (!data || data->type != 10) {
-    nbt::Tag created;
-    created.type = 10;
-    setCompoundField(doc.value, "data", std::move(created));
+  if (!data || !data->isCompound()) {
+    setCompoundField(doc.value, "data", nbt::Tag::makeCompound());
     data = doc.value.get("data");
   }
 
-  nbt::Tag saltTag;
-  saltTag.type = 3;
-  saltTag.number = salt_;
-  setCompoundField(*data, "salt", std::move(saltTag));
+  setCompoundField(*data, "salt", nbt::Tag::makeInt(salt_));
+  setCompoundField(*data, "include_world_seed",
+                   nbt::Tag::makeByte(includeWorldSeed_ ? 1 : 0));
+  setCompoundField(*data, "include_sequence_id",
+                   nbt::Tag::makeByte(includeSequenceId_ ? 1 : 0));
 
-  nbt::Tag includeSeedTag;
-  includeSeedTag.type = 1;
-  includeSeedTag.number = includeWorldSeed_ ? 1 : 0;
-  setCompoundField(*data, "include_world_seed", std::move(includeSeedTag));
-
-  nbt::Tag includeIdTag;
-  includeIdTag.type = 1;
-  includeIdTag.number = includeSequenceId_ ? 1 : 0;
-  setCompoundField(*data, "include_sequence_id", std::move(includeIdTag));
-
-  nbt::Tag seqsCompound;
-  seqsCompound.type = 10;
+  nbt::Tag seqsCompound = nbt::Tag::makeCompound();
   for (const auto &[key, seq] : sequences_) {
-    nbt::Tag entry;
-    entry.type = 10;
-    nbt::Tag source;
-    source.type = 12;
-    source.longs = {seq.random().engine().seedLo(),
-                    seq.random().engine().seedHi()};
-    setCompoundField(entry, "source", std::move(source));
+    nbt::Tag entry = nbt::Tag::makeCompound();
+    setCompoundField(
+        entry, "source",
+        nbt::Tag::makeLongArray({seq.random().engine().seedLo(),
+                                 seq.random().engine().seedHi()}));
     setCompoundField(seqsCompound, key, std::move(entry));
   }
   setCompoundField(*data, "sequences", std::move(seqsCompound));

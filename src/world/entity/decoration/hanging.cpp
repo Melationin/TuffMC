@@ -95,8 +95,10 @@ void HangingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
 void HangingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
   using namespace entity_nbt;
   if (const nbt::Tag *bp = field(compound, "block_pos")) {
-    if (bp->type == 11 && bp->ints.size() == 3)
-      attachPos_ = {bp->ints[0], bp->ints[1], bp->ints[2]};
+    if (bp->isIntArray() && bp->asInts().size() == 3) {
+      const auto &ints = bp->asInts();
+      attachPos_ = {ints[0], ints[1], ints[2]};
+    }
   }
   if (auto f = integerField(compound, "Facing"))
     attachDirection_ =

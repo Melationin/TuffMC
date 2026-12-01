@@ -201,52 +201,19 @@ void testWorldLifecycleAndFlags256() {
   // 注意：Batch 4 之后 `minecraft:banner` 已经是注册类型（BlockEntityType::Banner），
   // 不再走 UnknownBlockEntity 路径。这里用一个**确实未注册**的 id 来覆盖未知类型的
   // 无损保留语义；Banner 自身的往返由 tests/block_entity_registry_tests.cpp 覆盖。
-  nbt::Tag rawTag;
-  rawTag.type = 10;
+  nbt::Tag rawTag = nbt::Tag::makeCompound();
   {
-    nbt::Tag idTag;
-    idTag.type = 8;
-    idTag.text = "minecraft:not_a_real_block_entity";
-    rawTag.compound.emplace("id", std::move(idTag));
-    rawTag.compoundOrder.push_back("id");
+    rawTag.put("id", nbt::Tag::makeString("minecraft:not_a_real_block_entity"));
+    rawTag.put("x", nbt::Tag::makeInt(2));
+    rawTag.put("y", nbt::Tag::makeInt(65));
+    rawTag.put("z", nbt::Tag::makeInt(3));
+    rawTag.put("CustomName", nbt::Tag::makeString("{\"text\":\"Clan\"}"));
 
-    nbt::Tag xTag;
-    xTag.type = 3;
-    xTag.number = 2;
-    rawTag.compound.emplace("x", xTag);
-    rawTag.compoundOrder.push_back("x");
-
-    nbt::Tag yTag;
-    yTag.type = 3;
-    yTag.number = 65;
-    rawTag.compound.emplace("y", yTag);
-    rawTag.compoundOrder.push_back("y");
-
-    nbt::Tag zTag;
-    zTag.type = 3;
-    zTag.number = 3;
-    rawTag.compound.emplace("z", zTag);
-    rawTag.compoundOrder.push_back("z");
-
-    nbt::Tag custom;
-    custom.type = 8;
-    custom.text = "{\"text\":\"Clan\"}";
-    rawTag.compound.emplace("CustomName", std::move(custom));
-    rawTag.compoundOrder.push_back("CustomName");
-
-    nbt::Tag patterns;
-    patterns.type = 9;
-    patterns.listElementType = 10;
-    nbt::Tag entry;
-    entry.type = 10;
-    nbt::Tag patName;
-    patName.type = 8;
-    patName.text = "minecraft:stripe_top";
-    entry.compound.emplace("pattern", std::move(patName));
-    entry.compoundOrder.push_back("pattern");
-    patterns.list.push_back(std::move(entry));
-    rawTag.compound.emplace("patterns", std::move(patterns));
-    rawTag.compoundOrder.push_back("patterns");
+    nbt::Tag patterns = nbt::Tag::makeList(10);
+    nbt::Tag entry = nbt::Tag::makeCompound();
+    entry.put("pattern", nbt::Tag::makeString("minecraft:stripe_top"));
+    patterns.asList().push_back(std::move(entry));
+    rawTag.put("patterns", std::move(patterns));
   }
   auto unknown = loadBlockEntityFromNbt(rawTag, defaultState("smooth_stone"));
   assert(unknown != nullptr);
@@ -257,15 +224,16 @@ void testWorldLifecycleAndFlags256() {
   assert(fetchedUnknown->rawId == "minecraft:not_a_real_block_entity");
   const nbt::Tag saved = saveBlockEntityWithId(*fetchedUnknown);
   assert(saved.get("id") &&
-         saved.get("id")->text == "minecraft:not_a_real_block_entity");
+         saved.get("id")->asStringView() == "minecraft:not_a_real_block_entity");
   assert(saved.get("CustomName") &&
-         saved.get("CustomName")->text == "{\"text\":\"Clan\"}");
-  assert(saved.get("patterns") && saved.get("patterns")->list.size() == 1);
-  assert(saved.get("patterns")->list[0].get("pattern")->text ==
+         saved.get("CustomName")->asStringView() == "{\"text\":\"Clan\"}");
+  assert(saved.get("patterns") && saved.get("patterns")->asList().size() == 1);
+  assert(saved.get("patterns")->asList()[0].get("pattern")->asStringView() ==
          "minecraft:stripe_top");
   const auto chunkBeTags = world.snapshotChunkBlockEntities(0, 0);
   assert(chunkBeTags.size() == 1);
-  assert(chunkBeTags[0].get("CustomName")->text == "{\"text\":\"Clan\"}");
+  assert(chunkBeTags[0].get("CustomName")->asStringView() ==
+         "{\"text\":\"Clan\"}");
 
   // genericBlockEntityTickers invocation and deactivation when removed = true.
   gGenericTickerCalls = 0;
@@ -357,8 +325,7 @@ void testProtocolBlockEntitySync(const std::filesystem::path &assetsDir) {
   piston->progress = 1.0f;
   piston->progressO = 0.5f;
 
-  nbt::Tag updateTag;
-  updateTag.type = 10;
+  nbt::Tag updateTag = nbt::Tag::makeCompound();
   assert(blockEntityTypeDesc(BlockEntityType::Piston)
              .buildUpdateTag(*piston, updateTag));
   const Bytes netNbt = encodeNetworkNbt(updateTag);
@@ -370,8 +337,7 @@ void testProtocolBlockEntitySync(const std::filesystem::path &assetsDir) {
 
   // TAG_End and empty compound edge cases.
   assert(encodeNetworkNbt(nbt::Tag{}) == (Bytes{0x00}));
-  nbt::Tag emptyCompound;
-  emptyCompound.type = 10;
+  nbt::Tag emptyCompound = nbt::Tag::makeCompound();
   assert(encodeNetworkNbt(emptyCompound) == (Bytes{0x0A, 0x00}));
 
   // ProtocolChunkSnapshot + encodeChunk generic BE encoding.
@@ -392,13 +358,8 @@ void testProtocolBlockEntitySync(const std::filesystem::path &assetsDir) {
   // Also test generic per-BE typeId + skipping unknown BE type in
   // prepareChunkSnapshot/encodeChunk.
   ChunkSnapshot multiSnap = chunkSnap;
-  nbt::Tag extraComp;
-  extraComp.type = 10;
-  nbt::Tag dummyStr;
-  dummyStr.type = 8;
-  dummyStr.text = "v";
-  extraComp.compound.emplace("k", dummyStr);
-  extraComp.compoundOrder.push_back("k");
+  nbt::Tag extraComp = nbt::Tag::makeCompound();
+  extraComp.put("k", nbt::Tag::makeString("v"));
   multiSnap.blockEntities.push_back(
       ChunkBlockEntitySnapshot{Pos{7, 67, 8}, "minecraft:chest", extraComp});
   multiSnap.blockEntities.push_back(ChunkBlockEntitySnapshot{
@@ -583,7 +544,7 @@ void testBlockEntityTypeDescHooksAndMetadata() {
   hopper->setItem(0, itemStack("minecraft:diamond", 1));
   const nbt::Tag hopperSaved = saveBlockEntityWithId(*hopper);
   assert(hopperSaved.get("TransferCooldown") != nullptr);
-  assert(hopperSaved.get("TransferCooldown")->number == 7);
+  assert(hopperSaved.get("TransferCooldown")->asNumber() == 7);
   auto hopperLoaded = blockEntityCast<HopperBlockEntity>(loadBlockEntityFromNbt(
       hopperSaved, Blocks::HOPPER.defaultState().with("facing", "east")));
   assert(hopperLoaded != nullptr);

@@ -190,9 +190,9 @@ int main(int argc, char **argv) {
         std::erase_if(data.blockEntities, [&](auto &e) {
           auto x = e.get("x"), y = e.get("y"), z = e.get("z");
           return !x || !y || !z ||
-                 !wanted({static_cast<int>(x->number),
-                          static_cast<int>(y->number),
-                          static_cast<int>(z->number)});
+                 !wanted({static_cast<int>(x->asNumber()),
+                          static_cast<int>(y->asNumber()),
+                          static_cast<int>(z->asNumber())});
         });
         // importWorld validates/clamps entity Pos and checks loaded X/Z
         // chunks. Do not cast untrusted raw NBT doubles to int here.
@@ -208,15 +208,16 @@ int main(int argc, char **argv) {
           ++fluid;
       for (auto &e : data.blockEntities) {
         auto id = e.get("id");
-        if (!id || id->text != "minecraft:piston")
+        if (!id || id->asStringView() != "minecraft:piston")
           ++otherBE;
       }
       for (auto &e : data.entities) {
         auto id = e.get("id");
         if (!id ||
-            (id->text != "minecraft:item" && id->text != "minecraft:tnt" &&
-             id->text != "minecraft:falling_block" &&
-             id->text != "minecraft:minecart"))
+            (id->asStringView() != "minecraft:item" &&
+             id->asStringView() != "minecraft:tnt" &&
+             id->asStringView() != "minecraft:falling_block" &&
+             id->asStringView() != "minecraft:minecart"))
           ++otherEntities;
       }
       std::cerr << "loaded_chunks=" << data.chunks.size()

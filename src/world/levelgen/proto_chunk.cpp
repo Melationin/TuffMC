@@ -524,54 +524,26 @@ ProtoChunkMemoryUsage ProtoChunk::memoryUsage() const {
 
 namespace {
 
-nbt::Tag makeIntTag(std::int32_t v) {
-  nbt::Tag t;
-  t.type = 3;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeIntTag(std::int32_t v) { return nbt::Tag::makeInt(v); }
 
-nbt::Tag makeByteTag(std::int8_t v) {
-  nbt::Tag t;
-  t.type = 1;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeByteTag(std::int8_t v) { return nbt::Tag::makeByte(v); }
 
-nbt::Tag makeShortTag(std::int16_t v) {
-  nbt::Tag t;
-  t.type = 2;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeShortTag(std::int16_t v) { return nbt::Tag::makeShort(v); }
 
-nbt::Tag makeLongTag(std::int64_t v) {
-  nbt::Tag t;
-  t.type = 4;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeLongTag(std::int64_t v) { return nbt::Tag::makeLong(v); }
 
-nbt::Tag makeStringTag(std::string s) {
-  nbt::Tag t;
-  t.type = 8;
-  t.text = std::move(s);
-  return t;
-}
+nbt::Tag makeStringTag(std::string s) { return nbt::Tag::makeString(s); }
 
 void addCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.compoundOrder.push_back(key);
-  compound.compound.emplace(std::move(key), std::move(value));
+  compound.put(std::move(key), std::move(value));
 }
 
 nbt::Tag makeBlockStatePaletteEntry(const BlockState &state) {
-  nbt::Tag entry;
-  entry.type = 10;
+  nbt::Tag entry = nbt::Tag::makeCompound();
   addCompoundField(entry, "Name", makeStringTag(std::string(state.name())));
   auto props = state.properties();
   if (!props.empty()) {
-    nbt::Tag pTag;
-    pTag.type = 10;
+    nbt::Tag pTag = nbt::Tag::makeCompound();
     for (auto &[k, v] : props)
       addCompoundField(pTag, k, makeStringTag(v));
     addCompoundField(entry, "Properties", std::move(pTag));
@@ -629,22 +601,20 @@ terrain::PackedBlockStates packSectionBlocks(const ProtoChunkSection &sec) {
 }
 
 nbt::Tag makeBlockStatesTag(const terrain::PackedBlockStates &packed) {
-  nbt::Tag container;
-  container.type = 10;
-  nbt::Tag pal;
-  pal.type = 9;
-  pal.listElementType = 10;
-  pal.list.reserve(packed.palette.size());
+  nbt::Tag container = nbt::Tag::makeCompound();
+  std::vector<nbt::Tag> palItems;
+  palItems.reserve(packed.palette.size());
   for (const auto &entry : packed.palette)
-    pal.list.push_back(makeBlockStatePaletteEntry(entry.state));
-  addCompoundField(container, "palette", std::move(pal));
+    palItems.push_back(makeBlockStatePaletteEntry(entry.state));
+  addCompoundField(container, "palette",
+                   nbt::Tag::makeList(10, std::move(palItems)));
   if (!packed.data.empty()) {
-    nbt::Tag dataTag;
-    dataTag.type = 12;
-    dataTag.longs.reserve(packed.data.size());
+    std::vector<std::int64_t> longs;
+    longs.reserve(packed.data.size());
     for (std::uint64_t w : packed.data)
-      dataTag.longs.push_back(static_cast<std::int64_t>(w));
-    addCompoundField(container, "data", std::move(dataTag));
+      longs.push_back(static_cast<std::int64_t>(w));
+    addCompoundField(container, "data",
+                     nbt::Tag::makeLongArray(std::move(longs)));
   }
   return container;
 }
@@ -654,43 +624,38 @@ nbt::Tag makeBiomesTag(const BiomePaletteContainer &biomes) {
   std::vector<std::uint64_t> data;
   int bits = 0;
   biomes.pack(palette, data, bits);
-  nbt::Tag container;
-  container.type = 10;
-  nbt::Tag pal;
-  pal.type = 9;
-  pal.listElementType = 8;
-  pal.list.reserve(palette.size());
+  nbt::Tag container = nbt::Tag::makeCompound();
+  std::vector<nbt::Tag> palItems;
+  palItems.reserve(palette.size());
   for (std::string &name : palette)
-    pal.list.push_back(makeStringTag(std::move(name)));
-  addCompoundField(container, "palette", std::move(pal));
+    palItems.push_back(makeStringTag(std::move(name)));
+  addCompoundField(container, "palette",
+                   nbt::Tag::makeList(8, std::move(palItems)));
   if (!data.empty()) {
-    nbt::Tag dataTag;
-    dataTag.type = 12;
-    dataTag.longs.reserve(data.size());
+    std::vector<std::int64_t> longs;
+    longs.reserve(data.size());
     for (std::uint64_t w : data)
-      dataTag.longs.push_back(static_cast<std::int64_t>(w));
-    addCompoundField(container, "data", std::move(dataTag));
+      longs.push_back(static_cast<std::int64_t>(w));
+    addCompoundField(container, "data",
+                     nbt::Tag::makeLongArray(std::move(longs)));
   }
   return container;
 }
 
 nbt::Tag makeSavedTickList(const std::vector<terrain::SavedTick> &ticks) {
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = ticks.empty() ? 0 : 10;
-  list.list.reserve(ticks.size());
+  std::vector<nbt::Tag> items;
+  items.reserve(ticks.size());
   for (const terrain::SavedTick &tick : ticks) {
-    nbt::Tag entry;
-    entry.type = 10;
+    nbt::Tag entry = nbt::Tag::makeCompound();
     addCompoundField(entry, "i", makeStringTag(tick.id));
     addCompoundField(entry, "x", makeIntTag(tick.x));
     addCompoundField(entry, "y", makeIntTag(tick.y));
     addCompoundField(entry, "z", makeIntTag(tick.z));
     addCompoundField(entry, "t", makeIntTag(tick.delay));
     addCompoundField(entry, "p", makeIntTag(tick.priority));
-    list.list.push_back(std::move(entry));
+    items.push_back(std::move(entry));
   }
-  return list;
+  return nbt::Tag::makeList(ticks.empty() ? 0 : 10, std::move(items));
 }
 
 } // namespace
@@ -698,8 +663,7 @@ nbt::Tag makeSavedTickList(const std::vector<terrain::SavedTick> &ticks) {
 nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
                                    std::int64_t lastUpdateTime) {
   const ChunkStatus &status = ChunkStatus::byId(chunk.persistedStatus());
-  nbt::RootTag root;
-  root.value.type = 10;
+  nbt::RootTag root{"", nbt::Tag::makeCompound()};
   addCompoundField(root.value, "DataVersion", makeIntTag(4786));
   addCompoundField(root.value, "xPos", makeIntTag(chunk.pos().x));
   addCompoundField(root.value, "yPos", makeIntTag(chunk.minSectionY()));
@@ -720,11 +684,9 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
       const std::uint8_t v = layer.uniformValue();
       if (v == 0)
         return;
-      nbt::Tag tag;
-      tag.type = 7;
-      tag.bytes.assign(kLightLayerBytes,
-                       static_cast<std::int8_t>(v | (v << 4)));
-      addCompoundField(secTag, name, std::move(tag));
+      std::vector<std::int8_t> bytes(kLightLayerBytes,
+                                     static_cast<std::int8_t>(v | (v << 4)));
+      addCompoundField(secTag, name, nbt::Tag::makeByteArray(std::move(bytes)));
       return;
     }
     const auto &page = layer.packedPtr();
@@ -739,38 +701,32 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
     }
     if (allZero)
       return;
-    nbt::Tag tag;
-    tag.type = 7;
-    tag.bytes.resize(kLightLayerBytes);
+    std::vector<std::int8_t> bytes(kLightLayerBytes);
     for (std::size_t i = 0; i < kLightLayerBytes; ++i)
-      tag.bytes[i] = static_cast<std::int8_t>(
+      bytes[i] = static_cast<std::int8_t>(
           page->bytes[i].load(std::memory_order_relaxed));
-    addCompoundField(secTag, name, std::move(tag));
+    addCompoundField(secTag, name, nbt::Tag::makeByteArray(std::move(bytes)));
   };
   const auto emitPaddingSection = [&](nbt::Tag &listTag, int secY,
                                       std::size_t layerIdx) {
     if (!usePrecomputed)
       return;
-    nbt::Tag padTag;
-    padTag.type = 10;
+    nbt::Tag padTag = nbt::Tag::makeCompound();
     addCompoundField(padTag, "Y", makeByteTag(static_cast<std::int8_t>(secY)));
     if (layerIdx < preLight->blockLayers.size())
       addLayerTag(padTag, "BlockLight", preLight->blockLayers[layerIdx]);
     if (preLight->skyLightEnabled && layerIdx < preLight->skyLayers.size())
       addLayerTag(padTag, "SkyLight", preLight->skyLayers[layerIdx]);
-    if (padTag.compound.size() > 1)
-      listTag.list.push_back(std::move(padTag));
+    if (padTag.asCompound().size() > 1)
+      listTag.asList().push_back(std::move(padTag));
   };
 
-  nbt::Tag sectionsTag;
-  sectionsTag.type = 9;
-  sectionsTag.listElementType = 10;
-  sectionsTag.list.reserve(chunk.sections().size() + 2);
+  nbt::Tag sectionsTag = nbt::Tag::makeList(10);
+  sectionsTag.asList().reserve(chunk.sections().size() + 2);
   emitPaddingSection(sectionsTag, chunk.minSectionY() - 1, 0);
   for (std::size_t secIdx = 0; secIdx < chunk.sections().size(); ++secIdx) {
     const ProtoChunkSection &sec = chunk.sections()[secIdx];
-    nbt::Tag secTag;
-    secTag.type = 10;
+    nbt::Tag secTag = nbt::Tag::makeCompound();
     addCompoundField(secTag, "Y", makeByteTag(sec.sectionY()));
     addCompoundField(secTag, "block_states",
                      makeBlockStatesTag(packSectionBlocks(sec)));
@@ -785,26 +741,24 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
         addLayerTag(secTag, "SkyLight", preLight->skyLayers[layerIdx]);
     } else {
       if (sec.blockLight) {
-        nbt::Tag bl;
-        bl.type = 7;
         const auto &layer = *sec.blockLight;
-        bl.bytes.assign(reinterpret_cast<const std::int8_t *>(layer.data()),
-                        reinterpret_cast<const std::int8_t *>(layer.data()) +
-                            layer.size());
-        addCompoundField(secTag, "BlockLight", std::move(bl));
+        std::vector<std::int8_t> bytes(
+            reinterpret_cast<const std::int8_t *>(layer.data()),
+            reinterpret_cast<const std::int8_t *>(layer.data()) + layer.size());
+        addCompoundField(secTag, "BlockLight",
+                         nbt::Tag::makeByteArray(std::move(bytes)));
       }
       if (sec.skyLight) {
-        nbt::Tag sl;
-        sl.type = 7;
         const auto &skyLayer = *sec.skyLight;
-        sl.bytes.assign(
+        std::vector<std::int8_t> bytes(
             reinterpret_cast<const std::int8_t *>(skyLayer.data()),
             reinterpret_cast<const std::int8_t *>(skyLayer.data()) +
                 skyLayer.size());
-        addCompoundField(secTag, "SkyLight", std::move(sl));
+        addCompoundField(secTag, "SkyLight",
+                         nbt::Tag::makeByteArray(std::move(bytes)));
       }
     }
-    sectionsTag.list.push_back(std::move(secTag));
+    sectionsTag.asList().push_back(std::move(secTag));
   }
   emitPaddingSection(sectionsTag, chunk.minSectionY() + chunk.sectionCount(),
                      static_cast<std::size_t>(chunk.sectionCount() + 1));
@@ -813,28 +767,25 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
   if (chunk.isLightCorrect() || usePrecomputed)
     addCompoundField(root.value, "isLightOn", makeByteTag(1));
 
-  nbt::Tag beList;
-  beList.type = 9;
-  beList.listElementType = chunk.pendingBlockEntities().empty() ? 0 : 10;
-  beList.list = chunk.pendingBlockEntities();
-  addCompoundField(root.value, "block_entities", std::move(beList));
+  addCompoundField(
+      root.value, "block_entities",
+      nbt::Tag::makeList(chunk.pendingBlockEntities().empty() ? 0 : 10,
+                         chunk.pendingBlockEntities()));
 
   if (status.chunkType() == ChunkType::ProtoChunk) {
-    nbt::Tag entList;
-    entList.type = 9;
-    entList.listElementType = chunk.entities().empty() ? 0 : 10;
-    entList.list = chunk.entities();
-    addCompoundField(root.value, "entities", std::move(entList));
+    addCompoundField(
+        root.value, "entities",
+        nbt::Tag::makeList(chunk.entities().empty() ? 0 : 10, chunk.entities()));
 
     if (const CarvingMask *mask = chunk.carvingMask(); mask && !mask->empty()) {
       auto words = mask->toLongArray();
       if (!words.empty()) {
-        nbt::Tag maskTag;
-        maskTag.type = 12;
-        maskTag.longs.reserve(words.size());
+        std::vector<std::int64_t> longs;
+        longs.reserve(words.size());
         for (std::uint64_t w : words)
-          maskTag.longs.push_back(static_cast<std::int64_t>(w));
-        addCompoundField(root.value, "carving_mask", std::move(maskTag));
+          longs.push_back(static_cast<std::int64_t>(w));
+        addCompoundField(root.value, "carving_mask",
+                         nbt::Tag::makeLongArray(std::move(longs)));
       }
     }
   }
@@ -844,32 +795,28 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
   addCompoundField(root.value, "fluid_ticks",
                    makeSavedTickList(chunk.fluidTicks()));
 
-  nbt::Tag postProcTag;
-  postProcTag.type = 9;
-  postProcTag.listElementType = 9;
-  postProcTag.list.reserve(chunk.postProcessing().size());
+  nbt::Tag postProcTag = nbt::Tag::makeList(9);
+  auto &postProcList = postProcTag.asList();
+  postProcList.reserve(chunk.postProcessing().size());
   for (const auto &secList : chunk.postProcessing()) {
-    nbt::Tag inner;
-    inner.type = 9;
-    inner.listElementType = secList.empty() ? 0 : 2;
-    inner.list.reserve(secList.size());
+    std::vector<nbt::Tag> inner;
+    inner.reserve(secList.size());
     for (std::int16_t packedOffset : secList)
-      inner.list.push_back(makeShortTag(packedOffset));
-    postProcTag.list.push_back(std::move(inner));
+      inner.push_back(makeShortTag(packedOffset));
+    postProcList.push_back(
+        nbt::Tag::makeList(secList.empty() ? 0 : 2, std::move(inner)));
   }
   addCompoundField(root.value, "PostProcessing", std::move(postProcTag));
 
-  nbt::Tag hmTag;
-  hmTag.type = 10;
+  nbt::Tag hmTag = nbt::Tag::makeCompound();
   for (HeightmapType hmType : status.heightmapsAfter()) {
     if (const Heightmap *hm = chunk.findHeightmap(hmType)) {
-      nbt::Tag arr;
-      arr.type = 12;
-      arr.longs.reserve(hm->rawData().size());
+      std::vector<std::int64_t> longs;
+      longs.reserve(hm->rawData().size());
       for (std::uint64_t w : hm->rawData())
-        arr.longs.push_back(static_cast<std::int64_t>(w));
+        longs.push_back(static_cast<std::int64_t>(w));
       addCompoundField(hmTag, std::string(heightmapSerializationKey(hmType)),
-                       std::move(arr));
+                       nbt::Tag::makeLongArray(std::move(longs)));
     }
   }
   addCompoundField(root.value, "Heightmaps", std::move(hmTag));
@@ -973,10 +920,10 @@ decodeProtoChunkFromDecoded(const terrain::DecodedChunk &decoded, int minY,
 
   if (const nbt::Tag *structures = decoded.root.value.get("structures")) {
     if (const nbt::Tag *refs = structures->get("References");
-        refs && refs->type == 10) {
-      for (const auto &[structId, arrTag] : refs->compound) {
-        if (arrTag.type == 12) {
-          for (std::int64_t packedPos : arrTag.longs)
+        refs && refs->isCompound()) {
+      for (const auto &[structId, arrTag] : refs->asCompound()) {
+        if (arrTag.isLongArray()) {
+          for (std::int64_t packedPos : arrTag.asLongs())
             chunk.addStructureReference(structId, packedPos);
         }
       }

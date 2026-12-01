@@ -251,21 +251,21 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
   worldChunk->refreshRandomTickMask(count);
 
   for (const nbt::Tag &tag : proto->pendingBlockEntities()) {
-    if (tag.type != 10)
+    if (!tag.isCompound())
       continue;
     const nbt::Tag *idTag = tag.get("id");
     const nbt::Tag *xTag = tag.get("x");
     const nbt::Tag *yTag = tag.get("y");
     const nbt::Tag *zTag = tag.get("z");
-    if (!idTag || idTag->type != 8 || idTag->text.empty() ||
-        !xTag || xTag->type < 1 || xTag->type > 4 ||
-        !yTag || yTag->type < 1 || yTag->type > 4 ||
-        !zTag || zTag->type < 1 || zTag->type > 4) {
+    if (!idTag || !idTag->isString() || idTag->asStringView().empty() ||
+        !xTag || !xTag->isInteger() ||
+        !yTag || !yTag->isInteger() ||
+        !zTag || !zTag->isInteger()) {
       continue;
     }
-    const Pos bePos{static_cast<int>(xTag->number),
-                    static_cast<int>(yTag->number),
-                    static_cast<int>(zTag->number)};
+    const Pos bePos{static_cast<int>(xTag->asNumber()),
+                    static_cast<int>(yTag->asNumber()),
+                    static_cast<int>(zTag->asNumber())};
     if ((bePos.x >> 4) != pos_.x || (bePos.z >> 4) != pos_.z ||
         bePos.y < minY || bePos.y >= maxY) {
       continue;

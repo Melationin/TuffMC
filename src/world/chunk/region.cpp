@@ -31,7 +31,14 @@ constexpr std::size_t kMaxRegionChunks = 1024;
 constexpr std::size_t kMaxNbtBytes = 128u << 20;
 constexpr std::uint32_t kExternalFlag = 128;
 constexpr std::uint32_t kExternalChunkThreshold = 256;
-constexpr int kDeflateVersion = 2;
+constexpr std::size_t kLz4BlockSize = 1u << 16;
+constexpr std::uint8_t kLz4CompressionLevel = 6;
+constexpr std::uint8_t kLz4MethodRaw = 0x10;
+constexpr std::uint8_t kLz4MethodCompressed = 0x20;
+constexpr std::uint32_t kLz4Seed = 0x9747b28cU;
+
+std::atomic<std::uint8_t> gDefaultCompression{
+    static_cast<std::uint8_t>(Compression::Deflate)};
 
 std::uint32_t be32(const std::uint8_t *p) {
   return std::uint32_t(p[0]) << 24 | std::uint32_t(p[1]) << 16 |
@@ -42,6 +49,21 @@ void putBe32(std::uint8_t *p, std::uint32_t value) {
   p[1] = static_cast<std::uint8_t>(value >> 16);
   p[2] = static_cast<std::uint8_t>(value >> 8);
   p[3] = static_cast<std::uint8_t>(value);
+}
+void putLe32(std::uint8_t *p, std::uint32_t value) {
+  p[0] = static_cast<std::uint8_t>(value & 0xffu);
+  p[1] = static_cast<std::uint8_t>((value >> 8) & 0xffu);
+  p[2] = static_cast<std::uint8_t>((value >> 16) & 0xffu);
+  p[3] = static_cast<std::uint8_t>((value >> 24) & 0xffu);
+}
+void writeLz4Header(std::uint8_t *dst, std::uint8_t token,
+                    std::uint32_t compressedLen, std::uint32_t originalLen,
+                    std::uint32_t checksum) {
+  std::memcpy(dst, "LZ4Block", 8);
+  dst[8] = token;
+  putLe32(dst + 9, compressedLen);
+  putLe32(dst + 13, originalLen);
+  putLe32(dst + 17, checksum);
 }
 int floorDiv32(int value) { return value >= 0 ? value / 32 : -((-value + 31) / 32); }
 int floorMod32(int value) {
@@ -155,10 +177,11 @@ std::vector<std::uint8_t> lz4BlockStream(std::span<const std::uint8_t> input) {
     position += compressed;
   }
 }
-std::vector<std::uint8_t> deflateNbt(std::span<const std::uint8_t> nbtBytes) {
-  // zlib's deflateInit2(windowBits=15) produces the RegionFileVersion 2 stream.
+std::vector<std::uint8_t> deflateNbtWithWindow(
+    std::span<const std::uint8_t> nbtBytes, int windowBits) {
+  // windowBits=15 produces RegionFileVersion 2 (Deflate); 31 produces Gzip (1).
   z_stream stream{};
-  if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15, 8,
+  if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, windowBits, 8,
                    Z_DEFAULT_STRATEGY) != Z_OK)
     throw std::runtime_error("deflate initialization failed");
   struct Guard {
@@ -345,6 +368,123 @@ ChunkSlot locateChunk(const std::filesystem::path &directory, int chunkX,
   return result;
 }
 
+Compression defaultCompression() noexcept {
+  return static_cast<Compression>(
+      gDefaultCompression.load(std::memory_order_relaxed));
+}
+
+void setDefaultCompression(Compression compression) noexcept {
+  switch (compression) {
+  case Compression::Gzip:
+  case Compression::Deflate:
+  case Compression::None:
+  case Compression::Lz4:
+    gDefaultCompression.store(static_cast<std::uint8_t>(compression),
+                              std::memory_order_relaxed);
+    break;
+  }
+}
+
+bool configureCompression(std::string_view optionName) noexcept {
+  if (optionName == "deflate") {
+    setDefaultCompression(Compression::Deflate);
+    return true;
+  }
+  if (optionName == "lz4") {
+    setDefaultCompression(Compression::Lz4);
+    return true;
+  }
+  if (optionName == "none") {
+    setDefaultCompression(Compression::None);
+    return true;
+  }
+  return false;
+}
+
+std::vector<std::uint8_t> compressLz4BlockStream(
+    std::span<const std::uint8_t> input) {
+  std::vector<std::uint8_t> output;
+  const std::size_t maxBlockComp =
+      static_cast<std::size_t>(LZ4_compressBound(static_cast<int>(kLz4BlockSize)));
+  const std::size_t blockCount =
+      input.empty() ? 0 : (input.size() + kLz4BlockSize - 1) / kLz4BlockSize;
+  output.reserve(input.size() + (blockCount + 1) * 21);
+
+  std::vector<std::uint8_t> scratch(maxBlockComp);
+  const std::uint8_t rawToken =
+      static_cast<std::uint8_t>(kLz4MethodRaw | kLz4CompressionLevel);
+  const std::uint8_t compToken =
+      static_cast<std::uint8_t>(kLz4MethodCompressed | kLz4CompressionLevel);
+
+  for (std::size_t offset = 0; offset < input.size(); offset += kLz4BlockSize) {
+    const std::size_t origLen = std::min(kLz4BlockSize, input.size() - offset);
+    const std::uint8_t *src = input.data() + offset;
+    const std::uint32_t checksum =
+        XXH32(src, origLen, kLz4Seed) & 0x0fffffffU;
+
+    const int compLen = LZ4_compress_default(
+        reinterpret_cast<const char *>(src),
+        reinterpret_cast<char *>(scratch.data()), static_cast<int>(origLen),
+        static_cast<int>(scratch.size()));
+
+    const std::size_t headerPos = output.size();
+    if (compLen <= 0 || static_cast<std::size_t>(compLen) >= origLen) {
+      output.resize(headerPos + 21 + origLen);
+      writeLz4Header(output.data() + headerPos, rawToken,
+                     static_cast<std::uint32_t>(origLen),
+                     static_cast<std::uint32_t>(origLen), checksum);
+      std::memcpy(output.data() + headerPos + 21, src, origLen);
+    } else {
+      const std::size_t cLen = static_cast<std::size_t>(compLen);
+      output.resize(headerPos + 21 + cLen);
+      writeLz4Header(output.data() + headerPos, compToken,
+                     static_cast<std::uint32_t>(cLen),
+                     static_cast<std::uint32_t>(origLen), checksum);
+      std::memcpy(output.data() + headerPos + 21, scratch.data(), cLen);
+    }
+  }
+
+  const std::size_t eofPos = output.size();
+  output.resize(eofPos + 21);
+  writeLz4Header(output.data() + eofPos, rawToken, 0, 0, 0);
+  return output;
+}
+
+std::vector<std::uint8_t> decompressLz4BlockStream(
+    std::span<const std::uint8_t> input) {
+  return lz4BlockStream(input);
+}
+
+std::vector<std::uint8_t> compressChunkPayload(
+    std::span<const std::uint8_t> nbtBytes, Compression compression) {
+  switch (compression) {
+  case Compression::Gzip:
+    return deflateNbtWithWindow(nbtBytes, 31);
+  case Compression::Deflate:
+    return deflateNbtWithWindow(nbtBytes, 15);
+  case Compression::None:
+    return std::vector<std::uint8_t>(nbtBytes.begin(), nbtBytes.end());
+  case Compression::Lz4:
+    return compressLz4BlockStream(nbtBytes);
+  }
+  throw std::invalid_argument("unsupported region compression mode");
+}
+
+std::vector<std::uint8_t> decompressChunkPayload(
+    std::span<const std::uint8_t> payload, Compression compression) {
+  switch (compression) {
+  case Compression::Gzip:
+    return inflate(payload, 31);
+  case Compression::Deflate:
+    return inflate(payload, 15);
+  case Compression::None:
+    return std::vector<std::uint8_t>(payload.begin(), payload.end());
+  case Compression::Lz4:
+    return lz4BlockStream(payload);
+  }
+  throw std::invalid_argument("unsupported region compression mode");
+}
+
 ReadResult readChunkNbt(const std::filesystem::path &directory, int chunkX,
                         int chunkZ) {
   const ChunkSlot slot = locateChunk(directory, chunkX, chunkZ);
@@ -396,17 +536,10 @@ ReadResult readChunkNbt(const std::filesystem::path &directory, int chunkX,
       compressed = readAt(slot.path, recordStart + 5,
                           static_cast<std::size_t>(length - 1));
     }
-    std::vector<std::uint8_t> nbtBytes;
-    if (compression == 1)
-      nbtBytes = inflate(compressed, 31);
-    else if (compression == 2)
-      nbtBytes = inflate(compressed, 15);
-    else if (compression == 3)
-      nbtBytes = std::move(compressed);
-    else if (compression == 4)
-      nbtBytes = lz4BlockStream(compressed);
-    else
+    if (compression < 1 || compression > 4)
       return {ReadStatus::Unsupported, {}, "unsupported compression type"};
+    std::vector<std::uint8_t> nbtBytes = decompressChunkPayload(
+        compressed, static_cast<Compression>(compression));
     return {ReadStatus::Found, std::move(nbtBytes), {}};
   } catch (const std::exception &error) {
     return {ReadStatus::Corrupt, {}, error.what()};
@@ -415,13 +548,17 @@ ReadResult readChunkNbt(const std::filesystem::path &directory, int chunkX,
 
 WriteResult writeChunkNbt(const std::filesystem::path &directory, int chunkX,
                           int chunkZ, std::span<const std::uint8_t> nbtBytes,
-                          int timestampSeconds) {
+                          int timestampSeconds,
+                          std::optional<Compression> compression) {
   if (nbtBytes.empty() || nbtBytes.size() > kMaxNbtBytes ||
       timestampSeconds < 0)
     throw std::invalid_argument("raw NBT or timestamp is invalid");
+  const Compression activeCompression =
+      compression.value_or(defaultCompression());
+  const std::uint8_t versionByte = static_cast<std::uint8_t>(activeCompression);
   const ChunkSlot slot = locateChunk(directory, chunkX, chunkZ);
   std::filesystem::create_directories(directory);
-  const auto compressed = deflateNbt(nbtBytes);
+  const auto compressed = compressChunkPayload(nbtBytes, activeCompression);
   const std::size_t inlinePayload = compressed.size() + 1;
   const std::uint32_t internalSectors = sectorsFor(compressed.size() + 5);
   const bool external = internalSectors >= kExternalChunkThreshold;
@@ -483,7 +620,7 @@ WriteResult writeChunkNbt(const std::filesystem::path &directory, int chunkX,
   if (external) {
     payload.resize(kSectorBytes, 0);
     putBe32(payload.data(), 1);
-    payload[4] = static_cast<std::uint8_t>(kDeflateVersion | kExternalFlag);
+    payload[4] = static_cast<std::uint8_t>(versionByte | kExternalFlag);
     writeAt(slot.path, std::uint64_t(newSector) * kSectorBytes, payload);
     temp = tempPathFor(directory);
     TempFileGuard tempGuard(temp);
@@ -528,7 +665,7 @@ WriteResult writeChunkNbt(const std::filesystem::path &directory, int chunkX,
 
   payload.resize(neededSectors * kSectorBytes, 0);
   putBe32(payload.data(), static_cast<std::uint32_t>(inlinePayload));
-  payload[4] = static_cast<std::uint8_t>(kDeflateVersion);
+  payload[4] = versionByte;
   std::copy(compressed.begin(), compressed.end(), payload.begin() + 5);
   writeAt(slot.path, std::uint64_t(newSector) * kSectorBytes, payload);
 

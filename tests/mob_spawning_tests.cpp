@@ -347,8 +347,8 @@ void verifyMobRoundTrip(const char *typeId) {
   const auto mob = makeMobWithState(world, typeId, checksum);
   std::string error;
   const nbt::Tag tag = encodeEntityNbt(*mob, error);
-  require(tag.type == 10, std::string("encode failed for ") + typeId + ": " +
-                              error);
+  require(tag.type() == 10, std::string("encode failed for ") + typeId + ": " +
+                                error);
   World restored(-64, 320);
   DecodedGeneralEntity decoded = decodeEntityNbt(restored, tag);
   require(decoded.status == DecodeStatus::Ok && decoded.entity,
@@ -395,7 +395,7 @@ void testMobPassengerRoundTrip() {
   require(chicken->startRiding(*cow, true, false), "chicken rides cow");
   std::string error;
   const nbt::Tag tag = encodeEntityNbt(*cow, error);
-  require(tag.type == 10, "cow with passenger encodes: " + error);
+  require(tag.isCompound(), "cow with passenger encodes: " + error);
   World restored(-64, 320);
   DecodedGeneralEntity decoded = decodeEntityNbt(restored, tag);
   require(decoded.status == DecodeStatus::Ok && decoded.entity,
@@ -417,7 +417,7 @@ void testGeneralEntityRecord() {
   const auto mob = makeMobWithState(world, "minecraft:cow", checksum);
   std::string error;
   nbt::Tag tag = encodeEntityNbt(*mob, error);
-  require(tag.type == 10, "cow encodes: " + error);
+  require(tag.isCompound(), "cow encodes: " + error);
   GeneralEntityData record;
   record.tag = tag;
   record.uuid = mob->uuid;
@@ -455,22 +455,11 @@ void testUnsupportedPaths() {
           "non-mob type must be rejected by createMob");
   require(createMob(world, "minecraft:text_display") == nullptr,
           "unsupported mob type must be rejected by createMob");
-  nbt::Tag unknownId;
-  unknownId.type = 10;
-  nbt::Tag idTag;
-  idTag.type = 8;
-  idTag.text = "minecraft:text_display";
-  unknownId.compound.emplace("id", idTag);
-  nbt::Tag posTag;
-  posTag.type = 9;
-  posTag.listElementType = 6;
-  for (double value : {4.0, 64.0, 4.0}) {
-    nbt::Tag entry;
-    entry.type = 6;
-    entry.real = value;
-    posTag.list.push_back(entry);
-  }
-  unknownId.compound.emplace("Pos", posTag);
+  nbt::Tag unknownId = nbt::Tag::makeCompound();
+  unknownId.put("id", nbt::Tag::makeString("minecraft:text_display"));
+  unknownId.put("Pos", nbt::Tag::makeList(
+                           6, {nbt::Tag::makeDouble(4.0), nbt::Tag::makeDouble(64.0),
+                               nbt::Tag::makeDouble(4.0)}));
   const DecodedGeneralEntity unsupported = decodeEntityNbt(world, unknownId);
   require(unsupported.status == DecodeStatus::Unsupported,
           "unmodeled entity must be explicitly Unsupported");
@@ -479,25 +468,19 @@ void testUnsupportedPaths() {
   const auto mob = makeMobWithState(world, "minecraft:zombie", checksum);
   std::string error;
   nbt::Tag tag = encodeEntityNbt(*mob, error);
-  require(tag.type == 10, error);
-  nbt::Tag armor;
-  armor.type = 9;
-  armor.listElementType = 10;
-  tag.compound.emplace("ArmorItems", armor);
-  tag.compoundOrder.push_back("ArmorItems");
+  require(tag.isCompound(), error);
+  tag.put("ArmorItems", nbt::Tag::makeList(10));
   const DecodedGeneralEntity rejected = decodeEntityNbt(world, tag);
   require(rejected.status == DecodeStatus::Unsupported &&
               rejected.detail.find("ArmorItems") != std::string::npos,
           "unknown mob field must be explicitly rejected");
 
   nbt::Tag entityEntry = unknownId;
-  nbt::Tag uuid;
-  uuid.type = 11;
-  uuid.ints = {1, 2, 3, 4};
-  entityEntry.compound.emplace("UUID", uuid);
+  entityEntry.put("UUID", nbt::Tag::makeIntArray({1, 2, 3, 4}));
   nbt::RootTag root = emptyEntityRoot(0, 0);
-  nbt::Tag &list = root.value.compound.at("Entities");
-  list.list.push_back(entityEntry);
+  nbt::Tag *list = root.value.get("Entities");
+  require(list != nullptr && list->isList(), "Entities list must exist");
+  list->asList().push_back(entityEntry);
   const DecodedEntityChunk chunkDecoded =
       decodeEntityChunk(encodeEntityChunk(root));
   require(chunkDecoded.status == DecodeStatus::Unsupported,
@@ -1144,7 +1127,7 @@ void testAquaticSurvivalAndCategoryDespawn() {
     skeleton->setItemSlot(EquipmentSlot::Head, itemStack("minecraft:golden_helmet", 1));
     std::string error;
     const nbt::Tag tag = encodeEntityNbt(*skeleton, error);
-    require(tag.type == 10, "mob with equipment must encode: " + error);
+    require(tag.isCompound(), "mob with equipment must encode: " + error);
     const DecodedGeneralEntity decoded = decodeEntityNbt(world, tag);
     require(decoded.status == DecodeStatus::Ok && decoded.entity,
             "mob with equipment must decode: " + decoded.detail);

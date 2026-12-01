@@ -175,10 +175,7 @@ std::vector<Pos> withinManhattanSorted(Pos center, int range) {
 }
 
 void stripIgnoredBeeTag(nbt::Tag &tag, std::string_view key) {
-  if (tag.compound.erase(std::string(key)) > 0) {
-    auto &order = tag.compoundOrder;
-    order.erase(std::remove(order.begin(), order.end(), key), order.end());
-  }
+  tag.erase(key);
 }
 
 void stripIgnoredBeeTags(nbt::Tag &entityData) {
@@ -1582,20 +1579,16 @@ bool Bee::enterHive(World &world) {
 
   std::string err;
   nbt::Tag entityData = entity_codec::encodeEntityNbt(*this, err);
-  if (entityData.type != 10) {
+  if (!entityData.isCompound()) {
     return false;
   }
   stripIgnoredBeeTags(entityData);
 
-  nbt::Tag occupant;
-  occupant.type = 10;
-  occupant.compoundOrder = {"entity_data", "ticks_in_hive",
-                            "min_ticks_in_hive"};
-  occupant.compound.emplace("entity_data", std::move(entityData));
-  occupant.compound.emplace("ticks_in_hive", entity_nbt::intTag(3, 0));
-  occupant.compound.emplace(
-      "min_ticks_in_hive",
-      entity_nbt::intTag(3, hasNectar() ? 2400 : 600));
+  nbt::Tag occupant = nbt::Tag::makeCompound();
+  occupant.put("entity_data", std::move(entityData));
+  occupant.put("ticks_in_hive", entity_nbt::intTag(3, 0));
+  occupant.put("min_ticks_in_hive",
+               entity_nbt::intTag(3, hasNectar() ? 2400 : 600));
   hive->bees.push_back(std::move(occupant));
 
   if (savedFlowerPos_.has_value() &&
@@ -1899,14 +1892,16 @@ void Bee::readAdditionalSaveData(const nbt::Tag &compound) {
 
   hivePos_.reset();
   if (const nbt::Tag *hp = field(compound, "hive_pos");
-      hp && hp->type == 11 && hp->ints.size() == 3) {
-    hivePos_ = Pos{hp->ints[0], hp->ints[1], hp->ints[2]};
+      hp && hp->isIntArray() && hp->asInts().size() == 3) {
+    const auto &ints = hp->asInts();
+    hivePos_ = Pos{ints[0], ints[1], ints[2]};
   }
 
   savedFlowerPos_.reset();
   if (const nbt::Tag *fp = field(compound, "flower_pos");
-      fp && fp->type == 11 && fp->ints.size() == 3) {
-    savedFlowerPos_ = Pos{fp->ints[0], fp->ints[1], fp->ints[2]};
+      fp && fp->isIntArray() && fp->asInts().size() == 3) {
+    const auto &ints = fp->asInts();
+    savedFlowerPos_ = Pos{ints[0], ints[1], ints[2]};
   }
 
   anger_.readPersistentAngerSaveData(nullptr, compound);

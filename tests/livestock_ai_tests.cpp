@@ -213,7 +213,7 @@ void testPigTemptBreedFollowAndGrowth() {
     pigA->setAge(0);
     std::string err;
     nbt::Tag nbtTag = entity_codec::encodeEntityNbt(*pigA, err);
-    CHECK(nbtTag.type == 10);
+    CHECK(nbtTag.type() == 10);
     auto decoded = entity_codec::decodeEntityNbt(world, nbtTag);
     CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
     auto decodedPig = std::dynamic_pointer_cast<Pig>(decoded.entity);
@@ -438,7 +438,7 @@ void testSheepEatGrassShearAndBreed() {
     // NBT round-trip preserves Color & Sheared.
     std::string err;
     nbt::Tag tag = entity_codec::encodeEntityNbt(*sheepA, err);
-    CHECK(tag.type == 10);
+    CHECK(tag.type() == 10);
     auto decoded = entity_codec::decodeEntityNbt(world, tag);
     CHECK(decoded.status == entity_codec::DecodeStatus::Ok);
     auto decodedSheep = std::dynamic_pointer_cast<Sheep>(decoded.entity);

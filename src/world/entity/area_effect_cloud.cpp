@@ -288,21 +288,19 @@ void AreaEffectCloud::readAdditionalSaveData(const nbt::Tag &compound) {
       0.0f, kMaxRadius);
   ownerUuid_.reset();
   if (const nbt::Tag *ownerTag = entity_nbt::field(compound, "Owner")) {
-    if (ownerTag->type == 11 && ownerTag->ints.size() == 4) {
-      ownerUuid_ = EntityUuid{ownerTag->ints[0], ownerTag->ints[1],
-                              ownerTag->ints[2], ownerTag->ints[3]};
+    if (ownerTag->isIntArray() && ownerTag->asInts().size() == 4) {
+      const auto &ints = ownerTag->asInts();
+      ownerUuid_ = EntityUuid{ints[0], ints[1], ints[2], ints[3]};
     }
   }
   potionContents_ = ItemComponentData{};
   if (const nbt::Tag *pc = entity_nbt::field(compound, "potion_contents")) {
-    if (pc->type == 10) {
-      nbt::Tag dummyStack;
-      dummyStack.type = 10;
+    if (pc->isCompound()) {
+      nbt::Tag dummyStack = nbt::Tag::makeCompound();
       entity_nbt::addTag(dummyStack, "id",
                          entity_nbt::strTag("minecraft:potion"));
       entity_nbt::addTag(dummyStack, "count", entity_nbt::intTag(3, 1));
-      nbt::Tag comps;
-      comps.type = 10;
+      nbt::Tag comps = nbt::Tag::makeCompound();
       entity_nbt::addTag(comps, "minecraft:potion_contents", *pc);
       entity_nbt::addTag(dummyStack, "components", std::move(comps));
       if (const auto decoded = decodeItemStackNbt(dummyStack))

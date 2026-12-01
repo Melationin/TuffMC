@@ -32,23 +32,27 @@ struct BlockTupleHash {
 };
 
 const nbt::Tag *field(const nbt::Tag &root, std::string_view key) {
-  return root.get(std::string(key));
+  return root.get(key);
 }
 std::optional<int> integer(const nbt::Tag &root, std::string_view key) {
   const nbt::Tag *value = field(root, key);
-  if (!value || value->type != 3)
+  if (!value || !value->isInt())
     return std::nullopt;
-  return static_cast<int>(value->number);
+  return static_cast<int>(value->asNumber());
+}
+std::string_view stringView(const nbt::Tag &root, std::string_view key) {
+  const nbt::Tag *value = field(root, key);
+  return value && value->isString() ? value->asStringView()
+                                    : std::string_view{};
 }
 std::string stringValue(const nbt::Tag &root, std::string_view key) {
-  const nbt::Tag *value = field(root, key);
-  return value && value->type == 8 ? value->text : std::string{};
+  return std::string(stringView(root, key));
 }
 bool parseSectionY(const nbt::Tag &section, std::int8_t &y) {
   const nbt::Tag *value = field(section, "Y");
-  if (!value || value->type != 1)
+  if (!value || !value->isByte())
     return false;
-  y = static_cast<std::int8_t>(value->number);
+  y = static_cast<std::int8_t>(value->asNumber());
   return true;
 }
 std::optional<std::size_t> packedCell(std::size_t bits,
@@ -66,45 +70,80 @@ std::optional<std::size_t> packedCell(std::size_t bits,
   return static_cast<std::size_t>((data[longIndex] >> offset) &
                                   ((std::uint64_t{1} << bits) - 1));
 }
-bool parseBlockState(const nbt::Tag &tag, PaletteEntry &entry,
-                     bool allowUnimplementedBlocks = false,
-                     bool *resolved = nullptr) {
+bool parseBlockStateFast(const nbt::Tag &tag, BlockState &outState,
+                         std::string_view &outName, bool &outIsKnownBlock,
+                         bool allowUnimplementedBlocks, bool *resolved,
+                         bool *supported) {
   if (resolved)
     *resolved = false;
-  if (tag.type != 10)
+  if (supported)
+    *supported = false;
+  outState = {};
+  outIsKnownBlock = false;
+  if (!tag.isCompound())
     return false;
-  entry.name = stringValue(tag, "Name");
-  if (entry.name.empty())
+  outName = stringView(tag, "Name");
+  if (outName.empty())
     return false;
-  entry.properties.clear();
-  if (const nbt::Tag *properties = field(tag, "Properties")) {
-    if (properties->type != 10)
+  const nbt::Tag *properties = field(tag, "Properties");
+  if (properties) {
+    if (!properties->isCompound())
       return false;
-    for (const auto &[name, value] : properties->compound) {
-      if (value.type != 8)
+    for (const auto &[name, value] : properties->asCompound()) {
+      (void)name;
+      if (!value.isString())
         return false;
-      entry.properties[name] = value.text;
     }
   }
-  const Block *block = findBlockByName(entry.name);
+  const Block *block = findBlockByName(outName);
   // Registry identity and state schemas may be present before simulation is
   // implemented. Do not make such chunks writable as if behavior were complete.
   // TODO: provide a read-only representation for unsupported block behavior.
-  if (!block || (!allowUnimplementedBlocks && !block->supported())) {
-    entry.supported = false;
-    entry.state = {};
+  if (!block)
     return true;
-  }
-  std::uint32_t variant = 0;
-  if (!block->stateDefinition().variantOf(entry.properties, variant)) {
-    entry.supported = false;
-    entry.state = {};
+  outIsKnownBlock = true;
+  if (!allowUnimplementedBlocks && !block->supported())
     return true;
+  std::uint32_t variant = block->stateDefinition().defaultVariant();
+  if (properties) {
+    for (const auto &[name, value] : properties->asCompound()) {
+      if (!block->stateDefinition().with(variant, name, value.asStringView(),
+                                         variant))
+        return true;
+    }
   }
   if (resolved)
     *resolved = true;
-  entry.supported = block->supported();
-  entry.state = BlockState::fromId(block->firstState() + variant);
+  if (supported)
+    *supported = block->supported();
+  outState = BlockState::fromId(block->firstState() + variant);
+  return true;
+}
+bool parseBlockState(const nbt::Tag &tag, PaletteEntry &entry,
+                     bool allowUnimplementedBlocks = false,
+                     bool *resolved = nullptr) {
+  std::string_view nameView;
+  bool isKnownBlock = false;
+  bool isResolved = false;
+  bool isSupported = false;
+  if (!parseBlockStateFast(tag, entry.state, nameView, isKnownBlock,
+                           allowUnimplementedBlocks, &isResolved,
+                           &isSupported)) {
+    if (resolved)
+      *resolved = false;
+    return false;
+  }
+  if (resolved)
+    *resolved = isResolved;
+  entry.name = std::string(nameView);
+  entry.supported = isSupported;
+  entry.properties.clear();
+  if (!isResolved) {
+    if (const nbt::Tag *properties = field(tag, "Properties")) {
+      for (const auto &[name, value] : properties->asCompound())
+        entry.properties.emplace(name, value.asStringView());
+    }
+  }
   return true;
 }
 std::optional<PackedBlockStates>
@@ -114,23 +153,24 @@ parseBlockStates(const nbt::Tag &sectionTag, std::string &error,
   const nbt::Tag *container = field(sectionTag, "block_states");
   if (!container)
     return std::nullopt;
-  if (container->type != 10) {
+  if (!container->isCompound()) {
     error = "block_states is not a compound";
     return std::nullopt;
   }
   const nbt::Tag *palette = field(*container, "palette");
-  if (!palette || palette->type != 9 ||
-      palette->listElementType != 10 || palette->list.empty()) {
+  if (!palette || !palette->isList() ||
+      palette->listElementType() != 10 || palette->asList().empty()) {
     error = "block_states palette is invalid";
     return std::nullopt;
   }
+  const auto &paletteList = palette->asList();
   PackedBlockStates result;
-  if (palette->list.size() > 4096) {
+  if (paletteList.size() > 4096) {
     error = "block_states palette exceeds 4096 entries";
     return std::nullopt;
   }
-  result.palette.reserve(palette->list.size());
-  for (const nbt::Tag &entry : palette->list) {
+  result.palette.reserve(paletteList.size());
+  for (const nbt::Tag &entry : paletteList) {
     PaletteEntry decoded;
     bool resolved = false;
     if (!parseBlockState(entry, decoded, allowUnimplementedBlocks, &resolved)) {
@@ -146,17 +186,18 @@ parseBlockStates(const nbt::Tag &sectionTag, std::string &error,
   }
   const nbt::Tag *storage = field(*container, "data");
   if (result.palette.size() == 1) {
-    if (storage && (storage->type != 12 || !storage->longs.empty())) {
+    if (storage && (!storage->isLongArray() || !storage->asLongs().empty())) {
       error = "single palette has unexpected data";
       return std::nullopt;
     }
     result.bitsPerEntry = 0;
     return result;
   }
-  if (!storage || storage->type != 12) {
+  if (!storage || !storage->isLongArray()) {
     error = "multi palette has no data";
     return std::nullopt;
   }
+  const auto &storageLongs = storage->asLongs();
   unsigned bits = std::max(
       4u, static_cast<unsigned>(std::bit_width(result.palette.size() - 1)));
   if (bits > 32) {
@@ -164,12 +205,12 @@ parseBlockStates(const nbt::Tag &sectionTag, std::string &error,
     return std::nullopt;
   }
   const std::size_t perLong = 64 / bits;
-  if (storage->longs.size() != (kCells + perLong - 1) / perLong) {
+  if (storageLongs.size() != (kCells + perLong - 1) / perLong) {
     error = "palette data length is invalid";
     return std::nullopt;
   }
   result.bitsPerEntry = static_cast<int>(bits);
-  result.data.assign(storage->longs.begin(), storage->longs.end());
+  result.data.assign(storageLongs.begin(), storageLongs.end());
   for (std::size_t i = 0; i < kCells; ++i) {
     const auto value = packedCell(bits, result.data, i);
     if (!value || *value >= result.palette.size()) {
@@ -212,54 +253,56 @@ parseBiomes(const nbt::Tag &sectionTag, std::string &error) {
   const nbt::Tag *container = field(sectionTag, "biomes");
   if (!container)
     return std::nullopt;
-  if (container->type != 10) {
+  if (!container->isCompound()) {
     error = "biomes is not a compound";
     return std::nullopt;
   }
   const nbt::Tag *palette = field(*container, "palette");
   if (!palette)
     return std::nullopt;
-  if (palette->type != 9 || palette->list.empty()) {
+  if (!palette->isList() || palette->asList().empty()) {
     error = "biomes palette is invalid";
     return std::nullopt;
   }
-  if (palette->list.size() > PackedBiomes::CellCount) {
+  const auto &paletteList = palette->asList();
+  if (paletteList.size() > PackedBiomes::CellCount) {
     error = "biomes palette exceeds 64 entries";
     return std::nullopt;
   }
   PackedBiomes result;
-  result.palette.reserve(palette->list.size());
-  for (const nbt::Tag &entry : palette->list) {
-    if (entry.type != 8 || entry.text.empty()) {
+  result.palette.reserve(paletteList.size());
+  for (const nbt::Tag &entry : paletteList) {
+    if (!entry.isString() || entry.asStringView().empty()) {
       error = "biomes palette entry is not a valid string";
       return std::nullopt;
     }
-    result.palette.push_back(entry.text);
+    result.palette.emplace_back(entry.asStringView());
   }
   const nbt::Tag *storage = field(*container, "data");
   if (result.palette.size() == 1) {
-    if (storage && (storage->type != 12 || !storage->longs.empty())) {
+    if (storage && (!storage->isLongArray() || !storage->asLongs().empty())) {
       error = "single biome palette has unexpected data";
       return std::nullopt;
     }
     result.bitsPerEntry = 0;
     return result;
   }
-  if (!storage || storage->type != 12) {
+  if (!storage || !storage->isLongArray()) {
     error = "multi biome palette has no data";
     return std::nullopt;
   }
+  const auto &storageLongs = storage->asLongs();
   const unsigned bits =
       static_cast<unsigned>(std::bit_width(result.palette.size() - 1));
   const std::size_t perLong = 64 / bits;
   const std::size_t expectedLongs =
       (PackedBiomes::CellCount + perLong - 1) / perLong;
-  if (storage->longs.size() != expectedLongs) {
+  if (storageLongs.size() != expectedLongs) {
     error = "biome palette data length is invalid";
     return std::nullopt;
   }
   result.bitsPerEntry = static_cast<int>(bits);
-  result.data.assign(storage->longs.begin(), storage->longs.end());
+  result.data.assign(storageLongs.begin(), storageLongs.end());
   for (std::size_t i = 0; i < PackedBiomes::CellCount; ++i) {
     const auto value = packedCell(bits, result.data, i);
     if (!value || *value >= result.palette.size()) {
@@ -277,13 +320,14 @@ bool parseLightLayer(const nbt::Tag &sectionTag, std::string_view key,
   const nbt::Tag *tag = field(sectionTag, key);
   if (!tag)
     return true;
-  if (tag->type != 7 || tag->bytes.size() != kLightNibbleBytes) {
+  if (!tag->isByteArray() || tag->asBytes().size() != kLightNibbleBytes) {
     error = std::string(key) + " is not a 2048-byte array";
     return false;
   }
+  const auto &src = tag->asBytes();
   auto &arr = out.emplace();
   for (std::size_t i = 0; i < kLightNibbleBytes; ++i)
-    arr[i] = static_cast<std::uint8_t>(tag->bytes[i]);
+    arr[i] = static_cast<std::uint8_t>(src[i]);
   return true;
 }
 
@@ -296,42 +340,33 @@ bool isAllZeroLight(const std::array<std::uint8_t, kLightNibbleBytes> &bytes) {
 }
 
 void setCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  if (auto it = compound.compound.find(key); it != compound.compound.end()) {
-    it->second = std::move(value);
-    return;
-  }
-  compound.compoundOrder.push_back(key);
-  compound.compound.emplace(std::move(key), std::move(value));
+  compound.put(std::move(key), std::move(value));
 }
 
 void eraseCompoundField(nbt::Tag &compound, std::string_view key) {
-  auto erased = compound.compound.erase(std::string(key));
-  if (erased > 0)
-    std::erase(compound.compoundOrder, key);
+  compound.erase(key);
 }
 
 nbt::Tag makeLightByteArrayTag(
     const std::array<std::uint8_t, kLightNibbleBytes> &bytes) {
-  nbt::Tag tag;
-  tag.type = 7;
-  tag.bytes.resize(kLightNibbleBytes);
+  std::vector<std::int8_t> vec(kLightNibbleBytes);
   for (std::size_t i = 0; i < kLightNibbleBytes; ++i)
-    tag.bytes[i] = static_cast<std::int8_t>(bytes[i]);
-  return tag;
+    vec[i] = static_cast<std::int8_t>(bytes[i]);
+  return nbt::Tag::makeByteArray(std::move(vec));
 }
 
 bool parseMovingPistonEntity(const nbt::Tag &entry, int chunkX, int chunkZ,
                                 MovingPistonEntity &out, bool &supported,
                                 std::string &error) {
   supported = false;
-  if (entry.type != 10) {
+  if (!entry.isCompound()) {
     error = "block entity is not a compound";
     return false;
   }
   const nbt::Tag *id = field(entry, "id");
-  if (!id || id->type != 8)
+  if (!id || !id->isString())
     return false;
-  if (id->text != "minecraft:piston")
+  if (id->asStringView() != "minecraft:piston")
     return true;
 
   supported = true;
@@ -343,52 +378,56 @@ bool parseMovingPistonEntity(const nbt::Tag &entry, int chunkX, int chunkZ,
   const nbt::Tag *progress = field(entry, "progress");
   const nbt::Tag *extending = field(entry, "extending");
   const nbt::Tag *source = field(entry, "source");
-  if (!x || x->type != 3 || !y || y->type != 3 || !z || z->type != 3 ||
-      !state || state->type != 10 || !facing || facing->type != 1 ||
-      !progress || progress->type != 5 || !extending ||
-      extending->type != 1 || !source || source->type != 1) {
+  if (!x || !x->isInt() || !y || !y->isInt() || !z || !z->isInt() ||
+      !state || !state->isCompound() || !facing || !facing->isByte() ||
+      !progress || !progress->isFloat() || !extending ||
+      !extending->isByte() || !source || !source->isByte()) {
     error = "moving piston block entity is missing or has invalid fields";
     return false;
   }
-  out.x = static_cast<int>(x->number);
-  out.y = static_cast<int>(y->number);
-  out.z = static_cast<int>(z->number);
+  out.x = static_cast<int>(x->asNumber());
+  out.y = static_cast<int>(y->asNumber());
+  out.z = static_cast<int>(z->asNumber());
   if ((out.x >> 4) != chunkX || (out.z >> 4) != chunkZ) {
     error = "moving piston block entity is outside its chunk";
     return false;
   }
-  PaletteEntry parsed;
-  if (!parseBlockState(*state, parsed) || !parsed.supported) {
+  std::string_view movedName;
+  bool knownMoved = false;
+  bool resolvedMoved = false;
+  bool supportedMoved = false;
+  if (!parseBlockStateFast(*state, out.movedState, movedName, knownMoved, false,
+                           &resolvedMoved, &supportedMoved) ||
+      !resolvedMoved || !supportedMoved) {
     error = "moving piston movedState is unknown or unsupported";
     return false;
   }
-  out.movedState = parsed.state;
-  const int facingValue = static_cast<int>(facing->number);
+  const int facingValue = static_cast<int>(facing->asNumber());
   if (facingValue < 0 || facingValue > 5) {
     error = "moving piston facing is outside Direction legacy ids";
     return false;
   }
   out.facing = static_cast<std::uint8_t>(facingValue);
-  if (!std::isfinite(progress->real)) {
+  if (!std::isfinite(progress->asReal())) {
     error = "moving piston progress is not finite";
     return false;
   }
-  out.progressO = static_cast<float>(progress->real);
-  if ((extending->number != 0 && extending->number != 1) ||
-      (source->number != 0 && source->number != 1)) {
+  out.progressO = static_cast<float>(progress->asReal());
+  if ((extending->asNumber() != 0 && extending->asNumber() != 1) ||
+      (source->asNumber() != 0 && source->asNumber() != 1)) {
     error = "moving piston extending/source is not a boolean byte";
     return false;
   }
-  out.extending = extending->number != 0;
-  out.source = source->number != 0;
+  out.extending = extending->asNumber() != 0;
+  out.source = source->asNumber() != 0;
   if (const nbt::Tag *keepPacked = field(entry, "keepPacked")) {
-    if (keepPacked->type != 1 || keepPacked->number != 0) {
+    if (!keepPacked->isByte() || keepPacked->asNumber() != 0) {
       error = "keepPacked moving piston entities are unsupported";
       return false;
     }
   }
   if (const nbt::Tag *components = field(entry, "components")) {
-    if (components->type != 10 || !components->compound.empty()) {
+    if (!components->isCompound() || !components->asCompound().empty()) {
       error = "moving piston components are unsupported";
       return false;
     }
@@ -397,7 +436,7 @@ bool parseMovingPistonEntity(const nbt::Tag &entry, int chunkX, int chunkZ,
                                     std::equal_to<>>
       allowed{"id", "x", "y", "z", "keepPacked", "components",
               "blockState", "facing", "progress", "extending", "source"};
-  for (const auto &[key, value] : entry.compound) {
+  for (const auto &[key, value] : entry.asCompound()) {
     (void)value;
     if (!allowed.contains(key)) {
       error = "moving piston block entity has unknown field: " + key;
@@ -443,39 +482,40 @@ std::vector<SavedTick> parseTickList(const nbt::RootTag &root,
   const nbt::Tag *list = field(root.value, key);
   if (!list)
     return result;
-  if (list->type != 9 ||
-      (!list->list.empty() && list->listElementType != 10)) {
+  if (!list->isList() ||
+      (!list->asList().empty() && list->listElementType() != 10)) {
     error = std::string(key) + " is not a compound list";
     return {};
   }
-  for (const nbt::Tag &tick : list->list) {
+  for (const nbt::Tag &tick : list->asList()) {
     const nbt::Tag *id = field(tick, "i");
     const nbt::Tag *x = field(tick, "x");
     const nbt::Tag *y = field(tick, "y");
     const nbt::Tag *z = field(tick, "z");
     const nbt::Tag *delay = field(tick, "t");
     const nbt::Tag *priority = field(tick, "p");
-    if (!id || id->type != 8 || !x || x->type != 3 || !y || y->type != 3 ||
-        !z || z->type != 3 || !delay || delay->type != 3 || !priority ||
-        priority->type != 3) {
+    if (!id || !id->isString() || !x || !x->isInt() || !y || !y->isInt() ||
+        !z || !z->isInt() || !delay || !delay->isInt() || !priority ||
+        !priority->isInt()) {
       error = std::string(key) + " contains an invalid tick";
       return {};
     }
     result.push_back(
-        {id->text, static_cast<int>(x->number), static_cast<int>(y->number),
-         static_cast<int>(z->number), static_cast<int>(delay->number),
-         std::clamp(static_cast<int>(priority->number), -3, 3)});
+        {id->asString(), static_cast<int>(x->asNumber()),
+         static_cast<int>(y->asNumber()), static_cast<int>(z->asNumber()),
+         static_cast<int>(delay->asNumber()),
+         std::clamp(static_cast<int>(priority->asNumber()), -3, 3)});
   }
   return result;
 }
 nbt::Tag *mutableField(nbt::Tag &root, std::string_view key) {
-  return root.get(std::string(key));
+  return root.get(key);
 }
 nbt::Tag *sectionAt(nbt::RootTag &root, std::int8_t y) {
   nbt::Tag *sections = mutableField(root.value, "sections");
-  if (!sections || sections->type != 9)
+  if (!sections || !sections->isList())
     return nullptr;
-  for (nbt::Tag &section : sections->list) {
+  for (nbt::Tag &section : sections->asList()) {
     std::int8_t found = 0;
     if (parseSectionY(section, found) && found == y)
       return &section;
@@ -532,14 +572,14 @@ std::size_t longCountForBits(unsigned bits) {
 }
 
 bool validateEditableRoot(const nbt::RootTag &root, std::string &error) {
-  if (root.value.type != 10) {
+  if (!root.value.isCompound()) {
     error = "chunk root is not a compound";
     return false;
   }
   const auto version = integer(root.value, "DataVersion");
   const auto x = integer(root.value, "xPos");
   const auto z = integer(root.value, "zPos");
-  const std::string status = stringValue(root.value, "Status");
+  const std::string_view status = stringView(root.value, "Status");
   if (!version || *version != kDataVersion || !x || !z ||
       *x < kMinChunkCoordinate || *x > kMaxChunkCoordinate ||
       *z < kMinChunkCoordinate || *z > kMaxChunkCoordinate ||
@@ -548,8 +588,8 @@ bool validateEditableRoot(const nbt::RootTag &root, std::string &error) {
     return false;
   }
   const nbt::Tag *sections = field(root.value, "sections");
-  if (!sections || sections->type != 9 ||
-      sections->listElementType != 10) {
+  if (!sections || !sections->isList() ||
+      sections->listElementType() != 10) {
     error = "sections is not a compound list";
     return false;
   }
@@ -557,26 +597,15 @@ bool validateEditableRoot(const nbt::RootTag &root, std::string &error) {
 }
 
 nbt::Tag makePaletteEntry(const BlockState &state) {
-  nbt::Tag entry;
-  entry.type = 10;
-  nbt::Tag name;
-  name.type = 8;
-  name.text = state.name();
-  entry.compound.emplace("Name", std::move(name));
-  entry.compoundOrder.emplace_back("Name");
+  nbt::Tag entry = nbt::Tag::makeCompound();
+  entry.put("Name", nbt::Tag::makeString(state.nameView()));
   auto properties = state.properties();
   if (!properties.empty()) {
-    nbt::Tag values;
-    values.type = 10;
+    nbt::Tag values = nbt::Tag::makeCompound();
     for (auto &[key, value] : properties) {
-      nbt::Tag tag;
-      tag.type = 8;
-      tag.text = std::move(value);
-      values.compound.emplace(key, std::move(tag));
-      values.compoundOrder.push_back(key);
+      values.put(key, nbt::Tag::makeString(value));
     }
-    entry.compound.emplace("Properties", std::move(values));
-    entry.compoundOrder.emplace_back("Properties");
+    entry.put("Properties", std::move(values));
   }
   return entry;
 }
@@ -599,49 +628,52 @@ selectedSectionEdits(const SectionPatchGroup &group, const EditView &edits) {
 
 bool prepareSectionPatch(SectionPatchGroup &group, const EditView &edits,
                          std::string &error) {
-  if (group.palette->list.empty() ||
-      group.palette->list.size() > kCells) {
+  const auto &paletteList = group.palette->asList();
+  if (paletteList.empty() || paletteList.size() > kCells) {
     error = "section block_states palette is invalid";
     return false;
   }
   group.paletteIndex.clear();
-  for (std::size_t i = 0; i < group.palette->list.size(); ++i) {
-    PaletteEntry parsed;
+  for (std::size_t i = 0; i < paletteList.size(); ++i) {
+    BlockState parsedState;
+    std::string_view parsedName;
+    bool isKnownBlock = false;
     // 世界生成区块可以包含“已注册但未实现模拟”的状态；补丁只需保留它们。
     // 未注册名称仍然拒绝。
-    if (!parseBlockState(group.palette->list[i], parsed,
-                         /*allowUnimplementedBlocks=*/true) ||
-        findBlockByName(parsed.name) == nullptr) {
+    if (!parseBlockStateFast(paletteList[i], parsedState, parsedName,
+                             isKnownBlock, /*allowUnimplementedBlocks=*/true,
+                             nullptr, nullptr) ||
+        !isKnownBlock) {
       error = "target section has an invalid or unknown palette state";
       return false;
     }
-    group.paletteIndex.emplace(parsed.state.id(), i);
+    group.paletteIndex.emplace(parsedState.id(), i);
   }
 
-  const unsigned oldBits =
-      bitsForPalette(group.palette->list.size());
+  const unsigned oldBits = bitsForPalette(paletteList.size());
   if (oldBits) {
-    if (!group.data || group.data->type != 12 ||
-        group.data->longs.size() != longCountForBits(oldBits)) {
+    if (!group.data || !group.data->isLongArray() ||
+        group.data->asLongs().size() != longCountForBits(oldBits)) {
       error = "existing palette data length is invalid";
       return false;
     }
+    const auto &dataLongs = group.data->asLongs();
     const std::size_t perLong = 64 / oldBits;
     const std::uint64_t mask = (std::uint64_t{1} << oldBits) - 1;
     std::array<std::uint16_t, kCells> cells{};
     for (std::size_t i = 0; i < kCells; ++i) {
       const std::uint64_t word =
-          static_cast<std::uint64_t>(group.data->longs[i / perLong]);
+          static_cast<std::uint64_t>(dataLongs[i / perLong]);
       const auto value = static_cast<std::size_t>(
           (word >> ((i % perLong) * oldBits)) & mask);
-      if (value >= group.palette->list.size()) {
+      if (value >= paletteList.size()) {
         error = "existing palette index is out of range";
         return false;
       }
       cells[i] = static_cast<std::uint16_t>(value);
     }
   } else if (group.data &&
-             (group.data->type != 12 || !group.data->longs.empty())) {
+             (!group.data->isLongArray() || !group.data->asLongs().empty())) {
     error = "single palette has unexpected data";
     return false;
   }
@@ -652,7 +684,7 @@ bool prepareSectionPatch(SectionPatchGroup &group, const EditView &edits,
     if (!group.paletteIndex.contains(id))
       missingStates.insert(id);
   }
-  if (group.palette->list.size() + missingStates.size() > kCells) {
+  if (paletteList.size() + missingStates.size() > kCells) {
     error = "block_states palette would exceed 4096 entries";
     return false;
   }
@@ -661,18 +693,19 @@ bool prepareSectionPatch(SectionPatchGroup &group, const EditView &edits,
 
 bool applySectionPatch(SectionPatchGroup &group, const EditView &edits,
                        std::size_t &changedCells, std::string &error) {
-  const unsigned oldBits =
-      bitsForPalette(group.palette->list.size());
+  auto &paletteList = group.palette->asList();
+  const unsigned oldBits = bitsForPalette(paletteList.size());
   std::array<std::uint16_t, kCells> cells{};
   if (oldBits) {
+    const auto &dataLongs = group.data->asLongs();
     const std::size_t perLong = 64 / oldBits;
     const std::uint64_t mask = (std::uint64_t{1} << oldBits) - 1;
     for (std::size_t i = 0; i < kCells; ++i) {
       const std::uint64_t word =
-          static_cast<std::uint64_t>(group.data->longs[i / perLong]);
+          static_cast<std::uint64_t>(dataLongs[i / perLong]);
       const auto value = static_cast<std::size_t>(
           (word >> ((i % perLong) * oldBits)) & mask);
-      if (value >= group.palette->list.size()) {
+      if (value >= paletteList.size()) {
         error = "existing palette index is out of range";
         return false;
       }
@@ -691,12 +724,12 @@ bool applySectionPatch(SectionPatchGroup &group, const EditView &edits,
     const BlockState state = edits.state(editIndex);
     auto found = targetIndex.find(state.id());
     if (found == targetIndex.end()) {
-      if (group.palette->list.size() + addedPalette.size() >= kCells) {
+      if (paletteList.size() + addedPalette.size() >= kCells) {
         error = "block_states palette would exceed 4096 entries";
         return false;
       }
       const std::size_t index =
-          group.palette->list.size() + addedPalette.size();
+          paletteList.size() + addedPalette.size();
       addedPalette.push_back(makePaletteEntry(state));
       found = targetIndex.emplace(state.id(), index).first;
     }
@@ -710,30 +743,31 @@ bool applySectionPatch(SectionPatchGroup &group, const EditView &edits,
     return true;
 
   for (nbt::Tag &entry : addedPalette)
-    group.palette->list.push_back(std::move(entry));
+    paletteList.push_back(std::move(entry));
 
-  const unsigned bits = bitsForPalette(group.palette->list.size());
+  const unsigned bits = bitsForPalette(paletteList.size());
   if (bits == 0) {
     if (group.data) {
-      group.data->type = 12;
-      group.data->longs.clear();
+      if (group.data->isLongArray())
+        group.data->asLongs().clear();
+      else
+        *group.data = nbt::Tag::makeLongArray();
     }
     changedCells += changed;
     return true;
   }
   if (!group.data) {
-    nbt::Tag fresh;
-    fresh.type = 12;
-    group.container->compound.emplace("data", std::move(fresh));
-    group.container->compoundOrder.emplace_back("data");
+    group.container->put("data", nbt::Tag::makeLongArray());
     group.data = mutableField(*group.container, "data");
+  } else if (!group.data->isLongArray()) {
+    *group.data = nbt::Tag::makeLongArray();
   }
-  group.data->type = 12;
-  group.data->longs.assign(longCountForBits(bits), 0);
+  auto &dataLongs = group.data->asLongs();
+  dataLongs.assign(longCountForBits(bits), 0);
   const std::size_t perLong = 64 / bits;
   const std::uint64_t mask = (std::uint64_t{1} << bits) - 1;
   for (std::size_t i = 0; i < kCells; ++i) {
-    auto &word = group.data->longs[i / perLong];
+    auto &word = dataLongs[i / perLong];
     const std::size_t offset = (i % perLong) * bits;
     word = static_cast<std::int64_t>(
         (static_cast<std::uint64_t>(word) & ~(mask << offset)) |
@@ -746,13 +780,13 @@ bool applySectionPatch(SectionPatchGroup &group, const EditView &edits,
 bool validateSectionsReadOnly(const nbt::Tag &root, std::string &error,
                               bool allowRegisteredUnsupported) {
   const nbt::Tag *sections = field(root, "sections");
-  if (!sections || sections->type != 9 ||
-      sections->listElementType != 10) {
+  if (!sections || !sections->isList() ||
+      sections->listElementType() != 10) {
     error = "sections is not a compound list";
     return false;
   }
   phmap::flat_hash_set<int> sectionYs;
-  for (const nbt::Tag &section : sections->list) {
+  for (const nbt::Tag &section : sections->asList()) {
     std::int8_t y = 0;
     if (!parseSectionY(section, y)) {
       error = "section Y is missing";
@@ -770,52 +804,59 @@ bool validateSectionsReadOnly(const nbt::Tag &root, std::string &error,
     const nbt::Tag *container = field(section, "block_states");
     if (!container)
       continue;
-    if (container->type != 10) {
+    if (!container->isCompound()) {
       error = "block_states is not a compound";
       return false;
     }
     const nbt::Tag *palette = field(*container, "palette");
-    if (!palette || palette->type != 9 ||
-        palette->listElementType != 10 || palette->list.empty()) {
+    if (!palette || !palette->isList() ||
+        palette->listElementType() != 10 || palette->asList().empty()) {
       error = "block_states palette is invalid";
       return false;
     }
-    if (palette->list.size() > kCells) {
+    const auto &paletteList = palette->asList();
+    if (paletteList.size() > kCells) {
       error = "block_states palette exceeds 4096 entries";
       return false;
     }
-    for (const nbt::Tag &entry : palette->list) {
-      PaletteEntry parsed;
-      if (!parseBlockState(entry, parsed, allowRegisteredUnsupported)) {
+    for (const nbt::Tag &entry : paletteList) {
+      BlockState parsedState;
+      std::string_view parsedName;
+      bool isKnownBlock = false;
+      bool isSupported = false;
+      if (!parseBlockStateFast(entry, parsedState, parsedName, isKnownBlock,
+                               allowRegisteredUnsupported, nullptr,
+                               &isSupported)) {
         error = "block_states palette entry is invalid";
         return false;
       }
       if (allowRegisteredUnsupported) {
         // 只接受已注册名称；未注册方块仍然拒绝。
-        if (findBlockByName(parsed.name) == nullptr) {
-          error = "unknown block state: " + parsed.name;
+        if (!isKnownBlock) {
+          error = "unknown block state: " + std::string(parsedName);
           return false;
         }
-      } else if (!parsed.supported) {
-        error = "unsupported block state: " + parsed.name;
+      } else if (!isSupported) {
+        error = "unsupported block state: " + std::string(parsedName);
         return false;
       }
     }
     const nbt::Tag *data = field(*container, "data");
-    if (palette->list.size() == 1) {
-      if (data && (data->type != 12 || !data->longs.empty())) {
+    if (paletteList.size() == 1) {
+      if (data && (!data->isLongArray() || !data->asLongs().empty())) {
         error = "single palette has unexpected data";
         return false;
       }
       continue;
     }
-    if (!data || data->type != 12) {
+    if (!data || !data->isLongArray()) {
       error = "multi palette has no data";
       return false;
     }
-    const unsigned bits = bitsForPalette(palette->list.size());
+    const auto &dataLongs = data->asLongs();
+    const unsigned bits = bitsForPalette(paletteList.size());
     if (bits > 32 ||
-        data->longs.size() != longCountForBits(bits)) {
+        dataLongs.size() != longCountForBits(bits)) {
       error = "palette data length is invalid";
       return false;
     }
@@ -823,10 +864,10 @@ bool validateSectionsReadOnly(const nbt::Tag &root, std::string &error,
     const std::uint64_t mask = (std::uint64_t{1} << bits) - 1;
     for (std::size_t i = 0; i < kCells; ++i) {
       const std::uint64_t word =
-          static_cast<std::uint64_t>(data->longs[i / perLong]);
+          static_cast<std::uint64_t>(dataLongs[i / perLong]);
       const auto value = static_cast<std::size_t>(
           (word >> ((i % perLong) * bits)) & mask);
-      if (value >= palette->list.size()) {
+      if (value >= paletteList.size()) {
         error = "palette index is out of range";
         return false;
       }
@@ -908,32 +949,32 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
     return result;
   }
   if (const nbt::Tag *inhabited = field(root, "InhabitedTime")) {
-    if (inhabited->type != 4) {
+    if (!inhabited->isLong()) {
       result.status = DecodeStatus::Corrupt;
       result.detail = "InhabitedTime is not a long";
       return result;
     }
-    result.inhabitedTime = inhabited->number;
+    result.inhabitedTime = inhabited->asNumber();
   }
   if (const nbt::Tag *lightOn = field(root, "isLightOn")) {
-    if (lightOn->type != 1) {
+    if (!lightOn->isByte()) {
       result.status = DecodeStatus::Corrupt;
       result.detail = "isLightOn is not a byte";
       return result;
     }
-    result.isLightOn = lightOn->number != 0;
+    result.isLightOn = lightOn->asNumber() != 0;
   }
   std::string error;
   const nbt::Tag *sections = field(root, "sections");
-  if (!sections || sections->type != 9 ||
-      ((options.requireFullStatus || !sections->list.empty()) &&
-       sections->listElementType != 10)) {
+  if (!sections || !sections->isList() ||
+      ((options.requireFullStatus || !sections->asList().empty()) &&
+       sections->listElementType() != 10)) {
     result.status = DecodeStatus::Corrupt;
     result.detail = "sections is not a compound list";
     return result;
   }
   phmap::flat_hash_set<int> sectionYs;
-  for (const nbt::Tag &sectionTag : sections->list) {
+  for (const nbt::Tag &sectionTag : sections->asList()) {
     std::int8_t y = 0;
     if (!parseSectionY(sectionTag, y)) {
       result.status = DecodeStatus::Corrupt;
@@ -971,43 +1012,46 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
     result.sections.push_back(std::move(section));
   }
   if (const nbt::Tag *carving = field(root, "carving_mask")) {
-    if (carving->type != 12) {
+    if (!carving->isLongArray()) {
       result.status = DecodeStatus::Corrupt;
       result.detail = "carving_mask is not a long array";
       return result;
     }
-    result.carvingMask.reserve(carving->longs.size());
-    for (std::int64_t v : carving->longs)
+    const auto &carvingLongs = carving->asLongs();
+    result.carvingMask.reserve(carvingLongs.size());
+    for (std::int64_t v : carvingLongs)
       result.carvingMask.push_back(static_cast<std::uint64_t>(v));
   }
   if (const nbt::Tag *postProc = field(root, "PostProcessing")) {
-    if (postProc->type != 9) {
+    if (!postProc->isList()) {
       result.status = DecodeStatus::Corrupt;
       result.detail = "PostProcessing is not a list";
       return result;
     }
-    result.postProcessing.resize(postProc->list.size());
-    for (std::size_t i = 0; i < postProc->list.size(); ++i) {
-      const nbt::Tag &secTag = postProc->list[i];
-      if (secTag.type != 9) {
+    const auto &postList = postProc->asList();
+    result.postProcessing.resize(postList.size());
+    for (std::size_t i = 0; i < postList.size(); ++i) {
+      const nbt::Tag &secTag = postList[i];
+      if (!secTag.isList()) {
         result.status = DecodeStatus::Corrupt;
         result.detail = "PostProcessing section entry is not a list";
         return result;
       }
+      const auto &secList = secTag.asList();
       auto &dst = result.postProcessing[i];
-      dst.reserve(secTag.list.size());
-      for (const nbt::Tag &offsetTag : secTag.list) {
-        if (offsetTag.type != 2) {
+      dst.reserve(secList.size());
+      for (const nbt::Tag &offsetTag : secList) {
+        if (!offsetTag.isShort()) {
           result.status = DecodeStatus::Corrupt;
           result.detail = "PostProcessing offset entry is not a short";
           return result;
         }
-        dst.push_back(static_cast<std::int16_t>(offsetTag.number));
+        dst.push_back(static_cast<std::int16_t>(offsetTag.asNumber()));
       }
     }
   }
   if (const nbt::Tag *heightmaps = field(root, "Heightmaps")) {
-    if (heightmaps->type != 10) {
+    if (!heightmaps->isCompound()) {
       result.status = DecodeStatus::Corrupt;
       result.detail = "Heightmaps is not a compound";
       return result;
@@ -1022,14 +1066,15 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
           field(*heightmaps, heightmapSerializationKey(hmType));
       if (!hmTag)
         continue;
-      if (hmTag->type != 12) {
+      if (!hmTag->isLongArray()) {
         result.status = DecodeStatus::Corrupt;
         result.detail = "Heightmap entry is not a long array";
         return result;
       }
+      const auto &hmLongs = hmTag->asLongs();
       std::vector<std::uint64_t> words;
-      words.reserve(hmTag->longs.size());
-      for (std::int64_t v : hmTag->longs)
+      words.reserve(hmLongs.size());
+      for (std::int64_t v : hmLongs)
         words.push_back(static_cast<std::uint64_t>(v));
       result.heightmaps.emplace(hmType, std::move(words));
     }
@@ -1047,17 +1092,18 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
     return result;
   }
   if (const nbt::Tag *blockEntities = field(root, "block_entities")) {
-    if (blockEntities->type != 9 ||
-        (!blockEntities->list.empty() &&
-         blockEntities->listElementType != 10)) {
+    if (!blockEntities->isList() ||
+        (!blockEntities->asList().empty() &&
+         blockEntities->listElementType() != 10)) {
       result.status = DecodeStatus::Corrupt;
       result.detail = "block_entities is invalid";
       return result;
     }
+    const auto &beList = blockEntities->asList();
     phmap::flat_hash_set<std::tuple<int, int, int>, BlockTupleHash>
         pistonPositions;
-    for (const nbt::Tag &entry : blockEntities->list) {
-      if (entry.type != 10) {
+    for (const nbt::Tag &entry : beList) {
+      if (!entry.isCompound()) {
         result.status = DecodeStatus::Corrupt;
         result.detail = "block entity entry is not a compound";
         return result;
@@ -1066,14 +1112,15 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
       const nbt::Tag *xTag = field(entry, "x");
       const nbt::Tag *yTag = field(entry, "y");
       const nbt::Tag *zTag = field(entry, "z");
-      if (!idTag || idTag->type != 8 || idTag->text.empty() || !xTag ||
-          xTag->type != 3 || !yTag || yTag->type != 3 || !zTag ||
-          zTag->type != 3) {
+      if (!idTag || !idTag->isString() || idTag->asStringView().empty() ||
+          !xTag || !xTag->isInt() || !yTag || !yTag->isInt() || !zTag ||
+          !zTag->isInt()) {
         result.status = DecodeStatus::Corrupt;
         result.detail = "block entity entry is missing valid id/x/y/z";
         return result;
       }
-      if (idTag->text == "minecraft:piston" || idTag->text == "piston") {
+      const std::string_view idView = idTag->asStringView();
+      if (idView == "minecraft:piston" || idView == "piston") {
         MovingPistonEntity piston;
         bool supported = false;
         std::string blockEntityError;
@@ -1103,8 +1150,7 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
             "moving_piston terrain cells and block entities do not match";
       }
     }
-    result.blockEntities.assign(blockEntities->list.begin(),
-                                blockEntities->list.end());
+    result.blockEntities.assign(beList.begin(), beList.end());
   } else {
     const auto cells =
         movingPistonTerrainCells(result.sections, result.chunkX, result.chunkZ);
@@ -1115,16 +1161,17 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
     }
   }
   if (const nbt::Tag *entities = field(root, "entities")) {
-    if (entities->type != 9 ||
-        (!entities->list.empty() && entities->listElementType != 10)) {
+    if (!entities->isList() ||
+        (!entities->asList().empty() && entities->listElementType() != 10)) {
       result.status = DecodeStatus::Corrupt;
       result.detail = "entities is invalid";
       return result;
     }
-    result.entities.assign(entities->list.begin(), entities->list.end());
+    const auto &entList = entities->asList();
+    result.entities.assign(entList.begin(), entList.end());
   }
   if (const nbt::Tag *structures = field(root, "structures");
-      structures && structures->type == 10) {
+      structures && structures->isCompound()) {
     result.structuresTag = *structures;
   }
   result.status = DecodeStatus::Ok;
@@ -1164,53 +1211,30 @@ bool validateChunkRootForSave(const nbt::RootTag &root, std::string &error,
 
 namespace {
 nbt::Tag savedTickTag(const SavedTick &tick) {
-  nbt::Tag entry;
-  entry.type = 10;
-  auto add = [&](std::string key, nbt::Tag value) {
-    entry.compoundOrder.push_back(key);
-    entry.compound.emplace(std::move(key), std::move(value));
-  };
-  nbt::Tag id;
-  id.type = 8;
-  id.text = tick.id;
-  add("i", std::move(id));
-  auto integerTag = [](std::int64_t value) {
-    nbt::Tag tag;
-    tag.type = 3;
-    tag.number = value;
-    return tag;
-  };
-  add("x", integerTag(tick.x));
-  add("y", integerTag(tick.y));
-  add("z", integerTag(tick.z));
-  add("t", integerTag(tick.delay));
-  add("p", integerTag(std::clamp(tick.priority, -3, 3)));
+  nbt::Tag entry = nbt::Tag::makeCompound();
+  entry.put("i", nbt::Tag::makeString(tick.id));
+  entry.put("x", nbt::Tag::makeInt(tick.x));
+  entry.put("y", nbt::Tag::makeInt(tick.y));
+  entry.put("z", nbt::Tag::makeInt(tick.z));
+  entry.put("t", nbt::Tag::makeInt(tick.delay));
+  entry.put("p", nbt::Tag::makeInt(std::clamp(tick.priority, -3, 3)));
   return entry;
 }
 
 void replaceRootList(nbt::RootTag &root, std::string_view key,
                      const std::vector<SavedTick> &ticks) {
-  nbt::Tag replacement;
-  replacement.type = 9;
-  replacement.listElementType = 10;
-  replacement.list.reserve(ticks.size());
+  std::vector<nbt::Tag> list;
+  list.reserve(ticks.size());
   for (const SavedTick &tick : ticks)
-    replacement.list.push_back(savedTickTag(tick));
-  const std::string name(key);
-  auto found = root.value.compound.find(name);
-  if (found == root.value.compound.end()) {
-    root.value.compoundOrder.push_back(name);
-    root.value.compound.emplace(name, std::move(replacement));
-  } else {
-    found->second = std::move(replacement);
-  }
+    list.push_back(savedTickTag(tick));
+  root.value.put(std::string(key), nbt::Tag::makeList(10, std::move(list)));
 }
 } // namespace
 
 bool patchChunkTicks(nbt::RootTag &root, const TickListPatch &patch,
                      std::string &error) {
   error.clear();
-  if (root.value.type != 10) {
+  if (!root.value.isCompound()) {
     error = "chunk root is not a compound";
     return false;
   }
@@ -1244,7 +1268,7 @@ bool patchBlockEntities(nbt::RootTag &root,
 
   phmap::flat_hash_set<std::tuple<int, int, int>, BlockTupleHash> seenPositions;
   for (const nbt::Tag &entry : blockEntities) {
-    if (entry.type != 10) {
+    if (!entry.isCompound()) {
       error = "block entity entry is not a compound";
       return false;
     }
@@ -1252,15 +1276,15 @@ bool patchBlockEntities(nbt::RootTag &root,
     const nbt::Tag *xTag = field(entry, "x");
     const nbt::Tag *yTag = field(entry, "y");
     const nbt::Tag *zTag = field(entry, "z");
-    if (!idTag || idTag->type != 8 || idTag->text.empty() || !xTag ||
-        xTag->type != 3 || !yTag || yTag->type != 3 || !zTag ||
-        zTag->type != 3) {
+    if (!idTag || !idTag->isString() || idTag->asStringView().empty() ||
+        !xTag || !xTag->isInt() || !yTag || !yTag->isInt() || !zTag ||
+        !zTag->isInt()) {
       error = "block entity entry is missing valid id/x/y/z";
       return false;
     }
-    const int bx = static_cast<int>(xTag->number);
-    const int by = static_cast<int>(yTag->number);
-    const int bz = static_cast<int>(zTag->number);
+    const int bx = static_cast<int>(xTag->asNumber());
+    const int by = static_cast<int>(yTag->asNumber());
+    const int bz = static_cast<int>(zTag->asNumber());
     if ((bx >> 4) != chunkX || (bz >> 4) != chunkZ) {
       error = "block entity is outside its chunk";
       return false;
@@ -1271,11 +1295,10 @@ bool patchBlockEntities(nbt::RootTag &root,
     }
   }
 
-  nbt::Tag replacement;
-  replacement.type = 9;
-  replacement.listElementType = 10;
-  replacement.list.assign(blockEntities.begin(), blockEntities.end());
-  setCompoundField(root.value, "block_entities", std::move(replacement));
+  setCompoundField(
+      root.value, "block_entities",
+      nbt::Tag::makeList(10, std::vector<nbt::Tag>(blockEntities.begin(),
+                                                 blockEntities.end())));
   return true;
 }
 
@@ -1311,18 +1334,19 @@ bool patchMovingPistonEntities(
   phmap::flat_hash_set<std::tuple<int, int, int>, BlockTupleHash>
       terrainPositions;
   const nbt::Tag *sections = field(root.value, "sections");
-  for (const nbt::Tag &section : sections->list) {
+  for (const nbt::Tag &section : sections->asList()) {
     const nbt::Tag *states = field(section, "block_states");
     if (!states)
       continue;
     const nbt::Tag *palette = field(*states, "palette");
     const nbt::Tag *data = field(*states, "data");
-    if (!palette || palette->type != 9 || palette->list.empty())
+    if (!palette || !palette->isList() || palette->asList().empty())
       continue;
+    const auto &paletteList = palette->asList();
     bool movingInPalette = false;
-    for (const nbt::Tag &entry : palette->list)
+    for (const nbt::Tag &entry : paletteList)
       movingInPalette =
-          movingInPalette || stringValue(entry, "Name") == "minecraft:moving_piston";
+          movingInPalette || stringView(entry, "Name") == "minecraft:moving_piston";
     if (!movingInPalette)
       continue;
     std::int8_t sectionY = 0;
@@ -1331,28 +1355,29 @@ bool patchMovingPistonEntities(
       return false;
     }
     const unsigned bits =
-        palette->list.size() <= 1
+        paletteList.size() <= 1
             ? 0
             : std::max(4u, static_cast<unsigned>(
-                               std::bit_width(palette->list.size() - 1)));
+                               std::bit_width(paletteList.size() - 1)));
     const std::size_t perLong = bits == 0 ? 1 : 64 / bits;
-    if (bits != 0 && (!data || data->type != 12 ||
-                      data->longs.size() != (kCells + perLong - 1) / perLong)) {
+    if (bits != 0 && (!data || !data->isLongArray() ||
+                      data->asLongs().size() != (kCells + perLong - 1) / perLong)) {
       error = "moving_piston section data is invalid";
       return false;
     }
+    const auto *dataLongs = bits == 0 ? nullptr : &data->asLongs();
     for (std::size_t cell = 0; cell < kCells; ++cell) {
       const std::size_t value =
           bits == 0 ? 0
                     : static_cast<std::size_t>(
-                          (static_cast<std::uint64_t>(data->longs[cell / perLong]) >>
+                          (static_cast<std::uint64_t>((*dataLongs)[cell / perLong]) >>
                            ((cell % perLong) * bits)) &
                           ((std::uint64_t{1} << bits) - 1));
-      if (value >= palette->list.size()) {
+      if (value >= paletteList.size()) {
         error = "moving_piston palette index is out of range";
         return false;
       }
-      if (stringValue(palette->list[value], "Name") !=
+      if (stringView(paletteList[value], "Name") !=
           "minecraft:moving_piston")
         continue;
       const std::int64_t blockX =
@@ -1382,43 +1407,18 @@ bool patchMovingPistonEntities(
   std::vector<nbt::Tag> encoded;
   encoded.reserve(entities.size());
   for (const MovingPistonEntity &entity : entities) {
-    nbt::Tag entry;
-    entry.type = 10;
-    auto add = [&](std::string key, nbt::Tag value) {
-      entry.compoundOrder.push_back(key);
-      entry.compound.emplace(std::move(key), std::move(value));
-    };
-    auto integerTag = [](std::int64_t value) {
-      nbt::Tag tag;
-      tag.type = 3;
-      tag.number = value;
-      return tag;
-    };
-    auto byteTag = [](std::int8_t value) {
-      nbt::Tag tag;
-      tag.type = 1;
-      tag.number = value;
-      return tag;
-    };
-    nbt::Tag id;
-    id.type = 8;
-    id.text = "minecraft:piston";
-    add("id", std::move(id));
-    add("x", integerTag(entity.x));
-    add("y", integerTag(entity.y));
-    add("z", integerTag(entity.z));
-    add("keepPacked", byteTag(0));
-    nbt::Tag components;
-    components.type = 10;
-    add("components", std::move(components));
-    add("blockState", makePaletteEntry(entity.movedState));
-    add("facing", byteTag(static_cast<std::int8_t>(entity.facing)));
-    nbt::Tag progress;
-    progress.type = 5;
-    progress.real = entity.progressO;
-    add("progress", std::move(progress));
-    add("extending", byteTag(entity.extending ? 1 : 0));
-    add("source", byteTag(entity.source ? 1 : 0));
+    nbt::Tag entry = nbt::Tag::makeCompound();
+    entry.put("id", nbt::Tag::makeString("minecraft:piston"));
+    entry.put("x", nbt::Tag::makeInt(entity.x));
+    entry.put("y", nbt::Tag::makeInt(entity.y));
+    entry.put("z", nbt::Tag::makeInt(entity.z));
+    entry.put("keepPacked", nbt::Tag::makeByte(0));
+    entry.put("components", nbt::Tag::makeCompound());
+    entry.put("blockState", makePaletteEntry(entity.movedState));
+    entry.put("facing", nbt::Tag::makeByte(static_cast<std::int8_t>(entity.facing)));
+    entry.put("progress", nbt::Tag::makeFloat(entity.progressO));
+    entry.put("extending", nbt::Tag::makeByte(entity.extending ? 1 : 0));
+    entry.put("source", nbt::Tag::makeByte(entity.source ? 1 : 0));
     encoded.push_back(std::move(entry));
   }
   return patchBlockEntities(root, encoded, error);
@@ -1437,10 +1437,11 @@ bool patchChunkLight(nbt::RootTag &root, const ChunkLightPatch &patch,
     }
   }
   nbt::Tag *sections = mutableField(root.value, "sections");
+  const auto &validatedSectionsList = sections->asList();
   phmap::flat_hash_map<std::int8_t, std::size_t> existingIndex;
-  for (std::size_t i = 0; i < sections->list.size(); ++i) {
+  for (std::size_t i = 0; i < validatedSectionsList.size(); ++i) {
     std::int8_t y = 0;
-    if (!parseSectionY(sections->list[i], y)) {
+    if (!parseSectionY(validatedSectionsList[i], y)) {
       error = "section Y is missing";
       return false;
     }
@@ -1450,13 +1451,15 @@ bool patchChunkLight(nbt::RootTag &root, const ChunkLightPatch &patch,
     }
   }
 
-  nbt::Tag lightOnTag;
-  lightOnTag.type = 1;
-  lightOnTag.number = patch.isLightOn ? 1 : 0;
-  setCompoundField(root.value, "isLightOn", std::move(lightOnTag));
+  setCompoundField(root.value, "isLightOn",
+                   nbt::Tag::makeByte(patch.isLightOn ? 1 : 0));
+  // `setCompoundField` on `root.value` may reallocate `Compound::entries_` and
+  // invalidate `sections` / `validatedSectionsList`; re-fetch before mutating.
+  sections = mutableField(root.value, "sections");
+  auto &sectionsList = sections->asList();
 
   if (!patch.isLightOn) {
-    for (nbt::Tag &sec : sections->list) {
+    for (nbt::Tag &sec : sectionsList) {
       eraseCompoundField(sec, "BlockLight");
       eraseCompoundField(sec, "SkyLight");
     }
@@ -1465,7 +1468,7 @@ bool patchChunkLight(nbt::RootTag &root, const ChunkLightPatch &patch,
     for (const SectionLightPatch &entry : patch.sections)
       patchByY.emplace(entry.y, &entry);
 
-    for (nbt::Tag &sec : sections->list) {
+    for (nbt::Tag &sec : sectionsList) {
       std::int8_t y = 0;
       parseSectionY(sec, y);
       auto it = patchByY.find(y);
@@ -1497,12 +1500,8 @@ bool patchChunkLight(nbt::RootTag &root, const ChunkLightPatch &patch,
       const bool hasSky = entry.skyLight && !isAllZeroLight(*entry.skyLight);
       if (!hasBlock && !hasSky)
         continue;
-      nbt::Tag sec;
-      sec.type = 10;
-      nbt::Tag yTag;
-      yTag.type = 1;
-      yTag.number = entry.y;
-      setCompoundField(sec, "Y", std::move(yTag));
+      nbt::Tag sec = nbt::Tag::makeCompound();
+      setCompoundField(sec, "Y", nbt::Tag::makeByte(entry.y));
       if (hasBlock) {
         setCompoundField(sec, "BlockLight",
                          makeLightByteArrayTag(*entry.blockLight));
@@ -1511,21 +1510,21 @@ bool patchChunkLight(nbt::RootTag &root, const ChunkLightPatch &patch,
         setCompoundField(sec, "SkyLight",
                          makeLightByteArrayTag(*entry.skyLight));
       }
-      auto insertPos = sections->list.begin();
-      while (insertPos != sections->list.end()) {
+      auto insertPos = sectionsList.begin();
+      while (insertPos != sectionsList.end()) {
         std::int8_t curY = 0;
         if (parseSectionY(*insertPos, curY) && curY > entry.y)
           break;
         ++insertPos;
       }
-      sections->list.insert(insertPos, std::move(sec));
+      sectionsList.insert(insertPos, std::move(sec));
     }
   }
 
   // Prune empty light-only sections (only have "Y") so repeated saves stay tidy.
-  std::erase_if(sections->list, [](const nbt::Tag &sec) {
-    return sec.type == 10 && sec.compound.size() == 1 &&
-           sec.compound.contains("Y");
+  std::erase_if(sectionsList, [](const nbt::Tag &sec) {
+    return sec.isCompound() && sec.asCompound().size() == 1 &&
+           sec.contains("Y");
   });
   return true;
 }
@@ -1555,7 +1554,7 @@ PatchResult patchBlockStatesImpl(nbt::RootTag &root,
       return result;
     }
     nbt::Tag *section = sectionAt(root, edits.sectionY(i));
-    if (!section || section->type != 10) {
+    if (!section || !section->isCompound()) {
       result.error = "section Y is missing";
       return result;
     }
@@ -1566,13 +1565,13 @@ PatchResult patchBlockStatesImpl(nbt::RootTag &root,
         });
     if (group == groups.end()) {
       nbt::Tag *container = mutableField(*section, "block_states");
-      if (!container || container->type != 10) {
+      if (!container || !container->isCompound()) {
         result.error = "section has no block_states";
         return result;
       }
       nbt::Tag *palette = mutableField(*container, "palette");
-      if (!palette || palette->type != 9 ||
-          palette->listElementType != 10 || palette->list.empty()) {
+      if (!palette || !palette->isList() ||
+          palette->listElementType() != 10 || palette->asList().empty()) {
         result.error = "section block_states palette is invalid";
         return result;
       }
@@ -1606,9 +1605,10 @@ PatchResult patchBlockStatesImpl(nbt::RootTag &root,
 
   result.edited = true;
   if (nbt::Tag *light = mutableField(root.value, "isLightOn"))
-    light->type = 1, light->number = 0;
-  if (nbt::Tag *heightmaps = mutableField(root.value, "Heightmaps"))
-    heightmaps->compound.clear();
+    *light = nbt::Tag::makeByte(0);
+  if (nbt::Tag *heightmaps = mutableField(root.value, "Heightmaps");
+      heightmaps && heightmaps->isCompound())
+    heightmaps->asCompound().clear();
   return result;
 }
 

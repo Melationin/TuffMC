@@ -564,7 +564,7 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
         continue;
       std::string error;
       nbt::Tag tag = entity_codec::encodeEntityNbt(*entity, error);
-      if (tag.type == 0) {
+      if (tag.isEnd()) {
         result.hasUnsupported = true;
         result.detail = "mob entity is not safely encodable: " + error;
         return result;

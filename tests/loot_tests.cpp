@@ -883,12 +883,8 @@ void testLt2CopyStateCopyComponentsLocationAndEnchantLevels() {
   {
     auto chest = std::make_shared<ChestBlockEntity>(Pos{0, 64, 0});
     chest->items[0] = itemStack("minecraft:diamond", 5);
-    chest->extraNbt = std::make_unique<nbt::Tag>();
-    chest->extraNbt->type = 10;
-    nbt::Tag cn;
-    cn.type = 8;
-    cn.text = "Stash";
-    chest->extraNbt->compound.emplace("CustomName", std::move(cn));
+    chest->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+    chest->extraNbt->put("CustomName", nbt::Tag::makeString("Stash"));
 
     LootParams p;
     p.blockEntity = chest.get();
@@ -906,19 +902,13 @@ void testLt2CopyStateCopyComponentsLocationAndEnchantLevels() {
   const LootTable *potTable = reg.find("minecraft:blocks/decorated_pot");
   assert(potTable);
   {
-    nbt::Tag raw;
-    raw.type = 10;
-    nbt::Tag sherds;
-    sherds.type = 9;
-    sherds.listElementType = 8;
+    nbt::Tag raw = nbt::Tag::makeCompound();
+    nbt::Tag sherds = nbt::Tag::makeList(8);
     for (const char *s : {"minecraft:brick", "minecraft:angler_pottery_sherd",
                           "minecraft:brick", "minecraft:brick"}) {
-      nbt::Tag st;
-      st.type = 8;
-      st.text = s;
-      sherds.list.push_back(std::move(st));
+      sherds.asList().push_back(nbt::Tag::makeString(s));
     }
-    raw.compound.emplace("sherds", std::move(sherds));
+    raw.put("sherds", std::move(sherds));
     UnknownBlockEntity potBe(Pos{1, 64, 1}, "minecraft:decorated_pot",
                              std::move(raw));
 
@@ -1235,30 +1225,20 @@ void testLt3BlockDropsIntegration() {
 
   // 4. Shulker Box copy_components & Decorated Pot sherds dynamic drop
   auto makeByteTag = [](std::int64_t v) {
-    nbt::Tag t;
-    t.type = 1;
-    t.number = v;
-    return t;
+    return nbt::Tag::makeIntKind(1, v);
   };
   auto makeStringTag = [](std::string s) {
-    nbt::Tag t;
-    t.type = 8;
-    t.text = std::move(s);
-    return t;
+    return nbt::Tag::makeString(s);
   };
   {
     const Pos shulkerPos{8, 64, 8};
     world.setBlock(shulkerPos, Blocks::SHULKER_BOX.defaultState(), 3);
-    nbt::Tag shulkerTag;
-    shulkerTag.type = 10;
-    nbt::Tag itemsList;
-    itemsList.type = 9;
+    nbt::Tag shulkerTag = nbt::Tag::makeCompound();
+    nbt::Tag itemsList = nbt::Tag::makeList(10);
     nbt::Tag slot0 = encodeItemStackNbt(itemStack("minecraft:diamond", 5), true);
-    slot0.compoundOrder.push_back("Slot");
-    slot0.compound.emplace("Slot", makeByteTag(0));
-    itemsList.list.push_back(std::move(slot0));
-    shulkerTag.compoundOrder.push_back("Items");
-    shulkerTag.compound.emplace("Items", std::move(itemsList));
+    slot0.put("Slot", makeByteTag(0));
+    itemsList.asList().push_back(std::move(slot0));
+    shulkerTag.put("Items", std::move(itemsList));
     world.setBlockEntity(std::make_shared<UnknownBlockEntity>(
         shulkerPos, "minecraft:shulker_box", std::move(shulkerTag),
         Blocks::SHULKER_BOX.defaultState()));
@@ -1278,16 +1258,13 @@ void testLt3BlockDropsIntegration() {
     const BlockState crackedPot =
         Blocks::DECORATED_POT.defaultState().with("cracked", "true");
     world.setBlock(potPos, crackedPot, 3);
-    nbt::Tag potTag;
-    potTag.type = 10;
-    nbt::Tag sherds;
-    sherds.type = 9;
-    sherds.list.push_back(makeStringTag("minecraft:angler_pottery_sherd"));
-    sherds.list.push_back(makeStringTag("minecraft:brick"));
-    sherds.list.push_back(makeStringTag("minecraft:arms_up_pottery_sherd"));
-    sherds.list.push_back(makeStringTag("minecraft:brick"));
-    potTag.compoundOrder.push_back("sherds");
-    potTag.compound.emplace("sherds", std::move(sherds));
+    nbt::Tag potTag = nbt::Tag::makeCompound();
+    nbt::Tag sherds = nbt::Tag::makeList(8);
+    sherds.asList().push_back(makeStringTag("minecraft:angler_pottery_sherd"));
+    sherds.asList().push_back(makeStringTag("minecraft:brick"));
+    sherds.asList().push_back(makeStringTag("minecraft:arms_up_pottery_sherd"));
+    sherds.asList().push_back(makeStringTag("minecraft:brick"));
+    potTag.put("sherds", std::move(sherds));
     world.setBlockEntity(std::make_shared<UnknownBlockEntity>(
         potPos, "minecraft:decorated_pot", std::move(potTag), crackedPot));
     auto potDrops = world.evaluateBlockLoot(potPos, crackedPot);
@@ -1637,9 +1614,9 @@ void testLt5TailFunctionsAndContainerFill() {
               it != st.components->extraComponents.end()) {
             const nbt::Tag *mat = it->second.get("material");
             const nbt::Tag *pat = it->second.get("pattern");
-            assert(mat && mat->text == "minecraft:copper");
-            assert(pat && (pat->text == "minecraft:bolt" ||
-                           pat->text == "minecraft:flow"));
+            assert(mat && mat->asStringView() == "minecraft:copper");
+            assert(pat && (pat->asStringView() == "minecraft:bolt" ||
+                           pat->asStringView() == "minecraft:flow"));
             sawTrim = true;
           }
         }
@@ -1664,14 +1641,14 @@ void testLt5TailFunctionsAndContainerFill() {
           auto it = st.components->extraComponents.find(
               "minecraft:suspicious_stew_effects");
           assert(it != st.components->extraComponents.end() &&
-                 it->second.type == 9 && it->second.list.size() == 1);
-          const nbt::Tag &eff = it->second.list[0];
+                 it->second.type() == 9 && it->second.asList().size() == 1);
+          const nbt::Tag &eff = it->second.asList()[0];
           const nbt::Tag *idTag = eff.get("id");
           const nbt::Tag *durTag = eff.get("duration");
           assert(idTag &&
-                 (idTag->text == "minecraft:night_vision" ||
-                  idTag->text == "minecraft:blindness"));
-          assert(durTag && durTag->number >= 100 && durTag->number <= 200);
+                 (idTag->asStringView() == "minecraft:night_vision" ||
+                  idTag->asStringView() == "minecraft:blindness"));
+          assert(durTag && durTag->asNumber() >= 100 && durTag->asNumber() <= 200);
           sawStew = true;
         }
       }
@@ -1699,7 +1676,7 @@ void testLt5TailFunctionsAndContainerFill() {
           assert(decIt != st.components->extraComponents.end());
           const nbt::Tag *plus = decIt->second.get("+");
           assert(plus && plus->get("type") &&
-                 plus->get("type")->text == "minecraft:red_x");
+                 plus->get("type")->asStringView() == "minecraft:red_x");
           sawMap = true;
         }
       }
@@ -1724,7 +1701,7 @@ void testLt5TailFunctionsAndContainerFill() {
           auto it = st.components->extraComponents.find(
               "minecraft:ominous_bottle_amplifier");
           assert(it != st.components->extraComponents.end());
-          assert(it->second.number >= 2 && it->second.number <= 4);
+          assert(it->second.asNumber() >= 2 && it->second.asNumber() <= 4);
           sawBottle = true;
         }
       }
@@ -1748,8 +1725,8 @@ void testLt5TailFunctionsAndContainerFill() {
           auto it =
               st.components->extraComponents.find("minecraft:instrument");
           assert(it != st.components->extraComponents.end() &&
-                 it->second.type == 8);
-          const std::string &inst = it->second.text;
+                 it->second.type() == 8);
+          const std::string_view inst = it->second.asStringView();
           assert(inst == "minecraft:ponder_goat_horn" ||
                  inst == "minecraft:sing_goat_horn" ||
                  inst == "minecraft:seek_goat_horn" ||

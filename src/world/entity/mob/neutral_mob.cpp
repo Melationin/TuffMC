@@ -35,8 +35,8 @@ bool isValidPlayerTarget(const LivingEntity &target, const World &world) {
 
 void NeutralMobState::addPersistentAngerSaveData(nbt::Tag &compound) const {
   using namespace entity_nbt;
-  if (compound.type == 0) {
-    compound.type = 10;
+  if (compound.isEnd()) {
+    compound = nbt::Tag::makeCompound();
   }
   addTag(compound, "AngerTime", intTag(3, remainingPersistentAngerTime));
   if (persistentAngerTarget.has_value()) {
@@ -59,9 +59,10 @@ void NeutralMobState::readPersistentAngerSaveData(World *world,
   if (!angryAt) {
     angryAt = field(compound, "angry_at");
   }
-  if (angryAt && angryAt->type == 11 && angryAt->ints.size() == 4) {
-    persistentAngerTarget = std::array<std::int32_t, 4>{
-        angryAt->ints[0], angryAt->ints[1], angryAt->ints[2], angryAt->ints[3]};
+  if (angryAt && angryAt->isIntArray() && angryAt->asInts().size() == 4) {
+    const auto &ints = angryAt->asInts();
+    persistentAngerTarget =
+        std::array<std::int32_t, 4>{ints[0], ints[1], ints[2], ints[3]};
   }
   if (world != nullptr && persistentAngerTarget.has_value()) {
     cachedAngerTarget_ = findLivingByUuid(*world, *persistentAngerTarget);

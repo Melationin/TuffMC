@@ -1934,8 +1934,7 @@ bool LivingEntity::causeFallDamage(World &world, double distance,
 void LivingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
   using namespace entity_nbt;
   addTag(compound, "Health", realTag(5, health()));
-  nbt::Tag eq;
-  eq.type = 10;
+  nbt::Tag eq = nbt::Tag::makeCompound();
   bool hasAnyEq = false;
   for (const auto &[slot, key] : kEquipmentSlotNames) {
     const ItemStack &s = getItemBySlot(slot);
@@ -1957,8 +1956,9 @@ void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
   if (auto h = realField(compound, "Health"))
     setHealth(static_cast<float>(*h));
   if (const nbt::Tag *sp = field(compound, "sleeping_pos");
-      sp && sp->type == 11 && sp->ints.size() == 3) {
-    const Pos bedPos{sp->ints[0], sp->ints[1], sp->ints[2]};
+      sp && sp->isIntArray() && sp->asInts().size() == 3) {
+    const auto &ints = sp->asInts();
+    const Pos bedPos{ints[0], ints[1], ints[2]};
     setSleepingPos(bedPos);
     setPose(Pose::Sleeping);
     refreshDimensions();
@@ -1968,7 +1968,7 @@ void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
     setSleepingPos(std::nullopt);
   }
   if (const nbt::Tag *eq = field(compound, "equipment")) {
-    if (eq->type == 10) {
+    if (eq->isCompound()) {
       for (const auto &[slot, key] : kEquipmentSlotNames) {
         if (const nbt::Tag *st = field(*eq, key)) {
           ItemStack stack;

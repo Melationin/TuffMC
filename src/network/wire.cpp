@@ -859,7 +859,7 @@ Bytes encodeMovingPistonNbt(const PistonSnapshot &p) {
   return std::move(w.data);
 }
 Bytes encodeNetworkNbt(const nbt::Tag &compound) {
-  if (compound.type != 0 && compound.type != 10)
+  if (!compound.isEnd() && !compound.isCompound())
     throw ProtocolError("network NBT root must be a compound or TAG_End");
   try {
     return nbt::writeNetwork(compound);
@@ -890,8 +890,7 @@ std::optional<Bytes> encodeBlockEntityUpdatePacket(const BlockEntity &be,
   const int typeId = registry.blockEntityTypeId(desc.id);
   if (typeId < 0)
     return std::nullopt;
-  nbt::Tag tag;
-  tag.type = 10;
+  nbt::Tag tag = nbt::Tag::makeCompound();
   if (!desc.buildUpdateTag(be, tag))
     return std::nullopt;
   return encodeBlockEntityData(be.pos, typeId, encodeNetworkNbt(tag));
@@ -1223,7 +1222,7 @@ ProtocolChunkSnapshot prepareChunkSnapshot(
     if (typeId < 0)
       continue;
     Bytes nbtBytes =
-        (be.updateTag.type == 10 && be.updateTag.compound.empty())
+        (be.updateTag.isCompound() && be.updateTag.asCompound().empty())
             ? Bytes{0}
             : encodeNetworkNbt(be.updateTag);
     result.blockEntities.push_back(

@@ -72,8 +72,8 @@ const DyeColorInfo *dyeColorForStack(const ItemStack &stack) {
   if (stack.components) {
     const auto &extra = stack.components->extraComponents;
     if (auto it = extra.find("minecraft:dye"); it != extra.end()) {
-      if (it->second.type == 8)
-        return findDyeByName(it->second.text);
+      if (it->second.isString())
+        return findDyeByName(it->second.asStringView());
       return nullptr;
     }
   }
@@ -162,8 +162,9 @@ std::optional<std::string> trimMaterialForStack(const ItemStack &stack) {
   if (stack.components) {
     const auto &extra = stack.components->extraComponents;
     if (auto it = extra.find("minecraft:provides_trim_material");
-        it != extra.end() && it->second.type == 8 && !it->second.text.empty()) {
-      return normalizeId(it->second.text);
+        it != extra.end() && it->second.isString() &&
+        !it->second.asStringView().empty()) {
+      return normalizeId(it->second.asStringView());
     }
   }
   const std::string_view id = stack.id();
@@ -179,9 +180,9 @@ std::size_t bannerPatternCount(const ItemStack &stack) {
     return 0;
   const auto &extra = stack.components->extraComponents;
   auto it = extra.find("minecraft:banner_patterns");
-  if (it == extra.end() || it->second.type != 9)
+  if (it == extra.end() || !it->second.isList())
     return 0;
-  return it->second.list.size();
+  return it->second.asList().size();
 }
 
 std::optional<int> writtenBookGeneration(const ItemStack &stack) {
@@ -189,7 +190,7 @@ std::optional<int> writtenBookGeneration(const ItemStack &stack) {
     return std::nullopt;
   const auto &extra = stack.components->extraComponents;
   auto it = extra.find("minecraft:written_book_content");
-  if (it == extra.end() || it->second.type != 10)
+  if (it == extra.end() || !it->second.isCompound())
     return std::nullopt;
   return static_cast<int>(nbt_util::getInt(it->second, "generation").value_or(0));
 }
@@ -200,21 +201,19 @@ bool isValidFireworkShape(std::string_view shape) {
 }
 
 nbt::Tag intListTag(std::span<const std::int32_t> vals) {
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = 3;
+  std::vector<nbt::Tag> items;
+  items.reserve(vals.size());
   for (std::int32_t v : vals)
-    list.list.push_back(nbt_util::int32Tag(v));
-  return list;
+    items.push_back(nbt_util::int32Tag(v));
+  return nbt::Tag::makeList(3, std::move(items));
 }
 
 nbt::Tag stringListTag(std::span<const std::string> vals) {
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = 8;
+  std::vector<nbt::Tag> items;
+  items.reserve(vals.size());
   for (const std::string &v : vals)
-    list.list.push_back(nbt_util::strTag(v));
-  return list;
+    items.push_back(nbt_util::strTag(v));
+  return nbt::Tag::makeList(8, std::move(items));
 }
 
 ItemStack copyWithOriginalComponents(const ItemStack &resultTemplate,
@@ -237,13 +236,14 @@ bool isMapLocked(const ItemStack &mapStack) {
     return false;
   const auto &extra = mapStack.components->extraComponents;
   if (auto it = extra.find("minecraft:map_post_processing"); it != extra.end()) {
-    if (it->second.type >= 1 && it->second.type <= 4 && it->second.number == 0)
+    if (it->second.isInteger() && it->second.asNumber() == 0)
       return true;
-    if (it->second.type == 8 && stripMinecraftPrefix(it->second.text) == "lock")
+    if (it->second.isString() &&
+        stripMinecraftPrefix(it->second.asStringView()) == "lock")
       return true;
   }
   if (auto it = extra.find("minecraft:custom_data");
-      it != extra.end() && it->second.type == 10) {
+      it != extra.end() && it->second.isCompound()) {
     if (nbt_util::getBool(it->second, "locked").value_or(false))
       return true;
   }
@@ -255,7 +255,7 @@ int mapScaleOf(const ItemStack &mapStack) {
     return 0;
   const auto &extra = mapStack.components->extraComponents;
   if (auto it = extra.find("minecraft:custom_data");
-      it != extra.end() && it->second.type == 10) {
+      it != extra.end() && it->second.isCompound()) {
     if (auto s = nbt_util::getInt(it->second, "scale"))
       return static_cast<int>(*s);
   }
@@ -632,7 +632,7 @@ tryMatchBookCloning(const CraftingRecipe &rec,
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
   auto it = comp.extraComponents.find("minecraft:written_book_content");
-  if (it == comp.extraComponents.end() || it->second.type != 10)
+  if (it == comp.extraComponents.end() || !it->second.isCompound())
     return std::nullopt;
   nbt_util::putTag(it->second, "generation",
                    nbt_util::int32Tag(sourceGen + 1));
@@ -661,7 +661,7 @@ tryMatchFireworkRocket(const CraftingRecipe &rec,
       if (s.components) {
         const auto &extra = s.components->extraComponents;
         if (auto it = extra.find("minecraft:firework_explosion");
-            it != extra.end() && it->second.type == 10) {
+            it != extra.end() && it->second.isCompound()) {
           explosions.push_back(it->second);
         }
       }
@@ -678,11 +678,8 @@ tryMatchFireworkRocket(const CraftingRecipe &rec,
   nbt_util::putTag(fw, "flight_duration",
                    nbt_util::byteTag(static_cast<std::int8_t>(fuelCount)));
   if (!explosions.empty()) {
-    nbt::Tag list;
-    list.type = 9;
-    list.listElementType = 10;
-    list.list = std::move(explosions);
-    nbt_util::putTag(fw, "explosions", std::move(list));
+    nbt_util::putTag(fw, "explosions",
+                     nbt::Tag::makeList(10, std::move(explosions)));
   }
   comp.extraComponents["minecraft:fireworks"] = std::move(fw);
   return withItemComponents(std::move(out), std::move(comp));
@@ -773,7 +770,7 @@ tryMatchFireworkStarFade(const CraftingRecipe &rec,
       out.components ? *out.components : ItemComponentData{};
   nbt::Tag exp = nbt_util::compoundTag();
   if (auto it = comp.extraComponents.find("minecraft:firework_explosion");
-      it != comp.extraComponents.end() && it->second.type == 10) {
+      it != comp.extraComponents.end() && it->second.isCompound()) {
     exp = it->second;
   } else {
     nbt_util::putTag(exp, "shape", nbt_util::strTag("small_ball"));
@@ -844,7 +841,8 @@ tryMatchShieldDecoration(const CraftingRecipe &rec,
   if (banner->components) {
     const auto &bExtra = banner->components->extraComponents;
     if (auto it = bExtra.find("minecraft:banner_patterns");
-        it != bExtra.end() && it->second.type == 9 && !it->second.list.empty()) {
+        it != bExtra.end() && it->second.isList() &&
+        !it->second.asList().empty()) {
       comp.extraComponents["minecraft:banner_patterns"] = it->second;
     } else {
       comp.extraComponents.erase("minecraft:banner_patterns");
@@ -1650,7 +1648,7 @@ RecipeRegistry::matchSmithing(const ItemStack &templateSlot,
       if (baseSlot.components) {
         const auto &extra = baseSlot.components->extraComponents;
         if (auto it = extra.find("minecraft:trim");
-            it != extra.end() && it->second.type == 10) {
+            it != extra.end() && it->second.isCompound()) {
           const auto curMat = nbt_util::getString(it->second, "material");
           const auto curPat = nbt_util::getString(it->second, "pattern");
           if (curMat && curPat && normalizeId(*curMat) == *material &&

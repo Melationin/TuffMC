@@ -54,30 +54,19 @@ tntsOf(const entity_codec::DecodedEntityChunk &decoded) {
 }
 
 void add(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.compound.emplace(key, value);
-  compound.compoundOrder.push_back(std::move(key));
+  compound.put(std::move(key), std::move(value));
 }
 
 nbt::Tag number(std::uint8_t type, std::int64_t value) {
-  nbt::Tag tag;
-  tag.type = type;
-  tag.number = value;
-  return tag;
+  return nbt::Tag::makeIntKind(type, value);
 }
 
 nbt::Tag string(std::string value) {
-  nbt::Tag tag;
-  tag.type = 8;
-  tag.text = std::move(value);
-  return tag;
+  return nbt::Tag::makeString(value);
 }
 
 nbt::Tag list(std::uint8_t type, std::vector<nbt::Tag> values) {
-  nbt::Tag tag;
-  tag.type = 9;
-  tag.listElementType = type;
-  tag.list = std::move(values);
-  return tag;
+  return nbt::Tag::makeList(type, std::move(values));
 }
 
 std::vector<std::int64_t> packedCells(
@@ -99,31 +88,25 @@ std::vector<std::uint8_t>
 makeMultiPaletteChunkNbt(const ChunkTicketPos &position) {
   nbt::RootTag root;
   root.name = "Level";
-  root.value.type = 10;
+  root.value = nbt::Tag::makeCompound();
   add(root.value, "DataVersion", number(3, 4786));
   add(root.value, "xPos", number(3, position.x));
   add(root.value, "zPos", number(3, position.z));
   add(root.value, "Status", string("minecraft:full"));
 
-  nbt::Tag stone;
-  stone.type = 10;
+  nbt::Tag stone = nbt::Tag::makeCompound();
   add(stone, "Name", string("minecraft:stone"));
-  nbt::Tag glass;
-  glass.type = 10;
+  nbt::Tag glass = nbt::Tag::makeCompound();
   add(glass, "Name", string("minecraft:glass"));
-  nbt::Tag states;
-  states.type = 10;
+  nbt::Tag states = nbt::Tag::makeCompound();
   add(states, "palette",
       list(10, {std::move(stone), std::move(glass)}));
   std::vector<std::uint16_t> cells(4096, 0);
   cells[0] = 1;
   cells[17] = 1;
-  nbt::Tag data;
-  data.type = 12;
-  data.longs = packedCells(cells, 4);
+  nbt::Tag data = nbt::Tag::makeLongArray(packedCells(cells, 4));
   add(states, "data", std::move(data));
-  nbt::Tag section;
-  section.type = 10;
+  nbt::Tag section = nbt::Tag::makeCompound();
   add(section, "Y", number(1, 0));
   add(section, "block_states", std::move(states));
   add(root.value, "sections", list(10, {std::move(section)}));
@@ -137,8 +120,7 @@ makeChunkNbt(const ChunkTicketPos &position,
              DynamicKind dynamic = DynamicKind::None, int sectionY = 0);
 
 nbt::Tag savedTickTag(std::string id, Pos pos, int delay, int priority) {
-  nbt::Tag tick;
-  tick.type = 10;
+  nbt::Tag tick = nbt::Tag::makeCompound();
   add(tick, "i", string(std::move(id)));
   add(tick, "x", number(3, pos.x));
   add(tick, "y", number(3, pos.y));
@@ -171,45 +153,38 @@ makeChunkNbt(const ChunkTicketPos &position, DynamicKind dynamic,
              int sectionY) {
   nbt::RootTag root;
   root.name = "Level";
-  root.value.type = 10;
+  root.value = nbt::Tag::makeCompound();
   add(root.value, "DataVersion", number(3, 4786));
   add(root.value, "xPos", number(3, position.x));
   add(root.value, "zPos", number(3, position.z));
   add(root.value, "Status", string("minecraft:full"));
   add(root.value, "isLightOn", number(1, 1));
 
-  nbt::Tag stone;
-  stone.type = 10;
+  nbt::Tag stone = nbt::Tag::makeCompound();
   add(stone, "Name", string("minecraft:stone"));
-  nbt::Tag states;
-  states.type = 10;
+  nbt::Tag states = nbt::Tag::makeCompound();
   add(states, "palette", list(10, {std::move(stone)}));
-  nbt::Tag section;
-  section.type = 10;
+  nbt::Tag section = nbt::Tag::makeCompound();
   add(section, "Y", number(1, sectionY));
   add(section, "block_states", std::move(states));
   add(root.value, "sections", list(10, {std::move(section)}));
 
-  nbt::Tag unknown;
-  unknown.type = 10;
+  nbt::Tag unknown = nbt::Tag::makeCompound();
   add(unknown, "preserved", number(4, 0x123456789abcdefLL));
   add(root.value, "world_cycle_extension", std::move(unknown));
 
   if (dynamic == DynamicKind::BlockEntity) {
-    nbt::Tag entity;
-    entity.type = 10;
+    nbt::Tag entity = nbt::Tag::makeCompound();
     add(entity, "id", string("minecraft:chest"));
     add(entity, "x", number(3, position.x * 16));
     add(root.value, "block_entities", list(10, {std::move(entity)}));
   } else if (dynamic == DynamicKind::Entity) {
-    nbt::Tag entity;
-    entity.type = 10;
+    nbt::Tag entity = nbt::Tag::makeCompound();
     add(entity, "id", string("minecraft:item"));
     add(entity, "x", number(3, position.x * 16));
     add(root.value, "entities", list(10, {std::move(entity)}));
   } else if (dynamic == DynamicKind::BlockTick) {
-    nbt::Tag tick;
-    tick.type = 10;
+    nbt::Tag tick = nbt::Tag::makeCompound();
     add(tick, "i", string("minecraft:stone"));
     add(tick, "x", number(3, position.x * 16));
     add(tick, "y", number(3, 0));
@@ -224,30 +199,24 @@ makeChunkNbt(const ChunkTicketPos &position, DynamicKind dynamic,
 std::vector<std::uint8_t> makeFallingChunkNbt(const ChunkTicketPos &position) {
   nbt::RootTag root;
   root.name = "Level";
-  root.value.type = 10;
+  root.value = nbt::Tag::makeCompound();
   add(root.value, "DataVersion", number(3, 4786));
   add(root.value, "xPos", number(3, position.x));
   add(root.value, "zPos", number(3, position.z));
   add(root.value, "Status", string("minecraft:full"));
   add(root.value, "isLightOn", number(1, 1));
-  nbt::Tag air;
-  air.type = 10;
+  nbt::Tag air = nbt::Tag::makeCompound();
   add(air, "Name", string("minecraft:air"));
-  nbt::Tag stone;
-  stone.type = 10;
+  nbt::Tag stone = nbt::Tag::makeCompound();
   add(stone, "Name", string("minecraft:stone"));
-  nbt::Tag states;
-  states.type = 10;
+  nbt::Tag states = nbt::Tag::makeCompound();
   add(states, "palette", list(10, {std::move(air), std::move(stone)}));
   std::vector<std::uint16_t> cells(4096, 0);
   for (std::size_t i = 0; i < 256; ++i)
     cells[i] = 1;
-  nbt::Tag data;
-  data.type = 12;
-  data.longs = packedCells(cells, 4);
+  nbt::Tag data = nbt::Tag::makeLongArray(packedCells(cells, 4));
   add(states, "data", std::move(data));
-  nbt::Tag section;
-  section.type = 10;
+  nbt::Tag section = nbt::Tag::makeCompound();
   add(section, "Y", number(1, 0));
   add(section, "block_states", std::move(states));
   add(root.value, "sections", list(10, {std::move(section)}));
@@ -1146,9 +1115,8 @@ void testRealEntityRegionRejectsInstall(
                              std::filesystem::copy_options::overwrite_existing);
   nbt::RootTag entityRoot;
   entityRoot.name = "Entities";
-  entityRoot.value.type = 10;
-  nbt::Tag entity;
-  entity.type = 10;
+  entityRoot.value = nbt::Tag::makeCompound();
+  nbt::Tag entity = nbt::Tag::makeCompound();
   add(entity, "id", string("minecraft:item"));
   add(entityRoot.value, "Entities", list(10, {std::move(entity)}));
   (void)region::writeChunkNbt(entities, -1, -1,
@@ -1781,7 +1749,7 @@ void testSavedTicksPauseDirtyAndOrder() {
                 saved.blockTicks[1].delay == 3 &&
                 saved.fluidTicks[0].delay == 5,
             "save stores remaining delay at the current game time");
-    require(!saved.root.value.get("block_ticks")->list[0].get("SubTick"),
+    require(!saved.root.value.get("block_ticks")->asList()[0].get("SubTick"),
             "chunk tick save does not invent SubTick");
 
     world.setGameTime(122);
@@ -2690,8 +2658,7 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
 
   auto initChest = std::make_shared<ChestBlockEntity>(chestPos, false);
   initChest->setItem(0, itemStack("minecraft:stone", 4));
-  initChest->extraNbt = std::make_unique<nbt::Tag>();
-  initChest->extraNbt->type = 10;
+  initChest->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
   add(*initChest->extraNbt, "CustomName", string("\"Storage Vault\""));
 
   auto initHopper = std::make_shared<HopperBlockEntity>(hopperPos);
@@ -2701,15 +2668,13 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
   auto initComp = std::make_shared<ComparatorBlockEntity>(
       compPos, Blocks::COMPARATOR.defaultState(), 5);
 
-  nbt::Tag signRaw;
-  signRaw.type = 10;
+  nbt::Tag signRaw = nbt::Tag::makeCompound();
   add(signRaw, "id", string("minecraft:sign"));
   add(signRaw, "x", number(3, signPos.x));
   add(signRaw, "y", number(3, signPos.y));
   add(signRaw, "z", number(3, signPos.z));
   add(signRaw, "is_waxed", number(1, 1));
-  nbt::Tag frontText;
-  frontText.type = 10;
+  nbt::Tag frontText = nbt::Tag::makeCompound();
   add(frontText, "messages", list(8, {string("Keep Me"), string("Intact")}));
   add(signRaw, "front_text", std::move(frontText));
   // Batch 5：`sign` 已是强类型 `SignBlockEntity`。这里仍然用
@@ -2721,7 +2686,7 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
   require(initSign != nullptr && initSign->isWaxed,
           "sign BE constructed from NBT");
   require(initSign->frontText.rawFallback &&
-              initSign->frontText.rawFallback->get("messages")->list.size() == 2,
+              initSign->frontText.rawFallback->get("messages")->asList().size() == 2,
           "sign malformed front_text kept verbatim");
 
   std::string beErr;
@@ -2758,7 +2723,7 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
     require(loadedChest && loadedChest->getItem(0).count == 4 &&
                 loadedChest->extraNbt &&
                 loadedChest->extraNbt->get("CustomName") &&
-                loadedChest->extraNbt->get("CustomName")->text ==
+                loadedChest->extraNbt->get("CustomName")->asStringView() ==
                     "\"Storage Vault\"",
             "initial chest items + CustomName restored");
     require(loadedHopper && loadedHopper->getItem(0).id() == "minecraft:redstone" &&
@@ -2769,7 +2734,7 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
     require(loadedSign && loadedSign->type == BlockEntityType::Sign &&
                 loadedSign->isWaxed &&
                 loadedSign->frontText.rawFallback &&
-                loadedSign->frontText.rawFallback->get("messages")->list.size() ==
+                loadedSign->frontText.rawFallback->get("messages")->asList().size() ==
                     2,
             "initial sign NBT restored");
 
@@ -2812,7 +2777,7 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
                 reloadedChest->getItem(1).count == 9 &&
                 reloadedChest->extraNbt &&
                 reloadedChest->extraNbt->get("CustomName") &&
-                reloadedChest->extraNbt->get("CustomName")->text ==
+                reloadedChest->extraNbt->get("CustomName")->asStringView() ==
                     "\"Storage Vault\"",
             "reloaded chest preserves modified items and CustomName");
     require(reloadedHopper && reloadedHopper->getItem(0).id() == "minecraft:redstone" &&
@@ -2825,8 +2790,8 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
                 reloadedSign->isWaxed &&
                 reloadedSign->frontText.rawFallback &&
                 reloadedSign->frontText.rawFallback->get("messages")
-                        ->list[0]
-                        .text == "Keep Me",
+                        ->asList()[0]
+                        .asStringView() == "Keep Me",
             "reloaded sign preserves nested NBT");
 
     // Advance server ticks: restored hopper ticker must transfer items into chest!
@@ -3509,9 +3474,8 @@ void testUnsupportedFallingBlockDoesNotOverwrite() {
   const std::array record{entity_codec::EntityRecord{falling}};
   std::string error;
   require(entity_codec::patchEntitySequence(root, record, error), error);
-  nbt::Tag tileData;
-  tileData.type = 10;
-  add(root.value.compound["Entities"].list[0], "TileEntityData",
+  nbt::Tag tileData = nbt::Tag::makeCompound();
+  add(root.value.get("Entities")->asList()[0], "TileEntityData",
       std::move(tileData));
   const auto original = entity_codec::encodeEntityChunk(root);
   entities->setPayload(position, original);
@@ -4738,7 +4702,7 @@ void testRealItemEntityCrossRegionMigration(
   const auto emptyTerrainRoot = [](const ChunkTicketPos &position) {
     nbt::RootTag root;
     root.name = "Level";
-    root.value.type = 10;
+    root.value = nbt::Tag::makeCompound();
     add(root.value, "DataVersion", number(3, 4786));
     add(root.value, "xPos", number(3, position.x));
     add(root.value, "zPos", number(3, position.z));
@@ -4886,21 +4850,18 @@ int extractNibbleAt(const std::optional<std::array<std::uint8_t, 2048>> &bytes,
 std::vector<std::uint8_t> makeTwoSectionAirChunkNbt(const ChunkTicketPos &p) {
   nbt::RootTag root;
   root.name = "Level";
-  root.value.type = 10;
+  root.value = nbt::Tag::makeCompound();
   add(root.value, "DataVersion", number(3, 4786));
   add(root.value, "xPos", number(3, p.x));
   add(root.value, "zPos", number(3, p.z));
   add(root.value, "Status", string("minecraft:full"));
 
   auto makeUniformSec = [](int sectionY, std::string blockName) {
-    nbt::Tag entry;
-    entry.type = 10;
+    nbt::Tag entry = nbt::Tag::makeCompound();
     add(entry, "Name", string(std::move(blockName)));
-    nbt::Tag states;
-    states.type = 10;
+    nbt::Tag states = nbt::Tag::makeCompound();
     add(states, "palette", list(10, {std::move(entry)}));
-    nbt::Tag section;
-    section.type = 10;
+    nbt::Tag section = nbt::Tag::makeCompound();
     add(section, "Y", number(1, sectionY));
     add(section, "block_states", std::move(states));
     return section;
@@ -5040,19 +5001,16 @@ void testManagedLightDelayedNeighborCompletion() {
   auto makeStoneCeilingChunk = [](const ChunkTicketPos &p) {
     nbt::RootTag root;
     root.name = "Level";
-    root.value.type = 10;
+    root.value = nbt::Tag::makeCompound();
     add(root.value, "DataVersion", number(3, 4786));
     add(root.value, "xPos", number(3, p.x));
     add(root.value, "zPos", number(3, p.z));
     add(root.value, "Status", string("minecraft:full"));
-    nbt::Tag air;
-    air.type = 10;
+    nbt::Tag air = nbt::Tag::makeCompound();
     add(air, "Name", string("minecraft:air"));
-    nbt::Tag stone;
-    stone.type = 10;
+    nbt::Tag stone = nbt::Tag::makeCompound();
     add(stone, "Name", string("minecraft:stone"));
-    nbt::Tag sec1States;
-    sec1States.type = 10;
+    nbt::Tag sec1States = nbt::Tag::makeCompound();
     add(sec1States, "palette", list(10, {air, stone}));
     std::vector<std::uint16_t> cells(4096, 0);
     // Solid ceiling at local y=9 (world y=25) blocking sky light below.
@@ -5060,12 +5018,9 @@ void testManagedLightDelayedNeighborCompletion() {
       for (int z = 0; z < 16; ++z)
         cells[(9u << 8) | (static_cast<unsigned>(z) << 4) |
               static_cast<unsigned>(x)] = 1;
-    nbt::Tag data;
-    data.type = 12;
-    data.longs = packedCells(cells, 4);
+    nbt::Tag data = nbt::Tag::makeLongArray(packedCells(cells, 4));
     add(sec1States, "data", std::move(data));
-    nbt::Tag sec1;
-    sec1.type = 10;
+    nbt::Tag sec1 = nbt::Tag::makeCompound();
     add(sec1, "Y", number(1, 1));
     add(sec1, "block_states", std::move(sec1States));
     add(root.value, "sections", list(10, {std::move(sec1)}));

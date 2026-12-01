@@ -658,8 +658,8 @@ bool blockEntityNbtEquals(const BlockEntity &a, const BlockEntity &b) {
   nbt::Tag ta = saveBlockEntityWithId(a);
   nbt::Tag tb = saveBlockEntityWithId(b);
   for (const char *k : {"x", "y", "z"}) {
-    ta.compound.erase(k);
-    tb.compound.erase(k);
+    ta.erase(k);
+    tb.erase(k);
   }
   return compareNbt(ta, tb, false) && compareNbt(tb, ta, false);
 }

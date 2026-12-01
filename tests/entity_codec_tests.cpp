@@ -19,40 +19,24 @@ void require(bool condition, const std::string &message) {
     throw std::runtime_error(message);
 }
 void add(nbt::Tag &compound, std::string name, nbt::Tag value) {
-  compound.compoundOrder.push_back(name);
-  compound.compound.emplace(std::move(name), std::move(value));
+  compound.put(std::move(name), std::move(value));
 }
 nbt::Tag number(std::uint8_t type, std::int64_t value) {
-  nbt::Tag tag;
-  tag.type = type;
-  tag.number = value;
-  return tag;
+  return nbt::Tag::makeIntKind(type, value);
 }
 nbt::Tag real(std::uint8_t type, double value) {
-  nbt::Tag tag;
-  tag.type = type;
-  tag.real = value;
-  return tag;
+  return nbt::Tag::makeRealKind(type, value);
 }
 nbt::Tag string(std::string value) {
-  nbt::Tag tag;
-  tag.type = 8;
-  tag.text = std::move(value);
-  return tag;
+  return nbt::Tag::makeString(value);
 }
 nbt::Tag list(std::uint8_t type, std::vector<nbt::Tag> values) {
-  nbt::Tag tag;
-  tag.type = 9;
-  tag.listElementType = type;
-  tag.list = std::move(values);
-  return tag;
+  return nbt::Tag::makeList(type, std::move(values));
 }
 nbt::Tag realList(std::uint8_t type, std::initializer_list<double> values) {
-  nbt::Tag tag;
-  tag.type = 9;
-  tag.listElementType = type;
+  nbt::Tag tag = nbt::Tag::makeList(type);
   for (double value : values)
-    tag.list.push_back(real(type, value));
+    tag.asList().push_back(real(type, value));
   return tag;
 }
 
@@ -66,27 +50,21 @@ std::vector<T> project(const DecodedEntityChunk &decoded) {
 }
 nbt::RootTag fixture() {
   nbt::RootTag root;
-  root.value.type = 10;
+  root.value = nbt::Tag::makeCompound();
   add(root.value, "DataVersion", number(3, 4786));
-  nbt::Tag position;
-  position.type = 11;
-  position.ints = {-1, -1};
-  add(root.value, "Position", std::move(position));
-  nbt::Tag entity;
-  entity.type = 10;
+  add(root.value, "Position", nbt::Tag::makeIntArray({-1, -1}));
+  nbt::Tag entity = nbt::Tag::makeCompound();
   add(entity, "id", string("minecraft:item"));
-  nbt::Tag uuid;
-  uuid.type = 11;
-  uuid.ints = {1000665188, 1491226247, -1939110731, 1144620115};
-  add(entity, "UUID", std::move(uuid));
+  add(entity, "UUID",
+      nbt::Tag::makeIntArray(
+          {1000665188, 1491226247, -1939110731, 1144620115}));
   add(entity, "Pos", realList(6, {-13.25, -58.2, -13.75}));
   add(entity, "Motion", realList(6, {0.125, 0.0, -0.125}));
   add(entity, "Rotation", realList(5, {0.0, 0.0}));
   add(entity, "Health", number(2, 5));
   add(entity, "Age", number(2, 17));
   add(entity, "PickupDelay", number(2, 200));
-  nbt::Tag item;
-  item.type = 10;
+  nbt::Tag item = nbt::Tag::makeCompound();
   add(item, "id", string("minecraft:stone"));
   add(item, "count", number(3, 3));
   add(entity, "Item", std::move(item));
@@ -96,10 +74,8 @@ nbt::RootTag fixture() {
   add(entity, "Air", number(2, 300));
   add(entity, "PortalCooldown", number(3, 0));
   add(entity, "Invulnerable", number(1, 0));
-  nbt::Tag entities;
-  entities.type = 9;
-  entities.listElementType = 10;
-  entities.list.push_back(std::move(entity));
+  nbt::Tag entities = nbt::Tag::makeList(10);
+  entities.asList().push_back(std::move(entity));
   add(root.value, "Entities", std::move(entities));
   return root;
 }
@@ -177,13 +153,9 @@ MixedOrderFixture mixedOrderFixture() {
 void testStockStyleTntRecord() {
   // Direct tag form mirrors PrimedTnt.addAdditionalSaveData + Entity base
   // fields. It validates the codec without needing a live server restart.
-  nbt::Tag entity;
-  entity.type = 10;
+  nbt::Tag entity = nbt::Tag::makeCompound();
   add(entity, "id", string("minecraft:tnt"));
-  nbt::Tag uuid;
-  uuid.type = 11;
-  uuid.ints = {31, 32, 33, 34};
-  add(entity, "UUID", std::move(uuid));
+  add(entity, "UUID", nbt::Tag::makeIntArray({31, 32, 33, 34}));
   add(entity, "Pos", realList(6, {-13.75, -58.0, -13.25}));
   add(entity, "Motion", realList(6, {0.0, 0.0, 0.0625}));
   add(entity, "Rotation", realList(5, {0.0, 0.0}));
@@ -194,11 +166,9 @@ void testStockStyleTntRecord() {
   add(entity, "PortalCooldown", number(3, 0));
   add(entity, "Invulnerable", number(1, 0));
   add(entity, "fuse", number(2, 47));
-  nbt::Tag state;
-  state.type = 10;
+  nbt::Tag state = nbt::Tag::makeCompound();
   add(state, "Name", string("minecraft:tnt"));
-  nbt::Tag properties;
-  properties.type = 10;
+  nbt::Tag properties = nbt::Tag::makeCompound();
   add(properties, "unstable", string("false"));
   add(state, "Properties", std::move(properties));
   add(entity, "block_state", std::move(state));
@@ -215,8 +185,8 @@ void testStockStyleTntRecord() {
   require(!decodeTntRecord(mixed, -1, -1, error),
           "unsupported tnt relation is rejected as a whole");
   nbt::Tag unstable = entity;
-  unstable.compound["block_state"].compound["Properties"]
-      .compound["unstable"].text = "true";
+  unstable.asCompound()["block_state"].asCompound()["Properties"]
+      .asCompound()["unstable"].stringRef() = "true";
   require(!decodeTntRecord(unstable, -1, -1, error),
           "nondefault tnt block state is rejected");
   std::cout << "entity_codec tnt_stock_fields=1 properties_default=1 "
@@ -241,22 +211,21 @@ void testTntRoundTrip() {
               roundTrip.explosionPower == tnt.explosionPower,
           "primed tnt fields round-trip");
   const auto &savedState =
-      root.value.compound["Entities"].list[0].compound["block_state"];
-  require(savedState.compound.at("Name").text == "minecraft:tnt" &&
-              savedState.compound.at("Properties")
-                      .compound.at("unstable").text == "false",
+      root.value.asCompound()["Entities"].asList()[0].asCompound()["block_state"];
+  require(savedState.get("Name")->asStringView() == "minecraft:tnt" &&
+              savedState.get("Properties")
+                      ->get("unstable")->asStringView() == "false",
           "codec writes vanilla default TNT block state properties");
 
   nbt::RootTag unknown = root;
-  add(unknown.value.compound["Entities"].list[0], "Owner", number(11, 0));
+  add(unknown.value.asCompound()["Entities"].asList()[0], "Owner", number(11, 0));
   require(decodeEntityChunk(encodeEntityChunk(unknown)).status ==
               DecodeStatus::Unsupported,
           "tnt owner is explicitly unsupported");
   nbt::RootTag custom = root;
-  nbt::Tag state;
-  state.type = 10;
+  nbt::Tag state = nbt::Tag::makeCompound();
   add(state, "Name", string("minecraft:stone"));
-  custom.value.compound["Entities"].list[0].compound["block_state"] =
+  custom.value.asCompound()["Entities"].asList()[0].asCompound()["block_state"] =
       std::move(state);
   require(decodeEntityChunk(encodeEntityChunk(custom)).status ==
               DecodeStatus::Unsupported,
@@ -300,42 +269,40 @@ void testFallingBlockRoundTrip() {
               !value.dropItem && value.cancelDrop && !value.hurtEntities &&
               value.blockId == "minecraft:sand",
           "supported falling block fields round-trip");
-  const auto &saved = root.value.compound["Entities"].list[0];
-  require(saved.compound.at("BlockState").compound.at("Name").text ==
+  const auto &saved = root.value.asCompound()["Entities"].asList()[0];
+  require(saved.get("BlockState")->get("Name")->asStringView() ==
                   "minecraft:sand" &&
-              saved.compound.at("BlockState").compound.size() == 1 &&
-              saved.compound.at("Time").number == 23 &&
-              saved.compound.at("DropItem").number == 0 &&
-              saved.compound.at("CancelDrop").number == 1 &&
-              saved.compound.at("HurtEntities").number == 0 &&
-              saved.compound.at("FallHurtMax").number == 40,
+              saved.get("BlockState")->asCompound().size() == 1 &&
+              saved.get("Time")->asNumber() == 23 &&
+              saved.get("DropItem")->asNumber() == 0 &&
+              saved.get("CancelDrop")->asNumber() == 1 &&
+              saved.get("HurtEntities")->asNumber() == 0 &&
+              saved.get("FallHurtMax")->asNumber() == 40,
           "falling block writes the vanilla sand state shape");
 
   nbt::RootTag tile = root;
-  nbt::Tag tileData;
-  tileData.type = 10;
-  add(tile.value.compound["Entities"].list[0], "TileEntityData",
-      std::move(tileData));
+  add(tile.value.asCompound()["Entities"].asList()[0], "TileEntityData",
+      nbt::Tag::makeCompound());
   require(decodeEntityChunk(encodeEntityChunk(tile)).status ==
               DecodeStatus::Unsupported,
           "falling block TileEntityData is rejected atomically");
   nbt::RootTag unsupported = root;
-  unsupported.value.compound["Entities"].list[0]
-      .compound["BlockState"].compound["Name"].text =
+  unsupported.value.asCompound()["Entities"].asList()[0]
+      .asCompound()["BlockState"].asCompound()["Name"].stringRef() =
       "minecraft:unregistered_falling_block";
   require(decodeEntityChunk(encodeEntityChunk(unsupported)).status ==
               DecodeStatus::Unsupported,
           "unsupported falling block state is rejected atomically");
 
   nbt::RootTag gravel = root;
-  gravel.value.compound["Entities"].list[0]
-      .compound["BlockState"].compound["Name"].text = "minecraft:gravel";
-  gravel.value.compound["Entities"].list[0]
-      .compound["HurtEntities"].number = 1;
-  gravel.value.compound["Entities"].list[0]
-      .compound["FallHurtAmount"].real = 6.0;
-  gravel.value.compound["Entities"].list[0]
-      .compound["FallHurtMax"].number = 40;
+  gravel.value.asCompound()["Entities"].asList()[0]
+      .asCompound()["BlockState"].asCompound()["Name"].stringRef() = "minecraft:gravel";
+  gravel.value.asCompound()["Entities"].asList()[0]
+      .asCompound()["HurtEntities"].numberRef() = 1;
+  gravel.value.asCompound()["Entities"].asList()[0]
+      .asCompound()["FallHurtAmount"].realRef() = 6.0;
+  gravel.value.asCompound()["Entities"].asList()[0]
+      .asCompound()["FallHurtMax"].numberRef() = 40;
   const DecodedEntityChunk decodedGravel =
       decodeEntityChunk(encodeEntityChunk(gravel));
   const auto gravelValues = project<FallingBlockEntityData>(decodedGravel);
@@ -348,8 +315,8 @@ void testFallingBlockRoundTrip() {
           "registered falling block state and damage settings round-trip");
 
   nbt::RootTag badHurt = gravel;
-  badHurt.value.compound["Entities"].list[0]
-      .compound["FallHurtAmount"].real = -1.0;
+  badHurt.value.asCompound()["Entities"].asList()[0]
+      .asCompound()["FallHurtAmount"].realRef() = -1.0;
   require(decodeEntityChunk(encodeEntityChunk(badHurt)).status ==
               DecodeStatus::Unsupported,
           "negative falling block damage state is rejected");
@@ -396,28 +363,27 @@ void testMinecartRoundTrip() {
               value.rotation == minecart.rotation && value.flipped &&
               !value.firstTick,
           "ordinary empty minecart fields round-trip");
-  const auto &saved = root.value.compound["Entities"].list[0];
-  require(saved.compound.at("HasTicked").number == 0 &&
-              saved.compound.at("FlippedRotation").number == 1 &&
-              !saved.compound.contains("DisplayState") &&
-              !saved.compound.contains("DisplayOffset"),
+  const auto &saved = root.value.asCompound()["Entities"].asList()[0];
+  require(saved.get("HasTicked")->asNumber() == 0 &&
+              saved.get("FlippedRotation")->asNumber() == 1 &&
+              !saved.contains("DisplayState") &&
+              !saved.contains("DisplayOffset"),
           "minecart writes vanilla empty-cart fields");
   nbt::RootTag display = root;
-  nbt::Tag displayState;
-  displayState.type = 10;
-  add(display.value.compound["Entities"].list[0], "DisplayState",
-      std::move(displayState));
+  add(display.value.asCompound()["Entities"].asList()[0], "DisplayState",
+      nbt::Tag::makeCompound());
   require(decodeEntityChunk(encodeEntityChunk(display)).status ==
               DecodeStatus::Unsupported,
           "custom minecart display state is rejected atomically");
   nbt::RootTag offset = root;
-  offset.value.compound["Entities"].list[0]
-      .compound["DisplayOffset"] = number(3, 7);
+  offset.value.asCompound()["Entities"].asList()[0]
+      .put("DisplayOffset", number(3, 7));
   require(decodeEntityChunk(encodeEntityChunk(offset)).status ==
               DecodeStatus::Unsupported,
           "nondefault minecart display offset is rejected atomically");
   nbt::RootTag passengers = root;
-  add(passengers.value.compound["Entities"].list[0], "Passengers", list(10, {}));
+  add(passengers.value.asCompound()["Entities"].asList()[0], "Passengers",
+      list(10, {}));
   require(decodeEntityChunk(encodeEntityChunk(passengers)).status ==
               DecodeStatus::Unsupported,
           "minecart passengers are rejected atomically");
@@ -527,59 +493,62 @@ void testRoundTrip() {
 }
 void testRejections() {
   nbt::RootTag unknown = fixture();
-  add(unknown.value.compound["Entities"].list[0], "UnknownField", number(11, 0));
+  add(unknown.value.asCompound()["Entities"].asList()[0], "UnknownField",
+      number(11, 0));
   require(decodeEntityChunk(encodeEntityChunk(unknown)).status ==
               DecodeStatus::Unsupported,
           "unknown entity fields are rejected");
   nbt::RootTag badOwner = fixture();
-  add(badOwner.value.compound["Entities"].list[0], "Owner", number(11, 0));
+  add(badOwner.value.asCompound()["Entities"].asList()[0], "Owner",
+      number(11, 0));
   require(decodeEntityChunk(encodeEntityChunk(badOwner)).status ==
               DecodeStatus::Unsupported,
           "malformed item Owner UUID array is rejected");
   nbt::RootTag nondefault = fixture();
-  nondefault.value.compound["Entities"].list[0].compound["Air"].number = 299;
+  nondefault.value.asCompound()["Entities"].asList()[0]
+      .asCompound()["Air"].numberRef() = 299;
   require(decodeEntityChunk(encodeEntityChunk(nondefault)).status ==
               DecodeStatus::Unsupported,
           "nondefault unsupported Air is rejected");
   nbt::RootTag components = fixture();
-  nbt::Tag values;
-  values.type = 10;
+  nbt::Tag values = nbt::Tag::makeCompound();
   add(values, "minecraft:custom", string("x"));
-  add(components.value.compound["Entities"].list[0].compound["Item"],
+  add(components.value.asCompound()["Entities"].asList()[0].asCompound()["Item"],
       "components", std::move(values));
   require(decodeEntityChunk(encodeEntityChunk(components)).status ==
               DecodeStatus::Unsupported,
           "item components are rejected");
   nbt::RootTag duplicate = fixture();
-  nbt::Tag copy = duplicate.value.compound["Entities"].list[0];
-  duplicate.value.compound["Entities"].list.push_back(std::move(copy));
+  nbt::Tag copy = duplicate.value.asCompound()["Entities"].asList()[0];
+  duplicate.value.asCompound()["Entities"].asList().push_back(std::move(copy));
   require(decodeEntityChunk(encodeEntityChunk(duplicate)).status ==
               DecodeStatus::Unsupported,
           "duplicate persisted UUIDs are rejected");
   nbt::RootTag wrong = fixture();
-  wrong.value.compound["Entities"].list[0].compound["Pos"].list[0].real = 0;
+  wrong.value.asCompound()["Entities"].asList()[0]
+      .asCompound()["Pos"].asList()[0].realRef() = 0;
   require(decodeEntityChunk(encodeEntityChunk(wrong)).status ==
               DecodeStatus::Unsupported,
           "entity positions outside the entity chunk are rejected");
 
   nbt::RootTag hugeMotion = fixture();
-  hugeMotion.value.compound["Entities"]
-      .list[0].compound["Motion"].list[0].real = 1.0e300;
+  hugeMotion.value.asCompound()["Entities"]
+      .asList()[0].asCompound()["Motion"].asList()[0].realRef() = 1.0e300;
   const auto motionDecoded = decodeEntityChunk(encodeEntityChunk(hugeMotion));
   require(motionDecoded.status == DecodeStatus::Ok &&
               project<ItemEntityData>(motionDecoded)[0].motion[0] == 0.0,
           "oversized finite motion is zeroed like Entity.load");
 
   nbt::RootTag hugePosition = fixture();
-  hugePosition.value.compound["Entities"]
-      .list[0].compound["Pos"].list[0].real = 1.0e300;
+  hugePosition.value.asCompound()["Entities"]
+      .asList()[0].asCompound()["Pos"].asList()[0].realRef() = 1.0e300;
   require(decodeEntityChunk(encodeEntityChunk(hugePosition)).status ==
               DecodeStatus::Unsupported,
           "extreme finite position is clamped before out-of-chunk rejection");
 
   nbt::RootTag nanPosition = fixture();
-  nanPosition.value.compound["Entities"]
-      .list[0].compound["Pos"].list[0].real =
+  nanPosition.value.asCompound()["Entities"]
+      .asList()[0].asCompound()["Pos"].asList()[0].realRef() =
       std::numeric_limits<double>::quiet_NaN();
   require(decodeEntityChunk(encodeEntityChunk(nanPosition)).status ==
               DecodeStatus::Unsupported,
@@ -746,35 +715,24 @@ void testGeneralStageE6Codec() {
 
   // S-1：受支持生物（zombie 在 supportedMobTypeIds 内）现在必须解码成 Mob；
   // 未建模的实体 id 仍必须显式 Unsupported（S-5 之前的 AI 生物不在白名单里）。
-  nbt::Tag zombieTag;
-  zombieTag.type = 10;
-  nbt::Tag zId;
-  zId.type = 8;
-  zId.text = "minecraft:zombie";
-  add(zombieTag, "id", std::move(zId));
-  nbt::Tag zPos;
-  zPos.type = 9;
-  zPos.listElementType = 6;
-  for (double coord : {4.5, 64.0, 4.5}) {
-    nbt::Tag d;
-    d.type = 6;
-    d.real = coord;
-    zPos.list.push_back(std::move(d));
-  }
-  add(zombieTag, "Pos", std::move(zPos));
+  nbt::Tag zombieTag = nbt::Tag::makeCompound();
+  add(zombieTag, "id", nbt::Tag::makeString("minecraft:zombie"));
+  add(zombieTag, "Pos",
+      nbt::Tag::makeList(6, {nbt::Tag::makeDouble(4.5), nbt::Tag::makeDouble(64.0),
+                             nbt::Tag::makeDouble(4.5)}));
   DecodedGeneralEntity zResult = decodeEntityNbt(world, zombieTag);
   require(zResult.status == DecodeStatus::Ok && zResult.entity &&
               dynamic_cast<Mob *>(zResult.entity.get()) != nullptr,
           "S-1 zombie must decode as Mob: " + zResult.detail);
   nbt::Tag unmodeledTag = zombieTag;
-  unmodeledTag.compound.at("id").text = "minecraft:text_display";
+  unmodeledTag.put("id", nbt::Tag::makeString("minecraft:text_display"));
   require(decodeEntityNbt(world, unmodeledTag).status ==
               DecodeStatus::Unsupported,
           "unmodeled entity must be rejected with Unsupported");
 
   // Player entities must not be serialized into chunk entity lists.
   auto player = std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 4.5}, "P");
-  require(encodeEntityNbt(*player, error).type == 0,
+  require(encodeEntityNbt(*player, error).isEnd(),
           "player must not encode as chunk entity");
 }
 
@@ -820,7 +778,7 @@ void testVirtualSaveDataAndEntityFactory() {
   auto roundTrip = [&](const Entity &src) -> std::shared_ptr<Entity> {
     std::string err;
     nbt::Tag encoded = encodeEntityNbt(src, err);
-    require(encoded.type == 10 && err.empty(),
+    require(encoded.isCompound() && err.empty(),
             "encodeEntityNbt failed for " + src.typeName() + ": " + err);
     DecodedGeneralEntity dec = decodeEntityNbt(world, encoded);
     require(dec.status == DecodeStatus::Ok && dec.entity != nullptr,
@@ -850,8 +808,7 @@ void testVirtualSaveDataAndEntityFactory() {
     fb->dropItem = false;
     fb->cancelDrop = true;
     fb->setHurtsEntities(2.5f, 30);
-    nbt::Tag tile;
-    tile.type = 10;
+    nbt::Tag tile = nbt::Tag::makeCompound();
     add(tile, "Custom", number(3, 7));
     fb->blockData = tile;
     auto out = std::dynamic_pointer_cast<FallingBlockEntity>(roundTrip(*fb));
@@ -1002,8 +959,7 @@ void testVirtualSaveDataAndEntityFactory() {
     orbSrc->age = 88;
     orbSrc->health = 3;
     orbSrc->count = 5;
-    nbt::Tag compound;
-    compound.type = 10;
+    nbt::Tag compound = nbt::Tag::makeCompound();
     const Entity &baseSrc = *orbSrc;
     baseSrc.addAdditionalSaveData(compound);
     auto orbDst = std::make_shared<ExperienceOrb>(world, Vec3{0.0, 64.0, 0.0}, 1);

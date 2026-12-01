@@ -776,10 +776,9 @@ namespace codec {
 
 nbt::Tag NbtCodec<SculkChargeCursor>::encode(const SculkChargeCursor &value) {
   nbt::Tag root = nbt_util::compoundTag();
-  nbt::Tag posTag;
-  posTag.type = 11;
-  posTag.ints = {value.pos.x, value.pos.y, value.pos.z};
-  nbt_util::putTag(root, "pos", std::move(posTag));
+  nbt_util::putTag(root, "pos",
+                   nbt::Tag::makeIntArray(
+                       {value.pos.x, value.pos.y, value.pos.z}));
   nbt_util::putTag(root, "charge",
                    nbt_util::int32Tag(std::clamp(value.charge, 0,
                                                  SculkSpreader::kMaxCharge)));
@@ -791,13 +790,12 @@ nbt::Tag NbtCodec<SculkChargeCursor>::encode(const SculkChargeCursor &value) {
                    nbt_util::int32Tag(std::max(0, value.updateDelay)));
 
   if (value.facingsMask.has_value()) {
-    nbt::Tag list;
-    list.type = 9;
-    list.listElementType = 8;
+    nbt::Tag list = nbt::Tag::makeList(8);
+    auto &elems = list.asList();
     for (Direction d : kAllDirections) {
       if ((*value.facingsMask &
            static_cast<std::uint8_t>(1u << static_cast<int>(d))) != 0) {
-        list.list.push_back(nbt_util::strTag(std::string(facePropertyName(d))));
+        elems.push_back(nbt_util::strTag(facePropertyName(d)));
       }
     }
     nbt_util::putTag(root, "facings", std::move(list));
@@ -807,13 +805,13 @@ nbt::Tag NbtCodec<SculkChargeCursor>::encode(const SculkChargeCursor &value) {
 
 CodecResult<SculkChargeCursor>
 NbtCodec<SculkChargeCursor>::decode(const nbt::Tag &tag) {
-  if (tag.type != 10) {
+  if (!tag.isCompound()) {
     return CodecResult<SculkChargeCursor>::fail(
         CodecErrorCode::InvalidType, "SculkChargeCursor must be compound");
   }
 
   const nbt::Tag *posTag = nbt_util::getField(tag, "pos");
-  if (!posTag || posTag->type != 11 || posTag->ints.size() != 3) {
+  if (!posTag || !posTag->isIntArray() || posTag->asInts().size() != 3) {
     return CodecResult<SculkChargeCursor>::fail(
         CodecErrorCode::InvalidType, "pos must be 3-int array");
   }
@@ -823,12 +821,12 @@ NbtCodec<SculkChargeCursor>::decode(const nbt::Tag &tag) {
     const nbt::Tag *f = nbt_util::getField(tag, key);
     if (!f)
       return CodecResult<int>::ok(fallback);
-    if (f->type < 1 || f->type > 4 || f->number < minVal ||
-        f->number > maxVal) {
+    if (!f->isInteger() || f->asNumber() < minVal ||
+        f->asNumber() > maxVal) {
       return CodecResult<int>::fail(CodecErrorCode::InvalidValue,
                                     std::string(key) + " out of range");
     }
-    return CodecResult<int>::ok(static_cast<int>(f->number));
+    return CodecResult<int>::ok(static_cast<int>(f->asNumber()));
   };
 
   auto charge =
@@ -848,27 +846,28 @@ NbtCodec<SculkChargeCursor>::decode(const nbt::Tag &tag) {
                                                 updateDelay.error().message);
 
   SculkChargeCursor cursor;
-  cursor.pos = Pos{posTag->ints[0], posTag->ints[1], posTag->ints[2]};
+  const auto &ints = posTag->asInts();
+  cursor.pos = Pos{ints[0], ints[1], ints[2]};
   cursor.charge = charge.value();
   cursor.decayDelay = decayDelay.value();
   cursor.updateDelay = updateDelay.value();
 
   if (const nbt::Tag *facingsTag = nbt_util::getField(tag, "facings")) {
-    if (facingsTag->type != 9) {
+    if (!facingsTag->isList()) {
       return CodecResult<SculkChargeCursor>::fail(
           CodecErrorCode::InvalidType, "facings must be list");
     }
     std::uint8_t mask = 0;
-    for (const nbt::Tag &elem : facingsTag->list) {
-      if (elem.type != 8) {
+    for (const nbt::Tag &elem : facingsTag->asList()) {
+      if (!elem.isString()) {
         return CodecResult<SculkChargeCursor>::fail(
             CodecErrorCode::InvalidType, "facings element must be string");
       }
-      const auto dir = directionByLowerName(elem.text);
+      const auto dir = directionByLowerName(elem.asStringView());
       if (!dir) {
         return CodecResult<SculkChargeCursor>::fail(
             CodecErrorCode::InvalidValue,
-            "invalid direction in facings: " + elem.text);
+            "invalid direction in facings: " + elem.asString());
       }
       mask |= static_cast<std::uint8_t>(1u << static_cast<int>(*dir));
     }
@@ -905,11 +904,11 @@ void SculkSpreader::addCursor(SculkChargeCursor cursor) {
 void SculkSpreader::load(const nbt::Tag &compound) {
   cursors.clear();
   const nbt::Tag *list = nbt_util::getField(compound, "cursors");
-  if (!list || list->type != 9)
+  if (!list || !list->isList())
     return;
-  if (list->list.size() > static_cast<std::size_t>(kMaxCursors))
+  if (list->asList().size() > static_cast<std::size_t>(kMaxCursors))
     return;
-  for (const nbt::Tag &elem : list->list) {
+  for (const nbt::Tag &elem : list->asList()) {
     if (auto decoded = codec::decodeNbt<SculkChargeCursor>(elem);
         decoded.hasValue()) {
       addCursor(std::move(decoded.value()));
@@ -918,11 +917,10 @@ void SculkSpreader::load(const nbt::Tag &compound) {
 }
 
 void SculkSpreader::save(nbt::Tag &compound) const {
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = 10;
+  nbt::Tag list = nbt::Tag::makeList(10);
+  auto &elems = list.asList();
   for (const auto &cursor : cursors) {
-    list.list.push_back(codec::encodeNbt(cursor));
+    elems.push_back(codec::encodeNbt(cursor));
   }
   nbt_util::putTag(compound, "cursors", std::move(list));
 }

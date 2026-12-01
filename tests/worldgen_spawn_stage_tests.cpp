@@ -57,23 +57,25 @@ struct ParsedSpawnTag {
 };
 
 std::optional<ParsedSpawnTag> parseSpawnTag(const nbt::Tag &tag) {
-  if (tag.type != 10)
+  if (tag.type() != 10)
     return std::nullopt;
   const nbt::Tag *id = tag.get("id");
   const nbt::Tag *pos = tag.get("Pos");
-  if (id == nullptr || id->type != 8 || id->text.empty() || pos == nullptr ||
-      pos->type != 9 || pos->list.size() != 3)
+  if (id == nullptr || id->type() != 8 || id->asStringView().empty() ||
+      pos == nullptr || pos->type() != 9 || pos->asList().size() != 3)
     return std::nullopt;
   ParsedSpawnTag parsed;
-  parsed.type = id->text;
-  parsed.x = pos->list[0].real;
-  parsed.y = pos->list[1].real;
-  parsed.z = pos->list[2].real;
+  parsed.type = id->asString();
+  parsed.x = pos->asList()[0].asReal();
+  parsed.y = pos->asList()[1].asReal();
+  parsed.z = pos->asList()[2].asReal();
   if (const nbt::Tag *rotation = tag.get("Rotation");
-      rotation != nullptr && rotation->type == 9 && rotation->list.size() == 2)
-    parsed.yaw = rotation->list[0].real;
+      rotation != nullptr && rotation->type() == 9 &&
+      rotation->asList().size() == 2)
+    parsed.yaw = rotation->asList()[0].asReal();
   const nbt::Tag *uuid = tag.get("UUID");
-  parsed.hasUuid = uuid != nullptr && uuid->type == 11 && uuid->ints.size() == 4;
+  parsed.hasUuid =
+      uuid != nullptr && uuid->type() == 11 && uuid->asInts().size() == 4;
   return parsed;
 }
 

@@ -238,14 +238,16 @@ void ItemEntity::readAdditionalSaveData(const nbt::Tag &compound) {
   if (auto h = integerField(compound, "Health"))
     health = static_cast<int>(*h);
   if (const nbt::Tag *th = field(compound, "Thrower")) {
-    if (th->type == 11 && th->ints.size() == 4)
-      thrower = std::array<std::int32_t, 4>{th->ints[0], th->ints[1],
-                                            th->ints[2], th->ints[3]};
+    if (th->isIntArray() && th->asInts().size() == 4) {
+      const auto &ints = th->asInts();
+      thrower = std::array<std::int32_t, 4>{ints[0], ints[1], ints[2], ints[3]};
+    }
   }
   if (const nbt::Tag *ow = field(compound, "Owner")) {
-    if (ow->type == 11 && ow->ints.size() == 4)
-      owner = std::array<std::int32_t, 4>{ow->ints[0], ow->ints[1], ow->ints[2],
-                                          ow->ints[3]};
+    if (ow->isIntArray() && ow->asInts().size() == 4) {
+      const auto &ints = ow->asInts();
+      owner = std::array<std::int32_t, 4>{ints[0], ints[1], ints[2], ints[3]};
+    }
   }
 }
 
@@ -263,14 +265,14 @@ bool ItemEntity::readAdditionalSaveDataChecked(World &world,
     return false;
   }
   if (const nbt::Tag *th = field(compound, "Thrower")) {
-    if (th->type != 11 || th->ints.size() != 4) {
+    if (!th->isIntArray() || th->asInts().size() != 4) {
       unsupported = false;
       error = "item entity Thrower must be IntArray[4]";
       return false;
     }
   }
   if (const nbt::Tag *ow = field(compound, "Owner")) {
-    if (ow->type != 11 || ow->ints.size() != 4) {
+    if (!ow->isIntArray() || ow->asInts().size() != 4) {
       unsupported = false;
       error = "item entity Owner must be IntArray[4]";
       return false;

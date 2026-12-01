@@ -955,38 +955,17 @@ nbt::Tag encodeChunkStructureDataTag(
     const std::map<std::string, std::vector<std::int64_t>, std::less<>>
         *legacyReferences) {
   auto addField = [](nbt::Tag &compound, std::string name, nbt::Tag value) {
-    compound.compoundOrder.push_back(name);
-    compound.compound.emplace(std::move(name), std::move(value));
+    compound.put(std::move(name), std::move(value));
   };
-  auto makeInt = [](std::int32_t v) {
-    nbt::Tag t;
-    t.type = 3;
-    t.number = v;
-    return t;
-  };
-  auto makeStr = [](std::string s) {
-    nbt::Tag t;
-    t.type = 8;
-    t.text = std::move(s);
-    return t;
-  };
-  auto makeFloat = [](float v) {
-    nbt::Tag t;
-    t.type = 5;
-    t.real = v;
-    return t;
-  };
+  auto makeInt = [](std::int32_t v) { return nbt::Tag::makeInt(v); };
+  auto makeStr = [](std::string s) { return nbt::Tag::makeString(s); };
+  auto makeFloat = [](float v) { return nbt::Tag::makeFloat(v); };
   auto makeIntArray = [](std::vector<std::int32_t> vals) {
-    nbt::Tag t;
-    t.type = 11;
-    t.ints = std::move(vals);
-    return t;
+    return nbt::Tag::makeIntArray(std::move(vals));
   };
   auto makeBb = [](const BoundingBox &bb) {
-    nbt::Tag t;
-    t.type = 11;
-    t.ints = {bb.minX, bb.minY, bb.minZ, bb.maxX, bb.maxY, bb.maxZ};
-    return t;
+    return nbt::Tag::makeIntArray(
+        {bb.minX, bb.minY, bb.minZ, bb.maxX, bb.maxY, bb.maxZ});
   };
   auto dirToVanilla2D = [](Direction d) noexcept -> std::int32_t {
     switch (d) {
@@ -1003,17 +982,14 @@ nbt::Tag encodeChunkStructureDataTag(
     }
   };
 
-  nbt::Tag structuresTag;
-  structuresTag.type = 10;
+  nbt::Tag structuresTag = nbt::Tag::makeCompound();
 
-  nbt::Tag startsTag;
-  startsTag.type = 10;
+  nbt::Tag startsTag = nbt::Tag::makeCompound();
   if (data != nullptr) {
     for (const auto &[id, start] : data->starts) {
       if (!start.isValid())
         continue;
-      nbt::Tag entry;
-      entry.type = 10;
+      nbt::Tag entry = nbt::Tag::makeCompound();
       addField(entry, "id",
                makeStr(start.structureId.empty() ? id : start.structureId));
       addField(entry, "ChunkX", makeInt(start.chunkPos.x));
@@ -1021,13 +997,11 @@ nbt::Tag encodeChunkStructureDataTag(
       addField(entry, "references", makeInt(start.references));
       addField(entry, "BB", makeBb(start.calculateBoundingBox()));
 
-      nbt::Tag children;
-      children.type = 9;
-      children.listElementType = 10;
-      children.list.reserve(start.pieces.size());
+      nbt::Tag children = nbt::Tag::makeList(10);
+      auto &childList = children.asList();
+      childList.reserve(start.pieces.size());
       for (const StructurePiece &piece : start.pieces) {
-        nbt::Tag child;
-        child.type = 10;
+        nbt::Tag child = nbt::Tag::makeCompound();
         addField(child, "id",
                  makeStr(piece.templateId.empty() ? "redstone:piece"
                                                   : piece.templateId));
@@ -1075,7 +1049,7 @@ nbt::Tag encodeChunkStructureDataTag(
                      makeInt(static_cast<std::int32_t>(piece.liquidSettings)));
           }
         }
-        children.list.push_back(std::move(child));
+        childList.push_back(std::move(child));
       }
       addField(entry, "Children", std::move(children));
       addField(startsTag, id, std::move(entry));
@@ -1107,13 +1081,9 @@ nbt::Tag encodeChunkStructureDataTag(
     }
   }
 
-  nbt::Tag refsTag;
-  refsTag.type = 10;
+  nbt::Tag refsTag = nbt::Tag::makeCompound();
   for (const auto &[id, longs] : mergedRefs) {
-    nbt::Tag arr;
-    arr.type = 12;
-    arr.longs = longs;
-    addField(refsTag, id, std::move(arr));
+    addField(refsTag, id, nbt::Tag::makeLongArray(longs));
   }
   addField(structuresTag, "References", std::move(refsTag));
   return structuresTag;
@@ -1121,36 +1091,36 @@ nbt::Tag encodeChunkStructureDataTag(
 
 ChunkStructureData decodeChunkStructureDataTag(const nbt::Tag &structuresTag) {
   ChunkStructureData out;
-  if (structuresTag.type != 10)
+  if (!structuresTag.isCompound())
     return out;
   auto readBb = [](const nbt::Tag *tag, BoundingBox &bb) -> bool {
-    if (!tag || tag->type != 11 || tag->ints.size() != 6)
+    if (!tag || !tag->isIntArray() || tag->asInts().size() != 6)
       return false;
-    bb = BoundingBox{tag->ints[0], tag->ints[1], tag->ints[2],
-                     tag->ints[3], tag->ints[4], tag->ints[5]};
+    const auto &ints = tag->asInts();
+    bb = BoundingBox{ints[0], ints[1], ints[2], ints[3], ints[4], ints[5]};
     return true;
   };
   if (const nbt::Tag *startsTag = structuresTag.get("starts");
-      startsTag && startsTag->type == 10) {
-    for (const auto &[key, entry] : startsTag->compound) {
-      if (entry.type != 10)
+      startsTag && startsTag->isCompound()) {
+    for (const auto &[key, entry] : startsTag->asCompound()) {
+      if (!entry.isCompound())
         continue;
       const nbt::Tag *idTag = entry.get("id");
-      std::string id = (idTag && idTag->type == 8) ? idTag->text : key;
+      std::string id = (idTag && idTag->isString()) ? idTag->asString() : key;
       if (id.empty() || id == "INVALID")
         continue;
       StructureStart start;
       start.structureId = id;
-      if (const nbt::Tag *cx = entry.get("ChunkX"); cx && cx->type == 3)
-        start.chunkPos.x = static_cast<int>(cx->number);
-      if (const nbt::Tag *cz = entry.get("ChunkZ"); cz && cz->type == 3)
-        start.chunkPos.z = static_cast<int>(cz->number);
-      if (const nbt::Tag *refs = entry.get("references"); refs && refs->type == 3)
-        start.references = static_cast<int>(refs->number);
+      if (const nbt::Tag *cx = entry.get("ChunkX"); cx && cx->isInt())
+        start.chunkPos.x = static_cast<int>(cx->asNumber());
+      if (const nbt::Tag *cz = entry.get("ChunkZ"); cz && cz->isInt())
+        start.chunkPos.z = static_cast<int>(cz->asNumber());
+      if (const nbt::Tag *refs = entry.get("references"); refs && refs->isInt())
+        start.references = static_cast<int>(refs->asNumber());
       if (const nbt::Tag *children = entry.get("Children");
-          children && children->type == 9) {
-        for (const nbt::Tag &child : children->list) {
-          if (child.type != 10)
+          children && children->isList()) {
+        for (const nbt::Tag &child : children->asList()) {
+          if (!child.isCompound())
             continue;
           BoundingBox bb{};
           if (!readBb(child.get("BB"), bb))
@@ -1158,28 +1128,30 @@ ChunkStructureData decodeChunkStructureDataTag(const nbt::Tag &structuresTag) {
           StructurePiece piece;
           piece.boundingBox = bb;
           if (const nbt::Tag *pid = child.get("id");
-              pid && pid->type == 8 && pid->text != "redstone:piece") {
-            piece.templateId = pid->text;
+              pid && pid->isString() &&
+              pid->asStringView() != "redstone:piece") {
+            piece.templateId = pid->asString();
           }
           if (const nbt::Tag *kt = child.get("TuffKind");
-              kt && kt->type == 3 && kt->number >= 0 &&
-              kt->number <=
+              kt && kt->isInt() && kt->asNumber() >= 0 &&
+              kt->asNumber() <=
                   static_cast<std::int64_t>(
                       StructurePiece::Kind::ProceduralPiece)) {
-            piece.kind = static_cast<StructurePiece::Kind>(kt->number);
+            piece.kind = static_cast<StructurePiece::Kind>(kt->asNumber());
           }
           if (const nbt::Tag *pt = child.get("TuffProc");
-              pt && pt->type == 3 && pt->number >= 0 &&
-              pt->number <=
+              pt && pt->isInt() && pt->asNumber() >= 0 &&
+              pt->asNumber() <=
                   static_cast<std::int64_t>(
                       ProceduralPieceType::MonumentWingRoom)) {
-            piece.proceduralType = static_cast<ProceduralPieceType>(pt->number);
+            piece.proceduralType =
+                static_cast<ProceduralPieceType>(pt->asNumber());
           }
           if (const nbt::Tag *dt = child.get("TuffDir");
-              dt && dt->type == 3 && dt->number >= 0 && dt->number <= 5) {
-            piece.orientation = static_cast<Direction>(dt->number);
-          } else if (const nbt::Tag *ot = child.get("O"); ot && ot->type == 3) {
-            switch (ot->number) {
+              dt && dt->isInt() && dt->asNumber() >= 0 && dt->asNumber() <= 5) {
+            piece.orientation = static_cast<Direction>(dt->asNumber());
+          } else if (const nbt::Tag *ot = child.get("O"); ot && ot->isInt()) {
+            switch (ot->asNumber()) {
             case 0:
               piece.orientation = Direction::South;
               break;
@@ -1197,52 +1169,55 @@ ChunkStructureData decodeChunkStructureDataTag(const nbt::Tag &structuresTag) {
               break;
             }
           }
-          if (const nbt::Tag *gd = child.get("GD"); gd && gd->type == 3)
-            piece.genDepth = static_cast<int>(gd->number);
+          if (const nbt::Tag *gd = child.get("GD"); gd && gd->isInt())
+            piece.genDepth = static_cast<int>(gd->asNumber());
           if (const nbt::Tag *vt = child.get("TuffVariant");
-              vt && vt->type == 3) {
-            piece.variant = static_cast<int>(vt->number);
+              vt && vt->isInt()) {
+            piece.variant = static_cast<int>(vt->asNumber());
           }
-          if (const nbt::Tag *ft = child.get("TuffFlags");
-              ft && ft->type == 3) {
+          if (const nbt::Tag *ft = child.get("TuffFlags"); ft && ft->isInt()) {
             piece.flags = static_cast<std::uint32_t>(
-                static_cast<std::int32_t>(ft->number));
+                static_cast<std::int32_t>(ft->asNumber()));
           }
           if (const nbt::Tag *it = child.get("TuffIntegrity");
-              it && (it->type == 5 || it->type == 6)) {
-            piece.integrity = static_cast<float>(it->real);
+              it && (it->isFloat() || it->isDouble())) {
+            piece.integrity = static_cast<float>(it->asReal());
           }
           if (const nbt::Tag *lt = child.get("TuffLoot");
-              lt && lt->type == 8) {
-            piece.lootTable = lt->text;
+              lt && lt->isString()) {
+            piece.lootTable = lt->asString();
           }
           if (const nbt::Tag *et = child.get("TuffExtra");
-              et && et->type == 11) {
-            piece.extraData.assign(et->ints.begin(), et->ints.end());
+              et && et->isIntArray()) {
+            piece.extraData.assign(et->asInts().begin(), et->asInts().end());
           }
           if (const nbt::Tag *rt = child.get("TuffRot");
-              rt && rt->type == 3 && rt->number >= 0 && rt->number <= 3) {
-            piece.rotation = static_cast<Rotation>(rt->number);
+              rt && rt->isInt() && rt->asNumber() >= 0 && rt->asNumber() <= 3) {
+            piece.rotation = static_cast<Rotation>(rt->asNumber());
           }
           if (const nbt::Tag *mt = child.get("TuffMir");
-              mt && mt->type == 3 && mt->number >= 0 && mt->number <= 2) {
-            piece.mirror = static_cast<Mirror>(mt->number);
+              mt && mt->isInt() && mt->asNumber() >= 0 && mt->asNumber() <= 2) {
+            piece.mirror = static_cast<Mirror>(mt->asNumber());
           }
           if (const nbt::Tag *ptag = child.get("TuffPos");
-              ptag && ptag->type == 11 && ptag->ints.size() == 3) {
-            piece.position = Pos{ptag->ints[0], ptag->ints[1], ptag->ints[2]};
+              ptag && ptag->isIntArray() && ptag->asInts().size() == 3) {
+            const auto &ints = ptag->asInts();
+            piece.position = Pos{ints[0], ints[1], ints[2]};
           }
           if (const nbt::Tag *pvtag = child.get("TuffPivot");
-              pvtag && pvtag->type == 11 && pvtag->ints.size() == 3) {
-            piece.pivot = Pos{pvtag->ints[0], pvtag->ints[1], pvtag->ints[2]};
+              pvtag && pvtag->isIntArray() && pvtag->asInts().size() == 3) {
+            const auto &ints = pvtag->asInts();
+            piece.pivot = Pos{ints[0], ints[1], ints[2]};
           }
           if (const nbt::Tag *plt = child.get("TuffProcList");
-              plt && plt->type == 8) {
-            piece.processorListId = plt->text;
+              plt && plt->isString()) {
+            piece.processorListId = plt->asString();
           }
           if (const nbt::Tag *lqt = child.get("TuffLiq");
-              lqt && lqt->type == 3 && (lqt->number == 0 || lqt->number == 1)) {
-            piece.liquidSettings = static_cast<LiquidSettings>(lqt->number);
+              lqt && lqt->isInt() &&
+              (lqt->asNumber() == 0 || lqt->asNumber() == 1)) {
+            piece.liquidSettings =
+                static_cast<LiquidSettings>(lqt->asNumber());
           }
           start.pieces.push_back(std::move(piece));
         }
@@ -1260,12 +1235,12 @@ ChunkStructureData decodeChunkStructureDataTag(const nbt::Tag &structuresTag) {
     }
   }
   if (const nbt::Tag *refsTag = structuresTag.get("References");
-      refsTag && refsTag->type == 10) {
-    for (const auto &[key, arrTag] : refsTag->compound) {
-      if (arrTag.type != 12)
+      refsTag && refsTag->isCompound()) {
+    for (const auto &[key, arrTag] : refsTag->asCompound()) {
+      if (!arrTag.isLongArray())
         continue;
       auto &dst = out.references[key];
-      for (std::int64_t packed : arrTag.longs) {
+      for (std::int64_t packed : arrTag.asLongs()) {
         const ChunkTicketPos pos{
             static_cast<std::int32_t>(static_cast<std::uint32_t>(packed)),
             static_cast<std::int32_t>(static_cast<std::uint32_t>(

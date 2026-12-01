@@ -195,7 +195,7 @@ static void metadataFixture(const std::filesystem::path &directory) {
   setWorldMetadataTime(metadata, 84);
   saveWorldMetadata(directory, metadata);
   assert(unchanged.value.get("Data") &&
-         unchanged.value.get("Data")->get("Time")->number == 42);
+         unchanged.value.get("Data")->get("Time")->asNumber() == 42);
   WorldMetadata saved = loadWorldMetadata(directory);
   assert(saved.gameTime == 84 && saved.seed == 77);
   assert(std::filesystem::exists(directory / "level.dat_old"));
@@ -399,22 +399,21 @@ static void entityNumericImport() {
     assert(rejected);
   };
   auto bad = tag;
-  bad.compound["Pos"].list[0].real = std::numeric_limits<double>::quiet_NaN();
+  bad.get("Pos")->asList()[0].realRef() = std::numeric_limits<double>::quiet_NaN();
   rejects(bad);
   bad = tag;
-  bad.compound["Motion"] = bad.compound["Pos"];
-  bad.compound["Motion"].list[1].real = std::numeric_limits<double>::quiet_NaN();
+  bad.put("Motion", *bad.get("Pos"));
+  bad.get("Motion")->asList()[1].realRef() = std::numeric_limits<double>::quiet_NaN();
   rejects(bad);
   bad = tag;
-  bad.compound["Rotation"] = bad.compound["Pos"];
-  bad.compound["Rotation"].list.resize(2);
-  bad.compound["Rotation"].list[0].real = std::numeric_limits<double>::infinity();
+  bad.put("Rotation", *bad.get("Pos"));
+  bad.get("Rotation")->asList().resize(2);
+  bad.get("Rotation")->asList()[0].realRef() = std::numeric_limits<double>::infinity();
   rejects(bad);
   for (bool hasTicked : {false, true}) {
     auto cart = tag;
-    cart.compound["id"].text = "minecraft:minecart";
-    cart.compound["HasTicked"].type = 1;
-    cart.compound["HasTicked"].number = hasTicked;
+    cart.put("id", nbt::Tag::makeString("minecraft:minecart"));
+    cart.put("HasTicked", nbt::Tag::makeByte(hasTicked ? 1 : 0));
     LoadedWorld loaded;
     loaded.chunks = {{-1, -1}};
     loaded.entities = {cart};
@@ -425,7 +424,7 @@ static void entityNumericImport() {
   }
   for (double x : {1.0e300, -1.0e300}) {
     auto far = tag;
-    far.compound["Pos"].list[0].real = x;
+    far.get("Pos")->asList()[0].realRef() = x;
     LoadedWorld loaded;
     loaded.chunks = {{x > 0 ? 1875032 : -1875032, -1}};
     loaded.entities = {far};
@@ -475,27 +474,20 @@ int main() try {
     std::filesystem::create_directories(dir / "datapacks" / "first");
     std::filesystem::create_directories(dir / "datapacks" / "second");
     nbt::RootTag root;
-    root.value.type = 10;
-    auto &data = root.value.compound["Data"];
-    data.type = 10;
-    auto &packs = data.compound["DataPacks"];
-    packs.type = 10;
-    auto &enabled = packs.compound["Enabled"];
-    enabled.type = 9;
-    enabled.listElementType = 8;
+    root.value = nbt::Tag::makeCompound();
+    auto &data = root.value.put("Data", nbt::Tag::makeCompound());
+    auto &packs = data.put("DataPacks", nbt::Tag::makeCompound());
+    auto &enabled = packs.put("Enabled", nbt::Tag::makeList(8));
     for (const char *id : {"vanilla", "file/first", "file/missing", "file/second",
                            "file/../escape", "custom:provider"}) {
-      nbt::Tag entry;
-      entry.type = 8;
-      entry.text = id;
-      enabled.list.push_back(std::move(entry));
+      enabled.asList().push_back(nbt::Tag::makeString(id));
     }
     auto selected = selectWorldDataPacks(dir, root);
     assert((selected.paths == std::vector<std::filesystem::path>{
                                   dir / "datapacks" / "first",
                                   dir / "datapacks" / "second"}));
     assert(selected.diagnostics.size() == 3);
-    enabled.type = 3;
+    enabled = nbt::Tag::makeInt(0);
     selected = selectWorldDataPacks(dir, root);
     assert(selected.paths.empty() && selected.diagnostics.size() == 1);
     std::filesystem::remove(dir / "datapacks" / "first");
@@ -1113,21 +1105,13 @@ int main() try {
     assert(reloaded.playersNetherPortalCreativeDelay == 3);
 
     nbt::RootTag legacy;
-    legacy.value.type = 10;
-    nbt::Tag dataTag;
-    dataTag.type = 10;
-    nbt::Tag rulesTag;
-    rulesTag.type = 10;
-    nbt::Tag defTag;
-    defTag.type = 8;
-    defTag.text = "120";
-    nbt::Tag creTag;
-    creTag.type = 8;
-    creTag.text = "5";
-    rulesTag.compound.emplace("playersNetherPortalDefaultDelay", std::move(defTag));
-    rulesTag.compound.emplace("playersNetherPortalCreativeDelay", std::move(creTag));
-    dataTag.compound.emplace("GameRules", std::move(rulesTag));
-    legacy.value.compound.emplace("Data", std::move(dataTag));
+    legacy.value = nbt::Tag::makeCompound();
+    nbt::Tag dataTag = nbt::Tag::makeCompound();
+    nbt::Tag rulesTag = nbt::Tag::makeCompound();
+    rulesTag.put("playersNetherPortalDefaultDelay", nbt::Tag::makeString("120"));
+    rulesTag.put("playersNetherPortalCreativeDelay", nbt::Tag::makeString("5"));
+    dataTag.put("GameRules", std::move(rulesTag));
+    legacy.value.put("Data", std::move(dataTag));
     const WorldGameRules migrated = loadWorldGameRulesFromLevel(legacy);
     assert(migrated.playersNetherPortalDefaultDelay == 120);
     assert(migrated.playersNetherPortalCreativeDelay == 5);

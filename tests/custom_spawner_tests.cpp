@@ -159,22 +159,17 @@ void testRulePersistence() {
   // GameRuleRegistryFix 的旧键映射：doPatrolSpawning / doInsomnia /
   // doTraderSpawning -> 26.1 命名空间键。
   nbt::RootTag root;
-  root.value.type = 10;
-  nbt::Tag data;
-  data.type = 10;
-  nbt::Tag legacyRules;
-  legacyRules.type = 10;
+  root.value = nbt::Tag::makeCompound();
+  nbt::Tag data = nbt::Tag::makeCompound();
+  nbt::Tag legacyRules = nbt::Tag::makeCompound();
   const auto putString = [&legacyRules](const char *name) {
-    nbt::Tag value;
-    value.type = 8;
-    value.text = "false";
-    legacyRules.compound[name] = value;
+    legacyRules.put(name, nbt::Tag::makeString("false"));
   };
   putString("doPatrolSpawning");
   putString("doInsomnia");
   putString("doTraderSpawning");
-  data.compound["GameRules"] = legacyRules;
-  root.value.compound["Data"] = data;
+  data.put("GameRules", std::move(legacyRules));
+  root.value.put("Data", std::move(data));
   const WorldGameRules legacy = loadWorldGameRulesFromLevel(root);
   require(!legacy.spawnPatrols && !legacy.spawnPhantoms &&
               !legacy.spawnWanderingTraders,
@@ -827,7 +822,7 @@ void testFinalizeSpawn() {
     zombie->uuid = {11, 12, 13, 14};
     std::string error;
     nbt::Tag tag = entity_codec::encodeEntityNbt(*zombie, error);
-    require(tag.type == 10, "baby zombie must encode: " + error);
+    require(tag.isCompound(), "baby zombie must encode: " + error);
     entity_codec::DecodedGeneralEntity decoded =
         entity_codec::decodeEntityNbt(world, tag);
     require(decoded.status == entity_codec::DecodeStatus::Ok,
@@ -841,7 +836,7 @@ void testFinalizeSpawn() {
     slime->setSize(4, true);
     slime->uuid = {21, 22, 23, 24};
     nbt::Tag slimeTag = entity_codec::encodeEntityNbt(*slime, error);
-    require(slimeTag.type == 10, "sized slime must encode: " + error);
+    require(slimeTag.isCompound(), "sized slime must encode: " + error);
     entity_codec::DecodedGeneralEntity decodedSlime =
         entity_codec::decodeEntityNbt(world, slimeTag);
     require(decodedSlime.status == entity_codec::DecodeStatus::Ok,

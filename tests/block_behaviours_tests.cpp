@@ -659,9 +659,7 @@ void testAnalogOutputBatch5StorageTypes() {
   auto components =
       disc.components ? std::make_shared<ItemComponentData>(*disc.components)
                       : std::make_shared<ItemComponentData>();
-  nbt::Tag song;
-  song.type = 8;
-  song.text = "minecraft:cat";
+  nbt::Tag song = nbt::Tag::makeString("minecraft:cat");
   components->extraComponents["minecraft:jukebox_playable"] = std::move(song);
   disc.components = components;
   jukebox->item = disc;

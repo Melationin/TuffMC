@@ -79,20 +79,14 @@ void testFallingBlockConcreteAnvilAndBlockData() {
          landedName == "minecraft:air");
 
   // FallingBlock blockData restores container contents on landing.
-  nbt::Tag blockData;
-  nbt::Tag items;
-  nbt::Tag entry;
-  nbt::Tag slotTag;
-  slotTag.number = 0;
-  entry.compound["Slot"] = slotTag;
-  nbt::Tag idTag;
-  idTag.text = "minecraft:redstone";
-  entry.compound["id"] = idTag;
-  nbt::Tag countTag;
-  countTag.number = 12;
-  entry.compound["count"] = countTag;
-  items.list.push_back(entry);
-  blockData.compound["Items"] = items;
+  nbt::Tag blockData = nbt::Tag::makeCompound();
+  nbt::Tag items = nbt::Tag::makeList(10);
+  nbt::Tag entry = nbt::Tag::makeCompound();
+  entry.put("Slot", nbt::Tag::makeByte(0));
+  entry.put("id", nbt::Tag::makeString("minecraft:redstone"));
+  entry.put("count", nbt::Tag::makeInt(12));
+  items.asList().push_back(std::move(entry));
+  blockData.put("Items", std::move(items));
 
   auto barrelEntity = std::make_shared<FallingBlockEntity>(
       world, Vec3{6.5, 65.0, 6.5}, defaultState("barrel"));
@@ -342,43 +336,29 @@ void testEnderPearlChunkTicketIntegration() {
     StoreReadResult readChunk(const ChunkTicketPos &position) override {
       nbt::RootTag root;
       root.name = "";
-      root.value.type = 10;
+      root.value = nbt::Tag::makeCompound();
       auto addTag = [](nbt::Tag &parent, std::string name, nbt::Tag val) {
-        parent.compoundOrder.push_back(name);
-        parent.compound.emplace(std::move(name), std::move(val));
+        parent.put(std::move(name), std::move(val));
       };
       auto numTag = [](std::uint8_t type, std::int64_t value) {
-        nbt::Tag t;
-        t.type = type;
-        t.number = value;
-        return t;
+        return nbt::Tag::makeIntKind(type, value);
       };
       auto strTag = [](std::string s) {
-        nbt::Tag t;
-        t.type = 8;
-        t.text = std::move(s);
-        return t;
+        return nbt::Tag::makeString(s);
       };
       auto listTag = [](std::uint8_t elemType, std::vector<nbt::Tag> elems) {
-        nbt::Tag t;
-        t.type = 9;
-        t.listElementType = elemType;
-        t.list = std::move(elems);
-        return t;
+        return nbt::Tag::makeList(elemType, std::move(elems));
       };
       addTag(root.value, "DataVersion", numTag(3, 4786));
       addTag(root.value, "xPos", numTag(3, position.x));
       addTag(root.value, "zPos", numTag(3, position.z));
       addTag(root.value, "Status", strTag("minecraft:full"));
       addTag(root.value, "isLightOn", numTag(1, 1));
-      nbt::Tag air;
-      air.type = 10;
+      nbt::Tag air = nbt::Tag::makeCompound();
       addTag(air, "Name", strTag("minecraft:air"));
-      nbt::Tag states;
-      states.type = 10;
+      nbt::Tag states = nbt::Tag::makeCompound();
       addTag(states, "palette", listTag(10, {std::move(air)}));
-      nbt::Tag section;
-      section.type = 10;
+      nbt::Tag section = nbt::Tag::makeCompound();
       addTag(section, "Y", numTag(1, 4));
       addTag(section, "block_states", std::move(states));
       addTag(root.value, "sections", listTag(10, {std::move(section)}));
@@ -657,22 +637,22 @@ void testEntityOopHierarchyAndVirtualDispatch() {
   zombie->uuid = {1, 2, 3, 4};
   zombie->setBaby(true);
   nbt::Tag zombieNbt = entity_codec::encodeEntityNbt(*zombie, err);
-  assert(zombieNbt.type == 10 && zombieNbt.get("IsBaby") != nullptr &&
-         zombieNbt.get("IsBaby")->number == 1 &&
+  assert(zombieNbt.isCompound() && zombieNbt.get("IsBaby") != nullptr &&
+         zombieNbt.get("IsBaby")->asNumber() == 1 &&
          zombieNbt.get("Age") == nullptr);
 
   cow->uuid = {1, 2, 3, 5};
   cow->setAge(-500);
   nbt::Tag cowNbt = entity_codec::encodeEntityNbt(*cow, err);
-  assert(cowNbt.type == 10 && cowNbt.get("Age") != nullptr &&
-         cowNbt.get("Age")->number == -500 &&
+  assert(cowNbt.isCompound() && cowNbt.get("Age") != nullptr &&
+         cowNbt.get("Age")->asNumber() == -500 &&
          cowNbt.get("IsBaby") == nullptr);
 
   slime->uuid = {1, 2, 3, 6};
   slime->setSize(4, true);
   nbt::Tag slimeNbt = entity_codec::encodeEntityNbt(*slime, err);
-  assert(slimeNbt.type == 10 && slimeNbt.get("Size") != nullptr &&
-         slimeNbt.get("Size")->number == 3);
+  assert(slimeNbt.isCompound() && slimeNbt.get("Size") != nullptr &&
+         slimeNbt.get("Size")->asNumber() == 3);
   auto decodedSlime = entity_codec::decodeEntityNbt(world, slimeNbt);
   assert(decodedSlime.status == entity_codec::DecodeStatus::Ok &&
          dynamic_cast<Slime *>(decodedSlime.entity.get()) != nullptr &&

@@ -310,14 +310,14 @@ BlockState parseBlockStateString(std::string_view text) {
 BlockState readBlockStateFromNbt(const nbt::Tag &tag) {
   const nbt::Tag *nameTag = tag.get("Name");
   const std::string name =
-      nameTag ? normId(nameTag->text) : std::string("minecraft:air");
+      nameTag ? normId(nameTag->asStringView()) : std::string("minecraft:air");
   const nbt::Tag *propsTag = tag.get("Properties");
-  if (!propsTag || propsTag->compound.empty()) {
+  if (!propsTag || !propsTag->isCompound() || propsTag->asCompound().empty()) {
     return defaultState(name);
   }
   std::map<std::string, std::string> props;
-  for (const auto &[k, val] : propsTag->compound) {
-    props.emplace(k, val.text);
+  for (const auto &[k, val] : propsTag->asCompound()) {
+    props.emplace(k, val.asString());
   }
   return BlockState(name, std::move(props));
 }
@@ -771,17 +771,19 @@ StructureTemplate::loadFromGzipNbtFile(const std::filesystem::path &p) {
 
   StructureTemplate tmpl;
   if (const nbt::Tag *sizeTag = root.value.get("size");
-      sizeTag && sizeTag->list.size() >= 3) {
-    tmpl.size = Pos{static_cast<int>(sizeTag->list[0].number),
-                    static_cast<int>(sizeTag->list[1].number),
-                    static_cast<int>(sizeTag->list[2].number)};
+      sizeTag && sizeTag->isList() && sizeTag->asList().size() >= 3) {
+    const auto &szList = sizeTag->asList();
+    tmpl.size = Pos{static_cast<int>(szList[0].asNumber()),
+                    static_cast<int>(szList[1].asNumber()),
+                    static_cast<int>(szList[2].asNumber())};
   }
 
   const nbt::Tag *blocksTag = root.value.get("blocks");
   auto loadPalette = [&](const nbt::Tag &paletteTag) {
+    const auto &palList = paletteTag.asList();
     std::vector<BlockState> palStates;
-    palStates.reserve(paletteTag.list.size());
-    for (const auto &stTag : paletteTag.list)
+    palStates.reserve(palList.size());
+    for (const auto &stTag : palList)
       palStates.push_back(readBlockStateFromNbt(stTag));
 
     std::vector<StructureBlockInfo> fullBlocks;
@@ -789,16 +791,18 @@ StructureTemplate::loadFromGzipNbtFile(const std::filesystem::path &p) {
     std::vector<StructureBlockInfo> otherBlocks;
     std::vector<JigsawBlockInfo> jigsaws;
 
-    if (blocksTag) {
-      for (const auto &bTag : blocksTag->list) {
+    if (blocksTag && blocksTag->isList()) {
+      for (const auto &bTag : blocksTag->asList()) {
         const nbt::Tag *posTag = bTag.get("pos");
         const nbt::Tag *stIdxTag = bTag.get("state");
-        if (!posTag || posTag->list.size() < 3 || !stIdxTag)
+        if (!posTag || !posTag->isList() || posTag->asList().size() < 3 ||
+            !stIdxTag)
           continue;
-        Pos bpos{static_cast<int>(posTag->list[0].number),
-                 static_cast<int>(posTag->list[1].number),
-                 static_cast<int>(posTag->list[2].number)};
-        const auto idx = static_cast<std::size_t>(stIdxTag->number);
+        const auto &bPosList = posTag->asList();
+        Pos bpos{static_cast<int>(bPosList[0].asNumber()),
+                 static_cast<int>(bPosList[1].asNumber()),
+                 static_cast<int>(bPosList[2].asNumber())};
+        const auto idx = static_cast<std::size_t>(stIdxTag->asNumber());
         BlockState state =
             idx < palStates.size() ? palStates[idx] : BlockState{};
         const nbt::Tag *nbtPtr = bTag.get("nbt");
@@ -809,19 +813,19 @@ StructureTemplate::loadFromGzipNbtFile(const std::filesystem::path &p) {
           JigsawBlockInfo jb;
           jb.info = StructureBlockInfo{bpos, state, std::nullopt};
           if (const auto *t = nbtPtr->get("name"))
-            jb.name = normId(t->text);
+            jb.name = normId(t->asStringView());
           if (const auto *t = nbtPtr->get("target"))
-            jb.target = normId(t->text);
+            jb.target = normId(t->asStringView());
           if (const auto *t = nbtPtr->get("pool"))
-            jb.pool = normId(t->text);
+            jb.pool = normId(t->asStringView());
           if (const auto *t = nbtPtr->get("final_state"))
-            jb.finalState = t->text;
+            jb.finalState = t->asString();
           if (const auto *t = nbtPtr->get("joint"))
-            jb.joint = t->text;
+            jb.joint = t->asString();
           if (const auto *t = nbtPtr->get("placement_priority"))
-            jb.placementPriority = static_cast<int>(t->number);
+            jb.placementPriority = static_cast<int>(t->asNumber());
           if (const auto *t = nbtPtr->get("selection_priority"))
-            jb.selectionPriority = static_cast<int>(t->number);
+            jb.selectionPriority = static_cast<int>(t->asNumber());
           jigsaws.push_back(std::move(jb));
         }
 
@@ -877,10 +881,12 @@ StructureTemplate::loadFromGzipNbtFile(const std::filesystem::path &p) {
     tmpl.palettes.push_back(std::move(sp));
   };
 
-  if (const nbt::Tag *palettesTag = root.value.get("palettes")) {
-    for (const auto &pTag : palettesTag->list)
+  if (const nbt::Tag *palettesTag = root.value.get("palettes");
+      palettesTag && palettesTag->isList()) {
+    for (const auto &pTag : palettesTag->asList())
       loadPalette(pTag);
-  } else if (const nbt::Tag *paletteTag = root.value.get("palette")) {
+  } else if (const nbt::Tag *paletteTag = root.value.get("palette");
+             paletteTag && paletteTag->isList()) {
     loadPalette(*paletteTag);
   }
   return tmpl;
@@ -1498,8 +1504,9 @@ bool placeTemplateCore(std::string_view templateId,
     if (proc.state.is(Blocks::JIGSAW)) {
       std::string finalName = "minecraft:air";
       if (proc.nbt) {
-        if (const auto *fs = proc.nbt->get("final_state"))
-          finalName = fs->text;
+        if (const auto *fs = proc.nbt->get("final_state");
+            fs && fs->isString())
+          finalName = fs->asString();
       }
       proc.state = parseBlockStateString(normId(finalName));
     }
@@ -1564,38 +1571,21 @@ bool placeTemplateCore(std::string_view templateId,
     if (region.setBlockState(info.pos.x, info.pos.y, info.pos.z, targetState,
                              flags)) {
       anyPlaced = true;
-      if (info.nbt.has_value() && info.nbt->type == 10 &&
+      if (info.nbt.has_value() && info.nbt->isCompound() &&
           info.nbt->get("LootTable") != nullptr) {
         nbt::Tag beTag = *info.nbt;
-        auto setField = [&](std::string key, nbt::Tag val) {
-          if (auto it = beTag.compound.find(key); it != beTag.compound.end()) {
-            it->second = std::move(val);
-          } else {
-            beTag.compoundOrder.push_back(key);
-            beTag.compound.emplace(std::move(key), std::move(val));
-          }
-        };
-        auto mkInt = [](std::int32_t v) {
-          nbt::Tag t;
-          t.type = 3;
-          t.number = v;
-          return t;
-        };
-        setField("x", mkInt(info.pos.x));
-        setField("y", mkInt(info.pos.y));
-        setField("z", mkInt(info.pos.z));
+        beTag.put("x", nbt::Tag::makeInt(info.pos.x));
+        beTag.put("y", nbt::Tag::makeInt(info.pos.y));
+        beTag.put("z", nbt::Tag::makeInt(info.pos.z));
         if (beTag.get("id") == nullptr) {
-          nbt::Tag idTag;
-          idTag.type = 8;
+          std::string_view idStr = "minecraft:chest";
           if (targetState.is(Blocks::BARREL))
-            idTag.text = "minecraft:barrel";
+            idStr = "minecraft:barrel";
           else if (targetState.is(Blocks::DISPENSER))
-            idTag.text = "minecraft:dispenser";
+            idStr = "minecraft:dispenser";
           else if (targetState.is(Blocks::DROPPER))
-            idTag.text = "minecraft:dropper";
-          else
-            idTag.text = "minecraft:chest";
-          setField("id", std::move(idTag));
+            idStr = "minecraft:dropper";
+          beTag.put("id", nbt::Tag::makeString(idStr));
         }
         (void)region.addPendingBlockEntity(std::move(beTag));
       }
@@ -1745,7 +1735,7 @@ void forEachTemplateDataMarker(
     if (!b.state.is(Blocks::STRUCTURE_BLOCK) || !b.nbt.has_value())
       continue;
     const nbt::Tag *modeTag = b.nbt->get("mode");
-    if (!modeTag || modeTag->type != 8 || modeTag->text != "DATA")
+    if (!modeTag || !modeTag->isString() || modeTag->asStringView() != "DATA")
       continue;
     const Pos tp =
         StructureTemplate::transformPos(b.pos, mirror, rotation, pivot);
@@ -1754,8 +1744,8 @@ void forEachTemplateDataMarker(
       continue;
     const nbt::Tag *metaTag = b.nbt->get("metadata");
     const std::string_view metadata =
-        (metaTag && metaTag->type == 8) ? std::string_view(metaTag->text)
-                                        : std::string_view{};
+        (metaTag && metaTag->isString()) ? metaTag->asStringView()
+                                         : std::string_view{};
     callback(metadata, worldPos);
   }
 }

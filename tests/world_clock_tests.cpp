@@ -22,51 +22,20 @@ void check(bool value, const char *message) {
     ++failures;
   }
 }
-Tag text(std::string value) {
-  Tag tag;
-  tag.type = 8;
-  tag.text = std::move(value);
-  return tag;
-}
-Tag byte(std::int64_t value) {
-  Tag tag;
-  tag.type = 1;
-  tag.number = value;
-  return tag;
-}
-Tag integer(std::int64_t value) {
-  Tag tag;
-  tag.type = 3;
-  tag.number = value;
-  return tag;
-}
-Tag longValue(std::int64_t value) {
-  Tag tag;
-  tag.type = 4;
-  tag.number = value;
-  return tag;
-}
-Tag real(float value) {
-  Tag tag;
-  tag.type = 5;
-  tag.real = static_cast<double>(value);
-  return tag;
-}
-Tag compound() {
-  Tag tag;
-  tag.type = 10;
-  return tag;
-}
+Tag text(std::string value) { return Tag::makeString(value); }
+Tag byte(std::int64_t value) { return Tag::makeByte(static_cast<std::int8_t>(value)); }
+Tag integer(std::int64_t value) { return Tag::makeInt(static_cast<std::int32_t>(value)); }
+Tag longValue(std::int64_t value) { return Tag::makeLong(value); }
+Tag real(float value) { return Tag::makeFloat(value); }
+Tag compound() { return Tag::makeCompound(); }
 void put(Tag &parent, std::string name, Tag child) {
-  parent.compoundOrder.push_back(name);
-  parent.compound.emplace(std::move(name), std::move(child));
+  parent.put(std::move(name), std::move(child));
 }
 RootTag officialShape() {
   RootTag root;
-  root.value.type = 10;
+  root.value = Tag::makeCompound();
   const auto addRoot = [&](std::string name, Tag child) {
-    root.value.compoundOrder.push_back(name);
-    root.value.compound.emplace(std::move(name), std::move(child));
+    root.value.put(std::move(name), std::move(child));
   };
   addRoot("DataVersion", integer(4786));
   addRoot("future_root", longValue(0x123456789LL));
@@ -218,13 +187,13 @@ int main(int argc, char **argv) {
   check(savedOverworld && savedOverworld->get("future_field") != nullptr,
         "unknown clock field preserved");
   check(savedOverworld &&
-            savedOverworld->get("total_ticks")->number == 49 &&
-            savedOverworld->get("paused")->number == 1,
+            savedOverworld->get("total_ticks")->asNumber() == 49 &&
+            savedOverworld->get("paused")->asNumber() == 1,
         "saved overworld state");
   Tag *savedEnd = savedData ? savedData->get("minecraft:the_end") : nullptr;
-  check(savedEnd && savedEnd->get("total_ticks")->number == 55 &&
-            static_cast<float>(savedEnd->get("partial_tick")->real) == 0.5f &&
-            static_cast<float>(savedEnd->get("rate")->real) == 2.5f,
+  check(savedEnd && savedEnd->get("total_ticks")->asNumber() == 55 &&
+            static_cast<float>(savedEnd->get("partial_tick")->asReal()) == 0.5f &&
+            static_cast<float>(savedEnd->get("rate")->asReal()) == 2.5f,
         "saved end state");
 
   WorldClocks roundTrip = WorldClocks::load(clocksPath);
@@ -237,8 +206,7 @@ int main(int argc, char **argv) {
   check(readBytes(clocksPath) == savedBytes,
         "round-trip clean save preserves bytes");
 
-  Tag rulesRoot;
-  rulesRoot.type = 10;
+  Tag rulesRoot = compound();
   put(rulesRoot, "DataVersion", integer(4786));
   Tag rulesData = compound();
   put(rulesData, "minecraft:advance_time", byte(0));
@@ -270,7 +238,7 @@ int main(int argc, char **argv) {
         "corrupt file is not overwritten");
 
   RootTag badVersion = officialShape();
-  badVersion.value.get("DataVersion")->number = 4785;
+  badVersion.value.get("DataVersion")->numberRef() = 4785;
   writeDocument(corruptPath, badVersion);
   rejected = false;
   try {
@@ -281,8 +249,7 @@ int main(int argc, char **argv) {
   check(rejected, "unsupported DataVersion rejected");
 
   RootTag badRate = officialShape();
-  badRate.value.get("data")->get("minecraft:the_end")->compound["rate"] =
-      real(0.0f);
+  badRate.value.get("data")->get("minecraft:the_end")->put("rate", real(0.0f));
   writeDocument(corruptPath, badRate);
   rejected = false;
   try {

@@ -221,7 +221,7 @@ std::size_t spawnMobsForChunkGeneration(
             mob->uuid = generateEntityUuid();
             std::string error;
             nbt::Tag tag = entity_codec::encodeEntityNbt(*mob, error);
-            if (tag.type != 10) {
+            if (!tag.isCompound()) {
               logGenerationSpawnIssue("cannot encode " + type->name +
                                       ": " + error);
             } else if (!region.addFreshEntity(std::move(tag), &error)) {

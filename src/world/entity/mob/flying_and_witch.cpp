@@ -676,8 +676,9 @@ void Phantom::addAdditionalSaveData(nbt::Tag &compound) const {
 
 void Phantom::readAdditionalSaveData(const nbt::Tag &compound) {
   if (const nbt::Tag *ap = entity_nbt::field(compound, "anchor_pos")) {
-    if (ap->type == 11 && ap->ints.size() == 3) {
-      anchorPoint_ = Pos{ap->ints[0], ap->ints[1], ap->ints[2]};
+    if (ap->isIntArray() && ap->asInts().size() == 3) {
+      const auto &ints = ap->asInts();
+      anchorPoint_ = Pos{ints[0], ints[1], ints[2]};
     }
   } else {
     const auto ax = entity_nbt::integerField(compound, "AX");

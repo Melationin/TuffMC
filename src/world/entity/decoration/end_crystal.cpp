@@ -50,8 +50,10 @@ void EndCrystal::readAdditionalSaveData(const nbt::Tag &compound) {
   if (auto sb = integerField(compound, "ShowBottom"))
     showBottom = *sb != 0;
   if (const nbt::Tag *bt = field(compound, "beam_target")) {
-    if (bt->type == 11 && bt->ints.size() == 3)
-      beamTarget = Pos{bt->ints[0], bt->ints[1], bt->ints[2]};
+    if (bt->isIntArray() && bt->asInts().size() == 3) {
+      const auto &ints = bt->asInts();
+      beamTarget = Pos{ints[0], ints[1], ints[2]};
+    }
   }
 }
 

@@ -18,14 +18,14 @@ namespace {
 
 bool rootMatchesPosition(const nbt::RootTag &root,
                          const ChunkTicketPos &position, std::string &error) {
-  if (root.value.type != 10) {
+  if (!root.value.isCompound()) {
     error = "owned NBT root is not a compound";
     return false;
   }
   const nbt::Tag *x = root.value.get("xPos");
   const nbt::Tag *z = root.value.get("zPos");
-  if (!x || !z || x->type != 3 || z->type != 3 ||
-      x->number != position.x || z->number != position.z) {
+  if (!x || !z || !x->isInt() || !z->isInt() ||
+      x->asNumber() != position.x || z->asNumber() != position.z) {
     error = "owned NBT root coordinates do not match save position";
     return false;
   }

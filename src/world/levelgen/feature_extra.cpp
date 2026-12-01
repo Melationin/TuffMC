@@ -46,38 +46,18 @@ inline bool setBlock(WorldGenRegion &region, Pos p, const BlockState &state,
   return regionSetBlockState(region, p.x, p.y, p.z, state, flags);
 }
 
-nbt::Tag makeIntTag(std::int32_t v) {
-  nbt::Tag t;
-  t.type = 3;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeIntTag(std::int32_t v) { return nbt::Tag::makeInt(v); }
 
-nbt::Tag makeShortTag(std::int16_t v) {
-  nbt::Tag t;
-  t.type = 2;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeShortTag(std::int16_t v) { return nbt::Tag::makeShort(v); }
 
-nbt::Tag makeLongTag(std::int64_t v) {
-  nbt::Tag t;
-  t.type = 4;
-  t.number = v;
-  return t;
-}
+nbt::Tag makeLongTag(std::int64_t v) { return nbt::Tag::makeLong(v); }
 
-nbt::Tag makeStringTag(std::string s) {
-  nbt::Tag t;
-  t.type = 8;
-  t.text = std::move(s);
-  return t;
-}
+nbt::Tag makeStringTag(std::string s) { return nbt::Tag::makeString(s); }
 
 void putCompoundField(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.type = 10;
-  compound.compoundOrder.push_back(key);
-  compound.compound.emplace(std::move(key), std::move(value));
+  if (!compound.isCompound())
+    compound = nbt::Tag::makeCompound();
+  compound.put(std::move(key), std::move(value));
 }
 
 // Matches `BlockPos.asLong(x, y, z)` in 26.1 Java (`BlockPos.java:112-117`).
@@ -686,32 +666,14 @@ bool placeBonusChest(WorldGenRegion &region, RandomSource &rng, Pos origin) {
       if (cur.isAir() || collisionShape(cur).empty()) {
         setBlock(region, chestPos, Blocks::CHEST.defaultState(), 2);
         {
-          nbt::Tag idTag;
-          idTag.type = 8;
-          idTag.text = "minecraft:chest";
-          auto intTag = [](std::int32_t v) {
-            nbt::Tag t;
-            t.type = 3;
-            t.number = v;
-            return t;
-          };
-          nbt::Tag ltTag;
-          ltTag.type = 8;
-          ltTag.text = "minecraft:chests/spawn_bonus_chest";
-          nbt::Tag seedTag;
-          seedTag.type = 4;
-          seedTag.number = rng.nextLong();
-
-          nbt::Tag chestTag;
-          chestTag.type = 10;
-          chestTag.compoundOrder = {"id", "x", "y", "z", "LootTable",
-                                    "LootTableSeed"};
-          chestTag.compound.emplace("id", std::move(idTag));
-          chestTag.compound.emplace("x", intTag(chestPos.x));
-          chestTag.compound.emplace("y", intTag(chestPos.y));
-          chestTag.compound.emplace("z", intTag(chestPos.z));
-          chestTag.compound.emplace("LootTable", std::move(ltTag));
-          chestTag.compound.emplace("LootTableSeed", std::move(seedTag));
+          nbt::Tag chestTag = nbt::Tag::makeCompound();
+          chestTag.put("id", makeStringTag("minecraft:chest"));
+          chestTag.put("x", makeIntTag(chestPos.x));
+          chestTag.put("y", makeIntTag(chestPos.y));
+          chestTag.put("z", makeIntTag(chestPos.z));
+          chestTag.put("LootTable",
+                       makeStringTag("minecraft:chests/spawn_bonus_chest"));
+          chestTag.put("LootTableSeed", makeLongTag(rng.nextLong()));
           (void)region.addPendingBlockEntity(std::move(chestTag));
         }
         const BlockState torch = Blocks::TORCH.defaultState();
@@ -964,8 +926,7 @@ bool placeDesertWell(WorldGenRegion &region, RandomSource &rng, Pos origin) {
   auto placeSusSand = [&](Pos p) {
     if (!setBlock(region, p, Blocks::SUSPICIOUS_SAND.defaultState(), 3))
       return;
-    nbt::Tag tag;
-    tag.type = 10;
+    nbt::Tag tag = nbt::Tag::makeCompound();
     putCompoundField(tag, "id", makeStringTag("minecraft:brushable_block"));
     putCompoundField(tag, "x", makeIntTag(p.x));
     putCompoundField(tag, "y", makeIntTag(p.y));
@@ -2154,16 +2115,13 @@ bool placeMonsterRoom(WorldGenRegion &region, RandomSource &rng, Pos origin) {
   if (getBlock(region, origin).is(Blocks::SPAWNER)) {
     const std::string_view mobId =
         kMonsterRoomMobs[static_cast<std::size_t>(rng.nextInt(4))];
-    nbt::Tag entityTag;
-    entityTag.type = 10;
+    nbt::Tag entityTag = nbt::Tag::makeCompound();
     putCompoundField(entityTag, "id", makeStringTag(std::string(mobId)));
 
-    nbt::Tag spawnData;
-    spawnData.type = 10;
+    nbt::Tag spawnData = nbt::Tag::makeCompound();
     putCompoundField(spawnData, "entity", std::move(entityTag));
 
-    nbt::Tag spawnerTag;
-    spawnerTag.type = 10;
+    nbt::Tag spawnerTag = nbt::Tag::makeCompound();
     putCompoundField(spawnerTag, "id", makeStringTag("minecraft:mob_spawner"));
     putCompoundField(spawnerTag, "x", makeIntTag(origin.x));
     putCompoundField(spawnerTag, "y", makeIntTag(origin.y));

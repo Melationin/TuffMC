@@ -17,15 +17,15 @@ int chunkCoord(int coordinate) {
 }
 const nbt::Tag &required(const nbt::Tag &tag, const char *key, int type) {
   const auto *value = tag.get(key);
-  if (!value || value->type != type)
+  if (!value || value->type() != type)
     throw nbt::Error(std::string("invalid litematic tag: ") + key);
   return *value;
 }
 std::int64_t numeric(const nbt::Tag &tag, const char *key) {
   const auto *value = tag.get(key);
-  if (!value || value->type < 1 || value->type > 4)
+  if (!value || !value->isInteger())
     throw nbt::Error(std::string("invalid litematic integer: ") + key);
-  return value->number;
+  return value->asNumber();
 }
 int bounded(std::int64_t value, int lo, int hi) {
   if (value < lo || value > hi)
@@ -43,10 +43,7 @@ Pos add(Pos a, Pos b, const LitematicOptions &options) {
           bounded(std::int64_t(a.z) + b.z, -29999984, 29999983)};
 }
 nbt::Tag integerTag(int value) {
-  nbt::Tag tag;
-  tag.type = 3;
-  tag.number = value;
-  return tag;
+  return nbt::Tag::makeInt(value);
 }
 bool anvil(const std::string &id) {
   return id == "minecraft:anvil" || id == "minecraft:chipped_anvil" ||
@@ -57,23 +54,23 @@ const std::vector<nbt::Tag> &list(const nbt::Tag &tag, const char *key) {
   const auto *value = tag.get(key);
   if (!value)
     return empty;
-  if (value->type != 9)
+  if (!value->isList())
     throw nbt::Error("invalid litematic list");
-  for (const auto &entry : value->list)
-    if (entry.type != 10)
+  for (const auto &entry : value->asList())
+    if (!entry.isCompound())
       throw nbt::Error("litematic list needs compounds");
-  return value->list;
+  return value->asList();
 }
 BlockState state(const nbt::Tag &tag) {
-  const auto &id = required(tag, "Name", 8).text;
+  const auto id = required(tag, "Name", 8).asString();
   std::map<std::string, std::string> properties;
   if (const auto *props = tag.get("Properties")) {
-    if (props->type != 10)
+    if (!props->isCompound())
       throw nbt::Error("invalid state Properties");
-    for (const auto &[key, value] : props->compound) {
-      if (value.type != 8)
+    for (const auto &[key, value] : props->asCompound()) {
+      if (!value.isString())
         throw nbt::Error("invalid state property value");
-      properties[key] = value.text;
+      properties.emplace(key, value.asStringView());
     }
   }
   return properties.empty() ? defaultState(id) : BlockState(id, std::move(properties));
@@ -82,7 +79,7 @@ BlockState state(const nbt::Tag &tag) {
 
 LitematicImport loadLitematic(const nbt::Tag &root,
                               const LitematicOptions &options) {
-  if (root.type != 10)
+  if (!root.isCompound())
     throw nbt::Error("litematic root must be a compound");
   const auto version = numeric(root, "Version");
   // LitematicaSchematic.readSubRegionsFromNBT uses the same region coordinates,
@@ -101,7 +98,7 @@ LitematicImport loadLitematic(const nbt::Tag &root,
   // This loader handles the explicit schematic schema and validates used
   // states;
   // TODO: general vanilla DataFixer conversion for older schematic/entity data.
-  const auto &regions = required(root, "Regions", 10).compound;
+  const auto &regions = required(root, "Regions", 10).asCompound();
   if (regions.empty() || regions.size() > 8192)
     throw nbt::Error("invalid litematic region count");
   struct Box {
@@ -112,7 +109,7 @@ LitematicImport loadLitematic(const nbt::Tag &root,
   std::uint64_t totalVolume = 0;
   for (const auto &[name, region] : regions) {
     (void)name;
-    if (region.type != 10)
+    if (!region.isCompound())
       throw nbt::Error("invalid litematic region");
     const auto origin = vector(required(region, "Position", 10));
     auto signedSize = vector(required(region, "Size", 10));
@@ -148,7 +145,7 @@ LitematicImport loadLitematic(const nbt::Tag &root,
                              std::max(result.maxExclusive.y, hi.y),
                              std::max(result.maxExclusive.z, hi.z)};
     }
-    const auto &paletteTag = required(region, "BlockStatePalette", 9).list;
+    const auto &paletteTag = required(region, "BlockStatePalette", 9).asList();
     if (paletteTag.empty() || paletteTag.size() > 65536)
       throw nbt::Error("invalid litematic palette");
     std::vector<BlockState> palette;
@@ -156,7 +153,7 @@ LitematicImport loadLitematic(const nbt::Tag &root,
       palette.push_back(state(entry));
     const auto bits =
         std::max(2, int(std::bit_width(unsigned(palette.size() - 1))));
-    const auto &words = required(region, "BlockStates", 12).longs;
+    const auto &words = required(region, "BlockStates", 12).asLongs();
     if (words.size() != (volume * bits + 63) / 64)
       throw nbt::Error("invalid litematic packed array length");
     const std::uint64_t mask = (std::uint64_t{1} << bits) - 1;
@@ -202,7 +199,7 @@ LitematicImport loadLitematic(const nbt::Tag &root,
     for (const auto &[name, count] : substituted)
       result.substitutedBlocks[name] += count;
     for (auto entity : list(region, "Entities")) {
-      const auto &id = required(entity, "id", 8).text;
+      const auto id = required(entity, "id", 8).asString();
       if (const auto *et = entityType(id); !et || !et->simulated) {
         if (!options.substituteUnsupported)
           throw nbt::Error("unsupported schematic entity: " + id);
@@ -212,34 +209,34 @@ LitematicImport loadLitematic(const nbt::Tag &root,
       if (entity.get("Passengers"))
         throw nbt::Error(
             "schematic passengers are not implemented"); // TODO: passengers.
-      auto &position = entity.compound.at("Pos");
-      if (position.type != 9 || position.list.size() != 3)
+      auto *position = entity.get("Pos");
+      if (!position || !position->isList() || position->asList().size() != 3)
         throw nbt::Error("invalid schematic entity Pos");
       const double offsets[]{double(origin.x) + options.offset.x,
                              double(origin.y) + options.offset.y,
                              double(origin.z) + options.offset.z};
+      auto &posList = position->asList();
       for (int axis = 0; axis < 3; ++axis) {
-        auto &value = position.list[axis];
-        if (value.type != 6 || !std::isfinite(value.real))
+        auto &value = posList[axis];
+        if (!value.isDouble() || !std::isfinite(value.asReal()))
           throw nbt::Error("invalid schematic entity coordinate");
-        value.real += offsets[axis];
+        value.realRef() += offsets[axis];
       }
-      const auto &v = position.list;
-      if (std::abs(v[0].real) > 29999984 || std::abs(v[2].real) > 29999984 ||
-          v[1].real < options.minY || v[1].real >= options.maxY)
+      if (std::abs(posList[0].asReal()) > 29999984 ||
+          std::abs(posList[2].asReal()) > 29999984 ||
+          posList[1].asReal() < options.minY ||
+          posList[1].asReal() >= options.maxY)
         throw nbt::Error("schematic entity outside world bounds");
       // Structure instances must not inherit repeated template UUIDs. Identity
       // is unique within this fresh world; simple entities do not expose UUIDs.
       const auto serial = ++result.regeneratedEntityUuids;
-      nbt::Tag uuid;
-      uuid.type = 11;
-      uuid.ints = {0x4c495445, 0x4d415449, 0x43505000,
-                   static_cast<int>(serial)};
-      entity.compound["UUID"] = std::move(uuid);
+      entity.put("UUID",
+                 nbt::Tag::makeIntArray({0x4c495445, 0x4d415449, 0x43505000,
+                                         static_cast<int>(serial)}));
       result.world.entities.push_back(std::move(entity));
     }
     for (auto entity : list(region, "TileEntities")) {
-      const auto &id = required(entity, "id", 8).text;
+      const auto id = required(entity, "id", 8).asString();
       if (id == "minecraft:sign" || id == "minecraft:hanging_sign") {
         ++result.skippedSignBlockEntities;
         continue;
@@ -253,9 +250,9 @@ LitematicImport loadLitematic(const nbt::Tag &root,
         continue;
       }
       const Pos pos = add(lo, vector(entity), options);
-      entity.compound["x"] = integerTag(pos.x);
-      entity.compound["y"] = integerTag(pos.y);
-      entity.compound["z"] = integerTag(pos.z);
+      entity.put("x", integerTag(pos.x));
+      entity.put("y", integerTag(pos.y));
+      entity.put("z", integerTag(pos.z));
       if (id == "minecraft:piston") {
         const auto moved = state(required(entity, "blockState", 10));
         if (!isSupportedBlock(moved.name()))
@@ -267,7 +264,7 @@ LitematicImport loadLitematic(const nbt::Tag &root,
     }
     for (const auto &tick : list(region, "PendingBlockTicks")) {
       const auto pos = add(lo, vector(tick), options);
-      const auto &type = required(tick, "Block", 8).text;
+      const auto type = required(tick, "Block", 8).asString();
       if (!isSupportedBlock(type)) {
         if (!options.substituteUnsupported)
           throw nbt::Error("unsupported schematic tick");
@@ -291,7 +288,7 @@ LitematicImport loadLitematic(const nbt::Tag &root,
     // (LitematicaSchematic.java:1442,1496-1498,2834).
     for (const auto &tick : list(region, "PendingFluidTicks")) {
       const auto pos = add(lo, vector(tick), options);
-      const auto &type = required(tick, "Fluid", 8).text;
+      const auto type = required(tick, "Fluid", 8).asString();
       const auto canonical =
           type.find(':') == std::string::npos ? "minecraft:" + type : type;
       if (FluidRef(canonical).empty()) {
@@ -315,7 +312,7 @@ LitematicImport loadLitematic(const nbt::Tag &root,
       // SubTick is optional in the format (it is read with a 0 default), but
       // when present it is the schematic's own ordering key and must survive
       // import rather than being replaced by the vanilla -N..-1 sequence.
-      if (auto sub = tick.get("SubTick"))
+      if (tick.get("SubTick"))
         entry.subTick = numeric(tick, "SubTick");
       result.world.ticks.push_back(std::move(entry));
     }

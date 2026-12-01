@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -346,6 +347,167 @@ int main(int argc, char **argv) {
     writeDisk(failRoot / "r.0.0.mca", corrupt);
     require(readChunkNbt(failRoot, 1, 0).status == ReadStatus::Corrupt,
             "invalid target length is explicit corruption");
+    {
+      // Verify default compression matches vanilla 26.1 (Deflate = 2) and
+      // restore it even if an assertion throws.
+      struct CompressionRestoreGuard {
+        ~CompressionRestoreGuard() {
+          setDefaultCompression(Compression::Deflate);
+        }
+      } restoreGuard;
+      require(defaultCompression() == Compression::Deflate,
+              "default region compression starts at Deflate");
+
+      auto le32 = [](const std::uint8_t *p) -> std::uint32_t {
+        return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8) |
+               (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
+      };
+
+      // 1. Empty payload -> 21-byte EOF terminator and empty decode
+      const auto lz4Empty = compressLz4BlockStream({});
+      require(lz4Empty.size() == 21 &&
+                  std::memcmp(lz4Empty.data(), "LZ4Block", 8) == 0 &&
+                  lz4Empty[8] == 0x16 && le32(lz4Empty.data() + 9) == 0 &&
+                  le32(lz4Empty.data() + 13) == 0 &&
+                  le32(lz4Empty.data() + 17) == 0,
+              "empty LZ4 block stream emits 21B EOF terminator");
+      require(decompressLz4BlockStream(lz4Empty).empty(),
+              "empty LZ4 block stream round-trips");
+
+      // 2. Small compressible payload -> compressed method 0x20 | 6 (0x26)
+      const std::vector<std::uint8_t> smallComp(4096, 0x42);
+      const auto lz4Small = compressLz4BlockStream(smallComp);
+      require(lz4Small.size() > 42 &&
+                  std::memcmp(lz4Small.data(), "LZ4Block", 8) == 0 &&
+                  lz4Small[8] == 0x26 &&
+                  decompressLz4BlockStream(lz4Small) == smallComp,
+              "compressible LZ4 block uses method 0x20|6 and round-trips");
+
+      // 3. Incompressible payload -> raw fallback 0x10 | 6 (0x16)
+      const auto rawIncomp = nbtFixture(2048, 0x5A);
+      const auto lz4Incomp = compressLz4BlockStream(rawIncomp);
+      require(lz4Incomp.size() == 21 + rawIncomp.size() + 21 &&
+                  lz4Incomp[8] == 0x16 &&
+                  le32(lz4Incomp.data() + 9) == rawIncomp.size() &&
+                  le32(lz4Incomp.data() + 13) == rawIncomp.size() &&
+                  decompressLz4BlockStream(lz4Incomp) == rawIncomp,
+              "incompressible LZ4 block falls back to raw 0x10|6");
+
+      // 4. Multi-block (> 150 KiB -> 3 data blocks + EOF) + wire/XXH32 check
+      std::vector<std::uint8_t> multiBlock(160u * 1024u + 123u);
+      for (std::size_t i = 0; i < multiBlock.size(); ++i) {
+        multiBlock[i] = static_cast<std::uint8_t>((i / 64) ^ (i % 7));
+      }
+      const auto lz4Multi = compressLz4BlockStream(multiBlock);
+      require(decompressLz4BlockStream(lz4Multi) == multiBlock,
+              "multi-block (>150 KiB) LZ4 round-trips");
+      std::size_t cursor = 0;
+      std::size_t blockCount = 0;
+      std::size_t decodedTotal = 0;
+      while (cursor + 21 <= lz4Multi.size()) {
+        require(std::memcmp(lz4Multi.data() + cursor, "LZ4Block", 8) == 0,
+                "LZ4 block magic valid");
+        const std::uint32_t cLen = le32(lz4Multi.data() + cursor + 9);
+        const std::uint32_t oLen = le32(lz4Multi.data() + cursor + 13);
+        const std::uint32_t xxh = le32(lz4Multi.data() + cursor + 17);
+        cursor += 21;
+        if (oLen == 0) {
+          require(cLen == 0 && xxh == 0 && cursor == lz4Multi.size(),
+                  "LZ4 EOF terminator terminates stream");
+          break;
+        }
+        const std::uint32_t expectedXxh =
+            XXH32(multiBlock.data() + decodedTotal, oLen, 0x9747b28cU) &
+            0x0fffffffU;
+        require(xxh == expectedXxh, "LZ4 block XXH32 checksum matches");
+        decodedTotal += oLen;
+        cursor += cLen;
+        ++blockCount;
+      }
+      require(blockCount == 3 && decodedTotal == multiBlock.size(),
+              "multi-block LZ4 emitted exactly 3 data blocks");
+
+      // 5. Reject corrupt magic / checksum / truncation / EOF checksum
+      auto expectLz4Throw = [](const std::vector<std::uint8_t> &bad,
+                               const char *msg) {
+        bool threw = false;
+        try {
+          (void)decompressLz4BlockStream(bad);
+        } catch (const std::runtime_error &) {
+          threw = true;
+        }
+        require(threw, msg);
+      };
+      {
+        auto bad = lz4Small;
+        bad[0] = 'X';
+        expectLz4Throw(bad, "corrupt LZ4 magic rejected");
+      }
+      {
+        auto bad = lz4Small;
+        bad[17] ^= 0x01;
+        expectLz4Throw(bad, "corrupt LZ4 XXH32 checksum rejected");
+      }
+      {
+        auto bad = lz4Small;
+        bad.pop_back();
+        expectLz4Throw(bad, "truncated LZ4 stream rejected");
+      }
+      {
+        auto bad = lz4Empty;
+        bad[17] = 1;
+        expectLz4Throw(bad, "corrupt LZ4 EOF checksum rejected");
+      }
+
+      // 6. Mixed Compression::Lz4 / None / Deflate / Gzip in the same .mca
+      const auto mixedRoot = scratch / "mixed-compression";
+      std::filesystem::create_directories(mixedRoot);
+      const auto pLz4 = namedIntStringNbt(401, "slot-lz4");
+      const auto pNone = namedIntStringNbt(402, "slot-none");
+      const auto pDeflate = namedIntStringNbt(403, "slot-deflate");
+      const auto pGzip = namedIntStringNbt(404, "slot-gzip");
+      (void)writeChunkNbt(mixedRoot, 0, 0, pLz4, 500, Compression::Lz4);
+      (void)writeChunkNbt(mixedRoot, 1, 0, pNone, 501, Compression::None);
+      (void)writeChunkNbt(mixedRoot, 2, 0, pDeflate, 502, Compression::Deflate);
+      (void)writeChunkNbt(mixedRoot, 3, 0, pGzip, 503, Compression::Gzip);
+
+      const auto mcaBytes = disk(mixedRoot / "r.0.0.mca");
+      auto slotVersion = [&](int slotIdx) -> std::uint8_t {
+        const std::uint32_t loc = be32(mcaBytes.data() + slotIdx * 4);
+        require(loc != 0, "mixed slot allocated");
+        const std::uint32_t sec = loc >> 8;
+        return mcaBytes[static_cast<std::size_t>(sec) * 4096 + 4];
+      };
+      require(slotVersion(0) == 4 && slotVersion(1) == 3 &&
+                  slotVersion(2) == 2 && slotVersion(3) == 1,
+              "mixed .mca slots record versions 4/3/2/1");
+
+      require(readChunkNbt(mixedRoot, 0, 0).nbt == pLz4 &&
+                  readChunkNbt(mixedRoot, 1, 0).nbt == pNone &&
+                  readChunkNbt(mixedRoot, 2, 0).nbt == pDeflate &&
+                  readChunkNbt(mixedRoot, 3, 0).nbt == pGzip,
+              "mixed compression slots decode cleanly");
+
+      // 7. configureCompression + defaultCompression fallback
+      require(configureCompression("lz4") &&
+                  defaultCompression() == Compression::Lz4,
+              "configureCompression(lz4)");
+      require(!configureCompression("invalid_algo") &&
+                  defaultCompression() == Compression::Lz4,
+              "unknown configureCompression leaves state untouched");
+      (void)writeChunkNbt(mixedRoot, 4, 0, pLz4, 504);
+      const auto mcaDefaultLz4 = disk(mixedRoot / "r.0.0.mca");
+      const std::uint32_t loc4 = be32(mcaDefaultLz4.data() + 4 * 4);
+      require(mcaDefaultLz4[static_cast<std::size_t>(loc4 >> 8) * 4096 + 4] == 4,
+              "defaultCompression=Lz4 used by writeChunkNbt");
+      require(configureCompression("none") &&
+                  defaultCompression() == Compression::None,
+              "configureCompression(none)");
+      require(configureCompression("deflate") &&
+                  defaultCompression() == Compression::Deflate,
+              "configureCompression(deflate) restores default");
+    }
+
     if (argc == 3) {
       const auto cppForJava = scratch / "cpp-for-java";
       std::filesystem::create_directories(cppForJava);
@@ -358,10 +520,10 @@ int main(int argc, char **argv) {
       require(javaA.status == ReadStatus::Found,
               "Java 26.1 RegionFile slot is readable by C++");
       const auto parsed = tuff::nbt::parse(javaA.nbt);
-      require(parsed.get("probe") && parsed.get("probe")->type == 3 &&
-                  static_cast<int>(parsed.get("probe")->number) == -11 &&
-                  parsed.get("name") && parsed.get("name")->type == 8 &&
-                  parsed.get("name")->text == "java-w2a",
+      require(parsed.get("probe") && parsed.get("probe")->type() == 3 &&
+                  static_cast<int>(parsed.get("probe")->asNumber()) == -11 &&
+                  parsed.get("name") && parsed.get("name")->type() == 8 &&
+                  parsed.get("name")->asStringView() == "java-w2a",
               "Java 26.1 NBT fields round-trip through C++");
     }
     std::cout << "region tests passed\n";

@@ -783,7 +783,7 @@ void testNbtRoundtrip() {
 
   std::string err;
   const nbt::Tag vNbt = entity_codec::encodeEntityNbt(*v, err);
-  require(vNbt.type == 10, "encodeEntityNbt(Villager) failed: " + err);
+  require(vNbt.type() == 10, "encodeEntityNbt(Villager) failed: " + err);
 
   const auto decodedV = entity_codec::decodeEntityNbt(world, vNbt);
   require(decodedV.status == entity_codec::DecodeStatus::Ok,
@@ -815,7 +815,7 @@ void testNbtRoundtrip() {
   zv->startConverting(world, playerUuid, 4200);
 
   const nbt::Tag zvNbt = entity_codec::encodeEntityNbt(*zv, err);
-  require(zvNbt.type == 10, "encodeEntityNbt(ZombieVillager) failed: " + err);
+  require(zvNbt.type() == 10, "encodeEntityNbt(ZombieVillager) failed: " + err);
   const auto decodedZv = entity_codec::decodeEntityNbt(world, zvNbt);
   require(decodedZv.status == entity_codec::DecodeStatus::Ok,
           "decodeEntityNbt(ZombieVillager) failed: " + decodedZv.detail);

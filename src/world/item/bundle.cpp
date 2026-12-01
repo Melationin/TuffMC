@@ -24,8 +24,8 @@ int bundleItemWeightImpl(const ItemStack &stack, int depth) {
   }
   if (stack.components) {
     if (const auto it = stack.components->extraComponents.find("minecraft:bees");
-        it != stack.components->extraComponents.end() && it->second.type == 9 &&
-        !it->second.list.empty()) {
+        it != stack.components->extraComponents.end() && it->second.isList() &&
+        !it->second.asList().empty()) {
       return kBundleMaxWeight;
     }
   }

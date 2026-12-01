@@ -500,7 +500,7 @@ bool Mob::readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
       "CustomNameVisible", "PersistenceRequired", "NoAI", "LeftHanded",
       "NoActionTime", "CanPickUpLoot", "Leashed", "Passengers",
       "Age", "IsBaby", "Size", "DespawnDelay", "equipment", "sleeping_pos"};
-  for (const auto &[name, value] : compound.compound) {
+  for (const auto &[name, value] : compound.asCompound()) {
     (void)value;
     if (!allowed.contains(name) && !isAllowedAdditionalSaveField(name)) {
       unsupported = true;
@@ -509,14 +509,14 @@ bool Mob::readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
     }
   }
   if (const nbt::Tag *name = field(compound, "CustomName")) {
-    if (name->type != 8) {
+    if (!name->isString()) {
       unsupported = false;
       error = "mob CustomName must be TAG_String";
       return false;
     }
   }
   if (const nbt::Tag *eq = field(compound, "equipment")) {
-    if (eq->type != 10) {
+    if (!eq->isCompound()) {
       unsupported = false;
       error = "mob equipment must be TAG_Compound";
       return false;

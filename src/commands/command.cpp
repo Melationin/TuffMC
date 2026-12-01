@@ -691,26 +691,22 @@ int setGameModeTargets(const Context &context, Source &source,
 // ---------------------------------------------------------------------------
 
 nbt::Tag makeDoublePosList(Vec3 pos) {
-  nbt::Tag list;
-  list.type = 9;
-  list.listElementType = 6;
+  nbt::Tag list = nbt::Tag::makeList(6);
+  auto &elems = list.asList();
   for (double coord : {pos.x, pos.y, pos.z}) {
-    nbt::Tag elem;
-    elem.type = 6;
-    elem.real = coord;
-    list.list.push_back(elem);
+    elems.push_back(nbt::Tag::makeDouble(coord));
   }
   return list;
 }
 
 void injectMissingSummonPositions(nbt::Tag &compound, Vec3 pos) {
-  if (compound.type != 10)
+  if (!compound.isCompound())
     return;
   if (!compound.get("Pos"))
-    compound.compound["Pos"] = makeDoublePosList(pos);
-  if (auto it = compound.compound.find("Passengers");
-      it != compound.compound.end() && it->second.type == 9) {
-    for (nbt::Tag &passenger : it->second.list)
+    compound.put("Pos", makeDoublePosList(pos));
+  if (nbt::Tag *passengers = compound.get("Passengers");
+      passengers && passengers->isList()) {
+    for (nbt::Tag &passenger : passengers->asList())
       injectMissingSummonPositions(passenger, pos);
   }
 }
@@ -737,11 +733,9 @@ int summonAt(const Context &context, Source &source,
 
   if (customNbt) {
     nbt::Tag tag = *customNbt;
-    tag.type = 10;
-    nbt::Tag idTag;
-    idTag.type = 8;
-    idTag.text = entityId;
-    tag.compound["id"] = std::move(idTag);
+    if (!tag.isCompound())
+      tag = nbt::Tag::makeCompound();
+    tag.put("id", nbt::Tag::makeString(entityId));
     injectMissingSummonPositions(tag, pos);
 
     entity_codec::DecodedGeneralEntity decoded =

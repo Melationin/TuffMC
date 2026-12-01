@@ -1291,23 +1291,23 @@ void testEntitySelectorsAndNbt() {
   {
     StringReader sr("{a:1b, b:2s, c:3, d:4L, e:1.5f, f:2.25d, flag:true, arr:[I;10,20], nested:{k:\"v\"}}");
     auto tag = parseSnbtCompound(sr);
-    require(tag && tag->type == 10, "SNBT compound parsed");
-    require(tag->get("a")->type == 1 && tag->get("a")->number == 1, "byte");
-    require(tag->get("b")->type == 2 && tag->get("b")->number == 2, "short");
-    require(tag->get("c")->type == 3 && tag->get("c")->number == 3, "int");
-    require(tag->get("d")->type == 4 && tag->get("d")->number == 4, "long");
-    require(tag->get("e")->type == 5 &&
-                std::abs(tag->get("e")->real - 1.5) < 1e-6,
+    require(tag && tag->isCompound(), "SNBT compound parsed");
+    require(tag->get("a")->type() == 1 && tag->get("a")->asNumber() == 1, "byte");
+    require(tag->get("b")->type() == 2 && tag->get("b")->asNumber() == 2, "short");
+    require(tag->get("c")->type() == 3 && tag->get("c")->asNumber() == 3, "int");
+    require(tag->get("d")->type() == 4 && tag->get("d")->asNumber() == 4, "long");
+    require(tag->get("e")->type() == 5 &&
+                std::abs(tag->get("e")->asReal() - 1.5) < 1e-6,
             "float");
-    require(tag->get("f")->type == 6 &&
-                std::abs(tag->get("f")->real - 2.25) < 1e-9,
+    require(tag->get("f")->type() == 6 &&
+                std::abs(tag->get("f")->asReal() - 2.25) < 1e-9,
             "double");
-    require(tag->get("flag")->type == 1 && tag->get("flag")->number == 1,
+    require(tag->get("flag")->type() == 1 && tag->get("flag")->asNumber() == 1,
             "bool true");
-    require(tag->get("arr")->type == 11 &&
-                tag->get("arr")->ints == std::vector<int>({10, 20}),
+    require(tag->get("arr")->type() == 11 &&
+                tag->get("arr")->asInts() == std::vector<int>({10, 20}),
             "int array");
-    require(tag->get("nested")->get("k")->text == "v", "nested string");
+    require(tag->get("nested")->get("k")->asStringView() == "v", "nested string");
   }
 }
 

@@ -108,39 +108,32 @@ std::string_view stripNamespace(std::string_view sv) noexcept {
 }
 
 void addNbtTag(nbt::Tag &compound, std::string key, nbt::Tag value) {
-  compound.compoundOrder.push_back(key);
-  compound.compound.emplace(std::move(key), std::move(value));
+  compound.put(std::move(key), std::move(value));
 }
 
 nbt::Tag intTag(std::uint8_t type, std::int64_t value) {
-  nbt::Tag t;
-  t.type = type;
-  t.number = value;
-  return t;
+  return nbt::Tag::makeIntKind(type, value);
 }
 
 nbt::Tag floatTag(float value) {
-  nbt::Tag t;
-  t.type = 5;
-  t.real = value;
-  return t;
+  return nbt::Tag::makeFloat(value);
 }
 
 std::optional<std::int64_t> intField(const nbt::Tag &c, std::string_view key) {
-  const nbt::Tag *t = c.get(std::string(key));
-  if (!t || t->type < 1 || t->type > 4)
+  const nbt::Tag *t = c.get(key);
+  if (!t || !t->isInteger())
     return std::nullopt;
-  return t->number;
+  return t->asNumber();
 }
 
 std::optional<float> floatField(const nbt::Tag &c, std::string_view key) {
-  const nbt::Tag *t = c.get(std::string(key));
+  const nbt::Tag *t = c.get(key);
   if (!t)
     return std::nullopt;
-  if (t->type == 5 || t->type == 6)
-    return static_cast<float>(t->real);
-  if (t->type >= 1 && t->type <= 4)
-    return static_cast<float>(t->number);
+  if (t->isFloat() || t->isDouble())
+    return static_cast<float>(t->asReal());
+  if (t->isInteger())
+    return static_cast<float>(t->asNumber());
   return std::nullopt;
 }
 
@@ -347,17 +340,11 @@ MerchantOffer materializeTrade(const TradeEntryDef &def, Random &random) {
         {"minecraft:poison", 280},       {"minecraft:saturation", 140},
     };
     const auto &picked = kStewOptions[random.nextInt(6)];
-    nbt::Tag stewList;
-    stewList.type = 9;
-    stewList.listElementType = 10;
-    nbt::Tag entry;
-    entry.type = 10;
-    nbt::Tag idTag;
-    idTag.type = 8;
-    idTag.text = std::string(picked.effect);
-    addNbtTag(entry, "id", std::move(idTag));
+    nbt::Tag stewList = nbt::Tag::makeList(10);
+    nbt::Tag entry = nbt::Tag::makeCompound();
+    addNbtTag(entry, "id", nbt::Tag::makeString(picked.effect));
     addNbtTag(entry, "duration", intTag(3, picked.durationTicks));
-    stewList.list.push_back(std::move(entry));
+    stewList.asList().push_back(std::move(entry));
 
     ItemComponentData data;
     data.extraComponents.emplace("minecraft:suspicious_stew_effects",
@@ -925,8 +912,7 @@ bool MerchantOffer::take(ItemStack &a, ItemStack &b) const {
 }
 
 nbt::Tag MerchantOffer::save() const {
-  nbt::Tag tag;
-  tag.type = 10;
+  nbt::Tag tag = nbt::Tag::makeCompound();
   addNbtTag(tag, "buy", encodeItemStackNbt(baseCostA, true));
   if (!costB.empty())
     addNbtTag(tag, "buyB", encodeItemStackNbt(costB, true));
@@ -942,7 +928,7 @@ nbt::Tag MerchantOffer::save() const {
 }
 
 std::optional<MerchantOffer> MerchantOffer::load(const nbt::Tag &compound) {
-  if (compound.type != 10)
+  if (!compound.isCompound())
     return std::nullopt;
   const nbt::Tag *buyTag = compound.get("buy");
   const nbt::Tag *sellTag = compound.get("sell");
@@ -1008,27 +994,26 @@ const MerchantOffer *MerchantOffers::getRecipeFor(const ItemStack &buyA,
 }
 
 nbt::Tag MerchantOffers::save() const {
-  nbt::Tag compound;
-  compound.type = 10;
-  nbt::Tag recipes;
-  recipes.type = 9;
-  recipes.listElementType = 10;
-  recipes.list.reserve(offers.size());
+  nbt::Tag compound = nbt::Tag::makeCompound();
+  nbt::Tag recipes = nbt::Tag::makeList(10);
+  auto &recipeList = recipes.asList();
+  recipeList.reserve(offers.size());
   for (const MerchantOffer &offer : offers)
-    recipes.list.push_back(offer.save());
+    recipeList.push_back(offer.save());
   addNbtTag(compound, "Recipes", std::move(recipes));
   return compound;
 }
 
 MerchantOffers MerchantOffers::load(const nbt::Tag &compound) {
   MerchantOffers result;
-  if (compound.type != 10)
+  if (!compound.isCompound())
     return result;
   const nbt::Tag *recipes = compound.get("Recipes");
-  if (!recipes || recipes->type != 9)
+  if (!recipes || !recipes->isList())
     return result;
-  result.offers.reserve(recipes->list.size());
-  for (const nbt::Tag &entry : recipes->list) {
+  const auto &recipeList = recipes->asList();
+  result.offers.reserve(recipeList.size());
+  for (const nbt::Tag &entry : recipeList) {
     if (auto offer = MerchantOffer::load(entry))
       result.offers.push_back(std::move(*offer));
   }

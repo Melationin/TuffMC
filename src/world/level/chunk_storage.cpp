@@ -32,18 +32,18 @@ bool decodeGeneratedEntityTags(World &world, std::span<const nbt::Tag> tags,
                                std::string &error) {
   std::set<std::array<std::int32_t, 4>> seenUuids;
   for (const nbt::Tag &tag : tags) {
-    if (tag.type != 10) {
+    if (!tag.isCompound()) {
       error = "generated entity tag must be TAG_Compound";
       return false;
     }
     const nbt::Tag *uuidTag = tag.get("UUID");
-    if (uuidTag == nullptr || uuidTag->type != 11 ||
-        uuidTag->ints.size() != 4) {
+    if (uuidTag == nullptr || !uuidTag->isIntArray() ||
+        uuidTag->asInts().size() != 4) {
       error = "generated entity tag UUID must be IntArray[4]";
       return false;
     }
-    const std::array<std::int32_t, 4> uuid{
-        uuidTag->ints[0], uuidTag->ints[1], uuidTag->ints[2], uuidTag->ints[3]};
+    const auto &ints = uuidTag->asInts();
+    const std::array<std::int32_t, 4> uuid{ints[0], ints[1], ints[2], ints[3]};
     if (uuid == std::array<std::int32_t, 4>{}) {
       error = "generated entity has a zero UUID";
       return false;
@@ -474,20 +474,20 @@ bool World::installManagedChunk(
     }
     const int secCount = sectionCount();
     for (const nbt::Tag &tag : blockEntityTags) {
-      if (tag.type != 10)
+      if (!tag.isCompound())
         throw std::logic_error("block entity tag is not a compound");
       const nbt::Tag *idTag = tag.get("id");
       const nbt::Tag *xTag = tag.get("x");
       const nbt::Tag *yTag = tag.get("y");
       const nbt::Tag *zTag = tag.get("z");
-      if (!idTag || idTag->type != 8 || idTag->text.empty() || !xTag ||
-          xTag->type < 1 || xTag->type > 4 || !yTag || yTag->type < 1 ||
-          yTag->type > 4 || !zTag || zTag->type < 1 || zTag->type > 4) {
+      if (!idTag || !idTag->isString() || idTag->asStringView().empty() ||
+          !xTag || !xTag->isInteger() || !yTag || !yTag->isInteger() ||
+          !zTag || !zTag->isInteger()) {
         throw std::logic_error("block entity tag is missing valid id/x/y/z");
       }
-      const Pos bePos{static_cast<int>(xTag->number),
-                      static_cast<int>(yTag->number),
-                      static_cast<int>(zTag->number)};
+      const Pos bePos{static_cast<int>(xTag->asNumber()),
+                      static_cast<int>(yTag->asNumber()),
+                      static_cast<int>(zTag->asNumber())};
       if ((bePos.x >> 4) != x || (bePos.z >> 4) != z ||
           bePos.y < minY_ || bePos.y >= maxY_) {
         throw std::logic_error("block entity is outside chunk bounds");
@@ -1213,8 +1213,7 @@ ChunkSnapshot World::snapshotChunk(int chunkX, int chunkZ) const {
         const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be.type);
         if (!desc.buildUpdateTag || desc.id.empty())
           return;
-        nbt::Tag tag;
-        tag.type = 10;
+        nbt::Tag tag = nbt::Tag::makeCompound();
         if (!desc.buildUpdateTag(be, tag))
           return;
         snapshot.blockEntities.push_back(ChunkBlockEntitySnapshot{

@@ -438,37 +438,18 @@ void testWorldgenSpawnTables(const std::filesystem::path &worldgenDir) {
 // ===========================================================================
 // M-03：GameRules 读写（game_rules.dat + 旧存档 level.dat 回退）
 // ===========================================================================
-nbt::Tag makeByteTag(std::int8_t value) {
-  nbt::Tag tag;
-  tag.type = 1;
-  tag.number = value;
-  return tag;
-}
+nbt::Tag makeByteTag(std::int8_t value) { return nbt::Tag::makeByte(value); }
 
-nbt::Tag makeIntTag(std::int32_t value) {
-  nbt::Tag tag;
-  tag.type = 3;
-  tag.number = value;
-  return tag;
-}
+nbt::Tag makeIntTag(std::int32_t value) { return nbt::Tag::makeInt(value); }
 
 nbt::Tag makeStringTag(std::string value) {
-  nbt::Tag tag;
-  tag.type = 8;
-  tag.text = std::move(value);
-  return tag;
+  return nbt::Tag::makeString(value);
 }
 
-nbt::Tag makeCompoundTag() {
-  nbt::Tag tag;
-  tag.type = 10;
-  return tag;
-}
+nbt::Tag makeCompoundTag() { return nbt::Tag::makeCompound(); }
 
 void setField(nbt::Tag &parent, const std::string &key, nbt::Tag value) {
-  if (!parent.compound.contains(key))
-    parent.compoundOrder.push_back(key);
-  parent.compound[key] = std::move(value);
+  parent.put(key, std::move(value));
 }
 
 std::vector<std::uint8_t> readAllBytes(const std::filesystem::path &path) {
@@ -527,25 +508,25 @@ void testGameRulesPersistence() {
 
   const nbt::RootTag saved = nbt::parseRoot(nbt::decompress(readAllBytes(path), 31));
   require(saved.value.get("DataVersion") != nullptr &&
-              saved.value.get("DataVersion")->number == 4786,
+              saved.value.get("DataVersion")->asNumber() == 4786,
           "game_rules DataVersion must stay 4786");
   const nbt::Tag *savedData = saved.value.get("data");
-  require(savedData != nullptr && savedData->type == 10,
+  require(savedData != nullptr && savedData->type() == 10,
           "game_rules must keep a data compound");
   require(savedData->get("minecraft:spawn_mobs") != nullptr &&
-              savedData->get("minecraft:spawn_mobs")->number == 0,
+              savedData->get("minecraft:spawn_mobs")->asNumber() == 0,
           "minecraft:spawn_mobs must be written as 0");
   require(savedData->get("minecraft:spawn_monsters") != nullptr &&
-              savedData->get("minecraft:spawn_monsters")->number == 0,
+              savedData->get("minecraft:spawn_monsters")->asNumber() == 0,
           "minecraft:spawn_monsters must be written as 0");
   require(savedData->get("minecraft:random_tick_speed") != nullptr &&
-              savedData->get("minecraft:random_tick_speed")->number == 7,
+              savedData->get("minecraft:random_tick_speed")->asNumber() == 7,
           "minecraft:random_tick_speed must be written");
   require(savedData->get("minecraft:keep_inventory") != nullptr &&
-              savedData->get("minecraft:keep_inventory")->number == 1,
+              savedData->get("minecraft:keep_inventory")->asNumber() == 1,
           "unmodelled rule keys must be preserved verbatim");
   require(saved.value.get("UnknownTopLevel") != nullptr &&
-              saved.value.get("UnknownTopLevel")->text == "keep-me",
+              saved.value.get("UnknownTopLevel")->asStringView() == "keep-me",
           "unknown SavedData top-level fields must be preserved");
 
   const WorldGameRules reloaded = loadWorldGameRules(path);

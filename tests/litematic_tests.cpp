@@ -5,61 +5,36 @@
 
 using namespace tuff;
 using nbt::Tag;
-static Tag integer(int value) {
-  Tag t;
-  t.type = 3;
-  t.number = value;
-  return t;
-}
-static Tag longTag(int64_t value) {
-  Tag t;
-  t.type = 4;
-  t.number = value;
-  return t;
-}
-static Tag string(const std::string &value) {
-  Tag t;
-  t.type = 8;
-  t.text = value;
-  return t;
-}
-static Tag compound(std::map<std::string, Tag> values) {
-  Tag t;
-  t.type = 10;
-  t.compound = std::move(values);
+static Tag integer(int value) { return Tag::makeInt(value); }
+static Tag longTag(int64_t value) { return Tag::makeLong(value); }
+static Tag string(const std::string &value) { return Tag::makeString(value); }
+static Tag compound(std::vector<std::pair<std::string, Tag>> values) {
+  Tag t = Tag::makeCompound();
+  for (auto &[k, v] : values)
+    t.put(std::move(k), std::move(v));
   return t;
 }
 static Tag list(std::vector<Tag> values) {
-  Tag t;
-  t.type = 9;
-  t.list = std::move(values);
-  return t;
+  const std::uint8_t elemType = values.empty() ? 0 : values.front().type();
+  return Tag::makeList(elemType, std::move(values));
 }
 static Tag vector(int x, int y, int z) {
   return compound({{"x", integer(x)}, {"y", integer(y)}, {"z", integer(z)}});
 }
-static Tag real(double value) {
-  Tag t;
-  t.type = 6;
-  t.real = value;
-  return t;
-}
+static Tag real(double value) { return Tag::makeDouble(value); }
 static Tag fixture() {
-  Tag words;
-  words.type = 12;
-  words.longs.resize(2);
+  Tag words = Tag::makeLongArray(std::vector<std::int64_t>(2, 0));
+  auto &wordVec = words.asLongs();
   for (unsigned i = 0; i < 31; ++i) {
     const auto id = std::uint64_t(i == 21 ? 3 : i % 5);
     const auto bit = i * 3u, word = bit / 64, shift = bit % 64;
-    words.longs[word] =
-        std::int64_t(std::uint64_t(words.longs[word]) | (id << shift));
+    wordVec[word] =
+        std::int64_t(std::uint64_t(wordVec[word]) | (id << shift));
     if (shift + 3 > 64)
-      words.longs[word + 1] = std::int64_t(
-          std::uint64_t(words.longs[word + 1]) | (id >> (64 - shift)));
+      wordVec[word + 1] = std::int64_t(
+          std::uint64_t(wordVec[word + 1]) | (id >> (64 - shift)));
   }
-  Tag uuid;
-  uuid.type = 11;
-  uuid.ints = {0, 0, 0, 1};
+  Tag uuid = Tag::makeIntArray({0, 0, 0, 1});
   auto cart = compound({{"id", string("minecraft:minecart")},
                         {"UUID", uuid},
                         {"Pos", list({real(-3.5), real(0), real(.5)})}});
@@ -125,10 +100,10 @@ int main(int argc, char **argv) {
   assert(loaded.world.blocks.size() == 18 && loaded.world.chunks.size() == 3);
   assert(loaded.world.blocks.at({1, 64, 0}).name() ==
          "minecraft:sand"); // index 21 has set bits in both longs.
-  assert(loaded.world.entities[0].get("Pos")->list[0].real ==
+  assert(loaded.world.entities[0].get("Pos")->asList()[0].asReal() ==
          6.5); // relative to start, not min.
-  assert(loaded.world.entities[0].get("UUID")->ints !=
-         loaded.world.entities[1].get("UUID")->ints);
+  assert(loaded.world.entities[0].get("UUID")->asInts() !=
+         loaded.world.entities[1].get("UUID")->asInts());
   assert(loaded.world.ticks[0].pos == (Pos{-19, 64, 0}));
   // A-04: the fluid ticks keep the projection offset, their exact identity and
   // the schematic's own SubTick ordering key.
@@ -167,12 +142,12 @@ int main(int argc, char **argv) {
   {
     // Hold delay and priority equal so only SubTick can reverse list order.
     auto tied = doc;
-    auto &ticks = tied.compound.at("Regions").compound.at("one")
-                      .compound.at("PendingFluidTicks").list;
+    auto &ticks = tied.asCompound()["Regions"].asCompound()["one"]
+                      .asCompound()["PendingFluidTicks"].asList();
     for (auto &tick : ticks) {
-      tick.compound.at("Fluid") = string("minecraft:water");
-      tick.compound.at("Time") = integer(1);
-      tick.compound.at("Priority") = integer(0);
+      tick.put("Fluid", string("minecraft:water"));
+      tick.put("Time", integer(1));
+      tick.put("Priority", integer(0));
     }
     World ordered;
     importWorld(loadLitematic(tied).world, ordered);
@@ -200,27 +175,25 @@ int main(int argc, char **argv) {
   // or a real world update reaches it; no onPlace callbacks are invented.
   assert(!world.hasScheduledTick({-17, 64, 0}, "minecraft:sand"));
   auto modern = doc;
-  modern.compound["Version"] = integer(7);
-  modern.compound["MinecraftDataVersion"] = integer(4435);
+  modern.put("Version", integer(7));
+  modern.put("MinecraftDataVersion", integer(4435));
   const auto modernLoaded = loadLitematic(modern);
   assert(modernLoaded.world.blocks == loaded.world.blocks);
   assert(modernLoaded.min == loaded.min &&
          modernLoaded.maxExclusive == loaded.maxExclusive);
   assert(modernLoaded.world.entities.size() == 2 &&
          modernLoaded.world.ticks[0].pos == loaded.world.ticks[0].pos);
-  modern.compound["Version"] = integer(8);
+  modern.put("Version", integer(8));
   rejects([&] { loadLitematic(modern); });
   modern = doc;
-  modern.compound["SubVersion"] = integer(2);
+  modern.put("SubVersion", integer(2));
   rejects([&] { loadLitematic(modern); });
   // Thousands of disjoint one-block subregions, as used by the v7 projection.
   auto large = doc;
-  large.compound["Version"] = integer(7);
-  auto &regions = large.compound["Regions"].compound;
+  large.put("Version", integer(7));
+  auto &regions = large.asCompound()["Regions"].asCompound();
   regions.clear();
-  Tag singleWord;
-  singleWord.type = 12;
-  singleWord.longs = {0};
+  Tag singleWord = Tag::makeLongArray({0});
   for (int i = 0; i < 4262; ++i)
     regions.emplace(std::to_string(i), compound({
         {"Position", vector(i % 100, 0, i / 100)},
@@ -236,11 +209,11 @@ int main(int argc, char **argv) {
   // and then it is REPORTED, never dropped silently.
   {
     auto unknownFluid = doc;
-    auto &ticks = unknownFluid.compound["Regions"]
-                       .compound["one"]
-                       .compound["PendingFluidTicks"]
-                       .list;
-    ticks[0].compound["Fluid"].text = "minecraft:not_a_fluid";
+    auto &ticks = unknownFluid.asCompound()["Regions"]
+                       .asCompound()["one"]
+                       .asCompound()["PendingFluidTicks"]
+                       .asList();
+    ticks[0].asCompound()["Fluid"].stringRef() = "minecraft:not_a_fluid";
     rejects([&] { loadLitematic(unknownFluid); });
     LitematicOptions lenient;
     lenient.substituteUnsupported = true;
@@ -254,11 +227,11 @@ int main(int argc, char **argv) {
   // An empty fluid name is structurally invalid and is rejected even leniently.
   {
     auto emptyName = doc;
-    emptyName.compound["Regions"]
-        .compound["one"]
-        .compound["PendingFluidTicks"]
-        .list[0]
-        .compound["Fluid"].text = "";
+    emptyName.asCompound()["Regions"]
+        .asCompound()["one"]
+        .asCompound()["PendingFluidTicks"]
+        .asList()[0]
+        .asCompound()["Fluid"].stringRef() = "";
     rejects([&] { loadLitematic(emptyName); });
     LitematicOptions lenient;
     lenient.substituteUnsupported = true;
@@ -267,11 +240,11 @@ int main(int argc, char **argv) {
   // A explicit minecraft:empty is a real identity and imports as one.
   {
     auto explicitEmpty = doc;
-    explicitEmpty.compound["Regions"]
-        .compound["one"]
-        .compound["PendingFluidTicks"]
-        .list[0]
-        .compound["Fluid"].text = "minecraft:empty";
+    explicitEmpty.asCompound()["Regions"]
+        .asCompound()["one"]
+        .asCompound()["PendingFluidTicks"]
+        .asList()[0]
+        .asCompound()["Fluid"].stringRef() = "minecraft:empty";
     const auto imported = loadLitematic(explicitEmpty);
     assert(imported.world.ticks[1].type == "minecraft:empty");
     World emptyWorld;
@@ -281,39 +254,39 @@ int main(int argc, char **argv) {
   // A record missing the "Fluid" key entirely is rejected, not defaulted.
   {
     auto missing = doc;
-    missing.compound["Regions"]
-        .compound["one"]
-        .compound["PendingFluidTicks"]
-        .list[0]
-        .compound.erase("Fluid");
+    missing.asCompound()["Regions"]
+        .asCompound()["one"]
+        .asCompound()["PendingFluidTicks"]
+        .asList()[0]
+        .erase("Fluid");
     rejects([&] { loadLitematic(missing); });
   }
   auto malformed = doc;
-  malformed.compound["Regions"]
-      .compound["one"]
-      .compound["BlockStates"]
-      .longs.pop_back();
+  malformed.asCompound()["Regions"]
+      .asCompound()["one"]
+      .asCompound()["BlockStates"]
+      .asLongs().pop_back();
   rejects([&] { loadLitematic(malformed); });
   malformed = doc;
-  malformed.compound["Regions"]
-      .compound["one"]
-      .compound["BlockStates"]
-      .longs[0] |= 7;
+  malformed.asCompound()["Regions"]
+      .asCompound()["one"]
+      .asCompound()["BlockStates"]
+      .asLongs()[0] |= 7;
   rejects([&] { loadLitematic(malformed); });
   malformed = doc;
-  malformed.compound["Regions"].compound["one"].compound["Size"] =
-      vector(0, 1, 1);
+  malformed.asCompound()["Regions"].asCompound()["one"].put("Size",
+      vector(0, 1, 1));
   rejects([&] { loadLitematic(malformed); });
   malformed = doc;
-  malformed.compound["Regions"].compound["copy"] =
-      malformed.compound["Regions"].compound["one"];
+  malformed.asCompound()["Regions"].asCompound()["copy"] =
+      malformed.asCompound()["Regions"].asCompound()["one"];
   rejects([&] { loadLitematic(malformed); });
   malformed = doc;
-  malformed.compound["Regions"]
-      .compound["one"]
-      .compound["BlockStatePalette"]
-      .list[2]
-      .compound["Name"] = string("minecraft:beacon");
+  malformed.asCompound()["Regions"]
+      .asCompound()["one"]
+      .asCompound()["BlockStatePalette"]
+      .asList()[2]
+      .put("Name", string("minecraft:beacon"));
   rejects([&] { loadLitematic(malformed); });
   LitematicOptions options;
   options.offset.y = 320;
@@ -324,11 +297,11 @@ int main(int argc, char **argv) {
       throw nbt::Error("invalid property");
   };
   malformed = doc;
-  malformed.compound["Regions"]
-      .compound["one"]
-      .compound["BlockStatePalette"]
-      .list[2]
-      .compound["Properties"] = compound({{"invalid", string("yes")}});
+  malformed.asCompound()["Regions"]
+      .asCompound()["one"]
+      .asCompound()["BlockStatePalette"]
+      .asList()[2]
+      .put("Properties", compound({{"invalid", string("yes")}}));
   rejects([&] { loadLitematic(malformed, options); });
   if (argc == 2) {
     auto actual = loadLitematic(std::filesystem::path(argv[1]));

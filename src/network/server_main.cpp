@@ -19,6 +19,7 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/chunk/litematic.hpp"
+#include "tuff/world/chunk/region.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/network/outbox.hpp"
 #include "tuff/network/tick_timing.hpp"
@@ -679,7 +680,7 @@ int runServer(int argc, char **argv) {
                "[--data-pack path ...] [--worldgen directory | --no-worldgen] "
                "[--worldgen-threads N] "
                "[--no-light] [--sync-worldgen-light|--async-worldgen-light] [--eager-autosave] "
-               "[--wait-light-before-send]\n"
+               "[--wait-light-before-send] [--region-compression deflate|lz4|none]\n"
                "Offline --world/--schematic modes do not save. "
                "--ticketed-world opens the overworld region and session.lock "
                "for writes; missing chunks are generated only when a "
@@ -835,6 +836,10 @@ int runServer(int argc, char **argv) {
             std::abs(options.spawn.z) > 29999984 ||
             std::abs(options.spawn.y) > 20000000)
           throw ProtocolError("spawn must be finite x,y,z");
+      } else if (arg == "--region-compression") {
+        if (!tuff::region::configureCompression(value))
+          throw ProtocolError(
+              "region-compression must be deflate, lz4, or none");
       } else
         throw ProtocolError("unknown argument " + arg);
     }
@@ -1461,8 +1466,7 @@ int runServer(int argc, char **argv) {
         const int typeId = data.registry.blockEntityTypeId(desc.id);
         if (typeId < 0)
           return;
-        nbt::Tag tag;
-        tag.type = 10;
+        nbt::Tag tag = nbt::Tag::makeCompound();
         if (!desc.buildUpdateTag(be, tag))
           return;
         const Bytes networkNbt = encodeNetworkNbt(tag);
@@ -2308,7 +2312,7 @@ int runServer(int argc, char **argv) {
       // is claimed.
       WorldMetadata &meta = worldSet->metadata();
       const std::int64_t initialTime =
-          meta.levelRoot.value.get("Data")->get("Time")->number;
+          meta.levelRoot.value.get("Data")->get("Time")->asNumber();
       bool metadataSaved = false;
       if (meta.gameTime != initialTime) {
         setWorldMetadataTime(meta, meta.gameTime);
