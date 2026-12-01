@@ -1,4 +1,5 @@
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/bee.hpp"
 #include "tuff/world/entity/ai/navigation/ground_path_navigation.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
@@ -53,28 +54,28 @@ constexpr MobTypeSpec makeMobSpec(std::string_view id, MobSpecFlag flags,
 // 汇总 `supportedMobTypeIds`、`DefaultAttributes.java` 基础属性、`Mob.getMaxSpawnClusterSize`、
 // `EntityType.spawnDimensionsScale`、幼体碰撞箱覆写、水下呼吸与永不清除静态元数据。
 constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
-    makeMobSpec("minecraft:allay", kNoDesp, {20.0, 0.1, 16.0, 2.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:allay", kSup | kNoDesp, {20.0, 0.1, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:armadillo", kAge | kNoDesp, {12.0, 0.14, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:axolotl", kAge | kWater, {14.0, 1.0, 16.0, 2.0, 0.0, 1.0}, 4, 1.0f, {0.5f, 0.5f, 0.25f, 0.2f}),
     makeMobSpec("minecraft:bat", kSup, {6.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:bee", kBaby16, {10.0, 0.3, 16.0, 2.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:bee", kAge, {10.0, 0.3, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:blaze", kSup, {20.0, 0.23, 48.0, 6.0, 0.0, 0.6}),
     makeMobSpec("minecraft:bogged", kSup, {16.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:breeze", kNone, {30.0, 0.63, 24.0, 3.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:breeze", kSup, {30.0, 0.63, 24.0, 3.0, 0.0, 0.6}),
     makeMobSpec("minecraft:camel", kAge | kNoDesp, {32.0, 0.09, 16.0, 2.0, 0.0, 1.5}),
-    makeMobSpec("minecraft:camel_husk", kBaby16, {32.0, 0.09, 16.0, 2.0, 0.0, 1.5}),
+    makeMobSpec("minecraft:camel_husk", kSup | kBaby16, {32.0, 0.09, 16.0, 2.0, 0.0, 1.5}),
     makeMobSpec("minecraft:cat", kAge | F::CatOrOcelot, {10.0, 0.3, 16.0, 3.0, 0.0, 0.6}),
     makeMobSpec("minecraft:cave_spider", kSup, {12.0, 0.3, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:chicken", kAge, {4.0, 0.25, 16.0, 2.0, 0.0, 0.6}, 4, 1.0f, {0.5f, 0.3f, 0.4f, 0.28f}),
     makeMobSpec("minecraft:cod", kSup | kWater, {3.0, 0.7, 16.0, 2.0, 0.0, 0.6}, 8),
     makeMobSpec("minecraft:cow", kAge, {10.0, 0.2, 16.0, 2.0, 0.0, 0.6}, 4, 1.0f, kCowBabyDims),
-    makeMobSpec("minecraft:creaking", kNone, {1.0, 0.4, 32.0, 3.0, 0.0, 1.0625}),
+    makeMobSpec("minecraft:creaking", kSup, {1.0, 0.4, 32.0, 3.0, 0.0, 1.0625}),
     makeMobSpec("minecraft:creeper", kSup, {20.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
     // TODO: dolphin air-breathing AI
     makeMobSpec("minecraft:dolphin", kSup | kBaby16 | kWater, {10.0, 1.2, 16.0, 3.0, 0.0, 0.6}),
     makeMobSpec("minecraft:donkey", kAge, {53.0, 0.175, 16.0, 2.0, 0.0, 1.0}, 6, 1.0f, kHorseBabyDims),
     makeMobSpec("minecraft:drowned", kZom | kWater, {20.0, 0.23, 35.0, 3.0, 2.0, 1.0}, 4, 1.0f, kZombieBabyDims),
-    makeMobSpec("minecraft:elder_guardian", kWater | kNoDesp, {80.0, 0.3, 16.0, 8.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:elder_guardian", kSup | kWater | kNoDesp, {80.0, 0.3, 16.0, 8.0, 0.0, 0.6}),
     makeMobSpec("minecraft:ender_dragon", kNoDesp, {200.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:enderman", kSup, {40.0, 0.3, 64.0, 7.0, 0.0, 1.0}),
     makeMobSpec("minecraft:endermite", kSup, {8.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
@@ -82,11 +83,11 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:fox", kAge, {10.0, 0.3, 32.0, 2.0, 0.0, 0.6}, 4, 1.0f, {0.6f, 0.0f, 0.0f, 0.2975f}),
     makeMobSpec("minecraft:frog", kAge, {10.0, 1.0, 16.0, 10.0, 0.0, 1.0}),
     makeMobSpec("minecraft:ghast", kSup, {10.0, 0.7, 100.0, 2.0, 0.0, 0.6}, 1),
-    makeMobSpec("minecraft:giant", kNone, {100.0, 0.5, 16.0, 50.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:giant", kSup, {100.0, 0.5, 16.0, 50.0, 0.0, 0.6}),
     makeMobSpec("minecraft:glow_squid", kSup | kBaby16 | kWater, {10.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:goat", kAge, {10.0, 0.2, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:guardian", kSup | kWater, {30.0, 0.5, 16.0, 6.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:happy_ghast", kBaby16, {20.0, 0.05, 16.0, 2.0, 0.0, 0.6}, 1),
+    makeMobSpec("minecraft:happy_ghast", kAge, {20.0, 0.05, 16.0, 2.0, 0.0, 0.6}, 1),
     makeMobSpec("minecraft:hoglin", kAge, {40.0, 0.3, 16.0, 6.0, 0.0, 0.6}),
     makeMobSpec("minecraft:horse", kAge, {53.0, 0.225, 16.0, 2.0, 0.0, 1.0}, 6, 1.0f, kHorseBabyDims),
     makeMobSpec("minecraft:husk", kZom, {20.0, 0.23, 35.0, 3.0, 2.0, 0.6}, 4, 1.0f, kZombieBabyDims),
@@ -95,7 +96,7 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:llama", kAge, {53.0, 0.175, 16.0, 2.0, 0.0, 1.0}, 6),
     makeMobSpec("minecraft:magma_cube", kSup | F::SlimeFamily | F::MagmaCube, {1.0, 0.3, 16.0, 1.0, 3.0, 0.6}, 4, 4.0f),
     makeMobSpec("minecraft:mooshroom", kAge, {10.0, 0.2, 16.0, 2.0, 0.0, 0.6}, 4, 1.0f, kCowBabyDims),
-    makeMobSpec("minecraft:mule", kBaby16, {53.0, 0.175, 16.0, 2.0, 0.0, 1.0}),
+    makeMobSpec("minecraft:mule", kAge, {53.0, 0.175, 16.0, 2.0, 0.0, 1.0}),
     makeMobSpec("minecraft:nautilus", kSup | kBaby16 | kWater, {15.0, 1.0, 16.0, 3.0, 0.0, 0.6}),
     makeMobSpec("minecraft:ocelot", kAge | F::CatOrOcelot, {10.0, 0.3, 16.0, 3.0, 0.0, 0.6}),
     makeMobSpec("minecraft:panda", kAge, {20.0, 0.15, 16.0, 6.0, 0.0, 0.6}),
@@ -113,17 +114,17 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:salmon", kSup | kWater, {3.0, 0.7, 16.0, 2.0, 0.0, 0.6}, 5),
     makeMobSpec("minecraft:sheep", kAge, {8.0, 0.23, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:shulker", kSup | kNoDesp, {30.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:silverfish", kNone, {8.0, 0.25, 16.0, 1.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:silverfish", kSup, {8.0, 0.25, 16.0, 1.0, 0.0, 0.6}),
     makeMobSpec("minecraft:skeleton", kSup, {20.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:skeleton_horse", kBaby16, {15.0, 0.2, 16.0, 2.0, 0.0, 1.0}),
+    makeMobSpec("minecraft:skeleton_horse", kAge, {15.0, 0.2, 16.0, 2.0, 0.0, 1.0}),
     makeMobSpec("minecraft:slime", kSup | F::SlimeFamily, {1.0, 0.3, 16.0, 1.0, 0.0, 0.6}, 4, 4.0f),
-    makeMobSpec("minecraft:sniffer", kBaby16 | kNoDesp, {14.0, 0.1, 16.0, 2.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:sniffer", kAge | kNoDesp, {14.0, 0.1, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:snow_golem", kSup | kNoDesp, {4.0, 0.2, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:spider", kSup | F::Spider, {16.0, 0.3, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:squid", kSup | kBaby16 | kWater, {10.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:stray", kSup, {20.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:strider", kAge, {20.0, 0.175, 16.0, 2.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:tadpole", kBaby16 | kWater, {6.0, 1.0, 16.0, 2.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:tadpole", kSup | kBaby16 | kWater, {6.0, 1.0, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:trader_llama", kAge, {53.0, 0.175, 16.0, 2.0, 0.0, 1.0}, 6),
     makeMobSpec("minecraft:tropical_fish", kSup | kWater, {3.0, 0.7, 16.0, 2.0, 0.0, 0.6}, 8),
     makeMobSpec("minecraft:turtle", kAge | kWater, {30.0, 0.25, 16.0, 2.0, 0.0, 1.0}, 4, 1.0f, {0.3f, 0.0f, 0.0f, -1.0f}),
@@ -131,15 +132,15 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:villager", kSup | kBaby16 | kNoDesp, {20.0, 0.5, 16.0, 2.0, 0.0, 0.6}, 4, 1.0f, {0.5f, 0.49f, 0.99f, 0.63f}),
     makeMobSpec("minecraft:vindicator", kNone, {24.0, 0.35, 12.0, 5.0, 0.0, 0.6}),
     makeMobSpec("minecraft:wandering_trader", kSup | kBaby16 | F::WanderingTrader | kNoDesp, {20.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:warden", kNoDesp, {500.0, 0.3, 24.0, 30.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:warden", kSup | kNoDesp, {500.0, 0.3, 24.0, 30.0, 0.0, 0.6}),
     makeMobSpec("minecraft:witch", kSup, {26.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:wither", kNoDesp, {300.0, 0.6, 40.0, 2.0, 4.0, 0.6}),
+    makeMobSpec("minecraft:wither", kSup | kNoDesp, {300.0, 0.6, 40.0, 2.0, 4.0, 0.6}),
     makeMobSpec("minecraft:wither_skeleton", kSup, {20.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:wolf", kAge, {8.0, 0.3, 16.0, 4.0, 0.0, 0.6}, 8),
-    makeMobSpec("minecraft:zoglin", kNone, {40.0, 0.3, 16.0, 6.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:zoglin", kSup | kBaby16, {40.0, 0.3, 16.0, 6.0, 0.0, 0.6}),
     makeMobSpec("minecraft:zombie", kZom, {20.0, 0.23, 35.0, 3.0, 2.0, 0.6}, 4, 1.0f, kZombieBabyDims),
     makeMobSpec("minecraft:zombie_horse", kAge, {25.0, 0.225, 16.0, 2.0, 0.0, 1.0}, 4, 1.0f, kHorseBabyDims),
-    makeMobSpec("minecraft:zombie_nautilus", kBaby16 | kWater, {15.0, 1.1, 16.0, 3.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:zombie_nautilus", kSup | kBaby16 | kWater, {15.0, 1.1, 16.0, 3.0, 0.0, 0.6}),
     makeMobSpec("minecraft:zombie_villager", kZom, {20.0, 0.23, 35.0, 3.0, 2.0, 0.6}, 4, 1.0f, kZombieBabyDims),
     makeMobSpec("minecraft:zombified_piglin", kSup | kBaby16, {20.0, 0.23, 35.0, 5.0, 2.0, 0.6}),
 });
@@ -198,6 +199,7 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:squid", &makeMobOf<Squid>);
     map.emplace("minecraft:cod", &makeMobOf<Cod>);
     map.emplace("minecraft:guardian", &makeMobOf<Guardian>);
+    map.emplace("minecraft:elder_guardian", &makeMobOf<ElderGuardian>);
     map.emplace("minecraft:pufferfish", &makeMobOf<Pufferfish>);
     map.emplace("minecraft:salmon", &makeMobOf<Salmon>);
     map.emplace("minecraft:tropical_fish", &makeMobOf<TropicalFish>);
@@ -215,7 +217,22 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:wither_skeleton", &makeMobOf<WitherSkeleton>);
     map.emplace("minecraft:endermite", &makeMobOf<Endermite>);
     map.emplace("minecraft:shulker", &makeMobOf<Shulker>);
-    // TODO: Wither AI.
+    map.emplace("minecraft:wither", &makeMobOf<WitherBoss>);
+    map.emplace("minecraft:warden", &makeMobOf<Warden>);
+    map.emplace("minecraft:breeze", &makeMobOf<Breeze>);
+    map.emplace("minecraft:creaking", &makeMobOf<Creaking>);
+    map.emplace("minecraft:giant", &makeMobOf<Giant>);
+    map.emplace("minecraft:silverfish", &makeMobOf<Silverfish>);
+    map.emplace("minecraft:zoglin", &makeMobOf<Zoglin>);
+    map.emplace("minecraft:bee", &makeMobOf<Bee>);
+    map.emplace("minecraft:allay", &makeMobOf<Allay>);
+    map.emplace("minecraft:sniffer", &makeMobOf<Sniffer>);
+    map.emplace("minecraft:tadpole", &makeMobOf<Tadpole>);
+    map.emplace("minecraft:mule", &makeMobOf<Mule>);
+    map.emplace("minecraft:skeleton_horse", &makeMobOf<SkeletonHorse>);
+    map.emplace("minecraft:happy_ghast", &makeMobOf<HappyGhast>);
+    map.emplace("minecraft:camel_husk", &makeMobOf<CamelHusk>);
+    map.emplace("minecraft:zombie_nautilus", &makeMobOf<ZombieNautilus>);
     map.emplace("minecraft:bat", &makeMobOf<Bat>);
     map.emplace("minecraft:ghast", &makeMobOf<Ghast>);
     map.emplace("minecraft:phantom", &makeMobOf<Phantom>);

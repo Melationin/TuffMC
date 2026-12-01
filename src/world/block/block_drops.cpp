@@ -3,6 +3,7 @@
 #include "world/level/internal.hpp"
 #include "tuff/world/block/block_transform.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 
@@ -132,15 +133,17 @@ void sculkConstantFiveSpawnAfterBreak(World &world, Pos pos, const BlockState &,
   tryDropExperience(world, pos, tool, ExperienceRange{5, 5});
 }
 
-// 对应 `InfestedBlock.spawnAfterBreak`：掉落蠹虫的生成副作用依赖实体层，
-// 尚未建模。这里保留空实现 + TODO，而不是伪造一个"已完成"行为。
-void infestedSpawnAfterBreak(World &, Pos, const BlockState &, const ItemStack &,
-                             bool dropExperience) {
-  if (!dropExperience)
+// 对应 `InfestedBlock.spawnAfterBreak`：非精准采集破坏虫蚀方块时生成蠹虫。
+void infestedSpawnAfterBreak(World &world, Pos pos, const BlockState &,
+                             const ItemStack &tool, bool dropExperience) {
+  (void)dropExperience;
+  if (!world.rules.mobDrops)
     return;
-  // TODO: InfestedBlock.spawnInfestation —— 需要 Silverfish 实体与
-  // `EnchantmentTags.PREVENTS_INFESTED_SPAWNS` 判定。该路径未实现；
-  // 物品掉落仍由战利品表正常产出。
+  if (tool.enchantmentLevel("minecraft:silk_touch") > 0)
+    return;
+  auto silverfish = std::make_shared<Silverfish>();
+  silverfish->setPos(pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5);
+  world.addEntity(std::move(silverfish));
 }
 
 } // namespace
@@ -187,9 +190,15 @@ void bindBlockDropsBehaviours(Block &block) {
              &block == &Blocks::SCULK_SHRIEKER ||
              &block == &Blocks::SCULK_CATALYST) {
     b.spawnAfterBreak = &sculkConstantFiveSpawnAfterBreak;
+  } else if (&block == &Blocks::INFESTED_STONE ||
+             &block == &Blocks::INFESTED_COBBLESTONE ||
+             &block == &Blocks::INFESTED_STONE_BRICKS ||
+             &block == &Blocks::INFESTED_MOSSY_STONE_BRICKS ||
+             &block == &Blocks::INFESTED_CRACKED_STONE_BRICKS ||
+             &block == &Blocks::INFESTED_CHISELED_STONE_BRICKS ||
+             &block == &Blocks::INFESTED_DEEPSLATE) {
+    b.spawnAfterBreak = &infestedSpawnAfterBreak;
   }
-  // TODO: InfestedBlock 的蠹虫生成副作用见 infestedSpawnAfterBreak 的说明；
-  // 该路径未接线，因为空实现不应伪装成已完成行为。
 }
 } // namespace detail
 

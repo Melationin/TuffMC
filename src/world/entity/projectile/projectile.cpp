@@ -165,6 +165,69 @@ void Projectile::onHitEntity(World &world, const EntityHitResult &hit) {
                   GameEventContext::of(this));
 }
 
+bool Projectile::deflect(World &world, ProjectileDeflection deflection,
+                         Entity *deflectingEntity, bool byAttack) {
+  (void)byAttack;
+  if (deflection == ProjectileDeflection::None)
+    return false;
+  if (deflectingEntity && deflectingEntity->typeName() == "minecraft:breeze") {
+    world.playEntitySound("minecraft:entity.breeze.deflect",
+                          SoundSource::Hostile, *deflectingEntity, 1.0f, 1.0f);
+  }
+  switch (deflection) {
+  case ProjectileDeflection::Reverse: {
+    const float rotation = 170.0f + world.random.nextFloat() * 20.0f;
+    deltaMovement = deltaMovement * -0.5;
+    yaw += rotation;
+    oldYaw += rotation;
+    ++motionRevision;
+    break;
+  }
+  case ProjectileDeflection::AimDeflect: {
+    if (deflectingEntity) {
+      constexpr double kDegToRad = std::numbers::pi / 180.0;
+      const double f = static_cast<double>(deflectingEntity->pitch) * kDegToRad;
+      const double g = static_cast<double>(-deflectingEntity->yaw) * kDegToRad;
+      deltaMovement = Vec3{std::sin(g) * std::cos(f), -std::sin(f),
+                           std::cos(g) * std::cos(f)};
+      ++motionRevision;
+    }
+    break;
+  }
+  case ProjectileDeflection::MomentumDeflect: {
+    if (deflectingEntity) {
+      const double len = std::sqrt(deflectingEntity->deltaMovement.lengthSqr());
+      if (len > 1.0e-7) {
+        deltaMovement = deflectingEntity->deltaMovement * (1.0 / len);
+        ++motionRevision;
+      }
+    }
+    break;
+  }
+  case ProjectileDeflection::None:
+    return false;
+  }
+  if (deflectingEntity) {
+    setOwner(deflectingEntity);
+    leftOwner_ = false;
+  }
+  return true;
+}
+
+bool Projectile::tryDeflectEntityHit(World &world,
+                                     const EntityHitResult &hit) {
+  if (!hit.entity)
+    return false;
+  const ProjectileDeflection defl = hit.entity->deflection(*this);
+  if (defl == ProjectileDeflection::None)
+    return false;
+  if (hit.entity->id != lastDeflectedById_ &&
+      deflect(world, defl, hit.entity, false)) {
+    lastDeflectedById_ = hit.entity->id;
+  }
+  return true;
+}
+
 AbstractArrow::AbstractArrow(std::string typeName)
     : Projectile(std::move(typeName)) {
   entityData_.define(kDataFlagsId, EntityDataSerializer::Byte,
@@ -322,6 +385,11 @@ void AbstractArrow::tick(World &world) {
           return canHitEntity(e) && !piercingIgnoreIds_.contains(e.id);
         });
     if (entityHit.has_value()) {
+      if (tryDeflectEntityHit(world, *entityHit)) {
+        setPos(entityHit->location);
+        updateRotation();
+        return;
+      }
       onHitEntity(world, *entityHit);
       if (pierceLevel_ <= 0 || isRemoved())
         break;
@@ -614,6 +682,11 @@ void ThrowableItemProjectile::tick(World &world) {
       world.clipEntity(this, currentPos, nextPos, searchBox,
                        [&](const Entity &e) { return canHitEntity(e); });
   if (entityHit.has_value()) {
+    if (tryDeflectEntityHit(world, *entityHit)) {
+      setPos(entityHit->location);
+      updateRotation();
+      return;
+    }
     onHitEntity(world, *entityHit);
   } else if (blockHit.hit) {
     onHitBlock(world, blockHit);
@@ -725,29 +798,67 @@ void ThrownExperienceBottle::onHitEntity(World &world,
   shatter(world);
 }
 
-WindCharge::WindCharge() : Projectile("minecraft:wind_charge") {}
+AbstractWindCharge::AbstractWindCharge(std::string typeName)
+    : Projectile(std::move(typeName)) {}
 
-void WindCharge::explodeAt(World &world, Vec3 pos) {
-  world.explodeTriggerBlock(this, pos, 1.2f);
+bool AbstractWindCharge::canHitEntity(const Entity &target) const {
+  if (dynamic_cast<const AbstractWindCharge *>(&target) != nullptr)
+    return false;
+  if (target.typeName() == "minecraft:end_crystal")
+    return false;
+  return Projectile::canHitEntity(target);
+}
+
+void AbstractWindCharge::onHitBlock(World &world, const BlockHitResult &hit) {
+  Projectile::onHitBlock(world, hit);
+  Vec3 normal{0.0, 0.0, 0.0};
+  switch (hit.direction) {
+  case Direction::Down:
+    normal = {0.0, -0.25, 0.0};
+    break;
+  case Direction::Up:
+    normal = {0.0, 0.25, 0.0};
+    break;
+  case Direction::North:
+    normal = {0.0, 0.0, -0.25};
+    break;
+  case Direction::South:
+    normal = {0.0, 0.0, 0.25};
+    break;
+  case Direction::West:
+    normal = {-0.25, 0.0, 0.0};
+    break;
+  case Direction::East:
+    normal = {0.25, 0.0, 0.0};
+    break;
+  }
+  explodeAt(world, hit.location + normal);
   discard();
 }
 
-void WindCharge::onHitBlock(World &world, const BlockHitResult &hit) {
-  Projectile::onHitBlock(world, hit);
-  explodeAt(world, hit.location);
-}
-
-void WindCharge::onHitEntity(World &world, const EntityHitResult &hit) {
+void AbstractWindCharge::onHitEntity(World &world, const EntityHitResult &hit) {
   Projectile::onHitEntity(world, hit);
-  if (hit.entity)
-    hit.entity->hurt(world, DamageKind::Projectile, 1.0f);
+  if (hit.entity) {
+    auto *owner = dynamic_cast<LivingEntity *>(getOwner(world));
+    const DamageSource src =
+        DamageSource::fromKind(DamageKind::Projectile, owner, this);
+    if (hit.entity->hurtServer(world, src, 1.0f)) {
+      if (auto *living = dynamic_cast<LivingEntity *>(hit.entity)) {
+        EnchantmentHelper::doPostAttackEffects(world, *living, src);
+      }
+    }
+  }
   explodeAt(world, position);
+  discard();
 }
 
-void WindCharge::tick(World &world) {
+void AbstractWindCharge::tick(World &world) {
+  if (std::floor(position.y) > world.maxY() + 30) {
+    explodeAt(world, position);
+    discard();
+    return;
+  }
   Projectile::tick(world);
-  if (noDeflectTicks_ > 0)
-    --noDeflectTicks_;
   const Vec3 currentPos = position;
   Vec3 nextPos = currentPos + deltaMovement;
   const BlockHitResult blockHit = world.clipBlock(currentPos, nextPos, false);
@@ -759,6 +870,11 @@ void WindCharge::tick(World &world) {
       world.clipEntity(this, currentPos, nextPos, searchBox,
                        [&](const Entity &e) { return canHitEntity(e); });
   if (entityHit.has_value()) {
+    if (tryDeflectEntityHit(world, *entityHit)) {
+      setPos(entityHit->location);
+      updateRotation();
+      return;
+    }
     onHitEntity(world, *entityHit);
   } else if (blockHit.hit) {
     onHitBlock(world, blockHit);
@@ -766,6 +882,39 @@ void WindCharge::tick(World &world) {
     setPos(nextPos);
     updateRotation();
   }
+}
+
+WindCharge::WindCharge() : AbstractWindCharge("minecraft:wind_charge") {}
+
+void WindCharge::tick(World &world) {
+  AbstractWindCharge::tick(world);
+  if (noDeflectTicks_ > 0)
+    --noDeflectTicks_;
+}
+
+bool WindCharge::deflect(World &world, ProjectileDeflection deflection,
+                         Entity *deflectingEntity, bool byAttack) {
+  if (noDeflectTicks_ > 0)
+    return false;
+  return AbstractWindCharge::deflect(world, deflection, deflectingEntity,
+                                     byAttack);
+}
+
+void WindCharge::explodeAt(World &world, Vec3 pos) {
+  world.explodeTriggerBlock(this, pos, 1.2f, 1.22f);
+  world.playSound("minecraft:entity.wind_charge.wind_burst",
+                  SoundSource::Blocks, pos, 1.0f, 1.0f);
+  discard();
+}
+
+BreezeWindCharge::BreezeWindCharge()
+    : AbstractWindCharge("minecraft:breeze_wind_charge") {}
+
+void BreezeWindCharge::explodeAt(World &world, Vec3 pos) {
+  world.explodeTriggerBlock(this, pos, kBurstRadius, 1.0f);
+  world.playSound("minecraft:entity.breeze.wind_burst", SoundSource::Hostile,
+                  pos, 1.0f, 1.0f);
+  discard();
 }
 
 void Projectile::addAdditionalSaveData(nbt::Tag &compound) const {

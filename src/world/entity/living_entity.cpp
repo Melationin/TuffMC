@@ -1705,10 +1705,18 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
                               position.z - attacker->position.z);
           const ItemStack &weapon =
               attacker->getItemBySlot(EquipmentSlot::MainHand);
-          if (!weapon.empty() && weapon.item() &&
-              itemHasTag(*weapon.item(), "minecraft:axes").value_or(false)) {
+          const float disableSeconds = attacker->getSecondsToDisableBlocking();
+          const bool disablesShield =
+              disableSeconds > 0.0f ||
+              (!weapon.empty() && weapon.item() &&
+               itemHasTag(*weapon.item(), "minecraft:axes").value_or(false));
+          if (disablesShield) {
+            const int cooldownTicks =
+                disableSeconds > 0.0f
+                    ? static_cast<int>(std::ceil(disableSeconds * 20.0f))
+                    : 100;
             if (sp)
-              sp->cooldowns.addCooldown("minecraft:shield", 100);
+              sp->cooldowns.addCooldown("minecraft:shield", cooldownTicks);
             stopUsingItem();
             if (!broken) {
               world.playSound("minecraft:item.shield.break",
@@ -1863,8 +1871,8 @@ float LivingEntity::getDamageAfterMagicAbsorb(const DamageSource &source,
       damage = std::max(damage * static_cast<float>(absorb) / 25.0f, 0.0f);
     }
   }
-  if (damage <= 0.0f)
-    return 0.0f;
+  if (damage <= 0.0f || source.bypassesEnchantments)
+    return std::max(damage, 0.0f);
   const float epf = EnchantmentHelper::getDamageProtection(*this, source);
   if (epf > 0.0f)
     damage = CombatRules::getDamageAfterMagicAbsorb(damage, epf);

@@ -65,9 +65,11 @@ std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
                                   entity->uuid, false);
   if (observers().entityAddedObserver)
     observers().entityAddedObserver(*entity);
+  entity->onAddedToWorld(*this);
   return entity;
 }
 void World::notifyEntityRemoved(Entity &entity) {
+  entity.onRemovedFromWorld(*this);
   if (entity.isPlayer())
     playerGrid_.remove(entity);
   if (observers().entityRemovedObserver && !entity.removalObserved_) {

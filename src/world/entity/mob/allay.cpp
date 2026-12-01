@@ -1,0 +1,660 @@
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
+#include "tuff/world/entity/ai/navigation/path_navigation.hpp"
+#include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/world.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace tuff {
+namespace {
+
+bool itemTagged(const ItemStack &stack, std::string_view tag) {
+  return !stack.empty() && stack.item() != nullptr && stack.item()->hasTag(tag);
+}
+
+class AllayFlyNodeEvaluator final : public WalkNodeEvaluator {
+public:
+  void prepare(World &world, const Mob &mob,
+               const PathfindingMalusTable *malus = nullptr) override {
+    WalkNodeEvaluator::prepare(world, mob, malus);
+    setCanPassDoors(false);
+    setCanOpenDoors(false);
+    setCanFloat(true);
+  }
+};
+
+class AllayFlyingPathNavigation final : public PathNavigation {
+public:
+  explicit AllayFlyingPathNavigation(Mob &mob) : PathNavigation(mob) {
+    ensurePathFinder();
+  }
+
+  bool canNavigateGround() const noexcept override { return false; }
+
+protected:
+  std::unique_ptr<PathFinder> createPathFinder(int maxVisitedNodes) override {
+    auto evaluator = std::make_unique<AllayFlyNodeEvaluator>();
+    nodeEvaluator_ = evaluator.get();
+    return std::make_unique<PathFinder>(std::move(evaluator), maxVisitedNodes);
+  }
+
+  bool canUpdatePath() const override { return true; }
+  Vec3 getTempMobPos(World &) const override { return mob_.position; }
+  bool canMoveDirectly(const Vec3 &, const Vec3 &) const override {
+    return false;
+  }
+};
+
+void consumeHeldOne(ServerPlayer &player, const ItemStack &held) {
+  if (player.creative)
+    return;
+  ItemStack updated = held;
+  --updated.count;
+  player.setItemSlot(EquipmentSlot::MainHand,
+                     updated.count > 0 ? std::move(updated) : ItemStack{});
+}
+
+class AllayItemSensor final : public Sensor {
+public:
+  explicit AllayItemSensor(int scanRate = 10) : Sensor(scanRate) {}
+
+  std::vector<MemoryModuleType> requiredMemories() const override {
+    return {MemoryModuleType::NearestVisibleWantedItem};
+  }
+
+  void doTick(World &world, LivingEntity &body) override {
+    auto *allay = dynamic_cast<Allay *>(&body);
+    if (!allay || !brain_)
+      return;
+    if (!allay->hasItemInHand()) {
+      brain_->eraseMemory(MemoryModuleType::NearestVisibleWantedItem);
+      return;
+    }
+    const Aabb box = allay->boundingBox().inflate(32.0);
+    std::shared_ptr<ItemEntity> best;
+    double bestDistSq = 32.0 * 32.0 + 1.0;
+    for (Entity *e : world.entitiesIn(box)) {
+      auto *ie = dynamic_cast<ItemEntity *>(e);
+      if (!ie || ie->isRemoved() || ie->item.empty() || ie->pickupDelay > 0)
+        continue;
+      if (!allay->wantsToPickUp(world, ie->item))
+        continue;
+      const double dSq = allay->distanceToSqr(*ie);
+      if (dSq < bestDistSq) {
+        if (auto sp = std::dynamic_pointer_cast<ItemEntity>(
+                ie->weak_from_this().lock())) {
+          bestDistSq = dSq;
+          best = std::move(sp);
+        }
+      }
+    }
+    if (best) {
+      brain_->setMemory(MemoryModuleType::NearestVisibleWantedItem,
+                        std::weak_ptr<Entity>(best));
+    } else {
+      brain_->eraseMemory(MemoryModuleType::NearestVisibleWantedItem);
+    }
+  }
+};
+
+class AllayGoToWantedItemBehavior final : public Behavior {
+public:
+  AllayGoToWantedItemBehavior()
+      : Behavior(
+            {{MemoryModuleType::NearestVisibleWantedItem,
+              MemoryStatus::ValuePresent},
+             {MemoryModuleType::ItemPickupCooldownTicks,
+              MemoryStatus::ValueAbsent}},
+            20, 40) {}
+
+protected:
+  bool checkExtraStartConditions(World &, LivingEntity &body) override {
+    auto *allay = dynamic_cast<Allay *>(&body);
+    return allay && allay->canPickUpLootNow();
+  }
+  bool canStillUse(World &, LivingEntity &body, std::int64_t) override {
+    auto *allay = dynamic_cast<Allay *>(&body);
+    return allay && allay->canPickUpLootNow() && brain_ &&
+           brain_->hasMemoryValue(MemoryModuleType::NearestVisibleWantedItem);
+  }
+  void tick(World &world, LivingEntity &body, std::int64_t) override {
+    auto *allay = dynamic_cast<Allay *>(&body);
+    if (!allay || !brain_)
+      return;
+    const auto wp = brain_->getMemoryAs<std::weak_ptr<Entity>>(
+        MemoryModuleType::NearestVisibleWantedItem);
+    if (!wp.has_value())
+      return;
+    auto target = wp->lock();
+    if (!target || target->isRemoved()) {
+      brain_->eraseMemory(MemoryModuleType::NearestVisibleWantedItem);
+      return;
+    }
+    allay->lookControl().setLookAt(*target, 30.0f, 30.0f);
+    allay->moveControl().setWantedPosition(target->position.x,
+                                           target->position.y,
+                                           target->position.z, 1.75);
+    allay->navigation().moveTo(world, target->position.x, target->position.y,
+                               target->position.z, 1.75);
+  }
+};
+
+} // namespace
+
+// ===========================================================================
+// Allay
+// ===========================================================================
+
+Allay::Allay(std::string_view typeId) : PathfinderMob(typeId) {
+  attributes_.ensure(AttributeId::FlyingSpeed);
+  attributes_.setBaseValue(AttributeId::FlyingSpeed, 0.1);
+  entityData_.define(kDataDancingId, EntityDataSerializer::Boolean, false);
+  entityData_.define(kDataCanDuplicateId, EntityDataSerializer::Boolean, true);
+  initBrain();
+}
+
+void Allay::initBrain() {
+  brain_.registerMemory(MemoryModuleType::LikedPlayer);
+  brain_.registerMemory(MemoryModuleType::LikedNoteblockPosition);
+  brain_.registerMemory(MemoryModuleType::LikedNoteblockCooldownTicks);
+  brain_.registerMemory(MemoryModuleType::ItemPickupCooldownTicks);
+  brain_.registerMemory(MemoryModuleType::NearestVisibleWantedItem);
+  brain_.registerMemory(MemoryModuleType::WalkTarget);
+  brain_.registerMemory(MemoryModuleType::LookTarget);
+
+  brain_.addSensor(std::make_unique<AllayItemSensor>(10));
+
+  std::vector<std::pair<int, std::unique_ptr<Behavior>>> idle;
+  idle.emplace_back(0, std::make_unique<AllayGoToWantedItemBehavior>());
+  brain_.addActivity(Activity::Idle, std::move(idle));
+
+  brain_.setCoreActivities({Activity::Core});
+  brain_.setDefaultActivity(Activity::Idle);
+  brain_.useDefaultActivity();
+}
+
+std::unique_ptr<PathNavigation> Allay::createNavigation() {
+  return std::make_unique<AllayFlyingPathNavigation>(*this);
+}
+
+std::unique_ptr<MoveControl> Allay::createMoveControl() {
+  return std::make_unique<FlyingMoveControl>(*this, 20, true);
+}
+
+bool Allay::isDancing() const { return entityData_.get<bool>(kDataDancingId); }
+
+void Allay::setDancing(bool dancing) {
+  if (!dancing || !isPanicking())
+    entityData_.set(kDataDancingId, dancing);
+}
+
+bool Allay::canDuplicate() const {
+  return entityData_.get<bool>(kDataCanDuplicateId);
+}
+
+void Allay::setDuplicationCooldown(std::int64_t ticks) {
+  duplicationCooldown_ = std::max<std::int64_t>(0, ticks);
+  entityData_.set(kDataCanDuplicateId, duplicationCooldown_ == 0);
+}
+
+bool Allay::canPickUpLootNow() const {
+  return !brain_.hasMemoryValue(MemoryModuleType::ItemPickupCooldownTicks) &&
+         hasItemInHand();
+}
+
+bool Allay::allayConsidersItemEqual(const ItemStack &a,
+                                    const ItemStack &b) const {
+  if (a.empty() || b.empty())
+    return false;
+  if (!a.isSameItem(b))
+    return false;
+  const std::string pA =
+      a.components ? a.components->potionId : std::string{};
+  const std::string pB =
+      b.components ? b.components->potionId : std::string{};
+  return pA == pB;
+}
+
+bool Allay::wantsToPickUp(World &world, const ItemStack &stack) const {
+  const ItemStack &inHand = getItemBySlot(EquipmentSlot::MainHand);
+  if (inHand.empty() || stack.empty() || !world.rules.mobGriefing)
+    return false;
+  if (!allayConsidersItemEqual(inHand, stack))
+    return false;
+  if (inventorySlot_.empty())
+    return true;
+  return inventorySlot_.isSameItemSameComponents(stack) &&
+         inventorySlot_.count < inventorySlot_.maxStackSize();
+}
+
+bool Allay::isLikedPlayer(const Entity *other) const {
+  const auto *sp = dynamic_cast<const ServerPlayer *>(other);
+  if (!sp)
+    return false;
+  const auto liked = brain_.getMemoryAs<std::array<std::int32_t, 4>>(
+      MemoryModuleType::LikedPlayer);
+  return liked.has_value() && *liked == sp->uuid;
+}
+
+bool Allay::shouldStopDancing(const World &world) const {
+  if (!jukeboxPos_.has_value())
+    return true;
+  const Vec3 c{jukeboxPos_->x + 0.5, jukeboxPos_->y + 0.5,
+               jukeboxPos_->z + 0.5};
+  constexpr double kJukeboxRadius = 64.0;
+  if ((c - position).lengthSqr() > kJukeboxRadius * kJukeboxRadius)
+    return true;
+  return !world.getBlock(*jukeboxPos_).is(Blocks::JUKEBOX);
+}
+
+void Allay::setJukeboxPlaying(Pos jukebox, bool isPlaying) {
+  if (isPlaying) {
+    if (!isDancing()) {
+      jukeboxPos_ = jukebox;
+      setDancing(true);
+    }
+  } else if (!jukeboxPos_.has_value() || *jukeboxPos_ == jukebox) {
+    jukeboxPos_.reset();
+    setDancing(false);
+  }
+}
+
+void Allay::hearNoteblock(World &, Pos pos) {
+  const auto cur =
+      brain_.getMemoryAs<Pos>(MemoryModuleType::LikedNoteblockPosition);
+  if (!cur.has_value() || *cur == pos) {
+    brain_.setMemory(MemoryModuleType::LikedNoteblockPosition, pos);
+    brain_.setMemoryWithExpiry(MemoryModuleType::LikedNoteblockCooldownTicks,
+                               kNoteblockStayDurationTicks,
+                               kNoteblockStayDurationTicks);
+  }
+}
+
+std::optional<Vec3> Allay::getItemDepositPosition(World &world,
+                                                  Pos &outTargetBlock) const {
+  if (const auto nb =
+          brain_.getMemoryAs<Pos>(MemoryModuleType::LikedNoteblockPosition);
+      nb.has_value() &&
+      brain_.hasMemoryValue(MemoryModuleType::LikedNoteblockCooldownTicks)) {
+    const Pos bp = blockPosition();
+    const double dSq = static_cast<double>(nb->x - bp.x) * (nb->x - bp.x) +
+                       static_cast<double>(nb->y - bp.y) * (nb->y - bp.y) +
+                       static_cast<double>(nb->z - bp.z) * (nb->z - bp.z);
+    if (dSq <= static_cast<double>(kMaxNoteblockDistance) *
+                   kMaxNoteblockDistance &&
+        world.getBlock(*nb).is(Blocks::NOTE_BLOCK)) {
+      outTargetBlock = nb->relative(Direction::Up);
+      return Vec3{outTargetBlock.x + 0.5, outTargetBlock.y + 0.5,
+                  outTargetBlock.z + 0.5};
+    }
+  }
+  const auto likedUuid = brain_.getMemoryAs<std::array<std::int32_t, 4>>(
+      MemoryModuleType::LikedPlayer);
+  if (likedUuid.has_value()) {
+    for (Entity *e : world.players()) {
+      auto *sp = dynamic_cast<ServerPlayer *>(e);
+      if (sp && !sp->isRemoved() && !sp->spectator && sp->uuid == *likedUuid &&
+          distanceToSqr(*sp) <= 64.0 * 64.0) {
+        outTargetBlock = sp->blockPosition();
+        return sp->eyePosition();
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+void Allay::duplicateAllay(World &world) {
+  auto copy = std::make_shared<Allay>();
+  copy->setPos(position.x, position.y, position.z);
+  copy->oldPosition = position;
+  copy->setPersistenceRequired();
+  copy->resetDuplicationCooldown();
+  resetDuplicationCooldown();
+  world.addEntity(std::move(copy));
+}
+
+bool Allay::hurtServer(World &world, const DamageSource &source, float damage) {
+  if (isLikedPlayer(source.causingEntity))
+    return false;
+  return PathfinderMob::hurtServer(world, source, damage);
+}
+
+bool Allay::interact(World &world, ServerPlayer &player) {
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  const ItemStack &inHand = getItemBySlot(EquipmentSlot::MainHand);
+  if (isDancing() && itemTagged(held, "minecraft:duplicates_allays") &&
+      canDuplicate()) {
+    duplicateAllay(world);
+    world.broadcastEntityEvent(*this, 18);
+    world.playEntitySound("minecraft:block.amethyst_block.chime",
+                          SoundSource::Neutral, *this, 2.0f, 1.0f);
+    consumeHeldOne(player, held);
+    return true;
+  }
+  if (inHand.empty() && !held.empty()) {
+    ItemStack single = held;
+    single.count = 1;
+    setItemSlot(EquipmentSlot::MainHand, std::move(single));
+    consumeHeldOne(player, held);
+    world.playEntitySound("minecraft:entity.allay.item_given",
+                          SoundSource::Neutral, *this, 2.0f, 1.0f);
+    brain_.setMemory(MemoryModuleType::LikedPlayer, player.uuid);
+    return true;
+  }
+  if (!inHand.empty() && held.empty()) {
+    ItemStack taken = inHand;
+    setItemSlot(EquipmentSlot::MainHand, ItemStack{});
+    world.playEntitySound("minecraft:entity.allay.item_taken",
+                          SoundSource::Neutral, *this, 2.0f, 1.0f);
+    if (!inventorySlot_.empty()) {
+      auto dropped =
+          std::make_shared<ItemEntity>(world, position, inventorySlot_);
+      dropped->pickupDelay = 10;
+      world.addEntity(std::move(dropped));
+      inventorySlot_ = ItemStack{};
+    }
+    brain_.eraseMemory(MemoryModuleType::LikedPlayer);
+    player.setItemSlot(EquipmentSlot::MainHand, std::move(taken));
+    return true;
+  }
+  return PathfinderMob::interact(world, player);
+}
+
+void Allay::die(World &world, const DamageSource &source) {
+  if (!inventorySlot_.empty()) {
+    auto dropped =
+        std::make_shared<ItemEntity>(world, position, inventorySlot_);
+    dropped->pickupDelay = 10;
+    world.addEntity(std::move(dropped));
+    inventorySlot_ = ItemStack{};
+  }
+  const ItemStack inHand = getItemBySlot(EquipmentSlot::MainHand);
+  if (!inHand.empty()) {
+    auto dropped = std::make_shared<ItemEntity>(world, position, inHand);
+    dropped->pickupDelay = 10;
+    world.addEntity(std::move(dropped));
+    setItemSlot(EquipmentSlot::MainHand, ItemStack{});
+  }
+  PathfinderMob::die(world, source);
+}
+
+void Allay::aiStep(World &world) {
+  PathfinderMob::aiStep(world);
+  if (isAlive() && tickCount % 10 == 0)
+    heal(1.0f);
+  if (isDancing() && shouldStopDancing(world) && tickCount % 20 == 0) {
+    setDancing(false);
+    jukeboxPos_.reset();
+  }
+  if (duplicationCooldown_ > 0)
+    setDuplicationCooldown(duplicationCooldown_ - 1);
+
+  if (isAlive() && isEffectiveAi() && canPickUpLootNow()) {
+    const Aabb pickupBox = boundingBox().inflate(1.0);
+    for (Entity *e : world.entitiesIn(pickupBox)) {
+      auto *ie = dynamic_cast<ItemEntity *>(e);
+      if (!ie || ie->isRemoved() || ie->item.empty() || ie->pickupDelay > 0)
+        continue;
+      if (!wantsToPickUp(world, ie->item))
+        continue;
+      if (inventorySlot_.empty()) {
+        inventorySlot_ = ie->item;
+        ie->discard();
+      } else {
+        const int space =
+            inventorySlot_.maxStackSize() - inventorySlot_.count;
+        const int take = std::min(space, ie->item.count);
+        if (take > 0) {
+          inventorySlot_.count += take;
+          ie->item.count -= take;
+          if (ie->item.count <= 0)
+            ie->discard();
+        }
+      }
+      if (!inventorySlot_.empty())
+        break;
+    }
+  }
+}
+
+VibrationUserCallbacks Allay::makeVibrationUser() {
+  VibrationUserCallbacks user;
+  user.radius = kVibrationListenerRange;
+  user.pos = blockPosition();
+  user.positionFn = [](const World &, void *raw) -> std::optional<Vec3> {
+    return static_cast<const Allay *>(raw)->eyePosition();
+  };
+  user.listenableTag = GameEventTag::AllayCanListen;
+  user.canReceiveVibration = [](World &, Pos pos, GameEventId,
+                                const GameEventContext &,
+                                void *raw) -> bool {
+    auto *self = static_cast<Allay *>(raw);
+    if (self->isNoAi() || self->isRemoved())
+      return false;
+    if (const auto likedNb = self->brain_.getMemoryAs<Pos>(
+            MemoryModuleType::LikedNoteblockPosition);
+        likedNb.has_value()) {
+      const Pos bp = self->blockPosition();
+      const double dSq = static_cast<double>(likedNb->x - bp.x) *
+                             (likedNb->x - bp.x) +
+                         static_cast<double>(likedNb->y - bp.y) *
+                             (likedNb->y - bp.y) +
+                         static_cast<double>(likedNb->z - bp.z) *
+                             (likedNb->z - bp.z);
+      return dSq <= static_cast<double>(kMaxNoteblockDistance) *
+                        kMaxNoteblockDistance &&
+             *likedNb == pos;
+    }
+    return true;
+  };
+  user.onReceiveVibration = [](World &w, Pos pos, GameEventId event,
+                               Entity *, Entity *, float, void *raw) {
+    if (event == GameEventId::NoteBlockPlay) {
+      static_cast<Allay *>(raw)->hearNoteblock(w, pos);
+    }
+  };
+  user.userData = this;
+  return user;
+}
+
+void Allay::refreshListeners(World &world) {
+  const Pos bp = blockPosition();
+  const int sx = bp.x >> 4;
+  const int sy = bp.y >> 4;
+  const int sz = bp.z >> 4;
+  auto &dispatcher = world.gameEventDispatcher();
+  if (!vibrationListenerHandle_ || vibrationListenerHandle_.sectionX != sx ||
+      vibrationListenerHandle_.sectionY != sy ||
+      vibrationListenerHandle_.sectionZ != sz) {
+    if (vibrationListenerHandle_) {
+      dispatcher.unregisterListener(vibrationListenerHandle_);
+      vibrationListenerHandle_ = {};
+    }
+    GameEventListener listener;
+    listener.blockPos = bp;
+    listener.positionFn = [](const World &, void *raw) -> std::optional<Vec3> {
+      return static_cast<const Allay *>(raw)->eyePosition();
+    };
+    listener.radius = kVibrationListenerRange;
+    listener.deliveryMode = GameEventDeliveryMode::Unspecified;
+    listener.handleEvent = [](World &w, GameEventId event,
+                              const GameEventContext &ctx, Vec3 sourcePos,
+                              void *raw) -> bool {
+      auto *self = static_cast<Allay *>(raw);
+      if (self->isRemoved())
+        return false;
+      return handleVibrationGameEvent(w, self->vibrationData_,
+                                      self->makeVibrationUser(), event,
+                                      sourcePos, ctx);
+    };
+    listener.userData = this;
+    vibrationListenerHandle_ = dispatcher.registerListener(bp, listener);
+  }
+  if (!jukeboxListenerHandle_ || jukeboxListenerHandle_.sectionX != sx ||
+      jukeboxListenerHandle_.sectionY != sy ||
+      jukeboxListenerHandle_.sectionZ != sz) {
+    if (jukeboxListenerHandle_) {
+      dispatcher.unregisterListener(jukeboxListenerHandle_);
+      jukeboxListenerHandle_ = {};
+    }
+    GameEventListener jukebox;
+    jukebox.blockPos = bp;
+    jukebox.positionFn = [](const World &, void *raw) -> std::optional<Vec3> {
+      return static_cast<const Allay *>(raw)->eyePosition();
+    };
+    jukebox.radius = 16;
+    jukebox.deliveryMode = GameEventDeliveryMode::Unspecified;
+    jukebox.handleEvent = [](World &, GameEventId event,
+                             const GameEventContext &, Vec3 sourcePos,
+                             void *raw) -> bool {
+      auto *self = static_cast<Allay *>(raw);
+      if (self->isRemoved())
+        return false;
+      const Pos p{static_cast<int>(std::floor(sourcePos.x)),
+                  static_cast<int>(std::floor(sourcePos.y)),
+                  static_cast<int>(std::floor(sourcePos.z))};
+      if (event == GameEventId::JukeboxPlay) {
+        self->setJukeboxPlaying(p, true);
+        return true;
+      }
+      if (event == GameEventId::JukeboxStopPlay) {
+        self->setJukeboxPlaying(p, false);
+        return true;
+      }
+      return false;
+    };
+    jukebox.userData = this;
+    jukeboxListenerHandle_ = dispatcher.registerListener(bp, jukebox);
+  }
+}
+
+void Allay::onAddedToWorld(World &world) { refreshListeners(world); }
+
+void Allay::onRemovedFromWorld(World &world) {
+  auto &dispatcher = world.gameEventDispatcher();
+  if (vibrationListenerHandle_) {
+    dispatcher.unregisterListener(vibrationListenerHandle_);
+    vibrationListenerHandle_ = {};
+  }
+  if (jukeboxListenerHandle_) {
+    dispatcher.unregisterListener(jukeboxListenerHandle_);
+    jukeboxListenerHandle_ = {};
+  }
+}
+
+void Allay::tick(World &world) {
+  refreshListeners(world);
+  tickVibrationSystem(world, vibrationData_, makeVibrationUser());
+  if (isPanicking())
+    setDancing(false);
+  PathfinderMob::tick(world);
+}
+
+void Allay::customServerAiStep(World &world) {
+  brain_.tick(world, *this);
+  static constexpr std::array<Activity, 1> kActivities{Activity::Idle};
+  brain_.setActiveActivityToFirstValid(kActivities);
+
+  if (!inventorySlot_.empty()) {
+    Pos targetBlock{};
+    if (const auto deposit = getItemDepositPosition(world, targetBlock)) {
+      const Vec3 diff = *deposit - position;
+      if (diff.lengthSqr() <= 9.0) {
+        auto thrown =
+            std::make_shared<ItemEntity>(world, position, inventorySlot_);
+        thrown->pickupDelay = 10;
+        if (diff.lengthSqr() > 1.0e-5) {
+          const Vec3 dir = diff.normalize() * 0.25;
+          thrown->setDeltaMovement(dir);
+        }
+        world.addEntity(std::move(thrown));
+        inventorySlot_ = ItemStack{};
+        world.playEntitySound("minecraft:entity.allay.item_thrown",
+                              SoundSource::Neutral, *this, 1.0f, 1.0f);
+      } else {
+        lookControl().setLookAt(deposit->x, deposit->y, deposit->z, 30.0f,
+                                30.0f);
+        moveControl().setWantedPosition(deposit->x, deposit->y, deposit->z,
+                                        2.25);
+        navigation().moveTo(world, deposit->x, deposit->y, deposit->z, 2.25);
+      }
+    }
+  }
+
+  PathfinderMob::customServerAiStep(world);
+}
+
+void Allay::travel(World &world, Vec3 input) {
+  if (isEffectiveAi()) {
+    if (isInWater()) {
+      moveRelative(0.02f, input);
+      move(world, MoverType::Self, deltaMovement);
+      deltaMovement = deltaMovement * 0.8;
+    } else if (isInLava()) {
+      moveRelative(0.02f, input);
+      move(world, MoverType::Self, deltaMovement);
+      deltaMovement = deltaMovement * 0.5;
+    } else {
+      moveRelative(static_cast<float>(attributeValue(AttributeId::FlyingSpeed)),
+                   input);
+      move(world, MoverType::Self, deltaMovement);
+      deltaMovement = deltaMovement * 0.91;
+    }
+  } else {
+    PathfinderMob::travel(world, input);
+  }
+}
+
+void Allay::syncDataFields() { PathfinderMob::syncDataFields(); }
+
+void Allay::addAdditionalSaveData(nbt::Tag &compound) const {
+  PathfinderMob::addAdditionalSaveData(compound);
+  if (!inventorySlot_.empty()) {
+    nbt::Tag list = nbt::Tag::makeList(10);
+    list.asList().push_back(entity_nbt::encodeItemStackTag(inventorySlot_));
+    entity_nbt::addTag(compound, "Inventory", std::move(list));
+  }
+  entity_nbt::addTag(compound, "listener", codec::encodeNbt(vibrationData_));
+  entity_nbt::addTag(compound, "DuplicationCooldown",
+                     entity_nbt::intTag(4, duplicationCooldown_));
+}
+
+void Allay::readAdditionalSaveData(const nbt::Tag &compound) {
+  PathfinderMob::readAdditionalSaveData(compound);
+  inventorySlot_ = ItemStack{};
+  if (const nbt::Tag *inv = entity_nbt::field(compound, "Inventory");
+      inv && inv->isList() && !inv->asList().empty()) {
+    ItemStack stack;
+    if (entity_nbt::decodeItemStackTag(inv->asList().front(), stack))
+      inventorySlot_ = std::move(stack);
+  }
+  if (const nbt::Tag *listenerTag = entity_nbt::field(compound, "listener")) {
+    if (auto decoded = codec::decodeNbt<VibrationData>(*listenerTag);
+        decoded.hasValue()) {
+      vibrationData_ = std::move(decoded.value());
+    }
+  }
+  if (auto cd = entity_nbt::integerField(compound, "DuplicationCooldown")) {
+    setDuplicationCooldown(*cd);
+  }
+}
+
+bool Allay::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "Inventory" || name == "listener" ||
+         name == "DuplicationCooldown" ||
+         PathfinderMob::isAllowedAdditionalSaveField(name);
+}
+
+} // namespace tuff

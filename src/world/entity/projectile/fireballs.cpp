@@ -4,6 +4,7 @@
 #include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/item/enchantment.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -152,7 +153,8 @@ void AbstractHurtingProjectile::tick(World &world) {
   }
 
   if (entityHit.has_value()) {
-    onHitEntity(world, *entityHit);
+    if (!tryDeflectEntityHit(world, *entityHit))
+      onHitEntity(world, *entityHit);
   } else if (blockHit.hit) {
     onHitBlock(world, blockHit);
   }
@@ -323,6 +325,114 @@ void LargeFireball::readAdditionalSaveData(const nbt::Tag &compound) {
     explosionPower_ = static_cast<int>(*power);
   } else {
     explosionPower_ = 1;
+  }
+}
+
+// ===========================================================================
+// WitherSkull
+// ===========================================================================
+
+WitherSkull::WitherSkull() : AbstractHurtingProjectile("minecraft:wither_skull") {
+  entityData_.define(kDataDangerousId, EntityDataSerializer::Boolean, false);
+}
+
+bool WitherSkull::isDangerous() const {
+  return entityData_.get<bool>(kDataDangerousId);
+}
+
+void WitherSkull::setDangerous(bool value) {
+  entityData_.set(kDataDangerousId, value);
+}
+
+void WitherSkull::syncDataFields() {
+  entityData_.set(kDataDangerousId, isDangerous());
+}
+
+float WitherSkull::getBlockExplosionResistance(const World &world, Pos pos,
+                                               const BlockState &state,
+                                               const FluidState &fluid,
+                                               float resistance) const {
+  (void)pos;
+  (void)fluid;
+  if (isDangerous() && WitherBoss::canDestroy(world, state)) {
+    return std::min(0.8f, resistance);
+  }
+  return resistance;
+}
+
+bool WitherSkull::shouldBlockExplode(const World &world, Pos pos,
+                                     const BlockState &state,
+                                     float power) const {
+  (void)pos;
+  (void)power;
+  return world.rules.mobGriefing && WitherBoss::canDestroy(world, state);
+}
+
+void WitherSkull::explodeAndDiscard(World &world) {
+  world.explode(this, position, 1.0f, false);
+  discard();
+}
+
+void WitherSkull::onHitEntity(World &world, const EntityHitResult &hit) {
+  Projectile::onHitEntity(world, hit);
+  if (hit.entity && !hit.entity->isRemoved()) {
+    Entity *target = hit.entity;
+    Entity *owner = getOwner(world);
+    bool wasHurt = false;
+    if (auto *livingOwner = dynamic_cast<LivingEntity *>(owner)) {
+      const DamageSource src =
+          DamageSource::fromKind(DamageKind::Projectile, livingOwner, this);
+      wasHurt = target->hurtServer(world, src, 8.0f);
+      if (wasHurt) {
+        if (target->isAlive()) {
+          if (auto *livingTarget = dynamic_cast<LivingEntity *>(target))
+            EnchantmentHelper::doPostAttackEffects(world, *livingTarget, src);
+        } else {
+          livingOwner->heal(5.0f);
+        }
+      }
+    } else {
+      const DamageSource src =
+          DamageSource::fromKind(DamageKind::Magic, nullptr, this);
+      wasHurt = target->hurtServer(world, src, 5.0f);
+    }
+
+    if (wasHurt) {
+      if (auto *livingTarget = dynamic_cast<LivingEntity *>(target)) {
+        int witherSeconds = 0;
+        if (world.difficulty == Difficulty::Normal) {
+          witherSeconds = 10;
+        } else if (world.difficulty == Difficulty::Hard) {
+          witherSeconds = 40;
+        }
+        if (witherSeconds > 0) {
+          livingTarget->addEffect(
+              MobEffectInstance{MobEffectId::Wither, 20 * witherSeconds, 1},
+              owner ? owner : this);
+        }
+      }
+    }
+  }
+  explodeAndDiscard(world);
+}
+
+void WitherSkull::onHitBlock(World &world, const BlockHitResult &hit) {
+  AbstractHurtingProjectile::onHitBlock(world, hit);
+  explodeAndDiscard(world);
+}
+
+void WitherSkull::addAdditionalSaveData(nbt::Tag &compound) const {
+  AbstractHurtingProjectile::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "dangerous",
+                     entity_nbt::intTag(1, isDangerous() ? 1 : 0));
+}
+
+void WitherSkull::readAdditionalSaveData(const nbt::Tag &compound) {
+  AbstractHurtingProjectile::readAdditionalSaveData(compound);
+  if (const auto d = entity_nbt::integerField(compound, "dangerous")) {
+    setDangerous(*d != 0);
+  } else {
+    setDangerous(false);
   }
 }
 

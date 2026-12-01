@@ -1,0 +1,230 @@
+#pragma once
+/// @file equine.hpp
+/// @brief 26.1 马科与骆驼坐骑实体：`AbstractHorse`、`AbstractChestedHorse`、`Mule`、`SkeletonHorse`、`CamelHusk`。
+
+#include "tuff/world/entity/mob.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+namespace tuff {
+
+class ServerPlayer;
+
+/// 26.1 马类坐骑抽象基类（`AbstractHorse`），对应原版 `AbstractHorse.java`：
+/// 驯服标志（槽位 18）、性情值 `Temper`、主人 UUID `Owner`、鞍装备（`EquipmentSlot::Saddle`）与乘骑/跳跃。
+class AbstractHorse : public Animal {
+public:
+  static constexpr std::uint8_t kDataHorseFlagsId = 18;
+  static constexpr std::int8_t kFlagTame = 0x02;
+  static constexpr std::int8_t kFlagBred = 0x08;
+  static constexpr std::int8_t kFlagEating = 0x10;
+  static constexpr std::int8_t kFlagStanding = 0x20;
+  static constexpr std::int8_t kFlagOpenMouth = 0x40;
+
+  explicit AbstractHorse(std::string_view typeId);
+  ~AbstractHorse() override = default;
+
+  bool isTamed() const;
+  void setTamed(bool value);
+  bool isBred() const;
+  void setBred(bool value);
+  bool isEating() const;
+  void setEating(bool value);
+  bool isStanding() const;
+  void setStanding(int ticks);
+  void clearStanding();
+  bool isSaddled() const {
+    return !getItemBySlot(EquipmentSlot::Saddle).empty();
+  }
+
+  int temper() const noexcept { return temper_; }
+  void setTemper(int value) noexcept { temper_ = value; }
+  std::optional<std::array<std::int32_t, 4>> ownerUuid() const noexcept {
+    return ownerUuid_;
+  }
+  void setOwnerUuid(std::optional<std::array<std::int32_t, 4>> uuid) noexcept {
+    ownerUuid_ = uuid;
+  }
+  bool tameWithName(ServerPlayer &player);
+
+  bool isFood(const ItemStack &stack) const override;
+  bool canMate(const Animal &partner) const override {
+    (void)partner;
+    return false;
+  }
+  bool canAddPassenger(const Entity &passenger) const override;
+  std::shared_ptr<Entity> getControllingPassenger() const override;
+  bool interact(World &world, ServerPlayer &player) override;
+  void tick(World &world) override;
+
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  void registerGoals() override;
+  virtual void addBehaviourGoals();
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+  bool getHorseFlag(std::int8_t bit) const;
+  void setHorseFlag(std::int8_t bit, bool enabled);
+  void doPlayerRide(ServerPlayer &player);
+
+  int temper_ = 0;
+  int eatingCounter_ = 0;
+  int standCounter_ = 0;
+  std::optional<std::array<std::int32_t, 4>> ownerUuid_;
+};
+
+/// 26.1 驮箱马类抽象基类（`AbstractChestedHorse`），对应原版 `AbstractChestedHorse.java`：
+/// 支持佩戴箱子（槽位 19 / `ChestedHorse` NBT）与 15 格货箱物品栏（`Items` NBT）。
+class AbstractChestedHorse : public AbstractHorse {
+public:
+  static constexpr std::uint8_t kDataHasChestId = 19;
+  static constexpr int kChestInventorySize = 15;
+
+  explicit AbstractChestedHorse(std::string_view typeId);
+  ~AbstractChestedHorse() override = default;
+
+  bool hasChest() const;
+  void setChest(bool chest);
+  std::vector<ItemStack> &chestInventory() noexcept { return inventory_; }
+  const std::vector<ItemStack> &chestInventory() const noexcept {
+    return inventory_;
+  }
+
+  bool interact(World &world, ServerPlayer &player) override;
+  void die(World &world, const DamageSource &source) override;
+
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+  std::vector<ItemStack> inventory_;
+};
+
+/// 26.1 骡实体（`minecraft:mule`），对应原版 `Mule.java`。
+/// 53 HP / 0.175 移速 / 不可同类繁殖 / 支持驯服、乘骑与 15 格箱子背包。
+class Mule final : public AbstractChestedHorse {
+public:
+  explicit Mule(std::string_view typeId = "minecraft:mule");
+  ~Mule() override = default;
+
+  bool canMate(const Animal &partner) const override {
+    (void)partner;
+    return false;
+  }
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner) override;
+};
+
+/// 26.1 骷髅马实体（`minecraft:skeleton_horse`），对应原版 `SkeletonHorse.java` 与 `SkeletonTrapGoal.java`。
+/// 15 HP / 0.2 移速 / 亡灵治疗倒置 / 水下呼吸可乘骑 / 陷阱状态（`SkeletonTrap`、`SkeletonTrapTime` NBT）：
+/// 未触发陷阱于 18000 刻自然消失；玩家靠近 10 格内触发视觉闪电并召唤 4 组骷髅骑手。
+class SkeletonHorse final : public AbstractHorse {
+public:
+  static constexpr int kTrapMaxLifeTicks = 18000;
+  static constexpr double kTrapTriggerRadius = 10.0;
+
+  explicit SkeletonHorse(std::string_view typeId = "minecraft:skeleton_horse");
+  ~SkeletonHorse() override = default;
+
+  bool isInvertedHealAndHarm() const override { return true; }
+  bool canBreatheUnderwater() const override { return true; }
+
+  bool isTrap() const noexcept { return isTrap_; }
+  void setTrap(bool trap) noexcept { isTrap_ = trap; }
+  int trapTime() const noexcept { return trapTime_; }
+  void setTrapTime(int ticks) noexcept { trapTime_ = ticks; }
+
+  bool interact(World &world, ServerPlayer &player) override;
+  void aiStep(World &world) override;
+  void customServerAiStep(World &world) override;
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner) override;
+
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  void addBehaviourGoals() override {}
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+private:
+  void triggerSkeletonTrap(World &world);
+
+  bool isTrap_ = false;
+  int trapTime_ = 0;
+};
+
+/// 26.1 尸壳骆驼实体（`minecraft:camel_husk`），对应原版 `CamelHusk.java` 与 `Camel.java`。
+/// 32 HP / 0.09 移速 / 2 名乘客（`isMobControlled()` 当首乘为 `Mob` 时禁用拴绳）/ 不可繁殖与永不幼体 /
+/// 坐卧姿态（`LAST_POSE_CHANGE_TICK` 槽位 20、`LastPoseTick` NBT）与冲刺跳跃（`DASH` 槽位 19、`chargeSpeedModifier() == 4.0f`）。
+class CamelHusk final : public AbstractHorse {
+public:
+  static constexpr std::uint8_t kDataDashId = 19;
+  static constexpr std::uint8_t kDataLastPoseChangeTickId = 20;
+  static constexpr int kDashCooldownTicks = 55;
+  static constexpr float kChargeSpeedModifier = 4.0f;
+
+  explicit CamelHusk(std::string_view typeId = "minecraft:camel_husk");
+  ~CamelHusk() override = default;
+
+  bool isInvertedHealAndHarm() const override { return true; }
+  bool isBaby() const noexcept override { return false; }
+  bool canFallInLove() const noexcept override { return false; }
+  bool canMate(const Animal &partner) const override {
+    (void)partner;
+    return false;
+  }
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner) override {
+    (void)world;
+    (void)partner;
+    return nullptr;
+  }
+  bool removeWhenFarAway(double distSqr) const override {
+    (void)distSqr;
+    return true;
+  }
+  bool isMobControlled() const;
+  bool canBeLeashed() const noexcept { return !isMobControlled(); }
+  float chargeSpeedModifier() const noexcept { return kChargeSpeedModifier; }
+
+  bool isDashing() const;
+  void setDashing(bool dashing);
+  int dashCooldown() const noexcept { return dashCooldown_; }
+  std::int64_t lastPoseChangeTick() const;
+  void setLastPoseChangeTick(std::int64_t tick);
+  bool isCamelSitting() const { return lastPoseChangeTick() < 0; }
+  void sitDown(World &world);
+  void standUp(World &world);
+  void standUpInstantly(World &world);
+  void executeDashJump(float amount);
+
+  bool canAddPassenger(const Entity &passenger) const override;
+  bool isFood(const ItemStack &stack) const override;
+  bool interact(World &world, ServerPlayer &player) override;
+  void actuallyHurt(World &world, const DamageSource &source,
+                    float damage) override;
+  void tick(World &world) override;
+
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+private:
+  int dashCooldown_ = 0;
+};
+
+} // namespace tuff

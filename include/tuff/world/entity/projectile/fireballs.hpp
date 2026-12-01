@@ -97,4 +97,38 @@ private:
   int explosionPower_ = 1;
 };
 
+/// 凋灵之首弹射物（`minecraft:wither_skull`），对应原版 26.1 `WitherSkull.java`。
+/// 区分普通黑色凋灵头与高爆破力蓝色凋灵头（槽位 8 `DATA_DANGEROUS` / `dangerous` NBT），
+/// 命中造成伤害与凋灵效果（击杀时治疗发射者 5 点生命）并触发半径 1.0 爆炸。
+class WitherSkull final : public AbstractHurtingProjectile {
+public:
+  static constexpr std::uint8_t kDataDangerousId = 8;
+
+  WitherSkull();
+
+  bool isDangerous() const;
+  void setDangerous(bool value);
+
+  bool shouldBurn() const override { return false; }
+  float getBlockExplosionResistance(const World &world, Pos pos,
+                                    const BlockState &state,
+                                    const FluidState &fluid,
+                                    float resistance) const override;
+  bool shouldBlockExplode(const World &world, Pos pos, const BlockState &state,
+                          float power) const override;
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  double getInertia() const override {
+    return isDangerous() ? 0.73 : AbstractHurtingProjectile::getInertia();
+  }
+  void onHitEntity(World &world, const EntityHitResult &hit) override;
+  void onHitBlock(World &world, const BlockHitResult &hit) override;
+
+private:
+  void explodeAndDiscard(World &world);
+};
+
 } // namespace tuff

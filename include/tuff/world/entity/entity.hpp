@@ -163,6 +163,16 @@ private:
   EntityFluidTracker lava_;
 };
 
+class Projectile;
+
+/// 弹射物偏转策略（对应原版 26.1 `ProjectileDeflection`）。
+enum class ProjectileDeflection : std::uint8_t {
+  None = 0,
+  Reverse = 1,
+  AimDeflect = 2,
+  MomentumDeflect = 3,
+};
+
 /// 所有游戏实体的抽象基类，对齐原版 26.1 `net.minecraft.world.entity.Entity`。
 /// 承担位置/速度积分、方块与实体碰撞、骑乘树、传送门冷却与元数据同步等基础能力。
 class Entity : public std::enable_shared_from_this<Entity> {
@@ -201,6 +211,10 @@ public:
                                float damageMultiplier, DamageKind kind);
   virtual void checkFallDamage(World &world, double ya, bool onGroundNow);
   virtual bool ignoreExplosion(World &world) const;
+  virtual ProjectileDeflection deflection(const Projectile &projectile) const {
+    (void)projectile;
+    return ProjectileDeflection::None;
+  }
   // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool isPushable() const { return false; }
   virtual bool isPickable() const { return false; }
@@ -510,6 +524,8 @@ public:
   bool isRemoved() const { return removed_; }
   void discard();
   void kill(World &world);
+  virtual void onAddedToWorld(World &world) { (void)world; }
+  virtual void onRemovedFromWorld(World &world) { (void)world; }
 
   void baseTick(World &world);
   void checkBelowWorld(World &world);

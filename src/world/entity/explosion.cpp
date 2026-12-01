@@ -680,7 +680,8 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
     observers().explosionObserver(center, radius, static_cast<int>(toBlow.size()));
 }
 
-void World::explodeTriggerBlock(Entity *source, Vec3 center, float radius) {
+void World::explodeTriggerBlock(Entity *source, Vec3 center, float radius,
+                                float knockbackMultiplier) {
   gameEvent(GameEventId::Explode, center, GameEventContext::of(source));
   const int r = static_cast<int>(std::ceil(radius));
   const Pos c{static_cast<int>(std::floor(center.x)),
@@ -719,7 +720,8 @@ void World::explodeTriggerBlock(Entity *source, Vec3 center, float radius) {
     else
       dir = dir.normalize();
     const double exposure = seenPercent(*this, center, *entity);
-    const double knockback = (1.0 - dist) * exposure * 1.22;
+    const double knockback =
+        (1.0 - dist) * exposure * static_cast<double>(knockbackMultiplier);
     entity->push(dir * knockback);
   }
   if (observers().explosionObserver)

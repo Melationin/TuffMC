@@ -1,0 +1,461 @@
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/ai/goal/water_goals.hpp"
+#include "tuff/world/entity/ai/navigation/water_bound_path_navigation.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <memory>
+#include <numbers>
+#include <string>
+#include <utility>
+
+namespace tuff {
+namespace {
+
+constexpr double kPi = std::numbers::pi;
+
+bool itemTagged(const ItemStack &stack, std::string_view tag) {
+  return !stack.empty() && stack.item() != nullptr && stack.item()->hasTag(tag);
+}
+
+void consumePlayerHeldItem(ServerPlayer &player, const ItemStack &held) {
+  if (player.creative)
+    return;
+  ItemStack next = held;
+  --next.count;
+  player.setItemSlot(EquipmentSlot::MainHand,
+                     next.count > 0 ? std::move(next) : ItemStack{});
+}
+
+} // namespace
+
+// ===========================================================================
+// Tadpole
+// ===========================================================================
+
+Tadpole::Tadpole(std::string_view typeId) : WaterAnimal(typeId) {
+  entityData_.define(kDataAgeLockedId, EntityDataSerializer::Boolean, false);
+}
+
+std::unique_ptr<PathNavigation> Tadpole::createNavigation() {
+  return std::make_unique<WaterBoundPathNavigation>(*this, false);
+}
+
+std::unique_ptr<MoveControl> Tadpole::createMoveControl() {
+  return std::make_unique<SmoothSwimmingMoveControl>(*this, 85, 10, 0.02f,
+                                                     0.1f, true);
+}
+
+void Tadpole::registerGoals() {
+  goalSelector().addGoal(0, std::make_unique<PanicGoal>(*this, 1.5));
+  goalSelector().addGoal(1,
+                         std::make_unique<RandomSwimmingGoal>(*this, 1.0, 40));
+}
+
+bool Tadpole::isAgeLocked() const {
+  return entityData_.get<bool>(kDataAgeLockedId);
+}
+
+void Tadpole::setAgeLocked(bool locked) {
+  entityData_.set(kDataAgeLockedId, locked);
+}
+
+void Tadpole::setTadpoleAge(World *world, int newAge) {
+  tadpoleAge_ = newAge;
+  if (tadpoleAge_ >= kTicksToBeFrog && world != nullptr) {
+    growIntoFrog(*world);
+  }
+}
+
+void Tadpole::ageUp(World *world, int seconds) {
+  setTadpoleAge(world, tadpoleAge_ + seconds * 20);
+}
+
+std::string Tadpole::determineFrogVariantForBiome(std::string_view biomeId) {
+  if (biomeId == "minecraft:snowy_plains" ||
+      biomeId == "minecraft:snowy_taiga" ||
+      biomeId == "minecraft:snowy_slopes" ||
+      biomeId == "minecraft:frozen_peaks" ||
+      biomeId == "minecraft:jagged_peaks" ||
+      biomeId == "minecraft:ice_spikes" ||
+      biomeId == "minecraft:frozen_river" ||
+      biomeId == "minecraft:frozen_ocean" ||
+      biomeId == "minecraft:deep_frozen_ocean" ||
+      biomeId == "minecraft:grove" ||
+      biomeId == "minecraft:snowy_beach" ||
+      biomeId == "minecraft:the_end") {
+    return "minecraft:cold";
+  }
+  if (biomeId == "minecraft:desert" ||
+      biomeId == "minecraft:badlands" ||
+      biomeId == "minecraft:eroded_badlands" ||
+      biomeId == "minecraft:wooded_badlands" ||
+      biomeId == "minecraft:savanna" ||
+      biomeId == "minecraft:savanna_plateau" ||
+      biomeId == "minecraft:windswept_savanna" ||
+      biomeId == "minecraft:jungle" ||
+      biomeId == "minecraft:sparse_jungle" ||
+      biomeId == "minecraft:bamboo_jungle" ||
+      biomeId == "minecraft:mangrove_swamp" ||
+      biomeId == "minecraft:warm_ocean" ||
+      biomeId.rfind("minecraft:nether", 0) == 0 ||
+      biomeId == "minecraft:crimson_forest" ||
+      biomeId == "minecraft:warped_forest" ||
+      biomeId == "minecraft:soul_sand_valley" ||
+      biomeId == "minecraft:basalt_deltas") {
+    return "minecraft:warm";
+  }
+  return "minecraft:temperate";
+}
+
+void Tadpole::growIntoFrog(World &world) {
+  if (isRemoved())
+    return;
+  auto frog = createMob(world, "minecraft:frog");
+  if (!frog)
+    return;
+  frog->setPos(position.x, position.y, position.z);
+  frog->yaw = yaw;
+  frog->pitch = pitch;
+  frog->setYHeadRot(yaw);
+  frog->setOldPosAndRot();
+  frog->setPersistenceRequired();
+  frog->setNoAi(isNoAi());
+  frog->setAge(0);
+  if (customName().has_value()) {
+    frog->setCustomName(customName());
+    frog->setCustomNameVisible(isCustomNameVisible());
+  }
+  // TODO: persist Biome-determined FrogVariant (cold/warm/temperate) once
+  // Frog class/variant field is added on Frog entity.
+  (void)determineFrogVariantForBiome(world.getBiome(blockPosition()));
+  world.playEntitySound("minecraft:entity.tadpole.grow_up", SoundSource::Neutral,
+                        *this, 0.15f, 1.0f);
+  world.addEntity(std::move(frog));
+  discard();
+}
+
+bool Tadpole::isFood(const ItemStack &stack) const {
+  return itemTagged(stack, "minecraft:frog_food") ||
+         stack.is(Items::SLIME_BALL);
+}
+
+bool Tadpole::interact(World &world, ServerPlayer &player) {
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (isFood(held) && !isAgeLocked()) {
+    consumePlayerHeldItem(player, held);
+    ageUp(&world,
+          AgeableMob::getSpeedUpSecondsWhenFeeding(ticksLeftUntilAdult()));
+    world.sendParticles("minecraft:happy_villager",
+                        Vec3{position.x, position.y + 0.5, position.z}, 4,
+                        Vec3{0.25, 0.25, 0.25}, 0.0f);
+    return true;
+  }
+  if (held.is(Items::GOLDEN_DANDELION)) {
+    setAgeLocked(!isAgeLocked());
+    tadpoleAge_ = 0;
+    ageLockParticleTimer_ = 40;
+    consumePlayerHeldItem(player, held);
+    return true;
+  }
+  if (held.is(Items::WATER_BUCKET) && isAlive()) {
+    ItemStack bucket(Items::TADPOLE_BUCKET, 1);
+    consumePlayerHeldItem(player, held);
+    if (player.getItemBySlot(EquipmentSlot::MainHand).empty()) {
+      player.setItemSlot(EquipmentSlot::MainHand, std::move(bucket));
+    } else if (!player.onItemPickup || player.onItemPickup(bucket) == 0) {
+      auto drop = std::make_shared<ItemEntity>(world, player.position,
+                                               std::move(bucket));
+      drop->pickupDelay = 0;
+      world.addEntity(std::move(drop));
+    }
+    world.playEntitySound("minecraft:item.bucket.fill_tadpole",
+                          SoundSource::Neutral, *this, 1.0f, 1.0f);
+    discard();
+    return true;
+  }
+  return WaterAnimal::interact(world, player);
+}
+
+void Tadpole::aiStep(World &world) {
+  WaterAnimal::aiStep(world);
+  if (ageLockParticleTimer_ > 0)
+    --ageLockParticleTimer_;
+  if (!isAgeLocked() && isAlive()) {
+    setTadpoleAge(&world, tadpoleAge_ + 1);
+  }
+}
+
+void Tadpole::tick(World &world) { WaterAnimal::tick(world); }
+
+void Tadpole::travel(World &world, Vec3 input) {
+  if (isEffectiveAi() && isInWater()) {
+    moveRelative(static_cast<float>(attributeValue(AttributeId::MovementSpeed)),
+                 input);
+    move(world, MoverType::Self, deltaMovement);
+    deltaMovement = deltaMovement * 0.9;
+  } else {
+    WaterAnimal::travel(world, input);
+  }
+}
+
+void Tadpole::syncDataFields() { WaterAnimal::syncDataFields(); }
+
+void Tadpole::addAdditionalSaveData(nbt::Tag &compound) const {
+  WaterAnimal::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "Age", entity_nbt::intTag(3, tadpoleAge_));
+  if (isAgeLocked())
+    entity_nbt::addTag(compound, "AgeLocked", entity_nbt::intTag(1, 1));
+}
+
+void Tadpole::readAdditionalSaveData(const nbt::Tag &compound) {
+  WaterAnimal::readAdditionalSaveData(compound);
+  if (auto age = entity_nbt::integerField(compound, "Age"))
+    tadpoleAge_ = static_cast<int>(*age);
+  if (auto locked = entity_nbt::integerField(compound, "AgeLocked"))
+    setAgeLocked(*locked != 0);
+}
+
+bool Tadpole::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "Age" || name == "AgeLocked" ||
+         WaterAnimal::isAllowedAdditionalSaveField(name);
+}
+
+// ===========================================================================
+// AbstractNautilus
+// ===========================================================================
+
+AbstractNautilus::AbstractNautilus(std::string_view typeId)
+    : AgeableWaterCreature(typeId) {
+  entityData_.define(kDataTameFlagsId, EntityDataSerializer::Byte,
+                     static_cast<std::int8_t>(0));
+  entityData_.define(kDataDashId, EntityDataSerializer::Boolean, false);
+}
+
+std::unique_ptr<PathNavigation> AbstractNautilus::createNavigation() {
+  return std::make_unique<WaterBoundPathNavigation>(*this, false);
+}
+
+std::unique_ptr<MoveControl> AbstractNautilus::createMoveControl() {
+  return std::make_unique<SmoothSwimmingMoveControl>(*this, 85, 10, 0.011f,
+                                                     0.0f, false);
+}
+
+void AbstractNautilus::registerGoals() {
+  goalSelector().addGoal(1,
+                         std::make_unique<RandomSwimmingGoal>(*this, 1.0, 40));
+}
+
+bool AbstractNautilus::isTamed() const {
+  return (entityData_.get<std::int8_t>(kDataTameFlagsId) & 0x04) != 0;
+}
+
+void AbstractNautilus::setTamed(bool tamed) {
+  std::int8_t flags = entityData_.get<std::int8_t>(kDataTameFlagsId);
+  flags = tamed ? static_cast<std::int8_t>(flags | 0x04)
+                : static_cast<std::int8_t>(flags & ~0x04);
+  entityData_.set(kDataTameFlagsId, flags);
+}
+
+bool AbstractNautilus::isDashing() const {
+  return entityData_.get<bool>(kDataDashId);
+}
+
+void AbstractNautilus::setDashing(bool dashing) {
+  entityData_.set(kDataDashId, dashing);
+}
+
+bool AbstractNautilus::canBeAffected(MobEffectId id) const {
+  if (id == MobEffectId::Poison)
+    return false;
+  return AgeableWaterCreature::canBeAffected(id);
+}
+
+bool AbstractNautilus::canAddPassenger(const Entity &) const {
+  return !isVehicle();
+}
+
+std::shared_ptr<Entity> AbstractNautilus::getControllingPassenger() const {
+  if (isSaddled() && !passengers_.empty()) {
+    if (auto first = passengers_.front().lock(); first && first->isPlayer())
+      return first;
+  }
+  return nullptr;
+}
+
+bool AbstractNautilus::removeWhenFarAway(double) const { return true; }
+
+void AbstractNautilus::executeRidersJump(float amount,
+                                         const ServerPlayer &controller) {
+  if (!isSaddled() || dashCooldown_ > 0)
+    return;
+  const double pitchRad = static_cast<double>(controller.pitch) * (kPi / 180.0);
+  const double yawRad = static_cast<double>(controller.yaw) * (kPi / 180.0);
+  const Vec3 look{-std::sin(yawRad) * std::cos(pitchRad), -std::sin(pitchRad),
+                  std::cos(yawRad) * std::cos(pitchRad)};
+  const double mult = (isInWater() ? 1.2 : 0.5) * static_cast<double>(amount) *
+                      attributeValue(AttributeId::MovementSpeed);
+  push(look.x * mult, look.y * mult, look.z * mult);
+  dashCooldown_ = kDashCooldownTicks;
+  setDashing(true);
+}
+
+bool AbstractNautilus::interact(World &world, ServerPlayer &player) {
+  setPersistenceRequired();
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (!held.empty()) {
+    if (!isTamed() &&
+        (itemTagged(held, "minecraft:nautilus_taming_items") ||
+         itemTagged(held, "minecraft:nautilus_food"))) {
+      consumePlayerHeldItem(player, held);
+      if (world.random.nextInt(3) == 0) {
+        setTamed(true);
+        navigation().stop();
+        world.broadcastEntityEvent(*this, 7);
+      } else {
+        world.broadcastEntityEvent(*this, 6);
+      }
+      return true;
+    }
+    if (isTamed() && !isBaby() && held.is(Items::SADDLE) && !isSaddled()) {
+      setItemSlot(EquipmentSlot::Saddle, ItemStack(Items::SADDLE, 1));
+      consumePlayerHeldItem(player, held);
+      return true;
+    }
+    if (isTamed() && !isBaby() &&
+        held.id().find("nautilus_armor") != std::string_view::npos &&
+        getItemBySlot(EquipmentSlot::Body).empty()) {
+      ItemStack single = held;
+      single.count = 1;
+      setItemSlot(EquipmentSlot::Body, std::move(single));
+      consumePlayerHeldItem(player, held);
+      return true;
+    }
+    if (itemTagged(held, "minecraft:nautilus_food") && health() < maxHealth()) {
+      consumePlayerHeldItem(player, held);
+      heal(2.0f);
+      return true;
+    }
+  }
+  if (isTamed() && !player.isShiftKeyDown()) {
+    return player.startRiding(*this);
+  }
+  return AgeableWaterCreature::interact(world, player);
+}
+
+void AbstractNautilus::tick(World &world) {
+  AgeableWaterCreature::tick(world);
+  if (isVehicle()) {
+    for (const auto &wp : passengers_) {
+      if (auto sp = std::dynamic_pointer_cast<ServerPlayer>(wp.lock())) {
+        if (!sp->hasEffect(MobEffectId::BreathOfTheNautilus) ||
+            world.gameTime() % kEffectRefreshRate == 0) {
+          sp->addEffect(MobEffectInstance(MobEffectId::BreathOfTheNautilus,
+                                          kEffectDuration, 0));
+        }
+      }
+    }
+  }
+  if (isDashing() && dashCooldown_ < 35)
+    setDashing(false);
+  if (dashCooldown_ > 0)
+    --dashCooldown_;
+}
+
+void AbstractNautilus::travel(World &world, Vec3 input) {
+  if (isEffectiveAi() && isInWater()) {
+    const float speed =
+        isVehicle()
+            ? 0.0325f * static_cast<float>(attributeValue(AttributeId::MovementSpeed))
+            : static_cast<float>(attributeValue(AttributeId::MovementSpeed));
+    moveRelative(speed, input);
+    move(world, MoverType::Self, deltaMovement);
+    deltaMovement = deltaMovement * 0.9;
+  } else {
+    AgeableWaterCreature::travel(world, input);
+  }
+}
+
+void AbstractNautilus::syncDataFields() {
+  AgeableWaterCreature::syncDataFields();
+}
+
+void AbstractNautilus::addAdditionalSaveData(nbt::Tag &compound) const {
+  AgeableWaterCreature::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "Tame",
+                     entity_nbt::intTag(1, isTamed() ? 1 : 0));
+}
+
+void AbstractNautilus::readAdditionalSaveData(const nbt::Tag &compound) {
+  AgeableWaterCreature::readAdditionalSaveData(compound);
+  if (auto tame = entity_nbt::integerField(compound, "Tame"))
+    setTamed(*tame != 0);
+}
+
+bool AbstractNautilus::isAllowedAdditionalSaveField(
+    std::string_view name) const {
+  return name == "Tame" ||
+         AgeableWaterCreature::isAllowedAdditionalSaveField(name);
+}
+
+// ===========================================================================
+// ZombieNautilus
+// ===========================================================================
+
+ZombieNautilus::ZombieNautilus(std::string_view typeId)
+    : AbstractNautilus(typeId) {
+  entityData_.define(kDataVariantId, EntityDataSerializer::String, variant_);
+}
+
+void ZombieNautilus::setVariant(std::string variant) {
+  variant_ = std::move(variant);
+  entityData_.set(kDataVariantId, variant_);
+}
+
+void ZombieNautilus::aiStep(World &world) {
+  if (isAlive() && isSunBurnTick(world) &&
+      getItemBySlot(EquipmentSlot::Body).empty()) {
+    igniteForTicks(160);
+  }
+  AbstractNautilus::aiStep(world);
+}
+
+SpawnGroupData ZombieNautilus::finalizeSpawn(Random &random,
+                                             float specialMultiplier,
+                                             SpawnGroupData groupData,
+                                             EntitySpawnReason reason) {
+  setVariant("minecraft:temperate");
+  return AbstractNautilus::finalizeSpawn(random, specialMultiplier, groupData,
+                                         reason);
+}
+
+void ZombieNautilus::addAdditionalSaveData(nbt::Tag &compound) const {
+  AbstractNautilus::addAdditionalSaveData(compound);
+  if (!variant_.empty())
+    entity_nbt::addTag(compound, "variant", entity_nbt::strTag(variant_));
+}
+
+void ZombieNautilus::readAdditionalSaveData(const nbt::Tag &compound) {
+  AbstractNautilus::readAdditionalSaveData(compound);
+  if (const nbt::Tag *v = entity_nbt::field(compound, "variant");
+      v && v->isString()) {
+    setVariant(std::string(v->asStringView()));
+  }
+}
+
+bool ZombieNautilus::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "variant" ||
+         AbstractNautilus::isAllowedAdditionalSaveField(name);
+}
+
+} // namespace tuff

@@ -38,6 +38,9 @@ public:
   void readAdditionalSaveData(const nbt::Tag &compound) override;
   /// 命中标靶方块时输出的红石脉冲时长：普通投掷物为 8 刻，箭矢类覆写为 20 刻（对齐原版 `TargetBlock`）。
   virtual int targetBlockPulseTicks() const { return 8; }
+  virtual bool deflect(World &world, ProjectileDeflection deflection,
+                       Entity *deflectingEntity, bool byAttack = false);
+  bool tryDeflectEntityHit(World &world, const EntityHitResult &hit);
 
 protected:
   void updateRotation();
@@ -52,6 +55,7 @@ protected:
   bool leftOwner_ = false;
   bool leftOwnerChecked_ = false;
   bool hasBeenShot_ = false;
+  int lastDeflectedById_ = 0;
 };
 
 /// 箭矢与三叉戟的抽象基类，支持插墙/插地滞留检测、1200 刻自然消失、暴击粒子标志及穿透列表。
@@ -266,20 +270,49 @@ private:
   void shatter(World &world);
 };
 
-/// 风弹（`minecraft:wind_charge`），飞行无重力衰减并在命中时触发风爆以击退实体与激活红石机关方块。
-class WindCharge final : public Projectile {
+/// 风弹抽象基类（`AbstractWindCharge`），对应原版 26.1 `AbstractWindCharge.java`：
+/// 无重力直线飞行、可击中实体造成 1.0 点风爆直接伤害并触发不破坏方块的红石脉冲与击退。
+class AbstractWindCharge : public Projectile {
+public:
+  explicit AbstractWindCharge(std::string typeName);
+
+  void tick(World &world) override;
+  using Entity::push;
+  void push(double, double, double) {}
+
+protected:
+  bool canHitEntity(const Entity &target) const override;
+  void onHitBlock(World &world, const BlockHitResult &hit) override;
+  void onHitEntity(World &world, const EntityHitResult &hit) override;
+  virtual void explodeAt(World &world, Vec3 pos) = 0;
+};
+
+/// 玩家风弹（`minecraft:wind_charge`），半径 1.2，生成后前 5 刻不可偏转。
+class WindCharge final : public AbstractWindCharge {
 public:
   WindCharge();
   void tick(World &world) override;
+  bool deflect(World &world, ProjectileDeflection deflection,
+               Entity *deflectingEntity, bool byAttack = false) override;
 
 protected:
-  void onHitBlock(World &world, const BlockHitResult &hit) override;
-  void onHitEntity(World &world, const EntityHitResult &hit) override;
+  void explodeAt(World &world, Vec3 pos) override;
 
 private:
-  void explodeAt(World &world, Vec3 pos);
   /// 生成后的不可偏转保护刻数（原版默认 5 刻），防止发射瞬间被玩家自身攻击判定反弹。
   int noDeflectTicks_ = 5;
+};
+
+/// 旋风人风弹（`minecraft:breeze_wind_charge`），对应原版 26.1 `BreezeWindCharge.java`，
+/// 命中后触发半径 3.0 的风爆击退与红石机关触发。
+class BreezeWindCharge final : public AbstractWindCharge {
+public:
+  static constexpr float kBurstRadius = 3.0f;
+
+  BreezeWindCharge();
+
+protected:
+  void explodeAt(World &world, Vec3 pos) override;
 };
 
 /// 闪电束（`minecraft:lightning_bolt`），对齐 26.1 `LightningBolt`：

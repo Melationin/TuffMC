@@ -7,6 +7,7 @@
 /// `net.minecraft.world.entity.monster.zombie.ZombifiedPiglin` 与
 /// `net.minecraft.world.entity.monster.hoglin.{Hoglin,HoglinBase}`。
 
+#include "tuff/world/entity/ai/brain/brain.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/neutral_mob.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
@@ -206,6 +207,61 @@ private:
 
   int timeInOverworld_ = 0;
   bool cannotBeHunted_ = false;
+  int attackAnimationRemainingTicks_ = 0;
+};
+
+/// 僵尸疣猪兽（`minecraft:zoglin`），对应原版 26.1 `Zoglin.java` 与 `HoglinBase.java`。
+/// 支持：40 HP / 0.3 移速 / 0.6 击退抗性 / 火焰免疫 / 亡灵治疗倒置、
+/// 主动敌视除其他 `Zoglin` 与 `Creeper` 外的全部存活生物、成年挑飞近战（6.0 伤害）与幼体（0.5 伤害）`IsBaby` 同步持久化。
+class Zoglin final : public Monster {
+public:
+  static constexpr std::uint8_t kDataBabyId = 16;
+  static constexpr int kAttackInterval = 40;
+  static constexpr int kBabyAttackInterval = 15;
+  static constexpr int kAttackDuration = 200;
+
+  explicit Zoglin(std::string_view typeId = "minecraft:zoglin");
+  ~Zoglin() override = default;
+
+  Brain &brain() noexcept { return brain_; }
+  const Brain &brain() const noexcept { return brain_; }
+
+  bool isAdult() const noexcept { return !isBaby(); }
+  int getAttackAnimationRemainingTicks() const noexcept {
+    return attackAnimationRemainingTicks_;
+  }
+  bool isInvertedHealAndHarm() const override { return true; }
+  bool canBeLeashed() const noexcept { return true; }
+  bool removeWhenFarAway(double distSqr) const override {
+    (void)distSqr;
+    return false;
+  }
+
+  void setBaby(bool baby) override;
+  void aiStep(World &world) override;
+  void customServerAiStep(World &world) override;
+  bool doHurtTarget(World &world, Entity &target) override;
+  bool hurtServer(World &world, const DamageSource &source,
+                  float damage) override;
+
+  using Monster::finalizeSpawn;
+  SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
+                               EntitySpawnReason reason) override;
+  SpawnGroupData finalizeSpawn(Random &random, float specialMultiplier,
+                               SpawnGroupData groupData,
+                               EntitySpawnReason reason) override;
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  void registerGoals() override {}
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+private:
+  void initBrain();
+
+  Brain brain_;
   int attackAnimationRemainingTicks_ = 0;
 };
 

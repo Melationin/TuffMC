@@ -891,7 +891,26 @@ void Hoglin::customServerAiStep(World &world) {
   if (isConverting(world)) {
     ++timeInOverworld_;
     if (timeInOverworld_ > kConversionTime) {
-      // TODO: convert to Zoglin once Zoglin subclass is supported
+      auto zoglin = std::make_shared<Zoglin>("minecraft:zoglin");
+      snapToMob(*zoglin, position.x, position.y, position.z, yaw);
+      zoglin->pitch = pitch;
+      zoglin->oldPitch = oldPitch;
+      zoglin->yBodyRot = yBodyRot;
+      zoglin->yBodyRotO = yBodyRotO;
+      zoglin->setBaby(isBaby());
+      zoglin->setNoAi(isNoAi());
+      zoglin->setLeftHanded(isLeftHanded());
+      zoglin->persistenceRequired = persistenceRequired;
+      if (customName().has_value()) {
+        zoglin->setCustomName(customName());
+        zoglin->setCustomNameVisible(isCustomNameVisible());
+      }
+      zoglin->addEffect(MobEffectInstance(MobEffectId::Nausea, 200, 0));
+      world.playEntitySound("minecraft:entity.hoglin.converted_to_zombified",
+                            SoundSource::Hostile, *this, 1.0f, 1.0f);
+      world.addEntity(std::move(zoglin));
+      discard();
+      return;
     }
   } else {
     timeInOverworld_ = 0;
@@ -980,6 +999,478 @@ void Hoglin::readAdditionalSaveData(const nbt::Tag &compound) {
     cannotBeHunted_ = (*hunt != 0);
   }
   Animal::readAdditionalSaveData(compound);
+}
+
+// ===========================================================================
+// Zoglin (Zoglin.java + HoglinBase.java)
+// ===========================================================================
+
+namespace {
+
+std::shared_ptr<LivingEntity> getZoglinMemoryLiving(const Brain &brain,
+                                                    MemoryModuleType type) {
+  const auto opt = brain.getMemoryAs<std::weak_ptr<Entity>>(type);
+  if (!opt.has_value())
+    return nullptr;
+  auto locked = opt->lock();
+  if (!locked || locked->isRemoved() || !locked->isLiving())
+    return nullptr;
+  return std::dynamic_pointer_cast<LivingEntity>(locked);
+}
+
+bool isZoglinAttackable(const Zoglin &self, const LivingEntity &target) {
+  if (!target.isAlive() || target.isRemoved())
+    return false;
+  if (target.typeName() == "minecraft:zoglin" ||
+      target.typeName() == "minecraft:creeper") {
+    return false;
+  }
+  if (target.isPlayer()) {
+    const auto *p = static_cast<const ServerPlayer *>(&target);
+    if (p->creative || p->spectator)
+      return false;
+  }
+  const double follow = self.attributeValue(AttributeId::FollowRange);
+  return self.distanceToSqr(target) <= follow * follow;
+}
+
+class ZoglinLivingSensor final : public Sensor {
+public:
+  explicit ZoglinLivingSensor(int scanRate = 20) : Sensor(scanRate) {}
+
+  std::vector<MemoryModuleType> requiredMemories() const override {
+    return {MemoryModuleType::NearestLivingEntities,
+            MemoryModuleType::NearestVisibleLivingEntities};
+  }
+
+  void doTick(World &world, LivingEntity &body) override {
+    if (!brain_)
+      return;
+    const double range = body.attributeValue(AttributeId::FollowRange);
+    const Aabb box = body.boundingBox().inflate(range, range, range);
+    std::vector<Entity *> nearby = world.entitiesIn(box);
+    std::vector<std::shared_ptr<LivingEntity>> list;
+    list.reserve(nearby.size());
+    for (Entity *e : nearby) {
+      if (!e || e == &body || !e->isLiving() || !e->isAlive())
+        continue;
+      if (auto le = std::dynamic_pointer_cast<LivingEntity>(
+              e->weak_from_this().lock())) {
+        list.push_back(std::move(le));
+      }
+    }
+    std::sort(list.begin(), list.end(),
+              [&body](const std::shared_ptr<LivingEntity> &a,
+                      const std::shared_ptr<LivingEntity> &b) {
+                return body.distanceToSqr(*a) < body.distanceToSqr(*b);
+              });
+    std::vector<std::weak_ptr<Entity>> weak;
+    weak.reserve(list.size());
+    for (const auto &le : list)
+      weak.emplace_back(le);
+    brain_->setMemory(MemoryModuleType::NearestLivingEntities, weak);
+    brain_->setMemory(MemoryModuleType::NearestVisibleLivingEntities,
+                      std::make_shared<NearestVisibleLivingEntities>(weak));
+  }
+};
+
+class ZoglinLookAtTargetSink final : public Behavior {
+public:
+  ZoglinLookAtTargetSink() : Behavior({}, 45, 90) {}
+
+protected:
+  bool checkExtraStartConditions(World &, LivingEntity &) override {
+    return brain_ && brain_->hasMemoryValue(MemoryModuleType::LookTarget);
+  }
+  bool canStillUse(World &, LivingEntity &, std::int64_t) override {
+    return brain_ && brain_->hasMemoryValue(MemoryModuleType::LookTarget);
+  }
+  void tick(World &, LivingEntity &body, std::int64_t) override {
+    auto *mob = dynamic_cast<Mob *>(&body);
+    if (!mob || !brain_)
+      return;
+    if (auto target =
+            getZoglinMemoryLiving(*brain_, MemoryModuleType::LookTarget)) {
+      mob->lookControl().setLookAt(*target, 30.0f, 30.0f);
+    } else if (const auto p =
+                   brain_->getMemoryAs<Pos>(MemoryModuleType::LookTarget)) {
+      mob->lookControl().setLookAt(p->x + 0.5, p->y + 0.5, p->z + 0.5, 30.0f,
+                                   30.0f);
+    }
+  }
+};
+
+class ZoglinMoveToTargetSink final : public Behavior {
+public:
+  ZoglinMoveToTargetSink()
+      : Behavior({{MemoryModuleType::WalkTarget, MemoryStatus::ValuePresent}},
+                 150, 250) {}
+
+protected:
+  bool canStillUse(World &, LivingEntity &, std::int64_t) override {
+    return brain_ && brain_->hasMemoryValue(MemoryModuleType::WalkTarget);
+  }
+  void start(World &world, LivingEntity &body, std::int64_t) override {
+    repath(world, body);
+  }
+  void tick(World &world, LivingEntity &body, std::int64_t) override {
+    auto *mob = dynamic_cast<Mob *>(&body);
+    if (!mob || !brain_)
+      return;
+    const auto wt = resolve();
+    if (!wt) {
+      brain_->eraseMemory(MemoryModuleType::WalkTarget);
+      return;
+    }
+    if ((mob->position - *wt).lengthSqr() <= 1.0) {
+      mob->navigation().stop();
+      brain_->eraseMemory(MemoryModuleType::WalkTarget);
+      return;
+    }
+    if (mob->navigation().isDone())
+      repath(world, body);
+  }
+  void stop(World &, LivingEntity &body, std::int64_t) override {
+    if (auto *mob = dynamic_cast<Mob *>(&body))
+      mob->navigation().stop();
+    if (brain_)
+      brain_->eraseMemory(MemoryModuleType::WalkTarget);
+  }
+
+private:
+  std::optional<Vec3> resolve() const {
+    if (!brain_)
+      return std::nullopt;
+    if (const auto v = brain_->getMemoryAs<Vec3>(MemoryModuleType::WalkTarget))
+      return v;
+    if (const auto p = brain_->getMemoryAs<Pos>(MemoryModuleType::WalkTarget))
+      return Vec3{p->x + 0.5, static_cast<double>(p->y), p->z + 0.5};
+    return std::nullopt;
+  }
+  void repath(World &world, LivingEntity &body) {
+    auto *mob = dynamic_cast<Mob *>(&body);
+    const auto wt = resolve();
+    if (!mob || !wt || !brain_)
+      return;
+    const double speed = brain_->isActive(Activity::Fight) ? 1.0 : 0.4;
+    if (!mob->navigation().moveTo(world, wt->x, wt->y, wt->z, speed))
+      mob->moveControl().setWantedPosition(wt->x, wt->y, wt->z, speed);
+  }
+};
+
+class ZoglinStartAttackingBehavior final : public Behavior {
+public:
+  ZoglinStartAttackingBehavior()
+      : Behavior({{MemoryModuleType::AttackTarget, MemoryStatus::ValueAbsent}},
+                 0, 0) {}
+
+protected:
+  bool checkExtraStartConditions(World &world, LivingEntity &body) override {
+    auto *zoglin = dynamic_cast<Zoglin *>(&body);
+    if (!zoglin || !brain_ || !brain_->isActive(Activity::Idle))
+      return false;
+    const auto vis = brain_->nearestVisibleLivingEntities();
+    if (!vis)
+      return false;
+    auto found = vis->findClosest(world, body, [zoglin](const Entity &e) {
+      if (!e.isLiving())
+        return false;
+      return isZoglinAttackable(*zoglin, static_cast<const LivingEntity &>(e));
+    });
+    if (!found)
+      return false;
+    pending_ = std::dynamic_pointer_cast<LivingEntity>(found);
+    return !pending_.expired();
+  }
+
+  void start(World &, LivingEntity &, std::int64_t) override {
+    if (auto sp = pending_.lock(); sp && brain_) {
+      brain_->setMemoryWithExpiry(MemoryModuleType::AttackTarget,
+                                  std::weak_ptr<Entity>(sp),
+                                  Zoglin::kAttackDuration);
+    }
+    pending_.reset();
+  }
+
+private:
+  std::weak_ptr<LivingEntity> pending_;
+};
+
+class ZoglinRandomStrollBehavior final : public Behavior {
+public:
+  ZoglinRandomStrollBehavior()
+      : Behavior({{MemoryModuleType::WalkTarget, MemoryStatus::ValueAbsent}},
+                 0, 0) {}
+
+protected:
+  bool checkExtraStartConditions(World &world, LivingEntity &) override {
+    return brain_ && brain_->isActive(Activity::Idle) &&
+           world.random.nextInt(120) == 0;
+  }
+  void start(World &world, LivingEntity &body, std::int64_t) override {
+    auto *mob = dynamic_cast<PathfinderMob *>(&body);
+    if (!mob || !brain_)
+      return;
+    if (auto pos = LandRandomPos::getPos(world, *mob, 10, 7))
+      brain_->setMemory(MemoryModuleType::WalkTarget, *pos);
+  }
+};
+
+class ZoglinSetWalkToTargetBehavior final : public Behavior {
+public:
+  ZoglinSetWalkToTargetBehavior()
+      : Behavior({{MemoryModuleType::AttackTarget, MemoryStatus::ValuePresent}},
+                 0, 0) {}
+
+protected:
+  bool checkExtraStartConditions(World &, LivingEntity &) override {
+    return brain_ && brain_->isActive(Activity::Fight);
+  }
+  void start(World &, LivingEntity &body, std::int64_t) override {
+    auto *mob = dynamic_cast<Mob *>(&body);
+    if (!mob || !brain_)
+      return;
+    auto target =
+        getZoglinMemoryLiving(*brain_, MemoryModuleType::AttackTarget);
+    if (!target)
+      return;
+    if (mob->isWithinMeleeAttackRange(*target)) {
+      brain_->eraseMemory(MemoryModuleType::WalkTarget);
+    } else {
+      brain_->setMemory(MemoryModuleType::WalkTarget, target->position);
+    }
+  }
+};
+
+class ZoglinMeleeAttackBehavior final : public Behavior {
+public:
+  ZoglinMeleeAttackBehavior()
+      : Behavior({{MemoryModuleType::AttackTarget, MemoryStatus::ValuePresent},
+                  {MemoryModuleType::AttackCoolingDown,
+                   MemoryStatus::ValueAbsent}},
+                 0, 0) {}
+
+protected:
+  bool checkExtraStartConditions(World &, LivingEntity &body) override {
+    auto *mob = dynamic_cast<Mob *>(&body);
+    if (!mob || !brain_ || !brain_->isActive(Activity::Fight))
+      return false;
+    auto target =
+        getZoglinMemoryLiving(*brain_, MemoryModuleType::AttackTarget);
+    return target && mob->isWithinMeleeAttackRange(*target);
+  }
+  void start(World &world, LivingEntity &body, std::int64_t) override {
+    auto *mob = dynamic_cast<Mob *>(&body);
+    if (!mob || !brain_)
+      return;
+    auto target =
+        getZoglinMemoryLiving(*brain_, MemoryModuleType::AttackTarget);
+    if (!target)
+      return;
+    brain_->setMemory(MemoryModuleType::LookTarget,
+                      std::weak_ptr<Entity>(target));
+    mob->lookControl().setLookAt(*target, 30.0f, 30.0f);
+    mob->doHurtTarget(world, *target);
+    const int cooldown = mob->isBaby() ? Zoglin::kBabyAttackInterval
+                                       : Zoglin::kAttackInterval;
+    brain_->setMemoryWithExpiry(MemoryModuleType::AttackCoolingDown, true,
+                                cooldown);
+  }
+};
+
+class ZoglinStopAttackingBehavior final : public Behavior {
+public:
+  ZoglinStopAttackingBehavior()
+      : Behavior({{MemoryModuleType::AttackTarget, MemoryStatus::ValuePresent}},
+                 0, 0) {}
+
+protected:
+  bool checkExtraStartConditions(World &, LivingEntity &body) override {
+    auto *zoglin = dynamic_cast<Zoglin *>(&body);
+    if (!zoglin || !brain_ || !brain_->isActive(Activity::Fight))
+      return false;
+    auto target =
+        getZoglinMemoryLiving(*brain_, MemoryModuleType::AttackTarget);
+    return !target || !isZoglinAttackable(*zoglin, *target);
+  }
+  void start(World &, LivingEntity &body, std::int64_t) override {
+    if (brain_)
+      brain_->eraseMemory(MemoryModuleType::AttackTarget);
+    if (auto *mob = dynamic_cast<Mob *>(&body))
+      mob->setTarget(nullptr);
+  }
+};
+
+} // namespace
+
+Zoglin::Zoglin(std::string_view typeId) : Monster(typeId) {
+  entityData_.define(kDataBabyId, EntityDataSerializer::Boolean, false);
+  attributes_.ensure(AttributeId::KnockbackResistance).setBaseValue(0.6);
+  attributes_.ensure(AttributeId::AttackKnockback).setBaseValue(1.0);
+  initBrain();
+}
+
+void Zoglin::initBrain() {
+  brain_.registerMemory(MemoryModuleType::NearestLivingEntities);
+  brain_.registerMemory(MemoryModuleType::NearestVisibleLivingEntities);
+  brain_.registerMemory(MemoryModuleType::AttackTarget);
+  brain_.registerMemory(MemoryModuleType::AttackCoolingDown);
+  brain_.registerMemory(MemoryModuleType::WalkTarget);
+  brain_.registerMemory(MemoryModuleType::LookTarget);
+
+  brain_.addSensor(std::make_unique<ZoglinLivingSensor>(20));
+
+  std::vector<std::pair<int, std::unique_ptr<Behavior>>> core;
+  core.emplace_back(0, std::make_unique<ZoglinLookAtTargetSink>());
+  core.emplace_back(0, std::make_unique<ZoglinMoveToTargetSink>());
+  brain_.addActivity(Activity::Core, std::move(core));
+
+  std::vector<std::pair<int, std::unique_ptr<Behavior>>> idle;
+  idle.emplace_back(0, std::make_unique<ZoglinStartAttackingBehavior>());
+  idle.emplace_back(2, std::make_unique<ZoglinRandomStrollBehavior>());
+  brain_.addActivity(Activity::Idle, std::move(idle));
+
+  std::vector<std::pair<int, std::unique_ptr<Behavior>>> fight;
+  fight.emplace_back(0, std::make_unique<ZoglinSetWalkToTargetBehavior>());
+  fight.emplace_back(1, std::make_unique<ZoglinMeleeAttackBehavior>());
+  fight.emplace_back(2, std::make_unique<ZoglinStopAttackingBehavior>());
+  brain_.addActivity(
+      Activity::Fight, std::move(fight),
+      {{MemoryModuleType::AttackTarget, MemoryStatus::ValuePresent}});
+
+  brain_.setCoreActivities({Activity::Core});
+  brain_.setDefaultActivity(Activity::Idle);
+  brain_.useDefaultActivity();
+}
+
+void Zoglin::setBaby(bool baby) {
+  const bool wasBaby = isBaby();
+  age = baby ? kBabyStartAge : 0;
+  entityData_.set(kDataBabyId, baby);
+  attributes_.ensure(AttributeId::AttackDamage)
+      .setBaseValue(baby ? 0.5 : 6.0);
+  if (wasBaby != baby)
+    refreshDimensions();
+}
+
+void Zoglin::aiStep(World &world) {
+  if (attackAnimationRemainingTicks_ > 0)
+    --attackAnimationRemainingTicks_;
+  Monster::aiStep(world);
+}
+
+void Zoglin::customServerAiStep(World &world) {
+  brain_.tick(world, *this);
+  const std::optional<Activity> oldAct = brain_.getActiveNonCoreActivity();
+  static constexpr std::array<Activity, 2> kActivities{Activity::Fight,
+                                                       Activity::Idle};
+  brain_.setActiveActivityToFirstValid(kActivities);
+  const std::optional<Activity> newAct = brain_.getActiveNonCoreActivity();
+  if (newAct == Activity::Fight && oldAct != Activity::Fight) {
+    world.playEntitySound("minecraft:entity.zoglin.angry", SoundSource::Hostile,
+                          *this, 1.0f, 1.0f);
+  }
+  setAggressive(brain_.hasMemoryValue(MemoryModuleType::AttackTarget));
+  if (auto target =
+          getZoglinMemoryLiving(brain_, MemoryModuleType::AttackTarget)) {
+    setTarget(target);
+  } else {
+    setTarget(nullptr);
+  }
+}
+
+bool Zoglin::doHurtTarget(World &world, Entity &target) {
+  auto *living = dynamic_cast<LivingEntity *>(&target);
+  if (!living)
+    return false;
+  attackAnimationRemainingTicks_ = 10;
+  world.broadcastEntityEvent(*this, 4);
+  world.playEntitySound("minecraft:entity.zoglin.attack", SoundSource::Hostile,
+                        *this, 1.0f, 1.0f);
+
+  const float attackDamage =
+      static_cast<float>(attributeValue(AttributeId::AttackDamage));
+  const float actualDamage =
+      (!isBaby() && static_cast<int>(attackDamage) > 0)
+          ? (attackDamage / 2.0f +
+             static_cast<float>(
+                 world.random.nextInt(static_cast<int>(attackDamage))))
+          : attackDamage;
+  const DamageSource src =
+      DamageSource::fromKind(DamageKind::MobAttack, this, this);
+  const bool wasHurt = living->hurtServer(world, src, actualDamage);
+  if (wasHurt && !isBaby()) {
+    const double kbPower = attributeValue(AttributeId::AttackKnockback);
+    const double kbResist =
+        living->attributeValue(AttributeId::KnockbackResistance);
+    const double effectiveKb = kbPower - kbResist;
+    if (effectiveKb > 0.0) {
+      Vec3 horiz{living->position.x - position.x, 0.0,
+                 living->position.z - position.z};
+      if (horiz.lengthSqr() < 1.0e-7)
+        horiz = Vec3{1.0, 0.0, 0.0};
+      const double horizScale =
+          effectiveKb * (world.random.nextFloat() * 0.5 + 0.2);
+      const Vec3 pushVec = horiz.normalize() * horizScale;
+      const double vert = effectiveKb * world.random.nextFloat() * 0.5;
+      living->push(pushVec.x, vert, pushVec.z);
+      living->hurtMarked = true;
+    }
+  }
+  return wasHurt;
+}
+
+bool Zoglin::hurtServer(World &world, const DamageSource &source,
+                        float damage) {
+  const bool wasHurt = Monster::hurtServer(world, source, damage);
+  if (wasHurt && source.causingEntity && source.causingEntity->isLiving()) {
+    auto *attacker = static_cast<LivingEntity *>(source.causingEntity);
+    if (isZoglinAttackable(*this, *attacker)) {
+      if (auto sp = std::dynamic_pointer_cast<LivingEntity>(
+              attacker->weak_from_this().lock())) {
+        brain_.setMemoryWithExpiry(MemoryModuleType::AttackTarget,
+                                    std::weak_ptr<Entity>(sp),
+                                    kAttackDuration);
+        brain_.eraseMemory(MemoryModuleType::CantReachWalkTargetSince);
+      }
+    }
+  }
+  return wasHurt;
+}
+
+SpawnGroupData Zoglin::finalizeSpawn(World &world, SpawnGroupData groupData,
+                                     EntitySpawnReason reason) {
+  return Monster::finalizeSpawn(world, groupData, reason);
+}
+
+SpawnGroupData Zoglin::finalizeSpawn(Random &random, float specialMultiplier,
+                                     SpawnGroupData groupData,
+                                     EntitySpawnReason reason) {
+  if (random.nextFloat() < 0.2f)
+    setBaby(true);
+  return Monster::finalizeSpawn(random, specialMultiplier, groupData, reason);
+}
+
+void Zoglin::syncDataFields() {
+  Monster::syncDataFields();
+  entityData_.set(kDataBabyId, isBaby());
+}
+
+void Zoglin::addAdditionalSaveData(nbt::Tag &compound) const {
+  Monster::addAdditionalSaveData(compound);
+  if (isBaby())
+    entity_nbt::addTag(compound, "IsBaby", entity_nbt::intTag(1, 1));
+}
+
+void Zoglin::readAdditionalSaveData(const nbt::Tag &compound) {
+  Monster::readAdditionalSaveData(compound);
+  if (const auto baby = entity_nbt::integerField(compound, "IsBaby")) {
+    setBaby(*baby != 0);
+  }
+}
+
+bool Zoglin::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "IsBaby" || Monster::isAllowedAdditionalSaveField(name);
 }
 
 } // namespace tuff

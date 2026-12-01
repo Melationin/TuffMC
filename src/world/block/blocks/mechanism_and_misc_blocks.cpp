@@ -167,6 +167,103 @@ void carvedPumpkinOnPlace(World &world, Pos p, const BlockState &state,
   // TODO: CopperGolem pattern once CopperGolem entity is implemented.
 }
 
+bool isWitherSkullState(const BlockState &state) noexcept {
+  return state.is(Blocks::WITHER_SKELETON_SKULL) ||
+         state.is(Blocks::WITHER_SKELETON_WALL_SKULL);
+}
+
+bool isWitherBaseState(const World &world, const BlockState &state) {
+  return world.hasBlockTag(state, "minecraft:wither_summon_base_blocks")
+      .value_or(false);
+}
+
+void witherSkullOnPlace(World &world, Pos p, const BlockState &state,
+                        const BlockState &oldState, bool) {
+  if (oldState.sameBlock(state))
+    return;
+  if (!isWitherSkullState(state) || p.y < world.minY() ||
+      world.difficulty == Difficulty::Peaceful) {
+    return;
+  }
+
+  // Match WitherSkullBlock.java 3x3 T-shape pattern along X or Z axis:
+  // row 0 (top):    ^ ^ ^  (centerPos + {-1, 0, +1} * axis)
+  // row 1 (middle): # # #  (at y - 1)
+  // row 2 (bottom): ~ # ~  (at y - 2)
+  constexpr std::array<Direction, 2> kAxes{Direction::East, Direction::South};
+  for (Direction axis : kAxes) {
+    const int dx = axis == Direction::East ? 1 : 0;
+    const int dz = axis == Direction::South ? 1 : 0;
+    for (int centerOffset : {-1, 0, 1}) {
+      const Pos topCenter{p.x + dx * centerOffset, p.y,
+                          p.z + dz * centerOffset};
+      const Pos topLeft{topCenter.x - dx, topCenter.y, topCenter.z - dz};
+      const Pos topRight{topCenter.x + dx, topCenter.y, topCenter.z + dz};
+      const Pos midCenter = topCenter.relative(Direction::Down);
+      const Pos midLeft{midCenter.x - dx, midCenter.y, midCenter.z - dz};
+      const Pos midRight{midCenter.x + dx, midCenter.y, midCenter.z + dz};
+      const Pos botCenter = midCenter.relative(Direction::Down);
+      const Pos botLeft{botCenter.x - dx, botCenter.y, botCenter.z - dz};
+      const Pos botRight{botCenter.x + dx, botCenter.y, botCenter.z + dz};
+
+      const std::array<Pos, 9> allPos{topLeft, topCenter, topRight,
+                                      midLeft, midCenter, midRight,
+                                      botLeft, botCenter, botRight};
+      bool allLoaded = true;
+      for (const Pos &cp : allPos) {
+        if (!world.isLoaded(cp)) {
+          allLoaded = false;
+          break;
+        }
+      }
+      if (!allLoaded)
+        continue;
+
+      if (!isWitherSkullState(world.getBlock(topLeft)) ||
+          !isWitherSkullState(world.getBlock(topCenter)) ||
+          !isWitherSkullState(world.getBlock(topRight)) ||
+          !isWitherBaseState(world, world.getBlock(midLeft)) ||
+          !isWitherBaseState(world, world.getBlock(midCenter)) ||
+          !isWitherBaseState(world, world.getBlock(midRight)) ||
+          !isAirState(world.getBlock(botLeft)) ||
+          !isWitherBaseState(world, world.getBlock(botCenter)) ||
+          !isAirState(world.getBlock(botRight))) {
+        continue;
+      }
+
+      auto entity = createEntityById(
+          world, "minecraft:wither",
+          {static_cast<double>(botCenter.x) + 0.5,
+           static_cast<double>(botCenter.y) + 0.55,
+           static_cast<double>(botCenter.z) + 0.5});
+      auto wither = std::dynamic_pointer_cast<WitherBoss>(entity);
+      if (!wither)
+        return;
+
+      for (const Pos &clearPos : {topLeft, topCenter, topRight, midLeft,
+                                  midCenter, midRight, botCenter}) {
+        world.setBlock(clearPos, airState(), 2);
+      }
+
+      const float spawnYaw = (axis == Direction::East) ? 0.0f : 90.0f;
+      wither->yaw = spawnYaw;
+      wither->oldYaw = spawnYaw;
+      wither->yBodyRot = spawnYaw;
+      wither->yBodyRotO = spawnYaw;
+      wither->setYHeadRot(spawnYaw);
+      wither->yHeadRotO = spawnYaw;
+      wither->makeInvulnerable();
+      wither->finalizeSpawn(world, SpawnGroupData{},
+                            EntitySpawnReason::Triggered);
+      world.addEntity(std::move(wither));
+      for (const Pos &updatePos : allPos) {
+        world.updateNeighborsAt(updatePos, airState().block());
+      }
+      return;
+    }
+  }
+}
+
 // ---- affectNeighborsAfterRemoval ----
 void pistonHeadAffectRemoval(World &world, Pos p, const BlockState &state,
                              bool) {
@@ -773,6 +870,10 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
       [](Block &, BlockBehaviours &beh) {
         beh.onPlace = &carvedPumpkinOnPlace;
       };
+  static constexpr BlockBehavioursBinderFn kBindWitherSkull =
+      [](Block &, BlockBehaviours &beh) {
+        beh.onPlace = &witherSkullOnPlace;
+      };
 
   static constexpr auto kEntries = std::to_array<BlockBehavioursEntry>({
       {&Blocks::OBSERVER,
@@ -906,6 +1007,8 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
        }},
       {&Blocks::CARVED_PUMPKIN, kBindPumpkin},
       {&Blocks::JACK_O_LANTERN, kBindPumpkin},
+      {&Blocks::WITHER_SKELETON_SKULL, kBindWitherSkull},
+      {&Blocks::WITHER_SKELETON_WALL_SKULL, kBindWitherSkull},
       {&Blocks::TRIPWIRE_HOOK,
        [](Block &, BlockBehaviours &beh) {
          beh.tick = &tripWireHookTick;

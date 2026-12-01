@@ -39,6 +39,7 @@ struct DamageSource {
   bool bypassesInvulnerability = false;
   bool bypassesEffects = false;
   bool bypassesResistance = false;
+  bool bypassesEnchantments = false;
   bool bypassesCooldown = false;
   bool noKnockback = false;
   bool noImpact = false;
@@ -115,7 +116,7 @@ public:
     return attributes_.getValue(id);
   }
 
-  bool addEffect(MobEffectInstance instance, Entity *source = nullptr);
+  virtual bool addEffect(MobEffectInstance instance, Entity *source = nullptr);
   virtual bool canBeAffected(MobEffectId id) const {
     if (id == MobEffectId::Infested && typeName() == "minecraft:silverfish")
       return false;
@@ -208,7 +209,8 @@ public:
   virtual bool isSensitiveToWater() const { return false; }
   // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool canBreatheUnderwater() const { return false; }
-  bool isInvertedHealAndHarm() const { return false; }
+  virtual bool isInvertedHealAndHarm() const { return false; }
+  virtual float getSecondsToDisableBlocking() const { return 0.0f; }
   virtual float getWaterSlowDown() const { return 0.8f; }
   virtual double getFluidJumpThreshold() const {
     return static_cast<double>(eyeHeight_) < 0.4 ? 0.0 : 0.4;

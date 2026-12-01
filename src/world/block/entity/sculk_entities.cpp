@@ -745,27 +745,6 @@ bool sculkShriekerCanRespond(const World &world, const BlockState &state) {
          world.difficulty != Difficulty::Peaceful;
 }
 
-void applyDarknessAround(World &world, Vec3 center, int radius) {
-  const double radiusSq =
-      static_cast<double>(radius) * static_cast<double>(radius);
-  const MobEffectInstance darkness(MobEffectId::Darkness, 260, 0, false, false);
-
-  world.playerGrid().forEachNonSpectatorPlayer([&](Entity &e) {
-    auto *player = dynamic_cast<ServerPlayer *>(&e);
-    if (!player || player->creative || player->spectator || !player->isAlive())
-      return true;
-    if ((player->position - center).lengthSqr() >= radiusSq)
-      return true;
-    const MobEffectInstance *existing =
-        player->getEffect(MobEffectId::Darkness);
-    if (!existing || existing->amplifier < darkness.amplifier ||
-        (!existing->isInfiniteDuration() && existing->duration <= 199)) {
-      player->addEffect(darkness);
-    }
-    return true;
-  });
-}
-
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1070,31 +1049,81 @@ void SculkShriekerBlockEntity::tryRespond(World &world) {
   tryRespond(world, world.getBlock(pos));
 }
 
+bool trySummonWarden(World &world, Pos start) {
+  static constexpr int kSpawnAttempts = 20;
+  static constexpr int kSpawnRangeXZ = 5;
+  static constexpr int kSpawnRangeY = 6;
+  for (int attempt = 0; attempt < kSpawnAttempts; ++attempt) {
+    const int dx = world.random.nextInt(kSpawnRangeXZ * 2 + 1) - kSpawnRangeXZ;
+    const int dz = world.random.nextInt(kSpawnRangeXZ * 2 + 1) - kSpawnRangeXZ;
+    Pos searchPos{start.x + dx, start.y + kSpawnRangeY, start.z + dz};
+    Pos abovePos = searchPos;
+    BlockState aboveState = world.getBlock(abovePos);
+    bool foundFloor = false;
+    for (int y = kSpawnRangeY; y >= -kSpawnRangeY; --y) {
+      --searchPos.y;
+      abovePos = searchPos.relative(Direction::Up);
+      const BlockState currentState = world.getBlock(searchPos);
+      if (collisionShape(world, abovePos, aboveState).empty() &&
+          faceSturdy(world, searchPos, currentState, Direction::Up)) {
+        searchPos = abovePos;
+        foundFloor = true;
+        break;
+      }
+      aboveState = currentState;
+    }
+    if (!foundFloor)
+      continue;
+
+    auto warden = std::make_shared<Warden>();
+    warden->setPos(static_cast<double>(searchPos.x) + 0.5,
+                   static_cast<double>(searchPos.y),
+                   static_cast<double>(searchPos.z) + 0.5);
+    warden->yaw = world.random.nextFloat() * 360.0f;
+    warden->oldYaw = warden->yaw;
+    warden->yHeadRot = warden->yaw;
+    warden->yHeadRotO = warden->yaw;
+    warden->yBodyRot = warden->yaw;
+    warden->yBodyRotO = warden->yaw;
+    if (warden->checkSpawnRules(world, EntitySpawnReason::Triggered) &&
+        warden->checkSpawnObstruction(world)) {
+      warden->finalizeSpawn(world, SpawnGroupData{},
+                            EntitySpawnReason::Triggered);
+      world.addEntity(warden);
+      world.playEntitySound("minecraft:entity.warden.ambient",
+                            SoundSource::Hostile, *warden, 4.0f, 1.0f);
+      return true;
+    }
+    warden->discard();
+  }
+  return false;
+}
+
 void SculkShriekerBlockEntity::tryRespond(World &world,
                                           const BlockState &state) {
   if (sculkShriekerCanRespond(world, state) && warningLevel > 0) {
-    if (warningLevel >= 4) {
-      // TODO: spawn EntityType::Warden (20 attempts in +-5 XZ, +-6 Y) once Warden entity exists.
+    const bool spawned = warningLevel >= 4 && trySummonWarden(world, pos);
+    if (!spawned) {
+      static constexpr std::array<std::string_view, 4> kReplySounds{
+          "minecraft:entity.warden.nearby_close",
+          "minecraft:entity.warden.nearby_closer",
+          "minecraft:entity.warden.nearby_closest",
+          "minecraft:entity.warden.listening_angry",
+      };
+      const std::size_t idx =
+          static_cast<std::size_t>(std::clamp(warningLevel, 1, 4) - 1);
+      const std::uint64_t h = sculkEffectHash(pos, world.gameTime(), warningLevel);
+      const int dx = static_cast<int>(h % 21) - 10;
+      const int dy = static_cast<int>((h >> 8) % 21) - 10;
+      const int dz = static_cast<int>((h >> 16) % 21) - 10;
+      world.playSound(kReplySounds[idx], SoundSource::Hostile,
+                      Vec3{static_cast<double>(pos.x + dx),
+                           static_cast<double>(pos.y + dy),
+                           static_cast<double>(pos.z + dz)},
+                      5.0f, 1.0f);
     }
-    static constexpr std::array<std::string_view, 4> kReplySounds{
-        "minecraft:entity.warden.nearby_close",
-        "minecraft:entity.warden.nearby_closer",
-        "minecraft:entity.warden.nearby_closest",
-        "minecraft:entity.warden.listening_angry",
-    };
-    const std::size_t idx =
-        static_cast<std::size_t>(std::clamp(warningLevel, 1, 4) - 1);
-    const std::uint64_t h = sculkEffectHash(pos, world.gameTime(), warningLevel);
-    const int dx = static_cast<int>(h % 21) - 10;
-    const int dy = static_cast<int>((h >> 8) % 21) - 10;
-    const int dz = static_cast<int>((h >> 16) % 21) - 10;
-    world.playSound(kReplySounds[idx], SoundSource::Hostile,
-                    Vec3{static_cast<double>(pos.x + dx),
-                         static_cast<double>(pos.y + dy),
-                         static_cast<double>(pos.z + dz)},
-                    5.0f, 1.0f);
-    applyDarknessAround(world, Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5},
-                        kDarknessRadius);
+    Warden::applyDarknessAround(world, Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5},
+                                nullptr, kDarknessRadius);
   }
 }
 

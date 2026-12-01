@@ -922,6 +922,8 @@ SpawnPlacements::SpawnPlacements() {
             checkAnyLightMonsterSpawnRules);
   addCached("minecraft:bogged", ground, checkMonsterSpawnRulesImpl,
             checkMonsterSpawnRules);
+  addCached("minecraft:breeze", ground, checkAnyLightMonsterSpawnRulesImpl,
+            checkAnyLightMonsterSpawnRules);
   add("minecraft:camel", ground,
       [](const EntityType &, World &w, const worldgen::WorldgenRegistries *,
          EntitySpawnReason s, Pos p, Random &) {
@@ -954,6 +956,8 @@ SpawnPlacements::SpawnPlacements() {
             SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
   addCached("minecraft:drowned", water, ruleDrowned,
             uncachedRuleThunk<ruleDrowned>);
+  addCached("minecraft:elder_guardian", water, ruleGuardian,
+            uncachedRuleThunk<ruleGuardian>);
   addCached("minecraft:enderman", ground, checkMonsterSpawnRulesImpl,
             checkMonsterSpawnRules);
   addCached("minecraft:endermite", ground, ruleEndermite,
@@ -1089,7 +1093,11 @@ SpawnPlacements::SpawnPlacements() {
             uncachedRuleThunk<ruleMobFallback>);
   addCached("minecraft:wandering_trader", ground, ruleMobFallback,
             uncachedRuleThunk<ruleMobFallback>);
+  addCached("minecraft:warden", none, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
   addCached("minecraft:witch", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:wither", ground, checkMonsterSpawnRulesImpl,
             checkMonsterSpawnRules);
   addCached("minecraft:wither_skeleton", ground, checkMonsterSpawnRulesImpl,
             checkMonsterSpawnRules);
@@ -1109,6 +1117,43 @@ SpawnPlacements::SpawnPlacements() {
             checkMonsterSpawnRules);
   addCached("minecraft:zombified_piglin", ground, ruleZombifiedPiglin,
             uncachedRuleThunk<ruleZombifiedPiglin>);
+  // Wave 1B
+  addCached("minecraft:creaking", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:giant", ground, checkMonsterSpawnRulesImpl,
+            checkMonsterSpawnRules);
+  addCached("minecraft:silverfish", ground, ruleEndermite,
+            uncachedRuleThunk<ruleEndermite>);
+  addCached("minecraft:zoglin", ground, checkAnyLightMonsterSpawnRulesImpl,
+            checkAnyLightMonsterSpawnRules);
+  // Wave 1C
+  addCached("minecraft:allay", none, ruleMobFallback,
+            uncachedRuleThunk<ruleMobFallback>);
+  addCached("minecraft:bee", none, ruleMobFallback,
+            uncachedRuleThunk<ruleMobFallback>);
+  addCached("minecraft:camel_husk", ground, checkSurfaceMonstersSpawnRulesImpl,
+            checkSurfaceMonstersSpawnRules);
+  addCached("minecraft:happy_ghast", ground, ruleAnimal,
+            uncachedRuleThunk<ruleAnimal>,
+            HeightmapType::MotionBlockingNoLeaves,
+            SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  addCached("minecraft:mule", ground, ruleAnimal, uncachedRuleThunk<ruleAnimal>,
+            HeightmapType::MotionBlockingNoLeaves,
+            SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
+  add("minecraft:skeleton_horse", ground,
+      [](const EntityType &t, World &w, const worldgen::WorldgenRegistries *r,
+         EntitySpawnReason s, Pos p, Random &rng) {
+        if (!isSpawnerReason(s))
+          return ruleAnimal(t, w, r, s, p, rng, nullptr);
+        return entitySpawnReasonIgnoresLightRequirements(s) ||
+               brightEnoughToSpawn(w, s, p);
+      });
+  addCached("minecraft:sniffer", none, ruleMobFallback,
+            uncachedRuleThunk<ruleMobFallback>);
+  addCached("minecraft:tadpole", none, ruleMobFallback,
+            uncachedRuleThunk<ruleMobFallback>);
+  addCached("minecraft:zombie_nautilus", none, ruleMobFallback,
+            uncachedRuleThunk<ruleMobFallback>);
   std::sort(entries_.begin(), entries_.end(),
             [](const SpawnPlacementEntry &a, const SpawnPlacementEntry &b) {
               return a.typeId < b.typeId;

@@ -584,7 +584,8 @@ public:
   // `source` 与 `damageSource` 均可为空；未显式传入 `damageSource` 时按 `Explosion.getDefaultDamageSource` 推导直接/间接来源实体。
   void explode(Entity *source, Vec3 center, float radius, bool fire,
                const DamageSource *damageSource = nullptr);
-  void explodeTriggerBlock(Entity *source, Vec3 center, float radius);
+  void explodeTriggerBlock(Entity *source, Vec3 center, float radius,
+                           float knockbackMultiplier = 1.22f);
   // 仅用于差分测试：关闭爆炸的栈上 2-bit 网格快路径，强制逐格读取区段缓存。
   // 默认 false；开关只影响读取路径，射线消耗的随机数与判定结果必须完全一致。
   bool disableExplosionGrid = false;

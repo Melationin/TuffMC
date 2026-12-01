@@ -142,11 +142,13 @@ constexpr auto kNonMobFactories = std::to_array<EntityFactoryEntry>({
     {"minecraft:lingering_potion", &makePosLessEntity<ThrownLingeringPotion>},
     {"minecraft:area_effect_cloud", &makePosLessEntity<AreaEffectCloud>},
     {"minecraft:wind_charge", &makePosLessEntity<WindCharge>},
+    {"minecraft:breeze_wind_charge", &makePosLessEntity<BreezeWindCharge>},
     {"minecraft:lightning_bolt", &makePosLessEntity<LightningBolt>},
     {"minecraft:fishing_bobber", &makePosLessEntity<FishingHook>},
     {"minecraft:firework_rocket", &makePosLessEntity<FireworkRocketEntity>},
     {"minecraft:small_fireball", &makePosLessEntity<SmallFireball>},
     {"minecraft:fireball", &makePosLessEntity<LargeFireball>},
+    {"minecraft:wither_skull", &makePosLessEntity<WitherSkull>},
     {"minecraft:shulker_bullet", &makePosLessEntity<ShulkerBullet>},
     {"minecraft:item_frame",
      [](World &, std::string_view, Vec3 pos,
@@ -173,15 +175,6 @@ constexpr auto kNonMobFactories = std::to_array<EntityFactoryEntry>({
      [](World &world, std::string_view, Vec3 pos,
         bool) -> std::shared_ptr<Entity> {
        return std::make_shared<ArmorStand>(world, pos);
-     }},
-    {"minecraft:bee",
-     [](World &, std::string_view, Vec3 pos,
-        bool) -> std::shared_ptr<Entity> {
-       auto bee = std::make_shared<Bee>();
-       bee->setPos(pos);
-       bee->oldPosition = pos;
-       bee->ensureAiInitialized();
-       return bee;
      }},
 });
 

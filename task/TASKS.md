@@ -498,3 +498,30 @@
   - 独立 `TUFF_BUILD_VANILLA_SERVER=OFF` 全量构建与 CTest：**95/95 通过**。
   - 全量 CTest（`build/`）：`-j8` **104/104 通过**，`-j4` **104/104 通过**；`protocol_backpressure`、`worldgen_spawn_stage` 及全部新增回归均连续 3 轮全过。
 - 明确没做：跨 region 断电崩溃事务原子性、离线登录与服务器权威移动校验属于报告明确列出的已知边界（未在本轮范围）；未运行 TSan 或真实 26.1 JVM 服务端差分。
+
+---
+
+### 2026-12-02 — 阶段 1：补齐除末影龙与灾厄村民外的 17 种生物（已支持 65 → 82 / 88）
+
+- 范围（按 26.1 Java 源码逐项实现 AI、实体数据、NBT 序列化、刷怪规则与行为测试）：
+  1. **波次 1A（强敌与 Boss，3 种）**：
+     - `minecraft:elder_guardian`（80 HP、60t 激光、反伤、1200t 50 格挖掘疲劳 III、湿海绵掉落）。
+     - `minecraft:wither` + `minecraft:wither_skull` + `WitherSkullBlock` T 形召唤（300 HP、220t `Invul` 蓄力与 7.0 半径爆炸、半血护甲免疫箭矢/风弹、三头追踪与蓝/黑凋灵之首、受击破 3×4×3 方块、下界之星掉落）。
+     - `minecraft:warden` + `SculkShrieker`/`WardenSpawnTracker` 真实生成接线（500 HP、`AngerManagement` 0..150 愤怒与衰减、`VibrationSystem` 监听、`Emerge`/`Dig`/`Roar`/`Fight`/`Investigate`/`Sniff` Brain、`SonicBoom` 穿甲穿盾音爆、黑暗脉冲）。
+  2. **波次 1B（试炼/苍白花园/下界/经典怪物，5 种）**：
+     - `minecraft:breeze` + `minecraft:breeze_wind_charge` + `ProjectileDeflection::Reverse`（30 HP、弹射物反弹、跳跃/滑步/风弹 AI、风弹红石交互不破方块）。
+     - `minecraft:creaking`（1 HP、注视冻结与雕刻南瓜豁免、心脏绑定无敌与 45t 崩解、`home_pos` NBT）。
+     - `minecraft:silverfish`（8 HP、唤醒虫蚀方块与钻入石头、全 7 种 `INFESTED_*` 方块掉落接线）。
+     - `minecraft:zoglin` + `Hoglin` 主世界僵尸化（40 HP、敌视除 Zoglin/Creeper 外一切生物、猛击击飞、`IsBaby`）。
+     - `minecraft:giant`（100 HP、50 攻击、亡灵属性与巨型尺寸）。
+  3. **波次 1C（被动/坐骑/伙伴/26.1 新生物，9 种）**：
+     - `minecraft:bee`（补齐 `kAge` 与 `mobClassFactoryIndex()` 注册）。
+     - `minecraft:allay`（20 HP、手持与 1 格背包拾取投递、音符盒监听、唱片机跳舞与紫水晶复制冷却）。
+     - `minecraft:sniffer`（14 HP、嗅探/搜寻/挖掘 120t 状态机、20 格 `explored_positions`、繁殖产嗅探兽蛋）。
+     - `minecraft:tadpole`（6 HP、游泳、史莱姆球加速、24000t 成长为 `minecraft:frog`、装桶与 `AgeLocked`）。
+     - `minecraft:mule` & `minecraft:skeleton_horse`（马科基类、`ChestedHorse` 15 格背包、不可繁殖、水下骑乘与骷髅陷阱 4 骑手触发）。
+     - `minecraft:happy_ghast`、`minecraft:camel_husk`、`minecraft:zombie_nautilus`（对照 26.1 源码实现幼体成长/挽具 4 乘客飞行平台、亡灵骆驼坐卧冲刺、亡灵鹦鹉螺水下冲刺与骑士效果）。
+- 构建与验证：
+  - `cmake --build build --parallel 8`：0 错误、改动文件 0 新增告警；`tuff_core` 防火墙干净。
+  - `ctest --test-dir build --output-on-failure -j8`：**107/107 全部通过**（含新增 `boss_and_warden`、`wave1b_mobs`、`wave1c_mobs`）。
+- 明确没做：剩余 6 种生物（5 种灾厄村民 + `ender_dragon`）与劫掠/龙战系统将在阶段 2、阶段 3 完成；`CreakingHeartBlockEntity` 仍为骨架并保留 `// TODO`；未运行真实 26.1 JVM 服务端差分。

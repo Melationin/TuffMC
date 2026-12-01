@@ -660,8 +660,14 @@ void WardenSpawnTracker::copyFrom(const WardenSpawnTracker &other) noexcept {
 
 std::optional<int> WardenSpawnTracker::tryWarn(World &world, Pos pos,
                                                ServerPlayer &triggerPlayer) {
-  // TODO: check hasNearbyWarden(world, pos) in 48x48x48 AABB once Warden entity exists.
   const Vec3 origin{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+  const Aabb areaToCheck = Aabb::ofSize(origin, 48.0, 48.0, 48.0);
+  for (Entity *entity : world.entitiesIn(areaToCheck)) {
+    if (entity && !entity->isRemoved() && entity->isAlive() &&
+        entity->typeName() == "minecraft:warden") {
+      return std::nullopt;
+    }
+  }
   constexpr double kRadiusSq = kPlayerSearchRadius * kPlayerSearchRadius;
 
   std::vector<ServerPlayer *> players;

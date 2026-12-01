@@ -130,4 +130,46 @@ public:
                                EntitySpawnReason reason) override;
 };
 
+/// 蠹虫实体（`minecraft:silverfish`），对应原版 26.1 `Silverfish.java`。
+/// 支持：8 HP / 0.25 移速 / 1.0 攻击 / 免疫 `Infested` 效果、受击唤醒附近虫蚀方块生成友军、
+/// 空闲时钻入石头/深板岩等宿主方块转化为虫蚀方块。
+class Silverfish final : public Monster {
+public:
+  explicit Silverfish(std::string_view typeId = "minecraft:silverfish");
+
+  bool canBeAffected(MobEffectId id) const override {
+    if (id == MobEffectId::Infested)
+      return false;
+    return Monster::canBeAffected(id);
+  }
+  float getWalkTargetValue(World &world, Pos pos) const override;
+  void tick(World &world) override;
+  bool hurtServer(World &world, const DamageSource &source,
+                  float damage) override;
+  void notifyHurtForFriends();
+
+  static std::optional<BlockState> infestedStateByHost(const BlockState &host);
+  static std::optional<BlockState>
+  hostStateByInfested(const BlockState &infested);
+  static bool isCompatibleHostBlock(const BlockState &state);
+  static bool isInfestedBlock(const BlockState &state);
+
+protected:
+  void registerGoals() override;
+
+private:
+  int lookForFriends_ = 0;
+  friend class SilverfishWakeUpFriendsGoal;
+};
+
+/// 巨人实体（`minecraft:giant`），对应原版 26.1 `Giant.java`。
+/// 100 HP / 0.5 移速 / 50.0 攻击力 / 3.6x12.0 碰撞箱的亡灵怪物。
+class Giant final : public Monster {
+public:
+  explicit Giant(std::string_view typeId = "minecraft:giant");
+
+  bool isInvertedHealAndHarm() const override { return true; }
+  float getWalkTargetValue(World &world, Pos pos) const override;
+};
+
 } // namespace tuff

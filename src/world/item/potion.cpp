@@ -22,7 +22,8 @@ bool isUndeadForPotion(std::string_view typeName) noexcept {
          typeName == "husk" || typeName == "zombie_villager" ||
          typeName == "zombified_piglin" || typeName == "zoglin" ||
          typeName == "zombie_horse" || typeName == "zombie_nautilus" ||
-         typeName == "wither" || typeName == "phantom";
+         typeName == "camel_husk" || typeName == "wither" ||
+         typeName == "phantom";
 }
 
 const std::vector<PotionDef> &buildPotionRegistry() {

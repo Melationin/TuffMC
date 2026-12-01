@@ -1565,4 +1565,52 @@ void Guardian::syncDataFields() {
   entityData_.set(kDataIdAttackTarget, activeAttackTargetId());
 }
 
+// ===========================================================================
+// ElderGuardian
+// ===========================================================================
+
+ElderGuardian::ElderGuardian(std::string_view typeId) : Guardian(typeId) {
+  setPersistenceRequired();
+}
+
+void ElderGuardian::registerGoals() {
+  Guardian::registerGoals();
+  if (randomStrollGoal() != nullptr) {
+    randomStrollGoal()->setInterval(400);
+  }
+}
+
+void ElderGuardian::customServerAiStep(World &world) {
+  Guardian::customServerAiStep(world);
+  if ((tickCount + id) % kEffectInterval == 0) {
+    constexpr double kRadiusSq = kEffectRadius * kEffectRadius;
+    const MobEffectInstance miningFatigue(MobEffectId::MiningFatigue,
+                                          kEffectDuration, kEffectAmplifier);
+    world.forEachNonSpectatorPlayer([&](Entity &e) {
+      auto *player = dynamic_cast<ServerPlayer *>(&e);
+      if (!player || player->creative || player->spectator || !player->isAlive())
+        return true;
+      if ((player->position - position).lengthSqr() >= kRadiusSq)
+        return true;
+      const MobEffectInstance *existing =
+          player->getEffect(MobEffectId::MiningFatigue);
+      if (!existing || existing->amplifier < kEffectAmplifier ||
+          (!existing->isInfiniteDuration() &&
+           existing->duration <= (kEffectDisplayLimit - 1))) {
+        if (player->addEffect(miningFatigue, this) && !isSilent()) {
+          // TODO: send per-player ClientboundGameEventPacket(GUARDIAN_ELDER_EFFECT)
+          // ghost overlay once per-player game event callback is exposed on ServerPlayer.
+          world.playSound("minecraft:entity.elder_guardian.curse",
+                          SoundSource::Hostile, player->position, 1.0f, 1.0f);
+        }
+      }
+      return true;
+    });
+  }
+
+  if (!hasHome()) {
+    setHomeTo(blockPosition(), 16);
+  }
+}
+
 } // namespace tuff

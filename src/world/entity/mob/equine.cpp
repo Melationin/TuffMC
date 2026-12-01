@@ -1,0 +1,579 @@
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/ai/goal/animal_goals.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/level/world.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <functional>
+#include <memory>
+#include <numbers>
+#include <utility>
+#include <vector>
+
+namespace tuff {
+namespace {
+
+constexpr double kPi = std::numbers::pi;
+
+bool itemTagged(const ItemStack &stack, std::string_view tag) {
+  return !stack.empty() && stack.item() != nullptr && stack.item()->hasTag(tag);
+}
+
+void consumeOne(ServerPlayer &player, const ItemStack &held) {
+  if (player.creative)
+    return;
+  ItemStack next = held;
+  --next.count;
+  player.setItemSlot(EquipmentSlot::MainHand,
+                     next.count > 0 ? std::move(next) : ItemStack{});
+}
+
+} // namespace
+
+// ===========================================================================
+// AbstractHorse
+// ===========================================================================
+
+AbstractHorse::AbstractHorse(std::string_view typeId) : Animal(typeId) {
+  entityData_.define(kDataHorseFlagsId, EntityDataSerializer::Byte,
+                     static_cast<std::int8_t>(0));
+}
+
+bool AbstractHorse::getHorseFlag(std::int8_t bit) const {
+  return (entityData_.get<std::int8_t>(kDataHorseFlagsId) & bit) != 0;
+}
+
+void AbstractHorse::setHorseFlag(std::int8_t bit, bool enabled) {
+  std::int8_t flags = entityData_.get<std::int8_t>(kDataHorseFlagsId);
+  flags = enabled ? static_cast<std::int8_t>(flags | bit)
+                  : static_cast<std::int8_t>(flags & ~bit);
+  entityData_.set(kDataHorseFlagsId, flags);
+}
+
+bool AbstractHorse::isTamed() const { return getHorseFlag(kFlagTame); }
+void AbstractHorse::setTamed(bool value) { setHorseFlag(kFlagTame, value); }
+bool AbstractHorse::isBred() const { return getHorseFlag(kFlagBred); }
+void AbstractHorse::setBred(bool value) { setHorseFlag(kFlagBred, value); }
+bool AbstractHorse::isEating() const { return getHorseFlag(kFlagEating); }
+void AbstractHorse::setEating(bool value) { setHorseFlag(kFlagEating, value); }
+bool AbstractHorse::isStanding() const { return getHorseFlag(kFlagStanding); }
+
+void AbstractHorse::setStanding(int ticks) {
+  setEating(false);
+  setHorseFlag(kFlagStanding, true);
+  standCounter_ = ticks;
+}
+
+void AbstractHorse::clearStanding() {
+  setHorseFlag(kFlagStanding, false);
+  standCounter_ = 0;
+}
+
+bool AbstractHorse::tameWithName(ServerPlayer &player) {
+  setOwnerUuid(player.uuid);
+  setTamed(true);
+  if (lastWorld_)
+    lastWorld_->broadcastEntityEvent(*this, 7);
+  return true;
+}
+
+bool AbstractHorse::isFood(const ItemStack &stack) const {
+  return itemTagged(stack, "minecraft:horse_food");
+}
+
+bool AbstractHorse::canAddPassenger(const Entity &) const {
+  return !isVehicle();
+}
+
+std::shared_ptr<Entity> AbstractHorse::getControllingPassenger() const {
+  if (isSaddled() && !passengers_.empty()) {
+    if (auto first = passengers_.front().lock(); first && first->isPlayer())
+      return first;
+  }
+  return nullptr;
+}
+
+void AbstractHorse::doPlayerRide(ServerPlayer &player) {
+  player.yaw = yaw;
+  player.pitch = pitch;
+  player.startRiding(*this);
+}
+
+bool AbstractHorse::interact(World &world, ServerPlayer &player) {
+  if (isVehicle() || isBaby())
+    return Animal::interact(world, player);
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (!held.empty()) {
+    if (isTamed() && held.is(Items::SADDLE) && !isSaddled()) {
+      setItemSlot(EquipmentSlot::Saddle, ItemStack(Items::SADDLE, 1));
+      consumeOne(player, held);
+      world.playEntitySound("minecraft:entity.horse.saddle", SoundSource::Neutral,
+                            *this, 0.5f, 1.0f);
+      return true;
+    }
+    if (isFood(held)) {
+      consumeOne(player, held);
+      if (health() < maxHealth())
+        heal(2.0f);
+      if (!isTamed()) {
+        temper_ = std::min(100, temper_ + 5);
+        world.broadcastEntityEvent(*this, 6);
+      }
+      return true;
+    }
+  }
+  if (!player.isShiftKeyDown()) {
+    doPlayerRide(player);
+    return true;
+  }
+  return Animal::interact(world, player);
+}
+
+void AbstractHorse::registerGoals() {
+  goalSelector().addGoal(4, std::make_unique<FollowParentGoal>(*this, 1.0));
+  goalSelector().addGoal(
+      6, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 0.7));
+  goalSelector().addGoal(7, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+  goalSelector().addGoal(8, std::make_unique<RandomLookAroundGoal>(*this));
+  addBehaviourGoals();
+}
+
+void AbstractHorse::addBehaviourGoals() {
+  goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(1, std::make_unique<PanicGoal>(*this, 1.2));
+  std::function<bool(const ItemStack &)> pred = [](const ItemStack &s) {
+    return itemTagged(s, "minecraft:horse_tempt_items");
+  };
+  goalSelector().addGoal(3, std::make_unique<TemptGoal>(*this, 1.25, pred));
+}
+
+void AbstractHorse::tick(World &world) {
+  Animal::tick(world);
+  if (standCounter_ > 0 && --standCounter_ <= 0)
+    clearStanding();
+  if (isEating() && ++eatingCounter_ > 50) {
+    eatingCounter_ = 0;
+    setEating(false);
+  }
+}
+
+void AbstractHorse::syncDataFields() { Animal::syncDataFields(); }
+
+void AbstractHorse::addAdditionalSaveData(nbt::Tag &compound) const {
+  Animal::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "EatingHaystack",
+                     entity_nbt::intTag(1, isEating() ? 1 : 0));
+  entity_nbt::addTag(compound, "Bred",
+                     entity_nbt::intTag(1, isBred() ? 1 : 0));
+  entity_nbt::addTag(compound, "Temper", entity_nbt::intTag(3, temper_));
+  entity_nbt::addTag(compound, "Tame",
+                     entity_nbt::intTag(1, isTamed() ? 1 : 0));
+  if (ownerUuid_.has_value()) {
+    entity_nbt::addTag(compound, "Owner",
+                       entity_nbt::makeIntArray({(*ownerUuid_)[0],
+                                                 (*ownerUuid_)[1],
+                                                 (*ownerUuid_)[2],
+                                                 (*ownerUuid_)[3]}));
+  }
+}
+
+void AbstractHorse::readAdditionalSaveData(const nbt::Tag &compound) {
+  Animal::readAdditionalSaveData(compound);
+  if (auto eh = entity_nbt::integerField(compound, "EatingHaystack"))
+    setEating(*eh != 0);
+  if (auto b = entity_nbt::integerField(compound, "Bred"))
+    setBred(*b != 0);
+  if (auto t = entity_nbt::integerField(compound, "Temper"))
+    temper_ = static_cast<int>(*t);
+  if (auto tame = entity_nbt::integerField(compound, "Tame"))
+    setTamed(*tame != 0);
+  if (const nbt::Tag *ow = entity_nbt::field(compound, "Owner");
+      ow && ow->isIntArray() && ow->asInts().size() == 4) {
+    const auto &ints = ow->asInts();
+    ownerUuid_ =
+        std::array<std::int32_t, 4>{ints[0], ints[1], ints[2], ints[3]};
+  }
+}
+
+bool AbstractHorse::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "EatingHaystack" || name == "Bred" || name == "Temper" ||
+         name == "Tame" || name == "Owner" ||
+         Animal::isAllowedAdditionalSaveField(name);
+}
+
+// ===========================================================================
+// AbstractChestedHorse
+// ===========================================================================
+
+AbstractChestedHorse::AbstractChestedHorse(std::string_view typeId)
+    : AbstractHorse(typeId), inventory_(kChestInventorySize) {
+  entityData_.define(kDataHasChestId, EntityDataSerializer::Boolean, false);
+}
+
+bool AbstractChestedHorse::hasChest() const {
+  return entityData_.get<bool>(kDataHasChestId);
+}
+
+void AbstractChestedHorse::setChest(bool chest) {
+  entityData_.set(kDataHasChestId, chest);
+  if (!chest) {
+    for (auto &slot : inventory_)
+      slot = ItemStack{};
+  }
+}
+
+bool AbstractChestedHorse::interact(World &world, ServerPlayer &player) {
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (!isBaby() && isTamed() && !hasChest() && held.is(Items::CHEST)) {
+    setChest(true);
+    consumeOne(player, held);
+    world.playEntitySound("minecraft:entity.mule.chest", SoundSource::Neutral,
+                          *this, 1.0f, 1.0f);
+    return true;
+  }
+  return AbstractHorse::interact(world, player);
+}
+
+void AbstractChestedHorse::die(World &world, const DamageSource &source) {
+  if (hasChest()) {
+    auto chestDrop = std::make_shared<ItemEntity>(world, position,
+                                                  ItemStack(Items::CHEST, 1));
+    chestDrop->pickupDelay = 10;
+    world.addEntity(std::move(chestDrop));
+    for (auto &stack : inventory_) {
+      if (!stack.empty()) {
+        auto drop = std::make_shared<ItemEntity>(world, position, stack);
+        drop->pickupDelay = 10;
+        world.addEntity(std::move(drop));
+      }
+    }
+    setChest(false);
+  }
+  AbstractHorse::die(world, source);
+}
+
+void AbstractChestedHorse::syncDataFields() { AbstractHorse::syncDataFields(); }
+
+void AbstractChestedHorse::addAdditionalSaveData(nbt::Tag &compound) const {
+  AbstractHorse::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "ChestedHorse",
+                     entity_nbt::intTag(1, hasChest() ? 1 : 0));
+  if (hasChest()) {
+    nbt::Tag list = nbt::Tag::makeList(10);
+    auto &entries = list.asList();
+    for (int i = 0; i < static_cast<int>(inventory_.size()); ++i) {
+      if (inventory_[static_cast<std::size_t>(i)].empty())
+        continue;
+      nbt::Tag itemTag = entity_nbt::encodeItemStackTag(
+          inventory_[static_cast<std::size_t>(i)]);
+      entity_nbt::addTag(itemTag, "Slot", entity_nbt::intTag(1, i));
+      entries.push_back(std::move(itemTag));
+    }
+    entity_nbt::addTag(compound, "Items", std::move(list));
+  }
+}
+
+void AbstractChestedHorse::readAdditionalSaveData(const nbt::Tag &compound) {
+  AbstractHorse::readAdditionalSaveData(compound);
+  const bool chested =
+      entity_nbt::integerField(compound, "ChestedHorse").value_or(0) != 0;
+  setChest(chested);
+  if (chested) {
+    if (const nbt::Tag *list = entity_nbt::field(compound, "Items");
+        list && list->isList()) {
+      for (const nbt::Tag &entry : list->asList()) {
+        const auto slot = entity_nbt::integerField(entry, "Slot");
+        ItemStack stack;
+        if (slot && *slot >= 0 &&
+            *slot < static_cast<std::int64_t>(inventory_.size()) &&
+            entity_nbt::decodeItemStackTag(entry, stack)) {
+          inventory_[static_cast<std::size_t>(*slot)] = std::move(stack);
+        }
+      }
+    }
+  }
+}
+
+bool AbstractChestedHorse::isAllowedAdditionalSaveField(
+    std::string_view name) const {
+  return name == "ChestedHorse" || name == "Items" ||
+         AbstractHorse::isAllowedAdditionalSaveField(name);
+}
+
+// ===========================================================================
+// Mule
+// ===========================================================================
+
+Mule::Mule(std::string_view typeId) : AbstractChestedHorse(typeId) {}
+
+std::shared_ptr<AgeableMob> Mule::getBreedOffspring(World &,
+                                                    const AgeableMob &) {
+  return std::make_shared<Mule>();
+}
+
+// ===========================================================================
+// SkeletonHorse
+// ===========================================================================
+
+SkeletonHorse::SkeletonHorse(std::string_view typeId) : AbstractHorse(typeId) {}
+
+bool SkeletonHorse::interact(World &world, ServerPlayer &player) {
+  if (!isTamed())
+    return false;
+  return AbstractHorse::interact(world, player);
+}
+
+void SkeletonHorse::aiStep(World &world) {
+  AbstractHorse::aiStep(world);
+  if (!isPersistenceRequired() && isTrap() && trapTime_++ >= kTrapMaxLifeTicks) {
+    discard();
+  }
+}
+
+void SkeletonHorse::triggerSkeletonTrap(World &world) {
+  setTrap(false);
+  setTamed(true);
+  setAge(0);
+
+  auto bolt = std::make_shared<LightningBolt>();
+  bolt->setPos(position.x, position.y, position.z);
+  bolt->setVisualOnly(true);
+  world.addEntity(std::move(bolt));
+
+  auto attachRider = [&](const std::shared_ptr<SkeletonHorse> &horse) {
+    auto rider = std::dynamic_pointer_cast<Mob>(
+        createMob(world, "minecraft:skeleton"));
+    if (!rider)
+      return;
+    rider->setPos(horse->position.x, horse->position.y, horse->position.z);
+    rider->finalizeSpawn(world, EntitySpawnReason::Triggered);
+    rider->invulnerableTime = 60;
+    rider->setPersistenceRequired();
+    if (rider->getItemBySlot(EquipmentSlot::Head).empty()) {
+      rider->setItemSlot(EquipmentSlot::Head, ItemStack(Items::IRON_HELMET, 1));
+    }
+    rider->startRiding(*horse, true, false);
+    world.addEntity(std::move(rider));
+  };
+
+  if (auto selfPtr = std::dynamic_pointer_cast<SkeletonHorse>(
+          weak_from_this().lock())) {
+    attachRider(selfPtr);
+  }
+
+  for (int i = 0; i < 3; ++i) {
+    auto extra = std::make_shared<SkeletonHorse>();
+    extra->setPos(position.x, position.y, position.z);
+    extra->finalizeSpawn(world, EntitySpawnReason::Triggered);
+    extra->invulnerableTime = 60;
+    extra->setPersistenceRequired();
+    extra->setTamed(true);
+    extra->setAge(0);
+    const double dx =
+        (world.random.nextDouble() - world.random.nextDouble()) * 1.1485;
+    const double dz =
+        (world.random.nextDouble() - world.random.nextDouble()) * 1.1485;
+    extra->push(dx, 0.0, dz);
+    world.addEntity(extra);
+    attachRider(extra);
+  }
+}
+
+void SkeletonHorse::customServerAiStep(World &world) {
+  if (isTrap()) {
+    constexpr double kRangeSq = kTrapTriggerRadius * kTrapTriggerRadius;
+    bool playerNear = false;
+    for (Entity *e : world.players()) {
+      auto *sp = dynamic_cast<ServerPlayer *>(e);
+      if (!sp || sp->isRemoved() || sp->spectator || !sp->isAlive())
+        continue;
+      if (distanceToSqr(*sp) <= kRangeSq) {
+        playerNear = true;
+        break;
+      }
+    }
+    if (playerNear)
+      triggerSkeletonTrap(world);
+  }
+  AbstractHorse::customServerAiStep(world);
+}
+
+std::shared_ptr<AgeableMob>
+SkeletonHorse::getBreedOffspring(World &, const AgeableMob &) {
+  return std::make_shared<SkeletonHorse>();
+}
+
+void SkeletonHorse::addAdditionalSaveData(nbt::Tag &compound) const {
+  AbstractHorse::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "SkeletonTrap",
+                     entity_nbt::intTag(1, isTrap_ ? 1 : 0));
+  entity_nbt::addTag(compound, "SkeletonTrapTime",
+                     entity_nbt::intTag(3, trapTime_));
+}
+
+void SkeletonHorse::readAdditionalSaveData(const nbt::Tag &compound) {
+  AbstractHorse::readAdditionalSaveData(compound);
+  isTrap_ =
+      entity_nbt::integerField(compound, "SkeletonTrap").value_or(0) != 0;
+  trapTime_ =
+      static_cast<int>(entity_nbt::integerField(compound, "SkeletonTrapTime")
+                           .value_or(0));
+}
+
+bool SkeletonHorse::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "SkeletonTrap" || name == "SkeletonTrapTime" ||
+         AbstractHorse::isAllowedAdditionalSaveField(name);
+}
+
+// ===========================================================================
+// CamelHusk
+// ===========================================================================
+
+CamelHusk::CamelHusk(std::string_view typeId) : AbstractHorse(typeId) {
+  entityData_.define(kDataDashId, EntityDataSerializer::Boolean, false);
+  entityData_.define(kDataLastPoseChangeTickId, EntityDataSerializer::Long,
+                     std::int64_t{0});
+}
+
+bool CamelHusk::isMobControlled() const {
+  if (passengers_.empty())
+    return false;
+  auto first = passengers_.front().lock();
+  return first && dynamic_cast<const Mob *>(first.get()) != nullptr;
+}
+
+bool CamelHusk::isDashing() const { return entityData_.get<bool>(kDataDashId); }
+
+void CamelHusk::setDashing(bool dashing) {
+  entityData_.set(kDataDashId, dashing);
+}
+
+std::int64_t CamelHusk::lastPoseChangeTick() const {
+  return entityData_.get<std::int64_t>(kDataLastPoseChangeTickId);
+}
+
+void CamelHusk::setLastPoseChangeTick(std::int64_t tick) {
+  entityData_.set(kDataLastPoseChangeTickId, tick);
+}
+
+void CamelHusk::sitDown(World &world) {
+  if (isCamelSitting())
+    return;
+  setLastPoseChangeTick(-world.gameTime());
+  setPose(Pose::Sitting);
+  world.playEntitySound("minecraft:entity.camel_husk.sit", SoundSource::Neutral,
+                        *this, 1.0f, 1.0f);
+}
+
+void CamelHusk::standUp(World &world) {
+  if (!isCamelSitting())
+    return;
+  setLastPoseChangeTick(world.gameTime());
+  setPose(Pose::Standing);
+  world.playEntitySound("minecraft:entity.camel_husk.stand",
+                        SoundSource::Neutral, *this, 1.0f, 1.0f);
+}
+
+void CamelHusk::standUpInstantly(World &world) {
+  setLastPoseChangeTick(world.gameTime() - 52);
+  setPose(Pose::Standing);
+}
+
+void CamelHusk::executeDashJump(float amount) {
+  if (!isSaddled() || dashCooldown_ > 0 || !onGround)
+    return;
+  const double rad = static_cast<double>(yaw) * (kPi / 180.0);
+  const Vec3 horiz{-std::sin(rad), 0.0, std::cos(rad)};
+  const double mult = 22.2222 * static_cast<double>(amount) *
+                      attributeValue(AttributeId::MovementSpeed);
+  push(horiz.x * mult, 1.4285 * static_cast<double>(amount) * 0.42,
+       horiz.z * mult);
+  dashCooldown_ = kDashCooldownTicks;
+  setDashing(true);
+}
+
+bool CamelHusk::canAddPassenger(const Entity &) const {
+  return passengers_.size() < 2;
+}
+
+bool CamelHusk::isFood(const ItemStack &stack) const {
+  return itemTagged(stack, "minecraft:camel_husk_food");
+}
+
+bool CamelHusk::interact(World &world, ServerPlayer &player) {
+  setPersistenceRequired();
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (!held.empty()) {
+    if (held.is(Items::SADDLE) && !isSaddled()) {
+      setItemSlot(EquipmentSlot::Saddle, ItemStack(Items::SADDLE, 1));
+      consumeOne(player, held);
+      world.playEntitySound("minecraft:entity.camel_husk.saddle",
+                            SoundSource::Neutral, *this, 0.5f, 1.0f);
+      return true;
+    }
+    if (isFood(held)) {
+      if (health() < maxHealth()) {
+        consumeOne(player, held);
+        heal(2.0f);
+        world.playEntitySound("minecraft:entity.camel_husk.eat",
+                              SoundSource::Neutral, *this, 1.0f, 1.0f);
+        return true;
+      }
+      return false;
+    }
+  }
+  if (passengers_.size() < 2 && !isBaby() && !player.isShiftKeyDown()) {
+    doPlayerRide(player);
+    return true;
+  }
+  return false;
+}
+
+void CamelHusk::actuallyHurt(World &world, const DamageSource &source,
+                             float damage) {
+  standUpInstantly(world);
+  AbstractHorse::actuallyHurt(world, source, damage);
+}
+
+void CamelHusk::tick(World &world) {
+  AbstractHorse::tick(world);
+  if (isDashing() && dashCooldown_ < 50 &&
+      (onGround || isInWater() || isPassenger())) {
+    setDashing(false);
+  }
+  if (dashCooldown_ > 0)
+    --dashCooldown_;
+  if (isCamelSitting() && isInWater())
+    standUpInstantly(world);
+}
+
+void CamelHusk::syncDataFields() { AbstractHorse::syncDataFields(); }
+
+void CamelHusk::addAdditionalSaveData(nbt::Tag &compound) const {
+  AbstractHorse::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "LastPoseTick",
+                     entity_nbt::intTag(4, lastPoseChangeTick()));
+}
+
+void CamelHusk::readAdditionalSaveData(const nbt::Tag &compound) {
+  AbstractHorse::readAdditionalSaveData(compound);
+  if (auto pt = entity_nbt::integerField(compound, "LastPoseTick")) {
+    setLastPoseChangeTick(*pt);
+    setPose(*pt < 0 ? Pose::Sitting : Pose::Standing);
+  }
+}
+
+bool CamelHusk::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "LastPoseTick" ||
+         AbstractHorse::isAllowedAdditionalSaveField(name);
+}
+
+} // namespace tuff

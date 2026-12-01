@@ -80,23 +80,43 @@ void testSupportedTypesCoverAssets(const std::filesystem::path &worldgenDir) {
   // E-1 启用 endermite / shulker（末影珍珠/潜影贝结构生成，不在群系刷怪表里），
   // N-2 启用 piglin_brute（猪灵堡垒结构生成，不在群系刷怪表里），
   // Villager 阶段启用 villager（村庄结构/繁殖/治疗转化生成，MobCategory::Misc），
-  // 因此支持表为资产集 + 10。
+  // Wave 1A 启用 elder_guardian / warden / wither，
+  // Wave 1B 启用 breeze / creaking / giant / silverfish / zoglin，
+  // Wave 1C 启用 bee / allay / sniffer / tadpole / mule / skeleton_horse / happy_ghast / camel_husk / zombie_nautilus，
+  // 因此支持表为资产集 + 27。
   require(assetTypes.size() == 55,
           "assets must expose 55 spawnable mob types, got " +
               std::to_string(assetTypes.size()));
-  require(supportedMobTypeIds().size() == assetTypes.size() + 10,
+  require(supportedMobTypeIds().size() == assetTypes.size() + 27,
           "supportedMobTypeIds must be the asset set plus the three S-5 "
-          "custom-spawner types, cave_spider, golems, E-1 end mobs, piglin_brute, and villager");
-  for (const char *extra : {"minecraft:cave_spider",
+          "custom-spawner types, cave_spider, golems, E-1 end mobs, piglin_brute, villager, and Wave 1A/1B/1C mobs");
+  for (const char *extra : {"minecraft:allay",
+                            "minecraft:bee",
+                            "minecraft:breeze",
+                            "minecraft:camel_husk",
+                            "minecraft:cave_spider",
+                            "minecraft:creaking",
+                            "minecraft:elder_guardian",
                             "minecraft:endermite",
+                            "minecraft:giant",
+                            "minecraft:happy_ghast",
                             "minecraft:iron_golem",
+                            "minecraft:mule",
                             "minecraft:phantom",
                             "minecraft:piglin_brute",
                             "minecraft:shulker",
+                            "minecraft:silverfish",
+                            "minecraft:skeleton_horse",
+                            "minecraft:sniffer",
                             "minecraft:snow_golem",
+                            "minecraft:tadpole",
                             "minecraft:trader_llama",
                             "minecraft:villager",
-                            "minecraft:wandering_trader"}) {
+                            "minecraft:wandering_trader",
+                            "minecraft:warden",
+                            "minecraft:wither",
+                            "minecraft:zoglin",
+                            "minecraft:zombie_nautilus"}) {
     require(isSupportedMobType(extra),
             std::string("extra supported mob type missing: ") + extra);
   }
@@ -505,8 +525,11 @@ void testFactoryUsesEntityTypeMetadata() {
   require(piglinBrute && !piglinBrute->type().allowedInPeaceful,
           "piglin_brute is supported and disallowed in peaceful (26.1)");
   const auto warden = createMob(world, "minecraft:warden");
-  require(warden == nullptr,
-          "warden is outside the current mob support table");
+  require(warden && !warden->type().allowedInPeaceful,
+          "warden is supported and disallowed in peaceful (26.1)");
+  const auto vex = createMob(world, "minecraft:vex");
+  require(vex == nullptr,
+          "vex is outside the current mob support table");
   const auto zombified = createMob(world, "minecraft:zombified_piglin");
   require(zombified && zombified->type().fireImmune,
           "zombified piglin fire immunity from EntityType");

@@ -430,4 +430,209 @@ bool Drowned::checkSpawnObstruction(World &world) const {
   return isSpawnUnobstructed(world);
 }
 
+// ===========================================================================
+// Silverfish & Giant
+// ===========================================================================
+
+namespace {
+
+int nextSymmetricOffset(int cur) noexcept {
+  return cur <= 0 ? (1 - cur) : -cur;
+}
+
+} // namespace
+
+class SilverfishWakeUpFriendsGoal final : public Goal {
+public:
+  explicit SilverfishWakeUpFriendsGoal(Silverfish &silverfish)
+      : silverfish_(silverfish) {}
+
+  bool canUse(World &) override { return silverfish_.lookForFriends_ > 0; }
+
+  void tick(World &world) override {
+    --silverfish_.lookForFriends_;
+    if (silverfish_.lookForFriends_ > 0)
+      return;
+
+    const Pos basePos = silverfish_.blockPosition();
+    for (int yOff = 0; yOff <= 5 && yOff >= -5;
+         yOff = nextSymmetricOffset(yOff)) {
+      for (int xOff = 0; xOff <= 10 && xOff >= -10;
+           xOff = nextSymmetricOffset(xOff)) {
+        for (int zOff = 0; zOff <= 10 && zOff >= -10;
+             zOff = nextSymmetricOffset(zOff)) {
+          const Pos testPos{basePos.x + xOff, basePos.y + yOff,
+                            basePos.z + zOff};
+          const BlockState state = world.getBlock(testPos);
+          const auto host = Silverfish::hostStateByInfested(state);
+          if (!host.has_value())
+            continue;
+          if (world.rules.mobGriefing) {
+            world.removeBlock(testPos, false);
+            auto friendFish = std::make_shared<Silverfish>();
+            friendFish->setPos(testPos.x + 0.5, static_cast<double>(testPos.y),
+                               testPos.z + 0.5);
+            world.addEntity(std::move(friendFish));
+          } else {
+            world.setBlock(testPos, *host, 3);
+          }
+          if (world.random.nextInt(2) == 0)
+            return;
+        }
+      }
+    }
+  }
+
+private:
+  Silverfish &silverfish_;
+};
+
+class SilverfishMergeWithStoneGoal final : public RandomStrollGoal {
+public:
+  explicit SilverfishMergeWithStoneGoal(Silverfish &silverfish)
+      : RandomStrollGoal(silverfish, 1.0, 10) {
+    setFlags(Goal::Flag::Move);
+  }
+
+  bool canUse(World &world) override {
+    if (mob_.getTarget() != nullptr || !mob_.navigation().isDone())
+      return false;
+    if (world.rules.mobGriefing && world.random.nextInt(10) == 0) {
+      static constexpr std::array<Direction, 6> kDirs{
+          Direction::Down,  Direction::Up,   Direction::North,
+          Direction::South, Direction::West, Direction::East};
+      selectedDir_ = kDirs[static_cast<std::size_t>(world.random.nextInt(6))];
+      const Pos base{static_cast<int>(std::floor(mob_.position.x)),
+                     static_cast<int>(std::floor(mob_.position.y + 0.5)),
+                     static_cast<int>(std::floor(mob_.position.z))};
+      const Pos targetPos = base.relative(selectedDir_);
+      if (Silverfish::isCompatibleHostBlock(world.getBlock(targetPos))) {
+        doMerge_ = true;
+        return true;
+      }
+    }
+    doMerge_ = false;
+    return RandomStrollGoal::canUse(world);
+  }
+
+  bool canContinueToUse(World &world) override {
+    return doMerge_ ? false : RandomStrollGoal::canContinueToUse(world);
+  }
+
+  void start(World &world) override {
+    if (!doMerge_) {
+      RandomStrollGoal::start(world);
+      return;
+    }
+    const Pos base{static_cast<int>(std::floor(mob_.position.x)),
+                   static_cast<int>(std::floor(mob_.position.y + 0.5)),
+                   static_cast<int>(std::floor(mob_.position.z))};
+    const Pos targetPos = base.relative(selectedDir_);
+    if (const auto infested =
+            Silverfish::infestedStateByHost(world.getBlock(targetPos))) {
+      world.setBlock(targetPos, *infested, 3);
+      mob_.discard();
+    }
+  }
+
+private:
+  Direction selectedDir_ = Direction::North;
+  bool doMerge_ = false;
+};
+
+Silverfish::Silverfish(std::string_view typeId) : Monster(typeId) {}
+
+std::optional<BlockState>
+Silverfish::infestedStateByHost(const BlockState &host) {
+  if (host.is(Blocks::STONE))
+    return Blocks::INFESTED_STONE.defaultState();
+  if (host.is(Blocks::COBBLESTONE))
+    return Blocks::INFESTED_COBBLESTONE.defaultState();
+  if (host.is(Blocks::STONE_BRICKS))
+    return Blocks::INFESTED_STONE_BRICKS.defaultState();
+  if (host.is(Blocks::MOSSY_STONE_BRICKS))
+    return Blocks::INFESTED_MOSSY_STONE_BRICKS.defaultState();
+  if (host.is(Blocks::CRACKED_STONE_BRICKS))
+    return Blocks::INFESTED_CRACKED_STONE_BRICKS.defaultState();
+  if (host.is(Blocks::CHISELED_STONE_BRICKS))
+    return Blocks::INFESTED_CHISELED_STONE_BRICKS.defaultState();
+  if (host.is(Blocks::DEEPSLATE)) {
+    return Blocks::INFESTED_DEEPSLATE.defaultState().with(
+        "axis", host.getView("axis", "y"));
+  }
+  return std::nullopt;
+}
+
+std::optional<BlockState>
+Silverfish::hostStateByInfested(const BlockState &infested) {
+  if (infested.is(Blocks::INFESTED_STONE))
+    return Blocks::STONE.defaultState();
+  if (infested.is(Blocks::INFESTED_COBBLESTONE))
+    return Blocks::COBBLESTONE.defaultState();
+  if (infested.is(Blocks::INFESTED_STONE_BRICKS))
+    return Blocks::STONE_BRICKS.defaultState();
+  if (infested.is(Blocks::INFESTED_MOSSY_STONE_BRICKS))
+    return Blocks::MOSSY_STONE_BRICKS.defaultState();
+  if (infested.is(Blocks::INFESTED_CRACKED_STONE_BRICKS))
+    return Blocks::CRACKED_STONE_BRICKS.defaultState();
+  if (infested.is(Blocks::INFESTED_CHISELED_STONE_BRICKS))
+    return Blocks::CHISELED_STONE_BRICKS.defaultState();
+  if (infested.is(Blocks::INFESTED_DEEPSLATE)) {
+    return Blocks::DEEPSLATE.defaultState().with(
+        "axis", infested.getView("axis", "y"));
+  }
+  return std::nullopt;
+}
+
+bool Silverfish::isCompatibleHostBlock(const BlockState &state) {
+  return infestedStateByHost(state).has_value();
+}
+
+bool Silverfish::isInfestedBlock(const BlockState &state) {
+  return hostStateByInfested(state).has_value();
+}
+
+void Silverfish::registerGoals() {
+  goalSelector().addGoal(1, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(3,
+                         std::make_unique<SilverfishWakeUpFriendsGoal>(*this));
+  goalSelector().addGoal(4, std::make_unique<MeleeAttackGoal>(*this, 1.0, false));
+  goalSelector().addGoal(5,
+                         std::make_unique<SilverfishMergeWithStoneGoal>(*this));
+  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(
+      2, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Player, true));
+}
+
+float Silverfish::getWalkTargetValue(World &world, Pos pos) const {
+  if (isCompatibleHostBlock(world.getBlock(pos.relative(Direction::Down))))
+    return 10.0f;
+  return Monster::getWalkTargetValue(world, pos);
+}
+
+void Silverfish::tick(World &world) {
+  yBodyRot = yaw;
+  Monster::tick(world);
+}
+
+void Silverfish::notifyHurtForFriends() {
+  if (lookForFriends_ == 0)
+    lookForFriends_ = Goal::adjustedTickDelay(20);
+}
+
+bool Silverfish::hurtServer(World &world, const DamageSource &source,
+                            float damage) {
+  if (source.causingEntity != nullptr || source.kind == DamageKind::Magic) {
+    notifyHurtForFriends();
+  }
+  return Monster::hurtServer(world, source, damage);
+}
+
+Giant::Giant(std::string_view typeId) : Monster(typeId) {}
+
+float Giant::getWalkTargetValue(World &world, Pos pos) const {
+  return Monster::getWalkTargetValue(world, pos);
+}
+
 } // namespace tuff

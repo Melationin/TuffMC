@@ -469,8 +469,6 @@ void spawnElder(WorldGenRegion &region, const StructurePiece &p,
   const Pos pos = getWorldPos(p, x, y, z);
   if (!chunkBounds.isInside(pos.x, pos.y, pos.z))
     return;
-  // TODO: Mark minecraft:elder_guardian as MobSpecFlag::Supported in mob.cpp
-  // so createMob/decodeEntityNbt accept structure-spawned Elder Guardians.
   if (!isSupportedMobType("minecraft:elder_guardian"))
     return;
 

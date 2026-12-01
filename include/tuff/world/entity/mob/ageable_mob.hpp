@@ -50,7 +50,7 @@ public:
   bool isInLove() const noexcept { return inLove_ > 0; }
   int getInLoveTime() const noexcept { return inLove_; }
   void setInLoveTime(int time) noexcept { inLove_ = time; }
-  bool canFallInLove() const noexcept { return inLove_ <= 0; }
+  virtual bool canFallInLove() const noexcept { return inLove_ <= 0; }
   void resetLove() noexcept { inLove_ = 0; }
 
   virtual bool isFood(const ItemStack &stack) const {

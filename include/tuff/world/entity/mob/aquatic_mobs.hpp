@@ -303,4 +303,25 @@ private:
   int clientSideAttackTime_ = 0;
 };
 
+/// 远古守卫者实体（`minecraft:elder_guardian`），对应原版 26.1 `ElderGuardian.java`。
+/// 继承 `Guardian` 游泳与激光攻击体系（蓄力缩短至 60 刻），并每 1200 刻对 50 格内
+/// 生存/冒险玩家施加挖掘疲劳 III（6000 刻）。
+class ElderGuardian final : public Guardian {
+public:
+  static constexpr int kAttackTime = 60;
+  static constexpr int kEffectInterval = 1200;
+  static constexpr double kEffectRadius = 50.0;
+  static constexpr int kEffectDuration = 6000;
+  static constexpr int kEffectAmplifier = 2;
+  static constexpr int kEffectDisplayLimit = 1200;
+
+  explicit ElderGuardian(std::string_view typeId = "minecraft:elder_guardian");
+
+  int getAttackDuration() const override { return kAttackTime; }
+  void customServerAiStep(World &world) override;
+
+protected:
+  void registerGoals() override;
+};
+
 } // namespace tuff
