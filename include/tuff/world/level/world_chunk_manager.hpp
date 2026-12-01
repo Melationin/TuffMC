@@ -316,7 +316,7 @@ private:
     std::chrono::steady_clock::time_point nextSaveAttempt{};
     bool cooldownScheduled = false;
     bool dynamicBlocked = false;
-    std::set<int> writableSections;
+    phmap::flat_hash_set<int> writableSections;
     std::string blocker;
     bool initialLightComplete = false;
     bool initialLightBaselineRecorded = false;
@@ -405,27 +405,31 @@ private:
   std::shared_ptr<RawEntityStore> entityStore_;
   std::shared_ptr<RawChunkStore> poiStore_;
   std::unique_ptr<ChunkLifecycleController> controller_;
-  std::map<ChunkTicketPos, ManagedChunk> managed_;
+  phmap::flat_hash_map<ChunkTicketPos, ManagedChunk, ChunkTicketPosHash>
+      managed_;
   // 由驻留代际共享的单调生命周期令牌。不按坐标保留历史标记；失败的安装仅在
   // 本地消耗一个令牌，不会创建账本条目。
   std::uint64_t nextLightLifecycleEpoch_ = 1;
-  std::map<ChunkTicketPos, ChunkTickReadiness> readiness_;
-  std::map<ChunkTicketPos, std::string> errors_;
+  phmap::flat_hash_map<ChunkTicketPos, ChunkTickReadiness, ChunkTicketPosHash>
+      readiness_;
+  phmap::flat_hash_map<ChunkTicketPos, std::string, ChunkTicketPosHash> errors_;
   std::deque<SaveCandidate> autosaveCandidates_;
-  std::set<ChunkTicketPos> autosaveQueued_;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> autosaveQueued_;
   std::deque<SaveCandidate> demandSaveCandidates_;
-  std::set<ChunkTicketPos> demandSaveQueued_;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> demandSaveQueued_;
   std::deque<SaveCandidate> evictionRetries_;
-  std::set<ChunkTicketPos> evictionRetryQueued_;
-  std::set<ChunkTicketPos> savingInFlight_;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> evictionRetryQueued_;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> savingInFlight_;
   std::deque<SaveCandidate> heldDynamicRetries_;
-  std::set<ChunkTicketPos> heldDynamicQueued_;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> heldDynamicQueued_;
   std::deque<SaveCandidate> noDemandDynamicRetries_;
-  std::set<ChunkTicketPos> noDemandDynamicQueued_;
-  std::set<ChunkTicketPos> pendingLightSave_;
-  std::set<ChunkTicketPos> lightNotificationQueue_;
-  std::set<ChunkTicketPos> tickTimeSensitive_;
-  std::map<EntityUuid, Vec3> entityLastPositions_;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash>
+      noDemandDynamicQueued_;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> pendingLightSave_;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash>
+      lightNotificationQueue_;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> tickTimeSensitive_;
+  phmap::flat_hash_map<EntityUuid, Vec3, EntityUuidHash> entityLastPositions_;
   std::set<std::pair<std::chrono::steady_clock::time_point,
                      ChunkTicketPos>>
       heldSaveCooldowns_;
@@ -453,7 +457,9 @@ private:
   };
   std::shared_ptr<worldgen::GeneratedLightQueue> generatedLightQueue_;
   std::shared_ptr<worldgen::LightOpticalContext> generatedLightContext_;
-  std::map<ChunkTicketPos, GeneratedLightRequest> generatedLightRequests_;
+  phmap::flat_hash_map<ChunkTicketPos, GeneratedLightRequest,
+                       ChunkTicketPosHash>
+      generatedLightRequests_;
   std::vector<ChunkTicketPos> lastKeepCenters_;
   int lastKeepRadius_ = 15;
   bool keepCentersSyncedWithScheduler_ = false;

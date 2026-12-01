@@ -6,10 +6,10 @@
 /// 物品/经验球拾取、旁观者空间桶位同步与床铺睡眠进度等原版 26.1 服务端玩家逻辑。
 
 #include "tuff/core/codec.hpp"
+#include "tuff/core/hash.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 
 #include <functional>
-#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,7 +33,7 @@ struct PlayerFoodData {
 };
 
 /// 对应原版 26.1 按物品 ID 追踪的冷却计时器（`net.minecraft.world.item.ItemCooldowns`），
-/// 使用 `std::less<>` 透明比较器以支持 `std::string_view` 零分配查询。
+/// 使用 `AnkerlStringHash` 与 `std::equal_to<>` 透明比较器以支持 `std::string_view` 零分配查询。
 class ItemCooldowns {
 public:
   void tick();
@@ -45,7 +45,8 @@ public:
 
 private:
   int tickCount_ = 0;
-  std::map<std::string, int, std::less<>> endTicks_;
+  phmap::flat_hash_map<std::string, int, AnkerlStringHash, std::equal_to<>>
+      endTicks_;
 };
 
 /// 对应原版 26.1 `net.minecraft.world.entity.monster.warden.WardenSpawnTracker`。

@@ -194,7 +194,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
 
   World::Chunk chunk;
   chunk.loaded = false;
-  std::set<int> writableSections;
+  phmap::flat_hash_set<int> writableSections;
 
   if (loaded.generatedProto) {
     auto holder = world_.chunkMap().findHolder(position);
@@ -425,7 +425,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
   storedEntities.reserve(loaded.entityRecords.size());
   std::vector<std::pair<EntityUuid, Vec3>> entityPositions;
   entityPositions.reserve(loaded.entityRecords.size());
-  std::set<EntityUuid> entityUuids;
+  phmap::flat_hash_set<EntityUuid, EntityUuidHash> entityUuids;
   // 单个 GeneralEntityData 的骑乘树：root 进 storedEntities，乘客按 root 之后的顺序紧随其后。
   std::vector<std::shared_ptr<Entity>> treePassengers;
   for (const entity_codec::EntityRecord &record : loaded.entityRecords) {
@@ -807,7 +807,7 @@ void WorldChunkManager::processLightSaveCompletions() {
   LightService *light = world_.lightService();
   if (!light || (lightNotificationQueue_.empty() && pendingLightSave_.empty()))
     return;
-  std::set<ChunkTicketPos> candidates;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> candidates;
   candidates.swap(lightNotificationQueue_);
   candidates.insert(pendingLightSave_.begin(), pendingLightSave_.end());
   for (const ChunkTicketPos &position : candidates) {
@@ -1259,7 +1259,7 @@ void WorldChunkManager::refreshReadinessAround(
 void WorldChunkManager::refreshReadinessForChanges(
     std::span<const ChunkLevelChange> loading,
     std::span<const ChunkLevelChange> simulation) {
-  std::set<ChunkTicketPos> affected;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> affected;
   for (const ChunkLevelChange &change : loading) {
     for (int dx = -2; dx <= 2; ++dx)
       for (int dz = -2; dz <= 2; ++dz)

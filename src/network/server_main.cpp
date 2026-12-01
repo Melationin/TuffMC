@@ -7,10 +7,12 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+#include "parallel_hashmap/phmap.h"
 #include "tuff/commands/builtin_commands.hpp"
 #include "tuff/commands/command.hpp"
 #include "tuff/world/level/dimension.hpp"
@@ -41,9 +43,9 @@
 #include <iostream>
 #include <limits>
 #include <locale>
-#include <map>
 #include <memory>
 #include <sstream>
+#include <string_view>
 #include <utility>
 #include "tuff/world/level/world_observers.hpp"
 
@@ -57,8 +59,8 @@ void stop(int) { stopRequested = 1; }
 // assets/minecraft/lang/en_us.json. A connected client resolves the same keys
 // itself; this table is only for the server console, which has no language
 // files.
-const char *consoleText(const std::string &key) {
-  static const std::map<std::string, const char *> table{
+const char *consoleText(std::string_view key) {
+  static const phmap::flat_hash_map<std::string_view, const char *> table{
       {"commands.tick.query.percentiles",
        "Percentiles: P50: %sms P95: %sms P99: %sms. Sample: %s"},
       {"commands.tick.query.rate.running",
@@ -242,6 +244,11 @@ void nonblocking(SocketHandle s) {
   if (ioctlsocket(s, FIONBIO, &one))
     throw ProtocolError("nonblocking socket failed");
 }
+void setTcpNoDelay(SocketHandle s) {
+  int one = 1;
+  (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY,
+                   reinterpret_cast<const char *>(&one), sizeof(one));
+}
 struct SocketSystem {
   SocketSystem() {
     WSADATA data;
@@ -260,6 +267,10 @@ bool wouldBlock() {
 void nonblocking(SocketHandle s) {
   if (fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK) == -1)
     throw ProtocolError("nonblocking socket failed");
+}
+void setTcpNoDelay(SocketHandle s) {
+  int one = 1;
+  (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 struct SocketSystem {};
 #endif
@@ -401,18 +412,44 @@ private:
                 connection.outbox.complete(connection.encoding);
               continue;
             }
-            Bytes produced = packet.deferred ? packet.deferred()
-                : packet.packetId >= 0 ? frame(packet.packetId, packet.bytes)
-                                       : std::move(packet.bytes);
-            if (!unlimitedNetwork_ &&
-                (produced.size() > maxQueuedOutputBytes ||
-                 connection.pending.size() - connection.sent >
-                     maxQueuedOutputBytes - produced.size())) {
-              connection.dead.store(true, std::memory_order_release);
-              break;
+            if (!packet.deferred && packet.packetId >= 0) {
+              const std::size_t estSize = packet.bytes.size() + 10;
+              if (!unlimitedNetwork_ &&
+                  (estSize > maxQueuedOutputBytes ||
+                   connection.pending.size() - connection.sent >
+                       maxQueuedOutputBytes - estSize)) {
+                connection.dead.store(true, std::memory_order_release);
+                break;
+              }
+              const std::size_t prevSize = connection.pending.size();
+              frameInto(connection.pending, packet.packetId, packet.bytes);
+              if (!unlimitedNetwork_ &&
+                  connection.pending.size() - connection.sent >
+                      maxQueuedOutputBytes) {
+                connection.pending.resize(prevSize);
+                connection.dead.store(true, std::memory_order_release);
+                break;
+              }
+            } else {
+              Bytes produced = packet.deferred ? packet.deferred()
+                                               : std::move(packet.bytes);
+              if (!unlimitedNetwork_ &&
+                  (produced.size() > maxQueuedOutputBytes ||
+                   connection.pending.size() - connection.sent >
+                       maxQueuedOutputBytes - produced.size())) {
+                connection.dead.store(true, std::memory_order_release);
+                break;
+              }
+              if (!produced.empty()) {
+                if (connection.pending.size() == connection.sent) {
+                  connection.pending = std::move(produced);
+                  connection.sent = 0;
+                } else {
+                  connection.pending.insert(connection.pending.end(),
+                                            produced.begin(), produced.end());
+                }
+              }
             }
-            if (!produced.empty())
-              connection.pending.insert(connection.pending.end(), produced.begin(), produced.end());
           } catch (...) {
             connection.dead.store(true, std::memory_order_release);
             break;
@@ -1061,11 +1098,13 @@ int runServer(int argc, char **argv) {
                   << " unsupported_entities="
                   << imported.skippedUnsupportedEntities << std::endl;
     } else if (!worldPath.empty()) {
-      std::set<std::pair<int, int>> requestedChunks(options.chunks.begin(),
-                                                    options.chunks.end());
+      phmap::flat_hash_set<std::uint64_t> requestedChunks;
+      requestedChunks.reserve(options.chunks.size());
+      for (const auto &[cx, cz] : options.chunks)
+        requestedChunks.insert(packChunkPosKey(cx, cz));
       if (!requestedChunks.empty()) {
         anvilOptions.chunkFilter = [&requestedChunks](int cx, int cz) {
-          return requestedChunks.contains({cx, cz});
+          return requestedChunks.contains(packChunkPosKey(cx, cz));
         };
       }
       const std::filesystem::path regionDir =
@@ -1349,6 +1388,20 @@ int runServer(int argc, char **argv) {
     // encoding and socket writes happen on the writer thread.
     NetworkWriter writer(options.unlimitedNetwork);
     writer.start();
+    const auto flushConnection = [&](const std::shared_ptr<Connection> &c) {
+      if (c->session.hasPendingOutput())
+        writer.submit(c, c->session.takeOutputItems());
+      if (c->session.closed())
+        c->closing = true;
+    };
+    const auto flushIfBurst = [&](const std::shared_ptr<Connection> &c) {
+      if (c->session.pendingOutputCount() >= 64 || c->session.closed()) {
+        if (c->session.hasPendingOutput())
+          writer.submit(c, c->session.takeOutputItems());
+        if (c->session.closed())
+          c->closing = true;
+      }
+    };
     NetworkTeardownGuard teardown;
     std::size_t ticketedInstalls = 0;
     const auto bindDimensionObservers = [&](World &targetWorld,
@@ -1361,7 +1414,7 @@ int runServer(int argc, char **argv) {
           for (auto &c : connections)
             if (!c->dead && &c->session.world() == wp) {
               c->session.managedChunkResidency(p.x, p.z, true);
-              writer.submit(c, c->session.takeOutputItems());
+              flushIfBurst(c);
             }
         };
         manager->managedChunkRemoved = [&, wp](const ChunkTicketPos &p) {
@@ -1375,7 +1428,7 @@ int runServer(int argc, char **argv) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
                 c->session.lightPublished(snapshot);
-                writer.submit(c, c->session.takeOutputItems());
+                flushIfBurst(c);
               }
           };
       targetWorld.observers().lightChunkLifecycleObserver = [&, wp](int x, int z,
@@ -1383,7 +1436,7 @@ int runServer(int argc, char **argv) {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
             c->session.lightChunkLifecycle(x, z, loaded);
-            writer.submit(c, c->session.takeOutputItems());
+            flushIfBurst(c);
           }
       };
       targetWorld.observers().blockUpdateObserver = [&, wp](Pos p, const BlockState &s,
@@ -1396,7 +1449,7 @@ int runServer(int argc, char **argv) {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
             c->session.blockEvent(e);
-            writer.submit(c, c->session.takeOutputItems());
+            flushIfBurst(c);
           }
       };
       targetWorld.observers().blockEntitySyncObserver = [&, wp](const BlockEntity &be) {
@@ -1416,35 +1469,35 @@ int runServer(int argc, char **argv) {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
             c->session.sendBlockEntityData(be.pos, typeId, networkNbt);
-            writer.submit(c, c->session.takeOutputItems());
+            flushIfBurst(c);
           }
       };
       targetWorld.observers().blockUpdatesBroadcastObserver = [&, wp] {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
             c->session.flushBlockUpdates();
-            writer.submit(c, c->session.takeOutputItems());
+            flushConnection(c);
           }
       };
       targetWorld.observers().entityTrackingBroadcastObserver = [&, wp] {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
             c->session.broadcastEntities();
-            writer.submit(c, c->session.takeOutputItems());
+            flushConnection(c);
           }
       };
       targetWorld.observers().entityAddedObserver = [&, wp](const Entity &entity) {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
             c->session.entityAdded(entity);
-            writer.submit(c, c->session.takeOutputItems());
+            flushIfBurst(c);
           }
       };
       targetWorld.observers().entityRemovedObserver = [&, wp](int id) {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
             c->session.entityRemoved(id);
-            writer.submit(c, c->session.takeOutputItems());
+            flushIfBurst(c);
           }
       };
       targetWorld.observers().weatherEventObserver =
@@ -1452,7 +1505,7 @@ int runServer(int argc, char **argv) {
             for (auto &c : connections)
               if (!c->dead && (!dimensionOnly || &c->session.world() == wp)) {
                 c->session.sendGameEvent(event, param);
-                writer.submit(c, c->session.takeOutputItems());
+                flushIfBurst(c);
               }
           };
       targetWorld.observers().explosionObserver = [&, wp](Vec3 center, float radius,
@@ -1460,7 +1513,7 @@ int runServer(int argc, char **argv) {
         for (auto &c : connections)
           if (!c->dead && &c->session.world() == wp) {
             c->session.explosion(center, radius, blockCount);
-            writer.submit(c, c->session.takeOutputItems());
+            flushIfBurst(c);
           }
       };
       targetWorld.observers().levelEventObserver =
@@ -1472,7 +1525,7 @@ int runServer(int argc, char **argv) {
               if (!event.globalEvent && !sameDimension)
                 continue;
               c->session.levelEvent(event, sameDimension);
-              writer.submit(c, c->session.takeOutputItems());
+              flushIfBurst(c);
             }
           };
       targetWorld.observers().soundObserver =
@@ -1480,7 +1533,7 @@ int runServer(int argc, char **argv) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
                 c->session.playSound(event);
-                writer.submit(c, c->session.takeOutputItems());
+                flushIfBurst(c);
               }
           };
       targetWorld.observers().soundEntityObserver =
@@ -1488,7 +1541,7 @@ int runServer(int argc, char **argv) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
                 c->session.playEntitySound(event);
-                writer.submit(c, c->session.takeOutputItems());
+                flushIfBurst(c);
               }
           };
       targetWorld.observers().particleObserver =
@@ -1496,7 +1549,7 @@ int runServer(int argc, char **argv) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
                 c->session.sendParticles(event);
-                writer.submit(c, c->session.takeOutputItems());
+                flushIfBurst(c);
               }
           };
       targetWorld.observers().fallingBlockLandObserver =
@@ -1504,7 +1557,7 @@ int runServer(int argc, char **argv) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
                 c->session.fallingBlockLanded(entityId, pos, state);
-                writer.submit(c, c->session.takeOutputItems());
+                flushIfBurst(c);
               }
           };
       targetWorld.observers().entityTakenObserver =
@@ -1512,7 +1565,7 @@ int runServer(int argc, char **argv) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
                 c->session.sendTakeItemEntity(collectorId, targetId, amount);
-                writer.submit(c, c->session.takeOutputItems());
+                flushIfBurst(c);
               }
           };
       targetWorld.observers().entityEventObserver =
@@ -1520,7 +1573,7 @@ int runServer(int argc, char **argv) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
                 c->session.sendEntityEvent(entityId, eventId);
-                writer.submit(c, c->session.takeOutputItems());
+                flushIfBurst(c);
               }
           };
       targetWorld.observers().hurtAnimationObserver =
@@ -1528,7 +1581,7 @@ int runServer(int argc, char **argv) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
                 c->session.sendHurtAnimation(entityId, hurtDir);
-                writer.submit(c, c->session.takeOutputItems());
+                flushIfBurst(c);
               }
           };
       targetWorld.observers().entityAnimateObserver =
@@ -1536,7 +1589,7 @@ int runServer(int argc, char **argv) {
             for (auto &c : connections)
               if (!c->dead && &c->session.world() == wp) {
                 c->session.sendAnimate(entityId, action);
-                writer.submit(c, c->session.takeOutputItems());
+                flushIfBurst(c);
               }
           };
     };
@@ -1604,7 +1657,7 @@ int runServer(int argc, char **argv) {
             owner->session.switchDimension(
                 *targetLevel->world, targetLevel->stem, req.transition.position,
                 newYaw, clampedPitch, req.transition.deltaMovement);
-            writer.submit(owner, owner->session.takeOutputItems());
+            flushConnection(owner);
             return true;
           });
     } else {
@@ -1682,12 +1735,12 @@ int runServer(int argc, char **argv) {
             owner->session.switchDimension(*targetLevel->world,
                                            targetLevel->stem, pos, yaw, pitch,
                                            {});
-            writer.submit(owner, owner->session.takeOutputItems());
+            flushConnection(owner);
             return;
           }
         }
         owner->session.teleportPlayer(pos, yaw, pitch);
-        writer.submit(owner, owner->session.takeOutputItems());
+        flushConnection(owner);
         return;
       }
       entity.position = pos;
@@ -1704,7 +1757,7 @@ int runServer(int argc, char **argv) {
         if (!c->dead && !c->session.closed() &&
             c->session.phase() == Phase::Play) {
           c->session.sendSystemChat(message);
-          writer.submit(c, c->session.takeOutputItems());
+          flushConnection(c);
         }
       }
     };
@@ -1746,7 +1799,7 @@ int runServer(int argc, char **argv) {
       for (auto &c : connections)
         if (!c->dead && !c->session.closed()) {
           c->session.sendDifficulty(d, locked);
-          writer.submit(c, c->session.takeOutputItems());
+          flushConnection(c);
         }
     };
     commandContext.setPlayerGameMode = [&](std::string_view target,
@@ -1758,7 +1811,7 @@ int runServer(int argc, char **argv) {
           continue;
         if (c->session.username() == target) {
           c->session.setGameMode(mode);
-          writer.submit(c, c->session.takeOutputItems());
+          flushConnection(c);
           ++updated;
         }
       }
@@ -1772,7 +1825,7 @@ int runServer(int argc, char **argv) {
         for (auto &c : connections)
           if (!c->dead && !c->session.closed()) {
             c->session.sendWorldClockUpdate(clock);
-            writer.submit(c, c->session.takeOutputItems());
+            flushConnection(c);
           }
       };
       commandContext.gameRulesChanged = [&]() {
@@ -1791,7 +1844,7 @@ int runServer(int argc, char **argv) {
           if (!c->dead && !c->session.closed()) {
             c->session.setWorldClockSource(worldSet->metadata().worldClocks,
                                            rules.advanceTime);
-            writer.submit(c, c->session.takeOutputItems());
+            flushConnection(c);
           }
       };
     }
@@ -1812,8 +1865,12 @@ int runServer(int argc, char **argv) {
       std::cout << "CONSOLE ready: type /tick ... (stop to shut down)"
                 << std::endl;
     while (!stopRequested && (!maxTicks || ticks < maxTicks)) {
-      if (worldSet)
+      if (worldSet) {
         worldSet->pumpAll();
+        for (auto &c : connections)
+          if (!c->dead)
+            flushConnection(c);
+      }
       // Console commands run on the server thread between ticks, so they can
       // never interleave with a running simulation.
       if (consoleEnabled)
@@ -1848,7 +1905,7 @@ int runServer(int argc, char **argv) {
               for (auto &c : connections)
                 if (!c->dead && !c->session.closed()) {
                   c->session.sendBlockTagUpdate();
-                  writer.submit(c, c->session.takeOutputItems());
+                  flushConnection(c);
                 }
               std::cout << "BLOCK_TAGS reload complete" << std::endl;
             }
@@ -1875,7 +1932,7 @@ int runServer(int argc, char **argv) {
               for (auto &c : connections)
                 if (!c->dead) {
                   c->session.sendCommandMessage(message);
-                  writer.submit(c, c->session.takeOutputItems());
+                  flushConnection(c);
                 }
           }
         }
@@ -1917,6 +1974,7 @@ int runServer(int argc, char **argv) {
         Socket socket(accept(listener.get(), nullptr, nullptr));
         if (socket.get() != invalidSocket && connections.size() < 8) {
           nonblocking(socket.get());
+          setTcpNoDelay(socket.get());
           auto sessionOptions = options;
           if (worldSet) {
             int allocId = 1;
@@ -2006,9 +2064,7 @@ int runServer(int argc, char **argv) {
           else if (!count || !wouldBlock())
             c->dead = true;
         }
-        writer.submit(c, c->session.takeOutputItems());
-        if (c->session.closed())
-          c->closing = true;
+        flushConnection(c);
       }
       for (const auto &connection : connections) {
         const bool present = ticketPlayerDemandActive(
@@ -2042,8 +2098,12 @@ int runServer(int argc, char **argv) {
       // One bounded pump per socket iteration keeps completed I/O and
       // a large frozen-world ticket-removal queue moving without doing work
       // once per connection. Held autosave remains server-tick-only.
-      if (worldSet)
+      if (worldSet) {
         worldSet->pumpAll();
+        for (auto &c : connections)
+          if (!c->dead)
+            flushConnection(c);
+      }
       std::erase_if(connections, [&](const auto &c) {
         const bool remove =
             c->dead.load() || (c->closing.load() && c->flushed.load());
@@ -2078,7 +2138,7 @@ int runServer(int argc, char **argv) {
               c->session.sendTickingState(tickRate);
             if (stepChanged)
               c->session.sendTickingStep(tickRate);
-            writer.submit(c, c->session.takeOutputItems());
+            flushConnection(c);
           }
       };
       // Sync command-driven /tick rate|freeze|step updates before tickRate.tick()
@@ -2103,7 +2163,10 @@ int runServer(int argc, char **argv) {
           world.drainLightPublications();
         }
         for (auto &c : connections)
-          if (!c->dead.load()) c->session.tick();
+          if (!c->dead.load()) {
+            c->session.tick();
+            flushIfBurst(c);
+          }
         if (tickRate.runsNormally()) {
           if (worldSet) {
             for (const auto &level : worldSet->levels())
@@ -2148,9 +2211,7 @@ int runServer(int argc, char **argv) {
           if (!c->dead) {
             if (timingReport && tickReportEnabled)
               c->session.sendTickTime(timingReport->milliseconds, world.gameTime(), timingReport->ticks);
-            writer.submit(c, c->session.takeOutputItems());
-            if (c->session.closed())
-              c->closing = true;
+            flushConnection(c);
           }
         ++ticks;
         if (ticks == 1 || ticks % 100 == 0)
@@ -2187,7 +2248,7 @@ int runServer(int argc, char **argv) {
                                  {std::to_string(report->ticksPerSecond),
                                   text.str()},
                                  false, true});
-            writer.submit(c, c->session.takeOutputItems());
+            flushConnection(c);
           }
       }
     }

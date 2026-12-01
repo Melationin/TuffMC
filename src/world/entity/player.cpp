@@ -70,15 +70,21 @@ void PlayerFoodData::tick(World &world, ServerPlayer &player, bool naturalRegen,
 
 void ItemCooldowns::tick() {
   ++tickCount_;
+  if (endTicks_.empty())
+    return;
+  std::vector<std::string> expired;
   for (auto it = endTicks_.begin(); it != endTicks_.end();) {
     if (it->second <= tickCount_) {
-      std::string expired = it->first;
-      it = endTicks_.erase(it);
       if (onCooldownChanged)
-        onCooldownChanged(expired, 0);
+        expired.push_back(it->first);
+      it = endTicks_.erase(it);
     } else {
       ++it;
     }
+  }
+  if (onCooldownChanged) {
+    for (const std::string &itemId : expired)
+      onCooldownChanged(itemId, 0);
   }
 }
 

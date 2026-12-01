@@ -1006,7 +1006,7 @@ private:
   };
   std::unique_ptr<ExplosionWorkspace, ExplosionWorkspaceDeleter>
       explosionWorkspace_;
-  std::map<int, MapItemSavedData> maps_;
+  phmap::flat_hash_map<int, MapItemSavedData> maps_;
   int nextMapId_ = 0;
 };
 } // namespace tuff

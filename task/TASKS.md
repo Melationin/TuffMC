@@ -405,3 +405,23 @@
   - `cmake --build build --parallel` 零错误。
   - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**。
 - 明确没做：未运行真实 26.1 JVM 服务端逐刻差分，结论属于「26.1 源码对照 + C++ 103 项 CTest 回归」。
+
+---
+
+### 2026-12-01 — 网络热路径、数据同步与核心容器性能重构（清零 95 处热路径 `std::map`/`std::set`）
+
+- 范围：
+  1. **协议注册表与帧编解码零开销化**（`wire.hpp`/`wire.cpp`）：
+     - 5 项稠密整型表（`states_`/`flags_`/`itemNames_`/`enchantmentNames_`/`instrumentNames_`）由 `std::map<int, ...>` 改为 O(1) 扁平 `std::vector`；11 项字符串注册表 + `encodeCommandTree` 换为支持零分配 `std::string_view` 查找的 `phmap::flat_hash_map`。
+     - 新增零临时分配原地帧化 `frameInto(Bytes &, int, span)` 与零 `memmove` 游标拆帧 `popFrameView(span, size_t &)`。
+  2. **网络会话热路径、`PacketIdCache`、批提交与 `TCP_NODELAY`**（`session.hpp`/`session.cpp`/`session_tracking.cpp`/`server_main.cpp`）：
+     - `ProtocolData` 启动期预缓存全部 52 项高频 Play clientbound `PacketIdCache`（热路径发包零字符串拼接、零树查找）；`Session` 全部 10 项红黑树表改用 `phmap::flat_hash_map`/`flat_hash_set`（`uint64_t` 打包区块键），`pendingChunks_` 由 `std::vector` 改为 `std::deque`（O(1) `pop_front`）。
+     - `Session::receive` 改用 `popFrameView` 游标循环 + 单次收尾压缩；`NetworkWriter` 对非延迟包走 `frameInto` 直接原地写入 `connection.pending`；接入 `TCP_NODELAY = 1`。
+     - `server_main.cpp` 各类逐事件 observer 改为 `flushIfBurst`（>= 64 包或关闭时流式刷新）+ 在广播边界/读包后/刻尾统一 `flushConnection` 批提交，消除 `OutboundQueue<4096>` 槽位碎片与 `futex` 风暴。
+     - `syncEntities` 零分配快路径：复用 `entityScanScratch_` / `removedEntityIdsScratch_`、`forEachSectionInChunkRange` 直扫、`sendPassengers` 无乘客 `O(1)` 跳过、`sendEntityChanges`/`syncSelfEntityData` 先比 `revision()`、`sendEntityEquipment` 改用栈 `std::array`。
+  3. **加载票、区块生命周期与世界/实体核心容器扁平化**（`tickets.hpp/.cpp`、`world_chunk_manager.hpp`、`chunk_manager/*.cpp`、`chunk_lifecycle.cpp`、`terrain_codec.cpp`、`world.hpp`、`player.hpp/.cpp`、`entity.hpp`）：
+     - 60 处无序 `ChunkTicketPos`/`EntityUuid`/`string` 红黑树容器替换为 `phmap::flat_hash_map`/`flat_hash_set`（保留时间有序的冷却集合与有序合并编辑补丁），全仓 `std::map`/`std::set` 由 278 降至 183（`network/` 31 → 3，`tickets/wcm/lifecycle/terrain_codec` 67 → 7）。
+- 构建与验证：
+  - `cmake --build build --parallel`：0 错误。
+  - `ctest --test-dir build --output-on-failure -j8`：**103/103 全部通过**（`wire`、`protocol`、`player_protocol`、`protocol_socket`、`protocol_backpressure`、`tickets`、`world_chunk_manager`、`chunk_lifecycle`、`safesave_order_parity`、`terrain_codec` 全绿）。
+- 明确没做：协议 zlib 压缩（`set_compression`）与多人共享广播编码（同区块/同实体跨连接共享 `shared_ptr<const Bytes>`）留待后续独立里程碑；未运行真实 26.1 JVM 服务端差分。

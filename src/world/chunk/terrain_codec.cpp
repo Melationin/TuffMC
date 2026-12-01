@@ -1,4 +1,5 @@
 #include "tuff/world/chunk/terrain_codec.hpp"
+#include "tuff/core/hash.hpp"
 
 #include <algorithm>
 #include <array>
@@ -6,7 +7,6 @@
 #include <cmath>
 #include <bitset>
 #include <limits>
-#include <set>
 #include <tuple>
 
 namespace tuff::terrain {
@@ -16,6 +16,20 @@ constexpr std::int32_t kDataVersion = 4786;
 constexpr std::size_t kCells = 4096;
 constexpr std::int32_t kMinChunkCoordinate = -1875000;
 constexpr std::int32_t kMaxChunkCoordinate = 1874999;
+
+struct BlockTupleHash {
+  std::size_t operator()(const std::tuple<int, int, int> &p) const noexcept {
+    const std::uint64_t x = static_cast<std::uint32_t>(std::get<0>(p));
+    const std::uint64_t y = static_cast<std::uint32_t>(std::get<1>(p));
+    const std::uint64_t z = static_cast<std::uint32_t>(std::get<2>(p));
+    std::uint64_t h = (x << 32) | z;
+    h ^= y * 0x9E3779B97F4A7C15ULL;
+    h += 0x9E3779B97F4A7C15ULL;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    return static_cast<std::size_t>(h ^ (h >> 31));
+  }
+};
 
 const nbt::Tag *field(const nbt::Tag &root, std::string_view key) {
   return root.get(std::string(key));
@@ -379,9 +393,10 @@ bool parseMovingPistonEntity(const nbt::Tag &entry, int chunkX, int chunkZ,
       return false;
     }
   }
-  static const std::set<std::string> allowed{
-      "id", "x", "y", "z", "keepPacked", "components",
-      "blockState", "facing", "progress", "extending", "source"};
+  static const phmap::flat_hash_set<std::string, AnkerlStringHash,
+                                    std::equal_to<>>
+      allowed{"id", "x", "y", "z", "keepPacked", "components",
+              "blockState", "facing", "progress", "extending", "source"};
   for (const auto &[key, value] : entry.compound) {
     (void)value;
     if (!allowed.contains(key)) {
@@ -392,10 +407,10 @@ bool parseMovingPistonEntity(const nbt::Tag &entry, int chunkX, int chunkZ,
   return true;
 }
 
-std::set<std::tuple<int, int, int>>
+phmap::flat_hash_set<std::tuple<int, int, int>, BlockTupleHash>
 movingPistonTerrainCells(const std::vector<Section> &sections, int chunkX,
                          int chunkZ) {
-  std::set<std::tuple<int, int, int>> result;
+  phmap::flat_hash_set<std::tuple<int, int, int>, BlockTupleHash> result;
   for (const Section &section : sections) {
     if (!section.blockStates)
       continue;
@@ -473,7 +488,7 @@ struct SectionPatchGroup {
   nbt::Tag *palette = nullptr;
   nbt::Tag *data = nullptr;
   std::vector<std::size_t> editIndices;
-  std::map<BlockState::Id, std::size_t> paletteIndex;
+  phmap::flat_hash_map<BlockState::Id, std::size_t> paletteIndex;
 };
 
 class EditView {
@@ -631,7 +646,7 @@ bool prepareSectionPatch(SectionPatchGroup &group, const EditView &edits,
     return false;
   }
 
-  std::set<BlockState::Id> missingStates;
+  phmap::flat_hash_set<BlockState::Id> missingStates;
   for (std::size_t editIndex : selectedSectionEdits(group, edits)) {
     const BlockState::Id id = edits.stateId(editIndex);
     if (!group.paletteIndex.contains(id))
@@ -668,7 +683,8 @@ bool applySectionPatch(SectionPatchGroup &group, const EditView &edits,
   const std::vector<std::size_t> selected =
       selectedSectionEdits(group, edits);
 
-  std::map<BlockState::Id, std::size_t> targetIndex = group.paletteIndex;
+  phmap::flat_hash_map<BlockState::Id, std::size_t> targetIndex =
+      group.paletteIndex;
   std::vector<nbt::Tag> addedPalette;
   std::size_t changed = 0;
   for (std::size_t editIndex : selected) {
@@ -735,7 +751,7 @@ bool validateSectionsReadOnly(const nbt::Tag &root, std::string &error,
     error = "sections is not a compound list";
     return false;
   }
-  std::set<int> sectionYs;
+  phmap::flat_hash_set<int> sectionYs;
   for (const nbt::Tag &section : sections->list) {
     std::int8_t y = 0;
     if (!parseSectionY(section, y)) {
@@ -916,7 +932,7 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
     result.detail = "sections is not a compound list";
     return result;
   }
-  std::set<int> sectionYs;
+  phmap::flat_hash_set<int> sectionYs;
   for (const nbt::Tag &sectionTag : sections->list) {
     std::int8_t y = 0;
     if (!parseSectionY(sectionTag, y)) {
@@ -1038,7 +1054,8 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
       result.detail = "block_entities is invalid";
       return result;
     }
-    std::set<std::tuple<int, int, int>> pistonPositions;
+    phmap::flat_hash_set<std::tuple<int, int, int>, BlockTupleHash>
+        pistonPositions;
     for (const nbt::Tag &entry : blockEntities->list) {
       if (entry.type != 10) {
         result.status = DecodeStatus::Corrupt;
@@ -1225,7 +1242,7 @@ bool patchBlockEntities(nbt::RootTag &root,
   const int chunkX = integer(root.value, "xPos").value();
   const int chunkZ = integer(root.value, "zPos").value();
 
-  std::set<std::tuple<int, int, int>> seenPositions;
+  phmap::flat_hash_set<std::tuple<int, int, int>, BlockTupleHash> seenPositions;
   for (const nbt::Tag &entry : blockEntities) {
     if (entry.type != 10) {
       error = "block entity entry is not a compound";
@@ -1270,7 +1287,7 @@ bool patchMovingPistonEntities(
     return false;
   const int chunkX = integer(root.value, "xPos").value();
   const int chunkZ = integer(root.value, "zPos").value();
-  std::set<std::tuple<int, int, int>> expected;
+  phmap::flat_hash_set<std::tuple<int, int, int>, BlockTupleHash> expected;
   for (const MovingPistonEntity &entity : entities) {
     if ((entity.x >> 4) != chunkX || (entity.z >> 4) != chunkZ) {
       error = "moving piston entity is outside its chunk";
@@ -1291,7 +1308,8 @@ bool patchMovingPistonEntities(
     }
   }
 
-  std::set<std::tuple<int, int, int>> terrainPositions;
+  phmap::flat_hash_set<std::tuple<int, int, int>, BlockTupleHash>
+      terrainPositions;
   const nbt::Tag *sections = field(root.value, "sections");
   for (const nbt::Tag &section : sections->list) {
     const nbt::Tag *states = field(section, "block_states");
@@ -1411,7 +1429,7 @@ bool patchChunkLight(nbt::RootTag &root, const ChunkLightPatch &patch,
   error.clear();
   if (!validateEditableRoot(root, error))
     return false;
-  std::set<std::int8_t> seenPatchYs;
+  phmap::flat_hash_set<std::int8_t> seenPatchYs;
   for (const SectionLightPatch &entry : patch.sections) {
     if (!seenPatchYs.insert(entry.y).second) {
       error = "duplicate light section Y";
@@ -1419,7 +1437,7 @@ bool patchChunkLight(nbt::RootTag &root, const ChunkLightPatch &patch,
     }
   }
   nbt::Tag *sections = mutableField(root.value, "sections");
-  std::map<std::int8_t, std::size_t> existingIndex;
+  phmap::flat_hash_map<std::int8_t, std::size_t> existingIndex;
   for (std::size_t i = 0; i < sections->list.size(); ++i) {
     std::int8_t y = 0;
     if (!parseSectionY(sections->list[i], y)) {
@@ -1443,7 +1461,7 @@ bool patchChunkLight(nbt::RootTag &root, const ChunkLightPatch &patch,
       eraseCompoundField(sec, "SkyLight");
     }
   } else {
-    std::map<std::int8_t, const SectionLightPatch *> patchByY;
+    phmap::flat_hash_map<std::int8_t, const SectionLightPatch *> patchByY;
     for (const SectionLightPatch &entry : patch.sections)
       patchByY.emplace(entry.y, &entry);
 

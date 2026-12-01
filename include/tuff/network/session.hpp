@@ -1,14 +1,15 @@
 #pragma once
 // 原生协议 775 会话状态机与协议数据定义：管理握手、登录、配置、游戏阶段流转，
 // 玩家库存/容器同步、区块与光照增量推送、实体追踪及指令下发，与底层 Socket I/O 完全解耦。
+#include "parallel_hashmap/phmap.h"
 #include "tuff/commands/command.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/network/wire.hpp"
 #include <array>
 #include <atomic>
-#include <map>
-#include <set>
+#include <cstdint>
+#include <deque>
 
 namespace tuff {
 class AbstractVillager;
@@ -21,12 +22,67 @@ struct MenuClickContext;
 // 由固定版本的原版编解码器导出的不可变协议数据（对齐 26.1 / 协议 775）。
 // 所有网络注册表 ID 均严格来自该导出数据，绝不从本模拟器较小的内置注册表中推断。
 struct ProtocolData {
+  struct PlayPacketIds {
+    int blockUpdate = -1;
+    int sectionBlocksUpdate = -1;
+    int blockEvent = -1;
+    int levelEvent = -1;
+    int sound = -1;
+    int soundEntity = -1;
+    int levelParticles = -1;
+    int blockEntityData = -1;
+    int explode = -1;
+    int forgetLevelChunk = -1;
+    int chunkBatchStart = -1;
+    int chunkBatchFinished = -1;
+    int levelChunkWithLight = -1;
+    int lightUpdate = -1;
+    int setChunkCacheCenter = -1;
+    int bundleDelimiter = -1;
+    int addEntity = -1;
+    int removeEntities = -1;
+    int setEntityData = -1;
+    int setEquipment = -1;
+    int setPassengers = -1;
+    int setEntityMotion = -1;
+    int entityPositionSync = -1;
+    int moveEntityPosRot = -1;
+    int moveEntityPos = -1;
+    int moveEntityRot = -1;
+    int rotateHead = -1;
+    int entityEvent = -1;
+    int hurtAnimation = -1;
+    int animate = -1;
+    int takeItemEntity = -1;
+    int playerInfoUpdate = -1;
+    int playerInfoRemove = -1;
+    int keepAlive = -1;
+    int setTime = -1;
+    int setHealth = -1;
+    int cooldown = -1;
+    int gameEvent = -1;
+    int systemChat = -1;
+    int mapItemData = -1;
+    int openBook = -1;
+    int playerPosition = -1;
+    int containerSetSlot = -1;
+    int containerSetContent = -1;
+    int containerSetData = -1;
+    int setExperience = -1;
+    int updateMobEffect = -1;
+    int removeMobEffect = -1;
+    int tickingState = -1;
+    int tickingStep = -1;
+    int changeDifficulty = -1;
+    int setPlayerInventory = -1;
+  };
   explicit ProtocolData(const std::filesystem::path &directory);
   Registry registry;
   std::vector<Bytes> configuration;
-  std::map<std::string, int> packetIds, blockIds;
-  std::map<std::string, int> explosionEffectIds;
-  std::map<std::string, int> dimensionTypeIds;
+  phmap::flat_hash_map<std::string, int> packetIds, blockIds;
+  phmap::flat_hash_map<std::string, int> explosionEffectIds;
+  phmap::flat_hash_map<std::string, int> dimensionTypeIds;
+  PlayPacketIds playClientbound;
   int dimensionId = 0;
   // 来自 registry_ids.tsv 的官方 26.1 world_clock 注册表 ID，顺序固定为 overworld、the_end；
   // 两者均存在于本 ProtocolData 实际向客户端下发的 configuration 数据包中。
@@ -35,6 +91,14 @@ struct ProtocolData {
              std::string_view name) const;
   int dimensionTypeId(std::string_view id) const;
 };
+inline std::uint64_t packChunkPosKey(int x, int z) noexcept {
+  return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
+         static_cast<std::uint32_t>(z);
+}
+inline std::pair<int, int> unpackChunkPosKey(std::uint64_t k) noexcept {
+  return {static_cast<int>(static_cast<std::int32_t>(k >> 32)),
+          static_cast<int>(static_cast<std::int32_t>(k & 0xffffffffu))};
+}
 using Uuid = std::array<std::uint8_t, 16>;
 Uuid offlineUuid(std::string_view name);
 // 把实体持久化 UUID（4 个 int32：msb 高/低、lsb 高/低）展开成协议的 16 字节大端形式。
@@ -179,6 +243,8 @@ public:
   std::vector<Bytes> takeOutput();
   // 排空尚未组帧的 OutPacket 工作项，交由网络写线程编码发送。
   std::vector<OutPacket> takeOutputItems();
+  std::size_t pendingOutputCount() const noexcept { return output_.size(); }
+  bool hasPendingOutput() const noexcept { return !output_.empty(); }
   Phase phase() const { return phase_; }
   bool closed() const { return phase_ == Phase::Closed; }
   const std::string &error() const { return error_; }
@@ -348,7 +414,7 @@ private:
   const ProtocolData &data_;
   ServerOptions options_;
   std::shared_ptr<ServerPlayer> playerEntity_;
-  std::map<int, Uuid> knownPlayerInfo_;
+  phmap::flat_hash_map<int, Uuid> knownPlayerInfo_;
   std::string currentDimensionId_;
   std::string currentDimensionTypeId_;
   const command::Dispatcher *commands_ = nullptr;
@@ -428,7 +494,7 @@ private:
   bool syncingPlayerEquipment_ = false;
   int nextContainerId_ = 1;
   ItemStack carriedItem_;
-  std::map<int, int> bundleSelectedItems_;
+  phmap::flat_hash_map<int, int> bundleSelectedItems_;
   std::array<ItemStack, 4> craftingGrid_{};
   ItemStack craftingOutput_;
   int invQuickCraftMode_ = -1;
@@ -437,25 +503,27 @@ private:
   bool isDestroyingBlock_ = false;
   Pos destroyPos_{};
   std::int64_t destroyStartTick_ = 0;
-  std::map<int, TrackedEntity> trackedEntities_;
+  phmap::flat_hash_map<int, TrackedEntity> trackedEntities_;
+  std::vector<Entity *> entityScanScratch_;
+  std::vector<int> removedEntityIdsScratch_;
   struct ChangedBlock {
     std::uint64_t section;
     std::uint32_t order;
     std::uint16_t local;
   };
   std::vector<ChangedBlock> changedBlocks_;
-  std::set<std::pair<int, int>> availableChunks_, sentChunks_;
-  std::vector<std::pair<int, int>> pendingChunks_;
-  std::set<std::pair<int, int>> awaitingLightChunks_;
+  phmap::flat_hash_set<std::uint64_t> availableChunks_, sentChunks_;
+  std::deque<std::pair<int, int>> pendingChunks_;
+  phmap::flat_hash_set<std::uint64_t> awaitingLightChunks_;
   std::function<bool(int, int)> managedResidency_;
   std::function<std::vector<std::pair<int, int>>()> managedChunks_;
-  std::set<std::pair<int, int>> managedPendingResidency_;
-  std::map<std::pair<int, int>, std::shared_ptr<std::atomic<bool>>>
+  phmap::flat_hash_set<std::uint64_t> managedPendingResidency_;
+  phmap::flat_hash_map<std::uint64_t, std::shared_ptr<std::atomic<bool>>>
       chunkGenerations_;
   // 独立维护的逐层（方块光/天空光）增量基准：仅保存层版本号、区块尺寸以及
   // 光照工作线程提供的脏区段元数据；页内容变为可变后绝不在主线程做字节级差分。
-  std::map<std::pair<int, int>, LightLayerVersion> sentChunkBlockLight_;
-  std::map<std::pair<int, int>, LightLayerVersion> sentChunkSkyLight_;
+  phmap::flat_hash_map<std::uint64_t, LightLayerVersion> sentChunkBlockLight_;
+  phmap::flat_hash_map<std::uint64_t, LightLayerVersion> sentChunkSkyLight_;
   std::optional<std::pair<int, int>> chunkCenter_;
   bool awaitingChunkBatch_ = false;
   bool inSendChunkBatch_ = false;

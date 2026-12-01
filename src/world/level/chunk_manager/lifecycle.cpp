@@ -1092,7 +1092,7 @@ ChunkShutdownResult WorldChunkManager::close() {
     world_.drainLightPublications();
     processLightSaveCompletions();
   };
-  std::set<ChunkTicketPos> unsaved;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> unsaved;
   std::vector<ChunkTicketPos> savedCandidates;
   try {
     if (LightService *light = world_.lightService()) {

@@ -1612,14 +1612,19 @@ private:
   std::mutex resultsMutex_;
   std::deque<Result> results_;
 
-  std::map<ChunkTicketPos, Entry> entries_;
-  std::map<ChunkTicketPos, WorkerTemplate> templates_;
-  std::map<ChunkTicketPos, WorkerEntityTemplate> entityTemplates_;
-  std::map<ChunkTicketPos, PendingGenerated> pendingGenerated_;
-  std::map<ChunkTicketPos, std::uint64_t> workerEpochs_;
+  phmap::flat_hash_map<ChunkTicketPos, Entry, ChunkTicketPosHash> entries_;
+  phmap::flat_hash_map<ChunkTicketPos, WorkerTemplate, ChunkTicketPosHash>
+      templates_;
+  phmap::flat_hash_map<ChunkTicketPos, WorkerEntityTemplate, ChunkTicketPosHash>
+      entityTemplates_;
+  phmap::flat_hash_map<ChunkTicketPos, PendingGenerated, ChunkTicketPosHash>
+      pendingGenerated_;
+  phmap::flat_hash_map<ChunkTicketPos, std::uint64_t, ChunkTicketPosHash>
+      workerEpochs_;
   // Version is paired with the worker lifecycle epoch; a late save cannot
   // make a newer same-coordinate generation look written.
-  std::map<ChunkTicketPos, std::pair<std::uint64_t, std::uint64_t>>
+  phmap::flat_hash_map<ChunkTicketPos, std::pair<std::uint64_t, std::uint64_t>,
+                       ChunkTicketPosHash>
       workerWrittenVersions_;
   std::uint64_t nextEpoch_ = 0;
   bool hasGenerator_ = false;

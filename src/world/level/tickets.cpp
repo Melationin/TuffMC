@@ -164,7 +164,7 @@ TicketStorage::applyBatch(std::span<const TicketOperation> operations) {
   if (operations.empty())
     return result;
 
-  std::set<ChunkTicketPos> affected;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> affected;
   for (const TicketOperation &operation : operations)
     affected.insert(operation.position);
 
@@ -172,7 +172,7 @@ TicketStorage::applyBatch(std::span<const TicketOperation> operations) {
     int loading = ticket_levels::NoTicketSource;
     int simulation = ticket_levels::NoTicketSource;
   };
-  std::map<ChunkTicketPos, Before> before;
+  phmap::flat_hash_map<ChunkTicketPos, Before, ChunkTicketPosHash> before;
   for (const ChunkTicketPos &position : affected) {
     const auto found = tickets_.find(position);
     if (found == tickets_.end())
@@ -553,8 +553,8 @@ std::vector<ChunkLevelChange> ChunkLevelGraph::applySourceChanges(
     int oldLevel;
     int newLevel;
   };
-  std::map<ChunkTicketPos, int> oldEffective;
-  std::set<ChunkTicketPos> touched;
+  phmap::flat_hash_map<ChunkTicketPos, int, ChunkTicketPosHash> oldEffective;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> touched;
   for (const TicketSourceChange &change : changes) {
     if (change.demand != demand_)
       continue;
@@ -588,7 +588,7 @@ std::vector<ChunkLevelChange> ChunkLevelGraph::applySourceChanges(
   // The old and new influence square for each changed source is exactly its
   // Chebyshev radius storedBelow()-1-level. Merge row intervals first so large
   // view-distance batches do not insert every source square separately.
-  std::map<int, std::vector<std::pair<int, int>>> rows;
+  phmap::flat_hash_map<int, std::vector<std::pair<int, int>>> rows;
   for (const EffectiveSource &change : effective) {
     const int oldRadius = change.oldLevel < storedBelow()
                               ? storedBelow() - 1 - change.oldLevel
@@ -621,7 +621,7 @@ std::vector<ChunkLevelChange> ChunkLevelGraph::applySourceChanges(
     }
   }
 
-  std::set<ChunkTicketPos> affected;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> affected;
   for (auto &[z, intervals] : rows) {
     std::sort(intervals.begin(), intervals.end());
     std::vector<std::pair<int, int>> merged;
@@ -675,7 +675,7 @@ std::vector<ChunkLevelChange> ChunkLevelGraph::applySourceChanges(
     }
   }
 
-  std::map<ChunkTicketPos, int> next;
+  phmap::flat_hash_map<ChunkTicketPos, int, ChunkTicketPosHash> next;
   for (int level = 0; level < storedBelow(); ++level) {
     for (const ChunkTicketPos &position : buckets[static_cast<std::size_t>(level)]) {
       const auto found = next.find(position);
@@ -746,8 +746,9 @@ TicketStorageChange TicketStorage::restorePersistentTickets(
   TicketStorageChange result;
   if (tickets.empty())
     return result;
-  std::set<ChunkTicketPos> affected;
-  std::map<ChunkTicketPos, std::pair<int, int>> oldLevels;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> affected;
+  phmap::flat_hash_map<ChunkTicketPos, std::pair<int, int>, ChunkTicketPosHash>
+      oldLevels;
   for (const auto &[position, ticket] : tickets) {
     if (affected.insert(position).second)
       oldLevels.emplace(
@@ -1047,9 +1048,10 @@ TicketSourceUpdate TicketSourceManager::removePlayer(PlayerTicketId id) {
                             removedSimulation ? 1 : 0);
 }
 
-std::map<ChunkTicketPos, std::size_t>
+phmap::flat_hash_map<ChunkTicketPos, std::size_t, ChunkTicketPosHash>
 TicketSourceManager::rebuildLoadingCoverage(int radius) {
-  std::map<ChunkTicketPos, std::size_t> coverage;
+  phmap::flat_hash_map<ChunkTicketPos, std::size_t, ChunkTicketPosHash>
+      coverage;
   for (const auto &[id, player] : players_) {
     (void)id;
     for (int x = -radius; x <= radius; ++x)

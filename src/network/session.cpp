@@ -10,6 +10,7 @@
 #include "tuff/world/item/item_wire_codec.hpp"
 #include "tuff/world/level/map_data.hpp"
 #include <cmath>
+#include <cstring>
 #include <numbers>
 #include "tuff/world/level/world_observers.hpp"
 
@@ -139,12 +140,112 @@ ProtocolData::ProtocolData(const std::filesystem::path &directory)
   if (!timelineRegistryFrame)
     throw ProtocolError(
         "configuration is missing the timeline registry frame");
+  playClientbound.blockUpdate = packet("play", "clientbound", "block_update");
+  playClientbound.sectionBlocksUpdate =
+      packet("play", "clientbound", "section_blocks_update");
+  playClientbound.blockEvent = packet("play", "clientbound", "block_event");
+  playClientbound.levelEvent = packet("play", "clientbound", "level_event");
+  playClientbound.sound = packet("play", "clientbound", "sound");
+  playClientbound.soundEntity = packet("play", "clientbound", "sound_entity");
+  playClientbound.levelParticles =
+      packet("play", "clientbound", "level_particles");
+  playClientbound.blockEntityData =
+      packet("play", "clientbound", "block_entity_data");
+  playClientbound.explode = packet("play", "clientbound", "explode");
+  playClientbound.forgetLevelChunk =
+      packet("play", "clientbound", "forget_level_chunk");
+  playClientbound.chunkBatchStart =
+      packet("play", "clientbound", "chunk_batch_start");
+  playClientbound.chunkBatchFinished =
+      packet("play", "clientbound", "chunk_batch_finished");
+  playClientbound.levelChunkWithLight =
+      packet("play", "clientbound", "level_chunk_with_light");
+  playClientbound.lightUpdate = packet("play", "clientbound", "light_update");
+  playClientbound.setChunkCacheCenter =
+      packet("play", "clientbound", "set_chunk_cache_center");
+  playClientbound.bundleDelimiter =
+      packet("play", "clientbound", "bundle_delimiter");
+  playClientbound.addEntity = packet("play", "clientbound", "add_entity");
+  playClientbound.removeEntities =
+      packet("play", "clientbound", "remove_entities");
+  playClientbound.setEntityData =
+      packet("play", "clientbound", "set_entity_data");
+  playClientbound.setEquipment = packet("play", "clientbound", "set_equipment");
+  playClientbound.setPassengers =
+      packet("play", "clientbound", "set_passengers");
+  playClientbound.setEntityMotion =
+      packet("play", "clientbound", "set_entity_motion");
+  playClientbound.entityPositionSync =
+      packet("play", "clientbound", "entity_position_sync");
+  playClientbound.moveEntityPosRot =
+      packet("play", "clientbound", "move_entity_pos_rot");
+  playClientbound.moveEntityPos =
+      packet("play", "clientbound", "move_entity_pos");
+  playClientbound.moveEntityRot =
+      packet("play", "clientbound", "move_entity_rot");
+  playClientbound.rotateHead = packet("play", "clientbound", "rotate_head");
+  playClientbound.entityEvent = packet("play", "clientbound", "entity_event");
+  playClientbound.hurtAnimation =
+      packet("play", "clientbound", "hurt_animation");
+  playClientbound.animate = packet("play", "clientbound", "animate");
+  playClientbound.takeItemEntity =
+      packet("play", "clientbound", "take_item_entity");
+  playClientbound.playerInfoUpdate =
+      packet("play", "clientbound", "player_info_update");
+  playClientbound.playerInfoRemove =
+      packet("play", "clientbound", "player_info_remove");
+  playClientbound.keepAlive = packet("play", "clientbound", "keep_alive");
+  playClientbound.setTime = packet("play", "clientbound", "set_time");
+  playClientbound.setHealth = packet("play", "clientbound", "set_health");
+  playClientbound.cooldown = packet("play", "clientbound", "cooldown");
+  playClientbound.gameEvent = packet("play", "clientbound", "game_event");
+  playClientbound.systemChat = packet("play", "clientbound", "system_chat");
+  playClientbound.mapItemData = packet("play", "clientbound", "map_item_data");
+  playClientbound.openBook = packet("play", "clientbound", "open_book");
+  playClientbound.playerPosition =
+      packet("play", "clientbound", "player_position");
+  playClientbound.containerSetSlot =
+      packet("play", "clientbound", "container_set_slot");
+  playClientbound.containerSetContent =
+      packet("play", "clientbound", "container_set_content");
+  playClientbound.containerSetData =
+      packet("play", "clientbound", "container_set_data");
+  playClientbound.setExperience =
+      packet("play", "clientbound", "set_experience");
+  playClientbound.updateMobEffect =
+      packet("play", "clientbound", "update_mob_effect");
+  playClientbound.removeMobEffect =
+      packet("play", "clientbound", "remove_mob_effect");
+  playClientbound.tickingState = packet("play", "clientbound", "ticking_state");
+  playClientbound.tickingStep = packet("play", "clientbound", "ticking_step");
+  playClientbound.changeDifficulty =
+      packet("play", "clientbound", "change_difficulty");
+  playClientbound.setPlayerInventory =
+      packet("play", "clientbound", "set_player_inventory");
 }
 int ProtocolData::packet(std::string_view phase, std::string_view flow,
                          std::string_view name) const {
-  auto it = packetIds.find(key(phase, flow, name));
+  char buf[128];
+  const std::size_t total = phase.size() + 1 + flow.size() + 11 + name.size();
+  if (total <= sizeof(buf)) {
+    char *p = buf;
+    std::memcpy(p, phase.data(), phase.size());
+    p += phase.size();
+    *p++ = '/';
+    std::memcpy(p, flow.data(), flow.size());
+    p += flow.size();
+    std::memcpy(p, "/minecraft:", 11);
+    p += 11;
+    std::memcpy(p, name.data(), name.size());
+    const auto it = packetIds.find(std::string_view(buf, total));
+    if (it == packetIds.end())
+      throw ProtocolError("unknown packet " + key(phase, flow, name));
+    return it->second;
+  }
+  const std::string full = key(phase, flow, name);
+  const auto it = packetIds.find(std::string_view(full));
   if (it == packetIds.end())
-    throw ProtocolError("unknown packet " + key(phase, flow, name));
+    throw ProtocolError("unknown packet " + full);
   return it->second;
 }
 
@@ -230,7 +331,9 @@ Session::Session(World &world, const ProtocolData &data, ServerOptions options)
               : normalizeDimensionId(options_.dimensionTypeId)),
       position_(options_.spawn) {
   options_.viewDistance = std::clamp(options_.viewDistance, 2, maxViewDistance);
-  availableChunks_.insert(options_.chunks.begin(), options_.chunks.end());
+  availableChunks_.reserve(options_.chunks.size());
+  for (const auto &[cx, cz] : options_.chunks)
+    availableChunks_.insert(packChunkPosKey(cx, cz));
   if (options_.unlimitedNetwork) {
     chunksPerBatch_ = 64;
     chunkBatchLimit_ = 4096;
@@ -298,7 +401,7 @@ void Session::attachPlayerEntity() {
         Writer out;
         out.varInt(invSlot);
         stack(out, inventory_[invSlot]);
-        send("set_player_inventory", out);
+        packet(data_.playClientbound.setPlayerInventory, std::move(out));
       }
     };
     syncSlotFromPlayer(selectedSlot_, EquipmentSlot::MainHand);
@@ -369,13 +472,13 @@ void Session::sendSetTime() {
   out.i64(world_->gameTime());
   if (!worldClocks_) {
     out.varInt(0);
-    send("set_time", std::move(out));
+    packet(data_.playClientbound.setTime, std::move(out));
     return;
   }
   out.varInt(2);
   writeWorldClock(out, BuiltinWorldClock::Overworld);
   writeWorldClock(out, BuiltinWorldClock::TheEnd);
-  send("set_time", std::move(out));
+  packet(data_.playClientbound.setTime, std::move(out));
 }
 void Session::sendWorldClockUpdate(BuiltinWorldClock clock) {
   if (!worldClocks_ || phase_ != Phase::Play)
@@ -384,7 +487,7 @@ void Session::sendWorldClockUpdate(BuiltinWorldClock clock) {
   out.i64(world_->gameTime());
   out.varInt(1);
   writeWorldClock(out, clock);
-  send("set_time", std::move(out));
+  packet(data_.playClientbound.setTime, std::move(out));
 }
 void Session::packet(int id, const Writer &payload) {
   if (closed())
@@ -413,6 +516,8 @@ void Session::enqueue(OutPacket item) {
     return;
   }
   outputBytes_ += charge;
+  if (output_.empty() && output_.capacity() < 16)
+    output_.reserve(16);
   output_.push_back(std::move(item));
 }
 void Session::queue(Bytes bytes) {
@@ -436,6 +541,8 @@ void Session::send(std::string_view name, Writer &&payload) {
 }
 std::vector<OutPacket> Session::takeOutputItems() {
   outputBytes_ = 0;
+  if (output_.empty())
+    return {};
   return std::exchange(output_, {});
 }
 std::vector<Bytes> Session::takeOutput() {
@@ -478,14 +585,21 @@ void Session::receive(std::span<const std::uint8_t> bytes) {
     if (input_.size() + bytes.size() > 2 * maxFrameSize)
       throw ProtocolError("input backlog exceeded");
     input_.insert(input_.end(), bytes.begin(), bytes.end());
+    std::size_t offset = 0;
     int count = 0;
-    while (auto body = popFrame(input_)) {
+    while (auto body = popFrameView(input_, offset)) {
       if (++count > 4096)
         throw ProtocolError("too many packets in one read");
       Reader reader(*body);
       handle(reader);
       if (closed())
         break;
+    }
+    if (offset == input_.size()) {
+      input_.clear();
+    } else if (offset > 0) {
+      input_.erase(input_.begin(),
+                   input_.begin() + static_cast<std::ptrdiff_t>(offset));
     }
   } catch (const std::exception &) {
     // Avoid copying attacker-controlled parser strings into JSON/NBT errors.
@@ -558,8 +672,8 @@ void Session::handle(Reader &in) {
         throw ProtocolError("bad known packs reply");
       awaitingKnownPacks_ = false;
       for (const auto &bytes : data_.configuration) {
-        auto copy = bytes;
-        const auto body = popFrame(copy);
+        std::size_t off = 0;
+        const auto body = popFrameView(bytes, off);
         if (!body) throw ProtocolError("invalid configuration frame");
         Reader packet(*body);
         const int packetId = packet.varInt();
@@ -681,7 +795,7 @@ void Session::join() {
   out.varInt(0);
   out.varInt(gameMode_);
   out.bool_(true);
-  send("player_info_update", out);
+  packet(data_.playClientbound.playerInfoUpdate, std::move(out));
   out = {};
   const std::uint8_t abilityFlags =
       (gameMode_ == 1) ? 0x0F : ((gameMode_ == 3) ? 0x07 : 0x00);
@@ -707,7 +821,7 @@ void Session::join() {
     Writer permOut;
     permOut.i32(options_.playerId);
     permOut.u8(static_cast<std::uint8_t>(24 + clampedPerm));
-    send("entity_event", std::move(permOut));
+    packet(data_.playClientbound.entityEvent, std::move(permOut));
   }
   if (commandContext_ && commandContext_->ticks) {
     // ServerTickRateManager.updateJoiningPlayer.
@@ -723,7 +837,7 @@ void Session::join() {
   out = {};
   out.u8(13);
   out.f32(0);
-  send("game_event", out);
+  packet(data_.playClientbound.gameEvent, std::move(out));
   sendChunkBatch();
   if (awaitingLightChunks_.empty())
     finishJoin();
@@ -755,7 +869,7 @@ void Session::finishJoin() {
   out = {};
   out.varInt(pendingTeleportId_);
   positionPacket(out, position_, {}, yaw_, pitch_);
-  send("player_position", out);
+  packet(data_.playClientbound.playerPosition, std::move(out));
   broadcastEntities();
   // TODO: recipes, commands, achievements, player avatars and
   // player physics/pushes. This endpoint is a creative editor of loaded chunks.
@@ -768,7 +882,7 @@ void Session::finishRespawn() {
   out.varInt(pendingTeleportId_);
   positionPacket(out, position_, respawnMotion_, yaw_, pitch_);
   respawnMotion_ = {};
-  send("player_position", out);
+  packet(data_.playClientbound.playerPosition, std::move(out));
   sendSetHealth();
   sendExperience();
   sendPlayerInventoryContent();
@@ -881,7 +995,7 @@ void Session::switchOrRespawnDimension(World &targetWorld,
     for (int dx = -options_.viewDistance; dx <= options_.viewDistance; ++dx)
       for (int dz = -options_.viewDistance; dz <= options_.viewDistance; ++dz)
         if (world_->isChunkLoaded(cx0 + dx, cz0 + dz))
-          availableChunks_.emplace(cx0 + dx, cz0 + dz);
+          availableChunks_.insert(packChunkPosKey(cx0 + dx, cz0 + dz));
   }
   refreshChunkView();
   if (world_->isRaining()) {
@@ -892,7 +1006,7 @@ void Session::switchOrRespawnDimension(World &targetWorld,
   out = {};
   out.u8(13);
   out.f32(0);
-  send("game_event", out);
+  packet(data_.playClientbound.gameEvent, std::move(out));
   sendChunkBatch();
   if (awaitingLightChunks_.empty())
     finishRespawn();
@@ -943,7 +1057,7 @@ void Session::sendExperience() {
   out.f32(playerEntity_->experienceProgress);
   out.varInt(playerEntity_->experienceLevel);
   out.varInt(playerEntity_->totalExperience);
-  send("set_experience", std::move(out));
+  packet(data_.playClientbound.setExperience, std::move(out));
 }
 
 void Session::sendMapItemData(int mapId, const MapItemSavedData &data) {
@@ -972,7 +1086,7 @@ void Session::sendMapItemData(int mapId, const MapItemSavedData &data) {
   out.u8(0);
   out.varInt(static_cast<int>(data.colors.size()));
   out.raw(data.colors);
-  send("map_item_data", std::move(out));
+  packet(data_.playClientbound.mapItemData, std::move(out));
 }
 
 void Session::sendMobEffectUpdate(int entityId,
@@ -994,7 +1108,7 @@ void Session::sendMobEffectUpdate(int entityId,
   if (blend)
     flags |= 0x08;
   out.u8(flags);
-  send("update_mob_effect", std::move(out));
+  packet(data_.playClientbound.updateMobEffect, std::move(out));
 }
 
 void Session::sendMobEffectRemove(int entityId, MobEffectId id) {
@@ -1003,7 +1117,7 @@ void Session::sendMobEffectRemove(int entityId, MobEffectId id) {
   Writer out;
   out.varInt(entityId);
   out.varInt(mobEffectRegistryId(id));
-  send("remove_mob_effect", std::move(out));
+  packet(data_.playClientbound.removeMobEffect, std::move(out));
 }
 
 void Session::syncPlayerMobEffects() {
@@ -1020,7 +1134,7 @@ void Session::setSlot(int slot, ItemStack item) {
   Writer out;
   out.varInt(slot);
   stack(out, inventory_[slot]);
-  send("set_player_inventory", out);
+  packet(data_.playClientbound.setPlayerInventory, std::move(out));
 }
 bool Session::canInteract(Pos p) const {
   if (teleportPending_ || !world_->isLoaded(p) || !hasChunk(p))
@@ -1397,7 +1511,7 @@ void Session::play(int id, Reader &in) {
           Writer tp;
           tp.varInt(pendingTeleportId_);
           positionPacket(tp, position_, {}, yaw_, pitch_);
-          send("player_position", std::move(tp));
+          packet(data_.playClientbound.playerPosition, std::move(tp));
         }
       } else if (action == 1) {
         if (!playerEntity_->isRemoved())
@@ -1546,7 +1660,7 @@ void Session::sendTickTime(double milliseconds, std::int64_t tick, std::size_t s
     // ComponentSerialization accepts a network NBT StringTag for literal text.
     nbtText(out, text.str());
     out.bool_(false); // Ordinary chat, as requested by the user.
-    send("system_chat", out);
+    packet(data_.playClientbound.systemChat, std::move(out));
   } catch (const ProtocolError &) {
     disconnect("Tick timing packet failed");
   }
@@ -1557,10 +1671,12 @@ void Session::attachCommands(const command::Dispatcher *dispatcher,
   commandContext_ = context;
 }
 void Session::sendCommandMessage(const command::Message &message) {
+  if (phase_ != Phase::Play)
+    return;
   Writer out;
   nbtTranslate(out, message.key, message.args);
   out.bool_(false); // ClientboundSystemChatPacket(component, overlay=false).
-  send("system_chat", out);
+  packet(data_.playClientbound.systemChat, std::move(out));
 }
 void Session::sendSystemChat(std::string_view text) {
   if (phase_ != Phase::Play)
@@ -1568,7 +1684,7 @@ void Session::sendSystemChat(std::string_view text) {
   Writer out;
   nbtText(out, std::string(text));
   out.bool_(false);
-  send("system_chat", out);
+  packet(data_.playClientbound.systemChat, std::move(out));
 }
 void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
   position_ = pos;
@@ -1588,7 +1704,7 @@ void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
   Writer tp;
   tp.varInt(pendingTeleportId_);
   positionPacket(tp, position_, {}, yaw_, pitch_);
-  send("player_position", std::move(tp));
+  packet(data_.playClientbound.playerPosition, std::move(tp));
 }
 void Session::runCommand(std::string_view line) {
   if (!commands_ || !commandContext_)
@@ -1610,7 +1726,7 @@ void Session::runCommand(std::string_view line) {
     Writer out;
     nbtText(out, "Unknown or incomplete command");
     out.bool_(false);
-    send("system_chat", out);
+    packet(data_.playClientbound.systemChat, std::move(out));
     return;
   }
   // TODO: broadcast=true lines go to every player with the command permission in
@@ -1621,8 +1737,8 @@ void Session::runCommand(std::string_view line) {
 void Session::sendBlockTagUpdate() {
   if (phase_ != Phase::Play || !world_->customBlockTags()) return;
   for (const auto &bytes : data_.configuration) {
-    auto copy = bytes;
-    const auto body = popFrame(copy);
+    std::size_t off = 0;
+    const auto body = popFrameView(bytes, off);
     if (!body) throw ProtocolError("invalid configuration frame");
     Reader packet(*body);
     if (packet.varInt() == data_.packet("configuration", "clientbound", "update_tags")) {
@@ -1685,14 +1801,14 @@ void Session::sendTickingState(const TickRateManager &ticks) {
   Writer out;
   out.f32(ticks.tickrate());
   out.bool_(ticks.isFrozen());
-  send("ticking_state", out);
+  packet(data_.playClientbound.tickingState, std::move(out));
 }
 void Session::sendTickingStep(const TickRateManager &ticks) {
   if (phase_ != Phase::Play)
     return;
   Writer out;
   out.varInt(ticks.frozenTicksToRun());
-  send("ticking_step", out);
+  packet(data_.playClientbound.tickingStep, std::move(out));
 }
 void Session::sendDifficulty(Difficulty difficulty, bool locked) {
   if (phase_ != Phase::Play)
@@ -1700,7 +1816,7 @@ void Session::sendDifficulty(Difficulty difficulty, bool locked) {
   Writer out;
   out.varInt(static_cast<int>(difficulty));
   out.bool_(locked);
-  send("change_difficulty", out);
+  packet(data_.playClientbound.changeDifficulty, std::move(out));
 }
 void Session::sendGameEvent(std::uint8_t event, float param) {
   if (phase_ != Phase::Play || closed())
@@ -1708,7 +1824,7 @@ void Session::sendGameEvent(std::uint8_t event, float param) {
   Writer out;
   out.u8(event);
   out.f32(param);
-  send("game_event", std::move(out));
+  packet(data_.playClientbound.gameEvent, std::move(out));
 }
 void Session::tryPickItem(const ItemStack &wanted) {
   if (wanted.empty())
@@ -1793,13 +1909,13 @@ void Session::setGameMode(int mode) {
   Writer event;
   event.u8(3);
   event.f32(static_cast<float>(mode));
-  send("game_event", event);
+  packet(data_.playClientbound.gameEvent, std::move(event));
   Writer info;
   info.u8(0x04); // UPDATE_GAME_MODE
   info.varInt(1);
   uuid(info, uuid_);
   info.varInt(mode);
-  send("player_info_update", std::move(info));
+  packet(data_.playClientbound.playerInfoUpdate, std::move(info));
   Writer abilities;
   std::uint8_t flags = (mode == 1) ? 0x0D : ((mode == 3) ? 0x07 : 0x00);
   if ((mode == 1 || mode == 3) && (!playerEntity_ || playerEntity_->flying))
@@ -1963,7 +2079,7 @@ void Session::tick() {
       keepAliveSent_ = connectionTicks_;
       Writer out;
       out.i64(*keepAlive_);
-      send("keep_alive", out);
+      packet(data_.playClientbound.keepAlive, std::move(out));
     }
     if (connectionTicks_ % 20 == 0)
       sendSetTime();
@@ -2075,7 +2191,7 @@ void Session::tick() {
         Writer out;
         out.varInt(playerEntity_->id);
         lpVector(out, playerEntity_->deltaMovement);
-        send("set_entity_motion", std::move(out));
+        packet(data_.playClientbound.setEntityMotion, std::move(out));
         playerEntity_->hurtMarked = false;
       }
       if (wasSleeping_ && !playerEntity_->isSleeping()) {
@@ -2090,7 +2206,7 @@ void Session::tick() {
           Writer tp;
           tp.varInt(pendingTeleportId_);
           positionPacket(tp, position_, {}, yaw_, pitch_);
-          send("player_position", std::move(tp));
+          packet(data_.playClientbound.playerPosition, std::move(tp));
         }
       } else {
         wasSleeping_ = playerEntity_->isSleeping();

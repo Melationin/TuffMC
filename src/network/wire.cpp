@@ -5,6 +5,7 @@
 #include "tuff/world/item/item_wire_codec.hpp"
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <limits>
@@ -130,23 +131,54 @@ Pos Reader::position() {
   return {sx(static_cast<std::uint32_t>(n >> 38), 26), sx(n & 0xfff, 12),
           sx((n >> 12) & 0x3ffffff, 26)};
 }
-Bytes frame(int id, std::span<const std::uint8_t> payload) {
-  Writer b;
-  b.varInt(id);
-  b.raw(payload);
-  if (b.data.size() > maxFrameSize)
+namespace {
+constexpr std::size_t varIntByteLength(std::int32_t v) noexcept {
+  auto n = std::bit_cast<std::uint32_t>(v);
+  std::size_t len = 1;
+  while (n >= 128) {
+    n >>= 7;
+    ++len;
+  }
+  return len;
+}
+} // namespace
+void frameInto(Bytes &dst, int id, std::span<const std::uint8_t> payload) {
+  const std::size_t idLen = varIntByteLength(id);
+  if (payload.size() > maxFrameSize || idLen > maxFrameSize - payload.size())
     throw ProtocolError("frame too large");
-  Writer w;
-  w.varInt(static_cast<int>(b.data.size()));
-  w.raw(b.data);
-  return std::move(w.data);
+  const std::size_t frameLen = idLen + payload.size();
+  const std::size_t lenLen =
+      varIntByteLength(static_cast<std::int32_t>(frameLen));
+  const std::size_t oldSize = dst.size();
+  const std::size_t totalAdd = lenLen + frameLen;
+  if (oldSize == 0)
+    dst.reserve(totalAdd);
+  dst.resize(oldSize + totalAdd);
+  std::uint8_t *out = dst.data() + oldSize;
+  const auto writeVarInt = [&out](std::int32_t v) noexcept {
+    auto n = std::bit_cast<std::uint32_t>(v);
+    do {
+      const auto b = n & 127;
+      n >>= 7;
+      *out++ = static_cast<std::uint8_t>(b | (n ? 128 : 0));
+    } while (n);
+  };
+  writeVarInt(static_cast<std::int32_t>(frameLen));
+  writeVarInt(id);
+  if (!payload.empty())
+    std::memcpy(out, payload.data(), payload.size());
+}
+Bytes frame(int id, std::span<const std::uint8_t> payload) {
+  Bytes out;
+  frameInto(out, id, payload);
+  return out;
 }
 Bytes encodeCommandTree(const tuff::command::Node &root) {
   // ClientboundCommandsPacket enumerates nodes breadth first (including redirect
   // targets) and then writes the root index; children and redirects refer to
   // the ids assigned in that same order.
   std::vector<const tuff::command::Node *> order;
-  std::map<const tuff::command::Node *, int> ids;
+  phmap::flat_hash_map<const tuff::command::Node *, int> ids;
   std::deque<const tuff::command::Node *> queue;
   queue.push_back(&root);
   while (!queue.empty()) {
@@ -385,13 +417,17 @@ Bytes encodeCommandTree(const tuff::command::Node &root) {
   out.varInt(0); // root index
   return out.data;
 }
-std::optional<Bytes> popFrame(Bytes &input) {
+std::optional<std::span<const std::uint8_t>>
+popFrameView(std::span<const std::uint8_t> input, std::size_t &offset) {
+  if (offset >= input.size())
+    return std::nullopt;
+  const std::size_t avail = input.size() - offset;
   std::uint32_t n = 0;
   std::size_t prefix = 0;
   for (; prefix < 3; ++prefix) {
-    if (prefix >= input.size())
-      return {};
-    auto b = input[prefix];
+    if (prefix >= avail)
+      return std::nullopt;
+    const auto b = input[offset + prefix];
     n |= std::uint32_t(b & 127) << (prefix * 7);
     if (!(b & 128)) {
       ++prefix;
@@ -402,10 +438,19 @@ std::optional<Bytes> popFrame(Bytes &input) {
   }
   if (!n || n > maxFrameSize)
     throw ProtocolError("invalid frame size");
-  if (input.size() - prefix < n)
+  if (avail - prefix < n)
+    return std::nullopt;
+  auto view = input.subspan(offset + prefix, n);
+  offset += prefix + n;
+  return view;
+}
+std::optional<Bytes> popFrame(Bytes &input) {
+  std::size_t offset = 0;
+  auto view = popFrameView(input, offset);
+  if (!view)
     return {};
-  Bytes out(input.begin() + prefix, input.begin() + prefix + n);
-  input.erase(input.begin(), input.begin() + prefix + n);
+  Bytes out(view->begin(), view->end());
+  input.erase(input.begin(), input.begin() + static_cast<std::ptrdiff_t>(offset));
   return out;
 }
 
@@ -441,11 +486,32 @@ void loadNames(const std::filesystem::path &file, Map &out,
       throw ProtocolError("duplicate registry name");
   }
 }
-int lookup(const std::map<std::string, int> &m, const std::string &name) {
+template <class Map>
+int lookup(const Map &m, std::string_view name) {
   auto i = m.find(name);
   if (i == m.end())
-    throw ProtocolError("unknown registry value: " + name);
+    throw ProtocolError("unknown registry value: " + std::string(name));
   return i->second;
+}
+template <class Map>
+auto findPrefixed(const Map &m, std::string_view name) {
+  auto i = m.find(name);
+  if (i != m.end())
+    return i;
+  if (!name.empty() && name.find(':') == std::string_view::npos) {
+    if (name.size() <= 240) {
+      char buf[256];
+      std::memcpy(buf, "minecraft:", 10);
+      std::memcpy(buf + 10, name.data(), name.size());
+      return m.find(std::string_view(buf, 10 + name.size()));
+    }
+    std::string prefixed;
+    prefixed.reserve(10 + name.size());
+    prefixed.append("minecraft:");
+    prefixed.append(name);
+    return m.find(std::string_view(prefixed));
+  }
+  return m.end();
 }
 void nbtName(Writer &w, int tag, std::string_view name) {
   w.u8(static_cast<std::uint8_t>(tag));
@@ -504,6 +570,7 @@ Registry::Registry(const std::filesystem::path &dir) {
   if (!in)
     throw ProtocolError("missing block_states.tsv");
   std::string line;
+  std::size_t stateCount = 0;
   while (std::getline(in, line)) {
     if (line.empty() || line[0] == '#')
       continue;
@@ -529,13 +596,26 @@ Registry::Registry(const std::filesystem::path &dir) {
       }
     }
     BlockState s(name, std::move(properties));
-    if (id < 0 || !states_.emplace(id, s).second ||
+    if (id < 0 ||
+        (static_cast<std::size_t>(id) < hasState_.size() &&
+         hasState_[static_cast<std::size_t>(id)]) ||
         !stateIds_.emplace(key(s), id).second)
       throw ProtocolError("duplicate state: " + key(s));
+    if (static_cast<std::size_t>(id) >= states_.size()) {
+      states_.resize(static_cast<std::size_t>(id) + 1);
+      hasState_.resize(static_cast<std::size_t>(id) + 1, 0);
+    }
+    states_[static_cast<std::size_t>(id)] = s;
+    hasState_[static_cast<std::size_t>(id)] = 1;
+    ++stateCount;
   }
   loadNames(dir / "items.tsv", items_);
-  for (auto &[name, id] : items_)
-    itemNames_.emplace(id, name);
+  for (const auto &[name, id] : items_) {
+    if (static_cast<std::size_t>(id) >= itemNames_.size())
+      itemNames_.resize(static_cast<std::size_t>(id) + 1);
+    if (itemNames_[static_cast<std::size_t>(id)].empty())
+      itemNames_[static_cast<std::size_t>(id)] = name;
+  }
   loadNames(dir / "entities.tsv", entities_);
   loadNames(dir / "biomes.tsv", biomes_, false);
   loadNames(dir / "block_entity_types.tsv", blockEntities_, false);
@@ -592,42 +672,57 @@ Registry::Registry(const std::filesystem::path &dir) {
           continue;
         if (regKind == "minecraft:enchantment") {
           enchantments_.emplace(entryName, entryId);
-          enchantmentNames_.emplace(entryId, entryName);
+          if (static_cast<std::size_t>(entryId) >= enchantmentNames_.size())
+            enchantmentNames_.resize(static_cast<std::size_t>(entryId) + 1);
+          if (enchantmentNames_[static_cast<std::size_t>(entryId)].empty())
+            enchantmentNames_[static_cast<std::size_t>(entryId)] = entryName;
         } else if (regKind == "minecraft:instrument") {
           instruments_.emplace(entryName, entryId);
-          instrumentNames_.emplace(entryId, entryName);
+          if (static_cast<std::size_t>(entryId) >= instrumentNames_.size())
+            instrumentNames_.resize(static_cast<std::size_t>(entryId) + 1);
+          if (instrumentNames_[static_cast<std::size_t>(entryId)].empty())
+            instrumentNames_[static_cast<std::size_t>(entryId)] = entryName;
         }
       }
     }
   }
-  if (states_.empty())
+  if (stateCount == 0)
     throw ProtocolError("empty states registry");
   std::ifstream flagFile(dir / "state_flags.tsv");
   if (!flagFile)
     throw ProtocolError("missing state_flags.tsv");
+  flags_.assign(states_.size(), StateFlags{});
+  std::vector<std::uint8_t> hasFlags(states_.size(), 0);
+  std::size_t flagCount = 0;
   while (std::getline(flagFile, line)) {
     if (line.empty() || line[0] == '#')
       continue;
     std::istringstream row(line);
     int id, a, f, m, l;
-    if (!(row >> id >> a >> f >> m >> l) || !states_.contains(id) ||
-        !flags_.emplace(id, StateFlags{a != 0, f != 0, m != 0, l != 0}).second)
+    if (!(row >> id >> a >> f >> m >> l) || id < 0 ||
+        static_cast<std::size_t>(id) >= hasState_.size() ||
+        !hasState_[static_cast<std::size_t>(id)] ||
+        hasFlags[static_cast<std::size_t>(id)])
       throw ProtocolError("invalid state flags row");
+    hasFlags[static_cast<std::size_t>(id)] = 1;
+    flags_[static_cast<std::size_t>(id)] =
+        StateFlags{a != 0, f != 0, m != 0, l != 0};
+    ++flagCount;
   }
-  if (flags_.size() != states_.size())
+  if (flagCount != stateCount)
     throw ProtocolError("incomplete state flags");
   // Dense caches: every codec path converts BlockState -> protocol id and
   // protocol id -> flags, so index instead of hashing a name+property string.
   std::size_t localCount = 0;
-  for (const auto &[id, state] : states_)
-    localCount = std::max<std::size_t>(localCount, state.id() + 1);
+  for (std::size_t id = 0; id < states_.size(); ++id) {
+    if (hasState_[id])
+      localCount = std::max<std::size_t>(localCount, states_[id].id() + 1);
+  }
   protocolByLocal_.assign(localCount, -1);
-  for (const auto &[id, state] : states_)
-    protocolByLocal_[state.id()] = id;
-  flagsByProtocol_.assign(
-      static_cast<std::size_t>(states_.rbegin()->first) + 1, StateFlags{});
-  for (const auto &[id, flags] : flags_)
-    flagsByProtocol_[static_cast<std::size_t>(id)] = flags;
+  for (std::size_t id = 0; id < states_.size(); ++id) {
+    if (hasState_[id])
+      protocolByLocal_[states_[id].id()] = static_cast<int>(id);
+  }
   std::size_t maxLocalItemId = 0;
   for (const Item *it : allItems())
     maxLocalItemId = std::max<std::size_t>(maxLocalItemId, it->id() + 1);
@@ -651,10 +746,10 @@ int Registry::stateId(const BlockState &s) const {
   return i->second;
 }
 const BlockState &Registry::stateById(int id) const {
-  auto i = states_.find(id);
-  if (i == states_.end())
+  if (id < 0 || static_cast<std::size_t>(id) >= hasState_.size() ||
+      !hasState_[static_cast<std::size_t>(id)])
     throw ProtocolError("unknown block state ID");
-  return i->second;
+  return states_[static_cast<std::size_t>(id)];
 }
 int Registry::itemId(const Item *item) const {
   if (!item)
@@ -664,91 +759,59 @@ int Registry::itemId(const Item *item) const {
     return itemProtocolByLocal_[local];
   return lookup(items_, item->name());
 }
-int Registry::itemId(const std::string &n) const { return lookup(items_, n); }
+int Registry::itemId(std::string_view n) const { return lookup(items_, n); }
 std::string Registry::itemName(int id) const {
-  auto i = itemNames_.find(id);
-  if (i == itemNames_.end())
+  if (id < 0 || static_cast<std::size_t>(id) >= itemNames_.size() ||
+      itemNames_[static_cast<std::size_t>(id)].empty())
     throw ProtocolError("unknown item ID");
-  return i->second;
+  return itemNames_[static_cast<std::size_t>(id)];
 }
 int Registry::enchantmentId(std::string_view name) const {
   auto i = enchantments_.find(name);
   return i == enchantments_.end() ? -1 : i->second;
 }
 std::string Registry::enchantmentName(int id) const {
-  auto i = enchantmentNames_.find(id);
-  return i == enchantmentNames_.end() ? std::string{} : i->second;
+  if (id < 0 || static_cast<std::size_t>(id) >= enchantmentNames_.size())
+    return {};
+  return enchantmentNames_[static_cast<std::size_t>(id)];
 }
 int Registry::instrumentId(std::string_view name) const {
   if (name.empty())
     return -1;
-  auto i = instruments_.find(name);
-  if (i != instruments_.end())
-    return i->second;
-  if (name.find(':') == std::string_view::npos) {
-    auto j = instruments_.find("minecraft:" + std::string(name));
-    if (j != instruments_.end())
-      return j->second;
-  }
-  return -1;
+  auto i = findPrefixed(instruments_, name);
+  return i == instruments_.end() ? -1 : i->second;
 }
 std::string Registry::instrumentName(int id) const {
-  auto i = instrumentNames_.find(id);
-  return i == instrumentNames_.end() ? std::string{} : i->second;
+  if (id < 0 || static_cast<std::size_t>(id) >= instrumentNames_.size())
+    return {};
+  return instrumentNames_[static_cast<std::size_t>(id)];
 }
 int Registry::soundEventId(std::string_view name) const {
   if (name.empty())
     return -1;
-  auto i = soundEvents_.find(name);
-  if (i != soundEvents_.end())
-    return i->second;
-  if (name.find(':') == std::string_view::npos) {
-    auto j = soundEvents_.find("minecraft:" + std::string(name));
-    if (j != soundEvents_.end())
-      return j->second;
-  }
-  return -1;
+  auto i = findPrefixed(soundEvents_, name);
+  return i == soundEvents_.end() ? -1 : i->second;
 }
 std::optional<float> Registry::soundFixedRange(std::string_view name) const {
   if (name.empty())
     return std::nullopt;
-  auto i = soundFixedRanges_.find(name);
-  if (i != soundFixedRanges_.end())
-    return i->second;
-  if (name.find(':') == std::string_view::npos) {
-    auto j = soundFixedRanges_.find("minecraft:" + std::string(name));
-    if (j != soundFixedRanges_.end())
-      return j->second;
-  }
-  return std::nullopt;
+  auto i = findPrefixed(soundFixedRanges_, name);
+  return i == soundFixedRanges_.end() ? std::nullopt
+                                      : std::optional<float>(i->second);
 }
 int Registry::particleTypeId(std::string_view name) const {
   if (name.empty())
     return -1;
-  auto i = particleTypes_.find(name);
-  if (i != particleTypes_.end())
-    return i->second;
-  if (name.find(':') == std::string_view::npos) {
-    auto j = particleTypes_.find("minecraft:" + std::string(name));
-    if (j != particleTypes_.end())
-      return j->second;
-  }
-  return -1;
+  auto i = findPrefixed(particleTypes_, name);
+  return i == particleTypes_.end() ? -1 : i->second;
 }
 int Registry::positionSourceTypeId(std::string_view name) const {
   if (name.empty())
     return -1;
-  auto i = positionSourceTypes_.find(name);
-  if (i != positionSourceTypes_.end())
-    return i->second;
-  if (name.find(':') == std::string_view::npos) {
-    auto j = positionSourceTypes_.find("minecraft:" + std::string(name));
-    if (j != positionSourceTypes_.end())
-      return j->second;
-  }
-  return -1;
+  auto i = findPrefixed(positionSourceTypes_, name);
+  return i == positionSourceTypes_.end() ? -1 : i->second;
 }
-int Registry::entityTypeId(const std::string &n) const {
+int Registry::entityTypeId(std::string_view n) const {
   return lookup(entities_, n);
 }
 int Registry::blockEntityTypeId(std::string_view id) const {
@@ -757,18 +820,14 @@ int Registry::blockEntityTypeId(std::string_view id) const {
   auto i = blockEntities_.find(id);
   return i == blockEntities_.end() ? -1 : i->second;
 }
-int Registry::biomeId(const std::string &n) const { return lookup(biomes_, n); }
+int Registry::biomeId(std::string_view n) const { return lookup(biomes_, n); }
 Registry::StateFlags Registry::stateFlags(int id) const {
-  if (id >= 0 && static_cast<std::size_t>(id) < flagsByProtocol_.size())
-    return flagsByProtocol_[static_cast<std::size_t>(id)];
-  auto i = flags_.find(id);
-  if (i == flags_.end())
+  if (id < 0 || static_cast<std::size_t>(id) >= flags_.size())
     throw ProtocolError("unknown state flags ID");
-  return i->second;
+  return flags_[static_cast<std::size_t>(id)];
 }
 int Registry::stateBits() const {
-  return int(
-      std::bit_width(static_cast<unsigned int>(states_.rbegin()->first)));
+  return int(std::bit_width(static_cast<unsigned int>(states_.size() - 1)));
 }
 int Registry::biomeBits() const {
   if (biomes_.size() <= 1)

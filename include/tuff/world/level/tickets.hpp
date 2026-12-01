@@ -3,12 +3,12 @@
 // 对齐原版 26.1 `TicketStorage`、`ChunkLevel`、`ChunkTracker` 与 `DistanceManager`。
 // 将“区块应该加载到什么等级”的需求计算与实际磁盘 I/O（`chunk_lifecycle.hpp`）及 `World` 内存安装解耦。
 
+#include "parallel_hashmap/phmap.h"
+
 #include <compare>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <optional>
-#include <set>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -27,6 +27,18 @@ struct ChunkTicketPos {
     return static_cast<std::int64_t>(
         (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
         static_cast<std::uint32_t>(z));
+  }
+};
+
+struct ChunkTicketPosHash {
+  std::size_t operator()(const ChunkTicketPos &pos) const noexcept {
+    std::uint64_t h =
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.x)) << 32) |
+        static_cast<std::uint32_t>(pos.z);
+    h += 0x9E3779B97F4A7C15ULL;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    return static_cast<std::size_t>(h ^ (h >> 31));
   }
 };
 
@@ -203,7 +215,9 @@ public:
       std::span<const std::pair<ChunkTicketPos, Ticket>> tickets);
 
 private:
-  using TicketMap = std::map<ChunkTicketPos, std::vector<Ticket>>;
+  using TicketMap =
+      phmap::flat_hash_map<ChunkTicketPos, std::vector<Ticket>,
+                           ChunkTicketPosHash>;
 
   static int getTicketLevelAt(const std::vector<Ticket> &tickets,
                               TicketDemand demand);
@@ -216,7 +230,7 @@ private:
 
   TicketMap tickets_;
   TicketMap deactivatedTickets_;
-  std::set<ChunkTicketPos> forcedChunks_;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> forcedChunks_;
 };
 
 // 完整区块的活跃状态阶梯（与原版 `FullChunkStatus` 一致）：等级数字越小，活跃度越高。
@@ -307,8 +321,8 @@ public:
 
 private:
   TicketDemand demand_;
-  std::map<ChunkTicketPos, int> sources_;
-  std::map<ChunkTicketPos, int> levels_;
+  phmap::flat_hash_map<ChunkTicketPos, int, ChunkTicketPosHash> sources_;
+  phmap::flat_hash_map<ChunkTicketPos, int, ChunkTicketPosHash> levels_;
   std::uint64_t recomputeCount_ = 0;
   std::size_t lastRecomputedCells_ = 0;
   std::size_t lastChangedCells_ = 0;
@@ -409,7 +423,8 @@ public:
   int viewDistance() const { return viewDistance_; }
   int simulationDistance() const { return simulationDistance_; }
   int playerSimulationLevel() const;
-  const std::map<PlayerTicketId, PlayerTicketSource> &players() const {
+  const phmap::flat_hash_map<PlayerTicketId, PlayerTicketSource> &
+  players() const {
     return players_;
   }
   std::size_t loadingCoverage(const ChunkTicketPos &position) const;
@@ -444,15 +459,18 @@ private:
                                         bool stateChanged,
                                         std::size_t loadingChanges,
                                         std::size_t simulationChanges);
-  std::map<ChunkTicketPos, std::size_t> rebuildLoadingCoverage(int radius);
+  phmap::flat_hash_map<ChunkTicketPos, std::size_t, ChunkTicketPosHash>
+  rebuildLoadingCoverage(int radius);
 
   int viewDistance_;
   int simulationDistance_;
   TicketLevelSystem tickets_;
-  std::map<PlayerTicketId, PlayerTicketSource> players_;
-  std::map<ChunkTicketPos, std::size_t> loadingCoverage_;
-  std::map<ChunkTicketPos, std::size_t> simulationCoverage_;
-  std::set<ChunkTicketPos> forced_;
+  phmap::flat_hash_map<PlayerTicketId, PlayerTicketSource> players_;
+  phmap::flat_hash_map<ChunkTicketPos, std::size_t, ChunkTicketPosHash>
+      loadingCoverage_;
+  phmap::flat_hash_map<ChunkTicketPos, std::size_t, ChunkTicketPosHash>
+      simulationCoverage_;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> forced_;
 };
 
 } // namespace tuff

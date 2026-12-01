@@ -59,7 +59,7 @@ void Session::flushBlockUpdates() {
         disconnect("Unsupported block state for protocol 775");
         return;
       }
-      send("section_blocks_update", std::move(out));
+      packet(data_.playClientbound.sectionBlocksUpdate, std::move(out));
     }
     i = j;
   }
@@ -76,7 +76,7 @@ void Session::sendBlockUpdate(Pos p) {
     Writer out;
     out.position(p);
     out.varInt(data_.registry.stateId(world_->getBlock(p)));
-    send("block_update", std::move(out));
+    packet(data_.playClientbound.blockUpdate, std::move(out));
   } catch (const ProtocolError &) {
     disconnect("Unsupported block state for protocol 775");
   }
@@ -95,7 +95,7 @@ void Session::blockEvent(const BlockEvent &event) {
   out.u8(static_cast<std::uint8_t>(event.type));
   out.u8(static_cast<std::uint8_t>(event.data));
   out.varInt(block->second);
-  send("block_event", std::move(out));
+  packet(data_.playClientbound.blockEvent, std::move(out));
 }
 void Session::levelEvent(const LevelEventBroadcast &event, bool sameDimension) {
   if (phase_ != Phase::Play)
@@ -139,7 +139,7 @@ void Session::levelEvent(const LevelEventBroadcast &event, bool sameDimension) {
   try {
     Writer out;
     out.data = encodeLevelEventPayload(event, effectivePos, data_.registry);
-    send("level_event", std::move(out));
+    packet(data_.playClientbound.levelEvent, std::move(out));
   } catch (const ProtocolError &e) {
     if (diagnostic)
       diagnostic(e.what());
@@ -163,7 +163,7 @@ void Session::playSound(const SoundBroadcast &event) {
   try {
     Writer out;
     out.data = encodeSoundPayload(event, data_.registry);
-    send("sound", std::move(out));
+    packet(data_.playClientbound.sound, std::move(out));
   } catch (const ProtocolError &e) {
     if (diagnostic)
       diagnostic(e.what());
@@ -187,7 +187,7 @@ void Session::playEntitySound(const EntitySoundBroadcast &event) {
   try {
     Writer out;
     out.data = encodeSoundEntityPayload(event, data_.registry);
-    send("sound_entity", std::move(out));
+    packet(data_.playClientbound.soundEntity, std::move(out));
   } catch (const ProtocolError &e) {
     if (diagnostic)
       diagnostic(e.what());
@@ -211,7 +211,7 @@ void Session::sendParticles(const ParticleBroadcast &event) {
   try {
     Writer out;
     out.data = encodeLevelParticlesPayload(event, data_.registry);
-    send("level_particles", std::move(out));
+    packet(data_.playClientbound.levelParticles, std::move(out));
   } catch (const ProtocolError &e) {
     if (diagnostic)
       diagnostic(e.what());
@@ -223,7 +223,7 @@ void Session::sendBlockEntityData(Pos pos, int typeId,
     return;
   Writer out;
   out.data = encodeBlockEntityData(pos, typeId, networkNbt);
-  send("block_entity_data", std::move(out));
+  packet(data_.playClientbound.blockEntityData, std::move(out));
 }
 void Session::blockEntityUpdated(const BlockEntity &be) {
   if (phase_ != Phase::Play || be.removed || !hasChunk(be.pos))
@@ -234,12 +234,15 @@ void Session::blockEntityUpdated(const BlockEntity &be) {
     return;
   Writer out;
   out.data = std::move(*payload);
-  send("block_entity_data", std::move(out));
+  packet(data_.playClientbound.blockEntityData, std::move(out));
 }
 void Session::explosion(Vec3 center, float radius, int blockCount) {
   if (phase_ != Phase::Play || (position_ - center).lengthSqr() >= 64.0 * 64.0)
     return;
   const auto &ids = data_.explosionEffectIds;
+  const auto effectId = [&](std::string_view name) {
+    return ids.find(name)->second;
+  };
   Writer out;
   out.f64(center.x);
   out.f64(center.y);
@@ -249,19 +252,19 @@ void Session::explosion(Vec3 center, float radius, int blockCount) {
   // TODO: protocol players are not simulated entities and have no server-side
   // explosion knockback yet.
   out.bool_(false);
-  out.varInt(ids.at(radius < 2.0f ? "explosion" : "explosion_emitter"));
-  out.varInt(ids.at("sound") + 1); // Registry holder, 0 reserved for inline.
+  out.varInt(effectId(radius < 2.0f ? "explosion" : "explosion_emitter"));
+  out.varInt(effectId("sound") + 1); // Registry holder, 0 reserved for inline.
   out.varInt(2);
   // Level.DEFAULT_EXPLOSION_BLOCK_PARTICLES, each with weight 1.
-  out.varInt(ids.at("poof"));
+  out.varInt(effectId("poof"));
   out.f32(0.5f);
   out.f32(1.0f);
   out.varInt(1);
-  out.varInt(ids.at("smoke"));
+  out.varInt(effectId("smoke"));
   out.f32(1.0f);
   out.f32(1.0f);
   out.varInt(1);
-  send("explode", std::move(out));
+  packet(data_.playClientbound.explode, std::move(out));
 }
 void Session::fallingBlockLanded(int entityId, Pos pos, const BlockState &) {
   // FallingBlockEntity.sendToTrackingPlayers precedes discard. Ordinary chunk
@@ -271,11 +274,12 @@ void Session::fallingBlockLanded(int entityId, Pos pos, const BlockState &) {
 }
 
 bool Session::hasManagedChunk(int chunkX, int chunkZ) const {
-  return availableChunks_.contains({chunkX, chunkZ});
+  return availableChunks_.contains(packChunkPosKey(chunkX, chunkZ));
 }
 
 bool Session::hasChunk(Pos p) const {
-  return sentChunks_.contains({chunkCoord(p.x), chunkCoord(p.z)});
+  return sentChunks_.contains(
+      packChunkPosKey(chunkCoord(p.x), chunkCoord(p.z)));
 }
 bool Session::chunkVisible(std::pair<int, int> chunk) const {
   if (!chunkCenter_)
@@ -284,7 +288,8 @@ bool Session::chunkVisible(std::pair<int, int> chunk) const {
          std::abs(chunk.second - chunkCenter_->second) <= options_.viewDistance;
 }
 void Session::queuePendingChunk(std::pair<int, int> chunk) {
-  if (sentChunks_.contains(chunk) || !availableChunks_.contains(chunk) ||
+  const std::uint64_t key = packChunkPosKey(chunk.first, chunk.second);
+  if (sentChunks_.contains(key) || !availableChunks_.contains(key) ||
       !chunkVisible(chunk) ||
       !world_->isChunkLoaded(chunk.first, chunk.second) ||
       std::find(pendingChunks_.begin(), pendingChunks_.end(), chunk) !=
@@ -293,13 +298,14 @@ void Session::queuePendingChunk(std::pair<int, int> chunk) {
   pendingChunks_.push_back(chunk);
 }
 void Session::expireChunk(std::pair<int, int> chunk) {
-  const auto token = chunkGenerations_.find(chunk);
+  const std::uint64_t key = packChunkPosKey(chunk.first, chunk.second);
+  const auto token = chunkGenerations_.find(key);
   if (token != chunkGenerations_.end())
     token->second->store(false, std::memory_order_release);
-  chunkGenerations_.erase(chunk);
-  sentChunkBlockLight_.erase(chunk);
-  sentChunkSkyLight_.erase(chunk);
-  awaitingLightChunks_.erase(chunk);
+  chunkGenerations_.erase(key);
+  sentChunkBlockLight_.erase(key);
+  sentChunkSkyLight_.erase(key);
+  awaitingLightChunks_.erase(key);
 }
 void Session::refreshChunkView() {
   const std::pair center{chunkCoord(position_.x), chunkCoord(position_.z)};
@@ -309,30 +315,33 @@ void Session::refreshChunkView() {
   Writer out;
   out.varInt(center.first);
   out.varInt(center.second);
-  send("set_chunk_cache_center", out);
+  packet(data_.playClientbound.setChunkCacheCenter, std::move(out));
   const auto visible = [&](std::pair<int, int> p) {
     return std::abs(p.first - center.first) <= options_.viewDistance &&
            std::abs(p.second - center.second) <= options_.viewDistance;
   };
   for (auto it = sentChunks_.begin(); it != sentChunks_.end();) {
-    if (visible(*it)) {
+    const auto [cx, cz] = unpackChunkPosKey(*it);
+    if (visible({cx, cz})) {
       ++it;
       continue;
     }
     out = {};
     // FriendlyByteBuf.writeChunkPos = ChunkPos.toLong, x in the low bits.
-    out.i32(it->second);
-    out.i32(it->first);
-    send("forget_level_chunk", out);
-    expireChunk(*it);
+    out.i32(cz);
+    out.i32(cx);
+    packet(data_.playClientbound.forgetLevelChunk, std::move(out));
+    expireChunk({cx, cz});
     it = sentChunks_.erase(it);
   }
   pendingChunks_.clear();
   awaitingLightChunks_.clear();
-  for (auto p : availableChunks_)
-    if (visible(p) && !sentChunks_.contains(p) &&
+  for (const std::uint64_t packed : availableChunks_) {
+    const auto p = unpackChunkPosKey(packed);
+    if (visible(p) && !sentChunks_.contains(packed) &&
         world_->isChunkLoaded(p.first, p.second))
       pendingChunks_.push_back(p);
+  }
   std::sort(pendingChunks_.begin(), pendingChunks_.end(), [&](auto a, auto b) {
     const auto distance = [&](auto p) {
       const auto dx = p.first - center.first, dz = p.second - center.second;
@@ -364,7 +373,7 @@ void Session::sendChunkBatch() {
   if (world_->lightingEnabled() && !options_.sendChunksBeforeLightReady) {
     const auto *service = world_->lightService();
     bool ready = false;
-    for (const auto chunk : pendingChunks_) {
+    for (const auto &chunk : pendingChunks_) {
       const auto block =
           service->latestLayerChunk(LightLayer::Block, chunk.first, chunk.second);
       const auto sky =
@@ -376,25 +385,26 @@ void Session::sendChunkBatch() {
       }
     }
     if (!ready) {
-      for (const auto chunk : pendingChunks_)
+      for (const auto &chunk : pendingChunks_)
         if (world_->isChunkLoaded(chunk.first, chunk.second))
-          awaitingLightChunks_.insert(chunk);
+          awaitingLightChunks_.insert(
+              packChunkPosKey(chunk.first, chunk.second));
       pendingChunks_.clear();
       return;
     }
   }
-  send("chunk_batch_start");
-  const int chunkPacket =
-      data_.packet(phaseName(phase_), "clientbound", "level_chunk_with_light");
+  packet(data_.playClientbound.chunkBatchStart);
+  const int chunkPacket = data_.playClientbound.levelChunkWithLight;
   int count = 0;
   std::size_t bytes = 0;
   while (!pendingChunks_.empty() &&
          (options_.unlimitedNetwork ||
           (count < chunksPerBatch_ && bytes < 2 * 1024 * 1024))) {
     const auto [x, z] = pendingChunks_.front();
-    pendingChunks_.erase(pendingChunks_.begin());
+    pendingChunks_.pop_front();
     if (!world_->isChunkLoaded(x, z))
       continue;
+    const std::uint64_t key = packChunkPosKey(x, z);
     std::shared_ptr<const LightChunkSnapshot> blockLight;
     std::shared_ptr<const LightChunkSnapshot> skyLight;
     if (world_->lightingEnabled()) {
@@ -411,7 +421,7 @@ void Session::sendChunkBatch() {
         if (!candidateBlock || !candidateBlock->protocolReady ||
             (candidateBlock->skyLightEnabled &&
              (!candidateSky || !candidateSky->protocolReady))) {
-          awaitingLightChunks_.insert({x, z});
+          awaitingLightChunks_.insert(key);
           continue;
         }
         blockLight = std::move(candidateBlock);
@@ -439,18 +449,18 @@ void Session::sendChunkBatch() {
     }, retainedBytes);
     if (closed())
       return;
-    sentChunks_.emplace(x, z);
-    chunkGenerations_[{x, z}] = generation;
+    sentChunks_.emplace(key);
+    chunkGenerations_[key] = generation;
     if (blockLight)
-      sentChunkBlockLight_[{x, z}] = lightLayerVersion(*blockLight);
+      sentChunkBlockLight_[key] = lightLayerVersion(*blockLight);
     if (skyLight)
-      sentChunkSkyLight_[{x, z}] = lightLayerVersion(*skyLight);
-    awaitingLightChunks_.erase({x, z});
+      sentChunkSkyLight_[key] = lightLayerVersion(*skyLight);
+    awaitingLightChunks_.erase(key);
     ++count;
   }
   Writer out;
   out.varInt(count);
-  send("chunk_batch_finished", out);
+  packet(data_.playClientbound.chunkBatchFinished, std::move(out));
   awaitingChunkBatch_ = true;
 }
 void Session::lightPublished(
@@ -459,21 +469,22 @@ void Session::lightPublished(
     if (closed() || phase_ != Phase::Play || !snapshot ||
         !snapshot->protocolReady || !snapshot->layer)
       return;
-    const std::pair key{snapshot->chunkX, snapshot->chunkZ};
+    const std::pair chunk{snapshot->chunkX, snapshot->chunkZ};
+    const std::uint64_t key = packChunkPosKey(chunk.first, chunk.second);
     if (awaitingLightChunks_.contains(key)) {
       const auto *service = world_->lightService();
       const auto block = service
                              ? service->latestLayerChunk(LightLayer::Block,
-                                                         key.first, key.second)
+                                                         chunk.first, chunk.second)
                              : nullptr;
       const auto sky = service
                            ? service->latestLayerChunk(LightLayer::Sky,
-                                                       key.first, key.second)
+                                                       chunk.first, chunk.second)
                            : nullptr;
       if (block && block->protocolReady &&
           (!block->skyLightEnabled || (sky && sky->protocolReady))) {
         awaitingLightChunks_.erase(key);
-        queuePendingChunk(key);
+        queuePendingChunk(chunk);
       }
       return;
     }
@@ -511,8 +522,7 @@ void Session::lightPublished(
     if (generation == chunkGenerations_.end())
       return;
     const auto token = generation->second;
-    const int packetId =
-        data_.packet(phaseName(phase_), "clientbound", "light_update");
+    const int packetId = data_.playClientbound.lightUpdate;
     const auto retained = update.retainedBytes();
     queueDeferred([update = std::move(update), packetId, token]() {
       if (!token->load(std::memory_order_acquire))
@@ -528,11 +538,12 @@ void Session::lightPublished(
 void Session::lightChunkLifecycle(int chunkX, int chunkZ, bool loaded) {
   if (closed() || phase_ != Phase::Play)
     return;
-  const std::pair key{chunkX, chunkZ};
+  const std::pair chunk{chunkX, chunkZ};
+  const std::uint64_t key = packChunkPosKey(chunkX, chunkZ);
   if (!loaded) {
     const bool hadSentChunk = sentChunks_.contains(key);
-    expireChunk(key);
-    std::erase(pendingChunks_, key);
+    expireChunk(chunk);
+    std::erase(pendingChunks_, chunk);
     awaitingLightChunks_.erase(key);
     if (hadSentChunk) {
       sentChunks_.erase(key);
@@ -541,14 +552,14 @@ void Session::lightChunkLifecycle(int chunkX, int chunkZ, bool loaded) {
         // FriendlyByteBuf.writeChunkPos = ChunkPos.toLong, x low bits.
         out.i32(chunkZ);
         out.i32(chunkX);
-        send("forget_level_chunk", out);
+        packet(data_.playClientbound.forgetLevelChunk, std::move(out));
       } catch (const ProtocolError &) {
         disconnect("Explicit chunk unload failed for this connection");
       }
     }
     return;
   }
-  if (!availableChunks_.contains(key) || !chunkVisible(key) ||
+  if (!availableChunks_.contains(key) || !chunkVisible(chunk) ||
       !world_->isChunkLoaded(chunkX, chunkZ))
     return;
   const auto *service = world_->lightService();
@@ -557,13 +568,13 @@ void Session::lightChunkLifecycle(int chunkX, int chunkZ, bool loaded) {
                                                      chunkX, chunkZ)
                          : nullptr;
   const auto sky = service
-                       ? service->latestLayerChunk(LightLayer::Sky, chunkX,
-                                                   chunkZ)
+                       ? service->latestLayerChunk(LightLayer::Sky,
+                                                   chunkX, chunkZ)
                        : nullptr;
   if (options_.sendChunksBeforeLightReady ||
       (block && block->protocolReady &&
        (!block->skyLightEnabled || (sky && sky->protocolReady)))) {
-    queuePendingChunk(key);
+    queuePendingChunk(chunk);
     if (options_.unlimitedNetwork)
       sendChunkBatch();
   } else
@@ -590,13 +601,13 @@ void Session::setManagedResidencyProvider(
 void Session::syncManagedResidency() {
   if (!managedChunks_)
     return;
-  std::set<std::pair<int, int>> snapshot;
+  phmap::flat_hash_set<std::uint64_t> snapshot;
   for (const auto &chunk : managedChunks_())
     if (!managedResidency_ ||
         managedResidency_(chunk.first, chunk.second))
-      snapshot.insert(chunk);
-  for (const auto &chunk : managedPendingResidency_)
-    snapshot.insert(chunk);
+      snapshot.insert(packChunkPosKey(chunk.first, chunk.second));
+  for (const std::uint64_t key : managedPendingResidency_)
+    snapshot.insert(key);
   managedPendingResidency_.clear();
   availableChunks_ = std::move(snapshot);
 }
@@ -604,7 +615,8 @@ void Session::syncManagedResidency() {
 void Session::managedChunkResidency(int chunkX, int chunkZ, bool resident) {
   if (closed())
     return;
-  const std::pair key{chunkX, chunkZ};
+  const std::pair chunk{chunkX, chunkZ};
+  const std::uint64_t key = packChunkPosKey(chunkX, chunkZ);
   if (phase_ != Phase::Play) {
     if (resident)
       managedPendingResidency_.insert(key);
@@ -614,24 +626,24 @@ void Session::managedChunkResidency(int chunkX, int chunkZ, bool resident) {
   }
   if (resident) {
     availableChunks_.insert(key);
-    if (chunkCenter_ && chunkVisible(key) &&
+    if (chunkCenter_ && chunkVisible(chunk) &&
         world_->isChunkLoaded(chunkX, chunkZ)) {
-      queuePendingChunk(key);
+      queuePendingChunk(chunk);
       if (options_.unlimitedNetwork)
         sendChunkBatch();
     }
     return;
   }
   availableChunks_.erase(key);
-  expireChunk(key);
-  std::erase(pendingChunks_, key);
+  expireChunk(chunk);
+  std::erase(pendingChunks_, chunk);
   awaitingLightChunks_.erase(key);
   if (sentChunks_.erase(key) != 0) {
     try {
       Writer out;
       out.i32(chunkZ);
       out.i32(chunkX);
-      send("forget_level_chunk", out);
+      packet(data_.playClientbound.forgetLevelChunk, std::move(out));
     } catch (const ProtocolError &) {
       disconnect("Explicit chunk unload failed for this connection");
     }
@@ -828,38 +840,41 @@ void Session::sendEntityDataValues(
     }
   }
   values.u8(255);
-  send("set_entity_data", std::move(values));
+  packet(data_.playClientbound.setEntityData, std::move(values));
 }
 
 void Session::sendEntityEquipment(const LivingEntity &living,
                                   TrackedEntity &tracked, bool initial) {
-  std::vector<std::size_t> slots;
-  slots.reserve(static_cast<std::size_t>(EquipmentSlot::Count));
-  for (std::size_t i = 0; i < static_cast<std::size_t>(EquipmentSlot::Count);
-       ++i) {
+  constexpr std::size_t kSlotCount =
+      static_cast<std::size_t>(EquipmentSlot::Count);
+  std::array<std::size_t, kSlotCount> slots{};
+  std::size_t slotCount = 0;
+  for (std::size_t i = 0; i < kSlotCount; ++i) {
     const ItemStack &current =
         living.getItemBySlot(static_cast<EquipmentSlot>(i));
     if (initial ? !current.empty() : (current != tracked.lastEquipment[i]))
-      slots.push_back(i);
+      slots[slotCount++] = i;
   }
-  if (slots.empty())
+  if (slotCount == 0)
     return;
   Writer out;
   out.varInt(living.id);
-  for (std::size_t k = 0; k < slots.size(); ++k) {
+  for (std::size_t k = 0; k < slotCount; ++k) {
     const std::size_t slotIdx = slots[k];
     const ItemStack &current =
         living.getItemBySlot(static_cast<EquipmentSlot>(slotIdx));
-    const bool shouldContinue = (k + 1) < slots.size();
+    const bool shouldContinue = (k + 1) < slotCount;
     out.u8(static_cast<std::uint8_t>(slotIdx) |
            (shouldContinue ? static_cast<std::uint8_t>(0x80u) : 0u));
     stack(out, current);
     tracked.lastEquipment[slotIdx] = current;
   }
-  send("set_equipment", std::move(out));
+  packet(data_.playClientbound.setEquipment, std::move(out));
 }
 
 void Session::sendPassengers(const Entity &e, TrackedEntity &tracked) {
+  if (!e.isVehicle() && tracked.lastPassengerIds.empty())
+    return;
   std::vector<int> passengerIds;
   const auto passengers = e.getPassengers();
   passengerIds.reserve(passengers.size());
@@ -875,7 +890,7 @@ void Session::sendPassengers(const Entity &e, TrackedEntity &tracked) {
   out.varInt(static_cast<int>(tracked.lastPassengerIds.size()));
   for (int pid : tracked.lastPassengerIds)
     out.varInt(pid);
-  send("set_passengers", std::move(out));
+  packet(data_.playClientbound.setPassengers, std::move(out));
 }
 
 void Session::sendTakeItemEntity(int collectorId, int targetId, int amount) {
@@ -886,7 +901,7 @@ void Session::sendTakeItemEntity(int collectorId, int targetId, int amount) {
     out.varInt(targetId);
     out.varInt(collectorId);
     out.varInt(amount);
-    send("take_item_entity", std::move(out));
+    packet(data_.playClientbound.takeItemEntity, std::move(out));
   } catch (const ProtocolError &) {
     disconnect("Take item entity packet failed");
   }
@@ -901,7 +916,7 @@ void Session::sendEntityEvent(int entityId, std::uint8_t eventId) {
   Writer out;
   out.i32(entityId);
   out.u8(eventId);
-  send("entity_event", std::move(out));
+  packet(data_.playClientbound.entityEvent, std::move(out));
 }
 
 void Session::sendHurtAnimation(int entityId, float hurtDir) {
@@ -913,7 +928,7 @@ void Session::sendHurtAnimation(int entityId, float hurtDir) {
   Writer out;
   out.varInt(entityId);
   out.f32(hurtDir);
-  send("hurt_animation", std::move(out));
+  packet(data_.playClientbound.hurtAnimation, std::move(out));
 }
 
 void Session::sendAnimate(int entityId, std::uint8_t action) {
@@ -929,7 +944,7 @@ void Session::sendAnimate(int entityId, std::uint8_t action) {
   Writer out;
   out.varInt(entityId);
   out.u8(action);
-  send("animate", std::move(out));
+  packet(data_.playClientbound.animate, std::move(out));
 }
 
 void Session::sendCooldown(std::string_view itemId, int durationTicks) {
@@ -941,7 +956,7 @@ void Session::sendCooldown(std::string_view itemId, int durationTicks) {
   Writer out;
   out.string(normalized);
   out.varInt(std::max(0, durationTicks));
-  send("cooldown", std::move(out));
+  packet(data_.playClientbound.cooldown, std::move(out));
 }
 
 void Session::sendSetHealth() {
@@ -951,7 +966,7 @@ void Session::sendSetHealth() {
   out.f32(playerEntity_->health());
   out.varInt(playerEntity_->foodData.foodLevel);
   out.f32(playerEntity_->foodData.saturationLevel);
-  send("set_health", std::move(out));
+  packet(data_.playClientbound.setHealth, std::move(out));
   lastSentHealth_ = playerEntity_->health();
   lastSentFoodLevel_ = playerEntity_->foodData.foodLevel;
   lastSentSaturation_ = playerEntity_->foodData.saturationLevel;
@@ -964,6 +979,8 @@ void Session::syncSelfEntityData() {
     return;
   }
   playerEntity_->syncDataFields();
+  if (playerEntity_->entityData().revision() == lastSelfDataRevision_)
+    return;
   const auto dirty =
       playerEntity_->entityData().dirtySince(lastSelfDataRevision_);
   if (!dirty.empty()) {
@@ -987,7 +1004,7 @@ void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
     info.varInt(0); // empty properties
     info.varInt(player->spectator ? 3 : (player->creative ? 1 : 0));
     info.bool_(true);
-    send("player_info_update", std::move(info));
+    packet(data_.playClientbound.playerInfoUpdate, std::move(info));
     knownPlayerInfo_[e.id] = entityUuid;
   }
   Writer out;
@@ -1003,14 +1020,14 @@ void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
   out.u8(packDegrees(e.getYHeadRot()));
   out.varInt(e.addEntityPacketData(
       [&](const BlockState &state) { return data_.registry.stateId(state); }));
-  send("bundle_delimiter");
-  send("add_entity", std::move(out));
+  packet(data_.playClientbound.bundleDelimiter);
+  packet(data_.playClientbound.addEntity, std::move(out));
 
   // ServerEntity pairs the spawn with the non-default synced data.
   auto initialValues = e.entityData().getNonDefaultValues();
   sendEntityDataValues(e.id, initialValues);
   tracked.lastDataRevision = e.entityData().revision();
-  send("bundle_delimiter");
+  packet(data_.playClientbound.bundleDelimiter);
   if (const auto *living = dynamic_cast<const LivingEntity *>(&e))
     sendEntityEquipment(*living, tracked, true);
   sendPassengers(e, tracked);
@@ -1033,7 +1050,11 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
   // ground state changes.
   sendPassengers(e, tracked);
   const int interval = e.type().updateInterval > 0 ? e.type().updateInterval : 3;
-  const auto dirtyData = e.entityData().dirtySince(tracked.lastDataRevision);
+  const bool hasDataChange =
+      (e.entityData().revision() != tracked.lastDataRevision);
+  std::vector<EntityDataEntry> dirtyData;
+  if (hasDataChange)
+    dirtyData = e.entityData().dirtySince(tracked.lastDataRevision);
   const bool dirty = !dirtyData.empty();
   if (tracked.tickCount % interval == 0 || dirty || e.hurtMarked ||
       e.motionRevision != tracked.lastMotionRevision) {
@@ -1047,7 +1068,7 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       Writer out;
       out.varInt(e.id);
       lpVector(out, e.deltaMovement);
-      send("set_entity_motion", std::move(out));
+      packet(data_.playClientbound.setEntityMotion, std::move(out));
     }
     const std::uint8_t yRot = packDegrees(e.yaw);
     const std::uint8_t xRot = packDegrees(e.pitch);
@@ -1084,7 +1105,7 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       out.f32(e.yaw);
       out.f32(e.pitch);
       out.bool_(e.onGround);
-      send("entity_position_sync", std::move(out));
+      packet(data_.playClientbound.entityPositionSync, std::move(out));
       sentPosition = sentRotation = true;
     } else if (position && rotationChanged) {
       Writer out;
@@ -1095,7 +1116,7 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       out.u8(yRot);
       out.u8(xRot);
       out.bool_(e.onGround);
-      send("move_entity_pos_rot", std::move(out));
+      packet(data_.playClientbound.moveEntityPosRot, std::move(out));
       sentPosition = sentRotation = true;
     } else if (position) {
       Writer out;
@@ -1104,7 +1125,7 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       out.i16(static_cast<std::int16_t>(ya));
       out.i16(static_cast<std::int16_t>(za));
       out.bool_(e.onGround);
-      send("move_entity_pos", std::move(out));
+      packet(data_.playClientbound.moveEntityPos, std::move(out));
       sentPosition = true;
     } else if (rotationChanged) {
       Writer out;
@@ -1112,7 +1133,7 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       out.u8(yRot);
       out.u8(xRot);
       out.bool_(e.onGround);
-      send("move_entity_rot", std::move(out));
+      packet(data_.playClientbound.moveEntityRot, std::move(out));
       sentRotation = true;
     }
     if (sentPosition)
@@ -1129,7 +1150,7 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       Writer out;
       out.varInt(e.id);
       out.u8(headRot);
-      send("rotate_head", std::move(out));
+      packet(data_.playClientbound.rotateHead, std::move(out));
       tracked.yHeadRot = headRot;
     }
     if (dirty) {
@@ -1146,27 +1167,34 @@ void Session::syncEntities() {
   // ChunkMap.TrackedEntity only updates entities inside the player's tracking
   // view; the entity section storage makes that a small per-column scan.
   ++syncGeneration_;
-  std::vector<Entity *> candidates;
+  entityScanScratch_.clear();
   if (chunkCenter_) {
     const int range = options_.viewDistance;
-    candidates = world_->entitiesInSectionRange(
+    world_->entitySectionStorage().forEachSectionInChunkRange(
         chunkCenter_->first - range, chunkCenter_->first + range,
-        chunkCenter_->second - range, chunkCenter_->second + range);
+        chunkCenter_->second - range, chunkCenter_->second + range,
+        [&](const EntitySectionBucket &bucket) {
+          for (Entity *entity : bucket.entities)
+            if (entity && !entity->isRemoved())
+              entityScanScratch_.push_back(entity);
+        });
+    std::sort(entityScanScratch_.begin(), entityScanScratch_.end(),
+              [](const Entity *a, const Entity *b) { return a->id < b->id; });
   } else {
-    candidates.reserve(world_->entities.size());
+    entityScanScratch_.reserve(world_->entities.size());
     for (const auto &ptr : world_->entities)
-      candidates.push_back(ptr.get());
+      entityScanScratch_.push_back(ptr.get());
   }
-  for (Entity *candidate : candidates) {
+  for (Entity *candidate : entityScanScratch_) {
     if (!candidate)
       continue;
     candidate->syncDataFields();
     const auto &e = *candidate;
+    const int ecx = chunkCoord(e.position.x);
+    const int ecz = chunkCoord(e.position.z);
     if (e.id == options_.playerId || e.isRemoved() ||
-        !world_->isChunkLoaded(chunkCoord(e.position.x),
-                              chunkCoord(e.position.z)) ||
-        !sentChunks_.contains(
-            {chunkCoord(e.position.x), chunkCoord(e.position.z)}))
+        !world_->isChunkLoaded(ecx, ecz) ||
+        !sentChunks_.contains(packChunkPosKey(ecx, ecz)))
       continue;
     const auto [tracked, inserted] = trackedEntities_.try_emplace(e.id);
     if (inserted) {
@@ -1177,34 +1205,31 @@ void Session::syncEntities() {
       sendEntityChanges(e, tracked->second);
     }
   }
-  Writer removed;
-  int count = 0;
+  removedEntityIdsScratch_.clear();
   for (const auto &[id, tracked] : trackedEntities_)
     if (tracked.lastSeenGeneration != syncGeneration_)
-      ++count;
-  if (count) {
+      removedEntityIdsScratch_.push_back(id);
+  if (!removedEntityIdsScratch_.empty()) {
     std::vector<Uuid> removedPlayers;
-    removed.varInt(count);
-    for (const auto &[id, tracked] : trackedEntities_)
-      if (tracked.lastSeenGeneration != syncGeneration_) {
-        removed.varInt(id);
-        if (auto it = knownPlayerInfo_.find(id); it != knownPlayerInfo_.end()) {
-          removedPlayers.push_back(it->second);
-          knownPlayerInfo_.erase(it);
-        }
+    Writer removed;
+    removed.varInt(static_cast<int>(removedEntityIdsScratch_.size()));
+    for (int id : removedEntityIdsScratch_) {
+      removed.varInt(id);
+      trackedEntities_.erase(id);
+      if (auto it = knownPlayerInfo_.find(id); it != knownPlayerInfo_.end()) {
+        removedPlayers.push_back(it->second);
+        knownPlayerInfo_.erase(it);
       }
-    send("remove_entities", std::move(removed));
+    }
+    packet(data_.playClientbound.removeEntities, std::move(removed));
     if (!removedPlayers.empty()) {
       Writer infoRemove;
       infoRemove.varInt(static_cast<int>(removedPlayers.size()));
       for (const auto &u : removedPlayers)
         uuid(infoRemove, u);
-      send("player_info_remove", std::move(infoRemove));
+      packet(data_.playClientbound.playerInfoRemove, std::move(infoRemove));
     }
   }
-  std::erase_if(trackedEntities_, [&](const auto &entry) {
-    return entry.second.lastSeenGeneration != syncGeneration_;
-  });
 }
 void Session::broadcastEntities() {
   if (phase_ != Phase::Play)
@@ -1216,12 +1241,11 @@ void Session::broadcastEntities() {
   }
 }
 void Session::entityAdded(const Entity &entity) {
+  const int ecx = chunkCoord(entity.position.x);
+  const int ecz = chunkCoord(entity.position.z);
   if (phase_ != Phase::Play || entity.id == options_.playerId ||
-      entity.isRemoved() ||
-      !world_->isChunkLoaded(chunkCoord(entity.position.x),
-                            chunkCoord(entity.position.z)) ||
-      !sentChunks_.contains({chunkCoord(entity.position.x),
-                             chunkCoord(entity.position.z)}))
+      entity.isRemoved() || !world_->isChunkLoaded(ecx, ecz) ||
+      !sentChunks_.contains(packChunkPosKey(ecx, ecz)))
     return;
   try {
     const auto [tracked, inserted] = trackedEntities_.try_emplace(entity.id);
@@ -1249,14 +1273,14 @@ void Session::entityRemoved(int entityId) {
     Writer out;
     out.varInt(1);
     out.varInt(entityId);
-    send("remove_entities", std::move(out));
+    packet(data_.playClientbound.removeEntities, std::move(out));
     trackedEntities_.erase(tracked);
     if (auto it = knownPlayerInfo_.find(entityId);
         it != knownPlayerInfo_.end()) {
       Writer infoRemove;
       infoRemove.varInt(1);
       uuid(infoRemove, it->second);
-      send("player_info_remove", std::move(infoRemove));
+      packet(data_.playClientbound.playerInfoRemove, std::move(infoRemove));
       knownPlayerInfo_.erase(it);
     }
   } catch (const ProtocolError &) {

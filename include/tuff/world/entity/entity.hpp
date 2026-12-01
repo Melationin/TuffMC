@@ -13,7 +13,6 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -354,7 +353,8 @@ public:
   bool wasEyeInWater = false;
   std::optional<Pos> mainSupportingBlockPos;
   /// 指令标签（对应原版 `Entity.tags`，由 `/tag` 与 `@e[tag=...]` 读写）。
-  std::set<std::string, std::less<>> commandTags;
+  phmap::flat_hash_set<std::string, AnkerlStringHash, std::equal_to<>>
+      commandTags;
 
   /// 记录实体停留在下界/末地传送门方块内的蓄力进度与入口位置，用于跨维度传送判定。
   struct PortalProcessState {

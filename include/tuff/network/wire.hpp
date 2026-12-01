@@ -1,12 +1,16 @@
 #pragma once
 // 协议 775 线格式（Wire Format）底层编解码原语：定义字节流 Writer/Reader、包帧封装、
 // 协议注册表映射、线程安全的冻结区块/光照快照以及异步延迟发包描述符 OutPacket。
+#include "parallel_hashmap/phmap.h"
 #include "tuff/world/level/world.hpp"
 #include <filesystem>
 #include <functional>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace tuff {
 class Item;
@@ -58,10 +62,16 @@ struct Reader {
 };
 // Minecraft 的 Varint21FrameDecoder 最多允许 3 个长度前缀字节，单帧上限为 2097151 字节。
 inline constexpr std::size_t maxFrameSize = 2097151;
+// 零临时分配就地封帧：计算长度前缀并直接追加写入 dst 末尾。
+void frameInto(Bytes &dst, int packetId, std::span<const std::uint8_t> payload);
 Bytes frame(int packetId, std::span<const std::uint8_t> payload);
 // 从入站缓冲中消费恰好一个完整协议帧并返回包体（含包 ID）；
 // 若长度前缀或载荷尚不完整则保持 input 原封不动。本服务端不协商压缩。
 std::optional<Bytes> popFrame(Bytes &input);
+// 零拷贝游标解帧：从 input[offset...] 读取完整协议帧视图并前移 offset；
+// 若长度前缀或载荷尚不完整则返回 std::nullopt 且不修改 offset。
+std::optional<std::span<const std::uint8_t>>
+popFrameView(std::span<const std::uint8_t> input, std::size_t &offset);
 
 // 协议注册表映射：将原版导出的协议数值 ID 与本模拟器内部状态相互转换。
 class Registry {
@@ -73,11 +83,11 @@ public:
   int stateId(const BlockState &) const;
   const BlockState &stateById(int) const;
   int itemId(const Item *) const;
-  int itemId(const std::string &) const;
+  int itemId(std::string_view) const;
   std::string itemName(int) const;
-  int entityTypeId(const std::string &) const;
+  int entityTypeId(std::string_view) const;
   int blockEntityTypeId(std::string_view id) const;
-  int biomeId(const std::string &) const;
+  int biomeId(std::string_view) const;
   int enchantmentId(std::string_view name) const;
   std::string enchantmentName(int id) const;
   int instrumentId(std::string_view name) const;
@@ -100,20 +110,20 @@ private:
   // 确保热路径封包过程无需构造任何方块名或属性字符串。
   std::vector<int> protocolByLocal_;
   std::vector<int> itemProtocolByLocal_;
-  std::vector<StateFlags> flagsByProtocol_;
-  std::map<int, BlockState> states_;
-  std::map<std::string, int> stateIds_, items_, entities_, biomes_;
-  std::map<std::string, int, std::less<>> blockEntities_;
-  std::map<std::string, int, std::less<>> enchantments_;
-  std::map<std::string, int, std::less<>> instruments_;
-  std::map<std::string, int, std::less<>> soundEvents_;
-  std::map<std::string, float, std::less<>> soundFixedRanges_;
-  std::map<std::string, int, std::less<>> particleTypes_;
-  std::map<std::string, int, std::less<>> positionSourceTypes_;
-  std::map<int, std::string> itemNames_;
-  std::map<int, std::string> enchantmentNames_;
-  std::map<int, std::string> instrumentNames_;
-  std::map<int, StateFlags> flags_;
+  std::vector<BlockState> states_;
+  std::vector<std::uint8_t> hasState_;
+  std::vector<StateFlags> flags_;
+  phmap::flat_hash_map<std::string, int> stateIds_, items_, entities_, biomes_;
+  phmap::flat_hash_map<std::string, int> blockEntities_;
+  phmap::flat_hash_map<std::string, int> enchantments_;
+  phmap::flat_hash_map<std::string, int> instruments_;
+  phmap::flat_hash_map<std::string, int> soundEvents_;
+  phmap::flat_hash_map<std::string, float> soundFixedRanges_;
+  phmap::flat_hash_map<std::string, int> particleTypes_;
+  phmap::flat_hash_map<std::string, int> positionSourceTypes_;
+  std::vector<std::string> itemNames_;
+  std::vector<std::string> enchantmentNames_;
+  std::vector<std::string> instrumentNames_;
 };
 // 同步兼容编码入口（不含包 ID）；后台写线程异步编码必须改用在世界线程创建的
 // prepareChunkSnapshot 及其冻结快照重载，避免跨线程访问可变世界状态。
