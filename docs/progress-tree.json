@@ -1881,31 +1881,40 @@
               },
               {
                 "id": "entities.mobs.unsupported_and_bosses",
-                "nameZh": "22 种未支持生物与 Boss（Warden/末影龙/凋灵等）",
-                "nameEn": "22 Unsupported Mobs & Bosses (Warden/Dragon/Wither)",
-                "status": "incomplete",
-                "summaryZh": "mob.cpp 的 88 项规格中有 22 种未支持：4 大 Boss/强敌（末影龙、凋灵、Warden、远古守卫者）、灾厄/试炼/苍白花园生物及 12 种长尾生物。",
-                "summaryEn": "22 of 88 kMobTypeSpecs are unsupported: ender_dragon, wither, warden, elder_guardian, illager/trial/pale-garden mobs (evoker, vindicator, ravager, vex, illusioner, breeze, creaking), plus 12 others.",
-                "evidenceZh": "mob.cpp:55-145 kMobTypeSpecs 实测统计 88 项中 65 项含 kSup、23 项未含 kSup（含 allay、bee、camel_husk、giant、happy_ghast、mule、silverfish、skeleton_horse、sniffer、tadpole、zoglin、zombie_nautilus 等）。",
-                "evidenceEn": "mob.cpp:55-145 kMobTypeSpecs defines 65 supported and 23 unsupported entries (including ender_dragon, wither, warden, elder_guardian, allay, bee, breeze, creaking, evoker, ravager, sniffer, tadpole, etc.).",
+                "nameZh": "Boss、灾厄村民与全量 88 种生物（末影龙/凋灵/Warden/劫掠）",
+                "nameEn": "Bosses, Illagers & All 88 Mobs (Dragon/Wither/Warden/Raids)",
+                "status": "done",
+                "summaryZh": "补齐 mob.cpp 全部 88/88 种生物：4 大 Boss/强敌（末影龙 + EndDragonFight 龙战复活、凋灵 + 召唤、Warden + 尖啸体接线、远古守卫者）、灾厄村民家族 + 26.1 劫掠系统（Raid/Raids）、Breeze/Creaking 及全部长尾与 26.1 新生物。",
+                "summaryEn": "Completes all 88/88 kMobTypeSpecs mobs: EnderDragon + EndDragonFight, Wither + T-summon, Warden + SculkShrieker wiring, ElderGuardian, full Illager family + 26.1 Raid/Raids system, Breeze, Creaking, and all remaining passive/mount/26.1 mobs.",
+                "evidenceZh": "mob.cpp kMobTypeSpecs 88/88 全部含 kSup（0 未支持）；新增 boss_and_warden、wave1b_mobs、wave1c_mobs、illagers_and_raid、ender_dragon 五套行为回归测试，全仓 109/109 CTest 通过（未跑真实 26.1 JVM 服务端差分）。",
+                "evidenceEn": "All 88/88 entries in mob.cpp kMobTypeSpecs have kSup (0 unsupported); covered by boss_and_warden, wave1b_mobs, wave1c_mobs, illagers_and_raid, and ender_dragon CTest suites (109/109 PASS; no live 26.1 JVM differential run).",
                 "codeRefs": [
                   "src/world/entity/mob.cpp",
-                  "docs/entities.md",
-                  "docs/compatibility.md"
+                  "src/world/entity/mob/ender_dragon.cpp",
+                  "src/world/level/end_dragon_fight.cpp",
+                  "src/world/entity/mob/wither.cpp",
+                  "src/world/entity/mob/warden.cpp",
+                  "src/world/entity/mob/illagers.cpp",
+                  "src/world/level/raid.cpp",
+                  "tests/boss_and_warden_tests.cpp",
+                  "tests/wave1b_mobs_tests.cpp",
+                  "tests/wave1c_mobs_tests.cpp",
+                  "tests/illagers_and_raid_tests.cpp",
+                  "tests/ender_dragon_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 4,
+              "done": 5,
               "untested": 0,
-              "incomplete": 1,
+              "incomplete": 0,
               "total": 5
             }
           },
@@ -1994,9 +2003,9 @@
         ],
         "status": "incomplete",
         "counts": {
-          "done": 20,
+          "done": 21,
           "untested": 1,
-          "incomplete": 4,
+          "incomplete": 3,
           "total": 25
         }
       },
@@ -2986,9 +2995,9 @@
     ],
     "status": "incomplete",
     "counts": {
-      "done": 91,
+      "done": 92,
       "untested": 4,
-      "incomplete": 15,
+      "incomplete": 14,
       "total": 110
     }
   },
@@ -3258,5 +3267,5 @@
       "labelEn": "Carved pumpkin patterns spawn Iron & Snow Golems"
     }
   ],
-  "generatedAt": "2026-12-01"
+  "generatedAt": "2026-12-02"
 }

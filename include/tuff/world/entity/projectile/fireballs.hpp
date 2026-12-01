@@ -131,4 +131,23 @@ private:
   void explodeAndDiscard(World &world);
 };
 
+/// 末影龙火球（`minecraft:dragon_fireball`），对应原版 26.1 `DragonFireball.java`。
+/// 不可反弹且不燃烧，命中非发射者实体或方块后在命中点生成持续 600 刻的龙息滞留区域效果云并消失。
+class DragonFireball final : public AbstractHurtingProjectile {
+public:
+  static constexpr float kSplashRange = 4.0f;
+
+  DragonFireball();
+  DragonFireball(World &world, LivingEntity &shooter, Vec3 direction);
+
+  bool shouldBurn() const override { return false; }
+
+protected:
+  void onHitEntity(World &world, const EntityHitResult &hit) override;
+  void onHitBlock(World &world, const BlockHitResult &hit) override;
+
+private:
+  void spawnCloudAndDiscard(World &world);
+};
+
 } // namespace tuff

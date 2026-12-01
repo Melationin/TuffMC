@@ -34,6 +34,14 @@ std::shared_ptr<Entity> World::addEntity(std::shared_ptr<Entity> entity) {
   return addEntityWithId(std::move(entity), 0);
 }
 
+bool World::registerSubEntity(Entity &subEntity) {
+  return entityManager_ ? entityManager_->registerEntity(subEntity) : false;
+}
+
+void World::unregisterSubEntity(Entity &subEntity) {
+  subEntity.discard();
+}
+
 std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
                                                int fixedId) {
   entity->syncDataFields();

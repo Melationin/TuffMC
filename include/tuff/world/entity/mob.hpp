@@ -545,3 +545,4 @@ std::shared_ptr<Mob> createMob(std::string_view typeId);
 #include "tuff/world/entity/mob/tadpole_and_nautilus.hpp"
 #include "tuff/world/entity/mob/equine.hpp"
 #include "tuff/world/entity/mob/happy_ghast.hpp"
+#include "tuff/world/entity/mob/ender_dragon.hpp"

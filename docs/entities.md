@@ -30,7 +30,7 @@
 - **生物与玩家**：
   - `LivingEntity`（属性系统、护甲/魔抗减伤、状态效果、不死图腾死亡保护、死亡战利品表与 `EntityDamage` / `EntityDie` 事件及 `wasExperienceConsumed` 幽匿催发体钩子）。
   - `ServerPlayer`（饥饿/饱和度、物品栏与装备槽、冷却、`WardenSpawnTracker` 与玩家空间网格 `PlayerSpatialGrid`）。
-  - **寻路与 AI**：`PathFinder` / 地面/水上/爬墙导航、`GoalSelector` 与 `Brain` 行为树，覆盖牲畜、主世界怪物/中立/水生生物、下界生物、末地生物、猪灵交易与村民作息/交易/八卦 AI。
+  - **寻路与 AI**：`PathFinder` / 地面/水上/爬墙导航、`GoalSelector` 与 `Brain` 行为树，覆盖**全量 88/88 种原版生物**（牲畜、主世界怪物/中立/水生生物、下界与末地生物、猪灵交易、村民作息/交易/八卦、试炼/苍白花园与 26.1 新生物、灾厄村民家族与 26.1 `Raid`/`Raids` 劫掠、`Warden`/`WitherBoss`/`ElderGuardian` 与 `EnderDragon` + `EndDragonFight` 龙战/4 水晶复活）。
 - **实体持久化**：统一经 `tuff::codec` / `entity_codec` 编解码 26.1 NBT，未建模实体保留原始 NBT 无损注册入口。
 
 ---
@@ -44,6 +44,5 @@
 
 ## 5. 已知未实现（`// TODO`）
 
-- 少数复杂/Boss 实体尚未建模：`Warden`（监守者）、末影龙、凋灵、监守者生成校验与部分海洋/实验生物。
-- 完整实体间软挤压、完整 `ServerLevel.tickPassenger` 载具骑乘物理、流体推流与玩家完整服务端生存移动物理仍待补齐。
+- 完整 `ServerLevel.tickPassenger` 载具骑乘物理、实体流体推流独立单测、爆炸对玩家击退与玩家完整服务端生存移动物理仍待补齐；`CreakingHeartBlockEntity` 仍为骨架（保留 `// TODO`）。
 - `EntityEvent` 管线（`World::broadcastEntityEvent` → `Session::sendEntityEvent`）已打通，但尚未收口为完整命名常量表并覆盖全部 60+ 字节事件。

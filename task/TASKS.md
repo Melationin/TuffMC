@@ -543,3 +543,21 @@
   - `cmake --build build --parallel 8`：0 错误、0 新增告警；`tuff_core` 防火墙干净。
   - `ctest --test-dir build --output-on-failure -j8`：**108/108 全部通过**（含新增 `illagers_and_raid` 及同步更新的 `mob_spawning`/`item_behaviors`/`wave1c_mobs`）。
 - 明确没做：仅剩 `minecraft:ender_dragon` 与 `EndDragonFight` 将在阶段 3 完成；未运行真实 26.1 JVM 服务端差分。
+
+---
+
+### 2026-12-02 — 阶段 3：实现末影龙（`EnderDragon`）、`DragonFireball` 与 `EndDragonFight` 龙战/复活（全量 88/88 生物完成）
+
+- 范围（对照 26.1 Java 源码 `boss/enderdragon/`、`DragonFireball.java`、`EndDragonFight.java`、`DragonRespawnAnimation.java`）：
+  1. **`DragonFireball`（`minecraft:dragon_fireball`）**：
+     - `fireballs.hpp/.cpp` 与 `entity_codec_general.cpp` 注册：`shouldBurn() == false`、免疫受击、命中后生成龙息 `AreaEffectCloud`（半径 3.0 → 7.0 / 600t、`InstantDamage` II、`durationScale = 0.25`），并补齐 `ParticleOptionValue::power` 与协议 `dragon_breath` 粒子（ID 15）线编码（`entity_data.hpp`、`session_tracking.cpp`）。
+  2. **`EnderDragon`、`EnderDragonPart` 与 11 阶段状态机（`ender_dragon.hpp/.cpp`）**：
+     - 200 HP、`kSup | kNoDesp`、`mobClassFactoryIndex()` 注册（`supportedMobTypeIds().size() == 88`，全量 88/88 生物支持，0 未支持）。
+     - 8 个子部件（`head`/`neck`/`body`/`tail1..3`/`wing1..2`）经 `World::registerSubEntity`/`unregisterSubEntity` 注册与 64 槽延迟环形缓冲驱动；头部全伤 vs 非头部 `damage/4 + min(damage, 1)`；坐姿累计 >50 伤害起飞与弹射物弹飞着火；免疫药水效果与火焰/窒息；`checkCrystals`（32 格内每 10t +1 HP）与水晶摧毁 10 点头部反伤；`checkWalls`（`#minecraft:dragon_immune` 豁免与 `mobGriefing` 门控）；翅膀击飞/头部咬击；24 节点 A* 飞行寻路；完整 11 阶段（`HoldingPattern=0` .. `Hovering=10`）；`Dying` 200t 升空 + 首杀 12000 XP / 复杀 500 XP；`kDataPhaseId = 16` 与 `DragonPhase`/`DragonDeathTime` NBT 往返。
+  3. **`EndDragonFight` 与 4 水晶复活（`end_dragon_fight.hpp/.cpp`、`end_crystal.hpp/.cpp`、`world.hpp`、`world_tick.cpp`、`storage.hpp/.cpp`、`server_worlds.cpp`、`item_use.cpp`）**：
+     - 在 `hasEnderDragonFight == true` 的末地维度自动挂载与随刻推进；20 个洗牌折跃门、返回传送门与黑曜石柱生成；首杀生成龙蛋 + 激活 `end_portal` + 开启新折跃门，复杀不生龙蛋；放置 4 颗 `EndCrystal` 触发 `tryRespawn()` 完整 5 阶段重塑黑曜石柱与复活新龙；`level.dat` `DragonFight` 与 `ender_dragon_fight.dat` NBT 持久化。
+  4. **进度树与文档同步**：更新 `docs/progress-tree.json`（`entities.mobs.unsupported_and_bosses` → `done`，全仓完成节点 91 → 92 / 110）、`docs/compatibility.md`、`docs/entities.md` 与 `README.md`。
+- 构建与验证：
+  - `cmake --build build --parallel 8`：0 错误、改动文件 0 新增告警；`tuff_core` 防火墙干净。
+  - `ctest --test-dir build --output-on-failure -j8`：**109/109 全部通过**（含新增 `ender_dragon` 测试套件）。
+- 明确没做：未运行真实 26.1 JVM 服务端差分验证；末地传送门跨维传送主循环与剩余 16 种骨架方块实体（如 `CreakingHeartBlockEntity`）保持既有边界与 `// TODO`。

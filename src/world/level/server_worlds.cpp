@@ -1,6 +1,7 @@
 #include "tuff/world/level/server_worlds.hpp"
 
 #include "tuff/core/hash.hpp"
+#include "tuff/world/level/end_dragon_fight.hpp"
 #include "tuff/world/level/portal.hpp"
 #include "tuff/world/levelgen/generator_factory.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
@@ -168,6 +169,14 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     level->world->setDifficulty(set.metadata_.difficulty);
     level->world->setWorldSpawn(set.metadata_.spawnPos);
     level->world->setWorldSpawnDimension(set.metadata_.spawnDimension);
+    if (stem.type.hasEnderDragonFight) {
+      EndDragonFight &fight = level->world->ensureDragonFight();
+      const auto fightPath = resolveDimensionDataDirectory(level->regionDirectory) /
+                             "data" / "minecraft" / "ender_dragon_fight.dat";
+      if (!fight.loadFile(fightPath) && set.metadata_.dragonFight.has_value())
+        fight.loadNbt(*set.metadata_.dragonFight);
+      fight.init(*level->world, set.metadata_.seed, Pos{0, 0, 0});
+    }
     level->world->setSeaLevel(level->generator ? level->generator->seaLevel()
                                                : stem.type.defaultSeaLevel);
     level->world->applyGameRules(set.metadata_.gameRules);
@@ -372,6 +381,16 @@ void ServerWorldSet::saveMetadataAndTickets() {
     const auto &w = ow->world->weather();
     setWorldMetadataWeather(metadata_, w.clearWeatherTime, w.rainTime,
                             w.thunderTime, w.raining, w.thundering);
+  }
+  for (const auto &level : levels_) {
+    if (!level || !level->world || !level->world->dragonFight())
+      continue;
+    EndDragonFight *fight = level->world->dragonFight();
+    setWorldMetadataDragonFight(metadata_, fight->saveNbt());
+    const auto fightPath = resolveDimensionDataDirectory(level->regionDirectory) /
+                           "data" / "minecraft" / "ender_dragon_fight.dat";
+    (void)fight->saveIfDirty(fightPath);
+    break;
   }
   setWorldMetadataTime(metadata_, metadata_.gameTime);
   saveWorldMetadata(worldDir_, metadata_);

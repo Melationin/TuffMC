@@ -524,6 +524,9 @@ public:
   bool isRemoved() const { return removed_; }
   void discard();
   void kill(World &world);
+  virtual bool is(const Entity &other) const { return this == &other; }
+  void setInvulnerable(bool value) noexcept { invulnerable = value; }
+  bool isInvulnerable() const noexcept { return invulnerable; }
   virtual void onAddedToWorld(World &world) { (void)world; }
   virtual void onRemovedFromWorld(World &world) { (void)world; }
 
@@ -667,6 +670,7 @@ protected:
   bool onGroundNoBlocks_ = false;
   bool hasGlowingTag_ = false;
   bool hasVisualFire_ = false;
+  bool invulnerable = false;
   std::array<double, 3> pistonDeltas_{};
   std::int64_t pistonDeltasGameTime_ = -1;
   Random random_{};

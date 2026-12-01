@@ -195,6 +195,7 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
   case DamageKind::Explosion:
     src.isExplosion = true;
     src.alwaysKillsArmorStands = true;
+    src.alwaysHurtsEnderDragons = true;
     break;
   case DamageKind::FallingBlock:
   case DamageKind::Anvil:

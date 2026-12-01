@@ -216,9 +216,13 @@ void testSpawnEggsAndMobBuckets() {
     ++xCursor;
   }
 
-  // Unsupported spawn egg fails cleanly
-  ItemStack dragonEgg = itemStack(Items::ENDER_DRAGON_SPAWN_EGG, 1);
+  // EnderDragon spawn egg is now supported; unloaded target fails cleanly
+  ItemStack dragonEgg = itemStack(Items::ENDER_DRAGON_SPAWN_EGG, 2);
   on.clickedPos = {10, 63, 4};
+  CHECK(useItemOnBlock(world, dragonEgg, on).outcome ==
+        InteractionOutcome::Success);
+  CHECK(dragonEgg.count == 1);
+  on.clickedPos = {1000, 63, 1000};
   CHECK(useItemOnBlock(world, dragonEgg, on).outcome ==
         InteractionOutcome::Fail);
   CHECK(dragonEgg.count == 1);

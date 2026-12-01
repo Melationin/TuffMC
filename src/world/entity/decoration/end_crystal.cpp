@@ -1,6 +1,9 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+#include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/decorative_entities.hpp"
+#include "tuff/world/entity/mob/ender_dragon.hpp"
+#include "tuff/world/level/end_dragon_fight.hpp"
 
 namespace tuff {
 
@@ -16,6 +19,16 @@ EndCrystal::EndCrystal(World &world, Vec3 pos)
   oldPosition = pos;
 }
 
+void EndCrystal::setBeamTarget(std::optional<Pos> target) {
+  beamTarget = target;
+  entityData_.set(kDataBeamTargetId, beamTarget);
+}
+
+void EndCrystal::setShowBottom(bool value) {
+  showBottom = value;
+  entityData_.set(kDataShowBottomId, showBottom);
+}
+
 void EndCrystal::syncDataFields() {
   entityData_.set(kDataBeamTargetId, beamTarget);
   entityData_.set(kDataShowBottomId, showBottom);
@@ -25,14 +38,44 @@ void EndCrystal::tick(World &world) {
   ++time;
   applyEffectsFromBlocks(world);
   handlePortal(world);
+  if (world.dragonFight() != nullptr) {
+    const Pos pos = blockPosition();
+    if (world.isLoaded(pos) && isAirState(world.getBlock(pos)))
+      world.setBlock(pos, Blocks::FIRE.defaultState(), 3);
+  }
 }
 
-bool EndCrystal::hurt(World &world, DamageKind kind, float) {
-  if (isRemoved())
+bool EndCrystal::hurt(World &world, DamageKind kind, float damage) {
+  return hurtServer(world, DamageSource::fromKind(kind), damage);
+}
+
+bool EndCrystal::hurtServer(World &world, const DamageSource &source, float) {
+  if ((invulnerable ||
+       (fireImmune() &&
+        (source.isFire || source.kind == DamageKind::Fire ||
+         source.kind == DamageKind::Lava))) &&
+      !source.bypassesInvulnerability) {
     return false;
-  discard();
-  if (kind != DamageKind::Explosion)
-    world.explode(this, position, 6.0f, false);
+  }
+  if (dynamic_cast<const EnderDragon *>(source.causingEntity) != nullptr)
+    return false;
+  if (!isRemoved()) {
+    discard();
+    if (!source.isExplosion && source.kind != DamageKind::Explosion)
+      world.explode(this, position, 6.0f, false);
+    if (auto *fight = world.dragonFight()) {
+      fight->onCrystalDestroyed(world, *this, source);
+    } else {
+      for (const auto &ent : world.entities) {
+        if (!ent || ent->isRemoved())
+          continue;
+        if (auto *dragon = dynamic_cast<EnderDragon *>(ent.get())) {
+          if (dragon->nearestCrystal() == this)
+            dragon->onCrystalDestroyed(world, *this, blockPosition(), source);
+        }
+      }
+    }
+  }
   return true;
 }
 

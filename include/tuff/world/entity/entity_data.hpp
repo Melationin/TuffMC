@@ -117,10 +117,11 @@ struct ProfileValue {
   bool operator==(const ProfileValue &) const = default;
 };
 
-/// `EntityDataSerializer::Particle` 的载荷（`ParticleTypes.ENTITY_EFFECT` = 21 及其 ARGB 颜色）。
+/// `EntityDataSerializer::Particle` 的载荷（如 `ENTITY_EFFECT` = 21 及其 ARGB 颜色，或 `DRAGON_BREATH` = 15 及其 power）。
 struct ParticleOptionValue {
   int typeId = 21;
   std::int32_t color = -1;
+  float power = 1.0f;
   bool operator==(const ParticleOptionValue &) const = default;
 };
 

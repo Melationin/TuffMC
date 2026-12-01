@@ -1181,6 +1181,8 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
   }
   if (result.dimensions.empty())
     result.dimensions = discoverFallbackDimensions(worldDir);
+  if (const Tag *df = dataTag.get("DragonFight"); df && df->isCompound())
+    result.dragonFight = *df;
   result.gameRules = loadWorldGameRules(gameRulesPath(worldDir), root);
   result.worldClocks =
       WorldClocks::load(worldDir / "data" / "minecraft" / "world_clocks.dat");
@@ -1238,6 +1240,16 @@ void setWorldMetadataTime(WorldMetadata &metadata, std::int64_t gameTime) {
     throw nbt::Error("level.dat Data.Time is missing");
   time->numberRef() = gameTime;
   metadata.gameTime = gameTime;
+}
+
+void setWorldMetadataDragonFight(WorldMetadata &metadata,
+                                 const nbt::Tag &dragonFight) {
+  metadata.dragonFight = dragonFight;
+  Tag *data = metadata.levelRoot.value.get("Data");
+  if (!data || !data->isCompound())
+    return;
+  if (dragonFight.isCompound())
+    setCompoundField(*data, "DragonFight", dragonFight);
 }
 
 void setWorldMetadataDifficulty(WorldMetadata &metadata,

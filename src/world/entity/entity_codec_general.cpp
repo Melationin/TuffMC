@@ -149,6 +149,7 @@ constexpr auto kNonMobFactories = std::to_array<EntityFactoryEntry>({
     {"minecraft:small_fireball", &makePosLessEntity<SmallFireball>},
     {"minecraft:fireball", &makePosLessEntity<LargeFireball>},
     {"minecraft:wither_skull", &makePosLessEntity<WitherSkull>},
+    {"minecraft:dragon_fireball", &makePosLessEntity<DragonFireball>},
     {"minecraft:shulker_bullet", &makePosLessEntity<ShulkerBullet>},
     {"minecraft:evoker_fangs", &makePosLessEntity<EvokerFangs>},
     {"minecraft:item_frame",
@@ -345,7 +346,7 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
   addTag(tag, "fall_distance", realTag(6, entity.fallDistance));
   addTag(tag, "Air", intTag(2, entity.airSupply()));
   addTag(tag, "PortalCooldown", intTag(3, entity.portalCooldown));
-  addTag(tag, "Invulnerable", intTag(1, 0));
+  addTag(tag, "Invulnerable", intTag(1, entity.isInvulnerable() ? 1 : 0));
   if (entity.isNoGravity())
     addTag(tag, "NoGravity", intTag(1, 1));
   if (entity.isSilent())
@@ -470,6 +471,8 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
     ent->setAirSupply(static_cast<int>(*air));
   if (auto pc = integerField(tag, "PortalCooldown"))
     ent->portalCooldown = static_cast<int>(*pc);
+  if (auto iv = integerField(tag, "Invulnerable"))
+    ent->setInvulnerable(*iv != 0);
   if (auto ng = integerField(tag, "NoGravity"))
     ent->setNoGravity(*ng != 0);
   if (auto si = integerField(tag, "Silent"))

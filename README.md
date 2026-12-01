@@ -57,7 +57,7 @@
   - 完整 26.1 `BlockEvent`、60 项 `GameEvent` + `VibrationSystem` + 幽匿系列方块与方块实体（感测体、校频感测体、尖啸体、催发体、`SculkSpreader`、`WardenSpawnTracker`），以及通用 `LevelEvent`（全量 82 常量）、音效、实体音效与 12 类粒子载荷广播管线（已过官方 26.1 编码回读）
   - 按维度独立的无锁 SPSC 双光层异步光照引擎（`LightService`）与协议 775 初包/增量光照包
   - 加载票等级传播（Full=33 / BlockTicking=32 / EntityTicking=31）与异步 Anvil 持久化（`region/*.mca`、`entities/*.mca`、`poi/*.mca`、`level.dat`、`world_clocks.dat`、`game_rules.dat`、`chunks.dat`）
-  - 简单实体、载具骑乘、实体软挤压与 `maxEntityCramming`、66/88 种生物（含蜜蜂、潜影贝、猪灵交易、村民日程）、寻路与 AI、自然刷怪，以及 1,506 种物品、1,085 张战利品表、全量 21 类 1,515 份配方（含切石/锻造/营火/全部特殊配方）、附魔、药水、高级持续使用与特殊物品（盾牌格挡、钓鱼竿浮漂、鞘翅烟花推进、收纳袋、书与笔/成书、三叉戟激流/忠诚/引雷、望远镜、刷子考古、8 种山羊角、地图与磁石指南针）及统一 `NbtCodec<T>` / 22 项线协议组件编解码
+  - 简单实体、载具骑乘、实体软挤压与 `maxEntityCramming`、**全量 88/88 种原版生物**（含末影龙 + `EndDragonFight` 龙战复活、凋灵、监守者、远古守卫者、灾厄村民与 26.1 劫掠系统、`Breeze`/`Creaking`/26.1 新生物、蜜蜂、潜影贝、猪灵交易、村民日程）、寻路与 AI、自然刷怪，以及 1,506 种物品、1,085 张战利品表、全量 21 类 1,515 份配方（含切石/锻造/营火/全部特殊配方）、附魔、药水、高级持续使用与特殊物品（盾牌格挡、钓鱼竿浮漂、鞘翅烟花推进、收纳袋、书与笔/成书、三叉戟激流/忠诚/引雷、望远镜、刷子考古、8 种山羊角、地图、磁石指南针与不祥之瓶）及统一 `NbtCodec<T>` / 22 项线协议组件编解码
   - 并行世界生成（`WorldGenScheduler`）：噪声/群系/地表/雕刻器/`SPAWN` 初始刷怪、全部 **16/16** 种原版 `StructureType` 及生成期方块实体（战利品箱/可刷方块/刷怪笼/蜂巢）
   - 对齐 26.1 Brigadier 模式的命令系统：`StringReader` / `CommandContext` / 不可变 `Source` 执行栈、`redirect`/`fork` 链、41 类原版参数与完整实体选择器（`@p`/`@r`/`@a`/`@e`/`@s`/`@n`），33 个顶层内置命令入口（含 `/execute`、`/setblock`、`/fill`、`/clone`、`/tp`、`/kill`、`/damage`、`/give`、`/clear`、`/xp`、`/tag`、`/ride`、`/particle`、`/playsound`、`/forceload` 等）及协议 775 指令树同步
 - **完成但未经过充分测试**
@@ -67,7 +67,7 @@
   - 原生协议 775 服务端 `tuff_server`（离线登录、背压隔离写线程、区块/实体同步、箱子/工作台/熔炉系/附魔/酿造/交易菜单）
 - **未完成（尚不可直接用于生产）**
   - 49 种注册方块实体中 33 种已完成具体逻辑，16 种骨架方块实体（信标、潮涌核心、刷怪笼、试炼刷怪笼、宝库、合成器等）与 535 个长尾方块细节待补（见 [BLOCK_TODO.md](BLOCK_TODO.md)、[ITEM_TODO.md](ITEM_TODO.md)）
-  - 服务端权威玩家碰撞/重力移动校验、爆炸对玩家击退、睡眠跳夜联动、末地传送门流程与 23 种未建模生物（含 `Warden`、末影龙、凋灵等 Boss）
+  - 服务端权威玩家碰撞/重力移动校验、爆炸对玩家击退、睡眠跳夜联动与末地传送门跨维流程
   - Mojang 正版认证/加密/压缩、`HashedStack` 校验、通用 `DataFixer` 与原生插件 API
 
 更多进度与依赖关系见 **[交互式进度树](https://melationin.github.io/TuffMC-Website/#progress)** 与 [兼容性边界](docs/compatibility.md)。

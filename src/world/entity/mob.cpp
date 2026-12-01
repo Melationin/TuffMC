@@ -76,7 +76,7 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:donkey", kAge, {53.0, 0.175, 16.0, 2.0, 0.0, 1.0}, 6, 1.0f, kHorseBabyDims),
     makeMobSpec("minecraft:drowned", kZom | kWater, {20.0, 0.23, 35.0, 3.0, 2.0, 1.0}, 4, 1.0f, kZombieBabyDims),
     makeMobSpec("minecraft:elder_guardian", kSup | kWater | kNoDesp, {80.0, 0.3, 16.0, 8.0, 0.0, 0.6}),
-    makeMobSpec("minecraft:ender_dragon", kNoDesp, {200.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
+    makeMobSpec("minecraft:ender_dragon", kSup | kNoDesp, {200.0, 0.7, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:enderman", kSup, {40.0, 0.3, 64.0, 7.0, 0.0, 1.0}),
     makeMobSpec("minecraft:endermite", kSup, {8.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:evoker", kSup, {24.0, 0.5, 12.0, 2.0, 0.0, 0.6}),
@@ -224,6 +224,7 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:shulker", &makeMobOf<Shulker>);
     map.emplace("minecraft:wither", &makeMobOf<WitherBoss>);
     map.emplace("minecraft:warden", &makeMobOf<Warden>);
+    map.emplace("minecraft:ender_dragon", &makeMobOf<EnderDragon>);
     map.emplace("minecraft:breeze", &makeMobOf<Breeze>);
     map.emplace("minecraft:creaking", &makeMobOf<Creaking>);
     map.emplace("minecraft:giant", &makeMobOf<Giant>);

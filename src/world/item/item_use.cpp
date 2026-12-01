@@ -10,6 +10,7 @@
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/end_dragon_fight.hpp"
 #include "tuff/world/level/portal.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/levelgen/feature.hpp"
@@ -770,6 +771,8 @@ ItemUseResult endCrystalUseOn(World &world, const Item &, ItemStack &stack,
   crystal->showBottom = false;
   crystal->syncDataFields();
   world.addEntity(std::move(crystal));
+  if (auto *fight = world.dragonFight())
+    fight->tryRespawn(world);
   world.gameEvent(GameEventId::EntityPlace, above,
                   GameEventContext::of(params.player));
   shrinkOne(stack, params.creative);

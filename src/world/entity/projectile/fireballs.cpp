@@ -2,6 +2,7 @@
 
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/random_tick.hpp"
+#include "tuff/world/entity/area_effect_cloud.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/item/enchantment.hpp"
@@ -434,6 +435,70 @@ void WitherSkull::readAdditionalSaveData(const nbt::Tag &compound) {
   } else {
     setDangerous(false);
   }
+}
+
+// ===========================================================================
+// DragonFireball
+// ===========================================================================
+
+DragonFireball::DragonFireball()
+    : AbstractHurtingProjectile("minecraft:dragon_fireball") {}
+
+DragonFireball::DragonFireball(World &world, LivingEntity &shooter,
+                               Vec3 direction)
+    : DragonFireball() {
+  (void)world;
+  setOwner(&shooter);
+  setPos(shooter.position);
+  oldPosition = shooter.position;
+  assignDirectionalMovement(direction, kInitialAccelerationPower);
+}
+
+void DragonFireball::spawnCloudAndDiscard(World &world) {
+  auto cloud = std::make_shared<AreaEffectCloud>(position);
+  if (Entity *owner = getOwner(world)) {
+    if (auto *livingOwner = dynamic_cast<LivingEntity *>(owner))
+      cloud->setOwner(livingOwner);
+  }
+  cloud->setCustomParticle(ParticleOptionValue{15, -1, 1.0f});
+  cloud->setRadius(3.0f);
+  cloud->setDuration(600);
+  cloud->setRadiusPerTick((7.0f - cloud->radius()) /
+                          static_cast<float>(cloud->duration()));
+  cloud->setPotionDurationScale(0.25f);
+  cloud->addEffect(MobEffectInstance{MobEffectId::InstantDamage, 1, 1});
+
+  const Aabb searchBox = boundingBox().inflate(4.0, 2.0, 4.0);
+  for (Entity *candidate : world.entitiesIn(searchBox)) {
+    auto *living = dynamic_cast<LivingEntity *>(candidate);
+    if (!living || living->isRemoved())
+      continue;
+    if (distanceToSqr(*living) < 16.0) {
+      cloud->setPos(living->position);
+      cloud->oldPosition = living->position;
+      break;
+    }
+  }
+
+  world.levelEvent(2006, blockPosition(), isSilent() ? -1 : 1);
+  world.addEntity(std::move(cloud));
+  discard();
+}
+
+void DragonFireball::onHitEntity(World &world, const EntityHitResult &hit) {
+  Projectile::onHitEntity(world, hit);
+  if (hit.entity) {
+    if (Entity *owner = getOwner(world);
+        owner && (hit.entity == owner || hit.entity->is(*owner))) {
+      return;
+    }
+  }
+  spawnCloudAndDiscard(world);
+}
+
+void DragonFireball::onHitBlock(World &world, const BlockHitResult &hit) {
+  AbstractHurtingProjectile::onHitBlock(world, hit);
+  spawnCloudAndDiscard(world);
 }
 
 } // namespace tuff

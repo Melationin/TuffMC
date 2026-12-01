@@ -814,6 +814,8 @@ void Session::sendEntityDataValues(
       values.varInt(p.typeId);
       if (p.typeId == 21) { // minecraft:entity_effect (ColorParticleOption)
         values.i32(p.color);
+      } else if (p.typeId == 15) { // minecraft:dragon_breath (PowerParticleOption)
+        values.f32(p.power);
       } else {
         throw ProtocolError("unsupported Particle typeId in tracking: " +
                             std::to_string(p.typeId));

@@ -84,13 +84,14 @@ void testSupportedTypesCoverAssets(const std::filesystem::path &worldgenDir) {
   // Wave 1B 启用 breeze / creaking / giant / silverfish / zoglin，
   // Wave 1C 启用 bee / allay / sniffer / tadpole / mule / skeleton_horse / happy_ghast / camel_husk / zombie_nautilus，
   // Stage 2 启用 evoker / illusioner / ravager / vex / vindicator，
-  // 因此支持表为资产集 + 32。
+  // Stage 3 启用 ender_dragon，
+  // 因此支持表为资产集 + 33（全部 88 个生物）。
   require(assetTypes.size() == 55,
           "assets must expose 55 spawnable mob types, got " +
               std::to_string(assetTypes.size()));
-  require(supportedMobTypeIds().size() == assetTypes.size() + 32,
+  require(supportedMobTypeIds().size() == assetTypes.size() + 33,
           "supportedMobTypeIds must be the asset set plus the three S-5 "
-          "custom-spawner types, cave_spider, golems, E-1 end mobs, piglin_brute, villager, Wave 1A/1B/1C, and Stage 2 Illagers");
+          "custom-spawner types, cave_spider, golems, E-1 end mobs, piglin_brute, villager, Wave 1A/1B/1C, Stage 2 Illagers, and EnderDragon");
   for (const char *extra : {"minecraft:allay",
                             "minecraft:bee",
                             "minecraft:breeze",
@@ -98,6 +99,7 @@ void testSupportedTypesCoverAssets(const std::filesystem::path &worldgenDir) {
                             "minecraft:cave_spider",
                             "minecraft:creaking",
                             "minecraft:elder_guardian",
+                            "minecraft:ender_dragon",
                             "minecraft:endermite",
                             "minecraft:evoker",
                             "minecraft:giant",
@@ -537,8 +539,10 @@ void testFactoryUsesEntityTypeMetadata() {
   require(vex && !vex->type().allowedInPeaceful,
           "vex is supported and disallowed in peaceful (26.1)");
   const auto enderDragon = createMob(world, "minecraft:ender_dragon");
-  require(enderDragon == nullptr,
-          "ender_dragon is the only mob outside the current mob support table");
+  require(enderDragon && enderDragon->type().allowedInPeaceful,
+          "ender_dragon is supported and allowed in peaceful (26.1)");
+  require(supportedMobTypeIds().size() == 88,
+          "all 88 mob types are now supported");
   const auto zombified = createMob(world, "minecraft:zombified_piglin");
   require(zombified && zombified->type().fireImmune,
           "zombified piglin fire immunity from EntityType");

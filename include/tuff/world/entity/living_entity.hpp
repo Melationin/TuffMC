@@ -53,6 +53,7 @@ struct DamageSource {
   bool isCreativePlayer = false;
   bool alwaysKillsArmorStands = false;
   bool canBreakArmorStand = false;
+  bool alwaysHurtsEnderDragons = false;
 
 /// 按 `DamageKind` 构造默认标志完备的 `DamageSource`，避免调用方遗漏原版穿透规则（如窒息/虚空无视护甲）。
   static DamageSource fromKind(DamageKind kind, Entity *causing = nullptr,

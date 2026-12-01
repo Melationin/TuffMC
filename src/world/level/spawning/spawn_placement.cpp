@@ -958,6 +958,8 @@ SpawnPlacements::SpawnPlacements() {
             uncachedRuleThunk<ruleDrowned>);
   addCached("minecraft:elder_guardian", water, ruleGuardian,
             uncachedRuleThunk<ruleGuardian>);
+  addCached("minecraft:ender_dragon", none, ruleMobFallback,
+            uncachedRuleThunk<ruleMobFallback>);
   addCached("minecraft:enderman", ground, checkMonsterSpawnRulesImpl,
             checkMonsterSpawnRules);
   addCached("minecraft:endermite", ground, ruleEndermite,

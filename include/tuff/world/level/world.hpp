@@ -27,6 +27,7 @@ struct NeighborUpdater;
 class PeriodicCleanupManager;
 class Raid;
 class Raids;
+class EndDragonFight;
 class RandomSequences;
 struct WorldDiagnostics;
 struct WorldObservers;
@@ -412,6 +413,8 @@ public:
   std::shared_ptr<Entity> addEntity(std::shared_ptr<Entity> entity);
   std::shared_ptr<Entity> addEntityWithId(std::shared_ptr<Entity> entity,
                                           int fixedId);
+  bool registerSubEntity(Entity &subEntity);
+  void unregisterSubEntity(Entity &subEntity);
   // 服务端协议玩家与 `World` 实体共享这一单调递增的 ID 命名空间，
   // 确保在实体移除与玩家断线重连后运行时实体 ID 仍保持唯一。
   int allocateEntityId();
@@ -693,6 +696,13 @@ public:
   // 26.1 ServerLevel 村庄袭击管理器与村庄 POI 判定（Raid / Raids）。
   Raids &raids() noexcept { return *raids_; }
   const Raids &raids() const noexcept { return *raids_; }
+  // 26.1 ServerLevel 末地龙战管理器（EndDragonFight，仅末地维度启用或手动安装）。
+  EndDragonFight *dragonFight() noexcept { return dragonFight_.get(); }
+  const EndDragonFight *dragonFight() const noexcept {
+    return dragonFight_.get();
+  }
+  EndDragonFight &ensureDragonFight();
+  void setDragonFight(std::unique_ptr<EndDragonFight> fight);
   Raid *getRaidAt(Pos pos);
   const Raid *getRaidAt(Pos pos) const;
   bool isRaided(Pos pos) const;
@@ -1023,6 +1033,7 @@ private:
   std::unique_ptr<ExplosionWorkspace, ExplosionWorkspaceDeleter>
       explosionWorkspace_;
   std::unique_ptr<Raids> raids_;
+  std::unique_ptr<EndDragonFight> dragonFight_;
   phmap::flat_hash_map<int, MapItemSavedData> maps_;
   int nextMapId_ = 0;
 };

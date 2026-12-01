@@ -6,6 +6,7 @@
 // S-4：World 的 naturalSpawnScratch_ 是指向未完整类型的 unique_ptr，
 // 析构函数在本编译单元定义，因此必须在这里看到完整定义。
 #include "tuff/world/level/spawning/natural_spawner.hpp"
+#include "tuff/world/level/end_dragon_fight.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/raid.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -229,7 +230,27 @@ void World::setDimension(DimensionTypeSpec dimension,
     weather_.oThunderLevel = 0.0f;
     weather_.thunderLevel = 0.0f;
   }
+  if (dimension_.hasEnderDragonFight) {
+    if (!dragonFight_) {
+      dragonFight_ = std::make_unique<EndDragonFight>();
+      dragonFight_->init(*this, randomSequenceSeed(), Pos{0, 0, 0});
+    }
+  } else {
+    dragonFight_.reset();
+  }
   updateSkyBrightness();
+}
+
+EndDragonFight &World::ensureDragonFight() {
+  if (!dragonFight_) {
+    dragonFight_ = std::make_unique<EndDragonFight>();
+    dragonFight_->init(*this, randomSequenceSeed(), Pos{0, 0, 0});
+  }
+  return *dragonFight_;
+}
+
+void World::setDragonFight(std::unique_ptr<EndDragonFight> fight) {
+  dragonFight_ = std::move(fight);
 }
 World::~World() {
   disableLighting();
@@ -315,6 +336,7 @@ World::World(World &&other) noexcept
       gameEventDispatcher_(std::move(other.gameEventDispatcher_)),
       explosionWorkspace_(std::move(other.explosionWorkspace_)),
       raids_(std::move(other.raids_)),
+      dragonFight_(std::move(other.dragonFight_)),
       maps_(std::move(other.maps_)),
       nextMapId_(other.nextMapId_) {
   if (chunkMap_)
