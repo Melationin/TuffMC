@@ -41,6 +41,24 @@ struct BlockLootOptions {
   bool checkGameRule = true;
 };
 
+// 对应 26.1 `Level.ExplosionInteraction`。
+enum class ExplosionInteraction : std::uint8_t {
+  None,
+  Block,
+  Mob,
+  Tnt,
+};
+
+struct ExplosionHitPlayer {
+  int entityId = 0;
+  Vec3 knockback{};
+};
+
+struct ExplosionResult {
+  int blockCount = 0;
+  std::vector<ExplosionHitPlayer> hitPlayers;
+};
+
 // 对应 26.1 `Biome.Precipitation`。
 enum class Precipitation : std::uint8_t { None = 0, Rain = 1, Snow = 2 };
 
@@ -308,7 +326,8 @@ public:
     std::int64_t when = 0;
   };
   std::deque<TorchToggle> &recentTorchToggles() { return recentTorchToggles_; }
-  void tick();
+  void tick(bool runsNormally = true);
+  bool runsNormally() const noexcept { return runsNormally_; }
   std::int64_t gameTime() const { return time_; }
   void setGameTime(std::int64_t value) {
     time_ = value;
@@ -593,10 +612,15 @@ public:
   bool primeTntBlock(Pos pos);
   // 对应原版 `ServerExplosion`：包含 TNT 威力、伤害计算、火焰生成、方块破坏与来源伤害归因。
   // `source` 与 `damageSource` 均可为空；未显式传入 `damageSource` 时按 `Explosion.getDefaultDamageSource` 推导直接/间接来源实体。
-  void explode(Entity *source, Vec3 center, float radius, bool fire,
-               const DamageSource *damageSource = nullptr);
-  void explodeTriggerBlock(Entity *source, Vec3 center, float radius,
-                           float knockbackMultiplier = 1.22f);
+  ExplosionResult explode(
+      Entity *source, Vec3 center, float radius, bool fire,
+      const DamageSource *damageSource = nullptr,
+      std::optional<ExplosionInteraction> interaction = std::nullopt);
+  ExplosionResult explodeTriggerBlock(Entity *source, Vec3 center, float radius,
+                                      float knockbackMultiplier = 1.22f);
+  const ExplosionResult &lastExplosionResult() const noexcept {
+    return lastExplosionResult_;
+  }
   // 仅用于差分测试：关闭爆炸的栈上 2-bit 网格快路径，强制逐格读取区段缓存。
   // 默认 false；开关只影响读取路径，射线消耗的随机数与判定结果必须完全一致。
   bool disableExplosionGrid = false;
@@ -972,6 +996,7 @@ private:
   }
   bool inWorldTick_ = false;
   bool inTickEntities_ = false;
+  bool runsNormally_ = true;
   mutable bool wireShouldSignal_ = true;
   std::deque<TorchToggle> recentTorchToggles_;
   std::vector<LightCellUpdate> pendingLightCells_;
@@ -1048,6 +1073,7 @@ private:
   };
   std::unique_ptr<ExplosionWorkspace, ExplosionWorkspaceDeleter>
       explosionWorkspace_;
+  ExplosionResult lastExplosionResult_;
   std::unique_ptr<Raids> raids_;
   std::unique_ptr<EndDragonFight> dragonFight_;
   phmap::flat_hash_map<int, MapItemSavedData> maps_;

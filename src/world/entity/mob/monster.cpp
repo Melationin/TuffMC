@@ -429,7 +429,8 @@ void Creeper::readAdditionalSaveData(const nbt::Tag &compound) {
 void Creeper::explodeCreeper(World &world) {
   const float mult = isPowered() ? 2.0f : 1.0f;
   world.explode(this, position,
-                static_cast<float>(explosionRadius_) * mult, false);
+                static_cast<float>(explosionRadius_) * mult, false, nullptr,
+                ExplosionInteraction::Mob);
   discard();
 }
 

@@ -479,6 +479,8 @@ Vec3 AbstractMinecartContainer::naturalSlowdown(World &world,
 
 void AbstractMinecartContainer::onDestroyDrop(World &world) {
   Minecart::onDestroyDrop(world);
+  if (!world.rules.entityDrops)
+    return;
   for (const auto &s : items_)
     if (!s.empty())
       spawnAtLocation(world, s);
@@ -583,7 +585,8 @@ void MinecartTNT::explode(World &world, double speedSqr) {
   // 源码对照 `MinecartTNT.java:171-189`：仅当已点燃（`isPrimed()` 即 `fuse > -1`）时保护铁轨及其下方支撑方块；
   // 未点燃的高速碰撞/摔落瞬爆不会置 `fuse = 0`，因此会正常炸毁铁轨。
   discard();
-  world.explode(this, position, power, false);
+  world.explode(this, position, power, false, nullptr,
+                ExplosionInteraction::Tnt);
 }
 
 float MinecartTNT::getBlockExplosionResistance(const World &world, Pos pos,

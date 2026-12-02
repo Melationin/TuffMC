@@ -398,11 +398,12 @@ void addExplosionStack(std::vector<ExplosionStack> &stacks,
   for (auto &entry : stacks) {
     if (!entry.stack.isSameItemSameComponents(remaining))
       continue;
-    if (entry.stack.count + remaining.count > entry.stack.maxStackSize())
+    if (entry.stack.count + remaining.count > remaining.maxStackSize())
       continue;
-    int delta = std::min(std::min(entry.stack.maxStackSize(), 16) -
-                             entry.stack.count,
-                         remaining.count);
+    const int maxCount = std::min(entry.stack.maxStackSize(), 16);
+    if (entry.stack.count >= maxCount)
+      continue;
+    const int delta = std::min(maxCount - entry.stack.count, remaining.count);
     entry.stack.count += delta;
     remaining.count -= delta;
     if (remaining.count <= 0)
@@ -411,16 +412,55 @@ void addExplosionStack(std::vector<ExplosionStack> &stacks,
   if (remaining.count > 0)
     stacks.push_back({pos, remaining});
 }
+
+ExplosionInteraction inferExplosionInteraction(const Entity *source) {
+  if (!source)
+    return ExplosionInteraction::Block;
+  if (dynamic_cast<const PrimedTnt *>(source) != nullptr ||
+      dynamic_cast<const MinecartTNT *>(source) != nullptr) {
+    return ExplosionInteraction::Tnt;
+  }
+  if (dynamic_cast<const Mob *>(source) != nullptr ||
+      dynamic_cast<const LargeFireball *>(source) != nullptr ||
+      dynamic_cast<const WitherSkull *>(source) != nullptr) {
+    return ExplosionInteraction::Mob;
+  }
+  return ExplosionInteraction::Block;
+}
 } // namespace
 
-void World::explode(Entity *source, Vec3 center, float radius, bool fire,
-                    const DamageSource *damageSource) {
+ExplosionResult World::explode(Entity *source, Vec3 center, float radius,
+                               bool fire, const DamageSource *damageSource,
+                               std::optional<ExplosionInteraction> interaction) {
   entityManager_->flushAllPendingPushes();
   gameEvent(GameEventId::Explode, center, GameEventContext::of(source));
-  // ServerExplosion.calculateExplodedPositions. The Java HashSet iteration
-  // order is deliberately not reproduced (see docs/compatibility.md): positions
-  // are deduplicated with a hash set and then sorted, reproducing the previous
-  // ordered-set order without one tree node per ray step.
+  const ExplosionInteraction effectiveInteraction =
+      interaction.value_or(inferExplosionInteraction(source));
+  enum class DestroyMode { Keep, Destroy, DestroyWithDecay };
+  DestroyMode destroyMode = DestroyMode::DestroyWithDecay;
+  switch (effectiveInteraction) {
+  case ExplosionInteraction::None:
+    destroyMode = DestroyMode::Keep;
+    break;
+  case ExplosionInteraction::Block:
+    destroyMode = rules.blockExplosionDropDecay ? DestroyMode::DestroyWithDecay
+                                                : DestroyMode::Destroy;
+    break;
+  case ExplosionInteraction::Mob:
+    if (!rules.mobGriefing)
+      destroyMode = DestroyMode::Keep;
+    else
+      destroyMode = rules.mobExplosionDropDecay ? DestroyMode::DestroyWithDecay
+                                                : DestroyMode::Destroy;
+    break;
+  case ExplosionInteraction::Tnt:
+    destroyMode = rules.tntExplosionDropDecay ? DestroyMode::DestroyWithDecay
+                                              : DestroyMode::Destroy;
+    break;
+  }
+
+  ExplosionResult result;
+  // ServerExplosion.calculateExplodedPositions.
   // TODO: generic block-entity explosion hooks.
   const DamageSource effectiveDamageSource =
       damageSource ? *damageSource
@@ -637,37 +677,48 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
               0.0, 1.0);
           knockbackPower *= (1.0 - res);
         }
-        entity->push(direction * knockbackPower);
+        const Vec3 knockback = direction * knockbackPower;
+        entity->push(knockback);
+        if (const auto *sp = dynamic_cast<const ServerPlayer *>(entity)) {
+          if (!sp->isSpectator() && (!sp->creative || !sp->flying))
+            result.hitPlayers.push_back({sp->id, knockback});
+        }
       }
     }
   }
   // ServerExplosion.interactWithBlocks.
-  // calculateExplodedPositions yields a set: sort and deduplicate instead of
-  // paying a tree node per ray step.
+  // Deduplicate first, then shuffle with world.random matching Util.shuffle(toBlow, random).
   std::sort(toBlow.begin(), toBlow.end());
   toBlow.erase(std::unique(toBlow.begin(), toBlow.end()), toBlow.end());
-  stats.destroyed += toBlow.size();
-  std::vector<ExplosionStack> stacks;
-  ExplosionHitContext destroyCtx;
-  destroyCtx.interaction = ExplosionBlockInteraction::Destroy;
-  if (rules.blockExplosionDropDecay)
-    destroyCtx.explosionRadius = radius;
-  destroyCtx.sourceEntity = source;
-  destroyCtx.dropUserData = &stacks;
-  destroyCtx.onDrop = [](void *ud, Pos p, const ItemStack &drop) {
-    addExplosionStack(*static_cast<std::vector<ExplosionStack> *>(ud), drop, p);
-  };
-  for (const auto pos : toBlow) {
-    if (grid2b.valid && grid2b.contains(pos.x, pos.y, pos.z) &&
-        grid2b.get(pos.x, pos.y, pos.z) == 0u)
-      continue;
-    const auto state = getBlock(pos);
-    if (state.isAir())
-      continue;
-    state.block().onExplosionHit(*this, pos, state, destroyCtx);
+  if (destroyMode != DestroyMode::Keep) {
+    for (std::size_t i = toBlow.size(); i > 1; --i) {
+      const int swapTo = random.nextInt(static_cast<int>(i));
+      std::swap(toBlow[i - 1], toBlow[static_cast<std::size_t>(swapTo)]);
+    }
+    stats.destroyed += toBlow.size();
+    result.blockCount = static_cast<int>(toBlow.size());
+    std::vector<ExplosionStack> stacks;
+    ExplosionHitContext destroyCtx;
+    destroyCtx.interaction = ExplosionBlockInteraction::Destroy;
+    if (destroyMode == DestroyMode::DestroyWithDecay)
+      destroyCtx.explosionRadius = radius;
+    destroyCtx.sourceEntity = source;
+    destroyCtx.dropUserData = &stacks;
+    destroyCtx.onDrop = [](void *ud, Pos p, const ItemStack &drop) {
+      addExplosionStack(*static_cast<std::vector<ExplosionStack> *>(ud), drop, p);
+    };
+    for (const auto pos : toBlow) {
+      if (grid2b.valid && grid2b.contains(pos.x, pos.y, pos.z) &&
+          grid2b.get(pos.x, pos.y, pos.z) == 0u)
+        continue;
+      const auto state = getBlock(pos);
+      if (state.isAir())
+        continue;
+      state.block().onExplosionHit(*this, pos, state, destroyCtx);
+    }
+    for (const auto &entry : stacks)
+      spawnItem(entry.pos, entry.stack);
   }
-  for (const auto &entry : stacks)
-    spawnItem(entry.pos, entry.stack);
   if (fire) {
     for (const Pos pos : toBlow) {
       if (random.nextInt(3) == 0 && getBlock(pos).isAir() &&
@@ -677,12 +728,16 @@ void World::explode(Entity *source, Vec3 center, float radius, bool fire,
     }
   }
   if (observers().explosionObserver)
-    observers().explosionObserver(center, radius, static_cast<int>(toBlow.size()));
+    observers().explosionObserver(center, radius, result.blockCount);
+  lastExplosionResult_ = result;
+  return result;
 }
 
-void World::explodeTriggerBlock(Entity *source, Vec3 center, float radius,
-                                float knockbackMultiplier) {
+ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
+                                           float radius,
+                                           float knockbackMultiplier) {
   gameEvent(GameEventId::Explode, center, GameEventContext::of(source));
+  ExplosionResult result;
   const int r = static_cast<int>(std::ceil(radius));
   const Pos c{static_cast<int>(std::floor(center.x)),
               static_cast<int>(std::floor(center.y)),
@@ -713,6 +768,12 @@ void World::explodeTriggerBlock(Entity *source, Vec3 center, float radius,
     const double dist = std::sqrt(entity->distanceToSqr(center)) / doubleRadius;
     if (dist > 1.0)
       continue;
+    const auto *sp = dynamic_cast<const ServerPlayer *>(entity);
+    // SimpleExplosionDamageCalculator.getKnockbackMultiplier (SimpleExplosionDamageCalculator.java:49-52)
+    const double effectiveMultiplier =
+        (sp && sp->flying) ? 0.0 : static_cast<double>(knockbackMultiplier);
+    if (effectiveMultiplier == 0.0)
+      continue;
     const Vec3 origin = entity->eyePosition();
     Vec3 dir = origin - center;
     if (dir.lengthSqr() < 1.0e-12)
@@ -720,12 +781,22 @@ void World::explodeTriggerBlock(Entity *source, Vec3 center, float radius,
     else
       dir = dir.normalize();
     const double exposure = seenPercent(*this, center, *entity);
-    const double knockback =
-        (1.0 - dist) * exposure * static_cast<double>(knockbackMultiplier);
-    entity->push(dir * knockback);
+    double knockbackPower = (1.0 - dist) * exposure * effectiveMultiplier;
+    if (const auto *living = dynamic_cast<const LivingEntity *>(entity)) {
+      const double res = std::clamp(
+          living->attributeValue(AttributeId::ExplosionKnockbackResistance),
+          0.0, 1.0);
+      knockbackPower *= (1.0 - res);
+    }
+    const Vec3 knockback = dir * knockbackPower;
+    entity->push(knockback);
+    if (sp && !sp->isSpectator() && (!sp->creative || !sp->flying))
+      result.hitPlayers.push_back({sp->id, knockback});
   }
   if (observers().explosionObserver)
     observers().explosionObserver(center, radius, 0);
+  lastExplosionResult_ = result;
+  return result;
 }
 
 } // namespace tuff

@@ -1438,7 +1438,7 @@ void registerForceLoadCommand(Dispatcher &dispatcher) {
 void registerSeedCommand(Dispatcher &dispatcher) {
   dispatcher.registerCommand(
       literal("seed")
-          .requiresPermission(0)
+          .requiresPermission(2)
           .executes([](const Context &ctx, Source &src,
                        const CommandContext &) {
             World *world = resolveWorld(ctx, src);

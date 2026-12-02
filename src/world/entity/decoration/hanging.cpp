@@ -80,7 +80,8 @@ void HangingEntity::tick(World &world) {
     checkInterval_ = 0;
     if (!isRemoved() && !survives(world)) {
       discard();
-      spawnAtLocation(world, itemStack(typeName(), 1));
+      if (world.rules.entityDrops)
+        spawnAtLocation(world, itemStack(typeName(), 1));
     }
   }
 }
@@ -183,16 +184,19 @@ bool ItemFrame::hurt(World &world, DamageKind kind, float) {
   if (fixed)
     return false;
   if (kind != DamageKind::Explosion && !framedItem_.empty()) {
-    spawnAtLocation(world, framedItem_);
+    if (world.rules.entityDrops)
+      spawnAtLocation(world, framedItem_);
     setFramedItem(world, {});
     setRotation(world, 0);
     return true;
   }
   if (!isRemoved()) {
     discard();
-    if (!framedItem_.empty())
-      spawnAtLocation(world, framedItem_);
-    spawnAtLocation(world, itemStack(std::string(frameItemId()), 1));
+    if (world.rules.entityDrops) {
+      if (!framedItem_.empty())
+        spawnAtLocation(world, framedItem_);
+      spawnAtLocation(world, itemStack(std::string(frameItemId()), 1));
+    }
     world.updateNeighbourForOutputSignal(attachPos_,
                                          world.getBlock(attachPos_).block());
   }

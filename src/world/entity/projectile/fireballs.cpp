@@ -294,7 +294,7 @@ bool LargeFireball::shouldBlockExplode(const World &world, Pos pos,
 
 void LargeFireball::explodeAndDiscard(World &world) {
   world.explode(this, position, static_cast<float>(explosionPower_),
-                world.rules.mobGriefing);
+                world.rules.mobGriefing, nullptr, ExplosionInteraction::Mob);
   discard();
 }
 
@@ -370,7 +370,8 @@ bool WitherSkull::shouldBlockExplode(const World &world, Pos pos,
 }
 
 void WitherSkull::explodeAndDiscard(World &world) {
-  world.explode(this, position, 1.0f, false);
+  world.explode(this, position, 1.0f, false, nullptr,
+                ExplosionInteraction::Mob);
   discard();
 }
 

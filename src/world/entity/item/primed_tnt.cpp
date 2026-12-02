@@ -76,7 +76,7 @@ void PrimedTnt::tick(World &world) {
       // Entity.getY(0.0625) scales by the TNT's bounding-box height.
       world.explode(this,
                     {position.x, position.y + type().height * 0.0625, position.z},
-                    explosionPower, false);
+                    explosionPower, false, nullptr, ExplosionInteraction::Tnt);
   }
 }
 

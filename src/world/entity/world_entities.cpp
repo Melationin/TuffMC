@@ -664,6 +664,13 @@ void World::tickEntities() {
   entityManager_->tickList().forEach([this](Entity &entity) {
     if (entity.isRemoved())
       return;
+    // TickRateManager.isEntityFrozen (TickRateManager.java:63-65):
+    // When frozen (!runsNormally_), only players and entities carrying a player
+    // passenger tick normally.
+    if (!runsNormally_ && !entity.isPlayer() &&
+        entity.countPlayerPassengers() <= 0) {
+      return;
+    }
     // 源码对照 `ServerLevel.java:420-421`：`entityTickList.forEach` 在
     // `tickNonPassenger` 之前先对每个实体（含乘客）执行 `checkDespawn`。
     // 这里的阶段顺序不变：方块刻/流体刻已经在更早的阶段完成，实体刻仍是本阶段的唯一条目。

@@ -349,7 +349,7 @@ void WitherBoss::customServerAiStep(World &world) {
     const int newCount = getInvulnerableTicks() - 1;
     if (newCount <= 0) {
       world.explode(this, {position.x, eyePosition().y, position.z}, 7.0f,
-                    false);
+                    false, nullptr, ExplosionInteraction::Mob);
       if (!isSilent()) {
         world.globalLevelEvent(LevelEvents::SOUND_WITHER_BOSS_SPAWN,
                                blockPosition(), 0);

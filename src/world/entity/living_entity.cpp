@@ -1416,6 +1416,10 @@ void LivingEntity::aiStep(World &world) {
   }
 
   applyEffectsFromBlocks(world);
+  if (!isInPowderSnow || !canFreeze())
+    setTicksFrozen(std::max(0, ticksFrozen() - 2));
+  if (tickCount % 40 == 0 && isFullyFrozen() && canFreeze())
+    hurtServer(world, DamageSource::fromKind(DamageKind::Freeze), 1.0f);
   if (autoSpinAttackTicks_ > 0) {
     --autoSpinAttackTicks_;
     checkAutoSpinAttack(world, beforeTravelBox, boundingBox());

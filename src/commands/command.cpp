@@ -1627,15 +1627,17 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
 
   const auto addBoolRule = [&](const char *name,
                                bool WorldGameRules::*rulesField) {
+    const bool fallback = WorldGameRules{}.*rulesField;
     rule.then(
         literal(name)
-            .executes([name, rulesField](const Context &ctx, Source &src,
-                                         const CommandContext &) {
-              bool cur = true;
+            .executes([name, rulesField, fallback](const Context &ctx,
+                                                   Source &src,
+                                                   const CommandContext &) {
+              bool cur = fallback;
               if (ctx.gameRules)
                 cur = ctx.gameRules->*rulesField;
-              else if (ctx.world)
-                cur = ctx.world->rules.*rulesField;
+              else if (World *w = resolveWorld(ctx, src))
+                cur = w->rules.*rulesField;
               src.success("commands.gamerule.query",
                           {name, cur ? "true" : "false"});
               return cur ? 1 : 0;
@@ -1647,8 +1649,8 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
                         const bool bval = cmd.getBool("value");
                         if (ctx.gameRules)
                           ctx.gameRules->*rulesField = bval;
-                        if (ctx.world)
-                          ctx.world->rules.*rulesField = bval;
+                        if (World *w = resolveWorld(ctx, src))
+                          w->rules.*rulesField = bval;
                         if (ctx.gameRulesChanged)
                           ctx.gameRulesChanged();
                         src.success("commands.gamerule.set",
@@ -1663,18 +1665,34 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
   addBoolRule("spawn_phantoms", &WorldGameRules::spawnPhantoms);
   addBoolRule("spawn_wandering_traders",
               &WorldGameRules::spawnWanderingTraders);
+  addBoolRule("spawn_wardens", &WorldGameRules::spawnWardens);
   addBoolRule("advance_time", &WorldGameRules::advanceTime);
   addBoolRule("advance_weather", &WorldGameRules::advanceWeather);
   addBoolRule("tnt_explodes", &WorldGameRules::tntExplodes);
+  addBoolRule("mob_griefing", &WorldGameRules::mobGriefing);
   addBoolRule("water_source_conversion",
               &WorldGameRules::waterSourceConversion);
   addBoolRule("lava_source_conversion", &WorldGameRules::lavaSourceConversion);
+  addBoolRule("spread_vines", &WorldGameRules::spreadVines);
   addBoolRule("block_drops", &WorldGameRules::blockDrops);
   addBoolRule("mob_drops", &WorldGameRules::mobDrops);
+  addBoolRule("entity_drops", &WorldGameRules::entityDrops);
   addBoolRule("block_explosion_drop_decay",
               &WorldGameRules::blockExplosionDropDecay);
+  addBoolRule("mob_explosion_drop_decay",
+              &WorldGameRules::mobExplosionDropDecay);
+  addBoolRule("tnt_explosion_drop_decay",
+              &WorldGameRules::tntExplosionDropDecay);
   addBoolRule("keep_inventory", &WorldGameRules::keepInventory);
   addBoolRule("global_sound_events", &WorldGameRules::globalSoundEvents);
+  addBoolRule("raids", &WorldGameRules::raids);
+  addBoolRule("pvp", &WorldGameRules::pvp);
+  addBoolRule("natural_health_regeneration",
+              &WorldGameRules::naturalHealthRegeneration);
+  addBoolRule("fall_damage", &WorldGameRules::fallDamage);
+  addBoolRule("fire_damage", &WorldGameRules::fireDamage);
+  addBoolRule("drowning_damage", &WorldGameRules::drowningDamage);
+  addBoolRule("freeze_damage", &WorldGameRules::freezeDamage);
 
   const auto addIntRule = [&](const char *name, int WorldGameRules::*rulesField,
                               int minVal, int maxVal, int fallback,
@@ -1687,8 +1705,8 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
               int cur = fallback;
               if (ctx.gameRules)
                 cur = ctx.gameRules->*rulesField;
-              else if (ctx.world)
-                cur = ctx.world->rules.*rulesField;
+              else if (World *w = resolveWorld(ctx, src))
+                cur = w->rules.*rulesField;
               src.success("commands.gamerule.query",
                           {name, std::to_string(cur)});
               return cur;
@@ -1703,8 +1721,8 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
                             std::clamp(cmd.getInt("value"), minVal, maxVal);
                         if (ctx.gameRules)
                           ctx.gameRules->*rulesField = val;
-                        if (ctx.world)
-                          ctx.world->rules.*rulesField = val;
+                        if (World *w = resolveWorld(ctx, src))
+                          w->rules.*rulesField = val;
                         if (ctx.gameRulesChanged)
                           ctx.gameRulesChanged();
                         src.success("commands.gamerule.set",
@@ -1718,6 +1736,11 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
   addIntRule("max_snow_accumulation_height",
              &WorldGameRules::maxSnowAccumulationHeight, 0, 8, 1,
              {"1", "0", "8"});
+  addIntRule("fire_spread_radius_around_player",
+             &WorldGameRules::fireSpreadRadiusAroundPlayer, -1,
+             std::numeric_limits<int>::max(), 128, {"128", "0", "-1"});
+  addIntRule("max_entity_cramming", &WorldGameRules::maxEntityCramming, 0,
+             std::numeric_limits<int>::max(), 24, {"24", "0"});
   addIntRule("players_nether_portal_default_delay",
              &WorldGameRules::playersNetherPortalDefaultDelay, 0,
              std::numeric_limits<int>::max(), 80, {"80", "0"});

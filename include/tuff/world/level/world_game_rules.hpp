@@ -45,6 +45,22 @@ struct WorldGameRules {
   bool globalSoundEvents = true;
   // 26.1 GameRules.RAIDS (`minecraft:raids`，默认 true)。
   bool raids = true;
+  // 26.1 GameRules.ENTITY_DROPS (`minecraft:entity_drops`，默认 true)。
+  bool entityDrops = true;
+  // 26.1 GameRules.PVP (`minecraft:pvp`，默认 true)。
+  bool pvp = true;
+  // 26.1 GameRules.NATURAL_HEALTH_REGENERATION (`minecraft:natural_health_regeneration`，默认 true)。
+  bool naturalHealthRegeneration = true;
+  // 26.1 GameRules.MOB_EXPLOSION_DROP_DECAY / TNT_EXPLOSION_DROP_DECAY。
+  bool mobExplosionDropDecay = true;
+  bool tntExplosionDropDecay = false;
+  // 26.1 玩家伤害类型开关（`GameRules.FALL_DAMAGE` / `FIRE_DAMAGE` / `DROWNING_DAMAGE` / `FREEZE_DAMAGE`）。
+  bool fallDamage = true;
+  bool fireDamage = true;
+  bool drowningDamage = true;
+  bool freezeDamage = true;
+  // 26.1 GameRules.SPAWN_WARDENS (`minecraft:spawn_wardens`，默认 true)。
+  bool spawnWardens = true;
 };
 
 } // namespace tuff

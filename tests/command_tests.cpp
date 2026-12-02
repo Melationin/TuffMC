@@ -1800,11 +1800,13 @@ void testWorldBlockAndAudioVisualCommands() {
     Source lowSrc;
     lowSrc.permissionLevel = 0;
     lowSrc.world = &world;
-    require(runAs(lowSrc, "seed") == static_cast<int>(ctx.worldSeed) &&
-                has(lowSrc, "commands.seed.success") &&
-                find(lowSrc, "commands.seed.success").args[0] ==
+    require(runAs(lowSrc, "seed") == -1,
+            "/seed is rejected at permission 0 on dedicated server");
+    require(run("seed") == static_cast<int>(ctx.worldSeed) &&
+                has(adminSrc, "commands.seed.success") &&
+                find(adminSrc, "commands.seed.success").args[0] ==
                     "1234567890123",
-            "/seed works at permission 0 and reports ctx.worldSeed");
+            "/seed works at permission 2 and reports ctx.worldSeed");
   }
 
   // --- 6. /particle ---

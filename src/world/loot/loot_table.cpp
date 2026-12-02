@@ -2054,7 +2054,7 @@ std::vector<ItemStack> World::evaluateBlockLoot(Pos pos, const BlockState &state
   params.blockEntity = be;
   params.tool = options.tool ? options.tool : &emptyTool;
   params.thisEntity = options.breaker;
-  if (options.explosionRadius.has_value() && rules.blockExplosionDropDecay)
+  if (options.explosionRadius.has_value())
     params.explosionRadius = options.explosionRadius;
   params.dynamicDropUserData = const_cast<BlockEntity *>(be);
   params.dynamicDropCallback = [](void *ud, std::string_view location,

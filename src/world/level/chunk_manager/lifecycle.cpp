@@ -552,8 +552,8 @@ void WorldChunkManager::serverTick(bool tickChunks, bool runsNormally) {
     TicketSystemUpdate update = tickets_.tick(holders);
     applyTicketUpdate(update);
   }
-  if (runsNormally && tickChunks)
-    world_.tick();
+  if (tickChunks)
+    world_.tick(runsNormally);
   pump();
   if (runsNormally && tickChunks)
     processAutosaveBudget();

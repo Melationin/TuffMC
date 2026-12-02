@@ -740,9 +740,9 @@ bool sculkCatalystHandleGameEvent(World &world, GameEventId event,
 }
 
 bool sculkShriekerCanRespond(const World &world, const BlockState &state) {
-  // TODO: gate on GameRules::SPAWN_WARDENS once modeled on WorldGameRules.
   return state.getView("can_summon", "false") == "true" &&
-         world.difficulty != Difficulty::Peaceful;
+         world.difficulty != Difficulty::Peaceful &&
+         world.rules.spawnWardens;
 }
 
 } // namespace

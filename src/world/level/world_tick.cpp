@@ -523,53 +523,59 @@ void World::tickChunks() {
   }
 }
 
-void World::tick() {
+void World::tick(bool runsNormally) {
   const auto worldTickStart = std::chrono::steady_clock::now();
   struct TickLightGuard {
     World &world;
+    bool prevRunsNormally;
     ~TickLightGuard() {
       world.inWorldTick_ = false;
+      world.runsNormally_ = prevRunsNormally;
       world.flushPendingLightCells();
     }
   };
   inWorldTick_ = true;
-  TickLightGuard tickLightGuard{*this};
-  advanceWeatherCycle();
+  TickLightGuard tickLightGuard{*this, runsNormally_};
+  runsNormally_ = runsNormally;
+  if (runsNormally)
+    advanceWeatherCycle();
   updateSkyBrightness();
-  ++time_;
-  if (dayTime_.has_value())
-    ++(*dayTime_);
-  handlingTick_ = true;
-  // ServerLevel.tick: blockTicks.tick(gameTime, 65536, this::tickBlock).
-  // LevelTicks collects the due ticks first, then runs them; ticks scheduled
-  // during execution stay pending for the next tick.
-  tickQueue_->tick(*this, time_, 65536,
-                   [this](Pos pos, const Block *block) {
-                     tickBlockAt(pos, block);
-                   });
-  // ServerLevel.tick: fluidTicks.tick(gameTime, 65536, this::tickFluid) runs
-  // right after blockTicks and before ChunkSource.tick, with its own budget.
-  fluidTickQueue_->tick(*this, time_, 65536,
-                        [this](Pos pos, const Fluid *fluid) {
-                          tickFluidAt(pos, fluid);
-                        });
-  if (raids_)
-    raids_->tick(*this);
-  if (dragonFight_)
-    dragonFight_->tick(*this);
-  // ServerLevel.tick -> ServerChunkCache.tick -> ServerChunkCache.tickChunks:
-  // random block/fluid ticks run after scheduled ticks and before broadcasting
-  // dirty block updates.
-  const auto rtStart = std::chrono::steady_clock::now();
-  playerGrid_.refreshAll();
-  tickChunks();
-  const auto rtEnd = std::chrono::steady_clock::now();
-  diagnostics().randomTickStats.lastTickNs = static_cast<std::uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(rtEnd - rtStart)
-          .count());
+  if (runsNormally) {
+    ++time_;
+    if (dayTime_.has_value())
+      ++(*dayTime_);
+    handlingTick_ = true;
+    // ServerLevel.tick: blockTicks.tick(gameTime, 65536, this::tickBlock).
+    // LevelTicks collects the due ticks first, then runs them; ticks scheduled
+    // during execution stay pending for the next tick.
+    tickQueue_->tick(*this, time_, 65536,
+                     [this](Pos pos, const Block *block) {
+                       tickBlockAt(pos, block);
+                     });
+    // ServerLevel.tick: fluidTicks.tick(gameTime, 65536, this::tickFluid) runs
+    // right after blockTicks and before ChunkSource.tick, with its own budget.
+    fluidTickQueue_->tick(*this, time_, 65536,
+                          [this](Pos pos, const Fluid *fluid) {
+                            tickFluidAt(pos, fluid);
+                          });
+    if (raids_)
+      raids_->tick(*this);
+    if (dragonFight_)
+      dragonFight_->tick(*this);
+    // ServerLevel.tick -> ServerChunkCache.tick -> ServerChunkCache.tickChunks:
+    // random block/fluid ticks run after scheduled ticks and before broadcasting
+    // dirty block updates.
+    const auto rtStart = std::chrono::steady_clock::now();
+    playerGrid_.refreshAll();
+    tickChunks();
+    const auto rtEnd = std::chrono::steady_clock::now();
+    diagnostics().randomTickStats.lastTickNs = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(rtEnd - rtStart)
+            .count());
+  }
   // ServerChunkCache.tick broadcasts ChunkHolder's dirty block positions
-  // after scheduled ticks and before block events. Event-induced piston
-  // source changes stay pending until the following chunk broadcast phase.
+  // even while frozen (`ServerChunkCache.java:353`), so player block edits and
+  // tracking updates still replicate while the world tick rate is frozen.
   if (lightService_)
     lightService_->drainPublished();
   if (observers_->blockUpdatesBroadcastObserver)
@@ -578,29 +584,33 @@ void World::tick() {
   // chunk broadcasts and precedes block events and this tick's entity motion.
   if (observers_->entityTrackingBroadcastObserver)
     observers_->entityTrackingBroadcastObserver();
-  runEvents();
+  if (runsNormally)
+    runEvents();
   handlingTick_ = false;
-  // ServerLevel.tick: entities, then block entities.
+  // ServerLevel.tick: entities (filtered by !isEntityFrozen when frozen), then
+  // block entities (only when runsNormally).
   playerGrid_.refreshAll();
   tickEntities();
-  if (traceUpdates)
-    log.push_back({"block_entities", {}, ""});
-  pistonTickBlockEntities(*this);
-  tickContainerBlockEntities(*this);
-  {
-    const auto &tickers = blockEntityTickers();
-    if (!tickers.genericBlockEntityTickers.empty() ||
-        !tickers.pendingGenericBlockEntityTickers_.empty())
-      tickGenericBlockEntities();
-  }
-  if (observers_->blockEntityTicker)
-    observers_->blockEntityTicker(*this);
-  if (cleanup_ && cleanup_->autoAdvance && cleanup_->manager) {
-    const double elapsedMs =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - worldTickStart)
-            .count();
-    cleanup_->manager->advanceTick(elapsedMs);
+  if (runsNormally) {
+    if (traceUpdates)
+      log.push_back({"block_entities", {}, ""});
+    pistonTickBlockEntities(*this);
+    tickContainerBlockEntities(*this);
+    {
+      const auto &tickers = blockEntityTickers();
+      if (!tickers.genericBlockEntityTickers.empty() ||
+          !tickers.pendingGenericBlockEntityTickers_.empty())
+        tickGenericBlockEntities();
+    }
+    if (observers_->blockEntityTicker)
+      observers_->blockEntityTicker(*this);
+    if (cleanup_ && cleanup_->autoAdvance && cleanup_->manager) {
+      const double elapsedMs =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - worldTickStart)
+              .count();
+      cleanup_->manager->advanceTick(elapsedMs);
+    }
   }
 }
 

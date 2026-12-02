@@ -336,8 +336,8 @@ void ServerWorldSet::tick(bool runsNormally, bool tickChunks) {
     level->world->setGameTime(preTickTime);
     if (level->chunkManager) {
       level->chunkManager->serverTick(tickChunks, runsNormally);
-    } else if (runsNormally && tickChunks) {
-      level->world->tick();
+    } else if (tickChunks) {
+      level->world->tick(runsNormally);
     } else {
       level->world->drainLightPublications();
     }

@@ -382,15 +382,45 @@ void ServerPlayer::onEnchantmentPerformed(World &world, int levelCost) {
     onExperienceChanged();
 }
 
+bool ServerPlayer::canHarmPlayer(const World &world,
+                                 const ServerPlayer &attacker) const noexcept {
+  (void)attacker;
+  return world.rules.pvp;
+}
+
 bool ServerPlayer::hurtServer(World &world, const DamageSource &source,
                               float amount) {
-  if (creative && !source.bypassesInvulnerability)
-    return false;
-  if (spectator && !source.bypassesInvulnerability)
-    return false;
+  if (!source.bypassesInvulnerability) {
+    if (creative || spectator)
+      return false;
+    if (source.kind == DamageKind::Drown && !world.rules.drowningDamage)
+      return false;
+    if ((source.isFall || source.kind == DamageKind::Fall ||
+         source.kind == DamageKind::EnderPearl) &&
+        !world.rules.fallDamage)
+      return false;
+    if ((source.isFire || source.kind == DamageKind::Fire ||
+         source.kind == DamageKind::Lava) &&
+        source.kind != DamageKind::LightningBolt && !world.rules.fireDamage)
+      return false;
+    if ((source.isFreezing || source.kind == DamageKind::Freeze) &&
+        !world.rules.freezeDamage)
+      return false;
+  }
   // 26.1 ServerPlayer.isInvulnerableTo (ServerPlayer.java:1264)
   if (changingDimension_ && source.kind != DamageKind::EnderPearl)
     return false;
+  // 26.1 ServerPlayer.hurtServer (ServerPlayer.java:982-999)
+  if (const auto *attacker =
+          dynamic_cast<const ServerPlayer *>(source.causingEntity);
+      attacker && !canHarmPlayer(world, *attacker)) {
+    return false;
+  }
+  if (const auto *directPlayer =
+          dynamic_cast<const ServerPlayer *>(source.directEntity);
+      directPlayer && !canHarmPlayer(world, *directPlayer)) {
+    return false;
+  }
   // 26.1 Player.hurtServer (Player.java:685-703)
   if (source.scalesWithDifficulty()) {
     if (world.difficulty == Difficulty::Peaceful)
@@ -584,8 +614,24 @@ void ServerPlayer::tick(World &world) {
   } else {
     fallFlyTicks = 0;
   }
-  if (!creative && !spectator)
-    foodData.tick(world, *this);
+  if (world.difficulty == Difficulty::Peaceful &&
+      world.rules.naturalHealthRegeneration) {
+    if (tickCount % 20 == 0) {
+      if (health() < maxHealth())
+        heal(1.0f);
+      if (foodData.saturationLevel < 20.0f)
+        foodData.saturationLevel =
+            std::min(20.0f, foodData.saturationLevel + 1.0f);
+    }
+    if (tickCount % 10 == 0 && foodData.needsFood()) {
+      foodData.foodLevel = std::min(20, foodData.foodLevel + 1);
+    }
+  }
+  if (!creative && !spectator) {
+    foodData.tick(world, *this, world.rules.naturalHealthRegeneration,
+                  world.difficulty == Difficulty::Peaceful,
+                  world.difficulty == Difficulty::Hard);
+  }
 
   if (!isSleeping())
     ++timeSinceRest;
@@ -619,7 +665,11 @@ void ServerPlayer::tick(World &world) {
     --autoSpinAttackTicks_;
     checkAutoSpinAttack(world, beforeTravelBox, boundingBox());
   }
-  if (!isSpectator())
+  if (!isInPowderSnow || !canFreeze())
+    setTicksFrozen(std::max(0, ticksFrozen() - 2));
+  if (tickCount % 40 == 0 && isFullyFrozen() && canFreeze())
+    hurtServer(world, DamageSource::fromKind(DamageKind::Freeze), 1.0f);
+  if (!isSpectator() && world.runsNormally())
     pushEntities(world);
   touchNearbyEntities(world);
 }

@@ -62,7 +62,8 @@ bool EndCrystal::hurtServer(World &world, const DamageSource &source, float) {
   if (!isRemoved()) {
     discard();
     if (!source.isExplosion && source.kind != DamageKind::Explosion)
-      world.explode(this, position, 6.0f, false);
+      world.explode(this, position, 6.0f, false, nullptr,
+                    ExplosionInteraction::Block);
     if (auto *fight = world.dragonFight()) {
       fight->onCrystalDestroyed(world, *this, source);
     } else {

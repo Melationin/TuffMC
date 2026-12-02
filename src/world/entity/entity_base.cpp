@@ -1180,4 +1180,15 @@ bool Entity::hasIndirectPassenger(const Entity &e) const {
   }
   return false;
 }
+int Entity::countPlayerPassengers() const {
+  int count = 0;
+  for (const auto &w : passengers_) {
+    if (auto s = w.lock(); s && !s->isRemoved()) {
+      if (s->isPlayer())
+        ++count;
+      count += s->countPlayerPassengers();
+    }
+  }
+  return count;
+}
 } // namespace tuff

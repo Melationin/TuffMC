@@ -816,7 +816,7 @@ bool Session::trySleepInBed(Pos bedPos) {
                     {static_cast<double>(bedPos.x) + 0.5,
                      static_cast<double>(bedPos.y) + 0.5,
                      static_cast<double>(bedPos.z) + 0.5},
-                    5.0f, true, &dmg);
+                    5.0f, true, &dmg, ExplosionInteraction::Block);
     return true;
   }
 

@@ -926,6 +926,81 @@ bool readLegacyRuleInt(const Tag &rules,
   return false;
 }
 
+struct BoolRuleSpec {
+  const char *id;
+  const char *legacyId;
+  bool WorldGameRules::*field;
+};
+
+struct IntRuleSpec {
+  const char *id;
+  const char *legacyId;
+  int WorldGameRules::*field;
+  int minValue;
+  int maxValue;
+};
+
+constexpr BoolRuleSpec kBoolRuleSpecs[] = {
+    {"minecraft:advance_time", "doDaylightCycle", &WorldGameRules::advanceTime},
+    {"minecraft:advance_weather", "doWeatherCycle",
+     &WorldGameRules::advanceWeather},
+    {"minecraft:tnt_explodes", "tntExplodes", &WorldGameRules::tntExplodes},
+    {"minecraft:mob_griefing", "mobGriefing", &WorldGameRules::mobGriefing},
+    {"minecraft:water_source_conversion", "waterSourceConversion",
+     &WorldGameRules::waterSourceConversion},
+    {"minecraft:lava_source_conversion", "lavaSourceConversion",
+     &WorldGameRules::lavaSourceConversion},
+    {"minecraft:spread_vines", "doVinesSpread", &WorldGameRules::spreadVines},
+    {"minecraft:spawn_mobs", "doMobSpawning", &WorldGameRules::spawnMobs},
+    {"minecraft:spawn_monsters", "spawnMonsters",
+     &WorldGameRules::spawnMonsters},
+    {"minecraft:spawn_patrols", "doPatrolSpawning",
+     &WorldGameRules::spawnPatrols},
+    {"minecraft:spawn_phantoms", "doInsomnia", &WorldGameRules::spawnPhantoms},
+    {"minecraft:spawn_wandering_traders", "doTraderSpawning",
+     &WorldGameRules::spawnWanderingTraders},
+    {"minecraft:spawn_wardens", "doWardenSpawning",
+     &WorldGameRules::spawnWardens},
+    {"minecraft:block_drops", "doTileDrops", &WorldGameRules::blockDrops},
+    {"minecraft:mob_drops", "doMobLoot", &WorldGameRules::mobDrops},
+    {"minecraft:entity_drops", "doEntityDrops", &WorldGameRules::entityDrops},
+    {"minecraft:block_explosion_drop_decay", "blockExplosionDropDecay",
+     &WorldGameRules::blockExplosionDropDecay},
+    {"minecraft:mob_explosion_drop_decay", "mobExplosionDropDecay",
+     &WorldGameRules::mobExplosionDropDecay},
+    {"minecraft:tnt_explosion_drop_decay", "tntExplosionDropDecay",
+     &WorldGameRules::tntExplosionDropDecay},
+    {"minecraft:keep_inventory", "keepInventory",
+     &WorldGameRules::keepInventory},
+    {"minecraft:global_sound_events", "globalSoundEvents",
+     &WorldGameRules::globalSoundEvents},
+    {"minecraft:pvp", "pvp", &WorldGameRules::pvp},
+    {"minecraft:natural_health_regeneration", "naturalRegeneration",
+     &WorldGameRules::naturalHealthRegeneration},
+    {"minecraft:fall_damage", "fallDamage", &WorldGameRules::fallDamage},
+    {"minecraft:fire_damage", "fireDamage", &WorldGameRules::fireDamage},
+    {"minecraft:drowning_damage", "drowningDamage",
+     &WorldGameRules::drowningDamage},
+    {"minecraft:freeze_damage", "freezeDamage", &WorldGameRules::freezeDamage},
+};
+
+constexpr IntRuleSpec kIntRuleSpecs[] = {
+    {"minecraft:max_snow_accumulation_height", "snowAccumulationHeight",
+     &WorldGameRules::maxSnowAccumulationHeight, 0, 8},
+    {"minecraft:random_tick_speed", "randomTickSpeed",
+     &WorldGameRules::randomTickSpeed, 0, std::numeric_limits<int>::max()},
+    {"minecraft:max_entity_cramming", "maxEntityCramming",
+     &WorldGameRules::maxEntityCramming, 0, std::numeric_limits<int>::max()},
+    {"minecraft:players_nether_portal_default_delay",
+     "playersNetherPortalDefaultDelay",
+     &WorldGameRules::playersNetherPortalDefaultDelay, 0,
+     std::numeric_limits<int>::max()},
+    {"minecraft:players_nether_portal_creative_delay",
+     "playersNetherPortalCreativeDelay",
+     &WorldGameRules::playersNetherPortalCreativeDelay, 0,
+     std::numeric_limits<int>::max()},
+};
+
 } // namespace
 
 std::filesystem::path gameRulesPath(const std::filesystem::path &worldDir) {
@@ -943,70 +1018,38 @@ WorldGameRules loadWorldGameRulesFromLevel(const nbt::RootTag &levelRoot) {
     rules = data->get("GameRules");
   if (!rules || !rules->isCompound())
     return result;
-  (void)readLegacyRuleBool(*rules, {"minecraft:advance_time", "doDaylightCycle"},
-                           result.advanceTime);
-  (void)readLegacyRuleBool(*rules,
-                           {"minecraft:advance_weather", "doWeatherCycle"},
-                           result.advanceWeather);
-  if (readLegacyRuleInt(
-          *rules,
-          {"minecraft:max_snow_accumulation_height", "snowAccumulationHeight"},
-          result.maxSnowAccumulationHeight, 0)) {
-    result.maxSnowAccumulationHeight =
-        std::min(result.maxSnowAccumulationHeight, 8);
+  for (const auto &spec : kBoolRuleSpecs) {
+    (void)readLegacyRuleBool(*rules, {spec.id, spec.legacyId},
+                             result.*(spec.field));
   }
-  (void)readLegacyRuleBool(*rules, {"minecraft:tnt_explodes", "tntExplodes"},
-                           result.tntExplodes);
-  (void)readLegacyRuleBool(
-      *rules, {"minecraft:water_source_conversion", "waterSourceConversion"},
-      result.waterSourceConversion);
-  (void)readLegacyRuleBool(
-      *rules, {"minecraft:lava_source_conversion", "lavaSourceConversion"},
-      result.lavaSourceConversion);
-  (void)readLegacyRuleInt(*rules,
-                          {"minecraft:random_tick_speed", "randomTickSpeed"},
-                          result.randomTickSpeed, 0);
-  (void)readLegacyRuleBool(*rules, {"minecraft:spawn_mobs", "doMobSpawning"},
-                           result.spawnMobs);
-  (void)readLegacyRuleBool(*rules,
-                           {"minecraft:spawn_monsters", "spawnMonsters"},
-                           result.spawnMonsters);
-  // GameRuleRegistryFix：doPatrolSpawning -> minecraft:spawn_patrols、
-  // doInsomnia -> minecraft:spawn_phantoms、doTraderSpawning ->
-  // minecraft:spawn_wandering_traders。
-  (void)readLegacyRuleBool(*rules,
-                           {"minecraft:spawn_patrols", "doPatrolSpawning"},
-                           result.spawnPatrols);
-  (void)readLegacyRuleBool(*rules,
-                           {"minecraft:spawn_phantoms", "doInsomnia"},
-                           result.spawnPhantoms);
-  (void)readLegacyRuleBool(
-      *rules, {"minecraft:spawn_wandering_traders", "doTraderSpawning"},
-      result.spawnWanderingTraders);
-  (void)readLegacyRuleInt(
-      *rules,
-      {"minecraft:players_nether_portal_default_delay",
-       "playersNetherPortalDefaultDelay"},
-      result.playersNetherPortalDefaultDelay, 0);
-  (void)readLegacyRuleInt(
-      *rules,
-      {"minecraft:players_nether_portal_creative_delay",
-       "playersNetherPortalCreativeDelay"},
-      result.playersNetherPortalCreativeDelay, 0);
-  (void)readLegacyRuleBool(*rules, {"minecraft:block_drops", "doTileDrops"},
-                           result.blockDrops);
-  (void)readLegacyRuleBool(*rules, {"minecraft:mob_drops", "doMobLoot"},
-                           result.mobDrops);
-  (void)readLegacyRuleBool(
-      *rules,
-      {"minecraft:block_explosion_drop_decay", "blockExplosionDropDecay"},
-      result.blockExplosionDropDecay);
-  (void)readLegacyRuleBool(
-      *rules, {"minecraft:keep_inventory", "keepInventory"},
-      result.keepInventory);
-  (void)readLegacyRuleBool(
-      *rules, {"minecraft:global_sound_events", "globalSoundEvents"},
-      result.globalSoundEvents);
+  if (!readLegacyRuleBool(*rules, {"minecraft:raids"}, result.raids)) {
+    bool disableRaids = false;
+    if (readLegacyRuleBool(*rules, {"disableRaids"}, disableRaids))
+      result.raids = !disableRaids;
+  }
+  for (const auto &spec : kIntRuleSpecs) {
+    int val = result.*(spec.field);
+    if (readLegacyRuleInt(*rules, {spec.id, spec.legacyId}, val,
+                          spec.minValue)) {
+      result.*(spec.field) = std::min(val, spec.maxValue);
+    }
+  }
+  if (!readLegacyRuleInt(*rules, {"minecraft:fire_spread_radius_around_player"},
+                         result.fireSpreadRadiusAroundPlayer, -1)) {
+    bool doFireTick = true;
+    bool allowAway = false;
+    const bool hasFireTick = readLegacyRuleBool(*rules, {"doFireTick"}, doFireTick);
+    const bool hasAllowAway =
+        readLegacyRuleBool(*rules, {"allowFireTicksAwayFromPlayer"}, allowAway);
+    if (hasFireTick || hasAllowAway) {
+      if (!doFireTick)
+        result.fireSpreadRadiusAroundPlayer = 0;
+      else if (!allowAway)
+        result.fireSpreadRadiusAroundPlayer = 128;
+      else
+        result.fireSpreadRadiusAroundPlayer = -1;
+    }
+  }
   return result;
 }
 
@@ -1034,49 +1077,23 @@ WorldGameRules loadWorldGameRules(const std::filesystem::path &path) {
       throw nbt::Error(std::string("invalid game rule ") + name);
     value = tag->asNumber() != 0;
   };
-  readBool("minecraft:advance_time", result.advanceTime);
-  readBool("minecraft:advance_weather", result.advanceWeather);
-  if (const Tag *snowHeight =
-          data.get("minecraft:max_snow_accumulation_height")) {
-    if (!snowHeight->isInt() || snowHeight->asNumber() < 0 ||
-        snowHeight->asNumber() > 8)
-      throw nbt::Error(
-          "invalid game rule minecraft:max_snow_accumulation_height");
-    result.maxSnowAccumulationHeight = static_cast<int>(snowHeight->asNumber());
+  for (const auto &spec : kBoolRuleSpecs)
+    readBool(spec.id, result.*(spec.field));
+  readBool("minecraft:raids", result.raids);
+  for (const auto &spec : kIntRuleSpecs) {
+    if (const Tag *tag = data.get(spec.id)) {
+      if (!tag->isInt() || tag->asNumber() < spec.minValue ||
+          tag->asNumber() > spec.maxValue)
+        throw nbt::Error(std::string("invalid game rule ") + spec.id);
+      result.*(spec.field) = static_cast<int>(tag->asNumber());
+    }
   }
-  readBool("minecraft:tnt_explodes", result.tntExplodes);
-  readBool("minecraft:water_source_conversion",
-           result.waterSourceConversion);
-  readBool("minecraft:lava_source_conversion",
-           result.lavaSourceConversion);
-  readBool("minecraft:spawn_mobs", result.spawnMobs);
-  readBool("minecraft:spawn_monsters", result.spawnMonsters);
-  readBool("minecraft:spawn_patrols", result.spawnPatrols);
-  readBool("minecraft:spawn_phantoms", result.spawnPhantoms);
-  readBool("minecraft:spawn_wandering_traders",
-           result.spawnWanderingTraders);
-  readBool("minecraft:keep_inventory", result.keepInventory);
-  readBool("minecraft:global_sound_events", result.globalSoundEvents);
-  if (const Tag *tickSpeed = data.get("minecraft:random_tick_speed")) {
-    if (!tickSpeed->isInt() || tickSpeed->asNumber() < 0)
-      throw nbt::Error("invalid game rule minecraft:random_tick_speed");
-    result.randomTickSpeed = static_cast<int>(tickSpeed->asNumber());
-  }
-  if (const Tag *portalDefaultDelay =
-          data.get("minecraft:players_nether_portal_default_delay")) {
-    if (!portalDefaultDelay->isInt() || portalDefaultDelay->asNumber() < 0)
+  if (const Tag *fireSpread =
+          data.get("minecraft:fire_spread_radius_around_player")) {
+    if (!fireSpread->isInt() || fireSpread->asNumber() < -1)
       throw nbt::Error(
-          "invalid game rule minecraft:players_nether_portal_default_delay");
-    result.playersNetherPortalDefaultDelay =
-        static_cast<int>(portalDefaultDelay->asNumber());
-  }
-  if (const Tag *portalCreativeDelay =
-          data.get("minecraft:players_nether_portal_creative_delay")) {
-    if (!portalCreativeDelay->isInt() || portalCreativeDelay->asNumber() < 0)
-      throw nbt::Error(
-          "invalid game rule minecraft:players_nether_portal_creative_delay");
-    result.playersNetherPortalCreativeDelay =
-        static_cast<int>(portalCreativeDelay->asNumber());
+          "invalid game rule minecraft:fire_spread_radius_around_player");
+    result.fireSpreadRadiusAroundPlayer = static_cast<int>(fireSpread->asNumber());
   }
   return result;
 }
@@ -1799,32 +1816,16 @@ void saveWorldGameRules(const std::filesystem::path &worldDir,
   const auto writeBool = [&data](const char *name, bool value) {
     setCompoundField(data, name, makeByteTag(value ? 1 : 0));
   };
-  writeBool("minecraft:advance_time", rules.advanceTime);
-  writeBool("minecraft:advance_weather", rules.advanceWeather);
-  setCompoundField(
-      data, "minecraft:max_snow_accumulation_height",
-      makeIntTag(std::clamp(rules.maxSnowAccumulationHeight, 0, 8)));
-  writeBool("minecraft:tnt_explodes", rules.tntExplodes);
-  writeBool("minecraft:water_source_conversion", rules.waterSourceConversion);
-  writeBool("minecraft:lava_source_conversion", rules.lavaSourceConversion);
-  setCompoundField(data, "minecraft:random_tick_speed",
-                   makeIntTag(rules.randomTickSpeed));
-  writeBool("minecraft:spawn_mobs", rules.spawnMobs);
-  writeBool("minecraft:spawn_monsters", rules.spawnMonsters);
-  writeBool("minecraft:spawn_patrols", rules.spawnPatrols);
-  writeBool("minecraft:spawn_phantoms", rules.spawnPhantoms);
-  writeBool("minecraft:spawn_wandering_traders",
-            rules.spawnWanderingTraders);
-  setCompoundField(data, "minecraft:players_nether_portal_default_delay",
-                   makeIntTag(std::max(0, rules.playersNetherPortalDefaultDelay)));
-  setCompoundField(data, "minecraft:players_nether_portal_creative_delay",
-                   makeIntTag(std::max(0, rules.playersNetherPortalCreativeDelay)));
-  writeBool("minecraft:block_drops", rules.blockDrops);
-  writeBool("minecraft:mob_drops", rules.mobDrops);
-  writeBool("minecraft:block_explosion_drop_decay",
-            rules.blockExplosionDropDecay);
-  writeBool("minecraft:keep_inventory", rules.keepInventory);
-  writeBool("minecraft:global_sound_events", rules.globalSoundEvents);
+  for (const auto &spec : kBoolRuleSpecs)
+    writeBool(spec.id, rules.*(spec.field));
+  writeBool("minecraft:raids", rules.raids);
+  for (const auto &spec : kIntRuleSpecs) {
+    setCompoundField(
+        data, spec.id,
+        makeIntTag(std::clamp(rules.*(spec.field), spec.minValue, spec.maxValue)));
+  }
+  setCompoundField(data, "minecraft:fire_spread_radius_around_player",
+                   makeIntTag(std::max(-1, rules.fireSpreadRadiusAroundPlayer)));
   // game_rules.dat 是 SavedData：未建模的规则键与顶层未知字段原样保留，
   // 因此这里只覆盖已建模键，不做整体重写。
   saved_data::writeGzipNbtAtomic(path, document);

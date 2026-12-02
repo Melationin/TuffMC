@@ -637,6 +637,7 @@ public:
   const Entity &getRootVehicle() const;
   bool hasPassenger(const Entity &e) const;
   bool hasIndirectPassenger(const Entity &e) const;
+  int countPlayerPassengers() const;
   bool isPassengerOfSameVehicle(const Entity &other) const {
     if (!isPassenger() && !other.isPassenger())
       return false;

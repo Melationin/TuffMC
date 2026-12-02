@@ -122,6 +122,7 @@ public:
   void tick(World &world) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
+  bool canHarmPlayer(const World &world, const ServerPlayer &attacker) const noexcept;
   void hurtArmor(const DamageSource &source, float damage) override;
   void hurtHelmet(const DamageSource &source, float damage) override;
   bool causeFallDamage(World &world, double distance, float damageMultiplier,

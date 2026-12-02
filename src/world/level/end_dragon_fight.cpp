@@ -805,7 +805,7 @@ void EndDragonFight::tickRespawnStage(
                         Vec3{spike.centerX + 0.5,
                              static_cast<double>(spike.height),
                              spike.centerZ + 0.5},
-                        5.0f, false);
+                        5.0f, false, nullptr, ExplosionInteraction::Block);
           placeEndSpike(world, spike, beamSummit, true);
         }
       } else if (startOfBeam) {
@@ -826,7 +826,8 @@ void EndDragonFight::tickRespawnStage(
         c->syncDataFields();
         const Vec3 cpos = c->position;
         c->discard();
-        world.explode(c.get(), cpos, 6.0f, false);
+        world.explode(c.get(), cpos, 6.0f, false, nullptr,
+                      ExplosionInteraction::None);
       }
     } else if (time >= 80) {
       world.levelEvent(3001, beamSummit, 0);

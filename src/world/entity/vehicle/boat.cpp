@@ -90,6 +90,8 @@ void VehicleEntity::tickHurtDecay() {
 }
 
 void VehicleEntity::onDestroyDrop(World &world) {
+  if (!world.rules.entityDrops)
+    return;
   const std::string item = dropItemId();
   if (!item.empty())
     spawnAtLocation(world, itemStack(item, 1));
@@ -381,6 +383,8 @@ void ChestBoat::setContainerChanged(World &) {}
 
 void ChestBoat::onDestroyDrop(World &world) {
   AbstractBoat::onDestroyDrop(world);
+  if (!world.rules.entityDrops)
+    return;
   for (const auto &s : items_)
     if (!s.empty())
       spawnAtLocation(world, s);

@@ -187,7 +187,7 @@ void FallingBlockEntity::tick(World &world) {
   if (!onGround && !stuckInWater) {
     if ((time > 100 && (pos.y <= world.minY() || pos.y >= world.maxY())) ||
         time > 600) {
-      if (dropItem)
+      if (dropItem && world.rules.entityDrops)
         spawnAtLocation(world, itemStack(blockItem(blockState), 1));
       discard();
     }
@@ -220,13 +220,13 @@ void FallingBlockEntity::tick(World &world) {
             if (world.observers().fallingBlockLandObserver)
               world.observers().fallingBlockLandObserver(id, pos, world.getBlock(pos));
             discard();
-          } else if (dropItem) {
+          } else if (dropItem && world.rules.entityDrops) {
             discard();
             spawnAtLocation(world, itemStack(blockItem(blockState), 1));
           }
         } else {
           discard();
-          if (dropItem)
+          if (dropItem && world.rules.entityDrops)
             spawnAtLocation(world, itemStack(blockItem(blockState), 1));
         }
       } else {

@@ -2281,10 +2281,8 @@ int runServer(int argc, char **argv) {
         tickRate.tick();
         if (worldSet) {
           worldSet->tick(tickRate.runsNormally(), true);
-        } else if (tickRate.runsNormally()) {
-          world.tick();
         } else {
-          world.drainLightPublications();
+          world.tick(tickRate.runsNormally());
         }
         for (auto &c : connections)
           if (isConnectionActive(*c)) {
