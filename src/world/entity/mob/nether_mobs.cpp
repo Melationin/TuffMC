@@ -440,6 +440,7 @@ private:
 // ===========================================================================
 
 Blaze::Blaze(std::string_view typeId) : Monster(typeId) {
+  xpReward_ = 10;
   entityData_.define(kDataFlagsId, EntityDataSerializer::Byte, std::int8_t{0});
   setPathfindingMalus(PathType::WATER, -1.0f);
   setPathfindingMalus(PathType::LAVA, 8.0f);
@@ -503,6 +504,7 @@ void Blaze::customServerAiStep(World &world) {
 // ===========================================================================
 
 Ghast::Ghast(std::string_view typeId) : Mob(typeId) {
+  xpReward_ = 5;
   entityData_.define(kDataIsCharging, EntityDataSerializer::Boolean, false);
   attributes_.ensure(AttributeId::FlyingSpeed);
   attributes_.setBaseValue(AttributeId::FlyingSpeed, 0.06);
@@ -796,6 +798,7 @@ void ZombifiedPiglin::readAdditionalSaveData(const nbt::Tag &compound) {
 // ===========================================================================
 
 Hoglin::Hoglin(std::string_view typeId) : Animal(typeId) {
+  xpReward_ = 5;
   entityData_.define(kDataImmuneToZombification, EntityDataSerializer::Boolean,
                      false);
   attributes_.ensure(AttributeId::KnockbackResistance);
@@ -869,6 +872,7 @@ Hoglin::getBreedOffspring(World &world, const AgeableMob &partner) {
 }
 
 void Hoglin::updateAttackDamageForAge() {
+  xpReward_ = isBaby() ? 3 : 5;
   attributes_.setBaseValue(AttributeId::AttackDamage, isBaby() ? 0.5 : 6.0);
 }
 

@@ -19,9 +19,9 @@ using namespace tuff;
 
 namespace {
 
-class TestMob final : public LivingEntity {
+class TestMob final : public Monster {
 public:
-  TestMob() : LivingEntity("minecraft:zombie") { uuid = generateEntityUuid(); }
+  TestMob() : Monster("minecraft:zombie") { uuid = generateEntityUuid(); }
 };
 
 void load5x5Chunks(World &world, int cx, int cz) {

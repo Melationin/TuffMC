@@ -43,10 +43,6 @@ public:
   int getMaxHeadYRot() const override { return 30; }
   int getHeadRotSpeed() const override { return 25; }
   double getFluidJumpThreshold() const override { return eyeHeight(); }
-  int getExperienceReward(World &world) const override {
-    (void)world;
-    return 10;
-  }
 
   void tick(World &world) override;
   void customServerAiStep(World &world) override;

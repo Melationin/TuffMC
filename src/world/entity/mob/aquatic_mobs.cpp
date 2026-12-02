@@ -1416,6 +1416,7 @@ void GlowSquid::readAdditionalSaveData(const nbt::Tag &compound) {
 // ===========================================================================
 
 Guardian::Guardian(std::string_view typeId) : WaterAnimal(typeId) {
+  xpReward_ = 10;
   setPathfindingMalus(PathType::WATER, 0.0f);
   entityData_.define(kDataIdMoving, EntityDataSerializer::Boolean, false);
   entityData_.define(kDataIdAttackTarget, EntityDataSerializer::Int, 0);

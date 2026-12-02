@@ -282,6 +282,7 @@ public:
 // ===========================================================================
 
 Shulker::Shulker(std::string_view typeId) : PathfinderMob(typeId) {
+  xpReward_ = 5;
   entityData_.define(kDataAttachFaceId, EntityDataSerializer::Direction,
                      Direction::Down);
   entityData_.define(kDataPeekId, EntityDataSerializer::Byte, std::int8_t{0});
@@ -701,7 +702,9 @@ void Shulker::readAdditionalSaveData(const nbt::Tag &compound) {
 // Endermite
 // ===========================================================================
 
-Endermite::Endermite(std::string_view typeId) : Monster(typeId) {}
+Endermite::Endermite(std::string_view typeId) : Monster(typeId) {
+  xpReward_ = 3;
+}
 
 void Endermite::registerGoals() {
   goalSelector().addGoal(1, std::make_unique<FloatGoal>(*this));

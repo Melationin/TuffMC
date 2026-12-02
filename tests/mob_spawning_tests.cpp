@@ -399,8 +399,8 @@ void verifyMobRoundTrip(const char *typeId) {
   require(restoredMob->isNoAi() == checksum.noAi, "NoAI must round-trip");
   require(restoredMob->isLeftHanded() == checksum.leftHanded,
           "LeftHanded must round-trip");
-  require(restoredMob->noActionTime == checksum.noActionTime,
-          "NoActionTime must round-trip");
+  require(restoredMob->noActionTime == 0 && tag.get("NoActionTime") == nullptr,
+          "NoActionTime must not persist in NBT (26.1 Mob.java:374-397)");
   require(restoredMob->customName() ==
               std::optional<std::string>(checksum.customName),
           "CustomName must round-trip");
@@ -497,10 +497,10 @@ void testUnsupportedPaths() {
   std::string error;
   nbt::Tag tag = encodeEntityNbt(*mob, error);
   require(tag.isCompound(), error);
-  tag.put("ArmorItems", nbt::Tag::makeList(10));
+  tag.put("UnknownCustomField", nbt::Tag::makeList(10));
   const DecodedGeneralEntity rejected = decodeEntityNbt(world, tag);
   require(rejected.status == DecodeStatus::Unsupported &&
-              rejected.detail.find("ArmorItems") != std::string::npos,
+              rejected.detail.find("UnknownCustomField") != std::string::npos,
           "unknown mob field must be explicitly rejected");
 
   nbt::Tag entityEntry = unknownId;

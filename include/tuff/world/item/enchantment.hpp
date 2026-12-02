@@ -189,6 +189,14 @@ void updateEquipmentEnchantmentAttributes(LivingEntity &entity);
 void runLocationChangedEffects(World &world, LivingEntity &entity,
                                bool blockPosChanged);
 
+/// 对应 26.1 `EnchantmentHelper.processEquipmentDropChance`（如玩家武器 `minecraft:looting` 每级 +0.01）。
+float processEquipmentDropChance(World &world, const LivingEntity &victim,
+                                 const DamageSource &killingBlow, float chance);
+
+/// 对应 26.1 `EnchantmentHelper.processMobExperience`。
+int processMobExperience(World &world, const Entity *killer,
+                         const Entity &killed, int amount);
+
 } // namespace EnchantmentHelper
 
 } // namespace tuff

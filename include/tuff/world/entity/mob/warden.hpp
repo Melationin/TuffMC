@@ -219,10 +219,6 @@ public:
     return !isDiggingOrEmerging() && Monster::isPushable();
   }
   EntityDimensions getDimensions(Pose pose) const override;
-  int getExperienceReward(World &world) const override {
-    (void)world;
-    return 5;
-  }
 
   void tick(World &world) override;
   void customServerAiStep(World &world) override;

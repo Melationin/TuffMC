@@ -56,10 +56,6 @@ public:
   }
   bool shouldBlockExplode(const World &world, Pos pos, const BlockState &state,
                           float power) const override;
-  int getExperienceReward(World &world) const override {
-    (void)world;
-    return 50;
-  }
 
   void aiStep(World &world) override;
   void customServerAiStep(World &world) override;

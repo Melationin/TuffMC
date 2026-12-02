@@ -560,6 +560,7 @@ void Bat::readAdditionalSaveData(const nbt::Tag &compound) {
 // ===========================================================================
 
 Phantom::Phantom(std::string_view typeId) : Mob(typeId) {
+  xpReward_ = 5;
   entityData_.define(kDataIdSize, EntityDataSerializer::Int, 0);
   updatePhantomSizeInfo();
 }

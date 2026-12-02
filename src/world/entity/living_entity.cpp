@@ -177,6 +177,19 @@ bool damageBypassesShield(const DamageSource &source) {
 
 } // namespace
 
+bool DamageSource::scalesWithDifficulty() const noexcept {
+  switch (scaling) {
+  case DamageScaling::Never:
+    return false;
+  case DamageScaling::WhenCausedByLivingNonPlayer:
+    return causingEntity != nullptr && causingEntity->isLiving() &&
+           !causingEntity->isPlayer();
+  case DamageScaling::Always:
+    return true;
+  }
+  return false;
+}
+
 DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
                                     Entity *direct, std::optional<Vec3> pos) {
   DamageSource src;
@@ -193,6 +206,7 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.isFire = true;
     break;
   case DamageKind::Explosion:
+    src.scaling = DamageScaling::Always;
     src.isExplosion = true;
     src.alwaysKillsArmorStands = true;
     src.alwaysHurtsEnderDragons = true;
@@ -1000,6 +1014,56 @@ std::string LivingEntity::getLootTableId() const {
   return "minecraft:entities/" + std::string(typeId);
 }
 
+int LivingEntity::getExperienceReward(World &world, Entity *killer) const {
+  return EnchantmentHelper::processMobExperience(
+      world, killer, *this, getBaseExperienceReward(world));
+}
+
+void LivingEntity::dropExperience(World &world, Entity *killer) {
+  if (!wasExperienceConsumed() &&
+      (isAlwaysExperienceDropper() ||
+       (lastHurtByPlayerMemoryTime_ > 0 && shouldDropExperience() &&
+        world.rules.mobDrops))) {
+    ExperienceOrb::award(world, position, getExperienceReward(world, killer));
+  }
+}
+
+ItemEntity *LivingEntity::drop(World &world, const ItemStack &stack,
+                               bool randomly, bool thrownFromHand) {
+  if (stack.empty())
+    return nullptr;
+  const double yHandPos = eyePosition().y - static_cast<double>(0.3f);
+  Vec3 motion{};
+  if (randomly) {
+    const float pow = world.random.nextFloat() * 0.5f;
+    const float dir =
+        world.random.nextFloat() * (2.0f * std::numbers::pi_v<float>);
+    motion = {-std::sin(dir) * pow, static_cast<double>(0.2f),
+              std::cos(dir) * pow};
+  } else {
+    const float degToRad = std::numbers::pi_v<float> / 180.0f;
+    const float sinX = std::sin(pitch * degToRad);
+    const float cosX = std::cos(pitch * degToRad);
+    const float sinY = std::sin(yaw * degToRad);
+    const float cosY = std::cos(yaw * degToRad);
+    const float dir =
+        world.random.nextFloat() * (2.0f * std::numbers::pi_v<float>);
+    const float pow2 = 0.02f * world.random.nextFloat();
+    motion = {-sinY * cosX * 0.3f + std::cos(dir) * pow2,
+              -sinX * 0.3f + 0.1f +
+                  (world.random.nextFloat() - world.random.nextFloat()) * 0.1f,
+              cosY * cosX * 0.3f + std::sin(dir) * pow2};
+  }
+  auto entity = std::make_shared<ItemEntity>(
+      world, Vec3{position.x, yHandPos, position.z}, stack, motion);
+  entity->pickupDelay = 40;
+  if (thrownFromHand)
+    entity->setThrower(this);
+  ItemEntity *raw = entity.get();
+  world.addEntity(std::move(entity));
+  return raw;
+}
+
 void LivingEntity::dropAllDeathLoot(World &world, const DamageSource &source) {
   for (auto &piece : equipment_) {
     if (EnchantmentHelper::shouldVanishOnDeath(piece))
@@ -1010,7 +1074,8 @@ void LivingEntity::dropAllDeathLoot(World &world, const DamageSource &source) {
     dropFromLootTable(world, source, playerKilled);
     dropCustomDeathLoot(world, source, playerKilled);
   }
-  // TODO: LivingEntity::dropEquipment / dropExperience once ExperienceOrb is modeled.
+  dropEquipment(world);
+  dropExperience(world, source.causingEntity);
 }
 
 void LivingEntity::dropFromLootTable(World &world, const DamageSource &source,
@@ -1084,8 +1149,11 @@ void LivingEntity::dropFromShearingLootTable(
 }
 
 void LivingEntity::die(World &world, const DamageSource &source) {
-  if (dead_)
+  if (isRemoved() || dead_)
     return;
+  if (isSleeping())
+    stopSleeping(world);
+  stopUsingItem();
   dead_ = true;
   // TODO(LT-4): Mooshroom/Bogged shearing (mob types not yet modeled) and
   // Charged Creeper skull drops (`minecraft:charged_creeper/*`, requires tracking
@@ -1154,7 +1222,9 @@ void LivingEntity::die(World &world, const DamageSource &source) {
           {position.x, position.y + dimensions().height * 0.5, position.z},
           gustStrength);
     }
+    world.broadcastEntityEvent(*this, 3);
   }
+  setPose(Pose::Dying);
 }
 
 void LivingEntity::tickEffects(World &world) {
@@ -1873,6 +1943,30 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
   return !wasBlocked || damage > 0.0f;
 }
 
+void LivingEntity::doHurtEquipment(const DamageSource &source, float damage,
+                                   std::span<const EquipmentSlot> slots) {
+  if (damage <= 0.0f)
+    return;
+  const int durabilityDmg =
+      static_cast<int>(std::max(1.0f, damage / 4.0f));
+  bool instabuild = false;
+  if (const auto *sp = dynamic_cast<const ServerPlayer *>(this))
+    instabuild = sp->creative || sp->spectator;
+  Random *rng = lastWorld_ ? &lastWorld_->random : nullptr;
+  for (EquipmentSlot slot : slots) {
+    ItemStack piece = getItemBySlot(slot);
+    if (piece.empty() || !piece.isDamageableItem())
+      continue;
+    const Item *def = piece.item();
+    if (!def || !def->metadata().equipDamageOnHurt)
+      continue;
+    if (source.isFire && def->fireResistant())
+      continue;
+    piece.hurtAndBreak(durabilityDmg, instabuild, rng);
+    setItemSlot(slot, std::move(piece));
+  }
+}
+
 float LivingEntity::getDamageAfterArmorAbsorb(const DamageSource &source,
                                               float damage) {
   if (!source.bypassesArmor) {
@@ -1977,6 +2071,60 @@ bool LivingEntity::causeFallDamage(World &world, double distance,
 void LivingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
   using namespace entity_nbt;
   addTag(compound, "Health", realTag(5, health()));
+  addTag(compound, "HurtTime", intTag(2, static_cast<std::int16_t>(hurtTime)));
+  addTag(compound, "HurtByTimestamp", intTag(3, lastHurtByMobTimestamp_));
+  addTag(compound, "DeathTime",
+         intTag(2, static_cast<std::int16_t>(deathTime)));
+  addTag(compound, "AbsorptionAmount", realTag(5, absorptionAmount_));
+
+  nbt::Tag attrList = nbt::Tag::makeList(10);
+  auto &attrEntries = attrList.asList();
+  for (std::size_t i = 0; i < static_cast<std::size_t>(AttributeId::Count);
+       ++i) {
+    const auto id = static_cast<AttributeId>(i);
+    const AttributeInstance *inst = attributes_.getInstance(id);
+    if (!inst)
+      continue;
+    nbt::Tag entry = nbt::Tag::makeCompound();
+    addTag(entry, "id", strTag(attributeDef(id).name));
+    addTag(entry, "base", realTag(6, inst->baseValue()));
+    nbt::Tag modList = nbt::Tag::makeList(10);
+    auto &modEntries = modList.asList();
+    for (const AttributeModifier &mod : inst->getModifiers()) {
+      if (!mod.persistent)
+        continue;
+      nbt::Tag mTag = nbt::Tag::makeCompound();
+      addTag(mTag, "id", strTag(mod.id));
+      addTag(mTag, "amount", realTag(6, mod.amount));
+      const char *opName = "add_value";
+      if (mod.operation == AttributeOp::AddMultipliedBase)
+        opName = "add_multiplied_base";
+      else if (mod.operation == AttributeOp::AddMultipliedTotal)
+        opName = "add_multiplied_total";
+      addTag(mTag, "operation", strTag(opName));
+      modEntries.push_back(std::move(mTag));
+    }
+    if (!modEntries.empty())
+      addTag(entry, "modifiers", std::move(modList));
+    attrEntries.push_back(std::move(entry));
+  }
+  if (!attrEntries.empty())
+    addTag(compound, "attributes", std::move(attrList));
+
+  if (!activeEffects_.empty()) {
+    nbt::Tag effList = nbt::Tag::makeList(10);
+    auto &effEntries = effList.asList();
+    effEntries.reserve(activeEffects_.size());
+    for (const auto &[_, eff] : activeEffects_)
+      effEntries.push_back(codec::NbtCodec<MobEffectInstance>::encode(eff));
+    addTag(compound, "active_effects", std::move(effList));
+  }
+
+  addTag(compound, "FallFlying", intTag(1, isFallFlying() ? 1 : 0));
+  if (const auto bed = sleepingPos()) {
+    addTag(compound, "sleeping_pos",
+           makeIntArray({bed->x, bed->y, bed->z}));
+  }
   nbt::Tag eq = nbt::Tag::makeCompound();
   bool hasAnyEq = false;
   for (const auto &[slot, key] : kEquipmentSlotNames) {
@@ -1988,16 +2136,91 @@ void LivingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
   }
   if (hasAnyEq)
     addTag(compound, "equipment", std::move(eq));
-  if (const auto bed = sleepingPos()) {
-    addTag(compound, "sleeping_pos",
-           makeIntArray({bed->x, bed->y, bed->z}));
-  }
 }
 
 void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
   using namespace entity_nbt;
+  const nbt::Tag *attrs = field(compound, "attributes");
+  const bool hasSavedAttributes = attrs != nullptr && attrs->isList();
+  if (hasSavedAttributes) {
+    for (const nbt::Tag &entry : attrs->asList()) {
+      if (!entry.isCompound())
+        continue;
+      const nbt::Tag *idTag = field(entry, "id");
+      if (!idTag || !idTag->isString())
+        continue;
+      const auto attrId = attributeIdFromName(idTag->asStringView());
+      if (!attrId)
+        continue;
+      AttributeInstance &inst = attributes_.ensure(*attrId);
+      if (auto base = realField(entry, "base"))
+        inst.setBaseValue(*base);
+      if (const nbt::Tag *mods = field(entry, "modifiers");
+          mods && mods->isList()) {
+        for (const nbt::Tag &m : mods->asList()) {
+          if (!m.isCompound())
+            continue;
+          const nbt::Tag *mId = field(m, "id");
+          const auto amt = realField(m, "amount");
+          if (!mId || !mId->isString() || !amt)
+            continue;
+          AttributeOp op = AttributeOp::AddValue;
+          if (const nbt::Tag *opTag = field(m, "operation")) {
+            if (opTag->isString()) {
+              const std::string_view opStr = opTag->asStringView();
+              if (opStr == "add_multiplied_base")
+                op = AttributeOp::AddMultipliedBase;
+              else if (opStr == "add_multiplied_total")
+                op = AttributeOp::AddMultipliedTotal;
+            } else if (opTag->isInteger()) {
+              const auto opInt = opTag->asNumber();
+              if (opInt == 1)
+                op = AttributeOp::AddMultipliedBase;
+              else if (opInt == 2)
+                op = AttributeOp::AddMultipliedTotal;
+            }
+          }
+          inst.addOrReplacePermanentModifier(
+              AttributeModifier{mId->asString(), *amt, op, true});
+        }
+      }
+    }
+    refreshDirtyAttributes();
+  }
+
+  if (auto abs = realField(compound, "AbsorptionAmount"))
+    absorptionAmount_ = static_cast<float>(*abs);
+
+  if (const nbt::Tag *effs = field(compound, "active_effects");
+      effs && effs->isList()) {
+    for (const auto &[id, _] : activeEffects_)
+      removeMobEffectAttributeModifiers(id, attributes_);
+    activeEffects_.clear();
+    for (const nbt::Tag &entry : effs->asList()) {
+      if (auto decoded = codec::NbtCodec<MobEffectInstance>::decode(entry)) {
+        const MobEffectId eid = decoded.value().effect;
+        const int amp = decoded.value().amplifier;
+        activeEffects_.insert_or_assign(eid, std::move(decoded.value()));
+        if (!hasSavedAttributes)
+          addMobEffectAttributeModifiers(eid, attributes_, amp);
+      }
+    }
+    if (!hasSavedAttributes)
+      refreshDirtyAttributes();
+    updateEffectFlags();
+  }
+
   if (auto h = realField(compound, "Health"))
     setHealth(static_cast<float>(*h));
+  if (auto ht = integerField(compound, "HurtTime"))
+    hurtTime = static_cast<int>(*ht);
+  if (auto hbt = integerField(compound, "HurtByTimestamp"))
+    lastHurtByMobTimestamp_ = static_cast<int>(*hbt);
+  if (auto dt = integerField(compound, "DeathTime"))
+    deathTime = static_cast<int>(*dt);
+  if (auto ff = integerField(compound, "FallFlying"))
+    setSharedFlag(kFlagFallFlying, *ff != 0);
+
   if (const nbt::Tag *sp = field(compound, "sleeping_pos");
       sp && sp->isIntArray() && sp->asInts().size() == 3) {
     const auto &ints = sp->asInts();
@@ -2007,9 +2230,21 @@ void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
     refreshDimensions();
     if (!firstTick_)
       setPosToBed(bedPos);
+  } else if (const auto sx = integerField(compound, "SleepingX"),
+             sy = integerField(compound, "SleepingY"),
+             sz = integerField(compound, "SleepingZ");
+             sx && sy && sz) {
+    const Pos bedPos{static_cast<int>(*sx), static_cast<int>(*sy),
+                     static_cast<int>(*sz)};
+    setSleepingPos(bedPos);
+    setPose(Pose::Sleeping);
+    refreshDimensions();
+    if (!firstTick_)
+      setPosToBed(bedPos);
   } else {
     setSleepingPos(std::nullopt);
   }
+
   if (const nbt::Tag *eq = field(compound, "equipment")) {
     if (eq->isCompound()) {
       for (const auto &[slot, key] : kEquipmentSlotNames) {
@@ -2018,6 +2253,30 @@ void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
           if (decodeItemStackTag(*st, stack))
             setItemSlot(slot, std::move(stack));
         }
+      }
+    }
+  } else {
+    if (const nbt::Tag *hands = field(compound, "HandItems");
+        hands && hands->isList()) {
+      static constexpr std::array<EquipmentSlot, 2> kHandSlots{
+          EquipmentSlot::MainHand, EquipmentSlot::OffHand};
+      const auto &items = hands->asList();
+      for (std::size_t i = 0; i < std::min(items.size(), kHandSlots.size());
+           ++i) {
+        if (auto decoded = decodeItemStackNbt(items[i]))
+          setItemSlot(kHandSlots[i], std::move(*decoded));
+      }
+    }
+    if (const nbt::Tag *armor = field(compound, "ArmorItems");
+        armor && armor->isList()) {
+      static constexpr std::array<EquipmentSlot, 4> kArmorSlots{
+          EquipmentSlot::Feet, EquipmentSlot::Legs, EquipmentSlot::Chest,
+          EquipmentSlot::Head};
+      const auto &items = armor->asList();
+      for (std::size_t i = 0; i < std::min(items.size(), kArmorSlots.size());
+           ++i) {
+        if (auto decoded = decodeItemStackNbt(items[i]))
+          setItemSlot(kArmorSlots[i], std::move(*decoded));
       }
     }
   }

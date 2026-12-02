@@ -155,24 +155,7 @@ void popBlockExperience(World &world, Pos pos, int amount) {
   const Vec3 center{static_cast<double>(pos.x) + 0.5,
                     static_cast<double>(pos.y) + 0.5,
                     static_cast<double>(pos.z) + 0.5};
-  // 对应 `ExperienceOrb.getExperienceValue`：逐级取不超过剩余量的最大值；
-  // 最后一级是 `maxValue >= 3 ? 3 : 1`（不是恒为 1）。
-  static constexpr std::array<int, 9> kAwardTiers{2477, 1237, 617, 307,
-                                                 149,  73,   37,  17,
-                                                 7};
-  while (amount > 0) {
-    int split = amount >= 3 ? 3 : 1;
-    for (const int tier : kAwardTiers) {
-      if (amount >= tier) {
-        split = tier;
-        break;
-      }
-    }
-    amount -= split;
-    // TODO: `ExperienceOrb.tryMergeToExisting`（同位置 1x1x1 盒内的经验球合并）
-    // 尚未建模，当前总是生成新实体。
-    world.addEntity(std::make_shared<ExperienceOrb>(world, center, split));
-  }
+  ExperienceOrb::award(world, center, amount);
 }
 
 namespace detail {

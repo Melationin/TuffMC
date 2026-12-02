@@ -479,19 +479,30 @@ void Mob::syncDataFields() {
 
 void Mob::addAdditionalSaveData(nbt::Tag &compound) const {
   using namespace entity_nbt;
-  // 源码对照 `Mob.addAdditionalSaveData`（26.1 `Mob.java:373-395`）的已建模子集。
+  // 源码对照 `Mob.addAdditionalSaveData`（26.1 `Mob.java:374-397`）。
   LivingEntity::addAdditionalSaveData(compound);
   addTag(compound, "PersistenceRequired",
          intTag(1, persistenceRequired ? 1 : 0));
   addTag(compound, "NoAI", intTag(1, isNoAi() ? 1 : 0));
   addTag(compound, "LeftHanded", intTag(1, isLeftHanded() ? 1 : 0));
   addTag(compound, "CanPickUpLoot", intTag(1, canPickUpLoot_ ? 1 : 0));
-  // 原版 26.1 `addAdditionalSaveData` 不保存 noActionTime；本实现按 S-1 任务要求
-  // 额外持久化它（原版读取存档时会忽略未知字段），偏差已记入 docs S-1「未实现/偏差」。
-  addTag(compound, "NoActionTime",
-         intTag(2, std::clamp(noActionTime, -32768, 32767)));
-  // 拴绳只保存布尔标记：S-1 没有绳的物理连接，保存一个假的行位置只会丢失真实语义。
-  if (leashed)
+  nbt::Tag dc = nbt::Tag::makeCompound();
+  bool hasNonDefaultDropChance = false;
+  for (const auto &[slot, key] : kEquipmentSlotNames) {
+    const float ch = dropChance(slot);
+    if (ch != 0.085f) {
+      addTag(dc, key, realTag(5, ch));
+      hasNonDefaultDropChance = true;
+    }
+  }
+  if (hasNonDefaultDropChance)
+    addTag(compound, "drop_chances", std::move(dc));
+  if (hasHome()) {
+    addTag(compound, "home_radius", intTag(3, homeRadius_));
+    addTag(compound, "home_pos",
+           makeIntArray({homePosition_.x, homePosition_.y, homePosition_.z}));
+  }
+  if (leashed && (!extraNbt || extraNbt->get("leash") == nullptr))
     addTag(compound, "Leashed", intTag(1, 1));
 }
 
@@ -506,10 +517,63 @@ void Mob::readAdditionalSaveData(const nbt::Tag &compound) {
     setLeftHanded(*l != 0);
   if (auto c = integerField(compound, "CanPickUpLoot"))
     setCanPickUpLoot(*c != 0);
-  if (auto a = integerField(compound, "NoActionTime"))
-    noActionTime = static_cast<int>(*a);
+  noActionTime = 0;
+
+  dropChances_.fill(0.085f);
+  if (const nbt::Tag *dc = field(compound, "drop_chances");
+      dc && dc->isCompound()) {
+    for (const auto &[slot, key] : kEquipmentSlotNames) {
+      if (auto v = realField(*dc, key))
+        setDropChance(slot, std::max(0.0f, static_cast<float>(*v)));
+    }
+  } else {
+    if (const nbt::Tag *hdc = field(compound, "HandDropChances");
+        hdc && hdc->isList()) {
+      static constexpr std::array<EquipmentSlot, 2> kHandSlots{
+          EquipmentSlot::MainHand, EquipmentSlot::OffHand};
+      const auto &items = hdc->asList();
+      for (std::size_t i = 0; i < std::min(items.size(), kHandSlots.size());
+           ++i) {
+        if ((items[i].isFloat() || items[i].isDouble()) &&
+            std::isfinite(items[i].asReal())) {
+          setDropChance(kHandSlots[i],
+                        std::max(0.0f, static_cast<float>(items[i].asReal())));
+        }
+      }
+    }
+    if (const nbt::Tag *adc = field(compound, "ArmorDropChances");
+        adc && adc->isList()) {
+      static constexpr std::array<EquipmentSlot, 4> kArmorSlots{
+          EquipmentSlot::Feet, EquipmentSlot::Legs, EquipmentSlot::Chest,
+          EquipmentSlot::Head};
+      const auto &items = adc->asList();
+      for (std::size_t i = 0; i < std::min(items.size(), kArmorSlots.size());
+           ++i) {
+        if ((items[i].isFloat() || items[i].isDouble()) &&
+            std::isfinite(items[i].asReal())) {
+          setDropChance(kArmorSlots[i],
+                        std::max(0.0f, static_cast<float>(items[i].asReal())));
+        }
+      }
+    }
+  }
+
+  if (auto hr = integerField(compound, "home_radius"); hr && *hr >= 0) {
+    Pos hp{};
+    if (const nbt::Tag *hpTag = field(compound, "home_pos");
+        hpTag && hpTag->isIntArray() && hpTag->asInts().size() == 3) {
+      const auto &ints = hpTag->asInts();
+      hp = Pos{ints[0], ints[1], ints[2]};
+    }
+    setHomeTo(hp, static_cast<int>(*hr));
+  } else {
+    clearHome();
+  }
+
   if (auto le = integerField(compound, "Leashed"))
     setLeashed(*le != 0);
+  else if (field(compound, "leash") != nullptr)
+    setLeashed(true);
 }
 
 bool Mob::readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
@@ -517,12 +581,36 @@ bool Mob::readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
   (void)world;
   using namespace entity_nbt;
   static const std::set<std::string> allowed{
-      "id", "UUID", "Pos", "Motion", "Rotation", "Health", "OnGround",
-      "Fire", "fall_distance", "Air", "PortalCooldown", "Invulnerable",
-      "NoGravity", "Silent", "Invisible", "CustomName",
-      "CustomNameVisible", "PersistenceRequired", "NoAI", "LeftHanded",
-      "NoActionTime", "CanPickUpLoot", "Leashed", "Passengers",
-      "Age", "IsBaby", "Size", "DespawnDelay", "equipment", "sleeping_pos"};
+      // Entity.saveWithoutId (Entity.java:1988-2048)
+      "id", "UUID", "Pos", "Motion", "Rotation", "fall_distance", "FallDistance",
+      "Fire", "Air", "OnGround", "Invulnerable", "PortalCooldown", "CustomName",
+      "CustomNameVisible", "Silent", "NoGravity", "Glowing", "TicksFrozen",
+      "HasVisualFire", "Invisible", "Tags", "data", "Passengers",
+      // LivingEntity (LivingEntity.java:734-815) & legacy 1.20/1.21
+      "Health", "HurtTime", "HurtByTimestamp", "DeathTime", "AbsorptionAmount",
+      "current_impulse_context_reset_grace_time", "current_explosion_impact_pos",
+      "attributes", "active_effects", "FallFlying", "sleeping_pos",
+      "SleepingX", "SleepingY", "SleepingZ", "Brain", "last_hurt_by_player",
+      "last_hurt_by_player_memory_time", "last_hurt_by_mob",
+      "ticks_since_last_hurt_by_mob", "equipment", "locator_bar_icon", "Team",
+      "ArmorItems", "HandItems", "ArmorDropChances", "HandDropChances",
+      // Mob (Mob.java:374-415) & shared base sub-fields
+      "CanPickUpLoot", "PersistenceRequired", "drop_chances", "leash", "Leashed",
+      "home_radius", "home_pos", "LeftHanded", "DeathLootTable",
+      "DeathLootTableSeed", "NoAI", "NoActionTime", "Age", "IsBaby", "Size",
+      "DespawnDelay"};
+  static const std::set<std::string> consumedOrStripped{
+      "id", "UUID", "Pos", "Motion", "Rotation", "fall_distance", "FallDistance",
+      "Fire", "Air", "OnGround", "Invulnerable", "PortalCooldown", "CustomName",
+      "CustomNameVisible", "Silent", "NoGravity", "Glowing", "TicksFrozen",
+      "HasVisualFire", "Invisible", "Tags", "Passengers",
+      "Health", "HurtTime", "HurtByTimestamp", "DeathTime", "AbsorptionAmount",
+      "attributes", "active_effects", "FallFlying", "sleeping_pos",
+      "SleepingX", "SleepingY", "SleepingZ", "equipment",
+      "ArmorItems", "HandItems", "ArmorDropChances", "HandDropChances",
+      "CanPickUpLoot", "PersistenceRequired", "drop_chances", "Leashed",
+      "home_radius", "home_pos", "LeftHanded", "NoAI", "NoActionTime",
+      "Age", "IsBaby", "Size", "DespawnDelay"};
   for (const auto &[name, value] : compound.asCompound()) {
     (void)value;
     if (!allowed.contains(name) && !isAllowedAdditionalSaveField(name)) {
@@ -535,6 +623,27 @@ bool Mob::readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
     if (!name->isString()) {
       unsupported = false;
       error = "mob CustomName must be TAG_String";
+      return false;
+    }
+  }
+  if (const nbt::Tag *attrs = field(compound, "attributes")) {
+    if (!attrs->isList()) {
+      unsupported = false;
+      error = "mob attributes must be TAG_List";
+      return false;
+    }
+  }
+  if (const nbt::Tag *effs = field(compound, "active_effects")) {
+    if (!effs->isList()) {
+      unsupported = false;
+      error = "mob active_effects must be TAG_List";
+      return false;
+    }
+  }
+  if (const nbt::Tag *dc = field(compound, "drop_chances")) {
+    if (!dc->isCompound()) {
+      unsupported = false;
+      error = "mob drop_chances must be TAG_Compound";
       return false;
     }
   }
@@ -554,6 +663,16 @@ bool Mob::readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
           return false;
         }
       }
+    }
+  }
+  extraNbt.reset();
+  if (compound.isCompound()) {
+    for (const auto &[key, val] : compound.asCompound()) {
+      if (consumedOrStripped.contains(key) || isAllowedAdditionalSaveField(key))
+        continue;
+      if (!extraNbt)
+        extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+      nbt_util::putTag(*extraNbt, key, val);
     }
   }
   setSpawnReason(EntitySpawnReason::Load);
@@ -810,6 +929,59 @@ bool Mob::isWithinHome(Vec3 pos) const noexcept {
   const double dz = pos.z - (static_cast<double>(homePosition_.z) + 0.5);
   return dx * dx + dy * dy + dz * dz <
          static_cast<double>(homeRadius_) * static_cast<double>(homeRadius_);
+}
+
+int Mob::computeBaseExperienceReward(World &world, int baseXp) const {
+  if (baseXp <= 0)
+    return baseXp;
+  int result = baseXp;
+  for (EquipmentSlot slot : {EquipmentSlot::MainHand, EquipmentSlot::OffHand,
+                             EquipmentSlot::Feet, EquipmentSlot::Legs,
+                             EquipmentSlot::Chest, EquipmentSlot::Head,
+                             EquipmentSlot::Body}) {
+    const ItemStack &item = getItemBySlot(slot);
+    if (!item.empty() && dropChance(slot) <= 1.0f)
+      result += 1 + world.random.nextInt(3);
+  }
+  return result;
+}
+
+int Mob::getBaseExperienceReward(World &world) const {
+  return computeBaseExperienceReward(world, xpReward_);
+}
+
+void Mob::dropCustomDeathLoot(World &world, const DamageSource &source,
+                              bool killedByPlayer) {
+  LivingEntity::dropCustomDeathLoot(world, source, killedByPlayer);
+  for (EquipmentSlot slot : {EquipmentSlot::MainHand, EquipmentSlot::OffHand,
+                             EquipmentSlot::Feet, EquipmentSlot::Legs,
+                             EquipmentSlot::Chest, EquipmentSlot::Head,
+                             EquipmentSlot::Body, EquipmentSlot::Saddle}) {
+    ItemStack stack = getItemBySlot(slot);
+    float chance = dropChance(slot);
+    if (chance != 0.0f) {
+      const bool preserve = chance > 1.0f;
+      if (source.causingEntity && source.causingEntity->isLiving()) {
+        chance = EnchantmentHelper::processEquipmentDropChance(
+            world, *this, source, chance);
+      }
+      if (!stack.empty() && !EnchantmentHelper::shouldVanishOnDeath(stack) &&
+          (killedByPlayer || preserve) && world.random.nextFloat() < chance) {
+        if (!preserve && stack.isDamageableItem()) {
+          const int maxDmg = stack.maxDamage();
+          const int bound = std::max(maxDmg - 3, 1);
+          const int dmgVal =
+              maxDmg - world.random.nextInt(1 + world.random.nextInt(bound));
+          ItemComponentData data =
+              stack.components ? *stack.components : ItemComponentData{};
+          data.damage = std::max(0, dmgVal);
+          stack = withItemComponents(std::move(stack), std::move(data));
+        }
+        spawnAtLocation(world, stack);
+        setItemSlot(slot, ItemStack{});
+      }
+    }
+  }
 }
 
 std::shared_ptr<Mob> createMob(World &world, std::string_view typeId) {

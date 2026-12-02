@@ -43,6 +43,7 @@ public:
   void travel(World &world, Vec3 input) override;
 
   void syncDataFields() override;
+  bool shouldDropExperience() const override { return false; }
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 

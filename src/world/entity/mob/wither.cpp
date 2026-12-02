@@ -133,6 +133,7 @@ bool canWitherAttackEntity(const LivingEntity &target, World &) {
 // ===========================================================================
 
 WitherBoss::WitherBoss(std::string_view typeId) : Monster(typeId) {
+  xpReward_ = 50;
   entityData_.define(kDataTargetAId, EntityDataSerializer::Int, 0);
   entityData_.define(kDataTargetBId, EntityDataSerializer::Int, 0);
   entityData_.define(kDataTargetCId, EntityDataSerializer::Int, 0);
@@ -528,8 +529,7 @@ bool WitherBoss::hurtServer(World &world, const DamageSource &source,
 
 void WitherBoss::dropCustomDeathLoot(World &world, const DamageSource &source,
                                      bool killedByPlayer) {
-  (void)source;
-  (void)killedByPlayer;
+  Monster::dropCustomDeathLoot(world, source, killedByPlayer);
   auto star = std::make_shared<ItemEntity>(
       world, Vec3{position.x, position.y + 0.5, position.z},
       itemStack(Items::NETHER_STAR, 1));

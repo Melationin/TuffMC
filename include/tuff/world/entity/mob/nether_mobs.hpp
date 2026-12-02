@@ -181,6 +181,11 @@ public:
   bool isConverting(World &world) const;
 
   bool removeWhenFarAway(double distSqr) const override;
+  bool shouldDropExperience() const override { return true; }
+  int getBaseExperienceReward(World &world) const override {
+    (void)world;
+    return xpReward_;
+  }
   float getWalkTargetValue(World &world, Pos pos) const override;
   bool isFood(const ItemStack &stack) const override;
   std::shared_ptr<AgeableMob>

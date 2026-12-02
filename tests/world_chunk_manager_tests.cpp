@@ -5569,7 +5569,8 @@ void testMobEntityStoreLifecycle() {
     require(loadedCow->isPersistenceRequired() && loadedCow->isNoAi() &&
                 loadedCow->isLeftHanded(),
             "cow persistent flags survive the store");
-    require(loadedCow->noActionTime == 123, "cow noActionTime survives");
+    require(loadedCow->noActionTime == 0,
+            "cow noActionTime must not be persisted or restored");
     require(std::abs(loadedCow->health() - 9.0f) < 1e-6, "cow health survives");
     require(loadedCow->customName() ==
                 std::optional<std::string>(R"({"text":"Bessie"})"),
@@ -5626,8 +5627,8 @@ void testMobEntityStoreLifecycle() {
     require(reloadedCow && reloadedZombie, "mobs reload");
     require(reloadedCow->isPersistenceRequired() && reloadedCow->isNoAi() &&
                 reloadedCow->isLeftHanded() &&
-                reloadedCow->noActionTime == 123,
-            "reloaded cow keeps flags and noActionTime");
+                reloadedCow->noActionTime == 0,
+            "reloaded cow keeps flags and resets noActionTime");
     require(reloadedCow->getPassengers().size() == 1,
             "reloaded cow keeps its passenger");
     require(std::abs(reloadedZombie->health() - 12.0f) < 1e-6,

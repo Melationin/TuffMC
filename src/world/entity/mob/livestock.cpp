@@ -363,6 +363,10 @@ bool Chicken::isFood(const ItemStack &stack) const {
   return item != nullptr && item->hasTag("minecraft:chicken_food");
 }
 
+int Chicken::getBaseExperienceReward(World &world) const {
+  return isChickenJockey_ ? 10 : Animal::getBaseExperienceReward(world);
+}
+
 std::shared_ptr<AgeableMob>
 Chicken::getBreedOffspring(World &world, const AgeableMob &partner) {
   (void)partner;

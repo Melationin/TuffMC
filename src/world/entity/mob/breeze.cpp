@@ -692,6 +692,7 @@ protected:
 // ===========================================================================
 
 Breeze::Breeze(std::string_view typeId) : Monster(typeId) {
+  xpReward_ = 10;
   setPathfindingMalus(PathType::ON_TOP_OF_TRAPDOOR, -1.0f);
   setPathfindingMalus(PathType::FIRE, -1.0f);
   initBrain();

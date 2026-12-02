@@ -483,20 +483,27 @@ void testBatch2DeathKeepInventoryAndRespawn(const ProtocolData &data) {
   }
   assert(sawZeroHealth && sawCombatKill);
 
-  bool foundDroppedSword = false, foundHelmet = false, foundXp = false;
+  bool foundDroppedSword = false, foundHelmet = false;
+  int droppedXpTotal = 0;
+  int droppedXpOrbs = 0;
   for (const auto &e : world.entities) {
     if (const auto *itemEnt = dynamic_cast<const ItemEntity *>(e.get())) {
-      if (itemEnt->item.id() == "minecraft:diamond_sword")
+      if (itemEnt->item.id() == "minecraft:diamond_sword") {
         foundDroppedSword = true;
+        assert(itemEnt->pickupDelay == 40);
+        assert(std::abs(itemEnt->position.y - (sp->eyePosition().y - 0.3)) <
+               1e-6);
+      }
       if (itemEnt->item.id() == "minecraft:iron_helmet")
         foundHelmet = true;
     } else if (const auto *orb =
                    dynamic_cast<const ExperienceOrb *>(e.get())) {
-      if (orb->xpValue == 35)
-        foundXp = true;
+      droppedXpTotal += orb->xpValue * orb->count;
+      ++droppedXpOrbs;
     }
   }
-  assert(foundDroppedSword && !foundHelmet && foundXp);
+  assert(foundDroppedSword && !foundHelmet && droppedXpTotal == 35 &&
+         droppedXpOrbs > 1);
 
   // Respawn to valid bed.
   {

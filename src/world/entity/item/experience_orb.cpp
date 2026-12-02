@@ -13,15 +13,68 @@
 namespace tuff {
 
 ExperienceOrb::ExperienceOrb(World &world, Vec3 pos, int xp)
+    : ExperienceOrb(world, pos, Vec3{}, xp) {}
+
+ExperienceOrb::ExperienceOrb(World &world, Vec3 pos, Vec3 roughDirection,
+                             int xp)
     : Entity("minecraft:experience_orb"), xpValue(xp) {
   entityData_.define(kDataValueId, EntityDataSerializer::Int, 0);
   entityData_.set(kDataValueId, xpValue);
   setPos(pos);
-  oldPosition = pos;
   yaw = world.random.nextFloat() * 360.0f;
-  deltaMovement = {(world.random.nextDouble() * 0.2 - 0.1) * 2.0,
-                   world.random.nextDouble() * 0.2 * 2.0,
-                   (world.random.nextDouble() * 0.2 - 0.1) * 2.0};
+  Vec3 randomMovement{(world.random.nextDouble() * 0.2 - 0.1) * 2.0,
+                      world.random.nextDouble() * 0.2 * 2.0,
+                      (world.random.nextDouble() * 0.2 - 0.1) * 2.0};
+  if (roughDirection.lengthSqr() > 1.0e-12) {
+    const double dot = roughDirection.x * randomMovement.x +
+                       roughDirection.y * randomMovement.y +
+                       roughDirection.z * randomMovement.z;
+    if (dot < 0.0)
+      randomMovement = randomMovement * -1.0;
+    const Aabb box = boundingBox();
+    const double size =
+        (box.getXsize() + box.getYsize() + box.getZsize()) / 3.0;
+    setPos(pos + roughDirection.normalize() * (size * 0.5));
+  }
+  oldPosition = position;
+  deltaMovement = randomMovement;
+}
+
+int ExperienceOrb::getExperienceValue(int maxValue) noexcept {
+  if (maxValue >= 2477)
+    return 2477;
+  if (maxValue >= 1237)
+    return 1237;
+  if (maxValue >= 617)
+    return 617;
+  if (maxValue >= 307)
+    return 307;
+  if (maxValue >= 149)
+    return 149;
+  if (maxValue >= 73)
+    return 73;
+  if (maxValue >= 37)
+    return 37;
+  if (maxValue >= 17)
+    return 17;
+  if (maxValue >= 7)
+    return 7;
+  return maxValue >= 3 ? 3 : 1;
+}
+
+void ExperienceOrb::award(World &world, Vec3 pos, int amount) {
+  awardWithDirection(world, pos, Vec3{}, amount);
+}
+
+void ExperienceOrb::awardWithDirection(World &world, Vec3 pos,
+                                       Vec3 roughDirection, int amount) {
+  while (amount > 0) {
+    const int split = getExperienceValue(amount);
+    amount -= split;
+    // TODO: `ExperienceOrb.tryMergeToExisting` (same-pos 1x1x1 box merge with 1/40 id check).
+    world.addEntity(
+        std::make_shared<ExperienceOrb>(world, pos, roughDirection, split));
+  }
 }
 
 void ExperienceOrb::syncDataFields() {

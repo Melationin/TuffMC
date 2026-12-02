@@ -555,7 +555,9 @@ void Piglin::readAdditionalSaveData(const nbt::Tag &compound) {
 // PiglinBrute
 // ===========================================================================
 
-PiglinBrute::PiglinBrute(std::string_view typeId) : AbstractPiglin(typeId) {}
+PiglinBrute::PiglinBrute(std::string_view typeId) : AbstractPiglin(typeId) {
+  xpReward_ = 20;
+}
 
 void PiglinBrute::registerGoals() {
   navigation().setCanOpenDoors(true);

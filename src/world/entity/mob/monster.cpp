@@ -48,7 +48,9 @@ public:
 
 } // namespace
 
-Monster::Monster(std::string_view typeId) : PathfinderMob(typeId) {}
+Monster::Monster(std::string_view typeId) : PathfinderMob(typeId) {
+  xpReward_ = 5;
+}
 
 float Monster::getWalkTargetValue(World &world, Pos pos) const {
   const auto brightness = world.rawBrightness(pos);
@@ -116,6 +118,13 @@ void Zombie::setAge(int newAge) {
 
 EntityDimensions Zombie::getDimensions(Pose pose) const {
   return isBaby() ? resolveBabyDimensions() : Monster::getDimensions(pose);
+}
+
+int Zombie::getBaseExperienceReward(World &world) const {
+  const int base =
+      isBaby() ? static_cast<int>(static_cast<double>(xpReward_) * 2.5)
+               : xpReward_;
+  return computeBaseExperienceReward(world, base);
 }
 
 void Zombie::syncDataFields() {

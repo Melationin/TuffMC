@@ -13,6 +13,7 @@ public:
 
   float getWalkTargetValue(World &world, Pos pos) const override;
   bool shouldDropLoot(const World &world) const override;
+  bool shouldDropExperience() const override { return true; }
 
 protected:
   void registerGoals() override;
@@ -28,6 +29,7 @@ public:
   virtual bool isSunSensitive() const;
   void setAge(int newAge) override;
   EntityDimensions getDimensions(Pose pose) const override;
+  int getBaseExperienceReward(World &world) const override;
   void syncDataFields() override;
   using Monster::finalizeSpawn;
   SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,

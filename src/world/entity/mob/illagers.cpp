@@ -1390,7 +1390,6 @@ void Raider::die(World &world, const DamageSource &source) {
 
 void Raider::dropCustomDeathLoot(World &world, const DamageSource &source,
                                  bool killedByPlayer) {
-  (void)source;
   if (isPatrolLeader() && dropChance(EquipmentSlot::Head) > 1.0f) {
     const ItemStack &head = getItemBySlot(EquipmentSlot::Head);
     if (Raid::isOminousBanner(head)) {
@@ -1400,6 +1399,7 @@ void Raider::dropCustomDeathLoot(World &world, const DamageSource &source,
       setItemSlot(EquipmentSlot::Head, ItemStack{});
     }
   }
+  PatrollingMonster::dropCustomDeathLoot(world, source, killedByPlayer);
   // 26.1 Pillager 队长掉落由 `entities/pillager.json` 经 `RaiderPredicate` 触发；
   // 其余袭击者若作为世界外巡逻队长被玩家击杀，同样遵循 26.1 队长掉落不祥之瓶（0..4）。
   if (isCaptain() && !hasRaid() && killedByPlayer &&
@@ -1752,7 +1752,9 @@ bool Vindicator::isAllowedAdditionalSaveField(std::string_view name) const {
 // Evoker
 // ===========================================================================
 
-Evoker::Evoker(std::string_view typeId) : SpellcasterIllager(typeId) {}
+Evoker::Evoker(std::string_view typeId) : SpellcasterIllager(typeId) {
+  xpReward_ = 10;
+}
 
 void Evoker::registerGoals() {
   SpellcasterIllager::registerGoals();
@@ -1797,6 +1799,7 @@ bool Evoker::considersEntityAsAlly(const Entity &other) const {
 // ===========================================================================
 
 Vex::Vex(std::string_view typeId) : Monster(typeId) {
+  xpReward_ = 3;
   entityData_.define(kDataFlagsId, EntityDataSerializer::Byte,
                      static_cast<std::int8_t>(0));
 }
@@ -1985,6 +1988,7 @@ void Illusioner::performRangedAttack(World &world, LivingEntity &target,
 // ===========================================================================
 
 Ravager::Ravager(std::string_view typeId) : Raider(typeId) {
+  xpReward_ = 20;
   attributes_.ensure(AttributeId::KnockbackResistance);
   attributes_.setBaseValue(AttributeId::KnockbackResistance, 0.75);
   attributes_.ensure(AttributeId::AttackKnockback);

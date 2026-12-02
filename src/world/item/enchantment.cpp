@@ -749,5 +749,28 @@ void runLocationChangedEffects(World &world, LivingEntity &entity,
   }
 }
 
+float processEquipmentDropChance(World &world, const LivingEntity &victim,
+                                 const DamageSource &killingBlow, float chance) {
+  (void)world;
+  (void)victim;
+  float modified = chance;
+  if (killingBlow.causingEntity && killingBlow.causingEntity->isPlayer()) {
+    const auto *attacker =
+        static_cast<const LivingEntity *>(killingBlow.causingEntity);
+    const int looting = getEnchantmentLevel(*attacker, "minecraft:looting");
+    if (looting > 0)
+      modified += 0.01f * static_cast<float>(looting);
+  }
+  return modified;
+}
+
+int processMobExperience(World &world, const Entity *killer,
+                         const Entity &killed, int amount) {
+  (void)world;
+  (void)killer;
+  (void)killed;
+  return amount;
+}
+
 } // namespace EnchantmentHelper
 } // namespace tuff

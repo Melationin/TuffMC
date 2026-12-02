@@ -353,6 +353,12 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
     addTag(tag, "Silent", intTag(1, 1));
   if (entity.isInvisible())
     addTag(tag, "Invisible", intTag(1, 1));
+  if (entity.hasGlowingTag())
+    addTag(tag, "Glowing", intTag(1, 1));
+  if (entity.ticksFrozen() > 0)
+    addTag(tag, "TicksFrozen", intTag(3, entity.ticksFrozen()));
+  if (entity.hasVisualFire())
+    addTag(tag, "HasVisualFire", intTag(1, 1));
   if (const auto &name = entity.customName(); name.has_value())
     addTag(tag, "CustomName", strTag(*name));
   if (entity.isCustomNameVisible())
@@ -367,6 +373,14 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
   }
 
   entity.addAdditionalSaveData(tag);
+
+  if (entity.extraNbt && entity.extraNbt->isCompound()) {
+    for (const auto &[key, val] : entity.extraNbt->asCompound()) {
+      if (tag.get(key) != nullptr)
+        continue;
+      addTag(tag, key, val);
+    }
+  }
 
   const auto passengers = entity.getPassengers();
   if (!passengers.empty()) {
@@ -467,6 +481,8 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
     ent->remainingFireTicks = static_cast<int>(*fr);
   if (auto fd = realField(tag, "fall_distance"))
     ent->fallDistance = *fd;
+  else if (auto fdLegacy = realField(tag, "FallDistance"))
+    ent->fallDistance = *fdLegacy;
   if (auto air = integerField(tag, "Air"))
     ent->setAirSupply(static_cast<int>(*air));
   if (auto pc = integerField(tag, "PortalCooldown"))
@@ -479,6 +495,12 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
     ent->setSilent(*si != 0);
   if (auto inv = integerField(tag, "Invisible"))
     ent->setInvisible(*inv != 0);
+  if (auto gl = integerField(tag, "Glowing"))
+    ent->setGlowingTag(*gl != 0);
+  if (auto tf = integerField(tag, "TicksFrozen"))
+    ent->setTicksFrozen(static_cast<int>(*tf));
+  if (auto vf = integerField(tag, "HasVisualFire"))
+    ent->setHasVisualFire(*vf != 0);
   if (const nbt::Tag *name = field(tag, "CustomName")) {
     if (!name->isString()) {
       out.status = DecodeStatus::Corrupt;

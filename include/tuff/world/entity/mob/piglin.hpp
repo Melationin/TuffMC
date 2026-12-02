@@ -107,6 +107,10 @@ public:
   void setAge(int newAge) override;
   EntityDimensions getDimensions(Pose pose) const override;
   bool removeWhenFarAway(double distSqr) const override;
+  int getBaseExperienceReward(World &world) const override {
+    (void)world;
+    return xpReward_;
+  }
   bool checkSpawnRules(World &world, EntitySpawnReason reason) const override;
 
   void aiStep(World &world) override;

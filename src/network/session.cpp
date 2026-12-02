@@ -1967,12 +1967,11 @@ void Session::handlePlayerDied(const DamageSource &) {
   if (!playerEntity_ || !world_)
     return;
   cancelActiveUse();
-  const Vec3 dropOrigin = playerEntity_->position + Vec3{0.0, 1.3, 0.0};
   if (openContainer_) {
     for (ItemStack &ts : openContainer_->transientSlots) {
       if (!ts.empty() && !world_->rules.keepInventory &&
           !EnchantmentHelper::shouldVanishOnDeath(ts)) {
-        world_->spawnItemAt(dropOrigin, std::move(ts));
+        playerEntity_->drop(*world_, ts, true, false);
       }
       ts = {};
     }
@@ -1982,19 +1981,19 @@ void Session::handlePlayerDied(const DamageSource &) {
     for (int i = 0; i < static_cast<int>(inventory_.size()); ++i) {
       if (!inventory_[i].empty()) {
         if (!EnchantmentHelper::shouldVanishOnDeath(inventory_[i]))
-          world_->spawnItemAt(dropOrigin, std::move(inventory_[i]));
+          playerEntity_->drop(*world_, inventory_[i], true, false);
         inventory_[i] = {};
       }
     }
     if (!carriedItem_.empty()) {
       if (!EnchantmentHelper::shouldVanishOnDeath(carriedItem_))
-        world_->spawnItemAt(dropOrigin, std::move(carriedItem_));
+        playerEntity_->drop(*world_, carriedItem_, true, false);
       carriedItem_ = {};
     }
     for (ItemStack &craft : craftingGrid_) {
       if (!craft.empty()) {
         if (!EnchantmentHelper::shouldVanishOnDeath(craft))
-          world_->spawnItemAt(dropOrigin, std::move(craft));
+          playerEntity_->drop(*world_, craft, true, false);
         craft = {};
       }
     }
@@ -2002,11 +2001,7 @@ void Session::handlePlayerDied(const DamageSource &) {
     syncHeldEquipment();
     sendPlayerInventoryContent();
 
-    const int xpReward = std::min(playerEntity_->experienceLevel * 7, 100);
-    if (xpReward > 0) {
-      world_->addEntity(std::make_shared<ExperienceOrb>(
-          *world_, playerEntity_->position, xpReward));
-    }
+    // ExperienceOrb::award already ran inside ServerPlayer::die -> LivingEntity::dropExperience.
     playerEntity_->experienceLevel = 0;
     playerEntity_->experienceProgress = 0.0f;
     playerEntity_->totalExperience = 0;

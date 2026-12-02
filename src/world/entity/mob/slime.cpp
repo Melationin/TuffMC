@@ -266,6 +266,7 @@ void Slime::setSize(int newSize, bool updateHealth) {
                            0.2 + 0.1 * static_cast<double>(actual));
   attributes_.setBaseValue(AttributeId::AttackDamage,
                            static_cast<double>(actual));
+  xpReward_ = actual;
   if (updateHealth)
     setHealth(maxHealth());
 }

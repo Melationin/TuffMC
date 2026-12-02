@@ -120,6 +120,10 @@ bool Animal::removeWhenFarAway(double distSqr) const {
   return false;
 }
 
+int Animal::getBaseExperienceReward(World &world) const {
+  return 1 + world.random.nextInt(3);
+}
+
 void Animal::aiStep(World &world) {
   AgeableMob::aiStep(world);
   if (getAge() != 0) {

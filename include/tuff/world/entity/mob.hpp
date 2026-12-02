@@ -429,6 +429,7 @@ public:
   void setDropChance(EquipmentSlot slot, float chance) noexcept {
     dropChances_[static_cast<std::size_t>(slot)] = chance;
   }
+  int getBaseExperienceReward(World &world) const override;
   bool isWithinHome(Pos pos) const noexcept;
   bool isWithinHome(Vec3 pos) const noexcept;
 
@@ -455,6 +456,10 @@ public:
 
 protected:
   void onSyncedDataUpdated(std::uint8_t id) override;
+  void dropCustomDeathLoot(World &world, const DamageSource &source,
+                           bool killedByPlayer) override;
+  int computeBaseExperienceReward(World &world, int baseXp) const;
+  int xpReward_ = 0;
   virtual void registerGoals() {}
   virtual std::unique_ptr<PathNavigation> createNavigation();
   virtual std::unique_ptr<MoveControl> createMoveControl();

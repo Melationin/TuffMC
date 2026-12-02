@@ -12,8 +12,10 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 namespace tuff {
+class ItemEntity;
 
 /// 生物装备与手持槽位枚举，对应原版 `EquipmentSlot` 与盔甲架 `DisabledSlots` 位偏移。
 enum class EquipmentSlot : std::uint8_t {
@@ -28,10 +30,18 @@ enum class EquipmentSlot : std::uint8_t {
   Count = 8
 };
 
+/// 伤害随难度缩放规则，对应原版 26.1 `net.minecraft.world.damagesource.DamageScaling`。
+enum class DamageScaling : std::uint8_t {
+  Never = 0,
+  WhenCausedByLivingNonPlayer = 1,
+  Always = 2
+};
+
 /// 伤害来源上下文：同时携带致伤类型、直接/间接施害实体、来源位置以及各类穿透标志，
 /// 供 `LivingEntity::hurtServer` 与 `ArmorStand::hurtServer` 精确判定护甲、抗性与击退行为。
 struct DamageSource {
   DamageKind kind = DamageKind::Generic;
+  DamageScaling scaling = DamageScaling::WhenCausedByLivingNonPlayer;
   Entity *causingEntity = nullptr;
   Entity *directEntity = nullptr;
   std::optional<Vec3> sourcePosition;
@@ -54,6 +64,9 @@ struct DamageSource {
   bool alwaysKillsArmorStands = false;
   bool canBreakArmorStand = false;
   bool alwaysHurtsEnderDragons = false;
+
+  /// 对应 26.1 `DamageSource.scalesWithDifficulty()`。
+  bool scalesWithDifficulty() const noexcept;
 
 /// 按 `DamageKind` 构造默认标志完备的 `DamageSource`，避免调用方遗漏原版穿透规则（如窒息/虚空无视护甲）。
   static DamageSource fromKind(DamageKind kind, Entity *causing = nullptr,
@@ -285,10 +298,12 @@ public:
   bool wasExperienceConsumed() const noexcept { return experienceConsumed_; }
   void skipDropExperience() noexcept { experienceConsumed_ = true; }
   virtual bool shouldDropExperience() const { return !isBaby(); }
-  virtual int getExperienceReward(World &world) const {
+  virtual bool isAlwaysExperienceDropper() const { return false; }
+  virtual int getBaseExperienceReward(World &world) const {
     (void)world;
-    return shouldDropExperience() ? 5 : 0;
+    return 0;
   }
+  int getExperienceReward(World &world, Entity *killer = nullptr) const;
   virtual bool shouldDropLoot(const World &world) const;
   virtual std::string getLootTableId() const;
   void dropFromLootTable(
@@ -298,6 +313,8 @@ public:
   void dropFromShearingLootTable(
       World &world, std::string_view lootTableId, const ItemStack &tool,
       const std::function<void(ItemStack)> &dropConsumer = {});
+  ItemEntity *drop(World &world, const ItemStack &stack, bool randomly = false,
+                   bool thrownFromHand = false);
 
   virtual void die(World &world, const DamageSource &source);
 
@@ -305,6 +322,8 @@ protected:
   void onSyncedDataUpdated(std::uint8_t id) override;
   virtual void tickDeath(World &world);
   virtual void dropAllDeathLoot(World &world, const DamageSource &source);
+  virtual void dropEquipment(World &world) { (void)world; }
+  virtual void dropExperience(World &world, Entity *killer);
   virtual void dropCustomDeathLoot(World &world, const DamageSource &source,
                                    bool killedByPlayer) {
     (void)world;
@@ -327,6 +346,8 @@ protected:
     (void)source;
     (void)damage;
   }
+  void doHurtEquipment(const DamageSource &source, float damage,
+                       std::span<const EquipmentSlot> slots);
   virtual float applyItemBlocking(World &world, const DamageSource &source,
                                   float damage) {
     (void)world;

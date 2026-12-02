@@ -272,7 +272,7 @@ void ServerPlayer::stopFallFlying(World &world) {
   if (!isFallFlying() && pose() != Pose::FallFlying)
     return;
   setSharedFlag(kFlagFallFlying, false);
-  if (!isSleeping()) {
+  if (!isSleeping() && !isDeadOrDying()) {
     setPose(isShiftKeyDown() ? Pose::Crouching : Pose::Standing);
     refreshDimensions(world);
   }
@@ -391,6 +391,17 @@ bool ServerPlayer::hurtServer(World &world, const DamageSource &source,
   // 26.1 ServerPlayer.isInvulnerableTo (ServerPlayer.java:1264)
   if (changingDimension_ && source.kind != DamageKind::EnderPearl)
     return false;
+  // 26.1 Player.hurtServer (Player.java:685-703)
+  if (source.scalesWithDifficulty()) {
+    if (world.difficulty == Difficulty::Peaceful)
+      amount = 0.0f;
+    else if (world.difficulty == Difficulty::Easy)
+      amount = std::min(amount / 2.0f + 1.0f, amount);
+    else if (world.difficulty == Difficulty::Hard)
+      amount = amount * 3.0f / 2.0f;
+  }
+  if (amount == 0.0f)
+    return false;
   return LivingEntity::hurtServer(world, source, amount);
 }
 
@@ -401,6 +412,12 @@ bool ServerPlayer::causeFallDamage(World &world, double distance,
     return false;
   }
   return LivingEntity::causeFallDamage(world, distance, damageMultiplier, kind);
+}
+
+int ServerPlayer::getBaseExperienceReward(World &world) const {
+  return (!world.rules.keepInventory && !spectator)
+             ? std::min(experienceLevel * 7, 100)
+             : 0;
 }
 
 void ServerPlayer::die(World &world, const DamageSource &source) {
@@ -422,22 +439,19 @@ void ServerPlayer::tickDeath(World &) {
 }
 
 void ServerPlayer::hurtArmor(const DamageSource &source, float damage) {
-  (void)source;
   if (damage <= 0.0f || creative || spectator)
     return;
-  const int durabilityDmg = std::max(1, static_cast<int>(damage / 4.0f));
-  Random *rng = lastWorld_ ? &lastWorld_->random : nullptr;
-  for (EquipmentSlot slot : {EquipmentSlot::Feet, EquipmentSlot::Legs,
-                             EquipmentSlot::Chest, EquipmentSlot::Head}) {
-    ItemStack piece = getItemBySlot(slot);
-    if (piece.empty() || !piece.isDamageableItem())
-      continue;
-    const Item *def = piece.item();
-    if (!def || !def->metadata().equipDamageOnHurt)
-      continue;
-    piece.hurtAndBreak(durabilityDmg, false, rng);
-    setItemSlot(slot, std::move(piece));
-  }
+  static constexpr std::array<EquipmentSlot, 4> kArmorSlots{
+      EquipmentSlot::Feet, EquipmentSlot::Legs, EquipmentSlot::Chest,
+      EquipmentSlot::Head};
+  doHurtEquipment(source, damage, kArmorSlots);
+}
+
+void ServerPlayer::hurtHelmet(const DamageSource &source, float damage) {
+  if (damage <= 0.0f || creative || spectator)
+    return;
+  static constexpr std::array<EquipmentSlot, 1> kHeadSlot{EquipmentSlot::Head};
+  doHurtEquipment(source, damage, kHeadSlot);
 }
 
 int ServerPlayer::portalTransitionTime(const World &world) const {

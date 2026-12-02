@@ -369,6 +369,8 @@ public:
   /// 指令标签（对应原版 `Entity.tags`，由 `/tag` 与 `@e[tag=...]` 读写）。
   phmap::flat_hash_set<std::string, AnkerlStringHash, std::equal_to<>>
       commandTags;
+  /// 无损保留尚未显式建模的原版实体 NBT 字段（如 `Brain` / `Team` / `leash` / `DeathLootTable`）。
+  std::unique_ptr<nbt::Tag> extraNbt;
 
   /// 记录实体停留在下界/末地传送门方块内的蓄力进度与入口位置，用于跨维度传送判定。
   struct PortalProcessState {
@@ -406,9 +408,15 @@ public:
   bool isGlowing() const {
     return hasGlowingTag_ || getSharedFlag(kFlagGlowing);
   }
+  bool hasGlowingTag() const noexcept { return hasGlowingTag_; }
   void setGlowingTag(bool value) {
     hasGlowingTag_ = value;
     setSharedFlag(kFlagGlowing, value);
+  }
+  bool hasVisualFire() const noexcept { return hasVisualFire_; }
+  void setHasVisualFire(bool value) {
+    hasVisualFire_ = value;
+    setSharedFlagOnFire(remainingFireTicks > 0);
   }
   bool isFallFlying() const { return getSharedFlag(kFlagFallFlying); }
   void setSharedFlagOnFire(bool value) {

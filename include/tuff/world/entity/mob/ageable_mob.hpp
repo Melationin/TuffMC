@@ -41,6 +41,7 @@ public:
   explicit Animal(std::string_view typeId);
 
   bool removeWhenFarAway(double distSqr) const override;
+  int getBaseExperienceReward(World &world) const override;
   void aiStep(World &world) override;
   bool interact(World &world, ServerPlayer &player) override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;

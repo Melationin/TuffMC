@@ -372,6 +372,7 @@ protected:
 // ===========================================================================
 
 Creaking::Creaking(std::string_view typeId) : Monster(typeId) {
+  xpReward_ = 0;
   entityData_.define(kDataCanMoveId, EntityDataSerializer::Boolean, true);
   entityData_.define(kDataIsActiveId, EntityDataSerializer::Boolean, false);
   entityData_.define(kDataIsTearingDownId, EntityDataSerializer::Boolean,

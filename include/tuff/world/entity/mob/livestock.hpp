@@ -100,6 +100,7 @@ public:
     (void)distSqr;
     return isChickenJockey_;
   }
+  int getBaseExperienceReward(World &world) const override;
   bool isFood(const ItemStack &stack) const override;
   std::shared_ptr<AgeableMob>
   getBreedOffspring(World &world, const AgeableMob &partner) override;

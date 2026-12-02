@@ -10,6 +10,11 @@ public:
   static constexpr std::uint8_t kDataValueId = 8;
 
   ExperienceOrb(World &world, Vec3 pos, int xpValue);
+  ExperienceOrb(World &world, Vec3 pos, Vec3 roughDirection, int xpValue);
+  static int getExperienceValue(int maxValue) noexcept;
+  static void award(World &world, Vec3 pos, int amount);
+  static void awardWithDirection(World &world, Vec3 pos, Vec3 roughDirection,
+                                 int amount);
   void tick(World &world) override;
   bool hurt(World &world, DamageKind kind, float damage) override;
   void playerTouch(World &world, ServerPlayer &player) override;

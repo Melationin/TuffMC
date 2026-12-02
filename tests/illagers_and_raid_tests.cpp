@@ -453,7 +453,8 @@ void testIllusionerAndRavager() {
   for (int i = 0; i < 15; ++i)
     world.tick();
   IAR_CHECK(rav2->roarTick() > 0);
-  IAR_CHECK(victim->health() == victimHpBefore - 6.0f);
+  // World difficulty is Hard (line 380): Ravager roar (6.0f MobAttack) scales 1.5x to 9.0f on ServerPlayer.
+  IAR_CHECK(victim->health() == victimHpBefore - 9.0f);
 
   // Ravager drops saddle on death.
   rav2->hurtServer(world, DamageSource::fromKind(DamageKind::PlayerAttack, victim.get(), victim.get()),

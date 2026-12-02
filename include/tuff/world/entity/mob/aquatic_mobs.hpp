@@ -287,6 +287,10 @@ public:
   void travel(World &world, Vec3 input) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
+  bool shouldDropExperience() const override { return true; }
+  int getBaseExperienceReward(World &world) const override {
+    return Mob::getBaseExperienceReward(world);
+  }
   void syncDataFields() override;
 
 protected:

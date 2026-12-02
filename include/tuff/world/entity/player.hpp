@@ -123,9 +123,12 @@ public:
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
   void hurtArmor(const DamageSource &source, float damage) override;
+  void hurtHelmet(const DamageSource &source, float damage) override;
   bool causeFallDamage(World &world, double distance, float damageMultiplier,
                        DamageKind kind) override;
   bool shouldDropLoot(const World &) const override { return false; }
+  bool isAlwaysExperienceDropper() const override { return true; }
+  int getBaseExperienceReward(World &world) const override;
   void die(World &world, const DamageSource &source) override;
   void stopSleeping(World &world) override;
   void stopSleeping() override;
