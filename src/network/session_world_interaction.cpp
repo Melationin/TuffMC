@@ -7,6 +7,7 @@
 #include "tuff/world/item/item_wire_codec.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/map_data.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 namespace tuff::net {
 
@@ -92,6 +93,52 @@ std::optional<ItemStack> Session::findOrConsumeArrow(bool consume) {
   return std::nullopt;
 }
 
+int Session::breakerEntityId() const noexcept {
+  return playerEntity_ ? playerEntity_->id : options_.playerId;
+}
+
+float Session::blockDestroyProgress(const BlockState &state,
+                                    const ItemStack &held) const {
+  const float hardness = state.block().metadata().hardness;
+  if (hardness < 0.0f)
+    return 0.0f;
+  if (hardness == 0.0f)
+    return 1.0f;
+  float speed = held.empty() ? 1.0f : held.destroySpeed(state);
+  if (speed > 1.0f) {
+    const int eff = held.enchantmentLevel("minecraft:efficiency");
+    if (eff > 0)
+      speed += static_cast<float>(eff * eff + 1);
+  }
+  if (playerEntity_ && playerEntity_->isEyeInWater() &&
+      EnchantmentHelper::getEnchantmentLevel(
+          *playerEntity_, "minecraft:aqua_affinity") <= 0) {
+    speed *= 0.2f;
+  }
+  if (playerEntity_ && !playerEntity_->onGround)
+    speed /= 5.0f;
+  // TODO(Batch1): Haste, Mining Fatigue, and BlockBreakSpeed attribute
+  // modifiers once those effects/attributes exist.
+  const int modifier = blockCanHarvestWithTool(state, held) ? 30 : 100;
+  return speed / hardness / static_cast<float>(modifier);
+}
+
+void Session::broadcastBlockDestruction(int breakerId, Pos pos, int progress) {
+  if (world_ && world_->observers().blockDestructionObserver)
+    world_->observers().blockDestructionObserver(breakerId, pos, progress);
+}
+
+void Session::clearBlockDestructionProgress() {
+  if (!isDestroyingBlock_) {
+    lastSentDestroyState_ = -1;
+    return;
+  }
+  const Pos oldPos = destroyPos_;
+  isDestroyingBlock_ = false;
+  lastSentDestroyState_ = -1;
+  broadcastBlockDestruction(breakerEntityId(), oldPos, -1);
+}
+
 void Session::playerAction(Reader &in) {
   const int action = in.varInt();
   const Pos p = in.position();
@@ -111,32 +158,6 @@ void Session::playerAction(Reader &in) {
       if (held.empty() && playerEntity_)
         held = playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
       return held;
-    };
-
-    auto destroyProgress = [&](const BlockState &state,
-                               const ItemStack &held) -> float {
-      const float hardness = state.block().metadata().hardness;
-      if (hardness < 0.0f)
-        return 0.0f;
-      if (hardness == 0.0f)
-        return 1.0f;
-      float speed = held.empty() ? 1.0f : held.destroySpeed(state);
-      if (speed > 1.0f) {
-        const int eff = held.enchantmentLevel("minecraft:efficiency");
-        if (eff > 0)
-          speed += static_cast<float>(eff * eff + 1);
-      }
-      if (playerEntity_ && playerEntity_->isEyeInWater() &&
-          EnchantmentHelper::getEnchantmentLevel(
-              *playerEntity_, "minecraft:aqua_affinity") <= 0) {
-        speed *= 0.2f;
-      }
-      if (playerEntity_ && !playerEntity_->onGround)
-        speed /= 5.0f;
-      // TODO(Batch1): Haste, Mining Fatigue, and BlockBreakSpeed attribute
-      // modifiers once those effects/attributes exist.
-      const int modifier = blockCanHarvestWithTool(state, held) ? 30 : 100;
-      return speed / hardness / static_cast<float>(modifier);
     };
 
     auto destroyBlockNow = [&](Pos targetPos, const BlockState &old) {
@@ -197,34 +218,45 @@ void Session::playerAction(Reader &in) {
       const auto old = world_->getBlock(p);
       if (action == 0) {
         if (creative) {
-          isDestroyingBlock_ = false;
+          clearBlockDestructionProgress();
           destroyBlockNow(p, old);
         } else {
           const float hardness = old.block().metadata().hardness;
           if (old.isAir() || hardness < 0.0f) {
-            isDestroyingBlock_ = false;
+            clearBlockDestructionProgress();
           } else {
-            const float progress = destroyProgress(old, currentHeld());
+            const float progress = blockDestroyProgress(old, currentHeld());
             if (progress >= 1.0f) {
-              isDestroyingBlock_ = false;
+              clearBlockDestructionProgress();
               destroyBlockNow(p, old);
             } else {
+              if (isDestroyingBlock_ && !(destroyPos_ == p))
+                broadcastBlockDestruction(breakerEntityId(), destroyPos_, -1);
               isDestroyingBlock_ = true;
               destroyPos_ = p;
               destroyStartTick_ = world_->gameTime();
+              const int stage = static_cast<int>(progress * 10.0f);
+              broadcastBlockDestruction(breakerEntityId(), p, stage);
+              lastSentDestroyState_ = stage;
             }
           }
         }
       } else if (action == 1) {
+        if (isDestroyingBlock_ && !(destroyPos_ == p))
+          broadcastBlockDestruction(breakerEntityId(), destroyPos_, -1);
         isDestroyingBlock_ = false;
+        lastSentDestroyState_ = -1;
+        broadcastBlockDestruction(breakerEntityId(), p, -1);
       } else if (action == 2 && survival && isDestroyingBlock_ &&
                  p == destroyPos_) {
         isDestroyingBlock_ = false;
+        lastSentDestroyState_ = -1;
+        broadcastBlockDestruction(breakerEntityId(), p, -1);
         const float hardness = old.block().metadata().hardness;
         if (!old.isAir() && hardness >= 0.0f) {
           const std::int64_t elapsed = std::max<std::int64_t>(
               0, world_->gameTime() - destroyStartTick_);
-          const float progress = destroyProgress(old, currentHeld());
+          const float progress = blockDestroyProgress(old, currentHeld());
           if (static_cast<float>(elapsed + 1) * progress >= 0.7f) {
             destroyBlockNow(p, old);
           }
@@ -318,6 +350,10 @@ void Session::useItemOn(Reader &in) {
   const auto tryItemUseOn = [&](Pos usePos) -> bool {
     if (held.empty() || !canInteract(usePos))
       return false;
+    if (playerEntity_ && playerEntity_->isItemOnCooldown(held)) {
+      itemUseFailed = true;
+      return false;
+    }
     ItemUseOnParams params;
     params.clickedPos = usePos;
     params.clickedFace = face;
@@ -545,6 +581,8 @@ void Session::useItemOn(Reader &in) {
               cont->setChanged(*world_);
             }
           }
+          if (playerEntity_)
+            applyItemUseCooldown(held, playerEntity_.get());
           if (!creativeMode) {
             ItemStack nextHeld = held;
             --nextHeld.count;
@@ -583,7 +621,7 @@ void Session::useItem(Reader &in) {
                     heldDef == &Items::MILK_BUCKET);
     if (isTimedConsumable) {
       const bool onCooldown =
-          playerEntity_ && playerEntity_->cooldowns.isOnCooldown(held.id());
+          playerEntity_ && playerEntity_->isItemOnCooldown(held);
       const bool creativeMode = !playerEntity_ || playerEntity_->creative;
       const bool needsFoodOrAlways =
           (heldDef == &Items::POTION || heldDef == &Items::MILK_BUCKET) ||

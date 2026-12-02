@@ -133,4 +133,7 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
                                    ServerPlayer *player,
                                    bool creative = false);
 
+/// 若物品堆叠带有 `use_cooldown` 组件或物品固有冷却时间，则按原版 26.1 `UseCooldown.apply` 施加冷却。
+void applyItemUseCooldown(const ItemStack &stack, ServerPlayer *player);
+
 } // namespace tuff

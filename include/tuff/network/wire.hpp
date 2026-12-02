@@ -142,6 +142,9 @@ Bytes encodeBlockEntityData(Pos pos, int typeId,
 // 若无需同步或未注册协议类型则返回 std::nullopt。
 std::optional<Bytes> encodeBlockEntityUpdatePacket(const BlockEntity &be,
                                                    const Registry &registry);
+// 编码 clientbound/minecraft:block_destruction 包体：VarInt(breakerEntityId) + BlockPos + u8(progress)。
+Bytes encodeBlockDestruction(std::int32_t breakerEntityId, Pos pos,
+                             std::uint8_t progress);
 // 26.1 世界级事件/音效/粒子协议包载荷编码器（严格对齐官方 Clientbound*Packet）。
 Bytes encodeLevelEventPayload(int type, Pos pos, int data, bool globalEvent);
 Bytes encodeLevelEventPayload(const LevelEventBroadcast &event,

@@ -649,6 +649,7 @@ public:
       world->observers().entityEventObserver = {};
       world->observers().hurtAnimationObserver = {};
       world->observers().entityAnimateObserver = {};
+      world->observers().blockDestructionObserver = {};
       world->observers().explosionObserver = {};
       world->observers().levelEventObserver = {};
       world->observers().soundObserver = {};
@@ -1626,12 +1627,32 @@ int runServer(int argc, char **argv) {
       targetWorld.observers().explosionObserver = [&, wp](Vec3 center, float radius,
                                               int blockCount) {
         assertMainThread("explosionObserver");
+        const auto &hitPlayers = wp->lastExplosionResult().hitPlayers;
         for (auto &c : connections)
           if (isConnectionActive(*c) && &c->session->world() == wp) {
-            c->session->explosion(center, radius, blockCount);
+            std::optional<Vec3> kb;
+            if (auto sp = c->session->playerEntity()) {
+              for (const auto &hp : hitPlayers) {
+                if (hp.entityId == sp->id) {
+                  kb = hp.knockback;
+                  break;
+                }
+              }
+            }
+            c->session->explosion(center, radius, blockCount, kb);
             flushIfBurst(c);
           }
       };
+      targetWorld.observers().blockDestructionObserver =
+          [&, wp](int breakerEntityId, Pos pos, int progress) {
+            assertMainThread("blockDestructionObserver");
+            for (auto &c : connections)
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->sendBlockDestruction(breakerEntityId, pos,
+                                                 progress);
+                flushIfBurst(c);
+              }
+          };
       targetWorld.observers().levelEventObserver =
           [&, wp](const LevelEventBroadcast &event) {
             assertMainThread("levelEventObserver");

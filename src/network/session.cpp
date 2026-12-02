@@ -145,6 +145,8 @@ ProtocolData::ProtocolData(const std::filesystem::path &directory)
   playClientbound.blockUpdate = packet("play", "clientbound", "block_update");
   playClientbound.sectionBlocksUpdate =
       packet("play", "clientbound", "section_blocks_update");
+  playClientbound.blockDestruction =
+      packet("play", "clientbound", "block_destruction");
   playClientbound.blockEvent = packet("play", "clientbound", "block_event");
   playClientbound.levelEvent = packet("play", "clientbound", "level_event");
   playClientbound.sound = packet("play", "clientbound", "sound");
@@ -361,6 +363,7 @@ void Session::detachFromWorld() {
   if (worldDetached_ || detachingFromWorld_)
     return;
   detachingFromWorld_ = true;
+  clearBlockDestructionProgress();
   detachPlayerEntity();
   closeOpenContainer(false);
   for (auto &[_, token] : chunkGenerations_) {
@@ -782,6 +785,7 @@ void Session::resetDimensionViewState() {
   sentChunkSkyLight_.clear();
   chunkCenter_.reset();
   cancelActiveUse();
+  clearBlockDestructionProgress();
   bundleSelectedItems_.clear();
   lastSelfDataRevision_ = 0;
   hasSentHealth_ = false;
@@ -1182,6 +1186,23 @@ bool Session::canInteract(Pos p) const {
   const auto dz = std::max({double(p.z) - eye.z, eye.z - (p.z + 1.0), 0.0});
   return dx * dx + dy * dy + dz * dz <
          36; // base 4.5 + creative .5 + server margin 1
+}
+
+bool Session::isWithinBlockInteractionRange(Pos pos, double buffer) const {
+  const Vec3 eye =
+      (playerEntity_ && !playerEntity_->isRemoved())
+          ? playerEntity_->eyePosition()
+          : (position_ + Vec3{0.0, sneaking_ ? 1.27 : 1.62, 0.0});
+  // 26.1 Player.blockInteractionRange() defaults to 4.5 (Attributes.BLOCK_INTERACTION_RANGE).
+  // TODO: read Attributes.BLOCK_INTERACTION_RANGE once registered in AttributeId.
+  const double maxRange = 4.5 + buffer;
+  const double dx =
+      std::max({double(pos.x) - eye.x, eye.x - (pos.x + 1.0), 0.0});
+  const double dy =
+      std::max({double(pos.y) - eye.y, eye.y - (pos.y + 1.0), 0.0});
+  const double dz =
+      std::max({double(pos.z) - eye.z, eye.z - (pos.z + 1.0), 0.0});
+  return dx * dx + dy * dy + dz * dz < maxRange * maxRange;
 }
 
 void Session::playerInteract(Reader &in) {
@@ -1929,6 +1950,8 @@ void Session::tryPickItem(const ItemStack &wanted) {
 void Session::setGameMode(int mode) {
   if (mode < 0 || mode > 3)
     return;
+  if (mode != 0)
+    clearBlockDestructionProgress();
   gameMode_ = mode;
   if (playerEntity_) {
     playerEntity_->creative = (mode == 1);
@@ -2255,6 +2278,31 @@ void Session::tick() {
         sendSetHealth();
       }
       syncSelfEntityData();
+    }
+    if (isDestroyingBlock_) {
+      if (!world_->isLoaded(destroyPos_)) {
+        clearBlockDestructionProgress();
+      } else {
+        const BlockState blockState = world_->getBlock(destroyPos_);
+        if (blockState.isAir() ||
+            blockState.block().metadata().hardness < 0.0f) {
+          clearBlockDestructionProgress();
+        } else {
+          ItemStack held = inventory_[selectedSlot_];
+          if (held.empty() && playerEntity_)
+            held = playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
+          const std::int64_t ticksSpent = std::max<std::int64_t>(
+              0, world_->gameTime() - destroyStartTick_);
+          const float destroyProgress =
+              blockDestroyProgress(blockState, held) *
+              static_cast<float>(ticksSpent + 1);
+          const int state = static_cast<int>(destroyProgress * 10.0f);
+          if (state != lastSentDestroyState_) {
+            broadcastBlockDestruction(breakerEntityId(), destroyPos_, state);
+            lastSentDestroyState_ = state;
+          }
+        }
+      }
     }
     refreshChunkView();
     syncOpenContainer();

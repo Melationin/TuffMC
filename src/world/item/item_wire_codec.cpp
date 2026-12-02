@@ -2,6 +2,7 @@
 #include "tuff/world/item/potion.hpp"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -311,6 +312,37 @@ void encodeRepairCostWire(const Registry &, const ItemComponentData &c,
 void decodeRepairCostWire(Reader &cr, const Registry &, ItemComponentData &out,
                           bool &, int) {
   out.repairCost = std::max(0, cr.varInt());
+}
+
+// ---- 26: use_cooldown ------------------------------------------------------
+void encodeUseCooldownWire(const Registry &, const ItemComponentData &c,
+                           std::vector<std::pair<int, Writer>> &out) {
+  if (!c.useCooldown || c.useCooldown->seconds <= 0.0f)
+    return;
+  Writer w;
+  w.f32(c.useCooldown->seconds);
+  const bool hasGroup =
+      c.useCooldown->cooldownGroup && !c.useCooldown->cooldownGroup->empty();
+  w.bool_(hasGroup);
+  if (hasGroup)
+    w.string(*c.useCooldown->cooldownGroup);
+  out.emplace_back(26, std::move(w));
+}
+void decodeUseCooldownWire(Reader &cr, const Registry &, ItemComponentData &out,
+                           bool &hasUnsupported, int) {
+  const float sec = cr.f32();
+  if (!std::isfinite(sec) || sec <= 0.0f) {
+    hasUnsupported = true;
+    return;
+  }
+  UseCooldownData cd;
+  cd.seconds = sec;
+  if (cr.bool_()) {
+    std::string group = cr.string();
+    if (!group.empty())
+      cd.cooldownGroup = std::move(group);
+  }
+  out.useCooldown = std::move(cd);
 }
 
 void encodeStoredEnchantmentsWire(const Registry &registry,
@@ -868,8 +900,8 @@ void decodeBlockStateWire(Reader &cr, const Registry &, ItemComponentData &out,
   }
 }
 
-/// 22 个受支持组件的 Wire 描述表（按协议 775 数值 ID 升序）。
-constexpr std::array<ComponentWireCodecEntry, 22> kComponentWireTable{{
+/// 23 个受支持组件的 Wire 描述表（按协议 775 数值 ID 升序）。
+constexpr std::array<ComponentWireCodecEntry, 23> kComponentWireTable{{
     {1, encodeMaxStackSizeWire, decodeMaxStackSizeWire},
     {2, encodeMaxDamageWire, decodeMaxDamageWire},
     {3, encodeDamageWire, decodeDamageWire},
@@ -878,6 +910,7 @@ constexpr std::array<ComponentWireCodecEntry, 22> kComponentWireTable{{
     {9, encodeItemNameWire, decodeItemNameWire},
     {13, encodeEnchantmentsWire, decodeEnchantmentsWire},
     {19, encodeRepairCostWire, decodeRepairCostWire},
+    {26, encodeUseCooldownWire, decodeUseCooldownWire},
     {42, encodeStoredEnchantmentsWire, decodeStoredEnchantmentsWire},
     {44, encodeDyedColorWire, decodeDyedColorWire},
     {46, encodeMapIdWire, decodeMapIdWire},

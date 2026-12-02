@@ -37,9 +37,12 @@ struct PlayerFoodData {
 class ItemCooldowns {
 public:
   void tick();
+  static std::string cooldownGroupFor(const ItemStack &stack);
   bool isOnCooldown(std::string_view itemId) const;
+  bool isOnCooldown(const ItemStack &stack) const;
   int remainingTicks(std::string_view itemId) const;
   void addCooldown(std::string itemId, int ticks);
+  void addCooldown(const ItemStack &stack, int ticks);
   void removeCooldown(std::string_view itemId);
   std::function<void(std::string_view itemId, int ticks)> onCooldownChanged;
 
@@ -189,6 +192,9 @@ public:
   int takeXpDelay = 0;
   PlayerFoodData foodData;
   ItemCooldowns cooldowns;
+  bool isItemOnCooldown(const ItemStack &stack) const {
+    return cooldowns.isOnCooldown(stack);
+  }
   WardenSpawnTracker wardenSpawnTracker;
   std::optional<int> fishingHookId;
   /// 物品拾取回调钩子：之所以通过回调解耦，是因为实体核心库不直接持有协议玩家背包，由服务端会话层注入并返还实际收进背包的物品数量。

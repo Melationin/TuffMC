@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -692,8 +693,38 @@ void decodeFireworksNbt(const nbt::Tag &val, ItemComponentData &out) {
   out.fireworks = std::move(fw);
 }
 
-/// 26.1 DataComponent -> NBT 键描述表（22 项）。顺序即写盘顺序，新组件一律追加到表尾。
-constexpr std::array<ComponentNbtCodecEntry, 22> kComponentNbtTable{{
+void encodeUseCooldownNbt(const ItemComponentData &c, nbt::Tag &compOut) {
+  if (!c.useCooldown || c.useCooldown->seconds <= 0.0f)
+    return;
+  nbt::Tag tag = nbt_util::compoundTag();
+  nbt_util::putTag(tag, "seconds", nbt::Tag::makeFloat(c.useCooldown->seconds));
+  if (c.useCooldown->cooldownGroup && !c.useCooldown->cooldownGroup->empty()) {
+    nbt_util::putTag(tag, "cooldown_group",
+                     nbt_util::strTag(*c.useCooldown->cooldownGroup));
+  }
+  nbt_util::putTag(compOut, "minecraft:use_cooldown", std::move(tag));
+}
+void decodeUseCooldownNbt(const nbt::Tag &val, ItemComponentData &out) {
+  if (!val.isCompound())
+    return;
+  const nbt::Tag *secTag = nbt_util::getField(val, "seconds");
+  if (!secTag || !secTag->isNumeric())
+    return;
+  const double sec = secTag->isInteger() ? static_cast<double>(secTag->asNumber())
+                                         : secTag->asReal();
+  if (!std::isfinite(sec) || sec <= 0.0)
+    return;
+  UseCooldownData cd;
+  cd.seconds = static_cast<float>(sec);
+  if (auto group = nbt_util::getString(val, "cooldown_group");
+      group && !group->empty()) {
+    cd.cooldownGroup = canonicalId(*group);
+  }
+  out.useCooldown = std::move(cd);
+}
+
+/// 26.1 DataComponent -> NBT 键描述表（23 项）。顺序即写盘顺序，新组件一律追加到表尾。
+constexpr std::array<ComponentNbtCodecEntry, 23> kComponentNbtTable{{
     {"minecraft:max_stack_size", encodeMaxStackSizeNbt, acceptsNumericTag, decodeMaxStackSizeNbt},
     {"minecraft:max_damage", encodeMaxDamageNbt, acceptsNumericTag, decodeMaxDamageNbt},
     {"minecraft:damage", encodeDamageNbt, acceptsNumericTag, decodeDamageNbt},
@@ -724,6 +755,7 @@ constexpr std::array<ComponentNbtCodecEntry, 22> kComponentNbtTable{{
     {"minecraft:firework_explosion", encodeFireworkExplosionNbt, acceptsCompoundTag,
      decodeFireworkExplosionNbt},
     {"minecraft:fireworks", encodeFireworksNbt, acceptsCompoundTag, decodeFireworksNbt},
+    {"minecraft:use_cooldown", encodeUseCooldownNbt, acceptsCompoundTag, decodeUseCooldownNbt},
 }};
 
 /// 按 `components` 复合标签中的单个组件分发到描述表；未建模的组件原样保留到

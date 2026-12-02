@@ -88,8 +88,36 @@ void ItemCooldowns::tick() {
   }
 }
 
+std::string ItemCooldowns::cooldownGroupFor(const ItemStack &stack) {
+  if (stack.empty())
+    return {};
+  if (stack.components) {
+    if (stack.components->useCooldown &&
+        stack.components->useCooldown->cooldownGroup &&
+        !stack.components->useCooldown->cooldownGroup->empty()) {
+      return *stack.components->useCooldown->cooldownGroup;
+    }
+    if (auto it = stack.components->extraComponents.find("minecraft:use_cooldown");
+        it != stack.components->extraComponents.end() && it->second.isCompound()) {
+      if (auto grp = nbt_util::getString(it->second, "cooldown_group");
+          grp && !grp->empty()) {
+        if (grp->find(':') != std::string_view::npos)
+          return std::string(*grp);
+        return std::string("minecraft:") + std::string(*grp);
+      }
+    }
+  }
+  return std::string(stack.id());
+}
+
 bool ItemCooldowns::isOnCooldown(std::string_view itemId) const {
   return remainingTicks(itemId) > 0;
+}
+
+bool ItemCooldowns::isOnCooldown(const ItemStack &stack) const {
+  if (stack.empty())
+    return false;
+  return isOnCooldown(cooldownGroupFor(stack));
 }
 
 int ItemCooldowns::remainingTicks(std::string_view itemId) const {
@@ -106,6 +134,12 @@ void ItemCooldowns::addCooldown(std::string itemId, int ticks) {
       endTicks_.insert_or_assign(std::move(itemId), tickCount_ + ticks);
   if (onCooldownChanged)
     onCooldownChanged(it->first, ticks);
+}
+
+void ItemCooldowns::addCooldown(const ItemStack &stack, int ticks) {
+  if (stack.empty() || ticks <= 0)
+    return;
+  addCooldown(cooldownGroupFor(stack), ticks);
 }
 
 void ItemCooldowns::removeCooldown(std::string_view itemId) {

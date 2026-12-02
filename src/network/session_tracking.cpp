@@ -237,6 +237,19 @@ void Session::blockEntityUpdated(const BlockEntity &be) {
   packet(data_.playClientbound.blockEntityData, std::move(out));
 }
 void Session::explosion(Vec3 center, float radius, int blockCount) {
+  std::optional<Vec3> knockback;
+  if (world_ && playerEntity_) {
+    for (const auto &hp : world_->lastExplosionResult().hitPlayers) {
+      if (hp.entityId == playerEntity_->id) {
+        knockback = hp.knockback;
+        break;
+      }
+    }
+  }
+  explosion(center, radius, blockCount, knockback);
+}
+void Session::explosion(Vec3 center, float radius, int blockCount,
+                        std::optional<Vec3> playerKnockback) {
   if (phase_ != Phase::Play || (position_ - center).lengthSqr() >= 64.0 * 64.0)
     return;
   const auto &ids = data_.explosionEffectIds;
@@ -249,9 +262,12 @@ void Session::explosion(Vec3 center, float radius, int blockCount) {
   out.f64(center.z);
   out.f32(radius);
   out.i32(blockCount);
-  // TODO: protocol players are not simulated entities and have no server-side
-  // explosion knockback yet.
-  out.bool_(false);
+  out.bool_(playerKnockback.has_value());
+  if (playerKnockback) {
+    out.f64(playerKnockback->x);
+    out.f64(playerKnockback->y);
+    out.f64(playerKnockback->z);
+  }
   out.varInt(effectId(radius < 2.0f ? "explosion" : "explosion_emitter"));
   out.varInt(effectId("sound") + 1); // Registry holder, 0 reserved for inline.
   out.varInt(2);
@@ -265,6 +281,21 @@ void Session::explosion(Vec3 center, float radius, int blockCount) {
   out.f32(1.0f);
   out.varInt(1);
   packet(data_.playClientbound.explode, std::move(out));
+}
+void Session::sendBlockDestruction(int breakerEntityId, Pos pos, int progress) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  if (breakerEntityId == this->breakerEntityId())
+    return;
+  const double xd = static_cast<double>(pos.x) - position_.x;
+  const double yd = static_cast<double>(pos.y) - position_.y;
+  const double zd = static_cast<double>(pos.z) - position_.z;
+  if (xd * xd + yd * yd + zd * zd >= 32.0 * 32.0)
+    return;
+  Writer out;
+  out.data = encodeBlockDestruction(breakerEntityId, pos,
+                                    static_cast<std::uint8_t>(progress));
+  packet(data_.playClientbound.blockDestruction, std::move(out));
 }
 void Session::fallingBlockLanded(int entityId, Pos pos, const BlockState &) {
   // FallingBlockEntity.sendToTrackingPlayers precedes discard. Ordinary chunk

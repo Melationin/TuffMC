@@ -26,6 +26,7 @@ struct ProtocolData {
   struct PlayPacketIds {
     int blockUpdate = -1;
     int sectionBlocksUpdate = -1;
+    int blockDestruction = -1;
     int blockEvent = -1;
     int levelEvent = -1;
     int sound = -1;
@@ -192,6 +193,9 @@ public:
   void sendBlockEntityData(Pos pos, int typeId, const Bytes &networkNbt);
   void blockEntityUpdated(const BlockEntity &be);
   void explosion(Vec3 center, float radius, int blockCount);
+  void explosion(Vec3 center, float radius, int blockCount,
+                 std::optional<Vec3> playerKnockback);
+  void sendBlockDestruction(int breakerEntityId, Pos pos, int progress);
   void fallingBlockLanded(int entityId, Pos, const BlockState &);
   // 光照工作线程向主线程投递的快照发布回调：首次发送区块会等待协议就绪的光照快照；
   // 后续更新则在本回调返回后由不可变快照异步编码，不阻塞主线程。
@@ -337,6 +341,12 @@ private:
   bool hasChunk(Pos) const;
   void positionPacket(Writer &, Vec3 pos, Vec3 motion, float yaw, float pitch);
   bool canInteract(Pos) const;
+  bool isWithinBlockInteractionRange(Pos pos, double buffer) const;
+  int breakerEntityId() const noexcept;
+  float blockDestroyProgress(const BlockState &state,
+                             const ItemStack &held) const;
+  void broadcastBlockDestruction(int breakerEntityId, Pos pos, int progress);
+  void clearBlockDestructionProgress();
   void useItemOn(Reader &);
   void useItem(Reader &);
   void playerInteract(Reader &);
@@ -412,7 +422,8 @@ private:
   void handleMenuThrowClick(MenuClickContext &ctx, int slotNum, int buttonNum);
   void handleMenuQuickCraftClick(MenuClickContext &ctx, int slotNum,
                                  int buttonNum);
-  void handleMenuPickupAllClick(MenuClickContext &ctx);
+  void handleMenuPickupAllClick(MenuClickContext &ctx, int slotNum,
+                                int buttonNum);
   void assertWorldThread(const char *context) const noexcept;
   void detachPlayerEntity();
   void runCommand(std::string_view line);
@@ -514,6 +525,7 @@ private:
   bool isDestroyingBlock_ = false;
   Pos destroyPos_{};
   std::int64_t destroyStartTick_ = 0;
+  int lastSentDestroyState_ = -1;
   phmap::flat_hash_map<int, TrackedEntity> trackedEntities_;
   std::vector<Entity *> entityScanScratch_;
   std::vector<int> removedEntityIdsScratch_;

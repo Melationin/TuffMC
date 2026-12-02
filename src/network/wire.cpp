@@ -916,6 +916,15 @@ void writeSoundEventHolder(Writer &out, std::string_view soundId,
 }
 } // namespace
 
+Bytes encodeBlockDestruction(std::int32_t breakerEntityId, Pos pos,
+                             std::uint8_t progress) {
+  Writer out;
+  out.varInt(breakerEntityId);
+  out.position(pos);
+  out.u8(progress);
+  return std::move(out.data);
+}
+
 Bytes encodeLevelEventPayload(int type, Pos pos, int data, bool globalEvent) {
   Writer out;
   out.i32(type);

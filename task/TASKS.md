@@ -575,3 +575,40 @@
   - `cmake --build build --parallel 8`：0 错误、0 新增告警；`tuff_core` 防火墙干净。
   - `ctest --test-dir build --output-on-failure -j8`：**110/110 全部通过**（含新增 `sponge_turtle_misc` 套件）。
 - 明确没做：未运行真实 26.1 JVM 服务端差分验证；`NetherPortalBlock` 表现层客户端粒子按既有边界保留。
+
+---
+
+### 2026-12-02 — 原版 26.1 行为差异审查全部 26 项确认缺陷修复（5×P1 + 13×P2 + 8×P3，分 4 阶段）
+
+- 范围（依据 `TuffMC-原版行为差异审查.md` 与上一级只读 26.1 Java 源码分 4 阶段落地并逐阶段回归）：
+  1. **阶段 A（战斗、死亡与实体 NBT，7 项，提交 `7807a7b`）**：
+     - 3.1【P1】：`DamageScaling` + `DamageSource::scalesWithDifficulty()` 与 `ServerPlayer::hurtServer` 难度伤害缩放（和平归零、简单 `min(d/2+1, d)`、普通不变、困难 `1.5x`）。
+     - 3.2【P1】：`LivingEntity::dropExperience` + `ExperienceOrb::award` 拆球与全谱系 `getBaseExperienceReward()`，以及 `Mob::dropCustomDeathLoot` 8 装备槽掉落（抢夺、耐久与消失诅咒、`mobDrops` 门控）。
+     - 3.3【P1】& 3.25【P3】：扩展 `LivingEntity`/`Mob` 标准原版 NBT 读写与 `extraNbt` 无损保留，消除正常原版 Mob 存档的受管区块 `InstallRejected`；停止写出/恢复 `NoActionTime`（兼容忽略旧标签）。
+     - 3.13【P2】：玩家死亡掉落改为 `eyeY - 0.3` 散布、`pickupDelay = 40`、`ExperienceOrb::award` 拆球。
+     - 3.14【P2】：`LivingEntity::die` 补齐 `stopUsingItem()`、`broadcastEntityEvent(*this, 3)` 与 `setPose(Pose::Dying)`。
+     - 3.20【P3】：实现 `ServerPlayer::hurtHelmet` + `LivingEntity::doHurtEquipment`（`DAMAGES_HELMET` 来源消耗头盔耐久 `max(1, int(damage/4))`）。
+  2. **阶段 B（红石、天气、局部难度与世界生成随机流，7 项，提交 `eee4f0d`）**：
+     - 3.22【P1】：打通 `TripWireHookBlock` / `TripWireBlock` 完整放置/移除/形状更新生命周期接线至 `tripWireHookCalculateState`。
+     - 3.23【P2】：通用 `World::setBlock`（`flags & 1`）按 `hasAnalogOutputSignal()` 调用 `updateNeighbourForOutputSignal`，并补齐唱片机/雕纹书架/饰纹陶罐/铜傀儡雕像移除通知。
+     - 3.10【P2】：积雪层加厚调用 `pushEntitiesUp` 顶升相交实体。
+     - 3.11【P2】：实现区块 `inhabitedTime` 持久化与刷怪循环累计，以及自然雷暴 `findLightningTargetAround` + `tickThunderAtChunk`（避雷针 POI 导向、骷髅马陷阱与闪电生成）。
+     - 3.12【P2】：实现 26.1 `DifficultyInstance::calculateDifficulty`、`getSpecialMultiplier`、`moonPhase`/`moonBrightness` 与 `World::currentDifficultyAt(pos)`。
+     - 3.21【P2】：受管世界降水抽样门控对齐至 `entityTickPositionReady`（level 31）。
+     - 3.26【P3】：`spawnMobsForChunkGeneration` 移除循环前额外 `random.nextLong()` 消费。
+  3. **阶段 C（游戏规则、爆炸、`/seed` 与冻结范围，7 项，提交 `db88eb6`）**：
+     - 3.7【P2】& 3.17【P3】：`/gamerule` 与 `game_rules.dat` 扩展至 34 条规则（含 `mob_griefing`、`max_entity_cramming`、`spread_vines`、`fire_spread_radius_around_player`、`raids`、`entity_drops`、`pvp`、`natural_health_regeneration`、`mob_explosion_drop_decay`、`tnt_explosion_drop_decay`、`fall_damage`、`fire_damage`、`drowning_damage`、`freeze_damage`、`spawn_wardens`），并接入下落方块/船/矿车/悬挂实体掉落、PvP、自然回血、爆炸破坏与掉落衰减、监守者生成等。
+     - 3.6【P2】：专用服务端 `/seed` 默认权限对齐为等级 2（`LEVEL_GAMEMASTERS`）。
+     - 3.8【P2】：风弹对创造飞行玩家施加 0 冲量，普通爆炸保持原有推力，同时记录 `ExplosionResult::hitPlayers`（排除创造飞行与旁观者）。
+     - 3.15【P3】& 3.16【P3】：爆炸掉落堆叠对齐 `ItemEntity.areMergable` / 上限 16；爆炸方块列表先经 Fisher-Yates `Util.shuffle(toBlow, random)` 再执行命中与生火。
+     - 3.24【P2】：冻结时 `World::tick(false)` 仍推进玩家及搭载玩家的实体（`Entity::countPlayerPassengers()`）。
+  4. **阶段 D（容器菜单、网络协议与冷却，5 项，本提交）**：
+     - 3.4【P1】：方块容器菜单接入原版眼点到方块 AABB 距离判定（`isWithinBlockInteractionRange(pos, 4.0)`，含双箱双半格检测）并在菜单同步与点击时自动关闭超距容器。
+     - 3.5【P2】：修正 `handleMenuPickupAllClick` 前置条件（光标非空且点击槽为空或不可拾取）、`buttonNum` 升/降序两遍扫描与 `canTakeItemForPickAll` 过滤。
+     - 3.9【P2】：`ClientboundExplodePacket` 按受击玩家写入各自可选击退向量（未命中或创造飞行/旁观者为空）。
+     - 3.18【P3】：接入 `minecraft:block_destruction`（协议 775 ID 5）编码与 32 格内他玩家广播（0..9 进度及中止/完成/断连发 `-1` 清除）。
+     - 3.19【P3】：补齐 `UseCooldownData`（`minecraft:use_cooldown` NBT + 线协议 ID 26）与 `ItemCooldowns`，在 `Item::useOn` 与 `Session::tryItemUseOn` 强制校验冷却。
+- 构建与验证：
+  - `cmake --build build --parallel 8`：0 错误、改动文件 0 新增告警；`tuff_core` 防火墙干净。
+  - `ctest --test-dir build --output-on-failure -j8`：**114/114 全部通过**（含新增 `vanilla_parity_stage_a` / `b` / `c` / `d` 四套回归测试）。
+- 明确没做：审查报告第 4 节标记为「尚需运行验证的候选（C2–C6）」按审查口径未直接修改；未运行真实 26.1 JVM 服务端逐刻差分。

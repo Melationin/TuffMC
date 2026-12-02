@@ -130,7 +130,7 @@ bool ItemComponentData::operator==(const ItemComponentData &other) const {
       instrumentId != other.instrumentId ||
       lodestoneTracker != other.lodestoneTracker ||
       fireworkExplosion != other.fireworkExplosion ||
-      fireworks != other.fireworks ||
+      fireworks != other.fireworks || useCooldown != other.useCooldown ||
       extraComponents.size() != other.extraComponents.size())
     return false;
   for (const auto &[k, v] : extraComponents) {
@@ -519,6 +519,24 @@ ItemStack withItemFireworks(ItemStack stack, FireworksData fireworks) {
     return stack;
   auto data = cloneOrCreateComponents(stack);
   data->fireworks = std::move(fireworks);
+  stack.components = data->empty() ? nullptr : std::move(data);
+  return stack;
+}
+
+ItemStack withItemUseCooldown(ItemStack stack, float seconds,
+                              std::optional<std::string> cooldownGroup) {
+  if (stack.empty())
+    return stack;
+  auto data = cloneOrCreateComponents(stack);
+  if (seconds <= 0.0f) {
+    data->useCooldown.reset();
+  } else {
+    UseCooldownData cd;
+    cd.seconds = seconds;
+    if (cooldownGroup && !cooldownGroup->empty())
+      cd.cooldownGroup = canonicalId(*cooldownGroup);
+    data->useCooldown = std::move(cd);
+  }
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }

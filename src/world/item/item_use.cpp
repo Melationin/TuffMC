@@ -423,13 +423,8 @@ bool growCrop(World &world, Pos pos) {
   return true;
 }
 
-void applyUseCooldown(const Item &item, ServerPlayer *player) {
-  if (player && item.useCooldownSeconds() > 0.0f) {
-    const int ticks =
-        std::max(1, static_cast<int>(
-                        std::lround(item.useCooldownSeconds() * 20.0f)));
-    player->cooldowns.addCooldown(item.name(), ticks);
-  }
+void applyUseCooldown(const ItemStack &stack, ServerPlayer *player) {
+  applyItemUseCooldown(stack, player);
 }
 
 bool placeMinecartEntityOnRail(World &world, Pos railPos,
@@ -870,7 +865,7 @@ ItemUseResult placeOnWaterBlockUse(World &world, const Item &item,
 }
 
 template <typename ProjT, float Power = 1.5f>
-ItemUseResult throwableUse(World &world, const Item &item, ItemStack &stack,
+ItemUseResult throwableUse(World &world, const Item &, ItemStack &stack,
                            const ItemUseParams &params) {
   auto proj = std::make_shared<ProjT>();
   if constexpr (std::is_base_of_v<ThrowableItemProjectile, ProjT>)
@@ -881,7 +876,7 @@ ItemUseResult throwableUse(World &world, const Item &item, ItemStack &stack,
   proj->setPos(params.eyePos);
   proj->shootFromRotation(world, params.pitch, params.yaw, 0.0f, Power, 1.0f);
   world.addEntity(std::move(proj));
-  applyUseCooldown(item, params.player);
+  applyUseCooldown(stack, params.player);
   shrinkOne(stack, params.creative);
   ItemUseResult result;
   result.outcome = InteractionOutcome::Success;
@@ -2018,16 +2013,65 @@ std::optional<std::uint8_t> dyeColorIdFromItemName(std::string_view itemId) {
   return std::nullopt;
 }
 
+void applyItemUseCooldown(const ItemStack &stack, ServerPlayer *player) {
+  if (!player || stack.empty())
+    return;
+  if (stack.components) {
+    if (stack.components->useCooldown) {
+      const float sec = stack.components->useCooldown->seconds;
+      const int ticks = static_cast<int>(sec * 20.0f);
+      if (ticks > 0)
+        player->cooldowns.addCooldown(stack, ticks);
+      return;
+    }
+    if (auto it = stack.components->extraComponents.find("minecraft:use_cooldown");
+        it != stack.components->extraComponents.end() && it->second.isCompound()) {
+      if (const nbt::Tag *secTag = nbt_util::getField(it->second, "seconds");
+          secTag && secTag->isNumeric()) {
+        const double sec = secTag->isInteger()
+                               ? static_cast<double>(secTag->asNumber())
+                               : secTag->asReal();
+        const int ticks = static_cast<int>(sec * 20.0);
+        if (ticks > 0)
+          player->cooldowns.addCooldown(stack, ticks);
+      }
+      return;
+    }
+  }
+  if (const Item *item = stack.item();
+      item && item->useCooldownSeconds() > 0.0f) {
+    const int ticks =
+        std::max(1, static_cast<int>(
+                        std::lround(item->useCooldownSeconds() * 20.0f)));
+    player->cooldowns.addCooldown(stack, ticks);
+  }
+}
+
 ItemUseResult Item::useOn(World &world, ItemStack &stack,
                           const ItemUseOnParams &params) const {
+  if (params.player && params.player->isItemOnCooldown(stack)) {
+    ItemUseResult result;
+    result.outcome = InteractionOutcome::Fail;
+    return result;
+  }
   if (!behaviours_.useOn)
     return {};
-  return behaviours_.useOn(world, *this, stack, params);
+  const bool hasCooldown =
+      params.player &&
+      ((stack.components &&
+        (stack.components->useCooldown.has_value() ||
+         stack.components->extraComponents.contains("minecraft:use_cooldown"))) ||
+       meta_.useCooldownSeconds > 0.0f);
+  const ItemStack stackBeforeUse = hasCooldown ? stack : ItemStack{};
+  ItemUseResult result = behaviours_.useOn(world, *this, stack, params);
+  if (result.consumesAction() && params.player && hasCooldown)
+    applyItemUseCooldown(stackBeforeUse, params.player);
+  return result;
 }
 
 ItemUseResult Item::use(World &world, ItemStack &stack,
                         const ItemUseParams &params) const {
-  if (params.player && params.player->cooldowns.isOnCooldown(name_)) {
+  if (params.player && params.player->isItemOnCooldown(stack)) {
     ItemUseResult result;
     result.outcome = InteractionOutcome::Fail;
     return result;
@@ -2081,7 +2125,7 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
                                    ServerPlayer *player, bool creative) {
   if (stack.empty())
     return InteractionOutcome::Pass;
-  if (player && player->cooldowns.isOnCooldown(stack.id()))
+  if (player && player->isItemOnCooldown(stack))
     return InteractionOutcome::Fail;
   const Item *item = stack.item();
   if (!item)
@@ -2151,7 +2195,7 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
                           player);
       }
     }
-    applyUseCooldown(*item, player);
+    applyUseCooldown(stack, player);
     const GameEventId foodEvent =
         (item == &Items::MILK_BUCKET || item == &Items::HONEY_BOTTLE ||
          item == &Items::OMINOUS_BOTTLE)

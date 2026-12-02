@@ -313,7 +313,8 @@ void Session::syncOpenContainer() {
     }
     return;
   }
-  if (!world_->isLoaded(openContainer_->pos) || !hasChunk(openContainer_->pos)) {
+  if (!world_->isLoaded(openContainer_->pos) || !hasChunk(openContainer_->pos) ||
+      !isWithinBlockInteractionRange(openContainer_->pos, 4.0)) {
     closeOpenContainer(true);
     return;
   }
@@ -335,7 +336,9 @@ void Session::syncOpenContainer() {
   }
   const ResolvedContainerView view =
       resolveContainerView(*world_, openContainer_->pos, false);
-  if (!view.valid() || view.size() != openContainer_->slotCount) {
+  if (!view.valid() || view.size() != openContainer_->slotCount ||
+      !isWithinBlockInteractionRange(view.first->pos, 4.0) ||
+      (view.second && !isWithinBlockInteractionRange(view.second->pos, 4.0))) {
     closeOpenContainer(true);
     return;
   }
@@ -844,17 +847,31 @@ void Session::handleMenuQuickCraftClick(MenuClickContext &ctx, int slotNum,
   }
 }
 
-void Session::handleMenuPickupAllClick(MenuClickContext &ctx) {
-  if (carriedItem_.empty())
+void Session::handleMenuPickupAllClick(MenuClickContext &ctx, int slotNum,
+                                       int buttonNum) {
+  if (carriedItem_.empty() || slotNum < 0 || slotNum >= ctx.totalSlots)
     return;
+  // AbstractContainerMenu.java:545: only collect when clicked slot is empty or
+  // cannot be picked up (!slot.hasItem() || !slot.mayPickup(player)).
+  const ItemStack clicked = getMenuSlot(ctx, slotNum);
+  if (!clicked.empty() && canTakeFromMenuSlot(ctx, slotNum))
+    return;
+  auto canTakeItemForPickAll = [&](int s) -> bool {
+    if (ctx.isMerchantMenu)
+      return false;
+    if ((ctx.isPlayerInv || ctx.isCraftingMenu) && s == 0)
+      return false;
+    return true;
+  };
+  const int start = (buttonNum == 0) ? 0 : (ctx.totalSlots - 1);
+  const int step = (buttonNum == 0) ? 1 : -1;
   for (int pass = 0; pass < 2; ++pass) {
-    for (int s = 0;
-         s < ctx.totalSlots && carriedItem_.count < carriedItem_.maxStackSize();
-         ++s) {
-      if ((ctx.isPlayerInv && s == 0) || (ctx.isCraftingMenu && s == 0) ||
-          (ctx.isMerchantMenu && s == 2) || !canTakeFromMenuSlot(ctx, s)) {
+    for (int s = start;
+         s >= 0 && s < ctx.totalSlots &&
+         carriedItem_.count < carriedItem_.maxStackSize();
+         s += step) {
+      if (!canTakeFromMenuSlot(ctx, s) || !canTakeItemForPickAll(s))
         continue;
-      }
       ItemStack cur = getMenuSlot(ctx, s);
       if (cur.empty() || !cur.isSameItemSameComponents(carriedItem_))
         continue;
@@ -899,12 +916,15 @@ void Session::containerClick(Reader &in) {
     if (ctx.isMerchantMenu) {
       AbstractVillager *merchant = findOpenMerchant();
       if (!merchant || !merchant->isAlive() || !playerEntity_ ||
-          merchant->getTradingPlayer().get() != playerEntity_.get()) {
+          merchant->getTradingPlayer().get() != playerEntity_.get() ||
+          (merchant->position - playerEntity_->position).lengthSqr() > 64.0) {
         closeOpenContainer(true);
         return;
       }
       ctx.externalCount = 3;
-    } else if (!world_->isLoaded(openContainer_->pos)) {
+    } else if (!world_->isLoaded(openContainer_->pos) ||
+               !hasChunk(openContainer_->pos) ||
+               !isWithinBlockInteractionRange(openContainer_->pos, 4.0)) {
       closeOpenContainer(true);
       return;
     } else if (ctx.isEnchantmentMenu) {
@@ -920,8 +940,18 @@ void Session::containerClick(Reader &in) {
       }
       ctx.externalCount = 10;
     } else {
+      const BlockState state = world_->getBlock(openContainer_->pos);
+      const BlockEntityType beType = blockEntityTypeForBlock(state);
+      if (!isContainerBlockEntityType(beType) ||
+          beType != openContainer_->type) {
+        closeOpenContainer(true);
+        return;
+      }
       ctx.view = resolveContainerView(*world_, openContainer_->pos, false);
-      if (!ctx.view.valid() || ctx.view.size() != openContainer_->slotCount) {
+      if (!ctx.view.valid() || ctx.view.size() != openContainer_->slotCount ||
+          !isWithinBlockInteractionRange(ctx.view.first->pos, 4.0) ||
+          (ctx.view.second &&
+           !isWithinBlockInteractionRange(ctx.view.second->pos, 4.0))) {
         closeOpenContainer(true);
         return;
       }
@@ -967,7 +997,7 @@ void Session::containerClick(Reader &in) {
     handleMenuQuickCraftClick(ctx, slotNum, buttonNum);
     break;
   case 6: // PICKUP_ALL
-    handleMenuPickupAllClick(ctx);
+    handleMenuPickupAllClick(ctx, slotNum, buttonNum);
     break;
   default:
     break;

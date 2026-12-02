@@ -270,6 +270,13 @@ struct FireworksData {
   bool operator==(const FireworksData &) const = default;
 };
 
+// 物品冷却组件（对应 26.1 `UseCooldown`）。
+struct UseCooldownData {
+  float seconds = 0.0f;
+  std::optional<std::string> cooldownGroup;
+  bool operator==(const UseCooldownData &) const = default;
+};
+
 // 单个 ItemStack 的可变组件数据（对应 26.1 DataComponents），用于表示附魔、耐久损耗、
 // 自定义名称、预设方块状态、容器内容及未显式建模的扩展 NBT 组件。
 struct ItemComponentData {
@@ -298,6 +305,7 @@ struct ItemComponentData {
   std::optional<LodestoneTracker> lodestoneTracker;
   std::optional<FireworkExplosionData> fireworkExplosion;
   std::optional<FireworksData> fireworks;
+  std::optional<UseCooldownData> useCooldown;
   std::map<std::string, nbt::Tag> extraComponents;
 
   bool empty() const noexcept {
@@ -309,7 +317,8 @@ struct ItemComponentData {
            containerItems.empty() && bundleContents.empty() &&
            chargedProjectiles.empty() && !mapId && writableBookPages.empty() &&
            !writtenBookContent && !instrumentId && !lodestoneTracker &&
-           !fireworkExplosion && !fireworks && extraComponents.empty();
+           !fireworkExplosion && !fireworks && !useCooldown &&
+           extraComponents.empty();
   }
   bool operator==(const ItemComponentData &other) const;
 };
@@ -439,6 +448,9 @@ ItemStack withItemWrittenBook(ItemStack stack, WrittenBookContent content);
 ItemStack withItemInstrument(ItemStack stack, std::string instrumentId);
 ItemStack withItemLodestoneTracker(ItemStack stack, LodestoneTracker tracker);
 ItemStack withItemFireworks(ItemStack stack, FireworksData fireworks);
+ItemStack withItemUseCooldown(
+    ItemStack stack, float seconds,
+    std::optional<std::string> cooldownGroup = std::nullopt);
 ItemStack withItemBundleContents(ItemStack stack, std::vector<ItemStack> items);
 ItemStack withItemComponents(ItemStack stack, ItemComponentData data);
 

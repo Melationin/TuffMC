@@ -727,9 +727,9 @@ ExplosionResult World::explode(Entity *source, Vec3 center, float radius,
       }
     }
   }
+  lastExplosionResult_ = result;
   if (observers().explosionObserver)
     observers().explosionObserver(center, radius, result.blockCount);
-  lastExplosionResult_ = result;
   return result;
 }
 
@@ -793,9 +793,9 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
     if (sp && !sp->isSpectator() && (!sp->creative || !sp->flying))
       result.hitPlayers.push_back({sp->id, knockback});
   }
+  lastExplosionResult_ = result;
   if (observers().explosionObserver)
     observers().explosionObserver(center, radius, 0);
-  lastExplosionResult_ = result;
   return result;
 }
 
