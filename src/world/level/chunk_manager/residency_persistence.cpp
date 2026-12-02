@@ -204,6 +204,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     const auto &proto = *loaded.generatedProto;
     chunk.initialize(position, world_.minY(), world_.maxY() - world_.minY());
     chunk.setDefaultBiome(std::string(proto.defaultBiome()));
+    chunk.inhabitedTime = proto.inhabitedTime();
     const int minSecY = world_.minY() >> 4;
     const int count = world_.sectionCount();
     const int protoCount = proto.sectionCount();
@@ -242,6 +243,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       chunk.refreshPersistedLightIndex(minSecY, count);
     }
   } else {
+    chunk.inhabitedTime = loaded.inhabitedTime;
     if (loaded.structuresTag.has_value()) {
       worldgen::ChunkStructureData parsed =
           worldgen::decodeChunkStructureDataTag(*loaded.structuresTag);
@@ -1047,6 +1049,8 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
   ChunkLifecycleController::ChunkEditPatch editPatch;
 
   if (needTerrainSave) {
+    if (const World::Chunk *worldChunk = world_.chunkAt(position.x, position.z))
+      payload.inhabitedTime = worldChunk->inhabitedTime;
     editPatch = chunk.retainedPatch;
     if (!chunk.pendingEdits.empty())
       editPatch = makeEditPatch(chunk.pendingEdits, chunk.retainedPatch);

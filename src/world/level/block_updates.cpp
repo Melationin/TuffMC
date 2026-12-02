@@ -701,8 +701,11 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
   if (getBlock(p) == state) {
     if ((flags & 2) && observers().blockUpdateObserver)
       observers().blockUpdateObserver(p, state, flags);
-    if (flags & 1)
+    if (flags & 1) {
       updateNeighborsAt(p, old.block());
+      if (state.block().hasAnalogOutputSignal())
+        updateNeighbourForOutputSignal(p, state.block());
+    }
     if (!(flags & 16) && limit > 0) {
       updateIndirectNeighbourShapes(p, old, flags & ~33, limit - 1);
       updateNeighbourShapes(p, state, flags & ~33, limit - 1);

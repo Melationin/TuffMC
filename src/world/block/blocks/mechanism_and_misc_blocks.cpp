@@ -452,18 +452,41 @@ void emitTripwireHookState(World &world, Pos pos, bool attached, bool powered,
   }
 }
 
-void tripWireHookCalculateState(World &world, Pos pos,
-                                const BlockState &state) {
+void tripWireHookNotifyNeighbors(World &world, const Block &block, Pos pos,
+                                 Direction dir) {
+  const Direction front = opposite(dir);
+  world.updateNeighborsAt(pos, block);
+  world.updateNeighborsAt(pos.relative(front), block);
+}
+
+void tripWireHookOnRemoved(const BlockState &state, World &world, Pos pos) {
+  const bool attached = propertyValue(state, PropertyKind::Attached, 0) != 0;
+  const bool powered = propertyValue(state, PropertyKind::Powered, 0) != 0;
+  if (attached || powered) {
+    tripWireHookCalculateState(world, pos, state, /*isBeingDestroyed=*/true,
+                               /*canUpdate=*/false, -1, std::nullopt);
+  }
+  if (powered) {
+    tripWireHookNotifyNeighbors(world, state.block(), pos, directionOf(state));
+  }
+}
+
+void tripWireHookCalculateStateImpl(
+    World &world, Pos pos, const BlockState &state, bool isBeingDestroyed,
+    bool canUpdate, int wireSource,
+    const std::optional<BlockState> &wireSourceState) {
+  if (!state.hasProperty("facing"))
+    return;
   const Direction direction = directionOf(state);
-  const bool wasAttached =
-      propertyValue(state, PropertyKind::Attached, 0) != 0;
-  const bool wasPowered =
-      propertyValue(state, PropertyKind::Powered, 0) != 0;
+  if (!isHorizontalDirection(direction))
+    return;
+  const bool wasAttached = propertyValue(state, PropertyKind::Attached, 0) != 0;
+  const bool wasPowered = propertyValue(state, PropertyKind::Powered, 0) != 0;
   const Block &block = state.block();
-  bool attached = true;
+  bool attached = !isBeingDestroyed;
   bool powered = false;
   int receiverPos = 0;
-  std::array<BlockState, 42> wireStates{};
+  std::array<std::optional<BlockState>, 42> wireStates{};
   const auto step = [&pos, direction](int n) {
     Pos p = pos;
     for (int k = 0; k < n; ++k)
@@ -473,21 +496,28 @@ void tripWireHookCalculateState(World &world, Pos pos,
 
   for (int i = 1; i < 42; ++i) {
     const Pos testPos = step(i);
-    const BlockState wireState = world.getBlock(testPos);
+    BlockState wireState = world.getBlock(testPos);
     if (wireState.is(Blocks::TRIPWIRE_HOOK)) {
       if (directionOf(wireState) == opposite(direction))
         receiverPos = i;
       break;
     }
-    if (!wireState.is(Blocks::TRIPWIRE)) {
+    if (!wireState.is(Blocks::TRIPWIRE) && i != wireSource) {
+      wireStates[static_cast<std::size_t>(i)].reset();
       attached = false;
     } else {
+      if (i == wireSource && wireSourceState.has_value())
+        wireState = *wireSourceState;
       const bool wireArmed =
           propertyValue(wireState, PropertyKind::Disarmed, 0) == 0;
       const bool wirePowered =
           propertyValue(wireState, PropertyKind::Powered, 0) != 0;
       powered |= wireArmed && wirePowered;
       wireStates[static_cast<std::size_t>(i)] = wireState;
+      if (i == wireSource) {
+        world.scheduleTick(pos, block, 10);
+        attached &= wireArmed;
+      }
     }
   }
 
@@ -499,11 +529,6 @@ void tripWireHookCalculateState(World &world, Pos pos,
                 attached ? std::uint8_t{1} : std::uint8_t{0})
           .with(PropertyKind::Powered,
                 powered ? std::uint8_t{1} : std::uint8_t{0});
-  const auto notifyNeighbors = [&world, &block](Pos p, Direction dir) {
-    const Direction front = opposite(dir);
-    world.updateNeighborsAt(p, block);
-    world.updateNeighborsAt(p.relative(front), block);
-  };
   if (receiverPos > 0) {
     const Pos testPos = step(receiverPos);
     const Direction oppositeDir = opposite(direction);
@@ -512,42 +537,92 @@ void tripWireHookCalculateState(World &world, Pos pos,
         newState.with(PropertyKind::Facing,
                       static_cast<std::uint8_t>(oppositeDir)),
         3);
-    notifyNeighbors(testPos, oppositeDir);
+    tripWireHookNotifyNeighbors(world, block, testPos, oppositeDir);
     if (!world.getBlock(pos).is(Blocks::TRIPWIRE_HOOK)) {
-      if (powered)
-        notifyNeighbors(pos, direction);
+      tripWireHookOnRemoved(newState, world, pos);
       return;
     }
     emitTripwireHookState(world, testPos, attached, powered, wasAttached,
                           wasPowered);
   }
   emitTripwireHookState(world, pos, attached, powered, wasAttached, wasPowered);
-  world.setBlock(pos,
-                 newState.with(PropertyKind::Facing,
-                               static_cast<std::uint8_t>(direction)),
-                 3);
-  notifyNeighbors(pos, direction);
+  if (!isBeingDestroyed) {
+    world.setBlock(pos,
+                   newState.with(PropertyKind::Facing,
+                                 static_cast<std::uint8_t>(direction)),
+                   3);
+    if (canUpdate)
+      tripWireHookNotifyNeighbors(world, block, pos, direction);
+  }
   if (wasAttached != attached) {
     for (int i = 1; i < receiverPos; ++i) {
-      if (!wireStates[static_cast<std::size_t>(i)].blockOrNull())
+      const auto &wireData = wireStates[static_cast<std::size_t>(i)];
+      if (!wireData.has_value())
         continue;
       const Pos testPos = step(i);
       const BlockState testPosState = world.getBlock(testPos);
       if (testPosState.is(Blocks::TRIPWIRE) ||
           testPosState.is(Blocks::TRIPWIRE_HOOK)) {
         world.setBlock(testPos,
-                       testPosState.with(PropertyKind::Attached,
-                                         attached ? std::uint8_t{1}
-                                                  : std::uint8_t{0}),
+                       wireData->with(PropertyKind::Attached,
+                                      attached ? std::uint8_t{1}
+                                               : std::uint8_t{0}),
                        3);
       }
     }
   }
 }
 
+bool tripWireHookCanSurvive(World &world, Pos pos, const BlockState &state) {
+  const Direction dir = directionOf(state);
+  if (!isHorizontalDirection(dir))
+    return false;
+  const Pos rel = pos.relative(opposite(dir));
+  return faceSturdy(world, rel, world.getBlock(rel), dir, SupportType::Full);
+}
+
+BlockState tripWireHookUpdateShape(World &world, Pos pos, const BlockState &state,
+                                   Direction direction, Pos,
+                                   const BlockState &) {
+  if (opposite(direction) == directionOf(state) &&
+      !tripWireHookCanSurvive(world, pos, state)) {
+    return airState();
+  }
+  return state;
+}
+
+std::optional<BlockState>
+tripWireHookGetStateForPlacement(World &world, const Block &block,
+                                 const BlockPlaceContext &ctx) {
+  BlockState state = block.defaultState()
+                         .with(PropertyKind::Powered, std::uint8_t{0})
+                         .with(PropertyKind::Attached, std::uint8_t{0});
+  for (Direction dir : detail::orderedPlacementDirections(ctx)) {
+    if (isHorizontalDirection(dir)) {
+      const Direction facing = opposite(dir);
+      state = state.with(PropertyKind::Facing, static_cast<std::uint8_t>(facing));
+      if (tripWireHookCanSurvive(world, ctx.targetPos, state))
+        return state;
+    }
+  }
+  return std::nullopt;
+}
+
+void tripWireHookSetPlacedBy(World &world, Pos pos, const BlockState &state) {
+  tripWireHookCalculateState(world, pos, state, /*isBeingDestroyed=*/false,
+                             /*canUpdate=*/false, -1, std::nullopt);
+}
+
+void tripWireHookAffectRemoval(World &world, Pos pos, const BlockState &state,
+                               bool movedByPiston) {
+  if (!movedByPiston)
+    tripWireHookOnRemoved(state, world, pos);
+}
+
 void tripWireHookTick(World &world, Pos pos, const BlockState &state,
                       Random &) {
-  tripWireHookCalculateState(world, pos, state);
+  tripWireHookCalculateState(world, pos, state, /*isBeingDestroyed=*/false,
+                             /*canUpdate=*/true, -1, std::nullopt);
 }
 
 std::optional<std::string_view> noteBlockInstrumentSound(Instrument inst,
@@ -987,6 +1062,14 @@ void driedGhastSetPlacedBy(World &world, Pos pos, const BlockState &state) {
 
 } // namespace
 
+void tripWireHookCalculateState(
+    World &world, Pos pos, const BlockState &state, bool isBeingDestroyed,
+    bool canUpdate, int wireSource,
+    const std::optional<BlockState> &wireSourceState) {
+  tripWireHookCalculateStateImpl(world, pos, state, isBeingDestroyed, canUpdate,
+                                 wireSource, wireSourceState);
+}
+
 namespace detail {
 
 void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
@@ -1080,6 +1163,9 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
        }},
       {&Blocks::TRIPWIRE,
        [](Block &, BlockBehaviours &beh) {
+         beh.onPlace = &tripWireOnPlace;
+         beh.affectNeighborsAfterRemoval = &tripWireAffectRemoval;
+         beh.updateShape = &tripWireUpdateShape;
          beh.tick = &tripWireTick;
        }},
       {&Blocks::REDSTONE_ORE, kBindOre},
@@ -1144,6 +1230,8 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
       {&Blocks::WITHER_SKELETON_WALL_SKULL, kBindWitherSkull},
       {&Blocks::TRIPWIRE_HOOK,
        [](Block &, BlockBehaviours &beh) {
+         beh.affectNeighborsAfterRemoval = &tripWireHookAffectRemoval;
+         beh.updateShape = &tripWireHookUpdateShape;
          beh.tick = &tripWireHookTick;
        }},
       {&Blocks::BELL,
@@ -1195,6 +1283,18 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
 
   if (isLightningRodBlock(block)) {
     b.tick = &lightningRodTick;
+  } else if (block.is(Blocks::COPPER_GOLEM_STATUE) ||
+             block.is(Blocks::EXPOSED_COPPER_GOLEM_STATUE) ||
+             block.is(Blocks::WEATHERED_COPPER_GOLEM_STATUE) ||
+             block.is(Blocks::OXIDIZED_COPPER_GOLEM_STATUE) ||
+             block.is(Blocks::WAXED_COPPER_GOLEM_STATUE) ||
+             block.is(Blocks::WAXED_EXPOSED_COPPER_GOLEM_STATUE) ||
+             block.is(Blocks::WAXED_WEATHERED_COPPER_GOLEM_STATUE) ||
+             block.is(Blocks::WAXED_OXIDIZED_COPPER_GOLEM_STATUE)) {
+    b.affectNeighborsAfterRemoval = [](World &world, Pos pos,
+                                        const BlockState &state, bool) {
+      world.updateNeighbourForOutputSignal(pos, state.block());
+    };
   }
 }
 
@@ -1348,6 +1448,20 @@ void bindMechanismAndMiscInteractions(Block &block,
        [](Block &, BlockInteractionBehaviours &ib) {
          ib.canSurvive = &pistonHeadBlockCanSurvive;
          ib.playerWillDestroy = &pistonHeadPlayerWillDestroy;
+       }},
+      {&Blocks::TRIPWIRE,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.getStateForPlacement = [](World &w, const Block &,
+                                      const BlockPlaceContext &ctx)
+             -> std::optional<BlockState> {
+           return tripWirePlacementState(w, ctx.targetPos);
+         };
+       }},
+      {&Blocks::TRIPWIRE_HOOK,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.getStateForPlacement = &tripWireHookGetStateForPlacement;
+         ib.canSurvive = &tripWireHookCanSurvive;
+         ib.setPlacedBy = &tripWireHookSetPlacedBy;
        }},
       {&Blocks::DRIED_GHAST,
        [](Block &, BlockInteractionBehaviours &ib) {

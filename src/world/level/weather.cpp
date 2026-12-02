@@ -1,11 +1,18 @@
 #include "world/level/internal.hpp"
 
+#include "tuff/core/shapes.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/mob/equine.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
+#include "tuff/world/level/poi.hpp"
 #include "tuff/world/level/weather.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/level/spawning/natural_spawner.hpp"
 #include "tuff/world/levelgen/climate.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string_view>
 
 namespace tuff {
@@ -101,6 +108,117 @@ Precipitation precipitationForClimate(const worldgen::BiomeClimateProperties &c,
   return c.coldEnoughToSnow(pos.x, pos.y, pos.z, seaLevel)
              ? Precipitation::Snow
              : Precipitation::Rain;
+}
+
+std::vector<ShapeBox> subtractVoxelShapesWorld(const VoxelShape &oldShape,
+                                               const VoxelShape &newShape,
+                                               Pos pos) {
+  constexpr double kEps = 1.0e-9;
+  std::vector<ShapeBox> result;
+  result.reserve(newShape.size());
+  for (const ShapeBox &b : newShape) {
+    result.push_back(ShapeBox{pos.x + b.x0 / 16.0, pos.y + b.y0 / 16.0,
+                              pos.z + b.z0 / 16.0, pos.x + b.x1 / 16.0,
+                              pos.y + b.y1 / 16.0, pos.z + b.z1 / 16.0});
+  }
+  if (result.empty() || oldShape.empty())
+    return result;
+  for (const ShapeBox &cutRaw : oldShape) {
+    const ShapeBox cut{pos.x + cutRaw.x0 / 16.0, pos.y + cutRaw.y0 / 16.0,
+                       pos.z + cutRaw.z0 / 16.0, pos.x + cutRaw.x1 / 16.0,
+                       pos.y + cutRaw.y1 / 16.0, pos.z + cutRaw.z1 / 16.0};
+    std::vector<ShapeBox> next;
+    next.reserve(result.size());
+    for (const ShapeBox &cur : result) {
+      if (cur.x1 <= cut.x0 + kEps || cur.x0 >= cut.x1 - kEps ||
+          cur.y1 <= cut.y0 + kEps || cur.y0 >= cut.y1 - kEps ||
+          cur.z1 <= cut.z0 + kEps || cur.z0 >= cut.z1 - kEps) {
+        next.push_back(cur);
+        continue;
+      }
+      if (cur.x0 < cut.x0 - kEps)
+        next.push_back({cur.x0, cur.y0, cur.z0, cut.x0, cur.y1, cur.z1});
+      if (cur.x1 > cut.x1 + kEps)
+        next.push_back({cut.x1, cur.y0, cur.z0, cur.x1, cur.y1, cur.z1});
+      const double ix0 = std::max(cur.x0, cut.x0);
+      const double ix1 = std::min(cur.x1, cut.x1);
+      if (ix1 > ix0 + kEps) {
+        if (cur.y0 < cut.y0 - kEps)
+          next.push_back({ix0, cur.y0, cur.z0, ix1, cut.y0, cur.z1});
+        if (cur.y1 > cut.y1 + kEps)
+          next.push_back({ix0, cut.y1, cur.z0, ix1, cur.y1, cur.z1});
+        const double iy0 = std::max(cur.y0, cut.y0);
+        const double iy1 = std::min(cur.y1, cut.y1);
+        if (iy1 > iy0 + kEps) {
+          if (cur.z0 < cut.z0 - kEps)
+            next.push_back({ix0, iy0, cur.z0, ix1, iy1, cut.z0});
+          if (cur.z1 > cut.z1 + kEps)
+            next.push_back({ix0, iy0, cut.z1, ix1, iy1, cur.z1});
+        }
+      }
+    }
+    result = std::move(next);
+    if (result.empty())
+      break;
+  }
+  return result;
+}
+
+void pushEntitiesUp(const BlockState &oldState, const BlockState &newState,
+                    World &world, Pos pos) {
+  const VoxelShape oldShape = collisionShape(world, pos, oldState);
+  const VoxelShape newShape = collisionShape(world, pos, newState);
+  const std::vector<ShapeBox> offsetBoxes =
+      subtractVoxelShapesWorld(oldShape, newShape, pos);
+  if (offsetBoxes.empty())
+    return;
+
+  Aabb bounds{offsetBoxes[0].x0, offsetBoxes[0].y0, offsetBoxes[0].z0,
+              offsetBoxes[0].x1, offsetBoxes[0].y1, offsetBoxes[0].z1};
+  for (std::size_t i = 1; i < offsetBoxes.size(); ++i) {
+    bounds.minX = std::min(bounds.minX, offsetBoxes[i].x0);
+    bounds.minY = std::min(bounds.minY, offsetBoxes[i].y0);
+    bounds.minZ = std::min(bounds.minZ, offsetBoxes[i].z0);
+    bounds.maxX = std::max(bounds.maxX, offsetBoxes[i].x1);
+    bounds.maxY = std::max(bounds.maxY, offsetBoxes[i].y1);
+    bounds.maxZ = std::max(bounds.maxZ, offsetBoxes[i].z1);
+  }
+
+  for (Entity *entity : world.entitiesIn(bounds)) {
+    if (!entity || entity->isRemoved() || entity->isSpectator())
+      continue;
+    const Aabb entityBox = entity->boundingBox();
+    if (!entityBox.intersects(bounds))
+      continue;
+    bool overlapsPart = false;
+    for (const ShapeBox &part : offsetBoxes) {
+      if (entityBox.maxX > part.x0 && entityBox.minX < part.x1 &&
+          entityBox.maxY > part.y0 && entityBox.minY < part.y1 &&
+          entityBox.maxZ > part.z0 && entityBox.minZ < part.z1) {
+        overlapsPart = true;
+        break;
+      }
+    }
+    if (!overlapsPart)
+      continue;
+    const Aabb movedBox = entityBox.move(0.0, 1.0, 0.0);
+    double offset = -1.0;
+    for (const ShapeBox &part : offsetBoxes) {
+      if (movedBox.maxX > part.x0 + 1.0e-7 &&
+          movedBox.minX < part.x1 - 1.0e-7 &&
+          movedBox.maxZ > part.z0 + 1.0e-7 &&
+          movedBox.minZ < part.z1 - 1.0e-7 &&
+          part.y1 <= movedBox.minY + 1.0e-7) {
+        offset = std::max(offset, part.y1 - movedBox.minY);
+      }
+    }
+    const double deltaY = 1.0 + offset;
+    if (std::abs(deltaY) > 1.0e-9) {
+      const Vec3 prevPos = entity->position;
+      entity->setPos(prevPos.x, prevPos.y + deltaY, prevPos.z);
+      world.synchronizeEntityAfterMove(*entity, prevPos);
+    }
+  }
 }
 
 } // namespace
@@ -330,7 +448,9 @@ void World::tickPrecipitation(Pos pos) {
           if (currentLayers < limit) {
             const char digit[2] = {static_cast<char>('0' + currentLayers + 1),
                                    '\0'};
-            setBlock(topPos, topState.with("layers", digit), 3);
+            const BlockState newState = topState.with("layers", digit);
+            pushEntitiesUp(topState, newState, *this, topPos);
+            setBlock(topPos, newState, 3);
           }
         } else {
           setBlock(topPos, Blocks::SNOW.defaultState(), 3);
@@ -351,6 +471,100 @@ void World::tickPrecipitation(Pos pos) {
     belowState.block().handlePrecipitation(*this, belowPos, belowState,
                                            belowPrecip);
   }
+}
+
+DifficultyInstance World::currentDifficultyAt(Pos pos) const noexcept {
+  std::int64_t localTime = 0;
+  float moon = 0.0f;
+  const Chunk *chunk = chunkAt(chunkIndex(pos.x), chunkIndex(pos.z));
+  if (chunk != nullptr && chunk->loaded) {
+    localTime = chunk->inhabitedTime;
+    moon = moonBrightness(pos);
+  }
+  return DifficultyInstance::create(difficulty, dayTime(), localTime, moon);
+}
+
+Pos World::findLightningTargetAround(Pos pos) {
+  Pos center{pos.x, getHeight(HeightmapType::MotionBlocking, pos.x, pos.z),
+             pos.z};
+  if (poiStorage_) {
+    const std::optional<PoiPos> rodPos = poiStorage_->findClosest(
+        PoiPos{center.x, center.y, center.z}, 128,
+        poiTypeMask(PoiTypeId::LightningRod), PoiOccupancy::Any,
+        [this](PoiPos p) {
+          return p.y == getHeight(HeightmapType::WorldSurface, p.x, p.z) - 1;
+        });
+    if (rodPos.has_value()) {
+      return Pos{rodPos->x, rodPos->y + 1, rodPos->z};
+    }
+  }
+
+  const Aabb search{static_cast<double>(center.x) - 3.0,
+                    static_cast<double>(center.y) - 3.0,
+                    static_cast<double>(center.z) - 3.0,
+                    static_cast<double>(center.x + 1) + 3.0,
+                    static_cast<double>(maxY_ + 1) + 3.0,
+                    static_cast<double>(center.z + 1) + 3.0};
+  std::vector<LivingEntity *> entities;
+  for (Entity *entity : entitiesIn(search)) {
+    auto *living = dynamic_cast<LivingEntity *>(entity);
+    if (!living || !living->isAlive())
+      continue;
+    if (!canSeeSky(living->blockPosition()))
+      continue;
+    entities.push_back(living);
+  }
+  if (!entities.empty()) {
+    LivingEntity *chosen =
+        entities[static_cast<std::size_t>(
+            random.nextInt(static_cast<int>(entities.size())))];
+    return chosen->blockPosition();
+  }
+
+  if (center.y == minY_ - 1) {
+    center.y += 2;
+  }
+  return center;
+}
+
+void World::tickThunderAtChunk(int chunkX, int chunkZ) {
+  if (!isRaining() || !isThundering() || !isChunkLoaded(chunkX, chunkZ))
+    return;
+  const int blockIdx = nextRandomBlockIndex();
+  const Pos samplePos{chunkX * 16 + (blockIdx & 15),
+                      minY_ + ((blockIdx >> 8) & 15),
+                      chunkZ * 16 + ((blockIdx >> 4) & 15)};
+  const Pos pos = findLightningTargetAround(samplePos);
+  if (!isRainingAt(pos))
+    return;
+
+  const DifficultyInstance localDifficulty = currentDifficultyAt(pos);
+  const BlockState below = getBlock(pos.relative(Direction::Down));
+  const bool onLightningRod =
+      hasBlockTag(below, "minecraft:lightning_rods")
+          .value_or(below.block().shortName().ends_with("lightning_rod"));
+  const bool isTrap =
+      rules.spawnMobs &&
+      random.nextDouble() <
+          static_cast<double>(localDifficulty.getEffectiveDifficulty()) *
+              0.01 &&
+      !onLightningRod;
+  if (isTrap) {
+    auto horse = std::make_shared<SkeletonHorse>();
+    horse->setTrap(true);
+    horse->setAge(0);
+    horse->setPos(static_cast<double>(pos.x), static_cast<double>(pos.y),
+                  static_cast<double>(pos.z));
+    horse->oldPosition = horse->position;
+    addEntity(std::move(horse));
+  }
+
+  auto bolt = std::make_shared<LightningBolt>();
+  bolt->setPos(static_cast<double>(pos.x) + 0.5, static_cast<double>(pos.y),
+               static_cast<double>(pos.z) + 0.5);
+  bolt->oldPosition = bolt->position;
+  bolt->setVisualOnly(isTrap);
+  addEntity(std::move(bolt));
 }
 
 } // namespace tuff

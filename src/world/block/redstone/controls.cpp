@@ -306,26 +306,23 @@ void pressurePlateEntityInside(World &world, Pos pos, const BlockState &state,
 
 namespace {
 
-void updateConnectedTripwireHooks(World &world, Pos wirePos,
-                                  const BlockState &wireState) {
-  const bool powered = wireState.getView("powered") == "true";
-  for (Direction dir :
-       {Direction::South, Direction::North, Direction::West, Direction::East}) {
-    Pos p = wirePos;
-    for (int step = 1; step <= 42; ++step) {
+bool tripWireShouldConnectTo(const BlockState &blockState,
+                             Direction direction) {
+  if (blockState.is(Blocks::TRIPWIRE_HOOK))
+    return directionOf(blockState) == opposite(direction);
+  return blockState.is(Blocks::TRIPWIRE);
+}
+
+void tripWireUpdateSource(World &world, Pos pos, const BlockState &state) {
+  for (Direction dir : {Direction::South, Direction::West}) {
+    Pos p = pos;
+    for (int i = 1; i < 42; ++i) {
       p = p.relative(dir);
       const BlockState s = world.getBlock(p);
       if (s.is(Blocks::TRIPWIRE_HOOK)) {
-        const Direction hookFacing = directionOf(s);
-        if (hookFacing == opposite(dir) && s.getView("attached") == "true") {
-          const BlockState nextHook = s.with(
-              PropertyKind::Powered, powered ? std::uint8_t{1} : std::uint8_t{0});
-          if (nextHook != s) {
-            world.setBlock(p, nextHook, 3);
-            world.updateNeighborsAt(p, Blocks::TRIPWIRE_HOOK);
-            world.updateNeighborsAt(p.relative(opposite(hookFacing)),
-                                    Blocks::TRIPWIRE_HOOK);
-          }
+        if (directionOf(s) == opposite(dir)) {
+          tripWireHookCalculateState(world, p, s, /*isBeingDestroyed=*/false,
+                                     /*canUpdate=*/true, i, state);
         }
         break;
       }
@@ -335,15 +332,28 @@ void updateConnectedTripwireHooks(World &world, Pos wirePos,
   }
 }
 
-void checkTripwirePressed(World &world, Pos pos, const BlockState &state) {
-  const bool wasPowered = state.getView("powered") == "true";
-  const Aabb box{pos.x + 0.0, pos.y + 0.0, pos.z + 0.0,
-                 pos.x + 1.0, pos.y + 0.5, pos.z + 1.0};
+void checkTripwirePressed(World &world, Pos pos, const BlockState &state,
+                          Entity *singleEntity) {
+  const bool wasPowered = propertyValue(state, PropertyKind::Powered, 0) != 0;
   bool shouldPower = false;
-  for (Entity *e : world.entitiesIn(box)) {
-    if (e && !e->isRemoved() && !e->isIgnoringBlockTriggers()) {
-      shouldPower = true;
-      break;
+  if (singleEntity != nullptr) {
+    shouldPower =
+        !singleEntity->isRemoved() && !singleEntity->isIgnoringBlockTriggers();
+  } else {
+    Aabb box{pos.x + 0.0, pos.y + 0.0, pos.z + 0.0,
+             pos.x + 1.0, pos.y + 0.5, pos.z + 1.0};
+    const VoxelShape shape = outlineShape(state);
+    if (!shape.empty()) {
+      box = Aabb{pos.x + shape[0].x0 / 16.0, pos.y + shape[0].y0 / 16.0,
+                 pos.z + shape[0].z0 / 16.0, pos.x + shape[0].x1 / 16.0,
+                 pos.y + shape[0].y1 / 16.0, pos.z + shape[0].z1 / 16.0};
+    }
+    for (Entity *e : world.entitiesIn(box)) {
+      if (e && !e->isRemoved() && !e->isSpectator() &&
+          !e->isIgnoringBlockTriggers() && e->boundingBox().intersects(box)) {
+        shouldPower = true;
+        break;
+      }
     }
   }
   BlockState next = state;
@@ -351,7 +361,7 @@ void checkTripwirePressed(World &world, Pos pos, const BlockState &state) {
     next = state.with(PropertyKind::Powered,
                       shouldPower ? std::uint8_t{1} : std::uint8_t{0});
     world.setBlock(pos, next, 3);
-    updateConnectedTripwireHooks(world, pos, next);
+    tripWireUpdateSource(world, pos, next);
   }
   if (shouldPower)
     world.scheduleTick(pos, Blocks::TRIPWIRE, 10);
@@ -359,16 +369,68 @@ void checkTripwirePressed(World &world, Pos pos, const BlockState &state) {
 
 } // namespace
 
+BlockState tripWirePlacementState(const World &world, Pos pos) {
+  return Blocks::TRIPWIRE.defaultState()
+      .with("north",
+            tripWireShouldConnectTo(world.getBlock(pos.relative(Direction::North)),
+                                    Direction::North)
+                ? "true"
+                : "false")
+      .with("east",
+            tripWireShouldConnectTo(world.getBlock(pos.relative(Direction::East)),
+                                    Direction::East)
+                ? "true"
+                : "false")
+      .with("south",
+            tripWireShouldConnectTo(world.getBlock(pos.relative(Direction::South)),
+                                    Direction::South)
+                ? "true"
+                : "false")
+      .with("west",
+            tripWireShouldConnectTo(world.getBlock(pos.relative(Direction::West)),
+                                    Direction::West)
+                ? "true"
+                : "false");
+}
+
+void tripWireOnPlace(World &world, Pos pos, const BlockState &state,
+                     const BlockState &oldState, bool) {
+  if (!oldState.sameBlock(state))
+    tripWireUpdateSource(world, pos, state);
+}
+
+void tripWireAffectRemoval(World &world, Pos pos, const BlockState &state,
+                           bool movedByPiston) {
+  if (!movedByPiston) {
+    tripWireUpdateSource(world, pos,
+                         state.with(PropertyKind::Powered, std::uint8_t{1}));
+  }
+}
+
+BlockState tripWireUpdateShape(World &, Pos, const BlockState &state,
+                               Direction direction, Pos,
+                               const BlockState &neighbor) {
+  if (direction == Direction::North || direction == Direction::South ||
+      direction == Direction::West || direction == Direction::East) {
+    return state.with(
+        directionName(direction),
+        tripWireShouldConnectTo(neighbor, direction) ? "true" : "false");
+  }
+  return state;
+}
+
 void tripWireEntityInside(World &world, Pos pos, const BlockState &state,
                           Entity &entity) {
-  if (entity.isIgnoringBlockTriggers() || state.getView("powered") == "true")
+  if (entity.isIgnoringBlockTriggers() ||
+      propertyValue(state, PropertyKind::Powered, 0) != 0) {
     return;
-  checkTripwirePressed(world, pos, state);
+  }
+  checkTripwirePressed(world, pos, state, &entity);
 }
 
 void tripWireTick(World &world, Pos pos, const BlockState &state, Random &) {
-  if (state.getView("powered") == "true")
-    checkTripwirePressed(world, pos, state);
+  if (propertyValue(state, PropertyKind::Powered, 0) != 0)
+    checkTripwirePressed(world, pos, state, nullptr);
 }
 
 void redstoneOreStepOn(World &world, Pos pos, const BlockState &state,

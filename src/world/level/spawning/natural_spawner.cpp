@@ -148,10 +148,12 @@ std::size_t spawnMobsForChunkGeneration(
 
   const int xo = chunkPos.x * 16;
   const int zo = chunkPos.z * 16;
-  // 26.1 的刷怪谓词读取 `level.getRandom()`（WorldGenRegion 区块级随机），与几何循环的
-  // `random` 是两个独立流。这里从几何随机源派生一个确定性种子，使同一 seed/区块下
-  // 结果可复现，同时保持「谓词随机」与「几何随机」不互相穿插（与源码同构）。
-  Random ruleRandom(random.nextLong());
+  // 26.1 的刷怪谓词读取 `level.getRandom()`（WorldGenRegion 区块级独立随机源），
+  // 绝不能从循环参数 `random` 消费 nextLong()（否则会整体偏移动物群落生成随机流）。
+  auto regionFactory =
+      XoroshiroRandomSource(region.seed()).forkPositional();
+  auto regionRng = regionFactory.fromHashOf("minecraft:worldgen_region_random");
+  Random ruleRandom(regionRng.forkPositional().at(xo, 0, zo).nextLong());
   std::size_t spawned = 0;
 
   while (random.nextFloat() < settings.creatureSpawnProbability) {
@@ -938,6 +940,10 @@ void tuff::World::tickNaturalSpawning() {
   const auto startTime = std::chrono::steady_clock::now();
   NaturalSpawnStats &stats = diagnostics().naturalSpawnStats;
   ++stats.ticks;
+  const std::int64_t currentGameTime = gameTime();
+  const std::int64_t timeDiff =
+      std::max<std::int64_t>(0, currentGameTime - lastInhabitedUpdate_);
+  lastInhabitedUpdate_ = currentGameTime;
   if (!hasNonSpectatorPlayers()) {
     ++stats.skippedNoPlayers;
     stats.lastTickNs = static_cast<std::uint64_t>(
@@ -946,9 +952,21 @@ void tuff::World::tickNaturalSpawning() {
             .count());
     return;
   }
+  auto incrementSpawningChunksInhabited = [&]() {
+    if (timeDiff <= 0)
+      return;
+    std::vector<worldgen::SpawningChunkCandidate> entries;
+    collectSpawningChunksInto(entries);
+    for (const auto &entry : entries) {
+      if (auto *chunk = const_cast<WorldChunk *>(entry.chunk)) {
+        chunk->inhabitedTime += timeDiff;
+      }
+    }
+  };
   if (!rules.spawnMobs) {
-    // 原版仍会构建 SpawnState 再得到空类别表；这里直接跳过（无可观察刷怪差异），
-    // 避免在规则关闭时白付 O(E) 遍历。
+    // 仍推进玩家周围刷怪候选区块的 inhabitedTime（ServerChunkCache.java:389-422），
+    // 但不构建 SpawnState 与类别表，避免白付 O(E) 遍历。
+    incrementSpawningChunksInhabited();
     ++stats.skippedDisabled;
     stats.lastTickNs = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -957,6 +975,7 @@ void tuff::World::tickNaturalSpawning() {
     return;
   }
   if (spawnRegistries == nullptr) {
+    incrementSpawningChunksInhabited();
     ++stats.skippedNoRegistries;
     stats.lastTickNs = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -999,8 +1018,9 @@ void tuff::World::tickNaturalSpawning() {
     const int chunkX = candidate.chunkX;
     const int chunkZ = candidate.chunkZ;
     const WorldChunk *centerChunk = candidate.chunk;
-    // TODO(S-6): 26.1 tickSpawningChunk 在这里先做 chunk.incrementInhabitedTime
-    // 与 tickThunder；本仓库尚未模型 inhabitedTime 与天气，因此不伪造这两步。
+    if (centerChunk && timeDiff > 0) {
+      const_cast<WorldChunk *>(centerChunk)->inhabitedTime += timeDiff;
+    }
     // 对应 tickSpawningChunk 的 canSpawnEntitiesInChunk（票据/边界门控）。
     const Pos anchor{chunkX * 16, minY_, chunkZ * 16};
     if (!centerChunk ||

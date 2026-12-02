@@ -310,10 +310,16 @@ public:
   std::deque<TorchToggle> &recentTorchToggles() { return recentTorchToggles_; }
   void tick();
   std::int64_t gameTime() const { return time_; }
-  void setGameTime(std::int64_t value) { time_ = value; }
+  void setGameTime(std::int64_t value) {
+    time_ = value;
+    lastInhabitedUpdate_ = value;
+  }
   std::int64_t dayTime() const { return dayTime_.value_or(time_); }
   void setDayTime(std::int64_t value) { dayTime_ = value; }
   void clearDayTimeOverride() noexcept { dayTime_.reset(); }
+  std::int64_t chunkInhabitedTime(int chunkX, int chunkZ) const noexcept;
+  void setChunkInhabitedTime(int chunkX, int chunkZ,
+                             std::int64_t value) noexcept;
   bool isHandlingTick() const { return handlingTick_; }
 
   // 26.1 地图持久化数据注册表（对应 `ServerLevel.getFreeMapId` / `getMapData` / `setMapData`）。
@@ -668,6 +674,8 @@ public:
     return precipitationAt(pos) == Precipitation::Rain;
   }
   void tickPrecipitation(Pos pos);
+  Pos findLightningTargetAround(Pos pos);
+  void tickThunderAtChunk(int chunkX, int chunkZ);
   // 对应 26.1 EnvironmentAttributes.SURFACE_SLIME_SPAWN_CHANCE：沼泽地表史莱姆生成概率。
   // 原版由 moon phase 时间线调制为 MOON_BRIGHTNESS_PER_PHASE[phase] * 0.5F（0.0..0.5）。
   // TODO(S-5): 月相/时间线（Timelines.MOON）未实现，这里保存可配置的当前值，默认满月 0.5。
@@ -713,17 +721,24 @@ public:
     return dimension_.bedWorks && !dimension_.waterEvaporates &&
            !dimension_.hasEnderDragonFight;
   }
-  // 对应 Level.getCurrentDifficultyAt(pos) 的受限实现（见 DifficultyInstance 注释）。
-  DifficultyInstance currentDifficultyAt(Pos pos) const noexcept {
-    (void)pos; // TODO(S-5): 局部难度需要 inhabitedTime / 月相，当前按基础难度计算。
-    DifficultyInstance result;
-    result.base = difficulty;
-    result.effectiveDifficulty =
-        difficulty == Difficulty::Peaceful
-            ? 0.0f
-            : static_cast<float>(static_cast<int>(difficulty)) * 0.75f;
-    return result;
+  // 对应 Level.getMoonBrightness(BlockPos) / DimensionType.MOON_BRIGHTNESS_PER_PHASE。
+  int moonPhase() const noexcept {
+    if (dimension_.hasFixedTime ||
+        dimension_.defaultClock != "minecraft:overworld") {
+      return 0;
+    }
+    const std::int64_t raw = dayTime();
+    const std::int64_t mod = ((raw % 192000) + 192000) % 192000;
+    return static_cast<int>(mod / 24000);
   }
+  float moonBrightness(Pos pos = {}) const noexcept {
+    (void)pos;
+    static constexpr float kMoonBrightnessPerPhase[8] = {
+        1.0f, 0.75f, 0.5f, 0.25f, 0.0f, 0.25f, 0.5f, 0.75f};
+    return kMoonBrightnessPerPhase[moonPhase() & 7];
+  }
+  // 对应 ServerLevel.getCurrentDifficultyAt(pos) + DifficultyInstance.java:35-61。
+  DifficultyInstance currentDifficultyAt(Pos pos) const noexcept;
 
   void setDifficulty(Difficulty value) noexcept { difficulty = value; }
   // `skyDarken` 的合法区间是 0..15（15 - skyLightLevel）。
@@ -927,6 +942,7 @@ private:
   bool insideFluidTick_ = false;
   std::uint64_t fluidDispatches_ = 0, fluidWrites_ = 0;
   std::int64_t time_ = 0;
+  std::int64_t lastInhabitedUpdate_ = 0;
   std::optional<std::int64_t> dayTime_;
   // 对应 `Level.nextSubTickCount`：单调递增的微刻序号，仅用于同刻同优先级计划刻的确定性排序，不持久化。
   std::int64_t subTickCount_ = 0;

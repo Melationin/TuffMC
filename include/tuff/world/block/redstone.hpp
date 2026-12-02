@@ -138,6 +138,18 @@ void pressurePlateTick(World &world, Pos pos, const BlockState &state,
                    Random &random);
 void pressurePlateEntityInside(World &world, Pos pos, const BlockState &state,
                                Entity &entity);
+void tripWireHookCalculateState(
+    World &world, Pos pos, const BlockState &state,
+    bool isBeingDestroyed = false, bool canUpdate = false, int wireSource = -1,
+    const std::optional<BlockState> &wireSourceState = std::nullopt);
+void tripWireOnPlace(World &world, Pos pos, const BlockState &state,
+                     const BlockState &oldState, bool movedByPiston);
+void tripWireAffectRemoval(World &world, Pos pos, const BlockState &state,
+                           bool movedByPiston);
+BlockState tripWireUpdateShape(World &world, Pos pos, const BlockState &state,
+                               Direction direction, Pos neighborPos,
+                               const BlockState &neighbor);
+BlockState tripWirePlacementState(const World &world, Pos pos);
 void tripWireEntityInside(World &world, Pos pos, const BlockState &state,
                           Entity &entity);
 void tripWireTick(World &world, Pos pos, const BlockState &state,

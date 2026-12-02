@@ -180,6 +180,7 @@ struct LifecycleLoadedChunk {
   std::int32_t chunkX = 0;
   std::int32_t chunkZ = 0;
   std::string statusName;
+  std::int64_t inhabitedTime = 0;
   bool isLightOn = false;
   std::vector<terrain::Section> sections;
   std::vector<terrain::SavedTick> blockTicks;
@@ -308,6 +309,8 @@ public:
     std::optional<terrain::ChunkLightPatch> light;
     // `nullopt` 保持 poi 存储槽位不动；有值时将编码后的 poi/r.x.z.mca NBT 写入 poiStore_。
     std::optional<std::vector<std::uint8_t>> poiBytes;
+    // 有值时更新地形 NBT 根节点上的 InhabitedTime。
+    std::optional<std::int64_t> inhabitedTime;
     // 为 false 时表示本次仅刷写附属存储（例如仅 POI 票据变更），跳过地形重编码与写盘。
     bool writeTerrain = true;
   };

@@ -455,12 +455,12 @@ void World::tickChunks() {
            observers_->entityTickPositionReady(
                Pos{entry.x * 16, minY_, entry.z * 16}))) {
         if (random.nextInt(100000) == 0) {
-          // TODO: LightningBolt entity & skeleton trap spawning.
+          tickThunderAtChunk(entry.x, entry.z);
         }
       }
       if (rules.randomTickSpeed > 0 &&
-          (!observers_->blockTickPositionReady ||
-           observers_->blockTickPositionReady(
+          (!observers_->entityTickPositionReady ||
+           observers_->entityTickPositionReady(
                Pos{entry.x * 16, minY_, entry.z * 16}))) {
         // 对应 `ServerLevel.tickChunk`（26.1）的 `iceandsnow` 段：
         //   for (int i = 0; i < tickSpeed; i++)

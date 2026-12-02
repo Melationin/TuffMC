@@ -313,6 +313,7 @@ World::World(World &&other) noexcept
       fluidDispatches_(other.fluidDispatches_),
       fluidWrites_(other.fluidWrites_),
       time_(other.time_),
+      lastInhabitedUpdate_(other.lastInhabitedUpdate_),
       dayTime_(other.dayTime_),
       subTickCount_(other.subTickCount_),
       tickQueue_(std::move(other.tickQueue_)),
@@ -1560,5 +1561,17 @@ std::map<Pos, BlockState> World::allBlocks() const {
     }
   }
   return result;
+}
+
+std::int64_t World::chunkInhabitedTime(int chunkX, int chunkZ) const noexcept {
+  const Chunk *chunk = chunkAt(chunkX, chunkZ);
+  return chunk ? chunk->inhabitedTime : 0;
+}
+
+void World::setChunkInhabitedTime(int chunkX, int chunkZ,
+                                  std::int64_t value) noexcept {
+  if (Chunk *chunk = chunkAt(chunkX, chunkZ)) {
+    chunk->inhabitedTime = value;
+  }
 }
 } // namespace tuff

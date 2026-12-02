@@ -368,15 +368,43 @@ difficultyFromName(std::string_view name) noexcept {
   return std::nullopt;
 }
 
-// S-5：DifficultyInstance 的受限实现。26.1 的 effectiveDifficulty 由
-// base * (0.75 + 全局时间项 + 局部居住时间项) 计算；本仓库没有
-// chunk.inhabitedTime 与月相，因此只保留“基础难度 * 0.75”这一下界：
-// Easy=0.75 / Normal=1.5 / Hard=2.25 / Peaceful=0。
-// TODO(S-5)：接入 inhabitedTime 与 moonBrightness 后，
-// calculateDifficulty 需要完整复刻 DifficultyInstance.java:44-63。
+// 26.1 `DifficultyInstance`：按 `DifficultyInstance.java:35-61` 计算局部有效难度。
 struct DifficultyInstance {
   Difficulty base = Difficulty::Normal;
   float effectiveDifficulty = 1.5f;
+
+  static float calculateDifficulty(Difficulty base,
+                                   std::int64_t totalGameTime,
+                                   std::int64_t localGameTime,
+                                   float moonBrightness) noexcept {
+    if (base == Difficulty::Peaceful)
+      return 0.0f;
+    const bool isHard = base == Difficulty::Hard;
+    float scale = 0.75f;
+    const float globalScale =
+        std::clamp((static_cast<float>(totalGameTime) - 72000.0f) / 1440000.0f,
+                   0.0f, 1.0f) *
+        0.25f;
+    scale += globalScale;
+    float localScale = 0.0f;
+    localScale +=
+        std::clamp(static_cast<float>(localGameTime) / 3600000.0f, 0.0f, 1.0f) *
+        (isHard ? 1.0f : 0.75f);
+    localScale += std::clamp(moonBrightness * 0.25f, 0.0f, globalScale);
+    if (base == Difficulty::Easy)
+      localScale *= 0.5f;
+    scale += localScale;
+    return static_cast<float>(static_cast<int>(base)) * scale;
+  }
+
+  static DifficultyInstance create(Difficulty base,
+                                   std::int64_t totalGameTime,
+                                   std::int64_t localGameTime,
+                                   float moonBrightness) noexcept {
+    return DifficultyInstance{
+        base, calculateDifficulty(base, totalGameTime, localGameTime,
+                                  moonBrightness)};
+  }
 
   Difficulty difficulty() const noexcept { return base; }
   float getEffectiveDifficulty() const noexcept { return effectiveDifficulty; }

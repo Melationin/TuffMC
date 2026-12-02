@@ -77,6 +77,7 @@ struct WorldChunk : public BaseChunk {
   std::uint64_t lightLifecycleEpoch = 1;
   // 主线程在该区块上执行光学方块写入后产生的最新 `LightService` 序列号。
   std::uint64_t requiredLightGeneration = 0;
+  std::int64_t inhabitedTime = 0;
   std::optional<PersistedChunkLight> persistedLight;
   std::array<std::int16_t, kSectionCapacity> persistedLightSectionIndex{};
   ChunkHeightmaps heightmaps;

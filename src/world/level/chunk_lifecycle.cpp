@@ -696,6 +696,7 @@ public:
     command.entityRecords = std::move(payload.entityRecords);
     command.light = std::move(payload.light);
     command.poiBytes = std::move(payload.poiBytes);
+    command.inhabitedTime = payload.inhabitedTime;
     command.writeTerrain = payload.writeTerrain;
     if (!enqueue(std::move(command)))
       return false;
@@ -929,6 +930,7 @@ private:
     std::optional<std::vector<entity_codec::EntityRecord>> entityRecords;
     std::optional<terrain::ChunkLightPatch> light;
     std::optional<std::vector<std::uint8_t>> poiBytes;
+    std::optional<std::int64_t> inhabitedTime;
     bool writeTerrain = true;
 
     static Command load(const ChunkTicketPos &position, std::uint64_t epoch) {
@@ -1348,6 +1350,7 @@ private:
     result.loaded.chunkX = decoded.chunkX;
     result.loaded.chunkZ = decoded.chunkZ;
     result.loaded.statusName = std::move(decoded.statusName);
+    result.loaded.inhabitedTime = decoded.inhabitedTime;
     result.loaded.isLightOn = decoded.isLightOn;
     result.loaded.sections = std::move(decoded.sections);
     result.loaded.blockTicks = std::move(decoded.blockTicks);
@@ -1576,6 +1579,11 @@ private:
               existingEntity->second.epoch != command.epoch)
             entityTemplates_[command.position] =
                 WorkerEntityTemplate{command.epoch, std::move(freshEntity)};
+        }
+
+        if (command.inhabitedTime.has_value()) {
+          found->second.root.value.put(
+              "InhabitedTime", nbt::Tag::makeLong(*command.inhabitedTime));
         }
 
         std::vector<std::uint8_t> bytes =

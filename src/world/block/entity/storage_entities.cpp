@@ -3100,6 +3100,10 @@ void bindStorageBlockInteractions(Block &block) {
   case BlockEntityType::Jukebox:
     i.useItemOn = &jukeboxUseItemOn;
     i.useWithoutItem = &jukeboxUseWithoutItem;
+    block.behaviours_.affectNeighborsAfterRemoval =
+        [](World &world, Pos pos, const BlockState &state, bool) {
+          world.updateNeighbourForOutputSignal(pos, state.block());
+        };
     break;
   case BlockEntityType::Lectern:
     i.useItemOn = &lecternUseItemOn;
@@ -3108,6 +3112,10 @@ void bindStorageBlockInteractions(Block &block) {
   case BlockEntityType::ChiseledBookshelf:
     i.useItemOn = &chiseledBookshelfUseItemOn;
     i.useWithoutItem = &chiseledBookshelfUseWithoutItem;
+    block.behaviours_.affectNeighborsAfterRemoval =
+        [](World &world, Pos pos, const BlockState &state, bool) {
+          world.updateNeighbourForOutputSignal(pos, state.block());
+        };
     break;
   case BlockEntityType::Shelf:
     if (endsWith(name, "_shelf")) {
@@ -3123,6 +3131,10 @@ void bindStorageBlockInteractions(Block &block) {
   case BlockEntityType::DecoratedPot:
     i.useItemOn = &decoratedPotUseItemOn;
     i.useWithoutItem = &decoratedPotUseWithoutItem;
+    block.behaviours_.affectNeighborsAfterRemoval =
+        [](World &world, Pos pos, const BlockState &state, bool) {
+          world.updateNeighbourForOutputSignal(pos, state.block());
+        };
     break;
   case BlockEntityType::Bell:
     i.useWithoutItem = &bellUseWithoutItem;
