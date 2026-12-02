@@ -137,10 +137,10 @@
                 "nameZh": "全量方块行为审计标记",
                 "nameEn": "Block Behavior Audit Coverage",
                 "status": "incomplete",
-                "summaryZh": "blocks_registry.inc 中 633 个方块为 supported=true，仍有 535 个方块保持 supported=false（如树叶、树苗、作物、耕地、海带、气泡柱、海绵、铜门/灯笼/避雷针等），在受管理存档读取与生存放置时被拒绝。",
-                "summaryEn": "633 of 1,168 blocks have supported=true in blocks_registry.inc, while 535 remain supported=false (leaves, saplings, crops, farmland, kelp, bubble_column, sponge, copper doors/lanterns/lightning rods, etc.) and are rejected by managed Anvil loading and survival placement.",
-                "evidenceZh": "统计 blocks_registry.inc 共 1,168 条定义，其中 supported=true 633 项、supported=false 535 项；terrain_codec.cpp 与 session_world_interaction.cpp 按此准入。",
-                "evidenceEn": "Direct count of blocks_registry.inc shows 633 supported=true and 535 supported=false blocks; gated in terrain_codec.cpp and session_world_interaction.cpp.",
+                "summaryZh": "blocks_registry.inc 中 641 个方块为 supported=true，仍有 527 个方块保持 supported=false（如树叶、树苗、作物、耕地、海带、气泡柱、铜门/灯笼/避雷针等），在受管理存档读取与生存放置时被拒绝。",
+                "summaryEn": "641 of 1,168 blocks have supported=true in blocks_registry.inc, while 527 remain supported=false (leaves, saplings, crops, farmland, kelp, bubble_column, copper doors/lanterns/lightning rods, etc.) and are rejected by managed Anvil loading and survival placement.",
+                "evidenceZh": "统计 blocks_registry.inc 共 1,168 条定义，其中 supported=true 641 项、supported=false 527 项；terrain_codec.cpp 与 session_world_interaction.cpp 按此准入。",
+                "evidenceEn": "Direct count of blocks_registry.inc shows 641 supported=true and 527 supported=false blocks; gated in terrain_codec.cpp and session_world_interaction.cpp.",
                 "codeRefs": [
                   "src/generated/blocks_registry.inc",
                   "BLOCK_TODO.md",
@@ -733,18 +733,18 @@
           },
           {
             "id": "blocks.sculk_and_drops",
-            "nameZh": "幽匿系统、掉落与未实现特性",
-            "nameEn": "Sculk Blocks, Drops & Unimplemented Features",
-            "summaryZh": "幽匿系列共振与蔓延方块、方块战利品与经验球掉落、海绵/海龟蛋等特殊方块及音效粒子广播缺口。",
-            "summaryEn": "Sculk resonance and spreading blocks, block loot & break XP, sponge/turtle egg special blocks, and sound/particle/LevelEvent gaps.",
+            "nameZh": "幽匿系统、掉落与特殊方块",
+            "nameEn": "Sculk Blocks, Drops & Special Blocks",
+            "summaryZh": "幽匿系列共振与蔓延方块、方块战利品与经验球掉落、海绵/海龟蛋等特殊方块及音效粒子广播。",
+            "summaryEn": "Sculk resonance and spreading blocks, block loot & break XP, sponge/turtle egg special blocks, and sound/particle/LevelEvent broadcasts.",
             "children": [
               {
                 "id": "blocks.sculk_and_drops.sculk",
                 "nameZh": "幽匿感测体、尖啸体、催发体与幽匿脉",
                 "nameEn": "Sculk Sensors, Shrieker, Catalyst & Vein",
                 "status": "done",
-                "summaryZh": "SculkSensor 与 CalibratedSculkSensor 振动共振、频率过滤、羊毛遮挡与信号输出；SculkShrieker 警告升级与黑暗效果（监守者生成本身为 TODO）；SculkCatalyst 的 SculkSpreader 蔓延与紫水晶共振；SculkVein 放置与形状更新。",
-                "summaryEn": "SculkSensor & CalibratedSculkSensor resonance, frequency filtering, wool occlusion, and signal output; SculkShrieker warning tracking & darkness (Warden entity spawn TODO); SculkCatalyst SculkSpreader & amethyst resonance; SculkVein placement & updateShape.",
+                "summaryZh": "SculkSensor 与 CalibratedSculkSensor 振动共振、频率过滤、羊毛遮挡与信号输出；SculkShrieker 警告升级、黑暗效果与 Warden 监守者生成；SculkCatalyst 的 SculkSpreader 蔓延与紫水晶共振；SculkVein 放置与形状更新。",
+                "summaryEn": "SculkSensor & CalibratedSculkSensor resonance, frequency filtering, wool occlusion, and signal output; SculkShrieker warning tracking, darkness, and Warden entity spawning; SculkCatalyst SculkSpreader & amethyst resonance; SculkVein placement & updateShape.",
                 "evidenceZh": "sculk_blocks.cpp 与 sculk_entities.cpp 由 sculk_blocks_tests（9 组测试）完整覆盖。",
                 "evidenceEn": "Implemented in sculk_blocks.cpp and sculk_entities.cpp; verified by 9 test functions in sculk_blocks_tests.",
                 "codeRefs": [
@@ -1780,10 +1780,10 @@
           },
           {
             "id": "entities.mobs",
-            "nameZh": "生物谱系实现（65 已支持 / 23 未支持）",
-            "nameEn": "Mob Roster (65 Supported / 23 Unsupported)",
-            "summaryZh": "对照 26.1 DefaultAttributes 共 88 种生物规格：已支持 65 种（含潜影贝），剩余 23 种（含 Boss 与 Warden）未支持。",
-            "summaryEn": "88 mob specs aligned to 26.1 DefaultAttributes: 65 supported (including Shulker) and 23 unsupported (including Bosses and Warden).",
+            "nameZh": "生物谱系实现（88/88 全量已支持）",
+            "nameEn": "Mob Roster (88/88 Supported)",
+            "summaryZh": "对照 26.1 DefaultAttributes 全部 88 种生物规格均已支持（含末影龙 + EndDragonFight、凋灵、Warden、远古守卫者、灾厄村民家族与 26.1 劫掠系统及全部长尾与 26.1 新生物）。",
+            "summaryEn": "All 88 mob specs aligned to 26.1 DefaultAttributes are supported (including EnderDragon + EndDragonFight, Wither, Warden, ElderGuardian, Illagers + 26.1 Raids, and all remaining passive/26.1 mobs).",
             "children": [
               {
                 "id": "entities.mobs.livestock_and_pets",
