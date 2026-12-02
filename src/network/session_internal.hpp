@@ -49,10 +49,12 @@ inline bool isCreativeItemSupported(const Item &item) {
 // 判定目标位置现有方块是否可被手持物品直接替换放置；分派至 `Block::canBeReplaced`。
 inline bool canReplaceForPlacement(const BlockState &state, const ItemStack &held,
                             double hitY, Direction face,
-                            bool replacingClickedOnBlock) {
+                            bool replacingClickedOnBlock,
+                            bool sneaking = false) {
   BlockPlaceContext ctx;
   ctx.clickedFace = face;
   ctx.hitY = hitY;
+  ctx.sneaking = sneaking;
   ctx.replacingClickedOnBlock = replacingClickedOnBlock;
   ctx.heldItem = held.empty() ? nullptr : &held;
   return state.block().canBeReplaced(state, ctx);

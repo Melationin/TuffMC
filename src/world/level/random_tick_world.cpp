@@ -287,6 +287,44 @@ public:
     return eyeblossomOpenIn(world_);
   }
 
+  float turtleEggHatchChance() const override {
+    return turtleEggHatchChanceIn(world_);
+  }
+
+  void playSound(std::string_view soundId, SoundSource source, Pos pos,
+                 float volume, float pitch) override {
+    world_.playSound(soundId, source, pos, volume, pitch);
+  }
+
+  void levelEventBlockState(int type, Pos pos,
+                            const BlockState &state) override {
+    world_.levelEventBlockState(type, pos, state);
+  }
+
+  bool spawnHatchedTurtle(Pos pos, int eggIndex) override {
+    std::shared_ptr<Mob> turtle = createMob(world_, "minecraft:turtle");
+    if (!turtle)
+      return false;
+    turtle->setAge(Mob::kBabyStartAge);
+    turtle->setHomeTo(pos, 16);
+    turtle->setSpawnReason(EntitySpawnReason::Breeding);
+    turtle->setPos(static_cast<double>(pos.x) + 0.3 +
+                       static_cast<double>(eggIndex) * 0.2,
+                   static_cast<double>(pos.y),
+                   static_cast<double>(pos.z) + 0.3);
+    turtle->oldPosition = turtle->position;
+    turtle->yaw = 0.0f;
+    turtle->oldYaw = 0.0f;
+    turtle->pitch = 0.0f;
+    turtle->oldPitch = 0.0f;
+    turtle->setYHeadRot(0.0f);
+    turtle->yHeadRotO = 0.0f;
+    turtle->yBodyRot = 0.0f;
+    turtle->yBodyRotO = 0.0f;
+    world_.addEntity(std::move(turtle));
+    return true;
+  }
+
   bool dropBlockResources(Pos pos, const BlockState &state,
                           Random &random) override {
     (void)random;

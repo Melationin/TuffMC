@@ -561,3 +561,17 @@
   - `cmake --build build --parallel 8`：0 错误、改动文件 0 新增告警；`tuff_core` 防火墙干净。
   - `ctest --test-dir build --output-on-failure -j8`：**109/109 全部通过**（含新增 `ender_dragon` 测试套件）。
 - 明确没做：未运行真实 26.1 JVM 服务端差分验证；末地传送门跨维传送主循环与剩余 16 种骨架方块实体（如 `CreakingHeartBlockEntity`）保持既有边界与 `// TODO`。
+
+---
+
+### 2026-12-02 — 海绵吸水、海龟蛋孵化与杂项特殊方块（`blocks.sculk_and_drops.sponge_turtle_misc`）
+
+- 范围（对照 26.1 Java 源码 `SpongeBlock`、`WetSpongeBlock`、`TurtleEggBlock`、`MossyCarpetBlock`、`GlowLichenBlock`/`MultifaceBlock`/`MultifaceSpreader`、`FrogspawnBlock`、`SnifferEggBlock`、`DriedGhastBlock`、`NetherPortalBlock`）：
+  1. **海绵与湿海绵（`aquatic_blocks.cpp`）**：`SpongeBlock` 放置与邻居更新触发最大深度 6、最多 64 格 BFS 吸水（排水、含水宿主清空、`kelp`/`kelp_plant`/`seagrass`/`tall_seagrass`/`bubble_column` 清理并转为 `wet_sponge` 与音效）；`WetSpongeBlock` 在蒸发维度（`world.waterEvaporates`）转为 `sponge` + `LevelEvents::PARTICLES_WATER_EVAPORATING`（2009）与音效。
+  2. **海龟蛋（`aquatic_blocks.cpp`、`random_tick.{hpp,cpp}`、`random_tick_world.cpp`、`entity_behaviours.cpp`、`session_world_interaction.cpp`）**：实现 26.1 `turtleEggHatchChanceIn`（`[21062, 21905)` 为 `1.0f`，其余 `0.002f`）、沙上随机刻 `0→1→2` 孵化 1..4 只带 `homePosition` 幼年 `minecraft:turtle`、放置叠蛋 1..4、`stepOn`（1/100 非潜行）与 `fallOn`（1/3，豁免僵尸/海龟/蝙蝠、遵循 `mobGriefing`）踩碎、`playerDestroy` 逐颗减蛋。
+  3. **苍白苔藓毯与发光地衣（`plant_and_flora_blocks.cpp`、`interaction_behaviours.cpp`）**：`pale_moss_carpet` 完整 `bottom` + 四向 `WallSide` 状态机与骨粉 topper；`glow_lichen` 完整 `MultifaceBlock` + `MultifaceSpreader`（`SamePosition`/`SamePlane`/`WrapAround`）与含水剪枝，移除两处 `TODO(Batch 7)`。
+  4. **孵化类杂项方块与注册表**：`frogspawn` 接线生成 2..5 只持久 `minecraft:tadpole`（移除原 TODO）；`sniffer_egg` 实现苔藓块加速（12000t / 24000t）并孵化幼年 `minecraft:sniffer`；`dried_ghast` 实现含水补水 `0..3` 孵化幼年 `minecraft:happy_ghast` 及离水干燥；核验 `NetherPortalBlock` 26.1 放置与既有 `rotate`/`updateShape`/`randomTick`；将上述 8 个方块纳入 `SUPPORTED_BLOCKS`（`633 → 641`）并同步 `docs/progress-tree.json`（全仓完成节点 92 → **93 / 110**）、`BLOCK_TODO.md`、`docs/compatibility.md`、`README.md`。
+- 构建与验证：
+  - `cmake --build build --parallel 8`：0 错误、0 新增告警；`tuff_core` 防火墙干净。
+  - `ctest --test-dir build --output-on-failure -j8`：**110/110 全部通过**（含新增 `sponge_turtle_misc` 套件）。
+- 明确没做：未运行真实 26.1 JVM 服务端差分验证；`NetherPortalBlock` 表现层客户端粒子按既有边界保留。

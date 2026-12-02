@@ -96,7 +96,19 @@ public:
   // `toBoolean(fallback)` 折叠为当前开合状态。26.1 的 `EyeblossomBlock` 与
   // `FlowerPotBlock` 只读取这一个环境属性，因此本槽位不依赖通用属性系统。
   virtual std::optional<bool> eyeblossomOpen() const { return std::nullopt; }
+  // 对应 `Level.environmentAttributes().getValue(EnvironmentAttributes.TURTLE_EGG_HATCH_CHANCE, pos)`：
+  // 26.1 默认值为 0.002F，`Timelines.OVERWORLD_DAY` 在 [21062, 21905) 为 1.0F。
+  virtual float turtleEggHatchChance() const { return 0.002f; }
+  virtual void playSound(std::string_view, SoundSource, Pos, float, float) {}
+  virtual void levelEventBlockState(int, Pos, const BlockState &) {}
+  virtual bool spawnHatchedTurtle(Pos, int) { return false; }
 };
+
+/// 对应 `Level.environmentAttributes().getValue(EnvironmentAttributes.TURTLE_EGG_HATCH_CHANCE, pos)`：
+/// 26.1 `EnvironmentAttributes.TURTLE_EGG_HATCH_CHANCE` 默认 0.002F，
+/// `Timelines.OVERWORLD_DAY` 在 `[21062, 21905)` 期间通过 `EasingType.CONSTANT`
+/// 与 `FloatModifier.MAXIMUM` 提升为 `1.0F`。
+float turtleEggHatchChanceIn(const World &world);
 
 struct FireOdds {
   int ignite = 0;

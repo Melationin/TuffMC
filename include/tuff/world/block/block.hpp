@@ -566,6 +566,8 @@ struct BlockInteractionBehaviours {
                                  const BlockState &state);
   using PlayerWillDestroyFn = void (*)(World &world, Pos pos,
                                        const BlockState &state, bool creative);
+  using PlayerDestroyFn = void (*)(World &world, Pos pos,
+                                   const BlockState &state);
   // 对应 `BonemealableBlock` 的两段式契约（`BonemealableBlock.java:14-18`）：
   // `isValidBonemealTarget(LevelReader, BlockPos, BlockState)` 判定是否可催熟，
   // `isBonemealSuccess(Level, RandomSource, BlockPos, BlockState)` 判定本次是否真正生效
@@ -586,6 +588,7 @@ struct BlockInteractionBehaviours {
   CanSurviveFn canSurvive = nullptr;
   SetPlacedByFn setPlacedBy = nullptr;
   PlayerWillDestroyFn playerWillDestroy = nullptr;
+  PlayerDestroyFn playerDestroy = nullptr;
   IsValidBonemealTargetFn isValidBonemealTarget = nullptr;
   IsBonemealSuccessFn isBonemealSuccess = nullptr;
   PerformBonemealFn performBonemeal = nullptr;
@@ -747,6 +750,7 @@ public:
   void setPlacedBy(World &world, Pos pos, const BlockState &state) const;
   void playerWillDestroy(World &world, Pos pos, const BlockState &state,
                          bool creative) const;
+  void playerDestroy(World &world, Pos pos, const BlockState &state) const;
   // 对应 `BonemealableBlock.isValidBonemealTarget`：未绑定槽位时返回 false
   //（相当于该方块未实现 `BonemealableBlock`）。
   bool isValidBonemealTarget(const World &world, Pos pos,

@@ -82,11 +82,6 @@ void bindInteractionBehaviours(Block &block) {
     i.getStateForPlacement = &genericFacingGetStateForPlacement;
   }
 
-  // TODO(Batch 7)：`PALE_MOSS_CARPET`（`MossyCarpetBlock`）的
-  // `createTopperWithSideChance` 侧壁状态机尚未建模，因此不绑定骨粉槽位。
-  // TODO(Batch 7)：`GLOW_LICHEN`（`GlowLichenBlock`）的
-  // `MultifaceSpreader.canSpreadInAnyDirection` 尚未建模。
-
   // Batch 5：13 种「存储型」方块实体所在方块的 useItemOn / useWithoutItem。
   // 放在最后，保证它只填补上面各家族没有覆盖到的方块——既有 13 种 BE 与
   // 其它已绑定交互的方块一个字节都不受影响。
@@ -137,6 +132,11 @@ void Block::playerWillDestroy(World &world, Pos pos, const BlockState &state,
                               bool creative) const {
   if (interactionBehaviours_.playerWillDestroy)
     interactionBehaviours_.playerWillDestroy(world, pos, state, creative);
+}
+
+void Block::playerDestroy(World &world, Pos pos, const BlockState &state) const {
+  if (interactionBehaviours_.playerDestroy)
+    interactionBehaviours_.playerDestroy(world, pos, state);
 }
 
 bool Block::isValidBonemealTarget(const World &world, Pos pos,

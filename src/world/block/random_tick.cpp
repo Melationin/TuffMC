@@ -51,11 +51,18 @@ void bindRandomTickBehaviour(Block &block) {
   static const auto kEyeblossomMap =
       buildBinderMap(std::span<const BlockBehavioursEntry>(kEyeblossomEntries));
   bindFromMap(kEyeblossomMap, block, block.behaviours_);
-
-  // TODO: TURTLE_EGG（阻塞于 `EntityType.TURTLE` 与 `TURTLE_EGG_HATCH_CHANCE`
-  // 环境属性；26.1 `TurtleEggBlock.randomTick` 还需要实体查询与 `gameEvent`）。
 }
 } // namespace detail
+
+float turtleEggHatchChanceIn(const World &world) {
+  const DimensionTypeSpec &dim = world.dimension();
+  if (dim.hasFixedTime || dim.defaultClock != "minecraft:overworld")
+    return 0.002f;
+  std::int64_t ticks = world.dayTime() % 24000;
+  if (ticks < 0)
+    ticks += 24000;
+  return (ticks >= 21062 && ticks < 21905) ? 1.0f : 0.002f;
+}
 
 std::optional<bool> RandomTickAccess::canSpreadGrassSurvive(BlockState state,
                                                             Pos above) const {

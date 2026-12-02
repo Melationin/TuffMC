@@ -16,7 +16,7 @@
   - `NoteBlock`：改用 `metadata().instrument` O(1) 查表，并处理上方生物头颅（`zombie`、`skeleton` 等）覆写音色。
 
 ### 明确未完成（待逐项实现与校验）
-- **`Block::supported()` 行为审计标记**：全量光学状态已注册；在原有 167 个方块基础上，经对齐双层台阶不可含水及建筑方块（台阶 62、楼梯 58、墙 26、栅栏 13、栅栏门 12、柱状/链 66、栏杆/玻璃板 26、带釉陶瓦 16、染色玻璃/遮光玻璃 17、混凝土 16、陶瓦 16、铜格栅 8、苔藓地毯及已审计常规建筑块）特殊放置与形状更新规则后，目前共 **633 个**方块为 `true`；其余 **535 个**方块的 `Block::supported()` 仍保持 `false`。
+- **`Block::supported()` 行为审计标记**：全量光学状态已注册；在原有 167 个方块基础上，经对齐双层台阶不可含水、建筑方块（台阶 62、楼梯 58、墙 26、栅栏 13、栅栏门 12、柱状/链 66、栏杆/玻璃板 26、带釉陶瓦 16、染色玻璃/遮光玻璃 17、混凝土 16、陶瓦 16、铜格栅 8、苔藓地毯及已审计常规建筑块）及海绵/海龟蛋/青蛙卵/嗅探兽蛋/干涸恶魂/苍白苔藓毯/发光地衣（+8 个）的特殊行为后，目前共 **641 个**方块为 `true`；其余 **527 个**方块的 `Block::supported()` 仍保持 `false`。
   - 计数口径：直接统计 `src/generated/blocks_registry.inc` 中每条 `BlockMetadata` 的第 4 个字段（`supported`）。旧的「547 / 621」已过期。
   - `supported` 的语义是**存盘 / 放置 / 网络接受**的准入门槛（`src/world/chunk/terrain_codec.cpp:79`、`src/world/level/chunk_manager/residency_persistence.cpp:163`、`src/network/session_world_interaction.cpp:390`），**不是「行为已实现」标记**；许多 `supported=false` 的方块已有部分实现。
   - `scripts/generate_blocks_data.py` 曾漏登记 23 个早期手工标记的方块（`furnace`/`blast_furnace`/`smoker`/`brewing_stand`/`enchanting_table`/`frosted_ice` + 17 个 `shulker_box`）；重跑生成器会让它们退回 `supported=false`，使已存盘区块在 `terrain_codec.cpp:79` 被拒绝读入。该缺口已在 Batch 5 补进 `SUPPORTED_BLOCKS`，重跑后 `blocks_registry.inc` **逐字节未变**（超集校验 PASS）。
@@ -28,7 +28,7 @@
     - **树叶自然衰减**：`src/world/block/block_leaves.cpp` 已实现 `LeavesBlock.updateShape → scheduleTick(1) → tick → updateDistance` 与 `randomTick` 衰减。
     - **眼球花昼夜切换**：`src/world/block/block_eyeblossom.cpp` 已实现 `open_eyeblossom` / `closed_eyeblossom` 基于维度时间与邻近连锁的开闭切换及 `GameEventId::BlockChange`（通用 `EnvironmentAttributes` 查询仍待补全）。
   - **仍未完成**：
-    - `turtle_egg` 孵化（阻塞于 Turtle 实体与 `EnvironmentAttributes`）；`nether_portal` 的 `getStateForPlacement`（粒子属表现层）。
+    - `Block::supported()` 尚未覆盖剩余未审计方块；`NetherPortalBlock` 仅未接入客户端表现层粒子（`getStateForPlacement` 在 26.1 原版亦未覆写）。
 - **方块实体与事件逻辑**：`BlockEntityType` 覆盖 **49 种**协议类型（`include/tuff/world/block/entity/block_entity.hpp`，`kTypeDescs` 50 项按协议顺序，`bindBlockEntityType` 覆盖全部 201 个带 `has_block_entity` 标记的方块）；完整 26.1 **`BlockEvent`** 与 **`GameEvent` / `VibrationSystem`** 均已接入。
   - **已实现业务逻辑**：`Piston`、`Chest`/`TrappedChest`、`Barrel`、`Dispenser`/`Dropper`、`Hopper`、`Comparator`、`ShulkerBox`、`BrewingStand`、`Furnace`/`BlastFurnace`/`Smoker`、`Sign`/`HangingSign`、`Banner`、`Skull`、`Bed`、`Lectern`、`Jukebox`、`DecoratedPot`、`ChiseledBookshelf`、`CopperGolemStatue`、`Bell`、`EnderChest`、`SculkSensor`、`CalibratedSculkSensor`、`SculkShrieker`、`SculkCatalyst`（含 `SculkSpreader` 与紫水晶共振），以及部分实现的 `Campfire`、`Beehive`、`Shelf`、`Brushable`、`MobSpawner`、`EndGateway`。实现集中在 `src/world/block/entity/{containers,storage_entities,sculk_entities,piston,block_entity}.cpp`。
   - **仅 NBT 骨架**：`crafter`、`trial_spawner`、`vault`、`command_block`、`structure_block`、`jigsaw`、`beacon`、`conduit`、`end_portal`、`enchanting_table`、`creaking_heart`、`daylight_detector` 等，能创建并能无损往返 NBT，但无完整专项 tick/菜单/同步逻辑。
@@ -215,10 +215,8 @@
   `minecraft:pale_oak_leaves`、`minecraft:mangrove_leaves`、`minecraft:azalea_leaves`、
   `minecraft:flowering_azalea_leaves`：已逐项对照注册状态与随机刻资格；距离传播、
   衰减、含水和放置尚未实现，红树叶生成胎生苗等各自特殊行为也未实现，保持未支持。
-- `minecraft:sponge`：已核对 `SpongeBlock`；放置和邻居变化触发的最大深度 6、最多
-  64 个水方块的广度优先吸水、方块实体和掉落处理尚未实现，不注册简化行为。
-- `minecraft:wet_sponge`：已核对 `WetSpongeBlock`；放置时按环境属性蒸发、事件和
-  音效的行为尚未实现，不注册简化行为。
+- `minecraft:sponge`：已实现 `SpongeBlock` 放置与邻居变化触发的深度 6 / 最多 64 格 BFS 吸水（排水、含水宿主流体清除、海带/海草/气泡柱清理并转为 `wet_sponge` 及音效）。
+- `minecraft:wet_sponge`：已实现 `WetSpongeBlock` 放置时在蒸发维度（`waterEvaporates`）转为 `sponge` 并广播 `LevelEvents::PARTICLES_WATER_EVAPORATING` 与音效。
 - `minecraft:glass`：已核对单状态、无导电、完整碰撞、光照、音符盒踩镲与非随机刻；
   工具与战利品、音效和客户端相邻面渲染仍待实现。
 - `minecraft:lapis_ore` 和 `minecraft:deepslate_lapis_ore`：已对照单状态、强度及底鼓音色；

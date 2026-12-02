@@ -5,6 +5,7 @@
 #include "tuff/world/block/bonemeal.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/level/portal.hpp"
 #include "tuff/world/levelgen/feature.hpp"
 
 #include <array>
@@ -461,6 +462,376 @@ bool netherrackBonemeal(World &world, Pos pos, const BlockState &) {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// MultifaceBlock & MultifaceSpreader (GlowLichenBlock) & MossyCarpetBlock
+// ---------------------------------------------------------------------------
+bool multifaceCanAttachTo(World &world, Direction dirToNeighbour,
+                          Pos neighbourPos, const BlockState &neighbourState) {
+  return faceSturdy(world, neighbourPos, neighbourState,
+                    opposite(dirToNeighbour), SupportType::Full);
+}
+
+bool multifaceCanAttachTo(World &world, Pos pos, Direction dirToNeighbour) {
+  const Pos neighbourPos = pos.relative(dirToNeighbour);
+  return multifaceCanAttachTo(world, dirToNeighbour, neighbourPos,
+                              world.getBlock(neighbourPos));
+}
+
+bool multifaceHasFace(const BlockState &state, Direction dir) noexcept {
+  const std::string_view prop = detail::multifaceFacePropertyName(dir);
+  return !prop.empty() && state.getView(prop, "false") == "true";
+}
+
+bool multifaceHasAnyFace(const BlockState &state) noexcept {
+  for (Direction d : detail::kAllDirections) {
+    if (multifaceHasFace(state, d))
+      return true;
+  }
+  return false;
+}
+
+bool multifaceHasAnyVacantFace(const BlockState &state) noexcept {
+  for (Direction d : detail::kAllDirections) {
+    if (!multifaceHasFace(state, d))
+      return true;
+  }
+  return false;
+}
+
+bool multifaceIsValidStateForPlacement(World &world, const Block &block,
+                                      const BlockState &oldState,
+                                      Pos placementPos,
+                                      Direction placementDir) {
+  if (!oldState.is(block) || !multifaceHasFace(oldState, placementDir)) {
+    const Pos neighbourPos = placementPos.relative(placementDir);
+    return multifaceCanAttachTo(world, placementDir, neighbourPos,
+                                world.getBlock(neighbourPos));
+  }
+  return false;
+}
+
+std::optional<BlockState> multifaceGetStateForPlacement(const Block &block,
+                                                        const BlockState &oldState,
+                                                        World &world,
+                                                        Pos placementPos,
+                                                        Direction placementDir) {
+  if (!multifaceIsValidStateForPlacement(world, block, oldState, placementPos,
+                                         placementDir)) {
+    return std::nullopt;
+  }
+  BlockState newState = block.defaultState();
+  if (oldState.is(block)) {
+    newState = oldState;
+  } else if (fluidStateOf(oldState).isSourceOfType(Fluids::water())) {
+    newState = newState.with("waterlogged", "true");
+  }
+  return newState.with(detail::multifaceFacePropertyName(placementDir), "true");
+}
+
+std::optional<BlockState>
+multifaceGetStateForPlacementCtx(World &world, const Block &block,
+                                 const BlockPlaceContext &ctx) {
+  const BlockState oldState = world.getBlock(ctx.targetPos);
+  for (Direction dir : lookingDirections(ctx.playerYaw, ctx.playerPitch)) {
+    if (auto placed = multifaceGetStateForPlacement(block, oldState, world,
+                                                    ctx.targetPos, dir)) {
+      return placed;
+    }
+  }
+  return std::nullopt;
+}
+
+bool multifaceCanBeReplaced(const BlockState &state,
+                            const BlockPlaceContext &ctx) {
+  if (!ctx.heldItem || ctx.heldItem->id() != state.block().name())
+    return true;
+  return multifaceHasAnyVacantFace(state);
+}
+
+bool multifaceCanSurvive(World &world, Pos pos, const BlockState &state) {
+  bool hasAtLeastOneFace = false;
+  for (Direction dir : detail::kAllDirections) {
+    if (multifaceHasFace(state, dir)) {
+      if (!multifaceCanAttachTo(world, pos, dir))
+        return false;
+      hasAtLeastOneFace = true;
+    }
+  }
+  return hasAtLeastOneFace;
+}
+
+BlockState multifaceUpdateShape(World &world, Pos pos, const BlockState &state,
+                                Direction dirToNeighbour, Pos neighbourPos,
+                                const BlockState &neighbourState) {
+  if (!multifaceHasAnyFace(state))
+    return airState();
+  if (multifaceHasFace(state, dirToNeighbour) &&
+      !multifaceCanAttachTo(world, dirToNeighbour, neighbourPos,
+                            neighbourState)) {
+    const BlockState removed =
+        state.with(detail::multifaceFacePropertyName(dirToNeighbour), "false");
+    return multifaceHasAnyFace(removed) ? removed : airState();
+  }
+  return state;
+}
+
+struct MultifaceSpreadPos {
+  Pos pos{};
+  Direction face = Direction::Down;
+};
+
+enum class MultifaceSpreadType : std::uint8_t {
+  SamePosition = 0,
+  SamePlane = 1,
+  WrapAround = 2,
+};
+
+MultifaceSpreadPos multifaceSpreadPos(MultifaceSpreadType type, Pos pos,
+                                      Direction spreadDir,
+                                      Direction fromFace) noexcept {
+  switch (type) {
+  case MultifaceSpreadType::SamePosition:
+    return MultifaceSpreadPos{pos, spreadDir};
+  case MultifaceSpreadType::SamePlane:
+    return MultifaceSpreadPos{pos.relative(spreadDir), fromFace};
+  case MultifaceSpreadType::WrapAround:
+    return MultifaceSpreadPos{pos.relative(spreadDir).relative(fromFace),
+                              opposite(spreadDir)};
+  }
+  return MultifaceSpreadPos{pos, spreadDir};
+}
+
+bool multifaceSpreaderStateCanBeReplaced(const Block &block,
+                                         const BlockState &existingState) {
+  return existingState.isAir() || existingState.is(block) ||
+         (existingState.is(Blocks::WATER) &&
+          fluidStateOf(existingState).isSource());
+}
+
+bool multifaceSpreaderCanSpreadInto(World &world, const Block &block,
+                                    const MultifaceSpreadPos &sp) {
+  const BlockState existingState = world.getBlock(sp.pos);
+  return multifaceSpreaderStateCanBeReplaced(block, existingState) &&
+         multifaceIsValidStateForPlacement(world, block, existingState, sp.pos,
+                                           sp.face);
+}
+
+std::optional<MultifaceSpreadPos> multifaceSpreaderGetSpread(
+    const BlockState &state, World &world, const Block &block, Pos pos,
+    Direction startingFace, Direction spreadDirection) {
+  if (axisOfDirection(spreadDirection) == axisOfDirection(startingFace))
+    return std::nullopt;
+  if (!multifaceHasFace(state, startingFace) ||
+      multifaceHasFace(state, spreadDirection)) {
+    return std::nullopt;
+  }
+  static constexpr std::array<MultifaceSpreadType, 3> kOrder{
+      MultifaceSpreadType::SamePosition, MultifaceSpreadType::SamePlane,
+      MultifaceSpreadType::WrapAround};
+  for (MultifaceSpreadType type : kOrder) {
+    const MultifaceSpreadPos sp =
+        multifaceSpreadPos(type, pos, spreadDirection, startingFace);
+    if (multifaceSpreaderCanSpreadInto(world, block, sp))
+      return sp;
+  }
+  return std::nullopt;
+}
+
+bool multifaceSpreaderCanSpreadInAnyDirection(const BlockState &state,
+                                              World &world, const Block &block,
+                                              Pos pos, Direction startingFace) {
+  for (Direction spreadDir : detail::kAllDirections) {
+    if (multifaceSpreaderGetSpread(state, world, block, pos, startingFace,
+                                   spreadDir)
+            .has_value()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool multifaceSpreaderSpreadFromFaceTowardRandomDirection(
+    const BlockState &state, World &world, const Block &block, Pos pos,
+    Direction startingFace, Random &random) {
+  std::array<Direction, 6> dirs = detail::kAllDirections;
+  detail::fisherYatesShuffleDirections(dirs, random);
+  for (Direction spreadDir : dirs) {
+    if (auto sp = multifaceSpreaderGetSpread(state, world, block, pos,
+                                             startingFace, spreadDir)) {
+      const BlockState oldState = world.getBlock(sp->pos);
+      if (auto ns = multifaceGetStateForPlacement(block, oldState, world,
+                                                  sp->pos, sp->face)) {
+        if (world.setBlock(sp->pos, *ns, 2))
+          return true;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+bool multifaceSpreaderSpreadFromRandomFaceTowardRandomDirection(
+    const BlockState &state, World &world, const Block &block, Pos pos,
+    Random &random) {
+  std::array<Direction, 6> faces = detail::kAllDirections;
+  detail::fisherYatesShuffleDirections(faces, random);
+  for (Direction faceDir : faces) {
+    if (multifaceHasFace(state, faceDir)) {
+      if (multifaceSpreaderSpreadFromFaceTowardRandomDirection(
+              state, world, block, pos, faceDir, random)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool glowLichenIsValidBonemealTarget(const World &world, Pos pos,
+                                     const BlockState &state) {
+  World &mutableWorld = const_cast<World &>(world);
+  for (Direction face : detail::kAllDirections) {
+    if (multifaceSpreaderCanSpreadInAnyDirection(
+            state, mutableWorld, Blocks::GLOW_LICHEN, pos, opposite(face))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool glowLichenBonemeal(World &world, Pos pos, const BlockState &state) {
+  return multifaceSpreaderSpreadFromRandomFaceTowardRandomDirection(
+      state, world, Blocks::GLOW_LICHEN, pos, world.random);
+}
+
+// ---- MossyCarpetBlock (minecraft:pale_moss_carpet) ----
+bool mossyCarpetCanSurvive(World &world, Pos pos, const BlockState &state) {
+  const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
+  return state.getView("bottom", "true") == "true"
+             ? !belowState.isAir()
+             : (belowState.is(Blocks::PALE_MOSS_CARPET) &&
+                belowState.getView("bottom", "true") == "true");
+}
+
+bool mossyCarpetHasFaces(const BlockState &state) noexcept {
+  if (state.getView("bottom", "true") == "true")
+    return true;
+  for (Direction dir : detail::kHorizontalDirections) {
+    if (state.getView(directionName(dir), "none") != "none")
+      return true;
+  }
+  return false;
+}
+
+bool mossyCarpetCanSupportAtFace(World &world, Pos pos, Direction dir) {
+  return dir == Direction::Up ? false : multifaceCanAttachTo(world, pos, dir);
+}
+
+BlockState mossyCarpetGetUpdatedState(BlockState state, World &world, Pos pos,
+                                      bool createSides) {
+  const bool isBase = state.getView("bottom", "true") == "true";
+  createSides = createSides || isBase;
+  std::optional<BlockState> aboveState;
+  std::optional<BlockState> belowState;
+  for (Direction dir : detail::kHorizontalDirections) {
+    const std::string_view prop = directionName(dir);
+    std::string_view side = "none";
+    if (mossyCarpetCanSupportAtFace(world, pos, dir)) {
+      side = createSides ? "low" : state.getView(prop, "none");
+      if (side == "low") {
+        if (!aboveState)
+          aboveState = world.getBlock(pos.relative(Direction::Up));
+        if (aboveState->is(Blocks::PALE_MOSS_CARPET) &&
+            aboveState->getView(prop, "none") != "none" &&
+            aboveState->getView("bottom", "true") != "true") {
+          side = "tall";
+        }
+        if (!isBase) {
+          if (!belowState)
+            belowState = world.getBlock(pos.relative(Direction::Down));
+          if (belowState->is(Blocks::PALE_MOSS_CARPET) &&
+              belowState->getView(prop, "none") == "none") {
+            side = "none";
+          }
+        }
+      }
+    }
+    state = state.with(prop, side);
+  }
+  return state;
+}
+
+template <typename Fn>
+BlockState mossyCarpetCreateTopperWithSideChance(World &world, Pos pos,
+                                                 Fn &&sideSurvivalTest) {
+  const Pos above = pos.relative(Direction::Up);
+  const BlockState abovePrev = world.getBlock(above);
+  const bool isMossyCarpetAbove = abovePrev.is(Blocks::PALE_MOSS_CARPET);
+  const bool aboveNotBase =
+      !isMossyCarpetAbove || abovePrev.getView("bottom", "true") != "true";
+  BlockPlaceContext emptyCtx;
+  const bool canPlaceAbove =
+      isMossyCarpetAbove || abovePrev.block().canBeReplaced(abovePrev, emptyCtx);
+  if (!aboveNotBase || !canPlaceAbove)
+    return airState();
+
+  const BlockState noCarpetBase =
+      Blocks::PALE_MOSS_CARPET.defaultState().with("bottom", "false");
+  BlockState aboveState =
+      mossyCarpetGetUpdatedState(noCarpetBase, world, above, true);
+  for (Direction dir : detail::kHorizontalDirections) {
+    const std::string_view prop = directionName(dir);
+    if (aboveState.getView(prop, "none") != "none" && !sideSurvivalTest()) {
+      aboveState = aboveState.with(prop, "none");
+    }
+  }
+  return (mossyCarpetHasFaces(aboveState) && aboveState != abovePrev)
+             ? aboveState
+             : airState();
+}
+
+std::optional<BlockState>
+mossyCarpetGetStateForPlacement(World &world, const Block &block,
+                                 const BlockPlaceContext &ctx) {
+  return mossyCarpetGetUpdatedState(block.defaultState(), world, ctx.targetPos,
+                                    true);
+}
+
+void mossyCarpetSetPlacedBy(World &world, Pos pos, const BlockState &) {
+  const BlockState topper = mossyCarpetCreateTopperWithSideChance(
+      world, pos, [&] { return world.random.nextInt(2) == 0; });
+  if (!topper.isAir()) {
+    world.setBlock(pos.relative(Direction::Up), topper, 3);
+  }
+}
+
+BlockState mossyCarpetUpdateShape(World &world, Pos pos, const BlockState &state,
+                                  Direction, Pos, const BlockState &) {
+  if (!mossyCarpetCanSurvive(world, pos, state))
+    return airState();
+  const BlockState next = mossyCarpetGetUpdatedState(state, world, pos, false);
+  return mossyCarpetHasFaces(next) ? next : airState();
+}
+
+bool mossyCarpetIsValidBonemealTarget(const World &world, Pos pos,
+                                      const BlockState &state) {
+  if (state.getView("bottom", "true") != "true")
+    return false;
+  World &mutableWorld = const_cast<World &>(world);
+  return !mossyCarpetCreateTopperWithSideChance(mutableWorld, pos,
+                                                [] { return true; })
+              .isAir();
+}
+
+bool mossyCarpetBonemeal(World &world, Pos pos, const BlockState &) {
+  const BlockState topper =
+      mossyCarpetCreateTopperWithSideChance(world, pos, [] { return true; });
+  if (!topper.isAir()) {
+    world.setBlock(pos.relative(Direction::Up), topper, 3);
+    return true;
+  }
+  return false;
+}
+
 } // namespace
 
 namespace detail {
@@ -474,7 +845,7 @@ void bindPlantAndFloraBehaviours(Block &block, BlockBehaviours &b) {
       [](Block &, BlockBehaviours &beh) {
         beh.updateShape = &vegetationUpdateShape;
       };
-  static constexpr std::array<BlockBehavioursEntry, 8> kEntries{{
+  static constexpr std::array<BlockBehavioursEntry, 10> kEntries{{
       {&Blocks::DEAD_BUSH, kBindDry},
       {&Blocks::SHORT_DRY_GRASS, kBindDry},
       {&Blocks::TALL_DRY_GRASS, kBindDry},
@@ -487,6 +858,14 @@ void bindPlantAndFloraBehaviours(Block &block, BlockBehaviours &b) {
       {&Blocks::BUSH, kBindVeg},
       {&Blocks::PALE_HANGING_MOSS,
        [](Block &, BlockBehaviours &beh) { beh.tick = &hangingMossTick; }},
+      {&Blocks::PALE_MOSS_CARPET,
+       [](Block &, BlockBehaviours &beh) {
+         beh.updateShape = &mossyCarpetUpdateShape;
+       }},
+      {&Blocks::GLOW_LICHEN,
+       [](Block &, BlockBehaviours &beh) {
+         beh.updateShape = &multifaceUpdateShape;
+       }},
   }};
   static const auto kMap =
       buildBinderMap(std::span<const BlockBehavioursEntry>(kEntries));
@@ -594,7 +973,7 @@ void bindPlantAndFloraInteractions(Block &block,
         ib.isBonemealSuccess = &alwaysBonemealSuccess;
       };
 
-  static constexpr std::array<BlockInteractionEntry, 30> kEntries{{
+  static constexpr std::array<BlockInteractionEntry, 32> kEntries{{
       {&Blocks::MANGROVE_PROPAGULE,
        [](Block &, BlockInteractionBehaviours &ib) {
          // `MangrovePropaguleBlock` 只覆写 `performBonemeal`，判定沿用 `SaplingBlock`。
@@ -666,6 +1045,24 @@ void bindPlantAndFloraInteractions(Block &block,
        }},
       {&Blocks::MOSS_BLOCK, kBindFeaturePlacer},
       {&Blocks::PALE_MOSS_BLOCK, kBindFeaturePlacer},
+      {&Blocks::PALE_MOSS_CARPET,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.getStateForPlacement = &mossyCarpetGetStateForPlacement;
+         ib.canSurvive = &mossyCarpetCanSurvive;
+         ib.setPlacedBy = &mossyCarpetSetPlacedBy;
+         ib.isValidBonemealTarget = &mossyCarpetIsValidBonemealTarget;
+         ib.isBonemealSuccess = &alwaysBonemealSuccess;
+         ib.performBonemeal = &mossyCarpetBonemeal;
+       }},
+      {&Blocks::GLOW_LICHEN,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.canBeReplaced = &multifaceCanBeReplaced;
+         ib.getStateForPlacement = &multifaceGetStateForPlacementCtx;
+         ib.canSurvive = &multifaceCanSurvive;
+         ib.isValidBonemealTarget = &glowLichenIsValidBonemealTarget;
+         ib.isBonemealSuccess = &alwaysBonemealSuccess;
+         ib.performBonemeal = &glowLichenBonemeal;
+       }},
   }};
   static const auto kMap =
       buildBinderMap(std::span<const BlockInteractionEntry>(kEntries));

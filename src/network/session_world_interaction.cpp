@@ -162,6 +162,7 @@ void Session::playerAction(Reader &in) {
           opts.breaker = playerEntity_.get();
           opts.blockEntity = capturedBe.get();
           world_->dropBlockLoot(targetPos, old, opts);
+          old.block().playerDestroy(*world_, targetPos, old);
         }
         if (old.block().metadata().hardness > 0.0f && !held.empty() &&
             held.item() && held.item()->isDamageable()) {
@@ -310,7 +311,7 @@ void Session::useItemOn(Reader &in) {
   const int handSlot = hand ? 40 : selectedSlot_;
   ItemStack held = inventory_[handSlot];
   const bool clickedReplaceable =
-      canReplaceForPlacement(old, held, hitY, face, true);
+      canReplaceForPlacement(old, held, hitY, face, true, sneaking_);
   const Pos target = clickedReplaceable ? clicked : clicked.relative(face);
   const bool creativeMode = !playerEntity_ || playerEntity_->creative;
   bool itemUseFailed = false;
@@ -455,7 +456,7 @@ void Session::useItemOn(Reader &in) {
     // BucketItem uses server-side raycast on use_item, not block placement.
   } else if (canInteract(clicked) && canInteract(target) && !held.empty() &&
              canReplaceForPlacement(world_->getBlock(target), held, hitY, face,
-                                    clickedReplaceable)) {
+                                    clickedReplaceable, sneaking_)) {
     const std::string placeBlockId(placementBlockNameForItem(held.id()));
     if (isSupportedBlock(placeBlockId) && placeBlockId != "minecraft:air" &&
         placeBlockId != "minecraft:water" && placeBlockId != "minecraft:lava") {

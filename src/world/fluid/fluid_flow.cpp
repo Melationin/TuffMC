@@ -882,6 +882,10 @@ bool placeLiquid(World &world, Pos pos, const BlockState &state,
   // incoming fluid state's own type and tick delay.
   world.scheduleFluidTick(pos, FluidRef(fluidState.getType()),
                           tickDelay(world, fluidState.getType()));
+  if (state.is(Blocks::DRIED_GHAST)) {
+    world.playSound("minecraft:block.dried_ghast.place_in_water",
+                    SoundSource::Blocks, pos, 1.0f, 1.0f);
+  }
   return true;
 }
 

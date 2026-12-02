@@ -1,12 +1,16 @@
 // 水生 / 冰雪 / 流体家族：`Coral*`、`Seagrass*`、`SeaPickle`、`BubbleColumn`、`Frogspawn`、
-// `*Dripleaf*`、`FrostedIce`、`Ice`、`SnowLayer`、`LiquidBlock` 挂钩。
+// `*Dripleaf*`、`FrostedIce`、`Ice`、`SnowLayer`、`Sponge`、`WetSponge`、`TurtleEgg`、`LiquidBlock` 挂钩。
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
+#include "tuff/world/item/item_stack.hpp"
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <string>
 #include <string_view>
 
@@ -376,38 +380,238 @@ bool frogspawnMayPlaceOn(World &world, Pos pos) {
   const BlockState belowState = world.getBlock(belowPos);
   const FluidState belowFluid = fluidStateOf(belowState);
   const bool supported =
-      fluidHasTag(belowFluid.getType(), FluidTag::Water) ||
+      belowFluid.isSourceOfType(Fluids::water()) ||
       world.hasBlockTag(belowState, "minecraft:supports_frogspawn")
           .value_or(false);
   return supported && fluidStateOf(world.getBlock(pos)).isEmpty();
 }
 
-// TODO: `FrogspawnBlock.spawnTadpoles`（`FrogspawnBlock.java:130-150`）：
-//   `int n = random.nextInt(2, 6)`；每只 `Tadpole` 用
-//   `Mth.clamp(random.nextDouble(), 0.2F, 0.7999999970197678)` 分别偏移 x/z，
-//   `y = pos.getY() - 0.5`，`yRot = random.nextInt(1, 361)`，再
-//   `setPersistenceRequired()` + `addFreshEntity`。
-//
-// 阻塞点：`minecraft:tadpole` 在 `src/world/entity/mob.cpp:126` 的 `kMobTypeSpecs`
-// 里**没有** `MobSpecFlag::Supported`（只有 `kBaby16 | kWater`），
-// 因此 `createMob("minecraft:tadpole")` 会走到
-// `tuff: createMob rejected non-mob or unsupported type` 分支并返回 nullptr。
-// 也就是说本仓库把蝌蚪登记成「已知但未实现行为」的生物，不能生成。
-// 强行生成只会打印错误并返回空，属于用空实现冒充，因此这里保留 TODO，
-// **不做**部分实现、也不消耗 `random.nextInt(2, 6)` 等随机数（否则会改变随机流）。
+void frogspawnOnPlace(World &world, Pos pos, const BlockState &state,
+                      const BlockState &, bool) {
+  const int delay = 3600 + world.random.nextInt(12000 - 3600);
+  world.scheduleTick(pos, state.block(), delay);
+}
+
+BlockState frogspawnUpdateShape(World &world, Pos pos, const BlockState &state,
+                                Direction, Pos, const BlockState &) {
+  return frogspawnMayPlaceOn(world, pos) ? state : airState();
+}
+
+bool frogspawnCanSurvive(World &world, Pos pos, const BlockState &) {
+  return frogspawnMayPlaceOn(world, pos);
+}
+
+void frogspawnSpawnTadpoles(World &world, Pos pos, Random &random) {
+  const int tadpoleAmount = 2 + random.nextInt(4);
+  for (int i = 1; i <= tadpoleAmount; ++i) {
+    auto tadpole = createMob(world, "minecraft:tadpole");
+    if (!tadpole)
+      continue;
+    const double xPos =
+        static_cast<double>(pos.x) +
+        std::clamp(random.nextDouble(), static_cast<double>(0.2f),
+                   0.7999999970197678);
+    const double zPos =
+        static_cast<double>(pos.z) +
+        std::clamp(random.nextDouble(), static_cast<double>(0.2f),
+                   0.7999999970197678);
+    const float yRot = static_cast<float>(1 + random.nextInt(360));
+    tadpole->setPos(xPos, static_cast<double>(pos.y) - 0.5, zPos);
+    tadpole->oldPosition = tadpole->position;
+    tadpole->yaw = yRot;
+    tadpole->oldYaw = yRot;
+    tadpole->pitch = 0.0f;
+    tadpole->oldPitch = 0.0f;
+    tadpole->setYHeadRot(yRot);
+    tadpole->yHeadRotO = yRot;
+    tadpole->yBodyRot = yRot;
+    tadpole->yBodyRotO = yRot;
+    tadpole->setPersistenceRequired();
+    tadpole->setSpawnReason(EntitySpawnReason::Breeding);
+    world.addEntity(std::move(tadpole));
+  }
+}
 
 void frogspawnTick(World &world, Pos pos, const BlockState &, Random &random) {
   if (!frogspawnMayPlaceOn(world, pos)) {
     detail::destroyBlockWithFluidFallback(world, pos, false);
     return;
   }
-  // `hatchFrogspawn`：`destroyBlock(level, pos)`（不掉落）+ 音效 + 蝌蚪。
   detail::destroyBlockWithFluidFallback(world, pos, false);
   world.playSound("minecraft:block.frogspawn.hatch", SoundSource::Blocks, pos,
                   1.0f, 1.0f);
-  // TODO: `FrogspawnBlock.spawnTadpoles` 见上方 TODO——`minecraft:tadpole` 在 `mob.cpp` 里缺 `MobSpecFlag::Supported`，
-  // `createMob` 会拒绝，无法生成实体。这里**不**消耗任何随机数。
-  (void)random;
+  frogspawnSpawnTadpoles(world, pos, random);
+}
+
+// ---- SpongeBlock & WetSpongeBlock ----
+bool spongeRemoveWaterBreadthFirstSearch(World &world, Pos startPos) {
+  struct BfsNode {
+    Pos pos;
+    int depth;
+  };
+  std::deque<BfsNode> queue;
+  phmap::flat_hash_set<Pos, PosHash> visited;
+  queue.push_back({startPos, 0});
+  int count = 0;
+
+  while (!queue.empty()) {
+    const BfsNode node = queue.front();
+    queue.pop_front();
+    if (!visited.insert(node.pos).second)
+      continue;
+
+    bool accept = false;
+    if (node.pos == startPos) {
+      accept = true;
+    } else if (world.isLoaded(node.pos)) {
+      const BlockState state = world.getBlock(node.pos);
+      const FluidState fluid = fluidStateOf(state);
+      if (fluidHasTag(fluid.getType(), FluidTag::Water)) {
+        if (state.is(Blocks::BUBBLE_COLUMN)) {
+          world.setBlock(node.pos, airState(), 11);
+          accept = true;
+        } else if (isLiquidBlock(state)) {
+          world.setBlock(node.pos, airState(), fluid.isSource() ? 11 : 3);
+          accept = true;
+        } else if (state.block().isWaterloggedHost() &&
+                   waterloggedOf(state)) {
+          world.setBlock(
+              node.pos, state.with(PropertyKind::Waterlogged, std::uint8_t{0}),
+              3);
+          if (!state.block().canSurvive(world, node.pos, state)) {
+            detail::destroyBlockWithFluidFallback(world, node.pos, true);
+          }
+          accept = true;
+        } else if (state.is(Blocks::KELP) || state.is(Blocks::KELP_PLANT) ||
+                   state.is(Blocks::SEAGRASS) ||
+                   state.is(Blocks::TALL_SEAGRASS)) {
+          BlockLootOptions opts;
+          std::shared_ptr<BlockEntity> be;
+          if (state.block().hasBlockEntity()) {
+            be = world.getBlockEntity(node.pos);
+            opts.blockEntity = be.get();
+          }
+          world.dropBlockLoot(node.pos, state, opts);
+          world.setBlock(node.pos, airState(), 3);
+          accept = true;
+        }
+      }
+    }
+
+    if (accept) {
+      if (++count >= 65)
+        return count > 1;
+      if (node.depth < 6) {
+        for (Direction dir : detail::kAllDirections) {
+          queue.push_back({node.pos.relative(dir), node.depth + 1});
+        }
+      }
+    }
+  }
+  return count > 1;
+}
+
+void spongeTryAbsorbWater(World &world, Pos pos) {
+  if (spongeRemoveWaterBreadthFirstSearch(world, pos)) {
+    world.setBlock(pos, Blocks::WET_SPONGE.defaultState(), 2);
+    world.playSound("minecraft:block.sponge.absorb", SoundSource::Blocks, pos,
+                    1.0f, 1.0f);
+  }
+}
+
+void spongeOnPlace(World &world, Pos pos, const BlockState &state,
+                   const BlockState &oldState, bool) {
+  if (!oldState.is(state.block()))
+    spongeTryAbsorbWater(world, pos);
+}
+
+void spongeNeighborChanged(World &world, Pos pos, const BlockState &,
+                           const BlockRef &, bool) {
+  spongeTryAbsorbWater(world, pos);
+}
+
+void wetSpongeOnPlace(World &world, Pos pos, const BlockState &,
+                      const BlockState &, bool) {
+  if (world.waterEvaporates) {
+    world.setBlock(pos, Blocks::SPONGE.defaultState(), 3);
+    world.levelEvent(LevelEvents::PARTICLES_WATER_EVAPORATING, pos, 0);
+    world.playSound("minecraft:block.wet_sponge.dries", SoundSource::Blocks,
+                    pos, 1.0f, (1.0f + world.random.nextFloat() * 0.2f) * 0.7f);
+  }
+}
+
+// ---- TurtleEggBlock ----
+bool turtleEggOnSand(const World &world, Pos pos) {
+  return world
+      .hasBlockTag(world.getBlock(pos.relative(Direction::Down)),
+                   "minecraft:sand")
+      .value_or(false);
+}
+
+void turtleEggDecreaseEggs(World &world, Pos pos, const BlockState &state) {
+  world.playSound("minecraft:entity.turtle.egg_break", SoundSource::Blocks, pos,
+                  0.7f, 0.9f + world.random.nextFloat() * 0.2f);
+  const int numberOfEggs = detail::parseIntProp(state, "eggs", 1);
+  if (numberOfEggs <= 1) {
+    detail::destroyBlockWithFluidFallback(world, pos, false);
+  } else {
+    world.setBlock(pos, state.with("eggs", std::to_string(numberOfEggs - 1)),
+                   2);
+    world.gameEvent(GameEventId::BlockDestroy, pos,
+                    GameEventContext::of(state));
+    world.levelEventBlockState(LevelEvents::PARTICLES_DESTROY_BLOCK, pos,
+                               state);
+  }
+}
+
+bool turtleEggCanDestroyEgg(const World &world, const Entity &entity) {
+  if (entity.typeName() == "minecraft:turtle" ||
+      entity.typeName() == "minecraft:bat") {
+    return false;
+  }
+  if (!entity.isLiving())
+    return false;
+  return entity.isPlayer() || world.rules.mobGriefing;
+}
+
+void turtleEggDestroyEgg(World &world, const BlockState &state, Pos pos,
+                         const Entity &entity, int randomness) {
+  if (state.is(Blocks::TURTLE_EGG) && turtleEggCanDestroyEgg(world, entity) &&
+      world.random.nextInt(randomness) == 0) {
+    turtleEggDecreaseEggs(world, pos, state);
+  }
+}
+
+void turtleEggOnPlace(World &world, Pos pos, const BlockState &,
+                      const BlockState &, bool) {
+  if (turtleEggOnSand(world, pos)) {
+    world.levelEvent(LevelEvents::PARTICLES_TURTLE_EGG_PLACEMENT, pos, 15);
+  }
+}
+
+bool turtleEggCanBeReplaced(const BlockState &state,
+                            const BlockPlaceContext &ctx) {
+  if (!ctx.sneaking && ctx.heldItem &&
+      ctx.heldItem->id() == "minecraft:turtle_egg" &&
+      detail::parseIntProp(state, "eggs", 1) < 4) {
+    return true;
+  }
+  return state.block().metadata().replaceable;
+}
+
+std::optional<BlockState>
+turtleEggGetStateForPlacement(World &world, const Block &block,
+                              const BlockPlaceContext &ctx) {
+  const BlockState existing = world.getBlock(ctx.targetPos);
+  if (existing.is(Blocks::TURTLE_EGG)) {
+    const int eggs = detail::parseIntProp(existing, "eggs", 1);
+    return existing.with("eggs", std::to_string(std::min(4, eggs + 1)));
+  }
+  return block.defaultState();
+}
+
+void turtleEggPlayerDestroy(World &world, Pos pos, const BlockState &state) {
+  turtleEggDecreaseEggs(world, pos, state);
 }
 
 // ---- Interactions / Placement / Bonemeal ----
@@ -656,9 +860,63 @@ RandomTickResult lavaRandomTick(RandomTickAccess &level, Pos pos,
   return fluidStateOf(state).randomTick(level, pos, random);
 }
 
+RandomTickResult turtleEggRandomTick(RandomTickAccess &level, Pos pos,
+                                     const BlockState &state, Random &random) {
+  const float chance = level.turtleEggHatchChance();
+  if (!(chance > 0.0f && random.nextFloat() < chance))
+    return RandomTickResult::Applied;
+  const Pos below = pos.relative(Direction::Down);
+  const auto onSand = level.hasBlockTag(level.getBlock(below), "minecraft:sand");
+  if (!onSand)
+    return RandomTickResult::Unsupported;
+  if (!*onSand)
+    return RandomTickResult::Applied;
+
+  const int hatch = detail::parseIntView(state.getView("hatch"), 0);
+  if (hatch < 2) {
+    level.playSound("minecraft:entity.turtle.egg_crack", SoundSource::Blocks,
+                    pos, 0.7f, 0.9f + random.nextFloat() * 0.2f);
+    level.setBlock(pos, state.with("hatch", detail::intDigitView(hatch + 1)),
+                   2);
+    level.gameEvent(GameEventId::BlockChange, pos, GameEventContext::of(state));
+  } else {
+    level.playSound("minecraft:entity.turtle.egg_hatch", SoundSource::Blocks,
+                    pos, 0.7f, 0.9f + random.nextFloat() * 0.2f);
+    level.removeBlock(pos, false);
+    level.gameEvent(GameEventId::BlockDestroy, pos,
+                    GameEventContext::of(state));
+    const int eggs = detail::parseIntView(state.getView("eggs"), 1);
+    for (int i = 0; i < eggs; ++i) {
+      level.levelEventBlockState(LevelEvents::PARTICLES_DESTROY_BLOCK, pos,
+                                 state);
+      (void)level.spawnHatchedTurtle(pos, i);
+    }
+  }
+  return RandomTickResult::Applied;
+}
+
 } // namespace
 
 namespace detail {
+
+void turtleEggStepOn(World &world, Pos pos, const BlockState &state,
+                     Entity &entity) {
+  if (!entity.isSteppingCarefully())
+    turtleEggDestroyEgg(world, state, pos, entity, 100);
+}
+
+void turtleEggFallOn(World &world, Pos pos, const BlockState &state,
+                     Entity &entity, double fallDistance) {
+  if (dynamic_cast<const Zombie *>(&entity) == nullptr)
+    turtleEggDestroyEgg(world, state, pos, entity, 3);
+  entity.causeFallDamage(world, fallDistance, 1.0f, DamageKind::Fall);
+}
+
+void frogspawnEntityInside(World &world, Pos pos, const BlockState &,
+                           Entity &entity, InsideBlockEffectApplier &, bool) {
+  if (entity.typeName() == "minecraft:falling_block")
+    detail::destroyBlockWithFluidFallback(world, pos, false);
+}
 
 void bindAquaticBlockBehaviours(Block &block, BlockBehaviours &b) {
   static constexpr auto kEntries = std::to_array<BlockBehavioursEntry>({
@@ -690,7 +948,22 @@ void bindAquaticBlockBehaviours(Block &block, BlockBehaviours &b) {
        }},
       {&Blocks::FROGSPAWN,
        [](Block &, BlockBehaviours &beh) {
+         beh.onPlace = &frogspawnOnPlace;
+         beh.updateShape = &frogspawnUpdateShape;
          beh.tick = &frogspawnTick;
+       }},
+      {&Blocks::SPONGE,
+       [](Block &, BlockBehaviours &beh) {
+         beh.onPlace = &spongeOnPlace;
+         beh.neighborChanged = &spongeNeighborChanged;
+       }},
+      {&Blocks::WET_SPONGE,
+       [](Block &, BlockBehaviours &beh) {
+         beh.onPlace = &wetSpongeOnPlace;
+       }},
+      {&Blocks::TURTLE_EGG,
+       [](Block &, BlockBehaviours &beh) {
+         beh.onPlace = &turtleEggOnPlace;
        }},
   });
   static const auto kMap =
@@ -735,6 +1008,10 @@ void bindAquaticRandomTick(Block &block, BlockBehaviours &b) {
        [](Block &, BlockBehaviours &beh) {
          beh.randomTick = &iceRandomTick;
        }},
+      {&Blocks::TURTLE_EGG,
+       [](Block &, BlockBehaviours &beh) {
+         beh.randomTick = &turtleEggRandomTick;
+       }},
   });
   static const auto kMap =
       buildBinderMap(std::span<const BlockBehavioursEntry>(kEntries));
@@ -778,6 +1055,16 @@ void bindAquaticInteractions(Block &block, BlockInteractionBehaviours &i) {
          ib.isValidBonemealTarget = &alwaysValidBonemealTarget;
          ib.isBonemealSuccess = &alwaysBonemealSuccess;
          ib.performBonemeal = &smallDripleafBonemeal;
+       }},
+      {&Blocks::FROGSPAWN,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.canSurvive = &frogspawnCanSurvive;
+       }},
+      {&Blocks::TURTLE_EGG,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.canBeReplaced = &turtleEggCanBeReplaced;
+         ib.getStateForPlacement = &turtleEggGetStateForPlacement;
+         ib.playerDestroy = &turtleEggPlayerDestroy;
        }},
   });
   static const auto kMap =

@@ -786,20 +786,25 @@
                 "id": "blocks.sculk_and_drops.sponge_turtle_misc",
                 "nameZh": "海绵吸水、海龟蛋孵化与杂项特殊方块",
                 "nameEn": "Sponge, Turtle Egg & Misc Special Blocks",
-                "status": "incomplete",
-                "summaryZh": "海绵 BFS 吸水（最大深度 6、最多 64 格）与湿海绵维度蒸发尚未实现；海龟蛋随机刻孵化因缺 Turtle 实体与环境属性未实现；苍白苔藓毯侧壁、发光地衣蔓延及下界传送门放置槽位待补全。",
-                "summaryEn": "Sponge BFS water absorption (depth 6, max 64 blocks) and wet sponge evaporation are unimplemented; turtle egg hatching is blocked on Turtle entity and EnvironmentAttributes; pale moss carpet side topper, glow lichen spreader, and nether portal placement remain incomplete.",
-                "evidenceZh": "BLOCK_TODO.md、random_tick.cpp 与 interaction_behaviours.cpp 中均记录上述明确缺口与 TODO。",
-                "evidenceEn": "Documented as unimplemented/TODO in BLOCK_TODO.md, random_tick.cpp, and interaction_behaviours.cpp.",
+                "status": "done",
+                "summaryZh": "实现海绵 BFS 吸水（深度 6、上限 64 格）与湿海绵维度蒸发、海龟蛋 26.1 孵化与踩踏、青蛙卵/嗅探兽蛋/干涸恶魂孵化、苍白苔藓毯四向侧壁与骨粉 topper、发光地衣 MultifaceSpreader 蔓延，并将全部 8 个方块纳入 SUPPORTED_BLOCKS（633 → 641）。",
+                "summaryEn": "Implements sponge BFS water absorption (depth 6, max 64) & wet sponge evaporation, 26.1 turtle egg hatching & trampling, frogspawn/sniffer egg/dried ghast hatching, pale moss carpet side walls & bonemeal topper, glow lichen MultifaceSpreader, and promotes all 8 blocks into SUPPORTED_BLOCKS (633 -> 641).",
+                "evidenceZh": "在 aquatic_blocks.cpp、plant_and_flora_blocks.cpp、mechanism_and_misc_blocks.cpp、random_tick.cpp 与 entity_behaviours.cpp 中实现；由 tests/sponge_turtle_misc_tests.cpp 及全仓 110/110 CTest 验证（未跑真实 26.1 JVM 服务端差分）。",
+                "evidenceEn": "Implemented across aquatic_blocks.cpp, plant_and_flora_blocks.cpp, mechanism_and_misc_blocks.cpp, random_tick.cpp, and entity_behaviours.cpp; verified by tests/sponge_turtle_misc_tests.cpp and 110/110 CTest PASS (no live 26.1 JVM diff run).",
                 "codeRefs": [
-                  "BLOCK_TODO.md",
+                  "src/world/block/blocks/aquatic_blocks.cpp",
+                  "src/world/block/blocks/plant_and_flora_blocks.cpp",
+                  "src/world/block/blocks/mechanism_and_misc_blocks.cpp",
                   "src/world/block/random_tick.cpp",
-                  "src/world/block/interaction_behaviours.cpp"
+                  "src/world/block/entity_behaviours.cpp",
+                  "src/world/block/interaction_behaviours.cpp",
+                  "tests/sponge_turtle_misc_tests.cpp",
+                  "BLOCK_TODO.md"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               },
@@ -827,20 +832,20 @@
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 3,
+              "done": 4,
               "untested": 0,
-              "incomplete": 1,
+              "incomplete": 0,
               "total": 4
             }
           }
         ],
         "status": "incomplete",
         "counts": {
-          "done": 27,
+          "done": 28,
           "untested": 2,
-          "incomplete": 3,
+          "incomplete": 2,
           "total": 32
         }
       },
@@ -2995,9 +3000,9 @@
     ],
     "status": "incomplete",
     "counts": {
-      "done": 92,
+      "done": 93,
       "untested": 4,
-      "incomplete": 14,
+      "incomplete": 13,
       "total": 110
     }
   },

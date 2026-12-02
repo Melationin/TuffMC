@@ -136,6 +136,33 @@ inline std::string_view facePropertyName(Direction d) noexcept {
   }
 }
 
+inline std::string_view multifaceFacePropertyName(Direction d) noexcept {
+  switch (d) {
+  case Direction::Down:
+    return "down";
+  case Direction::Up:
+    return "up";
+  case Direction::North:
+    return "north";
+  case Direction::South:
+    return "south";
+  case Direction::West:
+    return "west";
+  case Direction::East:
+    return "east";
+  }
+  return {};
+}
+
+inline void fisherYatesShuffleDirections(std::array<Direction, 6> &dirs,
+                                         Random &random) {
+  for (int i = static_cast<int>(dirs.size()) - 1; i > 0; --i) {
+    const int j = random.nextInt(i + 1);
+    std::swap(dirs[static_cast<std::size_t>(i)],
+              dirs[static_cast<std::size_t>(j)]);
+  }
+}
+
 inline BlockState applyStandardWaterlogging(const World &world, Pos target,
                                             BlockState state) {
   if (state.block().isWaterloggedHost()) {
@@ -252,5 +279,13 @@ void bindSculkEntityBehaviours(Block &block, BlockEntityBehaviours &e);
 void bindSculkInteractionBehaviours(Block &block,
                                     BlockInteractionBehaviours &i);
 void bindSculkRedstoneBehaviours(Block &block, BlockSignalBehaviours &s);
+
+void turtleEggStepOn(World &world, Pos pos, const BlockState &state,
+                     Entity &entity);
+void turtleEggFallOn(World &world, Pos pos, const BlockState &state,
+                     Entity &entity, double fallDistance);
+void frogspawnEntityInside(World &world, Pos pos, const BlockState &state,
+                           Entity &entity, InsideBlockEffectApplier &applier,
+                           bool isPrecise);
 
 } // namespace tuff::detail

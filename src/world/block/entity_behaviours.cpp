@@ -336,6 +336,8 @@ void bindEntityBlockBehaviours(Block &block) {
     e.entityInside = &forwardEntityInside<pressurePlateEntityInside>;
   } else if (&block == &Blocks::TRIPWIRE) {
     e.entityInside = &forwardEntityInside<tripWireEntityInside>;
+  } else if (&block == &Blocks::FROGSPAWN) {
+    e.entityInside = &detail::frogspawnEntityInside;
   }
 
   // stepOn
@@ -344,6 +346,8 @@ void bindEntityBlockBehaviours(Block &block) {
   } else if (&block == &Blocks::REDSTONE_ORE ||
              &block == &Blocks::DEEPSLATE_REDSTONE_ORE) {
     e.stepOn = &redstoneOreStepOn;
+  } else if (&block == &Blocks::TURTLE_EGG) {
+    e.stepOn = &detail::turtleEggStepOn;
   }
 
   // fallOn & updateEntityMovementAfterFallOn
@@ -368,6 +372,8 @@ void bindEntityBlockBehaviours(Block &block) {
     };
   } else if (&block == &Blocks::POINTED_DRIPSTONE) {
     e.fallOn = &pointedDripstoneFallOn;
+  } else if (&block == &Blocks::TURTLE_EGG) {
+    e.fallOn = &detail::turtleEggFallOn;
   }
 
   // onProjectileHit

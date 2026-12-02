@@ -417,8 +417,7 @@ void testKelpTickBreaksWithoutAttachment() {
           "kelp attached to kelp_plant survives its tick");
 }
 
-// FrogspawnBlock.tick: hatches (removes itself). The tadpole spawn is a TODO
-// because `minecraft:tadpole` is registered but not MobSpecFlag::Supported.
+// FrogspawnBlock.tick: hatches (removes itself) and spawns 2..5 persistent tadpoles.
 void testFrogspawnTickHatches() {
   World world;
   world.loadChunk(0, 0);
@@ -430,12 +429,11 @@ void testFrogspawnTickHatches() {
   Blocks::FROGSPAWN.tick(world, pos, world.getBlock(pos), world.random);
   require(world.getBlock(pos).isAir(),
           "frogspawn hatches (removes itself) on its tick");
-  // `spawnTadpoles` 仍阻塞（`minecraft:tadpole` 未 Supported）：孵化不得凭空
-  // 生成实体，也不得消耗 `nextInt(2, 6)` 等随机数而污染随机流。
-  require(world.entities.size() == before,
-          "frogspawn hatch spawns no entity while tadpoles are unsupported");
+  const std::size_t spawned = world.entities.size() - before;
+  require(spawned >= 2 && spawned <= 5,
+          "frogspawn hatch spawns 2..5 tadpoles");
 
-  // 不可存活时同样只移除方块。
+  // 不可存活时只移除方块，不生成实体。
   const Pos dry{94, 62, 94};
   put(world, dry, Blocks::FROGSPAWN.defaultState());
   const std::size_t beforeDry = world.entities.size();

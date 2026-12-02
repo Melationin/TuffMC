@@ -407,6 +407,15 @@ SUPPORTED_BLOCKS = {
     "minecraft:barrel",
     "minecraft:composter",
     "minecraft:target",
+    # Audited and completed in sponge_turtle_misc:
+    "minecraft:sponge",
+    "minecraft:wet_sponge",
+    "minecraft:turtle_egg",
+    "minecraft:pale_moss_carpet",
+    "minecraft:glow_lichen",
+    "minecraft:frogspawn",
+    "minecraft:sniffer_egg",
+    "minecraft:dried_ghast",
     # Batch 5 修补：以下 23 个方块在更早的批次里是**手工**标成 supported=true 的
     # （furnace 族的 3 个、brewing_stand、enchanting_table、frosted_ice，以及
     # 17 个 shulker_box），但从未写进本集合。重跑 generator 会让它们的

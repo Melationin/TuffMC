@@ -10,6 +10,7 @@
 #include "tuff/world/block/rail.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/portal.hpp"
@@ -852,6 +853,138 @@ RandomTickResult netherPortalRandomTick(RandomTickAccess &level, Pos pos,
   return spawned ? RandomTickResult::Applied : RandomTickResult::Unsupported;
 }
 
+// ---- SnifferEggBlock ----
+float wrapDegreesMiscF(float deg) noexcept {
+  float v = std::fmod(deg, 360.0f);
+  if (v >= 180.0f)
+    v -= 360.0f;
+  if (v < -180.0f)
+    v += 360.0f;
+  return v;
+}
+
+bool snifferEggHatchBoost(const World &world, Pos pos) {
+  return world
+      .hasBlockTag(world.getBlock(pos.relative(Direction::Down)),
+                   "minecraft:sniffer_egg_hatch_boost")
+      .value_or(false);
+}
+
+void snifferEggOnPlace(World &world, Pos pos, const BlockState &state,
+                       const BlockState &, bool) {
+  const bool boosted = snifferEggHatchBoost(world, pos);
+  if (boosted) {
+    world.levelEvent(LevelEvents::PARTICLES_EGG_CRACK, pos, 0);
+  }
+  const int hatchTime = boosted ? 12000 : 24000;
+  const int progressionTickDelay = hatchTime / 3;
+  world.gameEvent(GameEventId::BlockPlace, pos, GameEventContext::of(state));
+  world.scheduleTick(pos, state.block(),
+                     progressionTickDelay + world.random.nextInt(300));
+}
+
+void snifferEggTick(World &world, Pos pos, const BlockState &state,
+                    Random &random) {
+  const int hatch = detail::parseIntProp(state, "hatch", 0);
+  if (hatch < 2) {
+    world.playSound("minecraft:block.sniffer_egg.crack", SoundSource::Blocks,
+                    pos, 0.7f, 0.9f + random.nextFloat() * 0.2f);
+    world.setBlock(pos, state.with("hatch", std::to_string(hatch + 1)), 2);
+  } else {
+    world.playSound("minecraft:block.sniffer_egg.hatch", SoundSource::Blocks,
+                    pos, 0.7f, 0.9f + random.nextFloat() * 0.2f);
+    detail::destroyBlockWithFluidFallback(world, pos, false);
+    if (auto sniffer = createMob(world, "minecraft:sniffer")) {
+      const float yaw = wrapDegreesMiscF(world.random.nextFloat() * 360.0f);
+      sniffer->setAge(Sniffer::kBabyStartAge);
+      sniffer->setSpawnReason(EntitySpawnReason::Breeding);
+      sniffer->setPos(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5);
+      sniffer->oldPosition = sniffer->position;
+      sniffer->yaw = yaw;
+      sniffer->oldYaw = yaw;
+      sniffer->pitch = 0.0f;
+      sniffer->oldPitch = 0.0f;
+      sniffer->setYHeadRot(yaw);
+      sniffer->yHeadRotO = yaw;
+      sniffer->yBodyRot = yaw;
+      sniffer->yBodyRotO = yaw;
+      world.addEntity(std::move(sniffer));
+    }
+  }
+}
+
+// ---- DriedGhastBlock ----
+float driedGhastDirectionYRot(Direction dir) noexcept {
+  switch (dir) {
+  case Direction::North:
+    return 180.0f;
+  case Direction::South:
+    return 0.0f;
+  case Direction::West:
+    return 90.0f;
+  case Direction::East:
+    return -90.0f;
+  default:
+    return 0.0f;
+  }
+}
+
+void driedGhastTick(World &world, Pos pos, const BlockState &state, Random &) {
+  const int hydration = detail::parseIntProp(state, "hydration", 0);
+  if (waterloggedOf(state)) {
+    if (hydration < 3) {
+      world.playSound("minecraft:block.dried_ghast.transition",
+                      SoundSource::Blocks, pos, 1.0f, 1.0f);
+      world.setBlock(pos, state.with("hydration", std::to_string(hydration + 1)),
+                     2);
+      world.gameEvent(GameEventId::BlockChange, pos,
+                      GameEventContext::of(state));
+    } else {
+      world.removeBlock(pos, false);
+      if (auto ghastling = createMob(world, "minecraft:happy_ghast")) {
+        const float rot =
+            driedGhastDirectionYRot(directionOf(state, Direction::North));
+        ghastling->setBaby(true);
+        ghastling->setSpawnReason(EntitySpawnReason::Breeding);
+        ghastling->setPos(pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5);
+        ghastling->oldPosition = ghastling->position;
+        ghastling->yaw = rot;
+        ghastling->oldYaw = rot;
+        ghastling->pitch = 0.0f;
+        ghastling->oldPitch = 0.0f;
+        ghastling->setYHeadRot(rot);
+        ghastling->yHeadRotO = rot;
+        ghastling->yBodyRot = rot;
+        ghastling->yBodyRotO = rot;
+        world.addEntity(ghastling);
+        world.playEntitySound("minecraft:entity.ghastling.spawn",
+                              SoundSource::Blocks, *ghastling, 1.0f, 1.0f);
+      }
+    }
+  } else if (hydration > 0) {
+    world.setBlock(pos, state.with("hydration", std::to_string(hydration - 1)),
+                   2);
+    world.gameEvent(GameEventId::BlockChange, pos, GameEventContext::of(state));
+  }
+}
+
+std::optional<BlockState>
+driedGhastGetStateForPlacement(World &world, const Block &block,
+                               const BlockPlaceContext &ctx) {
+  const FluidState replaced = fluidStateOf(world.getBlock(ctx.targetPos));
+  const bool isWaterSource = replaced.isSourceOfType(Fluids::water());
+  return block.defaultState()
+      .with("waterlogged", isWaterSource ? "true" : "false")
+      .with("facing", directionName(opposite(ctx.horizontalFacing)));
+}
+
+void driedGhastSetPlacedBy(World &world, Pos pos, const BlockState &state) {
+  world.playSound(waterloggedOf(state)
+                      ? "minecraft:block.dried_ghast.place_in_water"
+                      : "minecraft:block.dried_ghast.place",
+                  SoundSource::Blocks, pos, 1.0f, 1.0f);
+}
+
 } // namespace
 
 namespace detail {
@@ -1016,6 +1149,15 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
       {&Blocks::BELL,
        [](Block &, BlockBehaviours &beh) {
          beh.neighborChanged = &bellNeighborChanged;
+       }},
+      {&Blocks::SNIFFER_EGG,
+       [](Block &, BlockBehaviours &beh) {
+         beh.onPlace = &snifferEggOnPlace;
+         beh.tick = &snifferEggTick;
+       }},
+      {&Blocks::DRIED_GHAST,
+       [](Block &, BlockBehaviours &beh) {
+         beh.tick = &driedGhastTick;
        }},
   });
   static const auto kMap =
@@ -1206,6 +1348,11 @@ void bindMechanismAndMiscInteractions(Block &block,
        [](Block &, BlockInteractionBehaviours &ib) {
          ib.canSurvive = &pistonHeadBlockCanSurvive;
          ib.playerWillDestroy = &pistonHeadPlayerWillDestroy;
+       }},
+      {&Blocks::DRIED_GHAST,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.getStateForPlacement = &driedGhastGetStateForPlacement;
+         ib.setPlacedBy = &driedGhastSetPlacedBy;
        }},
   });
   static const auto kMap =
