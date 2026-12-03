@@ -157,6 +157,7 @@ bool isClientSyncedBlockEntity(BlockEntityType type) noexcept {
   case BlockEntityType::CreakingHeart:
   case BlockEntityType::Beacon:
   case BlockEntityType::Conduit:
+  case BlockEntityType::StructureBlock:
     return true;
   default:
     return false;

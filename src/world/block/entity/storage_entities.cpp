@@ -3,6 +3,7 @@
 #include "tuff/core/codec.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/block/block_transform.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
@@ -6545,6 +6546,371 @@ void tickBrushableBlock(World &world, Pos pos) {
 }
 
 // ===========================================================================
+// StructureBlockEntity（StructureBlockEntity.java + StructureBlock.java）
+// ===========================================================================
+namespace {
+
+const char *structureModeNbtName(StructureMode mode) noexcept {
+  switch (mode) {
+  case StructureMode::Save:
+    return "SAVE";
+  case StructureMode::Load:
+    return "LOAD";
+  case StructureMode::Corner:
+    return "CORNER";
+  case StructureMode::Data:
+    return "DATA";
+  }
+  return "DATA";
+}
+
+StructureMode structureModeFromNbt(std::string_view name) noexcept {
+  if (name == "SAVE" || name == "save")
+    return StructureMode::Save;
+  if (name == "LOAD" || name == "load")
+    return StructureMode::Load;
+  if (name == "CORNER" || name == "corner")
+    return StructureMode::Corner;
+  return StructureMode::Data;
+}
+
+const char *structureMirrorNbtName(StructureMirror mirror) noexcept {
+  switch (mirror) {
+  case StructureMirror::LeftRight:
+    return "LEFT_RIGHT";
+  case StructureMirror::FrontBack:
+    return "FRONT_BACK";
+  case StructureMirror::None:
+    break;
+  }
+  return "NONE";
+}
+
+StructureMirror structureMirrorFromNbt(std::string_view name) noexcept {
+  if (name == "LEFT_RIGHT" || name == "left_right")
+    return StructureMirror::LeftRight;
+  if (name == "FRONT_BACK" || name == "front_back")
+    return StructureMirror::FrontBack;
+  return StructureMirror::None;
+}
+
+const char *structureRotationNbtName(StructureRotation rotation) noexcept {
+  switch (rotation) {
+  case StructureRotation::Clockwise90:
+    return "CLOCKWISE_90";
+  case StructureRotation::Clockwise180:
+    return "CLOCKWISE_180";
+  case StructureRotation::Counterclockwise90:
+    return "COUNTERCLOCKWISE_90";
+  case StructureRotation::None:
+    break;
+  }
+  return "NONE";
+}
+
+StructureRotation structureRotationFromNbt(std::string_view name) noexcept {
+  if (name == "CLOCKWISE_90" || name == "clockwise_90")
+    return StructureRotation::Clockwise90;
+  if (name == "CLOCKWISE_180" || name == "clockwise_180")
+    return StructureRotation::Clockwise180;
+  if (name == "COUNTERCLOCKWISE_90" || name == "counterclockwise_90")
+    return StructureRotation::Counterclockwise90;
+  return StructureRotation::None;
+}
+
+// 对应 StructureTemplate.transform(BlockPos, Mirror, Rotation, pivot=ZERO)。
+Pos structureTransformPos(Pos p, StructureMirror mirror,
+                          StructureRotation rotation) noexcept {
+  int x = p.x;
+  const int y = p.y;
+  int z = p.z;
+  bool wasMirrored = true;
+  if (mirror == StructureMirror::LeftRight) {
+    z = -z;
+  } else if (mirror == StructureMirror::FrontBack) {
+    x = -x;
+  } else {
+    wasMirrored = false;
+  }
+  switch (rotation) {
+  case StructureRotation::Counterclockwise90:
+    return Pos{z, y, -x};
+  case StructureRotation::Clockwise90:
+    return Pos{-z, y, x};
+  case StructureRotation::Clockwise180:
+    return Pos{-x, y, -z};
+  case StructureRotation::None:
+    return wasMirrored ? Pos{x, y, z} : p;
+  }
+  return p;
+}
+
+int clampStructureInt(std::int64_t value, int lo, int hi) noexcept {
+  return static_cast<int>(std::clamp<std::int64_t>(value, lo, hi));
+}
+
+} // namespace
+
+namespace storage_detail {
+
+std::shared_ptr<BlockEntity> createStructureBlock(Pos pos,
+                                                  const BlockState &state) {
+  auto be = std::make_shared<StructureBlockEntity>(pos, state);
+  be->cachedState = state;
+  return be;
+}
+
+void structureBlockSave(const BlockEntity &be, nbt::Tag &out) {
+  const auto &s = static_cast<const StructureBlockEntity &>(be);
+  nbt_util::putTag(out, "name", nbt_util::strTag(s.structureName));
+  nbt_util::putTag(out, "author", nbt_util::strTag(s.author));
+  nbt_util::putTag(out, "metadata", nbt_util::strTag(s.metadata));
+  nbt_util::putTag(out, "posX", nbt_util::int32Tag(s.structurePos.x));
+  nbt_util::putTag(out, "posY", nbt_util::int32Tag(s.structurePos.y));
+  nbt_util::putTag(out, "posZ", nbt_util::int32Tag(s.structurePos.z));
+  nbt_util::putTag(out, "sizeX", nbt_util::int32Tag(s.structureSize.x));
+  nbt_util::putTag(out, "sizeY", nbt_util::int32Tag(s.structureSize.y));
+  nbt_util::putTag(out, "sizeZ", nbt_util::int32Tag(s.structureSize.z));
+  nbt_util::putTag(out, "rotation",
+                   nbt_util::strTag(structureRotationNbtName(s.rotation)));
+  nbt_util::putTag(out, "mirror",
+                   nbt_util::strTag(structureMirrorNbtName(s.mirror)));
+  nbt_util::putTag(out, "mode", nbt_util::strTag(structureModeNbtName(s.mode)));
+  nbt_util::putTag(out, "ignoreEntities",
+                   nbt::Tag::makeByte(s.ignoreEntities ? 1 : 0));
+  nbt_util::putTag(out, "strict", nbt::Tag::makeByte(s.strict ? 1 : 0));
+  nbt_util::putTag(out, "powered", nbt::Tag::makeByte(s.powered ? 1 : 0));
+  nbt_util::putTag(out, "showair", nbt::Tag::makeByte(s.showAir ? 1 : 0));
+  nbt_util::putTag(out, "showboundingbox",
+                   nbt::Tag::makeByte(s.showBoundingBox ? 1 : 0));
+  nbt_util::putTag(out, "integrity", nbt::Tag::makeFloat(s.integrity));
+  nbt_util::putTag(out, "seed", nbt::Tag::makeLong(s.seed));
+}
+
+void structureBlockLoad(BlockEntity &be, const nbt::Tag &in) {
+  auto &s = static_cast<StructureBlockEntity &>(be);
+  s.structureName =
+      std::string(nbt_util::getString(in, "name").value_or(""));
+  s.author = std::string(nbt_util::getString(in, "author").value_or(""));
+  s.metadata = std::string(nbt_util::getString(in, "metadata").value_or(""));
+  s.structurePos = {
+      clampStructureInt(nbt_util::getInt(in, "posX").value_or(0), -48, 48),
+      clampStructureInt(nbt_util::getInt(in, "posY").value_or(1), -48, 48),
+      clampStructureInt(nbt_util::getInt(in, "posZ").value_or(0), -48, 48)};
+  s.structureSize = {
+      clampStructureInt(nbt_util::getInt(in, "sizeX").value_or(0), 0, 48),
+      clampStructureInt(nbt_util::getInt(in, "sizeY").value_or(0), 0, 48),
+      clampStructureInt(nbt_util::getInt(in, "sizeZ").value_or(0), 0, 48)};
+  s.rotation = structureRotationFromNbt(
+      nbt_util::getString(in, "rotation").value_or("NONE"));
+  s.mirror = structureMirrorFromNbt(
+      nbt_util::getString(in, "mirror").value_or("NONE"));
+  s.mode = structureModeFromNbt(
+      nbt_util::getString(in, "mode").value_or("DATA"));
+  s.ignoreEntities = nbt_util::getBool(in, "ignoreEntities").value_or(true);
+  s.strict = nbt_util::getBool(in, "strict").value_or(false);
+  s.powered = nbt_util::getBool(in, "powered").value_or(false);
+  s.showAir = nbt_util::getBool(in, "showair").value_or(false);
+  s.showBoundingBox =
+      nbt_util::getBool(in, "showboundingbox").value_or(true);
+  s.integrity = static_cast<float>(std::clamp(
+      nbt_util::getReal(in, "integrity").value_or(1.0), 0.0, 1.0));
+  s.seed = nbt_util::getInt(in, "seed").value_or(0);
+}
+
+bool structureBlockBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  // getUpdateTag = saveCustomOnly（本类型没有 metadata 键）。
+  structureBlockSave(be, out);
+  return true;
+}
+
+void structureBlockNeighborChanged(World &world, Pos pos,
+                                   const BlockState &state,
+                                   const BlockRef &, bool) {
+  auto be = structureBlockEntityAt(world, pos);
+  if (!be)
+    return;
+  const bool shouldTrigger = world.hasNeighborSignal(pos);
+  if (shouldTrigger && !be->powered) {
+    be->powered = true;
+    // StructureBlock.trigger：SAVE / LOAD 在上升沿执行，CORNER / DATA 无操作。
+    switch (be->mode) {
+    case StructureMode::Save:
+      (void)be->saveStructure(world, pos);
+      break;
+    case StructureMode::Load:
+      (void)be->loadStructure(world, pos, true);
+      break;
+    case StructureMode::Corner:
+    case StructureMode::Data:
+      break;
+    }
+  } else if (!shouldTrigger && be->powered) {
+    be->powered = false;
+  }
+  (void)state;
+}
+
+} // namespace storage_detail
+
+StructureBlockEntity::StructureBlockEntity(Pos pos, BlockState cachedState)
+    : BlockEntity(BlockEntityType::StructureBlock, pos, cachedState) {
+  // 对应 this.mode = blockState.getValue(StructureBlock.MODE)。非 STRUCTURE_BLOCK
+  // 状态（例如注册表空状态测试的 air）没有 mode 属性，此时保留 Java
+  // loadAdditional 的缺省值 DATA。
+  if (cachedState.is(Blocks::STRUCTURE_BLOCK)) {
+    const std::string_view modeName = cachedState.getView("mode");
+    if (modeName == "save")
+      mode = StructureMode::Save;
+    else if (modeName == "load")
+      mode = StructureMode::Load;
+    else if (modeName == "corner")
+      mode = StructureMode::Corner;
+    else
+      mode = StructureMode::Data;
+  }
+}
+
+bool StructureBlockEntity::detectSize(World &world, Pos blockPos) {
+  // if (this.mode != StructureMode.SAVE) return false;
+  if (mode != StructureMode::Save)
+    return false;
+  const int range = kScanCornerBlocksRange;
+  const int minY = std::max(world.minY(), blockPos.y - range);
+  const int maxY = std::min(world.maxY() - 1, blockPos.y + range);
+  bool found = false;
+  int count = 0;
+  Pos minCorner{};
+  Pos maxCorner{};
+  for (int x = blockPos.x - range; x <= blockPos.x + range; ++x) {
+    for (int z = blockPos.z - range; z <= blockPos.z + range; ++z) {
+      for (int y = minY; y <= maxY; ++y) {
+        const Pos p{x, y, z};
+        const BlockState state = world.getBlock(p);
+        if (!state.is(Blocks::STRUCTURE_BLOCK))
+          continue;
+        const auto corner = structureBlockEntityAt(world, p);
+        if (!corner || corner->mode != StructureMode::Corner)
+          continue;
+        // Java 用 Objects.equals(this.structureName, input.structureName)：
+        // 空名字的保存方块不会匹配任何角落。
+        if (structureName.empty() ||
+            corner->structureName != structureName)
+          continue;
+        if (!found) {
+          minCorner = maxCorner = p;
+          found = true;
+        } else {
+          minCorner.x = std::min(minCorner.x, p.x);
+          minCorner.y = std::min(minCorner.y, p.y);
+          minCorner.z = std::min(minCorner.z, p.z);
+          maxCorner.x = std::max(maxCorner.x, p.x);
+          maxCorner.y = std::max(maxCorner.y, p.y);
+          maxCorner.z = std::max(maxCorner.z, p.z);
+        }
+        ++count;
+      }
+    }
+  }
+  if (!found || count < 2)
+    return false;
+  const int deltaX = maxCorner.x - minCorner.x;
+  const int deltaY = maxCorner.y - minCorner.y;
+  const int deltaZ = maxCorner.z - minCorner.z;
+  if (deltaX <= 1 || deltaY <= 1 || deltaZ <= 1)
+    return false;
+  structurePos = {
+      clampStructureInt(minCorner.x - blockPos.x + 1, -kMaxOffsetPerAxis,
+                        kMaxOffsetPerAxis),
+      clampStructureInt(minCorner.y - blockPos.y + 1, -kMaxOffsetPerAxis,
+                        kMaxOffsetPerAxis),
+      clampStructureInt(minCorner.z - blockPos.z + 1, -kMaxOffsetPerAxis,
+                        kMaxOffsetPerAxis)};
+  structureSize = {
+      std::min(deltaX - 1, kMaxSizePerAxis),
+      std::min(deltaY - 1, kMaxSizePerAxis),
+      std::min(deltaZ - 1, kMaxSizePerAxis)};
+  storageSetChanged(world, blockPos, BlockEntityType::StructureBlock);
+  world.notifyBlockEntityUpdate(blockPos);
+  return true;
+}
+
+bool StructureBlockEntity::saveStructure(World &world, Pos blockPos) {
+  if (structureName.empty())
+    return false;
+  // TODO: 实体捕获（!ignoreEntities）与
+  // generated/<ns>/structures/<path>.nbt 磁盘持久化尚未实现；当前只维护
+  // World::savedStructureTemplates 内存表（对应 Java saveToDisk == false）。
+  SavedStructureTemplate tpl;
+  tpl.size = {(std::max)(0, structureSize.x), (std::max)(0, structureSize.y),
+              (std::max)(0, structureSize.z)};
+  tpl.author = author;
+  const Pos origin{blockPos.x + structurePos.x, blockPos.y + structurePos.y,
+                   blockPos.z + structurePos.z};
+  tpl.blocks.reserve(static_cast<std::size_t>(tpl.size.x) *
+                     static_cast<std::size_t>(tpl.size.y) *
+                     static_cast<std::size_t>(tpl.size.z));
+  for (int y = 0; y < tpl.size.y; ++y) {
+    for (int z = 0; z < tpl.size.z; ++z) {
+      for (int x = 0; x < tpl.size.x; ++x) {
+        tpl.blocks.push_back(SavedStructureBlock{
+            Pos{x, y, z}, world.getBlock(Pos{origin.x + x, origin.y + y,
+                                             origin.z + z})});
+      }
+    }
+  }
+  world.savedStructureTemplates[structureName] = std::move(tpl);
+  storageSetChanged(world, blockPos, BlockEntityType::StructureBlock);
+  return true;
+}
+
+bool StructureBlockEntity::loadStructure(World &world, Pos blockPos,
+                                         bool placeBlocks) {
+  if (structureName.empty())
+    return false;
+  const auto it = world.savedStructureTemplates.find(structureName);
+  if (it == world.savedStructureTemplates.end())
+    return false;
+  const SavedStructureTemplate &tpl = it->second;
+  // loadStructureInfo：作者与尺寸来自模板。
+  if (!tpl.author.empty())
+    author = tpl.author;
+  structureSize = tpl.size;
+  if (!placeBlocks) {
+    storageSetChanged(world, blockPos, BlockEntityType::StructureBlock);
+    return true;
+  }
+  const Pos origin{blockPos.x + structurePos.x, blockPos.y + structurePos.y,
+                   blockPos.z + structurePos.z};
+  // Java 在 seed == 0 时用系统时间；测试/确定性要求下固定为 0。
+  // TODO: 与原版 Util.getMillis() 对齐（仅影响 integrity < 1 且 seed == 0）。
+  Random random(seed);
+  for (const SavedStructureBlock &saved : tpl.blocks) {
+    // 结构空位只用于标记“不覆盖”，放置时跳过。
+    if (saved.state.is(Blocks::STRUCTURE_VOID))
+      continue;
+    if (integrity < 1.0F && random.nextFloat() > integrity)
+      continue;
+    const Pos transformed =
+        structureTransformPos(saved.pos, mirror, rotation);
+    const BlockState state =
+        blockTransformApply(saved.state, static_cast<Mirror>(mirror),
+                            static_cast<Rotation>(rotation));
+    world.setBlock(Pos{origin.x + transformed.x, origin.y + transformed.y,
+                       origin.z + transformed.z},
+                   state, 2 | (strict ? 816 : 0));
+  }
+  storageSetChanged(world, blockPos, BlockEntityType::StructureBlock);
+  world.notifyBlockEntityUpdate(blockPos);
+  return true;
+}
+
+std::shared_ptr<StructureBlockEntity> structureBlockEntityAt(const World &world,
+                                                             Pos pos) {
+  return world.getBlockEntity<StructureBlockEntity>(pos);
+}
+
+// ===========================================================================
 // 注册期绑定：把上面这些回调挂到 Block 行为表
 // ===========================================================================
 namespace detail {
@@ -6714,6 +7080,13 @@ void bindStorageCommandBlockBehaviours(Block &block) {
   block.behaviours_.neighborChanged =
       &storage_detail::commandBlockNeighborChanged;
   block.behaviours_.tick = &storage_detail::commandBlockTick;
+}
+
+void bindStorageStructureBlockBehaviours(Block &block) {
+  if (block.blockEntityType() != BlockEntityType::StructureBlock)
+    return;
+  block.behaviours_.neighborChanged =
+      &storage_detail::structureBlockNeighborChanged;
 }
 
 } // namespace detail

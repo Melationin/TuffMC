@@ -1,0 +1,186 @@
+#include "tuff/network/structure_block_packet.hpp"
+
+#include "tuff/network/session.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/level/world.hpp"
+
+#include <algorithm>
+#include <cstdint>
+
+namespace tuff::net {
+
+namespace {
+
+std::int8_t readI8(Reader &in) {
+  return static_cast<std::int8_t>(in.u8());
+}
+
+std::size_t utf8CodePointCount(std::string_view text) noexcept {
+  std::size_t count = 0;
+  for (unsigned char c : text)
+    if ((c & 0xC0) != 0x80)
+      ++count;
+  return count;
+}
+
+std::string_view structureModeStateName(StructureMode mode) noexcept {
+  switch (mode) {
+  case StructureMode::Save:
+    return "save";
+  case StructureMode::Load:
+    return "load";
+  case StructureMode::Corner:
+    return "corner";
+  case StructureMode::Data:
+    return "data";
+  }
+  return "data";
+}
+
+} // namespace
+
+ServerboundSetStructureBlockPacket
+readServerboundSetStructureBlockPacket(Reader &in) {
+  ServerboundSetStructureBlockPacket packet;
+  packet.pos = in.position();
+  const int updateType = in.varInt();
+  if (updateType < 0 || updateType > 3)
+    throw ProtocolError("invalid structure block update type");
+  packet.updateType = static_cast<StructureUpdateType>(updateType);
+  const int mode = in.varInt();
+  if (mode < 0 || mode > 3)
+    throw ProtocolError("invalid structure block mode");
+  packet.mode = static_cast<StructureMode>(mode);
+  packet.name = in.string();
+  const int offsetX = readI8(in);
+  const int offsetY = readI8(in);
+  const int offsetZ = readI8(in);
+  packet.offset = {std::clamp(offsetX, -48, 48), std::clamp(offsetY, -48, 48),
+                   std::clamp(offsetZ, -48, 48)};
+  const int sizeX = readI8(in);
+  const int sizeY = readI8(in);
+  const int sizeZ = readI8(in);
+  packet.size = {std::clamp(sizeX, 0, 48), std::clamp(sizeY, 0, 48),
+                 std::clamp(sizeZ, 0, 48)};
+  const int mirror = in.varInt();
+  if (mirror < 0 || mirror > 2)
+    throw ProtocolError("invalid structure block mirror");
+  packet.mirror = static_cast<StructureMirror>(mirror);
+  const int rotation = in.varInt();
+  if (rotation < 0 || rotation > 3)
+    throw ProtocolError("invalid structure block rotation");
+  packet.rotation = static_cast<StructureRotation>(rotation);
+  packet.data = in.string(128 * 3);
+  // FriendlyByteBuf.readUtf(128)：上限是 128 个字符，不是字节。
+  if (utf8CodePointCount(packet.data) > 128)
+    throw ProtocolError("structure block data too long");
+  packet.integrity = std::clamp(in.f32(), 0.0F, 1.0F);
+  packet.seed = in.varLong();
+  const std::uint8_t flags = in.u8();
+  packet.ignoreEntities = (flags & 0x01) != 0;
+  packet.showAir = (flags & 0x02) != 0;
+  packet.showBoundingBox = (flags & 0x04) != 0;
+  packet.strict = (flags & 0x08) != 0;
+  if (!in.empty())
+    throw ProtocolError("invalid set_structure_block");
+  return packet;
+}
+
+void writeServerboundSetStructureBlockPacket(
+    Writer &out, const ServerboundSetStructureBlockPacket &packet) {
+  out.position(packet.pos);
+  out.varInt(static_cast<int>(packet.updateType));
+  out.varInt(static_cast<int>(packet.mode));
+  out.string(packet.name);
+  out.u8(static_cast<std::uint8_t>(
+      static_cast<std::int8_t>(std::clamp(packet.offset.x, -48, 48))));
+  out.u8(static_cast<std::uint8_t>(
+      static_cast<std::int8_t>(std::clamp(packet.offset.y, -48, 48))));
+  out.u8(static_cast<std::uint8_t>(
+      static_cast<std::int8_t>(std::clamp(packet.offset.z, -48, 48))));
+  out.u8(static_cast<std::uint8_t>(
+      static_cast<std::int8_t>(std::clamp(packet.size.x, 0, 48))));
+  out.u8(static_cast<std::uint8_t>(
+      static_cast<std::int8_t>(std::clamp(packet.size.y, 0, 48))));
+  out.u8(static_cast<std::uint8_t>(
+      static_cast<std::int8_t>(std::clamp(packet.size.z, 0, 48))));
+  out.varInt(static_cast<int>(packet.mirror));
+  out.varInt(static_cast<int>(packet.rotation));
+  out.string(packet.data);
+  out.f32(packet.integrity);
+  out.varLong(packet.seed);
+  std::uint8_t flags = 0;
+  if (packet.ignoreEntities)
+    flags |= 0x01;
+  if (packet.showAir)
+    flags |= 0x02;
+  if (packet.showBoundingBox)
+    flags |= 0x04;
+  if (packet.strict)
+    flags |= 0x08;
+  out.u8(flags);
+}
+
+void Session::handleSetStructureBlockPacket(Reader &in) {
+  const ServerboundSetStructureBlockPacket packet =
+      readServerboundSetStructureBlockPacket(in);
+  // ServerGamePacketListenerImpl.handleSetStructureBlock: canUseGameMasterBlocks().
+  if (options_.commandPermissionLevel < 2)
+    return;
+  if (!world_ || phase_ != Phase::Play || !world_->isLoaded(packet.pos))
+    return;
+  auto be = structureBlockEntityAt(*world_, packet.pos);
+  if (!be)
+    return;
+  const BlockState current = world_->getBlock(packet.pos);
+  if (!current.is(Blocks::STRUCTURE_BLOCK))
+    return;
+
+  // StructureBlockEntity.setMode：同步方块状态的 mode 属性。
+  const BlockState next =
+      current.with("mode", structureModeStateName(packet.mode));
+  if (!(next == current)) {
+    world_->setBlock(packet.pos, next, 2);
+    // Level.setBlock 可能重建方块实体；重新取一次。
+    auto refreshed = structureBlockEntityAt(*world_, packet.pos);
+    if (!refreshed)
+      return;
+    be = refreshed;
+  }
+  be->cachedState = next;
+
+  be->mode = packet.mode;
+  be->structureName = packet.name;
+  be->structurePos = packet.offset;
+  be->structureSize = packet.size;
+  be->mirror = packet.mirror;
+  be->rotation = packet.rotation;
+  be->metadata = packet.data;
+  be->ignoreEntities = packet.ignoreEntities;
+  be->strict = packet.strict;
+  be->showAir = packet.showAir;
+  be->showBoundingBox = packet.showBoundingBox;
+  be->integrity = packet.integrity;
+  be->seed = packet.seed;
+
+  if (!be->structureName.empty()) {
+    switch (packet.updateType) {
+    case StructureUpdateType::SaveArea:
+      (void)be->saveStructure(*world_, packet.pos);
+      break;
+    case StructureUpdateType::LoadArea:
+      (void)be->loadStructure(*world_, packet.pos, true);
+      break;
+    case StructureUpdateType::ScanArea:
+      (void)be->detectSize(*world_, packet.pos);
+      break;
+    case StructureUpdateType::UpdateData:
+      break;
+    }
+  }
+
+  storageSetChanged(*world_, packet.pos, BlockEntityType::StructureBlock);
+  world_->notifyBlockEntityUpdate(packet.pos);
+}
+
+} // namespace tuff::net

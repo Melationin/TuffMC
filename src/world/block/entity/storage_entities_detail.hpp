@@ -53,6 +53,8 @@ std::shared_ptr<BlockEntity> createTrialSpawner(Pos pos,
                                                 const BlockState &state);
 std::shared_ptr<BlockEntity> createVault(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createCommandBlock(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createStructureBlock(Pos pos,
+                                                  const BlockState &state);
 
 // `BlockEntityTypeDesc::SaveAdditionalFn` / `LoadAdditionalFn`
 void signSave(const BlockEntity &be, nbt::Tag &out);
@@ -114,6 +116,13 @@ void vaultSave(const BlockEntity &be, nbt::Tag &out);
 void vaultLoad(BlockEntity &be, const nbt::Tag &in);
 void commandBlockSave(const BlockEntity &be, nbt::Tag &out);
 void commandBlockLoad(BlockEntity &be, const nbt::Tag &in);
+void structureBlockSave(const BlockEntity &be, nbt::Tag &out);
+void structureBlockLoad(BlockEntity &be, const nbt::Tag &in);
+// StructureBlockEntity.getUpdateTag = saveCustomOnly（无额外 metadata 键）。
+bool structureBlockBuildUpdateTag(const BlockEntity &be, nbt::Tag &out);
+// StructureBlock.neighborChanged：上升沿触发 SAVE/LOAD（CORNER/DATA 无操作）。
+void structureBlockNeighborChanged(World &world, Pos pos, const BlockState &state,
+                                   const BlockRef &source, bool movedByPiston);
 // CommandBlock.getAnalogOutputSignal：Math.min(successCount, 15)。
 int commandBlockAnalogOutput(World &world, Pos pos, const BlockState &state,
                              const BlockEntity &be);

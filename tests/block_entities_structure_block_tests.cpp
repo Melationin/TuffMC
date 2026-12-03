@@ -1,0 +1,663 @@
+// StructureBlockEntity / StructureBlock / ServerboundSetStructureBlockPacket 行为断言。
+//
+// 源码依据：
+//   * net/minecraft/world/level/block/entity/StructureBlockEntity.java
+//   * net/minecraft/world/level/block/StructureBlock.java
+//   * net/minecraft/world/level/block/state/properties/StructureMode.java
+//   * net/minecraft/network/protocol/game/ServerboundSetStructureBlockPacket.java
+#include "tuff/network/session.hpp"
+#include "tuff/network/structure_block_packet.hpp"
+#include "tuff/network/wire.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/level/world.hpp"
+
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace tuff;
+using namespace tuff::net;
+
+static_assert(!std::is_polymorphic_v<StructureBlockEntity>,
+              "StructureBlockEntity must stay non-polymorphic");
+static_assert(static_cast<int>(StructureMode::Save) == 0);
+static_assert(static_cast<int>(StructureMode::Load) == 1);
+static_assert(static_cast<int>(StructureMode::Corner) == 2);
+static_assert(static_cast<int>(StructureMode::Data) == 3);
+static_assert(static_cast<int>(StructureMirror::None) == 0);
+static_assert(static_cast<int>(StructureMirror::LeftRight) == 1);
+static_assert(static_cast<int>(StructureMirror::FrontBack) == 2);
+static_assert(static_cast<int>(StructureRotation::None) == 0);
+static_assert(static_cast<int>(StructureRotation::Clockwise90) == 1);
+static_assert(static_cast<int>(StructureRotation::Clockwise180) == 2);
+static_assert(static_cast<int>(StructureRotation::Counterclockwise90) == 3);
+
+namespace {
+
+void require(bool cond, const std::string &msg) {
+  if (!cond)
+    throw std::runtime_error("Structure block test failed: " + msg);
+}
+
+bool nbtEqual(const nbt::Tag &a, const nbt::Tag &b) {
+  if (a.type() != b.type())
+    return false;
+  switch (a.type()) {
+  case 0:
+    return true;
+  case 1:
+  case 2:
+  case 3:
+  case 4:
+    return a.asNumber() == b.asNumber();
+  case 5:
+  case 6:
+    return a.asReal() == b.asReal();
+  case 7:
+    return a.asBytes() == b.asBytes();
+  case 8:
+    return a.asStringView() == b.asStringView();
+  case 9: {
+    if (a.listElementType() != b.listElementType() ||
+        a.asList().size() != b.asList().size())
+      return false;
+    for (std::size_t i = 0; i < a.asList().size(); ++i)
+      if (!nbtEqual(a.asList()[i], b.asList()[i]))
+        return false;
+    return true;
+  }
+  case 10: {
+    const auto &ca = a.asCompound();
+    const auto &cb = b.asCompound();
+    if (ca.size() != cb.size())
+      return false;
+    auto ai = ca.begin();
+    auto bi = cb.begin();
+    for (; ai != ca.end(); ++ai, ++bi) {
+      if (ai->first != bi->first || !nbtEqual(ai->second, bi->second))
+        return false;
+    }
+    return true;
+  }
+  case 11:
+    return a.asInts() == b.asInts();
+  case 12:
+    return a.asLongs() == b.asLongs();
+  default:
+    return true;
+  }
+}
+
+void loadArea(World &world) {
+  for (int cx = -1; cx <= 1; ++cx)
+    for (int cz = -1; cz <= 1; ++cz)
+      world.loadChunk(cx, cz);
+}
+
+std::shared_ptr<StructureBlockEntity> placeStructureBlock(World &world, Pos pos,
+                                                          StructureMode mode) {
+  const char *modeName = mode == StructureMode::Save      ? "save"
+                         : mode == StructureMode::Load    ? "load"
+                         : mode == StructureMode::Corner  ? "corner"
+                                                          : "data";
+  world.setBlock(pos,
+                 Blocks::STRUCTURE_BLOCK.defaultState().with("mode", modeName),
+                 2);
+  auto be = structureBlockEntityAt(world, pos);
+  require(be != nullptr, "structure block entity created");
+  be->mode = mode;
+  be->cachedState = world.getBlock(pos);
+  return be;
+}
+
+// ---------------------------------------------------------------------------
+// 1. NBT：19 个字段 + 空状态字节恒等 + extraNbt + buildUpdateTag。
+// ---------------------------------------------------------------------------
+void testNbtRoundTrip() {
+  const auto &desc = blockEntityTypeDesc(BlockEntityType::StructureBlock);
+  const Pos pos{3, 64, 7};
+  const BlockState structureState = Blocks::STRUCTURE_BLOCK.defaultState();
+
+  auto created = blockEntityCast<StructureBlockEntity>(
+      desc.create(pos, structureState));
+  require(created != nullptr, "descriptor creates StructureBlockEntity");
+  require(created->type == BlockEntityType::StructureBlock, "type tag");
+  require(created->mode == StructureMode::Load,
+          "constructor follows blockstate mode (LOAD)");
+  require(created->structureName.empty() && created->author.empty() &&
+              created->metadata.empty(),
+          "string defaults");
+  require(created->structurePos == Pos{0, 1, 0}, "structurePos default");
+  require(created->structureSize == Pos{0, 0, 0}, "structureSize default");
+  require(created->ignoreEntities && created->showBoundingBox &&
+              !created->strict && !created->powered && !created->showAir,
+          "boolean defaults");
+  require(created->integrity == 1.0F && created->seed == 0, "number defaults");
+
+  created->structureName = "test:demo";
+  created->author = "Tester";
+  created->metadata = "meta";
+  created->structurePos = {-5, 2, 9};
+  created->structureSize = {12, 7, 3};
+  created->rotation = StructureRotation::Clockwise180;
+  created->mirror = StructureMirror::FrontBack;
+  created->mode = StructureMode::Save;
+  created->ignoreEntities = false;
+  created->strict = true;
+  created->powered = true;
+  created->showAir = true;
+  created->showBoundingBox = false;
+  created->integrity = 0.25F;
+  created->seed = -1234567890123LL;
+  created->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+  created->extraNbt->put("CustomUnknown", nbt::Tag::makeString("keep"));
+
+  const nbt::Tag first = saveBlockEntityWithId(*created);
+  for (std::string_view field : desc.knownNbtFields)
+    require(first.get(std::string(field)) != nullptr,
+            "field written: " + std::string(field));
+  require(first.get("mode")->asStringView() == "SAVE", "mode legacy name");
+  require(first.get("rotation")->asStringView() == "CLOCKWISE_180",
+          "rotation legacy name");
+  require(first.get("mirror")->asStringView() == "FRONT_BACK",
+          "mirror legacy name");
+
+  auto loaded = blockEntityCast<StructureBlockEntity>(
+      loadBlockEntityFromNbt(first, structureState));
+  require(loaded != nullptr, "roundtrip reloads concrete entity");
+  require(loaded->structureName == "test:demo" && loaded->author == "Tester" &&
+              loaded->metadata == "meta",
+          "strings roundtrip");
+  require(loaded->structurePos == Pos{-5, 2, 9} &&
+              loaded->structureSize == Pos{12, 7, 3},
+          "positions/sizes roundtrip");
+  require(loaded->rotation == StructureRotation::Clockwise180 &&
+              loaded->mirror == StructureMirror::FrontBack &&
+              loaded->mode == StructureMode::Save,
+          "enums roundtrip");
+  require(!loaded->ignoreEntities && loaded->strict && loaded->powered &&
+              loaded->showAir && !loaded->showBoundingBox,
+          "flags roundtrip");
+  require(loaded->integrity == 0.25F &&
+              loaded->seed == -1234567890123LL,
+          "numbers roundtrip");
+  require(loaded->extraNbt && loaded->extraNbt->get("CustomUnknown") &&
+              loaded->extraNbt->get("CustomUnknown")->asStringView() == "keep",
+          "extraNbt preserved");
+  require(nbtEqual(first, saveBlockEntityWithId(*loaded)),
+          "save/load/save byte identity");
+
+  // 空状态（airState，无 mode 属性）默认 DATA，且 19 键全部写出的往返恒等。
+  auto empty = desc.create(pos, airState());
+  require(blockEntityCast<StructureBlockEntity>(empty) != nullptr,
+          "empty state is StructureBlockEntity");
+  require(blockEntityCast<StructureBlockEntity>(empty)->mode ==
+              StructureMode::Data,
+          "empty state defaults DATA");
+  const nbt::Tag emptyFirst = saveBlockEntityWithId(*empty);
+  auto emptyLoaded = loadBlockEntityFromNbt(emptyFirst, airState());
+  const nbt::Tag emptySecond = saveBlockEntityWithId(*emptyLoaded);
+  require(nbtEqual(emptyFirst, emptySecond), "empty state byte identity");
+  require(emptyFirst.get("name")->asStringView().empty(), "empty name");
+  require(emptyFirst.get("posY")->asNumber() == 1, "default posY 1");
+  require(emptyFirst.get("ignoreEntities")->asNumber() == 1,
+          "default ignoreEntities");
+  require(emptyFirst.get("showboundingbox")->asNumber() == 1,
+          "default showboundingbox");
+  require(emptyFirst.get("integrity")->asReal() == 1.0, "default integrity");
+
+  // NBT 载入时的 clamp。
+  nbt::Tag clamped = emptyFirst;
+  clamped.put("posX", nbt::Tag::makeInt(999));
+  clamped.put("sizeY", nbt::Tag::makeInt(-5));
+  clamped.put("integrity", nbt::Tag::makeFloat(8.0F));
+  auto clampedBe = blockEntityCast<StructureBlockEntity>(
+      loadBlockEntityFromNbt(clamped, structureState));
+  require(clampedBe->structurePos.x == 48, "pos clamp");
+  require(clampedBe->structureSize.y == 0, "size clamp");
+  require(clampedBe->integrity == 1.0F, "integrity clamp");
+
+  // getUpdateTag = saveCustomOnly。
+  nbt::Tag updateTag = nbt::Tag::makeCompound();
+  require(desc.buildUpdateTag(*loaded, updateTag), "buildUpdateTag returns true");
+  require(updateTag.get("name") && updateTag.get("mode") &&
+              updateTag.get("seed"),
+          "buildUpdateTag carries saveAdditional fields");
+  require(desc.clientSynced(), "StructureBlock is client synced");
+}
+
+// ---------------------------------------------------------------------------
+// 2. detectSize：两个同名 CORNER 方块。
+// ---------------------------------------------------------------------------
+void testDetectSize() {
+  World world;
+  loadArea(world);
+  const Pos pos{0, 64, 0};
+  auto be = placeStructureBlock(world, pos, StructureMode::Save);
+  be->structureName = "test:corners";
+
+  auto cornerA = placeStructureBlock(world, {-3, 64, -3}, StructureMode::Corner);
+  cornerA->structureName = "test:corners";
+  auto cornerB = placeStructureBlock(world, {3, 67, 3}, StructureMode::Corner);
+  cornerB->structureName = "test:corners";
+  // 不同名字的角落必须被忽略。
+  auto foreign = placeStructureBlock(world, {10, 64, 10}, StructureMode::Corner);
+  foreign->structureName = "test:other";
+
+  require(be->detectSize(world, pos), "detectSize succeeds");
+  require(be->structurePos == Pos{-2, 1, -2}, "detected offset");
+  require(be->structureSize == Pos{5, 2, 5}, "detected size");
+
+  // 只有一个角落时失败（Java 只在没有第二个角落时用自身补齐，但这里按任务要求
+  // 至少需要两个匹配角落）。
+  auto another = placeStructureBlock(world, {0, 64, 0}, StructureMode::Save);
+  another->structureName = "test:single";
+  auto only = placeStructureBlock(world, {10, 64, 10}, StructureMode::Corner);
+  only->structureName = "test:single";
+  require(!another->detectSize(world, {0, 64, 0}),
+          "detectSize requires two corners");
+
+  // 非 SAVE 模式直接失败。
+  auto loadBe = placeStructureBlock(world, {20, 64, 0}, StructureMode::Load);
+  loadBe->structureName = "test:corners";
+  require(!loadBe->detectSize(world, {20, 64, 0}),
+          "detectSize requires SAVE mode");
+}
+
+// ---------------------------------------------------------------------------
+// 3. saveStructure + loadStructure：STRUCTURE_VOID、Clockwise90、红石上升沿。
+// ---------------------------------------------------------------------------
+void testSaveAndLoad() {
+  World world;
+  loadArea(world);
+  const Pos pos{0, 64, 0};
+  auto be = placeStructureBlock(world, pos, StructureMode::Save);
+  be->structureName = "test:template";
+  be->author = "Author";
+  be->structurePos = {1, 0, 1};
+  be->structureSize = {2, 1, 2};
+
+  const Pos origin{1, 64, 1};
+  world.setBlock(origin, Blocks::STONE.defaultState(), 2);
+  world.setBlock(Pos{origin.x + 1, origin.y, origin.z},
+                 Blocks::STRUCTURE_VOID.defaultState(), 2);
+  world.setBlock(Pos{origin.x, origin.y, origin.z + 1},
+                 Blocks::GLASS.defaultState(), 2);
+  world.setBlock(Pos{origin.x + 1, origin.y, origin.z + 1},
+                 Blocks::DIRT.defaultState(), 2);
+
+  require(be->saveStructure(world, pos), "saveStructure succeeds");
+  auto it = world.savedStructureTemplates.find("test:template");
+  require(it != world.savedStructureTemplates.end(), "template stored");
+  require(it->second.size == Pos{2, 1, 2}, "template size");
+  require(it->second.blocks.size() == 4, "template captures all blocks");
+  require(it->second.author == "Author", "template author");
+
+  // 放置：结构空位跳过，不覆盖目标位置原有方块。
+  be->structurePos = {10, 0, 10};
+  be->rotation = StructureRotation::None;
+  const Pos placeOrigin{10, 64, 10};
+  world.setBlock(Pos{placeOrigin.x + 1, placeOrigin.y, placeOrigin.z},
+                 Blocks::DIAMOND_BLOCK.defaultState(), 2);
+  require(be->loadStructure(world, pos, true), "loadStructure places blocks");
+  require(world.getBlock(placeOrigin).is(Blocks::STONE), "stone placed");
+  require(world.getBlock(Pos{placeOrigin.x + 1, placeOrigin.y, placeOrigin.z})
+              .is(Blocks::DIAMOND_BLOCK),
+          "STRUCTURE_VOID does not overwrite");
+  require(world.getBlock(Pos{placeOrigin.x, placeOrigin.y, placeOrigin.z + 1})
+              .is(Blocks::GLASS),
+          "glass placed");
+  require(world.getBlock(Pos{placeOrigin.x + 1, placeOrigin.y,
+                             placeOrigin.z + 1})
+              .is(Blocks::DIRT),
+          "dirt placed");
+  require(be->structureSize == Pos{2, 1, 2}, "load updates size");
+
+  // Clockwise90：local (1,0,0) -> (0,0,1)。
+  be->structurePos = {20, 0, 10};
+  be->rotation = StructureRotation::Clockwise90;
+  const Pos rotatedOrigin{20, 64, 10};
+  require(be->loadStructure(world, pos, true), "rotated load succeeds");
+  require(world.getBlock(rotatedOrigin).is(Blocks::STONE),
+          "rotation keeps origin");
+  require(world.getBlock(Pos{rotatedOrigin.x, rotatedOrigin.y,
+                             rotatedOrigin.z + 1})
+              .is(Blocks::STRUCTURE_VOID) == false,
+          "structure void not placed under rotation");
+  // 结构空位对应的旋转目标被跳过，玻璃从 (0,0,1) 旋转到 (-1,0,0)。
+  require(world.getBlock(Pos{rotatedOrigin.x - 1, rotatedOrigin.y,
+                             rotatedOrigin.z})
+              .is(Blocks::GLASS),
+          "clockwise90 rotates +Z to -X");
+  require(world.getBlock(Pos{rotatedOrigin.x - 1, rotatedOrigin.y,
+                             rotatedOrigin.z + 1})
+              .is(Blocks::DIRT),
+          "clockwise90 rotates (1,1) to (-1,1)");
+
+  // loadStructure(false) 只更新尺寸。
+  be->structurePos = {30, 0, 10};
+  be->structureSize = {0, 0, 0};
+  require(be->loadStructure(world, pos, false), "load info succeeds");
+  require(be->structureSize == Pos{2, 1, 2}, "load info only updates size");
+  require(!world.getBlock(Pos{30, 64, 10}).is(Blocks::STONE),
+          "load info does not place blocks");
+
+  be->structureName = "test:does_not_exist";
+  require(!be->loadStructure(world, pos, true), "missing template is false");
+  be->structureName = "test:template";
+}
+
+void testRedstoneTrigger() {
+  World world;
+  loadArea(world);
+  const Pos pos{0, 64, 0};
+  auto be = placeStructureBlock(world, pos, StructureMode::Save);
+  be->structureName = "test:redstone";
+  be->structurePos = {1, 0, 1};
+  be->structureSize = {1, 1, 1};
+  world.setBlock(Pos{1, 64, 1}, Blocks::STONE.defaultState(), 2);
+
+  const BlockState state = world.getBlock(pos);
+  const Block &block = Blocks::STRUCTURE_BLOCK;
+  require(block.behaviours().neighborChanged != nullptr,
+          "structure block binds neighborChanged");
+
+  // 无信号：不保存。
+  block.neighborChanged(world, pos, state, BlockRef(block), false);
+  require(world.savedStructureTemplates.find("test:redstone") ==
+              world.savedStructureTemplates.end(),
+          "no signal no save");
+
+  // 上升沿：保存一次并把 powered 置 true。
+  world.rawSetBlock(pos.relative(Direction::Up),
+                    Blocks::REDSTONE_BLOCK.defaultState());
+  block.neighborChanged(world, pos, state, BlockRef(block), false);
+  require(be->powered, "rising edge sets powered");
+  require(world.savedStructureTemplates.find("test:redstone") !=
+              world.savedStructureTemplates.end(),
+          "rising edge triggers save");
+
+  // 下降沿：清 powered，不再保存。
+  world.rawSetBlock(pos.relative(Direction::Up), Blocks::AIR.defaultState());
+  block.neighborChanged(world, pos, state, BlockRef(block), false);
+  require(!be->powered, "falling edge clears powered");
+
+  // LOAD 模式的上升沿执行放置。
+  const Pos loadPos{10, 64, 0};
+  auto loadBe = placeStructureBlock(world, loadPos, StructureMode::Load);
+  loadBe->structureName = "test:redstone";
+  loadBe->structurePos = {0, 0, 0};
+  world.rawSetBlock(loadPos.relative(Direction::Up),
+                    Blocks::REDSTONE_BLOCK.defaultState());
+  const BlockState loadState = world.getBlock(loadPos);
+  block.neighborChanged(world, loadPos, loadState, BlockRef(block), false);
+  require(loadBe->powered, "load rising edge sets powered");
+  require(world.getBlock(Pos{10, 64, 0}).is(Blocks::STONE),
+          "load rising edge places structure");
+}
+
+// ---------------------------------------------------------------------------
+// 4. 数据包线格式 + Session 处理器。
+// ---------------------------------------------------------------------------
+void testPacketWire() {
+  ServerboundSetStructureBlockPacket packet;
+  packet.pos = {-12, 70, 33};
+  packet.updateType = StructureUpdateType::LoadArea;
+  packet.mode = StructureMode::Corner;
+  packet.name = "ns:path";
+  packet.offset = {-48, 48, 7};
+  packet.size = {0, 48, 9};
+  packet.mirror = StructureMirror::FrontBack;
+  packet.rotation = StructureRotation::Counterclockwise90;
+  packet.data = "metadata";
+  packet.ignoreEntities = false;
+  packet.strict = true;
+  packet.showAir = true;
+  packet.showBoundingBox = false;
+  packet.integrity = 0.5F;
+  packet.seed = -9000000000LL;
+
+  Writer out;
+  writeServerboundSetStructureBlockPacket(out, packet);
+  Reader in(out.data);
+  const auto decoded = readServerboundSetStructureBlockPacket(in);
+  require(decoded.pos == packet.pos, "packet pos");
+  require(decoded.updateType == packet.updateType, "packet updateType");
+  require(decoded.mode == packet.mode, "packet mode");
+  require(decoded.name == packet.name, "packet name");
+  require(decoded.offset == packet.offset, "packet offset");
+  require(decoded.size == packet.size, "packet size");
+  require(decoded.mirror == packet.mirror, "packet mirror");
+  require(decoded.rotation == packet.rotation, "packet rotation");
+  require(decoded.data == packet.data, "packet data");
+  require(!decoded.ignoreEntities && decoded.strict && decoded.showAir &&
+              !decoded.showBoundingBox,
+          "packet flags");
+  require(decoded.integrity == packet.integrity, "packet integrity");
+  require(decoded.seed == packet.seed, "packet seed");
+  require(in.empty(), "packet fully consumed");
+
+  // 越界值在解码时 clamp。
+  Writer raw;
+  raw.position(Pos{0, 0, 0});
+  raw.varInt(0);
+  raw.varInt(0);
+  raw.string("x");
+  raw.u8(0xF0); // -16 as i8
+  raw.u8(0xFF); // -1
+  raw.u8(0x80); // -128
+  raw.u8(0xFE); // -2
+  raw.u8(0x7F); // 127
+  raw.u8(0xFF); // -1
+  raw.varInt(0);
+  raw.varInt(0);
+  raw.string("");
+  raw.f32(5.0F);
+  raw.varLong(0);
+  raw.u8(0);
+  Reader rawIn(raw.data);
+  const auto clamped = readServerboundSetStructureBlockPacket(rawIn);
+  require(clamped.offset == Pos{-16, -1, -48}, "offset clamp");
+  require(clamped.size == Pos{0, 48, 0}, "size clamp");
+  require(clamped.integrity == 1.0F, "integrity clamp");
+
+  // 非法枚举值必须在解码阶段拒绝。
+  for (int badValue : {4, 2}) {
+    Writer bad;
+    bad.position(Pos{0, 0, 0});
+    bad.varInt(badValue == 4 ? 4 : 0);
+    bad.varInt(badValue == 4 ? 0 : 4);
+    bad.string("");
+    bad.u8(0);
+    bad.u8(0);
+    bad.u8(0);
+    bad.u8(0);
+    bad.u8(0);
+    bad.u8(0);
+    bad.varInt(0);
+    bad.varInt(0);
+    bad.string("");
+    bad.f32(1.0F);
+    bad.varLong(0);
+    bad.u8(0);
+    Reader badIn(bad.data);
+    bool threw = false;
+    try {
+      (void)readServerboundSetStructureBlockPacket(badIn);
+    } catch (const ProtocolError &) {
+      threw = true;
+    }
+    require(threw, "invalid enum rejected");
+  }
+}
+
+struct CapturedPacket {
+  int id = -1;
+  Bytes payload;
+};
+
+std::vector<CapturedPacket> drainPackets(Session &session) {
+  std::vector<CapturedPacket> out;
+  for (auto &bytes : session.takeOutput()) {
+    auto body = popFrame(bytes);
+    require(body.has_value() && bytes.empty(), "valid framed output packet");
+    Reader r(*body);
+    const int id = r.varInt();
+    Bytes payload(body->begin() + static_cast<std::ptrdiff_t>(r.pos),
+                  body->end());
+    out.push_back({id, std::move(payload)});
+  }
+  return out;
+}
+
+void joinPlayer(Session &session, const ProtocolData &data) {
+  Writer out;
+  out.varInt(775);
+  out.string("localhost");
+  out.i16(25565);
+  out.varInt(2);
+  session.receive(frame(0, out.data));
+  out = {};
+  out.string("StructureTester");
+  out.raw(Uuid{});
+  session.receive(frame(0, out.data));
+  (void)drainPackets(session);
+  session.receive(frame(3, {}));
+  (void)drainPackets(session);
+  out = {};
+  out.varInt(0);
+  session.receive(frame(7, out.data));
+  (void)drainPackets(session);
+  session.receive(frame(3, {}));
+  (void)drainPackets(session);
+  out = {};
+  out.varInt(1);
+  session.receive(
+      frame(data.packet("play", "serverbound", "accept_teleportation"),
+            out.data));
+  (void)drainPackets(session);
+}
+
+void testSessionHandler(const ProtocolData &data) {
+  World world;
+  const Pos pos{4, 64, 5};
+  world.loadChunk(0, 0);
+  auto be = placeStructureBlock(world, pos, StructureMode::Save);
+  require(be != nullptr, "session fixture entity");
+  const Pos origin{5, 64, 6};
+  world.setBlock(origin, Blocks::STONE.defaultState(), 2);
+  world.setBlock(Pos{origin.x + 1, origin.y, origin.z},
+                 Blocks::GLASS.defaultState(), 2);
+  world.setBlock(Pos{origin.x, origin.y, origin.z + 1},
+                 Blocks::DIRT.defaultState(), 2);
+  world.setBlock(Pos{origin.x + 1, origin.y, origin.z + 1},
+                 Blocks::GOLD_BLOCK.defaultState(), 2);
+
+  ServerOptions opts;
+  opts.spawn = {4.5, 64.0, 5.5};
+  opts.chunks = {{0, 0}};
+  opts.playerId = 9201;
+  opts.spawnPlayerEntity = true;
+  opts.viewDistance = 4;
+  opts.commandPermissionLevel = 2;
+  Session session(world, data, opts);
+  joinPlayer(session, data);
+
+  ServerboundSetStructureBlockPacket packet;
+  packet.pos = pos;
+  packet.updateType = StructureUpdateType::SaveArea;
+  packet.mode = StructureMode::Save;
+  packet.name = "test:session";
+  packet.offset = {1, 0, 1};
+  packet.size = {2, 1, 2};
+  packet.mirror = StructureMirror::None;
+  packet.rotation = StructureRotation::None;
+  packet.data = "session metadata";
+  packet.ignoreEntities = true;
+  packet.strict = false;
+  packet.showAir = true;
+  packet.showBoundingBox = false;
+  packet.integrity = 0.75F;
+  packet.seed = 4242;
+  Writer out;
+  writeServerboundSetStructureBlockPacket(out, packet);
+  session.receive(
+      frame(data.packet("play", "serverbound", "set_structure_block"),
+            out.data));
+  (void)drainPackets(session);
+
+  require(world.getBlock(pos).getView("mode") == "save",
+          "handler updates blockstate mode");
+  auto updated = structureBlockEntityAt(world, pos);
+  require(updated != nullptr, "handler keeps entity");
+  require(updated->structureName == "test:session", "handler name");
+  require(updated->structurePos == Pos{1, 0, 1}, "handler offset");
+  require(updated->structureSize == Pos{2, 1, 2}, "handler size");
+  require(updated->metadata == "session metadata", "handler metadata");
+  require(updated->showAir && !updated->showBoundingBox, "handler flags");
+  require(updated->integrity == 0.75F && updated->seed == 4242,
+          "handler numbers");
+  require(world.savedStructureTemplates.find("test:session") !=
+              world.savedStructureTemplates.end(),
+          "handler executes SAVE_AREA");
+
+  // 权限不足时忽略。
+  World otherWorld;
+  otherWorld.loadChunk(0, 0);
+  auto otherBe = placeStructureBlock(otherWorld, pos, StructureMode::Save);
+  otherBe->structureName = "test:untouched";
+  ServerOptions low = opts;
+  low.commandPermissionLevel = 1;
+  low.playerId = 9202;
+  Session lowSession(otherWorld, data, low);
+  joinPlayer(lowSession, data);
+  Writer lowOut;
+  writeServerboundSetStructureBlockPacket(lowOut, packet);
+  lowSession.receive(
+      frame(data.packet("play", "serverbound", "set_structure_block"),
+            lowOut.data));
+  (void)drainPackets(lowSession);
+  auto untouched = structureBlockEntityAt(otherWorld, pos);
+  require(untouched->structureName == "test:untouched",
+          "low permission leaves entity untouched");
+}
+
+void testSkeletonRemoval() {
+  require(!SkeletonBlockEntity::isSkeletonType(BlockEntityType::StructureBlock),
+          "structure block no longer skeleton");
+  const auto &desc = blockEntityTypeDesc(BlockEntityType::StructureBlock);
+  require(desc.create != nullptr && desc.saveAdditional != nullptr &&
+              desc.loadAdditional != nullptr,
+          "storage descriptor callbacks installed");
+  require(desc.clientSynced() && desc.buildUpdateTag != nullptr,
+          "structure block binds buildUpdateTag");
+  require(Blocks::STRUCTURE_BLOCK.behaviours().neighborChanged != nullptr,
+          "structure block binds neighborChanged");
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  testNbtRoundTrip();
+  testDetectSize();
+  testSaveAndLoad();
+  testRedstoneTrigger();
+  testPacketWire();
+  testSkeletonRemoval();
+  if (argc >= 2) {
+    const ProtocolData data{std::filesystem::path(argv[1])};
+    testSessionHandler(data);
+  }
+  std::cout << "structure block tests passed\n";
+  return 0;
+}

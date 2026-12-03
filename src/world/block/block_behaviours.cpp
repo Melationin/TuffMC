@@ -31,6 +31,7 @@ void bindBlockBehaviours(Block &block) {
   bindMechanismAndMiscBehaviours(block, b);
   bindSculkBlockBehaviours(block, b);
   bindStorageCommandBlockBehaviours(block);
+  bindStorageStructureBlockBehaviours(block);
 
   // BaseEntityBlock / ComparatorBlock fallback: routes Block::triggerEvent to
   // BlockEntityTypeDesc::triggerEvent while keeping Piston and NoteBlock intact.

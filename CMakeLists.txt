@@ -377,6 +377,7 @@ if(TUFF_BUILD_VANILLA_SERVER)
     src/network/container_menu/merchant_menu.cpp
     src/network/container_menu/beacon_menu.cpp
     src/network/command_block_packet.cpp
+    src/network/structure_block_packet.cpp
     src/network/session_tracking.cpp)
   target_include_directories(tuff_protocol PRIVATE src)
   target_link_libraries(tuff_protocol PUBLIC tuff_core)
@@ -397,7 +398,7 @@ if(TUFF_BUILD_VANILLA_SERVER)
     target_link_options(tuff_server PRIVATE -municode)
   endif()
   if(BUILD_TESTING)
-    foreach(name wire protocol outbox light_protocol world_clock_protocol player_protocol vanilla_parity_stage_d station_menus_stage1 station_menus_stage2 block_entities_beacon block_entities_command_block)
+    foreach(name wire protocol outbox light_protocol world_clock_protocol player_protocol vanilla_parity_stage_d station_menus_stage1 station_menus_stage2 block_entities_beacon block_entities_command_block block_entities_structure_block)
       add_executable(${name}_tests tests/${name}_tests.cpp)
       target_link_libraries(${name}_tests PRIVATE tuff_protocol tuff_allocator)
       if(MSVC)

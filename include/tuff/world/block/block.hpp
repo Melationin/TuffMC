@@ -108,6 +108,7 @@ void bindBlockTransformOverrides(Block &block);
 void bindStorageBlockInteractions(Block &block);
 void bindStorageAnalogOutput(Block &block);
 void bindStorageCommandBlockBehaviours(Block &block);
+void bindStorageStructureBlockBehaviours(Block &block);
 std::uint32_t internState(const Block *block);
 struct Tables;
 Tables &tables();
@@ -776,6 +777,8 @@ private:
   friend void detail::bindStorageAnalogOutput(Block &block);
   // 命令方块的 neighborChanged / tick 槽位（定义在 storage_entities.cpp）。
   friend void detail::bindStorageCommandBlockBehaviours(Block &block);
+  // 结构方块的 neighborChanged 槽位（定义在 storage_entities.cpp）。
+  friend void detail::bindStorageStructureBlockBehaviours(Block &block);
   friend void detail::bindBlockDropsBehaviours(Block &block);
   friend void detail::bindBlockTransformOverrides(Block &block);
   std::string name_;

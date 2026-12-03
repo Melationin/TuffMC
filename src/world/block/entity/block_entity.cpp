@@ -747,8 +747,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::Skull>;
   case BlockEntityType::Banner:
     return &createSkeletonBlockEntity<BlockEntityType::Banner>;
-  case BlockEntityType::StructureBlock:
-    return &createSkeletonBlockEntity<BlockEntityType::StructureBlock>;
   case BlockEntityType::Bed:
     return &createSkeletonBlockEntity<BlockEntityType::Bed>;
   case BlockEntityType::Lectern:
@@ -1244,8 +1242,13 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::bannerPreRemove, nullptr, nullptr, false,
                     nullptr, &bannerBuildUpdateTag),
     // 22
-    makeSkeletonDesc(BlockEntityType::StructureBlock,
-                     "minecraft:structure_block", kStructureBlockNbtFields),
+    makeStorageDesc(BlockEntityType::StructureBlock,
+                    "minecraft:structure_block", kStructureBlockNbtFields,
+                    &storage_detail::createStructureBlock,
+                    &storage_detail::structureBlockSave,
+                    &storage_detail::structureBlockLoad, nullptr, nullptr,
+                    nullptr, false, nullptr,
+                    &storage_detail::structureBlockBuildUpdateTag),
     // 23
     makeStorageDesc(BlockEntityType::EndGateway, "minecraft:end_gateway",
                     kEndGatewayNbtFields, &storage_detail::createEndGateway,
@@ -1634,7 +1637,6 @@ BlockEntityType blockEntityTypeById(std::string_view id) noexcept {
 // 本批次又把 MobSpawner 提升为 `SpawnerBlockEntity`，它们都不再属于这里。
 bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   switch (t) {
-  case BlockEntityType::StructureBlock:
   case BlockEntityType::Jigsaw:
   case BlockEntityType::TestBlock:
   case BlockEntityType::TestInstanceBlock:

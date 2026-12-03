@@ -1146,7 +1146,77 @@ struct VaultBlockEntity final : BlockEntity {
 };
 
 // ---------------------------------------------------------------------------
-// 24. CommandBlockEntity（`CommandBlockEntity.java` + `BaseCommandBlock.java`）
+// 24. StructureBlockEntity（`StructureBlockEntity.java` + `StructureBlock.java`）
+//
+// 源码对照要点：
+//  * 19 个持久化字段全部无条件写出（`saveAdditional` 没有 storeNullable 分支）。
+//    `mode` 在 NBT 里用 LEGACY_CODEC（枚举名，大写），方块状态属性则用小写值。
+//  * `loadAdditional` 的缺省 mode 是 DATA；方块默认状态是 LOAD。构造函数跟随方块
+//    状态的 mode，所以由 `StructureBlock` 放置时是 LOAD。
+//  * `getUpdateTag` = `saveCustomOnly`，因此本类型参与客户端同步。
+//  * Java 的 19 个字段之外的 NBT 仍由 `BlockEntity::extraNbt` 原样保留。
+// ---------------------------------------------------------------------------
+enum class StructureMode : std::uint8_t {
+  Save = 0,
+  Load = 1,
+  Corner = 2,
+  Data = 3,
+};
+
+enum class StructureMirror : std::uint8_t {
+  None = 0,
+  LeftRight = 1,
+  FrontBack = 2,
+};
+
+enum class StructureRotation : std::uint8_t {
+  None = 0,
+  Clockwise90 = 1,
+  Clockwise180 = 2,
+  Counterclockwise90 = 3,
+};
+
+struct StructureBlockEntity final : BlockEntity {
+  static constexpr int kMaxOffsetPerAxis = 48;
+  static constexpr int kMaxSizePerAxis = 48;
+  static constexpr int kScanCornerBlocksRange = 80;
+
+  StructureBlockEntity() : BlockEntity(BlockEntityType::StructureBlock) {}
+  explicit StructureBlockEntity(Pos pos, BlockState cachedState = {});
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::StructureBlock;
+  }
+
+  // `structureName == null` 在 Java 里序列化为空串；这里统一用空串表示。
+  std::string structureName;
+  std::string author;
+  std::string metadata;
+  Pos structurePos{0, 1, 0};
+  Pos structureSize{0, 0, 0};
+  StructureMirror mirror = StructureMirror::None;
+  StructureRotation rotation = StructureRotation::None;
+  StructureMode mode = StructureMode::Data;
+  bool ignoreEntities = true;
+  bool strict = false;
+  bool powered = false;
+  bool showAir = false;
+  bool showBoundingBox = true;
+  float integrity = 1.0F;
+  std::int64_t seed = 0;
+
+  // `StructureBlockEntity.detectSize`：扫描半径 80 内同名 CORNER 方块。
+  bool detectSize(World &world, Pos pos);
+  // `StructureBlockEntity.saveStructure(false)`：写入 World 内存模板表。
+  bool saveStructure(World &world, Pos pos);
+  // `StructureBlockEntity.placeStructure` / `loadStructureInfo`。
+  bool loadStructure(World &world, Pos pos, bool placeBlocks = true);
+};
+
+static_assert(!std::is_polymorphic_v<StructureBlockEntity>);
+
+// ---------------------------------------------------------------------------
+// 25. CommandBlockEntity（`CommandBlockEntity.java` + `BaseCommandBlock.java`）
 //
 // 源码对照要点：
 //  * `CommandBlockEntity.Mode` 的枚举顺序固定为 SEQUENCE/AUTO/REDSTONE，分别对应
@@ -1207,6 +1277,7 @@ static_assert(!std::is_polymorphic_v<ConduitBlockEntity>);
 static_assert(!std::is_polymorphic_v<TrialSpawnerBlockEntity>);
 static_assert(!std::is_polymorphic_v<VaultBlockEntity>);
 static_assert(!std::is_polymorphic_v<CommandBlockEntity>);
+static_assert(!std::is_polymorphic_v<StructureBlockEntity>);
 
 // 世界侧强类型访问器（对应原版 `level.getBlockEntity(pos) instanceof X`）。
 std::shared_ptr<SignBlockEntity> signEntityAt(const World &world, Pos pos);
@@ -1244,6 +1315,8 @@ trialSpawnerEntityAt(const World &world, Pos pos);
 std::shared_ptr<VaultBlockEntity> vaultEntityAt(const World &world, Pos pos);
 std::shared_ptr<CommandBlockEntity> commandBlockEntityAt(const World &world,
                                                          Pos pos);
+std::shared_ptr<StructureBlockEntity> structureBlockEntityAt(const World &world,
+                                                             Pos pos);
 
 // 敲响钟（对应 `BellBlock.attemptToRing`）。
 bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,

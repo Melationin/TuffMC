@@ -1536,6 +1536,8 @@ void Session::play(int id, Reader &in) {
     handleSetBeaconPacket(in);
   } else if (is("set_command_block")) {
     handleSetCommandBlockPacket(in);
+  } else if (is("set_structure_block")) {
+    handleSetStructureBlockPacket(in);
   } else if (is("container_button_click")) {
     containerButtonClick(in);
   } else if (is("container_slot_state_changed")) {

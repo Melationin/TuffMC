@@ -59,6 +59,20 @@ struct ExplosionResult {
   std::vector<ExplosionHitPlayer> hitPlayers;
 };
 
+// 结构方块保存到内存的结构模板（对应 StructureTemplate 的最小子集）。
+// 目前只保存方块状态；实体与 generated/<ns>/structures/<path>.nbt 磁盘持久化仍是
+// TODO（见 StructureBlockEntity::saveStructure 实现处）。
+struct SavedStructureBlock {
+  Pos pos{};
+  BlockState state{};
+};
+
+struct SavedStructureTemplate {
+  Pos size{};
+  std::vector<SavedStructureBlock> blocks;
+  std::string author;
+};
+
 class World;
 
 // 命令方块单次执行的输出（对应 `BaseCommandBlock.performCommand` 里
@@ -103,6 +117,10 @@ public:
   World &operator=(const World &) = delete;
   ChunkMap &chunkMap() noexcept { return *chunkMap_; }
   const ChunkMap &chunkMap() const noexcept { return *chunkMap_; }
+
+  // 对应原版 StructureTemplateManager 的内存模板表。结构方块 SAVE/LOAD 共用。
+  std::map<std::string, SavedStructureTemplate, std::less<>>
+      savedStructureTemplates;
 
   // ~registerLight=false~ 只建立区块节点、不向光照引擎提交登记，用于“生成后再
   // 统一登记”的晋升路径（此时方块还没导入，提交进去的会是空几何）。
