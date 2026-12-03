@@ -506,6 +506,12 @@ Bytes encodeCommandTree(const tuff::command::Node &root) {
       case AK::Color:
         out.varInt(16); // minecraft:color
         break;
+      case AK::Component:
+        out.varInt(18); // minecraft:component
+        break;
+      case AK::Style:
+        out.varInt(19); // minecraft:style
+        break;
       case AK::Message:
         out.varInt(20); // minecraft:message
         break;
@@ -514,6 +520,18 @@ Bytes encodeCommandTree(const tuff::command::Node &root) {
         break;
       case AK::NbtTag:
         out.varInt(22); // minecraft:nbt_tag
+        break;
+      case AK::NbtPath:
+        out.varInt(23); // minecraft:nbt_path
+        break;
+      case AK::Objective:
+        out.varInt(24); // minecraft:objective
+        break;
+      case AK::ObjectiveCriteria:
+        out.varInt(25); // minecraft:objective_criteria
+        break;
+      case AK::Operation:
+        out.varInt(26); // minecraft:operation
         break;
       case AK::Particle:
         out.varInt(27); // minecraft:particle
@@ -524,11 +542,31 @@ Bytes encodeCommandTree(const tuff::command::Node &root) {
       case AK::Rotation:
         out.varInt(29); // minecraft:rotation
         break;
+      case AK::ScoreboardSlot:
+        out.varInt(30); // minecraft:scoreboard_slot
+        break;
+      case AK::ScoreHolderSingle:
+        out.varInt(31); // minecraft:score_holder
+        out.u8(0);
+        break;
+      case AK::ScoreHolderMultiple:
+        out.varInt(31); // minecraft:score_holder
+        out.u8(1);
+        break;
       case AK::Swizzle:
         out.varInt(32); // minecraft:swizzle
         break;
+      case AK::Team:
+        out.varInt(33); // minecraft:team
+        break;
+      case AK::ItemSlot:
+        out.varInt(34); // minecraft:item_slot
+        break;
       case AK::Identifier:
         out.varInt(36); // minecraft:resource_location
+        break;
+      case AK::Function:
+        out.varInt(37); // minecraft:function
         break;
       case AK::EntityAnchor:
         out.varInt(38); // minecraft:entity_anchor

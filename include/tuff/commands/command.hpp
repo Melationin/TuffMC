@@ -20,6 +20,7 @@
 namespace tuff {
 struct DataPackState;
 class Entity;
+class Scoreboard;
 class ServerWorldSet;
 struct TriggerStore;
 class World;
@@ -30,6 +31,8 @@ enum class BuiltinWorldClock : std::uint8_t;
 } // namespace tuff
 
 namespace tuff::command {
+
+class Dispatcher;
 
 // 指令产生的一条聊天输出行。原版通过可翻译文本组件（translatable component）发送给客户端解析，
 // 因此服务端仅需保存并传输翻译键及其参数列表。
@@ -73,6 +76,8 @@ struct Context {
   std::function<bool(const std::vector<std::string> &enabledPacks,
                      std::string *outError)>
       reloadCallback;
+  Scoreboard *scoreboard = nullptr;
+  const Dispatcher *dispatcher = nullptr;
 };
 
 // 指令执行源（对应 CommandSourceStack 的权限、位置/朝向/锚点与输出收集）。
@@ -90,6 +95,8 @@ struct Source {
   float pitch = 0.0f;
   bool anchorEyes = false;
   bool silent = false;
+  bool hadFailure = false;
+  std::function<void(bool success, int result)> resultCallback;
 
   void success(std::string key, std::vector<std::string> args = {},
                bool broadcast = false);
@@ -104,6 +111,7 @@ struct Source {
   Source withAnchor(bool eyes) const;
   Source withAnchor(EntityAnchor anchor) const;
   Source withSuppressedOutput(bool sup = true) const;
+  Source withResultCallback(std::function<void(bool success, int result)> cb) const;
 };
 
 // 对应 CommandDispatcher.getCompletionSuggestions 的返回结果：调用方据此把替换范围和
@@ -156,6 +164,10 @@ public:
   TemplateRotation getTemplateRotation(std::string_view name) const;
   TemplateMirror getTemplateMirror(std::string_view name) const;
   const UuidValue &getUuid(std::string_view name) const;
+  const NbtPath &getNbtPath(std::string_view name) const;
+  const ScoreHolderInput &getScoreHolder(std::string_view name) const;
+  const ItemSlotInput &getItemSlot(std::string_view name) const;
+  ScoreOperation getOperation(std::string_view name) const;
 
   std::string_view rawInput(std::string_view name) const noexcept;
 
@@ -227,6 +239,18 @@ struct Node {
     Angle,
     TemplateRotation,
     TemplateMirror,
+    Component,
+    Style,
+    NbtPath,
+    Objective,
+    ObjectiveCriteria,
+    Operation,
+    ScoreboardSlot,
+    ScoreHolderSingle,
+    ScoreHolderMultiple,
+    Team,
+    ItemSlot,
+    Function,
   };
 
   using RedirectModifier = std::function<std::vector<Source>(

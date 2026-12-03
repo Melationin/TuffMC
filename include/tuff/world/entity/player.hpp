@@ -9,13 +9,22 @@
 #include "tuff/core/hash.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 
+#include <array>
 #include <functional>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 
 namespace tuff {
 class ServerPlayer;
+
+/// 记录玩家在单个进度节点下已解锁的准则与完成状态。
+struct AdvancementProgress {
+  std::set<std::string> obtainedCriteria;
+  bool done = false;
+};
 
 /// 对应原版 26.1 玩家饥饿与饱和度系统（`net.minecraft.world.food.FoodData`），驱动自然回血与饥饿掉血。
 struct PlayerFoodData {
@@ -131,6 +140,14 @@ public:
   void syncDataFields() override;
   void setSprinting(bool value) override;
   void setItemSlot(EquipmentSlot slot, ItemStack stack) override;
+
+  const ItemStack &getInventoryItem(int slot) const;
+  void setInventoryItem(int slot, ItemStack stack);
+  void setSelectedSlot(int slot);
+  const ItemStack &getEnderChestItem(int slot) const;
+  void setEnderChestItem(int slot, ItemStack stack);
+  void syncInventoryFromSession(const std::array<ItemStack, 41> &inv,
+                                int selected);
   void tick(World &world) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
@@ -212,8 +229,14 @@ public:
   }
   WardenSpawnTracker wardenSpawnTracker;
   std::optional<int> fishingHookId;
+  std::array<ItemStack, 41> inventory{};
+  int selectedSlot = 0;
+  std::array<ItemStack, 27> enderChest{};
+  std::map<std::string, AdvancementProgress> advancements;
   /// 物品拾取回调钩子：之所以通过回调解耦，是因为实体核心库不直接持有协议玩家背包，由服务端会话层注入并返还实际收进背包的物品数量。
   std::function<int(const ItemStack &)> onItemPickup;
+  /// 41 格玩家背包任意槽位被世界系统或指令修改时通知会话层同步。
+  std::function<void(int, const ItemStack &)> onInventorySlotChanged;
   /// 装备/手持槽位被世界系统修改（如 Mending 修补、Thorns 耗耐久、/enchant）时通知会话层同步背包。
   std::function<void(EquipmentSlot, const ItemStack &)> onEquipmentChanged;
   std::function<void()> onExperienceChanged;
@@ -230,6 +253,7 @@ protected:
   void tickDeath(World &world) override;
 
 private:
+  void applyEquipmentSlotInternal(EquipmentSlot slot, const ItemStack &stack);
   bool changingDimension_ = false;
   std::optional<Pos> raidOmenPosition_;
 };

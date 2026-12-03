@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string_view>
 
 namespace tuff {
 
@@ -20,6 +21,8 @@ struct LevelEventBroadcast;
 struct LightChunkSnapshot;
 struct ParticleBroadcast;
 struct SoundBroadcast;
+struct SystemChatBroadcast;
+struct TitleBroadcast;
 class World;
 
 struct WorldObservers {
@@ -85,6 +88,9 @@ struct WorldObservers {
   // 可选测试/观测钩子：在移动活塞实体完成推进并被移除后触发。
   std::function<void(World &, Pos)> pistonCompletionObserver;
   std::function<void(int, int)> managedLightPublishedObserver;
+  std::function<void(const TitleBroadcast &)> titleObserver;
+  std::function<void(const SystemChatBroadcast &)> systemChatObserver;
+  std::function<int(World &, std::string_view id, bool isTag)> functionExecutor;
 };
 
 } // namespace tuff

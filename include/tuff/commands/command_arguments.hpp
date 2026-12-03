@@ -6,12 +6,14 @@
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/property.hpp"
+#include "tuff/world/entity/entity_event.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/engine_types.hpp"
 #include "tuff/world/level/level_effects.hpp"
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -217,12 +219,24 @@ struct EntitySelector {
     nbt::Tag compound;
     bool inverted = false;
   };
+  struct ScoreFilter {
+    std::string objective;
+    NumberRange range;
+  };
+  struct AdvancementFilter {
+    std::string id;
+    std::optional<bool> done;
+    std::vector<std::pair<std::string, bool>> criteria;
+  };
 
   std::vector<StringFilter> nameFilters;
   std::vector<StringFilter> tagFilters;
+  std::vector<StringFilter> teamFilters;
   std::vector<TypeFilter> typeFilters;
   std::vector<GameModeFilter> gameModeFilters;
   std::vector<NbtFilter> nbtFilters;
+  std::vector<ScoreFilter> scoreFilters;
+  std::vector<AdvancementFilter> advancementFilters;
 
   bool isSingle() const noexcept { return maxResults == 1; }
   bool isSelfSelector() const noexcept { return currentEntity; }
@@ -237,13 +251,89 @@ struct EntitySelector {
                                  CommandSyntaxError *err = nullptr) const;
 };
 
+/// NBT 路径（对应原版 `NbtPathArgument.NbtPath`），支持 `a.b`、`[i]`、`[]`、`[{...}]`、`k{...}`、`{...}` 与数组元素访问。
+struct NbtPath {
+  struct Segment {
+    enum class Kind : std::uint8_t {
+      CompoundChild,
+      AllElements,
+      IndexedElement,
+      MatchElement,
+      MatchObject,
+      MatchRootObject,
+    };
+    Kind kind = Kind::CompoundChild;
+    std::string name;
+    int index = 0;
+    nbt::Tag pattern;
+  };
+
+  std::vector<Segment> segments;
+  std::string raw;
+
+  std::vector<const nbt::Tag *> get(const nbt::Tag &root) const;
+  std::vector<nbt::Tag> evaluate(const nbt::Tag &root) const;
+  std::vector<nbt::Tag *> getMutable(nbt::Tag &root) const;
+  std::vector<nbt::Tag *> getOrCreate(nbt::Tag &root,
+                                      const nbt::Tag &defaultLeaf) const;
+  int set(nbt::Tag &root, const nbt::Tag &value) const;
+  int insert(int index, nbt::Tag &root,
+             const std::vector<nbt::Tag> &values) const;
+  int remove(nbt::Tag &root) const;
+  int countMatching(const nbt::Tag &root) const;
+};
+
+/// 计分板持有者参数（对应原版 `ScoreHolderArgument`），支持 `*`、假玩家名与实体选择器。
+struct ScoreHolderInput {
+  bool isWildcard = false;
+  std::string literalName;
+  std::optional<EntitySelector> selector;
+
+  std::vector<std::string> resolve(
+      const Context &ctx, const Source &src,
+      const std::function<std::vector<std::string>()> &wildcardSupplier = {})
+      const;
+};
+
+/// 物品栏槽位标识（对应原版 `SlotArgument` / `SlotRanges` 单个槽位）。
+struct ItemSlotInput {
+  enum class Kind : std::uint8_t {
+    Container,
+    Hotbar,
+    Inventory,
+    Armor,
+    Weapon,
+    EnderChest,
+    Contents,
+    Saddle,
+  };
+  Kind kind = Kind::Container;
+  int index = 0;
+  EquipmentSlot equipmentSlot = EquipmentSlot::MainHand;
+  std::string canonical;
+};
+
+/// 计分板运算符（对应原版 `OperationArgument`）。
+enum class ScoreOperation : std::uint8_t {
+  Assign,
+  Add,
+  Subtract,
+  Multiply,
+  Divide,
+  Modulo,
+  Min,
+  Max,
+  Swap,
+};
+
 /// 所有参数解析值的类型安全变体容器。
 using ArgumentValue = std::variant<
     std::monostate, bool, int, std::int64_t, float, double, std::string,
     Coordinates, RotationCoord, RelativeCoord, NumberRange, EntitySelector,
     BlockStateInput, BlockPredicateInput, ItemInput, ItemPredicateInput,
     ParticleInput, nbt::Tag, SwizzleMask, EntityAnchor, GameMode,
-    TemplateRotation, TemplateMirror, UuidValue>;
+    TemplateRotation, TemplateMirror, UuidValue, NbtPath, ScoreHolderInput,
+    ItemSlotInput, ScoreOperation>;
 
 // ---------------------------------------------------------------------------
 // 原版参数解析函数（均遵循 Brigadier 游标契约：失败时恢复游标并写入 CommandSyntaxError）。
@@ -317,6 +407,16 @@ std::optional<std::string> parseColor(StringReader &reader,
                                       CommandSyntaxError *err = nullptr);
 std::optional<int> parseTimeDuration(StringReader &reader, int minTicks = 0,
                                      CommandSyntaxError *err = nullptr);
+std::optional<NbtPath> parseNbtPath(StringReader &reader,
+                                    CommandSyntaxError *err = nullptr);
+std::optional<ScoreHolderInput>
+parseScoreHolder(StringReader &reader, bool allowMultiple,
+                 CommandSyntaxError *err = nullptr);
+std::optional<ItemSlotInput> parseItemSlot(StringReader &reader,
+                                           CommandSyntaxError *err = nullptr);
+std::optional<ScoreOperation>
+parseScoreOperation(StringReader &reader, CommandSyntaxError *err = nullptr);
+std::string stringifyNbt(const nbt::Tag &tag);
 
 /// 供 Tab 补全与校验复用的标准颜色名与模板枚举候选表。
 const std::vector<std::string> &vanillaColorNames();

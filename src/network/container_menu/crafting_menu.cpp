@@ -19,6 +19,7 @@ void Session::updateCraftingOutput() {
 }
 
 void Session::sendPlayerInventoryContent() {
+  syncHeldEquipment();
   if (phase_ != Phase::Play)
     return;
   updateCraftingOutput();

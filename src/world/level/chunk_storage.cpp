@@ -14,6 +14,7 @@
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/loot/random_sequences.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 
 #include <iostream>
 #include <set>
@@ -100,7 +101,8 @@ World::World(int minY, int maxY, int maxNeighborUpdates)
       raids_(std::make_unique<Raids>()),
       worldBorder_(std::make_unique<WorldBorder>()),
       dataPacks_(std::make_unique<DataPackState>()),
-      triggers_(std::make_unique<TriggerStore>()) {
+      triggers_(std::make_unique<TriggerStore>()),
+      scoreboard_(std::make_unique<Scoreboard>()) {
   // Chunk section storage is a fixed inline array; reject a taller dimension
   // instead of silently truncating sections or indexing out of bounds.
   if (sectionCount() > kSectionCapacity)
@@ -257,6 +259,181 @@ EndDragonFight &World::ensureDragonFight() {
 void World::setDragonFight(std::unique_ptr<EndDragonFight> fight) {
   dragonFight_ = std::move(fight);
 }
+
+namespace {
+std::string normalizeCommandResourceId(std::string_view id) {
+  if (id.empty())
+    return {};
+  if (id.find(':') != std::string_view::npos)
+    return std::string(id);
+  return "minecraft:" + std::string(id);
+}
+} // namespace
+
+Scoreboard &World::scoreboard() {
+  if (!scoreboard_)
+    scoreboard_ = std::make_unique<Scoreboard>();
+  return *scoreboard_;
+}
+
+const Scoreboard &World::scoreboard() const {
+  return *scoreboard_;
+}
+
+void World::sendSystemMessage(int targetEntityId, const nbt::Tag &component,
+                              bool overlay) {
+  if (!observers_ || !observers_->systemChatObserver)
+    return;
+  SystemChatBroadcast msg;
+  msg.targetEntityId = targetEntityId;
+  msg.component = component;
+  msg.overlay = overlay;
+  observers_->systemChatObserver(msg);
+}
+
+void World::sendTitle(const TitleBroadcast &title) {
+  if (!observers_ || !observers_->titleObserver)
+    return;
+  observers_->titleObserver(title);
+}
+
+void World::scheduleFunction(std::string id, std::int64_t triggerTime,
+                             bool isTag, bool replace) {
+  std::string normalized = isTag && id.starts_with('#')
+                               ? ("#" + normalizeCommandResourceId(id.substr(1)))
+                               : normalizeCommandResourceId(id);
+  if (replace) {
+    std::erase_if(scheduledFunctions, [&](const ScheduledFunction &entry) {
+      return entry.id == normalized;
+    });
+  }
+  scheduledFunctions.push_back(ScheduledFunction{
+      std::move(normalized), triggerTime, nextScheduledFunctionSeq_++, isTag});
+}
+
+int World::clearScheduledFunction(std::string_view id) {
+  const std::string normalized =
+      id.starts_with('#')
+          ? ("#" + normalizeCommandResourceId(id.substr(1)))
+          : normalizeCommandResourceId(id);
+  const auto before = scheduledFunctions.size();
+  std::erase_if(scheduledFunctions, [&](const ScheduledFunction &entry) {
+    return entry.id == normalized;
+  });
+  return static_cast<int>(before - scheduledFunctions.size());
+}
+
+void World::registerFunction(std::string id,
+                             std::vector<std::string> commands) {
+  functions[normalizeCommandResourceId(id)] = std::move(commands);
+}
+
+void World::registerFunctionTag(std::string tagId,
+                                std::vector<std::string> targets) {
+  if (tagId.starts_with('#'))
+    tagId.erase(tagId.begin());
+  std::vector<std::string> normalized;
+  normalized.reserve(targets.size());
+  for (const std::string &t : targets) {
+    if (t.starts_with('#'))
+      normalized.push_back("#" + normalizeCommandResourceId(t.substr(1)));
+    else
+      normalized.push_back(normalizeCommandResourceId(t));
+  }
+  functionTags[normalizeCommandResourceId(tagId)] = std::move(normalized);
+}
+
+const std::vector<std::string> *
+World::findFunction(std::string_view id) const {
+  const std::string norm = normalizeCommandResourceId(id);
+  auto it = functions.find(norm);
+  return it != functions.end() ? &it->second : nullptr;
+}
+
+const std::vector<std::string> *
+World::findFunctionTag(std::string_view tagId) const {
+  if (tagId.starts_with('#'))
+    tagId.remove_prefix(1);
+  const std::string norm = normalizeCommandResourceId(tagId);
+  auto it = functionTags.find(norm);
+  return it != functionTags.end() ? &it->second : nullptr;
+}
+
+void World::ensureDefaultAdvancements() const {
+  if (defaultAdvancementsSeeded_)
+    return;
+  defaultAdvancementsSeeded_ = true;
+  auto add = [&](std::string id, std::optional<std::string> parent,
+                 std::vector<std::string> criteria) {
+    if (advancements_.contains(id))
+      return;
+    std::string key = id;
+    advancements_.emplace(
+        std::move(key),
+        AdvancementDefinition{std::move(id), std::move(parent),
+                              std::move(criteria)});
+  };
+  add("minecraft:story/root", std::nullopt, {"crafting_table"});
+  add("minecraft:story/mine_stone", "minecraft:story/root", {"get_stone"});
+  add("minecraft:story/upgrade_tools", "minecraft:story/mine_stone",
+      {"stone_pickaxe"});
+  add("minecraft:story/smelt_iron", "minecraft:story/upgrade_tools", {"iron"});
+  add("minecraft:story/iron_tools", "minecraft:story/smelt_iron",
+      {"iron_pickaxe"});
+  add("minecraft:story/mine_diamond", "minecraft:story/iron_tools",
+      {"diamond"});
+  add("minecraft:story/lava_bucket", "minecraft:story/smelt_iron",
+      {"lava_bucket"});
+  add("minecraft:story/obtain_armor", "minecraft:story/smelt_iron",
+      {"iron_helmet", "iron_chestplate", "iron_leggings", "iron_boots"});
+  add("minecraft:story/enchant_item", "minecraft:story/mine_diamond",
+      {"enchanted_item"});
+  add("minecraft:story/form_obsidian", "minecraft:story/lava_bucket",
+      {"obsidian"});
+  add("minecraft:story/deflect_arrow", "minecraft:story/obtain_armor",
+      {"deflected_projectile"});
+  add("minecraft:story/shiny_gear", "minecraft:story/mine_diamond",
+      {"diamond_helmet", "diamond_chestplate", "diamond_leggings",
+       "diamond_boots"});
+  add("minecraft:story/enter_the_nether", "minecraft:story/form_obsidian",
+      {"entered_nether"});
+  add("minecraft:story/cure_zombie_villager",
+      "minecraft:story/enter_the_nether", {"cured_zombie"});
+  add("minecraft:story/follow_ender_eye", "minecraft:story/enter_the_nether",
+      {"in_stronghold"});
+  add("minecraft:story/enter_the_end", "minecraft:story/follow_ender_eye",
+      {"entered_end"});
+  add("minecraft:nether/root", std::nullopt, {"entered_nether"});
+  add("minecraft:end/root", std::nullopt, {"entered_end"});
+  add("minecraft:adventure/root", std::nullopt, {"killed_by_something"});
+  add("minecraft:husbandry/root", std::nullopt, {"consumed_item"});
+}
+
+void World::registerAdvancement(AdvancementDefinition def) {
+  ensureDefaultAdvancements();
+  def.id = normalizeCommandResourceId(def.id);
+  if (def.parent.has_value() && !def.parent->empty())
+    *def.parent = normalizeCommandResourceId(*def.parent);
+  else
+    def.parent.reset();
+  if (def.criteria.empty())
+    def.criteria.push_back("requirement");
+  advancements_[def.id] = std::move(def);
+}
+
+const AdvancementDefinition *
+World::findAdvancement(std::string_view id) const {
+  ensureDefaultAdvancements();
+  const std::string norm = normalizeCommandResourceId(id);
+  auto it = advancements_.find(norm);
+  return it != advancements_.end() ? &it->second : nullptr;
+}
+
+const std::map<std::string, AdvancementDefinition, std::less<>> &
+World::advancements() const {
+  ensureDefaultAdvancements();
+  return advancements_;
+}
 World::~World() {
   disableLighting();
   if (cleanup_)
@@ -291,6 +468,10 @@ World::World(World &&other) noexcept
       customSpawnersEnabled(other.customSpawnersEnabled),
       spawnRegistries(other.spawnRegistries),
       chunkGenerator(other.chunkGenerator),
+      commandStorage(std::move(other.commandStorage)),
+      functions(std::move(other.functions)),
+      functionTags(std::move(other.functionTags)),
+      scheduledFunctions(std::move(other.scheduledFunctions)),
       blockTags_(std::move(other.blockTags_)),
       blockTagRevision_(other.blockTagRevision_),
       lootTables_(std::move(other.lootTables_)),
@@ -348,7 +529,11 @@ World::World(World &&other) noexcept
       dataPacks_(std::move(other.dataPacks_)),
       triggers_(std::move(other.triggers_)),
       maps_(std::move(other.maps_)),
-      nextMapId_(other.nextMapId_) {
+      nextMapId_(other.nextMapId_),
+      scoreboard_(std::move(other.scoreboard_)),
+      advancements_(std::move(other.advancements_)),
+      defaultAdvancementsSeeded_(other.defaultAdvancementsSeeded_),
+      nextScheduledFunctionSeq_(other.nextScheduledFunctionSeq_) {
   if (chunkMap_)
     chunkMap_->rebindWorld(this);
   if (entityManager_)

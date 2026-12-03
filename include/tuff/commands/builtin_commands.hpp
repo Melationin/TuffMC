@@ -2,9 +2,17 @@
 // Vanilla 26.1 built-in command registrations built on top of the Brigadier-style
 // Dispatcher, CommandContext, and typed ArgumentKind framework.
 
+#include <string_view>
+
+namespace tuff {
+class World;
+}
+
 namespace tuff::command {
 
 class Dispatcher;
+class LiteralBuilder;
+struct Node;
 
 // World, block, and audio-visual commands (src/commands/builtin/world_commands.cpp)
 void registerSetBlockCommand(Dispatcher &);
@@ -41,6 +49,28 @@ void registerReloadCommand(Dispatcher &);
 void registerDataPackCommand(Dispatcher &);
 void registerTriggerCommand(Dispatcher &);
 void registerWorldBorderAndPackCommands(Dispatcher &);
+// Item, scoreboard, team, data, function, schedule, title, tellraw,
+// spreadplayers, and advancement commands
+// (src/commands/builtin/scoreboard_and_data_commands.cpp)
+void registerItemCommand(Dispatcher &);
+void registerScoreboardCommand(Dispatcher &);
+void registerTeamCommand(Dispatcher &);
+void registerDataCommand(Dispatcher &);
+void registerFunctionCommand(Dispatcher &);
+void registerScheduleCommand(Dispatcher &);
+void registerTitleCommand(Dispatcher &);
+void registerTellRawCommand(Dispatcher &);
+void registerSpreadPlayersCommand(Dispatcher &);
+void registerAdvancementCommand(Dispatcher &);
+
+LiteralBuilder addExecuteScoreAndDataConditionals(const Node &execRoot,
+                                                  LiteralBuilder parent,
+                                                  bool expected);
+LiteralBuilder buildExecuteStoreBranch(const Node &execRoot, bool storeResult);
+
+/// Runs a registered function (`isTag == false`) or function tag (`isTag == true`)
+/// inside `world` when scheduled ticks fire without an external executor.
+int executeWorldFunction(World &world, std::string_view id, bool isTag);
 
 // Registers all supported vanilla commands (core + world + entity/execute).
 void registerVanillaCommands(Dispatcher &);

@@ -256,8 +256,9 @@ bool ServerPlayer::sleepInBedAt(World &world, Pos bedPos) {
   return true;
 }
 
-void ServerPlayer::setItemSlot(EquipmentSlot slot, ItemStack stack) {
-  LivingEntity::setItemSlot(slot, std::move(stack));
+void ServerPlayer::applyEquipmentSlotInternal(EquipmentSlot slot,
+                                              const ItemStack &stack) {
+  LivingEntity::setItemSlot(slot, stack);
   const ItemStack &stored = equipment_[static_cast<std::size_t>(slot)];
   if (slot == EquipmentSlot::MainHand) {
     auto &attackSpeed = attributes_.ensure(AttributeId::AttackSpeed);
@@ -271,8 +272,101 @@ void ServerPlayer::setItemSlot(EquipmentSlot slot, ItemStack stack) {
       attackSpeed.removeModifier("minecraft:base_attack_speed");
     }
   }
+}
+
+void ServerPlayer::setItemSlot(EquipmentSlot slot, ItemStack stack) {
+  applyEquipmentSlotInternal(slot, stack);
+  const ItemStack &stored = equipment_[static_cast<std::size_t>(slot)];
+  int invSlot = -1;
+  switch (slot) {
+  case EquipmentSlot::MainHand:
+    invSlot = std::clamp(selectedSlot, 0, 8);
+    break;
+  case EquipmentSlot::OffHand:
+    invSlot = 40;
+    break;
+  case EquipmentSlot::Feet:
+    invSlot = 36;
+    break;
+  case EquipmentSlot::Legs:
+    invSlot = 37;
+    break;
+  case EquipmentSlot::Chest:
+    invSlot = 38;
+    break;
+  case EquipmentSlot::Head:
+    invSlot = 39;
+    break;
+  default:
+    break;
+  }
+  if (invSlot >= 0 && invSlot < static_cast<int>(inventory.size()))
+    inventory[static_cast<std::size_t>(invSlot)] = stored;
   if (onEquipmentChanged)
     onEquipmentChanged(slot, stored);
+}
+
+const ItemStack &ServerPlayer::getInventoryItem(int slot) const {
+  static const ItemStack kEmpty;
+  if (slot < 0 || slot >= static_cast<int>(inventory.size()))
+    return kEmpty;
+  return inventory[static_cast<std::size_t>(slot)];
+}
+
+void ServerPlayer::setInventoryItem(int slot, ItemStack stack) {
+  if (slot < 0 || slot >= static_cast<int>(inventory.size()))
+    return;
+  inventory[static_cast<std::size_t>(slot)] = std::move(stack);
+  const ItemStack &stored = inventory[static_cast<std::size_t>(slot)];
+  const int sel = std::clamp(selectedSlot, 0, 8);
+  if (slot == sel)
+    applyEquipmentSlotInternal(EquipmentSlot::MainHand, stored);
+  else if (slot == 40)
+    applyEquipmentSlotInternal(EquipmentSlot::OffHand, stored);
+  else if (slot == 36)
+    applyEquipmentSlotInternal(EquipmentSlot::Feet, stored);
+  else if (slot == 37)
+    applyEquipmentSlotInternal(EquipmentSlot::Legs, stored);
+  else if (slot == 38)
+    applyEquipmentSlotInternal(EquipmentSlot::Chest, stored);
+  else if (slot == 39)
+    applyEquipmentSlotInternal(EquipmentSlot::Head, stored);
+  if (onInventorySlotChanged)
+    onInventorySlotChanged(slot, stored);
+}
+
+void ServerPlayer::setSelectedSlot(int slot) {
+  selectedSlot = std::clamp(slot, 0, 8);
+  applyEquipmentSlotInternal(
+      EquipmentSlot::MainHand,
+      inventory[static_cast<std::size_t>(selectedSlot)]);
+}
+
+const ItemStack &ServerPlayer::getEnderChestItem(int slot) const {
+  static const ItemStack kEmpty;
+  if (slot < 0 || slot >= static_cast<int>(enderChest.size()))
+    return kEmpty;
+  return enderChest[static_cast<std::size_t>(slot)];
+}
+
+void ServerPlayer::setEnderChestItem(int slot, ItemStack stack) {
+  if (slot < 0 || slot >= static_cast<int>(enderChest.size()))
+    return;
+  enderChest[static_cast<std::size_t>(slot)] = std::move(stack);
+}
+
+void ServerPlayer::syncInventoryFromSession(const std::array<ItemStack, 41> &inv,
+                                            int selected) {
+  inventory = inv;
+  selectedSlot = std::clamp(selected, 0, 8);
+  applyEquipmentSlotInternal(
+      EquipmentSlot::MainHand,
+      inventory[static_cast<std::size_t>(selectedSlot)]);
+  applyEquipmentSlotInternal(EquipmentSlot::OffHand, inventory[40]);
+  applyEquipmentSlotInternal(EquipmentSlot::Feet, inventory[36]);
+  applyEquipmentSlotInternal(EquipmentSlot::Legs, inventory[37]);
+  applyEquipmentSlotInternal(EquipmentSlot::Chest, inventory[38]);
+  applyEquipmentSlotInternal(EquipmentSlot::Head, inventory[39]);
 }
 
 float ServerPlayer::getCurrentItemAttackStrengthDelay() const noexcept {

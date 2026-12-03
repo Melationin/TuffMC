@@ -458,6 +458,18 @@ void Session::attachPlayerEntity() {
     }
     return item.count - remaining;
   };
+  player->onInventorySlotChanged = [this](int slot, const ItemStack &item) {
+    if (syncingPlayerEquipment_ || !playerEntity_ || slot < 0 ||
+        slot >= static_cast<int>(inventory_.size()))
+      return;
+    inventory_[static_cast<std::size_t>(slot)] = item;
+    if (phase_ == Phase::Play) {
+      Writer out;
+      out.varInt(slot);
+      stack(out, inventory_[static_cast<std::size_t>(slot)]);
+      packet(data_.playClientbound.setPlayerInventory, std::move(out));
+    }
+  };
   player->onEquipmentChanged = [this](EquipmentSlot, const ItemStack &) {
     if (syncingPlayerEquipment_ || !playerEntity_ || phase_ != Phase::Play)
       return;
@@ -506,6 +518,7 @@ void Session::detachPlayerEntity() {
     return;
   auto player = std::move(playerEntity_);
   player->onItemPickup = {};
+  player->onInventorySlotChanged = {};
   player->onEquipmentChanged = {};
   player->onExperienceChanged = {};
   player->cooldowns.onCooldownChanged = {};
@@ -1264,13 +1277,7 @@ void Session::syncHeldEquipment() {
   if (!playerEntity_)
     return;
   syncingPlayerEquipment_ = true;
-  playerEntity_->setItemSlot(EquipmentSlot::MainHand,
-                             inventory_[selectedSlot_]);
-  playerEntity_->setItemSlot(EquipmentSlot::OffHand, inventory_[40]);
-  playerEntity_->setItemSlot(EquipmentSlot::Feet, inventory_[36]);
-  playerEntity_->setItemSlot(EquipmentSlot::Legs, inventory_[37]);
-  playerEntity_->setItemSlot(EquipmentSlot::Chest, inventory_[38]);
-  playerEntity_->setItemSlot(EquipmentSlot::Head, inventory_[39]);
+  playerEntity_->syncInventoryFromSession(inventory_, selectedSlot_);
   syncingPlayerEquipment_ = false;
 }
 
@@ -1353,8 +1360,11 @@ void Session::syncPlayerMobEffects() {
 
 void Session::setSlot(int slot, ItemStack item) {
   inventory_.at(slot) = std::move(item);
-  if (slot == selectedSlot_ || (slot >= 36 && slot <= 40))
-    syncHeldEquipment();
+  if (playerEntity_ && !syncingPlayerEquipment_) {
+    syncingPlayerEquipment_ = true;
+    playerEntity_->setInventoryItem(slot, inventory_[slot]);
+    syncingPlayerEquipment_ = false;
+  }
   Writer out;
   out.varInt(slot);
   stack(out, inventory_[slot]);
@@ -2026,6 +2036,71 @@ void Session::sendSystemChat(std::string_view text) {
   nbtText(out, std::string(text));
   out.bool_(false);
   packet(data_.playClientbound.systemChat, std::move(out));
+}
+void Session::sendSystemComponent(const nbt::Tag &component, bool overlay) {
+  if (phase_ != Phase::Play)
+    return;
+  auto writeComponent = [&](Writer &out) {
+    if (component.isString()) {
+      nbtText(out, component.asString());
+    } else if (component.isCompound()) {
+      out.raw(nbt::writeNetwork(component));
+    } else {
+      nbtText(out, "");
+    }
+  };
+  Writer out;
+  writeComponent(out);
+  out.bool_(overlay);
+  packet(data_.playClientbound.systemChat, std::move(out));
+}
+void Session::sendTitle(const TitleBroadcast &title) {
+  if (phase_ != Phase::Play)
+    return;
+  auto writeComponent = [&](Writer &out) {
+    if (title.component.isString()) {
+      nbtText(out, title.component.asString());
+    } else if (title.component.isCompound()) {
+      out.raw(nbt::writeNetwork(title.component));
+    } else {
+      nbtText(out, "");
+    }
+  };
+  switch (title.action) {
+  case TitleAction::Clear:
+  case TitleAction::Reset: {
+    Writer out;
+    out.bool_(title.action == TitleAction::Reset);
+    send("clear_titles", std::move(out));
+    break;
+  }
+  case TitleAction::Title: {
+    Writer out;
+    writeComponent(out);
+    send("set_title_text", std::move(out));
+    break;
+  }
+  case TitleAction::Subtitle: {
+    Writer out;
+    writeComponent(out);
+    send("set_subtitle_text", std::move(out));
+    break;
+  }
+  case TitleAction::ActionBar: {
+    Writer out;
+    writeComponent(out);
+    send("set_action_bar_text", std::move(out));
+    break;
+  }
+  case TitleAction::Times: {
+    Writer out;
+    out.i32(title.fadeIn);
+    out.i32(title.stay);
+    out.i32(title.fadeOut);
+    send("set_titles_animation", std::move(out));
+    break;
+  }
+  }
 }
 void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
   position_ = pos;

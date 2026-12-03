@@ -2000,6 +2000,18 @@ void registerVanillaCommands(Dispatcher &d) {
 
   // World border, locate, place, datapack, reload, and trigger commands
   registerWorldBorderAndPackCommands(d);
+  // Item, scoreboard, team, data, function, schedule, title, tellraw,
+  // spreadplayers, and advancement commands
+  registerItemCommand(d);
+  registerScoreboardCommand(d);
+  registerTeamCommand(d);
+  registerDataCommand(d);
+  registerFunctionCommand(d);
+  registerScheduleCommand(d);
+  registerTitleCommand(d);
+  registerTellRawCommand(d);
+  registerSpreadPlayersCommand(d);
+  registerAdvancementCommand(d);
 }
 
 } // namespace tuff::command

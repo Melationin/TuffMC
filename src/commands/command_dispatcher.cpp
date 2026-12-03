@@ -1,6 +1,7 @@
 #include "tuff/commands/command.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -22,6 +23,7 @@ void Source::success(std::string key, std::vector<std::string> args,
 }
 
 void Source::failure(std::string key, std::vector<std::string> args) {
+  hadFailure = true;
   if (silent)
     return;
   messages.push_back(Message{std::move(key), std::move(args), true, false});
@@ -77,6 +79,21 @@ Source Source::withAnchor(EntityAnchor anchor) const {
 Source Source::withSuppressedOutput(bool sup) const {
   Source copy = *this;
   copy.silent = sup;
+  return copy;
+}
+
+Source Source::withResultCallback(std::function<void(bool, int)> cb) const {
+  Source copy = *this;
+  if (resultCallback && cb) {
+    auto prev = resultCallback;
+    copy.resultCallback = [prev = std::move(prev),
+                           cb = std::move(cb)](bool ok, int val) {
+      prev(ok, val);
+      cb(ok, val);
+    };
+  } else if (cb) {
+    copy.resultCallback = std::move(cb);
+  }
   return copy;
 }
 
@@ -228,6 +245,24 @@ TemplateMirror CommandContext::getTemplateMirror(std::string_view name) const {
 
 const UuidValue &CommandContext::getUuid(std::string_view name) const {
   return get<UuidValue>(name);
+}
+
+const NbtPath &CommandContext::getNbtPath(std::string_view name) const {
+  return get<NbtPath>(name);
+}
+
+const ScoreHolderInput &
+CommandContext::getScoreHolder(std::string_view name) const {
+  return get<ScoreHolderInput>(name);
+}
+
+const ItemSlotInput &
+CommandContext::getItemSlot(std::string_view name) const {
+  return get<ItemSlotInput>(name);
+}
+
+ScoreOperation CommandContext::getOperation(std::string_view name) const {
+  return get<ScoreOperation>(name);
 }
 
 std::string_view CommandContext::rawInput(std::string_view name) const noexcept {
@@ -723,6 +758,103 @@ bool parseArgumentInto(const Node &node, StringReader &reader,
             reader.string().substr(start, reader.cursor() - start));
     break;
   }
+  case Node::ArgumentKind::Component:
+  case Node::ArgumentKind::Style: {
+    auto tag = parseSnbtTag(reader, &err);
+    if (!tag)
+      return false;
+    if (node.argumentKind == Node::ArgumentKind::Style && !tag->isCompound()) {
+      reader.setCursor(start);
+      return false;
+    }
+    std::string raw =
+        std::string(reader.string().substr(start, reader.cursor() - start));
+    ctx.set(node.name, std::move(*tag), std::move(raw));
+    break;
+  }
+  case Node::ArgumentKind::NbtPath: {
+    auto path = parseNbtPath(reader, &err);
+    if (!path)
+      return false;
+    std::string raw = path->raw;
+    ctx.set(node.name, std::move(*path), std::move(raw));
+    break;
+  }
+  case Node::ArgumentKind::Objective:
+  case Node::ArgumentKind::Team: {
+    const std::string val = reader.readUnquotedString();
+    if (val.empty())
+      return false;
+    ctx.set(node.name, val, val);
+    ctx.setStringCompat(node.name, val);
+    break;
+  }
+  case Node::ArgumentKind::ObjectiveCriteria: {
+    const std::size_t s = reader.cursor();
+    while (reader.canRead() && reader.peek() != ' ')
+      reader.skip();
+    const std::string crit(reader.string().substr(s, reader.cursor() - s));
+    if (!isValidObjectiveCriteria(crit)) {
+      reader.setCursor(start);
+      return false;
+    }
+    ctx.set(node.name, crit, crit);
+    ctx.setStringCompat(node.name, crit);
+    break;
+  }
+  case Node::ArgumentKind::Operation: {
+    auto op = parseScoreOperation(reader, &err);
+    if (!op)
+      return false;
+    ctx.set(node.name, *op,
+            std::string(reader.string().substr(start, reader.cursor() - start)));
+    break;
+  }
+  case Node::ArgumentKind::ScoreboardSlot: {
+    const std::string slotName = reader.readUnquotedString();
+    if (!parseDisplaySlot(slotName)) {
+      reader.setCursor(start);
+      return false;
+    }
+    ctx.set(node.name, slotName, slotName);
+    ctx.setStringCompat(node.name, slotName);
+    break;
+  }
+  case Node::ArgumentKind::ScoreHolderSingle:
+  case Node::ArgumentKind::ScoreHolderMultiple: {
+    auto sh = parseScoreHolder(
+        reader, node.argumentKind == Node::ArgumentKind::ScoreHolderMultiple,
+        &err);
+    if (!sh)
+      return false;
+    ctx.set(node.name, std::move(*sh),
+            std::string(reader.string().substr(start, reader.cursor() - start)));
+    break;
+  }
+  case Node::ArgumentKind::ItemSlot: {
+    auto slot = parseItemSlot(reader, &err);
+    if (!slot)
+      return false;
+    std::string raw = slot->canonical;
+    ctx.set(node.name, std::move(*slot), std::move(raw));
+    break;
+  }
+  case Node::ArgumentKind::Function: {
+    bool isTag = false;
+    if (reader.canRead() && reader.peek() == '#') {
+      isTag = true;
+      reader.skip();
+    }
+    auto id = reader.readIdentifier(&err);
+    if (!id) {
+      reader.setCursor(start);
+      return false;
+    }
+    std::string val = isTag ? ("#" + *id) : std::move(*id);
+    ctx.set(node.name, val, val);
+    ctx.setStringCompat(node.name, val);
+    break;
+  }
   }
 
   if (!isGreedy && reader.canRead() && reader.peek() != ' ') {
@@ -861,6 +993,24 @@ std::vector<std::string> defaultSuggestionsForArgument(const Node &node) {
     return {"@p", "@a", "@r", "@e", "@s", "@n"};
   case Node::ArgumentKind::Swizzle:
     return {"x", "y", "z", "xy", "xz", "yz", "xyz"};
+  case Node::ArgumentKind::ObjectiveCriteria: {
+    std::vector<std::string> out;
+    for (std::string_view c : builtinObjectiveCriteriaNames())
+      out.emplace_back(c);
+    return out;
+  }
+  case Node::ArgumentKind::Operation:
+    return {"=", "+=", "-=", "*=", "/=", "%=", "<", ">", "><"};
+  case Node::ArgumentKind::ScoreboardSlot: {
+    std::vector<std::string> out;
+    for (std::string_view s : allDisplaySlotNames())
+      out.emplace_back(s);
+    return out;
+  }
+  case Node::ArgumentKind::ScoreHolderSingle:
+    return {"@p", "@s", "@r", "@n"};
+  case Node::ArgumentKind::ScoreHolderMultiple:
+    return {"*", "@a", "@e", "@p", "@s"};
   case Node::ArgumentKind::Resource:
   case Node::ArgumentKind::ResourceOrTag:
   case Node::ArgumentKind::ResourceKey: {
@@ -890,8 +1040,12 @@ bool matchSuggestionPrefix(std::string_view candidate,
 
 int Dispatcher::run(std::string_view line, Source &source,
                     const Context &context) const {
+  source.hadFailure = false;
   if (root_->requirement && !root_->requirement(source))
     return -1;
+
+  Context runCtx = context;
+  runCtx.dispatcher = this;
 
   StringReader reader(line);
   while (reader.canRead() && reader.peek() == ' ')
@@ -911,8 +1065,11 @@ int Dispatcher::run(std::string_view line, Source &source,
   // Single-stage direct execution without redirect/fork avoids copying Source.
   if (parsed.stages.size() == 1) {
     const ParsedStage &finalStage = parsed.stages.front();
-    return invokeExecutable(*finalStage.node, context, source,
-                            finalStage.cmdCtx);
+    const int res =
+        invokeExecutable(*finalStage.node, runCtx, source, finalStage.cmdCtx);
+    if (source.resultCallback)
+      source.resultCallback(!source.hadFailure, res);
+    return res;
   }
 
   // Execute redirect/fork chain across stages.
@@ -920,6 +1077,7 @@ int Dispatcher::run(std::string_view line, Source &source,
   std::vector<Source> activeSources;
   Source seed = source;
   seed.messages.clear();
+  seed.hadFailure = false;
   activeSources.push_back(std::move(seed));
 
   for (std::size_t i = 0; i + 1 < parsed.stages.size(); ++i) {
@@ -930,7 +1088,9 @@ int Dispatcher::run(std::string_view line, Source &source,
       continue;
     std::vector<Source> nextSources;
     for (const Source &src : activeSources) {
-      auto produced = stage.node->redirectModifier(context, src, stage.cmdCtx);
+      auto produced = stage.node->redirectModifier(runCtx, src, stage.cmdCtx);
+      if (produced.empty() && src.resultCallback)
+        src.resultCallback(false, 0);
       for (auto &ps : produced)
         nextSources.push_back(std::move(ps));
     }
@@ -943,8 +1103,11 @@ int Dispatcher::run(std::string_view line, Source &source,
   int totalResult = 0;
   for (Source &branchSrc : activeSources) {
     branchSrc.messages.clear();
-    const int res = invokeExecutable(*finalStage.node, context, branchSrc,
+    branchSrc.hadFailure = false;
+    const int res = invokeExecutable(*finalStage.node, runCtx, branchSrc,
                                      finalStage.cmdCtx);
+    if (branchSrc.resultCallback)
+      branchSrc.resultCallback(!branchSrc.hadFailure, res);
     if (res > 0 || !forked)
       totalResult += res;
     if (!branchSrc.silent) {

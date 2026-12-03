@@ -10,8 +10,10 @@
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/player_spatial_grid.hpp"
 #include "tuff/world/light/chunk_input.hpp"
+#include "tuff/core/nbt.hpp"
 #include "tuff/world/level/weather.hpp"
 #include "tuff/world/level/world_game_rules.hpp"
+#include <map>
 #include <type_traits>
 
 namespace tuff {
@@ -32,8 +34,46 @@ class EndDragonFight;
 class RandomSequences;
 struct TriggerStore;
 class WorldBorder;
+class Scoreboard;
 struct WorldDiagnostics;
 struct WorldObservers;
+
+enum class TitleAction : std::uint8_t {
+  Clear = 0,
+  Reset = 1,
+  Title = 2,
+  Subtitle = 3,
+  ActionBar = 4,
+  Times = 5,
+};
+
+struct TitleBroadcast {
+  int targetEntityId = -1;
+  TitleAction action = TitleAction::Clear;
+  nbt::Tag component;
+  int fadeIn = -1;
+  int stay = -1;
+  int fadeOut = -1;
+};
+
+struct SystemChatBroadcast {
+  int targetEntityId = -1;
+  nbt::Tag component;
+  bool overlay = false;
+};
+
+struct ScheduledFunction {
+  std::string id;
+  std::int64_t triggerTime = 0;
+  std::uint64_t sequentialId = 0;
+  bool isTag = false;
+};
+
+struct AdvancementDefinition {
+  std::string id;
+  std::optional<std::string> parent;
+  std::vector<std::string> criteria;
+};
 
 // 26.1 方块掉落求值选项（对应 `BlockBehaviour.getDrops` 的 `LootParams` 构建参数）。
 struct BlockLootOptions {
@@ -839,6 +879,32 @@ public:
                                ? std::string("minecraft:overworld")
                                : normalizeDimensionId(dimensionId);
   }
+  void sendSystemMessage(int targetEntityId, const nbt::Tag &component,
+                         bool overlay = false);
+  void sendTitle(const TitleBroadcast &title);
+
+  Scoreboard &scoreboard();
+  const Scoreboard &scoreboard() const;
+
+  std::map<std::string, nbt::Tag, std::less<>> commandStorage;
+  std::map<std::string, std::vector<std::string>, std::less<>> functions;
+  std::map<std::string, std::vector<std::string>, std::less<>> functionTags;
+  std::vector<ScheduledFunction> scheduledFunctions;
+
+  void scheduleFunction(std::string id, std::int64_t triggerTime, bool isTag,
+                        bool replace);
+  int clearScheduledFunction(std::string_view id);
+  void registerFunction(std::string id, std::vector<std::string> commands);
+  void registerFunctionTag(std::string tagId,
+                           std::vector<std::string> targets);
+  const std::vector<std::string> *findFunction(std::string_view id) const;
+  const std::vector<std::string> *findFunctionTag(std::string_view tagId) const;
+
+  void registerAdvancement(AdvancementDefinition def);
+  const AdvancementDefinition *findAdvancement(std::string_view id) const;
+  const std::map<std::string, AdvancementDefinition, std::less<>> &
+  advancements() const;
+
   bool anyPlayerCloseEnoughForFireSpread(Pos pos) const;
   // 从已发布的 `LightService` 快照或持久化区块光照数据中读取局部原始总亮度 `max(block, sky)` 与方块光 `LightLayer::BLOCK`。
   std::optional<int> rawBrightness(Pos pos) const;
@@ -1142,5 +1208,11 @@ private:
   std::unique_ptr<TriggerStore> triggers_;
   phmap::flat_hash_map<int, MapItemSavedData> maps_;
   int nextMapId_ = 0;
+  std::unique_ptr<Scoreboard> scoreboard_;
+  mutable std::map<std::string, AdvancementDefinition, std::less<>>
+      advancements_;
+  mutable bool defaultAdvancementsSeeded_ = false;
+  void ensureDefaultAdvancements() const;
+  std::uint64_t nextScheduledFunctionSeq_ = 1;
 };
 } // namespace tuff

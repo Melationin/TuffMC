@@ -277,6 +277,10 @@ public:
   void sendCommandMessage(const command::Message &);
   // 发送纯文本系统聊天消息（用于 /say 广播等）。
   void sendSystemChat(std::string_view text);
+  // 发送富文本 NBT 组件聊天/actionbar 消息（用于 /tellraw、/title actionbar 等）。
+  void sendSystemComponent(const nbt::Tag &component, bool overlay = false);
+  // 发送标题控制数据包（clear/reset/title/subtitle/actionbar/times）。
+  void sendTitle(const TitleBroadcast &title);
   // 服务端主动传送当前玩家到指定坐标与朝向并同步 player_position。
   void teleportPlayer(Vec3 pos, float yaw, float pitch);
   std::vector<Bytes> takeOutput();

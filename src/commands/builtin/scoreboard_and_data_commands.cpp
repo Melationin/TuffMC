@@ -1,0 +1,3924 @@
+#include "tuff/commands/builtin_commands.hpp"
+#include "tuff/commands/command.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
+#include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/level/server_worlds.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <random>
+#include <set>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace tuff::command {
+namespace {
+
+World *resolveWorld(const Context &ctx, const Source &src) noexcept {
+  return src.world ? src.world : ctx.world;
+}
+
+Scoreboard *resolveScoreboard(const Context &ctx, const Source &src) noexcept {
+  if (ctx.scoreboard)
+    return ctx.scoreboard;
+  if (World *w = resolveWorld(ctx, src))
+    return &w->scoreboard();
+  return nullptr;
+}
+
+std::string normalizeResourceId(std::string_view id) {
+  if (id.empty())
+    return {};
+  if (id.find(':') != std::string_view::npos)
+    return std::string(id);
+  return "minecraft:" + std::string(id);
+}
+
+World *findEntityWorld(const Context &ctx, const Source &src,
+                       const Entity *target) {
+  if (!target)
+    return resolveWorld(ctx, src);
+  if (src.world) {
+    for (const auto &ent : src.world->entities) {
+      if (ent.get() == target)
+        return src.world;
+    }
+  }
+  if (ctx.worlds) {
+    for (const auto &level : ctx.worlds->levels()) {
+      if (!level || !level->world)
+        continue;
+      for (const auto &ent : level->world->entities) {
+        if (ent.get() == target)
+          return level->world.get();
+      }
+    }
+  }
+  return resolveWorld(ctx, src);
+}
+
+std::string componentToPlainText(const nbt::Tag &tag) {
+  if (tag.isString())
+    return tag.asString();
+  if (tag.isCompound()) {
+    std::string out;
+    if (const nbt::Tag *t = tag.get("text"); t && t->isString())
+      out += t->asString();
+    else if (const nbt::Tag *tr = tag.get("translate"); tr && tr->isString())
+      out += tr->asString();
+    if (const nbt::Tag *extra = tag.get("extra"); extra && extra->isList()) {
+      for (const nbt::Tag &part : extra->asList())
+        out += componentToPlainText(part);
+    }
+    return out;
+  }
+  if (tag.isList()) {
+    std::string out;
+    for (const nbt::Tag &part : tag.asList())
+      out += componentToPlainText(part);
+    return out;
+  }
+  return stringifyNbt(tag);
+}
+
+int wrapInt32Add(int a, int b) noexcept {
+  return static_cast<int>(static_cast<std::int64_t>(a) +
+                          static_cast<std::int64_t>(b));
+}
+
+int wrapInt32Sub(int a, int b) noexcept {
+  return static_cast<int>(static_cast<std::int64_t>(a) -
+                          static_cast<std::int64_t>(b));
+}
+
+int wrapInt32Mul(int a, int b) noexcept {
+  return static_cast<int>(static_cast<std::int64_t>(a) *
+                          static_cast<std::int64_t>(b));
+}
+
+int floorDivInt(int a, int b) noexcept {
+  if (b == 0)
+    return a;
+  const std::int64_t q = static_cast<std::int64_t>(a) / b;
+  const std::int64_t r = static_cast<std::int64_t>(a) % b;
+  return static_cast<int>((r != 0 && ((r < 0) != (b < 0))) ? q - 1 : q);
+}
+
+int floorModInt(int a, int b) noexcept {
+  if (b == 0)
+    return a;
+  return static_cast<int>(static_cast<std::int64_t>(a) -
+                          static_cast<std::int64_t>(floorDivInt(a, b)) * b);
+}
+
+// ---------------------------------------------------------------------------
+// 1. /item helpers
+// ---------------------------------------------------------------------------
+
+bool readBlockSlotItem(World &world, Pos pos, const ItemSlotInput &slot,
+                       ItemStack &out, std::string &errKey) {
+  if (!world.isLoaded(pos)) {
+    errKey = "commands.item.target.not_a_container";
+    return false;
+  }
+  const auto be = world.getBlockEntity(pos);
+  const auto *container = blockEntityCast<ContainerBlockEntity>(be.get());
+  if (!container) {
+    errKey = "commands.item.target.not_a_container";
+    return false;
+  }
+  if (slot.kind != ItemSlotInput::Kind::Container || slot.index < 0 ||
+      slot.index >= container->containerSize()) {
+    errKey = "commands.item.target.no_such_slot";
+    return false;
+  }
+  out = container->getItem(slot.index);
+  return true;
+}
+
+bool writeBlockSlotItem(World &world, Pos pos, const ItemSlotInput &slot,
+                        const ItemStack &stack, std::string &errKey) {
+  if (!world.isLoaded(pos)) {
+    errKey = "commands.item.target.not_a_container";
+    return false;
+  }
+  const auto be = world.getBlockEntity(pos);
+  auto *container = blockEntityCast<ContainerBlockEntity>(be.get());
+  if (!container) {
+    errKey = "commands.item.target.not_a_container";
+    return false;
+  }
+  if (slot.kind != ItemSlotInput::Kind::Container || slot.index < 0 ||
+      slot.index >= container->containerSize()) {
+    errKey = "commands.item.target.no_such_slot";
+    return false;
+  }
+  container->setItem(slot.index, stack);
+  container->setChanged(world);
+  return true;
+}
+
+bool readEntitySlotItem(Entity &entity, const ItemSlotInput &slot,
+                        ItemStack &out) {
+  if (entity.isPlayer()) {
+    auto &player = static_cast<ServerPlayer &>(entity);
+    switch (slot.kind) {
+    case ItemSlotInput::Kind::Hotbar:
+      if (slot.index < 0 || slot.index >= 9)
+        return false;
+      out = player.getInventoryItem(slot.index);
+      return true;
+    case ItemSlotInput::Kind::Inventory:
+      if (slot.index < 0 || slot.index >= 27)
+        return false;
+      out = player.getInventoryItem(9 + slot.index);
+      return true;
+    case ItemSlotInput::Kind::Container:
+      if (slot.index < 0 || slot.index >= 41)
+        return false;
+      out = player.getInventoryItem(slot.index);
+      return true;
+    case ItemSlotInput::Kind::EnderChest:
+      if (slot.index < 0 || slot.index >= 27)
+        return false;
+      out = player.getEnderChestItem(slot.index);
+      return true;
+    case ItemSlotInput::Kind::Armor:
+    case ItemSlotInput::Kind::Weapon:
+      out = player.getItemBySlot(slot.equipmentSlot);
+      return true;
+    default:
+      return false;
+    }
+  }
+  if (entity.isItemEntity()) {
+    if (slot.kind == ItemSlotInput::Kind::Contents && slot.index == 0) {
+      out = static_cast<ItemEntity &>(entity).item;
+      return true;
+    }
+    return false;
+  }
+  if (auto *living = dynamic_cast<LivingEntity *>(&entity)) {
+    if (slot.kind == ItemSlotInput::Kind::Armor ||
+        slot.kind == ItemSlotInput::Kind::Weapon ||
+        slot.kind == ItemSlotInput::Kind::Saddle) {
+      out = living->getItemBySlot(slot.equipmentSlot);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool writeEntitySlotItem(Entity &entity, const ItemSlotInput &slot,
+                         const ItemStack &stack) {
+  if (entity.isPlayer()) {
+    auto &player = static_cast<ServerPlayer &>(entity);
+    switch (slot.kind) {
+    case ItemSlotInput::Kind::Hotbar:
+      if (slot.index < 0 || slot.index >= 9)
+        return false;
+      player.setInventoryItem(slot.index, stack);
+      return true;
+    case ItemSlotInput::Kind::Inventory:
+      if (slot.index < 0 || slot.index >= 27)
+        return false;
+      player.setInventoryItem(9 + slot.index, stack);
+      return true;
+    case ItemSlotInput::Kind::Container:
+      if (slot.index < 0 || slot.index >= 41)
+        return false;
+      player.setInventoryItem(slot.index, stack);
+      return true;
+    case ItemSlotInput::Kind::EnderChest:
+      if (slot.index < 0 || slot.index >= 27)
+        return false;
+      player.setEnderChestItem(slot.index, stack);
+      return true;
+    case ItemSlotInput::Kind::Armor:
+    case ItemSlotInput::Kind::Weapon:
+      player.setItemSlot(slot.equipmentSlot, stack);
+      return true;
+    default:
+      return false;
+    }
+  }
+  if (entity.isItemEntity()) {
+    if (slot.kind == ItemSlotInput::Kind::Contents && slot.index == 0) {
+      auto &ie = static_cast<ItemEntity &>(entity);
+      if (stack.empty()) {
+        ie.discard();
+      } else {
+        ie.item = stack;
+        ie.syncDataFields();
+      }
+      return true;
+    }
+    return false;
+  }
+  if (auto *living = dynamic_cast<LivingEntity *>(&entity)) {
+    if (slot.kind == ItemSlotInput::Kind::Armor ||
+        slot.kind == ItemSlotInput::Kind::Weapon ||
+        slot.kind == ItemSlotInput::Kind::Saddle) {
+      living->setItemSlot(slot.equipmentSlot, stack);
+      return true;
+    }
+  }
+  return false;
+}
+
+int executeItemSetBlock(Source &src, World *w, Pos pos,
+                        const ItemSlotInput &slot, const ItemStack &stack) {
+  if (!w) {
+    src.failure("commands.item.target.not_a_container");
+    return 0;
+  }
+  std::string errKey;
+  if (!writeBlockSlotItem(*w, pos, slot, stack, errKey)) {
+    src.failure(errKey, {std::to_string(pos.x), std::to_string(pos.y),
+                         std::to_string(pos.z), slot.canonical});
+    return 0;
+  }
+  src.success("commands.item.block.set.success",
+              {std::to_string(pos.x), std::to_string(pos.y),
+               std::to_string(pos.z), slot.canonical},
+              true);
+  return 1;
+}
+
+int executeItemSetEntities(Source &src, const std::vector<Entity *> &targets,
+                           const ItemSlotInput &slot, const ItemStack &stack) {
+  if (targets.empty()) {
+    src.failure("argument.entity.notfound.entity");
+    return 0;
+  }
+  int updated = 0;
+  for (Entity *e : targets) {
+    if (e && writeEntitySlotItem(*e, slot, stack))
+      ++updated;
+  }
+  if (updated == 0) {
+    src.failure("commands.item.target.no_such_slot", {slot.canonical});
+    return 0;
+  }
+  if (updated == 1) {
+    src.success("commands.item.entity.set.success.single",
+                {slot.canonical, entityScoreboardName(*targets.front())}, true);
+  } else {
+    src.success("commands.item.entity.set.success.multiple",
+                {slot.canonical, std::to_string(updated)}, true);
+  }
+  return updated;
+}
+
+// ---------------------------------------------------------------------------
+// 2. /data helpers (Block / Entity / Storage)
+// ---------------------------------------------------------------------------
+
+bool nbtEqualRecursive(const nbt::Tag &a, const nbt::Tag &b) {
+  if (a.type() != b.type())
+    return false;
+  switch (a.type()) {
+  case 0:
+    return true;
+  case 1:
+  case 2:
+  case 3:
+  case 4:
+    return a.asNumber() == b.asNumber();
+  case 5:
+  case 6:
+    return a.asReal() == b.asReal();
+  case 7:
+    return a.asBytes() == b.asBytes();
+  case 8:
+    return a.asString() == b.asString();
+  case 9: {
+    const auto &la = a.asList();
+    const auto &lb = b.asList();
+    if (la.size() != lb.size())
+      return false;
+    for (std::size_t i = 0; i < la.size(); ++i) {
+      if (!nbtEqualRecursive(la[i], lb[i]))
+        return false;
+    }
+    return true;
+  }
+  case 10: {
+    const auto &ca = a.asCompound();
+    const auto &cb = b.asCompound();
+    if (ca.size() != cb.size())
+      return false;
+    for (const auto &[k, v] : ca) {
+      const nbt::Tag *ov = cb.get(k);
+      if (!ov || !nbtEqualRecursive(v, *ov))
+        return false;
+    }
+    return true;
+  }
+  case 11:
+    return a.asInts() == b.asInts();
+  case 12:
+    return a.asLongs() == b.asLongs();
+  default:
+    return false;
+  }
+}
+
+void mergeCompoundNbt(nbt::Tag &dst, const nbt::Tag &src) {
+  if (!dst.isCompound() || !src.isCompound())
+    return;
+  for (const auto &[key, val] : src.asCompound()) {
+    nbt::Tag *existing = dst.get(key);
+    if (existing && existing->isCompound() && val.isCompound()) {
+      mergeCompoundNbt(*existing, val);
+    } else {
+      dst.put(key, val);
+    }
+  }
+}
+
+nbt::Tag buildPlayerDataNbt(const ServerPlayer &player) {
+  nbt::Tag tag = nbt::Tag::makeCompound();
+  tag.put("UUID", nbt::Tag::makeIntArray({player.uuid[0], player.uuid[1],
+                                          player.uuid[2], player.uuid[3]}));
+  tag.put("Pos", nbt::Tag::makeList(
+                     6, {nbt::Tag::makeDouble(player.position.x),
+                         nbt::Tag::makeDouble(player.position.y),
+                         nbt::Tag::makeDouble(player.position.z)}));
+  tag.put("Motion", nbt::Tag::makeList(
+                        6, {nbt::Tag::makeDouble(player.deltaMovement.x),
+                            nbt::Tag::makeDouble(player.deltaMovement.y),
+                            nbt::Tag::makeDouble(player.deltaMovement.z)}));
+  tag.put("Rotation", nbt::Tag::makeList(
+                          5, {nbt::Tag::makeFloat(player.yaw),
+                              nbt::Tag::makeFloat(player.pitch)}));
+  tag.put("OnGround", nbt::Tag::makeByte(player.onGround ? 1 : 0));
+  tag.put("Health", nbt::Tag::makeFloat(player.health()));
+  tag.put("foodLevel", nbt::Tag::makeInt(player.foodData.foodLevel));
+  tag.put("foodSaturationLevel",
+          nbt::Tag::makeFloat(player.foodData.saturationLevel));
+  tag.put("XpLevel", nbt::Tag::makeInt(player.experienceLevel));
+  tag.put("XpTotal", nbt::Tag::makeInt(player.totalExperience));
+  tag.put("XpP", nbt::Tag::makeFloat(player.experienceProgress));
+  tag.put("SelectedItemSlot", nbt::Tag::makeInt(player.selectedSlot));
+  tag.put("playerGameType", nbt::Tag::makeInt(player.effectiveGameMode()));
+  if (!player.commandTags.empty()) {
+    std::vector<nbt::Tag> tags;
+    tags.reserve(player.commandTags.size());
+    for (const std::string &t : player.commandTags)
+      tags.push_back(nbt::Tag::makeString(t));
+    tag.put("Tags", nbt::Tag::makeList(8, std::move(tags)));
+  }
+  const ItemStack &selected = player.getInventoryItem(player.selectedSlot);
+  if (!selected.empty())
+    tag.put("SelectedItem", encodeItemStackNbt(selected, true));
+
+  std::vector<nbt::Tag> invList;
+  auto pushInv = [&](int wireSlot, const ItemStack &st) {
+    if (st.empty())
+      return;
+    nbt::Tag entry = encodeItemStackNbt(st, true);
+    entry.put("Slot", nbt::Tag::makeByte(static_cast<std::int8_t>(wireSlot)));
+    invList.push_back(std::move(entry));
+  };
+  for (int i = 0; i < 36; ++i)
+    pushInv(i, player.getInventoryItem(i));
+  for (int i = 0; i < 4; ++i)
+    pushInv(100 + i, player.getInventoryItem(36 + i));
+  pushInv(-106, player.getInventoryItem(40));
+  tag.put("Inventory", nbt::Tag::makeList(
+                           invList.empty() ? 0 : 10, std::move(invList)));
+
+  std::vector<nbt::Tag> ecList;
+  for (int i = 0; i < 27; ++i) {
+    const ItemStack &st = player.getEnderChestItem(i);
+    if (st.empty())
+      continue;
+    nbt::Tag entry = encodeItemStackNbt(st, true);
+    entry.put("Slot", nbt::Tag::makeByte(static_cast<std::int8_t>(i)));
+    ecList.push_back(std::move(entry));
+  }
+  tag.put("EnderItems",
+          nbt::Tag::makeList(ecList.empty() ? 0 : 10, std::move(ecList)));
+
+  player.addAdditionalSaveData(tag);
+  return tag;
+}
+
+double numericAsDouble(const nbt::Tag &tag) noexcept {
+  return tag.isInteger() ? static_cast<double>(tag.asNumber()) : tag.asReal();
+}
+
+std::optional<Vec3> readDoubleVec3(const nbt::Tag *tag) {
+  if (!tag || !tag->isList() || tag->asList().size() != 3)
+    return std::nullopt;
+  const auto &l = tag->asList();
+  if (!l[0].isNumeric() || !l[1].isNumeric() || !l[2].isNumeric())
+    return std::nullopt;
+  return Vec3{numericAsDouble(l[0]), numericAsDouble(l[1]),
+              numericAsDouble(l[2])};
+}
+
+bool applyEntityDataInPlace(World &world, Entity &entity, const nbt::Tag &tag,
+                            std::string &error) {
+  if (entity.isPlayer()) {
+    error = "commands.data.entity.invalid";
+    return false;
+  }
+  if (!tag.isCompound()) {
+    error = "commands.data.merge.failed";
+    return false;
+  }
+  if (const auto pos = readDoubleVec3(tag.get("Pos")))
+    entity.setPos(*pos);
+  if (const auto motion = readDoubleVec3(tag.get("Motion"))) {
+    entity.deltaMovement = *motion;
+    ++entity.motionRevision;
+  }
+  if (const nbt::Tag *rot = tag.get("Rotation");
+      rot && rot->isList() && rot->asList().size() == 2) {
+    const auto &rl = rot->asList();
+    if (rl[0].isNumeric() && rl[1].isNumeric()) {
+      entity.yaw = static_cast<float>(numericAsDouble(rl[0]));
+      entity.pitch = static_cast<float>(numericAsDouble(rl[1]));
+      entity.setYHeadRot(entity.yaw);
+    }
+  }
+  if (const nbt::Tag *og = tag.get("OnGround"); og && og->isNumeric())
+    entity.onGround = og->asNumber() != 0;
+  if (const nbt::Tag *fr = tag.get("Fire"); fr && fr->isNumeric())
+    entity.remainingFireTicks = static_cast<int>(fr->asNumber());
+  if (const nbt::Tag *fd = tag.get("fall_distance"); fd && fd->isNumeric())
+    entity.fallDistance = numericAsDouble(*fd);
+  if (const nbt::Tag *air = tag.get("Air"); air && air->isNumeric())
+    entity.setAirSupply(static_cast<int>(air->asNumber()));
+  if (const nbt::Tag *pc = tag.get("PortalCooldown"); pc && pc->isNumeric())
+    entity.portalCooldown = static_cast<int>(pc->asNumber());
+  if (const nbt::Tag *iv = tag.get("Invulnerable"); iv && iv->isNumeric())
+    entity.setInvulnerable(iv->asNumber() != 0);
+  if (const nbt::Tag *ng = tag.get("NoGravity"); ng && ng->isNumeric())
+    entity.setNoGravity(ng->asNumber() != 0);
+  if (const nbt::Tag *si = tag.get("Silent"); si && si->isNumeric())
+    entity.setSilent(si->asNumber() != 0);
+  if (const nbt::Tag *inv = tag.get("Invisible"); inv && inv->isNumeric())
+    entity.setInvisible(inv->asNumber() != 0);
+  if (const nbt::Tag *gl = tag.get("Glowing"); gl && gl->isNumeric())
+    entity.setGlowingTag(gl->asNumber() != 0);
+  if (const nbt::Tag *tf = tag.get("TicksFrozen"); tf && tf->isNumeric())
+    entity.setTicksFrozen(static_cast<int>(tf->asNumber()));
+  if (const nbt::Tag *vf = tag.get("HasVisualFire"); vf && vf->isNumeric())
+    entity.setHasVisualFire(vf->asNumber() != 0);
+  if (const nbt::Tag *cn = tag.get("CustomName"); cn && cn->isString())
+    entity.setCustomName(cn->asString());
+  else
+    entity.setCustomName(std::nullopt);
+  if (const nbt::Tag *cnv = tag.get("CustomNameVisible");
+      cnv && cnv->isNumeric()) {
+    entity.setCustomNameVisible(cnv->asNumber() != 0);
+  } else {
+    entity.setCustomNameVisible(false);
+  }
+
+  entity.commandTags.clear();
+  if (const nbt::Tag *tags = tag.get("Tags"); tags && tags->isList()) {
+    for (const nbt::Tag &entry : tags->asList()) {
+      if (entry.isString() && !entry.asStringView().empty())
+        entity.commandTags.insert(entry.asString());
+    }
+  }
+
+  bool unsupported = false;
+  if (!entity.readAdditionalSaveDataChecked(world, tag, unsupported, error)) {
+    if (!unsupported) {
+      if (error.empty())
+        error = "commands.data.entity.invalid";
+      return false;
+    }
+    entity.readAdditionalSaveData(tag);
+  }
+
+  entity.extraNbt.reset();
+  std::string encErr;
+  nbt::Tag coreTag = entity_codec::encodeEntityNbt(entity, encErr);
+  nbt::Tag extras = nbt::Tag::makeCompound();
+  int extraCount = 0;
+  for (const auto &[k, v] : tag.asCompound()) {
+    if (k == "id" || k == "UUID" || k == "FallDistance")
+      continue;
+    if (!coreTag.isCompound() || !coreTag.contains(k)) {
+      extras.put(k, v);
+      ++extraCount;
+    }
+  }
+  if (extraCount > 0)
+    entity.extraNbt = std::make_unique<nbt::Tag>(std::move(extras));
+  entity.syncDataFields();
+  return true;
+}
+
+enum class DataTargetKind : std::uint8_t { Block, EntityTarget, Storage };
+
+struct DataAccessor {
+  DataTargetKind kind = DataTargetKind::Storage;
+  World *world = nullptr;
+  Pos blockPos{};
+  Entity *entity = nullptr;
+  std::string storageId;
+
+  bool read(nbt::Tag &out, std::string &errKey) const {
+    if (!world) {
+      errKey = "commands.data.block.invalid";
+      return false;
+    }
+    switch (kind) {
+    case DataTargetKind::Block: {
+      if (!world->isLoaded(blockPos)) {
+        errKey = "commands.data.block.invalid";
+        return false;
+      }
+      const auto be = world->getBlockEntity(blockPos);
+      if (!be) {
+        errKey = "commands.data.block.invalid";
+        return false;
+      }
+      out = saveBlockEntityWithId(*be);
+      return out.isCompound();
+    }
+    case DataTargetKind::EntityTarget: {
+      if (!entity || entity->isRemoved()) {
+        errKey = "argument.entity.notfound.entity";
+        return false;
+      }
+      if (entity->isPlayer()) {
+        out = buildPlayerDataNbt(static_cast<const ServerPlayer &>(*entity));
+        return true;
+      }
+      std::string err;
+      out = entity_codec::encodeEntityNbt(*entity, err);
+      if (!out.isCompound()) {
+        errKey = "commands.data.entity.invalid";
+        return false;
+      }
+      return true;
+    }
+    case DataTargetKind::Storage: {
+      const std::string norm = normalizeResourceId(storageId);
+      auto it = world->commandStorage.find(norm);
+      if (it != world->commandStorage.end() && it->second.isCompound())
+        out = it->second;
+      else
+        out = nbt::Tag::makeCompound();
+      return true;
+    }
+    }
+    return false;
+  }
+
+  bool write(const nbt::Tag &data, std::string &errKey) const {
+    if (!world) {
+      errKey = "commands.data.block.invalid";
+      return false;
+    }
+    switch (kind) {
+    case DataTargetKind::Block: {
+      if (!world->isLoaded(blockPos)) {
+        errKey = "commands.data.block.invalid";
+        return false;
+      }
+      const BlockState state = world->getBlock(blockPos);
+      if (!state.block().hasBlockEntity()) {
+        errKey = "commands.data.block.invalid";
+        return false;
+      }
+      nbt::Tag full = data.isCompound() ? data : nbt::Tag::makeCompound();
+      full.put("x", nbt::Tag::makeInt(blockPos.x));
+      full.put("y", nbt::Tag::makeInt(blockPos.y));
+      full.put("z", nbt::Tag::makeInt(blockPos.z));
+      const auto &desc =
+          blockEntityTypeDesc(state.block().blockEntityType());
+      if (!desc.id.empty())
+        full.put("id", nbt::Tag::makeString(desc.id));
+      auto be = loadBlockEntityFromNbt(full, state);
+      if (!be) {
+        errKey = "commands.data.block.invalid";
+        return false;
+      }
+      world->setBlockEntity(std::move(be));
+      world->notifyBlockEntityUpdate(blockPos);
+      return true;
+    }
+    case DataTargetKind::EntityTarget: {
+      if (!entity || entity->isRemoved()) {
+        errKey = "argument.entity.notfound.entity";
+        return false;
+      }
+      if (entity->isPlayer()) {
+        errKey = "commands.data.entity.invalid";
+        return false;
+      }
+      return applyEntityDataInPlace(*world, *entity, data, errKey);
+    }
+    case DataTargetKind::Storage: {
+      world->commandStorage[normalizeResourceId(storageId)] =
+          data.isCompound() ? data : nbt::Tag::makeCompound();
+      return true;
+    }
+    }
+    return false;
+  }
+
+  const char *getSuccessKey(bool withPath, bool withScale) const noexcept {
+    switch (kind) {
+    case DataTargetKind::Block:
+      return withScale ? "commands.data.block.get"
+                       : (withPath ? "commands.data.block.query"
+                                   : "commands.data.block.query");
+    case DataTargetKind::EntityTarget:
+      return withScale ? "commands.data.entity.get"
+                       : (withPath ? "commands.data.entity.query"
+                                   : "commands.data.entity.query");
+    case DataTargetKind::Storage:
+      return withScale ? "commands.data.storage.get"
+                       : (withPath ? "commands.data.storage.query"
+                                   : "commands.data.storage.query");
+    }
+    return "commands.data.storage.query";
+  }
+
+  const char *modifiedKey() const noexcept {
+    switch (kind) {
+    case DataTargetKind::Block:
+      return "commands.data.block.modified";
+    case DataTargetKind::EntityTarget:
+      return "commands.data.entity.modified";
+    case DataTargetKind::Storage:
+      return "commands.data.storage.modified";
+    }
+    return "commands.data.storage.modified";
+  }
+};
+
+std::optional<DataAccessor> resolveDataAccessor(const Context &ctx,
+                                                const Source &src,
+                                                const CommandContext &cc,
+                                                DataTargetKind kind,
+                                                std::string_view argName,
+                                                std::string &errKey) {
+  World *w = resolveWorld(ctx, src);
+  DataAccessor acc;
+  acc.kind = kind;
+  acc.world = w;
+  switch (kind) {
+  case DataTargetKind::Block:
+    acc.blockPos = cc.getCoords(argName).resolveBlockPos(src);
+    break;
+  case DataTargetKind::EntityTarget: {
+    CommandSyntaxError selErr;
+    Entity *e = cc.getSelector(argName).findSingleEntity(ctx, src, &selErr);
+    if (!e) {
+      errKey = selErr.key.empty() ? "argument.entity.notfound.entity"
+                                  : selErr.key;
+      return std::nullopt;
+    }
+    acc.entity = e;
+    acc.world = findEntityWorld(ctx, src, e);
+    break;
+  }
+  case DataTargetKind::Storage:
+    acc.storageId = cc.getString(argName);
+    break;
+  }
+  return acc;
+}
+
+int executeDataGet(Source &src, const DataAccessor &acc, const NbtPath *path,
+                   std::optional<double> scale) {
+  nbt::Tag root;
+  std::string errKey;
+  if (!acc.read(root, errKey)) {
+    src.failure(errKey);
+    return 0;
+  }
+  if (!path) {
+    src.success(acc.getSuccessKey(false, false), {stringifyNbt(root)}, false);
+    return 1;
+  }
+  const std::vector<nbt::Tag> matches = path->evaluate(root);
+  if (matches.empty()) {
+    src.failure("commands.data.get.invalid", {path->raw});
+    return 0;
+  }
+  if (matches.size() > 1) {
+    src.failure("commands.data.get.multiple", {path->raw});
+    return 0;
+  }
+  const nbt::Tag &val = matches.front();
+  if (scale.has_value()) {
+    if (!val.isNumeric()) {
+      src.failure("commands.data.get.unknown", {path->raw});
+      return 0;
+    }
+    const int result =
+        static_cast<int>(std::floor(numericAsDouble(val) * (*scale)));
+    src.success(acc.getSuccessKey(true, true),
+                {path->raw, std::to_string(result)}, false);
+    return result;
+  }
+  src.success(acc.getSuccessKey(true, false), {path->raw, stringifyNbt(val)},
+              false);
+  if (val.isNumeric()) {
+    return val.isInteger() ? static_cast<int>(val.asNumber())
+                           : static_cast<int>(std::floor(val.asReal()));
+  }
+  if (val.isString())
+    return static_cast<int>(val.asString().size());
+  if (val.isList())
+    return static_cast<int>(val.asList().size());
+  if (val.isCompound())
+    return static_cast<int>(val.asCompound().size());
+  if (val.isByteArray())
+    return static_cast<int>(val.asBytes().size());
+  if (val.isIntArray())
+    return static_cast<int>(val.asInts().size());
+  if (val.isLongArray())
+    return static_cast<int>(val.asLongs().size());
+  return 1;
+}
+
+int executeDataMerge(Source &src, const DataAccessor &acc,
+                     const nbt::Tag &patch) {
+  nbt::Tag root;
+  std::string errKey;
+  if (!acc.read(root, errKey)) {
+    src.failure(errKey);
+    return 0;
+  }
+  nbt::Tag updated = root;
+  mergeCompoundNbt(updated, patch);
+  if (nbtEqualRecursive(root, updated)) {
+    src.failure("commands.data.merge.failed");
+    return 0;
+  }
+  if (!acc.write(updated, errKey)) {
+    src.failure(errKey);
+    return 0;
+  }
+  src.success(acc.modifiedKey(), {}, true);
+  return 1;
+}
+
+int executeDataRemove(Source &src, const DataAccessor &acc,
+                      const NbtPath &path) {
+  nbt::Tag root;
+  std::string errKey;
+  if (!acc.read(root, errKey)) {
+    src.failure(errKey);
+    return 0;
+  }
+  const int removed = path.remove(root);
+  if (removed == 0) {
+    src.failure("commands.data.merge.failed");
+    return 0;
+  }
+  if (!acc.write(root, errKey)) {
+    src.failure(errKey);
+    return 0;
+  }
+  src.success(acc.modifiedKey(), {}, true);
+  return removed;
+}
+
+enum class DataModifyOp : std::uint8_t { Set, Merge, Prepend, Append, Insert };
+
+int executeDataModify(Source &src, const DataAccessor &dst,
+                      const NbtPath &targetPath, DataModifyOp op, int insertIdx,
+                      const std::vector<nbt::Tag> &sources) {
+  if (sources.empty()) {
+    src.failure("commands.data.get.invalid");
+    return 0;
+  }
+  if ((op == DataModifyOp::Set || op == DataModifyOp::Merge) &&
+      sources.size() != 1) {
+    src.failure("commands.data.get.multiple");
+    return 0;
+  }
+  nbt::Tag root;
+  std::string errKey;
+  if (!dst.read(root, errKey)) {
+    src.failure(errKey);
+    return 0;
+  }
+  const nbt::Tag before = root;
+  int ops = 0;
+  switch (op) {
+  case DataModifyOp::Set:
+    ops = targetPath.set(root, sources.front());
+    break;
+  case DataModifyOp::Merge: {
+    if (!sources.front().isCompound()) {
+      src.failure("commands.data.modify.expected_object");
+      return 0;
+    }
+    auto targets = targetPath.getOrCreate(root, nbt::Tag::makeCompound());
+    for (nbt::Tag *t : targets) {
+      if (t && t->isCompound()) {
+        const nbt::Tag prev = *t;
+        mergeCompoundNbt(*t, sources.front());
+        if (!nbtEqualRecursive(prev, *t))
+          ++ops;
+      }
+    }
+    break;
+  }
+  case DataModifyOp::Append:
+    ops = targetPath.insert(-1, root, sources);
+    break;
+  case DataModifyOp::Prepend:
+    ops = targetPath.insert(0, root, sources);
+    break;
+  case DataModifyOp::Insert:
+    ops = targetPath.insert(insertIdx, root, sources);
+    break;
+  }
+  if (ops == 0 || nbtEqualRecursive(before, root)) {
+    src.failure("commands.data.merge.failed");
+    return 0;
+  }
+  if (!dst.write(root, errKey)) {
+    src.failure(errKey);
+    return 0;
+  }
+  src.success(dst.modifiedKey(), {}, true);
+  return 1;
+}
+
+LiteralBuilder buildDataModifySourceBranch(DataTargetKind dstKind,
+                                           std::string_view dstArg,
+                                           DataModifyOp op, bool hasInsertIdx) {
+  auto finishWithSources =
+      [=](Source &src, const Context &ctx, const CommandContext &cc,
+          const std::vector<nbt::Tag> &sources) -> int {
+    std::string errKey;
+    auto dstAcc = resolveDataAccessor(ctx, src, cc, dstKind, dstArg, errKey);
+    if (!dstAcc) {
+      src.failure(errKey);
+      return 0;
+    }
+    const int idx = hasInsertIdx ? cc.getInt("index") : 0;
+    return executeDataModify(src, *dstAcc, cc.getNbtPath("targetPath"), op,
+                             idx, sources);
+  };
+
+  auto makeFromProvider = [=](DataTargetKind srcKind, std::string_view litName,
+                              std::string_view argName,
+                              Node::ArgumentKind argKind) {
+    return literal(std::string(litName))
+        .then(argument(std::string(argName), argKind)
+                  .executes([=](const Context &ctx, Source &src,
+                                const CommandContext &cc) -> int {
+                    std::string errKey;
+                    auto srcAcc = resolveDataAccessor(ctx, src, cc, srcKind,
+                                                      argName, errKey);
+                    if (!srcAcc) {
+                      src.failure(errKey);
+                      return 0;
+                    }
+                    nbt::Tag root;
+                    if (!srcAcc->read(root, errKey)) {
+                      src.failure(errKey);
+                      return 0;
+                    }
+                    return finishWithSources(src, ctx, cc, {std::move(root)});
+                  })
+                  .then(argument("sourcePath", Node::ArgumentKind::NbtPath)
+                            .executes([=](const Context &ctx, Source &src,
+                                          const CommandContext &cc) -> int {
+                              std::string errKey;
+                              auto srcAcc = resolveDataAccessor(
+                                  ctx, src, cc, srcKind, argName, errKey);
+                              if (!srcAcc) {
+                                src.failure(errKey);
+                                return 0;
+                              }
+                              nbt::Tag root;
+                              if (!srcAcc->read(root, errKey)) {
+                                src.failure(errKey);
+                                return 0;
+                              }
+                              const std::vector<nbt::Tag> vals =
+                                  cc.getNbtPath("sourcePath").evaluate(root);
+                              return finishWithSources(src, ctx, cc, vals);
+                            })));
+  };
+
+  const char *opName = "set";
+  switch (op) {
+  case DataModifyOp::Set:
+    opName = "set";
+    break;
+  case DataModifyOp::Merge:
+    opName = "merge";
+    break;
+  case DataModifyOp::Prepend:
+    opName = "prepend";
+    break;
+  case DataModifyOp::Append:
+    opName = "append";
+    break;
+  case DataModifyOp::Insert:
+    opName = "insert";
+    break;
+  }
+
+  auto buildTerminals = [&]() {
+    return std::make_pair(
+        literal("value").then(
+            argument("value", Node::ArgumentKind::NbtTag)
+                .executes([=](const Context &ctx, Source &src,
+                              const CommandContext &cc) -> int {
+                  return finishWithSources(src, ctx, cc,
+                                           {cc.getNbt("value")});
+                })),
+        literal("from")
+            .then(makeFromProvider(DataTargetKind::Block, "block",
+                                   "sourcePosition",
+                                   Node::ArgumentKind::BlockPos))
+            .then(makeFromProvider(DataTargetKind::EntityTarget, "entity",
+                                   "source", Node::ArgumentKind::EntitySingle))
+            .then(makeFromProvider(DataTargetKind::Storage, "storage",
+                                   "source", Node::ArgumentKind::Identifier)));
+  };
+
+  auto [valBranch, fromBranch] = buildTerminals();
+  if (hasInsertIdx) {
+    return literal(opName).then(argument("index", Node::ArgumentKind::Integer)
+                                    .then(std::move(valBranch))
+                                    .then(std::move(fromBranch)));
+  }
+  return literal(opName)
+      .then(std::move(valBranch))
+      .then(std::move(fromBranch));
+}
+
+// ---------------------------------------------------------------------------
+// 3. /function & /schedule helpers
+// ---------------------------------------------------------------------------
+
+int runFunctionImpl(const Dispatcher &dispatcher, const Context &ctx,
+                    World &world, const Source &baseSrc, std::string_view id,
+                    bool isTag, int depth) {
+  if (depth > 64)
+    return 0;
+  Source fnSrc = baseSrc;
+  fnSrc.world = &world;
+  fnSrc.resultCallback = {};
+  fnSrc.hadFailure = false;
+  if (isTag) {
+    std::string_view tagId = id.starts_with('#') ? id.substr(1) : id;
+    const auto *entries = world.findFunctionTag(tagId);
+    if (!entries)
+      return -1;
+    int ran = 0;
+    for (const std::string &entry : *entries) {
+      if (entry.starts_with('#')) {
+        const int sub =
+            runFunctionImpl(dispatcher, ctx, world, fnSrc, entry.substr(1),
+                            true, depth + 1);
+        if (sub > 0)
+          ran += sub;
+      } else {
+        const int sub =
+            runFunctionImpl(dispatcher, ctx, world, fnSrc, entry, false,
+                            depth + 1);
+        if (sub > 0)
+          ran += sub;
+      }
+    }
+    return ran;
+  }
+  const auto *cmds = world.findFunction(id);
+  if (!cmds)
+    return -1;
+  int ran = 0;
+  for (std::string_view rawLine : *cmds) {
+    while (!rawLine.empty() && (rawLine.front() == ' ' || rawLine.front() == '\t' ||
+                                rawLine.front() == '\r')) {
+      rawLine.remove_prefix(1);
+    }
+    while (!rawLine.empty() && (rawLine.back() == ' ' || rawLine.back() == '\t' ||
+                                rawLine.back() == '\r')) {
+      rawLine.remove_suffix(1);
+    }
+    if (rawLine.empty() || rawLine.front() == '#')
+      continue;
+    if (rawLine.front() == '/')
+      rawLine.remove_prefix(1);
+    Source lineSrc = fnSrc;
+    lineSrc.messages.clear();
+    const int res = dispatcher.run(rawLine, lineSrc, ctx);
+    if (res >= 0)
+      ++ran;
+  }
+  return ran;
+}
+
+// ---------------------------------------------------------------------------
+// 4. /advancement helpers
+// ---------------------------------------------------------------------------
+
+void collectAdvancementTreeNodes(const World &world, std::string_view rootId,
+                                 bool includeAncestors, bool includeRoot,
+                                 bool includeDescendants,
+                                 std::vector<const AdvancementDefinition *> &out) {
+  const auto &all = world.advancements();
+  const AdvancementDefinition *start = world.findAdvancement(rootId);
+  if (!start)
+    return;
+  std::unordered_set<std::string> visited;
+  auto pushNode = [&](const AdvancementDefinition *def) {
+    if (def && visited.insert(def->id).second)
+      out.push_back(def);
+  };
+  if (includeAncestors) {
+    const AdvancementDefinition *cur =
+        start->parent ? world.findAdvancement(*start->parent) : nullptr;
+    while (cur && visited.insert(cur->id).second) {
+      out.push_back(cur);
+      cur = cur->parent ? world.findAdvancement(*cur->parent) : nullptr;
+    }
+  }
+  if (includeRoot)
+    pushNode(start);
+  if (includeDescendants) {
+    std::vector<std::string> queue{start->id};
+    for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+      const std::string &parentId = queue[qi];
+      for (const auto &[_, cand] : all) {
+        if (cand.parent && *cand.parent == parentId) {
+          if (visited.insert(cand.id).second) {
+            out.push_back(&cand);
+            queue.push_back(cand.id);
+          }
+        }
+      }
+    }
+  }
+}
+
+bool grantAdvancementNode(ServerPlayer &player,
+                          const AdvancementDefinition &def,
+                          std::optional<std::string_view> singleCriterion) {
+  AdvancementProgress &prog = player.advancements[def.id];
+  bool changed = false;
+  if (singleCriterion.has_value()) {
+    const bool known = std::find(def.criteria.begin(), def.criteria.end(),
+                                 *singleCriterion) != def.criteria.end();
+    if (!known)
+      return false;
+    if (prog.obtainedCriteria.insert(std::string(*singleCriterion)).second)
+      changed = true;
+  } else {
+    for (const std::string &c : def.criteria) {
+      if (prog.obtainedCriteria.insert(c).second)
+        changed = true;
+    }
+  }
+  bool nowDone = !def.criteria.empty();
+  for (const std::string &c : def.criteria) {
+    if (!prog.obtainedCriteria.contains(c)) {
+      nowDone = false;
+      break;
+    }
+  }
+  if (nowDone && !prog.done) {
+    prog.done = true;
+    changed = true;
+  }
+  return changed;
+}
+
+bool revokeAdvancementNode(ServerPlayer &player,
+                           const AdvancementDefinition &def,
+                           std::optional<std::string_view> singleCriterion) {
+  auto it = player.advancements.find(def.id);
+  if (it == player.advancements.end())
+    return false;
+  AdvancementProgress &prog = it->second;
+  bool changed = false;
+  if (singleCriterion.has_value()) {
+    if (prog.obtainedCriteria.erase(std::string(*singleCriterion)) > 0)
+      changed = true;
+  } else {
+    if (!prog.obtainedCriteria.empty() || prog.done) {
+      prog.obtainedCriteria.clear();
+      changed = true;
+    }
+  }
+  if (prog.done) {
+    for (const std::string &c : def.criteria) {
+      if (!prog.obtainedCriteria.contains(c)) {
+        prog.done = false;
+        changed = true;
+        break;
+      }
+    }
+  }
+  if (prog.obtainedCriteria.empty() && !prog.done)
+    player.advancements.erase(it);
+  return changed;
+}
+
+// ---------------------------------------------------------------------------
+// 5. /execute store & score helpers
+// ---------------------------------------------------------------------------
+
+enum class StoreNumericType : std::uint8_t {
+  Byte,
+  Short,
+  Int,
+  Long,
+  Float,
+  Double,
+};
+
+nbt::Tag convertStoredNumber(StoreNumericType type, int value, double scale) {
+  const double scaled = static_cast<double>(value) * scale;
+  switch (type) {
+  case StoreNumericType::Byte:
+    return nbt::Tag::makeByte(static_cast<std::int8_t>(std::floor(scaled)));
+  case StoreNumericType::Short:
+    return nbt::Tag::makeShort(static_cast<std::int16_t>(std::floor(scaled)));
+  case StoreNumericType::Int:
+    return nbt::Tag::makeInt(static_cast<std::int32_t>(std::floor(scaled)));
+  case StoreNumericType::Long:
+    return nbt::Tag::makeLong(static_cast<std::int64_t>(std::floor(scaled)));
+  case StoreNumericType::Float:
+    return nbt::Tag::makeFloat(static_cast<float>(scaled));
+  case StoreNumericType::Double:
+    return nbt::Tag::makeDouble(scaled);
+  }
+  return nbt::Tag::makeInt(static_cast<std::int32_t>(scaled));
+}
+
+bool compareScores(int lhs, std::string_view cmp, int rhs) noexcept {
+  if (cmp == "<")
+    return lhs < rhs;
+  if (cmp == "<=")
+    return lhs <= rhs;
+  if (cmp == "=")
+    return lhs == rhs;
+  if (cmp == ">")
+    return lhs > rhs;
+  if (cmp == ">=")
+    return lhs >= rhs;
+  return false;
+}
+
+template <typename PredicateFn>
+auto makeConditionalTerminal(const Node &execRoot, bool expected,
+                             PredicateFn fn) {
+  return [execRoot = &execRoot, expected,
+          fn = std::move(fn)](auto builder) {
+    return std::move(builder)
+        .fork(*execRoot,
+              [expected, fn](const Context &ctx, const Source &src,
+                             const CommandContext &cc)
+                  -> std::vector<Source> {
+                if (fn(ctx, src, cc) == expected)
+                  return {src};
+                return {};
+              })
+        .executes([expected, fn](const Context &ctx, Source &src,
+                                 const CommandContext &cc) -> int {
+          const bool ok = (fn(ctx, src, cc) == expected);
+          if (ok) {
+            src.success("commands.execute.conditional.pass", {}, false);
+            return 1;
+          }
+          src.failure("commands.execute.conditional.fail");
+          return 0;
+        });
+  };
+}
+
+} // namespace
+
+int executeWorldFunction(World &world, std::string_view id, bool isTag) {
+  static const Dispatcher *const kDefaultDispatcher = []() {
+    auto *d = new Dispatcher();
+    registerVanillaCommands(*d);
+    return d;
+  }();
+  Context ctx;
+  ctx.world = &world;
+  ctx.scoreboard = &world.scoreboard();
+  ctx.gameRules = &world.rules;
+  ctx.dispatcher = kDefaultDispatcher;
+  Source src;
+  src.permissionLevel = 2;
+  src.silent = true;
+  src.world = &world;
+  src.name = "Server";
+  const int res =
+      runFunctionImpl(*kDefaultDispatcher, ctx, world, src, id, isTag, 0);
+  return std::max(0, res);
+}
+
+LiteralBuilder addExecuteScoreAndDataConditionals(const Node &execRoot,
+                                                  LiteralBuilder parent,
+                                                  bool expected) {
+  auto makeScoreCompare = [&](const char *opLiteral) {
+    auto eval = [op = std::string_view(opLiteral)](
+                    const Context &ctx, const Source &src,
+                    const CommandContext &cc) -> bool {
+      const Scoreboard *sb = resolveScoreboard(ctx, src);
+      if (!sb)
+        return false;
+      const auto tNames = cc.getScoreHolder("target").resolve(ctx, src);
+      const auto sNames = cc.getScoreHolder("source").resolve(ctx, src);
+      if (tNames.size() != 1 || sNames.size() != 1)
+        return false;
+      const Objective *to = sb->getObjective(cc.getString("targetObjective"));
+      const Objective *so = sb->getObjective(cc.getString("sourceObjective"));
+      if (!to || !so)
+        return false;
+      const Score *ts = sb->getPlayerScoreInfo(tNames.front(), to->name);
+      const Score *ss = sb->getPlayerScoreInfo(sNames.front(), so->name);
+      if (!ts || !ss)
+        return false;
+      return compareScores(ts->value, op, ss->value);
+    };
+    return literal(opLiteral).then(
+        argument("source", Node::ArgumentKind::ScoreHolderSingle)
+            .then(makeConditionalTerminal(execRoot, expected, eval)(
+                argument("sourceObjective", Node::ArgumentKind::Objective))));
+  };
+
+  auto matchRangeEval = [](const Context &ctx, const Source &src,
+                           const CommandContext &cc) -> bool {
+    const Scoreboard *sb = resolveScoreboard(ctx, src);
+    if (!sb)
+      return false;
+    const auto tNames = cc.getScoreHolder("target").resolve(ctx, src);
+    if (tNames.size() != 1)
+      return false;
+    const Objective *to = sb->getObjective(cc.getString("targetObjective"));
+    if (!to)
+      return false;
+    const Score *ts = sb->getPlayerScoreInfo(tNames.front(), to->name);
+    if (!ts)
+      return false;
+    return cc.getRange("range").matches(static_cast<double>(ts->value));
+  };
+
+  auto dataBlockEval = [](const Context &ctx, const Source &src,
+                          const CommandContext &cc) -> bool {
+    std::string err;
+    auto acc = resolveDataAccessor(ctx, src, cc, DataTargetKind::Block, "pos",
+                                   err);
+    nbt::Tag root;
+    if (!acc || !acc->read(root, err))
+      return false;
+    return cc.getNbtPath("path").countMatching(root) > 0;
+  };
+  auto dataEntityEval = [](const Context &ctx, const Source &src,
+                           const CommandContext &cc) -> bool {
+    std::string err;
+    auto acc = resolveDataAccessor(ctx, src, cc, DataTargetKind::EntityTarget,
+                                   "target", err);
+    nbt::Tag root;
+    if (!acc || !acc->read(root, err))
+      return false;
+    return cc.getNbtPath("path").countMatching(root) > 0;
+  };
+  auto dataStorageEval = [](const Context &ctx, const Source &src,
+                            const CommandContext &cc) -> bool {
+    std::string err;
+    auto acc = resolveDataAccessor(ctx, src, cc, DataTargetKind::Storage,
+                                   "source", err);
+    nbt::Tag root;
+    if (!acc || !acc->read(root, err))
+      return false;
+    return cc.getNbtPath("path").countMatching(root) > 0;
+  };
+
+  return std::move(parent)
+      .then(
+          literal("score").then(
+              argument("target", Node::ArgumentKind::ScoreHolderSingle)
+                  .then(argument("targetObjective",
+                                 Node::ArgumentKind::Objective)
+                            .then(makeScoreCompare("<"))
+                            .then(makeScoreCompare("<="))
+                            .then(makeScoreCompare("="))
+                            .then(makeScoreCompare(">"))
+                            .then(makeScoreCompare(">="))
+                            .then(literal("matches").then(
+                                makeConditionalTerminal(execRoot, expected,
+                                                        matchRangeEval)(
+                                    argument("range",
+                                             Node::ArgumentKind::IntRange)))))))
+      .then(literal("data")
+                .then(literal("block").then(
+                    argument("pos", Node::ArgumentKind::BlockPos)
+                        .then(makeConditionalTerminal(
+                            execRoot, expected, dataBlockEval)(argument(
+                            "path", Node::ArgumentKind::NbtPath)))))
+                .then(literal("entity").then(
+                    argument("target", Node::ArgumentKind::EntitySingle)
+                        .then(makeConditionalTerminal(
+                            execRoot, expected, dataEntityEval)(argument(
+                            "path", Node::ArgumentKind::NbtPath)))))
+                .then(literal("storage").then(
+                    argument("source", Node::ArgumentKind::Identifier)
+                        .then(makeConditionalTerminal(
+                            execRoot, expected, dataStorageEval)(argument(
+                            "path", Node::ArgumentKind::NbtPath))))));
+}
+
+LiteralBuilder buildExecuteStoreBranch(const Node &execRoot, bool storeResult) {
+  auto makeStoreDataLeaf = [&](DataTargetKind kind, std::string_view targetArg,
+                               const char *typeLit, StoreNumericType numType) {
+    return literal(typeLit).then(
+        argument("scale", Node::ArgumentKind::Double)
+            .redirect(execRoot,
+                      [kind, targetArg = std::string(targetArg), numType,
+                       storeResult](const Context &ctx, const Source &src,
+                                    const CommandContext &cc)
+                          -> std::vector<Source> {
+                        std::string err;
+                        auto acc = resolveDataAccessor(ctx, src, cc, kind,
+                                                       targetArg, err);
+                        if (!acc)
+                          return {};
+                        const NbtPath path = cc.getNbtPath("path");
+                        const double scale = cc.getDouble("scale");
+                        return {src.withResultCallback(
+                            [acc = *acc, path, numType, scale,
+                             storeResult](bool ok, int res) {
+                              nbt::Tag root;
+                              std::string rwErr;
+                              if (!acc.read(root, rwErr))
+                                return;
+                              const int val = storeResult ? res : (ok ? 1 : 0);
+                              path.set(root,
+                                       convertStoredNumber(numType, val, scale));
+                              acc.write(root, rwErr);
+                            })};
+                      }));
+  };
+
+  auto wrapStoreDataTypes = [&](DataTargetKind kind, const char *litName,
+                                const char *argName,
+                                Node::ArgumentKind argKind) {
+    return literal(litName).then(
+        argument(argName, argKind)
+            .then(argument("path", Node::ArgumentKind::NbtPath)
+                      .then(makeStoreDataLeaf(kind, argName, "byte",
+                                              StoreNumericType::Byte))
+                      .then(makeStoreDataLeaf(kind, argName, "short",
+                                              StoreNumericType::Short))
+                      .then(makeStoreDataLeaf(kind, argName, "int",
+                                              StoreNumericType::Int))
+                      .then(makeStoreDataLeaf(kind, argName, "long",
+                                              StoreNumericType::Long))
+                      .then(makeStoreDataLeaf(kind, argName, "float",
+                                              StoreNumericType::Float))
+                      .then(makeStoreDataLeaf(kind, argName, "double",
+                                              StoreNumericType::Double))));
+  };
+
+  return literal(storeResult ? "result" : "success")
+      .then(literal("score").then(
+          argument("targets", Node::ArgumentKind::ScoreHolderMultiple)
+              .then(argument("objective", Node::ArgumentKind::Objective)
+                        .redirect(execRoot,
+                                  [storeResult](const Context &ctx,
+                                                const Source &src,
+                                                const CommandContext &cc)
+                                      -> std::vector<Source> {
+                                    Scoreboard *sb = resolveScoreboard(ctx, src);
+                                    if (!sb)
+                                      return {};
+                                    Objective *obj = sb->getObjective(
+                                        cc.getString("objective"));
+                                    if (!obj)
+                                      return {};
+                                    const std::vector<std::string> holders =
+                                        cc.getScoreHolder("targets").resolve(
+                                            ctx, src);
+                                    const std::string objName = obj->name;
+                                    return {src.withResultCallback(
+                                        [sb, holders, objName,
+                                         storeResult](bool ok, int res) {
+                                          const int v =
+                                              storeResult ? res : (ok ? 1 : 0);
+                                          for (const std::string &h : holders) {
+                                            if (Score *sc =
+                                                    sb->getOrCreatePlayerScore(
+                                                        h, objName)) {
+                                              sc->value = v;
+                                            }
+                                          }
+                                        })};
+                                  }))))
+      .then(wrapStoreDataTypes(DataTargetKind::Block, "block", "targetPos",
+                               Node::ArgumentKind::BlockPos))
+      .then(wrapStoreDataTypes(DataTargetKind::EntityTarget, "entity", "target",
+                               Node::ArgumentKind::EntitySingle))
+      .then(wrapStoreDataTypes(DataTargetKind::Storage, "storage", "target",
+                               Node::ArgumentKind::Identifier));
+}
+
+// ---------------------------------------------------------------------------
+// 1. /item
+// ---------------------------------------------------------------------------
+
+void registerItemCommand(Dispatcher &dispatcher) {
+  auto buildBlockTarget = []() {
+    return literal("block").then(
+        argument("pos", Node::ArgumentKind::BlockPos)
+            .then(
+                argument("slot", Node::ArgumentKind::ItemSlot)
+                    .then(literal("with").then(
+                        argument("item", Node::ArgumentKind::ItemStack)
+                            .executes([](const Context &ctx, Source &src,
+                                         const CommandContext &cc) -> int {
+                              World *w = resolveWorld(ctx, src);
+                              const Pos pos =
+                                  cc.getCoords("pos").resolveBlockPos(src);
+                              return executeItemSetBlock(
+                                  src, w, pos, cc.getItemSlot("slot"),
+                                  cc.getItem("item").createStack(1));
+                            })
+                            .then(argument("count",
+                                           Node::ArgumentKind::Integer)
+                                      .bounds(1.0, 64.0)
+                                      .executes([](const Context &ctx,
+                                                   Source &src,
+                                                   const CommandContext &cc)
+                                                    -> int {
+                                        World *w = resolveWorld(ctx, src);
+                                        const Pos pos =
+                                            cc.getCoords("pos")
+                                                .resolveBlockPos(src);
+                                        return executeItemSetBlock(
+                                            src, w, pos,
+                                            cc.getItemSlot("slot"),
+                                            cc.getItem("item").createStack(
+                                                cc.getInt("count")));
+                                      }))))
+                    .then(
+                        literal("from")
+                            .then(literal("block").then(
+                                argument("source",
+                                         Node::ArgumentKind::BlockPos)
+                                    .then(argument("sourceSlot",
+                                                   Node::ArgumentKind::ItemSlot)
+                                              .executes([](const Context &ctx,
+                                                           Source &src,
+                                                           const CommandContext
+                                                               &cc) -> int {
+                                                World *w =
+                                                    resolveWorld(ctx, src);
+                                                if (!w)
+                                                  return 0;
+                                                const Pos srcPos =
+                                                    cc.getCoords("source")
+                                                        .resolveBlockPos(src);
+                                                ItemStack copied;
+                                                std::string errKey;
+                                                if (!readBlockSlotItem(
+                                                        *w, srcPos,
+                                                        cc.getItemSlot(
+                                                            "sourceSlot"),
+                                                        copied, errKey)) {
+                                                  src.failure(errKey);
+                                                  return 0;
+                                                }
+                                                const Pos dstPos =
+                                                    cc.getCoords("pos")
+                                                        .resolveBlockPos(src);
+                                                return executeItemSetBlock(
+                                                    src, w, dstPos,
+                                                    cc.getItemSlot("slot"),
+                                                    copied);
+                                              }))))
+                            .then(literal("entity").then(
+                                argument("source",
+                                         Node::ArgumentKind::EntitySingle)
+                                    .then(argument("sourceSlot",
+                                                   Node::ArgumentKind::ItemSlot)
+                                              .executes([](const Context &ctx,
+                                                           Source &src,
+                                                           const CommandContext
+                                                               &cc) -> int {
+                                                CommandSyntaxError selErr;
+                                                Entity *srcEnt =
+                                                    cc.getSelector("source")
+                                                        .findSingleEntity(
+                                                            ctx, src, &selErr);
+                                                if (!srcEnt) {
+                                                  src.failure(
+                                                      selErr.key.empty()
+                                                          ? "argument.entity.notfound.entity"
+                                                          : selErr.key);
+                                                  return 0;
+                                                }
+                                                ItemStack copied;
+                                                if (!readEntitySlotItem(
+                                                        *srcEnt,
+                                                        cc.getItemSlot(
+                                                            "sourceSlot"),
+                                                        copied)) {
+                                                  src.failure(
+                                                      "commands.item.source.no_such_slot");
+                                                  return 0;
+                                                }
+                                                World *w =
+                                                    resolveWorld(ctx, src);
+                                                const Pos dstPos =
+                                                    cc.getCoords("pos")
+                                                        .resolveBlockPos(src);
+                                                return executeItemSetBlock(
+                                                    src, w, dstPos,
+                                                    cc.getItemSlot("slot"),
+                                                    copied);
+                                              })))))));
+  };
+
+  auto buildEntityTarget = []() {
+    return literal("entity").then(
+        argument("targets", Node::ArgumentKind::Entities)
+            .then(
+                argument("slot", Node::ArgumentKind::ItemSlot)
+                    .then(literal("with").then(
+                        argument("item", Node::ArgumentKind::ItemStack)
+                            .executes([](const Context &ctx, Source &src,
+                                         const CommandContext &cc) -> int {
+                              return executeItemSetEntities(
+                                  src,
+                                  cc.getSelector("targets").findEntities(ctx,
+                                                                         src),
+                                  cc.getItemSlot("slot"),
+                                  cc.getItem("item").createStack(1));
+                            })
+                            .then(argument("count",
+                                           Node::ArgumentKind::Integer)
+                                      .bounds(1.0, 64.0)
+                                      .executes([](const Context &ctx,
+                                                   Source &src,
+                                                   const CommandContext &cc)
+                                                    -> int {
+                                        return executeItemSetEntities(
+                                            src,
+                                            cc.getSelector("targets")
+                                                .findEntities(ctx, src),
+                                            cc.getItemSlot("slot"),
+                                            cc.getItem("item").createStack(
+                                                cc.getInt("count")));
+                                      }))))
+                    .then(
+                        literal("from")
+                            .then(literal("block").then(
+                                argument("source",
+                                         Node::ArgumentKind::BlockPos)
+                                    .then(argument("sourceSlot",
+                                                   Node::ArgumentKind::ItemSlot)
+                                              .executes([](const Context &ctx,
+                                                           Source &src,
+                                                           const CommandContext
+                                                               &cc) -> int {
+                                                World *w =
+                                                    resolveWorld(ctx, src);
+                                                if (!w)
+                                                  return 0;
+                                                const Pos srcPos =
+                                                    cc.getCoords("source")
+                                                        .resolveBlockPos(src);
+                                                ItemStack copied;
+                                                std::string errKey;
+                                                if (!readBlockSlotItem(
+                                                        *w, srcPos,
+                                                        cc.getItemSlot(
+                                                            "sourceSlot"),
+                                                        copied, errKey)) {
+                                                  src.failure(errKey);
+                                                  return 0;
+                                                }
+                                                return executeItemSetEntities(
+                                                    src,
+                                                    cc.getSelector("targets")
+                                                        .findEntities(ctx, src),
+                                                    cc.getItemSlot("slot"),
+                                                    copied);
+                                              }))))
+                            .then(literal("entity").then(
+                                argument("source",
+                                         Node::ArgumentKind::EntitySingle)
+                                    .then(argument("sourceSlot",
+                                                   Node::ArgumentKind::ItemSlot)
+                                              .executes([](const Context &ctx,
+                                                           Source &src,
+                                                           const CommandContext
+                                                               &cc) -> int {
+                                                CommandSyntaxError selErr;
+                                                Entity *srcEnt =
+                                                    cc.getSelector("source")
+                                                        .findSingleEntity(
+                                                            ctx, src, &selErr);
+                                                if (!srcEnt) {
+                                                  src.failure(
+                                                      selErr.key.empty()
+                                                          ? "argument.entity.notfound.entity"
+                                                          : selErr.key);
+                                                  return 0;
+                                                }
+                                                ItemStack copied;
+                                                if (!readEntitySlotItem(
+                                                        *srcEnt,
+                                                        cc.getItemSlot(
+                                                            "sourceSlot"),
+                                                        copied)) {
+                                                  src.failure(
+                                                      "commands.item.source.no_such_slot");
+                                                  return 0;
+                                                }
+                                                return executeItemSetEntities(
+                                                    src,
+                                                    cc.getSelector("targets")
+                                                        .findEntities(ctx, src),
+                                                    cc.getItemSlot("slot"),
+                                                    copied);
+                                              })))))));
+  };
+
+  dispatcher.registerCommand(
+      literal("item").requiresPermission(2).then(
+          literal("replace")
+              .then(buildBlockTarget())
+              .then(buildEntityTarget())));
+}
+
+// ---------------------------------------------------------------------------
+// 2. /scoreboard
+// ---------------------------------------------------------------------------
+
+void registerScoreboardCommand(Dispatcher &dispatcher) {
+  auto listObjectivesFn = [](const Context &ctx, Source &src,
+                             const CommandContext &) -> int {
+    Scoreboard *sb = resolveScoreboard(ctx, src);
+    if (!sb)
+      return 0;
+    const auto list = sb->listObjectives();
+    if (list.empty()) {
+      src.success("commands.scoreboard.objectives.list.empty", {}, false);
+    } else {
+      src.success("commands.scoreboard.objectives.list.success",
+                  {std::to_string(list.size())}, false);
+    }
+    return static_cast<int>(list.size());
+  };
+
+  auto addObjectiveFn = [](const Context &ctx, Source &src,
+                           const CommandContext &cc,
+                           bool hasDisplay) -> int {
+    Scoreboard *sb = resolveScoreboard(ctx, src);
+    if (!sb)
+      return 0;
+    const std::string &name = cc.getString("objective");
+    const std::string &criteria = cc.getString("criteria");
+    const std::string display =
+        hasDisplay ? componentToPlainText(cc.getNbt("displayName")) : name;
+    std::string errKey;
+    Objective *obj = sb->addObjective(
+        name, criteria, display, defaultRenderTypeForCriteria(criteria), false,
+        {}, &errKey);
+    if (!obj) {
+      src.failure(errKey.empty() ? "commands.scoreboard.objectives.add.duplicate"
+                                 : errKey);
+      return 0;
+    }
+    src.success("commands.scoreboard.objectives.add.success",
+                {std::string(obj->effectiveDisplayName())}, true);
+    return static_cast<int>(sb->listObjectives().size());
+  };
+
+  auto objectivesModify =
+      literal("modify").then(
+          argument("objective", Node::ArgumentKind::Objective)
+              .then(literal("displayname").then(
+                  argument("displayName", Node::ArgumentKind::Component)
+                      .executes([](const Context &ctx, Source &src,
+                                   const CommandContext &cc) -> int {
+                        Scoreboard *sb = resolveScoreboard(ctx, src);
+                        Objective *obj =
+                            sb ? sb->getObjective(cc.getString("objective"))
+                               : nullptr;
+                        if (!obj) {
+                          src.failure("arguments.objective.notFound",
+                                      {cc.getString("objective")});
+                          return 0;
+                        }
+                        obj->displayName =
+                            componentToPlainText(cc.getNbt("displayName"));
+                        src.success(
+                            "commands.scoreboard.objectives.modify.displayname",
+                            {obj->name, obj->displayName}, true);
+                        return 0;
+                      })))
+              .then(
+                  literal("rendertype")
+                      .then(literal("hearts").executes([](const Context &ctx,
+                                                          Source &src,
+                                                          const CommandContext
+                                                              &cc) -> int {
+                        Scoreboard *sb = resolveScoreboard(ctx, src);
+                        Objective *obj =
+                            sb ? sb->getObjective(cc.getString("objective"))
+                               : nullptr;
+                        if (!obj) {
+                          src.failure("arguments.objective.notFound",
+                                      {cc.getString("objective")});
+                          return 0;
+                        }
+                        obj->renderType = ScoreRenderType::Hearts;
+                        src.success(
+                            "commands.scoreboard.objectives.modify.rendertype",
+                            {}, true);
+                        return 0;
+                      }))
+                      .then(literal("integer").executes([](const Context &ctx,
+                                                           Source &src,
+                                                           const CommandContext
+                                                               &cc) -> int {
+                        Scoreboard *sb = resolveScoreboard(ctx, src);
+                        Objective *obj =
+                            sb ? sb->getObjective(cc.getString("objective"))
+                               : nullptr;
+                        if (!obj) {
+                          src.failure("arguments.objective.notFound",
+                                      {cc.getString("objective")});
+                          return 0;
+                        }
+                        obj->renderType = ScoreRenderType::Integer;
+                        src.success(
+                            "commands.scoreboard.objectives.modify.rendertype",
+                            {}, true);
+                        return 0;
+                      })))
+              .then(literal("displayautoupdate").then(
+                  argument("value", Node::ArgumentKind::Bool)
+                      .executes([](const Context &ctx, Source &src,
+                                   const CommandContext &cc) -> int {
+                        Scoreboard *sb = resolveScoreboard(ctx, src);
+                        Objective *obj =
+                            sb ? sb->getObjective(cc.getString("objective"))
+                               : nullptr;
+                        if (!obj) {
+                          src.failure("arguments.objective.notFound",
+                                      {cc.getString("objective")});
+                          return 0;
+                        }
+                        obj->displayAutoUpdate = cc.getBool("value");
+                        src.success(
+                            "commands.scoreboard.objectives.modify.displayAutoUpdate",
+                            {}, true);
+                        return 0;
+                      })))
+              .then(
+                  literal("numberformat")
+                      .executes([](const Context &ctx, Source &src,
+                                   const CommandContext &cc) -> int {
+                        Scoreboard *sb = resolveScoreboard(ctx, src);
+                        Objective *obj =
+                            sb ? sb->getObjective(cc.getString("objective"))
+                               : nullptr;
+                        if (!obj) {
+                          src.failure("arguments.objective.notFound",
+                                      {cc.getString("objective")});
+                          return 0;
+                        }
+                        obj->numberFormat = {};
+                        return 0;
+                      })
+                      .then(literal("blank").executes([](const Context &ctx,
+                                                         Source &src,
+                                                         const CommandContext
+                                                             &cc) -> int {
+                        Scoreboard *sb = resolveScoreboard(ctx, src);
+                        Objective *obj =
+                            sb ? sb->getObjective(cc.getString("objective"))
+                               : nullptr;
+                        if (!obj) {
+                          src.failure("arguments.objective.notFound",
+                                      {cc.getString("objective")});
+                          return 0;
+                        }
+                        obj->numberFormat = {ScoreNumberFormat::Kind::Blank,
+                                             {}};
+                        return 0;
+                      }))
+                      .then(literal("fixed").then(
+                          argument("component", Node::ArgumentKind::Component)
+                              .executes([](const Context &ctx, Source &src,
+                                           const CommandContext &cc) -> int {
+                                Scoreboard *sb = resolveScoreboard(ctx, src);
+                                Objective *obj =
+                                    sb ? sb->getObjective(
+                                             cc.getString("objective"))
+                                       : nullptr;
+                                if (!obj) {
+                                  src.failure("arguments.objective.notFound",
+                                              {cc.getString("objective")});
+                                  return 0;
+                                }
+                                obj->numberFormat = {
+                                    ScoreNumberFormat::Kind::Fixed,
+                                    cc.getNbt("component")};
+                                return 0;
+                              })))
+                      .then(literal("styled").then(
+                          argument("style", Node::ArgumentKind::Style)
+                              .executes([](const Context &ctx, Source &src,
+                                           const CommandContext &cc) -> int {
+                                Scoreboard *sb = resolveScoreboard(ctx, src);
+                                Objective *obj =
+                                    sb ? sb->getObjective(
+                                             cc.getString("objective"))
+                                       : nullptr;
+                                if (!obj) {
+                                  src.failure("arguments.objective.notFound",
+                                              {cc.getString("objective")});
+                                  return 0;
+                                }
+                                obj->numberFormat = {
+                                    ScoreNumberFormat::Kind::Styled,
+                                    cc.getNbt("style")};
+                                return 0;
+                              })))));
+
+  auto objectivesNode =
+      literal("objectives")
+          .then(literal("list").executes(listObjectivesFn))
+          .then(
+              literal("add").then(
+                  argument("objective", Node::ArgumentKind::Objective)
+                      .then(
+                          argument("criteria",
+                                   Node::ArgumentKind::ObjectiveCriteria)
+                              .executes([addObjectiveFn](
+                                            const Context &ctx, Source &src,
+                                            const CommandContext &cc) -> int {
+                                return addObjectiveFn(ctx, src, cc, false);
+                              })
+                              .then(argument("displayName",
+                                             Node::ArgumentKind::Component)
+                                        .executes(
+                                            [addObjectiveFn](
+                                                const Context &ctx, Source &src,
+                                                const CommandContext &cc)
+                                                -> int {
+                                              return addObjectiveFn(ctx, src,
+                                                                    cc, true);
+                                            })))))
+          .then(literal("remove").then(
+              argument("objective", Node::ArgumentKind::Objective)
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &cc) -> int {
+                    Scoreboard *sb = resolveScoreboard(ctx, src);
+                    const std::string &name = cc.getString("objective");
+                    const Objective *obj = sb ? sb->getObjective(name) : nullptr;
+                    if (!obj) {
+                      src.failure("arguments.objective.notFound", {name});
+                      return 0;
+                    }
+                    const std::string display(obj->effectiveDisplayName());
+                    sb->removeObjective(name);
+                    src.success("commands.scoreboard.objectives.remove.success",
+                                {display}, true);
+                    return static_cast<int>(sb->listObjectives().size());
+                  })))
+          .then(
+              literal("setdisplay")
+                  .then(
+                      argument("slot", Node::ArgumentKind::ScoreboardSlot)
+                          .executes([](const Context &ctx, Source &src,
+                                       const CommandContext &cc) -> int {
+                            Scoreboard *sb = resolveScoreboard(ctx, src);
+                            const auto slot =
+                                parseDisplaySlot(cc.getString("slot"));
+                            if (!sb || !slot)
+                              return 0;
+                            if (sb->getDisplayObjective(*slot) == nullptr) {
+                              src.failure(
+                                  "commands.scoreboard.objectives.display.alreadyEmpty");
+                              return 0;
+                            }
+                            sb->setDisplayObjective(*slot, "");
+                            src.success(
+                                "commands.scoreboard.objectives.display.cleared",
+                                {std::string(displaySlotName(*slot))}, true);
+                            return 0;
+                          })
+                          .then(argument("objective",
+                                         Node::ArgumentKind::Objective)
+                                    .executes([](const Context &ctx,
+                                                 Source &src,
+                                                 const CommandContext &cc)
+                                                  -> int {
+                                      Scoreboard *sb =
+                                          resolveScoreboard(ctx, src);
+                                      const auto slot = parseDisplaySlot(
+                                          cc.getString("slot"));
+                                      if (!sb || !slot)
+                                        return 0;
+                                      const Objective *obj = sb->getObjective(
+                                          cc.getString("objective"));
+                                      if (!obj) {
+                                        src.failure(
+                                            "arguments.objective.notFound",
+                                            {cc.getString("objective")});
+                                        return 0;
+                                      }
+                                      if (sb->getDisplayObjective(*slot) ==
+                                          obj) {
+                                        src.failure(
+                                            "commands.scoreboard.objectives.display.alreadySet");
+                                        return 0;
+                                      }
+                                      sb->setDisplayObjective(*slot, obj->name);
+                                      src.success(
+                                          "commands.scoreboard.objectives.display.set",
+                                          {std::string(displaySlotName(*slot)),
+                                           std::string(
+                                               obj->effectiveDisplayName())},
+                                          true);
+                                      return 0;
+                                    }))))
+          .then(std::move(objectivesModify));
+
+  auto playersDisplayNode =
+      literal("display")
+          .then(
+              literal("name").then(
+                  argument("targets", Node::ArgumentKind::ScoreHolderMultiple)
+                      .then(
+                          argument("objective", Node::ArgumentKind::Objective)
+                              .executes([](const Context &ctx, Source &src,
+                                           const CommandContext &cc) -> int {
+                                Scoreboard *sb = resolveScoreboard(ctx, src);
+                                Objective *obj =
+                                    sb ? sb->getObjective(
+                                             cc.getString("objective"))
+                                       : nullptr;
+                                if (!obj) {
+                                  src.failure("arguments.objective.notFound",
+                                              {cc.getString("objective")});
+                                  return 0;
+                                }
+                                const auto holders =
+                                    cc.getScoreHolder("targets").resolve(ctx,
+                                                                         src);
+                                for (const std::string &h : holders) {
+                                  if (Score *s = sb->getOrCreatePlayerScore(
+                                          h, obj->name)) {
+                                    s->display.reset();
+                                  }
+                                }
+                                return static_cast<int>(holders.size());
+                              })
+                              .then(argument("name",
+                                             Node::ArgumentKind::Component)
+                                        .executes(
+                                            [](const Context &ctx, Source &src,
+                                               const CommandContext &cc)
+                                                -> int {
+                                              Scoreboard *sb =
+                                                  resolveScoreboard(ctx, src);
+                                              Objective *obj =
+                                                  sb ? sb->getObjective(
+                                                           cc.getString(
+                                                               "objective"))
+                                                     : nullptr;
+                                              if (!obj) {
+                                                src.failure(
+                                                    "arguments.objective.notFound",
+                                                    {cc.getString(
+                                                        "objective")});
+                                                return 0;
+                                              }
+                                              const auto holders =
+                                                  cc.getScoreHolder("targets")
+                                                      .resolve(ctx, src);
+                                              const std::string text =
+                                                  componentToPlainText(
+                                                      cc.getNbt("name"));
+                                              for (const std::string &h :
+                                                   holders) {
+                                                if (Score *s =
+                                                        sb->getOrCreatePlayerScore(
+                                                            h, obj->name)) {
+                                                  s->display = text;
+                                                }
+                                              }
+                                              return static_cast<int>(
+                                                  holders.size());
+                                            })))))
+          .then(
+              literal("numberformat").then(
+                  argument("targets", Node::ArgumentKind::ScoreHolderMultiple)
+                      .then(
+                          argument("objective", Node::ArgumentKind::Objective)
+                              .executes([](const Context &ctx, Source &src,
+                                           const CommandContext &cc) -> int {
+                                Scoreboard *sb = resolveScoreboard(ctx, src);
+                                Objective *obj =
+                                    sb ? sb->getObjective(
+                                             cc.getString("objective"))
+                                       : nullptr;
+                                if (!obj)
+                                  return 0;
+                                const auto holders =
+                                    cc.getScoreHolder("targets").resolve(ctx,
+                                                                         src);
+                                for (const std::string &h : holders) {
+                                  if (Score *s = sb->getOrCreatePlayerScore(
+                                          h, obj->name)) {
+                                    s->numberFormat = {};
+                                  }
+                                }
+                                return static_cast<int>(holders.size());
+                              })
+                              .then(literal("blank").executes(
+                                  [](const Context &ctx, Source &src,
+                                     const CommandContext &cc) -> int {
+                                    Scoreboard *sb =
+                                        resolveScoreboard(ctx, src);
+                                    Objective *obj =
+                                        sb ? sb->getObjective(
+                                                 cc.getString("objective"))
+                                           : nullptr;
+                                    if (!obj)
+                                      return 0;
+                                    const auto holders =
+                                        cc.getScoreHolder("targets").resolve(
+                                            ctx, src);
+                                    for (const std::string &h : holders) {
+                                      if (Score *s = sb->getOrCreatePlayerScore(
+                                              h, obj->name)) {
+                                        s->numberFormat = {
+                                            ScoreNumberFormat::Kind::Blank, {}};
+                                      }
+                                    }
+                                    return static_cast<int>(holders.size());
+                                  }))
+                              .then(literal("fixed").then(
+                                  argument("component",
+                                           Node::ArgumentKind::Component)
+                                      .executes([](const Context &ctx,
+                                                   Source &src,
+                                                   const CommandContext &cc)
+                                                    -> int {
+                                        Scoreboard *sb =
+                                            resolveScoreboard(ctx, src);
+                                        Objective *obj =
+                                            sb ? sb->getObjective(
+                                                     cc.getString("objective"))
+                                               : nullptr;
+                                        if (!obj)
+                                          return 0;
+                                        const auto holders =
+                                            cc.getScoreHolder("targets")
+                                                .resolve(ctx, src);
+                                        const nbt::Tag &comp =
+                                            cc.getNbt("component");
+                                        for (const std::string &h : holders) {
+                                          if (Score *s =
+                                                  sb->getOrCreatePlayerScore(
+                                                      h, obj->name)) {
+                                            s->numberFormat = {
+                                                ScoreNumberFormat::Kind::Fixed,
+                                                comp};
+                                          }
+                                        }
+                                        return static_cast<int>(holders.size());
+                                      })))
+                              .then(literal("styled").then(
+                                  argument("style", Node::ArgumentKind::Style)
+                                      .executes([](const Context &ctx,
+                                                   Source &src,
+                                                   const CommandContext &cc)
+                                                    -> int {
+                                        Scoreboard *sb =
+                                            resolveScoreboard(ctx, src);
+                                        Objective *obj =
+                                            sb ? sb->getObjective(
+                                                     cc.getString("objective"))
+                                               : nullptr;
+                                        if (!obj)
+                                          return 0;
+                                        const auto holders =
+                                            cc.getScoreHolder("targets")
+                                                .resolve(ctx, src);
+                                        const nbt::Tag &st = cc.getNbt("style");
+                                        for (const std::string &h : holders) {
+                                          if (Score *s =
+                                                  sb->getOrCreatePlayerScore(
+                                                      h, obj->name)) {
+                                            s->numberFormat = {
+                                                ScoreNumberFormat::Kind::Styled,
+                                                st};
+                                          }
+                                        }
+                                        return static_cast<int>(holders.size());
+                                      }))))));
+
+  auto playersNode =
+      literal("players")
+          .then(
+              literal("list")
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &) -> int {
+                    Scoreboard *sb = resolveScoreboard(ctx, src);
+                    if (!sb)
+                      return 0;
+                    const auto tracked = sb->getTrackedPlayers();
+                    if (tracked.empty()) {
+                      src.success("commands.scoreboard.players.list.empty", {},
+                                  false);
+                    } else {
+                      src.success("commands.scoreboard.players.list.success",
+                                  {std::to_string(tracked.size())}, false);
+                    }
+                    return static_cast<int>(tracked.size());
+                  })
+                  .then(argument("target",
+                                 Node::ArgumentKind::ScoreHolderSingle)
+                            .executes([](const Context &ctx, Source &src,
+                                         const CommandContext &cc) -> int {
+                              Scoreboard *sb = resolveScoreboard(ctx, src);
+                              if (!sb)
+                                return 0;
+                              const auto names =
+                                  cc.getScoreHolder("target").resolve(ctx, src);
+                              if (names.size() != 1) {
+                                src.failure(
+                                    "argument.entity.notfound.entity");
+                                return 0;
+                              }
+                              const auto scores =
+                                  sb->listPlayerScores(names.front());
+                              if (scores.empty()) {
+                                src.success(
+                                    "commands.scoreboard.players.list.entity.empty",
+                                    {names.front()}, false);
+                              } else {
+                                src.success(
+                                    "commands.scoreboard.players.list.entity.success",
+                                    {std::to_string(scores.size()),
+                                     names.front()},
+                                    false);
+                              }
+                              return static_cast<int>(scores.size());
+                            })))
+          .then(
+              literal("get").then(
+                  argument("target", Node::ArgumentKind::ScoreHolderSingle)
+                      .then(argument("objective",
+                                     Node::ArgumentKind::Objective)
+                                .executes([](const Context &ctx, Source &src,
+                                             const CommandContext &cc) -> int {
+                                  Scoreboard *sb = resolveScoreboard(ctx, src);
+                                  if (!sb)
+                                    return 0;
+                                  const Objective *obj = sb->getObjective(
+                                      cc.getString("objective"));
+                                  if (!obj) {
+                                    src.failure("arguments.objective.notFound",
+                                                {cc.getString("objective")});
+                                    return 0;
+                                  }
+                                  const auto names =
+                                      cc.getScoreHolder("target").resolve(ctx,
+                                                                          src);
+                                  if (names.size() != 1) {
+                                    src.failure(
+                                        "argument.entity.notfound.entity");
+                                    return 0;
+                                  }
+                                  const Score *sc = sb->getPlayerScoreInfo(
+                                      names.front(), obj->name);
+                                  if (!sc) {
+                                    src.failure(
+                                        "commands.scoreboard.players.get.null",
+                                        {obj->name, names.front()});
+                                    return 0;
+                                  }
+                                  src.success(
+                                      "commands.scoreboard.players.get.success",
+                                      {names.front(),
+                                       std::to_string(sc->value), obj->name},
+                                      false);
+                                  return sc->value;
+                                }))))
+          .then(
+              literal("set").then(
+                  argument("targets", Node::ArgumentKind::ScoreHolderMultiple)
+                      .then(
+                          argument("objective", Node::ArgumentKind::Objective)
+                              .then(argument("score",
+                                             Node::ArgumentKind::Integer)
+                                        .executes([](const Context &ctx,
+                                                     Source &src,
+                                                     const CommandContext &cc)
+                                                      -> int {
+                                          Scoreboard *sb =
+                                              resolveScoreboard(ctx, src);
+                                          if (!sb)
+                                            return 0;
+                                          Objective *obj = sb->getObjective(
+                                              cc.getString("objective"));
+                                          if (!obj) {
+                                            src.failure(
+                                                "arguments.objective.notFound",
+                                                {cc.getString("objective")});
+                                            return 0;
+                                          }
+                                          const auto names =
+                                              cc.getScoreHolder("targets")
+                                                  .resolve(ctx, src);
+                                          if (names.empty()) {
+                                            src.failure(
+                                                "argument.scoreHolder.empty");
+                                            return 0;
+                                          }
+                                          const int val = cc.getInt("score");
+                                          for (const std::string &h : names) {
+                                            if (Score *sc =
+                                                    sb->getOrCreatePlayerScore(
+                                                        h, obj->name)) {
+                                              sc->value = val;
+                                            }
+                                          }
+                                          src.success(
+                                              names.size() == 1
+                                                  ? "commands.scoreboard.players.set.success.single"
+                                                  : "commands.scoreboard.players.set.success.multiple",
+                                              {std::string(
+                                                   obj->effectiveDisplayName()),
+                                               names.size() == 1
+                                                   ? names.front()
+                                                   : std::to_string(
+                                                         names.size()),
+                                               std::to_string(val)},
+                                              true);
+                                          return val *
+                                                 static_cast<int>(names.size());
+                                        })))))
+          .then(
+              literal("add").then(
+                  argument("targets", Node::ArgumentKind::ScoreHolderMultiple)
+                      .then(
+                          argument("objective", Node::ArgumentKind::Objective)
+                              .then(argument("score",
+                                             Node::ArgumentKind::Integer)
+                                        .min(0.0)
+                                        .executes([](const Context &ctx,
+                                                     Source &src,
+                                                     const CommandContext &cc)
+                                                      -> int {
+                                          Scoreboard *sb =
+                                              resolveScoreboard(ctx, src);
+                                          if (!sb)
+                                            return 0;
+                                          Objective *obj = sb->getObjective(
+                                              cc.getString("objective"));
+                                          if (!obj) {
+                                            src.failure(
+                                                "arguments.objective.notFound",
+                                                {cc.getString("objective")});
+                                            return 0;
+                                          }
+                                          const auto names =
+                                              cc.getScoreHolder("targets")
+                                                  .resolve(ctx, src);
+                                          if (names.empty()) {
+                                            src.failure(
+                                                "argument.scoreHolder.empty");
+                                            return 0;
+                                          }
+                                          const int delta = cc.getInt("score");
+                                          int sum = 0;
+                                          for (const std::string &h : names) {
+                                            if (Score *sc =
+                                                    sb->getOrCreatePlayerScore(
+                                                        h, obj->name)) {
+                                              sc->value = wrapInt32Add(
+                                                  sc->value, delta);
+                                              sum += sc->value;
+                                            }
+                                          }
+                                          src.success(
+                                              names.size() == 1
+                                                  ? "commands.scoreboard.players.add.success.single"
+                                                  : "commands.scoreboard.players.add.success.multiple",
+                                              {std::to_string(delta),
+                                               std::string(
+                                                   obj->effectiveDisplayName()),
+                                               names.size() == 1
+                                                   ? names.front()
+                                                   : std::to_string(
+                                                         names.size()),
+                                               std::to_string(sum)},
+                                              true);
+                                          return sum;
+                                        })))))
+          .then(
+              literal("remove").then(
+                  argument("targets", Node::ArgumentKind::ScoreHolderMultiple)
+                      .then(
+                          argument("objective", Node::ArgumentKind::Objective)
+                              .then(argument("score",
+                                             Node::ArgumentKind::Integer)
+                                        .min(0.0)
+                                        .executes([](const Context &ctx,
+                                                     Source &src,
+                                                     const CommandContext &cc)
+                                                      -> int {
+                                          Scoreboard *sb =
+                                              resolveScoreboard(ctx, src);
+                                          if (!sb)
+                                            return 0;
+                                          Objective *obj = sb->getObjective(
+                                              cc.getString("objective"));
+                                          if (!obj) {
+                                            src.failure(
+                                                "arguments.objective.notFound",
+                                                {cc.getString("objective")});
+                                            return 0;
+                                          }
+                                          const auto names =
+                                              cc.getScoreHolder("targets")
+                                                  .resolve(ctx, src);
+                                          if (names.empty()) {
+                                            src.failure(
+                                                "argument.scoreHolder.empty");
+                                            return 0;
+                                          }
+                                          const int delta = cc.getInt("score");
+                                          int sum = 0;
+                                          for (const std::string &h : names) {
+                                            if (Score *sc =
+                                                    sb->getOrCreatePlayerScore(
+                                                        h, obj->name)) {
+                                              sc->value = wrapInt32Sub(
+                                                  sc->value, delta);
+                                              sum += sc->value;
+                                            }
+                                          }
+                                          src.success(
+                                              names.size() == 1
+                                                  ? "commands.scoreboard.players.remove.success.single"
+                                                  : "commands.scoreboard.players.remove.success.multiple",
+                                              {std::to_string(delta),
+                                               std::string(
+                                                   obj->effectiveDisplayName()),
+                                               names.size() == 1
+                                                   ? names.front()
+                                                   : std::to_string(
+                                                         names.size()),
+                                               std::to_string(sum)},
+                                              true);
+                                          return sum;
+                                        })))))
+          .then(
+              literal("reset").then(
+                  argument("targets", Node::ArgumentKind::ScoreHolderMultiple)
+                      .executes([](const Context &ctx, Source &src,
+                                   const CommandContext &cc) -> int {
+                        Scoreboard *sb = resolveScoreboard(ctx, src);
+                        if (!sb)
+                          return 0;
+                        const auto names =
+                            cc.getScoreHolder("targets").resolve(ctx, src);
+                        for (const std::string &h : names)
+                          sb->resetAllPlayerScores(h);
+                        src.success(
+                            names.size() == 1
+                                ? "commands.scoreboard.players.reset.all.single"
+                                : "commands.scoreboard.players.reset.all.multiple",
+                            {names.size() == 1
+                                 ? names.front()
+                                 : std::to_string(names.size())},
+                            true);
+                        return static_cast<int>(names.size());
+                      })
+                      .then(argument("objective", Node::ArgumentKind::Objective)
+                                .executes([](const Context &ctx, Source &src,
+                                             const CommandContext &cc) -> int {
+                                  Scoreboard *sb = resolveScoreboard(ctx, src);
+                                  if (!sb)
+                                    return 0;
+                                  const Objective *obj = sb->getObjective(
+                                      cc.getString("objective"));
+                                  if (!obj) {
+                                    src.failure("arguments.objective.notFound",
+                                                {cc.getString("objective")});
+                                    return 0;
+                                  }
+                                  const auto names =
+                                      cc.getScoreHolder("targets").resolve(ctx,
+                                                                           src);
+                                  for (const std::string &h : names)
+                                    sb->resetSinglePlayerScore(h, obj->name);
+                                  src.success(
+                                      names.size() == 1
+                                          ? "commands.scoreboard.players.reset.specific.single"
+                                          : "commands.scoreboard.players.reset.specific.multiple",
+                                      {std::string(obj->effectiveDisplayName()),
+                                       names.size() == 1
+                                           ? names.front()
+                                           : std::to_string(names.size())},
+                                      true);
+                                  return static_cast<int>(names.size());
+                                }))))
+          .then(
+              literal("enable").then(
+                  argument("targets", Node::ArgumentKind::ScoreHolderMultiple)
+                      .then(argument("objective",
+                                     Node::ArgumentKind::Objective)
+                                .executes([](const Context &ctx, Source &src,
+                                             const CommandContext &cc) -> int {
+                                  Scoreboard *sb = resolveScoreboard(ctx, src);
+                                  if (!sb)
+                                    return 0;
+                                  Objective *obj = sb->getObjective(
+                                      cc.getString("objective"));
+                                  if (!obj) {
+                                    src.failure("arguments.objective.notFound",
+                                                {cc.getString("objective")});
+                                    return 0;
+                                  }
+                                  if (obj->criteria != "trigger") {
+                                    src.failure(
+                                        "commands.scoreboard.players.enable.invalid");
+                                    return 0;
+                                  }
+                                  const auto names =
+                                      cc.getScoreHolder("targets").resolve(ctx,
+                                                                           src);
+                                  int enabled = 0;
+                                  for (const std::string &h : names) {
+                                    if (Score *sc = sb->getOrCreatePlayerScore(
+                                            h, obj->name)) {
+                                      if (sc->locked) {
+                                        sc->locked = false;
+                                        ++enabled;
+                                      }
+                                    }
+                                  }
+                                  if (enabled == 0) {
+                                    src.failure(
+                                        "commands.scoreboard.players.enable.failed");
+                                    return 0;
+                                  }
+                                  src.success(
+                                      names.size() == 1
+                                          ? "commands.scoreboard.players.enable.success.single"
+                                          : "commands.scoreboard.players.enable.success.multiple",
+                                      {std::string(obj->effectiveDisplayName()),
+                                       names.size() == 1
+                                           ? names.front()
+                                           : std::to_string(names.size())},
+                                      true);
+                                  return enabled;
+                                }))))
+          .then(
+              literal("operation").then(
+                  argument("targets", Node::ArgumentKind::ScoreHolderMultiple)
+                      .then(
+                          argument("targetObjective",
+                                   Node::ArgumentKind::Objective)
+                              .then(
+                                  argument("operation",
+                                           Node::ArgumentKind::Operation)
+                                      .then(
+                                          argument("source",
+                                                   Node::ArgumentKind::
+                                                       ScoreHolderMultiple)
+                                              .then(argument(
+                                                        "sourceObjective",
+                                                        Node::ArgumentKind::
+                                                            Objective)
+                                                        .executes([](const Context
+                                                                         &ctx,
+                                                                     Source
+                                                                         &src,
+                                                                     const CommandContext
+                                                                         &cc)
+                                                                      -> int {
+                                                          Scoreboard *sb =
+                                                              resolveScoreboard(
+                                                                  ctx, src);
+                                                          if (!sb)
+                                                            return 0;
+                                                          Objective *tObj =
+                                                              sb->getObjective(
+                                                                  cc.getString(
+                                                                      "targetObjective"));
+                                                          Objective *sObj =
+                                                              sb->getObjective(
+                                                                  cc.getString(
+                                                                      "sourceObjective"));
+                                                          if (!tObj || !sObj) {
+                                                            src.failure(
+                                                                "arguments.objective.notFound");
+                                                            return 0;
+                                                          }
+                                                          const auto tNames =
+                                                              cc.getScoreHolder(
+                                                                    "targets")
+                                                                  .resolve(ctx,
+                                                                           src);
+                                                          const auto sNames =
+                                                              cc.getScoreHolder(
+                                                                    "source")
+                                                                  .resolve(ctx,
+                                                                           src);
+                                                          if (tNames.empty() ||
+                                                              sNames.empty()) {
+                                                            src.failure(
+                                                                "argument.scoreHolder.empty");
+                                                            return 0;
+                                                          }
+                                                          const ScoreOperation op =
+                                                              cc.getOperation(
+                                                                  "operation");
+                                                          int sum = 0;
+                                                          for (const std::string
+                                                                   &th :
+                                                               tNames) {
+                                                            Score *ts =
+                                                                sb->getOrCreatePlayerScore(
+                                                                    th,
+                                                                    tObj->name);
+                                                            if (!ts)
+                                                              continue;
+                                                            for (const std::string
+                                                                     &sh :
+                                                                 sNames) {
+                                                              Score *ss =
+                                                                  sb->getOrCreatePlayerScore(
+                                                                      sh,
+                                                                      sObj->name);
+                                                              if (!ss)
+                                                                continue;
+                                                              switch (op) {
+                                                              case ScoreOperation::
+                                                                  Assign:
+                                                                ts->value =
+                                                                    ss->value;
+                                                                break;
+                                                              case ScoreOperation::
+                                                                  Add:
+                                                                ts->value =
+                                                                    wrapInt32Add(
+                                                                        ts->value,
+                                                                        ss->value);
+                                                                break;
+                                                              case ScoreOperation::
+                                                                  Subtract:
+                                                                ts->value =
+                                                                    wrapInt32Sub(
+                                                                        ts->value,
+                                                                        ss->value);
+                                                                break;
+                                                              case ScoreOperation::
+                                                                  Multiply:
+                                                                ts->value =
+                                                                    wrapInt32Mul(
+                                                                        ts->value,
+                                                                        ss->value);
+                                                                break;
+                                                              case ScoreOperation::
+                                                                  Divide:
+                                                                if (ss->value !=
+                                                                    0) {
+                                                                  ts->value =
+                                                                      floorDivInt(
+                                                                          ts->value,
+                                                                          ss->value);
+                                                                }
+                                                                break;
+                                                              case ScoreOperation::
+                                                                  Modulo:
+                                                                if (ss->value !=
+                                                                    0) {
+                                                                  ts->value =
+                                                                      floorModInt(
+                                                                          ts->value,
+                                                                          ss->value);
+                                                                }
+                                                                break;
+                                                              case ScoreOperation::
+                                                                  Min:
+                                                                ts->value =
+                                                                    std::min(
+                                                                        ts->value,
+                                                                        ss->value);
+                                                                break;
+                                                              case ScoreOperation::
+                                                                  Max:
+                                                                ts->value =
+                                                                    std::max(
+                                                                        ts->value,
+                                                                        ss->value);
+                                                                break;
+                                                              case ScoreOperation::
+                                                                  Swap:
+                                                                std::swap(
+                                                                    ts->value,
+                                                                    ss->value);
+                                                                break;
+                                                              }
+                                                            }
+                                                            sum += ts->value;
+                                                          }
+                                                          src.success(
+                                                              tNames.size() == 1
+                                                                  ? "commands.scoreboard.players.operation.success.single"
+                                                                  : "commands.scoreboard.players.operation.success.multiple",
+                                                              {std::string(
+                                                                   tObj->effectiveDisplayName()),
+                                                               tNames.size() == 1
+                                                                   ? tNames
+                                                                         .front()
+                                                                   : std::to_string(
+                                                                         tNames
+                                                                             .size()),
+                                                               std::to_string(
+                                                                   sum)},
+                                                              true);
+                                                          return sum;
+                                                        })))))))
+          .then(std::move(playersDisplayNode));
+
+  dispatcher.registerCommand(literal("scoreboard")
+                                 .requiresPermission(2)
+                                 .then(std::move(objectivesNode))
+                                 .then(std::move(playersNode)));
+}
+
+// ---------------------------------------------------------------------------
+// 3. /team
+// ---------------------------------------------------------------------------
+
+void registerTeamCommand(Dispatcher &dispatcher) {
+  auto resolveTeam = [](const Context &ctx, Source &src,
+                        std::string_view name) -> PlayerTeam * {
+    Scoreboard *sb = resolveScoreboard(ctx, src);
+    PlayerTeam *team = sb ? sb->getPlayerTeam(name) : nullptr;
+    if (!team)
+      src.failure("team.notFound", {std::string(name)});
+    return team;
+  };
+
+  auto addTeamFn = [](const Context &ctx, Source &src, const CommandContext &cc,
+                      bool hasDisplay) -> int {
+    Scoreboard *sb = resolveScoreboard(ctx, src);
+    if (!sb)
+      return 0;
+    std::string errKey;
+    PlayerTeam *team = sb->addPlayerTeam(cc.getString("team"), &errKey);
+    if (!team) {
+      src.failure(errKey.empty() ? "commands.team.add.duplicate" : errKey);
+      return 0;
+    }
+    if (hasDisplay)
+      team->displayName = componentToPlainText(cc.getNbt("displayName"));
+    src.success("commands.team.add.success",
+                {std::string(team->effectiveDisplayName())}, true);
+    return static_cast<int>(sb->listPlayerTeams().size());
+  };
+
+  auto modifyNode =
+      literal("modify").then(
+          argument("team", Node::ArgumentKind::Team)
+              .then(literal("displayName").then(
+                  argument("displayName", Node::ArgumentKind::Component)
+                      .executes([resolveTeam](const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                        PlayerTeam *t =
+                            resolveTeam(ctx, src, cc.getString("team"));
+                        if (!t)
+                          return 0;
+                        t->displayName =
+                            componentToPlainText(cc.getNbt("displayName"));
+                        src.success("commands.team.option.name.success",
+                                    {t->name, t->displayName}, true);
+                        return 0;
+                      })))
+              .then(literal("color").then(
+                  argument("value", Node::ArgumentKind::Color)
+                      .executes([resolveTeam](const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                        PlayerTeam *t =
+                            resolveTeam(ctx, src, cc.getString("team"));
+                        if (!t)
+                          return 0;
+                        t->color = cc.getString("value");
+                        src.success("commands.team.option.color.success",
+                                    {t->name, t->color}, true);
+                        return 0;
+                      })))
+              .then(literal("friendlyFire").then(
+                  argument("allowed", Node::ArgumentKind::Bool)
+                      .executes([resolveTeam](const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                        PlayerTeam *t =
+                            resolveTeam(ctx, src, cc.getString("team"));
+                        if (!t)
+                          return 0;
+                        t->allowFriendlyFire = cc.getBool("allowed");
+                        src.success(
+                            t->allowFriendlyFire
+                                ? "commands.team.option.friendlyfire.enabled"
+                                : "commands.team.option.friendlyfire.disabled",
+                            {t->name}, true);
+                        return 0;
+                      })))
+              .then(literal("seeFriendlyInvisibles").then(
+                  argument("allowed", Node::ArgumentKind::Bool)
+                      .executes([resolveTeam](const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                        PlayerTeam *t =
+                            resolveTeam(ctx, src, cc.getString("team"));
+                        if (!t)
+                          return 0;
+                        t->canSeeFriendlyInvisibles = cc.getBool("allowed");
+                        src.success(
+                            t->canSeeFriendlyInvisibles
+                                ? "commands.team.option.seeFriendlyInvisibles.enabled"
+                                : "commands.team.option.seeFriendlyInvisibles.disabled",
+                            {t->name}, true);
+                        return 0;
+                      })))
+              .then(
+                  literal("nametagVisibility")
+                      .then(literal("never").executes([resolveTeam](
+                                                          const Context &ctx,
+                                                          Source &src,
+                                                          const CommandContext
+                                                              &cc) -> int {
+                        PlayerTeam *t =
+                            resolveTeam(ctx, src, cc.getString("team"));
+                        if (!t)
+                          return 0;
+                        t->nameTagVisibility = TeamVisibility::Never;
+                        return 0;
+                      }))
+                      .then(literal("hideForOtherTeams")
+                                .executes([resolveTeam](
+                                              const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                                  PlayerTeam *t = resolveTeam(
+                                      ctx, src, cc.getString("team"));
+                                  if (!t)
+                                    return 0;
+                                  t->nameTagVisibility =
+                                      TeamVisibility::HideForOtherTeams;
+                                  return 0;
+                                }))
+                      .then(literal("hideForOwnTeam")
+                                .executes([resolveTeam](
+                                              const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                                  PlayerTeam *t = resolveTeam(
+                                      ctx, src, cc.getString("team"));
+                                  if (!t)
+                                    return 0;
+                                  t->nameTagVisibility =
+                                      TeamVisibility::HideForOwnTeam;
+                                  return 0;
+                                }))
+                      .then(literal("always").executes([resolveTeam](
+                                                           const Context &ctx,
+                                                           Source &src,
+                                                           const CommandContext
+                                                               &cc) -> int {
+                        PlayerTeam *t =
+                            resolveTeam(ctx, src, cc.getString("team"));
+                        if (!t)
+                          return 0;
+                        t->nameTagVisibility = TeamVisibility::Always;
+                        return 0;
+                      })))
+              .then(
+                  literal("deathMessageVisibility")
+                      .then(literal("never").executes([resolveTeam](
+                                                          const Context &ctx,
+                                                          Source &src,
+                                                          const CommandContext
+                                                              &cc) -> int {
+                        PlayerTeam *t =
+                            resolveTeam(ctx, src, cc.getString("team"));
+                        if (!t)
+                          return 0;
+                        t->deathMessageVisibility = TeamVisibility::Never;
+                        return 0;
+                      }))
+                      .then(literal("hideForOtherTeams")
+                                .executes([resolveTeam](
+                                              const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                                  PlayerTeam *t = resolveTeam(
+                                      ctx, src, cc.getString("team"));
+                                  if (!t)
+                                    return 0;
+                                  t->deathMessageVisibility =
+                                      TeamVisibility::HideForOtherTeams;
+                                  return 0;
+                                }))
+                      .then(literal("hideForOwnTeam")
+                                .executes([resolveTeam](
+                                              const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                                  PlayerTeam *t = resolveTeam(
+                                      ctx, src, cc.getString("team"));
+                                  if (!t)
+                                    return 0;
+                                  t->deathMessageVisibility =
+                                      TeamVisibility::HideForOwnTeam;
+                                  return 0;
+                                }))
+                      .then(literal("always").executes([resolveTeam](
+                                                           const Context &ctx,
+                                                           Source &src,
+                                                           const CommandContext
+                                                               &cc) -> int {
+                        PlayerTeam *t =
+                            resolveTeam(ctx, src, cc.getString("team"));
+                        if (!t)
+                          return 0;
+                        t->deathMessageVisibility = TeamVisibility::Always;
+                        return 0;
+                      })))
+              .then(
+                  literal("collisionRule")
+                      .then(literal("never").executes([resolveTeam](
+                                                          const Context &ctx,
+                                                          Source &src,
+                                                          const CommandContext
+                                                              &cc) -> int {
+                        PlayerTeam *t =
+                            resolveTeam(ctx, src, cc.getString("team"));
+                        if (!t)
+                          return 0;
+                        t->collisionRule = TeamCollisionRule::Never;
+                        return 0;
+                      }))
+                      .then(literal("pushOwnTeam")
+                                .executes([resolveTeam](
+                                              const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                                  PlayerTeam *t = resolveTeam(
+                                      ctx, src, cc.getString("team"));
+                                  if (!t)
+                                    return 0;
+                                  t->collisionRule =
+                                      TeamCollisionRule::PushOwnTeam;
+                                  return 0;
+                                }))
+                      .then(literal("pushOtherTeams")
+                                .executes([resolveTeam](
+                                              const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                                  PlayerTeam *t = resolveTeam(
+                                      ctx, src, cc.getString("team"));
+                                  if (!t)
+                                    return 0;
+                                  t->collisionRule =
+                                      TeamCollisionRule::PushOtherTeams;
+                                  return 0;
+                                }))
+                      .then(literal("always").executes([resolveTeam](
+                                                           const Context &ctx,
+                                                           Source &src,
+                                                           const CommandContext
+                                                               &cc) -> int {
+                        PlayerTeam *t =
+                            resolveTeam(ctx, src, cc.getString("team"));
+                        if (!t)
+                          return 0;
+                        t->collisionRule = TeamCollisionRule::Always;
+                        return 0;
+                      })))
+              .then(literal("prefix").then(
+                  argument("prefix", Node::ArgumentKind::Component)
+                      .executes([resolveTeam](const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                        PlayerTeam *t =
+                            resolveTeam(ctx, src, cc.getString("team"));
+                        if (!t)
+                          return 0;
+                        t->prefix = componentToPlainText(cc.getNbt("prefix"));
+                        src.success("commands.team.option.prefix.success",
+                                    {t->prefix}, true);
+                        return 0;
+                      })))
+              .then(literal("suffix").then(
+                  argument("suffix", Node::ArgumentKind::Component)
+                      .executes([resolveTeam](const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                        PlayerTeam *t =
+                            resolveTeam(ctx, src, cc.getString("team"));
+                        if (!t)
+                          return 0;
+                        t->suffix = componentToPlainText(cc.getNbt("suffix"));
+                        src.success("commands.team.option.suffix.success",
+                                    {t->suffix}, true);
+                        return 0;
+                      }))));
+
+  dispatcher.registerCommand(
+      literal("team")
+          .requiresPermission(2)
+          .then(
+              literal("list")
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &) -> int {
+                    Scoreboard *sb = resolveScoreboard(ctx, src);
+                    if (!sb)
+                      return 0;
+                    const auto teams = sb->listPlayerTeams();
+                    src.success(teams.empty()
+                                    ? "commands.team.list.teams.empty"
+                                    : "commands.team.list.teams.success",
+                                {std::to_string(teams.size())}, false);
+                    return static_cast<int>(teams.size());
+                  })
+                  .then(argument("team", Node::ArgumentKind::Team)
+                            .executes([resolveTeam](const Context &ctx,
+                                                    Source &src,
+                                                    const CommandContext &cc)
+                                          -> int {
+                              PlayerTeam *t =
+                                  resolveTeam(ctx, src, cc.getString("team"));
+                              if (!t)
+                                return 0;
+                              src.success(
+                                  t->players.empty()
+                                      ? "commands.team.list.members.empty"
+                                      : "commands.team.list.members.success",
+                                  {std::string(t->effectiveDisplayName()),
+                                   std::to_string(t->players.size())},
+                                  false);
+                              return static_cast<int>(t->players.size());
+                            })))
+          .then(
+              literal("add").then(
+                  argument("team", Node::ArgumentKind::Team)
+                      .executes([addTeamFn](const Context &ctx, Source &src,
+                                            const CommandContext &cc) -> int {
+                        return addTeamFn(ctx, src, cc, false);
+                      })
+                      .then(argument("displayName",
+                                     Node::ArgumentKind::Component)
+                                .executes([addTeamFn](const Context &ctx,
+                                                      Source &src,
+                                                      const CommandContext &cc)
+                                              -> int {
+                                  return addTeamFn(ctx, src, cc, true);
+                                }))))
+          .then(literal("remove").then(
+              argument("team", Node::ArgumentKind::Team)
+                  .executes([resolveTeam](const Context &ctx, Source &src,
+                                          const CommandContext &cc) -> int {
+                    PlayerTeam *t = resolveTeam(ctx, src, cc.getString("team"));
+                    if (!t)
+                      return 0;
+                    const std::string display(t->effectiveDisplayName());
+                    Scoreboard *sb = resolveScoreboard(ctx, src);
+                    sb->removePlayerTeam(t->name);
+                    src.success("commands.team.remove.success", {display},
+                                true);
+                    return static_cast<int>(sb->listPlayerTeams().size());
+                  })))
+          .then(literal("empty").then(
+              argument("team", Node::ArgumentKind::Team)
+                  .executes([resolveTeam](const Context &ctx, Source &src,
+                                          const CommandContext &cc) -> int {
+                    PlayerTeam *t = resolveTeam(ctx, src, cc.getString("team"));
+                    if (!t)
+                      return 0;
+                    Scoreboard *sb = resolveScoreboard(ctx, src);
+                    const int cleared = sb->emptyTeam(t->name);
+                    if (cleared == 0) {
+                      src.failure("commands.team.empty.unchanged");
+                      return 0;
+                    }
+                    src.success("commands.team.empty.success",
+                                {std::to_string(cleared),
+                                 std::string(t->effectiveDisplayName())},
+                                true);
+                    return cleared;
+                  })))
+          .then(
+              literal("join").then(
+                  argument("team", Node::ArgumentKind::Team)
+                      .executes([resolveTeam](const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                        PlayerTeam *t =
+                            resolveTeam(ctx, src, cc.getString("team"));
+                        if (!t)
+                          return 0;
+                        if (!src.entity) {
+                          src.failure("permissions.requires.entity");
+                          return 0;
+                        }
+                        Scoreboard *sb = resolveScoreboard(ctx, src);
+                        const std::string member =
+                            entityScoreboardName(*src.entity);
+                        sb->addPlayerToTeam(member, t->name);
+                        src.success("commands.team.join.success.single",
+                                    {member,
+                                     std::string(t->effectiveDisplayName())},
+                                    true);
+                        return 1;
+                      })
+                      .then(argument("members",
+                                     Node::ArgumentKind::ScoreHolderMultiple)
+                                .executes([resolveTeam](
+                                              const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                                  PlayerTeam *t = resolveTeam(
+                                      ctx, src, cc.getString("team"));
+                                  if (!t)
+                                    return 0;
+                                  Scoreboard *sb = resolveScoreboard(ctx, src);
+                                  const auto members =
+                                      cc.getScoreHolder("members").resolve(
+                                          ctx, src);
+                                  for (const std::string &m : members)
+                                    sb->addPlayerToTeam(m, t->name);
+                                  src.success(
+                                      members.size() == 1
+                                          ? "commands.team.join.success.single"
+                                          : "commands.team.join.success.multiple",
+                                      {members.size() == 1
+                                           ? members.front()
+                                           : std::to_string(members.size()),
+                                       std::string(t->effectiveDisplayName())},
+                                      true);
+                                  return static_cast<int>(members.size());
+                                }))))
+          .then(literal("leave").then(
+              argument("members", Node::ArgumentKind::ScoreHolderMultiple)
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &cc) -> int {
+                    Scoreboard *sb = resolveScoreboard(ctx, src);
+                    if (!sb)
+                      return 0;
+                    const auto members =
+                        cc.getScoreHolder("members").resolve(ctx, src);
+                    int removed = 0;
+                    for (const std::string &m : members) {
+                      if (sb->removePlayerFromTeam(m))
+                        ++removed;
+                    }
+                    src.success(
+                        members.size() == 1
+                            ? "commands.team.leave.success.single"
+                            : "commands.team.leave.success.multiple",
+                        {members.size() == 1
+                             ? members.front()
+                             : std::to_string(members.size())},
+                        true);
+                    return removed;
+                  })))
+          .then(std::move(modifyNode)));
+}
+
+// ---------------------------------------------------------------------------
+// 4. /data
+// ---------------------------------------------------------------------------
+
+void registerDataCommand(Dispatcher &dispatcher) {
+  auto makeGetBranch = [](DataTargetKind kind, std::string_view argName) {
+    return argument(std::string(argName),
+                    kind == DataTargetKind::Block
+                        ? Node::ArgumentKind::BlockPos
+                        : (kind == DataTargetKind::EntityTarget
+                               ? Node::ArgumentKind::EntitySingle
+                               : Node::ArgumentKind::Identifier))
+        .executes([kind, argName = std::string(argName)](
+                      const Context &ctx, Source &src,
+                      const CommandContext &cc) -> int {
+          std::string errKey;
+          auto acc = resolveDataAccessor(ctx, src, cc, kind, argName, errKey);
+          if (!acc) {
+            src.failure(errKey);
+            return 0;
+          }
+          return executeDataGet(src, *acc, nullptr, std::nullopt);
+        })
+        .then(argument("path", Node::ArgumentKind::NbtPath)
+                  .executes([kind, argName = std::string(argName)](
+                                const Context &ctx, Source &src,
+                                const CommandContext &cc) -> int {
+                    std::string errKey;
+                    auto acc = resolveDataAccessor(ctx, src, cc, kind, argName,
+                                                   errKey);
+                    if (!acc) {
+                      src.failure(errKey);
+                      return 0;
+                    }
+                    return executeDataGet(src, *acc, &cc.getNbtPath("path"),
+                                          std::nullopt);
+                  })
+                  .then(argument("scale", Node::ArgumentKind::Double)
+                            .executes([kind, argName = std::string(argName)](
+                                          const Context &ctx, Source &src,
+                                          const CommandContext &cc) -> int {
+                              std::string errKey;
+                              auto acc = resolveDataAccessor(
+                                  ctx, src, cc, kind, argName, errKey);
+                              if (!acc) {
+                                src.failure(errKey);
+                                return 0;
+                              }
+                              return executeDataGet(src, *acc,
+                                                    &cc.getNbtPath("path"),
+                                                    cc.getDouble("scale"));
+                            })));
+  };
+
+  auto makeMergeBranch = [](DataTargetKind kind, std::string_view argName) {
+    return argument(std::string(argName),
+                    kind == DataTargetKind::Block
+                        ? Node::ArgumentKind::BlockPos
+                        : (kind == DataTargetKind::EntityTarget
+                               ? Node::ArgumentKind::EntitySingle
+                               : Node::ArgumentKind::Identifier))
+        .then(argument("nbt", Node::ArgumentKind::NbtCompoundTag)
+                  .executes([kind, argName = std::string(argName)](
+                                const Context &ctx, Source &src,
+                                const CommandContext &cc) -> int {
+                    std::string errKey;
+                    auto acc = resolveDataAccessor(ctx, src, cc, kind, argName,
+                                                   errKey);
+                    if (!acc) {
+                      src.failure(errKey);
+                      return 0;
+                    }
+                    return executeDataMerge(src, *acc, cc.getNbt("nbt"));
+                  }));
+  };
+
+  auto makeRemoveBranch = [](DataTargetKind kind, std::string_view argName) {
+    return argument(std::string(argName),
+                    kind == DataTargetKind::Block
+                        ? Node::ArgumentKind::BlockPos
+                        : (kind == DataTargetKind::EntityTarget
+                               ? Node::ArgumentKind::EntitySingle
+                               : Node::ArgumentKind::Identifier))
+        .then(argument("path", Node::ArgumentKind::NbtPath)
+                  .executes([kind, argName = std::string(argName)](
+                                const Context &ctx, Source &src,
+                                const CommandContext &cc) -> int {
+                    std::string errKey;
+                    auto acc = resolveDataAccessor(ctx, src, cc, kind, argName,
+                                                   errKey);
+                    if (!acc) {
+                      src.failure(errKey);
+                      return 0;
+                    }
+                    return executeDataRemove(src, *acc, cc.getNbtPath("path"));
+                  }));
+  };
+
+  auto makeModifyBranch = [](DataTargetKind kind, std::string_view argName) {
+    return argument(std::string(argName),
+                    kind == DataTargetKind::Block
+                        ? Node::ArgumentKind::BlockPos
+                        : (kind == DataTargetKind::EntityTarget
+                               ? Node::ArgumentKind::EntitySingle
+                               : Node::ArgumentKind::Identifier))
+        .then(argument("targetPath", Node::ArgumentKind::NbtPath)
+                  .then(buildDataModifySourceBranch(
+                      kind, argName, DataModifyOp::Set, false))
+                  .then(buildDataModifySourceBranch(
+                      kind, argName, DataModifyOp::Merge, false))
+                  .then(buildDataModifySourceBranch(
+                      kind, argName, DataModifyOp::Prepend, false))
+                  .then(buildDataModifySourceBranch(
+                      kind, argName, DataModifyOp::Append, false))
+                  .then(buildDataModifySourceBranch(
+                      kind, argName, DataModifyOp::Insert, true)));
+  };
+
+  dispatcher.registerCommand(
+      literal("data")
+          .requiresPermission(2)
+          .then(literal("get")
+                    .then(literal("block").then(
+                        makeGetBranch(DataTargetKind::Block, "targetPos")))
+                    .then(literal("entity").then(
+                        makeGetBranch(DataTargetKind::EntityTarget, "target")))
+                    .then(literal("storage").then(
+                        makeGetBranch(DataTargetKind::Storage, "target"))))
+          .then(literal("merge")
+                    .then(literal("block").then(
+                        makeMergeBranch(DataTargetKind::Block, "targetPos")))
+                    .then(literal("entity").then(makeMergeBranch(
+                        DataTargetKind::EntityTarget, "target")))
+                    .then(literal("storage").then(
+                        makeMergeBranch(DataTargetKind::Storage, "target"))))
+          .then(literal("remove")
+                    .then(literal("block").then(
+                        makeRemoveBranch(DataTargetKind::Block, "targetPos")))
+                    .then(literal("entity").then(makeRemoveBranch(
+                        DataTargetKind::EntityTarget, "target")))
+                    .then(literal("storage").then(
+                        makeRemoveBranch(DataTargetKind::Storage, "target"))))
+          .then(literal("modify")
+                    .then(literal("block").then(
+                        makeModifyBranch(DataTargetKind::Block, "targetPos")))
+                    .then(literal("entity").then(makeModifyBranch(
+                        DataTargetKind::EntityTarget, "target")))
+                    .then(literal("storage").then(
+                        makeModifyBranch(DataTargetKind::Storage, "target")))));
+}
+
+// ---------------------------------------------------------------------------
+// 5. /function
+// ---------------------------------------------------------------------------
+
+void registerFunctionCommand(Dispatcher &dispatcher) {
+  dispatcher.registerCommand(
+      literal("function")
+          .requiresPermission(2)
+          .then(argument("name", Node::ArgumentKind::Function)
+                    .executes([](const Context &ctx, Source &src,
+                                 const CommandContext &cc) -> int {
+                      World *w = resolveWorld(ctx, src);
+                      if (!w || !ctx.dispatcher) {
+                        src.failure("commands.function.unknown",
+                                    {cc.getString("name")});
+                        return 0;
+                      }
+                      const std::string &raw = cc.getString("name");
+                      const bool isTag = raw.starts_with('#');
+                      const std::string_view id =
+                          isTag ? std::string_view(raw).substr(1)
+                                : std::string_view(raw);
+                      const int ran = runFunctionImpl(*ctx.dispatcher, ctx, *w,
+                                                      src, id, isTag, 0);
+                      if (ran < 0) {
+                        src.failure(isTag ? "arguments.function.tag.unknown"
+                                          : "commands.function.unknown",
+                                    {std::string(id)});
+                        return 0;
+                      }
+                      src.success(
+                          isTag ? "commands.function.success.multiple"
+                                : "commands.function.success.single",
+                          {std::to_string(ran), std::string(id)}, true);
+                      return ran;
+                    })));
+}
+
+// ---------------------------------------------------------------------------
+// 6. /schedule
+// ---------------------------------------------------------------------------
+
+void registerScheduleCommand(Dispatcher &dispatcher) {
+  auto scheduleFn = [](const Context &ctx, Source &src,
+                       const CommandContext &cc, bool replace) -> int {
+    World *w = resolveWorld(ctx, src);
+    if (!w)
+      return 0;
+    const int delay = cc.getInt("time");
+    if (delay < 1) {
+      src.failure("commands.schedule.same_tick");
+      return 0;
+    }
+    const std::string &raw = cc.getString("function");
+    const bool isTag = raw.starts_with('#');
+    const std::string_view cleanId =
+        isTag ? std::string_view(raw).substr(1) : std::string_view(raw);
+    if (isTag ? !w->findFunctionTag(cleanId) : !w->findFunction(cleanId)) {
+      src.failure(isTag ? "arguments.function.tag.unknown"
+                        : "commands.function.unknown",
+                  {std::string(cleanId)});
+      return 0;
+    }
+    const std::int64_t targetTick = w->gameTime() + delay;
+    w->scheduleFunction(raw, targetTick, isTag, replace);
+    src.success(isTag ? "commands.schedule.created.tag"
+                      : "commands.schedule.created.function",
+                {raw, std::to_string(delay), std::to_string(targetTick)}, true);
+    return static_cast<int>(targetTick);
+  };
+
+  dispatcher.registerCommand(
+      literal("schedule")
+          .requiresPermission(2)
+          .then(
+              literal("function").then(
+                  argument("function", Node::ArgumentKind::Function)
+                      .then(argument("time", Node::ArgumentKind::Time)
+                                .min(1.0)
+                                .executes([scheduleFn](const Context &ctx,
+                                                       Source &src,
+                                                       const CommandContext &cc)
+                                              -> int {
+                                  return scheduleFn(ctx, src, cc, true);
+                                })
+                                .then(literal("append").executes(
+                                    [scheduleFn](const Context &ctx,
+                                                 Source &src,
+                                                 const CommandContext &cc)
+                                        -> int {
+                                      return scheduleFn(ctx, src, cc, false);
+                                    }))
+                                .then(literal("replace").executes(
+                                    [scheduleFn](const Context &ctx,
+                                                 Source &src,
+                                                 const CommandContext &cc)
+                                        -> int {
+                                      return scheduleFn(ctx, src, cc, true);
+                                    })))))
+          .then(literal("clear").then(
+              argument("function", Node::ArgumentKind::Function)
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &cc) -> int {
+                    World *w = resolveWorld(ctx, src);
+                    if (!w)
+                      return 0;
+                    const std::string &fn = cc.getString("function");
+                    const int cleared = w->clearScheduledFunction(fn);
+                    if (cleared == 0) {
+                      src.failure("commands.schedule.cleared.failure", {fn});
+                      return 0;
+                    }
+                    src.success("commands.schedule.cleared.success",
+                                {std::to_string(cleared), fn}, true);
+                    return cleared;
+                  }))));
+}
+
+// ---------------------------------------------------------------------------
+// 7. /title
+// ---------------------------------------------------------------------------
+
+void registerTitleCommand(Dispatcher &dispatcher) {
+  auto sendToTargets = [](const Context &ctx, Source &src,
+                          const CommandContext &cc, TitleAction action,
+                          bool hasTitle, int fadeIn = -1, int stay = -1,
+                          int fadeOut = -1) -> int {
+    const auto players = cc.getSelector("targets").findPlayers(ctx, src);
+    if (players.empty()) {
+      src.failure("argument.entity.notfound.player");
+      return 0;
+    }
+    const nbt::Tag comp = hasTitle ? cc.getNbt("title") : nbt::Tag{};
+    for (ServerPlayer *p : players) {
+      World *pw = findEntityWorld(ctx, src, p);
+      if (!pw)
+        continue;
+      TitleBroadcast msg;
+      msg.targetEntityId = p->id;
+      msg.action = action;
+      msg.component = comp;
+      msg.fadeIn = fadeIn;
+      msg.stay = stay;
+      msg.fadeOut = fadeOut;
+      pw->sendTitle(msg);
+    }
+    src.success("commands.title.show.title", {std::to_string(players.size())},
+                true);
+    return static_cast<int>(players.size());
+  };
+
+  dispatcher.registerCommand(
+      literal("title").requiresPermission(2).then(
+          argument("targets", Node::ArgumentKind::Players)
+              .then(literal("clear").executes(
+                  [sendToTargets](const Context &ctx, Source &src,
+                                  const CommandContext &cc) -> int {
+                    return sendToTargets(ctx, src, cc, TitleAction::Clear,
+                                         false);
+                  }))
+              .then(literal("reset").executes(
+                  [sendToTargets](const Context &ctx, Source &src,
+                                  const CommandContext &cc) -> int {
+                    return sendToTargets(ctx, src, cc, TitleAction::Reset,
+                                         false);
+                  }))
+              .then(literal("title").then(
+                  argument("title", Node::ArgumentKind::Component)
+                      .executes([sendToTargets](const Context &ctx, Source &src,
+                                                const CommandContext &cc)
+                                    -> int {
+                        return sendToTargets(ctx, src, cc, TitleAction::Title,
+                                             true);
+                      })))
+              .then(literal("subtitle").then(
+                  argument("title", Node::ArgumentKind::Component)
+                      .executes([sendToTargets](const Context &ctx, Source &src,
+                                                const CommandContext &cc)
+                                    -> int {
+                        return sendToTargets(ctx, src, cc,
+                                             TitleAction::Subtitle, true);
+                      })))
+              .then(literal("actionbar").then(
+                  argument("title", Node::ArgumentKind::Component)
+                      .executes([sendToTargets](const Context &ctx, Source &src,
+                                                const CommandContext &cc)
+                                    -> int {
+                        return sendToTargets(ctx, src, cc,
+                                             TitleAction::ActionBar, true);
+                      })))
+              .then(literal("times").then(
+                  argument("fadeIn", Node::ArgumentKind::Time)
+                      .min(0.0)
+                      .then(argument("stay", Node::ArgumentKind::Time)
+                                .min(0.0)
+                                .then(argument("fadeOut",
+                                               Node::ArgumentKind::Time)
+                                          .min(0.0)
+                                          .executes([sendToTargets](
+                                                        const Context &ctx,
+                                                        Source &src,
+                                                        const CommandContext
+                                                            &cc) -> int {
+                                            return sendToTargets(
+                                                ctx, src, cc,
+                                                TitleAction::Times, false,
+                                                cc.getInt("fadeIn"),
+                                                cc.getInt("stay"),
+                                                cc.getInt("fadeOut"));
+                                          })))))));
+}
+
+// ---------------------------------------------------------------------------
+// 8. /tellraw
+// ---------------------------------------------------------------------------
+
+void registerTellRawCommand(Dispatcher &dispatcher) {
+  dispatcher.registerCommand(
+      literal("tellraw").requiresPermission(2).then(
+          argument("targets", Node::ArgumentKind::Players)
+              .then(argument("message", Node::ArgumentKind::Component)
+                        .executes([](const Context &ctx, Source &src,
+                                     const CommandContext &cc) -> int {
+                          const auto players =
+                              cc.getSelector("targets").findPlayers(ctx, src);
+                          if (players.empty()) {
+                            src.failure("argument.entity.notfound.player");
+                            return 0;
+                          }
+                          const nbt::Tag &comp = cc.getNbt("message");
+                          for (ServerPlayer *p : players) {
+                            if (World *pw = findEntityWorld(ctx, src, p))
+                              pw->sendSystemMessage(p->id, comp, false);
+                          }
+                          return static_cast<int>(players.size());
+                        }))));
+}
+
+// ---------------------------------------------------------------------------
+// 9. /spreadplayers
+// ---------------------------------------------------------------------------
+
+void registerSpreadPlayersCommand(Dispatcher &dispatcher) {
+  auto executeSpread = [](const Context &ctx, Source &src,
+                          const CommandContext &cc,
+                          std::optional<int> maxHeightOpt) -> int {
+    World *w = resolveWorld(ctx, src);
+    if (!w)
+      return 0;
+    const Vec3 centerVec = cc.getCoords("center").resolve(src);
+    const double cx = centerVec.x;
+    const double cz = centerVec.z;
+    const double spreadDist = static_cast<double>(cc.getFloat("spreadDistance"));
+    const double maxRange = static_cast<double>(cc.getFloat("maxRange"));
+    const bool respectTeams = cc.getBool("respectTeams");
+    const auto targets = cc.getSelector("targets").findEntities(ctx, src);
+    if (targets.empty()) {
+      src.failure("argument.entity.notfound.entity");
+      return 0;
+    }
+
+    const int maxY = maxHeightOpt.value_or(w->maxY());
+    if (maxY < w->minY()) {
+      src.failure("commands.spreadplayers.failed.invalid.height",
+                  {std::to_string(maxY), std::to_string(w->minY())});
+      return 0;
+    }
+
+    const Scoreboard *sb = resolveScoreboard(ctx, src);
+    struct GroupPos {
+      double x = 0.0;
+      double z = 0.0;
+      std::string teamKey;
+      std::vector<Entity *> members;
+    };
+    std::vector<GroupPos> groups;
+    std::unordered_map<std::string, std::size_t> teamToGroup;
+    for (Entity *e : targets) {
+      if (!e || e->isRemoved())
+        continue;
+      if (respectTeams && sb) {
+        if (const PlayerTeam *t =
+                sb->getPlayersTeam(entityScoreboardName(*e))) {
+          auto [it, inserted] = teamToGroup.emplace(t->name, groups.size());
+          if (inserted) {
+            GroupPos g;
+            g.teamKey = t->name;
+            groups.push_back(std::move(g));
+          }
+          groups[it->second].members.push_back(e);
+          continue;
+        }
+      }
+      GroupPos g;
+      g.members.push_back(e);
+      groups.push_back(std::move(g));
+    }
+    if (groups.empty()) {
+      src.failure("argument.entity.notfound.entity");
+      return 0;
+    }
+
+    const double minX = cx - maxRange;
+    const double maxX = cx + maxRange;
+    const double minZ = cz - maxRange;
+    const double maxZ = cz + maxRange;
+
+    std::mt19937_64 rng(static_cast<std::uint64_t>(w->gameTime()) ^
+                        0x9E3779B97F4A7C15ULL);
+    std::uniform_real_distribution<double> distX(minX, maxX);
+    std::uniform_real_distribution<double> distZ(minZ, maxZ);
+    for (GroupPos &g : groups) {
+      g.x = distX(rng);
+      g.z = distZ(rng);
+    }
+
+    const double minDistSq = spreadDist * spreadDist;
+    bool converged = true;
+    for (int iter = 0; iter < 10000; ++iter) {
+      bool moved = false;
+      for (std::size_t i = 0; i < groups.size(); ++i) {
+        double pushX = 0.0;
+        double pushZ = 0.0;
+        int neighbors = 0;
+        for (std::size_t j = 0; j < groups.size(); ++j) {
+          if (i == j)
+            continue;
+          const double dx = groups[i].x - groups[j].x;
+          const double dz = groups[i].z - groups[j].z;
+          const double d2 = dx * dx + dz * dz;
+          if (d2 < minDistSq) {
+            ++neighbors;
+            if (d2 > 1.0e-9) {
+              const double d = std::sqrt(d2);
+              const double scale = (spreadDist - d) / d * 0.5;
+              pushX += dx * scale;
+              pushZ += dz * scale;
+            } else {
+              pushX += (distX(rng) - cx) * 0.1 + 0.5;
+              pushZ += (distZ(rng) - cz) * 0.1 + 0.5;
+            }
+          }
+        }
+        if (neighbors > 0) {
+          groups[i].x = std::clamp(groups[i].x + pushX, minX, maxX);
+          groups[i].z = std::clamp(groups[i].z + pushZ, minZ, maxZ);
+          moved = true;
+        }
+      }
+      if (!moved)
+        break;
+      if (iter == 9999)
+        converged = false;
+    }
+
+    if (!converged && spreadDist > 0.0 && groups.size() > 1) {
+      for (std::size_t i = 0; i < groups.size(); ++i) {
+        for (std::size_t j = i + 1; j < groups.size(); ++j) {
+          const double dx = groups[i].x - groups[j].x;
+          const double dz = groups[i].z - groups[j].z;
+          if (dx * dx + dz * dz < minDistSq - 1.0e-4) {
+            src.failure(respectTeams ? "commands.spreadplayers.failed.teams"
+                                     : "commands.spreadplayers.failed.entities",
+                        {std::to_string(groups.size()), std::to_string(cx),
+                         std::to_string(cz), std::to_string(spreadDist)});
+            return 0;
+          }
+        }
+      }
+    }
+
+    auto findLandingY = [&](int bx, int bz) -> std::optional<int> {
+      if (!w->isChunkLoaded(bx >> 4, bz >> 4))
+        return std::nullopt;
+      const int top = std::min(maxY - 1, w->maxY() - 1);
+      for (int y = top; y >= w->minY(); --y) {
+        const BlockState below = w->getBlock(Pos{bx, y, bz});
+        if (!below.isAir() && !isLiquidBlock(below)) {
+          const int standY = y + 1;
+          if (standY < maxY &&
+              w->getBlock(Pos{bx, standY, bz}).isAir() &&
+              w->getBlock(Pos{bx, standY + 1, bz}).isAir()) {
+            return standY;
+          }
+          if (standY >= maxY)
+            return std::nullopt;
+        }
+      }
+      return std::nullopt;
+    };
+
+    std::vector<std::pair<Entity *, Vec3>> placements;
+    placements.reserve(targets.size());
+    for (const GroupPos &g : groups) {
+      const int bx = static_cast<int>(std::floor(g.x));
+      const int bz = static_cast<int>(std::floor(g.z));
+      const auto standY = findLandingY(bx, bz);
+      if (!standY) {
+        src.failure(respectTeams ? "commands.spreadplayers.failed.teams"
+                                 : "commands.spreadplayers.failed.entities",
+                    {std::to_string(groups.size()), std::to_string(cx),
+                     std::to_string(cz), std::to_string(spreadDist)});
+        return 0;
+      }
+      const Vec3 dest{static_cast<double>(bx) + 0.5,
+                      static_cast<double>(*standY),
+                      static_cast<double>(bz) + 0.5};
+      for (Entity *e : g.members)
+        placements.emplace_back(e, dest);
+    }
+
+    for (const auto &[e, dest] : placements) {
+      if (ctx.teleportEntity) {
+        ctx.teleportEntity(*e, *w, dest, e->yaw, e->pitch);
+      } else {
+        e->setPos(dest);
+        e->oldPosition = dest;
+      }
+    }
+    src.success(respectTeams ? "commands.spreadplayers.success.teams"
+                             : "commands.spreadplayers.success.entities",
+                {std::to_string(groups.size()), std::to_string(cx),
+                 std::to_string(cz)},
+                true);
+    return static_cast<int>(placements.size());
+  };
+
+  dispatcher.registerCommand(
+      literal("spreadplayers")
+          .requiresPermission(2)
+          .then(argument("center", Node::ArgumentKind::Vec2)
+                    .then(argument("spreadDistance",
+                                   Node::ArgumentKind::Float)
+                              .min(0.0)
+                              .then(argument("maxRange",
+                                             Node::ArgumentKind::Float)
+                                        .min(1.0)
+                                        .then(argument("respectTeams",
+                                                       Node::ArgumentKind::Bool)
+                                                  .then(argument(
+                                                            "targets",
+                                                            Node::ArgumentKind::
+                                                                Entities)
+                                                            .executes([executeSpread](
+                                                                          const Context
+                                                                              &ctx,
+                                                                          Source
+                                                                              &src,
+                                                                          const CommandContext
+                                                                              &cc)
+                                                                          -> int {
+                                                              return executeSpread(
+                                                                  ctx, src, cc,
+                                                                  std::nullopt);
+                                                            })))
+                                        .then(literal("under").then(
+                                            argument("maxHeight",
+                                                     Node::ArgumentKind::Integer)
+                                                .then(argument(
+                                                          "respectTeams",
+                                                          Node::ArgumentKind::
+                                                              Bool)
+                                                          .then(argument(
+                                                                    "targets",
+                                                                    Node::ArgumentKind::
+                                                                        Entities)
+                                                                    .executes([executeSpread](
+                                                                                  const Context
+                                                                                      &ctx,
+                                                                                  Source
+                                                                                      &src,
+                                                                                  const CommandContext
+                                                                                      &cc)
+                                                                                  -> int {
+                                                                      return executeSpread(
+                                                                          ctx,
+                                                                          src,
+                                                                          cc,
+                                                                          cc.getInt(
+                                                                              "maxHeight"));
+                                                                    })))))))));
+}
+
+// ---------------------------------------------------------------------------
+// 10. /advancement
+// ---------------------------------------------------------------------------
+
+void registerAdvancementCommand(Dispatcher &dispatcher) {
+  enum class AdvMode : std::uint8_t { Everything, Only, From, Until, Through };
+
+  auto perform = [](const Context &ctx, Source &src, const CommandContext &cc,
+                    bool grant, AdvMode mode, bool withCriterion) -> int {
+    World *w = resolveWorld(ctx, src);
+    if (!w)
+      return 0;
+    const auto players = cc.getSelector("targets").findPlayers(ctx, src);
+    if (players.empty()) {
+      src.failure("argument.entity.notfound.player");
+      return 0;
+    }
+
+    std::vector<const AdvancementDefinition *> nodes;
+    if (mode == AdvMode::Everything) {
+      for (const auto &[_, def] : w->advancements())
+        nodes.push_back(&def);
+    } else {
+      const std::string &advId = cc.getString("advancement");
+      const AdvancementDefinition *found = w->findAdvancement(advId);
+      if (!found) {
+        src.failure("advancement.advancementNotFound", {advId});
+        return 0;
+      }
+      if (mode == AdvMode::Only) {
+        nodes.push_back(found);
+      } else if (mode == AdvMode::From) {
+        collectAdvancementTreeNodes(*w, advId, false, true, true, nodes);
+      } else if (mode == AdvMode::Until) {
+        collectAdvancementTreeNodes(*w, advId, true, true, false, nodes);
+      } else if (mode == AdvMode::Through) {
+        collectAdvancementTreeNodes(*w, advId, true, true, true, nodes);
+      }
+    }
+
+    const std::optional<std::string_view> criterion =
+        withCriterion ? std::optional<std::string_view>(cc.getString("criterion"))
+                      : std::nullopt;
+    int changedTotal = 0;
+    for (ServerPlayer *p : players) {
+      for (const AdvancementDefinition *def : nodes) {
+        const bool ch = grant ? grantAdvancementNode(*p, *def, criterion)
+                              : revokeAdvancementNode(*p, *def, criterion);
+        if (ch)
+          ++changedTotal;
+      }
+    }
+
+    if (changedTotal == 0) {
+      src.failure(grant ? "commands.advancement.grant.many.to.many.failure"
+                        : "commands.advancement.revoke.many.to.many.failure");
+      return 0;
+    }
+    src.success(grant ? "commands.advancement.grant.many.to.many.success"
+                      : "commands.advancement.revoke.many.to.many.success",
+                {std::to_string(nodes.size()), std::to_string(players.size())},
+                true);
+    return changedTotal;
+  };
+
+  auto buildActionBranch = [&](bool grant) {
+    return literal(grant ? "grant" : "revoke")
+        .then(
+            argument("targets", Node::ArgumentKind::Players)
+                .then(literal("everything")
+                          .executes([perform, grant](const Context &ctx,
+                                                     Source &src,
+                                                     const CommandContext &cc)
+                                        -> int {
+                            return perform(ctx, src, cc, grant,
+                                           AdvMode::Everything, false);
+                          }))
+                .then(
+                    literal("only").then(
+                        argument("advancement", Node::ArgumentKind::Identifier)
+                            .executes([perform, grant](
+                                          const Context &ctx, Source &src,
+                                          const CommandContext &cc) -> int {
+                              return perform(ctx, src, cc, grant, AdvMode::Only,
+                                             false);
+                            })
+                            .then(argument("criterion",
+                                           Node::ArgumentKind::StringWord)
+                                      .executes([perform, grant](
+                                                    const Context &ctx,
+                                                    Source &src,
+                                                    const CommandContext &cc)
+                                                    -> int {
+                                        return perform(ctx, src, cc, grant,
+                                                       AdvMode::Only, true);
+                                      }))))
+                .then(literal("from").then(
+                    argument("advancement", Node::ArgumentKind::Identifier)
+                        .executes([perform, grant](const Context &ctx,
+                                                   Source &src,
+                                                   const CommandContext &cc)
+                                      -> int {
+                          return perform(ctx, src, cc, grant, AdvMode::From,
+                                         false);
+                        })))
+                .then(literal("until").then(
+                    argument("advancement", Node::ArgumentKind::Identifier)
+                        .executes([perform, grant](const Context &ctx,
+                                                   Source &src,
+                                                   const CommandContext &cc)
+                                      -> int {
+                          return perform(ctx, src, cc, grant, AdvMode::Until,
+                                         false);
+                        })))
+                .then(literal("through").then(
+                    argument("advancement", Node::ArgumentKind::Identifier)
+                        .executes([perform, grant](const Context &ctx,
+                                                   Source &src,
+                                                   const CommandContext &cc)
+                                      -> int {
+                          return perform(ctx, src, cc, grant, AdvMode::Through,
+                                         false);
+                        }))));
+  };
+
+  dispatcher.registerCommand(literal("advancement")
+                                 .requiresPermission(2)
+                                 .then(buildActionBranch(true))
+                                 .then(buildActionBranch(false)));
+}
+
+} // namespace tuff::command

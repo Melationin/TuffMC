@@ -1733,6 +1733,36 @@ int runServer(int argc, char **argv) {
                 flushIfBurst(c);
               }
           };
+      targetWorld.observers().titleObserver =
+          [&, wp](const TitleBroadcast &event) {
+            assertMainThread("titleObserver");
+            for (auto &c : connections) {
+              if (!isConnectionActive(*c))
+                continue;
+              if (event.targetEntityId >= 0 &&
+                  c->session->playerId() != event.targetEntityId)
+                continue;
+              if (event.targetEntityId < 0 && &c->session->world() != wp)
+                continue;
+              c->session->sendTitle(event);
+              flushIfBurst(c);
+            }
+          };
+      targetWorld.observers().systemChatObserver =
+          [&, wp](const SystemChatBroadcast &event) {
+            assertMainThread("systemChatObserver");
+            for (auto &c : connections) {
+              if (!isConnectionActive(*c))
+                continue;
+              if (event.targetEntityId >= 0 &&
+                  c->session->playerId() != event.targetEntityId)
+                continue;
+              if (event.targetEntityId < 0 && &c->session->world() != wp)
+                continue;
+              c->session->sendSystemComponent(event.component, event.overlay);
+              flushIfBurst(c);
+            }
+          };
       targetWorld.observers().fallingBlockLandObserver =
           [&, wp](int entityId, Pos pos, const BlockState &state) {
             assertMainThread("fallingBlockLandObserver");
@@ -2274,6 +2304,48 @@ int runServer(int argc, char **argv) {
         if (level && level->world)
           level->world->dataPacks() = serverDataPacks;
       }
+    }
+    commandContext.scoreboard = &world.scoreboard();
+    const auto installFunctionExecutor = [&](World &targetWorld) {
+      targetWorld.observers().functionExecutor =
+          [&](World &execWorld, std::string_view id, bool isTag) -> int {
+        command::Source src;
+        src.permissionLevel = 2;
+        src.silent = true;
+        src.world = &execWorld;
+        src.name = "Server";
+        if (isTag) {
+          std::string_view tagId = id.starts_with('#') ? id.substr(1) : id;
+          const auto *entries = execWorld.findFunctionTag(tagId);
+          if (!entries)
+            return 0;
+          int ran = 0;
+          for (const std::string &fnId : *entries) {
+            if (fnId.starts_with('#')) {
+              ran += execWorld.observers().functionExecutor(
+                  execWorld, fnId.substr(1), true);
+            } else if (const auto *cmds = execWorld.findFunction(fnId)) {
+              for (const std::string &cmd : *cmds)
+                ran += std::max(0, commands.run(cmd, src, commandContext));
+            }
+          }
+          return ran;
+        }
+        const auto *cmds = execWorld.findFunction(id);
+        if (!cmds)
+          return 0;
+        int ran = 0;
+        for (const std::string &cmd : *cmds)
+          ran += std::max(0, commands.run(cmd, src, commandContext));
+        return ran;
+      };
+    };
+    if (worldSet) {
+      for (const auto &level : worldSet->levels())
+        if (level && level->world)
+          installFunctionExecutor(*level->world);
+    } else {
+      installFunctionExecutor(world);
     }
     std::array<std::int64_t, 100> tickTimes{};
     std::int64_t aggregatedTickNanos = 0;

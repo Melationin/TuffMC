@@ -8,6 +8,7 @@
 #include "tuff/world/levelgen/biome_source.hpp"
 #include "tuff/world/levelgen/climate.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
+#include "tuff/commands/builtin_commands.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -548,6 +549,31 @@ void World::tick(bool runsNormally) {
       ++(*dayTime_);
     if (worldBorder_)
       worldBorder_->tick();
+    if (!scheduledFunctions.empty()) {
+      std::vector<ScheduledFunction> due;
+      std::erase_if(scheduledFunctions, [&](const ScheduledFunction &entry) {
+        if (entry.triggerTime <= time_) {
+          due.push_back(entry);
+          return true;
+        }
+        return false;
+      });
+      if (!due.empty()) {
+        std::sort(due.begin(), due.end(),
+                  [](const ScheduledFunction &a, const ScheduledFunction &b) {
+                    if (a.triggerTime != b.triggerTime)
+                      return a.triggerTime < b.triggerTime;
+                    return a.sequentialId < b.sequentialId;
+                  });
+        for (const ScheduledFunction &entry : due) {
+          if (observers_ && observers_->functionExecutor) {
+            observers_->functionExecutor(*this, entry.id, entry.isTag);
+          } else {
+            command::executeWorldFunction(*this, entry.id, entry.isTag);
+          }
+        }
+      }
+    }
     handlingTick_ = true;
     // ServerLevel.tick: blockTicks.tick(gameTime, 65536, this::tickBlock).
     // LevelTicks collects the due ticks first, then runs them; ticks scheduled

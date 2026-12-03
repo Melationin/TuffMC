@@ -474,19 +474,13 @@ int executeClear(Source &src, const std::vector<ServerPlayer *> &players,
     return 0;
   }
 
-  // TODO: ServerPlayer currently exposes EquipmentSlot items only (Session
-  // owns the full 41-slot Inventory outside tuff_core); extend once player
-  // inventory moves into tuff_core.
-  constexpr std::array<EquipmentSlot, 6> kPlayerSlots = {
-      EquipmentSlot::MainHand, EquipmentSlot::OffHand, EquipmentSlot::Feet,
-      EquipmentSlot::Legs,     EquipmentSlot::Chest,   EquipmentSlot::Head,
-  };
-
   int total = 0;
   for (ServerPlayer *player : players) {
     int remaining = maxCount;
-    for (EquipmentSlot slot : kPlayerSlots) {
-      const ItemStack &cur = player->getItemBySlot(slot);
+    for (int slot = 0; slot < 41; ++slot) {
+      if (maxCount > 0 && remaining == 0)
+        break;
+      const ItemStack &cur = player->getInventoryItem(slot);
       if (cur.empty())
         continue;
       if (predicate && !predicate->matches(cur))
@@ -498,17 +492,17 @@ int executeClear(Source &src, const std::vector<ServerPlayer *> &players,
       }
       if (remaining < 0) {
         total += cur.count;
-        player->setItemSlot(slot, ItemStack{});
+        player->setInventoryItem(slot, ItemStack{});
       } else if (remaining > 0) {
         const int take = std::min(cur.count, remaining);
         total += take;
         remaining -= take;
         if (take >= cur.count) {
-          player->setItemSlot(slot, ItemStack{});
+          player->setInventoryItem(slot, ItemStack{});
         } else {
           ItemStack updated = cur;
           updated.count -= take;
-          player->setItemSlot(slot, std::move(updated));
+          player->setInventoryItem(slot, std::move(updated));
         }
       }
     }
@@ -799,86 +793,96 @@ LiteralBuilder makeBlocksSubBranch(const Node &execRoot, const char *modeName,
 
 LiteralBuilder buildExecuteConditionals(const Node &execRoot,
                                         LiteralBuilder parent, bool expected) {
-  return std::move(parent)
-      .then(literal("block").then(
-          argument("pos", Node::ArgumentKind::BlockPos)
-              .then(makeConditional(
-                  execRoot, argument("block", Node::ArgumentKind::BlockPredicate),
-                  expected,
-                  [](const Context &ctx, const Source &src,
-                     const CommandContext &cc) -> bool {
-                    World *w = resolveWorld(ctx, src);
-                    if (!w)
-                      return false;
-                    const Pos pos = cc.getCoords("pos").resolveBlockPos(src);
-                    if (!w->isLoaded(pos))
-                      return false;
-                    return cc.getBlockPredicate("block").matches(*w, pos);
-                  }))))
-      .then(literal("blocks").then(
-          argument("start", Node::ArgumentKind::BlockPos)
-              .then(argument("end", Node::ArgumentKind::BlockPos)
-                        .then(argument("destination",
-                                       Node::ArgumentKind::BlockPos)
-                                  .then(makeBlocksSubBranch(execRoot, "all",
-                                                            expected, false))
-                                  .then(makeBlocksSubBranch(execRoot, "masked",
-                                                            expected, true))))))
-      .then(literal("entity").then(
-          argument("entities", Node::ArgumentKind::Entities)
-              .fork(execRoot,
-                    [expected](const Context &ctx, const Source &src,
-                               const CommandContext &cc)
-                        -> std::vector<Source> {
-                      const bool any =
-                          !cc.getSelector("entities").findEntities(ctx, src)
-                               .empty();
-                      if (any == expected)
-                        return {src};
-                      return {};
-                    })
-              .executes([expected](const Context &ctx, Source &src,
-                                   const CommandContext &cc) -> int {
-                const int count = static_cast<int>(
-                    cc.getSelector("entities").findEntities(ctx, src).size());
-                if (expected) {
-                  if (count > 0) {
-                    src.success("commands.execute.conditional.pass_count",
-                                {std::to_string(count)}, false);
-                    return count;
-                  }
-                  src.failure("commands.execute.conditional.fail");
-                  return 0;
-                }
-                if (count == 0) {
-                  src.success("commands.execute.conditional.pass", {}, false);
-                  return 1;
-                }
-                src.failure("commands.execute.conditional.fail_count",
-                            {std::to_string(count)});
-                return 0;
+  return addExecuteScoreAndDataConditionals(
+      execRoot,
+      std::move(parent)
+          .then(literal("block").then(
+              argument("pos", Node::ArgumentKind::BlockPos)
+                  .then(makeConditional(
+                      execRoot,
+                      argument("block", Node::ArgumentKind::BlockPredicate),
+                      expected,
+                      [](const Context &ctx, const Source &src,
+                         const CommandContext &cc) -> bool {
+                        World *w = resolveWorld(ctx, src);
+                        if (!w)
+                          return false;
+                        const Pos pos =
+                            cc.getCoords("pos").resolveBlockPos(src);
+                        if (!w->isLoaded(pos))
+                          return false;
+                        return cc.getBlockPredicate("block").matches(*w, pos);
+                      }))))
+          .then(literal("blocks").then(
+              argument("start", Node::ArgumentKind::BlockPos)
+                  .then(argument("end", Node::ArgumentKind::BlockPos)
+                            .then(argument("destination",
+                                           Node::ArgumentKind::BlockPos)
+                                      .then(makeBlocksSubBranch(
+                                          execRoot, "all", expected, false))
+                                      .then(makeBlocksSubBranch(
+                                          execRoot, "masked", expected,
+                                          true))))))
+          .then(literal("entity").then(
+              argument("entities", Node::ArgumentKind::Entities)
+                  .fork(execRoot,
+                        [expected](const Context &ctx, const Source &src,
+                                   const CommandContext &cc)
+                            -> std::vector<Source> {
+                          const bool any =
+                              !cc.getSelector("entities")
+                                   .findEntities(ctx, src)
+                                   .empty();
+                          if (any == expected)
+                            return {src};
+                          return {};
+                        })
+                  .executes([expected](const Context &ctx, Source &src,
+                                       const CommandContext &cc) -> int {
+                    const int count = static_cast<int>(
+                        cc.getSelector("entities")
+                            .findEntities(ctx, src)
+                            .size());
+                    if (expected) {
+                      if (count > 0) {
+                        src.success("commands.execute.conditional.pass_count",
+                                    {std::to_string(count)}, false);
+                        return count;
+                      }
+                      src.failure("commands.execute.conditional.fail");
+                      return 0;
+                    }
+                    if (count == 0) {
+                      src.success("commands.execute.conditional.pass", {},
+                                  false);
+                      return 1;
+                    }
+                    src.failure("commands.execute.conditional.fail_count",
+                                {std::to_string(count)});
+                    return 0;
+                  })))
+          .then(literal("dimension").then(makeConditional(
+              execRoot, argument("dimension", Node::ArgumentKind::Dimension),
+              expected,
+              [](const Context &ctx, const Source &src,
+                 const CommandContext &cc) -> bool {
+                World *targetWorld =
+                    findWorldByDimension(ctx, src, cc.getString("dimension"));
+                World *curWorld = resolveWorld(ctx, src);
+                return targetWorld != nullptr && curWorld != nullptr &&
+                       targetWorld == curWorld;
               })))
-      .then(literal("dimension").then(makeConditional(
-          execRoot, argument("dimension", Node::ArgumentKind::Dimension),
-          expected,
-          [](const Context &ctx, const Source &src,
-             const CommandContext &cc) -> bool {
-            World *targetWorld =
-                findWorldByDimension(ctx, src, cc.getString("dimension"));
-            World *curWorld = resolveWorld(ctx, src);
-            return targetWorld != nullptr && curWorld != nullptr &&
-                   targetWorld == curWorld;
-          })))
-      .then(literal("loaded").then(makeConditional(
-          execRoot, argument("pos", Node::ArgumentKind::BlockPos), expected,
-          [](const Context &ctx, const Source &src,
-             const CommandContext &cc) -> bool {
-            World *w = resolveWorld(ctx, src);
-            if (!w)
-              return false;
-            const Pos pos = cc.getCoords("pos").resolveBlockPos(src);
-            return w->isChunkLoaded(pos.x >> 4, pos.z >> 4);
-          })));
+          .then(literal("loaded").then(makeConditional(
+              execRoot, argument("pos", Node::ArgumentKind::BlockPos), expected,
+              [](const Context &ctx, const Source &src,
+                 const CommandContext &cc) -> bool {
+                World *w = resolveWorld(ctx, src);
+                if (!w)
+                  return false;
+                const Pos pos = cc.getCoords("pos").resolveBlockPos(src);
+                return w->isChunkLoaded(pos.x >> 4, pos.z >> 4);
+              }))),
+      expected);
 }
 
 } // namespace
@@ -1686,6 +1690,9 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
           .then(literal("run").redirect(dispatcher.root()))
           .then(buildExecuteConditionals(execRoot, literal("if"), true))
           .then(buildExecuteConditionals(execRoot, literal("unless"), false))
+          .then(literal("store")
+                    .then(buildExecuteStoreBranch(execRoot, true))
+                    .then(buildExecuteStoreBranch(execRoot, false)))
           .then(literal("as").then(
               argument("targets", Node::ArgumentKind::Entities)
                   .fork(execRoot,

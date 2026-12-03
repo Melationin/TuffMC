@@ -10,6 +10,7 @@
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/levelgen/value_providers.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -781,7 +782,8 @@ bool rotationMatches(const NumberRange &range, float rawDeg) noexcept {
   return min > max ? (rot >= min || rot <= max) : (rot >= min && rot <= max);
 }
 
-bool entityMatchesSelector(const EntitySelector &sel, const Entity &e,
+bool entityMatchesSelector(const EntitySelector &sel, const Context &ctx,
+                           const Source &src, const Entity &e,
                            const Vec3 &origin,
                            const std::optional<Aabb> &absAabb) {
   if (sel.aliveOnly && !e.isAlive())
@@ -810,6 +812,51 @@ bool entityMatchesSelector(const EntitySelector &sel, const Entity &e,
                                       : e.commandTags.contains(tf.value);
     if (has == tf.inverted)
       return false;
+  }
+  const Scoreboard *sb = ctx.scoreboard;
+  if (!sb && src.world)
+    sb = &src.world->scoreboard();
+  if (!sel.teamFilters.empty()) {
+    const PlayerTeam *team =
+        sb ? sb->getPlayersTeam(entityScoreboardName(e)) : nullptr;
+    const std::string actualTeam = team ? team->name : std::string{};
+    for (const auto &tf : sel.teamFilters) {
+      const bool eq = (actualTeam == tf.value);
+      if (eq == tf.inverted)
+        return false;
+    }
+  }
+  if (!sel.scoreFilters.empty()) {
+    if (!sb)
+      return false;
+    const std::string holder = entityScoreboardName(e);
+    for (const auto &sf : sel.scoreFilters) {
+      const Score *sc = sb->getPlayerScoreInfo(holder, sf.objective);
+      if (!sc || !sf.range.matches(static_cast<double>(sc->value)))
+        return false;
+    }
+  }
+  if (!sel.advancementFilters.empty()) {
+    const auto *sp = dynamic_cast<const ServerPlayer *>(&e);
+    if (!sp)
+      return false;
+    for (const auto &af : sel.advancementFilters) {
+      const auto advIt = sp->advancements.find(af.id);
+      if (af.done.has_value()) {
+        const bool isDone =
+            (advIt != sp->advancements.end() && advIt->second.done);
+        if (isDone != *af.done)
+          return false;
+      } else {
+        for (const auto &[crit, expected] : af.criteria) {
+          const bool hasCrit =
+              (advIt != sp->advancements.end() &&
+               advIt->second.obtainedCriteria.contains(crit));
+          if (hasCrit != expected)
+            return false;
+        }
+      }
+    }
   }
   for (const auto &gf : sel.gameModeFilters) {
     const auto *sp = dynamic_cast<const ServerPlayer *>(&e);
@@ -1455,6 +1502,8 @@ parseEntitySelector(StringReader &reader, bool singleOnly, bool playersOnly,
       reader.skipWhitespace();
       bool hasNameEquals = false;
       bool hasNameNotEquals = false;
+      bool hasTeamEquals = false;
+      bool hasTeamNotEquals = false;
       bool hasGamemodeEquals = false;
       bool hasGamemodeNotEquals = false;
       bool hasTypeEquals = false;
@@ -1715,6 +1764,132 @@ parseEntitySelector(StringReader &reader, bool singleOnly, bool playersOnly,
             return std::nullopt;
           }
           sel.nbtFilters.push_back({std::move(*nbtCompound), inv});
+        } else if (key == "team") {
+          if (hasTeamEquals) {
+            reader.setCursor(start);
+            reader.setError(err, "argument.entity.options.inapplicable",
+                            {"team"}, "Duplicate team option");
+            return std::nullopt;
+          }
+          const bool inv = shouldInvert();
+          if (hasTeamNotEquals && !inv) {
+            reader.setCursor(start);
+            reader.setError(err, "argument.entity.options.inapplicable",
+                            {"team"}, "Inapplicable team option");
+            return std::nullopt;
+          }
+          const std::string t = reader.readUnquotedString();
+          if (inv)
+            hasTeamNotEquals = true;
+          else
+            hasTeamEquals = true;
+          sel.teamFilters.push_back({t, inv});
+        } else if (key == "scores") {
+          if (!reader.canRead() || reader.peek() != '{') {
+            reader.setCursor(start);
+            return std::nullopt;
+          }
+          reader.skip();
+          reader.skipWhitespace();
+          while (reader.canRead() && reader.peek() != '}') {
+            const std::string obj = reader.readUnquotedString();
+            reader.skipWhitespace();
+            if (obj.empty() || !reader.canRead() || reader.peek() != '=') {
+              reader.setCursor(start);
+              return std::nullopt;
+            }
+            reader.skip();
+            reader.skipWhitespace();
+            auto range = parseIntRange(reader, err);
+            if (!range) {
+              reader.setCursor(start);
+              return std::nullopt;
+            }
+            sel.scoreFilters.push_back({obj, *range});
+            reader.skipWhitespace();
+            if (reader.canRead() && reader.peek() == ',') {
+              reader.skip();
+              reader.skipWhitespace();
+            } else {
+              break;
+            }
+          }
+          if (!reader.canRead() || reader.peek() != '}') {
+            reader.setCursor(start);
+            return std::nullopt;
+          }
+          reader.skip();
+        } else if (key == "advancements") {
+          if (!reader.canRead() || reader.peek() != '{') {
+            reader.setCursor(start);
+            return std::nullopt;
+          }
+          reader.skip();
+          reader.skipWhitespace();
+          while (reader.canRead() && reader.peek() != '}') {
+            auto id = reader.readIdentifier(err);
+            reader.skipWhitespace();
+            if (!id || !reader.canRead() || reader.peek() != '=') {
+              reader.setCursor(start);
+              return std::nullopt;
+            }
+            reader.skip();
+            reader.skipWhitespace();
+            EntitySelector::AdvancementFilter af;
+            af.id = std::move(*id);
+            if (reader.canRead() && reader.peek() == '{') {
+              reader.skip();
+              reader.skipWhitespace();
+              while (reader.canRead() && reader.peek() != '}') {
+                const std::string crit = reader.readUnquotedString();
+                reader.skipWhitespace();
+                if (crit.empty() || !reader.canRead() || reader.peek() != '=') {
+                  reader.setCursor(start);
+                  return std::nullopt;
+                }
+                reader.skip();
+                reader.skipWhitespace();
+                auto b = reader.readBoolean(err);
+                if (!b) {
+                  reader.setCursor(start);
+                  return std::nullopt;
+                }
+                af.criteria.emplace_back(crit, *b);
+                reader.skipWhitespace();
+                if (reader.canRead() && reader.peek() == ',') {
+                  reader.skip();
+                  reader.skipWhitespace();
+                } else {
+                  break;
+                }
+              }
+              if (!reader.canRead() || reader.peek() != '}') {
+                reader.setCursor(start);
+                return std::nullopt;
+              }
+              reader.skip();
+            } else {
+              auto b = reader.readBoolean(err);
+              if (!b) {
+                reader.setCursor(start);
+                return std::nullopt;
+              }
+              af.done = *b;
+            }
+            sel.advancementFilters.push_back(std::move(af));
+            reader.skipWhitespace();
+            if (reader.canRead() && reader.peek() == ',') {
+              reader.skip();
+              reader.skipWhitespace();
+            } else {
+              break;
+            }
+          }
+          if (!reader.canRead() || reader.peek() != '}') {
+            reader.setCursor(start);
+            return std::nullopt;
+          }
+          reader.skip();
         } else {
           reader.setCursor(start);
           reader.setError(err, "argument.entity.options.unknown", {key},
@@ -1823,7 +1998,7 @@ std::vector<Entity *> EntitySelector::findEntities(const Context &ctx,
 
   if (currentEntity) {
     if (src.entity &&
-        entityMatchesSelector(*this, *src.entity, origin, absAabb)) {
+        entityMatchesSelector(*this, ctx, src, *src.entity, origin, absAabb)) {
       result.push_back(src.entity);
     }
     return result;
@@ -1833,7 +2008,7 @@ std::vector<Entity *> EntitySelector::findEntities(const Context &ctx,
     for (const auto &ent : w->entities) {
       if (!ent || ent->isRemoved())
         continue;
-      if (entityMatchesSelector(*this, *ent, origin, absAabb))
+      if (entityMatchesSelector(*this, ctx, src, *ent, origin, absAabb))
         result.push_back(ent.get());
     }
   }
@@ -1925,7 +2100,7 @@ EntitySelector::findPlayers(const Context &ctx, const Source &src) const {
 
   if (currentEntity) {
     if (auto *sp = dynamic_cast<ServerPlayer *>(src.entity)) {
-      if (entityMatchesSelector(*this, *sp, origin, absAabb))
+      if (entityMatchesSelector(*this, ctx, src, *sp, origin, absAabb))
         result.push_back(sp);
     }
     return result;
@@ -1936,7 +2111,7 @@ EntitySelector::findPlayers(const Context &ctx, const Source &src) const {
       auto *sp = dynamic_cast<ServerPlayer *>(p);
       if (!sp || sp->isRemoved())
         continue;
-      if (entityMatchesSelector(*this, *sp, origin, absAabb))
+      if (entityMatchesSelector(*this, ctx, src, *sp, origin, absAabb))
         result.push_back(sp);
     }
   }
@@ -2961,6 +3136,1260 @@ std::optional<int> parseTimeDuration(StringReader &reader, int minTicks,
     return std::nullopt;
   }
   return ticks;
+}
+
+namespace {
+
+bool nbtEqualExact(const nbt::Tag &a, const nbt::Tag &b) {
+  if (a.type() != b.type())
+    return false;
+  switch (a.type()) {
+  case 0:
+    return true;
+  case 1:
+  case 2:
+  case 3:
+  case 4:
+    return a.asNumber() == b.asNumber();
+  case 5:
+  case 6:
+    return a.asReal() == b.asReal();
+  case 7:
+    return a.asBytes() == b.asBytes();
+  case 8:
+    return a.asString() == b.asString();
+  case 9: {
+    const auto &la = a.asList();
+    const auto &lb = b.asList();
+    if (la.size() != lb.size())
+      return false;
+    for (std::size_t i = 0; i < la.size(); ++i) {
+      if (!nbtEqualExact(la[i], lb[i]))
+        return false;
+    }
+    return true;
+  }
+  case 10: {
+    const auto &ca = a.asCompound();
+    const auto &cb = b.asCompound();
+    if (ca.size() != cb.size())
+      return false;
+    for (const auto &[k, va] : ca) {
+      const nbt::Tag *vb = cb.get(k);
+      if (!vb || !nbtEqualExact(va, *vb))
+        return false;
+    }
+    return true;
+  }
+  case 11:
+    return a.asInts() == b.asInts();
+  case 12:
+    return a.asLongs() == b.asLongs();
+  default:
+    return false;
+  }
+}
+
+void setListElementSafe(nbt::Tag &listTag, std::size_t idx, nbt::Tag elem) {
+  auto &vec = listTag.asList();
+  if (listTag.listElementType() == 0) {
+    listTag.setListElementType(elem.type());
+  } else if (listTag.listElementType() != elem.type()) {
+    for (nbt::Tag &existing : vec) {
+      if (!existing.isCompound()) {
+        nbt::Tag box = nbt::Tag::makeCompound();
+        box.put("", std::move(existing));
+        existing = std::move(box);
+      }
+    }
+    listTag.setListElementType(10);
+    if (!elem.isCompound()) {
+      nbt::Tag box = nbt::Tag::makeCompound();
+      box.put("", std::move(elem));
+      elem = std::move(box);
+    }
+  }
+  vec[idx] = std::move(elem);
+}
+
+void insertListElementsSafe(nbt::Tag &listTag, std::size_t pos,
+                            const std::vector<nbt::Tag> &values) {
+  auto &vec = listTag.asList();
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    nbt::Tag elem = values[i];
+    if (vec.empty() && listTag.listElementType() == 0) {
+      listTag.setListElementType(elem.type());
+    } else if (listTag.listElementType() != elem.type()) {
+      for (nbt::Tag &existing : vec) {
+        if (!existing.isCompound()) {
+          nbt::Tag box = nbt::Tag::makeCompound();
+          box.put("", std::move(existing));
+          existing = std::move(box);
+        }
+      }
+      listTag.setListElementType(10);
+      if (!elem.isCompound()) {
+        nbt::Tag box = nbt::Tag::makeCompound();
+        box.put("", std::move(elem));
+        elem = std::move(box);
+      }
+    }
+    vec.insert(vec.begin() + static_cast<std::ptrdiff_t>(pos + i),
+               std::move(elem));
+  }
+}
+
+nbt::Tag makeDefaultContainerForNextSegment(const NbtPath::Segment &nextSeg,
+                                          const nbt::Tag &leafProto) {
+  switch (nextSeg.kind) {
+  case NbtPath::Segment::Kind::AllElements:
+  case NbtPath::Segment::Kind::IndexedElement:
+  case NbtPath::Segment::Kind::MatchElement:
+    return nbt::Tag::makeList(0, {});
+  case NbtPath::Segment::Kind::MatchRootObject:
+    return nextSeg.pattern;
+  default:
+    return leafProto.isEnd() ? nbt::Tag::makeCompound() : leafProto;
+  }
+}
+
+bool isValidNbtPathUnquotedChar(char c) noexcept {
+  return c != ' ' && c != '.' && c != '[' && c != ']' && c != '{' && c != '}' &&
+         c != '"' && c != '\'' && c != '\\';
+}
+
+std::string quoteSnbtString(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 2);
+  out.push_back('"');
+  for (char c : s) {
+    if (c == '"' || c == '\\')
+      out.push_back('\\');
+    out.push_back(c);
+  }
+  out.push_back('"');
+  return out;
+}
+
+bool isListLikeSegment(const NbtPath::Segment &seg) noexcept {
+  return seg.kind == NbtPath::Segment::Kind::AllElements ||
+         seg.kind == NbtPath::Segment::Kind::IndexedElement ||
+         seg.kind == NbtPath::Segment::Kind::MatchElement;
+}
+
+void formatDoubleCompact(std::string &out, double v) {
+  char buf[64]{};
+  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+  if (ec == std::errc()) {
+    out.append(buf, ptr);
+  } else {
+    out += std::to_string(v);
+  }
+}
+
+} // namespace
+
+std::vector<const nbt::Tag *> NbtPath::get(const nbt::Tag &root) const {
+  std::vector<const nbt::Tag *> current{&root};
+  for (const Segment &seg : segments) {
+    std::vector<const nbt::Tag *> next;
+    for (const nbt::Tag *tag : current) {
+      if (!tag)
+        continue;
+      switch (seg.kind) {
+      case Segment::Kind::MatchRootObject:
+        if (compareNbt(seg.pattern, *tag, true))
+          next.push_back(tag);
+        break;
+      case Segment::Kind::CompoundChild:
+        if (tag->isCompound()) {
+          if (const nbt::Tag *child = tag->get(seg.name))
+            next.push_back(child);
+        }
+        break;
+      case Segment::Kind::MatchObject:
+        if (tag->isCompound()) {
+          if (const nbt::Tag *child = tag->get(seg.name);
+              child && compareNbt(seg.pattern, *child, true)) {
+            next.push_back(child);
+          }
+        }
+        break;
+      case Segment::Kind::AllElements:
+        if (tag->isList()) {
+          for (const nbt::Tag &elem : tag->asList())
+            next.push_back(&elem);
+        }
+        break;
+      case Segment::Kind::IndexedElement:
+        if (tag->isList()) {
+          const auto &vec = tag->asList();
+          const int sz = static_cast<int>(vec.size());
+          const int idx = seg.index < 0 ? sz + seg.index : seg.index;
+          if (idx >= 0 && idx < sz)
+            next.push_back(&vec[static_cast<std::size_t>(idx)]);
+        }
+        break;
+      case Segment::Kind::MatchElement:
+        if (tag->isList()) {
+          for (const nbt::Tag &elem : tag->asList()) {
+            if (compareNbt(seg.pattern, elem, true))
+              next.push_back(&elem);
+          }
+        }
+        break;
+      }
+    }
+    current = std::move(next);
+    if (current.empty())
+      break;
+  }
+  return current;
+}
+
+std::vector<nbt::Tag> NbtPath::evaluate(const nbt::Tag &root) const {
+  std::vector<nbt::Tag> current{root};
+  for (const Segment &seg : segments) {
+    std::vector<nbt::Tag> next;
+    for (const nbt::Tag &tag : current) {
+      switch (seg.kind) {
+      case Segment::Kind::MatchRootObject:
+        if (compareNbt(seg.pattern, tag, true))
+          next.push_back(tag);
+        break;
+      case Segment::Kind::CompoundChild:
+        if (tag.isCompound()) {
+          if (const nbt::Tag *child = tag.get(seg.name))
+            next.push_back(*child);
+        }
+        break;
+      case Segment::Kind::MatchObject:
+        if (tag.isCompound()) {
+          if (const nbt::Tag *child = tag.get(seg.name);
+              child && compareNbt(seg.pattern, *child, true)) {
+            next.push_back(*child);
+          }
+        }
+        break;
+      case Segment::Kind::AllElements:
+        if (tag.isList()) {
+          for (const nbt::Tag &elem : tag.asList())
+            next.push_back(elem);
+        } else if (tag.isByteArray()) {
+          for (std::int8_t v : tag.asBytes())
+            next.push_back(nbt::Tag::makeByte(v));
+        } else if (tag.isIntArray()) {
+          for (std::int32_t v : tag.asInts())
+            next.push_back(nbt::Tag::makeInt(v));
+        } else if (tag.isLongArray()) {
+          for (std::int64_t v : tag.asLongs())
+            next.push_back(nbt::Tag::makeLong(v));
+        }
+        break;
+      case Segment::Kind::IndexedElement:
+        if (tag.isList()) {
+          const auto &vec = tag.asList();
+          const int sz = static_cast<int>(vec.size());
+          const int idx = seg.index < 0 ? sz + seg.index : seg.index;
+          if (idx >= 0 && idx < sz)
+            next.push_back(vec[static_cast<std::size_t>(idx)]);
+        } else if (tag.isByteArray()) {
+          const auto &vec = tag.asBytes();
+          const int sz = static_cast<int>(vec.size());
+          const int idx = seg.index < 0 ? sz + seg.index : seg.index;
+          if (idx >= 0 && idx < sz)
+            next.push_back(
+                nbt::Tag::makeByte(vec[static_cast<std::size_t>(idx)]));
+        } else if (tag.isIntArray()) {
+          const auto &vec = tag.asInts();
+          const int sz = static_cast<int>(vec.size());
+          const int idx = seg.index < 0 ? sz + seg.index : seg.index;
+          if (idx >= 0 && idx < sz)
+            next.push_back(
+                nbt::Tag::makeInt(vec[static_cast<std::size_t>(idx)]));
+        } else if (tag.isLongArray()) {
+          const auto &vec = tag.asLongs();
+          const int sz = static_cast<int>(vec.size());
+          const int idx = seg.index < 0 ? sz + seg.index : seg.index;
+          if (idx >= 0 && idx < sz)
+            next.push_back(
+                nbt::Tag::makeLong(vec[static_cast<std::size_t>(idx)]));
+        }
+        break;
+      case Segment::Kind::MatchElement:
+        if (tag.isList()) {
+          for (const nbt::Tag &elem : tag.asList()) {
+            if (compareNbt(seg.pattern, elem, true))
+              next.push_back(elem);
+          }
+        }
+        break;
+      }
+    }
+    current = std::move(next);
+    if (current.empty())
+      break;
+  }
+  return current;
+}
+
+std::vector<nbt::Tag *> NbtPath::getMutable(nbt::Tag &root) const {
+  std::vector<nbt::Tag *> current{&root};
+  for (const Segment &seg : segments) {
+    std::vector<nbt::Tag *> next;
+    for (nbt::Tag *tag : current) {
+      if (!tag)
+        continue;
+      switch (seg.kind) {
+      case Segment::Kind::MatchRootObject:
+        if (compareNbt(seg.pattern, *tag, true))
+          next.push_back(tag);
+        break;
+      case Segment::Kind::CompoundChild:
+        if (tag->isCompound()) {
+          if (nbt::Tag *child = tag->get(seg.name))
+            next.push_back(child);
+        }
+        break;
+      case Segment::Kind::MatchObject:
+        if (tag->isCompound()) {
+          if (nbt::Tag *child = tag->get(seg.name);
+              child && compareNbt(seg.pattern, *child, true)) {
+            next.push_back(child);
+          }
+        }
+        break;
+      case Segment::Kind::AllElements:
+        if (tag->isList()) {
+          for (nbt::Tag &elem : tag->asList())
+            next.push_back(&elem);
+        }
+        break;
+      case Segment::Kind::IndexedElement:
+        if (tag->isList()) {
+          auto &vec = tag->asList();
+          const int sz = static_cast<int>(vec.size());
+          const int idx = seg.index < 0 ? sz + seg.index : seg.index;
+          if (idx >= 0 && idx < sz)
+            next.push_back(&vec[static_cast<std::size_t>(idx)]);
+        }
+        break;
+      case Segment::Kind::MatchElement:
+        if (tag->isList()) {
+          for (nbt::Tag &elem : tag->asList()) {
+            if (compareNbt(seg.pattern, elem, true))
+              next.push_back(&elem);
+          }
+        }
+        break;
+      }
+    }
+    current = std::move(next);
+    if (current.empty())
+      break;
+  }
+  return current;
+}
+
+std::vector<nbt::Tag *> NbtPath::getOrCreate(nbt::Tag &root,
+                                             const nbt::Tag &defaultLeaf) const {
+  std::vector<nbt::Tag *> current{&root};
+  for (std::size_t i = 0; i < segments.size(); ++i) {
+    const Segment &seg = segments[i];
+    const nbt::Tag proto =
+        (i + 1 < segments.size())
+            ? makeDefaultContainerForNextSegment(segments[i + 1], nbt::Tag{})
+            : defaultLeaf;
+    std::vector<nbt::Tag *> next;
+    for (nbt::Tag *tag : current) {
+      if (!tag)
+        continue;
+      switch (seg.kind) {
+      case Segment::Kind::MatchRootObject:
+        if (compareNbt(seg.pattern, *tag, true))
+          next.push_back(tag);
+        break;
+      case Segment::Kind::CompoundChild:
+        if (tag->isCompound()) {
+          nbt::Tag *child = tag->get(seg.name);
+          if (!child)
+            child = &tag->put(seg.name, proto);
+          next.push_back(child);
+        }
+        break;
+      case Segment::Kind::MatchObject:
+        if (tag->isCompound()) {
+          nbt::Tag *child = tag->get(seg.name);
+          if (!child) {
+            nbt::Tag created = seg.pattern;
+            child = &tag->put(seg.name, std::move(created));
+            next.push_back(child);
+          } else if (compareNbt(seg.pattern, *child, true)) {
+            next.push_back(child);
+          }
+        }
+        break;
+      case Segment::Kind::AllElements:
+        if (tag->isList()) {
+          for (nbt::Tag &elem : tag->asList())
+            next.push_back(&elem);
+        }
+        break;
+      case Segment::Kind::IndexedElement:
+        if (tag->isList()) {
+          auto &vec = tag->asList();
+          const int sz = static_cast<int>(vec.size());
+          const int idx = seg.index < 0 ? sz + seg.index : seg.index;
+          if (idx >= 0 && idx < sz)
+            next.push_back(&vec[static_cast<std::size_t>(idx)]);
+        }
+        break;
+      case Segment::Kind::MatchElement:
+        if (tag->isList()) {
+          auto &vec = tag->asList();
+          bool anyMatched = false;
+          for (nbt::Tag &elem : vec) {
+            if (compareNbt(seg.pattern, elem, true)) {
+              next.push_back(&elem);
+              anyMatched = true;
+            }
+          }
+          if (!anyMatched) {
+            insertListElementsSafe(*tag, vec.size(), {seg.pattern});
+            next.push_back(&tag->asList().back());
+          }
+        }
+        break;
+      }
+    }
+    current = std::move(next);
+    if (current.empty())
+      break;
+  }
+  return current;
+}
+
+int NbtPath::set(nbt::Tag &root, const nbt::Tag &value) const {
+  if (segments.empty())
+    return 0;
+  std::vector<nbt::Tag *> parents{&root};
+  for (std::size_t i = 0; i + 1 < segments.size(); ++i) {
+    const Segment &seg = segments[i];
+    const nbt::Tag nextProto =
+        isListLikeSegment(segments[i + 1]) ? nbt::Tag::makeList(0, {})
+                                           : nbt::Tag::makeCompound();
+    std::vector<nbt::Tag *> next;
+    for (nbt::Tag *tag : parents) {
+      if (!tag)
+        continue;
+      switch (seg.kind) {
+      case Segment::Kind::MatchRootObject:
+        if (compareNbt(seg.pattern, *tag, true))
+          next.push_back(tag);
+        break;
+      case Segment::Kind::CompoundChild:
+        if (tag->isCompound()) {
+          nbt::Tag *child = tag->get(seg.name);
+          if (!child)
+            child = &tag->put(seg.name, nextProto);
+          next.push_back(child);
+        }
+        break;
+      case Segment::Kind::MatchObject:
+        if (tag->isCompound()) {
+          nbt::Tag *child = tag->get(seg.name);
+          if (!child) {
+            nbt::Tag created = seg.pattern;
+            child = &tag->put(seg.name, std::move(created));
+            next.push_back(child);
+          } else if (compareNbt(seg.pattern, *child, true)) {
+            next.push_back(child);
+          }
+        }
+        break;
+      case Segment::Kind::AllElements:
+        if (tag->isList()) {
+          for (nbt::Tag &elem : tag->asList())
+            next.push_back(&elem);
+        }
+        break;
+      case Segment::Kind::IndexedElement:
+        if (tag->isList()) {
+          auto &vec = tag->asList();
+          const int sz = static_cast<int>(vec.size());
+          const int idx = seg.index < 0 ? sz + seg.index : seg.index;
+          if (idx >= 0 && idx < sz)
+            next.push_back(&vec[static_cast<std::size_t>(idx)]);
+        }
+        break;
+      case Segment::Kind::MatchElement:
+        if (tag->isList()) {
+          auto &vec = tag->asList();
+          bool matched = false;
+          for (nbt::Tag &elem : vec) {
+            if (compareNbt(seg.pattern, elem, true)) {
+              next.push_back(&elem);
+              matched = true;
+            }
+          }
+          if (!matched) {
+            insertListElementsSafe(*tag, vec.size(), {seg.pattern});
+            next.push_back(&tag->asList().back());
+          }
+        }
+        break;
+      }
+    }
+    parents = std::move(next);
+    if (parents.empty())
+      return 0;
+  }
+
+  const Segment &last = segments.back();
+  int changed = 0;
+  for (nbt::Tag *parent : parents) {
+    if (!parent)
+      continue;
+    switch (last.kind) {
+    case Segment::Kind::MatchRootObject:
+      if (compareNbt(last.pattern, *parent, true) && value.isCompound() &&
+          !nbtEqualExact(*parent, value)) {
+        *parent = value;
+        ++changed;
+      }
+      break;
+    case Segment::Kind::CompoundChild:
+      if (parent->isCompound()) {
+        const nbt::Tag *prev = parent->get(last.name);
+        if (!prev || !nbtEqualExact(*prev, value)) {
+          parent->put(last.name, value);
+          ++changed;
+        }
+      }
+      break;
+    case Segment::Kind::MatchObject:
+      if (parent->isCompound()) {
+        const nbt::Tag *prev = parent->get(last.name);
+        if (prev && compareNbt(last.pattern, *prev, true) &&
+            !nbtEqualExact(*prev, value)) {
+          parent->put(last.name, value);
+          ++changed;
+        }
+      }
+      break;
+    case Segment::Kind::AllElements:
+      if (parent->isList()) {
+        auto &vec = parent->asList();
+        for (std::size_t i = 0; i < vec.size(); ++i) {
+          if (!nbtEqualExact(vec[i], value)) {
+            setListElementSafe(*parent, i, value);
+            ++changed;
+          }
+        }
+      } else if (parent->isByteArray() && value.isNumeric()) {
+        const auto v = static_cast<std::int8_t>(value.asNumber());
+        for (auto &b : parent->asBytes()) {
+          if (b != v) {
+            b = v;
+            ++changed;
+          }
+        }
+      } else if (parent->isIntArray() && value.isNumeric()) {
+        const auto v = static_cast<std::int32_t>(value.asNumber());
+        for (auto &x : parent->asInts()) {
+          if (x != v) {
+            x = v;
+            ++changed;
+          }
+        }
+      } else if (parent->isLongArray() && value.isNumeric()) {
+        const std::int64_t v = value.asNumber();
+        for (auto &x : parent->asLongs()) {
+          if (x != v) {
+            x = v;
+            ++changed;
+          }
+        }
+      }
+      break;
+    case Segment::Kind::IndexedElement:
+      if (parent->isList()) {
+        auto &vec = parent->asList();
+        const int sz = static_cast<int>(vec.size());
+        const int idx = last.index < 0 ? sz + last.index : last.index;
+        if (idx >= 0 && idx < sz &&
+            !nbtEqualExact(vec[static_cast<std::size_t>(idx)], value)) {
+          setListElementSafe(*parent, static_cast<std::size_t>(idx), value);
+          ++changed;
+        }
+      } else if (parent->isByteArray() && value.isNumeric()) {
+        auto &vec = parent->asBytes();
+        const int sz = static_cast<int>(vec.size());
+        const int idx = last.index < 0 ? sz + last.index : last.index;
+        const auto v = static_cast<std::int8_t>(value.asNumber());
+        if (idx >= 0 && idx < sz && vec[static_cast<std::size_t>(idx)] != v) {
+          vec[static_cast<std::size_t>(idx)] = v;
+          ++changed;
+        }
+      } else if (parent->isIntArray() && value.isNumeric()) {
+        auto &vec = parent->asInts();
+        const int sz = static_cast<int>(vec.size());
+        const int idx = last.index < 0 ? sz + last.index : last.index;
+        const auto v = static_cast<std::int32_t>(value.asNumber());
+        if (idx >= 0 && idx < sz && vec[static_cast<std::size_t>(idx)] != v) {
+          vec[static_cast<std::size_t>(idx)] = v;
+          ++changed;
+        }
+      } else if (parent->isLongArray() && value.isNumeric()) {
+        auto &vec = parent->asLongs();
+        const int sz = static_cast<int>(vec.size());
+        const int idx = last.index < 0 ? sz + last.index : last.index;
+        const std::int64_t v = value.asNumber();
+        if (idx >= 0 && idx < sz && vec[static_cast<std::size_t>(idx)] != v) {
+          vec[static_cast<std::size_t>(idx)] = v;
+          ++changed;
+        }
+      }
+      break;
+    case Segment::Kind::MatchElement:
+      if (parent->isList()) {
+        auto &vec = parent->asList();
+        for (std::size_t i = 0; i < vec.size(); ++i) {
+          if (compareNbt(last.pattern, vec[i], true) &&
+              !nbtEqualExact(vec[i], value)) {
+            setListElementSafe(*parent, i, value);
+            ++changed;
+          }
+        }
+      }
+      break;
+    }
+  }
+  return changed;
+}
+
+int NbtPath::insert(int index, nbt::Tag &root,
+                    const std::vector<nbt::Tag> &values) const {
+  if (segments.empty() || values.empty())
+    return 0;
+  std::vector<nbt::Tag *> targets = getOrCreate(root, nbt::Tag::makeList(0, {}));
+  int changed = 0;
+  for (nbt::Tag *target : targets) {
+    if (!target)
+      continue;
+    if (target->isList()) {
+      const int sz = static_cast<int>(target->asList().size());
+      int pos = index < 0 ? (sz + index + 1) : index;
+      pos = std::clamp(pos, 0, sz);
+      insertListElementsSafe(*target, static_cast<std::size_t>(pos), values);
+      changed += static_cast<int>(values.size());
+    } else if (target->isByteArray()) {
+      auto &vec = target->asBytes();
+      const int sz = static_cast<int>(vec.size());
+      int pos = std::clamp(index < 0 ? (sz + index + 1) : index, 0, sz);
+      for (std::size_t i = 0; i < values.size(); ++i) {
+        if (!values[i].isNumeric())
+          continue;
+        vec.insert(vec.begin() + pos,
+                   static_cast<std::int8_t>(values[i].asNumber()));
+        ++pos;
+        ++changed;
+      }
+    } else if (target->isIntArray()) {
+      auto &vec = target->asInts();
+      const int sz = static_cast<int>(vec.size());
+      int pos = std::clamp(index < 0 ? (sz + index + 1) : index, 0, sz);
+      for (std::size_t i = 0; i < values.size(); ++i) {
+        if (!values[i].isNumeric())
+          continue;
+        vec.insert(vec.begin() + pos,
+                   static_cast<std::int32_t>(values[i].asNumber()));
+        ++pos;
+        ++changed;
+      }
+    } else if (target->isLongArray()) {
+      auto &vec = target->asLongs();
+      const int sz = static_cast<int>(vec.size());
+      int pos = std::clamp(index < 0 ? (sz + index + 1) : index, 0, sz);
+      for (std::size_t i = 0; i < values.size(); ++i) {
+        if (!values[i].isNumeric())
+          continue;
+        vec.insert(vec.begin() + pos, values[i].asNumber());
+        ++pos;
+        ++changed;
+      }
+    }
+  }
+  return changed;
+}
+
+int NbtPath::remove(nbt::Tag &root) const {
+  if (segments.empty())
+    return 0;
+  std::vector<nbt::Tag *> parents{&root};
+  for (std::size_t i = 0; i + 1 < segments.size(); ++i) {
+    const Segment &seg = segments[i];
+    std::vector<nbt::Tag *> next;
+    for (nbt::Tag *tag : parents) {
+      if (!tag)
+        continue;
+      switch (seg.kind) {
+      case Segment::Kind::MatchRootObject:
+        if (compareNbt(seg.pattern, *tag, true))
+          next.push_back(tag);
+        break;
+      case Segment::Kind::CompoundChild:
+        if (tag->isCompound()) {
+          if (nbt::Tag *child = tag->get(seg.name))
+            next.push_back(child);
+        }
+        break;
+      case Segment::Kind::MatchObject:
+        if (tag->isCompound()) {
+          if (nbt::Tag *child = tag->get(seg.name);
+              child && compareNbt(seg.pattern, *child, true)) {
+            next.push_back(child);
+          }
+        }
+        break;
+      case Segment::Kind::AllElements:
+        if (tag->isList()) {
+          for (nbt::Tag &elem : tag->asList())
+            next.push_back(&elem);
+        }
+        break;
+      case Segment::Kind::IndexedElement:
+        if (tag->isList()) {
+          auto &vec = tag->asList();
+          const int sz = static_cast<int>(vec.size());
+          const int idx = seg.index < 0 ? sz + seg.index : seg.index;
+          if (idx >= 0 && idx < sz)
+            next.push_back(&vec[static_cast<std::size_t>(idx)]);
+        }
+        break;
+      case Segment::Kind::MatchElement:
+        if (tag->isList()) {
+          for (nbt::Tag &elem : tag->asList()) {
+            if (compareNbt(seg.pattern, elem, true))
+              next.push_back(&elem);
+          }
+        }
+        break;
+      }
+    }
+    parents = std::move(next);
+    if (parents.empty())
+      return 0;
+  }
+
+  const Segment &last = segments.back();
+  int removed = 0;
+  for (nbt::Tag *parent : parents) {
+    if (!parent)
+      continue;
+    switch (last.kind) {
+    case Segment::Kind::MatchRootObject:
+      break;
+    case Segment::Kind::CompoundChild:
+      if (parent->isCompound() && parent->erase(last.name))
+        ++removed;
+      break;
+    case Segment::Kind::MatchObject:
+      if (parent->isCompound()) {
+        if (const nbt::Tag *child = parent->get(last.name);
+            child && compareNbt(last.pattern, *child, true)) {
+          if (parent->erase(last.name))
+            ++removed;
+        }
+      }
+      break;
+    case Segment::Kind::AllElements:
+      if (parent->isList()) {
+        removed += static_cast<int>(parent->asList().size());
+        parent->asList().clear();
+      } else if (parent->isByteArray()) {
+        removed += static_cast<int>(parent->asBytes().size());
+        parent->asBytes().clear();
+      } else if (parent->isIntArray()) {
+        removed += static_cast<int>(parent->asInts().size());
+        parent->asInts().clear();
+      } else if (parent->isLongArray()) {
+        removed += static_cast<int>(parent->asLongs().size());
+        parent->asLongs().clear();
+      }
+      break;
+    case Segment::Kind::IndexedElement:
+      if (parent->isList()) {
+        auto &vec = parent->asList();
+        const int sz = static_cast<int>(vec.size());
+        const int idx = last.index < 0 ? sz + last.index : last.index;
+        if (idx >= 0 && idx < sz) {
+          vec.erase(vec.begin() + idx);
+          ++removed;
+        }
+      } else if (parent->isByteArray()) {
+        auto &vec = parent->asBytes();
+        const int sz = static_cast<int>(vec.size());
+        const int idx = last.index < 0 ? sz + last.index : last.index;
+        if (idx >= 0 && idx < sz) {
+          vec.erase(vec.begin() + idx);
+          ++removed;
+        }
+      } else if (parent->isIntArray()) {
+        auto &vec = parent->asInts();
+        const int sz = static_cast<int>(vec.size());
+        const int idx = last.index < 0 ? sz + last.index : last.index;
+        if (idx >= 0 && idx < sz) {
+          vec.erase(vec.begin() + idx);
+          ++removed;
+        }
+      } else if (parent->isLongArray()) {
+        auto &vec = parent->asLongs();
+        const int sz = static_cast<int>(vec.size());
+        const int idx = last.index < 0 ? sz + last.index : last.index;
+        if (idx >= 0 && idx < sz) {
+          vec.erase(vec.begin() + idx);
+          ++removed;
+        }
+      }
+      break;
+    case Segment::Kind::MatchElement:
+      if (parent->isList()) {
+        auto &vec = parent->asList();
+        const auto before = vec.size();
+        std::erase_if(vec, [&](const nbt::Tag &elem) {
+          return compareNbt(last.pattern, elem, true);
+        });
+        removed += static_cast<int>(before - vec.size());
+      }
+      break;
+    }
+  }
+  return removed;
+}
+
+int NbtPath::countMatching(const nbt::Tag &root) const {
+  return static_cast<int>(evaluate(root).size());
+}
+
+std::optional<NbtPath> parseNbtPath(StringReader &reader,
+                                    CommandSyntaxError *err) {
+  const std::size_t start = reader.cursor();
+  if (!reader.canRead()) {
+    reader.setError(err, "argument.nbtpath.invalid", {}, "Expected NBT path");
+    return std::nullopt;
+  }
+
+  NbtPath path;
+  bool first = true;
+  while (reader.canRead() && reader.peek() != ' ') {
+    const char c = reader.peek();
+    if (c == '[' && !first) {
+      reader.skip();
+      if (!reader.canRead()) {
+        reader.setCursor(start);
+        reader.setError(err, "argument.nbtpath.invalid", {}, "Unterminated [");
+        return std::nullopt;
+      }
+      if (reader.peek() == ']') {
+        reader.skip();
+        NbtPath::Segment seg;
+        seg.kind = NbtPath::Segment::Kind::AllElements;
+        path.segments.push_back(std::move(seg));
+      } else if (reader.peek() == '{') {
+        auto pat = parseSnbtCompound(reader, err);
+        if (!pat || !reader.canRead() || reader.peek() != ']') {
+          reader.setCursor(start);
+          return std::nullopt;
+        }
+        reader.skip();
+        NbtPath::Segment seg;
+        seg.kind = NbtPath::Segment::Kind::MatchElement;
+        seg.pattern = std::move(*pat);
+        path.segments.push_back(std::move(seg));
+      } else {
+        auto idx = reader.readInt(err);
+        if (!idx || !reader.canRead() || reader.peek() != ']') {
+          reader.setCursor(start);
+          return std::nullopt;
+        }
+        reader.skip();
+        NbtPath::Segment seg;
+        seg.kind = NbtPath::Segment::Kind::IndexedElement;
+        seg.index = *idx;
+        path.segments.push_back(std::move(seg));
+      }
+    } else if (c == '{') {
+      if (!first) {
+        reader.setCursor(start);
+        reader.setError(err, "argument.nbtpath.invalid", {},
+                        "Unexpected '{' in NBT path");
+        return std::nullopt;
+      }
+      auto pat = parseSnbtCompound(reader, err);
+      if (!pat) {
+        reader.setCursor(start);
+        return std::nullopt;
+      }
+      NbtPath::Segment seg;
+      seg.kind = NbtPath::Segment::Kind::MatchRootObject;
+      seg.pattern = std::move(*pat);
+      path.segments.push_back(std::move(seg));
+    } else {
+      std::string name;
+      if (c == '"' || c == '\'') {
+        auto q = reader.readQuotedString(err);
+        if (!q) {
+          reader.setCursor(start);
+          return std::nullopt;
+        }
+        name = std::move(*q);
+      } else {
+        const std::size_t keyStart = reader.cursor();
+        while (reader.canRead() && isValidNbtPathUnquotedChar(reader.peek()))
+          reader.skip();
+        name = std::string(
+            reader.string().substr(keyStart, reader.cursor() - keyStart));
+        if (name.empty()) {
+          reader.setCursor(start);
+          reader.setError(err, "argument.nbtpath.invalid", {},
+                          "Expected NBT key");
+          return std::nullopt;
+        }
+      }
+      NbtPath::Segment seg;
+      seg.name = std::move(name);
+      if (reader.canRead() && reader.peek() == '{') {
+        auto pat = parseSnbtCompound(reader, err);
+        if (!pat) {
+          reader.setCursor(start);
+          return std::nullopt;
+        }
+        seg.kind = NbtPath::Segment::Kind::MatchObject;
+        seg.pattern = std::move(*pat);
+      } else {
+        seg.kind = NbtPath::Segment::Kind::CompoundChild;
+      }
+      path.segments.push_back(std::move(seg));
+    }
+
+    first = false;
+    if (reader.canRead() && reader.peek() == '.') {
+      reader.skip();
+      if (!reader.canRead() || reader.peek() == ' ') {
+        reader.setCursor(start);
+        reader.setError(err, "argument.nbtpath.invalid", {},
+                        "Trailing '.' in NBT path");
+        return std::nullopt;
+      }
+    } else if (reader.canRead() && reader.peek() != '[' &&
+               reader.peek() != ' ') {
+      reader.setCursor(start);
+      reader.setError(err, "argument.nbtpath.invalid", {}, "Invalid NBT path");
+      return std::nullopt;
+    }
+  }
+
+  if (path.segments.empty()) {
+    reader.setCursor(start);
+    return std::nullopt;
+  }
+  path.raw = std::string(reader.string().substr(start, reader.cursor() - start));
+  return path;
+}
+
+std::string stringifyNbt(const nbt::Tag &tag) {
+  std::string out;
+  switch (tag.type()) {
+  case 0:
+    return "null";
+  case 1:
+    return std::to_string(tag.asNumber()) + "b";
+  case 2:
+    return std::to_string(tag.asNumber()) + "s";
+  case 3:
+    return std::to_string(tag.asNumber());
+  case 4:
+    return std::to_string(tag.asNumber()) + "L";
+  case 5:
+    formatDoubleCompact(out, tag.asReal());
+    out.push_back('f');
+    return out;
+  case 6:
+    formatDoubleCompact(out, tag.asReal());
+    out.push_back('d');
+    return out;
+  case 7: {
+    out = "[B;";
+    const auto &v = tag.asBytes();
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      if (i > 0)
+        out += ", ";
+      out += std::to_string(v[i]) + "b";
+    }
+    out.push_back(']');
+    return out;
+  }
+  case 8:
+    return quoteSnbtString(tag.asString());
+  case 9: {
+    out.push_back('[');
+    const auto &v = tag.asList();
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      if (i > 0)
+        out += ", ";
+      out += stringifyNbt(v[i]);
+    }
+    out.push_back(']');
+    return out;
+  }
+  case 10: {
+    out.push_back('{');
+    bool firstEntry = true;
+    for (const auto &[k, v] : tag.asCompound()) {
+      if (!firstEntry)
+        out += ", ";
+      firstEntry = false;
+      bool simpleKey = !k.empty();
+      for (char ch : k) {
+        if (!StringReader::isAllowedInUnquotedString(ch)) {
+          simpleKey = false;
+          break;
+        }
+      }
+      out += simpleKey ? k : quoteSnbtString(k);
+      out += ": ";
+      out += stringifyNbt(v);
+    }
+    out.push_back('}');
+    return out;
+  }
+  case 11: {
+    out = "[I;";
+    const auto &v = tag.asInts();
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      if (i > 0)
+        out += ", ";
+      out += std::to_string(v[i]);
+    }
+    out.push_back(']');
+    return out;
+  }
+  case 12: {
+    out = "[L;";
+    const auto &v = tag.asLongs();
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      if (i > 0)
+        out += ", ";
+      out += std::to_string(v[i]) + "L";
+    }
+    out.push_back(']');
+    return out;
+  }
+  default:
+    return {};
+  }
+}
+
+std::vector<std::string> ScoreHolderInput::resolve(
+    const Context &ctx, const Source &src,
+    const std::function<std::vector<std::string>()> &wildcardSupplier) const {
+  if (isWildcard) {
+    if (wildcardSupplier)
+      return wildcardSupplier();
+    const Scoreboard *sb =
+        ctx.scoreboard ? ctx.scoreboard
+                       : (src.world ? &src.world->scoreboard() : nullptr);
+    return sb ? sb->getTrackedPlayers() : std::vector<std::string>{};
+  }
+  if (selector) {
+    const auto entities = selector->findEntities(ctx, src);
+    std::vector<std::string> out;
+    out.reserve(entities.size());
+    for (const Entity *e : entities) {
+      if (e)
+        out.push_back(entityScoreboardName(*e));
+    }
+    return out;
+  }
+  if (!literalName.empty())
+    return {literalName};
+  return {};
+}
+
+std::optional<ScoreHolderInput>
+parseScoreHolder(StringReader &reader, bool allowMultiple,
+                 CommandSyntaxError *err) {
+  const std::size_t start = reader.cursor();
+  if (!reader.canRead()) {
+    reader.setError(err, "argument.scoreHolder.empty", {},
+                    "Expected score holder");
+    return std::nullopt;
+  }
+  if (reader.peek() == '@') {
+    auto sel = parseEntitySelector(reader, !allowMultiple, false, err);
+    if (!sel) {
+      reader.setCursor(start);
+      return std::nullopt;
+    }
+    ScoreHolderInput out;
+    out.selector = std::move(*sel);
+    return out;
+  }
+  std::string name;
+  if (reader.peek() == '"' || reader.peek() == '\'') {
+    auto q = reader.readQuotedString(err);
+    if (!q || q->empty()) {
+      reader.setCursor(start);
+      return std::nullopt;
+    }
+    name = std::move(*q);
+  } else {
+    const std::size_t tokStart = reader.cursor();
+    while (reader.canRead() && reader.peek() != ' ')
+      reader.skip();
+    name = std::string(
+        reader.string().substr(tokStart, reader.cursor() - tokStart));
+  }
+  if (name.empty()) {
+    reader.setCursor(start);
+    return std::nullopt;
+  }
+  ScoreHolderInput out;
+  if (name == "*") {
+    if (!allowMultiple) {
+      reader.setCursor(start);
+      reader.setError(err, "argument.scoreHolder.empty", {},
+                      "Wildcard not allowed for single score holder");
+      return std::nullopt;
+    }
+    out.isWildcard = true;
+  } else {
+    out.literalName = std::move(name);
+  }
+  return out;
+}
+
+std::optional<ItemSlotInput> parseItemSlot(StringReader &reader,
+                                           CommandSyntaxError *err) {
+  const std::size_t start = reader.cursor();
+  if (!reader.canRead()) {
+    reader.setError(err, "slot.unknown", {""}, "Expected item slot");
+    return std::nullopt;
+  }
+  while (reader.canRead() && reader.peek() != ' ')
+    reader.skip();
+  const std::string_view token =
+      std::string_view(reader.string()).substr(start, reader.cursor() - start);
+  auto parseIdx = [&](std::string_view prefix, int minV, int maxV,
+                      ItemSlotInput::Kind kind) -> std::optional<ItemSlotInput> {
+    if (!token.starts_with(prefix))
+      return std::nullopt;
+    const std::string_view rest = token.substr(prefix.size());
+    int val = -1;
+    auto [ptr, ec] =
+        std::from_chars(rest.data(), rest.data() + rest.size(), val);
+    if (ec != std::errc() || ptr != rest.data() + rest.size() || val < minV ||
+        val > maxV) {
+      return std::nullopt;
+    }
+    ItemSlotInput out;
+    out.kind = kind;
+    out.index = val;
+    out.canonical = std::string(token);
+    return out;
+  };
+  if (auto r = parseIdx("container.", 0, 53, ItemSlotInput::Kind::Container))
+    return r;
+  if (auto r = parseIdx("hotbar.", 0, 8, ItemSlotInput::Kind::Hotbar))
+    return r;
+  if (auto r = parseIdx("inventory.", 0, 26, ItemSlotInput::Kind::Inventory))
+    return r;
+  if (auto r = parseIdx("enderchest.", 0, 26, ItemSlotInput::Kind::EnderChest))
+    return r;
+
+  ItemSlotInput out;
+  out.canonical = std::string(token);
+  if (token == "weapon" || token == "weapon.mainhand") {
+    out.kind = ItemSlotInput::Kind::Weapon;
+    out.equipmentSlot = EquipmentSlot::MainHand;
+    out.index = 0;
+    return out;
+  }
+  if (token == "weapon.offhand") {
+    out.kind = ItemSlotInput::Kind::Weapon;
+    out.equipmentSlot = EquipmentSlot::OffHand;
+    out.index = 1;
+    return out;
+  }
+  if (token == "armor.feet") {
+    out.kind = ItemSlotInput::Kind::Armor;
+    out.equipmentSlot = EquipmentSlot::Feet;
+    return out;
+  }
+  if (token == "armor.legs") {
+    out.kind = ItemSlotInput::Kind::Armor;
+    out.equipmentSlot = EquipmentSlot::Legs;
+    return out;
+  }
+  if (token == "armor.chest") {
+    out.kind = ItemSlotInput::Kind::Armor;
+    out.equipmentSlot = EquipmentSlot::Chest;
+    return out;
+  }
+  if (token == "armor.head") {
+    out.kind = ItemSlotInput::Kind::Armor;
+    out.equipmentSlot = EquipmentSlot::Head;
+    return out;
+  }
+  if (token == "armor.body") {
+    out.kind = ItemSlotInput::Kind::Armor;
+    out.equipmentSlot = EquipmentSlot::Body;
+    return out;
+  }
+  if (token == "saddle") {
+    out.kind = ItemSlotInput::Kind::Saddle;
+    out.equipmentSlot = EquipmentSlot::Saddle;
+    return out;
+  }
+  if (token == "contents") {
+    out.kind = ItemSlotInput::Kind::Contents;
+    out.index = 0;
+    return out;
+  }
+  reader.setCursor(start);
+  reader.setError(err, "slot.unknown", {std::string(token)}, "Unknown slot");
+  return std::nullopt;
+}
+
+std::optional<ScoreOperation>
+parseScoreOperation(StringReader &reader, CommandSyntaxError *err) {
+  const std::size_t start = reader.cursor();
+  while (reader.canRead() && reader.peek() != ' ')
+    reader.skip();
+  const std::string_view token =
+      std::string_view(reader.string()).substr(start, reader.cursor() - start);
+  if (token == "=")
+    return ScoreOperation::Assign;
+  if (token == "+=")
+    return ScoreOperation::Add;
+  if (token == "-=")
+    return ScoreOperation::Subtract;
+  if (token == "*=")
+    return ScoreOperation::Multiply;
+  if (token == "/=")
+    return ScoreOperation::Divide;
+  if (token == "%=")
+    return ScoreOperation::Modulo;
+  if (token == "<")
+    return ScoreOperation::Min;
+  if (token == ">")
+    return ScoreOperation::Max;
+  if (token == "><")
+    return ScoreOperation::Swap;
+  reader.setCursor(start);
+  reader.setError(err, "arguments.operation.invalid", {}, "Invalid operation");
+  return std::nullopt;
 }
 
 } // namespace tuff::command
