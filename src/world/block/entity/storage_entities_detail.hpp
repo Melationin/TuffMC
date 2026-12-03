@@ -12,6 +12,11 @@
 
 #include <memory>
 
+namespace tuff {
+struct BlockRef;
+class Random;
+} // namespace tuff
+
 namespace tuff::storage_detail {
 
 // `BlockEntityTypeDesc::CreateFn`
@@ -47,6 +52,7 @@ std::shared_ptr<BlockEntity> createConduit(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createTrialSpawner(Pos pos,
                                                 const BlockState &state);
 std::shared_ptr<BlockEntity> createVault(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createCommandBlock(Pos pos, const BlockState &state);
 
 // `BlockEntityTypeDesc::SaveAdditionalFn` / `LoadAdditionalFn`
 void signSave(const BlockEntity &be, nbt::Tag &out);
@@ -106,6 +112,19 @@ bool conduitBuildUpdateTag(const BlockEntity &be, nbt::Tag &out);
 bool trialSpawnerBuildUpdateTag(const BlockEntity &be, nbt::Tag &out);
 void vaultSave(const BlockEntity &be, nbt::Tag &out);
 void vaultLoad(BlockEntity &be, const nbt::Tag &in);
+void commandBlockSave(const BlockEntity &be, nbt::Tag &out);
+void commandBlockLoad(BlockEntity &be, const nbt::Tag &in);
+// CommandBlock.getAnalogOutputSignal：Math.min(successCount, 15)。
+int commandBlockAnalogOutput(World &world, Pos pos, const BlockState &state,
+                             const BlockEntity &be);
+// `CommandBlock.neighborChanged` / `CommandBlock.tick` / 链式执行与比较器输出。
+void commandBlockOnAttach(World &world, BlockEntity &be);
+void commandBlockOnPlace(World &world, Pos pos, const BlockState &state,
+                         const BlockState &oldState, bool movedByPiston);
+void commandBlockNeighborChanged(World &world, Pos pos, const BlockState &state,
+                                 const BlockRef &source, bool movedByPiston);
+void commandBlockTick(World &world, Pos pos, const BlockState &state,
+                      Random &random);
 // `getUpdateTag`：只写 `shared_data`（`VaultBlockEntity.getUpdateTag`）。
 bool vaultBuildUpdateTag(const BlockEntity &be, nbt::Tag &out);
 // `VaultBlockEntity.Server.tick`：4 状态 FSM、连接玩家刷新与奖励弹射。

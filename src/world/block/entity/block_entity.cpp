@@ -217,10 +217,12 @@ constexpr std::array<std::string_view, 2> kSculkShriekerNbtFields{
 // SculkCatalystBlockEntity.java：只有 SculkSpreader 的 cursors 与派生的 stats.* 四个计数。
 constexpr std::array<std::string_view, 5> kSculkCatalystNbtFields{
     "cursors", "stats.total", "stats.count", "stats.max", "stats.avg"};
-// CommandBlockEntity.java + BaseCommandBlock.java：两段 save/load 合并，共 9 个键。
-constexpr std::array<std::string_view, 9> kCommandBlockNbtFields{
+// CommandBlockEntity.java + BaseCommandBlock.java：两段 save/load 合并，共 10 个键
+//（其中 CustomName / LastOutput / LastExecution 只在满足原版条件时写出）。
+constexpr std::array<std::string_view, 10> kCommandBlockNbtFields{
     "Command", "SuccessCount", "CustomName", "TrackOutput", "LastOutput",
-    "UpdateLastExecution", "LastExecution", "powered", "conditionMet"};
+    "UpdateLastExecution", "LastExecution", "powered", "conditionMet",
+    "auto"};
 // StructureBlockEntity.java：19 个字段的固定 saveAdditional。
 constexpr std::array<std::string_view, 19> kStructureBlockNbtFields{
     "name",    "author",           "metadata", "posX",    "posY",
@@ -747,8 +749,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::Banner>;
   case BlockEntityType::StructureBlock:
     return &createSkeletonBlockEntity<BlockEntityType::StructureBlock>;
-  case BlockEntityType::CommandBlock:
-    return &createSkeletonBlockEntity<BlockEntityType::CommandBlock>;
   case BlockEntityType::Bed:
     return &createSkeletonBlockEntity<BlockEntityType::Bed>;
   case BlockEntityType::Lectern:
@@ -1025,7 +1025,8 @@ constexpr BlockEntityTypeDesc makeStorageDesc(
     BlockEntityTypeDesc::TickServerFn tickServer = nullptr,
     bool needsGenericTicker = false,
     BlockEntityTypeDesc::TriggerEventFn triggerEvent = nullptr,
-    BlockEntityTypeDesc::BuildUpdateTagFn buildUpdateTag = nullptr) {
+    BlockEntityTypeDesc::BuildUpdateTagFn buildUpdateTag = nullptr,
+    BlockEntityTypeDesc::OnAttachFn onAttach = nullptr) {
   BlockEntityTypeDesc desc{};
   desc.type = type;
   desc.id = id;
@@ -1043,6 +1044,7 @@ constexpr BlockEntityTypeDesc makeStorageDesc(
   desc.tickServer = tickServer;
   desc.notifyMutation = &defaultNotifyMutation;
   desc.triggerEvent = triggerEvent;
+  desc.onAttach = onAttach;
   desc.knownNbtFields = knownNbtFields;
   return desc;
 }
@@ -1253,8 +1255,13 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     /*needsGenericTicker=*/true,
                     &storage_detail::endGatewayTriggerEvent),
     // 24
-    makeSkeletonDesc(BlockEntityType::CommandBlock, "minecraft:command_block",
-                     kCommandBlockNbtFields),
+    makeStorageDesc(BlockEntityType::CommandBlock, "minecraft:command_block",
+                    kCommandBlockNbtFields,
+                    &storage_detail::createCommandBlock,
+                    &storage_detail::commandBlockSave,
+                    &storage_detail::commandBlockLoad, nullptr,
+                    &storage_detail::commandBlockAnalogOutput, nullptr, false,
+                    nullptr, nullptr, &storage_detail::commandBlockOnAttach),
     // 25
     makeContainerDesc(BlockEntityType::ShulkerBox, "minecraft:shulker_box",
                       &createSimpleBlockEntity<ShulkerBoxBlockEntity>, 20, 20,
@@ -1628,7 +1635,6 @@ BlockEntityType blockEntityTypeById(std::string_view id) noexcept {
 bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   switch (t) {
   case BlockEntityType::StructureBlock:
-  case BlockEntityType::CommandBlock:
   case BlockEntityType::Jigsaw:
   case BlockEntityType::TestBlock:
   case BlockEntityType::TestInstanceBlock:

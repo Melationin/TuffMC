@@ -59,6 +59,24 @@ struct ExplosionResult {
   std::vector<ExplosionHitPlayer> hitPlayers;
 };
 
+class World;
+
+// 命令方块单次执行的输出（对应 `BaseCommandBlock.performCommand` 里
+// `CommandSourceStack.withCallback` 的成功计数与 `CloseableCommandBlockSource` 的 lastOutput）。
+struct CommandBlockExecution {
+  int successCount = 0;
+  bool hasLastOutput = false;
+  // 对应 `Component.literal(...)`；网络层/调度器负责把纯文本转成组件。
+  std::string lastOutput;
+};
+
+// 命令方块执行钩子：对应 `ServerLevel.getServer().getCommands().performPrefixedCommand`。
+// `tuff_core` 不能依赖 `tuff/network/*`，因此由服务端或测试注入具体调度器。
+// 返回 false 表示本世界没有安装执行器（命令视为未执行，successCount 保持 0）。
+using CommandBlockExecutorFn =
+    bool (*)(World &world, Vec3 position, float yaw, std::string_view command,
+             int permissionLevel, CommandBlockExecution &out);
+
 // 对应 26.1 `Biome.Precipitation`。
 enum class Precipitation : std::uint8_t { None = 0, Rain = 1, Snow = 2 };
 
@@ -637,6 +655,8 @@ public:
   // 26.1 游戏规则运行时快照（由 `ServerWorldSet` / `/gamerule` 注入，保持按值访问零间接开销）。
   WorldGameRules rules{};
   void applyGameRules(const WorldGameRules &r) noexcept { rules = r; }
+  // 命令方块执行器（见 `CommandBlockExecutorFn`）；由 `tuff_server` 的指令调度器注入。
+  CommandBlockExecutorFn commandBlockExecutor = nullptr;
   bool waterEvaporates = false;
   bool fastLava = false;
   std::vector<Vec3> fireSpreadPlayerPositions;

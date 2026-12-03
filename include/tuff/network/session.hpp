@@ -392,6 +392,7 @@ private:
   void sendBrewingStandMenuData(bool force = false);
   void sendBeaconMenuData(bool force = false);
   void handleSetBeaconPacket(Reader &in);
+  void handleSetCommandBlockPacket(Reader &in);
   void sendFurnaceMenuData(bool force = false);
   void sendAnvilMenuData();
   void sendStonecutterMenuData();

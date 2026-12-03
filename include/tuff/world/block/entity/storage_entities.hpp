@@ -1145,6 +1145,58 @@ struct VaultBlockEntity final : BlockEntity {
   ItemStack effectiveKeyItem(bool ominous) const;
 };
 
+// ---------------------------------------------------------------------------
+// 24. CommandBlockEntity（`CommandBlockEntity.java` + `BaseCommandBlock.java`）
+//
+// 源码对照要点：
+//  * `CommandBlockEntity.Mode` 的枚举顺序固定为 SEQUENCE/AUTO/REDSTONE，分别对应
+//    链式 / 循环 / 脉冲。`AUTO` 不是"自动"，而是循环命令方块。
+//  * `saveAdditional` 先写 `BaseCommandBlock.save` 的键，再写 powered/conditionMet/auto。
+//    `CustomName` / `LastOutput` / `LastExecution` 是条件写出。
+//  * Java 的 `CommandBlockEntity` **没有**覆写 `getUpdatePacket`/`getUpdateTag`，
+//    因此描述表保持 `ClientSynced == false`、`buildUpdateTag == nullptr`。
+//  * `powered` / `auto` / `conditionMet` 都不是构造参数，默认 false。
+// ---------------------------------------------------------------------------
+enum class CommandBlockMode : std::uint8_t {
+  Sequence = 0, // 链式（Chain）
+  Auto = 1,     // 循环（Repeating）
+  Redstone = 2, // 脉冲（Impulse）
+};
+
+struct CommandBlockEntity final : BlockEntity {
+  CommandBlockEntity() : BlockEntity(BlockEntityType::CommandBlock) {}
+  explicit CommandBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::CommandBlock, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::CommandBlock;
+  }
+
+  // --- BaseCommandBlock ---
+  std::string command;
+  int successCount = 0;
+  std::optional<nbt::Tag> customName; // 原始 Component tag
+  bool trackOutput = true;
+  std::optional<nbt::Tag> lastOutput; // 原始 Component tag
+  bool updateLastExecution = true;
+  std::int64_t lastExecution = -1;
+  // --- CommandBlockEntity ---
+  bool powered = false;
+  bool automatic = false; // NBT 键 `auto`
+  bool conditionMet = false;
+
+  // 对应 `getMode()`：由方块状态决定链式/循环/脉冲。
+  CommandBlockMode mode(const World &world, Pos pos) const;
+  // 对应 `isConditional()`：读 `CommandBlock.CONDITIONAL`。
+  bool isConditional(const World &world, Pos pos) const;
+  // 对应 `markConditionMet()`。
+  bool markConditionMet(World &world, Pos pos);
+  // 对应 `BaseCommandBlock.performCommand(ServerLevel)`。
+  bool performCommand(World &world);
+  // 对应 `setAutomatic()`：由 false -> true 且未通电时补排 1 刻（SEQUENCE 除外）。
+  void setAutomatic(World &world, Pos pos, bool value);
+};
+
 static_assert(!std::is_polymorphic_v<DaylightDetectorBlockEntity>);
 static_assert(!std::is_polymorphic_v<EnchantingTableBlockEntity>);
 static_assert(!std::is_polymorphic_v<BeaconBlockEntity>);
@@ -1154,6 +1206,7 @@ static_assert(!std::is_polymorphic_v<CreakingHeartBlockEntity>);
 static_assert(!std::is_polymorphic_v<ConduitBlockEntity>);
 static_assert(!std::is_polymorphic_v<TrialSpawnerBlockEntity>);
 static_assert(!std::is_polymorphic_v<VaultBlockEntity>);
+static_assert(!std::is_polymorphic_v<CommandBlockEntity>);
 
 // 世界侧强类型访问器（对应原版 `level.getBlockEntity(pos) instanceof X`）。
 std::shared_ptr<SignBlockEntity> signEntityAt(const World &world, Pos pos);
@@ -1189,6 +1242,8 @@ std::shared_ptr<ConduitBlockEntity> conduitEntityAt(const World &world, Pos pos)
 std::shared_ptr<TrialSpawnerBlockEntity>
 trialSpawnerEntityAt(const World &world, Pos pos);
 std::shared_ptr<VaultBlockEntity> vaultEntityAt(const World &world, Pos pos);
+std::shared_ptr<CommandBlockEntity> commandBlockEntityAt(const World &world,
+                                                         Pos pos);
 
 // 敲响钟（对应 `BellBlock.attemptToRing`）。
 bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,

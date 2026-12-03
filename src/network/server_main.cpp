@@ -56,6 +56,46 @@ namespace {
 volatile std::sig_atomic_t stopRequested = 0;
 void stop(int) { stopRequested = 1; }
 
+// 命令方块执行器（对应 ServerLevel.getServer().getCommands()）。
+// World 只持有裸函数指针，调度器/上下文在主循环启动前注入一次。
+const command::Dispatcher *gCommandBlockDispatcher = nullptr;
+command::Context *gCommandBlockContext = nullptr;
+
+bool executeCommandBlockCommand(World &world, Vec3 position, float yaw,
+                                std::string_view line, int permissionLevel,
+                                CommandBlockExecution &out) {
+  if (!gCommandBlockDispatcher || !gCommandBlockContext)
+    return false;
+  command::Source source;
+  source.permissionLevel = permissionLevel;
+  source.name = "@";
+  source.world = &world;
+  source.position = position;
+  source.yaw = yaw;
+  source.pitch = 0.0f;
+  command::Context context = *gCommandBlockContext;
+  context.world = &world;
+  // BaseCommandBlock.performCommand 走 performPrefixedCommand，允许命令文本带
+  // 前导斜杠；Dispatcher 只接受不带斜杠的行。
+  const std::string_view body =
+      !line.empty() && line.front() == '/' ? line.substr(1) : line;
+  const int result = gCommandBlockDispatcher->run(body, source, context);
+  if (result < 0)
+    return false;
+  out.successCount = result;
+  // 对应 CloseableCommandBlockSource.sendSystemMessage：最后一条反馈写入 LastOutput。
+  for (const auto &message : source.messages) {
+    std::string text = message.key;
+    for (const auto &arg : message.args) {
+      text += ' ';
+      text += arg;
+    }
+    out.lastOutput = std::move(text);
+    out.hasLastOutput = true;
+  }
+  return true;
+}
+
 // English strings for the keys /tick emits, copied from the 26.1.2 client's
 // assets/minecraft/lang/en_us.json. A connected client resolves the same keys
 // itself; this table is only for the server console, which has no language
@@ -1883,6 +1923,15 @@ int runServer(int argc, char **argv) {
       }
       return nullptr;
     };
+    gCommandBlockDispatcher = &commands;
+    gCommandBlockContext = &commandContext;
+    world.commandBlockExecutor = &executeCommandBlockCommand;
+    if (worldSet) {
+      for (const auto &level : worldSet->levels()) {
+        if (level && level->world)
+          level->world->commandBlockExecutor = &executeCommandBlockCommand;
+      }
+    }
     commandContext.teleportEntity = [&](Entity &entity, World &targetWorld,
                                         Vec3 pos, float yaw, float pitch) {
       std::shared_ptr<Connection> owner;

@@ -2503,6 +2503,11 @@ std::shared_ptr<VaultBlockEntity> vaultEntityAt(const World &world, Pos pos) {
   return world.getBlockEntity<VaultBlockEntity>(pos);
 }
 
+std::shared_ptr<CommandBlockEntity> commandBlockEntityAt(const World &world,
+                                                         Pos pos) {
+  return world.getBlockEntity<CommandBlockEntity>(pos);
+}
+
 std::shared_ptr<CreakingHeartBlockEntity>
 creakingHeartEntityAt(const World &world, Pos pos) {
   return world.getBlockEntity<CreakingHeartBlockEntity>(pos);
@@ -4125,6 +4130,64 @@ bool vaultBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
   return true;
 }
 
+// --- CommandBlock（CommandBlockEntity.java + BaseCommandBlock.java）-----
+void commandBlockSave(const BlockEntity &be, nbt::Tag &out) {
+  const auto &cmd = static_cast<const CommandBlockEntity &>(be);
+  // 字段顺序严格对照 CommandBlockEntity.saveAdditional：
+  // super.saveAdditional -> commandBlock.save(...) -> powered/conditionMet/auto。
+  nbt_util::putTag(out, "Command", nbt_util::strTag(cmd.command));
+  nbt_util::putTag(out, "SuccessCount", nbt::Tag::makeInt(cmd.successCount));
+  // storeNullable(CustomName, ...)：未设置时整键省略。
+  if (cmd.customName)
+    nbt_util::putTag(out, "CustomName", *cmd.customName);
+  nbt_util::putTag(out, "TrackOutput",
+                   nbt::Tag::makeByte(cmd.trackOutput ? 1 : 0));
+  // if (trackOutput) storeNullable("LastOutput", ...)。
+  if (cmd.trackOutput && cmd.lastOutput)
+    nbt_util::putTag(out, "LastOutput", *cmd.lastOutput);
+  nbt_util::putTag(out, "UpdateLastExecution",
+                   nbt::Tag::makeByte(cmd.updateLastExecution ? 1 : 0));
+  // if (updateLastExecution && lastExecution != -1L) putLong(...)。
+  if (cmd.updateLastExecution && cmd.lastExecution != -1)
+    nbt_util::putTag(out, "LastExecution",
+                     nbt::Tag::makeLong(cmd.lastExecution));
+  nbt_util::putTag(out, "powered", nbt::Tag::makeByte(cmd.powered ? 1 : 0));
+  nbt_util::putTag(out, "conditionMet",
+                   nbt::Tag::makeByte(cmd.conditionMet ? 1 : 0));
+  nbt_util::putTag(out, "auto", nbt::Tag::makeByte(cmd.automatic ? 1 : 0));
+}
+
+int commandBlockAnalogOutput(World &, Pos, const BlockState &,
+                             const BlockEntity &be) {
+  const auto &cmd = static_cast<const CommandBlockEntity &>(be);
+  return std::min(cmd.successCount, 15);
+}
+
+void commandBlockLoad(BlockEntity &be, const nbt::Tag &in) {
+  auto &cmd = static_cast<CommandBlockEntity &>(be);
+  cmd.command = std::string(nbt_util::getString(in, "Command").value_or(""));
+  cmd.successCount = static_cast<int>(
+      nbt_util::getInt(in, "SuccessCount").value_or(0));
+  cmd.customName.reset();
+  if (const nbt::Tag *name = in.get("CustomName"); name && tagHasText(*name))
+    cmd.customName = *name;
+  cmd.trackOutput = nbt_util::getBool(in, "TrackOutput").value_or(true);
+  cmd.lastOutput.reset();
+  // if (trackOutput) lastOutput = parse(...) else lastOutput = null。
+  if (cmd.trackOutput) {
+    if (const nbt::Tag *last = in.get("LastOutput"); last && tagHasText(*last))
+      cmd.lastOutput = *last;
+  }
+  cmd.updateLastExecution =
+      nbt_util::getBool(in, "UpdateLastExecution").value_or(true);
+  cmd.lastExecution = cmd.updateLastExecution
+                          ? nbt_util::getInt(in, "LastExecution").value_or(-1)
+                          : -1;
+  cmd.powered = nbt_util::getBool(in, "powered").value_or(false);
+  cmd.conditionMet = nbt_util::getBool(in, "conditionMet").value_or(false);
+  cmd.automatic = nbt_util::getBool(in, "auto").value_or(false);
+}
+
 // --- 服务端刻 -------------------------------------------------------------
 void vaultTickServer(World &world, Pos pos, const BlockState &state,
                      BlockEntity &be) {
@@ -4281,6 +4344,18 @@ bool vaultUseItemOn(World &world, Pos pos, const BlockState &state,
 std::shared_ptr<BlockEntity> createVault(Pos pos, const BlockState &state) {
   auto be = std::make_shared<VaultBlockEntity>(pos, state);
   be->cachedState = state;
+  return be;
+}
+
+std::shared_ptr<BlockEntity> createCommandBlock(Pos pos, const BlockState &state) {
+  auto be = std::make_shared<CommandBlockEntity>(pos, state);
+  be->cachedState = state;
+  // 对应 CommandBlock.newBlockEntity 后的 setAutomatic(this.automatic)：
+  // 只有循环命令方块（REPEATING_COMMAND_BLOCK）的 automatic 为 true。
+  // 原版 setAutomatic 在排刻前会 markConditionMet()；这里在创建时直接给出等价
+  // 的首刻前置状态，保证放置后第一次 tick 就执行。
+  be->automatic = state.is(Blocks::REPEATING_COMMAND_BLOCK);
+  be->conditionMet = be->automatic;
   return be;
 }
 
@@ -6233,6 +6308,236 @@ void brushableBlockTick(World &world, Pos pos, const BlockState &state,
 
 } // namespace
 
+namespace {
+
+bool isCommandBlockBlock(const Block &block) {
+  return &block == &Blocks::COMMAND_BLOCK ||
+         &block == &Blocks::REPEATING_COMMAND_BLOCK ||
+         &block == &Blocks::CHAIN_COMMAND_BLOCK;
+}
+
+CommandBlockMode commandBlockModeOf(const BlockState &state) {
+  if (state.is(Blocks::REPEATING_COMMAND_BLOCK))
+    return CommandBlockMode::Auto;
+  if (state.is(Blocks::CHAIN_COMMAND_BLOCK))
+    return CommandBlockMode::Sequence;
+  return CommandBlockMode::Redstone;
+}
+
+float commandBlockYaw(Direction direction) {
+  // 对应 Direction.toYRot()：南 0 / 西 90 / 北 180 / 东 -90；竖直朝向取 0。
+  switch (direction) {
+  case Direction::South:
+    return 0.0f;
+  case Direction::West:
+    return 90.0f;
+  case Direction::North:
+    return 180.0f;
+  case Direction::East:
+    return -90.0f;
+  default:
+    return 0.0f;
+  }
+}
+
+void executeCommandChain(World &world, Pos start, Direction direction);
+
+void executeCommandBlock(World &world, Pos pos, const BlockState &state,
+                         CommandBlockEntity &be, bool commandSet) {
+  if (commandSet)
+    be.performCommand(world);
+  else
+    be.successCount = 0;
+  executeCommandChain(world, pos, directionOf(state));
+}
+
+// CommandBlock.executeChain：沿 facing 逐格前进，最多 maxCommandChainLength 步。
+void executeCommandChain(World &world, Pos start, Direction direction) {
+  Pos pos = start;
+  int maxIterations = world.rules.maxCommandChainLength;
+  while (maxIterations-- > 0) {
+    pos = pos.relative(direction);
+    const BlockState state = world.getBlock(pos);
+    if (!state.is(Blocks::CHAIN_COMMAND_BLOCK))
+      break;
+    auto be = commandBlockEntityAt(world, pos);
+    if (!be || be->mode(world, pos) != CommandBlockMode::Sequence)
+      break;
+    if (be->powered || be->automatic) {
+      if (be->markConditionMet(world, pos)) {
+        if (!be->performCommand(world))
+          break;
+        world.updateNeighbourForOutputSignal(pos, BlockRef(state.block()));
+      } else if (be->isConditional(world, pos)) {
+        be->successCount = 0;
+      }
+    }
+    direction = directionOf(state);
+  }
+}
+
+} // namespace
+
+CommandBlockMode CommandBlockEntity::mode(const World &world, Pos pos) const {
+  return commandBlockModeOf(world.getBlock(pos));
+}
+
+bool CommandBlockEntity::isConditional(const World &world, Pos pos) const {
+  const BlockState state = world.getBlock(pos);
+  return propertyValue(state, PropertyKind::Conditional, 0) != 0;
+}
+
+bool CommandBlockEntity::markConditionMet(World &world, Pos worldPos) {
+  conditionMet = true;
+  if (!isConditional(world, worldPos))
+    return conditionMet;
+  const Direction facing = directionOf(world.getBlock(worldPos));
+  const Pos back = worldPos.relative(opposite(facing));
+  const BlockState backState = world.getBlock(back);
+  if (isCommandBlockBlock(backState.block())) {
+    auto other = commandBlockEntityAt(world, back);
+    conditionMet = other && other->successCount > 0;
+  } else {
+    conditionMet = false;
+  }
+  return conditionMet;
+}
+
+bool CommandBlockEntity::performCommand(World &world) {
+  // 26.1 ServerLevel.isCommandBlockEnabled() 对应 command_blocks_work。
+  if (!world.rules.commandBlocksWork) {
+    successCount = 0;
+    return false;
+  }
+  // BaseCommandBlock.performCommand 的同刻去重。
+  if (world.gameTime() == lastExecution)
+    return false;
+  // 原版彩蛋：命令文本恰为 "Searge"（忽略大小写）。
+  {
+    constexpr std::string_view kSearge = "Searge";
+    bool isSearge = command.size() == kSearge.size();
+    for (std::size_t i = 0; isSearge && i < command.size(); ++i) {
+      char c = command[i];
+      if (c >= 'A' && c <= 'Z')
+        c = static_cast<char>(c - 'A' + 'a');
+      char d = kSearge[i];
+      if (d >= 'A' && d <= 'Z')
+        d = static_cast<char>(d - 'A' + 'a');
+      isSearge = c == d;
+    }
+    if (isSearge) {
+      lastOutput = nbt::Tag::makeString("#itzlipofutzli");
+      successCount = 1;
+      return true;
+    }
+  }
+  successCount = 0;
+  if (!command.empty()) {
+    if (trackOutput)
+      lastOutput.reset();
+    if (world.commandBlockExecutor) {
+      CommandBlockExecution out;
+      const Vec3 center{pos.x + 0.5,
+                        static_cast<double>(pos.y) + 0.5,
+                        pos.z + 0.5};
+      const Direction facing = directionOf(world.getBlock(pos));
+      if (world.commandBlockExecutor(world, center, commandBlockYaw(facing),
+                                     command, 2, out)) {
+        successCount = out.successCount;
+        if (trackOutput && out.hasLastOutput)
+          lastOutput = nbt::Tag::makeString(out.lastOutput);
+      }
+    }
+  }
+  if (updateLastExecution)
+    lastExecution = world.gameTime();
+  else
+    lastExecution = -1;
+  return true;
+}
+
+void CommandBlockEntity::setAutomatic(World &world, Pos pos, bool value) {
+  const bool previous = automatic;
+  automatic = value;
+  if (!previous && value && !powered &&
+      mode(world, pos) != CommandBlockMode::Sequence) {
+    markConditionMet(world, pos);
+    world.scheduleTick(pos, BlockRef(world.getBlock(pos).block()), 1);
+  }
+}
+
+namespace storage_detail {
+
+void commandBlockOnAttach(World &world, BlockEntity &be) {
+  auto &cmd = static_cast<CommandBlockEntity &>(be);
+  // 对应 loadAdditional / newBlockEntity 里的 setAutomatic(...)：false -> true
+  // 且未通电时调用 scheduleTick()，后者先 markConditionMet()。
+  if (!cmd.automatic || cmd.powered)
+    return;
+  cmd.markConditionMet(world, be.pos);
+  world.scheduleTick(be.pos, BlockRef(world.getBlock(be.pos).block()), 1);
+}
+
+void commandBlockOnPlace(World &world, Pos pos, const BlockState &state,
+                         const BlockState &, bool) {
+  // World::setBlock 先回调 onPlace、之后才 ensureBlockEntity，因此放置循环
+  // 命令方块时这里通常还没有 BE：先按方块状态排刻，BE 创建后首刻即可执行。
+  if (state.is(Blocks::REPEATING_COMMAND_BLOCK))
+    world.scheduleTick(pos, BlockRef(state.block()), 1);
+  auto be = commandBlockEntityAt(world, pos);
+  if (!be)
+    return;
+  // CommandBlock.setPlacedBy：setAutomatic(this.automatic) + setPoweredAndUpdate(...)。
+  if (!be->automatic)
+    be->setAutomatic(world, pos, state.is(Blocks::REPEATING_COMMAND_BLOCK));
+  commandBlockNeighborChanged(world, pos, state, BlockRef(state.block()), false);
+}
+
+void commandBlockNeighborChanged(World &world, Pos pos, const BlockState &state,
+                                 const BlockRef &, bool) {
+  auto be = commandBlockEntityAt(world, pos);
+  if (!be)
+    return;
+  const bool powered = world.hasNeighborSignal(pos);
+  if (powered == be->powered)
+    return;
+  be->powered = powered;
+  if (!powered)
+    return;
+  // CommandBlock.setPoweredAndUpdate：自动（循环）或链式方块在上升沿不排刻。
+  if (be->automatic || be->mode(world, pos) == CommandBlockMode::Sequence)
+    return;
+  be->markConditionMet(world, pos);
+  world.scheduleTick(pos, BlockRef(state.block()), 1);
+}
+
+void commandBlockTick(World &world, Pos pos, const BlockState &state,
+                      Random &) {
+  auto be = commandBlockEntityAt(world, pos);
+  if (!be)
+    return;
+  const bool commandSet = !be->command.empty();
+  const CommandBlockMode mode = be->mode(world, pos);
+  const bool wasConditionMet = be->conditionMet;
+  if (mode == CommandBlockMode::Auto) {
+    be->markConditionMet(world, pos);
+    if (wasConditionMet)
+      executeCommandBlock(world, pos, state, *be, commandSet);
+    else if (be->isConditional(world, pos))
+      be->successCount = 0;
+    if (be->powered || be->automatic)
+      world.scheduleTick(pos, BlockRef(state.block()), 1);
+  } else if (mode == CommandBlockMode::Redstone) {
+    if (wasConditionMet)
+      executeCommandBlock(world, pos, state, *be, commandSet);
+    else if (be->isConditional(world, pos))
+      be->successCount = 0;
+  }
+  world.updateNeighbourForOutputSignal(pos, BlockRef(state.block()));
+}
+
+} // namespace storage_detail
+
 void tickBrushableBlock(World &world, Pos pos) {
   const BlockState state = world.getBlock(pos);
   if (state.is(Blocks::SUSPICIOUS_SAND) || state.is(Blocks::SUSPICIOUS_GRAVEL))
@@ -6359,6 +6664,13 @@ int decoratedPotBlockAnalogOutput(World &world, Pos pos, const BlockState &state
             : 0;
 }
 
+int commandBlockBlockAnalogOutput(World &world, Pos pos, const BlockState &state,
+                                 Direction) {
+  auto be = commandBlockEntityAt(world, pos);
+  return be ? storage_detail::commandBlockAnalogOutput(world, pos, state, *be)
+            : 0;
+}
+
 int beehiveBlockAnalogOutput(World &world, Pos pos, const BlockState &state,
                              Direction) {
   const auto be = world.getBlockEntity(pos);
@@ -6387,9 +6699,21 @@ void bindStorageAnalogOutput(Block &block) {
   case BlockEntityType::Beehive:
     s.getAnalogOutputSignal = &beehiveBlockAnalogOutput;
     break;
+  case BlockEntityType::CommandBlock:
+    s.getAnalogOutputSignal = &commandBlockBlockAnalogOutput;
+    break;
   default:
     break;
   }
+}
+
+void bindStorageCommandBlockBehaviours(Block &block) {
+  if (block.blockEntityType() != BlockEntityType::CommandBlock)
+    return;
+  block.behaviours_.onPlace = &storage_detail::commandBlockOnPlace;
+  block.behaviours_.neighborChanged =
+      &storage_detail::commandBlockNeighborChanged;
+  block.behaviours_.tick = &storage_detail::commandBlockTick;
 }
 
 } // namespace detail

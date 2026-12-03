@@ -67,6 +67,13 @@ struct WorldGameRules {
   bool spawnWardens = true;
   // 26.1 GameRules.REDUCED_DEBUG_INFO (`minecraft:reduced_debug_info`，默认 false)。
   bool reducedDebugInfo = false;
+  // 26.1 `GameRules.COMMAND_BLOCKS_WORK` / `COMMAND_BLOCK_OUTPUT` /
+  // `SEND_COMMAND_FEEDBACK` / `MAX_COMMAND_CHAIN_LENGTH`。
+  // 对应 `ServerLevel.isCommandBlockEnabled()` 与 `CommandBlock.executeChain`。
+  bool commandBlocksWork = true;
+  bool commandBlockOutput = true;
+  bool sendCommandFeedback = true;
+  int maxCommandChainLength = 65536;
 };
 
 } // namespace tuff

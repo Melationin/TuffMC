@@ -161,10 +161,19 @@ void testNewTickBindingsPresent() {
   // being filled with a hollow implementation.
   for (const Block *block :
        {&Blocks::LECTERN, &Blocks::CREAKING_HEART,
-        &Blocks::COMMAND_BLOCK, &Blocks::TEST_BLOCK, &Blocks::CHEST,
+        &Blocks::TEST_BLOCK, &Blocks::CHEST,
         &Blocks::ENDER_CHEST, &Blocks::SCULK_VEIN, &Blocks::TURTLE_EGG}) {
     require(block->behaviours().tick == nullptr,
             "blocked block keeps an empty tick slot");
+  }
+  // CommandBlock.tick（脉冲/循环/链式共用）已实现，三个方块都必须绑定。
+  for (const Block *block :
+       {&Blocks::COMMAND_BLOCK, &Blocks::REPEATING_COMMAND_BLOCK,
+        &Blocks::CHAIN_COMMAND_BLOCK}) {
+    require(block->behaviours().tick != nullptr,
+            "command block binds CommandBlock.tick");
+    require(block->behaviours().neighborChanged != nullptr,
+            "command block binds CommandBlock.neighborChanged");
   }
   require(Blocks::CRAFTER.behaviours().tick != nullptr,
           "crafter binds autocraft tick");
