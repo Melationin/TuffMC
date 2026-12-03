@@ -166,6 +166,9 @@ public:
   void applyClientMovement(World &world, Vec3 pos, float newYaw, float newPitch,
                            bool onGroundNow);
 
+  /// 以只读方式按玩家碰撞箱与当前位置计算位移 `delta` 的碰撞解析结果，不修改实体位置或速度。
+  Vec3 resolveMoveCollision(World &world, Vec3 delta);
+
   /// 触碰玩家拾取包围盒内的附近掉落物与经验球。
   void touchNearbyEntities(World &world);
 
@@ -231,7 +234,7 @@ private:
   std::optional<Pos> raidOmenPosition_;
 };
 
-/// 当世界中至少存在一名存活的非旁观者玩家，且所有非旁观者玩家的 `sleepCounter` 均达到 `ServerPlayer::kSleepDurationTicks` 时返回 `true`。
+/// 按 `world.rules.playersSleepingPercentage` 判断当前维度中已有足够数量的存活非旁观者玩家入睡且达到 `ServerPlayer::kSleepDurationTicks`（至少 1 名）。
 bool allPlayersSleptThroughNight(const World &world);
 /// 判断方块状态是否为床方块（`*_bed`）。
 bool isBedBlock(const BlockState &state);

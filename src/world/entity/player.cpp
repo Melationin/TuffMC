@@ -219,8 +219,11 @@ void ServerPlayer::setSprinting(bool value) {
 }
 
 void ServerPlayer::stopSleeping(World &world) {
+  const bool wasSleeping = isSleeping();
   sleepCounter = 0;
   LivingEntity::stopSleeping(world);
+  if (wasSleeping && world.observers().entityAnimateObserver)
+    world.observers().entityAnimateObserver(id, 2);
   if (isShiftKeyDown()) {
     setPose(Pose::Crouching);
     refreshDimensions(world);
@@ -624,6 +627,10 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   touchNearbyEntities(world);
 }
 
+Vec3 ServerPlayer::resolveMoveCollision(World &world, Vec3 delta) {
+  return collide(world, delta);
+}
+
 void ServerPlayer::tick(World &world) {
   ++attackStrengthTicker;
   if (invulnerableTime > 0)
@@ -696,12 +703,15 @@ void ServerPlayer::tick(World &world) {
       sleepCounter = kSleepDurationTicks;
     if (world.observers().nightSkippedObserver && allPlayersSleptThroughNight(world)) {
       world.observers().nightSkippedObserver();
-      world.playerGrid().forEachPlayer([](Entity &e) {
+      std::vector<ServerPlayer *> sleepers;
+      world.playerGrid().forEachPlayer([&](Entity &e) {
         if (auto *p = dynamic_cast<ServerPlayer *>(&e)) {
           if (p->isSleeping())
-            p->stopSleeping();
+            sleepers.push_back(p);
         }
       });
+      for (ServerPlayer *p : sleepers)
+        p->stopSleeping(world);
     }
   }
 
@@ -729,21 +739,28 @@ void ServerPlayer::tick(World &world) {
 }
 
 bool allPlayersSleptThroughNight(const World &world) {
-  bool anyNonSpectator = false;
-  bool allSlept = true;
+  const int percentage = std::max(0, world.rules.playersSleepingPercentage);
+  int activePlayers = 0;
+  int sleepingPlayers = 0;
+  int deepSleepers = 0;
   world.playerGrid().forEachNonSpectatorPlayer([&](Entity &e) -> bool {
     const auto *p = dynamic_cast<const ServerPlayer *>(&e);
     if (!p)
       return true;
-    anyNonSpectator = true;
-    if (!p->isSleeping() ||
-        p->sleepCounter < ServerPlayer::kSleepDurationTicks) {
-      allSlept = false;
-      return false;
+    ++activePlayers;
+    if (p->isSleeping()) {
+      ++sleepingPlayers;
+      if (p->sleepCounter >= ServerPlayer::kSleepDurationTicks)
+        ++deepSleepers;
     }
     return true;
   });
-  return anyNonSpectator && allSlept;
+  if (activePlayers == 0)
+    return false;
+  const int needed = std::max(
+      1, static_cast<int>(std::ceil(static_cast<double>(activePlayers) *
+                                    static_cast<double>(percentage) / 100.0)));
+  return sleepingPlayers >= needed && deepSleepers >= needed;
 }
 
 void WardenSpawnTracker::tick() noexcept {

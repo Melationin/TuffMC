@@ -1898,8 +1898,19 @@ int main(int argc, char **argv) {
     assert(!portalSession.playerEntity()->creative);
     (void)drainPackets(portalSession);
 
-    // Walk into Overworld X-axis portal via move_player_pos_rot with yaw=15, pitch=-10.
+    // Walk around the (6,70,8) obsidian frame pillar into the Overworld X-axis portal opening at (7.5, 70.0, 8.5).
     {
+      Writer pre;
+      pre.f64(7.5);
+      pre.f64(70.0);
+      pre.f64(7.5);
+      pre.f32(15.0f);
+      pre.f32(-10.0f);
+      pre.u8(1);
+      portalSession.receive(
+          frame(data.packet("play", "serverbound", "move_player_pos_rot"),
+                pre.data));
+
       Writer mv;
       mv.f64(7.5);
       mv.f64(70.0);

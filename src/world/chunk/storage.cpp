@@ -652,6 +652,19 @@ bool WorldClocks::setClock(BuiltinWorldClock clock,
   return true;
 }
 
+bool WorldClocks::skipToWakeUpFromSleep(BuiltinWorldClock clock) {
+  WorldClockState next = state(clock);
+  constexpr std::int64_t kDayPeriod = 24000;
+  const std::int64_t from =
+      ((next.totalTicks % kDayPeriod) + kDayPeriod) % kDayPeriod;
+  const std::int64_t offset = kDayPeriod - from;
+  next.totalTicks = static_cast<std::int64_t>(
+      static_cast<std::uint64_t>(next.totalTicks) +
+      static_cast<std::uint64_t>(offset));
+  next.partialTick = 0.0f;
+  return setClock(clock, next);
+}
+
 void WorldClocks::tick(bool runsNormally, bool advanceTime) {
   if (!runsNormally || !advanceTime)
     return;
@@ -1009,6 +1022,10 @@ constexpr IntRuleSpec kIntRuleSpecs[] = {
     {"minecraft:players_nether_portal_creative_delay",
      "playersNetherPortalCreativeDelay",
      &WorldGameRules::playersNetherPortalCreativeDelay, 0,
+     std::numeric_limits<int>::max()},
+    {"minecraft:players_sleeping_percentage",
+     "playersSleepingPercentage",
+     &WorldGameRules::playersSleepingPercentage, 0,
      std::numeric_limits<int>::max()},
 };
 

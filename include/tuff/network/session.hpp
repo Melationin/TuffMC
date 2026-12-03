@@ -203,6 +203,8 @@ public:
   void setWorldClockSource(const WorldClocks &, bool advanceTime);
   // 对应 ServerClockManager.modifyClock：仅发送发生变更的那一条世界时钟记录。
   void sendWorldClockUpdate(BuiltinWorldClock);
+  // 发送完整时间同步包（`ClientboundSetTimePacket`），单世界无 WorldClocks 时仅同步 `gameTime`。
+  void sendSetTime();
   // 在游戏阶段（Play）向客户端同步当前世界的方块标签快照。
   void sendBlockTagUpdate();
   // 在 World::tick 的区块与实体广播阶段调用，统一推送实体增量同步包。
@@ -332,7 +334,6 @@ private:
                                     std::int64_t hashedSeed, bool isFlat,
                                     int seaLevel) const;
   void writeWorldClock(Writer &, BuiltinWorldClock) const;
-  void sendSetTime();
   void send(std::string_view name, const Writer &payload = {});
   void send(std::string_view name, Writer &&payload);
   void packet(int id, const Writer &payload = {});

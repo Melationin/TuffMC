@@ -208,6 +208,7 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
   case DamageKind::Explosion:
     src.scaling = DamageScaling::Always;
     src.isExplosion = true;
+    src.noKnockback = true;
     src.alwaysKillsArmorStands = true;
     src.alwaysHurtsEnderDragons = true;
     break;

@@ -3,6 +3,7 @@
 #include "tuff/core/hash.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
 #include "tuff/world/level/portal.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/levelgen/generator_factory.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
@@ -93,9 +94,102 @@ int overworldSkyDarkenForTicks(std::int64_t totalTicks) noexcept {
 }
 
 ServerWorldSet::ServerWorldSet()
-    : randomSequences_(std::make_shared<RandomSequences>()) {}
+    : randomSequences_(std::make_shared<RandomSequences>()),
+      selfHandle_(std::make_shared<ServerWorldSet *>(this)) {}
 
-ServerWorldSet::~ServerWorldSet() noexcept = default;
+ServerWorldSet::~ServerWorldSet() noexcept {
+  if (selfHandle_)
+    *selfHandle_ = nullptr;
+}
+
+ServerWorldSet::ServerWorldSet(ServerWorldSet &&other) noexcept
+    : worldDir_(std::move(other.worldDir_)),
+      metadata_(std::move(other.metadata_)),
+      packSelection_(std::move(other.packSelection_)),
+      blockTagPacks_(std::move(other.blockTagPacks_)),
+      cleanupManager_(std::move(other.cleanupManager_)),
+      worldgenRegistries_(std::move(other.worldgenRegistries_)),
+      randomSequences_(std::move(other.randomSequences_)),
+      lootTables_(std::move(other.lootTables_)),
+      levels_(std::move(other.levels_)),
+      playerPortalTransferHandler_(
+          std::move(other.playerPortalTransferHandler_)),
+      worldClockChangedHandler_(std::move(other.worldClockChangedHandler_)),
+      selfHandle_(std::move(other.selfHandle_)) {
+  if (selfHandle_)
+    *selfHandle_ = this;
+}
+
+ServerWorldSet &ServerWorldSet::operator=(ServerWorldSet &&other) noexcept {
+  if (this == &other)
+    return *this;
+  if (selfHandle_)
+    *selfHandle_ = nullptr;
+  worldDir_ = std::move(other.worldDir_);
+  metadata_ = std::move(other.metadata_);
+  packSelection_ = std::move(other.packSelection_);
+  blockTagPacks_ = std::move(other.blockTagPacks_);
+  cleanupManager_ = std::move(other.cleanupManager_);
+  worldgenRegistries_ = std::move(other.worldgenRegistries_);
+  randomSequences_ = std::move(other.randomSequences_);
+  lootTables_ = std::move(other.lootTables_);
+  levels_ = std::move(other.levels_);
+  playerPortalTransferHandler_ =
+      std::move(other.playerPortalTransferHandler_);
+  worldClockChangedHandler_ = std::move(other.worldClockChangedHandler_);
+  selfHandle_ = std::move(other.selfHandle_);
+  if (selfHandle_)
+    *selfHandle_ = this;
+  return *this;
+}
+
+void ServerWorldSet::bindNightSkippedObserver(World &world) {
+  World *wp = &world;
+  std::weak_ptr<ServerWorldSet *> weakSelf = selfHandle_;
+  world.observers().nightSkippedObserver = [weakSelf, wp]() {
+    auto locked = weakSelf.lock();
+    if (!locked || !*locked)
+      return;
+    (*locked)->handleNightSkipped(*wp);
+  };
+}
+
+void ServerWorldSet::bindNightSkippedObservers() {
+  for (const auto &level : levels_) {
+    if (level && level->world)
+      bindNightSkippedObserver(*level->world);
+  }
+}
+
+void ServerWorldSet::handleNightSkipped(World &world) {
+  const DimensionTypeSpec &dim = world.dimension();
+  if (!dim.hasSkyLight || dim.hasFixedTime ||
+      dim.defaultClock != "minecraft:overworld") {
+    return;
+  }
+  if (metadata_.gameRules.advanceTime && world.rules.advanceTime) {
+    if (metadata_.worldClocks.skipToWakeUpFromSleep(
+            BuiltinWorldClock::Overworld)) {
+      syncSkyDarken();
+      if (worldClockChangedHandler_)
+        worldClockChangedHandler_(BuiltinWorldClock::Overworld);
+    }
+  }
+  if (world.rules.advanceWeather &&
+      (world.isRaining() || world.weather().raining ||
+       world.weather().thundering)) {
+    world.resetWeatherCycle();
+    if (const DimensionLevel *ow = overworld();
+        ow && ow->world.get() == &world) {
+      const auto &w = world.weather();
+      metadata_.clearWeatherTime = w.clearWeatherTime;
+      metadata_.rainTime = w.rainTime;
+      metadata_.thunderTime = w.thunderTime;
+      metadata_.raining = w.raining;
+      metadata_.thundering = w.thundering;
+    }
+  }
+}
 
 ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
                                     const ServerWorldOptions &options) {
@@ -234,6 +328,7 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
         (void)level->chunkManager->restorePersistentTickets(restore);
       }
     }
+    set.bindNightSkippedObserver(*level->world);
     set.levels_.push_back(std::move(level));
   }
   set.syncSkyDarken();

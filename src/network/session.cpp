@@ -9,6 +9,7 @@
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/item/item_wire_codec.hpp"
 #include "tuff/world/level/map_data.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,31 @@
 #include "tuff/world/level/world_observers.hpp"
 
 namespace tuff::net {
+namespace {
+
+bool shapeBoxOverlapsAabb(const ShapeBox &b, const Aabb &a) noexcept {
+  return b.x1 > a.minX && b.x0 < a.maxX && b.y1 > a.minY && b.y0 < a.maxY &&
+         b.z1 > a.minZ && b.z0 < a.maxZ;
+}
+
+bool isEntityCollidingWithAnythingNew(World &world, const Entity &entity,
+                                      const Aabb &oldBox,
+                                      const Aabb &newBox) {
+  const Aabb oldDeflated = oldBox.deflate(1.0e-5);
+  const Aabb newDeflated = newBox.deflate(1.0e-5);
+  std::vector<ShapeBox> boxes;
+  world.collectCollisionBoxes(newDeflated, boxes);
+  world.collectEntityCollisions(&entity, newDeflated, boxes);
+  for (const ShapeBox &b : boxes) {
+    if (shapeBoxOverlapsAabb(b, newDeflated) &&
+        !shapeBoxOverlapsAabb(b, oldDeflated)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
 ProtocolData::ProtocolData(const std::filesystem::path &directory)
     : registry(directory) {
   std::ifstream ids(directory / "packet_ids.tsv");
@@ -1434,14 +1460,18 @@ void Session::play(int id, Reader &in) {
     send("pong_response", out);
   } else if (is("move_player_pos") || is("move_player_pos_rot") ||
              is("move_player_rot") || is("move_player_status_only")) {
-    Vec3 pos = position_;
+    const bool hasPos = is("move_player_pos") || is("move_player_pos_rot");
+    const bool hasRot = is("move_player_rot") || is("move_player_pos_rot");
+    Vec3 pos = (playerEntity_ && !playerEntity_->isRemoved())
+                   ? playerEntity_->position
+                   : position_;
     float yaw = yaw_, pitch = pitch_;
-    if (is("move_player_pos") || is("move_player_pos_rot")) {
+    if (hasPos) {
       pos.x = in.f64();
       pos.y = in.f64();
       pos.z = in.f64();
     }
-    if (is("move_player_rot") || is("move_player_pos_rot")) {
+    if (hasRot) {
       yaw = in.f32();
       pitch = in.f32();
     }
@@ -1452,15 +1482,90 @@ void Session::play(int id, Reader &in) {
         std::abs(pos.x) > 29999984 || std::abs(pos.z) > 29999984 ||
         std::abs(pos.y) > 20000000)
       throw ProtocolError("invalid movement");
-    if (!teleportPending_) {
+    if (teleportPending_)
+      return;
+
+    const float wrappedYaw = std::remainder(yaw, 360.0f);
+    const float clampedPitch = std::clamp(pitch, -90.0f, 90.0f);
+    if (!playerEntity_ || playerEntity_->isRemoved()) {
       position_ = pos;
-      yaw_ = std::remainder(yaw, 360.0f);
-      pitch_ = std::clamp(pitch, -90.0f, 90.0f);
-      if (playerEntity_ && !playerEntity_->isRemoved()) {
-        playerEntity_->applyClientMovement(*world_, position_, yaw_, pitch_,
-                                           onGroundNow);
+      yaw_ = wrappedYaw;
+      pitch_ = clampedPitch;
+      return;
+    }
+
+    if (playerEntity_->isPassenger()) {
+      position_ = playerEntity_->position;
+      yaw_ = wrappedYaw;
+      pitch_ = clampedPitch;
+      playerEntity_->applyClientMovement(*world_, position_, yaw_, pitch_,
+                                         onGroundNow);
+      return;
+    }
+
+    const Vec3 startPos = playerEntity_->position;
+    if (playerEntity_->isSleeping()) {
+      if (hasPos && (pos - startPos).lengthSqr() > 1.0) {
+        teleportPlayer(startPos, wrappedYaw, clampedPitch);
+      } else {
+        yaw_ = wrappedYaw;
+        pitch_ = clampedPitch;
+        playerEntity_->yaw = yaw_;
+        playerEntity_->pitch = pitch_;
+        playerEntity_->setYHeadRot(yaw_);
+      }
+      return;
+    }
+
+    if (hasPos) {
+      const Vec3 delta = pos - startPos;
+      const bool isFallFlying = playerEntity_->isFallFlying();
+      if (!playerEntity_->isChangingDimension() &&
+          !playerEntity_->isSpectator()) {
+        const double maxSpeedSq =
+            (isFallFlying || playerEntity_->creative) ? 300.0 : 100.0;
+        const double movedDistSq = delta.lengthSqr();
+        const double expectedDistSq =
+            playerEntity_->deltaMovement.lengthSqr();
+        if ((movedDistSq - expectedDistSq) > maxSpeedSq) {
+          teleportPlayer(startPos, playerEntity_->yaw, playerEntity_->pitch);
+          return;
+        }
+      }
+
+      if (!playerEntity_->noPhysics && !playerEntity_->creative &&
+          !playerEntity_->isSpectator() &&
+          !playerEntity_->isChangingDimension()) {
+        const Aabb oldBox = playerEntity_->boundingBox();
+        const Vec3 resolved =
+            playerEntity_->resolveMoveCollision(*world_, delta);
+        const double rx = delta.x - resolved.x;
+        double ry = delta.y - resolved.y;
+        // Match vanilla ServerGamePacketListenerImpl.handleMovePlayer (1124-1126):
+        // yDist > -0.5 || yDist < 0.5 intentionally zeroes vertical residual here;
+        // destination vertical collisions are caught by isEntityCollidingWithAnythingNew.
+        if (ry > -0.5 || ry < 0.5)
+          ry = 0.0;
+        const double rz = delta.z - resolved.z;
+        const double residualSq = rx * rx + ry * ry + rz * rz;
+        const bool fail = residualSq > 0.0625;
+        const bool oldFree =
+            world_->noCollision(playerEntity_.get(), oldBox);
+        const Aabb newBox = oldBox.move(delta.x, delta.y, delta.z);
+        if ((fail && oldFree) ||
+            isEntityCollidingWithAnythingNew(*world_, *playerEntity_, oldBox,
+                                             newBox)) {
+          teleportPlayer(startPos, wrappedYaw, clampedPitch);
+          return;
+        }
       }
     }
+
+    position_ = pos;
+    yaw_ = wrappedYaw;
+    pitch_ = clampedPitch;
+    playerEntity_->applyClientMovement(*world_, position_, yaw_, pitch_,
+                                       onGroundNow);
   } else if (is("set_carried_item")) {
     int slot = in.i16();
     if (slot < 0 || slot > 8 || !in.empty())

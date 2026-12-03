@@ -62,12 +62,14 @@ struct ServerWorldOptions {
 // 必须在服务器层面统一推进各维度刻循环、排空异步任务、处理跨维度传送门转移并在关服时一致性落盘。
 class ServerWorldSet {
 public:
+  using WorldClockChangedHandler = std::function<void(BuiltinWorldClock)>;
+
   ServerWorldSet();
   ~ServerWorldSet() noexcept;
   ServerWorldSet(const ServerWorldSet &) = delete;
   ServerWorldSet &operator=(const ServerWorldSet &) = delete;
-  ServerWorldSet(ServerWorldSet &&) noexcept = default;
-  ServerWorldSet &operator=(ServerWorldSet &&) noexcept = default;
+  ServerWorldSet(ServerWorldSet &&other) noexcept;
+  ServerWorldSet &operator=(ServerWorldSet &&other) noexcept;
 
   // 打开世界目录：加载元数据与数据包，按需为各维度构造 World / WorldChunkManager 并恢复持久化加载票。
   static ServerWorldSet open(const std::filesystem::path &worldDir,
@@ -112,6 +114,11 @@ public:
   void setPlayerPortalTransferHandler(PlayerPortalTransferHandler handler) {
     playerPortalTransferHandler_ = std::move(handler);
   }
+  void setWorldClockChangedHandler(WorldClockChangedHandler handler) {
+    worldClockChangedHandler_ = std::move(handler);
+  }
+  // 为所有活跃维度绑定夜间睡眠跳过联动回调（`open()` 会自动调用；手动拼装维度时可显式调用）。
+  void bindNightSkippedObservers();
   const std::shared_ptr<PeriodicCleanupManager> &cleanupManager() const noexcept {
     return cleanupManager_;
   }
@@ -122,6 +129,9 @@ public:
   const LootTableRegistry &lootTables() const;
 
 private:
+  void bindNightSkippedObserver(World &world);
+  void handleNightSkipped(World &world);
+
   std::filesystem::path worldDir_;
   WorldMetadata metadata_;
   WorldDataPackSelection packSelection_;
@@ -134,6 +144,8 @@ private:
   std::shared_ptr<const LootTableRegistry> lootTables_;
   std::vector<std::unique_ptr<DimensionLevel>> levels_;
   PlayerPortalTransferHandler playerPortalTransferHandler_;
+  WorldClockChangedHandler worldClockChangedHandler_;
+  std::shared_ptr<ServerWorldSet *> selfHandle_;
 };
 
 // 基于共享的世界主种子，确定性地为指定维度派生各自的 RNG 种子（主世界直接沿用 worldSeed）。

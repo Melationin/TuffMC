@@ -1798,11 +1798,48 @@ int runServer(int argc, char **argv) {
                 flushIfBurst(c);
               }
           };
+      if (!worldSet) {
+        targetWorld.observers().nightSkippedObserver = [&, wp]() {
+          assertMainThread("nightSkippedObserver");
+          const DimensionTypeSpec &dim = wp->dimension();
+          if (!dim.hasSkyLight || dim.hasFixedTime)
+            return;
+          if (wp->rules.advanceTime) {
+            const std::int64_t current = wp->dayTime();
+            const std::int64_t from = ((current % 24000) + 24000) % 24000;
+            const std::int64_t nextMorning = static_cast<std::int64_t>(
+                static_cast<std::uint64_t>(current) +
+                static_cast<std::uint64_t>(24000 - from));
+            wp->setDayTime(nextMorning);
+            wp->updateSkyBrightness();
+            for (auto &c : connections) {
+              if (isConnectionActive(*c) && !c->session->closed()) {
+                c->session->sendSetTime();
+                flushConnection(c);
+              }
+            }
+          }
+          if (wp->rules.advanceWeather &&
+              (wp->isRaining() || wp->weather().raining ||
+               wp->weather().thundering)) {
+            wp->resetWeatherCycle();
+          }
+        };
+      }
     };
     if (worldSet) {
       teardown.trackWorldSet(&*worldSet);
       for (const auto &level : worldSet->levels())
         bindDimensionObservers(*level->world, level->chunkManager.get());
+      worldSet->setWorldClockChangedHandler([&](BuiltinWorldClock clock) {
+        assertMainThread("worldClockChangedHandler");
+        for (auto &c : connections) {
+          if (isConnectionActive(*c) && !c->session->closed()) {
+            c->session->sendWorldClockUpdate(clock);
+            flushConnection(c);
+          }
+        }
+      });
       worldSet->setPlayerPortalTransferHandler(
           [&](const PlayerPortalTransferRequest &req) -> bool {
             if (!req.playerEntity)

@@ -1748,6 +1748,9 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
   addIntRule("players_nether_portal_creative_delay",
              &WorldGameRules::playersNetherPortalCreativeDelay, 0,
              std::numeric_limits<int>::max(), 0, {"0", "1"});
+  addIntRule("players_sleeping_percentage",
+             &WorldGameRules::playersSleepingPercentage, 0,
+             std::numeric_limits<int>::max(), 100, {"100", "0", "50"});
 
   dispatcher.registerCommand(std::move(rule));
 }

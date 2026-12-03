@@ -74,6 +74,8 @@ struct WorldGameRules {
   bool commandBlockOutput = true;
   bool sendCommandFeedback = true;
   int maxCommandChainLength = 65536;
+  // 26.1 GameRules.PLAYERS_SLEEPING_PERCENTAGE (`minecraft:players_sleeping_percentage`，默认 100)。
+  int playersSleepingPercentage = 100;
 };
 
 } // namespace tuff

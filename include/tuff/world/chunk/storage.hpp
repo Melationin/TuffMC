@@ -50,6 +50,8 @@ public:
   const WorldClockState &state(BuiltinWorldClock clock) const;
   // 仅当请求的状态与当前状态存在差异时返回 true 并标记脏状态；随后在 saveIfDirty 成功时写盘。
   bool setClock(BuiltinWorldClock clock, const WorldClockState &state);
+  // 推进时钟到下一个 `minecraft:wake_up_from_sleep` 清晨边界（24000 刻的下一个整数倍，并清零 partialTick）。
+  bool skipToWakeUpFromSleep(BuiltinWorldClock clock = BuiltinWorldClock::Overworld);
   // 遵循原版推进顺序：MinecraftServer.tickChildren 仅在 tick-rate 管理器正常运行（runsNormally）时
   // 调用 clocks.tick，再由 ServerClockManager.tick 结合 advanceTime 规则决定是否推进时钟。
   void tick(bool runsNormally, bool advanceTime);
