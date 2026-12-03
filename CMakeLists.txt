@@ -371,6 +371,7 @@ option(TUFF_BUILD_VANILLA_SERVER "Build the optional protocol 775 native server"
 if(TUFF_BUILD_VANILLA_SERVER)
   add_library(tuff_protocol
     src/world/item/item_wire_codec.cpp
+    src/network/crypto.cpp
     src/network/wire.cpp
     src/network/session.cpp
     src/network/session_world_interaction.cpp
@@ -403,7 +404,7 @@ if(TUFF_BUILD_VANILLA_SERVER)
     target_link_options(tuff_server PRIVATE -municode)
   endif()
   if(BUILD_TESTING)
-    foreach(name wire protocol outbox light_protocol world_clock_protocol player_protocol vanilla_parity_stage_d station_menus_stage1 station_menus_stage2 block_entities_beacon block_entities_command_block block_entities_structure_block block_entities_jigsaw block_entities_test_blocks)
+    foreach(name wire protocol protocol_auth_compression_hash outbox light_protocol world_clock_protocol player_protocol vanilla_parity_stage_d station_menus_stage1 station_menus_stage2 block_entities_beacon block_entities_command_block block_entities_structure_block block_entities_jigsaw block_entities_test_blocks)
       add_executable(${name}_tests tests/${name}_tests.cpp)
       target_link_libraries(${name}_tests PRIVATE tuff_protocol tuff_allocator)
       if(MSVC)

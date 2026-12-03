@@ -345,6 +345,7 @@ struct ConnectionTransport {
   std::size_t nextPacket = 0;
   Bytes pending;
   std::size_t sent = 0;
+  std::optional<crypto::Aes128Cfb8> txCipher;
   std::atomic<bool> dead{false};
   std::atomic<bool> closing{false};
   std::atomic<bool> backpressureCounted{false};
@@ -497,43 +498,28 @@ private:
                 transport.outbox.complete(transport.encoding);
               continue;
             }
-            if (!packet.deferred && packet.packetId >= 0) {
+            if (transport.pending.size() == transport.sent) {
+              transport.pending.clear();
+              transport.sent = 0;
+            }
+            if (!unlimitedNetwork_ && !packet.deferred && packet.packetId >= 0) {
               const std::size_t estSize = packet.bytes.size() + 10;
-              if (!unlimitedNetwork_ &&
-                  (estSize > maxQueuedOutputBytes ||
-                   transport.pending.size() - transport.sent >
-                       maxQueuedOutputBytes - estSize)) {
-                recordBackpressureDisconnect(transport);
-                break;
-              }
-              const std::size_t prevSize = transport.pending.size();
-              frameInto(transport.pending, packet.packetId, packet.bytes);
-              if (!unlimitedNetwork_ &&
+              if (estSize > maxQueuedOutputBytes ||
                   transport.pending.size() - transport.sent >
-                      maxQueuedOutputBytes) {
-                transport.pending.resize(prevSize);
+                      maxQueuedOutputBytes - estSize) {
                 recordBackpressureDisconnect(transport);
                 break;
               }
-            } else {
-              Bytes produced = packet.deferred ? packet.deferred()
-                                               : std::move(packet.bytes);
-              if (!unlimitedNetwork_ &&
-                  (produced.size() > maxQueuedOutputBytes ||
-                   transport.pending.size() - transport.sent >
-                       maxQueuedOutputBytes - produced.size())) {
-                recordBackpressureDisconnect(transport);
-                break;
-              }
-              if (!produced.empty()) {
-                if (transport.pending.size() == transport.sent) {
-                  transport.pending = std::move(produced);
-                  transport.sent = 0;
-                } else {
-                  transport.pending.insert(transport.pending.end(),
-                                           produced.begin(), produced.end());
-                }
-              }
+            }
+            const std::size_t prevSize = transport.pending.size();
+            appendEncodedOutPacket(transport.pending, packet,
+                                   transport.txCipher);
+            if (!unlimitedNetwork_ &&
+                transport.pending.size() - transport.sent >
+                    maxQueuedOutputBytes) {
+              transport.pending.resize(prevSize);
+              recordBackpressureDisconnect(transport);
+              break;
             }
           } catch (...) {
             transport.dead.store(true, std::memory_order_release);
@@ -769,7 +755,7 @@ int runServer(int argc, char **argv) {
                "[--data-pack path ...] [--worldgen directory | --no-worldgen] "
                "[--worldgen-threads N] "
                "[--no-light] [--sync-worldgen-light|--async-worldgen-light] [--eager-autosave] "
-               "[--wait-light-before-send] [--region-compression deflate|lz4|none]\n"
+               "[--wait-light-before-send] [--online-mode] [--compression-threshold N] [--region-compression deflate|lz4|none]\n"
                "Offline --world/--schematic modes do not save. "
                "--ticketed-world opens the overworld region and session.lock "
                "for writes; missing chunks are generated only when a "
@@ -811,6 +797,10 @@ int runServer(int argc, char **argv) {
       }
       if (arg == "--wait-light-before-send") {
         options.sendChunksBeforeLightReady = false;
+        continue;
+      }
+      if (arg == "--online-mode") {
+        options.onlineMode = true;
         continue;
       }
       if (arg == "--allow-unsupported") {
@@ -925,6 +915,9 @@ int runServer(int argc, char **argv) {
             std::abs(options.spawn.z) > 29999984 ||
             std::abs(options.spawn.y) > 20000000)
           throw ProtocolError("spawn must be finite x,y,z");
+      } else if (arg == "--compression-threshold") {
+        options.compressionThreshold =
+            integer(value, -1, static_cast<int>(maxUncompressedFrameSize));
       } else if (arg == "--region-compression") {
         if (!tuff::region::configureCompression(value))
           throw ProtocolError(
@@ -963,6 +956,10 @@ int runServer(int argc, char **argv) {
           std::filesystem::path(assets).parent_path() / "worldgen26_1";
       if (std::filesystem::is_directory(candidate))
         worldgenDirectory = candidate;
+    }
+    if (options.onlineMode && !options.rsaKeyPair) {
+      options.rsaKeyPair = std::make_shared<const crypto::RsaKeyPair>(
+          crypto::generateRsa1024KeyPair());
     }
     ProtocolData data(assets);
     std::unique_ptr<World> standaloneWorld;

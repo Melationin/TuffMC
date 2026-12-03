@@ -5,6 +5,7 @@
 #include "tuff/commands/command.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/network/crypto.hpp"
 #include "tuff/network/wire.hpp"
 #include <array>
 #include <atomic>
@@ -159,7 +160,18 @@ struct ServerOptions {
   bool unlimitedNetwork = false;
   // 区块就绪时立即下发客户端（即使光照尚未收敛），光照完成后再对仍可见区块补发 light_update。
   bool sendChunksBeforeLightReady = true;
+  // 协议 775 zlib 压缩阈值（字节）；< 0 表示禁用压缩（默认 -1 以兼容离线单测与无压缩链路）。
+  int compressionThreshold = -1;
+  // 是否启用在线正版登录验证与 AES-128-CFB8 链路加密。
+  bool onlineMode = false;
+  // 在线模式使用的服务端 RSA-1024 密钥对；若为 nullptr 且启用 onlineMode，Session 将按需生成。
+  std::shared_ptr<const crypto::RsaKeyPair> rsaKeyPair;
+  // 可注入的正版会话校验回调（默认调用 Mojang sessionserver hasJoined）。
+  crypto::AuthVerifierFn authVerifier;
 };
+// 按 OutPacket 描述将包体编码/压缩并（按需在更新 txCipher 后）加密追加写入 dst。
+void appendEncodedOutPacket(Bytes &dst, OutPacket &packet,
+                            std::optional<crypto::Aes128Cfb8> &txCipher);
 // 单条连接的确定性协议状态机，与底层 Socket I/O 完全解耦，便于独立单测与无锁主循环推进。
 // 所有成员调用以及 World::tick 均在服务端主线程上串行执行。
 class Session {
@@ -305,6 +317,11 @@ private:
     bool wasOnGround = false;
   };
   void handle(Reader &);
+  void handleLoginKey(Reader &);
+  void completeLogin();
+  int activeCompressionThreshold() const noexcept {
+    return txCompressionActive_ ? options_.compressionThreshold : -1;
+  }
   void play(int, Reader &);
   void join();
   void finishJoin();
@@ -489,9 +506,17 @@ private:
   const command::Context *commandContext_ = nullptr;
   const WorldClocks *worldClocks_ = nullptr;
   bool advanceTime_ = true;
+  enum class LoginState { Hello, Key, Finished };
   Phase phase_ = Phase::Handshake;
+  LoginState loginState_ = LoginState::Hello;
   bool awaitingKnownPacks_ = false, finishSent_ = false,
        teleportPending_ = true;
+  bool rxCompressionActive_ = false, txCompressionActive_ = false,
+       encryptionEnabled_ = false;
+  std::array<std::uint8_t, 4> challenge_{};
+  std::shared_ptr<const crypto::RsaKeyPair> rsaKeyPair_;
+  std::vector<crypto::AuthProfileProperty> loginProperties_;
+  std::optional<crypto::Aes128Cfb8> rxCipher_, txCipher_;
   bool sneaking_ = false;
   int gameMode_ = 1;
   std::uint64_t configuredBlockTagRevision_ = 0;

@@ -3,8 +3,10 @@
 // 协议注册表映射、线程安全的冻结区块/光照快照以及异步延迟发包描述符 OutPacket。
 #include "parallel_hashmap/phmap.h"
 #include "tuff/world/level/world.hpp"
+#include <array>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -62,11 +64,43 @@ struct Reader {
 };
 // Minecraft 的 Varint21FrameDecoder 最多允许 3 个长度前缀字节，单帧上限为 2097151 字节。
 inline constexpr std::size_t maxFrameSize = 2097151;
+// CompressionEncoder / CompressionDecoder 允许的解压后最大包体长度（8 MiB）。
+inline constexpr std::size_t maxUncompressedFrameSize = 8 * 1024 * 1024;
 // 零临时分配就地封帧：计算长度前缀并直接追加写入 dst 末尾。
 void frameInto(Bytes &dst, int packetId, std::span<const std::uint8_t> payload);
 Bytes frame(int packetId, std::span<const std::uint8_t> payload);
+// 协议 775 zlib 压缩封帧与解帧：匹配 CompressionEncoder / CompressionDecoder。
+void frameBodyCompressedInto(Bytes &dst, std::span<const std::uint8_t> body,
+                             int threshold);
+void frameCompressedInto(Bytes &dst, int packetId,
+                         std::span<const std::uint8_t> payload, int threshold);
+Bytes frameCompressed(int packetId, std::span<const std::uint8_t> payload,
+                      int threshold);
+Bytes decodeCompressedBody(std::span<const std::uint8_t> frameBody,
+                           int threshold, bool validateThreshold = true);
+Bytes decodeCompressedFrame(std::span<const std::uint8_t> framedPacket,
+                            int threshold, bool validateThreshold = true);
+std::optional<Bytes> popCompressedFrame(Bytes &input, int threshold,
+                                        bool validateThreshold = true);
+std::optional<Bytes> popCompressedFrameView(std::span<const std::uint8_t> input,
+                                            std::size_t &offset, int threshold,
+                                            bool validateThreshold = true);
+inline void framePacketInto(Bytes &dst, int packetId,
+                            std::span<const std::uint8_t> payload,
+                            int compressionThreshold) {
+  if (compressionThreshold >= 0)
+    frameCompressedInto(dst, packetId, payload, compressionThreshold);
+  else
+    frameInto(dst, packetId, payload);
+}
+inline Bytes framePacket(int packetId, std::span<const std::uint8_t> payload,
+                         int compressionThreshold) {
+  return compressionThreshold >= 0
+             ? frameCompressed(packetId, payload, compressionThreshold)
+             : frame(packetId, payload);
+}
 // 从入站缓冲中消费恰好一个完整协议帧并返回包体（含包 ID）；
-// 若长度前缀或载荷尚不完整则保持 input 原封不动。本服务端不协商压缩。
+// 若长度前缀或载荷尚不完整则保持 input 原封不动。
 std::optional<Bytes> popFrame(Bytes &input);
 // 零拷贝游标解帧：从 input[offset...] 读取完整协议帧视图并前移 offset；
 // 若长度前缀或载荷尚不完整则返回 std::nullopt 且不修改 offset。
@@ -241,6 +275,10 @@ struct OutPacket {
   // 主线程设置的取消令牌，用于在区块卸载或重载代际更替时跳过过期任务；
   // 已取消的条目不产生任何字节且绝不访问实时 World 状态。
   std::function<bool()> stillValid;
+  int compressionThreshold = -1;   // >= 0 时按协议 775 zlib 压缩封帧
+  bool preframedBody = false;      // bytes 已含未压缩长度前缀，开启压缩时需重封帧
+  bool encrypted = false;          // true 时在写线程最后阶段经 AES-128-CFB8 加密
+  std::optional<std::array<std::uint8_t, 16>> enableTxEncryptionKey;
 };
 inline constexpr std::size_t maxQueuedOutputBytes = 16 * 1024 * 1024;
 inline constexpr std::size_t maxQueuedOutputPackets = 65536;

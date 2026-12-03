@@ -336,6 +336,12 @@ Session::Session(World &world, const ProtocolData &data, ServerOptions options)
               : normalizeDimensionId(options_.dimensionTypeId)),
       position_(options_.spawn) {
   options_.viewDistance = std::clamp(options_.viewDistance, 2, maxViewDistance);
+  if (options_.onlineMode) {
+    rsaKeyPair_ = options_.rsaKeyPair
+                      ? options_.rsaKeyPair
+                      : std::make_shared<const crypto::RsaKeyPair>(
+                            crypto::generateRsa1024KeyPair());
+  }
   availableChunks_.reserve(options_.chunks.size());
   for (const auto &[cx, cz] : options_.chunks)
     availableChunks_.insert(packChunkPosKey(cx, cz));
@@ -526,15 +532,58 @@ void Session::sendWorldClockUpdate(BuiltinWorldClock clock) {
   writeWorldClock(out, clock);
   packet(data_.playClientbound.setTime, std::move(out));
 }
+void appendEncodedOutPacket(Bytes &dst, OutPacket &packet,
+                            std::optional<crypto::Aes128Cfb8> &txCipher) {
+  if (packet.enableTxEncryptionKey)
+    txCipher.emplace(*packet.enableTxEncryptionKey);
+  if (packet.stillValid && !packet.stillValid())
+    return;
+  const std::size_t prevSize = dst.size();
+  if (packet.deferred) {
+    Bytes produced = packet.deferred();
+    if (produced.empty())
+      return;
+    if (dst.empty())
+      dst = std::move(produced);
+    else
+      dst.insert(dst.end(), produced.begin(), produced.end());
+  } else if (packet.packetId >= 0) {
+    framePacketInto(dst, packet.packetId, packet.bytes,
+                    packet.compressionThreshold);
+  } else if (!packet.bytes.empty()) {
+    if (packet.preframedBody && packet.compressionThreshold >= 0) {
+      std::size_t off = 0;
+      const auto body = popFrameView(packet.bytes, off);
+      if (!body || off != packet.bytes.size())
+        throw ProtocolError("invalid preframed packet");
+      frameBodyCompressedInto(dst, *body, packet.compressionThreshold);
+    } else if (dst.empty()) {
+      dst = std::move(packet.bytes);
+    } else {
+      dst.insert(dst.end(), packet.bytes.begin(), packet.bytes.end());
+    }
+  } else {
+    return;
+  }
+  if (packet.encrypted) {
+    if (!txCipher)
+      throw ProtocolError("tx encryption requested without cipher");
+    txCipher->encryptInPlace(std::span<std::uint8_t>(dst).subspan(prevSize));
+  }
+}
+
 void Session::packet(int id, const Writer &payload) {
   if (closed())
     return;
-  // Framing is a full payload copy; leave it to the writer thread.
-  enqueue(OutPacket{payload.data, id, {}});
+  // Framing/compression/encryption is left to takeOutput() or the writer thread.
+  enqueue(OutPacket{payload.data, id, {}, 0, {}, activeCompressionThreshold(),
+                    false, encryptionEnabled_, std::nullopt});
 }
 void Session::packet(int id, Writer &&payload) {
   if (!closed())
-    enqueue(OutPacket{std::move(payload.data), id, {}});
+    enqueue(OutPacket{std::move(payload.data), id, {}, 0, {},
+                      activeCompressionThreshold(), false, encryptionEnabled_,
+                      std::nullopt});
 }
 void Session::enqueue(OutPacket item) {
   if (closed())
@@ -560,13 +609,16 @@ void Session::enqueue(OutPacket item) {
   output_.push_back(std::move(item));
 }
 void Session::queue(Bytes bytes) {
-  enqueue(OutPacket{std::move(bytes), -1, {}});
+  enqueue(OutPacket{std::move(bytes), -1, {}, 0, {},
+                    activeCompressionThreshold(), true, encryptionEnabled_,
+                    std::nullopt});
 }
 void Session::queueDeferred(std::function<Bytes()> producer,
                             std::size_t retainedBytes,
                             std::function<bool()> stillValid) {
   enqueue(OutPacket{{}, -1, std::move(producer), retainedBytes,
-                    std::move(stillValid)});
+                    std::move(stillValid), -1, false, encryptionEnabled_,
+                    std::nullopt});
 }
 void Session::send(std::string_view name, const Writer &payload) {
   if (closed())
@@ -589,11 +641,8 @@ std::vector<Bytes> Session::takeOutput() {
   std::vector<Bytes> packets;
   packets.reserve(items.size());
   for (auto &item : items) {
-    if (item.stillValid && !item.stillValid())
-      continue;
-    Bytes produced = item.deferred ? item.deferred()
-                      : item.packetId >= 0 ? frame(item.packetId, item.bytes)
-                                           : std::move(item.bytes);
+    Bytes produced;
+    appendEncodedOutPacket(produced, item, txCipher_);
     if (!produced.empty())
       packets.push_back(std::move(produced));
   }
@@ -624,14 +673,36 @@ void Session::receive(std::span<const std::uint8_t> bytes) {
   try {
     if (input_.size() + bytes.size() > 2 * maxFrameSize)
       throw ProtocolError("input backlog exceeded");
+    const std::size_t appendOffset = input_.size();
     input_.insert(input_.end(), bytes.begin(), bytes.end());
+    if (rxCipher_) {
+      rxCipher_->decryptInPlace(
+          std::span<std::uint8_t>(input_).subspan(appendOffset));
+    }
     std::size_t offset = 0;
     int count = 0;
-    while (auto body = popFrameView(input_, offset)) {
+    while (true) {
+      std::optional<Bytes> compressedOwned;
+      std::optional<std::span<const std::uint8_t>> body;
+      if (rxCompressionActive_) {
+        compressedOwned = popCompressedFrameView(input_, offset,
+                                                 options_.compressionThreshold);
+        if (compressedOwned)
+          body = *compressedOwned;
+      } else {
+        body = popFrameView(input_, offset);
+      }
+      if (!body)
+        break;
       if (++count > 4096)
         throw ProtocolError("too many packets in one read");
+      const bool hadRxCipher = rxCipher_.has_value();
       Reader reader(*body);
       handle(reader);
+      if (!hadRxCipher && rxCipher_ && offset < input_.size()) {
+        rxCipher_->decryptInPlace(
+            std::span<std::uint8_t>(input_).subspan(offset));
+      }
       if (closed())
         break;
     }
@@ -678,7 +749,7 @@ void Session::handle(Reader &in) {
     } else
       throw ProtocolError("bad status packet");
   } else if (phase_ == Phase::Login) {
-    if (id == 0 && username_.empty()) {
+    if (id == 0 && loginState_ == LoginState::Hello && username_.empty()) {
       username_ = in.string(16);
       if (username_.empty() ||
           !std::all_of(username_.begin(), username_.end(), [](unsigned char c) {
@@ -689,13 +760,29 @@ void Session::handle(Reader &in) {
       (void)in.raw(16);
       if (!in.empty())
         throw ProtocolError("bad hello");
-      uuid_ = offlineUuid(username_);
-      Writer out;
-      uuid(out, uuid_);
-      out.string(username_);
-      out.varInt(0);
-      send("login_finished", out);
-    } else if (id == 3 && !username_.empty() && in.empty()) {
+      if (options_.onlineMode) {
+        if (!rsaKeyPair_)
+          throw ProtocolError("missing rsa key pair");
+        crypto::secureRandomBytes(challenge_);
+        loginState_ = LoginState::Key;
+        Writer out;
+        out.string("");
+        out.varInt(
+            static_cast<std::int32_t>(rsaKeyPair_->publicKey.spkiDer.size()));
+        out.raw(rsaKeyPair_->publicKey.spkiDer);
+        out.varInt(static_cast<std::int32_t>(challenge_.size()));
+        out.raw(challenge_);
+        out.bool_(true);
+        send("hello", std::move(out));
+      } else {
+        uuid_ = offlineUuid(username_);
+        loginProperties_.clear();
+        completeLogin();
+      }
+    } else if (id == 1 && loginState_ == LoginState::Key) {
+      handleLoginKey(in);
+    } else if (id == 3 && loginState_ == LoginState::Finished &&
+               !username_.empty() && in.empty()) {
       phase_ = Phase::Configuration;
       // Offer no known packs: all registry values in the exported stream are
       // present. This also avoids trusting a different patch client's cache.
@@ -738,6 +825,76 @@ void Session::handle(Reader &in) {
     // Client information, brand payload and optional pong need no world state.
   } else if (phase_ == Phase::Play)
     play(id, in);
+}
+
+void Session::handleLoginKey(Reader &in) {
+  auto readByteArray =
+      [&](std::size_t maxBytes) -> std::span<const std::uint8_t> {
+    const int len = in.varInt();
+    if (len < 0 || static_cast<std::size_t>(len) > maxBytes)
+      throw ProtocolError("invalid byte array length");
+    return in.raw(static_cast<std::size_t>(len));
+  };
+  const auto encryptedSecret = readByteArray(512);
+  const auto encryptedChallenge = readByteArray(512);
+  if (!in.empty() || !rsaKeyPair_)
+    throw ProtocolError("bad key packet");
+  const auto secret = crypto::rsaDecryptPkcs1v15(*rsaKeyPair_, encryptedSecret);
+  const auto decryptedChallenge =
+      crypto::rsaDecryptPkcs1v15(*rsaKeyPair_, encryptedChallenge);
+  if (!secret || secret->size() != 16 || !decryptedChallenge ||
+      decryptedChallenge->size() != challenge_.size() ||
+      !std::equal(challenge_.begin(), challenge_.end(),
+                  decryptedChallenge->begin())) {
+    throw ProtocolError("invalid encryption challenge or secret");
+  }
+  std::array<std::uint8_t, 16> sharedSecret{};
+  std::copy_n(secret->begin(), 16, sharedSecret.begin());
+  rxCipher_.emplace(sharedSecret);
+  encryptionEnabled_ = true;
+  OutPacket enableTx{};
+  enableTx.enableTxEncryptionKey = sharedSecret;
+  enqueue(std::move(enableTx));
+
+  const std::string serverHash =
+      crypto::digestData("", sharedSecret, rsaKeyPair_->publicKey.spkiDer);
+  const auto verifier =
+      options_.authVerifier
+          ? options_.authVerifier
+          : crypto::AuthVerifierFn(&crypto::defaultMojangHasJoinedVerifier);
+  const auto profile = verifier(username_, serverHash);
+  if (!profile) {
+    disconnect("Failed to verify username!");
+    return;
+  }
+  if (!profile->name.empty())
+    username_ = profile->name;
+  uuid_ = profile->uuid;
+  loginProperties_ = profile->properties;
+  completeLogin();
+}
+
+void Session::completeLogin() {
+  if (options_.compressionThreshold >= 0) {
+    Writer compOut;
+    compOut.varInt(options_.compressionThreshold);
+    send("login_compression", std::move(compOut));
+    rxCompressionActive_ = true;
+    txCompressionActive_ = true;
+  }
+  loginState_ = LoginState::Finished;
+  Writer out;
+  uuid(out, uuid_);
+  out.string(username_);
+  out.varInt(static_cast<std::int32_t>(loginProperties_.size()));
+  for (const auto &prop : loginProperties_) {
+    out.string(prop.name);
+    out.string(prop.value);
+    out.bool_(prop.signature.has_value());
+    if (prop.signature)
+      out.string(*prop.signature);
+  }
+  send("login_finished", std::move(out));
 }
 
 void Session::positionPacket(Writer &out, Vec3 pos, Vec3 motion, float yaw,

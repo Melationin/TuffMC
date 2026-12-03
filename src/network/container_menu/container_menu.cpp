@@ -1185,18 +1185,20 @@ void Session::handleMenuPickupAllClick(MenuClickContext &ctx, int slotNum,
 
 void Session::containerClick(Reader &in) {
   const int cid = in.varInt();
-  (void)in.varInt(); // stateId
+  const int clientStateId = in.varInt();
   const int slotNum = in.i16();
   const int buttonNum = static_cast<int>(static_cast<std::int8_t>(in.u8()));
   const int input = in.varInt();
   const int changedCount = in.varInt();
   if (changedCount < 0 || changedCount > 128)
     throw ProtocolError("invalid container_click slot count");
+  std::vector<std::pair<int, HashedStack>> changedSlots;
+  changedSlots.reserve(static_cast<std::size_t>(changedCount));
   for (int i = 0; i < changedCount; ++i) {
-    (void)in.i16();
-    skipHashedStack(in);
+    const int changedSlot = in.i16();
+    changedSlots.emplace_back(changedSlot, readHashedStack(in));
   }
-  skipHashedStack(in); // carried item
+  const HashedStack clientCarried = readHashedStack(in);
   if (!in.empty())
     throw ProtocolError("trailing container_click data");
 
@@ -1335,7 +1337,7 @@ void Session::containerClick(Reader &in) {
   awardFurnaceXpOnOutputTake(furnaceSlot2Before, ctx);
   syncHeldEquipment();
   if (isPlayerInv) {
-    sendPlayerInventoryContent();
+    updateCraftingOutput();
   } else {
     if (ctx.isEnchantmentMenu) {
       if (ctx.containerMutated)
@@ -1352,8 +1354,34 @@ void Session::containerClick(Reader &in) {
     } else if (ctx.containerMutated) {
       ctx.view.setChanged(*world_);
     }
-    ++openContainer_->stateId;
-    sendContainerContent();
+  }
+
+  const int expectedStateId = isPlayerInv ? 0 : openContainer_->stateId;
+  const bool hasClientHashes =
+      !changedSlots.empty() || clientCarried.present;
+  bool hashMismatch = (clientStateId != expectedStateId);
+  for (const auto &[changedSlotIdx, hashed] : changedSlots) {
+    if (changedSlotIdx < 0 || changedSlotIdx >= ctx.totalSlots ||
+        !hashedStackMatches(data_.registry, hashed,
+                            getMenuSlot(ctx, changedSlotIdx))) {
+      hashMismatch = true;
+      break;
+    }
+  }
+  if (!hashMismatch &&
+      !hashedStackMatches(data_.registry, clientCarried, carriedItem_)) {
+    hashMismatch = true;
+  }
+  const bool sendFullResync = !hasClientHashes || hashMismatch;
+
+  if (isPlayerInv) {
+    if (sendFullResync)
+      sendPlayerInventoryContent();
+  } else {
+    if (sendFullResync) {
+      ++openContainer_->stateId;
+      sendContainerContent();
+    }
     if (isFurnaceType(openContainer_->type))
       sendFurnaceMenuData(false);
     else if (openContainer_->type == BlockEntityType::Crafter)

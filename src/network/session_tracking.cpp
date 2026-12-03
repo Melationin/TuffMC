@@ -474,9 +474,11 @@ void Session::sendChunkBatch() {
     // and chunk_batch_finished. It must not be cancelled independently. A later
     // forget_level_chunk removes it in order; only dynamic light updates use the
     // lifecycle token for cancellation.
+    const int compressionThreshold = activeCompressionThreshold();
     queueDeferred([snapshot = std::move(snapshot), chunkPacket, x, z,
-                   &registry]() {
-      return frame(chunkPacket, encodeChunk(snapshot, x, z, registry));
+                   &registry, compressionThreshold]() {
+      return framePacket(chunkPacket, encodeChunk(snapshot, x, z, registry),
+                         compressionThreshold);
     }, retainedBytes);
     if (closed())
       return;
@@ -555,10 +557,13 @@ void Session::lightPublished(
     const auto token = generation->second;
     const int packetId = data_.playClientbound.lightUpdate;
     const auto retained = update.retainedBytes();
-    queueDeferred([update = std::move(update), packetId, token]() {
+    const int compressionThreshold = activeCompressionThreshold();
+    queueDeferred([update = std::move(update), packetId, token,
+                   compressionThreshold]() {
       if (!token->load(std::memory_order_acquire))
         return Bytes{};
-      return frame(packetId, encodeLightUpdate(update));
+      return framePacket(packetId, encodeLightUpdate(update),
+                         compressionThreshold);
     }, retained, [token] {
       return token->load(std::memory_order_acquire);
     });

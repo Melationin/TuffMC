@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1241,23 +1242,872 @@ StreamCodec<ItemStack>::read(Reader &in, const Registry &registry) {
   }
 }
 
-void skipHashedStack(Reader &in) {
-  if (!in.bool_())
+namespace {
+
+constexpr std::array<std::string_view, 110> kDataComponentNames{{
+    "minecraft:custom_data",
+    "minecraft:max_stack_size",
+    "minecraft:max_damage",
+    "minecraft:damage",
+    "minecraft:unbreakable",
+    "minecraft:use_effects",
+    "minecraft:custom_name",
+    "minecraft:minimum_attack_charge",
+    "minecraft:damage_type",
+    "minecraft:item_name",
+    "minecraft:item_model",
+    "minecraft:lore",
+    "minecraft:rarity",
+    "minecraft:enchantments",
+    "minecraft:can_place_on",
+    "minecraft:can_break",
+    "minecraft:attribute_modifiers",
+    "minecraft:custom_model_data",
+    "minecraft:tooltip_display",
+    "minecraft:repair_cost",
+    "minecraft:creative_slot_lock",
+    "minecraft:enchantment_glint_override",
+    "minecraft:intangible_projectile",
+    "minecraft:food",
+    "minecraft:consumable",
+    "minecraft:use_remainder",
+    "minecraft:use_cooldown",
+    "minecraft:damage_resistant",
+    "minecraft:tool",
+    "minecraft:weapon",
+    "minecraft:attack_range",
+    "minecraft:enchantable",
+    "minecraft:equippable",
+    "minecraft:repairable",
+    "minecraft:glider",
+    "minecraft:tooltip_style",
+    "minecraft:death_protection",
+    "minecraft:blocks_attacks",
+    "minecraft:piercing_weapon",
+    "minecraft:kinetic_weapon",
+    "minecraft:swing_animation",
+    "minecraft:additional_trade_cost",
+    "minecraft:stored_enchantments",
+    "minecraft:dye",
+    "minecraft:dyed_color",
+    "minecraft:map_color",
+    "minecraft:map_id",
+    "minecraft:map_decorations",
+    "minecraft:map_post_processing",
+    "minecraft:charged_projectiles",
+    "minecraft:bundle_contents",
+    "minecraft:potion_contents",
+    "minecraft:potion_duration_scale",
+    "minecraft:suspicious_stew_effects",
+    "minecraft:writable_book_content",
+    "minecraft:written_book_content",
+    "minecraft:trim",
+    "minecraft:debug_stick_state",
+    "minecraft:entity_data",
+    "minecraft:bucket_entity_data",
+    "minecraft:block_entity_data",
+    "minecraft:instrument",
+    "minecraft:provides_trim_material",
+    "minecraft:ominous_bottle_amplifier",
+    "minecraft:jukebox_playable",
+    "minecraft:provides_banner_patterns",
+    "minecraft:recipes",
+    "minecraft:lodestone_tracker",
+    "minecraft:firework_explosion",
+    "minecraft:fireworks",
+    "minecraft:profile",
+    "minecraft:note_block_sound",
+    "minecraft:banner_patterns",
+    "minecraft:base_color",
+    "minecraft:pot_decorations",
+    "minecraft:container",
+    "minecraft:block_state",
+    "minecraft:bees",
+    "minecraft:lock",
+    "minecraft:container_loot",
+    "minecraft:break_sound",
+    "minecraft:villager/variant",
+    "minecraft:wolf/variant",
+    "minecraft:wolf/sound_variant",
+    "minecraft:wolf/collar",
+    "minecraft:fox/variant",
+    "minecraft:salmon/size",
+    "minecraft:parrot/variant",
+    "minecraft:tropical_fish/pattern",
+    "minecraft:tropical_fish/base_color",
+    "minecraft:tropical_fish/pattern_color",
+    "minecraft:mooshroom/variant",
+    "minecraft:rabbit/variant",
+    "minecraft:pig/variant",
+    "minecraft:pig/sound_variant",
+    "minecraft:cow/variant",
+    "minecraft:cow/sound_variant",
+    "minecraft:chicken/variant",
+    "minecraft:chicken/sound_variant",
+    "minecraft:zombie_nautilus/variant",
+    "minecraft:frog/variant",
+    "minecraft:horse/variant",
+    "minecraft:painting/variant",
+    "minecraft:llama/variant",
+    "minecraft:axolotl/variant",
+    "minecraft:cat/variant",
+    "minecraft:cat/sound_variant",
+    "minecraft:cat/collar",
+    "minecraft:sheep/color",
+    "minecraft:shulker/color",
+}};
+
+constexpr std::array<std::uint32_t, 256> makeCrc32cTable() noexcept {
+  std::array<std::uint32_t, 256> t{};
+  for (std::uint32_t i = 0; i < 256; ++i) {
+    std::uint32_t c = i;
+    for (int b = 0; b < 8; ++b)
+      c = (c & 1u) ? (0x82F63B78u ^ (c >> 1u)) : (c >> 1u);
+    t[i] = c;
+  }
+  return t;
+}
+constexpr auto kCrc32cTable = makeCrc32cTable();
+
+class Crc32cHasher {
+public:
+  void putByte(std::uint8_t b) noexcept {
+    crc_ = kCrc32cTable[(crc_ ^ b) & 0xFFu] ^ (crc_ >> 8u);
+  }
+  void putBytes(std::span<const std::uint8_t> data) noexcept {
+    for (std::uint8_t b : data)
+      putByte(b);
+  }
+  void putInt16Le(std::int16_t v) noexcept {
+    const auto u = static_cast<std::uint16_t>(v);
+    putByte(static_cast<std::uint8_t>(u & 0xFFu));
+    putByte(static_cast<std::uint8_t>((u >> 8u) & 0xFFu));
+  }
+  void putInt32Le(std::int32_t v) noexcept {
+    const auto u = static_cast<std::uint32_t>(v);
+    putByte(static_cast<std::uint8_t>(u & 0xFFu));
+    putByte(static_cast<std::uint8_t>((u >> 8u) & 0xFFu));
+    putByte(static_cast<std::uint8_t>((u >> 16u) & 0xFFu));
+    putByte(static_cast<std::uint8_t>((u >> 24u) & 0xFFu));
+  }
+  void putInt64Le(std::int64_t v) noexcept {
+    const auto u = static_cast<std::uint64_t>(v);
+    for (int i = 0; i < 8; ++i)
+      putByte(static_cast<std::uint8_t>((u >> (i * 8)) & 0xFFu));
+  }
+  void putUnencodedUtf8AsUtf16Le(std::string_view utf8) {
+    std::vector<std::uint16_t> units;
+    units.reserve(utf8.size());
+    std::size_t i = 0;
+    while (i < utf8.size()) {
+      const std::uint8_t b0 = static_cast<std::uint8_t>(utf8[i]);
+      std::uint32_t cp = 0xFFFDu;
+      if (b0 < 0x80u) {
+        cp = b0;
+        ++i;
+      } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < utf8.size()) {
+        const std::uint8_t b1 = static_cast<std::uint8_t>(utf8[i + 1]);
+        if ((b1 & 0xC0u) == 0x80u) {
+          cp = ((b0 & 0x1Fu) << 6u) | (b1 & 0x3Fu);
+          i += 2;
+        } else {
+          ++i;
+        }
+      } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < utf8.size()) {
+        const std::uint8_t b1 = static_cast<std::uint8_t>(utf8[i + 1]);
+        const std::uint8_t b2 = static_cast<std::uint8_t>(utf8[i + 2]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+          cp = ((b0 & 0x0Fu) << 12u) | ((b1 & 0x3Fu) << 6u) | (b2 & 0x3Fu);
+          i += 3;
+        } else {
+          ++i;
+        }
+      } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < utf8.size()) {
+        const std::uint8_t b1 = static_cast<std::uint8_t>(utf8[i + 1]);
+        const std::uint8_t b2 = static_cast<std::uint8_t>(utf8[i + 2]);
+        const std::uint8_t b3 = static_cast<std::uint8_t>(utf8[i + 3]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u &&
+            (b3 & 0xC0u) == 0x80u) {
+          cp = ((b0 & 0x07u) << 18u) | ((b1 & 0x3Fu) << 12u) |
+               ((b2 & 0x3Fu) << 6u) | (b3 & 0x3Fu);
+          i += 4;
+        } else {
+          ++i;
+        }
+      } else {
+        ++i;
+      }
+      if (cp <= 0xFFFFu) {
+        units.push_back(static_cast<std::uint16_t>(cp));
+      } else {
+        cp -= 0x10000u;
+        units.push_back(static_cast<std::uint16_t>(0xD800u + (cp >> 10u)));
+        units.push_back(static_cast<std::uint16_t>(0xDC00u + (cp & 0x3FFu)));
+      }
+    }
+    putInt32Le(static_cast<std::int32_t>(units.size()));
+    for (std::uint16_t u : units)
+      putInt16Le(static_cast<std::int16_t>(u));
+  }
+  std::int32_t finishI32() const noexcept {
+    return static_cast<std::int32_t>(crc_ ^ 0xFFFFFFFFu);
+  }
+
+private:
+  std::uint32_t crc_ = 0xFFFFFFFFu;
+};
+
+std::string canonicalIdStr(std::string_view id) {
+  if (id.empty())
+    return {};
+  if (id.find(':') != std::string_view::npos)
+    return std::string(id);
+  return "minecraft:" + std::string(id);
+}
+
+std::int32_t hashFireworkExplosion(const FireworkExplosionData &exp) {
+  static constexpr std::array<std::string_view, 5> kShapeNames{{
+      "small_ball",
+      "large_ball",
+      "star",
+      "creeper",
+      "burst",
+  }};
+  const std::string_view shapeName =
+      exp.shape < kShapeNames.size() ? kShapeNames[exp.shape] : "small_ball";
+  std::vector<std::pair<std::int32_t, std::int32_t>> entries;
+  entries.emplace_back(hash_ops::stringVal("shape"),
+                       hash_ops::stringVal(shapeName));
+  if (!exp.colors.empty()) {
+    std::vector<std::int32_t> vals;
+    vals.reserve(exp.colors.size());
+    for (std::int32_t c : exp.colors)
+      vals.push_back(hash_ops::intVal(c));
+    entries.emplace_back(hash_ops::stringVal("colors"), hash_ops::list(vals));
+  }
+  if (!exp.fadeColors.empty()) {
+    std::vector<std::int32_t> vals;
+    vals.reserve(exp.fadeColors.size());
+    for (std::int32_t c : exp.fadeColors)
+      vals.push_back(hash_ops::intVal(c));
+    entries.emplace_back(hash_ops::stringVal("fade_colors"),
+                         hash_ops::list(vals));
+  }
+  if (exp.hasTrail) {
+    entries.emplace_back(hash_ops::stringVal("has_trail"),
+                         hash_ops::boolean(true));
+  }
+  if (exp.hasTwinkle) {
+    entries.emplace_back(hash_ops::stringVal("has_twinkle"),
+                         hash_ops::boolean(true));
+  }
+  return hash_ops::map(std::move(entries));
+}
+
+std::int32_t hashMobEffectDetailsMapEntries(
+    const MobEffectInstance &eff,
+    std::vector<std::pair<std::int32_t, std::int32_t>> &entries) {
+  if (eff.amplifier != 0) {
+    entries.emplace_back(
+        hash_ops::stringVal("amplifier"),
+        hash_ops::byteVal(static_cast<std::int8_t>(std::clamp(eff.amplifier, 0, 255))));
+  }
+  if (eff.duration != 0) {
+    entries.emplace_back(hash_ops::stringVal("duration"),
+                         hash_ops::intVal(eff.duration));
+  }
+  if (eff.ambient) {
+    entries.emplace_back(hash_ops::stringVal("ambient"),
+                         hash_ops::boolean(true));
+  }
+  if (!eff.visible) {
+    entries.emplace_back(hash_ops::stringVal("show_particles"),
+                         hash_ops::boolean(false));
+  }
+  // MobEffectInstance.Details.MAP_CODEC: Optional.of(d.showIcon()) always encodes show_icon.
+  entries.emplace_back(hash_ops::stringVal("show_icon"),
+                       hash_ops::boolean(eff.showIcon));
+  if (eff.hiddenEffect) {
+    std::vector<std::pair<std::int32_t, std::int32_t>> sub;
+    const std::int32_t hiddenHash =
+        hashMobEffectDetailsMapEntries(*eff.hiddenEffect, sub);
+    entries.emplace_back(hash_ops::stringVal("hidden_effect"), hiddenHash);
+  }
+  return hash_ops::map(std::move(entries));
+}
+
+std::int32_t hashMobEffectInstance(const MobEffectInstance &eff) {
+  std::vector<std::pair<std::int32_t, std::int32_t>> entries;
+  entries.emplace_back(hash_ops::stringVal("id"),
+                       hash_ops::stringVal(mobEffectDef(eff.effect).name));
+  return hashMobEffectDetailsMapEntries(eff, entries);
+}
+
+std::int32_t hashItemStackTemplate(const Registry &registry,
+                                   const ItemStack &sub) {
+  std::vector<std::pair<std::int32_t, std::int32_t>> entries;
+  const std::string itemName =
+      sub.item() ? canonicalIdStr(sub.item()->name()) : "minecraft:air";
+  entries.emplace_back(hash_ops::stringVal("id"),
+                       hash_ops::stringVal(itemName));
+  if (sub.count != 1) {
+    entries.emplace_back(hash_ops::stringVal("count"),
+                         hash_ops::intVal(sub.count));
+  }
+  if (sub.components) {
+    const HashedPatchMap subPatch =
+        hashItemComponents(registry, *sub.components);
+    if (!subPatch.addedComponents.empty()) {
+      std::vector<std::pair<std::int32_t, std::int32_t>> compEntries;
+      compEntries.reserve(subPatch.addedComponents.size());
+      for (const auto &[cid, h] : subPatch.addedComponents) {
+        const std::string_view cname = dataComponentNameById(cid);
+        if (!cname.empty())
+          compEntries.emplace_back(hash_ops::stringVal(cname), h);
+      }
+      if (!compEntries.empty()) {
+        entries.emplace_back(hash_ops::stringVal("components"),
+                             hash_ops::map(std::move(compEntries)));
+      }
+    }
+  }
+  return hash_ops::map(std::move(entries));
+}
+
+std::optional<std::int32_t> hashNbtTag(const nbt::Tag &tag, int depth = 0) {
+  if (depth > 32)
+    return std::nullopt;
+  switch (tag.type()) {
+  case 0: // End
+    return hash_ops::empty();
+  case 1: // Byte
+    return hash_ops::byteVal(static_cast<std::int8_t>(tag.asNumber()));
+  case 2: // Short
+    return hash_ops::shortVal(static_cast<std::int16_t>(tag.asNumber()));
+  case 3: // Int
+    return hash_ops::intVal(static_cast<std::int32_t>(tag.asNumber()));
+  case 4: // Long
+    return hash_ops::longVal(tag.asNumber());
+  case 5: // Float
+    return hash_ops::floatVal(static_cast<float>(tag.asReal()));
+  case 6: // Double
+    return hash_ops::doubleVal(tag.asReal());
+  case 7: // ByteArray
+    return hash_ops::byteArray(tag.asBytes());
+  case 8: // String
+    return hash_ops::stringVal(tag.asStringView());
+  case 9: { // List
+    std::vector<std::int32_t> elems;
+    const auto &items = tag.asList();
+    elems.reserve(items.size());
+    for (const auto &el : items) {
+      auto h = hashNbtTag(el, depth + 1);
+      if (!h)
+        return std::nullopt;
+      elems.push_back(*h);
+    }
+    return hash_ops::list(elems);
+  }
+  case 10: { // Compound
+    std::vector<std::pair<std::int32_t, std::int32_t>> entries;
+    for (const auto &[k, v] : tag.asCompound()) {
+      auto h = hashNbtTag(v, depth + 1);
+      if (!h)
+        return std::nullopt;
+      entries.emplace_back(hash_ops::stringVal(k), *h);
+    }
+    return hash_ops::map(std::move(entries));
+  }
+  case 11: // IntArray
+    return hash_ops::intArray(tag.asInts());
+  case 12: // LongArray
+    return hash_ops::longArray(tag.asLongs());
+  default:
+    return std::nullopt;
+  }
+}
+
+} // namespace
+
+std::uint32_t crc32c(std::span<const std::uint8_t> data) noexcept {
+  Crc32cHasher h;
+  h.putBytes(data);
+  return static_cast<std::uint32_t>(h.finishI32());
+}
+
+namespace hash_ops {
+
+std::int32_t empty() {
+  Crc32cHasher h;
+  h.putByte(1);
+  return h.finishI32();
+}
+
+std::int32_t boolean(bool value) {
+  Crc32cHasher h;
+  h.putByte(13);
+  h.putByte(value ? 1u : 0u);
+  return h.finishI32();
+}
+
+std::int32_t byteVal(std::int8_t value) {
+  Crc32cHasher h;
+  h.putByte(6);
+  h.putByte(static_cast<std::uint8_t>(value));
+  return h.finishI32();
+}
+
+std::int32_t shortVal(std::int16_t value) {
+  Crc32cHasher h;
+  h.putByte(7);
+  h.putInt16Le(value);
+  return h.finishI32();
+}
+
+std::int32_t intVal(std::int32_t value) {
+  Crc32cHasher h;
+  h.putByte(8);
+  h.putInt32Le(value);
+  return h.finishI32();
+}
+
+std::int32_t longVal(std::int64_t value) {
+  Crc32cHasher h;
+  h.putByte(9);
+  h.putInt64Le(value);
+  return h.finishI32();
+}
+
+std::int32_t floatVal(float value) {
+  std::int32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  Crc32cHasher h;
+  h.putByte(10);
+  h.putInt32Le(bits);
+  return h.finishI32();
+}
+
+std::int32_t doubleVal(double value) {
+  std::int64_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  Crc32cHasher h;
+  h.putByte(11);
+  h.putInt64Le(bits);
+  return h.finishI32();
+}
+
+std::int32_t stringVal(std::string_view utf8) {
+  Crc32cHasher h;
+  h.putByte(12);
+  h.putUnencodedUtf8AsUtf16Le(utf8);
+  return h.finishI32();
+}
+
+std::int32_t list(std::span<const std::int32_t> elementHashes) {
+  Crc32cHasher h;
+  h.putByte(4);
+  for (std::int32_t el : elementHashes)
+    h.putInt32Le(el);
+  h.putByte(5);
+  return h.finishI32();
+}
+
+std::int32_t map(std::vector<std::pair<std::int32_t, std::int32_t>> entries) {
+  std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
+    const auto ak = static_cast<std::uint32_t>(a.first);
+    const auto bk = static_cast<std::uint32_t>(b.first);
+    if (ak != bk)
+      return ak < bk;
+    return static_cast<std::uint32_t>(a.second) <
+           static_cast<std::uint32_t>(b.second);
+  });
+  Crc32cHasher h;
+  h.putByte(2);
+  for (const auto &[k, v] : entries) {
+    h.putInt32Le(k);
+    h.putInt32Le(v);
+  }
+  h.putByte(3);
+  return h.finishI32();
+}
+
+std::int32_t byteArray(std::span<const std::int8_t> values) {
+  Crc32cHasher h;
+  h.putByte(14);
+  for (std::int8_t v : values)
+    h.putByte(static_cast<std::uint8_t>(v));
+  h.putByte(15);
+  return h.finishI32();
+}
+
+std::int32_t intArray(std::span<const std::int32_t> values) {
+  Crc32cHasher h;
+  h.putByte(16);
+  for (std::int32_t v : values)
+    h.putInt32Le(v);
+  h.putByte(17);
+  return h.finishI32();
+}
+
+std::int32_t longArray(std::span<const std::int64_t> values) {
+  Crc32cHasher h;
+  h.putByte(18);
+  for (std::int64_t v : values)
+    h.putInt64Le(v);
+  h.putByte(19);
+  return h.finishI32();
+}
+
+} // namespace hash_ops
+
+std::optional<int> dataComponentIdByName(std::string_view name) {
+  const std::string canonical = canonicalIdStr(name);
+  for (std::size_t i = 0; i < kDataComponentNames.size(); ++i) {
+    if (kDataComponentNames[i] == canonical)
+      return static_cast<int>(i);
+  }
+  return std::nullopt;
+}
+
+std::string_view dataComponentNameById(int id) {
+  if (id < 0 || static_cast<std::size_t>(id) >= kDataComponentNames.size())
+    return {};
+  return kDataComponentNames[static_cast<std::size_t>(id)];
+}
+
+void writeHashedStack(Writer &out, const HashedStack &stack) {
+  out.bool_(stack.present);
+  if (!stack.present)
     return;
-  (void)in.varInt(); // item id
-  (void)in.varInt(); // count
+  out.varInt(stack.itemId);
+  out.varInt(stack.count);
+  out.varInt(static_cast<int>(stack.components.addedComponents.size()));
+  for (const auto &[cid, hash] : stack.components.addedComponents) {
+    out.varInt(cid);
+    out.i32(hash);
+  }
+  out.varInt(static_cast<int>(stack.components.removedComponents.size()));
+  for (int cid : stack.components.removedComponents)
+    out.varInt(cid);
+}
+
+HashedStack readHashedStack(Reader &in) {
+  HashedStack out;
+  out.present = in.bool_();
+  if (!out.present)
+    return out;
+  out.itemId = in.varInt();
+  out.count = in.varInt();
   const int added = in.varInt();
   if (added < 0 || added > 256)
     throw ProtocolError("invalid hashed stack components");
   for (int i = 0; i < added; ++i) {
-    (void)in.varInt();
-    (void)in.i32();
+    const int cid = in.varInt();
+    const std::int32_t hash = in.i32();
+    out.components.addedComponents[cid] = hash;
   }
   const int removed = in.varInt();
   if (removed < 0 || removed > 256)
     throw ProtocolError("invalid hashed stack removals");
+  out.components.removedComponents.reserve(static_cast<std::size_t>(removed));
   for (int i = 0; i < removed; ++i)
-    (void)in.varInt();
+    out.components.removedComponents.push_back(in.varInt());
+  std::sort(out.components.removedComponents.begin(),
+            out.components.removedComponents.end());
+  out.components.removedComponents.erase(
+      std::unique(out.components.removedComponents.begin(),
+                  out.components.removedComponents.end()),
+      out.components.removedComponents.end());
+  return out;
 }
+
+HashedPatchMap hashItemComponents(const Registry &registry,
+                                  const ItemComponentData &c) {
+  HashedPatchMap out;
+  if (c.maxStackSize)
+    out.addedComponents[1] = hash_ops::intVal(*c.maxStackSize);
+  if (c.maxDamage)
+    out.addedComponents[2] = hash_ops::intVal(*c.maxDamage);
+  if (c.damage > 0)
+    out.addedComponents[3] = hash_ops::intVal(c.damage);
+  if (c.unbreakable)
+    out.addedComponents[4] = hash_ops::map({});
+  if (c.customName)
+    out.addedComponents[6] = hash_ops::stringVal(*c.customName);
+  if (c.itemName)
+    out.addedComponents[9] = hash_ops::stringVal(*c.itemName);
+  auto addEnchants = [&](const std::map<std::string, int> &src, int cid) {
+    if (src.empty())
+      return;
+    std::vector<std::pair<std::int32_t, std::int32_t>> entries;
+    for (const auto &[enchKey, lvl] : src) {
+      if (lvl <= 0)
+        continue;
+      const int eid = registry.enchantmentId(enchKey);
+      if (eid < 0)
+        continue;
+      const std::string canon = canonicalIdStr(registry.enchantmentName(eid));
+      entries.emplace_back(hash_ops::stringVal(canon), hash_ops::intVal(lvl));
+    }
+    if (!entries.empty())
+      out.addedComponents[cid] = hash_ops::map(std::move(entries));
+  };
+  addEnchants(c.enchantments, 13);
+  if (c.repairCost)
+    out.addedComponents[19] = hash_ops::intVal(*c.repairCost);
+  if (c.useCooldown) {
+    std::vector<std::pair<std::int32_t, std::int32_t>> entries;
+    entries.emplace_back(hash_ops::stringVal("seconds"),
+                         hash_ops::floatVal(c.useCooldown->seconds));
+    if (c.useCooldown->cooldownGroup && !c.useCooldown->cooldownGroup->empty()) {
+      entries.emplace_back(
+          hash_ops::stringVal("cooldown_group"),
+          hash_ops::stringVal(canonicalIdStr(*c.useCooldown->cooldownGroup)));
+    }
+    out.addedComponents[26] = hash_ops::map(std::move(entries));
+  }
+  addEnchants(c.storedEnchantments, 42);
+  if (c.dyedColor)
+    out.addedComponents[44] =
+        hash_ops::intVal(static_cast<std::int32_t>(*c.dyedColor));
+  if (c.mapId)
+    out.addedComponents[46] = hash_ops::intVal(*c.mapId);
+  auto addStackList = [&](const std::vector<ItemStack> &items, int cid) {
+    if (items.empty())
+      return;
+    std::vector<std::int32_t> elemHashes;
+    for (const auto &sub : items) {
+      if (!sub.empty())
+        elemHashes.push_back(hashItemStackTemplate(registry, sub));
+    }
+    if (!elemHashes.empty())
+      out.addedComponents[cid] = hash_ops::list(elemHashes);
+  };
+  addStackList(c.chargedProjectiles, 49);
+  addStackList(c.bundleContents, 50);
+  if (!c.potionId.empty() || c.potionCustomColor ||
+      !c.potionCustomEffects.empty() || c.potionCustomName) {
+    const PotionDef *def =
+        !c.potionId.empty() ? potionByName(c.potionId) : nullptr;
+    if (def || c.potionCustomColor || !c.potionCustomEffects.empty() ||
+        c.potionCustomName) {
+      std::vector<std::pair<std::int32_t, std::int32_t>> entries;
+      if (def) {
+        entries.emplace_back(hash_ops::stringVal("potion"),
+                             hash_ops::stringVal(canonicalIdStr(def->name)));
+      }
+      if (c.potionCustomColor) {
+        entries.emplace_back(hash_ops::stringVal("custom_color"),
+                             hash_ops::intVal(*c.potionCustomColor));
+      }
+      if (!c.potionCustomEffects.empty()) {
+        std::vector<std::int32_t> effHashes;
+        const std::size_t limit =
+            std::min<std::size_t>(c.potionCustomEffects.size(), 256);
+        effHashes.reserve(limit);
+        for (std::size_t i = 0; i < limit; ++i)
+          effHashes.push_back(hashMobEffectInstance(c.potionCustomEffects[i]));
+        entries.emplace_back(hash_ops::stringVal("custom_effects"),
+                             hash_ops::list(effHashes));
+      }
+      if (c.potionCustomName) {
+        entries.emplace_back(hash_ops::stringVal("custom_name"),
+                             hash_ops::stringVal(*c.potionCustomName));
+      }
+      out.addedComponents[51] = hash_ops::map(std::move(entries));
+    }
+  }
+  if (!c.writableBookPages.empty()) {
+    std::vector<std::pair<std::int32_t, std::int32_t>> entries;
+    std::vector<std::int32_t> pageHashes;
+    const std::size_t limit =
+        std::min<std::size_t>(c.writableBookPages.size(), 100);
+    pageHashes.reserve(limit);
+    for (std::size_t i = 0; i < limit; ++i) {
+      pageHashes.push_back(hash_ops::map(
+          {{hash_ops::stringVal("raw"),
+            hash_ops::stringVal(c.writableBookPages[i])}}));
+    }
+    entries.emplace_back(hash_ops::stringVal("pages"),
+                         hash_ops::list(pageHashes));
+    out.addedComponents[54] = hash_ops::map(std::move(entries));
+  }
+  if (c.writtenBookContent) {
+    const auto &wb = *c.writtenBookContent;
+    std::vector<std::pair<std::int32_t, std::int32_t>> entries;
+    entries.emplace_back(
+        hash_ops::stringVal("title"),
+        hash_ops::map({{hash_ops::stringVal("raw"),
+                        hash_ops::stringVal(wb.title)}}));
+    entries.emplace_back(hash_ops::stringVal("author"),
+                         hash_ops::stringVal(wb.author));
+    if (wb.generation != 0) {
+      entries.emplace_back(hash_ops::stringVal("generation"),
+                           hash_ops::intVal(wb.generation));
+    }
+    if (!wb.pages.empty()) {
+      std::vector<std::int32_t> pageHashes;
+      pageHashes.reserve(wb.pages.size());
+      for (const auto &page : wb.pages) {
+        pageHashes.push_back(hash_ops::map(
+            {{hash_ops::stringVal("raw"), hash_ops::stringVal(page)}}));
+      }
+      entries.emplace_back(hash_ops::stringVal("pages"),
+                           hash_ops::list(pageHashes));
+    }
+    if (wb.resolved) {
+      entries.emplace_back(hash_ops::stringVal("resolved"),
+                           hash_ops::boolean(true));
+    }
+    out.addedComponents[55] = hash_ops::map(std::move(entries));
+  }
+  if (auto it = c.extraComponents.find("minecraft:trim");
+      it != c.extraComponents.end() && it->second.isCompound()) {
+    const auto mat = nbt_util::getString(it->second, "material");
+    const auto pat = nbt_util::getString(it->second, "pattern");
+    if (mat && pat && registry.trimMaterialId(*mat) >= 0 &&
+        registry.trimPatternId(*pat) >= 0) {
+      out.addedComponents[56] = hash_ops::map({
+          {hash_ops::stringVal("material"),
+           hash_ops::stringVal(canonicalIdStr(*mat))},
+          {hash_ops::stringVal("pattern"),
+           hash_ops::stringVal(canonicalIdStr(*pat))},
+      });
+    }
+  }
+  if (c.instrumentId && !c.instrumentId->empty() &&
+      registry.instrumentId(*c.instrumentId) >= 0) {
+    out.addedComponents[61] =
+        hash_ops::stringVal(canonicalIdStr(*c.instrumentId));
+  }
+  if (c.lodestoneTracker) {
+    std::vector<std::pair<std::int32_t, std::int32_t>> entries;
+    if (c.lodestoneTracker->target) {
+      const auto &t = *c.lodestoneTracker->target;
+      const std::array<std::int32_t, 3> coords{t.pos.x, t.pos.y, t.pos.z};
+      entries.emplace_back(
+          hash_ops::stringVal("target"),
+          hash_ops::map({
+              {hash_ops::stringVal("dimension"),
+               hash_ops::stringVal(canonicalIdStr(t.dimension))},
+              {hash_ops::stringVal("pos"), hash_ops::intArray(coords)},
+          }));
+    }
+    if (!c.lodestoneTracker->tracked) {
+      entries.emplace_back(hash_ops::stringVal("tracked"),
+                           hash_ops::boolean(false));
+    }
+    out.addedComponents[67] = hash_ops::map(std::move(entries));
+  }
+  if (c.fireworkExplosion)
+    out.addedComponents[68] = hashFireworkExplosion(*c.fireworkExplosion);
+  if (c.fireworks) {
+    std::vector<std::pair<std::int32_t, std::int32_t>> entries;
+    if (c.fireworks->flightDuration != 0) {
+      entries.emplace_back(
+          hash_ops::stringVal("flight_duration"),
+          hash_ops::byteVal(static_cast<std::int8_t>(c.fireworks->flightDuration)));
+    }
+    if (!c.fireworks->explosions.empty()) {
+      std::vector<std::int32_t> exps;
+      const std::size_t limit =
+          std::min<std::size_t>(c.fireworks->explosions.size(), 256);
+      exps.reserve(limit);
+      for (std::size_t i = 0; i < limit; ++i)
+        exps.push_back(hashFireworkExplosion(c.fireworks->explosions[i]));
+      entries.emplace_back(hash_ops::stringVal("explosions"),
+                           hash_ops::list(exps));
+    }
+    out.addedComponents[69] = hash_ops::map(std::move(entries));
+  }
+  if (auto it = c.extraComponents.find("minecraft:banner_patterns");
+      it != c.extraComponents.end() && it->second.isList()) {
+    std::vector<std::int32_t> layers;
+    const auto &list = it->second.asList();
+    const std::size_t limit = std::min<std::size_t>(list.size(), 256);
+    for (std::size_t i = 0; i < limit; ++i) {
+      const auto &el = list[i];
+      if (!el.isCompound())
+        continue;
+      const auto pat = nbt_util::getString(el, "pattern");
+      const auto col = nbt_util::getString(el, "color");
+      if (!pat || !col)
+        continue;
+      layers.push_back(hash_ops::map({
+          {hash_ops::stringVal("pattern"),
+           hash_ops::stringVal(canonicalIdStr(*pat))},
+          {hash_ops::stringVal("color"), hash_ops::stringVal(*col)},
+      }));
+    }
+    if (!layers.empty())
+      out.addedComponents[72] = hash_ops::list(layers);
+  }
+  if (!c.containerItems.empty()) {
+    std::vector<std::int32_t> slotHashes;
+    const std::size_t limit =
+        std::min<std::size_t>(c.containerItems.size(), 256);
+    for (std::size_t i = 0; i < limit; ++i) {
+      if (c.containerItems[i].empty())
+        continue;
+      slotHashes.push_back(hash_ops::map({
+          {hash_ops::stringVal("slot"),
+           hash_ops::intVal(static_cast<std::int32_t>(i))},
+          {hash_ops::stringVal("item"),
+           hashItemStackTemplate(registry, c.containerItems[i])},
+      }));
+    }
+    out.addedComponents[75] = hash_ops::list(slotHashes);
+  }
+  if (!c.blockState.empty()) {
+    std::vector<std::pair<std::int32_t, std::int32_t>> entries;
+    entries.reserve(c.blockState.size());
+    for (const auto &[k, v] : c.blockState)
+      entries.emplace_back(hash_ops::stringVal(k), hash_ops::stringVal(v));
+    out.addedComponents[76] = hash_ops::map(std::move(entries));
+  }
+  for (const auto &[name, tag] : c.extraComponents) {
+    if (name == "minecraft:trim" || name == "minecraft:banner_patterns" ||
+        name == "minecraft:map_post_processing" ||
+        name == "minecraft:creative_slot_lock" ||
+        name == "minecraft:additional_trade_cost") {
+      continue;
+    }
+    const auto cid = dataComponentIdByName(name);
+    if (!cid || out.addedComponents.contains(*cid))
+      continue;
+    if (const auto h = hashNbtTag(tag))
+      out.addedComponents[*cid] = *h;
+  }
+  return out;
+}
+
+HashedStack hashItemStack(const Registry &registry, const ItemStack &item) {
+  if (item.empty())
+    return HashedStack{};
+  HashedStack out;
+  out.present = true;
+  out.itemId = registry.itemId(item.item());
+  out.count = item.count;
+  if (item.components)
+    out.components = hashItemComponents(registry, *item.components);
+  return out;
+}
+
+bool hashedStackMatches(const Registry &registry, const HashedStack &hashed,
+                        const ItemStack &authoritative) {
+  if (!hashed.present)
+    return authoritative.empty();
+  if (authoritative.empty() || hashed.count != authoritative.count)
+    return false;
+  if (hashed.itemId != registry.itemId(authoritative.item()))
+    return false;
+  const HashedPatchMap authPatch =
+      authoritative.components
+          ? hashItemComponents(registry, *authoritative.components)
+          : HashedPatchMap{};
+  return hashed.components == authPatch;
+}
+
+void skipHashedStack(Reader &in) { (void)readHashedStack(in); }
 
 } // namespace tuff::net

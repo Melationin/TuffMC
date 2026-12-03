@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <sstream>
+#include <zlib.h>
 
 namespace tuff::net {
 void Writer::u8(std::uint8_t v) { data.push_back(v); }
@@ -172,6 +173,169 @@ Bytes frame(int id, std::span<const std::uint8_t> payload) {
   Bytes out;
   frameInto(out, id, payload);
   return out;
+}
+void frameBodyCompressedInto(Bytes &dst, std::span<const std::uint8_t> body,
+                             int threshold) {
+  if (threshold < 0)
+    throw ProtocolError("invalid compression threshold");
+  if (body.size() > maxUncompressedFrameSize)
+    throw ProtocolError("uncompressed frame too large");
+
+  const auto writeVarInt = [](std::uint8_t *&out, std::int32_t v) noexcept {
+    auto n = std::bit_cast<std::uint32_t>(v);
+    do {
+      const auto b = n & 127;
+      n >>= 7;
+      *out++ = static_cast<std::uint8_t>(b | (n ? 128 : 0));
+    } while (n);
+  };
+
+  if (body.size() < static_cast<std::size_t>(threshold)) {
+    const std::size_t innerLen = 1 + body.size();
+    if (innerLen > maxFrameSize)
+      throw ProtocolError("compressed frame too large");
+    const std::size_t outerPrefix =
+        varIntByteLength(static_cast<std::int32_t>(innerLen));
+    const std::size_t oldSize = dst.size();
+    dst.resize(oldSize + outerPrefix + innerLen);
+    std::uint8_t *out = dst.data() + oldSize;
+    writeVarInt(out, static_cast<std::int32_t>(innerLen));
+    *out++ = 0; // dataLength == 0: uncompressed
+    if (!body.empty())
+      std::memcpy(out, body.data(), body.size());
+    return;
+  }
+
+  z_stream zs{};
+  if (deflateInit(&zs, Z_DEFAULT_COMPRESSION) != Z_OK)
+    throw ProtocolError("zlib deflateInit failed");
+  struct DeflateGuard {
+    z_stream *stream;
+    ~DeflateGuard() { deflateEnd(stream); }
+  } guard{&zs};
+
+  const uLong srcLen = static_cast<uLong>(body.size());
+  Bytes compressed(static_cast<std::size_t>(deflateBound(&zs, srcLen)) + 16);
+  zs.next_in = reinterpret_cast<Bytef *>(const_cast<std::uint8_t *>(body.data()));
+  zs.avail_in = static_cast<uInt>(srcLen);
+  zs.next_out = compressed.data();
+  zs.avail_out = static_cast<uInt>(compressed.size());
+  const int ret = deflate(&zs, Z_FINISH);
+  if (ret != Z_STREAM_END || zs.avail_in != 0)
+    throw ProtocolError("zlib deflate failed");
+  const std::size_t compressedLen = static_cast<std::size_t>(zs.total_out);
+
+  const std::size_t dataLenPrefix =
+      varIntByteLength(static_cast<std::int32_t>(body.size()));
+  if (compressedLen > maxFrameSize ||
+      dataLenPrefix > maxFrameSize - compressedLen)
+    throw ProtocolError("compressed frame too large");
+  const std::size_t innerLen = dataLenPrefix + compressedLen;
+  const std::size_t outerPrefix =
+      varIntByteLength(static_cast<std::int32_t>(innerLen));
+  const std::size_t oldSize = dst.size();
+  dst.resize(oldSize + outerPrefix + innerLen);
+  std::uint8_t *out = dst.data() + oldSize;
+  writeVarInt(out, static_cast<std::int32_t>(innerLen));
+  writeVarInt(out, static_cast<std::int32_t>(body.size()));
+  if (compressedLen > 0)
+    std::memcpy(out, compressed.data(), compressedLen);
+}
+void frameCompressedInto(Bytes &dst, int id,
+                         std::span<const std::uint8_t> payload, int threshold) {
+  const std::size_t idLen = varIntByteLength(id);
+  if (payload.size() > maxUncompressedFrameSize ||
+      idLen > maxUncompressedFrameSize - payload.size())
+    throw ProtocolError("uncompressed frame too large");
+  Bytes body(idLen + payload.size());
+  std::uint8_t *out = body.data();
+  auto n = std::bit_cast<std::uint32_t>(static_cast<std::int32_t>(id));
+  do {
+    const auto b = n & 127;
+    n >>= 7;
+    *out++ = static_cast<std::uint8_t>(b | (n ? 128 : 0));
+  } while (n);
+  if (!payload.empty())
+    std::memcpy(out, payload.data(), payload.size());
+  frameBodyCompressedInto(dst, body, threshold);
+}
+Bytes frameCompressed(int id, std::span<const std::uint8_t> payload,
+                      int threshold) {
+  Bytes out;
+  frameCompressedInto(out, id, payload, threshold);
+  return out;
+}
+Bytes decodeCompressedBody(std::span<const std::uint8_t> frameBody,
+                           int threshold, bool validateThreshold) {
+  Reader r(frameBody);
+  const std::int32_t dataLength = r.varInt();
+  if (dataLength < 0)
+    throw ProtocolError("negative uncompressed packet length");
+  if (dataLength == 0) {
+    const auto rest = frameBody.subspan(r.pos);
+    return Bytes(rest.begin(), rest.end());
+  }
+  if (static_cast<std::size_t>(dataLength) > maxUncompressedFrameSize)
+    throw ProtocolError("uncompressed packet exceeds 8 MiB limit");
+  if (validateThreshold && threshold >= 0 && dataLength < threshold)
+    throw ProtocolError("compressed packet size below server threshold");
+
+  const auto compressed = frameBody.subspan(r.pos);
+  if (compressed.empty())
+    throw ProtocolError("empty compressed payload");
+
+  z_stream zs{};
+  if (inflateInit(&zs) != Z_OK)
+    throw ProtocolError("zlib inflateInit failed");
+  struct InflateGuard {
+    z_stream *stream;
+    ~InflateGuard() { inflateEnd(stream); }
+  } guard{&zs};
+
+  Bytes out(static_cast<std::size_t>(dataLength));
+  zs.next_in =
+      reinterpret_cast<Bytef *>(const_cast<std::uint8_t *>(compressed.data()));
+  zs.avail_in = static_cast<uInt>(compressed.size());
+  zs.next_out = out.data();
+  zs.avail_out = static_cast<uInt>(out.size());
+  const int ret = inflate(&zs, Z_FINISH);
+  if (ret != Z_STREAM_END || zs.total_out != static_cast<uLong>(dataLength) ||
+      zs.avail_in != 0) {
+    throw ProtocolError("invalid or size-mismatched zlib payload");
+  }
+  return out;
+}
+std::optional<Bytes> popCompressedFrameView(std::span<const std::uint8_t> input,
+                                            std::size_t &offset, int threshold,
+                                            bool validateThreshold) {
+  std::size_t nextOffset = offset;
+  auto frameBody = popFrameView(input, nextOffset);
+  if (!frameBody)
+    return std::nullopt;
+  Bytes decoded =
+      decodeCompressedBody(*frameBody, threshold, validateThreshold);
+  offset = nextOffset;
+  return decoded;
+}
+std::optional<Bytes> popCompressedFrame(Bytes &input, int threshold,
+                                        bool validateThreshold) {
+  std::size_t offset = 0;
+  auto decoded =
+      popCompressedFrameView(input, offset, threshold, validateThreshold);
+  if (!decoded)
+    return std::nullopt;
+  input.erase(input.begin(),
+              input.begin() + static_cast<std::ptrdiff_t>(offset));
+  return decoded;
+}
+Bytes decodeCompressedFrame(std::span<const std::uint8_t> framedPacket,
+                            int threshold, bool validateThreshold) {
+  std::size_t offset = 0;
+  auto decoded = popCompressedFrameView(framedPacket, offset, threshold,
+                                        validateThreshold);
+  if (!decoded || offset != framedPacket.size())
+    throw ProtocolError("incomplete or trailing compressed frame");
+  return *decoded;
 }
 Bytes encodeCommandTree(const tuff::command::Node &root) {
   // ClientboundCommandsPacket enumerates nodes breadth first (including redirect
