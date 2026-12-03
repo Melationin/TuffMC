@@ -521,6 +521,54 @@ void furnaceLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   }
 }
 
+void crafterSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
+  const auto &crafter = static_cast<const CrafterBlockEntity &>(be);
+  setCompoundField(out, "crafting_ticks_remaining",
+                   makeIntTag(3, crafter.craftingTicksRemaining));
+  if (!crafter.trySaveLootTable(out))
+    containerSaveAdditional(be, out);
+  std::vector<std::int32_t> disabled;
+  for (int i = 0; i < 9; ++i) {
+    if (crafter.isSlotDisabled(i))
+      disabled.push_back(i);
+  }
+  setCompoundField(out, "disabled_slots",
+                   nbt::Tag::makeIntArray(std::move(disabled)));
+  setCompoundField(out, "triggered", makeIntTag(3, crafter.triggered ? 1 : 0));
+}
+
+void crafterLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
+  auto &crafter = static_cast<CrafterBlockEntity &>(be);
+  crafter.disabledSlots.fill(false);
+  const nbt::Tag *ctr = in.get("crafting_ticks_remaining");
+  crafter.craftingTicksRemaining =
+      (ctr && ctr->isInteger()) ? static_cast<int>(ctr->asNumber()) : 0;
+  containerLoadAdditional(be, in);
+  if (const nbt::Tag *ds = in.get("disabled_slots")) {
+    if (ds->isIntArray()) {
+      for (std::int32_t idx : ds->asInts()) {
+        if (crafter.slotCanBeDisabled(idx))
+          crafter.disabledSlots[static_cast<std::size_t>(idx)] = true;
+      }
+    } else if (ds->isList()) {
+      for (const nbt::Tag &entry : ds->asList()) {
+        if (entry.isInteger()) {
+          const int idx = static_cast<int>(entry.asNumber());
+          if (crafter.slotCanBeDisabled(idx))
+            crafter.disabledSlots[static_cast<std::size_t>(idx)] = true;
+        }
+      }
+    }
+  }
+  const nbt::Tag *tr = in.get("triggered");
+  crafter.triggered = (tr && tr->isInteger() && tr->asNumber() != 0);
+}
+
+int crafterAnalogOutputFn(World &, Pos, const BlockState &,
+                          const BlockEntity &be) {
+  return static_cast<const CrafterBlockEntity &>(be).getRedstoneSignal();
+}
+
 void containerPreRemove(World &world, Pos pos, const BlockState &,
                         BlockEntity &be, bool dropItems) {
   auto &container = static_cast<ContainerBlockEntity &>(be);
@@ -750,8 +798,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::BrushableBlock>;
   case BlockEntityType::DecoratedPot:
     return &createSkeletonBlockEntity<BlockEntityType::DecoratedPot>;
-  case BlockEntityType::Crafter:
-    return &createSkeletonBlockEntity<BlockEntityType::Crafter>;
   case BlockEntityType::TrialSpawner:
     return &createSkeletonBlockEntity<BlockEntityType::TrialSpawner>;
   case BlockEntityType::Vault:
@@ -883,6 +929,20 @@ constexpr BlockEntityTypeDesc makeFurnaceDesc(std::string_view id, int menuId,
   };
   d.unregisterTicker = &hopperUnregisterTicker;
   d.knownNbtFields = kFurnaceNbtFields;
+  return d;
+}
+
+constexpr BlockEntityTypeDesc makeCrafterDesc() {
+  BlockEntityTypeDesc d = makeContainerDesc(
+      BlockEntityType::Crafter, "minecraft:crafter",
+      &createSimpleBlockEntity<CrafterBlockEntity>, 7, 7, "Crafter", "Crafter");
+  d.flags = BlockEntityFlags::IsContainer | BlockEntityFlags::HasGenericTicker |
+            BlockEntityFlags::AutoEnsureOnPlace;
+  d.saveAdditional = &crafterSaveAdditional;
+  d.loadAdditional = &crafterLoadAdditional;
+  d.analogOutput = &crafterAnalogOutputFn;
+  d.tickServer = &crafterServerTick;
+  d.knownNbtFields = kCrafterNbtFields;
   return d;
 }
 
@@ -1308,8 +1368,7 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::decoratedPotTriggerEvent,
                     &decoratedPotBuildUpdateTag),
     // 44
-    makeSkeletonDesc(BlockEntityType::Crafter, "minecraft:crafter",
-                     kCrafterNbtFields),
+    makeCrafterDesc(),
     // 45
     makeSkeletonDesc(BlockEntityType::TrialSpawner,
                      "minecraft:trial_spawner", kTrialSpawnerNbtFields),
@@ -1553,7 +1612,6 @@ bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   case BlockEntityType::CommandBlock:
   case BlockEntityType::Conduit:
   case BlockEntityType::Jigsaw:
-  case BlockEntityType::Crafter:
   case BlockEntityType::TrialSpawner:
   case BlockEntityType::Vault:
   case BlockEntityType::TestBlock:

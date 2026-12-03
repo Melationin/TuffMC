@@ -272,10 +272,13 @@ void bindRedstoneBehaviours(Block &block) {
     s.getAnalogOutputSignal = &copperGolemStatueAnalogOutput;
   } else if (block.isCandleCake()) {
     s.getAnalogOutputSignal = &candleCakeAnalogOutput;
+  } else if (&block == &Blocks::CRAFTER) {
+    s.getAnalogOutputSignal = [](World &world, Pos pos, const BlockState &,
+                                 Direction) {
+      auto crafter = crafterEntityAt(world, pos);
+      return crafter ? crafter->getRedstoneSignal() : 0;
+    };
   }
-  // 仍缺方块实体支撑的模拟输出（原版逐条对照）：
-  //   - `CrafterBlock`：`CrafterBlockEntity.getRedstoneSignal`（Batch 9）
-  // 该方块当前 `hasAnalogOutputSignal()` 返回 false，比较器读取为 0。
 
   // Batch 5：讲台 / 唱片机 / 雕纹书架 / 饰纹陶罐。
   // 这四种方块在上面的 if/else 链里没有命中任何分支（它们都不是 `isContainerBlockEntityType`），

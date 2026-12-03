@@ -97,6 +97,8 @@ public:
   std::string trimMaterialName(int id) const;
   int trimPatternId(std::string_view name) const;
   std::string trimPatternName(int id) const;
+  int bannerPatternId(std::string_view name) const;
+  std::string bannerPatternName(int id) const;
   int soundEventId(std::string_view name) const;
   std::optional<float> soundFixedRange(std::string_view name) const;
   int particleTypeId(std::string_view name) const;
@@ -125,6 +127,7 @@ private:
   phmap::flat_hash_map<std::string, int> instruments_;
   phmap::flat_hash_map<std::string, int> trimMaterials_;
   phmap::flat_hash_map<std::string, int> trimPatterns_;
+  phmap::flat_hash_map<std::string, int> bannerPatterns_;
   phmap::flat_hash_map<std::string, int> soundEvents_;
   phmap::flat_hash_map<std::string, float> soundFixedRanges_;
   phmap::flat_hash_map<std::string, int> particleTypes_;
@@ -134,6 +137,7 @@ private:
   std::vector<std::string> instrumentNames_;
   std::vector<std::string> trimMaterialNames_;
   std::vector<std::string> trimPatternNames_;
+  std::vector<std::string> bannerPatternNames_;
   std::vector<std::string> particleTypeNames_;
 };
 // 同步兼容编码入口（不含包 ID）；后台写线程异步编码必须改用在世界线程创建的

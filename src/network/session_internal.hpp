@@ -40,7 +40,8 @@ inline bool isCreativeItemSupported(const Item &item) {
   if (item.id() == 0)
     return false;
   if (!item.primaryBlockName().empty() &&
-      item.behavior() != ItemBehaviorKind::SolidBucket) {
+      item.behavior() != ItemBehaviorKind::SolidBucket &&
+      item.behavior() != ItemBehaviorKind::Banner) {
     return isSupportedBlock(std::string(item.primaryBlockName())) ||
            item.compostChance() > 0.0f;
   }

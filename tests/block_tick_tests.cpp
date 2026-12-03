@@ -160,12 +160,14 @@ void testNewTickBindingsPresent() {
   // Still blocked on unbuilt mechanisms: the slot must stay empty rather than
   // being filled with a hollow implementation.
   for (const Block *block :
-       {&Blocks::LECTERN, &Blocks::CRAFTER, &Blocks::CREAKING_HEART,
+       {&Blocks::LECTERN, &Blocks::CREAKING_HEART,
         &Blocks::COMMAND_BLOCK, &Blocks::TEST_BLOCK, &Blocks::CHEST,
         &Blocks::ENDER_CHEST, &Blocks::SCULK_VEIN, &Blocks::TURTLE_EGG}) {
     require(block->behaviours().tick == nullptr,
             "blocked block keeps an empty tick slot");
   }
+  require(Blocks::CRAFTER.behaviours().tick != nullptr,
+          "crafter binds autocraft tick");
   for (const Block *block :
        {&Blocks::SCULK_SENSOR, &Blocks::CALIBRATED_SCULK_SENSOR,
         &Blocks::SCULK_SHRIEKER, &Blocks::SCULK_CATALYST}) {

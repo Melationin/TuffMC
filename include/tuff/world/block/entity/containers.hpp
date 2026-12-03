@@ -170,6 +170,31 @@ struct DispenserBlockEntity final : ContainerBlockEntity {
   ItemStack insertItem(World &world, const ItemStack &stack);
 };
 
+// 合成器方块实体（固定 9 槽）：持久化 disabled_slots、crafting_ticks_remaining 与 triggered。
+struct CrafterBlockEntity final : ContainerBlockEntity {
+  explicit CrafterBlockEntity(Pos pos)
+      : ContainerBlockEntity(BlockEntityType::Crafter, pos, 9) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Crafter;
+  }
+
+  std::array<bool, 9> disabledSlots{};
+  int craftingTicksRemaining = 0;
+  bool triggered = false;
+
+  bool isSlotDisabled(int slotId) const noexcept {
+    return slotId >= 0 && slotId < 9 &&
+           disabledSlots[static_cast<std::size_t>(slotId)];
+  }
+  bool slotCanBeDisabled(int slotId) const noexcept {
+    return slotId >= 0 && slotId < 9 && getItem(slotId).empty();
+  }
+  void setSlotDisabled(int slotId, bool disabled);
+  void setSlotState(World &world, int slotId, bool enabled);
+  int getRedstoneSignal() const;
+};
+
 // 漏斗方块实体（固定 5 槽）：继承 enable_shared_from_this 以便向相邻容器注册 weak_ptr 观察者，
 // 在无物品可传输时进入休眠，仅当邻近库存变化时被精确唤醒以减少逐刻轮询开销。
 struct HopperBlockEntity final
@@ -198,6 +223,7 @@ static_assert(!std::is_polymorphic_v<ChestBlockEntity>);
 static_assert(!std::is_polymorphic_v<BarrelBlockEntity>);
 static_assert(!std::is_polymorphic_v<ShulkerBoxBlockEntity>);
 static_assert(!std::is_polymorphic_v<DispenserBlockEntity>);
+static_assert(!std::is_polymorphic_v<CrafterBlockEntity>);
 static_assert(!std::is_polymorphic_v<HopperBlockEntity>);
 static_assert(!std::is_polymorphic_v<BrewingStandBlockEntity>);
 static_assert(!std::is_polymorphic_v<AbstractFurnaceBlockEntity>);
@@ -282,6 +308,21 @@ void dispenserTick(World &world, Pos pos, const BlockState &state,
 void dropperTick(World &world, Pos pos, const BlockState &state,
                   Random &random);
 
+BlockState crafterPlacementState(World &world, Pos pos, const BlockState &base,
+                                 Direction primaryLookDir,
+                                 Direction playerHorizontal);
+void crafterOnPlace(World &world, Pos pos, const BlockState &state,
+                    const BlockState &oldState, bool movedByPiston);
+void crafterSetPlacedBy(World &world, Pos pos, const BlockState &state);
+void crafterAffectRemoval(World &world, Pos pos, const BlockState &state,
+                          bool movedByPiston);
+void crafterNeighborChanged(World &world, Pos pos, const BlockState &state,
+                            const BlockRef &source, bool movedByPiston);
+void crafterTick(World &world, Pos pos, const BlockState &state,
+                 Random &random);
+void crafterServerTick(World &world, Pos pos, const BlockState &state,
+                       BlockEntity &be);
+
 void hopperOnPlace(World &world, Pos pos, const BlockState &state,
                    const BlockState &oldState, bool movedByPiston);
 void hopperAffectRemoval(World &world, Pos pos, const BlockState &state,
@@ -320,6 +361,8 @@ std::shared_ptr<BrewingStandBlockEntity> brewingStandEntityAt(const World &world
                                                               Pos pos);
 std::shared_ptr<AbstractFurnaceBlockEntity> furnaceEntityAt(const World &world,
                                                             Pos pos);
+std::shared_ptr<CrafterBlockEntity> crafterEntityAt(const World &world,
+                                                    Pos pos);
 
 // 统一容器库存视图句柄：将单容器与双箱（CompoundContainer）封装为统一接口，供 GUI 与漏斗访问。
 struct ContainerSlotRef {

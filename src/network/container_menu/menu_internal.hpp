@@ -32,17 +32,21 @@ inline bool isTransientStationMenu(StationMenuKind kind) noexcept {
   return kind == StationMenuKind::Anvil ||
          kind == StationMenuKind::Grindstone ||
          kind == StationMenuKind::Stonecutter ||
-         kind == StationMenuKind::Smithing;
+         kind == StationMenuKind::Smithing ||
+         kind == StationMenuKind::Loom ||
+         kind == StationMenuKind::Cartography;
 }
 
 inline int stationResultSlot(StationMenuKind kind) noexcept {
   switch (kind) {
   case StationMenuKind::Anvil:
   case StationMenuKind::Grindstone:
+  case StationMenuKind::Cartography:
     return 2;
   case StationMenuKind::Stonecutter:
     return 1;
   case StationMenuKind::Smithing:
+  case StationMenuKind::Loom:
     return 3;
   default:
     return -1;
@@ -53,6 +57,10 @@ bool smithingTemplateAccepts(const ItemStack &st);
 bool smithingBaseAccepts(const ItemStack &st);
 bool smithingAdditionAccepts(const ItemStack &st);
 bool stonecutterAcceptsInput(const ItemStack &st);
+bool isLoomDyeItem(const ItemStack &st);
+bool isLoomPatternItem(const ItemStack &st);
+std::optional<int> mapIdOfStack(const ItemStack &st);
+ItemStack computeCrafterPreview(const ResolvedContainerView &view);
 
 inline std::uint64_t viewModSignature(const ResolvedContainerView &view) {
   const std::uint64_t a = view.first ? view.first->modCount : 0;

@@ -1226,6 +1226,13 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
          beh.neighborChanged = &dispenserNeighborChanged;
          beh.tick = &dropperTick;
        }},
+      {&Blocks::CRAFTER,
+       [](Block &, BlockBehaviours &beh) {
+         beh.onPlace = &crafterOnPlace;
+         beh.affectNeighborsAfterRemoval = &crafterAffectRemoval;
+         beh.neighborChanged = &crafterNeighborChanged;
+         beh.tick = &crafterTick;
+       }},
       {&Blocks::HOPPER,
        [](Block &, BlockBehaviours &beh) {
          beh.onPlace = &hopperOnPlace;
@@ -1464,6 +1471,30 @@ void bindMechanismAndMiscInteractions(Block &block,
        }},
       {&Blocks::STONECUTTER, kBindOpen},
       {&Blocks::SMITHING_TABLE, kBindOpen},
+      {&Blocks::LOOM,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useWithoutItem = &openContainerUseWithoutItem;
+         ib.getStateForPlacement = [](World &, const Block &b,
+                                      const BlockPlaceContext &ctx)
+             -> std::optional<BlockState> {
+           return b.defaultState().with(
+               "facing", directionName(opposite(ctx.horizontalFacing)));
+         };
+       }},
+      {&Blocks::CARTOGRAPHY_TABLE, kBindOpen},
+      {&Blocks::CRAFTER,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useWithoutItem = &openContainerUseWithoutItem;
+         ib.getStateForPlacement = [](World &w, const Block &b,
+                                      const BlockPlaceContext &ctx)
+             -> std::optional<BlockState> {
+           return crafterPlacementState(
+               w, ctx.targetPos, b.defaultState(),
+               lookingDirections(ctx.playerYaw, ctx.playerPitch)[0],
+               ctx.horizontalFacing);
+         };
+         ib.setPlacedBy = &crafterSetPlacedBy;
+       }},
       {&Blocks::REDSTONE_TORCH,
        [](Block &, BlockInteractionBehaviours &ib) {
          ib.getStateForPlacement = &redstoneTorchGetStateForPlacement;

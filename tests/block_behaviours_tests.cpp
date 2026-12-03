@@ -678,10 +678,19 @@ void testAnalogOutputBatch5StorageTypes() {
   assert(blocks::analogSignalOf(world, {7, 64, 4}) == 0);
 }
 
-// 仍缺方块实体支撑的模拟输出必须保持“无槽位”，绝不返回伪造值。
+// Crafter 模拟输出由 CrafterBlockEntity.getRedstoneSignal 支撑（0..9）。
 void testAnalogOutputStillUnmodelled() {
-  // Batch 9 才处理 `CrafterBlockEntity.getRedstoneSignal`。
-  assert(!Blocks::CRAFTER.hasAnalogOutputSignal());
+  assert(Blocks::CRAFTER.hasAnalogOutputSignal());
+  World world;
+  world.loadChunk(0, 0);
+  world.setBlock({8, 64, 4}, Blocks::CRAFTER.defaultState(), 3);
+  auto crafter = crafterEntityAt(world, {8, 64, 4});
+  assert(crafter != nullptr);
+  assert(blocks::analogSignalOf(world, {8, 64, 4}) == 0);
+  crafter->setSlotState(world, 0, false);
+  crafter->setItem(1, itemStack(Items::IRON_INGOT, 1));
+  crafter->setChanged(world);
+  assert(blocks::analogSignalOf(world, {8, 64, 4}) == 2);
 }
 } // namespace
 

@@ -83,6 +83,20 @@ void Session::sendContainerContent() {
   Writer out;
   out.varInt(openContainer_->containerId);
   out.varInt(openContainer_->stateId);
+  if (openContainer_->stationKind == StationMenuKind::Crafter) {
+    out.varInt(46);
+    for (int i = 0; i < 9; ++i)
+      stack(out, view.getItem(i));
+    for (int i = 9; i <= 35; ++i)
+      stack(out, inventory_[i]);
+    for (int i = 0; i <= 8; ++i)
+      stack(out, inventory_[i]);
+    stack(out, computeCrafterPreview(view));
+    stack(out, carriedItem_);
+    send("container_set_content", std::move(out));
+    openContainer_->lastSeenModCount = viewModSignature(view);
+    return;
+  }
   out.varInt(n + 36);
   for (int i = 0; i < n; ++i)
     stack(out, view.getItem(i));
@@ -185,6 +199,16 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
     sendSmithingMenuData();
     return;
   }
+  if (state.is(Blocks::LOOM)) {
+    openTransientStation(StationMenuKind::Loom, 18, 4, "Loom");
+    sendLoomMenuData();
+    return;
+  }
+  if (state.is(Blocks::CARTOGRAPHY_TABLE)) {
+    openTransientStation(StationMenuKind::Cartography, 23, 3,
+                         "Cartography Table");
+    return;
+  }
   const BlockEntityType beType = blockEntityTypeForBlock(state);
   const BlockEntityTypeDesc &desc = blockEntityTypeDesc(beType);
   if (!desc.isContainer())
@@ -219,6 +243,8 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
   opened.slotCount = slotCount;
   opened.stateId = 1;
   opened.lastSeenModCount = viewModSignature(view);
+  if (beType == BlockEntityType::Crafter)
+    opened.stationKind = StationMenuKind::Crafter;
   openContainer_ = std::move(opened);
 
   containerUpdateOpenCount(*world_, pos, state, +1);
@@ -237,6 +263,8 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
     sendBrewingStandMenuData(true);
   else if (isFurnaceType(beType))
     sendFurnaceMenuData(true);
+  else if (beType == BlockEntityType::Crafter)
+    sendCrafterMenuData(true);
 }
 
 void Session::returnItemToInventory(ItemStack stack) {
@@ -412,6 +440,16 @@ void Session::syncOpenContainer() {
       closeOpenContainer(true);
     return;
   }
+  if (openContainer_->stationKind == StationMenuKind::Loom) {
+    if (!state.is(Blocks::LOOM))
+      closeOpenContainer(true);
+    return;
+  }
+  if (openContainer_->stationKind == StationMenuKind::Cartography) {
+    if (!state.is(Blocks::CARTOGRAPHY_TABLE))
+      closeOpenContainer(true);
+    return;
+  }
   const BlockEntityType beType = blockEntityTypeForBlock(state);
   if (!isContainerBlockEntityType(beType) || beType != openContainer_->type) {
     closeOpenContainer(true);
@@ -434,6 +472,8 @@ void Session::syncOpenContainer() {
     sendBrewingStandMenuData(false);
   else if (isFurnaceType(openContainer_->type))
     sendFurnaceMenuData(false);
+  else if (openContainer_->type == BlockEntityType::Crafter)
+    sendCrafterMenuData(false);
 }
 
 void Session::containerClose(Reader &in) {
@@ -475,9 +515,11 @@ ItemStack Session::getMenuSlot(const MenuClickContext &ctx, int menuSlot) const 
       return openContainer_->stationSlots[static_cast<std::size_t>(menuSlot)];
     return ctx.view.getItem(menuSlot);
   }
+  if (ctx.stationKind == StationMenuKind::Crafter && menuSlot == 45)
+    return computeCrafterPreview(ctx.view);
   if (menuSlot >= ctx.externalCount && menuSlot < ctx.externalCount + 27)
     return inventory_[9 + (menuSlot - ctx.externalCount)];
-  if (menuSlot >= ctx.externalCount + 27 && menuSlot < ctx.totalSlots)
+  if (menuSlot >= ctx.externalCount + 27 && menuSlot < ctx.externalCount + 36)
     return inventory_[menuSlot - (ctx.externalCount + 27)];
   return {};
 }
@@ -499,6 +541,8 @@ void Session::setMenuSlot(MenuClickContext &ctx, int menuSlot,
       inventory_[40] = val;
     return;
   }
+  if (ctx.stationKind == StationMenuKind::Crafter && menuSlot == 45)
+    return;
   if (menuSlot >= 0 && menuSlot < ctx.externalCount) {
     if (ctx.isEnchantmentMenu) {
       openContainer_->transientSlots[static_cast<std::size_t>(menuSlot)] = val;
@@ -523,7 +567,8 @@ void Session::setMenuSlot(MenuClickContext &ctx, int menuSlot,
   } else if (menuSlot >= ctx.externalCount &&
              menuSlot < ctx.externalCount + 27) {
     inventory_[9 + (menuSlot - ctx.externalCount)] = val;
-  } else if (menuSlot >= ctx.externalCount + 27 && menuSlot < ctx.totalSlots) {
+  } else if (menuSlot >= ctx.externalCount + 27 &&
+             menuSlot < ctx.externalCount + 36) {
     inventory_[menuSlot - (ctx.externalCount + 27)] = val;
   }
 }
@@ -539,7 +584,9 @@ bool Session::canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,
       return canEquipInPlayerArmorSlot(menuSlot, st);
     return true;
   }
-  if (menuSlot >= ctx.externalCount && menuSlot < ctx.totalSlots)
+  if (ctx.stationKind == StationMenuKind::Crafter && menuSlot == 45)
+    return false;
+  if (menuSlot >= ctx.externalCount && menuSlot < ctx.externalCount + 36)
     return true;
   if (menuSlot < 0 || menuSlot >= ctx.externalCount)
     return false;
@@ -568,6 +615,28 @@ bool Session::canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,
       return smithingAdditionAccepts(st);
     return false;
   }
+  if (ctx.stationKind == StationMenuKind::Loom) {
+    if (menuSlot == 0)
+      return st.item() && st.item()->behavior() == ItemBehaviorKind::Banner;
+    if (menuSlot == 1)
+      return isLoomDyeItem(st);
+    if (menuSlot == 2)
+      return isLoomPatternItem(st);
+    return false;
+  }
+  if (ctx.stationKind == StationMenuKind::Cartography) {
+    if (menuSlot == 0)
+      return mapIdOfStack(st).has_value();
+    if (menuSlot == 1)
+      return st.is(Items::PAPER) || st.is(Items::MAP) ||
+             st.is(Items::GLASS_PANE);
+    return false;
+  }
+  if (ctx.stationKind == StationMenuKind::Crafter) {
+    const auto *crafter =
+        blockEntityCast<CrafterBlockEntity>(ctx.view.first.get());
+    return crafter && !crafter->isSlotDisabled(menuSlot);
+  }
   if (openContainer_->type == BlockEntityType::ShulkerBox &&
       isShulkerBoxItem(st)) {
     return false;
@@ -591,6 +660,8 @@ bool Session::canTakeFromMenuSlot(const MenuClickContext &ctx,
   }
   if ((ctx.isPlayerInv || ctx.isCraftingMenu) && menuSlot == 0)
     return !getMenuSlot(ctx, 0).empty();
+  if (ctx.stationKind == StationMenuKind::Crafter && menuSlot == 45)
+    return false;
   if (isTransientStationMenu(ctx.stationKind) &&
       menuSlot == stationResultSlot(ctx.stationKind)) {
     return canTakeStationResult(menuSlot);
@@ -826,6 +897,16 @@ void Session::handleMenuQuickMoveClick(MenuClickContext &ctx, int slotNum) {
     handleStationQuickMove(ctx, slotNum, moving);
     return;
   }
+  if (ctx.stationKind == StationMenuKind::Crafter) {
+    if (slotNum == 45)
+      return;
+    if (slotNum < 9)
+      insertMenuRange(ctx, moving, 9, 45, /*reverse=*/true);
+    else
+      insertMenuRange(ctx, moving, 0, 9, /*reverse=*/false);
+    setMenuSlot(ctx, slotNum, moving);
+    return;
+  }
   if (slotNum < ctx.externalCount)
     insertMenuRange(ctx, moving, ctx.externalCount, ctx.totalSlots);
   else
@@ -996,6 +1077,8 @@ void Session::handleMenuPickupAllClick(MenuClickContext &ctx, int slotNum,
     if (isTransientStationMenu(ctx.stationKind) &&
         s == stationResultSlot(ctx.stationKind))
       return false;
+    if (ctx.stationKind == StationMenuKind::Crafter && s == 45)
+      return false;
     return true;
   };
   const int start = (buttonNum == 0) ? 0 : (ctx.totalSlots - 1);
@@ -1085,7 +1168,11 @@ void Session::containerClick(Reader &in) {
           (ctx.stationKind == StationMenuKind::Stonecutter &&
            st.is(Blocks::STONECUTTER)) ||
           (ctx.stationKind == StationMenuKind::Smithing &&
-           st.is(Blocks::SMITHING_TABLE));
+           st.is(Blocks::SMITHING_TABLE)) ||
+          (ctx.stationKind == StationMenuKind::Loom &&
+           st.is(Blocks::LOOM)) ||
+          (ctx.stationKind == StationMenuKind::Cartography &&
+           st.is(Blocks::CARTOGRAPHY_TABLE));
       if (!blockValid) {
         closeOpenContainer(true);
         return;
@@ -1111,7 +1198,11 @@ void Session::containerClick(Reader &in) {
     }
   }
 
-  ctx.totalSlots = isPlayerInv ? 46 : (ctx.externalCount + 36);
+  ctx.totalSlots = isPlayerInv
+                       ? 46
+                       : (ctx.stationKind == StationMenuKind::Crafter
+                              ? 46
+                              : ctx.externalCount + 36);
   ctx.creativeMode =
       playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
   ctx.qcMode =
@@ -1179,6 +1270,8 @@ void Session::containerClick(Reader &in) {
     sendContainerContent();
     if (isFurnaceType(openContainer_->type))
       sendFurnaceMenuData(false);
+    else if (openContainer_->type == BlockEntityType::Crafter)
+      sendCrafterMenuData(false);
   }
 }
 

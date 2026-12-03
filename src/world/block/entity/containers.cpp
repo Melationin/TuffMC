@@ -17,6 +17,8 @@
 #include <utility>
 #include "tuff/world/level/block_entity_tickers.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/level_effects.hpp"
+#include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
@@ -730,6 +732,11 @@ void ContainerBlockEntity::setItem(int slot, const ItemStack &stack) {
   if (stack.empty()) {
     items[static_cast<std::size_t>(slot)] = {};
   } else {
+    if (type == BlockEntityType::Crafter && slot >= 0 && slot < 9) {
+      auto *crafter = static_cast<CrafterBlockEntity *>(this);
+      if (crafter->disabledSlots[static_cast<std::size_t>(slot)])
+        crafter->disabledSlots[static_cast<std::size_t>(slot)] = false;
+    }
     ItemStack clamped = stack;
     const int maxS = effectiveMaxStack(clamped);
     if (clamped.count > maxS)
@@ -921,6 +928,29 @@ bool ContainerBlockEntity::canPlaceItem(int slot,
     return isFuelItem(stack) ||
            (stack.is(Items::BUCKET) && !fuelSlot.is(Items::BUCKET));
   }
+  if (type == BlockEntityType::Crafter) {
+    if (slot < 0 || slot >= 9)
+      return false;
+    const auto &crafter = static_cast<const CrafterBlockEntity &>(*this);
+    if (crafter.isSlotDisabled(slot))
+      return false;
+    const ItemStack &slotStack = getItem(slot);
+    if (slotStack.empty())
+      return true;
+    const int curSize = slotStack.count;
+    if (curSize >= effectiveMaxStack(slotStack))
+      return false;
+    for (int i = slot + 1; i < 9; ++i) {
+      if (crafter.isSlotDisabled(i))
+        continue;
+      const ItemStack &other = getItem(i);
+      if (other.empty() ||
+          (other.count < curSize && other.isSameItemSameComponents(slotStack))) {
+        return false;
+      }
+    }
+    return true;
+  }
   (void)slot;
   (void)stack;
   return true;
@@ -1003,6 +1033,34 @@ ItemStack DispenserBlockEntity::insertItem(World &world,
   if (remaining.count != stack.count)
     setChanged(world);
   return remaining.count > 0 ? remaining : ItemStack{};
+}
+
+// ---------------------------------------------------------------------------
+// CrafterBlockEntity
+// ---------------------------------------------------------------------------
+void CrafterBlockEntity::setSlotDisabled(int slotId, bool disabled) {
+  if (!slotCanBeDisabled(slotId))
+    return;
+  if (disabledSlots[static_cast<std::size_t>(slotId)] != disabled) {
+    disabledSlots[static_cast<std::size_t>(slotId)] = disabled;
+    markMutated();
+  }
+}
+
+void CrafterBlockEntity::setSlotState(World &world, int slotId, bool enabled) {
+  if (!slotCanBeDisabled(slotId))
+    return;
+  disabledSlots[static_cast<std::size_t>(slotId)] = !enabled;
+  setChanged(world);
+}
+
+int CrafterBlockEntity::getRedstoneSignal() const {
+  int count = 0;
+  for (int i = 0; i < 9; ++i) {
+    if (!getItem(i).empty() || isSlotDisabled(i))
+      ++count;
+  }
+  return count;
 }
 
 // ---------------------------------------------------------------------------
@@ -2484,6 +2542,159 @@ void dropperTick(World &world, Pos pos, const BlockState &state, Random &) {
   spawnDefaultDispensedItem(world, pos, facing, single);
 }
 
+namespace {
+Direction crafterFrontDirection(const BlockState &state) noexcept {
+  const std::string_view ori = state.getView("orientation", "north_up");
+  const auto sep = ori.find('_');
+  return sep == std::string_view::npos ? Direction::North
+                                       : directionFromString(ori.substr(0, sep));
+}
+
+void crafterDispenseItem(World &world, Pos pos, CrafterBlockEntity &crafter,
+                         const ItemStack &results, const BlockState &state) {
+  const Direction direction = crafterFrontDirection(state);
+  const Pos targetPos = pos.relative(direction);
+  ResolvedContainerView into = resolveContainerView(world, targetPos, true);
+  ItemStack remaining = results;
+  if (into.valid()) {
+    if (into.first->type == BlockEntityType::Crafter ||
+        remaining.count > effectiveMaxStack(remaining)) {
+      while (!remaining.empty()) {
+        ItemStack copy = remaining;
+        copy.count = 1;
+        ItemStack left = addItemToResolved(world, &crafter, into,
+                                           std::move(copy), opposite(direction));
+        if (!left.empty())
+          break;
+        --remaining.count;
+      }
+      if (remaining.count <= 0)
+        remaining = {};
+    } else {
+      remaining = addItemToResolved(world, &crafter, into, std::move(remaining),
+                                    opposite(direction));
+    }
+  } else {
+    const Aabb destBox{static_cast<double>(targetPos.x),
+                       static_cast<double>(targetPos.y),
+                       static_cast<double>(targetPos.z), targetPos.x + 1.0,
+                       targetPos.y + 1.0, targetPos.z + 1.0};
+    for (Entity *entity : world.entitiesIn(destBox)) {
+      if (entity->isRemoved())
+        continue;
+      if (auto *containerEntity = dynamic_cast<ContainerEntity *>(entity)) {
+        remaining =
+            containerEntity->addItemToContainer(world, std::move(remaining));
+        if (remaining.empty())
+          break;
+      }
+    }
+  }
+
+  if (!remaining.empty()) {
+    spawnDefaultDispensedItem(world, pos, direction, remaining);
+    world.levelEvent(LevelEvents::SOUND_CRAFTER_CRAFT, pos, 0);
+    world.levelEvent(LevelEvents::PARTICLES_SHOOT_WHITE_SMOKE, pos,
+                     static_cast<int>(direction));
+  }
+}
+} // namespace
+
+BlockState crafterPlacementState(World &world, Pos pos, const BlockState &base,
+                                 Direction primaryLookDir,
+                                 Direction playerHorizontal) {
+  const Direction front = opposite(primaryLookDir);
+  Direction top = Direction::Up;
+  if (front == Direction::Down)
+    top = opposite(playerHorizontal);
+  else if (front == Direction::Up)
+    top = playerHorizontal;
+  const std::string ori =
+      (front == Direction::Down || front == Direction::Up)
+          ? (std::string(directionName(front)) + "_" +
+             std::string(directionName(top)))
+          : (std::string(directionName(front)) + "_up");
+  return base.with("orientation", ori)
+      .with("triggered", world.hasNeighborSignal(pos) ? "true" : "false");
+}
+
+void crafterOnPlace(World &world, Pos pos, const BlockState &state,
+                    const BlockState &, bool) {
+  ensureContainerBlockEntity(world, pos, state);
+  if (auto crafter = crafterEntityAt(world, pos))
+    crafter->triggered = (state.getView("triggered", "false") == "true");
+}
+
+void crafterSetPlacedBy(World &world, Pos pos, const BlockState &state) {
+  if (state.getView("triggered", "false") == "true")
+    world.scheduleTick(pos, state.block(), 4);
+}
+
+void crafterAffectRemoval(World &world, Pos pos, const BlockState &state, bool) {
+  world.updateNeighbourForOutputSignal(pos, state.block());
+}
+
+void crafterNeighborChanged(World &world, Pos pos, const BlockState &state,
+                            const BlockRef &, bool) {
+  const bool shouldTrigger = world.hasNeighborSignal(pos);
+  const bool isTriggered = state.getView("triggered", "false") == "true";
+  auto crafter = crafterEntityAt(world, pos);
+  if (shouldTrigger && !isTriggered) {
+    world.scheduleTick(pos, state.block(), 4);
+    world.setBlock(pos, state.with("triggered", "true"), 2);
+    if (crafter)
+      crafter->triggered = true;
+  } else if (!shouldTrigger && isTriggered) {
+    world.setBlock(
+        pos, state.with("triggered", "false").with("crafting", "false"), 2);
+    if (crafter)
+      crafter->triggered = false;
+  }
+}
+
+void crafterTick(World &world, Pos pos, const BlockState &state, Random &) {
+  auto crafter = crafterEntityAt(world, pos);
+  if (!crafter)
+    return;
+  auto match = defaultRecipeRegistry().matchCrafting(3, 3, crafter->items);
+  if (!match || match->result.empty()) {
+    world.levelEvent(LevelEvents::SOUND_CRAFTER_FAIL, pos, 0);
+    return;
+  }
+  crafter->craftingTicksRemaining = 6;
+  world.setBlock(pos, state.with("crafting", "true"), 2);
+  ItemStack result = match->result;
+  applyMapPostProcessing(world, result);
+  crafterDispenseItem(world, pos, *crafter, result, state);
+  std::vector<ItemStack> rems =
+      RecipeRegistry::remainingItemsForCrafting(crafter->items, *match);
+  for (const ItemStack &rem : rems) {
+    if (!rem.empty())
+      crafterDispenseItem(world, pos, *crafter, rem, state);
+  }
+  for (ItemStack &slotStack : crafter->items) {
+    if (!slotStack.empty()) {
+      --slotStack.count;
+      if (slotStack.count <= 0)
+        slotStack = {};
+    }
+  }
+  crafter->setChanged(world);
+}
+
+void crafterServerTick(World &world, Pos pos, const BlockState &state,
+                       BlockEntity &be) {
+  auto &crafter = static_cast<CrafterBlockEntity &>(be);
+  const int remaining = crafter.craftingTicksRemaining - 1;
+  if (remaining >= 0) {
+    crafter.craftingTicksRemaining = remaining;
+    if (remaining == 0 && state.is(Blocks::CRAFTER) &&
+        state.getView("crafting", "false") != "false") {
+      world.setBlock(pos, state.with("crafting", "false"), 3);
+    }
+  }
+}
+
 void hopperOnPlace(World &world, Pos pos, const BlockState &state,
                    const BlockState &oldState, bool) {
   ensureContainerBlockEntity(world, pos, state);
@@ -2612,6 +2823,11 @@ std::shared_ptr<BrewingStandBlockEntity> brewingStandEntityAt(const World &world
 std::shared_ptr<AbstractFurnaceBlockEntity> furnaceEntityAt(const World &world,
                                                             Pos pos) {
   return blockEntityCast<AbstractFurnaceBlockEntity>(world.containerEntity(pos));
+}
+
+std::shared_ptr<CrafterBlockEntity> crafterEntityAt(const World &world,
+                                                    Pos pos) {
+  return blockEntityCast<CrafterBlockEntity>(world.containerEntity(pos));
 }
 
 } // namespace tuff

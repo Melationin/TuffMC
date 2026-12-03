@@ -44,9 +44,16 @@ struct MapItemSavedData {
 
   /// 按 `MapItem::update` 语义采样以 `playerPos` 为中心的半径 `radius` 像素内的地表颜色。
   void sampleWorldColors(const World &world, Pos playerPos, int radius);
+
+  MapItemSavedData scaled() const;
+  MapItemSavedData lockedCopy() const;
 };
 
 /// 将方块状态映射到 26.1 `MapColor` 基础色号（0..61）。
 std::uint8_t blockMapColorId(const BlockState &state);
+
+/// 对应 26.1 `MapItem.onCraftedPostProcess`：消耗 `minecraft:map_post_processing`（0=LOCK, 1=SCALE），
+/// 分配新的 `MapItemSavedData` 并写入新的 `minecraft:map_id`。
+void applyMapPostProcessing(World &world, struct ItemStack &stack);
 
 } // namespace tuff

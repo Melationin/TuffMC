@@ -645,3 +645,24 @@
   - `cmake --build build --parallel 8`：0 错误、改动文件 0 新增告警；`tuff_core` 防火墙干净。
   - `ctest --test-dir build --output-on-failure -j8`：**117/117 全部通过**（含 `end_portal_and_gateway` 与 `portal`）。
 - 明确没做：未运行真实 26.1 JVM 服务端差分。
+
+---
+
+### 2026-12-03 — 补齐 7 类功能站菜单（铁砧/砂轮/切石/锻造/织布/制图/合成器）与实时 `CrafterBlockEntity`（`mechanics.protocol775.missing_station_menus`）
+
+- 范围（对照 26.1 Java 源码 `AnvilMenu`、`GrindstoneMenu`、`StonecutterMenu`、`SmithingMenu`、`LoomMenu`、`CartographyTableMenu`、`CrafterMenu`、`CrafterBlock`、`CrafterBlockEntity` 及 `assets/protocol775/packet_ids.tsv`）：
+  1. **阶段 1 — 铁砧、砂轮、切石机与锻造台（提交 `ef280bf`）**：
+     - 在 `Session::OpenContainer` 统一引入 `StationMenuKind`，绑定 `ANVIL`/`CHIPPED_ANVIL`/`DAMAGED_ANVIL`/`GRINDSTONE`/`STONECUTTER`/`SMITHING_TABLE` 的 `useWithoutItem`、距离与方块存在校验、关闭归还/死亡掉落瞬态槽、全点击模式与 `rename_item`（48）分发。
+     - **铁砧（MenuType 8）**：重命名净化、材料单步/同物品合并修复、附魔合并与 `repair_cost` 惩罚、生存 >=40 上限与经验扣除、12% 损坏与铁砧音效。
+     - **砂轮（MenuType 15）**：祛魔返还经验球（`ExperienceOrb::award`）、诅咒保留、+5% 耐久合并、附魔书转普通书与砂轮音效。
+     - **切石机（MenuType 24）**：`matchStonecutting`、`container_button_click`（17）选配方、Shift 批量合成、`update_recipes` 进服下发切石配方列表。
+     - **锻造台（MenuType 21）**：`SmithingTransform` 与 `SmithingTrim`、补齐 `minecraft:trim` 线协议组件编解码（ID 56）与锻造音效。
+  2. **阶段 2 — 织布机、制图台与合成器 + 实时 `CrafterBlockEntity`（本提交）**：
+     - **织布机（MenuType 18）**：补齐 `Registry::bannerPatternId` 与 `minecraft:banner_patterns`（ID 72）线编码、6 层上限、旗帜图案物品过滤与不消耗、`container_button_click` 选图案与音效。
+     - **制图台（MenuType 23）**：补齐 `minecraft:map_post_processing`（ID 48）线编码与 `MapItemSavedData::scaled()/lockedCopy()`，完整实现纸缩放（scale 0..4）、空地图复制（count=2）与玻璃板锁定。
+     - **合成器（MenuType 7）与实时 `CrafterBlockEntity`**：将 `BlockEntityType::Crafter` 从 `SkeletonBlockEntity` 升级为完整 9 格 `CrafterBlockEntity`（骨架方块实体 15 → **14**），实现禁用槽掩码、`Items`/`disabled_slots`/`crafting_ticks_remaining`/`triggered` NBT、`getRedstoneSignal()` 比较器信号（移除 `signal.cpp:277` TODO）、红石上升沿 4 刻自动合成投递/弹出与容器返还物，以及协议 775 `CrafterMenu`（精确 26.1 槽位布局 `0..8` / `9..44` / `45` 非交互预览槽）与 `container_slot_state_changed`（20）。
+     - 更新 `docs/progress-tree.json`（`mechanics.protocol775.missing_station_menus` → `done`，全仓完成节点 96 → **97 / 110**）、`docs/compatibility.md` 与 `README.md`。
+- 构建与验证：
+  - `cmake --build build --parallel 8`：0 错误、改动文件 0 新增告警；`tuff_core` 防火墙干净。
+  - `ctest --test-dir build --output-on-failure -j8`：**119/119 全部通过**（含新增 `station_menus_stage1` 与 `station_menus_stage2`）。
+- 明确没做：未运行真实 26.1 JVM 服务端/客户端联调差分；信标方块实体与信标菜单保留在剩余 14 种骨架方块实体范围内。

@@ -1,8 +1,10 @@
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/item/potion_brewing.hpp"
 #include "tuff/world/level/level_effects.hpp"
+#include "tuff/world/level/map_data.hpp"
 
 #include <algorithm>
 #include <array>
@@ -239,6 +241,166 @@ int grindstoneExperienceFromItem(const ItemStack &item) {
   return amount;
 }
 
+struct LoomDyeMapping {
+  std::string_view itemId;
+  std::string_view colorName;
+};
+
+constexpr std::array<LoomDyeMapping, 16> kLoomDyes{{
+    {"minecraft:white_dye", "white"},
+    {"minecraft:orange_dye", "orange"},
+    {"minecraft:magenta_dye", "magenta"},
+    {"minecraft:light_blue_dye", "light_blue"},
+    {"minecraft:yellow_dye", "yellow"},
+    {"minecraft:lime_dye", "lime"},
+    {"minecraft:pink_dye", "pink"},
+    {"minecraft:gray_dye", "gray"},
+    {"minecraft:light_gray_dye", "light_gray"},
+    {"minecraft:cyan_dye", "cyan"},
+    {"minecraft:purple_dye", "purple"},
+    {"minecraft:blue_dye", "blue"},
+    {"minecraft:brown_dye", "brown"},
+    {"minecraft:green_dye", "green"},
+    {"minecraft:red_dye", "red"},
+    {"minecraft:black_dye", "black"},
+}};
+
+// Exact order from 26.1 BannerPatternTagsProvider / configuration.bin update_tags.
+constexpr std::array<std::string_view, 32> kNoItemRequiredPatterns{{
+    "minecraft:square_bottom_left",
+    "minecraft:square_bottom_right",
+    "minecraft:square_top_left",
+    "minecraft:square_top_right",
+    "minecraft:stripe_bottom",
+    "minecraft:stripe_top",
+    "minecraft:stripe_left",
+    "minecraft:stripe_right",
+    "minecraft:stripe_center",
+    "minecraft:stripe_middle",
+    "minecraft:stripe_downright",
+    "minecraft:stripe_downleft",
+    "minecraft:small_stripes",
+    "minecraft:cross",
+    "minecraft:straight_cross",
+    "minecraft:triangle_bottom",
+    "minecraft:triangle_top",
+    "minecraft:triangles_bottom",
+    "minecraft:triangles_top",
+    "minecraft:diagonal_left",
+    "minecraft:diagonal_up_right",
+    "minecraft:diagonal_up_left",
+    "minecraft:diagonal_right",
+    "minecraft:circle",
+    "minecraft:rhombus",
+    "minecraft:half_vertical",
+    "minecraft:half_horizontal",
+    "minecraft:half_vertical_right",
+    "minecraft:half_horizontal_bottom",
+    "minecraft:border",
+    "minecraft:gradient",
+    "minecraft:gradient_up",
+}};
+
+struct LoomPatternItemMapping {
+  std::string_view itemId;
+  std::string_view patternId;
+};
+
+constexpr std::array<LoomPatternItemMapping, 10> kLoomPatternItems{{
+    {"minecraft:flower_banner_pattern", "minecraft:flower"},
+    {"minecraft:creeper_banner_pattern", "minecraft:creeper"},
+    {"minecraft:skull_banner_pattern", "minecraft:skull"},
+    {"minecraft:mojang_banner_pattern", "minecraft:mojang"},
+    {"minecraft:globe_banner_pattern", "minecraft:globe"},
+    {"minecraft:piglin_banner_pattern", "minecraft:piglin"},
+    {"minecraft:flow_banner_pattern", "minecraft:flow"},
+    {"minecraft:guster_banner_pattern", "minecraft:guster"},
+    {"minecraft:field_masoned_banner_pattern", "minecraft:bricks"},
+    {"minecraft:bordure_indented_banner_pattern", "minecraft:curly_border"},
+}};
+
+std::optional<std::string_view> loomDyeColorName(const ItemStack &st) {
+  if (st.empty())
+    return std::nullopt;
+  if (st.components) {
+    if (auto it = st.components->extraComponents.find("minecraft:dye");
+        it != st.components->extraComponents.end() && it->second.isString()) {
+      std::string_view col = it->second.asStringView();
+      if (col.starts_with("minecraft:"))
+        col.remove_prefix(10);
+      for (const auto &m : kLoomDyes) {
+        if (m.colorName == col)
+          return m.colorName;
+      }
+      return std::nullopt;
+    }
+  }
+  const std::string_view id = st.id();
+  for (const auto &m : kLoomDyes) {
+    if (m.itemId == id)
+      return m.colorName;
+  }
+  return std::nullopt;
+}
+
+std::vector<std::string> loomPatternsForItem(const ItemStack &st) {
+  if (st.empty())
+    return {};
+  if (st.components) {
+    if (auto it = st.components->extraComponents.find(
+            "minecraft:provides_banner_patterns");
+        it != st.components->extraComponents.end()) {
+      if (it->second.isString() && !it->second.asStringView().empty()) {
+        std::string_view s = it->second.asStringView();
+        if (s.starts_with('#'))
+          s.remove_prefix(1);
+        if (s.find("pattern_item/") == std::string_view::npos)
+          return {canonicalName(std::string(s))};
+      } else if (it->second.isList()) {
+        std::vector<std::string> out;
+        for (const nbt::Tag &e : it->second.asList()) {
+          if (e.isString() && !e.asStringView().empty())
+            out.push_back(canonicalName(std::string(e.asStringView())));
+        }
+        return out;
+      }
+    }
+  }
+  const std::string_view id = st.id();
+  for (const auto &m : kLoomPatternItems) {
+    if (m.itemId == id)
+      return {std::string(m.patternId)};
+  }
+  return {};
+}
+
+std::vector<std::string>
+loomSelectablePatternsFor(const ItemStack &patternStack) {
+  if (patternStack.empty()) {
+    std::vector<std::string> out;
+    out.reserve(kNoItemRequiredPatterns.size());
+    for (std::string_view p : kNoItemRequiredPatterns)
+      out.emplace_back(p);
+    return out;
+  }
+  return loomPatternsForItem(patternStack);
+}
+
+std::size_t bannerLayerCount(const ItemStack &st) {
+  if (st.empty() || !st.components)
+    return 0;
+  auto it = st.components->extraComponents.find("minecraft:banner_patterns");
+  if (it == st.components->extraComponents.end() || !it->second.isList())
+    return 0;
+  return it->second.asList().size();
+}
+
+void finalizeStationResult(World &world, StationMenuKind kind,
+                           ItemStack &stack) {
+  if (kind == StationMenuKind::Cartography)
+    applyMapPostProcessing(world, stack);
+}
+
 } // namespace
 
 namespace menu_internal {
@@ -261,6 +423,38 @@ bool smithingAdditionAccepts(const ItemStack &st) {
 bool stonecutterAcceptsInput(const ItemStack &st) {
   return !st.empty() && st.item() &&
          cachedStationPropertySets().stonecutterInputs.contains(st.item());
+}
+
+bool isLoomDyeItem(const ItemStack &st) {
+  return !st.empty() && loomDyeColorName(st).has_value() &&
+         itemHasTag(st.id(), "minecraft:loom_dyes").value_or(true);
+}
+
+bool isLoomPatternItem(const ItemStack &st) {
+  return !st.empty() && !loomPatternsForItem(st).empty() &&
+         itemHasTag(st.id(), "minecraft:loom_patterns").value_or(true);
+}
+
+std::optional<int> mapIdOfStack(const ItemStack &st) {
+  if (st.empty() || !st.components)
+    return std::nullopt;
+  if (st.components->mapId)
+    return st.components->mapId;
+  if (auto it = st.components->extraComponents.find("minecraft:map_id");
+      it != st.components->extraComponents.end() && it->second.isInteger()) {
+    return static_cast<int>(it->second.asNumber());
+  }
+  return std::nullopt;
+}
+
+ItemStack computeCrafterPreview(const ResolvedContainerView &view) {
+  if (!view.valid() || view.size() != 9)
+    return {};
+  const auto *crafter = blockEntityCast<CrafterBlockEntity>(view.first.get());
+  if (!crafter)
+    return {};
+  auto match = defaultRecipeRegistry().matchCrafting(3, 3, crafter->items);
+  return (match && !match->result.empty()) ? match->result : ItemStack{};
 }
 
 bool canPlaceInStationSlot(BlockEntityType type, int menuSlot,
@@ -456,6 +650,32 @@ void Session::containerButtonClick(Reader &in) {
     }
     return;
   }
+  if (openContainer_->stationKind == StationMenuKind::Loom) {
+    if (!world_->isLoaded(openContainer_->pos) ||
+        !hasChunk(openContainer_->pos) ||
+        !isWithinBlockInteractionRange(openContainer_->pos, 4.0) ||
+        !world_->getBlock(openContainer_->pos).is(Blocks::LOOM)) {
+      closeOpenContainer(true);
+      return;
+    }
+    const ItemStack &bannerStack = openContainer_->stationSlots[0];
+    const ItemStack &dyeStack = openContainer_->stationSlots[1];
+    if (!bannerStack.empty() && !dyeStack.empty() &&
+        bannerLayerCount(bannerStack) < 6 && buttonId >= 0 &&
+        buttonId <
+            static_cast<int>(openContainer_->loomSelectablePatterns.size())) {
+      openContainer_->loomSelectedPatternIndex = buttonId;
+      setupLoomResultSlot(
+          openContainer_->loomSelectablePatterns[static_cast<std::size_t>(
+              buttonId)]);
+      world_->playSound("minecraft:ui.loom.select_pattern", SoundSource::Blocks,
+                        openContainer_->pos, 1.0f, 1.0f);
+      ++openContainer_->stateId;
+      sendLoomMenuData();
+      sendContainerContent();
+    }
+    return;
+  }
   if (!openContainer_->isEnchantmentMenu)
     return;
   if (buttonId < 0 || buttonId >= 3)
@@ -530,8 +750,79 @@ void Session::containerButtonClick(Reader &in) {
     sendExperience();
 }
 
+void Session::containerSlotStateChanged(Reader &in) {
+  const int slotId = in.varInt();
+  const int cid = in.varInt();
+  const bool newState = in.bool_();
+  if (!in.empty())
+    throw ProtocolError("invalid container_slot_state_changed");
+  if (!openContainer_ || cid != openContainer_->containerId ||
+      phase_ != Phase::Play || !world_ ||
+      openContainer_->stationKind != StationMenuKind::Crafter ||
+      (playerEntity_ && playerEntity_->spectator)) {
+    return;
+  }
+  if (!world_->isLoaded(openContainer_->pos) ||
+      !hasChunk(openContainer_->pos) ||
+      !isWithinBlockInteractionRange(openContainer_->pos, 4.0) ||
+      !world_->getBlock(openContainer_->pos).is(Blocks::CRAFTER)) {
+    closeOpenContainer(true);
+    return;
+  }
+  if (auto crafter = crafterEntityAt(*world_, openContainer_->pos))
+    crafter->setSlotState(*world_, slotId, newState);
+  sendCrafterMenuData(false);
+}
+
 void Session::handleStationQuickMove(MenuClickContext &ctx, int slotNum,
                                      ItemStack &moving) {
+  if (ctx.stationKind == StationMenuKind::Loom) {
+    if (slotNum == 3) {
+      handleStationResultQuickMove(ctx);
+      return;
+    }
+    if (slotNum < 3) {
+      insertMenuRange(ctx, moving, 4, 40);
+      setMenuSlot(ctx, slotNum, moving);
+      return;
+    }
+    if (moving.item() && moving.item()->behavior() == ItemBehaviorKind::Banner) {
+      insertMenuRange(ctx, moving, 0, 1);
+    } else if (isLoomDyeItem(moving)) {
+      insertMenuRange(ctx, moving, 1, 2);
+    } else if (isLoomPatternItem(moving)) {
+      insertMenuRange(ctx, moving, 2, 3);
+    } else if (slotNum < 31) {
+      insertMenuRange(ctx, moving, 31, 40);
+    } else {
+      insertMenuRange(ctx, moving, 4, 31);
+    }
+    setMenuSlot(ctx, slotNum, moving);
+    return;
+  }
+  if (ctx.stationKind == StationMenuKind::Cartography) {
+    if (slotNum == 2) {
+      handleStationResultQuickMove(ctx);
+      return;
+    }
+    if (slotNum == 0 || slotNum == 1) {
+      insertMenuRange(ctx, moving, 3, 39);
+      setMenuSlot(ctx, slotNum, moving);
+      return;
+    }
+    if (mapIdOfStack(moving).has_value()) {
+      insertMenuRange(ctx, moving, 0, 1);
+    } else if (moving.is(Items::PAPER) || moving.is(Items::MAP) ||
+               moving.is(Items::GLASS_PANE)) {
+      insertMenuRange(ctx, moving, 1, 2);
+    } else if (slotNum < 30) {
+      insertMenuRange(ctx, moving, 30, 39);
+    } else {
+      insertMenuRange(ctx, moving, 3, 30);
+    }
+    setMenuSlot(ctx, slotNum, moving);
+    return;
+  }
   if (ctx.stationKind == StationMenuKind::Anvil ||
       ctx.stationKind == StationMenuKind::Grindstone ||
       ctx.stationKind == StationMenuKind::Stonecutter ||
@@ -805,6 +1096,51 @@ void Session::sendSmithingMenuData() {
   out.i16(0);
   out.i16(static_cast<std::int16_t>(openContainer_->smithingRecipeError));
   send("container_set_data", std::move(out));
+}
+
+void Session::sendLoomMenuData() {
+  if (!openContainer_ || openContainer_->stationKind != StationMenuKind::Loom ||
+      phase_ != Phase::Play) {
+    return;
+  }
+  Writer out;
+  out.varInt(openContainer_->containerId);
+  out.i16(0);
+  out.i16(static_cast<std::int16_t>(openContainer_->loomSelectedPatternIndex));
+  send("container_set_data", std::move(out));
+}
+
+void Session::sendCrafterMenuData(bool force) {
+  if (!openContainer_ ||
+      openContainer_->stationKind != StationMenuKind::Crafter ||
+      phase_ != Phase::Play || !world_) {
+    return;
+  }
+  auto crafter = crafterEntityAt(*world_, openContainer_->pos);
+  if (!crafter)
+    return;
+  auto sendData = [&](int propId, int val) {
+    Writer out;
+    out.varInt(openContainer_->containerId);
+    out.i16(static_cast<std::int16_t>(propId));
+    out.i16(static_cast<std::int16_t>(val));
+    send("container_set_data", std::move(out));
+  };
+  for (int i = 0; i < 9; ++i) {
+    const int stateVal = crafter->isSlotDisabled(i) ? 1 : 0;
+    if (force ||
+        stateVal !=
+            openContainer_->lastCrafterSlotStates[static_cast<std::size_t>(i)]) {
+      openContainer_->lastCrafterSlotStates[static_cast<std::size_t>(i)] =
+          stateVal;
+      sendData(i, stateVal);
+    }
+  }
+  const int trigVal = crafter->triggered ? 1 : 0;
+  if (force || trigVal != openContainer_->lastCrafterTriggered) {
+    openContainer_->lastCrafterTriggered = trigVal;
+    sendData(9, trigVal);
+  }
 }
 
 void Session::renameItem(Reader &in) {
@@ -1123,6 +1459,143 @@ void Session::updateSmithingResult() {
   sendSmithingMenuData();
 }
 
+void Session::setupLoomResultSlot(std::string_view patternId) {
+  if (!openContainer_ || openContainer_->stationKind != StationMenuKind::Loom)
+    return;
+  const ItemStack &bannerStack = openContainer_->stationSlots[0];
+  const ItemStack &dyeStack = openContainer_->stationSlots[1];
+  ItemStack result;
+  if (!bannerStack.empty() && !dyeStack.empty()) {
+    if (const auto colorName = loomDyeColorName(dyeStack)) {
+      result = bannerStack;
+      result.count = 1;
+      ItemComponentData comp =
+          result.components ? *result.components : ItemComponentData{};
+      nbt::Tag listTag = nbt::Tag::makeList(10);
+      if (auto it = comp.extraComponents.find("minecraft:banner_patterns");
+          it != comp.extraComponents.end() && it->second.isList()) {
+        listTag = it->second;
+      }
+      nbt::Tag layer = nbt_util::compoundTag();
+      nbt_util::putTag(layer, "pattern", nbt_util::strTag(patternId));
+      nbt_util::putTag(layer, "color", nbt_util::strTag(*colorName));
+      listTag.asList().push_back(std::move(layer));
+      comp.extraComponents["minecraft:banner_patterns"] = std::move(listTag);
+      result = withItemComponents(std::move(result), std::move(comp));
+    }
+  }
+  openContainer_->stationSlots[3] = std::move(result);
+}
+
+void Session::updateLoomSlots() {
+  if (!openContainer_ || openContainer_->stationKind != StationMenuKind::Loom)
+    return;
+  const ItemStack &bannerStack = openContainer_->stationSlots[0];
+  const ItemStack &dyeStack = openContainer_->stationSlots[1];
+  const ItemStack &patternStack = openContainer_->stationSlots[2];
+  if (!bannerStack.empty() && !dyeStack.empty()) {
+    const int selectedPattern = openContainer_->loomSelectedPatternIndex;
+    const bool validPatternIndex =
+        selectedPattern >= 0 &&
+        selectedPattern <
+            static_cast<int>(openContainer_->loomSelectablePatterns.size());
+    std::vector<std::string> previousSelectable =
+        std::move(openContainer_->loomSelectablePatterns);
+    openContainer_->loomSelectablePatterns =
+        loomSelectablePatternsFor(patternStack);
+
+    std::string patternToDisplay;
+    if (openContainer_->loomSelectablePatterns.size() == 1) {
+      openContainer_->loomSelectedPatternIndex = 0;
+      patternToDisplay = openContainer_->loomSelectablePatterns[0];
+    } else if (!validPatternIndex) {
+      openContainer_->loomSelectedPatternIndex = -1;
+    } else {
+      const std::string &selectedVal =
+          previousSelectable[static_cast<std::size_t>(selectedPattern)];
+      auto it = std::find(openContainer_->loomSelectablePatterns.begin(),
+                          openContainer_->loomSelectablePatterns.end(),
+                          selectedVal);
+      if (it != openContainer_->loomSelectablePatterns.end()) {
+        patternToDisplay = *it;
+        openContainer_->loomSelectedPatternIndex = static_cast<int>(
+            std::distance(openContainer_->loomSelectablePatterns.begin(), it));
+      } else {
+        openContainer_->loomSelectedPatternIndex = -1;
+      }
+    }
+
+    if (!patternToDisplay.empty()) {
+      if (bannerLayerCount(bannerStack) >= 6) {
+        openContainer_->loomSelectedPatternIndex = -1;
+        openContainer_->stationSlots[3] = {};
+      } else {
+        setupLoomResultSlot(patternToDisplay);
+      }
+    } else {
+      openContainer_->stationSlots[3] = {};
+    }
+  } else {
+    openContainer_->stationSlots[3] = {};
+    openContainer_->loomSelectablePatterns.clear();
+    openContainer_->loomSelectedPatternIndex = -1;
+  }
+  sendLoomMenuData();
+}
+
+void Session::updateCartographyResult() {
+  if (!openContainer_ ||
+      openContainer_->stationKind != StationMenuKind::Cartography || !world_) {
+    return;
+  }
+  const ItemStack &mapStack = openContainer_->stationSlots[0];
+  const ItemStack &additionalStack = openContainer_->stationSlots[1];
+  if (mapStack.empty() || additionalStack.empty()) {
+    openContainer_->stationSlots[2] = {};
+    return;
+  }
+  const auto mapId = mapIdOfStack(mapStack);
+  const MapItemSavedData *mapData =
+      mapId ? world_->getMapData(*mapId) : nullptr;
+  if (!mapData) {
+    openContainer_->stationSlots[2] = {};
+    return;
+  }
+  if (additionalStack.is(Items::PAPER) && !mapData->locked &&
+      mapData->scale < 4) {
+    ItemStack result = mapStack;
+    result.count = 1;
+    ItemComponentData comp =
+        result.components ? *result.components : ItemComponentData{};
+    comp.extraComponents["minecraft:map_post_processing"] =
+        nbt_util::int32Tag(1);
+    openContainer_->stationSlots[2] =
+        withItemComponents(std::move(result), std::move(comp));
+  } else if (additionalStack.is(Items::GLASS_PANE) && !mapData->locked) {
+    ItemStack result = mapStack;
+    result.count = 1;
+    ItemComponentData comp =
+        result.components ? *result.components : ItemComponentData{};
+    comp.extraComponents["minecraft:map_post_processing"] =
+        nbt_util::int32Tag(0);
+    openContainer_->stationSlots[2] =
+        withItemComponents(std::move(result), std::move(comp));
+  } else if (additionalStack.is(Items::MAP)) {
+    ItemStack result = mapStack;
+    result.count = 2;
+    if (result.components &&
+        result.components->extraComponents.contains(
+            "minecraft:map_post_processing")) {
+      ItemComponentData comp = *result.components;
+      comp.extraComponents.erase("minecraft:map_post_processing");
+      result = withItemComponents(std::move(result), std::move(comp));
+    }
+    openContainer_->stationSlots[2] = std::move(result);
+  } else {
+    openContainer_->stationSlots[2] = {};
+  }
+}
+
 void Session::updateOpenStationAfterMutation(bool slot0ItemChanged) {
   if (!openContainer_)
     return;
@@ -1139,6 +1612,12 @@ void Session::updateOpenStationAfterMutation(bool slot0ItemChanged) {
     break;
   case StationMenuKind::Smithing:
     updateSmithingResult();
+    break;
+  case StationMenuKind::Loom:
+    updateLoomSlots();
+    break;
+  case StationMenuKind::Cartography:
+    updateCartographyResult();
     break;
   default:
     break;
@@ -1252,6 +1731,46 @@ void Session::takeStationResult(MenuClickContext &ctx) {
     updateSmithingResult();
     break;
   }
+  case StationMenuKind::Loom: {
+    for (int i = 0; i < 2; ++i) {
+      ItemStack &s = openContainer_->stationSlots[static_cast<std::size_t>(i)];
+      if (!s.empty()) {
+        --s.count;
+        if (s.count <= 0)
+          s = {};
+      }
+    }
+    if (openContainer_->stationSlots[0].empty() ||
+        openContainer_->stationSlots[1].empty()) {
+      openContainer_->loomSelectedPatternIndex = -1;
+    }
+    const std::int64_t gt = world_->gameTime();
+    if (openContainer_->loomLastSoundTime != gt) {
+      world_->playSound("minecraft:ui.loom.take_result", SoundSource::Blocks,
+                        pos, 1.0f, 1.0f);
+      openContainer_->loomLastSoundTime = gt;
+    }
+    updateLoomSlots();
+    break;
+  }
+  case StationMenuKind::Cartography: {
+    for (int i = 0; i < 2; ++i) {
+      ItemStack &s = openContainer_->stationSlots[static_cast<std::size_t>(i)];
+      if (!s.empty()) {
+        --s.count;
+        if (s.count <= 0)
+          s = {};
+      }
+    }
+    const std::int64_t gt = world_->gameTime();
+    if (openContainer_->cartographyLastSoundTime != gt) {
+      world_->playSound("minecraft:ui.cartography_table.take_result",
+                        SoundSource::Blocks, pos, 1.0f, 1.0f);
+      openContainer_->cartographyLastSoundTime = gt;
+    }
+    updateCartographyResult();
+    break;
+  }
   default:
     break;
   }
@@ -1261,15 +1780,20 @@ void Session::handleStationResultPickup(MenuClickContext &ctx, int buttonNum) {
   const int rSlot = stationResultSlot(ctx.stationKind);
   if (rSlot < 0 || !canTakeStationResult(rSlot))
     return;
-  const ItemStack preview =
+  ItemStack preview =
       openContainer_->stationSlots[static_cast<std::size_t>(rSlot)];
+  const bool allocatesNewMap =
+      ctx.stationKind == StationMenuKind::Cartography && preview.components &&
+      preview.components->extraComponents.contains(
+          "minecraft:map_post_processing");
   const bool canHold =
       carriedItem_.empty() ||
-      (carriedItem_.isSameItemSameComponents(preview) &&
+      (!allocatesNewMap && carriedItem_.isSameItemSameComponents(preview) &&
        carriedItem_.count + preview.count <= carriedItem_.maxStackSize());
   if ((buttonNum == 0 || buttonNum == 1) && canHold) {
+    finalizeStationResult(*world_, ctx.stationKind, preview);
     if (carriedItem_.empty())
-      carriedItem_ = preview;
+      carriedItem_ = std::move(preview);
     else
       carriedItem_.count += preview.count;
     takeStationResult(ctx);
@@ -1280,8 +1804,10 @@ void Session::handleStationResultSwap(MenuClickContext &ctx, int invIdx) {
   const int rSlot = stationResultSlot(ctx.stationKind);
   if (rSlot < 0 || !canTakeStationResult(rSlot) || !inventory_[invIdx].empty())
     return;
-  inventory_[invIdx] =
+  ItemStack taken =
       openContainer_->stationSlots[static_cast<std::size_t>(rSlot)];
+  finalizeStationResult(*world_, ctx.stationKind, taken);
+  inventory_[invIdx] = std::move(taken);
   takeStationResult(ctx);
 }
 
@@ -1294,6 +1820,7 @@ void Session::handleStationResultThrow(MenuClickContext &ctx) {
   }
   ItemStack drop =
       openContainer_->stationSlots[static_cast<std::size_t>(rSlot)];
+  finalizeStationResult(*world_, ctx.stationKind, drop);
   world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
   takeStationResult(ctx);
 }
@@ -1308,12 +1835,27 @@ void Session::handleStationResultQuickMove(MenuClickContext &ctx) {
         openContainer_->stationSlots[static_cast<std::size_t>(rSlot)];
     if (expected && !preview.isSameItem(*expected))
       break;
-    if (spaceForMenuStackInRange(ctx, preview, ctx.externalCount,
-                                 ctx.totalSlots) < preview.count) {
+    const bool allocatesNewMap =
+        ctx.stationKind == StationMenuKind::Cartography && preview.components &&
+        preview.components->extraComponents.contains(
+            "minecraft:map_post_processing");
+    if (allocatesNewMap) {
+      bool hasEmptySlot = false;
+      for (int s = ctx.externalCount; s < ctx.totalSlots; ++s) {
+        if (getMenuSlot(ctx, s).empty()) {
+          hasEmptySlot = true;
+          break;
+        }
+      }
+      if (!hasEmptySlot)
+        break;
+    } else if (spaceForMenuStackInRange(ctx, preview, ctx.externalCount,
+                                        ctx.totalSlots) < preview.count) {
       break;
     }
     if (!expected)
       expected = preview;
+    finalizeStationResult(*world_, ctx.stationKind, preview);
     takeStationResult(ctx);
     insertMenuRange(ctx, preview, ctx.externalCount, ctx.totalSlots,
                     /*reverse=*/true);

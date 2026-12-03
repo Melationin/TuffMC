@@ -1534,6 +1534,8 @@ void Session::play(int id, Reader &in) {
     containerClick(in);
   } else if (is("container_button_click")) {
     containerButtonClick(in);
+  } else if (is("container_slot_state_changed")) {
+    containerSlotStateChanged(in);
   } else if (is("container_close")) {
     containerClose(in);
   } else if (is("client_command")) {

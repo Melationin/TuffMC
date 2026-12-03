@@ -394,12 +394,17 @@ private:
   void sendAnvilMenuData();
   void sendStonecutterMenuData();
   void sendSmithingMenuData();
+  void sendLoomMenuData();
+  void sendCrafterMenuData(bool force = false);
   void updateEnchantmentMenuSlots();
   void updateCraftingOutput();
   void updateAnvilResult();
   void updateGrindstoneResult();
   void updateStonecutterSlots(bool inputChanged);
   void updateSmithingResult();
+  void updateLoomSlots();
+  void setupLoomResultSlot(std::string_view patternId);
+  void updateCartographyResult();
   void updateOpenStationAfterMutation(bool slot0ItemChanged);
   bool canTakeStationResult(int slotNum) const;
   void takeStationResult(MenuClickContext &ctx);
@@ -416,6 +421,7 @@ private:
   void renameItem(Reader &);
   void containerClick(Reader &);
   void containerButtonClick(Reader &);
+  void containerSlotStateChanged(Reader &);
   void containerClose(Reader &);
   ItemStack getMenuSlot(const MenuClickContext &ctx, int menuSlot) const;
   void setMenuSlot(MenuClickContext &ctx, int menuSlot, const ItemStack &val);
@@ -534,6 +540,13 @@ private:
     std::vector<const StonecutterRecipe *> stonecutterVisibleRecipes;
     std::int64_t stonecutterLastSoundTime = -1;
     int smithingRecipeError = 0;
+    int loomSelectedPatternIndex = -1;
+    std::vector<std::string> loomSelectablePatterns;
+    std::int64_t loomLastSoundTime = -1;
+    std::int64_t cartographyLastSoundTime = -1;
+    std::array<int, 9> lastCrafterSlotStates{
+        {-1, -1, -1, -1, -1, -1, -1, -1, -1}};
+    int lastCrafterTriggered = -1;
     std::array<int, 3> enchantCosts{0, 0, 0};
     std::array<int, 3> enchantClues{-1, -1, -1};
     std::array<int, 3> enchantLevelClues{-1, -1, -1};

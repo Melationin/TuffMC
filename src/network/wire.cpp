@@ -702,6 +702,12 @@ Registry::Registry(const std::filesystem::path &dir) {
             trimPatternNames_.resize(static_cast<std::size_t>(entryId) + 1);
           if (trimPatternNames_[static_cast<std::size_t>(entryId)].empty())
             trimPatternNames_[static_cast<std::size_t>(entryId)] = entryName;
+        } else if (regKind == "minecraft:banner_pattern") {
+          bannerPatterns_.emplace(entryName, entryId);
+          if (static_cast<std::size_t>(entryId) >= bannerPatternNames_.size())
+            bannerPatternNames_.resize(static_cast<std::size_t>(entryId) + 1);
+          if (bannerPatternNames_[static_cast<std::size_t>(entryId)].empty())
+            bannerPatternNames_[static_cast<std::size_t>(entryId)] = entryName;
         }
       }
     }
@@ -833,6 +839,17 @@ std::string Registry::trimPatternName(int id) const {
   if (id < 0 || static_cast<std::size_t>(id) >= trimPatternNames_.size())
     return {};
   return trimPatternNames_[static_cast<std::size_t>(id)];
+}
+int Registry::bannerPatternId(std::string_view name) const {
+  if (name.empty())
+    return -1;
+  auto i = findPrefixed(bannerPatterns_, name);
+  return i == bannerPatterns_.end() ? -1 : i->second;
+}
+std::string Registry::bannerPatternName(int id) const {
+  if (id < 0 || static_cast<std::size_t>(id) >= bannerPatternNames_.size())
+    return {};
+  return bannerPatternNames_[static_cast<std::size_t>(id)];
 }
 int Registry::soundEventId(std::string_view name) const {
   if (name.empty())

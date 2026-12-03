@@ -2,6 +2,8 @@
 
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <algorithm>
@@ -414,6 +416,57 @@ void World::setMapData(int mapId, MapItemSavedData data) {
   if (mapId >= nextMapId_)
     nextMapId_ = mapId + 1;
   maps_.insert_or_assign(mapId, std::move(data));
+}
+
+MapItemSavedData MapItemSavedData::scaled() const {
+  return createFresh(static_cast<double>(centerX), static_cast<double>(centerZ),
+                     static_cast<std::uint8_t>(std::min<int>(scale + 1, 4)),
+                     trackingPosition, unlimitedTracking, dimension);
+}
+
+MapItemSavedData MapItemSavedData::lockedCopy() const {
+  MapItemSavedData copy = *this;
+  copy.locked = true;
+  return copy;
+}
+
+void applyMapPostProcessing(World &world, ItemStack &stack) {
+  if (stack.empty() || !stack.components)
+    return;
+  auto ppIt =
+      stack.components->extraComponents.find("minecraft:map_post_processing");
+  if (ppIt == stack.components->extraComponents.end())
+    return;
+  int op = -1;
+  if (ppIt->second.isInteger()) {
+    op = static_cast<int>(ppIt->second.asNumber());
+  } else if (ppIt->second.isString()) {
+    if (ppIt->second.asStringView() == "lock")
+      op = 0;
+    else if (ppIt->second.asStringView() == "scale")
+      op = 1;
+  }
+  ItemComponentData comp = *stack.components;
+  comp.extraComponents.erase("minecraft:map_post_processing");
+  std::optional<int> mapId = comp.mapId;
+  if (!mapId) {
+    if (auto idIt = comp.extraComponents.find("minecraft:map_id");
+        idIt != comp.extraComponents.end() && idIt->second.isInteger()) {
+      mapId = static_cast<int>(idIt->second.asNumber());
+    }
+  }
+  if (mapId) {
+    if (const MapItemSavedData *orig = world.getMapData(*mapId)) {
+      if (op == 0) {
+        comp.mapId = world.allocateMapId(orig->lockedCopy());
+        comp.extraComponents.erase("minecraft:map_id");
+      } else if (op == 1) {
+        comp.mapId = world.allocateMapId(orig->scaled());
+        comp.extraComponents.erase("minecraft:map_id");
+      }
+    }
+  }
+  stack = withItemComponents(std::move(stack), std::move(comp));
 }
 
 } // namespace tuff

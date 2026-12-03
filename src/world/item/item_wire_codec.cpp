@@ -384,6 +384,39 @@ void decodeMapIdWire(Reader &cr, const Registry &, ItemComponentData &out,
   out.mapId = cr.varInt();
 }
 
+// ---- 48: map_post_processing ------------------------------------------------
+void encodeMapPostProcessingWire(const Registry &, const ItemComponentData &c,
+                                 std::vector<std::pair<int, Writer>> &out) {
+  const auto it = c.extraComponents.find("minecraft:map_post_processing");
+  if (it == c.extraComponents.end())
+    return;
+  int id = -1;
+  if (it->second.isInteger()) {
+    id = static_cast<int>(it->second.asNumber());
+  } else if (it->second.isString()) {
+    if (it->second.asStringView() == "lock")
+      id = 0;
+    else if (it->second.asStringView() == "scale")
+      id = 1;
+  }
+  if (id != 0 && id != 1)
+    return;
+  Writer w;
+  w.varInt(id);
+  out.emplace_back(48, std::move(w));
+}
+void decodeMapPostProcessingWire(Reader &cr, const Registry &,
+                                 ItemComponentData &out, bool &hasUnsupported,
+                                 int) {
+  const int id = cr.varInt();
+  if (id != 0 && id != 1) {
+    hasUnsupported = true;
+    return;
+  }
+  out.extraComponents["minecraft:map_post_processing"] =
+      nbt_util::int32Tag(id);
+}
+
 // ---- 49 / 50: charged_projectiles / bundle_contents ------------------------
 void writeNestedStackList(const Registry &registry,
                           const std::vector<ItemStack> &stacks, int compId,
@@ -870,6 +903,101 @@ void decodeFireworksWire(Reader &cr, const Registry &, ItemComponentData &out,
   out.fireworks = std::move(fw);
 }
 
+// ---- 72: banner_patterns ----------------------------------------------------
+constexpr std::array<std::string_view, 16> kBannerDyeColorNames{{
+    "white",      "orange", "magenta", "light_blue", "yellow", "lime",
+    "pink",       "gray",   "light_gray", "cyan",    "purple", "blue",
+    "brown",      "green",  "red",     "black",
+}};
+
+int bannerDyeColorIdFromName(std::string_view name) {
+  if (name.starts_with("minecraft:"))
+    name.remove_prefix(10);
+  for (std::size_t i = 0; i < kBannerDyeColorNames.size(); ++i) {
+    if (kBannerDyeColorNames[i] == name)
+      return static_cast<int>(i);
+  }
+  return -1;
+}
+
+void encodeBannerPatternsWire(const Registry &registry,
+                              const ItemComponentData &c,
+                              std::vector<std::pair<int, Writer>> &out) {
+  const auto it = c.extraComponents.find("minecraft:banner_patterns");
+  if (it == c.extraComponents.end() || !it->second.isList())
+    return;
+  struct EncodedLayer {
+    int patternId;
+    int colorId;
+  };
+  std::vector<EncodedLayer> layers;
+  const auto &list = it->second.asList();
+  layers.reserve(list.size());
+  for (const nbt::Tag &entry : list) {
+    if (!entry.isCompound())
+      continue;
+    const auto pat = nbt_util::getString(entry, "pattern");
+    const auto col = nbt_util::getString(entry, "color");
+    if (!pat || !col)
+      continue;
+    const int patId = registry.bannerPatternId(*pat);
+    const int colId = bannerDyeColorIdFromName(*col);
+    if (patId < 0 || colId < 0)
+      continue;
+    layers.push_back({patId, colId});
+  }
+  Writer w;
+  w.varInt(static_cast<int>(layers.size()));
+  for (const EncodedLayer &layer : layers) {
+    w.varInt(layer.patternId + 1);
+    w.varInt(layer.colorId);
+  }
+  out.emplace_back(72, std::move(w));
+}
+
+void decodeBannerPatternsWire(Reader &cr, const Registry &registry,
+                              ItemComponentData &out, bool &hasUnsupported,
+                              int) {
+  const int n = cr.varInt();
+  if (n < 0 || n > 256) {
+    hasUnsupported = true;
+    return;
+  }
+  std::vector<nbt::Tag> layers;
+  layers.reserve(static_cast<std::size_t>(n));
+  for (int i = 0; i < n; ++i) {
+    const int patPlusOne = cr.varInt();
+    std::string patName;
+    if (patPlusOne > 0) {
+      patName = registry.bannerPatternName(patPlusOne - 1);
+      if (patName.empty()) {
+        hasUnsupported = true;
+        return;
+      }
+    } else if (patPlusOne == 0) {
+      patName = cr.string();
+      (void)cr.string(); // translation_key
+      hasUnsupported = true;
+    } else {
+      hasUnsupported = true;
+      return;
+    }
+    const int colorId = cr.varInt();
+    if (colorId < 0 || colorId >= static_cast<int>(kBannerDyeColorNames.size())) {
+      hasUnsupported = true;
+      return;
+    }
+    nbt::Tag entry = nbt_util::compoundTag();
+    nbt_util::putTag(entry, "pattern", nbt_util::strTag(patName));
+    nbt_util::putTag(
+        entry, "color",
+        nbt_util::strTag(kBannerDyeColorNames[static_cast<std::size_t>(colorId)]));
+    layers.push_back(std::move(entry));
+  }
+  out.extraComponents["minecraft:banner_patterns"] =
+      nbt::Tag::makeList(10, std::move(layers));
+}
+
 // ---- 75: container ---------------------------------------------------------
 void encodeContainerWire(const Registry &registry, const ItemComponentData &c,
                          std::vector<std::pair<int, Writer>> &out) {
@@ -943,8 +1071,8 @@ void decodeBlockStateWire(Reader &cr, const Registry &, ItemComponentData &out,
   }
 }
 
-/// 24 个受支持组件的 Wire 描述表（按协议 775 数值 ID 升序）。
-constexpr std::array<ComponentWireCodecEntry, 24> kComponentWireTable{{
+/// 26 个受支持组件的 Wire 描述表（按协议 775 数值 ID 升序）。
+constexpr std::array<ComponentWireCodecEntry, 26> kComponentWireTable{{
     {1, encodeMaxStackSizeWire, decodeMaxStackSizeWire},
     {2, encodeMaxDamageWire, decodeMaxDamageWire},
     {3, encodeDamageWire, decodeDamageWire},
@@ -957,6 +1085,7 @@ constexpr std::array<ComponentWireCodecEntry, 24> kComponentWireTable{{
     {42, encodeStoredEnchantmentsWire, decodeStoredEnchantmentsWire},
     {44, encodeDyedColorWire, decodeDyedColorWire},
     {46, encodeMapIdWire, decodeMapIdWire},
+    {48, encodeMapPostProcessingWire, decodeMapPostProcessingWire},
     {49, encodeChargedProjectilesWire, decodeChargedProjectilesWire},
     {50, encodeBundleContentsWire, decodeBundleContentsWire},
     {51, encodePotionContentsWire, decodePotionContentsWire},
@@ -967,6 +1096,7 @@ constexpr std::array<ComponentWireCodecEntry, 24> kComponentWireTable{{
     {67, encodeLodestoneTrackerWire, decodeLodestoneTrackerWire},
     {68, encodeFireworkExplosionWire, decodeFireworkExplosionWire},
     {69, encodeFireworksWire, decodeFireworksWire},
+    {72, encodeBannerPatternsWire, decodeBannerPatternsWire},
     {75, encodeContainerWire, decodeContainerWire},
     {76, encodeBlockStateWire, decodeBlockStateWire},
 }};
@@ -1026,8 +1156,8 @@ void encodeItemComponents(const Registry &registry,
   // 与重构前逐字节一致（协议 ID 升序）。
   for (const ComponentWireCodecEntry &entry : kComponentWireTable)
     entry.encode(registry, c, encoded);
-  // TODO(Batch1): serialize remaining extraComponents (trim, instrument,
-  // banner_patterns, etc.) when full DataComponent STREAM_CODECs are added.
+  // TODO(Batch1): serialize remaining extraComponents (etc.) when full
+  // DataComponent STREAM_CODECs are added.
 }
 
 void writeExactComponents(Writer &out, const Registry &registry,
