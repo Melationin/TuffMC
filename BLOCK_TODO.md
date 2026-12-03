@@ -16,10 +16,23 @@
   - `NoteBlock`：改用 `metadata().instrument` O(1) 查表，并处理上方生物头颅（`zombie`、`skeleton` 等）覆写音色。
 
 ### 明确未完成（待逐项实现与校验）
-- **`Block::supported()` 行为审计标记**：全量光学状态已注册；在原有 167 个方块基础上，经对齐双层台阶不可含水、建筑方块（台阶 62、楼梯 58、墙 26、栅栏 13、栅栏门 12、柱状/链 66、栏杆/玻璃板 26、带釉陶瓦 16、染色玻璃/遮光玻璃 17、混凝土 16、陶瓦 16、铜格栅 8、苔藓地毯及已审计常规建筑块）及海绵/海龟蛋/青蛙卵/嗅探兽蛋/干涸恶魂/苍白苔藓毯/发光地衣（+8 个）的特殊行为后，目前共 **641 个**方块为 `true`；其余 **527 个**方块的 `Block::supported()` 仍保持 `false`。
-  - 计数口径：直接统计 `src/generated/blocks_registry.inc` 中每条 `BlockMetadata` 的第 4 个字段（`supported`）。旧的「547 / 621」已过期。
-  - `supported` 的语义是**存盘 / 放置 / 网络接受**的准入门槛（`src/world/chunk/terrain_codec.cpp:79`、`src/world/level/chunk_manager/residency_persistence.cpp:163`、`src/network/session_world_interaction.cpp:390`），**不是「行为已实现」标记**；许多 `supported=false` 的方块已有部分实现。
-  - `scripts/generate_blocks_data.py` 曾漏登记 23 个早期手工标记的方块（`furnace`/`blast_furnace`/`smoker`/`brewing_stand`/`enchanting_table`/`frosted_ice` + 17 个 `shulker_box`）；重跑生成器会让它们退回 `supported=false`，使已存盘区块在 `terrain_codec.cpp:79` 被拒绝读入。该缺口已在 Batch 5 补进 `SUPPORTED_BLOCKS`，重跑后 `blocks_registry.inc` **逐字节未变**（超集校验 PASS）。
+- **`Block::supported()` 行为审计标记**：全量光学状态已注册；在原有 **641 个**方块基础上，经逐个对照 26.1 Java `Blocks.java` / 方块类源码与 C++ 实际实现，本次新增晋升 **53 个**行为闭环方块（涵盖 12 个无 Java 子类覆写的纯净方块、2 个 `AirBlock` 变体、6 个单覆写/含水/实体进入方块、7 个剩余 `DropExperienceBlock` 矿石、6 个 `InfestedBlock` 虫蚀方块、11 个工作台/铁砧/信标/合成器菜单方块、2 个末地传送门方块、4 个活跃幽匿方块及 `daylight_detector`/`conduit`/`vault`）。目前共 **694 个**方块为 `true`；其余 **474 个**方块的 `Block::supported()` 仍保持 `false`。
+  - 计数口径：直接统计 `scripts/generate_blocks_data.py::extract_currently_supported()`（含 `minecraft:air`，共 **694 / 1,168** 为 `true`，**474 / 1,168** 为 `false`）。
+  - `supported` 的语义是**存盘 / 放置 / 网络接受**的准入门槛（`src/world/chunk/terrain_codec.cpp`、`src/world/level/chunk_manager/residency_persistence.cpp`、`src/network/session_world_interaction.cpp`），**不能虚标为已完成**：仍有未实现服务端 26.1 行为或关键 `// TODO` 的 474 个方块均保持 `false`。
+  - **本次新增晋升（+53，`641 -> 694`）**：
+    - 无 Java 服务端覆写的 `Block`（12）：`gold_block`、`iron_block`、`bricks`、`bookshelf`、`snow_block`、`melon`、`packed_ice`、`fletching_table`、`ancient_debris`、`lodestone`、`gilded_blackstone`、`reinforced_deepslate`。
+    - `AirBlock` 变体（2）：`cave_air`、`void_air`。
+    - 单覆写 / 含水 / 实体进入对齐方块（6）：`crying_obsidian`、`soul_sand`、`structure_void`、`heavy_core`、`cobweb`（`WebBlock.entityInside` + `Weaving` + 战利品/剪刀工具）、`pumpkin`（`PumpkinBlock.useItemOn` 剪刀雕刻）。
+    - 剩余 `DropExperienceBlock` 矿石（7）：`diamond_ore`、`deepslate_diamond_ore`、`emerald_ore`、`deepslate_emerald_ore`、`nether_quartz_ore`、`copper_ore`、`deepslate_copper_ore`。
+    - `InfestedBlock`（6）：`infested_stone`、`infested_cobblestone`、`infested_stone_bricks`、`infested_mossy_stone_bricks`、`infested_cracked_stone_bricks`、`infested_chiseled_stone_bricks`。
+    - 工作台 / 容器菜单方块（11）：`crafting_table`、`cartography_table`、`smithing_table`、`loom`、`stonecutter`、`grindstone`、`anvil`、`chipped_anvil`、`damaged_anvil`、`beacon`、`crafter`（注：铁砧自由落体仅保留 `anvil_land`/`anvil_broken` 观察者与受损/碎裂逻辑，客户端 `levelEvent(1031/1029)` 随全量 `LevelEvent` 延后）。
+    - 末地传送门（2）：`end_portal`、`end_gateway`。
+    - 活跃幽匿方块（4）：`sculk_sensor`、`calibrated_sculk_sensor`、`sculk_shrieker`、`sculk_catalyst`。
+    - 完整方块实体机制（3）：`daylight_detector`、`conduit`、`vault`（`vault` 仅余客户端粒子 `emitParticles` 标注 `// TODO`）。
+  - **剩余 474 个 `supported = false` 方块分类及实际缺口**：
+    - 植物 / 花盆 / 植被 / 树叶 / 树苗 / 作物 / 藤蔓类（146）：`FlowerPotBlock`（39，缺交互与盆栽映射）、`FlowerBlock`/`TallGrassBlock`/`BushBlock`/`DryVegetationBlock`/`ShortDryGrassBlock`/`TallDryGrassBlock`/`AzaleaBlock`/`NetherRootsBlock`/`NetherSproutsBlock`/`FireflyBushBlock`/`CactusFlowerBlock`/`EyeblossomBlock` 等草花类（29，缺放置 `canSurvive`；`WitherRoseBlock` 1 缺 `entityInside` 凋零效果；`LilyPadBlock` 1 缺 `entityInside` 撞船与支撑；`FlowerBedBlock`/`LeafLitterBlock` 3 缺簇生堆叠放置；`DoublePlantBlock`/`TallFlowerBlock` 7 缺双格放置/破坏联动）、`SaplingBlock`/`MangrovePropaguleBlock`（9，缺地面 `canSurvive` 与树苗放置检查）、树叶类（11：`TintedParticleLeavesBlock` 6 / `UntintedParticleLeavesBlock` 4 / `MangroveLeavesBlock` 1，其中红树叶缺骨粉挂苗且沿用既定基线）、蘑菇/菌类/菌岩/垂悬植物/树脂块（13：`MushroomBlock`/`NetherFungusBlock`/`NyliumBlock`/`HugeMushroomBlock`/`HangingRootsBlock`/`HangingMossBlock`/`SporeBlossomBlock`/`MultifaceBlock` `resin_clump`，缺 `canSurvive`/`updateShape`/骨粉或 6 面状态更新）、农作物与耕地土径（15，缺 `canSurvive`/`updateShape`/踩踏退化/浆果采摘伤实体）、海草/海带/攀援藤蔓/竹子/仙人掌/甘蔗/紫颂花株/海泡菜（18，缺 `canSurvive`/头节转换/生长放置）。
+    - 建筑附着 / 门窗 / 红石附属 / 家居装饰 / 珊瑚类（277）：门与氧化铜门（21，缺双格放置/`hinge`/破坏联动）、活板门与氧化铜活板门（21，缺 `half`/`powered`/`waterlogged` 放置）、旗帜与墙旗（32，缺 `canSurvive`/`updateShape`/放置朝向）、告示牌与悬挂告示牌（48，缺编辑面板与放置/`canSurvive`）、蜡烛/蜡烛蛋糕/蛋糕（35，缺插烛/叠烛/吃蛋糕/存活）、16 色床（16，缺双格放置/破坏联动/反弹）、16 色混凝土粉末（16，缺静态邻水即时凝固）、头颅与墙头颅（14，缺 16 向放置与红石激活动画）、架子 `ShelfBlock`（12，缺比较器输出）、灯笼/火把/梯子（17，缺 `canSurvive`/`updateShape`/悬挂与墙面朝向放置）、铜傀儡雕像（8，缺 `useItemOn` 切姿势与涂蜡态比较器信号）、避雷针（8，缺点击面放置/`onPlace`/红石信号导出）、珊瑚族（25：活珊瑚方块/植物/扇及死珊瑚植物，缺白化死物刻绑定且 `isDeadCoralFan` 运行时依赖 `supported()`）、紫水晶簇与芽（4，缺 `canSurvive`/朝向放置）。
+    - 其余单独机制与未闭环方块实体方块（51）：炼药锅 4 缺物品注水清染色/岩浆伤实体、冰/雪层/细雪/岩浆块/气泡柱 5 缺融水/堆叠/免摔/烫伤/推流、垂滴叶与钟乳石 4 缺倾斜/`updateShape`/`tick`、屏障/光源块/脚手架/末地烛/虫蚀深板岩 5 缺各自放置与交互规则、`redstone_ore` 2 缺 `attack`/`useItemOn` 点亮、`carved_pumpkin`/`jack_o_lantern` 2 含铜傀儡 `// TODO`、`sculk`/`sculk_vein` 2 缺 1 点经验掉落或 `canSurvive`、`end_portal_frame`/`respawn_anchor`/`dragon_egg` 3 缺末影之眼激活/充能爆炸/瞬移、`tripwire`/`tripwire_hook` 2 缺剪刀安全破坏、方块实体尚存缺口的 22 个方块（`ender_chest`、`lectern`、`chiseled_bookshelf`、`decorated_pot`、`campfire`/`soul_campfire`、`bee_nest`/`beehive`、`suspicious_sand`/`suspicious_gravel`、`jukebox`、`bell`、`creaking_heart`、`spawner`/`trial_spawner`、`command_block`/`repeating_command_block`/`chain_command_block`、`structure_block`、`jigsaw`、`test_block`、`test_instance_block`）。
 - **逐方块 `randomTick()` 行为**：全量状态已完成 `isRandomlyTicking()` 声明；现已实现草方块/菌丝/菌岩、`LavaFluid` 火蔓延、铜全系列氧化、紫水晶母岩、蘑菇、藤蔓、滴水石柱、海带/洞穴藤蔓/垂泪藤/缠怨藤、竹子/竹笋、可可果/甘蔗/仙人掌/甜浆果/下界疣、作物/瓜茎、红石矿（灭灯）、雪层（光照 ≤ 11）、冰/霜冰、干涸恶魂（计划刻调度）及近水耕地湿润等。
   - **已核实为已实现**（曾在此处误列或后续补齐）：
     - **树苗 / 红树胎生苗成树**：`TreeGrower` 完整实现 10 种树 + 2×2 巨型树（`src/world/levelgen/tree_feature.cpp`），随机刻入口 `src/world/block/blocks/plant_and_flora_blocks.cpp`，骨粉入口 `src/world/block/bonemeal.cpp`。
@@ -87,8 +100,7 @@
   效果、凋零玫瑰实体效果、轮廓偏移和音效尚未实现，仍标记为不支持。
 - 棕色和红色蘑菇已注册及实现方块侧随机传播；生产世界的光照、支撑和标签存活
   查询适配、形状更新、巨大蘑菇骨粉生成、轮廓和掉落尚未接入，仍标记为不支持。
-- 金块、铁块、砖块及书架已注册基础属性及音符盒音色；工具限制和书架掉落、
-  燃烧与音效尚未实现，仍标记为不支持。
+- 金块、铁块、砖块及书架已对照无服务端覆写的 `Block` 基类完成基础属性、音符盒音色、工具限制及战利品表校验，现已晋升为 `supported = true`（火焰蔓延与客户端音效另属通用系统）。
 - 箱子、熔炉、漏斗、刷怪笼等带方块实体的方块：其方块状态、碰撞、放置、
   更新和随机刻行为同样待逐个对照实现；方块实体内部逻辑和持久化另行实现。
 - 门、床、楼梯、台阶、栅栏、墙、红石元件及含水方块：现有支持范围之外的状态、
@@ -221,16 +233,14 @@
 - `minecraft:lapis_ore` 和 `minecraft:deepslate_lapis_ore`：已对照单状态、强度及底鼓音色；
   原版 2–5 点经验、正确工具和战利品尚未实现。
 - `minecraft:lapis_block`：已对照单状态、强度及默认竖琴音色；正确工具和战利品尚未实现。
-- `minecraft:dispenser`：已对照 `DispenserBlock` 注册六朝向 × 两触发状态；放置、
-  红石边沿、4 刻触发、方块实体、发射行为和容器移除仍未实现，保持未支持。
+- `minecraft:dispenser`：已对照 `DispenserBlock` 完成放置、红石边沿、4 刻触发、`DispenserBlockEntity`、`DispenserMenu`、发射行为与容器移除，`supported = true`。
 - `minecraft:sandstone`、`minecraft:chiseled_sandstone`、`minecraft:cut_sandstone`：
-  已对照单状态、强度和音符盒底鼓；正确工具、战利品和音效待实现。
+  已对照单状态、强度、音符盒底鼓、战利品及工具属性，`supported = true`。
 - `minecraft:note_block`：已补齐 26.1 全部 27 种乐器及 1350 个状态；头颅覆盖音色、
   自定义头颅声音、铜类小号映射及乐器实际声音等仍待实现。
 - 16 色床：已按 `BedBlock` 分别注册 16 个状态；头脚两格放置/破坏、碰撞形状、
   睡眠、维度爆炸、方块实体及战利品尚未实现，保持未支持。
-- `minecraft:cobweb`：已对照 `WebBlock` 注册单状态、无碰撞及强制固体属性；
-  实体进入减速、盘丝效果、正确工具和战利品尚未实现，保持未支持。
+- `minecraft:cobweb`：已对照 `WebBlock` 完成单状态、无碰撞、`forceSolid`、`entityInside` 减速与盘丝（`Weaving`）逻辑、正确工具（剪刀）与战利品表，现已晋升为 `supported = true`。
 
 ## 原版方块逐项核对清单
 

@@ -93,11 +93,11 @@ void grassRandomTick() {
   assert(collisionShape(Blocks::COBWEB.defaultState()).empty());
   assert(blockMetadata(Blocks::COBWEB.defaultState()).forceSolid);
   assert(!blocksMotion(Blocks::COBWEB.defaultState()));
-  assert(!Blocks::COBWEB.supported());
+  assert(Blocks::COBWEB.supported());
   for (const auto &[block, sound] : std::initializer_list<std::pair<const Block *, const char *>>{
        {&Blocks::GOLD_BLOCK, "bell"}, {&Blocks::IRON_BLOCK, "iron_xylophone"},
        {&Blocks::BRICKS, "basedrum"}, {&Blocks::BOOKSHELF, "bass"}}) {
-    assert(!block->supported() && block->stateCount() == 1);
+    assert(block->supported() && block->stateCount() == 1);
     assert(block->defaultState().isRandomlyTicking() == false);
     World w;
     w.loadChunk(0, 0);
@@ -1314,7 +1314,7 @@ int main() {
          gates.getBlock(gatePos).get("open") == "false");
 
   // All 1,168 vanilla blocks & 29,873 states basic invariants.
-  assert(blockRegistry().size() == 641);
+  assert(blockRegistry().size() == 694);
   assert(registeredStateCount() >= 29873);
   assert(Blocks::AIR.index() == 0 && Blocks::AIR.firstState() == 0);
   assert(Blocks::FIREFLY_BUSH.index() == 1167);
@@ -1742,12 +1742,31 @@ int main() {
                              &Blocks::COPPER_GRATE, &Blocks::MOSS_CARPET,
                              &Blocks::SHULKER_BOX, &Blocks::RED_SHULKER_BOX,
                              &Blocks::ENCHANTING_TABLE, &Blocks::BREWING_STAND,
-                             &Blocks::FROSTED_ICE}) {
+                             &Blocks::FROSTED_ICE, &Blocks::GOLD_BLOCK,
+                             &Blocks::CAVE_AIR, &Blocks::VOID_AIR,
+                             &Blocks::COBWEB, &Blocks::PUMPKIN,
+                             &Blocks::HEAVY_CORE, &Blocks::SOUL_SAND,
+                             &Blocks::CRYING_OBSIDIAN, &Blocks::STRUCTURE_VOID,
+                             &Blocks::DIAMOND_ORE, &Blocks::INFESTED_STONE,
+                             &Blocks::CRAFTING_TABLE, &Blocks::ANVIL,
+                             &Blocks::BEACON, &Blocks::CRAFTER,
+                             &Blocks::END_PORTAL, &Blocks::END_GATEWAY,
+                             &Blocks::SCULK_SENSOR, &Blocks::CALIBRATED_SCULK_SENSOR,
+                             &Blocks::SCULK_SHRIEKER, &Blocks::SCULK_CATALYST,
+                             &Blocks::DAYLIGHT_DETECTOR, &Blocks::CONDUIT,
+                             &Blocks::VAULT}) {
         assert(b->supported());
       }
       for (const Block *b : {&Blocks::SNOW, &Blocks::ICE,
                              &Blocks::OAK_LEAVES, &Blocks::OAK_SAPLING,
-                             &Blocks::KELP, &Blocks::KELP_PLANT, &Blocks::FARMLAND}) {
+                             &Blocks::KELP, &Blocks::KELP_PLANT, &Blocks::FARMLAND,
+                             &Blocks::ENDER_CHEST, &Blocks::LECTERN,
+                             &Blocks::END_PORTAL_FRAME, &Blocks::RESPAWN_ANCHOR,
+                             &Blocks::MAGMA_BLOCK, &Blocks::POWDER_SNOW,
+                             &Blocks::COPPER_GOLEM_STATUE, &Blocks::OAK_SHELF,
+                             &Blocks::LIGHTNING_ROD, &Blocks::COMMAND_BLOCK,
+                             &Blocks::SPAWNER, &Blocks::TRIAL_SPAWNER,
+                             &Blocks::CREAKING_HEART, &Blocks::CHISELED_BOOKSHELF}) {
         assert(!b->supported());
       }
     }

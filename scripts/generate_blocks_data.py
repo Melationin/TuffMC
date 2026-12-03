@@ -447,6 +447,69 @@ SUPPORTED_BLOCKS = {
     "minecraft:green_shulker_box",
     "minecraft:red_shulker_box",
     "minecraft:black_shulker_box",
+    # Audited 26.1 promotions (behavior coverage audit):
+    # Plain Block (no server overrides in Java; loot/tool/POI/piston verified):
+    "minecraft:gold_block",
+    "minecraft:iron_block",
+    "minecraft:bricks",
+    "minecraft:bookshelf",
+    "minecraft:snow_block",
+    "minecraft:melon",
+    "minecraft:packed_ice",
+    "minecraft:fletching_table",
+    "minecraft:ancient_debris",
+    "minecraft:lodestone",
+    "minecraft:gilded_blackstone",
+    "minecraft:reinforced_deepslate",
+    # AirBlock variants (zero server overrides; air_like/NBT normalization):
+    "minecraft:cave_air",
+    "minecraft:void_air",
+    # Simple verified single-override / waterlogged / entityInside blocks:
+    "minecraft:crying_obsidian",
+    "minecraft:soul_sand",
+    "minecraft:structure_void",
+    "minecraft:heavy_core",
+    "minecraft:cobweb",
+    "minecraft:pumpkin",
+    # Remaining DropExperienceBlock ores (block_drops.cpp oreExperienceRange):
+    "minecraft:diamond_ore",
+    "minecraft:deepslate_diamond_ore",
+    "minecraft:emerald_ore",
+    "minecraft:deepslate_emerald_ore",
+    "minecraft:nether_quartz_ore",
+    "minecraft:copper_ore",
+    "minecraft:deepslate_copper_ore",
+    # InfestedBlock (block_drops.cpp infestedSpawnAfterBreak + Silverfish AI):
+    "minecraft:infested_stone",
+    "minecraft:infested_cobblestone",
+    "minecraft:infested_stone_bricks",
+    "minecraft:infested_mossy_stone_bricks",
+    "minecraft:infested_cracked_stone_bricks",
+    "minecraft:infested_chiseled_stone_bricks",
+    # Workstations / station menus & functional BlockEntity blocks:
+    "minecraft:crafting_table",
+    "minecraft:cartography_table",
+    "minecraft:smithing_table",
+    "minecraft:loom",
+    "minecraft:stonecutter",
+    "minecraft:grindstone",
+    "minecraft:anvil",
+    "minecraft:chipped_anvil",
+    "minecraft:damaged_anvil",
+    "minecraft:beacon",
+    "minecraft:crafter",
+    # End portals (EndPortalBlock / EndGatewayBlock + portal.cpp + BEs):
+    "minecraft:end_portal",
+    "minecraft:end_gateway",
+    # Active sculk blocks (SculkSensor/CalibratedSculkSensor/Shrieker/Catalyst BEs + GameEvent):
+    "minecraft:sculk_sensor",
+    "minecraft:calibrated_sculk_sensor",
+    "minecraft:sculk_shrieker",
+    "minecraft:sculk_catalyst",
+    # DaylightDetector / Conduit / Vault (complete BEs + interaction + signal/waterlog):
+    "minecraft:daylight_detector",
+    "minecraft:conduit",
+    "minecraft:vault",
 }
 
 SUPPORTED_CLASS_FLAGS = {

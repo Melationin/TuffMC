@@ -215,7 +215,7 @@ const Block DETECTOR_RAIL{"minecraft:detector_rail", BlockMetadata{0.7f, false, 
     StateDefinition{{Property{"powered", {"true", "false"}, "false"}, Property{"shape", {"north_south", "east_west", "ascending_east", "ascending_west", "ascending_north", "ascending_south"}, "north_south"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
 const Block STICKY_PISTON{"minecraft:sticky_piston", BlockMetadata{1.5f, false, PushReaction::Block, true, 0.6f, 1.0f, 1.5f, false, false, false, false, false, Instrument::Harp, 0x8000000ULL},
     StateDefinition{{Property{"extended", {"true", "false"}, "false"}, Property{"facing", {"north", "east", "south", "west", "up", "down"}, "north"}}}};
-const Block COBWEB{"minecraft:cobweb", BlockMetadata{4.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 4.0f, false, true, false, false, false, Instrument::Harp, 0x0ULL}};
+const Block COBWEB{"minecraft:cobweb", BlockMetadata{4.0f, false, PushReaction::Destroy, true, 0.6f, 1.0f, 4.0f, false, true, false, false, false, Instrument::Harp, 0x0ULL}};
 const Block SHORT_GRASS{"minecraft:short_grass", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, true, true, Instrument::Harp, 0x200000ULL}};
 const Block FERN{"minecraft:fern", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, true, true, Instrument::Harp, 0x200000ULL}};
 const Block DEAD_BUSH{"minecraft:dead_bush", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, true, true, Instrument::Harp, 0x600000ULL}};
@@ -264,12 +264,12 @@ const Block WITHER_ROSE{"minecraft:wither_rose", BlockMetadata{0.0f, false, Push
 const Block LILY_OF_THE_VALLEY{"minecraft:lily_of_the_valley", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x300000ULL}};
 const Block BROWN_MUSHROOM{"minecraft:brown_mushroom", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x200000ULL}};
 const Block RED_MUSHROOM{"minecraft:red_mushroom", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x200000ULL}};
-const Block GOLD_BLOCK{"minecraft:gold_block", BlockMetadata{3.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Bell, 0x0ULL}};
-const Block IRON_BLOCK{"minecraft:iron_block", BlockMetadata{5.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::IronXylophone, 0x0ULL}};
-const Block BRICKS{"minecraft:bricks", BlockMetadata{2.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
+const Block GOLD_BLOCK{"minecraft:gold_block", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Bell, 0x0ULL}};
+const Block IRON_BLOCK{"minecraft:iron_block", BlockMetadata{5.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::IronXylophone, 0x0ULL}};
+const Block BRICKS{"minecraft:bricks", BlockMetadata{2.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
 const Block TNT{"minecraft:tnt", BlockMetadata{0.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 0.0f, false, false, false, false, true, Instrument::Harp, 0x0ULL},
     StateDefinition{{Property{"unstable", {"true", "false"}, "false"}}}};
-const Block BOOKSHELF{"minecraft:bookshelf", BlockMetadata{1.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 1.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL}};
+const Block BOOKSHELF{"minecraft:bookshelf", BlockMetadata{1.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 1.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL}};
 const Block CHISELED_BOOKSHELF{"minecraft:chiseled_bookshelf", BlockMetadata{1.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 1.5f, false, false, false, false, true, Instrument::Bass, 0x800000000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"slot_0_occupied", {"true", "false"}, "false"}, Property{"slot_1_occupied", {"true", "false"}, "false"}, Property{"slot_2_occupied", {"true", "false"}, "false"}, Property{"slot_3_occupied", {"true", "false"}, "false"}, Property{"slot_4_occupied", {"true", "false"}, "false"}, Property{"slot_5_occupied", {"true", "false"}, "false"}}}};
 const Block ACACIA_SHELF{"minecraft:acacia_shelf", BlockMetadata{2.0f, false, PushReaction::Normal, false, 0.6f, 1.0f, 3.0f, false, false, true, false, true, Instrument::Bass, 0xc00000000ULL},
@@ -313,10 +313,10 @@ const Block CHEST{"minecraft:chest", BlockMetadata{2.5f, false, PushReaction::No
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"type", {"single", "left", "right"}, "single"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
 const Block REDSTONE_WIRE{"minecraft:redstone_wire", BlockMetadata{0.0f, false, PushReaction::Destroy, true, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL},
     StateDefinition{{Property{"east", {"up", "side", "none"}, "none"}, Property{"north", {"up", "side", "none"}, "none"}, Property{"power", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"}, "0"}, Property{"south", {"up", "side", "none"}, "none"}, Property{"west", {"up", "side", "none"}, "none"}}}};
-const Block DIAMOND_ORE{"minecraft:diamond_ore", BlockMetadata{3.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
-const Block DEEPSLATE_DIAMOND_ORE{"minecraft:deepslate_diamond_ore", BlockMetadata{4.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
+const Block DIAMOND_ORE{"minecraft:diamond_ore", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
+const Block DEEPSLATE_DIAMOND_ORE{"minecraft:deepslate_diamond_ore", BlockMetadata{4.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
 const Block DIAMOND_BLOCK{"minecraft:diamond_block", BlockMetadata{5.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block CRAFTING_TABLE{"minecraft:crafting_table", BlockMetadata{2.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL}};
+const Block CRAFTING_TABLE{"minecraft:crafting_table", BlockMetadata{2.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL}};
 const Block WHEAT{"minecraft:wheat", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x200000ULL},
     StateDefinition{{Property{"age", {"0", "1", "2", "3", "4", "5", "6", "7"}, "0"}}}};
 const Block FARMLAND{"minecraft:farmland", BlockMetadata{0.6f, false, PushReaction::Normal, false, 0.6f, 1.0f, 0.6f, false, false, false, false, false, Instrument::Harp, 0x0ULL},
@@ -458,7 +458,7 @@ const Block STONE_BUTTON{"minecraft:stone_button", BlockMetadata{0.5f, false, Pu
 const Block SNOW{"minecraft:snow", BlockMetadata{0.1f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.1f, false, false, false, true, false, Instrument::Harp, 0x0ULL},
     StateDefinition{{Property{"layers", {"1", "2", "3", "4", "5", "6", "7", "8"}, "1"}}}};
 const Block ICE{"minecraft:ice", BlockMetadata{0.5f, false, PushReaction::Normal, false, 0.98f, 1.0f, 0.5f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block SNOW_BLOCK{"minecraft:snow_block", BlockMetadata{0.2f, true, PushReaction::Normal, false, 0.6f, 1.0f, 0.2f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
+const Block SNOW_BLOCK{"minecraft:snow_block", BlockMetadata{0.2f, true, PushReaction::Normal, true, 0.6f, 1.0f, 0.2f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
 const Block CACTUS{"minecraft:cactus", BlockMetadata{0.4f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.4f, false, false, false, false, false, Instrument::Harp, 0x0ULL},
     StateDefinition{{Property{"age", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"}, "0"}}}};
 const Block CACTUS_FLOWER{"minecraft:cactus_flower", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, true, Instrument::Harp, 0x200000ULL}};
@@ -470,7 +470,7 @@ const Block JUKEBOX{"minecraft:jukebox", BlockMetadata{2.0f, true, PushReaction:
 const Block OAK_FENCE{"minecraft:oak_fence", BlockMetadata{2.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, true, false, true, Instrument::Bass, 0x400000020ULL},
     StateDefinition{{Property{"east", {"true", "false"}, "false"}, Property{"north", {"true", "false"}, "false"}, Property{"south", {"true", "false"}, "false"}, Property{"waterlogged", {"true", "false"}, "false"}, Property{"west", {"true", "false"}, "false"}}}};
 const Block NETHERRACK{"minecraft:netherrack", BlockMetadata{0.4f, true, PushReaction::Normal, true, 0.6f, 1.0f, 0.4f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
-const Block SOUL_SAND{"minecraft:soul_sand", BlockMetadata{0.5f, true, PushReaction::Normal, false, 0.6f, 0.4f, 0.5f, false, false, false, false, false, Instrument::CowBell, 0x0ULL}};
+const Block SOUL_SAND{"minecraft:soul_sand", BlockMetadata{0.5f, true, PushReaction::Normal, true, 0.6f, 0.4f, 0.5f, false, false, false, false, false, Instrument::CowBell, 0x0ULL}};
 const Block SOUL_SOIL{"minecraft:soul_soil", BlockMetadata{0.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 0.5f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
 const Block BASALT{"minecraft:basalt", BlockMetadata{1.25f, true, PushReaction::Normal, true, 0.6f, 1.0f, 4.2f, false, false, false, false, false, Instrument::Basedrum, 0x800000ULL},
     StateDefinition{{Property{"axis", {"x", "y", "z"}, "y"}}}};
@@ -535,12 +535,12 @@ const Block CRACKED_STONE_BRICKS{"minecraft:cracked_stone_bricks", BlockMetadata
 const Block CHISELED_STONE_BRICKS{"minecraft:chiseled_stone_bricks", BlockMetadata{1.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
 const Block PACKED_MUD{"minecraft:packed_mud", BlockMetadata{1.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
 const Block MUD_BRICKS{"minecraft:mud_bricks", BlockMetadata{1.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
-const Block INFESTED_STONE{"minecraft:infested_stone", BlockMetadata{0.75f, true, PushReaction::Normal, false, 0.6f, 1.0f, 0.75f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block INFESTED_COBBLESTONE{"minecraft:infested_cobblestone", BlockMetadata{1.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 0.75f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block INFESTED_STONE_BRICKS{"minecraft:infested_stone_bricks", BlockMetadata{0.75f, true, PushReaction::Normal, false, 0.6f, 1.0f, 0.75f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block INFESTED_MOSSY_STONE_BRICKS{"minecraft:infested_mossy_stone_bricks", BlockMetadata{0.75f, true, PushReaction::Normal, false, 0.6f, 1.0f, 0.75f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block INFESTED_CRACKED_STONE_BRICKS{"minecraft:infested_cracked_stone_bricks", BlockMetadata{0.75f, true, PushReaction::Normal, false, 0.6f, 1.0f, 0.75f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block INFESTED_CHISELED_STONE_BRICKS{"minecraft:infested_chiseled_stone_bricks", BlockMetadata{0.75f, true, PushReaction::Normal, false, 0.6f, 1.0f, 0.75f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
+const Block INFESTED_STONE{"minecraft:infested_stone", BlockMetadata{0.75f, true, PushReaction::Normal, true, 0.6f, 1.0f, 0.75f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
+const Block INFESTED_COBBLESTONE{"minecraft:infested_cobblestone", BlockMetadata{1.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 0.75f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
+const Block INFESTED_STONE_BRICKS{"minecraft:infested_stone_bricks", BlockMetadata{0.75f, true, PushReaction::Normal, true, 0.6f, 1.0f, 0.75f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
+const Block INFESTED_MOSSY_STONE_BRICKS{"minecraft:infested_mossy_stone_bricks", BlockMetadata{0.75f, true, PushReaction::Normal, true, 0.6f, 1.0f, 0.75f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
+const Block INFESTED_CRACKED_STONE_BRICKS{"minecraft:infested_cracked_stone_bricks", BlockMetadata{0.75f, true, PushReaction::Normal, true, 0.6f, 1.0f, 0.75f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
+const Block INFESTED_CHISELED_STONE_BRICKS{"minecraft:infested_chiseled_stone_bricks", BlockMetadata{0.75f, true, PushReaction::Normal, true, 0.6f, 1.0f, 0.75f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
 const Block BROWN_MUSHROOM_BLOCK{"minecraft:brown_mushroom_block", BlockMetadata{0.2f, true, PushReaction::Normal, false, 0.6f, 1.0f, 0.2f, false, false, false, false, true, Instrument::Bass, 0x0ULL},
     StateDefinition{{Property{"down", {"true", "false"}, "true"}, Property{"east", {"true", "false"}, "true"}, Property{"north", {"true", "false"}, "true"}, Property{"south", {"true", "false"}, "true"}, Property{"up", {"true", "false"}, "true"}, Property{"west", {"true", "false"}, "true"}}}};
 const Block RED_MUSHROOM_BLOCK{"minecraft:red_mushroom_block", BlockMetadata{0.2f, true, PushReaction::Normal, false, 0.6f, 1.0f, 0.2f, false, false, false, false, true, Instrument::Bass, 0x0ULL},
@@ -585,8 +585,8 @@ const Block WAXED_OXIDIZED_COPPER_CHAIN{"minecraft:waxed_oxidized_copper_chain",
     StateDefinition{{Property{"axis", {"x", "y", "z"}, "y"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
 const Block GLASS_PANE{"minecraft:glass_pane", BlockMetadata{0.3f, false, PushReaction::Normal, true, 0.6f, 1.0f, 0.3f, false, false, true, false, false, Instrument::Hat, 0x1400000000ULL},
     StateDefinition{{Property{"east", {"true", "false"}, "false"}, Property{"north", {"true", "false"}, "false"}, Property{"south", {"true", "false"}, "false"}, Property{"waterlogged", {"true", "false"}, "false"}, Property{"west", {"true", "false"}, "false"}}}};
-const Block PUMPKIN{"minecraft:pumpkin", BlockMetadata{1.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 1.0f, false, false, false, false, false, Instrument::Didgeridoo, 0x0ULL}};
-const Block MELON{"minecraft:melon", BlockMetadata{1.0f, true, PushReaction::Destroy, false, 0.6f, 1.0f, 1.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
+const Block PUMPKIN{"minecraft:pumpkin", BlockMetadata{1.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 1.0f, false, false, false, false, false, Instrument::Didgeridoo, 0x0ULL}};
+const Block MELON{"minecraft:melon", BlockMetadata{1.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 1.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
 const Block ATTACHED_PUMPKIN_STEM{"minecraft:attached_pumpkin_stem", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x200000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}}}};
 const Block ATTACHED_MELON_STEM{"minecraft:attached_melon_stem", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x200000ULL},
@@ -637,7 +637,7 @@ const Block WATER_CAULDRON{"minecraft:water_cauldron", BlockMetadata{2.0f, false
 const Block LAVA_CAULDRON{"minecraft:lava_cauldron", BlockMetadata{2.0f, false, PushReaction::Normal, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x80000000ULL}};
 const Block POWDER_SNOW_CAULDRON{"minecraft:powder_snow_cauldron", BlockMetadata{2.0f, false, PushReaction::Normal, false, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x80000000ULL},
     StateDefinition{{Property{"level", {"1", "2", "3"}, "1"}}}};
-const Block END_PORTAL{"minecraft:end_portal", BlockMetadata{-1.0f, false, PushReaction::Block, false, 0.6f, 1.0f, 3600000.0f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL}};
+const Block END_PORTAL{"minecraft:end_portal", BlockMetadata{-1.0f, false, PushReaction::Block, true, 0.6f, 1.0f, 3600000.0f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL}};
 const Block END_PORTAL_FRAME{"minecraft:end_portal_frame", BlockMetadata{-1.0f, false, PushReaction::Normal, false, 0.6f, 1.0f, 3600000.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL},
     StateDefinition{{Property{"eye", {"true", "false"}, "false"}, Property{"facing", {"north", "south", "west", "east"}, "north"}}}};
 const Block END_STONE{"minecraft:end_stone", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 9.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
@@ -648,8 +648,8 @@ const Block COCOA{"minecraft:cocoa", BlockMetadata{0.2f, false, PushReaction::De
     StateDefinition{{Property{"age", {"0", "1", "2"}, "0"}, Property{"facing", {"north", "south", "west", "east"}, "north"}}}};
 const Block SANDSTONE_STAIRS{"minecraft:sandstone_stairs", BlockMetadata{0.8f, false, PushReaction::Normal, true, 0.6f, 1.0f, 0.8f, false, false, true, false, false, Instrument::Basedrum, 0x400000080ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"half", {"top", "bottom"}, "bottom"}, Property{"shape", {"straight", "inner_left", "inner_right", "outer_left", "outer_right"}, "straight"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
-const Block EMERALD_ORE{"minecraft:emerald_ore", BlockMetadata{3.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
-const Block DEEPSLATE_EMERALD_ORE{"minecraft:deepslate_emerald_ore", BlockMetadata{4.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
+const Block EMERALD_ORE{"minecraft:emerald_ore", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
+const Block DEEPSLATE_EMERALD_ORE{"minecraft:deepslate_emerald_ore", BlockMetadata{4.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
 const Block ENDER_CHEST{"minecraft:ender_chest", BlockMetadata{22.5f, false, PushReaction::Normal, false, 0.6f, 1.0f, 600.0f, false, false, true, false, false, Instrument::Basedrum, 0xc02000000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
 const Block TRIPWIRE_HOOK{"minecraft:tripwire_hook", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL},
@@ -665,7 +665,7 @@ const Block JUNGLE_STAIRS{"minecraft:jungle_stairs", BlockMetadata{2.0f, false, 
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"half", {"top", "bottom"}, "bottom"}, Property{"shape", {"straight", "inner_left", "inner_right", "outer_left", "outer_right"}, "straight"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
 const Block COMMAND_BLOCK{"minecraft:command_block", BlockMetadata{-1.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3600000.0f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL},
     StateDefinition{{Property{"conditional", {"true", "false"}, "false"}, Property{"facing", {"north", "east", "south", "west", "up", "down"}, "north"}}}};
-const Block BEACON{"minecraft:beacon", BlockMetadata{3.0f, false, PushReaction::Normal, false, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Hat, 0x800000000ULL}};
+const Block BEACON{"minecraft:beacon", BlockMetadata{3.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Hat, 0x800000000ULL}};
 const Block COBBLESTONE_WALL{"minecraft:cobblestone_wall", BlockMetadata{2.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, true, false, false, Instrument::Basedrum, 0x400000010ULL},
     StateDefinition{{Property{"east", {"none", "low", "tall"}, "none"}, Property{"north", {"none", "low", "tall"}, "none"}, Property{"south", {"none", "low", "tall"}, "none"}, Property{"up", {"true", "false"}, "true"}, Property{"waterlogged", {"true", "false"}, "false"}, Property{"west", {"none", "low", "tall"}, "none"}}}};
 const Block MOSSY_COBBLESTONE_WALL{"minecraft:mossy_cobblestone_wall", BlockMetadata{2.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, true, false, false, Instrument::Basedrum, 0x400000010ULL},
@@ -752,11 +752,11 @@ const Block PIGLIN_HEAD{"minecraft:piglin_head", BlockMetadata{1.0f, false, Push
     StateDefinition{{Property{"powered", {"true", "false"}, "false"}, Property{"rotation", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"}, "0"}}}};
 const Block PIGLIN_WALL_HEAD{"minecraft:piglin_wall_head", BlockMetadata{1.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 1.0f, false, false, false, false, false, Instrument::Harp, 0xa00000000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"powered", {"true", "false"}, "false"}}}};
-const Block ANVIL{"minecraft:anvil", BlockMetadata{5.0f, false, PushReaction::Block, false, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Harp, 0x10000ULL},
+const Block ANVIL{"minecraft:anvil", BlockMetadata{5.0f, false, PushReaction::Block, true, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Harp, 0x10000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}}}};
-const Block CHIPPED_ANVIL{"minecraft:chipped_anvil", BlockMetadata{5.0f, false, PushReaction::Block, false, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Harp, 0x10000ULL},
+const Block CHIPPED_ANVIL{"minecraft:chipped_anvil", BlockMetadata{5.0f, false, PushReaction::Block, true, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Harp, 0x10000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}}}};
-const Block DAMAGED_ANVIL{"minecraft:damaged_anvil", BlockMetadata{5.0f, false, PushReaction::Block, false, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Harp, 0x10000ULL},
+const Block DAMAGED_ANVIL{"minecraft:damaged_anvil", BlockMetadata{5.0f, false, PushReaction::Block, true, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Harp, 0x10000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}}}};
 const Block TRAPPED_CHEST{"minecraft:trapped_chest", BlockMetadata{2.5f, false, PushReaction::Normal, true, 0.6f, 1.0f, 2.5f, false, false, true, false, true, Instrument::Bass, 0xc02000000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"type", {"single", "left", "right"}, "single"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
@@ -766,10 +766,10 @@ const Block HEAVY_WEIGHTED_PRESSURE_PLATE{"minecraft:heavy_weighted_pressure_pla
     StateDefinition{{Property{"power", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"}, "0"}}}};
 const Block COMPARATOR{"minecraft:comparator", BlockMetadata{0.0f, false, PushReaction::Destroy, true, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"mode", {"compare", "subtract"}, "compare"}, Property{"powered", {"true", "false"}, "false"}}}};
-const Block DAYLIGHT_DETECTOR{"minecraft:daylight_detector", BlockMetadata{0.2f, false, PushReaction::Normal, false, 0.6f, 1.0f, 0.2f, false, false, false, false, true, Instrument::Bass, 0x800000000ULL},
+const Block DAYLIGHT_DETECTOR{"minecraft:daylight_detector", BlockMetadata{0.2f, false, PushReaction::Normal, true, 0.6f, 1.0f, 0.2f, false, false, false, false, true, Instrument::Bass, 0x800000000ULL},
     StateDefinition{{Property{"inverted", {"true", "false"}, "false"}, Property{"power", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"}, "0"}}}};
 const Block REDSTONE_BLOCK{"minecraft:redstone_block", BlockMetadata{5.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block NETHER_QUARTZ_ORE{"minecraft:nether_quartz_ore", BlockMetadata{3.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
+const Block NETHER_QUARTZ_ORE{"minecraft:nether_quartz_ore", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
 const Block HOPPER{"minecraft:hopper", BlockMetadata{3.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 4.8f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL},
     StateDefinition{{Property{"enabled", {"true", "false"}, "true"}, Property{"facing", {"down", "north", "south", "west", "east"}, "down"}}}};
 const Block QUARTZ_BLOCK{"minecraft:quartz_block", BlockMetadata{0.8f, true, PushReaction::Normal, true, 0.6f, 1.0f, 0.8f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
@@ -887,7 +887,7 @@ const Block RED_CARPET{"minecraft:red_carpet", BlockMetadata{0.1f, false, PushRe
 const Block BLACK_CARPET{"minecraft:black_carpet", BlockMetadata{0.1f, false, PushReaction::Normal, true, 0.6f, 1.0f, 0.1f, false, false, false, false, true, Instrument::Harp, 0x8ULL}};
 const Block TERRACOTTA{"minecraft:terracotta", BlockMetadata{1.25f, true, PushReaction::Normal, true, 0.6f, 1.0f, 4.2f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
 const Block COAL_BLOCK{"minecraft:coal_block", BlockMetadata{5.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
-const Block PACKED_ICE{"minecraft:packed_ice", BlockMetadata{0.5f, true, PushReaction::Normal, false, 0.98f, 1.0f, 0.5f, false, false, false, false, false, Instrument::Chime, 0x0ULL}};
+const Block PACKED_ICE{"minecraft:packed_ice", BlockMetadata{0.5f, true, PushReaction::Normal, true, 0.98f, 1.0f, 0.5f, false, false, false, false, false, Instrument::Chime, 0x0ULL}};
 const Block SUNFLOWER{"minecraft:sunflower", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, true, Instrument::Harp, 0x200000ULL},
     StateDefinition{{Property{"half", {"upper", "lower"}, "lower"}}}};
 const Block LILAC{"minecraft:lilac", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, true, Instrument::Harp, 0x200000ULL},
@@ -1098,7 +1098,7 @@ const Block PITCHER_PLANT{"minecraft:pitcher_plant", BlockMetadata{0.0f, false, 
 const Block BEETROOTS{"minecraft:beetroots", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x200000ULL},
     StateDefinition{{Property{"age", {"0", "1", "2", "3"}, "0"}}}};
 const Block DIRT_PATH{"minecraft:dirt_path", BlockMetadata{0.65f, false, PushReaction::Normal, false, 0.6f, 1.0f, 0.65f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block END_GATEWAY{"minecraft:end_gateway", BlockMetadata{-1.0f, false, PushReaction::Block, false, 0.6f, 1.0f, 3600000.0f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL}};
+const Block END_GATEWAY{"minecraft:end_gateway", BlockMetadata{-1.0f, false, PushReaction::Block, true, 0.6f, 1.0f, 3600000.0f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL}};
 const Block REPEATING_COMMAND_BLOCK{"minecraft:repeating_command_block", BlockMetadata{-1.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3600000.0f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL},
     StateDefinition{{Property{"conditional", {"true", "false"}, "false"}, Property{"facing", {"north", "east", "south", "west", "up", "down"}, "north"}}}};
 const Block CHAIN_COMMAND_BLOCK{"minecraft:chain_command_block", BlockMetadata{-1.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3600000.0f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL},
@@ -1110,7 +1110,7 @@ const Block NETHER_WART_BLOCK{"minecraft:nether_wart_block", BlockMetadata{1.0f,
 const Block RED_NETHER_BRICKS{"minecraft:red_nether_bricks", BlockMetadata{2.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
 const Block BONE_BLOCK{"minecraft:bone_block", BlockMetadata{2.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Xylophone, 0x800000ULL},
     StateDefinition{{Property{"axis", {"x", "y", "z"}, "y"}}}};
-const Block STRUCTURE_VOID{"minecraft:structure_void", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, true, false, Instrument::Harp, 0x0ULL}};
+const Block STRUCTURE_VOID{"minecraft:structure_void", BlockMetadata{0.0f, false, PushReaction::Destroy, true, 0.6f, 1.0f, 0.0f, false, false, false, true, false, Instrument::Harp, 0x0ULL}};
 const Block OBSERVER{"minecraft:observer", BlockMetadata{3.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "south"}, Property{"powered", {"true", "false"}, "false"}}}};
 const Block SHULKER_BOX{"minecraft:shulker_box", BlockMetadata{2.0f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 2.0f, false, false, false, false, false, Instrument::Harp, 0x804000000ULL},
@@ -1294,14 +1294,14 @@ const Block HORN_CORAL_WALL_FAN{"minecraft:horn_coral_wall_fan", BlockMetadata{0
 const Block SEA_PICKLE{"minecraft:sea_pickle", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, true, false, false, Instrument::Harp, 0x400200000ULL},
     StateDefinition{{Property{"pickles", {"1", "2", "3", "4"}, "1"}, Property{"waterlogged", {"true", "false"}, "true"}}}};
 const Block BLUE_ICE{"minecraft:blue_ice", BlockMetadata{2.8f, true, PushReaction::Normal, true, 0.989f, 1.0f, 2.8f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block CONDUIT{"minecraft:conduit", BlockMetadata{3.0f, false, PushReaction::Normal, false, 0.6f, 1.0f, 3.0f, false, false, true, false, false, Instrument::Hat, 0xc00000000ULL},
+const Block CONDUIT{"minecraft:conduit", BlockMetadata{3.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, true, false, false, Instrument::Hat, 0xc00000000ULL},
     StateDefinition{{Property{"waterlogged", {"true", "false"}, "true"}}}};
 const Block BAMBOO_SAPLING{"minecraft:bamboo_sapling", BlockMetadata{1.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 1.0f, false, false, false, false, true, Instrument::Harp, 0x0ULL}};
 const Block BAMBOO{"minecraft:bamboo", BlockMetadata{1.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 1.0f, false, false, false, false, true, Instrument::Harp, 0x0ULL},
     StateDefinition{{Property{"age", {"0", "1"}, "0"}, Property{"leaves", {"none", "small", "large"}, "none"}, Property{"stage", {"0", "1"}, "0"}}}};
 const Block POTTED_BAMBOO{"minecraft:potted_bamboo", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block VOID_AIR{"minecraft:void_air", BlockMetadata{0.0f, false, PushReaction::Normal, false, 0.6f, 1.0f, 0.0f, false, false, false, true, false, Instrument::Harp, 0x1ULL}};
-const Block CAVE_AIR{"minecraft:cave_air", BlockMetadata{0.0f, false, PushReaction::Normal, false, 0.6f, 1.0f, 0.0f, false, false, false, true, false, Instrument::Harp, 0x1ULL}};
+const Block VOID_AIR{"minecraft:void_air", BlockMetadata{0.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 0.0f, false, false, false, true, false, Instrument::Harp, 0x1ULL}};
+const Block CAVE_AIR{"minecraft:cave_air", BlockMetadata{0.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 0.0f, false, false, false, true, false, Instrument::Harp, 0x1ULL}};
 const Block BUBBLE_COLUMN{"minecraft:bubble_column", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, true, false, Instrument::Harp, 0x0ULL},
     StateDefinition{{Property{"drag", {"true", "false"}, "true"}}}};
 const Block POLISHED_GRANITE_STAIRS{"minecraft:polished_granite_stairs", BlockMetadata{1.5f, false, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, true, false, false, Instrument::Basedrum, 0x400000080ULL},
@@ -1386,7 +1386,7 @@ const Block DIORITE_WALL{"minecraft:diorite_wall", BlockMetadata{1.5f, false, Pu
     StateDefinition{{Property{"east", {"none", "low", "tall"}, "none"}, Property{"north", {"none", "low", "tall"}, "none"}, Property{"south", {"none", "low", "tall"}, "none"}, Property{"up", {"true", "false"}, "true"}, Property{"waterlogged", {"true", "false"}, "false"}, Property{"west", {"none", "low", "tall"}, "none"}}}};
 const Block SCAFFOLDING{"minecraft:scaffolding", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, true, false, false, Instrument::Harp, 0x400000000ULL},
     StateDefinition{{Property{"bottom", {"true", "false"}, "false"}, Property{"distance", {"0", "1", "2", "3", "4", "5", "6", "7"}, "7"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
-const Block LOOM{"minecraft:loom", BlockMetadata{2.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL},
+const Block LOOM{"minecraft:loom", BlockMetadata{2.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}}}};
 const Block BARREL{"minecraft:barrel", BlockMetadata{2.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x800000000ULL},
     StateDefinition{{Property{"facing", {"north", "east", "south", "west", "up", "down"}, "north"}, Property{"open", {"true", "false"}, "false"}}}};
@@ -1394,14 +1394,14 @@ const Block SMOKER{"minecraft:smoker", BlockMetadata{3.5f, true, PushReaction::N
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"lit", {"true", "false"}, "false"}}}};
 const Block BLAST_FURNACE{"minecraft:blast_furnace", BlockMetadata{3.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.5f, false, false, false, false, false, Instrument::Basedrum, 0x800000000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"lit", {"true", "false"}, "false"}}}};
-const Block CARTOGRAPHY_TABLE{"minecraft:cartography_table", BlockMetadata{2.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL}};
-const Block FLETCHING_TABLE{"minecraft:fletching_table", BlockMetadata{2.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL}};
-const Block GRINDSTONE{"minecraft:grindstone", BlockMetadata{2.0f, false, PushReaction::Block, false, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL},
+const Block CARTOGRAPHY_TABLE{"minecraft:cartography_table", BlockMetadata{2.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL}};
+const Block FLETCHING_TABLE{"minecraft:fletching_table", BlockMetadata{2.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL}};
+const Block GRINDSTONE{"minecraft:grindstone", BlockMetadata{2.0f, false, PushReaction::Block, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL},
     StateDefinition{{Property{"face", {"floor", "wall", "ceiling"}, "wall"}, Property{"facing", {"north", "south", "west", "east"}, "north"}}}};
 const Block LECTERN{"minecraft:lectern", BlockMetadata{2.5f, false, PushReaction::Normal, false, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x800000000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"has_book", {"true", "false"}, "false"}, Property{"powered", {"true", "false"}, "false"}}}};
-const Block SMITHING_TABLE{"minecraft:smithing_table", BlockMetadata{2.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL}};
-const Block STONECUTTER{"minecraft:stonecutter", BlockMetadata{3.5f, false, PushReaction::Normal, false, 0.6f, 1.0f, 3.5f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL},
+const Block SMITHING_TABLE{"minecraft:smithing_table", BlockMetadata{2.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 2.5f, false, false, false, false, true, Instrument::Bass, 0x0ULL}};
+const Block STONECUTTER{"minecraft:stonecutter", BlockMetadata{3.5f, false, PushReaction::Normal, true, 0.6f, 1.0f, 3.5f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}}}};
 const Block BELL{"minecraft:bell", BlockMetadata{5.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 5.0f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL},
     StateDefinition{{Property{"attachment", {"floor", "ceiling", "single_wall", "double_wall"}, "floor"}, Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"powered", {"true", "false"}, "false"}}}};
@@ -1522,15 +1522,15 @@ const Block BEEHIVE{"minecraft:beehive", BlockMetadata{0.6f, true, PushReaction:
 const Block HONEY_BLOCK{"minecraft:honey_block", BlockMetadata{0.0f, false, PushReaction::Normal, true, 0.6f, 0.4f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
 const Block HONEYCOMB_BLOCK{"minecraft:honeycomb_block", BlockMetadata{0.6f, true, PushReaction::Normal, true, 0.6f, 1.0f, 0.6f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
 const Block NETHERITE_BLOCK{"minecraft:netherite_block", BlockMetadata{50.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block ANCIENT_DEBRIS{"minecraft:ancient_debris", BlockMetadata{30.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block CRYING_OBSIDIAN{"minecraft:crying_obsidian", BlockMetadata{50.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
+const Block ANCIENT_DEBRIS{"minecraft:ancient_debris", BlockMetadata{30.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
+const Block CRYING_OBSIDIAN{"minecraft:crying_obsidian", BlockMetadata{50.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
 const Block RESPAWN_ANCHOR{"minecraft:respawn_anchor", BlockMetadata{50.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL},
     StateDefinition{{Property{"charges", {"0", "1", "2", "3", "4"}, "0"}}}};
 const Block POTTED_CRIMSON_FUNGUS{"minecraft:potted_crimson_fungus", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
 const Block POTTED_WARPED_FUNGUS{"minecraft:potted_warped_fungus", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
 const Block POTTED_CRIMSON_ROOTS{"minecraft:potted_crimson_roots", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
 const Block POTTED_WARPED_ROOTS{"minecraft:potted_warped_roots", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block LODESTONE{"minecraft:lodestone", BlockMetadata{3.5f, true, PushReaction::Block, false, 0.6f, 1.0f, 3.5f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
+const Block LODESTONE{"minecraft:lodestone", BlockMetadata{3.5f, true, PushReaction::Block, true, 0.6f, 1.0f, 3.5f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
 const Block BLACKSTONE{"minecraft:blackstone", BlockMetadata{1.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
 const Block BLACKSTONE_STAIRS{"minecraft:blackstone_stairs", BlockMetadata{1.5f, false, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, true, false, false, Instrument::Basedrum, 0x400000080ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"half", {"top", "bottom"}, "bottom"}, Property{"shape", {"straight", "inner_left", "inner_right", "outer_left", "outer_right"}, "straight"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
@@ -1548,7 +1548,7 @@ const Block POLISHED_BLACKSTONE_BRICK_STAIRS{"minecraft:polished_blackstone_bric
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"half", {"top", "bottom"}, "bottom"}, Property{"shape", {"straight", "inner_left", "inner_right", "outer_left", "outer_right"}, "straight"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
 const Block POLISHED_BLACKSTONE_BRICK_WALL{"minecraft:polished_blackstone_brick_wall", BlockMetadata{1.5f, false, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, true, false, false, Instrument::Basedrum, 0x400000010ULL},
     StateDefinition{{Property{"east", {"none", "low", "tall"}, "none"}, Property{"north", {"none", "low", "tall"}, "none"}, Property{"south", {"none", "low", "tall"}, "none"}, Property{"up", {"true", "false"}, "true"}, Property{"waterlogged", {"true", "false"}, "false"}, Property{"west", {"none", "low", "tall"}, "none"}}}};
-const Block GILDED_BLACKSTONE{"minecraft:gilded_blackstone", BlockMetadata{1.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
+const Block GILDED_BLACKSTONE{"minecraft:gilded_blackstone", BlockMetadata{1.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
 const Block POLISHED_BLACKSTONE_STAIRS{"minecraft:polished_blackstone_stairs", BlockMetadata{2.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, true, false, false, Instrument::Basedrum, 0x400000080ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"half", {"top", "bottom"}, "bottom"}, Property{"shape", {"straight", "inner_left", "inner_right", "outer_left", "outer_right"}, "straight"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
 const Block POLISHED_BLACKSTONE_SLAB{"minecraft:polished_blackstone_slab", BlockMetadata{2.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, true, false, false, Instrument::Basedrum, 0x400000100ULL},
@@ -1666,23 +1666,23 @@ const Block CHISELED_TUFF_BRICKS{"minecraft:chiseled_tuff_bricks", BlockMetadata
 const Block CALCITE{"minecraft:calcite", BlockMetadata{0.75f, true, PushReaction::Normal, true, 0.6f, 1.0f, 0.75f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
 const Block TINTED_GLASS{"minecraft:tinted_glass", BlockMetadata{0.3f, false, PushReaction::Normal, true, 0.6f, 1.0f, 0.3f, false, false, false, false, false, Instrument::Hat, 0x0ULL}};
 const Block POWDER_SNOW{"minecraft:powder_snow", BlockMetadata{0.25f, false, PushReaction::Normal, false, 0.6f, 1.0f, 0.25f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block SCULK_SENSOR{"minecraft:sculk_sensor", BlockMetadata{1.5f, false, PushReaction::Normal, false, 0.6f, 1.0f, 1.5f, false, false, true, false, false, Instrument::Harp, 0xc00000000ULL},
+const Block SCULK_SENSOR{"minecraft:sculk_sensor", BlockMetadata{1.5f, false, PushReaction::Normal, true, 0.6f, 1.0f, 1.5f, false, false, true, false, false, Instrument::Harp, 0xc00000000ULL},
     StateDefinition{{Property{"power", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"}, "0"}, Property{"sculk_sensor_phase", {"inactive", "active", "cooldown"}, "inactive"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
-const Block CALIBRATED_SCULK_SENSOR{"minecraft:calibrated_sculk_sensor", BlockMetadata{1.5f, false, PushReaction::Normal, false, 0.6f, 1.0f, 1.5f, false, false, true, false, false, Instrument::Harp, 0xc00000000ULL},
+const Block CALIBRATED_SCULK_SENSOR{"minecraft:calibrated_sculk_sensor", BlockMetadata{1.5f, false, PushReaction::Normal, true, 0.6f, 1.0f, 1.5f, false, false, true, false, false, Instrument::Harp, 0xc00000000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"power", {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"}, "0"}, Property{"sculk_sensor_phase", {"inactive", "active", "cooldown"}, "inactive"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
 const Block SCULK{"minecraft:sculk", BlockMetadata{0.2f, true, PushReaction::Normal, false, 0.6f, 1.0f, 0.2f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
 const Block SCULK_VEIN{"minecraft:sculk_vein", BlockMetadata{0.2f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.2f, false, true, true, false, false, Instrument::Harp, 0x400000000ULL},
     StateDefinition{{Property{"down", {"true", "false"}, "false"}, Property{"east", {"true", "false"}, "false"}, Property{"north", {"true", "false"}, "false"}, Property{"south", {"true", "false"}, "false"}, Property{"up", {"true", "false"}, "false"}, Property{"waterlogged", {"true", "false"}, "false"}, Property{"west", {"true", "false"}, "false"}}}};
-const Block SCULK_CATALYST{"minecraft:sculk_catalyst", BlockMetadata{3.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL},
+const Block SCULK_CATALYST{"minecraft:sculk_catalyst", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL},
     StateDefinition{{Property{"bloom", {"true", "false"}, "false"}}}};
-const Block SCULK_SHRIEKER{"minecraft:sculk_shrieker", BlockMetadata{3.0f, false, PushReaction::Normal, false, 0.6f, 1.0f, 3.0f, false, false, true, false, false, Instrument::Harp, 0xc00000000ULL},
+const Block SCULK_SHRIEKER{"minecraft:sculk_shrieker", BlockMetadata{3.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, true, false, false, Instrument::Harp, 0xc00000000ULL},
     StateDefinition{{Property{"can_summon", {"true", "false"}, "false"}, Property{"shrieking", {"true", "false"}, "false"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
 const Block COPPER_BLOCK{"minecraft:copper_block", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::Trumpet, 0x0ULL}};
 const Block EXPOSED_COPPER{"minecraft:exposed_copper", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::TrumpetExposed, 0x0ULL}};
 const Block WEATHERED_COPPER{"minecraft:weathered_copper", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::TrumpetWeathered, 0x0ULL}};
 const Block OXIDIZED_COPPER{"minecraft:oxidized_copper", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::TrumpetOxidized, 0x0ULL}};
-const Block COPPER_ORE{"minecraft:copper_ore", BlockMetadata{3.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
-const Block DEEPSLATE_COPPER_ORE{"minecraft:deepslate_copper_ore", BlockMetadata{4.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
+const Block COPPER_ORE{"minecraft:copper_ore", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
+const Block DEEPSLATE_COPPER_ORE{"minecraft:deepslate_copper_ore", BlockMetadata{4.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
 const Block OXIDIZED_CUT_COPPER{"minecraft:oxidized_cut_copper", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::TrumpetOxidized, 0x0ULL}};
 const Block WEATHERED_CUT_COPPER{"minecraft:weathered_cut_copper", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::TrumpetWeathered, 0x0ULL}};
 const Block EXPOSED_CUT_COPPER{"minecraft:exposed_cut_copper", BlockMetadata{3.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 6.0f, false, false, false, false, false, Instrument::TrumpetExposed, 0x0ULL}};
@@ -1923,16 +1923,16 @@ const Block VERDANT_FROGLIGHT{"minecraft:verdant_froglight", BlockMetadata{0.3f,
 const Block PEARLESCENT_FROGLIGHT{"minecraft:pearlescent_froglight", BlockMetadata{0.3f, true, PushReaction::Normal, true, 0.6f, 1.0f, 0.3f, false, false, false, false, false, Instrument::Harp, 0x800000ULL},
     StateDefinition{{Property{"axis", {"x", "y", "z"}, "y"}}}};
 const Block FROGSPAWN{"minecraft:frogspawn", BlockMetadata{0.0f, false, PushReaction::Destroy, true, 0.6f, 1.0f, 0.0f, false, false, false, false, false, Instrument::Harp, 0x0ULL}};
-const Block REINFORCED_DEEPSLATE{"minecraft:reinforced_deepslate", BlockMetadata{55.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
+const Block REINFORCED_DEEPSLATE{"minecraft:reinforced_deepslate", BlockMetadata{55.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 1200.0f, false, false, false, false, false, Instrument::Basedrum, 0x0ULL}};
 const Block DECORATED_POT{"minecraft:decorated_pot", BlockMetadata{0.0f, false, PushReaction::Destroy, false, 0.6f, 1.0f, 0.0f, false, false, true, false, false, Instrument::Harp, 0xc00000000ULL},
     StateDefinition{{Property{"cracked", {"true", "false"}, "false"}, Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"waterlogged", {"true", "false"}, "false"}}}};
-const Block CRAFTER{"minecraft:crafter", BlockMetadata{1.5f, true, PushReaction::Normal, false, 0.6f, 1.0f, 3.5f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL},
+const Block CRAFTER{"minecraft:crafter", BlockMetadata{1.5f, true, PushReaction::Normal, true, 0.6f, 1.0f, 3.5f, false, false, false, false, false, Instrument::Harp, 0x800000000ULL},
     StateDefinition{{Property{"crafting", {"true", "false"}, "false"}, Property{"orientation", {"down_east", "down_north", "down_south", "down_west", "up_east", "up_north", "up_south", "up_west", "west_up", "east_up", "north_up", "south_up"}, "north_up"}, Property{"triggered", {"true", "false"}, "false"}}}};
 const Block TRIAL_SPAWNER{"minecraft:trial_spawner", BlockMetadata{50.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 50.0f, false, false, false, false, false, Instrument::Basedrum, 0x800000000ULL},
     StateDefinition{{Property{"ominous", {"true", "false"}, "false"}, Property{"trial_spawner_state", {"inactive", "waiting_for_players", "active", "waiting_for_reward_ejection", "ejecting_reward", "cooldown"}, "inactive"}}}};
-const Block VAULT{"minecraft:vault", BlockMetadata{50.0f, true, PushReaction::Normal, false, 0.6f, 1.0f, 50.0f, false, false, false, false, false, Instrument::Basedrum, 0x800000000ULL},
+const Block VAULT{"minecraft:vault", BlockMetadata{50.0f, true, PushReaction::Normal, true, 0.6f, 1.0f, 50.0f, false, false, false, false, false, Instrument::Basedrum, 0x800000000ULL},
     StateDefinition{{Property{"facing", {"north", "south", "west", "east"}, "north"}, Property{"ominous", {"true", "false"}, "false"}, Property{"vault_state", {"inactive", "active", "unlocking", "ejecting"}, "inactive"}}}};
-const Block HEAVY_CORE{"minecraft:heavy_core", BlockMetadata{10.0f, false, PushReaction::Normal, false, 0.6f, 1.0f, 1200.0f, false, false, true, false, false, Instrument::Snare, 0x400000000ULL},
+const Block HEAVY_CORE{"minecraft:heavy_core", BlockMetadata{10.0f, false, PushReaction::Normal, true, 0.6f, 1.0f, 1200.0f, false, false, true, false, false, Instrument::Snare, 0x400000000ULL},
     StateDefinition{{Property{"waterlogged", {"true", "false"}, "false"}}}};
 const Block PALE_MOSS_BLOCK{"minecraft:pale_moss_block", BlockMetadata{0.1f, true, PushReaction::Destroy, true, 0.6f, 1.0f, 0.1f, false, false, false, false, true, Instrument::Harp, 0x0ULL}};
 const Block PALE_MOSS_CARPET{"minecraft:pale_moss_carpet", BlockMetadata{0.1f, false, PushReaction::Destroy, true, 0.6f, 1.0f, 0.1f, false, false, false, false, true, Instrument::Harp, 0x0ULL},
