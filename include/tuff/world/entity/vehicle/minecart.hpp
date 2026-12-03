@@ -18,6 +18,10 @@ public:
   explicit Minecart(World &world, Vec3 pos,
                     std::string typeName = "minecraft:minecart");
   void tick(World &world) override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::Events;
+  }
+  bool isOnRails() const override { return onRails; }
   bool ignoreExplosion(World &world) const override;
   bool isPushable() const override { return true; }
   bool isPickable() const override { return !isRemoved(); }

@@ -16,6 +16,10 @@ public:
   static void awardWithDirection(World &world, Vec3 pos, Vec3 roughDirection,
                                  int amount);
   void tick(World &world) override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::None;
+  }
+  void doWaterSplashEffect(World &) override {}
   bool hurt(World &world, DamageKind kind, float damage) override;
   void playerTouch(World &world, ServerPlayer &player) override;
   void syncDataFields() override;

@@ -71,6 +71,9 @@ public:
   void setPos(double x, double y, double z);
   void setPos(const Vec3 &pos) { setPos(pos.x, pos.y, pos.z); }
   void tick(World &world) override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::None;
+  }
   void travel(World &world, Vec3 input) override;
   void push(Entity &other) override;
   bool hurtServer(World &world, const DamageSource &source,
@@ -119,6 +122,9 @@ public:
   void setLife(int life) noexcept { life_ = life; }
 
   void tick(World &world) override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::Events;
+  }
   void aiStep(World &world) override;
 
   void addAdditionalSaveData(nbt::Tag &compound) const override;

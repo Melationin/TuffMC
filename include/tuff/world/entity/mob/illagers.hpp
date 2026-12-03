@@ -357,6 +357,7 @@ public:
     return ownerUuid_;
   }
 
+  bool isFlapping() const override { return tickCount % 4 == 0; }
   void tick(World &world) override;
   void syncDataFields() override;
   using Monster::finalizeSpawn;

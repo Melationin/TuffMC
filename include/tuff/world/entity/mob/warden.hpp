@@ -196,6 +196,9 @@ public:
   void onRemovedFromWorld(World &world) override;
 
   bool dampensVibrations() const override { return true; }
+  float computeNextStep() const override {
+    return static_cast<float>(moveDist) + 0.55f;
+  }
   float getSecondsToDisableBlocking() const override { return 5.0f; }
   bool canRide(const Entity &vehicle) const override {
     (void)vehicle;

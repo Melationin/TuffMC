@@ -145,6 +145,9 @@ public:
     return Monster::canBeAffected(id);
   }
   float getWalkTargetValue(World &world, Pos pos) const override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::Events;
+  }
   void tick(World &world) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float damage) override;

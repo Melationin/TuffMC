@@ -111,6 +111,9 @@ public:
   getBreedOffspring(World &world, const AgeableMob &partner) override;
 
   void tick(World &world) override;
+  float computeNextStep() const override {
+    return static_cast<float>(moveDist) + 0.6f;
+  }
   void travel(World &world, Vec3 input) override;
   void checkFallDamage(World &world, double ya, bool onGroundNow) override;
   void syncDataFields() override;

@@ -29,7 +29,10 @@ public:
   }
   void setResting(bool value);
 
-  bool isFlapping() const { return !isResting() && tickCount % 10 == 0; }
+  bool isFlapping() const override { return !isResting() && tickCount % 10 == 0; }
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::Events;
+  }
   bool isPushable() const override { return false; }
   void doPush(Entity &other) override { (void)other; }
   void pushEntities(World &world) override { (void)world; }
@@ -90,6 +93,10 @@ public:
   }
   void setAnchorPoint(std::optional<Pos> pos) noexcept { anchorPoint_ = pos; }
 
+  int getUniqueFlapTickOffset() const noexcept { return id * 3; }
+  bool isFlapping() const override {
+    return (getUniqueFlapTickOffset() + tickCount) % 25 == 0;
+  }
   bool onClimbable(World &world) override {
     (void)world;
     return false;

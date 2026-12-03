@@ -229,6 +229,7 @@ public:
   // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool isLiving() const { return false; }
   virtual bool isSpectator() const { return false; }
+  virtual void doWaterSplashEffect(World &world);
   /// 对应 `Entity.checkDespawn`：基类为空实现，`Mob` 覆盖为原版清除规则。
   /// `ServerLevel.tick` 在每个实体的 tick 之前调用它（`ServerLevel.java:420-421`）。
   virtual void checkDespawn(World &world) { (void)world; }
@@ -323,6 +324,28 @@ public:
     return true;
   }
 
+  /// 移动发声/振动发射策略（对应原版 26.1 `Entity.MovementEmission`）。
+  struct MovementEmission {
+    bool sounds = false;
+    bool events = false;
+
+    constexpr bool emitsAnything() const noexcept { return events || sounds; }
+    constexpr bool emitsEvents() const noexcept { return events; }
+    constexpr bool emitsSounds() const noexcept { return sounds; }
+    constexpr bool operator==(const MovementEmission &) const noexcept =
+        default;
+
+    static const MovementEmission None;
+    static const MovementEmission Sounds;
+    static const MovementEmission Events;
+    static const MovementEmission All;
+  };
+
+  virtual MovementEmission getMovementEmission() const;
+  virtual bool isFlapping() const { return false; }
+  virtual void onFlap(World &world) { (void)world; }
+  virtual bool isOnRails() const { return false; }
+
   const EntityType &type() const { return *type_; }
   const std::string &typeName() const { return type_->name; }
   int id = 0;
@@ -361,6 +384,8 @@ public:
   double fallDistance = 0.0;
   double moveDist = 0.0;
   double flyDist = 0.0;
+  float nextStep = 1.0f;
+  float nextFlap = 1.0f;
   bool isInPowderSnow = false;
   bool wasInPowderSnow = false;
   bool wasTouchingWater = false;
@@ -663,6 +688,14 @@ public:
   };
 
 protected:
+  virtual float computeNextStep() const {
+    return static_cast<float>(static_cast<int>(moveDist) + 1);
+  }
+  void applyMovementEmissionAndPlaySound(World &world,
+                                         MovementEmission emission,
+                                         Vec3 clippedMovement, Pos effectPos,
+                                         const BlockState &effectState);
+  void processFlappingMovement(World &world);
   virtual void onSyncedDataUpdated(std::uint8_t id);
   Vec3 collide(World &world, Vec3 movement);
   Vec3 limitPistonMovement(World &world, Vec3 movement);
@@ -721,6 +754,11 @@ private:
   EntitySectionBucket *sectionBucket_ = nullptr;
   void addPassenger(Entity &passenger);
   void removePassenger(Entity &passenger);
+  bool isStateClimbable(const World &world, const BlockState &state) const;
+  bool vibrationAndSoundEffectsFromBlock(World &world, Pos pos,
+                                         const BlockState &blockState,
+                                         bool shouldSound, bool shouldVibrate,
+                                         Vec3 clippedMovement);
   void applyEffectsFromBlocksList(World &world,
                                   const std::vector<Movement> &movements);
   int checkInsideBlocksSegment(World &world, Vec3 from, Vec3 to,
@@ -734,6 +772,19 @@ private:
   std::vector<ShapeBox> entityColliders_;
   PortalProcessState portalProcess_{};
 };
+
+inline constexpr Entity::MovementEmission Entity::MovementEmission::None{
+    false, false};
+inline constexpr Entity::MovementEmission Entity::MovementEmission::Sounds{
+    true, false};
+inline constexpr Entity::MovementEmission Entity::MovementEmission::Events{
+    false, true};
+inline constexpr Entity::MovementEmission Entity::MovementEmission::All{true,
+                                                                        true};
+
+inline Entity::MovementEmission Entity::getMovementEmission() const {
+  return MovementEmission::All;
+}
 
 /// 统一实体工厂注册表：按规范或短资源 ID 构造全部已建模实体（含非 AI 实体与受支持生物）。
 /// `forRestore == true` 时用于存档恢复路径，不消耗 `World::random`。

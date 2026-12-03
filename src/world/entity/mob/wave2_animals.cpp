@@ -236,6 +236,16 @@ void Parrot::setVariantId(int variantId) {
   entityData_.set(kDataVariantId, std::clamp(variantId, 0, 4));
 }
 
+void Parrot::aiStep(World &world) {
+  TamableAnimal::aiStep(world);
+  flapSpeed = std::clamp(
+      flapSpeed + (!onGround && !isPassenger() ? 4.0f : -1.0f) * 0.3f, 0.0f,
+      1.0f);
+  if (!onGround && deltaMovement.y < 0.0) {
+    deltaMovement.y *= 0.6;
+  }
+}
+
 void Parrot::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(1, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));

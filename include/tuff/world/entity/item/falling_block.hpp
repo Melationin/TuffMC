@@ -13,6 +13,9 @@ public:
   static FallingBlockEntity *fall(World &world, Pos pos,
                                   const BlockState &state);
   void tick(World &world) override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::None;
+  }
   bool isPickable() const override { return !isRemoved(); }
   bool canSerialize() const override { return true; }
   int addEntityPacketData(BlockStateIdFn stateIdOf,

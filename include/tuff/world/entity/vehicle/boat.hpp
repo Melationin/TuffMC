@@ -27,6 +27,9 @@ public:
                std::string dropItem);
 
   void tick(World &world) override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::Events;
+  }
   void syncDataFields() override;
   bool interact(World &world, ServerPlayer &player) override;
   bool isPickable() const override { return !isRemoved(); }

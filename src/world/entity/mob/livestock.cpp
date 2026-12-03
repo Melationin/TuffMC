@@ -348,6 +348,8 @@ void Chicken::registerGoals() {
 
 void Chicken::aiStep(World &world) {
   Animal::aiStep(world);
+  flapSpeed = std::clamp(
+      flapSpeed + (onGround ? -1.0f : 4.0f) * 0.3f, 0.0f, 1.0f);
   if (!onGround && deltaMovement.y < 0.0) {
     deltaMovement.y *= 0.6;
   }

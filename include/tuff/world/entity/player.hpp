@@ -101,6 +101,15 @@ public:
     syncSectionPushable();
   }
   bool isSteppingCarefully() const { return isShiftKeyDown(); }
+  MovementEmission getMovementEmission() const override {
+    return (flying || (onGround && (isDiscrete() || isSteppingCarefully())))
+               ? MovementEmission::None
+               : MovementEmission::All;
+  }
+  void doWaterSplashEffect(World &world) override {
+    if (!isSpectator())
+      Entity::doWaterSplashEffect(world);
+  }
   bool isPickable() const override { return !isRemoved() && !spectator; }
   bool isPushable() const override { return isAlive() && !spectator; }
   bool canBeSeenAsEnemy() const override {

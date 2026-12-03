@@ -45,4 +45,4 @@
 ## 5. 已知未实现（`// TODO`）
 
 - 完整 `ServerLevel.tickPassenger` 载具骑乘物理、实体流体推流独立单测、爆炸对玩家击退与玩家完整服务端生存移动物理仍待补齐；`CreakingHeartBlockEntity` 仍为骨架（保留 `// TODO`）。
-- `EntityEvent` 管线（`World::broadcastEntityEvent` → `Session::sendEntityEvent`）已打通，但尚未收口为完整命名常量表并覆盖全部 60+ 字节事件。
+- 完整 26.1 `EntityEvent` 命名常量表（[entity_event.hpp](../include/tuff/world/entity/entity_event.hpp)，含全量 61 项 `EntityEvent.java` 常量 + 箭矢粒子 `0` 与 3 类发包路由范围）、全量 43 种 `EntityDataSerializer`（含 `Particles` ID 17 与 `LivingEntity` `DATA_EFFECT_PARTICLES`）及全部 7 项实体 `GameEvent`（`Step` / `Swim` / `Splash` / `Flap` / `ElytraGlide` / `InstrumentPlay` / `LightningStrike`）均已接线落地。

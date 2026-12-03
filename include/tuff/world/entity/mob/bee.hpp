@@ -127,7 +127,7 @@ public:
 
   // --- 飞行物理 ---
   bool isFlying() const noexcept { return !onGround; }
-  bool isFlapping() const noexcept { return isFlying() && tickCount % 2 == 0; }
+  bool isFlapping() const override { return isFlying() && tickCount % 2 == 0; }
   bool causeFallDamage(World &world, double distance, float damageMultiplier,
                        DamageKind kind) override {
     (void)world;

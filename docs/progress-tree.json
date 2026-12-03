@@ -1357,32 +1357,34 @@
                 "id": "entities.core.synched_data_and_events",
                 "nameZh": "实体同步数据与 EntityEvent 广播表",
                 "nameEn": "SynchedEntityData & EntityEvent Table",
-                "status": "incomplete",
-                "summaryZh": "EntityData 已支持 43 种序列化器与部分 EntityEvent 广播，但缺少全部 60+ 字节事件命名常量表，且 Step/Swim/Splash 等 7 项实体游戏事件仍为 TODO。",
-                "summaryEn": "EntityData supports 43 serializer IDs and partial EntityEvent broadcasts, but lacks a complete 60+ byte event constant table and 7 entity game events (Step/Swim/Splash/Flap/ElytraGlide/InstrumentPlay/LightningStrike) remain TODO.",
-                "evidenceZh": "entity_data.cpp 与 session_tracking.cpp 实现基础同步与 sendEntityEvent（livestock_ai 与 player_protocol 测试覆盖部分事件），entity_base.cpp:789 仍有 7 项 GameEvent TODO，docs/entities.md 记录字节事件表未收口。",
-                "evidenceEn": "entity_data.cpp and session_tracking.cpp implement base syncing and sendEntityEvent (partially tested in livestock_ai and player_protocol), while entity_base.cpp:789 leaves 7 GameEvents TODO and docs/entities.md notes the incomplete byte-event table.",
+                "status": "done",
+                "summaryZh": "收口 26.1 全量 EntityEvent 命名常量表（61 项 + 箭矢粒子 0）与 3 类原版发包路由（TrackingAndSelf/TrackingOnly/SelfOnly）及实体发包点；补齐全量 43 种 EntityDataSerializer（含 Particles ID 17 与 LivingEntity DATA_EFFECT_PARTICLES）；并完整接入 Step/Swim/Splash/Flap/ElytraGlide/InstrumentPlay/LightningStrike 全部 7 项实体 GameEvent。",
+                "summaryEn": "Completes the full 26.1 EntityEvent constant table (61 constants + arrow tipped 0), all 3 vanilla packet routing scopes (TrackingAndSelf/TrackingOnly/SelfOnly) and entity call sites, all 43 EntityDataSerializer wire codecs (including Particles ID 17 and LivingEntity DATA_EFFECT_PARTICLES), and all 7 entity GameEvents (Step/Swim/Splash/Flap/ElytraGlide/InstrumentPlay/LightningStrike).",
+                "evidenceZh": "include/tuff/world/entity/entity_event.hpp、entity_data.hpp、entity_base.cpp 与 session_tracking.cpp 实现；由 entity_event_and_synched_data_stage1 与 entity_game_events（全仓 116/116 CTest 通过）验证（未跑真实 26.1 JVM 服务端差分）。",
+                "evidenceEn": "Implemented in entity_event.hpp, entity_data.hpp, entity_base.cpp, and session_tracking.cpp; verified by entity_event_and_synched_data_stage1 and entity_game_events (116/116 CTest PASS; no live 26.1 JVM diff run).",
                 "codeRefs": [
+                  "include/tuff/world/entity/entity_event.hpp",
+                  "include/tuff/world/entity/entity_data.hpp",
                   "src/world/entity/entity_data.cpp",
                   "src/world/entity/entity_base.cpp",
                   "src/network/session_tracking.cpp",
-                  "docs/entities.md",
-                  "tests/livestock_ai_tests.cpp",
-                  "tests/player_protocol_tests.cpp"
+                  "tests/entity_event_and_synched_data_stage1_tests.cpp",
+                  "tests/entity_game_events_tests.cpp",
+                  "docs/entities.md"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 2,
+              "done": 3,
               "untested": 0,
-              "incomplete": 1,
+              "incomplete": 0,
               "total": 3
             }
           },
@@ -2008,9 +2010,9 @@
         ],
         "status": "incomplete",
         "counts": {
-          "done": 21,
+          "done": 22,
           "untested": 1,
-          "incomplete": 3,
+          "incomplete": 2,
           "total": 25
         }
       },
@@ -3000,9 +3002,9 @@
     ],
     "status": "incomplete",
     "counts": {
-      "done": 93,
+      "done": 94,
       "untested": 4,
-      "incomplete": 13,
+      "incomplete": 12,
       "total": 110
     }
   },
@@ -3272,5 +3274,5 @@
       "labelEn": "Carved pumpkin patterns spawn Iron & Snow Golems"
     }
   ],
-  "generatedAt": "2026-12-02"
+  "generatedAt": "2026-12-03"
 }

@@ -76,6 +76,9 @@ public:
   explicit AbstractArrow(std::string typeName = "minecraft:arrow");
 
   void tick(World &world) override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::None;
+  }
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
@@ -362,6 +365,9 @@ public:
               int lureSpeed = 0);
 
   void tick(World &world) override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::None;
+  }
   void syncDataFields() override;
   bool canSerialize() const override { return false; }
   bool canUsePortal(bool allowVehicles = false) const override {

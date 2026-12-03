@@ -90,10 +90,18 @@ public:
     return false;
   }
   bool interact(World &world, ServerPlayer &player) override;
+  void aiStep(World &world) override;
+  bool isFlapping() const override { return flyDist > nextFlap; }
+  void onFlap(World &world) override {
+    (void)world;
+    nextFlap = static_cast<float>(flyDist) + flapSpeed / 2.0f;
+  }
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+  float flapSpeed = 0.0f;
 
 protected:
   void registerGoals() override;

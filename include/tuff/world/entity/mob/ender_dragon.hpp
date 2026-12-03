@@ -259,6 +259,7 @@ public:
   Vec3 getHeadLookVector(World &world) const;
 
   void aiStep(World &world) override;
+  bool isFlapping() const override;
   bool shouldDropExperience() const override { return false; }
   void syncDataFields() override;
   void onSyncedDataUpdated(std::uint8_t id) override;

@@ -88,6 +88,11 @@ public:
   explicit Chicken(std::string_view typeId = "minecraft:chicken");
 
   void aiStep(World &world) override;
+  bool isFlapping() const override { return flyDist > nextFlap; }
+  void onFlap(World &world) override {
+    (void)world;
+    nextFlap = static_cast<float>(flyDist) + flapSpeed / 2.0f;
+  }
   bool causeFallDamage(World &world, double distance, float damageMultiplier,
                        DamageKind kind) override {
     (void)world;
@@ -115,6 +120,8 @@ public:
   void setEggTime(int ticks) noexcept { eggTime_ = ticks; }
   bool isChickenJockey() const noexcept { return isChickenJockey_; }
   void setChickenJockey(bool value) noexcept { isChickenJockey_ = value; }
+
+  float flapSpeed = 0.0f;
 
 protected:
   void registerGoals() override;

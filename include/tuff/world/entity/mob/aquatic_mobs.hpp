@@ -209,6 +209,9 @@ public:
   }
 
   void tick(World &world) override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::Events;
+  }
   void aiStep(World &world) override;
   void travel(World &world, Vec3 input) override;
   bool hurtServer(World &world, const DamageSource &source,
@@ -283,6 +286,9 @@ public:
 
   int getMaxHeadXRot() const override { return 180; }
   float getWalkTargetValue(World &world, Pos pos) const override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::Events;
+  }
   void aiStep(World &world) override;
   void travel(World &world, Vec3 input) override;
   bool hurtServer(World &world, const DamageSource &source,

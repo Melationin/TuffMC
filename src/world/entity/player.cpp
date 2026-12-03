@@ -575,6 +575,8 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   }
   setPos(pos);
   world.synchronizeEntityAfterMove(*this, prev);
+  const Vec3 clientDelta = pos - prev;
+  checkSupportingBlock(world, onGroundNow, clientDelta);
   if (isSprinting() && onGroundNow && horizDist > 0.0 && !creative &&
       !spectator && !flying) {
     foodData.addExhaustion(0.1f * static_cast<float>(horizDist));
@@ -607,6 +609,15 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   } else if (!isSleeping()) {
     setPose(Pose::Standing);
     refreshDimensions(world);
+  }
+  if (!isRemoved()) {
+    const MovementEmission emission = getMovementEmission();
+    if (emission.emitsAnything()) {
+      const Pos effectPos = getOnPosLegacy(world);
+      const BlockState effectState = world.getBlock(effectPos);
+      applyMovementEmissionAndPlaySound(world, emission, clientDelta, effectPos,
+                                        effectState);
+    }
   }
   applyEffectsFromBlocks(world, prev, pos);
   updateLocationEnchantments(world);

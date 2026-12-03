@@ -1148,7 +1148,15 @@ bool EnderDragon::checkWalls(World &world, const Aabb &bb) {
   return hitWall;
 }
 
+bool EnderDragon::isFlapping() const {
+  constexpr float kTwoPi = static_cast<float>(std::numbers::pi * 2.0);
+  const float flap = std::cos(flapTime * kTwoPi);
+  const float oldFlap = std::cos(oFlapTime * kTwoPi);
+  return oldFlap <= -0.3f && flap >= -0.3f;
+}
+
 void EnderDragon::aiStep(World &world) {
+  processFlappingMovement(world);
   if (!dragonFight_ && world.dragonFight() &&
       world.dragonFight()->dragonUuid() == uuid) {
     dragonFight_ = world.dragonFight();

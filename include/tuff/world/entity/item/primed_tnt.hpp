@@ -14,6 +14,9 @@ public:
   // 存档/托管恢复路径专用构造：直接传入保存的速度向量，因而不会消耗 `World::random` 的点燃随机扰动序列。
   PrimedTnt(World &world, Vec3 pos, Vec3 motion);
   void tick(World &world) override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::None;
+  }
   bool fireImmune() const override { return true; }
   bool isPickable() const override { return !isRemoved(); }
   bool canSerialize() const override { return true; }

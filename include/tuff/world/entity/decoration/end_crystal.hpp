@@ -12,6 +12,9 @@ public:
 
   EndCrystal(World &world, Vec3 pos);
   void tick(World &world) override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::None;
+  }
   bool isPickable() const override { return true; }
   bool hurt(World &world, DamageKind kind, float damage) override;
   bool hurtServer(World &world, const DamageSource &source,

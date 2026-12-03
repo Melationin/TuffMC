@@ -29,6 +29,9 @@ public:
   bool isItemEntity() const override { return true; }
   bool isPickable() const override { return true; }
   bool canSerialize() const override { return true; }
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::None;
+  }
   bool dampensVibrations() const override;
   double getBlockPosBelowOffset() const override { return 0.999999; }
   Pos getBlockPosBelowThatAffectsMyMovement(World &world) const override {

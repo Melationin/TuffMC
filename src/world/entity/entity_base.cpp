@@ -778,17 +778,102 @@ void Entity::move(World &world, MoverType moverType, Vec3 movement) {
     if (zCollision)
       deltaMovement.z = 0;
   }
+  const Pos effectPos = getOnPosLegacy(world);
+  const BlockState effectState = world.getBlock(effectPos);
   if (verticalCollision && movement.y != resolved.y) {
-    const Pos effectPos = getOnPosLegacy(world);
-    const BlockState effectState = world.getBlock(effectPos);
     effectState.block().updateEntityMovementAfterFallOn(world, *this);
+  }
+  if (!isRemoved()) {
+    const MovementEmission emission = getMovementEmission();
+    if (emission.emitsAnything() && !isPassenger()) {
+      applyMovementEmissionAndPlaySound(world, emission, resolved, effectPos,
+                                        effectState);
+    }
   }
   const float speedFactor = getBlockSpeedFactor(world);
   deltaMovement.x *= speedFactor;
   deltaMovement.z *= speedFactor;
-  // TODO(GameEvent): Step / Swim / Splash / Flap / ElytraGlide / InstrumentPlay /
-  // LightningStrike emitters remain deferred until step-distance sound hooks,
-  // water splash hooks, elytra/goat-horn item use, and lightning bolt entities exist.
+}
+
+bool Entity::isStateClimbable(const World &world,
+                              const BlockState &state) const {
+  return state.is(Blocks::POWDER_SNOW) ||
+         world.hasBlockTag(state, "minecraft:climbable").value_or(false);
+}
+
+bool Entity::vibrationAndSoundEffectsFromBlock(
+    World &world, Pos pos, const BlockState &blockState, bool shouldSound,
+    bool shouldVibrate, Vec3 clippedMovement) {
+  if (blockState.isAir())
+    return false;
+  const bool isClimbable = isStateClimbable(world, blockState);
+  if ((onGround || isClimbable ||
+       (isCrouching() && clippedMovement.y == 0.0) || isOnRails()) &&
+      !isSwimming()) {
+    if (shouldSound) {
+      // TODO(sound): walkingStepSound / playStepSound when entity step sounds are wired.
+      (void)pos;
+    }
+    if (shouldVibrate) {
+      world.gameEvent(GameEventId::Step, position,
+                      GameEventContext::of(this, blockState));
+    }
+    return true;
+  }
+  return false;
+}
+
+void Entity::processFlappingMovement(World &world) {
+  if (isFlapping()) {
+    onFlap(world);
+    if (getMovementEmission().emitsEvents()) {
+      world.gameEvent(GameEventId::Flap, position, GameEventContext::of(this));
+    }
+  }
+}
+
+void Entity::applyMovementEmissionAndPlaySound(World &world,
+                                               MovementEmission emission,
+                                               Vec3 clippedMovement,
+                                               Pos effectPos,
+                                               const BlockState &effectState) {
+  constexpr float kMoveDistScale = 0.6f;
+  const float movedDistance =
+      static_cast<float>(clippedMovement.length()) * kMoveDistScale;
+  const float horizontalMovedDistance =
+      static_cast<float>(clippedMovement.horizontalDistance()) *
+      kMoveDistScale;
+  const Pos supportingPos = getOnPos(world);
+  const BlockState supportingState = world.getBlock(supportingPos);
+  const bool climbing = isStateClimbable(world, supportingState);
+  moveDist += static_cast<double>(climbing ? movedDistance
+                                           : horizontalMovedDistance);
+  flyDist += static_cast<double>(movedDistance);
+  if (moveDist > static_cast<double>(nextStep) && !supportingState.isAir()) {
+    const bool onlyEffectStateEmissions = (supportingPos == effectPos);
+    bool producedSideEffects = vibrationAndSoundEffectsFromBlock(
+        world, effectPos, effectState, emission.emitsSounds(),
+        emission.emitsEvents() && onlyEffectStateEmissions, clippedMovement);
+    if (!onlyEffectStateEmissions) {
+      producedSideEffects |= vibrationAndSoundEffectsFromBlock(
+          world, supportingPos, supportingState, false, emission.emitsEvents(),
+          clippedMovement);
+    }
+    if (producedSideEffects) {
+      nextStep = computeNextStep();
+    } else if (isInWater()) {
+      nextStep = computeNextStep();
+      if (emission.emitsSounds()) {
+        // TODO(sound): waterSwimSound when entity swim sounds are wired.
+      }
+      if (emission.emitsEvents()) {
+        world.gameEvent(GameEventId::Swim, position,
+                        GameEventContext::of(this));
+      }
+    }
+  } else if (supportingState.isAir()) {
+    processFlappingMovement(world);
+  }
 }
 void Entity::moveTowardsClosestSpace(World &world, double x, double y,
                                      double z) {
@@ -982,6 +1067,10 @@ bool Entity::updateFluidHeightAndDoFluidPushing(World &world, bool lava) {
   fluidInteraction_.applyCurrentTo(lava, *this, scale);
   return fluidInteraction_.isInFluid(lava);
 }
+void Entity::doWaterSplashEffect(World &world) {
+  // TODO(sound): swim splash sound & bubble/splash particles when entity splash FX are wired.
+  world.gameEvent(GameEventId::Splash, position, GameEventContext::of(this));
+}
 bool Entity::updateFluidInteraction(World &world) {
   const bool ignoreCurrent = isPassenger();
   fluidInteraction_.update(world, *this, ignoreCurrent);
@@ -989,6 +1078,9 @@ bool Entity::updateFluidInteraction(World &world) {
   const bool inLava = fluidInteraction_.isInFluid(true);
   if (inWater) {
     fallDistance = 0.0;
+    if (!wasTouchingWater && !firstTick_) {
+      doWaterSplashEffect(world);
+    }
     wasTouchingWater = true;
     clearFire();
   } else {

@@ -45,6 +45,9 @@ public:
   double getFluidJumpThreshold() const override { return eyeHeight(); }
 
   void tick(World &world) override;
+  MovementEmission getMovementEmission() const override {
+    return MovementEmission::Events;
+  }
   void customServerAiStep(World &world) override;
 
 protected:

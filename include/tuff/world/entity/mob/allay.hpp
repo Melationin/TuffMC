@@ -74,6 +74,7 @@ public:
   bool interact(World &world, ServerPlayer &player) override;
   void die(World &world, const DamageSource &source) override;
   void aiStep(World &world) override;
+  bool isFlapping() const override { return !onGround; }
   void tick(World &world) override;
   void customServerAiStep(World &world) override;
   void travel(World &world, Vec3 input) override;

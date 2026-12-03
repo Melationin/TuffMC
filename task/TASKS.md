@@ -612,3 +612,21 @@
   - `cmake --build build --parallel 8`：0 错误、改动文件 0 新增告警；`tuff_core` 防火墙干净。
   - `ctest --test-dir build --output-on-failure -j8`：**114/114 全部通过**（含新增 `vanilla_parity_stage_a` / `b` / `c` / `d` 四套回归测试）。
 - 明确没做：审查报告第 4 节标记为「尚需运行验证的候选（C2–C6）」按审查口径未直接修改；未运行真实 26.1 JVM 服务端逐刻差分。
+
+---
+
+### 2026-12-03 — 实体同步数据（43/43）、`EntityEvent` 广播表与发包点对齐、及 7 项实体 `GameEvent`（`entities.core.synched_data_and_events`）
+
+- 范围（对照 26.1 Java 源码 `EntityEvent.java`、`EntityDataSerializers.java`、`ServerLevel.java`、`ServerPlayer.java`、`PlayerList.java`、`MinecraftServer.java`、`LivingEntity.java`、`Entity.java`）：
+  1. **阶段 1 — `EntityEvent` 命名表、发包点对齐与 43/43 `EntityDataSerializer`（提交 `a848f7d`）**：
+     - 新增 `include/tuff/world/entity/entity_event.hpp`，收录 26.1 `EntityEvent.java` 全量 61 项字节事件常量 + `ArrowTippedParticles = 0`、`EntityEventScope`、`entityEventForEquipmentBreak`、`permissionLevelEntityEvent`，全仓清除原始数字调用。
+     - 对齐原版 3 类发包路由范围：`TrackingAndSelf`（`ServerLevel:1185`）、`TrackingOnly`（`SwapHands = 55`，`LivingEntity:2931`）、`SelfOnly`（`UseItemComplete = 9`、`ReducedDebugInfo/FullDebugInfo = 22/23` + `reduced_debug_info` 规则、`PermissionLevelAll..Owners = 24..28`）。
+     - 补齐缺失原版发包点（`LivingEntity` 溺水 67 / 烟雾 60 / 传送 46 / 装备损坏 47..52/65/68、`Mob::spawnAnim`/蠹虫 20、`ArmorStand` 32、`Wolf` 8/56、`IronGolem` 11/34、`Villager` 42、`Witch` 15、`Snowball`/`ThrownEgg` 3、`Arrow` 0、`MinecartTNT` 10、`HoneyBlock` 53/54，及 `wave2_animals.hpp/.cpp` 中 `Dolphin`/`Fox`/`Parrot`/`Goat`/`Armadillo`）。
+     - 补齐 `EntityDataSerializer` 全量 43/43 线协议编码（含 `Particle` ID 16、`Particles` ID 17、修正 `dragon_breath` 粒子 ID `15 → 8`，接线 `LivingEntity` `DATA_EFFECT_PARTICLES` ID 10 与 `DATA_EFFECT_AMBIENCE_ID` ID 11）。
+  2. **阶段 2 — 全部 7 项实体 `GameEvent` 发包接线与文档同步（本提交）**：
+     - 在 `entity.hpp` / `entity_base.cpp` / `player.cpp` 及各实体子类补齐 26.1 `Entity::MovementEmission`、`applyMovementEmissionAndPlaySound`、`doWaterSplashEffect`、`isFlapping`/`onFlap`、`computeNextStep`，接线 `Step`（含潜行与羊毛/地毯 `#minecraft:dampens_vibrations` 减震）、`Swim`、`Splash`、`Flap`，并联合既有 `ElytraGlide`/`InstrumentPlay`/`LightningStrike` 端到端验证 `SculkSensor` 频率（1/1/2/1/4/3/14）；移除 `entity_base.cpp:789` 的 7 项 `TODO(GameEvent)`。
+     - 更新 `docs/progress-tree.json`（`entities.core.synched_data_and_events` → `done`，`entities.core` 3/3 全部转绿，全仓完成节点 93 → **94 / 110**）、`docs/entities.md` 与 `docs/compatibility.md`。
+- 构建与验证：
+  - `cmake --build build --parallel 8`：0 错误、改动文件 0 新增告警；`tuff_core` 防火墙干净。
+  - `ctest --test-dir build --output-on-failure -j8`：**116/116 全部通过**（含新增 `entity_event_and_synched_data_stage1` 与 `entity_game_events`）。
+- 明确没做：未运行真实 26.1 JVM 服务端逐刻差分。
