@@ -375,17 +375,32 @@ int Entity::dimensionChangingDelay() const {
 bool Entity::canUsePortal(bool allowVehicles) const {
   return (allowVehicles || !isPassenger()) && isAlive();
 }
+// 26.1 Entity.java:3138-3148: prevent End->Overworld vehicle transfer while a player rider has not seenCredits.
+bool Entity::canTeleport(const World &from, const World &to) const {
+  if (from.dimensionId() == "minecraft:the_end" &&
+      to.dimensionId() == "minecraft:overworld") {
+    for (const auto &passenger : getPassengers()) {
+      if (passenger && passenger->isPlayer()) {
+        const auto *sp = static_cast<const ServerPlayer *>(passenger.get());
+        if (!sp->seenCredits)
+          return false;
+      }
+    }
+  }
+  return true;
+}
 void Entity::processPortalCooldown() {
   if (portalCooldown > 0)
     --portalCooldown;
 }
-void Entity::setAsInsidePortal(Pos pos) {
+void Entity::setAsInsidePortal(Pos pos, PortalKind kind) {
   if (isOnPortalCooldown()) {
     setPortalCooldown();
     return;
   }
-  if (!portalProcess_.active) {
+  if (!portalProcess_.active || portalProcess_.kind != kind) {
     portalProcess_.active = true;
+    portalProcess_.kind = kind;
     portalProcess_.entryPosition = pos;
     portalProcess_.portalTime = 0;
     portalProcess_.insidePortalThisTick = true;
@@ -406,11 +421,16 @@ void Entity::handlePortal(World &world) {
     portalProcess_.insidePortalThisTick = false;
     // 26.1 PortalProcessor.processPortalTeleportation:
     // allowedToTeleport && this.portalTime++ >= this.portal.getPortalTransitionTime(serverLevel, entity)
-    ready = allowed && portalProcess_.portalTime++ >= portalTransitionTime(world);
+    const int transitionTime =
+        portalProcess_.kind == PortalKind::NetherPortal
+            ? portalTransitionTime(world)
+            : 0;
+    ready = allowed && portalProcess_.portalTime++ >= transitionTime;
   }
   if (ready) {
     setPortalCooldown();
-    world.queuePortalTransfer(*this, portalProcess_.entryPosition);
+    world.queuePortalTransfer(*this, portalProcess_.entryPosition,
+                              portalProcess_.kind);
   } else if (!portalProcess_.insidePortalThisTick &&
              portalProcess_.portalTime <= 0) {
     portalProcess_ = {};

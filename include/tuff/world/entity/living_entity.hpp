@@ -413,5 +413,7 @@ protected:
 std::optional<Vec3> findBedStandUpPosition(const EntityType &type, World &world,
                                            Pos pos, Direction forward,
                                            float yaw);
+std::optional<Vec3> findRespawnAnchorStandUpPosition(const EntityType &type,
+                                                     World &world, Pos pos);
 
 } // namespace tuff

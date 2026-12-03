@@ -166,9 +166,11 @@ public:
       Pos origin, PortalAxis portalAxis,
       const WorldBorderBounds &border = {});
 
-private:
+  // 同步加载（可选生成）目标中心周围 blockRadius 范围内的缺失区块。
   void ensureAreaLoaded(Pos center, int blockRadius, bool allowGenerate,
                         const WorldBorderBounds &border = {}) const;
+
+private:
   bool isChunkColumnLoaded(int x, int z) const noexcept;
   bool canPortalReplaceBlock(Pos pos) const;
   bool canHostFrame(Pos origin, Direction direction, int offset) const;
@@ -178,7 +180,7 @@ private:
   WorldChunkManager *chunkManager_ = nullptr;
 };
 
-// 跨维下界传送门迁移的纯计算结果，将落点计算与实际的跨世界实体迁移解耦。
+// 跨维/折跃传送门迁移的纯计算结果，将落点计算与实际的实体迁移解耦。
 struct PortalTransitionResult {
   std::string targetDimensionId;
   Vec3 position{};
@@ -186,11 +188,15 @@ struct PortalTransitionResult {
   float yawDelta = 0.0f;
   Pos exitPortalPos{};
   bool createdPortal = false;
+  std::optional<float> absoluteYaw;
+  std::optional<float> absolutePitch;
+  bool showEndCredits = false;
 };
 
 // 在线玩家跨维度传送的会话层接管请求：
 // 当实体为受网络 Session 托管的 ServerPlayer 时，由服务端/会话层回调负责通过
-// Session::switchDimension 迁移玩家、切换 WorldChunkManager 视图票并保留 playerId；
+// Session::switchDimension（跨维）或 Session::teleportPlayer（同维折跃）迁移玩家、
+// 切换 WorldChunkManager 视图票并保留 playerId；
 // 返回 true 表示钩子已接管并完成该玩家实体的迁移，返回 false 则回退到离线实体迁移。
 struct PlayerPortalTransferRequest {
   World &sourceWorld;
@@ -204,12 +210,23 @@ struct PlayerPortalTransferRequest {
 using PlayerPortalTransferHandler =
     std::function<bool(const PlayerPortalTransferRequest &)>;
 
-// 判断世界是否为支持下界传送门往返的维度（目前为主世界或下界）。
+// 判断世界是否为支持火种点亮下界传送门的维度（主世界或下界，对应 26.1 BaseFireBlock.inPortalDimension）。
 bool isInPortalDimension(const World &world) noexcept;
 
+// 26.1 EndPlatformFeature.createEndPlatform：在 origin（默认 (100, 49, 0)）生成 5x5 黑曜石平台
+// （y = origin.y - 1 放黑曜石，y = origin.y..origin.y+2 清空为空气，dropResources=true 时先破坏掉落）。
+void createEndPlatform(World &world, Pos origin, bool dropResources = true);
+
+// 26.1 TheEndGatewayBlockEntity.getPortalPosition：计算末地折跃门出口坐标；
+// 若在 minecraft:the_end 中 exitPortal 尚未绑定，则自动搜索外岛安全落点或生成小末地岛与回程折跃门。
+std::optional<Vec3> getEndGatewayPortalPosition(
+    World &world, Pos gatewayPos, WorldChunkManager *chunkManager = nullptr,
+    const WorldBorderBounds &border = {});
+
 // 解析实体经由下界传送门跨维度的目标状态（含按传送门轴差旋转后的退出速度）。
+// 按 26.1 NetherPortalBlock.getPortalDestination：任何非下界维度（主世界/末地/自定义维度）均前往
+// minecraft:the_nether（按 coordinateScale 缩放），minecraft:the_nether 返回 minecraft:overworld。
 // 以下情况返回 std::nullopt：
-// - sourceWorld 不是主世界或下界（// TODO: 支持自定义维度与末地维度）
 // - 目标维度缺失或未注册
 // - 目标传送门区域未生成或未加载（此时不会新建传送门，也不会传送实体）
 std::optional<PortalTransitionResult> computeNetherPortalTransition(
@@ -219,9 +236,35 @@ std::optional<PortalTransitionResult> computeNetherPortalTransition(
     const std::function<WorldChunkManager *(std::string_view)>
         &findChunkManager = {});
 
-// 执行实体（及其整棵骑乘树）向目标维度的跨维传送；若提供了 targetChunkManager，会在出口处放置
-// TicketType::Portal（半径 3）的加载票。
-// 当目标世界或出口传送门区域不可用/未生成时返回 false，并保持源世界中的实体原封不动。
+// 解析实体经由末地传送门（minecraft:end_portal）的目标状态：
+// 非末地维度 -> minecraft:the_end（生成 5x5 黑曜石平台，落点 (100.5, 49/50, 0.5)，yaw=90°）；
+// minecraft:the_end -> 玩家重生点或主世界出生点。
+std::optional<PortalTransitionResult> computeEndPortalTransition(
+    World &sourceWorld, const Entity &entity, Pos portalEntryPos,
+    const std::function<World *(std::string_view)> &findWorld,
+    const WorldBorderBounds &targetBorder = {},
+    const std::function<WorldChunkManager *(std::string_view)>
+        &findChunkManager = {});
+
+// 解析实体经由末地折跃门（minecraft:end_gateway）的同维度传送目标状态。
+std::optional<PortalTransitionResult> computeEndGatewayTransition(
+    World &sourceWorld, const Entity &entity, Pos portalEntryPos,
+    const WorldBorderBounds &targetBorder = {},
+    const std::function<WorldChunkManager *(std::string_view)>
+        &findChunkManager = {});
+
+// 根据传送门类型（NetherPortal / EndPortal / EndGateway）分派对应目的地的纯计算。
+std::optional<PortalTransitionResult> computePortalTransition(
+    World &sourceWorld, const Entity &entity, Pos portalEntryPos,
+    PortalKind kind,
+    const std::function<World *(std::string_view)> &findWorld,
+    const WorldBorderBounds &targetBorder = {},
+    const std::function<WorldChunkManager *(std::string_view)>
+        &findChunkManager = {});
+
+// 执行实体（及其整棵骑乘树）向目标维度的跨维传送或同维度折跃；若提供了 targetChunkManager，
+// 会在出口处放置 TicketType::Portal（半径 3）的加载票。
+// 当目标世界或出口区域不可用/未生成时返回 false，并保持源世界中的实体原封不动。
 bool teleportEntityThroughPortal(
     World &sourceWorld, const std::shared_ptr<Entity> &entity,
     Pos portalEntryPos,
@@ -229,7 +272,8 @@ bool teleportEntityThroughPortal(
     const std::function<WorldChunkManager *(std::string_view)>
         &findChunkManager = {},
     const WorldBorderBounds &targetBorder = {},
-    const PlayerPortalTransferHandler &playerTransferHandler = {});
+    const PlayerPortalTransferHandler &playerTransferHandler = {},
+    PortalKind kind = PortalKind::NetherPortal);
 
 // 批量处理所有世界里待执行的跨维传送请求，避免在实体 tick 遍历期间直接修改跨世界实体列表。
 std::size_t processPendingPortalTransfers(

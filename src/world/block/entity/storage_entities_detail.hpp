@@ -33,6 +33,7 @@ std::shared_ptr<BlockEntity> createCopperGolemStatue(Pos pos,
                                                      const BlockState &state);
 std::shared_ptr<BlockEntity> createBell(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createEnderChest(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createEndGateway(Pos pos, const BlockState &state);
 
 // `BlockEntityTypeDesc::SaveAdditionalFn` / `LoadAdditionalFn`
 void signSave(const BlockEntity &be, nbt::Tag &out);
@@ -65,6 +66,8 @@ void bellSave(const BlockEntity &be, nbt::Tag &out);
 void bellLoad(BlockEntity &be, const nbt::Tag &in);
 void enderChestSave(const BlockEntity &be, nbt::Tag &out);
 void enderChestLoad(BlockEntity &be, const nbt::Tag &in);
+void endGatewaySave(const BlockEntity &be, nbt::Tag &out);
+void endGatewayLoad(BlockEntity &be, const nbt::Tag &in);
 
 // `BlockEntityTypeDesc::PreRemoveSideEffectsFn`
 void signPreRemove(World &world, Pos pos, const BlockState &state,
@@ -116,6 +119,9 @@ void jukeboxTickServer(World &world, Pos pos, const BlockState &state,
 // `BlockEntityTypeDesc::TickServerFn`（钟：推进摇铃计时）
 void bellTickServer(World &world, Pos pos, const BlockState &state,
                     BlockEntity &be);
+// `BlockEntityTypeDesc::TickServerFn`（末地折跃门：推进 age 与传送冷却）
+void endGatewayTickServer(World &world, Pos pos, const BlockState &state,
+                          BlockEntity &be);
 
 // `BlockEntityTypeDesc::TriggerEventFn`
 bool decoratedPotTriggerEvent(World &world, Pos pos, const BlockState &state,
@@ -123,6 +129,8 @@ bool decoratedPotTriggerEvent(World &world, Pos pos, const BlockState &state,
 bool bellTriggerEvent(World &world, Pos pos, const BlockState &state,
                       BlockEntity &be, int type, int data);
 bool enderChestTriggerEvent(World &world, Pos pos, const BlockState &state,
+                            BlockEntity &be, int type, int data);
+bool endGatewayTriggerEvent(World &world, Pos pos, const BlockState &state,
                             BlockEntity &be, int type, int data);
 
 } // namespace tuff::storage_detail

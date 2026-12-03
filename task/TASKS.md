@@ -630,3 +630,18 @@
   - `cmake --build build --parallel 8`：0 错误、改动文件 0 新增告警；`tuff_core` 防火墙干净。
   - `ctest --test-dir build --output-on-failure -j8`：**116/116 全部通过**（含新增 `entity_event_and_synched_data_stage1` 与 `entity_game_events`）。
 - 明确没做：未运行真实 26.1 JVM 服务端逐刻差分。
+
+---
+
+### 2026-12-03 — 末地传送门、末地折跃门、自定义维度传送与 `PortalForcer::ensureAreaLoaded` 测试（`mechanics.dimensions_and_portals` 全绿）
+
+- 范围（对照 26.1 Java 源码 `EndPortalBlock.java`、`EndGatewayBlock.java`、`TheEndGatewayBlockEntity.java`、`EndPlatformFeature.java`、`NetherPortalBlock.java`、`PortalProcessor.java`、`ServerLevel.java`、`ServerPlayer.java`）：
+  1. **分类型传送门处理（`PortalKind::{NetherPortal, EndPortal, EndGateway}`）**：在 `engine_types.hpp`、`entity.hpp/.cpp`、`world.hpp/.cpp`、`entity_behaviours.cpp` 与 `portal.hpp/.cpp` 区分三类传送门等待时延（下界传送门保留原规则，末地传送门与末地折跃门 0 刻即时传送）。
+  2. **末地传送门与黑曜石平台**：实现 `EndPlatformFeature::createEndPlatform`（`(100, 49, 0)` 5×5 黑曜石平台 + 上方 3 层空气，冷区块调用 `WorldChunkManager::ensureChunksLoadedSync`）；非末地 → 末地传送至 `(100.5, 49.0, 0.5)`（玩家）/ `(100.5, 50.0, 0.5)`（非玩家）、朝向 90°；末地 → 主世界返回玩家重生点或世界出生点并处理 `seenCredits`/`wonGame` 与 `WIN_GAME` 事件。
+  3. **末地折跃门（`EndGatewayBlockEntity`）**：升级为完整服务端逻辑（`age`、`teleportCooldown`、`exitPortal`、`exactTeleport`、`Age`/`exit_portal`/`ExactTeleport` NBT 往返、`tickServer`、`triggerEvent(1, 0)` 冷却 40 刻、外岛出口探索、同维传送 `Session::teleportPlayer`）；骨架方块实体由 16 项降至 15 项。
+  4. **自定义维度传送与 `ensureAreaLoaded` 测试**：`computeNetherPortalTransition` 支持任意非下界维度（含自定义维度）按 `coordinateScale` 传送至 `minecraft:the_nether` 及 `minecraft:the_nether → minecraft:overworld`；在 `tests/portal_tests.cpp` 新增 `testPortalForcerEnsureAreaLoaded` 并新增 `tests/end_portal_and_gateway_tests.cpp`。
+  5. **进度树与文档同步**：更新 `docs/progress-tree.json`（`end_portals_and_gateways` 与 `portal_ensure_area_loaded` 均转 `done`，`mechanics.dimensions_and_portals` 4/4 全绿，全仓完成节点 94 → **96 / 110**）、`docs/compatibility.md` 与 `README.md`。
+- 构建与验证：
+  - `cmake --build build --parallel 8`：0 错误、改动文件 0 新增告警；`tuff_core` 防火墙干净。
+  - `ctest --test-dir build --output-on-failure -j8`：**117/117 全部通过**（含 `end_portal_and_gateway` 与 `portal`）。
+- 明确没做：未运行真实 26.1 JVM 服务端差分。

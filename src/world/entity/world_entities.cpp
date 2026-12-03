@@ -149,9 +149,10 @@ bool World::detachEntityForDimensionTransfer(
   entity->removalObserved_ = false;
   return true;
 }
-void World::queuePortalTransfer(const Entity &entity, Pos entryPos) {
+void World::queuePortalTransfer(const Entity &entity, Pos entryPos,
+                                PortalKind kind) {
   if (entity.id > 0)
-    pendingPortalTransferIds_.emplace_back(entity.id, entryPos);
+    pendingPortalTransferIds_.push_back({entity.id, entryPos, kind});
 }
 std::vector<World::PendingPortalTransfer> World::takePendingPortalTransfers() {
   std::vector<PendingPortalTransfer> out;
@@ -160,10 +161,10 @@ std::vector<World::PendingPortalTransfer> World::takePendingPortalTransfers() {
   auto queued = std::move(pendingPortalTransferIds_);
   pendingPortalTransferIds_.clear();
   out.reserve(queued.size());
-  for (const auto &[entityId, entryPos] : queued) {
+  for (const auto &entry : queued) {
     for (const auto &entity : entities) {
-      if (entity && entity->id == entityId && !entity->isRemoved()) {
-        out.push_back({entity, entryPos});
+      if (entity && entity->id == entry.entityId && !entity->isRemoved()) {
+        out.push_back({entity, entry.entryPos, entry.kind});
         break;
       }
     }

@@ -454,8 +454,10 @@ public:
   struct PendingPortalTransfer {
     std::shared_ptr<Entity> entity;
     Pos portalEntryPos{};
+    PortalKind kind = PortalKind::NetherPortal;
   };
-  void queuePortalTransfer(const Entity &entity, Pos entryPos);
+  void queuePortalTransfer(const Entity &entity, Pos entryPos,
+                           PortalKind kind = PortalKind::NetherPortal);
   std::vector<PendingPortalTransfer> takePendingPortalTransfers();
   // === S-0：玩家视图与候选刷怪区块枚举 ===
   // 对应 `ServerLevel.players()`：世界里全部服务端玩家实体（含旁观者）。
@@ -990,7 +992,12 @@ private:
   void registerTickCleanupTasks();
   void registerLightCleanupTask();
   void unregisterLightCleanupTask();
-  std::vector<std::pair<int, Pos>> pendingPortalTransferIds_;
+  struct PendingPortalTransferId {
+    int entityId = 0;
+    Pos entryPos{};
+    PortalKind kind = PortalKind::NetherPortal;
+  };
+  std::vector<PendingPortalTransferId> pendingPortalTransferIds_;
   std::unique_ptr<PoiStorage> poiStorage_;
   const LightOpticalTable *lightOptical_ = nullptr;
 

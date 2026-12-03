@@ -947,6 +947,28 @@ std::optional<Vec3> findBedStandUpPosition(const EntityType &type, World &world,
   return findStandUpPositionAtOffsets(type, world, pos, allOffsets, false);
 }
 
+// 26.1 RespawnAnchorBlock.findStandUpPosition(EntityType, CollisionGetter, BlockPos)
+std::optional<Vec3> findRespawnAnchorStandUpPosition(const EntityType &type,
+                                                     World &world, Pos pos) {
+  static constexpr std::array<Pos, 25> kOffsets{{
+      {0, 0, -1},  {-1, 0, 0},  {0, 0, 1},   {1, 0, 0},   {-1, 0, -1},
+      {1, 0, -1},  {-1, 0, 1},  {1, 0, 1},   {0, -1, -1}, {-1, -1, 0},
+      {0, -1, 1},  {1, -1, 0},  {-1, -1, -1},{1, -1, -1}, {-1, -1, 1},
+      {1, -1, 1},  {0, 1, -1},  {-1, 1, 0},  {0, 1, 1},   {1, 1, 0},
+      {-1, 1, -1}, {1, 1, -1},  {-1, 1, 1},  {1, 1, 1},   {0, 1, 0},
+  }};
+  for (bool checkDangerous : {true, false}) {
+    for (const Pos &off : kOffsets) {
+      const Pos candidate{pos.x + off.x, pos.y + off.y, pos.z + off.z};
+      if (auto found =
+              findSafeDismountLocation(type, world, candidate, checkDangerous)) {
+        return found;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 void LivingEntity::setPosToBed(Pos bedPos) {
   setPos(static_cast<double>(bedPos.x) + 0.5,
          static_cast<double>(bedPos.y) + 0.6875,

@@ -1751,11 +1751,12 @@ void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
   yaw_ = yaw;
   pitch_ = pitch;
   if (playerEntity_) {
-    playerEntity_->position = pos;
     playerEntity_->yaw = yaw;
     playerEntity_->pitch = pitch;
-    playerEntity_->yHeadRot = yaw;
-    playerEntity_->oldPosition = pos;
+    playerEntity_->setYHeadRot(yaw);
+    playerEntity_->yHeadRotO = yaw;
+    playerEntity_->setPos(pos);
+    playerEntity_->setOldPosAndRot();
   }
   if (phase_ != Phase::Play)
     return;

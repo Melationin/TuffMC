@@ -531,9 +531,44 @@ struct EnderChestBlockEntity final : BlockEntity {
   bool lidShouldBeOpen = false;
 };
 
+// ---------------------------------------------------------------------------
+// 16. EndGatewayBlockEntity（`TheEndGatewayBlockEntity.java`）
+// 持久化 Age / exit_portal / ExactTeleport，并在服务端刻内推进 age 与 teleportCooldown。
+// ---------------------------------------------------------------------------
+struct EndGatewayBlockEntity final : BlockEntity {
+  static constexpr std::int64_t kSpawnTime = 200;
+  static constexpr int kCooldownTime = 40;
+  static constexpr std::int64_t kAttentionInterval = 2400;
+  static constexpr int kEventCooldown = 1;
+  static constexpr int kGatewayHeightAboveSurface = 10;
+
+  EndGatewayBlockEntity() : BlockEntity(BlockEntityType::EndGateway) {}
+  explicit EndGatewayBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::EndGateway, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::EndGateway;
+  }
+
+  std::int64_t age = 0;
+  int teleportCooldown = 0;
+  std::optional<Pos> exitPortal;
+  bool exactTeleport = false;
+
+  bool isSpawning() const noexcept { return age < kSpawnTime; }
+  bool isCoolingDown() const noexcept { return teleportCooldown > 0; }
+  void setExitPosition(Pos exactPosition, bool exact) noexcept {
+    exactTeleport = exact;
+    exitPortal = exactPosition;
+  }
+  static void triggerCooldown(World &world, Pos pos, const BlockState &state,
+                              EndGatewayBlockEntity &gateway);
+};
+
 static_assert(!std::is_polymorphic_v<CopperGolemStatueBlockEntity>);
 static_assert(!std::is_polymorphic_v<BellBlockEntity>);
 static_assert(!std::is_polymorphic_v<EnderChestBlockEntity>);
+static_assert(!std::is_polymorphic_v<EndGatewayBlockEntity>);
 
 // 世界侧强类型访问器（对应原版 `level.getBlockEntity(pos) instanceof X`）。
 std::shared_ptr<SignBlockEntity> signEntityAt(const World &world, Pos pos);
@@ -552,6 +587,8 @@ std::shared_ptr<BrushableBlockEntity> brushableEntityAt(const World &world,
                                                        Pos pos);
 std::shared_ptr<BellBlockEntity> bellEntityAt(const World &world, Pos pos);
 std::shared_ptr<EnderChestBlockEntity> enderChestEntityAt(const World &world,
+                                                          Pos pos);
+std::shared_ptr<EndGatewayBlockEntity> endGatewayEntityAt(const World &world,
                                                           Pos pos);
 
 // 敲响钟（对应 `BellBlock.attemptToRing`）。

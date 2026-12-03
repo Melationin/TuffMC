@@ -38,6 +38,7 @@ namespace tuff {
 // 六向方位枚举：严格保持与 `Facing` 相同的 `Down..East` 顺序，使 `directionOf()`
 // 可直接重解释属性位域值而不经过字符串解析。
 enum class Direction { Down, Up, North, South, West, East };
+enum class PortalKind : std::uint8_t { NetherPortal = 0, EndPortal = 1, EndGateway = 2 };
 Direction opposite(Direction d);
 enum class Rotation { None, Clockwise90, Clockwise180, Counterclockwise90 };
 // 对应 `RotatedPillarBlock.rotatePillar`；传入状态必须拥有 `axis` 属性。

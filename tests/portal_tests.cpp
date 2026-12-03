@@ -1184,7 +1184,7 @@ void testPlayerPortalTransitionDelayAndDecay() {
     assert(nether.entities[0].get() == creative.get());
   }
 
-  // 4. Vehicle carrying ServerPlayer inherits ServerPlayer's dimensionChangingDelay (10).
+    // 4. Vehicle carrying ServerPlayer inherits ServerPlayer's dimensionChangingDelay (10).
   {
     ServerWorldSet worlds = makeTwoDimWorlds(80, 0);
     World &ow = *worlds.levels()[0]->world;
@@ -1209,6 +1209,141 @@ void testPlayerPortalTransitionDelayAndDecay() {
   }
 }
 
+void testPortalForcerEnsureAreaLoaded() {
+  // 1. Direct PortalForcer::ensureAreaLoaded: loads only chunks within radius
+  // and WorldBorderBounds (including negative chunk coordinates), without
+  // generating missing chunks when allowGenerate=false.
+  {
+    PortalTestTempDir tmp("ensure-area-direct");
+    const std::filesystem::path netherRegionDir =
+        tmp.path / "dimensions" / "minecraft" / "the_nether" / "region";
+    std::filesystem::create_directories(netherRegionDir);
+
+    // Seed chunks (-2,-2)..(2,2) on disk with an existing Nether portal at (-8, 70, -8).
+    for (int cx = -2; cx <= 2; ++cx) {
+      for (int cz = -2; cz <= 2; ++cz) {
+        const auto wr =
+            region::writeChunkNbt(netherRegionDir, cx, cz, makeFullAirChunkNbt({cx, cz}));
+        assert(wr.wrote);
+      }
+    }
+    {
+      World seedWorld(0, 256);
+      seedWorld.setDimension(netherDimensionType(), "minecraft:the_nether");
+      WorldChunkManager seedMgr(seedWorld, netherRegionDir, 3, 10);
+      for (int cx = -2; cx <= 2; ++cx)
+        for (int cz = -2; cz <= 2; ++cz)
+          seedMgr.setForced({cx, cz}, true);
+      for (int iter = 0; iter < 500; ++iter) {
+        seedMgr.pump();
+        if (seedWorld.chunkMap().worldChunkCount() == 25)
+          break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      assert(seedWorld.chunkMap().worldChunkCount() == 25);
+      buildFloor(seedWorld, -10, -5, 69, -10, -5, Blocks::NETHERRACK.defaultState());
+      buildObsidianFrame(seedWorld, {-7, 70, -8}, PortalAxis::X, 2, 3, true);
+      assert(seedWorld.setBlock({-7, 70, -8}, Blocks::FIRE.defaultState(), 3));
+      const ChunkShutdownResult shutdown = seedMgr.close();
+      assert(shutdown.complete);
+    }
+
+    World targetWorld(0, 256);
+    targetWorld.setDimension(netherDimensionType(), "minecraft:the_nether");
+    auto flatGen = std::make_shared<FlatNetherTestGenerator>();
+    WorldChunkManager mgr(targetWorld, netherRegionDir, 3, 10,
+                          EntityChunkDataProbe{},
+                          std::shared_ptr<RawEntityStore>{}, flatGen);
+    mgr.setGenerationThreads(2);
+    assert(targetWorld.chunkMap().worldChunkCount() == 0);
+
+    PortalForcer forcer(targetWorld, &mgr);
+    // Clamp border at maxX=0.0, maxZ=0.0 so only negative chunks (-1,-1) load.
+    WorldBorderBounds negOnlyBorder{-32.0, 0.0, -32.0, 0.0};
+    forcer.ensureAreaLoaded(Pos{-1, 70, -1}, 16, /*allowGenerate=*/false,
+                            negOnlyBorder);
+    assert(targetWorld.isChunkLoaded(-1, -1));
+    assert(targetWorld.isChunkLoaded(-2, -2));
+    assert(!targetWorld.isChunkLoaded(0, 0));
+    assert(!targetWorld.isChunkLoaded(1, 1));
+
+    // Unseeded chunk (5, 5) must NOT be generated when allowGenerate=false.
+    forcer.ensureAreaLoaded(Pos{85, 70, 85}, 8, /*allowGenerate=*/false);
+    assert(!targetWorld.isChunkLoaded(5, 5));
+
+    // With allowGenerate=true, unseeded chunk (5, 5) IS generated synchronously.
+    forcer.ensureAreaLoaded(Pos{85, 70, 85}, 8, /*allowGenerate=*/true);
+    assert(targetWorld.isChunkLoaded(5, 5));
+    assert(targetWorld.getBlock({85, 69, 85}).is(Blocks::NETHERRACK));
+
+    // findClosestPortalPosition on cold chunks finds the persisted portal at (-8, 70, -8).
+    auto found = forcer.findClosestPortalPosition(Pos{-5, 70, -5}, true);
+    assert(found.has_value());
+    assert(targetWorld.getBlock(*found).is(Blocks::NETHER_PORTAL));
+
+    // createPortal on cold unseeded region (10, 10) calls ensureAreaLoaded(allowGenerate=true)
+    // and builds a full Nether portal synchronously.
+    assert(!targetWorld.isChunkLoaded(10, 10));
+    auto created = forcer.createPortal(Pos{165, 70, 165}, PortalAxis::X);
+    assert(created.has_value());
+    assert(targetWorld.isChunkLoaded(10, 10));
+    assert(targetWorld.getBlock(created->minCorner).is(Blocks::NETHER_PORTAL));
+
+    const ChunkShutdownResult shutdown = mgr.close();
+    assert(shutdown.complete);
+  }
+
+  // 2. End-to-end teleportEntityThroughPortal with cold generator-backed targetWorld
+  // triggers PortalForcer::ensureAreaLoaded and completes transfer in one call.
+  {
+    PortalTestTempDir tmp("ensure-area-tp");
+    const std::filesystem::path netherRegionDir =
+        tmp.path / "dimensions" / "minecraft" / "the_nether" / "region";
+    std::filesystem::create_directories(netherRegionDir);
+
+    World ow;
+    ow.setDimension(overworldDimensionType(), "minecraft:overworld");
+    ow.loadChunk(5, 5);
+    buildFloor(ow, 83, 88, 69, 83, 88, Blocks::OBSIDIAN.defaultState());
+    buildObsidianFrame(ow, {86, 70, 85}, PortalAxis::X, 2, 3, true);
+    assert(ow.setBlock({86, 70, 85}, Blocks::FIRE.defaultState(), 3));
+
+    World nether(0, 256);
+    nether.setDimension(netherDimensionType(), "minecraft:the_nether");
+    auto flatGen = std::make_shared<FlatNetherTestGenerator>();
+    WorldChunkManager netherMgr(nether, netherRegionDir, 3, 10,
+                                EntityChunkDataProbe{},
+                                std::shared_ptr<RawEntityStore>{}, flatGen);
+    netherMgr.setGenerationThreads(2);
+    assert(nether.chunkMap().worldChunkCount() == 0);
+
+    auto item = std::make_shared<ItemEntity>(
+        ow, Vec3{85.5, 70.1, 85.5}, itemStack("minecraft:diamond", 1), Vec3{});
+    ow.addEntity(item);
+
+    auto findWorld = [&](std::string_view id) -> World * {
+      if (id == "minecraft:overworld")
+        return &ow;
+      if (id == "minecraft:the_nether")
+        return &nether;
+      return nullptr;
+    };
+    auto findMgr = [&](std::string_view id) -> WorldChunkManager * {
+      return id == "minecraft:the_nether" ? &netherMgr : nullptr;
+    };
+    assert(teleportEntityThroughPortal(ow, item, {85, 70, 85}, findWorld,
+                                       findMgr));
+    assert(ow.entities.empty());
+    assert(nether.entities.size() == 1);
+    assert(nether.isChunkLoaded(0, 0));
+    assert(nether.pois().countInRange({10, 70, 10}, 20,
+                                      poiTypeMask(PoiTypeId::NetherPortal),
+                                      PoiOccupancy::Any) == 6);
+    const ChunkShutdownResult shutdown = netherMgr.close();
+    assert(shutdown.complete);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1222,6 +1357,7 @@ int main() {
   testExitVelocityRotationAndPitchPreservation();
   testVehicleAndPassengerPortalRules();
   testPlayerPortalTransitionDelayAndDecay();
+  testPortalForcerEnsureAreaLoaded();
   std::cout << "All portal tests passed.\n";
   return 0;
 }

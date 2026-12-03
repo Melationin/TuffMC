@@ -1601,6 +1601,55 @@ void bellLoad(BlockEntity &, const nbt::Tag &) {}
 void enderChestSave(const BlockEntity &, nbt::Tag &) {}
 void enderChestLoad(BlockEntity &, const nbt::Tag &) {}
 
+// --- EndGateway（TheEndGatewayBlockEntity.java:50-65）---------------------
+void endGatewaySave(const BlockEntity &be, nbt::Tag &out) {
+  const auto &gw = static_cast<const EndGatewayBlockEntity &>(be);
+  nbt_util::putTag(out, "Age", nbt::Tag::makeLong(gw.age));
+  if (gw.exitPortal.has_value()) {
+    nbt_util::putTag(out, "exit_portal",
+                     nbt::Tag::makeIntArray({gw.exitPortal->x, gw.exitPortal->y,
+                                             gw.exitPortal->z}));
+  }
+  if (gw.exactTeleport) {
+    nbt_util::putTag(out, "ExactTeleport", nbt::Tag::makeByte(1));
+  }
+}
+
+void endGatewayLoad(BlockEntity &be, const nbt::Tag &in) {
+  auto &gw = static_cast<EndGatewayBlockEntity &>(be);
+  if (const nbt::Tag *ageTag = in.get("Age"); ageTag && ageTag->isInteger()) {
+    gw.age = ageTag->asNumber();
+  } else {
+    gw.age = 0;
+  }
+  gw.exitPortal.reset();
+  if (const nbt::Tag *exitTag = in.get("exit_portal")) {
+    auto inSpawnableBounds = [](Pos p) noexcept {
+      return p.x >= -30000000 && p.x < 30000000 && p.z >= -30000000 &&
+             p.z < 30000000 && p.y >= -20000000 && p.y < 20000000;
+    };
+    if (exitTag->isIntArray() && exitTag->asInts().size() == 3) {
+      const auto &v = exitTag->asInts();
+      const Pos p{v[0], v[1], v[2]};
+      if (inSpawnableBounds(p))
+        gw.exitPortal = p;
+    } else if (exitTag->isCompound()) {
+      const nbt::Tag *tx = exitTag->get("X");
+      const nbt::Tag *ty = exitTag->get("Y");
+      const nbt::Tag *tz = exitTag->get("Z");
+      if (tx && ty && tz && tx->isInteger() && ty->isInteger() &&
+          tz->isInteger()) {
+        const Pos p{static_cast<int>(tx->asNumber()),
+                    static_cast<int>(ty->asNumber()),
+                    static_cast<int>(tz->asNumber())};
+        if (inSpawnableBounds(p))
+          gw.exitPortal = p;
+      }
+    }
+  }
+  gw.exactTeleport = nbt_util::getBool(in, "ExactTeleport").value_or(false);
+}
+
 } // namespace storage_detail
 
 // ===========================================================================
@@ -1650,6 +1699,18 @@ std::shared_ptr<BellBlockEntity> bellEntityAt(const World &world, Pos pos) {
 std::shared_ptr<EnderChestBlockEntity> enderChestEntityAt(const World &world,
                                                           Pos pos) {
   return world.getBlockEntity<EnderChestBlockEntity>(pos);
+}
+std::shared_ptr<EndGatewayBlockEntity> endGatewayEntityAt(const World &world,
+                                                          Pos pos) {
+  return world.getBlockEntity<EndGatewayBlockEntity>(pos);
+}
+
+void EndGatewayBlockEntity::triggerCooldown(World &world, Pos pos,
+                                            const BlockState &state,
+                                            EndGatewayBlockEntity &gateway) {
+  gateway.teleportCooldown = kCooldownTime;
+  world.blockEvent(pos, state.block(), kEventCooldown, 0);
+  storageSetChanged(world, pos, BlockEntityType::EndGateway);
 }
 
 bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
@@ -1754,6 +1815,10 @@ std::shared_ptr<BlockEntity> createBell(Pos pos, const BlockState &state) {
 std::shared_ptr<BlockEntity> createEnderChest(Pos pos,
                                               const BlockState &state) {
   return createStorage<EnderChestBlockEntity>(pos, state);
+}
+std::shared_ptr<BlockEntity> createEndGateway(Pos pos,
+                                              const BlockState &state) {
+  return createStorage<EndGatewayBlockEntity>(pos, state);
 }
 
 // ===========================================================================
@@ -2046,6 +2111,23 @@ void bellTickServer(World &, Pos, const BlockState &, BlockEntity &be) {
   // TODO: raider detection / resonation / glowing effect once Raider entities exist.
 }
 
+// 推进 `TheEndGatewayBlockEntity.portalTick` 的 age 与传送冷却。
+void endGatewayTickServer(World &world, Pos pos, const BlockState &state,
+                          BlockEntity &be) {
+  auto &gw = static_cast<EndGatewayBlockEntity &>(be);
+  const bool spawning = gw.isSpawning();
+  const bool coolingDown = gw.isCoolingDown();
+  ++gw.age;
+  if (coolingDown) {
+    --gw.teleportCooldown;
+  } else if (gw.age % EndGatewayBlockEntity::kAttentionInterval == 0) {
+    EndGatewayBlockEntity::triggerCooldown(world, pos, state, gw);
+  }
+  if (spawning != gw.isSpawning() || coolingDown != gw.isCoolingDown()) {
+    storageSetChanged(world, pos, BlockEntityType::EndGateway);
+  }
+}
+
 bool decoratedPotTriggerEvent(World &world, Pos, const BlockState &,
                               BlockEntity &be, int type, int data) {
   auto *pot = blockEntityCast<DecoratedPotBlockEntity>(&be);
@@ -2074,6 +2156,15 @@ bool enderChestTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
   if (!ec || type != 1)
     return false;
   ec->lidShouldBeOpen = (data > 0);
+  return true;
+}
+
+bool endGatewayTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
+                            int type, int) {
+  auto *gw = blockEntityCast<EndGatewayBlockEntity>(&be);
+  if (!gw || type != EndGatewayBlockEntity::kEventCooldown)
+    return false;
+  gw->teleportCooldown = EndGatewayBlockEntity::kCooldownTime;
   return true;
 }
 

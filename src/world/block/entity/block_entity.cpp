@@ -641,12 +641,6 @@ bool spawnerTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
   return true;
 }
 
-bool endGatewayTriggerEvent(World &, Pos, const BlockState &, BlockEntity &,
-                            int type, int) {
-  // TODO(Batch 10): track live TheEndGatewayBlockEntity teleportCooldown.
-  return type == 1;
-}
-
 void barrelOnOpenCountChanged(World &world, Pos pos, const BlockState &state,
                               ContainerBlockEntity &entity) {
   const bool shouldBeOpen = entity.openCount > 0;
@@ -734,8 +728,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::Banner>;
   case BlockEntityType::StructureBlock:
     return &createSkeletonBlockEntity<BlockEntityType::StructureBlock>;
-  case BlockEntityType::EndGateway:
-    return &createSkeletonBlockEntity<BlockEntityType::EndGateway>;
   case BlockEntityType::CommandBlock:
     return &createSkeletonBlockEntity<BlockEntityType::CommandBlock>;
   case BlockEntityType::Bed:
@@ -1184,8 +1176,13 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
     makeSkeletonDesc(BlockEntityType::StructureBlock,
                      "minecraft:structure_block", kStructureBlockNbtFields),
     // 23
-    makeSkeletonDesc(BlockEntityType::EndGateway, "minecraft:end_gateway",
-                     kEndGatewayNbtFields, &endGatewayTriggerEvent),
+    makeStorageDesc(BlockEntityType::EndGateway, "minecraft:end_gateway",
+                    kEndGatewayNbtFields, &storage_detail::createEndGateway,
+                    &storage_detail::endGatewaySave,
+                    &storage_detail::endGatewayLoad, nullptr, nullptr,
+                    &storage_detail::endGatewayTickServer,
+                    /*needsGenericTicker=*/true,
+                    &storage_detail::endGatewayTriggerEvent),
     // 24
     makeSkeletonDesc(BlockEntityType::CommandBlock, "minecraft:command_block",
                      kCommandBlockNbtFields),
@@ -1553,7 +1550,6 @@ bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   case BlockEntityType::Beacon:
   case BlockEntityType::DaylightDetector:
   case BlockEntityType::StructureBlock:
-  case BlockEntityType::EndGateway:
   case BlockEntityType::CommandBlock:
   case BlockEntityType::Conduit:
   case BlockEntityType::Jigsaw:

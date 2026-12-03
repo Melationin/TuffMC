@@ -1,11 +1,14 @@
 #include "tuff/world/level/portal.hpp"
 
 #include "tuff/core/shapes.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/poi.hpp"
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/tickets.hpp"
 #include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/levelgen/random_source.hpp"
 
 #include <algorithm>
 #include <array>
@@ -535,10 +538,10 @@ void PortalForcer::ensureAreaLoaded(Pos center, int blockRadius,
                                std::ceil(border.maxZ) - 1.0);
   if (minX > maxX || minZ > maxZ)
     return;
-  const int minCx = static_cast<int>(minX) >> 4;
-  const int maxCx = static_cast<int>(maxX) >> 4;
-  const int minCz = static_cast<int>(minZ) >> 4;
-  const int maxCz = static_cast<int>(maxZ) >> 4;
+  const int minCx = static_cast<int>(std::floor(minX)) >> 4;
+  const int maxCx = static_cast<int>(std::floor(maxX)) >> 4;
+  const int minCz = static_cast<int>(std::floor(minZ)) >> 4;
+  const int maxCz = static_cast<int>(std::floor(maxZ)) >> 4;
   std::vector<ChunkTicketPos> chunks;
   chunks.reserve(static_cast<std::size_t>(maxCx - minCx + 1) *
                  static_cast<std::size_t>(maxCz - minCz + 1));
@@ -857,6 +860,301 @@ bool isEntityRegisteredInWorld(const World &world,
          world.entities.end();
 }
 
+bool isCollisionShapeFullBlock(const BlockState &state) {
+  const auto &cs = collisionShape(state);
+  return cs.size() == 1 && cs[0].x0 <= 0.0 && cs[0].y0 <= 0.0 &&
+         cs[0].z0 <= 0.0 && cs[0].x1 >= 16.0 && cs[0].y1 >= 16.0 &&
+         cs[0].z1 >= 16.0;
+}
+
+std::int64_t blockPosAsLong(Pos p) noexcept {
+  constexpr std::uint64_t kHorizontalMask = (1ULL << 26) - 1ULL;
+  constexpr std::uint64_t kYMask = (1ULL << 12) - 1ULL;
+  const std::uint64_t ux =
+      static_cast<std::uint64_t>(static_cast<std::int64_t>(p.x)) &
+      kHorizontalMask;
+  const std::uint64_t uy =
+      static_cast<std::uint64_t>(static_cast<std::int64_t>(p.y)) & kYMask;
+  const std::uint64_t uz =
+      static_cast<std::uint64_t>(static_cast<std::int64_t>(p.z)) &
+      kHorizontalMask;
+  return static_cast<std::int64_t>((ux << 38) | (uz << 12) | uy);
+}
+
+float wrapDegrees(float deg) noexcept {
+  float r = std::fmod(deg, 360.0f);
+  if (r >= 180.0f)
+    r -= 360.0f;
+  if (r < -180.0f)
+    r += 360.0f;
+  return r;
+}
+
+// 26.1 ServerPlayer.RespawnPosAngle.calculateLookAtYaw
+float calculateLookAtYaw(Vec3 fromPos, Pos lookAtBlockPos) noexcept {
+  const double dx = static_cast<double>(lookAtBlockPos.x) + 0.5 - fromPos.x;
+  const double dz = static_cast<double>(lookAtBlockPos.z) + 0.5 - fromPos.z;
+  const double dy = static_cast<double>(lookAtBlockPos.y) - fromPos.y;
+  const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (len <= 1.0e-7)
+    return 0.0f;
+  const double yawDeg =
+      std::atan2(dz / len, dx / len) * (180.0 / std::numbers::pi) - 90.0;
+  return wrapDegrees(static_cast<float>(yawDeg));
+}
+
+// 26.1 Entity.adjustSpawnLocation + PlayerSpawnFinder.fixupSpawnHeight fallback
+Vec3 adjustWorldSpawnPos(World &targetWorld, Pos spawnBlock, bool isPlayer) {
+  if (!targetWorld.isLoaded(spawnBlock)) {
+    return Vec3{static_cast<double>(spawnBlock.x) + 0.5,
+                static_cast<double>(spawnBlock.y),
+                static_cast<double>(spawnBlock.z) + 0.5};
+  }
+  const int rawHeight = targetWorld.height(HeightmapType::MotionBlockingNoLeaves,
+                                           spawnBlock.x, spawnBlock.z);
+  if (rawHeight >= targetWorld.minY()) {
+    const int spawnY = std::clamp(rawHeight + 1, targetWorld.minY(),
+                                  targetWorld.maxY() - 1);
+    return Vec3{static_cast<double>(spawnBlock.x) + 0.5,
+                static_cast<double>(spawnY),
+                static_cast<double>(spawnBlock.z) + 0.5};
+  }
+  (void)isPlayer;
+  return Vec3{static_cast<double>(spawnBlock.x) + 0.5,
+              static_cast<double>(spawnBlock.y),
+              static_cast<double>(spawnBlock.z) + 0.5};
+}
+
+// 26.1 TheEndGatewayBlockEntity.findTallestBlock (lines 205-224)
+Pos findTallestGatewayBlock(const World &world, Pos around, int dist,
+                            bool allowBedrock) {
+  std::optional<Pos> tallest;
+  for (int xd = -dist; xd <= dist; ++xd) {
+    for (int zd = -dist; zd <= dist; ++zd) {
+      if (xd != 0 || zd != 0 || allowBedrock) {
+        const int minYLimit = tallest ? tallest->y : world.minY();
+        for (int y = world.maxY() - 1; y > minYLimit; --y) {
+          const Pos pos{around.x + xd, y, around.z + zd};
+          if (!world.isLoaded(pos))
+            continue;
+          const BlockState state = world.getBlock(pos);
+          if (isCollisionShapeFullBlock(state) &&
+              (allowBedrock || !state.is(Blocks::BEDROCK))) {
+            tallest = pos;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return tallest.value_or(around);
+}
+
+Pos findGatewayExitPosition(const World &world, Pos exitPortal) {
+  const Pos pos = findTallestGatewayBlock(
+      world, Pos{exitPortal.x, exitPortal.y + 2, exitPortal.z}, 5, false);
+  return Pos{pos.x, pos.y + 1, pos.z};
+}
+
+void ensureGatewayChunkLoaded(World &world, WorldChunkManager *chunkManager,
+                              int cx, int cz) {
+  if (!chunkManager || world.isChunkLoaded(cx, cz))
+    return;
+  const std::array<ChunkTicketPos, 1> single{{{cx, cz}}};
+  chunkManager->ensureChunksLoadedSync(single,
+                                       chunkManager->chunkGenerationEnabled());
+}
+
+bool isGatewayChunkEmpty(World &world, WorldChunkManager *chunkManager,
+                         Vec3 xzPos, bool &outLoaded) {
+  const int cx = static_cast<int>(std::floor(xzPos.x / 16.0));
+  const int cz = static_cast<int>(std::floor(xzPos.z / 16.0));
+  ensureGatewayChunkLoaded(world, chunkManager, cx, cz);
+  const WorldChunk *chunk = world.chunkMap().findWorldChunk(cx, cz);
+  if (!chunk || !chunk->loaded) {
+    outLoaded = false;
+    return true;
+  }
+  outLoaded = true;
+  for (const BlockSection &sec : chunk->sections) {
+    if (!sec.hasOnlyAir())
+      return false;
+  }
+  return true;
+}
+
+Vec3 findExitPortalXZPosTentative(World &world, WorldChunkManager *chunkManager,
+                                  Pos endGatewayPos) {
+  const double gx = static_cast<double>(endGatewayPos.x);
+  const double gz = static_cast<double>(endGatewayPos.z);
+  const double len = std::sqrt(gx * gx + gz * gz);
+  const Vec3 dir =
+      len > 1.0e-4 ? Vec3{gx / len, 0.0, gz / len} : Vec3{1.0, 0.0, 0.0};
+  Vec3 tentative = dir * 1024.0;
+
+  for (int chunkLimit = 16; chunkLimit-- > 0;) {
+    bool loaded = false;
+    if (isGatewayChunkEmpty(world, chunkManager, tentative, loaded))
+      break;
+    const Vec3 prev = tentative - dir * 16.0;
+    const int pcx = static_cast<int>(std::floor(prev.x / 16.0));
+    const int pcz = static_cast<int>(std::floor(prev.z / 16.0));
+    ensureGatewayChunkLoaded(world, chunkManager, pcx, pcz);
+    if (!world.isChunkLoaded(pcx, pcz))
+      break;
+    tentative = prev;
+  }
+
+  for (int chunkLimit = 16; chunkLimit-- > 0;) {
+    bool loaded = false;
+    if (!isGatewayChunkEmpty(world, chunkManager, tentative, loaded))
+      break;
+    const Vec3 next = tentative + dir * 16.0;
+    const int ncx = static_cast<int>(std::floor(next.x / 16.0));
+    const int ncz = static_cast<int>(std::floor(next.z / 16.0));
+    ensureGatewayChunkLoaded(world, chunkManager, ncx, ncz);
+    if (!world.isChunkLoaded(ncx, ncz))
+      break;
+    tentative = next;
+  }
+
+  return tentative;
+}
+
+std::optional<Pos> findValidGatewaySpawnInChunk(const World &world, int cx,
+                                                int cz) {
+  const WorldChunk *chunk = world.chunkMap().findWorldChunk(cx, cz);
+  if (!chunk || !chunk->loaded)
+    return std::nullopt;
+  int highestSectionSy = -1;
+  for (int sy = static_cast<int>(chunk->sections.size()) - 1; sy >= 0; --sy) {
+    if (!chunk->sections[static_cast<std::size_t>(sy)].hasOnlyAir()) {
+      highestSectionSy = sy;
+      break;
+    }
+  }
+  if (highestSectionSy < 0)
+    return std::nullopt;
+  const int startY = std::max(30, world.minY());
+  const int maxY = std::min(world.maxY() - 3,
+                            world.minY() + highestSectionSy * 16 + 15);
+  if (startY > maxY)
+    return std::nullopt;
+  const int minX = cx << 4;
+  const int minZ = cz << 4;
+  std::optional<Pos> closest;
+  double closestDist = 0.0;
+  for (int z = minZ; z < minZ + 16; ++z) {
+    for (int y = startY; y <= maxY; ++y) {
+      for (int x = minX; x < minX + 16; ++x) {
+        const Pos pos{x, y, z};
+        const BlockState state = world.getBlock(pos);
+        if (!state.is(Blocks::END_STONE))
+          continue;
+        if (isCollisionShapeFullBlock(world.getBlock({x, y + 1, z})) ||
+            isCollisionShapeFullBlock(world.getBlock({x, y + 2, z}))) {
+          continue;
+        }
+        const double dx = static_cast<double>(x) + 0.5;
+        const double dy = static_cast<double>(y) + 0.5;
+        const double dz = static_cast<double>(z) + 0.5;
+        const double dist = dx * dx + dy * dy + dz * dz;
+        if (!closest.has_value() || dist < closestDist) {
+          closest = pos;
+          closestDist = dist;
+        }
+      }
+    }
+  }
+  return closest;
+}
+
+void placeEndIsland(World &world, Pos origin) {
+  worldgen::LegacyRandomSource rng(blockPosAsLong(origin));
+  float size = static_cast<float>(rng.nextInt(3)) + 4.0f;
+  for (int y = 0; size > 0.5f; --y) {
+    const int minX = static_cast<int>(std::floor(-size));
+    const int maxX = static_cast<int>(std::ceil(size));
+    const int minZ = static_cast<int>(std::floor(-size));
+    const int maxZ = static_cast<int>(std::ceil(size));
+    for (int x = minX; x <= maxX; ++x) {
+      for (int z = minZ; z <= maxZ; ++z) {
+        if (static_cast<float>(x * x + z * z) <=
+            (size + 1.0f) * (size + 1.0f)) {
+          const Pos p{origin.x + x, origin.y + y, origin.z + z};
+          if (world.isLoaded(p))
+            world.setBlock(p, Blocks::END_STONE.defaultState(), 2);
+        }
+      }
+    }
+    size -= static_cast<float>(rng.nextInt(2)) + 0.5f;
+  }
+}
+
+void spawnGatewayPortalStructure(World &world, Pos origin, Pos exitTarget,
+                                 bool exact) {
+  for (int dz = -1; dz <= 1; ++dz) {
+    for (int dy = -2; dy <= 2; ++dy) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        const Pos pos{origin.x + dx, origin.y + dy, origin.z + dz};
+        if (!world.isLoaded(pos))
+          continue;
+        const bool sameX = dx == 0;
+        const bool sameY = dy == 0;
+        const bool sameZ = dz == 0;
+        const bool end = std::abs(dy) == 2;
+        if (sameX && sameY && sameZ) {
+          world.setBlock(pos, Blocks::END_GATEWAY.defaultState(), 3);
+          if (auto gw = world.getBlockEntity<EndGatewayBlockEntity>(pos)) {
+            gw->setExitPosition(exitTarget, exact);
+            storageSetChanged(world, pos, BlockEntityType::EndGateway);
+          }
+        } else if (sameY) {
+          world.setBlock(pos, Blocks::AIR.defaultState(), 3);
+        } else if (end && sameX && sameZ) {
+          world.setBlock(pos, Blocks::BEDROCK.defaultState(), 3);
+        } else if ((sameX || sameZ) && !end) {
+          world.setBlock(pos, Blocks::BEDROCK.defaultState(), 3);
+        } else {
+          world.setBlock(pos, Blocks::AIR.defaultState(), 3);
+        }
+      }
+    }
+  }
+}
+
+std::optional<Pos> findOrCreateValidGatewayTeleportPos(
+    World &world, WorldChunkManager *chunkManager, Pos endGatewayPos,
+    const WorldBorderBounds &border) {
+  const Vec3 tentative =
+      findExitPortalXZPosTentative(world, chunkManager, endGatewayPos);
+  const int cx = static_cast<int>(std::floor(tentative.x / 16.0));
+  const int cz = static_cast<int>(std::floor(tentative.z / 16.0));
+  ensureGatewayChunkLoaded(world, chunkManager, cx, cz);
+  if (!world.isChunkLoaded(cx, cz))
+    return std::nullopt;
+
+  std::optional<Pos> exitPortalPos =
+      findValidGatewaySpawnInChunk(world, cx, cz);
+  if (!exitPortalPos.has_value()) {
+    const Pos newExitPortalPos{
+        static_cast<int>(std::floor(tentative.x + 0.5)), 75,
+        static_cast<int>(std::floor(tentative.z + 0.5))};
+    if (chunkManager) {
+      PortalForcer(world, chunkManager)
+          .ensureAreaLoaded(newExitPortalPos, 16,
+                            chunkManager->chunkGenerationEnabled(), border);
+    }
+    placeEndIsland(world, newExitPortalPos);
+    exitPortalPos = newExitPortalPos;
+  } else if (chunkManager) {
+    PortalForcer(world, chunkManager)
+        .ensureAreaLoaded(*exitPortalPos, 16,
+                          chunkManager->chunkGenerationEnabled(), border);
+  }
+  return findTallestGatewayBlock(world, *exitPortalPos, 16, true);
+}
+
 bool teleportEntityTreeThroughPortal(
     World &sourceWorld, const std::shared_ptr<Entity> &entity,
     World &targetWorld, WorldChunkManager *sourceChunkManager,
@@ -867,6 +1165,9 @@ bool teleportEntityTreeThroughPortal(
       !isEntityRegisteredInWorld(sourceWorld, entity)) {
     return false;
   }
+  if (!asPassenger && !entity->canTeleport(sourceWorld, targetWorld)) {
+    return false;
+  }
 
   // Capture cooldown delay before ejectPassengers(), since vehicles carrying a
   // ServerPlayer delegate dimensionChangingDelay() to their first passenger (10 vs 300).
@@ -875,12 +1176,73 @@ bool teleportEntityTreeThroughPortal(
           ? entity->dimensionChangingDelay()
           : entity->portalCooldown;
 
-  // 26.1 Entity.teleport (Entity.java:2986-2988) & Entity.teleportCrossDimension
-  // (Entity.java:3014-3048): detach root from any vehicle, eject and recursively
-  // teleport passenger tree, then re-attach passengers in targetWorld.
+  const bool sameDimension = (&sourceWorld == &targetWorld);
+
   if (!asPassenger)
     entity->stopRiding();
 
+  if (sameDimension) {
+    // 26.1 Entity.teleportSameDimension (Entity.java:2996-3011):
+    // teleport passengers relative to root without ejecting or removing/re-adding entity.
+    for (const std::shared_ptr<Entity> &passenger : entity->getPassengers()) {
+      if (!passenger || passenger->isRemoved())
+        continue;
+      PortalTransitionResult passengerTransition = transition;
+      passengerTransition.position =
+          transition.position + (passenger->position - entity->position);
+      if (transition.absoluteYaw.has_value()) {
+        passengerTransition.absoluteYaw =
+            *transition.absoluteYaw + (passenger->yaw - entity->yaw);
+      }
+      passengerTransition.deltaMovement = rotateDeltaMovementForPortal(
+          passenger->deltaMovement, transition.yawDelta, passenger->pitch);
+      teleportEntityTreeThroughPortal(
+          sourceWorld, passenger, targetWorld, sourceChunkManager,
+          targetChunkManager, passengerTransition, /*asPassenger=*/true,
+          playerTransferHandler);
+    }
+
+    if (entity->isPlayer() && playerTransferHandler) {
+      if (!asPassenger)
+        entity->setPortalCooldown(cooldownDelay);
+      entity->clearPortalProcess();
+      if (playerTransferHandler(PlayerPortalTransferRequest{
+              sourceWorld,
+              targetWorld,
+              sourceChunkManager,
+              targetChunkManager,
+              entity,
+              transition,
+              asPassenger,
+          })) {
+        return true;
+      }
+    }
+
+    const Vec3 prevPos = entity->position;
+    entity->setPos(transition.position);
+    entity->deltaMovement = transition.deltaMovement;
+    ++entity->motionRevision;
+    const float nextYaw =
+        transition.absoluteYaw.value_or(entity->yaw + transition.yawDelta);
+    const float nextPitch =
+        transition.absolutePitch.value_or(entity->pitch);
+    entity->yaw = std::fmod(nextYaw, 360.0f);
+    entity->pitch = std::clamp(nextPitch, -90.0f, 90.0f);
+    entity->setYHeadRot(entity->yaw);
+    if (auto *living = dynamic_cast<LivingEntity *>(entity.get())) {
+      living->yHeadRotO = living->yHeadRot;
+    }
+    entity->setOldPosAndRot();
+    if (!asPassenger)
+      entity->setPortalCooldown(cooldownDelay);
+    entity->clearPortalProcess();
+    sourceWorld.synchronizeEntityAfterMove(*entity, prevPos);
+    return true;
+  }
+
+  // 26.1 Entity.teleportCrossDimension (Entity.java:3014-3048):
+  // eject and recursively teleport passenger tree, then re-attach in targetWorld.
   const std::vector<std::shared_ptr<Entity>> oldPassengers =
       entity->getPassengers();
   std::vector<std::shared_ptr<Entity>> newPassengers;
@@ -893,6 +1255,10 @@ bool teleportEntityTreeThroughPortal(
     PortalTransitionResult passengerTransition = transition;
     passengerTransition.position =
         transition.position + (passenger->position - entity->position);
+    if (transition.absoluteYaw.has_value()) {
+      passengerTransition.absoluteYaw =
+          *transition.absoluteYaw + (passenger->yaw - entity->yaw);
+    }
     passengerTransition.deltaMovement = rotateDeltaMovementForPortal(
         passenger->deltaMovement, transition.yawDelta, passenger->pitch);
     if (teleportEntityTreeThroughPortal(
@@ -907,6 +1273,11 @@ bool teleportEntityTreeThroughPortal(
     if (!asPassenger)
       entity->setPortalCooldown(cooldownDelay);
     entity->clearPortalProcess();
+    if (transition.showEndCredits) {
+      auto *sp = static_cast<ServerPlayer *>(entity.get());
+      sp->wonGame = true;
+      sp->seenCredits = true;
+    }
     if (playerTransferHandler(PlayerPortalTransferRequest{
             sourceWorld,
             targetWorld,
@@ -931,8 +1302,11 @@ bool teleportEntityTreeThroughPortal(
   entity->setPos(transition.position);
   entity->deltaMovement = transition.deltaMovement;
   ++entity->motionRevision;
-  entity->yaw = std::fmod(entity->yaw + transition.yawDelta, 360.0f);
-  entity->pitch = std::clamp(entity->pitch, -90.0f, 90.0f);
+  const float nextYaw =
+      transition.absoluteYaw.value_or(entity->yaw + transition.yawDelta);
+  const float nextPitch = transition.absolutePitch.value_or(entity->pitch);
+  entity->yaw = std::fmod(nextYaw, 360.0f);
+  entity->pitch = std::clamp(nextPitch, -90.0f, 90.0f);
   entity->setYHeadRot(entity->yaw);
   if (auto *living = dynamic_cast<LivingEntity *>(entity.get())) {
     living->yHeadRotO = living->yHeadRot;
@@ -943,6 +1317,11 @@ bool teleportEntityTreeThroughPortal(
   if (!asPassenger)
     entity->setPortalCooldown(cooldownDelay);
   entity->clearPortalProcess();
+  if (transition.showEndCredits && entity->isPlayer()) {
+    auto *sp = static_cast<ServerPlayer *>(entity.get());
+    sp->wonGame = true;
+    sp->seenCredits = true;
+  }
 
   targetWorld.addEntity(entity);
 
@@ -961,26 +1340,91 @@ bool isInPortalDimension(const World &world) noexcept {
          world.dimensionId() == "minecraft:the_nether";
 }
 
+void createEndPlatform(World &world, Pos origin, bool dropResources) {
+  for (int dz = -2; dz <= 2; ++dz) {
+    for (int dx = -2; dx <= 2; ++dx) {
+      for (int dy = -1; dy < 3; ++dy) {
+        const Pos blockPos{origin.x + dx, origin.y + dy, origin.z + dz};
+        if (!world.isLoaded(blockPos))
+          continue;
+        const Block &targetBlock =
+            (dy == -1) ? Blocks::OBSIDIAN : Blocks::AIR;
+        const BlockState existing = world.getBlock(blockPos);
+        if (!existing.is(targetBlock)) {
+          if (dropResources && !existing.isAir()) {
+            world.dropBlockLoot(blockPos, existing);
+            world.setBlock(blockPos, airState(), 3);
+          }
+          world.setBlock(blockPos, targetBlock.defaultState(), 3);
+        }
+      }
+    }
+  }
+}
+
+std::optional<Vec3> getEndGatewayPortalPosition(
+    World &world, Pos gatewayPos, WorldChunkManager *chunkManager,
+    const WorldBorderBounds &border) {
+  auto gw = world.getBlockEntity<EndGatewayBlockEntity>(gatewayPos);
+  if (!gw)
+    return std::nullopt;
+
+  if (!gw->exitPortal.has_value() && world.dimensionId() == "minecraft:the_end") {
+    std::optional<Pos> foundSurface = findOrCreateValidGatewayTeleportPos(
+        world, chunkManager, gatewayPos, border);
+    if (!foundSurface.has_value())
+      return std::nullopt;
+    Pos exitPortalPos = *foundSurface;
+    exitPortalPos.y += EndGatewayBlockEntity::kGatewayHeightAboveSurface;
+    if (chunkManager) {
+      PortalForcer(world, chunkManager)
+          .ensureAreaLoaded(exitPortalPos, 2,
+                            chunkManager->chunkGenerationEnabled(), border);
+    }
+    spawnGatewayPortalStructure(world, exitPortalPos, gatewayPos,
+                                /*exact=*/false);
+    gw->setExitPosition(exitPortalPos, gw->exactTeleport);
+    storageSetChanged(world, gatewayPos, BlockEntityType::EndGateway);
+  }
+
+  if (!gw->exitPortal.has_value())
+    return std::nullopt;
+
+  if (chunkManager) {
+    const int radius = gw->exactTeleport ? 0 : 5;
+    PortalForcer(world, chunkManager)
+        .ensureAreaLoaded(*gw->exitPortal, radius,
+                          chunkManager->chunkGenerationEnabled(), border);
+  }
+  if (!world.isLoaded(*gw->exitPortal))
+    return std::nullopt;
+
+  const Pos destPos = gw->exactTeleport
+                          ? *gw->exitPortal
+                          : findGatewayExitPosition(world, *gw->exitPortal);
+  return Vec3{static_cast<double>(destPos.x) + 0.5,
+              static_cast<double>(destPos.y),
+              static_cast<double>(destPos.z) + 0.5};
+}
+
 std::optional<PortalTransitionResult> computeNetherPortalTransition(
     World &sourceWorld, const Entity &entity, Pos portalEntryPos,
     const std::function<World *(std::string_view)> &findWorld,
     const WorldBorderBounds &targetBorder,
     const std::function<WorldChunkManager *(std::string_view)>
         &findChunkManager) {
-  if (!isInPortalDimension(sourceWorld) || !findWorld) {
-    // TODO: End portals / End gateways / custom dimension portal destinations
-    // remain unimplemented.
+  if (!findWorld) {
     return std::nullopt;
   }
 
+  // 26.1 NetherPortalBlock.getPortalDestination (NetherPortalBlock.java:134):
+  // any non-Nether dimension (Overworld, End, or custom) enters the_nether; the_nether returns to overworld.
   const std::string targetDimensionId =
       sourceWorld.dimensionId() == "minecraft:the_nether"
           ? "minecraft:overworld"
           : "minecraft:the_nether";
   World *targetWorld = findWorld(targetDimensionId);
   if (!targetWorld) {
-    // TODO: target dimension is missing/unloaded; do not create a portal or
-    // teleport the entity.
     return std::nullopt;
   }
 
@@ -1015,8 +1459,6 @@ std::optional<PortalTransitionResult> computeNetherPortalTransition(
     const std::optional<FoundRectangle> created =
         forcer.createPortal(approximateExitPos, sourceAxis, targetBorder);
     if (!created.has_value()) {
-      // TODO: destination portal area is ungenerated/unloaded (or out of
-      // border); keep entity in source dimension without creating a portal.
       return std::nullopt;
     }
     exitPortal = *created;
@@ -1070,7 +1512,237 @@ std::optional<PortalTransitionResult> computeNetherPortalTransition(
       yawDelta,
       exitAnchorPos,
       createdPortal,
+      std::nullopt,
+      std::nullopt,
+      false,
   };
+}
+
+std::optional<PortalTransitionResult> computeEndPortalTransition(
+    World &sourceWorld, const Entity &entity, Pos /*portalEntryPos*/,
+    const std::function<World *(std::string_view)> &findWorld,
+    const WorldBorderBounds &targetBorder,
+    const std::function<WorldChunkManager *(std::string_view)>
+        &findChunkManager) {
+  if (!findWorld)
+    return std::nullopt;
+
+  const bool fromEnd = sourceWorld.dimensionId() == "minecraft:the_end";
+  if (!fromEnd) {
+    World *targetWorld = findWorld("minecraft:the_end");
+    if (!targetWorld)
+      return std::nullopt;
+    WorldChunkManager *targetChunkManager =
+        findChunkManager ? findChunkManager("minecraft:the_end") : nullptr;
+    constexpr Pos kEndSpawnPoint{100, 50, 0};
+    constexpr Pos kPlatformOrigin{100, 49, 0};
+    if (targetChunkManager) {
+      PortalForcer(*targetWorld, targetChunkManager)
+          .ensureAreaLoaded(kPlatformOrigin, 2,
+                            targetChunkManager->chunkGenerationEnabled(),
+                            targetBorder);
+    }
+    if (!targetWorld->isLoaded(kEndSpawnPoint))
+      return std::nullopt;
+
+    createEndPlatform(*targetWorld, kPlatformOrigin, /*dropResources=*/true);
+    Vec3 spawnPos{100.5, 50.0, 0.5};
+    if (entity.isPlayer())
+      spawnPos.y -= 1.0;
+
+    constexpr float kWestYaw = 90.0f;
+    const float yawDelta = kWestYaw - entity.yaw;
+    const Vec3 exitVelocity =
+        rotateDeltaMovementForPortal(entity.deltaMovement, yawDelta, 0.0f);
+    return PortalTransitionResult{
+        "minecraft:the_end",
+        spawnPos,
+        exitVelocity,
+        yawDelta,
+        kEndSpawnPoint,
+        false,
+        kWestYaw,
+        std::nullopt,
+        false,
+    };
+  }
+
+  // Exiting minecraft:the_end -> respawn block (ServerPlayer) or Overworld spawn.
+  const std::string defaultDimId = sourceWorld.worldSpawnDimension().empty()
+                                       ? std::string("minecraft:overworld")
+                                       : sourceWorld.worldSpawnDimension();
+  if (entity.isPlayer()) {
+    const auto &sp = static_cast<const ServerPlayer &>(entity);
+    const bool showCredits = !sp.seenCredits;
+    if (sp.respawnPos.has_value()) {
+      std::string respawnDimId = sp.respawnDimensionId.empty()
+                                     ? defaultDimId
+                                     : normalizeDimensionId(sp.respawnDimensionId);
+      if (World *respawnWorld = findWorld(respawnDimId)) {
+        WorldChunkManager *respawnMgr =
+            findChunkManager ? findChunkManager(respawnDimId) : nullptr;
+        const Pos rPos = *sp.respawnPos;
+        if (respawnMgr) {
+          PortalForcer(*respawnWorld, respawnMgr)
+              .ensureAreaLoaded(rPos, 2, respawnMgr->chunkGenerationEnabled(),
+                                targetBorder);
+        }
+        if (respawnWorld->isLoaded(rPos)) {
+          const BlockState rState = respawnWorld->getBlock(rPos);
+          std::optional<Vec3> standUp;
+          if (rState.is(Blocks::RESPAWN_ANCHOR)) {
+            const int charges =
+                static_cast<int>(propertyValue(rState, PropertyKind::Charges, 0));
+            const bool anchorWorks =
+                respawnWorld->dimensionId() == "minecraft:the_nether" ||
+                (respawnWorld->dimension().waterEvaporates &&
+                 !respawnWorld->dimension().bedWorks);
+            if (charges > 0 && anchorWorks) {
+              standUp = findRespawnAnchorStandUpPosition(
+                  sp.type(), *respawnWorld, rPos);
+            }
+          } else if (rState.block().isBed() &&
+                     respawnWorld->dimension().bedWorks) {
+            const Direction facing =
+                directionFromString(rState.getView("facing", "north"));
+            standUp = findBedStandUpPosition(sp.type(), *respawnWorld, rPos,
+                                             facing, sp.respawnYaw);
+          }
+          if (standUp.has_value()) {
+            const float lookYaw = calculateLookAtYaw(*standUp, rPos);
+            return PortalTransitionResult{
+                respawnWorld->dimensionId(),
+                *standUp,
+                Vec3{},
+                lookYaw - entity.yaw,
+                rPos,
+                false,
+                lookYaw,
+                0.0f,
+                showCredits,
+            };
+          }
+        }
+      }
+    }
+
+    World *targetWorld = findWorld(defaultDimId);
+    if (!targetWorld)
+      return std::nullopt;
+    WorldChunkManager *targetMgr =
+        findChunkManager ? findChunkManager(defaultDimId) : nullptr;
+    const Pos spawnBlock = targetWorld->worldSpawn;
+    if (targetMgr) {
+      PortalForcer(*targetWorld, targetMgr)
+          .ensureAreaLoaded(spawnBlock, 1, targetMgr->chunkGenerationEnabled(),
+                            targetBorder);
+    }
+    if (!targetWorld->isLoaded(spawnBlock))
+      return std::nullopt;
+    const Vec3 spawnPos = adjustWorldSpawnPos(*targetWorld, spawnBlock, true);
+    return PortalTransitionResult{
+        targetWorld->dimensionId(),
+        spawnPos,
+        Vec3{},
+        -entity.yaw,
+        spawnBlock,
+        false,
+        0.0f,
+        0.0f,
+        showCredits,
+    };
+  }
+
+  World *targetWorld = findWorld(defaultDimId);
+  if (!targetWorld)
+    return std::nullopt;
+  WorldChunkManager *targetMgr =
+      findChunkManager ? findChunkManager(defaultDimId) : nullptr;
+  const Pos spawnBlock = targetWorld->worldSpawn;
+  if (targetMgr) {
+    PortalForcer(*targetWorld, targetMgr)
+        .ensureAreaLoaded(spawnBlock, 1, targetMgr->chunkGenerationEnabled(),
+                          targetBorder);
+  }
+  if (!targetWorld->isLoaded(spawnBlock))
+    return std::nullopt;
+  const Vec3 spawnPos = adjustWorldSpawnPos(*targetWorld, spawnBlock, false);
+  return PortalTransitionResult{
+      targetWorld->dimensionId(),
+      spawnPos,
+      entity.deltaMovement,
+      0.0f,
+      spawnBlock,
+      false,
+      std::nullopt,
+      std::nullopt,
+      false,
+  };
+}
+
+std::optional<PortalTransitionResult> computeEndGatewayTransition(
+    World &sourceWorld, const Entity &entity, Pos portalEntryPos,
+    const WorldBorderBounds &targetBorder,
+    const std::function<WorldChunkManager *(std::string_view)>
+        &findChunkManager) {
+  WorldChunkManager *sourceChunkManager =
+      findChunkManager ? findChunkManager(sourceWorld.dimensionId()) : nullptr;
+  const std::optional<Vec3> teleportPos = getEndGatewayPortalPosition(
+      sourceWorld, portalEntryPos, sourceChunkManager, targetBorder);
+  if (!teleportPos.has_value())
+    return std::nullopt;
+
+  const Pos exitAnchor{static_cast<int>(std::floor(teleportPos->x)),
+                       static_cast<int>(std::floor(teleportPos->y)),
+                       static_cast<int>(std::floor(teleportPos->z))};
+  const bool isEnderPearl = entity.typeName() == "minecraft:ender_pearl";
+  if (isEnderPearl) {
+    return PortalTransitionResult{
+        sourceWorld.dimensionId(),
+        *teleportPos,
+        Vec3{},
+        -entity.yaw,
+        exitAnchor,
+        false,
+        0.0f,
+        0.0f,
+        false,
+    };
+  }
+  return PortalTransitionResult{
+      sourceWorld.dimensionId(),
+      *teleportPos,
+      entity.deltaMovement,
+      0.0f,
+      exitAnchor,
+      false,
+      std::nullopt,
+      std::nullopt,
+      false,
+  };
+}
+
+std::optional<PortalTransitionResult> computePortalTransition(
+    World &sourceWorld, const Entity &entity, Pos portalEntryPos,
+    PortalKind kind,
+    const std::function<World *(std::string_view)> &findWorld,
+    const WorldBorderBounds &targetBorder,
+    const std::function<WorldChunkManager *(std::string_view)>
+        &findChunkManager) {
+  switch (kind) {
+  case PortalKind::NetherPortal:
+    return computeNetherPortalTransition(sourceWorld, entity, portalEntryPos,
+                                         findWorld, targetBorder,
+                                         findChunkManager);
+  case PortalKind::EndPortal:
+    return computeEndPortalTransition(sourceWorld, entity, portalEntryPos,
+                                      findWorld, targetBorder,
+                                      findChunkManager);
+  case PortalKind::EndGateway:
+    return computeEndGatewayTransition(sourceWorld, entity, portalEntryPos,
+                                        targetBorder, findChunkManager);
+  }
+  return std::nullopt;
 }
 
 bool teleportEntityThroughPortal(
@@ -1079,17 +1751,21 @@ bool teleportEntityThroughPortal(
     const std::function<World *(std::string_view)> &findWorld,
     const std::function<WorldChunkManager *(std::string_view)> &findChunkManager,
     const WorldBorderBounds &targetBorder,
-    const PlayerPortalTransferHandler &playerTransferHandler) {
+    const PlayerPortalTransferHandler &playerTransferHandler,
+    PortalKind kind) {
   if (!entity || entity->isRemoved() ||
       !isEntityRegisteredInWorld(sourceWorld, entity)) {
     return false;
   }
   const std::optional<PortalTransitionResult> transition =
-      computeNetherPortalTransition(sourceWorld, *entity, portalEntryPos,
-                                    findWorld, targetBorder, findChunkManager);
+      computePortalTransition(sourceWorld, *entity, portalEntryPos, kind,
+                              findWorld, targetBorder, findChunkManager);
   if (!transition.has_value())
     return false;
-  World *targetWorld = findWorld(transition->targetDimensionId);
+  World *targetWorld = findWorld ? findWorld(transition->targetDimensionId)
+                                 : (&sourceWorld);
+  if (!targetWorld && transition->targetDimensionId == sourceWorld.dimensionId())
+    targetWorld = &sourceWorld;
   if (!targetWorld)
     return false;
 
@@ -1138,7 +1814,7 @@ std::size_t processPendingPortalTransfers(
       if (teleportEntityThroughPortal(*level->world, req.entity,
                                       req.portalEntryPos, findWorld,
                                       findChunkManager, targetBorder,
-                                      playerTransferHandler)) {
+                                      playerTransferHandler, req.kind)) {
         ++transferred;
       }
     }

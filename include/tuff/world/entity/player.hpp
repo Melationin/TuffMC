@@ -190,6 +190,8 @@ public:
   std::optional<Pos> respawnPos;
   std::string respawnDimensionId = "minecraft:overworld";
   float respawnYaw = 0.0f;
+  bool seenCredits = false;
+  bool wonGame = false;
   int sleepCounter = 0;
   // S-5：TIME_SINCE_REST 统计的受限替代（本仓库没有 stats 系统）。
   // 语义对照 ServerPlayer.tick 的 awardStat(Stats.TIME_SINCE_REST)：

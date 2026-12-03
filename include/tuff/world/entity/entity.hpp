@@ -397,9 +397,10 @@ public:
   /// 无损保留尚未显式建模的原版实体 NBT 字段（如 `Brain` / `Team` / `leash` / `DeathLootTable`）。
   std::unique_ptr<nbt::Tag> extraNbt;
 
-  /// 记录实体停留在下界/末地传送门方块内的蓄力进度与入口位置，用于跨维度传送判定。
+  /// 记录实体停留在下界/末地传送门或末地折跃门方块内的蓄力进度与入口位置，用于跨维度或同维度传送判定。
   struct PortalProcessState {
     bool active = false;
+    PortalKind kind = PortalKind::NetherPortal;
     Pos entryPosition{};
     int portalTime = 0;
     bool insidePortalThisTick = false;
@@ -574,11 +575,12 @@ public:
     return 0;
   }
   virtual bool canUsePortal(bool allowVehicles = false) const;
+  virtual bool canTeleport(const World &from, const World &to) const;
   bool isOnPortalCooldown() const noexcept { return portalCooldown > 0; }
   void setPortalCooldown() { portalCooldown = dimensionChangingDelay(); }
   void setPortalCooldown(int cooldown) { portalCooldown = cooldown; }
   virtual void processPortalCooldown();
-  void setAsInsidePortal(Pos pos);
+  void setAsInsidePortal(Pos pos, PortalKind kind = PortalKind::NetherPortal);
   void handlePortal(World &world);
   void applyFireBlockEffect(World &world, float fireDamage);
   void clearPortalProcess() noexcept { portalProcess_ = {}; }

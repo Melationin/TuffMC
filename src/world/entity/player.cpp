@@ -824,6 +824,8 @@ std::optional<int> WardenSpawnTracker::tryWarn(World &world, Pos pos,
 
 void ServerPlayer::addAdditionalSaveData(nbt::Tag &compound) const {
   LivingEntity::addAdditionalSaveData(compound);
+  nbt_util::putTag(compound, "seenCredits",
+                   nbt::Tag::makeByte(seenCredits ? 1 : 0));
   nbt_util::putTag(compound, "warden_spawn_tracker",
                    codec::encodeNbt(wardenSpawnTracker));
   if (raidOmenPosition_.has_value()) {
@@ -836,6 +838,7 @@ void ServerPlayer::addAdditionalSaveData(nbt::Tag &compound) const {
 
 void ServerPlayer::readAdditionalSaveData(const nbt::Tag &compound) {
   LivingEntity::readAdditionalSaveData(compound);
+  seenCredits = nbt_util::getBool(compound, "seenCredits").value_or(false);
   if (const nbt::Tag *trackerTag =
           nbt_util::getField(compound, "warden_spawn_tracker")) {
     if (auto decoded = codec::decodeNbt<WardenSpawnTracker>(*trackerTag);

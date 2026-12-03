@@ -1785,8 +1785,37 @@ int runServer(int argc, char **argv) {
             if (!targetLevel || !targetLevel->world)
               return false;
 
+            const float rawYaw = req.transition.absoluteYaw.value_or(
+                req.playerEntity->yaw + req.transition.yawDelta);
+            const float newYaw = std::fmod(rawYaw, 360.0f);
+            const float clampedPitch = std::clamp(
+                req.transition.absolutePitch.value_or(req.playerEntity->pitch),
+                -90.0f, 90.0f);
+
             const auto pid =
                 static_cast<std::uint64_t>(owner->session->playerId());
+            if (&req.sourceWorld == &req.targetWorld) {
+              if (req.targetChunkManager) {
+                const Pos ticketBlockPos = req.transition.exitPortalPos;
+                req.targetChunkManager->addPortalTicket(
+                    ChunkTicketPos{ticketBlockPos.x >> 4, ticketBlockPos.z >> 4},
+                    PortalForcer::kTicketRadius);
+                const ChunkTicketPos targetCenter{
+                    static_cast<int>(std::floor(req.transition.position.x)) >> 4,
+                    static_cast<int>(std::floor(req.transition.position.z)) >> 4};
+                (void)req.targetChunkManager->setPlayer(pid, true, targetCenter);
+                (void)req.targetChunkManager->pump();
+              }
+              owner->session->teleportPlayer(req.transition.position, newYaw,
+                                             clampedPitch);
+              if (auto pe = owner->session->playerEntity()) {
+                pe->setDeltaMovement(req.transition.deltaMovement);
+                ++pe->motionRevision;
+              }
+              flushConnection(owner);
+              return true;
+            }
+
             if (req.sourceChunkManager)
               (void)req.sourceChunkManager->removePlayer(pid);
             if (req.targetChunkManager) {
@@ -1819,13 +1848,11 @@ int runServer(int argc, char **argv) {
                   {}, {}, /*syncImmediately=*/false);
             }
 
-            const float newYaw = std::fmod(
-                req.playerEntity->yaw + req.transition.yawDelta, 360.0f);
-            const float clampedPitch =
-                std::clamp(req.playerEntity->pitch, -90.0f, 90.0f);
             owner->session->switchDimension(
                 *targetLevel->world, targetLevel->stem, req.transition.position,
                 newYaw, clampedPitch, req.transition.deltaMovement);
+            if (req.transition.showEndCredits)
+              owner->session->sendGameEvent(4, 0.0f); // WIN_GAME
             flushConnection(owner);
             return true;
           });

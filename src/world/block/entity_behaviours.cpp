@@ -71,12 +71,22 @@ void bubbleColumnEntityInside(World &world, Pos pos, const BlockState &state,
     entity.onInsideBubbleColumn(world, dragDown);
 }
 
-void endPortalEntityInside(World &world, Pos pos, const BlockState &,
-                           Entity &entity, InsideBlockEffectApplier &, bool) {
-  if (entity.canUsePortal(false) && !entity.isOnPortalCooldown()) {
-    entity.setPortalCooldown();
-    world.queuePortalTransfer(entity, pos);
+void endPortalEntityInside(World &, Pos pos, const BlockState &, Entity &entity,
+                           InsideBlockEffectApplier &, bool) {
+  if (entity.canUsePortal(false)) {
+    entity.setAsInsidePortal(pos, PortalKind::EndPortal);
   }
+}
+
+void endGatewayEntityInside(World &world, Pos pos, const BlockState &state,
+                            Entity &entity, InsideBlockEffectApplier &, bool) {
+  if (!entity.canUsePortal(false))
+    return;
+  auto gw = world.getBlockEntity<EndGatewayBlockEntity>(pos);
+  if (!gw || gw->isCoolingDown())
+    return;
+  entity.setAsInsidePortal(pos, PortalKind::EndGateway);
+  EndGatewayBlockEntity::triggerCooldown(world, pos, state, *gw);
 }
 
 template <void (*Fn)(World &, Pos, const BlockState &, Entity &)>
@@ -328,6 +338,8 @@ void bindEntityBlockBehaviours(Block &block) {
     };
   } else if (&block == &Blocks::END_PORTAL) {
     e.entityInside = &endPortalEntityInside;
+  } else if (&block == &Blocks::END_GATEWAY) {
+    e.entityInside = &endGatewayEntityInside;
   } else if (&block == &Blocks::DETECTOR_RAIL) {
     e.entityInside = &forwardEntityInside<railEntityInside>;
   } else if (&block == &Blocks::HOPPER) {
