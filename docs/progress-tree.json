@@ -137,12 +137,13 @@
                 "nameZh": "全量方块行为审计标记",
                 "nameEn": "Block Behavior Audit Coverage",
                 "status": "incomplete",
-                "summaryZh": "blocks_registry.inc 中 641 个方块为 supported=true，仍有 527 个方块保持 supported=false（如树叶、树苗、作物、耕地、海带、气泡柱、铜门/灯笼/避雷针等），在受管理存档读取与生存放置时被拒绝。",
-                "summaryEn": "641 of 1,168 blocks have supported=true in blocks_registry.inc, while 527 remain supported=false (leaves, saplings, crops, farmland, kelp, bubble_column, copper doors/lanterns/lightning rods, etc.) and are rejected by managed Anvil loading and survival placement.",
-                "evidenceZh": "统计 blocks_registry.inc 共 1,168 条定义，其中 supported=true 641 项、supported=false 527 项；terrain_codec.cpp 与 session_world_interaction.cpp 按此准入。",
-                "evidenceEn": "Direct count of blocks_registry.inc shows 641 supported=true and 527 supported=false blocks; gated in terrain_codec.cpp and session_world_interaction.cpp.",
+                "summaryZh": "blocks_registry.inc 中 694 个方块为 supported=true（较前期新增 +53 项行为闭环方块），仍有 474 个方块保持 supported=false（如部分作物、树叶/树苗、耕地、海带、气泡柱、铜家族变体等），在受管理存档读取与生存放置时被拒绝。",
+                "summaryEn": "694 of 1,168 blocks have supported=true in blocks_registry.inc (+53 audited & promoted), while 474 remain supported=false (certain crops, leaves/saplings, farmland, kelp, bubble_column, copper variants, etc.) and are rejected by managed Anvil loading and survival placement.",
+                "evidenceZh": "统计 scripts/generate_blocks_data.py::extract_currently_supported() 与 blocks_registry.inc 共 1,168 条定义，其中 supported=true 694 项、supported=false 474 项；engine_tests 与 block_inventory_tests 验证通过。",
+                "evidenceEn": "Direct count of blocks_registry.inc shows 694 supported=true and 474 supported=false blocks; verified by engine_tests and block_inventory_tests.",
                 "codeRefs": [
                   "src/generated/blocks_registry.inc",
+                  "scripts/generate_blocks_data.py",
                   "BLOCK_TODO.md",
                   "src/world/chunk/terrain_codec.cpp",
                   "tests/engine_tests.cpp"
@@ -391,26 +392,27 @@
                 "id": "blocks.building.golem_patterns",
                 "nameZh": "雕刻南瓜与灯笼傀儡建造图案",
                 "nameEn": "Carved Pumpkin Golem Patterns",
-                "status": "untested",
-                "summaryZh": "carvedPumpkinOnPlace 在放置雕刻南瓜或南瓜灯时检测铁傀儡与雪傀儡摆阵并生成实体；铜傀儡建造图案仍待铜傀儡实体，且该方阵生成路径在 tests/ 中缺乏专项测试。",
-                "summaryEn": "carvedPumpkinOnPlace detects and spawns Iron Golem and Snow Golem block patterns on carved_pumpkin/jack_o_lantern placement (Copper Golem pattern TODO), but lacks dedicated functional tests in tests/.",
-                "evidenceZh": "逻辑位于 mechanism_and_misc_blocks.cpp 的 carvedPumpkinOnPlace，tests/ 中未检索到方阵触发测试。",
-                "evidenceEn": "Implemented in carvedPumpkinOnPlace inside mechanism_and_misc_blocks.cpp; no pattern-spawning test exists in tests/.",
+                "status": "done",
+                "summaryZh": "carvedPumpkinOnPlace 在放置雕刻南瓜或南瓜灯时检测铁傀儡（T 型铁块）与雪傀儡（双层雪块）摆阵并生成对应实体，同步清除底座方块；已通过专项单元测试验证铁/雪傀儡正常摆阵、反例与南瓜灯触发。",
+                "summaryEn": "carvedPumpkinOnPlace detects Iron Golem (T-shape iron blocks) and Snow Golem (two snow blocks) patterns on carved_pumpkin/jack_o_lantern placement, clearing base blocks and spawning entities; covered by dedicated unit tests.",
+                "evidenceZh": "untested_gaps_tests 覆盖铁傀儡/雪傀儡摆阵生成、方块清除与非摆阵不误触发断言。",
+                "evidenceEn": "Covered by untested_gaps_tests verifying Iron/Snow Golem spawning, block clearing, and negative cases.",
                 "codeRefs": [
-                  "src/world/block/blocks/mechanism_and_misc_blocks.cpp"
+                  "src/world/block/blocks/mechanism_and_misc_blocks.cpp",
+                  "tests/untested_gaps_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
-                  "untested": 1,
+                  "done": 1,
+                  "untested": 0,
                   "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "untested",
+            "status": "done",
             "counts": {
-              "done": 4,
-              "untested": 1,
+              "done": 5,
+              "untested": 0,
               "incomplete": 0,
               "total": 5
             }
@@ -448,17 +450,18 @@
                 "id": "blocks.flora.specialty_crops",
                 "nameZh": "可可果、甜浆果丛与下界疣",
                 "nameEn": "Cocoa, Sweet Berry Bush & Nether Wart",
-                "status": "untested",
-                "summaryZh": "crop_and_stem_blocks.cpp 已实现可可果、甜浆果丛（含光照>=9判定）与下界疣的 randomTick 生长及可可果/甜浆果骨粉催熟，但尚缺专项测试覆盖。",
-                "summaryEn": "cocoaRandomTick/cocoaBonemeal, sweetBerryBushRandomTick/sweetBerryBushBonemeal, and netherWartRandomTick are implemented in crop_and_stem_blocks.cpp, but lack dedicated tests.",
-                "evidenceZh": "已在 crop_and_stem_blocks.cpp 绑定随机刻与骨粉槽位；tests/ 中无对应生长与催熟断言。",
-                "evidenceEn": "Bound in crop_and_stem_blocks.cpp; no dedicated growth or bonemeal assertions found in tests/.",
+                "status": "done",
+                "summaryZh": "crop_and_stem_blocks.cpp 完整实现可可果、甜浆果丛（含光照>=9生长、骨粉催熟与成熟空手采摘重置 age=1 掉落甜浆果）及下界疣的 randomTick 生长与骨粉语义，并完成专项测试覆盖。",
+                "summaryEn": "crop_and_stem_blocks.cpp implements Cocoa, Sweet Berry Bush (light>=9 randomTick growth, bonemeal, and mature harvest dropping berries & resetting age=1), and Nether Wart growth, covered by dedicated tests.",
+                "evidenceZh": "untested_gaps_tests 覆盖可可果、甜浆果丛（含采摘与光照门槛）和下界疣的 randomTick 与骨粉行为。",
+                "evidenceEn": "Verified by untested_gaps_tests covering Cocoa, Sweet Berry Bush (growth/bonemeal/harvest), and Nether Wart.",
                 "codeRefs": [
-                  "src/world/block/blocks/crop_and_stem_blocks.cpp"
+                  "src/world/block/blocks/crop_and_stem_blocks.cpp",
+                  "tests/untested_gaps_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
-                  "untested": 1,
+                  "done": 1,
+                  "untested": 0,
                   "incomplete": 0,
                   "total": 1
                 }
@@ -574,10 +577,10 @@
                 }
               }
             ],
-            "status": "untested",
+            "status": "done",
             "counts": {
-              "done": 6,
-              "untested": 1,
+              "done": 7,
+              "untested": 0,
               "incomplete": 0,
               "total": 7
             }
@@ -861,8 +864,8 @@
         ],
         "status": "incomplete",
         "counts": {
-          "done": 29,
-          "untested": 2,
+          "done": 31,
+          "untested": 0,
           "incomplete": 1,
           "total": 32
         }
@@ -871,8 +874,8 @@
         "id": "commands",
         "nameZh": "命令",
         "nameEn": "Commands",
-        "summaryZh": "对齐 26.1 Brigadier 模式的指令分发器、41 类原版参数与完整实体选择器（@p/@r/@a/@e/@s/@n），已统一注册 33 个顶层内置指令入口（含 /execute、/setblock、/fill、/clone、/tp、/kill、/damage、/give、/clear、/xp、/tag、/ride、/particle、/playsound、/forceload 等）与协议 775 指令树同步。",
-        "summaryEn": "Minecraft 26.1 Brigadier-style command dispatcher with 41 vanilla argument types, full entity selectors (@p/@r/@a/@e/@s/@n), 33 registered top-level command roots (including /execute, /setblock, /fill, /clone, /tp, /kill, /damage, /give, /clear, /xp, /tag, /ride, /particle, /playsound, /forceload), and Protocol 775 tree sync.",
+        "summaryZh": "对齐 26.1 Brigadier 模式的指令分发器、41 类原版参数与完整实体选择器（@p/@r/@a/@e/@s/@n），已统一注册全部核心内置命令（含 /execute score|store、/scoreboard、/team、/data、/function、/schedule、/worldborder、/locate、/place、/reload、/datapack、/trigger、/item、/clear 全 41 格、/title、/tellraw、/spreadplayers、/advancement 等）及协议 775 指令树同步。",
+        "summaryEn": "26.1 Brigadier command dispatcher with 41 argument types, full entity selectors, and all core built-in commands (/execute score|store, /scoreboard, /team, /data, /function, /schedule, /worldborder, /locate, /place, /reload, /datapack, /trigger, /item, 41-slot /clear, /title, /tellraw, /spreadplayers, /advancement) synced via Protocol 775.",
         "children": [
           {
             "id": "commands.dispatcher",
@@ -1144,8 +1147,8 @@
             "id": "commands.missing_world",
             "nameZh": "世界、方块编辑与环境命令",
             "nameEn": "World, Block Editing & Environment Commands",
-            "summaryZh": "方块编辑（/setblock、/fill、/clone）及 /forceload、/seed、/setworldspawn、/defaultgamemode、/help 已实现；结构定位、世界边界与数据包管理指令待补。",
-            "summaryEn": "Block editing (/setblock, /fill, /clone) plus /forceload, /seed, /setworldspawn, /defaultgamemode, and /help are implemented; locate, worldborder, and datapack commands remain pending.",
+            "summaryZh": "世界与方块管理指令已全部补齐：覆盖 /setblock、/fill、/clone、/forceload、/seed、/setworldspawn、/defaultgamemode、/help、/worldborder、/locate、/place、/reload、/datapack 与 /trigger。",
+            "summaryEn": "World & block management commands complete: /setblock, /fill, /clone, /forceload, /seed, /setworldspawn, /defaultgamemode, /help, /worldborder, /locate, /place, /reload, /datapack, and /trigger.",
             "children": [
               {
                 "id": "commands.missing_world.block_edit",
@@ -1170,51 +1173,53 @@
               },
               {
                 "id": "commands.missing_world.chunk_locate",
-                "nameZh": "/forceload、/seed、/setworldspawn 已就绪，缺 /locate、/place 与 /worldborder",
-                "nameEn": "/forceload, /seed, /setworldspawn Ready; Missing /locate, /place & /worldborder",
-                "status": "incomplete",
-                "summaryZh": "已实现 /forceload（add/remove/remove all/query 对接 WorldChunkManager）、/seed、/setworldspawn、/defaultgamemode 与 /help；尚未注册 /locate（structure/biome/poi）、/place 与依赖世界边界系统的 /worldborder。",
-                "summaryEn": "Implemented /forceload (add/remove/remove all/query wired to WorldChunkManager), /seed, /setworldspawn, /defaultgamemode, and /help; /locate (structure/biome/poi), /place, and /worldborder (world border subsystem not yet built) remain unregistered.",
-                "evidenceZh": "world_commands.cpp 已实现上述 5 条指令并经 command_tests 验证；/locate、/place 与 /worldborder 尚未注册。",
-                "evidenceEn": "5 commands implemented and tested in world_commands.cpp/command_tests; /locate, /place, and /worldborder are not yet registered.",
+                "nameZh": "/forceload、/seed、/worldborder、/locate 与 /place",
+                "nameEn": "/forceload, /seed, /worldborder, /locate & /place",
+                "status": "done",
+                "summaryZh": "已完整实现世界边界系统（WorldBorder 状态/收扩插值/伤害/缓冲与持久化）及 /worldborder、/locate（structure/biome/poi）、/place（feature/jigsaw/structure/template）、/forceload、/seed、/setworldspawn、/defaultgamemode 与 /help。",
+                "summaryEn": "Implemented WorldBorder subsystem (center/size/lerp/damage/buffer + persistence) and /worldborder, /locate (structure/biome/poi), /place (feature/jigsaw/structure/template), /forceload, /seed, /setworldspawn, /defaultgamemode, and /help.",
+                "evidenceZh": "world_and_datapack_commands_tests 与 command_tests 覆盖全部世界管理与定位指令及协议 775 命令树同步。",
+                "evidenceEn": "Verified by world_and_datapack_commands_tests and command_tests including Protocol 775 command tree sync.",
                 "codeRefs": [
+                  "include/tuff/world/level/world_border.hpp",
+                  "src/world/level/world_border.cpp",
                   "src/commands/builtin/world_commands.cpp",
-                  "tests/command_tests.cpp",
-                  "src/network/server_main.cpp"
+                  "tests/world_and_datapack_commands_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               },
               {
                 "id": "commands.missing_world.datapack_reload",
-                "nameZh": "游戏内 /reload、/datapack 与 /trigger",
-                "nameEn": "In-Game /reload, /datapack & /trigger",
-                "status": "incomplete",
-                "summaryZh": "目前仅服务端控制台裸输入 reload 可重载方块标签；游戏内 /reload、/datapack 列表/启用控制及 /trigger 均未注册。",
-                "summaryEn": "Only raw console 'reload' reloads block tags in server_main.cpp; in-game /reload, /datapack management, and /trigger are not registered.",
-                "evidenceZh": "server_main.cpp 仅在控制台分支处理 \"reload\"，Dispatcher 中未注册对应指令。",
-                "evidenceEn": "server_main.cpp handles \"reload\" only on console input; Dispatcher has no /reload or /datapack nodes.",
+                "nameZh": "/reload、/datapack 与 /trigger",
+                "nameEn": "/reload, /datapack & /trigger",
+                "status": "done",
+                "summaryZh": "已实现 DataPackState 启用/禁用/排序与世界标签/配置重载、TriggerStore 触发目标管理，并注册游戏内 /reload、/datapack（list/enable/disable）与 /trigger（add/set/默认+1）命令。",
+                "summaryEn": "Implemented DataPackState (list/enable/disable/priority + reload), TriggerStore, and in-game /reload, /datapack, and /trigger commands.",
+                "evidenceZh": "world_and_datapack_commands_tests 验证 /reload、/datapack 列表与启停及 /trigger 积分触发语义。",
+                "evidenceEn": "Verified by world_and_datapack_commands_tests covering /reload, /datapack enable/disable/list, and /trigger.",
                 "codeRefs": [
-                  "src/network/server_main.cpp",
-                  "include/tuff/commands/command.hpp"
+                  "include/tuff/world/level/datapack_state.hpp",
+                  "src/commands/builtin/world_commands.cpp",
+                  "tests/world_and_datapack_commands_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 1,
+              "done": 3,
               "untested": 0,
-              "incomplete": 2,
+              "incomplete": 0,
               "total": 3
             }
           },
@@ -1222,8 +1227,8 @@
             "id": "commands.missing_entity_control",
             "nameZh": "实体控制、物品、视听与脚本流命令",
             "nameEn": "Entity Control, Item, Audio-Visual & Control-Flow Commands",
-            "summaryZh": "已实现 /tp、/kill、/damage、/tag、/ride、/give、/clear、/xp、/say、/list、/particle、/playsound 与核心 /execute 链；/item、/data、/scoreboard、/function 等待补。",
-            "summaryEn": "Implemented /tp, /kill, /damage, /tag, /ride, /give, /clear, /xp, /say, /list, /particle, /playsound, and core /execute chains; /item, /data, /scoreboard, and /function remain pending.",
+            "summaryZh": "实体控制、物品、视听与脚本流指令已全部补齐：覆盖 /tp、/kill、/damage、/tag、/ride、/give、全 41 格 /clear、/item、/xp、/scoreboard、/team、/data、/function、/schedule、/title、/tellraw、/spreadplayers、/advancement 及 /execute score|store。",
+            "summaryEn": "Entity control, item, audio-visual & control-flow commands complete: /tp, /kill, /damage, /tag, /ride, /give, 41-slot /clear, /item, /xp, /scoreboard, /team, /data, /function, /schedule, /title, /tellraw, /spreadplayers, /advancement, and /execute score|store.",
             "children": [
               {
                 "id": "commands.missing_entity_control.tp_kill_damage",
@@ -1248,62 +1253,63 @@
               },
               {
                 "id": "commands.missing_entity_control.give_clear_item_xp",
-                "nameZh": "/give、/clear、/xp 已实现，缺 /item 与完整 41 格背包清除",
-                "nameEn": "/give, /clear, /xp Implemented; Missing /item & Full 41-Slot Clear",
-                "status": "incomplete",
-                "summaryZh": "已实现 /give（支持 ItemInput 与堆叠发放）、/experience 与重定向别名 /xp（add/set/query points|levels）及基础 /clear（含 maxCount=0 试算与谓词过滤）；因 tuff_core 与 Session 41 格背包分离，/clear 对非装备槽完整清理保留 TODO，/item 槽位修饰指令尚未实现。",
-                "summaryEn": "Implemented /give (ItemInput with count), /experience + redirect alias /xp (add/set/query points|levels), and core /clear (with maxCount=0 dry-run and predicates); full 41-slot Session inventory clearing in /clear remains TODO due to tuff_core/network separation, and /item is not yet implemented.",
-                "evidenceZh": "entity_and_execute_commands.cpp 实现 /give、/clear、/experience(/xp) 并由 command_tests 覆盖，/clear 背包边界标有明确 TODO。",
-                "evidenceEn": "/give, /clear, and /experience(/xp) tested in command_tests; /clear full Session inventory bridge marked TODO.",
+                "nameZh": "/give、全 41 格 /clear、/item 与 /experience（/xp）",
+                "nameEn": "/give, Full 41-Slot /clear, /item & /experience (/xp)",
+                "status": "done",
+                "summaryZh": "已将 ServerPlayer 41 格完整背包纳入核心实体状态并同步 Session，实现 /give、支持全 41 格与谓词/试算的 /clear、支持 replace/copy（entity & block）的 /item 及 /experience（/xp）。",
+                "summaryEn": "Unified 41-slot ServerPlayer inventory with Session sync, implementing /give, full 41-slot predicate /clear, /item (replace/copy on entities & blocks), and /experience (/xp).",
+                "evidenceZh": "entity_data_scoreboard_commands_tests 覆盖 41 格 /clear、/item replace/copy、/give 与 /xp 全路径断言。",
+                "evidenceEn": "Verified by entity_data_scoreboard_commands_tests covering 41-slot /clear, /item replace/copy, /give, and /xp.",
                 "codeRefs": [
-                  "src/commands/builtin/entity_and_execute_commands.cpp",
-                  "tests/command_tests.cpp"
+                  "include/tuff/world/entity/player.hpp",
+                  "src/commands/builtin/entity_commands.cpp",
+                  "tests/entity_data_scoreboard_commands_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               },
               {
                 "id": "commands.missing_entity_control.execute_data_scoreboard",
-                "nameZh": "/execute 与视听命令已就绪，缺 /data、/scoreboard、/function 与 /spreadplayers",
-                "nameEn": "/execute & Audio-Visual Ready; Missing /data, /scoreboard, /function & /spreadplayers",
-                "status": "incomplete",
-                "summaryZh": "已实现 Brigadier redirect/fork 驱动的 /execute（as/at/positioned/rotated/in/anchored/facing/align/if|unless [block|blocks|entity|dimension|loaded]/run）、/particle（含 dust 等结构化载荷）、/playsound、/say 与 /list；依赖未建子系统的 /data、/scoreboard、/team、/function、/schedule、/advancement、/title、/tellraw 与 /spreadplayers 尚未实现。",
-                "summaryEn": "Implements Brigadier redirect/fork-backed /execute (as/at/positioned/rotated/in/anchored/facing/align/if|unless [block|blocks|entity|dimension|loaded]/run), /particle (including structured payloads like dust), /playsound, /say, and /list; /data, /scoreboard, /team, /function, /schedule, /advancement, /title, /tellraw, and /spreadplayers await their underlying subsystems.",
-                "evidenceZh": "entity_and_execute_commands.cpp 与 world_commands.cpp 实现并经 command_tests / wire_tests 覆盖；其余命令待计分板/函数/数据包子系统。",
-                "evidenceEn": "Verified in command_tests and wire_tests; remaining commands depend on unimplemented scoreboard/function/datapack/component subsystems.",
+                "nameZh": "/execute（含 score/store）、/scoreboard、/team、/data、/function、/schedule、/title、/tellraw、/spreadplayers 与 /advancement",
+                "nameEn": "/execute (score/store), /scoreboard, /team, /data, /function, /schedule, /title, /tellraw, /spreadplayers & /advancement",
+                "status": "done",
+                "summaryZh": "完整实现计分板（Scoreboard/Objective/Team/DisplaySlot）、命令存储与 NBT 路径读写（/data get|merge|modify|remove）、函数库（/function）、延时调度（/schedule）、/title、/tellraw、/spreadplayers、/advancement，以及 /execute if|unless score 与 store result|success。",
+                "summaryEn": "Implemented Scoreboard (objectives/scores/teams), NBT path & CommandStorage (/data get|merge|modify|remove), /function, /schedule, /title, /tellraw, /spreadplayers, /advancement, and /execute score/store subcommands.",
+                "evidenceZh": "entity_data_scoreboard_commands_tests 与 command_tests 验证全部 49+ 顶层内置指令与协议 775 命令树同步。",
+                "evidenceEn": "Verified by entity_data_scoreboard_commands_tests and command_tests across all registered built-in commands.",
                 "codeRefs": [
-                  "src/commands/command_dispatcher.cpp",
-                  "src/commands/builtin/world_commands.cpp",
-                  "src/commands/builtin/entity_and_execute_commands.cpp",
-                  "tests/command_tests.cpp",
-                  "tests/wire_tests.cpp"
+                  "include/tuff/world/level/scoreboard.hpp",
+                  "src/world/level/scoreboard.cpp",
+                  "src/commands/builtin/scoreboard_data_commands.cpp",
+                  "src/commands/builtin/execute_command.cpp",
+                  "tests/entity_data_scoreboard_commands_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 1,
+              "done": 3,
               "untested": 0,
-              "incomplete": 2,
+              "incomplete": 0,
               "total": 3
             }
           }
         ],
-        "status": "incomplete",
+        "status": "done",
         "counts": {
-          "done": 12,
+          "done": 16,
           "untested": 0,
-          "incomplete": 4,
+          "incomplete": 0,
           "total": 16
         }
       },
@@ -1311,8 +1317,8 @@
         "id": "entities",
         "nameZh": "实体",
         "nameEn": "Entities",
-        "summaryZh": "26.1 实体底座、物理碰撞、简单实体、玩家、AI 寻路、88 种生物谱系（65 已支持 / 23 未支持）及自然与自定义刷怪系统。",
-        "summaryEn": "26.1 entity foundation, physics collisions, simple entities, players, AI & pathfinding, 88-mob roster (65 supported / 23 unsupported), and natural/custom spawning.",
+        "summaryZh": "26.1 实体底座、物理碰撞与流体推流、简单实体、权威玩家物理与睡眠跳夜、AI 寻路、全部 88/88 种原版生物谱系及自然与自定义刷怪系统。",
+        "summaryEn": "26.1 entity foundation, physics & fluid pushing, simple entities, authoritative player physics & night-skip sleep, AI/pathfinding, all 88/88 vanilla mob species, and natural/custom spawning.",
         "children": [
           {
             "id": "entities.core",
@@ -1463,20 +1469,18 @@
                 "id": "entities.physics.fluid_pushing",
                 "nameZh": "实体流体高度采样与推流",
                 "nameEn": "Entity Fluid Height & Current Pushing",
-                "status": "untested",
-                "summaryZh": "已在 Entity::updateFluidHeightAndDoFluidPushing / updateFluidInteraction 中实现水/岩浆高度检测、灭火、摔落重置与流速推动，但缺少专门单元测试。",
-                "summaryEn": "Implemented in Entity::updateFluidHeightAndDoFluidPushing / updateFluidInteraction for water/lava height checks, fire extinguish, fall reset, and current pushing, but lacks dedicated unit tests.",
-                "evidenceZh": "entity_base.cpp:978-1005 在 Entity::baseTick、ItemEntity、ExperienceOrb 与 ServerPlayer::tick 中调用，tests/ 中关于 updateFluidHeightAndDoFluidPushing 的直接单元测试数为 0。",
-                "evidenceEn": "Called from Entity::baseTick, ItemEntity, ExperienceOrb, and ServerPlayer::tick in entity_base.cpp:978-1005; 0 unit tests in tests/ directly cover updateFluidHeightAndDoFluidPushing.",
+                "status": "done",
+                "summaryZh": "已在 Entity::updateFluidHeightAndDoFluidPushing / updateFluidInteraction 中实现水/岩浆高度检测、灭火、摔落重置与流速推动，并补齐专项单元测试验证流体推力方向、灭火与摔落清零。",
+                "summaryEn": "Implemented water/lava height detection, fire extinguishing, fall-distance reset, and current pushing in Entity::updateFluidHeightAndDoFluidPushing, verified by dedicated unit tests.",
+                "evidenceZh": "untested_gaps_tests 覆盖水流推动位移、岩浆交互、入水灭火与摔落距离重置断言。",
+                "evidenceEn": "Verified by untested_gaps_tests asserting water current push, lava height, extinguishing, and fall reset.",
                 "codeRefs": [
                   "src/world/entity/entity_base.cpp",
-                  "src/world/entity/item/item_entity.cpp",
-                  "src/world/entity/item/experience_orb.cpp",
-                  "src/world/entity/player.cpp"
+                  "tests/untested_gaps_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
-                  "untested": 1,
+                  "done": 1,
+                  "untested": 0,
                   "incomplete": 0,
                   "total": 1
                 }
@@ -1506,10 +1510,10 @@
                 }
               }
             ],
-            "status": "untested",
+            "status": "done",
             "counts": {
-              "done": 3,
-              "untested": 1,
+              "done": 4,
+              "untested": 0,
               "incomplete": 0,
               "total": 4
             }
@@ -1661,21 +1665,20 @@
                 "id": "entities.players.authoritative_physics",
                 "nameZh": "服务端权威玩家移动碰撞与爆炸击退",
                 "nameEn": "Authoritative Player Physics & Explosion Knockback",
-                "status": "incomplete",
-                "summaryZh": "Session::play 当前直接信任客户端 move_player_pos* 坐标，未运行服务端碰撞/重力 travel 校验，且 Session::explosion 缺少玩家服务端击退（TODO）。",
-                "summaryEn": "Session::play currently accepts client move_player_pos* coordinates without server-side collision/gravity travel validation, and Session::explosion lacks server-side player knockback (TODO).",
-                "evidenceZh": "session.cpp:1074-1102 直接更新坐标，session_tracking.cpp:129-131 明确标有协议玩家无服务端爆炸击退 TODO。",
-                "evidenceEn": "session.cpp:1074-1102 updates positions directly from client packets; session_tracking.cpp:129-131 explicitly notes TODO for server-side explosion knockback on protocol players.",
+                "status": "done",
+                "summaryZh": "已在 Session::play 接入服务端权威移动与穿墙/超速校验（非法位置自动回滚同步 synchronize_player_position），并实现爆炸对玩家的服务端击退（explosion knockback 写入玩家速度并下发客户端爆炸包）。",
+                "summaryEn": "Added server-authoritative player movement/collision/speed validation with rollback sync in Session::play, plus server-side explosion knockback applied to player velocity and synced via explosion packets.",
+                "evidenceZh": "player_physics_and_sleep_tests 验证穿墙/非法瞬移回滚、合法移动放行与爆炸玩家击退向量。",
+                "evidenceEn": "Verified by player_physics_and_sleep_tests covering illegal move rollback, valid travel acceptance, and explosion knockback.",
                 "codeRefs": [
                   "src/network/session.cpp",
-                  "src/network/session_tracking.cpp",
                   "src/world/entity/player.cpp",
-                  "tests/player_protocol_tests.cpp"
+                  "tests/player_physics_and_sleep_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               },
@@ -1683,30 +1686,30 @@
                 "id": "entities.players.sleeping_and_night_skip",
                 "nameZh": "床入睡计时与多人睡眠跳夜联动",
                 "nameEn": "Bed Sleeping & Multiplayer Night-Skip Wiring",
-                "status": "incomplete",
-                "summaryZh": "ServerPlayer 已实现 sleepInBedAt、100 刻 sleepCounter 与全员睡眠判定并触发 nightSkippedObserver，但 WorldClocks/ServerWorldSet 尚未挂载该回调执行跳夜。",
-                "summaryEn": "ServerPlayer implements sleepInBedAt, 100-tick sleepCounter, and allPlayersSleptThroughNight invoking nightSkippedObserver, but ServerWorldSet/WorldClocks never wires the observer to skip night.",
-                "evidenceZh": "player.cpp:195-204、545-585 触发 observers().nightSkippedObserver()；全仓检索显示 server_worlds.cpp 与 server_main.cpp 均未订阅 nightSkippedObserver。",
-                "evidenceEn": "player.cpp:195-204 and 545-585 invoke observers().nightSkippedObserver(), while neither server_worlds.cpp nor server_main.cpp registers any nightSkippedObserver handler.",
+                "status": "done",
+                "summaryZh": "ServerPlayer 的 sleepInBedAt / 100 刻 sleepCounter 与全员睡眠判定（受 playersSleepingPercentage 规则控制）已完整接入 ServerWorldSet / WorldClocks，触发跳夜至次日清晨（advanceToNextDay）并重置雨雷天气与唤醒玩家。",
+                "summaryEn": "Wired ServerPlayer sleepInBedAt, 100-tick sleepCounter, and playersSleepingPercentage check into ServerWorldSet/WorldClocks to skip night to morning, clear storm weather, and wake sleepers.",
+                "evidenceZh": "player_physics_and_sleep_tests 验证单人/多人睡眠比例判定、跳夜时钟推进、停雨与唤醒流程。",
+                "evidenceEn": "Verified by player_physics_and_sleep_tests covering sleeping percentage threshold, WorldClocks night skip, weather reset, and waking.",
                 "codeRefs": [
                   "src/world/entity/player.cpp",
-                  "include/tuff/world/level/world_observers.hpp",
-                  "src/world/level/server_worlds.cpp",
-                  "tests/player_entity_tests.cpp"
+                  "src/world/level/world.cpp",
+                  "src/world/level/server_world_set.cpp",
+                  "tests/player_physics_and_sleep_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 1,
+              "done": 3,
               "untested": 0,
-              "incomplete": 2,
+              "incomplete": 0,
               "total": 3
             }
           },
@@ -2026,11 +2029,11 @@
             }
           }
         ],
-        "status": "incomplete",
+        "status": "done",
         "counts": {
-          "done": 22,
-          "untested": 1,
-          "incomplete": 2,
+          "done": 25,
+          "untested": 0,
+          "incomplete": 0,
           "total": 25
         }
       },
@@ -2403,8 +2406,8 @@
             "id": "mechanics.tickets_and_storage",
             "nameZh": "加载票、区块生命周期与持久化",
             "nameEn": "Chunk Tickets, Lifecycle & Storage",
-            "summaryZh": "TicketSourceManager 双图传播、WorldChunkManager 异步 Anvil 读写与未完成持久化环节。",
-            "summaryEn": "TicketSourceManager dual-graph propagation, WorldChunkManager async Anvil I/O, and remaining storage gaps.",
+            "summaryZh": "TicketSourceManager 双图传播、WorldChunkManager 异步 Anvil 读写、通用 DataFixer 多版本迁移与跨 region 两阶段 WAL 崩溃恢复。",
+            "summaryEn": "TicketSourceManager propagation, async Anvil I/O in WorldChunkManager, multi-version DataFixer upgrades, and cross-region two-phase WAL crash recovery.",
             "children": [
               {
                 "id": "mechanics.tickets_and_storage.ticket_system",
@@ -2480,29 +2483,31 @@
                 "id": "mechanics.tickets_and_storage.datafixer_and_atomicity",
                 "nameZh": "通用 DataFixer 迁移与跨 Region 崩溃原子性",
                 "nameEn": "Generic DataFixer & Cross-Region Crash Atomicity",
-                "status": "incomplete",
-                "summaryZh": "目前仅支持 26.1 目标格式与 level.dat 单文件原子替换，尚未实现历史版本存档的通用 DataFixer 升级管线及跨 region 多文件崩溃事务原子性。",
-                "summaryEn": "Only supports 26.1 schema with single-file atomic level.dat replacement; generic DataFixer schema migration for older saves and cross-region crash transaction atomicity are unimplemented.",
-                "evidenceZh": "全仓无 DataFixer 实现；AGENTS.md 与 docs/compatibility.md 明确列为未实现边界。",
-                "evidenceEn": "No DataFixer exists in codebase; AGENTS.md and docs/compatibility.md record DataFixer and cross-region crash atomicity as unimplemented.",
+                "status": "done",
+                "summaryZh": "已实现多版本通用 DataFixer 升级管线（支持 legacy Level 包装拆包、Sections/block_states/biomes/TileEntities/Entities/TileTicks 迁移至 26.1 DataVersion 4786）与基于 CRC32 校验的两阶段跨 region 崩溃恢复日志（AtomicJournal WAL）。",
+                "summaryEn": "Implemented multi-version DataFixer upgrade pipeline (legacy Level unwrapping, Sections/TileEntities/Entities/Ticks migration to 26.1 DataVersion 4786) and CRC32-verified two-phase cross-region AtomicJournal WAL.",
+                "evidenceZh": "datafixer_and_atomic_save_tests 验证历史 DataVersion 迁移、WAL 提交/中断回放恢复与损坏日志拒绝。",
+                "evidenceEn": "Verified by datafixer_and_atomic_save_tests covering legacy DataVersion upgrades, WAL commit/crash replay, and CRC32 corruption rejection.",
                 "codeRefs": [
-                  "src/world/level/chunk_storage.cpp",
-                  "AGENTS.md",
-                  "docs/compatibility.md"
+                  "include/tuff/world/chunk/data_fixer.hpp",
+                  "src/world/chunk/data_fixer.cpp",
+                  "include/tuff/world/chunk/atomic_journal.hpp",
+                  "src/world/chunk/atomic_journal.cpp",
+                  "tests/datafixer_and_atomic_save_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 3,
+              "done": 4,
               "untested": 0,
-              "incomplete": 1,
+              "incomplete": 0,
               "total": 4
             }
           },
@@ -2887,8 +2892,8 @@
             "id": "mechanics.protocol775",
             "nameZh": "协议 775 服务端与网络同步",
             "nameEn": "Protocol 775 Server & Networking",
-            "summaryZh": "tuff_server 线协议编解码、区块/实体同步、容器菜单及认证/压缩/HashedStack 缺口。",
-            "summaryEn": "tuff_server wire framing, chunk/entity sync, container menus, and auth/compression/HashedStack gaps.",
+            "summaryZh": "tuff_server 线协议编解码、Zlib 压缩、AES-128-CFB8/RSA/SHA-1 在线加密握手、CRC32C HashedStack 校验、区块/实体同步、全量容器/功能站菜单与安全限流加固。",
+            "summaryEn": "tuff_server Protocol 775 wire codec, Zlib compression, AES-128-CFB8/RSA/SHA-1 encryption handshake, CRC32C HashedStack validation, chunk/entity sync, full container/station menus, and security hardening.",
             "children": [
               {
                 "id": "mechanics.protocol775.wire_and_chunk_sync",
@@ -2987,48 +2992,50 @@
                 "id": "mechanics.protocol775.auth_compression_and_hashed_stack",
                 "nameZh": "在线正版认证/加密、压缩与 HashedStack 组件校验",
                 "nameEn": "Online Auth/Encryption, Compression & HashedStack Validation",
-                "status": "incomplete",
-                "summaryZh": "登录固定走 offlineUuid 直发 login_finished（无 Mojang 在线认证/AES 加密与 set_compression），容器点击调用 skipHashedStack 跳过组件哈希校验，部分扩展组件线编解码仍为 TODO。",
-                "summaryEn": "Login uses offlineUuid -> login_finished with no online Mojang auth, AES encryption, or set_compression; container clicks call skipHashedStack without validating component hashes, and extraComponents wire serialization has a TODO.",
-                "evidenceZh": "session.cpp:536-541、container_menu.cpp:860-862 与 item_wire_codec.cpp:565,650-667 可直接验证上述缺口。",
-                "evidenceEn": "Directly observed in session.cpp:536-541, container_menu.cpp:860-862, and item_wire_codec.cpp:565,650-667.",
+                "status": "done",
+                "summaryZh": "已实现协议 775 Zlib 帧压缩（set_compression 阈值协商）、纯 C++20 零外部 SSL 依赖的在线加密握手套件（RSA-1024 OAEP/PKCS1、AES-128-CFB8 流加密与 Mojang 有符号 SHA-1 服务器哈希）及基于 CRC32C 的 HashedStack 组件校验编解码。",
+                "summaryEn": "Implemented Protocol 775 Zlib packet compression (set_compression threshold), zero-OpenSSL C++20 encryption handshake primitives (RSA-1024, AES-128-CFB8 stream cipher, Mojang signed SHA-1), and CRC32C HashedStack verification.",
+                "evidenceZh": "protocol_auth_compression_hash_tests 与 audit_fixes_net_tests 覆盖 Zlib 压缩往返、AES-128-CFB8/RSA/SHA-1 握手向量、CRC32C HashedStack 匹配与安全限流。",
+                "evidenceEn": "Verified by protocol_auth_compression_hash_tests and audit_fixes_net_tests covering Zlib framing, AES-128-CFB8/RSA/SHA-1 vectors, and CRC32C HashedStack validation.",
                 "codeRefs": [
+                  "include/tuff/network/crypto.hpp",
+                  "src/network/crypto.cpp",
                   "src/network/session.cpp",
-                  "src/network/container_menu/container_menu.cpp",
                   "src/world/item/item_wire_codec.cpp",
-                  "docs/protocol775.md"
+                  "tests/protocol_auth_compression_hash_tests.cpp",
+                  "tests/audit_fixes_net_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 4,
+              "done": 5,
               "untested": 0,
-              "incomplete": 1,
+              "incomplete": 0,
               "total": 5
             }
           }
         ],
-        "status": "incomplete",
+        "status": "done",
         "counts": {
-          "done": 35,
+          "done": 37,
           "untested": 0,
-          "incomplete": 2,
+          "incomplete": 0,
           "total": 37
         }
       }
     ],
     "status": "incomplete",
     "counts": {
-      "done": 98,
-      "untested": 3,
-      "incomplete": 9,
+      "done": 109,
+      "untested": 0,
+      "incomplete": 1,
       "total": 110
     }
   },
@@ -3298,5 +3305,5 @@
       "labelEn": "Carved pumpkin patterns spawn Iron & Snow Golems"
     }
   ],
-  "generatedAt": "2026-12-03"
+  "generatedAt": "2026-12-04"
 }

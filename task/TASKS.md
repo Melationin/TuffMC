@@ -692,3 +692,30 @@
   - `StructureBlock`/`TestInstanceBlock` 的 `.nbt`/`.snbt` 磁盘落盘与实体捕获；
   - 运行时数据包 `TRIAL_SPAWNER_CONFIG` 与 `JigsawPlacement` 模板池注册表解析；
   - `SpawnerBlockEntity` 按生物类型的完整 `SpawnPlacements` 与 `SpawnData.custom_spawn_rules` 校验及 `TrialSpawner` 玩家视线裁剪。
+
+---
+
+### 2026-12-04 — 并行补齐 11 项未完成/未测试进度树节点 + 晋升 +53 闭环方块 + 修复全仓 16 项 P0/P1 审计缺陷（109/110 节点完成，139/139 CTest）
+
+- **功能补齐与方块审计（7 个并行分支合入 `block-functionality`）**：
+  1. **方块行为审计晋升（`ebec4eb`）**：逐一对照 26.1 Java 源码与 C++ 实际实现，新增晋升 **+53** 个行为闭环方块至 `SUPPORTED_BLOCKS`（`641 → 694 / 1,168`，剩余 474 项保持 `false` 并诚实保留 `blocks.registry.behavior_coverage` 为 `incomplete`），同步更新 `BLOCK_TODO.md` 与 `tests/litematic_tests.cpp`（将 `minecraft:beacon` 替换为仍未支持的 `minecraft:dragon_head`）。
+  2. **3 项未测试节点补齐单测（`c99a5e2`）**：新增 `tests/untested_gaps_tests.cpp`，补齐 `blocks.building.golem_patterns`（铁/雪傀儡摆阵）、`blocks.flora.specialty_crops`（可可果/甜浆果丛含空手采摘重置 `age=1`/下界疣）与 `entities.physics.fluid_pushing`（水流推动、灭火、摔落清零）的专项行为断言。
+  3. **多版本 `DataFixer` 与跨 region `AtomicJournal` WAL（`37f1846`）**：实现 `DataFixer` 历史存档结构升级管线（legacy `Level` 拆包、`Sections`/`TileEntities`/`Entities`/`TileTicks` 迁移至 26.1 DataVersion 4786）与基于 CRC32 校验的两阶段跨 region 崩溃恢复日志 `AtomicJournal`；新增 `tests/datafixer_and_atomic_save_tests.cpp`。
+  4. **协议 775 压缩、加密握手套件与 `HashedStack`（`17445d8`）**：实现 Zlib 帧压缩（`set_compression`）、纯 C++20 零 OpenSSL 依赖加密模块 `crypto.{hpp,cpp}`（RSA-1024、AES-128-CFB8、Mojang 有符号 SHA-1）及 CRC32C `HashedStack` 校验编解码；新增 `tests/protocol_auth_compression_hash_tests.cpp`。
+  5. **服务端权威玩家移动/爆炸击退与睡眠跳夜（`c8b3ea2`）**：在 `Session::play` 接入穿墙/非法位移回滚校验与爆炸玩家击退；将 `ServerPlayer` 睡眠判定（`playersSleepingPercentage`）接入 `ServerWorldSet`/`WorldClocks` 跳夜、停雨与唤醒；新增 `tests/player_physics_and_sleep_tests.cpp`。
+  6. **世界边界、定位、放置与数据包命令（`4b2bc97`）**：新增 `WorldBorder`、`DataPackState`、`TriggerStore`，注册 `/worldborder`、`/locate`、`/place`、`/reload`、`/datapack` 与 `/trigger`；新增 `tests/world_and_datapack_commands_tests.cpp`。
+  7. **41 格统一背包、计分板与数据/脚本控制流命令（`abfb09d`）**：将 `ServerPlayer` 完整 41 格背包与 `Session` 同步，新增 `Scoreboard`/团队/命令存储，实现全 41 格 `/clear`、`/item`、`/scoreboard`、`/team`、`/data`、`/function`、`/schedule`、`/title`、`/tellraw`、`/spreadplayers`、`/advancement` 与 `/execute score|store`；新增 `tests/entity_data_scoreboard_commands_tests.cpp`。
+- **全仓架构与缺陷审计修复（覆盖全部 16 项 P0/P1 缺陷 + P2 清理）**：
+  1. **状态/方块实体/容器组件保真（`42e485a`，审计 `#4`、`#8`、`#15`）**：修复 `blockStateFromString`/`applyItemBlockStateComponent` 的 `Extension` 悬垂引用与 Chunk-Ban 隐患；修复 5 条容器/物流链路中 `ItemStack::components` 丢失；修复 `SpawnerBlockEntity`/`TrialSpawner`/`Beehive` NBT 解码与事件触发；将 `Beacon`/`CreakingHeart` 切换至 `world.hasBlockTag` 并删除残留 `SkeletonBlockEntity` 死代码；新增 `tests/audit_fixes_be_tests.cpp`。
+  2. **并发光照、区块生命周期、爆炸重入与持久化（`8094376`，审计 `#3`、`#5`、`#6`、`#7`、`#14`）**：为 `LightService` 增加 `resizeMutex` 与 `atomicSetIndexAt`；修复 `removeManagedChunk` 误删玩家与 `World::tick` 重入防护；修复 `ExplosionWorkspace` 递归爆炸帧复用损坏；修复 4 种功能矿车子类与 `ItemEntity` 组件经由 Anvil 存取丢失；修复未完成光照生成块卸载丢盘与空/纯光区段合成；新增 `tests/audit_fixes_world_tests.cpp`。
+  3. **协议 775 安全加固、菜单防刷、NBT 深度/字符串上限与 `server_main` 清理（`f03fa5a`，审计 `#1`、`#2`、`#9`、`#10`、`#11`、`#12`、`#13`、`#16`）**：统一 `test_block_packets.cpp` 与 `item_wire_codec.cpp` 至 `nbt::readNetworkAny`（2 MiB 配额、512 层深度、`uint16_t` 字符串长度上限、列表剩余字节校验）并限制 `TestInstanceBlockData::size` 为 `[0,48]`；为全部 6 个操作员方块包补齐 `canUseGameMasterBlocks()`（Play + OP>=2 + Creative）鉴权；修复 `bundle_item_selected` 越界与收纳袋附魔台/禁用合成槽刷物品漏洞；修复 `keepInventory=true` 死亡丢失临时菜单/光标物品及织布机/制图台/信标死亡掉落；修复 `NbtArena::allocate` 指针算术 UB；将 `server_main.cpp` `select()` 替换为 `poll()`/`WSAPoll()`、消除全局悬垂指针、补齐 `/tp` 空间索引同步与停服 `level.dat`/`game_rules.dat` 持久化；新增 `tests/audit_fixes_net_tests.cpp`。
+- **进度树与文档同步**：
+  - `docs/progress-tree.json` 更新为 **`done=109, untested=0, incomplete=1, total=110`**（`commands` 16/16、`entities` 25/25、`mechanics` 37/37 全部完成，`blocks` 31/32 仅保留 `behavior_coverage` 694/1,168 为 `incomplete`）。
+  - 同步更新 `README.md`、`docs/compatibility.md` 与 `TuffMC-Website`。
+- **构建与验证**：
+  - `tuff_core` 防火墙核查通过（未新增任何 `tuff/network/*` 依赖）。
+  - `cmake --build build -j8`：全部目标 0 错误。
+  - `ctest --test-dir build --output-on-failure -j8`：**139/139 全部通过**（39.85 s）。
+- **明确没做**：
+  - 未运行真实 26.1 JVM 服务端/客户端全量差分联调，不声称全系统线上原版等价；
+  - 剩余 474 个长尾方块行为审计、`StructureBlock`/`TestInstanceBlock` 磁盘 `.nbt`/`.snbt` 导出、数据包 `TRIAL_SPAWNER_CONFIG`/`JigsawPlacement` 模板池加载与 Mojang 线上会话 HTTP 校验仍保留 `// TODO`。

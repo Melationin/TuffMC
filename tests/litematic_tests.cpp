@@ -286,7 +286,7 @@ int main(int argc, char **argv) {
       .asCompound()["one"]
       .asCompound()["BlockStatePalette"]
       .asList()[2]
-      .put("Name", string("minecraft:beacon"));
+      .put("Name", string("minecraft:dragon_head"));
   rejects([&] { loadLitematic(malformed); });
   LitematicOptions options;
   options.offset.y = 320;
