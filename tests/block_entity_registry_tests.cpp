@@ -151,6 +151,7 @@ bool isClientSyncedBlockEntity(BlockEntityType type) noexcept {
   case BlockEntityType::Shelf:
   case BlockEntityType::BrushableBlock:
   case BlockEntityType::DecoratedPot:
+  case BlockEntityType::MobSpawner:
     return true;
   default:
     return false;
@@ -168,11 +169,12 @@ void testProtocolOrderMatchesEnum() {
     assert(desc.type == type);
     assert(desc.id == kProtocolBlockEntityIds[i]);
     assert(blockEntityTypeById(kProtocolBlockEntityIds[i]) == type);
-    // Piston 与 8 种需要客户端渲染数据的存储型方块实体（Sign / HangingSign /
-    // Banner / Skull / Campfire / Shelf / BrushableBlock / DecoratedPot）绑定
-    // buildUpdateTag 并标记 ClientSynced；其余容器族保留 noUpdateTag 桩（恒返回
-    // false），未建模骨架与纯服务端 BE（Beehive / Bed / Lectern / Jukebox /
-    // ChiseledBookshelf / Bell 等）保持 buildUpdateTag == nullptr。
+    // Piston 与 9 种需要客户端渲染数据的存储型方块实体（Sign / HangingSign /
+    // Banner / Skull / Campfire / Shelf / BrushableBlock / DecoratedPot /
+    // MobSpawner）绑定 buildUpdateTag 并标记 ClientSynced；其余容器族保留
+    // noUpdateTag 桩（恒返回 false），未建模骨架与纯服务端 BE（Beehive / Bed /
+    // Lectern / Jukebox / ChiseledBookshelf / Bell 等）保持
+    // buildUpdateTag == nullptr。
     const bool expectedSynced = isClientSyncedBlockEntity(type);
     assert(desc.clientSynced() == expectedSynced);
     if (expectedSynced) {

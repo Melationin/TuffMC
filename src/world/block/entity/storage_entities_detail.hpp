@@ -39,6 +39,7 @@ std::shared_ptr<BlockEntity> createDaylightDetector(Pos pos,
 std::shared_ptr<BlockEntity> createEnchantingTable(Pos pos,
                                                    const BlockState &state);
 std::shared_ptr<BlockEntity> createEndPortal(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createSpawner(Pos pos, const BlockState &state);
 
 // `BlockEntityTypeDesc::SaveAdditionalFn` / `LoadAdditionalFn`
 void signSave(const BlockEntity &be, nbt::Tag &out);
@@ -79,6 +80,8 @@ void enchantingTableSave(const BlockEntity &be, nbt::Tag &out);
 void enchantingTableLoad(BlockEntity &be, const nbt::Tag &in);
 void endPortalSave(const BlockEntity &be, nbt::Tag &out);
 void endPortalLoad(BlockEntity &be, const nbt::Tag &in);
+void spawnerSave(const BlockEntity &be, nbt::Tag &out);
+void spawnerLoad(BlockEntity &be, const nbt::Tag &in);
 
 // `BlockEntityTypeDesc::PreRemoveSideEffectsFn`
 void signPreRemove(World &world, Pos pos, const BlockState &state,
@@ -136,6 +139,9 @@ void endGatewayTickServer(World &world, Pos pos, const BlockState &state,
 // `BlockEntityTypeDesc::TickServerFn`（阳光探测器：每 20 刻重算 POWER）
 void daylightDetectorTickServer(World &world, Pos pos, const BlockState &state,
                                 BlockEntity &be);
+// `BlockEntityTypeDesc::TickServerFn`（刷怪笼：对应 `BaseSpawner.serverTick`）
+void spawnerTickServer(World &world, Pos pos, const BlockState &state,
+                       BlockEntity &be);
 
 // `BlockEntityTypeDesc::TriggerEventFn`
 bool decoratedPotTriggerEvent(World &world, Pos pos, const BlockState &state,
@@ -146,5 +152,7 @@ bool enderChestTriggerEvent(World &world, Pos pos, const BlockState &state,
                             BlockEntity &be, int type, int data);
 bool endGatewayTriggerEvent(World &world, Pos pos, const BlockState &state,
                             BlockEntity &be, int type, int data);
+bool spawnerTriggerEvent(World &world, Pos pos, const BlockState &state,
+                         BlockEntity &be, int type, int data);
 
 } // namespace tuff::storage_detail

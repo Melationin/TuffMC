@@ -1087,7 +1087,9 @@ int main(int argc, char **argv) {
         assert(world.getBlock(Pos{8, 30, 8}).is(Blocks::SPAWNER));
         auto be = world.getBlockEntity(Pos{8, 30, 8});
         assert(be != nullptr && be->type == BlockEntityType::MobSpawner);
-        const nbt::Tag *sd = skeletonBlockEntityField(*be, "SpawnData");
+        const auto spawnerBe = blockEntityCast<SpawnerBlockEntity>(be.get());
+        assert(spawnerBe != nullptr && spawnerBe->spawnData.has_value());
+        const nbt::Tag *sd = &*spawnerBe->spawnData;
         assert(sd && sd->type() == 10);
         const nbt::Tag *ent = sd->get("entity");
         assert(ent && ent->type() == 10);

@@ -642,9 +642,70 @@ struct EndPortalBlockEntity final : BlockEntity {
   }
 };
 
+// ---------------------------------------------------------------------------
+// 20. SpawnerBlockEntity（`SpawnerBlockEntity.java` + `net/minecraft/world/level/BaseSpawner.java`）
+//
+// 持久化字段完全对应 `BaseSpawner.save/load`：7 个按 TAG_Short 写出的整数
+//（Delay / MinSpawnDelay / MaxSpawnDelay / SpawnCount / MaxNearbyEntities /
+// RequiredPlayerRange / SpawnRange）+ `SpawnData`（storeNullable）+ `SpawnPotentials`
+//（LIST_CODEC）。
+//
+// 与原版的**唯一**编码差异（有意为之、见任务书）：`SpawnPotentials` 只在
+// "读入时存在且非空" 时写回。原版 load 在缺少该键时会用
+// `WeightedList.of(nextSpawnData)` 补一个默认列表并立刻写出，这会让
+// 「空状态 save -> load -> save」不再逐字节恒等；TuffMC 选择不凭空造出该键，
+// 保证 `testEveryTypeRoundTripsEmptyState` 的确定性往返。
+// `nextSpawnData`（运行时"下一个要生成的 SpawnData"）由 `spawnData` 承担：
+// `delay()` 命中 `SpawnPotentials` 时会把选中的 `data` 换成新的 `spawnData`，
+// 与 `BaseSpawner.delay` 的 `setNextSpawnData` 等价。
+// ---------------------------------------------------------------------------
+struct SpawnerBlockEntity final : BlockEntity {
+  static constexpr std::int16_t kDefaultSpawnDelay = 20;
+  static constexpr std::int16_t kDefaultMinSpawnDelay = 200;
+  static constexpr std::int16_t kDefaultMaxSpawnDelay = 800;
+  static constexpr std::int16_t kDefaultSpawnCount = 4;
+  static constexpr std::int16_t kDefaultMaxNearbyEntities = 6;
+  static constexpr std::int16_t kDefaultRequiredPlayerRange = 16;
+  static constexpr std::int16_t kDefaultSpawnRange = 4;
+  // `BaseSpawner.EVENT_SPAWN`：delay() 广播的 BlockEvent id。
+  static constexpr int kEventSpawn = 1;
+
+  SpawnerBlockEntity() : BlockEntity(BlockEntityType::MobSpawner) {}
+  explicit SpawnerBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::MobSpawner, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::MobSpawner;
+  }
+
+  // 原版是 `int`，但写盘/读盘都是 TAG_Short；用 int16_t 保证"读入 -> 写回"恒等。
+  std::int16_t spawnDelay = kDefaultSpawnDelay;
+  std::int16_t minSpawnDelay = kDefaultMinSpawnDelay;
+  std::int16_t maxSpawnDelay = kDefaultMaxSpawnDelay;
+  std::int16_t spawnCount = kDefaultSpawnCount;
+  std::int16_t maxNearbyEntities = kDefaultMaxNearbyEntities;
+  std::int16_t requiredPlayerRange = kDefaultRequiredPlayerRange;
+  std::int16_t spawnRange = kDefaultSpawnRange;
+
+  // `SpawnData`：`{entity: {id: ...}, custom_spawn_rules: {...}, equipment: {...}}`。
+  // 按原始 Tag 保存，未建模的子标签同样无损往返。
+  std::optional<nbt::Tag> spawnData;
+  // `SpawnPotentials`：`[{weight: <int>, data: <SpawnData>}]`。
+  std::optional<nbt::Tag> spawnPotentials;
+
+  // 对应 `SpawnerBlockEntity.setEntityId` / `BaseSpawner.setEntityId`：
+  // 写入 `SpawnData.entity.id`，其余 SpawnData 子键保持不变。
+  void setEntityId(std::string_view entityId);
+  // 对应 `BaseSpawner` 里反复读取的 `nextSpawnData.getEntityToSpawn().getString("id")`。
+  std::string entityId() const;
+  // 对应 `spawnPotentials` 的 `WeightedList.isEmpty()`。
+  bool spawnPotentialsEmpty() const;
+};
+
 static_assert(!std::is_polymorphic_v<DaylightDetectorBlockEntity>);
 static_assert(!std::is_polymorphic_v<EnchantingTableBlockEntity>);
 static_assert(!std::is_polymorphic_v<EndPortalBlockEntity>);
+static_assert(!std::is_polymorphic_v<SpawnerBlockEntity>);
 
 // 世界侧强类型访问器（对应原版 `level.getBlockEntity(pos) instanceof X`）。
 std::shared_ptr<SignBlockEntity> signEntityAt(const World &world, Pos pos);
@@ -672,6 +733,7 @@ std::shared_ptr<EnchantingTableBlockEntity>
 enchantingTableEntityAt(const World &world, Pos pos);
 std::shared_ptr<EndPortalBlockEntity> endPortalEntityAt(const World &world,
                                                         Pos pos);
+std::shared_ptr<SpawnerBlockEntity> spawnerEntityAt(const World &world, Pos pos);
 
 // 敲响钟（对应 `BellBlock.attemptToRing`）。
 bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,

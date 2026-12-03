@@ -626,18 +626,16 @@ void testUnifiedBlockEntitiesCodec() {
   // Batch 4：`minecraft:mob_spawner` 与 `minecraft:sign` 都已注册，
   // 不再落到 UnknownBlockEntity。嵌套复合标签（SpawnData / front_text）由骨架的
   // 具名槽位承载，仍然逐字段原样往返。
-  auto loadedSpawner = blockEntityCast<SkeletonBlockEntity>(
+  auto loadedSpawner = blockEntityCast<SpawnerBlockEntity>(
       loadBlockEntityFromNbt(decoded.blockEntities[6], Blocks::SPAWNER.defaultState()));
   require(loadedSpawner && loadedSpawner->type == BlockEntityType::MobSpawner &&
-              skeletonBlockEntityField(*loadedSpawner, "Delay") &&
-              skeletonBlockEntityField(*loadedSpawner, "Delay")->asNumber() == 120 &&
-              skeletonBlockEntityField(*loadedSpawner, "SpawnData") &&
-              skeletonBlockEntityField(*loadedSpawner, "SpawnData")->get("entity") &&
-              skeletonBlockEntityField(*loadedSpawner, "SpawnData")
-                      ->get("entity")
-                      ->get("id")
-                      ->asStringView() == "minecraft:zombie",
-          "mob_spawner nested NBT round-trips through the Batch 4 skeleton");
+              loadedSpawner->spawnDelay == 120 &&
+              loadedSpawner->spawnData &&
+              loadedSpawner->spawnData->get("entity") &&
+              loadedSpawner->spawnData->get("entity")->get("id") &&
+              loadedSpawner->spawnData->get("entity")->get("id")->asStringView() ==
+                  "minecraft:zombie",
+          "mob_spawner nested NBT round-trips through SpawnerBlockEntity");
 
   // Batch 5：`minecraft:sign` 已是强类型 `SignBlockEntity`。夹具里的 `front_text` 只有
   // 2 行 messages，而 26.1 的 `SignText.LINES_CODEC` 用 `Util.fixedSize(input, 4)`

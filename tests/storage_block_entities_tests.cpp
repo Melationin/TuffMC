@@ -2068,7 +2068,7 @@ void testBlockEventDispatchAndAllBlockEntities() {
                                              world.getBlock(ecPos), 2, 1));
   }
 
-  // 4. MobSpawner & EndGateway triggerEvent (SkeletonBlockEntity-backed).
+  // 4. MobSpawner (SpawnerBlockEntity) & EndGateway triggerEvent.
   {
     const Pos spawnerPos{4, 64, 14};
     world.rawSetBlock(spawnerPos, Blocks::SPAWNER.defaultState());
@@ -2077,23 +2077,18 @@ void testBlockEventDispatchAndAllBlockEntities() {
             .create(spawnerPos, Blocks::SPAWNER.defaultState());
     world.setBlockEntity(spawnerBe);
 
-    // Without MinSpawnDelay, Delay resets to default 200.
+    // Without MinSpawnDelay, Delay resets to the default 200.
+    auto spawner = blockEntityCast<SpawnerBlockEntity>(spawnerBe.get());
+    assert(spawner != nullptr);
     assert(Blocks::SPAWNER.triggerEvent(world, spawnerPos,
                                         world.getBlock(spawnerPos), 1, 0));
-    const nbt::Tag *delayDefault =
-        skeletonBlockEntityField(*spawnerBe, "Delay");
-    assert(delayDefault && delayDefault->type() == 2 &&
-           delayDefault->asNumber() == 200);
+    assert(spawner->spawnDelay == 200);
 
     // With explicit MinSpawnDelay=80, Delay resets to 80.
-    nbt::Tag minTag = nbt::Tag::makeShort(80);
-    blockEntityCast<SkeletonBlockEntity>(spawnerBe.get())
-        ->setField(1, minTag);
+    spawner->minSpawnDelay = 80;
     assert(Blocks::SPAWNER.triggerEvent(world, spawnerPos,
                                         world.getBlock(spawnerPos), 1, 0));
-    const nbt::Tag *delayCustom = skeletonBlockEntityField(*spawnerBe, "Delay");
-    assert(delayCustom && delayCustom->type() == 2 &&
-           delayCustom->asNumber() == 80);
+    assert(spawner->spawnDelay == 80);
     assert(!Blocks::SPAWNER.triggerEvent(world, spawnerPos,
                                          world.getBlock(spawnerPos), 2, 0));
 

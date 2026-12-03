@@ -672,23 +672,6 @@ bool shulkerBoxTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
   return true;
 }
 
-bool spawnerTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
-                         int type, int) {
-  if (type != 1)
-    return false;
-  auto *skeleton = blockEntityCast<SkeletonBlockEntity>(&be);
-  if (!skeleton)
-    return false;
-  std::int16_t minSpawnDelay = 200;
-  if (const nbt::Tag *minTag = skeleton->field(1);
-      minTag && minTag->isInteger()) {
-    minSpawnDelay = static_cast<std::int16_t>(minTag->asNumber());
-  }
-  // TODO(Batch 10): track live BaseSpawner spawnDelay runtime state.
-  skeleton->setField(0, makeIntTag(2, minSpawnDelay));
-  return true;
-}
-
 void barrelOnOpenCountChanged(World &world, Pos pos, const BlockState &state,
                               ContainerBlockEntity &entity) {
   const bool shouldBeOpen = entity.openCount > 0;
@@ -756,8 +739,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::Sign>;
   case BlockEntityType::HangingSign:
     return &createSkeletonBlockEntity<BlockEntityType::HangingSign>;
-  case BlockEntityType::MobSpawner:
-    return &createSkeletonBlockEntity<BlockEntityType::MobSpawner>;
   case BlockEntityType::CreakingHeart:
     return &createSkeletonBlockEntity<BlockEntityType::CreakingHeart>;
   case BlockEntityType::Jukebox:
@@ -984,6 +965,14 @@ bool campfireBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
   return true;
 }
 
+bool spawnerBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  storage_detail::spawnerSave(be, out);
+  // `getUpdateTag` = `saveCustomOnly(...)` 后再 `tag.remove("SpawnPotentials")`：
+  // 同步包里绝不携带潜在生成列表（体积 + 客户端用不到）。
+  out.erase("SpawnPotentials");
+  return true;
+}
+
 bool shelfBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
   storage_detail::shelfSave(be, out);
   return true;
@@ -1148,8 +1137,14 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::signPreRemove, nullptr, nullptr, false,
                     nullptr, &signBuildUpdateTag),
     // 10
-    makeSkeletonDesc(BlockEntityType::MobSpawner, "minecraft:mob_spawner",
-                     kSpawnerNbtFields, &spawnerTriggerEvent),
+    makeStorageDesc(BlockEntityType::MobSpawner, "minecraft:mob_spawner",
+                    kSpawnerNbtFields, &storage_detail::createSpawner,
+                    &storage_detail::spawnerSave,
+                    &storage_detail::spawnerLoad, nullptr, nullptr,
+                    &storage_detail::spawnerTickServer,
+                    /*needsGenericTicker=*/true,
+                    &storage_detail::spawnerTriggerEvent,
+                    &spawnerBuildUpdateTag),
     // 11
     makeSkeletonDesc(BlockEntityType::CreakingHeart,
                      "minecraft:creaking_heart", kCreakingHeartNbtFields),
@@ -1601,12 +1596,11 @@ BlockEntityType blockEntityTypeById(std::string_view id) noexcept {
   return BlockEntityType::Unknown;
 }
 
-// Batch 4 的 36 个"骨架"类型中仍有 22 个没有业务逻辑（Batch 9/10 处理）。
+// Batch 4 的 36 个"骨架"类型中剩余的部分仍没有业务逻辑（Batch 9/10 处理）。
 // Batch 5 已把 13 种"存储型"改成真实结构体（见 storage_entities.hpp），
-// 它们不再属于这里。
+// 本批次又把 MobSpawner 提升为 `SpawnerBlockEntity`，它们都不再属于这里。
 bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   switch (t) {
-  case BlockEntityType::MobSpawner:
   case BlockEntityType::CreakingHeart:
   case BlockEntityType::Beacon:
   case BlockEntityType::StructureBlock:

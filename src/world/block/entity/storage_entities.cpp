@@ -1679,7 +1679,110 @@ void enchantingTableLoad(BlockEntity &be, const nbt::Tag &in) {
 void endPortalSave(const BlockEntity &, nbt::Tag &) {}
 void endPortalLoad(BlockEntity &, const nbt::Tag &) {}
 
+// --- Spawner（`SpawnerBlockEntity.java` + `BaseSpawner.java`）---------------
+//
+// 编码完全对照 `BaseSpawner.save`：7 个 TAG_Short + storeNullable(SpawnData) +
+// SpawnPotentials。**唯一**的有意差异见 storage_entities.hpp 的注释：
+// SpawnPotentials 只在"读入时存在且非空"时写回，避免为空状态凭空造键。
+void spawnerSave(const BlockEntity &be, nbt::Tag &out) {
+  const auto &spawner = static_cast<const SpawnerBlockEntity &>(be);
+  nbt_util::putTag(out, "Delay", nbt::Tag::makeShort(spawner.spawnDelay));
+  nbt_util::putTag(out, "MinSpawnDelay",
+                   nbt::Tag::makeShort(spawner.minSpawnDelay));
+  nbt_util::putTag(out, "MaxSpawnDelay",
+                   nbt::Tag::makeShort(spawner.maxSpawnDelay));
+  nbt_util::putTag(out, "SpawnCount", nbt::Tag::makeShort(spawner.spawnCount));
+  nbt_util::putTag(out, "MaxNearbyEntities",
+                   nbt::Tag::makeShort(spawner.maxNearbyEntities));
+  nbt_util::putTag(out, "RequiredPlayerRange",
+                   nbt::Tag::makeShort(spawner.requiredPlayerRange));
+  nbt_util::putTag(out, "SpawnRange", nbt::Tag::makeShort(spawner.spawnRange));
+  // `output.storeNullable("SpawnData", ...)`：只有存在才写。
+  if (spawner.spawnData.has_value() && !spawner.spawnData->isEnd() &&
+      !(spawner.spawnData->isCompound() &&
+        spawner.spawnData->asCompound().empty())) {
+    nbt_util::putTag(out, "SpawnData", *spawner.spawnData);
+  }
+  // 有意偏离原版：缺省/空列表时不写键（见头文件注释），保证空状态往返恒等。
+  if (spawner.spawnPotentials.has_value() &&
+      !spawner.spawnPotentials->isEnd() &&
+      !(spawner.spawnPotentials->isList() &&
+        spawner.spawnPotentials->asList().empty())) {
+    nbt_util::putTag(out, "SpawnPotentials", *spawner.spawnPotentials);
+  }
+}
+
+void spawnerLoad(BlockEntity &be, const nbt::Tag &in) {
+  auto &spawner = static_cast<SpawnerBlockEntity &>(be);
+  auto readShort = [&in](std::string_view key, std::int16_t fallback) {
+    const nbt::Tag *tag = in.get(std::string(key));
+    if (!tag || !tag->isInteger())
+      return fallback;
+    return static_cast<std::int16_t>(tag->asNumber());
+  };
+  // `input.getShortOr("Delay", (short)20)`：读入的是 short 的位模式，
+  // 因此 -1（表示"立刻重排"）必须原样保留。
+  spawner.spawnDelay = readShort("Delay", SpawnerBlockEntity::kDefaultSpawnDelay);
+  spawner.spawnData.reset();
+  if (const nbt::Tag *data = in.get("SpawnData"); data && !data->isEnd())
+    spawner.spawnData = *data;
+  spawner.spawnPotentials.reset();
+  if (const nbt::Tag *potentials = in.get("SpawnPotentials");
+      potentials && !potentials->isEnd() && potentials->isList() &&
+      !potentials->asList().empty()) {
+    spawner.spawnPotentials = *potentials;
+  }
+  spawner.minSpawnDelay =
+      readShort("MinSpawnDelay", SpawnerBlockEntity::kDefaultMinSpawnDelay);
+  spawner.maxSpawnDelay =
+      readShort("MaxSpawnDelay", SpawnerBlockEntity::kDefaultMaxSpawnDelay);
+  spawner.spawnCount =
+      readShort("SpawnCount", SpawnerBlockEntity::kDefaultSpawnCount);
+  spawner.maxNearbyEntities =
+      readShort("MaxNearbyEntities",
+                SpawnerBlockEntity::kDefaultMaxNearbyEntities);
+  spawner.requiredPlayerRange = readShort(
+      "RequiredPlayerRange", SpawnerBlockEntity::kDefaultRequiredPlayerRange);
+  spawner.spawnRange =
+      readShort("SpawnRange", SpawnerBlockEntity::kDefaultSpawnRange);
+}
+
+
 } // namespace storage_detail
+
+
+// --- Spawner 结构体成员 ---------------------------------------------------
+void SpawnerBlockEntity::setEntityId(std::string_view entityId) {
+  // `getOrCreateNextSpawnData(...).getEntityToSpawn().putString("id", id)`：
+  // 只覆盖 entity.id，SpawnData 其余子键（custom_spawn_rules / equipment / 其它
+  // 实体字段）原样保留。
+  if (!spawnData || !spawnData->isCompound())
+    spawnData = nbt::Tag::makeCompound();
+  nbt::Tag *entity = spawnData->get("entity");
+  if (!entity || !entity->isCompound()) {
+    nbt::Tag created = nbt::Tag::makeCompound();
+    spawnData->put("entity", std::move(created));
+    entity = spawnData->get("entity");
+  }
+  if (entity)
+    entity->put("id", nbt::Tag::makeString(std::string(entityId)));
+}
+
+std::string SpawnerBlockEntity::entityId() const {
+  if (!spawnData || !spawnData->isCompound())
+    return {};
+  if (const nbt::Tag *entity = spawnData->get("entity");
+      entity && entity->isCompound()) {
+    if (const nbt::Tag *id = entity->get("id"); id && id->isString())
+      return std::string(id->asStringView());
+  }
+  return {};
+}
+
+bool SpawnerBlockEntity::spawnPotentialsEmpty() const {
+  return !spawnPotentials.has_value() || !spawnPotentials->isList() ||
+         spawnPotentials->asList().empty();
+}
 
 bool EnchantingTableBlockEntity::hasCustomName() const {
   return customName && tagHasText(*customName);
@@ -1814,6 +1917,10 @@ std::shared_ptr<EndPortalBlockEntity> endPortalEntityAt(const World &world,
   return world.getBlockEntity<EndPortalBlockEntity>(pos);
 }
 
+std::shared_ptr<SpawnerBlockEntity> spawnerEntityAt(const World &world, Pos pos) {
+  return world.getBlockEntity<SpawnerBlockEntity>(pos);
+}
+
 void EndGatewayBlockEntity::triggerCooldown(World &world, Pos pos,
                                             const BlockState &state,
                                             EndGatewayBlockEntity &gateway) {
@@ -1936,6 +2043,10 @@ std::shared_ptr<BlockEntity> createDaylightDetector(Pos pos,
 std::shared_ptr<BlockEntity> createEnchantingTable(Pos pos,
                                                    const BlockState &state) {
   return createStorage<EnchantingTableBlockEntity>(pos, state);
+}
+
+std::shared_ptr<BlockEntity> createSpawner(Pos pos, const BlockState &state) {
+  return createStorage<SpawnerBlockEntity>(pos, state);
 }
 std::shared_ptr<BlockEntity> createEndPortal(Pos pos, const BlockState &state) {
   return createStorage<EndPortalBlockEntity>(pos, state);
@@ -2285,6 +2396,235 @@ bool endGatewayTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
   if (!gw || type != EndGatewayBlockEntity::kEventCooldown)
     return false;
   gw->teleportCooldown = EndGatewayBlockEntity::kCooldownTime;
+  return true;
+}
+
+
+// --- Spawner 运行时（`BaseSpawner.serverTick` / `onEventTriggered`）---------
+namespace {
+
+// `SpawnData` 里可能存在的 `Pos`（原版 `input.read("Pos", Vec3.CODEC)`）。
+std::optional<Vec3> spawnDataPos(const nbt::Tag &spawnData) {
+  const nbt::Tag *posTag = spawnData.get("Pos");
+  if (!posTag || !posTag->isList() || posTag->asList().size() != 3)
+    return std::nullopt;
+  const auto &list = posTag->asList();
+  if (!list[0].isNumeric() || !list[1].isNumeric() || !list[2].isNumeric())
+    return std::nullopt;
+  return Vec3{static_cast<double>(list[0].asReal()),
+              static_cast<double>(list[1].asReal()),
+              static_cast<double>(list[2].asReal())};
+}
+
+// `SpawnData.getEntityToSpawn().getString("id")`：实体 id 在 `SpawnData.entity.id`。
+std::string entityIdOfSpawnData(const std::optional<nbt::Tag> &spawnData) {
+  if (!spawnData || !spawnData->isCompound())
+    return {};
+  const nbt::Tag *entity = spawnData->get("entity");
+  if (entity && entity->isCompound()) {
+    if (const nbt::Tag *id = entity->get("id"); id && id->isString())
+      return std::string(id->asStringView());
+  }
+  // 兼容把实体字段平铺在 SpawnData 顶层的旧形态。
+  if (const nbt::Tag *id = spawnData->get("id"); id && id->isString())
+    return std::string(id->asStringView());
+  return {};
+}
+
+// 对应 `WeightedList.getRandom(random)`：按 `weight`（缺省 1）加权挑选
+// `[{weight, data}]` 里的 `data`。
+const nbt::Tag *pickSpawnPotential(World &world, const nbt::Tag &potentials) {
+  if (!potentials.isList())
+    return nullptr;
+  const auto &entries = potentials.asList();
+  std::vector<int> weights;
+  weights.reserve(entries.size());
+  int totalWeight = 0;
+  for (const nbt::Tag &entry : entries) {
+    int weight = 1;
+    if (entry.isCompound()) {
+      if (const nbt::Tag *w = entry.get("weight"); w && w->isInteger())
+        weight = static_cast<int>(w->asNumber());
+    }
+    weights.push_back(std::max(weight, 0));
+    totalWeight += weights.back();
+  }
+  if (totalWeight <= 0)
+    return nullptr;
+  int roll = world.random.nextInt(totalWeight);
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    if (roll < weights[i]) {
+      const nbt::Tag &entry = entries[i];
+      if (entry.isCompound()) {
+        if (const nbt::Tag *data = entry.get("data"))
+          return data;
+      }
+      return &entry;
+    }
+    roll -= weights[i];
+  }
+  return nullptr;
+}
+
+// `BaseSpawner.delay(level, pos)`
+void spawnerDelay(World &world, Pos pos, const BlockState &state,
+                  SpawnerBlockEntity &spawner) {
+  if (spawner.maxSpawnDelay <= spawner.minSpawnDelay) {
+    spawner.spawnDelay = spawner.minSpawnDelay;
+  } else {
+    spawner.spawnDelay = static_cast<std::int16_t>(
+        spawner.minSpawnDelay +
+        world.random.nextInt(spawner.maxSpawnDelay - spawner.minSpawnDelay));
+  }
+  if (spawner.spawnPotentials.has_value() &&
+      spawner.spawnPotentials->isList() &&
+      !spawner.spawnPotentials->asList().empty()) {
+    if (const nbt::Tag *picked =
+            pickSpawnPotential(world, *spawner.spawnPotentials)) {
+      spawner.spawnData = *picked;
+      // 匿名子类 `setNextSpawnData` -> `sendBlockUpdated(pos, state, state, 260)`。
+      world.notifyBlockEntityUpdate(pos);
+    }
+  }
+  // `BaseSpawner.broadcastEvent` -> `level.blockEvent(pos, Blocks.SPAWNER, 1, 0)`。
+  world.blockEvent(pos, state.block(), SpawnerBlockEntity::kEventSpawn, 0);
+}
+
+// 对应 `ServerLevel.isSpawnerBlockEnabled()` = `GameRules.SPAWNER_BLOCKS_WORK`。
+bool spawnerBlockEnabled(const World &world) {
+  return world.rules.spawnerBlocksWork;
+}
+
+} // namespace
+
+void spawnerTickServer(World &world, Pos pos, const BlockState &state,
+                       BlockEntity &be) {
+  auto &spawner = static_cast<SpawnerBlockEntity &>(be);
+
+  // `this.isNearPlayer(level, pos) && level.isSpawnerBlockEnabled()`
+  const Vec3 center{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+  const double range = static_cast<double>(spawner.requiredPlayerRange);
+  bool nearPlayer = false;
+  for (Entity *player : world.players()) {
+    if (!player || !player->isAlive() || player->isSpectator())
+      continue;
+    if (player->distanceToSqr(center) <= range * range) {
+      nearPlayer = true;
+      break;
+    }
+  }
+  if (!nearPlayer || !spawnerBlockEnabled(world))
+    return;
+
+  if (spawner.spawnDelay == -1)
+    spawnerDelay(world, pos, state, spawner);
+
+  if (spawner.spawnDelay > 0) {
+    --spawner.spawnDelay;
+    return;
+  }
+
+  // `getOrCreateNextSpawnData(level, random, pos)`
+  if (!spawner.spawnData.has_value() && spawner.spawnPotentials.has_value() &&
+      spawner.spawnPotentials->isList() &&
+      !spawner.spawnPotentials->asList().empty()) {
+    if (const nbt::Tag *picked =
+            pickSpawnPotential(world, *spawner.spawnPotentials))
+      spawner.spawnData = *picked;
+  }
+
+  bool didSpawn = false;
+  for (int count = 0; count < spawner.spawnCount; ++count) {
+    if (!spawner.spawnData)
+      break;
+    const std::string entityId = entityIdOfSpawnData(spawner.spawnData);
+    if (entityId.empty()) {
+      // `entityType.isEmpty()` -> `this.delay(level, pos); return;`
+      spawnerDelay(world, pos, state, spawner);
+      return;
+    }
+    const Vec3 spawnPos =
+        spawnDataPos(*spawner.spawnData)
+            .value_or(Vec3{pos.x + (world.random.nextDouble() -
+                                    world.random.nextDouble()) *
+                                       spawner.spawnRange +
+                                   0.5,
+                           pos.y + world.random.nextInt(3) - 1,
+                           pos.z + (world.random.nextDouble() -
+                                    world.random.nextDouble()) *
+                                       spawner.spawnRange +
+                                   0.5});
+    const Pos spawnBlockPos{static_cast<int>(std::floor(spawnPos.x)),
+                            static_cast<int>(std::floor(spawnPos.y)),
+                            static_cast<int>(std::floor(spawnPos.z))};
+    // `level.noCollision(spawnAABB)` + `SpawnPlacements.checkSpawnRules(SPAWNER)`。
+    // TODO: 接入按实体类型的 `SpawnPlacements` 与 `SpawnData.custom_spawn_rules`
+    // 完整校验；当前保守地要求生成格与上方一格不是固体碰撞体。
+    const BlockState spawnState = world.getBlock(spawnBlockPos);
+    if (!spawnState.isAir() &&
+        !collisionShape(world, spawnBlockPos, spawnState).empty())
+      continue;
+    const Pos abovePos = spawnBlockPos.relative(Direction::Up);
+    const BlockState aboveState = world.getBlock(abovePos);
+    if (!aboveState.isAir() &&
+        !collisionShape(world, abovePos, aboveState).empty())
+      continue;
+
+    // `EntityType.loadEntityRecursive(input, level, SPAWNER, ...)`
+    auto entity = createEntityById(world, entityId, spawnPos);
+    if (!entity)
+      continue;
+    entity->setPos(spawnPos);
+    entity->oldPosition = spawnPos;
+    entity->yaw = world.random.nextFloat() * 360.0f;
+    entity->pitch = 0.0f;
+
+    // `level.getEntities(forExactClass, AABB(pos, pos+1).inflate(spawnRange),
+    //   NO_SPECTATORS).size()`
+    const Aabb nearbyBox{static_cast<double>(pos.x), static_cast<double>(pos.y),
+                         static_cast<double>(pos.z),
+                         static_cast<double>(pos.x) + 1.0,
+                         static_cast<double>(pos.y) + 1.0,
+                         static_cast<double>(pos.z) + 1.0};
+    const Aabb query =
+        nearbyBox.inflate(static_cast<double>(spawner.spawnRange));
+    int nearBy = 0;
+    for (Entity *other : world.entitiesIn(query)) {
+      if (!other || other == entity.get() || other->isSpectator() ||
+          other->isRemoved())
+        continue;
+      if (other->typeName() == entity->typeName())
+        ++nearBy;
+    }
+    if (nearBy >= spawner.maxNearbyEntities) {
+      spawnerDelay(world, pos, state, spawner);
+      return;
+    }
+
+    // `level.tryAddFreshEntityWithPassengers(entity)` + levelEvent(2004) +
+    // `GameEvent.ENTITY_PLACE`。
+    world.addEntity(entity);
+    world.levelEvent(2004, pos, 0);
+    world.gameEvent(GameEventId::EntityPlace, spawnBlockPos,
+                    GameEventContext::of(entity.get()));
+    didSpawn = true;
+  }
+
+  if (didSpawn) {
+    spawnerDelay(world, pos, state, spawner);
+    storageSetChanged(world, pos, BlockEntityType::MobSpawner);
+  }
+}
+
+bool spawnerTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
+                         int type, int) {
+  auto *spawner = blockEntityCast<SpawnerBlockEntity>(&be);
+  if (!spawner || type != SpawnerBlockEntity::kEventSpawn)
+    return false;
+  // `BaseSpawner.onEventTriggered`：原版只在**客户端**侧把 spawnDelay 重置成
+  // minSpawnDelay（服务端靠 delay() 自己重排）。TuffMC 只模拟单侧（服务端），
+  // 这里直接按事件 1 重置，与服务端广播给客户端后的可见结果一致。
+  spawner->spawnDelay = spawner->minSpawnDelay;
   return true;
 }
 
@@ -3234,6 +3574,33 @@ BlockState beehiveUpdateShape(World &world, Pos pos, const BlockState &state,
 }
 
 // -------------------------------------------------------------------------
+
+// `SpawnEggItem.useOn` 的刷怪笼分支（`level.getBlockEntity(pos) instanceof Spawner`）：
+// 把 `SpawnData.entity.id` 换成刷怪蛋的实体类型，非创造模式消耗 1 个，并标脏。
+bool spawnerUseItemOn(World &world, Pos pos, const BlockState &state,
+                      const BlockUseContext &ctx) {
+  auto spawner = spawnerEntityAt(world, pos);
+  if (!spawner)
+    return false;
+  const ItemStack *held = heldOf(ctx);
+  if (!held || !held->item())
+    return false;
+  const std::string_view typeId = held->item()->spawnEntityType();
+  if (typeId.empty())
+    return false;
+  // `SpawnEggItem.useOn`：`!serverLevel.isSpawnerBlockEnabled()` 时直接 FAIL，
+  // 不改写刷怪笼也不消耗物品。
+  if (!world.rules.spawnerBlocksWork)
+    return false;
+  spawner->setEntityId(typeId);
+  storageSetChanged(world, pos, BlockEntityType::MobSpawner);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(ctx.sourceEntity));
+  if (!ctx.creative && ctx.consumeHeldItem)
+    *ctx.consumeHeldItem = true;
+  return true;
+}
+
 // `BrushableBlock`：刷子交互与重置/下落计划刻
 // -------------------------------------------------------------------------
 bool brushableUseItemOn(World &world, Pos pos, const BlockState &,
@@ -3356,6 +3723,9 @@ void bindStorageBlockInteractions(Block &block) {
   case BlockEntityType::Beehive:
     i.useItemOn = &beehiveUseItemOn;
     block.behaviours_.updateShape = &beehiveUpdateShape;
+    break;
+  case BlockEntityType::MobSpawner:
+    i.useItemOn = &spawnerUseItemOn;
     break;
   case BlockEntityType::BrushableBlock:
     i.useItemOn = &brushableUseItemOn;

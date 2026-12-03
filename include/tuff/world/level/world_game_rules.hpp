@@ -25,6 +25,10 @@ struct WorldGameRules {
   //     动物/环境/水生类别不受影响。
   bool spawnMobs = true;
   bool spawnMonsters = true;
+  // 26.1 `GameRules.SPAWNER_BLOCKS_WORK`（键名 `minecraft:spawner_blocks_work`，
+  // 默认 true，见 `GameRules.registerBoolean("spawner_blocks_work", MISC, true)`）。
+  // 对应 `ServerLevel.isSpawnerBlockEnabled()`：刷怪笼刻与刷怪蛋改写刷怪笼的开关。
+  bool spawnerBlocksWork = true;
   // 26.1 GameRules.SPAWN_PATROLS / SPAWN_PHANTOMS / SPAWN_WANDERING_TRADERS，默认均为 true。
   // 三者只门控 S-5 的 CustomSpawner；spawnMobs 仍是最高层开关（ServerChunkCache 只在
   // doMobSpawning 为真时调用 tickCustomSpawners）。

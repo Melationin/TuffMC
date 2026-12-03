@@ -1,5 +1,6 @@
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/levelgen/worldgen.hpp"
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
@@ -196,11 +197,10 @@ void testProtoPendingBlockEntitiesPromotion() {
   require(promotedComp && promotedComp->outputSignal == 9,
           "promoted WorldChunk preserves comparator OutputSignal");
 
-  auto promotedSpawner = world.getBlockEntity<SkeletonBlockEntity>(spawnerPos);
+  auto promotedSpawner = world.getBlockEntity<SpawnerBlockEntity>(spawnerPos);
   require(promotedSpawner &&
               promotedSpawner->type == BlockEntityType::MobSpawner &&
-              skeletonBlockEntityField(*promotedSpawner, "Delay") &&
-              skeletonBlockEntityField(*promotedSpawner, "Delay")->asNumber() == 42,
+              promotedSpawner->spawnDelay == 42,
           "promoted WorldChunk preserves mob_spawner NBT");
 
   require(world.getBlockEntity(outOfChunkPos) == nullptr,
