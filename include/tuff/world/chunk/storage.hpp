@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "tuff/core/hash.hpp"
+#include "tuff/world/chunk/atomic_journal.hpp"
 #include "tuff/world/level/saved_data.hpp"
 namespace tuff {
 // 用于在磁盘存档 / Litematica 投影与引擎内部计划刻队列之间传递单条延迟刻记录。
@@ -200,4 +201,24 @@ loadAnvilWorldInto(const std::filesystem::path &worldDir,
                    const AnvilLoadOptions &options = {});
 // 将离线加载的 LoadedWorld 快照批量写入运行中的 World 实例。
 void importWorld(const LoadedWorld &input, World &world);
+
+// 跨 Region 与元数据崩溃原子性批量刷盘载荷（供 tuff_txn.wal / tuff_txn.commit 两阶段提交）。
+struct AtomicWorldSaveBatch {
+  std::optional<WorldMetadata> metadata;
+  std::optional<WorldClocks> clocks;
+  std::optional<std::vector<PersistentTicketRecord>> persistentTickets;
+  std::vector<AtomicJournalFileEntry> extraFiles;
+  std::vector<AtomicJournalChunkEntry> chunkWrites;
+};
+
+// 将多 region 区块/实体/POI 与 level.dat / world_clocks.dat / chunk_tickets.dat 等元数据
+// 捆绑写入单个 CRC32 校验事务日志（tuff_txn.wal + tuff_txn.commit）并完成两阶段提交。
+bool commitWorldSaveBatchAtomic(
+    const std::filesystem::path &worldDir, const AtomicWorldSaveBatch &batch,
+    const AtomicJournalCommitOptions &options = {});
+
+// 启动期事务恢复：丢弃未提交的残缺 .wal，或校验 CRC32 并重放已提交但未完成 Apply 的事务；
+// 若已提交日志 CRC32 损坏则显式抛 AtomicJournalError，绝不静默覆盖 region 文件。
+AtomicJournalRecoveryReport
+recoverWorldStorage(const std::filesystem::path &worldDir);
 } // namespace tuff

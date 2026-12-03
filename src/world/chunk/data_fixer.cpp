@@ -1,0 +1,2640 @@
+#include "tuff/world/chunk/data_fixer.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace tuff {
+namespace {
+
+std::string_view trimAscii(std::string_view s) noexcept {
+  while (!s.empty() &&
+         (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' ||
+          s.front() == '\n')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() &&
+         (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' ||
+          s.back() == '\n')) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+std::string toLowerAscii(std::string_view s) {
+  std::string out(s);
+  for (char &ch : out)
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return out;
+}
+
+std::string ensureNamespaced(std::string_view id) {
+  if (id.empty())
+    return {};
+  if (id.find(':') != std::string_view::npos)
+    return std::string(id);
+  std::string out;
+  out.reserve(10 + id.size());
+  out.append("minecraft:");
+  out.append(id);
+  return out;
+}
+
+std::string escapeJsonString(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 2);
+  out.push_back('"');
+  for (unsigned char c : s) {
+    switch (c) {
+    case '"':
+      out.append("\\\"");
+      break;
+    case '\\':
+      out.append("\\\\");
+      break;
+    case '\b':
+      out.append("\\b");
+      break;
+    case '\f':
+      out.append("\\f");
+      break;
+    case '\n':
+      out.append("\\n");
+      break;
+    case '\r':
+      out.append("\\r");
+      break;
+    case '\t':
+      out.append("\\t");
+      break;
+    default:
+      if (c < 0x20) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        out.append("\\u00");
+        out.push_back(kHex[(c >> 4) & 0xF]);
+        out.push_back(kHex[c & 0xF]);
+      } else {
+        out.push_back(static_cast<char>(c));
+      }
+      break;
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+void appendUtf8CodePoint(std::uint32_t cp, std::string &out) {
+  if (cp <= 0x7F) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp <= 0x7FF) {
+    out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp <= 0xFFFF) {
+    out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp <= 0x10FFFF) {
+    out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  }
+}
+
+class JsonParser {
+public:
+  explicit JsonParser(std::string_view src) : src_(src) {}
+
+  bool parse(nbt::Tag &out) {
+    skipWs();
+    if (!parseValue(out))
+      return false;
+    skipWs();
+    return pos_ == src_.size();
+  }
+
+private:
+  std::string_view src_;
+  std::size_t pos_ = 0;
+
+  void skipWs() noexcept {
+    while (pos_ < src_.size() &&
+           (src_[pos_] == ' ' || src_[pos_] == '\t' || src_[pos_] == '\r' ||
+            src_[pos_] == '\n')) {
+      ++pos_;
+    }
+  }
+
+  bool consume(char c) noexcept {
+    if (pos_ < src_.size() && src_[pos_] == c) {
+      ++pos_;
+      return true;
+    }
+    return false;
+  }
+
+  bool parseHex4(std::uint32_t &out) noexcept {
+    if (pos_ + 4 > src_.size())
+      return false;
+    std::uint32_t val = 0;
+    for (int i = 0; i < 4; ++i) {
+      const char ch = src_[pos_++];
+      val <<= 4;
+      if (ch >= '0' && ch <= '9')
+        val |= static_cast<std::uint32_t>(ch - '0');
+      else if (ch >= 'a' && ch <= 'f')
+        val |= static_cast<std::uint32_t>(ch - 'a' + 10);
+      else if (ch >= 'A' && ch <= 'F')
+        val |= static_cast<std::uint32_t>(ch - 'A' + 10);
+      else
+        return false;
+    }
+    out = val;
+    return true;
+  }
+
+  bool parseString(std::string &out) {
+    if (!consume('"'))
+      return false;
+    out.clear();
+    while (pos_ < src_.size()) {
+      const char ch = src_[pos_++];
+      if (ch == '"')
+        return true;
+      if (ch == '\\') {
+        if (pos_ >= src_.size())
+          return false;
+        const char esc = src_[pos_++];
+        switch (esc) {
+        case '"':
+        case '\\':
+        case '/':
+          out.push_back(esc);
+          break;
+        case 'b':
+          out.push_back('\b');
+          break;
+        case 'f':
+          out.push_back('\f');
+          break;
+        case 'n':
+          out.push_back('\n');
+          break;
+        case 'r':
+          out.push_back('\r');
+          break;
+        case 't':
+          out.push_back('\t');
+          break;
+        case 'u': {
+          std::uint32_t cp = 0;
+          if (!parseHex4(cp))
+            return false;
+          if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 2 <= src_.size() &&
+              src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
+            const std::size_t saved = pos_;
+            pos_ += 2;
+            std::uint32_t low = 0;
+            if (parseHex4(low) && low >= 0xDC00 && low <= 0xDFFF) {
+              cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+            } else {
+              pos_ = saved;
+            }
+          }
+          appendUtf8CodePoint(cp, out);
+          break;
+        }
+        default:
+          return false;
+        }
+      } else {
+        out.push_back(ch);
+      }
+    }
+    return false;
+  }
+
+  bool parseNumber(nbt::Tag &out) {
+    const std::size_t start = pos_;
+    if (pos_ < src_.size() && src_[pos_] == '-')
+      ++pos_;
+    if (pos_ >= src_.size() ||
+        !std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+      return false;
+    }
+    if (src_[pos_] == '0') {
+      ++pos_;
+    } else {
+      while (pos_ < src_.size() &&
+             std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+        ++pos_;
+      }
+    }
+    bool isFloat = false;
+    if (pos_ < src_.size() && src_[pos_] == '.') {
+      isFloat = true;
+      ++pos_;
+      if (pos_ >= src_.size() ||
+          !std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+        return false;
+      }
+      while (pos_ < src_.size() &&
+             std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+        ++pos_;
+      }
+    }
+    if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
+      isFloat = true;
+      ++pos_;
+      if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-'))
+        ++pos_;
+      if (pos_ >= src_.size() ||
+          !std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+        return false;
+      }
+      while (pos_ < src_.size() &&
+             std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+        ++pos_;
+      }
+    }
+    const std::string token(src_.substr(start, pos_ - start));
+    char *endPtr = nullptr;
+    errno = 0;
+    if (!isFloat) {
+      const long long val = std::strtoll(token.c_str(), &endPtr, 10);
+      if (errno == 0 && endPtr == token.c_str() + token.size()) {
+        if (val >= std::numeric_limits<std::int32_t>::min() &&
+            val <= std::numeric_limits<std::int32_t>::max()) {
+          out = nbt::Tag::makeInt(static_cast<std::int32_t>(val));
+        } else {
+          out = nbt::Tag::makeLong(static_cast<std::int64_t>(val));
+        }
+        return true;
+      }
+    }
+    errno = 0;
+    const double dval = std::strtod(token.c_str(), &endPtr);
+    if (errno != 0 || endPtr != token.c_str() + token.size())
+      return false;
+    out = nbt::Tag::makeDouble(dval);
+    return true;
+  }
+
+  bool parseArray(nbt::Tag &out) {
+    if (!consume('['))
+      return false;
+    std::vector<nbt::Tag> items;
+    skipWs();
+    if (consume(']')) {
+      out = nbt::Tag::makeList(0);
+      return true;
+    }
+    while (true) {
+      skipWs();
+      nbt::Tag item;
+      if (!parseValue(item))
+        return false;
+      items.push_back(std::move(item));
+      skipWs();
+      if (consume(']'))
+        break;
+      if (!consume(','))
+        return false;
+    }
+    std::uint8_t elemType = items.front().type();
+    bool homogeneous = true;
+    for (const auto &it : items) {
+      if (it.type() != elemType) {
+        homogeneous = false;
+        break;
+      }
+    }
+    if (!homogeneous) {
+      // Normalize mixed text-component arrays to list of compounds.
+      std::vector<nbt::Tag> normalized;
+      normalized.reserve(items.size());
+      for (auto &it : items) {
+        if (it.isCompound()) {
+          normalized.push_back(std::move(it));
+        } else if (it.isString()) {
+          nbt::Tag comp = nbt::Tag::makeCompound();
+          comp.put("text", std::move(it));
+          normalized.push_back(std::move(comp));
+        } else {
+          nbt::Tag comp = nbt::Tag::makeCompound();
+          comp.put("value", std::move(it));
+          normalized.push_back(std::move(comp));
+        }
+      }
+      out = nbt::Tag::makeList(10, std::move(normalized));
+      return true;
+    }
+    out = nbt::Tag::makeList(elemType, std::move(items));
+    return true;
+  }
+
+  bool parseObject(nbt::Tag &out) {
+    if (!consume('{'))
+      return false;
+    nbt::Tag comp = nbt::Tag::makeCompound();
+    skipWs();
+    if (consume('}')) {
+      out = std::move(comp);
+      return true;
+    }
+    while (true) {
+      skipWs();
+      std::string key;
+      if (!parseString(key))
+        return false;
+      skipWs();
+      if (!consume(':'))
+        return false;
+      skipWs();
+      nbt::Tag val;
+      if (!parseValue(val))
+        return false;
+      if (!val.isEnd())
+        comp.put(key, std::move(val));
+      skipWs();
+      if (consume('}'))
+        break;
+      if (!consume(','))
+        return false;
+    }
+    out = std::move(comp);
+    return true;
+  }
+
+  bool parseValue(nbt::Tag &out) {
+    if (pos_ >= src_.size())
+      return false;
+    const char c = src_[pos_];
+    if (c == '{')
+      return parseObject(out);
+    if (c == '[')
+      return parseArray(out);
+    if (c == '"') {
+      std::string s;
+      if (!parseString(s))
+        return false;
+      out = nbt::Tag::makeString(std::move(s));
+      return true;
+    }
+    if (src_.substr(pos_).starts_with("true")) {
+      pos_ += 4;
+      out = nbt::Tag::makeByte(1);
+      return true;
+    }
+    if (src_.substr(pos_).starts_with("false")) {
+      pos_ += 5;
+      out = nbt::Tag::makeByte(0);
+      return true;
+    }
+    if (src_.substr(pos_).starts_with("null")) {
+      pos_ += 4;
+      out = nbt::Tag::makeEnd();
+      return true;
+    }
+    return parseNumber(out);
+  }
+};
+
+std::string toLegacyTextJson(std::string_view input) {
+  const std::string_view trimmed = trimAscii(input);
+  if (trimmed.empty() || trimmed == "null")
+    return {};
+  if ((trimmed.front() == '{' && trimmed.back() == '}') ||
+      (trimmed.front() == '[' && trimmed.back() == ']') ||
+      (trimmed.front() == '"' && trimmed.back() == '"')) {
+    nbt::Tag parsed;
+    JsonParser parser(trimmed);
+    if (parser.parse(parsed)) {
+      if (parsed.isString())
+        return std::string("{\"text\":") +
+               escapeJsonString(parsed.asStringView()) + "}";
+      if (!parsed.isEnd())
+        return std::string(trimmed);
+    }
+  }
+  return std::string("{\"text\":") + escapeJsonString(input) + "}";
+}
+
+std::optional<nbt::Tag> parseComponentTagFromString(std::string_view input) {
+  const std::string_view trimmed = trimAscii(input);
+  if (trimmed.empty() || trimmed == "null")
+    return std::nullopt;
+  if ((trimmed.front() == '{' && trimmed.back() == '}') ||
+      (trimmed.front() == '[' && trimmed.back() == ']') ||
+      (trimmed.front() == '"' && trimmed.back() == '"')) {
+    nbt::Tag parsed;
+    JsonParser parser(trimmed);
+    if (parser.parse(parsed)) {
+      if (parsed.isEnd())
+        return std::nullopt;
+      if (parsed.isCompound())
+        return parsed;
+      if (parsed.isString()) {
+        if (parsed.asStringView().empty())
+          return std::nullopt;
+        nbt::Tag comp = nbt::Tag::makeCompound();
+        comp.put("text", nbt::Tag::makeString(parsed.asStringView()));
+        return comp;
+      }
+      if (parsed.isList()) {
+        auto &list = parsed.asList();
+        if (list.empty())
+          return std::nullopt;
+        nbt::Tag comp = nbt::Tag::makeCompound();
+        comp.put("text", nbt::Tag::makeString(""));
+        std::vector<nbt::Tag> extra;
+        extra.reserve(list.size());
+        for (auto &el : list) {
+          if (el.isCompound()) {
+            extra.push_back(std::move(el));
+          } else if (el.isString()) {
+            nbt::Tag sub = nbt::Tag::makeCompound();
+            sub.put("text", std::move(el));
+            extra.push_back(std::move(sub));
+          }
+        }
+        if (extra.empty())
+          return std::nullopt;
+        comp.put("extra", nbt::Tag::makeList(10, std::move(extra)));
+        return comp;
+      }
+    }
+  }
+  nbt::Tag comp = nbt::Tag::makeCompound();
+  comp.put("text", nbt::Tag::makeString(input));
+  return comp;
+}
+
+void upgradeCustomNameField(nbt::Tag &compound, std::string_view key,
+                            bool flattenToComponentCompound) {
+  if (!compound.isCompound())
+    return;
+  const nbt::Tag *existing = compound.get(key);
+  if (!existing)
+    return;
+  if (existing->isCompound())
+    return;
+  if (!existing->isString())
+    return;
+  const std::string raw = existing->asString();
+  if (flattenToComponentCompound) {
+    auto parsed = parseComponentTagFromString(raw);
+    if (!parsed) {
+      compound.erase(key);
+    } else {
+      compound.put(std::string(key), std::move(*parsed));
+    }
+  } else {
+    const std::string json = toLegacyTextJson(raw);
+    if (json.empty()) {
+      compound.erase(key);
+    } else {
+      compound.put(std::string(key), nbt::Tag::makeString(json));
+    }
+  }
+}
+
+std::string escapeBackslashAndQuote(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 2);
+  for (char c : s) {
+    if (c == '\\' || c == '"')
+      out.push_back('\\');
+    out.push_back(c);
+  }
+  return out;
+}
+
+nbt::Tag buildLockPredicateCompound(std::string_view keyName) {
+  nbt::Tag components = nbt::Tag::makeCompound();
+  components.put("minecraft:custom_name",
+                 nbt::Tag::makeString("\"" + escapeBackslashAndQuote(keyName) +
+                                      "\""));
+  nbt::Tag lock = nbt::Tag::makeCompound();
+  lock.put("components", std::move(components));
+  return lock;
+}
+
+std::optional<std::array<std::int32_t, 4>>
+parseUuidStringToIntArray(std::string_view text) {
+  std::uint64_t high = 0;
+  std::uint64_t low = 0;
+  int nibbles = 0;
+  for (char ch : text) {
+    if (ch == '-')
+      continue;
+    std::uint64_t v = 0;
+    if (ch >= '0' && ch <= '9')
+      v = static_cast<std::uint64_t>(ch - '0');
+    else if (ch >= 'a' && ch <= 'f')
+      v = static_cast<std::uint64_t>(ch - 'a' + 10);
+    else if (ch >= 'A' && ch <= 'F')
+      v = static_cast<std::uint64_t>(ch - 'A' + 10);
+    else
+      return std::nullopt;
+    if (nibbles < 16)
+      high = (high << 4) | v;
+    else if (nibbles < 32)
+      low = (low << 4) | v;
+    else
+      return std::nullopt;
+    ++nibbles;
+  }
+  if (nibbles != 32)
+    return std::nullopt;
+  return std::array<std::int32_t, 4>{
+      static_cast<std::int32_t>(static_cast<std::uint32_t>(high >> 32)),
+      static_cast<std::int32_t>(static_cast<std::uint32_t>(high & 0xFFFFFFFFU)),
+      static_cast<std::int32_t>(static_cast<std::uint32_t>(low >> 32)),
+      static_cast<std::int32_t>(static_cast<std::uint32_t>(low & 0xFFFFFFFFU))};
+}
+
+void upgradeUuidMostLeastPair(nbt::Tag &tag, std::string_view mostKey,
+                              std::string_view leastKey,
+                              std::string_view outKey) {
+  if (!tag.isCompound())
+    return;
+  const nbt::Tag *mostTag = tag.get(mostKey);
+  const nbt::Tag *leastTag = tag.get(leastKey);
+  if (!mostTag || !leastTag || !mostTag->isInteger() || !leastTag->isInteger())
+    return;
+  const std::uint64_t most = static_cast<std::uint64_t>(mostTag->asNumber());
+  const std::uint64_t least = static_cast<std::uint64_t>(leastTag->asNumber());
+  tag.erase(mostKey);
+  tag.erase(leastKey);
+  if (most != 0 || least != 0 || !tag.contains(outKey)) {
+    std::vector<std::int32_t> ints{
+        static_cast<std::int32_t>(static_cast<std::uint32_t>(most >> 32)),
+        static_cast<std::int32_t>(
+            static_cast<std::uint32_t>(most & 0xFFFFFFFFULL)),
+        static_cast<std::int32_t>(static_cast<std::uint32_t>(least >> 32)),
+        static_cast<std::int32_t>(
+            static_cast<std::uint32_t>(least & 0xFFFFFFFFULL))};
+    tag.put(std::string(outKey), nbt::Tag::makeIntArray(std::move(ints)));
+  }
+}
+
+void upgradeStringUuidKey(nbt::Tag &tag, std::string_view srcKey,
+                          std::string_view dstKey) {
+  if (!tag.isCompound())
+    return;
+  const nbt::Tag *src = tag.get(srcKey);
+  if (!src || !src->isString())
+    return;
+  if (const auto parsed = parseUuidStringToIntArray(src->asStringView())) {
+    if (srcKey != dstKey)
+      tag.erase(srcKey);
+    tag.put(std::string(dstKey),
+            nbt::Tag::makeIntArray(
+                std::vector<std::int32_t>(parsed->begin(), parsed->end())));
+  }
+}
+
+std::string legacyEffectIdToName(std::int32_t id) {
+  switch (id) {
+  case 1:
+    return "minecraft:speed";
+  case 2:
+    return "minecraft:slowness";
+  case 3:
+    return "minecraft:haste";
+  case 4:
+    return "minecraft:mining_fatigue";
+  case 5:
+    return "minecraft:strength";
+  case 6:
+    return "minecraft:instant_health";
+  case 7:
+    return "minecraft:instant_damage";
+  case 8:
+    return "minecraft:jump_boost";
+  case 9:
+    return "minecraft:nausea";
+  case 10:
+    return "minecraft:regeneration";
+  case 11:
+    return "minecraft:resistance";
+  case 12:
+    return "minecraft:fire_resistance";
+  case 13:
+    return "minecraft:water_breathing";
+  case 14:
+    return "minecraft:invisibility";
+  case 15:
+    return "minecraft:blindness";
+  case 16:
+    return "minecraft:night_vision";
+  case 17:
+    return "minecraft:hunger";
+  case 18:
+    return "minecraft:weakness";
+  case 19:
+    return "minecraft:poison";
+  case 20:
+    return "minecraft:wither";
+  case 21:
+    return "minecraft:health_boost";
+  case 22:
+    return "minecraft:absorption";
+  case 23:
+    return "minecraft:saturation";
+  case 24:
+    return "minecraft:glowing";
+  case 25:
+    return "minecraft:levitation";
+  case 26:
+    return "minecraft:luck";
+  case 27:
+    return "minecraft:unluck";
+  case 28:
+    return "minecraft:slow_falling";
+  case 29:
+    return "minecraft:conduit_power";
+  case 30:
+    return "minecraft:dolphins_grace";
+  case 31:
+    return "minecraft:bad_omen";
+  case 32:
+    return "minecraft:hero_of_the_village";
+  case 33:
+    return "minecraft:darkness";
+  default:
+    return "minecraft:speed";
+  }
+}
+
+void normalizeEffectCompound(nbt::Tag &eff) {
+  if (!eff.isCompound())
+    return;
+  if (const nbt::Tag *legacyId = eff.get("Id")) {
+    if (legacyId->isInteger()) {
+      eff.put("id", nbt::Tag::makeString(legacyEffectIdToName(
+                        static_cast<std::int32_t>(legacyId->asNumber()))));
+    } else if (legacyId->isString()) {
+      eff.put("id",
+              nbt::Tag::makeString(ensureNamespaced(legacyId->asStringView())));
+    }
+    eff.erase("Id");
+  } else if (const nbt::Tag *idTag = eff.get("id"); idTag && idTag->isString()) {
+    eff.put("id", nbt::Tag::makeString(ensureNamespaced(idTag->asStringView())));
+  }
+  auto renameInt = [&](std::string_view from, std::string_view to,
+                       bool asByte) {
+    if (const nbt::Tag *v = eff.get(from)) {
+      if (v->isInteger()) {
+        const std::int64_t num = v->asNumber();
+        eff.erase(from);
+        if (!eff.contains(to)) {
+          eff.put(std::string(to),
+                  asByte ? nbt::Tag::makeByte(static_cast<std::int8_t>(num))
+                         : nbt::Tag::makeInt(static_cast<std::int32_t>(num)));
+        }
+      }
+    }
+  };
+  renameInt("Amplifier", "amplifier", true);
+  renameInt("Duration", "duration", false);
+  renameInt("Ambient", "ambient", true);
+  renameInt("ShowParticles", "show_particles", true);
+  renameInt("ShowIcon", "show_icon", true);
+  if (eff.contains("HiddenEffect")) {
+    nbt::Tag hidden = *eff.get("HiddenEffect");
+    eff.erase("HiddenEffect");
+    normalizeEffectCompound(hidden);
+    eff.put("hidden_effect", std::move(hidden));
+  }
+}
+
+void normalizeEffectList(nbt::Tag &listTag) {
+  if (!listTag.isList())
+    return;
+  for (auto &el : listTag.asList())
+    normalizeEffectCompound(el);
+}
+
+std::string legacyEnchantIdToName(std::int32_t id) {
+  switch (id) {
+  case 0:
+    return "minecraft:protection";
+  case 1:
+    return "minecraft:fire_protection";
+  case 2:
+    return "minecraft:feather_falling";
+  case 3:
+    return "minecraft:blast_protection";
+  case 4:
+    return "minecraft:projectile_protection";
+  case 5:
+    return "minecraft:respiration";
+  case 6:
+    return "minecraft:aqua_affinity";
+  case 7:
+    return "minecraft:thorns";
+  case 8:
+    return "minecraft:depth_strider";
+  case 9:
+    return "minecraft:frost_walker";
+  case 10:
+    return "minecraft:binding_curse";
+  case 16:
+    return "minecraft:sharpness";
+  case 17:
+    return "minecraft:smite";
+  case 18:
+    return "minecraft:bane_of_arthropods";
+  case 19:
+    return "minecraft:knockback";
+  case 20:
+    return "minecraft:fire_aspect";
+  case 21:
+    return "minecraft:looting";
+  case 22:
+    return "minecraft:sweeping_edge";
+  case 32:
+    return "minecraft:efficiency";
+  case 33:
+    return "minecraft:silk_touch";
+  case 34:
+    return "minecraft:unbreaking";
+  case 35:
+    return "minecraft:fortune";
+  case 48:
+    return "minecraft:power";
+  case 49:
+    return "minecraft:punch";
+  case 50:
+    return "minecraft:flame";
+  case 51:
+    return "minecraft:infinity";
+  case 61:
+    return "minecraft:luck_of_the_sea";
+  case 62:
+    return "minecraft:lure";
+  case 65:
+    return "minecraft:loyalty";
+  case 66:
+    return "minecraft:impaling";
+  case 67:
+    return "minecraft:riptide";
+  case 68:
+    return "minecraft:channeling";
+  case 70:
+    return "minecraft:mending";
+  case 71:
+    return "minecraft:vanishing_curse";
+  default:
+    return "minecraft:unbreaking";
+  }
+}
+
+nbt::Tag convertLegacyEnchantListToMap(const nbt::Tag &listTag) {
+  nbt::Tag levels = nbt::Tag::makeCompound();
+  if (!listTag.isList())
+    return levels;
+  for (const auto &entry : listTag.asList()) {
+    if (!entry.isCompound())
+      continue;
+    std::string enchId;
+    if (const nbt::Tag *idTag = entry.get("id")) {
+      if (idTag->isString())
+        enchId = ensureNamespaced(idTag->asStringView());
+      else if (idTag->isInteger())
+        enchId = legacyEnchantIdToName(static_cast<std::int32_t>(idTag->asNumber()));
+    }
+    const nbt::Tag *lvlTag = entry.get("lvl");
+    if (!enchId.empty() && lvlTag && lvlTag->isInteger()) {
+      levels.put(enchId,
+                 nbt::Tag::makeInt(static_cast<std::int32_t>(lvlTag->asNumber())));
+    }
+  }
+  return levels;
+}
+
+std::string legacyPotionDamageToName(std::int32_t dmg) {
+  // Mirrors net.minecraft.util.datafix.fixes.ItemPotionFix (1.8 damage -> 1.9 Potion tag).
+  switch (dmg & 0x7F) {
+  case 0:
+    return "minecraft:water";
+  case 16:
+    return "minecraft:awkward";
+  case 32:
+    return "minecraft:thick";
+  case 64:
+    return "minecraft:mundane";
+  default:
+    break;
+  }
+  const int effectBits = dmg & 0x0F;
+  const bool extended = (dmg & 0x40) != 0;
+  const bool strong = (dmg & 0x20) != 0;
+  std::string base;
+  switch (effectBits) {
+  case 1:
+    base = "regeneration";
+    break;
+  case 2:
+    base = "swiftness";
+    break;
+  case 3:
+    base = "fire_resistance";
+    break;
+  case 4:
+    base = "poison";
+    break;
+  case 5:
+    base = "healing";
+    break;
+  case 6:
+    base = "night_vision";
+    break;
+  case 8:
+    base = "weakness";
+    break;
+  case 9:
+    base = "strength";
+    break;
+  case 10:
+    base = "slowness";
+    break;
+  case 11:
+    base = "leaping";
+    break;
+  case 12:
+    base = "harming";
+    break;
+  case 13:
+    base = "water_breathing";
+    break;
+  case 14:
+    base = "invisibility";
+    break;
+  default:
+    return "minecraft:water";
+  }
+  if (strong)
+    return "minecraft:strong_" + base;
+  if (extended)
+    return "minecraft:long_" + base;
+  return "minecraft:" + base;
+}
+
+std::string normalizeBlockEntityId(std::string_view id) {
+  if (id == "Chest")
+    return "minecraft:chest";
+  if (id == "Furnace")
+    return "minecraft:furnace";
+  if (id == "Trap")
+    return "minecraft:dispenser";
+  if (id == "Dropper")
+    return "minecraft:dropper";
+  if (id == "Hopper")
+    return "minecraft:hopper";
+  if (id == "Cauldron")
+    return "minecraft:brewing_stand";
+  if (id == "Beacon")
+    return "minecraft:beacon";
+  if (id == "Sign")
+    return "minecraft:oak_sign";
+  if (id == "MobSpawner")
+    return "minecraft:mob_spawner";
+  if (id == "Music")
+    return "minecraft:noteblock";
+  if (id == "Piston")
+    return "minecraft:piston";
+  if (id == "EnchantTable")
+    return "minecraft:enchanting_table";
+  if (id == "EndPortal")
+    return "minecraft:end_portal";
+  if (id == "Control")
+    return "minecraft:command_block";
+  if (id == "Skull")
+    return "minecraft:skull";
+  if (id == "Banner")
+    return "minecraft:banner";
+  if (id == "Structure")
+    return "minecraft:structure_block";
+  return ensureNamespaced(toLowerAscii(id));
+}
+
+std::string legacyBlockIdToName(std::uint16_t id, std::uint8_t data) {
+  switch (id) {
+  case 0:
+    return "minecraft:air";
+  case 1:
+    switch (data) {
+    case 1:
+      return "minecraft:granite";
+    case 2:
+      return "minecraft:polished_granite";
+    case 3:
+      return "minecraft:diorite";
+    case 4:
+      return "minecraft:polished_diorite";
+    case 5:
+      return "minecraft:andesite";
+    case 6:
+      return "minecraft:polished_andesite";
+    default:
+      return "minecraft:stone";
+    }
+  case 2:
+    return "minecraft:grass_block";
+  case 3:
+    return data == 1 ? "minecraft:coarse_dirt"
+                     : (data == 2 ? "minecraft:podzol" : "minecraft:dirt");
+  case 4:
+    return "minecraft:cobblestone";
+  case 5:
+    return "minecraft:oak_planks";
+  case 7:
+    return "minecraft:bedrock";
+  case 8:
+  case 9:
+    return "minecraft:water";
+  case 10:
+  case 11:
+    return "minecraft:lava";
+  case 12:
+    return data == 1 ? "minecraft:red_sand" : "minecraft:sand";
+  case 13:
+    return "minecraft:gravel";
+  case 14:
+    return "minecraft:gold_ore";
+  case 15:
+    return "minecraft:iron_ore";
+  case 16:
+    return "minecraft:coal_ore";
+  case 17:
+    return "minecraft:oak_log";
+  case 18:
+    return "minecraft:oak_leaves";
+  case 20:
+    return "minecraft:glass";
+  case 24:
+    return "minecraft:sandstone";
+  case 35:
+    return "minecraft:white_wool";
+  case 43:
+  case 44:
+    return "minecraft:smooth_stone_slab";
+  case 45:
+    return "minecraft:bricks";
+  case 46:
+    return "minecraft:tnt";
+  case 48:
+    return "minecraft:mossy_cobblestone";
+  case 49:
+    return "minecraft:obsidian";
+  case 54:
+    return "minecraft:chest";
+  case 55:
+    return "minecraft:redstone_wire";
+  case 56:
+    return "minecraft:diamond_ore";
+  case 57:
+    return "minecraft:diamond_block";
+  case 58:
+    return "minecraft:crafting_table";
+  case 61:
+  case 62:
+    return "minecraft:furnace";
+  case 69:
+    return "minecraft:lever";
+  case 73:
+  case 74:
+    return "minecraft:redstone_ore";
+  case 75:
+  case 76:
+    return "minecraft:redstone_torch";
+  case 79:
+    return "minecraft:ice";
+  case 80:
+    return "minecraft:snow_block";
+  case 82:
+    return "minecraft:clay";
+  case 87:
+    return "minecraft:netherrack";
+  case 88:
+    return "minecraft:soul_sand";
+  case 89:
+    return "minecraft:glowstone";
+  case 98:
+    return "minecraft:stone_bricks";
+  case 112:
+    return "minecraft:nether_bricks";
+  case 121:
+    return "minecraft:end_stone";
+  case 133:
+    return "minecraft:emerald_block";
+  case 152:
+    return "minecraft:redstone_block";
+  case 154:
+    return "minecraft:hopper";
+  case 155:
+    return "minecraft:quartz_block";
+  default:
+    return "minecraft:stone";
+  }
+}
+
+std::string legacyBiomeIdToName(std::int32_t id) {
+  switch (id) {
+  case 0:
+    return "minecraft:ocean";
+  case 1:
+    return "minecraft:plains";
+  case 2:
+    return "minecraft:desert";
+  case 3:
+    return "minecraft:windswept_hills";
+  case 4:
+    return "minecraft:forest";
+  case 5:
+    return "minecraft:taiga";
+  case 6:
+    return "minecraft:swamp";
+  case 7:
+    return "minecraft:river";
+  case 8:
+    return "minecraft:nether_wastes";
+  case 9:
+    return "minecraft:the_end";
+  case 10:
+    return "minecraft:frozen_ocean";
+  case 11:
+    return "minecraft:frozen_river";
+  case 12:
+    return "minecraft:snowy_plains";
+  case 14:
+    return "minecraft:mushroom_fields";
+  case 16:
+    return "minecraft:beach";
+  case 17:
+    return "minecraft:desert";
+  case 18:
+    return "minecraft:forest";
+  case 21:
+    return "minecraft:jungle";
+  case 23:
+    return "minecraft:sparse_jungle";
+  case 24:
+    return "minecraft:deep_ocean";
+  case 27:
+    return "minecraft:birch_forest";
+  case 29:
+    return "minecraft:dark_forest";
+  case 30:
+    return "minecraft:snowy_taiga";
+  case 32:
+    return "minecraft:old_growth_pine_taiga";
+  case 35:
+    return "minecraft:savanna";
+  case 37:
+    return "minecraft:badlands";
+  case 129:
+    return "minecraft:sunflower_plains";
+  case 132:
+    return "minecraft:flower_forest";
+  case 140:
+    return "minecraft:ice_spikes";
+  case 168:
+    return "minecraft:bamboo_jungle";
+  case 170:
+    return "minecraft:soul_sand_valley";
+  case 171:
+    return "minecraft:crimson_forest";
+  case 172:
+    return "minecraft:warped_forest";
+  case 173:
+    return "minecraft:basalt_deltas";
+  default:
+    return "minecraft:plains";
+  }
+}
+
+int minBitsForPalette(std::size_t paletteSize, int minBits) noexcept {
+  if (paletteSize <= 1)
+    return 0;
+  int bits = 1;
+  while ((std::size_t{1} << bits) < paletteSize)
+    ++bits;
+  return std::max(bits, minBits);
+}
+
+std::vector<std::int32_t> unpackSpanning(const std::vector<std::int64_t> &longs,
+                                         std::size_t count, int bits) {
+  std::vector<std::int32_t> out(count, 0);
+  if (bits <= 0 || longs.empty())
+    return out;
+  const std::uint64_t mask =
+      bits >= 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << bits) - 1U);
+  for (std::size_t i = 0; i < count; ++i) {
+    const std::size_t bitIndex = i * static_cast<std::size_t>(bits);
+    const std::size_t wordIndex = bitIndex / 64;
+    const std::size_t endBitIndex = bitIndex + static_cast<std::size_t>(bits);
+    const std::size_t endWordIndex = (endBitIndex - 1) / 64;
+    const unsigned int startOffset = static_cast<unsigned int>(bitIndex % 64);
+    if (wordIndex >= longs.size())
+      break;
+    std::uint64_t value =
+        static_cast<std::uint64_t>(longs[wordIndex]) >> startOffset;
+    if (endWordIndex != wordIndex && endWordIndex < longs.size()) {
+      value |= static_cast<std::uint64_t>(longs[endWordIndex])
+               << (64U - startOffset);
+    }
+    out[i] = static_cast<std::int32_t>(value & mask);
+  }
+  return out;
+}
+
+std::vector<std::int64_t> packNonSpanning(const std::vector<std::int32_t> &vals,
+                                          int bits) {
+  if (bits <= 0 || vals.empty())
+    return {};
+  const std::size_t perLong = static_cast<std::size_t>(64 / bits);
+  const std::size_t numLongs = (vals.size() + perLong - 1) / perLong;
+  std::vector<std::int64_t> out(numLongs, 0);
+  const std::uint64_t mask = (std::uint64_t{1} << bits) - 1U;
+  for (std::size_t i = 0; i < vals.size(); ++i) {
+    const std::size_t wordIndex = i / perLong;
+    const unsigned int bitOffset =
+        static_cast<unsigned int>((i % perLong) * static_cast<std::size_t>(bits));
+    const std::uint64_t bitsVal =
+        static_cast<std::uint64_t>(vals[i]) & mask;
+    out[wordIndex] = static_cast<std::int64_t>(
+        static_cast<std::uint64_t>(out[wordIndex]) | (bitsVal << bitOffset));
+  }
+  return out;
+}
+
+nbt::Tag &chunkContainer(nbt::Tag &root) {
+  if (nbt::Tag *lvl = root.get("Level"); lvl && lvl->isCompound())
+    return *lvl;
+  return root;
+}
+
+std::string normalizeLegacyStatus(std::string_view raw) {
+  std::string s = toLowerAscii(raw);
+  if (s.rfind("minecraft:", 0) == 0)
+    s.erase(0, 10);
+  if (s.empty())
+    return "minecraft:empty";
+  if (s == "postprocessed" || s == "fullchunk" || s == "full")
+    return "minecraft:full";
+  if (s == "mobs_spawned" || s == "spawn")
+    return "minecraft:spawn";
+  if (s == "lighted" || s == "light")
+    return "minecraft:light";
+  if (s == "decorated" || s == "features")
+    return "minecraft:features";
+  if (s == "carved" || s == "liquid_carved" || s == "liquid_carvers" ||
+      s == "carvers") {
+    return "minecraft:carvers";
+  }
+  if (s == "base" || s == "surface")
+    return "minecraft:surface";
+  if (s == "biomes" || s == "noise" || s == "structure_starts" ||
+      s == "structure_references" || s == "initialize_light" || s == "empty") {
+    return "minecraft:" + s;
+  }
+  return "minecraft:" + s;
+}
+
+void upgradeItemList(nbt::Tag &listTag, const FixContext &ctx) {
+  if (!listTag.isList() || !ctx.fixer)
+    return;
+  for (auto &el : listTag.asList()) {
+    if (el.isCompound()) {
+      ctx.fixer->upgradeWithVersion(FixDomain::ItemStack, el, ctx.sourceVersion,
+                                    ctx.targetVersion, false);
+    }
+  }
+}
+
+void upgradeItemFieldIfPresent(nbt::Tag &compound, std::string_view key,
+                               const FixContext &ctx) {
+  if (!ctx.fixer)
+    return;
+  if (nbt::Tag *item = compound.get(key); item && item->isCompound()) {
+    ctx.fixer->upgradeWithVersion(FixDomain::ItemStack, *item,
+                                  ctx.sourceVersion, ctx.targetVersion, false);
+  }
+}
+
+void upgradeItemListFieldIfPresent(nbt::Tag &compound, std::string_view key,
+                                   const FixContext &ctx) {
+  if (nbt::Tag *list = compound.get(key); list && list->isList())
+    upgradeItemList(*list, ctx);
+}
+
+// ---------- ItemStack Fixes ----------
+
+void fixItemPotionDamageV102(nbt::Tag &item, const FixContext &) {
+  if (!item.isCompound())
+    return;
+  if (const nbt::Tag *idTag = item.get("id"); idTag && idTag->isString())
+    item.put("id", nbt::Tag::makeString(ensureNamespaced(idTag->asStringView())));
+  const nbt::Tag *idTag = item.get("id");
+  if (!idTag || !idTag->isString() || idTag->asStringView() != "minecraft:potion")
+    return;
+  const nbt::Tag *dmgTag = item.get("Damage");
+  if (!dmgTag || !dmgTag->isInteger())
+    return;
+  const std::int32_t dmg = static_cast<std::int32_t>(dmgTag->asNumber());
+  item.erase("Damage");
+  if ((dmg & 0x4000) != 0)
+    item.put("id", nbt::Tag::makeString("minecraft:splash_potion"));
+  nbt::Tag tagComp = item.get("tag") && item.get("tag")->isCompound()
+                         ? *item.get("tag")
+                         : nbt::Tag::makeCompound();
+  if (!tagComp.contains("Potion"))
+    tagComp.put("Potion", nbt::Tag::makeString(legacyPotionDamageToName(dmg)));
+  item.put("tag", std::move(tagComp));
+}
+
+void fixItemCustomNameJsonV1458(nbt::Tag &item, const FixContext &) {
+  if (!item.isCompound())
+    return;
+  nbt::Tag *tag = item.get("tag");
+  if (!tag || !tag->isCompound())
+    return;
+  nbt::Tag *display = tag->get("display");
+  if (!display || !display->isCompound())
+    return;
+  upgradeCustomNameField(*display, "Name", false);
+}
+
+void fixItemComponentizationV3818(nbt::Tag &item, const FixContext &ctx) {
+  if (!item.isCompound())
+    return;
+  if (const nbt::Tag *idTag = item.get("id"); idTag && idTag->isString())
+    item.put("id", nbt::Tag::makeString(ensureNamespaced(idTag->asStringView())));
+
+  // Legacy pre-1.20.5 Count byte -> 1.20.5+ count int32
+  if (const nbt::Tag *legacyCount = item.get("Count");
+      legacyCount && legacyCount->isInteger()) {
+    const std::int32_t countVal =
+        static_cast<std::int32_t>(legacyCount->asNumber());
+    item.erase("Count");
+    if (!item.contains("count"))
+      item.put("count", nbt::Tag::makeInt(countVal));
+  }
+
+  // Extract top-level pre-1.13 Damage if still present outside `tag`
+  std::optional<std::int32_t> topLevelDamage;
+  if (const nbt::Tag *dmg = item.get("Damage"); dmg && dmg->isInteger()) {
+    topLevelDamage = static_cast<std::int32_t>(dmg->asNumber());
+    item.erase("Damage");
+  }
+
+  nbt::Tag components =
+      item.get("components") && item.get("components")->isCompound()
+          ? *item.get("components")
+          : nbt::Tag::makeCompound();
+
+  if (topLevelDamage && *topLevelDamage != 0 &&
+      !components.contains("minecraft:damage")) {
+    components.put("minecraft:damage", nbt::Tag::makeInt(*topLevelDamage));
+  }
+
+  if (nbt::Tag *tagPtr = item.get("tag"); tagPtr && tagPtr->isCompound()) {
+    nbt::Tag tag = std::move(*tagPtr);
+    item.erase("tag");
+
+    if (const nbt::Tag *dmg = tag.get("Damage"); dmg && dmg->isInteger()) {
+      components.put("minecraft:damage",
+                     nbt::Tag::makeInt(static_cast<std::int32_t>(dmg->asNumber())));
+      tag.erase("Damage");
+    }
+    if (const nbt::Tag *rc = tag.get("RepairCost"); rc && rc->isInteger()) {
+      components.put("minecraft:repair_cost",
+                     nbt::Tag::makeInt(static_cast<std::int32_t>(rc->asNumber())));
+      tag.erase("RepairCost");
+    }
+    if (const nbt::Tag *unb = tag.get("Unbreakable")) {
+      if (unb->isInteger() && unb->asNumber() != 0)
+        components.put("minecraft:unbreakable", nbt::Tag::makeCompound());
+      tag.erase("Unbreakable");
+    }
+    if (const nbt::Tag *ench = tag.get("Enchantments")) {
+      if (ench->isList() && !ench->asList().empty()) {
+        components.put("minecraft:enchantments",
+                       convertLegacyEnchantListToMap(*ench));
+      }
+      tag.erase("Enchantments");
+    }
+    if (const nbt::Tag *ench = tag.get("ench")) {
+      if (ench->isList() && !ench->asList().empty() &&
+          !components.contains("minecraft:enchantments")) {
+        components.put("minecraft:enchantments",
+                       convertLegacyEnchantListToMap(*ench));
+      }
+      tag.erase("ench");
+    }
+    if (const nbt::Tag *se = tag.get("StoredEnchantments")) {
+      if (se->isList() && !se->asList().empty()) {
+        components.put("minecraft:stored_enchantments",
+                       convertLegacyEnchantListToMap(*se));
+      }
+      tag.erase("StoredEnchantments");
+    }
+
+    if (nbt::Tag *displayPtr = tag.get("display");
+        displayPtr && displayPtr->isCompound()) {
+      nbt::Tag display = std::move(*displayPtr);
+      tag.erase("display");
+      if (const nbt::Tag *name = display.get("Name");
+          name && (name->isString() || name->isCompound())) {
+        components.put("minecraft:custom_name", *name);
+        display.erase("Name");
+      }
+      if (const nbt::Tag *locName = display.get("LocName");
+          locName && (locName->isString() || locName->isCompound())) {
+        components.put("minecraft:item_name", *locName);
+        display.erase("LocName");
+      }
+      if (const nbt::Tag *color = display.get("color");
+          color && color->isInteger()) {
+        components.put(
+            "minecraft:dyed_color",
+            nbt::Tag::makeInt(static_cast<std::int32_t>(color->asNumber())));
+        display.erase("color");
+      }
+      if (const nbt::Tag *lore = display.get("Lore"); lore && lore->isList()) {
+        components.put("minecraft:lore", *lore);
+        display.erase("Lore");
+      }
+      if (!display.asCompound().empty())
+        tag.put("display", std::move(display));
+    }
+
+    // Potion fields inside `tag`
+    const nbt::Tag *pot = tag.get("Potion");
+    const nbt::Tag *customColor = tag.get("CustomPotionColor");
+    const nbt::Tag *customEffs = tag.get("CustomPotionEffects");
+    const nbt::Tag *customEffsLower = tag.get("custom_potion_effects");
+    const nbt::Tag *customName = tag.get("CustomPotionName");
+    if (pot || customColor || customEffs || customEffsLower || customName) {
+      nbt::Tag potionContents = nbt::Tag::makeCompound();
+      if (pot && pot->isString()) {
+        potionContents.put("potion",
+                           nbt::Tag::makeString(ensureNamespaced(pot->asStringView())));
+      }
+      if (customColor && customColor->isInteger()) {
+        potionContents.put(
+            "custom_color",
+            nbt::Tag::makeInt(static_cast<std::int32_t>(customColor->asNumber())));
+      }
+      const nbt::Tag *effSrc = customEffs ? customEffs : customEffsLower;
+      if (effSrc && effSrc->isList()) {
+        nbt::Tag effCopy = *effSrc;
+        normalizeEffectList(effCopy);
+        potionContents.put("custom_effects", std::move(effCopy));
+      }
+      if (customName && customName->isString())
+        potionContents.put("custom_name", *customName);
+      tag.erase("Potion");
+      tag.erase("CustomPotionColor");
+      tag.erase("CustomPotionEffects");
+      tag.erase("custom_potion_effects");
+      tag.erase("CustomPotionName");
+      if (!potionContents.asCompound().empty())
+        components.put("minecraft:potion_contents", std::move(potionContents));
+    }
+
+    if (const nbt::Tag *trim = tag.get("Trim"); trim && trim->isCompound()) {
+      components.put("minecraft:trim", *trim);
+      tag.erase("Trim");
+    }
+    if (nbt::Tag *proj = tag.get("ChargedProjectiles");
+        proj && proj->isList()) {
+      nbt::Tag projCopy = std::move(*proj);
+      tag.erase("ChargedProjectiles");
+      upgradeItemList(projCopy, ctx);
+      components.put("minecraft:charged_projectiles", std::move(projCopy));
+    }
+    if (nbt::Tag *items = tag.get("Items"); items && items->isList()) {
+      const nbt::Tag *itemIdTag = item.get("id");
+      const std::string_view itemId =
+          itemIdTag && itemIdTag->isString() ? itemIdTag->asStringView()
+                                             : std::string_view{};
+      if (itemId == "minecraft:bundle") {
+        nbt::Tag bundleItems = std::move(*items);
+        tag.erase("Items");
+        upgradeItemList(bundleItems, ctx);
+        components.put("minecraft:bundle_contents", std::move(bundleItems));
+      }
+    }
+    if (nbt::Tag *beTag = tag.get("BlockEntityTag");
+        beTag && beTag->isCompound()) {
+      nbt::Tag beCopy = std::move(*beTag);
+      tag.erase("BlockEntityTag");
+      if (ctx.fixer) {
+        ctx.fixer->upgradeWithVersion(FixDomain::BlockEntity, beCopy,
+                                      ctx.sourceVersion, ctx.targetVersion,
+                                      false);
+      }
+      components.put("minecraft:block_entity_data", std::move(beCopy));
+    }
+    if (nbt::Tag *entTag = tag.get("EntityTag");
+        entTag && entTag->isCompound()) {
+      nbt::Tag entCopy = std::move(*entTag);
+      tag.erase("EntityTag");
+      if (ctx.fixer) {
+        ctx.fixer->upgradeWithVersion(FixDomain::Entity, entCopy,
+                                      ctx.sourceVersion, ctx.targetVersion,
+                                      false);
+      }
+      components.put("minecraft:entity_data", std::move(entCopy));
+    }
+    if (const nbt::Tag *bsTag = tag.get("BlockStateTag");
+        bsTag && bsTag->isCompound()) {
+      components.put("minecraft:block_state", *bsTag);
+      tag.erase("BlockStateTag");
+    }
+    if (const nbt::Tag *mapTag = tag.get("map");
+        mapTag && mapTag->isInteger()) {
+      components.put(
+          "minecraft:map_id",
+          nbt::Tag::makeInt(static_cast<std::int32_t>(mapTag->asNumber())));
+      tag.erase("map");
+    }
+    tag.erase("HideFlags");
+
+    if (!tag.asCompound().empty() && !components.contains("minecraft:custom_data"))
+      components.put("minecraft:custom_data", std::move(tag));
+  }
+
+  // Ensure nested component item lists are also upgraded if present.
+  upgradeItemListFieldIfPresent(components, "minecraft:bundle_contents", ctx);
+  upgradeItemListFieldIfPresent(components, "minecraft:charged_projectiles", ctx);
+  if (nbt::Tag *cont = components.get("minecraft:container");
+      cont && cont->isList()) {
+    for (auto &slot : cont->asList())
+      upgradeItemFieldIfPresent(slot, "item", ctx);
+  }
+
+  if (!components.asCompound().empty())
+    item.put("components", std::move(components));
+}
+
+void fixItemLockAndTextV4290(nbt::Tag &item, const FixContext &) {
+  if (!item.isCompound())
+    return;
+  nbt::Tag *comps = item.get("components");
+  if (!comps || !comps->isCompound())
+    return;
+  if (const nbt::Tag *lockTag = comps->get("minecraft:lock");
+      lockTag && lockTag->isString()) {
+    const std::string key = lockTag->asString();
+    comps->erase("minecraft:lock");
+    if (!key.empty())
+      comps->put("minecraft:lock", buildLockPredicateCompound(key));
+  }
+  upgradeCustomNameField(*comps, "minecraft:custom_name", true);
+  upgradeCustomNameField(*comps, "minecraft:item_name", true);
+}
+
+// ---------- BlockEntity Fixes ----------
+
+void fixBlockEntityCustomNameJsonV1458(nbt::Tag &be, const FixContext &) {
+  if (!be.isCompound())
+    return;
+  if (const nbt::Tag *idTag = be.get("id"); idTag && idTag->isString())
+    be.put("id", nbt::Tag::makeString(normalizeBlockEntityId(idTag->asStringView())));
+  upgradeCustomNameField(be, "CustomName", false);
+}
+
+void fixBlockEntityUuidV2514(nbt::Tag &be, const FixContext &) {
+  if (!be.isCompound())
+    return;
+  upgradeUuidMostLeastPair(be, "UUIDMost", "UUIDLeast", "UUID");
+  upgradeStringUuidKey(be, "OwnerUUID", "OwnerUUID");
+  if (nbt::Tag *target = be.get("Target"); target && target->isCompound()) {
+    if (target->contains("L") && target->contains("M")) {
+      upgradeUuidMostLeastPair(*target, "M", "L", "UUID");
+      if (const nbt::Tag *arr = target->get("UUID"))
+        be.put("Target", *arr);
+    }
+  }
+}
+
+void fixBlockEntityItemsV3818(nbt::Tag &be, const FixContext &ctx) {
+  upgradeItemListFieldIfPresent(be, "Items", ctx);
+  upgradeItemListFieldIfPresent(be, "Inventory", ctx);
+  upgradeItemFieldIfPresent(be, "Book", ctx);
+  upgradeItemFieldIfPresent(be, "RecordItem", ctx);
+  upgradeItemFieldIfPresent(be, "item", ctx);
+  upgradeItemFieldIfPresent(be, "Item", ctx);
+  if (nbt::Tag *bees = be.get("Bees"); bees && bees->isList() && ctx.fixer) {
+    nbt::Tag outBees = std::move(*bees);
+    be.erase("Bees");
+    for (auto &bee : outBees.asList()) {
+      if (!bee.isCompound())
+        continue;
+      if (nbt::Tag *ed = bee.get("EntityData"); ed && ed->isCompound()) {
+        nbt::Tag moved = std::move(*ed);
+        bee.erase("EntityData");
+        ctx.fixer->upgradeWithVersion(FixDomain::Entity, moved,
+                                      ctx.sourceVersion, ctx.targetVersion,
+                                      false);
+        bee.put("entity_data", std::move(moved));
+      } else if (nbt::Tag *ed2 = bee.get("entity_data");
+                 ed2 && ed2->isCompound()) {
+        ctx.fixer->upgradeWithVersion(FixDomain::Entity, *ed2,
+                                      ctx.sourceVersion, ctx.targetVersion,
+                                      false);
+      }
+    }
+    be.put("bees", std::move(outBees));
+  }
+}
+
+void fixBlockEntityLockV4068(nbt::Tag &be, const FixContext &) {
+  if (!be.isCompound())
+    return;
+  if (const nbt::Tag *legacyLock = be.get("Lock");
+      legacyLock && legacyLock->isString()) {
+    const std::string key = legacyLock->asString();
+    be.erase("Lock");
+    if (!key.empty())
+      be.put("lock", buildLockPredicateCompound(key));
+  }
+}
+
+void fixBlockEntityCustomNameComponentV4290(nbt::Tag &be, const FixContext &ctx) {
+  if (!be.isCompound())
+    return;
+  if (const nbt::Tag *idTag = be.get("id"); idTag && idTag->isString())
+    be.put("id", nbt::Tag::makeString(normalizeBlockEntityId(idTag->asStringView())));
+  fixBlockEntityUuidV2514(be, ctx);
+  upgradeCustomNameField(be, "CustomName", true);
+}
+
+// ---------- Entity Fixes ----------
+
+void fixEntityCustomNameJsonV1458(nbt::Tag &ent, const FixContext &) {
+  if (!ent.isCompound())
+    return;
+  if (const nbt::Tag *idTag = ent.get("id"); idTag && idTag->isString())
+    ent.put("id", nbt::Tag::makeString(ensureNamespaced(idTag->asStringView())));
+  const nbt::Tag *idTag = ent.get("id");
+  if (idTag && idTag->isString() &&
+      idTag->asStringView() == "minecraft:commandblock_minecart") {
+    return;
+  }
+  upgradeCustomNameField(ent, "CustomName", false);
+}
+
+void fixEntityUuidV2514(nbt::Tag &ent, const FixContext &) {
+  if (!ent.isCompound())
+    return;
+  upgradeUuidMostLeastPair(ent, "UUIDMost", "UUIDLeast", "UUID");
+  upgradeStringUuidKey(ent, "UUID", "UUID");
+  upgradeUuidMostLeastPair(ent, "OwnerUUIDMost", "OwnerUUIDLeast", "Owner");
+  upgradeStringUuidKey(ent, "OwnerUUID", "Owner");
+  upgradeUuidMostLeastPair(ent, "ThrowerMost", "ThrowerLeast", "Thrower");
+  upgradeUuidMostLeastPair(ent, "TargetMost", "TargetLeast", "Target");
+  if (nbt::Tag *leash = ent.get("Leash"); leash && leash->isCompound())
+    upgradeUuidMostLeastPair(*leash, "UUIDMost", "UUIDLeast", "UUID");
+}
+
+void fixEntityActiveEffectsV3567(nbt::Tag &ent, const FixContext &) {
+  if (!ent.isCompound())
+    return;
+  if (nbt::Tag *effs = ent.get("ActiveEffects"); effs && effs->isList()) {
+    nbt::Tag moved = std::move(*effs);
+    ent.erase("ActiveEffects");
+    normalizeEffectList(moved);
+    ent.put("active_effects", std::move(moved));
+  } else if (nbt::Tag *active = ent.get("active_effects");
+             active && active->isList()) {
+    normalizeEffectList(*active);
+  }
+}
+
+void fixEntityPotionAndItemsV3818(nbt::Tag &ent, const FixContext &ctx) {
+  if (!ent.isCompound())
+    return;
+  const nbt::Tag *idTag = ent.get("id");
+  const std::string_view id =
+      idTag && idTag->isString() ? ensureNamespaced(idTag->asStringView())
+                                 : std::string_view{};
+  if (idTag && idTag->isString())
+    ent.put("id", nbt::Tag::makeString(ensureNamespaced(idTag->asStringView())));
+
+  // AreaEffectCloudPotionFix (v3818_6)
+  if (id == "minecraft:area_effect_cloud" || ent.contains("Potion") ||
+      ent.contains("effects") || ent.contains("CustomPotionEffects")) {
+    const nbt::Tag *color = ent.get("Color");
+    const nbt::Tag *effects = ent.get("effects");
+    const nbt::Tag *customEffects = ent.get("CustomPotionEffects");
+    const nbt::Tag *potion = ent.get("Potion");
+    if (id == "minecraft:area_effect_cloud" &&
+        (color || effects || customEffects || potion)) {
+      nbt::Tag potionContents =
+          ent.get("potion_contents") && ent.get("potion_contents")->isCompound()
+              ? *ent.get("potion_contents")
+              : nbt::Tag::makeCompound();
+      if (color && color->isInteger()) {
+        potionContents.put(
+            "custom_color",
+            nbt::Tag::makeInt(static_cast<std::int32_t>(color->asNumber())));
+      }
+      if (const nbt::Tag *effSrc = effects ? effects : customEffects;
+          effSrc && effSrc->isList()) {
+        nbt::Tag effCopy = *effSrc;
+        normalizeEffectList(effCopy);
+        potionContents.put("custom_effects", std::move(effCopy));
+      }
+      if (potion && potion->isString()) {
+        potionContents.put(
+            "potion",
+            nbt::Tag::makeString(ensureNamespaced(potion->asStringView())));
+      }
+      ent.erase("Color");
+      ent.erase("effects");
+      ent.erase("CustomPotionEffects");
+      ent.erase("Potion");
+      if (!potionContents.asCompound().empty())
+        ent.put("potion_contents", std::move(potionContents));
+    }
+  }
+
+  // Legacy Arrow potion fields -> item.components["minecraft:potion_contents"]
+  if (id == "minecraft:arrow" &&
+      (ent.contains("Potion") || ent.contains("custom_potion_effects") ||
+       ent.contains("CustomPotionEffects") || ent.contains("Color"))) {
+    nbt::Tag itemTag = ent.get("item") && ent.get("item")->isCompound()
+                           ? *ent.get("item")
+                           : nbt::Tag::makeCompound();
+    if (!itemTag.contains("id"))
+      itemTag.put("id", nbt::Tag::makeString("minecraft:tipped_arrow"));
+    if (!itemTag.contains("count"))
+      itemTag.put("count", nbt::Tag::makeInt(1));
+    nbt::Tag comps = itemTag.get("components") && itemTag.get("components")->isCompound()
+                         ? *itemTag.get("components")
+                         : nbt::Tag::makeCompound();
+    nbt::Tag pc = nbt::Tag::makeCompound();
+    if (const nbt::Tag *p = ent.get("Potion"); p && p->isString())
+      pc.put("potion", nbt::Tag::makeString(ensureNamespaced(p->asStringView())));
+    if (const nbt::Tag *c = ent.get("Color"); c && c->isInteger())
+      pc.put("custom_color", nbt::Tag::makeInt(static_cast<std::int32_t>(c->asNumber())));
+    const nbt::Tag *ce = ent.get("custom_potion_effects");
+    if (!ce)
+      ce = ent.get("CustomPotionEffects");
+    if (ce && ce->isList()) {
+      nbt::Tag effCopy = *ce;
+      normalizeEffectList(effCopy);
+      pc.put("custom_effects", std::move(effCopy));
+    }
+    ent.erase("Potion");
+    ent.erase("Color");
+    ent.erase("custom_potion_effects");
+    ent.erase("CustomPotionEffects");
+    if (!pc.asCompound().empty())
+      comps.put("minecraft:potion_contents", std::move(pc));
+    if (!comps.asCompound().empty())
+      itemTag.put("components", std::move(comps));
+    ent.put("item", std::move(itemTag));
+  }
+
+  upgradeItemFieldIfPresent(ent, "Item", ctx);
+  upgradeItemFieldIfPresent(ent, "item", ctx);
+  upgradeItemFieldIfPresent(ent, "SaddleItem", ctx);
+  upgradeItemFieldIfPresent(ent, "DecorItem", ctx);
+  upgradeItemListFieldIfPresent(ent, "Inventory", ctx);
+  upgradeItemListFieldIfPresent(ent, "Items", ctx);
+  upgradeItemListFieldIfPresent(ent, "HandItems", ctx);
+  upgradeItemListFieldIfPresent(ent, "ArmorItems", ctx);
+  upgradeItemListFieldIfPresent(ent, "EnderItems", ctx);
+  if (nbt::Tag *eq = ent.get("equipment"); eq && eq->isCompound()) {
+    for (std::string_view slot :
+         {"mainhand", "offhand", "head", "chest", "legs", "feet", "body",
+          "saddle"}) {
+      upgradeItemFieldIfPresent(*eq, slot, ctx);
+    }
+  }
+  if (nbt::Tag *passengers = ent.get("Passengers");
+      passengers && passengers->isList() && ctx.fixer) {
+    for (auto &p : passengers->asList()) {
+      if (p.isCompound()) {
+        ctx.fixer->upgradeWithVersion(FixDomain::Entity, p, ctx.sourceVersion,
+                                      ctx.targetVersion, false);
+      }
+    }
+  }
+}
+
+void fixEntityEquipmentCustomNameAndPotionSplitV4306(nbt::Tag &ent,
+                                                      const FixContext &ctx) {
+  if (!ent.isCompound())
+    return;
+  fixEntityUuidV2514(ent, ctx);
+  const nbt::Tag *idTag = ent.get("id");
+  const std::string idStr =
+      idTag && idTag->isString() ? ensureNamespaced(idTag->asStringView())
+                                 : std::string{};
+  if (!idStr.empty())
+    ent.put("id", nbt::Tag::makeString(idStr));
+  if (idStr != "minecraft:commandblock_minecart")
+    upgradeCustomNameField(ent, "CustomName", true);
+
+  // Merge HandItems / ArmorItems into 1.21.5+ equipment compound if equipment missing.
+  if (!ent.contains("equipment") &&
+      (ent.contains("HandItems") || ent.contains("ArmorItems"))) {
+    nbt::Tag eq = nbt::Tag::makeCompound();
+    auto putIfNonEmpty = [&](std::string_view slotName, const nbt::Tag &item) {
+      if (item.isCompound() && item.contains("id"))
+        eq.put(std::string(slotName), item);
+    };
+    if (const nbt::Tag *hands = ent.get("HandItems"); hands && hands->isList()) {
+      const auto &list = hands->asList();
+      if (list.size() > 0)
+        putIfNonEmpty("mainhand", list[0]);
+      if (list.size() > 1)
+        putIfNonEmpty("offhand", list[1]);
+      ent.erase("HandItems");
+    }
+    if (const nbt::Tag *armor = ent.get("ArmorItems"); armor && armor->isList()) {
+      static constexpr std::array<std::string_view, 4> kArmorSlots = {
+          "feet", "legs", "chest", "head"};
+      const auto &list = armor->asList();
+      for (std::size_t i = 0; i < std::min(list.size(), kArmorSlots.size()); ++i)
+        putIfNonEmpty(kArmorSlots[i], list[i]);
+      ent.erase("ArmorItems");
+    }
+    if (!eq.asCompound().empty())
+      ent.put("equipment", std::move(eq));
+  }
+
+  // ThrownPotionSplitFix (v4306)
+  if (idStr == "minecraft:potion") {
+    std::string itemId;
+    if (const nbt::Tag *it = ent.get("Item"); it && it->isCompound()) {
+      if (const nbt::Tag *iid = it->get("id"); iid && iid->isString())
+        itemId = ensureNamespaced(iid->asStringView());
+    }
+    if (itemId == "minecraft:lingering_potion")
+      ent.put("id", nbt::Tag::makeString("minecraft:lingering_potion"));
+    else
+      ent.put("id", nbt::Tag::makeString("minecraft:splash_potion"));
+  }
+}
+
+// ---------- Chunk Fixes ----------
+
+void convertLegacyNumericSectionBlocksV1451(nbt::Tag &section) {
+  if (!section.isCompound())
+    return;
+  if (section.contains("Palette") || section.contains("block_states"))
+    return;
+  const nbt::Tag *blocksTag = section.get("Blocks");
+  if (!blocksTag || !blocksTag->isByteArray() ||
+      blocksTag->asBytes().size() != 4096) {
+    return;
+  }
+  const auto &blocks = blocksTag->asBytes();
+  const auto *dataTag = section.get("Data");
+  const auto *addTag = section.get("Add");
+
+  std::vector<nbt::Tag> palette;
+  std::vector<std::int32_t> indices(4096, 0);
+  auto findOrAdd = [&](const std::string &name) -> std::int32_t {
+    for (std::size_t i = 0; i < palette.size(); ++i) {
+      if (palette[i].get("Name")->asStringView() == name)
+        return static_cast<std::int32_t>(i);
+    }
+    nbt::Tag entry = nbt::Tag::makeCompound();
+    entry.put("Name", nbt::Tag::makeString(name));
+    palette.push_back(std::move(entry));
+    return static_cast<std::int32_t>(palette.size() - 1);
+  };
+
+  for (int i = 0; i < 4096; ++i) {
+    // Pre-1.13 Anvil uses YZX indexing identical to 1.13+ palette indexing!
+    std::uint16_t bid = static_cast<std::uint8_t>(blocks[static_cast<std::size_t>(i)]);
+    if (addTag && addTag->isByteArray() &&
+        addTag->asBytes().size() == 2048) {
+      const std::uint8_t b =
+          static_cast<std::uint8_t>(addTag->asBytes()[static_cast<std::size_t>(i / 2)]);
+      const std::uint16_t nib = (i & 1) == 0 ? (b & 0x0F) : ((b >> 4) & 0x0F);
+      bid |= static_cast<std::uint16_t>(nib << 8);
+    }
+    std::uint8_t meta = 0;
+    if (dataTag && dataTag->isByteArray() &&
+        dataTag->asBytes().size() == 2048) {
+      const std::uint8_t b =
+          static_cast<std::uint8_t>(dataTag->asBytes()[static_cast<std::size_t>(i / 2)]);
+      meta = (i & 1) == 0 ? (b & 0x0F) : ((b >> 4) & 0x0F);
+    }
+    indices[static_cast<std::size_t>(i)] =
+        findOrAdd(legacyBlockIdToName(bid, meta));
+  }
+
+  const int bits = minBitsForPalette(palette.size(), 4);
+  section.put("Palette", nbt::Tag::makeList(10, std::move(palette)));
+  if (bits > 0)
+    section.put("BlockStates", nbt::Tag::makeLongArray(packNonSpanning(indices, bits)));
+  section.erase("Blocks");
+  section.erase("Data");
+  section.erase("Add");
+}
+
+void fixChunkFlatteningPrepV1451(nbt::Tag &root, const FixContext &) {
+  nbt::Tag &c = chunkContainer(root);
+  if (nbt::Tag *secs = c.get("Sections"); secs && secs->isList()) {
+    for (auto &sec : secs->asList())
+      convertLegacyNumericSectionBlocksV1451(sec);
+  }
+}
+
+void fixChunkHeightmapRenamingV1484(nbt::Tag &root, const FixContext &ctx) {
+  nbt::Tag &c = chunkContainer(root);
+  if (const nbt::Tag *legacyHm = c.get("HeightMap");
+      legacyHm && legacyHm->isIntArray() && legacyHm->asInts().size() == 256 &&
+      !c.contains("Heightmaps")) {
+    std::vector<std::int32_t> vals(legacyHm->asInts().begin(),
+                                   legacyHm->asInts().end());
+    nbt::Tag hm = nbt::Tag::makeCompound();
+    hm.put("WORLD_SURFACE", nbt::Tag::makeLongArray(packNonSpanning(vals, 9)));
+    c.put("Heightmaps", std::move(hm));
+    c.erase("HeightMap");
+    (void)ctx;
+  }
+  nbt::Tag *hm = c.get("Heightmaps");
+  if (!hm || !hm->isCompound())
+    return;
+  auto renameHm = [&](std::string_view from, std::string_view to) {
+    if (const nbt::Tag *val = hm->get(from)) {
+      if (!hm->contains(to))
+        hm->put(std::string(to), *val);
+      hm->erase(from);
+    }
+  };
+  renameHm("LIQUID", "WORLD_SURFACE_WG");
+  renameHm("SOLID", "OCEAN_FLOOR_WG");
+  renameHm("LIGHT", "LIGHT_BLOCKING");
+  renameHm("RAIN", "MOTION_BLOCKING");
+}
+
+void fixChunkStatusPre118V1911(nbt::Tag &root, const FixContext &) {
+  nbt::Tag &c = chunkContainer(root);
+  if (const nbt::Tag *st = c.get("Status"); st && st->isString())
+    c.put("Status", nbt::Tag::makeString(normalizeLegacyStatus(st->asStringView())));
+}
+
+void fixChunkBitStoragePaddingV2529(nbt::Tag &root, const FixContext &) {
+  nbt::Tag &c = chunkContainer(root);
+  auto repackSections = [&](std::string_view listKey) {
+    nbt::Tag *secs = c.get(listKey);
+    if (!secs || !secs->isList())
+      return;
+    for (auto &sec : secs->asList()) {
+      if (!sec.isCompound())
+        continue;
+      if (const nbt::Tag *pal = sec.get("Palette");
+          pal && pal->isList() && sec.contains("BlockStates")) {
+        const auto *bs = sec.get("BlockStates");
+        const int bits = minBitsForPalette(pal->asList().size(), 4);
+        if (bs && bs->isLongArray() && bits > 0) {
+          const std::size_t expectedSpan = (4096 * static_cast<std::size_t>(bits) + 63) / 64;
+          const std::size_t perLong = static_cast<std::size_t>(64 / bits);
+          const std::size_t expectedPad = (4096 + perLong - 1) / perLong;
+          if (bs->asLongs().size() == expectedSpan &&
+              expectedSpan != expectedPad) {
+            auto unpacked = unpackSpanning(bs->asLongs(), 4096, bits);
+            sec.put("BlockStates",
+                    nbt::Tag::makeLongArray(packNonSpanning(unpacked, bits)));
+          }
+        }
+      }
+      if (nbt::Tag *states = sec.get("block_states");
+          states && states->isCompound()) {
+        const nbt::Tag *pal = states->get("palette");
+        const nbt::Tag *data = states->get("data");
+        if (pal && pal->isList() && data && data->isLongArray()) {
+          const int bits = minBitsForPalette(pal->asList().size(), 4);
+          if (bits > 0) {
+            const std::size_t expectedSpan =
+                (4096 * static_cast<std::size_t>(bits) + 63) / 64;
+            const std::size_t perLong = static_cast<std::size_t>(64 / bits);
+            const std::size_t expectedPad = (4096 + perLong - 1) / perLong;
+            if (data->asLongs().size() == expectedSpan &&
+                expectedSpan != expectedPad) {
+              auto unpacked = unpackSpanning(data->asLongs(), 4096, bits);
+              states->put("data",
+                          nbt::Tag::makeLongArray(packNonSpanning(unpacked, bits)));
+            }
+          }
+        }
+      }
+    }
+  };
+  repackSections("Sections");
+  repackSections("sections");
+
+  if (nbt::Tag *hm = c.get("Heightmaps"); hm && hm->isCompound()) {
+    std::vector<std::string> keys;
+    keys.reserve(hm->asCompound().size());
+    for (const auto &[k, v] : hm->asCompound()) {
+      if (v.isLongArray() && v.asLongs().size() == 36)
+        keys.push_back(k);
+    }
+    for (const std::string &k : keys) {
+      auto unpacked = unpackSpanning(hm->get(k)->asLongs(), 256, 9);
+      hm->put(k, nbt::Tag::makeLongArray(packNonSpanning(unpacked, 9)));
+    }
+  }
+}
+
+nbt::Tag buildSectionBiomesFromLegacy(const std::vector<std::int32_t> *biomes,
+                                      int sectionY) {
+  std::vector<std::string> palette;
+  std::vector<std::int32_t> indices(64, 0);
+  auto addBiome = [&](const std::string &name) -> std::int32_t {
+    for (std::size_t i = 0; i < palette.size(); ++i) {
+      if (palette[i] == name)
+        return static_cast<std::int32_t>(i);
+    }
+    palette.push_back(name);
+    return static_cast<std::int32_t>(palette.size() - 1);
+  };
+
+  if (biomes && biomes->size() == 1024 && sectionY >= 0 && sectionY < 16) {
+    // 1.15-1.17 3D biome array: 4x4x64 stored at y*16 + z*4 + x across Y=0..15.
+    const std::size_t base = static_cast<std::size_t>(sectionY) * 64;
+    for (std::size_t i = 0; i < 64; ++i)
+      indices[i] = addBiome(legacyBiomeIdToName((*biomes)[base + i]));
+  } else if (biomes && biomes->size() == 1536 && sectionY >= -4 &&
+             sectionY < 20) {
+    const std::size_t base = static_cast<std::size_t>(sectionY + 4) * 64;
+    for (std::size_t i = 0; i < 64; ++i)
+      indices[i] = addBiome(legacyBiomeIdToName((*biomes)[base + i]));
+  } else if (biomes && biomes->size() == 256) {
+    for (int qy = 0; qy < 4; ++qy) {
+      for (int qz = 0; qz < 4; ++qz) {
+        for (int qx = 0; qx < 4; ++qx) {
+          const int bx = qx * 4;
+          const int bz = qz * 4;
+          const std::int32_t id =
+              (*biomes)[static_cast<std::size_t>(bz * 16 + bx)];
+          indices[static_cast<std::size_t>((qy * 4 + qz) * 4 + qx)] =
+              addBiome(legacyBiomeIdToName(id));
+        }
+      }
+    }
+  } else {
+    palette.emplace_back("minecraft:plains");
+  }
+
+  nbt::Tag biomesTag = nbt::Tag::makeCompound();
+  std::vector<nbt::Tag> palList;
+  palList.reserve(palette.size());
+  for (const auto &p : palette)
+    palList.push_back(nbt::Tag::makeString(p));
+  biomesTag.put("palette", nbt::Tag::makeList(8, std::move(palList)));
+  if (palette.size() > 1) {
+    const int bits = minBitsForPalette(palette.size(), 1);
+    biomesTag.put("data", nbt::Tag::makeLongArray(packNonSpanning(indices, bits)));
+  }
+  return biomesTag;
+}
+
+void normalizeSectionV2842(nbt::Tag &sec,
+                           const std::vector<std::int32_t> *legacyBiomes) {
+  if (!sec.isCompound())
+    return;
+  if (!sec.contains("block_states") &&
+      (sec.contains("Palette") || sec.contains("BlockStates"))) {
+    nbt::Tag states = nbt::Tag::makeCompound();
+    if (nbt::Tag *pal = sec.get("Palette"); pal && pal->isList()) {
+      nbt::Tag movedPal = std::move(*pal);
+      sec.erase("Palette");
+      for (auto &entry : movedPal.asList()) {
+        if (entry.isCompound()) {
+          if (const nbt::Tag *name = entry.get("Name"); name && name->isString())
+            entry.put("Name", nbt::Tag::makeString(ensureNamespaced(name->asStringView())));
+        }
+      }
+      const bool singlePalette = movedPal.asList().size() <= 1;
+      states.put("palette", std::move(movedPal));
+      if (nbt::Tag *bs = sec.get("BlockStates")) {
+        if (!singlePalette && bs->isLongArray() && !bs->asLongs().empty())
+          states.put("data", std::move(*bs));
+        sec.erase("BlockStates");
+      }
+    }
+    if (states.contains("palette"))
+      sec.put("block_states", std::move(states));
+  } else if (nbt::Tag *states = sec.get("block_states");
+             states && states->isCompound()) {
+    if (nbt::Tag *pal = states->get("palette"); pal && pal->isList()) {
+      for (auto &entry : pal->asList()) {
+        if (entry.isCompound()) {
+          if (const nbt::Tag *name = entry.get("Name"); name && name->isString())
+            entry.put("Name", nbt::Tag::makeString(ensureNamespaced(name->asStringView())));
+        }
+      }
+      if (pal->asList().size() <= 1)
+        states->erase("data");
+    }
+  }
+
+  if (nbt::Tag *biomes = sec.get("biomes"); biomes && biomes->isCompound()) {
+    if (nbt::Tag *pal = biomes->get("palette"); pal && pal->isList()) {
+      for (auto &entry : pal->asList()) {
+        if (entry.isString())
+          entry = nbt::Tag::makeString(ensureNamespaced(entry.asStringView()));
+      }
+      if (pal->asList().size() <= 1)
+        biomes->erase("data");
+    }
+  } else if (sec.contains("block_states")) {
+    const int secY =
+        sec.get("Y") && sec.get("Y")->isInteger()
+            ? static_cast<int>(sec.get("Y")->asNumber())
+            : 0;
+    sec.put("biomes", buildSectionBiomesFromLegacy(legacyBiomes, secY));
+  }
+}
+
+void fixChunkUnwrapAndFlattenV2842(nbt::Tag &root, const FixContext &ctx) {
+  if (!root.isCompound())
+    return;
+  if (nbt::Tag *lvlPtr = root.get("Level"); lvlPtr && lvlPtr->isCompound()) {
+    nbt::Tag level = std::move(*lvlPtr);
+    root.erase("Level");
+    for (auto &[k, v] : level.asCompound()) {
+      if (!root.contains(k))
+        root.put(k, std::move(v));
+    }
+  }
+
+  fixChunkFlatteningPrepV1451(root, ctx);
+  fixChunkHeightmapRenamingV1484(root, ctx);
+  fixChunkBitStoragePaddingV2529(root, ctx);
+
+  auto moveKey = [&](std::string_view from, std::string_view to) {
+    if (nbt::Tag *src = root.get(from)) {
+      if (!root.contains(to))
+        root.put(std::string(to), std::move(*src));
+      root.erase(from);
+    }
+  };
+
+  moveKey("Sections", "sections");
+  moveKey("TileEntities", "block_entities");
+  moveKey("Entities", "entities");
+  moveKey("TileTicks", "block_ticks");
+  moveKey("LiquidTicks", "fluid_ticks");
+  moveKey("Structures", "structures");
+
+  if (!root.contains("isLightOn")) {
+    if (const nbt::Tag *lp = root.get("LightPopulated"); lp && lp->isInteger()) {
+      root.put("isLightOn", nbt::Tag::makeByte(lp->asNumber() != 0 ? 1 : 0));
+    }
+  }
+  root.erase("LightPopulated");
+
+  if (!root.contains("yPos"))
+    root.put("yPos", nbt::Tag::makeInt(-4));
+
+  if (nbt::Tag *st = root.get("Status"); st && st->isString()) {
+    root.put("Status", nbt::Tag::makeString(normalizeLegacyStatus(st->asStringView())));
+  } else if (!root.contains("Status")) {
+    const nbt::Tag *tp = root.get("TerrainPopulated");
+    const bool populated =
+        !tp || (tp->isInteger() && tp->asNumber() != 0);
+    if (populated && root.contains("sections"))
+      root.put("Status", nbt::Tag::makeString("minecraft:full"));
+  }
+  root.erase("TerrainPopulated");
+
+  std::optional<std::vector<std::int32_t>> legacyBiomes;
+  if (const nbt::Tag *b = root.get("Biomes"); b && b->isIntArray()) {
+    legacyBiomes.emplace(b->asInts().begin(), b->asInts().end());
+    root.erase("Biomes");
+  }
+
+  if (nbt::Tag *secs = root.get("sections"); secs && secs->isList()) {
+    for (auto &sec : secs->asList()) {
+      normalizeSectionV2842(sec,
+                            legacyBiomes ? &(*legacyBiomes) : nullptr);
+    }
+  }
+
+  if (nbt::Tag *structs = root.get("structures");
+      structs && structs->isCompound()) {
+    if (nbt::Tag *starts = structs->get("Starts");
+        starts && starts->isCompound() && !structs->contains("starts")) {
+      nbt::Tag moved = std::move(*starts);
+      structs->erase("Starts");
+      structs->put("starts", std::move(moved));
+    }
+  }
+}
+
+void fixChunkStatusNamespaceV3463(nbt::Tag &root, const FixContext &) {
+  if (const nbt::Tag *st = root.get("Status"); st && st->isString())
+    root.put("Status", nbt::Tag::makeString(normalizeLegacyStatus(st->asStringView())));
+}
+
+void fixChunkNestedAndTicksV4786(nbt::Tag &root, const FixContext &ctx) {
+  fixChunkHeightmapRenamingV1484(root, ctx);
+  if (nbt::Tag *src = root.get("TileTicks")) {
+    if (!root.contains("block_ticks"))
+      root.put("block_ticks", std::move(*src));
+    root.erase("TileTicks");
+  }
+  if (nbt::Tag *src = root.get("LiquidTicks")) {
+    if (!root.contains("fluid_ticks"))
+      root.put("fluid_ticks", std::move(*src));
+    root.erase("LiquidTicks");
+  }
+  auto normalizeTickList = [&](std::string_view key) {
+    if (nbt::Tag *ticks = root.get(key); ticks && ticks->isList()) {
+      for (auto &tk : ticks->asList()) {
+        if (!tk.isCompound())
+          continue;
+        if (const nbt::Tag *id = tk.get("i"); id && id->isString())
+          tk.put("i", nbt::Tag::makeString(ensureNamespaced(id->asStringView())));
+      }
+    }
+  };
+  normalizeTickList("block_ticks");
+  normalizeTickList("fluid_ticks");
+
+  if (ctx.fixer) {
+    if (nbt::Tag *bes = root.get("block_entities"); bes && bes->isList()) {
+      for (auto &be : bes->asList()) {
+        if (be.isCompound()) {
+          ctx.fixer->upgradeWithVersion(FixDomain::BlockEntity, be,
+                                        ctx.sourceVersion, ctx.targetVersion,
+                                        false);
+        }
+      }
+    }
+    if (nbt::Tag *ents = root.get("entities"); ents && ents->isList()) {
+      for (auto &ent : ents->asList()) {
+        if (ent.isCompound()) {
+          ctx.fixer->upgradeWithVersion(FixDomain::Entity, ent,
+                                        ctx.sourceVersion, ctx.targetVersion,
+                                        false);
+        }
+      }
+    }
+  }
+}
+
+// ---------- LevelDat Fixes ----------
+
+void fixLevelDatUuidV2514(nbt::Tag &root, const FixContext &ctx) {
+  if (!root.isCompound())
+    return;
+  nbt::Tag *data = root.get("Data");
+  if (!data || !data->isCompound())
+    return;
+  if (nbt::Tag *player = data->get("Player"); player && player->isCompound() && ctx.fixer) {
+    ctx.fixer->upgradeWithVersion(FixDomain::Entity, *player, ctx.sourceVersion,
+                                  ctx.targetVersion, false);
+  }
+}
+
+void fixLevelDatDifficultyAndSpawnV4771(nbt::Tag &root, const FixContext &ctx) {
+  if (!root.isCompound())
+    return;
+  nbt::Tag *data = root.get("Data");
+  if (!data || !data->isCompound())
+    return;
+
+  if (!data->contains("difficulty_settings") && data->contains("Difficulty")) {
+    if (const nbt::Tag *diff = data->get("Difficulty"); diff && diff->isInteger()) {
+      std::string_view name = "normal";
+      switch (diff->asNumber()) {
+      case 0:
+        name = "peaceful";
+        break;
+      case 1:
+        name = "easy";
+        break;
+      case 2:
+        name = "normal";
+        break;
+      case 3:
+        name = "hard";
+        break;
+      default:
+        break;
+      }
+      nbt::Tag ds = nbt::Tag::makeCompound();
+      ds.put("difficulty", nbt::Tag::makeString(name));
+      std::int8_t locked = 0;
+      if (const nbt::Tag *lk = data->get("DifficultyLocked");
+          lk && lk->isInteger()) {
+        locked = lk->asNumber() != 0 ? 1 : 0;
+      }
+      ds.put("locked", nbt::Tag::makeByte(locked));
+      data->put("difficulty_settings", std::move(ds));
+      data->erase("Difficulty");
+      data->erase("DifficultyLocked");
+    }
+  }
+
+  if (!data->contains("spawn") && data->contains("SpawnX") &&
+      data->contains("SpawnY") && data->contains("SpawnZ")) {
+    const nbt::Tag *sx = data->get("SpawnX");
+    const nbt::Tag *sy = data->get("SpawnY");
+    const nbt::Tag *sz = data->get("SpawnZ");
+    if (sx && sy && sz && sx->isInteger() && sy->isInteger() && sz->isInteger()) {
+      nbt::Tag spawn = nbt::Tag::makeCompound();
+      spawn.put("pos", nbt::Tag::makeIntArray({
+                           static_cast<std::int32_t>(sx->asNumber()),
+                           static_cast<std::int32_t>(sy->asNumber()),
+                           static_cast<std::int32_t>(sz->asNumber()),
+                       }));
+      std::string dim = "minecraft:overworld";
+      if (const nbt::Tag *sd = data->get("SpawnDimension"); sd && sd->isString())
+        dim = ensureNamespaced(sd->asStringView());
+      spawn.put("dimension", nbt::Tag::makeString(dim));
+      float yaw = 0.0f;
+      if (const nbt::Tag *sa = data->get("SpawnAngle"); sa && sa->isNumeric())
+        yaw = static_cast<float>(sa->asReal());
+      spawn.put("yaw", nbt::Tag::makeFloat(yaw));
+      spawn.put("pitch", nbt::Tag::makeFloat(0.0f));
+      data->put("spawn", std::move(spawn));
+      data->erase("SpawnX");
+      data->erase("SpawnY");
+      data->erase("SpawnZ");
+      data->erase("SpawnDimension");
+      data->erase("SpawnAngle");
+    }
+  }
+
+  if (nbt::Tag *wgs = data->get("WorldGenSettings"); wgs && wgs->isCompound())
+    wgs->put("DataVersion", nbt::Tag::makeInt(ctx.targetVersion));
+  if (nbt::Tag *wgs2 = data->get("world_gen_settings");
+      wgs2 && wgs2->isCompound()) {
+    wgs2->put("DataVersion", nbt::Tag::makeInt(ctx.targetVersion));
+  }
+  if (nbt::Tag *ver = data->get("Version"); ver && ver->isCompound()) {
+    ver->put("Id", nbt::Tag::makeInt(ctx.targetVersion));
+    ver->put("Name", nbt::Tag::makeString("26.1"));
+    ver->put("Snapshot", nbt::Tag::makeByte(0));
+  }
+}
+
+void writeTargetVersion(FixDomain domain, nbt::Tag &root,
+                        std::int32_t targetVersion, bool writeOnSubObject) {
+  if (!root.isCompound())
+    return;
+  if (domain == FixDomain::LevelDat) {
+    if (nbt::Tag *data = root.get("Data"); data && data->isCompound())
+      data->put("DataVersion", nbt::Tag::makeInt(targetVersion));
+    return;
+  }
+  if (domain == FixDomain::Chunk) {
+    root.put("DataVersion", nbt::Tag::makeInt(targetVersion));
+    return;
+  }
+  if (writeOnSubObject || root.contains("DataVersion"))
+    root.put("DataVersion", nbt::Tag::makeInt(targetVersion));
+}
+
+} // namespace
+
+void DataFixer::registerFix(FixStep step) {
+  auto pos = std::find_if(steps_.begin(), steps_.end(), [&](const FixStep &s) {
+    return s.version > step.version;
+  });
+  steps_.insert(pos, std::move(step));
+}
+
+DataFixer DataFixer::createDefault() {
+  DataFixer df;
+
+  // Chunk domain
+  df.registerFix({1451, FixDomain::Chunk, "ChunkFlatteningNumericBlocks",
+                  fixChunkFlatteningPrepV1451});
+  df.registerFix({1484, FixDomain::Chunk, "HeightmapRenamingFix",
+                  fixChunkHeightmapRenamingV1484});
+  df.registerFix({1911, FixDomain::Chunk, "ChunkStatusFix",
+                  fixChunkStatusPre118V1911});
+  df.registerFix({2529, FixDomain::Chunk, "BitStoragePaddingFix",
+                  fixChunkBitStoragePaddingV2529});
+  df.registerFix({2842, FixDomain::Chunk, "ChunkUnwrapLevelAndBiomeFix",
+                  fixChunkUnwrapAndFlattenV2842});
+  df.registerFix({3463, FixDomain::Chunk, "RemapChunkStatusFix",
+                  fixChunkStatusNamespaceV3463});
+  df.registerFix({4786, FixDomain::Chunk, "ChunkNestedEntitiesBlockEntitiesTicks",
+                  fixChunkNestedAndTicksV4786});
+
+  // LevelDat domain
+  df.registerFix({2514, FixDomain::LevelDat, "LevelPlayerUuidUpgrade",
+                  fixLevelDatUuidV2514});
+  df.registerFix({4771, FixDomain::LevelDat, "LevelDatDifficultyAndSpawnFix",
+                  fixLevelDatDifficultyAndSpawnV4771});
+
+  // Entity domain
+  df.registerFix({1458, FixDomain::Entity, "EntityCustomNameToComponentFix",
+                  fixEntityCustomNameJsonV1458});
+  df.registerFix({2514, FixDomain::Entity, "EntityUUIDFix",
+                  fixEntityUuidV2514});
+  df.registerFix({3567, FixDomain::Entity, "MobEffectInstanceFieldsRenameFix",
+                  fixEntityActiveEffectsV3567});
+  df.registerFix({3818, FixDomain::Entity, "EntityPotionAndItemsFix",
+                  fixEntityPotionAndItemsV3818});
+  df.registerFix({4306, FixDomain::Entity, "EntityTextEquipmentPotionSplitFix",
+                  fixEntityEquipmentCustomNameAndPotionSplitV4306});
+
+  // BlockEntity domain
+  df.registerFix({1458, FixDomain::BlockEntity,
+                  "BlockEntityCustomNameToComponentFix",
+                  fixBlockEntityCustomNameJsonV1458});
+  df.registerFix({2514, FixDomain::BlockEntity, "BlockEntityUUIDFix",
+                  fixBlockEntityUuidV2514});
+  df.registerFix({3818, FixDomain::BlockEntity, "BlockEntityItemsUpgrade",
+                  fixBlockEntityItemsV3818});
+  df.registerFix({4068, FixDomain::BlockEntity,
+                  "ContainerBlockEntityLockPredicateFix",
+                  fixBlockEntityLockV4068});
+  df.registerFix({4290, FixDomain::BlockEntity,
+                  "UnflattenBlockEntityTextComponentFix",
+                  fixBlockEntityCustomNameComponentV4290});
+
+  // ItemStack domain
+  df.registerFix({102, FixDomain::ItemStack, "ItemPotionFix",
+                  fixItemPotionDamageV102});
+  df.registerFix({1458, FixDomain::ItemStack, "ItemCustomNameToComponentFix",
+                  fixItemCustomNameJsonV1458});
+  df.registerFix({3818, FixDomain::ItemStack, "ItemStackComponentizationFix",
+                  fixItemComponentizationV3818});
+  df.registerFix({4290, FixDomain::ItemStack, "ItemLockAndUnflattenTextFix",
+                  fixItemLockAndTextV4290});
+
+  return df;
+}
+
+const DataFixer &DataFixer::defaultFixer() {
+  static const DataFixer instance = createDefault();
+  return instance;
+}
+
+std::optional<std::int32_t> DataFixer::extractDataVersion(const nbt::Tag &root,
+                                                          FixDomain domain) {
+  if (!root.isCompound())
+    return std::nullopt;
+  if (domain == FixDomain::LevelDat) {
+    const nbt::Tag *data = root.get("Data");
+    if (!data || !data->isCompound())
+      return std::nullopt;
+    if (const nbt::Tag *dv = data->get("DataVersion")) {
+      if (!dv->isInteger())
+        return std::nullopt;
+      const std::int64_t val = dv->asNumber();
+      if (val < 0 || val > std::numeric_limits<std::int32_t>::max())
+        return std::nullopt;
+      return static_cast<std::int32_t>(val);
+    }
+    if (data->contains("Time") || data->contains("LevelName"))
+      return 0;
+    return std::nullopt;
+  }
+
+  if (const nbt::Tag *dv = root.get("DataVersion")) {
+    if (!dv->isInteger())
+      return std::nullopt;
+    const std::int64_t val = dv->asNumber();
+    if (val < 0 || val > std::numeric_limits<std::int32_t>::max())
+      return std::nullopt;
+    return static_cast<std::int32_t>(val);
+  }
+  if (domain == FixDomain::Chunk && root.get("Level") != nullptr &&
+      root.get("Level")->isCompound()) {
+    return 0;
+  }
+  return std::nullopt;
+}
+
+bool DataFixer::upgrade(FixDomain domain, nbt::Tag &root,
+                        std::int32_t targetVersion) const {
+  const auto detected = extractDataVersion(root, domain);
+  if (!detected)
+    return false;
+  if (*detected >= targetVersion)
+    return false;
+  return upgradeWithVersion(domain, root, *detected, targetVersion, true);
+}
+
+bool DataFixer::upgradeWithVersion(FixDomain domain, nbt::Tag &root,
+                                   std::int32_t sourceVersion,
+                                   std::int32_t targetVersion,
+                                   bool writeDataVersion) const {
+  if (!root.isCompound() || sourceVersion < 0 || sourceVersion >= targetVersion)
+    return false;
+  const FixContext ctx{sourceVersion, targetVersion, this};
+  for (const auto &step : steps_) {
+    if (step.domain != domain)
+      continue;
+    if (step.version > sourceVersion && step.version <= targetVersion &&
+        step.apply) {
+      step.apply(root, ctx);
+    }
+  }
+  writeTargetVersion(domain, root, targetVersion, writeDataVersion);
+  return true;
+}
+
+bool DataFixer::upgradeChunkNbt(nbt::Tag &root) {
+  return defaultFixer().upgrade(FixDomain::Chunk, root, kCurrentDataVersion);
+}
+
+bool DataFixer::upgradeChunkNbt(nbt::RootTag &root) {
+  return upgradeChunkNbt(root.value);
+}
+
+bool DataFixer::upgradeLevelDatNbt(nbt::Tag &root) {
+  return defaultFixer().upgrade(FixDomain::LevelDat, root, kCurrentDataVersion);
+}
+
+bool DataFixer::upgradeLevelDatNbt(nbt::RootTag &root) {
+  return upgradeLevelDatNbt(root.value);
+}
+
+bool DataFixer::upgradeEntityNbt(nbt::Tag &root) {
+  if (!root.isCompound())
+    return false;
+  if (const nbt::Tag *dv = root.get("DataVersion")) {
+    if (!dv->isInteger())
+      return false;
+    const std::int64_t v = dv->asNumber();
+    if (v < 0 || v >= kCurrentDataVersion)
+      return false;
+    return defaultFixer().upgradeWithVersion(
+        FixDomain::Entity, root, static_cast<std::int32_t>(v),
+        kCurrentDataVersion, true);
+  }
+  return defaultFixer().upgradeWithVersion(FixDomain::Entity, root, 0,
+                                           kCurrentDataVersion, true);
+}
+
+bool DataFixer::upgradeEntityNbt(nbt::RootTag &root) {
+  return upgradeEntityNbt(root.value);
+}
+
+bool DataFixer::upgradeEntityChunkNbt(nbt::Tag &root) {
+  if (!root.isCompound())
+    return false;
+  const nbt::Tag *dv = root.get("DataVersion");
+  if (!dv || !dv->isInteger())
+    return false;
+  const std::int64_t v = dv->asNumber();
+  if (v < 0 || v >= kCurrentDataVersion)
+    return false;
+  const auto sourceVersion = static_cast<std::int32_t>(v);
+  if (nbt::Tag *ents = root.get("Entities"); ents && ents->isList()) {
+    for (auto &ent : ents->asList()) {
+      if (ent.isCompound()) {
+        defaultFixer().upgradeWithVersion(FixDomain::Entity, ent, sourceVersion,
+                                          kCurrentDataVersion, false);
+      }
+    }
+  }
+  root.put("DataVersion", nbt::Tag::makeInt(kCurrentDataVersion));
+  return true;
+}
+
+bool DataFixer::upgradeEntityChunkNbt(nbt::RootTag &root) {
+  return upgradeEntityChunkNbt(root.value);
+}
+
+bool DataFixer::upgradeBlockEntityNbt(nbt::Tag &root) {
+  if (!root.isCompound())
+    return false;
+  std::int32_t sourceVersion = 0;
+  bool updateDv = false;
+  if (const nbt::Tag *dv = root.get("DataVersion")) {
+    if (!dv->isInteger())
+      return false;
+    const std::int64_t v = dv->asNumber();
+    if (v < 0 || v >= kCurrentDataVersion)
+      return false;
+    sourceVersion = static_cast<std::int32_t>(v);
+    updateDv = true;
+  }
+  return defaultFixer().upgradeWithVersion(
+      FixDomain::BlockEntity, root, sourceVersion, kCurrentDataVersion, updateDv);
+}
+
+bool DataFixer::upgradeItemStackNbt(nbt::Tag &root) {
+  if (!root.isCompound())
+    return false;
+  std::int32_t sourceVersion = 0;
+  bool updateDv = false;
+  if (const nbt::Tag *dv = root.get("DataVersion")) {
+    if (!dv->isInteger())
+      return false;
+    const std::int64_t v = dv->asNumber();
+    if (v < 0 || v >= kCurrentDataVersion)
+      return false;
+    sourceVersion = static_cast<std::int32_t>(v);
+    updateDv = true;
+  }
+  return defaultFixer().upgradeWithVersion(
+      FixDomain::ItemStack, root, sourceVersion, kCurrentDataVersion, updateDv);
+}
+
+namespace {
+
+void appendNbtAsJson(const nbt::Tag &tag, std::string &out) {
+  switch (tag.type()) {
+  case 1:
+  case 2:
+  case 3:
+  case 4:
+    out.append(std::to_string(tag.asNumber()));
+    break;
+  case 5:
+  case 6:
+    out.append(std::to_string(tag.asReal()));
+    break;
+  case 8:
+    out.append(escapeJsonString(tag.asStringView()));
+    break;
+  case 9: {
+    out.push_back('[');
+    bool first = true;
+    for (const auto &el : tag.asList()) {
+      if (!first)
+        out.push_back(',');
+      first = false;
+      appendNbtAsJson(el, out);
+    }
+    out.push_back(']');
+    break;
+  }
+  case 10: {
+    out.push_back('{');
+    std::vector<std::string> keys;
+    keys.reserve(tag.asCompound().size());
+    for (const auto &[k, _] : tag.asCompound())
+      keys.push_back(k);
+    std::sort(keys.begin(), keys.end());
+    bool first = true;
+    for (const std::string &k : keys) {
+      if (!first)
+        out.push_back(',');
+      first = false;
+      out.append(escapeJsonString(k));
+      out.push_back(':');
+      const nbt::Tag *val = tag.get(k);
+      if (val && (k == "bold" || k == "italic" || k == "underlined" ||
+                  k == "strikethrough" || k == "obfuscated") &&
+          val->isByte()) {
+        out.append(val->asNumber() != 0 ? "true" : "false");
+      } else if (val) {
+        appendNbtAsJson(*val, out);
+      } else {
+        out.append("null");
+      }
+    }
+    out.push_back('}');
+    break;
+  }
+  default:
+    out.append("null");
+    break;
+  }
+}
+
+} // namespace
+
+std::optional<std::string>
+DataFixer::textComponentTagToString(const nbt::Tag &tag) {
+  if (tag.isString())
+    return tag.asString();
+  if (!tag.isCompound())
+    return std::nullopt;
+  const auto &comp = tag.asCompound();
+  if (comp.size() == 1) {
+    if (const nbt::Tag *t = tag.get("text"); t && t->isString())
+      return t->asString();
+  }
+  std::string json;
+  appendNbtAsJson(tag, json);
+  return json;
+}
+
+} // namespace tuff

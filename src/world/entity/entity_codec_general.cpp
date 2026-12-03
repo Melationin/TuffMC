@@ -1,5 +1,6 @@
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/core/hash.hpp"
+#include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/mob/bee.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
@@ -502,12 +503,13 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
   if (auto vf = integerField(tag, "HasVisualFire"))
     ent->setHasVisualFire(*vf != 0);
   if (const nbt::Tag *name = field(tag, "CustomName")) {
-    if (!name->isString()) {
+    if (auto text = DataFixer::textComponentTagToString(*name)) {
+      ent->setCustomName(std::move(*text));
+    } else {
       out.status = DecodeStatus::Corrupt;
-      out.detail = "entity CustomName must be TAG_String";
+      out.detail = "entity CustomName must be TAG_String or text component compound";
       return out;
     }
-    ent->setCustomName(name->asString());
   }
   if (auto v = integerField(tag, "CustomNameVisible"))
     ent->setCustomNameVisible(*v != 0);
@@ -558,6 +560,12 @@ nbt::Tag encodeEntityNbt(const Entity &entity, std::string &error) {
 }
 
 DecodedGeneralEntity decodeEntityNbt(World &world, const nbt::Tag &tag) {
+  if (const auto dv = DataFixer::extractDataVersion(tag, FixDomain::Entity);
+      dv && *dv < kCurrentDataVersion) {
+    nbt::Tag upgraded = tag;
+    (void)DataFixer::upgradeEntityNbt(upgraded);
+    return decodeEntityRecursive(world, upgraded, 0);
+  }
   return decodeEntityRecursive(world, tag, 0);
 }
 
@@ -570,6 +578,11 @@ decodeGeneralEntityChunk(World &world, std::span<const std::uint8_t> bytes) {
     result.status = DecodeStatus::Corrupt;
     result.detail = error.what();
     return result;
+  }
+  if (const auto rawDv = DataFixer::extractDataVersion(result.root.value,
+                                                       FixDomain::Entity);
+      rawDv && *rawDv < kDataVersion) {
+    (void)DataFixer::upgradeEntityChunkNbt(result.root);
   }
   const auto version = integerField(result.root.value, "DataVersion");
   const nbt::Tag *position = field(result.root.value, "Position");

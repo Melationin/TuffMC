@@ -1,5 +1,7 @@
 #include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/chunk/atomic_journal.hpp"
+#include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/levelgen/structure.hpp"
@@ -239,6 +241,13 @@ struct AnvilChunkSink {
   std::function<void(int cx, int cz, const Tag &structures)> onStructures;
 };
 void decodeAnvilChunk(AnvilChunkSink &sink, const Tag &root, int cx, int cz) {
+  if (const auto dv = DataFixer::extractDataVersion(root, FixDomain::Chunk);
+      dv && *dv < kCurrentDataVersion) {
+    Tag upgraded = root;
+    (void)DataFixer::upgradeChunkNbt(upgraded);
+    decodeAnvilChunk(sink, upgraded, cx, cz);
+    return;
+  }
   if (integer(root, "xPos") != cx || integer(root, "zPos") != cz)
     throw nbt::Error("chunk coordinates do not match region location");
   if (integer(root, "DataVersion") != 4786)
@@ -1104,6 +1113,11 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
   WorldMetadata result;
   auto level = file(worldDir / "level.dat");
   result.levelRoot = nbt::parseRoot(nbt::decompress(level, 15 + 16));
+  if (const auto dv = DataFixer::extractDataVersion(result.levelRoot.value,
+                                                    FixDomain::LevelDat);
+      dv && *dv < kCurrentDataVersion) {
+    (void)DataFixer::upgradeLevelDatNbt(result.levelRoot);
+  }
   auto &root = result.levelRoot;
   auto &data = root.value;
   auto &dataTag = const_cast<Tag &>(required(data, "Data", 10));
@@ -1358,6 +1372,11 @@ AnvilLevelHeader readAnvilLevelHeader(const std::filesystem::path &worldDir) {
   AnvilLevelHeader header;
   auto level = file(worldDir / "level.dat");
   auto root = nbt::parse(nbt::decompress(level, 15 + 16));
+  if (const auto dv =
+          DataFixer::extractDataVersion(root, FixDomain::LevelDat);
+      dv && *dv < kCurrentDataVersion) {
+    (void)DataFixer::upgradeLevelDatNbt(root);
+  }
   auto &data = required(root, "Data", 10);
   if (integer(data, "DataVersion") != 4786)
     throw nbt::Error("unsupported world DataVersion (expected 26.1: 4786)");
@@ -1394,6 +1413,19 @@ void readAnvilRegionsWithEntities(const std::filesystem::path &regionDir,
     readRegions(entityDir,
                 [&](int x, int z) { return loadedChunks.contains({x, z}); },
                 [&](const Tag &tag, int x, int z) {
+                  if (const auto dv =
+                          DataFixer::extractDataVersion(tag, FixDomain::Entity);
+                      dv && *dv < kCurrentDataVersion) {
+                    Tag upgraded = tag;
+                    (void)DataFixer::upgradeEntityChunkNbt(upgraded);
+                    if (integer(upgraded, "DataVersion") != 4786)
+                      throw nbt::Error("unsupported entity DataVersion (expected 26.1: 4786)");
+                    const auto &pos = required(upgraded, "Position", 11).asInts();
+                    if (pos.size() != 2 || pos[0] != x || pos[1] != z)
+                      throw nbt::Error("entity chunk Position does not match region location");
+                    appendEntities(sink.entities, required(upgraded, "Entities", 9));
+                    return;
+                  }
                   if (integer(tag, "DataVersion") != 4786)
                     throw nbt::Error("unsupported entity DataVersion (expected 26.1: 4786)");
                   const auto &pos = required(tag, "Position", 11).asInts();
@@ -1746,8 +1778,10 @@ loadPersistentTickets(const std::filesystem::path &path) {
   return result;
 }
 
-void savePersistentTickets(const std::filesystem::path &path,
-                           std::span<const PersistentTicketRecord> tickets) {
+namespace {
+
+nbt::RootTag encodePersistentTicketsRoot(
+    std::span<const PersistentTicketRecord> tickets) {
   nbt::RootTag root;
   root.name = "";
   root.value = Tag::makeCompound();
@@ -1765,7 +1799,14 @@ void savePersistentTickets(const std::filesystem::path &path,
   data.put("tickets", Tag::makeList(10, std::move(list)));
   root.value.put("data", std::move(data));
   root.value.put("DataVersion", Tag::makeInt(4786));
-  saved_data::writeGzipNbtAtomic(path, root);
+  return root;
+}
+
+} // namespace
+
+void savePersistentTickets(const std::filesystem::path &path,
+                           std::span<const PersistentTicketRecord> tickets) {
+  saved_data::writeGzipNbtAtomic(path, encodePersistentTicketsRoot(tickets));
 }
 
 void saveWorldMetadata(const std::filesystem::path &worldDir,
@@ -1995,5 +2036,54 @@ std::int64_t obfuscateSeed(std::int64_t seed) noexcept {
   for (int i = 0; i < 8; ++i)
     out |= static_cast<std::uint64_t>(digest8[i]) << (8 * i);
   return static_cast<std::int64_t>(out);
+}
+
+bool commitWorldSaveBatchAtomic(const std::filesystem::path &worldDir,
+                                const AtomicWorldSaveBatch &batch,
+                                const AtomicJournalCommitOptions &options) {
+  AtomicJournal journal(worldDir);
+  if (batch.metadata) {
+    const auto raw = nbt::writeRoot(batch.metadata->levelRoot);
+    journal.stageFile("level.dat", nbt::compress(raw, 15 + 16),
+                      /*keepOldBackup=*/true);
+  }
+  if (batch.clocks) {
+    const std::filesystem::path clocksRel =
+        std::filesystem::path("data") / "minecraft" / "world_clocks.dat";
+    nbt::RootTag doc;
+    if (auto existing = saved_data::readGzipNbt(worldDir / clocksRel)) {
+      doc = std::move(*existing);
+    } else {
+      doc.name.clear();
+      doc.value = Tag::makeCompound();
+      doc.value.put("DataVersion", Tag::makeInt(4786));
+      doc.value.put("data", Tag::makeCompound());
+    }
+    batch.clocks->saveToDocument(doc);
+    journal.stageFile(clocksRel, nbt::compress(nbt::writeRoot(doc), 15 + 16),
+                      /*keepOldBackup=*/false);
+  }
+  if (batch.persistentTickets) {
+    const std::filesystem::path ticketsRel =
+        std::filesystem::path("data") / "chunk_tickets.dat";
+    const auto doc = encodePersistentTicketsRoot(*batch.persistentTickets);
+    journal.stageFile(ticketsRel, nbt::compress(nbt::writeRoot(doc), 15 + 16),
+                      /*keepOldBackup=*/false);
+  }
+  for (const auto &fileEntry : batch.extraFiles) {
+    journal.stageFile(fileEntry.relativePath, fileEntry.bytes,
+                      fileEntry.keepOldBackup);
+  }
+  for (const auto &chunkEntry : batch.chunkWrites) {
+    journal.stageRegionChunk(
+        chunkEntry.relativeRegionDir, chunkEntry.chunkX, chunkEntry.chunkZ,
+        chunkEntry.nbtBytes, chunkEntry.timestampSeconds, chunkEntry.compression);
+  }
+  return journal.commit(options);
+}
+
+AtomicJournalRecoveryReport
+recoverWorldStorage(const std::filesystem::path &worldDir) {
+  return AtomicJournal::recover(worldDir);
 }
 } // namespace tuff

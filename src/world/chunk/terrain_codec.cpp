@@ -1,5 +1,6 @@
 #include "tuff/world/chunk/terrain_codec.hpp"
 #include "tuff/core/hash.hpp"
+#include "tuff/world/chunk/data_fixer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -911,6 +912,11 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
     result.status = DecodeStatus::Corrupt;
     result.detail = error.what();
     return result;
+  }
+  if (const auto loadedDv =
+          DataFixer::extractDataVersion(result.root.value, FixDomain::Chunk);
+      loadedDv && *loadedDv < kDataVersion) {
+    (void)DataFixer::upgradeChunkNbt(result.root);
   }
   const nbt::Tag &root = result.root.value;
   const auto version = integer(root, "DataVersion");

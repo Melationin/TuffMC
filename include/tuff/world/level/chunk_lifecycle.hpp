@@ -4,6 +4,7 @@
 // 增量补丁落盘与模板保留，并通过无阻塞 `drain()` 在主线程完成安装与驱逐，避免磁盘 I/O 卡顿主循环。
 
 #include "tuff/core/nbt.hpp"
+#include "tuff/world/chunk/atomic_journal.hpp"
 #include "tuff/world/chunk/chunk_section.hpp"
 #include "tuff/world/level/engine_types.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
@@ -253,6 +254,15 @@ struct ChunkLifecycleStatus {
   std::string detail;
 };
 
+struct ChunkJournalConfig {
+  std::filesystem::path worldDir;
+  std::filesystem::path regionSubDir = "region";
+  std::filesystem::path entitySubDir = "entities";
+  std::filesystem::path poiSubDir = "poi";
+  bool journalEntities = true;
+  bool journalPoi = true;
+};
+
 // 异步区块生命周期状态机控制器（仅负责加载/保存/驱逐调度；世界生成与刻门控由上层管理器串联）。
 // `updateDemand` / `drain` / `status` 均为仅限主线程调用的接口。
 class ChunkLifecycleController {
@@ -267,7 +277,8 @@ public:
       std::shared_ptr<RawEntityStore> entityStore = {},
       std::shared_ptr<RawChunkStore> poiStore = nullptr,
       int minSectionY = -4,
-      int maxSectionYInclusive = 19);
+      int maxSectionYInclusive = 19,
+      std::optional<ChunkJournalConfig> journalConfig = std::nullopt);
   ~ChunkLifecycleController();
 
   ChunkLifecycleController(const ChunkLifecycleController &) = delete;

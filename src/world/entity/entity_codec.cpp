@@ -1,5 +1,6 @@
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include <algorithm>
 
@@ -678,6 +679,11 @@ DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
     result.status = DecodeStatus::Corrupt;
     result.detail = error.what();
     return result;
+  }
+  if (const auto rawDv = DataFixer::extractDataVersion(result.root.value,
+                                                       FixDomain::Entity);
+      rawDv && *rawDv < kDataVersion) {
+    (void)DataFixer::upgradeEntityChunkNbt(result.root);
   }
   const auto version = integer(result.root.value, "DataVersion");
   const nbt::Tag *position = required(result.root.value, "Position", 11);

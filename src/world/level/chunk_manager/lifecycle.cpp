@@ -1,4 +1,5 @@
 #include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/chunk/atomic_journal.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/block/entity/piston.hpp"
@@ -83,10 +84,16 @@ WorldChunkManager::WorldChunkManager(
     std::shared_ptr<RawChunkStore> poiStore)
     : world_(world), tickets_(viewDistance, simulationDistance) {
   initializeCallbacks();
-  const std::filesystem::path entityDirectory =
-      regionDirectory.parent_path() / "entities";
-  const std::filesystem::path poiDirectory =
-      regionDirectory.parent_path() / "poi";
+  const std::filesystem::path journalWorldDir = regionDirectory.parent_path();
+  const std::filesystem::path regionSubDir =
+      regionDirectory.filename().empty() ? std::filesystem::path("region")
+                                         : regionDirectory.filename();
+  if (!journalWorldDir.empty())
+    (void)AtomicJournal::recover(journalWorldDir);
+  const std::filesystem::path entityDirectory = journalWorldDir / "entities";
+  const std::filesystem::path poiDirectory = journalWorldDir / "poi";
+  const bool defaultEntityStore = !entityStore;
+  const bool defaultPoiStore = !poiStore;
   // I/O worker 与世界生成线程共享同一个串行化 store，避免并发改写 region 头部。
   generationStore_ = std::make_shared<SerializedChunkStore>(
       std::make_shared<RegionFileStore>(std::move(regionDirectory)));
@@ -101,6 +108,12 @@ WorldChunkManager::WorldChunkManager(
   generator_ = std::move(generator);
   const int minPoiSecY = world_.pois().minSectionY();
   const int maxPoiSecY = minPoiSecY + world_.pois().sectionCount() - 1;
+  std::optional<ChunkJournalConfig> journalConfig;
+  if (!journalWorldDir.empty()) {
+    journalConfig = ChunkJournalConfig{journalWorldDir,   regionSubDir,
+                                       "entities",        "poi",
+                                       defaultEntityStore, defaultPoiStore};
+  }
   controller_ = std::make_unique<ChunkLifecycleController>(
       terrainStore_,
       ChunkResidentCallbacks{
@@ -115,7 +128,8 @@ WorldChunkManager::WorldChunkManager(
             return requestChunkGeneration(position, epoch, loadingLevel);
           },
       },
-      entityStore_, poiStore_, minPoiSecY, maxPoiSecY);
+      entityStore_, poiStore_, minPoiSecY, maxPoiSecY,
+      std::move(journalConfig));
   installWorldCallbacks();
 }
 

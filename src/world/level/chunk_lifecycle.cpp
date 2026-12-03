@@ -536,11 +536,13 @@ public:
        std::shared_ptr<RawChunkStore> poiStore,
        int minSectionY,
        int maxSectionYInclusive,
-       ChunkResidentCallbacks callbacks)
+       ChunkResidentCallbacks callbacks,
+       std::optional<ChunkJournalConfig> journalConfig = std::nullopt)
       : store_(std::move(store)), entityStore_(std::move(entityStore)),
         poiStore_(std::move(poiStore)), minSectionY_(minSectionY),
         maxSectionYInclusive_(maxSectionYInclusive),
         callbacks_(std::move(callbacks)),
+        journalConfig_(std::move(journalConfig)),
         hasGenerator_(static_cast<bool>(callbacks_.requestGeneration)) {
     if (!store_)
       throw std::invalid_argument("chunk lifecycle requires a raw store");
@@ -1079,6 +1081,7 @@ private:
   void runWorker() {
     for (;;) {
       Command command;
+      std::vector<Command> saveBatch;
       {
         std::unique_lock lock(commandMutex_);
         commandReady_.wait(lock, [this] {
@@ -1091,8 +1094,30 @@ private:
         }
         command = std::move(commands_.front());
         commands_.pop_front();
+        if (command.kind == CommandKind::Save && journalConfig_.has_value()) {
+          saveBatch.push_back(std::move(command));
+          constexpr std::size_t kMaxJournalBatchSize = 32;
+          while (!commands_.empty() &&
+                 commands_.front().kind == CommandKind::Save &&
+                 saveBatch.size() < kMaxJournalBatchSize) {
+            const ChunkTicketPos nextPos = commands_.front().position;
+            const bool duplicate = std::any_of(
+                saveBatch.begin(), saveBatch.end(),
+                [&](const Command &existing) {
+                  return existing.position == nextPos;
+                });
+            if (duplicate)
+              break;
+            saveBatch.push_back(std::move(commands_.front()));
+            commands_.pop_front();
+          }
+        }
       }
-      process(std::move(command));
+      if (!saveBatch.empty()) {
+        processSaveBatch(std::move(saveBatch));
+      } else {
+        process(std::move(command));
+      }
     }
   }
 
@@ -1398,9 +1423,16 @@ private:
     post(std::move(result));
   }
 
-  void processSave(Command command) {
+  struct PreparedSave {
+    Command command;
+    int timestamp = 0;
+    std::optional<std::vector<std::uint8_t>> terrainBytes;
+    std::optional<std::vector<std::uint8_t>> entityBytes;
+  };
+
+  bool prepareSaveCommand(Command command, PreparedSave &prepared) {
     if (!advanceEpoch(command.position, command.epoch, false))
-      return;
+      return false;
     auto writtenEntry = workerWrittenVersions_.find(command.position);
     if (writtenEntry == workerWrittenVersions_.end() ||
         writtenEntry->second.first != command.epoch) {
@@ -1411,7 +1443,7 @@ private:
       result.dirtyVersion = command.dirtyVersion;
       result.detail = "save command belongs to a retired worker lifecycle";
       post(std::move(result));
-      return;
+      return false;
     }
     const std::uint64_t writtenVersion = writtenEntry->second.second;
     if (command.dirtyVersion == 0 ||
@@ -1424,7 +1456,7 @@ private:
       result.dirtyVersion = command.dirtyVersion;
       result.detail = "save snapshot version would regress the worker root";
       post(std::move(result));
-      return;
+      return false;
     }
 
     if (command.root) {
@@ -1440,7 +1472,7 @@ private:
         result.dirtyVersion = command.dirtyVersion;
         result.detail = std::move(validationError);
         post(std::move(result));
-        return;
+        return false;
       }
       templates_[command.position] =
           WorkerTemplate{command.epoch, std::move(*command.root)};
@@ -1455,7 +1487,7 @@ private:
       result.dirtyVersion = command.dirtyVersion;
       result.detail = "no matching worker-owned NBT template";
       post(std::move(result));
-      return;
+      return false;
     }
 
     std::string rootError;
@@ -1468,10 +1500,10 @@ private:
       result.dirtyVersion = command.dirtyVersion;
       result.detail = std::move(rootError);
       post(std::move(result));
-      return;
+      return false;
     }
 
-    StoreWriteResult write;
+    std::optional<std::vector<std::uint8_t>> terrainBytes;
     std::optional<std::vector<std::uint8_t>> entityBytes;
     try {
       const int timestamp = static_cast<int>(std::time(nullptr));
@@ -1488,7 +1520,7 @@ private:
             result.dirtyVersion = command.dirtyVersion;
             result.detail = std::move(patch.error);
             post(std::move(result));
-            return;
+            return false;
           }
         }
         if (command.blockEntities) {
@@ -1503,7 +1535,7 @@ private:
             result.dirtyVersion = command.dirtyVersion;
             result.detail = std::move(blockEntityError);
             post(std::move(result));
-            return;
+            return false;
           }
         } else if (command.movingPistons) {
           std::string blockEntityError;
@@ -1517,7 +1549,7 @@ private:
             result.dirtyVersion = command.dirtyVersion;
             result.detail = std::move(blockEntityError);
             post(std::move(result));
-            return;
+            return false;
           }
         }
         if (command.ticks) {
@@ -1531,7 +1563,7 @@ private:
             result.dirtyVersion = command.dirtyVersion;
             result.detail = std::move(tickError);
             post(std::move(result));
-            return;
+            return false;
           }
         }
         if (command.light) {
@@ -1545,7 +1577,7 @@ private:
             result.dirtyVersion = command.dirtyVersion;
             result.detail = std::move(lightError);
             post(std::move(result));
-            return;
+            return false;
           }
         }
 
@@ -1572,7 +1604,7 @@ private:
             result.dirtyVersion = command.dirtyVersion;
             result.detail = std::move(entityError);
             post(std::move(result));
-            return;
+            return false;
           }
           entityBytes = entity_codec::encodeEntityChunk(*entityRoot);
           if (existingEntity == entityTemplates_.end() ||
@@ -1586,12 +1618,40 @@ private:
               "InhabitedTime", nbt::Tag::makeLong(*command.inhabitedTime));
         }
 
-        std::vector<std::uint8_t> bytes =
-            terrain::encodeChunkNbt(found->second.root);
-        write = store_->writeChunk(command.position, bytes, timestamp);
-        if (write.wrote && entityBytes) {
+        terrainBytes = terrain::encodeChunkNbt(found->second.root);
+      }
+
+      prepared.command = std::move(command);
+      prepared.timestamp = timestamp;
+      prepared.terrainBytes = std::move(terrainBytes);
+      prepared.entityBytes = std::move(entityBytes);
+      return true;
+    } catch (const std::exception &error) {
+      Result result;
+      result.kind = ResultKind::SaveDone;
+      result.position = command.position;
+      result.epoch = command.epoch;
+      result.dirtyVersion = command.dirtyVersion;
+      result.detail = error.what();
+      post(std::move(result));
+      return false;
+    }
+  }
+
+  void processSave(Command command) {
+    PreparedSave prepared;
+    if (!prepareSaveCommand(std::move(command), prepared))
+      return;
+
+    StoreWriteResult write;
+    try {
+      if (prepared.terrainBytes) {
+        write = store_->writeChunk(prepared.command.position,
+                                   *prepared.terrainBytes, prepared.timestamp);
+        if (write.wrote && prepared.entityBytes) {
           StoreWriteResult entityWrite = entityStore_->writeEntities(
-              command.position, *entityBytes, timestamp);
+              prepared.command.position, *prepared.entityBytes,
+              prepared.timestamp);
           write.cleanupPending =
               write.cleanupPending || entityWrite.cleanupPending;
           if (!entityWrite.wrote) {
@@ -1604,9 +1664,10 @@ private:
       } else {
         write.wrote = true;
       }
-      if (write.wrote && command.poiBytes && poiStore_) {
-        StoreWriteResult poiWrite =
-            poiStore_->writeChunk(command.position, *command.poiBytes, timestamp);
+      if (write.wrote && prepared.command.poiBytes && poiStore_) {
+        StoreWriteResult poiWrite = poiStore_->writeChunk(
+            prepared.command.position, *prepared.command.poiBytes,
+            prepared.timestamp);
         write.cleanupPending =
             write.cleanupPending || poiWrite.cleanupPending;
         if (!poiWrite.wrote) {
@@ -1619,29 +1680,153 @@ private:
     } catch (const std::exception &error) {
       Result result;
       result.kind = ResultKind::SaveDone;
-      result.position = command.position;
-      result.epoch = command.epoch;
-      result.dirtyVersion = command.dirtyVersion;
+      result.position = prepared.command.position;
+      result.epoch = prepared.command.epoch;
+      result.dirtyVersion = prepared.command.dirtyVersion;
       result.detail = error.what();
       post(std::move(result));
       return;
     }
     Result result;
     result.kind = ResultKind::SaveDone;
-    result.position = command.position;
-    result.epoch = command.epoch;
-    result.dirtyVersion = command.dirtyVersion;
+    result.position = prepared.command.position;
+    result.epoch = prepared.command.epoch;
+    result.dirtyVersion = prepared.command.dirtyVersion;
     result.saveSuccess = write.wrote;
     result.cleanupPending = write.cleanupPending;
     result.detail = std::move(write.detail);
     if (write.wrote) {
-      auto written = workerWrittenVersions_.find(command.position);
+      auto written = workerWrittenVersions_.find(prepared.command.position);
       if (written != workerWrittenVersions_.end() &&
-          written->second.first == command.epoch)
+          written->second.first == prepared.command.epoch)
         written->second.second =
-            std::max(written->second.second, command.dirtyVersion);
+            std::max(written->second.second, prepared.command.dirtyVersion);
     }
     post(std::move(result));
+  }
+
+  void processSaveBatch(std::vector<Command> commands) {
+    std::vector<PreparedSave> batch;
+    batch.reserve(commands.size());
+    for (auto &cmd : commands) {
+      PreparedSave prepared;
+      if (prepareSaveCommand(std::move(cmd), prepared))
+        batch.push_back(std::move(prepared));
+    }
+    if (batch.empty())
+      return;
+
+    AtomicJournal journal(journalConfig_->worldDir);
+    for (const auto &item : batch) {
+      if (item.terrainBytes) {
+        journal.stageRegionChunk(journalConfig_->regionSubDir,
+                                 item.command.position.x,
+                                 item.command.position.z, *item.terrainBytes,
+                                 item.timestamp);
+        if (item.entityBytes && journalConfig_->journalEntities) {
+          journal.stageRegionChunk(journalConfig_->entitySubDir,
+                                   item.command.position.x,
+                                   item.command.position.z, *item.entityBytes,
+                                   item.timestamp);
+        }
+      }
+      if (item.command.poiBytes && poiStore_ && journalConfig_->journalPoi) {
+        journal.stageRegionChunk(journalConfig_->poiSubDir,
+                                 item.command.position.x,
+                                 item.command.position.z,
+                                 *item.command.poiBytes, item.timestamp);
+      }
+    }
+
+    std::vector<bool> cleanupPending(batch.size(), false);
+    auto findBatchIndex =
+        [&](const ChunkTicketPos &pos) -> std::optional<std::size_t> {
+      for (std::size_t i = 0; i < batch.size(); ++i) {
+        if (batch[i].command.position == pos)
+          return i;
+      }
+      return std::nullopt;
+    };
+
+    try {
+      if (!journal.empty()) {
+        AtomicJournalCommitOptions opts;
+        opts.chunkWriter = [&](const AtomicJournalChunkEntry &entry,
+                               std::string &errorOut) -> bool {
+          const ChunkTicketPos pos{entry.chunkX, entry.chunkZ};
+          StoreWriteResult wr;
+          if (entry.relativeRegionDir == journalConfig_->regionSubDir) {
+            wr = store_->writeChunk(pos, entry.nbtBytes, entry.timestampSeconds);
+          } else if (entry.relativeRegionDir == journalConfig_->entitySubDir &&
+                     entityStore_) {
+            wr = entityStore_->writeEntities(pos, entry.nbtBytes,
+                                             entry.timestampSeconds);
+          } else if (entry.relativeRegionDir == journalConfig_->poiSubDir &&
+                     poiStore_) {
+            wr = poiStore_->writeChunk(pos, entry.nbtBytes,
+                                       entry.timestampSeconds);
+          } else {
+            errorOut = "unexpected WAL region subdirectory";
+            return false;
+          }
+          if (auto idx = findBatchIndex(pos); idx && wr.cleanupPending)
+            cleanupPending[*idx] = true;
+          if (!wr.wrote) {
+            errorOut = wr.detail.empty() ? "region write failed" : wr.detail;
+            return false;
+          }
+          return true;
+        };
+        (void)journal.commit(opts);
+      }
+
+      for (std::size_t i = 0; i < batch.size(); ++i) {
+        const auto &item = batch[i];
+        StoreWriteResult extra;
+        extra.wrote = true;
+        if (item.terrainBytes && item.entityBytes && entityStore_ &&
+            !journalConfig_->journalEntities) {
+          extra = entityStore_->writeEntities(
+              item.command.position, *item.entityBytes, item.timestamp);
+          cleanupPending[i] = cleanupPending[i] || extra.cleanupPending;
+        }
+        if (extra.wrote && item.command.poiBytes && poiStore_ &&
+            !journalConfig_->journalPoi) {
+          extra = poiStore_->writeChunk(item.command.position,
+                                        *item.command.poiBytes, item.timestamp);
+          cleanupPending[i] = cleanupPending[i] || extra.cleanupPending;
+        }
+
+        Result result;
+        result.kind = ResultKind::SaveDone;
+        result.position = item.command.position;
+        result.epoch = item.command.epoch;
+        result.dirtyVersion = item.command.dirtyVersion;
+        result.saveSuccess = extra.wrote;
+        result.cleanupPending = cleanupPending[i];
+        result.detail = std::move(extra.detail);
+        if (extra.wrote) {
+          auto written = workerWrittenVersions_.find(item.command.position);
+          if (written != workerWrittenVersions_.end() &&
+              written->second.first == item.command.epoch) {
+            written->second.second =
+                std::max(written->second.second, item.command.dirtyVersion);
+          }
+        }
+        post(std::move(result));
+      }
+    } catch (const std::exception &error) {
+      for (const auto &item : batch) {
+        Result result;
+        result.kind = ResultKind::SaveDone;
+        result.position = item.command.position;
+        result.epoch = item.command.epoch;
+        result.dirtyVersion = item.command.dirtyVersion;
+        result.saveSuccess = false;
+        result.detail = error.what();
+        post(std::move(result));
+      }
+    }
   }
 
   void handleLoadReady(const ChunkTicketPos &position, Entry &entry,
@@ -1764,6 +1949,7 @@ private:
   int minSectionY_ = -4;
   int maxSectionYInclusive_ = 19;
   ChunkResidentCallbacks callbacks_;
+  std::optional<ChunkJournalConfig> journalConfig_;
 
   mutable std::mutex commandMutex_;
   std::condition_variable commandReady_;
@@ -1799,25 +1985,37 @@ private:
 ChunkLifecycleController::ChunkLifecycleController(
     std::filesystem::path regionDirectory, ChunkResidentCallbacks callbacks,
     int minSectionY, int maxSectionYInclusive) {
-  const auto entityDirectory = regionDirectory.parent_path() / "entities";
-  const auto poiDirectory = regionDirectory.parent_path() / "poi";
+  const auto worldDir = regionDirectory.parent_path();
+  const auto regionSubDir = regionDirectory.filename().empty()
+                                ? std::filesystem::path("region")
+                                : regionDirectory.filename();
+  const auto entityDirectory = worldDir / "entities";
+  const auto poiDirectory = worldDir / "poi";
+  if (!worldDir.empty())
+    (void)AtomicJournal::recover(worldDir);
+  ChunkJournalConfig journalConfig{
+      worldDir, regionSubDir, "entities", "poi", true, true};
   impl_ = std::make_unique<Impl>(
       std::make_shared<RegionFileStore>(std::move(regionDirectory)),
       std::make_shared<RegionEntityStore>(entityDirectory),
       std::make_shared<RegionFileStore>(poiDirectory),
       minSectionY, maxSectionYInclusive,
-      std::move(callbacks));
+      std::move(callbacks),
+      worldDir.empty() ? std::nullopt
+                       : std::optional<ChunkJournalConfig>(std::move(journalConfig)));
 }
 
 ChunkLifecycleController::ChunkLifecycleController(
     std::shared_ptr<RawChunkStore> store, ChunkResidentCallbacks callbacks,
     std::shared_ptr<RawEntityStore> entityStore,
     std::shared_ptr<RawChunkStore> poiStore,
-    int minSectionY, int maxSectionYInclusive)
+    int minSectionY, int maxSectionYInclusive,
+    std::optional<ChunkJournalConfig> journalConfig)
     : impl_(std::make_unique<Impl>(std::move(store), std::move(entityStore),
                                    std::move(poiStore), minSectionY,
                                    maxSectionYInclusive,
-                                   std::move(callbacks))) {}
+                                   std::move(callbacks),
+                                   std::move(journalConfig))) {}
 
 ChunkLifecycleController::~ChunkLifecycleController() = default;
 

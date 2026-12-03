@@ -2,6 +2,7 @@
 
 // `ItemComponentData` 的完整定义在 `item.hpp` 中（后者 include 本文件的头以复用编码器），
 // 因此实现文件必须额外包含它。这里不存在循环包含：头文件只依赖 `ItemStack`/`MobEffectInstance`。
+#include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/item/item.hpp"
 
 #include <algorithm>
@@ -251,8 +252,8 @@ void encodeCustomNameNbt(const ItemComponentData &c, nbt::Tag &compOut) {
                      nbt_util::strTag(*c.customName));
 }
 void decodeCustomNameNbt(const nbt::Tag &val, ItemComponentData &out) {
-  if (val.isString())
-    out.customName = val.asString();
+  if (auto text = DataFixer::textComponentTagToString(val))
+    out.customName = std::move(*text);
 }
 
 void encodeItemNameNbt(const ItemComponentData &c, nbt::Tag &compOut) {
@@ -260,8 +261,8 @@ void encodeItemNameNbt(const ItemComponentData &c, nbt::Tag &compOut) {
     nbt_util::putTag(compOut, "minecraft:item_name", nbt_util::strTag(*c.itemName));
 }
 void decodeItemNameNbt(const nbt::Tag &val, ItemComponentData &out) {
-  if (val.isString())
-    out.itemName = val.asString();
+  if (auto text = DataFixer::textComponentTagToString(val))
+    out.itemName = std::move(*text);
 }
 
 void encodeRepairCostNbt(const ItemComponentData &c, nbt::Tag &compOut) {
@@ -723,14 +724,18 @@ void decodeUseCooldownNbt(const nbt::Tag &val, ItemComponentData &out) {
   out.useCooldown = std::move(cd);
 }
 
+bool acceptsTextComponentTag(const nbt::Tag &val) {
+  return val.isString() || val.isCompound();
+}
+
 /// 26.1 DataComponent -> NBT 键描述表（23 项）。顺序即写盘顺序，新组件一律追加到表尾。
 constexpr std::array<ComponentNbtCodecEntry, 23> kComponentNbtTable{{
     {"minecraft:max_stack_size", encodeMaxStackSizeNbt, acceptsNumericTag, decodeMaxStackSizeNbt},
     {"minecraft:max_damage", encodeMaxDamageNbt, acceptsNumericTag, decodeMaxDamageNbt},
     {"minecraft:damage", encodeDamageNbt, acceptsNumericTag, decodeDamageNbt},
     {"minecraft:unbreakable", encodeUnbreakableNbt, acceptsAnyTag, decodeUnbreakableNbt},
-    {"minecraft:custom_name", encodeCustomNameNbt, acceptsStringTag, decodeCustomNameNbt},
-    {"minecraft:item_name", encodeItemNameNbt, acceptsStringTag, decodeItemNameNbt},
+    {"minecraft:custom_name", encodeCustomNameNbt, acceptsTextComponentTag, decodeCustomNameNbt},
+    {"minecraft:item_name", encodeItemNameNbt, acceptsTextComponentTag, decodeItemNameNbt},
     {"minecraft:repair_cost", encodeRepairCostNbt, acceptsNumericTag, decodeRepairCostNbt},
     {"minecraft:enchantments", encodeEnchantmentsNbt, acceptsCompoundTag, decodeEnchantmentsNbt},
     {"minecraft:stored_enchantments", encodeStoredEnchantmentsNbt, acceptsCompoundTag,
