@@ -751,8 +751,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::Bed>;
   case BlockEntityType::Lectern:
     return &createSkeletonBlockEntity<BlockEntityType::Lectern>;
-  case BlockEntityType::Jigsaw:
-    return &createSkeletonBlockEntity<BlockEntityType::Jigsaw>;
   case BlockEntityType::Campfire:
     return &createSkeletonBlockEntity<BlockEntityType::Campfire>;
   case BlockEntityType::Beehive:
@@ -1306,8 +1304,11 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     /*needsGenericTicker=*/true,
                     &storage_detail::bellTriggerEvent),
     // 33
-    makeSkeletonDesc(BlockEntityType::Jigsaw, "minecraft:jigsaw",
-                     kJigsawNbtFields),
+    makeStorageDesc(BlockEntityType::Jigsaw, "minecraft:jigsaw",
+                    kJigsawNbtFields, &storage_detail::createJigsaw,
+                    &storage_detail::jigsawSave, &storage_detail::jigsawLoad,
+                    nullptr, nullptr, nullptr, false, nullptr,
+                    &storage_detail::jigsawBuildUpdateTag),
     // 34
     makeStorageDesc(BlockEntityType::Campfire, "minecraft:campfire",
                     kCampfireNbtFields, &storage_detail::createCampfire,
@@ -1637,7 +1638,6 @@ BlockEntityType blockEntityTypeById(std::string_view id) noexcept {
 // 本批次又把 MobSpawner 提升为 `SpawnerBlockEntity`，它们都不再属于这里。
 bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   switch (t) {
-  case BlockEntityType::Jigsaw:
   case BlockEntityType::TestBlock:
   case BlockEntityType::TestInstanceBlock:
     return true;

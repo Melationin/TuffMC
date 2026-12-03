@@ -394,6 +394,8 @@ private:
   void handleSetBeaconPacket(Reader &in);
   void handleSetCommandBlockPacket(Reader &in);
   void handleSetStructureBlockPacket(Reader &in);
+  void handleSetJigsawBlockPacket(Reader &in);
+  void handleJigsawGeneratePacket(Reader &in);
   void sendFurnaceMenuData(bool force = false);
   void sendAnvilMenuData();
   void sendStonecutterMenuData();

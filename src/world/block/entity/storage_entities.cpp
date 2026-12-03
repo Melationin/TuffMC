@@ -6911,6 +6911,187 @@ std::shared_ptr<StructureBlockEntity> structureBlockEntityAt(const World &world,
 }
 
 // ===========================================================================
+// JigsawBlockEntity（JigsawBlockEntity.java + JigsawBlock.java）
+// ===========================================================================
+namespace {
+
+Direction jigsawFrontFromOrientation(std::string_view orientation) noexcept {
+  const auto sep = orientation.find('_');
+  const std::string_view front =
+      sep == std::string_view::npos ? orientation : orientation.substr(0, sep);
+  if (front == "down")
+    return Direction::Down;
+  if (front == "up")
+    return Direction::Up;
+  if (front == "north")
+    return Direction::North;
+  if (front == "south")
+    return Direction::South;
+  if (front == "west")
+    return Direction::West;
+  if (front == "east")
+    return Direction::East;
+  return Direction::North;
+}
+
+std::string_view trimStateToken(std::string_view text) noexcept {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t'))
+    text.remove_prefix(1);
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t'))
+    text.remove_suffix(1);
+  return text;
+}
+
+} // namespace
+
+std::string_view jigsawJointTypeName(JigsawJointType type) noexcept {
+  switch (type) {
+  case JigsawJointType::Aligned:
+    return "aligned";
+  case JigsawJointType::Rollable:
+    break;
+  }
+  return "rollable";
+}
+
+JigsawJointType jigsawJointTypeFromName(std::string_view name,
+                                        JigsawJointType fallback) noexcept {
+  if (name == "aligned")
+    return JigsawJointType::Aligned;
+  if (name == "rollable")
+    return JigsawJointType::Rollable;
+  return fallback;
+}
+
+BlockState blockStateFromString(std::string_view text) {
+  text = trimStateToken(text);
+  if (text.empty())
+    return blockByName("minecraft:air").defaultState();
+  const auto open = text.find('[');
+  std::string_view name = text;
+  std::map<std::string, std::string> properties;
+  if (open != std::string_view::npos) {
+    name = trimStateToken(text.substr(0, open));
+    const auto close = text.rfind(']');
+    std::string_view body = text.substr(
+        open + 1, (close == std::string_view::npos ? text.size() : close) -
+                      (open + 1));
+    while (!body.empty()) {
+      const auto comma = body.find(',');
+      const std::string_view entry = body.substr(0, comma);
+      const auto eq = entry.find('=');
+      if (eq != std::string_view::npos) {
+        properties.emplace(std::string(trimStateToken(entry.substr(0, eq))),
+                           std::string(trimStateToken(entry.substr(eq + 1))));
+      }
+      if (comma == std::string_view::npos)
+        break;
+      body.remove_prefix(comma + 1);
+    }
+  }
+  const Block *block = findBlockByName(name);
+  if (block == nullptr)
+    return blockByName("minecraft:air").defaultState();
+  if (properties.empty())
+    return block->defaultState();
+  return BlockState(std::string(block->name()), std::move(properties));
+}
+
+Direction JigsawBlockEntity::frontFacing(const BlockState &state) noexcept {
+  return jigsawFrontFromOrientation(state.getView("orientation", "north_up"));
+}
+
+JigsawJointType
+JigsawBlockEntity::defaultJointType(const BlockState &state) noexcept {
+  const Direction front = frontFacing(state);
+  return (front == Direction::Up || front == Direction::Down)
+             ? JigsawJointType::Rollable
+             : JigsawJointType::Aligned;
+}
+
+bool JigsawBlockEntity::generate(World &world, Pos pos, int levels,
+                                 bool keepJigsaws) {
+  if (levels <= 0 || pool.empty() || pool == kEmptyId)
+    return false;
+  // TODO: 完整的 `JigsawPlacement.generateJigsaw` 数据驱动模板池注册表解析尚未
+  // 接到运行期 `World` 之外（worldgen 内部走 `worldgen::JigsawPlacement`）。
+  // 这里只在 `World::savedStructureTemplates` 命中同名模板时放置真实方块，
+  // 与结构方块 SAVE/LOAD 共用同一张内存模板表，便于测试与内存生成。
+  const auto it = world.savedStructureTemplates.find(pool);
+  if (it == world.savedStructureTemplates.end())
+    return false;
+  const SavedStructureTemplate &tpl = it->second;
+  const Direction front = frontFacing(cachedState);
+  const Pos origin = pos.relative(front);
+  for (const SavedStructureBlock &saved : tpl.blocks) {
+    if (saved.state.is(Blocks::STRUCTURE_VOID))
+      continue;
+    world.setBlock(Pos{origin.x + saved.pos.x, origin.y + saved.pos.y,
+                       origin.z + saved.pos.z},
+                   saved.state, 2);
+  }
+  // keepJigsaws == false 时把当前 jigsaw 方块替换成 `final_state`。
+  if (!keepJigsaws)
+    world.setBlock(pos, blockStateFromString(finalState), 2);
+  return true;
+}
+
+std::shared_ptr<JigsawBlockEntity> jigsawEntityAt(const World &world, Pos pos) {
+  return world.getBlockEntity<JigsawBlockEntity>(pos);
+}
+
+namespace storage_detail {
+
+std::shared_ptr<BlockEntity> createJigsaw(Pos pos, const BlockState &state) {
+  auto be = std::make_shared<JigsawBlockEntity>(pos, state);
+  be->cachedState = state;
+  return be;
+}
+
+void jigsawSave(const BlockEntity &be, nbt::Tag &out) {
+  const auto &j = static_cast<const JigsawBlockEntity &>(be);
+  nbt_util::putTag(out, "name", nbt_util::strTag(j.name));
+  nbt_util::putTag(out, "target", nbt_util::strTag(j.target));
+  nbt_util::putTag(out, "pool", nbt_util::strTag(j.pool));
+  nbt_util::putTag(out, "final_state", nbt_util::strTag(j.finalState));
+  nbt_util::putTag(out, "joint",
+                   nbt_util::strTag(jigsawJointTypeName(j.joint)));
+  nbt_util::putTag(out, "placement_priority",
+                   nbt_util::int32Tag(j.placementPriority));
+  nbt_util::putTag(out, "selection_priority",
+                   nbt_util::int32Tag(j.selectionPriority));
+}
+
+void jigsawLoad(BlockEntity &be, const nbt::Tag &in) {
+  auto &j = static_cast<JigsawBlockEntity &>(be);
+  j.name = std::string(nbt_util::getString(in, "name")
+                           .value_or(JigsawBlockEntity::kEmptyId));
+  j.target = std::string(nbt_util::getString(in, "target")
+                             .value_or(JigsawBlockEntity::kEmptyId));
+  j.pool = std::string(nbt_util::getString(in, "pool")
+                           .value_or(JigsawBlockEntity::kEmptyId));
+  j.finalState = std::string(nbt_util::getString(in, "final_state")
+                                 .value_or(JigsawBlockEntity::kDefaultFinalState));
+  const JigsawJointType fallback =
+      JigsawBlockEntity::defaultJointType(be.cachedState);
+  if (const auto jointName = nbt_util::getString(in, "joint")) {
+    j.joint = jigsawJointTypeFromName(*jointName, fallback);
+  } else {
+    j.joint = fallback;
+  }
+  j.placementPriority = nbt_util::getInt(in, "placement_priority").value_or(0);
+  j.selectionPriority = nbt_util::getInt(in, "selection_priority").value_or(0);
+}
+
+bool jigsawBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  // getUpdateTag = saveCustomOnly（7 个字段全部同步）。
+  jigsawSave(be, out);
+  return true;
+}
+
+} // namespace storage_detail
+
+// ===========================================================================
 // 注册期绑定：把上面这些回调挂到 Block 行为表
 // ===========================================================================
 namespace detail {

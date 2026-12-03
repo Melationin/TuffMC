@@ -1216,6 +1216,64 @@ struct StructureBlockEntity final : BlockEntity {
 static_assert(!std::is_polymorphic_v<StructureBlockEntity>);
 
 // ---------------------------------------------------------------------------
+// 24b. JigsawBlockEntity（`JigsawBlockEntity.java` + `JigsawBlock.java`）
+//
+// `saveAdditional` **无条件**写出 7 个键（不是 storeNullable）：
+//   name / target / pool（Identifier / ResourceKey 资源位置字符串）、
+//   final_state（字符串）、joint（"rollable" / "aligned"）、
+//   placement_priority / selection_priority（Int）。
+// `loadAdditional` 的缺省值与 Java 一致：
+//   name/target/pool = "minecraft:empty"、final_state = "minecraft:air"、
+//   joint = `StructureTemplate.getDefaultJointType(state)`
+//     （front 轴水平 -> ALIGNED，否则 ROLLABLE）、两个 priority = 0。
+// `getUpdatePacket` + `getUpdateTag = saveCustomOnly`，因此 buildUpdateTag 复用
+// saveAdditional，描述表标记 ClientSynced。
+// ---------------------------------------------------------------------------
+enum class JigsawJointType : std::uint8_t { Rollable = 0, Aligned = 1 };
+
+std::string_view jigsawJointTypeName(JigsawJointType type) noexcept;
+JigsawJointType jigsawJointTypeFromName(
+    std::string_view name,
+    JigsawJointType fallback = JigsawJointType::Rollable) noexcept;
+
+// 解析 `final_state` 字符串（"minecraft:stone" 或
+// "minecraft:oak_stairs[facing=north,half=top]"）。未注册的方块名回退
+// `minecraft:air`（结构模板加载的宽松策略）。
+BlockState blockStateFromString(std::string_view text);
+
+struct JigsawBlockEntity final : BlockEntity {
+  static constexpr std::string_view kEmptyId = "minecraft:empty";
+  static constexpr std::string_view kDefaultFinalState = "minecraft:air";
+
+  JigsawBlockEntity() : BlockEntity(BlockEntityType::Jigsaw) {}
+  explicit JigsawBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Jigsaw, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Jigsaw;
+  }
+
+  std::string name{std::string(kEmptyId)};
+  std::string target{std::string(kEmptyId)};
+  std::string pool{std::string(kEmptyId)};
+  std::string finalState{std::string(kDefaultFinalState)};
+  JigsawJointType joint = JigsawJointType::Rollable;
+  int placementPriority = 0;
+  int selectionPriority = 0;
+
+  // 对应 `JigsawBlock.getFrontFacing(state)`：orientation 字符串 "..._..." 的前半段。
+  // 非 jigsaw 状态（测试里的 airState）没有 orientation 属性时回退 North。
+  static Direction frontFacing(const BlockState &state) noexcept;
+  // 对应 `StructureTemplate.getDefaultJointType(state)`。
+  static JigsawJointType defaultJointType(const BlockState &state) noexcept;
+
+  // 对应 `JigsawBlockEntity.generate(ServerLevel, levels, keepJigsaws)`。
+  bool generate(World &world, Pos pos, int levels, bool keepJigsaws);
+};
+
+static_assert(!std::is_polymorphic_v<JigsawBlockEntity>);
+
+// ---------------------------------------------------------------------------
 // 25. CommandBlockEntity（`CommandBlockEntity.java` + `BaseCommandBlock.java`）
 //
 // 源码对照要点：
@@ -1317,6 +1375,7 @@ std::shared_ptr<CommandBlockEntity> commandBlockEntityAt(const World &world,
                                                          Pos pos);
 std::shared_ptr<StructureBlockEntity> structureBlockEntityAt(const World &world,
                                                              Pos pos);
+std::shared_ptr<JigsawBlockEntity> jigsawEntityAt(const World &world, Pos pos);
 
 // 敲响钟（对应 `BellBlock.attemptToRing`）。
 bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,

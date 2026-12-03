@@ -1538,6 +1538,10 @@ void Session::play(int id, Reader &in) {
     handleSetCommandBlockPacket(in);
   } else if (is("set_structure_block")) {
     handleSetStructureBlockPacket(in);
+  } else if (is("set_jigsaw_block")) {
+    handleSetJigsawBlockPacket(in);
+  } else if (is("jigsaw_generate")) {
+    handleJigsawGeneratePacket(in);
   } else if (is("container_button_click")) {
     containerButtonClick(in);
   } else if (is("container_slot_state_changed")) {

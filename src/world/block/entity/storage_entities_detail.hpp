@@ -55,6 +55,7 @@ std::shared_ptr<BlockEntity> createVault(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createCommandBlock(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createStructureBlock(Pos pos,
                                                   const BlockState &state);
+std::shared_ptr<BlockEntity> createJigsaw(Pos pos, const BlockState &state);
 
 // `BlockEntityTypeDesc::SaveAdditionalFn` / `LoadAdditionalFn`
 void signSave(const BlockEntity &be, nbt::Tag &out);
@@ -120,6 +121,10 @@ void structureBlockSave(const BlockEntity &be, nbt::Tag &out);
 void structureBlockLoad(BlockEntity &be, const nbt::Tag &in);
 // StructureBlockEntity.getUpdateTag = saveCustomOnly（无额外 metadata 键）。
 bool structureBlockBuildUpdateTag(const BlockEntity &be, nbt::Tag &out);
+void jigsawSave(const BlockEntity &be, nbt::Tag &out);
+void jigsawLoad(BlockEntity &be, const nbt::Tag &in);
+// JigsawBlockEntity.getUpdateTag = saveCustomOnly（7 个字段全部同步）。
+bool jigsawBuildUpdateTag(const BlockEntity &be, nbt::Tag &out);
 // StructureBlock.neighborChanged：上升沿触发 SAVE/LOAD（CORNER/DATA 无操作）。
 void structureBlockNeighborChanged(World &world, Pos pos, const BlockState &state,
                                    const BlockRef &source, bool movedByPiston);
