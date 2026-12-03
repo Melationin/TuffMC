@@ -1997,6 +1997,9 @@ void registerVanillaCommands(Dispatcher &d) {
   registerSayCommand(d);
   registerListCommand(d);
   registerExecuteCommand(d);
+
+  // World border, locate, place, datapack, reload, and trigger commands
+  registerWorldBorderAndPackCommands(d);
 }
 
 } // namespace tuff::command

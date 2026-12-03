@@ -17,6 +17,7 @@
 #include "tuff/world/chunk/atomic_journal.hpp"
 #include "tuff/world/level/saved_data.hpp"
 namespace tuff {
+class WorldBorder;
 // 用于在磁盘存档 / Litematica 投影与引擎内部计划刻队列之间传递单条延迟刻记录。
 struct SavedTickData {
   Pos pos;
@@ -80,6 +81,7 @@ struct WorldMetadata {
   WorldGameRules gameRules;
   WorldClocks worldClocks;
   std::optional<nbt::Tag> dragonFight;
+  std::optional<nbt::Tag> worldBorder;
   std::vector<DimensionStem> dimensions;
   // 已解析的 level.dat 根节点始终作为唯一的可写元数据模板（以保留未建模的原版字段）；
   // 读取路径在返回前会校验 DataVersion 与 Data.Time。
@@ -99,6 +101,8 @@ void setWorldMetadataWeather(WorldMetadata &metadata, int clearWeatherTime,
                              bool thundering);
 void setWorldMetadataDragonFight(WorldMetadata &metadata,
                                  const nbt::Tag &dragonFight);
+void setWorldMetadataWorldBorder(WorldMetadata &metadata,
+                                 const WorldBorder &border);
 void saveWorldMetadata(const std::filesystem::path &worldDir,
                        const WorldMetadata &metadata);
 // 若世界目录尚未包含 `level.dat`，初始化一份最小可用的 26.1 存档目录

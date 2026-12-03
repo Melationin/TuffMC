@@ -104,6 +104,7 @@ public:
 
   ChunkMap &chunkMap() noexcept { return *chunkMap_; }
   const ChunkMap &chunkMap() const noexcept { return *chunkMap_; }
+  ChunkGenerator &generator() const noexcept { return generator_; }
 
   // Blocking APIs (for tests, probes, benchmarks, and standalone installs).
   BaseChunk &ensureStatus(ChunkTicketPos pos, ChunkStatusId targetStatus);

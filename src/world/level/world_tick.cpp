@@ -1,7 +1,9 @@
 #include "world/level/internal.hpp"
 
+#include "tuff/world/level/datapack_state.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
 #include "tuff/world/level/raid.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/spawning/natural_spawner.hpp"
 #include "tuff/world/levelgen/biome_source.hpp"
 #include "tuff/world/levelgen/climate.hpp"
@@ -544,6 +546,8 @@ void World::tick(bool runsNormally) {
     ++time_;
     if (dayTime_.has_value())
       ++(*dayTime_);
+    if (worldBorder_)
+      worldBorder_->tick();
     handlingTick_ = true;
     // ServerLevel.tick: blockTicks.tick(gameTime, 65536, this::tickBlock).
     // LevelTicks collects the due ticks first, then runs them; ticks scheduled
@@ -613,5 +617,12 @@ void World::tick(bool runsNormally) {
     }
   }
 }
+
+WorldBorder &World::worldBorder() noexcept { return *worldBorder_; }
+const WorldBorder &World::worldBorder() const noexcept { return *worldBorder_; }
+DataPackState &World::dataPacks() noexcept { return *dataPacks_; }
+const DataPackState &World::dataPacks() const noexcept { return *dataPacks_; }
+TriggerStore &World::triggers() noexcept { return *triggers_; }
+const TriggerStore &World::triggers() const noexcept { return *triggers_; }
 
 } // namespace tuff

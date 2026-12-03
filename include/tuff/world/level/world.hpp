@@ -18,6 +18,7 @@ namespace tuff {
 
 struct BlockEntityTickManager;
 struct DamageSource;
+struct DataPackState;
 struct ExplosionWorkspace;
 class GameEventDispatcher;
 enum class GameEventId : std::uint8_t;
@@ -29,6 +30,8 @@ class Raid;
 class Raids;
 class EndDragonFight;
 class RandomSequences;
+struct TriggerStore;
+class WorldBorder;
 struct WorldDiagnostics;
 struct WorldObservers;
 
@@ -95,6 +98,7 @@ using CommandBlockExecutorFn =
 enum class Precipitation : std::uint8_t { None = 0, Rain = 1, Snow = 2 };
 
 namespace worldgen {
+class ChunkGenerator;
 class WorldgenRegistries;
 struct CustomSpawnerSet;
 // S-4 运行期刷怪的跨刻复用容器（定义在 worldgen/natural_spawner.hpp）。
@@ -755,6 +759,7 @@ public:
   // nullptr 表示调用方未挂载世界生成注册表，此时运行期不刷怪
   // （写入 skippedNoRegistries 统计，不静默成功）。由 server_worlds 注入。
   const worldgen::WorldgenRegistries *spawnRegistries = nullptr;
+  worldgen::ChunkGenerator *chunkGenerator = nullptr;
   // 对应 ServerChunkCache.tickChunks 的 tickSpawningChunks 段：
   // 无玩家/规则关闭时零分配提前返回；否则复用 scratch 容器构建
   // SpawnState、洗牌候选区块并逐块刷怪。World::tick() 经
@@ -780,6 +785,12 @@ public:
   }
   EndDragonFight &ensureDragonFight();
   void setDragonFight(std::unique_ptr<EndDragonFight> fight);
+  WorldBorder &worldBorder() noexcept;
+  const WorldBorder &worldBorder() const noexcept;
+  DataPackState &dataPacks() noexcept;
+  const DataPackState &dataPacks() const noexcept;
+  TriggerStore &triggers() noexcept;
+  const TriggerStore &triggers() const noexcept;
   Raid *getRaidAt(Pos pos);
   const Raid *getRaidAt(Pos pos) const;
   bool isRaided(Pos pos) const;
@@ -1126,6 +1137,9 @@ private:
   ExplosionResult lastExplosionResult_;
   std::unique_ptr<Raids> raids_;
   std::unique_ptr<EndDragonFight> dragonFight_;
+  std::unique_ptr<WorldBorder> worldBorder_;
+  std::unique_ptr<DataPackState> dataPacks_;
+  std::unique_ptr<TriggerStore> triggers_;
   phmap::flat_hash_map<int, MapItemSavedData> maps_;
   int nextMapId_ = 0;
 };

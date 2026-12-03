@@ -99,6 +99,8 @@ add_library(tuff_core
   src/world/level/world_tick.cpp
   src/world/level/level_effects.cpp
   src/world/level/weather.cpp
+  src/world/level/world_border.cpp
+  src/world/level/datapack_state.cpp
   src/world/level/map_data.cpp
   src/world/level/gameevent/game_event.cpp
   src/world/level/gameevent/vibration_system.cpp
@@ -280,6 +282,7 @@ add_library(tuff_core
   src/commands/command.cpp
   src/commands/builtin/world_commands.cpp
   src/commands/builtin/entity_and_execute_commands.cpp
+  src/commands/builtin/world_border_and_pack_commands.cpp
   vendor/lz4/lz4.c
   vendor/lz4/xxhash.c)
 set_source_files_properties(src/world/light/optical.cpp PROPERTIES
@@ -509,7 +512,7 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/validation/create_test_world_safety_test.py"
       --tool "$<TARGET_FILE:tuff_create_test_world>")
   endif()
-  foreach(name dimension poi portal end_portal_and_gateway engine game_event level_effects sculk_blocks fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity player_spatial_grid codec item piston block_entity block_behaviours block_transform block_drops block_tick bonemeal collision_context block_entity_registry storage_block_entities block_entities_batch1a block_entities_spawner block_entities_creaking_heart block_entities_conduit block_entities_trial_spawner block_entities_vault storage datafixer_and_atomic_save litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement pathfinder ai_framework mob_ai livestock_ai overworld_mobs_o1 overworld_mobs_o2 overworld_mobs_o3 nether_mobs piglin_ai end_mobs villager_ai boss_and_warden wave1b_mobs wave1c_mobs illagers_and_raid ender_dragon redstone_components containers item_registry item_use item_behaviors entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt section_cache loot recipe enchantment potion sponge_turtle_misc vanilla_parity_stage_a vanilla_parity_stage_b vanilla_parity_stage_c entity_event_and_synched_data_stage1 entity_game_events untested_gaps)
+  foreach(name dimension poi portal end_portal_and_gateway engine game_event level_effects sculk_blocks fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity player_spatial_grid codec item piston block_entity block_behaviours block_transform block_drops block_tick bonemeal collision_context block_entity_registry storage_block_entities block_entities_batch1a block_entities_spawner block_entities_creaking_heart block_entities_conduit block_entities_trial_spawner block_entities_vault storage datafixer_and_atomic_save litematic allocator shapes client_inventory command world_and_datapack_commands weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement pathfinder ai_framework mob_ai livestock_ai overworld_mobs_o1 overworld_mobs_o2 overworld_mobs_o3 nether_mobs piglin_ai end_mobs villager_ai boss_and_warden wave1b_mobs wave1c_mobs illagers_and_raid ender_dragon redstone_components containers item_registry item_use item_behaviors entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt section_cache loot recipe enchantment potion sponge_turtle_misc vanilla_parity_stage_a vanilla_parity_stage_b vanilla_parity_stage_c entity_event_and_synched_data_stage1 entity_game_events untested_gaps)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}_tests.cpp")
       add_executable(${name}_tests tests/${name}_tests.cpp)
       target_link_libraries(${name}_tests PRIVATE tuff_core tuff_allocator)
@@ -627,6 +630,10 @@ if(BUILD_TESTING)
       elseif(name STREQUAL "entity_event_and_synched_data_stage1")
         add_test(NAME ${name} COMMAND ${name}_tests
                  "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
+      elseif(name STREQUAL "world_and_datapack_commands")
+        add_test(NAME ${name} COMMAND ${name}_tests
+                 "${CMAKE_CURRENT_SOURCE_DIR}/assets/worldgen26_1"
+                 "${CMAKE_CURRENT_BINARY_DIR}/world-datapack-commands-scratch")
       else()
         add_test(NAME ${name} COMMAND ${name}_tests)
       endif()
@@ -663,6 +670,10 @@ if(BUILD_TESTING)
   if(TARGET tuff_protocol AND TARGET command_tests)
     target_link_libraries(command_tests PRIVATE tuff_protocol)
     target_compile_definitions(command_tests PRIVATE TUFF_HAVE_PROTOCOL=1)
+  endif()
+  if(TARGET tuff_protocol AND TARGET world_and_datapack_commands_tests)
+    target_link_libraries(world_and_datapack_commands_tests PRIVATE tuff_protocol)
+    target_compile_definitions(world_and_datapack_commands_tests PRIVATE TUFF_HAVE_PROTOCOL=1)
   endif()
   if(TARGET tuff_protocol AND TARGET mob_spawning_tests)
     target_link_libraries(mob_spawning_tests PRIVATE tuff_protocol)

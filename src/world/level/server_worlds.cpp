@@ -3,6 +3,7 @@
 #include "tuff/core/hash.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
 #include "tuff/world/level/portal.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/levelgen/generator_factory.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
@@ -263,6 +264,16 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     level->world->setDifficulty(set.metadata_.difficulty);
     level->world->setWorldSpawn(set.metadata_.spawnPos);
     level->world->setWorldSpawnDimension(set.metadata_.spawnDimension);
+    level->world->chunkGenerator = level->generator.get();
+    {
+      const auto borderPath =
+          resolveDimensionDataDirectory(level->regionDirectory) / "data" /
+          "minecraft" / "world_border.dat";
+      if (!level->world->worldBorder().loadFile(borderPath) &&
+          set.metadata_.worldBorder.has_value()) {
+        level->world->worldBorder().loadNbt(*set.metadata_.worldBorder);
+      }
+    }
     if (stem.type.hasEnderDragonFight) {
       EndDragonFight &fight = level->world->ensureDragonFight();
       const auto fightPath = resolveDimensionDataDirectory(level->regionDirectory) /
@@ -486,6 +497,17 @@ void ServerWorldSet::saveMetadataAndTickets() {
                            "data" / "minecraft" / "ender_dragon_fight.dat";
     (void)fight->saveIfDirty(fightPath);
     break;
+  }
+  for (const auto &level : levels_) {
+    if (!level || !level->world)
+      continue;
+    const auto borderPath =
+        resolveDimensionDataDirectory(level->regionDirectory) / "data" /
+        "minecraft" / "world_border.dat";
+    (void)level->world->worldBorder().saveIfDirty(borderPath);
+  }
+  if (const DimensionLevel *ow = overworld(); ow && ow->world) {
+    setWorldMetadataWorldBorder(metadata_, ow->world->worldBorder());
   }
   setWorldMetadataTime(metadata_, metadata_.gameTime);
   saveWorldMetadata(worldDir_, metadata_);

@@ -240,6 +240,9 @@ public:
   lifecycleStatus(const ChunkTicketPos &position) const;
   // 世界生成是否挂载、累计统计与当前生成缓存大小（测试与诊断用）。
   bool chunkGenerationEnabled() const { return generator_ != nullptr; }
+  worldgen::ChunkGenerator *generator() const noexcept {
+    return generator_.get();
+  }
   ChunkGenerationStats generationStats() const;
   bool hasFailedGenerationWrites() const;
   std::vector<AsyncChunkWriteFailure> failedGenerationWrites() const;

@@ -18,8 +18,10 @@
 #include <vector>
 
 namespace tuff {
+struct DataPackState;
 class Entity;
 class ServerWorldSet;
+struct TriggerStore;
 class World;
 class WorldChunkManager;
 class WorldClocks;
@@ -66,6 +68,11 @@ struct Context {
   std::function<void(int)> setDefaultGameMode;
   std::function<int()> getDefaultGameMode;
   std::function<void(Pos, float)> setWorldSpawn;
+  DataPackState *dataPacks = nullptr;
+  TriggerStore *triggers = nullptr;
+  std::function<bool(const std::vector<std::string> &enabledPacks,
+                     std::string *outError)>
+      reloadCallback;
 };
 
 // 指令执行源（对应 CommandSourceStack 的权限、位置/朝向/锚点与输出收集）。

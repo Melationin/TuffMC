@@ -6,9 +6,11 @@
 // S-4：World 的 naturalSpawnScratch_ 是指向未完整类型的 unique_ptr，
 // 析构函数在本编译单元定义，因此必须在这里看到完整定义。
 #include "tuff/world/level/spawning/natural_spawner.hpp"
+#include "tuff/world/level/datapack_state.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/raid.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/loot/random_sequences.hpp"
@@ -95,7 +97,10 @@ World::World(int minY, int maxY, int maxNeighborUpdates)
       diagnostics_(std::make_unique<WorldDiagnostics>()),
       blockEntityTickers_(std::make_unique<BlockEntityTickManager>()),
       gameEventDispatcher_(makeGameEventDispatcher()),
-      raids_(std::make_unique<Raids>()) {
+      raids_(std::make_unique<Raids>()),
+      worldBorder_(std::make_unique<WorldBorder>()),
+      dataPacks_(std::make_unique<DataPackState>()),
+      triggers_(std::make_unique<TriggerStore>()) {
   // Chunk section storage is a fixed inline array; reject a taller dimension
   // instead of silently truncating sections or indexing out of bounds.
   if (sectionCount() > kSectionCapacity)
@@ -285,6 +290,7 @@ World::World(World &&other) noexcept
       surfaceSlimeSpawnChance(other.surfaceSlimeSpawnChance),
       customSpawnersEnabled(other.customSpawnersEnabled),
       spawnRegistries(other.spawnRegistries),
+      chunkGenerator(other.chunkGenerator),
       blockTags_(std::move(other.blockTags_)),
       blockTagRevision_(other.blockTagRevision_),
       lootTables_(std::move(other.lootTables_)),
@@ -338,6 +344,9 @@ World::World(World &&other) noexcept
       explosionWorkspace_(std::move(other.explosionWorkspace_)),
       raids_(std::move(other.raids_)),
       dragonFight_(std::move(other.dragonFight_)),
+      worldBorder_(std::move(other.worldBorder_)),
+      dataPacks_(std::move(other.dataPacks_)),
+      triggers_(std::move(other.triggers_)),
       maps_(std::move(other.maps_)),
       nextMapId_(other.nextMapId_) {
   if (chunkMap_)

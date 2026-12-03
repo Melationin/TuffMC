@@ -32,6 +32,16 @@ void registerSayCommand(Dispatcher &);
 void registerListCommand(Dispatcher &);
 void registerExecuteCommand(Dispatcher &);
 
+// World border, locate, place, datapack, reload, and trigger commands
+// (src/commands/builtin/world_border_and_pack_commands.cpp)
+void registerWorldBorderCommand(Dispatcher &);
+void registerLocateCommand(Dispatcher &);
+void registerPlaceCommand(Dispatcher &);
+void registerReloadCommand(Dispatcher &);
+void registerDataPackCommand(Dispatcher &);
+void registerTriggerCommand(Dispatcher &);
+void registerWorldBorderAndPackCommands(Dispatcher &);
+
 // Registers all supported vanilla commands (core + world + entity/execute).
 void registerVanillaCommands(Dispatcher &);
 

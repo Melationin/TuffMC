@@ -4,6 +4,7 @@
 #include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/levelgen/structure.hpp"
 #include <algorithm>
 #include <bit>
@@ -1233,6 +1234,16 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
     result.dimensions = discoverFallbackDimensions(worldDir);
   if (const Tag *df = dataTag.get("DragonFight"); df && df->isCompound())
     result.dragonFight = *df;
+  if (dataTag.get("world_border") || dataTag.get("BorderCenterX") ||
+      dataTag.get("BorderCenterZ") || dataTag.get("BorderSize") ||
+      dataTag.get("BorderSizeLerpTarget") ||
+      dataTag.get("BorderSizeLerpTime") ||
+      dataTag.get("BorderDamagePerBlock") || dataTag.get("BorderSafeZone") ||
+      dataTag.get("BorderWarningBlocks") || dataTag.get("BorderWarningTime")) {
+    WorldBorder wb;
+    wb.loadFromLevelData(dataTag);
+    result.worldBorder = wb.saveNbt();
+  }
   result.gameRules = loadWorldGameRules(gameRulesPath(worldDir), root);
   result.worldClocks =
       WorldClocks::load(worldDir / "data" / "minecraft" / "world_clocks.dat");
@@ -1300,6 +1311,15 @@ void setWorldMetadataDragonFight(WorldMetadata &metadata,
     return;
   if (dragonFight.isCompound())
     setCompoundField(*data, "DragonFight", dragonFight);
+}
+
+void setWorldMetadataWorldBorder(WorldMetadata &metadata,
+                                 const WorldBorder &border) {
+  metadata.worldBorder = border.saveNbt();
+  Tag *data = metadata.levelRoot.value.get("Data");
+  if (!data || !data->isCompound())
+    return;
+  border.saveToLevelData(*data);
 }
 
 void setWorldMetadataDifficulty(WorldMetadata &metadata,

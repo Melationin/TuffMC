@@ -15,6 +15,7 @@
 #include "parallel_hashmap/phmap.h"
 #include "tuff/commands/builtin_commands.hpp"
 #include "tuff/commands/command.hpp"
+#include "tuff/world/level/datapack_state.hpp"
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/fluid/fluid.hpp"
@@ -2146,6 +2147,134 @@ int runServer(int argc, char **argv) {
         broadcastReducedDebugInfoIfChanged(world.rules.reducedDebugInfo);
       };
     }
+    DataPackState serverDataPacks;
+    std::map<std::string, std::filesystem::path> packPathsById;
+    const std::filesystem::path datapacksDir =
+        !ticketedWorldPath.empty()
+            ? (ticketedWorldPath / "datapacks")
+            : (!worldPath.empty() ? (worldPath / "datapacks")
+                                  : std::filesystem::path{});
+    {
+      for (const auto &p : blockTagPacks) {
+        const std::string packId = "file/" + p.filename().string();
+        packPathsById[packId] = p;
+        if (!serverDataPacks.isEnabled(packId))
+          serverDataPacks.enabledPacks.push_back(packId);
+      }
+      if (worldSet) {
+        const nbt::Tag *dataTag = worldSet->metadata().levelRoot.value.get("Data");
+        const nbt::Tag *dpTag =
+            (dataTag && dataTag->isCompound()) ? dataTag->get("DataPacks") : nullptr;
+        const nbt::Tag *disTag =
+            (dpTag && dpTag->isCompound()) ? dpTag->get("Disabled") : nullptr;
+        if (disTag && disTag->isList()) {
+          for (const nbt::Tag &entry : disTag->asList()) {
+            if (!entry.isString())
+              continue;
+            const std::string id(entry.asStringView());
+            if (!serverDataPacks.isEnabled(id) &&
+                !serverDataPacks.isDisabled(id)) {
+              serverDataPacks.disabledPacks.push_back(id);
+            }
+          }
+        }
+      }
+      if (!datapacksDir.empty() && std::filesystem::is_directory(datapacksDir)) {
+        std::error_code ec;
+        for (const auto &entry :
+             std::filesystem::directory_iterator(datapacksDir, ec)) {
+          if (ec)
+            break;
+          const std::string id =
+              "file/" + entry.path().filename().string();
+          packPathsById[id] = entry.path();
+          if (!serverDataPacks.isEnabled(id) &&
+              !serverDataPacks.isDisabled(id)) {
+            serverDataPacks.disabledPacks.push_back(id);
+          }
+        }
+      }
+      serverDataPacks.discoverPacks = [&, datapacksDir]() {
+        std::vector<std::string> found;
+        if (datapacksDir.empty() ||
+            !std::filesystem::is_directory(datapacksDir)) {
+          return found;
+        }
+        std::error_code ec;
+        for (const auto &entry :
+             std::filesystem::directory_iterator(datapacksDir, ec)) {
+          if (ec)
+            break;
+          const std::string id =
+              "file/" + entry.path().filename().string();
+          packPathsById[id] = entry.path();
+          found.push_back(id);
+        }
+        std::sort(found.begin(), found.end());
+        return found;
+      };
+    }
+    auto reloadDataPacksFn = [&](const std::vector<std::string> &enabledIds,
+                                 std::string *outError) -> bool {
+      std::vector<std::filesystem::path> activePaths;
+      for (const std::string &id : enabledIds) {
+        if (id == "vanilla")
+          continue;
+        if (const auto it = packPathsById.find(id); it != packPathsById.end()) {
+          activePaths.push_back(it->second);
+        } else if (id.starts_with("file/") && !datapacksDir.empty()) {
+          const std::string suffix = id.substr(5);
+          const auto candidate =
+              datapacksDir /
+              std::filesystem::path(std::u8string_view(
+                  reinterpret_cast<const char8_t *>(suffix.data()),
+                  suffix.size()));
+          if (std::filesystem::exists(candidate))
+            activePaths.push_back(candidate);
+        }
+      }
+      bool allApplied = true;
+      if (worldSet) {
+        for (const auto &level : worldSet->levels()) {
+          const auto reload = level->world->reloadBlockTags(activePaths);
+          for (const auto &message : reload.diagnostics)
+            std::cerr << "BLOCK_TAGS: " << message << std::endl;
+          if (!reload.applied) {
+            if (outError && !reload.diagnostics.empty())
+              *outError = reload.diagnostics.front();
+            allApplied = false;
+            break;
+          }
+        }
+      } else {
+        const auto reload = world.reloadBlockTags(activePaths);
+        for (const auto &message : reload.diagnostics)
+          std::cerr << "BLOCK_TAGS: " << message << std::endl;
+        if (!reload.applied && outError && !reload.diagnostics.empty())
+          *outError = reload.diagnostics.front();
+        allApplied = reload.applied;
+      }
+      if (!allApplied)
+        return false;
+      blockTagPacks = std::move(activePaths);
+      for (auto &c : connections) {
+        if (isConnectionActive(*c) && !c->session->closed()) {
+          c->session->sendBlockTagUpdate();
+          flushConnection(c);
+        }
+      }
+      return true;
+    };
+    serverDataPacks.reloadCallback = reloadDataPacksFn;
+    commandContext.dataPacks = &serverDataPacks;
+    commandContext.reloadCallback = reloadDataPacksFn;
+    world.dataPacks() = serverDataPacks;
+    if (worldSet) {
+      for (const auto &level : worldSet->levels()) {
+        if (level && level->world)
+          level->world->dataPacks() = serverDataPacks;
+      }
+    }
     std::array<std::int64_t, 100> tickTimes{};
     std::int64_t aggregatedTickNanos = 0;
     std::int64_t tickCount = 0;
@@ -2180,31 +2309,10 @@ int runServer(int argc, char **argv) {
             break;
           }
           if (line == "reload") {
-            bool allApplied = true;
-            if (worldSet) {
-              for (const auto &level : worldSet->levels()) {
-                const auto reload = level->world->reloadBlockTags(blockTagPacks);
-                for (const auto &message : reload.diagnostics)
-                  std::cerr << "BLOCK_TAGS: " << message << std::endl;
-                if (!reload.applied) {
-                  allApplied = false;
-                  break;
-                }
-              }
-            } else {
-              const auto reload = world.reloadBlockTags(blockTagPacks);
-              for (const auto &message : reload.diagnostics)
-                std::cerr << "BLOCK_TAGS: " << message << std::endl;
-              allApplied = reload.applied;
-            }
-            if (!allApplied) {
+            serverDataPacks.discoverNewPacks();
+            if (!reloadDataPacksFn(serverDataPacks.enabledPacks, nullptr)) {
               std::cout << "BLOCK_TAGS reload failed; previous snapshot retained" << std::endl;
             } else {
-              for (auto &c : connections)
-                if (isConnectionActive(*c) && !c->session->closed()) {
-                  c->session->sendBlockTagUpdate();
-                  flushConnection(c);
-                }
               std::cout << "BLOCK_TAGS reload complete" << std::endl;
             }
             continue;
