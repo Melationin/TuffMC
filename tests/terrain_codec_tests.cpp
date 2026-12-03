@@ -210,7 +210,7 @@ void testNbtBoundaryRoundTrip() {
   require(longNameRejected, "NBT strings longer than uint16 are rejected");
 
   nbt::Tag deep = number(1, 0);
-  for (int i = 0; i < 66; ++i) {
+  for (int i = 0; i < 514; ++i) {
     nbt::Tag parent = nbt::Tag::makeCompound();
     add(parent, "child", std::move(deep));
     deep = std::move(parent);

@@ -57,12 +57,12 @@ void writeServerboundJigsawGeneratePacket(
 }
 
 void Session::handleSetJigsawBlockPacket(Reader &in) {
+  // ServerGamePacketListenerImpl.handleSetJigsawBlock: canUseGameMasterBlocks().
+  if (!canUseGameMasterBlocks())
+    return;
   const ServerboundSetJigsawBlockPacket packet =
       readServerboundSetJigsawBlockPacket(in);
-  // ServerGamePacketListenerImpl.handleSetJigsawBlock: canUseGameMasterBlocks().
-  if (options_.commandPermissionLevel < 2)
-    return;
-  if (!world_ || phase_ != Phase::Play || !world_->isLoaded(packet.pos))
+  if (!world_ || !world_->isLoaded(packet.pos))
     return;
   auto be = jigsawEntityAt(*world_, packet.pos);
   if (!be)
@@ -82,12 +82,12 @@ void Session::handleSetJigsawBlockPacket(Reader &in) {
 }
 
 void Session::handleJigsawGeneratePacket(Reader &in) {
+  // ServerGamePacketListenerImpl.handleJigsawGenerate: canUseGameMasterBlocks().
+  if (!canUseGameMasterBlocks())
+    return;
   const ServerboundJigsawGeneratePacket packet =
       readServerboundJigsawGeneratePacket(in);
-  // ServerGamePacketListenerImpl.handleJigsawGenerate: canUseGameMasterBlocks().
-  if (options_.commandPermissionLevel < 2)
-    return;
-  if (!world_ || phase_ != Phase::Play || !world_->isLoaded(packet.pos))
+  if (!world_ || !world_->isLoaded(packet.pos))
     return;
   auto be = jigsawEntityAt(*world_, packet.pos);
   if (!be)

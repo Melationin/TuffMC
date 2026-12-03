@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -16,6 +17,14 @@
 
 namespace tuff {
 namespace {
+
+constexpr int kMaxTestInstanceSizePerAxis = 48;
+
+Pos clampTestInstanceSize(Pos size) noexcept {
+  return {std::clamp(size.x, 0, kMaxTestInstanceSizePerAxis),
+          std::clamp(size.y, 0, kMaxTestInstanceSizePerAxis),
+          std::clamp(size.z, 0, kMaxTestInstanceSizePerAxis)};
+}
 
 // Vec3i.CODEC 在 NBT 里是 TAG_Int_Array（`[x, y, z]`）。
 nbt::Tag vec3iToTag(Pos p) {
@@ -226,15 +235,22 @@ TestInstanceBlockEntity::TestInstanceBlockEntity(Pos pos,
     : BlockEntity(BlockEntityType::TestInstanceBlock, pos, cachedState) {}
 
 Pos TestInstanceBlockEntity::transformedSize() const noexcept {
-  return transformedSizeOf(data.size, data.rotation);
+  return transformedSizeOf(clampTestInstanceSize(data.size), data.rotation);
 }
 
 Pos TestInstanceBlockEntity::structureMax() const noexcept {
   const Pos origin = structurePos();
   const Pos extent = transformedSize();
-  return {origin.x + std::max(0, extent.x) - 1,
-          origin.y + std::max(0, extent.y) - 1,
-          origin.z + std::max(0, extent.z) - 1};
+  auto axisMax = [](int base, int size) noexcept -> int {
+    const std::int64_t maxCoord =
+        static_cast<std::int64_t>(base) +
+        std::max<std::int64_t>(0, size) - 1;
+    return static_cast<int>(std::clamp<std::int64_t>(
+        maxCoord, std::numeric_limits<int>::min(),
+        std::numeric_limits<int>::max()));
+  };
+  return {axisMax(origin.x, extent.x), axisMax(origin.y, extent.y),
+          axisMax(origin.z, extent.z)};
 }
 
 bool TestInstanceBlockEntity::contains(Pos p) const noexcept {
@@ -251,19 +267,21 @@ bool TestInstanceBlockEntity::placeStructure(World &world, Pos blockPos) {
   if (it == world.savedStructureTemplates.end())
     return false;
   const SavedStructureTemplate &tpl = it->second;
-  // `loadStructureInfo`：模板尺寸覆盖 Data.size。
-  data.size = tpl.size;
+  // `loadStructureInfo`：模板尺寸覆盖 Data.size，同时按轴限制在 [0, 48]。
+  data.size = clampTestInstanceSize(tpl.size);
   const Pos origin = structurePosFor(blockPos);
   const Rotation rotation = toBlockRotation(data.rotation);
   for (const SavedStructureBlock &saved : tpl.blocks) {
     if (saved.state.is(Blocks::STRUCTURE_VOID))
       continue;
-    const Pos rotated = rotateOffset(saved.pos, tpl.size, data.rotation);
+    const Pos rotated = rotateOffset(saved.pos, data.size, data.rotation);
+    const Pos target{origin.x + rotated.x, origin.y + rotated.y,
+                     origin.z + rotated.z};
+    if (!world.isLoaded(target))
+      continue;
     const BlockState placed =
         blockTransformApply(saved.state, Mirror::None, rotation);
-    world.setBlock(Pos{origin.x + rotated.x, origin.y + rotated.y,
-                       origin.z + rotated.z},
-                   placed, 2);
+    world.setBlock(target, placed, 2);
   }
   markChanged(world, blockPos, BlockEntityType::TestInstanceBlock);
   return true;
@@ -275,17 +293,20 @@ bool TestInstanceBlockEntity::exportTest(World &world, Pos blockPos) {
   // TODO: 26.1 的 `exportTest` 会先 `StructureBlockEntity.saveStructure` 再
   // 通过 `TemplatePathFactory.testTemplates()` 写 `.snbt` 到磁盘；这里只维护
   // `World::savedStructureTemplates` 内存表（与 StructureBlockEntity 共用）。
+  const Pos clampedSize = clampTestInstanceSize(data.size);
+  data.size = clampedSize;
   SavedStructureTemplate tpl;
-  tpl.size = data.size;
+  tpl.size = clampedSize;
   const Pos origin = structurePosFor(blockPos);
-  tpl.blocks.reserve(static_cast<std::size_t>(std::max(0, data.size.x)) *
-                     static_cast<std::size_t>(std::max(0, data.size.y)) *
-                     static_cast<std::size_t>(std::max(0, data.size.z)));
+  const std::int64_t volume = static_cast<std::int64_t>(clampedSize.x) *
+                              static_cast<std::int64_t>(clampedSize.y) *
+                              static_cast<std::int64_t>(clampedSize.z);
+  tpl.blocks.reserve(static_cast<std::size_t>(std::max<std::int64_t>(0, volume)));
   // 模板按**未旋转**的局部坐标保存；`placeStructure` 再按 data.rotation 放置，
   // 因此 export -> place 对同一 rotation 是自洽的。
-  for (int y = 0; y < data.size.y; ++y) {
-    for (int z = 0; z < data.size.z; ++z) {
-      for (int x = 0; x < data.size.x; ++x) {
+  for (int y = 0; y < clampedSize.y; ++y) {
+    for (int z = 0; z < clampedSize.z; ++z) {
+      for (int x = 0; x < clampedSize.x; ++x) {
         tpl.blocks.push_back(
             SavedStructureBlock{Pos{x, y, z},
                                 world.getBlock(Pos{origin.x + x, origin.y + y,
@@ -300,13 +321,15 @@ bool TestInstanceBlockEntity::exportTest(World &world, Pos blockPos) {
 
 void TestInstanceBlockEntity::resetTest(World &world, Pos blockPos) {
   // `StructureUtils.clearSpaceForStructure`：先把内部边界盒清成空气。
+  data.size = clampTestInstanceSize(data.size);
   const Pos origin = structurePosFor(blockPos);
   const Pos extent = transformedSize();
   for (int y = 0; y < extent.y; ++y) {
     for (int z = 0; z < extent.z; ++z) {
       for (int x = 0; x < extent.x; ++x) {
-        world.setBlock(Pos{origin.x + x, origin.y + y, origin.z + z},
-                       Blocks::AIR.defaultState(), 2);
+        const Pos target{origin.x + x, origin.y + y, origin.z + z};
+        if (world.isLoaded(target))
+          world.setBlock(target, Blocks::AIR.defaultState(), 2);
       }
     }
   }
@@ -329,6 +352,7 @@ void TestInstanceBlockEntity::resetTest(World &world, Pos blockPos) {
 }
 
 void TestInstanceBlockEntity::runTest(World &world, Pos blockPos) {
+  data.size = clampTestInstanceSize(data.size);
   data.status = TestInstanceStatus::Running;
   data.errorMessage.reset();
   const Pos min = structureMin();
@@ -451,7 +475,7 @@ void testInstanceBlockLoad(BlockEntity &be, const nbt::Tag &in) {
     if (auto test = nbt_util::getString(*dataTag, "test"); test && !test->empty())
       t.data.test = std::string(*test);
     if (const nbt::Tag *size = dataTag->get("size"); size)
-      t.data.size = vec3iFromTag(*size, {});
+      t.data.size = clampTestInstanceSize(vec3iFromTag(*size, {}));
     t.data.rotation = structureRotationFromName(
         nbt_util::getString(*dataTag, "rotation").value_or("NONE"));
     t.data.ignoreEntities =

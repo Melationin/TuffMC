@@ -39,12 +39,12 @@ void writeServerboundSetCommandBlockPacket(
 }
 
 void Session::handleSetCommandBlockPacket(Reader &in) {
+  // ServerGamePacketListenerImpl.handleSetCommandBlock: canUseGameMasterBlocks().
+  if (!canUseGameMasterBlocks())
+    return;
   const ServerboundSetCommandBlockPacket packet =
       readServerboundSetCommandBlockPacket(in);
-  // ServerGamePacketListenerImpl.handleSetCommandBlock: canUseGameMasterBlocks().
-  if (options_.commandPermissionLevel < 2)
-    return;
-  if (!world_ || phase_ != Phase::Play || !world_->isLoaded(packet.pos))
+  if (!world_ || !world_->isLoaded(packet.pos))
     return;
   auto be = commandBlockEntityAt(*world_, packet.pos);
   if (!be)

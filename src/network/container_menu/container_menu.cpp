@@ -384,21 +384,30 @@ void Session::closeOpenContainer(bool sendPacket) {
   }
   openContainer_.reset();
   bundleSelectedItems_.clear();
+  const bool keepInv = world_->rules.keepInventory;
   auto returnOrDrop = [&](ItemStack &s) {
     if (s.empty())
       return;
-    if (!playerEntity_ || !playerEntity_->isAlive()) {
-      if (world_->isChunkLoaded(chunkCoord(position_.x),
+    if (!playerEntity_ || (!playerEntity_->isAlive() && !keepInv)) {
+      if (!EnchantmentHelper::shouldVanishOnDeath(s) &&
+          world_->isChunkLoaded(chunkCoord(position_.x),
                                 chunkCoord(position_.z))) {
-        world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(s));
+        if (playerEntity_)
+          playerEntity_->drop(*world_, s, true, false);
+        else
+          world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(s));
       }
+      s = {};
     } else {
       returnItemToInventory(std::move(s));
+      s = {};
     }
   };
   if (wasEnchantmentMenu) {
     for (ItemStack &s : returnedEnchantSlots) {
-      if (!s.empty())
+      if (playerEntity_)
+        returnOrDrop(s);
+      else if (!s.empty())
         returnItemToInventory(std::move(s));
     }
   }
@@ -417,7 +426,10 @@ void Session::closeOpenContainer(bool sendPacket) {
   if (wasBeaconMenu)
     returnOrDrop(returnedBeaconPayment);
   if (!carriedItem_.empty()) {
-    returnItemToInventory(std::move(carriedItem_));
+    if (playerEntity_)
+      returnOrDrop(carriedItem_);
+    else
+      returnItemToInventory(std::move(carriedItem_));
     carriedItem_ = {};
   }
   if (wasStationKind == StationMenuKind::None && !wasEnchantmentMenu &&
@@ -555,6 +567,64 @@ void Session::containerClose(Reader &in) {
     bundleSelectedItems_.clear();
     closePlayerInventoryMenu();
   }
+}
+
+int Session::activeMenuSlotCount() const noexcept {
+  if (!openContainer_)
+    return 46;
+  if (openContainer_->stationKind == StationMenuKind::Crafter)
+    return 46;
+  int externalCount = 0;
+  if (openContainer_->isEnchantmentMenu)
+    externalCount = 2;
+  else if (openContainer_->isMerchantMenu)
+    externalCount = 3;
+  else if (openContainer_->isCraftingMenu)
+    externalCount = 10;
+  else if (openContainer_->isBeaconMenu)
+    externalCount = 1;
+  else
+    externalCount = openContainer_->slotCount;
+  return externalCount + 36;
+}
+
+ItemStack Session::activeMenuSlotItem(int slotId) const {
+  const int totalSlots = activeMenuSlotCount();
+  if (slotId < 0 || slotId >= totalSlots)
+    return {};
+  MenuClickContext ctx;
+  ctx.isPlayerInv = !openContainer_;
+  if (!ctx.isPlayerInv) {
+    ctx.stationKind = openContainer_->stationKind;
+    ctx.isEnchantmentMenu = openContainer_->isEnchantmentMenu;
+    ctx.isMerchantMenu = openContainer_->isMerchantMenu;
+    ctx.isCraftingMenu = openContainer_->isCraftingMenu;
+    ctx.isBeaconMenu = openContainer_->isBeaconMenu;
+    if (ctx.isEnchantmentMenu)
+      ctx.externalCount = 2;
+    else if (ctx.isMerchantMenu)
+      ctx.externalCount = 3;
+    else if (ctx.isCraftingMenu)
+      ctx.externalCount = 10;
+    else if (ctx.isBeaconMenu)
+      ctx.externalCount = 1;
+    else
+      ctx.externalCount = openContainer_->slotCount;
+    const bool needsView =
+        (!ctx.isEnchantmentMenu && !ctx.isMerchantMenu && !ctx.isCraftingMenu &&
+         !ctx.isBeaconMenu && !isTransientStationMenu(ctx.stationKind)) &&
+        (slotId < ctx.externalCount ||
+         (ctx.stationKind == StationMenuKind::Crafter && slotId == 45));
+    if (needsView) {
+      if (!world_)
+        return {};
+      ctx.view = resolveContainerView(*world_, openContainer_->pos, false);
+      if (!ctx.view.valid() || ctx.view.size() != ctx.externalCount)
+        return {};
+    }
+  }
+  ctx.totalSlots = totalSlots;
+  return getMenuSlot(ctx, slotId);
 }
 
 ItemStack Session::getMenuSlot(const MenuClickContext &ctx, int menuSlot) const {
@@ -872,8 +942,29 @@ void Session::handleMenuPickupClick(MenuClickContext &ctx, int slotNum,
     ItemStack slotBefore = slotStack;
     if (bundleHandleSlotClick(carriedItem_, slotStack, buttonNum == 1,
                               selectedIdx)) {
-      if (slotBefore.empty() && !slotStack.empty() &&
-          !canPlaceInMenuSlot(ctx, slotNum, slotStack)) {
+      if (slotBefore.empty() && !slotStack.empty()) {
+        if (!canPlaceInMenuSlot(ctx, slotNum, slotStack)) {
+          carriedItem_ = std::move(carriedBefore);
+          return;
+        }
+        const int maxS = menuSlotMaxStack(ctx, slotNum, slotStack);
+        if (maxS <= 0) {
+          carriedItem_ = std::move(carriedBefore);
+          return;
+        }
+        if (slotStack.count > maxS) {
+          ItemStack excess = slotStack;
+          excess.count -= maxS;
+          (void)bundleTryInsert(carriedItem_, excess);
+          if (!excess.empty()) {
+            carriedItem_ = std::move(carriedBefore);
+            return;
+          }
+          slotStack.count = maxS;
+        }
+      } else if (!slotBefore.empty() && !slotStack.empty() &&
+                 isBundleItem(slotBefore) && !carriedBefore.empty() &&
+                 !canPlaceInMenuSlot(ctx, slotNum, slotStack)) {
         carriedItem_ = std::move(carriedBefore);
         return;
       }

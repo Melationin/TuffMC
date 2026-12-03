@@ -20,9 +20,13 @@ void Session::acknowledge(int sequence) {
 }
 
 void Session::creativeSlot(Reader &in) {
+  const bool creativeMode =
+      playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+  if (!creativeMode)
+    return;
   const int slot = in.i16(), count = in.varInt();
   ItemStack item;
-  if (count < 0 || count > 64)
+  if (count < 0 || count > 99)
     throw ProtocolError("invalid stack count");
   if (count > 0) {
     item = itemStack(data_.registry.itemName(in.varInt()), count);
@@ -44,10 +48,6 @@ void Session::creativeSlot(Reader &in) {
   }
   if (!in.empty())
     throw ProtocolError("trailing creative slot data");
-  const bool creativeMode =
-      playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
-  if (!creativeMode)
-    return;
   if (slot >= 5 && slot <= 8)
     setSlot(39 - (slot - 5), item);
   else if (slot >= 36 && slot <= 44)

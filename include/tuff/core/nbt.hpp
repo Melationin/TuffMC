@@ -667,6 +667,10 @@ struct RootTag {
   Tag value;
 };
 
+// 网络与持久化 NBT 默认复杂度限制（对齐原版 NbtAccounter(2097152L, 512)）。
+inline constexpr int kMaxDepth = 512;
+inline constexpr std::size_t kDefaultNetworkQuotaBytes = 2 * 1024 * 1024;
+
 // 从完整字节流解析带根名称的 NBT 复合文档，并校验无尾部残留字节。
 RootTag parseRoot(std::span<const uint8_t> data);
 // parseRoot 的便捷封装：直接提取根复合标签的值，适用于不关心根名称的场景。
@@ -675,6 +679,16 @@ Tag parse(std::span<const uint8_t> data);
 std::vector<uint8_t> writeRoot(const RootTag &root);
 // 将网络格式无名根标签（TAG_Compound 0x0A + 条目 + 0x00，或 TAG_End 0x00）序列化为字节流。
 std::vector<uint8_t> writeNetwork(const Tag &tag);
+// 读取网络格式无名根 NBT（支持任意 Tag 类型 0..12，对应 NbtIo.readAnyTag + NbtAccounter）：
+// 使用 2 字节大端 uint16 字符串长度、深度上限 <= maxDepth（默认 512）及字节配额 maxBytes（默认 2 MiB）；
+// 当 consumed 非空时从 data 起点读取单个完整标签并将已消费字节数写入 *consumed，
+// 为空时校验无尾部残留字节。
+Tag readNetworkAny(std::span<const uint8_t> data,
+                   std::size_t *consumed = nullptr,
+                   std::size_t maxBytes = kDefaultNetworkQuotaBytes,
+                   int maxDepth = kMaxDepth);
+// 将任意 NBT 标签（0..12）按网络格式无名根（type + payload）序列化为字节流。
+std::vector<uint8_t> writeNetworkAny(const Tag &tag);
 // 解压 zlib/gzip 流；limit 用于限制最大输出字节数以防止恶意或损坏数据耗尽内存。
 std::vector<uint8_t> decompress(std::span<const uint8_t> data, int window_bits,
                                 size_t limit = 128 * 1024 * 1024);

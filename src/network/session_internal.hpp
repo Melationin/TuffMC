@@ -12,6 +12,7 @@
 #include "tuff/world/chunk/storage.hpp"
 #include <algorithm>
 #include <bit>
+#include <limits>
 #include <cmath>
 #include <deque>
 #include <fstream>
@@ -81,11 +82,17 @@ inline std::vector<std::string> fields(const std::string &line) {
     out.push_back(s);
   return out;
 }
+inline void writeNbtUtf8String(Writer &out, std::string_view value) {
+  if (value.size() > std::numeric_limits<std::uint16_t>::max())
+    throw ProtocolError("NBT string too long");
+  out.i16(static_cast<std::int16_t>(static_cast<std::uint16_t>(value.size())));
+  out.raw({reinterpret_cast<const std::uint8_t *>(value.data()), value.size()});
+}
+
 // 直接写入网络格式的匿名 TAG_String 文本组件。
 inline void nbtText(Writer &out, const std::string &text) {
   out.u8(8);
-  out.i16(static_cast<std::int16_t>(text.size()));
-  out.raw({reinterpret_cast<const std::uint8_t *>(text.data()), text.size()});
+  writeNbtUtf8String(out, text);
 }
 // 对应原版 Component.translatable(key, args) 的网络 NBT 编码：构造包含 "translate"
 // 以及（参数非空时的）"with" 字符串标签列表的复合标签；客户端依据自身语言文件解析翻译键，
@@ -93,8 +100,7 @@ inline void nbtText(Writer &out, const std::string &text) {
 inline void nbtTranslate(Writer &out, const std::string &key,
                   const std::vector<std::string> &args) {
   const auto string_tag = [&](std::string_view value) {
-    out.i16(static_cast<std::int16_t>(value.size()));
-    out.raw({reinterpret_cast<const std::uint8_t *>(value.data()), value.size()});
+    writeNbtUtf8String(out, value);
   };
   const auto named = [&](std::uint8_t tag, std::string_view name) {
     out.u8(tag);

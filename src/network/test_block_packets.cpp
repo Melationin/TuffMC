@@ -4,6 +4,7 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/level/world.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -13,164 +14,29 @@
 namespace tuff::net {
 namespace {
 
-// --- 无名根网络 NBT（FriendlyByteBuf.writeNbt / readNbt）--------------------
-// 26.1 的 writeAnyTag 只写 tag id + payload，不写根名称；复合标签内部仍带名称。
-void writeNbtPayload(Writer &out, const nbt::Tag &tag);
+constexpr int kMaxTestInstanceAxis = 48;
 
-void writeNbtPayload(Writer &out, const nbt::Tag &tag) {
-  switch (tag.type()) {
-  case 0:
-    break;
-  case 1:
-    out.u8(static_cast<std::uint8_t>(
-        static_cast<std::int8_t>(tag.asNumber())));
-    break;
-  case 2:
-    out.i16(static_cast<std::int16_t>(tag.asNumber()));
-    break;
-  case 3:
-    out.i32(static_cast<std::int32_t>(tag.asNumber()));
-    break;
-  case 4:
-    out.i64(static_cast<std::int64_t>(tag.asNumber()));
-    break;
-  case 5:
-    out.f32(static_cast<float>(tag.asReal()));
-    break;
-  case 6:
-    out.f64(tag.asReal());
-    break;
-  case 7: {
-    const auto &bytes = tag.asBytes();
-    out.i32(static_cast<std::int32_t>(bytes.size()));
-    for (const std::int8_t b : bytes)
-      out.u8(static_cast<std::uint8_t>(b));
-    break;
-  }
-  case 8:
-    out.string(tag.asStringView());
-    break;
-  case 9: {
-    const auto &list = tag.asList();
-    out.u8(tag.listElementType());
-    out.i32(static_cast<std::int32_t>(list.size()));
-    for (const nbt::Tag &entry : list)
-      writeNbtPayload(out, entry);
-    break;
-  }
-  case 10:
-    for (const auto &[key, value] : tag.asCompound()) {
-      out.u8(value.type());
-      out.string(key);
-      writeNbtPayload(out, value);
-    }
-    out.u8(0);
-    break;
-  case 11: {
-    const auto &ints = tag.asInts();
-    out.i32(static_cast<std::int32_t>(ints.size()));
-    for (const std::int32_t v : ints)
-      out.i32(v);
-    break;
-  }
-  case 12: {
-    const auto &longs = tag.asLongs();
-    out.i32(static_cast<std::int32_t>(longs.size()));
-    for (const std::int64_t v : longs)
-      out.i64(v);
-    break;
-  }
-  default:
-    throw ProtocolError("unsupported NBT tag type in test block packet");
-  }
-}
-
+// --- 无名根网络 NBT（NbtIo.writeAnyTag / NbtIo.readAnyTag）--------------------
+// 统一走 `tuff::nbt::{writeNetworkAny,readNetworkAny}`：使用 2 字节大端 uint16
+// 字符串长度、深度上限 <= 512、2 MiB 字节配额并拒绝空元素列表。
 void writeRawNbt(Writer &out, const nbt::Tag &tag) {
-  out.u8(tag.type());
-  if (!tag.isEnd())
-    writeNbtPayload(out, tag);
-}
-
-nbt::Tag readNbtPayload(Reader &in, std::uint8_t type);
-
-nbt::Tag readNbtPayload(Reader &in, std::uint8_t type) {
-  switch (type) {
-  case 0:
-    return nbt::Tag{};
-  case 1:
-    return nbt::Tag::makeByte(static_cast<std::int8_t>(in.u8()));
-  case 2:
-    return nbt::Tag::makeShort(in.i16());
-  case 3:
-    return nbt::Tag::makeInt(in.i32());
-  case 4:
-    return nbt::Tag::makeLong(in.i64());
-  case 5:
-    return nbt::Tag::makeFloat(in.f32());
-  case 6:
-    return nbt::Tag::makeDouble(in.f64());
-  case 7: {
-    const std::int32_t size = in.i32();
-    if (size < 0 || static_cast<std::size_t>(size) > in.remaining())
-      throw ProtocolError("invalid NBT byte array length");
-    std::vector<std::int8_t> bytes;
-    bytes.reserve(static_cast<std::size_t>(size));
-    for (std::int32_t i = 0; i < size; ++i)
-      bytes.push_back(static_cast<std::int8_t>(in.u8()));
-    return nbt::Tag::makeByteArray(std::move(bytes));
-  }
-  case 8:
-    return nbt::Tag::makeString(in.string());
-  case 9: {
-    const std::uint8_t elementType = in.u8();
-    const std::int32_t size = in.i32();
-    if (size < 0 || static_cast<std::size_t>(size) > in.remaining())
-      throw ProtocolError("invalid NBT list length");
-    std::vector<nbt::Tag> list;
-    list.reserve(static_cast<std::size_t>(size));
-    for (std::int32_t i = 0; i < size; ++i)
-      list.push_back(readNbtPayload(in, elementType));
-    return nbt::Tag::makeList(elementType, std::move(list));
-  }
-  case 10: {
-    nbt::Tag compound = nbt::Tag::makeCompound();
-    for (;;) {
-      const std::uint8_t entryType = in.u8();
-      if (entryType == 0)
-        break;
-      const std::string key = in.string(65535 * 3);
-      compound.put(key, readNbtPayload(in, entryType));
-    }
-    return compound;
-  }
-  case 11: {
-    const std::int32_t size = in.i32();
-    if (size < 0 || static_cast<std::size_t>(size) * 4 > in.remaining())
-      throw ProtocolError("invalid NBT int array length");
-    std::vector<std::int32_t> ints;
-    ints.reserve(static_cast<std::size_t>(size));
-    for (std::int32_t i = 0; i < size; ++i)
-      ints.push_back(in.i32());
-    return nbt::Tag::makeIntArray(std::move(ints));
-  }
-  case 12: {
-    const std::int32_t size = in.i32();
-    if (size < 0 || static_cast<std::size_t>(size) * 8 > in.remaining())
-      throw ProtocolError("invalid NBT long array length");
-    std::vector<std::int64_t> longs;
-    longs.reserve(static_cast<std::size_t>(size));
-    for (std::int32_t i = 0; i < size; ++i)
-      longs.push_back(in.i64());
-    return nbt::Tag::makeLongArray(std::move(longs));
-  }
-  default:
-    throw ProtocolError("unsupported NBT tag type in test block packet");
+  try {
+    const std::vector<std::uint8_t> encoded = nbt::writeNetworkAny(tag);
+    out.raw(encoded);
+  } catch (const nbt::Error &e) {
+    throw ProtocolError(e.what());
   }
 }
 
 nbt::Tag readRawNbt(Reader &in) {
-  const std::uint8_t type = in.u8();
-  return readNbtPayload(in, type);
+  std::size_t consumed = 0;
+  try {
+    nbt::Tag tag = nbt::readNetworkAny(in.data.subspan(in.pos), &consumed);
+    in.pos += consumed;
+    return tag;
+  } catch (const nbt::Error &e) {
+    throw ProtocolError(e.what());
+  }
 }
 
 // 对应 `ByteBufCodecs.idMapper(..., ByIdMap.OutOfBoundsStrategy.ZERO)`：
@@ -205,7 +71,12 @@ TestInstanceBlockDataPacket readTestInstanceData(Reader &in) {
   TestInstanceBlockDataPacket data;
   if (in.bool_())
     data.test = in.string();
-  data.size = {in.varInt(), in.varInt(), in.varInt()};
+  const int sx = in.varInt();
+  const int sy = in.varInt();
+  const int sz = in.varInt();
+  data.size = {std::clamp(sx, 0, kMaxTestInstanceAxis),
+               std::clamp(sy, 0, kMaxTestInstanceAxis),
+               std::clamp(sz, 0, kMaxTestInstanceAxis)};
   data.rotation = static_cast<StructureRotation>(readRotation(in));
   data.ignoreEntities = in.bool_();
   data.status = static_cast<TestInstanceStatus>(readStatus(in));
@@ -291,12 +162,12 @@ readClientboundTestInstanceBlockStatus(Reader &in) {
 // Session handlers
 // ---------------------------------------------------------------------------
 void Session::handleSetTestBlockPacket(Reader &in) {
+  // ServerGamePacketListenerImpl.handleSetTestBlock: canUseGameMasterBlocks().
+  if (!canUseGameMasterBlocks())
+    return;
   const ServerboundSetTestBlockPacket packet =
       readServerboundSetTestBlockPacket(in);
-  // ServerGamePacketListenerImpl.handleSetTestBlock: canUseGameMasterBlocks().
-  if (options_.commandPermissionLevel < 2)
-    return;
-  if (!world_ || phase_ != Phase::Play || !world_->isLoaded(packet.pos))
+  if (!world_ || !world_->isLoaded(packet.pos))
     return;
   if (!testBlockEntityAt(*world_, packet.pos))
     return;
@@ -315,11 +186,12 @@ void Session::handleSetTestBlockPacket(Reader &in) {
 }
 
 void Session::handleTestInstanceBlockActionPacket(Reader &in) {
+  // 先校验权限，避免无权玩家触发 NBT 解码与结构缓冲分配。
+  if (!canUseGameMasterBlocks())
+    return;
   const ServerboundTestInstanceBlockActionPacket packet =
       readServerboundTestInstanceBlockActionPacket(in);
-  if (options_.commandPermissionLevel < 2)
-    return;
-  if (!world_ || phase_ != Phase::Play || !world_->isLoaded(packet.pos))
+  if (!world_ || !world_->isLoaded(packet.pos))
     return;
   auto be = testInstanceBlockEntityAt(*world_, packet.pos);
   if (!be)

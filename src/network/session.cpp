@@ -4,6 +4,7 @@
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/vehicle/boat.hpp"
+#include "tuff/world/item/bundle.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item_special_use.hpp"
 #include "tuff/world/item/item_use.hpp"
@@ -390,14 +391,20 @@ void Session::assertWorldThread(const char *context) const noexcept {
   }
 }
 
+bool Session::canUseGameMasterBlocks() const noexcept {
+  if (phase_ != Phase::Play || options_.commandPermissionLevel < 2)
+    return false;
+  return playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+}
+
 void Session::detachFromWorld() {
   assertWorldThread("Session::detachFromWorld");
   if (worldDetached_ || detachingFromWorld_)
     return;
   detachingFromWorld_ = true;
   clearBlockDestructionProgress();
-  detachPlayerEntity();
   closeOpenContainer(false);
+  detachPlayerEntity();
   for (auto &[_, token] : chunkGenerations_) {
     if (token)
       token->store(false, std::memory_order_release);
@@ -1901,7 +1908,10 @@ void Session::play(int id, Reader &in) {
     const int selectedItemIndex = in.varInt();
     if (!in.empty() || (selectedItemIndex < 0 && selectedItemIndex != -1))
       throw ProtocolError("invalid bundle_item_selected");
-    if (selectedItemIndex < 0)
+    if (slotId < 0 || slotId >= activeMenuSlotCount())
+      return;
+    const ItemStack targetSlot = activeMenuSlotItem(slotId);
+    if (selectedItemIndex < 0 || !isBundleItem(targetSlot))
       bundleSelectedItems_.erase(slotId);
     else
       bundleSelectedItems_[slotId] = selectedItemIndex;
@@ -2350,28 +2360,35 @@ void Session::handlePlayerDied(const DamageSource &) {
     return;
   cancelActiveUse();
   if (openContainer_) {
-    auto dropTransientSlot = [&](ItemStack &ts) {
-      if (!ts.empty() && !world_->rules.keepInventory &&
-          !EnchantmentHelper::shouldVanishOnDeath(ts)) {
-        playerEntity_->drop(*world_, ts, true, false);
-      }
-      ts = {};
-    };
-    for (ItemStack &ts : openContainer_->transientSlots)
-      dropTransientSlot(ts);
-    for (std::size_t i = 1; i < openContainer_->craftingSlots.size(); ++i)
-      dropTransientSlot(openContainer_->craftingSlots[i]);
-    for (std::size_t i = 0; i < 2; ++i)
-      dropTransientSlot(openContainer_->merchantSlots[i]);
-    if (openContainer_->stationKind == StationMenuKind::Anvil ||
-        openContainer_->stationKind == StationMenuKind::Grindstone) {
+    if (!world_->rules.keepInventory) {
+      auto dropTransientSlot = [&](ItemStack &ts) {
+        if (!ts.empty() && !EnchantmentHelper::shouldVanishOnDeath(ts)) {
+          playerEntity_->drop(*world_, ts, true, false);
+        }
+        ts = {};
+      };
+      for (ItemStack &ts : openContainer_->transientSlots)
+        dropTransientSlot(ts);
+      for (std::size_t i = 1; i < openContainer_->craftingSlots.size(); ++i)
+        dropTransientSlot(openContainer_->craftingSlots[i]);
       for (std::size_t i = 0; i < 2; ++i)
-        dropTransientSlot(openContainer_->stationSlots[i]);
-    } else if (openContainer_->stationKind == StationMenuKind::Stonecutter) {
-      dropTransientSlot(openContainer_->stationSlots[0]);
-    } else if (openContainer_->stationKind == StationMenuKind::Smithing) {
-      for (std::size_t i = 0; i < 3; ++i)
-        dropTransientSlot(openContainer_->stationSlots[i]);
+        dropTransientSlot(openContainer_->merchantSlots[i]);
+      if (openContainer_->isBeaconMenu) {
+        dropTransientSlot(openContainer_->stationSlots[0]);
+      } else if (openContainer_->stationKind == StationMenuKind::Anvil ||
+                 openContainer_->stationKind == StationMenuKind::Grindstone ||
+                 openContainer_->stationKind == StationMenuKind::Cartography) {
+        for (std::size_t i = 0; i < 2; ++i)
+          dropTransientSlot(openContainer_->stationSlots[i]);
+      } else if (openContainer_->stationKind == StationMenuKind::Stonecutter) {
+        dropTransientSlot(openContainer_->stationSlots[0]);
+      } else if (openContainer_->stationKind == StationMenuKind::Smithing ||
+                 openContainer_->stationKind == StationMenuKind::Loom) {
+        for (std::size_t i = 0; i < 3; ++i)
+          dropTransientSlot(openContainer_->stationSlots[i]);
+      }
+      if (!carriedItem_.empty())
+        dropTransientSlot(carriedItem_);
     }
     closeOpenContainer(true);
   }

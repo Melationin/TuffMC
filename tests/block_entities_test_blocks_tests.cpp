@@ -468,7 +468,8 @@ void testPacketWire() {
           "action header roundtrip");
   require(decodedAction.data.test && *decodedAction.data.test == "test:demo",
           "action test id");
-  require(decodedAction.data.size == Pos{-4, 5, 6}, "action size");
+  require(decodedAction.data.size == Pos{0, 5, 6},
+          "action size clamped to [0, 48]");
   require(decodedAction.data.rotation == StructureRotation::Counterclockwise90,
           "action rotation");
   require(decodedAction.data.ignoreEntities, "action ignoreEntities");

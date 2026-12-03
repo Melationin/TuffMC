@@ -13,120 +13,24 @@ namespace tuff::net {
 namespace {
 
 void writeWireTextComponent(Writer &out, const std::string &text) {
+  if (text.size() > std::numeric_limits<std::uint16_t>::max())
+    throw ProtocolError("NBT string too long");
   out.u8(8);
-  out.i16(static_cast<std::int16_t>(text.size()));
+  out.i16(static_cast<std::int16_t>(static_cast<std::uint16_t>(text.size())));
   out.raw({reinterpret_cast<const std::uint8_t *>(text.data()), text.size()});
 }
 
-bool readNetworkNbtPayload(Reader &cr, std::uint8_t tagType, nbt::Tag &out,
-                           int depth) {
-  if (depth > 32)
-    return false;
-  switch (tagType) {
-  case 0:
-    out = nbt::Tag::makeEnd();
-    return true;
-  case 1:
-    out = nbt::Tag::makeByte(static_cast<std::int8_t>(cr.u8()));
-    return true;
-  case 2:
-    out = nbt::Tag::makeShort(cr.i16());
-    return true;
-  case 3:
-    out = nbt::Tag::makeInt(cr.i32());
-    return true;
-  case 4:
-    out = nbt::Tag::makeLong(cr.i64());
-    return true;
-  case 5:
-    out = nbt::Tag::makeFloat(cr.f32());
-    return true;
-  case 6:
-    out = nbt::Tag::makeDouble(cr.f64());
-    return true;
-  case 7: {
-    const std::int32_t n = cr.i32();
-    if (n < 0 || static_cast<std::size_t>(n) > cr.remaining())
-      return false;
-    const auto bytes = cr.raw(static_cast<std::size_t>(n));
-    std::vector<std::int8_t> vec;
-    vec.assign(bytes.begin(), bytes.end());
-    out = nbt::Tag::makeByteArray(std::move(vec));
-    return true;
-  }
-  case 8: {
-    const std::uint16_t len = static_cast<std::uint16_t>(cr.i16());
-    const auto strBytes = cr.raw(len);
-    out = nbt::Tag::makeString(std::string_view(
-        reinterpret_cast<const char *>(strBytes.data()), strBytes.size()));
-    return true;
-  }
-  case 9: {
-    const std::uint8_t elemType = cr.u8();
-    const std::int32_t n = cr.i32();
-    if (n < 0 || elemType > 12 || (elemType == 0 && n > 0))
-      return false;
-    std::vector<nbt::Tag> elems;
-    elems.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) {
-      nbt::Tag elem;
-      if (!readNetworkNbtPayload(cr, elemType, elem, depth + 1))
-        return false;
-      elems.push_back(std::move(elem));
-    }
-    out = nbt::Tag::makeList(elemType, std::move(elems));
-    return true;
-  }
-  case 10: {
-    out = nbt::Tag::makeCompound();
-    for (;;) {
-      const std::uint8_t entryType = cr.u8();
-      if (entryType == 0)
-        return true;
-      if (entryType > 12)
-        return false;
-      const std::uint16_t keyLen = static_cast<std::uint16_t>(cr.i16());
-      const auto keyBytes = cr.raw(keyLen);
-      std::string key(reinterpret_cast<const char *>(keyBytes.data()),
-                      keyBytes.size());
-      nbt::Tag val;
-      if (!readNetworkNbtPayload(cr, entryType, val, depth + 1))
-        return false;
-      out.put(std::move(key), std::move(val));
-    }
-  }
-  case 11: {
-    const std::int32_t n = cr.i32();
-    if (n < 0 || static_cast<std::size_t>(n) > cr.remaining() / 4)
-      return false;
-    std::vector<std::int32_t> ints;
-    ints.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i)
-      ints.push_back(cr.i32());
-    out = nbt::Tag::makeIntArray(std::move(ints));
-    return true;
-  }
-  case 12: {
-    const std::int32_t n = cr.i32();
-    if (n < 0 || static_cast<std::size_t>(n) > cr.remaining() / 8)
-      return false;
-    std::vector<std::int64_t> longs;
-    longs.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i)
-      longs.push_back(cr.i64());
-    out = nbt::Tag::makeLongArray(std::move(longs));
-    return true;
-  }
-  default:
-    return false;
-  }
-}
-
 bool readTextComponentString(Reader &cr, std::string &out) {
-  const std::uint8_t tagType = cr.u8();
+  std::size_t consumed = 0;
   nbt::Tag tag;
-  if (!readNetworkNbtPayload(cr, tagType, tag, 0))
+  try {
+    tag = nbt::readNetworkAny(cr.data.subspan(cr.pos), &consumed);
+  } catch (const nbt::Error &) {
     return false;
+  } catch (const std::bad_alloc &) {
+    return false;
+  }
+  cr.pos += consumed;
   if (tag.isString()) {
     out = tag.asString();
     return true;
@@ -1220,6 +1124,8 @@ ItemStack readItemStack(Reader &in, const Registry &registry) {
   const int count = in.varInt();
   if (count <= 0)
     return ItemStack{};
+  if (count > 99)
+    throw ProtocolError("invalid item stack count");
   const int itemId = in.varInt();
   ItemStack item = itemStack(registry.itemName(itemId), count);
   ItemComponentData compData;
@@ -1239,6 +1145,12 @@ StreamCodec<ItemStack>::read(Reader &in, const Registry &registry) {
   } catch (const ProtocolError &e) {
     return codec::CodecResult<ItemStack>::fail(codec::CodecErrorCode::Corrupt,
                                                e.what());
+  } catch (const nbt::Error &e) {
+    return codec::CodecResult<ItemStack>::fail(codec::CodecErrorCode::Corrupt,
+                                               e.what());
+  } catch (const std::bad_alloc &) {
+    return codec::CodecResult<ItemStack>::fail(
+        codec::CodecErrorCode::Corrupt, "out of memory decoding item stack");
   }
 }
 
@@ -1575,7 +1487,7 @@ std::int32_t hashItemStackTemplate(const Registry &registry,
 }
 
 std::optional<std::int32_t> hashNbtTag(const nbt::Tag &tag, int depth = 0) {
-  if (depth > 32)
+  if (depth > nbt::kMaxDepth)
     return std::nullopt;
   switch (tag.type()) {
   case 0: // End

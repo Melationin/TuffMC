@@ -49,6 +49,7 @@
 #include <sstream>
 #include <string_view>
 #include <utility>
+#include <vector>
 #include "tuff/world/level/world_observers.hpp"
 
 using namespace tuff;
@@ -58,14 +59,46 @@ volatile std::sig_atomic_t stopRequested = 0;
 void stop(int) { stopRequested = 1; }
 
 // 命令方块执行器（对应 ServerLevel.getServer().getCommands()）。
-// World 只持有裸函数指针，调度器/上下文在主循环启动前注入一次。
-const command::Dispatcher *gCommandBlockDispatcher = nullptr;
-command::Context *gCommandBlockContext = nullptr;
+// World 只持有无状态函数指针，绑定寿命严格由 ScopedCommandBlockBinding 与
+// NetworkTeardownGuard 共同托管，避免悬空全局裸指针。
+struct CommandBlockRuntimeBinding {
+  const command::Dispatcher *dispatcher = nullptr;
+  command::Context *context = nullptr;
+};
+
+CommandBlockRuntimeBinding &commandBlockBindingStorage() noexcept {
+  thread_local CommandBlockRuntimeBinding binding;
+  return binding;
+}
+
+class ScopedCommandBlockBinding {
+public:
+  ScopedCommandBlockBinding(const command::Dispatcher &dispatcher,
+                            command::Context &context) noexcept
+      : previous_(commandBlockBindingStorage()) {
+    commandBlockBindingStorage() = {&dispatcher, &context};
+  }
+  ~ScopedCommandBlockBinding() { clear(); }
+  ScopedCommandBlockBinding(const ScopedCommandBlockBinding &) = delete;
+  ScopedCommandBlockBinding &
+  operator=(const ScopedCommandBlockBinding &) = delete;
+  void clear() noexcept {
+    if (active_) {
+      commandBlockBindingStorage() = previous_;
+      active_ = false;
+    }
+  }
+
+private:
+  CommandBlockRuntimeBinding previous_;
+  bool active_ = true;
+};
 
 bool executeCommandBlockCommand(World &world, Vec3 position, float yaw,
                                 std::string_view line, int permissionLevel,
                                 CommandBlockExecution &out) {
-  if (!gCommandBlockDispatcher || !gCommandBlockContext)
+  const auto binding = commandBlockBindingStorage();
+  if (!binding.dispatcher || !binding.context)
     return false;
   command::Source source;
   source.permissionLevel = permissionLevel;
@@ -74,13 +107,13 @@ bool executeCommandBlockCommand(World &world, Vec3 position, float yaw,
   source.position = position;
   source.yaw = yaw;
   source.pitch = 0.0f;
-  command::Context context = *gCommandBlockContext;
+  command::Context context = *binding.context;
   context.world = &world;
   // BaseCommandBlock.performCommand 走 performPrefixedCommand，允许命令文本带
   // 前导斜杠；Dispatcher 只接受不带斜杠的行。
   const std::string_view body =
       !line.empty() && line.front() == '/' ? line.substr(1) : line;
-  const int result = gCommandBlockDispatcher->run(body, source, context);
+  const int result = binding.dispatcher->run(body, source, context);
   if (result < 0)
     return false;
   out.successCount = result;
@@ -534,30 +567,44 @@ private:
             break;
         }
       }
-      fd_set writes;
-      FD_ZERO(&writes);
-      SocketHandle largest = invalidSocket;
-      bool waiting = false;
+      std::vector<pollfd> pollFds;
+      std::vector<std::shared_ptr<ConnectionTransport>> pollTransports;
+      pollFds.reserve(active.size());
+      pollTransports.reserve(active.size());
       for (const auto &transport : active) {
-        if (transport->dead.load() || transport->sent == transport->pending.size()) continue;
-        FD_SET(transport->socket.get(), &writes);
-        largest = largest == invalidSocket ? transport->socket.get()
-                  : std::max(largest, transport->socket.get());
-        waiting = true;
+        if (transport->dead.load() || transport->sent == transport->pending.size())
+          continue;
+        pollfd pfd{};
+        pfd.fd = transport->socket.get();
+        pfd.events = POLLOUT;
+        pollFds.push_back(pfd);
+        pollTransports.push_back(transport);
       }
-      if (waiting) {
-        timeval timeout{};
-        timeout.tv_usec = 2000;
-        (void)select(static_cast<int>(largest + 1), nullptr, &writes, nullptr, &timeout);
+      if (!pollFds.empty()) {
+#ifdef _WIN32
+        (void)WSAPoll(pollFds.data(), static_cast<ULONG>(pollFds.size()), 2);
+#else
+        (void)::poll(pollFds.data(), static_cast<nfds_t>(pollFds.size()), 2);
+#endif
       }
-      for (auto &transport : active) {
-        if (transport->dead.load() || transport->sent == transport->pending.size() ||
-            !FD_ISSET(transport->socket.get(), &writes)) continue;
-        const int count = static_cast<int>(::send(transport->socket.get(),
-            reinterpret_cast<const char *>(transport->pending.data() + transport->sent),
+      for (std::size_t i = 0; i < pollFds.size(); ++i) {
+        const short revents = pollFds[i].revents;
+        auto &transport = pollTransports[i];
+        if ((revents & POLLNVAL) != 0) {
+          transport->dead.store(true, std::memory_order_release);
+          continue;
+        }
+        if ((revents & (POLLOUT | POLLERR | POLLHUP)) == 0)
+          continue;
+        const int count = static_cast<int>(::send(
+            transport->socket.get(),
+            reinterpret_cast<const char *>(transport->pending.data() +
+                                           transport->sent),
             static_cast<int>(transport->pending.size() - transport->sent), 0));
-        if (count > 0) transport->sent += static_cast<std::size_t>(count);
-        else if (!wouldBlock()) transport->dead.store(true, std::memory_order_release);
+        if (count > 0)
+          transport->sent += static_cast<std::size_t>(count);
+        else if (!wouldBlock())
+          transport->dead.store(true, std::memory_order_release);
       }
       std::erase_if(active, [](const auto &transport) {
         if (transport->dead.load()) {
@@ -661,13 +708,18 @@ public:
   void detach() noexcept {
     if (worldSet_) {
       worldSet_->setPlayerPortalTransferHandler({});
+      worldSet_->setWorldClockChangedHandler({});
       worldSet_ = nullptr;
     }
+    commandBlockBindingStorage() = {};
     for (World *world : worlds_) {
+      world->commandBlockExecutor = nullptr;
+      world->observers().functionExecutor = {};
       world->observers().lightPublicationObserver = {};
       world->observers().lightChunkLifecycleObserver = {};
       world->observers().blockUpdateObserver = {};
       world->observers().blockEventObserver = {};
+      world->observers().blockEntitySyncObserver = {};
       world->observers().blockUpdatesBroadcastObserver = {};
       world->observers().entityTrackingBroadcastObserver = {};
       world->observers().entityAddedObserver = {};
@@ -684,8 +736,11 @@ public:
       world->observers().soundObserver = {};
       world->observers().soundEntityObserver = {};
       world->observers().particleObserver = {};
+      world->observers().titleObserver = {};
+      world->observers().systemChatObserver = {};
       world->observers().fallingBlockLandObserver = {};
       world->observers().weatherEventObserver = {};
+      world->observers().nightSkippedObserver = {};
     }
     for (WorldChunkManager *manager : managers_) {
       manager->managedChunkInstalled = {};
@@ -1988,8 +2043,26 @@ int runServer(int argc, char **argv) {
       }
       return nullptr;
     };
-    gCommandBlockDispatcher = &commands;
-    gCommandBlockContext = &commandContext;
+    ScopedCommandBlockBinding commandBlockBinding(commands, commandContext);
+    bool metadataDirty = false;
+    bool gameRulesDirty = false;
+    bool initialRain = false;
+    bool initialThunder = false;
+    int initialClearWeatherTime = 0;
+    int initialRainTime = 0;
+    int initialThunderTime = 0;
+    Difficulty initialDifficulty = Difficulty::Normal;
+    if (worldSet) {
+      initialDifficulty = worldSet->metadata().difficulty;
+      if (const auto *ow = worldSet->overworld(); ow && ow->world) {
+        const auto &w = ow->world->weather();
+        initialClearWeatherTime = w.clearWeatherTime;
+        initialRainTime = w.rainTime;
+        initialThunderTime = w.thunderTime;
+        initialRain = w.raining;
+        initialThunder = w.thundering;
+      }
+    }
     world.commandBlockExecutor = &executeCommandBlockCommand;
     if (worldSet) {
       for (const auto &level : worldSet->levels()) {
@@ -2053,12 +2126,37 @@ int runServer(int argc, char **argv) {
         flushConnection(owner);
         return;
       }
-      entity.position = pos;
-      entity.oldPosition = pos;
+      World *sourceWorld = nullptr;
+      std::shared_ptr<Entity> owned;
+      auto findOwnedIn = [&](World &candidate) -> bool {
+        for (const auto &ent : candidate.entities) {
+          if (ent && ent.get() == &entity) {
+            sourceWorld = &candidate;
+            owned = ent;
+            return true;
+          }
+        }
+        return false;
+      };
+      if (worldSet) {
+        for (const auto &level : worldSet->levels()) {
+          if (level && level->world && findOwnedIn(*level->world))
+            break;
+        }
+      } else {
+        (void)findOwnedIn(world);
+      }
+      if (sourceWorld && sourceWorld != &targetWorld && owned) {
+        if (sourceWorld->detachEntityForDimensionTransfer(owned))
+          targetWorld.addEntity(std::move(owned));
+      }
+      const Vec3 previousPosition = entity.position;
+      entity.setPos(pos);
       entity.yaw = yaw;
       entity.pitch = pitch;
-      if (auto *living = dynamic_cast<LivingEntity *>(&entity))
-        living->yHeadRot = yaw;
+      entity.setYHeadRot(yaw);
+      entity.setOldPosAndRot();
+      targetWorld.synchronizeEntityAfterMove(entity, previousPosition);
     };
     commandContext.broadcastChat = [&](std::string_view message) {
       if (consoleEnabled)
@@ -2080,8 +2178,12 @@ int runServer(int argc, char **argv) {
       options.spawn = {static_cast<double>(pos.x) + 0.5,
                        static_cast<double>(pos.y),
                        static_cast<double>(pos.z) + 0.5};
-      if (worldSet)
-        worldSet->metadata().spawnPos = pos;
+      if (worldSet) {
+        worldSet->setWorldSpawn(pos, "minecraft:overworld");
+        metadataDirty = true;
+      } else {
+        world.setWorldSpawn(pos);
+      }
     };
     commandContext.weatherChanged = [&](int clearTime, int rainTime,
                                         bool isRaining, bool isThundering) {
@@ -2093,6 +2195,7 @@ int runServer(int argc, char **argv) {
                                   ow->world->weather().clearWeatherTime,
                                   ow->world->weather().rainTime, ow->world->weather().thunderTime,
                                   ow->world->weather().raining, ow->world->weather().thundering);
+          metadataDirty = true;
         }
       } else {
         world.setWeatherParameters(clearTime, rainTime, isRaining,
@@ -2102,6 +2205,7 @@ int runServer(int argc, char **argv) {
     commandContext.difficultyChanged = [&](Difficulty d) {
       if (worldSet) {
         worldSet->setDifficulty(d);
+        metadataDirty = true;
       } else {
         world.setDifficulty(d);
       }
@@ -2152,6 +2256,7 @@ int runServer(int argc, char **argv) {
           }
       };
       commandContext.gameRulesChanged = [&]() {
+        gameRulesDirty = true;
         const auto &rules = worldSet->metadata().gameRules;
         for (const auto &level : worldSet->levels()) {
           if (!level || !level->world)
@@ -2418,37 +2523,50 @@ int runServer(int argc, char **argv) {
         break;
       // The main thread only waits for readable sockets; the write side lives
       // on NetworkWriter.
-      fd_set reads;
-      FD_ZERO(&reads);
-      FD_SET(listener.get(), &reads);
-      SocketHandle largest = listener.get();
-      for (auto &c : connections)
+      std::vector<pollfd> pollFds;
+      std::vector<std::shared_ptr<Connection>> pollConns;
+      pollFds.reserve(1 + connections.size());
+      pollConns.reserve(connections.size());
+      pollFds.push_back(pollfd{listener.get(), POLLIN, 0});
+      for (auto &c : connections) {
         if (isConnectionActive(*c) && !c->session->closed()) {
-          FD_SET(c->transport->socket.get(), &reads);
-          largest = std::max(largest, c->transport->socket.get());
+          pollFds.push_back(pollfd{c->transport->socket.get(), POLLIN, 0});
+          pollConns.push_back(c);
         }
-      timeval timeout{};
+      }
+      int timeoutMs = 0;
       // A sprinting server polls without waiting, like MinecraftServer.run:
       // the loop must spin as fast as it can instead of pacing to the tick rate.
       // When not sprinting, sleep at most until nextTick (capped at 5 ms for
       // console/accept responsiveness) so /tick rate > 200 TPS is not throttled.
-      if (tickRate.isSprinting()) {
-        timeout.tv_usec = 0;
-      } else {
-        const auto remainingUs =
-            std::chrono::duration_cast<std::chrono::microseconds>(
+      if (!tickRate.isSprinting()) {
+        const auto remainingMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
                 nextTick - std::chrono::steady_clock::now())
                 .count();
-        timeout.tv_usec =
-            static_cast<long>(std::clamp<std::int64_t>(remainingUs, 0, 5000));
+        timeoutMs =
+            static_cast<int>(std::clamp<std::int64_t>(remainingMs, 0, 5));
       }
-      if (select(static_cast<int>(largest + 1), &reads, nullptr, nullptr,
-                 &timeout) < 0) {
+#ifdef _WIN32
+      int pollResult = WSAPoll(pollFds.data(),
+                               static_cast<ULONG>(pollFds.size()), timeoutMs);
+#else
+      int pollResult = ::poll(pollFds.data(),
+                              static_cast<nfds_t>(pollFds.size()), timeoutMs);
+#endif
+      if (pollResult < 0) {
         if (stopRequested)
           break;
-        throw ProtocolError("select failed");
+#ifndef _WIN32
+        if (errno == EINTR)
+          pollResult = 0;
+        else
+          throw ProtocolError("poll failed");
+#else
+        throw ProtocolError("WSAPoll failed");
+#endif
       }
-      if (FD_ISSET(listener.get(), &reads)) {
+      if (pollResult > 0 && (pollFds[0].revents & POLLIN) != 0) {
         Socket socket(accept(listener.get(), nullptr, nullptr));
         if (socket.get() != invalidSocket && connections.size() < 8) {
           nonblocking(socket.get());
@@ -2468,6 +2586,7 @@ int runServer(int argc, char **argv) {
           }
           connections.push_back(std::make_shared<Connection>(
               std::move(socket), world, data, std::move(sessionOptions)));
+          connections.back()->session->setGameMode(defaultGameMode);
           writer.add(connections.back()->transport);
           connections.back()->session->attachCommands(&commands, &commandContext);
           if (worldSet) {
@@ -2532,20 +2651,27 @@ int runServer(int argc, char **argv) {
           }
         }
       }
-      for (auto &c : connections) {
-        if (isConnectionActive(*c) && !c->session->closed() &&
-            FD_ISSET(c->transport->socket.get(), &reads)) {
-          std::uint8_t buffer[65536];
-          int count = recv(c->transport->socket.get(),
-                           reinterpret_cast<char *>(buffer),
-                           sizeof(buffer), 0);
-          if (count > 0)
-            c->session->receive({buffer, static_cast<std::size_t>(count)});
-          else if (!count || !wouldBlock())
+      if (pollResult > 0) {
+        for (std::size_t i = 0; i < pollConns.size(); ++i) {
+          const short revents = pollFds[1 + i].revents;
+          auto &c = pollConns[i];
+          if ((revents & POLLNVAL) != 0) {
             c->transport->dead.store(true, std::memory_order_release);
+          } else if ((revents & (POLLIN | POLLERR | POLLHUP)) != 0 &&
+                     isConnectionActive(*c) && !c->session->closed()) {
+            std::uint8_t buffer[65536];
+            int count = recv(c->transport->socket.get(),
+                             reinterpret_cast<char *>(buffer),
+                             sizeof(buffer), 0);
+            if (count > 0)
+              c->session->receive({buffer, static_cast<std::size_t>(count)});
+            else if (!count || !wouldBlock())
+              c->transport->dead.store(true, std::memory_order_release);
+          }
         }
-        flushConnection(c);
       }
+      for (auto &c : connections)
+        flushConnection(c);
       for (const auto &connection : connections) {
         if (!connection->session)
           continue;
@@ -2789,13 +2915,43 @@ int runServer(int argc, char **argv) {
       // follow as separate observable files; no cross-file crash transaction
       // is claimed.
       WorldMetadata &meta = worldSet->metadata();
-      const std::int64_t initialTime =
-          meta.levelRoot.value.get("Data")->get("Time")->asNumber();
-      bool metadataSaved = false;
-      if (meta.gameTime != initialTime) {
+      std::optional<std::int64_t> initialTime;
+      if (const nbt::Tag *dataTag = meta.levelRoot.value.get("Data");
+          dataTag && dataTag->isCompound()) {
+        if (const nbt::Tag *timeTag = dataTag->get("Time");
+            timeTag && timeTag->isInteger()) {
+          initialTime = timeTag->asNumber();
+        }
+      }
+      if (!initialTime.has_value() || meta.gameTime != *initialTime) {
         setWorldMetadataTime(meta, meta.gameTime);
+        metadataDirty = true;
+      }
+      if (const auto *ow = worldSet->overworld(); ow && ow->world) {
+        const auto &w = ow->world->weather();
+        if (w.clearWeatherTime != initialClearWeatherTime ||
+            w.rainTime != initialRainTime ||
+            w.thunderTime != initialThunderTime ||
+            w.raining != initialRain ||
+            w.thundering != initialThunder) {
+          setWorldMetadataWeather(meta, w.clearWeatherTime, w.rainTime,
+                                  w.thunderTime, w.raining, w.thundering);
+          metadataDirty = true;
+        }
+      }
+      if (meta.difficulty != initialDifficulty) {
+        setWorldMetadataDifficulty(meta, meta.difficulty);
+        metadataDirty = true;
+      }
+      bool metadataSaved = false;
+      if (metadataDirty) {
         saveWorldMetadata(ticketedWorldPath, meta);
         metadataSaved = true;
+      }
+      bool gameRulesSaved = false;
+      if (gameRulesDirty) {
+        saveWorldGameRules(ticketedWorldPath, meta.gameRules);
+        gameRulesSaved = true;
       }
       const bool clocksSaved = meta.worldClocks.saveIfDirty(
           ticketedWorldPath / "data" / "minecraft" / "world_clocks.dat");
@@ -2841,8 +2997,10 @@ int runServer(int argc, char **argv) {
       std::cout << "TICKETED_METADATA_SAVED metadata="
                 << (metadataSaved ? 1 : 0)
                 << " tickets=" << (ticketsChanged ? 1 : 0)
-                << " clocks=" << (clocksSaved ? 1 : 0) << std::endl;
+                << " clocks=" << (clocksSaved ? 1 : 0)
+                << " gamerules=" << (gameRulesSaved ? 1 : 0) << std::endl;
     }
+    commandBlockBinding.clear();
     teardown.detach();
     writer.stop();
     std::cout << "STOPPED ticks=" << ticks

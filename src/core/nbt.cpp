@@ -37,11 +37,14 @@ public:
 
   void *allocate(std::size_t bytes, std::size_t alignment) {
     const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(cur_);
+    const std::uintptr_t endAddr = reinterpret_cast<std::uintptr_t>(end_);
     const std::uintptr_t aligned = (addr + (alignment - 1)) & ~(alignment - 1);
-    uint8_t *ptr = reinterpret_cast<uint8_t *>(aligned);
-    if (ptr + bytes <= end_) {
-      cur_ = ptr + bytes;
-      return ptr;
+    if (aligned <= endAddr) {
+      uint8_t *ptr = reinterpret_cast<uint8_t *>(aligned);
+      if (static_cast<std::size_t>(end_ - ptr) >= bytes) {
+        cur_ = ptr + bytes;
+        return ptr;
+      }
     }
     return allocateSlow(bytes, alignment);
   }
@@ -772,7 +775,7 @@ struct Reader {
   }
 
   void payloadInto(uint8_t t, int depth, Tag &out) {
-    if (depth > 64 || ++nodes > kMaxNodes)
+    if (depth > kMaxDepth || ++nodes > kMaxNodes)
       throw Error("NBT complexity limit exceeded");
     switch (t) {
     case 1:
@@ -1054,7 +1057,7 @@ public:
   }
 
   void putPayload(const Tag &tag, int depth, std::size_t &nodes) {
-    if (depth > 64 || ++nodes > kMaxNodes)
+    if (depth > kMaxDepth || ++nodes > kMaxNodes)
       throw Error("NBT write complexity limit exceeded");
     switch (tag.type()) {
     case 1:
@@ -1190,6 +1193,193 @@ std::vector<uint8_t> writeNetwork(const Tag &tag) {
     throw Error("network NBT root must be a compound");
   FastByteWriter writer(1024);
   writer.putU8(10);
+  std::size_t nodes = 0;
+  writer.putPayload(tag, 0, nodes);
+  return writer.finish();
+}
+
+namespace {
+
+struct NetworkAnyReader {
+  std::span<const uint8_t> d;
+  std::size_t p = 0;
+  std::size_t usedBytes = 0;
+  std::size_t maxBytes = kDefaultNetworkQuotaBytes;
+  int maxDepth = kMaxDepth;
+
+  void account(std::size_t n) {
+    if (n > maxBytes || usedBytes > maxBytes - n)
+      throw Error("NBT byte quota exceeded");
+    usedBytes += n;
+  }
+
+  uint8_t readU8() {
+    if (p >= d.size())
+      throw Error("truncated NBT");
+    return d[p++];
+  }
+
+  uint16_t readBe16() {
+    if (d.size() - p < 2)
+      throw Error("truncated NBT");
+    uint16_t v;
+    std::memcpy(&v, d.data() + p, 2);
+    p += 2;
+    if constexpr (std::endian::native == std::endian::little)
+      v = bswap16(v);
+    return v;
+  }
+
+  uint32_t readBe32() {
+    if (d.size() - p < 4)
+      throw Error("truncated NBT");
+    uint32_t v;
+    std::memcpy(&v, d.data() + p, 4);
+    p += 4;
+    if constexpr (std::endian::native == std::endian::little)
+      v = bswap32(v);
+    return v;
+  }
+
+  uint64_t readBe64() {
+    if (d.size() - p < 8)
+      throw Error("truncated NBT");
+    uint64_t v;
+    std::memcpy(&v, d.data() + p, 8);
+    p += 8;
+    if constexpr (std::endian::native == std::endian::little)
+      v = bswap64(v);
+    return v;
+  }
+
+  std::string_view readStrView() {
+    const std::size_t n = readBe16();
+    if (n > d.size() - p)
+      throw Error("truncated NBT string");
+    account(32 + n);
+    std::string_view sv(reinterpret_cast<const char *>(d.data() + p), n);
+    p += n;
+    return sv;
+  }
+
+  Tag readPayload(uint8_t type, int depth, bool preChargedTagSlot) {
+    if (!preChargedTagSlot)
+      account(sizeof(Tag));
+    if (depth > maxDepth)
+      throw Error("NBT complexity limit exceeded");
+    switch (type) {
+    case 0:
+      return Tag::makeEnd();
+    case 1:
+      return Tag::makeByte(static_cast<int8_t>(readU8()));
+    case 2:
+      return Tag::makeShort(static_cast<int16_t>(readBe16()));
+    case 3:
+      return Tag::makeInt(static_cast<int32_t>(readBe32()));
+    case 4:
+      return Tag::makeLong(static_cast<int64_t>(readBe64()));
+    case 5:
+      return Tag::makeFloat(std::bit_cast<float>(readBe32()));
+    case 6:
+      return Tag::makeDouble(std::bit_cast<double>(readBe64()));
+    case 7: {
+      const auto n = static_cast<int32_t>(readBe32());
+      if (n < 0 || static_cast<std::size_t>(n) > d.size() - p)
+        throw Error("invalid NBT byte array length");
+      const auto count = static_cast<std::size_t>(n);
+      account(24 + count);
+      const auto *src = reinterpret_cast<const int8_t *>(d.data() + p);
+      std::vector<int8_t> bytes(src, src + count);
+      p += count;
+      return Tag::makeByteArray(std::move(bytes));
+    }
+    case 8:
+      return Tag::makeString(readStrView());
+    case 9: {
+      const uint8_t elemType = readU8();
+      const auto n = static_cast<int32_t>(readBe32());
+      if (elemType > 12 || n < 0 || (elemType == 0 && n > 0))
+        throw Error("invalid NBT list type");
+      const auto count = static_cast<std::size_t>(n);
+      if (count > d.size() - p)
+        throw Error("invalid NBT list length");
+      if (count > (maxBytes - usedBytes) / sizeof(Tag))
+        throw Error("NBT byte quota exceeded");
+      account(24 + count * sizeof(Tag));
+      std::vector<Tag> list;
+      list.reserve(count);
+      for (std::size_t i = 0; i < count; ++i)
+        list.push_back(readPayload(elemType, depth + 1, true));
+      return Tag::makeList(elemType, std::move(list));
+    }
+    case 10: {
+      account(sizeof(Compound));
+      Tag compound = Tag::makeCompound();
+      for (;;) {
+        const uint8_t entryType = readU8();
+        if (entryType == 0)
+          break;
+        if (entryType > 12)
+          throw Error("invalid NBT tag type");
+        const std::string_view key = readStrView();
+        account(sizeof(Compound::value_type));
+        Tag value = readPayload(entryType, depth + 1, true);
+        compound.put(std::string(key), std::move(value));
+      }
+      return compound;
+    }
+    case 11: {
+      const auto n = static_cast<int32_t>(readBe32());
+      if (n < 0 || static_cast<std::size_t>(n) > (d.size() - p) / 4)
+        throw Error("invalid NBT int array length");
+      const auto count = static_cast<std::size_t>(n);
+      account(24 + count * 4);
+      const uint8_t *src = d.data() + p;
+      std::vector<int32_t> ints(BigEndianArrayIter<int32_t>{src},
+                                BigEndianArrayIter<int32_t>{src + count * 4});
+      p += count * 4;
+      return Tag::makeIntArray(std::move(ints));
+    }
+    case 12: {
+      const auto n = static_cast<int32_t>(readBe32());
+      if (n < 0 || static_cast<std::size_t>(n) > (d.size() - p) / 8)
+        throw Error("invalid NBT long array length");
+      const auto count = static_cast<std::size_t>(n);
+      account(24 + count * 8);
+      const uint8_t *src = d.data() + p;
+      std::vector<int64_t> longs(BigEndianArrayIter<int64_t>{src},
+                                 BigEndianArrayIter<int64_t>{src + count * 8});
+      p += count * 8;
+      return Tag::makeLongArray(std::move(longs));
+    }
+    default:
+      throw Error("invalid NBT tag type");
+    }
+  }
+};
+
+} // namespace
+
+Tag readNetworkAny(std::span<const uint8_t> data, std::size_t *consumed,
+                   std::size_t maxBytes, int maxDepth) {
+  if (maxDepth < 0)
+    throw Error("invalid NBT depth limit");
+  NetworkAnyReader reader{data, 0, 0, maxBytes, maxDepth};
+  const uint8_t rootType = reader.readU8();
+  Tag tag = reader.readPayload(rootType, 0, false);
+  if (consumed) {
+    *consumed = reader.p;
+  } else if (reader.p != data.size()) {
+    throw Error("trailing NBT data");
+  }
+  return tag;
+}
+
+std::vector<uint8_t> writeNetworkAny(const Tag &tag) {
+  if (tag.isEnd())
+    return {0};
+  FastByteWriter writer(tag.isCompound() ? 1024 : 128);
+  writer.putU8(tag.type());
   std::size_t nodes = 0;
   writer.putPayload(tag, 0, nodes);
   return writer.finish();

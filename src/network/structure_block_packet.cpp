@@ -122,12 +122,12 @@ void writeServerboundSetStructureBlockPacket(
 }
 
 void Session::handleSetStructureBlockPacket(Reader &in) {
+  // ServerGamePacketListenerImpl.handleSetStructureBlock: canUseGameMasterBlocks().
+  if (!canUseGameMasterBlocks())
+    return;
   const ServerboundSetStructureBlockPacket packet =
       readServerboundSetStructureBlockPacket(in);
-  // ServerGamePacketListenerImpl.handleSetStructureBlock: canUseGameMasterBlocks().
-  if (options_.commandPermissionLevel < 2)
-    return;
-  if (!world_ || phase_ != Phase::Play || !world_->isLoaded(packet.pos))
+  if (!world_ || !world_->isLoaded(packet.pos))
     return;
   auto be = structureBlockEntityAt(*world_, packet.pos);
   if (!be)

@@ -716,13 +716,17 @@ auto findPrefixed(const Map &m, std::string_view name) {
   return m.end();
 }
 void nbtName(Writer &w, int tag, std::string_view name) {
+  if (name.size() > 65535u)
+    throw ProtocolError("NBT string too long");
   w.u8(static_cast<std::uint8_t>(tag));
-  w.i16(static_cast<std::int16_t>(name.size()));
+  w.i16(static_cast<std::int16_t>(static_cast<std::uint16_t>(name.size())));
   w.raw({reinterpret_cast<const std::uint8_t *>(name.data()), name.size()});
 }
 void nbtString(Writer &w, std::string_view name, std::string_view value) {
+  if (value.size() > 65535u)
+    throw ProtocolError("NBT string too long");
   nbtName(w, 8, name);
-  w.i16(static_cast<std::int16_t>(value.size()));
+  w.i16(static_cast<std::int16_t>(static_cast<std::uint16_t>(value.size())));
   w.raw({reinterpret_cast<const std::uint8_t *>(value.data()), value.size()});
 }
 // SimpleBitStorage: values never straddle a long boundary.

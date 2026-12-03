@@ -273,6 +273,7 @@ public:
   void sendGameEvent(std::uint8_t event, float param);
   void setGameMode(int mode);
   int gameMode() const noexcept { return gameMode_; }
+  bool canUseGameMasterBlocks() const noexcept;
   // 发送单条指令反馈消息（ClientboundSystemChatPacket）。
   void sendCommandMessage(const command::Message &);
   // 发送纯文本系统聊天消息（用于 /say 广播等）。
@@ -453,6 +454,8 @@ private:
   void containerButtonClick(Reader &);
   void containerSlotStateChanged(Reader &);
   void containerClose(Reader &);
+  int activeMenuSlotCount() const noexcept;
+  ItemStack activeMenuSlotItem(int slotId) const;
   ItemStack getMenuSlot(const MenuClickContext &ctx, int menuSlot) const;
   void setMenuSlot(MenuClickContext &ctx, int menuSlot, const ItemStack &val);
   bool canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,

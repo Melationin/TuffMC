@@ -574,7 +574,8 @@ void Session::updateEnchantmentMenuSlots() {
   levels = {-1, -1, -1};
   const Item *itemDef = target.item();
   const bool enchantable =
-      !target.empty() && itemDef && itemDef->enchantableValue() > 0 &&
+      !target.empty() && target.count == 1 && itemDef &&
+      itemDef->enchantableValue() > 0 &&
       (!target.components || (target.components->enchantments.empty() &&
                               target.components->storedEnchantments.empty())) &&
       !target.is(Items::ENCHANTED_BOOK);
@@ -678,6 +679,13 @@ void Session::containerButtonClick(Reader &in) {
   }
   if (!openContainer_->isEnchantmentMenu)
     return;
+  if (!world_->isLoaded(openContainer_->pos) ||
+      !hasChunk(openContainer_->pos) ||
+      !isWithinBlockInteractionRange(openContainer_->pos, 4.0) ||
+      !world_->getBlock(openContainer_->pos).is(Blocks::ENCHANTING_TABLE)) {
+    closeOpenContainer(true);
+    return;
+  }
   if (buttonId < 0 || buttonId >= 3)
     return;
   ItemStack &target = openContainer_->transientSlots[0];
@@ -690,7 +698,7 @@ void Session::containerButtonClick(Reader &in) {
   const int cost =
       openContainer_->enchantCosts[static_cast<std::size_t>(buttonId)];
   const int playerLevels = playerEntity_ ? playerEntity_->experienceLevel : 0;
-  if (cost <= 0 || target.empty())
+  if (cost <= 0 || target.empty() || target.count != 1)
     return;
   if (!creativeMode && (playerLevels < enchantmentCost || playerLevels < cost))
     return;
@@ -722,7 +730,7 @@ void Session::containerButtonClick(Reader &in) {
   ItemStack enchanted =
       isBook
           ? withItemComponents(
-                itemStack(Items::ENCHANTED_BOOK, target.count),
+                itemStack(Items::ENCHANTED_BOOK, 1),
                 std::move(comp))
           : std::move(target);
   ItemComponentData nextData =

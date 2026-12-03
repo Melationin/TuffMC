@@ -1035,8 +1035,8 @@ void testSessionWorldDetachmentAndThreadAffinity(const ProtocolData &data) {
   auto charlieEntity = charlieSession->playerEntity();
   assert(charlieEntity != nullptr);
   assert(world.entities.size() == 2);
-  const std::string bigChat(64 * 1024, 'x');
-  for (int i = 0; i < 128 && !charlieSession->closed(); ++i)
+  const std::string bigChat(65535, 'x');
+  for (int i = 0; i < 300 && !charlieSession->closed(); ++i)
     charlieSession->sendSystemChat(bigChat);
   assert(charlieSession->closed());
   assert(charlieSession->isWorldDetached());

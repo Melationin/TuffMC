@@ -98,11 +98,16 @@ void Session::handleSetBeaconPacket(Reader &in) {
       phase_ != Phase::Play)
     return;
   const Pos pos = openContainer_->pos;
-  if (!world_->isLoaded(pos))
+  if (!world_->isLoaded(pos) || !hasChunk(pos) ||
+      !isWithinBlockInteractionRange(pos, 4.0)) {
+    closeOpenContainer(true);
     return;
+  }
   const BlockState state = world_->getBlock(pos);
-  if (!state.is(Blocks::BEACON))
+  if (!state.is(Blocks::BEACON)) {
+    closeOpenContainer(true);
     return;
+  }
   auto beacon = beaconEntityAt(*world_, pos);
   if (!beacon)
     return;
@@ -117,6 +122,8 @@ void Session::handleSetBeaconPacket(Reader &in) {
       primaryId ? mobEffectByRegistryId(*primaryId) : std::nullopt;
   const auto secondary =
       secondaryId ? mobEffectByRegistryId(*secondaryId) : std::nullopt;
+  if ((primaryId && !primary) || (secondaryId && !secondary))
+    return;
   if (!menu.updateEffects(primary, secondary, *beacon, *world_))
     return;
   openContainer_->stationSlots[0] = menu.payment;
