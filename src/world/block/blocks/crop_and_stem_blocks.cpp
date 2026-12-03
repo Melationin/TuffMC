@@ -4,6 +4,14 @@
 
 #include "world/block/blocks/block_families_internal.hpp"
 
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/level_effects.hpp"
+#include "tuff/world/loot/loot_context.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
+
 #include <algorithm>
 #include <array>
 #include <string>
@@ -58,8 +66,11 @@ RandomTickResult sweetBerryBushRandomTick(RandomTickAccess &level, Pos pos,
       level.maxLocalRawBrightness(pos.relative(Direction::Up));
   if (!brightness)
     return RandomTickResult::Unsupported;
-  if (*brightness >= 9)
-    level.setBlock(pos, state.with("age", detail::intDigitView(age + 1)), 2);
+  if (*brightness >= 9) {
+    const BlockState grown = state.with("age", detail::intDigitView(age + 1));
+    level.setBlock(pos, grown, 2);
+    level.gameEvent(GameEventId::BlockChange, pos, GameEventContext::of(grown));
+  }
   return RandomTickResult::Applied;
 }
 
@@ -308,6 +319,44 @@ bool cocoaBonemeal(World &world, Pos pos, const BlockState &state) {
   return true;
 }
 
+// 对应 `SweetBerryBushBlock.useItemOn` + `useWithoutItem`（`SweetBerryBushBlock.java:100-128`）：
+// 当 `age < 3` 且手持骨粉时让位给物品使用（`PASS` -> 返回 `false`）；否则在 `age > 1`
+// 时从 `minecraft:harvest/sweet_berry_bush` 掉落甜浆果，播放采摘音效，重置 `age = 1` 并派发 `BlockChange`。
+bool sweetBerryBushUseWithoutItem(World &world, Pos pos, const BlockState &state,
+                                  const BlockUseContext &ctx) {
+  const int age = detail::parseIntProp(state, "age", -1);
+  if (age < 0)
+    return false;
+  if (age < 3 && ctx.heldItem && !ctx.heldItem->empty() &&
+      ctx.heldItem->is(Items::BONE_MEAL)) {
+    return false;
+  }
+  if (age <= 1)
+    return false;
+  if (const LootTable *table =
+          world.lootTables().find("minecraft:harvest/sweet_berry_bush")) {
+    LootParams params;
+    params.world = &world;
+    params.origin = Vec3{static_cast<double>(pos.x) + 0.5,
+                         static_cast<double>(pos.y) + 0.5,
+                         static_cast<double>(pos.z) + 0.5};
+    params.blockState = state;
+    params.thisEntity = ctx.sourceEntity;
+    for (const ItemStack &drop : table->getRandomItems(params)) {
+      if (!drop.empty())
+        world.spawnItem(pos, drop);
+    }
+  }
+  world.playSound("minecraft:block.sweet_berry_bush.pick_berries",
+                  SoundSource::Blocks, pos, 1.0f,
+                  0.8f + world.random.nextFloat() * 0.4f);
+  const BlockState harvested = state.with("age", "1");
+  world.setBlock(pos, harvested, 2);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(ctx.sourceEntity, harvested));
+  return true;
+}
+
 } // namespace
 
 namespace detail {
@@ -432,6 +481,7 @@ void bindCropAndStemInteractions(Block &block, BlockInteractionBehaviours &i) {
       {&Blocks::MELON_STEM, kBindStem},
       {&Blocks::SWEET_BERRY_BUSH,
        [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useWithoutItem = &sweetBerryBushUseWithoutItem;
          ib.isValidBonemealTarget = &sweetBerryBushIsValidBonemealTarget;
          ib.isBonemealSuccess = &alwaysBonemealSuccess;
          ib.performBonemeal = &sweetBerryBushBonemeal;
