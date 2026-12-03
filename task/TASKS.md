@@ -666,3 +666,29 @@
   - `cmake --build build --parallel 8`：0 错误、改动文件 0 新增告警；`tuff_core` 防火墙干净。
   - `ctest --test-dir build --output-on-failure -j8`：**119/119 全部通过**（含新增 `station_menus_stage1` 与 `station_menus_stage2`）。
 - 明确没做：未运行真实 26.1 JVM 服务端/客户端联调差分；信标方块实体与信标菜单保留在剩余 14 种骨架方块实体范围内。
+
+---
+
+### 2026-12-04 — 完成最后 14 种骨架方块实体全部具象化（49/49 具象化，0 骨架剩余，`blocks.entities.skeleton_only`）
+
+- 范围（对照 26.1 Java 源码 `DaylightDetectorBlockEntity`、`EnchantingTableBlockEntity`、`TheEndPortalBlockEntity`、`SpawnerBlockEntity`/`BaseSpawner`、`CreakingHeartBlockEntity`、`BeaconBlockEntity`/`BeaconMenu`/`ServerboundSetBeaconPacket`、`ConduitBlockEntity`、`TrialSpawner*`、`Vault*`、`CommandBlockEntity`/`BaseCommandBlock`/`ServerboundSetCommandBlockPacket`、`StructureBlockEntity`/`ServerboundSetStructureBlockPacket`、`JigsawBlockEntity`/`ServerboundSetJigsawBlockPacket`/`ServerboundJigsawGeneratePacket`、`TestBlockEntity`/`TestInstanceBlockEntity`/`ServerboundSetTestBlockPacket`/`ServerboundTestInstanceBlockActionPacket`/`ClientboundTestInstanceBlockStatus`）：
+  1. **Run 1A（`c8adb9e`）**：`DaylightDetectorBlockEntity`（每 20 刻按天空光/日照角/反相重算 `POWER` 与 `useWithoutItem` 立即更新）、`EnchantingTableBlockEntity`（可选 `CustomName` 持久化与网络打开界面标题 `writeComponentTag`）、`EndPortalBlockEntity`（`shouldRenderFace` 对齐 `Axis.Y`）。新增 `tests/block_entities_batch1a_tests.cpp`。
+  2. **Run 1B-1（`c8e5fb5`）**：`SpawnerBlockEntity`（`BaseSpawner` 9 字段 NBT、非空 `SpawnPotentials` 编码、`spawnerBlocksWork` gamerule、刷怪蛋右键 `useItemOn`、`triggerEvent(1,0)`、`buildUpdateTag` 去 `SpawnPotentials` 与玩家范围刷怪/上限校验）；同步更新 5 处旧骨架测试。新增 `tests/block_entities_spawner_tests.cpp`。
+  3. **Run 1B-2（`218f479`）**：`CreakingHeartBlockEntity`（`creaking` UUID NBT、苍白橡木原木轴对齐校验、26.1 夜间/雷暴 `CREAKING_ACTIVE`、守护者 `Creaking` 生成与拆卸、`Creaking::hurtServer` 触发树脂 `resin_clump` BFS 蔓延与距离比较器输出）。新增 `tests/block_entities_creaking_heart_tests.cpp`。
+  4. **Run 2A（`8cc29b9`）**：`BeaconBlockEntity`（1..4 层金字塔底座、增量天空光柱与染色玻璃着色、每 80 刻范围药水广播与四级放大/再生、`primary_effect`/`secondary_effect`/`Levels`/`CustomName`/`lock` NBT）+ 协议 775 `BeaconMenu`（MenuType 9、支付槽与 3 格 `ContainerData`）与 `minecraft:set_beacon`（ID 52）。新增 `tests/block_entities_beacon_tests.cpp`。
+  5. **Run 2B（`8deb3b6`）**：`ConduitBlockEntity`（3×3×3 全水校验、5×5×5 正交环海晶石框架 16..42 判定、32..96 格水中/雨中玩家 `ConduitPower`、>=42 块 8 格敌对生物魔法伤害与 `Target` UUID 持久化）。新增 `tests/block_entities_conduit_tests.cpp`。
+  6. **Run 3A（`5ae7646`）**：`TrialSpawnerBlockEntity`（11 字段 NBT、`TrialSpawnerConfig`、6 态试炼状态机、`BadOmen`→`TrialOmen` 不祥转换、刷怪蛋右键、波次刷怪与战利品 `ItemEntity` 喷出、冷却复位）。新增 `tests/block_entities_trial_spawner_tests.cpp`。
+  7. **Run 3B（`448dd67`）**：`VaultBlockEntity`（`config`/`shared_data`/`server_data` 嵌套 NBT、4 态宝库 FSM、试炼钥匙/不祥试炼钥匙解锁、FIFO 上限 128 的 `rewarded_players`、展示物轮换、战利品弹射与仅含 `shared_data` 的 `buildUpdateTag`）。新增 `tests/block_entities_vault_tests.cpp`。
+  8. **Run 4A-1（`0520cdb`）**：`CommandBlockEntity`（`Sequence`/`Auto`/`Redstone` 三模式、9 字段 NBT、`World::commandBlockExecutor` 零网络耦合执行回调、脉冲/循环/条件连锁传播、`min(SuccessCount, 15)` 比较器输出）+ `ServerboundSetCommandBlockPacket`（ID 54）。新增 `tests/block_entities_command_block_tests.cpp`。
+  9. **Run 4A-2（`18552ba`）**：`StructureBlockEntity`（19 字段 NBT、`detectSize` 扫描 Corner、`World::savedStructureTemplates` 内存模板保存与镜像/旋转/完整度加载、跳过 `STRUCTURE_VOID`、红石上升沿触发）+ `ServerboundSetStructureBlockPacket`（ID 59）。新增 `tests/block_entities_structure_block_tests.cpp`。
+  10. **Run 4B-1（`d36cc36`）**：`JigsawBlockEntity`（7 字段 NBT、按朝向推导默认 `joint`、`generate()` 模板生成与 `final_state` 替换）+ `ServerboundSetJigsawBlockPacket`（ID 58）与 `ServerboundJigsawGeneratePacket`（ID 27）。新增 `tests/block_entities_jigsaw_tests.cpp`。
+  11. **Run 4B-2（`49ee4ce`）**：`TestBlockEntity`（`Start`/`Log`/`Fail`/`Accept`、`trigger`/`reset`/1 刻计划刻退电）与 `TestInstanceBlockEntity`（`data` 复合标签、`placeStructure`/`exportTest`/`resetTest`/`runTest`）+ `set_test_block`（ID 60）、`test_instance_block_action`（ID 65）与 `test_instance_block_status`（ID 126）；`SkeletonBlockEntity::isSkeletonType` 现对全部 49 种协议类型均返回 `false`（**0/49 骨架剩余**）。新增 `tests/block_entities_test_blocks_tests.cpp`。
+  12. **进度树与文档同步**：更新 `docs/progress-tree.json`（`blocks.entities.skeleton_only` → `done`，`blocks.entities` 6/6 全绿，全仓完成节点 97 → **98 / 110**）、`docs/compatibility.md`、`README.md` 与 `BLOCK_TODO.md`。
+- 构建与验证：
+  - `cmake --build build -j8`：全部目标 0 错误；`tuff_core` 防火墙干净（未引入任何 `tuff/network/*` 依赖）。
+  - `ctest --test-dir build --output-on-failure -j8`：**130/130 全部通过**（24.89 s，含 11 组新增方块实体测试与 `block_entity_registry`）。
+- 明确没做（代码处均已留 `// TODO`）：
+  - 未运行真实 26.1 JVM 服务端/客户端差分；
+  - `StructureBlock`/`TestInstanceBlock` 的 `.nbt`/`.snbt` 磁盘落盘与实体捕获；
+  - 运行时数据包 `TRIAL_SPAWNER_CONFIG` 与 `JigsawPlacement` 模板池注册表解析；
+  - `SpawnerBlockEntity` 按生物类型的完整 `SpawnPlacements` 与 `SpawnData.custom_spawn_rules` 校验及 `TrialSpawner` 玩家视线裁剪。

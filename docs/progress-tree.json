@@ -1,5 +1,5 @@
 {
-  "version": "2026-11-30",
+  "version": "2026-12-04",
   "mcVersion": "26.1",
   "protocol": 775,
   "statuses": {
@@ -586,8 +586,8 @@
             "id": "blocks.entities",
             "nameZh": "方块实体与容器",
             "nameEn": "Block Entities & Containers",
-            "summaryZh": "覆盖 26.1 全部 49 种协议方块实体类型：33 种具象实现（含部分待补全循环的 4 种）与 16 种 NBT 骨架类型。",
-            "summaryEn": "Covers all 49 protocol block entity types: 33 concrete types (including 4 with partial gameplay loops) and 16 NBT skeleton types.",
+            "summaryZh": "覆盖 26.1 全部 49 种协议方块实体类型：49/49 全部升级为具体零虚表实现（0 骨架剩余），涵盖容器/加工/装饰/幽匿/信标与潮涌/试炼刷怪笼与宝库/命令结构拼图与测试方块。",
+            "summaryEn": "Covers all 49 protocol block entity types with 49/49 concrete zero-vtable implementations (0 skeletons remaining), spanning containers, processing, decorative storage, sculk, beacon/conduit, trial spawner/vault, and operator/test blocks.",
             "children": [
               {
                 "id": "blocks.entities.framework",
@@ -703,31 +703,49 @@
               },
               {
                 "id": "blocks.entities.skeleton_only",
-                "nameZh": "仅 NBT 骨架的 14 种方块实体",
-                "nameEn": "14 Skeleton-Only Block Entities",
-                "status": "incomplete",
-                "summaryZh": "MobSpawner、CreakingHeart、EnchantingTable、EndPortal、Beacon、DaylightDetector、StructureBlock、CommandBlock、Conduit、Jigsaw、TrialSpawner、Vault、TestBlock、TestInstanceBlock 共 14 种仍为 SkeletonBlockEntity（EndGateway 与 Crafter 已升级为完整逻辑），可无损往返 NBT 但缺专项逻辑。",
-                "summaryEn": "MobSpawner, CreakingHeart, EnchantingTable, EndPortal, Beacon, DaylightDetector, StructureBlock, CommandBlock, Conduit, Jigsaw, TrialSpawner, Vault, TestBlock, and TestInstanceBlock (14 types, after EndGateway and Crafter promotions) use SkeletonBlockEntity: lossless NBT round-trip without server tick, UI, or redstone logic.",
-                "evidenceZh": "block_entity.cpp 中 SkeletonBlockEntity::isSkeletonType 精确包含上述 14 个枚举项。",
-                "evidenceEn": "SkeletonBlockEntity::isSkeletonType in block_entity.cpp lists these exact 14 types.",
+                "nameZh": "其余 14 种长尾与操作员方块实体（49/49 全量具象化）",
+                "nameEn": "Remaining 14 Long-Tail & Operator Block Entities (49/49 Concrete)",
+                "status": "done",
+                "summaryZh": "已将最后 14 种 SkeletonBlockEntity 全部升级为对齐 26.1 的零虚表具体实现（0/49 骨架剩余）：DaylightDetector（20 刻光强与反相）、EnchantingTable（CustomName 网络标题）、EndPortal（shouldRenderFace）、MobSpawner（BaseSpawner 9 字段/刷怪蛋/spawnerBlocksWork）、CreakingHeart（苍白橡木轴对齐/守护者/树脂 BFS/比较器）、Beacon（1..4 层金字塔/光柱/80 刻药水广播 + BeaconMenu 9 + set_beacon 52）、Conduit（3×3×3 水体/16..42 框架/潮涌能量/狩猎）、TrialSpawner（6 态 FSM/不祥之兆转试炼之兆/战利品喷出）、Vault（4 态 FSM/试炼钥匙与不祥钥匙/128 FIFO 名单/shared_data 同步）、CommandBlock（脉冲/循环/连锁与 set_command_block 54）、StructureBlock（detectSize/内存模板保存加载与 set_structure_block 59）、Jigsaw（7 字段/generate 与 set_jigsaw_block 58 / jigsaw_generate 27）、TestBlock（set_test_block 60）与 TestInstanceBlock（test_instance_block_action 65 / test_instance_block_status 126）。",
+                "summaryEn": "Promoted all final 14 SkeletonBlockEntity types to 26.1-aligned zero-vtable concrete implementations (0/49 skeletons left): DaylightDetector, EnchantingTable, EndPortal, MobSpawner (BaseSpawner + spawn egg), CreakingHeart (pale oak alignment, Creaking binding, resin BFS, comparator), Beacon (pyramid, beam, 80t effects, BeaconMenu 9 + set_beacon 52), Conduit (water/prismarine frame, ConduitPower, hunting), TrialSpawner (6-state FSM, TrialOmen, loot ejection), Vault (4-state FSM, trial keys, 128 FIFO rewarded players, shared_data sync), CommandBlock (impulse/repeating/chain + set_command_block 54), StructureBlock (detectSize, save/load + set_structure_block 59), Jigsaw (generate + set_jigsaw_block 58 / jigsaw_generate 27), TestBlock (set_test_block 60), and TestInstanceBlock (test_instance_block_action 65 / test_instance_block_status 126).",
+                "evidenceZh": "storage_entities.hpp/.cpp、test_block_entities.hpp/.cpp、beacon_menu.cpp 与 4 个操作员包编解码实现；由 11 组新增专题测试（block_entities_batch1a / spawner / creaking_heart / beacon / conduit / trial_spawner / vault / command_block / structure_block / jigsaw / test_blocks）与 block_entity_registry 验证（130/130 CTest 全部通过，断言 49/49 均非骨架）。",
+                "evidenceEn": "Implemented across storage_entities.hpp/.cpp, test_block_entities.hpp/.cpp, beacon_menu.cpp, and operator packet codecs; verified by 11 new test suites plus block_entity_registry (130/130 CTest passing, asserting 0/49 skeletons remain).",
                 "codeRefs": [
+                  "include/tuff/world/block/entity/storage_entities.hpp",
+                  "src/world/block/entity/storage_entities.cpp",
+                  "include/tuff/world/block/entity/test_block_entities.hpp",
+                  "src/world/block/entity/test_block_entities.cpp",
                   "src/world/block/entity/block_entity.cpp",
-                  "tests/block_entity_registry_tests.cpp",
-                  "BLOCK_TODO.md"
+                  "src/network/container_menu/beacon_menu.cpp",
+                  "src/network/command_block_packet.cpp",
+                  "src/network/structure_block_packet.cpp",
+                  "src/network/jigsaw_packet.cpp",
+                  "src/network/test_block_packets.cpp",
+                  "tests/block_entities_batch1a_tests.cpp",
+                  "tests/block_entities_spawner_tests.cpp",
+                  "tests/block_entities_creaking_heart_tests.cpp",
+                  "tests/block_entities_beacon_tests.cpp",
+                  "tests/block_entities_conduit_tests.cpp",
+                  "tests/block_entities_trial_spawner_tests.cpp",
+                  "tests/block_entities_vault_tests.cpp",
+                  "tests/block_entities_command_block_tests.cpp",
+                  "tests/block_entities_structure_block_tests.cpp",
+                  "tests/block_entities_jigsaw_tests.cpp",
+                  "tests/block_entities_test_blocks_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 5,
+              "done": 6,
               "untested": 0,
-              "incomplete": 1,
+              "incomplete": 0,
               "total": 6
             }
           },
@@ -843,9 +861,9 @@
         ],
         "status": "incomplete",
         "counts": {
-          "done": 28,
+          "done": 29,
           "untested": 2,
-          "incomplete": 2,
+          "incomplete": 1,
           "total": 32
         }
       },
@@ -3008,9 +3026,9 @@
     ],
     "status": "incomplete",
     "counts": {
-      "done": 97,
+      "done": 98,
       "untested": 3,
-      "incomplete": 10,
+      "incomplete": 9,
       "total": 110
     }
   },

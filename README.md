@@ -6,7 +6,7 @@
   <p>
     <img src="https://img.shields.io/badge/Minecraft-26.1%20(Protocol%20775)-5a6360?style=flat-square" alt="Minecraft 26.1">
     <img src="https://img.shields.io/badge/C%2B%2B-20-d97742?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20">
-    <img src="https://img.shields.io/badge/CTest-103%20passing-2ea043?style=flat-square" alt="CTest 103 passing">
+    <img src="https://img.shields.io/badge/CTest-130%20passing-2ea043?style=flat-square" alt="CTest 130 passing">
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-LGPL--3.0-blue?style=flat-square" alt="LGPL-3.0 License"></a>
     <a href="https://melationin.github.io/TuffMC-Website/"><img src="https://img.shields.io/badge/Website-TuffMC-9d6bff?style=flat-square" alt="TuffMC Website"></a>
   </p>
@@ -21,7 +21,7 @@
 </div>
 
 > [!IMPORTANT]
-> **当前处于积极开发中的 Alpha 阶段**：TuffMC 严格区分 **26.1 Java 源码对照**、**C++ CTest 回归（103 项）** 与 **真实 26.1 JVM 服务端差分**。核心模拟与多数子系统尚未经过全量线上多人验收，**尚不可直接作为生产原版服务端替代品**；详细边界见 [兼容性说明](docs/compatibility.md)。
+> **当前处于积极开发中的 Alpha 阶段**：TuffMC 严格区分 **26.1 Java 源码对照**、**C++ CTest 回归（130 项）** 与 **真实 26.1 JVM 服务端差分**。核心模拟与多数子系统尚未经过全量线上多人验收，**尚不可直接作为生产原版服务端替代品**；详细边界见 [兼容性说明](docs/compatibility.md)。
 
 ---
 
@@ -64,9 +64,10 @@
 - **完成但未经过充分测试**
   - `FlowingFluid` 流体传播/反应与实体流体推流（`updateFluidHeightAndDoFluidPushing` 已接入实体/物品/玩家刻，尚缺实体推流单测）
   - 世界时钟（`WorldClocks` 跨维同步与 `/time` 时间线控制）
-  - 原生协议 775 服务端 `tuff_server`（离线登录、背压隔离写线程、区块/实体同步、箱子/工作台/熔炉系/附魔/酿造/交易/铁砧/砂轮/切石机/锻造台/织布机/制图台/合成器菜单）
+  - **全部 49/49 种协议方块实体具象化（0 骨架剩余）**：覆盖容器/加工/装饰/幽匿、`EndGateway`、`Crafter`、`DaylightDetector`、`EnchantingTable`、`EndPortal`、`MobSpawner`、`CreakingHeart`、`Beacon`（含 `BeaconMenu` 与 `set_beacon`）、`Conduit`、`TrialSpawner`、`Vault`、`CommandBlock`、`StructureBlock`、`Jigsaw`、`TestBlock` 与 `TestInstanceBlock`
+  - 原生协议 775 服务端 `tuff_server`（离线登录、背压隔离写线程、区块/实体同步、箱子/工作台/熔炉系/附魔/酿造/交易/铁砧/砂轮/切石机/锻造台/织布机/制图台/合成器/信标菜单与全套操作员方块配置包）
 - **未完成（尚不可直接用于生产）**
-  - 49 种注册方块实体中 35 种已完成具体逻辑，14 种骨架方块实体（信标、潮涌核心、刷怪笼、试炼刷怪笼、宝库、附魔台等）与 527 个长尾方块细节待补（见 [BLOCK_TODO.md](BLOCK_TODO.md)、[ITEM_TODO.md](ITEM_TODO.md)）
+  - 527 个长尾方块细节待补（见 [BLOCK_TODO.md](BLOCK_TODO.md)、[ITEM_TODO.md](ITEM_TODO.md)），以及结构/测试方块磁盘 `.nbt`/`.snbt` 导出与数据包 `TRIAL_SPAWNER_CONFIG`/`JigsawPlacement` 模板池加载
   - 服务端权威玩家碰撞/重力移动校验、爆炸对玩家击退与睡眠跳夜联动
   - Mojang 正版认证/加密/压缩、`HashedStack` 校验、通用 `DataFixer` 与原生插件 API
 
