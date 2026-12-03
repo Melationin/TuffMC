@@ -14,6 +14,7 @@
 #include "tuff/world/item/recipe.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/loot/loot_context.hpp"
@@ -1712,6 +1713,34 @@ void spawnerSave(const BlockEntity &be, nbt::Tag &out) {
   }
 }
 
+// --- CreakingHeart（`CreakingHeartBlockEntity.java:345-357`）---------------
+// `input.read("creaking", UUIDUtil.CODEC)` / `output.store("creaking", UUIDUtil.CODEC, ...)`：
+// UUID 写成 4 个 int32 的 TAG_Int_Array；空状态**不写**键。
+void creakingHeartSave(const BlockEntity &be, nbt::Tag &out) {
+  const auto &heart = static_cast<const CreakingHeartBlockEntity &>(be);
+  if (!heart.creakingUuid)
+    return;
+  const auto &uuid = *heart.creakingUuid;
+  nbt_util::putTag(out, "creaking",
+                   nbt::Tag::makeIntArray(std::vector<std::int32_t>(
+                       uuid.begin(), uuid.end())));
+}
+
+void creakingHeartLoad(BlockEntity &be, const nbt::Tag &in) {
+  auto &heart = static_cast<CreakingHeartBlockEntity &>(be);
+  heart.creakingUuid.reset();
+  heart.ticksExisted = 0;
+  if (const nbt::Tag *uuid = in.get("creaking");
+      uuid && uuid->isIntArray() && uuid->asInts().size() == 4) {
+    std::array<std::int32_t, 4> value{};
+    for (std::size_t i = 0; i < 4; ++i)
+      value[i] = uuid->asInts()[i];
+    // `setCreakingInfo(UUID)` 把 ticksExisted 归零（宽限期从读档重新开始）。
+    heart.creakingUuid = value;
+    heart.ticksExisted = 0;
+  }
+}
+
 void spawnerLoad(BlockEntity &be, const nbt::Tag &in) {
   auto &spawner = static_cast<SpawnerBlockEntity &>(be);
   auto readShort = [&in](std::string_view key, std::int16_t fallback) {
@@ -1921,6 +1950,11 @@ std::shared_ptr<SpawnerBlockEntity> spawnerEntityAt(const World &world, Pos pos)
   return world.getBlockEntity<SpawnerBlockEntity>(pos);
 }
 
+std::shared_ptr<CreakingHeartBlockEntity>
+creakingHeartEntityAt(const World &world, Pos pos) {
+  return world.getBlockEntity<CreakingHeartBlockEntity>(pos);
+}
+
 void EndGatewayBlockEntity::triggerCooldown(World &world, Pos pos,
                                             const BlockState &state,
                                             EndGatewayBlockEntity &gateway) {
@@ -2047,6 +2081,11 @@ std::shared_ptr<BlockEntity> createEnchantingTable(Pos pos,
 
 std::shared_ptr<BlockEntity> createSpawner(Pos pos, const BlockState &state) {
   return createStorage<SpawnerBlockEntity>(pos, state);
+}
+
+std::shared_ptr<BlockEntity> createCreakingHeart(Pos pos,
+                                                 const BlockState &state) {
+  return createStorage<CreakingHeartBlockEntity>(pos, state);
 }
 std::shared_ptr<BlockEntity> createEndPortal(Pos pos, const BlockState &state) {
   return createStorage<EndPortalBlockEntity>(pos, state);
@@ -2628,7 +2667,441 @@ bool spawnerTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
   return true;
 }
 
+// ===========================================================================
+// CreakingHeart 运行时（\`CreakingHeartBlockEntity.java\`）
+// ===========================================================================
+namespace {
+
+Creaking *resolveBoundCreaking(
+    World &world, const std::array<std::int32_t, 4> &uuid) {
+  for (const auto &entity : world.entities) {
+    if (!entity || entity->isRemoved() || entity->uuid != uuid)
+      continue;
+    if (auto *creaking = dynamic_cast<Creaking *>(entity.get()))
+      return creaking;
+  }
+  return nullptr;
+}
+
+bool naturalSurfaceDimension(const World &world) {
+  // 对应 \`DimensionType.hasSkyLight() && !hasCeiling()\` 的自然地表维度；
+  // 26.1 的 CREAKING_ACTIVE 时间线只注册在主世界时钟上。
+  return world.dimension().hasSkyLight && !world.dimension().hasCeiling;
+}
+
+// 对应 \`SpawnUtil.moveToPossibleSpawnPosition\` + \`ON_TOP_OF_COLLIDER_NO_LEAVES\`。
+bool moveToPossibleSpawnPosition(World &world, int spawnRangeY, Pos &searchPos) {
+  Pos abovePos = searchPos;
+  BlockState aboveState = world.getBlock(abovePos);
+  for (int y = spawnRangeY; y >= -spawnRangeY; --y) {
+    searchPos.y -= 1;
+    abovePos = searchPos.relative(Direction::Up);
+    const BlockState currentState = world.getBlock(searchPos);
+    const bool aboveFree =
+        collisionShape(world, abovePos, aboveState).empty();
+    const bool floorFull = !currentState.isAir() &&
+                           !collisionShape(world, searchPos, currentState).empty();
+    const bool notLeaves = !blockHasTag(currentState, "minecraft:leaves")
+                                .value_or(false);
+    if (aboveFree && floorFull && notLeaves) {
+      searchPos.y += 1;
+      return true;
+    }
+    aboveState = currentState;
+  }
+  return false;
+}
+
+// 对应 \`CreakingHeartBlockEntity.spawnProtector\`（SpawnUtil.trySpawnMob 的
+// SPAWNER / 5 次 / XZ=16 / Y=8 / ON_TOP_OF_COLLIDER_NO_LEAVES / checkCollisions=true）。
+Creaking *spawnProtector(World &world, Pos pos) {
+  for (int attempt = 0; attempt < CreakingHeartBlockEntity::kAttemptsPerSpawn;
+       ++attempt) {
+    const int dx = world.random.nextInt(
+                       CreakingHeartBlockEntity::kSpawnRangeXZ * 2 + 1) -
+                   CreakingHeartBlockEntity::kSpawnRangeXZ;
+    const int dz = world.random.nextInt(
+                       CreakingHeartBlockEntity::kSpawnRangeXZ * 2 + 1) -
+                   CreakingHeartBlockEntity::kSpawnRangeXZ;
+    Pos searchPos{pos.x + dx,
+                  pos.y + CreakingHeartBlockEntity::kSpawnRangeY, pos.z + dz};
+    if (!isWithinWorldBorder(searchPos) ||
+        !moveToPossibleSpawnPosition(world, CreakingHeartBlockEntity::kSpawnRangeY,
+                                     searchPos)) {
+      continue;
+    }
+    // \`level.noCollision(entityType.getSpawnAABB(...))\`：至少留出 3 格净空。
+    bool blocked = false;
+    for (int dy = 0; dy < 3 && !blocked; ++dy) {
+      const Pos cell{searchPos.x, searchPos.y + dy, searchPos.z};
+      if (!collisionShape(world, cell, world.getBlock(cell)).empty())
+        blocked = true;
+    }
+    if (blocked)
+      continue;
+
+    const Vec3 spawnPos{searchPos.x + 0.5, static_cast<double>(searchPos.y),
+                        searchPos.z + 0.5};
+    auto entity = createEntityById(world, "minecraft:creaking", spawnPos);
+    auto *creaking = dynamic_cast<Creaking *>(entity.get());
+    if (!creaking)
+      continue;
+    entity->setPos(spawnPos);
+    entity->oldPosition = spawnPos;
+    entity->yaw = world.random.nextFloat() * 360.0f;
+    entity->pitch = 0.0f;
+    creaking->setTransient(pos);
+    world.addEntity(entity);
+    return creaking;
+  }
+  return nullptr;
+}
+
+// 对应 \`Util.shuffledCopy(Direction.values(), random)\`。
+std::array<Direction, 6> shuffledDirections(World &world) {
+  std::array<Direction, 6> dirs{Direction::Down,  Direction::Up,
+                                Direction::North, Direction::South,
+                                Direction::West,  Direction::East};
+  for (int i = static_cast<int>(dirs.size()) - 1; i > 0; --i) {
+    const int j = world.random.nextInt(i + 1);
+    std::swap(dirs[static_cast<std::size_t>(i)],
+              dirs[static_cast<std::size_t>(j)]);
+  }
+  return dirs;
+}
+
+std::string_view multifaceFaceName(Direction dir) noexcept {
+  switch (dir) {
+  case Direction::Down:
+    return "down";
+  case Direction::Up:
+    return "up";
+  case Direction::North:
+    return "north";
+  case Direction::South:
+    return "south";
+  case Direction::West:
+    return "west";
+  case Direction::East:
+    return "east";
+  }
+  return "up";
+}
+
+bool multifaceHasFace(const BlockState &state, Direction dir) {
+  return state.getView(multifaceFaceName(dir), "false") == "true";
+}
+
+// 对应 \`CreakingHeartBlockEntity.spreadResin\`：从心 2 层 BFS，在相邻的空气/
+// 水源面放置 \`resin_clump\`。成功返回放置位置。
+std::optional<Pos> spreadResin(World &world, Pos origin) {
+  std::vector<std::pair<Pos, int>> queue;
+  std::vector<Pos> visited;
+  queue.emplace_back(origin, 0);
+  visited.push_back(origin);
+  std::size_t head = 0;
+  while (head < queue.size() &&
+         queue.size() < static_cast<std::size_t>(
+                             CreakingHeartBlockEntity::kMaxCount)) {
+    const auto [node, depth] = queue[head++];
+    // breadthFirstTraversal 的 visitor：把相邻的苍白橡木原木加入队列。
+    if (depth < CreakingHeartBlockEntity::kMaxDepth) {
+      for (Direction dir : shuffledDirections(world)) {
+        const Pos neighbour = node.relative(dir);
+        if (world.hasBlockTag(world.getBlock(neighbour),
+                              "minecraft:pale_oak_logs")
+                .value_or(false) &&
+            std::find(visited.begin(), visited.end(), neighbour) ==
+                visited.end()) {
+          visited.push_back(neighbour);
+          queue.emplace_back(neighbour, depth + 1);
+        }
+      }
+    }
+    // 只有原木节点才会尝试在相邻面放置树脂。
+    if (!world.hasBlockTag(world.getBlock(node), "minecraft:pale_oak_logs")
+             .value_or(false)) {
+      continue;
+    }
+    for (Direction dir : shuffledDirections(world)) {
+      const Pos neighbour = node.relative(dir);
+      const Direction oppositeDir = opposite(dir);
+      BlockState neighbourState = world.getBlock(neighbour);
+      if (neighbourState.isAir()) {
+        neighbourState = Blocks::RESIN_CLUMP.defaultState();
+      } else if (neighbourState.is(Blocks::WATER) &&
+                 spawnFluidStateAt(world, neighbour).isSource()) {
+        neighbourState =
+            Blocks::RESIN_CLUMP.defaultState().with("waterlogged", "true");
+      }
+      if (neighbourState.is(Blocks::RESIN_CLUMP) &&
+          !multifaceHasFace(neighbourState, oppositeDir)) {
+        world.setBlock(
+            neighbour,
+            neighbourState.with(multifaceFaceName(oppositeDir), "true"), 3);
+        return neighbour;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
+
+// --- CreakingHeart 运行时 --------------------------------------------------
+void creakingHeartTickServer(World &world, Pos pos, const BlockState &state,
+                             BlockEntity &be) {
+  auto *heart = blockEntityCast<CreakingHeartBlockEntity>(&be);
+  if (!heart)
+    return;
+
+  ++heart->ticksExisted;
+  const int computedOutputSignal = heart->computeAnalogOutputSignal(world);
+  if (heart->outputSignal != computedOutputSignal) {
+    heart->outputSignal = computedOutputSignal;
+    world.updateNeighbourForOutputSignal(pos, BlockRef(state.block()));
+  }
+
+  if (heart->hurtCooldown > 0)
+    --heart->hurtCooldown;
+
+  if (heart->emitter > 0) {
+    if (heart->emitter > 50) {
+      // TODO: 26.1 通过 \`sendParticles(TrailParticleOption)\` 发出朝向/背离
+      // Creaking 的树脂拖尾粒子；本仓库尚未接入粒子网络层。
+    }
+    if (heart->emitter % CreakingHeartBlockEntity::kHurtCallInterval == 0 &&
+        heart->emitterTarget.has_value()) {
+      if (auto *creaking = heart->liveProtector(world)) {
+        const auto box = creaking->boundingBox();
+        heart->emitterTarget = Vec3{(box.minX + box.maxX) * 0.5,
+                                    (box.minY + box.maxY) * 0.5,
+                                    (box.minZ + box.maxZ) * 0.5};
+      }
+      const Vec3 heartPosition{pos.x + 0.5, static_cast<double>(pos.y) + 0.5,
+                               pos.z + 0.5};
+      const float progress =
+          0.2f + 0.8f * static_cast<float>(
+                             CreakingHeartBlockEntity::kHurtCallTotalTicks -
+                             heart->emitter) /
+                     100.0f;
+      const Vec3 soundLocation =
+          (heartPosition - *heart->emitterTarget) * progress +
+          *heart->emitterTarget;
+      const Pos soundPos{static_cast<int>(std::floor(soundLocation.x)),
+                         static_cast<int>(std::floor(soundLocation.y)),
+                         static_cast<int>(std::floor(soundLocation.z))};
+      const float volume =
+          static_cast<float>(heart->emitter) / 2.0f / 100.0f + 0.5f;
+      world.playSound("minecraft:block.creaking_heart.hurt",
+                      SoundSource::Blocks, soundPos, volume, 1.0f);
+    }
+    --heart->emitter;
+  }
+
+  if (heart->ticker-- >= 0)
+    return;
+
+  heart->ticker = CreakingHeartBlockEntity::kUpdateTicks +
+                  world.random.nextInt(
+                      CreakingHeartBlockEntity::kUpdateTicksVariance);
+
+  // 对应 \`updateCreakingState\`：没有合格原木就崩解（并拆掉已绑定的 Creaking），
+  // 否则按环境属性在 awake / dormant 之间切换。
+  BlockState updatedState = state;
+  if (!heart->hasRequiredLogs(world, pos, state)) {
+    if (heart->creakingUuid) {
+      if (auto *creaking = heart->liveProtector(world))
+        creaking->tearDown(world);
+      heart->creakingUuid.reset();
+      storageSetChanged(world, pos, BlockEntityType::CreakingHeart);
+    }
+    updatedState = state.with("creaking_heart_state", "uprooted");
+  } else {
+    updatedState = state.with("creaking_heart_state",
+                              heart->isCreakingActive(world) ? "awake"
+                                                             : "dormant");
+  }
+  if (updatedState != state) {
+    world.setBlock(pos, updatedState, 3);
+    if (updatedState.getView("creaking_heart_state") == "uprooted")
+      return;
+  }
+
+  if (!heart->creakingUuid) {
+    if (updatedState.getView("creaking_heart_state") != "awake")
+      return;
+    // \`serverLevel.isSpawningMonsters()\` + \`getNearestPlayer(..., 32, false)\`。
+    if (!world.rules.spawnMobs || !world.rules.spawnMonsters ||
+        world.difficulty == Difficulty::Peaceful) {
+      return;
+    }
+    bool playerNearby = false;
+    const Vec3 heartCenter{pos.x + 0.5, static_cast<double>(pos.y) + 0.5,
+                           pos.z + 0.5};
+    for (const auto &entity : world.entities) {
+      if (!entity || entity->isRemoved() || entity->isSpectator())
+        continue;
+      const auto *player = dynamic_cast<ServerPlayer *>(entity.get());
+      if (!player || player->creative)
+        continue;
+      if (player->distanceToSqr(heartCenter) <=
+          static_cast<double>(CreakingHeartBlockEntity::kPlayerDetectionRange) *
+              CreakingHeartBlockEntity::kPlayerDetectionRange) {
+        playerNearby = true;
+        break;
+      }
+    }
+    if (!playerNearby)
+      return;
+    if (auto *creaking = spawnProtector(world, pos)) {
+      heart->creakingUuid = creaking->uuid;
+      heart->ticksExisted = 0;
+      world.playSound("minecraft:block.creaking_heart.spawn",
+                      SoundSource::Blocks, pos, 1.0f, 1.0f);
+      storageSetChanged(world, pos, BlockEntityType::CreakingHeart);
+    }
+    return;
+  }
+
+  auto *creaking = heart->liveProtector(world);
+  if (!creaking)
+    return;
+  const double distance = std::sqrt(creaking->distanceToSqr(
+      Vec3{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5}));
+  if ((!heart->isCreakingActive(world) && !creaking->persistenceRequired) ||
+      distance > static_cast<double>(
+                     CreakingHeartBlockEntity::kDistanceCreakingTooFar) ||
+      creaking->playerIsStuckInYou()) {
+    creaking->tearDown(world);
+    heart->creakingUuid.reset();
+    storageSetChanged(world, pos, BlockEntityType::CreakingHeart);
+  }
+}
+
+void creakingHeartPreRemove(World &world, Pos pos, const BlockState &,
+                            BlockEntity &be, bool) {
+  auto *heart = blockEntityCast<CreakingHeartBlockEntity>(&be);
+  if (!heart || !heart->creakingUuid)
+    return;
+  // \`removeProtector(null)\` -> \`creaking.tearDown()\` + \`clearCreakingInfo()\`。
+  if (auto *creaking = resolveBoundCreaking(world, *heart->creakingUuid))
+    creaking->tearDown(world);
+  heart->creakingUuid.reset();
+}
+
+int creakingHeartAnalogOutput(World &, Pos, const BlockState &state,
+                              const BlockEntity &be) {
+  const auto *heart = blockEntityCast<CreakingHeartBlockEntity>(&be);
+  if (!heart)
+    return 0;
+  // \`CreakingHeartBlock.getAnalogOutputSignal\`：uprooted 恒为 0。
+  if (state.getView("creaking_heart_state") == "uprooted")
+    return 0;
+  return heart->outputSignal;
+}
+
+void creakingHeartHurt(World &world, Pos pos, CreakingHeartBlockEntity &heart) {
+  if (!heart.creakingUuid)
+    return;
+  BlockState heartState = world.getBlock(pos);
+  if (!heartState.is(Blocks::CREAKING_HEART))
+    heartState = heart.cachedState;
+  // 只有 `natural=true` 的天然心才会喷树脂（人为放置的心只做受击反馈）。
+  if (heartState.getView("natural", "false") != "true")
+    return;
+  auto *creaking = resolveBoundCreaking(world, *heart.creakingUuid);
+  if (!creaking)
+    return;
+  // \`if (this.emitter <= 0)\`：脉冲期间不能再次喷树脂。
+  if (heart.emitter > 0 || heart.hurtCooldown > 0)
+    return;
+  // TODO: \`emitParticles(serverLevel, 20, false)\` 的拖尾粒子尚未接入。
+  if (heartState.getView("creaking_heart_state") == "awake") {
+    // \`nextIntBetweenInclusive(2, 3)\`
+    const int numberOfClumps = 2 + world.random.nextInt(2);
+    for (int i = 0; i < numberOfClumps; ++i) {
+      if (auto placed = spreadResin(world, pos)) {
+        world.playSound("minecraft:block.resin.place", SoundSource::Blocks,
+                        *placed, 1.0f, 1.0f);
+        world.gameEvent(GameEventId::BlockPlace, *placed,
+                        GameEventContext::of(heartState));
+      }
+    }
+  }
+  const auto box = creaking->boundingBox();
+  heart.emitter = CreakingHeartBlockEntity::kHurtCallTotalTicks;
+  heart.hurtCooldown = CreakingHeartBlockEntity::kHurtCallTotalTicks;
+  heart.emitterTarget = Vec3{(box.minX + box.maxX) * 0.5,
+                             (box.minY + box.maxY) * 0.5,
+                             (box.minZ + box.maxZ) * 0.5};
+}
+
 } // namespace storage_detail
+
+// --- CreakingHeartBlockEntity 成员 ----------------------------------------
+bool CreakingHeartBlockEntity::hasRequiredLogs(const World &world, Pos pos,
+                                               const BlockState &state) const {
+  // \`CreakingHeartBlock.hasRequiredLogs\`：axis 两端的邻居都必须是
+  // \`#minecraft:pale_oak_logs\`，且邻居的 axis 属性与本方块一致。
+  const std::string_view axis = state.getView("axis", "y");
+  auto isMatchingLog = [&](Direction dir) {
+    const BlockState neighbour = world.getBlock(pos.relative(dir));
+    return world.hasBlockTag(neighbour, "minecraft:pale_oak_logs")
+               .value_or(false) &&
+           neighbour.getView("axis", "y") == axis;
+  };
+  if (axis == "x")
+    return isMatchingLog(Direction::East) && isMatchingLog(Direction::West);
+  if (axis == "z")
+    return isMatchingLog(Direction::South) && isMatchingLog(Direction::North);
+  return isMatchingLog(Direction::Up) && isMatchingLog(Direction::Down);
+}
+
+bool CreakingHeartBlockEntity::isCreakingActive(const World &world) const {
+  // 对应 26.1 \`EnvironmentAttributes.CREAKING_ACTIVE\` 的主世界时间线
+  // + 雷暴修正：自然地表维度夜间 12600..23400 或雷暴时为 true。
+  if (!world.dimension().hasSkyLight || world.dimension().hasCeiling)
+    return false;
+  if (world.isThundering())
+    return true;
+  std::int64_t dayTicks = world.dayTime() % 24000;
+  if (dayTicks < 0)
+    dayTicks += 24000;
+  return dayTicks >= 12600 && dayTicks < 23401;
+}
+
+Creaking *CreakingHeartBlockEntity::liveProtector(World &world) {
+  if (!creakingUuid)
+    return nullptr;
+  for (const auto &entity : world.entities) {
+    if (!entity || entity->isRemoved() || entity->uuid != *creakingUuid)
+      continue;
+    if (auto *creaking = dynamic_cast<Creaking *>(entity.get()))
+      return creaking;
+  }
+  // \`getCreakingProtector\` 的宽限期：连续 30 刻找不到实体才清空绑定。
+  if (ticksExisted >= kTicksGracePeriod) {
+    creakingUuid.reset();
+    storageSetChanged(world, pos, BlockEntityType::CreakingHeart);
+  }
+  return nullptr;
+}
+
+int CreakingHeartBlockEntity::computeAnalogOutputSignal(World &world) {
+  if (!creakingUuid)
+    return 0;
+  auto *creaking = liveProtector(world);
+  if (!creaking)
+    return 0;
+  const double distance = std::sqrt(creaking->distanceToSqr(
+      Vec3{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5}));
+  const double scaledDistance =
+      std::clamp(distance, 0.0, static_cast<double>(kCreakingRoamingRadius)) /
+      static_cast<double>(kCreakingRoamingRadius);
+  return 15 - static_cast<int>(std::floor(scaledDistance * 15.0));
+}
 
 // ===========================================================================
 // 方块交互（useItemOn / useWithoutItem）

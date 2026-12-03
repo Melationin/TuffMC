@@ -1,4 +1,5 @@
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
@@ -582,9 +583,6 @@ void Creaking::tick(World &world) {
                            hp->z + 0.5};
     const bool withinHeartRange =
         (position - heartCenter).lengthSqr() <= kHeartMaxDistanceSqr;
-    // TODO: once full CreakingHeartBlockEntity runtime state (creakingInfo /
-    // resin emitter / serverTick) replaces SkeletonBlockEntity, verify
-    // `creakingHeartBlockEntity.isProtector(this)` and trigger `creakingHurt()`.
     if (!validHeart || !withinHeartRange) {
       if (!isTearingDown())
         setTearingDown();
@@ -678,6 +676,20 @@ bool Creaking::hurtServer(World &world, const DamageSource &source,
                   GameEventContext::of(this));
   world.playEntitySound("minecraft:entity.creaking.sway", SoundSource::Hostile,
                         *this, 1.0f, 1.0f);
+
+  // 对应 `blameSourceForDamage(source)`：只有玩家负责的伤害才触发心喷树脂。
+  ServerPlayer *responsiblePlayer = nullptr;
+  if (auto *player = dynamic_cast<ServerPlayer *>(causing))
+    responsiblePlayer = player;
+  else if (auto *player = dynamic_cast<ServerPlayer *>(direct))
+    responsiblePlayer = player;
+  if (responsiblePlayer) {
+    // `getBlockEntity(homePos) instanceof CreakingHeartBlockEntity &&
+    //  isProtector(this)`：BE 保存的 UUID 必须就是这只 Creaking。
+    auto heart = creakingHeartEntityAt(world, *hp);
+    if (heart && heart->creakingUuid && *heart->creakingUuid == uuid)
+      storage_detail::creakingHeartHurt(world, *hp, *heart);
+  }
   return true;
 }
 

@@ -238,6 +238,13 @@ void testCreaking() {
                      1.0625) < 1e-6);
 
   const Pos heartPos{0, 65, -4};
+  // 26.1 `CreakingHeartBlock.hasRequiredLogs` 要求 axis 两端都是苍白橡木原木；
+  // 夜间（dayTime=18000）才满足 `CREAKING_ACTIVE`，避免心被 tick 成 dormant。
+  world.setBlock(heartPos.relative(Direction::Down),
+                 Blocks::PALE_OAK_LOG.defaultState(), 18);
+  world.setBlock(heartPos.relative(Direction::Up),
+                 Blocks::PALE_OAK_LOG.defaultState(), 18);
+  world.setDayTime(18000);
   world.setBlock(
       heartPos,
       Blocks::CREAKING_HEART.defaultState().with("creaking_heart_state",
@@ -304,6 +311,8 @@ void testCreaking() {
   }
 
   // Missing / uprooted heart triggers 45-tick teardown -> entity removed.
+  // 同时移除上端原木，让 `hasRequiredLogs` 为假、心保持 uprooted。
+  world.setBlock(heartPos.relative(Direction::Up), BlockState{}, 18);
   world.setBlock(
       heartPos,
       Blocks::CREAKING_HEART.defaultState().with("creaking_heart_state",

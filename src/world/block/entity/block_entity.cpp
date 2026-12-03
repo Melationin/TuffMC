@@ -739,8 +739,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::Sign>;
   case BlockEntityType::HangingSign:
     return &createSkeletonBlockEntity<BlockEntityType::HangingSign>;
-  case BlockEntityType::CreakingHeart:
-    return &createSkeletonBlockEntity<BlockEntityType::CreakingHeart>;
   case BlockEntityType::Jukebox:
     return &createSkeletonBlockEntity<BlockEntityType::Jukebox>;
   case BlockEntityType::Beacon:
@@ -973,6 +971,12 @@ bool spawnerBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
   return true;
 }
 
+bool creakingHeartBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  // `getUpdateTag() = saveCustomOnly(...)`：只含 `creaking`（若已绑定）。
+  storage_detail::creakingHeartSave(be, out);
+  return true;
+}
+
 bool shelfBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
   storage_detail::shelfSave(be, out);
   return true;
@@ -1146,8 +1150,16 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::spawnerTriggerEvent,
                     &spawnerBuildUpdateTag),
     // 11
-    makeSkeletonDesc(BlockEntityType::CreakingHeart,
-                     "minecraft:creaking_heart", kCreakingHeartNbtFields),
+    makeStorageDesc(BlockEntityType::CreakingHeart, "minecraft:creaking_heart",
+                    kCreakingHeartNbtFields,
+                    &storage_detail::createCreakingHeart,
+                    &storage_detail::creakingHeartSave,
+                    &storage_detail::creakingHeartLoad,
+                    &storage_detail::creakingHeartPreRemove,
+                    &storage_detail::creakingHeartAnalogOutput,
+                    &storage_detail::creakingHeartTickServer,
+                    /*needsGenericTicker=*/true, nullptr,
+                    &creakingHeartBuildUpdateTag),
     // 12
     BlockEntityTypeDesc{
         .type = BlockEntityType::Piston,
@@ -1601,7 +1613,6 @@ BlockEntityType blockEntityTypeById(std::string_view id) noexcept {
 // 本批次又把 MobSpawner 提升为 `SpawnerBlockEntity`，它们都不再属于这里。
 bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   switch (t) {
-  case BlockEntityType::CreakingHeart:
   case BlockEntityType::Beacon:
   case BlockEntityType::StructureBlock:
   case BlockEntityType::CommandBlock:

@@ -40,6 +40,8 @@ std::shared_ptr<BlockEntity> createEnchantingTable(Pos pos,
                                                    const BlockState &state);
 std::shared_ptr<BlockEntity> createEndPortal(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createSpawner(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createCreakingHeart(Pos pos,
+                                                 const BlockState &state);
 
 // `BlockEntityTypeDesc::SaveAdditionalFn` / `LoadAdditionalFn`
 void signSave(const BlockEntity &be, nbt::Tag &out);
@@ -82,6 +84,8 @@ void endPortalSave(const BlockEntity &be, nbt::Tag &out);
 void endPortalLoad(BlockEntity &be, const nbt::Tag &in);
 void spawnerSave(const BlockEntity &be, nbt::Tag &out);
 void spawnerLoad(BlockEntity &be, const nbt::Tag &in);
+void creakingHeartSave(const BlockEntity &be, nbt::Tag &out);
+void creakingHeartLoad(BlockEntity &be, const nbt::Tag &in);
 
 // `BlockEntityTypeDesc::PreRemoveSideEffectsFn`
 void signPreRemove(World &world, Pos pos, const BlockState &state,
@@ -112,6 +116,8 @@ void copperGolemStatuePreRemove(World &world, Pos pos, const BlockState &state,
                                 BlockEntity &be, bool dropItems);
 void bellPreRemove(World &world, Pos pos, const BlockState &state,
                    BlockEntity &be, bool dropItems);
+void creakingHeartPreRemove(World &world, Pos pos, const BlockState &state,
+                            BlockEntity &be, bool dropItems);
 
 // `BlockEntityTypeDesc::AnalogOutputFn`
 int lecternAnalogOutput(World &world, Pos pos, const BlockState &state,
@@ -123,6 +129,8 @@ int chiseledBookshelfAnalogOutput(World &world, Pos pos,
                                   const BlockEntity &be);
 int decoratedPotAnalogOutput(World &world, Pos pos, const BlockState &state,
                              const BlockEntity &be);
+int creakingHeartAnalogOutput(World &world, Pos pos, const BlockState &state,
+                              const BlockEntity &be);
 
 // `BlockEntityTypeDesc::TickServerFn`（营火：点燃时烹饪，熄灭时回退进度）
 void campfireTickServer(World &world, Pos pos, const BlockState &state,
@@ -142,6 +150,9 @@ void daylightDetectorTickServer(World &world, Pos pos, const BlockState &state,
 // `BlockEntityTypeDesc::TickServerFn`（刷怪笼：对应 `BaseSpawner.serverTick`）
 void spawnerTickServer(World &world, Pos pos, const BlockState &state,
                        BlockEntity &be);
+// `BlockEntityTypeDesc::TickServerFn`（嘎枝之心：`CreakingHeartBlockEntity.serverTick`）
+void creakingHeartTickServer(World &world, Pos pos, const BlockState &state,
+                             BlockEntity &be);
 
 // `BlockEntityTypeDesc::TriggerEventFn`
 bool decoratedPotTriggerEvent(World &world, Pos pos, const BlockState &state,

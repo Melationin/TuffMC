@@ -24,6 +24,7 @@
 namespace tuff {
 
 class Block;
+class Creaking;
 class Entity;
 class LivingEntity;
 class ServerPlayer;
@@ -702,10 +703,67 @@ struct SpawnerBlockEntity final : BlockEntity {
   bool spawnPotentialsEmpty() const;
 };
 
+// ---------------------------------------------------------------------------
+// 21. CreakingHeartBlockEntity（`CreakingHeartBlockEntity.java`）
+//
+// 持久化只有一个键：`creaking`（可选 UUID，按 `UUIDUtil.CODEC` 写成 4 个
+// int32 的 TAG_Int_Array）。空状态**不写**该键，保证「空状态 save -> load -> save」
+// 逐字节恒等（`testEveryTypeRoundTripsEmptyState`）。
+// 其余成员（ticksExisted / ticker / emitter / emitterTarget / outputSignal /
+// hurtCooldown）都是运行时状态，与原版一样不落盘。
+// ---------------------------------------------------------------------------
+struct CreakingHeartBlockEntity final : BlockEntity {
+  static constexpr int kPlayerDetectionRange = 32;
+  static constexpr int kCreakingRoamingRadius = 32;
+  static constexpr int kDistanceCreakingTooFar = 34;
+  static constexpr int kSpawnRangeXZ = 16;
+  static constexpr int kSpawnRangeY = 8;
+  static constexpr int kAttemptsPerSpawn = 5;
+  static constexpr int kUpdateTicks = 20;
+  static constexpr int kUpdateTicksVariance = 5;
+  static constexpr int kHurtCallTotalTicks = 100;
+  static constexpr int kNumberHurtCalls = 10;
+  static constexpr int kHurtCallInterval = 10;
+  static constexpr int kMaxDepth = 2;
+  static constexpr int kMaxCount = 64;
+  static constexpr int kTicksGracePeriod = 30;
+
+  CreakingHeartBlockEntity() : BlockEntity(BlockEntityType::CreakingHeart) {}
+  explicit CreakingHeartBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::CreakingHeart, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::CreakingHeart;
+  }
+
+  // 对应 Java 的 `Either<Creaking, UUID> creakingInfo`：本仓库只在 BE 里保存
+  // UUID，活体 Creaking 通过 `World::entities` 按 UUID 解析。
+  std::optional<std::array<std::int32_t, 4>> creakingUuid;
+  int ticksExisted = 0;
+  int ticker = 0;
+  int emitter = 0;
+  int outputSignal = 0;
+  int hurtCooldown = 0;
+  std::optional<Vec3> emitterTarget;
+
+  // 对应 `CreakingHeartBlock.hasRequiredLogs`：沿 `axis` 正负两侧的邻居都必须是
+  // `#minecraft:pale_oak_logs` 且 `axis` 属性一致。
+  bool hasRequiredLogs(const World &world, Pos pos,
+                       const BlockState &state) const;
+  // 对应 26.1 `EnvironmentAttributes.CREAKING_ACTIVE`：自然地表维度夜间
+  //（12600 <= dayTime % 24000 < 23401）或雷暴。
+  bool isCreakingActive(const World &world) const;
+  // 按 UUID 找活体守护者；找不到且超过 30 刻宽限期则清空绑定。
+  Creaking *liveProtector(World &world);
+  // 对应 `computeAnalogOutputSignal`。
+  int computeAnalogOutputSignal(World &world);
+};
+
 static_assert(!std::is_polymorphic_v<DaylightDetectorBlockEntity>);
 static_assert(!std::is_polymorphic_v<EnchantingTableBlockEntity>);
 static_assert(!std::is_polymorphic_v<EndPortalBlockEntity>);
 static_assert(!std::is_polymorphic_v<SpawnerBlockEntity>);
+static_assert(!std::is_polymorphic_v<CreakingHeartBlockEntity>);
 
 // 世界侧强类型访问器（对应原版 `level.getBlockEntity(pos) instanceof X`）。
 std::shared_ptr<SignBlockEntity> signEntityAt(const World &world, Pos pos);
@@ -734,6 +792,8 @@ enchantingTableEntityAt(const World &world, Pos pos);
 std::shared_ptr<EndPortalBlockEntity> endPortalEntityAt(const World &world,
                                                         Pos pos);
 std::shared_ptr<SpawnerBlockEntity> spawnerEntityAt(const World &world, Pos pos);
+std::shared_ptr<CreakingHeartBlockEntity>
+creakingHeartEntityAt(const World &world, Pos pos);
 
 // 敲响钟（对应 `BellBlock.attemptToRing`）。
 bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
@@ -762,6 +822,17 @@ int beehiveAnalogOutput(World &world, Pos pos, const BlockState &state,
 // `DaylightDetectorBlock.tickEntity`：每 20 刻重算 `power`。
 void daylightDetectorTickServer(World &world, Pos pos, const BlockState &state,
                                 BlockEntity &be);
+// `CreakingHeartBlockEntity.serverTick`（含状态迁移、守护者生成/销毁与模拟输出）。
+void creakingHeartTickServer(World &world, Pos pos, const BlockState &state,
+                             BlockEntity &be);
+// `CreakingHeartBlockEntity.preRemoveSideEffects`：拆除绑定的 Creaking。
+void creakingHeartPreRemove(World &world, Pos pos, const BlockState &state,
+                            BlockEntity &be, bool dropItems);
+// `CreakingHeartBlockEntity.getAnalogOutputSignal`。
+int creakingHeartAnalogOutput(World &world, Pos pos, const BlockState &state,
+                              const BlockEntity &be);
+// `CreakingHeartBlockEntity.creakingHurt`：树脂脉冲与 `spreadResin`。
+void creakingHeartHurt(World &world, Pos pos, CreakingHeartBlockEntity &heart);
 } // namespace storage_detail
 
 // 对应 `DaylightDetectorBlock.updateSignalStrength(state, level, pos)`：

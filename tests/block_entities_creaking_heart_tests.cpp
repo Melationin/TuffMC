@@ -1,0 +1,439 @@
+#include "tuff/core/nbt.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/level/engine_types.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_game_rules.hpp"
+
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+using namespace tuff;
+
+// CreakingHeartBlockEntity（\`CreakingHeartBlockEntity.java\` +
+// \`CreakingHeartBlock.java\`）行为断言：
+//   1. \`creaking\` UUID 的 IntArray 往返；空状态不写键；extraNbt 保留。
+//   2. 日志对齐状态迁移：uprooted -> dormant（白天，有原木）-> awake（夜间）。
+//   3. 怪物生成开启 + 夜间 + 32 格内生存玩家时生成并绑定 Creaking；
+//      原木消失 / 方块移除时拆除。
+//   4. \`creakingHurt\` 在 natural=true 时向相邻苍白橡木原木喷树脂。
+//   5. 距离模拟输出 0（未绑定）与 15..0 缩放。
+//   6. 类型识别：不再是骨架类型且零虚表。
+namespace {
+
+const BlockState airState() { return Blocks::AIR.defaultState(); }
+
+bool nbtEqual(const nbt::Tag &a, const nbt::Tag &b) {
+  if (a.type() != b.type())
+    return false;
+  switch (a.type()) {
+  case 0:
+    return true;
+  case 1:
+  case 2:
+  case 3:
+  case 4:
+    return a.asNumber() == b.asNumber();
+  case 5:
+  case 6:
+    return a.asReal() == b.asReal();
+  case 7:
+    return a.asBytes() == b.asBytes();
+  case 8:
+    return a.asStringView() == b.asStringView();
+  case 9: {
+    if (a.listElementType() != b.listElementType() ||
+        a.asList().size() != b.asList().size())
+      return false;
+    for (std::size_t i = 0; i < a.asList().size(); ++i)
+      if (!nbtEqual(a.asList()[i], b.asList()[i]))
+        return false;
+    return true;
+  }
+  case 10: {
+    const auto &ca = a.asCompound();
+    const auto &cb = b.asCompound();
+    if (ca.size() != cb.size())
+      return false;
+    auto ai = ca.begin();
+    auto bi = cb.begin();
+    for (; ai != ca.end(); ++ai, ++bi) {
+      if (ai->first != bi->first || !nbtEqual(ai->second, bi->second))
+        return false;
+    }
+    return true;
+  }
+  case 11:
+    return a.asInts() == b.asInts();
+  case 12:
+    return a.asLongs() == b.asLongs();
+  default:
+    return false;
+  }
+}
+
+const nbt::Tag *field(const nbt::Tag &tag, std::string_view key) {
+  return tag.get(std::string(key));
+}
+
+void fillFloor(World &world, int minX, int maxX, int y, int minZ, int maxZ) {
+  for (int x = minX; x <= maxX; ++x)
+    for (int z = minZ; z <= maxZ; ++z) {
+      world.loadChunk(x >> 4, z >> 4);
+      world.rawSetBlock(Pos{x, y, z}, Blocks::STONE.defaultState());
+    }
+}
+
+BlockState heartState(bool natural, std::string_view heartStateValue) {
+  return Blocks::CREAKING_HEART.defaultState()
+      .with("axis", "y")
+      .with("natural", natural ? "true" : "false")
+      .with("creaking_heart_state", heartStateValue);
+}
+
+std::shared_ptr<CreakingHeartBlockEntity>
+placeHeart(World &world, Pos pos, bool natural = true,
+           std::string_view state = "awake") {
+  world.loadChunk(pos.x >> 4, pos.z >> 4);
+  world.setBlock(pos, heartState(natural, state), 18);
+  auto heart = creakingHeartEntityAt(world, pos);
+  assert(heart != nullptr);
+  return heart;
+}
+
+void tickHeart(World &world, Pos pos, int times = 1) {
+  const BlockEntityTypeDesc &desc =
+      blockEntityTypeDesc(BlockEntityType::CreakingHeart);
+  assert(desc.tickServer != nullptr);
+  for (int i = 0; i < times; ++i) {
+    auto be = world.getBlockEntity(pos);
+    if (!be)
+      return;
+    desc.tickServer(world, pos, world.getBlock(pos), *be);
+  }
+}
+
+std::shared_ptr<ServerPlayer> spawnPlayer(World &world, Vec3 pos,
+                                          const char *name = "Tester") {
+  auto player = std::make_shared<ServerPlayer>(world, pos, name);
+  player->creative = false;
+  world.addEntity(player);
+  return player;
+}
+
+std::shared_ptr<Creaking> addBoundCreaking(World &world, Pos heartPos,
+                                           Vec3 position) {
+  auto creaking = std::make_shared<Creaking>();
+  creaking->setPos(position);
+  creaking->onGround = true;
+  creaking->setTransient(heartPos);
+  world.addEntity(creaking);
+  return creaking;
+}
+
+// ===========================================================================
+// 1. NBT
+// ===========================================================================
+void testNbtRoundTrip() {
+  // 空状态：不写 \`creaking\` 键，load -> save 逐字节恒等。
+  {
+    auto empty = blockEntityTypeDesc(BlockEntityType::CreakingHeart)
+                     .create({4, 64, -9}, heartState(true, "uprooted"));
+    assert(empty != nullptr);
+    const nbt::Tag first = saveBlockEntityWithId(*empty);
+    assert(field(first, "creaking") == nullptr);
+    auto loaded = loadBlockEntityFromNbt(first, heartState(true, "uprooted"));
+    assert(loaded != nullptr);
+    assert(nbtEqual(first, saveBlockEntityWithId(*loaded)));
+  }
+
+  // 绑定 UUID：TAG_Int_Array，4 个 int32。
+  {
+    auto heart = std::make_shared<CreakingHeartBlockEntity>(
+        Pos{3, 65, -7}, heartState(true, "awake"));
+    heart->creakingUuid = std::array<std::int32_t, 4>{0x11223344, -7, 0, 42};
+    const nbt::Tag saved = saveBlockEntityWithId(*heart);
+    const nbt::Tag *uuid = field(saved, "creaking");
+    assert(uuid != nullptr && uuid->isIntArray());
+    assert(uuid->asInts().size() == 4);
+    assert(uuid->asInts()[0] == 0x11223344);
+    assert(uuid->asInts()[1] == -7);
+    assert(uuid->asInts()[3] == 42);
+
+    auto loaded =
+        blockEntityCast<CreakingHeartBlockEntity>(
+            loadBlockEntityFromNbt(saved, heartState(true, "awake")));
+    assert(loaded != nullptr);
+    assert(loaded->creakingUuid.has_value());
+    assert(*loaded->creakingUuid == *heart->creakingUuid);
+    assert(nbtEqual(saved, saveBlockEntityWithId(*loaded)));
+  }
+
+  // 未知键经 extraNbt 原样保留。
+  {
+    nbt::Tag tag = nbt::Tag::makeCompound();
+    tag.put("id", nbt::Tag::makeString("minecraft:creaking_heart"));
+    tag.put("x", nbt::Tag::makeInt(1));
+    tag.put("y", nbt::Tag::makeInt(64));
+    tag.put("z", nbt::Tag::makeInt(2));
+    tag.put("creaking",
+            nbt::Tag::makeIntArray({9, 8, 7, 6}));
+    nbt::Tag unknown = nbt::Tag::makeCompound();
+    unknown.put("nested", nbt::Tag::makeString("keep-me"));
+    tag.put("CustomUnknown", std::move(unknown));
+
+    auto loaded = loadBlockEntityFromNbt(tag, heartState(true, "awake"));
+    assert(loaded != nullptr);
+    const nbt::Tag saved = saveBlockEntityWithId(*loaded);
+    const nbt::Tag *custom = field(saved, "CustomUnknown");
+    assert(custom != nullptr && custom->isCompound());
+    const nbt::Tag *nested = field(*custom, "nested");
+    assert(nested != nullptr && nested->isString());
+    assert(nested->asStringView() == "keep-me");
+    assert(loaded->extraNbt != nullptr);
+  }
+}
+
+// ===========================================================================
+// 2. 日志对齐状态迁移
+// ===========================================================================
+void testLogAlignmentTransitions() {
+  World world;
+  world.setSeed(1234);
+  world.rules.spawnMobs = false;
+  fillFloor(world, -4, 4, 63, -4, 4);
+  const Pos heartPos{0, 65, 0};
+
+  auto heart = placeHeart(world, heartPos, true, "uprooted");
+  // 没有原木：即使白天也保持 uprooted。
+  world.setDayTime(6000);
+  tickHeart(world, heartPos, 30);
+  assert(world.getBlock(heartPos).getView("creaking_heart_state") ==
+         "uprooted");
+
+  // 放上、下两根同轴苍白橡木原木 -> 白天 dormant。
+  world.setBlock(heartPos.relative(Direction::Down),
+                 Blocks::PALE_OAK_LOG.defaultState(), 18);
+  world.setBlock(heartPos.relative(Direction::Up),
+                 Blocks::PALE_OAK_LOG.defaultState(), 18);
+  tickHeart(world, heartPos, 30);
+  assert(world.getBlock(heartPos).getView("creaking_heart_state") ==
+         "dormant");
+
+  // 夜间（26.1 CREAKING_ACTIVE 时间线 12600..23401）-> awake。
+  world.setDayTime(18000);
+  tickHeart(world, heartPos, 30);
+  assert(world.getBlock(heartPos).getView("creaking_heart_state") == "awake");
+
+  // 原木消失 -> uprooted。
+  world.setBlock(heartPos.relative(Direction::Down), airState(), 18);
+  world.setBlock(heartPos.relative(Direction::Up), airState(), 18);
+  tickHeart(world, heartPos, 30);
+  assert(world.getBlock(heartPos).getView("creaking_heart_state") ==
+         "uprooted");
+}
+
+// ===========================================================================
+// 3. 生成 / 绑定 / 拆除
+// ===========================================================================
+void testSpawnBindAndTearDown() {
+  World world;
+  world.setSeed(777);
+  world.difficulty = Difficulty::Normal;
+  world.rules.spawnMobs = true;
+  world.rules.spawnMonsters = true;
+  fillFloor(world, -20, 20, 63, -20, 20);
+  world.setDayTime(18000);
+  const Pos heartPos{0, 65, 0};
+  world.setBlock(heartPos.relative(Direction::Down),
+                 Blocks::PALE_OAK_LOG.defaultState(), 18);
+  world.setBlock(heartPos.relative(Direction::Up),
+                 Blocks::PALE_OAK_LOG.defaultState(), 18);
+  auto heart = placeHeart(world, heartPos, true, "awake");
+  spawnPlayer(world, Vec3{0.5, 64.0, 8.5});
+
+  for (int i = 0; i < 200 && !heart->creakingUuid; ++i)
+    tickHeart(world, heartPos);
+  assert(heart->creakingUuid.has_value());
+  assert(world.getBlock(heartPos).getView("creaking_heart_state") == "awake");
+
+  std::shared_ptr<Creaking> bound;
+  for (const auto &entity : world.entities) {
+    if (!entity || entity->uuid != *heart->creakingUuid)
+      continue;
+    bound = std::dynamic_pointer_cast<Creaking>(entity);
+  }
+  assert(bound != nullptr);
+  assert(bound->getHomePos().has_value());
+  assert(*bound->getHomePos() == heartPos);
+  assert(!bound->isRemoved());
+
+  // 原木消失 -> tick 把心打回 uprooted 并拆除守护者。
+  world.setBlock(heartPos.relative(Direction::Down), airState(), 18);
+  world.setBlock(heartPos.relative(Direction::Up), airState(), 18);
+  tickHeart(world, heartPos, 30);
+  assert(!heart->creakingUuid.has_value());
+  assert(bound->isRemoved());
+}
+
+void testPreRemoveTearsDownProtector() {
+  World world;
+  world.setSeed(99);
+  fillFloor(world, -4, 4, 63, -4, 4);
+  const Pos heartPos{0, 65, 0};
+  world.setBlock(heartPos.relative(Direction::Down),
+                 Blocks::PALE_OAK_LOG.defaultState(), 18);
+  world.setBlock(heartPos.relative(Direction::Up),
+                 Blocks::PALE_OAK_LOG.defaultState(), 18);
+  auto heart = placeHeart(world, heartPos, true, "awake");
+  auto creaking = addBoundCreaking(world, heartPos, Vec3{3.5, 64.0, 3.5});
+  heart->creakingUuid = creaking->uuid;
+  assert(!creaking->isRemoved());
+
+  // 破坏心方块 -> \`preRemoveSideEffects\` 拆除守护者。
+  world.setBlock(heartPos, airState(), 3);
+  assert(world.getBlock(heartPos).isAir());
+  assert(creaking->isRemoved());
+}
+
+// ===========================================================================
+// 4. creakingHurt -> spreadResin
+// ===========================================================================
+bool hasResinNear(const World &world, Pos center, int radius) {
+  for (int x = center.x - radius; x <= center.x + radius; ++x)
+    for (int y = center.y - radius; y <= center.y + radius; ++y)
+      for (int z = center.z - radius; z <= center.z + radius; ++z)
+        if (world.getBlock(Pos{x, y, z}).is(Blocks::RESIN_CLUMP))
+          return true;
+  return false;
+}
+
+void testHurtSpreadsResinOnlyWhenNatural() {
+  // natural=true：喷树脂。
+  {
+    World world;
+    world.setSeed(4242);
+    world.setDayTime(18000);
+    fillFloor(world, -4, 4, 63, -4, 4);
+    const Pos heartPos{0, 65, 0};
+    world.setBlock(heartPos.relative(Direction::Down),
+                   Blocks::PALE_OAK_LOG.defaultState(), 18);
+    world.setBlock(heartPos.relative(Direction::Up),
+                   Blocks::PALE_OAK_LOG.defaultState(), 18);
+    auto heart = placeHeart(world, heartPos, true, "awake");
+    auto creaking = addBoundCreaking(world, heartPos, Vec3{1.5, 64.0, 1.5});
+    heart->creakingUuid = creaking->uuid;
+
+    storage_detail::creakingHeartHurt(world, heartPos, *heart);
+    assert(hasResinNear(world, heartPos, 3));
+    assert(heart->emitter == CreakingHeartBlockEntity::kHurtCallTotalTicks);
+  }
+
+  // natural=false：不喷树脂。
+  {
+    World world;
+    world.setSeed(4242);
+    world.setDayTime(18000);
+    fillFloor(world, -4, 4, 63, -4, 4);
+    const Pos heartPos{0, 65, 0};
+    world.setBlock(heartPos.relative(Direction::Down),
+                   Blocks::PALE_OAK_LOG.defaultState(), 18);
+    world.setBlock(heartPos.relative(Direction::Up),
+                   Blocks::PALE_OAK_LOG.defaultState(), 18);
+    auto heart = placeHeart(world, heartPos, false, "awake");
+    auto creaking = addBoundCreaking(world, heartPos, Vec3{1.5, 64.0, 1.5});
+    heart->creakingUuid = creaking->uuid;
+
+    storage_detail::creakingHeartHurt(world, heartPos, *heart);
+    assert(!hasResinNear(world, heartPos, 3));
+    assert(heart->emitter == 0);
+  }
+}
+
+// ===========================================================================
+// 5. 距离模拟输出
+// ===========================================================================
+void testAnalogOutputByDistance() {
+  World world;
+  world.setSeed(5);
+  fillFloor(world, -4, 4, 63, -4, 4);
+  const Pos heartPos{0, 65, 0};
+  auto heart = placeHeart(world, heartPos, true, "awake");
+
+  // 未绑定 -> 0。
+  assert(heart->computeAnalogOutputSignal(world) == 0);
+
+  auto creaking = addBoundCreaking(world, heartPos, Vec3{0.5, 65.0, 0.5});
+  heart->creakingUuid = creaking->uuid;
+  // 距离 0 -> 15。
+  assert(heart->computeAnalogOutputSignal(world) == 15);
+  tickHeart(world, heartPos, 1);
+  assert(heart->outputSignal == 15);
+  assert(storage_detail::creakingHeartAnalogOutput(
+             world, heartPos, world.getBlock(heartPos), *heart) == 15);
+
+  // 距离 16 -> 15 - floor(16/32*15) = 8。
+  creaking->setPos(Vec3{16.5, 65.0, 0.5});
+  assert(heart->computeAnalogOutputSignal(world) == 8);
+
+  // 距离 32 -> 0。
+  creaking->setPos(Vec3{32.5, 65.0, 0.5});
+  assert(heart->computeAnalogOutputSignal(world) == 0);
+
+  // uprooted 的模拟输出恒为 0。
+  assert(storage_detail::creakingHeartAnalogOutput(
+             world, heartPos, heartState(true, "uprooted"), *heart) == 0);
+}
+
+// ===========================================================================
+// 6. 类型识别与注册表
+// ===========================================================================
+void testRegistryPromotion() {
+  assert(!SkeletonBlockEntity::isSkeletonType(BlockEntityType::CreakingHeart));
+  static_assert(!std::is_polymorphic_v<CreakingHeartBlockEntity>);
+  const BlockEntityTypeDesc &desc =
+      blockEntityTypeDesc(BlockEntityType::CreakingHeart);
+  assert(desc.create != nullptr);
+  assert(desc.saveAdditional != nullptr);
+  assert(desc.loadAdditional != nullptr);
+  assert(desc.tickServer != nullptr);
+  assert(desc.preRemoveSideEffects != nullptr);
+  assert(desc.analogOutput != nullptr);
+  assert(desc.hasGenericTicker());
+  assert(desc.clientSynced());
+  assert(desc.buildUpdateTag != nullptr);
+
+  // buildUpdateTag 对应 Java \`getUpdateTag = saveCustomOnly\`。
+  auto heart = std::make_shared<CreakingHeartBlockEntity>(
+      Pos{0, 64, 0}, heartState(true, "awake"));
+  heart->creakingUuid = std::array<std::int32_t, 4>{1, 2, 3, 4};
+  nbt::Tag update = nbt::Tag::makeCompound();
+  assert(desc.buildUpdateTag(*heart, update));
+  const nbt::Tag *uuid = field(update, "creaking");
+  assert(uuid != nullptr && uuid->isIntArray() && uuid->asInts().size() == 4);
+}
+
+} // namespace
+
+int main() {
+  testNbtRoundTrip();
+  testLogAlignmentTransitions();
+  testSpawnBindAndTearDown();
+  testPreRemoveTearsDownProtector();
+  testHurtSpreadsResinOnlyWhenNatural();
+  testAnalogOutputByDistance();
+  testRegistryPromotion();
+  std::cout << "block_entities_creaking_heart_tests passed\n";
+  return 0;
+}
