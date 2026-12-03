@@ -863,12 +863,50 @@ struct CreakingHeartBlockEntity final : BlockEntity {
   int computeAnalogOutputSignal(World &world);
 };
 
+// ---------------------------------------------------------------------------
+// 22. ConduitBlockEntity（`ConduitBlockEntity.java`）
+//
+// 持久化只有一个键：`Target`（可选 UUID，按 `UUIDUtil.CODEC` 写成 4 个 int32
+// 的 TAG_Int_Array）。空状态**不写**该键，保证「空状态 save -> load -> save」
+// 逐字节恒等（`testEveryTypeRoundTripsEmptyState`）。
+// 其余成员（tickCount / isActive / isHunting / effectBlocks /
+// nextAmbientSoundActivation）都是运行时状态，与原版一样不落盘。
+// `getUpdateTag` = `saveCustomOnly`，因此客户端同步标签里只有 `Target`。
+// ---------------------------------------------------------------------------
+struct ConduitBlockEntity final : BlockEntity {
+  // `ConduitBlockEntity.java` 常量：MIN_ACTIVE_SIZE / MIN_KILL_SIZE / KILL_RANGE /
+  // EFFECT_DURATION / BLOCK_REFRESH_RATE。
+  static constexpr int kMinActiveSize = 16;
+  static constexpr int kMinKillSize = 42;
+  static constexpr int kKillRange = 8;
+  static constexpr int kEffectDuration = 260;
+  static constexpr int kBlockRefreshRate = 2;
+  static constexpr int kEffectRangeStep = 7;
+  static constexpr int kEffectRangeUnit = 16;
+
+  ConduitBlockEntity() : BlockEntity(BlockEntityType::Conduit) {}
+  explicit ConduitBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Conduit, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Conduit;
+  }
+
+  int tickCount = 0;
+  bool isActive = false;
+  bool isHunting = false;
+  std::vector<Pos> effectBlocks;
+  std::optional<std::array<std::int32_t, 4>> targetUuid;
+  std::int64_t nextAmbientSoundActivation = 0;
+};
+
 static_assert(!std::is_polymorphic_v<DaylightDetectorBlockEntity>);
 static_assert(!std::is_polymorphic_v<EnchantingTableBlockEntity>);
 static_assert(!std::is_polymorphic_v<BeaconBlockEntity>);
 static_assert(!std::is_polymorphic_v<EndPortalBlockEntity>);
 static_assert(!std::is_polymorphic_v<SpawnerBlockEntity>);
 static_assert(!std::is_polymorphic_v<CreakingHeartBlockEntity>);
+static_assert(!std::is_polymorphic_v<ConduitBlockEntity>);
 
 // 世界侧强类型访问器（对应原版 `level.getBlockEntity(pos) instanceof X`）。
 std::shared_ptr<SignBlockEntity> signEntityAt(const World &world, Pos pos);
@@ -900,6 +938,7 @@ std::shared_ptr<EndPortalBlockEntity> endPortalEntityAt(const World &world,
 std::shared_ptr<SpawnerBlockEntity> spawnerEntityAt(const World &world, Pos pos);
 std::shared_ptr<CreakingHeartBlockEntity>
 creakingHeartEntityAt(const World &world, Pos pos);
+std::shared_ptr<ConduitBlockEntity> conduitEntityAt(const World &world, Pos pos);
 
 // 敲响钟（对应 `BellBlock.attemptToRing`）。
 bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
@@ -931,6 +970,9 @@ void daylightDetectorTickServer(World &world, Pos pos, const BlockState &state,
 // `CreakingHeartBlockEntity.serverTick`（含状态迁移、守护者生成/销毁与模拟输出）。
 void creakingHeartTickServer(World &world, Pos pos, const BlockState &state,
                              BlockEntity &be);
+// `ConduitBlockEntity.serverTick`（含 3x3x3 水体校验、5x5x5 框架、效果与狩猎）。
+void conduitTickServer(World &world, Pos pos, const BlockState &state,
+                       BlockEntity &be);
 // `CreakingHeartBlockEntity.preRemoveSideEffects`：拆除绑定的 Creaking。
 void creakingHeartPreRemove(World &world, Pos pos, const BlockState &state,
                             BlockEntity &be, bool dropItems);

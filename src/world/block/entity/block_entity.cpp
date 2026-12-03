@@ -751,8 +751,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::CommandBlock>;
   case BlockEntityType::Bed:
     return &createSkeletonBlockEntity<BlockEntityType::Bed>;
-  case BlockEntityType::Conduit:
-    return &createSkeletonBlockEntity<BlockEntityType::Conduit>;
   case BlockEntityType::Lectern:
     return &createSkeletonBlockEntity<BlockEntityType::Lectern>;
   case BlockEntityType::Jigsaw:
@@ -1272,8 +1270,13 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::createBed, &storage_detail::bedSave,
                     &storage_detail::bedLoad, &storage_detail::bedPreRemove),
     // 27
-    makeSkeletonDesc(BlockEntityType::Conduit, "minecraft:conduit",
-                     kConduitNbtFields),
+    makeStorageDesc(BlockEntityType::Conduit, "minecraft:conduit",
+                    kConduitNbtFields, &storage_detail::createConduit,
+                    &storage_detail::conduitSave,
+                    &storage_detail::conduitLoad, nullptr, nullptr,
+                    &storage_detail::conduitTickServer,
+                    /*needsGenericTicker=*/true, nullptr,
+                    &storage_detail::conduitBuildUpdateTag),
     // 28
     makeContainerDesc(BlockEntityType::Barrel, "minecraft:barrel",
                       &createSimpleBlockEntity<BarrelBlockEntity>, 2, 5,
@@ -1619,7 +1622,6 @@ bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   switch (t) {
   case BlockEntityType::StructureBlock:
   case BlockEntityType::CommandBlock:
-  case BlockEntityType::Conduit:
   case BlockEntityType::Jigsaw:
   case BlockEntityType::TrialSpawner:
   case BlockEntityType::Vault:

@@ -1791,6 +1791,37 @@ void creakingHeartLoad(BlockEntity &be, const nbt::Tag &in) {
   }
 }
 
+// --- Conduit（`ConduitBlockEntity.java:56-75`）-------------------------------
+// `input.read("Target", EntityReference.codec())` / `EntityReference.store(..., "Target")`：
+// UUID 写成 4 个 int32 的 TAG_Int_Array；空状态**不写**键。
+void conduitSave(const BlockEntity &be, nbt::Tag &out) {
+  const auto &conduit = static_cast<const ConduitBlockEntity &>(be);
+  if (!conduit.targetUuid)
+    return;
+  const auto &uuid = *conduit.targetUuid;
+  nbt_util::putTag(out, "Target",
+                   nbt::Tag::makeIntArray(
+                       std::vector<std::int32_t>(uuid.begin(), uuid.end())));
+}
+
+void conduitLoad(BlockEntity &be, const nbt::Tag &in) {
+  auto &conduit = static_cast<ConduitBlockEntity &>(be);
+  conduit.targetUuid.reset();
+  if (const nbt::Tag *uuid = in.get("Target");
+      uuid && uuid->isIntArray() && uuid->asInts().size() == 4) {
+    std::array<std::int32_t, 4> value{};
+    for (std::size_t i = 0; i < 4; ++i)
+      value[i] = uuid->asInts()[i];
+    conduit.targetUuid = value;
+  }
+}
+
+bool conduitBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  // `getUpdateTag` = `saveCustomOnly`（本类型没有 metadata 键）。
+  conduitSave(be, out);
+  return true;
+}
+
 void spawnerLoad(BlockEntity &be, const nbt::Tag &in) {
   auto &spawner = static_cast<SpawnerBlockEntity &>(be);
   auto readShort = [&in](std::string_view key, std::int16_t fallback) {
@@ -2009,6 +2040,11 @@ creakingHeartEntityAt(const World &world, Pos pos) {
   return world.getBlockEntity<CreakingHeartBlockEntity>(pos);
 }
 
+std::shared_ptr<ConduitBlockEntity> conduitEntityAt(const World &world,
+                                                    Pos pos) {
+  return world.getBlockEntity<ConduitBlockEntity>(pos);
+}
+
 void EndGatewayBlockEntity::triggerCooldown(World &world, Pos pos,
                                             const BlockState &state,
                                             EndGatewayBlockEntity &gateway) {
@@ -2147,6 +2183,10 @@ std::shared_ptr<BlockEntity> createSpawner(Pos pos, const BlockState &state) {
 std::shared_ptr<BlockEntity> createCreakingHeart(Pos pos,
                                                  const BlockState &state) {
   return createStorage<CreakingHeartBlockEntity>(pos, state);
+}
+
+std::shared_ptr<BlockEntity> createConduit(Pos pos, const BlockState &state) {
+  return createStorage<ConduitBlockEntity>(pos, state);
 }
 std::shared_ptr<BlockEntity> createEndPortal(Pos pos, const BlockState &state) {
   return createStorage<EndPortalBlockEntity>(pos, state);
@@ -3306,6 +3346,229 @@ void beaconPreRemove(World &world, Pos pos, const BlockState &, BlockEntity &be,
   const auto &beacon = static_cast<const BeaconBlockEntity &>(be);
   if (beacon.levels > 0 && !beacon.beamSections.empty())
     beaconPlaySound(world, pos, "minecraft:block.beacon.deactivate");
+}
+
+namespace {
+
+bool conduitIsWaterAt(const World &world, Pos pos) {
+  return fluidHasTag(fluidStateOf(world.getBlock(pos)).getType(),
+                     FluidTag::Water);
+}
+
+// 对应 `Entity.isInWaterOrRain()`：`isInWater() || isInRain()`，其中
+// `isInRain()` 检查脚部方块与包围盒顶部的降雨。
+bool conduitIsInWaterOrRain(World &world, Entity &entity) {
+  if (entity.isInWater(world))
+    return true;
+  const Pos base = entity.blockPosition();
+  if (world.isRainingAt(base))
+    return true;
+  const Aabb box = entity.boundingBox();
+  const int top = static_cast<int>(std::floor(box.maxY));
+  return world.isRainingAt(Pos{base.x, top, base.z});
+}
+
+// 对应 `ConduitBlockEntity.updateShape`：3x3x3 必须全是水；5x5x5 的
+// 3 个正交 5x5 环上统计 VALID_BLOCKS；>= 16 激活。
+bool conduitUpdateShape(World &world, Pos worldPosition,
+                        std::vector<Pos> &effectBlocks) {
+  effectBlocks.clear();
+
+  for (int ox = -1; ox <= 1; ++ox)
+    for (int oy = -1; oy <= 1; ++oy)
+      for (int oz = -1; oz <= 1; ++oz)
+        if (!conduitIsWaterAt(world, Pos{worldPosition.x + ox,
+                                         worldPosition.y + oy,
+                                         worldPosition.z + oz}))
+          return false;
+
+  for (int ox = -2; ox <= 2; ++ox) {
+    for (int oy = -2; oy <= 2; ++oy) {
+      for (int oz = -2; oz <= 2; ++oz) {
+        const int ax = std::abs(ox);
+        const int ay = std::abs(oy);
+        const int az = std::abs(oz);
+        const bool inRing =
+            (ax > 1 || ay > 1 || az > 1) &&
+            ((ox == 0 && (ay == 2 || az == 2)) ||
+             (oy == 0 && (ax == 2 || az == 2)) ||
+             (oz == 0 && (ax == 2 || ay == 2)));
+        if (!inRing)
+          continue;
+        const Pos testPos{worldPosition.x + ox, worldPosition.y + oy,
+                          worldPosition.z + oz};
+        const BlockState testBlock = world.getBlock(testPos);
+        if (testBlock.is(Blocks::PRISMARINE) ||
+            testBlock.is(Blocks::PRISMARINE_BRICKS) ||
+            testBlock.is(Blocks::SEA_LANTERN) ||
+            testBlock.is(Blocks::DARK_PRISMARINE))
+          effectBlocks.push_back(testPos);
+      }
+    }
+  }
+
+  return effectBlocks.size() >=
+         static_cast<std::size_t>(ConduitBlockEntity::kMinActiveSize);
+}
+
+// 对应 `ConduitBlockEntity.applyEffects`：range = size / 7 * 16。
+void conduitApplyEffects(World &world, Pos worldPosition,
+                         const std::vector<Pos> &effectBlocks) {
+  const int effectRange =
+      static_cast<int>(effectBlocks.size()) /
+          ConduitBlockEntity::kEffectRangeStep *
+      ConduitBlockEntity::kEffectRangeUnit;
+  const double worldHeight =
+      static_cast<double>(world.maxY() - world.minY());
+  const Aabb bb{static_cast<double>(worldPosition.x),
+                static_cast<double>(worldPosition.y),
+                static_cast<double>(worldPosition.z),
+                static_cast<double>(worldPosition.x + 1),
+                static_cast<double>(worldPosition.y + 1),
+                static_cast<double>(worldPosition.z + 1)};
+  const Aabb query = bb.inflate(static_cast<double>(effectRange))
+                         .expandTowards(Vec3{0.0, worldHeight, 0.0});
+  const double rangeSqr =
+      static_cast<double>(effectRange) * static_cast<double>(effectRange);
+  for (Entity *entity : world.players()) {
+    auto *player = dynamic_cast<ServerPlayer *>(entity);
+    if (!player || player->isRemoved() || !player->boundingBox().intersects(query))
+      continue;
+    const Pos playerPos = player->blockPosition();
+    const double dx = static_cast<double>(playerPos.x - worldPosition.x);
+    const double dy = static_cast<double>(playerPos.y - worldPosition.y);
+    const double dz = static_cast<double>(playerPos.z - worldPosition.z);
+    if (dx * dx + dy * dy + dz * dz >= rangeSqr)
+      continue;
+    if (!conduitIsInWaterOrRain(world, *player))
+      continue;
+    player->addEffect(MobEffectInstance(MobEffectId::ConduitPower,
+                                        ConduitBlockEntity::kEffectDuration, 0,
+                                        /*ambient=*/true, /*visible=*/true));
+  }
+}
+
+LivingEntity *conduitFindByUuid(World &world,
+                               const std::array<std::int32_t, 4> &uuid) {
+  for (const auto &entity : world.entities) {
+    if (entity && entity->uuid == uuid)
+      return dynamic_cast<LivingEntity *>(entity.get());
+  }
+  return nullptr;
+}
+
+// 对应 `ConduitBlockEntity.selectNewTarget`：8 格 AABB 内的存活敌对生物，
+// 且处于水中/雨中；随机取一个。
+std::optional<std::array<std::int32_t, 4>>
+conduitSelectNewTarget(World &world, Pos pos) {
+  const Aabb query = Aabb{static_cast<double>(pos.x), static_cast<double>(pos.y),
+                          static_cast<double>(pos.z),
+                          static_cast<double>(pos.x + 1),
+                          static_cast<double>(pos.y + 1),
+                          static_cast<double>(pos.z + 1)}
+                         .inflate(static_cast<double>(
+                             ConduitBlockEntity::kKillRange));
+  std::vector<LivingEntity *> candidates;
+  for (Entity *entity : world.entitiesIn(query)) {
+    auto *living = dynamic_cast<LivingEntity *>(entity);
+    if (!living || !living->isAlive())
+      continue;
+    if (living->type().category != MobCategory::Monster)
+      continue;
+    if (!conduitIsInWaterOrRain(world, *living))
+      continue;
+    candidates.push_back(living);
+  }
+  if (candidates.empty())
+    return std::nullopt;
+  const int index = world.random.nextInt(static_cast<int>(candidates.size()));
+  return candidates[static_cast<std::size_t>(index)]->uuid;
+}
+
+// 对应 `ConduitBlockEntity.updateDestroyTarget`。
+std::optional<std::array<std::int32_t, 4>>
+conduitUpdateDestroyTarget(World &world, Pos pos,
+                           const std::optional<std::array<std::int32_t, 4>> &target,
+                           bool isActive) {
+  if (!isActive)
+    return std::nullopt;
+  if (!target)
+    return conduitSelectNewTarget(world, pos);
+  LivingEntity *targetEntity = conduitFindByUuid(world, *target);
+  if (!targetEntity || !targetEntity->isAlive())
+    return std::nullopt;
+  const Pos targetPos = targetEntity->blockPosition();
+  const double dx = static_cast<double>(targetPos.x - pos.x);
+  const double dy = static_cast<double>(targetPos.y - pos.y);
+  const double dz = static_cast<double>(targetPos.z - pos.z);
+  const double range = static_cast<double>(ConduitBlockEntity::kKillRange);
+  return dx * dx + dy * dy + dz * dz < range * range
+             ? target
+             : std::nullopt;
+}
+
+void conduitUpdateAndAttackTarget(World &world, Pos pos,
+                                  ConduitBlockEntity &conduit,
+                                  bool hunting) {
+  const auto newTarget = conduitUpdateDestroyTarget(world, pos,
+                                                    conduit.targetUuid, hunting);
+  LivingEntity *targetEntity =
+      newTarget ? conduitFindByUuid(world, *newTarget) : nullptr;
+  if (targetEntity) {
+    world.playSound("minecraft:block.conduit.attack.target",
+                    SoundSource::Blocks, targetEntity->position, 1.0f, 1.0f);
+    targetEntity->hurtServer(world, DamageSource::fromKind(DamageKind::Magic),
+                             4.0f);
+  }
+  if (newTarget != conduit.targetUuid) {
+    conduit.targetUuid = newTarget;
+    world.notifyBlockEntityUpdate(pos);
+  }
+}
+
+void conduitPlaySound(World &world, Pos pos, std::string_view sound) {
+  world.playSound(sound, SoundSource::Blocks, pos, 1.0f, 1.0f);
+}
+
+} // namespace
+
+void conduitTickServer(World &world, Pos pos, const BlockState &,
+                       BlockEntity &be) {
+  auto &conduit = static_cast<ConduitBlockEntity &>(be);
+  ++conduit.tickCount;
+  const std::int64_t gameTime = world.gameTime();
+  if (gameTime % 40 == 0) {
+    const bool active = conduitUpdateShape(world, pos, conduit.effectBlocks);
+    if (active != conduit.isActive)
+      conduitPlaySound(world, pos,
+                       active ? "minecraft:block.conduit.activate"
+                              : "minecraft:block.conduit.deactivate");
+    conduit.isActive = active;
+    conduit.isHunting =
+        conduit.effectBlocks.size() >=
+        static_cast<std::size_t>(ConduitBlockEntity::kMinKillSize);
+    if (active) {
+      conduitApplyEffects(world, pos, conduit.effectBlocks);
+      conduitUpdateAndAttackTarget(world, pos, conduit, conduit.isHunting);
+    } else {
+      // 对应 `updateDestroyTarget(null, ..., false)`：未激活时清空绑定，
+      // 同时在目标变化时广播方块实体更新。
+      if (conduit.targetUuid) {
+        conduit.targetUuid.reset();
+        world.notifyBlockEntityUpdate(pos);
+      }
+    }
+  }
+
+  if (conduit.isActive) {
+    if (gameTime % 80 == 0)
+      conduitPlaySound(world, pos, "minecraft:block.conduit.ambient");
+    if (gameTime > conduit.nextAmbientSoundActivation) {
+      conduit.nextAmbientSoundActivation =
+          gameTime + 60 + world.random.nextInt(40);
+      conduitPlaySound(world, pos, "minecraft:block.conduit.ambient.short");
+    }
+  }
 }
 
 } // namespace storage_detail

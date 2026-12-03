@@ -154,6 +154,7 @@ bool isClientSyncedBlockEntity(BlockEntityType type) noexcept {
   case BlockEntityType::MobSpawner:
   case BlockEntityType::CreakingHeart:
   case BlockEntityType::Beacon:
+  case BlockEntityType::Conduit:
     return true;
   default:
     return false;
@@ -173,7 +174,7 @@ void testProtocolOrderMatchesEnum() {
     assert(blockEntityTypeById(kProtocolBlockEntityIds[i]) == type);
     // Piston 与需要客户端渲染数据的存储型方块实体（Sign / HangingSign /
     // Banner / Skull / Campfire / Shelf / BrushableBlock / DecoratedPot /
-    // MobSpawner / CreakingHeart / Beacon）绑定 buildUpdateTag 并标记 ClientSynced；其余容器族保留
+    // MobSpawner / CreakingHeart / Beacon / Conduit）绑定 buildUpdateTag 并标记 ClientSynced；其余容器族保留
     // noUpdateTag 桩（恒返回 false），未建模骨架与纯服务端 BE（Beehive / Bed /
     // Lectern / Jukebox / ChiseledBookshelf / Bell 等）保持
     // buildUpdateTag == nullptr。
