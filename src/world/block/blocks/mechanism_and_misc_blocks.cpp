@@ -751,42 +751,23 @@ bool composterUseItemOn(World &world, Pos pos, const BlockState &state,
 
 bool daylightDetectorUseWithoutItem(World &world, Pos pos,
                                     const BlockState &state,
-                                    const BlockUseContext &) {
+                                    const BlockUseContext &ctx) {
+  // `DaylightDetectorBlock.useWithoutItem`：
+  //   if (!player.mayBuild()) return super.useWithoutItem(...);
+  //   if (!level.isClientSide()) {
+  //     BlockState newState = state.cycle(INVERTED);
+  //     level.setBlock(pos, newState, 2);
+  //     level.gameEvent(GameEvent.BLOCK_CHANGE, pos, Context.of(player, newState));
+  //     updateSignalStrength(newState, level, pos);
+  //   }
+  //   return InteractionResult.SUCCESS;
   const std::uint8_t nextInv =
-      propertyValue(state, PropertyKind::Inverted) != 0 ? 0 : 1;
+      propertyValue(state, PropertyKind::Inverted, 0) != 0 ? 0 : 1;
   const BlockState toggled = state.with(PropertyKind::Inverted, nextInv);
   world.setBlock(pos, toggled, 2);
-
-  if (world.dimension().hasSkyLight) {
-    const int sky = world.skyBrightness(pos).value_or(
-        (world.canSeeSky(pos) ||
-         (lightPropertiesOf(toggled).dampening == 0 &&
-          world.canSeeSky(pos.relative(Direction::Up))))
-            ? 15
-            : 0);
-    int target = std::max(0, sky - world.skyDarken);
-    if (nextInv != 0) {
-      target = 15 - target;
-    } else if (target > 0) {
-      const std::int64_t dayTicks = ((world.dayTime() % 24000) + 24000) % 24000;
-      double sunAngle = (static_cast<double>(dayTicks) / 24000.0 - 0.25);
-      sunAngle -= std::floor(sunAngle);
-      double sunAngleRad = sunAngle * 2.0 * std::numbers::pi;
-      const double offset =
-          sunAngleRad < std::numbers::pi ? 0.0 : 2.0 * std::numbers::pi;
-      sunAngleRad += (offset - sunAngleRad) * 0.2;
-      target = static_cast<int>(
-          std::lround(static_cast<double>(target) * std::cos(sunAngleRad)));
-    }
-    target = std::clamp(target, 0, 15);
-    if (static_cast<int>(propertyValue(toggled, PropertyKind::Power)) !=
-        target) {
-      world.setBlock(
-          pos,
-          toggled.with(PropertyKind::Power, static_cast<std::uint8_t>(target)),
-          3);
-    }
-  }
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(ctx.sourceEntity, toggled));
+  daylightDetectorUpdateSignalStrength(world, pos, toggled);
   return true;
 }
 

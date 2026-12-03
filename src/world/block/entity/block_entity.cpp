@@ -762,16 +762,10 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::CreakingHeart>;
   case BlockEntityType::Jukebox:
     return &createSkeletonBlockEntity<BlockEntityType::Jukebox>;
-  case BlockEntityType::EnchantingTable:
-    return &createSkeletonBlockEntity<BlockEntityType::EnchantingTable>;
-  case BlockEntityType::EndPortal:
-    return &createSkeletonBlockEntity<BlockEntityType::EndPortal>;
   case BlockEntityType::Beacon:
     return &createSkeletonBlockEntity<BlockEntityType::Beacon>;
   case BlockEntityType::Skull:
     return &createSkeletonBlockEntity<BlockEntityType::Skull>;
-  case BlockEntityType::DaylightDetector:
-    return &createSkeletonBlockEntity<BlockEntityType::DaylightDetector>;
   case BlockEntityType::Banner:
     return &createSkeletonBlockEntity<BlockEntityType::Banner>;
   case BlockEntityType::StructureBlock:
@@ -1188,11 +1182,17 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
     // 13
     makeBrewingStandDesc(),
     // 14
-    makeSkeletonDesc(BlockEntityType::EnchantingTable,
-                     "minecraft:enchanting_table", kEnchantingTableNbtFields),
+    makeStorageDesc(BlockEntityType::EnchantingTable,
+                    "minecraft:enchanting_table", kEnchantingTableNbtFields,
+                    &storage_detail::createEnchantingTable,
+                    &storage_detail::enchantingTableSave,
+                    &storage_detail::enchantingTableLoad),
     // 15
-    makeSkeletonDesc(BlockEntityType::EndPortal, "minecraft:end_portal",
-                     kEndPortalNbtFields),
+    makeStorageDesc(BlockEntityType::EndPortal, "minecraft:end_portal",
+                    kEndPortalNbtFields,
+                    &storage_detail::createEndPortal,
+                    &storage_detail::endPortalSave,
+                    &storage_detail::endPortalLoad),
     // 16
     makeSkeletonDesc(BlockEntityType::Beacon, "minecraft:beacon",
                      kBeaconNbtFields),
@@ -1202,9 +1202,13 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::skullLoad, &storage_detail::skullPreRemove,
                     nullptr, nullptr, false, nullptr, &skullBuildUpdateTag),
     // 18
-    makeSkeletonDesc(BlockEntityType::DaylightDetector,
-                     "minecraft:daylight_detector",
-                     kDaylightDetectorNbtFields),
+    makeStorageDesc(BlockEntityType::DaylightDetector,
+                    "minecraft:daylight_detector", kDaylightDetectorNbtFields,
+                    &storage_detail::createDaylightDetector,
+                    &storage_detail::daylightDetectorSave,
+                    &storage_detail::daylightDetectorLoad, nullptr, nullptr,
+                    &storage_detail::daylightDetectorTickServer,
+                    /*needsGenericTicker=*/true),
     // 19
     makeHopperDesc(),
     // 20
@@ -1604,10 +1608,7 @@ bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   switch (t) {
   case BlockEntityType::MobSpawner:
   case BlockEntityType::CreakingHeart:
-  case BlockEntityType::EnchantingTable:
-  case BlockEntityType::EndPortal:
   case BlockEntityType::Beacon:
-  case BlockEntityType::DaylightDetector:
   case BlockEntityType::StructureBlock:
   case BlockEntityType::CommandBlock:
   case BlockEntityType::Conduit:

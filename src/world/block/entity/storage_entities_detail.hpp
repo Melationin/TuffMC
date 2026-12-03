@@ -34,6 +34,11 @@ std::shared_ptr<BlockEntity> createCopperGolemStatue(Pos pos,
 std::shared_ptr<BlockEntity> createBell(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createEnderChest(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createEndGateway(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createDaylightDetector(Pos pos,
+                                                    const BlockState &state);
+std::shared_ptr<BlockEntity> createEnchantingTable(Pos pos,
+                                                   const BlockState &state);
+std::shared_ptr<BlockEntity> createEndPortal(Pos pos, const BlockState &state);
 
 // `BlockEntityTypeDesc::SaveAdditionalFn` / `LoadAdditionalFn`
 void signSave(const BlockEntity &be, nbt::Tag &out);
@@ -68,6 +73,12 @@ void enderChestSave(const BlockEntity &be, nbt::Tag &out);
 void enderChestLoad(BlockEntity &be, const nbt::Tag &in);
 void endGatewaySave(const BlockEntity &be, nbt::Tag &out);
 void endGatewayLoad(BlockEntity &be, const nbt::Tag &in);
+void daylightDetectorSave(const BlockEntity &be, nbt::Tag &out);
+void daylightDetectorLoad(BlockEntity &be, const nbt::Tag &in);
+void enchantingTableSave(const BlockEntity &be, nbt::Tag &out);
+void enchantingTableLoad(BlockEntity &be, const nbt::Tag &in);
+void endPortalSave(const BlockEntity &be, nbt::Tag &out);
+void endPortalLoad(BlockEntity &be, const nbt::Tag &in);
 
 // `BlockEntityTypeDesc::PreRemoveSideEffectsFn`
 void signPreRemove(World &world, Pos pos, const BlockState &state,
@@ -122,6 +133,9 @@ void bellTickServer(World &world, Pos pos, const BlockState &state,
 // `BlockEntityTypeDesc::TickServerFn`（末地折跃门：推进 age 与传送冷却）
 void endGatewayTickServer(World &world, Pos pos, const BlockState &state,
                           BlockEntity &be);
+// `BlockEntityTypeDesc::TickServerFn`（阳光探测器：每 20 刻重算 POWER）
+void daylightDetectorTickServer(World &world, Pos pos, const BlockState &state,
+                                BlockEntity &be);
 
 // `BlockEntityTypeDesc::TriggerEventFn`
 bool decoratedPotTriggerEvent(World &world, Pos pos, const BlockState &state,

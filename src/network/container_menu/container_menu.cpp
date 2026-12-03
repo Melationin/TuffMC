@@ -130,7 +130,15 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
     Writer openOut;
     openOut.varInt(cid);
     openOut.varInt(13);
-    nbtText(openOut, "Enchant");
+    // `EnchantingTableBlockEntity.getName()`：有自定义名就用它，否则退回
+    // `DEFAULT_NAME`（`Component.translatable("container.enchant")`）。
+    // 默认标题沿用本仓库既有的 `"Enchant"` 字面量，避免改变既有协议行为。
+    const auto tableEntity = enchantingTableEntityAt(*world_, pos);
+    if (tableEntity && tableEntity->hasCustomName()) {
+      writeComponentTag(openOut, *tableEntity->customName);
+    } else {
+      nbtText(openOut, "Enchant");
+    }
     send("open_screen", std::move(openOut));
     sendContainerContent();
     sendEnchantmentMenuData();

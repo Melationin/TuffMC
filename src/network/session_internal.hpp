@@ -112,6 +112,12 @@ inline void nbtTranslate(Writer &out, const std::string &key,
   }
   out.u8(0); // TAG_End
 }
+// 把一个任意 Component 标签按网络 NBT 编码写出（对应 `ComponentSerialization` 的
+// `FriendlyByteBuf.writeNbt`：TAG_End 0x00 表示空组件，否则是无名根复合标签）。
+inline void writeComponentTag(Writer &out, const nbt::Tag &component) {
+  const std::vector<std::uint8_t> encoded = nbt::writeNetwork(component);
+  out.raw(encoded);
+}
 inline void uuid(Writer &out, const Uuid &id) { out.raw(id); }
 inline int chunkCoord(double coordinate) {
   return static_cast<int>(std::floor(coordinate / 16));

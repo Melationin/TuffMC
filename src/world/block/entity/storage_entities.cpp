@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1650,6 +1651,102 @@ void endGatewayLoad(BlockEntity &be, const nbt::Tag &in) {
   gw.exactTeleport = nbt_util::getBool(in, "ExactTeleport").value_or(false);
 }
 
+// --- DaylightDetector ----------------------------------------------------
+// `DaylightDetectorBlockEntity.java` 没有任何 saveAdditional/loadAdditional 覆写：
+// 光强是方块状态 `POWER`，不是 BE 字段。两者都是**有意**的空实现。
+void daylightDetectorSave(const BlockEntity &, nbt::Tag &) {}
+void daylightDetectorLoad(BlockEntity &, const nbt::Tag &) {}
+
+// --- EnchantingTable（EnchantingTableBlockEntity.java:39-49）--------------
+void enchantingTableSave(const BlockEntity &be, nbt::Tag &out) {
+  const auto &table = static_cast<const EnchantingTableBlockEntity &>(be);
+  // `output.storeNullable("CustomName", ComponentSerialization.CODEC, this.name)`
+  // → 只有真正解析出名字时才写键（空 Component / 缺省都不写）。
+  if (table.hasCustomName())
+    nbt_util::putTag(out, "CustomName", *table.customName);
+}
+
+void enchantingTableLoad(BlockEntity &be, const nbt::Tag &in) {
+  auto &table = static_cast<EnchantingTableBlockEntity &>(be);
+  // `this.name = parseCustomNameSafe(input, "CustomName")`：空字符串按"没有名字"处理。
+  table.customName.reset();
+  if (const nbt::Tag *name = in.get("CustomName"); name && tagHasText(*name))
+    table.customName = *name;
+}
+
+// --- EndPortal -----------------------------------------------------------
+// `TheEndPortalBlockEntity` 没有 saveAdditional/loadAdditional 覆写。
+void endPortalSave(const BlockEntity &, nbt::Tag &) {}
+void endPortalLoad(BlockEntity &, const nbt::Tag &) {}
+
+} // namespace storage_detail
+
+bool EnchantingTableBlockEntity::hasCustomName() const {
+  return customName && tagHasText(*customName);
+}
+
+// ===========================================================================
+// DaylightDetectorBlock.tickEntity / updateSignalStrength
+// ===========================================================================
+void daylightDetectorUpdateSignalStrength(World &world, Pos pos,
+                                          const BlockState &state) {
+  // `int target = level.getEffectiveSkyBrightness(pos);`
+  // = `getBrightness(LightLayer.SKY, pos) - getSkyDarken()`。
+  // 26.1 的 `getSkyDarken()` 由 `EnvironmentAttributes.SKY_LIGHT_LEVEL` 派生
+  // （`(int)(15 - skyLightLevel)`），本仓库由 `World::updateSkyBrightness()`
+  // 按时间/雨/雷把结果写进 `World::skyDarken`，因此这里直接读它。
+  // 没有已发布光照数据时退回既有的 C++ 约定（与 Batch 5 之前
+  // `daylightDetectorUseWithoutItem` 的处理一致）：看得见天空即视为天空光 15。
+  const int sky = world.skyBrightness(pos).value_or(
+      (world.canSeeSky(pos) ||
+       (lightPropertiesOf(state).dampening == 0 &&
+        world.canSeeSky(pos.relative(Direction::Up))))
+          ? 15
+          : 0);
+  int target = sky - world.skyDarken;
+
+  // `float sunAngle = ...SUN_ANGLE... * (PI / 180.0)`
+  // 26.1 的 `Timelines.OVERWORLD_DAY` 只给 SUN_ANGLE 两个关键帧
+  // （6000 刻 = 360°，下一个 6000 刻 = 0°），即 `sunAngle = 360° * (1 - frac((t - 6000) / 24000))`。
+  // `cos` 关于 360° 对称，因此等价于 `2π * frac(t / 24000 - 0.25)`。
+  const std::int64_t dayTicks = ((world.dayTime() % 24000) + 24000) % 24000;
+  double dayFraction = static_cast<double>(dayTicks) / 24000.0 - 0.25;
+  dayFraction -= std::floor(dayFraction);
+  double sunAngle = dayFraction * 2.0 * std::numbers::pi;
+
+  const bool isInverted = propertyValue(state, PropertyKind::Inverted, 0) != 0;
+  if (isInverted) {
+    target = 15 - target;
+  } else if (target > 0) {
+    const double offset =
+        sunAngle < std::numbers::pi ? 0.0 : std::numbers::pi * 2.0;
+    sunAngle += (offset - sunAngle) * 0.2;
+    target = static_cast<int>(
+        std::lround(static_cast<double>(target) * std::cos(sunAngle)));
+  }
+
+  target = std::clamp(target, 0, 15);
+  if (static_cast<int>(propertyValue(state, PropertyKind::Power, 0)) != target) {
+    world.setBlock(
+        pos, state.with(PropertyKind::Power, static_cast<std::uint8_t>(target)),
+        3);
+  }
+}
+
+namespace storage_detail {
+
+// `DaylightDetectorBlock.tickEntity`：`if (level.getGameTime() % 20L == 0L)`。
+// `getTicker` 只在 `!level.isClientSide() && level.dimensionType().hasSkyLight()`
+// 时返回 ticker，因此这里对无天空光的维度直接跳过。
+void daylightDetectorTickServer(World &world, Pos pos, const BlockState &state,
+                                BlockEntity &) {
+  if (!world.dimension().hasSkyLight)
+    return;
+  if (world.gameTime() % 20 != 0)
+    return;
+  daylightDetectorUpdateSignalStrength(world, pos, state);
+}
+
 } // namespace storage_detail
 
 // ===========================================================================
@@ -1703,6 +1800,18 @@ std::shared_ptr<EnderChestBlockEntity> enderChestEntityAt(const World &world,
 std::shared_ptr<EndGatewayBlockEntity> endGatewayEntityAt(const World &world,
                                                           Pos pos) {
   return world.getBlockEntity<EndGatewayBlockEntity>(pos);
+}
+std::shared_ptr<DaylightDetectorBlockEntity>
+daylightDetectorEntityAt(const World &world, Pos pos) {
+  return world.getBlockEntity<DaylightDetectorBlockEntity>(pos);
+}
+std::shared_ptr<EnchantingTableBlockEntity>
+enchantingTableEntityAt(const World &world, Pos pos) {
+  return world.getBlockEntity<EnchantingTableBlockEntity>(pos);
+}
+std::shared_ptr<EndPortalBlockEntity> endPortalEntityAt(const World &world,
+                                                        Pos pos) {
+  return world.getBlockEntity<EndPortalBlockEntity>(pos);
 }
 
 void EndGatewayBlockEntity::triggerCooldown(World &world, Pos pos,
@@ -1819,6 +1928,17 @@ std::shared_ptr<BlockEntity> createEnderChest(Pos pos,
 std::shared_ptr<BlockEntity> createEndGateway(Pos pos,
                                               const BlockState &state) {
   return createStorage<EndGatewayBlockEntity>(pos, state);
+}
+std::shared_ptr<BlockEntity> createDaylightDetector(Pos pos,
+                                                    const BlockState &state) {
+  return createStorage<DaylightDetectorBlockEntity>(pos, state);
+}
+std::shared_ptr<BlockEntity> createEnchantingTable(Pos pos,
+                                                   const BlockState &state) {
+  return createStorage<EnchantingTableBlockEntity>(pos, state);
+}
+std::shared_ptr<BlockEntity> createEndPortal(Pos pos, const BlockState &state) {
+  return createStorage<EndPortalBlockEntity>(pos, state);
 }
 
 // ===========================================================================

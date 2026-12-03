@@ -570,6 +570,82 @@ static_assert(!std::is_polymorphic_v<BellBlockEntity>);
 static_assert(!std::is_polymorphic_v<EnderChestBlockEntity>);
 static_assert(!std::is_polymorphic_v<EndGatewayBlockEntity>);
 
+// ---------------------------------------------------------------------------
+// 17. DaylightDetectorBlockEntity（`DaylightDetectorBlockEntity.java`）
+// Java 侧是一个**完全空**的 BlockEntity：没有 saveAdditional/loadAdditional，
+// 也没有 getUpdatePacket/getUpdateTag。光强是方块状态 `POWER`，由
+// `DaylightDetectorBlock.tickEntity`（每 20 刻）与 `useWithoutItem` 重算。
+// 结构体因此不持有任何持久成员，只作为"放置即存在"的锚点。
+// ---------------------------------------------------------------------------
+struct DaylightDetectorBlockEntity final : BlockEntity {
+  DaylightDetectorBlockEntity()
+      : BlockEntity(BlockEntityType::DaylightDetector) {}
+  explicit DaylightDetectorBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::DaylightDetector, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::DaylightDetector;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// 18. EnchantingTableBlockEntity（`EnchantingTableBlockEntity.java`）
+// 只持久化 `CustomName`（`storeNullable`，Component；缺省时**不写**该键）。
+// `time/flip/oFlip/flipT/flipA/open/oOpen/rot/oRot/tRot` 是客户端书本动画状态，
+// 服务端不落盘也不刻（`getTicker` 只在 `level.isClientSide()` 时返回）。
+// ---------------------------------------------------------------------------
+struct EnchantingTableBlockEntity final : BlockEntity {
+  EnchantingTableBlockEntity()
+      : BlockEntity(BlockEntityType::EnchantingTable) {}
+  explicit EnchantingTableBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::EnchantingTable, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::EnchantingTable;
+  }
+
+  // 对应 `EnchantingTableBlockEntity.name`：Component 按原始 Tag 保存。
+  std::optional<nbt::Tag> customName;
+
+  // `EnchantingTableBlockEntity.DEFAULT_NAME` = `Component.translatable("container.enchant")`.
+  static constexpr std::string_view kDefaultNameKey = "container.enchant";
+
+  // 对应 `getCustomName()`：没有自定义名时返回 nullptr。
+  const nbt::Tag *getCustomName() const {
+    return customName ? &*customName : nullptr;
+  }
+  // 对应 `setCustomName(Component)`：传 nullptr 即清除。
+  void setCustomName(std::optional<nbt::Tag> name) {
+    customName = std::move(name);
+  }
+  // 对应 `getName()` 的"有名字"分支判断：只有非空 Component 才算设置了自定义名。
+  bool hasCustomName() const;
+};
+
+// ---------------------------------------------------------------------------
+// 19. EndPortalBlockEntity（`TheEndPortalBlockEntity.java`）
+// 没有 saveAdditional/loadAdditional；唯一的行为是 `shouldRenderFace`。
+// ---------------------------------------------------------------------------
+struct EndPortalBlockEntity final : BlockEntity {
+  EndPortalBlockEntity() : BlockEntity(BlockEntityType::EndPortal) {}
+  explicit EndPortalBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::EndPortal, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::EndPortal;
+  }
+
+  // 对应 `TheEndPortalBlockEntity.shouldRenderFace`：
+  // `direction.getAxis() == Axis.Y`（即 Up / Down 两面）。
+  static constexpr bool shouldRenderFace(Direction face) noexcept {
+    return face == Direction::Up || face == Direction::Down;
+  }
+};
+
+static_assert(!std::is_polymorphic_v<DaylightDetectorBlockEntity>);
+static_assert(!std::is_polymorphic_v<EnchantingTableBlockEntity>);
+static_assert(!std::is_polymorphic_v<EndPortalBlockEntity>);
+
 // 世界侧强类型访问器（对应原版 `level.getBlockEntity(pos) instanceof X`）。
 std::shared_ptr<SignBlockEntity> signEntityAt(const World &world, Pos pos);
 std::shared_ptr<BannerBlockEntity> bannerEntityAt(const World &world, Pos pos);
@@ -590,6 +666,12 @@ std::shared_ptr<EnderChestBlockEntity> enderChestEntityAt(const World &world,
                                                           Pos pos);
 std::shared_ptr<EndGatewayBlockEntity> endGatewayEntityAt(const World &world,
                                                           Pos pos);
+std::shared_ptr<DaylightDetectorBlockEntity>
+daylightDetectorEntityAt(const World &world, Pos pos);
+std::shared_ptr<EnchantingTableBlockEntity>
+enchantingTableEntityAt(const World &world, Pos pos);
+std::shared_ptr<EndPortalBlockEntity> endPortalEntityAt(const World &world,
+                                                        Pos pos);
 
 // 敲响钟（对应 `BellBlock.attemptToRing`）。
 bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
@@ -615,6 +697,15 @@ void beehiveTickServer(World &world, Pos pos, const BlockState &state,
                        BlockEntity &be);
 int beehiveAnalogOutput(World &world, Pos pos, const BlockState &state,
                         const BlockEntity &be);
+// `DaylightDetectorBlock.tickEntity`：每 20 刻重算 `power`。
+void daylightDetectorTickServer(World &world, Pos pos, const BlockState &state,
+                                BlockEntity &be);
 } // namespace storage_detail
+
+// 对应 `DaylightDetectorBlock.updateSignalStrength(state, level, pos)`：
+// 由时间/天空光/天气/INVERTED 计算目标 power，变化时 `setBlock(pos, state, 3)`。
+// 公开出来是因为 `useWithoutItem` 与 ticker 共用同一段逻辑（原版即如此）。
+void daylightDetectorUpdateSignalStrength(World &world, Pos pos,
+                                          const BlockState &state);
 
 } // namespace tuff

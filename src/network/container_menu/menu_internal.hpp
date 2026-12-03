@@ -2,6 +2,7 @@
 // 容器/工作台/功能站/交易界面子系统内部共享辅助工具与点击上下文。
 #include "network/session_internal.hpp"
 #include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/recipe.hpp"
 #include <cstdint>
