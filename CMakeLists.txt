@@ -218,6 +218,7 @@ add_library(tuff_core
   src/world/block/entity/containers.cpp
   src/world/block/entity/storage_entities.cpp
   src/world/block/entity/sculk_entities.cpp
+  src/world/block/entity/test_block_entities.cpp
   src/world/block/redstone/signal.cpp
   src/world/block/redstone/wire.cpp
   src/world/block/redstone/torch.cpp
@@ -378,6 +379,7 @@ if(TUFF_BUILD_VANILLA_SERVER)
     src/network/container_menu/beacon_menu.cpp
     src/network/command_block_packet.cpp
     src/network/structure_block_packet.cpp
+    src/network/test_block_packets.cpp
     src/network/jigsaw_packet.cpp
     src/network/session_tracking.cpp)
   target_include_directories(tuff_protocol PRIVATE src)
@@ -399,7 +401,7 @@ if(TUFF_BUILD_VANILLA_SERVER)
     target_link_options(tuff_server PRIVATE -municode)
   endif()
   if(BUILD_TESTING)
-    foreach(name wire protocol outbox light_protocol world_clock_protocol player_protocol vanilla_parity_stage_d station_menus_stage1 station_menus_stage2 block_entities_beacon block_entities_command_block block_entities_structure_block block_entities_jigsaw)
+    foreach(name wire protocol outbox light_protocol world_clock_protocol player_protocol vanilla_parity_stage_d station_menus_stage1 station_menus_stage2 block_entities_beacon block_entities_command_block block_entities_structure_block block_entities_jigsaw block_entities_test_blocks)
       add_executable(${name}_tests tests/${name}_tests.cpp)
       target_link_libraries(${name}_tests PRIVATE tuff_protocol tuff_allocator)
       if(MSVC)

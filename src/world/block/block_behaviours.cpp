@@ -3,6 +3,7 @@
 #include "tuff/world/block/block_leaves.hpp"
 #include "tuff/world/block/block_transform.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/test_block_entities.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "world/block/block_transform_overrides.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
@@ -32,6 +33,7 @@ void bindBlockBehaviours(Block &block) {
   bindSculkBlockBehaviours(block, b);
   bindStorageCommandBlockBehaviours(block);
   bindStorageStructureBlockBehaviours(block);
+  bindTestBlockBehaviours(block);
 
   // BaseEntityBlock / ComparatorBlock fallback: routes Block::triggerEvent to
   // BlockEntityTypeDesc::triggerEvent while keeping Piston and NoteBlock intact.

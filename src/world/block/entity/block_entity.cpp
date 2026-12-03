@@ -2,6 +2,7 @@
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/block/entity/test_block_entities.hpp"
 #include "storage_entities_detail.hpp"
 #include "tuff/world/block/entity/sculk_entities.hpp"
 #include "sculk_entities_detail.hpp"
@@ -763,10 +764,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::BrushableBlock>;
   case BlockEntityType::DecoratedPot:
     return &createSkeletonBlockEntity<BlockEntityType::DecoratedPot>;
-  case BlockEntityType::TestBlock:
-    return &createSkeletonBlockEntity<BlockEntityType::TestBlock>;
-  case BlockEntityType::TestInstanceBlock:
-    return &createSkeletonBlockEntity<BlockEntityType::TestInstanceBlock>;
   case BlockEntityType::CopperGolemStatue:
     return &createSkeletonBlockEntity<BlockEntityType::CopperGolemStatue>;
   default:
@@ -1412,12 +1409,22 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     /*needsGenericTicker=*/true, nullptr,
                     &storage_detail::vaultBuildUpdateTag),
     // 47
-    makeSkeletonDesc(BlockEntityType::TestBlock, "minecraft:test_block",
-                     kTestBlockNbtFields),
+    makeStorageDesc(BlockEntityType::TestBlock, "minecraft:test_block",
+                    kTestBlockNbtFields,
+                    &test_block_detail::createTestBlock,
+                    &test_block_detail::testBlockSave,
+                    &test_block_detail::testBlockLoad, nullptr, nullptr, nullptr,
+                    /*needsGenericTicker=*/false, nullptr,
+                    &test_block_detail::testBlockBuildUpdateTag),
     // 48
-    makeSkeletonDesc(BlockEntityType::TestInstanceBlock,
-                     "minecraft:test_instance_block",
-                     kTestInstanceBlockFields),
+    makeStorageDesc(BlockEntityType::TestInstanceBlock,
+                    "minecraft:test_instance_block",
+                    kTestInstanceBlockFields,
+                    &test_block_detail::createTestInstanceBlock,
+                    &test_block_detail::testInstanceBlockSave,
+                    &test_block_detail::testInstanceBlockLoad, nullptr, nullptr,
+                    nullptr, /*needsGenericTicker=*/false, nullptr,
+                    &test_block_detail::testInstanceBlockBuildUpdateTag),
     // 49
     makeStorageDesc(BlockEntityType::CopperGolemStatue,
                     "minecraft:copper_golem_statue",
@@ -1633,17 +1640,11 @@ BlockEntityType blockEntityTypeById(std::string_view id) noexcept {
   return BlockEntityType::Unknown;
 }
 
-// Batch 4 的 36 个"骨架"类型中剩余的部分仍没有业务逻辑（Batch 9/10 处理）。
-// Batch 5 已把 13 种"存储型"改成真实结构体（见 storage_entities.hpp），
-// 本批次又把 MobSpawner 提升为 `SpawnerBlockEntity`，它们都不再属于这里。
-bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
-  switch (t) {
-  case BlockEntityType::TestBlock:
-  case BlockEntityType::TestInstanceBlock:
-    return true;
-  default:
-    return false;
-  }
+// Batch 4 的 36 个"骨架"类型已经全部提升为真实结构体（Batch 5/9/10）。
+// 这里保留 SkeletonBlockEntity 结构体与查询函数以维持既有 API/测试编译，但
+// **49 个协议 BlockEntityType 均已不再是骨架**（0 / 49）。
+bool SkeletonBlockEntity::isSkeletonType(BlockEntityType) noexcept {
+  return false;
 }
 
 const nbt::Tag *skeletonBlockEntityField(const BlockEntity &be,

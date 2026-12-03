@@ -396,6 +396,8 @@ private:
   void handleSetStructureBlockPacket(Reader &in);
   void handleSetJigsawBlockPacket(Reader &in);
   void handleJigsawGeneratePacket(Reader &in);
+  void handleSetTestBlockPacket(Reader &in);
+  void handleTestInstanceBlockActionPacket(Reader &in);
   void sendFurnaceMenuData(bool force = false);
   void sendAnvilMenuData();
   void sendStonecutterMenuData();

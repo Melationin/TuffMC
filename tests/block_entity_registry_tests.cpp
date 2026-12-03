@@ -159,6 +159,8 @@ bool isClientSyncedBlockEntity(BlockEntityType type) noexcept {
   case BlockEntityType::Conduit:
   case BlockEntityType::StructureBlock:
   case BlockEntityType::Jigsaw:
+  case BlockEntityType::TestBlock:
+  case BlockEntityType::TestInstanceBlock:
     return true;
   default:
     return false;

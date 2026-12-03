@@ -1542,6 +1542,10 @@ void Session::play(int id, Reader &in) {
     handleSetJigsawBlockPacket(in);
   } else if (is("jigsaw_generate")) {
     handleJigsawGeneratePacket(in);
+  } else if (is("set_test_block")) {
+    handleSetTestBlockPacket(in);
+  } else if (is("test_instance_block_action")) {
+    handleTestInstanceBlockActionPacket(in);
   } else if (is("container_button_click")) {
     containerButtonClick(in);
   } else if (is("container_slot_state_changed")) {
