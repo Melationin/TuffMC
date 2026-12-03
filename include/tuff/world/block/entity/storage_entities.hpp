@@ -9,6 +9,7 @@
 //  * 仍然零虚表 / 零 RTTI：每类提供 `static constexpr bool matchesType(...)`，
 //    由 `blockEntityCast<T>()` 做编译期分派。
 #include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/entity/mob_effects.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
 
@@ -624,6 +625,109 @@ struct EnchantingTableBlockEntity final : BlockEntity {
 };
 
 // ---------------------------------------------------------------------------
+// 18b. BeaconBlockEntity（`BeaconBlockEntity.java`）
+//
+// 持久化严格对照 26.1 `saveAdditional`：`primary_effect` / `secondary_effect`
+//（仅当效果非空时写成资源位置字符串）、`Levels`（**总是**写出）、`CustomName`
+//（storeNullable）、`lock`（`LockCode.addToTag`，即 `lock` 键，只在有锁时写出）。
+// 26.1 的 `loadAdditional` **不读回** `Levels`（与原版桩一致：等级由每 80 刻的
+// `updateBase` 重新计算），所以读入后 levels 保持 0；这样做的好处是
+//「空状态 save -> load -> save」逐字节恒等。
+//
+// `beamSections/checkingBeamSections/lastCheckY` 是运行时状态，不进 NBT。
+// 原版 `BEACON_EFFECTS` 的四层效果池是本类型唯一的合法效果集合
+//（speed/haste、resistance/jump_boost、strength、regeneration）。
+// ---------------------------------------------------------------------------
+struct BeaconBeamSection {
+  int color = 0xFFFFFF;
+  int height = 0;
+};
+
+struct BeaconBlockEntity final : BlockEntity {
+  static constexpr int kMaxLevels = 4;
+  static constexpr int kDataLevels = 0;
+  static constexpr int kDataPrimary = 1;
+  static constexpr int kDataSecondary = 2;
+  static constexpr int kDataCount = 3;
+  static constexpr int kBlocksCheckPerTick = 10;
+  static constexpr int kAmbientIntervalTicks = 80;
+  // `Component.translatable("container.beacon")`
+  static constexpr std::string_view kDefaultNameKey = "container.beacon";
+  // `BeaconBlockEntity.BEACON_EFFECTS` 展平后的 `VALID_EFFECTS`。
+  static constexpr std::array<MobEffectId, 6> kValidEffects{
+      MobEffectId::Speed,      MobEffectId::Haste,
+      MobEffectId::Resistance, MobEffectId::JumpBoost,
+      MobEffectId::Strength,   MobEffectId::Regeneration};
+
+  BeaconBlockEntity() : BlockEntity(BlockEntityType::Beacon) {}
+  explicit BeaconBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Beacon, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Beacon;
+  }
+
+  // 对应 `BeaconBlockEntity.filterEffect`。
+  static bool isValidEffect(MobEffectId id) noexcept {
+    for (MobEffectId e : kValidEffects)
+      if (e == id)
+        return true;
+    return false;
+  }
+  // 对应 `BeaconMenu.encodeEffect` / `decodeEffect`（注册表 ID + 1）。
+  static int encodeEffect(std::optional<MobEffectId> effect) noexcept {
+    return effect ? mobEffectRegistryId(*effect) + 1 : 0;
+  }
+  static std::optional<MobEffectId> decodeEffect(int id) noexcept {
+    return id == 0 ? std::nullopt : mobEffectByRegistryId(id - 1);
+  }
+
+  // 对应 `ContainerData.get`。
+  int dataValue(int id) const noexcept {
+    switch (id) {
+    case kDataLevels:
+      return levels;
+    case kDataPrimary:
+      return encodeEffect(primaryPower);
+    case kDataSecondary:
+      return encodeEffect(secondaryPower);
+    default:
+      return 0;
+    }
+  }
+  // 对应 `ContainerData.set`：效果先经 filterEffect，data 1 在非客户端且已有光柱时
+  // 播放 `BEACON_POWER_SELECT`。
+  bool setDataValue(int id, int value, World *world = nullptr);
+
+  std::optional<MobEffectId> primaryPower;
+  std::optional<MobEffectId> secondaryPower;
+  int levels = 0;
+
+  // `name` / `lockKey`：Component / LockCode 按原始 Tag 保存。
+  std::optional<nbt::Tag> customName;
+  std::optional<nbt::Tag> lockKey;
+
+  // 运行时：当前光柱分段与增量检测状态。
+  std::vector<BeaconBeamSection> beamSections;
+  std::vector<BeaconBeamSection> checkingBeamSections;
+  int lastCheckY = 0;
+  bool checkInitialized = false;
+
+  bool hasBeam() const noexcept {
+    return levels != 0 && !beamSections.empty();
+  }
+  const nbt::Tag *getCustomName() const {
+    return customName ? &*customName : nullptr;
+  }
+  void setCustomName(std::optional<nbt::Tag> name) {
+    customName = std::move(name);
+  }
+  bool hasCustomName() const;
+};
+
+static_assert(!std::is_polymorphic_v<BeaconBlockEntity>);
+
+// ---------------------------------------------------------------------------
 // 19. EndPortalBlockEntity（`TheEndPortalBlockEntity.java`）
 // 没有 saveAdditional/loadAdditional；唯一的行为是 `shouldRenderFace`。
 // ---------------------------------------------------------------------------
@@ -761,6 +865,7 @@ struct CreakingHeartBlockEntity final : BlockEntity {
 
 static_assert(!std::is_polymorphic_v<DaylightDetectorBlockEntity>);
 static_assert(!std::is_polymorphic_v<EnchantingTableBlockEntity>);
+static_assert(!std::is_polymorphic_v<BeaconBlockEntity>);
 static_assert(!std::is_polymorphic_v<EndPortalBlockEntity>);
 static_assert(!std::is_polymorphic_v<SpawnerBlockEntity>);
 static_assert(!std::is_polymorphic_v<CreakingHeartBlockEntity>);
@@ -789,6 +894,7 @@ std::shared_ptr<DaylightDetectorBlockEntity>
 daylightDetectorEntityAt(const World &world, Pos pos);
 std::shared_ptr<EnchantingTableBlockEntity>
 enchantingTableEntityAt(const World &world, Pos pos);
+std::shared_ptr<BeaconBlockEntity> beaconEntityAt(const World &world, Pos pos);
 std::shared_ptr<EndPortalBlockEntity> endPortalEntityAt(const World &world,
                                                         Pos pos);
 std::shared_ptr<SpawnerBlockEntity> spawnerEntityAt(const World &world, Pos pos);

@@ -1,6 +1,7 @@
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/item/bundle.hpp"
+#include "tuff/network/beacon_menu.hpp"
 #include "tuff/world/item/item_wire_codec.hpp"
 
 #include <algorithm>
@@ -49,6 +50,20 @@ void Session::sendContainerContent() {
     out.varInt(10 + 36);
     for (int i = 0; i < 10; ++i)
       stack(out, openContainer_->craftingSlots[static_cast<std::size_t>(i)]);
+    for (int i = 9; i <= 35; ++i)
+      stack(out, inventory_[i]);
+    for (int i = 0; i <= 8; ++i)
+      stack(out, inventory_[i]);
+    stack(out, carriedItem_);
+    send("container_set_content", std::move(out));
+    return;
+  }
+  if (openContainer_->isBeaconMenu) {
+    Writer out;
+    out.varInt(openContainer_->containerId);
+    out.varInt(openContainer_->stateId);
+    out.varInt(1 + 36);
+    stack(out, openContainer_->stationSlots[0]);
     for (int i = 9; i <= 35; ++i)
       stack(out, inventory_[i]);
     for (int i = 0; i <= 8; ++i)
@@ -217,6 +232,34 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
                          "Cartography Table");
     return;
   }
+  if (state.is(Blocks::BEACON)) {
+    if (openContainer_)
+      closeOpenContainer(false);
+    const int cid = nextContainerId_;
+    nextContainerId_ = (nextContainerId_ % 100) + 1;
+    OpenContainer opened;
+    opened.containerId = cid;
+    opened.menuTypeId = 9; // MenuType.BEACON
+    opened.pos = pos;
+    opened.type = BlockEntityType::Beacon;
+    opened.slotCount = 1;
+    opened.stateId = 1;
+    opened.isBeaconMenu = true;
+    openContainer_ = std::move(opened);
+    Writer openOut;
+    openOut.varInt(cid);
+    openOut.varInt(9);
+    // `BeaconBlockEntity.getName()`：自定义名优先，否则 `container.beacon` 的默认标题。
+    const auto beacon = beaconEntityAt(*world_, pos);
+    if (beacon && beacon->hasCustomName())
+      writeComponentTag(openOut, *beacon->customName);
+    else
+      nbtText(openOut, "Beacon");
+    send("open_screen", std::move(openOut));
+    sendContainerContent();
+    sendBeaconMenuData(true);
+    return;
+  }
   const BlockEntityType beType = blockEntityTypeForBlock(state);
   const BlockEntityTypeDesc &desc = blockEntityTypeDesc(beType);
   if (!desc.isContainer())
@@ -325,6 +368,10 @@ void Session::closeOpenContainer(bool sendPacket) {
           openContainer_->craftingSlots[static_cast<std::size_t>(i + 1)]);
     }
   }
+  const bool wasBeaconMenu = openContainer_->isBeaconMenu;
+  ItemStack returnedBeaconPayment;
+  if (wasBeaconMenu)
+    returnedBeaconPayment = std::move(openContainer_->stationSlots[0]);
   const StationMenuKind wasStationKind = openContainer_->stationKind;
   std::array<ItemStack, 3> returnedStationInputs;
   int returnedStationCount = 0;
@@ -367,12 +414,15 @@ void Session::closeOpenContainer(bool sendPacket) {
   }
   for (int i = 0; i < returnedStationCount; ++i)
     returnOrDrop(returnedStationInputs[static_cast<std::size_t>(i)]);
+  if (wasBeaconMenu)
+    returnOrDrop(returnedBeaconPayment);
   if (!carriedItem_.empty()) {
     returnItemToInventory(std::move(carriedItem_));
     carriedItem_ = {};
   }
   if (wasStationKind == StationMenuKind::None && !wasEnchantmentMenu &&
-      !wasMerchantMenu && !wasCraftingMenu && world_->isLoaded(pos)) {
+      !wasMerchantMenu && !wasCraftingMenu && !wasBeaconMenu &&
+      world_->isLoaded(pos)) {
     const BlockState state = world_->getBlock(pos);
     if (isContainerBlockEntityType(blockEntityTypeForBlock(state)))
       containerUpdateOpenCount(*world_, pos, state, -1);
@@ -390,6 +440,17 @@ void Session::closeOpenContainer(bool sendPacket) {
 void Session::syncOpenContainer() {
   if (!openContainer_ || phase_ != Phase::Play)
     return;
+  if (openContainer_->isBeaconMenu) {
+    if (!world_->isLoaded(openContainer_->pos) ||
+        !hasChunk(openContainer_->pos) ||
+        !isWithinBlockInteractionRange(openContainer_->pos, 4.0) ||
+        !world_->getBlock(openContainer_->pos).is(Blocks::BEACON)) {
+      closeOpenContainer(true);
+      return;
+    }
+    sendBeaconMenuData(false);
+    return;
+  }
   if (openContainer_->isMerchantMenu) {
     AbstractVillager *merchant = findOpenMerchant();
     if (!merchant || !merchant->isAlive() || !playerEntity_ ||
@@ -519,6 +580,8 @@ ItemStack Session::getMenuSlot(const MenuClickContext &ctx, int menuSlot) const 
       return openContainer_->merchantSlots[static_cast<std::size_t>(menuSlot)];
     if (ctx.isCraftingMenu)
       return openContainer_->craftingSlots[static_cast<std::size_t>(menuSlot)];
+    if (ctx.isBeaconMenu)
+      return openContainer_->stationSlots[0];
     if (isTransientStationMenu(ctx.stationKind))
       return openContainer_->stationSlots[static_cast<std::size_t>(menuSlot)];
     return ctx.view.getItem(menuSlot);
@@ -560,6 +623,10 @@ void Session::setMenuSlot(MenuClickContext &ctx, int menuSlot,
       if (menuSlot == 0)
         return;
       openContainer_->craftingSlots[static_cast<std::size_t>(menuSlot)] = val;
+    } else if (ctx.isBeaconMenu) {
+      if (menuSlot != 0 || !openContainer_->stationSlots[0].isSameItem(val))
+        ctx.slot0Mutated = true;
+      openContainer_->stationSlots[0] = val;
     } else if (isTransientStationMenu(ctx.stationKind)) {
       if (menuSlot == stationResultSlot(ctx.stationKind))
         return;
@@ -607,6 +674,8 @@ bool Session::canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,
     return menuSlot == 0 || menuSlot == 1;
   if (ctx.isCraftingMenu)
     return menuSlot != 0;
+  if (ctx.isBeaconMenu)
+    return menuSlot == 0 && BeaconMenu::isPaymentItem(st);
   if (ctx.stationKind == StationMenuKind::Anvil)
     return menuSlot == 0 || menuSlot == 1;
   if (ctx.stationKind == StationMenuKind::Grindstone)
@@ -682,6 +751,8 @@ int Session::menuSlotMaxStack(const MenuClickContext &ctx, int menuSlot,
   if (ctx.isPlayerInv && menuSlot >= 5 && menuSlot <= 8)
     return 1;
   if (ctx.isEnchantmentMenu && menuSlot == 0)
+    return 1;
+  if (!ctx.isPlayerInv && ctx.isBeaconMenu && menuSlot == 0)
     return 1;
   if (!ctx.isPlayerInv && !ctx.isEnchantmentMenu &&
       openContainer_->type == BlockEntityType::BrewingStand &&
@@ -1140,6 +1211,7 @@ void Session::containerClick(Reader &in) {
   ctx.isEnchantmentMenu = !isPlayerInv && openContainer_->isEnchantmentMenu;
   ctx.isMerchantMenu = !isPlayerInv && openContainer_->isMerchantMenu;
   ctx.isCraftingMenu = !isPlayerInv && openContainer_->isCraftingMenu;
+  ctx.isBeaconMenu = !isPlayerInv && openContainer_->isBeaconMenu;
   if (!isPlayerInv) {
     if (ctx.isMerchantMenu) {
       AbstractVillager *merchant = findOpenMerchant();
@@ -1167,6 +1239,12 @@ void Session::containerClick(Reader &in) {
         return;
       }
       ctx.externalCount = 10;
+    } else if (ctx.isBeaconMenu) {
+      if (!world_->getBlock(openContainer_->pos).is(Blocks::BEACON)) {
+        closeOpenContainer(true);
+        return;
+      }
+      ctx.externalCount = 1;
     } else if (isTransientStationMenu(ctx.stationKind)) {
       const BlockState st = world_->getBlock(openContainer_->pos);
       const bool blockValid =

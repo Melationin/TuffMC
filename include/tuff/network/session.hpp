@@ -390,6 +390,8 @@ private:
                                 Vec3 deltaMovement, std::uint8_t dataToKeep);
   void sendEnchantmentMenuData();
   void sendBrewingStandMenuData(bool force = false);
+  void sendBeaconMenuData(bool force = false);
+  void handleSetBeaconPacket(Reader &in);
   void sendFurnaceMenuData(bool force = false);
   void sendAnvilMenuData();
   void sendStonecutterMenuData();
@@ -562,6 +564,8 @@ private:
     int lastMerchantXp = 0;
     int lastMerchantLevel = 0;
     bool isCraftingMenu = false;
+    bool isBeaconMenu = false;
+    std::array<int, 3> lastBeaconData{{-1, -1, -1}};
     std::array<ItemStack, 10> craftingSlots{};
     int lastFurnaceLitTime = -1;
     int lastFurnaceLitTotal = -1;

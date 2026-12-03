@@ -17,6 +17,7 @@ struct MenuClickContext {
   bool isEnchantmentMenu = false;
   bool isMerchantMenu = false;
   bool isCraftingMenu = false;
+  bool isBeaconMenu = false;
   int externalCount = 0;
   int totalSlots = 0;
   bool creativeMode = false;

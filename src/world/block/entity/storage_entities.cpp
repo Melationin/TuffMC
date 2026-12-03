@@ -15,6 +15,7 @@
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/chunk/heightmap.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/loot/loot_context.hpp"
@@ -1675,6 +1676,55 @@ void enchantingTableLoad(BlockEntity &be, const nbt::Tag &in) {
     table.customName = *name;
 }
 
+// --- Beacon（BeaconBlockEntity.java:saveAdditional/loadAdditional）---------
+void beaconSave(const BlockEntity &be, nbt::Tag &out) {
+  const auto &beacon = static_cast<const BeaconBlockEntity &>(be);
+  auto storeEffect = [&](std::string_view field,
+                         std::optional<MobEffectId> effect) {
+    if (effect)
+      nbt_util::putTag(out, std::string(field),
+                       nbt_util::strTag(mobEffectDef(*effect).name));
+  };
+  // 字段顺序与 Java 一致：primary_effect -> secondary_effect -> Levels ->
+  // CustomName -> lock。
+  storeEffect("primary_effect", beacon.primaryPower);
+  storeEffect("secondary_effect", beacon.secondaryPower);
+  // 26.1 `saveAdditional` 无条件写 `Levels`（即使为 0）。
+  nbt_util::putTag(out, "Levels", nbt::Tag::makeInt(beacon.levels));
+  if (beacon.hasCustomName())
+    nbt_util::putTag(out, "CustomName", *beacon.customName);
+  if (beacon.lockKey)
+    nbt_util::putTag(out, "lock", *beacon.lockKey);
+}
+
+void beaconLoad(BlockEntity &be, const nbt::Tag &in) {
+  auto &beacon = static_cast<BeaconBlockEntity &>(be);
+  auto loadEffect = [&](std::string_view field) -> std::optional<MobEffectId> {
+    const nbt::Tag *tag = in.get(field);
+    if (!tag || tag->type() != 8)
+      return std::nullopt;
+    const auto id = mobEffectIdFromName(tag->asStringView());
+    if (!id || !BeaconBlockEntity::isValidEffect(*id))
+      return std::nullopt;
+    return id;
+  };
+  beacon.primaryPower = loadEffect("primary_effect");
+  beacon.secondaryPower = loadEffect("secondary_effect");
+  // 与 26.1 `loadAdditional` 一致：**不**读回 `Levels`（由 `updateBase` 重算）。
+  beacon.customName.reset();
+  if (const nbt::Tag *name = in.get("CustomName"); name && tagHasText(*name))
+    beacon.customName = *name;
+  beacon.lockKey.reset();
+  if (const nbt::Tag *lock = in.get("lock"))
+    beacon.lockKey = *lock;
+}
+
+bool beaconBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  // `getUpdateTag` = `saveCustomOnly`（本类型没有 metadata 键）。
+  beaconSave(be, out);
+  return true;
+}
+
 // --- EndPortal -----------------------------------------------------------
 // `TheEndPortalBlockEntity` 没有 saveAdditional/loadAdditional 覆写。
 void endPortalSave(const BlockEntity &, nbt::Tag &) {}
@@ -1941,6 +1991,10 @@ std::shared_ptr<EnchantingTableBlockEntity>
 enchantingTableEntityAt(const World &world, Pos pos) {
   return world.getBlockEntity<EnchantingTableBlockEntity>(pos);
 }
+
+std::shared_ptr<BeaconBlockEntity> beaconEntityAt(const World &world, Pos pos) {
+  return world.getBlockEntity<BeaconBlockEntity>(pos);
+}
 std::shared_ptr<EndPortalBlockEntity> endPortalEntityAt(const World &world,
                                                         Pos pos) {
   return world.getBlockEntity<EndPortalBlockEntity>(pos);
@@ -2077,6 +2131,13 @@ std::shared_ptr<BlockEntity> createDaylightDetector(Pos pos,
 std::shared_ptr<BlockEntity> createEnchantingTable(Pos pos,
                                                    const BlockState &state) {
   return createStorage<EnchantingTableBlockEntity>(pos, state);
+}
+
+std::shared_ptr<BlockEntity> createBeacon(Pos pos, const BlockState &state) {
+  auto beacon = createStorage<BeaconBlockEntity>(pos, state);
+  // 对应 `setLevel`：`lastCheckY = level.getMinY() - 1`。这里没有 World 可读，
+  // 首次 tick 时再按运行时 `minY` 初始化（`checkInitialized`）。
+  return beacon;
 }
 
 std::shared_ptr<BlockEntity> createSpawner(Pos pos, const BlockState &state) {
@@ -3038,7 +3099,243 @@ void creakingHeartHurt(World &world, Pos pos, CreakingHeartBlockEntity &heart) {
                              (box.minZ + box.maxZ) * 0.5};
 }
 
+
+// ===========================================================================
+// BeaconBlockEntity.tick（服务端）
+// ===========================================================================
+namespace {
+
+// BeaconBeamBlock 的 getColor().getTextureDiffuseColor()：信标本体为白色，
+// 染色玻璃 / 染色玻璃板为对应 DyeColor 的 diffuse 颜色。
+std::optional<int> beaconBeamTint(const BlockState &state) {
+  if (state.is(Blocks::BEACON))
+    return 0xFFFFFF;
+  std::string_view name = state.nameView();
+  constexpr std::string_view kPrefix = "minecraft:";
+  if (name.starts_with(kPrefix))
+    name.remove_prefix(kPrefix.size());
+  constexpr std::string_view kPane = "_pane";
+  if (name.ends_with(kPane))
+    name.remove_suffix(kPane.size());
+  struct Tint {
+    std::string_view name;
+    int color;
+  };
+  static constexpr Tint kTints[] = {
+      {"white_stained_glass", 16383998},     {"orange_stained_glass", 16351261},
+      {"magenta_stained_glass", 13061821},   {"light_blue_stained_glass", 3847130},
+      {"yellow_stained_glass", 16701501},    {"lime_stained_glass", 8439583},
+      {"pink_stained_glass", 15961002},      {"gray_stained_glass", 4673362},
+      {"light_gray_stained_glass", 10329495},
+      {"cyan_stained_glass", 1481884},       {"purple_stained_glass", 8991416},
+      {"blue_stained_glass", 3949738},       {"brown_stained_glass", 8606770},
+      {"green_stained_glass", 6192150},      {"red_stained_glass", 11546150},
+      {"black_stained_glass", 1908001}};
+  for (const Tint &tint : kTints)
+    if (name == tint.name)
+      return tint.color;
+  return std::nullopt;
+}
+
+// ARGB.average：逐通道取平均（输入均已不透明）。
+int beaconAverageColor(int a, int b) noexcept {
+  const int ar = (a >> 16) & 0xFF, ag = (a >> 8) & 0xFF, ab = a & 0xFF;
+  const int br = (b >> 16) & 0xFF, bg = (b >> 8) & 0xFF, bb = b & 0xFF;
+  return ((ar + br) / 2) << 16 | ((ag + bg) / 2) << 8 | ((ab + bb) / 2);
+}
+
+// updateBase：逐层检查 y-step 平面上 (2*step+1)^2 个方块是否都在
+// #minecraft:beacon_base_blocks 中。
+int beaconUpdateBase(const World &world, int x, int y, int z) {
+  int levels = 0;
+  for (int step = 1; step <= BeaconBlockEntity::kMaxLevels; ++step) {
+    const int ly = y - step;
+    if (ly < world.minY())
+      break;
+    bool ok = true;
+    for (int lx = x - step; lx <= x + step && ok; ++lx) {
+      for (int lz = z - step; lz <= z + step; ++lz) {
+        if (!blockHasTag(world.getBlock({lx, ly, lz}),
+                         "minecraft:beacon_base_blocks")
+                 .value_or(false)) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    if (!ok)
+      break;
+    levels = step;
+  }
+  return levels;
+}
+
+// applyEffects
+void beaconApplyEffects(World &world, Pos pos, int levels,
+                        std::optional<MobEffectId> primaryPower,
+                        std::optional<MobEffectId> secondaryPower) {
+  if (!primaryPower)
+    return;
+  const double range = levels * 10.0 + 10.0;
+  const int durationTicks = (9 + levels * 2) * 20;
+  const int baseAmp =
+      (levels >= 4 && primaryPower == secondaryPower) ? 1 : 0;
+  const auto worldHeight =
+      static_cast<double>(world.maxY() - world.minY());
+  // new AABB(worldPosition).inflate(range).expandTowards(0, height, 0)
+  const double minX = pos.x - range;
+  const double maxX = pos.x + 1 + range;
+  const double minY = pos.y - range;
+  const double maxY = pos.y + 1 + range + worldHeight;
+  const double minZ = pos.z - range;
+  const double maxZ = pos.z + 1 + range;
+  auto inRange = [&](const Vec3 &p) {
+    return p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY &&
+           p.z >= minZ && p.z <= maxZ;
+  };
+  for (Entity *entity : world.players()) {
+    auto *player = dynamic_cast<ServerPlayer *>(entity);
+    if (!player || player->isRemoved() || !inRange(player->position))
+      continue;
+    player->addEffect(MobEffectInstance(*primaryPower, durationTicks, baseAmp,
+                                        true, true));
+  }
+  if (levels >= 4 && primaryPower != secondaryPower && secondaryPower) {
+    for (Entity *entity : world.players()) {
+      auto *player = dynamic_cast<ServerPlayer *>(entity);
+      if (!player || player->isRemoved() || !inRange(player->position))
+        continue;
+      player->addEffect(
+          MobEffectInstance(*secondaryPower, durationTicks, 0, true, true));
+    }
+  }
+}
+
+void beaconPlaySound(World &world, Pos pos, std::string_view sound) {
+  world.playSound(sound, SoundSource::Blocks, pos, 1.0f, 1.0f);
+}
+
+} // namespace
+
+void beaconTickServer(World &world, Pos pos, const BlockState &,
+                      BlockEntity &be) {
+  auto &beacon = static_cast<BeaconBlockEntity &>(be);
+  const int x = pos.x, y = pos.y, z = pos.z;
+  if (!beacon.checkInitialized) {
+    beacon.lastCheckY = world.minY() - 1;
+    beacon.checkInitialized = true;
+  }
+
+  Pos checkPos;
+  if (beacon.lastCheckY < y) {
+    checkPos = pos;
+    beacon.checkingBeamSections.clear();
+    beacon.lastCheckY = pos.y - 1;
+  } else {
+    checkPos = {x, beacon.lastCheckY + 1, z};
+  }
+
+  int lastSection = beacon.checkingBeamSections.empty()
+                        ? -1
+                        : static_cast<int>(beacon.checkingBeamSections.size()) -
+                              1;
+  const int lastSetBlock =
+      world.getHeight(HeightmapType::WorldSurface, x, z);
+
+  for (int i = 0; i < BeaconBlockEntity::kBlocksCheckPerTick &&
+                  checkPos.y <= lastSetBlock;
+       ++i) {
+    const BlockState state = world.getBlock(checkPos);
+    if (const auto tint = beaconBeamTint(state)) {
+      if (beacon.checkingBeamSections.size() <= 1) {
+        beacon.checkingBeamSections.push_back(BeaconBeamSection{*tint, 1});
+        lastSection = static_cast<int>(beacon.checkingBeamSections.size()) - 1;
+      } else if (lastSection >= 0) {
+        auto &section =
+            beacon.checkingBeamSections[static_cast<std::size_t>(lastSection)];
+        if (*tint == section.color) {
+          ++section.height;
+        } else {
+          beacon.checkingBeamSections.push_back(BeaconBeamSection{
+              beaconAverageColor(section.color, *tint), 1});
+          lastSection =
+              static_cast<int>(beacon.checkingBeamSections.size()) - 1;
+        }
+      }
+    } else {
+      const bool blocksLight =
+          blockLightProperties(state).dampening >= 15 &&
+          !state.is(Blocks::BEDROCK);
+      if (lastSection < 0 || blocksLight) {
+        beacon.checkingBeamSections.clear();
+        beacon.lastCheckY = lastSetBlock;
+        break;
+      }
+      ++beacon.checkingBeamSections[static_cast<std::size_t>(lastSection)]
+          .height;
+    }
+    checkPos.y += 1;
+    ++beacon.lastCheckY;
+  }
+
+  const int previousLevels = beacon.levels;
+  if (world.gameTime() % BeaconBlockEntity::kAmbientIntervalTicks == 0) {
+    if (!beacon.beamSections.empty())
+      beacon.levels = beaconUpdateBase(world, x, y, z);
+    if (beacon.levels > 0 && !beacon.beamSections.empty()) {
+      beaconApplyEffects(world, pos, beacon.levels, beacon.primaryPower,
+                         beacon.secondaryPower);
+      beaconPlaySound(world, pos, "minecraft:block.beacon.ambient");
+    }
+  }
+
+  if (beacon.lastCheckY >= lastSetBlock) {
+    beacon.lastCheckY = world.minY() - 1;
+    const bool wasActive = previousLevels > 0;
+    beacon.beamSections = beacon.checkingBeamSections;
+    const bool isActive = beacon.levels > 0;
+    if (!wasActive && isActive)
+      beaconPlaySound(world, pos, "minecraft:block.beacon.activate");
+    else if (wasActive && !isActive)
+      beaconPlaySound(world, pos, "minecraft:block.beacon.deactivate");
+  }
+}
+
+void beaconPreRemove(World &world, Pos pos, const BlockState &, BlockEntity &be,
+                     bool) {
+  const auto &beacon = static_cast<const BeaconBlockEntity &>(be);
+  if (beacon.levels > 0 && !beacon.beamSections.empty())
+    beaconPlaySound(world, pos, "minecraft:block.beacon.deactivate");
+}
+
 } // namespace storage_detail
+
+bool BeaconBlockEntity::hasCustomName() const {
+  return customName && tagHasText(*customName);
+}
+
+bool BeaconBlockEntity::setDataValue(int id, int value, World *world) {
+  switch (id) {
+  case kDataLevels:
+    levels = value;
+    return true;
+  case kDataPrimary:
+    if (world && !beamSections.empty())
+      world->playSound("minecraft:block.beacon.power_select",
+                       SoundSource::Blocks, pos, 1.0f, 1.0f);
+    primaryPower = decodeEffect(value);
+    if (primaryPower && !isValidEffect(*primaryPower))
+      primaryPower.reset();
+    return true;
+  case kDataSecondary:
+    secondaryPower = decodeEffect(value);
+    if (secondaryPower && !isValidEffect(*secondaryPower))
+      secondaryPower.reset();
+    return true;
+  default:
+    return false;
+  }
+}
 
 // --- CreakingHeartBlockEntity 成员 ----------------------------------------
 bool CreakingHeartBlockEntity::hasRequiredLogs(const World &world, Pos pos,

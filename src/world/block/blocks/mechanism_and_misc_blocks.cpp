@@ -1429,6 +1429,7 @@ void bindMechanismAndMiscInteractions(Block &block,
       {&Blocks::BLAST_FURNACE, kBindOpen},
       {&Blocks::SMOKER, kBindOpen},
       {&Blocks::ENCHANTING_TABLE, kBindOpen},
+      {&Blocks::BEACON, kBindOpen},
       {&Blocks::CRAFTING_TABLE, kBindOpen},
       {&Blocks::ANVIL,
        [](Block &, BlockInteractionBehaviours &ib) {

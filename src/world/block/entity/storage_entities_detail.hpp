@@ -38,6 +38,7 @@ std::shared_ptr<BlockEntity> createDaylightDetector(Pos pos,
                                                     const BlockState &state);
 std::shared_ptr<BlockEntity> createEnchantingTable(Pos pos,
                                                    const BlockState &state);
+std::shared_ptr<BlockEntity> createBeacon(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createEndPortal(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createSpawner(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createCreakingHeart(Pos pos,
@@ -80,6 +81,10 @@ void daylightDetectorSave(const BlockEntity &be, nbt::Tag &out);
 void daylightDetectorLoad(BlockEntity &be, const nbt::Tag &in);
 void enchantingTableSave(const BlockEntity &be, nbt::Tag &out);
 void enchantingTableLoad(BlockEntity &be, const nbt::Tag &in);
+void beaconSave(const BlockEntity &be, nbt::Tag &out);
+void beaconLoad(BlockEntity &be, const nbt::Tag &in);
+// `getUpdateTag` = `saveCustomOnly`：本类型没有 metadata 键，直接复用 saveAdditional。
+bool beaconBuildUpdateTag(const BlockEntity &be, nbt::Tag &out);
 void endPortalSave(const BlockEntity &be, nbt::Tag &out);
 void endPortalLoad(BlockEntity &be, const nbt::Tag &in);
 void spawnerSave(const BlockEntity &be, nbt::Tag &out);
@@ -118,6 +123,9 @@ void bellPreRemove(World &world, Pos pos, const BlockState &state,
                    BlockEntity &be, bool dropItems);
 void creakingHeartPreRemove(World &world, Pos pos, const BlockState &state,
                             BlockEntity &be, bool dropItems);
+// `BeaconBlockEntity.setRemoved`：光柱仍激活时播放 BEACON_DEACTIVATE。
+void beaconPreRemove(World &world, Pos pos, const BlockState &state,
+                     BlockEntity &be, bool dropItems);
 
 // `BlockEntityTypeDesc::AnalogOutputFn`
 int lecternAnalogOutput(World &world, Pos pos, const BlockState &state,
@@ -153,6 +161,9 @@ void spawnerTickServer(World &world, Pos pos, const BlockState &state,
 // `BlockEntityTypeDesc::TickServerFn`（嘎枝之心：`CreakingHeartBlockEntity.serverTick`）
 void creakingHeartTickServer(World &world, Pos pos, const BlockState &state,
                              BlockEntity &be);
+// `BlockEntityTypeDesc::TickServerFn`（信标：`BeaconBlockEntity.tick`）。
+void beaconTickServer(World &world, Pos pos, const BlockState &state,
+                      BlockEntity &be);
 
 // `BlockEntityTypeDesc::TriggerEventFn`
 bool decoratedPotTriggerEvent(World &world, Pos pos, const BlockState &state,

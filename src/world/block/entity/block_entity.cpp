@@ -741,8 +741,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::HangingSign>;
   case BlockEntityType::Jukebox:
     return &createSkeletonBlockEntity<BlockEntityType::Jukebox>;
-  case BlockEntityType::Beacon:
-    return &createSkeletonBlockEntity<BlockEntityType::Beacon>;
   case BlockEntityType::Skull:
     return &createSkeletonBlockEntity<BlockEntityType::Skull>;
   case BlockEntityType::Banner:
@@ -1201,8 +1199,14 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::endPortalSave,
                     &storage_detail::endPortalLoad),
     // 16
-    makeSkeletonDesc(BlockEntityType::Beacon, "minecraft:beacon",
-                     kBeaconNbtFields),
+    makeStorageDesc(BlockEntityType::Beacon, "minecraft:beacon",
+                    kBeaconNbtFields, &storage_detail::createBeacon,
+                    &storage_detail::beaconSave,
+                    &storage_detail::beaconLoad,
+                    &storage_detail::beaconPreRemove, nullptr,
+                    &storage_detail::beaconTickServer,
+                    /*needsGenericTicker=*/true, nullptr,
+                    &storage_detail::beaconBuildUpdateTag),
     // 17
     makeStorageDesc(BlockEntityType::Skull, "minecraft:skull", kSkullNbtFields,
                     &storage_detail::createSkull, &storage_detail::skullSave,
@@ -1613,7 +1617,6 @@ BlockEntityType blockEntityTypeById(std::string_view id) noexcept {
 // 本批次又把 MobSpawner 提升为 `SpawnerBlockEntity`，它们都不再属于这里。
 bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   switch (t) {
-  case BlockEntityType::Beacon:
   case BlockEntityType::StructureBlock:
   case BlockEntityType::CommandBlock:
   case BlockEntityType::Conduit:

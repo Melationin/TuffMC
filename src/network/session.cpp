@@ -1532,6 +1532,8 @@ void Session::play(int id, Reader &in) {
         static_cast<int>(std::clamp(desired, 1.0f, float(chunkBatchLimit_)));
   } else if (is("container_click")) {
     containerClick(in);
+  } else if (is("set_beacon")) {
+    handleSetBeaconPacket(in);
   } else if (is("container_button_click")) {
     containerButtonClick(in);
   } else if (is("container_slot_state_changed")) {
