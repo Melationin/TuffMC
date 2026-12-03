@@ -452,7 +452,12 @@ void WorldChunkManager::applyTicketUpdate(const TicketSystemUpdate &update) {
     if (managed->second.inFlightVersion != 0) {
       enqueueDemandSaveCandidate(change.position);
     } else {
-      const auto status = controller_->status(change.position);
+      auto status = controller_->status(change.position);
+      if (status && managed->second.dirtyVersion > status->dirtyVersion) {
+        (void)controller_->markDirty(change.position,
+                                     managed->second.dirtyVersion);
+        status = controller_->status(change.position);
+      }
       if (status && status->dirtyVersion > status->savedDirtyVersion)
         enqueueDemandSaveCandidate(change.position);
       else
@@ -724,12 +729,18 @@ void WorldChunkManager::processEvictionRetries(std::size_t maxEntries) {
       continue;
     evictionRetryQueued_.erase(candidate.position);
     const ChunkTicketPos &position = candidate.position;
-    const auto status = controller_->status(position);
+    auto status = controller_->status(position);
     if (!status)
       continue;
     if (status->demand) {
       enqueueAutosaveCandidate(position);
       continue;
+    }
+    if (found->second.dirtyVersion > status->dirtyVersion) {
+      (void)controller_->markDirty(position, found->second.dirtyVersion);
+      status = controller_->status(position);
+      if (!status)
+        continue;
     }
     if (status->dirtyVersion > status->savedDirtyVersion) {
       enqueueDemandSaveCandidate(position);
@@ -1167,6 +1178,12 @@ ChunkShutdownResult WorldChunkManager::close() {
             status->state == ChunkResidencyState::Saving) {
           waiting = true;
           continue;
+        }
+        if (chunk.dirtyVersion > status->dirtyVersion) {
+          (void)controller_->markDirty(position, chunk.dirtyVersion);
+          status = controller_->status(position);
+          if (!status)
+            continue;
         }
         if (status->dirtyVersion > status->savedDirtyVersion &&
             chunk.failedVersion != status->dirtyVersion) {

@@ -3,6 +3,8 @@
 #include "tuff/world/chunk/chunk_section.hpp"
 
 #include <limits>
+#include <shared_mutex>
+#include <utility>
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -180,11 +182,14 @@ LightSectionView sectionViewOfLiveChunk(const BaseChunk &chunk, int sectionY,
                                         int minBlockSectionY,
                                         int blockSectionCount) {
   LightSectionView view;
-  if (chunk.isInvalidated())
-    return view;
   const int index = sectionY - minBlockSectionY;
   if (index < 0 || index >= blockSectionCount ||
       index >= chunk.sectionCount())
+    return view;
+  std::shared_lock<std::shared_mutex> lock;
+  if (chunk.resizeMutex != nullptr)
+    lock = std::shared_lock<std::shared_mutex>(*chunk.resizeMutex);
+  if (chunk.isInvalidated())
     return view;
   const BlockSection &section = chunk.sections[static_cast<std::size_t>(index)];
   const std::uint16_t nonEmpty =
@@ -238,10 +243,13 @@ LightEngineHost::lookupDirectSectionCache(std::uint64_t key,
     return nullptr;
   }
   if (metaIt->second.chunk && !metaIt->second.chunk->isInvalidated()) {
-    entry.present = true;
-    entry.view = sectionViewOfLiveChunk(*metaIt->second.chunk, sectionY,
-                                        minBlockSectionY, blockSectionCount);
-    return &entry;
+    LightSectionView view = sectionViewOfLiveChunk(
+        *metaIt->second.chunk, sectionY, minBlockSectionY, blockSectionCount);
+    if (!metaIt->second.chunk->isInvalidated()) {
+      entry.present = true;
+      entry.view = std::move(view);
+      return &entry;
+    }
   }
   if (!directWorld.context) {
     entry.present = false;

@@ -5,10 +5,13 @@
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
+#include <memory>
+
 namespace tuff {
 
 // `ServerExplosion.calculateExplodedPositions` 的逐方块探测记忆化缓存：
 // 爆炸射线壳层会反复穿过同一批方块坐标；缓存跨多次爆炸复用，并以递增的代次戳 `generation` 替代每次清零全表。
+// 使用按递归深度索引的帧栈，防止 MinecartTNT 等在 hurtEntities / interactWithBlocks 期间同步链式引爆重入时覆写外层 `targets`。
 struct ExplosionWorkspace {
   struct CacheEntry {
     std::uint64_t key = 0;
@@ -20,10 +23,32 @@ struct ExplosionWorkspace {
     bool loaded = false;
   };
   static constexpr std::size_t kCacheSize = 512;
-  std::array<CacheEntry, kCacheSize> cache{};
-  std::uint32_t generation = 0;
-  // 复用爆炸目标位置暂存缓冲区，在多次爆炸之间保留已分配容量。
-  std::vector<Pos> targets;
+  struct Frame {
+    std::array<CacheEntry, kCacheSize> cache{};
+    std::uint32_t generation = 0;
+    // 复用爆炸目标位置暂存缓冲区，在多次爆炸之间保留已分配容量。
+    std::vector<Pos> targets;
+  };
+  Frame rootFrame;
+  std::vector<std::unique_ptr<Frame>> nestedFrames;
+  std::size_t activeDepth = 0;
+
+  Frame &acquireFrame() {
+    const std::size_t depth = activeDepth++;
+    if (depth == 0)
+      return rootFrame;
+    const std::size_t nestedIndex = depth - 1;
+    if (nestedIndex >= nestedFrames.size())
+      nestedFrames.resize(nestedIndex + 1);
+    if (!nestedFrames[nestedIndex])
+      nestedFrames[nestedIndex] = std::make_unique<Frame>();
+    return *nestedFrames[nestedIndex];
+  }
+
+  void releaseFrame() noexcept {
+    if (activeDepth > 0)
+      --activeDepth;
+  }
 };
 
 void World::ExplosionWorkspaceDeleter::operator()(
@@ -469,7 +494,14 @@ ExplosionResult World::explode(Entity *source, Vec3 center, float radius,
                                             source, center);
   if (!explosionWorkspace_)
     explosionWorkspace_.reset(new ExplosionWorkspace());
-  std::vector<Pos> &toBlow = explosionWorkspace_->targets;
+  struct FrameLease {
+    ExplosionWorkspace &workspace;
+    ExplosionWorkspace::Frame &frame;
+    explicit FrameLease(ExplosionWorkspace &ws)
+        : workspace(ws), frame(ws.acquireFrame()) {}
+    ~FrameLease() { workspace.releaseFrame(); }
+  } workspaceLease(*explosionWorkspace_);
+  std::vector<Pos> &toBlow = workspaceLease.frame.targets;
   toBlow.clear();
   auto &stats = diagnostics().explosionStats;
   ++stats.explosions;
@@ -477,13 +509,13 @@ ExplosionResult World::explode(Entity *source, Vec3 center, float radius,
   // positions many times, so the state/fluid/resistance lookup is memoised
   // instead of hitting the chunk map on every step. The table outlives a single
   // explosion, so a generation stamp replaces the per-call zero fill.
-  if (++explosionWorkspace_->generation == 0) {
-    for (auto &entry : explosionWorkspace_->cache)
+  if (++workspaceLease.frame.generation == 0) {
+    for (auto &entry : workspaceLease.frame.cache)
       entry.generation = 0;
-    explosionWorkspace_->generation = 1;
+    workspaceLease.frame.generation = 1;
   }
-  const std::uint32_t generation = explosionWorkspace_->generation;
-  auto &blockCache = explosionWorkspace_->cache;
+  const std::uint32_t generation = workspaceLease.frame.generation;
+  auto &blockCache = workspaceLease.frame.cache;
   constexpr std::uint64_t kBlockCacheShift = 55; // 64 - 9
   const auto blockKey = [](Pos p) {
     return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.x)) &

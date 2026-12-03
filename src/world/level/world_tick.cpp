@@ -543,6 +543,14 @@ void World::tick(bool runsNormally) {
   if (runsNormally)
     advanceWeatherCycle();
   updateSkyBrightness();
+  struct HandlingTickGuard {
+    bool &flag;
+    bool active = false;
+    ~HandlingTickGuard() {
+      if (active)
+        flag = false;
+    }
+  } handlingTickGuard{handlingTick_, false};
   if (runsNormally) {
     ++time_;
     if (dayTime_.has_value())
@@ -575,6 +583,7 @@ void World::tick(bool runsNormally) {
       }
     }
     handlingTick_ = true;
+    handlingTickGuard.active = true;
     // ServerLevel.tick: blockTicks.tick(gameTime, 65536, this::tickBlock).
     // LevelTicks collects the due ticks first, then runs them; ticks scheduled
     // during execution stay pending for the next tick.
@@ -617,6 +626,7 @@ void World::tick(bool runsNormally) {
   if (runsNormally)
     runEvents();
   handlingTick_ = false;
+  handlingTickGuard.active = false;
   // ServerLevel.tick: entities (filtered by !isEntityFrozen when frozen), then
   // block entities (only when runsNormally).
   playerGrid_.refreshAll();
@@ -632,8 +642,17 @@ void World::tick(bool runsNormally) {
           !tickers.pendingGenericBlockEntityTickers_.empty())
         tickGenericBlockEntities();
     }
-    if (observers_->blockEntityTicker)
+    if (observers_->blockEntityTicker) {
+      struct GenericPassGuard {
+        bool &flag;
+        bool prev;
+        explicit GenericPassGuard(bool &value) : flag(value), prev(value) {
+          flag = true;
+        }
+        ~GenericPassGuard() { flag = prev; }
+      } guard{blockEntityTickers().tickingGenericBlockEntities_};
       observers_->blockEntityTicker(*this);
+    }
     if (cleanup_ && cleanup_->autoAdvance && cleanup_->manager) {
       const double elapsedMs =
           std::chrono::duration<double, std::milli>(

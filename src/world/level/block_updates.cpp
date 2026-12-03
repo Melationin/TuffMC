@@ -92,8 +92,11 @@ void World::clearChunkBlockEntities(Chunk &chunk) {
   }
   chunk.blockEntities.clear();
   if (removedAnyTicker) {
-    sweepPistonTickers();
-    sweepContainerTickers();
+    const auto &tickers = blockEntityTickers();
+    if (!tickers.tickingPistonBlockEntities)
+      sweepPistonTickers();
+    if (!tickers.tickingContainerBlockEntities)
+      sweepContainerTickers();
   }
 }
 

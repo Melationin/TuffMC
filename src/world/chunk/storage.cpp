@@ -3,6 +3,8 @@
 #include "tuff/world/chunk/atomic_journal.hpp"
 #include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/levelgen/structure.hpp"
@@ -186,6 +188,8 @@ ItemStack itemStackTag(const Tag &t) {
       throw nbt::Error("invalid item Count");
     count = static_cast<int>(legacyCount->asNumber());
   }
+  if (auto decoded = decodeItemStackNbt(t))
+    return *decoded;
   return itemStack(id->asString(), count);
 }
 void applyRotation(Entity &entity, const Tag &tag) {
@@ -383,11 +387,24 @@ void decodeAnvilChunk(AnvilChunkSink &sink, const Tag &root, int cx, int cz) {
   else if (auto alias = root.get("Entities"))
     appendEntities(sink.entities, *alias);
 }
+std::string_view canonicalFunctionalMinecartId(std::string_view id) {
+  if (id == "minecraft:chest_minecart" || id == "chest_minecart")
+    return "minecraft:chest_minecart";
+  if (id == "minecraft:hopper_minecart" || id == "hopper_minecart")
+    return "minecraft:hopper_minecart";
+  if (id == "minecraft:tnt_minecart" || id == "tnt_minecart")
+    return "minecraft:tnt_minecart";
+  if (id == "minecraft:furnace_minecart" || id == "furnace_minecart")
+    return "minecraft:furnace_minecart";
+  return {};
+}
+
 bool isSimpleEntity(std::string_view id) {
   return id == "minecraft:item" || id == "item" ||
          id == "minecraft:tnt" || id == "tnt" ||
          id == "minecraft:falling_block" || id == "falling_block" ||
-         id == "minecraft:minecart" || id == "minecart";
+         id == "minecraft:minecart" || id == "minecart" ||
+         !canonicalFunctionalMinecartId(id).empty();
 }
 void importEntity(World &world, const Tag &tag) {
   auto id = tag.get("id");
@@ -475,6 +492,26 @@ void importEntity(World &world, const Tag &tag) {
     entity->firstTick = boolOr(tag, "HasTicked", false);
     applyRotation(*entity, tag);
     world.addEntity(entity);
+    return;
+  }
+  if (const std::string_view cartId = canonicalFunctionalMinecartId(idView);
+      !cartId.empty()) {
+    nbt::Tag normalized = tag;
+    normalized.put("id", nbt::Tag::makeString(std::string(cartId)));
+    nbt::Tag clampedPos = nbt::Tag::makeList(6);
+    clampedPos.asList().push_back(nbt::Tag::makeDouble(pos.x));
+    clampedPos.asList().push_back(nbt::Tag::makeDouble(pos.y));
+    clampedPos.asList().push_back(nbt::Tag::makeDouble(pos.z));
+    normalized.put("Pos", std::move(clampedPos));
+    normalized.asCompound().erase("Motion");
+    normalized.asCompound().erase("Rotation");
+    entity_codec::DecodedGeneralEntity decoded =
+        entity_codec::decodeEntityNbt(world, normalized);
+    if (decoded.status != entity_codec::DecodeStatus::Ok || !decoded.entity)
+      throw nbt::Error("invalid minecart entity: " + decoded.detail);
+    decoded.entity->setPos(pos);
+    applyRotation(*decoded.entity, tag);
+    entity_codec::addEntityTreeToWorld(world, decoded.entity);
   }
 }
 template <class Keep, class Consume>

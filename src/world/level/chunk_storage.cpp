@@ -907,7 +907,11 @@ bool World::installGeneratedProtoChunk(
 
 bool World::managedChunkTransientUnloadState(
     int x, int z, std::string &reason) const {
-  if (handlingTick_) {
+  const auto &tickers = blockEntityTickers();
+  if (handlingTick_ || inTickEntities_ ||
+      tickers.tickingPistonBlockEntities ||
+      tickers.tickingContainerBlockEntities ||
+      tickers.tickingGenericBlockEntities_) {
     reason = "chunk lifecycle cannot evict during the World tick";
     return true;
   }
@@ -954,6 +958,14 @@ bool World::managedChunkPersistenceState(int x, int z,
 
 bool World::removeManagedChunk(int x, int z, std::string &error,
                                bool allowTransientDrop) {
+  const auto &tickers = blockEntityTickers();
+  if (handlingTick_ || inTickEntities_ ||
+      tickers.tickingPistonBlockEntities ||
+      tickers.tickingContainerBlockEntities ||
+      tickers.tickingGenericBlockEntities_) {
+    error = "chunk lifecycle cannot evict during the World tick";
+    return false;
+  }
   if (managedChunkPersistenceState(x, z, error) ||
       (!allowTransientDrop &&
        managedChunkTransientUnloadState(x, z, error)))
@@ -990,6 +1002,8 @@ bool World::removeManagedChunk(int x, int z, std::string &error,
   const std::vector<Entity *> chunkEntities =
       entitiesInSectionRange(x, x, z, z);
   for (Entity *entity : chunkEntities) {
+    if (!entity || entity->isPlayer())
+      continue;
     entityManager_->detachEntity(*entity);
     std::erase_if(entities, [entity](const std::shared_ptr<Entity> &owned) {
       return owned.get() == entity;

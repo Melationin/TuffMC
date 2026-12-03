@@ -191,11 +191,11 @@ struct SectionStoragePacked final : SectionStorage {
   void atomicSetIndexAt(std::size_t cell, std::uint16_t value) noexcept {
     const std::size_t word = cell >> kLog2PerWord;
     const std::size_t shift = (cell & (kPerWord - 1)) << kLog2Bits;
+    std::atomic_ref<std::uint64_t> atomicWord(words[word]);
     const std::uint64_t next =
-        (words[word] & ~(kMask << shift)) |
+        (atomicWord.load(std::memory_order_relaxed) & ~(kMask << shift)) |
         ((static_cast<std::uint64_t>(value) & kMask) << shift);
-    std::atomic_ref<std::uint64_t>(words[word])
-        .store(next, std::memory_order_release);
+    atomicWord.store(next, std::memory_order_release);
   }
 };
 

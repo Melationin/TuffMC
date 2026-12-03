@@ -506,10 +506,45 @@ World::chunkEntityOrderForTest(int chunkX, int chunkZ) const {
 World::ItemEntitySnapshotResult
 World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
   ItemEntitySnapshotResult result;
+  const auto hasCustomGeneralBase = [](const Entity &e) {
+    return !e.getPassengers().empty() || e.hasVisualFire() ||
+           e.ticksFrozen() > 0 || e.hasGlowingTag() || e.isInvisible() ||
+           e.isSilent() || e.isNoGravity() || e.isInvulnerable() ||
+           e.portalCooldown != 0 || e.airSupply() != 300 ||
+           e.customName().has_value() || e.isCustomNameVisible() ||
+           !e.commandTags.empty() ||
+           (e.extraNbt && e.extraNbt->isCompound() &&
+            !e.extraNbt->asCompound().empty());
+  };
+  const auto encodeGeneral =
+      [&](const Entity &e, const char *label) -> bool {
+    if (e.uuid == entity_codec::EntityUuid{}) {
+      result.hasUnsupported = true;
+      result.detail = std::string(label) + " has no persistable UUID";
+      return false;
+    }
+    std::string error;
+    nbt::Tag tag = entity_codec::encodeEntityNbt(e, error);
+    if (tag.isEnd()) {
+      result.hasUnsupported = true;
+      result.detail =
+          std::string(label) + " is not safely encodable: " + error;
+      return false;
+    }
+    entity_codec::GeneralEntityData record;
+    record.uuid = e.uuid;
+    record.pos = {e.position.x, e.position.y, e.position.z};
+    record.tag = std::move(tag);
+    result.records.emplace_back(std::move(record));
+    return true;
+  };
   const auto entities =
       entitiesInSectionRange(chunkX, chunkX, chunkZ, chunkZ);
   for (const Entity *entity : entities) {
     if (!entity || entity->isPlayer())
+      continue;
+    // 乘客随载具的 Passengers 一起保存；若在此重复记录会把同一 UUID 写两次。
+    if (entity->isPassenger() && !entity->getRootVehicle().isPlayer())
       continue;
     if (const auto *tnt = dynamic_cast<const PrimedTnt *>(entity)) {
       if (tnt->uuid == entity_codec::EntityUuid{} || tnt->usedPortal ||
@@ -535,9 +570,21 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
       continue;
     }
     if (const auto *minecart = dynamic_cast<const Minecart *>(entity)) {
+      if (minecart->typeName() != "minecraft:minecart") {
+        if (!encodeGeneral(*minecart, "minecart"))
+          return result;
+        continue;
+      }
       if (minecart->uuid == entity_codec::EntityUuid{}) {
         result.hasUnsupported = true;
         result.detail = "minecart has no persistable UUID";
+        return result;
+      }
+      if (minecart->customDisplayBlock.has_value() ||
+          minecart->displayOffset != 6 ||
+          hasCustomGeneralBase(*minecart)) {
+        result.hasUnsupported = true;
+        result.detail = "minecart has unsupported custom display or passengers";
         return result;
       }
       entity_codec::MinecartEntityData record;
@@ -629,6 +676,13 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
       result.hasUnsupported = true;
       result.detail = "item entity has no persistable item/UUID";
       return result;
+    }
+    const bool hasComponents =
+        item->item.components && !item->item.components->empty();
+    if (hasComponents || hasCustomGeneralBase(*item)) {
+      if (!encodeGeneral(*item, "item entity"))
+        return result;
+      continue;
     }
     entity_codec::ItemEntityData record;
     record.uuid = item->uuid;

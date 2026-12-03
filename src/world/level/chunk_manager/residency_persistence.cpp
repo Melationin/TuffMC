@@ -195,6 +195,11 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
   World::Chunk chunk;
   chunk.loaded = false;
   phmap::flat_hash_set<int> writableSections;
+  const int worldMinSecY = world_.minY() >> 4;
+  const int worldSecCount = world_.sectionCount();
+  writableSections.reserve(static_cast<std::size_t>(worldSecCount));
+  for (int i = 0; i < worldSecCount; ++i)
+    writableSections.insert(worldMinSecY + i);
 
   if (loaded.generatedProto) {
     auto holder = world_.chunkMap().findHolder(position);
@@ -639,18 +644,17 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       loaded.generated && world_.lightingEnabled() && !loaded.isLightOn;
   if (loaded.generated) {
     // 生成区块还没有任何存档副本：
+    // - 无论是否等待异步光照收敛，都先递增 dirtyVersion 记录存在未持久化生成内容；
     // - 若光照已关闭或已完成初始光照，立即标脏给生命周期控制器（saveOnlyOnUnload_ 仅推迟积极自动保存，
     //   仍在卸载/关服时落盘）；
-    // - 若仍在等待异步光照首次收敛，则暂不提前触发无光落盘，待 processLightSaveCompletions 或 close() 一次性落盘。
+    // - 若仍在等待异步光照首次收敛，则暂不提前触发自动保存，待 processLightSaveCompletions 收敛后落盘；
+    //   若收敛前发生逐出（evictLoaded / applyTicketUpdate）或关服（close），则立刻同步 markDirty 并以 isLightOn=false 落盘。
+    ManagedChunk &fresh = managed_.at(position);
+    fresh.terrainDirtyVersion = ++fresh.dirtyVersion;
     if (!deferGeneratedLightDirty) {
-      ManagedChunk &fresh = managed_.at(position);
-      fresh.terrainDirtyVersion = ++fresh.dirtyVersion;
       (void)controller_->markDirty(position, fresh.dirtyVersion);
       if (!saveOnlyOnUnload_)
         enqueueAutosaveCandidate(position);
-    } else if (saveOnlyOnUnload_) {
-      ManagedChunk &fresh = managed_.at(position);
-      fresh.terrainDirtyVersion = ++fresh.dirtyVersion;
     }
   }
   if (poiStore_) {
@@ -702,6 +706,12 @@ bool WorldChunkManager::evictLoaded(const ChunkTicketPos &position,
     allowTransientDrop = true;
   }
   const auto status = controller_->status(position);
+  if (status && found->second.dirtyVersion > status->dirtyVersion) {
+    (void)controller_->markDirty(position, found->second.dirtyVersion);
+    enqueueDemandSaveCandidate(position);
+    errors_[position] = "dirty managed chunk cannot be evicted";
+    return false;
+  }
   if (status &&
       status->dirtyVersion > status->savedDirtyVersion) {
     errors_[position] = "dirty managed chunk cannot be evicted";

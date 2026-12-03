@@ -392,9 +392,16 @@ void testCompactBatchEdits() {
   PatchResult missingPatch =
       patchBlockStatesCompact(rejected.root,
                               std::span<const CompactBlockEdit>(&missing, 1));
-  require(!missingPatch.edited &&
-              missingPatch.error == "section Y is missing",
-          "compact edit rejects a section absent from the template");
+  require(missingPatch.edited && missingPatch.error.empty() &&
+              missingPatch.changedCells == 1,
+          "compact edit synthesizes a default air section when missing");
+  const CompactBlockEdit outOfBounds{-128, 0, supported[16].id()};
+  PatchResult outOfBoundsPatch =
+      patchBlockStatesCompact(rejected.root,
+                              std::span<const CompactBlockEdit>(&outOfBounds, 1));
+  require(!outOfBoundsPatch.edited &&
+              outOfBoundsPatch.error == "section Y is out of range",
+          "compact edit still rejects an out-of-range section Y");
 }
 
 void testMovingPistonCodec() {

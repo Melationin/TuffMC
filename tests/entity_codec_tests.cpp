@@ -515,9 +515,34 @@ void testRejections() {
   add(values, "minecraft:custom", string("x"));
   add(components.value.asCompound()["Entities"].asList()[0].asCompound()["Item"],
       "components", std::move(values));
-  require(decodeEntityChunk(encodeEntityChunk(components)).status ==
+  const DecodedEntityChunk decodedComponents =
+      decodeEntityChunk(encodeEntityChunk(components));
+  require(decodedComponents.status == DecodeStatus::Ok &&
+              decodedComponents.records.size() == 1 &&
+              std::holds_alternative<GeneralEntityData>(
+                  decodedComponents.records[0].payload),
+          "component-bearing item entity decodes as GeneralEntityData");
+  {
+    World probe(-64, 320);
+    const auto &rec = std::get<GeneralEntityData>(
+        decodedComponents.records[0].payload);
+    const auto materialized = entity_codec::decodeEntityNbt(probe, rec.tag);
+    const auto *itemEnt =
+        dynamic_cast<const ItemEntity *>(materialized.entity.get());
+    require(materialized.status == DecodeStatus::Ok && itemEnt != nullptr &&
+                itemEnt->item.components &&
+                !itemEnt->item.components->extraComponents.empty() &&
+                itemEnt->item.components->extraComponents.at("minecraft:custom")
+                        .asStringView() == "x",
+            "component-bearing item entity preserves custom components");
+  }
+  nbt::RootTag badComponents = fixture();
+  add(badComponents.value.asCompound()["Entities"].asList()[0]
+          .asCompound()["Item"],
+      "components", number(3, 1));
+  require(decodeEntityChunk(encodeEntityChunk(badComponents)).status ==
               DecodeStatus::Unsupported,
-          "item components are rejected");
+          "malformed non-compound item components are rejected");
   nbt::RootTag duplicate = fixture();
   nbt::Tag copy = duplicate.value.asCompound()["Entities"].asList()[0];
   duplicate.value.asCompound()["Entities"].asList().push_back(std::move(copy));

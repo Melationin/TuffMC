@@ -46,6 +46,32 @@ bool finiteDoubleList(const nbt::Tag *tag, std::size_t size) {
   return true;
 }
 
+bool isSupportedGeneralMinecartId(std::string_view id) {
+  return id == "minecraft:chest_minecart" ||
+         id == "minecraft:hopper_minecart" ||
+         id == "minecraft:tnt_minecart" ||
+         id == "minecraft:furnace_minecart";
+}
+
+bool isItemGeneralRecord(const nbt::Tag &entry) {
+  const nbt::Tag *id = required(entry, "id", 8);
+  if (!id || id->asStringView() != "minecraft:item")
+    return false;
+  if (const nbt::Tag *stack = field(entry, "Item");
+      stack && stack->isCompound()) {
+    if (const nbt::Tag *components = field(*stack, "components");
+        components && components->isCompound() &&
+        !components->asCompound().empty()) {
+      return true;
+    }
+  }
+  return entry.contains("CustomName") || entry.contains("CustomNameVisible") ||
+         entry.contains("NoGravity") || entry.contains("Silent") ||
+         entry.contains("Glowing") || entry.contains("Invisible") ||
+         entry.contains("HasVisualFire") || entry.contains("TicksFrozen") ||
+         entry.contains("Tags") || entry.contains("Passengers");
+}
+
 bool finiteFloatList(const nbt::Tag *tag, std::size_t size,
                      std::array<float, 2> *out = nullptr) {
   if (!tag || !tag->isList() || tag->listElementType() != 5 ||
@@ -778,11 +804,29 @@ DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
       result.records.emplace_back(std::move(entity));
       continue;
     }
-    if (id && isSupportedMobType(id->asStringView())) {
-      // S-1：受支持生物保留完整实体标签，后台线程只做「UUID/坐标/类型」这类与
-      // 实体类无关的硬校验；字段白名单与真正的物化留给主线程 decodeEntityNbt，
-      // 因此未知字段会在安装阶段显式失败，而不是在后台被静默丢弃。
+    if (id && (isSupportedMobType(id->asStringView()) ||
+               isSupportedGeneralMinecartId(id->asStringView()) ||
+               isItemGeneralRecord(entry))) {
+      // S-1 + Audit #7：受支持生物、4 种功能矿车与带组件/扩展状态的掉落物保留完整实体标签，
+      // 后台线程只做「UUID/坐标/类型」这类与实体类无关的硬校验；字段白名单与真正的物化留给主线程 decodeEntityNbt，
+      // 因此未知字段或非法组件会在安装阶段显式失败，而不是在后台被静默丢弃。
       GeneralEntityData entity;
+      if (id->asStringView() == "minecraft:item") {
+        const nbt::Tag *stack = required(entry, "Item", 10);
+        const nbt::Tag *itemId = stack ? required(*stack, "id", 8) : nullptr;
+        const nbt::Tag *count = stack ? field(*stack, "count") : nullptr;
+        if (!count && stack)
+          count = field(*stack, "Count");
+        const nbt::Tag *components = stack ? field(*stack, "components") : nullptr;
+        if (!stack || !itemId || itemId->asStringView().empty() || !count ||
+            (!count->isInt() && !count->isByte()) || count->asNumber() <= 0 ||
+            count->asNumber() > 99 ||
+            (components && !components->isCompound())) {
+          result.status = DecodeStatus::Unsupported;
+          result.detail = "item entity Item stack is unsupported";
+          return result;
+        }
+      }
       const nbt::Tag *uuid = required(entry, "UUID", 11);
       const nbt::Tag *pos = required(entry, "Pos", 9);
       if (!uuid || uuid->asInts().size() != 4) {
@@ -1092,7 +1136,9 @@ bool patchEntitySequence(nbt::RootTag &root,
             const nbt::Tag *tagId = field(tag, "id");
             const nbt::Tag *tagUuid = required(tag, "UUID", 11);
             if (!tag.isCompound() || !tagId || !tagId->isString() ||
-                !isSupportedMobType(tagId->asStringView())) {
+                (!isSupportedMobType(tagId->asStringView()) &&
+                 !isSupportedGeneralMinecartId(tagId->asStringView()) &&
+                 tagId->asStringView() != "minecraft:item")) {
               error = "general entity record has unsupported id";
             } else if (!tagUuid || tagUuid->asInts().size() != 4 ||
                        tagUuid->asInts()[0] != value.uuid[0] ||

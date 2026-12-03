@@ -524,6 +524,10 @@ nbt::Tag *sectionAt(nbt::RootTag &root, std::int8_t y) {
   return nullptr;
 }
 struct SectionPatchGroup {
+  std::int8_t sectionY = 0;
+  bool needsSectionSynthesis = false;
+  bool needsBlockStatesSynthesis = false;
+  bool needsWrite = false;
   nbt::Tag *section = nullptr;
   nbt::Tag *container = nullptr;
   nbt::Tag *palette = nullptr;
@@ -1543,6 +1547,10 @@ PatchResult patchBlockStatesImpl(nbt::RootTag &root,
   if (!validateEditableRoot(root, result.error))
     return result;
 
+  const Block *airBlock = findBlockByName("minecraft:air");
+  const BlockState airState = airBlock ? airBlock->defaultState() : BlockState{};
+  const std::optional<int> yPos = integer(root.value, "yPos");
+
   std::vector<SectionPatchGroup> groups;
   for (std::size_t i = 0; i < edits.size(); ++i) {
     const std::uint16_t localIndex = edits.localIndex(i);
@@ -1559,33 +1567,48 @@ PatchResult patchBlockStatesImpl(nbt::RootTag &root,
       result.error = "unknown or unsupported block state";
       return result;
     }
-    nbt::Tag *section = sectionAt(root, edits.sectionY(i));
-    if (!section || !section->isCompound()) {
-      result.error = "section Y is missing";
+    const std::int8_t secY = edits.sectionY(i);
+    if (secY < -127 || secY > 126 || (yPos && secY < *yPos)) {
+      result.error = "section Y is out of range";
       return result;
     }
     auto group = std::find_if(
         groups.begin(), groups.end(),
-        [section](const SectionPatchGroup &candidate) {
-          return candidate.section == section;
+        [secY](const SectionPatchGroup &candidate) {
+          return candidate.sectionY == secY;
         });
     if (group == groups.end()) {
-      nbt::Tag *container = mutableField(*section, "block_states");
-      if (!container || !container->isCompound()) {
-        result.error = "section has no block_states";
-        return result;
-      }
-      nbt::Tag *palette = mutableField(*container, "palette");
-      if (!palette || !palette->isList() ||
-          palette->listElementType() != 10 || palette->asList().empty()) {
-        result.error = "section block_states palette is invalid";
-        return result;
-      }
+      nbt::Tag *section = sectionAt(root, secY);
       SectionPatchGroup prepared;
+      prepared.sectionY = secY;
       prepared.section = section;
-      prepared.container = container;
-      prepared.palette = palette;
-      prepared.data = mutableField(*container, "data");
+      if (!section) {
+        prepared.needsSectionSynthesis = true;
+        prepared.needsBlockStatesSynthesis = true;
+      } else {
+        if (!section->isCompound()) {
+          result.error = "section Y is missing";
+          return result;
+        }
+        nbt::Tag *container = mutableField(*section, "block_states");
+        if (!container) {
+          prepared.needsBlockStatesSynthesis = true;
+        } else {
+          if (!container->isCompound()) {
+            result.error = "section has no block_states";
+            return result;
+          }
+          nbt::Tag *palette = mutableField(*container, "palette");
+          if (!palette || !palette->isList() ||
+              palette->listElementType() != 10 || palette->asList().empty()) {
+            result.error = "section block_states palette is invalid";
+            return result;
+          }
+          prepared.container = container;
+          prepared.palette = palette;
+          prepared.data = mutableField(*container, "data");
+        }
+      }
       groups.push_back(std::move(prepared));
       group = std::prev(groups.end());
     }
@@ -1595,11 +1618,71 @@ PatchResult patchBlockStatesImpl(nbt::RootTag &root,
   // Validate every target section before touching the owned root. Preparation
   // decodes indices into a bounded scratch array but does not retain or clone
   // any section payload.
-  for (SectionPatchGroup &group : groups)
-    if (!prepareSectionPatch(group, edits, result.error))
-      return result;
+  for (SectionPatchGroup &group : groups) {
+    if (!group.needsBlockStatesSynthesis) {
+      if (!prepareSectionPatch(group, edits, result.error))
+        return result;
+      group.needsWrite = true;
+    } else {
+      phmap::flat_hash_set<BlockState::Id> missingStates;
+      bool hasNonAirEdit = false;
+      for (std::size_t editIndex : selectedSectionEdits(group, edits)) {
+        const BlockState::Id id = edits.stateId(editIndex);
+        if (id != airState.id()) {
+          hasNonAirEdit = true;
+          missingStates.insert(id);
+        }
+      }
+      if (1 + missingStates.size() > kCells) {
+        result.error = "block_states palette would exceed 4096 entries";
+        return result;
+      }
+      group.needsWrite = hasNonAirEdit;
+    }
+  }
+
+  if (nbt::Tag *sections = mutableField(root.value, "sections")) {
+    auto &sectionsList = sections->asList();
+    for (const SectionPatchGroup &group : groups) {
+      if (!group.needsSectionSynthesis || !group.needsWrite)
+        continue;
+      nbt::Tag sec = nbt::Tag::makeCompound();
+      sec.put("Y", nbt::Tag::makeByte(group.sectionY));
+      auto insertPos = sectionsList.begin();
+      while (insertPos != sectionsList.end()) {
+        std::int8_t curY = 0;
+        if (parseSectionY(*insertPos, curY) && curY > group.sectionY)
+          break;
+        ++insertPos;
+      }
+      sectionsList.insert(insertPos, std::move(sec));
+    }
+  }
 
   for (SectionPatchGroup &group : groups) {
+    if (!group.needsWrite)
+      continue;
+    group.section = sectionAt(root, group.sectionY);
+    if (!group.section || !group.section->isCompound()) {
+      result.error = "section Y is missing";
+      return result;
+    }
+    if (group.needsBlockStatesSynthesis) {
+      nbt::Tag states = nbt::Tag::makeCompound();
+      nbt::Tag palette = nbt::Tag::makeList(10);
+      palette.asList().push_back(makePaletteEntry(airState));
+      states.put("palette", std::move(palette));
+      group.section->put("block_states", std::move(states));
+      group.container = mutableField(*group.section, "block_states");
+      group.palette = mutableField(*group.container, "palette");
+      group.data = nullptr;
+      group.paletteIndex.clear();
+      group.paletteIndex.emplace(airState.id(), 0);
+    } else {
+      group.container = mutableField(*group.section, "block_states");
+      group.palette = mutableField(*group.container, "palette");
+      group.data = mutableField(*group.container, "data");
+    }
     const std::size_t before = result.changedCells;
     if (!applySectionPatch(group, edits, result.changedCells, result.error))
       return result;
