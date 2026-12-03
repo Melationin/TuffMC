@@ -1008,4 +1008,9 @@ inline bool isLiquidBlock(const BlockState &state) {
   const Block *block = state.blockOrNull();
   return block && block->isLiquid();
 }
+inline bool isAnvilBlock(const BlockState &state) {
+  return state.is(Blocks::ANVIL) || state.is(Blocks::CHIPPED_ANVIL) ||
+         state.is(Blocks::DAMAGED_ANVIL);
+}
+std::optional<BlockState> damageAnvilState(const BlockState &state);
 } // namespace tuff

@@ -31,6 +31,7 @@ void Session::openMerchantScreen(AbstractVillager &merchant) {
   opened.menuTypeId = 19; // MenuType.MERCHANT
   opened.slotCount = 3;
   opened.stateId = 1;
+  opened.stationKind = StationMenuKind::Merchant;
   opened.isMerchantMenu = true;
   opened.merchantEntityId = merchant.id;
   openContainer_ = std::move(opened);

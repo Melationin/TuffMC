@@ -16,10 +16,24 @@ namespace tuff {
 class AbstractVillager;
 class WorldClocks;
 struct MapItemSavedData;
+struct StonecutterRecipe;
 enum class BuiltinWorldClock : std::uint8_t;
 }
 namespace tuff::net {
 struct MenuClickContext;
+enum class StationMenuKind : std::uint8_t {
+  None = 0,
+  Crafting,
+  Enchantment,
+  Merchant,
+  Anvil,
+  Stonecutter,
+  Smithing,
+  Loom,
+  Cartography,
+  Grindstone,
+  Crafter,
+};
 // 由固定版本的原版编解码器导出的不可变协议数据（对齐 26.1 / 协议 775）。
 // 所有网络注册表 ID 均严格来自该导出数据，绝不从本模拟器较小的内置注册表中推断。
 struct ProtocolData {
@@ -377,13 +391,29 @@ private:
   void sendEnchantmentMenuData();
   void sendBrewingStandMenuData(bool force = false);
   void sendFurnaceMenuData(bool force = false);
+  void sendAnvilMenuData();
+  void sendStonecutterMenuData();
+  void sendSmithingMenuData();
   void updateEnchantmentMenuSlots();
   void updateCraftingOutput();
+  void updateAnvilResult();
+  void updateGrindstoneResult();
+  void updateStonecutterSlots(bool inputChanged);
+  void updateSmithingResult();
+  void updateOpenStationAfterMutation(bool slot0ItemChanged);
+  bool canTakeStationResult(int slotNum) const;
+  void takeStationResult(MenuClickContext &ctx);
+  void handleStationResultPickup(MenuClickContext &ctx, int buttonNum);
+  void handleStationResultSwap(MenuClickContext &ctx, int invIdx);
+  void handleStationResultThrow(MenuClickContext &ctx);
+  void handleStationResultQuickMove(MenuClickContext &ctx);
   AbstractVillager *findOpenMerchant() const;
   void openMerchantScreen(AbstractVillager &merchant);
   void sendMerchantOffers(AbstractVillager &merchant);
   void updateMerchantSellItem();
   void selectTrade(int tradeIndex);
+  void sendUpdateRecipes();
+  void renameItem(Reader &);
   void containerClick(Reader &);
   void containerButtonClick(Reader &);
   void containerClose(Reader &);
@@ -491,8 +521,19 @@ private:
     int quickCraftMode = -1;
     int quickCraftEvent = 0;
     std::vector<int> quickCraftSlots;
+    StationMenuKind stationKind = StationMenuKind::None;
     bool isEnchantmentMenu = false;
     std::array<ItemStack, 2> transientSlots{};
+    std::array<ItemStack, 4> stationSlots{};
+    std::optional<std::string> anvilItemName;
+    int anvilCost = 0;
+    int anvilRepairItemCountCost = 0;
+    bool anvilOnlyRenaming = false;
+    int stonecutterSelectedRecipe = -1;
+    ItemStack stonecutterLastInput;
+    std::vector<const StonecutterRecipe *> stonecutterVisibleRecipes;
+    std::int64_t stonecutterLastSoundTime = -1;
+    int smithingRecipeError = 0;
     std::array<int, 3> enchantCosts{0, 0, 0};
     std::array<int, 3> enchantClues{-1, -1, -1};
     std::array<int, 3> enchantLevelClues{-1, -1, -1};

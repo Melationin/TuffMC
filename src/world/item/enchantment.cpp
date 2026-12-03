@@ -31,49 +31,49 @@ constexpr std::uint8_t slotMaskOf(SM m) noexcept {
 
 // Keep exact ordering from 26.1 Enchantments.java while carrying canonical 0..42 protocol registryId.
 constexpr std::array<EnchantmentSpec, 43> kVanillaEnchantments{{
-    {"minecraft:protection", 28, 10, 4, 1, 11, 12, 11, "minecraft:enchantable/armor", "", maskOf(EG::Armor), maskOf(EG::Armor), slotMaskOf(SM::Armor), false, false, true},
-    {"minecraft:fire_protection", 11, 5, 4, 10, 8, 18, 8, "minecraft:enchantable/armor", "", maskOf(EG::Armor), maskOf(EG::Armor), slotMaskOf(SM::Armor), false, false, true},
-    {"minecraft:feather_falling", 9, 5, 4, 5, 6, 11, 6, "minecraft:enchantable/foot_armor", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Armor), false, false, true},
-    {"minecraft:blast_protection", 3, 2, 4, 5, 8, 13, 8, "minecraft:enchantable/armor", "", maskOf(EG::Armor), maskOf(EG::Armor), slotMaskOf(SM::Armor), false, false, true},
-    {"minecraft:projectile_protection", 27, 5, 4, 3, 6, 9, 6, "minecraft:enchantable/armor", "", maskOf(EG::Armor), maskOf(EG::Armor), slotMaskOf(SM::Armor), false, false, true},
-    {"minecraft:respiration", 31, 2, 3, 10, 10, 40, 10, "minecraft:enchantable/head_armor", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Head), false, false, true},
-    {"minecraft:aqua_affinity", 0, 2, 1, 1, 0, 41, 0, "minecraft:enchantable/head_armor", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Head), false, false, true},
-    {"minecraft:thorns", 39, 1, 3, 10, 20, 60, 20, "minecraft:enchantable/armor", "minecraft:enchantable/chest_armor", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Any), false, false, true},
-    {"minecraft:depth_strider", 7, 2, 3, 10, 10, 25, 10, "minecraft:enchantable/foot_armor", "", maskOf(EG::Boots), maskOf(EG::Boots), slotMaskOf(SM::Feet), false, false, true},
-    {"minecraft:frost_walker", 14, 2, 2, 10, 10, 25, 10, "minecraft:enchantable/foot_armor", "", maskOf(EG::Boots), maskOf(EG::Boots), slotMaskOf(SM::Feet), true, false, true},
-    {"minecraft:binding_curse", 2, 1, 1, 25, 0, 50, 0, "minecraft:enchantable/equippable", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Armor), true, true, true},
-    {"minecraft:soul_speed", 36, 1, 3, 10, 10, 25, 10, "minecraft:enchantable/foot_armor", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Feet), true, false, false},
-    {"minecraft:swift_sneak", 38, 1, 3, 25, 25, 75, 25, "minecraft:enchantable/leg_armor", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Legs), true, false, false},
-    {"minecraft:sharpness", 33, 10, 5, 1, 11, 21, 11, "minecraft:enchantable/sharp_weapon", "minecraft:enchantable/melee_weapon", maskOf(EG::Damage), maskOf(EG::Damage), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:smite", 35, 5, 5, 5, 8, 25, 8, "minecraft:enchantable/weapon", "minecraft:enchantable/melee_weapon", maskOf(EG::Damage), maskOf(EG::Damage), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:bane_of_arthropods", 1, 5, 5, 5, 8, 25, 8, "minecraft:enchantable/weapon", "minecraft:enchantable/melee_weapon", maskOf(EG::Damage), maskOf(EG::Damage), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:knockback", 17, 5, 2, 5, 20, 55, 20, "minecraft:enchantable/melee_weapon", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:fire_aspect", 10, 2, 2, 10, 20, 60, 20, "minecraft:enchantable/fire_aspect", "minecraft:enchantable/melee_weapon", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:looting", 18, 2, 3, 15, 9, 65, 9, "minecraft:enchantable/melee_weapon", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:sweeping_edge", 37, 2, 3, 5, 9, 20, 9, "minecraft:enchantable/sweeping", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:efficiency", 8, 10, 5, 1, 10, 51, 10, "minecraft:enchantable/mining", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:silk_touch", 34, 1, 1, 15, 0, 65, 0, "minecraft:enchantable/mining_loot", "", maskOf(EG::Mining), maskOf(EG::Mining), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:unbreaking", 40, 5, 3, 5, 8, 55, 8, "minecraft:enchantable/durability", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Any), false, false, true},
-    {"minecraft:fortune", 13, 2, 3, 15, 9, 65, 9, "minecraft:enchantable/mining_loot", "", maskOf(EG::Mining), maskOf(EG::Mining), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:power", 26, 10, 5, 1, 10, 16, 10, "minecraft:enchantable/bow", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:punch", 29, 2, 2, 12, 20, 37, 20, "minecraft:enchantable/bow", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:flame", 12, 2, 1, 20, 0, 50, 0, "minecraft:enchantable/bow", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:infinity", 16, 1, 1, 20, 0, 50, 0, "minecraft:enchantable/bow", "", maskOf(EG::Bow), maskOf(EG::Bow), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:luck_of_the_sea", 20, 2, 3, 15, 9, 65, 9, "minecraft:enchantable/fishing", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:lure", 22, 2, 3, 15, 9, 65, 9, "minecraft:enchantable/fishing", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:loyalty", 19, 5, 3, 12, 7, 50, 0, "minecraft:enchantable/trident", "", maskOf(EG::Riptide), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:impaling", 15, 2, 5, 1, 8, 21, 8, "minecraft:enchantable/trident", "", maskOf(EG::Damage), maskOf(EG::Damage), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:riptide", 32, 2, 3, 17, 7, 50, 0, "minecraft:enchantable/trident", "", maskOf(EG::Riptide), maskOf(EG::Riptide), slotMaskOf(SM::Hand), false, false, true},
-    {"minecraft:lunge", 21, 5, 3, 5, 8, 25, 8, "minecraft:enchantable/lunge", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Hand), false, false, true},
-    {"minecraft:channeling", 5, 1, 1, 25, 0, 50, 0, "minecraft:enchantable/trident", "", maskOf(EG::Riptide), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:multishot", 24, 2, 1, 20, 0, 50, 0, "minecraft:enchantable/crossbow", "", maskOf(EG::Crossbow), maskOf(EG::Crossbow), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:quick_charge", 30, 5, 3, 12, 20, 50, 0, "minecraft:enchantable/crossbow", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Hand), false, false, true},
-    {"minecraft:piercing", 25, 10, 4, 1, 10, 50, 0, "minecraft:enchantable/crossbow", "", maskOf(EG::Crossbow), maskOf(EG::Crossbow), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:density", 6, 5, 5, 5, 8, 25, 8, "minecraft:enchantable/mace", "", maskOf(EG::Damage), maskOf(EG::Damage), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:breach", 4, 2, 4, 15, 9, 65, 9, "minecraft:enchantable/mace", "", maskOf(EG::Damage), maskOf(EG::Damage), slotMaskOf(SM::MainHand), false, false, true},
-    {"minecraft:wind_burst", 42, 2, 3, 15, 9, 65, 9, "minecraft:enchantable/mace", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), true, false, false},
-    {"minecraft:mending", 23, 2, 1, 25, 25, 75, 25, "minecraft:enchantable/durability", "", maskOf(EG::Bow), maskOf(EG::None), slotMaskOf(SM::Any), true, false, true},
-    {"minecraft:vanishing_curse", 41, 1, 1, 25, 0, 50, 0, "minecraft:enchantable/vanishing", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Any), true, true, true},
+    {"minecraft:protection", 28, 10, 4, 1, 11, 12, 11, 1, "minecraft:enchantable/armor", "", maskOf(EG::Armor), maskOf(EG::Armor), slotMaskOf(SM::Armor), false, false, true},
+    {"minecraft:fire_protection", 11, 5, 4, 10, 8, 18, 8, 2, "minecraft:enchantable/armor", "", maskOf(EG::Armor), maskOf(EG::Armor), slotMaskOf(SM::Armor), false, false, true},
+    {"minecraft:feather_falling", 9, 5, 4, 5, 6, 11, 6, 2, "minecraft:enchantable/foot_armor", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Armor), false, false, true},
+    {"minecraft:blast_protection", 3, 2, 4, 5, 8, 13, 8, 4, "minecraft:enchantable/armor", "", maskOf(EG::Armor), maskOf(EG::Armor), slotMaskOf(SM::Armor), false, false, true},
+    {"minecraft:projectile_protection", 27, 5, 4, 3, 6, 9, 6, 2, "minecraft:enchantable/armor", "", maskOf(EG::Armor), maskOf(EG::Armor), slotMaskOf(SM::Armor), false, false, true},
+    {"minecraft:respiration", 31, 2, 3, 10, 10, 40, 10, 4, "minecraft:enchantable/head_armor", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Head), false, false, true},
+    {"minecraft:aqua_affinity", 0, 2, 1, 1, 0, 41, 0, 4, "minecraft:enchantable/head_armor", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Head), false, false, true},
+    {"minecraft:thorns", 39, 1, 3, 10, 20, 60, 20, 8, "minecraft:enchantable/armor", "minecraft:enchantable/chest_armor", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Any), false, false, true},
+    {"minecraft:depth_strider", 7, 2, 3, 10, 10, 25, 10, 4, "minecraft:enchantable/foot_armor", "", maskOf(EG::Boots), maskOf(EG::Boots), slotMaskOf(SM::Feet), false, false, true},
+    {"minecraft:frost_walker", 14, 2, 2, 10, 10, 25, 10, 4, "minecraft:enchantable/foot_armor", "", maskOf(EG::Boots), maskOf(EG::Boots), slotMaskOf(SM::Feet), true, false, true},
+    {"minecraft:binding_curse", 2, 1, 1, 25, 0, 50, 0, 8, "minecraft:enchantable/equippable", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Armor), true, true, true},
+    {"minecraft:soul_speed", 36, 1, 3, 10, 10, 25, 10, 8, "minecraft:enchantable/foot_armor", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Feet), true, false, false},
+    {"minecraft:swift_sneak", 38, 1, 3, 25, 25, 75, 25, 8, "minecraft:enchantable/leg_armor", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Legs), true, false, false},
+    {"minecraft:sharpness", 33, 10, 5, 1, 11, 21, 11, 1, "minecraft:enchantable/sharp_weapon", "minecraft:enchantable/melee_weapon", maskOf(EG::Damage), maskOf(EG::Damage), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:smite", 35, 5, 5, 5, 8, 25, 8, 2, "minecraft:enchantable/weapon", "minecraft:enchantable/melee_weapon", maskOf(EG::Damage), maskOf(EG::Damage), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:bane_of_arthropods", 1, 5, 5, 5, 8, 25, 8, 2, "minecraft:enchantable/weapon", "minecraft:enchantable/melee_weapon", maskOf(EG::Damage), maskOf(EG::Damage), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:knockback", 17, 5, 2, 5, 20, 55, 20, 2, "minecraft:enchantable/melee_weapon", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:fire_aspect", 10, 2, 2, 10, 20, 60, 20, 4, "minecraft:enchantable/fire_aspect", "minecraft:enchantable/melee_weapon", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:looting", 18, 2, 3, 15, 9, 65, 9, 4, "minecraft:enchantable/melee_weapon", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:sweeping_edge", 37, 2, 3, 5, 9, 20, 9, 4, "minecraft:enchantable/sweeping", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:efficiency", 8, 10, 5, 1, 10, 51, 10, 1, "minecraft:enchantable/mining", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:silk_touch", 34, 1, 1, 15, 0, 65, 0, 8, "minecraft:enchantable/mining_loot", "", maskOf(EG::Mining), maskOf(EG::Mining), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:unbreaking", 40, 5, 3, 5, 8, 55, 8, 2, "minecraft:enchantable/durability", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Any), false, false, true},
+    {"minecraft:fortune", 13, 2, 3, 15, 9, 65, 9, 4, "minecraft:enchantable/mining_loot", "", maskOf(EG::Mining), maskOf(EG::Mining), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:power", 26, 10, 5, 1, 10, 16, 10, 1, "minecraft:enchantable/bow", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:punch", 29, 2, 2, 12, 20, 37, 20, 4, "minecraft:enchantable/bow", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:flame", 12, 2, 1, 20, 0, 50, 0, 4, "minecraft:enchantable/bow", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:infinity", 16, 1, 1, 20, 0, 50, 0, 8, "minecraft:enchantable/bow", "", maskOf(EG::Bow), maskOf(EG::Bow), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:luck_of_the_sea", 20, 2, 3, 15, 9, 65, 9, 4, "minecraft:enchantable/fishing", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:lure", 22, 2, 3, 15, 9, 65, 9, 4, "minecraft:enchantable/fishing", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:loyalty", 19, 5, 3, 12, 7, 50, 0, 2, "minecraft:enchantable/trident", "", maskOf(EG::Riptide), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:impaling", 15, 2, 5, 1, 8, 21, 8, 4, "minecraft:enchantable/trident", "", maskOf(EG::Damage), maskOf(EG::Damage), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:riptide", 32, 2, 3, 17, 7, 50, 0, 4, "minecraft:enchantable/trident", "", maskOf(EG::Riptide), maskOf(EG::Riptide), slotMaskOf(SM::Hand), false, false, true},
+    {"minecraft:lunge", 21, 5, 3, 5, 8, 25, 8, 2, "minecraft:enchantable/lunge", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Hand), false, false, true},
+    {"minecraft:channeling", 5, 1, 1, 25, 0, 50, 0, 8, "minecraft:enchantable/trident", "", maskOf(EG::Riptide), maskOf(EG::None), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:multishot", 24, 2, 1, 20, 0, 50, 0, 4, "minecraft:enchantable/crossbow", "", maskOf(EG::Crossbow), maskOf(EG::Crossbow), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:quick_charge", 30, 5, 3, 12, 20, 50, 0, 2, "minecraft:enchantable/crossbow", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Hand), false, false, true},
+    {"minecraft:piercing", 25, 10, 4, 1, 10, 50, 0, 1, "minecraft:enchantable/crossbow", "", maskOf(EG::Crossbow), maskOf(EG::Crossbow), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:density", 6, 5, 5, 5, 8, 25, 8, 2, "minecraft:enchantable/mace", "", maskOf(EG::Damage), maskOf(EG::Damage), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:breach", 4, 2, 4, 15, 9, 65, 9, 4, "minecraft:enchantable/mace", "", maskOf(EG::Damage), maskOf(EG::Damage), slotMaskOf(SM::MainHand), false, false, true},
+    {"minecraft:wind_burst", 42, 2, 3, 15, 9, 65, 9, 4, "minecraft:enchantable/mace", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::MainHand), true, false, false},
+    {"minecraft:mending", 23, 2, 1, 25, 25, 75, 25, 4, "minecraft:enchantable/durability", "", maskOf(EG::Bow), maskOf(EG::None), slotMaskOf(SM::Any), true, false, true},
+    {"minecraft:vanishing_curse", 41, 1, 1, 25, 0, 50, 0, 8, "minecraft:enchantable/vanishing", "", maskOf(EG::None), maskOf(EG::None), slotMaskOf(SM::Any), true, true, true},
 }};
 
 constexpr std::array<EquipmentSlot, 8> kAllEquipmentSlots{
@@ -620,6 +620,20 @@ bool hasBindingCurse(const ItemStack &stack) {
 bool shouldVanishOnDeath(const ItemStack &stack) {
   return !stack.empty() &&
          stack.enchantmentLevel("minecraft:vanishing_curse") > 0;
+}
+
+bool hasAnyEnchantments(const ItemStack &stack) {
+  if (stack.empty() || !stack.components)
+    return false;
+  for (const auto &[_, lvl] : stack.components->enchantments) {
+    if (lvl > 0)
+      return true;
+  }
+  for (const auto &[_, lvl] : stack.components->storedEnchantments) {
+    if (lvl > 0)
+      return true;
+  }
+  return false;
 }
 
 void updateEquipmentEnchantmentAttributes(LivingEntity &entity) {

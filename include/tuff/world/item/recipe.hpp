@@ -177,11 +177,20 @@ public:
   std::size_t cookingRecipeCount() const noexcept {
     return cookingRecipes_.size();
   }
+  const std::vector<CookingRecipe> &cookingRecipes() const noexcept {
+    return cookingRecipes_;
+  }
   std::size_t stonecutterRecipeCount() const noexcept {
     return stonecutterRecipes_.size();
   }
+  const std::vector<StonecutterRecipe> &stonecutterRecipes() const noexcept {
+    return stonecutterRecipes_;
+  }
   std::size_t smithingRecipeCount() const noexcept {
     return smithingRecipes_.size();
+  }
+  const std::vector<SmithingRecipe> &smithingRecipes() const noexcept {
+    return smithingRecipes_;
   }
   bool hasRepairItemRecipe() const noexcept { return hasRepairItemRecipe_; }
   const Diagnostics &diagnostics() const noexcept { return diagnostics_; }

@@ -63,6 +63,7 @@ struct EnchantmentSpec {
   int minCostPerLevel;
   int maxCostBase;
   int maxCostPerLevel;
+  int anvilCost;
   std::string_view supportedItemsTag;
   std::string_view primaryItemsTag; // 为空表示与 supportedItemsTag 一致
   std::uint8_t exclSelfMask;
@@ -180,6 +181,9 @@ bool hasBindingCurse(const ItemStack &stack);
 
 /// 判定物品是否带有 `minecraft:vanishing_curse`（死亡时消失而不掉落）。
 bool shouldVanishOnDeath(const ItemStack &stack);
+
+/// 判定物品是否带有任意附魔（`enchantments` 或 `stored_enchantments`）。
+bool hasAnyEnchantments(const ItemStack &stack);
 
 /// 同步装备变化引发的附魔属性修饰符（`respiration` / `depth_strider` / `swift_sneak` /
 /// `fire_protection` 燃烧时长 / `blast_protection` 爆炸击退抗性）。

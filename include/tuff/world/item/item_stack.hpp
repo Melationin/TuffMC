@@ -47,6 +47,7 @@ struct ItemStack {
   bool hurtAndBreak(int amount, bool instabuild, Random *random);
   bool isSameItem(const ItemStack &other) const;
   bool isSameItemSameComponents(const ItemStack &other) const;
+  bool isValidRepairItem(const ItemStack &repairItem) const;
   float destroySpeed(const BlockState &state) const;
   bool isCorrectToolForDrops(const BlockState &state) const;
   int fuelBurnTime() const;

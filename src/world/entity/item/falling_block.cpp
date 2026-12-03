@@ -11,20 +11,6 @@
 namespace tuff {
 namespace {
 
-bool isAnvilBlock(const BlockState &state) {
-  return state.is(Blocks::ANVIL) || state.is(Blocks::CHIPPED_ANVIL) ||
-         state.is(Blocks::DAMAGED_ANVIL);
-}
-
-std::optional<BlockState> damageAnvilState(const BlockState &state) {
-  const std::string facing = state.get("facing", "north");
-  if (state.is(Blocks::ANVIL))
-    return defaultState("chipped_anvil").with("facing", facing);
-  if (state.is(Blocks::CHIPPED_ANVIL))
-    return defaultState("damaged_anvil").with("facing", facing);
-  return std::nullopt;
-}
-
 bool isConcretePowderState(const BlockState &state) {
   const std::string_view name = state.name();
   return name.size() > 16 && name.ends_with("_concrete_powder");

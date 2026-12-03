@@ -12,6 +12,7 @@ namespace tuff::net {
 struct MenuClickContext {
   ResolvedContainerView view;
   bool isPlayerInv = false;
+  StationMenuKind stationKind = StationMenuKind::None;
   bool isEnchantmentMenu = false;
   bool isMerchantMenu = false;
   bool isCraftingMenu = false;
@@ -19,12 +20,39 @@ struct MenuClickContext {
   int totalSlots = 0;
   bool creativeMode = false;
   bool containerMutated = false;
+  bool slot0Mutated = false;
   int *qcMode = nullptr;
   int *qcEvent = nullptr;
   std::vector<int> *qcSlots = nullptr;
 };
 
 namespace menu_internal {
+
+inline bool isTransientStationMenu(StationMenuKind kind) noexcept {
+  return kind == StationMenuKind::Anvil ||
+         kind == StationMenuKind::Grindstone ||
+         kind == StationMenuKind::Stonecutter ||
+         kind == StationMenuKind::Smithing;
+}
+
+inline int stationResultSlot(StationMenuKind kind) noexcept {
+  switch (kind) {
+  case StationMenuKind::Anvil:
+  case StationMenuKind::Grindstone:
+    return 2;
+  case StationMenuKind::Stonecutter:
+    return 1;
+  case StationMenuKind::Smithing:
+    return 3;
+  default:
+    return -1;
+  }
+}
+
+bool smithingTemplateAccepts(const ItemStack &st);
+bool smithingBaseAccepts(const ItemStack &st);
+bool smithingAdditionAccepts(const ItemStack &st);
+bool stonecutterAcceptsInput(const ItemStack &st);
 
 inline std::uint64_t viewModSignature(const ResolvedContainerView &view) {
   const std::uint64_t a = view.first ? view.first->modCount : 0;

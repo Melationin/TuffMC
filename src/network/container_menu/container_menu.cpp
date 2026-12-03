@@ -57,6 +57,22 @@ void Session::sendContainerContent() {
     send("container_set_content", std::move(out));
     return;
   }
+  if (isTransientStationMenu(openContainer_->stationKind)) {
+    const int n = openContainer_->slotCount;
+    Writer out;
+    out.varInt(openContainer_->containerId);
+    out.varInt(openContainer_->stateId);
+    out.varInt(n + 36);
+    for (int i = 0; i < n; ++i)
+      stack(out, openContainer_->stationSlots[static_cast<std::size_t>(i)]);
+    for (int i = 9; i <= 35; ++i)
+      stack(out, inventory_[i]);
+    for (int i = 0; i <= 8; ++i)
+      stack(out, inventory_[i]);
+    stack(out, carriedItem_);
+    send("container_set_content", std::move(out));
+    return;
+  }
   ResolvedContainerView view =
       resolveContainerView(*world_, openContainer_->pos, false);
   if (!view.valid() || view.size() != openContainer_->slotCount) {
@@ -91,6 +107,7 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
     opened.pos = pos;
     opened.slotCount = 2;
     opened.stateId = 1;
+    opened.stationKind = StationMenuKind::Enchantment;
     opened.isEnchantmentMenu = true;
     opened.enchantmentSeed =
         playerEntity_ ? playerEntity_->enchantmentSeed
@@ -116,6 +133,7 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
     opened.pos = pos;
     opened.slotCount = 10;
     opened.stateId = 1;
+    opened.stationKind = StationMenuKind::Crafting;
     opened.isCraftingMenu = true;
     openContainer_ = std::move(opened);
     Writer openOut;
@@ -124,6 +142,47 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
     nbtText(openOut, "Crafting");
     send("open_screen", std::move(openOut));
     sendContainerContent();
+    return;
+  }
+  auto openTransientStation = [&](StationMenuKind kind, int menuTypeId,
+                                  int slotCount, std::string_view title) {
+    if (openContainer_)
+      closeOpenContainer(false);
+    const int cid = nextContainerId_;
+    nextContainerId_ = (nextContainerId_ % 100) + 1;
+    OpenContainer opened;
+    opened.containerId = cid;
+    opened.menuTypeId = menuTypeId;
+    opened.pos = pos;
+    opened.slotCount = slotCount;
+    opened.stateId = 1;
+    opened.stationKind = kind;
+    openContainer_ = std::move(opened);
+    Writer openOut;
+    openOut.varInt(cid);
+    openOut.varInt(menuTypeId);
+    nbtText(openOut, std::string(title));
+    send("open_screen", std::move(openOut));
+    sendContainerContent();
+  };
+  if (isAnvilBlock(state)) {
+    openTransientStation(StationMenuKind::Anvil, 8, 3, "Repair & Name");
+    sendAnvilMenuData();
+    return;
+  }
+  if (state.is(Blocks::GRINDSTONE)) {
+    openTransientStation(StationMenuKind::Grindstone, 15, 3,
+                         "Repair & Disenchant");
+    return;
+  }
+  if (state.is(Blocks::STONECUTTER)) {
+    openTransientStation(StationMenuKind::Stonecutter, 24, 2, "Stonecutter");
+    sendStonecutterMenuData();
+    return;
+  }
+  if (state.is(Blocks::SMITHING_TABLE)) {
+    openTransientStation(StationMenuKind::Smithing, 21, 4, "Upgrade Gear");
+    sendSmithingMenuData();
     return;
   }
   const BlockEntityType beType = blockEntityTypeForBlock(state);
@@ -230,8 +289,30 @@ void Session::closeOpenContainer(bool sendPacket) {
           openContainer_->craftingSlots[static_cast<std::size_t>(i + 1)]);
     }
   }
+  const StationMenuKind wasStationKind = openContainer_->stationKind;
+  std::array<ItemStack, 3> returnedStationInputs;
+  int returnedStationCount = 0;
+  if (isTransientStationMenu(wasStationKind)) {
+    returnedStationCount = stationResultSlot(wasStationKind);
+    for (int i = 0; i < returnedStationCount; ++i) {
+      returnedStationInputs[static_cast<std::size_t>(i)] =
+          std::move(openContainer_->stationSlots[static_cast<std::size_t>(i)]);
+    }
+  }
   openContainer_.reset();
   bundleSelectedItems_.clear();
+  auto returnOrDrop = [&](ItemStack &s) {
+    if (s.empty())
+      return;
+    if (!playerEntity_ || !playerEntity_->isAlive()) {
+      if (world_->isChunkLoaded(chunkCoord(position_.x),
+                                chunkCoord(position_.z))) {
+        world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(s));
+      }
+    } else {
+      returnItemToInventory(std::move(s));
+    }
+  };
   if (wasEnchantmentMenu) {
     for (ItemStack &s : returnedEnchantSlots) {
       if (!s.empty())
@@ -241,39 +322,21 @@ void Session::closeOpenContainer(bool sendPacket) {
   if (wasMerchantMenu) {
     if (merchant)
       merchant->setTradingPlayer(nullptr);
-    for (ItemStack &s : returnedMerchantSlots) {
-      if (!s.empty()) {
-        if (!playerEntity_ || !playerEntity_->isAlive()) {
-          if (world_->isChunkLoaded(chunkCoord(position_.x),
-                                    chunkCoord(position_.z))) {
-            world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(s));
-          }
-        } else {
-          returnItemToInventory(std::move(s));
-        }
-      }
-    }
+    for (ItemStack &s : returnedMerchantSlots)
+      returnOrDrop(s);
   }
   if (wasCraftingMenu) {
-    for (ItemStack &s : returnedCraftingSlots) {
-      if (!s.empty()) {
-        if (!playerEntity_ || !playerEntity_->isAlive()) {
-          if (world_->isChunkLoaded(chunkCoord(position_.x),
-                                    chunkCoord(position_.z))) {
-            world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(s));
-          }
-        } else {
-          returnItemToInventory(std::move(s));
-        }
-      }
-    }
+    for (ItemStack &s : returnedCraftingSlots)
+      returnOrDrop(s);
   }
+  for (int i = 0; i < returnedStationCount; ++i)
+    returnOrDrop(returnedStationInputs[static_cast<std::size_t>(i)]);
   if (!carriedItem_.empty()) {
     returnItemToInventory(std::move(carriedItem_));
     carriedItem_ = {};
   }
-  if (!wasEnchantmentMenu && !wasMerchantMenu && !wasCraftingMenu &&
-      world_->isLoaded(pos)) {
+  if (wasStationKind == StationMenuKind::None && !wasEnchantmentMenu &&
+      !wasMerchantMenu && !wasCraftingMenu && world_->isLoaded(pos)) {
     const BlockState state = world_->getBlock(pos);
     if (isContainerBlockEntityType(blockEntityTypeForBlock(state)))
       containerUpdateOpenCount(*world_, pos, state, -1);
@@ -326,6 +389,26 @@ void Session::syncOpenContainer() {
   }
   if (openContainer_->isCraftingMenu) {
     if (!state.is(Blocks::CRAFTING_TABLE))
+      closeOpenContainer(true);
+    return;
+  }
+  if (openContainer_->stationKind == StationMenuKind::Anvil) {
+    if (!isAnvilBlock(state))
+      closeOpenContainer(true);
+    return;
+  }
+  if (openContainer_->stationKind == StationMenuKind::Grindstone) {
+    if (!state.is(Blocks::GRINDSTONE))
+      closeOpenContainer(true);
+    return;
+  }
+  if (openContainer_->stationKind == StationMenuKind::Stonecutter) {
+    if (!state.is(Blocks::STONECUTTER))
+      closeOpenContainer(true);
+    return;
+  }
+  if (openContainer_->stationKind == StationMenuKind::Smithing) {
+    if (!state.is(Blocks::SMITHING_TABLE))
       closeOpenContainer(true);
     return;
   }
@@ -388,6 +471,8 @@ ItemStack Session::getMenuSlot(const MenuClickContext &ctx, int menuSlot) const 
       return openContainer_->merchantSlots[static_cast<std::size_t>(menuSlot)];
     if (ctx.isCraftingMenu)
       return openContainer_->craftingSlots[static_cast<std::size_t>(menuSlot)];
+    if (isTransientStationMenu(ctx.stationKind))
+      return openContainer_->stationSlots[static_cast<std::size_t>(menuSlot)];
     return ctx.view.getItem(menuSlot);
   }
   if (menuSlot >= ctx.externalCount && menuSlot < ctx.externalCount + 27)
@@ -423,6 +508,14 @@ void Session::setMenuSlot(MenuClickContext &ctx, int menuSlot,
       if (menuSlot == 0)
         return;
       openContainer_->craftingSlots[static_cast<std::size_t>(menuSlot)] = val;
+    } else if (isTransientStationMenu(ctx.stationKind)) {
+      if (menuSlot == stationResultSlot(ctx.stationKind))
+        return;
+      if (menuSlot == 0 &&
+          !openContainer_->stationSlots[0].isSameItem(val)) {
+        ctx.slot0Mutated = true;
+      }
+      openContainer_->stationSlots[static_cast<std::size_t>(menuSlot)] = val;
     } else {
       ctx.view.setItem(*world_, menuSlot, val);
     }
@@ -446,6 +539,10 @@ bool Session::canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,
       return canEquipInPlayerArmorSlot(menuSlot, st);
     return true;
   }
+  if (menuSlot >= ctx.externalCount && menuSlot < ctx.totalSlots)
+    return true;
+  if (menuSlot < 0 || menuSlot >= ctx.externalCount)
+    return false;
   if (ctx.isEnchantmentMenu) {
     if (menuSlot == 1)
       return st.is(Items::LAPIS_LAZULI);
@@ -455,15 +552,29 @@ bool Session::canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,
     return menuSlot == 0 || menuSlot == 1;
   if (ctx.isCraftingMenu)
     return menuSlot != 0;
-  if (menuSlot >= 0 && menuSlot < ctx.externalCount) {
-    if (openContainer_->type == BlockEntityType::ShulkerBox &&
-        isShulkerBoxItem(st)) {
-      return false;
-    }
-    if (openContainer_->type == BlockEntityType::BrewingStand ||
-        isFurnaceType(openContainer_->type)) {
-      return canPlaceInStationSlot(openContainer_->type, menuSlot, st);
-    }
+  if (ctx.stationKind == StationMenuKind::Anvil)
+    return menuSlot == 0 || menuSlot == 1;
+  if (ctx.stationKind == StationMenuKind::Grindstone)
+    return (menuSlot == 0 || menuSlot == 1) &&
+           (st.isDamageableItem() || EnchantmentHelper::hasAnyEnchantments(st));
+  if (ctx.stationKind == StationMenuKind::Stonecutter)
+    return menuSlot == 0;
+  if (ctx.stationKind == StationMenuKind::Smithing) {
+    if (menuSlot == 0)
+      return smithingTemplateAccepts(st);
+    if (menuSlot == 1)
+      return smithingBaseAccepts(st);
+    if (menuSlot == 2)
+      return smithingAdditionAccepts(st);
+    return false;
+  }
+  if (openContainer_->type == BlockEntityType::ShulkerBox &&
+      isShulkerBoxItem(st)) {
+    return false;
+  }
+  if (openContainer_->type == BlockEntityType::BrewingStand ||
+      isFurnaceType(openContainer_->type)) {
+    return canPlaceInStationSlot(openContainer_->type, menuSlot, st);
   }
   return true;
 }
@@ -480,6 +591,10 @@ bool Session::canTakeFromMenuSlot(const MenuClickContext &ctx,
   }
   if ((ctx.isPlayerInv || ctx.isCraftingMenu) && menuSlot == 0)
     return !getMenuSlot(ctx, 0).empty();
+  if (isTransientStationMenu(ctx.stationKind) &&
+      menuSlot == stationResultSlot(ctx.stationKind)) {
+    return canTakeStationResult(menuSlot);
+  }
   return true;
 }
 
@@ -573,6 +688,12 @@ void Session::handleMenuPickupClick(MenuClickContext &ctx, int slotNum,
   }
   if (ctx.isMerchantMenu && slotNum == 2 && canTakeFromMenuSlot(ctx, 2)) {
     handleMerchantPickupOutput(buttonNum);
+    return;
+  }
+  if (isTransientStationMenu(ctx.stationKind) &&
+      slotNum == stationResultSlot(ctx.stationKind)) {
+    if (canTakeFromMenuSlot(ctx, slotNum))
+      handleStationResultPickup(ctx, buttonNum);
     return;
   }
   if (slotNum == -999 && !carriedItem_.empty() &&
@@ -699,6 +820,7 @@ void Session::handleMenuQuickMoveClick(MenuClickContext &ctx, int slotNum) {
     return;
   }
   if (ctx.isEnchantmentMenu ||
+      isTransientStationMenu(ctx.stationKind) ||
       openContainer_->type == BlockEntityType::BrewingStand ||
       isFurnaceType(openContainer_->type)) {
     handleStationQuickMove(ctx, slotNum, moving);
@@ -728,6 +850,11 @@ void Session::handleMenuSwapClick(MenuClickContext &ctx, int slotNum,
   }
   if (ctx.isMerchantMenu && slotNum == 2) {
     handleMerchantSwapOutput(invIdx);
+    return;
+  }
+  if (isTransientStationMenu(ctx.stationKind) &&
+      slotNum == stationResultSlot(ctx.stationKind)) {
+    handleStationResultSwap(ctx, invIdx);
     return;
   }
   ItemStack a = getMenuSlot(ctx, slotNum);
@@ -772,6 +899,11 @@ void Session::handleMenuThrowClick(MenuClickContext &ctx, int slotNum,
   }
   if (ctx.isMerchantMenu && slotNum == 2) {
     handleMerchantThrowOutput();
+    return;
+  }
+  if (isTransientStationMenu(ctx.stationKind) &&
+      slotNum == stationResultSlot(ctx.stationKind)) {
+    handleStationResultThrow(ctx);
     return;
   }
   ItemStack s = getMenuSlot(ctx, slotNum);
@@ -861,6 +993,9 @@ void Session::handleMenuPickupAllClick(MenuClickContext &ctx, int slotNum,
       return false;
     if ((ctx.isPlayerInv || ctx.isCraftingMenu) && s == 0)
       return false;
+    if (isTransientStationMenu(ctx.stationKind) &&
+        s == stationResultSlot(ctx.stationKind))
+      return false;
     return true;
   };
   const int start = (buttonNum == 0) ? 0 : (ctx.totalSlots - 1);
@@ -909,6 +1044,8 @@ void Session::containerClick(Reader &in) {
 
   MenuClickContext ctx;
   ctx.isPlayerInv = isPlayerInv;
+  ctx.stationKind =
+      isPlayerInv ? StationMenuKind::None : openContainer_->stationKind;
   ctx.isEnchantmentMenu = !isPlayerInv && openContainer_->isEnchantmentMenu;
   ctx.isMerchantMenu = !isPlayerInv && openContainer_->isMerchantMenu;
   ctx.isCraftingMenu = !isPlayerInv && openContainer_->isCraftingMenu;
@@ -939,6 +1076,21 @@ void Session::containerClick(Reader &in) {
         return;
       }
       ctx.externalCount = 10;
+    } else if (isTransientStationMenu(ctx.stationKind)) {
+      const BlockState st = world_->getBlock(openContainer_->pos);
+      const bool blockValid =
+          (ctx.stationKind == StationMenuKind::Anvil && isAnvilBlock(st)) ||
+          (ctx.stationKind == StationMenuKind::Grindstone &&
+           st.is(Blocks::GRINDSTONE)) ||
+          (ctx.stationKind == StationMenuKind::Stonecutter &&
+           st.is(Blocks::STONECUTTER)) ||
+          (ctx.stationKind == StationMenuKind::Smithing &&
+           st.is(Blocks::SMITHING_TABLE));
+      if (!blockValid) {
+        closeOpenContainer(true);
+        return;
+      }
+      ctx.externalCount = openContainer_->slotCount;
     } else {
       const BlockState state = world_->getBlock(openContainer_->pos);
       const BlockEntityType beType = blockEntityTypeForBlock(state);
@@ -1017,6 +1169,9 @@ void Session::containerClick(Reader &in) {
     } else if (ctx.isCraftingMenu) {
       if (ctx.containerMutated)
         updateCraftingOutput();
+    } else if (isTransientStationMenu(ctx.stationKind)) {
+      if (ctx.containerMutated)
+        updateOpenStationAfterMutation(ctx.slot0Mutated);
     } else if (ctx.containerMutated) {
       ctx.view.setChanged(*world_);
     }

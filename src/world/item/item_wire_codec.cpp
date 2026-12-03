@@ -669,6 +669,49 @@ void decodeWrittenBookWire(Reader &cr, const Registry &, ItemComponentData &out,
   out.writtenBookContent = std::move(wb);
 }
 
+// ---- 56: trim --------------------------------------------------------------
+void encodeTrimWire(const Registry &registry, const ItemComponentData &c,
+                    std::vector<std::pair<int, Writer>> &out) {
+  const auto it = c.extraComponents.find("minecraft:trim");
+  if (it == c.extraComponents.end() || !it->second.isCompound())
+    return;
+  const auto mat = nbt_util::getString(it->second, "material");
+  const auto pat = nbt_util::getString(it->second, "pattern");
+  if (!mat || !pat)
+    return;
+  const int matId = registry.trimMaterialId(*mat);
+  const int patId = registry.trimPatternId(*pat);
+  if (matId < 0 || patId < 0)
+    return;
+  Writer w;
+  w.varInt(matId + 1);
+  w.varInt(patId + 1);
+  out.emplace_back(56, std::move(w));
+}
+void decodeTrimWire(Reader &cr, const Registry &registry, ItemComponentData &out,
+                    bool &hasUnsupported, int) {
+  const int matPlusOne = cr.varInt();
+  if (matPlusOne <= 0) {
+    hasUnsupported = true;
+    return;
+  }
+  const std::string matName = registry.trimMaterialName(matPlusOne - 1);
+  const int patPlusOne = cr.varInt();
+  if (patPlusOne <= 0) {
+    hasUnsupported = true;
+    return;
+  }
+  const std::string patName = registry.trimPatternName(patPlusOne - 1);
+  if (matName.empty() || patName.empty()) {
+    hasUnsupported = true;
+    return;
+  }
+  nbt::Tag trimTag = nbt_util::compoundTag();
+  nbt_util::putTag(trimTag, "material", nbt_util::strTag(matName));
+  nbt_util::putTag(trimTag, "pattern", nbt_util::strTag(patName));
+  out.extraComponents["minecraft:trim"] = std::move(trimTag);
+}
+
 // ---- 61: instrument --------------------------------------------------------
 void encodeInstrumentWire(const Registry &registry, const ItemComponentData &c,
                           std::vector<std::pair<int, Writer>> &out) {
@@ -900,8 +943,8 @@ void decodeBlockStateWire(Reader &cr, const Registry &, ItemComponentData &out,
   }
 }
 
-/// 23 个受支持组件的 Wire 描述表（按协议 775 数值 ID 升序）。
-constexpr std::array<ComponentWireCodecEntry, 23> kComponentWireTable{{
+/// 24 个受支持组件的 Wire 描述表（按协议 775 数值 ID 升序）。
+constexpr std::array<ComponentWireCodecEntry, 24> kComponentWireTable{{
     {1, encodeMaxStackSizeWire, decodeMaxStackSizeWire},
     {2, encodeMaxDamageWire, decodeMaxDamageWire},
     {3, encodeDamageWire, decodeDamageWire},
@@ -919,6 +962,7 @@ constexpr std::array<ComponentWireCodecEntry, 23> kComponentWireTable{{
     {51, encodePotionContentsWire, decodePotionContentsWire},
     {54, encodeWritableBookWire, decodeWritableBookWire},
     {55, encodeWrittenBookWire, decodeWrittenBookWire},
+    {56, encodeTrimWire, decodeTrimWire},
     {61, encodeInstrumentWire, decodeInstrumentWire},
     {67, encodeLodestoneTrackerWire, decodeLodestoneTrackerWire},
     {68, encodeFireworkExplosionWire, decodeFireworkExplosionWire},

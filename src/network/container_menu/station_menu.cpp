@@ -1,11 +1,267 @@
 #include "network/container_menu/menu_internal.hpp"
+#include "tuff/world/entity/item/experience_orb.hpp"
+#include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/item/potion_brewing.hpp"
+#include "tuff/world/level/level_effects.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace tuff::net {
+namespace {
+
+struct SmithingPropertySets {
+  phmap::flat_hash_set<const Item *> templates;
+  phmap::flat_hash_set<const Item *> bases;
+  phmap::flat_hash_set<const Item *> additions;
+  phmap::flat_hash_set<const Item *> stonecutterInputs;
+};
+
+void collectIngredientItems(const RecipeIngredient &ing,
+                            phmap::flat_hash_set<const Item *> &out) {
+  for (const std::string &id : ing.itemIds) {
+    if (const Item *it = itemByName(id))
+      out.insert(it);
+  }
+  for (const std::string &tag : ing.tagIds) {
+    for (std::string_view member : itemsInTag(tag)) {
+      if (const Item *it = itemByName(member))
+        out.insert(it);
+    }
+  }
+}
+
+const SmithingPropertySets &cachedStationPropertySets() {
+  static const SmithingPropertySets *sets = []() {
+    auto *s = new SmithingPropertySets();
+    const RecipeRegistry &reg = defaultRecipeRegistry();
+    for (const SmithingRecipe &rec : reg.smithingRecipes()) {
+      if (rec.templateIngredient)
+        collectIngredientItems(*rec.templateIngredient, s->templates);
+      collectIngredientItems(rec.baseIngredient, s->bases);
+      if (rec.additionIngredient)
+        collectIngredientItems(*rec.additionIngredient, s->additions);
+    }
+    for (const StonecutterRecipe &rec : reg.stonecutterRecipes())
+      collectIngredientItems(rec.ingredient, s->stonecutterInputs);
+    return s;
+  }();
+  return *sets;
+}
+
+std::vector<int> expandIngredientProtocolIds(const RecipeIngredient &ing,
+                                             const Registry &registry) {
+  phmap::flat_hash_set<int> uniqueIds;
+  auto addName = [&](std::string_view name) {
+    const int id = registry.tryItemId(name);
+    if (id >= 0)
+      uniqueIds.insert(id);
+  };
+  for (const std::string &id : ing.itemIds)
+    addName(id);
+  for (const std::string &tag : ing.tagIds) {
+    for (std::string_view member : itemsInTag(tag))
+      addName(member);
+  }
+  std::vector<int> ids(uniqueIds.begin(), uniqueIds.end());
+  std::sort(ids.begin(), ids.end());
+  return ids;
+}
+
+std::optional<std::string> filterAnvilText(std::string_view input) {
+  std::string out;
+  out.reserve(input.size());
+  std::size_t utf16Len = 0;
+  std::size_t i = 0;
+  while (i < input.size()) {
+    const unsigned char b0 = static_cast<unsigned char>(input[i]);
+    std::uint32_t cp = 0;
+    std::size_t seqLen = 1;
+    if ((b0 & 0x80u) == 0) {
+      cp = b0;
+      seqLen = 1;
+    } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < input.size()) {
+      const unsigned char b1 = static_cast<unsigned char>(input[i + 1]);
+      if ((b1 & 0xC0u) != 0x80u) {
+        ++i;
+        continue;
+      }
+      cp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+      seqLen = 2;
+    } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < input.size()) {
+      const unsigned char b1 = static_cast<unsigned char>(input[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(input[i + 2]);
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+        ++i;
+        continue;
+      }
+      cp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+      seqLen = 3;
+    } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < input.size()) {
+      const unsigned char b1 = static_cast<unsigned char>(input[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(input[i + 2]);
+      const unsigned char b3 = static_cast<unsigned char>(input[i + 3]);
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u ||
+          (b3 & 0xC0u) != 0x80u) {
+        ++i;
+        continue;
+      }
+      cp = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) | ((b2 & 0x3Fu) << 6) |
+           (b3 & 0x3Fu);
+      seqLen = 4;
+    } else {
+      ++i;
+      continue;
+    }
+    if (cp != 167u && cp >= 32u && cp != 127u) {
+      out.append(input.substr(i, seqLen));
+      utf16Len += (cp > 0xFFFFu) ? 2u : 1u;
+      if (utf16Len > 50u)
+        return std::nullopt;
+    }
+    i += seqLen;
+  }
+  return out;
+}
+
+bool isBlankAnvilText(std::string_view s) {
+  for (unsigned char ch : s) {
+    if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' && ch != '\v' &&
+        ch != '\f') {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string anvilHoverName(const ItemStack &st) {
+  if (st.empty() || !st.components)
+    return {};
+  if (st.components->customName && !st.components->customName->empty())
+    return *st.components->customName;
+  if (st.components->itemName && !st.components->itemName->empty())
+    return *st.components->itemName;
+  return {};
+}
+
+int repairCostOf(const ItemStack &st) {
+  if (st.empty() || !st.components || !st.components->repairCost)
+    return 0;
+  return std::max(0, *st.components->repairCost);
+}
+
+int calculateIncreasedRepairCost(int baseCost) {
+  return static_cast<int>(
+      std::min<std::int64_t>(static_cast<std::int64_t>(baseCost) * 2 + 1,
+                             std::numeric_limits<int>::max()));
+}
+
+const std::map<std::string, int> &
+enchantmentsForCrafting(const ItemStack &st) {
+  static const std::map<std::string, int> kEmpty;
+  if (st.empty() || !st.components)
+    return kEmpty;
+  return st.is(Items::ENCHANTED_BOOK) ? st.components->storedEnchantments
+                                      : st.components->enchantments;
+}
+
+ItemStack setItemEnchantmentsForCrafting(ItemStack st,
+                                         std::map<std::string, int> enchs) {
+  if (st.empty())
+    return st;
+  ItemComponentData comp =
+      st.components ? *st.components : ItemComponentData{};
+  if (st.is(Items::ENCHANTED_BOOK))
+    comp.storedEnchantments = std::move(enchs);
+  else
+    comp.enchantments = std::move(enchs);
+  return withItemComponents(std::move(st), std::move(comp));
+}
+
+ItemStack removeItemCustomName(ItemStack st) {
+  if (st.empty() || !st.components || !st.components->customName)
+    return st;
+  ItemComponentData comp = *st.components;
+  comp.customName.reset();
+  return withItemComponents(std::move(st), std::move(comp));
+}
+
+ItemStack grindstoneRemoveNonCurses(ItemStack item) {
+  if (item.empty())
+    return {};
+  std::map<std::string, int> kept;
+  for (const auto &[eid, lvl] : enchantmentsForCrafting(item)) {
+    if (lvl <= 0)
+      continue;
+    const EnchantmentSpec *spec = findEnchantmentSpec(eid);
+    if (spec && spec->curse)
+      kept[std::string(spec->id)] = lvl;
+  }
+  ItemComponentData comp =
+      item.components ? *item.components : ItemComponentData{};
+  if (item.is(Items::ENCHANTED_BOOK) && kept.empty()) {
+    comp.storedEnchantments.clear();
+    comp.enchantments.clear();
+    comp.repairCost.reset();
+    return withItemComponents(itemStack(Items::BOOK, item.count),
+                              std::move(comp));
+  }
+  if (item.is(Items::ENCHANTED_BOOK))
+    comp.storedEnchantments = kept;
+  else
+    comp.enchantments = kept;
+
+  int repairCost = 0;
+  for (std::size_t i = 0; i < kept.size(); ++i)
+    repairCost = calculateIncreasedRepairCost(repairCost);
+  if (repairCost > 0)
+    comp.repairCost = repairCost;
+  else
+    comp.repairCost.reset();
+  return withItemComponents(std::move(item), std::move(comp));
+}
+
+int grindstoneExperienceFromItem(const ItemStack &item) {
+  int amount = 0;
+  for (const auto &[eid, lvl] : enchantmentsForCrafting(item)) {
+    if (lvl <= 0)
+      continue;
+    const EnchantmentSpec *spec = findEnchantmentSpec(eid);
+    if (spec && !spec->curse)
+      amount += spec->minCost(lvl);
+  }
+  return amount;
+}
+
+} // namespace
+
 namespace menu_internal {
+
+bool smithingTemplateAccepts(const ItemStack &st) {
+  return !st.empty() && st.item() &&
+         cachedStationPropertySets().templates.contains(st.item());
+}
+
+bool smithingBaseAccepts(const ItemStack &st) {
+  return !st.empty() && st.item() &&
+         cachedStationPropertySets().bases.contains(st.item());
+}
+
+bool smithingAdditionAccepts(const ItemStack &st) {
+  return !st.empty() && st.item() &&
+         cachedStationPropertySets().additions.contains(st.item());
+}
+
+bool stonecutterAcceptsInput(const ItemStack &st) {
+  return !st.empty() && st.item() &&
+         cachedStationPropertySets().stonecutterInputs.contains(st.item());
+}
 
 bool canPlaceInStationSlot(BlockEntityType type, int menuSlot,
                            const ItemStack &st) {
@@ -172,10 +428,36 @@ void Session::containerButtonClick(Reader &in) {
   const int buttonId = in.varInt();
   if (!in.empty())
     throw ProtocolError("invalid container_button_click");
-  if (!openContainer_ || !openContainer_->isEnchantmentMenu ||
-      cid != openContainer_->containerId || phase_ != Phase::Play || !world_) {
+  if (!openContainer_ || cid != openContainer_->containerId ||
+      phase_ != Phase::Play || !world_) {
     return;
   }
+  if (openContainer_->stationKind == StationMenuKind::Stonecutter) {
+    if (!world_->isLoaded(openContainer_->pos) ||
+        !hasChunk(openContainer_->pos) ||
+        !isWithinBlockInteractionRange(openContainer_->pos, 4.0) ||
+        !world_->getBlock(openContainer_->pos).is(Blocks::STONECUTTER)) {
+      closeOpenContainer(true);
+      return;
+    }
+    if (buttonId == openContainer_->stonecutterSelectedRecipe)
+      return;
+    if (buttonId >= 0 &&
+        buttonId <
+            static_cast<int>(openContainer_->stonecutterVisibleRecipes.size())) {
+      openContainer_->stonecutterSelectedRecipe = buttonId;
+      openContainer_->stationSlots[1] =
+          openContainer_->stonecutterVisibleRecipes
+              [static_cast<std::size_t>(buttonId)]
+                  ->result;
+      ++openContainer_->stateId;
+      sendStonecutterMenuData();
+      sendContainerContent();
+    }
+    return;
+  }
+  if (!openContainer_->isEnchantmentMenu)
+    return;
   if (buttonId < 0 || buttonId >= 3)
     return;
   ItemStack &target = openContainer_->transientSlots[0];
@@ -250,6 +532,49 @@ void Session::containerButtonClick(Reader &in) {
 
 void Session::handleStationQuickMove(MenuClickContext &ctx, int slotNum,
                                      ItemStack &moving) {
+  if (ctx.stationKind == StationMenuKind::Anvil ||
+      ctx.stationKind == StationMenuKind::Grindstone ||
+      ctx.stationKind == StationMenuKind::Stonecutter ||
+      ctx.stationKind == StationMenuKind::Smithing) {
+    const int resultSlot = stationResultSlot(ctx.stationKind);
+    if (slotNum == resultSlot) {
+      handleStationResultQuickMove(ctx);
+      return;
+    }
+    if (slotNum < resultSlot) {
+      insertMenuRange(ctx, moving, ctx.externalCount, ctx.totalSlots);
+      setMenuSlot(ctx, slotNum, moving);
+      return;
+    }
+    const int beforeCount = moving.count;
+    bool tryMoveIntoInputs = true;
+    if (ctx.stationKind == StationMenuKind::Stonecutter) {
+      tryMoveIntoInputs = stonecutterAcceptsInput(moving);
+    } else if (ctx.stationKind == StationMenuKind::Grindstone) {
+      if (!openContainer_->stationSlots[0].empty() &&
+          !openContainer_->stationSlots[1].empty()) {
+        tryMoveIntoInputs = false;
+      }
+    } else if (ctx.stationKind == StationMenuKind::Smithing) {
+      tryMoveIntoInputs =
+          (smithingTemplateAccepts(moving) &&
+           openContainer_->stationSlots[0].empty()) ||
+          (smithingBaseAccepts(moving) &&
+           openContainer_->stationSlots[1].empty()) ||
+          (smithingAdditionAccepts(moving) &&
+           openContainer_->stationSlots[2].empty());
+    }
+    if (tryMoveIntoInputs)
+      insertMenuRange(ctx, moving, 0, resultSlot);
+    if (moving.count == beforeCount) {
+      if (slotNum < ctx.externalCount + 27)
+        insertMenuRange(ctx, moving, ctx.externalCount + 27, ctx.totalSlots);
+      else
+        insertMenuRange(ctx, moving, ctx.externalCount, ctx.externalCount + 27);
+    }
+    setMenuSlot(ctx, slotNum, moving);
+    return;
+  }
   if (ctx.isEnchantmentMenu) {
     if (slotNum == 0 || slotNum == 1) {
       insertMenuRange(ctx, moving, ctx.externalCount, ctx.totalSlots);
@@ -319,6 +644,681 @@ void Session::awardFurnaceXpOnOutputTake(int furnaceSlot2Before,
           *world_, *furnace,
           playerEntity_ ? playerEntity_->position : position_);
     }
+  }
+}
+
+void Session::sendUpdateRecipes() {
+  if (phase_ != Phase::Play)
+    return;
+  const RecipeRegistry &reg = defaultRecipeRegistry();
+
+  auto collectUnique = [&](auto fn) {
+    phmap::flat_hash_set<int> ids;
+    fn(ids);
+    std::vector<int> sorted(ids.begin(), ids.end());
+    std::sort(sorted.begin(), sorted.end());
+    return sorted;
+  };
+  auto addIng = [&](const RecipeIngredient &ing,
+                    phmap::flat_hash_set<int> &dst) {
+    for (int id : expandIngredientProtocolIds(ing, data_.registry))
+      dst.insert(id);
+  };
+
+  std::array<std::pair<std::string_view, std::vector<int>>, 7> sets{{
+      {"minecraft:smithing_addition",
+       collectUnique([&](auto &dst) {
+         for (const auto &r : reg.smithingRecipes())
+           if (r.additionIngredient)
+             addIng(*r.additionIngredient, dst);
+       })},
+      {"minecraft:smithing_base",
+       collectUnique([&](auto &dst) {
+         for (const auto &r : reg.smithingRecipes())
+           addIng(r.baseIngredient, dst);
+       })},
+      {"minecraft:smithing_template",
+       collectUnique([&](auto &dst) {
+         for (const auto &r : reg.smithingRecipes())
+           if (r.templateIngredient)
+             addIng(*r.templateIngredient, dst);
+       })},
+      {"minecraft:furnace_input",
+       collectUnique([&](auto &dst) {
+         for (const auto &r : reg.cookingRecipes())
+           if (r.kind == RecipeKind::Smelting)
+             addIng(r.ingredient, dst);
+       })},
+      {"minecraft:blast_furnace_input",
+       collectUnique([&](auto &dst) {
+         for (const auto &r : reg.cookingRecipes())
+           if (r.kind == RecipeKind::Blasting)
+             addIng(r.ingredient, dst);
+       })},
+      {"minecraft:smoker_input",
+       collectUnique([&](auto &dst) {
+         for (const auto &r : reg.cookingRecipes())
+           if (r.kind == RecipeKind::Smoking)
+             addIng(r.ingredient, dst);
+       })},
+      {"minecraft:campfire_input",
+       collectUnique([&](auto &dst) {
+         for (const auto &r : reg.cookingRecipes())
+           if (r.kind == RecipeKind::CampfireCooking)
+             addIng(r.ingredient, dst);
+       })},
+  }};
+
+  Writer out;
+  out.varInt(static_cast<int>(sets.size()));
+  for (const auto &[key, ids] : sets) {
+    out.string(key);
+    out.varInt(static_cast<int>(ids.size()));
+    for (int id : ids)
+      out.varInt(id);
+  }
+
+  struct StonecutterWireEntry {
+    bool isTag = false;
+    std::string tag;
+    std::vector<int> itemIds;
+    int resultItemId = -1;
+    int resultCount = 1;
+  };
+  std::vector<StonecutterWireEntry> scEntries;
+  scEntries.reserve(reg.stonecutterRecipes().size());
+  for (const StonecutterRecipe &rec : reg.stonecutterRecipes()) {
+    if (rec.result.empty() || !rec.result.item())
+      continue;
+    const int resId = data_.registry.tryItemId(rec.result.item()->name());
+    if (resId < 0)
+      continue;
+    StonecutterWireEntry entry;
+    entry.resultItemId = resId;
+    entry.resultCount = std::max(1, rec.result.count);
+    if (rec.ingredient.itemIds.empty() && rec.ingredient.tagIds.size() == 1) {
+      entry.isTag = true;
+      entry.tag = rec.ingredient.tagIds[0];
+    } else {
+      entry.itemIds =
+          expandIngredientProtocolIds(rec.ingredient, data_.registry);
+      if (entry.itemIds.empty())
+        continue;
+    }
+    scEntries.push_back(std::move(entry));
+  }
+
+  out.varInt(static_cast<int>(scEntries.size()));
+  for (const auto &entry : scEntries) {
+    if (entry.isTag) {
+      out.varInt(0);
+      out.string(entry.tag);
+    } else {
+      out.varInt(static_cast<int>(entry.itemIds.size()) + 1);
+      for (int id : entry.itemIds)
+        out.varInt(id);
+    }
+    // SlotDisplay.ItemStackSlotDisplay = registry index 5
+    out.varInt(5);
+    out.varInt(entry.resultItemId);
+    out.varInt(entry.resultCount);
+    out.varInt(0);
+    out.varInt(0);
+  }
+  send("update_recipes", std::move(out));
+}
+
+void Session::sendAnvilMenuData() {
+  if (!openContainer_ || openContainer_->stationKind != StationMenuKind::Anvil ||
+      phase_ != Phase::Play) {
+    return;
+  }
+  Writer out;
+  out.varInt(openContainer_->containerId);
+  out.i16(0);
+  out.i16(static_cast<std::int16_t>(
+      std::clamp(openContainer_->anvilCost, -32768, 32767)));
+  send("container_set_data", std::move(out));
+}
+
+void Session::sendStonecutterMenuData() {
+  if (!openContainer_ ||
+      openContainer_->stationKind != StationMenuKind::Stonecutter ||
+      phase_ != Phase::Play) {
+    return;
+  }
+  Writer out;
+  out.varInt(openContainer_->containerId);
+  out.i16(0);
+  out.i16(static_cast<std::int16_t>(openContainer_->stonecutterSelectedRecipe));
+  send("container_set_data", std::move(out));
+}
+
+void Session::sendSmithingMenuData() {
+  if (!openContainer_ ||
+      openContainer_->stationKind != StationMenuKind::Smithing ||
+      phase_ != Phase::Play) {
+    return;
+  }
+  Writer out;
+  out.varInt(openContainer_->containerId);
+  out.i16(0);
+  out.i16(static_cast<std::int16_t>(openContainer_->smithingRecipeError));
+  send("container_set_data", std::move(out));
+}
+
+void Session::renameItem(Reader &in) {
+  const std::string rawName = in.string();
+  if (!in.empty())
+    throw ProtocolError("invalid rename_item");
+  if (!openContainer_ || openContainer_->stationKind != StationMenuKind::Anvil ||
+      phase_ != Phase::Play || !world_) {
+    return;
+  }
+  if (!world_->isLoaded(openContainer_->pos) ||
+      !hasChunk(openContainer_->pos) ||
+      !isWithinBlockInteractionRange(openContainer_->pos, 4.0) ||
+      !isAnvilBlock(world_->getBlock(openContainer_->pos))) {
+    closeOpenContainer(true);
+    return;
+  }
+  const auto validated = filterAnvilText(rawName);
+  if (!validated)
+    return;
+  if (!openContainer_->anvilItemName ||
+      *openContainer_->anvilItemName != *validated) {
+    openContainer_->anvilItemName = *validated;
+    if (!openContainer_->stationSlots[2].empty()) {
+      if (isBlankAnvilText(*validated)) {
+        openContainer_->stationSlots[2] =
+            removeItemCustomName(std::move(openContainer_->stationSlots[2]));
+      } else {
+        openContainer_->stationSlots[2] = withItemCustomName(
+            std::move(openContainer_->stationSlots[2]), *validated);
+      }
+    }
+    updateAnvilResult();
+    ++openContainer_->stateId;
+    sendAnvilMenuData();
+    sendContainerContent();
+  }
+}
+
+void Session::updateAnvilResult() {
+  if (!openContainer_ || openContainer_->stationKind != StationMenuKind::Anvil)
+    return;
+  const ItemStack input = openContainer_->stationSlots[0];
+  openContainer_->anvilOnlyRenaming = false;
+  openContainer_->anvilCost = 1;
+  int price = 0;
+  std::int64_t tax = 0;
+  int namingCost = 0;
+  if (input.empty()) {
+    openContainer_->stationSlots[2] = {};
+    openContainer_->anvilCost = 0;
+    return;
+  }
+
+  const bool creativeMode =
+      playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+  ItemStack result = input;
+  const ItemStack addition = openContainer_->stationSlots[1];
+  std::map<std::string, int> enchantments = enchantmentsForCrafting(result);
+  tax += static_cast<std::int64_t>(repairCostOf(input)) +
+         static_cast<std::int64_t>(repairCostOf(addition));
+  openContainer_->anvilRepairItemCountCost = 0;
+
+  if (!addition.empty()) {
+    const bool usingBook = addition.components &&
+                           !addition.components->storedEnchantments.empty();
+    if (result.isDamageableItem() && input.isValidRepairItem(addition)) {
+      const int maxDmg = result.maxDamage();
+      int repairAmount = std::min(result.damageValue(), maxDmg / 4);
+      if (repairAmount <= 0) {
+        openContainer_->stationSlots[2] = {};
+        openContainer_->anvilCost = 0;
+        return;
+      }
+      int count = 0;
+      for (; repairAmount > 0 && count < addition.count; ++count) {
+        result =
+            withItemDamage(std::move(result), result.damageValue() - repairAmount);
+        ++price;
+        repairAmount = std::min(result.damageValue(), maxDmg / 4);
+      }
+      openContainer_->anvilRepairItemCountCost = count;
+    } else {
+      if (!usingBook &&
+          (!result.isSameItem(addition) || !result.isDamageableItem())) {
+        openContainer_->stationSlots[2] = {};
+        openContainer_->anvilCost = 0;
+        return;
+      }
+
+      if (result.isDamageableItem() && !usingBook) {
+        const int maxDmg = result.maxDamage();
+        const int remaining1 = input.maxDamage() - input.damageValue();
+        const int remaining2 = addition.maxDamage() - addition.damageValue();
+        const int additional = remaining2 + maxDmg * 12 / 100;
+        const int remaining = remaining1 + additional;
+        const int resultDamage = std::max(0, maxDmg - remaining);
+        if (resultDamage < result.damageValue()) {
+          result = withItemDamage(std::move(result), resultDamage);
+          price += 2;
+        }
+      }
+
+      const auto &additionalEnchantments = enchantmentsForCrafting(addition);
+      bool isAnyEnchantmentCompatible = false;
+      bool isAnyEnchantmentNotCompatible = false;
+
+      for (const auto &[enchId, addLvl] : additionalEnchantments) {
+        if (addLvl <= 0)
+          continue;
+        const EnchantmentSpec *spec = findEnchantmentSpec(enchId);
+        if (!spec)
+          continue;
+        const auto curIt = enchantments.find(std::string(spec->id));
+        const int current = (curIt != enchantments.end()) ? curIt->second : 0;
+        int level = (current == addLvl) ? (addLvl + 1) : std::max(addLvl, current);
+        bool compatible = enchantmentCanApplyToItem(*spec, input, false);
+        if (creativeMode || input.is(Items::ENCHANTED_BOOK))
+          compatible = true;
+
+        for (const auto &[otherId, otherLvl] : enchantments) {
+          if (otherLvl <= 0)
+            continue;
+          const EnchantmentSpec *otherSpec = findEnchantmentSpec(otherId);
+          if (otherSpec && otherSpec != spec &&
+              !enchantmentsAreCompatible(*spec, *otherSpec)) {
+            compatible = false;
+            ++price;
+          }
+        }
+
+        if (!compatible) {
+          isAnyEnchantmentNotCompatible = true;
+        } else {
+          isAnyEnchantmentCompatible = true;
+          if (level > spec->maxLevel)
+            level = spec->maxLevel;
+          enchantments[std::string(spec->id)] = level;
+          int fee = spec->anvilCost;
+          if (usingBook)
+            fee = std::max(1, fee / 2);
+          price += fee * level;
+          if (input.count > 1)
+            price = 40;
+        }
+      }
+
+      if (isAnyEnchantmentNotCompatible && !isAnyEnchantmentCompatible) {
+        openContainer_->stationSlots[2] = {};
+        openContainer_->anvilCost = 0;
+        return;
+      }
+    }
+  }
+
+  if (openContainer_->anvilItemName &&
+      !isBlankAnvilText(*openContainer_->anvilItemName)) {
+    if (*openContainer_->anvilItemName != anvilHoverName(input)) {
+      namingCost = 1;
+      price += namingCost;
+      result = withItemCustomName(std::move(result),
+                                  *openContainer_->anvilItemName);
+    }
+  } else if (input.components && input.components->customName &&
+             !input.components->customName->empty()) {
+    namingCost = 1;
+    price += namingCost;
+    result = removeItemCustomName(std::move(result));
+  }
+
+  const int finalPrice =
+      price <= 0
+          ? 0
+          : static_cast<int>(std::clamp<std::int64_t>(
+                tax + price, 0, std::numeric_limits<int>::max()));
+  openContainer_->anvilCost = finalPrice;
+  if (price <= 0)
+    result = {};
+
+  if (namingCost == price && namingCost > 0) {
+    if (openContainer_->anvilCost >= 40)
+      openContainer_->anvilCost = 39;
+    openContainer_->anvilOnlyRenaming = true;
+  }
+
+  if (openContainer_->anvilCost >= 40 && !creativeMode)
+    result = {};
+
+  if (!result.empty()) {
+    int baseCost = std::max(repairCostOf(result), repairCostOf(addition));
+    if (namingCost != price || namingCost == 0)
+      baseCost = calculateIncreasedRepairCost(baseCost);
+    result = setItemEnchantmentsForCrafting(std::move(result),
+                                            std::move(enchantments));
+    ItemComponentData comp =
+        result.components ? *result.components : ItemComponentData{};
+    if (baseCost > 0)
+      comp.repairCost = baseCost;
+    else
+      comp.repairCost.reset();
+    result = withItemComponents(std::move(result), std::move(comp));
+  }
+
+  openContainer_->stationSlots[2] = std::move(result);
+}
+
+void Session::updateGrindstoneResult() {
+  if (!openContainer_ ||
+      openContainer_->stationKind != StationMenuKind::Grindstone) {
+    return;
+  }
+  const ItemStack &input = openContainer_->stationSlots[0];
+  const ItemStack &additional = openContainer_->stationSlots[1];
+  if ((input.empty() && additional.empty()) || input.count > 1 ||
+      additional.count > 1) {
+    openContainer_->stationSlots[2] = {};
+    return;
+  }
+  if (input.empty() || additional.empty()) {
+    const ItemStack &single = !input.empty() ? input : additional;
+    openContainer_->stationSlots[2] =
+        EnchantmentHelper::hasAnyEnchantments(single)
+            ? grindstoneRemoveNonCurses(single)
+            : ItemStack{};
+    return;
+  }
+  if (!input.isSameItem(additional)) {
+    openContainer_->stationSlots[2] = {};
+    return;
+  }
+  const int durability = std::max(input.maxDamage(), additional.maxDamage());
+  const int remaining1 = input.maxDamage() - input.damageValue();
+  const int remaining2 = additional.maxDamage() - additional.damageValue();
+  const int remaining = remaining1 + remaining2 + durability * 5 / 100;
+  int count = 1;
+  if (!input.isDamageableItem()) {
+    if (input.maxStackSize() < 2 || !input.isSameItemSameComponents(additional)) {
+      openContainer_->stationSlots[2] = {};
+      return;
+    }
+    count = 2;
+  }
+  ItemStack merged = input;
+  merged.count = count;
+  if (merged.isDamageableItem()) {
+    ItemComponentData comp =
+        merged.components ? *merged.components : ItemComponentData{};
+    if (merged.item() && durability != merged.item()->maxDamage())
+      comp.maxDamage = durability;
+    comp.damage = std::max(durability - remaining, 0);
+    merged = withItemComponents(std::move(merged), std::move(comp));
+  }
+  std::map<std::string, int> mergedEnchants = enchantmentsForCrafting(merged);
+  for (const auto &[eid, lvl] : enchantmentsForCrafting(additional)) {
+    if (lvl <= 0)
+      continue;
+    const EnchantmentSpec *spec = findEnchantmentSpec(eid);
+    if (!spec)
+      continue;
+    const int cur =
+        mergedEnchants.contains(std::string(spec->id))
+            ? mergedEnchants[std::string(spec->id)]
+            : 0;
+    if (!spec->curse || cur == 0)
+      mergedEnchants[std::string(spec->id)] = std::max(cur, lvl);
+  }
+  merged = setItemEnchantmentsForCrafting(std::move(merged),
+                                          std::move(mergedEnchants));
+  openContainer_->stationSlots[2] = grindstoneRemoveNonCurses(std::move(merged));
+}
+
+void Session::updateStonecutterSlots(bool inputChanged) {
+  if (!openContainer_ ||
+      openContainer_->stationKind != StationMenuKind::Stonecutter) {
+    return;
+  }
+  const ItemStack &input = openContainer_->stationSlots[0];
+  if (inputChanged || !input.isSameItem(openContainer_->stonecutterLastInput)) {
+    openContainer_->stonecutterSelectedRecipe = -1;
+    openContainer_->stationSlots[1] = {};
+    openContainer_->stonecutterLastInput = input;
+    openContainer_->stonecutterVisibleRecipes =
+        input.empty() ? std::vector<const StonecutterRecipe *>{}
+                      : defaultRecipeRegistry().matchStonecutting(input);
+  } else if (!input.empty() && openContainer_->stonecutterSelectedRecipe >= 0 &&
+             openContainer_->stonecutterSelectedRecipe <
+                 static_cast<int>(
+                     openContainer_->stonecutterVisibleRecipes.size())) {
+    openContainer_->stationSlots[1] =
+        openContainer_->stonecutterVisibleRecipes
+            [static_cast<std::size_t>(
+                 openContainer_->stonecutterSelectedRecipe)]
+                ->result;
+  } else {
+    openContainer_->stationSlots[1] = {};
+  }
+  sendStonecutterMenuData();
+}
+
+void Session::updateSmithingResult() {
+  if (!openContainer_ ||
+      openContainer_->stationKind != StationMenuKind::Smithing) {
+    return;
+  }
+  const ItemStack &s0 = openContainer_->stationSlots[0];
+  const ItemStack &s1 = openContainer_->stationSlots[1];
+  const ItemStack &s2 = openContainer_->stationSlots[2];
+  auto match = defaultRecipeRegistry().matchSmithing(s0, s1, s2);
+  openContainer_->stationSlots[3] =
+      match ? std::move(match->result) : ItemStack{};
+  openContainer_->smithingRecipeError =
+      (!s0.empty() && !s1.empty() && !s2.empty() &&
+       openContainer_->stationSlots[3].empty())
+          ? 1
+          : 0;
+  sendSmithingMenuData();
+}
+
+void Session::updateOpenStationAfterMutation(bool slot0ItemChanged) {
+  if (!openContainer_)
+    return;
+  switch (openContainer_->stationKind) {
+  case StationMenuKind::Anvil:
+    updateAnvilResult();
+    sendAnvilMenuData();
+    break;
+  case StationMenuKind::Grindstone:
+    updateGrindstoneResult();
+    break;
+  case StationMenuKind::Stonecutter:
+    updateStonecutterSlots(slot0ItemChanged);
+    break;
+  case StationMenuKind::Smithing:
+    updateSmithingResult();
+    break;
+  default:
+    break;
+  }
+}
+
+bool Session::canTakeStationResult(int slotNum) const {
+  if (!openContainer_ || slotNum != stationResultSlot(openContainer_->stationKind))
+    return false;
+  const ItemStack &res =
+      openContainer_->stationSlots[static_cast<std::size_t>(slotNum)];
+  if (res.empty())
+    return false;
+  if (openContainer_->stationKind == StationMenuKind::Anvil) {
+    const bool creativeMode =
+        playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+    const int playerLevels =
+        playerEntity_ ? playerEntity_->experienceLevel : 0;
+    return (creativeMode || playerLevels >= openContainer_->anvilCost) &&
+           openContainer_->anvilCost > 0;
+  }
+  return true;
+}
+
+void Session::takeStationResult(MenuClickContext &ctx) {
+  if (!openContainer_ || !world_)
+    return;
+  const Pos pos = openContainer_->pos;
+  switch (openContainer_->stationKind) {
+  case StationMenuKind::Anvil: {
+    if (!ctx.creativeMode && playerEntity_) {
+      playerEntity_->giveExperienceLevels(-openContainer_->anvilCost);
+      sendExperience();
+    }
+    if (openContainer_->anvilRepairItemCountCost > 0) {
+      ItemStack &addition = openContainer_->stationSlots[1];
+      if (!addition.empty() &&
+          addition.count > openContainer_->anvilRepairItemCountCost) {
+        addition.count -= openContainer_->anvilRepairItemCountCost;
+      } else {
+        addition = {};
+      }
+    } else if (!openContainer_->anvilOnlyRenaming) {
+      openContainer_->stationSlots[1] = {};
+    }
+    openContainer_->anvilCost = 0;
+    openContainer_->stationSlots[0] = {};
+    const BlockState state = world_->getBlock(pos);
+    if (!ctx.creativeMode && isAnvilBlock(state) &&
+        world_->random.nextFloat() < 0.12f) {
+      const auto nextState = damageAnvilState(state);
+      if (!nextState) {
+        world_->removeBlock(pos, false);
+        world_->levelEvent(LevelEvents::SOUND_ANVIL_BROKEN, pos, 0);
+      } else {
+        world_->setBlock(pos, *nextState, 2);
+        world_->levelEvent(LevelEvents::SOUND_ANVIL_USED, pos, 0);
+      }
+    } else {
+      world_->levelEvent(LevelEvents::SOUND_ANVIL_USED, pos, 0);
+    }
+    updateAnvilResult();
+    sendAnvilMenuData();
+    break;
+  }
+  case StationMenuKind::Grindstone: {
+    const int xpBase =
+        grindstoneExperienceFromItem(openContainer_->stationSlots[0]) +
+        grindstoneExperienceFromItem(openContainer_->stationSlots[1]);
+    if (xpBase > 0) {
+      const int half = (xpBase + 1) / 2;
+      const int xp = half + world_->random.nextInt(half);
+      ExperienceOrb::award(*world_,
+                           Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5}, xp);
+    }
+    world_->levelEvent(LevelEvents::SOUND_GRINDSTONE_USED, pos, 0);
+    openContainer_->stationSlots[0] = {};
+    openContainer_->stationSlots[1] = {};
+    updateGrindstoneResult();
+    break;
+  }
+  case StationMenuKind::Stonecutter: {
+    ItemStack &inSlot = openContainer_->stationSlots[0];
+    bool hadInput = false;
+    if (!inSlot.empty()) {
+      hadInput = true;
+      --inSlot.count;
+      if (inSlot.count <= 0)
+        inSlot = {};
+    }
+    const std::int64_t gt = world_->gameTime();
+    if (openContainer_->stonecutterLastSoundTime != gt) {
+      world_->playSound("minecraft:ui.stonecutter.take_result",
+                        SoundSource::Blocks, pos, 1.0f, 1.0f);
+      openContainer_->stonecutterLastSoundTime = gt;
+    }
+    if (hadInput)
+      updateStonecutterSlots(inSlot.empty());
+    break;
+  }
+  case StationMenuKind::Smithing: {
+    for (int i = 0; i < 3; ++i) {
+      ItemStack &s = openContainer_->stationSlots[static_cast<std::size_t>(i)];
+      if (!s.empty()) {
+        --s.count;
+        if (s.count <= 0)
+          s = {};
+      }
+    }
+    world_->levelEvent(LevelEvents::SOUND_SMITHING_TABLE_USED, pos, 0);
+    updateSmithingResult();
+    break;
+  }
+  default:
+    break;
+  }
+}
+
+void Session::handleStationResultPickup(MenuClickContext &ctx, int buttonNum) {
+  const int rSlot = stationResultSlot(ctx.stationKind);
+  if (rSlot < 0 || !canTakeStationResult(rSlot))
+    return;
+  const ItemStack preview =
+      openContainer_->stationSlots[static_cast<std::size_t>(rSlot)];
+  const bool canHold =
+      carriedItem_.empty() ||
+      (carriedItem_.isSameItemSameComponents(preview) &&
+       carriedItem_.count + preview.count <= carriedItem_.maxStackSize());
+  if ((buttonNum == 0 || buttonNum == 1) && canHold) {
+    if (carriedItem_.empty())
+      carriedItem_ = preview;
+    else
+      carriedItem_.count += preview.count;
+    takeStationResult(ctx);
+  }
+}
+
+void Session::handleStationResultSwap(MenuClickContext &ctx, int invIdx) {
+  const int rSlot = stationResultSlot(ctx.stationKind);
+  if (rSlot < 0 || !canTakeStationResult(rSlot) || !inventory_[invIdx].empty())
+    return;
+  inventory_[invIdx] =
+      openContainer_->stationSlots[static_cast<std::size_t>(rSlot)];
+  takeStationResult(ctx);
+}
+
+void Session::handleStationResultThrow(MenuClickContext &ctx) {
+  const int rSlot = stationResultSlot(ctx.stationKind);
+  if (rSlot < 0 || !canTakeStationResult(rSlot) ||
+      !world_->isChunkLoaded(chunkCoord(position_.x),
+                             chunkCoord(position_.z))) {
+    return;
+  }
+  ItemStack drop =
+      openContainer_->stationSlots[static_cast<std::size_t>(rSlot)];
+  world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+  takeStationResult(ctx);
+}
+
+void Session::handleStationResultQuickMove(MenuClickContext &ctx) {
+  const int rSlot = stationResultSlot(ctx.stationKind);
+  if (rSlot < 0)
+    return;
+  std::optional<ItemStack> expected;
+  while (canTakeStationResult(rSlot)) {
+    ItemStack preview =
+        openContainer_->stationSlots[static_cast<std::size_t>(rSlot)];
+    if (expected && !preview.isSameItem(*expected))
+      break;
+    if (spaceForMenuStackInRange(ctx, preview, ctx.externalCount,
+                                 ctx.totalSlots) < preview.count) {
+      break;
+    }
+    if (!expected)
+      expected = preview;
+    takeStationResult(ctx);
+    insertMenuRange(ctx, preview, ctx.externalCount, ctx.totalSlots,
+                    /*reverse=*/true);
+    if (!preview.empty())
+      returnItemToInventory(std::move(preview));
   }
 }
 

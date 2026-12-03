@@ -855,6 +855,7 @@ void Session::join() {
   out.varInt(options_.viewDistance);
   send("set_chunk_cache_radius", out);
   sendCommands();
+  sendUpdateRecipes();
   {
     // 26.1 PlayerList.sendPlayerPermissionLevel: entity_event 24..28 notifies
     // the client of its OP permission level (required for F3+F4 switcher).
@@ -1605,6 +1606,8 @@ void Session::play(int id, Reader &in) {
     if (!in.empty())
       throw ProtocolError("invalid select_trade");
     selectTrade(tradeIdx);
+  } else if (is("rename_item")) {
+    renameItem(in);
   } else if (is("bundle_item_selected")) {
     const int slotId = in.varInt();
     const int selectedItemIndex = in.varInt();
@@ -1994,12 +1997,28 @@ void Session::handlePlayerDied(const DamageSource &) {
     return;
   cancelActiveUse();
   if (openContainer_) {
-    for (ItemStack &ts : openContainer_->transientSlots) {
+    auto dropTransientSlot = [&](ItemStack &ts) {
       if (!ts.empty() && !world_->rules.keepInventory &&
           !EnchantmentHelper::shouldVanishOnDeath(ts)) {
         playerEntity_->drop(*world_, ts, true, false);
       }
       ts = {};
+    };
+    for (ItemStack &ts : openContainer_->transientSlots)
+      dropTransientSlot(ts);
+    for (std::size_t i = 1; i < openContainer_->craftingSlots.size(); ++i)
+      dropTransientSlot(openContainer_->craftingSlots[i]);
+    for (std::size_t i = 0; i < 2; ++i)
+      dropTransientSlot(openContainer_->merchantSlots[i]);
+    if (openContainer_->stationKind == StationMenuKind::Anvil ||
+        openContainer_->stationKind == StationMenuKind::Grindstone) {
+      for (std::size_t i = 0; i < 2; ++i)
+        dropTransientSlot(openContainer_->stationSlots[i]);
+    } else if (openContainer_->stationKind == StationMenuKind::Stonecutter) {
+      dropTransientSlot(openContainer_->stationSlots[0]);
+    } else if (openContainer_->stationKind == StationMenuKind::Smithing) {
+      for (std::size_t i = 0; i < 3; ++i)
+        dropTransientSlot(openContainer_->stationSlots[i]);
     }
     closeOpenContainer(true);
   }

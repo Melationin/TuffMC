@@ -306,6 +306,17 @@ bool ItemStack::isSameItemSameComponents(const ItemStack &other) const {
   return *components == *other.components;
 }
 
+bool ItemStack::isValidRepairItem(const ItemStack &repairItem) const {
+  if (empty() || repairItem.empty() || !item_)
+    return false;
+  const std::string_view mat = item_->repairMaterial();
+  if (mat.empty())
+    return false;
+  if (mat.front() == '#')
+    return itemHasTag(repairItem.id(), mat).value_or(false);
+  return repairItem.is(mat);
+}
+
 float ItemStack::destroySpeed(const BlockState &state) const {
   return itemDestroySpeed(*this, state);
 }

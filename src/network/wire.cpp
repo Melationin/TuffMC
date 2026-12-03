@@ -690,6 +690,18 @@ Registry::Registry(const std::filesystem::path &dir) {
             instrumentNames_.resize(static_cast<std::size_t>(entryId) + 1);
           if (instrumentNames_[static_cast<std::size_t>(entryId)].empty())
             instrumentNames_[static_cast<std::size_t>(entryId)] = entryName;
+        } else if (regKind == "minecraft:trim_material") {
+          trimMaterials_.emplace(entryName, entryId);
+          if (static_cast<std::size_t>(entryId) >= trimMaterialNames_.size())
+            trimMaterialNames_.resize(static_cast<std::size_t>(entryId) + 1);
+          if (trimMaterialNames_[static_cast<std::size_t>(entryId)].empty())
+            trimMaterialNames_[static_cast<std::size_t>(entryId)] = entryName;
+        } else if (regKind == "minecraft:trim_pattern") {
+          trimPatterns_.emplace(entryName, entryId);
+          if (static_cast<std::size_t>(entryId) >= trimPatternNames_.size())
+            trimPatternNames_.resize(static_cast<std::size_t>(entryId) + 1);
+          if (trimPatternNames_[static_cast<std::size_t>(entryId)].empty())
+            trimPatternNames_[static_cast<std::size_t>(entryId)] = entryName;
         }
       }
     }
@@ -768,6 +780,12 @@ int Registry::itemId(const Item *item) const {
   return lookup(items_, item->name());
 }
 int Registry::itemId(std::string_view n) const { return lookup(items_, n); }
+int Registry::tryItemId(std::string_view n) const {
+  if (n.empty())
+    return -1;
+  auto i = findPrefixed(items_, n);
+  return i == items_.end() ? -1 : i->second;
+}
 std::string Registry::itemName(int id) const {
   if (id < 0 || static_cast<std::size_t>(id) >= itemNames_.size() ||
       itemNames_[static_cast<std::size_t>(id)].empty())
@@ -793,6 +811,28 @@ std::string Registry::instrumentName(int id) const {
   if (id < 0 || static_cast<std::size_t>(id) >= instrumentNames_.size())
     return {};
   return instrumentNames_[static_cast<std::size_t>(id)];
+}
+int Registry::trimMaterialId(std::string_view name) const {
+  if (name.empty())
+    return -1;
+  auto i = findPrefixed(trimMaterials_, name);
+  return i == trimMaterials_.end() ? -1 : i->second;
+}
+std::string Registry::trimMaterialName(int id) const {
+  if (id < 0 || static_cast<std::size_t>(id) >= trimMaterialNames_.size())
+    return {};
+  return trimMaterialNames_[static_cast<std::size_t>(id)];
+}
+int Registry::trimPatternId(std::string_view name) const {
+  if (name.empty())
+    return -1;
+  auto i = findPrefixed(trimPatterns_, name);
+  return i == trimPatterns_.end() ? -1 : i->second;
+}
+std::string Registry::trimPatternName(int id) const {
+  if (id < 0 || static_cast<std::size_t>(id) >= trimPatternNames_.size())
+    return {};
+  return trimPatternNames_[static_cast<std::size_t>(id)];
 }
 int Registry::soundEventId(std::string_view name) const {
   if (name.empty())

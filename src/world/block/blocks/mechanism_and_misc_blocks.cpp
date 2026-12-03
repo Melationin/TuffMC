@@ -826,6 +826,28 @@ bool openContainerUseWithoutItem(World &, Pos p, const BlockState &s,
 }
 
 std::optional<BlockState>
+anvilGetStateForPlacement(World &, const Block &block,
+                          const BlockPlaceContext &ctx) {
+  return block.defaultState().with(
+      "facing", directionName(detail::clockwise(ctx.horizontalFacing)));
+}
+
+std::optional<BlockState>
+grindstoneGetStateForPlacement(World &, const Block &block,
+                               const BlockPlaceContext &ctx) {
+  const BlockState base = block.defaultState();
+  for (Direction d : detail::orderedPlacementDirections(ctx)) {
+    if (d == Direction::Up || d == Direction::Down) {
+      return base.with("face", d == Direction::Up ? "ceiling" : "floor")
+          .with("facing", directionName(ctx.horizontalFacing));
+    }
+    return base.with("face", "wall")
+        .with("facing", directionName(opposite(d)));
+  }
+  return base;
+}
+
+std::optional<BlockState>
 redstoneTorchGetStateForPlacement(World &world, const Block &,
                                   const BlockPlaceContext &ctx) {
   for (Direction d : detail::orderedPlacementDirections(ctx)) {
@@ -1068,6 +1090,15 @@ void tripWireHookCalculateState(
     const std::optional<BlockState> &wireSourceState) {
   tripWireHookCalculateStateImpl(world, pos, state, isBeingDestroyed, canUpdate,
                                  wireSource, wireSourceState);
+}
+
+std::optional<BlockState> damageAnvilState(const BlockState &state) {
+  const std::string facing = state.get("facing", "north");
+  if (state.is(Blocks::ANVIL))
+    return Blocks::CHIPPED_ANVIL.defaultState().with("facing", facing);
+  if (state.is(Blocks::CHIPPED_ANVIL))
+    return Blocks::DAMAGED_ANVIL.defaultState().with("facing", facing);
+  return std::nullopt;
 }
 
 namespace detail {
@@ -1411,6 +1442,28 @@ void bindMechanismAndMiscInteractions(Block &block,
       {&Blocks::SMOKER, kBindOpen},
       {&Blocks::ENCHANTING_TABLE, kBindOpen},
       {&Blocks::CRAFTING_TABLE, kBindOpen},
+      {&Blocks::ANVIL,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useWithoutItem = &openContainerUseWithoutItem;
+         ib.getStateForPlacement = &anvilGetStateForPlacement;
+       }},
+      {&Blocks::CHIPPED_ANVIL,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useWithoutItem = &openContainerUseWithoutItem;
+         ib.getStateForPlacement = &anvilGetStateForPlacement;
+       }},
+      {&Blocks::DAMAGED_ANVIL,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useWithoutItem = &openContainerUseWithoutItem;
+         ib.getStateForPlacement = &anvilGetStateForPlacement;
+       }},
+      {&Blocks::GRINDSTONE,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useWithoutItem = &openContainerUseWithoutItem;
+         ib.getStateForPlacement = &grindstoneGetStateForPlacement;
+       }},
+      {&Blocks::STONECUTTER, kBindOpen},
+      {&Blocks::SMITHING_TABLE, kBindOpen},
       {&Blocks::REDSTONE_TORCH,
        [](Block &, BlockInteractionBehaviours &ib) {
          ib.getStateForPlacement = &redstoneTorchGetStateForPlacement;
