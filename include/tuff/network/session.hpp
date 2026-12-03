@@ -164,7 +164,9 @@ public:
     return playerEntity_;
   }
   void sendTakeItemEntity(int collectorId, int targetId, int amount);
-  void sendEntityEvent(int entityId, std::uint8_t eventId);
+  void sendEntityEvent(int entityId, std::uint8_t eventId,
+                       EntityEventScope scope = EntityEventScope::TrackingAndSelf);
+  void sendReducedDebugInfo(bool reduced);
   void sendHurtAnimation(int entityId, float hurtDir);
   void sendAnimate(int entityId, std::uint8_t action);
   void sendCooldown(std::string_view itemId, int durationTicks);

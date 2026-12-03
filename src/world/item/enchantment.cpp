@@ -387,7 +387,9 @@ void doPostAttackEffects(World &world, LivingEntity &victim,
             return sp->creative;
           return false;
         }();
-        piece.hurtAndBreak(2, creativeOwner, &world.random);
+        if (piece.hurtAndBreak(2, creativeOwner, &world.random)) {
+          victim.broadcastBreakEvent(world, slot);
+        }
         victim.setItemSlot(slot, std::move(piece));
       }
     }
@@ -696,7 +698,9 @@ void runLocationChangedEffects(World &world, LivingEntity &entity,
           return sp->creative;
         return false;
       }();
-      boots.hurtAndBreak(1, creativeOwner, &world.random);
+      if (boots.hurtAndBreak(1, creativeOwner, &world.random)) {
+        entity.broadcastBreakEvent(world, EquipmentSlot::Feet);
+      }
       entity.setItemSlot(EquipmentSlot::Feet, std::move(boots));
     }
   } else if (entity.onGround || soulSpeedLvl <= 0) {

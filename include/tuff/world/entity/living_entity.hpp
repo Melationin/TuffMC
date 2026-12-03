@@ -6,6 +6,7 @@
 /// 攀爬与流体/空中运动等原版 26.1 生物共有语义。
 
 #include "tuff/world/entity/attributes.hpp"
+#include "tuff/world/entity/entity_event.hpp"
 #include "tuff/world/entity/mob_effects.hpp"
 #include "tuff/core/hash.hpp"
 
@@ -16,19 +17,6 @@
 
 namespace tuff {
 class ItemEntity;
-
-/// 生物装备与手持槽位枚举，对应原版 `EquipmentSlot` 与盔甲架 `DisabledSlots` 位偏移。
-enum class EquipmentSlot : std::uint8_t {
-  MainHand = 0,
-  OffHand = 1,
-  Feet = 2,
-  Legs = 3,
-  Chest = 4,
-  Head = 5,
-  Body = 6,
-  Saddle = 7,
-  Count = 8
-};
 
 /// 伤害随难度缩放规则，对应原版 26.1 `net.minecraft.world.damagesource.DamageScaling`。
 enum class DamageScaling : std::uint8_t {
@@ -86,6 +74,7 @@ class LivingEntity : public Entity {
 public:
   static constexpr std::uint8_t kDataLivingFlagsId = 8;
   static constexpr std::uint8_t kDataHealthId = 9;
+  static constexpr std::uint8_t kDataEffectParticlesId = 10;
   static constexpr std::uint8_t kDataEffectAmbienceId = 11;
   static constexpr std::uint8_t kDataArrowCountId = 12;
   static constexpr std::uint8_t kDataStingerCountId = 13;
@@ -154,10 +143,16 @@ public:
   // `canStandOnFluid` + `isAbove` 判定。
   virtual VoxelShape getLiquidCollisionShape() const;
   virtual void setItemSlot(EquipmentSlot slot, ItemStack stack);
+  /// 对应 26.1 `LivingEntity.onEquippedItemBroken`：按槽位广播 `entityEventForEquipmentBreak(slot)`。
+  void broadcastBreakEvent(World &world, EquipmentSlot slot);
+  /// 对应 26.1 `LivingEntity.randomTeleport(double, double, double, boolean)`。
+  bool randomTeleport(World &world, double x, double y, double z,
+                      bool showParticles = true);
   int armorValue() const;
 
   void startUsingItem(EquipmentSlot hand, ItemStack stack, int durationTicks);
   void stopUsingItem();
+  virtual void completeUsingItem(World &world);
   bool isUsingItem() const noexcept {
     return (cachedLivingFlags_ & kLivingFlagIsUsing) != 0;
   }

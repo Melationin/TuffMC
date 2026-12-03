@@ -955,6 +955,12 @@ void Wolf::applyTamingSideEffects() {
 
 void Wolf::aiStep(World &world) {
   TamableAnimal::aiStep(world);
+  if (isWet_ && !isShaking_ && !navigation().isInProgress() && onGround) {
+    isShaking_ = true;
+    shakeAnim_ = 0.0f;
+    shakeAnimO_ = 0.0f;
+    world.broadcastEntityEvent(*this, EntityEvent::ShakeWetness);
+  }
   anger_.updatePersistentAnger(*this, world, true);
   entityData_.set(kDataAngerEndTime,
                   anger_.isAngry()
@@ -962,6 +968,41 @@ void Wolf::aiStep(World &world) {
                             static_cast<std::int64_t>(
                                 anger_.remainingPersistentAngerTime)
                       : std::int64_t{-1});
+}
+
+void Wolf::tick(World &world) {
+  TamableAnimal::tick(world);
+  if (isAlive()) {
+    const Pos bp = blockPosition();
+    const bool inWaterOrRain =
+        isInWater(world) ||
+        (world.isRainingAt(bp) && !world.getBlock(bp).is(Blocks::BUBBLE_COLUMN));
+    if (inWaterOrRain) {
+      isWet_ = true;
+      if (isShaking_) {
+        world.broadcastEntityEvent(*this, EntityEvent::CancelShakeWetness);
+        cancelShake();
+      }
+    } else if ((isWet_ || isShaking_) && isShaking_) {
+      if (shakeAnim_ == 0.0f) {
+        world.playSound("minecraft:entity.wolf.shake", SoundSource::Neutral,
+                        position, 0.4f,
+                        (world.random.nextFloat() - world.random.nextFloat()) *
+                                0.2f +
+                            1.0f);
+        world.gameEvent(GameEventId::EntityAction, position,
+                        GameEventContext::of(this));
+      }
+      shakeAnimO_ = shakeAnim_;
+      shakeAnim_ += 0.05f;
+      if (shakeAnimO_ >= 2.0f) {
+        isWet_ = false;
+        isShaking_ = false;
+        shakeAnimO_ = 0.0f;
+        shakeAnim_ = 0.0f;
+      }
+    }
+  }
 }
 
 bool Wolf::hurtServer(World &world, const DamageSource &source, float amount) {
@@ -1013,9 +1054,9 @@ bool Wolf::interact(World &world, ServerPlayer &player) {
       navigation().stop();
       setTarget(nullptr);
       setOrderedToSit(true);
-      world.broadcastEntityEvent(*this, 7);
+      world.broadcastEntityEvent(*this, EntityEvent::TamingSucceeded);
     } else {
-      world.broadcastEntityEvent(*this, 6);
+      world.broadcastEntityEvent(*this, EntityEvent::TamingFailed);
     }
     return true;
   }
@@ -1234,9 +1275,9 @@ bool Cat::interact(World &world, ServerPlayer &player) {
     if (world.random.nextInt(3) == 0) {
       tame(player);
       setOrderedToSit(true);
-      world.broadcastEntityEvent(*this, 7);
+      world.broadcastEntityEvent(*this, EntityEvent::TamingSucceeded);
     } else {
-      world.broadcastEntityEvent(*this, 6);
+      world.broadcastEntityEvent(*this, EntityEvent::TamingFailed);
     }
     setPersistenceRequired();
     return true;
@@ -1390,9 +1431,9 @@ bool Ocelot::interact(World &world, ServerPlayer &player) {
     consumeOneHeldItem(player, held);
     if (world.random.nextInt(3) == 0) {
       setTrusting(true);
-      world.broadcastEntityEvent(*this, 41);
+      world.broadcastEntityEvent(*this, EntityEvent::TrustingSucceeded);
     } else {
-      world.broadcastEntityEvent(*this, 40);
+      world.broadcastEntityEvent(*this, EntityEvent::TrustingFailed);
     }
     return true;
   }
@@ -1648,7 +1689,7 @@ void Rabbit::aiStep(World &world) {
         deltaMovement.horizontalDistanceSqr() < 0.01) {
       moveRelative(0.1f, Vec3{0.0, isBaby() ? 0.5 : 1.5, 1.0});
     }
-    world.broadcastEntityEvent(*this, 1);
+    world.broadcastEntityEvent(*this, EntityEvent::Jump);
   }
 
   if (jumpTicks_ != jumpDuration_) {

@@ -541,6 +541,7 @@ public:
     if (const auto infested =
             Silverfish::infestedStateByHost(world.getBlock(targetPos))) {
       world.setBlock(targetPos, *infested, 3);
+      mob_.spawnAnim(world);
       mob_.discard();
     }
   }

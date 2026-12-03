@@ -338,6 +338,49 @@ void bindEntityBlockBehaviours(Block &block) {
     e.entityInside = &forwardEntityInside<tripWireEntityInside>;
   } else if (&block == &Blocks::FROGSPAWN) {
     e.entityInside = &detail::frogspawnEntityInside;
+  } else if (&block == &Blocks::HONEY_BLOCK) {
+    // 26.1 HoneyBlock.entityInside (HoneyBlock.java:64-128)
+    e.entityInside = [](World &w, Pos pos, const BlockState &, Entity &ent,
+                        InsideBlockEffectApplier &, bool) {
+      if (ent.onGround)
+        return;
+      if (ent.position.y > static_cast<double>(pos.y) + 0.9375 - 1.0e-7)
+        return;
+      const double oldDeltaY = ent.deltaMovement.y / 0.98 + 0.08;
+      if (oldDeltaY >= -0.08)
+        return;
+      const double dx =
+          std::abs(static_cast<double>(pos.x) + 0.5 - ent.position.x);
+      const double dz =
+          std::abs(static_cast<double>(pos.z) + 0.5 - ent.position.z);
+      const double overlapDistance =
+          0.4375 + static_cast<double>(ent.dimensions().width) / 2.0;
+      if (!(dx + 1.0e-7 > overlapDistance || dz + 1.0e-7 > overlapDistance))
+        return;
+
+      if (oldDeltaY < -0.13) {
+        const double factor = -0.05 / oldDeltaY;
+        ent.deltaMovement.x *= factor;
+        ent.deltaMovement.z *= factor;
+      }
+      ent.deltaMovement.y = (-0.05 - 0.08) * 0.98;
+      ent.resetFallDistance();
+
+      const std::string_view t = ent.typeName();
+      const bool emitsSlide = ent.isLiving() || t == "minecraft:minecart" ||
+                              t == "minecraft:tnt" ||
+                              t.ends_with("_boat") ||
+                              t.ends_with("_raft");
+      if (emitsSlide) {
+        if (w.random.nextInt(5) == 0) {
+          w.playSound("minecraft:block.honey_block.slide", SoundSource::Blocks,
+                      ent.position, 1.0f, 1.0f);
+        }
+        if (w.random.nextInt(5) == 0) {
+          w.broadcastEntityEvent(ent, EntityEvent::HoneySlide);
+        }
+      }
+    };
   }
 
   // stepOn
@@ -365,6 +408,17 @@ void bindEntityBlockBehaviours(Block &block) {
   } else if (&block == &Blocks::HAY_BLOCK) {
     e.fallOn = [](World &w, Pos, const BlockState &, Entity &ent, double d) {
       ent.causeFallDamage(w, d, 0.2f, DamageKind::Fall);
+    };
+  } else if (&block == &Blocks::HONEY_BLOCK) {
+    // 26.1 HoneyBlock.fallOn (HoneyBlock.java:52-61)
+    e.fallOn = [](World &w, Pos, const BlockState &, Entity &ent, double d) {
+      w.playSound("minecraft:block.honey_block.slide", SoundSource::Blocks,
+                  ent.position, 1.0f, 1.0f);
+      w.broadcastEntityEvent(ent, EntityEvent::HoneyJump);
+      if (ent.causeFallDamage(w, d, 0.2f, DamageKind::Fall)) {
+        w.playSound("minecraft:block.honey_block.fall", SoundSource::Blocks,
+                    ent.position, 0.5f, 0.75f);
+      }
     };
   } else if (block.isBed()) {
     e.fallOn = [](World &w, Pos, const BlockState &, Entity &ent, double d) {

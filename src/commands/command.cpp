@@ -1693,6 +1693,7 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
   addBoolRule("fire_damage", &WorldGameRules::fireDamage);
   addBoolRule("drowning_damage", &WorldGameRules::drowningDamage);
   addBoolRule("freeze_damage", &WorldGameRules::freezeDamage);
+  addBoolRule("reduced_debug_info", &WorldGameRules::reducedDebugInfo);
 
   const auto addIntRule = [&](const char *name, int WorldGameRules::*rulesField,
                               int minVal, int maxVal, int fallback,

@@ -849,6 +849,10 @@ void Witch::aiStep(World &world) {
         refreshDirtyAttributes();
       }
     }
+
+    if (world.random.nextFloat() < 7.5e-4f) {
+      world.broadcastEntityEvent(*this, EntityEvent::WitchHatMagic);
+    }
   }
 
   Raider::aiStep(world);

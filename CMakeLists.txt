@@ -156,6 +156,7 @@ add_library(tuff_core
   src/world/entity/mob/aquatic_mobs.cpp
   src/world/entity/mob/flying_and_witch.cpp
   src/world/entity/mob/tamable_and_pets.cpp
+  src/world/entity/mob/wave2_animals.cpp
   src/world/entity/mob/golems.cpp
   src/world/entity/mob/nether_mobs.cpp
   src/world/entity/mob/piglin_bartering.cpp
@@ -499,7 +500,7 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/validation/create_test_world_safety_test.py"
       --tool "$<TARGET_FILE:tuff_create_test_world>")
   endif()
-  foreach(name dimension poi portal engine game_event level_effects sculk_blocks fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity player_spatial_grid codec item piston block_entity block_behaviours block_transform block_drops block_tick bonemeal collision_context block_entity_registry storage_block_entities storage litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement pathfinder ai_framework mob_ai livestock_ai overworld_mobs_o1 overworld_mobs_o2 overworld_mobs_o3 nether_mobs piglin_ai end_mobs villager_ai boss_and_warden wave1b_mobs wave1c_mobs illagers_and_raid ender_dragon redstone_components containers item_registry item_use item_behaviors entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt section_cache loot recipe enchantment potion sponge_turtle_misc vanilla_parity_stage_a vanilla_parity_stage_b vanilla_parity_stage_c)
+  foreach(name dimension poi portal engine game_event level_effects sculk_blocks fire_and_growth chunk_map periodic_cleanup entity entity_core entity_stage2 living_entity player_entity player_spatial_grid codec item piston block_entity block_behaviours block_transform block_drops block_tick bonemeal collision_context block_entity_registry storage_block_entities storage litematic allocator shapes client_inventory command weather fluid_tick fluid_flow fluid_params fluid_block heightmap tickets region terrain_codec entity_codec chunk_lifecycle world_chunk_manager chunk_generation world_clock worldgen_g0 worldgen_g1_noise worldgen_g1_router worldgen_g2_biome worldgen_g2_terrain worldgen_carver worldgen_g3_structures worldgen_g3_features worldgen_scheduler worldgen_spawn_stage natural_spawner custom_spawner mob_spawning_metadata mob_spawning mob_spawning_placement pathfinder ai_framework mob_ai livestock_ai overworld_mobs_o1 overworld_mobs_o2 overworld_mobs_o3 nether_mobs piglin_ai end_mobs villager_ai boss_and_warden wave1b_mobs wave1c_mobs illagers_and_raid ender_dragon redstone_components containers item_registry item_use item_behaviors entity_movement entity_simple entity_vehicle entity_projectile entity_living entity_nbt section_cache loot recipe enchantment potion sponge_turtle_misc vanilla_parity_stage_a vanilla_parity_stage_b vanilla_parity_stage_c entity_event_and_synched_data_stage1)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}_tests.cpp")
       add_executable(${name}_tests tests/${name}_tests.cpp)
       target_link_libraries(${name}_tests PRIVATE tuff_core tuff_allocator)
@@ -611,6 +612,9 @@ if(BUILD_TESTING)
       elseif(name STREQUAL "level_effects")
         add_test(NAME ${name} COMMAND ${name}_tests
                  "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
+      elseif(name STREQUAL "entity_event_and_synched_data_stage1")
+        add_test(NAME ${name} COMMAND ${name}_tests
+                 "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
       else()
         add_test(NAME ${name} COMMAND ${name}_tests)
       endif()
@@ -671,5 +675,9 @@ if(BUILD_TESTING)
   if(TARGET tuff_protocol AND TARGET item_behaviors_tests)
     target_link_libraries(item_behaviors_tests PRIVATE tuff_protocol)
     target_compile_definitions(item_behaviors_tests PRIVATE TUFF_HAVE_PROTOCOL=1)
+  endif()
+  if(TARGET tuff_protocol AND TARGET entity_event_and_synched_data_stage1_tests)
+    target_link_libraries(entity_event_and_synched_data_stage1_tests PRIVATE tuff_protocol)
+    target_compile_definitions(entity_event_and_synched_data_stage1_tests PRIVATE TUFF_HAVE_PROTOCOL=1)
   endif()
 endif()

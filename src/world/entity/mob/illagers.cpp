@@ -1195,7 +1195,7 @@ void EvokerFangs::tick(World &world) {
         dealDamageTo(world, *v);
     }
     if (!sentSpikeEvent_) {
-      world.broadcastEntityEvent(*this, 4);
+      world.broadcastEntityEvent(*this, EntityEvent::StartAttacking);
       sentSpikeEvent_ = true;
     }
     if (--lifeTicks_ < 0)
@@ -2079,7 +2079,7 @@ void Ravager::aiStep(World &world) {
 
 bool Ravager::doHurtTarget(World &world, Entity &target) {
   attackTick_ = kAttackDuration;
-  world.broadcastEntityEvent(*this, 4);
+  world.broadcastEntityEvent(*this, EntityEvent::StartAttacking);
   return Raider::doHurtTarget(world, target);
 }
 
@@ -2088,7 +2088,7 @@ void Ravager::blockedByItem(World &world, LivingEntity &defender) {
     return;
   if (world.random.nextDouble() < 0.5) {
     stunnedTick_ = kStunDuration;
-    world.broadcastEntityEvent(*this, 39);
+    world.broadcastEntityEvent(*this, EntityEvent::RavagerStunned);
     const double dx = position.x - defender.position.x;
     const double dz = position.z - defender.position.z;
     defender.knockback(world, 0.4, dx, dz);
@@ -2132,7 +2132,7 @@ void Ravager::roar(World &world) {
   }
   world.gameEvent(GameEventId::EntityAction, position,
                   GameEventContext::of(this));
-  world.broadcastEntityEvent(*this, 69);
+  world.broadcastEntityEvent(*this, EntityEvent::RavagerRoared);
 }
 
 void Ravager::addAdditionalSaveData(nbt::Tag &compound) const {

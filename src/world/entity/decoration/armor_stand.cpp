@@ -176,6 +176,7 @@ bool ArmorStand::hurtServer(World &world, const DamageSource &source,
   }
   const std::int64_t time = world.gameTime();
   if (time - lastHit > 5 && !alwaysKills) {
+    world.broadcastEntityEvent(*this, EntityEvent::ArmorstandWobble);
     lastHit = time;
   } else {
     brokenByPlayer(world);

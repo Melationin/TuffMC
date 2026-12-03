@@ -928,7 +928,7 @@ bool Hoglin::doHurtTarget(World &world, Entity &target) {
     return false;
   }
   attackAnimationRemainingTicks_ = 10;
-  world.broadcastEntityEvent(*this, 4);
+  world.broadcastEntityEvent(*this, EntityEvent::StartAttacking);
 
   const float attackDamage =
       static_cast<float>(attributeValue(AttributeId::AttackDamage));
@@ -1388,7 +1388,7 @@ bool Zoglin::doHurtTarget(World &world, Entity &target) {
   if (!living)
     return false;
   attackAnimationRemainingTicks_ = 10;
-  world.broadcastEntityEvent(*this, 4);
+  world.broadcastEntityEvent(*this, EntityEvent::StartAttacking);
   world.playEntitySound("minecraft:entity.zoglin.attack", SoundSource::Hostile,
                         *this, 1.0f, 1.0f);
 

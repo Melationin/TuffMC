@@ -43,6 +43,7 @@ struct ItemUseParams {
   float pitch = 0.0f;
   bool creative = false;
   bool sneaking = false;
+  bool mainHand = true;
   double reach = 5.0;
   ServerPlayer *player = nullptr;
   // 可选射线方块访问与交互权限谓词（如会话层的客户端区块可见性与交互范围校验）；为空时仅检查区块已加载。

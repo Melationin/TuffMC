@@ -941,7 +941,7 @@ protected:
         brain_->setMemory(targetSlot, chosen);
         retryCache_.clear();
         if (kind_ == Kind::Home || kind_ == Kind::MeetingPoint) {
-          world.broadcastEntityEvent(*villager, 14);
+          world.broadcastEntityEvent(*villager, EntityEvent::VillagerHappy);
         }
         return;
       }
@@ -1131,7 +1131,7 @@ protected:
     const Pos poiPos = *potOpt;
     brain_->eraseMemory(MemoryModuleType::PotentialJobSite);
     brain_->setMemory(MemoryModuleType::JobSite, poiPos);
-    world.broadcastEntityEvent(*villager, 14);
+    world.broadcastEntityEvent(*villager, EntityEvent::VillagerHappy);
 
     if (villager->profession() != VillagerProfessionId::None)
       return;
@@ -1940,8 +1940,8 @@ protected:
     if (!target)
       return;
     lockGazeAndWalkToEachOther(*villager, *target, Villager::kSpeedModifier);
-    world.broadcastEntityEvent(*target, 18);
-    world.broadcastEntityEvent(*villager, 18);
+    world.broadcastEntityEvent(*target, EntityEvent::InLoveHearts);
+    world.broadcastEntityEvent(*villager, EntityEvent::InLoveHearts);
     const int duration = 275 + world.random.nextInt(50);
     birthTimestamp_ = timestamp + duration;
   }
@@ -1961,8 +1961,8 @@ protected:
       tryToGiveBirth(world, *villager, *target);
       birthTimestamp_ = timestamp - 1;
     } else if (world.random.nextInt(35) == 0) {
-      world.broadcastEntityEvent(*target, 12);
-      world.broadcastEntityEvent(*villager, 12);
+      world.broadcastEntityEvent(*target, EntityEvent::LoveHearts);
+      world.broadcastEntityEvent(*villager, EntityEvent::LoveHearts);
     }
   }
 
@@ -1995,8 +1995,8 @@ private:
           return path && path->canReach();
         });
     if (!bedPoi.has_value()) {
-      world.broadcastEntityEvent(target, 13);
-      world.broadcastEntityEvent(self, 13);
+      world.broadcastEntityEvent(target, EntityEvent::VillagerAngry);
+      world.broadcastEntityEvent(self, EntityEvent::VillagerAngry);
       return;
     }
 
@@ -2015,7 +2015,7 @@ private:
                              Pos{bedPoi->x, bedPoi->y, bedPoi->z});
     child->finalizeSpawn(world, SpawnGroupData{}, EntitySpawnReason::Breeding);
     world.addEntity(child);
-    world.broadcastEntityEvent(*child, 12);
+    world.broadcastEntityEvent(*child, EntityEvent::LoveHearts);
   }
 
   std::int64_t birthTimestamp_ = 0;

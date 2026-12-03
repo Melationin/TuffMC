@@ -132,7 +132,7 @@ void Animal::aiStep(World &world) {
   if (inLove_ > 0) {
     --inLove_;
     if (inLove_ % 10 == 0) {
-      world.broadcastEntityEvent(*this, 18);
+      world.broadcastEntityEvent(*this, EntityEvent::InLoveHearts);
     }
   }
 }
@@ -149,7 +149,7 @@ void Animal::setInLove(World &world, const ServerPlayer *player) {
     loveCause_ = std::dynamic_pointer_cast<ServerPlayer>(
         const_cast<ServerPlayer *>(player)->weak_from_this().lock());
   }
-  world.broadcastEntityEvent(*this, 18);
+  world.broadcastEntityEvent(*this, EntityEvent::InLoveHearts);
 }
 
 bool Animal::canMate(const Animal &other) const {
@@ -181,7 +181,7 @@ void Animal::spawnChildFromBreeding(World &world, Animal &partner) {
   partner.setAge(6000);
   resetLove();
   partner.resetLove();
-  world.broadcastEntityEvent(*this, 18);
+  world.broadcastEntityEvent(*this, EntityEvent::InLoveHearts);
   world.addEntity(std::move(offspring));
 }
 

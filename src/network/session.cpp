@@ -820,7 +820,7 @@ void Session::join() {
   out.varInt(8);
   out.varInt(options_.viewDistance);
   out.varInt(options_.viewDistance);
-  out.bool_(false);
+  out.bool_(world_->rules.reducedDebugInfo);
   out.bool_(true);
   out.bool_(false);
   writeCommonPlayerSpawnInfo(
@@ -858,11 +858,10 @@ void Session::join() {
   {
     // 26.1 PlayerList.sendPlayerPermissionLevel: entity_event 24..28 notifies
     // the client of its OP permission level (required for F3+F4 switcher).
-    const int clampedPerm = std::clamp(options_.commandPermissionLevel, 0, 4);
-    Writer permOut;
-    permOut.i32(options_.playerId);
-    permOut.u8(static_cast<std::uint8_t>(24 + clampedPerm));
-    packet(data_.playClientbound.entityEvent, std::move(permOut));
+    sendEntityEvent(options_.playerId,
+                    permissionLevelEntityEvent(options_.commandPermissionLevel),
+                    EntityEventScope::SelfOnly);
+    sendReducedDebugInfo(world_->rules.reducedDebugInfo);
   }
   if (commandContext_ && commandContext_->ticks) {
     // ServerTickRateManager.updateJoiningPlayer.
@@ -1492,9 +1491,12 @@ void Session::play(int id, Reader &in) {
         }
         if (weapon.item() && weapon.item()->weaponDamagePerAttack() > 0 &&
             !playerEntity_->creative) {
-          weapon.hurtAndBreak(weapon.item()->weaponDamagePerAttack(), false,
-                              &world_->random);
+          const bool broken = weapon.hurtAndBreak(
+              weapon.item()->weaponDamagePerAttack(), false, &world_->random);
           setSlot(selectedSlot_, std::move(weapon));
+          if (broken)
+            playerEntity_->broadcastBreakEvent(*world_,
+                                               EquipmentSlot::MainHand);
         }
         return;
       }
@@ -2160,6 +2162,7 @@ void Session::tick() {
             params.pitch = pitch_;
             params.creative = playerEntity_->creative;
             params.sneaking = sneaking_;
+            params.mainHand = (active.handSlot != 40);
             params.reach = 5.0;
             params.player = playerEntity_.get();
             ItemStack updated = held;
@@ -2167,7 +2170,13 @@ void Session::tick() {
             if (res.consumesAction()) {
               if (updated != held)
                 setSlot(active.handSlot, std::move(updated));
-              sendEntityEvent(playerEntity_->id, 9);
+              if (world_->observers().entityEventSelfOnlyObserver) {
+                world_->sendEntityEventToSelf(*playerEntity_,
+                                              EntityEvent::UseItemComplete);
+              } else {
+                sendEntityEvent(playerEntity_->id, EntityEvent::UseItemComplete,
+                                EntityEventScope::SelfOnly);
+              }
             }
           }
         } else {
@@ -2178,6 +2187,7 @@ void Session::tick() {
           params.pitch = pitch_;
           params.creative = playerEntity_->creative;
           params.sneaking = sneaking_;
+          params.mainHand = (activeUse_->handSlot != 40);
           params.reach = 5.0;
           params.player = playerEntity_.get();
           params.canVisitBlock = [&](Pos p) {
@@ -2210,9 +2220,17 @@ void Session::tick() {
               if (!updated.empty() && updated.id() == active.itemId) {
                 const ItemUseResult res =
                     finishUsingItem(*world_, updated, params);
-                if (res.consumesAction() &&
-                    updated != inventory_[active.handSlot]) {
-                  setSlot(active.handSlot, std::move(updated));
+                if (res.consumesAction()) {
+                  if (updated != inventory_[active.handSlot])
+                    setSlot(active.handSlot, std::move(updated));
+                  if (world_->observers().entityEventSelfOnlyObserver) {
+                    world_->sendEntityEventToSelf(*playerEntity_,
+                                                  EntityEvent::UseItemComplete);
+                  } else {
+                    sendEntityEvent(playerEntity_->id,
+                                    EntityEvent::UseItemComplete,
+                                    EntityEventScope::SelfOnly);
+                  }
                 }
               }
             }

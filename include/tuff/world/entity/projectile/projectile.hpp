@@ -150,6 +150,7 @@ public:
   static constexpr std::uint8_t kDataEffectColorId = 11;
 
   Arrow();
+  void tick(World &world) override;
   void syncDataFields() override;
   void addEffect(MobEffectInstance effect) {
     customEffects.push_back(std::move(effect));
@@ -225,6 +226,7 @@ public:
   Snowball();
 
 protected:
+  void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
 };
 
@@ -234,6 +236,7 @@ public:
   ThrownEgg();
 
 protected:
+  void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
 };
 

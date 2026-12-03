@@ -7,6 +7,7 @@
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/raid.hpp"
 #include "tuff/world/level/world.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
@@ -1007,9 +1008,16 @@ void Villager::customServerAiStep(World &world) {
 
   if (auto tradedPlayer = lastTradedPlayer_.lock()) {
     if (!tradedPlayer->isRemoved()) {
-      world.broadcastEntityEvent(*this, 14);
+      world.broadcastEntityEvent(*this, EntityEvent::VillagerHappy);
     }
     lastTradedPlayer_.reset();
+  }
+
+  if (!isNoAi() && world.random.nextInt(100) == 0) {
+    Raid *raid = world.getRaidAt(blockPosition());
+    if (raid != nullptr && raid->isActive() && !raid->isOver()) {
+      world.broadcastEntityEvent(*this, EntityEvent::VillagerSweat);
+    }
   }
 
   if (profession() == VillagerProfessionId::None && isTrading()) {
@@ -1059,7 +1067,7 @@ bool Villager::hurtServer(World &world, const DamageSource &source,
       }
     }
     if (isAlive() && source.causingEntity->isPlayer()) {
-      world.broadcastEntityEvent(*this, 13);
+      world.broadcastEntityEvent(*this, EntityEvent::VillagerAngry);
     }
   }
   return wasHurt;
@@ -1313,7 +1321,7 @@ void ZombieVillager::startConverting(World &world,
   removeEffect(MobEffectId::Weakness);
   const int strengthAmp = std::max(0, std::min(static_cast<int>(world.difficulty) - 1, 0));
   addEffect(MobEffectInstance{MobEffectId::Strength, time, strengthAmp}, this);
-  world.broadcastEntityEvent(*this, 16);
+  world.broadcastEntityEvent(*this, EntityEvent::ZombieConverting);
 }
 
 int ZombieVillager::getConversionProgress(World &world) {

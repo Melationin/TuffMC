@@ -199,12 +199,16 @@ void Session::playerAction(Reader &in) {
           }
           if (toolDamage > 0) {
             ItemStack damaged = held;
-            damaged.hurtAndBreak(toolDamage, false, &world_->random);
+            const bool broken =
+                damaged.hurtAndBreak(toolDamage, false, &world_->random);
             if (!inventory_[selectedSlot_].empty())
               setSlot(selectedSlot_, std::move(damaged));
             else if (playerEntity_)
               playerEntity_->setItemSlot(EquipmentSlot::MainHand,
                                          std::move(damaged));
+            if (broken && playerEntity_)
+              playerEntity_->broadcastBreakEvent(*world_,
+                                                 EquipmentSlot::MainHand);
           }
         }
         if (isGuardedByPiglins(old)) {
@@ -281,6 +285,7 @@ void Session::playerAction(Reader &in) {
           params.pitch = pitch_;
           params.creative = !playerEntity_ || playerEntity_->creative;
           params.sneaking = sneaking_;
+          params.mainHand = (active.handSlot != 40);
           params.reach = 5.0;
           params.player = playerEntity_.get();
           params.canVisitBlock = [&](Pos pos) {
@@ -303,9 +308,16 @@ void Session::playerAction(Reader &in) {
     }
   } else if (action == 6) {
     cancelActiveUse();
+    if (playerEntity_ && playerEntity_->spectator)
+      return;
     const auto held = inventory_[selectedSlot_];
-    setSlot(selectedSlot_, inventory_[40]);
+    const auto offhand = inventory_[40];
+    setSlot(selectedSlot_, offhand);
     setSlot(40, held);
+    if (playerEntity_ && held != offhand) {
+      world_->broadcastEntityEventToTrackingOnly(*playerEntity_,
+                                                 EntityEvent::SwapHands);
+    }
   } else if (action == 3 || action == 4) {
     if (activeUse_ && activeUse_->handSlot == selectedSlot_)
       cancelActiveUse();
@@ -647,6 +659,7 @@ void Session::useItem(Reader &in) {
     params.pitch = pitch_;
     params.creative = !playerEntity_ || playerEntity_->creative;
     params.sneaking = sneaking_;
+    params.mainHand = (hand == 0);
     params.reach = 5.0;
     params.player = playerEntity_.get();
     params.canVisitBlock = [&](Pos p) {

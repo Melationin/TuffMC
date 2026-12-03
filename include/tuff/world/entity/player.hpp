@@ -134,6 +134,7 @@ public:
   bool isAlwaysExperienceDropper() const override { return true; }
   int getBaseExperienceReward(World &world) const override;
   void die(World &world, const DamageSource &source) override;
+  void completeUsingItem(World &world) override;
   void stopSleeping(World &world) override;
   void stopSleeping() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;

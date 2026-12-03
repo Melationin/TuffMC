@@ -44,6 +44,10 @@ struct WorldObservers {
   std::function<void(int collectorId, int targetId, int amount)>
       entityTakenObserver;
   std::function<void(int entityId, std::uint8_t eventId)> entityEventObserver;
+  std::function<void(int entityId, std::uint8_t eventId)>
+      entityEventTrackingOnlyObserver;
+  std::function<void(int entityId, std::uint8_t eventId)>
+      entityEventSelfOnlyObserver;
   std::function<void(int entityId, float hurtDir)> hurtAnimationObserver;
   std::function<void(int entityId, std::uint8_t action)> entityAnimateObserver;
   std::function<void(int breakerEntityId, Pos pos, int progress)>

@@ -95,6 +95,7 @@ public:
   int soundEventId(std::string_view name) const;
   std::optional<float> soundFixedRange(std::string_view name) const;
   int particleTypeId(std::string_view name) const;
+  std::string_view particleTypeName(int id) const;
   int positionSourceTypeId(std::string_view name) const;
   std::size_t soundEventCount() const noexcept { return soundEvents_.size(); }
   std::size_t particleTypeCount() const noexcept { return particleTypes_.size(); }
@@ -124,6 +125,7 @@ private:
   std::vector<std::string> itemNames_;
   std::vector<std::string> enchantmentNames_;
   std::vector<std::string> instrumentNames_;
+  std::vector<std::string> particleTypeNames_;
 };
 // 同步兼容编码入口（不含包 ID）；后台写线程异步编码必须改用在世界线程创建的
 // prepareChunkSnapshot 及其冻结快照重载，避免跨线程访问可变世界状态。

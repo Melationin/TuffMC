@@ -208,8 +208,13 @@ void brushOnUseTick(World &world, const Item &, ItemStack &stack,
             ? brushable->brush(world, targetPos, *params.player, targetFace,
                                stack)
             : brushable->brush(world, targetPos, nullptr, targetFace, stack);
-    if (completed)
-      (void)stack.hurtAndBreak(1, params.creative, &world.random);
+    if (completed) {
+      if (stack.hurtAndBreak(1, params.creative, &world.random) && params.player) {
+        params.player->broadcastBreakEvent(
+            world,
+            params.mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand);
+      }
+    }
   }
 }
 

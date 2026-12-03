@@ -158,6 +158,7 @@ public:
                                      bool &unsupported,
                                      std::string &error) override;
   void primeFuse();
+  void primeFuse(World &world);
   bool isPrimed() const noexcept { return fuse > -1; }
 
   int fuse = -1;

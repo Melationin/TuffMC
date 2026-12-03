@@ -648,7 +648,7 @@ bool Creaking::doHurtTarget(World &world, Entity &target) {
   if (!target.isLiving())
     return false;
   attackAnimationRemainingTicks_ = kAttackAnimationDuration;
-  world.broadcastEntityEvent(*this, 4);
+  world.broadcastEntityEvent(*this, EntityEvent::StartAttacking);
   world.playEntitySound("minecraft:entity.creaking.attack",
                         SoundSource::Hostile, *this, 1.0f, 1.0f);
   return Monster::doHurtTarget(world, target);
@@ -673,7 +673,7 @@ bool Creaking::hurtServer(World &world, const DamageSource &source,
     return false;
 
   invulnerabilityAnimationRemainingTicks_ = kInvulnerabilityAnimationDuration;
-  world.broadcastEntityEvent(*this, 66);
+  world.broadcastEntityEvent(*this, EntityEvent::Shake);
   world.gameEvent(GameEventId::EntityAction, position,
                   GameEventContext::of(this));
   world.playEntitySound("minecraft:entity.creaking.sway", SoundSource::Hostile,

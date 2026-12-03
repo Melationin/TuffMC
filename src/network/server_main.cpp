@@ -647,6 +647,8 @@ public:
       world->observers().entityRemovedObserver = {};
       world->observers().entityTakenObserver = {};
       world->observers().entityEventObserver = {};
+      world->observers().entityEventTrackingOnlyObserver = {};
+      world->observers().entityEventSelfOnlyObserver = {};
       world->observers().hurtAnimationObserver = {};
       world->observers().entityAnimateObserver = {};
       world->observers().blockDestructionObserver = {};
@@ -1716,7 +1718,28 @@ int runServer(int argc, char **argv) {
             assertMainThread("entityEventObserver");
             for (auto &c : connections)
               if (isConnectionActive(*c) && &c->session->world() == wp) {
-                c->session->sendEntityEvent(entityId, eventId);
+                c->session->sendEntityEvent(entityId, eventId,
+                                            EntityEventScope::TrackingAndSelf);
+                flushIfBurst(c);
+              }
+          };
+      targetWorld.observers().entityEventTrackingOnlyObserver =
+          [&, wp](int entityId, std::uint8_t eventId) {
+            assertMainThread("entityEventTrackingOnlyObserver");
+            for (auto &c : connections)
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->sendEntityEvent(entityId, eventId,
+                                            EntityEventScope::TrackingOnly);
+                flushIfBurst(c);
+              }
+          };
+      targetWorld.observers().entityEventSelfOnlyObserver =
+          [&, wp](int entityId, std::uint8_t eventId) {
+            assertMainThread("entityEventSelfOnlyObserver");
+            for (auto &c : connections)
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->sendEntityEvent(entityId, eventId,
+                                            EntityEventScope::SelfOnly);
                 flushIfBurst(c);
               }
           };
@@ -1963,6 +1986,19 @@ int runServer(int argc, char **argv) {
       }
       return updated;
     };
+    bool lastReducedDebugInfo =
+        worldSet ? worldSet->metadata().gameRules.reducedDebugInfo
+                 : world.rules.reducedDebugInfo;
+    const auto broadcastReducedDebugInfoIfChanged = [&](bool current) {
+      if (current == lastReducedDebugInfo)
+        return;
+      lastReducedDebugInfo = current;
+      for (auto &c : connections)
+        if (isConnectionActive(*c) && !c->session->closed()) {
+          c->session->sendReducedDebugInfo(current);
+          flushConnection(c);
+        }
+    };
     if (worldSet) {
       commandContext.worldClocks = &worldSet->metadata().worldClocks;
       commandContext.gameRules = &worldSet->metadata().gameRules;
@@ -1992,6 +2028,12 @@ int runServer(int argc, char **argv) {
                                             rules.advanceTime);
             flushConnection(c);
           }
+        broadcastReducedDebugInfoIfChanged(rules.reducedDebugInfo);
+      };
+    } else {
+      commandContext.gameRules = &world.rules;
+      commandContext.gameRulesChanged = [&]() {
+        broadcastReducedDebugInfoIfChanged(world.rules.reducedDebugInfo);
       };
     }
     std::array<std::int64_t, 100> tickTimes{};

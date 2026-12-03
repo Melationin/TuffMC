@@ -526,7 +526,8 @@ public:
     if (attackTime_ == 0) {
       guardian_.setActiveAttackTarget(target->id);
       if (!guardian_.isSilent()) {
-        world.broadcastEntityEvent(guardian_, 21);
+        world.broadcastEntityEvent(guardian_,
+                                   EntityEvent::GuardianAttackSound);
       }
     } else if (attackTime_ >= guardian_.getAttackDuration()) {
       float magicDamage = 1.0f;
@@ -1227,7 +1228,7 @@ void Squid::aiStep(World &world) {
     if (world.random.nextInt(10) == 0) {
       tentacleSpeed_ = 1.0f / (world.random.nextFloat() + 1.0f) * 0.2f;
     }
-    world.broadcastEntityEvent(*this, 19);
+    world.broadcastEntityEvent(*this, EntityEvent::SquidAnimSynch);
   }
 
   if (isInWater()) {

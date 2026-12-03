@@ -81,7 +81,7 @@ bool AbstractHorse::tameWithName(ServerPlayer &player) {
   setOwnerUuid(player.uuid);
   setTamed(true);
   if (lastWorld_)
-    lastWorld_->broadcastEntityEvent(*this, 7);
+    lastWorld_->broadcastEntityEvent(*this, EntityEvent::TamingSucceeded);
   return true;
 }
 
@@ -125,7 +125,7 @@ bool AbstractHorse::interact(World &world, ServerPlayer &player) {
         heal(2.0f);
       if (!isTamed()) {
         temper_ = std::min(100, temper_ + 5);
-        world.broadcastEntityEvent(*this, 6);
+        world.broadcastEntityEvent(*this, EntityEvent::TamingFailed);
       }
       return true;
     }

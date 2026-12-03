@@ -337,7 +337,7 @@ bool Allay::interact(World &world, ServerPlayer &player) {
   if (isDancing() && itemTagged(held, "minecraft:duplicates_allays") &&
       canDuplicate()) {
     duplicateAllay(world);
-    world.broadcastEntityEvent(*this, 18);
+    world.broadcastEntityEvent(*this, EntityEvent::InLoveHearts);
     world.playEntitySound("minecraft:block.amethyst_block.chime",
                           SoundSource::Neutral, *this, 2.0f, 1.0f);
     consumeHeldOne(player, held);

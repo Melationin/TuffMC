@@ -566,9 +566,20 @@ void MinecartTNT::primeFuse() {
   fuse = 80;
 }
 
-void MinecartTNT::activateMinecart(World &, Pos, bool powered) {
+void MinecartTNT::primeFuse(World &world) {
+  if (!world.rules.tntExplodes)
+    return;
+  fuse = 80;
+  world.broadcastEntityEvent(*this, EntityEvent::EatGrass);
+  if (!isSilent()) {
+    world.playSound("minecraft:entity.tnt.primed", SoundSource::Blocks, position,
+                    1.0f, 1.0f);
+  }
+}
+
+void MinecartTNT::activateMinecart(World &world, Pos, bool powered) {
   if (powered && fuse < 0)
-    primeFuse();
+    primeFuse(world);
 }
 
 void MinecartTNT::explode(World &world, double speedSqr) {

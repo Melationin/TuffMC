@@ -840,23 +840,82 @@ void Session::sendEntityDataValues(
       values.bool_(false); // skin patch: model。
       break;
     }
-    case EntityDataSerializer::Particle: {
-      const auto &p = std::get<ParticleOptionValue>(entry.value);
-      values.varInt(p.typeId);
-      if (p.typeId == 21) { // minecraft:entity_effect (ColorParticleOption)
-        values.i32(p.color);
-      } else if (p.typeId == 15) { // minecraft:dragon_breath (PowerParticleOption)
-        values.f32(p.power);
+    case EntityDataSerializer::Particle:
+    case EntityDataSerializer::Particles: {
+      const auto writeParticle = [&](const ParticleOptionValue &p) {
+        const std::string_view typeName =
+            data_.registry.particleTypeName(p.typeId);
+        if (typeName.empty()) {
+          throw ProtocolError("unknown Particle typeId in tracking: " +
+                              std::to_string(p.typeId));
+        }
+        values.varInt(p.typeId);
+        if (typeName == "minecraft:entity_effect" ||
+            typeName == "minecraft:tinted_leaves" ||
+            typeName == "minecraft:flash") {
+          values.i32(p.color);
+        } else if (typeName == "minecraft:dragon_breath") {
+          values.f32(p.power);
+        } else if (typeName == "minecraft:effect" ||
+                   typeName == "minecraft:instant_effect") {
+          values.i32(p.color);
+          values.f32(p.power);
+        } else if (typeName == "minecraft:dust") {
+          values.i32(p.color);
+          values.f32(p.power > 0.0f ? p.power : 1.0f);
+        } else if (typeName == "minecraft:dust_color_transition") {
+          values.i32(p.color);
+          values.i32(p.toColor);
+          values.f32(p.power > 0.0f ? p.power : 1.0f);
+        } else if (typeName == "minecraft:block" ||
+                   typeName == "minecraft:block_marker" ||
+                   typeName == "minecraft:falling_dust" ||
+                   typeName == "minecraft:dust_pillar" ||
+                   typeName == "minecraft:block_crumble") {
+          values.varInt(data_.registry.stateId(p.blockState));
+        } else if (typeName == "minecraft:item") {
+          if (p.item.empty() || !p.item.item()) {
+            throw ProtocolError("item particle requires a non-empty item");
+          }
+          values.varInt(data_.registry.itemId(p.item.item()));
+          values.varInt(p.item.count > 0 ? p.item.count : 1);
+          if (p.item.components) {
+            writeComponentPatch(values, p.item);
+          } else {
+            values.varInt(0);
+            values.varInt(0);
+          }
+        } else if (typeName == "minecraft:sculk_charge") {
+          values.f32(p.power);
+        } else if (typeName == "minecraft:shriek") {
+          values.varInt(p.delay);
+        } else if (typeName == "minecraft:vibration") {
+          const int blockSrcId =
+              data_.registry.positionSourceTypeId("minecraft:block");
+          values.varInt(blockSrcId >= 0 ? blockSrcId : 0);
+          values.position(Pos{});
+          values.varInt(std::max(1, p.delay));
+        } else if (typeName == "minecraft:trail") {
+          values.f64(0.0);
+          values.f64(0.0);
+          values.f64(0.0);
+          values.i32(p.color);
+          values.varInt(std::max(1, p.delay));
+        }
+        // Remaining ParticleTypes entries are SimpleParticleType (no extra payload).
+      };
+
+      if (entry.serializer == EntityDataSerializer::Particle) {
+        writeParticle(std::get<ParticleOptionValue>(entry.value));
       } else {
-        throw ProtocolError("unsupported Particle typeId in tracking: " +
-                            std::to_string(p.typeId));
+        const auto &list = std::get<std::vector<ParticleOptionValue>>(entry.value);
+        values.varInt(static_cast<int>(list.size()));
+        for (const ParticleOptionValue &p : list) {
+          writeParticle(p);
+        }
       }
       break;
     }
-    case EntityDataSerializer::Particles:
-      // 粒子列表载荷尚无通用粒子列表类型，显式抛错而不是发送半截数据包。
-      throw ProtocolError(
-          "EntityDataSerializer Particles is not encodable");
     case EntityDataSerializer::HumanoidArm:
       values.varInt(std::get<int>(entry.value));
       break;
@@ -940,16 +999,39 @@ void Session::sendTakeItemEntity(int collectorId, int targetId, int amount) {
   }
 }
 
-void Session::sendEntityEvent(int entityId, std::uint8_t eventId) {
+void Session::sendEntityEvent(int entityId, std::uint8_t eventId,
+                              EntityEventScope scope) {
   if (phase_ != Phase::Play || closed())
     return;
-  if (!trackedEntities_.contains(entityId) &&
-      (!playerEntity_ || playerEntity_->id != entityId))
-    return;
+  const bool isSelf =
+      (playerEntity_ && playerEntity_->id == entityId) ||
+      (!playerEntity_ && options_.playerId == entityId);
+  switch (scope) {
+  case EntityEventScope::TrackingAndSelf:
+    if (!trackedEntities_.contains(entityId) && !isSelf)
+      return;
+    break;
+  case EntityEventScope::TrackingOnly:
+    if (!trackedEntities_.contains(entityId) || isSelf)
+      return;
+    break;
+  case EntityEventScope::SelfOnly:
+    if (!isSelf)
+      return;
+    break;
+  }
   Writer out;
   out.i32(entityId);
   out.u8(eventId);
   packet(data_.playClientbound.entityEvent, std::move(out));
+}
+
+void Session::sendReducedDebugInfo(bool reduced) {
+  const int targetId = playerEntity_ ? playerEntity_->id : options_.playerId;
+  sendEntityEvent(targetId,
+                  reduced ? EntityEvent::ReducedDebugInfo
+                          : EntityEvent::FullDebugInfo,
+                  EntityEventScope::SelfOnly);
 }
 
 void Session::sendHurtAnimation(int entityId, float hurtDir) {

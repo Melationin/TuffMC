@@ -162,9 +162,19 @@ void IronGolem::aiStep(World &world) {
   anger_.updatePersistentAnger(*this, world, true);
 }
 
+void IronGolem::offerFlower(World &world, bool offer) {
+  if (offer) {
+    offerFlowerTick_ = 400;
+    world.broadcastEntityEvent(*this, EntityEvent::OfferFlower);
+  } else {
+    offerFlowerTick_ = 0;
+    world.broadcastEntityEvent(*this, EntityEvent::StopOfferFlower);
+  }
+}
+
 bool IronGolem::doHurtTarget(World &world, Entity &target) {
   attackAnimationTick_ = 10;
-  world.broadcastEntityEvent(*this, 4);
+  world.broadcastEntityEvent(*this, EntityEvent::StartAttacking);
   const float attackDamage =
       static_cast<float>(attributeValue(AttributeId::AttackDamage));
   const int attackInt = static_cast<int>(attackDamage);
@@ -320,7 +330,9 @@ bool SnowGolem::interact(World &world, ServerPlayer &player) {
         });
     setPumpkin(false);
     ItemStack updated = held;
-    updated.hurtAndBreak(1, player.creative, &world.random);
+    if (updated.hurtAndBreak(1, player.creative, &world.random)) {
+      player.broadcastBreakEvent(world, EquipmentSlot::MainHand);
+    }
     player.setItemSlot(EquipmentSlot::MainHand, std::move(updated));
     return true;
   }

@@ -711,7 +711,7 @@ protected:
                                 kDuration);
     brain_->setMemoryWithExpiry(MemoryModuleType::SonicBoomSoundDelay, true,
                                 kTicksBeforePlayingSound);
-    world.broadcastEntityEvent(body, 62);
+    world.broadcastEntityEvent(body, EntityEvent::SonicCharge);
     world.playEntitySound("minecraft:entity.warden.sonic_charge",
                           SoundSource::Hostile, body, 3.0f, 1.0f);
   }
@@ -1322,7 +1322,7 @@ VibrationUserCallbacks Warden::makeVibrationUser() {
       return;
     self->brain_.setMemoryWithExpiry(MemoryModuleType::VibrationCooldown, true,
                                      kVibrationCooldownTicks);
-    world.broadcastEntityEvent(*self, 61);
+    world.broadcastEntityEvent(*self, EntityEvent::TendrilsShiver);
     world.playEntitySound("minecraft:entity.warden.tendril_clicks",
                           SoundSource::Hostile, *self, 5.0f, 1.0f);
     Pos suspiciousPos = pos;
@@ -1444,7 +1444,7 @@ void Warden::customServerAiStep(World &world) {
 }
 
 bool Warden::doHurtTarget(World &world, Entity &target) {
-  world.broadcastEntityEvent(*this, 4);
+  world.broadcastEntityEvent(*this, EntityEvent::StartAttacking);
   world.playEntitySound("minecraft:entity.warden.attack_impact",
                         SoundSource::Hostile, *this, 10.0f, 1.0f);
   brain_.setMemoryWithExpiry(MemoryModuleType::SonicBoomCooldown, true,

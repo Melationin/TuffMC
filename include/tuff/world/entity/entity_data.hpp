@@ -117,11 +117,15 @@ struct ProfileValue {
   bool operator==(const ProfileValue &) const = default;
 };
 
-/// `EntityDataSerializer::Particle` 的载荷（如 `ENTITY_EFFECT` = 21 及其 ARGB 颜色，或 `DRAGON_BREATH` = 15 及其 power）。
+/// `EntityDataSerializer::Particle` / `Particles` 的载荷（颜色、能量、尘埃/方块/物品/延迟等全原版粒子选项）。
 struct ParticleOptionValue {
   int typeId = 21;
   std::int32_t color = -1;
   float power = 1.0f;
+  std::int32_t toColor = -1;
+  BlockState blockState{};
+  ItemStack item{};
+  int delay = 0;
   bool operator==(const ParticleOptionValue &) const = default;
 };
 
@@ -148,8 +152,9 @@ using EntityDataValue = std::variant<
     Quaternionf,                // Quaternion（四元数）
     VillagerDataValue,          // VillagerData（村民类型/职业/等级）
     std::optional<GlobalPosValue>, // OptionalGlobalPos（可选全局坐标）
-    ProfileValue,               // ResolvableProfile（可解析游戏档案）
-    ParticleOptionValue>;       // Particle（颜色粒子等简单粒子选项）
+    ProfileValue,                  // ResolvableProfile（可解析游戏档案）
+    ParticleOptionValue,           // Particle（单条粒子选项）
+    std::vector<ParticleOptionValue>>; // Particles（粒子选项列表，如药水粒子）
 
 /// 单条打包后的实体同步元数据项，供网络包编码器直接消费。
 struct EntityDataEntry {

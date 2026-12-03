@@ -193,7 +193,11 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:sheep", &makeMobOf<Sheep>);
     map.emplace("minecraft:strider", &makeMobOf<Strider>);
     map.emplace("minecraft:axolotl", &makeMobOf<AgeableWaterCreature>);
-    map.emplace("minecraft:dolphin", &makeMobOf<AgeableWaterCreature>);
+    map.emplace("minecraft:dolphin", &makeMobOf<Dolphin>);
+    map.emplace("minecraft:fox", &makeMobOf<Fox>);
+    map.emplace("minecraft:parrot", &makeMobOf<Parrot>);
+    map.emplace("minecraft:goat", &makeMobOf<Goat>);
+    map.emplace("minecraft:armadillo", &makeMobOf<Armadillo>);
     map.emplace("minecraft:glow_squid", &makeMobOf<GlowSquid>);
     map.emplace("minecraft:nautilus", &makeMobOf<AgeableWaterCreature>);
     map.emplace("minecraft:squid", &makeMobOf<Squid>);
@@ -355,13 +359,19 @@ void Mob::burnUndeadIfSunBurn(World &world) {
     if (sunBlocker.isDamageableItem()) {
       const int dmg = world.random.nextInt(2);
       if (dmg > 0) {
-        sunBlocker.hurtAndBreak(dmg, false, &world.random);
+        if (sunBlocker.hurtAndBreak(dmg, false, &world.random)) {
+          broadcastBreakEvent(world, EquipmentSlot::Head);
+        }
       }
       setItemSlot(EquipmentSlot::Head, std::move(sunBlocker));
     }
   } else {
     igniteForSeconds(8.0f);
   }
+}
+
+void Mob::spawnAnim(World &world) {
+  world.broadcastEntityEvent(*this, EntityEvent::SilverfishMergeAnim);
 }
 
 bool Mob::canSerialize() const {

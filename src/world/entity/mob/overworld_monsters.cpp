@@ -79,6 +79,7 @@ bool randomTeleportEntity(Mob &mob, World &world, double xx, double yy,
   mob.navigation().stop();
   world.synchronizeEntityAfterMove(mob, prev);
   world.gameEvent(GameEventId::Teleport, prev, GameEventContext::of(&mob));
+  world.broadcastEntityEvent(mob, EntityEvent::Teleport);
   return true;
 }
 

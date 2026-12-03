@@ -198,6 +198,7 @@ public:
   int getMaxHeadXRot() const override;
   bool requiresCustomPersistence() const override;
 
+  void tick(World &world) override;
   void aiStep(World &world) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
@@ -208,6 +209,14 @@ public:
   getBreedOffspring(World &world, const AgeableMob &partner) override;
   bool wantsToAttack(const LivingEntity &target,
                      const LivingEntity &owner) const override;
+
+  bool isWet() const noexcept { return isWet_; }
+  bool isShaking() const noexcept { return isShaking_; }
+  void cancelShake() noexcept {
+    isShaking_ = false;
+    shakeAnim_ = 0.0f;
+    shakeAnimO_ = 0.0f;
+  }
 
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
@@ -220,6 +229,10 @@ protected:
 
 private:
   NeutralMobState anger_;
+  bool isWet_ = false;
+  bool isShaking_ = false;
+  float shakeAnim_ = 0.0f;
+  float shakeAnimO_ = 0.0f;
 };
 
 /// 猫实体（`minecraft:cat`），对应原版 26.1 `Cat.java`。

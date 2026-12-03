@@ -314,6 +314,7 @@ public:
   void burnUndeadIfSunBurn(World &world);
 
   bool canBreatheUnderwater() const override;
+  void spawnAnim(World &world);
   void tick(World &world) override;
   void serverAiStep(World &world) override;
   virtual void customServerAiStep(World &world) { (void)world; }
@@ -539,6 +540,7 @@ std::shared_ptr<Mob> createMob(std::string_view typeId);
 #include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/mob/flying_and_witch.hpp"
 #include "tuff/world/entity/mob/tamable_and_pets.hpp"
+#include "tuff/world/entity/mob/wave2_animals.hpp"
 #include "tuff/world/entity/mob/golems.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/mob/warden.hpp"

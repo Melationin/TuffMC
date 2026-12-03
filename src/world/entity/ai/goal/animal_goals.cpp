@@ -317,7 +317,7 @@ bool EatBlockGoal::canUse(World &world) {
 
 void EatBlockGoal::start(World &world) {
   eatAnimationTick_ = adjustedTickDelay(kEatAnimationTicks);
-  world.broadcastEntityEvent(mob_, 10);
+  world.broadcastEntityEvent(mob_, EntityEvent::EatGrass);
   mob_.navigation().stop();
 }
 

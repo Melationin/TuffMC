@@ -461,7 +461,7 @@ void DragonFireball::spawnCloudAndDiscard(World &world) {
     if (auto *livingOwner = dynamic_cast<LivingEntity *>(owner))
       cloud->setOwner(livingOwner);
   }
-  cloud->setCustomParticle(ParticleOptionValue{15, -1, 1.0f});
+  cloud->setCustomParticle(ParticleOptionValue{8, -1, 1.0f});
   cloud->setRadius(3.0f);
   cloud->setDuration(600);
   cloud->setRadiusPerTick((7.0f - cloud->radius()) /

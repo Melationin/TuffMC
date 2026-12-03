@@ -45,6 +45,7 @@ public:
   bool doHurtTarget(World &world, Entity &target) override;
   bool interact(World &world, ServerPlayer &player) override;
   void aiStep(World &world) override;
+  void offerFlower(World &world, bool offer);
 
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;

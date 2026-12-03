@@ -62,10 +62,17 @@ void shrinkOne(ItemStack &stack, bool creative) {
     stack = {};
 }
 
-bool hurtItemOne(ItemStack &stack, bool creative, Random *random = nullptr) {
+bool hurtItemOne(World &world, ItemStack &stack, ServerPlayer *player,
+                 bool creative, bool mainHand = true) {
   if (creative || stack.empty())
     return false;
-  return stack.hurtAndBreak(1, false, random);
+  if (stack.hurtAndBreak(1, false, &world.random)) {
+    if (player)
+      player->broadcastBreakEvent(
+          world, mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand);
+    return true;
+  }
+  return false;
 }
 
 bool canLightFlameTarget(const BlockState &state) {
@@ -463,7 +470,7 @@ ItemUseResult axeUseOn(World &world, const Item &, ItemStack &stack,
   world.setBlock(pos, *next, 11);
   world.gameEvent(GameEventId::BlockChange, pos,
                   GameEventContext::of(params.player, *next));
-  hurtItemOne(stack, params.creative, &world.random);
+  hurtItemOne(world, stack, params.player, params.creative, params.mainHand);
   result.outcome = InteractionOutcome::Success;
   result.updatedBlocks.push_back(pos);
   return result;
@@ -494,7 +501,7 @@ ItemUseResult shovelUseOn(World &world, const Item &, ItemStack &stack,
   world.setBlock(pos, *updated, 11);
   world.gameEvent(GameEventId::BlockChange, pos,
                   GameEventContext::of(params.player, *updated));
-  hurtItemOne(stack, params.creative, &world.random);
+  hurtItemOne(world, stack, params.player, params.creative, params.mainHand);
   result.outcome = InteractionOutcome::Success;
   result.updatedBlocks.push_back(pos);
   return result;
@@ -530,7 +537,7 @@ ItemUseResult hoeUseOn(World &world, const Item &, ItemStack &stack,
     world.spawnItemAt({rel.x + 0.5, rel.y + 0.5, rel.z + 0.5},
                       std::string(*droppedItem), 1);
   }
-  hurtItemOne(stack, params.creative, &world.random);
+  hurtItemOne(world, stack, params.player, params.creative, params.mainHand);
   result.outcome = InteractionOutcome::Success;
   result.updatedBlocks.push_back(pos);
   return result;
@@ -560,7 +567,7 @@ ItemUseResult flameUseOn(World &world, const Item &, ItemStack &stack,
   const BlockState clickedState = world.getBlock(pos);
   auto spend = [&]() {
     if constexpr (IsFlint)
-      hurtItemOne(stack, params.creative, &world.random);
+      hurtItemOne(world, stack, params.player, params.creative, params.mainHand);
     else
       shrinkOne(stack, params.creative);
   };
@@ -1367,7 +1374,7 @@ ItemUseResult shearsUseOn(World &world, const Item &, ItemStack &stack,
       world, dropPos, itemStack("minecraft:pumpkin_seeds", 4), vel);
   drop->pickupDelay = 10;
   world.addEntity(std::move(drop));
-  hurtItemOne(stack, params.creative, &world.random);
+  hurtItemOne(world, stack, params.player, params.creative, params.mainHand);
   result.outcome = InteractionOutcome::Success;
   result.updatedBlocks.push_back(pos);
   return result;
@@ -1398,7 +1405,7 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
       sheep->setSheared(true);
       world.gameEvent(GameEventId::Shear, sheep->position,
                       GameEventContext::of(&player));
-      hurtItemOne(stack, creative, &world.random);
+      hurtItemOne(world, stack, &player, creative, true);
       result.outcome = InteractionOutcome::Success;
     }
     return result;
@@ -1413,7 +1420,7 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
       golem->setPumpkin(false);
       world.gameEvent(GameEventId::Shear, golem->position,
                       GameEventContext::of(&player));
-      hurtItemOne(stack, creative, &world.random);
+      hurtItemOne(world, stack, &player, creative, true);
       result.outcome = InteractionOutcome::Success;
     }
     return result;
@@ -1503,7 +1510,7 @@ ItemUseResult bowReleaseUsing(World &world, const Item &, ItemStack &stack,
   arrow->pickup = infiniteArrow ? AbstractArrow::Pickup::CreativeOnly
                                 : AbstractArrow::Pickup::Allowed;
   world.addEntity(std::move(arrow));
-  hurtItemOne(stack, params.creative, &world.random);
+  hurtItemOne(world, stack, params.player, params.creative, params.mainHand);
   result.outcome = InteractionOutcome::Success;
   return result;
 }
@@ -1560,7 +1567,7 @@ ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
       direction = -direction;
       if (projStack.is(Items::FIREWORK_ROCKET)) {
         // TODO: FireworkRocketEntity for Crossbow firework projectile.
-        hurtItemOne(stack, params.creative, &world.random);
+        hurtItemOne(world, stack, params.player, params.creative, params.mainHand);
         continue;
       }
       auto arrow = createArrowForAmmo(projStack);
@@ -1576,7 +1583,7 @@ ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
                           ? AbstractArrow::Pickup::CreativeOnly
                           : AbstractArrow::Pickup::Allowed;
       world.addEntity(std::move(arrow));
-      hurtItemOne(stack, params.creative, &world.random);
+      hurtItemOne(world, stack, params.player, params.creative, params.mainHand);
       if (stack.empty())
         break;
     }
@@ -1738,7 +1745,7 @@ void applyChorusFruitTeleport(World &world, ServerPlayer &player) {
       world.gameEvent(GameEventId::Teleport, prevPos,
                       GameEventContext::of(&player));
       player.resetFallDistance();
-      world.broadcastEntityEvent(player, 46);
+      world.broadcastEntityEvent(player, EntityEvent::Teleport);
       break;
     }
   }

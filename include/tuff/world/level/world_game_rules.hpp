@@ -61,6 +61,8 @@ struct WorldGameRules {
   bool freezeDamage = true;
   // 26.1 GameRules.SPAWN_WARDENS (`minecraft:spawn_wardens`，默认 true)。
   bool spawnWardens = true;
+  // 26.1 GameRules.REDUCED_DEBUG_INFO (`minecraft:reduced_debug_info`，默认 false)。
+  bool reducedDebugInfo = false;
 };
 
 } // namespace tuff

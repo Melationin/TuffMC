@@ -437,7 +437,8 @@ Sniffer &Sniffer::transitionTo(State nextState) {
     entityData_.set(kDataDropSeedAtTickId,
                     ticksInCurrentTick_ + kDiggingDropSeedOffsetTicks);
     if (lastWorld_)
-      lastWorld_->broadcastEntityEvent(*this, 63);
+      lastWorld_->broadcastEntityEvent(*this,
+                                       EntityEvent::SnifferDiggingSound);
   }
   if (nextState == State::FeelingHappy || nextState == State::Sniffing ||
       nextState == State::Scenting || nextState == State::Rising) {

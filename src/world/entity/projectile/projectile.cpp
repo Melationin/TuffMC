@@ -420,6 +420,17 @@ Arrow::Arrow() : AbstractArrow("minecraft:arrow") {
   entityData_.define(kDataEffectColorId, EntityDataSerializer::Int, -1);
 }
 
+void Arrow::tick(World &world) {
+  AbstractArrow::tick(world);
+  const bool hasPotionData = effectColor != -1 || !customEffects.empty();
+  if (isInGround() && inGroundTime() >= 600 && hasPotionData) {
+    world.broadcastEntityEvent(*this, EntityEvent::ArrowTippedParticles);
+    effectColor = -1;
+    customEffects.clear();
+    syncDataFields();
+  }
+}
+
 void Arrow::syncDataFields() {
   AbstractArrow::syncDataFields();
   entityData_.set(kDataEffectColorId, effectColor);
@@ -707,20 +718,32 @@ Snowball::Snowball()
     : ThrowableItemProjectile("minecraft:snowball",
                               itemStack("minecraft:snowball", 1)) {}
 
+void Snowball::onHitBlock(World &world, const BlockHitResult &hit) {
+  Projectile::onHitBlock(world, hit);
+  world.broadcastEntityEvent(*this, EntityEvent::Death);
+}
+
 void Snowball::onHitEntity(World &world, const EntityHitResult &hit) {
   Projectile::onHitEntity(world, hit);
   if (hit.entity)
     hit.entity->hurt(world, DamageKind::Projectile, 0.0f);
+  world.broadcastEntityEvent(*this, EntityEvent::Death);
   discard();
 }
 
 ThrownEgg::ThrownEgg()
     : ThrowableItemProjectile("minecraft:egg", itemStack("minecraft:egg", 1)) {}
 
+void ThrownEgg::onHitBlock(World &world, const BlockHitResult &hit) {
+  Projectile::onHitBlock(world, hit);
+  world.broadcastEntityEvent(*this, EntityEvent::Death);
+}
+
 void ThrownEgg::onHitEntity(World &world, const EntityHitResult &hit) {
   Projectile::onHitEntity(world, hit);
   if (hit.entity)
     hit.entity->hurt(world, DamageKind::Projectile, 0.0f);
+  world.broadcastEntityEvent(*this, EntityEvent::Death);
   discard();
 }
 
@@ -1588,7 +1611,7 @@ int FishingHook::retrieve(World &world, ItemStack &rodStack) {
     if (Entity *target = findWorldEntityById(world, *hookedInEntityId)) {
       const Vec3 delta = (owner->position - position) * 0.1;
       target->addDeltaMovement(delta);
-      world.broadcastEntityEvent(*this, 31);
+      world.broadcastEntityEvent(*this, EntityEvent::FishingRodReelIn);
       dmg = target->isItemEntity() ? 3 : 5;
     }
   } else if (nibble > 0) {
@@ -1768,7 +1791,7 @@ void FireworkRocketEntity::dealExplosionDamage(World &world) {
 }
 
 void FireworkRocketEntity::explode(World &world) {
-  world.broadcastEntityEvent(*this, 17);
+  world.broadcastEntityEvent(*this, EntityEvent::FireworksExplode);
   world.playSound("minecraft:entity.firework_rocket.blast", SoundSource::Ambient,
                   position, 3.0f, 1.0f);
   world.gameEvent(GameEventId::Explode, position,

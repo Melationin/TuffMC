@@ -321,9 +321,9 @@ bool AbstractNautilus::interact(World &world, ServerPlayer &player) {
       if (world.random.nextInt(3) == 0) {
         setTamed(true);
         navigation().stop();
-        world.broadcastEntityEvent(*this, 7);
+        world.broadcastEntityEvent(*this, EntityEvent::TamingSucceeded);
       } else {
-        world.broadcastEntityEvent(*this, 6);
+        world.broadcastEntityEvent(*this, EntityEvent::TamingFailed);
       }
       return true;
     }

@@ -620,6 +620,14 @@ Registry::Registry(const std::filesystem::path &dir) {
   loadNames(dir / "biomes.tsv", biomes_, false);
   loadNames(dir / "block_entity_types.tsv", blockEntities_, false);
   loadNames(dir / "particle_types.tsv", particleTypes_, false);
+  for (const auto &[name, id] : particleTypes_) {
+    if (id < 0)
+      continue;
+    if (static_cast<std::size_t>(id) >= particleTypeNames_.size())
+      particleTypeNames_.resize(static_cast<std::size_t>(id) + 1);
+    if (particleTypeNames_[static_cast<std::size_t>(id)].empty())
+      particleTypeNames_[static_cast<std::size_t>(id)] = name;
+  }
   loadNames(dir / "position_source_types.tsv", positionSourceTypes_, false);
   {
     std::ifstream soundFile(dir / "sound_events.tsv");
@@ -804,6 +812,11 @@ int Registry::particleTypeId(std::string_view name) const {
     return -1;
   auto i = findPrefixed(particleTypes_, name);
   return i == particleTypes_.end() ? -1 : i->second;
+}
+std::string_view Registry::particleTypeName(int id) const {
+  if (id < 0 || static_cast<std::size_t>(id) >= particleTypeNames_.size())
+    return {};
+  return particleTypeNames_[static_cast<std::size_t>(id)];
 }
 int Registry::positionSourceTypeId(std::string_view name) const {
   if (name.empty())

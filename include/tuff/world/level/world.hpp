@@ -445,6 +445,11 @@ public:
   int allocateEntityId();
   void removeEntity(const std::shared_ptr<Entity> &entity);
   void broadcastEntityEvent(const Entity &entity, std::uint8_t eventId);
+  void broadcastEntityEvent(const Entity &entity, std::uint8_t eventId,
+                            std::uint8_t scope);
+  void broadcastEntityEventToTrackingOnly(const Entity &entity,
+                                          std::uint8_t eventId);
+  void sendEntityEventToSelf(const Entity &entity, std::uint8_t eventId);
   bool detachEntityForDimensionTransfer(const std::shared_ptr<Entity> &entity);
   struct PendingPortalTransfer {
     std::shared_ptr<Entity> entity;

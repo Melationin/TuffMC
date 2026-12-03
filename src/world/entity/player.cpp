@@ -199,6 +199,13 @@ void ServerPlayer::syncDataFields() {
   entityData_.set(kDataPlayerAbsorptionId, absorptionAmount_);
 }
 
+void ServerPlayer::completeUsingItem(World &world) {
+  if (!useItem_.empty() && isUsingItem()) {
+    world.sendEntityEventToSelf(*this, EntityEvent::UseItemComplete);
+    LivingEntity::completeUsingItem(world);
+  }
+}
+
 void ServerPlayer::setSprinting(bool value) {
   Entity::setSprinting(value);
   auto &speedAttr = attributes_.ensure(AttributeId::MovementSpeed);
@@ -632,7 +639,9 @@ void ServerPlayer::tick(World &world) {
         ItemStack chest = getItemBySlot(EquipmentSlot::Chest);
         if (!chest.empty() && chest.item() && chest.item()->glider() &&
             chest.isDamageableItem()) {
-          chest.hurtAndBreak(1, false, &world.random);
+          if (chest.hurtAndBreak(1, false, &world.random)) {
+            broadcastBreakEvent(world, EquipmentSlot::Chest);
+          }
           setItemSlot(EquipmentSlot::Chest, std::move(chest));
         }
       }

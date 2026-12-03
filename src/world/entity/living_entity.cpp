@@ -138,7 +138,7 @@ bool checkTotemDeathProtection(LivingEntity &self, World &world,
                      &self);
       self.addEffect(MobEffectInstance{MobEffectId::FireResistance, 800, 0},
                      &self);
-      world.broadcastEntityEvent(self, 35);
+      world.broadcastEntityEvent(self, EntityEvent::ProtectedFromDeath);
       return true;
     }
   }
@@ -295,6 +295,8 @@ LivingEntity::LivingEntity(std::string_view typeId) : Entity(std::string(typeId)
   entityData_.define(kDataLivingFlagsId, EntityDataSerializer::Byte,
                      std::int8_t{0});
   entityData_.define(kDataHealthId, EntityDataSerializer::Float, 1.0f);
+  entityData_.define(kDataEffectParticlesId, EntityDataSerializer::Particles,
+                     std::vector<ParticleOptionValue>{});
   entityData_.define(kDataEffectAmbienceId, EntityDataSerializer::Boolean,
                      false);
   entityData_.define(kDataArrowCountId, EntityDataSerializer::Int, 0);
@@ -394,12 +396,7 @@ void LivingEntity::updatingUsingItem(World &world) {
         useItem_.item() &&
         useItem_.item()->behavior() == ItemBehaviorKind::Crossbow;
     if (!useOnRelease) {
-      if (useItem_.item() && useItem_.item()->behaviours().finishUsing) {
-        (void)useItem_.item()->finishUsing(world, useItem_, params);
-        if (hadItemInHandAtStart_)
-          setItemSlot(usedItemHand_, useItem_);
-      }
-      stopUsingItem();
+      completeUsingItem(world);
     }
   }
 }
@@ -574,6 +571,73 @@ void LivingEntity::setItemSlot(EquipmentSlot slot, ItemStack stack) {
   EnchantmentHelper::updateEquipmentEnchantmentAttributes(*this);
 }
 
+void LivingEntity::broadcastBreakEvent(World &world, EquipmentSlot slot) {
+  world.broadcastEntityEvent(*this, entityEventForEquipmentBreak(slot));
+}
+
+bool LivingEntity::randomTeleport(World &world, double xx, double yy, double zz,
+                                  bool showParticles) {
+  const Vec3 prev = position;
+  double y = yy;
+  bool ok = false;
+  Pos pos{static_cast<int>(std::floor(xx)), static_cast<int>(std::floor(yy)),
+          static_cast<int>(std::floor(zz))};
+  if (world.isLoaded(pos)) {
+    bool landed = false;
+    while (!landed && pos.y > world.minY()) {
+      const Pos below = pos.relative(Direction::Down);
+      if (!world.isLoaded(below))
+        break;
+      if (blocksMotion(world.getBlock(below))) {
+        landed = true;
+      } else {
+        y -= 1.0;
+        pos = below;
+      }
+    }
+    if (landed) {
+      setPos(xx, y, zz);
+      if (world.noCollision(this, boundingBox()) &&
+          !world.containsAnyLiquid(boundingBox())) {
+        ok = true;
+      }
+    }
+  }
+  if (!ok) {
+    setPos(prev);
+    return false;
+  }
+  if (showParticles) {
+    world.broadcastEntityEvent(*this, EntityEvent::Teleport);
+  }
+  world.synchronizeEntityAfterMove(*this, prev);
+  if (auto *mob = dynamic_cast<Mob *>(this); mob && mob->isAiInitialized()) {
+    mob->navigation().stop();
+  }
+  return true;
+}
+
+void LivingEntity::completeUsingItem(World &world) {
+  if (!useItem_.empty() && isUsingItem()) {
+    ItemUseParams params;
+    params.eyePos = eyePosition();
+    params.yaw = yaw;
+    params.pitch = pitch;
+    params.sneaking = isShiftKeyDown();
+    params.mainHand = usedItemHand_ != EquipmentSlot::OffHand;
+    if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
+      params.player = sp;
+      params.creative = sp->creative;
+    }
+    if (useItem_.item() && useItem_.item()->behaviours().finishUsing) {
+      (void)useItem_.item()->finishUsing(world, useItem_, params);
+      if (hadItemInHandAtStart_)
+        setItemSlot(usedItemHand_, useItem_);
+    }
+  }
+  stopUsingItem();
+}
+
 void LivingEntity::igniteForTicks(int ticks) {
   const double burnScale =
       std::max(0.0, attributes_.getValue(AttributeId::BurningTime));
@@ -613,6 +677,39 @@ void LivingEntity::updateEffectFlags() {
   setInvisible(hasEffect(MobEffectId::Invisibility));
   setSharedFlag(kFlagGlowing,
                 hasGlowingTag_ || hasEffect(MobEffectId::Glowing));
+
+  // 26.1 LivingEntity.updateSynchronizedMobEffectParticles & areAllEffectsAmbient
+  // 按 MobEffectId 升序排序以保证 flat_hash_map 遍历不产生伪脏变更。
+  std::vector<MobEffectId> sortedIds;
+  sortedIds.reserve(activeEffects_.size());
+  bool allAmbient = true;
+  for (const auto &[id, inst] : activeEffects_) {
+    if (inst.visible) {
+      if (!inst.ambient)
+        allAmbient = false;
+      sortedIds.push_back(id);
+    }
+  }
+  std::sort(sortedIds.begin(), sortedIds.end());
+
+  std::vector<ParticleOptionValue> particles;
+  particles.reserve(sortedIds.size());
+  for (MobEffectId id : sortedIds) {
+    const auto &inst = activeEffects_.at(id);
+    if (id == MobEffectId::TrialOmen) {
+      particles.push_back(ParticleOptionValue{114});
+    } else if (id == MobEffectId::RaidOmen) {
+      particles.push_back(ParticleOptionValue{113});
+    } else {
+      const std::int32_t alpha = inst.ambient ? 38 : 255;
+      const std::int32_t rgb = mobEffectColor(id) & 0x00FFFFFF;
+      particles.push_back(
+          ParticleOptionValue{21, (alpha << 24) | rgb, 1.0f});
+    }
+  }
+  entityData_.set(kDataEffectParticlesId, std::move(particles));
+  entityData_.set(kDataEffectAmbienceId,
+                  activeEffects_.empty() ? false : allAmbient);
 }
 
 void LivingEntity::syncDataFields() {
@@ -963,6 +1060,7 @@ void LivingEntity::baseTick(World &world) {
         setAirSupply(supply);
         if (supply <= kDrowningDamageIntervalStop) {
           setAirSupply(0);
+          world.broadcastEntityEvent(*this, EntityEvent::DrownParticles);
           hurtServer(world, DamageSource::fromKind(DamageKind::Drown), 2.0f);
         }
       }
@@ -995,10 +1093,11 @@ void LivingEntity::baseTick(World &world) {
 }
 
 void LivingEntity::tickDeath(World &world) {
-  (void)world;
   ++deathTime;
-  if (deathTime >= 20 && !isRemoved())
+  if (deathTime >= 20 && !isRemoved()) {
+    world.broadcastEntityEvent(*this, EntityEvent::Poof);
     discard();
+  }
 }
 
 bool LivingEntity::shouldDropLoot(const World &world) const {
@@ -1222,7 +1321,7 @@ void LivingEntity::die(World &world, const DamageSource &source) {
           {position.x, position.y + dimensions().height * 0.5, position.z},
           gustStrength);
     }
-    world.broadcastEntityEvent(*this, 3);
+    world.broadcastEntityEvent(*this, EntityEvent::Death);
   }
   setPose(Pose::Dying);
 }
@@ -1797,6 +1896,7 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
             broken = shield.hurtAndBreak(itemDmg, creative, &world.random);
             setItemSlot(usedItemHand_, shield);
             if (broken) {
+              broadcastBreakEvent(world, usedItemHand_);
               stopUsingItem();
             } else if (isUsingItem()) {
               useItem_ = shield;
@@ -1966,7 +2066,9 @@ void LivingEntity::doHurtEquipment(const DamageSource &source, float damage,
       continue;
     if (source.isFire && def->fireResistant())
       continue;
-    piece.hurtAndBreak(durabilityDmg, instabuild, rng);
+    if (piece.hurtAndBreak(durabilityDmg, instabuild, rng) && lastWorld_) {
+      broadcastBreakEvent(*lastWorld_, slot);
+    }
     setItemSlot(slot, std::move(piece));
   }
 }

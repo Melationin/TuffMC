@@ -112,7 +112,11 @@ ItemUseResult tridentReleaseUsingFull(World &world, const Item &,
       return result;
     }
 
-    stack.hurtAndBreak(1, params.creative, &world.random);
+    if (stack.hurtAndBreak(1, params.creative, &world.random) && params.player) {
+      params.player->broadcastBreakEvent(
+          world,
+          params.mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand);
+    }
 
     const float riptideStrength =
         3.0f * static_cast<float>(1 + riptide) / 4.0f;
@@ -147,7 +151,11 @@ ItemUseResult tridentReleaseUsingFull(World &world, const Item &,
     return result;
   }
 
-  stack.hurtAndBreak(1, params.creative, &world.random);
+  if (stack.hurtAndBreak(1, params.creative, &world.random) && params.player) {
+    params.player->broadcastBreakEvent(
+        world,
+        params.mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand);
+  }
   ItemStack thrownWeapon = stack;
   thrownWeapon.count = 1;
 
@@ -187,8 +195,13 @@ ItemUseResult fishingRodUse(World &world, const Item &, ItemStack &stack,
     }
     if (existing) {
       const int dmg = existing->retrieve(world, stack);
-      if (dmg > 0)
-        stack.hurtAndBreak(dmg, params.creative, &world.random);
+      if (dmg > 0) {
+        if (stack.hurtAndBreak(dmg, params.creative, &world.random)) {
+          params.player->broadcastBreakEvent(
+              world,
+              params.mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand);
+        }
+      }
       world.playSound(
           "minecraft:entity.fishing_bobber.retrieve", SoundSource::Neutral,
           params.player->position, 1.0f,

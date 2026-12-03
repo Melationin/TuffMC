@@ -641,7 +641,7 @@ public:
       cloud->setOwner(&dragon_);
       cloud->setRadius(5.0f);
       cloud->setDuration(kFlameDuration);
-      cloud->setCustomParticle(ParticleOptionValue{15, -1, 1.0f});
+      cloud->setCustomParticle(ParticleOptionValue{8, -1, 1.0f});
       cloud->setPotionDurationScale(0.25f);
       cloud->addEffect(MobEffectInstance{MobEffectId::InstantDamage, 1, 0});
       flame_ = cloud;

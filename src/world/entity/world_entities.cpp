@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "tuff/world/entity/entity_event.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -96,8 +97,38 @@ void World::removeEntity(const std::shared_ptr<Entity> &entity) {
     entity->discard();
 }
 void World::broadcastEntityEvent(const Entity &entity, std::uint8_t eventId) {
-  if (entity.id > 0 && observers().entityEventObserver)
-    observers().entityEventObserver(entity.id, eventId);
+  broadcastEntityEvent(
+      entity, eventId,
+      static_cast<std::uint8_t>(EntityEventScope::TrackingAndSelf));
+}
+void World::broadcastEntityEvent(const Entity &entity, std::uint8_t eventId,
+                                 std::uint8_t scope) {
+  if (entity.id <= 0)
+    return;
+  switch (static_cast<EntityEventScope>(scope)) {
+  case EntityEventScope::TrackingAndSelf:
+    if (observers().entityEventObserver)
+      observers().entityEventObserver(entity.id, eventId);
+    break;
+  case EntityEventScope::TrackingOnly:
+    if (observers().entityEventTrackingOnlyObserver)
+      observers().entityEventTrackingOnlyObserver(entity.id, eventId);
+    break;
+  case EntityEventScope::SelfOnly:
+    if (observers().entityEventSelfOnlyObserver)
+      observers().entityEventSelfOnlyObserver(entity.id, eventId);
+    break;
+  }
+}
+void World::broadcastEntityEventToTrackingOnly(const Entity &entity,
+                                             std::uint8_t eventId) {
+  broadcastEntityEvent(
+      entity, eventId,
+      static_cast<std::uint8_t>(EntityEventScope::TrackingOnly));
+}
+void World::sendEntityEventToSelf(const Entity &entity, std::uint8_t eventId) {
+  broadcastEntityEvent(entity, eventId,
+                       static_cast<std::uint8_t>(EntityEventScope::SelfOnly));
 }
 bool World::detachEntityForDimensionTransfer(
     const std::shared_ptr<Entity> &entity) {
