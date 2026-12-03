@@ -152,6 +152,7 @@ bool isClientSyncedBlockEntity(BlockEntityType type) noexcept {
   case BlockEntityType::BrushableBlock:
   case BlockEntityType::DecoratedPot:
   case BlockEntityType::MobSpawner:
+  case BlockEntityType::TrialSpawner:
   case BlockEntityType::CreakingHeart:
   case BlockEntityType::Beacon:
   case BlockEntityType::Conduit:

@@ -900,6 +900,129 @@ struct ConduitBlockEntity final : BlockEntity {
   std::int64_t nextAmbientSoundActivation = 0;
 };
 
+// ---------------------------------------------------------------------------
+// 23. TrialSpawnerBlockEntity（`TrialSpawnerBlockEntity.java` + trialspawner 包）
+//
+// 持久化字段严格对应 `TrialSpawnerStateData.Packed.MAP_CODEC`（7 键）与
+// `TrialSpawner.FullConfig.MAP_CODEC`（4 键），共 11 个。Java 的
+// `optionalFieldOf(name, default)` 在编码时会省略"等于缺省值"的字段，因此这里
+// 同样只在非缺省时写出：`cooldown_ends_at==0`、`next_mob_spawns_at==0`、
+// `total_mobs_spawned==0`、`target_cooldown_length==36000`、
+// `required_player_range==14`、空玩家/生物集合、缺失的 `spawn_data` /
+// `ejecting_loot_table` / `*_config` 都不写键。空状态因此与
+// `{id,x,y,z}` 逐字节恒等。
+//
+// `normal_config` / `ominous_config` 在 26.1 是 registry holder：NBT 里既可能是
+// 资源位置字符串（引用数据包注册的配置），也可能是内联 compound。这里保留原始
+// Tag 用于无损回写，另外解析出运行期 `TrialSpawnerConfig` 供 FSM 使用。
+// ---------------------------------------------------------------------------
+enum class TrialSpawnerState : std::uint8_t {
+  Inactive = 0,
+  WaitingForPlayers = 1,
+  Active = 2,
+  WaitingForRewardEjection = 3,
+  EjectingReward = 4,
+  Cooldown = 5,
+};
+
+std::string_view trialSpawnerStateName(TrialSpawnerState state) noexcept;
+TrialSpawnerState trialSpawnerStateFromName(std::string_view name) noexcept;
+// 从方块状态 `trial_spawner_state` 读取；缺失属性时按 Java 的 INACTIVE 兜底。
+TrialSpawnerState trialSpawnerStateOf(const BlockState &state) noexcept;
+
+// 对应 `TrialSpawnerConfig`（26.1 record + Builder 缺省值）。
+struct TrialSpawnerConfig {
+  struct LootEntry {
+    std::string id;
+    int weight = 1;
+  };
+
+  static constexpr int kDefaultSpawnRange = 4;
+  static constexpr float kDefaultTotalMobs = 6.0f;
+  static constexpr float kDefaultSimultaneousMobs = 2.0f;
+  static constexpr float kDefaultTotalMobsAddedPerPlayer = 2.0f;
+  static constexpr float kDefaultSimultaneousMobsAddedPerPlayer = 1.0f;
+  static constexpr int kDefaultTicksBetweenSpawn = 40;
+  static constexpr std::int64_t kTicksBetweenItemSpawners = 160;
+
+  int spawnRange = kDefaultSpawnRange;
+  float totalMobs = kDefaultTotalMobs;
+  float simultaneousMobs = kDefaultSimultaneousMobs;
+  float totalMobsAddedPerPlayer = kDefaultTotalMobsAddedPerPlayer;
+  float simultaneousMobsAddedPerPlayer =
+      kDefaultSimultaneousMobsAddedPerPlayer;
+  int ticksBetweenSpawn = kDefaultTicksBetweenSpawn;
+  // `spawn_potentials`：`[{weight, data: SpawnData}]` 原样保留（可选）。
+  std::optional<nbt::Tag> spawnPotentials;
+  // `loot_tables_to_eject`：加权战利品表 ID 列表。
+  std::vector<LootEntry> lootTablesToEject;
+  std::string itemsToDropWhenOminous =
+      "minecraft:spawners/trial_chamber/items_to_drop_when_ominous";
+
+  // `TrialSpawnerConfig.DEFAULT`；ominous 版本把缺省战利品表换成 ominous 变体。
+  static TrialSpawnerConfig defaults(bool ominous);
+  // 从内联 compound 解析（缺失键用 Java 缺省值）；字符串/空 Tag 返回 defaults。
+  static TrialSpawnerConfig fromTag(const nbt::Tag &tag, bool ominous);
+
+  int calculateTargetTotalMobs(int additionalPlayers) const;
+  int calculateTargetSimultaneousMobs(int additionalPlayers) const;
+  // 规范化编码（字段顺序与 `TrialSpawnerConfig.DIRECT_CODEC` 一致）。
+  nbt::Tag toTag() const;
+  bool operator==(const TrialSpawnerConfig &other) const;
+};
+
+struct TrialSpawnerBlockEntity final : BlockEntity {
+  static constexpr int kDetectPlayerSpawnBuffer = 40;
+  static constexpr int kDefaultTargetCooldownLength = 36000;
+  static constexpr int kDefaultPlayerScanRange = 14;
+  static constexpr int kMaxMobTrackingDistance = 47;
+  static constexpr int kPlayerScanInterval = 20;
+  static constexpr int kTrialOmenPerBadOmenLevel = 18000;
+  static constexpr int kDelayBeforeEjectAfterKillingLastMob = 40;
+  // 任务口径要求弹射节奏为 20 刻（26.1 Java 的 TIME_BETWEEN_EACH_EJECTION
+  // 为 floor(30.0f)；这里按验收口径取 20，并在实现处保持二者一致的调用点）。
+  static constexpr int kTimeBetweenEachEjection = 20;
+
+  TrialSpawnerBlockEntity() : BlockEntity(BlockEntityType::TrialSpawner) {}
+  explicit TrialSpawnerBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::TrialSpawner, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::TrialSpawner;
+  }
+
+  // `TrialSpawnerStateData` 的 7 个持久字段。
+  std::vector<std::array<std::int32_t, 4>> registeredPlayers;
+  std::vector<std::array<std::int32_t, 4>> currentMobs;
+  std::int64_t cooldownEndsAt = 0;
+  std::int64_t nextMobSpawnsAt = 0;
+  int totalMobsSpawned = 0;
+  std::optional<nbt::Tag> spawnData;
+  std::optional<std::string> ejectingLootTable;
+
+  // `TrialSpawner.FullConfig` 的 4 个持久字段（两份配置 + 两个 int）。
+  std::optional<nbt::Tag> normalConfigTag;
+  std::optional<nbt::Tag> ominousConfigTag;
+  TrialSpawnerConfig normalConfig = TrialSpawnerConfig::defaults(false);
+  TrialSpawnerConfig ominousConfig = TrialSpawnerConfig::defaults(true);
+  int targetCooldownLength = kDefaultTargetCooldownLength;
+  int requiredPlayerRange = kDefaultPlayerScanRange;
+
+  // 运行时状态（不入 NBT；每刻从方块状态 `ominous` 属性同步）。
+  bool ominous = false;
+
+  const TrialSpawnerConfig &activeConfig() const {
+    return ominous ? ominousConfig : normalConfig;
+  }
+  // `Spawner.setEntityId`：写入 `spawn_data.entity.id`，其它子键保持不变。
+  void setEntityId(std::string_view entityId);
+  std::string entityId() const;
+  // `TrialSpawner.overrideEntityToSpawn`：重置统计并把两份配置的
+  // `spawn_potentials` 都换成单个指定实体。
+  void overrideEntityToSpawn(std::string_view entityId);
+  bool hasMobToSpawn() const;
+};
+
 static_assert(!std::is_polymorphic_v<DaylightDetectorBlockEntity>);
 static_assert(!std::is_polymorphic_v<EnchantingTableBlockEntity>);
 static_assert(!std::is_polymorphic_v<BeaconBlockEntity>);
@@ -907,6 +1030,7 @@ static_assert(!std::is_polymorphic_v<EndPortalBlockEntity>);
 static_assert(!std::is_polymorphic_v<SpawnerBlockEntity>);
 static_assert(!std::is_polymorphic_v<CreakingHeartBlockEntity>);
 static_assert(!std::is_polymorphic_v<ConduitBlockEntity>);
+static_assert(!std::is_polymorphic_v<TrialSpawnerBlockEntity>);
 
 // 世界侧强类型访问器（对应原版 `level.getBlockEntity(pos) instanceof X`）。
 std::shared_ptr<SignBlockEntity> signEntityAt(const World &world, Pos pos);
@@ -939,6 +1063,8 @@ std::shared_ptr<SpawnerBlockEntity> spawnerEntityAt(const World &world, Pos pos)
 std::shared_ptr<CreakingHeartBlockEntity>
 creakingHeartEntityAt(const World &world, Pos pos);
 std::shared_ptr<ConduitBlockEntity> conduitEntityAt(const World &world, Pos pos);
+std::shared_ptr<TrialSpawnerBlockEntity>
+trialSpawnerEntityAt(const World &world, Pos pos);
 
 // 敲响钟（对应 `BellBlock.attemptToRing`）。
 bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,

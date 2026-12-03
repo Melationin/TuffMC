@@ -44,6 +44,8 @@ std::shared_ptr<BlockEntity> createSpawner(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createCreakingHeart(Pos pos,
                                                  const BlockState &state);
 std::shared_ptr<BlockEntity> createConduit(Pos pos, const BlockState &state);
+std::shared_ptr<BlockEntity> createTrialSpawner(Pos pos,
+                                                const BlockState &state);
 
 // `BlockEntityTypeDesc::SaveAdditionalFn` / `LoadAdditionalFn`
 void signSave(const BlockEntity &be, nbt::Tag &out);
@@ -94,8 +96,13 @@ void creakingHeartSave(const BlockEntity &be, nbt::Tag &out);
 void creakingHeartLoad(BlockEntity &be, const nbt::Tag &in);
 void conduitSave(const BlockEntity &be, nbt::Tag &out);
 void conduitLoad(BlockEntity &be, const nbt::Tag &in);
+void trialSpawnerSave(const BlockEntity &be, nbt::Tag &out);
+void trialSpawnerLoad(BlockEntity &be, const nbt::Tag &in);
 // `getUpdateTag` = `saveCustomOnly`：本类型没有 metadata 键，直接复用 saveAdditional。
 bool conduitBuildUpdateTag(const BlockEntity &be, nbt::Tag &out);
+// `getUpdateTag` = `TrialSpawnerStateData.getUpdateTag(state)`：ACTIVE 时带
+// `next_mob_spawns_at`，有 nextSpawnData 时带 `spawn_data`（不含其它持久字段）。
+bool trialSpawnerBuildUpdateTag(const BlockEntity &be, nbt::Tag &out);
 
 // `BlockEntityTypeDesc::PreRemoveSideEffectsFn`
 void signPreRemove(World &world, Pos pos, const BlockState &state,
@@ -172,6 +179,9 @@ void conduitTickServer(World &world, Pos pos, const BlockState &state,
 // `BlockEntityTypeDesc::TickServerFn`（信标：`BeaconBlockEntity.tick`）。
 void beaconTickServer(World &world, Pos pos, const BlockState &state,
                       BlockEntity &be);
+// `BlockEntityTypeDesc::TickServerFn`（试炼刷怪笼：`TrialSpawner.tickServer`）。
+void trialSpawnerTickServer(World &world, Pos pos, const BlockState &state,
+                            BlockEntity &be);
 
 // `BlockEntityTypeDesc::TriggerEventFn`
 bool decoratedPotTriggerEvent(World &world, Pos pos, const BlockState &state,

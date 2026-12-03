@@ -6,6 +6,7 @@
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/fluid/fluid.hpp"
@@ -1822,6 +1823,378 @@ bool conduitBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
   return true;
 }
 
+// --- TrialSpawner（`TrialSpawnerBlockEntity.java` + trialspawner 包）--------
+namespace {
+
+using Uuid4 = std::array<std::int32_t, 4>;
+
+nbt::Tag encodeUuidList(const std::vector<Uuid4> &list) {
+  nbt::Tag out = nbt::Tag::makeList(11); // TAG_List(TAG_Int_Array)
+  for (const Uuid4 &uuid : list) {
+    out.asList().push_back(nbt::Tag::makeIntArray(
+        std::vector<std::int32_t>(uuid.begin(), uuid.end())));
+  }
+  return out;
+}
+
+std::vector<Uuid4> decodeUuidList(const nbt::Tag *tag) {
+  std::vector<Uuid4> out;
+  if (!tag || !tag->isList())
+    return out;
+  for (const nbt::Tag &entry : tag->asList()) {
+    if (!entry.isIntArray() || entry.asInts().size() != 4)
+      continue;
+    Uuid4 uuid{};
+    for (std::size_t i = 0; i < 4; ++i)
+      uuid[i] = entry.asInts()[i];
+    out.push_back(uuid);
+  }
+  return out;
+}
+
+std::string entityIdOfSpawnDataTag(const std::optional<nbt::Tag> &spawnData) {
+  if (!spawnData || !spawnData->isCompound())
+    return {};
+  if (const nbt::Tag *entity = spawnData->get("entity");
+      entity && entity->isCompound()) {
+    if (const nbt::Tag *id = entity->get("id"); id && id->isString())
+      return std::string(id->asStringView());
+  }
+  if (const nbt::Tag *id = spawnData->get("id"); id && id->isString())
+    return std::string(id->asStringView());
+  return {};
+}
+
+nbt::Tag makeSpawnDataWithId(std::string_view entityId) {
+  nbt::Tag entity = nbt::Tag::makeCompound();
+  entity.put("id", nbt::Tag::makeString(entityId));
+  nbt::Tag data = nbt::Tag::makeCompound();
+  data.put("entity", std::move(entity));
+  return data;
+}
+
+std::optional<Vec3> spawnDataPosition(const nbt::Tag &spawnData) {
+  const nbt::Tag *pos = spawnData.get("Pos");
+  if (!pos || !pos->isList() || pos->asList().size() < 3)
+    return std::nullopt;
+  auto coordinate = [](const nbt::Tag &value) {
+    if (!value.isNumeric())
+      return 0.0;
+    return value.isInteger() ? static_cast<double>(value.asNumber())
+                             : value.asReal();
+  };
+  return Vec3{coordinate(pos->asList()[0]), coordinate(pos->asList()[1]),
+              coordinate(pos->asList()[2])};
+}
+
+// 对应 `WeightedList.getRandom(random)`：`[{weight, data}]` 加权挑选。
+const nbt::Tag *pickWeightedData(World &world, const nbt::Tag &list) {
+  if (!list.isList())
+    return nullptr;
+  const auto &entries = list.asList();
+  std::vector<int> weights;
+  weights.reserve(entries.size());
+  int totalWeight = 0;
+  for (const nbt::Tag &entry : entries) {
+    int weight = 1;
+    if (entry.isCompound()) {
+      if (const nbt::Tag *w = entry.get("weight"); w && w->isInteger())
+        weight = static_cast<int>(w->asNumber());
+    }
+    weights.push_back(std::max(weight, 0));
+    totalWeight += weights.back();
+  }
+  if (totalWeight <= 0)
+    return nullptr;
+  int roll = world.random.nextInt(totalWeight);
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    if (roll < weights[i]) {
+      if (entries[i].isCompound()) {
+        if (const nbt::Tag *data = entries[i].get("data"))
+          return data;
+      }
+      return &entries[i];
+    }
+    roll -= weights[i];
+  }
+  return nullptr;
+}
+
+std::int64_t blockPosAsLong(Pos pos) noexcept {
+  return (static_cast<std::int64_t>(pos.x & 0x3FFFFFF) << 38) |
+         (static_cast<std::int64_t>(pos.z & 0x3FFFFFF) << 12) |
+         static_cast<std::int64_t>(pos.y & 0xFFF);
+}
+
+} // namespace
+
+} // namespace storage_detail
+
+TrialSpawnerConfig TrialSpawnerConfig::defaults(bool ominous) {
+  TrialSpawnerConfig config;
+  if (ominous) {
+    config.lootTablesToEject = {
+        {"minecraft:spawners/ominous/trial_chamber/consumables", 1},
+        {"minecraft:spawners/ominous/trial_chamber/key", 1}};
+  } else {
+    config.lootTablesToEject = {
+        {"minecraft:spawners/trial_chamber/consumables", 1},
+        {"minecraft:spawners/trial_chamber/key", 1}};
+  }
+  return config;
+}
+
+TrialSpawnerConfig TrialSpawnerConfig::fromTag(const nbt::Tag &tag,
+                                               bool ominous) {
+  TrialSpawnerConfig config = defaults(ominous);
+  // TODO: 26.1 的 `normal_config`/`ominous_config` 是
+  // `Registries.TRIAL_SPAWNER_CONFIG` 的 holder，资源位置字符串要查数据包
+  // 注册表；本仓库尚未接入该注册表，字符串形式暂时回退到缺省配置。
+  if (!tag.isCompound())
+    return config;
+  auto readInt = [&tag](std::string_view key, int fallback) {
+    const nbt::Tag *value = tag.get(std::string(key));
+    return value && value->isInteger()
+               ? static_cast<int>(value->asNumber())
+               : fallback;
+  };
+  auto readFloat = [&tag](std::string_view key, float fallback) {
+    const nbt::Tag *value = tag.get(std::string(key));
+    if (!value || !value->isNumeric())
+      return fallback;
+    return value->isInteger()
+               ? static_cast<float>(value->asNumber())
+               : static_cast<float>(value->asReal());
+  };
+  config.spawnRange = readInt("spawn_range", config.spawnRange);
+  config.totalMobs = readFloat("total_mobs", config.totalMobs);
+  config.simultaneousMobs =
+      readFloat("simultaneous_mobs", config.simultaneousMobs);
+  config.totalMobsAddedPerPlayer =
+      readFloat("total_mobs_added_per_player",
+                config.totalMobsAddedPerPlayer);
+  config.simultaneousMobsAddedPerPlayer =
+      readFloat("simultaneous_mobs_added_per_player",
+                config.simultaneousMobsAddedPerPlayer);
+  config.ticksBetweenSpawn =
+      readInt("ticks_between_spawn", config.ticksBetweenSpawn);
+  if (const nbt::Tag *potentials = tag.get("spawn_potentials");
+      potentials && potentials->isList() && !potentials->asList().empty()) {
+    config.spawnPotentials = *potentials;
+  }
+  if (const nbt::Tag *tables = tag.get("loot_tables_to_eject");
+      tables && tables->isList()) {
+    std::vector<TrialSpawnerConfig::LootEntry> entries;
+    for (const nbt::Tag &entry : tables->asList()) {
+      if (!entry.isCompound())
+        continue;
+      const nbt::Tag *data = entry.get("data");
+      if (!data || !data->isString())
+        continue;
+      int weight = 1;
+      if (const nbt::Tag *w = entry.get("weight"); w && w->isInteger())
+        weight = static_cast<int>(w->asNumber());
+      entries.push_back({std::string(data->asStringView()), weight});
+    }
+    if (!entries.empty())
+      config.lootTablesToEject = std::move(entries);
+  }
+  if (const nbt::Tag *item = tag.get("items_to_drop_when_ominous");
+      item && item->isString()) {
+    config.itemsToDropWhenOminous = std::string(item->asStringView());
+  }
+  return config;
+}
+
+nbt::Tag TrialSpawnerConfig::toTag() const {
+  nbt::Tag out = nbt::Tag::makeCompound();
+  nbt_util::putTag(out, "spawn_range", nbt::Tag::makeInt(spawnRange));
+  nbt_util::putTag(out, "total_mobs", nbt::Tag::makeFloat(totalMobs));
+  nbt_util::putTag(out, "simultaneous_mobs",
+                   nbt::Tag::makeFloat(simultaneousMobs));
+  nbt_util::putTag(out, "total_mobs_added_per_player",
+                   nbt::Tag::makeFloat(totalMobsAddedPerPlayer));
+  nbt_util::putTag(out, "simultaneous_mobs_added_per_player",
+                   nbt::Tag::makeFloat(simultaneousMobsAddedPerPlayer));
+  nbt_util::putTag(out, "ticks_between_spawn",
+                   nbt::Tag::makeInt(ticksBetweenSpawn));
+  if (spawnPotentials && spawnPotentials->isList() &&
+      !spawnPotentials->asList().empty()) {
+    nbt_util::putTag(out, "spawn_potentials", *spawnPotentials);
+  }
+  nbt::Tag tables = nbt::Tag::makeList(10);
+  for (const LootEntry &entry : lootTablesToEject) {
+    nbt::Tag item = nbt::Tag::makeCompound();
+    item.put("data", nbt::Tag::makeString(entry.id));
+    item.put("weight", nbt::Tag::makeInt(entry.weight));
+    tables.asList().push_back(std::move(item));
+  }
+  nbt_util::putTag(out, "loot_tables_to_eject", std::move(tables));
+  nbt_util::putTag(out, "items_to_drop_when_ominous",
+                   nbt::Tag::makeString(itemsToDropWhenOminous));
+  return out;
+}
+
+bool TrialSpawnerConfig::operator==(const TrialSpawnerConfig &other) const {
+  if (spawnRange != other.spawnRange || totalMobs != other.totalMobs ||
+      simultaneousMobs != other.simultaneousMobs ||
+      totalMobsAddedPerPlayer != other.totalMobsAddedPerPlayer ||
+      simultaneousMobsAddedPerPlayer !=
+          other.simultaneousMobsAddedPerPlayer ||
+      ticksBetweenSpawn != other.ticksBetweenSpawn ||
+      itemsToDropWhenOminous != other.itemsToDropWhenOminous ||
+      lootTablesToEject.size() != other.lootTablesToEject.size())
+    return false;
+  for (std::size_t i = 0; i < lootTablesToEject.size(); ++i) {
+    if (lootTablesToEject[i].id != other.lootTablesToEject[i].id ||
+        lootTablesToEject[i].weight != other.lootTablesToEject[i].weight)
+      return false;
+  }
+  const bool hasA = spawnPotentials && spawnPotentials->isList() &&
+                    !spawnPotentials->asList().empty();
+  const bool hasB = other.spawnPotentials && other.spawnPotentials->isList() &&
+                    !other.spawnPotentials->asList().empty();
+  if (hasA != hasB)
+    return false;
+  if (hasA && !nbt_util::tagsEqual(*spawnPotentials, *other.spawnPotentials))
+    return false;
+  return true;
+}
+
+int TrialSpawnerConfig::calculateTargetTotalMobs(int additionalPlayers) const {
+  return static_cast<int>(std::floor(
+      totalMobs + totalMobsAddedPerPlayer *
+                     static_cast<float>(std::max(0, additionalPlayers))));
+}
+
+int TrialSpawnerConfig::calculateTargetSimultaneousMobs(
+    int additionalPlayers) const {
+  return static_cast<int>(
+      std::floor(simultaneousMobs +
+                 simultaneousMobsAddedPerPlayer *
+                     static_cast<float>(std::max(0, additionalPlayers))));
+}
+
+namespace storage_detail {
+
+void trialSpawnerSave(const BlockEntity &be, nbt::Tag &out) {
+  const auto &spawner = static_cast<const TrialSpawnerBlockEntity &>(be);
+  if (!spawner.registeredPlayers.empty())
+    nbt_util::putTag(out, "registered_players",
+                     encodeUuidList(spawner.registeredPlayers));
+  if (!spawner.currentMobs.empty())
+    nbt_util::putTag(out, "current_mobs",
+                     encodeUuidList(spawner.currentMobs));
+  if (spawner.cooldownEndsAt != 0)
+    nbt_util::putTag(out, "cooldown_ends_at",
+                     nbt::Tag::makeLong(spawner.cooldownEndsAt));
+  if (spawner.nextMobSpawnsAt != 0)
+    nbt_util::putTag(out, "next_mob_spawns_at",
+                     nbt::Tag::makeLong(spawner.nextMobSpawnsAt));
+  if (spawner.totalMobsSpawned != 0)
+    nbt_util::putTag(out, "total_mobs_spawned",
+                     nbt::Tag::makeInt(spawner.totalMobsSpawned));
+  if (spawner.spawnData && spawner.spawnData->isCompound() &&
+      !spawner.spawnData->asCompound().empty()) {
+    nbt_util::putTag(out, "spawn_data", *spawner.spawnData);
+  }
+  if (spawner.ejectingLootTable)
+    nbt_util::putTag(out, "ejecting_loot_table",
+                     nbt::Tag::makeString(*spawner.ejectingLootTable));
+  // 原始 Tag 优先（保留字符串形式/未知子键）；否则在配置偏离缺省时写出
+  // 规范化 compound（对应 Java 的 optionalFieldOf(default) 编码行为）。
+  if (spawner.normalConfigTag && !spawner.normalConfigTag->isEnd()) {
+    nbt_util::putTag(out, "normal_config", *spawner.normalConfigTag);
+  } else if (!(spawner.normalConfig ==
+               TrialSpawnerConfig::defaults(/*ominous=*/false))) {
+    nbt_util::putTag(out, "normal_config", spawner.normalConfig.toTag());
+  }
+  if (spawner.ominousConfigTag && !spawner.ominousConfigTag->isEnd()) {
+    nbt_util::putTag(out, "ominous_config", *spawner.ominousConfigTag);
+  } else if (!(spawner.ominousConfig ==
+               TrialSpawnerConfig::defaults(/*ominous=*/true))) {
+    nbt_util::putTag(out, "ominous_config", spawner.ominousConfig.toTag());
+  }
+  if (spawner.targetCooldownLength !=
+      TrialSpawnerBlockEntity::kDefaultTargetCooldownLength) {
+    nbt_util::putTag(out, "target_cooldown_length",
+                     nbt::Tag::makeInt(spawner.targetCooldownLength));
+  }
+  if (spawner.requiredPlayerRange !=
+      TrialSpawnerBlockEntity::kDefaultPlayerScanRange) {
+    nbt_util::putTag(out, "required_player_range",
+                     nbt::Tag::makeInt(spawner.requiredPlayerRange));
+  }
+}
+
+void trialSpawnerLoad(BlockEntity &be, const nbt::Tag &in) {
+  auto &spawner = static_cast<TrialSpawnerBlockEntity &>(be);
+  spawner.registeredPlayers = decodeUuidList(in.get("registered_players"));
+  spawner.currentMobs = decodeUuidList(in.get("current_mobs"));
+  auto readLong = [&in](std::string_view key, std::int64_t fallback) {
+    const nbt::Tag *tag = in.get(std::string(key));
+    return tag && tag->isInteger() ? static_cast<std::int64_t>(tag->asNumber())
+                                   : fallback;
+  };
+  auto readInt = [&in](std::string_view key, int fallback) {
+    const nbt::Tag *tag = in.get(std::string(key));
+    return tag && tag->isInteger() ? static_cast<int>(tag->asNumber())
+                                   : fallback;
+  };
+  spawner.cooldownEndsAt = readLong("cooldown_ends_at", 0);
+  spawner.nextMobSpawnsAt = readLong("next_mob_spawns_at", 0);
+  spawner.totalMobsSpawned = std::max(0, readInt("total_mobs_spawned", 0));
+  spawner.spawnData.reset();
+  if (const nbt::Tag *data = in.get("spawn_data");
+      data && data->isCompound() && !data->asCompound().empty()) {
+    spawner.spawnData = *data;
+  }
+  spawner.ejectingLootTable.reset();
+  if (const nbt::Tag *table = in.get("ejecting_loot_table");
+      table && table->isString()) {
+    spawner.ejectingLootTable = std::string(table->asStringView());
+  }
+  spawner.normalConfigTag.reset();
+  spawner.ominousConfigTag.reset();
+  spawner.normalConfig = TrialSpawnerConfig::defaults(false);
+  spawner.ominousConfig = TrialSpawnerConfig::defaults(true);
+  if (const nbt::Tag *config = in.get("normal_config");
+      config && !config->isEnd()) {
+    spawner.normalConfigTag = *config;
+    spawner.normalConfig =
+        TrialSpawnerConfig::fromTag(*config, /*ominous=*/false);
+  }
+  if (const nbt::Tag *config = in.get("ominous_config");
+      config && !config->isEnd()) {
+    spawner.ominousConfigTag = *config;
+    spawner.ominousConfig =
+        TrialSpawnerConfig::fromTag(*config, /*ominous=*/true);
+  }
+  spawner.targetCooldownLength = readInt(
+      "target_cooldown_length",
+      TrialSpawnerBlockEntity::kDefaultTargetCooldownLength);
+  spawner.requiredPlayerRange = readInt(
+      "required_player_range",
+      TrialSpawnerBlockEntity::kDefaultPlayerScanRange);
+  spawner.ominous = false;
+}
+
+bool trialSpawnerBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  const auto &spawner = static_cast<const TrialSpawnerBlockEntity &>(be);
+  // `TrialSpawnerStateData.getUpdateTag(state)`：ACTIVE 时同步
+  // `next_mob_spawns_at`，有 nextSpawnData 时同步 `spawn_data`。
+  if (trialSpawnerStateOf(spawner.cachedState) ==
+      TrialSpawnerState::Active) {
+    nbt_util::putTag(out, "next_mob_spawns_at",
+                     nbt::Tag::makeLong(spawner.nextMobSpawnsAt));
+  }
+  if (spawner.spawnData && spawner.spawnData->isCompound() &&
+      !spawner.spawnData->asCompound().empty()) {
+    nbt_util::putTag(out, "spawn_data", *spawner.spawnData);
+  }
+  return true;
+}
+
 void spawnerLoad(BlockEntity &be, const nbt::Tag &in) {
   auto &spawner = static_cast<SpawnerBlockEntity &>(be);
   auto readShort = [&in](std::string_view key, std::int16_t fallback) {
@@ -1892,6 +2265,92 @@ std::string SpawnerBlockEntity::entityId() const {
 bool SpawnerBlockEntity::spawnPotentialsEmpty() const {
   return !spawnPotentials.has_value() || !spawnPotentials->isList() ||
          spawnPotentials->asList().empty();
+}
+
+// --- TrialSpawner 结构体成员 ------------------------------------------------
+std::string_view trialSpawnerStateName(TrialSpawnerState state) noexcept {
+  switch (state) {
+  case TrialSpawnerState::Inactive:
+    return "inactive";
+  case TrialSpawnerState::WaitingForPlayers:
+    return "waiting_for_players";
+  case TrialSpawnerState::Active:
+    return "active";
+  case TrialSpawnerState::WaitingForRewardEjection:
+    return "waiting_for_reward_ejection";
+  case TrialSpawnerState::EjectingReward:
+    return "ejecting_reward";
+  case TrialSpawnerState::Cooldown:
+    return "cooldown";
+  }
+  return "inactive";
+}
+
+TrialSpawnerState trialSpawnerStateFromName(std::string_view name) noexcept {
+  if (name == "waiting_for_players")
+    return TrialSpawnerState::WaitingForPlayers;
+  if (name == "active")
+    return TrialSpawnerState::Active;
+  if (name == "waiting_for_reward_ejection")
+    return TrialSpawnerState::WaitingForRewardEjection;
+  if (name == "ejecting_reward")
+    return TrialSpawnerState::EjectingReward;
+  if (name == "cooldown")
+    return TrialSpawnerState::Cooldown;
+  return TrialSpawnerState::Inactive;
+}
+
+TrialSpawnerState trialSpawnerStateOf(const BlockState &state) noexcept {
+  return trialSpawnerStateFromName(
+      state.getView("trial_spawner_state", "inactive"));
+}
+
+void TrialSpawnerBlockEntity::setEntityId(std::string_view id) {
+  if (!spawnData || !spawnData->isCompound())
+    spawnData = nbt::Tag::makeCompound();
+  nbt::Tag *entity = spawnData->get("entity");
+  if (!entity || !entity->isCompound()) {
+    spawnData->put("entity", nbt::Tag::makeCompound());
+    entity = spawnData->get("entity");
+  }
+  if (entity)
+    entity->put("id", nbt::Tag::makeString(std::string(id)));
+}
+
+std::string TrialSpawnerBlockEntity::entityId() const {
+  return storage_detail::entityIdOfSpawnDataTag(spawnData);
+}
+
+void TrialSpawnerBlockEntity::overrideEntityToSpawn(std::string_view id) {
+  // `TrialSpawner.overrideEntityToSpawn`：`data.reset()` +
+  // `config.overrideEntity(type)`（normal/ominous 两份配置都换掉）。
+  registeredPlayers.clear();
+  currentMobs.clear();
+  totalMobsSpawned = 0;
+  nextMobSpawnsAt = 0;
+  cooldownEndsAt = 0;
+  ejectingLootTable.reset();
+  spawnData = storage_detail::makeSpawnDataWithId(id);
+  nbt::Tag potentials = nbt::Tag::makeList(10);
+  {
+    nbt::Tag entry = nbt::Tag::makeCompound();
+    entry.put("weight", nbt::Tag::makeInt(1));
+    entry.put("data", *spawnData);
+    potentials.asList().push_back(std::move(entry));
+  }
+  normalConfig = TrialSpawnerConfig::defaults(false);
+  normalConfig.spawnPotentials = potentials;
+  ominousConfig = TrialSpawnerConfig::defaults(true);
+  ominousConfig.spawnPotentials = std::move(potentials);
+  normalConfigTag.reset();
+  ominousConfigTag.reset();
+}
+
+bool TrialSpawnerBlockEntity::hasMobToSpawn() const {
+  if (!entityId().empty())
+    return true;
+  const auto &potentials = activeConfig().spawnPotentials;
+  return potentials && potentials->isList() && !potentials->asList().empty();
 }
 
 bool EnchantingTableBlockEntity::hasCustomName() const {
@@ -2033,6 +2492,11 @@ std::shared_ptr<EndPortalBlockEntity> endPortalEntityAt(const World &world,
 
 std::shared_ptr<SpawnerBlockEntity> spawnerEntityAt(const World &world, Pos pos) {
   return world.getBlockEntity<SpawnerBlockEntity>(pos);
+}
+
+std::shared_ptr<TrialSpawnerBlockEntity>
+trialSpawnerEntityAt(const World &world, Pos pos) {
+  return world.getBlockEntity<TrialSpawnerBlockEntity>(pos);
 }
 
 std::shared_ptr<CreakingHeartBlockEntity>
@@ -2187,6 +2651,11 @@ std::shared_ptr<BlockEntity> createCreakingHeart(Pos pos,
 
 std::shared_ptr<BlockEntity> createConduit(Pos pos, const BlockState &state) {
   return createStorage<ConduitBlockEntity>(pos, state);
+}
+
+std::shared_ptr<BlockEntity> createTrialSpawner(Pos pos,
+                                                const BlockState &state) {
+  return createStorage<TrialSpawnerBlockEntity>(pos, state);
 }
 std::shared_ptr<BlockEntity> createEndPortal(Pos pos, const BlockState &state) {
   return createStorage<EndPortalBlockEntity>(pos, state);
@@ -2766,6 +3235,410 @@ bool spawnerTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
   // 这里直接按事件 1 重置，与服务端广播给客户端后的可见结果一致。
   spawner->spawnDelay = spawner->minSpawnDelay;
   return true;
+}
+
+// ===========================================================================
+// TrialSpawner 运行时（`TrialSpawner.java` + `TrialSpawnerState.java`）
+// ===========================================================================
+namespace {
+
+TrialSpawnerBlockEntity *asTrialSpawner(BlockEntity &be) {
+  return blockEntityCast<TrialSpawnerBlockEntity>(&be);
+}
+
+Entity *findEntityByUuid(World &world, const std::array<std::int32_t, 4> &uuid) {
+  for (const auto &entity : world.entities) {
+    if (entity && !entity->isRemoved() && entity->uuid == uuid)
+      return entity.get();
+  }
+  return nullptr;
+}
+
+ServerPlayer *playerByUuid(World &world,
+                           const std::array<std::int32_t, 4> &uuid) {
+  for (Entity *entity : world.players()) {
+    auto *player = dynamic_cast<ServerPlayer *>(entity);
+    if (player && player->uuid == uuid)
+      return player;
+  }
+  return nullptr;
+}
+
+bool trialPlayerInRange(const Entity *entity, const Vec3 &center,
+                        double range) {
+  const auto *player = dynamic_cast<const ServerPlayer *>(entity);
+  if (!player || !player->isAlive() || player->isRemoved())
+    return false;
+  if (player->creative || player->spectator)
+    return false;
+  return player->distanceToSqr(center) <= range * range;
+}
+
+void resetTrialSpawnerStatistics(TrialSpawnerBlockEntity &spawner) {
+  spawner.registeredPlayers.clear();
+  spawner.totalMobsSpawned = 0;
+  spawner.nextMobSpawnsAt = 0;
+  spawner.cooldownEndsAt = 0;
+}
+
+void applyTrialSpawnerState(World &world, Pos pos, BlockState &state,
+                            TrialSpawnerBlockEntity &spawner,
+                            TrialSpawnerState next) {
+  BlockState updated =
+      state.with(PropertyKind::TrialSpawnerState,
+                 static_cast<std::uint8_t>(next));
+  if (!(updated == state))
+    world.setBlock(pos, updated, 3);
+  state = updated;
+  spawner.cachedState = updated;
+  storageSetChanged(world, pos, BlockEntityType::TrialSpawner);
+}
+
+// `TrialSpawner.applyOminous` + `TrialSpawnerStateData.resetAfterBecomingOminous`。
+void applyTrialSpawnerOminous(World &world, Pos pos, BlockState &state,
+                              TrialSpawnerBlockEntity &spawner) {
+  if (spawner.ominous)
+    return;
+  BlockState updated = state.with(PropertyKind::Ominous, std::uint8_t{1});
+  if (!(updated == state))
+    world.setBlock(pos, updated, 3);
+  state = updated;
+  spawner.cachedState = updated;
+  world.levelEvent(LevelEvents::PARTICLES_TRIAL_SPAWNER_BECOME_OMINOUS, pos, 1);
+  spawner.ominous = true;
+  for (const auto &uuid : spawner.currentMobs) {
+    if (Entity *entity = findEntityByUuid(world, uuid))
+      entity->discard();
+  }
+  spawner.totalMobsSpawned = 0;
+  spawner.currentMobs.clear();
+  spawner.nextMobSpawnsAt =
+      world.gameTime() + spawner.ominousConfig.ticksBetweenSpawn;
+  spawner.cooldownEndsAt =
+      world.gameTime() + TrialSpawnerConfig::kTicksBetweenItemSpawners;
+  spawner.cachedState = state;
+  storageSetChanged(world, pos, BlockEntityType::TrialSpawner);
+}
+
+// `TrialSpawnerStateData.tryDetectPlayers`。
+// TODO: 原版 `PlayerDetector` 还会做视线 raycast；TuffMC 尚未建模该裁剪，
+// 当前只用 range + 游戏模式（生存/冒险，排除创造/旁观）筛选。
+void tryDetectTrialPlayers(World &world, Pos pos, BlockState &state,
+                           TrialSpawnerBlockEntity &spawner) {
+  if ((blockPosAsLong(pos) + world.gameTime()) % 20 != 0)
+    return;
+  const Vec3 center{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+  const double range = static_cast<double>(spawner.requiredPlayerRange);
+  std::vector<std::array<std::int32_t, 4>> detected;
+  for (Entity *entity : world.players()) {
+    if (trialPlayerInRange(entity, center, range))
+      detected.push_back(entity->uuid);
+  }
+
+  if (!spawner.ominous && !detected.empty()) {
+    ServerPlayer *trialOmenPlayer = nullptr;
+    ServerPlayer *badOmenPlayer = nullptr;
+    for (const auto &uuid : detected) {
+      ServerPlayer *player = playerByUuid(world, uuid);
+      if (!player)
+        continue;
+      if (player->hasEffect(MobEffectId::TrialOmen)) {
+        trialOmenPlayer = player;
+        break;
+      }
+      if (player->hasEffect(MobEffectId::BadOmen))
+        badOmenPlayer = player;
+    }
+    if (trialOmenPlayer || badOmenPlayer) {
+      if (!trialOmenPlayer && badOmenPlayer) {
+        // `transformBadOmenIntoTrialOmen`：duration = 18000 * (amp + 1)。
+        const MobEffectInstance *badOmen =
+            badOmenPlayer->getEffect(MobEffectId::BadOmen);
+        const int amplifier = badOmen ? badOmen->amplifier + 1 : 1;
+        badOmenPlayer->removeEffect(MobEffectId::BadOmen);
+        badOmenPlayer->addEffect(MobEffectInstance(
+            MobEffectId::TrialOmen,
+            TrialSpawnerBlockEntity::kTrialOmenPerBadOmenLevel * amplifier));
+      }
+      applyTrialSpawnerOminous(world, pos, state, spawner);
+    }
+  }
+
+  bool added = false;
+  for (const auto &uuid : detected) {
+    const bool known =
+        std::find(spawner.registeredPlayers.begin(),
+                  spawner.registeredPlayers.end(),
+                  uuid) != spawner.registeredPlayers.end();
+    if (!known) {
+      spawner.registeredPlayers.push_back(uuid);
+      added = true;
+    }
+  }
+  if (added) {
+    spawner.nextMobSpawnsAt =
+        std::max(world.gameTime() +
+                     TrialSpawnerBlockEntity::kDetectPlayerSpawnBuffer,
+                 spawner.nextMobSpawnsAt);
+    world.levelEvent(spawner.ominous
+                         ? LevelEvents::PARTICLES_TRIAL_SPAWNER_DETECT_PLAYER_OMINOUS
+                         : LevelEvents::PARTICLES_TRIAL_SPAWNER_DETECT_PLAYER,
+                     pos,
+                     static_cast<int>(spawner.registeredPlayers.size()));
+  }
+}
+
+std::optional<std::array<std::int32_t, 4>>
+spawnTrialSpawnerMob(World &world, Pos pos,
+                     TrialSpawnerBlockEntity &spawner) {
+  if (!world.rules.spawnerBlocksWork)
+    return std::nullopt;
+  const auto &config = spawner.activeConfig();
+  if (!spawner.spawnData && config.spawnPotentials) {
+    if (const nbt::Tag *picked =
+            pickWeightedData(world, *config.spawnPotentials)) {
+      spawner.spawnData = *picked;
+    }
+  }
+  if (!spawner.spawnData)
+    return std::nullopt;
+  const std::string entityId = spawner.entityId();
+  if (entityId.empty())
+    return std::nullopt;
+
+  const Vec3 spawnPos =
+      spawnDataPosition(*spawner.spawnData)
+          .value_or(Vec3{pos.x + (world.random.nextDouble() -
+                                  world.random.nextDouble()) *
+                                     config.spawnRange +
+                             0.5,
+                         pos.y + world.random.nextInt(3) - 1,
+                         pos.z + (world.random.nextDouble() -
+                                  world.random.nextDouble()) *
+                                     config.spawnRange +
+                             0.5});
+  // TODO: 原版 `TrialSpawner.spawnMob` 还校验 `noCollision`、视线、
+  // `SpawnPlacements.checkSpawnRules` 与 `custom_spawn_rules`；这些放置
+  // 校验尚未接入，当前仅按实体 ID + 位置生成。
+  auto entity = createEntityById(world, entityId, spawnPos);
+  if (!entity)
+    return std::nullopt;
+  entity->setPos(spawnPos);
+  entity->oldPosition = spawnPos;
+  entity->yaw = world.random.nextFloat() * 360.0f;
+  entity->pitch = 0.0f;
+  const Pos spawnBlockPos = entity->blockPosition();
+  if (!world.addEntity(entity))
+    return std::nullopt;
+  const int flame = spawner.ominous ? 1 : 0;
+  world.levelEvent(LevelEvents::PARTICLES_TRIAL_SPAWNER_SPAWN, pos, flame);
+  world.levelEvent(LevelEvents::PARTICLES_TRIAL_SPAWNER_SPAWN_MOB_AT,
+                   spawnBlockPos, flame);
+  world.gameEvent(GameEventId::EntityPlace, spawnBlockPos,
+                  GameEventContext::of(entity.get()));
+  return entity->uuid;
+}
+
+// 对应 `TrialSpawner.ejectReward`。若战利品表未载入（测试/精简数据世界），
+// 回退到试炼钥匙，保证 FSM 的「弹射奖励」阶段仍有可观测产物；这一回退在
+// 原版不存在，属于 TuffMC 在缺失 loot 数据时的确定性兜底。
+void ejectTrialSpawnerReward(World &world, Pos pos,
+                             TrialSpawnerBlockEntity &spawner,
+                             std::string_view lootTableId) {
+  std::vector<ItemStack> loot;
+  if (const LootTable *table = world.lootTables().find(lootTableId)) {
+    LootParams params;
+    params.world = &world;
+    params.origin = Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+    loot = table->getRandomItems(params);
+  }
+  if (loot.empty()) {
+    loot.push_back(itemStack(spawner.ominous ? "minecraft:ominous_trial_key"
+                                             : "minecraft:trial_key",
+                             1));
+  }
+  const Vec3 dropPos{pos.x + 0.5, pos.y + 1.1, pos.z + 0.5};
+  for (ItemStack &stack : loot) {
+    if (stack.empty())
+      continue;
+    auto itemEntity =
+        std::make_shared<ItemEntity>(world, dropPos, std::move(stack));
+    itemEntity->pickupDelay = 10;
+    world.addEntity(itemEntity);
+  }
+  world.levelEvent(LevelEvents::ANIMATION_TRIAL_SPAWNER_EJECT_ITEM, pos, 0);
+}
+
+std::optional<std::string>
+pickTrialSpawnerLootTable(World &world,
+                          const TrialSpawnerBlockEntity &spawner) {
+  const auto &entries = spawner.activeConfig().lootTablesToEject;
+  if (entries.empty())
+    return std::nullopt;
+  int totalWeight = 0;
+  for (const auto &entry : entries)
+    totalWeight += std::max(entry.weight, 0);
+  if (totalWeight <= 0)
+    return std::nullopt;
+  int roll = world.random.nextInt(totalWeight);
+  for (const auto &entry : entries) {
+    const int weight = std::max(entry.weight, 0);
+    if (roll < weight)
+      return entry.id;
+    roll -= weight;
+  }
+  return entries.front().id;
+}
+
+TrialSpawnerState tickTrialSpawnerState(World &world, Pos pos,
+                                        BlockState &state,
+                                        TrialSpawnerBlockEntity &spawner) {
+  const TrialSpawnerState current = trialSpawnerStateOf(state);
+  const bool spawnerBlocksWork = world.rules.spawnerBlocksWork;
+  switch (current) {
+  case TrialSpawnerState::Inactive:
+    // `INACTIVE`：有可生成生物（nextSpawnData 或 spawn_potentials）才进入
+    // `waiting_for_players`；否则保持未激活。
+    return spawner.hasMobToSpawn() ? TrialSpawnerState::WaitingForPlayers
+                                   : TrialSpawnerState::Inactive;
+  case TrialSpawnerState::WaitingForPlayers: {
+    if (!spawnerBlocksWork) {
+      resetTrialSpawnerStatistics(spawner);
+      return current;
+    }
+    if (!spawner.hasMobToSpawn())
+      return TrialSpawnerState::Inactive;
+    tryDetectTrialPlayers(world, pos, state, spawner);
+    return spawner.registeredPlayers.empty() ? current
+                                             : TrialSpawnerState::Active;
+  }
+  case TrialSpawnerState::Active: {
+    if (!spawnerBlocksWork) {
+      resetTrialSpawnerStatistics(spawner);
+      return TrialSpawnerState::WaitingForPlayers;
+    }
+    if (!spawner.hasMobToSpawn())
+      return TrialSpawnerState::Inactive;
+    tryDetectTrialPlayers(world, pos, state, spawner);
+    const int additionalPlayers =
+        std::max(0, static_cast<int>(spawner.registeredPlayers.size()) - 1);
+    const auto &config = spawner.activeConfig();
+    const int totalMobs = config.calculateTargetTotalMobs(additionalPlayers);
+    const int simultaneousMobs =
+        config.calculateTargetSimultaneousMobs(additionalPlayers);
+    if (spawner.totalMobsSpawned >= totalMobs &&
+        spawner.currentMobs.empty()) {
+      spawner.cooldownEndsAt =
+          world.gameTime() +
+          TrialSpawnerBlockEntity::kDelayBeforeEjectAfterKillingLastMob;
+      spawner.totalMobsSpawned = 0;
+      spawner.nextMobSpawnsAt = 0;
+      return TrialSpawnerState::WaitingForRewardEjection;
+    }
+    if (world.gameTime() >= spawner.nextMobSpawnsAt &&
+        static_cast<int>(spawner.currentMobs.size()) < simultaneousMobs &&
+        spawner.totalMobsSpawned < totalMobs) {
+      if (auto uuid = spawnTrialSpawnerMob(world, pos, spawner)) {
+        spawner.currentMobs.push_back(*uuid);
+        ++spawner.totalMobsSpawned;
+        spawner.nextMobSpawnsAt =
+            world.gameTime() + config.ticksBetweenSpawn;
+      }
+    }
+    return current;
+  }
+  case TrialSpawnerState::WaitingForRewardEjection:
+    if (world.gameTime() >= spawner.cooldownEndsAt) {
+      spawner.cooldownEndsAt = world.gameTime();
+      spawner.ejectingLootTable = pickTrialSpawnerLootTable(world, spawner);
+      return TrialSpawnerState::EjectingReward;
+    }
+    return current;
+  case TrialSpawnerState::EjectingReward: {
+    if (world.gameTime() < spawner.cooldownEndsAt)
+      return current;
+    if (spawner.registeredPlayers.empty()) {
+      spawner.ejectingLootTable.reset();
+      spawner.totalMobsSpawned = 0;
+      spawner.cooldownEndsAt =
+          world.gameTime() + spawner.targetCooldownLength;
+      return TrialSpawnerState::Cooldown;
+    }
+    if (!spawner.ejectingLootTable)
+      spawner.ejectingLootTable = pickTrialSpawnerLootTable(world, spawner);
+    if (spawner.ejectingLootTable)
+      ejectTrialSpawnerReward(world, pos, spawner,
+                              *spawner.ejectingLootTable);
+    spawner.registeredPlayers.erase(spawner.registeredPlayers.begin());
+    spawner.cooldownEndsAt =
+        world.gameTime() + TrialSpawnerBlockEntity::kTimeBetweenEachEjection;
+    return current;
+  }
+  case TrialSpawnerState::Cooldown:
+    if (world.gameTime() >= spawner.cooldownEndsAt) {
+      if (spawner.ominous) {
+        BlockState updated = state.with(PropertyKind::Ominous,
+                                        std::uint8_t{0});
+        if (!(updated == state))
+          world.setBlock(pos, updated, 3);
+        state = updated;
+        spawner.cachedState = updated;
+        spawner.ominous = false;
+      }
+      spawner.currentMobs.clear();
+      spawner.spawnData.reset();
+      resetTrialSpawnerStatistics(spawner);
+      return TrialSpawnerState::WaitingForPlayers;
+    }
+    return current;
+  }
+  return current;
+}
+
+} // namespace
+
+void trialSpawnerTickServer(World &world, Pos pos, const BlockState &state,
+                            BlockEntity &be) {
+  auto *spawner = asTrialSpawner(be);
+  if (!spawner)
+    return;
+  BlockState currentState = state;
+  spawner->ominous = currentState.getView("ominous", "false") == "true";
+
+  // `TrialSpawner.tickServer` 开头：丢弃已死亡/被移除/过远的生物记录。
+  bool untracked = false;
+  for (auto it = spawner->currentMobs.begin();
+       it != spawner->currentMobs.end();) {
+    Entity *entity = findEntityByUuid(world, *it);
+    bool tooFar = false;
+    if (entity) {
+      const Pos entityPos = entity->blockPosition();
+      const double dx = static_cast<double>(entityPos.x - pos.x);
+      const double dy = static_cast<double>(entityPos.y - pos.y);
+      const double dz = static_cast<double>(entityPos.z - pos.z);
+      tooFar = dx * dx + dy * dy + dz * dz >
+               TrialSpawnerBlockEntity::kMaxMobTrackingDistance *
+                   TrialSpawnerBlockEntity::kMaxMobTrackingDistance;
+    }
+    const bool drop = entity == nullptr || !entity->isAlive() ||
+                      entity->isRemoved() || tooFar;
+    if (drop) {
+      it = spawner->currentMobs.erase(it);
+      untracked = true;
+    } else {
+      ++it;
+    }
+  }
+  if (untracked) {
+    spawner->nextMobSpawnsAt =
+        world.gameTime() + spawner->activeConfig().ticksBetweenSpawn;
+  }
+
+  const TrialSpawnerState current = trialSpawnerStateOf(currentState);
+  const TrialSpawnerState next =
+      tickTrialSpawnerState(world, pos, currentState, *spawner);
+  if (next != current)
+    applyTrialSpawnerState(world, pos, currentState, *spawner, next);
 }
 
 // ===========================================================================
@@ -4634,6 +5507,40 @@ bool spawnerUseItemOn(World &world, Pos pos, const BlockState &state,
   return true;
 }
 
+// `TrialSpawnerBlockEntity` 的刷怪蛋交互（`SpawnEggItem.useOn` 的
+// `instanceof Spawner` 分支 + `TrialSpawner.overrideEntityToSpawn`）。
+bool trialSpawnerUseItemOn(World &world, Pos pos, const BlockState &state,
+                           const BlockUseContext &ctx) {
+  auto spawner = trialSpawnerEntityAt(world, pos);
+  if (!spawner)
+    return false;
+  const ItemStack *held = heldOf(ctx);
+  if (!held || !held->item())
+    return false;
+  const std::string_view typeId = held->item()->spawnEntityType();
+  if (typeId.empty())
+    return false;
+  // `SpawnEggItem.useOn`：`!serverLevel.isSpawnerBlockEnabled()` 时 FAIL。
+  if (!world.rules.spawnerBlocksWork)
+    return false;
+  spawner->overrideEntityToSpawn(typeId);
+  // `overrideEntityToSpawn` 把状态置为 INACTIVE；下一次 tick 的 INACTIVE 分支
+  // 会因 nextSpawnData 非空转到 WAITING_FOR_PLAYERS。这里直接落到目标状态，
+  // 与「刷怪蛋后一 tick 的稳定态」一致。
+  BlockState updated =
+      state.with(PropertyKind::TrialSpawnerState,
+                 static_cast<std::uint8_t>(
+                     TrialSpawnerState::WaitingForPlayers));
+  world.setBlock(pos, updated, 3);
+  spawner->cachedState = updated;
+  storageSetChanged(world, pos, BlockEntityType::TrialSpawner);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(ctx.sourceEntity));
+  if (!ctx.creative && ctx.consumeHeldItem)
+    *ctx.consumeHeldItem = true;
+  return true;
+}
+
 // `BrushableBlock`：刷子交互与重置/下落计划刻
 // -------------------------------------------------------------------------
 bool brushableUseItemOn(World &world, Pos pos, const BlockState &,
@@ -4759,6 +5666,9 @@ void bindStorageBlockInteractions(Block &block) {
     break;
   case BlockEntityType::MobSpawner:
     i.useItemOn = &spawnerUseItemOn;
+    break;
+  case BlockEntityType::TrialSpawner:
+    i.useItemOn = &trialSpawnerUseItemOn;
     break;
   case BlockEntityType::BrushableBlock:
     i.useItemOn = &brushableUseItemOn;
