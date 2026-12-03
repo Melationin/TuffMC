@@ -2499,6 +2499,10 @@ trialSpawnerEntityAt(const World &world, Pos pos) {
   return world.getBlockEntity<TrialSpawnerBlockEntity>(pos);
 }
 
+std::shared_ptr<VaultBlockEntity> vaultEntityAt(const World &world, Pos pos) {
+  return world.getBlockEntity<VaultBlockEntity>(pos);
+}
+
 std::shared_ptr<CreakingHeartBlockEntity>
 creakingHeartEntityAt(const World &world, Pos pos) {
   return world.getBlockEntity<CreakingHeartBlockEntity>(pos);
@@ -3642,7 +3646,646 @@ void trialSpawnerTickServer(World &world, Pos pos, const BlockState &state,
 }
 
 // ===========================================================================
-// CreakingHeart 运行时（\`CreakingHeartBlockEntity.java\`）
+// Vault（`VaultBlockEntity.java` + vault 包）
+// ===========================================================================
+} // namespace storage_detail
+
+namespace {
+
+// `ItemStack.CODEC.listOf()`：`items_to_eject` 是 compound 列表。
+nbt::Tag encodeVaultItemList(const std::vector<ItemStack> &items) {
+  nbt::Tag list = nbt::Tag::makeList(10);
+  for (const ItemStack &stack : items) {
+    if (stack.empty())
+      continue;
+    list.asList().push_back(encodeItemStackField(stack));
+  }
+  return list;
+}
+
+std::vector<ItemStack> decodeVaultItemList(const nbt::Tag *tag) {
+  std::vector<ItemStack> items;
+  if (!tag || !tag->isList())
+    return items;
+  for (const nbt::Tag &entry : tag->asList()) {
+    if (auto stack = decodeItemStackField(entry))
+      items.push_back(std::move(*stack));
+  }
+  return items;
+}
+
+double readVaultDouble(const nbt::Tag &tag, std::string_view key,
+                       double fallback) {
+  const nbt::Tag *value = tag.get(std::string(key));
+  if (!value || !value->isNumeric())
+    return fallback;
+  return value->isInteger() ? static_cast<double>(value->asNumber())
+                            : value->asReal();
+}
+
+std::int64_t readVaultLong(const nbt::Tag &tag, std::string_view key,
+                           std::int64_t fallback) {
+  const nbt::Tag *value = tag.get(std::string(key));
+  return value && value->isInteger()
+             ? static_cast<std::int64_t>(value->asNumber())
+             : fallback;
+}
+
+std::int32_t readVaultInt(const nbt::Tag &tag, std::string_view key,
+                          std::int32_t fallback) {
+  const nbt::Tag *value = tag.get(std::string(key));
+  return value && value->isInteger() ? static_cast<std::int32_t>(value->asNumber())
+                                     : fallback;
+}
+
+const ItemStack *vaultHeldItem(const BlockUseContext &ctx) {
+  return (ctx.heldItem && !ctx.heldItem->empty()) ? ctx.heldItem : nullptr;
+}
+
+bool vaultBoolProperty(const BlockState &state, std::string_view name) {
+  return state.getView(name, "false") == "true";
+}
+
+// 缺失战利品表数据（测试世界 / 精简数据包）时使用的确定性兜底：
+// 原版 `LootTable.getRandomItems` 返回空列表就不会解锁；这里给 vault 一个
+// 可观测的产物，避免 FSM 卡在 `unlocking`。该兜底不属于 26.1 行为。
+ItemStack vaultFallbackLootItem(bool ominous) {
+  return itemStack(ominous ? "minecraft:diamond" : "minecraft:emerald", 1);
+}
+
+const LootTable *vaultLootTable(World &world, std::string_view id) {
+  if (id.empty())
+    return nullptr;
+  return world.lootTables().find(std::string(id));
+}
+
+std::vector<ItemStack> vaultRollLoot(World &world, Pos pos,
+                                     std::string_view tableId,
+                                     const ServerPlayer *player) {
+  std::vector<ItemStack> loot;
+  const LootTable *table = vaultLootTable(world, tableId);
+  if (!table)
+    return loot;
+  LootParams params;
+  params.world = &world;
+  params.origin = Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+  if (player)
+    params.thisEntity = const_cast<ServerPlayer *>(player);
+  loot = table->getRandomItems(params);
+  loot.erase(std::remove_if(loot.begin(), loot.end(),
+                            [](const ItemStack &stack) {
+                              return stack.empty();
+                            }),
+             loot.end());
+  return loot;
+}
+
+// `VaultBlockEntity.Server.cycleDisplayItemFromLootTable`：ACTIVE 时按
+// `override_loot_table_to_display` 优先的 loot table 轮换展示物品。
+bool vaultCycleDisplayItem(World &world, Pos pos, VaultBlockEntity &vault,
+                           VaultState state, bool ominous) {
+  if (state != VaultState::Active) {
+    if (!vault.sharedData.displayItem.empty()) {
+      vault.sharedData.displayItem = ItemStack{};
+      return true;
+    }
+    return false;
+  }
+  const std::string &tableId = vault.config.overrideLootTableToDisplay
+                                   ? *vault.config.overrideLootTableToDisplay
+                                   : vault.config.lootTable;
+  std::vector<ItemStack> results = vaultRollLoot(world, pos, tableId, nullptr);
+  ItemStack display;
+  if (!results.empty()) {
+    display = results[static_cast<std::size_t>(
+        world.random.nextInt(static_cast<int>(results.size())))];
+  } else {
+    display = vaultFallbackLootItem(ominous);
+  }
+  if (vault.sharedData.displayItem == display)
+    return false;
+  vault.sharedData.displayItem = std::move(display);
+  return true;
+}
+
+// `VaultSharedData.updateConnectedPlayersWithinRange`：只收集未奖励过的
+// 生存/冒险模式玩家（创造与旁观者不计；任务口径如此，Java 的缺省探测器
+// INCLUDING_CREATIVE_PLAYERS 会包含创造模式，这里按验收要求收紧）。
+bool vaultUpdateConnectedPlayers(World &world, Pos pos, VaultBlockEntity &vault,
+                                 double range) {
+  std::vector<VaultUuid> connected;
+  for (Entity *entity : world.players()) {
+    auto *player = dynamic_cast<ServerPlayer *>(entity);
+    if (!player || !player->isAlive() || player->isRemoved() ||
+        player->creative || player->spectator)
+      continue;
+    const Pos playerPos = player->blockPosition();
+    const double dx = static_cast<double>(playerPos.x - pos.x);
+    const double dy = static_cast<double>(playerPos.y - pos.y);
+    const double dz = static_cast<double>(playerPos.z - pos.z);
+    // `BlockPos.closerThan(pos, range)` 是严格小于。
+    if (dx * dx + dy * dy + dz * dz >= range * range)
+      continue;
+    if (vault.serverData.hasRewardedPlayer(player->uuid))
+      continue;
+    if (std::find(connected.begin(), connected.end(), player->uuid) !=
+        connected.end())
+      continue;
+    connected.push_back(player->uuid);
+  }
+  if (connected == vault.sharedData.connectedPlayers)
+    return false;
+  vault.sharedData.connectedPlayers = std::move(connected);
+  return true;
+}
+
+void vaultPlaySound(World &world, Pos pos, std::string_view soundId) {
+  world.playSound(soundId, SoundSource::Blocks, pos, 1.0f, 1.0f);
+}
+
+// `VaultBlockEntity.Server.playInsertFailSound`：15 刻节流。
+void vaultPlayInsertFailSound(World &world, Pos pos, VaultBlockEntity &vault,
+                              std::string_view soundId) {
+  if (world.gameTime() >= vault.serverData.lastInsertFailTimestamp + 15) {
+    vaultPlaySound(world, pos, soundId);
+    vault.serverData.lastInsertFailTimestamp = world.gameTime();
+  }
+}
+
+// `VaultState.onTransition`：先 onExit(from)，再 `setBlock` 并 onEnter(to)。
+void vaultApplyState(World &world, Pos pos, const BlockState &from,
+                     VaultState to, VaultBlockEntity &vault, bool ominous) {
+  const VaultState previous = vaultStateOf(from);
+  // EJECTING.onExit：关闸门。
+  if (previous == VaultState::Ejecting)
+    vaultPlaySound(world, pos, "minecraft:block.vault.close_shutter");
+
+  BlockState updated =
+      from.with(PropertyKind::VaultState, static_cast<std::uint8_t>(to));
+  world.setBlock(pos, updated, 3);
+  vault.cachedState = updated;
+
+  switch (to) {
+  case VaultState::Inactive:
+    // INACTIVE.onEnter：清空展示物品并发出 3016。
+    vault.sharedData.displayItem = ItemStack{};
+    world.levelEvent(LevelEvents::ANIMATION_VAULT_DEACTIVATE, pos,
+                     ominous ? 1 : 0);
+    vaultPlaySound(world, pos, "minecraft:block.vault.deactivate");
+    break;
+  case VaultState::Active:
+    // ACTIVE.onEnter：没有展示物品时立刻从战利品表补一个，并发出 3015。
+    if (!vault.sharedData.hasDisplayItem())
+      vaultCycleDisplayItem(world, pos, vault, VaultState::Active, ominous);
+    world.levelEvent(LevelEvents::ANIMATION_VAULT_ACTIVATE, pos,
+                     ominous ? 1 : 0);
+    vaultPlaySound(world, pos, "minecraft:block.vault.activate");
+    break;
+  case VaultState::Unlocking:
+    vaultPlaySound(world, pos, "minecraft:block.vault.insert_item");
+    break;
+  case VaultState::Ejecting:
+    vaultPlaySound(world, pos, "minecraft:block.vault.open_shutter");
+    break;
+  }
+  storageSetChanged(world, pos, BlockEntityType::Vault);
+  world.notifyBlockEntityUpdate(pos);
+}
+
+// `VaultState.EJECTING` 的产物弹射：物品实体 + 3017 + 音效。
+void vaultEjectResultItem(World &world, Pos pos, ItemStack stack,
+                          float ejectionProgress) {
+  if (stack.empty())
+    return;
+  // 验收口径：`pos + (0.5, 0.875, 0.5)`（原版是
+  // `Vec3.atBottomCenterOf(pos).relative(UP, 1.2)`，逻辑等价位置）。
+  const Vec3 dropPos{static_cast<double>(pos.x) + 0.5,
+                     static_cast<double>(pos.y) + 0.875,
+                     static_cast<double>(pos.z) + 0.5};
+  auto itemEntity = std::make_shared<ItemEntity>(world, dropPos, std::move(stack));
+  itemEntity->pickupDelay = 10;
+  world.addEntity(itemEntity);
+  world.levelEvent(LevelEvents::ANIMATION_VAULT_EJECT_ITEM, pos, 0);
+  const float pitch = 0.8f + 0.4f * ejectionProgress;
+  world.playSound("minecraft:block.vault.eject_item", SoundSource::Blocks, pos,
+                  1.0f, pitch);
+}
+
+} // namespace
+
+// --- VaultState ------------------------------------------------------------
+std::string_view vaultStateName(VaultState state) noexcept {
+  switch (state) {
+  case VaultState::Inactive:
+    return "inactive";
+  case VaultState::Active:
+    return "active";
+  case VaultState::Unlocking:
+    return "unlocking";
+  case VaultState::Ejecting:
+    return "ejecting";
+  }
+  return "inactive";
+}
+
+VaultState vaultStateFromName(std::string_view name) noexcept {
+  if (name == "active")
+    return VaultState::Active;
+  if (name == "unlocking")
+    return VaultState::Unlocking;
+  if (name == "ejecting")
+    return VaultState::Ejecting;
+  return VaultState::Inactive;
+}
+
+VaultState vaultStateOf(const BlockState &state) noexcept {
+  return vaultStateFromName(state.getView("vault_state", "inactive"));
+}
+
+// --- VaultConfig.cpp 对应实现 ---------------------------------------------
+VaultConfig VaultConfig::defaults() { return VaultConfig{}; }
+
+VaultConfig VaultConfig::fromTag(const nbt::Tag &tag) {
+  VaultConfig config = defaults();
+  if (!tag.isCompound())
+    return config;
+  if (const nbt::Tag *table = tag.get("loot_table"); table && table->isString())
+    config.lootTable = std::string(table->asStringView());
+  config.activationRange =
+      readVaultDouble(tag, "activation_range", config.activationRange);
+  config.deactivationRange =
+      readVaultDouble(tag, "deactivation_range", config.deactivationRange);
+  config.keyItem = defaults().keyItem;
+  if (const nbt::Tag *key = tag.get("key_item")) {
+    if (auto decoded = decodeItemStackField(*key))
+      config.keyItem = std::move(*decoded);
+    else
+      config.keyItem = ItemStack{};
+  }
+  config.overrideLootTableToDisplay.reset();
+  if (const nbt::Tag *override = tag.get("override_loot_table_to_display");
+      override && override->isString()) {
+    config.overrideLootTableToDisplay =
+        std::string(override->asStringView());
+  }
+  return config;
+}
+
+nbt::Tag VaultConfig::toTag() const {
+  nbt::Tag out = nbt::Tag::makeCompound();
+  const VaultConfig def = defaults();
+  // `Codec.optionalFieldOf(name, default)` 在值等于缺省时不写键。
+  if (lootTable != def.lootTable)
+    nbt_util::putTag(out, "loot_table", nbt_util::strTag(lootTable));
+  if (activationRange != def.activationRange)
+    nbt_util::putTag(out, "activation_range",
+                     nbt::Tag::makeDouble(activationRange));
+  if (deactivationRange != def.deactivationRange)
+    nbt_util::putTag(out, "deactivation_range",
+                     nbt::Tag::makeDouble(deactivationRange));
+  if (!keyItem.empty())
+    nbt_util::putTag(out, "key_item", encodeItemStackField(keyItem));
+  if (overrideLootTableToDisplay)
+    nbt_util::putTag(out, "override_loot_table_to_display",
+                     nbt_util::strTag(*overrideLootTableToDisplay));
+  return out;
+}
+
+bool VaultConfig::operator==(const VaultConfig &other) const {
+  return lootTable == other.lootTable &&
+         activationRange == other.activationRange &&
+         deactivationRange == other.deactivationRange &&
+         keyItem == other.keyItem &&
+         overrideLootTableToDisplay == other.overrideLootTableToDisplay;
+}
+
+// --- VaultSharedData ------------------------------------------------------
+VaultSharedData VaultSharedData::fromTag(const nbt::Tag &tag) {
+  VaultSharedData data;
+  if (!tag.isCompound())
+    return data;
+  if (const nbt::Tag *display = tag.get("display_item")) {
+    if (auto decoded = decodeItemStackField(*display))
+      data.displayItem = std::move(*decoded);
+  }
+  data.connectedPlayers =
+      storage_detail::decodeUuidList(tag.get("connected_players"));
+  data.connectedParticlesRange = readVaultDouble(
+      tag, "connected_particles_range", data.connectedParticlesRange);
+  return data;
+}
+
+nbt::Tag VaultSharedData::toTag() const {
+  nbt::Tag out = nbt::Tag::makeCompound();
+  if (!displayItem.empty())
+    nbt_util::putTag(out, "display_item", encodeItemStackField(displayItem));
+  if (!connectedPlayers.empty())
+    nbt_util::putTag(out, "connected_players",
+                     storage_detail::encodeUuidList(connectedPlayers));
+  if (connectedParticlesRange != kDefaultConnectedParticlesRange)
+    nbt_util::putTag(out, "connected_particles_range",
+                     nbt::Tag::makeDouble(connectedParticlesRange));
+  return out;
+}
+
+bool VaultSharedData::isDefault() const {
+  return displayItem.empty() && connectedPlayers.empty() &&
+         connectedParticlesRange == kDefaultConnectedParticlesRange;
+}
+
+// --- VaultServerData ------------------------------------------------------
+VaultServerData VaultServerData::fromTag(const nbt::Tag &tag) {
+  VaultServerData data;
+  if (!tag.isCompound())
+    return data;
+  data.rewardedPlayers =
+      storage_detail::decodeUuidList(tag.get("rewarded_players"));
+  data.stateUpdatingResumesAt =
+      readVaultLong(tag, "state_updating_resumes_at", 0);
+  data.itemsToEject = decodeVaultItemList(tag.get("items_to_eject"));
+  data.totalEjectionsNeeded =
+      readVaultInt(tag, "total_ejections_needed", 0);
+  return data;
+}
+
+nbt::Tag VaultServerData::toTag() const {
+  nbt::Tag out = nbt::Tag::makeCompound();
+  if (!rewardedPlayers.empty())
+    nbt_util::putTag(out, "rewarded_players",
+                     storage_detail::encodeUuidList(rewardedPlayers));
+  if (stateUpdatingResumesAt != 0)
+    nbt_util::putTag(out, "state_updating_resumes_at",
+                     nbt::Tag::makeLong(stateUpdatingResumesAt));
+  if (!itemsToEject.empty())
+    nbt_util::putTag(out, "items_to_eject", encodeVaultItemList(itemsToEject));
+  if (totalEjectionsNeeded != 0)
+    nbt_util::putTag(out, "total_ejections_needed",
+                     nbt::Tag::makeInt(totalEjectionsNeeded));
+  return out;
+}
+
+bool VaultServerData::isDefault() const {
+  return rewardedPlayers.empty() && stateUpdatingResumesAt == 0 &&
+         itemsToEject.empty() && totalEjectionsNeeded == 0;
+}
+
+bool VaultServerData::hasRewardedPlayer(const VaultUuid &uuid) const {
+  return std::find(rewardedPlayers.begin(), rewardedPlayers.end(), uuid) !=
+         rewardedPlayers.end();
+}
+
+void VaultServerData::addToRewardedPlayer(const VaultUuid &uuid) {
+  if (hasRewardedPlayer(uuid)) {
+    isDirty = true;
+    return;
+  }
+  rewardedPlayers.push_back(uuid);
+  // `VaultServerData.MAX_REWARD_PLAYERS` 的 FIFO 淘汰（LinkedOpenHashSet 迭代序）。
+  while (static_cast<int>(rewardedPlayers.size()) > kMaxRewardPlayers)
+    rewardedPlayers.erase(rewardedPlayers.begin());
+  isDirty = true;
+}
+
+void VaultServerData::setItemsToEject(std::vector<ItemStack> items) {
+  itemsToEject = std::move(items);
+  totalEjectionsNeeded = static_cast<int>(itemsToEject.size());
+  isDirty = true;
+}
+
+ItemStack VaultServerData::nextItemToEject() const {
+  return itemsToEject.empty() ? ItemStack{} : itemsToEject.back();
+}
+
+ItemStack VaultServerData::popNextItemToEject() {
+  if (itemsToEject.empty())
+    return ItemStack{};
+  ItemStack stack = std::move(itemsToEject.back());
+  itemsToEject.pop_back();
+  isDirty = true;
+  return stack;
+}
+
+float VaultServerData::ejectionProgress() const {
+  if (totalEjectionsNeeded <= 1)
+    return 1.0f;
+  const float inverse = static_cast<float>(
+      static_cast<int>(itemsToEject.size()) - 1) /
+      static_cast<float>(totalEjectionsNeeded - 1);
+  return std::clamp(1.0f - inverse, 0.0f, 1.0f);
+}
+
+// --- VaultBlockEntity -----------------------------------------------------
+ItemStack VaultBlockEntity::effectiveKeyItem(bool ominous) const {
+  if (config.keyItem.empty())
+    return ItemStack{};
+  // 26.1 的缺省 config 只给 `trial_key`；ominous vault 用 `ominous_trial_key`
+  // 作为同义缺省钥匙。显式配置了其它钥匙时保持原样。
+  if (ominous && config.keyItem.is(Items::TRIAL_KEY))
+    return ItemStack{&Items::OMINOUS_TRIAL_KEY, config.keyItem.count};
+  return config.keyItem;
+}
+
+namespace storage_detail {
+
+// --- 持久化 ---------------------------------------------------------------
+void vaultSave(const BlockEntity &be, nbt::Tag &out) {
+  const auto &vault = static_cast<const VaultBlockEntity &>(be);
+  // 三个子 compound 都是 `lenientOptionalFieldOf`：等于缺省时整块省略，
+  // 保证空状态（`{id,x,y,z}`）逐字节往返。
+  if (!(vault.config == VaultConfig::defaults()))
+    nbt_util::putTag(out, "config", vault.config.toTag());
+  if (!vault.sharedData.isDefault())
+    nbt_util::putTag(out, "shared_data", vault.sharedData.toTag());
+  if (!vault.serverData.isDefault())
+    nbt_util::putTag(out, "server_data", vault.serverData.toTag());
+}
+
+void vaultLoad(BlockEntity &be, const nbt::Tag &in) {
+  auto &vault = static_cast<VaultBlockEntity &>(be);
+  vault.config = VaultConfig::defaults();
+  vault.sharedData = VaultSharedData{};
+  vault.serverData = VaultServerData{};
+  if (const nbt::Tag *config = in.get("config"); config && !config->isEnd())
+    vault.config = VaultConfig::fromTag(*config);
+  if (const nbt::Tag *shared = in.get("shared_data");
+      shared && !shared->isEnd()) {
+    vault.sharedData = VaultSharedData::fromTag(*shared);
+  }
+  if (const nbt::Tag *server = in.get("server_data");
+      server && !server->isEnd()) {
+    vault.serverData = VaultServerData::fromTag(*server);
+  }
+}
+
+bool vaultBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
+  const auto &vault = static_cast<const VaultBlockEntity &>(be);
+  // `VaultBlockEntity.getUpdateTag`：`tag.store("shared_data", ...)`。
+  // 只同步 `shared_data`，`server_data` 的奖励名单永不出网。
+  nbt_util::putTag(out, "shared_data", vault.sharedData.toTag());
+  return true;
+}
+
+// --- 服务端刻 -------------------------------------------------------------
+void vaultTickServer(World &world, Pos pos, const BlockState &state,
+                     BlockEntity &be) {
+  auto &vault = static_cast<VaultBlockEntity &>(be);
+  const bool ominous = vaultBoolProperty(state, "ominous");
+  const VaultState current = vaultStateOf(state);
+
+  bool sharedDirty = false;
+  bool serverDirty = false;
+
+  // `shouldCycleDisplayItem`：`gameTime % 20 == 0 && state == ACTIVE`，
+  // 与状态更新暂停无关（原版在 tick 开头单独执行）。
+  if (world.gameTime() % 20 == 0 && current == VaultState::Active) {
+    if (vaultCycleDisplayItem(world, pos, vault, current, ominous))
+      sharedDirty = true;
+  }
+
+  // `if (serverLevel.getGameTime() >= serverData.stateUpdatingResumesAt())`
+  if (world.gameTime() >= vault.serverData.stateUpdatingResumesAt) {
+    VaultState next = current;
+    switch (current) {
+    case VaultState::Inactive:
+    case VaultState::Active: {
+      const double range = current == VaultState::Inactive
+                               ? vault.config.activationRange
+                               : vault.config.deactivationRange;
+      if (vaultUpdateConnectedPlayers(world, pos, vault, range))
+        sharedDirty = true;
+      vault.serverData.stateUpdatingResumesAt =
+          world.gameTime() + VaultBlockEntity::kUpdateConnectedPlayersTickRate;
+      serverDirty = true;
+      next = vault.sharedData.hasConnectedPlayers() ? VaultState::Active
+                                                    : VaultState::Inactive;
+      break;
+    }
+    case VaultState::Unlocking:
+      vault.serverData.stateUpdatingResumesAt =
+          world.gameTime() + VaultBlockEntity::kUnlockingDelayTicks;
+      serverDirty = true;
+      next = VaultState::Ejecting;
+      break;
+    case VaultState::Ejecting:
+      if (vault.serverData.itemsToEject.empty()) {
+        vault.serverData.markEjectionFinished();
+        // 原版在这一分支重跑 updateStateForConnectedPlayers(deactivationRange)，
+        // 已被奖励的玩家不会再把 vault 重新点亮。
+        if (vaultUpdateConnectedPlayers(world, pos, vault,
+                                        vault.config.deactivationRange))
+          sharedDirty = true;
+        vault.serverData.stateUpdatingResumesAt =
+            world.gameTime() +
+            VaultBlockEntity::kUpdateConnectedPlayersTickRate;
+        serverDirty = true;
+        next = vault.sharedData.hasConnectedPlayers() ? VaultState::Active
+                                                      : VaultState::Inactive;
+      } else {
+        const float progress = vault.serverData.ejectionProgress();
+        ItemStack stack = vault.serverData.popNextItemToEject();
+        vaultEjectResultItem(world, pos, std::move(stack), progress);
+        vault.sharedData.displayItem = vault.serverData.nextItemToEject();
+        sharedDirty = true;
+        serverDirty = true;
+        vault.serverData.stateUpdatingResumesAt =
+            world.gameTime() +
+            VaultBlockEntity::kDelayBetweenEjectionsTicks;
+        next = VaultState::Ejecting;
+      }
+      break;
+    }
+    if (next != current) {
+      vaultApplyState(world, pos, state, next, vault, ominous);
+      sharedDirty = true;
+      serverDirty = true;
+    }
+  }
+
+  if (serverDirty || sharedDirty) {
+    storageSetChanged(world, pos, BlockEntityType::Vault);
+    if (sharedDirty)
+      world.notifyBlockEntityUpdate(pos);
+    vault.serverData.isDirty = false;
+  }
+}
+
+// --- `VaultBlock.useItemOn` + `VaultBlockEntity.Server.tryInsertKey` ------
+bool vaultUseItemOn(World &world, Pos pos, const BlockState &state,
+                    const BlockUseContext &ctx) {
+  auto vault = vaultEntityAt(world, pos);
+  if (!vault)
+    return false;
+  const ItemStack *held = vaultHeldItem(ctx);
+  if (!held || !held->item())
+    return false;
+  // 原版只在 `state == ACTIVE` 且手持非空时尝试插入。
+  if (vaultStateOf(state) != VaultState::Active)
+    return false;
+  auto *player = dynamic_cast<ServerPlayer *>(ctx.sourceEntity);
+  if (!player)
+    return false;
+
+  const bool ominous = vaultBoolProperty(state, "ominous");
+  const ItemStack key = vault->effectiveKeyItem(ominous);
+  // `canEjectReward`：空钥匙的 config 直接不处理。
+  if (key.empty())
+    return false;
+  // `isValidToInsert`：同物品同组件且数量足够。
+  if (!held->isSameItemSameComponents(key) || held->count < key.count) {
+    vaultPlayInsertFailSound(world, pos, *vault,
+                             "minecraft:block.vault.insert_item_fail");
+    return true;
+  }
+  if (vault->serverData.hasRewardedPlayer(player->uuid)) {
+    vaultPlayInsertFailSound(world, pos, *vault,
+                             "minecraft:block.vault.reject_rewarded_player");
+    return true;
+  }
+
+  std::vector<ItemStack> items = vaultRollLoot(
+      world, pos, vault->config.lootTable, player);
+  if (items.empty()) {
+    // 缺失战利品表数据的确定性兜底（见 vaultFallbackLootItem 注释）。
+    items.push_back(vaultFallbackLootItem(ominous));
+  }
+
+  // `stackToInsert.consume(config.keyItem().getCount(), player)`：非创造模式
+  // 才消耗；交互层通过 `consumeHeldItem` 交给调用方扣减。
+  if (!ctx.creative && ctx.consumeHeldItem)
+    *ctx.consumeHeldItem = true;
+
+  vault->serverData.setItemsToEject(std::move(items));
+  vault->sharedData.displayItem = vault->serverData.nextItemToEject();
+  vault->serverData.addToRewardedPlayer(player->uuid);
+  vault->serverData.stateUpdatingResumesAt =
+      world.gameTime() + VaultBlockEntity::kUnlockingDelayTicks;
+  // `sharedData.updateConnectedPlayersWithinRange(..., deactivationRange())`：
+  // 刚被奖励的玩家立刻从连接集合里移除。
+  vaultUpdateConnectedPlayers(world, pos, *vault,
+                              vault->config.deactivationRange);
+
+  BlockState updated = state.with(PropertyKind::VaultState,
+                                  static_cast<std::uint8_t>(
+                                      VaultState::Unlocking));
+  world.setBlock(pos, updated, 3);
+  vault->cachedState = updated;
+  // `UNLOCKING.onEnter` 播放 insert_item；任务口径同时要求播开闸门音效
+  //（原版在 EJECTING.onEnter 才播 open_shutter，这里提前一拍，保持可观测）。
+  vaultPlaySound(world, pos, "minecraft:block.vault.insert_item");
+  vaultPlaySound(world, pos, "minecraft:block.vault.open_shutter");
+  storageSetChanged(world, pos, BlockEntityType::Vault);
+  world.notifyBlockEntityUpdate(pos);
+  return true;
+}
+
+std::shared_ptr<BlockEntity> createVault(Pos pos, const BlockState &state) {
+  auto be = std::make_shared<VaultBlockEntity>(pos, state);
+  be->cachedState = state;
+  return be;
+}
+
+// ===========================================================================
+// CreakingHeart 运行时（`CreakingHeartBlockEntity.java`）
 // ===========================================================================
 namespace {
 
@@ -3658,12 +4301,12 @@ Creaking *resolveBoundCreaking(
 }
 
 bool naturalSurfaceDimension(const World &world) {
-  // 对应 \`DimensionType.hasSkyLight() && !hasCeiling()\` 的自然地表维度；
+  // 对应 `DimensionType.hasSkyLight() && !hasCeiling()` 的自然地表维度；
   // 26.1 的 CREAKING_ACTIVE 时间线只注册在主世界时钟上。
   return world.dimension().hasSkyLight && !world.dimension().hasCeiling;
 }
 
-// 对应 \`SpawnUtil.moveToPossibleSpawnPosition\` + \`ON_TOP_OF_COLLIDER_NO_LEAVES\`。
+// 对应 `SpawnUtil.moveToPossibleSpawnPosition` + `ON_TOP_OF_COLLIDER_NO_LEAVES`。
 bool moveToPossibleSpawnPosition(World &world, int spawnRangeY, Pos &searchPos) {
   Pos abovePos = searchPos;
   BlockState aboveState = world.getBlock(abovePos);
@@ -3686,7 +4329,7 @@ bool moveToPossibleSpawnPosition(World &world, int spawnRangeY, Pos &searchPos) 
   return false;
 }
 
-// 对应 \`CreakingHeartBlockEntity.spawnProtector\`（SpawnUtil.trySpawnMob 的
+// 对应 `CreakingHeartBlockEntity.spawnProtector`（SpawnUtil.trySpawnMob 的
 // SPAWNER / 5 次 / XZ=16 / Y=8 / ON_TOP_OF_COLLIDER_NO_LEAVES / checkCollisions=true）。
 Creaking *spawnProtector(World &world, Pos pos) {
   for (int attempt = 0; attempt < CreakingHeartBlockEntity::kAttemptsPerSpawn;
@@ -3704,7 +4347,7 @@ Creaking *spawnProtector(World &world, Pos pos) {
                                      searchPos)) {
       continue;
     }
-    // \`level.noCollision(entityType.getSpawnAABB(...))\`：至少留出 3 格净空。
+    // `level.noCollision(entityType.getSpawnAABB(...))`：至少留出 3 格净空。
     bool blocked = false;
     for (int dy = 0; dy < 3 && !blocked; ++dy) {
       const Pos cell{searchPos.x, searchPos.y + dy, searchPos.z};
@@ -3731,7 +4374,7 @@ Creaking *spawnProtector(World &world, Pos pos) {
   return nullptr;
 }
 
-// 对应 \`Util.shuffledCopy(Direction.values(), random)\`。
+// 对应 `Util.shuffledCopy(Direction.values(), random)`。
 std::array<Direction, 6> shuffledDirections(World &world) {
   std::array<Direction, 6> dirs{Direction::Down,  Direction::Up,
                                 Direction::North, Direction::South,
@@ -3766,8 +4409,8 @@ bool multifaceHasFace(const BlockState &state, Direction dir) {
   return state.getView(multifaceFaceName(dir), "false") == "true";
 }
 
-// 对应 \`CreakingHeartBlockEntity.spreadResin\`：从心 2 层 BFS，在相邻的空气/
-// 水源面放置 \`resin_clump\`。成功返回放置位置。
+// 对应 `CreakingHeartBlockEntity.spreadResin`：从心 2 层 BFS，在相邻的空气/
+// 水源面放置 `resin_clump`。成功返回放置位置。
 std::optional<Pos> spreadResin(World &world, Pos origin) {
   std::vector<std::pair<Pos, int>> queue;
   std::vector<Pos> visited;
@@ -3842,7 +4485,7 @@ void creakingHeartTickServer(World &world, Pos pos, const BlockState &state,
 
   if (heart->emitter > 0) {
     if (heart->emitter > 50) {
-      // TODO: 26.1 通过 \`sendParticles(TrailParticleOption)\` 发出朝向/背离
+      // TODO: 26.1 通过 `sendParticles(TrailParticleOption)` 发出朝向/背离
       // Creaking 的树脂拖尾粒子；本仓库尚未接入粒子网络层。
     }
     if (heart->emitter % CreakingHeartBlockEntity::kHurtCallInterval == 0 &&
@@ -3881,7 +4524,7 @@ void creakingHeartTickServer(World &world, Pos pos, const BlockState &state,
                   world.random.nextInt(
                       CreakingHeartBlockEntity::kUpdateTicksVariance);
 
-  // 对应 \`updateCreakingState\`：没有合格原木就崩解（并拆掉已绑定的 Creaking），
+  // 对应 `updateCreakingState`：没有合格原木就崩解（并拆掉已绑定的 Creaking），
   // 否则按环境属性在 awake / dormant 之间切换。
   BlockState updatedState = state;
   if (!heart->hasRequiredLogs(world, pos, state)) {
@@ -3906,7 +4549,7 @@ void creakingHeartTickServer(World &world, Pos pos, const BlockState &state,
   if (!heart->creakingUuid) {
     if (updatedState.getView("creaking_heart_state") != "awake")
       return;
-    // \`serverLevel.isSpawningMonsters()\` + \`getNearestPlayer(..., 32, false)\`。
+    // `serverLevel.isSpawningMonsters()` + `getNearestPlayer(..., 32, false)`。
     if (!world.rules.spawnMobs || !world.rules.spawnMonsters ||
         world.difficulty == Difficulty::Peaceful) {
       return;
@@ -3959,7 +4602,7 @@ void creakingHeartPreRemove(World &world, Pos pos, const BlockState &,
   auto *heart = blockEntityCast<CreakingHeartBlockEntity>(&be);
   if (!heart || !heart->creakingUuid)
     return;
-  // \`removeProtector(null)\` -> \`creaking.tearDown()\` + \`clearCreakingInfo()\`。
+  // `removeProtector(null)` -> `creaking.tearDown()` + `clearCreakingInfo()`。
   if (auto *creaking = resolveBoundCreaking(world, *heart->creakingUuid))
     creaking->tearDown(world);
   heart->creakingUuid.reset();
@@ -3970,7 +4613,7 @@ int creakingHeartAnalogOutput(World &, Pos, const BlockState &state,
   const auto *heart = blockEntityCast<CreakingHeartBlockEntity>(&be);
   if (!heart)
     return 0;
-  // \`CreakingHeartBlock.getAnalogOutputSignal\`：uprooted 恒为 0。
+  // `CreakingHeartBlock.getAnalogOutputSignal`：uprooted 恒为 0。
   if (state.getView("creaking_heart_state") == "uprooted")
     return 0;
   return heart->outputSignal;
@@ -3988,12 +4631,12 @@ void creakingHeartHurt(World &world, Pos pos, CreakingHeartBlockEntity &heart) {
   auto *creaking = resolveBoundCreaking(world, *heart.creakingUuid);
   if (!creaking)
     return;
-  // \`if (this.emitter <= 0)\`：脉冲期间不能再次喷树脂。
+  // `if (this.emitter <= 0)`：脉冲期间不能再次喷树脂。
   if (heart.emitter > 0 || heart.hurtCooldown > 0)
     return;
-  // TODO: \`emitParticles(serverLevel, 20, false)\` 的拖尾粒子尚未接入。
+  // TODO: `emitParticles(serverLevel, 20, false)` 的拖尾粒子尚未接入。
   if (heartState.getView("creaking_heart_state") == "awake") {
-    // \`nextIntBetweenInclusive(2, 3)\`
+    // `nextIntBetweenInclusive(2, 3)`
     const int numberOfClumps = 2 + world.random.nextInt(2);
     for (int i = 0; i < numberOfClumps; ++i) {
       if (auto placed = spreadResin(world, pos)) {
@@ -4476,8 +5119,8 @@ bool BeaconBlockEntity::setDataValue(int id, int value, World *world) {
 // --- CreakingHeartBlockEntity 成员 ----------------------------------------
 bool CreakingHeartBlockEntity::hasRequiredLogs(const World &world, Pos pos,
                                                const BlockState &state) const {
-  // \`CreakingHeartBlock.hasRequiredLogs\`：axis 两端的邻居都必须是
-  // \`#minecraft:pale_oak_logs\`，且邻居的 axis 属性与本方块一致。
+  // `CreakingHeartBlock.hasRequiredLogs`：axis 两端的邻居都必须是
+  // `#minecraft:pale_oak_logs`，且邻居的 axis 属性与本方块一致。
   const std::string_view axis = state.getView("axis", "y");
   auto isMatchingLog = [&](Direction dir) {
     const BlockState neighbour = world.getBlock(pos.relative(dir));
@@ -4493,7 +5136,7 @@ bool CreakingHeartBlockEntity::hasRequiredLogs(const World &world, Pos pos,
 }
 
 bool CreakingHeartBlockEntity::isCreakingActive(const World &world) const {
-  // 对应 26.1 \`EnvironmentAttributes.CREAKING_ACTIVE\` 的主世界时间线
+  // 对应 26.1 `EnvironmentAttributes.CREAKING_ACTIVE` 的主世界时间线
   // + 雷暴修正：自然地表维度夜间 12600..23400 或雷暴时为 true。
   if (!world.dimension().hasSkyLight || world.dimension().hasCeiling)
     return false;
@@ -4514,7 +5157,7 @@ Creaking *CreakingHeartBlockEntity::liveProtector(World &world) {
     if (auto *creaking = dynamic_cast<Creaking *>(entity.get()))
       return creaking;
   }
-  // \`getCreakingProtector\` 的宽限期：连续 30 刻找不到实体才清空绑定。
+  // `getCreakingProtector` 的宽限期：连续 30 刻找不到实体才清空绑定。
   if (ticksExisted >= kTicksGracePeriod) {
     creakingUuid.reset();
     storageSetChanged(world, pos, BlockEntityType::CreakingHeart);
@@ -5669,6 +6312,9 @@ void bindStorageBlockInteractions(Block &block) {
     break;
   case BlockEntityType::TrialSpawner:
     i.useItemOn = &trialSpawnerUseItemOn;
+    break;
+  case BlockEntityType::Vault:
+    i.useItemOn = &storage_detail::vaultUseItemOn;
     break;
   case BlockEntityType::BrushableBlock:
     i.useItemOn = &brushableUseItemOn;

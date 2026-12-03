@@ -1023,6 +1023,128 @@ struct TrialSpawnerBlockEntity final : BlockEntity {
   bool hasMobToSpawn() const;
 };
 
+// ---------------------------------------------------------------------------
+// 17. VaultBlockEntity（`VaultBlockEntity.java` + vault 包）
+//
+// 26.1 的 Vault 由三块持久状态组成（`saveAdditional` 逐条对照）：
+//   * `config`（`VaultConfig.CODEC`）：战利品表、激活/失活半径、钥匙物品、展示表覆盖；
+//   * `shared_data`（`VaultSharedData.CODEC`）：展示物品、已连接玩家、连接粒子半径；
+//   * `server_data`（`VaultServerData.CODEC`）：已奖励玩家（FIFO 上限 128）、
+//     状态恢复时刻、待弹射物品、弹射总数。
+// `getUpdateTag` **只写 `shared_data`**（`VaultBlockEntity.getUpdateTag`），
+// 因此客户端同步绝不泄漏 `server_data`（奖励名单是服务端权威数据）。
+// ---------------------------------------------------------------------------
+enum class VaultState : std::uint8_t {
+  Inactive = 0,
+  Active = 1,
+  Unlocking = 2,
+  Ejecting = 3,
+};
+
+// 方块状态属性 `vault_state` 的规范名（`VaultState.getSerializedName`）。
+std::string_view vaultStateName(VaultState state) noexcept;
+VaultState vaultStateFromName(std::string_view name) noexcept;
+// 从方块状态 `vault_state` 读取；缺失属性时按 `INACTIVE` 兜底。
+VaultState vaultStateOf(const BlockState &state) noexcept;
+
+using VaultUuid = std::array<std::int32_t, 4>;
+
+// 对应 `VaultConfig`（26.1 record 的 5 个持久字段 + 两个未持久化的探测器）。
+struct VaultConfig {
+  static constexpr std::string_view kDefaultLootTable =
+      "minecraft:chests/trial_chambers/reward";
+  static constexpr double kDefaultActivationRange = 4.0;
+  static constexpr double kDefaultDeactivationRange = 4.5;
+
+  std::string lootTable{std::string(kDefaultLootTable)};
+  double activationRange = kDefaultActivationRange;
+  double deactivationRange = kDefaultDeactivationRange;
+  // `ItemStack.lenientOptionalFieldOf("key_item")`：缺省 `minecraft:trial_key`。
+  ItemStack keyItem{&Items::TRIAL_KEY, 1};
+  std::optional<std::string> overrideLootTableToDisplay;
+
+  // `VaultConfig.DEFAULT`。空 vault 的 config 与它相等时整块省略，保证空状态往返恒等。
+  static VaultConfig defaults();
+  static VaultConfig fromTag(const nbt::Tag &tag);
+  // 规范化编码（字段顺序与 `VaultConfig.CODEC` 一致）。
+  nbt::Tag toTag() const;
+  bool operator==(const VaultConfig &other) const;
+};
+
+// 对应 `VaultSharedData`。
+struct VaultSharedData {
+  static constexpr double kDefaultConnectedParticlesRange = 4.5;
+
+  ItemStack displayItem;
+  // `UUIDUtil.CODEC_LINKED_SET`：保持插入顺序（`ObjectLinkedOpenHashSet`）。
+  std::vector<VaultUuid> connectedPlayers;
+  double connectedParticlesRange = kDefaultConnectedParticlesRange;
+
+  static VaultSharedData fromTag(const nbt::Tag &tag);
+  nbt::Tag toTag() const;
+  bool isDefault() const;
+  bool hasDisplayItem() const { return !displayItem.empty(); }
+  bool hasConnectedPlayers() const { return !connectedPlayers.empty(); }
+};
+
+// 对应 `VaultServerData`。
+struct VaultServerData {
+  static constexpr int kMaxRewardPlayers = 128;
+
+  std::vector<VaultUuid> rewardedPlayers;
+  std::int64_t stateUpdatingResumesAt = 0;
+  std::vector<ItemStack> itemsToEject;
+  int totalEjectionsNeeded = 0;
+  // transient（不落盘）：失败音效节流时间戳与脏标记。
+  std::int64_t lastInsertFailTimestamp = 0;
+  bool isDirty = false;
+
+  static VaultServerData fromTag(const nbt::Tag &tag);
+  nbt::Tag toTag() const;
+  bool isDefault() const;
+  bool hasRewardedPlayer(const VaultUuid &uuid) const;
+  // `addToRewardedPlayers`：FIFO 上限 128，超出时淘汰最早奖励的玩家。
+  void addToRewardedPlayer(const VaultUuid &uuid);
+  void setItemsToEject(std::vector<ItemStack> items);
+  ItemStack nextItemToEject() const;
+  ItemStack popNextItemToEject();
+  void markEjectionFinished() {
+    totalEjectionsNeeded = 0;
+    isDirty = true;
+  }
+  // `ejectionProgress()`：`1 - inverseLerp(remaining, 1, total)`。
+  float ejectionProgress() const;
+};
+
+struct VaultBlockEntity final : BlockEntity {
+  static constexpr int kUnlockingDelayTicks = 20;
+  static constexpr int kDelayBetweenEjectionsTicks = 20;
+  static constexpr int kUpdateConnectedPlayersTickRate = 20;
+
+  VaultBlockEntity() : BlockEntity(BlockEntityType::Vault) {}
+  explicit VaultBlockEntity(Pos pos, BlockState cachedState = {})
+      : BlockEntity(BlockEntityType::Vault, pos, cachedState) {}
+
+  static constexpr bool matchesType(BlockEntityType t) noexcept {
+    return t == BlockEntityType::Vault;
+  }
+
+  VaultConfig config = VaultConfig::defaults();
+  VaultSharedData sharedData;
+  VaultServerData serverData;
+
+  const VaultConfig &getConfig() const { return config; }
+  void setConfig(const VaultConfig &value) { config = value; }
+  VaultSharedData &getSharedData() { return sharedData; }
+  const VaultSharedData &getSharedData() const { return sharedData; }
+  VaultServerData &getServerData() { return serverData; }
+  const VaultServerData &getServerData() const { return serverData; }
+
+  // 26.1 的 `config.keyItem()` 缺省是 `trial_key`；ominous vault 用
+  // `ominous_trial_key` 作为同义缺省钥匙（见实现处说明）。
+  ItemStack effectiveKeyItem(bool ominous) const;
+};
+
 static_assert(!std::is_polymorphic_v<DaylightDetectorBlockEntity>);
 static_assert(!std::is_polymorphic_v<EnchantingTableBlockEntity>);
 static_assert(!std::is_polymorphic_v<BeaconBlockEntity>);
@@ -1031,6 +1153,7 @@ static_assert(!std::is_polymorphic_v<SpawnerBlockEntity>);
 static_assert(!std::is_polymorphic_v<CreakingHeartBlockEntity>);
 static_assert(!std::is_polymorphic_v<ConduitBlockEntity>);
 static_assert(!std::is_polymorphic_v<TrialSpawnerBlockEntity>);
+static_assert(!std::is_polymorphic_v<VaultBlockEntity>);
 
 // 世界侧强类型访问器（对应原版 `level.getBlockEntity(pos) instanceof X`）。
 std::shared_ptr<SignBlockEntity> signEntityAt(const World &world, Pos pos);
@@ -1065,6 +1188,7 @@ creakingHeartEntityAt(const World &world, Pos pos);
 std::shared_ptr<ConduitBlockEntity> conduitEntityAt(const World &world, Pos pos);
 std::shared_ptr<TrialSpawnerBlockEntity>
 trialSpawnerEntityAt(const World &world, Pos pos);
+std::shared_ptr<VaultBlockEntity> vaultEntityAt(const World &world, Pos pos);
 
 // 敲响钟（对应 `BellBlock.attemptToRing`）。
 bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,

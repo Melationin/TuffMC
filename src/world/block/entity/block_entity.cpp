@@ -767,8 +767,6 @@ skeletonCreateFor(BlockEntityType type) noexcept {
     return &createSkeletonBlockEntity<BlockEntityType::BrushableBlock>;
   case BlockEntityType::DecoratedPot:
     return &createSkeletonBlockEntity<BlockEntityType::DecoratedPot>;
-  case BlockEntityType::Vault:
-    return &createSkeletonBlockEntity<BlockEntityType::Vault>;
   case BlockEntityType::TestBlock:
     return &createSkeletonBlockEntity<BlockEntityType::TestBlock>;
   case BlockEntityType::TestInstanceBlock:
@@ -1395,8 +1393,13 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     /*needsGenericTicker=*/true, nullptr,
                     &storage_detail::trialSpawnerBuildUpdateTag),
     // 46
-    makeSkeletonDesc(BlockEntityType::Vault, "minecraft:vault",
-                     kVaultNbtFields),
+    makeStorageDesc(BlockEntityType::Vault, "minecraft:vault",
+                    kVaultNbtFields, &storage_detail::createVault,
+                    &storage_detail::vaultSave,
+                    &storage_detail::vaultLoad, nullptr, nullptr,
+                    &storage_detail::vaultTickServer,
+                    /*needsGenericTicker=*/true, nullptr,
+                    &storage_detail::vaultBuildUpdateTag),
     // 47
     makeSkeletonDesc(BlockEntityType::TestBlock, "minecraft:test_block",
                      kTestBlockNbtFields),
@@ -1627,7 +1630,6 @@ bool SkeletonBlockEntity::isSkeletonType(BlockEntityType t) noexcept {
   case BlockEntityType::StructureBlock:
   case BlockEntityType::CommandBlock:
   case BlockEntityType::Jigsaw:
-  case BlockEntityType::Vault:
   case BlockEntityType::TestBlock:
   case BlockEntityType::TestInstanceBlock:
     return true;

@@ -46,6 +46,7 @@ std::shared_ptr<BlockEntity> createCreakingHeart(Pos pos,
 std::shared_ptr<BlockEntity> createConduit(Pos pos, const BlockState &state);
 std::shared_ptr<BlockEntity> createTrialSpawner(Pos pos,
                                                 const BlockState &state);
+std::shared_ptr<BlockEntity> createVault(Pos pos, const BlockState &state);
 
 // `BlockEntityTypeDesc::SaveAdditionalFn` / `LoadAdditionalFn`
 void signSave(const BlockEntity &be, nbt::Tag &out);
@@ -103,6 +104,13 @@ bool conduitBuildUpdateTag(const BlockEntity &be, nbt::Tag &out);
 // `getUpdateTag` = `TrialSpawnerStateData.getUpdateTag(state)`：ACTIVE 时带
 // `next_mob_spawns_at`，有 nextSpawnData 时带 `spawn_data`（不含其它持久字段）。
 bool trialSpawnerBuildUpdateTag(const BlockEntity &be, nbt::Tag &out);
+void vaultSave(const BlockEntity &be, nbt::Tag &out);
+void vaultLoad(BlockEntity &be, const nbt::Tag &in);
+// `getUpdateTag`：只写 `shared_data`（`VaultBlockEntity.getUpdateTag`）。
+bool vaultBuildUpdateTag(const BlockEntity &be, nbt::Tag &out);
+// `VaultBlockEntity.Server.tick`：4 状态 FSM、连接玩家刷新与奖励弹射。
+void vaultTickServer(World &world, Pos pos, const BlockState &state,
+                     BlockEntity &be);
 
 // `BlockEntityTypeDesc::PreRemoveSideEffectsFn`
 void signPreRemove(World &world, Pos pos, const BlockState &state,
