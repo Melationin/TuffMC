@@ -875,8 +875,10 @@ template <typename ProjT, float Power = 1.5f>
 ItemUseResult throwableUse(World &world, const Item &, ItemStack &stack,
                            const ItemUseParams &params) {
   auto proj = std::make_shared<ProjT>();
-  if constexpr (std::is_base_of_v<ThrowableItemProjectile, ProjT>)
-    proj->item = itemStack(stack.item(), 1);
+  if constexpr (std::is_base_of_v<ThrowableItemProjectile, ProjT>) {
+    proj->item = stack;
+    proj->item.count = 1;
+  }
   proj->syncDataFields();
   if (params.player)
     proj->setOwner(params.player);
@@ -1797,9 +1799,14 @@ BlockState applyItemBlockStateComponent(const ItemStack &stack,
                                           BlockState placedState) {
   if (!stack.components || stack.components->blockState.empty())
     return placedState;
+  if (!placedState.isSchemaState())
+    return placedState;
+  const Block &owner = placedState.block();
+  const StateDefinition &def = owner.stateDefinition();
   for (const auto &[k, v] : stack.components->blockState) {
-    if (placedState.hasProperty(k))
-      placedState = placedState.with(k, v);
+    std::uint32_t nextVariant = 0;
+    if (def.with(placedState.variant(), k, v, nextVariant))
+      placedState = BlockState::fromId(owner.firstState() + nextVariant);
   }
   return placedState;
 }

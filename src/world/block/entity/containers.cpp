@@ -174,7 +174,8 @@ void dropItemStackScattered(World &world, Pos pos, ItemStack stack) {
   while (!stack.empty()) {
     const int splitCount =
         std::min(stack.count, world.random.nextInt(21) + 10);
-    ItemStack piece = itemStack(stack.item(), splitCount);
+    ItemStack piece = stack;
+    piece.count = splitCount;
     stack.count -= splitCount;
     const Vec3 motion{
         randomTriangle(world.random, 0.0, 0.11485000171139836),
@@ -767,7 +768,8 @@ ItemStack ContainerBlockEntity::removeItem(int slot, int amount) {
   if (slotStack.empty())
     return {};
   const int take = std::min(amount, slotStack.count);
-  ItemStack result = itemStack(slotStack.item(), take);
+  ItemStack result = slotStack;
+  result.count = take;
   slotStack.count -= take;
   if (slotStack.count <= 0)
     slotStack = {};
@@ -1014,7 +1016,8 @@ ItemStack DispenserBlockEntity::insertItem(World &world,
   const int maxS = effectiveMaxStack(remaining);
   for (int i = 0; i < containerSize() && !remaining.empty(); ++i) {
     ItemStack &slot = items[static_cast<std::size_t>(i)];
-    if (!slot.empty() && slot.isSameItem(remaining) && slot.count < maxS) {
+    if (!slot.empty() && slot.isSameItemSameComponents(remaining) &&
+        slot.count < maxS) {
       const int add = std::min(remaining.count, maxS - slot.count);
       slot.count += add;
       remaining.count -= add;
@@ -1025,7 +1028,8 @@ ItemStack DispenserBlockEntity::insertItem(World &world,
     ItemStack &slot = items[static_cast<std::size_t>(i)];
     if (slot.empty()) {
       const int add = std::min(remaining.count, maxS);
-      slot = itemStack(remaining.item(), add);
+      slot = remaining;
+      slot.count = add;
       remaining.count -= add;
       markMutated();
     }
@@ -2521,7 +2525,8 @@ void dropperTick(World &world, Pos pos, const BlockState &state, Random &) {
   const Pos targetPos = pos.relative(facing);
   ResolvedContainerView into = resolveContainerView(world, targetPos, true);
   if (into.valid()) {
-    ItemStack single = itemStack(src.item(), 1);
+    ItemStack single = src;
+    single.count = 1;
     ItemStack remainder =
         addItemToResolved(world, entity.get(), into, single, opposite(facing));
     if (remainder.empty()) {
@@ -2535,7 +2540,8 @@ void dropperTick(World &world, Pos pos, const BlockState &state, Random &) {
   }
   // No container ahead: default drop into world.
   ItemStack copy = src;
-  ItemStack single = itemStack(copy.item(), 1);
+  ItemStack single = copy;
+  single.count = 1;
   --copy.count;
   entity->setItem(slot, copy);
   entity->setChanged(world);

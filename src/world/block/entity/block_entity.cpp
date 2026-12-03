@@ -704,95 +704,8 @@ void comparatorLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Batch 4：36 个骨架类型的 create / save / load
-//
-// 设计要点（对应任务书 D2「未实现的字段保留原始 nbt::Tag 原样回写」）：
-//   * `knownNbtFields` 里的键由骨架按**原始 Tag** 存进 `SkeletonBlockEntity::fields`，
-//     写盘时原样回写：Tag 类型、list 的 listElementType、compound 的 compoundOrder
-//     全部保持不变，不做任何规范化。
-//   * 不在 `knownNbtFields` 里的键照旧走既有的 `captureExtraFields` ->
-//     `BlockEntity::extraNbt`，同样原样回写。
-//   * `saveAdditional` 只写"加载时确实读到过"的字段。这不改变往返：Java 的
-//     `storeNullable`/`if (!isEmpty())` 在值为缺省时本来就不写键；我们没有自己
-//     造出缺省值写入磁盘，因此"读入 -> 写回"对任意载荷都是恒等的。
-//   * 本轮**没有任何类型绑定 `buildUpdateTag`（协议同步）**：只有 Piston 有，
-//     与 Batch 4 之前完全一致。
-// ---------------------------------------------------------------------------
-std::shared_ptr<BlockEntity> createSkeleton(Pos pos, const BlockState &state,
-                                            BlockEntityType type) {
-  auto be = std::make_shared<SkeletonBlockEntity>(type, pos, state);
-  be->fields.resize(blockEntityTypeDesc(type).knownNbtFields.size());
-  be->known.assign(be->fields.size(), false);
-  return be;
-}
-
-template <BlockEntityType TypeVal>
-std::shared_ptr<BlockEntity> createSkeletonBlockEntity(Pos pos,
-                                                      const BlockState &state) {
-  return createSkeleton(pos, state, TypeVal);
-}
-
-// `kTypeDescs` 是 constexpr 数组，因此这个映射也必须是 constexpr；
-// 每个分支都直接取模板实例化后的函数指针，不做运行期分发。
-constexpr BlockEntityTypeDesc::CreateFn
-skeletonCreateFor(BlockEntityType type) noexcept {
-  switch (type) {
-  case BlockEntityType::Sign:
-    return &createSkeletonBlockEntity<BlockEntityType::Sign>;
-  case BlockEntityType::HangingSign:
-    return &createSkeletonBlockEntity<BlockEntityType::HangingSign>;
-  case BlockEntityType::Jukebox:
-    return &createSkeletonBlockEntity<BlockEntityType::Jukebox>;
-  case BlockEntityType::Skull:
-    return &createSkeletonBlockEntity<BlockEntityType::Skull>;
-  case BlockEntityType::Banner:
-    return &createSkeletonBlockEntity<BlockEntityType::Banner>;
-  case BlockEntityType::Bed:
-    return &createSkeletonBlockEntity<BlockEntityType::Bed>;
-  case BlockEntityType::Lectern:
-    return &createSkeletonBlockEntity<BlockEntityType::Lectern>;
-  case BlockEntityType::Campfire:
-    return &createSkeletonBlockEntity<BlockEntityType::Campfire>;
-  case BlockEntityType::Beehive:
-    return &createSkeletonBlockEntity<BlockEntityType::Beehive>;
-  case BlockEntityType::ChiseledBookshelf:
-    return &createSkeletonBlockEntity<BlockEntityType::ChiseledBookshelf>;
-  case BlockEntityType::Shelf:
-    return &createSkeletonBlockEntity<BlockEntityType::Shelf>;
-  case BlockEntityType::BrushableBlock:
-    return &createSkeletonBlockEntity<BlockEntityType::BrushableBlock>;
-  case BlockEntityType::DecoratedPot:
-    return &createSkeletonBlockEntity<BlockEntityType::DecoratedPot>;
-  case BlockEntityType::CopperGolemStatue:
-    return &createSkeletonBlockEntity<BlockEntityType::CopperGolemStatue>;
-  default:
-    return nullptr;
-  }
-}
-
-void skeletonSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
-  const auto &skeleton = static_cast<const SkeletonBlockEntity &>(be);
-  const auto keys = blockEntityTypeDesc(be.type).knownNbtFields;
-  for (std::size_t i = 0; i < keys.size() && i < skeleton.fields.size(); ++i) {
-    if (skeleton.fields[i].isEnd())
-      continue; // 未读到的字段（等价于 Java 的 storeNullable 给了 null）。
-    setCompoundField(out, std::string(keys[i]), skeleton.fields[i]);
-  }
-}
-
-void skeletonLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
-  auto &skeleton = static_cast<SkeletonBlockEntity &>(be);
-  const auto keys = blockEntityTypeDesc(be.type).knownNbtFields;
-  skeleton.fields.assign(keys.size(), nbt::Tag{});
-  skeleton.known.assign(keys.size(), false);
-  for (std::size_t i = 0; i < keys.size(); ++i) {
-    if (const nbt::Tag *value = in.get(std::string(keys[i]))) {
-      skeleton.fields[i] = *value;
-      skeleton.known[i] = true;
-    }
-  }
-}
+// Batch 4 的 36 个骨架类型已经全部提升为真实结构体；createSkeleton /
+// skeletonCreateFor / makeSkeletonDesc 已无任何调用方，从匿名命名空间移除。
 
 bool noUpdateTag(const BlockEntity &, nbt::Tag &) { return false; }
 
@@ -904,27 +817,6 @@ constexpr BlockEntityTypeDesc makeCrafterDesc() {
   return d;
 }
 
-// Batch 4 骨架描述表条目工厂。`create` 由调用点显式传入，避免在这张 constexpr
-// 表里再做一次 type -> create 的映射。
-constexpr BlockEntityTypeDesc makeSkeletonDesc(
-    BlockEntityType type, std::string_view id,
-    std::span<const std::string_view> knownNbtFields,
-    BlockEntityTypeDesc::TriggerEventFn triggerEvent = nullptr) {
-  return {
-      .type = type,
-      .id = id,
-      .flags = 0,
-      .create = skeletonCreateFor(type),
-      .saveAdditional = &skeletonSaveAdditional,
-      .loadAdditional = &skeletonLoadAdditional,
-      .buildUpdateTag = nullptr,
-      .analogOutput = nullptr,
-      .notifyMutation = &defaultNotifyMutation,
-      .triggerEvent = triggerEvent,
-      .knownNbtFields = knownNbtFields,
-  };
-}
-
 bool signBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
   storage_detail::signSave(be, out);
   return true;
@@ -1002,7 +894,7 @@ bool decoratedPotBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
 
 // Batch 5「存储型」方块实体描述表条目工厂。
 //
-// 与 `makeSkeletonDesc` 的差别：
+// 要点：
 //   * `create` 指向真实结构体（`SignBlockEntity` / `CampfireBlockEntity` ...），
 //   * `saveAdditional` / `loadAdditional` 是逐条对照 Java 的实现（不再整棵 Tag 往返），
 //   * 打开 `AutoEnsureOnPlace`（放置方块即建 BE），

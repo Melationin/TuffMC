@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <mutex>
 #include <string_view>
 #include <utility>
 
@@ -30,6 +31,7 @@ namespace tuff::detail {
 // Block/StateDefinition registry. States are stored in registration order, so a
 // registry id indexes the table directly.
 struct Tables {
+  Tables() { states.reserve(32768); }
   std::vector<const Block *> blocks;
   std::vector<BlockState> states;
   phmap::flat_hash_map<std::string_view, const Block *, AnkerlStringHash>
@@ -37,6 +39,11 @@ struct Tables {
   std::deque<Block> owned; // blocks registered after startup (imported names)
   phmap::flat_hash_map<BlockState::Id, Extension> extensions;
 };
+
+std::recursive_mutex &tablesMutex() {
+  static std::recursive_mutex mutex;
+  return mutex;
+}
 
 Tables &tables() {
   static Tables table;
@@ -509,6 +516,8 @@ bool StateDefinition::variantOf(
 bool StateDefinition::with(std::uint32_t variant, std::string_view key,
                            std::string_view value,
                            std::uint32_t &result) const {
+  if (variant >= stateCount_)
+    return false;
   const Property *property = find(key);
   if (!property)
     return false;
@@ -561,6 +570,7 @@ Block::Block(std::string_view name, BlockMetadata metadata,
 // ---------------------------------------------------------------------------
 namespace detail {
 void registerBlock(Block &block) {
+  std::scoped_lock lock(tablesMutex());
   Tables &table = tables();
   const std::string_view name = block.name_;
   const auto endsWith = [&](std::string_view suffix) {
@@ -618,6 +628,7 @@ void registerBlock(Block &block) {
 }
 
 std::uint32_t internState(const Block *block) {
+  std::scoped_lock lock(tablesMutex());
   Tables &table = tables();
   const auto id = gStateCount;
   table.states.push_back(BlockState(block, id));
@@ -638,6 +649,7 @@ const BlockLightProperties &lightPropertiesOf(const BlockState &state) {
 }
 
 const Block *findBlockByName(std::string_view name) {
+  std::scoped_lock lock(detail::tablesMutex());
   auto &table = detail::tables();
   const auto found = table.byName.find(name);
   if (found != table.byName.end())
@@ -653,6 +665,7 @@ const Block *findBlockByName(std::string_view name) {
 }
 
 const Block &blockByName(std::string_view name) {
+  std::scoped_lock lock(detail::tablesMutex());
   if (const Block *found = findBlockByName(name))
     return *found;
   auto &table = detail::tables();
@@ -676,6 +689,7 @@ BlockState::BlockState(std::string name) {
 
 BlockState::BlockState(std::string name,
                        std::map<std::string, std::string> properties) {
+  std::scoped_lock lock(detail::tablesMutex());
   const Block &owner = blockByName(name);
   std::uint32_t variant = 0;
   if (owner.stateDefinition().variantOf(properties, variant)) {
@@ -689,6 +703,7 @@ BlockState::BlockState(std::string name,
 
 std::string_view BlockState::extensionValue(std::string_view key,
                                             std::string_view fallback) const {
+  std::scoped_lock lock(detail::tablesMutex());
   auto &table = detail::tables();
   const auto record = table.extensions.find(id_);
   if (record == table.extensions.end())
@@ -700,6 +715,7 @@ std::string_view BlockState::extensionValue(std::string_view key,
 }
 
 bool BlockState::extensionHas(std::string_view key) const {
+  std::scoped_lock lock(detail::tablesMutex());
   auto &table = detail::tables();
   const auto record = table.extensions.find(id_);
   return record != table.extensions.end() &&
@@ -707,6 +723,7 @@ bool BlockState::extensionHas(std::string_view key) const {
 }
 
 std::map<std::string, std::string> BlockState::extensionProperties() const {
+  std::scoped_lock lock(detail::tablesMutex());
   auto &table = detail::tables();
   const auto record = table.extensions.find(id_);
   return record == table.extensions.end() ? std::map<std::string, std::string>{}

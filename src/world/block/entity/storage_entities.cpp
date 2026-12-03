@@ -526,6 +526,72 @@ void stripIgnoredBeeTags(nbt::Tag &tag) {
   }
 }
 
+void injectMissingEntityPositions(nbt::Tag &compound, Vec3 pos) {
+  if (!compound.isCompound())
+    return;
+  if (!compound.get("Pos")) {
+    nbt::Tag list = nbt::Tag::makeList(6);
+    auto &elems = list.asList();
+    elems.push_back(nbt::Tag::makeDouble(pos.x));
+    elems.push_back(nbt::Tag::makeDouble(pos.y));
+    elems.push_back(nbt::Tag::makeDouble(pos.z));
+    nbt_util::putTag(compound, "Pos", std::move(list));
+  }
+  if (nbt::Tag *passengers = compound.get("Passengers");
+      passengers && passengers->isList()) {
+    for (nbt::Tag &passenger : passengers->asList())
+      injectMissingEntityPositions(passenger, pos);
+  }
+}
+
+const nbt::Tag *extractSpawnEntityTag(const nbt::Tag &spawnData) {
+  if (!spawnData.isCompound())
+    return nullptr;
+  if (const nbt::Tag *entity = spawnData.get("entity");
+      entity && entity->isCompound()) {
+    return entity;
+  }
+  if (const nbt::Tag *id = spawnData.get("id"); id && id->isString())
+    return &spawnData;
+  return nullptr;
+}
+
+struct LoadedSpawnerEntity {
+  std::shared_ptr<Entity> entity;
+  // 保持解码得到的骑乘乘客保活，直到 addEntityTreeToWorld 注册进 World。
+  std::vector<std::shared_ptr<Entity>> owned;
+  bool hasNoConfiguration = false;
+};
+
+LoadedSpawnerEntity loadSpawnedEntity(World &world,
+                                      const nbt::Tag &spawnData,
+                                      std::string_view entityId,
+                                      Vec3 spawnPos) {
+  LoadedSpawnerEntity out;
+  const nbt::Tag *rawEntity = extractSpawnEntityTag(spawnData);
+  out.hasNoConfiguration =
+      rawEntity != nullptr && rawEntity->isCompound() &&
+      rawEntity->asCompound().size() == 1 &&
+      rawEntity->get("id") != nullptr && rawEntity->get("id")->isString();
+
+  if (rawEntity != nullptr) {
+    nbt::Tag entityTag = *rawEntity;
+    if (!entityTag.get("id") && !entityId.empty())
+      nbt_util::putTag(entityTag, "id", nbt_util::strTag(entityId));
+    injectMissingEntityPositions(entityTag, spawnPos);
+    auto decoded = entity_codec::decodeEntityNbt(world, entityTag);
+    if (decoded.status == entity_codec::DecodeStatus::Ok && decoded.entity) {
+      out.entity = std::move(decoded.entity);
+      out.owned = std::move(decoded.entities);
+      return out;
+    }
+  }
+  out.entity = createEntityById(world, entityId, spawnPos);
+  if (out.entity)
+    out.owned.push_back(out.entity);
+  return out;
+}
+
 bool isLitCampfireBlock(const World &world, const BlockState &state) {
   if (!state.hasProperty("lit") || propertyValue(state, PropertyKind::Lit, 0) == 0)
     return false;
@@ -734,10 +800,18 @@ bool BeehiveBlockEntity::releaseOccupant(
   const Pos step = Pos{0, 0, 0}.relative(facing);
   const Vec3 initialPos{pos.x + 0.5 + 0.6 * step.x, pos.y + 0.5,
                         pos.z + 0.5 + 0.6 * step.z};
-  std::shared_ptr<Entity> ent = createEntityById(world, typeId, initialPos, false);
+  if (!entityData.get("id"))
+    nbt_util::putTag(entityData, "id", nbt_util::strTag(typeId));
+  injectMissingEntityPositions(entityData, initialPos);
+  auto decoded = entity_codec::decodeEntityNbt(world, entityData);
+  std::shared_ptr<Entity> ent =
+      (decoded.status == entity_codec::DecodeStatus::Ok && decoded.entity)
+          ? std::move(decoded.entity)
+          : createEntityById(world, typeId, initialPos, false);
   if (!ent)
     return false;
-  ent->readAdditionalSaveData(entityData);
+  if (decoded.status != entity_codec::DecodeStatus::Ok)
+    ent->readAdditionalSaveData(entityData);
   ent->setNoGravity(true);
   ent->syncDataFields();
 
@@ -1875,7 +1949,11 @@ nbt::Tag makeSpawnDataWithId(std::string_view entityId) {
 }
 
 std::optional<Vec3> spawnDataPosition(const nbt::Tag &spawnData) {
-  const nbt::Tag *pos = spawnData.get("Pos");
+  const nbt::Tag *pos = nullptr;
+  if (const nbt::Tag *entity = extractSpawnEntityTag(spawnData))
+    pos = entity->get("Pos");
+  if (!pos)
+    pos = spawnData.get("Pos");
   if (!pos || !pos->isList() || pos->asList().size() < 3)
     return std::nullopt;
   auto coordinate = [](const nbt::Tag &value) {
@@ -3022,19 +3100,6 @@ bool endGatewayTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
 // --- Spawner 运行时（`BaseSpawner.serverTick` / `onEventTriggered`）---------
 namespace {
 
-// `SpawnData` 里可能存在的 `Pos`（原版 `input.read("Pos", Vec3.CODEC)`）。
-std::optional<Vec3> spawnDataPos(const nbt::Tag &spawnData) {
-  const nbt::Tag *posTag = spawnData.get("Pos");
-  if (!posTag || !posTag->isList() || posTag->asList().size() != 3)
-    return std::nullopt;
-  const auto &list = posTag->asList();
-  if (!list[0].isNumeric() || !list[1].isNumeric() || !list[2].isNumeric())
-    return std::nullopt;
-  return Vec3{static_cast<double>(list[0].asReal()),
-              static_cast<double>(list[1].asReal()),
-              static_cast<double>(list[2].asReal())};
-}
-
 // `SpawnData.getEntityToSpawn().getString("id")`：实体 id 在 `SpawnData.entity.id`。
 std::string entityIdOfSpawnData(const std::optional<nbt::Tag> &spawnData) {
   if (!spawnData || !spawnData->isCompound())
@@ -3163,7 +3228,7 @@ void spawnerTickServer(World &world, Pos pos, const BlockState &state,
       return;
     }
     const Vec3 spawnPos =
-        spawnDataPos(*spawner.spawnData)
+        storage_detail::spawnDataPosition(*spawner.spawnData)
             .value_or(Vec3{pos.x + (world.random.nextDouble() -
                                     world.random.nextDouble()) *
                                        spawner.spawnRange +
@@ -3190,13 +3255,15 @@ void spawnerTickServer(World &world, Pos pos, const BlockState &state,
       continue;
 
     // `EntityType.loadEntityRecursive(input, level, SPAWNER, ...)`
-    auto entity = createEntityById(world, entityId, spawnPos);
+    auto loaded = loadSpawnedEntity(world, *spawner.spawnData, entityId, spawnPos);
+    auto entity = std::move(loaded.entity);
     if (!entity)
       continue;
     entity->setPos(spawnPos);
     entity->oldPosition = spawnPos;
     entity->yaw = world.random.nextFloat() * 360.0f;
     entity->pitch = 0.0f;
+    entity->setYHeadRot(entity->yaw);
 
     // `level.getEntities(forExactClass, AABB(pos, pos+1).inflate(spawnRange),
     //   NO_SPECTATORS).size()`
@@ -3220,9 +3287,23 @@ void spawnerTickServer(World &world, Pos pos, const BlockState &state,
       return;
     }
 
+    if (auto *mob = dynamic_cast<Mob *>(entity.get())) {
+      if (loaded.hasNoConfiguration) {
+        mob->finalizeSpawn(world, SpawnGroupData{},
+                           EntitySpawnReason::Spawner);
+      }
+    }
+
     // `level.tryAddFreshEntityWithPassengers(entity)` + levelEvent(2004) +
     // `GameEvent.ENTITY_PLACE`。
-    world.addEntity(entity);
+    if (!world.addEntity(entity)) {
+      spawnerDelay(world, pos, state, spawner);
+      return;
+    }
+    for (const auto &passenger : entity->getPassengers()) {
+      if (passenger)
+        entity_codec::addEntityTreeToWorld(world, passenger);
+    }
     world.levelEvent(2004, pos, 0);
     world.gameEvent(GameEventId::EntityPlace, spawnBlockPos,
                     GameEventContext::of(entity.get()));
@@ -3240,10 +3321,9 @@ bool spawnerTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
   auto *spawner = blockEntityCast<SpawnerBlockEntity>(&be);
   if (!spawner || type != SpawnerBlockEntity::kEventSpawn)
     return false;
-  // `BaseSpawner.onEventTriggered`：原版只在**客户端**侧把 spawnDelay 重置成
-  // minSpawnDelay（服务端靠 delay() 自己重排）。TuffMC 只模拟单侧（服务端），
-  // 这里直接按事件 1 重置，与服务端广播给客户端后的可见结果一致。
-  spawner->spawnDelay = spawner->minSpawnDelay;
+  // `BaseSpawner.onEventTriggered`：服务端只返回 true 以便广播事件 1 给客户端
+  // （原版仅客户端侧把 spawnDelay 设为 minSpawnDelay；服务端已在 spawnerDelay()
+  // 中按 [minSpawnDelay, maxSpawnDelay) 随机重排，绝不能在此覆盖）。
   return true;
 }
 
@@ -3417,7 +3497,7 @@ spawnTrialSpawnerMob(World &world, Pos pos,
     return std::nullopt;
 
   const Vec3 spawnPos =
-      spawnDataPosition(*spawner.spawnData)
+      storage_detail::spawnDataPosition(*spawner.spawnData)
           .value_or(Vec3{pos.x + (world.random.nextDouble() -
                                   world.random.nextDouble()) *
                                      config.spawnRange +
@@ -3429,17 +3509,30 @@ spawnTrialSpawnerMob(World &world, Pos pos,
                              0.5});
   // TODO: 原版 `TrialSpawner.spawnMob` 还校验 `noCollision`、视线、
   // `SpawnPlacements.checkSpawnRules` 与 `custom_spawn_rules`；这些放置
-  // 校验尚未接入，当前仅按实体 ID + 位置生成。
-  auto entity = createEntityById(world, entityId, spawnPos);
+  // 校验尚未接入，当前按 `SpawnData.entity` NBT 解码 + 位置生成。
+  auto loaded = loadSpawnedEntity(world, *spawner.spawnData, entityId, spawnPos);
+  auto entity = std::move(loaded.entity);
   if (!entity)
     return std::nullopt;
   entity->setPos(spawnPos);
   entity->oldPosition = spawnPos;
   entity->yaw = world.random.nextFloat() * 360.0f;
   entity->pitch = 0.0f;
+  entity->setYHeadRot(entity->yaw);
+  if (auto *mob = dynamic_cast<Mob *>(entity.get())) {
+    if (loaded.hasNoConfiguration) {
+      mob->finalizeSpawn(world, SpawnGroupData{},
+                         EntitySpawnReason::TrialSpawner);
+    }
+    mob->setPersistenceRequired();
+  }
   const Pos spawnBlockPos = entity->blockPosition();
   if (!world.addEntity(entity))
     return std::nullopt;
+  for (const auto &passenger : entity->getPassengers()) {
+    if (passenger)
+      entity_codec::addEntityTreeToWorld(world, passenger);
+  }
   const int flame = spawner.ominous ? 1 : 0;
   world.levelEvent(LevelEvents::PARTICLES_TRIAL_SPAWNER_SPAWN, pos, flame);
   world.levelEvent(LevelEvents::PARTICLES_TRIAL_SPAWNER_SPAWN_MOB_AT,
@@ -4394,7 +4487,7 @@ bool moveToPossibleSpawnPosition(World &world, int spawnRangeY, Pos &searchPos) 
         collisionShape(world, abovePos, aboveState).empty();
     const bool floorFull = !currentState.isAir() &&
                            !collisionShape(world, searchPos, currentState).empty();
-    const bool notLeaves = !blockHasTag(currentState, "minecraft:leaves")
+    const bool notLeaves = !world.hasBlockTag(currentState, "minecraft:leaves")
                                 .value_or(false);
     if (aboveFree && floorFull && notLeaves) {
       searchPos.y += 1;
@@ -4787,8 +4880,9 @@ int beaconUpdateBase(const World &world, int x, int y, int z) {
     bool ok = true;
     for (int lx = x - step; lx <= x + step && ok; ++lx) {
       for (int lz = z - step; lz <= z + step; ++lz) {
-        if (!blockHasTag(world.getBlock({lx, ly, lz}),
-                         "minecraft:beacon_base_blocks")
+        if (!world
+                 .hasBlockTag(world.getBlock({lx, ly, lz}),
+                              "minecraft:beacon_base_blocks")
                  .value_or(false)) {
           ok = false;
           break;
@@ -6966,35 +7060,40 @@ JigsawJointType jigsawJointTypeFromName(std::string_view name,
 BlockState blockStateFromString(std::string_view text) {
   text = trimStateToken(text);
   if (text.empty())
-    return blockByName("minecraft:air").defaultState();
+    return airState();
   const auto open = text.find('[');
   std::string_view name = text;
-  std::map<std::string, std::string> properties;
+  std::string_view body;
   if (open != std::string_view::npos) {
     name = trimStateToken(text.substr(0, open));
     const auto close = text.rfind(']');
-    std::string_view body = text.substr(
-        open + 1, (close == std::string_view::npos ? text.size() : close) -
-                      (open + 1));
-    while (!body.empty()) {
-      const auto comma = body.find(',');
-      const std::string_view entry = body.substr(0, comma);
-      const auto eq = entry.find('=');
-      if (eq != std::string_view::npos) {
-        properties.emplace(std::string(trimStateToken(entry.substr(0, eq))),
-                           std::string(trimStateToken(entry.substr(eq + 1))));
-      }
-      if (comma == std::string_view::npos)
-        break;
-      body.remove_prefix(comma + 1);
-    }
+    const std::size_t end =
+        (close != std::string_view::npos && close > open) ? close : text.size();
+    body = text.substr(open + 1, end - (open + 1));
   }
   const Block *block = findBlockByName(name);
   if (block == nullptr)
-    return blockByName("minecraft:air").defaultState();
-  if (properties.empty())
-    return block->defaultState();
-  return BlockState(std::string(block->name()), std::move(properties));
+    return airState();
+  BlockState state = block->defaultState();
+  if (!state.isSchemaState())
+    return state;
+  const StateDefinition &def = block->stateDefinition();
+  while (!body.empty()) {
+    const auto comma = body.find(',');
+    const std::string_view entry = body.substr(0, comma);
+    const auto eq = entry.find('=');
+    if (eq != std::string_view::npos) {
+      const std::string_view key = trimStateToken(entry.substr(0, eq));
+      const std::string_view value = trimStateToken(entry.substr(eq + 1));
+      std::uint32_t nextVariant = 0;
+      if (def.with(state.variant(), key, value, nextVariant))
+        state = BlockState::fromId(block->firstState() + nextVariant);
+    }
+    if (comma == std::string_view::npos)
+      break;
+    body.remove_prefix(comma + 1);
+  }
+  return state;
 }
 
 Direction JigsawBlockEntity::frontFacing(const BlockState &state) noexcept {

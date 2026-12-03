@@ -2077,18 +2077,21 @@ void testBlockEventDispatchAndAllBlockEntities() {
             .create(spawnerPos, Blocks::SPAWNER.defaultState());
     world.setBlockEntity(spawnerBe);
 
-    // Without MinSpawnDelay, Delay resets to the default 200.
+    // Server-side onEventTriggered returns true for event 1 so protocol
+    // broadcast fires, without clobbering server's spawnDelay (vanilla only
+    // resets spawnDelay to minSpawnDelay on the client).
     auto spawner = blockEntityCast<SpawnerBlockEntity>(spawnerBe.get());
     assert(spawner != nullptr);
+    const std::int16_t initialDelay = spawner->spawnDelay;
     assert(Blocks::SPAWNER.triggerEvent(world, spawnerPos,
                                         world.getBlock(spawnerPos), 1, 0));
-    assert(spawner->spawnDelay == 200);
+    assert(spawner->spawnDelay == initialDelay);
 
-    // With explicit MinSpawnDelay=80, Delay resets to 80.
     spawner->minSpawnDelay = 80;
+    spawner->spawnDelay = 345;
     assert(Blocks::SPAWNER.triggerEvent(world, spawnerPos,
                                         world.getBlock(spawnerPos), 1, 0));
-    assert(spawner->spawnDelay == 80);
+    assert(spawner->spawnDelay == 345);
     assert(!Blocks::SPAWNER.triggerEvent(world, spawnerPos,
                                          world.getBlock(spawnerPos), 2, 0));
 

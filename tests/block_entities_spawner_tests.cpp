@@ -249,7 +249,8 @@ void testUpdateTagDropsSpawnPotentials() {
   assert(field(saveBlockEntityWithId(*be), "SpawnPotentials") != nullptr);
 }
 
-// 3. triggerEvent：只有 id 1 命中，并把 spawnDelay 重置成 minSpawnDelay。
+// 3. triggerEvent：只有 id 1 命中，且服务端不覆盖已重排的 spawnDelay
+// （BaseSpawner.onEventTriggered 只在客户端把 delay 设为 minSpawnDelay）。
 void testTriggerEvent() {
   World world;
   const Pos pos{8, 64, 8};
@@ -261,7 +262,7 @@ void testTriggerEvent() {
   assert(!Blocks::SPAWNER.triggerEvent(world, pos, world.getBlock(pos), 2, 0));
   assert(spawner->spawnDelay == 3);
   assert(Blocks::SPAWNER.triggerEvent(world, pos, world.getBlock(pos), 1, 0));
-  assert(spawner->spawnDelay == 42);
+  assert(spawner->spawnDelay == 3);
 }
 
 // 4. setEntityId 只覆盖 entity.id，其它 SpawnData 子键保留。
@@ -364,9 +365,13 @@ void testServerTickSpawning() {
   assert(spawner->spawnDelay < spawner->maxSpawnDelay);
 
   // maxNearbyEntities 封顶：再强制 spawnDelay = 0 也不会超过上限。
+  // 当单次随机采样恰好落入刷怪笼自身方格碰撞区时跳过本次尝试并在下一刻重试，
+  // 命中可生成位置后即触发 maxNearbyEntities 封顶并调用 delay() 重排。
   spawner->spawnDelay = 0;
-  desc.tickServer(world, pos, world.getBlock(pos), *spawner);
-  assert(countPigs(world) == pigs);
+  for (int i = 0; i < 16 && spawner->spawnDelay < spawner->minSpawnDelay; ++i) {
+    desc.tickServer(world, pos, world.getBlock(pos), *spawner);
+    assert(countPigs(world) == pigs);
+  }
   assert(spawner->spawnDelay >= spawner->minSpawnDelay);
 
   // `spawner_blocks_work` 关闭时整段跳过（对应 `ServerLevel.isSpawnerBlockEnabled()`）。
