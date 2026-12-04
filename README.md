@@ -6,7 +6,7 @@
   <p>
     <img src="https://img.shields.io/badge/Minecraft-26.1%20(Protocol%20775)-5a6360?style=flat-square" alt="Minecraft 26.1">
     <img src="https://img.shields.io/badge/C%2B%2B-20-d97742?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20">
-    <img src="https://img.shields.io/badge/CTest-144%20passing-2ea043?style=flat-square" alt="CTest 144 passing">
+    <img src="https://img.shields.io/badge/CTest-148%20passing-2ea043?style=flat-square" alt="CTest 148 passing">
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-LGPL--3.0-blue?style=flat-square" alt="LGPL-3.0 License"></a>
     <a href="https://melationin.github.io/TuffMC-Website/"><img src="https://img.shields.io/badge/Website-TuffMC-9d6bff?style=flat-square" alt="TuffMC Website"></a>
   </p>
@@ -21,7 +21,7 @@
 </div>
 
 > [!IMPORTANT]
-> **当前处于积极开发中的 Alpha 阶段**：TuffMC 严格区分 **26.1 Java 源码对照**、**C++ CTest 回归（144 项）** 与 **真实 26.1 JVM 服务端差分**。核心模拟与多数子系统尚未经过全量线上多人验收，**尚不可直接作为生产原版服务端替代品**；详细边界见 [兼容性说明](docs/compatibility.md)。
+> **当前处于积极开发中的 Alpha 阶段**：TuffMC 严格区分 **26.1 Java 源码对照**、**C++ CTest 回归（148 项）** 与 **真实 26.1 JVM 服务端差分**。核心模拟与多数子系统尚未经过全量线上多人验收，**尚不可直接作为生产原版服务端替代品**；详细边界见 [兼容性说明](docs/compatibility.md)。
 
 ---
 
@@ -52,20 +52,20 @@
 
 基于最新 C++ 源码逐项核查，各模块状态（**已完成** / **未测试** / **未完成**）与跨模块依赖树详见 **[交互式进度树](https://melationin.github.io/TuffMC-Website/#progress)**（数据源：[docs/progress-tree.json](docs/progress-tree.json)）：
 
-- **完成（进度树 109 / 110 节点已完成，0 未测试）**
-  - 严格分阶段的 `ServerLevel.tick` 更新流水线、全量 1,168 方块 / 29,873 状态静态形状与光学元数据（已审计闭环 1,149 / 1,168（98.4%））、红石/移动活塞、傀儡摆阵、特色作物（含甜浆果采摘）与全量随机刻
+- **完成（进度树 110 / 110 节点全部完成，0 未测试，0 未完成）**
+  - 严格分阶段的 `ServerLevel.tick` 更新流水线、全量 1,168 方块 / 29,873 状态静态形状与光学元数据（全部 1,168 / 1,168（100.0%）已审计闭环）、红石/移动活塞、傀儡摆阵、特色作物（含甜浆果采摘）与全量随机刻
   - `FlowingFluid` 流体传播/反应与实体/玩家流体推流（含灭火与摔落清零）
   - 完整 26.1 `BlockEvent`、60 项 `GameEvent` + `VibrationSystem` + 幽匿系列方块与方块实体（感测体、校频感测体、尖啸体、催发体、`SculkSpreader`、`WardenSpawnTracker`），以及通用 `LevelEvent`（全量 82 常量）、音效、实体音效与 12 类粒子载荷广播管线（已过官方 26.1 编码回读）
   - 按维度独立的无锁 SPSC 双光层异步光照引擎（`LightService`）与协议 775 初包/增量光照包
   - 加载票等级传播（Full=33 / BlockTicking=32 / EntityTicking=31）、异步 Anvil 持久化（`region/*.mca`、`entities/*.mca`、`poi/*.mca`、`level.dat`、`world_clocks.dat`、`game_rules.dat`、`chunks.dat`）、多版本通用 `DataFixer` 升级管线与基于 CRC32 的跨 region 两阶段 `AtomicJournal` WAL 崩溃恢复
-  - 简单实体、载具骑乘、实体软挤压与 `maxEntityCramming`、**服务端权威玩家移动/穿墙回滚与爆炸击退**、**多人睡眠跳夜（`playersSleepingPercentage` + `WorldClocks` 联动停雨唤醒）**、**全量 88/88 种原版生物**（含末影龙 + `EndDragonFight` 龙战复活、凋灵、监守者、远古守卫者、灾厄村民与 26.1 劫掠系统、`Breeze`/`Creaking`/26.1 新生物、蜜蜂、潜影贝、猪灵交易、村民日程）、寻路与 AI、自然刷怪，以及 1,506 种物品、1,085 张战利品表、全量 21 类 1,515 份配方（含切石/锻造/营火/全部特殊配方）、附魔、药水、高级持续使用与特殊物品及统一 `NbtCodec<T>` / 22 项线协议组件编解码
+  - 简单实体、载具骑乘、实体软挤压与 `maxEntityCramming`、**服务端权威玩家移动/穿墙回滚与爆炸击退**、**多人睡眠跳夜（`playersSleepingPercentage` + `WorldClocks` 联动停雨唤醒）**、**全量 89/89 种原版生物（含 26.1 铜傀儡 `CopperGolem`）**（含末影龙 + `EndDragonFight` 龙战复活、凋灵、监守者、远古守卫者、灾厄村民与 26.1 劫掠系统、`Breeze`/`Creaking`/26.1 新生物、蜜蜂、潜影贝、猪灵交易、村民日程）、寻路与 AI、自然刷怪，以及 1,506 种物品、1,085 张战利品表、全量 21 类 1,515 份配方（含切石/锻造/营火/全部特殊配方）、附魔、药水、高级持续使用与特殊物品及统一 `NbtCodec<T>` / 22 项线协议组件编解码
   - **全部 49/49 种协议方块实体具象化（0 骨架剩余）**：覆盖容器/加工/装饰/幽匿、`EndGateway`、`Crafter`、`DaylightDetector`、`EnchantingTable`、`EndPortal`、`MobSpawner`、`CreakingHeart`、`Beacon`（含 `BeaconMenu` 与 `set_beacon`）、`Conduit`、`TrialSpawner`、`Vault`、`CommandBlock`、`StructureBlock`、`Jigsaw`、`TestBlock` 与 `TestInstanceBlock`
   - 并行世界生成（`WorldGenScheduler`）：噪声/群系/地表/雕刻器/`SPAWN` 初始刷怪、全部 **16/16** 种原版 `StructureType` 及生成期方块实体（战利品箱/可刷方块/刷怪笼/蜂巢）
   - 多维度 `ServerWorldSet`、世界时钟（`WorldClocks`）与全类型传送门（下界/末地/末地折跃门/自定义维度跨维传送）
   - 对齐 26.1 Brigadier 模式的命令系统：`StringReader` / `CommandContext` / 不可变 `Source` 执行栈、`redirect`/`fork` 链、41 类原版参数与完整实体选择器（`@p`/`@r`/`@a`/`@e`/`@s`/`@n`），完整覆盖世界管理与实体/脚本控制命令（含 `/execute score|store`、`/scoreboard`、`/team`、`/data`、`/function`、`/schedule`、`/worldborder`、`/locate`、`/place`、`/reload`、`/datapack`、`/trigger`、`/item`、全 41 格 `/clear`、`/title`、`/tellraw`、`/spreadplayers`、`/advancement` 等）及协议 775 指令树同步
   - 原生协议 775 服务端 `tuff_server`：离线/在线加密握手套件（零 OpenSSL 纯 C++20 RSA-1024 / AES-128-CFB8 / Mojang 有符号 SHA-1）、Zlib 帧压缩（`set_compression`）、CRC32C `HashedStack` 组件校验、背压隔离 `poll()` 写线程、区块/实体同步、全量容器与功能站菜单及操作员权限/防越界安全加固
-- **未完成（进度树 1 / 110 节点，尚不可直接用于生产）**
-  - `blocks.registry.behavior_coverage`：仅余 19 个长尾方块因骨粉特征/左键攻击钩子/`CopperGolem` 实体等明确 `// TODO` 保持 `false`（当前已审计支持 **1,149 / 1,168，98.4%**，见 [BLOCK_TODO.md](BLOCK_TODO.md)、[ITEM_TODO.md](ITEM_TODO.md)）；此外结构/测试方块磁盘 `.nbt`/`.snbt` 导出、数据包 `TRIAL_SPAWNER_CONFIG`/`JigsawPlacement` 模板池加载与真实 26.1 JVM 服务端全量差分测试仍待推进
+- **当前边界（尚不可直接用于生产）**
+  - 进度树 110 / 110 节点与全部 1,168 / 1,168 原版方块均已在源码对照与 C++ CTest（148 项）层面闭环；仍需真实 26.1 JVM 服务端/客户端全量在线差分、长期多人压测，以及少量零星 `// TODO`（如客户端粒子音效细节、部分数据包扩展 Provider、原生插件 API 与性能热路径优化），详见 [docs/compatibility.md](docs/compatibility.md)
 
 更多进度与依赖关系见 **[交互式进度树](https://melationin.github.io/TuffMC-Website/#progress)** 与 [兼容性边界](docs/compatibility.md)。
 

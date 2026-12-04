@@ -136,34 +136,33 @@
                 "id": "blocks.registry.behavior_coverage",
                 "nameZh": "全量方块行为审计标记",
                 "nameEn": "Block Behavior Audit Coverage",
-                "status": "incomplete",
-                "summaryZh": "blocks_registry.inc 中 1,149 / 1,168（98.4%）方块已为 supported=true（本轮 5 组并行补齐并晋升 +455 项），仅余 19 个方块因明确引擎钩子/特征/CopperGolem TODO 诚实保持 supported=false。",
-                "summaryEn": "1,149 of 1,168 (98.4%) blocks have supported=true in blocks_registry.inc (+455 implemented & promoted across 5 waves); only 19 blocks remain honestly supported=false with explicit engine-hook/feature/CopperGolem TODOs.",
-                "evidenceZh": "统计 blocks_registry.inc 共 1,168 条定义，其中 supported=true 1,149 项、supported=false 19 项；新增 5 组专项测试（blocks_clear_flora/doors_decor/signs_copper_coral/env_special/be_completion）及全量 144/144 CTest 验证通过。",
-                "evidenceEn": "Direct count of blocks_registry.inc shows 1,149 supported=true and 19 supported=false blocks; verified by 5 new blocks_clear_* suites and full 144/144 CTest.",
+                "status": "done",
+                "summaryZh": "blocks_registry.inc 中全部 1,168 / 1,168（100.0%）原版 26.1 方块均为 supported=true（0 未支持方块剩余），覆盖全量方块状态、形状、光学、随机刻、交互钩子、骨粉特征、方块实体及 CopperGolem 雕像与摆阵。",
+                "summaryEn": "All 1,168 / 1,168 (100.0%) vanilla 26.1 blocks are supported=true in blocks_registry.inc (0 unsupported blocks remaining), covering states, shapes, light, random ticks, interaction/attack/tool hooks, bonemeal features, block entities, and CopperGolem statue/pattern.",
+                "evidenceZh": "统计 blocks_registry.inc 共 1,168 条定义全部为 supported=true（0 false）；经 todo_final_16_blocks / todo_copper_golem / todo_loot_items_mobs / todo_net_world_spawn 及全量 148/148 CTest 回归验证通过。",
+                "evidenceEn": "Direct count of blocks_registry.inc confirms 1,168 supported=true and 0 supported=false; verified by todo_final_16_blocks, todo_copper_golem, todo_loot_items_mobs, todo_net_world_spawn, and full 148/148 CTest.",
                 "codeRefs": [
                   "src/generated/blocks_registry.inc",
                   "scripts/generate_blocks_data.py",
                   "BLOCK_TODO.md",
-                  "tests/blocks_clear_flora_tests.cpp",
-                  "tests/blocks_clear_doors_decor_tests.cpp",
-                  "tests/blocks_clear_signs_copper_coral_tests.cpp",
-                  "tests/blocks_clear_env_special_tests.cpp",
-                  "tests/blocks_clear_be_completion_tests.cpp"
+                  "tests/todo_final_16_blocks_tests.cpp",
+                  "tests/todo_copper_golem_tests.cpp",
+                  "tests/todo_loot_items_mobs_tests.cpp",
+                  "tests/todo_net_world_spawn_tests.cpp"
                 ],
                 "counts": {
-                  "done": 0,
+                  "done": 1,
                   "untested": 0,
-                  "incomplete": 1,
+                  "incomplete": 0,
                   "total": 1
                 }
               }
             ],
-            "status": "incomplete",
+            "status": "done",
             "counts": {
-              "done": 4,
+              "done": 5,
               "untested": 0,
-              "incomplete": 1,
+              "incomplete": 0,
               "total": 5
             }
           },
@@ -865,11 +864,11 @@
             }
           }
         ],
-        "status": "incomplete",
+        "status": "done",
         "counts": {
-          "done": 31,
+          "done": 32,
           "untested": 0,
-          "incomplete": 1,
+          "incomplete": 0,
           "total": 32
         }
       },
@@ -1320,8 +1319,8 @@
         "id": "entities",
         "nameZh": "实体",
         "nameEn": "Entities",
-        "summaryZh": "26.1 实体底座、物理碰撞与流体推流、简单实体、权威玩家物理与睡眠跳夜、AI 寻路、全部 88/88 种原版生物谱系及自然与自定义刷怪系统。",
-        "summaryEn": "26.1 entity foundation, physics & fluid pushing, simple entities, authoritative player physics & night-skip sleep, AI/pathfinding, all 88/88 vanilla mob species, and natural/custom spawning.",
+        "summaryZh": "26.1 实体底座、物理碰撞与流体推流、简单实体（含 XP 合并与容器物品销毁掉落）、权威玩家物理与睡眠跳夜、AI 寻路、全部 89/89 种原版生物（含 26.1 CopperGolem、FrogVariant、Mooshroom/Bogged 剪毛与 WanderingTrader 交易）及自然与自定义刷怪系统。",
+        "summaryEn": "26.1 entity foundation, physics & fluid pushing, simple entities (XP merge & container spill), authoritative player physics & sleep, AI/pathfinding, all 89/89 vanilla mobs (including 26.1 CopperGolem, FrogVariant, Mooshroom/Bogged shearing & WanderingTrader trading), and natural/custom spawning.",
         "children": [
           {
             "id": "entities.core",
@@ -3034,11 +3033,11 @@
         }
       }
     ],
-    "status": "incomplete",
+    "status": "done",
     "counts": {
-      "done": 109,
+      "done": 110,
       "untested": 0,
-      "incomplete": 1,
+      "incomplete": 0,
       "total": 110
     }
   },

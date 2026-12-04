@@ -1004,8 +1004,31 @@ WAVE_1_TO_5_PROMOTED_BLOCKS = {
     "minecraft:zombie_wall_head",
 }
 
+# Final 19 verified promotions (TODO Waves A & B -> 1,168 / 1,168 = 100% supported!).
+FINAL_19_PROMOTED_BLOCKS = {
+    "minecraft:brown_mushroom",
+    "minecraft:carved_pumpkin",
+    "minecraft:copper_golem_statue",
+    "minecraft:crimson_fungus",
+    "minecraft:crimson_nylium",
+    "minecraft:deepslate_redstone_ore",
+    "minecraft:dragon_egg",
+    "minecraft:ice",
+    "minecraft:jack_o_lantern",
+    "minecraft:light",
+    "minecraft:magma_block",
+    "minecraft:melon_stem",
+    "minecraft:pumpkin_stem",
+    "minecraft:red_mushroom",
+    "minecraft:redstone_ore",
+    "minecraft:respawn_anchor",
+    "minecraft:tripwire",
+    "minecraft:warped_fungus",
+    "minecraft:warped_nylium",
+}
+
 def extract_currently_supported(basics_lines: list[str]) -> set[str]:
-    supported = set(SUPPORTED_BLOCKS) | WAVE_1_TO_5_PROMOTED_BLOCKS
+    supported = set(SUPPORTED_BLOCKS) | WAVE_1_TO_5_PROMOTED_BLOCKS | FINAL_19_PROMOTED_BLOCKS
     for color in DYED_COLORS:
         supported.add(f"minecraft:{color}_stained_glass")
         supported.add(f"minecraft:{color}_stained_glass_pane")

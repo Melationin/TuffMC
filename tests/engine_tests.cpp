@@ -1314,7 +1314,7 @@ int main() {
          gates.getBlock(gatePos).get("open") == "false");
 
   // All 1,168 vanilla blocks & 29,873 states basic invariants.
-  assert(blockRegistry().size() == 1149);
+  assert(blockRegistry().size() == 1168);
   assert(registeredStateCount() >= 29873);
   assert(Blocks::AIR.index() == 0 && Blocks::AIR.firstState() == 0);
   assert(Blocks::FIREFLY_BUSH.index() == 1167);
@@ -1777,7 +1777,7 @@ int main() {
                              &Blocks::WARPED_FUNGUS, &Blocks::CRIMSON_NYLIUM,
                              &Blocks::WARPED_NYLIUM, &Blocks::PUMPKIN_STEM,
                              &Blocks::MELON_STEM}) {
-        assert(!b->supported());
+        assert(b->supported());
       }
     }
   }

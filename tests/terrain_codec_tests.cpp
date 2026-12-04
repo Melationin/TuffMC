@@ -797,13 +797,13 @@ void testChunkCodecAndEdit(const std::filesystem::path &scratch) {
   require(decodeChunkNbt(nbt::writeRoot(unsupported)).status ==
               DecodeStatus::Unsupported,
           "unknown palette block is explicitly unsupported");
-  nbt::RootTag unimplemented = original;
-  auto *pending = unimplemented.value.get("sections")->asList()[0]
+  nbt::RootTag supportedStatue = original;
+  auto *pending = supportedStatue.value.get("sections")->asList()[0]
                       .get("block_states")->get("palette");
   pending->asList()[0] = paletteEntry(Blocks::COPPER_GOLEM_STATUE.defaultState());
-  require(decodeChunkNbt(nbt::writeRoot(unimplemented)).status ==
-              DecodeStatus::Unsupported,
-          "registered state with unsupported behavior is not accepted for writeback");
+  require(decodeChunkNbt(nbt::writeRoot(supportedStatue)).status ==
+              DecodeStatus::Ok,
+          "all 1,168 vanilla blocks including copper_golem_statue are accepted for writeback");
 
   nbt::RootTag badProperties = original;
   nbt::Tag *badPalette = badProperties.value.get("sections")->asList()[0]

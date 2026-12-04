@@ -403,9 +403,12 @@ void testItemBehavioursDispatchTable() {
   }
   {
     ItemStack cmdCart = itemStack(Items::COMMAND_BLOCK_MINECART, 1);
+    const std::size_t beforeCount = world.entities.size();
     const auto res = Items::COMMAND_BLOCK_MINECART.useOn(world, cmdCart, onParams);
-    assert(res.outcome == InteractionOutcome::Fail);
-    assert(cmdCart.count == 1);
+    assert(res.outcome == InteractionOutcome::Success);
+    assert(cmdCart.empty());
+    assert(world.entities.size() == beforeCount + 1);
+    assert(world.entities.back()->typeName() == "minecraft:command_block_minecart");
   }
 
   // ItemFrame vs GlowItemFrame via Item::useOn

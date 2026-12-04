@@ -364,7 +364,7 @@ void testTripwireShears(const ProtocolData &data) {
           "Creative Shears break disarms tripwire before removal");
 
   // 3) Survival break with bare hand -> triggers tripwire_hook (powered=true)!
-  auto [hw3, w3, he3] = setupLine(10);
+  auto [hw3, w3, he3] = setupLine(2);
   session.setGameMode(0);
   setMainHand(session, ItemStack{});
   sendPlayerAction(session, data, 0, w3, 1, 3);

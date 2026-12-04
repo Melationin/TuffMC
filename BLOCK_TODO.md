@@ -16,12 +16,12 @@
   - `NoteBlock`：改用 `metadata().instrument` O(1) 查表，并处理上方生物头颅（`zombie`、`skeleton` 等）覆写音色。
 
 ### 明确未完成（待逐项实现与校验）
-- **`Block::supported()` 行为审计标记**：全量光学状态已注册；在前期 **694 个**基础上，经 5 组并行实现（Wave 1 花草/花盆/作物/耕地/水生生长植物 +138、Wave 2 门/活板门/床/蜡烛/蛋糕/旗帜/混凝土粉末/头颅/灯笼/火把/梯子 +172、Wave 3 告示牌/珊瑚/架子/铜傀儡雕像/避雷针/紫水晶簇 +104、Wave 4 炼药锅/气泡柱/细雪/雪层/垂滴叶/钟乳石/末地门框架/脚手架/屏障/末地烛/虫蚀深板岩/幽匿 +19、Wave 5 末影箱 27 格存储与菜单/讲台菜单/告示牌编辑包/结构与测试方块 `.nbt` 落盘与实体捕获/拼图模板池/刷怪笼 `SpawnPlacements`/试炼刷怪笼配置与 10 种装饰存储方块交互 +22），本次新增晋升 **+455 个**行为闭环方块。目前共 **1,149 / 1,168（98.4%）** 为 `true`；仅余 **19 个**方块因明确留存 `// TODO` 而诚实保持 `false`。
-  - 计数口径：直接统计 `scripts/generate_blocks_data.py::extract_currently_supported()`（含 `minecraft:air`，共 **1,149 / 1,168** 为 `true`，**19 / 1,168** 为 `false`）。
-  - **剩余 19 个 `supported = false` 方块与明确 `// TODO` 原因**：
-    - 骨粉特征/结果缺口（8）：`red_mushroom`、`brown_mushroom`、`crimson_fungus`、`warped_fungus`、`crimson_nylium`、`warped_nylium`（`performBonemeal` 缺巨型蘑菇/菌类与下界植被 `ConfiguredFeature` 接入）、`pumpkin_stem`、`melon_stem`（age=7 骨粉即时结果缺 `RandomTickAccess`）。
-    - 待补 `CopperGolem` 实体（3）：`copper_golem_statue`（未氧化态斧刮除变身铜傀儡 `// TODO`）、`carved_pumpkin`、`jack_o_lantern`（铁/雪傀儡摆阵已闭环，铜傀儡摆阵留 `// TODO`）。
-    - 待补引擎交互钩子 / 细粒度差异（8）：`ice`（`playerDestroy` 缺破坏工具 `ItemStack` 传入以判定精准采集免融水）、`dragon_egg` 与 `redstone_ore`/`deepslate_redstone_ore`（缺左键 `BlockInteractionBehaviours::attack` 钩子）、`tripwire`（`playerWillDestroy` 缺破坏工具判定剪刀 `disarmed=true`）、`light`（缺 `canUseGameMasterBlocks()` 权限等级校验）、`magma_block`（暂用 `DamageKind::Lava` 待补独立 `DamageKind::HotFloor`）、`respawn_anchor`（主世界/末地 5.0 爆炸已实现，临水自定义 `ExplosionDamageCalculator` 留 `// TODO`）。
+- **`Block::supported()` 行为审计标记**：全量光学状态与服务端行为闭环已覆盖全部原版 **1,168 / 1,168（100.0%）** 个方块（**0 个未支持方块剩余**）：
+  - 在前期 1,149 个基础上，本轮补齐了最后 **19 个**方块所需的全部引擎钩子、特征与实体依赖：
+    - **左键攻击 / 破坏工具 / 权限 / 爆炸与伤害类型（8）**：新增 `BlockInteractionBehaviours::attack`（`dragon_egg` 左键瞬移、`redstone_ore`/`deepslate_redstone_ore` 左键点亮）、`playerWillDestroy`/`playerDestroy` 工具参数传入（`ice` 精准采集免融水、`tripwire` 剪刀 `disarmed=true`）、`BlockUseContext::permissionLevel`（`light` 校验 `creative && op >= 2`）、`DamageKind::HotFloor`（`magma_block`）与 `RespawnAnchor` 自定义临水抗爆 `ExplosionDamageCalculator`。
+    - **骨粉特征与成熟茎结果（8）**：直接落地 `red_mushroom`/`brown_mushroom` 巨型蘑菇、`crimson_fungus`/`warped_fungus` 巨型菌类、`crimson_nylium`/`warped_nylium` 下界植被蔓延及 `pumpkin_stem`/`melon_stem` age=7 骨粉即时结果。
+    - **26.1 `CopperGolem` 实体与雕像/南瓜闭环（3）**：完整实现第 89 种受支持生物 `CopperGolem`（协议 ID 28、4 态氧化/打蜡/刮除/雷击除氧化、石化变雕像与铜箱分拣 AI），闭环 `copper_golem_statue` 斧刮变活体、`CopperGolemStatueBlockEntity::createStatue/removeStatue` 及 `carved_pumpkin`/`jack_o_lantern` 铜傀儡摆阵（同步生成铜箱）。
+  - 计数口径：直接统计 `scripts/generate_blocks_data.py::extract_currently_supported()`（含 `minecraft:air`，**1,168 / 1,168** 为 `true`，**0 / 1,168** 为 `false`）。
 - **逐方块 `randomTick()` 行为**：全量状态已完成 `isRandomlyTicking()` 声明；现已实现草方块/菌丝/菌岩、`LavaFluid` 火蔓延、铜全系列氧化、紫水晶母岩、蘑菇、藤蔓、滴水石柱、海带/洞穴藤蔓/垂泪藤/缠怨藤、竹子/竹笋、可可果/甘蔗/仙人掌/甜浆果/下界疣、作物/瓜茎、红石矿（灭灯）、雪层（光照 ≤ 11）、冰/霜冰、干涸恶魂（计划刻调度）及近水耕地湿润等。
   - **已核实为已实现**（曾在此处误列或后续补齐）：
     - **树苗 / 红树胎生苗成树**：`TreeGrower` 完整实现 10 种树 + 2×2 巨型树（`src/world/levelgen/tree_feature.cpp`），随机刻入口 `src/world/block/blocks/plant_and_flora_blocks.cpp`，骨粉入口 `src/world/block/bonemeal.cpp`。

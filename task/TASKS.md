@@ -737,3 +737,20 @@
 - **明确没做**：
   - 未运行真实 26.1 JVM 服务端/客户端差分；
   - 剩余 19 个方块因巨型蘑菇/下界植被骨粉 `ConfiguredFeature`、`CopperGolem` 实体、左键 `attack` / 工具 `playerDestroy` 引擎钩子等明确 `// TODO` 诚实保持 `supported = false`。
+
+---
+
+### 2026-12-04 — 4 组并行清理核心 `// TODO` 并闭环最后 19 个方块（1,168/1,168 方块 100% + 110/110 进度树 100%，148/148 CTest）
+
+- **4 组并行落地（全部合入 `block-functionality`）**：
+  1. **Wave A — 最后 16 项方块引擎钩子与骨粉特征（`e90a230`）**：新增 `Block::attack` 左键钩子（`dragon_egg`、`redstone_ore`/`deepslate_redstone_ore`）、`playerWillDestroy`/`playerDestroy` 工具参数（`ice` 精准采集、`tripwire` 剪刀 `disarmed=true`）、`BlockUseContext::permissionLevel`（`light` OP>=2 校验）、`DamageKind::HotFloor`（`magma_block`）、`RespawnAnchor` 自定义临水 `ExplosionDamageCalculator`、巨型蘑菇/巨型菌类/下界植被/age-7 瓜茎骨粉直接落盘，以及冒险模式 `minecraft:can_break`/`minecraft:can_place_on` 组件白名单校验；新增 `tests/todo_final_16_blocks_tests.cpp`。
+  2. **Wave B — 26.1 `CopperGolem` 实体与最后 3 项方块（`abe61c7`）**：完整实现第 89 种受支持生物 `CopperGolem`（协议 ID 28、4 态氧化/打蜡/刮除/雷击除氧化、石化为 `oxidized_copper_golem_statue` 与铜箱→普通箱分拣 AI），落地 `CopperGolemStatueBlockEntity::createStatue/removeStatue`、未氧化雕像斧刮变活体与 `carved_pumpkin`/`jack_o_lantern` 铜傀儡摆阵（同步生成铜箱）；新增 `tests/todo_copper_golem_tests.cpp`。
+  3. **Wave C — 物品/实体/生物/战利品/红石 TODO 清理（`f6302e4`）**：实现 `ExperienceOrb::tryMergeToExisting`、容器物品销毁撒落、弩烟花火箭发射、6 种水生生物桶、`MinecartCommandBlock` 实体/持久化/探测铁轨信号、`ShulkerBox` 闭盖碰撞、`Cat` 坐箱阻塞、`copper_bulb`/`comparator` 音效、下马世界边界校验、`Mooshroom`/`Bogged` 剪毛、`universal_anger`/`forgive_dead_players` 规则、`Slime` 攻击铁傀儡、`Frog`+群系 `FrogVariant`、战利品 `smokey`/`in_open_water`/`score`/`storage`/`enchantment_level`/`sum` 与 `ExplorationMap` + 制图师探险地图；新增 `tests/todo_loot_items_mobs_tests.cpp`。
+  4. **Wave D — 协议 Session / 天空暗度与月相 / POI 村庄距离 / 世界生成与命令 TODO 清理（`46d3d95`）**：实现 `AttributeId::BlockInteractionRange`（4.5 / 创造 5.0）、`WanderingTrader : AbstractVillager` 交易与游荡目标、骑乘跳跃与载具背包打开、OP 命令反馈广播、`skyDarken` 与月相自动推进、`PoiStorage::sectionsToVillage` 0..6 区段 BFS 与猫/商人/巡逻队刷怪器、末地城潜影贝与鞘翅展示框、林地府邸唤魔者/卫道士/悦灵、地牢箱战利品表、`/locate structure #tag`、`/place feature` 非树特征与 `/place jigsaw` 模板池拼接；新增 `tests/todo_net_world_spawn_tests.cpp`。
+- **注册表 100% 闭环与全量回归**：
+  - 更新 `scripts/generate_blocks_data.py` 并重新生成 `src/generated/blocks_registry.inc`：**1,168 / 1,168（100.0%）** 方块全部为 `supported = true`（`0` 项未支持剩余）。
+  - 进度树 [docs/progress-tree.json](docs/progress-tree.json) 达成 **`done = 110, untested = 0, incomplete = 0, total = 110`**；同步更新 `BLOCK_TODO.md`、`README.md`、`docs/compatibility.md` 与 `TuffMC-Website`。
+  - `tuff_core` 防火墙干净；`cmake --build build -j8` 0 错误；`ctest --test-dir build --output-on-failure -j6`：**148 / 148 全部通过**。
+- **明确没做**：
+  - 未运行真实 26.1 JVM 服务端/客户端全量差分，不声称线上原版等价；
+  - 其余少量非核心/性能/表现层 `// TODO`（如实体热路径虚调用优化、部分粒子/步进音效、闪电苦力怕头颅掉落、`.snbt` 导出、`environment_attribute` 战利品 Provider、客户端 Win32 渲染模型与数据包标签热加载细节）仍诚实保留于源码中。

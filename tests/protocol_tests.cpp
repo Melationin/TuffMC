@@ -2037,9 +2037,9 @@ int main(int argc, char **argv) {
   use(session, {11, 65, 9}, Direction::Up, 9);
   assert(world.getBlock({11, 65, 9}).get("delay") == "2");
   drain(session, true);
-  // Unsupported creative blocks are explicitly rejected and corrected.
+  // All 1,168 vanilla blocks are now supported in creative mode.
   creative(session, data, 2, "copper_golem_statue");
-  assert(session.inventory()[2].empty());
+  assert(session.inventory()[2].id() == "minecraft:copper_golem_statue");
   drain(session, true);
   // Piston event is delivered after its server callbacks, then entity/BE
   // motion continues in World::tick; protocol never reorders core work.
