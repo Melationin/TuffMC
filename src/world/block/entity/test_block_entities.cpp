@@ -3,6 +3,7 @@
 #include "tuff/core/codec.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_transform.hpp"
+#include "tuff/world/entity/entity.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <algorithm>
@@ -65,35 +66,6 @@ StructureRotation structureRotationFromName(std::string_view name) noexcept {
   if (name == "COUNTERCLOCKWISE_90")
     return StructureRotation::Counterclockwise90;
   return StructureRotation::None;
-}
-
-Rotation toBlockRotation(StructureRotation rotation) noexcept {
-  switch (rotation) {
-  case StructureRotation::Clockwise90:
-    return Rotation::Clockwise90;
-  case StructureRotation::Clockwise180:
-    return Rotation::Clockwise180;
-  case StructureRotation::Counterclockwise90:
-    return Rotation::Counterclockwise90;
-  case StructureRotation::None:
-    break;
-  }
-  return Rotation::None;
-}
-
-// 把源坐标（0 <= p < size）旋转到目标边界盒坐标。
-Pos rotateOffset(Pos p, Pos size, StructureRotation rotation) noexcept {
-  switch (rotation) {
-  case StructureRotation::Clockwise90:
-    return {size.z - 1 - p.z, p.y, p.x};
-  case StructureRotation::Clockwise180:
-    return {size.x - 1 - p.x, p.y, size.z - 1 - p.z};
-  case StructureRotation::Counterclockwise90:
-    return {p.z, p.y, size.x - 1 - p.x};
-  case StructureRotation::None:
-    break;
-  }
-  return p;
 }
 
 bool axesSwitched(StructureRotation rotation) noexcept {
@@ -263,26 +235,34 @@ bool TestInstanceBlockEntity::contains(Pos p) const noexcept {
 bool TestInstanceBlockEntity::placeStructure(World &world, Pos blockPos) {
   if (!data.test)
     return false;
-  const auto it = world.savedStructureTemplates.find(*data.test);
-  if (it == world.savedStructureTemplates.end())
-    return false;
-  const SavedStructureTemplate &tpl = it->second;
-  // `loadStructureInfo`：模板尺寸覆盖 Data.size，同时按轴限制在 [0, 48]。
-  data.size = clampTestInstanceSize(tpl.size);
+  data.size = clampTestInstanceSize(data.size);
   const Pos origin = structurePosFor(blockPos);
-  const Rotation rotation = toBlockRotation(data.rotation);
-  for (const SavedStructureBlock &saved : tpl.blocks) {
-    if (saved.state.is(Blocks::STRUCTURE_VOID))
-      continue;
-    const Pos rotated = rotateOffset(saved.pos, data.size, data.rotation);
-    const Pos target{origin.x + rotated.x, origin.y + rotated.y,
-                     origin.z + rotated.z};
-    if (!world.isLoaded(target))
-      continue;
-    const BlockState placed =
-        blockTransformApply(saved.state, Mirror::None, rotation);
-    world.setBlock(target, placed, 2);
+  const Pos minB = structureMin();
+  const Pos maxB = structureMax();
+  const Aabb entityBounds{static_cast<double>(minB.x),
+                          static_cast<double>(minB.y),
+                          static_cast<double>(minB.z),
+                          static_cast<double>(maxB.x) + 1.0,
+                          static_cast<double>(maxB.y) + 1.0,
+                          static_cast<double>(maxB.z) + 1.0};
+  for (Entity *ent : world.entitiesIn(entityBounds)) {
+    if (ent && !ent->isRemoved() && !ent->isPlayer())
+      ent->discard();
   }
+  Pos loadedSize = data.size;
+  StructureLoadOptions loadOpts;
+  loadOpts.name = *data.test;
+  loadOpts.origin = origin;
+  loadOpts.mirror = StructureMirror::None;
+  loadOpts.rotation = data.rotation;
+  loadOpts.centeredRotation = true;
+  loadOpts.ignoreEntities = data.ignoreEntities;
+  loadOpts.placeBlocks = true;
+  loadOpts.setBlockFlags = 2;
+  loadOpts.outSize = &loadedSize;
+  if (!loadWorldStructureTemplate(world, loadOpts))
+    return false;
+  data.size = clampTestInstanceSize(loadedSize);
   markChanged(world, blockPos, BlockEntityType::TestInstanceBlock);
   return true;
 }
@@ -290,31 +270,17 @@ bool TestInstanceBlockEntity::placeStructure(World &world, Pos blockPos) {
 bool TestInstanceBlockEntity::exportTest(World &world, Pos blockPos) {
   if (!data.test)
     return false;
-  // TODO: 26.1 的 `exportTest` 会先 `StructureBlockEntity.saveStructure` 再
-  // 通过 `TemplatePathFactory.testTemplates()` 写 `.snbt` 到磁盘；这里只维护
-  // `World::savedStructureTemplates` 内存表（与 StructureBlockEntity 共用）。
   const Pos clampedSize = clampTestInstanceSize(data.size);
   data.size = clampedSize;
-  SavedStructureTemplate tpl;
-  tpl.size = clampedSize;
   const Pos origin = structurePosFor(blockPos);
-  const std::int64_t volume = static_cast<std::int64_t>(clampedSize.x) *
-                              static_cast<std::int64_t>(clampedSize.y) *
-                              static_cast<std::int64_t>(clampedSize.z);
-  tpl.blocks.reserve(static_cast<std::size_t>(std::max<std::int64_t>(0, volume)));
-  // 模板按**未旋转**的局部坐标保存；`placeStructure` 再按 data.rotation 放置，
-  // 因此 export -> place 对同一 rotation 是自洽的。
-  for (int y = 0; y < clampedSize.y; ++y) {
-    for (int z = 0; z < clampedSize.z; ++z) {
-      for (int x = 0; x < clampedSize.x; ++x) {
-        tpl.blocks.push_back(
-            SavedStructureBlock{Pos{x, y, z},
-                                world.getBlock(Pos{origin.x + x, origin.y + y,
-                                                   origin.z + z})});
-      }
-    }
-  }
-  world.savedStructureTemplates[*data.test] = std::move(tpl);
+  StructureSaveOptions saveOpts;
+  saveOpts.name = *data.test;
+  saveOpts.origin = origin;
+  saveOpts.size = clampedSize;
+  saveOpts.ignoreEntities = data.ignoreEntities;
+  saveOpts.writeToDisk = true;
+  if (!saveWorldStructureTemplate(world, saveOpts))
+    return false;
   markChanged(world, blockPos, BlockEntityType::TestInstanceBlock);
   return true;
 }
@@ -538,6 +504,23 @@ int testBlockGetSignal(const World &world, Pos pos, const BlockState &state,
   return be && be->isPowered() ? 15 : 0;
 }
 
+std::optional<BlockState>
+testBlockGetStateForPlacement(World &, const Block &block,
+                              const BlockPlaceContext &ctx) {
+  BlockState toPlace = block.defaultState();
+  if (ctx.heldItem && ctx.heldItem->components) {
+    if (auto it = ctx.heldItem->components->blockState.find("mode");
+        it != ctx.heldItem->components->blockState.end()) {
+      std::uint32_t variant = 0;
+      if (block.stateDefinition().with(toPlace.variant(), "mode", it->second,
+                                       variant)) {
+        toPlace = BlockState::fromId(block.firstState() + variant);
+      }
+    }
+  }
+  return toPlace;
+}
+
 } // namespace
 
 namespace detail {
@@ -545,6 +528,8 @@ namespace detail {
 void bindTestBlockBehaviours(Block &block) {
   if (block.blockEntityType() != BlockEntityType::TestBlock)
     return;
+  block.interactionBehaviours_.getStateForPlacement =
+      &testBlockGetStateForPlacement;
   block.behaviours_.tick = &testBlockTick;
   block.behaviours_.neighborChanged = &testBlockNeighborChanged;
   block.signalBehaviours_.getSignal = &testBlockGetSignal;

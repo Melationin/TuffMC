@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -113,6 +114,8 @@ struct SignBlockEntity final : BlockEntity {
   SignTextData frontText;
   SignTextData backText;
   bool isWaxed = false;
+  // 26.1 `SignBlockEntity.playerWhoMayEdit`（瞬态字段，不持久化）。
+  std::optional<std::array<std::int32_t, 4>> playerWhoMayEdit;
 
   SignTextData &text(bool isFront) { return isFront ? frontText : backText; }
   const SignTextData &text(bool isFront) const {
@@ -512,6 +515,9 @@ struct BellBlockEntity final : BlockEntity {
   Direction clickDirection = Direction::North;
   bool resonating = false;
   int resonationTicks = 0;
+  std::int64_t lastRingTimestamp = 0;
+  std::vector<int> nearbyEntityIds;
+  bool nearbyEntitiesPopulated = false;
 
   void onHit(World &world, Pos pos, const BlockState &state, Direction dir);
 };
@@ -1207,13 +1213,61 @@ struct StructureBlockEntity final : BlockEntity {
 
   // `StructureBlockEntity.detectSize`：扫描半径 80 内同名 CORNER 方块。
   bool detectSize(World &world, Pos pos);
-  // `StructureBlockEntity.saveStructure(false)`：写入 World 内存模板表。
-  bool saveStructure(World &world, Pos pos);
+  // `StructureBlockEntity.saveStructure`：写入内存表与（若已配置）磁盘 .nbt。
+  bool saveStructure(World &world, Pos pos, bool saveToDisk = true);
   // `StructureBlockEntity.placeStructure` / `loadStructureInfo`。
   bool loadStructure(World &world, Pos pos, bool placeBlocks = true);
 };
 
 static_assert(!std::is_polymorphic_v<StructureBlockEntity>);
+
+// 结构模板路径安全校验与世界磁盘持久化（<worldDir>/generated/<ns>/structures/<path>.nbt）。
+std::optional<std::filesystem::path>
+resolveStructureNbtPath(const std::filesystem::path &worldDir,
+                        std::string_view structureId);
+void setStructureStorageRoot(World &world,
+                             std::optional<std::filesystem::path> root);
+std::optional<std::filesystem::path>
+structureStorageRoot(const World &world);
+
+void setJigsawTemplatePoolRoot(World &world,
+                               std::optional<std::filesystem::path> root);
+std::optional<std::filesystem::path>
+jigsawTemplatePoolRoot(const World &world);
+
+void setTrialSpawnerConfigRoot(std::optional<std::filesystem::path> root);
+std::optional<TrialSpawnerConfig>
+resolveTrialSpawnerConfig(std::string_view configId);
+
+struct StructureSaveOptions {
+  std::string name;
+  std::string author;
+  Pos origin{};
+  Pos size{};
+  bool ignoreEntities = true;
+  bool writeToDisk = true;
+  std::vector<BlockRef> ignoreBlocks;
+};
+
+struct StructureLoadOptions {
+  std::string name;
+  Pos origin{};
+  StructureMirror mirror = StructureMirror::None;
+  StructureRotation rotation = StructureRotation::None;
+  bool centeredRotation = false;
+  bool ignoreEntities = true;
+  bool placeBlocks = true;
+  float integrity = 1.0F;
+  std::int64_t seed = 0;
+  int setBlockFlags = 2;
+  std::string *outAuthor = nullptr;
+  Pos *outSize = nullptr;
+};
+
+bool saveWorldStructureTemplate(World &world,
+                                const StructureSaveOptions &opts);
+bool loadWorldStructureTemplate(World &world,
+                                const StructureLoadOptions &opts);
 
 // ---------------------------------------------------------------------------
 // 24b. JigsawBlockEntity（`JigsawBlockEntity.java` + `JigsawBlock.java`）
@@ -1384,6 +1438,16 @@ bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
 // 更新末影箱开启计数并发送 BlockEvent(1, openCount)。
 void enderChestUpdateOpenCount(World &world, Pos pos, const BlockState &state,
                                int delta);
+
+// 告示牌编辑权限、正反面朝向与纯文本校验（SignBlock / SignBlockEntity）。
+bool signIsFacingFront(const BlockState &state, float playerYaw);
+bool signHasEditableText(const SignBlockEntity &sign, bool isFront);
+bool signCanPlayerEdit(const SignBlockEntity &sign, const Entity *player);
+
+// 讲台书本状态重置与翻页红石 2-tick 脉冲（LecternBlock.resetBookState / signalPageChange）。
+bool lecternResetBookState(World &world, Pos pos, const BlockState &state,
+                           Entity *sourceEntity = nullptr, bool hasBook = false);
+void lecternSignalPageChange(World &world, Pos pos, const BlockState &state);
 
 // 驱动可疑方块计划刻（`BrushableBlock.tick`：执行重置回退与重力下落检查）。
 void tickBrushableBlock(World &world, Pos pos);

@@ -146,6 +146,12 @@ public:
   void setSelectedSlot(int slot);
   const ItemStack &getEnderChestItem(int slot) const;
   void setEnderChestItem(int slot, ItemStack stack);
+  std::array<ItemStack, 27> &enderChestInventory() noexcept {
+    return enderChest;
+  }
+  const std::array<ItemStack, 27> &enderChestInventory() const noexcept {
+    return enderChest;
+  }
   void syncInventoryFromSession(const std::array<ItemStack, 41> &inv,
                                 int selected);
   void tick(World &world) override;

@@ -351,11 +351,11 @@ void testAudit15SpawnerAndBeehive() {
     nbt::Tag spawnData = nbt::Tag::makeCompound();
     spawnData.put("entity", std::move(entityNbt));
     spawner->spawnData = std::move(spawnData);
-    spawner->spawnCount = 1;
-    spawner->spawnRange = 1;
+    spawner->spawnCount = 4;
+    spawner->spawnRange = 2;
     spawner->spawnDelay = 0;
 
-    auto player = std::make_shared<ServerPlayer>(w, Vec3{8.5, 64.0, 9.5}, "P");
+    auto player = std::make_shared<ServerPlayer>(w, Vec3{12.5, 64.0, 9.5}, "P");
     w.addEntity(player);
 
     // Run full world.tick() so blockEvent(1, 0) from spawnerDelay executes too.
@@ -390,11 +390,11 @@ void testAudit15SpawnerAndBeehive() {
     auto spawner = blockEntityCast<SpawnerBlockEntity>(w.getBlockEntity(pos));
     assert(spawner != nullptr);
     spawner->setEntityId("minecraft:skeleton");
-    spawner->spawnCount = 1;
-    spawner->spawnRange = 1;
+    spawner->spawnCount = 4;
+    spawner->spawnRange = 2;
     spawner->spawnDelay = 0;
 
-    auto player = std::make_shared<ServerPlayer>(w, Vec3{8.5, 64.0, 9.5}, "P");
+    auto player = std::make_shared<ServerPlayer>(w, Vec3{12.5, 64.0, 9.5}, "P");
     w.addEntity(player);
     blockEntityTypeDesc(BlockEntityType::MobSpawner)
         .tickServer(w, pos, w.getBlock(pos), *spawner);

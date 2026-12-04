@@ -1,15 +1,36 @@
 #include "network/session_internal.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_special_use.hpp"
+#include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/item/item_wire_codec.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 namespace tuff::net {
+
+namespace {
+
+bool stackHasEnchantmentTag(const ItemStack &stack, std::string_view tag) {
+  if (!stack.components)
+    return false;
+  for (const auto &[id, level] : stack.components->enchantments) {
+    if (level <= 0)
+      continue;
+    if (const auto *spec = findEnchantmentSpec(id);
+        spec && enchantmentInTag(*spec, tag)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
 
 void Session::acknowledge(int sequence) {
   if (sequence < 0)
@@ -165,25 +186,50 @@ void Session::playerAction(Reader &in) {
       // loot can inspect its stored components (ServerLevel / Block.java).
       const auto capturedBe =
           survival ? world_->getBlockEntity(targetPos) : nullptr;
+      const ItemStack held = survival ? currentHeld() : ItemStack{};
+      BlockState destroyState = old;
+      if (survival && old.is(Blocks::DECORATED_POT) && !held.empty() &&
+          held.item() &&
+          itemHasTag(*held.item(), "minecraft:breaks_decorated_pots")
+              .value_or(false) &&
+          !stackHasEnchantmentTag(
+              held, "#minecraft:prevents_decorated_pot_shattering")) {
+        destroyState = old.with(PropertyKind::Cracked, std::uint8_t{1});
+        world_->setBlock(targetPos, destroyState, 260);
+      }
       // Creative destruction has no drops, including the counterpart base of
       // a piston head. Keep setBlock's normal update/removal paths.
-      old.block().playerWillDestroy(*world_, targetPos, old, creative);
+      destroyState.block().playerWillDestroy(*world_, targetPos, destroyState,
+                                             creative);
       // ServerPlayerGameMode.destroyBlock -> Level.removeBlock(pos, false):
       // creative breaking keeps the water of a waterlogged host.
       const bool removed = world_->removeBlock(targetPos);
-      if (removed && !old.isAir()) {
+      if (removed && !destroyState.isAir()) {
         world_->gameEvent(GameEventId::BlockDestroy, targetPos,
-                          GameEventContext::of(playerEntity_.get(), old));
+                          GameEventContext::of(playerEntity_.get(),
+                                               destroyState));
       }
-      if (survival && removed && !old.isAir()) {
-        ItemStack held = currentHeld();
-        if (blockCanHarvestWithTool(old, held)) {
+      if (survival && removed && !destroyState.isAir()) {
+        if (blockCanHarvestWithTool(destroyState, held)) {
           BlockLootOptions opts;
           opts.tool = &held;
           opts.breaker = playerEntity_.get();
           opts.blockEntity = capturedBe.get();
-          world_->dropBlockLoot(targetPos, old, opts);
-          old.block().playerDestroy(*world_, targetPos, old);
+          world_->dropBlockLoot(targetPos, destroyState, opts);
+          destroyState.block().playerDestroy(*world_, targetPos, destroyState);
+        }
+        if ((destroyState.is(Blocks::BEEHIVE) ||
+             destroyState.is(Blocks::BEE_NEST)) &&
+            !stackHasEnchantmentTag(
+                held, "#minecraft:prevents_bee_spawns_when_mining")) {
+          if (auto hive = blockEntityCast<BeehiveBlockEntity>(capturedBe)) {
+            hive->emptyAllLivingFromHive(*world_, targetPos, destroyState,
+                                         playerEntity_.get(),
+                                         BeeReleaseStatus::Emergency);
+            world_->updateNeighbourForOutputSignal(targetPos,
+                                                   destroyState.block());
+            hive->angerNearbyBees(*world_, targetPos, playerEntity_.get());
+          }
         }
         if (old.block().metadata().hardness > 0.0f && !held.empty() &&
             held.item() && held.item()->isDamageable()) {
@@ -429,7 +475,15 @@ void Session::useItemOn(Reader &in) {
     useCtx.sourceEntity = playerEntity_.get();
     useCtx.userData = this;
     useCtx.openContainer = [](void *ud, Pos p, const BlockState &s) {
-      static_cast<Session *>(ud)->openContainerScreen(p, s);
+      auto *self = static_cast<Session *>(ud);
+      if (s.is(Blocks::ENDER_CHEST)) {
+        self->openEnderChestScreen(p);
+      } else if (s.is(Blocks::LECTERN)) {
+        self->openLecternScreen(p);
+      } else {
+        self->closeEnderOrLecternContainer(false);
+        self->openContainerScreen(p, s);
+      }
     };
     useCtx.sleepInBed = [](void *ud, Pos p) {
       auto *self = static_cast<Session *>(ud);
@@ -481,8 +535,36 @@ void Session::useItemOn(Reader &in) {
       setSlot(handSlot,
               nextHeld.count > 0 ? std::move(nextHeld) : ItemStack{});
     }
-    blockConsumed = usedItemOn ||
-                    old.block().useWithoutItem(*world_, clicked, old, useCtx);
+    const bool mayBuildHere =
+        playerEntity_ ? playerEntity_->mayBuild
+                      : (gameMode_ == 0 || gameMode_ == 1);
+    const BlockEntityType oldBeType = old.block().blockEntityType();
+    bool callUseWithoutItem = !usedItemOn;
+    if (callUseWithoutItem &&
+        (oldBeType == BlockEntityType::CommandBlock ||
+         oldBeType == BlockEntityType::StructureBlock ||
+         oldBeType == BlockEntityType::Jigsaw ||
+         oldBeType == BlockEntityType::TestBlock ||
+         oldBeType == BlockEntityType::TestInstanceBlock) &&
+        !canUseGameMasterBlocks()) {
+      callUseWithoutItem = false;
+    }
+    std::shared_ptr<SignBlockEntity> signBeforeUse;
+    if (callUseWithoutItem && SignBlockEntity::matchesType(oldBeType)) {
+      signBeforeUse = world_->getBlockEntity<SignBlockEntity>(clicked);
+      if (signBeforeUse && !signBeforeUse->isWaxed &&
+          (!mayBuildHere ||
+           !signCanPlayerEdit(*signBeforeUse, playerEntity_.get()))) {
+        callUseWithoutItem = false;
+      }
+    }
+    const bool usedWithoutItem =
+        callUseWithoutItem &&
+        old.block().useWithoutItem(*world_, clicked, old, useCtx);
+    blockConsumed = usedItemOn || usedWithoutItem;
+    if (usedWithoutItem && signBeforeUse && !signBeforeUse->isWaxed) {
+      tryOpenSignEditorAfterUse(clicked, old);
+    }
   }
   const Item *heldItemDef = held.empty() ? nullptr : held.item();
   const bool hasBlockToPlace =
@@ -553,6 +635,102 @@ void Session::useItemOn(Reader &in) {
           state.block().setPlacedBy(*world_, target, state);
           world_->gameEvent(GameEventId::BlockPlace, target,
                             GameEventContext::of(playerEntity_.get(), state));
+          if (SignBlockEntity::matchesType(state.block().blockEntityType())) {
+            const bool hasBlockEntityData =
+                held.components &&
+                held.components->extraComponents.find(
+                    "minecraft:block_entity_data") !=
+                    held.components->extraComponents.end();
+            if (!hasBlockEntityData) {
+              if (auto sign = world_->getBlockEntity<SignBlockEntity>(target)) {
+                if (playerEntity_)
+                  sign->playerWhoMayEdit = playerEntity_->uuid;
+                sendSignEditorPacket(target, true);
+              }
+            }
+          }
+          if (state.is(Blocks::DECORATED_POT) && held.components) {
+            if (auto it = held.components->extraComponents.find(
+                    "minecraft:pot_decorations");
+                it != held.components->extraComponents.end() &&
+                it->second.isList()) {
+              world_->ensureBlockEntity(target, state);
+              if (auto pot = decoratedPotEntityAt(*world_, target)) {
+                const auto &list = it->second.asList();
+                for (std::size_t idx = 0; idx < DecoratedPotBlockEntity::kSides;
+                     ++idx) {
+                  if (idx < list.size() && list[idx].isString() &&
+                      !list[idx].asString().empty()) {
+                    pot->sherds[idx] = list[idx].asString();
+                  } else {
+                    pot->sherds[idx] = "minecraft:brick";
+                  }
+                }
+                pot->hasSherds = !pot->decorationsEmpty();
+                storageSetChanged(*world_, target,
+                                  BlockEntityType::DecoratedPot);
+              }
+            }
+          }
+          if (state.is(Blocks::LECTERN) && creativeMode && held.components) {
+            if (auto it = held.components->extraComponents.find(
+                    "minecraft:block_entity_data");
+                it != held.components->extraComponents.end() &&
+                it->second.isCompound()) {
+              if (const nbt::Tag *bookTag = it->second.get("Book")) {
+                if (auto book = decodeItemStackNbt(*bookTag);
+                    book && !book->empty()) {
+                  world_->ensureBlockEntity(target, state);
+                  if (auto lectern = lecternEntityAt(*world_, target)) {
+                    lectern->setBook(*book);
+                    if (const nbt::Tag *pageTag = it->second.get("Page");
+                        pageTag && pageTag->isInteger()) {
+                      lectern->page = std::clamp(
+                          static_cast<int>(pageTag->asNumber()), 0,
+                          std::max(0, lectern->pageCount() - 1));
+                    }
+                    const BlockState curState = world_->getBlock(target);
+                    if (propertyValue(curState, PropertyKind::HasBook, 0) ==
+                        0) {
+                      world_->setBlock(
+                          target,
+                          curState.with(PropertyKind::HasBook, std::uint8_t{1}),
+                          3);
+                    }
+                    storageSetChanged(*world_, target,
+                                      BlockEntityType::Lectern);
+                  }
+                }
+              }
+            }
+          }
+          if (state.is(Blocks::STRUCTURE_BLOCK) && playerEntity_) {
+            world_->ensureBlockEntity(target, state);
+            if (auto sb = structureBlockEntityAt(*world_, target)) {
+              sb->author = playerEntity_->username;
+              storageSetChanged(*world_, target,
+                                BlockEntityType::StructureBlock);
+            }
+          }
+          if (state.block().blockEntityType() ==
+                  BlockEntityType::CommandBlock &&
+              canUseGameMasterBlocks() && held.components) {
+            if (auto it = held.components->extraComponents.find(
+                    "minecraft:block_entity_data");
+                it != held.components->extraComponents.end() &&
+                it->second.isCompound()) {
+              nbt::Tag patchTag = it->second;
+              patchTag.put("id", nbt::Tag::makeString("minecraft:command_block"));
+              patchTag.put("x", nbt::Tag::makeInt(target.x));
+              patchTag.put("y", nbt::Tag::makeInt(target.y));
+              patchTag.put("z", nbt::Tag::makeInt(target.z));
+              if (auto loaded = loadBlockEntityFromNbt(patchTag, state)) {
+                world_->setBlockEntity(std::move(loaded));
+                if (auto cmd = commandBlockEntityAt(*world_, target))
+                  cmd->setAutomatic(*world_, target, cmd->automatic);
+              }
+            }
+          }
           if (held.components && !held.components->empty() &&
               isContainerBlockEntityType(blockEntityTypeForBlock(state))) {
             ensureContainerBlockEntity(*world_, target, state);

@@ -369,7 +369,7 @@ void testFullStateMachine() {
   const Pos pos{8, 64, 8};
   auto spawner = placeTrialSpawner(world, pos);
   assert(spawner != nullptr);
-  spawner->overrideEntityToSpawn("minecraft:pig");
+  spawner->overrideEntityToSpawn("minecraft:zombie");
   spawner->normalConfig.spawnRange = 1;
   spawner->normalConfig.ticksBetweenSpawn = 1;
   spawner->normalConfig.totalMobs = 2;
@@ -392,15 +392,15 @@ void testFullStateMachine() {
   assert(stateAt(world, pos) == TrialSpawnerState::Active);
   assert(!spawner->registeredPlayers.empty());
 
-  // 检测后会延迟 40 刻再生成；两只猪全部生成。
+  // 检测后会延迟 40 刻再生成；两只僵尸全部生成。
   for (int i = 0; i < 120 && spawner->totalMobsSpawned < 2; ++i)
     tickOnce(world, pos, *spawner);
   assert(spawner->totalMobsSpawned == 2);
-  assert(countMobs(world, "minecraft:pig") == 2);
+  assert(countMobs(world, "minecraft:zombie") == 2);
   assert(spawner->currentMobs.size() == 2);
 
   // 杀死全部已生成生物 -> ACTIVE 检测到 finish -> WAITING_FOR_REWARD_EJECTION。
-  discardMobs(world, "minecraft:pig");
+  discardMobs(world, "minecraft:zombie");
   tickOnce(world, pos, *spawner);
   assert(spawner->currentMobs.empty());
   assert(stateAt(world, pos) ==
@@ -458,7 +458,7 @@ void testOminousFlow() {
   const Pos pos{8, 64, 8};
   auto spawner = placeTrialSpawner(world, pos);
   assert(spawner != nullptr);
-  spawner->overrideEntityToSpawn("minecraft:pig");
+  spawner->overrideEntityToSpawn("minecraft:zombie");
   spawner->normalConfig.spawnRange = 1;
   spawner->normalConfig.ticksBetweenSpawn = 1;
 

@@ -627,6 +627,10 @@ void Session::containerButtonClick(Reader &in) {
       phase_ != Phase::Play || !world_) {
     return;
   }
+  if (openContainer_->isLecternMenu) {
+    handleLecternButtonClick(buttonId);
+    return;
+  }
   if (openContainer_->stationKind == StationMenuKind::Stonecutter) {
     if (!world_->isLoaded(openContainer_->pos) ||
         !hasChunk(openContainer_->pos) ||

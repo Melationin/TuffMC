@@ -403,7 +403,7 @@ void Session::detachFromWorld() {
     return;
   detachingFromWorld_ = true;
   clearBlockDestructionProgress();
-  closeOpenContainer(false);
+  closeAnyOpenContainer(false);
   detachPlayerEntity();
   for (auto &[_, token] : chunkGenerations_) {
     if (token)
@@ -1159,7 +1159,7 @@ void Session::switchOrRespawnDimension(World &targetWorld,
       (targetWorld.minY() & 15) != 0)
     throw ProtocolError("network dimension height must be section-aligned");
   if (openContainer_)
-    closeOpenContainer(true);
+    closeAnyOpenContainer(true);
   World *const oldWorld = world_;
   if (playerEntity_ && !playerEntity_->isRemoved()) {
     playerEntity_->stopRiding();
@@ -1810,7 +1810,12 @@ void Session::play(int id, Reader &in) {
     chunksPerBatch_ =
         static_cast<int>(std::clamp(desired, 1.0f, float(chunkBatchLimit_)));
   } else if (is("container_click")) {
-    containerClick(in);
+    if (openContainer_ &&
+        (openContainer_->isEnderChestMenu || openContainer_->isLecternMenu)) {
+      handleEnderOrLecternContainerClick(in);
+    } else {
+      containerClick(in);
+    }
   } else if (is("set_beacon")) {
     handleSetBeaconPacket(in);
   } else if (is("set_command_block")) {
@@ -1825,12 +1830,19 @@ void Session::play(int id, Reader &in) {
     handleSetTestBlockPacket(in);
   } else if (is("test_instance_block_action")) {
     handleTestInstanceBlockActionPacket(in);
+  } else if (is("sign_update")) {
+    handleSignUpdatePacket(in);
   } else if (is("container_button_click")) {
     containerButtonClick(in);
   } else if (is("container_slot_state_changed")) {
     containerSlotStateChanged(in);
   } else if (is("container_close")) {
-    containerClose(in);
+    if (openContainer_ &&
+        (openContainer_->isEnderChestMenu || openContainer_->isLecternMenu)) {
+      handleEnderOrLecternContainerClose(in);
+    } else {
+      containerClose(in);
+    }
   } else if (is("client_command")) {
     const int action = in.varInt();
     if (!in.empty())
@@ -2390,7 +2402,7 @@ void Session::handlePlayerDied(const DamageSource &) {
       if (!carriedItem_.empty())
         dropTransientSlot(carriedItem_);
     }
-    closeOpenContainer(true);
+    closeAnyOpenContainer(true);
   }
   if (!world_->rules.keepInventory) {
     for (int i = 0; i < static_cast<int>(inventory_.size()); ++i) {
@@ -2713,7 +2725,7 @@ void Session::tick() {
       }
     }
     refreshChunkView();
-    syncOpenContainer();
+    syncAnyOpenContainer();
     sendChunkBatch();
     if (joinPositionPending_ && !sentChunks_.empty()) {
       if (respawning_)

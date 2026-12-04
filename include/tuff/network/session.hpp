@@ -392,9 +392,23 @@ private:
   void playerAction(Reader &);
   void creativeSlot(Reader &);
   void openContainerScreen(Pos, const BlockState &);
+  void openEnderChestScreen(Pos pos);
+  void openLecternScreen(Pos pos);
   void closeOpenContainer(bool sendPacket);
+  void closeEnderOrLecternContainer(bool sendPacket);
+  void closeAnyOpenContainer(bool sendPacket);
   void syncOpenContainer();
+  void syncEnderOrLecternContainer();
+  void syncAnyOpenContainer();
   void sendContainerContent();
+  void sendEnderOrLecternContent();
+  void sendLecternMenuData(bool force = false);
+  void handleLecternButtonClick(int buttonId);
+  void handleEnderOrLecternContainerClick(Reader &in);
+  void handleEnderOrLecternContainerClose(Reader &in);
+  void handleSignUpdatePacket(Reader &in);
+  void tryOpenSignEditorAfterUse(Pos pos, const BlockState &state);
+  void sendSignEditorPacket(Pos pos, bool isFrontText);
   void sendExperience();
   void sendMobEffectUpdate(int entityId, const MobEffectInstance &effect,
                            bool blend = false);
@@ -604,6 +618,9 @@ private:
     int lastMerchantLevel = 0;
     bool isCraftingMenu = false;
     bool isBeaconMenu = false;
+    bool isEnderChestMenu = false;
+    bool isLecternMenu = false;
+    int lastLecternPage = -1;
     std::array<int, 3> lastBeaconData{{-1, -1, -1}};
     std::array<ItemStack, 10> craftingSlots{};
     int lastFurnaceLitTime = -1;
@@ -612,6 +629,7 @@ private:
     int lastFurnaceCookTotal = -1;
   };
   std::optional<OpenContainer> openContainer_;
+  std::array<ItemStack, 27> enderChestFallback_{};
   bool syncingPlayerEquipment_ = false;
   int nextContainerId_ = 1;
   ItemStack carriedItem_;

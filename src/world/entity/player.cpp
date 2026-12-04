@@ -945,6 +945,22 @@ void ServerPlayer::addAdditionalSaveData(nbt::Tag &compound) const {
                                              raidOmenPosition_->y,
                                              raidOmenPosition_->z}));
   }
+  {
+    std::vector<nbt::Tag> ecList;
+    for (int i = 0; i < static_cast<int>(enderChest.size()); ++i) {
+      const ItemStack &st = enderChest[static_cast<std::size_t>(i)];
+      if (st.empty())
+        continue;
+      nbt::Tag entry = encodeItemStackNbt(st, true);
+      if (!entry.isCompound())
+        entry = nbt::Tag::makeCompound();
+      entry.put("Slot", nbt::Tag::makeByte(static_cast<std::int8_t>(i)));
+      ecList.push_back(std::move(entry));
+    }
+    nbt_util::putTag(
+        compound, "EnderItems",
+        nbt::Tag::makeList(ecList.empty() ? 0 : 10, std::move(ecList)));
+  }
 }
 
 void ServerPlayer::readAdditionalSaveData(const nbt::Tag &compound) {
@@ -966,6 +982,25 @@ void ServerPlayer::readAdditionalSaveData(const nbt::Tag &compound) {
     raidOmenPosition_ = Pos{ints[0], ints[1], ints[2]};
   } else {
     raidOmenPosition_.reset();
+  }
+  enderChest.fill({});
+  if (const nbt::Tag *ecTag = nbt_util::getField(compound, "EnderItems");
+      ecTag && ecTag->isList()) {
+    for (const nbt::Tag &entry : ecTag->asList()) {
+      if (!entry.isCompound())
+        continue;
+      const nbt::Tag *slotTag = entry.get("Slot");
+      if (!slotTag || !slotTag->isInteger())
+        continue;
+      const int slot =
+          slotTag->isByte()
+              ? static_cast<int>(static_cast<std::uint8_t>(slotTag->asNumber()))
+              : static_cast<int>(slotTag->asNumber());
+      if (slot < 0 || slot >= static_cast<int>(enderChest.size()))
+        continue;
+      if (auto decoded = decodeItemStackNbt(entry); decoded && !decoded->empty())
+        enderChest[static_cast<std::size_t>(slot)] = std::move(*decoded);
+    }
   }
 }
 

@@ -115,13 +115,13 @@ std::shared_ptr<SpawnerBlockEntity> placeSpawner(World &world, Pos pos) {
   return world.getBlockEntity<SpawnerBlockEntity>(pos);
 }
 
-std::size_t countPigs(World &world) {
-  std::size_t pigs = 0;
+std::size_t countMobs(World &world, std::string_view typeId) {
+  std::size_t count = 0;
   for (Entity *entity : world.entitiesIn(Aabb{0, 60, 0, 16, 70, 16})) {
-    if (entity && entity->typeName() == "minecraft:pig")
-      ++pigs;
+    if (entity && entity->typeName() == typeId)
+      ++count;
   }
-  return pigs;
+  return count;
 }
 
 // 1. 全部 9 个字段的往返（含 Tag 类型与键序），以及 extraNbt 的原样保留。
@@ -333,7 +333,7 @@ void testServerTickSpawning() {
     }
   auto spawner = placeSpawner(world, pos);
   assert(spawner != nullptr);
-  spawner->setEntityId("minecraft:pig");
+  spawner->setEntityId("minecraft:zombie");
   spawner->spawnDelay = 1;
   spawner->minSpawnDelay = 200;
   spawner->maxSpawnDelay = 800;
@@ -348,7 +348,7 @@ void testServerTickSpawning() {
   // 没有玩家：delay 不推进。
   desc.tickServer(world, pos, world.getBlock(pos), *spawner);
   assert(spawner->spawnDelay == 1);
-  assert(countPigs(world) == 0);
+  assert(countMobs(world, "minecraft:zombie") == 0);
 
   // 玩家在范围内：Delay 1 -> 0（本刻只递减），下一 tick 才会生成。
   auto player = spawnPlayer(world, Vec3{8.5, 64.0, 9.5}, "Tester");
@@ -356,10 +356,10 @@ void testServerTickSpawning() {
   desc.tickServer(world, pos, world.getBlock(pos), *spawner);
   assert(spawner->spawnDelay == 0);
 
-  // 生成一只猪。
+  // 生成一只僵尸（暗室空气区域符合 26.1 Monster SpawnPlacements）。
   desc.tickServer(world, pos, world.getBlock(pos), *spawner);
-  const std::size_t pigs = countPigs(world);
-  assert(pigs >= 1);
+  const std::size_t zombies = countMobs(world, "minecraft:zombie");
+  assert(zombies >= 1);
   // 生成后 delay() 重排：落在 [minSpawnDelay, maxSpawnDelay)。
   assert(spawner->spawnDelay >= spawner->minSpawnDelay);
   assert(spawner->spawnDelay < spawner->maxSpawnDelay);
@@ -370,7 +370,7 @@ void testServerTickSpawning() {
   spawner->spawnDelay = 0;
   for (int i = 0; i < 16 && spawner->spawnDelay < spawner->minSpawnDelay; ++i) {
     desc.tickServer(world, pos, world.getBlock(pos), *spawner);
-    assert(countPigs(world) == pigs);
+    assert(countMobs(world, "minecraft:zombie") == zombies);
   }
   assert(spawner->spawnDelay >= spawner->minSpawnDelay);
 
@@ -385,7 +385,7 @@ void testServerTickSpawning() {
       }
     auto disabledSpawner = placeSpawner(disabled, pos);
     assert(disabledSpawner != nullptr);
-    disabledSpawner->setEntityId("minecraft:pig");
+    disabledSpawner->setEntityId("minecraft:zombie");
     disabledSpawner->spawnCount = 1;
     disabledSpawner->spawnRange = 1;
     disabledSpawner->spawnDelay = 0;
@@ -396,7 +396,7 @@ void testServerTickSpawning() {
     disabled.applyGameRules(rules);
     desc.tickServer(disabled, pos, disabled.getBlock(pos), *disabledSpawner);
     assert(disabledSpawner->spawnDelay == 0);
-    assert(countPigs(disabled) == 0);
+    assert(countMobs(disabled, "minecraft:zombie") == 0);
     // 刷怪蛋也被拒绝（`SpawnEggItem.useOn` 的 FAIL 分支）。
     assert(!Blocks::SPAWNER.useItemOn(disabled, pos, disabled.getBlock(pos),
                                       [&] {
