@@ -1,5 +1,6 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_leaves.hpp"
+#include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/world.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 
@@ -92,6 +93,46 @@ void bindInteractionBehaviours(Block &block) {
 }
 } // namespace detail
 
+void BlockInteractionBehaviours::PlayerWillDestroySlot::operator()(
+    World &world, Pos pos, const BlockState &state, bool creative) const {
+  if (withTool)
+    withTool(world, pos, state, creative, ItemStack{});
+  else if (legacy)
+    legacy(world, pos, state, creative);
+}
+
+void BlockInteractionBehaviours::PlayerWillDestroySlot::operator()(
+    World &world, Pos pos, const BlockState &state, bool creative,
+    const ItemStack &tool) const {
+  if (withTool)
+    withTool(world, pos, state, creative, tool);
+  else if (legacy)
+    legacy(world, pos, state, creative);
+}
+
+void BlockInteractionBehaviours::PlayerDestroySlot::operator()(
+    World &world, Pos pos, const BlockState &state) const {
+  if (withTool)
+    withTool(world, pos, state, ItemStack{});
+  else if (legacy)
+    legacy(world, pos, state);
+}
+
+void BlockInteractionBehaviours::PlayerDestroySlot::operator()(
+    World &world, Pos pos, const BlockState &state,
+    const ItemStack &tool) const {
+  if (withTool)
+    withTool(world, pos, state, tool);
+  else if (legacy)
+    legacy(world, pos, state);
+}
+
+void Block::attack(World &world, Pos pos, const BlockState &state,
+                   const BlockUseContext &ctx) const {
+  if (interactionBehaviours_.attack)
+    interactionBehaviours_.attack(world, pos, state, ctx);
+}
+
 bool Block::useItemOn(World &world, Pos pos, const BlockState &state,
                       const BlockUseContext &ctx) const {
   return interactionBehaviours_.useItemOn &&
@@ -137,9 +178,21 @@ void Block::playerWillDestroy(World &world, Pos pos, const BlockState &state,
     interactionBehaviours_.playerWillDestroy(world, pos, state, creative);
 }
 
+void Block::playerWillDestroy(World &world, Pos pos, const BlockState &state,
+                              bool creative, const ItemStack &tool) const {
+  if (interactionBehaviours_.playerWillDestroy)
+    interactionBehaviours_.playerWillDestroy(world, pos, state, creative, tool);
+}
+
 void Block::playerDestroy(World &world, Pos pos, const BlockState &state) const {
   if (interactionBehaviours_.playerDestroy)
     interactionBehaviours_.playerDestroy(world, pos, state);
+}
+
+void Block::playerDestroy(World &world, Pos pos, const BlockState &state,
+                          const ItemStack &tool) const {
+  if (interactionBehaviours_.playerDestroy)
+    interactionBehaviours_.playerDestroy(world, pos, state, tool);
 }
 
 bool Block::isValidBonemealTarget(const World &world, Pos pos,

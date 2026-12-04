@@ -658,6 +658,19 @@ struct ExplosionHitContext {
 };
 
 class Entity;
+class World;
+
+// 对应原版 26.1 `ExplosionDamageCalculator`：允许调用方（如 `RespawnAnchorBlock.explode`）
+// 在爆炸射线路径上覆写指定格子的抗爆值或可破坏判定，保持零堆分配与零虚表开销。
+struct ExplosionDamageCalculator {
+  void *userData = nullptr;
+  std::optional<float> (*getBlockExplosionResistance)(
+      void *userData, const World &world, Pos pos, const BlockState &state,
+      const FluidState &fluid,
+      std::optional<float> defaultResistance) = nullptr;
+  bool (*shouldBlockExplode)(void *userData, const World &world, Pos pos,
+                             const BlockState &state, float power) = nullptr;
+};
 
 // `Block::useItemOn` / `Block::useWithoutItem` 玩家交互上下文：通过回调解耦容器界面打开与睡眠逻辑，
 // 使 `world/block` 层不依赖 `network/session`。
@@ -671,6 +684,7 @@ struct BlockUseContext {
   double hitZ = 0.5;
   bool sneaking = false;
   bool creative = true;
+  int permissionLevel = 0;
   const ItemStack *heldItem = nullptr;
   bool *consumeHeldItem = nullptr;
   Entity *sourceEntity = nullptr;

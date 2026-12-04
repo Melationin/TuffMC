@@ -3,6 +3,7 @@
 // 笛卡尔积状态定义与位域布局、`Block` 注册表单例、`BlockRef` 轻量句柄、`BlockBehaviours`
 // 静态行为分发表，以及编译期/启动期只读分类表与属性访问器。
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <map>
@@ -554,6 +555,8 @@ struct BlockEntityBehaviours {
 
 // 玩家交互、放置、存活判定、破坏与骨粉催熟分发表：在注册期由 `bindInteractionBehaviours` 一次性绑定。
 struct BlockInteractionBehaviours {
+  using AttackFn = void (*)(World &world, Pos pos, const BlockState &state,
+                            const BlockUseContext &ctx);
   using UseItemOnFn = bool (*)(World &world, Pos pos, const BlockState &state,
                                const BlockUseContext &ctx);
   using UseWithoutItemFn = bool (*)(World &world, Pos pos,
@@ -569,8 +572,83 @@ struct BlockInteractionBehaviours {
                                  const BlockState &state);
   using PlayerWillDestroyFn = void (*)(World &world, Pos pos,
                                        const BlockState &state, bool creative);
+  using PlayerWillDestroyWithToolFn = void (*)(World &world, Pos pos,
+                                               const BlockState &state,
+                                               bool creative,
+                                               const ItemStack &tool);
   using PlayerDestroyFn = void (*)(World &world, Pos pos,
                                    const BlockState &state);
+  using PlayerDestroyWithToolFn = void (*)(World &world, Pos pos,
+                                           const BlockState &state,
+                                           const ItemStack &tool);
+  struct PlayerWillDestroySlot {
+    PlayerWillDestroyFn legacy = nullptr;
+    PlayerWillDestroyWithToolFn withTool = nullptr;
+    constexpr PlayerWillDestroySlot() = default;
+    constexpr PlayerWillDestroySlot(std::nullptr_t) {}
+    constexpr PlayerWillDestroySlot(PlayerWillDestroyFn fn) : legacy(fn) {}
+    constexpr PlayerWillDestroySlot(PlayerWillDestroyWithToolFn fn)
+        : withTool(fn) {}
+    template <typename F>
+      requires(!std::is_same_v<std::decay_t<F>, PlayerWillDestroySlot> &&
+               !std::is_same_v<std::decay_t<F>, std::nullptr_t> &&
+               std::is_convertible_v<F, PlayerWillDestroyFn>)
+    constexpr PlayerWillDestroySlot(F fn)
+        : legacy(static_cast<PlayerWillDestroyFn>(fn)) {}
+    template <typename F>
+      requires(!std::is_same_v<std::decay_t<F>, PlayerWillDestroySlot> &&
+               !std::is_same_v<std::decay_t<F>, std::nullptr_t> &&
+               !std::is_convertible_v<F, PlayerWillDestroyFn> &&
+               std::is_convertible_v<F, PlayerWillDestroyWithToolFn>)
+    constexpr PlayerWillDestroySlot(F fn)
+        : withTool(static_cast<PlayerWillDestroyWithToolFn>(fn)) {}
+    constexpr explicit operator bool() const noexcept {
+      return legacy != nullptr || withTool != nullptr;
+    }
+    constexpr bool operator==(std::nullptr_t) const noexcept {
+      return !static_cast<bool>(*this);
+    }
+    constexpr bool operator!=(std::nullptr_t) const noexcept {
+      return static_cast<bool>(*this);
+    }
+    void operator()(World &world, Pos pos, const BlockState &state,
+                    bool creative) const;
+    void operator()(World &world, Pos pos, const BlockState &state,
+                    bool creative, const ItemStack &tool) const;
+  };
+  struct PlayerDestroySlot {
+    PlayerDestroyFn legacy = nullptr;
+    PlayerDestroyWithToolFn withTool = nullptr;
+    constexpr PlayerDestroySlot() = default;
+    constexpr PlayerDestroySlot(std::nullptr_t) {}
+    constexpr PlayerDestroySlot(PlayerDestroyFn fn) : legacy(fn) {}
+    constexpr PlayerDestroySlot(PlayerDestroyWithToolFn fn) : withTool(fn) {}
+    template <typename F>
+      requires(!std::is_same_v<std::decay_t<F>, PlayerDestroySlot> &&
+               !std::is_same_v<std::decay_t<F>, std::nullptr_t> &&
+               std::is_convertible_v<F, PlayerDestroyFn>)
+    constexpr PlayerDestroySlot(F fn)
+        : legacy(static_cast<PlayerDestroyFn>(fn)) {}
+    template <typename F>
+      requires(!std::is_same_v<std::decay_t<F>, PlayerDestroySlot> &&
+               !std::is_same_v<std::decay_t<F>, std::nullptr_t> &&
+               !std::is_convertible_v<F, PlayerDestroyFn> &&
+               std::is_convertible_v<F, PlayerDestroyWithToolFn>)
+    constexpr PlayerDestroySlot(F fn)
+        : withTool(static_cast<PlayerDestroyWithToolFn>(fn)) {}
+    constexpr explicit operator bool() const noexcept {
+      return legacy != nullptr || withTool != nullptr;
+    }
+    constexpr bool operator==(std::nullptr_t) const noexcept {
+      return !static_cast<bool>(*this);
+    }
+    constexpr bool operator!=(std::nullptr_t) const noexcept {
+      return static_cast<bool>(*this);
+    }
+    void operator()(World &world, Pos pos, const BlockState &state) const;
+    void operator()(World &world, Pos pos, const BlockState &state,
+                    const ItemStack &tool) const;
+  };
   // 对应 `BonemealableBlock` 的两段式契约（`BonemealableBlock.java:14-18`）：
   // `isValidBonemealTarget(LevelReader, BlockPos, BlockState)` 判定是否可催熟，
   // `isBonemealSuccess(Level, RandomSource, BlockPos, BlockState)` 判定本次是否真正生效
@@ -584,14 +662,15 @@ struct BlockInteractionBehaviours {
   using PerformBonemealFn = bool (*)(World &world, Pos pos,
                                      const BlockState &state);
 
+  AttackFn attack = nullptr;
   UseItemOnFn useItemOn = nullptr;
   UseWithoutItemFn useWithoutItem = nullptr;
   CanBeReplacedFn canBeReplaced = nullptr;
   GetStateForPlacementFn getStateForPlacement = nullptr;
   CanSurviveFn canSurvive = nullptr;
   SetPlacedByFn setPlacedBy = nullptr;
-  PlayerWillDestroyFn playerWillDestroy = nullptr;
-  PlayerDestroyFn playerDestroy = nullptr;
+  PlayerWillDestroySlot playerWillDestroy{};
+  PlayerDestroySlot playerDestroy{};
   IsValidBonemealTargetFn isValidBonemealTarget = nullptr;
   IsBonemealSuccessFn isBonemealSuccess = nullptr;
   PerformBonemealFn performBonemeal = nullptr;
@@ -741,6 +820,8 @@ public:
                            Precipitation precipitation) const;
 
   // 玩家交互、替换、放置、存活、破坏与骨粉分派。
+  void attack(World &world, Pos pos, const BlockState &state,
+              const BlockUseContext &ctx) const;
   bool useItemOn(World &world, Pos pos, const BlockState &state,
                  const BlockUseContext &ctx) const;
   bool useWithoutItem(World &world, Pos pos, const BlockState &state,
@@ -753,7 +834,11 @@ public:
   void setPlacedBy(World &world, Pos pos, const BlockState &state) const;
   void playerWillDestroy(World &world, Pos pos, const BlockState &state,
                          bool creative) const;
+  void playerWillDestroy(World &world, Pos pos, const BlockState &state,
+                         bool creative, const ItemStack &tool) const;
   void playerDestroy(World &world, Pos pos, const BlockState &state) const;
+  void playerDestroy(World &world, Pos pos, const BlockState &state,
+                     const ItemStack &tool) const;
   // 对应 `BonemealableBlock.isValidBonemealTarget`：未绑定槽位时返回 false
   //（相当于该方块未实现 `BonemealableBlock`）。
   bool isValidBonemealTarget(const World &world, Pos pos,

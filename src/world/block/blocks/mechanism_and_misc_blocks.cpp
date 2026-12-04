@@ -16,6 +16,7 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/item/potion.hpp"
@@ -1553,10 +1554,24 @@ void waterTickWithBubble(World &world, Pos pos, const BlockState &state,
     bubbleColumnUpdateColumnLocal(world, pos);
 }
 
-void icePlayerDestroy(World &world, Pos pos, const BlockState &) {
-  // TODO: BlockInteractionBehaviours::playerDestroy(World&, Pos, const BlockState&)
-  // lacks the breaking ItemStack tool parameter, so EnchantmentTags.PREVENTS_ICE_MELTING
-  // (silk_touch) cannot yet bypass ice->water conversion here.
+bool toolHasEnchantmentTag(const ItemStack &tool, std::string_view tag) {
+  if (tool.empty() || !tool.components)
+    return false;
+  for (const auto &[id, lvl] : tool.components->enchantments) {
+    if (lvl <= 0)
+      continue;
+    if (const auto *spec = findEnchantmentSpec(id);
+        spec && enchantmentInTag(*spec, tag)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void icePlayerDestroy(World &world, Pos pos, const BlockState &,
+                      const ItemStack &tool) {
+  if (toolHasEnchantmentTag(tool, "#minecraft:prevents_ice_melting"))
+    return;
   if (world.dimension().waterEvaporates) {
     world.removeBlock(pos, false);
     return;
@@ -2032,6 +2047,19 @@ bool respawnAnchorCanSetSpawn(const World &world) noexcept {
          (!dim.bedWorks && dim.waterEvaporates && dim.fastLava);
 }
 
+bool isWaterThatWouldFlow(const World &world, Pos pos) {
+  const FluidState fluid = fluidStateOf(world.getBlock(pos));
+  if (!fluidHasTag(fluid.getType(), FluidTag::Water))
+    return false;
+  if (fluid.isSource())
+    return true;
+  if (fluid.getAmount() < 2)
+    return false;
+  const FluidState below =
+      fluidStateOf(world.getBlock(pos.relative(Direction::Down)));
+  return !fluidHasTag(below.getType(), FluidTag::Water);
+}
+
 bool respawnAnchorUseWithoutItem(World &world, Pos pos, const BlockState &state,
                                  const BlockUseContext &ctx) {
   const int charges =
@@ -2040,12 +2068,38 @@ bool respawnAnchorUseWithoutItem(World &world, Pos pos, const BlockState &state,
     return false;
   if (!respawnAnchorCanSetSpawn(world)) {
     world.removeBlock(pos, false);
+    bool anyWaterNeighbors = false;
+    for (Direction dir : detail::kHorizontalDirections) {
+      if (isWaterThatWouldFlow(world, pos.relative(dir))) {
+        anyWaterNeighbors = true;
+        break;
+      }
+    }
+    const bool inWater =
+        anyWaterNeighbors ||
+        fluidHasTag(fluidStateOf(world.getBlock(pos.relative(Direction::Up)))
+                        .getType(),
+                    FluidTag::Water);
+    struct AnchorExplosionContext {
+      Pos anchorPos;
+      bool inWater = false;
+    } calcCtx{pos, inWater};
+    ExplosionDamageCalculator damageCalculator{};
+    damageCalculator.userData = &calcCtx;
+    damageCalculator.getBlockExplosionResistance =
+        [](void *userData, const World &, Pos testPos, const BlockState &,
+           const FluidState &,
+           std::optional<float> defaultResistance) -> std::optional<float> {
+      const auto *c = static_cast<const AnchorExplosionContext *>(userData);
+      if (c->inWater && testPos == c->anchorPos)
+        return static_cast<float>(Blocks::WATER.metadata().explosionResistance);
+      return defaultResistance;
+    };
     const Vec3 boomPos{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
-    // TODO: support custom ExplosionDamageCalculator for water-adjacent resistance override.
     const DamageSource src =
         DamageSource::fromKind(DamageKind::Explosion, nullptr, nullptr, boomPos);
     world.explode(nullptr, boomPos, 5.0f, true, &src,
-                  ExplosionInteraction::Block);
+                  ExplosionInteraction::Block, &damageCalculator);
     return true;
   }
   if (auto *player = dynamic_cast<ServerPlayer *>(ctx.sourceEntity)) {
@@ -2077,7 +2131,6 @@ BlockState dragonEggUpdateShape(World &world, Pos pos, const BlockState &state,
 
 bool dragonEggUseWithoutItem(World &world, Pos pos, const BlockState &state,
                              const BlockUseContext &) {
-  // TODO: DragonEggBlock.attack (left-click teleport) awaits a BlockInteractionBehaviours::attack hook.
   const WorldBorder &border = world.worldBorder();
   for (int i = 0; i < 1000; ++i) {
     const int dx = world.random.nextInt(16) - world.random.nextInt(16);
@@ -2097,9 +2150,13 @@ bool dragonEggUseWithoutItem(World &world, Pos pos, const BlockState &state,
   return true;
 }
 
+void dragonEggAttack(World &world, Pos pos, const BlockState &state,
+                     const BlockUseContext &ctx) {
+  static_cast<void>(dragonEggUseWithoutItem(world, pos, state, ctx));
+}
+
 bool redstoneOreUseItemOn(World &world, Pos pos, const BlockState &state,
                           const BlockUseContext &ctx) {
-  // TODO: RedStoneOreBlock.attack (left-click lighting) awaits a BlockInteractionBehaviours::attack hook.
   if (state.getView("lit") != "true")
     world.setBlock(pos, state.with("lit", "true"), 3);
 
@@ -2139,10 +2196,19 @@ bool redstoneOreUseItemOn(World &world, Pos pos, const BlockState &state,
   return true;
 }
 
-void tripWirePlayerWillDestroy(World &, Pos, const BlockState &, bool) {
-  // TODO: TripWireBlock.playerWillDestroy requires breaker/held-item (Items.SHEARS) to set
-  // DISARMED=true and emit GameEvent.SHEAR before removal; BlockInteractionBehaviours::playerWillDestroy
-  // currently receives only (world, pos, state, creative).
+void redstoneOreAttack(World &world, Pos pos, const BlockState &state,
+                       const BlockUseContext &) {
+  static_cast<void>(
+      redstoneOreUseItemOn(world, pos, state, BlockUseContext{}));
+}
+
+void tripWirePlayerWillDestroy(World &world, Pos pos, const BlockState &state,
+                                 bool, const ItemStack &tool) {
+  if (!tool.empty() && tool.is("minecraft:shears")) {
+    world.setBlock(pos, state.with(PropertyKind::Disarmed, std::uint8_t{1}),
+                   260);
+    world.gameEvent(GameEventId::Shear, pos);
+  }
 }
 
 int scaffoldingComputeDistance(World &world, Pos pos) {
@@ -2208,9 +2274,7 @@ bool scaffoldingCanSurvive(World &world, Pos pos, const BlockState &) {
 
 bool lightUseWithoutItem(World &world, Pos pos, const BlockState &state,
                          const BlockUseContext &ctx) {
-  // TODO: LightBlock.useWithoutItem checks player.canUseGameMasterBlocks() (creative && op >= 2);
-  // Session gates OP permission level, so core uses ctx.creative here.
-  if (ctx.creative) {
+  if (ctx.creative && ctx.permissionLevel >= 2) {
     const int level =
         static_cast<int>(propertyValue(state, PropertyKind::Level, 15));
     const int nextLevel = (level + 1) % 16;
@@ -2832,14 +2896,17 @@ void bindMechanismAndMiscInteractions(Block &block,
       {&Blocks::DRAGON_EGG,
        [](Block &, BlockInteractionBehaviours &ib) {
          ib.useWithoutItem = &dragonEggUseWithoutItem;
+         ib.attack = &dragonEggAttack;
        }},
       {&Blocks::REDSTONE_ORE,
        [](Block &, BlockInteractionBehaviours &ib) {
          ib.useItemOn = &redstoneOreUseItemOn;
+         ib.attack = &redstoneOreAttack;
        }},
       {&Blocks::DEEPSLATE_REDSTONE_ORE,
        [](Block &, BlockInteractionBehaviours &ib) {
          ib.useItemOn = &redstoneOreUseItemOn;
+         ib.attack = &redstoneOreAttack;
        }},
       {&Blocks::SCAFFOLDING,
        [](Block &, BlockInteractionBehaviours &ib) {

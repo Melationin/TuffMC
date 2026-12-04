@@ -702,7 +702,8 @@ public:
   ExplosionResult explode(
       Entity *source, Vec3 center, float radius, bool fire,
       const DamageSource *damageSource = nullptr,
-      std::optional<ExplosionInteraction> interaction = std::nullopt);
+      std::optional<ExplosionInteraction> interaction = std::nullopt,
+      const ExplosionDamageCalculator *damageCalculator = nullptr);
   ExplosionResult explodeTriggerBlock(Entity *source, Vec3 center, float radius,
                                       float knockbackMultiplier = 1.22f);
   const ExplosionResult &lastExplosionResult() const noexcept {

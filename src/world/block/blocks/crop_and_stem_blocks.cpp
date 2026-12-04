@@ -426,7 +426,8 @@ RandomTickResult farmlandRandomTick(RandomTickAccess &level, Pos pos,
   return RandomTickResult::Applied;
 }
 
-float cropGrowthSpeed(RandomTickAccess &level, Pos pos, const Block &crop) {
+template <class Level>
+float cropGrowthSpeed(Level &level, Pos pos, const Block &crop) {
   float speed = 1.0f;
   const Pos below = pos.relative(Direction::Down);
   for (int xx = -1; xx <= 1; ++xx) {
@@ -522,6 +523,40 @@ RandomTickResult pitcherCropRandomTick(RandomTickAccess &level, Pos pos,
   return RandomTickResult::Applied;
 }
 
+void stemSetBlockAndUpdate(RandomTickAccess &level, Pos pos,
+                           const BlockState &state) {
+  level.setBlockAndUpdate(pos, state);
+}
+
+void stemSetBlockAndUpdate(World &world, Pos pos, const BlockState &state) {
+  world.setBlock(pos, state, 3);
+}
+
+template <class Level>
+void stemGrowStep(Level &level, Pos pos, const BlockState &state,
+                  Random &random, const Block &fruit, const Block &attachedStem,
+                  std::string_view fruitSupportTag) {
+  const float speed = cropGrowthSpeed(level, pos, state.block());
+  if (random.nextInt(static_cast<int>(25.0f / speed) + 1) != 0)
+    return;
+  const int age = detail::parseIntView(state.getView("age"), 0);
+  if (age < 7) {
+    level.setBlock(pos, state.with("age", detail::intDigitView(age + 1)), 2);
+    return;
+  }
+  const Direction dir =
+      detail::kHorizontalDirections[static_cast<std::size_t>(random.nextInt(4))];
+  const Pos rel = pos.relative(dir);
+  const BlockState below = level.getBlock(rel.relative(Direction::Down));
+  const auto canSupport = level.hasBlockTag(below, fruitSupportTag);
+  if (level.getBlock(rel).isAir() && canSupport && *canSupport) {
+    stemSetBlockAndUpdate(level, rel, fruit.defaultState());
+    stemSetBlockAndUpdate(
+        level, pos,
+        attachedStem.defaultState().with("facing", directionName(dir)));
+  }
+}
+
 RandomTickResult stemRandomTick(RandomTickAccess &level, Pos pos,
                                 const BlockState &state, Random &random,
                                 const Block &fruit, const Block &attachedStem,
@@ -531,24 +566,7 @@ RandomTickResult stemRandomTick(RandomTickAccess &level, Pos pos,
     return RandomTickResult::Unsupported;
   if (*brightness < 9)
     return RandomTickResult::Applied;
-  const float speed = cropGrowthSpeed(level, pos, state.block());
-  if (random.nextInt(static_cast<int>(25.0f / speed) + 1) != 0)
-    return RandomTickResult::Applied;
-  const int age = detail::parseIntView(state.getView("age"), 0);
-  if (age < 7) {
-    level.setBlock(pos, state.with("age", detail::intDigitView(age + 1)), 2);
-    return RandomTickResult::Applied;
-  }
-  const Direction dir =
-      detail::kHorizontalDirections[static_cast<std::size_t>(random.nextInt(4))];
-  const Pos rel = pos.relative(dir);
-  const BlockState below = level.getBlock(rel.relative(Direction::Down));
-  const auto canSupport = level.hasBlockTag(below, fruitSupportTag);
-  if (level.getBlock(rel).isAir() && canSupport && *canSupport) {
-    level.setBlockAndUpdate(rel, fruit.defaultState());
-    level.setBlockAndUpdate(
-        pos, attachedStem.defaultState().with("facing", directionName(dir)));
-  }
+  stemGrowStep(level, pos, state, random, fruit, attachedStem, fruitSupportTag);
   return RandomTickResult::Applied;
 }
 
@@ -620,15 +638,38 @@ bool stemIsValidBonemealTarget(const World &, Pos, const BlockState &state) {
   return detail::parseIntProp(state, "age", -1) != 7;
 }
 
-// `StemBlock.performBonemeal`（`StemBlock.java:124-132`）：到达 7 时的即时
-// `randomTick` 仍留 TODO（当前 `performBonemeal` 签名不含 `RandomTickAccess`）。
-bool stemBonemeal(World &world, Pos pos, const BlockState &state) {
+// `StemBlock.performBonemeal`（`StemBlock.java:124-132`）：推进至 7 时立即按
+// `StemBlock.randomTick` 规则尝试生成对应果实与 `attached_*_stem`。
+bool stemBonemealImpl(World &world, Pos pos, const BlockState &state,
+                      const Block &fruit, const Block &attachedStem,
+                      std::string_view fruitSupportTag) {
   const int age = detail::parseIntProp(state, "age", -1);
   if (age < 0 || age >= 7)
     return false;
   const int nextAge = std::min(7, age + 2 + world.random.nextInt(4));
-  world.setBlock(pos, state.with("age", std::to_string(nextAge)), 2);
+  const BlockState nextState = state.with("age", std::to_string(nextAge));
+  world.setBlock(pos, nextState, 2);
+  if (nextAge == 7) {
+    if (const auto brightness = world.rawBrightness(pos);
+        brightness && world.maxLocalRawBrightness(pos, 0) < 9) {
+      return true;
+    }
+    stemGrowStep(world, pos, nextState, world.random, fruit, attachedStem,
+                 fruitSupportTag);
+  }
   return true;
+}
+
+bool pumpkinStemBonemeal(World &world, Pos pos, const BlockState &state) {
+  return stemBonemealImpl(world, pos, state, Blocks::PUMPKIN,
+                          Blocks::ATTACHED_PUMPKIN_STEM,
+                          "minecraft:supports_pumpkin_stem_fruit");
+}
+
+bool melonStemBonemeal(World &world, Pos pos, const BlockState &state) {
+  return stemBonemealImpl(world, pos, state, Blocks::MELON,
+                          Blocks::ATTACHED_MELON_STEM,
+                          "minecraft:supports_melon_stem_fruit");
 }
 
 bool sweetBerryBushIsValidBonemealTarget(const World &world, Pos pos,
@@ -861,7 +902,7 @@ void bindCropAndStemInteractions(Block &block, BlockInteractionBehaviours &i) {
             &cropTaggedGetStateForPlacement<kTagPumpkinStem>;
         ib.isValidBonemealTarget = &stemIsValidBonemealTarget;
         ib.isBonemealSuccess = &alwaysBonemealSuccess;
-        ib.performBonemeal = &stemBonemeal;
+        ib.performBonemeal = &pumpkinStemBonemeal;
       };
   static constexpr BlockInteractionBinderFn kBindMelonStem =
       [](Block &, BlockInteractionBehaviours &ib) {
@@ -870,7 +911,7 @@ void bindCropAndStemInteractions(Block &block, BlockInteractionBehaviours &i) {
             &cropTaggedGetStateForPlacement<kTagMelonStem>;
         ib.isValidBonemealTarget = &stemIsValidBonemealTarget;
         ib.isBonemealSuccess = &alwaysBonemealSuccess;
-        ib.performBonemeal = &stemBonemeal;
+        ib.performBonemeal = &melonStemBonemeal;
       };
   static constexpr auto kEntries = std::to_array<BlockInteractionEntry>({
       {&Blocks::WHEAT, kBindCrop7},

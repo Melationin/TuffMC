@@ -888,6 +888,426 @@ bool netherFungusIsValidBonemealTarget(const World &world, Pos pos,
          detail::isInsideWorldY(world, pos.y + 1);
 }
 
+void placeMushroomBlock(World &world, Pos pos, const BlockState &newState) {
+  if (!detail::isInsideWorldY(world, pos.y))
+    return;
+  const BlockState cur = world.getBlock(pos);
+  if (cur.isAir() ||
+      world.hasBlockTag(cur, "minecraft:replaceable_by_mushrooms")
+          .value_or(false)) {
+    world.setBlock(pos, newState, 3);
+  }
+}
+
+bool mushroomBonemeal(World &world, Pos pos, const BlockState &state) {
+  const bool isRed = state.is(Blocks::RED_MUSHROOM);
+  if (!isRed && !state.is(Blocks::BROWN_MUSHROOM))
+    return false;
+  world.removeBlock(pos, false);
+
+  const int foliageRadius = isRed ? 2 : 3;
+  int treeHeight = world.random.nextInt(3) + 4;
+  if (world.random.nextInt(12) == 0)
+    treeHeight *= 2;
+
+  auto restoreAndFail = [&]() {
+    world.setBlock(pos, state, 3);
+    return false;
+  };
+
+  if (pos.y < world.minY() + 1 || pos.y + treeHeight + 1 > world.maxY())
+    return restoreAndFail();
+
+  const BlockState below = world.getBlock(pos.relative(Direction::Down));
+  const char *canPlaceTag = isRed ? "minecraft:huge_red_mushroom_can_place_on"
+                                  : "minecraft:huge_brown_mushroom_can_place_on";
+  if (!world.hasBlockTag(below, canPlaceTag).value_or(false))
+    return restoreAndFail();
+
+  for (int dy = 0; dy <= treeHeight; ++dy) {
+    int radius = 0;
+    if (isRed) {
+      if ((dy < treeHeight && dy >= treeHeight - 3) || dy == treeHeight)
+        radius = foliageRadius;
+    } else {
+      radius = dy <= 3 ? 0 : foliageRadius;
+    }
+    for (int dx = -radius; dx <= radius; ++dx) {
+      for (int dz = -radius; dz <= radius; ++dz) {
+        const BlockState s = world.getBlock({pos.x + dx, pos.y + dy, pos.z + dz});
+        if (!s.isAir() &&
+            !world.hasBlockTag(s, "minecraft:leaves").value_or(false)) {
+          return restoreAndFail();
+        }
+      }
+    }
+  }
+
+  if (isRed) {
+    const BlockState baseCap =
+        Blocks::RED_MUSHROOM_BLOCK.defaultState().with("down", "false");
+    for (int dy = treeHeight - 3; dy <= treeHeight; ++dy) {
+      const int radius = dy < treeHeight ? foliageRadius : foliageRadius - 1;
+      const int center = foliageRadius - 2;
+      for (int dx = -radius; dx <= radius; ++dx) {
+        for (int dz = -radius; dz <= radius; ++dz) {
+          const bool minX = dx == -radius;
+          const bool maxX = dx == radius;
+          const bool minZ = dz == -radius;
+          const bool maxZ = dz == radius;
+          const bool xEdge = minX || maxX;
+          const bool zEdge = minZ || maxZ;
+          if (dy >= treeHeight || xEdge != zEdge) {
+            const BlockState cap =
+                baseCap.with("up", (dy >= treeHeight - 1) ? "true" : "false")
+                    .with("west", (dx < -center) ? "true" : "false")
+                    .with("east", (dx > center) ? "true" : "false")
+                    .with("north", (dz < -center) ? "true" : "false")
+                    .with("south", (dz > center) ? "true" : "false");
+            placeMushroomBlock(world, {pos.x + dx, pos.y + dy, pos.z + dz}, cap);
+          }
+        }
+      }
+    }
+  } else {
+    const BlockState baseCap = Blocks::BROWN_MUSHROOM_BLOCK.defaultState()
+                                   .with("up", "true")
+                                   .with("down", "false");
+    for (int dx = -foliageRadius; dx <= foliageRadius; ++dx) {
+      for (int dz = -foliageRadius; dz <= foliageRadius; ++dz) {
+        const bool minX = dx == -foliageRadius;
+        const bool maxX = dx == foliageRadius;
+        const bool minZ = dz == -foliageRadius;
+        const bool maxZ = dz == foliageRadius;
+        const bool xEdge = minX || maxX;
+        const bool zEdge = minZ || maxZ;
+        if (!xEdge || !zEdge) {
+          const bool west = minX || (zEdge && dx == 1 - foliageRadius);
+          const bool east = maxX || (zEdge && dx == foliageRadius - 1);
+          const bool north = minZ || (xEdge && dz == 1 - foliageRadius);
+          const bool south = maxZ || (xEdge && dz == foliageRadius - 1);
+          const BlockState cap =
+              baseCap.with("west", west ? "true" : "false")
+                  .with("east", east ? "true" : "false")
+                  .with("north", north ? "true" : "false")
+                  .with("south", south ? "true" : "false");
+          placeMushroomBlock(
+              world, {pos.x + dx, pos.y + treeHeight, pos.z + dz}, cap);
+        }
+      }
+    }
+  }
+
+  const BlockState stem = Blocks::MUSHROOM_STEM.defaultState()
+                              .with("up", "false")
+                              .with("down", "false");
+  for (int dy = 0; dy < treeHeight; ++dy) {
+    placeMushroomBlock(world, {pos.x, pos.y + dy, pos.z}, stem);
+  }
+  return true;
+}
+
+bool isFungusStemReplaceable(const World &world, Pos pos,
+                             bool checkNonReplaceablePlants) {
+  const BlockState s = world.getBlock(pos);
+  if (s.isAir() || s.block().metadata().replaceable)
+    return true;
+  if (!checkNonReplaceablePlants)
+    return false;
+  static const std::array<const Block *, 59> kStemReplaceablePlants = {
+      &Blocks::OAK_SAPLING,           &Blocks::SPRUCE_SAPLING,
+      &Blocks::BIRCH_SAPLING,         &Blocks::JUNGLE_SAPLING,
+      &Blocks::ACACIA_SAPLING,        &Blocks::CHERRY_SAPLING,
+      &Blocks::DARK_OAK_SAPLING,      &Blocks::PALE_OAK_SAPLING,
+      &Blocks::MANGROVE_PROPAGULE,    &Blocks::DANDELION,
+      &Blocks::TORCHFLOWER,           &Blocks::POPPY,
+      &Blocks::BLUE_ORCHID,           &Blocks::ALLIUM,
+      &Blocks::AZURE_BLUET,           &Blocks::RED_TULIP,
+      &Blocks::ORANGE_TULIP,          &Blocks::WHITE_TULIP,
+      &Blocks::PINK_TULIP,            &Blocks::OXEYE_DAISY,
+      &Blocks::CORNFLOWER,            &Blocks::WITHER_ROSE,
+      &Blocks::LILY_OF_THE_VALLEY,    &Blocks::BROWN_MUSHROOM,
+      &Blocks::RED_MUSHROOM,          &Blocks::WHEAT,
+      &Blocks::SUGAR_CANE,            &Blocks::ATTACHED_PUMPKIN_STEM,
+      &Blocks::ATTACHED_MELON_STEM,   &Blocks::PUMPKIN_STEM,
+      &Blocks::MELON_STEM,            &Blocks::LILY_PAD,
+      &Blocks::NETHER_WART,           &Blocks::COCOA,
+      &Blocks::CARROTS,               &Blocks::POTATOES,
+      &Blocks::CHORUS_PLANT,          &Blocks::CHORUS_FLOWER,
+      &Blocks::TORCHFLOWER_CROP,      &Blocks::PITCHER_CROP,
+      &Blocks::BEETROOTS,             &Blocks::SWEET_BERRY_BUSH,
+      &Blocks::WARPED_FUNGUS,         &Blocks::CRIMSON_FUNGUS,
+      &Blocks::WEEPING_VINES,         &Blocks::WEEPING_VINES_PLANT,
+      &Blocks::TWISTING_VINES,        &Blocks::TWISTING_VINES_PLANT,
+      &Blocks::CAVE_VINES,            &Blocks::CAVE_VINES_PLANT,
+      &Blocks::SPORE_BLOSSOM,         &Blocks::AZALEA,
+      &Blocks::FLOWERING_AZALEA,      &Blocks::MOSS_CARPET,
+      &Blocks::PINK_PETALS,           &Blocks::WILDFLOWERS,
+      &Blocks::BIG_DRIPLEAF,          &Blocks::BIG_DRIPLEAF_STEM,
+      &Blocks::SMALL_DRIPLEAF,
+  };
+  for (const Block *b : kStemReplaceablePlants) {
+    if (s.is(*b))
+      return true;
+  }
+  return false;
+}
+
+void fungusTryPlaceWeepingVines(World &world, Pos hatPos) {
+  Pos placePos = hatPos.relative(Direction::Down);
+  if (!detail::isInsideWorldY(world, placePos.y) ||
+      !world.getBlock(placePos).isAir())
+    return;
+  int goalVineHeight = 1 + world.random.nextInt(5);
+  if (world.random.nextInt(7) == 0)
+    goalVineHeight *= 2;
+  for (int h = 0; h <= goalVineHeight; ++h) {
+    if (!detail::isInsideWorldY(world, placePos.y))
+      break;
+    if (world.getBlock(placePos).isAir()) {
+      const Pos below = placePos.relative(Direction::Down);
+      if (h == goalVineHeight || !world.getBlock(below).isAir()) {
+        const int age = 23 + world.random.nextInt(3);
+        world.setBlock(
+            placePos,
+            Blocks::WEEPING_VINES.defaultState().with("age", std::to_string(age)),
+            2);
+        break;
+      }
+      world.setBlock(placePos, Blocks::WEEPING_VINES_PLANT.defaultState(), 2);
+    }
+    placePos = placePos.relative(Direction::Down);
+  }
+}
+
+void fungusPlaceHatBlock(World &world, Pos bp, const BlockState &hatState,
+                         const BlockState &decorState, float decorProb,
+                         float hatProb, float vinesProb) {
+  if (world.random.nextFloat() < decorProb) {
+    world.setBlock(bp, decorState, 3);
+  } else if (world.random.nextFloat() < hatProb) {
+    world.setBlock(bp, hatState, 3);
+    if (world.random.nextFloat() < vinesProb)
+      fungusTryPlaceWeepingVines(world, bp);
+  }
+}
+
+void fungusPlaceHatDropBlock(World &world, Pos bp, const BlockState &hatState,
+                             bool placeVines) {
+  if (world.getBlock(bp.relative(Direction::Down)).is(hatState.block())) {
+    world.setBlock(bp, hatState, 3);
+  } else if (world.random.nextFloat() < 0.15f) {
+    world.setBlock(bp, hatState, 3);
+    if (placeVines && world.random.nextInt(11) == 0)
+      fungusTryPlaceWeepingVines(world, bp);
+  }
+}
+
+bool netherFungusBonemeal(World &world, Pos pos, const BlockState &state) {
+  const bool isCrimson = state.is(Blocks::CRIMSON_FUNGUS);
+  if (!isCrimson && !state.is(Blocks::WARPED_FUNGUS))
+    return false;
+  const Block &validBase =
+      isCrimson ? Blocks::CRIMSON_NYLIUM : Blocks::WARPED_NYLIUM;
+  if (!world.getBlock(pos.relative(Direction::Down)).is(validBase))
+    return false;
+
+  int totalHeight = 4 + world.random.nextInt(10);
+  if (world.random.nextInt(12) == 0)
+    totalHeight *= 2;
+
+  world.setBlock(pos, Blocks::AIR.defaultState(), 260);
+
+  const BlockState stemState = isCrimson ? Blocks::CRIMSON_STEM.defaultState()
+                                         : Blocks::WARPED_STEM.defaultState();
+  for (int dy = 0; dy < totalHeight; ++dy) {
+    const Pos bp{pos.x, pos.y + dy, pos.z};
+    if (!detail::isInsideWorldY(world, bp.y))
+      continue;
+    if (isFungusStemReplaceable(world, bp, true)) {
+      if (!world.getBlock(bp.relative(Direction::Down)).isAir()) {
+        const BlockState prev = world.getBlock(bp);
+        if (!prev.isAir()) {
+          world.dropBlockLoot(bp, prev);
+          world.removeBlock(bp, false);
+        }
+      }
+      world.setBlock(bp, stemState, 3);
+    }
+  }
+
+  const BlockState hatState = isCrimson
+                                  ? Blocks::NETHER_WART_BLOCK.defaultState()
+                                  : Blocks::WARPED_WART_BLOCK.defaultState();
+  const BlockState decorState = Blocks::SHROOMLIGHT.defaultState();
+  const bool placeVines = isCrimson;
+  const int hatHeight =
+      std::min(world.random.nextInt(1 + totalHeight / 3) + 5, totalHeight);
+  const int hatStartY = totalHeight - hatHeight;
+
+  for (int dy = hatStartY; dy <= totalHeight; ++dy) {
+    int radius = dy < totalHeight - world.random.nextInt(3) ? 2 : 1;
+    if (hatHeight > 8 && dy < hatStartY + 4)
+      radius = 3;
+    for (int dx = -radius; dx <= radius; ++dx) {
+      for (int dz = -radius; dz <= radius; ++dz) {
+        const bool isEdgeX = dx == -radius || dx == radius;
+        const bool isEdgeZ = dz == -radius || dz == radius;
+        const bool inside = !isEdgeX && !isEdgeZ && dy != totalHeight;
+        const bool corner = isEdgeX && isEdgeZ;
+        const bool isHatBottom = dy < hatStartY + 3;
+        const Pos bp{pos.x + dx, pos.y + dy, pos.z + dz};
+        if (!detail::isInsideWorldY(world, bp.y))
+          continue;
+        if (isFungusStemReplaceable(world, bp, false)) {
+          if (!world.getBlock(bp.relative(Direction::Down)).isAir()) {
+            const BlockState prev = world.getBlock(bp);
+            if (!prev.isAir()) {
+              world.dropBlockLoot(bp, prev);
+              world.removeBlock(bp, false);
+            }
+          }
+          if (isHatBottom) {
+            if (!inside)
+              fungusPlaceHatDropBlock(world, bp, hatState, placeVines);
+          } else if (inside) {
+            fungusPlaceHatBlock(world, bp, hatState, decorState, 0.1f, 0.2f,
+                                placeVines ? 0.1f : 0.0f);
+          } else if (corner) {
+            fungusPlaceHatBlock(world, bp, hatState, decorState, 0.01f, 0.7f,
+                                placeVines ? 0.083f : 0.0f);
+          } else {
+            fungusPlaceHatBlock(world, bp, hatState, decorState, 5.0e-4f, 0.98f,
+                                placeVines ? 0.07f : 0.0f);
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+void placeNetherForestVegetationBonemeal(World &world, Pos origin,
+                                         int spreadWidth, int spreadHeight,
+                                         bool crimson, bool sproutsOnly) {
+  const BlockState below = world.getBlock(origin.relative(Direction::Down));
+  if (!world.hasBlockTag(below, "minecraft:nylium").value_or(false))
+    return;
+  if (origin.y < world.minY() + 1 || origin.y + 1 > world.maxY())
+    return;
+  for (int i = 0; i < spreadWidth * spreadWidth; ++i) {
+    const int dx =
+        world.random.nextInt(spreadWidth) - world.random.nextInt(spreadWidth);
+    const int dy =
+        world.random.nextInt(spreadHeight) - world.random.nextInt(spreadHeight);
+    const int dz =
+        world.random.nextInt(spreadWidth) - world.random.nextInt(spreadWidth);
+    const Pos finalPos{origin.x + dx, origin.y + dy, origin.z + dz};
+    BlockState candidate;
+    if (sproutsOnly) {
+      candidate = Blocks::NETHER_SPROUTS.defaultState();
+    } else if (crimson) {
+      const int pick = world.random.nextInt(99);
+      if (pick < 87)
+        candidate = Blocks::CRIMSON_ROOTS.defaultState();
+      else if (pick < 98)
+        candidate = Blocks::CRIMSON_FUNGUS.defaultState();
+      else
+        candidate = Blocks::WARPED_FUNGUS.defaultState();
+    } else {
+      const int pick = world.random.nextInt(100);
+      if (pick < 85)
+        candidate = Blocks::WARPED_ROOTS.defaultState();
+      else if (pick < 86)
+        candidate = Blocks::CRIMSON_ROOTS.defaultState();
+      else if (pick < 99)
+        candidate = Blocks::WARPED_FUNGUS.defaultState();
+      else
+        candidate = Blocks::CRIMSON_FUNGUS.defaultState();
+    }
+    if (world.getBlock(finalPos).isAir() && finalPos.y > world.minY() &&
+        detail::isInsideWorldY(world, finalPos.y) &&
+        candidate.block().canSurvive(world, finalPos, candidate)) {
+      world.setBlock(finalPos, candidate, 2);
+    }
+  }
+}
+
+bool isTwistingVinesInvalidLocation(const World &world, Pos pos) {
+  if (!detail::isInsideWorldY(world, pos.y) || !world.getBlock(pos).isAir())
+    return true;
+  const BlockState stateBelow = world.getBlock(pos.relative(Direction::Down));
+  return !stateBelow.is(Blocks::NETHERRACK) &&
+         !stateBelow.is(Blocks::WARPED_NYLIUM) &&
+         !stateBelow.is(Blocks::WARPED_WART_BLOCK);
+}
+
+bool findFirstAirAboveGround(const World &world, Pos &placePos) {
+  do {
+    --placePos.y;
+    if (!detail::isInsideWorldY(world, placePos.y))
+      return false;
+  } while (world.getBlock(placePos).isAir());
+  ++placePos.y;
+  return detail::isInsideWorldY(world, placePos.y);
+}
+
+void placeTwistingVinesBonemeal(World &world, Pos origin, int spreadWidth,
+                                int spreadHeight, int maxHeight) {
+  if (isTwistingVinesInvalidLocation(world, origin))
+    return;
+  for (int i = 0; i < spreadWidth * spreadWidth; ++i) {
+    Pos placePos{
+        origin.x + world.random.nextInt(2 * spreadWidth + 1) - spreadWidth,
+        origin.y + world.random.nextInt(2 * spreadHeight + 1) - spreadHeight,
+        origin.z + world.random.nextInt(2 * spreadWidth + 1) - spreadWidth};
+    if (findFirstAirAboveGround(world, placePos) &&
+        !isTwistingVinesInvalidLocation(world, placePos)) {
+      int vineHeight = 1 + world.random.nextInt(maxHeight);
+      if (world.random.nextInt(6) == 0)
+        vineHeight *= 2;
+      if (world.random.nextInt(5) == 0)
+        vineHeight = 1;
+      for (int h = 1; h <= vineHeight; ++h) {
+        if (!detail::isInsideWorldY(world, placePos.y))
+          break;
+        if (world.getBlock(placePos).isAir()) {
+          const Pos above = placePos.relative(Direction::Up);
+          if (h == vineHeight || !world.getBlock(above).isAir()) {
+            const int age = 17 + world.random.nextInt(9);
+            world.setBlock(
+                placePos,
+                Blocks::TWISTING_VINES.defaultState().with("age",
+                                                           std::to_string(age)),
+                2);
+            break;
+          }
+          world.setBlock(placePos, Blocks::TWISTING_VINES_PLANT.defaultState(),
+                         2);
+        }
+        placePos = placePos.relative(Direction::Up);
+      }
+    }
+  }
+}
+
+bool nyliumBonemeal(World &world, Pos pos, const BlockState &) {
+  const BlockState blockState = world.getBlock(pos);
+  const Pos abovePos = pos.relative(Direction::Up);
+  if (blockState.is(Blocks::CRIMSON_NYLIUM)) {
+    placeNetherForestVegetationBonemeal(world, abovePos, 3, 1, true, false);
+    return true;
+  }
+  if (blockState.is(Blocks::WARPED_NYLIUM)) {
+    placeNetherForestVegetationBonemeal(world, abovePos, 3, 1, false, false);
+    placeNetherForestVegetationBonemeal(world, abovePos, 3, 1, false, true);
+    if (world.random.nextInt(8) == 0)
+      placeTwistingVinesBonemeal(world, abovePos, 3, 1, 2);
+    return true;
+  }
+  return false;
+}
+
 bool netherFungusIsBonemealSuccess(World &world, Random &, Pos,
                                    const BlockState &) {
   return world.random.nextFloat() < 0.4f;
@@ -1612,11 +2032,11 @@ void bindPlantAndFloraInteractions(Block &block,
       };
   static constexpr BlockInteractionBinderFn kBindMushroom =
       [](Block &, BlockInteractionBehaviours &ib) {
-        // TODO(Batch 2)：performBonemeal 需放置 huge_mushroom Feature（WorldGenRegion 阻塞）。
         ib.canSurvive = &mushroomCanSurvive;
         ib.getStateForPlacement = &mushroomGetStateForPlacement;
         ib.isValidBonemealTarget = &mushroomIsValidBonemealTarget;
         ib.isBonemealSuccess = &mushroomIsBonemealSuccess;
+        ib.performBonemeal = &mushroomBonemeal;
       };
   static constexpr BlockInteractionBinderFn kBindHugeMushroom =
       [](Block &, BlockInteractionBehaviours &ib) {
@@ -1794,27 +2214,35 @@ void bindPlantAndFloraInteractions(Block &block,
       {&Blocks::BROWN_MUSHROOM, kBindMushroom},
       {&Blocks::CRIMSON_FUNGUS,
        [](Block &, BlockInteractionBehaviours &ib) {
-         // TODO: performBonemeal requires huge_fungus ConfiguredFeature on WorldGenRegion.
          ib.canSurvive = &taggedSupportCanSurvive<kTagCrimsonFungus>;
          ib.getStateForPlacement =
              &taggedSupportGetStateForPlacement<kTagCrimsonFungus>;
          ib.isValidBonemealTarget = &netherFungusIsValidBonemealTarget;
          ib.isBonemealSuccess = &netherFungusIsBonemealSuccess;
+         ib.performBonemeal = &netherFungusBonemeal;
        }},
       {&Blocks::WARPED_FUNGUS,
        [](Block &, BlockInteractionBehaviours &ib) {
-         // TODO: performBonemeal requires huge_fungus ConfiguredFeature on WorldGenRegion.
          ib.canSurvive = &taggedSupportCanSurvive<kTagWarpedFungus>;
          ib.getStateForPlacement =
              &taggedSupportGetStateForPlacement<kTagWarpedFungus>;
          ib.isValidBonemealTarget = &netherFungusIsValidBonemealTarget;
          ib.isBonemealSuccess = &netherFungusIsBonemealSuccess;
+         ib.performBonemeal = &netherFungusBonemeal;
        }},
       {&Blocks::BROWN_MUSHROOM_BLOCK, kBindHugeMushroom},
       {&Blocks::RED_MUSHROOM_BLOCK, kBindHugeMushroom},
       {&Blocks::MUSHROOM_STEM, kBindHugeMushroom},
-      {&Blocks::CRIMSON_NYLIUM, kBindAboveAir}, // TODO: performBonemeal requires NetherFeatures vegetation feature.
-      {&Blocks::WARPED_NYLIUM, kBindAboveAir},  // TODO: performBonemeal requires NetherFeatures vegetation feature.
+      {&Blocks::CRIMSON_NYLIUM,
+       [](Block &b, BlockInteractionBehaviours &ib) {
+         kBindAboveAir(b, ib);
+         ib.performBonemeal = &nyliumBonemeal;
+       }},
+      {&Blocks::WARPED_NYLIUM,
+       [](Block &b, BlockInteractionBehaviours &ib) {
+         kBindAboveAir(b, ib);
+         ib.performBonemeal = &nyliumBonemeal;
+       }},
       {&Blocks::GRASS_BLOCK,
        [](Block &b, BlockInteractionBehaviours &ib) {
          kBindAboveAir(b, ib);

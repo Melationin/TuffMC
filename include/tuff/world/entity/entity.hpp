@@ -41,6 +41,7 @@ enum class DamageKind {
   Generic,
   Fire,
   Lava,
+  HotFloor,
   Explosion,
   FallingBlock,
   Anvil,

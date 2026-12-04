@@ -11,8 +11,204 @@
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/commands/command_arguments.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+
+#include <charconv>
 
 namespace tuff::net {
+namespace {
+
+std::string normalizeAdventureId(std::string_view raw) {
+  if (raw.find(':') == std::string_view::npos)
+    return "minecraft:" + std::string(raw);
+  return std::string(raw);
+}
+
+std::optional<std::string> adventurePropValueString(const nbt::Tag &tag,
+                                                    const Property &prop) {
+  if (tag.isString())
+    return std::string(tag.asStringView());
+  if (tag.isByte() && prop.values().size() == 2 &&
+      (prop.values()[0] == "true" || prop.values()[0] == "false")) {
+    return tag.asNumber() != 0 ? "true" : "false";
+  }
+  if (tag.isInteger())
+    return std::to_string(tag.asNumber());
+  return std::nullopt;
+}
+
+int compareAdventurePropValue(std::string_view actual, std::string_view bound,
+                              const Property &prop, bool &validBound) {
+  std::uint32_t boundIdx = 0;
+  std::uint32_t actualIdx = 0;
+  if (!prop.indexOf(bound, boundIdx) || !prop.indexOf(actual, actualIdx)) {
+    validBound = false;
+    return 0;
+  }
+  validBound = true;
+  if ((actual == "true" || actual == "false") &&
+      (bound == "true" || bound == "false")) {
+    return (actual == "true" ? 1 : 0) - (bound == "true" ? 1 : 0);
+  }
+  long long aNum = 0;
+  long long bNum = 0;
+  const auto aRes =
+      std::from_chars(actual.data(), actual.data() + actual.size(), aNum);
+  const auto bRes =
+      std::from_chars(bound.data(), bound.data() + bound.size(), bNum);
+  if (aRes.ec == std::errc{} && aRes.ptr == actual.data() + actual.size() &&
+      bRes.ec == std::errc{} && bRes.ptr == bound.data() + bound.size()) {
+    return aNum < bNum ? -1 : (aNum > bNum ? 1 : 0);
+  }
+  return actualIdx < boundIdx ? -1 : (actualIdx > boundIdx ? 1 : 0);
+}
+
+bool matchAdventureBlockEntry(const World &world, const BlockState &state,
+                              std::string_view entry) {
+  if (entry.empty())
+    return false;
+  if (entry.front() == '#') {
+    return world.hasBlockTag(state, normalizeAdventureId(entry.substr(1)))
+        .value_or(false);
+  }
+  return state.block().name() == normalizeAdventureId(entry);
+}
+
+bool matchAdventureBlockPredicate(const World &world, Pos pos,
+                                  const BlockState &state,
+                                  const nbt::Tag &predTag) {
+  if (!predTag.isCompound())
+    return false;
+  const nbt::Compound &pred = predTag.asCompound();
+
+  if (const nbt::Tag *blocksTag = pred.get("blocks")) {
+    if (blocksTag->isString()) {
+      if (!matchAdventureBlockEntry(world, state, blocksTag->asStringView()))
+        return false;
+    } else if (blocksTag->isList()) {
+      bool any = false;
+      for (const nbt::Tag &el : blocksTag->asList()) {
+        if (el.isString() &&
+            matchAdventureBlockEntry(world, state, el.asStringView())) {
+          any = true;
+          break;
+        }
+      }
+      if (!any)
+        return false;
+    } else {
+      return false;
+    }
+  }
+
+  if (const nbt::Tag *stateTag = pred.get("state")) {
+    if (!stateTag->isCompound())
+      return false;
+    const StateDefinition &def = state.block().stateDefinition();
+    for (const auto &[propName, matcherTag] : stateTag->asCompound()) {
+      const Property *prop = def.find(propName);
+      if (!prop)
+        return false;
+      const std::string_view actual = state.getView(propName);
+      if (actual.empty())
+        return false;
+      if (matcherTag.isCompound()) {
+        const nbt::Compound &range = matcherTag.asCompound();
+        if (const nbt::Tag *minTag = range.get("min")) {
+          const auto minStr = adventurePropValueString(*minTag, *prop);
+          bool validBound = false;
+          if (!minStr ||
+              compareAdventurePropValue(actual, *minStr, *prop, validBound) < 0 ||
+              !validBound) {
+            return false;
+          }
+        }
+        if (const nbt::Tag *maxTag = range.get("max")) {
+          const auto maxStr = adventurePropValueString(*maxTag, *prop);
+          bool validBound = false;
+          if (!maxStr ||
+              compareAdventurePropValue(actual, *maxStr, *prop, validBound) > 0 ||
+              !validBound) {
+            return false;
+          }
+        }
+      } else {
+        const auto expected = adventurePropValueString(matcherTag, *prop);
+        std::uint32_t expectedIdx = 0;
+        if (!expected || !prop->indexOf(*expected, expectedIdx) ||
+            actual != *expected) {
+          return false;
+        }
+      }
+    }
+  }
+
+  if (const nbt::Tag *nbtTag = pred.get("nbt")) {
+    const auto be = world.getBlockEntity(pos);
+    if (!be)
+      return false;
+    std::optional<nbt::Tag> parsed;
+    const nbt::Tag *expected = nbtTag;
+    if (nbtTag->isString()) {
+      command::StringReader reader(nbtTag->asStringView());
+      parsed = command::parseSnbtCompound(reader);
+      if (!parsed)
+        return false;
+      reader.skipWhitespace();
+      if (reader.canRead())
+        return false;
+      expected = &*parsed;
+    }
+    if (!expected->isCompound())
+      return false;
+    const nbt::Tag actual = saveBlockEntityWithId(*be);
+    if (!command::compareNbt(*expected, actual, true))
+      return false;
+  }
+
+  return true;
+}
+
+bool adventurePredicateAllows(const World &world, Pos pos,
+                              const ItemStack &stack,
+                              std::string_view componentKey) {
+  if (stack.empty() || !stack.components)
+    return false;
+  const auto &extra = stack.components->extraComponents;
+  auto it = extra.find(std::string(componentKey));
+  if (it == extra.end()) {
+    constexpr std::string_view kPrefix = "minecraft:";
+    if (componentKey.starts_with(kPrefix))
+      it = extra.find(std::string(componentKey.substr(kPrefix.size())));
+  }
+  if (it == extra.end())
+    return false;
+
+  const BlockState state = world.getBlock(pos);
+  const nbt::Tag &root = it->second;
+  if (root.isList()) {
+    for (const nbt::Tag &el : root.asList()) {
+      if (matchAdventureBlockPredicate(world, pos, state, el))
+        return true;
+    }
+    return false;
+  }
+  if (root.isCompound()) {
+    if (const nbt::Tag *preds = root.get("predicates");
+        preds && preds->isList()) {
+      for (const nbt::Tag &el : preds->asList()) {
+        if (matchAdventureBlockPredicate(world, pos, state, el))
+          return true;
+      }
+      return false;
+    }
+    return matchAdventureBlockPredicate(world, pos, state, root);
+  }
+  return false;
+}
+
+} // namespace
 
 namespace {
 
@@ -172,7 +368,7 @@ void Session::playerAction(Reader &in) {
     const bool adventure =
         playerEntity_ ? (!playerEntity_->mayBuild && !creative && !spectator)
                       : (gameMode_ == 2);
-    const bool survival = !creative && !spectator && !adventure;
+    const bool nonCreativePlay = !creative && !spectator;
 
     auto currentHeld = [&]() -> ItemStack {
       ItemStack held = inventory_[selectedSlot_];
@@ -181,14 +377,28 @@ void Session::playerAction(Reader &in) {
       return held;
     };
 
+    auto canBreakInCurrentMode = [&](Pos targetPos,
+                                     const ItemStack &mainHand) -> bool {
+      if (spectator)
+        return false;
+      if (creative)
+        return true;
+      return !adventure || adventurePredicateAllows(*world_, targetPos,
+                                                    mainHand,
+                                                    "minecraft:can_break");
+    };
+
     auto destroyBlockNow = [&](Pos targetPos, const BlockState &old) {
+      const ItemStack mainHand = currentHeld();
+      if (!canBreakInCurrentMode(targetPos, mainHand))
+        return;
       // Capture block entity before removal so shulker box / decorated pot
       // loot can inspect its stored components (ServerLevel / Block.java).
       const auto capturedBe =
-          survival ? world_->getBlockEntity(targetPos) : nullptr;
-      const ItemStack held = survival ? currentHeld() : ItemStack{};
+          nonCreativePlay ? world_->getBlockEntity(targetPos) : nullptr;
+      const ItemStack held = nonCreativePlay ? mainHand : ItemStack{};
       BlockState destroyState = old;
-      if (survival && old.is(Blocks::DECORATED_POT) && !held.empty() &&
+      if (nonCreativePlay && old.is(Blocks::DECORATED_POT) && !held.empty() &&
           held.item() &&
           itemHasTag(*held.item(), "minecraft:breaks_decorated_pots")
               .value_or(false) &&
@@ -200,7 +410,7 @@ void Session::playerAction(Reader &in) {
       // Creative destruction has no drops, including the counterpart base of
       // a piston head. Keep setBlock's normal update/removal paths.
       destroyState.block().playerWillDestroy(*world_, targetPos, destroyState,
-                                             creative);
+                                             creative, mainHand);
       // ServerPlayerGameMode.destroyBlock -> Level.removeBlock(pos, false):
       // creative breaking keeps the water of a waterlogged host.
       const bool removed = world_->removeBlock(targetPos);
@@ -209,14 +419,15 @@ void Session::playerAction(Reader &in) {
                           GameEventContext::of(playerEntity_.get(),
                                                destroyState));
       }
-      if (survival && removed && !destroyState.isAir()) {
+      if (nonCreativePlay && removed && !destroyState.isAir()) {
         if (blockCanHarvestWithTool(destroyState, held)) {
           BlockLootOptions opts;
           opts.tool = &held;
           opts.breaker = playerEntity_.get();
           opts.blockEntity = capturedBe.get();
           world_->dropBlockLoot(targetPos, destroyState, opts);
-          destroyState.block().playerDestroy(*world_, targetPos, destroyState);
+          destroyState.block().playerDestroy(*world_, targetPos, destroyState,
+                                             held);
         }
         if ((destroyState.is(Blocks::BEEHIVE) ||
              destroyState.is(Blocks::BEE_NEST)) &&
@@ -263,31 +474,49 @@ void Session::playerAction(Reader &in) {
       }
     };
 
-    // TODO: Adventure mode can_break component whitelist.
-    if (canInteract(p) && !spectator && !adventure) {
+    if (canInteract(p) && !spectator) {
       const auto old = world_->getBlock(p);
       if (action == 0) {
         if (creative) {
           clearBlockDestructionProgress();
           destroyBlockNow(p, old);
         } else {
-          const float hardness = old.block().metadata().hardness;
-          if (old.isAir() || hardness < 0.0f) {
+          const ItemStack held = currentHeld();
+          if (!canBreakInCurrentMode(p, held)) {
             clearBlockDestructionProgress();
           } else {
-            const float progress = blockDestroyProgress(old, currentHeld());
-            if (progress >= 1.0f) {
+            if (!old.isAir()) {
+              BlockUseContext attackCtx;
+              attackCtx.playerHorizontalFacing = horizontal(yaw_);
+              attackCtx.playerYaw = yaw_;
+              attackCtx.playerPitch = pitch_;
+              attackCtx.clickedFace = static_cast<Direction>(face);
+              attackCtx.sneaking = sneaking_;
+              attackCtx.creative = creative;
+              attackCtx.permissionLevel = options_.commandPermissionLevel;
+              attackCtx.heldItem = held.empty() ? nullptr : &held;
+              attackCtx.sourceEntity = playerEntity_.get();
+              old.block().attack(*world_, p, old, attackCtx);
+            }
+            const auto afterAttack = world_->getBlock(p);
+            const float hardness = afterAttack.block().metadata().hardness;
+            if (afterAttack.isAir() || hardness < 0.0f) {
               clearBlockDestructionProgress();
-              destroyBlockNow(p, old);
             } else {
-              if (isDestroyingBlock_ && !(destroyPos_ == p))
-                broadcastBlockDestruction(breakerEntityId(), destroyPos_, -1);
-              isDestroyingBlock_ = true;
-              destroyPos_ = p;
-              destroyStartTick_ = world_->gameTime();
-              const int stage = static_cast<int>(progress * 10.0f);
-              broadcastBlockDestruction(breakerEntityId(), p, stage);
-              lastSentDestroyState_ = stage;
+              const float progress = blockDestroyProgress(afterAttack, held);
+              if (progress >= 1.0f) {
+                clearBlockDestructionProgress();
+                destroyBlockNow(p, afterAttack);
+              } else {
+                if (isDestroyingBlock_ && !(destroyPos_ == p))
+                  broadcastBlockDestruction(breakerEntityId(), destroyPos_, -1);
+                isDestroyingBlock_ = true;
+                destroyPos_ = p;
+                destroyStartTick_ = world_->gameTime();
+                const int stage = static_cast<int>(progress * 10.0f);
+                broadcastBlockDestruction(breakerEntityId(), p, stage);
+                lastSentDestroyState_ = stage;
+              }
             }
           }
         }
@@ -297,16 +526,17 @@ void Session::playerAction(Reader &in) {
         isDestroyingBlock_ = false;
         lastSentDestroyState_ = -1;
         broadcastBlockDestruction(breakerEntityId(), p, -1);
-      } else if (action == 2 && survival && isDestroyingBlock_ &&
+      } else if (action == 2 && nonCreativePlay && isDestroyingBlock_ &&
                  p == destroyPos_) {
         isDestroyingBlock_ = false;
         lastSentDestroyState_ = -1;
         broadcastBlockDestruction(breakerEntityId(), p, -1);
+        const ItemStack held = currentHeld();
         const float hardness = old.block().metadata().hardness;
-        if (!old.isAir() && hardness >= 0.0f) {
+        if (canBreakInCurrentMode(p, held) && !old.isAir() && hardness >= 0.0f) {
           const std::int64_t elapsed = std::max<std::int64_t>(
               0, world_->gameTime() - destroyStartTick_);
-          const float progress = blockDestroyProgress(old, currentHeld());
+          const float progress = blockDestroyProgress(old, held);
           if (static_cast<float>(elapsed + 1) * progress >= 0.7f) {
             destroyBlockNow(p, old);
           }
@@ -470,6 +700,7 @@ void Session::useItemOn(Reader &in) {
     useCtx.hitZ = hitZ;
     useCtx.sneaking = sneaking_;
     useCtx.creative = creativeMode;
+    useCtx.permissionLevel = options_.commandPermissionLevel;
     useCtx.heldItem = held.empty() ? nullptr : &held;
     useCtx.consumeHeldItem = &consumeHeld;
     useCtx.sourceEntity = playerEntity_.get();
@@ -571,10 +802,16 @@ void Session::useItemOn(Reader &in) {
       heldItemDef && !heldItemDef->primaryBlockName().empty();
   const bool mayBuild =
       playerEntity_ ? playerEntity_->mayBuild : (gameMode_ == 0 || gameMode_ == 1);
+  const bool spectatorMode =
+      playerEntity_ ? playerEntity_->spectator : (gameMode_ == 3);
+  const bool canPlaceByMode =
+      !spectatorMode &&
+      (mayBuild || adventurePredicateAllows(*world_, clicked, held,
+                                            "minecraft:can_place_on"));
   if (blockConsumed) {
     // Handled via Block::useItemOn / Block::useWithoutItem.
-  } else if (!mayBuild) {
-    // TODO: Adventure mode can_place_on component whitelist.
+  } else if (!canPlaceByMode) {
+    // Spectator or Adventure mode without matching can_place_on predicate.
   } else if (canInteract(clicked) && tryItemUseOn(clicked)) {
     // Handled via 26.1 Item::useOn (Axe, Shovel, Hoe, Honeycomb, FlintAndSteel,
     // FireCharge, BoneMeal, Minecart, ArmorStand, ItemFrame, EndCrystal,

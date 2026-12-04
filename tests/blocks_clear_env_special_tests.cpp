@@ -791,6 +791,7 @@ void testMiscSpecialBlocks() {
     assert(Blocks::LIGHT.useWithoutItem(world, lp, world.getBlock(lp), uctx));
     assert(world.getBlock(lp).getView("level") == "15");
     uctx.creative = true;
+    uctx.permissionLevel = 2;
     assert(Blocks::LIGHT.useWithoutItem(world, lp, world.getBlock(lp), uctx));
     assert(world.getBlock(lp).getView("level") == "0");
     assert(Blocks::LIGHT.useWithoutItem(world, lp, world.getBlock(lp), uctx));

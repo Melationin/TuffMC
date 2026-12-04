@@ -153,6 +153,7 @@ bool damageBypassesShield(const DamageSource &source) {
   switch (source.kind) {
   case DamageKind::Fire:
   case DamageKind::Lava:
+  case DamageKind::HotFloor:
   case DamageKind::Anvil:
   case DamageKind::FallingStalactite:
   case DamageKind::Magic:
@@ -203,6 +204,7 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.bypassesArmor = true;
     break;
   case DamageKind::Lava:
+  case DamageKind::HotFloor:
     src.isFire = true;
     break;
   case DamageKind::Explosion:

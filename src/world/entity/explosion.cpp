@@ -20,6 +20,7 @@ struct ExplosionWorkspace {
     std::uint32_t stateId = 0;
     bool air = true;
     bool fluid = false;
+    bool hasResistance = false;
     bool loaded = false;
   };
   static constexpr std::size_t kCacheSize = 512;
@@ -454,9 +455,11 @@ ExplosionInteraction inferExplosionInteraction(const Entity *source) {
 }
 } // namespace
 
-ExplosionResult World::explode(Entity *source, Vec3 center, float radius,
-                               bool fire, const DamageSource *damageSource,
-                               std::optional<ExplosionInteraction> interaction) {
+ExplosionResult World::explode(
+    Entity *source, Vec3 center, float radius, bool fire,
+    const DamageSource *damageSource,
+    std::optional<ExplosionInteraction> interaction,
+    const ExplosionDamageCalculator *damageCalculator) {
   entityManager_->flushAllPendingPushes();
   gameEvent(GameEventId::Explode, center, GameEventContext::of(source));
   const ExplosionInteraction effectiveInteraction =
@@ -549,12 +552,12 @@ ExplosionResult World::explode(Entity *source, Vec3 center, float radius,
     const LocalSectionCache<4, 4, 4> sectionCache =
         LocalSectionCache<4, 4, 4>::fromBox(*this, cacheWindow);
     if (radius > 0.0f && radius <= 4.0f && !disableExplosionGrid &&
-        !sectionCache.isAllAir())
+        damageCalculator == nullptr && !sectionCache.isAllAir())
       grid2b.build(sectionCache, center, minY_, maxY_);
     const Explosion2BitCache *grid2bPtr = grid2b.valid ? &grid2b : nullptr;
     const auto &steps = explosionSteps();
     const bool blockBoxAllAir =
-        !disableExplosionGrid && !fire &&
+        !disableExplosionGrid && damageCalculator == nullptr && !fire &&
         ((grid2bPtr && !grid2bPtr->anyNonAir) ||
          sectionCache.isAllAirInBox(
              floorToInt(center.x - blockReach),
@@ -583,6 +586,7 @@ ExplosionResult World::explode(Entity *source, Vec3 center, float radius,
         std::uint32_t prevStateId = airState().id();
         bool prevAir = true;
         bool prevFluid = false;
+        bool prevHasResistance = false;
         while (remainingPower > 0) {
           const int blockX = floorToInt(xp);
           const int blockY = floorToInt(yp);
@@ -600,6 +604,7 @@ ExplosionResult World::explode(Entity *source, Vec3 center, float radius,
               prevStateId = airState().id();
               prevAir = true;
               prevFluid = false;
+              prevHasResistance = false;
             } else {
               const Pos pos{blockX, blockY, blockZ};
               const std::uint64_t key = blockKey(pos);
@@ -617,22 +622,37 @@ ExplosionResult World::explode(Entity *source, Vec3 center, float radius,
                                                       (blockX & 15)))
                         : airState();
                 const bool fluid = isLiquidBlock(state) || waterloggedOf(state);
-                float blast = static_cast<float>(std::max(
-                    static_cast<double>(blockMetadata(state).explosionResistance),
-                    fluid ? 100.0 : 0.0));
-                if (source != nullptr && (!state.isAir() || fluid)) {
+                std::optional<float> defaultRes;
+                if (!state.isAir() || fluid) {
+                  float blast = static_cast<float>(std::max(
+                      static_cast<double>(blockMetadata(state).explosionResistance),
+                      fluid ? 100.0 : 0.0));
+                  if (source != nullptr) {
+                    const FluidState fs =
+                        fluid ? resolveEntityFluidState(state) : FluidState{};
+                    blast = source->getBlockExplosionResistance(*this, pos, state,
+                                                                fs, blast);
+                  }
+                  defaultRes = blast;
+                }
+                std::optional<float> effectiveRes = defaultRes;
+                if (damageCalculator != nullptr &&
+                    damageCalculator->getBlockExplosionResistance != nullptr) {
                   const FluidState fs =
                       fluid ? resolveEntityFluidState(state) : FluidState{};
-                  blast = source->getBlockExplosionResistance(*this, pos, state,
-                                                              fs, blast);
+                  effectiveRes = damageCalculator->getBlockExplosionResistance(
+                      damageCalculator->userData, *this, pos, state, fs,
+                      defaultRes);
                 }
                 cached.key = key;
                 cached.generation = generation;
                 cached.air = state.isAir();
                 cached.fluid = fluid;
+                cached.hasResistance = effectiveRes.has_value();
                 cached.stateId = state.id();
                 // Cache the per-step loss, (resistance + 0.3) * 0.3.
-                cached.resistance = (blast + 0.3f) * 0.3f;
+                cached.resistance =
+                    effectiveRes ? (*effectiveRes + 0.3f) * 0.3f : 0.0f;
                 cached.loaded = loaded;
               }
               if (!cached.loaded)
@@ -644,14 +664,20 @@ ExplosionResult World::explode(Entity *source, Vec3 center, float radius,
               prevStateId = cached.stateId;
               prevAir = cached.air;
               prevFluid = cached.fluid;
+              prevHasResistance = cached.hasResistance;
             }
           }
-          if (!prevAir || prevFluid)
+          if (prevHasResistance)
             remainingPower -= prevResistance;
           // Lithium "skip air": when fire == false, air positions are never
           // destroyed by interactWithBlocks. When fire == true, air positions must
           // enter toBlow so createFire can ignite above solid-render blocks.
-          if (!sameBlock && remainingPower > 0 && (!prevAir || fire)) {
+          if (!sameBlock && remainingPower > 0 && (!prevAir || fire) &&
+              (!damageCalculator || !damageCalculator->shouldBlockExplode ||
+               damageCalculator->shouldBlockExplode(
+                   damageCalculator->userData, *this,
+                   Pos{blockX, blockY, blockZ}, BlockState::fromId(prevStateId),
+                   remainingPower))) {
             const Pos pos{blockX, blockY, blockZ};
             if (!source ||
                 source->shouldBlockExplode(*this, pos,

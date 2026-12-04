@@ -142,8 +142,7 @@ void slimeBlockStepOn(World &, Pos, const BlockState &, Entity &entity) {
 
 void magmaBlockStepOn(World &world, Pos, const BlockState &, Entity &entity) {
   if (!entity.isSteppingCarefully() && entity.isLiving()) {
-    // TODO: add dedicated DamageKind::HotFloor if distinct death-message/exhaustion tracking is introduced.
-    entity.hurt(world, DamageKind::Lava, 1.0f);
+    entity.hurt(world, DamageKind::HotFloor, 1.0f);
   }
 }
 
