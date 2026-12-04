@@ -1,6 +1,8 @@
 // `PointedDripstoneBlock`、`BuddingAmethystBlock` 与 `WeatheringCopper` 随机刻实现。
 
+#include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "tuff/core/shapes.hpp"
 
 #include <algorithm>
 #include <array>
@@ -458,9 +460,62 @@ RandomTickResult weatheringCopperRandomTick(RandomTickAccess &level, Pos pos,
   return RandomTickResult::Applied;
 }
 
+// ---------------------------------------------------------------------------
+// AmethystClusterBlock（含 3 种紫水晶芽：`AmethystClusterBlock.java`）
+// ---------------------------------------------------------------------------
+bool isAmethystClusterOrBud(const Block &block) noexcept {
+  return &block == &Blocks::AMETHYST_CLUSTER ||
+         &block == &Blocks::LARGE_AMETHYST_BUD ||
+         &block == &Blocks::MEDIUM_AMETHYST_BUD ||
+         &block == &Blocks::SMALL_AMETHYST_BUD;
+}
+
+bool amethystClusterCanSurvive(World &world, Pos pos, const BlockState &state) {
+  const Direction facing = directionOf(state, Direction::Up);
+  const Pos supportPos = pos.relative(opposite(facing));
+  return faceSturdy(world, supportPos, world.getBlock(supportPos), facing);
+}
+
+BlockState amethystClusterUpdateShape(World &world, Pos pos,
+                                      const BlockState &state,
+                                      Direction direction, Pos,
+                                      const BlockState &) {
+  if (waterloggedOf(state)) {
+    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
+                            Fluids::water().tickDelay());
+  }
+  const Direction facing = directionOf(state, Direction::Up);
+  if (direction == opposite(facing) &&
+      !amethystClusterCanSurvive(world, pos, state)) {
+    return airState();
+  }
+  return state;
+}
+
+std::optional<BlockState>
+amethystClusterGetStateForPlacement(World &world, const Block &block,
+                                    const BlockPlaceContext &ctx) {
+  return detail::applyStandardWaterlogging(
+      world, ctx.targetPos,
+      block.defaultState().with("facing", directionName(ctx.clickedFace)));
+}
+
 } // namespace
 
 namespace detail {
+
+void bindDripstoneAndCrystalBehaviours(Block &block, BlockBehaviours &b) {
+  if (isAmethystClusterOrBud(block))
+    b.updateShape = &amethystClusterUpdateShape;
+}
+
+void bindDripstoneAndCrystalInteractions(Block &block,
+                                         BlockInteractionBehaviours &i) {
+  if (isAmethystClusterOrBud(block)) {
+    i.canSurvive = &amethystClusterCanSurvive;
+    i.getStateForPlacement = &amethystClusterGetStateForPlacement;
+  }
+}
 
 void bindDripstoneAndCrystalRandomTick(Block &block, BlockBehaviours &b) {
   if (&block == &Blocks::POINTED_DRIPSTONE) {

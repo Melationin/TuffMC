@@ -1,6 +1,7 @@
 #include "world/block/redstone/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/entity.hpp"
 
 namespace tuff {
@@ -93,6 +94,20 @@ int copperGolemStatueAnalogOutput(World &, Pos, const BlockState &state,
   return static_cast<int>(
              propertyValue(state, PropertyKind::CopperGolemPose, 0)) +
          1;
+}
+
+// 对应 `ShelfBlock.getAnalogOutputSignal`：仅从背面输出 3 格占用的位掩码（0..7）。
+int shelfAnalogOutput(World &world, Pos pos, const BlockState &state,
+                      Direction direction) {
+  if (direction != opposite(directionOf(state, Direction::North)))
+    return 0;
+  auto shelf = shelfEntityAt(world, pos);
+  if (!shelf)
+    return 0;
+  const int bit0 = shelf->items[0].empty() ? 0 : 1;
+  const int bit1 = shelf->items[1].empty() ? 0 : 1;
+  const int bit2 = shelf->items[2].empty() ? 0 : 1;
+  return bit0 | (bit1 << 1) | (bit2 << 2);
 }
 
 // 对应 `CandleCakeBlock.getAnalogOutputSignal`：恒为 `CakeBlock.FULL_CAKE_SIGNAL`，
@@ -268,8 +283,21 @@ void bindRedstoneBehaviours(Block &block) {
   } else if (&block == &Blocks::COPPER_GOLEM_STATUE ||
              &block == &Blocks::EXPOSED_COPPER_GOLEM_STATUE ||
              &block == &Blocks::WEATHERED_COPPER_GOLEM_STATUE ||
-             &block == &Blocks::OXIDIZED_COPPER_GOLEM_STATUE) {
+             &block == &Blocks::OXIDIZED_COPPER_GOLEM_STATUE ||
+             &block == &Blocks::WAXED_COPPER_GOLEM_STATUE ||
+             &block == &Blocks::WAXED_EXPOSED_COPPER_GOLEM_STATUE ||
+             &block == &Blocks::WAXED_WEATHERED_COPPER_GOLEM_STATUE ||
+             &block == &Blocks::WAXED_OXIDIZED_COPPER_GOLEM_STATUE) {
     s.getAnalogOutputSignal = &copperGolemStatueAnalogOutput;
+  } else if (block.blockEntityType() == BlockEntityType::Shelf) {
+    s.getAnalogOutputSignal = &shelfAnalogOutput;
+  } else if (block.shortName().ends_with("lightning_rod")) {
+    s.isSignalSource = &alwaysSignalSource;
+    s.getSignal = &poweredFullSignal;
+    s.getDirectSignal = [](const World &, Pos, const BlockState &st,
+                           Direction d) {
+      return (poweredOf(st) && directionOf(st, Direction::Up) == d) ? 15 : 0;
+    };
   } else if (block.isCandleCake()) {
     s.getAnalogOutputSignal = &candleCakeAnalogOutput;
   } else if (&block == &Blocks::CRAFTER) {

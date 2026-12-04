@@ -70,6 +70,8 @@ void bindInteractionBehaviours(Block &block) {
   bindMechanismAndMiscInteractions(block, i);
   bindSculkInteractionBehaviours(block, i);
   bindDecorAndFurnitureInteractions(block, i);
+  bindDripstoneAndCrystalInteractions(block, i);
+  bindSignAndCopperInteractions(block, i);
 
   if (block.isLeaves()) {
     // `LeavesBlock.getStateForPlacement`（`LeavesBlock.java:161-166`）。

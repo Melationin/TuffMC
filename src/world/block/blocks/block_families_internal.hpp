@@ -292,6 +292,15 @@ void bindSculkInteractionBehaviours(Block &block,
                                     BlockInteractionBehaviours &i);
 void bindSculkRedstoneBehaviours(Block &block, BlockSignalBehaviours &s);
 
+void bindDripstoneAndCrystalBehaviours(Block &block, BlockBehaviours &b);
+void bindDripstoneAndCrystalInteractions(Block &block,
+                                         BlockInteractionBehaviours &i);
+
+void bindSignAndCopperBehaviours(Block &block, BlockBehaviours &b);
+void bindSignAndCopperRandomTick(Block &block, BlockBehaviours &b);
+void bindSignAndCopperInteractions(Block &block,
+                                   BlockInteractionBehaviours &i);
+
 void turtleEggStepOn(World &world, Pos pos, const BlockState &state,
                      Entity &entity);
 void turtleEggFallOn(World &world, Pos pos, const BlockState &state,

@@ -3,6 +3,7 @@
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "tuff/core/shapes.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
@@ -147,22 +148,13 @@ BlockState tallSeagrassUpdateShape(World &world, Pos p, const BlockState &state,
   return survives ? state : airState();
 }
 
-// ---- Coral classification & ticks ----
-BlockState coralFanUpdateShape(World &world, Pos p, const BlockState &state,
-                               Direction direction, Pos, const BlockState &) {
-  const Direction supportDirection =
-      isDeadCoralWallFan(state) ? opposite(directionOf(state))
-                                : Direction::Down;
-  if (direction == supportDirection && !coralCanSurvive(world, p, state))
-    return airState();
-  return state;
-}
-
-// 珊瑚族的注册表分类。26.1 的 `Blocks.java` 里这 40 个珊瑚方块在命名上完全规则，
-// 无需为它们扩大 `BlockClassFlag` 位域：
-//   - `CoralBlock`：`[dead_]<color>_coral_block`
-//   - `CoralPlantBlock`：`[dead_]<color>_coral`（无 `_block` / `_fan`）
-// 死珊瑚在 26.1 里是纯 `Block`，**没有** `tick` 覆写；只有活的那四个类才有。
+// ---- Coral classification, placement, survival & ticks ----
+// 珊瑚族的注册表分类。26.1 的 `Blocks.java` 里这 40 个珊瑚方块在命名与类标记上完全规则，
+// 不依赖 `block.supported()`，确保切换注册表支持标记前后行为一致：
+//   - `CoralBlock`（5 活）：`<color>_coral_block`
+//   - `CoralPlantBlock` / `BaseCoralPlantBlock`（5 活 + 5 死）：`[dead_]<color>_coral`
+//   - `CoralFanBlock` / `BaseCoralFanBlock`（5 活 + 5 死）：`isCoralFan() && !isCoralWallFan()`
+//   - `CoralWallFanBlock` / `BaseCoralWallFanBlock`（5 活 + 5 死）：`isCoralWallFan()`
 bool isLiveCoralName(std::string_view shortName) {
   return !shortName.starts_with("dead_");
 }
@@ -172,11 +164,60 @@ bool isCoralBlockBlock(const Block &block) {
          block.shortName().ends_with("_coral_block");
 }
 
+bool isCoralPlantSuffix(std::string_view n) {
+  return n.ends_with("_coral") && !n.ends_with("_coral_block") &&
+         !n.ends_with("_coral_fan") && !n.ends_with("_coral_wall_fan");
+}
+
 bool isCoralPlantBlock(const Block &block) {
   const std::string_view n = block.shortName();
-  return isLiveCoralName(n) && n.ends_with("_coral") &&
-         !n.ends_with("_coral_block") && !n.ends_with("_coral_fan") &&
-         !n.ends_with("_coral_wall_fan");
+  return isLiveCoralName(n) && isCoralPlantSuffix(n);
+}
+
+bool isDeadCoralPlantBlock(const Block &block) {
+  const std::string_view n = block.shortName();
+  return !isLiveCoralName(n) && isCoralPlantSuffix(n);
+}
+
+struct CoralFanPair {
+  const Block *floor;
+  const Block *wall;
+};
+
+const Block *wallCoralFanForFloor(const Block &floorBlock) {
+  static constexpr std::array<CoralFanPair, 10> kPairs{{
+      {&Blocks::TUBE_CORAL_FAN, &Blocks::TUBE_CORAL_WALL_FAN},
+      {&Blocks::BRAIN_CORAL_FAN, &Blocks::BRAIN_CORAL_WALL_FAN},
+      {&Blocks::BUBBLE_CORAL_FAN, &Blocks::BUBBLE_CORAL_WALL_FAN},
+      {&Blocks::FIRE_CORAL_FAN, &Blocks::FIRE_CORAL_WALL_FAN},
+      {&Blocks::HORN_CORAL_FAN, &Blocks::HORN_CORAL_WALL_FAN},
+      {&Blocks::DEAD_TUBE_CORAL_FAN, &Blocks::DEAD_TUBE_CORAL_WALL_FAN},
+      {&Blocks::DEAD_BRAIN_CORAL_FAN, &Blocks::DEAD_BRAIN_CORAL_WALL_FAN},
+      {&Blocks::DEAD_BUBBLE_CORAL_FAN, &Blocks::DEAD_BUBBLE_CORAL_WALL_FAN},
+      {&Blocks::DEAD_FIRE_CORAL_FAN, &Blocks::DEAD_FIRE_CORAL_WALL_FAN},
+      {&Blocks::DEAD_HORN_CORAL_FAN, &Blocks::DEAD_HORN_CORAL_WALL_FAN},
+  }};
+  for (const auto &pair : kPairs) {
+    if (pair.floor == &floorBlock)
+      return pair.wall;
+  }
+  return nullptr;
+}
+
+bool coralPlantTypeCanSurvive(World &world, Pos pos, const BlockState &state) {
+  const Direction facing = state.block().isCoralWallFan()
+                               ? directionOf(state, Direction::North)
+                               : Direction::Up;
+  const Pos support = pos.relative(opposite(facing));
+  return faceSturdy(world, support, world.getBlock(support), facing);
+}
+
+BlockState applyCoralWaterlogging(World &world, Pos pos, BlockState state) {
+  const FluidState replacedFluid = fluidStateOf(world.getBlock(pos));
+  const bool wet = fluidHasTag(replacedFluid.getType(), FluidTag::Water) &&
+                   replacedFluid.isFull();
+  return state.with(PropertyKind::Waterlogged,
+                    wet ? std::uint8_t{1} : std::uint8_t{0});
 }
 
 // 珊瑚活/死变体映射。原版由 `new CoralBlock(deadBlock, ...)` 把死方块存进
@@ -246,6 +287,43 @@ void coralWallFanTick(World &world, Pos pos, const BlockState &state,
                 static_cast<std::uint8_t>(
                     propertyValue(state, PropertyKind::Facing, 0))),
       2);
+}
+
+void tryScheduleCoralDieTick(World &world, Pos pos, const BlockState &state) {
+  if (!coralPlantScanForWater(world, pos, state))
+    world.scheduleTick(pos, state.block(), 60 + world.random.nextInt(40));
+}
+
+void liveCoralPlantTypeOnPlace(World &world, Pos pos, const BlockState &state,
+                               const BlockState &, bool) {
+  tryScheduleCoralDieTick(world, pos, state);
+}
+
+BlockState coralBlockUpdateShape(World &world, Pos pos, const BlockState &state,
+                                 Direction, Pos, const BlockState &) {
+  if (!coralScanForWater(world, pos))
+    world.scheduleTick(pos, state.block(), 60 + world.random.nextInt(40));
+  return state;
+}
+
+BlockState coralPlantTypeUpdateShape(World &world, Pos pos,
+                                     const BlockState &state,
+                                     Direction direction, Pos,
+                                     const BlockState &) {
+  const Direction supportDirection =
+      state.block().isCoralWallFan() ? opposite(directionOf(state, Direction::North))
+                                     : Direction::Down;
+  if (direction == supportDirection &&
+      !coralPlantTypeCanSurvive(world, pos, state)) {
+    return airState();
+  }
+  if (waterloggedOf(state)) {
+    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
+                            Fluids::water().tickDelay());
+  }
+  if (isLiveCoralName(state.block().shortName()))
+    tryScheduleCoralDieTick(world, pos, state);
+  return state;
 }
 
 // ---- BubbleColumnBlock ----
@@ -616,36 +694,52 @@ void turtleEggPlayerDestroy(World &world, Pos pos, const BlockState &state) {
 
 // ---- Interactions / Placement / Bonemeal ----
 std::optional<BlockState>
+coralBlockGetStateForPlacement(World &world, const Block &block,
+                               const BlockPlaceContext &ctx) {
+  if (!coralScanForWater(world, ctx.targetPos))
+    world.scheduleTick(ctx.targetPos, block, 60 + world.random.nextInt(40));
+  return block.defaultState();
+}
+
+std::optional<BlockState>
+coralPlantGetStateForPlacement(World &world, const Block &block,
+                               const BlockPlaceContext &ctx) {
+  return applyCoralWaterlogging(world, ctx.targetPos, block.defaultState());
+}
+
+std::optional<BlockState>
+coralWallFanGetStateForPlacement(World &world, const Block &block,
+                                 const BlockPlaceContext &ctx) {
+  const BlockState base =
+      applyCoralWaterlogging(world, ctx.targetPos, block.defaultState());
+  for (Direction d : detail::orderedPlacementDirections(ctx)) {
+    if (d == Direction::Up || d == Direction::Down)
+      continue;
+    const BlockState candidate =
+        base.with("facing", directionName(opposite(d)));
+    if (coralPlantTypeCanSurvive(world, ctx.targetPos, candidate))
+      return candidate;
+  }
+  return std::nullopt;
+}
+
+std::optional<BlockState>
 coralFanGetStateForPlacement(World &world, const Block &block,
                              const BlockPlaceContext &ctx) {
-  const BlockState base = block.defaultState();
-  const auto directions = detail::orderedPlacementDirections(ctx);
-  std::optional<BlockState> wall;
-  for (Direction d : directions) {
-    if (d != Direction::Up && d != Direction::Down) {
-      wall = world.coralPlacementState(ctx.targetPos, base, opposite(d));
-      if (wall)
-        break;
-    }
-  }
-  for (Direction d : directions) {
+  const Block *wallBlock = wallCoralFanForFloor(block);
+  const std::optional<BlockState> wall =
+      wallBlock ? coralWallFanGetStateForPlacement(world, *wallBlock, ctx)
+                : std::nullopt;
+  for (Direction d : detail::orderedPlacementDirections(ctx)) {
     if (d == Direction::Up)
       continue;
-    auto candidate =
-        d == Direction::Down
-            ? world.coralPlacementState(ctx.targetPos, base, Direction::Up)
-            : wall;
-    if (candidate) {
-      BlockState state = *candidate;
-      if (state.hasProperty("waterlogged")) {
-        const auto replacedFluid = fluidStateOf(world.getBlock(ctx.targetPos));
-        const bool wet =
-            fluidHasTag(replacedFluid.getType(), FluidTag::Water) &&
-            replacedFluid.isFull();
-        state = state.with(PropertyKind::Waterlogged,
-                           wet ? std::uint8_t{1} : std::uint8_t{0});
-      }
-      return state;
+    if (d == Direction::Down) {
+      const BlockState floor =
+          applyCoralWaterlogging(world, ctx.targetPos, block.defaultState());
+      if (coralPlantTypeCanSurvive(world, ctx.targetPos, floor))
+        return floor;
+    } else if (wall) {
+      return wall;
     }
   }
   return std::nullopt;
@@ -973,20 +1067,27 @@ void bindAquaticBlockBehaviours(Block &block, BlockBehaviours &b) {
       b.onPlace = &liquidOnPlaceHook;
       b.neighborChanged = &liquidNeighborChangedHook;
       b.updateShape = &liquidUpdateShapeHook;
-    } else if ((block.isCoralFan() || block.isCoralWallFan()) &&
-               block.supported()) {
-      b.updateShape = &coralFanUpdateShape;
     }
   }
 
   if (isCoralBlockBlock(block)) {
     b.tick = &coralBlockTick;
+    b.updateShape = &coralBlockUpdateShape;
   } else if (isLiveCoralName(block.shortName()) && block.isCoralWallFan()) {
+    b.onPlace = &liveCoralPlantTypeOnPlace;
     b.tick = &coralWallFanTick;
+    b.updateShape = &coralPlantTypeUpdateShape;
   } else if (isLiveCoralName(block.shortName()) && block.isCoralFan()) {
+    b.onPlace = &liveCoralPlantTypeOnPlace;
     b.tick = &coralFanTick;
+    b.updateShape = &coralPlantTypeUpdateShape;
   } else if (isCoralPlantBlock(block)) {
+    b.onPlace = &liveCoralPlantTypeOnPlace;
     b.tick = &coralPlantTick;
+    b.updateShape = &coralPlantTypeUpdateShape;
+  } else if (isDeadCoralPlantBlock(block) || block.isCoralFan() ||
+             block.isCoralWallFan()) {
+    b.updateShape = &coralPlantTypeUpdateShape;
   }
 }
 
@@ -1071,9 +1172,17 @@ void bindAquaticInteractions(Block &block, BlockInteractionBehaviours &i) {
       buildBinderMap(std::span<const BlockInteractionEntry>(kEntries));
   bindFromMap(kMap, block, i);
 
-  if ((block.isCoralFan() || block.isCoralWallFan()) && block.supported()) {
+  if (isCoralBlockBlock(block)) {
+    i.getStateForPlacement = &coralBlockGetStateForPlacement;
+  } else if (block.isCoralWallFan()) {
+    i.getStateForPlacement = &coralWallFanGetStateForPlacement;
+    i.canSurvive = &coralPlantTypeCanSurvive;
+  } else if (block.isCoralFan()) {
     i.getStateForPlacement = &coralFanGetStateForPlacement;
-    i.canSurvive = &coralCanSurvive;
+    i.canSurvive = &coralPlantTypeCanSurvive;
+  } else if (isCoralPlantBlock(block) || isDeadCoralPlantBlock(block)) {
+    i.getStateForPlacement = &coralPlantGetStateForPlacement;
+    i.canSurvive = &coralPlantTypeCanSurvive;
   }
 }
 
