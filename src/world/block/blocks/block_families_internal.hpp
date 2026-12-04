@@ -285,6 +285,9 @@ void bindMechanismAndMiscInteractions(Block &block,
 
 void bindSculkBlockBehaviours(Block &block, BlockBehaviours &b);
 void bindSculkEntityBehaviours(Block &block, BlockEntityBehaviours &e);
+void bindCropEntityBehaviours(Block &block, BlockEntityBehaviours &e);
+void bindGrowingPlantEntityBehaviours(Block &block, BlockEntityBehaviours &e);
+void bindFloraEntityBehaviours(Block &block, BlockEntityBehaviours &e);
 void bindSculkInteractionBehaviours(Block &block,
                                     BlockInteractionBehaviours &i);
 void bindSculkRedstoneBehaviours(Block &block, BlockSignalBehaviours &s);

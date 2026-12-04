@@ -326,19 +326,23 @@ void testHugeMushroomValidityIgnoresFeature() {
 
 void testGrowWaterPlantConsumesOnlyInWater() {
   World world;
-  world.loadChunk(0, 0);
+  for (int cx = -1; cx <= 0; ++cx)
+    for (int cz = -1; cz <= 0; ++cz)
+      world.loadChunk(cx, cz);
   // 干地：返回 false（骨粉不消耗）。
   const Pos dry{0, 64, 0};
   world.rawSetBlock(dry, Blocks::AIR.defaultState());
   assert(!growWaterPlant(world, dry, std::nullopt));
 
-  // 满格水：返回 true（骨粉消耗），并至少在邻域内生成一株水下植物。
+  // 满格水：返回 true（骨粉消耗），并至少在沙质海床上生成一株水下植物。
   const Pos waterPos{0, 64, 0};
+  for (int x = -3; x <= 3; ++x)
+    for (int z = -3; z <= 3; ++z)
+      world.rawSetBlock({x, 61, z}, Blocks::SAND.defaultState());
   for (int x = -2; x <= 2; ++x)
     for (int y = 62; y <= 66; ++y)
       for (int z = -2; z <= 2; ++z)
         world.rawSetBlock({x, y, z}, Blocks::WATER.defaultState());
-  world.rawSetBlock({0, 61, 0}, Blocks::SAND.defaultState());
   assert(growWaterPlant(world, waterPos, Direction::Up));
   bool foundPlant = false;
   for (int x = -3; x <= 3 && !foundPlant; ++x)
