@@ -1044,6 +1044,10 @@ constexpr BoolRuleSpec kBoolRuleSpecs[] = {
     {"minecraft:freeze_damage", "freezeDamage", &WorldGameRules::freezeDamage},
     {"minecraft:reduced_debug_info", "reducedDebugInfo",
      &WorldGameRules::reducedDebugInfo},
+    {"minecraft:universal_anger", "universalAnger",
+     &WorldGameRules::universalAnger},
+    {"minecraft:forgive_dead_players", "forgiveDeadPlayers",
+     &WorldGameRules::forgiveDeadPlayers},
 };
 
 constexpr IntRuleSpec kIntRuleSpecs[] = {

@@ -618,7 +618,8 @@ void Villager::updateTrades(World &world) {
     return;
   }
   populateVillagerOffersForLevel(prof, static_cast<VillagerTypeId>(data.type),
-                                 data.level, offers_, world.random);
+                                 data.level, offers_, world.random, &world,
+                                 blockPosition());
 }
 
 bool Villager::shouldIncreaseLevel() const {

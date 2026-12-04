@@ -464,4 +464,16 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
 ItemStack applyLootFunctions(const std::vector<LootFunctionNode> &functions,
                              ItemStack stack, LootContext &context);
 
+/// 在 `World` 中定位满足结构标签或 ID 的最近结构位置（优先查询 `NoiseBasedChunkGenerator`，
+/// 回退检查已加载区块挂载的 `ChunkStructureData`），对应 26.1 `ServerLevel::findNearestMapStructure`。
+std::optional<Pos> findNearestMapStructure(World &world,
+                                           std::string_view structureTagOrId,
+                                           Pos origin, int searchRadiusChunks,
+                                           bool skipKnownStructures);
+
+/// 分配真实 `MapItemSavedData` 并生成带地图装饰（`minecraft:map_decorations` / `minecraft:map_id`）的探索地图。
+ItemStack createExplorationMapItem(World &world, ItemStack baseMap, Pos targetPos,
+                                   std::uint8_t zoom,
+                                   std::string_view decorationTypeId);
+
 } // namespace tuff

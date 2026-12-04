@@ -209,4 +209,43 @@ protected:
   }
 };
 
+/// 命令方块矿车（`minecraft:command_block_minecart`），对应原版 26.1 `MinecartCommandBlock.java`。
+/// 支持 `BaseCommandBlock` 持久状态、激活铁轨 4 刻冷却触发与探测铁轨比较器 `SuccessCount` 输出。
+class MinecartCommandBlock final : public Minecart {
+public:
+  static constexpr std::uint8_t kDataCommandNameId = 13;
+  static constexpr std::uint8_t kDataLastOutputId = 14;
+  static constexpr int kActivationDelay = 4;
+
+  MinecartCommandBlock(World &world, Vec3 pos);
+
+  std::string command;
+  int successCount = 0;
+  std::optional<nbt::Tag> customName;
+  bool trackOutput = true;
+  std::optional<nbt::Tag> lastOutput;
+  bool updateLastExecution = true;
+  std::int64_t lastExecution = -1;
+
+  bool performCommand(World &world);
+  bool interact(World &, ServerPlayer &) override { return false; }
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
+
+protected:
+  void onSyncedDataUpdated(std::uint8_t id) override;
+  void activateMinecart(World &world, Pos pos, bool powered) override;
+  BlockState defaultDisplayBlock() const override {
+    return Blocks::COMMAND_BLOCK.defaultState();
+  }
+  std::string dropItemId() const override { return "minecraft:minecart"; }
+
+private:
+  int lastActivated_ = 0;
+};
+
 } // namespace tuff

@@ -27,9 +27,8 @@ protected:
   void registerGoals() override;
 };
 
-/// 牛实体（覆盖 `minecraft:cow` 与 `minecraft:mooshroom`），对应原版 26.1 `AbstractCow.java` / `Cow.java`。
-// TODO: MushroomCow shearing/suspicious stew,
-// and 26.1 `CowVariant` / `CowSoundVariant` entity data serializers.
+/// 牛实体（`minecraft:cow`），对应原版 26.1 `AbstractCow.java` / `Cow.java`。
+// TODO: 26.1 `CowVariant` / `CowSoundVariant` entity data serializers.
 class Cow : public Animal {
 public:
   explicit Cow(std::string_view typeId = "minecraft:cow");
@@ -41,6 +40,35 @@ public:
 
 protected:
   void registerGoals() override;
+};
+
+/// 哞菇实体（`minecraft:mooshroom`），对应原版 26.1 `MushroomCow.java`。
+/// 继承 `Cow` 保留挤奶/喂食繁殖与基类兼容性，支持 `red`/`brown` 变种（`"Type"` NBT）及剪刀剪除蘑菇转化为牛。
+class Mooshroom final : public Cow {
+public:
+  static constexpr std::uint8_t kDataTypeId = 18;
+  enum class Variant : int { Red = 0, Brown = 1 };
+
+  explicit Mooshroom(std::string_view typeId = "minecraft:mooshroom");
+
+  Variant variant() const;
+  void setVariant(Variant variant);
+  std::string_view variantName() const;
+  void setVariantName(std::string_view name);
+  void toggleVariant();
+
+  bool readyForShearing() const noexcept { return isAlive() && !isBaby(); }
+  void shear(World &world, SoundSource source, const ItemStack &tool);
+
+  bool interact(World &world, ServerPlayer &player) override;
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner) override;
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
 };
 
 /// 绵羊实体（`minecraft:sheep`），对应原版 26.1 `Sheep.java`。

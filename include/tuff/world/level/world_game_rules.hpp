@@ -67,6 +67,9 @@ struct WorldGameRules {
   bool spawnWardens = true;
   // 26.1 GameRules.REDUCED_DEBUG_INFO (`minecraft:reduced_debug_info`，默认 false)。
   bool reducedDebugInfo = false;
+  // 26.1 GameRules.UNIVERSAL_ANGER / FORGIVE_DEAD_PLAYERS（中立生物仇恨扩散与死亡宽恕）。
+  bool universalAnger = false;
+  bool forgiveDeadPlayers = true;
   // 26.1 `GameRules.COMMAND_BLOCKS_WORK` / `COMMAND_BLOCK_OUTPUT` /
   // `SEND_COMMAND_FEEDBACK` / `MAX_COMMAND_CHAIN_LENGTH`。
   // 对应 `ServerLevel.isCommandBlockEnabled()` 与 `CommandBlock.executeChain`。

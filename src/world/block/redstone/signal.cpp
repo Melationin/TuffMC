@@ -132,6 +132,12 @@ int detectorRailAnalogOutput(World &world, Pos pos, const BlockState &state,
   for (Entity *entity : world.entitiesIn(box)) {
     if (entity->isRemoved())
       continue;
+    if (auto *cmdCart = dynamic_cast<MinecartCommandBlock *>(entity))
+      return std::clamp(cmdCart->successCount, 0, 15);
+  }
+  for (Entity *entity : world.entitiesIn(box)) {
+    if (entity->isRemoved())
+      continue;
     if (auto *cart = dynamic_cast<Minecart *>(entity)) {
       if (auto *container = dynamic_cast<ContainerEntity *>(cart))
         return container->comparatorSignal();

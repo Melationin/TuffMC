@@ -139,4 +139,48 @@ private:
   std::string variant_ = "minecraft:temperate";
 };
 
+/// 26.1 青蛙实体（`minecraft:frog`），对应原版 `Frog.java`。
+/// 持 `FrogVariant` 同步元数据（槽位 18：`0=cold, 1=temperate, 2=warm`）与 `"variant"` NBT，
+/// 支持摔落减伤（5 格）、粘液球食物与蝌蚪成长变种继承。
+class Frog final : public Animal {
+public:
+  static constexpr std::uint8_t kDataVariantId = 18;
+  static constexpr std::uint8_t kDataTongueTargetId = 19;
+  static constexpr int kVariantCold = 0;
+  static constexpr int kVariantTemperate = 1;
+  static constexpr int kVariantWarm = 2;
+
+  explicit Frog(std::string_view typeId = "minecraft:frog");
+  ~Frog() override = default;
+
+  int variantId() const;
+  void setVariantId(int id);
+  std::string_view variantName() const noexcept;
+  void setVariant(std::string_view variant);
+
+  static int variantIdFromName(std::string_view variant) noexcept;
+  static std::string_view variantNameFromId(int id) noexcept;
+
+  bool isBaby() const noexcept override { return false; }
+  void setBaby(bool) override {}
+  bool isFood(const ItemStack &stack) const override;
+  bool causeFallDamage(World &world, double distance, float damageMultiplier,
+                       DamageKind kind) override;
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner) override;
+  using Animal::finalizeSpawn;
+  SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
+                               EntitySpawnReason reason) override;
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  void registerGoals() override;
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+private:
+  int variantId_ = kVariantTemperate;
+};
+
 } // namespace tuff

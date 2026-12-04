@@ -273,6 +273,9 @@ LootFunctionNode::Kind classifyFunctionKind(std::string_view type) noexcept {
   return LootFunctionNode::Kind::Unknown;
 }
 
+bool parseLevelBasedValueJson(const picojson::value &v, LevelBasedValueIR &out,
+                              std::string &error);
+
 bool parseNumberProviderJson(const picojson::value &v, NumberProvider &out,
                              std::string &error) {
   if (v.is<double>()) {
@@ -338,8 +341,119 @@ bool parseNumberProviderJson(const picojson::value &v, NumberProvider &out,
     out = NumberProvider::binomial(std::move(nP), std::move(pP));
     return true;
   }
+  if (type == "minecraft:score") {
+    auto scoreIt = obj.find("score");
+    auto targetIt = obj.find("target");
+    if (scoreIt == obj.end() || !scoreIt->second.is<std::string>() ||
+        targetIt == obj.end()) {
+      error = "score number provider missing 'score' or 'target'";
+      return false;
+    }
+    const std::string objective = scoreIt->second.get<std::string>();
+    float scale = 1.0f;
+    if (auto scaleIt = obj.find("scale");
+        scaleIt != obj.end() && scaleIt->second.is<double>()) {
+      scale = static_cast<float>(scaleIt->second.get<double>());
+    }
+    auto parseEntityTargetStr = [](std::string_view s)
+        -> std::optional<NumberProvider::ScoreTarget> {
+      if (s == "this")
+        return NumberProvider::ScoreTarget::This;
+      if (s == "attacker")
+        return NumberProvider::ScoreTarget::Attacker;
+      if (s == "direct_attacker")
+        return NumberProvider::ScoreTarget::DirectAttacker;
+      if (s == "attacking_player")
+        return NumberProvider::ScoreTarget::AttackingPlayer;
+      return std::nullopt;
+    };
+    NumberProvider::ScoreTarget st = NumberProvider::ScoreTarget::This;
+    std::string targetName;
+    if (targetIt->second.is<std::string>()) {
+      if (auto parsed = parseEntityTargetStr(targetIt->second.get<std::string>()))
+        st = *parsed;
+      else {
+        error = "invalid score context target";
+        return false;
+      }
+    } else if (targetIt->second.is<picojson::object>()) {
+      const auto &tObj = targetIt->second.get<picojson::object>();
+      std::string tType = "minecraft:context";
+      if (auto tt = tObj.find("type"); tt != tObj.end() && tt->second.is<std::string>())
+        tType = normalizeId(tt->second.get<std::string>());
+      if (tType == "minecraft:fixed") {
+        auto nIt = tObj.find("name");
+        if (nIt == tObj.end() || !nIt->second.is<std::string>()) {
+          error = "fixed scoreboard target missing 'name'";
+          return false;
+        }
+        st = NumberProvider::ScoreTarget::Fixed;
+        targetName = nIt->second.get<std::string>();
+      } else if (tType == "minecraft:context") {
+        auto ctIt = tObj.find("target");
+        if (ctIt == tObj.end() || !ctIt->second.is<std::string>()) {
+          error = "context scoreboard target missing 'target'";
+          return false;
+        }
+        if (auto parsed = parseEntityTargetStr(ctIt->second.get<std::string>()))
+          st = *parsed;
+        else {
+          error = "invalid score context target";
+          return false;
+        }
+      } else {
+        error = "unsupported score target type: " + tType;
+        return false;
+      }
+    } else {
+      error = "score target must be string or object";
+      return false;
+    }
+    out = NumberProvider::score(st, std::move(targetName), objective, scale);
+    return true;
+  }
+  if (type == "minecraft:storage") {
+    auto storageIt = obj.find("storage");
+    auto pathIt = obj.find("path");
+    if (storageIt == obj.end() || !storageIt->second.is<std::string>() ||
+        pathIt == obj.end() || !pathIt->second.is<std::string>()) {
+      error = "storage number provider missing 'storage' or 'path'";
+      return false;
+    }
+    out = NumberProvider::storage(normalizeId(storageIt->second.get<std::string>()),
+                                  pathIt->second.get<std::string>());
+    return true;
+  }
+  if (type == "minecraft:enchantment_level") {
+    auto amountIt = obj.find("amount");
+    if (amountIt == obj.end()) {
+      error = "enchantment_level number provider missing 'amount'";
+      return false;
+    }
+    auto amount = std::make_shared<LevelBasedValueIR>();
+    if (!parseLevelBasedValueJson(amountIt->second, *amount, error))
+      return false;
+    out = NumberProvider::enchantmentLevel(std::move(amount));
+    return true;
+  }
+  if (type == "minecraft:sum") {
+    auto summandsIt = obj.find("summands");
+    if (summandsIt == obj.end() || !summandsIt->second.is<picojson::array>()) {
+      error = "sum number provider missing 'summands' array";
+      return false;
+    }
+    std::vector<NumberProvider> summands;
+    for (const auto &elem : summandsIt->second.get<picojson::array>()) {
+      NumberProvider child;
+      if (!parseNumberProviderJson(elem, child, error))
+        return false;
+      summands.push_back(std::move(child));
+    }
+    out = NumberProvider::sum(std::move(summands));
+    return true;
+  }
 
-  // TODO(LT-2/LT-5): support score/storage/sum/enchantment_level/environment_attribute providers.
+  // TODO(LT-2/LT-5): support environment_attribute number provider.
   out = NumberProvider::unsupported(std::move(type), v.serialize());
   return true;
 }

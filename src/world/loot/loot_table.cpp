@@ -4,18 +4,25 @@
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/mob/livestock.hpp"
 #include "tuff/world/entity/mob/slime.hpp"
+#include "tuff/world/entity/mob/tadpole_and_nautilus.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/item/potion.hpp"
+#include "tuff/world/level/chunk_map.hpp"
+#include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/noise_chunk_generator.hpp"
+#include "tuff/world/levelgen/random_source.hpp"
+#include "tuff/world/levelgen/structure.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
@@ -23,6 +30,7 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <set>
 #include <string_view>
 
 namespace tuff {
@@ -460,8 +468,8 @@ bool matchLocationPredicate(World *world, double x, double y, double z,
   }
 
   if (pred.smokey.has_value()) {
-    // TODO: CampfireBlock::isSmokeyPos not yet exposed in redstone-cpp.
-    return false;
+    if (BeehiveBlockEntity::isSedated(*world, pos) != *pred.smokey)
+      return false;
   }
 
   if (pred.light.has_value()) {
@@ -683,8 +691,13 @@ bool matchEntityPredicate(World *world, const std::optional<Vec3> &origin,
         return false;
       }
     } else if (pred.typeSpecificType == "minecraft:fishing_hook") {
-      // TODO: FishingHook entity (`isOpenWaterFishing`) not yet modeled in C++.
-      return false;
+      const auto *hook = dynamic_cast<const FishingHook *>(entity);
+      if (!hook)
+        return false;
+      if (pred.fishingInOpenWater.has_value() &&
+          hook->isOpenWaterFishing() != *pred.fishingInOpenWater) {
+        return false;
+      }
     } else {
       return false;
     }
@@ -695,9 +708,27 @@ bool matchEntityPredicate(World *world, const std::optional<Vec3> &origin,
       const auto *sheep = dynamic_cast<const Sheep *>(entity);
       if (!sheep || dyeColorName(sheep->color()) != expected)
         return false;
+    } else if (compId == "minecraft:mooshroom/variant") {
+      const auto *mooshroom = dynamic_cast<const Mooshroom *>(entity);
+      if (!mooshroom)
+        return false;
+      std::string_view exp = expected;
+      if (exp.starts_with("minecraft:"))
+        exp.remove_prefix(10);
+      if (mooshroom->variantName() != exp)
+        return false;
+    } else if (compId == "minecraft:frog/variant") {
+      const auto *frog = dynamic_cast<const Frog *>(entity);
+      if (!frog)
+        return false;
+      std::string norm = expected;
+      if (norm.find(':') == std::string::npos)
+        norm.insert(0, "minecraft:");
+      if (frog->variantName() != norm)
+        return false;
     } else {
-      // TODO: Entity DataComponents (`chicken/variant`, `mooshroom/variant`,
-      // `frog/variant`) not yet stored on Entity instances in C++.
+      // TODO: remaining Entity DataComponents (e.g. `chicken/variant`)
+      // not yet stored on Entity instances in C++.
       return false;
     }
   }
@@ -1767,14 +1798,27 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       return stack;
     if (!context.params().origin.has_value() && !context.world())
       return stack;
-    // TODO(LT-5): wire ExplorationMapFunction to ServerLevel::findNearestMapStructure
-    // once a structure locator index is exposed on World; currently emits a
-    // configured `minecraft:filled_map` with `minecraft:map_decorations` at origin.
+    if (World *world = context.world()) {
+      const Vec3 originVec =
+          context.params().origin.value_or(Vec3{0.0, 64.0, 0.0});
+      const Pos originPos{static_cast<int>(std::floor(originVec.x)),
+                          static_cast<int>(std::floor(originVec.y)),
+                          static_cast<int>(std::floor(originVec.z))};
+      auto found = findNearestMapStructure(
+          *world, fn.mapDestination, originPos, fn.mapSearchRadius,
+          fn.mapSkipExistingChunks);
+      if (!found)
+        return stack;
+      return createExplorationMapItem(
+          *world, std::move(stack), *found,
+          static_cast<std::uint8_t>(std::clamp(fn.mapZoom, 0, 4)),
+          fn.mapDecoration);
+    }
     const Vec3 origin = context.params().origin.value_or(Vec3{0.0, 64.0, 0.0});
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
     ItemStack result = itemStack("minecraft:filled_map", stack.count);
-    data.extraComponents["minecraft:map_id"] = nbt::Tag::makeInt(0);
+    data.mapId = 0;
 
     nbt::Tag decEntry = nbt::Tag::makeCompound();
     decEntry.put("type", nbt::Tag::makeString(fn.mapDecoration));
@@ -2122,6 +2166,412 @@ void World::dropBlockLoot(Pos pos, const BlockState &state,
   }
   // 对应 `Block.dropResources` 里的 `state.spawnAfterBreak(..., true)`。
   spawnAfterBreak(pos, state, options.tool, true);
+}
+
+namespace {
+
+std::string normalizeLootResId(std::string_view id) {
+  if (id.find(':') == std::string_view::npos)
+    return "minecraft:" + std::string(id);
+  return std::string(id);
+}
+
+std::vector<std::string> expandStructureTagOrIdLocal(std::string_view query) {
+  if (query.empty())
+    return {};
+  if (query.front() != '#')
+    return {normalizeLootResId(query)};
+  const std::string tag = normalizeLootResId(query.substr(1));
+  if (tag == "minecraft:village") {
+    return {"minecraft:village_plains", "minecraft:village_desert",
+            "minecraft:village_savanna", "minecraft:village_snowy",
+            "minecraft:village_taiga"};
+  }
+  if (tag == "minecraft:eye_of_ender_located")
+    return {"minecraft:stronghold"};
+  if (tag == "minecraft:mineshaft")
+    return {"minecraft:mineshaft", "minecraft:mineshaft_mesa"};
+  if (tag == "minecraft:ocean_ruin")
+    return {"minecraft:ocean_ruin_cold", "minecraft:ocean_ruin_warm"};
+  if (tag == "minecraft:shipwreck")
+    return {"minecraft:shipwreck", "minecraft:shipwreck_beached"};
+  if (tag == "minecraft:ruined_portal") {
+    return {"minecraft:ruined_portal",
+            "minecraft:ruined_portal_desert",
+            "minecraft:ruined_portal_jungle",
+            "minecraft:ruined_portal_mountain",
+            "minecraft:ruined_portal_nether",
+            "minecraft:ruined_portal_ocean",
+            "minecraft:ruined_portal_swamp"};
+  }
+  if (tag == "minecraft:dolphin_located") {
+    return {"minecraft:ocean_ruin_cold", "minecraft:ocean_ruin_warm",
+            "minecraft:shipwreck", "minecraft:shipwreck_beached"};
+  }
+  if (tag == "minecraft:on_ocean_explorer_maps")
+    return {"minecraft:monument"};
+  if (tag == "minecraft:on_woodland_explorer_maps")
+    return {"minecraft:mansion"};
+  if (tag == "minecraft:on_treasure_maps")
+    return {"minecraft:buried_treasure"};
+  if (tag == "minecraft:on_trial_chambers_maps")
+    return {"minecraft:trial_chambers"};
+  if (tag == "minecraft:on_plains_village_maps")
+    return {"minecraft:village_plains"};
+  if (tag == "minecraft:on_desert_village_maps")
+    return {"minecraft:village_desert"};
+  if (tag == "minecraft:on_savanna_village_maps")
+    return {"minecraft:village_savanna"};
+  if (tag == "minecraft:on_snowy_village_maps")
+    return {"minecraft:village_snowy"};
+  if (tag == "minecraft:on_taiga_village_maps")
+    return {"minecraft:village_taiga"};
+  if (tag == "minecraft:on_jungle_explorer_maps")
+    return {"minecraft:jungle_pyramid"};
+  if (tag == "minecraft:on_swamp_explorer_maps")
+    return {"minecraft:swamp_hut"};
+  return {};
+}
+
+bool isKnownExploredStructure(const World &world, ChunkTicketPos cpos,
+                              const std::string &id,
+                              bool skipKnownStructures) {
+  if (!skipKnownStructures)
+    return false;
+  const WorldChunk *wc = world.chunkMap().findWorldChunk(cpos.x, cpos.z);
+  if (!wc || !wc->loaded)
+    return false;
+  const auto *sdata = worldgen::findChunkStructureData(*wc);
+  if (!sdata)
+    return false;
+  auto it = sdata->starts.find(id);
+  return it != sdata->starts.end() && it->second.references >= 8;
+}
+
+std::optional<std::string> pickSetStructureForMap(
+    const World &world, const worldgen::StructureSetDefinition &set,
+    const std::set<std::string, std::less<>> &wanted,
+    const worldgen::NoiseBasedChunkGenerator &nbg, worldgen::RandomState &rs,
+    const worldgen::ChunkGeneratorStructureState &structState,
+    std::int64_t worldSeed, ChunkTicketPos chunkPos, bool skipKnownStructures) {
+  const auto &regs = world.spawnRegistries ? *world.spawnRegistries
+                                           : nbg.registries();
+  auto tryStructure = [&](const std::string &id) -> std::optional<std::string> {
+    if (!wanted.contains(id) ||
+        isKnownExploredStructure(world, chunkPos, id, skipKnownStructures)) {
+      return std::nullopt;
+    }
+    const auto *def = regs.findStructure(id);
+    if (!def)
+      return std::nullopt;
+    const auto start = worldgen::generateStructureStart(
+        *def, nbg, rs, structState, worldSeed, chunkPos, nbg.minY(),
+        nbg.height());
+    if (start && start->isValid())
+      return id;
+    return std::nullopt;
+  };
+  if (set.structures.size() == 1)
+    return tryStructure(set.structures.front().structureId);
+  if (set.structures.empty())
+    return std::nullopt;
+
+  std::vector<worldgen::StructureSelectionEntry> options = set.structures;
+  worldgen::LegacyRandomSource rng(0);
+  worldgen::worldgen_random::setLargeFeatureSeed(rng, worldSeed, chunkPos.x,
+                                                 chunkPos.z);
+  int totalWeight = 0;
+  for (const auto &opt : options)
+    totalWeight += opt.weight;
+  while (!options.empty() && totalWeight > 0) {
+    int roll = rng.nextInt(totalWeight);
+    std::size_t idx = 0;
+    for (; idx < options.size(); ++idx) {
+      roll -= options[idx].weight;
+      if (roll < 0)
+        break;
+    }
+    if (idx >= options.size())
+      break;
+    const auto selected = options[idx];
+    const auto *def = regs.findStructure(selected.structureId);
+    if (def) {
+      const auto start = worldgen::generateStructureStart(
+          *def, nbg, rs, structState, worldSeed, chunkPos, nbg.minY(),
+          nbg.height());
+      if (start && start->isValid()) {
+        if (wanted.contains(selected.structureId) &&
+            !isKnownExploredStructure(world, chunkPos, selected.structureId,
+                                      skipKnownStructures)) {
+          return selected.structureId;
+        }
+        return std::nullopt;
+      }
+    }
+    options.erase(options.begin() + static_cast<std::ptrdiff_t>(idx));
+    totalWeight -= selected.weight;
+  }
+  return std::nullopt;
+}
+
+std::int8_t clampMapDecorationCoord(float deltaFromCenter) noexcept {
+  if (deltaFromCenter <= -63.0f)
+    return -128;
+  if (deltaFromCenter >= 63.0f)
+    return 127;
+  return static_cast<std::int8_t>(deltaFromCenter * 2.0f + 0.5f);
+}
+
+struct MapDecSpec {
+  std::string_view id;
+  std::uint8_t protocolId;
+  int mapColor;
+};
+
+MapDecSpec resolveMapDecorationSpec(std::string_view decorationTypeId) {
+  static constexpr std::array<MapDecSpec, 35> kSpecs{{
+      {"minecraft:player", 0, -1},
+      {"minecraft:frame", 1, -1},
+      {"minecraft:red_marker", 2, -1},
+      {"minecraft:blue_marker", 3, -1},
+      {"minecraft:target_x", 4, -1},
+      {"minecraft:target_point", 5, -1},
+      {"minecraft:player_off_map", 6, -1},
+      {"minecraft:player_off_limits", 7, -1},
+      {"minecraft:mansion", 8, 5393476},
+      {"minecraft:monument", 9, 3830373},
+      {"minecraft:banner_white", 10, -1},
+      {"minecraft:banner_orange", 11, -1},
+      {"minecraft:banner_magenta", 12, -1},
+      {"minecraft:banner_light_blue", 13, -1},
+      {"minecraft:banner_yellow", 14, -1},
+      {"minecraft:banner_lime", 15, -1},
+      {"minecraft:banner_pink", 16, -1},
+      {"minecraft:banner_gray", 17, -1},
+      {"minecraft:banner_light_gray", 18, -1},
+      {"minecraft:banner_cyan", 19, -1},
+      {"minecraft:banner_purple", 20, -1},
+      {"minecraft:banner_blue", 21, -1},
+      {"minecraft:banner_brown", 22, -1},
+      {"minecraft:banner_green", 23, -1},
+      {"minecraft:banner_red", 24, -1},
+      {"minecraft:banner_black", 25, -1},
+      {"minecraft:red_x", 26, -1},
+      {"minecraft:village_desert", 27, 10066329},
+      {"minecraft:village_plains", 28, 10066329},
+      {"minecraft:village_savanna", 29, 10066329},
+      {"minecraft:village_snowy", 30, 10066329},
+      {"minecraft:village_taiga", 31, 10066329},
+      {"minecraft:jungle_temple", 32, 10066329},
+      {"minecraft:swamp_hut", 33, 10066329},
+      {"minecraft:trial_chambers", 34, 12741452},
+  }};
+  const std::string norm = normalizeLootResId(decorationTypeId);
+  for (const auto &spec : kSpecs) {
+    if (spec.id == norm)
+      return spec;
+  }
+  return {"minecraft:red_x", 26, -1};
+}
+
+} // namespace
+
+std::optional<Pos> findNearestMapStructure(World &world,
+                                           std::string_view structureTagOrId,
+                                           Pos origin, int searchRadiusChunks,
+                                           bool skipKnownStructures) {
+  const std::vector<std::string> expanded =
+      expandStructureTagOrIdLocal(structureTagOrId);
+  if (expanded.empty())
+    return std::nullopt;
+
+  if (const auto *nbg = dynamic_cast<const worldgen::NoiseBasedChunkGenerator *>(
+          world.chunkGenerator)) {
+    const worldgen::WorldgenRegistries &regs =
+        world.spawnRegistries ? *world.spawnRegistries : nbg->registries();
+    std::set<std::string, std::less<>> wanted;
+    for (const std::string &id : expanded) {
+      if (regs.findStructure(id) != nullptr)
+        wanted.insert(id);
+    }
+    if (wanted.empty())
+      return std::nullopt;
+
+    const std::int64_t worldSeed = static_cast<std::int64_t>(world.seed);
+    worldgen::RandomState &rs = nbg->randomStateForSeed(worldSeed);
+    worldgen::ChunkGeneratorStructureState &structState =
+        nbg->structureStateForSeed(worldSeed);
+
+    std::vector<const worldgen::StructureSetDefinition *> ringSets;
+    std::vector<const worldgen::StructureSetDefinition *> spreadSets;
+    for (const auto *set : structState.possibleStructureSets()) {
+      bool match = false;
+      for (const auto &entry : set->structures) {
+        if (wanted.contains(entry.structureId)) {
+          match = true;
+          break;
+        }
+      }
+      if (!match)
+        continue;
+      if (set->placement.kind ==
+          worldgen::StructurePlacementKind::ConcentricRings) {
+        ringSets.push_back(set);
+      } else {
+        spreadSets.push_back(set);
+      }
+    }
+
+    bool hasNearest = false;
+    double bestDistSqr = std::numeric_limits<double>::max();
+    Pos bestPos{};
+
+    auto recordCandidate = [&](Pos p) {
+      const double dx = static_cast<double>(p.x - origin.x);
+      const double dz = static_cast<double>(p.z - origin.z);
+      const double d2 = dx * dx + dz * dz;
+      if (!hasNearest || d2 < bestDistSqr) {
+        hasNearest = true;
+        bestDistSqr = d2;
+        bestPos = p;
+      }
+    };
+
+    for (const auto *set : ringSets) {
+      const auto *positions = structState.getRingPositionsFor(*set);
+      if (!positions)
+        continue;
+      for (const ChunkTicketPos &cpos : *positions) {
+        const Pos candidatePos = set->placement.getLocatePos(cpos);
+        const double dx = static_cast<double>(candidatePos.x - origin.x);
+        const double dz = static_cast<double>(candidatePos.z - origin.z);
+        if (hasNearest && (dx * dx + dz * dz) >= bestDistSqr)
+          continue;
+        if (pickSetStructureForMap(world, *set, wanted, *nbg, rs, structState,
+                                   worldSeed, cpos, skipKnownStructures)) {
+          recordCandidate(candidatePos);
+        }
+      }
+    }
+
+    if (!spreadSets.empty()) {
+      const int chunkOriginX = origin.x >> 4;
+      const int chunkOriginZ = origin.z >> 4;
+      const int maxRadius = std::max(0, searchRadiusChunks);
+      for (int radius = 0; radius <= maxRadius; ++radius) {
+        bool foundInRadius = false;
+        for (const auto *set : spreadSets) {
+          const int spacing = std::max(1, set->placement.spacing);
+          for (int x = -radius; x <= radius; ++x) {
+            const bool xEdge = (x == -radius || x == radius);
+            for (int z = -radius; z <= radius; ++z) {
+              const bool zEdge = (z == -radius || z == radius);
+              if (!xEdge && !zEdge)
+                continue;
+              const int sectorX = chunkOriginX + spacing * x;
+              const int sectorZ = chunkOriginZ + spacing * z;
+              const ChunkTicketPos cpos =
+                  set->placement.getPotentialStructureChunk(worldSeed, sectorX,
+                                                            sectorZ);
+              if (!structState.isStructureChunk(*set, cpos.x, cpos.z))
+                continue;
+              if (pickSetStructureForMap(world, *set, wanted, *nbg, rs,
+                                         structState, worldSeed, cpos,
+                                         skipKnownStructures)) {
+                foundInRadius = true;
+                recordCandidate(set->placement.getLocatePos(cpos));
+              }
+            }
+          }
+        }
+        if (foundInRadius)
+          break;
+      }
+    }
+
+    if (hasNearest)
+      return bestPos;
+    return std::nullopt;
+  }
+
+  // Fallback when no ChunkGenerator is mounted (standalone worlds/tests):
+  // inspect ChunkStructureData on loaded chunks within searchRadiusChunks.
+  std::set<std::string, std::less<>> wanted(expanded.begin(), expanded.end());
+  const int originChunkX = origin.x >> 4;
+  const int originChunkZ = origin.z >> 4;
+  bool hasNearest = false;
+  double bestDistSqr = std::numeric_limits<double>::max();
+  Pos bestPos{};
+  for (const auto &[_, chunk] : world.chunkMap().worldIndex()) {
+    if (!chunk || !chunk->loaded)
+      continue;
+    const auto *sdata = worldgen::findChunkStructureData(*chunk);
+    if (!sdata)
+      continue;
+    for (const auto &[structId, start] : sdata->starts) {
+      if (!start.isValid() || !wanted.contains(structId))
+        continue;
+      if (skipKnownStructures && start.references >= 8)
+        continue;
+      if (searchRadiusChunks > 0) {
+        const int cdx = std::abs(start.chunkPos.x - originChunkX);
+        const int cdz = std::abs(start.chunkPos.z - originChunkZ);
+        if (std::max(cdx, cdz) > searchRadiusChunks)
+          continue;
+      }
+      const Pos p{(start.chunkPos.x << 4), 64, (start.chunkPos.z << 4)};
+      const double dx = static_cast<double>(p.x - origin.x);
+      const double dz = static_cast<double>(p.z - origin.z);
+      const double d2 = dx * dx + dz * dz;
+      if (!hasNearest || d2 < bestDistSqr) {
+        hasNearest = true;
+        bestDistSqr = d2;
+        bestPos = p;
+      }
+    }
+  }
+  return hasNearest ? std::optional<Pos>(bestPos) : std::nullopt;
+}
+
+ItemStack createExplorationMapItem(World &world, ItemStack baseMap, Pos targetPos,
+                                   std::uint8_t zoom,
+                                   std::string_view decorationTypeId) {
+  const MapDecSpec dec = resolveMapDecorationSpec(decorationTypeId);
+  MapItemSavedData saved = MapItemSavedData::createFresh(
+      targetPos.x, targetPos.z, zoom, true, true, world.dimensionId());
+  saved.sampleWorldColors(world, targetPos, 0);
+
+  const int scaleFactor = 1 << std::min<std::uint8_t>(saved.scale, 4);
+  const float xDelta =
+      static_cast<float>(targetPos.x - saved.centerX) / scaleFactor;
+  const float zDelta =
+      static_cast<float>(targetPos.z - saved.centerZ) / scaleFactor;
+  saved.decorations.push_back(MapItemSavedData::MapDecoration{
+      dec.protocolId, clampMapDecorationCoord(xDelta),
+      clampMapDecorationCoord(zDelta), 8, std::nullopt});
+
+  const int mapId = world.allocateMapId(std::move(saved));
+
+  ItemComponentData data =
+      baseMap.components ? *baseMap.components : ItemComponentData{};
+  ItemStack result =
+      itemStack("minecraft:filled_map", std::max(1, baseMap.count));
+  data.mapId = mapId;
+  data.extraComponents.erase("minecraft:map_id");
+
+  nbt::Tag decEntry = nbt::Tag::makeCompound();
+  decEntry.put("type", nbt::Tag::makeString(dec.id));
+  decEntry.put("x", nbt::Tag::makeDouble(static_cast<double>(targetPos.x)));
+  decEntry.put("z", nbt::Tag::makeDouble(static_cast<double>(targetPos.z)));
+  decEntry.put("rotation", nbt::Tag::makeDouble(180.0));
+
+  nbt::Tag decMap = nbt::Tag::makeCompound();
+  decMap.put("+", std::move(decEntry));
+  data.extraComponents["minecraft:map_decorations"] = std::move(decMap);
+  if (dec.mapColor >= 0) {
+    data.extraComponents["minecraft:map_color"] = nbt::Tag::makeInt(dec.mapColor);
+  }
+  return withItemComponents(std::move(result), std::move(data));
 }
 
 } // namespace tuff

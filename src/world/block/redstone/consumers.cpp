@@ -13,7 +13,9 @@ void copperBulbCheckAndFlip(World &world, Pos pos, const BlockState &state) {
     if (!poweredOf(state)) {
       next = next.with(PropertyKind::Lit,
                        litOf(state) ? std::uint8_t{0} : std::uint8_t{1});
-      // TODO: copper bulb sound event.
+      world.playSound(litOf(next) ? "minecraft:block.copper_bulb.turn_on"
+                                  : "minecraft:block.copper_bulb.turn_off",
+                      SoundSource::Blocks, pos, 1.0f, 1.0f);
     }
     world.setBlock(
         pos,

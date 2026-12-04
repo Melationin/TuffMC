@@ -3,6 +3,7 @@
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/engine_types.hpp"
+#include "tuff/world/loot/loot_table.hpp"
 
 #include <algorithm>
 #include <array>
@@ -178,6 +179,8 @@ struct TradeEntryDef {
   TradeKind kind = TradeKind::Fixed;
   std::uint32_t typeMask = kAllVillagerTypesMask;
   std::string_view mapLabel{};
+  std::string_view mapStructureTag{};
+  std::string_view mapDecorationId{};
 };
 
 constexpr std::string_view kTradeablePotions[] = {
@@ -258,7 +261,9 @@ bool enchantmentCompatible(const EnchantmentSpec &spec,
   return enchantmentCanApplyToItem(spec, item, false);
 }
 
-MerchantOffer materializeTrade(const TradeEntryDef &def, Random &random) {
+std::optional<MerchantOffer> materializeTrade(const TradeEntryDef &def,
+                                              Random &random, World *world,
+                                              Pos villagerPos) {
   MerchantOffer offer;
   offer.baseCostA = itemStack(std::string(def.costA), def.countA);
   if (!def.costB.empty() && def.countB > 0)
@@ -354,7 +359,14 @@ MerchantOffer materializeTrade(const TradeEntryDef &def, Random &random) {
   }
 
   case TradeKind::ExplorerMap: {
-    // TODO: 接入结构定位（ExplorationMapFunction）与地图 SavedData（minecraft:map_id）分配后生成真实探索地图坐标与装饰标记。
+    if (world != nullptr && !def.mapStructureTag.empty()) {
+      auto found = findNearestMapStructure(*world, def.mapStructureTag,
+                                           villagerPos, 100, true);
+      if (!found)
+        return std::nullopt;
+      offer.result = createExplorationMapItem(*world, itemStack(Items::MAP, 1),
+                                              *found, 2, def.mapDecorationId);
+    }
     if (!def.mapLabel.empty())
       offer.result = withItemCustomName(std::move(offer.result),
                                         std::string(def.mapLabel));
@@ -447,17 +459,17 @@ void collectTradesFor(VillagerProfessionId profession, VillagerTypeId type,
       push({"minecraft:emerald", 7, {}, 0, "minecraft:map", 1, 12, 1, 0.05f});
     } else if (level == 2) {
       push({"minecraft:glass_pane", 11, {}, 0, "minecraft:emerald", 1, 12, 10, 0.05f});
-      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kSwamp | kSnow | kPlains, "Taiga Village Map"});
-      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kTaiga | kSnow | kJungle, "Swamp Explorer Map"});
-      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kTaiga | kSwamp, "Snowy Village Map"});
-      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kPlains | kJungle | kDesert, "Savanna Village Map"});
-      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kTaiga | kSnow | kSavanna | kDesert, "Plains Village Map"});
-      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kSwamp | kSavanna | kDesert, "Jungle Explorer Map"});
-      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kSavanna | kJungle, "Desert Village Map"});
+      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kSwamp | kSnow | kPlains, "Taiga Village Map", "#minecraft:on_taiga_village_maps", "minecraft:village_taiga"});
+      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kTaiga | kSnow | kJungle, "Swamp Explorer Map", "#minecraft:on_swamp_explorer_maps", "minecraft:swamp_hut"});
+      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kTaiga | kSwamp, "Snowy Village Map", "#minecraft:on_snowy_village_maps", "minecraft:village_snowy"});
+      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kPlains | kJungle | kDesert, "Savanna Village Map", "#minecraft:on_savanna_village_maps", "minecraft:village_savanna"});
+      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kTaiga | kSnow | kSavanna | kDesert, "Plains Village Map", "#minecraft:on_plains_village_maps", "minecraft:village_plains"});
+      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kSwamp | kSavanna | kDesert, "Jungle Explorer Map", "#minecraft:on_jungle_explorer_maps", "minecraft:jungle_temple"});
+      push({"minecraft:emerald", 8, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 5, 0.2f, TradeKind::ExplorerMap, kSavanna | kJungle, "Desert Village Map", "#minecraft:on_desert_village_maps", "minecraft:village_desert"});
     } else if (level == 3) {
       push({"minecraft:compass", 1, {}, 0, "minecraft:emerald", 1, 12, 20, 0.05f});
-      push({"minecraft:emerald", 13, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 10, 0.2f, TradeKind::ExplorerMap, kAllVillagerTypesMask, "Ocean Explorer Map"});
-      push({"minecraft:emerald", 12, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 10, 0.2f, TradeKind::ExplorerMap, kAllVillagerTypesMask, "Trial Explorer Map"});
+      push({"minecraft:emerald", 13, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 10, 0.2f, TradeKind::ExplorerMap, kAllVillagerTypesMask, "Ocean Explorer Map", "#minecraft:on_ocean_explorer_maps", "minecraft:monument"});
+      push({"minecraft:emerald", 12, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 10, 0.2f, TradeKind::ExplorerMap, kAllVillagerTypesMask, "Trial Explorer Map", "#minecraft:on_trial_chambers_maps", "minecraft:trial_chambers"});
     } else if (level == 4) {
       push({"minecraft:emerald", 7, {}, 0, "minecraft:item_frame", 1, 12, 15, 0.05f});
       push({"minecraft:emerald", 2, {}, 0, "minecraft:white_banner", 1, 12, 15, 0.05f, TradeKind::Fixed, kSnow | kPlains});
@@ -477,7 +489,7 @@ void collectTradesFor(VillagerProfessionId profession, VillagerTypeId type,
       push({"minecraft:emerald", 2, {}, 0, "minecraft:black_banner", 1, 12, 15, 0.05f, TradeKind::Fixed, kSwamp});
     } else if (level == 5) {
       push({"minecraft:emerald", 8, {}, 0, "minecraft:globe_banner_pattern", 1, 12, 30, 0.05f});
-      push({"minecraft:emerald", 14, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 30, 0.2f, TradeKind::ExplorerMap, kAllVillagerTypesMask, "Woodland Explorer Map"});
+      push({"minecraft:emerald", 14, "minecraft:compass", 1, "minecraft:filled_map", 1, 12, 30, 0.2f, TradeKind::ExplorerMap, kAllVillagerTypesMask, "Woodland Explorer Map", "#minecraft:on_woodland_explorer_maps", "minecraft:mansion"});
     }
     break;
 
@@ -1022,7 +1034,8 @@ MerchantOffers MerchantOffers::load(const nbt::Tag &compound) {
 
 void populateVillagerOffersForLevel(VillagerProfessionId profession,
                                     VillagerTypeId type, int level,
-                                    MerchantOffers &offers, Random &random) {
+                                    MerchantOffers &offers, Random &random,
+                                    World *world, Pos villagerPos) {
   if (level < kMinVillagerLevel || level > kMaxVillagerLevel)
     return;
   std::vector<TradeEntryDef> pool;
@@ -1041,10 +1054,13 @@ void populateVillagerOffersForLevel(VillagerProfessionId profession,
     pool[idx] = pool.back();
     pool.pop_back();
 
-    MerchantOffer candidate = materializeTrade(def, random);
-    if (offersContainDuplicate(offers, candidate))
+    std::optional<MerchantOffer> candidate =
+        materializeTrade(def, random, world, villagerPos);
+    if (!candidate)
       continue;
-    offers.offers.push_back(std::move(candidate));
+    if (offersContainDuplicate(offers, *candidate))
+      continue;
+    offers.offers.push_back(std::move(*candidate));
     ++added;
   }
 }

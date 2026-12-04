@@ -205,7 +205,12 @@ void Slime::registerGoals() {
              false, [this](const LivingEntity &target, World &) {
                return std::abs(target.position.y - position.y) <= 4.0;
              }));
-  // TODO: NearestAttackableTargetGoal for IronGolem
+  targetSelector().addGoal(
+      3, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Living, 10, true,
+             false, [](const LivingEntity &target, World &) {
+               return target.typeName() == "minecraft:iron_golem";
+             }));
 }
 
 int Slime::getJumpDelay(World &world) const {

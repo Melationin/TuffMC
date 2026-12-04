@@ -21,6 +21,7 @@
 #include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
 
 namespace tuff {
 namespace {
@@ -63,8 +64,20 @@ inline bool isBlockTypeInCopperChestFamily(const BlockState &state) {
 }
 
 bool isChestBlocked(const World &world, Pos pos) {
-  // TODO: Cat entity sitting on chest check once Cat entity exists.
-  return isRedstoneConductor(world.getBlock(pos.relative(Direction::Up)));
+  if (isRedstoneConductor(world.getBlock(pos.relative(Direction::Up))))
+    return true;
+  const Aabb box{static_cast<double>(pos.x), static_cast<double>(pos.y + 1),
+                 static_cast<double>(pos.z), pos.x + 1.0, pos.y + 2.0,
+                 pos.z + 1.0};
+  for (const Entity *entity : world.entitiesIn(box)) {
+    if (!entity || entity->isRemoved())
+      continue;
+    if (const auto *cat = dynamic_cast<const Cat *>(entity);
+        cat && cat->isInSittingPose()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // SectionPos key matching World entitySectionStorage layout.
@@ -2161,6 +2174,29 @@ ItemStack dispenseShears(const DispenseSource &source, const Item &,
         stack.hurtAndBreak(1, false);
         source.world.log.push_back(
             {"dispense_shears", source.pos, "minecraft:carved_pumpkin"});
+        return stack;
+      }
+    } else if (auto *mooshroom = dynamic_cast<Mooshroom *>(e)) {
+      if (mooshroom->readyForShearing()) {
+        const std::string dropName =
+            mooshroom->variant() == Mooshroom::Variant::Brown
+                ? "minecraft:brown_mushroom"
+                : "minecraft:red_mushroom";
+        mooshroom->shear(source.world, SoundSource::Blocks, stack);
+        source.world.gameEvent(GameEventId::Shear, target,
+                               GameEventContext::of(source.state));
+        stack.hurtAndBreak(1, false);
+        source.world.log.push_back({"dispense_shears", source.pos, dropName});
+        return stack;
+      }
+    } else if (auto *bogged = dynamic_cast<Bogged *>(e)) {
+      if (bogged->readyForShearing()) {
+        bogged->shear(source.world, SoundSource::Blocks, stack);
+        source.world.gameEvent(GameEventId::Shear, target,
+                               GameEventContext::of(source.state));
+        stack.hurtAndBreak(1, false);
+        source.world.log.push_back(
+            {"dispense_shears", source.pos, "minecraft:bogged"});
         return stack;
       }
     }

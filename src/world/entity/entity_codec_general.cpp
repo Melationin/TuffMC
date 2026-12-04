@@ -111,6 +111,11 @@ constexpr auto kNonMobFactories = std::to_array<EntityFactoryEntry>({
         bool) -> std::shared_ptr<Entity> {
        return std::make_shared<MinecartFurnace>(world, pos);
      }},
+    {"minecraft:command_block_minecart",
+     [](World &world, std::string_view, Vec3 pos,
+        bool) -> std::shared_ptr<Entity> {
+       return std::make_shared<MinecartCommandBlock>(world, pos);
+     }},
     {"minecraft:acacia_boat", &makePlainBoat},
     {"minecraft:acacia_chest_boat", &makeChestBoat},
     {"minecraft:bamboo_raft", &makeRaft},

@@ -6,6 +6,7 @@
 #include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/item/item.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
@@ -572,6 +573,32 @@ bool Bogged::isSheared() const {
 
 void Bogged::setSheared(bool sheared) {
   entityData_.set(kDataShearedId, sheared);
+}
+
+void Bogged::shear(World &world, SoundSource source, const ItemStack &tool) {
+  world.playSound("minecraft:entity.bogged.shear", source, position, 1.0f,
+                  1.0f);
+  dropFromShearingLootTable(
+      world, "minecraft:shearing/bogged", tool, [&](ItemStack drop) {
+        world.spawnItemAt(position + Vec3{0.0, dimensions().height, 0.0}, drop);
+      });
+  setSheared(true);
+}
+
+bool Bogged::interact(World &world, ServerPlayer &player) {
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (!held.empty() && held.is(Items::SHEARS) && readyForShearing()) {
+    shear(world, SoundSource::Players, held);
+    world.gameEvent(GameEventId::Shear, position,
+                    GameEventContext::of(&player));
+    ItemStack updated = held;
+    if (updated.hurtAndBreak(1, player.creative, &world.random)) {
+      player.broadcastBreakEvent(world, EquipmentSlot::MainHand);
+    }
+    player.setItemSlot(EquipmentSlot::MainHand, std::move(updated));
+    return true;
+  }
+  return AbstractSkeleton::interact(world, player);
 }
 
 void Bogged::syncDataFields() {

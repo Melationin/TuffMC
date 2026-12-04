@@ -10,6 +10,7 @@
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/raid.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/loot/loot_table.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
 
@@ -850,7 +851,9 @@ std::optional<Vec3> findSafeDismountLocation(const EntityType &type,
       return std::nullopt;
     }
   }
-  // TODO: check worldBorder.isWithinBounds(aabb) once WorldBorder is implemented.
+  if (!world.worldBorder().isWithinBounds(aabb)) {
+    return std::nullopt;
+  }
   return pos;
 }
 
@@ -1279,8 +1282,7 @@ void LivingEntity::die(World &world, const DamageSource &source) {
     stopSleeping(world);
   stopUsingItem();
   dead_ = true;
-  // TODO(LT-4): Mooshroom/Bogged shearing (mob types not yet modeled) and
-  // Charged Creeper skull drops (`minecraft:charged_creeper/*`, requires tracking
+  // TODO(LT-4): Charged Creeper skull drops (`minecraft:charged_creeper/*`, requires tracking
   // explosion source as a powered Creeper before `canDropMobsSkull` + drop).
   if (!isRemoved()) {
     world.gameEvent(GameEventId::EntityDie, position,

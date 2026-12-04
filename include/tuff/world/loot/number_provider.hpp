@@ -8,12 +8,18 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace tuff {
 
 class LootContext;
+struct LevelBasedValueIR;
+namespace command {
+struct NbtPath;
+}
 
-/// 26.1 战利品数值提供器（值语义紧凑 IR，支持 `constant`、`uniform`、`binomial`）。
+/// 26.1 战利品数值提供器（值语义紧凑 IR，支持 `constant`、`uniform`、`binomial`、
+/// `score`、`storage`、`enchantment_level` 与 `sum`）。
 /// 其余仅用于数据包的扩展类型保留占位并在求值时显式 `// TODO` 处理。
 class NumberProvider {
 public:
@@ -21,13 +27,31 @@ public:
     Constant = 0,
     Uniform = 1,
     Binomial = 2,
-    Unsupported = 3,
+    Score = 3,
+    Storage = 4,
+    EnchantmentLevel = 5,
+    Sum = 6,
+    Unsupported = 7,
+  };
+
+  enum class ScoreTarget : std::uint8_t {
+    Fixed = 0,
+    This = 1,
+    Attacker = 2,
+    DirectAttacker = 3,
+    AttackingPlayer = 4,
   };
 
   NumberProvider() noexcept = default;
   static NumberProvider constant(float value) noexcept;
   static NumberProvider uniform(NumberProvider min, NumberProvider max);
   static NumberProvider binomial(NumberProvider n, NumberProvider p);
+  static NumberProvider score(ScoreTarget target, std::string targetName,
+                              std::string objective, float scale = 1.0f);
+  static NumberProvider storage(std::string storageId, std::string path);
+  static NumberProvider
+  enchantmentLevel(std::shared_ptr<const LevelBasedValueIR> amount);
+  static NumberProvider sum(std::vector<NumberProvider> summands);
   static NumberProvider unsupported(std::string typeId,
                                     std::string rawJson = {});
 
@@ -45,8 +69,15 @@ public:
 private:
   Kind kind_ = Kind::Constant;
   float constantValue_ = 0.0f;
+  ScoreTarget scoreTarget_ = ScoreTarget::This;
+  float scale_ = 1.0f;
   std::shared_ptr<const NumberProvider> first_;
   std::shared_ptr<const NumberProvider> second_;
+  std::shared_ptr<const LevelBasedValueIR> levelAmount_;
+  std::shared_ptr<const command::NbtPath> parsedPath_;
+  std::vector<NumberProvider> children_;
+  std::string stringA_;
+  std::string stringB_;
   std::string unsupportedType_;
   std::string rawJson_;
 };

@@ -6,6 +6,8 @@
 #include "tuff/world/item/potion.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob/aquatic_mobs.hpp"
+#include "tuff/world/entity/mob/tadpole_and_nautilus.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/block/random_tick.hpp"
@@ -63,10 +65,10 @@ void shrinkOne(ItemStack &stack, bool creative) {
 }
 
 bool hurtItemOne(World &world, ItemStack &stack, ServerPlayer *player,
-                 bool creative, bool mainHand = true) {
+                 bool creative, bool mainHand = true, int damage = 1) {
   if (creative || stack.empty())
     return false;
-  if (stack.hurtAndBreak(1, false, &world.random)) {
+  if (stack.hurtAndBreak(damage, false, &world.random)) {
     if (player)
       player->broadcastBreakEvent(
           world, mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand);
@@ -444,8 +446,6 @@ bool placeMinecartEntityOnRail(World &world, Pos railPos,
   const double raised = railShapeIsSlope(railShapeOf(state)) ? 0.5 : 0.0;
   const Vec3 spawnPos{railPos.x + 0.5, railPos.y + 0.0625 + raised,
                       railPos.z + 0.5};
-  // TODO: minecraft:command_block_minecart is unmodeled until command block
-  // entity execution is added (createEntityById returns nullptr).
   auto cart = createEntityById(world, entityTypeId, spawnPos);
   if (!cart)
     return false;
@@ -1213,6 +1213,183 @@ ItemUseResult spawnEggInteractLivingEntity(World &world, const Item &item,
   return result;
 }
 
+std::optional<std::uint8_t> dyeColorFromComponentName(std::string_view name) {
+  if (name.rfind("minecraft:", 0) == 0)
+    name.remove_prefix(10);
+  static constexpr std::array<std::string_view, 16> kColorNames{{
+      "white",
+      "orange",
+      "magenta",
+      "light_blue",
+      "yellow",
+      "lime",
+      "pink",
+      "gray",
+      "light_gray",
+      "cyan",
+      "purple",
+      "blue",
+      "brown",
+      "green",
+      "red",
+      "black",
+  }};
+  for (std::uint8_t i = 0; i < kColorNames.size(); ++i) {
+    if (name == kColorNames[i])
+      return i;
+  }
+  return std::nullopt;
+}
+
+std::optional<int> tropicalFishPatternPackedFromName(std::string_view name) {
+  if (name.rfind("minecraft:", 0) == 0)
+    name.remove_prefix(10);
+  struct PatternEntry {
+    std::string_view name;
+    int packedId;
+  };
+  static constexpr std::array<PatternEntry, 12> kPatterns{{
+      {"kob", 0 | (0 << 8)},
+      {"sunstreak", 0 | (1 << 8)},
+      {"snooper", 0 | (2 << 8)},
+      {"dasher", 0 | (3 << 8)},
+      {"brinely", 0 | (4 << 8)},
+      {"spotty", 0 | (5 << 8)},
+      {"flopper", 1 | (0 << 8)},
+      {"stripey", 1 | (1 << 8)},
+      {"glitter", 1 | (2 << 8)},
+      {"blockfish", 1 | (3 << 8)},
+      {"betty", 1 | (4 << 8)},
+      {"clayfish", 1 | (5 << 8)},
+  }};
+  for (const auto &entry : kPatterns) {
+    if (name == entry.name)
+      return entry.packedId;
+  }
+  return std::nullopt;
+}
+
+std::string_view emptySoundForMobBucket(std::string_view itemId) {
+  if (itemId == "minecraft:axolotl_bucket")
+    return "minecraft:item.bucket.empty_axolotl";
+  if (itemId == "minecraft:tadpole_bucket")
+    return "minecraft:item.bucket.empty_tadpole";
+  return "minecraft:item.bucket.empty_fish";
+}
+
+void applyMobBucketData(World &world, Entity &entity, const ItemStack &stack) {
+  if (stack.components && stack.components->customName &&
+      !stack.components->customName->empty()) {
+    entity.setCustomName(*stack.components->customName);
+  }
+  if (!stack.components)
+    return;
+
+  const auto &extra = stack.components->extraComponents;
+  if (auto it = extra.find("minecraft:bucket_entity_data");
+      it != extra.end() && it->second.isCompound()) {
+    const nbt::Tag &tag = it->second;
+    auto boolField = [&](std::string_view key) -> std::optional<bool> {
+      const nbt::Tag *f = tag.get(key);
+      if (!f || !f->isNumeric())
+        return std::nullopt;
+      return f->asNumber() != 0;
+    };
+    if (auto *mob = dynamic_cast<Mob *>(&entity)) {
+      if (auto v = boolField("NoAI"))
+        mob->setNoAi(*v);
+      if (const nbt::Tag *hp = tag.get("Health"); hp && hp->isNumeric())
+        mob->setHealth(static_cast<float>(hp->asReal()));
+    }
+    if (auto v = boolField("Silent"))
+      entity.setSilent(*v);
+    if (auto v = boolField("NoGravity"))
+      entity.setNoGravity(*v);
+    if (auto v = boolField("Glowing"))
+      entity.setGlowingTag(*v);
+    if (auto v = boolField("Invulnerable"))
+      entity.setInvulnerable(*v);
+    if (auto *tadpole = dynamic_cast<Tadpole *>(&entity)) {
+      if (const nbt::Tag *age = tag.get("Age"); age && age->isNumeric())
+        tadpole->setTadpoleAge(&world, static_cast<int>(age->asNumber()));
+      if (auto v = boolField("AgeLocked"))
+        tadpole->setAgeLocked(*v);
+    } else if (auto *mob = dynamic_cast<Mob *>(&entity)) {
+      if (const nbt::Tag *age = tag.get("Age"); age && age->isNumeric())
+        mob->setAge(static_cast<int>(age->asNumber()));
+    }
+    if (auto *fish = dynamic_cast<TropicalFish *>(&entity)) {
+      if (const nbt::Tag *variant = tag.get("BucketVariantTag");
+          variant && variant->isNumeric()) {
+        fish->setPackedVariant(static_cast<int>(variant->asNumber()));
+      }
+    }
+  }
+
+  if (auto *salmon = dynamic_cast<Salmon *>(&entity)) {
+    if (auto it = extra.find("minecraft:salmon/size"); it != extra.end()) {
+      if (it->second.isString()) {
+        const std::string_view s = it->second.asStringView();
+        if (s == "small")
+          salmon->setVariantId(0);
+        else if (s == "large")
+          salmon->setVariantId(2);
+        else
+          salmon->setVariantId(1);
+      } else if (it->second.isNumeric()) {
+        salmon->setVariantId(static_cast<int>(it->second.asNumber()));
+      }
+    }
+  }
+
+  if (auto *fish = dynamic_cast<TropicalFish *>(&entity)) {
+    int packed = fish->getPackedVariant();
+    bool changed = false;
+    if (auto it = extra.find("minecraft:tropical_fish/pattern");
+        it != extra.end()) {
+      std::optional<int> pat;
+      if (it->second.isString())
+        pat = tropicalFishPatternPackedFromName(it->second.asStringView());
+      else if (it->second.isNumeric())
+        pat = static_cast<int>(it->second.asNumber());
+      if (pat) {
+        packed = (*pat & 0xFFFF) | (packed & ~0xFFFF);
+        changed = true;
+      }
+    }
+    if (auto it = extra.find("minecraft:tropical_fish/base_color");
+        it != extra.end()) {
+      std::optional<int> col;
+      if (it->second.isString()) {
+        if (auto d = dyeColorFromComponentName(it->second.asStringView()))
+          col = *d;
+      } else if (it->second.isNumeric()) {
+        col = static_cast<int>(it->second.asNumber()) & 0xFF;
+      }
+      if (col) {
+        packed = (packed & ~(0xFF << 16)) | ((*col & 0xFF) << 16);
+        changed = true;
+      }
+    }
+    if (auto it = extra.find("minecraft:tropical_fish/pattern_color");
+        it != extra.end()) {
+      std::optional<int> col;
+      if (it->second.isString()) {
+        if (auto d = dyeColorFromComponentName(it->second.asStringView()))
+          col = *d;
+      } else if (it->second.isNumeric()) {
+        col = static_cast<int>(it->second.asNumber()) & 0xFF;
+      }
+      if (col) {
+        packed = (packed & ~(0xFF << 24)) | ((*col & 0xFF) << 24);
+        changed = true;
+      }
+    }
+    if (changed)
+      fish->setPackedVariant(packed);
+  }
+}
+
 ItemUseResult mobBucketUse(World &world, const Item &item, ItemStack &stack,
                            const ItemUseParams &params) {
   ItemUseResult result;
@@ -1221,27 +1398,26 @@ ItemUseResult mobBucketUse(World &world, const Item &item, ItemStack &stack,
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
+  world.playSound(emptySoundForMobBucket(item.name()), SoundSource::Neutral,
+                  placedPos, 1.0f, 1.0f);
   const std::string_view typeId = item.spawnEntityType();
   if (canCreateEntityById(typeId)) {
     const Vec3 spawnPos{placedPos.x + 0.5, static_cast<double>(placedPos.y),
                         placedPos.z + 0.5};
     if (auto entity = createEntityById(world, typeId, spawnPos)) {
-      if (stack.components && stack.components->customName &&
-          !stack.components->customName->empty()) {
-        entity->setCustomName(*stack.components->customName);
-      }
-      if (auto *fish = dynamic_cast<AbstractFish *>(entity.get())) {
-        fish->setFromBucket(true);
-      }
       if (auto *mob = dynamic_cast<Mob *>(entity.get())) {
         mob->setPersistenceRequired();
         mob->finalizeSpawn(world.random, 0.0f, {}, EntitySpawnReason::Bucket);
       }
+      applyMobBucketData(world, *entity, stack);
+      if (auto *fish = dynamic_cast<AbstractFish *>(entity.get())) {
+        fish->setFromBucket(true);
+      }
       world.addEntity(std::move(entity));
     }
-  } else {
-    // TODO: unsupported mob type in MobBucketItem (e.g. minecraft:tadpole).
   }
+  world.gameEvent(GameEventId::EntityPlace, placedPos,
+                  GameEventContext::of(params.player));
   consumeOrGiveRemainder(world, stack, params.player, params.creative,
                          "minecraft:bucket");
   result.outcome = InteractionOutcome::Success;
@@ -1427,6 +1603,27 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
     }
     return result;
   }
+  if (auto *mooshroom = dynamic_cast<Mooshroom *>(&target)) {
+    if (mooshroom->readyForShearing()) {
+      const Vec3 shearPos = mooshroom->position;
+      mooshroom->shear(world, SoundSource::Players, stack);
+      world.gameEvent(GameEventId::Shear, shearPos,
+                      GameEventContext::of(&player));
+      hurtItemOne(world, stack, &player, creative, true);
+      result.outcome = InteractionOutcome::Success;
+    }
+    return result;
+  }
+  if (auto *bogged = dynamic_cast<Bogged *>(&target)) {
+    if (bogged->readyForShearing()) {
+      bogged->shear(world, SoundSource::Players, stack);
+      world.gameEvent(GameEventId::Shear, bogged->position,
+                      GameEventContext::of(&player));
+      hurtItemOne(world, stack, &player, creative, true);
+      result.outcome = InteractionOutcome::Success;
+    }
+    return result;
+  }
   return result;
 }
 
@@ -1560,6 +1757,15 @@ ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
     comp.chargedProjectiles.clear();
     stack = withItemComponents(std::move(stack), std::move(comp));
 
+    bool hasFirework = false;
+    for (const ItemStack &projStack : projectiles) {
+      if (projStack.is(Items::FIREWORK_ROCKET)) {
+        hasFirework = true;
+        break;
+      }
+    }
+    const float power = hasFirework ? 1.6f : 3.15f;
+
     for (std::size_t i = 0; i < count; ++i) {
       const ItemStack &projStack = projectiles[i];
       if (projStack.empty())
@@ -1567,9 +1773,23 @@ ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
       const float angle =
           angleOffset + direction * static_cast<float>((i + 1) / 2) * angleStep;
       direction = -direction;
+      const Vec3 dir = crossbowShotDirection(params.pitch, params.yaw, angle);
+      const float pitchBase =
+          (i == 0) ? 1.0f
+                   : (1.0f / (world.random.nextFloat() * 0.5f + 1.8f) +
+                      ((i & 1) == 1 ? 0.63f : 0.43f));
       if (projStack.is(Items::FIREWORK_ROCKET)) {
-        // TODO: FireworkRocketEntity for Crossbow firework projectile.
-        hurtItemOne(world, stack, params.player, params.creative, params.mainHand);
+        auto rocket = std::make_shared<FireworkRocketEntity>(
+            world, params.eyePos - Vec3{0.0, 0.15, 0.0}, projStack,
+            params.player, true);
+        rocket->shoot(world, dir.x, dir.y, dir.z, power, 1.0f);
+        world.addEntity(std::move(rocket));
+        world.playSound("minecraft:item.crossbow.shoot", SoundSource::Players,
+                        params.eyePos, 1.0f, pitchBase);
+        hurtItemOne(world, stack, params.player, params.creative,
+                    params.mainHand, 3);
+        if (stack.empty())
+          break;
         continue;
       }
       auto arrow = createArrowForAmmo(projStack);
@@ -1577,15 +1797,17 @@ ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
         arrow->setOwner(params.player);
       arrow->setFiredFromWeapon(weaponCopy);
       arrow->setPos(params.eyePos - Vec3{0.0, 0.1, 0.0});
-      const Vec3 dir = crossbowShotDirection(params.pitch, params.yaw, angle);
-      arrow->shoot(world, dir.x, dir.y, dir.z, 3.15f, 1.0f);
+      arrow->shoot(world, dir.x, dir.y, dir.z, power, 1.0f);
       arrow->setCritArrow(true);
       arrow->setPierceLevel(pierce);
       arrow->pickup = (params.creative || i > 0)
                           ? AbstractArrow::Pickup::CreativeOnly
                           : AbstractArrow::Pickup::Allowed;
       world.addEntity(std::move(arrow));
-      hurtItemOne(world, stack, params.player, params.creative, params.mainHand);
+      world.playSound("minecraft:item.crossbow.shoot", SoundSource::Players,
+                      params.eyePos, 1.0f, pitchBase);
+      hurtItemOne(world, stack, params.player, params.creative,
+                  params.mainHand, 1);
       if (stack.empty())
         break;
     }

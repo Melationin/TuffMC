@@ -879,4 +879,175 @@ bool MinecartFurnace::readAdditionalSaveDataChecked(World &world,
     pushForce = {px.value_or(0.0), 0.0, pz.value_or(0.0)};
   return true;
 }
+
+namespace {
+
+bool cmdTagHasText(const nbt::Tag &tag) {
+  if (tag.isString())
+    return !tag.asStringView().empty();
+  return tag.isCompound() && !tag.asCompound().empty();
+}
+
+std::string cmdOutputPlainText(const std::optional<nbt::Tag> &tag) {
+  if (!tag)
+    return {};
+  if (tag->isString())
+    return tag->asString();
+  if (tag->isCompound()) {
+    if (const nbt::Tag *text = tag->get("text"); text && text->isString())
+      return text->asString();
+  }
+  return {};
+}
+
+bool isCaseInsensitiveSearge(std::string_view cmd) noexcept {
+  constexpr std::string_view kSearge = "Searge";
+  if (cmd.size() != kSearge.size())
+    return false;
+  for (std::size_t i = 0; i < cmd.size(); ++i) {
+    char c = cmd[i];
+    if (c >= 'A' && c <= 'Z')
+      c = static_cast<char>(c - 'A' + 'a');
+    char d = kSearge[i];
+    if (d >= 'A' && d <= 'Z')
+      d = static_cast<char>(d - 'A' + 'a');
+    if (c != d)
+      return false;
+  }
+  return true;
+}
+
+} // namespace
+
+MinecartCommandBlock::MinecartCommandBlock(World &world, Vec3 pos)
+    : Minecart(world, pos, "minecraft:command_block_minecart") {
+  entityData_.define(kDataCommandNameId, EntityDataSerializer::String,
+                     std::string{});
+  entityData_.define(kDataLastOutputId, EntityDataSerializer::Component,
+                     std::string{});
+}
+
+void MinecartCommandBlock::syncDataFields() {
+  Minecart::syncDataFields();
+  entityData_.set(kDataCommandNameId, command);
+  entityData_.set(kDataLastOutputId, cmdOutputPlainText(lastOutput));
+}
+
+void MinecartCommandBlock::onSyncedDataUpdated(std::uint8_t id) {
+  Minecart::onSyncedDataUpdated(id);
+  if (id == kDataLastOutputId) {
+    const std::string text = entityData_.get<std::string>(kDataLastOutputId);
+    if (text.empty())
+      lastOutput.reset();
+    else
+      lastOutput = nbt::Tag::makeString(text);
+  } else if (id == kDataCommandNameId) {
+    command = entityData_.get<std::string>(kDataCommandNameId);
+  }
+}
+
+bool MinecartCommandBlock::performCommand(World &world) {
+  if (world.gameTime() == lastExecution)
+    return false;
+  if (isCaseInsensitiveSearge(command)) {
+    lastOutput = nbt::Tag::makeString("#itzlipofutzli");
+    successCount = 1;
+    syncDataFields();
+    return true;
+  }
+  successCount = 0;
+  if (world.rules.commandBlocksWork && !command.empty()) {
+    if (trackOutput)
+      lastOutput.reset();
+    if (world.commandBlockExecutor) {
+      CommandBlockExecution out;
+      if (world.commandBlockExecutor(world, position, yaw, command, 2, out)) {
+        successCount = out.successCount;
+        if (trackOutput && out.hasLastOutput)
+          lastOutput = nbt::Tag::makeString(out.lastOutput);
+      }
+    }
+  }
+  if (updateLastExecution)
+    lastExecution = world.gameTime();
+  else
+    lastExecution = -1;
+  syncDataFields();
+  return true;
+}
+
+void MinecartCommandBlock::activateMinecart(World &world, Pos, bool powered) {
+  if (powered && tickCount - lastActivated_ >= kActivationDelay) {
+    performCommand(world);
+    lastActivated_ = tickCount;
+  }
+}
+
+void MinecartCommandBlock::addAdditionalSaveData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  Minecart::addAdditionalSaveData(compound);
+  addTag(compound, "Command", strTag(command));
+  addTag(compound, "SuccessCount", intTag(3, successCount));
+  if (customName)
+    addTag(compound, "CustomName", *customName);
+  addTag(compound, "TrackOutput", intTag(1, trackOutput ? 1 : 0));
+  if (trackOutput && lastOutput)
+    addTag(compound, "LastOutput", *lastOutput);
+  addTag(compound, "UpdateLastExecution",
+         intTag(1, updateLastExecution ? 1 : 0));
+  if (updateLastExecution && lastExecution != -1)
+    addTag(compound, "LastExecution", intTag(4, lastExecution));
+}
+
+void MinecartCommandBlock::readAdditionalSaveData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  Minecart::readAdditionalSaveData(compound);
+  if (const nbt::Tag *cmd = field(compound, "Command"); cmd && cmd->isString())
+    command = cmd->asString();
+  else
+    command.clear();
+  if (auto sc = integerField(compound, "SuccessCount"))
+    successCount = static_cast<int>(*sc);
+  else
+    successCount = 0;
+  customName.reset();
+  if (const nbt::Tag *cn = field(compound, "CustomName");
+      cn && cmdTagHasText(*cn)) {
+    customName = *cn;
+  }
+  if (auto to = integerField(compound, "TrackOutput"))
+    trackOutput = *to != 0;
+  else
+    trackOutput = true;
+  lastOutput.reset();
+  if (trackOutput) {
+    if (const nbt::Tag *lo = field(compound, "LastOutput");
+        lo && cmdTagHasText(*lo)) {
+      lastOutput = *lo;
+    }
+  }
+  if (auto ule = integerField(compound, "UpdateLastExecution"))
+    updateLastExecution = *ule != 0;
+  else
+    updateLastExecution = true;
+  if (updateLastExecution) {
+    if (auto le = integerField(compound, "LastExecution"))
+      lastExecution = *le;
+    else
+      lastExecution = -1;
+  } else {
+    lastExecution = -1;
+  }
+  syncDataFields();
+}
+
+bool MinecartCommandBlock::readAdditionalSaveDataChecked(
+    World &world, const nbt::Tag &compound, bool &unsupported,
+    std::string &error) {
+  if (!Minecart::readAdditionalSaveDataChecked(world, compound, unsupported,
+                                               error))
+    return false;
+  readAdditionalSaveData(compound);
+  return true;
+}
 } // namespace tuff

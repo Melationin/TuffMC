@@ -1,4 +1,5 @@
 #include "tuff/core/shapes.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
@@ -682,8 +683,6 @@ bool isStainedGlass(const Block &block) {
 }
 
 bool isSuffocating(const World &world, Pos pos, const BlockState &state) {
-  (void)world;
-  (void)pos;
   if (state.isAir())
     return false;
   const Block &block = state.block();
@@ -705,7 +704,8 @@ bool isSuffocating(const World &world, Pos pos, const BlockState &state) {
   }
   // 26.1 Blocks.java `NOT_CLOSED_SHULKER`: defaults to true without block entity.
   if (block.isShulkerBox()) {
-    // TODO: check ShulkerBoxBlockEntity::isClosed() once ShulkerBoxBlockEntity is implemented.
+    if (auto shulker = world.getBlockEntity<ShulkerBoxBlockEntity>(pos))
+      return shulker->animationStatus == ShulkerAnimationStatus::Closed;
     return true;
   }
   // 26.1 BlockBehaviour.Properties default:

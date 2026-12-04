@@ -71,10 +71,15 @@ void NeutralMobState::readPersistentAngerSaveData(World *world,
 
 void NeutralMobState::updatePersistentAnger(Mob &mob, World &world,
                                             bool stayAngryIfTargetInRange) {
+  auto shouldForgiveDead = [&](const LivingEntity &dead) {
+    return dead.isDeadOrDying() &&
+           (dynamic_cast<const Mob *>(&dead) != nullptr ||
+            (dead.isPlayer() && world.rules.forgiveDeadPlayers));
+  };
+
   if (const auto prev = cachedAngerTarget_.lock()) {
-    if (prev->isDeadOrDying() && persistentAngerTarget.has_value() &&
-        prev->uuid == *persistentAngerTarget &&
-        dynamic_cast<const Mob *>(prev.get()) != nullptr) {
+    if (persistentAngerTarget.has_value() &&
+        prev->uuid == *persistentAngerTarget && shouldForgiveDead(*prev)) {
       stopBeingAngry(mob);
       return;
     }
@@ -86,6 +91,10 @@ void NeutralMobState::updatePersistentAnger(Mob &mob, World &world,
     if (!resolved || resolved->isRemoved() ||
         resolved->uuid != *persistentAngerTarget) {
       resolved = findLivingByUuid(world, *persistentAngerTarget);
+    }
+    if (resolved && shouldForgiveDead(*resolved)) {
+      stopBeingAngry(mob);
+      return;
     }
     if (resolved && resolved->isAlive() && mob.canAttack(world, *resolved)) {
       cachedAngerTarget_ = resolved;
@@ -100,6 +109,12 @@ void NeutralMobState::updatePersistentAnger(Mob &mob, World &world,
     if (!angerEntity || angerEntity->uuid != *persistentAngerTarget) {
       angerEntity = findLivingByUuid(world, *persistentAngerTarget);
     }
+  }
+  if (angerEntity && persistentAngerTarget.has_value() &&
+      angerEntity->uuid == *persistentAngerTarget &&
+      shouldForgiveDead(*angerEntity)) {
+    stopBeingAngry(mob);
+    return;
   }
   if (const auto *player =
           dynamic_cast<const ServerPlayer *>(angerEntity.get())) {
@@ -130,7 +145,6 @@ void NeutralMobState::updatePersistentAnger(Mob &mob, World &world,
     --remainingPersistentAngerTime;
   }
 
-  // TODO(game_rules): UNIVERSAL_ANGER / FORGIVE_DEAD_PLAYERS gamerules not yet modeled on World.
   if (hadPersistentTarget && !isAngry() && !keepAngryForTarget) {
     stopBeingAngry(mob);
   }
@@ -147,6 +161,10 @@ bool NeutralMobState::isAngryAt(const LivingEntity &entity,
   if (const auto *player = dynamic_cast<const ServerPlayer *>(&entity)) {
     if (player->creative || player->spectator) {
       return false;
+    }
+    if (world.rules.universalAnger && isAngry() &&
+        !persistentAngerTarget.has_value()) {
+      return true;
     }
   }
   return persistentAngerTarget.has_value() &&

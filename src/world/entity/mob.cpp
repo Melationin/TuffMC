@@ -189,7 +189,7 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:chicken", &makeMobOf<Chicken>);
     map.emplace("minecraft:pig", &makeMobOf<Pig>);
     map.emplace("minecraft:cow", &makeMobOf<Cow>);
-    map.emplace("minecraft:mooshroom", &makeMobOf<Cow>);
+    map.emplace("minecraft:mooshroom", &makeMobOf<Mooshroom>);
     map.emplace("minecraft:sheep", &makeMobOf<Sheep>);
     map.emplace("minecraft:strider", &makeMobOf<Strider>);
     map.emplace("minecraft:axolotl", &makeMobOf<AgeableWaterCreature>);
@@ -238,6 +238,7 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:allay", &makeMobOf<Allay>);
     map.emplace("minecraft:sniffer", &makeMobOf<Sniffer>);
     map.emplace("minecraft:tadpole", &makeMobOf<Tadpole>);
+    map.emplace("minecraft:frog", &makeMobOf<Frog>);
     map.emplace("minecraft:mule", &makeMobOf<Mule>);
     map.emplace("minecraft:skeleton_horse", &makeMobOf<SkeletonHorse>);
     map.emplace("minecraft:happy_ghast", &makeMobOf<HappyGhast>);

@@ -416,7 +416,6 @@ bool findPoweredRailSignal(World &world, Pos pos, const BlockState &state,
   return sameRailWithPower({x, y, z}) ||
          (checkBelow && sameRailWithPower({x, y - 1, z}));
 }
-// TODO: analog output from command_block_minecart in getAnalogOutputSignal.
 void detectorCheckPressed(World &world, Pos pos, const BlockState &state) {
   if (!railCanSurvive(world, pos, state))
     return;

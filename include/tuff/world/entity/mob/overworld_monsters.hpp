@@ -93,6 +93,9 @@ public:
 
   bool isSheared() const;
   void setSheared(bool sheared);
+  bool readyForShearing() const noexcept { return !isSheared() && isAlive(); }
+  void shear(World &world, SoundSource source, const ItemStack &tool);
+  bool interact(World &world, ServerPlayer &player) override;
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;

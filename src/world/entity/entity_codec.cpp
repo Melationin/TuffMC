@@ -50,7 +50,8 @@ bool isSupportedGeneralMinecartId(std::string_view id) {
   return id == "minecraft:chest_minecart" ||
          id == "minecraft:hopper_minecart" ||
          id == "minecraft:tnt_minecart" ||
-         id == "minecraft:furnace_minecart";
+         id == "minecraft:furnace_minecart" ||
+         id == "minecraft:command_block_minecart";
 }
 
 bool isItemGeneralRecord(const nbt::Tag &entry) {

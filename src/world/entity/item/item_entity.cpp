@@ -1,5 +1,6 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+#include "tuff/world/item/bundle.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -67,14 +68,45 @@ bool ItemEntity::dampensVibrations() const {
   return itemHasTag(item.id(), "minecraft:dampens_vibrations").value_or(false);
 }
 
-bool ItemEntity::hurt(World &, DamageKind kind, float damage) {
+namespace {
+
+void onContainerDestroyed(World &world, Vec3 pos,
+                          const std::vector<ItemStack> &contents) {
+  for (const ItemStack &inner : contents) {
+    if (inner.empty())
+      continue;
+    world.addEntity(std::make_shared<ItemEntity>(world, pos, inner));
+  }
+}
+
+} // namespace
+
+bool ItemEntity::hurt(World &world, DamageKind kind, float damage) {
   if (isRemoved() || item.empty())
     return false;
   if ((kind == DamageKind::Fire || kind == DamageKind::Lava) && fireImmune())
     return false;
   health = static_cast<int>(health - damage);
-  if (health <= 0)
+  if (health <= 0) {
+    if (item.components) {
+      const bool isBlockItem =
+          item.item() != nullptr && item.item()->primaryBlock() != nullptr;
+      if (isBundleItem(item) && !item.components->bundleContents.empty()) {
+        std::vector<ItemStack> contents = item.components->bundleContents;
+        ItemComponentData cleared = *item.components;
+        cleared.bundleContents.clear();
+        item = withItemComponents(std::move(item), std::move(cleared));
+        onContainerDestroyed(world, position, contents);
+      } else if (isBlockItem && !item.components->containerItems.empty()) {
+        std::vector<ItemStack> contents = item.components->containerItems;
+        ItemComponentData cleared = *item.components;
+        cleared.containerItems.clear();
+        item = withItemComponents(std::move(item), std::move(cleared));
+        onContainerDestroyed(world, position, contents);
+      }
+    }
     discard();
+  }
   return true;
 }
 
@@ -142,7 +174,6 @@ void ItemEntity::playerTouch(World &world, ServerPlayer &player) {
     syncDataFields();
 }
 
-// TODO: item.onDestroyed container-item spill (e.g. shulker box / bundle) on destruction.
 void ItemEntity::tick(World &world) {
   if (item.empty()) {
     discard();

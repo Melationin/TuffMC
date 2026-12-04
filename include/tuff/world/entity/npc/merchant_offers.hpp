@@ -156,9 +156,11 @@ struct MerchantOffers {
 
 /// 为指定职业、生物群系类型与等级（1..5）随机抽取并追加新交易报价（去重，避免重复已有条目）。
 /// TODO: 接入数据包 `data/minecraft/villager_trade/*.json` 与 `trade_set/*.json` 动态注册表加载，
-///       当前使用内置 26.1 原版全职业全等级（1..5）静态交易表，探索图/染色物品与附魔逻辑按简化规则生成。
+///       当前使用内置 26.1 原版全职业全等级（1..5）静态交易表；当提供 `world` 时探索图会定位最近结构并分配真实 `MapItemSavedData`。
 void populateVillagerOffersForLevel(VillagerProfessionId profession,
                                     VillagerTypeId type, int level,
-                                    MerchantOffers &offers, Random &random);
+                                    MerchantOffers &offers, Random &random,
+                                    World *world = nullptr,
+                                    Pos villagerPos = {});
 
 } // namespace tuff

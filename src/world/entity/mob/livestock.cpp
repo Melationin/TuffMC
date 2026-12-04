@@ -3,6 +3,7 @@
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <array>
@@ -146,6 +147,140 @@ Cow::getBreedOffspring(World &world, const AgeableMob &partner) {
     offspring->setSpawnReason(EntitySpawnReason::Breeding);
   }
   return offspring;
+}
+
+// ===========================================================================
+// Mooshroom
+// ===========================================================================
+
+Mooshroom::Mooshroom(std::string_view typeId) : Cow(typeId) {
+  entityData_.define(kDataTypeId, EntityDataSerializer::Int,
+                     static_cast<int>(Variant::Red));
+}
+
+Mooshroom::Variant Mooshroom::variant() const {
+  return entityData_.get<int>(kDataTypeId) == static_cast<int>(Variant::Brown)
+             ? Variant::Brown
+             : Variant::Red;
+}
+
+void Mooshroom::setVariant(Variant v) {
+  entityData_.set(kDataTypeId, static_cast<int>(v));
+}
+
+std::string_view Mooshroom::variantName() const {
+  return variant() == Variant::Brown ? "brown" : "red";
+}
+
+void Mooshroom::setVariantName(std::string_view name) {
+  if (name == "brown" || name == "minecraft:brown")
+    setVariant(Variant::Brown);
+  else
+    setVariant(Variant::Red);
+}
+
+void Mooshroom::toggleVariant() {
+  setVariant(variant() == Variant::Red ? Variant::Brown : Variant::Red);
+}
+
+void Mooshroom::shear(World &world, SoundSource source, const ItemStack &tool) {
+  world.playSound("minecraft:entity.mooshroom.shear", source, position, 1.0f,
+                  1.0f);
+  const Vec3 dropPos = position + Vec3{0.0, dimensions().height, 0.0};
+  dropFromShearingLootTable(
+      world, "minecraft:shearing/mooshroom", tool, [&](ItemStack drop) {
+        for (int i = 0; i < drop.count; ++i) {
+          ItemStack single = drop;
+          single.count = 1;
+          auto itemEnt =
+              std::make_shared<ItemEntity>(world, dropPos, std::move(single));
+          world.addEntity(std::move(itemEnt));
+        }
+      });
+  world.sendParticles(
+      "minecraft:explosion",
+      Vec3{position.x, position.y + dimensions().height * 0.5, position.z}, 1,
+      Vec3{}, 0.0f);
+  if (auto cow = createMob(world, "minecraft:cow")) {
+    cow->setPos(position.x, position.y, position.z);
+    cow->yaw = yaw;
+    cow->pitch = pitch;
+    cow->yBodyRot = yBodyRot;
+    cow->yBodyRotO = yBodyRot;
+    cow->setYHeadRot(yHeadRot);
+    cow->setOldPosAndRot();
+    cow->setHealth(health());
+    cow->setAge(age);
+    cow->setNoAi(isNoAi());
+    if (persistenceRequired)
+      cow->setPersistenceRequired();
+    if (customName().has_value()) {
+      cow->setCustomName(customName());
+      cow->setCustomNameVisible(isCustomNameVisible());
+    }
+    world.addEntity(std::move(cow));
+  }
+  discard();
+}
+
+bool Mooshroom::interact(World &world, ServerPlayer &player) {
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (!held.empty() && held.is(Items::SHEARS) && readyForShearing()) {
+    shear(world, SoundSource::Players, held);
+    world.gameEvent(GameEventId::Shear, position,
+                    GameEventContext::of(&player));
+    ItemStack updated = held;
+    if (updated.hurtAndBreak(1, player.creative, &world.random)) {
+      player.broadcastBreakEvent(world, EquipmentSlot::MainHand);
+    }
+    player.setItemSlot(EquipmentSlot::MainHand, std::move(updated));
+    return true;
+  }
+  return Cow::interact(world, player);
+}
+
+std::shared_ptr<AgeableMob>
+Mooshroom::getBreedOffspring(World &world, const AgeableMob &partner) {
+  auto offspring = std::dynamic_pointer_cast<Mooshroom>(
+      createMob(world, "minecraft:mooshroom"));
+  if (!offspring)
+    return nullptr;
+  const auto *mate = dynamic_cast<const Mooshroom *>(&partner);
+  const Variant selfVar = variant();
+  const Variant mateVar = mate ? mate->variant() : selfVar;
+  Variant childVar = selfVar;
+  if (selfVar == mateVar && world.random.nextInt(1024) == 0) {
+    childVar = (selfVar == Variant::Brown) ? Variant::Red : Variant::Brown;
+  } else {
+    childVar = (world.random.nextInt(2) == 0) ? selfVar : mateVar;
+  }
+  offspring->setVariant(childVar);
+  offspring->setSpawnReason(EntitySpawnReason::Breeding);
+  return offspring;
+}
+
+void Mooshroom::syncDataFields() {
+  Cow::syncDataFields();
+  entityData_.set(kDataTypeId, static_cast<int>(variant()));
+}
+
+void Mooshroom::addAdditionalSaveData(nbt::Tag &compound) const {
+  Cow::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "Type", entity_nbt::strTag(variantName()));
+}
+
+void Mooshroom::readAdditionalSaveData(const nbt::Tag &compound) {
+  Cow::readAdditionalSaveData(compound);
+  if (const nbt::Tag *t = entity_nbt::field(compound, "Type");
+      t && t->isString()) {
+    setVariantName(t->asStringView());
+  } else {
+    setVariant(Variant::Red);
+  }
+}
+
+bool Mooshroom::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "Type" || Cow::isAllowedAdditionalSaveField(name);
 }
 
 // ===========================================================================

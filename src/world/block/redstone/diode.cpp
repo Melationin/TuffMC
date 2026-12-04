@@ -199,7 +199,8 @@ bool comparatorUse(World &world, Pos pos, const BlockState &state) {
     return false;
   const std::uint8_t nextMode = comparatorSubtractOf(state) ? 0 : 1;
   const BlockState next = state.with(PropertyKind::Mode, nextMode);
-  // TODO: comparator click sound.
+  world.playSound("minecraft:block.comparator.click", SoundSource::Blocks, pos,
+                  0.3f, nextMode != 0 ? 0.55f : 0.5f);
   world.setBlock(pos, next, 2);
   comparatorRefreshOutputState(world, pos, next);
   return true;

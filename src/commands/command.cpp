@@ -1694,6 +1694,8 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
   addBoolRule("drowning_damage", &WorldGameRules::drowningDamage);
   addBoolRule("freeze_damage", &WorldGameRules::freezeDamage);
   addBoolRule("reduced_debug_info", &WorldGameRules::reducedDebugInfo);
+  addBoolRule("universal_anger", &WorldGameRules::universalAnger);
+  addBoolRule("forgive_dead_players", &WorldGameRules::forgiveDeadPlayers);
 
   const auto addIntRule = [&](const char *name, int WorldGameRules::*rulesField,
                               int minVal, int maxVal, int fallback,

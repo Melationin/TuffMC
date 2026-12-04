@@ -66,14 +66,36 @@ void ExperienceOrb::award(World &world, Vec3 pos, int amount) {
   awardWithDirection(world, pos, Vec3{}, amount);
 }
 
+namespace {
+
+bool tryMergeToExisting(World &world, Vec3 pos, int value) {
+  const Aabb box{pos.x - 0.5, pos.y - 0.5, pos.z - 0.5,
+                 pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+  const int id = world.random.nextInt(40);
+  for (Entity *e : world.entitiesIn(box)) {
+    if (auto *orb = dynamic_cast<ExperienceOrb *>(e)) {
+      if (!orb->isRemoved() && ((orb->id - id) % 40 == 0) &&
+          orb->xpValue == value) {
+        ++orb->count;
+        orb->age = 0;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace
+
 void ExperienceOrb::awardWithDirection(World &world, Vec3 pos,
                                        Vec3 roughDirection, int amount) {
   while (amount > 0) {
     const int split = getExperienceValue(amount);
     amount -= split;
-    // TODO: `ExperienceOrb.tryMergeToExisting` (same-pos 1x1x1 box merge with 1/40 id check).
-    world.addEntity(
-        std::make_shared<ExperienceOrb>(world, pos, roughDirection, split));
+    if (!tryMergeToExisting(world, pos, split)) {
+      world.addEntity(
+          std::make_shared<ExperienceOrb>(world, pos, roughDirection, split));
+    }
   }
 }
 

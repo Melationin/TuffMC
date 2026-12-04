@@ -136,9 +136,11 @@ void Tadpole::growIntoFrog(World &world) {
     frog->setCustomName(customName());
     frog->setCustomNameVisible(isCustomNameVisible());
   }
-  // TODO: persist Biome-determined FrogVariant (cold/warm/temperate) once
-  // Frog class/variant field is added on Frog entity.
-  (void)determineFrogVariantForBiome(world.getBiome(blockPosition()));
+  const std::string biomeVariant =
+      determineFrogVariantForBiome(world.getBiome(blockPosition()));
+  if (auto *frogEntity = dynamic_cast<Frog *>(frog.get())) {
+    frogEntity->setVariant(biomeVariant);
+  }
   world.playEntitySound("minecraft:entity.tadpole.grow_up", SoundSource::Neutral,
                         *this, 0.15f, 1.0f);
   world.addEntity(std::move(frog));
@@ -456,6 +458,114 @@ void ZombieNautilus::readAdditionalSaveData(const nbt::Tag &compound) {
 bool ZombieNautilus::isAllowedAdditionalSaveField(std::string_view name) const {
   return name == "variant" ||
          AbstractNautilus::isAllowedAdditionalSaveField(name);
+}
+
+// ===========================================================================
+// Frog
+// ===========================================================================
+
+Frog::Frog(std::string_view typeId) : Animal(typeId) {
+  entityData_.define(kDataVariantId, EntityDataSerializer::FrogVariant,
+                     variantId_);
+  entityData_.define(kDataTongueTargetId,
+                     EntityDataSerializer::OptionalUnsignedInt,
+                     std::optional<std::uint32_t>{});
+}
+
+int Frog::variantIdFromName(std::string_view variant) noexcept {
+  if (variant == "minecraft:cold" || variant == "cold")
+    return kVariantCold;
+  if (variant == "minecraft:warm" || variant == "warm")
+    return kVariantWarm;
+  return kVariantTemperate;
+}
+
+std::string_view Frog::variantNameFromId(int id) noexcept {
+  switch (id) {
+  case kVariantCold:
+    return "minecraft:cold";
+  case kVariantWarm:
+    return "minecraft:warm";
+  default:
+    return "minecraft:temperate";
+  }
+}
+
+int Frog::variantId() const { return variantId_; }
+
+void Frog::setVariantId(int id) {
+  if (id != kVariantCold && id != kVariantWarm)
+    id = kVariantTemperate;
+  variantId_ = id;
+  entityData_.set(kDataVariantId, variantId_);
+}
+
+std::string_view Frog::variantName() const noexcept {
+  return variantNameFromId(variantId_);
+}
+
+void Frog::setVariant(std::string_view variant) {
+  setVariantId(variantIdFromName(variant));
+}
+
+bool Frog::isFood(const ItemStack &stack) const {
+  return itemTagged(stack, "minecraft:frog_food") ||
+         stack.is(Items::SLIME_BALL);
+}
+
+bool Frog::causeFallDamage(World &world, double distance, float damageMultiplier,
+                           DamageKind kind) {
+  return Animal::causeFallDamage(world, std::max(0.0, distance - 5.0),
+                                 damageMultiplier, kind);
+}
+
+std::shared_ptr<AgeableMob> Frog::getBreedOffspring(World &world,
+                                                   const AgeableMob &) {
+  auto child = createMob(world, "minecraft:frog");
+  if (auto *frogChild = dynamic_cast<Frog *>(child.get())) {
+    frogChild->setVariantId(variantId_);
+    frogChild->setSpawnReason(EntitySpawnReason::Breeding);
+  }
+  return std::dynamic_pointer_cast<AgeableMob>(child);
+}
+
+SpawnGroupData Frog::finalizeSpawn(World &world, SpawnGroupData groupData,
+                                   EntitySpawnReason reason) {
+  setVariant(Tadpole::determineFrogVariantForBiome(
+      world.getBiome(blockPosition())));
+  return Animal::finalizeSpawn(world, groupData, reason);
+}
+
+void Frog::registerGoals() {
+  goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(1, std::make_unique<RandomStrollGoal>(*this, 1.0));
+  goalSelector().addGoal(2, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+  goalSelector().addGoal(3, std::make_unique<RandomLookAroundGoal>(*this));
+}
+
+void Frog::syncDataFields() {
+  Animal::syncDataFields();
+  entityData_.set(kDataVariantId, variantId_);
+}
+
+void Frog::addAdditionalSaveData(nbt::Tag &compound) const {
+  Animal::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "variant",
+                     entity_nbt::strTag(variantNameFromId(variantId_)));
+}
+
+void Frog::readAdditionalSaveData(const nbt::Tag &compound) {
+  Animal::readAdditionalSaveData(compound);
+  if (const nbt::Tag *v = entity_nbt::field(compound, "variant");
+      v && v->isString()) {
+    setVariant(v->asStringView());
+  } else {
+    setVariantId(kVariantTemperate);
+  }
+}
+
+bool Frog::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "variant" || Animal::isAllowedAdditionalSaveField(name);
 }
 
 } // namespace tuff
