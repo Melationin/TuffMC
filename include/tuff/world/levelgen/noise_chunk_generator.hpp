@@ -108,6 +108,8 @@ private:
   };
   std::string_view carverBiomeAt(ChunkTicketPos pos, std::int64_t worldSeed,
                                  RandomState &rs) const;
+  std::uint16_t carverBiomeIdAt(ChunkTicketPos pos, std::int64_t worldSeed,
+                                RandomState &rs) const;
   std::shared_ptr<const StructureStartsMap>
   structureStartsAt(ChunkTicketPos pos, std::int64_t worldSeed) const;
 
@@ -127,6 +129,12 @@ private:
   mutable std::array<CarverBiomeShard, 32> carverBiomeCache_;
   mutable std::array<StructureStartsShard, 32> structureStartsCache_;
   std::vector<StepFeatureData> featuresPerStep_;
+  std::vector<std::vector<const PlacedFeature *>> resolvedFeaturesPerStep_;
+  std::vector<std::uint8_t> allowedBiomeMask_;
+  std::vector<std::array<std::vector<int>, kDecorationStepCount>>
+      biomeStepFeatureIndices_;
+  bool hasUniformCarvers_ = false;
+  std::vector<const ConfiguredCarver *> uniformCarvers_;
 };
 
 BaseChunk::OpaqueUniquePtr cloneChunkStructureDataRaw(const void *raw);

@@ -6,6 +6,7 @@
 #include "tuff/world/levelgen/random_source.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -44,8 +45,58 @@ NoiseBasedChunkGenerator::NoiseBasedChunkGenerator(
     throw std::invalid_argument(
         "NoiseBasedChunkGenerator requires non-null BiomeSource");
   }
-  featuresPerStep_ =
-      buildFeaturesPerStep(registries_, biomeSource_->possibleBiomes());
+  const auto possibleBiomes = biomeSource_->possibleBiomes();
+  featuresPerStep_ = buildFeaturesPerStep(registries_, possibleBiomes);
+  resolvedFeaturesPerStep_.resize(featuresPerStep_.size());
+  for (std::size_t s = 0; s < featuresPerStep_.size(); ++s) {
+    const auto &ids = featuresPerStep_[s].featureIds;
+    resolvedFeaturesPerStep_[s].reserve(ids.size());
+    for (const std::string &fid : ids)
+      resolvedFeaturesPerStep_[s].push_back(registries_.findPlacedFeature(fid));
+  }
+  const std::size_t numBiomes = registries_.biomeCount();
+  allowedBiomeMask_.assign(numBiomes, 0);
+  biomeStepFeatureIndices_.resize(numBiomes);
+  for (const std::string &allowedBiome : possibleBiomes) {
+    const std::uint16_t bid = registries_.findBiomeId(allowedBiome);
+    if (bid == WorldgenRegistries::kInvalidBiomeId || bid >= numBiomes)
+      continue;
+    allowedBiomeMask_[bid] = 1;
+    const auto *bgi = registries_.biomeGenerationById(bid);
+    if (!bgi)
+      continue;
+    for (std::size_t step = 0;
+         step < featuresPerStep_.size() && step < bgi->features.size();
+         ++step) {
+      const auto &indexById = featuresPerStep_[step].indexById;
+      auto &outIndices = biomeStepFeatureIndices_[bid][step];
+      outIndices.clear();
+      outIndices.reserve(bgi->features[step].size());
+      for (const std::string &fid : bgi->features[step]) {
+        if (auto it = indexById.find(fid); it != indexById.end())
+          outIndices.push_back(it->second);
+      }
+    }
+  }
+  if (!possibleBiomes.empty()) {
+    const BiomeGenerationSettings *firstBgi =
+        registries_.findBiomeGeneration(possibleBiomes.front());
+    if (firstBgi) {
+      bool allSame = true;
+      for (std::size_t i = 1; i < possibleBiomes.size(); ++i) {
+        const BiomeGenerationSettings *bgi =
+            registries_.findBiomeGeneration(possibleBiomes[i]);
+        if (!bgi || bgi->resolvedCarvers != firstBgi->resolvedCarvers) {
+          allSame = false;
+          break;
+        }
+      }
+      if (allSame) {
+        hasUniformCarvers_ = true;
+        uniformCarvers_ = firstBgi->resolvedCarvers;
+      }
+    }
+  }
   const bool isNether = settings_.defaultBlockState.is(Blocks::NETHERRACK);
   const bool isEnd =
       dynamic_cast<const TheEndBiomeSource *>(biomeSource_.get()) != nullptr;
@@ -196,6 +247,7 @@ void NoiseBasedChunkGenerator::createStructures(ProtoChunk &chunk,
     if (start.isValid() && !chunkData.starts.contains(structId))
       chunkData.starts[structId] = start;
   }
+  chunkData.startsPopulated = true;
 }
 
 void NoiseBasedChunkGenerator::createReferences(WorldGenRegion &region,
@@ -206,23 +258,39 @@ void NoiseBasedChunkGenerator::createReferences(WorldGenRegion &region,
   ChunkStructureData &targetData = chunkStructureData(chunk);
   const std::int64_t worldSeed = region.seed();
 
-  for (int sx = center.x - 8; sx <= center.x + 8; ++sx) {
-    for (int sz = center.z - 8; sz <= center.z + 8; ++sz) {
-      const auto srcStarts = structureStartsAt({sx, sz}, worldSeed);
-      for (const auto &[structId, start] : *srcStarts) {
-        if (!start.isValid())
-          continue;
-        const BoundingBox bb = start.calculateBoundingBox();
-        if (bb.intersectsXZ(bx0, bz0, bx0 + 15, bz0 + 15)) {
-          auto &refs = targetData.references[structId];
-          const ChunkTicketPos srcPos{sx, sz};
-          if (std::find(refs.begin(), refs.end(), srcPos) == refs.end()) {
-            refs.push_back(srcPos);
-          }
+  auto collectFromStarts = [&](const StructureStartsMap &starts,
+                               ChunkTicketPos srcPos) {
+    for (const auto &[structId, start] : starts) {
+      if (!start.isValid())
+        continue;
+      const BoundingBox bb = start.calculateBoundingBox();
+      if (bb.intersectsXZ(bx0, bz0, bx0 + 15, bz0 + 15)) {
+        auto &refs = targetData.references[structId];
+        if (std::find(refs.begin(), refs.end(), srcPos) == refs.end()) {
+          refs.push_back(srcPos);
         }
       }
     }
+  };
+
+  for (int sx = center.x - 8; sx <= center.x + 8; ++sx) {
+    for (int sz = center.z - 8; sz <= center.z + 8; ++sz) {
+      const ChunkTicketPos srcPos{sx, sz};
+      if (const BaseChunk *nb = region.getChunkIfAllowed(
+              sx, sz, ChunkStatusId::StructureStarts)) {
+        if (const ChunkStructureData *srcData = findChunkStructureData(*nb);
+            srcData && srcData->startsPopulated) {
+          if (!srcData->starts.empty())
+            collectFromStarts(srcData->starts, srcPos);
+          continue;
+        }
+      }
+      const auto srcStarts = structureStartsAt(srcPos, worldSeed);
+      if (!srcStarts->empty())
+        collectFromStarts(*srcStarts, srcPos);
+    }
   }
+  targetData.referencesPopulated = true;
 }
 
 NoiseChunk &
@@ -241,16 +309,41 @@ NoiseBasedChunkGenerator::getOrCreateNoiseChunk(ProtoChunk &chunk,
     std::vector<std::shared_ptr<const StructureStartsMap>> pinnedStarts;
     std::vector<const StructureStart *> starts;
     const ChunkTicketPos cpos = chunk.pos();
-    for (int sx = cpos.x - 8; sx <= cpos.x + 8; ++sx) {
-      for (int sz = cpos.z - 8; sz <= cpos.z + 8; ++sz) {
-        auto srcStarts = structureStartsAt({sx, sz}, worldSeed);
-        if (srcStarts->empty())
-          continue;
-        for (const auto &[_, start] : *srcStarts) {
-          if (start.isValid())
-            starts.push_back(&start);
+    if (const ChunkStructureData *refData = findChunkStructureData(chunk);
+        refData && refData->referencesPopulated) {
+      for (const auto &[structId, startChunks] : refData->references) {
+        for (const ChunkTicketPos &startPos : startChunks) {
+          if (const BaseChunk *nb = region->getChunkIfAllowed(
+                  startPos.x, startPos.z, ChunkStatusId::StructureStarts)) {
+            if (const ChunkStructureData *srcData = findChunkStructureData(*nb);
+                srcData && srcData->startsPopulated) {
+              if (auto it = srcData->starts.find(structId);
+                  it != srcData->starts.end() && it->second.isValid()) {
+                starts.push_back(&it->second);
+              }
+              continue;
+            }
+          }
+          auto srcStarts = structureStartsAt(startPos, worldSeed);
+          if (auto it = srcStarts->find(structId);
+              it != srcStarts->end() && it->second.isValid()) {
+            starts.push_back(&it->second);
+            pinnedStarts.push_back(std::move(srcStarts));
+          }
         }
-        pinnedStarts.push_back(std::move(srcStarts));
+      }
+    } else {
+      for (int sx = cpos.x - 8; sx <= cpos.x + 8; ++sx) {
+        for (int sz = cpos.z - 8; sz <= cpos.z + 8; ++sz) {
+          auto srcStarts = structureStartsAt({sx, sz}, worldSeed);
+          if (srcStarts->empty())
+            continue;
+          for (const auto &[_, start] : *srcStarts) {
+            if (start.isValid())
+              starts.push_back(&start);
+          }
+          pinnedStarts.push_back(std::move(srcStarts));
+        }
       }
     }
     if (!starts.empty()) {
@@ -306,6 +399,8 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
 
   if (const auto *mnbs =
           dynamic_cast<const MultiNoiseBiomeSource *>(biomeSource_.get())) {
+    std::array<std::array<std::string_view, 64>, kSectionCapacity> secCells{};
+    const int cappedSections = std::min(sectionCount, kSectionCapacity);
     for (int qx = 0; qx < 4; ++qx) {
       const int quartX = quartMinX + qx;
       const int blockX = quartX * 4;
@@ -349,16 +444,47 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
             ClimateTargetPoint::make(baseT, baseH, baseC, baseE, baseD, baseW);
         if (yMask == 0) {
           const std::string_view biomeId = mnbs->getNoiseBiome(basePoint);
-          for (int secIdx = 0; secIdx < sectionCount; ++secIdx) {
-            auto biomes = chunk.biomes(secIdx, chunk.defaultBiome());
+          for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
+            auto &cells = secCells[static_cast<std::size_t>(secIdx)];
             for (int qy = 0; qy < 4; ++qy)
-              biomes.set(qx, qy, qz, biomeId);
+              cells[BiomePaletteContainer::index(qx, qy, qz)] = biomeId;
           }
           continue;
         }
 
-        for (int secIdx = 0; secIdx < sectionCount; ++secIdx) {
-          auto biomes = chunk.biomes(secIdx, chunk.defaultBiome());
+        if (yMask == (1u << 4u) && sampler.depth) {
+          constexpr std::size_t kMaxQuartsY =
+              static_cast<std::size_t>(kSectionCapacity) * 4u;
+          std::array<std::int64_t, kMaxQuartsY> depths{};
+          std::array<std::size_t, kMaxQuartsY> valueIndices{};
+          const std::size_t totalQuarts =
+              static_cast<std::size_t>(cappedSections) * 4u;
+          std::size_t q = 0;
+          for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
+            const int quartMinY = (minSectionY + secIdx) << 2;
+            for (int qy = 0; qy < 4; ++qy) {
+              const int blockY = (quartMinY + qy) * 4;
+              depths[q++] = quantizeClimateCoord(static_cast<float>(
+                  sampler.depth->compute(blockX, blockY, blockZ)));
+            }
+          }
+          const auto &params = mnbs->parameters();
+          params.findValueIndicesForDepthColumn(basePoint, depths.data(),
+                                                totalQuarts,
+                                                valueIndices.data());
+          q = 0;
+          for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
+            auto &cells = secCells[static_cast<std::size_t>(secIdx)];
+            for (int qy = 0; qy < 4; ++qy) {
+              cells[BiomePaletteContainer::index(qx, qy, qz)] =
+                  params.valueAt(valueIndices[q++]);
+            }
+          }
+          continue;
+        }
+
+        for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
+          auto &cells = secCells[static_cast<std::size_t>(secIdx)];
           const int quartMinY = (minSectionY + secIdx) << 2;
           for (int qy = 0; qy < 4; ++qy) {
             const int blockY = (quartMinY + qy) * 4;
@@ -381,9 +507,56 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
             if ((yMask & (1u << 5u)) && sampler.weirdness)
               pt.weirdness = quantizeClimateCoord(static_cast<float>(
                   sampler.weirdness->compute(blockX, blockY, blockZ)));
-            biomes.set(qx, qy, qz, mnbs->getNoiseBiome(pt));
+            cells[BiomePaletteContainer::index(qx, qy, qz)] =
+                mnbs->getNoiseBiome(pt);
           }
         }
+      }
+    }
+
+    const std::string_view defBiome = chunk.defaultBiome();
+    for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
+      const auto &cells = secCells[static_cast<std::size_t>(secIdx)];
+      const std::string_view first = cells[0];
+      bool uniform = true;
+      for (std::size_t i = 1; i < 64; ++i) {
+        if (cells[i].data() != first.data() && cells[i] != first) {
+          uniform = false;
+          break;
+        }
+      }
+      if (uniform) {
+        if (first == defBiome) {
+          chunk.biomeSections[static_cast<std::size_t>(secIdx)].reset();
+        } else {
+          auto sb = std::make_shared<SectionBiomes>();
+          sb->palette.emplace_back(first);
+          sb->indices.fill(0);
+          chunk.biomeSections[static_cast<std::size_t>(secIdx)] = std::move(sb);
+        }
+      } else {
+        auto sb = std::make_shared<SectionBiomes>();
+        std::array<std::string_view, 64> palViews{};
+        std::size_t palCount = 0;
+        for (std::size_t i = 0; i < 64; ++i) {
+          const std::string_view sv = cells[i];
+          std::uint8_t idx = 0;
+          bool found = false;
+          for (std::size_t p = 0; p < palCount; ++p) {
+            if (sv.data() == palViews[p].data() || sv == palViews[p]) {
+              idx = static_cast<std::uint8_t>(p);
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            idx = static_cast<std::uint8_t>(palCount);
+            palViews[palCount++] = sv;
+            sb->palette.emplace_back(sv);
+          }
+          sb->indices[i] = idx;
+        }
+        chunk.biomeSections[static_cast<std::size_t>(secIdx)] = std::move(sb);
       }
     }
     return;
@@ -461,14 +634,91 @@ void fillFromNoiseCells(NoiseChunk &nc, ProtoChunk &chunk,
       const std::span<const double> cellVals = nc.directFinalCellValues();
 
       for (int cellYIndex = cellCountY - 1; cellYIndex >= 0; --cellYIndex) {
-        nc.selectCellYZ(cellYIndex, cellZIndex);
         const int basePosY = (cellMinY + cellYIndex) * cellH;
+        if (nc.isCellProvedAir(cellYIndex, cellZIndex, basePosY)) {
+          continue;
+        }
+        nc.selectCellYZ(cellYIndex, cellZIndex);
         if constexpr (FixedH == 4 || FixedH == 8) {
           if (sectionAligned) {
             section = &chunk.section(chunk.sectionIndex(basePosY));
           }
         }
-        std::size_t cellIdx = 0;
+        if (fastCell) {
+          const std::size_t strideY = static_cast<std::size_t>(cellW * cellW);
+          for (int xInCell = 0; xInCell < cellW; ++xInCell) {
+            const int localX = (cellXIndex * cellW + xInCell) & 15;
+            const int posX = chunkStartBlockX + cellXIndex * cellW + xInCell;
+            for (int zInCell = 0; zInCell < cellW; ++zInCell) {
+              const int localZ = (cellZIndex * cellW + zInCell) & 15;
+              const int posZ = chunkStartBlockZ + cellZIndex * cellW + zInCell;
+              std::size_t cellIdx =
+                  static_cast<std::size_t>(xInCell * cellW + zInCell);
+              for (int yInCell = cellH - 1; yInCell >= 0;
+                   --yInCell, cellIdx += strideY) {
+                const int posY = basePosY + yInCell;
+                const int localY = posY & 15;
+                if (!sectionAligned) {
+                  const int sectionIndex = chunk.sectionIndex(posY);
+                  if (lastSectionIndex != sectionIndex) {
+                    lastSectionIndex = sectionIndex;
+                    section = &chunk.section(sectionIndex);
+                  }
+                }
+                nc.advanceVoxelCounter();
+                const std::optional<BlockState> optState =
+                    nc.computeSubstanceFast(posX, posY, posZ,
+                                            cellVals[cellIdx]);
+                if (!optState.has_value()) {
+                  if (defaultIsAir)
+                    continue;
+                  section->setBlockState(localX, localY, localZ, defaultBlock);
+                  if (useStackHm) {
+                    if (!hasSurf[xInCell][zInCell]) {
+                      hasSurf[xInCell][zInCell] = true;
+                      surfTop[xInCell][zInCell] = posY + 1;
+                    }
+                    if (defaultBlocksMotion && !hasOcean[xInCell][zInCell]) {
+                      hasOcean[xInCell][zInCell] = true;
+                      oceanTop[xInCell][zInCell] = posY + 1;
+                    }
+                  } else {
+                    oceanFloor.update(localX, posY, localZ, defaultBlock,
+                                      blockGetter);
+                    worldSurface.update(localX, posY, localZ, defaultBlock,
+                                        blockGetter);
+                  }
+                  if (defaultIsFluid) {
+                    chunk.markPosForPostprocessing(posX, posY, posZ);
+                  }
+                } else {
+                  const BlockState &state = *optState;
+                  if (state.isAir())
+                    continue;
+                  section->setBlockState(localX, localY, localZ, state);
+                  if (useStackHm) {
+                    if (!hasSurf[xInCell][zInCell]) {
+                      hasSurf[xInCell][zInCell] = true;
+                      surfTop[xInCell][zInCell] = posY + 1;
+                    }
+                    if (!hasOcean[xInCell][zInCell] && blocksMotion(state)) {
+                      hasOcean[xInCell][zInCell] = true;
+                      oceanTop[xInCell][zInCell] = posY + 1;
+                    }
+                  } else {
+                    oceanFloor.update(localX, posY, localZ, state, blockGetter);
+                    worldSurface.update(localX, posY, localZ, state,
+                                        blockGetter);
+                  }
+                  if (scheduleFluid && blockStateHasFluid(state.id())) {
+                    chunk.markPosForPostprocessing(posX, posY, posZ);
+                  }
+                }
+              }
+            }
+          }
+          continue;
+        }
         for (int yInCell = cellH - 1; yInCell >= 0; --yInCell) {
           const int posY = basePosY + yInCell;
           const int localY = posY & 15;
@@ -479,39 +729,29 @@ void fillFromNoiseCells(NoiseChunk &nc, ProtoChunk &chunk,
               section = &chunk.section(sectionIndex);
             }
           }
-          if (!fastCell) {
-            const double factorY = FixedH > 0
-                                       ? static_cast<double>(yInCell) * invH
-                                       : static_cast<double>(yInCell) /
-                                             static_cast<double>(cellH);
-            nc.updateForY(posY, factorY);
-          }
+          const double factorY = FixedH > 0
+                                     ? static_cast<double>(yInCell) * invH
+                                     : static_cast<double>(yInCell) /
+                                           static_cast<double>(cellH);
+          nc.updateForY(posY, factorY);
           for (int xInCell = 0; xInCell < cellW; ++xInCell) {
             const int localX = (cellXIndex * cellW + xInCell) & 15;
             const int posX = chunkStartBlockX + cellXIndex * cellW + xInCell;
-            if (!fastCell) {
-              const double factorX = FixedW > 0
-                                         ? static_cast<double>(xInCell) * invW
-                                         : static_cast<double>(xInCell) /
-                                               static_cast<double>(cellW);
-              nc.updateForX(posX, factorX);
-            }
+            const double factorX = FixedW > 0
+                                       ? static_cast<double>(xInCell) * invW
+                                       : static_cast<double>(xInCell) /
+                                             static_cast<double>(cellW);
+            nc.updateForX(posX, factorX);
             for (int zInCell = 0; zInCell < cellW; ++zInCell) {
               const int localZ = (cellZIndex * cellW + zInCell) & 15;
               const int posZ = chunkStartBlockZ + cellZIndex * cellW + zInCell;
-              std::optional<BlockState> optState;
-              if (fastCell) {
-                nc.advanceVoxelCounter();
-                optState = nc.computeSubstanceFast(posX, posY, posZ,
-                                                   cellVals[cellIdx++]);
-              } else {
-                const double factorZ = FixedW > 0
-                                           ? static_cast<double>(zInCell) * invW
-                                           : static_cast<double>(zInCell) /
-                                                 static_cast<double>(cellW);
-                nc.updateForZ(posZ, factorZ);
-                optState = nc.getInterpolatedState();
-              }
+              const double factorZ = FixedW > 0
+                                         ? static_cast<double>(zInCell) * invW
+                                         : static_cast<double>(zInCell) /
+                                               static_cast<double>(cellW);
+              nc.updateForZ(posZ, factorZ);
+              const std::optional<BlockState> optState =
+                  nc.getInterpolatedState();
               if (!optState.has_value()) {
                 if (defaultIsAir)
                   continue;
@@ -659,9 +899,35 @@ std::string_view NoiseBasedChunkGenerator::carverBiomeAt(
   return biome;
 }
 
+std::uint16_t NoiseBasedChunkGenerator::carverBiomeIdAt(
+    ChunkTicketPos pos, std::int64_t worldSeed, RandomState &rs) const {
+  const CarverBiomeKey key{worldSeed, pos.x, pos.z};
+  CarverBiomeShard &shard = carverBiomeCache_[CarverBiomeKeyHash{}(key) & 31u];
+  {
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    const auto it = shard.map.find(key);
+    if (it != shard.map.end())
+      return it->second;
+  }
+  const std::string_view biome =
+      biomeSource_->getNoiseBiome(pos.x << 2, 0, pos.z << 2, rs.sampler());
+  const std::uint16_t id = registries_.findBiomeId(biome);
+  if (id != WorldgenRegistries::kInvalidBiomeId) {
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    if (shard.map.size() > 4096)
+      shard.map.clear();
+    shard.map.emplace(key, id);
+  }
+  return id;
+}
+
 void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
                                             ProtoChunk &chunk,
                                             std::int64_t worldSeed) {
+  if (hasUniformCarvers_ && uniformCarvers_.empty()) {
+    (void)chunk.getOrCreateCarvingMask();
+    return;
+  }
   RandomState &rs = randomStateForSeed(worldSeed);
   NoiseChunk &nc = getOrCreateNoiseChunk(chunk, rs, worldSeed, &region);
   Aquifer &aquifer = nc.aquifer();
@@ -674,18 +940,42 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
   CarvingMask &mask = chunk.getOrCreateCarvingMask();
   LegacyRandomSource carverRng(0);
 
+  if (hasUniformCarvers_) {
+    for (int dx = -8; dx <= 8; ++dx) {
+      for (int dz = -8; dz <= 8; ++dz) {
+        const ChunkTicketPos sourcePos{chunk.pos().x + dx, chunk.pos().z + dz};
+        for (std::size_t index = 0; index < uniformCarvers_.size(); ++index) {
+          const ConfiguredCarver *carver = uniformCarvers_[index];
+          if (!carver)
+            continue;
+          worldgen_random::setLargeFeatureSeed(
+              carverRng, worldSeed + static_cast<std::int64_t>(index),
+              sourcePos.x, sourcePos.z);
+          if (carver->isStartChunk(carverRng)) {
+            carver->carve(genCtx, settings_, rs, correctBiomeManager,
+                          sourceReader, registries_, chunk, nc, carverRng,
+                          aquifer, sourcePos, mask);
+          }
+        }
+      }
+    }
+    return;
+  }
+
   for (int dx = -8; dx <= 8; ++dx) {
     for (int dz = -8; dz <= 8; ++dz) {
       const ChunkTicketPos sourcePos{chunk.pos().x + dx, chunk.pos().z + dz};
-      const std::string_view sourceBiome =
-          carverBiomeAt(sourcePos, worldSeed, rs);
+      const std::uint16_t bid = carverBiomeIdAt(sourcePos, worldSeed, rs);
       const BiomeGenerationSettings *bgi =
-          registries_.findBiomeGeneration(sourceBiome);
+          bid != WorldgenRegistries::kInvalidBiomeId
+              ? registries_.biomeGenerationById(bid)
+              : registries_.findBiomeGeneration(
+                    carverBiomeAt(sourcePos, worldSeed, rs));
       if (!bgi)
         continue;
-      for (std::size_t index = 0; index < bgi->carvers.size(); ++index) {
-        const ConfiguredCarver *carver =
-            registries_.findCarver(bgi->carvers[index]);
+      const auto &carvers = bgi->resolvedCarvers;
+      for (std::size_t index = 0; index < carvers.size(); ++index) {
+        const ConfiguredCarver *carver = carvers[index];
         if (!carver)
           continue;
         worldgen_random::setLargeFeatureSeed(
@@ -763,17 +1053,35 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
       worldgen_random::setDecorationSeed(rng, worldSeed, originX, originZ);
 
   // 对齐 `ChunkGenerator.applyBiomeDecoration`：收集中心及 8 邻域区块内的全群系集合（仅保留本维度 BiomeSource 可能生成的群系）。
-  const auto allowedList = biomeSource_->possibleBiomes();
-  // 以群系 id 位图替代 std::set<std::string_view>：3x3 邻域每区块要查 13824 个
-  // quart 单元，字符串红黑树查找（含 memcmp）是主要成本。最终 feature 索引会
-  // 排序去重，集合迭代顺序不影响结果。
-  std::vector<std::uint8_t> allowedMask(registries_.biomeCount(), 0);
-  for (const std::string_view allowedBiome : allowedList) {
-    const std::uint16_t id = registries_.findBiomeId(allowedBiome);
-    if (id != WorldgenRegistries::kInvalidBiomeId && id < allowedMask.size())
-      allowedMask[id] = 1;
+  const std::size_t numBiomes = allowedBiomeMask_.size();
+  std::array<std::uint8_t, 256> presentStack{};
+  std::vector<std::uint8_t> presentHeap;
+  std::uint8_t *presentMask = presentStack.data();
+  if (numBiomes > presentStack.size()) {
+    presentHeap.assign(numBiomes, 0);
+    presentMask = presentHeap.data();
   }
-  std::vector<std::uint8_t> presentMask(registries_.biomeCount(), 0);
+  std::array<std::uint16_t, 64> presentListStack{};
+  std::vector<std::uint16_t> presentListHeap;
+  std::size_t presentCount = 0;
+  auto markBiome = [&](std::string_view b) {
+    const std::uint16_t biomeId = registries_.findBiomeId(b);
+    if (biomeId != WorldgenRegistries::kInvalidBiomeId &&
+        biomeId < numBiomes && allowedBiomeMask_[biomeId] &&
+        presentMask[biomeId] == 0) {
+      presentMask[biomeId] = 1;
+      if (presentCount < presentListStack.size()) {
+        presentListStack[presentCount++] = biomeId;
+      } else {
+        if (presentListHeap.empty()) {
+          presentListHeap.assign(presentListStack.begin(),
+                                 presentListStack.end());
+        }
+        presentListHeap.push_back(biomeId);
+        ++presentCount;
+      }
+    }
+  };
   for (int dx = -1; dx <= 1; ++dx) {
     for (int dz = -1; dz <= 1; ++dz) {
       const BaseChunk *nb = region.getChunkIfAllowed(
@@ -781,21 +1089,27 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
       if (!nb)
         continue;
       const int secCount = nb->sectionCount();
-      const int minSecY = nb->minSectionY();
-      const int qx0 = (center.x + dx) << 2;
-      const int qz0 = (center.z + dz) << 2;
+      const std::string_view defBiome = nb->defaultBiome();
       for (int s = 0; s < secCount; ++s) {
-        const int qy0 = (minSecY + s) << 2;
-        for (int qx = 0; qx < 4; ++qx) {
-          for (int qy = 0; qy < 4; ++qy) {
-            for (int qz = 0; qz < 4; ++qz) {
-              const std::string_view b =
-                  nb->getNoiseBiome(qx0 + qx, qy0 + qy, qz0 + qz);
-              const std::uint16_t biomeId = registries_.findBiomeId(b);
-              if (biomeId != WorldgenRegistries::kInvalidBiomeId &&
-                  biomeId < allowedMask.size() && allowedMask[biomeId])
-                presentMask[biomeId] = 1;
-            }
+        const SectionBiomes *sb =
+            nb->biomeSections[static_cast<std::size_t>(s)].get();
+        if (!sb || sb->palette.empty()) {
+          markBiome(defBiome);
+        } else if (sb->palette.size() == 1) {
+          markBiome(sb->palette[0]);
+        } else {
+          std::uint64_t usedMask = 0;
+          for (std::uint8_t idx : sb->indices) {
+            if (idx < 64)
+              usedMask |= (std::uint64_t{1} << idx);
+          }
+          const std::size_t palSz = sb->palette.size();
+          while (usedMask != 0) {
+            const std::size_t bit =
+                static_cast<std::size_t>(std::countr_zero(usedMask));
+            usedMask &= usedMask - 1;
+            if (bit < palSz)
+              markBiome(sb->palette[bit]);
           }
         }
       }
@@ -868,22 +1182,15 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
     }
 
     if (step < featuresPerStep_.size()) {
-      const StepFeatureData &stepData = featuresPerStep_[step];
+      const auto &resolvedStep = resolvedFeaturesPerStep_[step];
       std::vector<int> stepIndices;
-      for (std::size_t presentId = 0; presentId < presentMask.size();
-           ++presentId) {
-        if (presentMask[presentId] == 0)
-          continue;
-        const std::string_view biomeId =
-            registries_.biomeName(static_cast<std::uint16_t>(presentId));
-        const auto *bgi = registries_.findBiomeGeneration(biomeId);
-        if (!bgi || step >= bgi->features.size())
-          continue;
-        for (const std::string &fid : bgi->features[step]) {
-          auto idxIt = stepData.indexById.find(fid);
-          if (idxIt != stepData.indexById.end())
-            stepIndices.push_back(idxIt->second);
-        }
+      stepIndices.reserve(32);
+      const std::uint16_t *pList = presentListHeap.empty()
+                                       ? presentListStack.data()
+                                       : presentListHeap.data();
+      for (std::size_t pi = 0; pi < presentCount; ++pi) {
+        const auto &bIndices = biomeStepFeatureIndices_[pList[pi]][step];
+        stepIndices.insert(stepIndices.end(), bIndices.begin(), bIndices.end());
       }
       std::sort(stepIndices.begin(), stepIndices.end());
       stepIndices.erase(std::unique(stepIndices.begin(), stepIndices.end()),
@@ -891,9 +1198,8 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
 
       const Pos featureOrigin{originX, settings_.minY, originZ};
       for (const int globalIdx : stepIndices) {
-        const std::string &featId =
-            stepData.featureIds[static_cast<std::size_t>(globalIdx)];
-        const PlacedFeature *pf = registries_.findPlacedFeature(featId);
+        const PlacedFeature *pf =
+            resolvedStep[static_cast<std::size_t>(globalIdx)];
         if (!pf)
           continue;
         worldgen_random::setFeatureSeed(rng, decorationSeed, globalIdx,
@@ -908,45 +1214,15 @@ int NoiseBasedChunkGenerator::getBaseHeight(int x, int z, HeightmapType type,
                                             std::int64_t worldSeed) const {
   RandomState &rs = randomStateForSeed(worldSeed);
   const int cellWidth = 4 * settings_.sizeHorizontal;
-  const int cellHeight = 4 * settings_.sizeVertical;
   const int firstCellX = floorDivInt(x, cellWidth);
   const int firstCellZ = floorDivInt(z, cellWidth);
   const int startX = firstCellX * cellWidth;
   const int startZ = firstCellZ * cellWidth;
-  const int minCellY = floorDivInt(settings_.minY, cellHeight);
-  const int cellCountY = floorDivInt(settings_.height, cellHeight);
 
   NoiseChunk nc(1, rs, startX, startZ, settings_.minY, settings_.height,
                 settings_.sizeHorizontal, settings_.sizeVertical, settings_,
                 globalFluidPicker_, {}, true, true);
-  nc.initializeForFirstCellX();
-  nc.advanceCellX(0);
-
-  const double factorX =
-      static_cast<double>(x - startX) / static_cast<double>(cellWidth);
-  const double factorZ =
-      static_cast<double>(z - startZ) / static_cast<double>(cellWidth);
-  const BlockState &defaultBlock = settings_.defaultBlockState;
-
-  for (int cellYIndex = cellCountY - 1; cellYIndex >= 0; --cellYIndex) {
-    nc.selectCellYZ(cellYIndex, 0);
-    for (int yInCell = cellHeight - 1; yInCell >= 0; --yInCell) {
-      const int posY = (minCellY + cellYIndex) * cellHeight + yInCell;
-      const double factorY =
-          static_cast<double>(yInCell) / static_cast<double>(cellHeight);
-      nc.updateForY(posY, factorY);
-      nc.updateForX(x, factorX);
-      nc.updateForZ(z, factorZ);
-      std::optional<BlockState> optState = nc.getInterpolatedState();
-      const BlockState state = optState ? *optState : defaultBlock;
-      if (heightmapMatches(type, state)) {
-        nc.stopInterpolation();
-        return posY + 1;
-      }
-    }
-  }
-  nc.stopInterpolation();
-  return settings_.minY;
+  return nc.evaluateColumnHeight(x, z, type, settings_.defaultBlockState);
 }
 
 BaseChunk::OpaqueUniquePtr cloneChunkStructureDataRaw(const void *raw) {

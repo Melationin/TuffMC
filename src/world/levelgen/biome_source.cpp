@@ -696,7 +696,13 @@ std::vector<ClimateParameterPoint> OverworldBiomeBuilder::spawnTarget() {
 
 MultiNoiseBiomeSource::MultiNoiseBiomeSource(
     ClimateParameterList<std::string> parameters)
-    : parameters_(std::move(parameters)) {}
+    : parameters_(std::move(parameters)) {
+  phmap::flat_hash_set<std::string_view, AnkerlStringHash, std::equal_to<>> seen;
+  for (const auto &entry : parameters_.entries()) {
+    if (seen.insert(entry.second).second)
+      cachedPossibleBiomes_.push_back(entry.second);
+  }
+}
 
 MultiNoiseBiomeSource MultiNoiseBiomeSource::createOverworld() {
   return createFromList(OverworldBiomeBuilder::buildEntries());
@@ -723,13 +729,7 @@ MultiNoiseBiomeSource MultiNoiseBiomeSource::createFromList(
 }
 
 std::vector<std::string> MultiNoiseBiomeSource::possibleBiomes() const {
-  std::vector<std::string> out;
-  phmap::flat_hash_set<std::string, AnkerlStringHash, std::equal_to<>> seen;
-  for (const auto &entry : parameters_.entries()) {
-    if (seen.insert(entry.second).second)
-      out.push_back(entry.second);
-  }
-  return out;
+  return cachedPossibleBiomes_;
 }
 
 std::string_view

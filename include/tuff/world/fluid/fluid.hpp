@@ -2,6 +2,7 @@
 // 流体注册单例（`Fluid`）、轻量流体值状态（`FluidState`）、流体标签与队列引用句柄（`FluidRef`）。
 // 对齐原版 `net.minecraft.world.level.material.{Fluid, FluidState, Fluids, FlowingFluid}`，
 // 将静态流体模型与动态世界流动模拟（`fluid_flow.hpp`）解耦。
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -189,23 +190,53 @@ const Fluid *findFluidByName(std::string_view name);
 FluidState fluidStateOf(const BlockState &state);
 
 namespace detail {
+// 1-byte per BlockState::Id fast classification flags:
+//   bit 0 (0x01): HeightmapType::WorldSurfaceWG (!isAir)
+//   bit 1 (0x02): HeightmapType::WorldSurface (!isAir)
+//   bit 2 (0x04): HeightmapType::OceanFloorWG (blocksMotion)
+//   bit 3 (0x08): HeightmapType::OceanFloor (blocksMotion)
+//   bit 4 (0x10): HeightmapType::MotionBlocking (blocksMotion || hasFluid)
+//   bit 5 (0x20): HeightmapType::MotionBlockingNoLeaves ((blocksMotion || hasFluid) && !isLeaves)
+//   bit 6 (0x40): stateIsRandomlyTickingId
+//   bit 7 (0x80): blockStateHasFluid
+inline constexpr std::uint8_t kStateFlagNonAir = 0x01u;
+inline constexpr std::uint8_t kStateFlagHeightmapMask = 0x3Fu;
+inline constexpr std::uint8_t kStateFlagRandomTick = 0x40u;
+inline constexpr std::uint8_t kStateFlagHasFluid = 0x80u;
+inline constexpr std::uint8_t kStateFlagSectionCounterMask =
+    kStateFlagNonAir | kStateFlagRandomTick | kStateFlagHasFluid;
+
 struct FluidFlagTableView {
   const std::uint8_t *data = nullptr;
   std::size_t size = 0;
 };
+extern std::atomic<const std::uint8_t *> gStateFastFlagsData;
+extern std::size_t gStateFastFlagsSize;
 const FluidFlagTableView &fluidFlagTable() noexcept;
 bool blockStateHasFluidFallback(BlockState::Id id) noexcept;
+std::uint8_t blockStateFastFlagsFallback(BlockState::Id id) noexcept;
 } // namespace detail
+
+inline std::uint8_t blockStateFastFlags(BlockState::Id id) noexcept {
+  if (id == 0)
+    return 0;
+  const std::uint8_t *data =
+      detail::gStateFastFlagsData.load(std::memory_order_acquire);
+  if (data != nullptr) [[likely]] {
+    if (id < detail::gStateFastFlagsSize) [[likely]]
+      return data[id];
+    return detail::blockStateFastFlagsFallback(id);
+  }
+  const detail::FluidFlagTableView &table = detail::fluidFlagTable();
+  if (id < table.size)
+    return table.data[id];
+  return detail::blockStateFastFlagsFallback(id);
+}
 
 // 按 `BlockState::Id` O(1) 判断该方块状态是否携带流体（液体方块、含水宿主 waterlogged=true、
 // 固有水生植物/气泡柱），与 `!resolveEntityFluidState(BlockState::fromId(id)).isEmpty()` 严格等价。
 inline bool blockStateHasFluid(BlockState::Id id) noexcept {
-  if (id == 0)
-    return false;
-  const detail::FluidFlagTableView &table = detail::fluidFlagTable();
-  if (id < table.size)
-    return table.data[id] != 0;
-  return detail::blockStateHasFluidFallback(id);
+  return (blockStateFastFlags(id) & detail::kStateFlagHasFluid) != 0;
 }
 
 // 需要完整 `Fluid` 类型定义的内联访问器。

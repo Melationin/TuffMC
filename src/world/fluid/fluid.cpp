@@ -322,6 +322,9 @@ FluidState fluidStateOf(const BlockState &state) {
 }
 
 namespace detail {
+std::atomic<const std::uint8_t *> gStateFastFlagsData{nullptr};
+std::size_t gStateFastFlagsSize = 0;
+
 namespace {
 bool computeBlockStateHasFluid(const BlockState &state) noexcept {
   return isLiquidBlock(state) || waterloggedOf(state) ||
@@ -329,13 +332,34 @@ bool computeBlockStateHasFluid(const BlockState &state) noexcept {
          (state.block().isWaterloggedHost() && waterloggedOf(state));
 }
 
+std::uint8_t computeStateFastFlags(BlockState::Id id) noexcept {
+  if (id == 0)
+    return 0;
+  const BlockState state = BlockState::fromId(id);
+  std::uint8_t flags = 0;
+  if (!state.isAir())
+    flags |= 0x03u; // WorldSurfaceWG (0) | WorldSurface (1)
+  const bool motion = blocksMotion(state);
+  const bool hasFluid = computeBlockStateHasFluid(state);
+  if (motion)
+    flags |= 0x0Cu; // OceanFloorWG (2) | OceanFloor (3)
+  if (motion || hasFluid) {
+    flags |= 0x10u; // MotionBlocking (4)
+    if (!state.block().isLeaves())
+      flags |= 0x20u; // MotionBlockingNoLeaves (5)
+  }
+  if (stateIsRandomlyTickingId(id))
+    flags |= kStateFlagRandomTick;
+  if (hasFluid)
+    flags |= kStateFlagHasFluid;
+  return flags;
+}
+
 std::vector<std::uint8_t> buildFluidStateTable() {
   const std::size_t count = registeredStateCount();
   std::vector<std::uint8_t> table(count, 0);
   for (std::size_t id = 1; id < count; ++id) {
-    const BlockState state =
-        BlockState::fromId(static_cast<BlockState::Id>(id));
-    table[id] = computeBlockStateHasFluid(state) ? 1 : 0;
+    table[id] = computeStateFastFlags(static_cast<BlockState::Id>(id));
   }
   return table;
 }
@@ -343,12 +367,20 @@ std::vector<std::uint8_t> buildFluidStateTable() {
 
 const FluidFlagTableView &fluidFlagTable() noexcept {
   static const std::vector<std::uint8_t> table = buildFluidStateTable();
-  static const FluidFlagTableView view{table.data(), table.size()};
+  static const FluidFlagTableView view = [&]() noexcept {
+    gStateFastFlagsSize = table.size();
+    gStateFastFlagsData.store(table.data(), std::memory_order_release);
+    return FluidFlagTableView{table.data(), table.size()};
+  }();
   return view;
 }
 
 bool blockStateHasFluidFallback(BlockState::Id id) noexcept {
   return computeBlockStateHasFluid(BlockState::fromId(id));
+}
+
+std::uint8_t blockStateFastFlagsFallback(BlockState::Id id) noexcept {
+  return computeStateFastFlags(id);
 }
 } // namespace detail
 

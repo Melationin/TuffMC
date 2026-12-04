@@ -5,6 +5,10 @@
 #include <cmath>
 #include <stdexcept>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 namespace tuff::worldgen {
 namespace {
 
@@ -33,16 +37,31 @@ struct NoiseChunk::Cache2DState final : CustomDensityFunction {
 
   double compute(const DensityFunctionContext &ctx) override {
     const std::int64_t key = packColumn(ctx.blockX, ctx.blockZ);
-    if (hasLast && lastPos2D == key)
-      return lastValue;
-    hasLast = true;
-    lastPos2D = key;
-    lastValue = function->compute(ctx);
-    return lastValue;
+    if (count > 0 && keys[lastIdx] == key)
+      return vals[lastIdx];
+    for (std::uint8_t i = 0; i < count; ++i) {
+      if (keys[i] == key) {
+        lastIdx = i;
+        return vals[i];
+      }
+    }
+    const double v = function->compute(ctx);
+    const std::uint8_t slot = count < 4 ? count++ : (nextEvict++ & 3u);
+    keys[slot] = key;
+    vals[slot] = v;
+    lastIdx = slot;
+    return v;
   }
 
   void fillArray(double *output, std::size_t count,
                  DensityContextProvider &provider) override {
+    int bx = 0, bz = 0, baseY = 0, stepY = 0;
+    if (yIndependent && count > 0 &&
+        provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+      const double v = compute(provider.forIndex(0));
+      std::fill_n(output, count, v);
+      return;
+    }
     function->fillArray(output, count, provider);
   }
 
@@ -51,9 +70,11 @@ struct NoiseChunk::Cache2DState final : CustomDensityFunction {
 
   DensityNodePtr function;
   bool yIndependent = false;
-  bool hasLast = false;
-  std::int64_t lastPos2D = 0;
-  double lastValue = 0.0;
+  std::uint8_t count = 0;
+  std::uint8_t lastIdx = 0;
+  std::uint8_t nextEvict = 0;
+  std::int64_t keys[4]{};
+  double vals[4]{};
 };
 
 struct NoiseChunk::FlatCacheState final : CustomDensityFunction {
@@ -86,6 +107,12 @@ struct NoiseChunk::FlatCacheState final : CustomDensityFunction {
 
   void fillArray(double *output, std::size_t count,
                  DensityContextProvider &provider) override {
+    int bx = 0, bz = 0, baseY = 0, stepY = 0;
+    if (count > 0 && provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+      const double v = compute(provider.forIndex(0));
+      std::fill_n(output, count, v);
+      return;
+    }
     provider.fillAllDirectly(output, count, *ownerNode);
   }
 
@@ -146,8 +173,10 @@ struct NoiseChunk::CacheOnceState final : CustomDensityFunction {
   double compute(const DensityFunctionContext &ctx) override {
     if (ctx.activeToken != &owner_)
       return function->compute(ctx);
-    if (hasArray && lastArrayCounter == owner_.arrayInterpolationCounter_)
-      return lastArray[owner_.arrayIndex_];
+    if (hasArray && lastArrayCounter == owner_.arrayInterpolationCounter_ &&
+        owner_.arrayIndex_ >= lastArrayOffset &&
+        owner_.arrayIndex_ < lastArrayOffset + lastArray.size())
+      return lastArray[owner_.arrayIndex_ - lastArrayOffset];
     if (hasValue && lastCounter == owner_.interpolationCounter_)
       return lastValue;
     hasValue = true;
@@ -158,15 +187,21 @@ struct NoiseChunk::CacheOnceState final : CustomDensityFunction {
 
   void fillArray(double *output, std::size_t count,
                  DensityContextProvider &provider) override {
+    const std::size_t off = provider.sliceOffset();
     if (hasArray && lastArrayCounter == owner_.arrayInterpolationCounter_ &&
-        lastArray.size() == count) {
-      std::copy_n(lastArray.data(), count, output);
+        off >= lastArrayOffset &&
+        off + count <= lastArrayOffset + lastArray.size()) {
+      std::copy_n(lastArray.data() + (off - lastArrayOffset), count, output);
       return;
     }
     function->fillArray(output, count, provider);
-    lastArray.assign(output, output + count);
-    hasArray = true;
-    lastArrayCounter = owner_.arrayInterpolationCounter_;
+    if (!hasArray || lastArrayCounter != owner_.arrayInterpolationCounter_ ||
+        count > lastArray.size()) {
+      lastArray.assign(output, output + count);
+      lastArrayOffset = off;
+      hasArray = true;
+      lastArrayCounter = owner_.arrayInterpolationCounter_;
+    }
   }
 
   DensityNodePtr wrapped() const override { return function; }
@@ -178,6 +213,7 @@ struct NoiseChunk::CacheOnceState final : CustomDensityFunction {
   bool hasArray = false;
   std::uint64_t lastCounter = 0;
   std::uint64_t lastArrayCounter = 0;
+  std::size_t lastArrayOffset = 0;
   double lastValue = 0.0;
   std::vector<double> lastArray;
 };
@@ -186,10 +222,21 @@ struct NoiseChunk::NoiseInterpolatorState final : CustomDensityFunction {
   NoiseInterpolatorState(DensityNodePtr fn, NoiseChunk &owner)
       : noiseFiller(std::move(fn)), owner_(owner),
         strideY(static_cast<std::size_t>(owner.cellCountY_ + 1)) {
-    const std::size_t total =
-        static_cast<std::size_t>(owner_.cellCountXZ_ + 1) * strideY;
-    slice0.assign(total, 0.0);
-    slice1.assign(total, 0.0);
+    if (!owner_.isColumn_) {
+      const std::size_t total =
+          static_cast<std::size_t>(owner_.cellCountXZ_ + 1) * strideY;
+      slice0.assign(total, 0.0);
+      slice1.assign(total, 0.0);
+    }
+  }
+
+  void ensureSlicesAllocated() {
+    if (slice0.empty()) {
+      const std::size_t total =
+          static_cast<std::size_t>(owner_.cellCountXZ_ + 1) * strideY;
+      slice0.assign(total, 0.0);
+      slice1.assign(total, 0.0);
+    }
   }
 
   void selectCellYZ(int cellYIndex, int cellZIndex) noexcept {
@@ -205,6 +252,26 @@ struct NoiseChunk::NoiseInterpolatorState final : CustomDensityFunction {
     noise110 = slice1[off00 + 1];
     noise101 = slice1[off10];
     noise111 = slice1[off10 + 1];
+  }
+
+  bool allEightCornersNonPositive(int cellYIndex,
+                                  int cellZIndex) const noexcept {
+    const std::size_t off00 =
+        static_cast<std::size_t>(cellZIndex) * strideY +
+        static_cast<std::size_t>(cellYIndex);
+    const std::size_t off10 = off00 + strideY;
+    const double c0 = slice0[off00];
+    const double c1 = slice0[off00 + 1];
+    const double c2 = slice0[off10];
+    const double c3 = slice0[off10 + 1];
+    const double c4 = slice1[off00];
+    const double c5 = slice1[off00 + 1];
+    const double c6 = slice1[off10];
+    const double c7 = slice1[off10 + 1];
+    return std::isfinite(c0) && c0 <= 0.0 && std::isfinite(c1) && c1 <= 0.0 &&
+           std::isfinite(c2) && c2 <= 0.0 && std::isfinite(c3) && c3 <= 0.0 &&
+           std::isfinite(c4) && c4 <= 0.0 && std::isfinite(c5) && c5 <= 0.0 &&
+           std::isfinite(c6) && c6 <= 0.0 && std::isfinite(c7) && c7 <= 0.0;
   }
 
   void updateForY(double factorY) noexcept {
@@ -249,8 +316,64 @@ struct NoiseChunk::NoiseInterpolatorState final : CustomDensityFunction {
       const int ch = owner_.cellHeight_;
       if (provider.noiseChunkToken() == &owner_ &&
           count == static_cast<std::size_t>(cw * cw * ch) && cw <= 16) {
-        const double invW = 1.0 / static_cast<double>(cw);
         const double invH = 1.0 / static_cast<double>(ch);
+        if (cw == 4) [[likely]] {
+          double y00[4], y01[4], y10[4], y11[4];
+          const double d00 = noise100 - noise000;
+          const double d01 = noise110 - noise010;
+          const double d10 = noise101 - noise001;
+          const double d11 = noise111 - noise011;
+          y00[0] = noise000;
+          y01[0] = noise010;
+          y10[0] = noise001;
+          y11[0] = noise011;
+          y00[1] = noise000 + 0.25 * d00;
+          y01[1] = noise010 + 0.25 * d01;
+          y10[1] = noise001 + 0.25 * d10;
+          y11[1] = noise011 + 0.25 * d11;
+          y00[2] = noise000 + 0.5 * d00;
+          y01[2] = noise010 + 0.5 * d01;
+          y10[2] = noise001 + 0.5 * d10;
+          y11[2] = noise011 + 0.5 * d11;
+          y00[3] = noise000 + 0.75 * d00;
+          y01[3] = noise010 + 0.75 * d01;
+          y10[3] = noise001 + 0.75 * d10;
+          y11[3] = noise011 + 0.75 * d11;
+#if defined(__SSE2__)
+          const __m128d fz01 = _mm_set_pd(0.25, 0.0);
+          const __m128d fz23 = _mm_set_pd(0.75, 0.5);
+          double *dst = output;
+          for (int y = ch - 1; y >= 0; --y) {
+            const double fy = static_cast<double>(y) * invH;
+            for (int x = 0; x < 4; ++x) {
+              const double z0 = worldgen_math::lerp(fy, y00[x], y01[x]);
+              const double z1 = worldgen_math::lerp(fy, y10[x], y11[x]);
+              const __m128d vz0 = _mm_set1_pd(z0);
+              const __m128d vdz = _mm_set1_pd(z1 - z0);
+              _mm_storeu_pd(dst, _mm_add_pd(vz0, _mm_mul_pd(fz01, vdz)));
+              _mm_storeu_pd(dst + 2, _mm_add_pd(vz0, _mm_mul_pd(fz23, vdz)));
+              dst += 4;
+            }
+          }
+#else
+          std::size_t idx = 0;
+          for (int y = ch - 1; y >= 0; --y) {
+            const double fy = static_cast<double>(y) * invH;
+            for (int x = 0; x < 4; ++x) {
+              const double z0 = worldgen_math::lerp(fy, y00[x], y01[x]);
+              const double z1 = worldgen_math::lerp(fy, y10[x], y11[x]);
+              const double dz = z1 - z0;
+              output[idx + 0] = z0 + 0.0 * dz;
+              output[idx + 1] = z0 + 0.25 * dz;
+              output[idx + 2] = z0 + 0.5 * dz;
+              output[idx + 3] = z0 + 0.75 * dz;
+              idx += 4;
+            }
+          }
+#endif
+          return;
+        }
+        const double invW = 1.0 / static_cast<double>(cw);
         double y00[16], y01[16], y10[16], y11[16], fz[16];
         for (int x = 0; x < cw; ++x) {
           const double fx = static_cast<double>(x) * invW;
@@ -281,6 +404,26 @@ struct NoiseChunk::NoiseInterpolatorState final : CustomDensityFunction {
 
   DensityNodePtr wrapped() const override { return noiseFiller; }
 
+  bool cellValueBounds(double &outMin, double &outMax) const noexcept override {
+    if (!owner_.fillingCell_)
+      return false;
+    const double c[8] = {noise000, noise001, noise100, noise101,
+                         noise010, noise011, noise110, noise111};
+    double lo = c[0];
+    double hi = c[0];
+    for (int i = 0; i < 8; ++i) {
+      if (!std::isfinite(c[i]))
+        return false;
+      if (c[i] < lo)
+        lo = c[i];
+      if (c[i] > hi)
+        hi = c[i];
+    }
+    outMin = lo;
+    outMax = hi;
+    return true;
+  }
+
   DensityNodePtr noiseFiller;
   NoiseChunk &owner_;
   std::size_t strideY = 1;
@@ -308,6 +451,15 @@ void NoiseChunk::SliceContextProvider::fillAllDirectly(double *output,
   for (std::size_t i = 0; i < count; ++i) {
     output[i] = node.compute(forIndex(static_cast<int>(i)));
   }
+}
+
+bool NoiseChunk::SliceContextProvider::sliceColumnParams(
+    int &blockX, int &blockZ, int &baseY, int &stepY) const noexcept {
+  blockX = owner_.cellStartBlockX_ + owner_.inCellX_;
+  blockZ = owner_.cellStartBlockZ_ + owner_.inCellZ_;
+  baseY = owner_.cellNoiseMinY_ * owner_.cellHeight_;
+  stepY = owner_.cellHeight_;
+  return true;
 }
 
 std::unique_ptr<NoiseChunk>
@@ -346,12 +498,13 @@ NoiseChunk::NoiseChunk(int cellCountXZ, RandomState &randomState,
                        const NoiseGeneratorSettings &settings,
                        FluidPicker globalFluidPicker, DensityNodePtr beardifier,
                        bool initTerrain, bool isColumn)
-    : cellCountXZ_(cellCountXZ), cellWidth_(sizeHorizontal * 4),
-      cellHeight_(sizeVertical * 4), minY_(minY), height_(height),
-      isColumn_(isColumn), sliceFillingContextProvider_(*this),
+    : randomState_(&randomState), cellCountXZ_(cellCountXZ),
+      cellWidth_(sizeHorizontal * 4), cellHeight_(sizeVertical * 4),
+      minY_(minY), height_(height), isColumn_(isColumn),
+      sliceFillingContextProvider_(*this),
       beardifier_(beardifier ? std::move(beardifier)
                              : density_functions::beardifier()) {
-  wrapped_.reserve(512);
+  wrapped_.reserve(isColumn ? 64 : 256);
   interpolators_.reserve(16);
   cellCaches_.reserve(4);
   if (cellWidth_ == 4) {
@@ -395,14 +548,151 @@ void NoiseChunk::ensureTerrainInitialized(RandomState &randomState,
   // 先包装核心地形通道与 preliminarySurfaceLevel
   DensityNodePtr wrappedFinal = wrap(router.finalDensity);
   preliminarySurfaceLevel_ = wrap(router.preliminarySurfaceLevel);
-  DensityNodePtr baseFinal = density_functions::marker(
-      MarkerKind::CacheAllInCell,
-      density_functions::twoArg(TwoArgOp::Add, wrappedFinal, beardifier_));
-  fullNoiseDensity_ = wrap(baseFinal);
-  finalCellCache_ = cellCaches_.empty() ? nullptr : cellCaches_.back().get();
+  const bool hasActiveBeardifier =
+      beardifier_ && beardifier_->kind != DensityNodeKind::Beardifier;
+  hasActiveBeardifier_ = hasActiveBeardifier;
 
-  // 记录 finalDensity 自身使用的 interpolator 数量；之后若有含水层/矿脉新增插值器才需在体素循环中更新
-  postDensityInterpStart_ = interpolators_.size();
+  // 分析 wrappedFinal 的非正证明通道集合（对齐 SteelMC nonpositive.rs）：
+  // 若所有证明插值器在当前单元 8 个角点均 <= 0（且有限），则 finalDensity 在单元内
+  // 恒 <= 0，在高于含水层跳过高度且全局流体为空气时可直接跳过整单元插值与遍历。
+  {
+    struct ProofCond {
+      bool strong = true;
+      std::vector<std::size_t> channels;
+    };
+    auto mergeUnique = [](std::vector<std::size_t> a,
+                          const std::vector<std::size_t> &b) {
+      for (std::size_t v : b) {
+        if (std::find(a.begin(), a.end(), v) == a.end())
+          a.push_back(v);
+      }
+      std::sort(a.begin(), a.end());
+      return a;
+    };
+    auto pickBetter = [](std::optional<ProofCond> a,
+                         std::optional<ProofCond> b)
+        -> std::optional<ProofCond> {
+      if (!a)
+        return b;
+      if (!b)
+        return a;
+      if (a->channels.size() != b->channels.size())
+        return a->channels.size() < b->channels.size() ? a : b;
+      if (a->strong != b->strong)
+        return a->strong ? a : b;
+      return a;
+    };
+    auto analyze = [&](auto &self,
+                       const DensityNode *node) -> std::optional<ProofCond> {
+      if (!node)
+        return std::nullopt;
+      switch (node->kind) {
+      case DensityNodeKind::Constant:
+        if (std::isfinite(node->constantValue) && node->constantValue <= 0.0)
+          return ProofCond{true, {}};
+        return std::nullopt;
+      case DensityNodeKind::Marker:
+      case DensityNodeKind::BlendDensity:
+        return self(self, node->arg1.get());
+      case DensityNodeKind::Clamp:
+        if (std::isfinite(node->param1) && node->param1 <= 0.0)
+          return self(self, node->arg1.get());
+        return std::nullopt;
+      case DensityNodeKind::Mapped:
+        switch (node->mappedOp) {
+        case MappedOp::Squeeze:
+        case MappedOp::HalfNegative:
+        case MappedOp::QuarterNegative:
+        case MappedOp::Cube:
+          return self(self, node->arg1.get());
+        default:
+          return std::nullopt;
+        }
+      case DensityNodeKind::TwoArg: {
+        if (node->twoArgOp == TwoArgOp::Add) {
+          auto a = self(self, node->arg1.get());
+          auto b = self(self, node->arg2.get());
+          if (!a || !b)
+            return std::nullopt;
+          return ProofCond{a->strong && b->strong,
+                           mergeUnique(std::move(a->channels), b->channels)};
+        }
+        if (node->twoArgOp == TwoArgOp::Mul) {
+          if (node->arg1 && node->arg1->kind == DensityNodeKind::Constant &&
+              std::isfinite(node->arg1->constantValue) &&
+              node->arg1->constantValue >= 0.0) {
+            if (node->arg1->constantValue == 0.0)
+              return ProofCond{true, {}};
+            return self(self, node->arg2.get());
+          }
+          if (node->arg2 && node->arg2->kind == DensityNodeKind::Constant &&
+              std::isfinite(node->arg2->constantValue) &&
+              node->arg2->constantValue >= 0.0) {
+            if (node->arg2->constantValue == 0.0)
+              return ProofCond{true, {}};
+            return self(self, node->arg1.get());
+          }
+          return std::nullopt;
+        }
+        if (node->twoArgOp == TwoArgOp::Min) {
+          auto b = self(self, node->arg2.get());
+          auto a = self(self, node->arg1.get());
+          std::optional<ProofCond> fromB;
+          if (b && b->strong)
+            fromB = std::move(b);
+          std::optional<ProofCond> fromA;
+          if (a && a->strong) {
+            a->strong = false;
+            fromA = std::move(a);
+          }
+          return pickBetter(std::move(fromB), std::move(fromA));
+        }
+        return std::nullopt;
+      }
+      case DensityNodeKind::Custom: {
+        if (!node->custom)
+          return std::nullopt;
+        for (std::size_t idx = 0; idx < interpolators_.size(); ++idx) {
+          if (node->custom.get() == interpolators_[idx].get())
+            return ProofCond{true, {idx}};
+        }
+        if (DensityNodePtr w = node->custom->wrapped())
+          return self(self, w.get());
+        return std::nullopt;
+      }
+      default:
+        return std::nullopt;
+      }
+    };
+    if (auto cond = analyze(analyze, wrappedFinal.get())) {
+      hasNonPositiveProof_ = true;
+      provingInterpIndices_ = std::move(cond->channels);
+    } else {
+      hasNonPositiveProof_ = false;
+      provingInterpIndices_.clear();
+    }
+  }
+  if (isColumn_) {
+    fullNoiseDensity_ =
+        hasActiveBeardifier
+            ? density_functions::twoArg(TwoArgOp::Add, wrappedFinal,
+                                        beardifier_)
+            : wrappedFinal;
+    finalCellCache_ = nullptr;
+    postDensityInterpStart_ = 0;
+  } else {
+    DensityNodePtr finalExpr =
+        hasActiveBeardifier
+            ? density_functions::twoArg(TwoArgOp::Add, wrappedFinal,
+                                        beardifier_)
+            : wrappedFinal;
+    DensityNodePtr baseFinal =
+        density_functions::marker(MarkerKind::CacheAllInCell, finalExpr);
+    fullNoiseDensity_ = wrap(baseFinal);
+    finalCellCache_ = cellCaches_.empty() ? nullptr : cellCaches_.back().get();
+    // 记录 finalDensity 自身使用的 interpolator 数量；之后若有含水层/矿脉新增插值器才需在体素循环中更新
+    postDensityInterpStart_ = interpolators_.size();
+  }
   // 矿脉通道的 Interpolated 插值器只在 OreVeinifier 真正读取时推进；含水层/其它
   // postDensity 插值器仍逐体素 eager 更新。
   eagerPostInterpEnd_ = interpolators_.size();
@@ -439,6 +729,17 @@ void NoiseChunk::ensureTerrainInitialized(RandomState &randomState,
     DensityNodePtr wrappedVeinToggle = wrap(router.veinToggle);
     DensityNodePtr wrappedVeinRidged = wrap(router.veinRidged);
     DensityNodePtr wrappedVeinGap = wrap(router.veinGap);
+    veinToggleInterp_ = nullptr;
+    if (wrappedVeinToggle &&
+        wrappedVeinToggle->kind == DensityNodeKind::Custom &&
+        wrappedVeinToggle->custom) {
+      for (const auto &interp : interpolators_) {
+        if (wrappedVeinToggle->custom.get() == interp.get()) {
+          veinToggleInterp_ = interp.get();
+          break;
+        }
+      }
+    }
     oreVeinifier_ = createOreVeinifier(
         wrappedVeinToggle, wrappedVeinRidged, wrappedVeinGap,
         randomState.oreRandom());
@@ -622,8 +923,24 @@ ClimateSampler NoiseChunk::cachedClimateSampler(
 }
 
 int NoiseChunk::preliminarySurfaceLevel(int sampleX, int sampleZ) {
-  const int quantizedX = (sampleX >> 2) << 2;
-  const int quantizedZ = (sampleZ >> 2) << 2;
+  const int quartX = sampleX >> 2;
+  const int quartZ = sampleZ >> 2;
+  if (randomState_ && randomState_->isPreliminarySurfacePure()) {
+    int cached = 0;
+    if (randomState_->tryGetPreliminarySurface(quartX, quartZ, cached))
+      return cached;
+    const int quantizedX = quartX << 2;
+    const int quantizedZ = quartZ << 2;
+    const int val = static_cast<int>(std::floor(
+        preliminarySurfaceLevel_
+            ? preliminarySurfaceLevel_->compute(
+                  DensityFunctionContext{quantizedX, 0, quantizedZ, nullptr})
+            : 0.0));
+    randomState_->putPreliminarySurface(quartX, quartZ, val);
+    return val;
+  }
+  const int quantizedX = quartX << 2;
+  const int quantizedZ = quartZ << 2;
   const std::int64_t key = packColumn(quantizedX, quantizedZ);
   const auto &pred = preliminarySurfaceLevelCache_.find(key);
   if (pred != preliminarySurfaceLevelCache_.end()) {
@@ -690,12 +1007,70 @@ void NoiseChunk::fillSlice(bool slice0, int cellX) {
   cellStartBlockX_ = cellX * cellWidth_;
   inCellX_ = 0;
   const std::size_t sliceLen = static_cast<std::size_t>(cellCountY_ + 1);
+  const std::size_t nInterp = interpolators_.size();
+  const bool canShareCorners =
+      !isColumn_ && randomState_ &&
+      randomState_->areInterpolatedSubtreesPure() && nInterp > 0 &&
+      cellWidth_ * cellCountXZ_ == 16;
+  const bool sharedX = canShareCorners && ((cellX % cellCountXZ_) == 0);
+  const std::size_t packedLen = nInterp * sliceLen;
+  double packStack[512];
+  std::vector<double> packHeap;
+  double *packBuf = packStack;
+  if (canShareCorners && packedLen > 512) {
+    packHeap.resize(packedLen);
+    packBuf = packHeap.data();
+  }
+
   for (int cellZIndex = 0; cellZIndex <= cellCountXZ_; ++cellZIndex) {
     const int cellZ = firstCellZ_ + cellZIndex;
     cellStartBlockZ_ = cellZ * cellWidth_;
     inCellZ_ = 0;
+    const bool sharedZ = canShareCorners && ((cellZ % cellCountXZ_) == 0);
+    const std::uint8_t users =
+        canShareCorners
+            ? static_cast<std::uint8_t>((sharedX ? 2u : 1u) *
+                                        (sharedZ ? 2u : 1u))
+            : static_cast<std::uint8_t>(1u);
+    if (users > 1) {
+      const RandomState::CornerColumnKey key{
+          .cellX = static_cast<std::int32_t>(cellX),
+          .cellZ = static_cast<std::int32_t>(cellZ),
+          .cellNoiseMinY = static_cast<std::int16_t>(cellNoiseMinY_),
+          .cellCountY = static_cast<std::uint16_t>(cellCountY_),
+          .cellWidth = static_cast<std::uint16_t>(cellWidth_),
+          .cellHeight = static_cast<std::uint16_t>(cellHeight_),
+          .interpCount = static_cast<std::uint16_t>(nInterp),
+      };
+      if (randomState_->tryConsumeCornerColumn(key, {packBuf, packedLen})) {
+        for (std::size_t k = 0; k < nInterp; ++k) {
+          const auto &interp = interpolators_[k];
+          interp->ensureSlicesAllocated();
+          double *dst =
+              (slice0 ? interp->slice0 : interp->slice1).data() +
+              static_cast<std::size_t>(cellZIndex) * interp->strideY;
+          std::copy_n(packBuf + k * sliceLen, sliceLen, dst);
+        }
+        continue;
+      }
+      ++arrayInterpolationCounter_;
+      for (std::size_t k = 0; k < nInterp; ++k) {
+        const auto &interp = interpolators_[k];
+        interp->ensureSlicesAllocated();
+        double *dst =
+            (slice0 ? interp->slice0 : interp->slice1).data() +
+            static_cast<std::size_t>(cellZIndex) * interp->strideY;
+        interp->noiseFiller->fillArray(dst, sliceLen,
+                                       sliceFillingContextProvider_);
+        std::copy_n(dst, sliceLen, packBuf + k * sliceLen);
+      }
+      randomState_->produceCornerColumn(key, users, {packBuf, packedLen});
+      continue;
+    }
+
     ++arrayInterpolationCounter_;
     for (const auto &interp : interpolators_) {
+      interp->ensureSlicesAllocated();
       double *dst =
           (slice0 ? interp->slice0 : interp->slice1).data() +
           static_cast<std::size_t>(cellZIndex) * interp->strideY;
@@ -725,6 +1100,25 @@ void NoiseChunk::selectCellYZ(int cellYIndex, int cellZIndex) {
   fillingCell_ = true;
   cellStartBlockY_ = (cellYIndex + cellNoiseMinY_) * cellHeight_;
   cellStartBlockZ_ = (firstCellZ_ + cellZIndex) * cellWidth_;
+  if (!oreVeinifier_) {
+    cellHasOreVein_ = false;
+  } else {
+    const int topY = cellStartBlockY_ + cellHeight_ - 1;
+    if (topY < -60 || cellStartBlockY_ > 50 ||
+        (cellStartBlockY_ > -8 && topY < 0)) {
+      cellHasOreVein_ = false;
+    } else if (veinToggleInterp_ != nullptr) {
+      double lo = 0.0, hi = 0.0;
+      if (veinToggleInterp_->cellValueBounds(lo, hi) && lo > -0.399999 &&
+          hi < 0.399999) {
+        cellHasOreVein_ = false;
+      } else {
+        cellHasOreVein_ = true;
+      }
+    } else {
+      cellHasOreVein_ = true;
+    }
+  }
   ++arrayInterpolationCounter_;
 
   for (const auto &cellCache : cellCaches_) {
@@ -772,6 +1166,32 @@ std::span<const double> NoiseChunk::directFinalCellValues() const noexcept {
   return finalCellCache_->values;
 }
 
+bool NoiseChunk::isCellProvedAir(int cellYIndex, int cellZIndex,
+                                 int basePosY) const noexcept {
+  if (!hasNonPositiveProof_ || !aquifer_)
+    return false;
+  if (basePosY <= aquifer_->skipSamplingAboveY())
+    return false;
+  if (!aquifer_->isGlobalAirAtOrAbove(basePosY))
+    return false;
+  if (hasActiveBeardifier_ && beardifier_ && beardifier_->custom) {
+    const int minX = cellStartBlockX_;
+    const int minZ = (firstCellZ_ + cellZIndex) * cellWidth_;
+    if (beardifier_->custom->intersectsBox(
+            minX, basePosY, minZ, minX + cellWidth_ - 1,
+            basePosY + cellHeight_ - 1, minZ + cellWidth_ - 1)) {
+      return false;
+    }
+  }
+  for (std::size_t idx : provingInterpIndices_) {
+    if (!interpolators_[idx]->allEightCornersNonPositive(cellYIndex,
+                                                         cellZIndex)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void NoiseChunk::prepareVeinInterpolatorsFor(int x, int y, int z) {
   if (veinInterpStart_ >= veinInterpEnd_)
     return;
@@ -796,12 +1216,14 @@ void NoiseChunk::prepareVeinInterpolatorsFor(int x, int y, int z) {
 
 std::optional<BlockState> NoiseChunk::computeSubstanceFast(int x, int y, int z,
                                                            double density) {
-  prepareVeinInterpolatorsFor(x, y, z);
   const DensityFunctionContext ctx{x, y, z, this};
   if (auto state = aquifer_->computeSubstance(ctx, density); state.has_value()) {
     return state;
   }
-  return oreVeinifier_ ? oreVeinifier_(ctx) : std::nullopt;
+  if (!cellHasOreVein_)
+    return std::nullopt;
+  prepareVeinInterpolatorsFor(x, y, z);
+  return oreVeinifier_(ctx);
 }
 
 std::optional<BlockState> NoiseChunk::getInterpolatedState() {
@@ -816,6 +1238,320 @@ std::optional<BlockState> NoiseChunk::getInterpolatedState() {
 
 double NoiseChunk::getInterpolatedDensity() {
   return fullNoiseDensity_ ? fullNoiseDensity_->compute(currentContext()) : 0.0;
+}
+
+int NoiseChunk::evaluateColumnHeight(int blockX, int blockZ, HeightmapType type,
+                                     const BlockState &defaultBlock) {
+  if (cellCountY_ <= 0)
+    return minY_;
+  const int startX = firstCellX_ * cellWidth_;
+  const int startZ = firstCellZ_ * cellWidth_;
+  const double fx =
+      static_cast<double>(blockX - startX) / static_cast<double>(cellWidth_);
+  const double fz =
+      static_cast<double>(blockZ - startZ) / static_cast<double>(cellWidth_);
+  const int relX = blockX - startX;
+  const int relZ = blockZ - startZ;
+
+  const std::size_t nInterp = interpolators_.size();
+  std::array<double, 64> topStack{};
+  std::array<double, 64> botStack{};
+  std::array<double, 16> y00Stack{}, y01Stack{}, y10Stack{}, y11Stack{};
+  std::vector<double> topHeap, botHeap, y00Heap, y01Heap, y10Heap, y11Heap;
+  double *topPtr = topStack.data();
+  double *botPtr = botStack.data();
+  double *y00Ptr = y00Stack.data();
+  double *y01Ptr = y01Stack.data();
+  double *y10Ptr = y10Stack.data();
+  double *y11Ptr = y11Stack.data();
+  if (nInterp > 16) {
+    topHeap.resize(nInterp * 4);
+    botHeap.resize(nInterp * 4);
+    y00Heap.resize(nInterp);
+    y01Heap.resize(nInterp);
+    y10Heap.resize(nInterp);
+    y11Heap.resize(nInterp);
+    topPtr = topHeap.data();
+    botPtr = botHeap.data();
+    y00Ptr = y00Heap.data();
+    y01Ptr = y01Heap.data();
+    y10Ptr = y10Heap.data();
+    y11Ptr = y11Heap.data();
+  }
+
+  interpolating_ = true;
+  fillingCell_ = false;
+  interpolationCounter_ = 0;
+
+  const int cornerX[4] = {startX, startX + cellWidth_, startX,
+                          startX + cellWidth_};
+  const int cornerZ[4] = {startZ, startZ, startZ + cellWidth_,
+                          startZ + cellWidth_};
+
+  if (hasNonPositiveProof_ && !hasActiveBeardifier_ && aquifer_ &&
+      cellCountY_ + 1 <= 65 && provingInterpIndices_.size() <= 4) {
+    class ColumnStripProvider final : public DensityContextProvider {
+    public:
+      ColumnStripProvider(NoiseChunk &owner, int bx, int bz, int stripLo,
+                          int baseY, int stepY) noexcept
+          : owner_(owner), bx_(bx), bz_(bz), stripLo_(stripLo), baseY_(baseY),
+            stepY_(stepY) {}
+      DensityFunctionContext forIndex(int index) override {
+        owner_.cellStartBlockY_ = baseY_ + index * stepY_;
+        ++owner_.interpolationCounter_;
+        owner_.inCellY_ = 0;
+        owner_.arrayIndex_ = static_cast<std::size_t>(stripLo_ + index);
+        return owner_.currentContext();
+      }
+      void fillAllDirectly(double *output, std::size_t count,
+                           const DensityNode &node) override {
+        for (std::size_t i = 0; i < count; ++i)
+          output[i] = node.compute(forIndex(static_cast<int>(i)));
+      }
+      bool sliceColumnParams(int &blockX, int &blockZ, int &baseY,
+                             int &stepY) const noexcept override {
+        blockX = bx_;
+        blockZ = bz_;
+        baseY = baseY_;
+        stepY = stepY_;
+        return true;
+      }
+      std::size_t sliceOffset() const noexcept override {
+        return static_cast<std::size_t>(stripLo_);
+      }
+
+    private:
+      NoiseChunk &owner_;
+      int bx_ = 0;
+      int bz_ = 0;
+      int stripLo_ = 0;
+      int baseY_ = 0;
+      int stepY_ = 0;
+    };
+
+    const std::size_t nProving = provingInterpIndices_.size();
+    bool isProving[64]{};
+    for (std::size_t p = 0; p < nProving; ++p) {
+      if (provingInterpIndices_[p] < 64)
+        isProving[provingInterpIndices_[p]] = true;
+    }
+    const bool hasOtherInterps = (nInterp > nProving);
+    double provingBuf[4][4][65];
+    int loadedMinPlane = cellCountY_ + 1;
+    int otherTopPlane = -1;
+    int otherBotPlane = -1;
+
+    auto ensureProvingLoaded = [&](int neededPlane) {
+      if (neededPlane >= loadedMinPlane)
+        return;
+      const int stripHi = loadedMinPlane;
+      const int stripLo = std::max(0, std::min(neededPlane, stripHi - 8));
+      const std::size_t stripLen = static_cast<std::size_t>(stripHi - stripLo);
+      const int stripBaseY = (stripLo + cellNoiseMinY_) * cellHeight_;
+      for (int c = 0; c < 4; ++c) {
+        cellStartBlockX_ = cornerX[c];
+        cellStartBlockZ_ = cornerZ[c];
+        inCellX_ = 0;
+        inCellZ_ = 0;
+        ++arrayInterpolationCounter_;
+        ColumnStripProvider strip(*this, cornerX[c], cornerZ[c], stripLo,
+                                  stripBaseY, cellHeight_);
+        for (std::size_t p = 0; p < nProving; ++p) {
+          interpolators_[provingInterpIndices_[p]]->noiseFiller->fillArray(
+              &provingBuf[p][c][stripLo], stripLen, strip);
+        }
+      }
+      ++arrayInterpolationCounter_;
+      loadedMinPlane = stripLo;
+    };
+
+    auto evalOtherPlane = [&](int cy, double *dst) {
+      if (!hasOtherInterps)
+        return;
+      const int blockY = (cy + cellNoiseMinY_) * cellHeight_;
+      for (int c = 0; c < 4; ++c) {
+        cellStartBlockX_ = cornerX[c];
+        cellStartBlockY_ = blockY;
+        cellStartBlockZ_ = cornerZ[c];
+        inCellX_ = 0;
+        inCellY_ = 0;
+        inCellZ_ = 0;
+        ++interpolationCounter_;
+        const DensityFunctionContext ctx = currentContext();
+        for (std::size_t k = 0; k < nInterp; ++k) {
+          if (k < 64 && isProving[k])
+            continue;
+          dst[k * 4 + static_cast<std::size_t>(c)] =
+              interpolators_[k]->noiseFiller->compute(ctx);
+        }
+      }
+    };
+
+    const int skipAboveY = aquifer_->skipSamplingAboveY();
+    for (int cellYIndex = cellCountY_ - 1; cellYIndex >= 0; --cellYIndex) {
+      ensureProvingLoaded(cellYIndex);
+      bool allProvingNonPos = true;
+      for (std::size_t p = 0; p < nProving && allProvingNonPos; ++p) {
+        for (int c = 0; c < 4; ++c) {
+          const double v0 = provingBuf[p][c][cellYIndex];
+          const double v1 = provingBuf[p][c][cellYIndex + 1];
+          if (!(std::isfinite(v0) && v0 <= 0.0 && std::isfinite(v1) &&
+                v1 <= 0.0)) {
+            allProvingNonPos = false;
+            break;
+          }
+        }
+      }
+
+      const int basePosY = (cellYIndex + cellNoiseMinY_) * cellHeight_;
+      if (allProvingNonPos && basePosY > skipAboveY) {
+        if (aquifer_->isGlobalAirAtOrAbove(basePosY))
+          continue;
+        for (int yInCell = cellHeight_ - 1; yInCell >= 0; --yInCell) {
+          const int posY = basePosY + yInCell;
+          const BlockState state = aquifer_->globalFluidAt(posY);
+          if (heightmapMatches(type, state)) {
+            interpolating_ = false;
+            return posY + 1;
+          }
+        }
+        continue;
+      }
+
+      if (hasOtherInterps) {
+        if (otherTopPlane != cellYIndex + 1) {
+          if (otherBotPlane == cellYIndex + 1) {
+            std::swap(topPtr, botPtr);
+            std::swap(otherTopPlane, otherBotPlane);
+          } else {
+            evalOtherPlane(cellYIndex + 1, topPtr);
+            otherTopPlane = cellYIndex + 1;
+          }
+        }
+        if (otherBotPlane != cellYIndex) {
+          evalOtherPlane(cellYIndex, botPtr);
+          otherBotPlane = cellYIndex;
+        }
+      }
+
+      for (std::size_t p = 0; p < nProving; ++p) {
+        const std::size_t k = provingInterpIndices_[p];
+        for (int c = 0; c < 4; ++c) {
+          botPtr[k * 4 + static_cast<std::size_t>(c)] =
+              provingBuf[p][c][cellYIndex];
+          topPtr[k * 4 + static_cast<std::size_t>(c)] =
+              provingBuf[p][c][cellYIndex + 1];
+        }
+      }
+
+      for (std::size_t k = 0; k < nInterp; ++k) {
+        const double *b = botPtr + k * 4;
+        const double *t = topPtr + k * 4;
+        y00Ptr[k] = worldgen_math::lerp(fx, b[0], b[1]);
+        y01Ptr[k] = worldgen_math::lerp(fx, t[0], t[1]);
+        y10Ptr[k] = worldgen_math::lerp(fx, b[2], b[3]);
+        y11Ptr[k] = worldgen_math::lerp(fx, t[2], t[3]);
+      }
+
+      cellStartBlockX_ = startX;
+      cellStartBlockY_ = basePosY;
+      cellStartBlockZ_ = startZ;
+      inCellX_ = relX;
+      inCellZ_ = relZ;
+
+      for (int yInCell = cellHeight_ - 1; yInCell >= 0; --yInCell) {
+        const int posY = basePosY + yInCell;
+        const double fy =
+            static_cast<double>(yInCell) / static_cast<double>(cellHeight_);
+        inCellY_ = yInCell;
+        ++interpolationCounter_;
+        for (std::size_t k = 0; k < nInterp; ++k) {
+          const double z0 = worldgen_math::lerp(fy, y00Ptr[k], y01Ptr[k]);
+          const double z1 = worldgen_math::lerp(fy, y10Ptr[k], y11Ptr[k]);
+          interpolators_[k]->value = worldgen_math::lerp(fz, z0, z1);
+        }
+        const DensityFunctionContext ctx{blockX, posY, blockZ, this};
+        const double density = fullNoiseDensity_->compute(ctx);
+        const std::optional<BlockState> optState =
+            aquifer_->computeSubstance(ctx, density);
+        const BlockState &state = optState ? *optState : defaultBlock;
+        if (heightmapMatches(type, state)) {
+          interpolating_ = false;
+          return posY + 1;
+        }
+      }
+    }
+
+    interpolating_ = false;
+    return minY_;
+  }
+
+  auto evalPlane = [&](int cy, double *dst) {
+    if (nInterp == 0)
+      return;
+    const int blockY = (cy + cellNoiseMinY_) * cellHeight_;
+    for (int c = 0; c < 4; ++c) {
+      cellStartBlockX_ = cornerX[c];
+      cellStartBlockY_ = blockY;
+      cellStartBlockZ_ = cornerZ[c];
+      inCellX_ = 0;
+      inCellY_ = 0;
+      inCellZ_ = 0;
+      ++interpolationCounter_;
+      const DensityFunctionContext ctx = currentContext();
+      for (std::size_t k = 0; k < nInterp; ++k) {
+        dst[k * 4 + static_cast<std::size_t>(c)] =
+            interpolators_[k]->noiseFiller->compute(ctx);
+      }
+    }
+  };
+
+  evalPlane(cellCountY_, topPtr);
+
+  for (int cellYIndex = cellCountY_ - 1; cellYIndex >= 0; --cellYIndex) {
+    evalPlane(cellYIndex, botPtr);
+
+    for (std::size_t k = 0; k < nInterp; ++k) {
+      const double *b = botPtr + k * 4;
+      const double *t = topPtr + k * 4;
+      y00Ptr[k] = worldgen_math::lerp(fx, b[0], b[1]);
+      y01Ptr[k] = worldgen_math::lerp(fx, t[0], t[1]);
+      y10Ptr[k] = worldgen_math::lerp(fx, b[2], b[3]);
+      y11Ptr[k] = worldgen_math::lerp(fx, t[2], t[3]);
+    }
+
+    cellStartBlockX_ = startX;
+    cellStartBlockY_ = (cellYIndex + cellNoiseMinY_) * cellHeight_;
+    cellStartBlockZ_ = startZ;
+    inCellX_ = relX;
+    inCellZ_ = relZ;
+
+    for (int yInCell = cellHeight_ - 1; yInCell >= 0; --yInCell) {
+      const int posY = cellStartBlockY_ + yInCell;
+      const double fy =
+          static_cast<double>(yInCell) / static_cast<double>(cellHeight_);
+      inCellY_ = yInCell;
+      ++interpolationCounter_;
+      for (std::size_t k = 0; k < nInterp; ++k) {
+        const double z0 = worldgen_math::lerp(fy, y00Ptr[k], y01Ptr[k]);
+        const double z1 = worldgen_math::lerp(fy, y10Ptr[k], y11Ptr[k]);
+        interpolators_[k]->value = worldgen_math::lerp(fz, z0, z1);
+      }
+      const DensityFunctionContext ctx{blockX, posY, blockZ, this};
+      const double density = fullNoiseDensity_->compute(ctx);
+      const std::optional<BlockState> optState =
+          aquifer_->computeSubstance(ctx, density);
+      const BlockState &state = optState ? *optState : defaultBlock;
+      if (heightmapMatches(type, state)) {
+        interpolating_ = false;
+        return posY + 1;
+      }
+    }
+    std::swap(topPtr, botPtr);
+  }
+
+  interpolating_ = false;
+  return minY_;
 }
 
 } // namespace tuff::worldgen

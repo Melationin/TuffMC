@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace tuff::worldgen {
 namespace {
@@ -90,32 +92,413 @@ std::array<BlockState, 192> generateClayBands(RandomSource &rng) {
   return bands;
 }
 
-bool isStoneBlock(const BlockState &state) {
-  return !state.isAir() && fluidStateOf(state).isEmpty();
-}
-
 struct CondCacheEntry {
   std::int64_t lastUpdate = std::numeric_limits<std::int64_t>::min();
   bool result = false;
 };
 
+inline constexpr std::uint32_t kNoSurfaceBlock = 0xFFFFFFFFu;
+
 struct PreparedCondNode {
   const SurfaceConditionNode *src = nullptr;
   std::shared_ptr<const NormalNoise> noise;
   PositionalRandomFactory randomFactory;
+  double minThreshold = 0.0;
+  double maxThreshold = 0.0;
   int resolvedTrueBelow = 0;
   int resolvedFalseAbove = 0;
   int resolvedAnchorY = 0;
+  int surfaceDepthMultiplier = 0;
+  int offset = 0;
+  int secondaryDepthRange = 0;
   int innerNotIdx = -1;
+  int biomeBit = -1;
+  SurfaceConditionKind kind = SurfaceConditionKind::Hole;
+  bool addStoneDepth = false;
+  bool addSurfaceDepth = false;
+  bool ceiling = false;
   std::vector<std::uint64_t> biomeMask;
 };
 
 struct PreparedRuleNode {
-  const SurfaceRuleNode *src = nullptr;
+  SurfaceRuleKind kind = SurfaceRuleKind::Block;
+  BlockState::Id blockId = 0;
   int condIdx = -1;
   int thenRuleIdx = -1;
   std::uint32_t seqStart = 0;
   std::uint32_t seqCount = 0;
+};
+
+struct PartialSurfaceOutcome {
+  enum class Kind : std::uint8_t {
+    Keep = 0,
+    Place = 1,
+    Evaluate = 2,
+  };
+  Kind kind = Kind::Evaluate;
+  BlockState::Id blockId = 0;
+};
+
+enum class TriBool : std::uint8_t {
+  False = 0,
+  True = 1,
+  Unknown = 2,
+};
+
+struct SurfaceBiomeClasses {
+  static constexpr std::uint16_t kInvalidClass = 0xFFFFu;
+  std::vector<std::uint16_t> classOfBiome;
+  std::vector<PartialSurfaceOutcome> belowPreliminary;
+  std::vector<PreparedRuleNode> specRuleNodes;
+  std::vector<int> specSeqChildren;
+  std::vector<int> specRootAbove;
+  std::vector<int> specRootBelow;
+  std::vector<std::uint8_t> specUsesCeilingAbove;
+  std::vector<std::uint8_t> specUsesCeilingBelow;
+  int minY = 0;
+  int height = 0;
+  bool hasBelowPreliminary = false;
+  bool hasSpecialized = false;
+
+  std::uint16_t classFor(std::uint16_t biomeId) const noexcept {
+    return biomeId < classOfBiome.size() ? classOfBiome[biomeId] : kInvalidClass;
+  }
+
+  PartialSurfaceOutcome belowPreliminaryOutcome(std::uint16_t classId,
+                                                int blockY) const noexcept {
+    if (!hasBelowPreliminary || classId == kInvalidClass)
+      return PartialSurfaceOutcome{PartialSurfaceOutcome::Kind::Evaluate, 0};
+    const int relY = blockY - minY;
+    if (static_cast<unsigned>(relY) >= static_cast<unsigned>(height))
+      return PartialSurfaceOutcome{PartialSurfaceOutcome::Kind::Evaluate, 0};
+    const std::size_t idx =
+        static_cast<std::size_t>(classId) * static_cast<std::size_t>(height) +
+        static_cast<std::size_t>(relY);
+    return idx < belowPreliminary.size()
+               ? belowPreliminary[idx]
+               : PartialSurfaceOutcome{PartialSurfaceOutcome::Kind::Evaluate, 0};
+  }
+};
+
+inline std::int64_t lcgNextBiome(std::int64_t rval, std::int64_t c) noexcept {
+  std::uint64_t u = static_cast<std::uint64_t>(rval);
+  u *= u * 6364136223846793005ULL + 1442695040888963407ULL;
+  return static_cast<std::int64_t>(u + static_cast<std::uint64_t>(c));
+}
+
+inline double biomeFiddleVal(std::int64_t rval) noexcept {
+  const std::uint64_t shifted = static_cast<std::uint64_t>(rval >> 24);
+  const double uniform = static_cast<double>(shifted & 1023ULL) / 1024.0;
+  return (uniform - 0.5) * 0.9;
+}
+
+class SurfaceQuartBiomes {
+public:
+  static constexpr std::uint16_t kUnread = 0xFFFEu;
+  static constexpr int kRingSide = 6;
+  static constexpr int kGroupSide = 5;
+
+  struct UniformGroup {
+    std::uint8_t state = 0; // 0: unchecked, 1: non-uniform, 2: uniform
+    std::uint16_t biomeId = WorldgenRegistries::kInvalidBiomeId;
+    std::uint16_t classId = SurfaceBiomeClasses::kInvalidClass;
+  };
+
+  bool init(const ProtoChunk &chunk, const WorldgenRegistries &registries,
+            const BiomeManager::NoiseBiomeReader &neighborReader,
+            const SurfaceBiomeClasses *classes) {
+    registries_ = &registries;
+    neighborReader_ = &neighborReader;
+    classes_ = classes;
+    chunkQuartX_ = chunk.pos().x << 2;
+    chunkQuartZ_ = chunk.pos().z << 2;
+    minQuartY_ = chunk.minY() >> 2;
+    totalQuartsY_ = chunk.sectionCount() * 4;
+    ringMinQy_ = minQuartY_ - 1;
+    ringQuartsY_ = totalQuartsY_ + 2;
+
+    if (registries.biomeCount() == 0 || totalQuartsY_ <= 0)
+      return false;
+
+    const std::uint16_t defaultBiomeId =
+        registries.findBiomeId(chunk.defaultBiome());
+    if (defaultBiomeId == WorldgenRegistries::kInvalidBiomeId)
+      return false;
+
+    interior_.resize(static_cast<std::size_t>(totalQuartsY_) * 16u);
+    const int secCount = chunk.sectionCount();
+    std::array<std::uint16_t, 64> palIds{};
+    for (int s = 0; s < secCount; ++s) {
+      const SectionBiomes *sb =
+          chunk.biomeSections[static_cast<std::size_t>(s)].get();
+      const std::size_t base = static_cast<std::size_t>(s) * 64u;
+      if (!sb || sb->palette.empty()) {
+        std::fill_n(interior_.data() + base, 64u, defaultBiomeId);
+      } else if (sb->palette.size() == 1) {
+        const std::uint16_t bid = registries.findBiomeId(sb->palette[0]);
+        if (bid == WorldgenRegistries::kInvalidBiomeId)
+          return false;
+        std::fill_n(interior_.data() + base, 64u, bid);
+      } else {
+        const std::size_t palSz = sb->palette.size();
+        for (std::size_t p = 0; p < palSz; ++p) {
+          const std::uint16_t bid = registries.findBiomeId(sb->palette[p]);
+          if (bid == WorldgenRegistries::kInvalidBiomeId)
+            return false;
+          palIds[p] = bid;
+        }
+        for (std::size_t cell = 0; cell < 64u; ++cell) {
+          const std::uint8_t idx = sb->indices[cell];
+          interior_[base + cell] = idx < palSz ? palIds[idx] : palIds[0];
+        }
+      }
+    }
+
+    ring_.assign(
+        static_cast<std::size_t>(ringQuartsY_ * kRingSide * kRingSide), kUnread);
+    if (classes_ && !classes_->classOfBiome.empty()) {
+      uniformGroups_.assign(
+          static_cast<std::size_t>((totalQuartsY_ + 1) * kGroupSide * kGroupSide),
+          UniformGroup{});
+    }
+    return true;
+  }
+
+  std::uint16_t biomeAt(int qx, int qy, int qz) {
+    const int localQx = qx - chunkQuartX_;
+    const int localQz = qz - chunkQuartZ_;
+    if (static_cast<unsigned>(localQx) < 4u &&
+        static_cast<unsigned>(localQz) < 4u) {
+      const int relQy = std::clamp(qy - minQuartY_, 0, totalQuartsY_ - 1);
+      const std::size_t secIdx = static_cast<std::size_t>(relQy >> 2);
+      const std::size_t localQy = static_cast<std::size_t>(relQy & 3);
+      return interior_[secIdx * 64u + (localQy << 4) +
+                       (static_cast<std::size_t>(localQz) << 2) +
+                       static_cast<std::size_t>(localQx)];
+    }
+    const int rx = localQx + 1;
+    const int rz = localQz + 1;
+    const int ry = qy - ringMinQy_;
+    if (static_cast<unsigned>(rx) < static_cast<unsigned>(kRingSide) &&
+        static_cast<unsigned>(rz) < static_cast<unsigned>(kRingSide) &&
+        static_cast<unsigned>(ry) < static_cast<unsigned>(ringQuartsY_)) {
+      std::uint16_t &slot = ring_[static_cast<std::size_t>(
+          (ry * kRingSide + rz) * kRingSide + rx)];
+      if (slot == kUnread) {
+        slot = registries_->findBiomeId((*neighborReader_)(qx, qy, qz));
+      }
+      return slot;
+    }
+    return registries_->findBiomeId((*neighborReader_)(qx, qy, qz));
+  }
+
+  bool uniformGroup(int parentX, int parentY, int parentZ,
+                    std::uint16_t &outBiomeId, std::uint16_t &outClassId) {
+    if (!classes_ || uniformGroups_.empty())
+      return false;
+    const int gx = parentX - (chunkQuartX_ - 1);
+    const int gz = parentZ - (chunkQuartZ_ - 1);
+    const int gy = parentY - (minQuartY_ - 1);
+    if (static_cast<unsigned>(gx) >= static_cast<unsigned>(kGroupSide) ||
+        static_cast<unsigned>(gz) >= static_cast<unsigned>(kGroupSide) ||
+        static_cast<unsigned>(gy) >=
+            static_cast<unsigned>(totalQuartsY_ + 1)) {
+      return classifyGroup(parentX, parentY, parentZ, outBiomeId, outClassId);
+    }
+    UniformGroup &g = uniformGroups_[static_cast<std::size_t>(
+        (gy * kGroupSide + gz) * kGroupSide + gx)];
+    if (g.state == 0) {
+      std::uint16_t bid = WorldgenRegistries::kInvalidBiomeId;
+      std::uint16_t cid = SurfaceBiomeClasses::kInvalidClass;
+      if (classifyGroup(parentX, parentY, parentZ, bid, cid)) {
+        g.state = 2;
+        g.biomeId = bid;
+        g.classId = cid;
+      } else {
+        g.state = 1;
+      }
+    }
+    if (g.state == 2) {
+      outBiomeId = g.biomeId;
+      outClassId = g.classId;
+      return true;
+    }
+    return false;
+  }
+
+  const SurfaceBiomeClasses *classes() const noexcept { return classes_; }
+
+private:
+  bool classifyGroup(int parentX, int parentY, int parentZ,
+                     std::uint16_t &outBiomeId, std::uint16_t &outClassId) {
+    const std::uint16_t id0 = biomeAt(parentX, parentY, parentZ);
+    const std::uint16_t c0 = classes_->classFor(id0);
+    if (c0 == SurfaceBiomeClasses::kInvalidClass)
+      return false;
+    for (int i = 1; i < 8; ++i) {
+      const std::uint16_t id =
+          biomeAt(parentX + ((i & 4) != 0 ? 1 : 0),
+                  parentY + ((i & 2) != 0 ? 1 : 0),
+                  parentZ + ((i & 1) != 0 ? 1 : 0));
+      if (classes_->classFor(id) != c0)
+        return false;
+    }
+    outBiomeId = id0;
+    outClassId = c0;
+    return true;
+  }
+
+  const WorldgenRegistries *registries_ = nullptr;
+  const BiomeManager::NoiseBiomeReader *neighborReader_ = nullptr;
+  const SurfaceBiomeClasses *classes_ = nullptr;
+  int chunkQuartX_ = 0;
+  int chunkQuartZ_ = 0;
+  int minQuartY_ = 0;
+  int totalQuartsY_ = 0;
+  int ringMinQy_ = 0;
+  int ringQuartsY_ = 0;
+  std::vector<std::uint16_t> interior_;
+  std::vector<std::uint16_t> ring_;
+  std::vector<UniformGroup> uniformGroups_;
+};
+
+class FuzzedBiomeColumn {
+public:
+  struct Candidate {
+    double yFiddle = 0.0;
+    double xDistSq = 0.0;
+    double zDistSq = 0.0;
+  };
+
+  FuzzedBiomeColumn(SurfaceQuartBiomes &quarts, std::int64_t biomeZoomSeed,
+                    int blockX, int blockZ) noexcept
+      : quarts_(quarts), seed_(biomeZoomSeed) {
+    const int absX = blockX - 2;
+    const int absZ = blockZ - 2;
+    parentX_ = absX >> 2;
+    parentZ_ = absZ >> 2;
+    fractX_ = static_cast<double>(absX & 3) / 4.0;
+    fractZ_ = static_cast<double>(absZ & 3) / 4.0;
+    rvalAfterCx_[0] = lcgNextBiome(seed_, parentX_);
+    rvalAfterCx_[1] = lcgNextBiome(seed_, parentX_ + 1);
+  }
+
+  std::uint16_t get(int blockY) {
+    const int absY = blockY - 2;
+    const int parentY = absY >> 2;
+    const double fractY = static_cast<double>(absY & 3) / 4.0;
+    if (parentY != cachedParentY_) {
+      recomputeCandidates(parentY);
+    }
+    int minI = 0;
+    double minDist = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < 8; ++i) {
+      const double dy = (i & 2) == 0 ? fractY : fractY - 1.0;
+      const Candidate &c = candidates_[static_cast<std::size_t>(i)];
+      const double d = dy + c.yFiddle;
+      const double dist = c.zDistSq + d * d + c.xDistSq;
+      if (minDist > dist) {
+        minI = i;
+        minDist = dist;
+      }
+    }
+    return quarts_.biomeAt(parentX_ + ((minI & 4) != 0 ? 1 : 0),
+                           parentY + ((minI & 2) != 0 ? 1 : 0),
+                           parentZ_ + ((minI & 1) != 0 ? 1 : 0));
+  }
+
+  std::uint16_t getForSurfaceRule(int blockY) {
+    if (ensureUniformClass(blockY))
+      return uniformBiomeId_;
+    return get(blockY);
+  }
+
+  std::uint16_t resolveClassForSurfaceRule(int blockY,
+                                           std::uint16_t &outBiomeId) {
+    if (ensureUniformClass(blockY)) {
+      outBiomeId = uniformBiomeId_;
+      return uniformClassId_;
+    }
+    const std::uint16_t bid = get(blockY);
+    outBiomeId = bid;
+    const SurfaceBiomeClasses *classes = quarts_.classes();
+    return classes ? classes->classFor(bid) : SurfaceBiomeClasses::kInvalidClass;
+  }
+
+  PartialSurfaceOutcome belowPreliminaryOutcome(int blockY) {
+    const SurfaceBiomeClasses *classes = quarts_.classes();
+    if (!classes || !classes->hasBelowPreliminary)
+      return PartialSurfaceOutcome{PartialSurfaceOutcome::Kind::Evaluate, 0};
+    if (!ensureUniformClass(blockY))
+      return PartialSurfaceOutcome{PartialSurfaceOutcome::Kind::Evaluate, 0};
+    return classes->belowPreliminaryOutcome(uniformClassId_, blockY);
+  }
+
+private:
+  bool ensureUniformClass(int blockY) {
+    const int parentY = (blockY - 2) >> 2;
+    if (parentY != classParentY_) {
+      classParentY_ = parentY;
+      hasUniform_ = quarts_.uniformGroup(parentX_, parentY, parentZ_,
+                                         uniformBiomeId_, uniformClassId_);
+    }
+    return hasUniform_;
+  }
+
+  void computeCyGroup(int cy, bool high) noexcept {
+    const int baseIdx = high ? 2 : 0;
+    for (int cxIdx = 0; cxIdx < 2; ++cxIdx) {
+      const int cx = parentX_ + cxIdx;
+      const double dx = cxIdx == 0 ? fractX_ : fractX_ - 1.0;
+      const std::int64_t rvalCy = lcgNextBiome(rvalAfterCx_[cxIdx], cy);
+      for (int czOff = 0; czOff < 2; ++czOff) {
+        const int cz = parentZ_ + czOff;
+        const double dz = czOff == 0 ? fractZ_ : fractZ_ - 1.0;
+        std::int64_t rval = lcgNextBiome(rvalCy, cz);
+        rval = lcgNextBiome(rval, cx);
+        rval = lcgNextBiome(rval, cy);
+        rval = lcgNextBiome(rval, cz);
+        const double fx = biomeFiddleVal(rval);
+        rval = lcgNextBiome(rval, seed_);
+        const double fy = biomeFiddleVal(rval);
+        rval = lcgNextBiome(rval, seed_);
+        const double fz = biomeFiddleVal(rval);
+        const double xTerm = dx + fx;
+        const double zTerm = dz + fz;
+        candidates_[static_cast<std::size_t>(cxIdx * 4 + baseIdx + czOff)] =
+            Candidate{fy, xTerm * xTerm, zTerm * zTerm};
+      }
+    }
+  }
+
+  void recomputeCandidates(int parentY) noexcept {
+    if (cachedParentY_ != std::numeric_limits<int>::min() &&
+        parentY == cachedParentY_ - 1) {
+      candidates_[2] = candidates_[0];
+      candidates_[3] = candidates_[1];
+      candidates_[6] = candidates_[4];
+      candidates_[7] = candidates_[5];
+      computeCyGroup(parentY, false);
+    } else {
+      computeCyGroup(parentY, false);
+      computeCyGroup(parentY + 1, true);
+    }
+    cachedParentY_ = parentY;
+  }
+
+  SurfaceQuartBiomes &quarts_;
+  std::int64_t seed_ = 0;
+  int parentX_ = 0;
+  int parentZ_ = 0;
+  double fractX_ = 0.0;
+  double fractZ_ = 0.0;
+  std::int64_t rvalAfterCx_[2]{};
+  int cachedParentY_ = std::numeric_limits<int>::min();
+  std::array<Candidate, 8> candidates_{};
+  int classParentY_ = std::numeric_limits<int>::min();
+  bool hasUniform_ = false;
+  std::uint16_t uniformBiomeId_ = WorldgenRegistries::kInvalidBiomeId;
+  std::uint16_t uniformClassId_ = SurfaceBiomeClasses::kInvalidClass;
 };
 
 struct RuleEvalContext {
@@ -128,6 +511,8 @@ struct RuleEvalContext {
   const WorldgenRegistries &registries;
   int genMinY = -64;
   int genDepth = 384;
+  FuzzedBiomeColumn *fuzzedCol = nullptr;
+  const std::array<int, 256> *surfaceHeights = nullptr;
 
   bool hasLastCellOrigin = false;
   std::int64_t lastCellOrigin = 0;
@@ -195,11 +580,32 @@ struct RuleEvalContext {
     (void)z;
   }
 
+  void updateYWithBiome(int above, int below, int waterH, int y,
+                        std::uint16_t biomeIdNum) noexcept {
+    ++lastUpdateY;
+    biomeCached = true;
+    cachedBiomeIdNum = biomeIdNum;
+    cachedBiomeId = {};
+    blockY = y;
+    waterHeight = waterH;
+    stoneDepthBelow = below;
+    stoneDepthAbove = above;
+  }
+
   static int floorDiv4(int v) noexcept { return v >= 0 ? (v >> 2) : ((v - 3) / 4); }
 
   void ensureBiomeResolved() {
     if (biomeCached)
       return;
+    if (fuzzedCol != nullptr) {
+      const std::uint16_t bid = fuzzedCol->getForSurfaceRule(blockY);
+      if (bid != WorldgenRegistries::kInvalidBiomeId) {
+        cachedBiomeIdNum = bid;
+        cachedBiomeId = registries.biomeName(bid);
+        biomeCached = true;
+        return;
+      }
+    }
     const int absX = blockX - 2;
     const int absY = blockY - 2;
     const int absZ = blockZ - 2;
@@ -275,6 +681,10 @@ struct RuleEvalContext {
 
   std::string_view currentBiomeId() {
     ensureBiomeResolved();
+    if (cachedBiomeId.empty() &&
+        cachedBiomeIdNum != WorldgenRegistries::kInvalidBiomeId) {
+      cachedBiomeId = registries.biomeName(cachedBiomeIdNum);
+    }
     return cachedBiomeId;
   }
 
@@ -320,21 +730,32 @@ struct RuleEvalContext {
   }
 };
 
-bool testPreparedCondition(const std::vector<PreparedCondNode> &conds,
-                           int condIdx, RuleEvalContext &ctx);
+bool testPreparedCondition(const PreparedCondNode *conds, int condIdx,
+                           RuleEvalContext &ctx);
 
 bool computePreparedXZ(const PreparedCondNode &c, RuleEvalContext &ctx) {
-  const SurfaceConditionNode &src = *c.src;
-  if (src.kind == SurfaceConditionKind::NoiseThreshold) {
+  if (c.kind == SurfaceConditionKind::NoiseThreshold) {
     const double v =
-        c.noise->getValue(static_cast<double>(ctx.blockX), 0.0,
-                          static_cast<double>(ctx.blockZ));
-    return v >= src.minThreshold && v <= src.maxThreshold;
+        c.noise->getValueXZ(static_cast<double>(ctx.blockX),
+                            static_cast<double>(ctx.blockZ));
+    return v >= c.minThreshold && v <= c.maxThreshold;
   }
   const int lx = ctx.blockX & 15;
   const int lz = ctx.blockZ & 15;
   const int zNorth = std::max(lz - 1, 0);
   const int zSouth = std::min(lz + 1, 15);
+  if (ctx.surfaceHeights != nullptr) [[likely]] {
+    const auto &sh = *ctx.surfaceHeights;
+    const int hNorth = sh[static_cast<std::size_t>((zNorth << 4) | lx)];
+    const int hSouth = sh[static_cast<std::size_t>((zSouth << 4) | lx)];
+    if (hSouth >= hNorth + 4)
+      return true;
+    const int xWest = std::max(lx - 1, 0);
+    const int xEast = std::min(lx + 1, 15);
+    const int hWest = sh[static_cast<std::size_t>((lz << 4) | xWest)];
+    const int hEast = sh[static_cast<std::size_t>((lz << 4) | xEast)];
+    return hWest >= hEast + 4;
+  }
   const int hNorth =
       ctx.chunk.getHeight(HeightmapType::WorldSurfaceWG, lx, zNorth);
   const int hSouth =
@@ -351,44 +772,22 @@ bool computePreparedXZ(const PreparedCondNode &c, RuleEvalContext &ctx) {
 }
 
 bool computePreparedY(const PreparedCondNode &c, RuleEvalContext &ctx) {
-  const SurfaceConditionNode &src = *c.src;
-  switch (src.kind) {
+  switch (c.kind) {
   case SurfaceConditionKind::Biome: {
     const std::uint16_t bid = ctx.currentBiomeNum();
     if (bid != WorldgenRegistries::kInvalidBiomeId)
       return WorldgenRegistries::biomeMatchesMask(bid, c.biomeMask);
     const std::string_view id = ctx.currentBiomeId();
-    return std::find(src.biomes.begin(), src.biomes.end(), id) !=
-           src.biomes.end();
+    return std::find(c.src->biomes.begin(), c.src->biomes.end(), id) !=
+           c.src->biomes.end();
   }
   case SurfaceConditionKind::VerticalGradient: {
     const int y = ctx.blockY;
-    if (y <= c.resolvedTrueBelow)
-      return true;
-    if (y >= c.resolvedFalseAbove)
-      return false;
     const double prob = mapDouble(
         static_cast<double>(y), static_cast<double>(c.resolvedTrueBelow),
         static_cast<double>(c.resolvedFalseAbove), 1.0, 0.0);
     AnyRandomSource rng = c.randomFactory.at(ctx.blockX, y, ctx.blockZ);
     return static_cast<double>(rng.nextFloat()) < prob;
-  }
-  case SurfaceConditionKind::YAbove: {
-    const int lhs =
-        ctx.blockY + (src.addStoneDepth ? ctx.stoneDepthAbove : 0);
-    const int rhs =
-        c.resolvedAnchorY + ctx.surfaceDepth * src.surfaceDepthMultiplier;
-    return lhs >= rhs;
-  }
-  case SurfaceConditionKind::Water: {
-    if (ctx.waterHeight == std::numeric_limits<int>::min())
-      return true;
-    const int lhs =
-        ctx.blockY + (src.addStoneDepth ? ctx.stoneDepthAbove : 0);
-    const int rhs =
-        ctx.waterHeight + src.offset +
-        ctx.surfaceDepth * src.surfaceDepthMultiplier;
-    return lhs >= rhs;
   }
   case SurfaceConditionKind::Temperature: {
     const std::uint16_t bid = ctx.currentBiomeNum();
@@ -402,39 +801,71 @@ bool computePreparedY(const PreparedCondNode &c, RuleEvalContext &ctx) {
                                   ctx.system.seaLevel());
   }
   case SurfaceConditionKind::StoneDepth: {
-    const int depth = src.ceiling ? ctx.stoneDepthBelow : ctx.stoneDepthAbove;
-    const int depthAdd = src.addSurfaceDepth ? ctx.surfaceDepth : 0;
-    const int secAdd =
-        src.secondaryDepthRange == 0
-            ? 0
-            : static_cast<int>(mapDouble(
-                  ctx.getSurfaceSecondary(), -1.0, 1.0, 0.0,
-                  static_cast<double>(src.secondaryDepthRange)));
-    return depth <= 1 + src.offset + depthAdd + secAdd;
+    const int depth = c.ceiling ? ctx.stoneDepthBelow : ctx.stoneDepthAbove;
+    const int depthAdd = c.addSurfaceDepth ? ctx.surfaceDepth : 0;
+    const int secAdd = static_cast<int>(mapDouble(
+        ctx.getSurfaceSecondary(), -1.0, 1.0, 0.0,
+        static_cast<double>(c.secondaryDepthRange)));
+    return depth <= 1 + c.offset + depthAdd + secAdd;
   }
   default:
     return false;
   }
 }
 
-bool testPreparedCondition(const std::vector<PreparedCondNode> &conds,
-                           int condIdx, RuleEvalContext &ctx) {
-  const PreparedCondNode &c = conds[static_cast<std::size_t>(condIdx)];
-  const SurfaceConditionNode &src = *c.src;
-  switch (src.kind) {
+bool testPreparedCondition(const PreparedCondNode *conds, int condIdx,
+                           RuleEvalContext &ctx) {
+  const PreparedCondNode &c = conds[condIdx];
+  switch (c.kind) {
   case SurfaceConditionKind::Hole:
     return ctx.surfaceDepth <= 0;
   case SurfaceConditionKind::AbovePreliminarySurface:
     return ctx.blockY >= ctx.getMinSurfaceLevel();
+  case SurfaceConditionKind::YAbove: {
+    const int lhs = ctx.blockY + (c.addStoneDepth ? ctx.stoneDepthAbove : 0);
+    const int rhs =
+        c.resolvedAnchorY + ctx.surfaceDepth * c.surfaceDepthMultiplier;
+    return lhs >= rhs;
+  }
+  case SurfaceConditionKind::Water: {
+    if (ctx.waterHeight == std::numeric_limits<int>::min())
+      return true;
+    const int lhs = ctx.blockY + (c.addStoneDepth ? ctx.stoneDepthAbove : 0);
+    const int rhs = ctx.waterHeight + c.offset +
+                    ctx.surfaceDepth * c.surfaceDepthMultiplier;
+    return lhs >= rhs;
+  }
+  case SurfaceConditionKind::StoneDepth: {
+    if (c.secondaryDepthRange == 0) {
+      const int depth = c.ceiling ? ctx.stoneDepthBelow : ctx.stoneDepthAbove;
+      const int depthAdd = c.addSurfaceDepth ? ctx.surfaceDepth : 0;
+      return depth <= 1 + c.offset + depthAdd;
+    }
+    CondCacheEntry &slot = ctx.condCache[static_cast<std::size_t>(condIdx)];
+    if (slot.lastUpdate == ctx.lastUpdateY)
+      return slot.result;
+    slot.lastUpdate = ctx.lastUpdateY;
+    slot.result = computePreparedY(c, ctx);
+    return slot.result;
+  }
+  case SurfaceConditionKind::VerticalGradient: {
+    const int y = ctx.blockY;
+    if (y <= c.resolvedTrueBelow)
+      return true;
+    if (y >= c.resolvedFalseAbove)
+      return false;
+    CondCacheEntry &slot = ctx.condCache[static_cast<std::size_t>(condIdx)];
+    if (slot.lastUpdate == ctx.lastUpdateY)
+      return slot.result;
+    slot.lastUpdate = ctx.lastUpdateY;
+    slot.result = computePreparedY(c, ctx);
+    return slot.result;
+  }
   case SurfaceConditionKind::Not:
     return c.innerNotIdx >= 0 ? !testPreparedCondition(conds, c.innerNotIdx, ctx)
                               : true;
   case SurfaceConditionKind::Biome:
-  case SurfaceConditionKind::VerticalGradient:
-  case SurfaceConditionKind::YAbove:
-  case SurfaceConditionKind::Water:
-  case SurfaceConditionKind::Temperature:
-  case SurfaceConditionKind::StoneDepth: {
+  case SurfaceConditionKind::Temperature: {
     CondCacheEntry &slot = ctx.condCache[static_cast<std::size_t>(condIdx)];
     if (slot.lastUpdate == ctx.lastUpdateY)
       return slot.result;
@@ -455,47 +886,37 @@ bool testPreparedCondition(const std::vector<PreparedCondNode> &conds,
   return false;
 }
 
-std::optional<BlockState>
-applyPreparedRule(const std::vector<PreparedRuleNode> &rules,
-                  const std::vector<PreparedCondNode> &conds,
-                  const std::vector<int> &seqChildren, int ruleIdx,
-                  RuleEvalContext &ctx, int x, int y, int z) {
-  const PreparedRuleNode &r = rules[static_cast<std::size_t>(ruleIdx)];
-  const SurfaceRuleNode &src = *r.src;
-  switch (src.kind) {
-  case SurfaceRuleKind::Bandlands:
-    return ctx.system.getBand(x, y, z);
-  case SurfaceRuleKind::Block:
-    return src.blockState;
-  case SurfaceRuleKind::Sequence: {
-    const std::uint32_t end = r.seqStart + r.seqCount;
-    for (std::uint32_t i = r.seqStart; i < end; ++i) {
-      if (auto res = applyPreparedRule(rules, conds, seqChildren,
-                                       seqChildren[i], ctx, x, y, z);
-          res.has_value()) {
-        return res;
+std::uint32_t applyPreparedRule(const PreparedRuleNode *rules,
+                                const PreparedCondNode *conds,
+                                const int *seqChildren, int ruleIdx,
+                                RuleEvalContext &ctx, int x, int y, int z) {
+  for (;;) {
+    const PreparedRuleNode &r = rules[ruleIdx];
+    switch (r.kind) {
+    case SurfaceRuleKind::Block:
+      return r.blockId;
+    case SurfaceRuleKind::Bandlands:
+      return ctx.system.getBand(x, y, z).id();
+    case SurfaceRuleKind::Condition:
+      if (r.condIdx >= 0 && !testPreparedCondition(conds, r.condIdx, ctx))
+        return kNoSurfaceBlock;
+      if (r.thenRuleIdx < 0)
+        return kNoSurfaceBlock;
+      ruleIdx = r.thenRuleIdx;
+      continue;
+    case SurfaceRuleKind::Sequence: {
+      const std::uint32_t end = r.seqStart + r.seqCount;
+      for (std::uint32_t i = r.seqStart; i < end; ++i) {
+        const std::uint32_t res = applyPreparedRule(
+            rules, conds, seqChildren, seqChildren[i], ctx, x, y, z);
+        if (res != kNoSurfaceBlock)
+          return res;
       }
+      return kNoSurfaceBlock;
     }
-    return std::nullopt;
+    }
+    return kNoSurfaceBlock;
   }
-  case SurfaceRuleKind::Condition:
-    if (r.condIdx >= 0 && !testPreparedCondition(conds, r.condIdx, ctx))
-      return std::nullopt;
-    return r.thenRuleIdx >= 0
-               ? applyPreparedRule(rules, conds, seqChildren, r.thenRuleIdx, ctx,
-                                   x, y, z)
-               : std::nullopt;
-  }
-  return std::nullopt;
-}
-
-void setSurfaceColumnBlock(ProtoChunk &chunk, int x, int y, int z,
-                           const BlockState &state) {
-  if (chunk.isOutsideBuildHeight(y))
-    return;
-  chunk.setBlockState(x, y, z, state, 3);
-  if (!fluidStateOf(state).isEmpty())
-    chunk.markPosForPostprocessing(x, y, z);
 }
 
 } // namespace
@@ -505,32 +926,55 @@ struct SurfaceSystem::PreparedProgram {
   std::vector<PreparedRuleNode> ruleNodes;
   std::vector<int> seqChildren;
   int rootRuleIdx = -1;
+  bool usesAbovePreliminary = false;
+  bool usesBiome = false;
+  std::vector<std::vector<std::uint64_t>> uniqueBiomeMasks;
+  SurfaceBiomeClasses biomeClasses;
+
+  int internBiomeMask(const std::vector<std::uint64_t> &mask) {
+    for (std::size_t i = 0; i < uniqueBiomeMasks.size(); ++i) {
+      if (uniqueBiomeMasks[i] == mask)
+        return static_cast<int>(i);
+    }
+    const int bit = static_cast<int>(uniqueBiomeMasks.size());
+    uniqueBiomeMasks.push_back(mask);
+    return bit;
+  }
 
   int compileCond(const SurfaceConditionNode &node, RandomState &rs,
                   const WorldgenRegistries &reg, int genMinY, int genDepth) {
     const int idx = static_cast<int>(condNodes.size());
     condNodes.emplace_back();
-    condNodes[static_cast<std::size_t>(idx)].src = &node;
+    PreparedCondNode &dst = condNodes[static_cast<std::size_t>(idx)];
+    dst.src = &node;
+    dst.kind = node.kind;
+    dst.minThreshold = node.minThreshold;
+    dst.maxThreshold = node.maxThreshold;
+    dst.surfaceDepthMultiplier = node.surfaceDepthMultiplier;
+    dst.offset = node.offset;
+    dst.secondaryDepthRange = node.secondaryDepthRange;
+    dst.addStoneDepth = node.addStoneDepth;
+    dst.addSurfaceDepth = node.addSurfaceDepth;
+    dst.ceiling = node.ceiling;
     switch (node.kind) {
     case SurfaceConditionKind::Biome:
-      reg.buildBiomeSelectorMask(
-          node.biomes, condNodes[static_cast<std::size_t>(idx)].biomeMask);
+      usesBiome = true;
+      reg.buildBiomeSelectorMask(node.biomes, dst.biomeMask);
+      dst.biomeBit = internBiomeMask(dst.biomeMask);
+      break;
+    case SurfaceConditionKind::AbovePreliminarySurface:
+      usesAbovePreliminary = true;
       break;
     case SurfaceConditionKind::NoiseThreshold:
-      condNodes[static_cast<std::size_t>(idx)].noise =
-          rs.getOrCreateNoise(node.noiseId);
+      dst.noise = rs.getOrCreateNoise(node.noiseId);
       break;
     case SurfaceConditionKind::VerticalGradient:
-      condNodes[static_cast<std::size_t>(idx)].resolvedTrueBelow =
-          node.trueAtAndBelow.resolveY(genMinY, genDepth);
-      condNodes[static_cast<std::size_t>(idx)].resolvedFalseAbove =
-          node.falseAtAndAbove.resolveY(genMinY, genDepth);
-      condNodes[static_cast<std::size_t>(idx)].randomFactory =
-          rs.getOrCreateRandomFactory(node.randomName);
+      dst.resolvedTrueBelow = node.trueAtAndBelow.resolveY(genMinY, genDepth);
+      dst.resolvedFalseAbove = node.falseAtAndAbove.resolveY(genMinY, genDepth);
+      dst.randomFactory = rs.getOrCreateRandomFactory(node.randomName);
       break;
     case SurfaceConditionKind::YAbove:
-      condNodes[static_cast<std::size_t>(idx)].resolvedAnchorY =
-          node.anchor.resolveY(genMinY, genDepth);
+      dst.resolvedAnchorY = node.anchor.resolveY(genMinY, genDepth);
       break;
     case SurfaceConditionKind::Not:
       if (node.target) {
@@ -548,7 +992,8 @@ struct SurfaceSystem::PreparedProgram {
                   const WorldgenRegistries &reg, int genMinY, int genDepth) {
     const int idx = static_cast<int>(ruleNodes.size());
     ruleNodes.emplace_back();
-    ruleNodes[static_cast<std::size_t>(idx)].src = &node;
+    ruleNodes[static_cast<std::size_t>(idx)].kind = node.kind;
+    ruleNodes[static_cast<std::size_t>(idx)].blockId = node.blockState.id();
     switch (node.kind) {
     case SurfaceRuleKind::Sequence: {
       std::vector<int> kids;
@@ -580,6 +1025,310 @@ struct SurfaceSystem::PreparedProgram {
       break;
     }
     return idx;
+  }
+
+  TriBool resolveCondStatic(int condIdx, std::uint64_t biomeSetMask,
+                            TriBool abovePrelim) const noexcept {
+    if (condIdx < 0)
+      return TriBool::True;
+    const PreparedCondNode &c = condNodes[static_cast<std::size_t>(condIdx)];
+    switch (c.kind) {
+    case SurfaceConditionKind::AbovePreliminarySurface:
+      return abovePrelim;
+    case SurfaceConditionKind::Biome:
+      if (c.biomeBit >= 0 && c.biomeBit < 64) {
+        return ((biomeSetMask >> static_cast<unsigned>(c.biomeBit)) & 1ULL) != 0
+                   ? TriBool::True
+                   : TriBool::False;
+      }
+      return TriBool::Unknown;
+    case SurfaceConditionKind::Not: {
+      if (c.innerNotIdx < 0)
+        return TriBool::True;
+      const TriBool inner =
+          resolveCondStatic(c.innerNotIdx, biomeSetMask, abovePrelim);
+      if (inner == TriBool::True)
+        return TriBool::False;
+      if (inner == TriBool::False)
+        return TriBool::True;
+      return TriBool::Unknown;
+    }
+    default:
+      return TriBool::Unknown;
+    }
+  }
+
+  bool condUsesCeiling(int condIdx) const noexcept {
+    if (condIdx < 0)
+      return false;
+    const PreparedCondNode &c = condNodes[static_cast<std::size_t>(condIdx)];
+    if (c.kind == SurfaceConditionKind::StoneDepth)
+      return c.ceiling;
+    if (c.kind == SurfaceConditionKind::Not)
+      return condUsesCeiling(c.innerNotIdx);
+    return false;
+  }
+
+  int specializeRule(int ruleIdx, std::uint64_t biomeSetMask,
+                     TriBool abovePrelim, bool &usesCeilingOut) {
+    if (ruleIdx < 0)
+      return -1;
+    const PreparedRuleNode &r = ruleNodes[static_cast<std::size_t>(ruleIdx)];
+    switch (r.kind) {
+    case SurfaceRuleKind::Block:
+    case SurfaceRuleKind::Bandlands: {
+      const int outIdx = static_cast<int>(biomeClasses.specRuleNodes.size());
+      biomeClasses.specRuleNodes.push_back(r);
+      return outIdx;
+    }
+    case SurfaceRuleKind::Condition: {
+      const TriBool cv = resolveCondStatic(r.condIdx, biomeSetMask, abovePrelim);
+      if (cv == TriBool::False)
+        return -1;
+      if (cv == TriBool::True)
+        return specializeRule(r.thenRuleIdx, biomeSetMask, abovePrelim,
+                              usesCeilingOut);
+      const int sub = specializeRule(r.thenRuleIdx, biomeSetMask, abovePrelim,
+                                     usesCeilingOut);
+      if (sub < 0)
+        return -1;
+      if (condUsesCeiling(r.condIdx))
+        usesCeilingOut = true;
+      const int outIdx = static_cast<int>(biomeClasses.specRuleNodes.size());
+      PreparedRuleNode node{};
+      node.kind = SurfaceRuleKind::Condition;
+      node.condIdx = r.condIdx;
+      node.thenRuleIdx = sub;
+      biomeClasses.specRuleNodes.push_back(node);
+      return outIdx;
+    }
+    case SurfaceRuleKind::Sequence: {
+      std::vector<int> kids;
+      kids.reserve(r.seqCount);
+      const std::uint32_t end = r.seqStart + r.seqCount;
+      for (std::uint32_t i = r.seqStart; i < end; ++i) {
+        const int sub = specializeRule(seqChildren[i], biomeSetMask,
+                                       abovePrelim, usesCeilingOut);
+        if (sub < 0)
+          continue;
+        const PreparedRuleNode &subNode =
+            biomeClasses.specRuleNodes[static_cast<std::size_t>(sub)];
+        if (subNode.kind == SurfaceRuleKind::Sequence) {
+          const std::uint32_t subEnd = subNode.seqStart + subNode.seqCount;
+          for (std::uint32_t k = subNode.seqStart; k < subEnd; ++k) {
+            const int gk = biomeClasses.specSeqChildren[k];
+            kids.push_back(gk);
+            const SurfaceRuleKind gkKind =
+                biomeClasses.specRuleNodes[static_cast<std::size_t>(gk)].kind;
+            if (gkKind == SurfaceRuleKind::Block ||
+                gkKind == SurfaceRuleKind::Bandlands) {
+              goto sequence_done;
+            }
+          }
+        } else {
+          kids.push_back(sub);
+          if (subNode.kind == SurfaceRuleKind::Block ||
+              subNode.kind == SurfaceRuleKind::Bandlands) {
+            break;
+          }
+        }
+      }
+    sequence_done:
+      if (kids.empty())
+        return -1;
+      if (kids.size() == 1)
+        return kids[0];
+      const std::uint32_t start =
+          static_cast<std::uint32_t>(biomeClasses.specSeqChildren.size());
+      biomeClasses.specSeqChildren.insert(biomeClasses.specSeqChildren.end(),
+                                          kids.begin(), kids.end());
+      const int outIdx = static_cast<int>(biomeClasses.specRuleNodes.size());
+      PreparedRuleNode node{};
+      node.kind = SurfaceRuleKind::Sequence;
+      node.seqStart = start;
+      node.seqCount = static_cast<std::uint32_t>(kids.size());
+      biomeClasses.specRuleNodes.push_back(node);
+      return outIdx;
+    }
+    }
+    return -1;
+  }
+
+  TriBool resolveCondBelowPreliminary(int condIdx, int blockY,
+                                      std::uint64_t biomeSetMask) const noexcept {
+    if (condIdx < 0)
+      return TriBool::True;
+    const PreparedCondNode &c = condNodes[static_cast<std::size_t>(condIdx)];
+    switch (c.kind) {
+    case SurfaceConditionKind::AbovePreliminarySurface:
+      return TriBool::False;
+    case SurfaceConditionKind::Biome:
+      if (c.biomeBit >= 0 && c.biomeBit < 64) {
+        return ((biomeSetMask >> static_cast<unsigned>(c.biomeBit)) & 1ULL) != 0
+                   ? TriBool::True
+                   : TriBool::False;
+      }
+      return TriBool::Unknown;
+    case SurfaceConditionKind::VerticalGradient:
+      if (blockY <= c.resolvedTrueBelow)
+        return TriBool::True;
+      if (blockY >= c.resolvedFalseAbove)
+        return TriBool::False;
+      return TriBool::Unknown;
+    case SurfaceConditionKind::YAbove:
+      if (!c.addStoneDepth && c.surfaceDepthMultiplier == 0) {
+        return blockY >= c.resolvedAnchorY ? TriBool::True : TriBool::False;
+      }
+      return TriBool::Unknown;
+    case SurfaceConditionKind::Not: {
+      if (c.innerNotIdx < 0)
+        return TriBool::True;
+      const TriBool inner =
+          resolveCondBelowPreliminary(c.innerNotIdx, blockY, biomeSetMask);
+      if (inner == TriBool::True)
+        return TriBool::False;
+      if (inner == TriBool::False)
+        return TriBool::True;
+      return TriBool::Unknown;
+    }
+    default:
+      return TriBool::Unknown;
+    }
+  }
+
+  PartialSurfaceOutcome
+  resolveRuleBelowPreliminary(int ruleIdx, int blockY,
+                              std::uint64_t biomeSetMask) const noexcept {
+    if (ruleIdx < 0)
+      return PartialSurfaceOutcome{PartialSurfaceOutcome::Kind::Keep, 0};
+    const PreparedRuleNode &r = ruleNodes[static_cast<std::size_t>(ruleIdx)];
+    switch (r.kind) {
+    case SurfaceRuleKind::Block:
+      return PartialSurfaceOutcome{PartialSurfaceOutcome::Kind::Place,
+                                   r.blockId};
+    case SurfaceRuleKind::Bandlands:
+      return PartialSurfaceOutcome{PartialSurfaceOutcome::Kind::Evaluate, 0};
+    case SurfaceRuleKind::Sequence: {
+      const std::uint32_t end = r.seqStart + r.seqCount;
+      for (std::uint32_t i = r.seqStart; i < end; ++i) {
+        const PartialSurfaceOutcome out = resolveRuleBelowPreliminary(
+            seqChildren[i], blockY, biomeSetMask);
+        if (out.kind != PartialSurfaceOutcome::Kind::Keep)
+          return out;
+      }
+      return PartialSurfaceOutcome{PartialSurfaceOutcome::Kind::Keep, 0};
+    }
+    case SurfaceRuleKind::Condition: {
+      const TriBool cv =
+          resolveCondBelowPreliminary(r.condIdx, blockY, biomeSetMask);
+      if (cv == TriBool::False)
+        return PartialSurfaceOutcome{PartialSurfaceOutcome::Kind::Keep, 0};
+      const PartialSurfaceOutcome body =
+          resolveRuleBelowPreliminary(r.thenRuleIdx, blockY, biomeSetMask);
+      if (cv == TriBool::True)
+        return body;
+      return body.kind == PartialSurfaceOutcome::Kind::Keep
+                 ? body
+                 : PartialSurfaceOutcome{PartialSurfaceOutcome::Kind::Evaluate,
+                                         0};
+    }
+    }
+    return PartialSurfaceOutcome{PartialSurfaceOutcome::Kind::Evaluate, 0};
+  }
+
+  void buildBiomeClasses(const WorldgenRegistries &reg, int genMinY,
+                         int genDepth) {
+    const std::size_t biomeCount = reg.biomeCount();
+    if (biomeCount == 0 || uniqueBiomeMasks.size() > 64u || genDepth <= 0)
+      return;
+
+    struct ClassKey {
+      std::uint64_t mask = 0;
+      std::uint32_t tempBits = 0;
+      bool frozen = false;
+      bool operator==(const ClassKey &) const = default;
+    };
+    struct ClassKeyHash {
+      std::size_t operator()(const ClassKey &k) const noexcept {
+        std::uint64_t h = k.mask ^ (static_cast<std::uint64_t>(k.tempBits) << 1);
+        if (k.frozen)
+          h ^= 0x9E3779B97F4A7C15ULL;
+        h ^= h >> 33;
+        h *= 0xFF51AFD7ED558CCDULL;
+        h ^= h >> 33;
+        return static_cast<std::size_t>(h);
+      }
+    };
+
+    std::unordered_map<ClassKey, std::uint16_t, ClassKeyHash> classMap;
+    std::vector<std::uint64_t> classMasks;
+    biomeClasses.classOfBiome.assign(biomeCount,
+                                     SurfaceBiomeClasses::kInvalidClass);
+    const BiomeClimateProperties defaultClim{};
+
+    for (std::size_t bid = 0; bid < biomeCount; ++bid) {
+      std::uint64_t mask = 0;
+      for (std::size_t b = 0; b < uniqueBiomeMasks.size(); ++b) {
+        if (WorldgenRegistries::biomeMatchesMask(
+                static_cast<std::uint16_t>(bid), uniqueBiomeMasks[b])) {
+          mask |= (1ULL << b);
+        }
+      }
+      const BiomeClimateProperties *clim =
+          reg.biomeClimateById(static_cast<std::uint16_t>(bid));
+      const BiomeClimateProperties &props = clim ? *clim : defaultClim;
+      const ClassKey key{
+          mask,
+          std::bit_cast<std::uint32_t>(props.temperature),
+          props.temperatureModifier == BiomeTemperatureModifier::Frozen,
+      };
+      auto [it, inserted] = classMap.emplace(
+          key, static_cast<std::uint16_t>(classMasks.size()));
+      if (inserted)
+        classMasks.push_back(mask);
+      biomeClasses.classOfBiome[bid] = it->second;
+    }
+
+    biomeClasses.minY = genMinY;
+    biomeClasses.height = genDepth;
+    if (rootRuleIdx >= 0) {
+      biomeClasses.specRootAbove.assign(classMasks.size(), -1);
+      biomeClasses.specRootBelow.assign(classMasks.size(), -1);
+      biomeClasses.specUsesCeilingAbove.assign(classMasks.size(), 0);
+      biomeClasses.specUsesCeilingBelow.assign(classMasks.size(), 0);
+      for (std::size_t ci = 0; ci < classMasks.size(); ++ci) {
+        const std::uint64_t mask = classMasks[ci];
+        bool ceilAbove = false;
+        biomeClasses.specRootAbove[ci] = specializeRule(
+            rootRuleIdx, mask,
+            usesAbovePreliminary ? TriBool::True : TriBool::Unknown, ceilAbove);
+        biomeClasses.specUsesCeilingAbove[ci] = ceilAbove ? 1 : 0;
+        if (usesAbovePreliminary) {
+          bool ceilBelow = false;
+          biomeClasses.specRootBelow[ci] =
+              specializeRule(rootRuleIdx, mask, TriBool::False, ceilBelow);
+          biomeClasses.specUsesCeilingBelow[ci] = ceilBelow ? 1 : 0;
+        } else {
+          biomeClasses.specRootBelow[ci] = biomeClasses.specRootAbove[ci];
+          biomeClasses.specUsesCeilingBelow[ci] =
+              biomeClasses.specUsesCeilingAbove[ci];
+        }
+      }
+      biomeClasses.hasSpecialized = true;
+    }
+    if (usesAbovePreliminary && rootRuleIdx >= 0) {
+      biomeClasses.belowPreliminary.resize(
+          classMasks.size() * static_cast<std::size_t>(genDepth));
+      for (std::size_t ci = 0; ci < classMasks.size(); ++ci) {
+        const std::uint64_t mask = classMasks[ci];
+        const std::size_t base = ci * static_cast<std::size_t>(genDepth);
+        for (int dy = 0; dy < genDepth; ++dy) {
+          biomeClasses.belowPreliminary[base + static_cast<std::size_t>(dy)] =
+              resolveRuleBelowPreliminary(rootRuleIdx, genMinY + dy, mask);
+        }
+      }
+      biomeClasses.hasBelowPreliminary = true;
+    }
   }
 };
 
@@ -736,21 +1485,21 @@ SurfaceSystem::SurfaceSystem(RandomState &randomState, BlockState defaultBlock,
 }
 
 int SurfaceSystem::getSurfaceDepth(int blockX, int blockZ) const {
-  const double noiseVal = surfaceNoise_->getValue(
-      static_cast<double>(blockX), 0.0, static_cast<double>(blockZ));
+  const double noiseVal = surfaceNoise_->getValueXZ(
+      static_cast<double>(blockX), static_cast<double>(blockZ));
   AnyRandomSource rng = noiseRandom_.at(blockX, 0, blockZ);
   return static_cast<int>(noiseVal * 2.75 + 3.0 + rng.nextDouble() * 0.25);
 }
 
 double SurfaceSystem::getSurfaceSecondary(int blockX, int blockZ) const {
-  return surfaceSecondaryNoise_->getValue(static_cast<double>(blockX), 0.0,
-                                          static_cast<double>(blockZ));
+  return surfaceSecondaryNoise_->getValueXZ(static_cast<double>(blockX),
+                                            static_cast<double>(blockZ));
 }
 
 BlockState SurfaceSystem::getBand(int worldX, int y, int worldZ) const {
   const int offset = static_cast<int>(std::llround(
-      clayBandsOffsetNoise_->getValue(static_cast<double>(worldX), 0.0,
-                                      static_cast<double>(worldZ)) *
+      clayBandsOffsetNoise_->getValueXZ(static_cast<double>(worldX),
+                                        static_cast<double>(worldZ)) *
       4.0));
   const int raw = y + offset + 192;
   const int mod = raw % 192;
@@ -760,18 +1509,18 @@ BlockState SurfaceSystem::getBand(int worldX, int y, int worldZ) const {
 void SurfaceSystem::erodedBadlandsExtension(ProtoChunk &chunk, int blockX,
                                             int blockZ, int height) const {
   const double pillarBuffer = std::min(
-      std::abs(badlandsSurfaceNoise_->getValue(static_cast<double>(blockX), 0.0,
-                                               static_cast<double>(blockZ)) *
+      std::abs(badlandsSurfaceNoise_->getValueXZ(static_cast<double>(blockX),
+                                                 static_cast<double>(blockZ)) *
                8.25),
-      badlandsPillarNoise_->getValue(static_cast<double>(blockX) * 0.2, 0.0,
-                                     static_cast<double>(blockZ) * 0.2) *
+      badlandsPillarNoise_->getValueXZ(static_cast<double>(blockX) * 0.2,
+                                       static_cast<double>(blockZ) * 0.2) *
           15.0);
   if (pillarBuffer <= 0.0)
     return;
 
   const double pillarFloor = std::abs(
-      badlandsPillarRoofNoise_->getValue(static_cast<double>(blockX) * 0.75, 0.0,
-                                         static_cast<double>(blockZ) * 0.75) *
+      badlandsPillarRoofNoise_->getValueXZ(static_cast<double>(blockX) * 0.75,
+                                           static_cast<double>(blockZ) * 0.75) *
       1.5);
   const double extensionTop =
       64.0 + std::min(pillarBuffer * pillarBuffer * 2.5,
@@ -798,18 +1547,18 @@ void SurfaceSystem::frozenOceanExtension(
     int minSurfaceLevel, const BiomeClimateProperties &biomeClimate,
     ProtoChunk &chunk, int blockX, int blockZ, int height) const {
   const double iceberg = std::min(
-      std::abs(icebergSurfaceNoise_->getValue(static_cast<double>(blockX), 0.0,
-                                              static_cast<double>(blockZ)) *
+      std::abs(icebergSurfaceNoise_->getValueXZ(static_cast<double>(blockX),
+                                                static_cast<double>(blockZ)) *
                8.25),
-      icebergPillarNoise_->getValue(static_cast<double>(blockX) * 1.28, 0.0,
-                                    static_cast<double>(blockZ) * 1.28) *
+      icebergPillarNoise_->getValueXZ(static_cast<double>(blockX) * 1.28,
+                                      static_cast<double>(blockZ) * 1.28) *
           15.0);
   if (iceberg <= 1.8)
     return;
 
   const double icebergRoof = std::abs(
-      icebergPillarRoofNoise_->getValue(static_cast<double>(blockX) * 1.17, 0.0,
-                                        static_cast<double>(blockZ) * 1.17) *
+      icebergPillarRoofNoise_->getValueXZ(static_cast<double>(blockX) * 1.17,
+                                          static_cast<double>(blockZ) * 1.17) *
       1.5);
   double top =
       std::min(iceberg * iceberg * 1.2, std::ceil(icebergRoof * 40.0) + 14.0);
@@ -867,6 +1616,7 @@ SurfaceSystem::getOrCompileProgram(
   auto prog = std::make_shared<PreparedProgram>();
   prog->rootRuleIdx =
       prog->compileRule(*ruleSource, randomState, registries, genMinY, genDepth);
+  prog->buildBiomeClasses(registries, genMinY, genDepth);
   cachedPrograms_.push_back(CachedProgramEntry{key, prog});
   return prog;
 }
@@ -888,6 +1638,12 @@ void SurfaceSystem::buildSurface(
                       noiseBiomeReader, registries, genMinY, genDepth,
                       program->condNodes.size());
 
+  SurfaceQuartBiomes quartBiomes;
+  const bool useFastBiomes = quartBiomes.init(
+      chunk, registries, noiseBiomeReader,
+      program->biomeClasses.classOfBiome.empty() ? nullptr
+                                                 : &program->biomeClasses);
+
   const std::uint16_t erodedBadlandsId =
       registries.findBiomeId("minecraft:eroded_badlands");
   const std::uint16_t frozenOceanId =
@@ -895,66 +1651,274 @@ void SurfaceSystem::buildSurface(
   const std::uint16_t deepFrozenOceanId =
       registries.findBiomeId("minecraft:deep_frozen_ocean");
 
+  const BlockState::Id defaultId = defaultBlock_.id();
+  const bool defaultIsStone =
+      !defaultBlock_.isAir() && !blockStateHasFluid(defaultId);
+  const auto &biomeClasses = program->biomeClasses;
+  const bool usesAbovePrelim = program->usesAbovePreliminary;
+  const bool hasBelowPrelim = useFastBiomes && biomeClasses.hasBelowPreliminary;
+  const bool hasSpecialized = useFastBiomes && biomeClasses.hasSpecialized;
+  const PreparedCondNode *condsPtr = program->condNodes.data();
+  const PreparedRuleNode *rulesPtr = program->ruleNodes.data();
+  const int *seqPtr = program->seqChildren.data();
+  const PreparedRuleNode *specRulesPtr = biomeClasses.specRuleNodes.data();
+  const int *specSeqPtr = biomeClasses.specSeqChildren.data();
+  const int endY = chunk.minY();
+  const int chunkHeight = chunk.height();
+  const int chunkMaxY = chunk.maxY();
+
+  std::array<int, 256> surfH{};
+  chunk.snapshotHeightmap(HeightmapType::WorldSurfaceWG, surfH);
+  ctx.surfaceHeights = &surfH;
+
+  std::array<BlockState::Id, 512> colStack{};
+  std::vector<BlockState::Id> colHeap;
+  BlockState::Id *colBuf = colStack.data();
+  if (chunkHeight > static_cast<int>(colStack.size())) {
+    colHeap.resize(static_cast<std::size_t>(chunkHeight));
+    colBuf = colHeap.data();
+  }
+  std::vector<std::pair<int, BlockState::Id>> pendingWrites;
+  pendingWrites.reserve(128);
+
   for (int x = 0; x < 16; ++x) {
     for (int z = 0; z < 16; ++z) {
       const int blockX = minBlockX + x;
       const int blockZ = minBlockZ + z;
-      const int startingHeight =
-          chunk.getHeight(HeightmapType::WorldSurfaceWG, x, z) + 1;
-      const std::string_view surfaceBiome = biomeManager.getBiome(
-          blockX, useLegacyRandom ? 0 : startingHeight, blockZ,
-          noiseBiomeReader);
-      const std::uint16_t surfaceBiomeId = registries.findBiomeId(surfaceBiome);
+      const std::size_t colIdx = static_cast<std::size_t>((z << 4) | x);
+      const int startingHeight = surfH[colIdx] + 1;
+
+      std::optional<FuzzedBiomeColumn> fuzzedCol;
+      std::string_view surfaceBiome;
+      std::uint16_t surfaceBiomeId = WorldgenRegistries::kInvalidBiomeId;
+      if (useFastBiomes) {
+        fuzzedCol.emplace(quartBiomes, biomeManager.biomeZoomSeed(), blockX,
+                          blockZ);
+        ctx.fuzzedCol = &*fuzzedCol;
+        surfaceBiomeId = fuzzedCol->get(useLegacyRandom ? 0 : startingHeight);
+        if (surfaceBiomeId != WorldgenRegistries::kInvalidBiomeId) {
+          surfaceBiome = registries.biomeName(surfaceBiomeId);
+        } else {
+          surfaceBiome = biomeManager.getBiome(
+              blockX, useLegacyRandom ? 0 : startingHeight, blockZ,
+              noiseBiomeReader);
+        }
+      } else {
+        ctx.fuzzedCol = nullptr;
+        surfaceBiome = biomeManager.getBiome(
+            blockX, useLegacyRandom ? 0 : startingHeight, blockZ,
+            noiseBiomeReader);
+        surfaceBiomeId = registries.findBiomeId(surfaceBiome);
+      }
 
       if ((erodedBadlandsId != WorldgenRegistries::kInvalidBiomeId &&
            surfaceBiomeId == erodedBadlandsId) ||
           surfaceBiome == "minecraft:eroded_badlands") {
         erodedBadlandsExtension(chunk, blockX, blockZ, startingHeight);
+        surfH[colIdx] = chunk.getHeight(HeightmapType::WorldSurfaceWG, x, z);
       }
 
-      const int height =
-          chunk.getHeight(HeightmapType::WorldSurfaceWG, x, z) + 1;
+      const int height = surfH[colIdx] + 1;
+      const int scanTop = std::min(height, chunkMaxY - 1);
+
+      // Snapshot the column [endY .. scanTop] once straight from sections.
+      if (scanTop >= endY) {
+        const int topSecIdx = chunk.sectionIndex(scanTop);
+        const int colXzOff = (z << 4) | x;
+        for (int s = 0; s <= topSecIdx; ++s) {
+          const ProtoChunkSection &sec = chunk.section(s);
+          const int secBaseRel = s << 4;
+          const int maxLy = (s == topSecIdx) ? (scanTop & 15) : 15;
+          if (sec.hasOnlyAir()) {
+            std::fill_n(colBuf + secBaseRel, static_cast<std::size_t>(maxLy + 1),
+                        BlockState::Id{0});
+          } else if (const SectionStorage *st = sec.storage.get()) {
+            if constexpr (std::endian::native == std::endian::little) {
+              if (st->bits == 8) [[likely]] {
+                const auto *bytes =
+                    reinterpret_cast<const std::uint8_t *>(st->wordsPtr);
+                const BlockState::Id *pal = st->palettePtr;
+                for (int ly = 0; ly <= maxLy; ++ly) {
+                  colBuf[secBaseRel + ly] =
+                      pal[bytes[static_cast<std::size_t>((ly << 8) | colXzOff)]];
+                }
+                continue;
+              }
+            }
+            for (int ly = 0; ly <= maxLy; ++ly) {
+              colBuf[secBaseRel + ly] =
+                  st->stateAt(static_cast<std::size_t>((ly << 8) | colXzOff));
+            }
+          } else {
+            std::fill_n(colBuf + secBaseRel, static_cast<std::size_t>(maxLy + 1),
+                        sec.single);
+          }
+        }
+      }
+
       ctx.updateXZ(blockX, blockZ);
+      const int colMinSurfaceLevel =
+          (hasBelowPrelim || (hasSpecialized && usesAbovePrelim))
+              ? ctx.getMinSurfaceLevel()
+              : std::numeric_limits<int>::min();
       int stoneAboveDepth = 0;
       int waterHeight = std::numeric_limits<int>::min();
       int nextCeilingStoneY = std::numeric_limits<int>::max();
-      const int endY = chunk.minY();
+      pendingWrites.clear();
 
-      for (int y = height; y >= endY; --y) {
-        const BlockState old = chunk.getBlockState(blockX, y, blockZ);
-        if (old.isAir()) {
-          stoneAboveDepth = 0;
-          waterHeight = std::numeric_limits<int>::min();
-        } else if (!fluidStateOf(old).isEmpty()) {
-          if (waterHeight == std::numeric_limits<int>::min())
-            waterHeight = y + 1;
-        } else {
+      for (int y = scanTop; y >= endY; --y) {
+        const BlockState::Id oldId = colBuf[y - endY];
+        if (defaultIsStone && oldId == defaultId) {
+          ++stoneAboveDepth;
+          const bool isBelowPrelim = usesAbovePrelim && y < colMinSurfaceLevel;
+          if (hasBelowPrelim && isBelowPrelim) {
+            const PartialSurfaceOutcome out =
+                fuzzedCol->belowPreliminaryOutcome(y);
+            if (out.kind == PartialSurfaceOutcome::Kind::Keep) {
+              continue;
+            }
+            if (out.kind == PartialSurfaceOutcome::Kind::Place) {
+              if (out.blockId != defaultId)
+                pendingWrites.emplace_back(y, out.blockId);
+              continue;
+            }
+          }
+
+          if (hasSpecialized) [[likely]] {
+            std::uint16_t bid = WorldgenRegistries::kInvalidBiomeId;
+            const std::uint16_t cid = fuzzedCol->resolveClassForSurfaceRule(y, bid);
+            if (cid != SurfaceBiomeClasses::kInvalidClass) [[likely]] {
+              const int specRoot = isBelowPrelim
+                                       ? biomeClasses.specRootBelow[cid]
+                                       : biomeClasses.specRootAbove[cid];
+              if (specRoot < 0)
+                continue;
+              int stoneBelowDepth = 1;
+              const bool needCeil =
+                  (isBelowPrelim ? biomeClasses.specUsesCeilingBelow[cid]
+                                 : biomeClasses.specUsesCeilingAbove[cid]) != 0;
+              if (needCeil) {
+                if (nextCeilingStoneY >= y) {
+                  nextCeilingStoneY = endY;
+                  for (int lookaheadY = y - 1; lookaheadY >= endY; --lookaheadY) {
+                    const BlockState::Id laId = colBuf[lookaheadY - endY];
+                    if (laId != defaultId) {
+                      const std::uint8_t fl = blockStateFastFlags(laId);
+                      if ((fl & tuff::detail::kStateFlagNonAir) == 0 ||
+                          (fl & tuff::detail::kStateFlagHasFluid) != 0) {
+                        nextCeilingStoneY = lookaheadY + 1;
+                        break;
+                      }
+                    }
+                  }
+                }
+                stoneBelowDepth = y - nextCeilingStoneY + 1;
+              }
+              ctx.updateYWithBiome(stoneAboveDepth, stoneBelowDepth, waterHeight,
+                                   y, bid);
+              const std::uint32_t newId = applyPreparedRule(
+                  specRulesPtr, condsPtr, specSeqPtr, specRoot, ctx, blockX, y,
+                  blockZ);
+              if (newId != kNoSurfaceBlock && newId != defaultId)
+                pendingWrites.emplace_back(y, newId);
+              continue;
+            }
+          }
+
           if (nextCeilingStoneY >= y) {
-            nextCeilingStoneY = kWayBelowMinY;
-            for (int lookaheadY = y - 1; lookaheadY >= endY - 1; --lookaheadY) {
-              const BlockState nextState =
-                  chunk.getBlockState(blockX, lookaheadY, blockZ);
-              if (!isStoneBlock(nextState)) {
-                nextCeilingStoneY = lookaheadY + 1;
-                break;
+            nextCeilingStoneY = endY;
+            for (int lookaheadY = y - 1; lookaheadY >= endY; --lookaheadY) {
+              const BlockState::Id laId = colBuf[lookaheadY - endY];
+              if (laId != defaultId) {
+                const std::uint8_t fl = blockStateFastFlags(laId);
+                if ((fl & tuff::detail::kStateFlagNonAir) == 0 ||
+                    (fl & tuff::detail::kStateFlagHasFluid) != 0) {
+                  nextCeilingStoneY = lookaheadY + 1;
+                  break;
+                }
               }
             }
           }
-
-          ++stoneAboveDepth;
           const int stoneBelowDepth = y - nextCeilingStoneY + 1;
           ctx.updateY(stoneAboveDepth, stoneBelowDepth, waterHeight, blockX, y,
                       blockZ);
-          if (old == defaultBlock_ && program->rootRuleIdx >= 0) {
-            if (auto replacement = applyPreparedRule(
-                    program->ruleNodes, program->condNodes,
-                    program->seqChildren, program->rootRuleIdx, ctx, blockX, y,
-                    blockZ);
-                replacement.has_value()) {
-              setSurfaceColumnBlock(chunk, blockX, y, blockZ, *replacement);
+          if (program->rootRuleIdx >= 0) {
+            const std::uint32_t newId = applyPreparedRule(
+                rulesPtr, condsPtr, seqPtr, program->rootRuleIdx, ctx, blockX,
+                y, blockZ);
+            if (newId != kNoSurfaceBlock && newId != defaultId)
+              pendingWrites.emplace_back(y, newId);
+          }
+          continue;
+        }
+
+        const std::uint8_t oldFlags = blockStateFastFlags(oldId);
+        if ((oldFlags & tuff::detail::kStateFlagNonAir) == 0) {
+          stoneAboveDepth = 0;
+          waterHeight = std::numeric_limits<int>::min();
+        } else if ((oldFlags & tuff::detail::kStateFlagHasFluid) != 0) {
+          if (waterHeight == std::numeric_limits<int>::min())
+            waterHeight = y + 1;
+        } else {
+          ++stoneAboveDepth;
+          if (oldId == defaultId && program->rootRuleIdx >= 0) {
+            if (nextCeilingStoneY >= y) {
+              nextCeilingStoneY = endY;
+              for (int lookaheadY = y - 1; lookaheadY >= endY; --lookaheadY) {
+                const BlockState::Id laId = colBuf[lookaheadY - endY];
+                const std::uint8_t fl = blockStateFastFlags(laId);
+                if ((fl & tuff::detail::kStateFlagNonAir) == 0 ||
+                    (fl & tuff::detail::kStateFlagHasFluid) != 0) {
+                  nextCeilingStoneY = lookaheadY + 1;
+                  break;
+                }
+              }
+            }
+            const int stoneBelowDepth = y - nextCeilingStoneY + 1;
+            ctx.updateY(stoneAboveDepth, stoneBelowDepth, waterHeight, blockX, y,
+                        blockZ);
+            const std::uint32_t newId = applyPreparedRule(
+                rulesPtr, condsPtr, seqPtr, program->rootRuleIdx, ctx, blockX,
+                y, blockZ);
+            if (newId != kNoSurfaceBlock && newId != oldId)
+              pendingWrites.emplace_back(y, newId);
+          }
+        }
+      }
+
+      if (!pendingWrites.empty()) {
+        int lastSecIdx = -1;
+        ProtoChunkSection *sec = nullptr;
+        const int colXzOff = (z << 4) | x;
+        const std::uint8_t createdHm = chunk.createdHeightmapMask();
+        bool surfHChanged = false;
+        for (const auto &[wy, newId] : pendingWrites) {
+          const int secIdx = chunk.sectionIndex(wy);
+          if (secIdx != lastSecIdx) {
+            lastSecIdx = secIdx;
+            sec = &chunk.section(secIdx);
+          }
+          sec->set(((wy & 15) << 8) | colXzOff, newId, false, chunk.resizeMutex);
+          const std::uint8_t newFlags = blockStateFastFlags(newId);
+          if ((newFlags & tuff::detail::kStateFlagHasFluid) != 0)
+            chunk.markPosForPostprocessing(blockX, wy, blockZ);
+          if (createdHm != 0) {
+            const std::uint8_t oldHm =
+                blockStateFastFlags(colBuf[wy - endY]) &
+                tuff::detail::kStateFlagHeightmapMask;
+            const std::uint8_t newHm = newFlags & tuff::detail::kStateFlagHeightmapMask;
+            const std::uint8_t diffHm =
+                static_cast<std::uint8_t>((oldHm ^ newHm) & createdHm);
+            if (diffHm != 0) {
+              chunk.updateHeightmapsOnBlockChange(x, wy, z, newHm, diffHm);
+              if ((diffHm & 1u) != 0)
+                surfHChanged = true;
             }
           }
         }
+        chunk.bumpBlockMutationSeq();
+        if (surfHChanged)
+          surfH[colIdx] = chunk.getHeight(HeightmapType::WorldSurfaceWG, x, z);
       }
 
       const bool isFrozenOcean =
@@ -971,6 +1935,7 @@ void SurfaceSystem::buildSurface(
         const BiomeClimateProperties def{};
         frozenOceanExtension(ctx.getMinSurfaceLevel(), clim ? *clim : def,
                              chunk, blockX, blockZ, startingHeight);
+        surfH[colIdx] = chunk.getHeight(HeightmapType::WorldSurfaceWG, x, z);
       }
     }
   }
@@ -996,9 +1961,13 @@ std::optional<BlockState> SurfaceSystem::topMaterial(
   ctx.updateY(1, 1,
               underFluid ? blockY + 1 : std::numeric_limits<int>::min(),
               blockX, blockY, blockZ);
-  return applyPreparedRule(program->ruleNodes, program->condNodes,
-                           program->seqChildren, program->rootRuleIdx, ctx,
-                           blockX, blockY, blockZ);
+  const std::uint32_t res = applyPreparedRule(
+      program->ruleNodes.data(), program->condNodes.data(),
+      program->seqChildren.data(), program->rootRuleIdx, ctx, blockX, blockY,
+      blockZ);
+  if (res == kNoSurfaceBlock)
+    return std::nullopt;
+  return BlockState::fromId(res);
 }
 
 } // namespace tuff::worldgen

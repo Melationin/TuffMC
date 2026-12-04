@@ -9,15 +9,6 @@
 #include <unordered_map>
 
 namespace tuff::worldgen {
-namespace {
-
-unsigned biomeBitsForPaletteSize(std::size_t size) noexcept {
-  if (size <= 1)
-    return 0;
-  return static_cast<unsigned>(std::bit_width(size - 1));
-}
-
-} // namespace
 
 CarvingMask::CarvingMask(int minY, int height) : minY_(minY), height_(height) {
   if (height <= 0)
@@ -99,16 +90,6 @@ void ProtoChunk::setPersistedStatus(ChunkStatusId status) {
   status_.value.store(status, std::memory_order_release);
 }
 
-BlockState ProtoChunk::getBlockState(int x, int y, int z) const {
-  if (isOutsideBuildHeight(y))
-    return defaultState("void_air");
-  const ProtoChunkSection &sec =
-      BaseChunk::sections[static_cast<std::size_t>(sectionIndex(y))];
-  if (sec.hasOnlyAir())
-    return BlockState{};
-  return sec.getBlockState(x & 15, y & 15, z & 15);
-}
-
 FluidState ProtoChunk::getFluidState(int x, int y, int z) const {
   if (isOutsideBuildHeight(y))
     return FluidState{};
@@ -132,19 +113,26 @@ std::optional<BlockState> ProtoChunk::setBlockState(int x, int y, int z,
   const int lx = x & 15;
   const int ly = y & 15;
   const int lz = z & 15;
-  const BlockState oldState = BlockState::fromId(sec.set(
-      static_cast<int>(BlockSection::cellIndex(lx, ly, lz)), state.id(), false,
-      resizeMutex));
+  const BlockState::Id newId = state.id();
+  const BlockState::Id oldId = sec.set(
+      static_cast<int>(BlockSection::cellIndex(lx, ly, lz)), newId, false,
+      resizeMutex);
   bumpBlockMutationSeq();
-  {
-    std::lock_guard<std::mutex> hlock(heightmapMutex_.m);
-    if (createdHeightmapMask_ != 0) {
-      dirtyHeightmapColsMask_[static_cast<std::size_t>((lz << 4) | lx)] |=
-          createdHeightmapMask_;
-      dirtyHeightmapSummaryMask_ |= createdHeightmapMask_;
+  if (oldId != newId) {
+    const std::uint8_t created =
+        createdHeightmapMask_.value.load(std::memory_order_acquire);
+    if (created != 0) {
+      const std::uint8_t oldHm =
+          blockStateFastFlags(oldId) & detail::kStateFlagHeightmapMask;
+      const std::uint8_t newHm =
+          blockStateFastFlags(newId) & detail::kStateFlagHeightmapMask;
+      const std::uint8_t diffMask =
+          static_cast<std::uint8_t>((oldHm ^ newHm) & created);
+      if (diffMask != 0)
+        updateHeightmapsOnBlockChange(lx, y, lz, newHm, diffMask);
     }
   }
-  return oldState;
+  return BlockState::fromId(oldId);
 }
 
 void ProtoChunk::setNoiseBiome(int quartX, int quartY, int quartZ,
@@ -182,50 +170,76 @@ void ProtoChunk::flushDirtyHeightmapSingleColumnLocked(int lx, int lz,
                                                        std::uint8_t mask) const {
   if (mask == 0)
     return;
-  std::uint8_t active = mask & createdHeightmapMask_;
+  const std::uint8_t created =
+      createdHeightmapMask_.value.load(std::memory_order_relaxed);
+  std::uint8_t active = static_cast<std::uint8_t>(mask & created);
   if (active == 0)
     return;
   const std::size_t col = static_cast<std::size_t>((lz << 4) | lx);
   dirtyHeightmapColsMask_[col] &= static_cast<std::uint8_t>(~active);
 
-  int remaining = 0;
-  for (int t = 0; t < 6; ++t) {
-    if (active & (1u << t)) {
-      heightmaps_[static_cast<std::size_t>(t)]->setHeight(lx, lz, minY_);
-      ++remaining;
-    }
+  for (std::uint8_t m = active; m != 0;) {
+    const int t = std::countr_zero(m);
+    m &= static_cast<std::uint8_t>(m - 1);
+    heightmaps_[static_cast<std::size_t>(t)]->setHeight(lx, lz, minY_);
   }
-  for (int s = static_cast<int>(BaseChunk::sections.size()) - 1;
-       s >= 0 && remaining > 0; --s) {
+  const int colXz = (lz << 4) | lx;
+  for (int s = sectionCount() - 1; s >= 0 && active != 0; --s) {
     const ProtoChunkSection &sec = BaseChunk::sections[static_cast<std::size_t>(s)];
     if (sec.hasOnlyAir())
       continue;
     const int baseY = minY_ + (s << 4);
-    for (int ly = 15; ly >= 0 && remaining > 0; --ly) {
-      const BlockState st = sec.getBlockState(lx, ly, lz);
-      if (st.isAir())
-        continue;
-      const int availY = baseY + ly + 1;
-      for (int t = 0; t < 6; ++t) {
-        const std::uint8_t bit = static_cast<std::uint8_t>(1u << t);
-        if ((active & bit) != 0 &&
-            heightmaps_[static_cast<std::size_t>(t)]->matches(st)) {
+    const SectionStorage *st = sec.storage.get();
+    if (!st) {
+      const std::uint8_t flags =
+          blockStateFastFlags(sec.single) & detail::kStateFlagHeightmapMask;
+      std::uint8_t hit = static_cast<std::uint8_t>(active & flags);
+      if (hit != 0) {
+        const int availY = baseY + 16;
+        while (hit != 0) {
+          const int t = std::countr_zero(hit);
+          hit &= static_cast<std::uint8_t>(hit - 1);
           heightmaps_[static_cast<std::size_t>(t)]->setHeight(lx, lz, availY);
-          active = static_cast<std::uint8_t>(active & ~bit);
-          --remaining;
         }
+        active &= static_cast<std::uint8_t>(~flags);
+      }
+      continue;
+    }
+    const bool fast8 =
+        (std::endian::native == std::endian::little) && st->bits == 8;
+    const auto *bytes8 =
+        fast8 ? reinterpret_cast<const std::uint8_t *>(st->wordsPtr) : nullptr;
+    const BlockState::Id *pal = st->palettePtr;
+    for (int ly = 15; ly >= 0 && active != 0; --ly) {
+      const std::size_t cell = static_cast<std::size_t>((ly << 8) | colXz);
+      const BlockState::Id sid = fast8 ? pal[bytes8[cell]] : st->stateAt(cell);
+      if (sid == 0)
+        continue;
+      const std::uint8_t flags =
+          blockStateFastFlags(sid) & detail::kStateFlagHeightmapMask;
+      std::uint8_t hit = static_cast<std::uint8_t>(active & flags);
+      if (hit != 0) {
+        const int availY = baseY + ly + 1;
+        while (hit != 0) {
+          const int t = std::countr_zero(hit);
+          hit &= static_cast<std::uint8_t>(hit - 1);
+          heightmaps_[static_cast<std::size_t>(t)]->setHeight(lx, lz, availY);
+        }
+        active &= static_cast<std::uint8_t>(~flags);
       }
     }
   }
 }
 
 void ProtoChunk::flushDirtyHeightmapColumnsLocked(std::uint8_t mask) const {
-  const std::uint8_t targetMask = mask & dirtyHeightmapSummaryMask_ & createdHeightmapMask_;
+  const std::uint8_t created =
+      createdHeightmapMask_.value.load(std::memory_order_relaxed);
+  const std::uint8_t targetMask =
+      static_cast<std::uint8_t>(mask & dirtyHeightmapSummaryMask_ & created);
   if (targetMask == 0)
     return;
   int highestNonEmptySection = -1;
-  for (int s = static_cast<int>(BaseChunk::sections.size()) - 1; s >= 0; --s) {
-
+  for (int s = sectionCount() - 1; s >= 0; --s) {
     if (!BaseChunk::sections[static_cast<std::size_t>(s)].hasOnlyAir()) {
       highestNonEmptySection = s;
       break;
@@ -234,35 +248,59 @@ void ProtoChunk::flushDirtyHeightmapColumnsLocked(std::uint8_t mask) const {
   for (int lz = 0; lz < 16; ++lz) {
     for (int lx = 0; lx < 16; ++lx) {
       const std::size_t col = static_cast<std::size_t>((lz << 4) | lx);
-      std::uint8_t active = dirtyHeightmapColsMask_[col] & targetMask;
+      std::uint8_t active =
+          static_cast<std::uint8_t>(dirtyHeightmapColsMask_[col] & targetMask);
       if (active == 0)
         continue;
       dirtyHeightmapColsMask_[col] &= static_cast<std::uint8_t>(~active);
-      int remaining = 0;
-      for (int t = 0; t < 6; ++t) {
-        if (active & (1u << t)) {
-          heightmaps_[static_cast<std::size_t>(t)]->setHeight(lx, lz, minY_);
-          ++remaining;
-        }
+      for (std::uint8_t m = active; m != 0;) {
+        const int t = std::countr_zero(m);
+        m &= static_cast<std::uint8_t>(m - 1);
+        heightmaps_[static_cast<std::size_t>(t)]->setHeight(lx, lz, minY_);
       }
-      for (int s = highestNonEmptySection; s >= 0 && remaining > 0; --s) {
+      const int colXz = (lz << 4) | lx;
+      for (int s = highestNonEmptySection; s >= 0 && active != 0; --s) {
         const ProtoChunkSection &sec = BaseChunk::sections[static_cast<std::size_t>(s)];
         if (sec.hasOnlyAir())
           continue;
         const int baseY = minY_ + (s << 4);
-        for (int ly = 15; ly >= 0 && remaining > 0; --ly) {
-          const BlockState st = sec.getBlockState(lx, ly, lz);
-          if (st.isAir())
-            continue;
-          const int availY = baseY + ly + 1;
-          for (int t = 0; t < 6; ++t) {
-            const std::uint8_t bit = static_cast<std::uint8_t>(1u << t);
-            if ((active & bit) != 0 &&
-                heightmaps_[static_cast<std::size_t>(t)]->matches(st)) {
+        const SectionStorage *st = sec.storage.get();
+        if (!st) {
+          const std::uint8_t flags =
+              blockStateFastFlags(sec.single) & detail::kStateFlagHeightmapMask;
+          std::uint8_t hit = static_cast<std::uint8_t>(active & flags);
+          if (hit != 0) {
+            const int availY = baseY + 16;
+            while (hit != 0) {
+              const int t = std::countr_zero(hit);
+              hit &= static_cast<std::uint8_t>(hit - 1);
               heightmaps_[static_cast<std::size_t>(t)]->setHeight(lx, lz, availY);
-              active = static_cast<std::uint8_t>(active & ~bit);
-              --remaining;
             }
+            active &= static_cast<std::uint8_t>(~flags);
+          }
+          continue;
+        }
+        const bool fast8 =
+            (std::endian::native == std::endian::little) && st->bits == 8;
+        const auto *bytes8 =
+            fast8 ? reinterpret_cast<const std::uint8_t *>(st->wordsPtr) : nullptr;
+        const BlockState::Id *pal = st->palettePtr;
+        for (int ly = 15; ly >= 0 && active != 0; --ly) {
+          const std::size_t cell = static_cast<std::size_t>((ly << 8) | colXz);
+          const BlockState::Id sid = fast8 ? pal[bytes8[cell]] : st->stateAt(cell);
+          if (sid == 0)
+            continue;
+          const std::uint8_t flags =
+              blockStateFastFlags(sid) & detail::kStateFlagHeightmapMask;
+          std::uint8_t hit = static_cast<std::uint8_t>(active & flags);
+          if (hit != 0) {
+            const int availY = baseY + ly + 1;
+            while (hit != 0) {
+              const int t = std::countr_zero(hit);
+              hit &= static_cast<std::uint8_t>(hit - 1);
+              heightmaps_[static_cast<std::size_t>(t)]->setHeight(lx, lz, availY);
+            }
+            active &= static_cast<std::uint8_t>(~flags);
           }
         }
       }
@@ -285,11 +323,85 @@ bool ProtoChunk::hasDirtyHeightmaps() const {
                      [](std::uint8_t m) { return m != 0; });
 }
 
+void ProtoChunk::markColumnHeightmapsDirty(int lx, int lz) {
+  const std::uint8_t created =
+      createdHeightmapMask_.value.load(std::memory_order_acquire);
+  if (created == 0)
+    return;
+  std::lock_guard<std::mutex> hlock(heightmapMutex_.m);
+  const std::uint8_t c =
+      createdHeightmapMask_.value.load(std::memory_order_relaxed);
+  if (c != 0) {
+    dirtyHeightmapColsMask_[static_cast<std::size_t>(((lz & 15) << 4) |
+                                                     (lx & 15))] |= c;
+    dirtyHeightmapSummaryMask_ |= c;
+  }
+}
+
+void ProtoChunk::updateHeightmapsOnBlockChange(int lx, int y, int lz,
+                                               std::uint8_t newHm,
+                                               std::uint8_t diffMask) {
+  std::lock_guard<std::mutex> hlock(heightmapMutex_.m);
+  const std::uint8_t created =
+      createdHeightmapMask_.value.load(std::memory_order_relaxed);
+  const std::size_t col =
+      static_cast<std::size_t>(((lz & 15) << 4) | (lx & 15));
+  const std::uint8_t colDirty = dirtyHeightmapColsMask_[col];
+  std::uint8_t todo = static_cast<std::uint8_t>((diffMask & created) & ~colDirty);
+  if (todo == 0)
+    return;
+  const int clx = lx & 15;
+  const int clz = lz & 15;
+  std::uint8_t newlyDirty = 0;
+  while (todo != 0) {
+    const int t = std::countr_zero(todo);
+    const std::uint8_t bit = static_cast<std::uint8_t>(1u << t);
+    todo &= static_cast<std::uint8_t>(~bit);
+    Heightmap &hm = *heightmaps_[static_cast<std::size_t>(t)];
+    const int first = hm.firstAvailable(clx, clz);
+    if (y <= first - 2)
+      continue;
+    if ((newHm & bit) != 0) {
+      if (y >= first)
+        hm.setHeight(clx, clz, y + 1);
+    } else if (first - 1 == y) {
+      newlyDirty |= bit;
+    }
+  }
+  if (newlyDirty != 0) {
+    dirtyHeightmapColsMask_[col] = static_cast<std::uint8_t>(colDirty | newlyDirty);
+    dirtyHeightmapSummaryMask_ |= newlyDirty;
+  }
+}
+
+void ProtoChunk::snapshotHeightmap(HeightmapType type,
+                                   std::array<int, 256> &outHeights) {
+  std::lock_guard<std::mutex> hlock(heightmapMutex_.m);
+  const std::size_t idx = static_cast<std::size_t>(type);
+  const std::uint8_t bit = static_cast<std::uint8_t>(1u << idx);
+  if (!heightmaps_[idx].has_value()) {
+    const std::array<HeightmapType, 1> single{type};
+    primeHeightmapsLocked(single);
+  } else if ((dirtyHeightmapSummaryMask_ & bit) != 0) {
+    flushDirtyHeightmapColumnsLocked(bit);
+  }
+  const Heightmap &hm = *heightmaps_[idx];
+  for (int lz = 0; lz < 16; ++lz) {
+    for (int lx = 0; lx < 16; ++lx) {
+      outHeights[static_cast<std::size_t>((lz << 4) | lx)] =
+          hm.firstAvailable(lx, lz) - 1;
+    }
+  }
+}
+
 Heightmap &ProtoChunk::getOrCreateHeightmapUnprimedLocked(HeightmapType type) {
   const std::size_t idx = static_cast<std::size_t>(type);
   if (!heightmaps_[idx].has_value()) {
     heightmaps_[idx].emplace(type, minY_, height_);
-    createdHeightmapMask_ |= static_cast<std::uint8_t>(1u << idx);
+    const std::uint8_t next = static_cast<std::uint8_t>(
+        createdHeightmapMask_.value.load(std::memory_order_relaxed) |
+        (1u << idx));
+    createdHeightmapMask_.value.store(next, std::memory_order_release);
   }
   return *heightmaps_[idx];
 }
@@ -327,20 +439,22 @@ void ProtoChunk::setHeightmapData(HeightmapType type,
 void ProtoChunk::primeHeightmapsLocked(std::span<const HeightmapType> types) {
   flushDirtyHeightmapColumnsLocked(dirtyHeightmapSummaryMask_);
   std::uint8_t newlyCreatedMask = 0;
+  std::uint8_t created =
+      createdHeightmapMask_.value.load(std::memory_order_relaxed);
   for (HeightmapType type : types) {
     const std::size_t idx = static_cast<std::size_t>(type);
     if (!heightmaps_[idx].has_value()) {
       heightmaps_[idx].emplace(type, minY_, height_);
       const std::uint8_t bit = static_cast<std::uint8_t>(1u << idx);
-      createdHeightmapMask_ |= bit;
+      created |= bit;
       newlyCreatedMask |= bit;
     }
   }
   if (newlyCreatedMask == 0)
     return;
+  createdHeightmapMask_.value.store(created, std::memory_order_release);
   int highestNonEmptySection = -1;
-  for (int s = static_cast<int>(BaseChunk::sections.size()) - 1; s >= 0; --s) {
-
+  for (int s = sectionCount() - 1; s >= 0; --s) {
     if (!BaseChunk::sections[static_cast<std::size_t>(s)].hasOnlyAir()) {
       highestNonEmptySection = s;
       break;
@@ -351,25 +465,49 @@ void ProtoChunk::primeHeightmapsLocked(std::span<const HeightmapType> types) {
   for (int lz = 0; lz < 16; ++lz) {
     for (int lx = 0; lx < 16; ++lx) {
       std::uint8_t active = newlyCreatedMask;
-      int remaining = std::popcount(active);
-      for (int s = highestNonEmptySection; s >= 0 && remaining > 0; --s) {
+      const int colXz = (lz << 4) | lx;
+      for (int s = highestNonEmptySection; s >= 0 && active != 0; --s) {
         const ProtoChunkSection &sec = BaseChunk::sections[static_cast<std::size_t>(s)];
         if (sec.hasOnlyAir())
           continue;
         const int baseY = minY_ + (s << 4);
-        for (int ly = 15; ly >= 0 && remaining > 0; --ly) {
-          const BlockState st = sec.getBlockState(lx, ly, lz);
-          if (st.isAir())
-            continue;
-          const int availY = baseY + ly + 1;
-          for (int t = 0; t < 6; ++t) {
-            const std::uint8_t bit = static_cast<std::uint8_t>(1u << t);
-            if ((active & bit) != 0 &&
-                heightmaps_[static_cast<std::size_t>(t)]->matches(st)) {
+        const SectionStorage *st = sec.storage.get();
+        if (!st) {
+          const std::uint8_t flags =
+              blockStateFastFlags(sec.single) & detail::kStateFlagHeightmapMask;
+          std::uint8_t hit = static_cast<std::uint8_t>(active & flags);
+          if (hit != 0) {
+            const int availY = baseY + 16;
+            while (hit != 0) {
+              const int t = std::countr_zero(hit);
+              hit &= static_cast<std::uint8_t>(hit - 1);
               heightmaps_[static_cast<std::size_t>(t)]->setHeight(lx, lz, availY);
-              active = static_cast<std::uint8_t>(active & ~bit);
-              --remaining;
             }
+            active &= static_cast<std::uint8_t>(~flags);
+          }
+          continue;
+        }
+        const bool fast8 =
+            (std::endian::native == std::endian::little) && st->bits == 8;
+        const auto *bytes8 =
+            fast8 ? reinterpret_cast<const std::uint8_t *>(st->wordsPtr) : nullptr;
+        const BlockState::Id *pal = st->palettePtr;
+        for (int ly = 15; ly >= 0 && active != 0; --ly) {
+          const std::size_t cell = static_cast<std::size_t>((ly << 8) | colXz);
+          const BlockState::Id sid = fast8 ? pal[bytes8[cell]] : st->stateAt(cell);
+          if (sid == 0)
+            continue;
+          const std::uint8_t flags =
+              blockStateFastFlags(sid) & detail::kStateFlagHeightmapMask;
+          std::uint8_t hit = static_cast<std::uint8_t>(active & flags);
+          if (hit != 0) {
+            const int availY = baseY + ly + 1;
+            while (hit != 0) {
+              const int t = std::countr_zero(hit);
+              hit &= static_cast<std::uint8_t>(hit - 1);
+              heightmaps_[static_cast<std::size_t>(t)]->setHeight(lx, lz, availY);
+            }
+            active &= static_cast<std::uint8_t>(~flags);
           }
         }
       }
@@ -421,13 +559,16 @@ std::optional<std::array<Heightmap, 4>> ProtoChunk::takeFinalHeightmaps() {
       std::move(*heightmaps_[static_cast<std::size_t>(kFinalTypes[3])]),
   };
   std::uint8_t clearedMask = 0;
+  std::uint8_t created =
+      createdHeightmapMask_.value.load(std::memory_order_relaxed);
   for (HeightmapType t : kFinalTypes) {
     const std::size_t idx = static_cast<std::size_t>(t);
     const std::uint8_t bit = static_cast<std::uint8_t>(1u << idx);
     heightmaps_[idx].reset();
-    createdHeightmapMask_ &= static_cast<std::uint8_t>(~bit);
+    created &= static_cast<std::uint8_t>(~bit);
     clearedMask |= bit;
   }
+  createdHeightmapMask_.value.store(created, std::memory_order_release);
   for (std::uint8_t &colMask : dirtyHeightmapColsMask_)
     colMask &= static_cast<std::uint8_t>(~clearedMask);
   dirtyHeightmapSummaryMask_ &= static_cast<std::uint8_t>(~clearedMask);

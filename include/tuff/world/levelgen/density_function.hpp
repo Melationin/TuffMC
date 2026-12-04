@@ -106,6 +106,25 @@ struct DensityContextProvider {
   virtual void fillAllDirectly(double *output, std::size_t count,
                                const DensityNode &node) = 0;
   virtual const void *noiseChunkToken() const noexcept { return nullptr; }
+  virtual bool cellBounds(int &minX, int &minY, int &minZ, int &maxX,
+                          int &maxY, int &maxZ) const noexcept {
+    (void)minX;
+    (void)minY;
+    (void)minZ;
+    (void)maxX;
+    (void)maxY;
+    (void)maxZ;
+    return false;
+  }
+  virtual bool sliceColumnParams(int &blockX, int &blockZ, int &baseY,
+                                 int &stepY) const noexcept {
+    (void)blockX;
+    (void)blockZ;
+    (void)baseY;
+    (void)stepY;
+    return false;
+  }
+  virtual std::size_t sliceOffset() const noexcept { return 0; }
 };
 
 struct CustomDensityFunction {
@@ -115,6 +134,15 @@ struct CustomDensityFunction {
                          DensityContextProvider &provider) = 0;
   virtual DensityNodePtr wrapped() const { return nullptr; }
   virtual bool isYIndependent() const noexcept { return false; }
+  virtual bool intersectsBox(int /*minX*/, int /*minY*/, int /*minZ*/,
+                             int /*maxX*/, int /*maxY*/,
+                             int /*maxZ*/) const noexcept {
+    return true;
+  }
+  virtual bool cellValueBounds(double & /*outMin*/,
+                               double & /*outMax*/) const noexcept {
+    return false;
+  }
 };
 
 enum class MappedOp : std::uint8_t {
@@ -154,6 +182,19 @@ struct NoiseHolder {
 
   double getValue(double x, double y, double z) const noexcept {
     return noise ? noise->getValue(x, y, z) : 0.0;
+  }
+  double getValueXZ(double x, double z) const noexcept {
+    return noise ? noise->getValueXZ(x, z) : 0.0;
+  }
+  double getValueXY(double x, double y) const noexcept {
+    return noise ? noise->getValueXY(x, y) : 0.0;
+  }
+  void getValueColumn(double x, const double *ys, std::size_t count, double z,
+                      double *out) const noexcept {
+    if (noise)
+      noise->getValueColumn(x, ys, count, z, out);
+    else
+      std::fill_n(out, count, 0.0);
   }
   double maxValue() const noexcept {
     return noise ? noise->maxValue() : 2.0;

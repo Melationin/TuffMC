@@ -164,6 +164,14 @@ public:
     std::uint8_t childCount = 0;
   };
 
+  struct alignas(64) FlatNode32 {
+    std::int32_t min[7]{};
+    std::uint32_t firstChildOrValue = 0;
+    std::int32_t max[7]{};
+    std::uint32_t childCount = 0;
+  };
+  static_assert(sizeof(FlatNode32) == 64);
+
   RawClimateRTree();
   ~RawClimateRTree();
   RawClimateRTree(const RawClimateRTree &) = delete;
@@ -175,11 +183,25 @@ public:
   build(const std::vector<ClimateParameterPoint> &points);
 
   std::size_t search(const ClimateTargetPoint &target) const noexcept;
-  bool empty() const noexcept { return nodes_.empty(); }
+  void searchDepthColumn(const ClimateTargetPoint &basePoint,
+                         const std::int64_t *depths, std::size_t count,
+                         std::size_t *outValueIndices) const noexcept;
+  bool empty() const noexcept { return nodes32_.empty() && nodes_.empty(); }
 
 private:
+  struct ExtraDepthLeaf {
+    FlatNode32 node;
+    std::uint32_t nodeIdx = 0;
+  };
+
   std::uint64_t treeId_ = 0;
+  std::vector<FlatNode32> nodes32_;
   std::vector<FlatNode> nodes_;
+  bool depthFastMode_ = false;
+  bool hasFastDepth1_ = false;
+  std::int32_t fastDepth0_ = 0;
+  std::int32_t fastDepth1_ = 0;
+  std::vector<ExtraDepthLeaf> extraDepthLeaves_;
 };
 } // namespace detail
 
@@ -213,6 +235,15 @@ public:
   const T &findValue(const ClimateTargetPoint &target) const {
     return values_[tree_.search(target)];
   }
+
+  void findValueIndicesForDepthColumn(const ClimateTargetPoint &basePoint,
+                                      const std::int64_t *depths,
+                                      std::size_t count,
+                                      std::size_t *outIndices) const noexcept {
+    tree_.searchDepthColumn(basePoint, depths, count, outIndices);
+  }
+
+  const T &valueAt(std::size_t idx) const noexcept { return values_[idx]; }
 
   // O(N) 暴力扫描对照接口，用于测试校验 R-Tree 剪枝与 Java 完全等价。
   const T &findValueBruteForce(const ClimateTargetPoint &target) const {

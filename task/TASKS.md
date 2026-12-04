@@ -754,3 +754,21 @@
 - **明确没做**：
   - 未运行真实 26.1 JVM 服务端/客户端全量差分，不声称线上原版等价；
   - 其余少量非核心/性能/表现层 `// TODO`（如实体热路径虚调用优化、部分粒子/步进音效、闪电苦力怕头颅掉落、`.snbt` 导出、`environment_attribute` 战利品 Provider、客户端 Win32 渲染模型与数据包标签热加载细节）仍诚实保留于源码中。
+
+---
+
+### 2026-12-04 — 审查并合并 `redstone-cpp-worldgen-opt` 区块生成与初始光照全链路优化（纯生成 4.13× 加速，148/148 CTest）
+
+- **审查范围（39 个文件，`+7,893 / -1,391` 行，零网络头违例）**：
+  - **SIMD 与噪声/密度求值**：`noise.cpp` / `noise_chunk.cpp` 引入 `#if defined(__SSE2__)` 保护的位精确 IEEE-754 Z-pair 矢量化三线性插值与垂直 Y 平面缓存；`density_function.cpp`、`noise_router.cpp`（基于纯度检查的原子单字 `prelimSlots` 缓存与分片 `cornerShards`）、`noise_chunk_generator.cpp`、`aquifer.cpp`。
+  - **气候 R-Tree、地表规则与结构地物**：`climate.cpp`（32-bit 紧凑坐标 + 按单调 `treeId` 索引的 TLS `LastLeafSlot` 缓存）、`surface_rules.cpp`（规则编译与 `fast8` 字节直读）、`feature.cpp`、`jigsaw.cpp`、`structure.cpp`、`carver.cpp`、`tree_feature.cpp`、`biome_source.cpp`、`chunk_generator.cpp`。
+  - **热路径元数据与区块存储/初始光照**：`block_tags.hpp/.cpp`（release-acquire 编译期 O(1) 位图 `blockHasTagId`）、`fluid.hpp/.cpp` 与 `heightmap.cpp`（每状态 1 字节 `blockStateFastFlags` 统一高度图/随机刻/流体标志）、`chunk_section.hpp/.cpp`（内联 `getBlockState` + `bits == 8` 快路径与 `lastPalette` 缓存）、`proto_chunk.hpp/.cpp`（懒刷脏列高度图 + `heightmapMutex_`）、`initial_chunk_lighter.cpp` 与 `spsc_ring.hpp`。
+- **审查发现与合并加固（3 处）**：
+  1. `src/world/light/spsc_ring.hpp`：`TaskQueue` 新增 `data_` 裸指针缓存但未禁用默认拷贝/更新移动语义，补齐 deleted copy 与安全 move 构造/赋值防止悬垂指针。
+  2. `src/world/chunk/chunk_section.cpp`：`BlockSection::set` 的 `bits == 8` 快路径改用 `std::atomic_ref<std::uint16_t>(nonEmpty).store(..., relaxed)`，与 `updateSectionCounters` 及光照并发修复保持一致。
+  3. `src/world/light/initial_chunk_lighter.cpp`：3 处 `fast8` 字节视图入口补充 `v.packedWords.size() >= 512` 越界防护。
+- **构建、全量回归与实测吞吐**：
+  - `cmake --build build -j8`：全部目标 0 错误。
+  - `ctest --test-dir build --output-on-failure -j6`：**148 / 148 全部通过**（`33.89 s`，全量测试耗时较合并前 `41.94 s` 下降 19%；其中 `worldgen_g3_structures` `2.35s → 0.78s`、`worldgen_g2_terrain` `1.65s → 0.65s`、`worldgen_carver` `1.65s → 0.57s`、`worldgen_g3_features` `2.13s → 0.87s`）。
+  - `worldgen_throughput_benchmark --size 32`（1,024 区块）：纯生成 **`787.6 chunks/s`**（`1,300.2 ms`，`1.27 ms/chunk`，较基线 `190.6 chunks/s` 提升 **4.13×**）；`--size 32 --light --install`：含完整异步双光层 **`407.3 lit chunks/s`**（`2,514.2 ms`，较基线 `179.2 lit chunks/s` 提升 **2.27×**，`light_correct=1024/1024`、`install_mismatch=0/6144`）。
+- **明确没做**：未执行真实 26.1 JVM 服务端整图同种子差分测试。

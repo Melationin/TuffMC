@@ -58,6 +58,16 @@ public:
 
   bool shouldScheduleFluidUpdate() const noexcept override { return false; }
 
+  int skipSamplingAboveY() const noexcept override {
+    return std::numeric_limits<int>::min();
+  }
+  bool isGlobalAirAtOrAbove(int minY) const noexcept override {
+    return fluidPicker_.isAirAtOrAbove(minY);
+  }
+  BlockState globalFluidAt(int blockY) const noexcept override {
+    return fluidPicker_.at(0, blockY, 0).at(blockY);
+  }
+
 private:
   FluidPicker fluidPicker_;
 };
@@ -162,9 +172,23 @@ public:
       return lavaState_;
     }
 
-    const int xAnchor = gridX(posX + kSampleOffsetX);
     const int yAnchor = gridY(posY + kSampleOffsetY);
-    const int zAnchor = gridZ(posZ + kSampleOffsetZ);
+    if (colCache_.worldX != posX || colCache_.worldZ != posZ ||
+        colCache_.yAnchor != yAnchor) {
+      refillColumnCache(posX, posZ, yAnchor);
+    }
+
+    if (colCache_.uniformStatus.has_value()) {
+      const BlockState fluidAt = colCache_.uniformStatus->at(posY);
+      if (!(fluidAt.is(Blocks::WATER) &&
+            globalFluidPicker_.at(posX, posY - 1, posZ)
+                .at(posY - 1)
+                .is(Blocks::LAVA))) {
+        shouldScheduleFluidUpdate_ = false;
+        return fluidAt;
+      }
+    }
+
     int distanceSqr1 = std::numeric_limits<int>::max();
     int distanceSqr2 = std::numeric_limits<int>::max();
     int distanceSqr3 = std::numeric_limits<int>::max();
@@ -174,58 +198,34 @@ public:
     int closestIndex3 = 0;
     int closestIndex4 = 0;
 
-    const int baseIndex = getIndex(xAnchor, yAnchor - 1, zAnchor);
-    for (int x1 = 0; x1 <= 1; ++x1) {
-      for (int y1 = -1; y1 <= 1; ++y1) {
-        for (int z1 = 0; z1 <= 1; ++z1) {
-          const int spacedGridX = xAnchor + x1;
-          const int spacedGridY = yAnchor + y1;
-          const int spacedGridZ = zAnchor + z1;
-          const int index =
-              baseIndex + x1 + (y1 + 1) * strideY_ + z1 * strideZ_;
-          auto &locSlot = aquiferLocationCache_[static_cast<std::size_t>(index)];
-          Pos location;
-          if (locSlot.has_value()) {
-            location = *locSlot;
-          } else {
-            AnyRandomSource rng = positionalRandomFactory_.at(
-                spacedGridX, spacedGridY, spacedGridZ);
-            location = Pos{fromGridX(spacedGridX, rng.nextInt(kXRange)),
-                           fromGridY(spacedGridY, rng.nextInt(kYRange)),
-                           fromGridZ(spacedGridZ, rng.nextInt(kZRange))};
-            locSlot = location;
-          }
-
-          const int dx = location.x - posX;
-          const int dy = location.y - posY;
-          const int dz = location.z - posZ;
-          const int newDistance = dx * dx + dy * dy + dz * dz;
-          if (distanceSqr1 >= newDistance) {
-            closestIndex4 = closestIndex3;
-            closestIndex3 = closestIndex2;
-            closestIndex2 = closestIndex1;
-            closestIndex1 = index;
-            distanceSqr4 = distanceSqr3;
-            distanceSqr3 = distanceSqr2;
-            distanceSqr2 = distanceSqr1;
-            distanceSqr1 = newDistance;
-          } else if (distanceSqr2 >= newDistance) {
-            closestIndex4 = closestIndex3;
-            closestIndex3 = closestIndex2;
-            closestIndex2 = index;
-            distanceSqr4 = distanceSqr3;
-            distanceSqr3 = distanceSqr2;
-            distanceSqr2 = newDistance;
-          } else if (distanceSqr3 >= newDistance) {
-            closestIndex4 = closestIndex3;
-            closestIndex3 = index;
-            distanceSqr4 = distanceSqr3;
-            distanceSqr3 = newDistance;
-          } else if (distanceSqr4 >= newDistance) {
-            closestIndex4 = index;
-            distanceSqr4 = newDistance;
-          }
-        }
+    for (int i = 0; i < 12; ++i) {
+      const int dy = colCache_.cellLocY[i] - posY;
+      const int newDistance = colCache_.cellXzDistSq[i] + dy * dy;
+      const int index = colCache_.cellIdx[i];
+      if (distanceSqr1 >= newDistance) {
+        closestIndex4 = closestIndex3;
+        closestIndex3 = closestIndex2;
+        closestIndex2 = closestIndex1;
+        closestIndex1 = index;
+        distanceSqr4 = distanceSqr3;
+        distanceSqr3 = distanceSqr2;
+        distanceSqr2 = distanceSqr1;
+        distanceSqr1 = newDistance;
+      } else if (distanceSqr2 >= newDistance) {
+        closestIndex4 = closestIndex3;
+        closestIndex3 = closestIndex2;
+        closestIndex2 = index;
+        distanceSqr4 = distanceSqr3;
+        distanceSqr3 = distanceSqr2;
+        distanceSqr2 = newDistance;
+      } else if (distanceSqr3 >= newDistance) {
+        closestIndex4 = closestIndex3;
+        closestIndex3 = index;
+        distanceSqr4 = distanceSqr3;
+        distanceSqr3 = newDistance;
+      } else if (distanceSqr4 >= newDistance) {
+        closestIndex4 = index;
+        distanceSqr4 = newDistance;
       }
     }
 
@@ -303,7 +303,76 @@ public:
     return shouldScheduleFluidUpdate_;
   }
 
+  int skipSamplingAboveY() const noexcept override {
+    return skipSamplingAboveY_;
+  }
+  bool isGlobalAirAtOrAbove(int minY) const noexcept override {
+    return globalFluidPicker_.isAirAtOrAbove(minY);
+  }
+  BlockState globalFluidAt(int blockY) const noexcept override {
+    return globalFluidPicker_.at(0, blockY, 0).at(blockY);
+  }
+
 private:
+  struct ColumnCache {
+    int worldX = std::numeric_limits<int>::min();
+    int worldZ = std::numeric_limits<int>::min();
+    int yAnchor = std::numeric_limits<int>::min();
+    int cellLocY[12]{};
+    int cellXzDistSq[12]{};
+    int cellIdx[12]{};
+    std::optional<FluidStatus> uniformStatus;
+  };
+
+  void refillColumnCache(int posX, int posZ, int yAnchor) {
+    const int xAnchor = gridX(posX + kSampleOffsetX);
+    const int zAnchor = gridZ(posZ + kSampleOffsetZ);
+    const int baseIndex = getIndex(xAnchor, yAnchor - 1, zAnchor);
+    int i = 0;
+    for (int x1 = 0; x1 <= 1; ++x1) {
+      for (int y1 = -1; y1 <= 1; ++y1) {
+        for (int z1 = 0; z1 <= 1; ++z1) {
+          const int spacedGridX = xAnchor + x1;
+          const int spacedGridY = yAnchor + y1;
+          const int spacedGridZ = zAnchor + z1;
+          const int index =
+              baseIndex + x1 + (y1 + 1) * strideY_ + z1 * strideZ_;
+          auto &locSlot =
+              aquiferLocationCache_[static_cast<std::size_t>(index)];
+          Pos location;
+          if (locSlot.has_value()) {
+            location = *locSlot;
+          } else {
+            AnyRandomSource rng = positionalRandomFactory_.at(
+                spacedGridX, spacedGridY, spacedGridZ);
+            location = Pos{fromGridX(spacedGridX, rng.nextInt(kXRange)),
+                           fromGridY(spacedGridY, rng.nextInt(kYRange)),
+                           fromGridZ(spacedGridZ, rng.nextInt(kZRange))};
+            locSlot = location;
+          }
+          const int dx = location.x - posX;
+          const int dz = location.z - posZ;
+          colCache_.cellLocY[i] = location.y;
+          colCache_.cellXzDistSq[i] = dx * dx + dz * dz;
+          colCache_.cellIdx[i] = index;
+          ++i;
+        }
+      }
+    }
+    colCache_.worldX = posX;
+    colCache_.worldZ = posZ;
+    colCache_.yAnchor = yAnchor;
+    const FluidStatus &first = getAquiferStatus(colCache_.cellIdx[0]);
+    bool uniform = true;
+    for (int k = 1; k < 12; ++k) {
+      if (!(getAquiferStatus(colCache_.cellIdx[k]) == first)) {
+        uniform = false;
+        break;
+      }
+    }
+    colCache_.uniformStatus = uniform ? std::optional<FluidStatus>(first)
+                                      : std::nullopt;
+  }
   int getIndex(int gridX, int gridY, int gridZ) const noexcept {
     const int x = gridX - minGridX_;
     const int y = gridY - minGridY_;
@@ -509,6 +578,7 @@ private:
   int strideZ_ = 0;
   std::vector<std::optional<FluidStatus>> aquiferCache_;
   std::vector<std::optional<Pos>> aquiferLocationCache_;
+  ColumnCache colCache_;
 };
 
 } // namespace

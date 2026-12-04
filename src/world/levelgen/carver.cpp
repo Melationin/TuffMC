@@ -69,8 +69,10 @@ int floorInt(double v) noexcept {
   return v < static_cast<double>(i) ? i - 1 : i;
 }
 
-bool canReplaceBlock(std::string_view replaceableTag, const BlockState &state) {
-  const auto match = tuff::blockHasTag(state, replaceableTag);
+bool canReplaceBlock(const ConfiguredCarver &cfg, const BlockState &state) noexcept {
+  if (cfg.replaceableTagId != tuff::kInvalidBlockTagId) [[likely]]
+    return tuff::blockHasTagId(state, cfg.replaceableTagId);
+  const auto match = tuff::blockHasTag(state, cfg.replaceableTag);
   return match.value_or(false);
 }
 
@@ -156,7 +158,7 @@ bool carveEllipsoid(const ConfiguredCarver &cfg,
 
         const BlockState existing = chunk.getBlockState(worldX, worldY, worldZ);
         if (cfg.kind == CarverKind::NetherCave) {
-          if (canReplaceBlock(cfg.replaceableTag, existing)) {
+          if (canReplaceBlock(cfg, existing)) {
             const BlockState replacement =
                 worldY <= genCtx.minGenY + 31 ? kLava : kCaveAir;
             chunk.setBlockState(worldX, worldY, worldZ, replacement, 3);
@@ -168,7 +170,7 @@ bool carveEllipsoid(const ConfiguredCarver &cfg,
         if (existing.is(Blocks::GRASS_BLOCK) || existing.is(Blocks::MYCELIUM)) {
           hasGrass = true;
         }
-        if (!canReplaceBlock(cfg.replaceableTag, existing))
+        if (!canReplaceBlock(cfg, existing))
           continue;
         const std::optional<BlockState> state =
             getCarveState(cfg, genCtx, worldX, worldY, worldZ, aquifer);
@@ -177,7 +179,7 @@ bool carveEllipsoid(const ConfiguredCarver &cfg,
 
         chunk.setBlockState(worldX, worldY, worldZ, *state, 3);
         if (aquifer.shouldScheduleFluidUpdate() &&
-            !fluidStateOf(*state).isEmpty()) {
+            blockStateHasFluid(state->id())) {
           chunk.markPosForPostprocessing(worldX, worldY, worldZ);
         }
 
@@ -493,6 +495,7 @@ ConfiguredCarver parseConfiguredCarverJson(const picojson::value &v,
   out.yScale = parseFloatProviderJson(req(cfg, "yScale", id), id);
   out.lavaLevel = parseVerticalAnchorJson(req(cfg, "lava_level", id), id);
   out.replaceableTag = stripHash(asStr(req(cfg, "replaceable", id), id));
+  out.replaceableTagId = tuff::findBlockTagId(out.replaceableTag);
 
   if (out.kind == CarverKind::Canyon) {
     out.verticalRotation =

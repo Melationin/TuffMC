@@ -41,6 +41,17 @@ struct FluidPicker {
   FluidStatus at(int /*blockX*/, int blockY, int /*blockZ*/) const noexcept {
     return blockY < cutoff ? lavaStatus : seaStatus;
   }
+
+  bool isAirAtOrAbove(int minY) const noexcept {
+    if (minY < cutoff && !lavaStatus.fluidType.isAir() &&
+        minY < lavaStatus.fluidLevel) {
+      return false;
+    }
+    if (!seaStatus.fluidType.isAir() && minY < seaStatus.fluidLevel) {
+      return false;
+    }
+    return true;
+  }
 };
 
 using BlockStateFiller =
@@ -54,6 +65,13 @@ public:
   computeSubstance(const DensityFunctionContext &ctx, double density) = 0;
 
   virtual bool shouldScheduleFluidUpdate() const noexcept = 0;
+
+  virtual int skipSamplingAboveY() const noexcept {
+    return std::numeric_limits<int>::min();
+  }
+
+  virtual bool isGlobalAirAtOrAbove(int minY) const noexcept = 0;
+  virtual BlockState globalFluidAt(int blockY) const noexcept = 0;
 
   static std::unique_ptr<Aquifer> create(
       NoiseChunk &noiseChunk, ChunkTicketPos chunkPos, const NoiseRouter &router,

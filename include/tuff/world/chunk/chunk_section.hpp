@@ -435,8 +435,22 @@ public:
   BlockState getBlock(Pos pos) const noexcept {
     return getBlock(pos.x, pos.y, pos.z);
   }
-  BlockState getBlockState(int x, int y, int z) const;
+  BlockState getBlockState(int x, int y, int z) const noexcept {
+    if (isOutsideBuildHeight(y)) [[unlikely]]
+      return voidAirStateSlow();
+    const BlockSection &sec =
+        sections[static_cast<std::size_t>(sectionIndex(y))];
+    if (sec.hasOnlyAir())
+      return BlockState{};
+    return BlockState::fromId(
+        sec.get(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)));
+  }
   FluidState getFluidState(int x, int y, int z) const;
+
+private:
+  static BlockState voidAirStateSlow() noexcept;
+
+public:
 
   // 独占结构缓存（替代原本每格原子拷贝的 shared_ptr<void>），Proto 与 WorldChunk 共用。
   void *structureStartsRaw() const noexcept { return structureData_.get(); }

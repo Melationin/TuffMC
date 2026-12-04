@@ -292,6 +292,8 @@ struct ChunkStructureData {
   // 对应 26.1 StructureStart 的 references 语义：只有在被引用区块里读取起点，
   // 才能避免把邻区结构误判为落在本区块。
   std::map<std::string, std::vector<ChunkTicketPos>, std::less<>> references;
+  bool startsPopulated = false;
+  bool referencesPopulated = false;
 };
 
 // 与 BaseChunk::OpaqueUniquePtr 完全等价的删除器类型（见 chunk_section.hpp）。
@@ -338,6 +340,14 @@ public:
   double compute(const DensityFunctionContext &ctx) override;
   void fillArray(double *output, std::size_t count,
                  DensityContextProvider &provider) override;
+  bool intersectsBox(int minX, int minY, int minZ, int maxX, int maxY,
+                     int maxZ) const noexcept override {
+    if (!affectedBox_)
+      return false;
+    return !(maxX < affectedBox_->minX || minX > affectedBox_->maxX ||
+             maxY < affectedBox_->minY || minY > affectedBox_->maxY ||
+             maxZ < affectedBox_->minZ || minZ > affectedBox_->maxZ);
+  }
 
   bool isEmpty() const noexcept { return !affectedBox_.has_value(); }
   const std::vector<Rigid> &pieces() const noexcept { return pieces_; }

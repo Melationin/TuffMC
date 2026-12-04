@@ -252,9 +252,10 @@ bool matchesHolderSet(const BlockState &s, std::string_view tag,
 }
 
 bool validTreePos(const FeatureBlockAccess &region, Pos p) {
+  static const std::uint16_t kTag =
+      findBlockTagId("minecraft:replaceable_by_trees");
   const BlockState s = regionGetBlockState(region, p.x, p.y, p.z);
-  return s.isAir() ||
-         blockHasTag(s, "minecraft:replaceable_by_trees").value_or(false);
+  return s.isAir() || (kTag != kInvalidBlockTagId && blockHasTagId(s, kTag));
 }
 
 bool trunkValidTreePos(const ConfiguredFeature::TreeConfig &cfg,
@@ -272,10 +273,11 @@ bool trunkValidTreePos(const ConfiguredFeature::TreeConfig &cfg,
 
 bool isTrunkFree(const ConfiguredFeature::TreeConfig &cfg,
                  const FeatureBlockAccess &region, Pos p) {
+  static const std::uint16_t kLogs = findBlockTagId("minecraft:logs");
   if (trunkValidTreePos(cfg, region, p))
     return true;
   const BlockState s = regionGetBlockState(region, p.x, p.y, p.z);
-  return blockHasTag(s, "minecraft:logs").value_or(false);
+  return kLogs != kInvalidBlockTagId && blockHasTagId(s, kLogs);
 }
 
 bool isVineAt(const FeatureBlockAccess &region, Pos p) {
@@ -283,8 +285,9 @@ bool isVineAt(const FeatureBlockAccess &region, Pos p) {
 }
 
 bool isAirOrLeavesAt(const FeatureBlockAccess &region, Pos p) {
+  static const std::uint16_t kLeaves = findBlockTagId("minecraft:leaves");
   const BlockState s = regionGetBlockState(region, p.x, p.y, p.z);
-  return s.isAir() || blockHasTag(s, "minecraft:leaves").value_or(false);
+  return s.isAir() || (kLeaves != kInvalidBlockTagId && blockHasTagId(s, kLeaves));
 }
 
 void placeBelowTrunkBlock(const ConfiguredFeature::TreeConfig &cfg,

@@ -95,6 +95,13 @@ struct BuildNode {
   std::vector<std::unique_ptr<BuildNode>> children;
 };
 
+constexpr std::int64_t kFastCoordBound = 500000000LL;
+
+inline bool fitsFastCoord(std::int64_t v) noexcept {
+  return static_cast<std::uint64_t>(v + kFastCoordBound) <=
+         static_cast<std::uint64_t>(kFastCoordBound * 2);
+}
+
 inline std::int64_t
 flatNodeDistance(const RawClimateRTree::FlatNode &n,
                  const std::int64_t *target) noexcept {
@@ -102,15 +109,29 @@ flatNodeDistance(const RawClimateRTree::FlatNode &n,
   for (int i = 0; i < kDimensions; ++i) {
     const std::int64_t lo = n.min[i] - target[i];
     const std::int64_t hi = target[i] - n.max[i];
-    const std::int64_t d = lo > 0 ? lo : (hi > 0 ? hi : 0);
+    const std::int64_t d = std::max<std::int64_t>(std::max<std::int64_t>(lo, hi), 0);
     dist += d * d;
+  }
+  return dist;
+}
+
+inline std::int64_t
+flatNodeDistance32(const RawClimateRTree::FlatNode32 &n,
+                   const std::int32_t *target) noexcept {
+  std::int64_t dist = 0;
+  for (int i = 0; i < kDimensions; ++i) {
+    const std::int32_t lo = n.min[i] - target[i];
+    const std::int32_t hi = target[i] - n.max[i];
+    const std::int32_t d = std::max(std::max(lo, hi), 0);
+    dist += static_cast<std::int64_t>(d) * static_cast<std::int64_t>(d);
   }
   return dist;
 }
 
 void searchFlatRec(const RawClimateRTree::FlatNode *nodes,
                    std::uint32_t nodeIdx, const std::int64_t *target,
-                   std::int64_t &bestDist, std::uint32_t &bestLeafIdx) noexcept {
+                   std::int64_t minPossibleDist, std::int64_t &bestDist,
+                   std::uint32_t &bestLeafIdx) noexcept {
   const RawClimateRTree::FlatNode &node = nodes[nodeIdx];
   const std::uint32_t childBase = node.firstChildOrValue;
   const std::uint32_t count = node.childCount;
@@ -123,9 +144,35 @@ void searchFlatRec(const RawClimateRTree::FlatNode *nodes,
         bestDist = childDist;
         bestLeafIdx = childIdx;
       } else {
-        searchFlatRec(nodes, childIdx, target, bestDist, bestLeafIdx);
+        searchFlatRec(nodes, childIdx, target, minPossibleDist, bestDist,
+                      bestLeafIdx);
       }
-      if (bestDist == 0)
+      if (bestDist <= minPossibleDist)
+        return;
+    }
+  }
+}
+
+void searchFlatRec32(const RawClimateRTree::FlatNode32 *nodes,
+                     std::uint32_t nodeIdx, const std::int32_t *target,
+                     std::int64_t minPossibleDist, std::int64_t &bestDist,
+                     std::uint32_t &bestLeafIdx) noexcept {
+  const RawClimateRTree::FlatNode32 &node = nodes[nodeIdx];
+  const std::uint32_t childBase = node.firstChildOrValue;
+  const std::uint32_t count = node.childCount;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    const std::uint32_t childIdx = childBase + i;
+    const RawClimateRTree::FlatNode32 &child = nodes[childIdx];
+    const std::int64_t childDist = flatNodeDistance32(child, target);
+    if (bestDist > childDist) {
+      if (child.childCount == 0) {
+        bestDist = childDist;
+        bestLeafIdx = childIdx;
+      } else {
+        searchFlatRec32(nodes, childIdx, target, minPossibleDist, bestDist,
+                        bestLeafIdx);
+      }
+      if (bestDist <= minPossibleDist)
         return;
     }
   }
@@ -309,7 +356,67 @@ void flattenBuildTree(const BuildNode *root,
 struct LastLeafSlot {
   std::uint64_t treeId = 0;
   std::uint32_t nodeIdx = 0;
+  std::uint32_t lastD0Idx = UINT32_MAX;
+  std::uint32_t lastD1Idx = UINT32_MAX;
+  bool hasMonotonicMin = false;
+  bool hasMonotonicMax = false;
+  std::int32_t monoT[5]{};
+  std::int32_t monoDepth = 0;
 };
+
+thread_local std::array<LastLeafSlot, 16> gTlsLastLeaf{};
+
+void searchPointDepthRec32(const RawClimateRTree::FlatNode32 *nodes,
+                           std::uint32_t nodeIdx, const std::int32_t *target,
+                           std::int32_t dTarget, std::int64_t &bestDist,
+                           std::uint32_t &bestLeafIdx, bool &tied) noexcept {
+  const RawClimateRTree::FlatNode32 &node = nodes[nodeIdx];
+  const std::uint32_t childBase = node.firstChildOrValue;
+  const std::uint32_t count = node.childCount;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    const std::uint32_t childIdx = childBase + i;
+    const RawClimateRTree::FlatNode32 &child = nodes[childIdx];
+    if (child.min[4] > dTarget || child.max[4] < dTarget)
+      continue;
+    if (child.childCount == 0) {
+      if (child.min[4] != dTarget || child.max[4] != dTarget)
+        continue;
+      const std::int64_t dist = flatNodeDistance32(child, target);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestLeafIdx = childIdx;
+        tied = false;
+      } else if (dist == bestDist && childIdx != bestLeafIdx) {
+        tied = true;
+      }
+      if (bestDist == 0 && tied)
+        return;
+    } else {
+      const std::int64_t childDist = flatNodeDistance32(child, target);
+      if (childDist <= bestDist) {
+        searchPointDepthRec32(nodes, childIdx, target, dTarget, bestDist,
+                              bestLeafIdx, tied);
+        if (bestDist == 0 && tied)
+          return;
+      }
+    }
+  }
+}
+
+inline std::int64_t
+flatNodeDistanceNonDepth32(const RawClimateRTree::FlatNode32 &n,
+                           const std::int32_t *target) noexcept {
+  std::int64_t dist = 0;
+  for (int i = 0; i < kDimensions; ++i) {
+    if (i == 4)
+      continue;
+    const std::int32_t lo = n.min[i] - target[i];
+    const std::int32_t hi = target[i] - n.max[i];
+    const std::int32_t d = std::max(std::max(lo, hi), 0);
+    dist += static_cast<std::int64_t>(d) * static_cast<std::int64_t>(d);
+  }
+  return dist;
+}
 
 } // namespace
 
@@ -335,6 +442,75 @@ RawClimateRTree::build(const std::vector<ClimateParameterPoint> &points) {
   }
   auto root = buildTree(std::move(leaves));
   flattenBuildTree(root.get(), tree.nodes_);
+
+  bool allFit32 = true;
+  for (const auto &n : tree.nodes_) {
+    for (int d = 0; d < kDimensions; ++d) {
+      if (!fitsFastCoord(n.min[d]) || !fitsFastCoord(n.max[d])) {
+        allFit32 = false;
+        break;
+      }
+    }
+    if (!allFit32)
+      break;
+  }
+  if (allFit32) {
+    tree.nodes32_.resize(tree.nodes_.size());
+    for (std::size_t i = 0; i < tree.nodes_.size(); ++i) {
+      const auto &src = tree.nodes_[i];
+      auto &dst = tree.nodes32_[i];
+      for (int d = 0; d < kDimensions; ++d) {
+        dst.min[d] = static_cast<std::int32_t>(src.min[d]);
+        dst.max[d] = static_cast<std::int32_t>(src.max[d]);
+      }
+      dst.firstChildOrValue = src.firstChildOrValue;
+      dst.childCount = src.childCount;
+    }
+
+    // Detect if almost all leaves sit at 1 or 2 point-depth planes (e.g., Overworld
+    // has ~3795 leaves at depth=0, ~3795 at depth=10000, and only 3 cave/deep_dark leaves).
+    std::unordered_map<std::int32_t, std::size_t> pointDepthCounts;
+    for (const auto &n : tree.nodes32_) {
+      if (n.childCount == 0 && n.min[4] == n.max[4]) {
+        ++pointDepthCounts[n.min[4]];
+      }
+    }
+    std::vector<std::pair<std::size_t, std::int32_t>> ranked;
+    ranked.reserve(pointDepthCounts.size());
+    for (const auto &[dVal, cnt] : pointDepthCounts)
+      ranked.emplace_back(cnt, dVal);
+    std::sort(ranked.begin(), ranked.end(),
+              [](const auto &a, const auto &b) { return a.first > b.first; });
+
+    if (!ranked.empty() && ranked[0].first > 32) {
+      const std::int32_t d0 = ranked[0].second;
+      const bool hasD1 = (ranked.size() >= 2 && ranked[1].first > 32);
+      const std::int32_t d1 = hasD1 ? ranked[1].second : 0;
+      std::vector<ExtraDepthLeaf> extras;
+      bool tooMany = false;
+      for (std::uint32_t idx = 0; idx < tree.nodes32_.size(); ++idx) {
+        const auto &n = tree.nodes32_[idx];
+        if (n.childCount != 0)
+          continue;
+        if (n.min[4] == d0 && n.max[4] == d0)
+          continue;
+        if (hasD1 && n.min[4] == d1 && n.max[4] == d1)
+          continue;
+        if (extras.size() >= 32) {
+          tooMany = true;
+          break;
+        }
+        extras.push_back(ExtraDepthLeaf{n, idx});
+      }
+      if (!tooMany) {
+        tree.depthFastMode_ = true;
+        tree.hasFastDepth1_ = hasD1;
+        tree.fastDepth0_ = d0;
+        tree.fastDepth1_ = d1;
+        tree.extraDepthLeaves_ = std::move(extras);
+      }
+    }
+  }
   return tree;
 }
 
@@ -342,27 +518,258 @@ std::size_t
 RawClimateRTree::search(const ClimateTargetPoint &target) const noexcept {
   if (nodes_.empty())
     return 0;
+
+  LastLeafSlot &slot = gTlsLastLeaf[treeId_ & 15u];
+
+  if (!nodes32_.empty() && fitsFastCoord(target.temperature) &&
+      fitsFastCoord(target.humidity) && fitsFastCoord(target.continentalness) &&
+      fitsFastCoord(target.erosion) && fitsFastCoord(target.depth) &&
+      fitsFastCoord(target.weirdness)) [[likely]] {
+    const RawClimateRTree::FlatNode32 *nodes = nodes32_.data();
+    if (nodes[0].childCount == 0)
+      return nodes[0].firstChildOrValue;
+
+    const std::int32_t t32[kDimensions]{
+        static_cast<std::int32_t>(target.temperature),
+        static_cast<std::int32_t>(target.humidity),
+        static_cast<std::int32_t>(target.continentalness),
+        static_cast<std::int32_t>(target.erosion),
+        static_cast<std::int32_t>(target.depth),
+        static_cast<std::int32_t>(target.weirdness),
+        0,
+    };
+
+    if (slot.treeId == treeId_ && slot.nodeIdx < nodes32_.size()) {
+      const bool sameXZ =
+          t32[0] == slot.monoT[0] && t32[1] == slot.monoT[1] &&
+          t32[2] == slot.monoT[2] && t32[3] == slot.monoT[3] &&
+          t32[5] == slot.monoT[4];
+      if (sameXZ) {
+        if ((slot.hasMonotonicMin && t32[4] <= slot.monoDepth) ||
+            (slot.hasMonotonicMax && t32[4] >= slot.monoDepth)) {
+          return nodes[slot.nodeIdx].firstChildOrValue;
+        }
+      }
+    }
+
+    const std::int64_t rootDist = flatNodeDistance32(nodes[0], t32);
+
+    std::int64_t bestDist = std::numeric_limits<std::int64_t>::max();
+    std::uint32_t bestLeafIdx = UINT32_MAX;
+    if (slot.treeId == treeId_ && slot.nodeIdx < nodes32_.size()) {
+      bestDist = flatNodeDistance32(nodes[slot.nodeIdx], t32);
+      if (bestDist <= rootDist) {
+        // Already optimal; record monotonic proof if on root depth boundary.
+        const auto &leaf = nodes[slot.nodeIdx];
+        if (t32[4] <= nodes[0].min[4] && leaf.min[4] == nodes[0].min[4]) {
+          slot.hasMonotonicMin = true;
+          slot.hasMonotonicMax = false;
+          slot.monoT[0] = t32[0];
+          slot.monoT[1] = t32[1];
+          slot.monoT[2] = t32[2];
+          slot.monoT[3] = t32[3];
+          slot.monoT[4] = t32[5];
+          slot.monoDepth = t32[4];
+        } else if (t32[4] >= nodes[0].max[4] && leaf.max[4] == nodes[0].max[4]) {
+          slot.hasMonotonicMax = true;
+          slot.hasMonotonicMin = false;
+          slot.monoT[0] = t32[0];
+          slot.monoT[1] = t32[1];
+          slot.monoT[2] = t32[2];
+          slot.monoT[3] = t32[3];
+          slot.monoT[4] = t32[5];
+          slot.monoDepth = t32[4];
+        }
+        return leaf.firstChildOrValue;
+      }
+      bestLeafIdx = slot.nodeIdx;
+    }
+
+    searchFlatRec32(nodes, 0u, t32, rootDist, bestDist, bestLeafIdx);
+    slot.treeId = treeId_;
+    slot.nodeIdx = bestLeafIdx;
+    const auto &winLeaf = nodes[bestLeafIdx];
+    slot.hasMonotonicMin =
+        (t32[4] <= nodes[0].min[4] && winLeaf.min[4] == nodes[0].min[4]);
+    slot.hasMonotonicMax =
+        (t32[4] >= nodes[0].max[4] && winLeaf.max[4] == nodes[0].max[4]);
+    if (slot.hasMonotonicMin || slot.hasMonotonicMax) {
+      slot.monoT[0] = t32[0];
+      slot.monoT[1] = t32[1];
+      slot.monoT[2] = t32[2];
+      slot.monoT[3] = t32[3];
+      slot.monoT[4] = t32[5];
+      slot.monoDepth = t32[4];
+    }
+    return winLeaf.firstChildOrValue;
+  }
+
   const RawClimateRTree::FlatNode *nodes = nodes_.data();
   if (nodes[0].childCount == 0)
     return nodes[0].firstChildOrValue;
 
   const std::array<std::int64_t, kDimensions> arr = target.toParameterArray();
-  thread_local std::array<LastLeafSlot, 16> tlsLastLeaf{};
-  LastLeafSlot &slot = tlsLastLeaf[treeId_ & 15u];
+  const std::int64_t rootDist = flatNodeDistance(nodes[0], arr.data());
 
   std::int64_t bestDist = std::numeric_limits<std::int64_t>::max();
   std::uint32_t bestLeafIdx = UINT32_MAX;
   if (slot.treeId == treeId_ && slot.nodeIdx < nodes_.size()) {
     bestDist = flatNodeDistance(nodes[slot.nodeIdx], arr.data());
-    if (bestDist == 0)
+    if (bestDist <= rootDist)
       return nodes[slot.nodeIdx].firstChildOrValue;
     bestLeafIdx = slot.nodeIdx;
   }
 
-  searchFlatRec(nodes, 0u, arr.data(), bestDist, bestLeafIdx);
+  searchFlatRec(nodes, 0u, arr.data(), rootDist, bestDist, bestLeafIdx);
   slot.treeId = treeId_;
   slot.nodeIdx = bestLeafIdx;
+  slot.hasMonotonicMin = false;
+  slot.hasMonotonicMax = false;
   return nodes[bestLeafIdx].firstChildOrValue;
+}
+
+void RawClimateRTree::searchDepthColumn(
+    const ClimateTargetPoint &basePoint, const std::int64_t *depths,
+    std::size_t count, std::size_t *outValueIndices) const noexcept {
+  if (count == 0)
+    return;
+  if (!depthFastMode_ || nodes32_.empty() || nodes32_[0].childCount == 0 ||
+      !fitsFastCoord(basePoint.temperature) ||
+      !fitsFastCoord(basePoint.humidity) ||
+      !fitsFastCoord(basePoint.continentalness) ||
+      !fitsFastCoord(basePoint.erosion) ||
+      !fitsFastCoord(basePoint.weirdness)) {
+    ClimateTargetPoint pt = basePoint;
+    for (std::size_t i = 0; i < count; ++i) {
+      pt.depth = depths[i];
+      outValueIndices[i] = search(pt);
+    }
+    return;
+  }
+
+  const FlatNode32 *nodes = nodes32_.data();
+  LastLeafSlot &slot = gTlsLastLeaf[treeId_ & 15u];
+  if (slot.treeId != treeId_) {
+    slot.treeId = treeId_;
+    slot.nodeIdx = UINT32_MAX;
+    slot.lastD0Idx = UINT32_MAX;
+    slot.lastD1Idx = UINT32_MAX;
+    slot.hasMonotonicMin = false;
+    slot.hasMonotonicMax = false;
+  }
+
+  std::int32_t t32[kDimensions]{
+      static_cast<std::int32_t>(basePoint.temperature),
+      static_cast<std::int32_t>(basePoint.humidity),
+      static_cast<std::int32_t>(basePoint.continentalness),
+      static_cast<std::int32_t>(basePoint.erosion),
+      fastDepth0_,
+      static_cast<std::int32_t>(basePoint.weirdness),
+      0,
+  };
+
+  std::int64_t c0 = std::numeric_limits<std::int64_t>::max();
+  std::uint32_t idx0 = UINT32_MAX;
+  bool tied0 = false;
+  if (slot.lastD0Idx < nodes32_.size()) {
+    idx0 = slot.lastD0Idx;
+    c0 = flatNodeDistance32(nodes[idx0], t32);
+  }
+  searchPointDepthRec32(nodes, 0u, t32, fastDepth0_, c0, idx0, tied0);
+  if (idx0 != UINT32_MAX)
+    slot.lastD0Idx = idx0;
+
+  std::int64_t c1 = std::numeric_limits<std::int64_t>::max();
+  std::uint32_t idx1 = UINT32_MAX;
+  bool tied1 = false;
+  if (hasFastDepth1_) {
+    t32[4] = fastDepth1_;
+    if (slot.lastD1Idx < nodes32_.size()) {
+      idx1 = slot.lastD1Idx;
+      c1 = flatNodeDistance32(nodes[idx1], t32);
+    }
+    searchPointDepthRec32(nodes, 0u, t32, fastDepth1_, c1, idx1, tied1);
+    if (idx1 != UINT32_MAX)
+      slot.lastD1Idx = idx1;
+  }
+
+  const std::size_t extraCount = extraDepthLeaves_.size();
+  std::array<std::int64_t, 32> cExtra{};
+  for (std::size_t k = 0; k < extraCount; ++k) {
+    cExtra[k] = flatNodeDistanceNonDepth32(extraDepthLeaves_[k].node, t32);
+  }
+
+  std::uint32_t lastWinnerNode = slot.nodeIdx;
+  for (std::size_t i = 0; i < count; ++i) {
+    const std::int64_t depth64 = depths[i];
+    if (!fitsFastCoord(depth64)) {
+      if (lastWinnerNode < nodes32_.size()) {
+        slot.nodeIdx = lastWinnerNode;
+        slot.hasMonotonicMin = false;
+        slot.hasMonotonicMax = false;
+      }
+      ClimateTargetPoint pt = basePoint;
+      pt.depth = depth64;
+      outValueIndices[i] = search(pt);
+      lastWinnerNode = slot.nodeIdx;
+      continue;
+    }
+
+    const std::int32_t d = static_cast<std::int32_t>(depth64);
+    const std::int64_t dd0 = static_cast<std::int64_t>(d - fastDepth0_);
+    std::int64_t bestD = c0 + dd0 * dd0;
+    std::uint32_t bestNode = idx0;
+    bool bestTied = tied0;
+
+    if (hasFastDepth1_) {
+      const std::int64_t dd1 = static_cast<std::int64_t>(d - fastDepth1_);
+      const std::int64_t dist1 = c1 + dd1 * dd1;
+      if (dist1 < bestD) {
+        bestD = dist1;
+        bestNode = idx1;
+        bestTied = tied1;
+      } else if (dist1 == bestD) {
+        bestTied = true;
+      }
+    }
+
+    for (std::size_t k = 0; k < extraCount; ++k) {
+      const ExtraDepthLeaf &ex = extraDepthLeaves_[k];
+      const std::int32_t lo = ex.node.min[4] - d;
+      const std::int32_t hi = d - ex.node.max[4];
+      const std::int32_t dd = std::max(std::max(lo, hi), 0);
+      const std::int64_t distK =
+          cExtra[k] + static_cast<std::int64_t>(dd) * static_cast<std::int64_t>(dd);
+      if (distK < bestD) {
+        bestD = distK;
+        bestNode = ex.nodeIdx;
+        bestTied = false;
+      } else if (distK == bestD) {
+        bestTied = true;
+      }
+    }
+
+    if (!bestTied && bestNode != UINT32_MAX) [[likely]] {
+      outValueIndices[i] = nodes[bestNode].firstChildOrValue;
+      lastWinnerNode = bestNode;
+    } else {
+      if (lastWinnerNode < nodes32_.size()) {
+        slot.nodeIdx = lastWinnerNode;
+        slot.hasMonotonicMin = false;
+        slot.hasMonotonicMax = false;
+      }
+      ClimateTargetPoint pt = basePoint;
+      pt.depth = depth64;
+      outValueIndices[i] = search(pt);
+      lastWinnerNode = slot.nodeIdx;
+    }
+  }
+
+  if (lastWinnerNode < nodes32_.size()) {
+    slot.nodeIdx = lastWinnerNode;
+    slot.hasMonotonicMin = false;
+    slot.hasMonotonicMax = false;
+  }
 }
 
 } // namespace detail

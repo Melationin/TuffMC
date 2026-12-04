@@ -37,7 +37,7 @@
 
 以下均为独立子系统离线基准实测数据（测试环境：Intel Core i9-13980HX、Release + `jemalloc`），用于反映热路径单核/子系统吞吐，**不代表完整在线多人负载的端到端等价**：
 
-- **主世界并发生成 + 异步光照（`worldgen_throughput_benchmark`，32×32 = 1,024 FULL 区块）**：纯生成 **190.6 chunks/s**（5.37 s），含完整异步双光层发布 **179.2 lit chunks/s**（5.71 s，1,024/1,024 光照校验通过，安装进 `World` 仅 24.9 ms）
+- **主世界并发生成 + 异步光照（`worldgen_throughput_benchmark`，32×32 = 1,024 FULL 区块）**：纯生成 **787.6 chunks/s**（1.30 s，1.27 ms/chunk），含完整异步双光层发布 **407.3 lit chunks/s**（2.51 s，1,024/1,024 光照校验通过、`0/6144` 安装偏差，安装进 `World` 仅 26.4 ms）
 - **世吞红石负载（`tuff_tick_benchmark`，3,000 tick / 70,111 方块 / 2,916 区块 / 峰值 5,187 移动活塞）**：每 tick 中位数 **7.41 ms**，64 项直接映射区块查找缓存命中率 **99.72%**
 - **随机刻（`tuff_random_tick_benchmark`，9,000 区块 / 2.87 亿非空气方块 / `randomTickSpeed=3`）**：随机刻阶段中位数 **3.47 ms/tick**，整刻中位数 **3.89 ms/tick**
 - **自然刷怪（`natural_spawn_benchmark`，1 玩家 / 289 区块 / 70 怪物上限稳态）**：中位数 **28.8 µs/tick**（目标 < 300 µs；0 玩家时 0.016 µs）

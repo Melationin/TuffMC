@@ -85,6 +85,7 @@ public:
 
 private:
   ClimateParameterList<std::string> parameters_;
+  std::vector<std::string> cachedPossibleBiomes_;
 };
 
 // 末地生物群系源（`TheEndBiomeSource.java`）：中心圆盘 <= 4096 区块平方内为 `the_end`，

@@ -21,7 +21,7 @@ namespace worldgen_math {
 
 inline int floorDivInt(double v) noexcept {
   const int i = static_cast<int>(v);
-  return v < static_cast<double>(i) ? i - 1 : i;
+  return i - static_cast<int>(v < static_cast<double>(i));
 }
 
 inline std::int64_t lfloor(double v) noexcept {
@@ -57,6 +57,12 @@ inline constexpr double clampedLerp(double factor, double minVal,
   if (factor < 0.0)
     return minVal;
   return factor > 1.0 ? maxVal : lerp(factor, minVal, maxVal);
+}
+
+inline double wrapNoiseCoord(double x) noexcept {
+  if (x > -16777216.0 && x < 16777216.0)
+    return x;
+  return x - static_cast<double>(lfloor(x / 3.3554432E7 + 0.5)) * 3.3554432E7;
 }
 
 } // namespace worldgen_math
@@ -128,10 +134,20 @@ public:
   explicit ImprovedNoise(RandomSource &random);
 
   double noise(double x, double y, double z) const noexcept {
-    return noise(x, y, z, 0.0, 0.0);
+    return noiseNoScale(x, y, z);
   }
+  double noiseNoScale(double x, double y, double z) const noexcept;
   double noise(double x, double y, double z, double yScale,
                double yFudge) const noexcept;
+  double noiseXZ(double x, double z) const noexcept;
+  double noiseXY(double x, double y) const noexcept;
+  void addNoiseColumn(double x, const double *ys, std::size_t count, double z,
+                      double inputFactor, double amplitude, double valueFactor,
+                      double *out, bool ysNoWrap = false) const noexcept;
+  void addNoiseColumnSmeared(double x, const double *ys, std::size_t count,
+                             double z, double powFactor, double yScale,
+                             double invPow, double *out,
+                             bool ysNoWrap = false) const noexcept;
   double noiseWithDerivative(double x, double y, double z,
                              std::array<double, 3> &derivativeOut) const noexcept;
 
@@ -146,6 +162,9 @@ private:
   }
   double sampleAndLerp(int x, int y, int z, double xr, double yr, double zr,
                        double yrOriginal) const noexcept;
+  double sampleAndLerpWithAlphas(int x, int y, int z, double xr, double yr,
+                                 double zr, double xAlpha, double yAlpha,
+                                 double zAlpha) const noexcept;
   double sampleWithDerivative(int x, int y, int z, double xr, double yr,
                               double zr,
                               std::array<double, 3> &derivativeOut) const noexcept;
@@ -154,6 +173,12 @@ private:
   double xo_ = 0.0;
   double yo_ = 0.0;
   double zo_ = 0.0;
+  int yoFloor_ = 0;
+  int zoFloor_ = 0;
+  double yoFrac_ = 0.0;
+  double yoAlpha_ = 0.0;
+  double zoFrac_ = 0.0;
+  double zoAlpha_ = 0.0;
 };
 
 // 多八度分形噪声（对齐 `PerlinNoise.java`）。
@@ -175,6 +200,10 @@ public:
   }
   double getValue(double x, double y, double z, double yScale,
                   double yFudge) const noexcept;
+  double getValueXZ(double x, double z) const noexcept;
+  double getValueXY(double x, double y) const noexcept;
+  void getValueColumn(double x, const double *ys, std::size_t count, double z,
+                      double *out) const noexcept;
   double maxValue() const noexcept { return maxValue_; }
   double maxBrokenValue(double yScale) const noexcept {
     return edgeValue(yScale + 2.0);
@@ -186,13 +215,7 @@ public:
   const std::vector<double> &amplitudes() const noexcept { return amplitudes_; }
 
   static double wrap(double x) noexcept {
-    // |x| < 3.3554432E7 / 2 时 x / 3.3554432E7 + 0.5 落在 [0, 1) 内，
-    // 原式中的 lfloor 恒为 0（负端点同理），直接返回 x 与逐位结果一致。
-    if (x > -16777216.0 && x < 16777216.0)
-      return x;
-    return x -
-           static_cast<double>(worldgen_math::lfloor(x / 3.3554432E7 + 0.5)) *
-               3.3554432E7;
+    return worldgen_math::wrapNoiseCoord(x);
   }
 
 private:
@@ -216,6 +239,7 @@ private:
   std::vector<double> amplitudes_;
   double lowestFreqValueFactor_ = 0.0;
   double lowestFreqInputFactor_ = 0.0;
+  double maxInputFactor_ = 0.0;
   double maxValue_ = 0.0;
 };
 
@@ -240,6 +264,10 @@ public:
                                              const NoiseParameters &parameters);
 
   double getValue(double x, double y, double z) const noexcept;
+  double getValueXZ(double x, double z) const noexcept;
+  double getValueXY(double x, double y) const noexcept;
+  void getValueColumn(double x, const double *ys, std::size_t count, double z,
+                      double *out) const noexcept;
   double maxValue() const noexcept { return maxValue_; }
   const NoiseParameters &parameters() const noexcept { return parameters_; }
 
@@ -269,6 +297,8 @@ public:
 
   BlendedNoise withNewRandom(RandomSource &terrainRandom) const;
   double compute(int blockX, int blockY, int blockZ) const noexcept;
+  void computeColumn(int blockX, int baseY, int stepY, std::size_t count,
+                     int blockZ, double *out) const noexcept;
 
   double minValue() const noexcept { return -maxValue_; }
   double maxValue() const noexcept { return maxValue_; }

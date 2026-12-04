@@ -65,8 +65,12 @@ WorldGenRegion::WorldGenRegion(
     std::vector<std::shared_ptr<BaseChunk>> pinnedChunks,
     bool skyLightEnabled, std::shared_ptr<const LightOpticalTable> optical)
     : step_(step), center_(center), cache_(std::move(squareCache)),
-      pinned_(std::move(pinnedChunks)), radius_(radius),
-      stride_(radius * 2 + 1), worldSeed_(worldSeed),
+      pinned_(std::move(pinnedChunks)), centerX_(center.pos().x),
+      centerZ_(center.pos().z), radius_(radius), stride_(radius * 2 + 1),
+      writeRadius_(step.blockStateWriteRadius()),
+      maxDepDist_(static_cast<int>(step.directDependencies().size()) - 1),
+      targetStatus_(step.targetStatus()), worldSeed_(worldSeed),
+      biomeZoomSeed_(BiomeManager::obfuscateSeed(worldSeed)),
       skyLightEnabled_(skyLightEnabled), optical_(std::move(optical)) {
   const std::size_t expected = static_cast<std::size_t>(stride_) * stride_;
   if (cache_.size() != expected) {
@@ -76,33 +80,37 @@ WorldGenRegion::WorldGenRegion(
 }
 
 bool WorldGenRegion::hasChunk(int chunkX, int chunkZ) const noexcept {
-  const int dx = std::abs(chunkX - center_.pos().x);
-  const int dz = std::abs(chunkZ - center_.pos().z);
+  const int dx = std::abs(chunkX - centerX_);
+  const int dz = std::abs(chunkZ - centerZ_);
   const int dist = std::max(dx, dz);
-  return static_cast<std::size_t>(dist) < step_.directDependencies().size();
+  return dist <= maxDepDist_;
 }
 
 BaseChunk *WorldGenRegion::getChunkIfAllowed(int chunkX, int chunkZ,
                                              ChunkStatusId minStatus) const {
-  const int dx = chunkX - center_.pos().x;
-  const int dz = chunkZ - center_.pos().z;
-  const int dist = std::max(std::abs(dx), std::abs(dz));
-  if (static_cast<std::size_t>(dist) >= step_.directDependencies().size() &&
-      dist != 0) {
-    return nullptr;
+  if (chunkX == centerX_ && chunkZ == centerZ_) [[likely]] {
+    return static_cast<int>(minStatus) <= static_cast<int>(targetStatus_)
+               ? &center_
+               : nullptr;
   }
-  if (dist == 0) {
-    if (static_cast<int>(minStatus) > static_cast<int>(step_.targetStatus()))
-      return nullptr;
-    return &center_;
+  const int dx = chunkX - centerX_;
+  const int dz = chunkZ - centerZ_;
+  const int adx = dx < 0 ? -dx : dx;
+  const int adz = dz < 0 ? -dz : dz;
+  const int dist = adx > adz ? adx : adz;
+  if (dist > radius_ || dist > maxDepDist_)
+    return nullptr;
+  if (minStatus == ChunkStatusId::Empty) [[likely]] {
+    const std::size_t idx =
+        static_cast<std::size_t>(dz + radius_) * static_cast<std::size_t>(stride_) +
+        static_cast<std::size_t>(dx + radius_);
+    return cache_[idx];
   }
   const ChunkStatusId maxAllowed = step_.directDependencies().get(dist);
   if (static_cast<int>(minStatus) > static_cast<int>(maxAllowed))
     return nullptr;
-  if (std::abs(dx) > radius_ || std::abs(dz) > radius_)
-    return nullptr;
   const std::size_t idx =
-      static_cast<std::size_t>(dz + radius_) * stride_ +
+      static_cast<std::size_t>(dz + radius_) * static_cast<std::size_t>(stride_) +
       static_cast<std::size_t>(dx + radius_);
   BaseChunk *chunk = cache_[idx];
   if (!chunk)
@@ -144,16 +152,12 @@ BaseChunk &WorldGenRegion::getChunk(int chunkX, int chunkZ,
 }
 
 bool WorldGenRegion::ensureCanWrite(int x, int y, int z) const noexcept {
-  if (center_.isOutsideBuildHeight(y))
+  if (writeRadius_ < 0 || center_.isOutsideBuildHeight(y))
     return false;
-  const int writeRadius = step_.blockStateWriteRadius();
-  if (writeRadius < 0)
-    return false;
-  const int cx = x >> 4;
-  const int cz = z >> 4;
-  const int dx = std::abs(cx - center_.pos().x);
-  const int dz = std::abs(cz - center_.pos().z);
-  return dx <= writeRadius && dz <= writeRadius;
+  const int dx = (x >> 4) - centerX_;
+  const int dz = (z >> 4) - centerZ_;
+  return (dx >= -writeRadius_ && dx <= writeRadius_) &&
+         (dz >= -writeRadius_ && dz <= writeRadius_);
 }
 
 BlockState WorldGenRegion::getBlockState(int x, int y, int z) const {
@@ -214,7 +218,7 @@ std::string_view WorldGenRegion::getBiome(Pos pos) const {
   // `BiomeManager` 每次构造只做一次种子混淆（8 字节 SHA-256），无状态、可并发。
   // TODO(S-0 遗留/S-4): `obfuscateSeed` 每次调用做一次 8 字节 SHA-256；生成期只在
   // 每个 SPAWN 区块取一次中心群系，量级可接受。若 S-4 热路径需要，可在区域里缓存。
-  const BiomeManager manager(BiomeManager::obfuscateSeed(worldSeed_));
+  const BiomeManager manager(biomeZoomSeed_);
   const BiomeManager::NoiseBiomeReader reader =
       [this](int quartX, int quartY, int quartZ) {
         return getNoiseBiome(quartX, quartY, quartZ);

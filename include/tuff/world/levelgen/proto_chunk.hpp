@@ -131,7 +131,9 @@ public:
   }
   void setPersistedStatus(ChunkStatusId status);
 
-  BlockState getBlockState(int x, int y, int z) const;
+  BlockState getBlockState(int x, int y, int z) const noexcept {
+    return BaseChunk::getBlockState(x, y, z);
+  }
   FluidState getFluidState(int x, int y, int z) const;
   std::optional<BlockState> setBlockState(int x, int y, int z,
                                           const BlockState &state,
@@ -216,6 +218,15 @@ public:
   void primeHeightmaps(std::span<const HeightmapType> types);
   void flushDirtyHeightmaps() const;
   bool hasDirtyHeightmaps() const;
+  void markColumnHeightmapsDirty(int lx, int lz);
+  void updateHeightmapsOnBlockChange(int lx, int y, int lz,
+                                     std::uint8_t newHm,
+                                     std::uint8_t diffMask);
+  // Snapshot all 256 highestTaken heights (x + z*16) of `type` under a single lock.
+  void snapshotHeightmap(HeightmapType type, std::array<int, 256> &outHeights);
+  std::uint8_t createdHeightmapMask() const noexcept {
+    return createdHeightmapMask_.value.load(std::memory_order_acquire);
+  }
 
   CarvingMask *carvingMask() noexcept {
     return carvingMask_ ? &*carvingMask_ : nullptr;
@@ -397,7 +408,7 @@ protected:
   OpaqueUniquePtr cachedNoiseChunk_{nullptr, +[](void *) {}};
   HeightmapMutex heightmapMutex_;
   mutable std::array<std::optional<Heightmap>, 6> heightmaps_{};
-  std::uint8_t createdHeightmapMask_ = 0;
+  MovableAtomic<std::uint8_t> createdHeightmapMask_{0};
   mutable std::uint8_t dirtyHeightmapSummaryMask_ = 0;
   mutable std::array<std::uint8_t, 256> dirtyHeightmapColsMask_{};
   std::optional<CarvingMask> carvingMask_;

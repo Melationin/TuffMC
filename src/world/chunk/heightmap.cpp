@@ -15,31 +15,19 @@ bool leavesBlock(const BlockState &state) {
 }
 
 bool matches(HeightmapType type, const BlockState &state) {
-  switch (type) {
-  case HeightmapType::WorldSurfaceWG:
-  case HeightmapType::WorldSurface:
-    return !state.isAir();
-  case HeightmapType::OceanFloorWG:
-  case HeightmapType::OceanFloor:
-    return blocksMotion(state);
-  case HeightmapType::MotionBlocking:
-    return blocksMotion(state) || !fluidStateOf(state).isEmpty();
-  case HeightmapType::MotionBlockingNoLeaves:
-    return (blocksMotion(state) || !fluidStateOf(state).isEmpty()) &&
-           !leavesBlock(state);
-  }
-  return false;
+  const std::uint8_t flags = blockStateFastFlags(state.id());
+  return (flags & (std::uint8_t{1} << static_cast<std::uint8_t>(type))) != 0;
 }
 
 // ChunkHeightmaps evaluates all four final maps for one block state. Compute
 // the expensive motion/fluid predicates once while preserving each map's
 // independent result.
 std::array<bool, 4> finalMapMatches(const BlockState &state) {
-  const bool nonAir = !state.isAir();
-  const bool motion = blocksMotion(state);
-  const bool motionOrFluid = motion || !fluidStateOf(state).isEmpty();
-  const bool motionNoLeaves = motionOrFluid && !leavesBlock(state);
-  return {nonAir, motion, motionOrFluid, motionNoLeaves};
+  const std::uint8_t flags = blockStateFastFlags(state.id());
+  return {(flags & (std::uint8_t{1} << 1)) != 0,
+          (flags & (std::uint8_t{1} << 3)) != 0,
+          (flags & (std::uint8_t{1} << 4)) != 0,
+          (flags & (std::uint8_t{1} << 5)) != 0};
 }
 
 std::int16_t clampMinFirstAvailable(int value) noexcept {

@@ -185,16 +185,42 @@ template <class T> class TaskQueue {
 public:
   static constexpr std::size_t kMinCapacity = 1024;
 
-  TaskQueue() : values_(kMinCapacity), mask_(values_.size() - 1) {}
-  bool empty() const { return head_ == tail_; }
+  TaskQueue()
+      : values_(kMinCapacity), data_(values_.data()),
+        mask_(values_.size() - 1) {}
+  TaskQueue(const TaskQueue &) = delete;
+  TaskQueue &operator=(const TaskQueue &) = delete;
+  TaskQueue(TaskQueue &&other) noexcept
+      : values_(std::move(other.values_)), data_(values_.data()),
+        head_(other.head_), tail_(other.tail_), mask_(other.mask_) {
+    other.data_ = nullptr;
+    other.head_ = 0;
+    other.tail_ = 0;
+    other.mask_ = 0;
+  }
+  TaskQueue &operator=(TaskQueue &&other) noexcept {
+    if (this != &other) {
+      values_ = std::move(other.values_);
+      data_ = values_.data();
+      head_ = other.head_;
+      tail_ = other.tail_;
+      mask_ = other.mask_;
+      other.data_ = nullptr;
+      other.head_ = 0;
+      other.tail_ = 0;
+      other.mask_ = 0;
+    }
+    return *this;
+  }
+  bool empty() const noexcept { return head_ == tail_; }
   std::size_t size() const noexcept { return tail_ - head_; }
   std::size_t capacity() const noexcept { return values_.size(); }
   std::size_t freeSlots() const noexcept { return values_.size() - size(); }
   std::size_t capacityBytes() const noexcept {
     return values_.capacity() * sizeof(T);
   }
-  const T &front() const { return values_[head_ & mask_]; }
-  void clear() {
+  const T &front() const noexcept { return data_[head_ & mask_]; }
+  void clear() noexcept {
     head_ = 0;
     tail_ = 0;
   }
@@ -218,33 +244,42 @@ public:
       return false;
     std::vector<T> shrunk(targetCap);
     for (std::size_t i = 0; i < count; ++i)
-      shrunk[i] = std::move(values_[(head_ + i) & mask_]);
+      shrunk[i] = std::move(data_[(head_ + i) & mask_]);
     values_.swap(shrunk);
+    data_ = values_.data();
     mask_ = values_.size() - 1;
     head_ = 0;
     tail_ = count;
     return true;
   }
   void push(T value) {
-    if (tail_ - head_ == values_.size()) {
-      const std::size_t newCap = values_.size() * 2;
-      if (newCap == 0)
-        return;
-      std::vector<T> grown(newCap);
-      const std::size_t count = tail_ - head_;
-      for (std::size_t i = 0; i < count; ++i)
-        grown[i] = std::move(values_[(head_ + i) & mask_]);
-      values_ = std::move(grown);
-      mask_ = values_.size() - 1;
-      head_ = 0;
-      tail_ = count;
-    }
-    values_[tail_++ & mask_] = std::move(value);
+    if (tail_ - head_ == mask_ + 1) [[unlikely]]
+      grow();
+    data_[tail_++ & mask_] = std::move(value);
   }
-  T pop() { return std::move(values_[head_++ & mask_]); }
+  T pop() noexcept { return std::move(data_[head_++ & mask_]); }
 
 private:
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  void grow() {
+    const std::size_t newCap = values_.size() * 2;
+    if (newCap == 0)
+      return;
+    std::vector<T> grown(newCap);
+    const std::size_t count = tail_ - head_;
+    for (std::size_t i = 0; i < count; ++i)
+      grown[i] = std::move(data_[(head_ + i) & mask_]);
+    values_ = std::move(grown);
+    data_ = values_.data();
+    mask_ = values_.size() - 1;
+    head_ = 0;
+    tail_ = count;
+  }
+
   std::vector<T> values_;
+  T *data_ = nullptr;
   std::size_t head_ = 0;
   std::size_t tail_ = 0;
   std::size_t mask_ = 0;

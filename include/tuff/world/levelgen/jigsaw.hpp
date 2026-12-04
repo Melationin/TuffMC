@@ -48,6 +48,9 @@ struct JigsawBlockInfo {
   std::string joint = "rollable";
   int placementPriority = 0;
   int selectionPriority = 0;
+  Direction front = Direction::North;
+  Direction top = Direction::Up;
+  bool rollable = true;
 };
 
 struct StructureEntityInfo {
@@ -60,6 +63,7 @@ struct StructurePalette {
   std::vector<StructureBlockInfo> blocks;
   std::vector<JigsawBlockInfo> jigsaws;
   std::array<std::vector<JigsawBlockInfo>, 4> jigsawsByRotation;
+  bool hasDistinctSelectionPriority = false;
 };
 
 struct StructureTemplate {
@@ -77,6 +81,8 @@ struct StructureTemplate {
   // 调用方按 offset=pos 自行平移；用于避免逐次放置时复制整份 JigsawBlockInfo。
   const std::vector<JigsawBlockInfo> &jigsawsFor(Pos pos,
                                                  Rotation rotation) const;
+  const std::vector<JigsawBlockInfo> &
+  jigsawsFor(Pos pos, Rotation rotation, bool &outDistinctPriority) const;
 
   static Pos transformPos(Pos p, Mirror mirror, Rotation rotation,
                           Pos pivot) noexcept;
@@ -98,7 +104,11 @@ struct RulePredicate {
   std::string blockOrTag;
   BlockState matchState;
   float probability = 1.0f;
+  const Block *resolvedBlock = nullptr;
+  std::uint16_t resolvedTagId = 0xFFFFu;
+  bool resolved = false;
 
+  void prepare() noexcept;
   bool test(const BlockState &state, RandomSource &rng) const;
 };
 

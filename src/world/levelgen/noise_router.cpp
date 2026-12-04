@@ -6,6 +6,7 @@
 
 #include "picojson.h"
 
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -1060,13 +1061,18 @@ void WorldgenRegistries::rebuildLookupIndices() {
   indexMap(biomeSpawns_, biomeSpawnIdx_);
   indexMap(structureSpawns_, structureSpawnIdx_);
 
-  // 预解析所有 BiomeGenerationSettings 中的 carver 指针，消除 applyCarvers 内的字符串查找
+  // 预解析所有 BiomeGenerationSettings 中的 carver 指针与 feature 集合，消除热路径字符串线性查找
   for (auto &[biomeKey, gen] : biomeGenerations_) {
     (void)biomeKey;
     gen.resolvedCarvers.clear();
     gen.resolvedCarvers.reserve(gen.carvers.size());
     for (const std::string &carverId : gen.carvers)
       gen.resolvedCarvers.push_back(findCarver(carverId));
+    gen.allFeatureSet.clear();
+    for (const auto &stepVec : gen.features) {
+      for (const std::string &fid : stepVec)
+        gen.allFeatureSet.insert(fid);
+    }
   }
 
   // 注册稠密整数 BiomeId（0..N-1），按持久化 string 键地址建索引
@@ -1277,10 +1283,315 @@ RandomState RandomState::create(const NoiseGeneratorSettings &settings,
 }
 
 struct RandomState::CacheMutexes {
+  static constexpr unsigned kPrelimAxisBits = 9u;
+  static constexpr std::size_t kPrelimSlotCount =
+      std::size_t{1} << (2u * kPrelimAxisBits);
+  static constexpr int kPrelimAxisMask = (1 << kPrelimAxisBits) - 1;
+  static constexpr unsigned kPrelimCoordBits = 24u;
+  static constexpr unsigned kPrelimLevelBits = 15u;
+  static constexpr std::uint64_t kPrelimCoordMask =
+      (1ULL << kPrelimCoordBits) - 1ULL;
+  static constexpr std::uint64_t kPrelimLevelMask =
+      (1ULL << kPrelimLevelBits) - 1ULL;
+  static constexpr std::uint64_t kPrelimValidBit = 1ULL << 63u;
+  static constexpr int kPrelimCoordMin = -(1 << (kPrelimCoordBits - 1));
+  static constexpr int kPrelimCoordMax = (1 << (kPrelimCoordBits - 1)) - 1;
+  static constexpr int kPrelimLevelMin = -(1 << (kPrelimLevelBits - 1));
+  static constexpr int kPrelimLevelMax = (1 << (kPrelimLevelBits - 1)) - 1;
+
+  static constexpr std::size_t kCornerShardCount = 64;
+  static constexpr std::size_t kCornerMaxValuesPerShard =
+      (4u * 1024u * 1024u) / kCornerShardCount;
+
+  struct CornerKeyHash {
+    std::uint64_t operator()(const RandomState::CornerColumnKey &k) const noexcept {
+      std::uint64_t h =
+          (static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.cellX)) << 32) |
+          static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.cellZ));
+      h ^= static_cast<std::uint64_t>(static_cast<std::uint16_t>(k.cellNoiseMinY)) *
+           0x9e3779b97f4a7c15ULL;
+      h ^= (static_cast<std::uint64_t>(k.cellCountY) << 32) |
+           (static_cast<std::uint64_t>(k.interpCount) << 16) |
+           (static_cast<std::uint64_t>(k.cellWidth) << 8) |
+           static_cast<std::uint64_t>(k.cellHeight);
+      h ^= h >> 33;
+      h *= 0xff51afd7ed558ccdULL;
+      h ^= h >> 33;
+      return h;
+    }
+  };
+
+  struct StoredCornerColumn {
+    std::vector<double> values;
+    std::uint8_t remaining = 0;
+  };
+
+  struct alignas(64) CornerShard {
+    std::mutex mutex;
+    FlatHashMap<RandomState::CornerColumnKey, StoredCornerColumn, CornerKeyHash>
+        columns;
+    std::size_t storedValues = 0;
+  };
+
   std::mutex surfaceMutex;
   std::mutex noiseMutex;
   std::mutex randomMutex;
+  std::once_flag prelimInitFlag;
+  std::unique_ptr<std::atomic<std::uint64_t>[]> prelimSlots;
+  std::array<CornerShard, kCornerShardCount> cornerShards;
+
+  std::atomic<std::uint64_t> *ensurePrelimSlots() {
+    std::call_once(prelimInitFlag, [this]() {
+      prelimSlots =
+          std::make_unique<std::atomic<std::uint64_t>[]>(kPrelimSlotCount);
+      for (std::size_t i = 0; i < kPrelimSlotCount; ++i)
+        prelimSlots[i].store(0ULL, std::memory_order_relaxed);
+    });
+    return prelimSlots.get();
+  }
 };
+
+namespace {
+
+bool isPreliminarySurfaceNodePure(const DensityNode *node,
+                                  std::vector<const DensityNode *> &visited) {
+  if (!node)
+    return true;
+  for (const DensityNode *seen : visited) {
+    if (seen == node)
+      return true;
+  }
+  visited.push_back(node);
+  switch (node->kind) {
+  case DensityNodeKind::Beardifier:
+  case DensityNodeKind::BlendAlpha:
+  case DensityNodeKind::BlendOffset:
+  case DensityNodeKind::BlendDensity:
+  case DensityNodeKind::Custom:
+    return false;
+  case DensityNodeKind::Marker:
+    if (node->markerKind == MarkerKind::Interpolated ||
+        node->markerKind == MarkerKind::CacheAllInCell) {
+      return false;
+    }
+    return isPreliminarySurfaceNodePure(node->arg1.get(), visited);
+  case DensityNodeKind::Spline: {
+    bool ok = true;
+    auto checkSpline = [&](auto &self, const CubicSpline *sp) -> void {
+      if (!sp || !ok)
+        return;
+      if (!sp->isConstant()) {
+        if (!isPreliminarySurfaceNodePure(sp->coordinate().get(), visited)) {
+          ok = false;
+          return;
+        }
+        for (const auto &v : sp->values())
+          self(self, v.get());
+      }
+    };
+    checkSpline(checkSpline, node->spline.get());
+    return ok;
+  }
+  default:
+    return isPreliminarySurfaceNodePure(node->arg1.get(), visited) &&
+           isPreliminarySurfaceNodePure(node->arg2.get(), visited) &&
+           isPreliminarySurfaceNodePure(node->arg3.get(), visited);
+  }
+}
+
+bool isInterpolatedInnerPure(const DensityNode *node,
+                             std::vector<const DensityNode *> &visited) {
+  if (!node)
+    return true;
+  for (const DensityNode *seen : visited) {
+    if (seen == node)
+      return true;
+  }
+  visited.push_back(node);
+  switch (node->kind) {
+  case DensityNodeKind::Beardifier:
+  case DensityNodeKind::Custom:
+    return false;
+  case DensityNodeKind::Marker:
+    if (node->markerKind == MarkerKind::Interpolated ||
+        node->markerKind == MarkerKind::CacheAllInCell) {
+      return false;
+    }
+    return isInterpolatedInnerPure(node->arg1.get(), visited);
+  case DensityNodeKind::Spline: {
+    bool ok = true;
+    auto checkSpline = [&](auto &self, const CubicSpline *sp) -> void {
+      if (!sp || !ok)
+        return;
+      if (!sp->isConstant()) {
+        if (!isInterpolatedInnerPure(sp->coordinate().get(), visited)) {
+          ok = false;
+          return;
+        }
+        for (const auto &v : sp->values())
+          self(self, v.get());
+      }
+    };
+    checkSpline(checkSpline, node->spline.get());
+    return ok;
+  }
+  default:
+    return isInterpolatedInnerPure(node->arg1.get(), visited) &&
+           isInterpolatedInnerPure(node->arg2.get(), visited) &&
+           isInterpolatedInnerPure(node->arg3.get(), visited);
+  }
+}
+
+bool checkRouterInterpolatorsPure(const DensityNode *node,
+                                  std::vector<const DensityNode *> &visited) {
+  if (!node)
+    return true;
+  for (const DensityNode *seen : visited) {
+    if (seen == node)
+      return true;
+  }
+  visited.push_back(node);
+  if (node->kind == DensityNodeKind::Marker &&
+      node->markerKind == MarkerKind::Interpolated) {
+    std::vector<const DensityNode *> innerVisited;
+    innerVisited.reserve(64);
+    return isInterpolatedInnerPure(node->arg1.get(), innerVisited);
+  }
+  if (node->kind == DensityNodeKind::Spline && node->spline) {
+    bool ok = true;
+    auto checkSpline = [&](auto &self, const CubicSpline *sp) -> void {
+      if (!sp || !ok)
+        return;
+      if (!sp->isConstant()) {
+        if (!checkRouterInterpolatorsPure(sp->coordinate().get(), visited)) {
+          ok = false;
+          return;
+        }
+        for (const auto &v : sp->values())
+          self(self, v.get());
+      }
+    };
+    checkSpline(checkSpline, node->spline.get());
+    return ok;
+  }
+  return checkRouterInterpolatorsPure(node->arg1.get(), visited) &&
+         checkRouterInterpolatorsPure(node->arg2.get(), visited) &&
+         checkRouterInterpolatorsPure(node->arg3.get(), visited);
+}
+
+} // namespace
+
+bool RandomState::tryGetPreliminarySurface(int quartX, int quartZ,
+                                           int &outLevel) const noexcept {
+  if (!preliminarySurfacePure_ || !cacheMutexes_)
+    return false;
+  if (quartX < CacheMutexes::kPrelimCoordMin ||
+      quartX > CacheMutexes::kPrelimCoordMax ||
+      quartZ < CacheMutexes::kPrelimCoordMin ||
+      quartZ > CacheMutexes::kPrelimCoordMax) {
+    return false;
+  }
+  const std::atomic<std::uint64_t> *slots = cacheMutexes_->ensurePrelimSlots();
+  const std::uint64_t tag =
+      CacheMutexes::kPrelimValidBit |
+      ((static_cast<std::uint64_t>(quartX) & CacheMutexes::kPrelimCoordMask)
+       << (CacheMutexes::kPrelimCoordBits + CacheMutexes::kPrelimLevelBits)) |
+      ((static_cast<std::uint64_t>(quartZ) & CacheMutexes::kPrelimCoordMask)
+       << CacheMutexes::kPrelimLevelBits);
+  const std::size_t idx = static_cast<std::size_t>(
+      ((quartX & CacheMutexes::kPrelimAxisMask)
+       << CacheMutexes::kPrelimAxisBits) |
+      (quartZ & CacheMutexes::kPrelimAxisMask));
+  const std::uint64_t packed = slots[idx].load(std::memory_order_relaxed);
+  if ((packed & ~CacheMutexes::kPrelimLevelMask) != tag)
+    return false;
+  const std::uint32_t raw =
+      static_cast<std::uint32_t>(packed & CacheMutexes::kPrelimLevelMask);
+  outLevel = static_cast<std::int32_t>(raw << (32u - CacheMutexes::kPrelimLevelBits)) >>
+             (32u - CacheMutexes::kPrelimLevelBits);
+  return true;
+}
+
+void RandomState::putPreliminarySurface(int quartX, int quartZ,
+                                        int level) const noexcept {
+  if (!preliminarySurfacePure_ || !cacheMutexes_)
+    return;
+  if (quartX < CacheMutexes::kPrelimCoordMin ||
+      quartX > CacheMutexes::kPrelimCoordMax ||
+      quartZ < CacheMutexes::kPrelimCoordMin ||
+      quartZ > CacheMutexes::kPrelimCoordMax ||
+      level < CacheMutexes::kPrelimLevelMin ||
+      level > CacheMutexes::kPrelimLevelMax) {
+    return;
+  }
+  std::atomic<std::uint64_t> *slots = cacheMutexes_->ensurePrelimSlots();
+  const std::uint64_t tag =
+      CacheMutexes::kPrelimValidBit |
+      ((static_cast<std::uint64_t>(quartX) & CacheMutexes::kPrelimCoordMask)
+       << (CacheMutexes::kPrelimCoordBits + CacheMutexes::kPrelimLevelBits)) |
+      ((static_cast<std::uint64_t>(quartZ) & CacheMutexes::kPrelimCoordMask)
+       << CacheMutexes::kPrelimLevelBits);
+  const std::size_t idx = static_cast<std::size_t>(
+      ((quartX & CacheMutexes::kPrelimAxisMask)
+       << CacheMutexes::kPrelimAxisBits) |
+      (quartZ & CacheMutexes::kPrelimAxisMask));
+  slots[idx].store(
+      tag | (static_cast<std::uint64_t>(level) & CacheMutexes::kPrelimLevelMask),
+      std::memory_order_relaxed);
+}
+
+bool RandomState::tryConsumeCornerColumn(const CornerColumnKey &key,
+                                         std::span<double> outValues) const {
+  if (!interpolatedSubtreesPure_ || !cacheMutexes_)
+    return false;
+  const std::size_t shardIdx =
+      static_cast<std::size_t>(CacheMutexes::CornerKeyHash{}(key)) &
+      (CacheMutexes::kCornerShardCount - 1u);
+  auto &shard = cacheMutexes_->cornerShards[shardIdx];
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  auto it = shard.columns.find(key);
+  if (it == shard.columns.end() || it->second.values.size() != outValues.size())
+    return false;
+  std::copy_n(it->second.values.data(), outValues.size(), outValues.data());
+  if (it->second.remaining <= 1) {
+    shard.storedValues -= it->second.values.size();
+    shard.columns.erase(it);
+  } else {
+    --it->second.remaining;
+  }
+  return true;
+}
+
+void RandomState::produceCornerColumn(const CornerColumnKey &key,
+                                      std::uint8_t users,
+                                      std::span<const double> values) const {
+  if (!interpolatedSubtreesPure_ || !cacheMutexes_ || users <= 1)
+    return;
+  const std::size_t shardIdx =
+      static_cast<std::size_t>(CacheMutexes::CornerKeyHash{}(key)) &
+      (CacheMutexes::kCornerShardCount - 1u);
+  auto &shard = cacheMutexes_->cornerShards[shardIdx];
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  if (auto it = shard.columns.find(key); it != shard.columns.end()) {
+    if (it->second.remaining <= 1) {
+      shard.storedValues -= it->second.values.size();
+      shard.columns.erase(it);
+    } else {
+      --it->second.remaining;
+    }
+    return;
+  }
+  if (shard.storedValues + values.size() >
+      CacheMutexes::kCornerMaxValuesPerShard) {
+    shard.columns.clear();
+    shard.storedValues = 0;
+  }
+  CacheMutexes::StoredCornerColumn col;
+  col.values.assign(values.begin(), values.end());
+  col.remaining = static_cast<std::uint8_t>(users - 1);
+  shard.storedValues += col.values.size();
+  shard.columns.emplace(key, std::move(col));
+}
 
 SurfaceSystem &
 RandomState::surfaceSystem(const NoiseGeneratorSettings &settings) {
@@ -1357,6 +1668,29 @@ RandomState::RandomState(const NoiseGeneratorSettings &settings,
   };
 
   router_ = settings.noiseRouter.mapAll(wireNode, wireNoise);
+  {
+    std::vector<const DensityNode *> visited;
+    visited.reserve(64);
+    preliminarySurfacePure_ = isPreliminarySurfaceNodePure(
+        router_.preliminarySurfaceLevel.get(), visited);
+
+    visited.clear();
+    interpolatedSubtreesPure_ =
+        checkRouterInterpolatorsPure(router_.finalDensity.get(), visited) &&
+        checkRouterInterpolatorsPure(router_.barrierNoise.get(), visited) &&
+        checkRouterInterpolatorsPure(
+            router_.fluidLevelFloodednessNoise.get(), visited) &&
+        checkRouterInterpolatorsPure(router_.fluidLevelSpreadNoise.get(),
+                                     visited) &&
+        checkRouterInterpolatorsPure(router_.lavaNoise.get(), visited) &&
+        checkRouterInterpolatorsPure(router_.erosion.get(), visited) &&
+        checkRouterInterpolatorsPure(router_.depth.get(), visited) &&
+        checkRouterInterpolatorsPure(router_.preliminarySurfaceLevel.get(),
+                                     visited) &&
+        checkRouterInterpolatorsPure(router_.veinToggle.get(), visited) &&
+        checkRouterInterpolatorsPure(router_.veinRidged.get(), visited) &&
+        checkRouterInterpolatorsPure(router_.veinGap.get(), visited);
+  }
 
   auto stripMarkers = [](const DensityNodePtr &node) -> DensityNodePtr {
     if (node && node->kind == DensityNodeKind::Marker)

@@ -185,13 +185,113 @@ std::vector<TagResource> readZipPack(const std::filesystem::path &path) {
   if (cursor != directoryEnd) throw std::runtime_error("invalid ZIP directory length");
   return out;
 }
+struct CompiledBlockTagTable {
+  phmap::flat_hash_map<std::string_view, std::uint16_t, AnkerlStringHash,
+                       std::equal_to<>>
+      nameToId;
+  std::vector<std::uint64_t> bitsets;
+  std::size_t wordsPerTag = 0;
+  std::uint16_t tagCount = 0;
+  std::uint32_t maxBlockIndex = 0;
+
+  CompiledBlockTagTable() {
+    const std::size_t numTags = std::size(kBlockTags);
+    tagCount = static_cast<std::uint16_t>(numTags);
+    nameToId.reserve(numTags * 2);
+    std::uint32_t maxIdx = 0;
+    for (const auto &entry : kBlockTags) {
+      const auto first = std::begin(kBlockTagMembers) + entry.offset;
+      for (std::size_t i = 0; i < entry.count; ++i) {
+        if (const Block *b = findBlockByName(first[i]))
+          maxIdx = std::max(maxIdx, b->index() + 1u);
+      }
+    }
+    // Also cover all currently registered blocks via air/registered states if larger.
+    maxBlockIndex = std::max<std::uint32_t>(maxIdx, 2048u);
+    wordsPerTag = (static_cast<std::size_t>(maxBlockIndex) + 63u) >> 6u;
+    bitsets.assign(numTags * wordsPerTag, 0ULL);
+    for (std::size_t ti = 0; ti < numTags; ++ti) {
+      const auto &entry = kBlockTags[ti];
+      nameToId.emplace(entry.name, static_cast<std::uint16_t>(ti));
+      const auto first = std::begin(kBlockTagMembers) + entry.offset;
+      std::uint64_t *row = bitsets.data() + ti * wordsPerTag;
+      for (std::size_t i = 0; i < entry.count; ++i) {
+        if (const Block *b = findBlockByName(first[i])) {
+          const std::uint32_t idx = b->index();
+          if (idx < maxBlockIndex)
+            row[idx >> 6u] |= (1ULL << (idx & 63u));
+        }
+      }
+    }
+  }
+};
+
+const CompiledBlockTagTable &compiledBlockTags() noexcept {
+  static const CompiledBlockTagTable kTable = []() {
+    CompiledBlockTagTable t;
+    detail::gBlockTagWords = t.wordsPerTag;
+    detail::gBlockTagCount = t.tagCount;
+    detail::gBlockTagMaxBlockIndex = t.maxBlockIndex;
+    return t;
+  }();
+  static const bool kPublished = [&]() noexcept {
+    detail::gBlockTagBitsets.store(kTable.bitsets.data(),
+                                   std::memory_order_release);
+    return true;
+  }();
+  (void)kPublished;
+  return kTable;
 }
+
+} // namespace
+
+namespace detail {
+std::atomic<const std::uint64_t *> gBlockTagBitsets{nullptr};
+std::size_t gBlockTagWords = 0;
+std::uint16_t gBlockTagCount = 0;
+std::uint32_t gBlockTagMaxBlockIndex = 0;
+
+bool blockHasTagIdSlow(const Block &block, std::uint16_t tagId) noexcept {
+  const auto &table = compiledBlockTags();
+  if (tagId >= table.tagCount)
+    return false;
+  const std::uint32_t idx = block.index();
+  if (idx < table.maxBlockIndex) {
+    return ((table.bitsets[static_cast<std::size_t>(tagId) * table.wordsPerTag +
+                           (idx >> 6u)] >>
+             (idx & 63u)) &
+            1ULL) != 0ULL;
+  }
+  const auto &entry = kBlockTags[tagId];
+  const auto first = std::begin(kBlockTagMembers) + entry.offset;
+  return std::binary_search(first, first + entry.count,
+                            std::string_view(block.name()));
+}
+} // namespace detail
+
+std::uint16_t findBlockTagId(std::string_view tag) noexcept {
+  const auto &table = compiledBlockTags();
+  const auto it = table.nameToId.find(tag);
+  return it != table.nameToId.end() ? it->second : kInvalidBlockTagId;
+}
+
 std::optional<bool> blockHasTag(const Block &block, std::string_view tag) {
-  const auto it = std::lower_bound(std::begin(kBlockTags), std::end(kBlockTags), tag,
-      [](const TagEntry &entry, std::string_view name) { return entry.name < name; });
-  if (it == std::end(kBlockTags) || it->name != tag) return std::nullopt;
-  const auto first = std::begin(kBlockTagMembers) + it->offset;
-  return std::binary_search(first, first + it->count, std::string_view(block.name()));
+  const auto &table = compiledBlockTags();
+  const auto it = table.nameToId.find(tag);
+  if (it == table.nameToId.end())
+    return std::nullopt;
+  const std::uint16_t tagId = it->second;
+  const std::uint32_t idx = block.index();
+  if (idx < table.maxBlockIndex) [[likely]] {
+    return ((table.bitsets[static_cast<std::size_t>(tagId) * table.wordsPerTag +
+                           (idx >> 6u)] >>
+             (idx & 63u)) &
+            1ULL) != 0ULL;
+  }
+  const auto &entry = kBlockTags[tagId];
+  const auto first = std::begin(kBlockTagMembers) + entry.offset;
+  return std::binary_search(first, first + entry.count,
+                            std::string_view(block.name()));
 }
 std::optional<bool> blockHasTag(const BlockState &state, std::string_view tag) {
   return blockHasTag(state.block(), tag);

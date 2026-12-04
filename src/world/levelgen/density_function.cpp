@@ -9,6 +9,12 @@
 namespace tuff::worldgen {
 namespace {
 
+#if defined(__GNUC__) || defined(__clang__)
+#define TUFF_DF_NOINLINE __attribute__((noinline))
+#else
+#define TUFF_DF_NOINLINE
+#endif
+
 float linearExtendFloat(float input, const std::vector<float> &locations,
                         float value, const std::vector<float> &derivatives,
                         std::size_t index) noexcept {
@@ -128,6 +134,46 @@ std::shared_ptr<const SimplexNoise> buildEndIslandNoise(std::int64_t seed) {
   random.consumeCount(17292);
   return std::make_shared<SimplexNoise>(random);
 }
+
+class SubSliceContextProvider final : public DensityContextProvider {
+public:
+  SubSliceContextProvider(DensityContextProvider &parent, std::size_t offset,
+                          int blockX, int blockZ, int baseY,
+                          int stepY) noexcept
+      : parent_(parent), offset_(offset), blockX_(blockX), blockZ_(blockZ),
+        baseY_(baseY + static_cast<int>(offset) * stepY), stepY_(stepY) {}
+
+  DensityFunctionContext forIndex(int index) override {
+    return parent_.forIndex(static_cast<int>(offset_) + index);
+  }
+  void fillAllDirectly(double *output, std::size_t count,
+                       const DensityNode &node) override {
+    for (std::size_t i = 0; i < count; ++i)
+      output[i] = node.compute(forIndex(static_cast<int>(i)));
+  }
+  const void *noiseChunkToken() const noexcept override {
+    return parent_.noiseChunkToken();
+  }
+  bool sliceColumnParams(int &blockX, int &blockZ, int &baseY,
+                         int &stepY) const noexcept override {
+    blockX = blockX_;
+    blockZ = blockZ_;
+    baseY = baseY_;
+    stepY = stepY_;
+    return true;
+  }
+  std::size_t sliceOffset() const noexcept override {
+    return parent_.sliceOffset() + offset_;
+  }
+
+private:
+  DensityContextProvider &parent_;
+  std::size_t offset_ = 0;
+  int blockX_ = 0;
+  int blockZ_ = 0;
+  int baseY_ = 0;
+  int stepY_ = 0;
+};
 
 } // namespace
 
@@ -337,6 +383,10 @@ double DensityNode::computeUncached(const DensityFunctionContext &ctx) const {
                                        : computeChild(arg3, ctx);
   }
   case DensityNodeKind::Noise:
+    if (yScale == 0.0) {
+      return noiseHolder.getValueXZ(static_cast<double>(blockX) * xzScale,
+                                    static_cast<double>(blockZ) * xzScale);
+    }
     return noiseHolder.getValue(static_cast<double>(blockX) * xzScale,
                                 static_cast<double>(blockY) * yScale,
                                 static_cast<double>(blockZ) * xzScale);
@@ -344,15 +394,17 @@ double DensityNode::computeUncached(const DensityFunctionContext &ctx) const {
     const double sx = static_cast<double>(blockX) * xzScale + computeChild(arg1, ctx);
     const double sy = static_cast<double>(blockY) * yScale + computeChild(arg2, ctx);
     const double sz = static_cast<double>(blockZ) * xzScale + computeChild(arg3, ctx);
+    if (sy == 0.0)
+      return noiseHolder.getValueXZ(sx, sz);
     return noiseHolder.getValue(sx, sy, sz);
   }
   case DensityNodeKind::ShiftA:
-    return noiseHolder.getValue(static_cast<double>(blockX) * 0.25, 0.0,
-                                static_cast<double>(blockZ) * 0.25) *
+    return noiseHolder.getValueXZ(static_cast<double>(blockX) * 0.25,
+                                  static_cast<double>(blockZ) * 0.25) *
            4.0;
   case DensityNodeKind::ShiftB:
-    return noiseHolder.getValue(static_cast<double>(blockZ) * 0.25,
-                                static_cast<double>(blockX) * 0.25, 0.0) *
+    return noiseHolder.getValueXY(static_cast<double>(blockZ) * 0.25,
+                                  static_cast<double>(blockX) * 0.25) *
            4.0;
   case DensityNodeKind::Shift:
     return noiseHolder.getValue(static_cast<double>(blockX) * 0.25,
@@ -408,26 +460,36 @@ double DensityNode::computeUncached(const DensityFunctionContext &ctx) const {
   return 0.0;
 }
 
-void DensityNode::fillArray(double *output, std::size_t count,
-                            DensityContextProvider &provider) const {
-  switch (kind) {
-  case DensityNodeKind::Constant:
-    std::fill_n(output, count, constantValue);
-    return;
-  case DensityNodeKind::Mapped:
-    arg1->fillArray(output, count, provider);
+namespace {
+
+TUFF_DF_NOINLINE void fillTwoArgNonConst(const DensityNode &node,
+                                         double *output, std::size_t count,
+                                         DensityContextProvider &provider) {
+  node.arg1->fillArray(output, count, provider);
+  switch (node.twoArgOp) {
+  case TwoArgOp::Add: {
+    constexpr std::size_t kStackSize = 256;
+    double stackBuf[kStackSize];
+    std::vector<double> heapBuf;
+    double *v2 = stackBuf;
+    if (count > kStackSize) {
+      heapBuf.resize(count);
+      v2 = heapBuf.data();
+    }
+    node.arg2->fillArray(v2, count, provider);
     for (std::size_t i = 0; i < count; ++i)
-      output[i] = applyMappedTransform(mappedOp, output[i]);
+      output[i] += v2[i];
     return;
-  case DensityNodeKind::Clamp:
-    arg1->fillArray(output, count, provider);
-    for (std::size_t i = 0; i < count; ++i)
-      output[i] = std::clamp(output[i], param1, param2);
-    return;
-  case DensityNodeKind::TwoArg: {
-    arg1->fillArray(output, count, provider);
-    switch (twoArgOp) {
-    case TwoArgOp::Add: {
+  }
+  case TwoArgOp::Mul: {
+    bool anyZero = false;
+    for (std::size_t i = 0; i < count; ++i) {
+      if (output[i] == 0.0) {
+        anyZero = true;
+        break;
+      }
+    }
+    if (!anyZero) {
       constexpr std::size_t kStackSize = 256;
       double stackBuf[kStackSize];
       std::vector<double> heapBuf;
@@ -436,105 +498,674 @@ void DensityNode::fillArray(double *output, std::size_t count,
         heapBuf.resize(count);
         v2 = heapBuf.data();
       }
-      arg2->fillArray(v2, count, provider);
+      node.arg2->fillArray(v2, count, provider);
       for (std::size_t i = 0; i < count; ++i)
-        output[i] += v2[i];
+        output[i] *= v2[i];
       return;
     }
-    case TwoArgOp::Mul: {
-      bool anyZero = false;
-      for (std::size_t i = 0; i < count; ++i) {
+    int bx = 0, bz = 0, baseY = 0, stepY = 0;
+    if (provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+      constexpr std::size_t kStackSize = 256;
+      double stackBuf[kStackSize];
+      std::vector<double> heapBuf;
+      std::size_t i = 0;
+      while (i < count) {
         if (output[i] == 0.0) {
-          anyZero = true;
-          break;
+          ++i;
+          continue;
         }
-      }
-      if (!anyZero) {
-        constexpr std::size_t kStackSize = 256;
-        double stackBuf[kStackSize];
-        std::vector<double> heapBuf;
-        double *v2 = stackBuf;
-        if (count > kStackSize) {
-          heapBuf.resize(count);
-          v2 = heapBuf.data();
+        std::size_t j = i + 1;
+        while (j < count && output[j] != 0.0)
+          ++j;
+        const std::size_t run = j - i;
+        if (run >= 2) {
+          double *v2 = stackBuf;
+          if (run > kStackSize) {
+            if (heapBuf.size() < run)
+              heapBuf.resize(run);
+            v2 = heapBuf.data();
+          }
+          SubSliceContextProvider sub(provider, i, bx, bz, baseY, stepY);
+          node.arg2->fillArray(v2, run, sub);
+          for (std::size_t k = 0; k < run; ++k)
+            output[i + k] *= v2[k];
+        } else {
+          output[i] *=
+              node.arg2->compute(provider.forIndex(static_cast<int>(i)));
         }
-        arg2->fillArray(v2, count, provider);
-        for (std::size_t i = 0; i < count; ++i)
-          output[i] *= v2[i];
-      } else {
-        for (std::size_t i = 0; i < count; ++i) {
-          const double v = output[i];
-          output[i] =
-              v == 0.0 ? 0.0
-                       : v * arg2->compute(provider.forIndex(static_cast<int>(i)));
-        }
+        i = j;
       }
-      return;
-    }
-    case TwoArgOp::Min: {
-      const double minVal = arg2->minValue;
-      bool allBelow = true;
-      for (std::size_t i = 0; i < count; ++i) {
-        if (output[i] >= minVal) {
-          allBelow = false;
-          break;
-        }
-      }
-      if (allBelow)
-        return;
-      for (std::size_t i = 0; i < count; ++i) {
-        const double v = output[i];
-        output[i] = v < minVal ? v
-                               : std::min(v, arg2->compute(provider.forIndex(
-                                                 static_cast<int>(i))));
-      }
-      return;
-    }
-    case TwoArgOp::Max: {
-      const double maxVal = arg2->maxValue;
-      bool allAbove = true;
-      for (std::size_t i = 0; i < count; ++i) {
-        if (output[i] <= maxVal) {
-          allAbove = false;
-          break;
-        }
-      }
-      if (allAbove)
-        return;
-      for (std::size_t i = 0; i < count; ++i) {
-        const double v = output[i];
-        output[i] = v > maxVal ? v
-                               : std::max(v, arg2->compute(provider.forIndex(
-                                                 static_cast<int>(i))));
-      }
-      return;
-    }
-    }
-    return;
-  }
-  case DensityNodeKind::RangeChoice: {
-    arg1->fillArray(output, count, provider);
-    bool allIn = true;
-    bool allOut = true;
-    for (std::size_t i = 0; i < count; ++i) {
-      const bool inRange = (output[i] >= param1 && output[i] < param2);
-      allIn &= inRange;
-      allOut &= !inRange;
-    }
-    if (allIn) {
-      arg2->fillArray(output, count, provider);
-      return;
-    }
-    if (allOut) {
-      arg3->fillArray(output, count, provider);
       return;
     }
     for (std::size_t i = 0; i < count; ++i) {
       const double v = output[i];
-      const DensityFunctionContext c = provider.forIndex(static_cast<int>(i));
-      output[i] = (v >= param1 && v < param2) ? arg2->compute(c)
-                                              : arg3->compute(c);
+      output[i] =
+          v == 0.0 ? 0.0
+                   : v * node.arg2->compute(
+                             provider.forIndex(static_cast<int>(i)));
     }
+    return;
+  }
+  case TwoArgOp::Min: {
+    const double minVal = node.arg2->minValue;
+    if (node.arg1->maxValue < minVal)
+      return;
+
+    // Resolve RangeChoice cellValueBounds BEFORE scanning output[0..count):
+    // e.g. overworld final_density = min(squeeze(...), caves/noodle), where
+    // noodle in-range returns 64.0 and arg1->maxValue (~0.458) < 64.0 skips
+    // the entire 128-element scan on ~90% of cells.
+    const DensityNode *resolvedBranch = nullptr;
+    if (node.arg2->kind == DensityNodeKind::RangeChoice && node.arg2->arg1 &&
+        node.arg2->arg1->kind == DensityNodeKind::Custom &&
+        node.arg2->arg1->custom) {
+      double lo = 0.0, hi = 0.0;
+      if (node.arg2->arg1->custom->cellValueBounds(lo, hi)) {
+        constexpr double kEps = 1e-12;
+        if (lo >= node.arg2->param1 + kEps && hi < node.arg2->param2 - kEps) {
+          resolvedBranch = node.arg2->arg2.get();
+        } else if (hi < node.arg2->param1 - kEps ||
+                   lo >= node.arg2->param2 + kEps) {
+          resolvedBranch = node.arg2->arg3.get();
+        }
+        if (resolvedBranch != nullptr) {
+          if (node.arg1->maxValue < resolvedBranch->minValue)
+            return;
+          if (resolvedBranch->kind == DensityNodeKind::Constant) {
+            const double c = resolvedBranch->constantValue;
+            for (std::size_t i = 0; i < count; ++i)
+              output[i] = std::min(output[i], c);
+            return;
+          }
+        }
+      }
+    }
+
+    const double effMinVal =
+        resolvedBranch != nullptr ? resolvedBranch->minValue : minVal;
+    std::size_t countAbove = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+      if (output[i] >= effMinVal)
+        ++countAbove;
+    }
+    if (countAbove == 0)
+      return;
+
+    const DensityNode &rhs =
+        resolvedBranch != nullptr ? *resolvedBranch : *node.arg2;
+    int bx = 0, bz = 0, baseY = 0, stepY = 0;
+    if (provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+      constexpr std::size_t kStackSize = 256;
+      double stackBuf[kStackSize];
+      std::vector<double> heapBuf;
+      std::size_t i = 0;
+      while (i < count) {
+        if (output[i] < effMinVal) {
+          ++i;
+          continue;
+        }
+        std::size_t j = i + 1;
+        while (j < count && output[j] >= effMinVal)
+          ++j;
+        const std::size_t run = j - i;
+        if (run >= 2) {
+          double *v2 = stackBuf;
+          if (run > kStackSize) {
+            if (heapBuf.size() < run)
+              heapBuf.resize(run);
+            v2 = heapBuf.data();
+          }
+          SubSliceContextProvider sub(provider, i, bx, bz, baseY, stepY);
+          rhs.fillArray(v2, run, sub);
+          for (std::size_t k = 0; k < run; ++k)
+            output[i + k] = std::min(output[i + k], v2[k]);
+        } else {
+          output[i] = std::min(
+              output[i], rhs.compute(provider.forIndex(static_cast<int>(i))));
+        }
+        i = j;
+      }
+      return;
+    }
+    if (countAbove == count ||
+        (provider.noiseChunkToken() != nullptr && countAbove * 2 >= count)) {
+      constexpr std::size_t kStackSize = 256;
+      double stackBuf[kStackSize];
+      std::vector<double> heapBuf;
+      double *v2 = stackBuf;
+      if (count > kStackSize) {
+        heapBuf.resize(count);
+        v2 = heapBuf.data();
+      }
+      rhs.fillArray(v2, count, provider);
+      for (std::size_t i = 0; i < count; ++i)
+        output[i] = std::min(output[i], v2[i]);
+      return;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      const double v = output[i];
+      output[i] = v < effMinVal
+                      ? v
+                      : std::min(v, rhs.compute(provider.forIndex(
+                                        static_cast<int>(i))));
+    }
+    return;
+  }
+  case TwoArgOp::Max: {
+    const double maxVal = node.arg2->maxValue;
+    if (node.arg1->minValue > maxVal)
+      return;
+    std::size_t countBelow = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+      if (output[i] <= maxVal)
+        ++countBelow;
+    }
+    if (countBelow == 0)
+      return;
+    int bx = 0, bz = 0, baseY = 0, stepY = 0;
+    if (provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+      constexpr std::size_t kStackSize = 256;
+      double stackBuf[kStackSize];
+      std::vector<double> heapBuf;
+      std::size_t i = 0;
+      while (i < count) {
+        if (output[i] > maxVal) {
+          ++i;
+          continue;
+        }
+        std::size_t j = i + 1;
+        while (j < count && output[j] <= maxVal)
+          ++j;
+        const std::size_t run = j - i;
+        if (run >= 2) {
+          double *v2 = stackBuf;
+          if (run > kStackSize) {
+            if (heapBuf.size() < run)
+              heapBuf.resize(run);
+            v2 = heapBuf.data();
+          }
+          SubSliceContextProvider sub(provider, i, bx, bz, baseY, stepY);
+          node.arg2->fillArray(v2, run, sub);
+          for (std::size_t k = 0; k < run; ++k)
+            output[i + k] = std::max(output[i + k], v2[k]);
+        } else {
+          output[i] = std::max(
+              output[i],
+              node.arg2->compute(provider.forIndex(static_cast<int>(i))));
+        }
+        i = j;
+      }
+      return;
+    }
+    if (countBelow == count ||
+        (provider.noiseChunkToken() != nullptr && countBelow * 2 >= count)) {
+      constexpr std::size_t kStackSize = 256;
+      double stackBuf[kStackSize];
+      std::vector<double> heapBuf;
+      double *v2 = stackBuf;
+      if (count > kStackSize) {
+        heapBuf.resize(count);
+        v2 = heapBuf.data();
+      }
+      node.arg2->fillArray(v2, count, provider);
+      for (std::size_t i = 0; i < count; ++i)
+        output[i] = std::max(output[i], v2[i]);
+      return;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      const double v = output[i];
+      output[i] = v > maxVal ? v
+                             : std::max(v, node.arg2->compute(provider.forIndex(
+                                               static_cast<int>(i))));
+    }
+    return;
+  }
+  }
+}
+
+TUFF_DF_NOINLINE void fillRangeChoiceSlow(const DensityNode &node,
+                                          double *output, std::size_t count,
+                                          DensityContextProvider &provider) {
+  node.arg1->fillArray(output, count, provider);
+  const double p1 = node.param1;
+  const double p2 = node.param2;
+  std::size_t countIn = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    if (output[i] >= p1 && output[i] < p2)
+      ++countIn;
+  }
+  if (countIn == count) {
+    node.arg2->fillArray(output, count, provider);
+    return;
+  }
+  if (countIn == 0) {
+    node.arg3->fillArray(output, count, provider);
+    return;
+  }
+  int bx = 0, bz = 0, baseY = 0, stepY = 0;
+  if (provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+    std::size_t i = 0;
+    while (i < count) {
+      const bool inRange = (output[i] >= p1 && output[i] < p2);
+      std::size_t j = i + 1;
+      while (j < count && ((output[j] >= p1 && output[j] < p2) == inRange))
+        ++j;
+      const DensityNodePtr &branch = inRange ? node.arg2 : node.arg3;
+      if (j - i >= 2) {
+        SubSliceContextProvider sub(provider, i, bx, bz, baseY, stepY);
+        branch->fillArray(output + i, j - i, sub);
+      } else {
+        output[i] = branch->compute(provider.forIndex(static_cast<int>(i)));
+      }
+      i = j;
+    }
+    return;
+  }
+  if (provider.noiseChunkToken() != nullptr) {
+    if (node.arg2->kind == DensityNodeKind::Constant &&
+        (count - countIn) >= 8) {
+      constexpr std::size_t kStackSize = 256;
+      double stackBuf[kStackSize];
+      std::vector<double> heapBuf;
+      double *v3 = stackBuf;
+      if (count > kStackSize) {
+        heapBuf.resize(count);
+        v3 = heapBuf.data();
+      }
+      node.arg3->fillArray(v3, count, provider);
+      const double c2 = node.arg2->constantValue;
+      for (std::size_t i = 0; i < count; ++i) {
+        const double v = output[i];
+        output[i] = (v >= p1 && v < p2) ? c2 : v3[i];
+      }
+      return;
+    }
+    if (node.arg3->kind == DensityNodeKind::Constant && countIn >= 8) {
+      constexpr std::size_t kStackSize = 256;
+      double stackBuf[kStackSize];
+      std::vector<double> heapBuf;
+      double *v2 = stackBuf;
+      if (count > kStackSize) {
+        heapBuf.resize(count);
+        v2 = heapBuf.data();
+      }
+      node.arg2->fillArray(v2, count, provider);
+      const double c3 = node.arg3->constantValue;
+      for (std::size_t i = 0; i < count; ++i) {
+        const double v = output[i];
+        output[i] = (v >= p1 && v < p2) ? v2[i] : c3;
+      }
+      return;
+    }
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    const double v = output[i];
+    const DensityFunctionContext c = provider.forIndex(static_cast<int>(i));
+    output[i] = (v >= p1 && v < p2) ? node.arg2->compute(c)
+                                    : node.arg3->compute(c);
+  }
+}
+
+TUFF_DF_NOINLINE void fillWeirdScaledColumn(const DensityNode &node,
+                                            double *output, std::size_t count,
+                                            DensityContextProvider &provider) {
+  node.arg1->fillArray(output, count, provider);
+  int bx = 0, bz = 0, baseY = 0, stepY = 0;
+  if (provider.sliceColumnParams(bx, bz, baseY, stepY) && count > 0) {
+    constexpr std::size_t kStackSize = 256;
+    double ysStack[kStackSize];
+    double nvStack[kStackSize];
+    std::vector<double> ysHeap;
+    std::vector<double> nvHeap;
+    std::size_t i = 0;
+    while (i < count) {
+      const double rarity = mapRarity(node.rarityMapper, output[i]);
+      std::size_t j = i + 1;
+      while (j < count && mapRarity(node.rarityMapper, output[j]) == rarity)
+        ++j;
+      const std::size_t run = j - i;
+      if (run >= 2) {
+        double *ys = ysStack;
+        double *nv = nvStack;
+        if (run > kStackSize) {
+          if (ysHeap.size() < run) {
+            ysHeap.resize(run);
+            nvHeap.resize(run);
+          }
+          ys = ysHeap.data();
+          nv = nvHeap.data();
+        }
+        for (std::size_t k = 0; k < run; ++k) {
+          ys[k] = static_cast<double>(baseY + static_cast<int>(i + k) * stepY) /
+                  rarity;
+        }
+        node.noiseHolder.getValueColumn(static_cast<double>(bx) / rarity, ys,
+                                        run, static_cast<double>(bz) / rarity,
+                                        nv);
+        for (std::size_t k = 0; k < run; ++k)
+          output[i + k] = rarity * std::abs(nv[k]);
+      } else {
+        const int by = baseY + static_cast<int>(i) * stepY;
+        output[i] = rarity * std::abs(node.noiseHolder.getValue(
+                                 static_cast<double>(bx) / rarity,
+                                 static_cast<double>(by) / rarity,
+                                 static_cast<double>(bz) / rarity));
+      }
+      i = j;
+    }
+    return;
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    const DensityFunctionContext c = provider.forIndex(static_cast<int>(i));
+    const double rarity = mapRarity(node.rarityMapper, output[i]);
+    output[i] = rarity * std::abs(node.noiseHolder.getValue(
+                             static_cast<double>(c.blockX) / rarity,
+                             static_cast<double>(c.blockY) / rarity,
+                             static_cast<double>(c.blockZ) / rarity));
+  }
+}
+
+TUFF_DF_NOINLINE void fillNoiseColumn(const DensityNode &node, double *output,
+                                      std::size_t count,
+                                      DensityContextProvider &provider) {
+  int bx = 0, bz = 0, baseY = 0, stepY = 0;
+  if (provider.sliceColumnParams(bx, bz, baseY, stepY) && count > 0) {
+    const double sx = static_cast<double>(bx) * node.xzScale;
+    const double sz = static_cast<double>(bz) * node.xzScale;
+    if (node.yScale == 0.0) {
+      std::fill_n(output, count, node.noiseHolder.getValueXZ(sx, sz));
+      return;
+    }
+    constexpr std::size_t kStackSize = 256;
+    double ysStack[kStackSize];
+    std::vector<double> ysHeap;
+    double *ys = ysStack;
+    if (count > kStackSize) {
+      ysHeap.resize(count);
+      ys = ysHeap.data();
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      ys[i] = static_cast<double>(baseY + static_cast<int>(i) * stepY) *
+              node.yScale;
+    }
+    node.noiseHolder.getValueColumn(sx, ys, count, sz, output);
+    return;
+  }
+  provider.fillAllDirectly(output, count, node);
+}
+
+TUFF_DF_NOINLINE void fillShiftedNoiseColumn(const DensityNode &node,
+                                             double *output, std::size_t count,
+                                             DensityContextProvider &provider) {
+  int bx = 0, bz = 0, baseY = 0, stepY = 0;
+  if (provider.sliceColumnParams(bx, bz, baseY, stepY) && count > 0) {
+    constexpr std::size_t kStackSize = 256;
+    double sxStack[kStackSize], syStack[kStackSize], szStack[kStackSize];
+    std::vector<double> sxHeap, syHeap, szHeap;
+    double *sxBuf = sxStack;
+    double *syBuf = syStack;
+    double *szBuf = szStack;
+    if (count > kStackSize) {
+      sxHeap.resize(count);
+      syHeap.resize(count);
+      szHeap.resize(count);
+      sxBuf = sxHeap.data();
+      syBuf = syHeap.data();
+      szBuf = szHeap.data();
+    }
+    node.arg1->fillArray(sxBuf, count, provider);
+    node.arg2->fillArray(syBuf, count, provider);
+    node.arg3->fillArray(szBuf, count, provider);
+    const double sx0 = sxBuf[0];
+    const double sz0 = szBuf[0];
+    bool xzConst = true;
+    for (std::size_t i = 1; i < count; ++i) {
+      if (sxBuf[i] != sx0 || szBuf[i] != sz0) {
+        xzConst = false;
+        break;
+      }
+    }
+    const double baseX = static_cast<double>(bx) * node.xzScale;
+    const double baseZ = static_cast<double>(bz) * node.xzScale;
+    if (xzConst) {
+      const double sx = baseX + sx0;
+      const double sz = baseZ + sz0;
+      if (node.yScale == 0.0) {
+        const double sy0 = syBuf[0];
+        bool yConst = true;
+        for (std::size_t i = 1; i < count; ++i) {
+          if (syBuf[i] != sy0) {
+            yConst = false;
+            break;
+          }
+        }
+        if (yConst) {
+          const double v = sy0 == 0.0 ? node.noiseHolder.getValueXZ(sx, sz)
+                                      : node.noiseHolder.getValue(sx, sy0, sz);
+          std::fill_n(output, count, v);
+          return;
+        }
+      }
+      for (std::size_t i = 0; i < count; ++i) {
+        syBuf[i] = static_cast<double>(baseY + static_cast<int>(i) * stepY) *
+                       node.yScale +
+                   syBuf[i];
+      }
+      node.noiseHolder.getValueColumn(sx, syBuf, count, sz, output);
+      return;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      const double sy =
+          static_cast<double>(baseY + static_cast<int>(i) * stepY) *
+              node.yScale +
+          syBuf[i];
+      const double sx = baseX + sxBuf[i];
+      const double sz = baseZ + szBuf[i];
+      output[i] = sy == 0.0 ? node.noiseHolder.getValueXZ(sx, sz)
+                            : node.noiseHolder.getValue(sx, sy, sz);
+    }
+    return;
+  }
+  provider.fillAllDirectly(output, count, node);
+}
+
+TUFF_DF_NOINLINE void fillShiftColumn(const DensityNode &node, double *output,
+                                      std::size_t count,
+                                      DensityContextProvider &provider) {
+  int bx = 0, bz = 0, baseY = 0, stepY = 0;
+  if (provider.sliceColumnParams(bx, bz, baseY, stepY) && count > 0) {
+    constexpr std::size_t kStackSize = 256;
+    double ysStack[kStackSize];
+    std::vector<double> ysHeap;
+    double *ys = ysStack;
+    if (count > kStackSize) {
+      ysHeap.resize(count);
+      ys = ysHeap.data();
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      ys[i] = static_cast<double>(baseY + static_cast<int>(i) * stepY) * 0.25;
+    }
+    node.noiseHolder.getValueColumn(static_cast<double>(bx) * 0.25, ys, count,
+                                    static_cast<double>(bz) * 0.25, output);
+    for (std::size_t i = 0; i < count; ++i)
+      output[i] *= 4.0;
+    return;
+  }
+  provider.fillAllDirectly(output, count, node);
+}
+
+} // namespace
+
+void DensityNode::fillArray(double *output, std::size_t count,
+                            DensityContextProvider &provider) const {
+  switch (kind) {
+  case DensityNodeKind::Constant:
+    std::fill_n(output, count, constantValue);
+    return;
+  case DensityNodeKind::Mapped:
+    arg1->fillArray(output, count, provider);
+    switch (mappedOp) {
+    case MappedOp::Abs:
+      for (std::size_t i = 0; i < count; ++i)
+        output[i] = std::abs(output[i]);
+      return;
+    case MappedOp::Square:
+      for (std::size_t i = 0; i < count; ++i) {
+        const double v = output[i];
+        output[i] = v * v;
+      }
+      return;
+    case MappedOp::Cube:
+      for (std::size_t i = 0; i < count; ++i) {
+        const double v = output[i];
+        output[i] = v * v * v;
+      }
+      return;
+    case MappedOp::HalfNegative:
+      for (std::size_t i = 0; i < count; ++i) {
+        const double v = output[i];
+        output[i] = v > 0.0 ? v : v * 0.5;
+      }
+      return;
+    case MappedOp::QuarterNegative:
+      for (std::size_t i = 0; i < count; ++i) {
+        const double v = output[i];
+        output[i] = v > 0.0 ? v : v * 0.25;
+      }
+      return;
+    case MappedOp::Invert:
+      for (std::size_t i = 0; i < count; ++i)
+        output[i] = 1.0 / output[i];
+      return;
+    case MappedOp::Squeeze:
+      for (std::size_t i = 0; i < count; ++i) {
+        const double c = std::clamp(output[i], -1.0, 1.0);
+        output[i] = c / 2.0 - c * c * c / 24.0;
+      }
+      return;
+    }
+    return;
+  case DensityNodeKind::Clamp: {
+    arg1->fillArray(output, count, provider);
+    const double lo = param1;
+    const double hi = param2;
+    for (std::size_t i = 0; i < count; ++i)
+      output[i] = std::clamp(output[i], lo, hi);
+    return;
+  }
+  case DensityNodeKind::TwoArg: {
+    switch (twoArgOp) {
+    case TwoArgOp::Add:
+      if (arg1->kind == DensityNodeKind::Constant) {
+        const double c = arg1->constantValue;
+        arg2->fillArray(output, count, provider);
+        if (c != 0.0) {
+          for (std::size_t i = 0; i < count; ++i)
+            output[i] += c;
+        }
+        return;
+      }
+      if (arg2->kind == DensityNodeKind::Constant) {
+        const double c = arg2->constantValue;
+        arg1->fillArray(output, count, provider);
+        if (c != 0.0) {
+          for (std::size_t i = 0; i < count; ++i)
+            output[i] += c;
+        }
+        return;
+      }
+      break;
+    case TwoArgOp::Mul:
+      if (arg1->kind == DensityNodeKind::Constant) {
+        const double c = arg1->constantValue;
+        if (c == 0.0) {
+          std::fill_n(output, count, 0.0);
+          return;
+        }
+        arg2->fillArray(output, count, provider);
+        for (std::size_t i = 0; i < count; ++i)
+          output[i] *= c;
+        return;
+      }
+      if (arg2->kind == DensityNodeKind::Constant) {
+        const double c = arg2->constantValue;
+        if (c == 0.0) {
+          std::fill_n(output, count, 0.0);
+          return;
+        }
+        arg1->fillArray(output, count, provider);
+        if (c > 0.0) {
+          for (std::size_t i = 0; i < count; ++i)
+            output[i] *= c;
+        } else {
+          for (std::size_t i = 0; i < count; ++i) {
+            const double v = output[i];
+            output[i] = v == 0.0 ? 0.0 : v * c;
+          }
+        }
+        return;
+      }
+      break;
+    case TwoArgOp::Min:
+      if (arg2->kind == DensityNodeKind::Constant) {
+        const double c = arg2->constantValue;
+        arg1->fillArray(output, count, provider);
+        for (std::size_t i = 0; i < count; ++i)
+          output[i] = std::min(output[i], c);
+        return;
+      }
+      if (arg1->kind == DensityNodeKind::Constant) {
+        const double c = arg1->constantValue;
+        if (c < arg2->minValue) {
+          std::fill_n(output, count, c);
+          return;
+        }
+        arg2->fillArray(output, count, provider);
+        for (std::size_t i = 0; i < count; ++i)
+          output[i] = std::min(c, output[i]);
+        return;
+      }
+      break;
+    case TwoArgOp::Max:
+      if (arg2->kind == DensityNodeKind::Constant) {
+        const double c = arg2->constantValue;
+        arg1->fillArray(output, count, provider);
+        for (std::size_t i = 0; i < count; ++i)
+          output[i] = std::max(output[i], c);
+        return;
+      }
+      if (arg1->kind == DensityNodeKind::Constant) {
+        const double c = arg1->constantValue;
+        if (c > arg2->maxValue) {
+          std::fill_n(output, count, c);
+          return;
+        }
+        arg2->fillArray(output, count, provider);
+        for (std::size_t i = 0; i < count; ++i)
+          output[i] = std::max(c, output[i]);
+        return;
+      }
+      break;
+    }
+    fillTwoArgNonConst(*this, output, count, provider);
+    return;
+  }
+  case DensityNodeKind::RangeChoice: {
+    if (arg1 && arg1->kind == DensityNodeKind::Custom && arg1->custom) {
+      double lo = 0.0, hi = 0.0;
+      if (arg1->custom->cellValueBounds(lo, hi)) {
+        constexpr double kEps = 1e-12;
+        if (lo >= param1 + kEps && hi < param2 - kEps) {
+          arg2->fillArray(output, count, provider);
+          return;
+        }
+        if (hi < param1 - kEps || lo >= param2 + kEps) {
+          arg3->fillArray(output, count, provider);
+          return;
+        }
+      }
+    }
+    fillRangeChoiceSlow(*this, output, count, provider);
     return;
   }
   case DensityNodeKind::BlendAlpha:
@@ -548,33 +1179,93 @@ void DensityNode::fillArray(double *output, std::size_t count,
   case DensityNodeKind::Marker:
     arg1->fillArray(output, count, provider);
     return;
-  case DensityNodeKind::WeirdScaledSampler: {
-    arg1->fillArray(output, count, provider);
-    for (std::size_t i = 0; i < count; ++i) {
-      const DensityFunctionContext c = provider.forIndex(static_cast<int>(i));
-      const double rarity = mapRarity(rarityMapper, output[i]);
-      output[i] = rarity * std::abs(noiseHolder.getValue(
-                               static_cast<double>(c.blockX) / rarity,
-                               static_cast<double>(c.blockY) / rarity,
-                               static_cast<double>(c.blockZ) / rarity));
-    }
+  case DensityNodeKind::WeirdScaledSampler:
+    fillWeirdScaledColumn(*this, output, count, provider);
     return;
-  }
   case DensityNodeKind::Custom:
     if (custom)
       custom->fillArray(output, count, provider);
     else
       std::fill_n(output, count, 0.0);
     return;
-  case DensityNodeKind::YClampedGradient:
+  case DensityNodeKind::YClampedGradient: {
+    int bx = 0, bz = 0, baseY = 0, stepY = 0;
+    if (provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+      const double fromD = static_cast<double>(intParam1);
+      const double span = static_cast<double>(intParam2) - fromD;
+      for (std::size_t i = 0; i < count; ++i) {
+        const double by =
+            static_cast<double>(baseY + static_cast<int>(i) * stepY);
+        const double factor = (by - fromD) / span;
+        output[i] = worldgen_math::clampedLerp(factor, param1, param2);
+      }
+      return;
+    }
+    provider.fillAllDirectly(output, count, *this);
+    return;
+  }
   case DensityNodeKind::Noise:
+    fillNoiseColumn(*this, output, count, provider);
+    return;
   case DensityNodeKind::ShiftedNoise:
-  case DensityNodeKind::ShiftA:
-  case DensityNodeKind::ShiftB:
+    fillShiftedNoiseColumn(*this, output, count, provider);
+    return;
+  case DensityNodeKind::ShiftA: {
+    int bx = 0, bz = 0, baseY = 0, stepY = 0;
+    if (provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+      const double v = noiseHolder.getValueXZ(static_cast<double>(bx) * 0.25,
+                                              static_cast<double>(bz) * 0.25) *
+                       4.0;
+      std::fill_n(output, count, v);
+      return;
+    }
+    provider.fillAllDirectly(output, count, *this);
+    return;
+  }
+  case DensityNodeKind::ShiftB: {
+    int bx = 0, bz = 0, baseY = 0, stepY = 0;
+    if (provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+      const double v = noiseHolder.getValueXY(static_cast<double>(bz) * 0.25,
+                                              static_cast<double>(bx) * 0.25) *
+                       4.0;
+      std::fill_n(output, count, v);
+      return;
+    }
+    provider.fillAllDirectly(output, count, *this);
+    return;
+  }
   case DensityNodeKind::Shift:
-  case DensityNodeKind::OldBlendedNoise:
+    fillShiftColumn(*this, output, count, provider);
+    return;
+  case DensityNodeKind::OldBlendedNoise: {
+    int bx = 0, bz = 0, baseY = 0, stepY = 0;
+    if (provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+      if (blendedNoise)
+        blendedNoise->computeColumn(bx, baseY, stepY, count, bz, output);
+      else
+        std::fill_n(output, count, 0.0);
+      return;
+    }
+    provider.fillAllDirectly(output, count, *this);
+    return;
+  }
+  case DensityNodeKind::EndIslands: {
+    int bx = 0, bz = 0, baseY = 0, stepY = 0;
+    if (provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+      const double v =
+          endIslandNoise
+              ? (static_cast<double>(endIslandHeightValue(*endIslandNoise,
+                                                          bx / 8, bz / 8)) -
+                 8.0) /
+                    128.0
+              : 0.0;
+      std::fill_n(output, count, v);
+      return;
+    }
+    provider.fillAllDirectly(output, count, *this);
+    return;
+  }
   case DensityNodeKind::Spline:
-  case DensityNodeKind::EndIslands:
   case DensityNodeKind::FindTopSurface:
     provider.fillAllDirectly(output, count, *this);
     return;
@@ -899,10 +1590,16 @@ void FlatDensityFunction::evaluate(const DensityFunctionContext &ctx,
     }
     case OpKind::Noise: {
       const auto *noise = static_cast<const NormalNoise *>(op.ptr);
-      slots[i] = noise ? noise->getValue(static_cast<double>(blockX) * op.s1,
-                                         static_cast<double>(blockY) * op.s2,
-                                         static_cast<double>(blockZ) * op.s1)
-                       : 0.0;
+      if (!noise) {
+        slots[i] = 0.0;
+      } else if (op.s2 == 0.0) {
+        slots[i] = noise->getValueXZ(static_cast<double>(blockX) * op.s1,
+                                     static_cast<double>(blockZ) * op.s1);
+      } else {
+        slots[i] = noise->getValue(static_cast<double>(blockX) * op.s1,
+                                   static_cast<double>(blockY) * op.s2,
+                                   static_cast<double>(blockZ) * op.s1);
+      }
       break;
     }
     case OpKind::ShiftedNoise: {
@@ -910,14 +1607,20 @@ void FlatDensityFunction::evaluate(const DensityFunctionContext &ctx,
       const double sx = static_cast<double>(blockX) * op.s1 + slots[op.a];
       const double sy = static_cast<double>(blockY) * op.s2 + slots[op.b];
       const double sz = static_cast<double>(blockZ) * op.s1 + slots[op.c];
-      slots[i] = noise ? noise->getValue(sx, sy, sz) : 0.0;
+      if (!noise) {
+        slots[i] = 0.0;
+      } else if (sy == 0.0) {
+        slots[i] = noise->getValueXZ(sx, sz);
+      } else {
+        slots[i] = noise->getValue(sx, sy, sz);
+      }
       break;
     }
     case OpKind::ShiftA: {
       const auto *noise = static_cast<const NormalNoise *>(op.ptr);
       slots[i] =
-          noise ? noise->getValue(static_cast<double>(blockX) * 0.25, 0.0,
-                                  static_cast<double>(blockZ) * 0.25) *
+          noise ? noise->getValueXZ(static_cast<double>(blockX) * 0.25,
+                                    static_cast<double>(blockZ) * 0.25) *
                       4.0
                 : 0.0;
       break;
@@ -925,8 +1628,8 @@ void FlatDensityFunction::evaluate(const DensityFunctionContext &ctx,
     case OpKind::ShiftB: {
       const auto *noise = static_cast<const NormalNoise *>(op.ptr);
       slots[i] =
-          noise ? noise->getValue(static_cast<double>(blockZ) * 0.25,
-                                  static_cast<double>(blockX) * 0.25, 0.0) *
+          noise ? noise->getValueXY(static_cast<double>(blockZ) * 0.25,
+                                    static_cast<double>(blockX) * 0.25) *
                       4.0
                 : 0.0;
       break;

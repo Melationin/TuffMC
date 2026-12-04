@@ -80,6 +80,10 @@ struct BlockPredicate {
   BlockState matchState;
   std::vector<std::string> ids;
   std::string tag;
+  std::vector<const Block *> resolvedBlocks;
+  std::vector<const Fluid *> resolvedFluids;
+  std::uint16_t resolvedTagId = 0xFFFFu;
+  bool resolved = false;
   std::vector<BlockPredicate> children;
 
   bool test(const WorldGenRegion &region, Pos pos) const;
@@ -556,6 +560,7 @@ struct ConfiguredFeature {
   int rockCount = 4;
   int holeCount = 1;
   std::vector<std::string> validBlocks;
+  std::vector<const Block *> resolvedValidBlocks;
 
   // Disk
   int diskHalfHeight = 1;
@@ -581,6 +586,7 @@ struct ConfiguredFeature {
 
   // VegetationPatch
   std::string replaceableTag;
+  std::uint16_t resolvedReplaceableTagId = 0xFFFFu;
   BlockStateProvider groundState;
   PlacedFeaturePtr vegetationFeature;
   int verticalRange = 5;

@@ -368,52 +368,59 @@ double Beardifier::compute(const DensityFunctionContext &ctx) {
     const BoundingBox &box = rigid.box;
     const int dx = std::max(0, std::max(box.minX - blockX, blockX - box.maxX));
     const int dz = std::max(0, std::max(box.minZ - blockZ, blockZ - box.maxZ));
+    if (dx >= 12 || dz >= 12)
+      continue;
     const int groundY = box.minY + rigid.groundLevelDelta;
     const int dyToGround = blockY - groundY;
 
-    int dy = 0;
-    switch (rigid.terrainAdjustment) {
-    case TerrainAdjustment::None:
-      dy = 0;
-      break;
-    case TerrainAdjustment::Bury:
-    case TerrainAdjustment::BeardThin:
-      dy = dyToGround;
-      break;
-    case TerrainAdjustment::BeardBox:
-      dy = std::max(0, std::max(groundY - blockY, blockY - box.maxY));
-      break;
-    case TerrainAdjustment::Encapsulate:
-      dy = std::max(0, std::max(box.minY - blockY, blockY - box.maxY));
-      break;
-    }
-
     switch (rigid.terrainAdjustment) {
     case TerrainAdjustment::None:
       break;
-    case TerrainAdjustment::Bury:
+    case TerrainAdjustment::Bury: {
+      if (dx * dx + dz * dz >= 36)
+        break;
       noiseValue +=
           getBuryContribution(static_cast<double>(dx),
-                              static_cast<double>(dy) / 2.0,
+                              static_cast<double>(dyToGround) / 2.0,
                               static_cast<double>(dz));
       break;
-    case TerrainAdjustment::BeardThin:
-    case TerrainAdjustment::BeardBox:
-      noiseValue += getBeardContribution(dx, dy, dz, dyToGround) * 0.8;
+    }
+    case TerrainAdjustment::BeardThin: {
+      if (dyToGround >= -12 && dyToGround < 12) {
+        noiseValue += getBeardContribution(dx, dyToGround, dz, dyToGround) * 0.8;
+      }
       break;
-    case TerrainAdjustment::Encapsulate:
+    }
+    case TerrainAdjustment::BeardBox: {
+      const int dy = std::max(0, std::max(groundY - blockY, blockY - box.maxY));
+      if (dy < 12) {
+        noiseValue += getBeardContribution(dx, dy, dz, dyToGround) * 0.8;
+      }
+      break;
+    }
+    case TerrainAdjustment::Encapsulate: {
+      const int dy = std::max(0, std::max(box.minY - blockY, blockY - box.maxY));
+      if (dx * dx + dy * dy + dz * dz >= 144)
+        break;
       noiseValue += getBuryContribution(static_cast<double>(dx) / 2.0,
                                         static_cast<double>(dy) / 2.0,
                                         static_cast<double>(dz) / 2.0) *
                     0.8;
       break;
     }
+    }
   }
 
   for (const JigsawJunction &j : junctions_) {
     const int dx = blockX - j.sourceX;
-    const int dy = blockY - j.sourceGroundY;
+    if (static_cast<unsigned>(dx + 12) >= 24u)
+      continue;
     const int dz = blockZ - j.sourceZ;
+    if (static_cast<unsigned>(dz + 12) >= 24u)
+      continue;
+    const int dy = blockY - j.sourceGroundY;
+    if (static_cast<unsigned>(dy + 12) >= 24u)
+      continue;
     noiseValue += getBeardContribution(dx, dy, dz, dy) * 0.4;
   }
   return noiseValue;
@@ -423,6 +430,149 @@ void Beardifier::fillArray(double *output, std::size_t count,
                            DensityContextProvider &provider) {
   if (!affectedBox_.has_value()) {
     std::fill_n(output, count, 0.0);
+    return;
+  }
+  int minX = 0, minY = 0, minZ = 0, maxX = 0, maxY = 0, maxZ = 0;
+  if (provider.cellBounds(minX, minY, minZ, maxX, maxY, maxZ)) {
+    if (maxX < affectedBox_->minX || minX > affectedBox_->maxX ||
+        maxY < affectedBox_->minY || minY > affectedBox_->maxY ||
+        maxZ < affectedBox_->minZ || minZ > affectedBox_->maxZ) {
+      std::fill_n(output, count, 0.0);
+      return;
+    }
+    constexpr std::size_t kStackCap = 32;
+    const Rigid *pieceStack[kStackCap];
+    const JigsawJunction *juncStack[kStackCap];
+    std::vector<const Rigid *> pieceHeap;
+    std::vector<const JigsawJunction *> juncHeap;
+    const Rigid **activePieces = pieceStack;
+    std::size_t nPieces = 0;
+    for (const Rigid &rigid : pieces_) {
+      if (rigid.terrainAdjustment == TerrainAdjustment::None)
+        continue;
+      const BoundingBox &box = rigid.box;
+      if (maxX < box.minX - 11 || minX > box.maxX + 11 ||
+          maxZ < box.minZ - 11 || minZ > box.maxZ + 11) {
+        continue;
+      }
+      const int groundY = box.minY + rigid.groundLevelDelta;
+      if (rigid.terrainAdjustment == TerrainAdjustment::BeardThin) {
+        if (maxY < groundY - 12 || minY > groundY + 11)
+          continue;
+      } else if (rigid.terrainAdjustment == TerrainAdjustment::BeardBox) {
+        if (maxY < groundY - 11 || minY > box.maxY + 11)
+          continue;
+      } else if (rigid.terrainAdjustment == TerrainAdjustment::Encapsulate) {
+        if (maxY < box.minY - 11 || minY > box.maxY + 11)
+          continue;
+      }
+      if (nPieces < kStackCap && pieceHeap.empty()) {
+        pieceStack[nPieces++] = &rigid;
+      } else {
+        if (pieceHeap.empty())
+          pieceHeap.assign(pieceStack, pieceStack + nPieces);
+        pieceHeap.push_back(&rigid);
+        activePieces = pieceHeap.data();
+        nPieces = pieceHeap.size();
+      }
+    }
+    const JigsawJunction **activeJuncs = juncStack;
+    std::size_t nJuncs = 0;
+    for (const JigsawJunction &j : junctions_) {
+      if (maxX < j.sourceX - 12 || minX > j.sourceX + 11 ||
+          maxZ < j.sourceZ - 12 || minZ > j.sourceZ + 11 ||
+          maxY < j.sourceGroundY - 12 || minY > j.sourceGroundY + 11) {
+        continue;
+      }
+      if (nJuncs < kStackCap && juncHeap.empty()) {
+        juncStack[nJuncs++] = &j;
+      } else {
+        if (juncHeap.empty())
+          juncHeap.assign(juncStack, juncStack + nJuncs);
+        juncHeap.push_back(&j);
+        activeJuncs = juncHeap.data();
+        nJuncs = juncHeap.size();
+      }
+    }
+    if (nPieces == 0 && nJuncs == 0) {
+      std::fill_n(output, count, 0.0);
+      return;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      const DensityFunctionContext ctx = provider.forIndex(static_cast<int>(i));
+      const int blockX = ctx.blockX;
+      const int blockY = ctx.blockY;
+      const int blockZ = ctx.blockZ;
+      if (!affectedBox_->isInside(blockX, blockY, blockZ)) {
+        output[i] = 0.0;
+        continue;
+      }
+      double noiseValue = 0.0;
+      for (std::size_t p = 0; p < nPieces; ++p) {
+        const Rigid &rigid = *activePieces[p];
+        const BoundingBox &box = rigid.box;
+        const int dx =
+            std::max(0, std::max(box.minX - blockX, blockX - box.maxX));
+        const int dz =
+            std::max(0, std::max(box.minZ - blockZ, blockZ - box.maxZ));
+        if (dx >= 12 || dz >= 12)
+          continue;
+        const int groundY = box.minY + rigid.groundLevelDelta;
+        const int dyToGround = blockY - groundY;
+        switch (rigid.terrainAdjustment) {
+        case TerrainAdjustment::None:
+          break;
+        case TerrainAdjustment::Bury:
+          if (dx * dx + dz * dz < 36) {
+            noiseValue +=
+                getBuryContribution(static_cast<double>(dx),
+                                    static_cast<double>(dyToGround) / 2.0,
+                                    static_cast<double>(dz));
+          }
+          break;
+        case TerrainAdjustment::BeardThin:
+          if (dyToGround >= -12 && dyToGround < 12) {
+            noiseValue +=
+                getBeardContribution(dx, dyToGround, dz, dyToGround) * 0.8;
+          }
+          break;
+        case TerrainAdjustment::BeardBox: {
+          const int dy =
+              std::max(0, std::max(groundY - blockY, blockY - box.maxY));
+          if (dy < 12) {
+            noiseValue += getBeardContribution(dx, dy, dz, dyToGround) * 0.8;
+          }
+          break;
+        }
+        case TerrainAdjustment::Encapsulate: {
+          const int dy =
+              std::max(0, std::max(box.minY - blockY, blockY - box.maxY));
+          if (dx * dx + dy * dy + dz * dz < 144) {
+            noiseValue +=
+                getBuryContribution(static_cast<double>(dx) / 2.0,
+                                    static_cast<double>(dy) / 2.0,
+                                    static_cast<double>(dz) / 2.0) *
+                0.8;
+          }
+          break;
+        }
+        }
+      }
+      for (std::size_t ji = 0; ji < nJuncs; ++ji) {
+        const JigsawJunction &j = *activeJuncs[ji];
+        const int dx = blockX - j.sourceX;
+        if (static_cast<unsigned>(dx + 12) >= 24u)
+          continue;
+        const int dz = blockZ - j.sourceZ;
+        if (static_cast<unsigned>(dz + 12) >= 24u)
+          continue;
+        const int dy = blockY - j.sourceGroundY;
+        if (static_cast<unsigned>(dy + 12) >= 24u)
+          continue;
+        noiseValue += getBeardContribution(dx, dy, dz, dy) * 0.4;
+      }
+      output[i] = noiseValue;
+    }
     return;
   }
   for (std::size_t i = 0; i < count; ++i)

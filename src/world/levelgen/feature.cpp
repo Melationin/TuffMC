@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -31,7 +32,11 @@ BlockState regionGetBlockState(const WorldGenRegion &region, int x, int y,
       region.getChunkIfAllowed(x >> 4, z >> 4, ChunkStatusId::Empty);
   if (!chunk)
     return airState();
-  return region.getBlockState(x, y, z);
+  if (chunk->isWorldChunk() && chunk->resizeMutex != nullptr) [[unlikely]] {
+    std::shared_lock<std::shared_mutex> lock(*chunk->resizeMutex);
+    return chunk->getBlockState(x, y, z);
+  }
+  return chunk->getBlockState(x, y, z);
 }
 
 FluidState regionGetFluidState(const WorldGenRegion &region, int x, int y,
@@ -42,7 +47,11 @@ FluidState regionGetFluidState(const WorldGenRegion &region, int x, int y,
       region.getChunkIfAllowed(x >> 4, z >> 4, ChunkStatusId::Empty);
   if (!chunk)
     return FluidState{};
-  return region.getFluidState(x, y, z);
+  if (chunk->isWorldChunk() && chunk->resizeMutex != nullptr) [[unlikely]] {
+    std::shared_lock<std::shared_mutex> lock(*chunk->resizeMutex);
+    return chunk->getFluidState(x, y, z);
+  }
+  return chunk->getFluidState(x, y, z);
 }
 
 int regionGetHeight(const WorldGenRegion &region, HeightmapType type, int x,
@@ -232,12 +241,26 @@ private:
 
 bool canSurvivePlacement(const FeatureBlockAccess &region,
                          const BlockState &state, Pos pos) {
+  static const std::uint16_t kTagDirt = findBlockTagId("minecraft:dirt");
+  static const std::uint16_t kTagSand = findBlockTagId("minecraft:sand");
+  static const std::uint16_t kTagDeadBush =
+      findBlockTagId("minecraft:dead_bush_may_place_on");
+  static const std::uint16_t kTagSaplings = findBlockTagId("minecraft:saplings");
+  static const std::uint16_t kTagFlowers = findBlockTagId("minecraft:flowers");
+  static const std::uint16_t kTagSupportsVeg =
+      findBlockTagId("minecraft:supports_vegetation");
+  static const std::uint16_t kTagNylium = findBlockTagId("minecraft:nylium");
+  static const std::uint16_t kTagCannotSnow =
+      findBlockTagId("minecraft:cannot_support_snow_layer");
+  auto hasTagFast = [](const BlockState &s, std::uint16_t tid) noexcept {
+    return tid != kInvalidBlockTagId && blockHasTagId(s, tid);
+  };
+
   const BlockState below = region.getBlockState(pos.x, pos.y - 1, pos.z);
   if (state.is(Blocks::SUGAR_CANE)) {
     if (below.is(Blocks::SUGAR_CANE))
       return true;
-    if (!blockHasTag(below, "minecraft:dirt").value_or(false) &&
-        !blockHasTag(below, "minecraft:sand").value_or(false)) {
+    if (!hasTagFast(below, kTagDirt) && !hasTagFast(below, kTagSand)) {
       return false;
     }
     for (Direction d : {Direction::North, Direction::South, Direction::West,
@@ -250,8 +273,7 @@ bool canSurvivePlacement(const FeatureBlockAccess &region,
     return false;
   }
   if (state.is(Blocks::CACTUS)) {
-    return below.is(Blocks::CACTUS) ||
-           blockHasTag(below, "minecraft:sand").value_or(false);
+    return below.is(Blocks::CACTUS) || hasTagFast(below, kTagSand);
   }
   if (state.is(Blocks::SEAGRASS) || state.is(Blocks::TALL_SEAGRASS) ||
       state.is(Blocks::KELP) || state.is(Blocks::KELP_PLANT)) {
@@ -259,29 +281,24 @@ bool canSurvivePlacement(const FeatureBlockAccess &region,
   }
   if (state.is(Blocks::DEAD_BUSH) || state.is(Blocks::SHORT_DRY_GRASS) ||
       state.is(Blocks::TALL_DRY_GRASS)) {
-    return blockHasTag(below, "minecraft:dead_bush_may_place_on")
-        .value_or(false);
+    return hasTagFast(below, kTagDeadBush);
   }
-  if (blockHasTag(state, "minecraft:saplings").value_or(false) ||
-      blockHasTag(state, "minecraft:flowers").value_or(false) ||
+  if (hasTagFast(state, kTagSaplings) || hasTagFast(state, kTagFlowers) ||
       state.is(Blocks::SHORT_GRASS) || state.is(Blocks::TALL_GRASS) ||
       state.is(Blocks::FERN) || state.is(Blocks::LARGE_FERN) ||
       state.is(Blocks::SWEET_BERRY_BUSH) || state.is(Blocks::BUSH) ||
       state.is(Blocks::FIREFLY_BUSH) || state.is(Blocks::WILDFLOWERS) ||
       state.is(Blocks::PINK_PETALS) || state.is(Blocks::LEAF_LITTER)) {
-    return blockHasTag(below, "minecraft:supports_vegetation").value_or(false);
+    return hasTagFast(below, kTagSupportsVeg);
   }
   if (state.is(Blocks::CRIMSON_ROOTS) || state.is(Blocks::WARPED_ROOTS) ||
       state.is(Blocks::NETHER_SPROUTS) || state.is(Blocks::CRIMSON_FUNGUS) ||
       state.is(Blocks::WARPED_FUNGUS)) {
-    return blockHasTag(below, "minecraft:nylium").value_or(false) ||
-           below.is(Blocks::SOUL_SOIL) ||
-           blockHasTag(below, "minecraft:dirt").value_or(false);
+    return hasTagFast(below, kTagNylium) || below.is(Blocks::SOUL_SOIL) ||
+           hasTagFast(below, kTagDirt);
   }
   if (state.is(Blocks::SNOW)) {
-    return isFaceSturdyUpApprox(below) &&
-           !blockHasTag(below, "minecraft:cannot_support_snow_layer")
-                .value_or(false);
+    return isFaceSturdyUpApprox(below) && !hasTagFast(below, kTagCannotSnow);
   }
   return !below.isAir();
 }
@@ -369,6 +386,7 @@ RulePredicate parseOreRulePredicate(const picojson::value &v,
     pred.probability =
         static_cast<float>(asNum(req(obj, "probability", ctx), ctx));
   }
+  pred.prepare();
   return pred;
 }
 
@@ -395,12 +413,24 @@ BlockPredicate parseBlockPredicateJson(const picojson::value &v,
   } else if (type == "minecraft:matching_blocks") {
     pred.kind = BlockPredicate::Kind::MatchingBlocks;
     pred.ids = parseStringOrArrayIds(req(obj, "blocks", ctx), ctx);
+    pred.resolved = true;
+    for (const auto &bid : pred.ids) {
+      if (const Block *b = findBlockByName(bid))
+        pred.resolvedBlocks.push_back(b);
+    }
   } else if (type == "minecraft:matching_block_tag") {
     pred.kind = BlockPredicate::Kind::MatchingBlockTag;
     pred.tag = normId(asStr(req(obj, "tag", ctx), ctx));
+    pred.resolvedTagId = findBlockTagId(pred.tag);
+    pred.resolved = true;
   } else if (type == "minecraft:matching_fluids") {
     pred.kind = BlockPredicate::Kind::MatchingFluids;
     pred.ids = parseStringOrArrayIds(req(obj, "fluids", ctx), ctx);
+    pred.resolved = true;
+    for (const auto &fid : pred.ids) {
+      if (const Fluid *f = findFluidByName(fid))
+        pred.resolvedFluids.push_back(f);
+    }
   } else if (type == "minecraft:has_sturdy_face") {
     pred.kind = BlockPredicate::Kind::HasSturdyFace;
     if (auto it = obj.find("direction");
@@ -649,18 +679,74 @@ bool placeOreCore(const ConfiguredFeature &feat, WorldGenRegion &region,
   const int sizeY = 2 * (2 + maxRadius);
 
   bool reachable = false;
-  for (int px = xStart; px <= xStart + sizeXZ && !reachable; ++px) {
-    for (int pz = zStart; pz <= zStart + sizeXZ; ++pz) {
-      if (yStart <= safeGetHeight(region, HeightmapType::OceanFloorWG, px, pz)) {
-        reachable = true;
-        break;
+  {
+    int hLastCx = std::numeric_limits<int>::min();
+    int hLastCz = std::numeric_limits<int>::min();
+    BaseChunk *hLastChunk = nullptr;
+    const int minYFallback = region.minY();
+    for (int px = xStart; px <= xStart + sizeXZ && !reachable; ++px) {
+      const int hcx = px >> 4;
+      for (int pz = zStart; pz <= zStart + sizeXZ; ++pz) {
+        const int hcz = pz >> 4;
+        if (hcx != hLastCx || hcz != hLastCz) {
+          hLastCx = hcx;
+          hLastCz = hcz;
+          hLastChunk =
+              region.getChunkIfAllowed(hcx, hcz, ChunkStatusId::Empty);
+        }
+        const int h = hLastChunk
+                          ? chunkHeight(*hLastChunk,
+                                        HeightmapType::OceanFloorWG, px, pz) +
+                                1
+                          : minYFallback;
+        if (yStart <= h) {
+          reachable = true;
+          break;
+        }
       }
     }
   }
   if (!reachable || feat.oreSize <= 0)
     return false;
 
-  std::vector<double> data(static_cast<std::size_t>(feat.oreSize) * 4);
+  // Determine once whether any target RulePredicate could possibly match air
+  // (id 0) or uses a random predicate. For all standard stone/deepslate/
+  // netherrack ores both are false, enabling a 2-register target match cache.
+  bool anyTargetMatchesAir = false;
+  bool anyTargetIsRandom = false;
+  const BlockState kAir = airState();
+  for (const auto &t : feat.oreTargets) {
+    switch (t.target.kind) {
+    case RulePredicate::Kind::AlwaysTrue:
+      anyTargetMatchesAir = true;
+      break;
+    case RulePredicate::Kind::RandomBlockMatch:
+      anyTargetIsRandom = true;
+      [[fallthrough]];
+    case RulePredicate::Kind::BlockMatch:
+      if (!t.target.resolved || t.target.resolvedBlock == nullptr ||
+          t.target.resolvedBlock->isAirLike())
+        anyTargetMatchesAir = true;
+      break;
+    case RulePredicate::Kind::RandomBlockStateMatch:
+      anyTargetIsRandom = true;
+      [[fallthrough]];
+    case RulePredicate::Kind::BlockStateMatch:
+      if (t.target.matchState.isAir())
+        anyTargetMatchesAir = true;
+      break;
+    case RulePredicate::Kind::TagMatch:
+      if (!t.target.resolved ||
+          (t.target.resolvedTagId != kInvalidBlockTagId &&
+           blockHasTagId(kAir, t.target.resolvedTagId))) {
+        anyTargetMatchesAir = true;
+      }
+      break;
+    }
+  }
+
+  thread_local std::vector<double> data;
+  data.resize(static_cast<std::size_t>(feat.oreSize) * 4);
   for (int i = 0; i < feat.oreSize; ++i) {
     const float step =
         static_cast<float>(i) / static_cast<float>(feat.oreSize);
@@ -695,58 +781,267 @@ bool placeOreCore(const ConfiguredFeature &feat, WorldGenRegion &region,
     }
   }
 
-  std::vector<bool> tested(
-      static_cast<std::size_t>(std::max(1, sizeXZ) * std::max(1, sizeY) *
-                               std::max(1, sizeXZ)),
-      false);
+  const int writeRadius = region.writeRadius();
+  if (writeRadius < 0)
+    return false;
+  const int writeMinX = (region.centerPos().x - writeRadius) << 4;
+  const int writeMaxX = ((region.centerPos().x + writeRadius) << 4) + 15;
+  const int writeMinZ = (region.centerPos().z - writeRadius) << 4;
+  const int writeMaxZ = ((region.centerPos().z + writeRadius) << 4) + 15;
+  const int writeMinY = region.minY();
+  const int writeMaxY = region.maxY() - 1;
+
+  const std::size_t totalBits =
+      static_cast<std::size_t>(std::max(1, sizeXZ)) *
+      static_cast<std::size_t>(std::max(1, sizeY)) *
+      static_cast<std::size_t>(std::max(1, sizeXZ));
+  thread_local std::vector<std::uint64_t> testedWords;
+  testedWords.assign((totalBits + 63u) >> 6u, 0ULL);
+  std::uint64_t *const testedPtr = testedWords.data();
+  const double *const dataPtr = data.data();
+
+  int lastCx = std::numeric_limits<int>::min();
+  int lastCz = std::numeric_limits<int>::min();
+  BaseChunk *lastChunk = nullptr;
+  ProtoChunk *lastProto = nullptr;
+  int lastSecIdx = -1;
+  BlockSection *lastSec = nullptr;
+  const std::size_t sizeXZu = static_cast<std::size_t>(std::max(1, sizeXZ));
+  const std::size_t sizeYu = static_cast<std::size_t>(std::max(1, sizeY));
+  const std::size_t targetCount = feat.oreTargets.size();
+  constexpr BlockState::Id kNoCacheId =
+      std::numeric_limits<BlockState::Id>::max();
+  BlockState::Id cachedHitId = kNoCacheId;
+  std::size_t cachedHitIdx = 0;
+  BlockState::Id cachedMissId =
+      (!anyTargetIsRandom && !anyTargetMatchesAir) ? 0u : kNoCacheId;
+
   int placed = 0;
   for (int i = 0; i < feat.oreSize; ++i) {
-    const double r = data[i * 4 + 3];
-    if (r < 0.0)
+    const double r = dataPtr[i * 4 + 3];
+    if (r <= 0.0)
       continue;
-    const double xx = data[i * 4 + 0];
-    const double yy = data[i * 4 + 1];
-    const double zz = data[i * 4 + 2];
-    const int xMin = std::max(floorInt(xx - r), xStart);
-    const int yMin = std::max(floorInt(yy - r), yStart);
-    const int zMin = std::max(floorInt(zz - r), zStart);
-    const int xMax = std::max(floorInt(xx + r), xMin);
-    const int yMax = std::max(floorInt(yy + r), yMin);
-    const int zMax = std::max(floorInt(zz + r), zMin);
+    const double xx = dataPtr[i * 4 + 0];
+    const double yy = dataPtr[i * 4 + 1];
+    const double zz = dataPtr[i * 4 + 2];
+    const int xMin = std::max({floorInt(xx - r), xStart, writeMinX});
+    const int yMin = std::max({floorInt(yy - r), yStart, writeMinY});
+    const int zMin = std::max({floorInt(zz - r), zStart, writeMinZ});
+    const int xMax = std::min(std::max(floorInt(xx + r), xMin), writeMaxX);
+    const int yMax = std::min(std::max(floorInt(yy + r), yMin), writeMaxY);
+    const int zMax = std::min(std::max(floorInt(zz + r), zMin), writeMaxZ);
+    if (xMin > xMax || yMin > yMax || zMin > zMax)
+      continue;
+
+    const double r2 = r * r;
+    const double r2Lo = r2 * (1.0 - 1e-11);
+    const double r2Hi = r2 * (1.0 + 1e-11);
+    const bool exactFastZ = (r < 1000.0);
+    const double zCenter = zz - 0.5;
+    const int zLimitHi = std::min(zMax, zStart + sizeXZ - 1);
+    if (zMin > zLimitHi)
+      continue;
 
     for (int x = xMin; x <= xMax; ++x) {
-      const double xd = (static_cast<double>(x) + 0.5 - xx) / r;
-      if (xd * xd >= 1.0)
+      const double dx = static_cast<double>(x) + 0.5 - xx;
+      const double dx2 = dx * dx;
+      if (dx2 > r2Hi)
         continue;
-      for (int y = yMin; y <= yMax; ++y) {
-        const double yd = (static_cast<double>(y) + 0.5 - yy) / r;
-        if (xd * xd + yd * yd >= 1.0)
+      if (dx2 >= r2Lo) [[unlikely]] {
+        const double xd = dx / r;
+        if (xd * xd >= 1.0)
           continue;
-        for (int z = zMin; z <= zMax; ++z) {
-          const double zd = (static_cast<double>(z) + 0.5 - zz) / r;
-          if (xd * xd + yd * yd + zd * zd >= 1.0)
+      }
+      const int xOff = x - xStart;
+      if (static_cast<unsigned>(xOff) >= static_cast<unsigned>(sizeXZ))
+          [[unlikely]]
+        continue;
+      const int cx = x >> 4;
+      const int lx = x & 15;
+      const std::size_t xBitBase = static_cast<std::size_t>(xOff) * sizeYu;
+      for (int y = yMin; y <= yMax; ++y) {
+        const double dy = static_cast<double>(y) + 0.5 - yy;
+        const double dxy2 = dx2 + dy * dy;
+        if (dxy2 > r2Hi)
+          continue;
+        if (dxy2 >= r2Lo) [[unlikely]] {
+          const double xd = dx / r;
+          const double yd = dy / r;
+          if (xd * xd + yd * yd >= 1.0)
             continue;
-          if (y < region.minY() || y >= region.maxY())
+        }
+        const int yOff = y - yStart;
+        if (static_cast<unsigned>(yOff) >= static_cast<unsigned>(sizeY))
+            [[unlikely]]
+          continue;
+        const double remZ2 = r2Hi - dxy2;
+        const double remZ2Lo = r2Lo - dxy2;
+        int zLo = zMin;
+        int zHi = zLimitHi;
+        auto inSphereExact = [&](int z) noexcept -> bool {
+          const double dz = static_cast<double>(z) + 0.5 - zz;
+          const double dz2 = dz * dz;
+          if (dz2 > remZ2)
+            return false;
+          if (dz2 < remZ2Lo)
+            return true;
+          const double xd = dx / r;
+          const double yd = dy / r;
+          const double zd = dz / r;
+          return (xd * xd + yd * yd + zd * zd) < 1.0;
+        };
+        if (exactFastZ) [[likely]] {
+          const double half = std::sqrt(remZ2);
+          const int estLo = floorInt(zCenter - half);
+          const int estHi = floorInt(zCenter + half) + 1;
+          if (estLo > zLo)
+            zLo = estLo;
+          if (estHi < zHi)
+            zHi = estHi;
+          while (zLo <= zHi && !inSphereExact(zLo))
+            ++zLo;
+          while (zHi >= zLo && !inSphereExact(zHi))
+            --zHi;
+          if (zLo > zHi)
             continue;
-          const std::size_t bIdx =
-              static_cast<std::size_t>((x - xStart) + (y - yStart) * sizeXZ +
-                                       (z - zStart) * sizeXZ * sizeY);
-          if (bIdx < tested.size() && !tested[bIdx]) {
-            tested[bIdx] = true;
-            if (!region.ensureCanWrite(x, y, z))
+        }
+        const int ly = y & 15;
+        const std::size_t cellBaseXY =
+            (static_cast<std::size_t>(ly) << 8) | static_cast<std::size_t>(lx);
+        std::size_t bIdx =
+            (xBitBase + static_cast<std::size_t>(yOff)) * sizeXZu +
+            static_cast<std::size_t>(zLo - zStart);
+        for (int z = zLo; z <= zHi; ++z, ++bIdx) {
+          if (!exactFastZ) [[unlikely]] {
+            if (!inSphereExact(z))
               continue;
-            const BlockState cur = safeGetBlockState(region, x, y, z);
-            for (const auto &t : feat.oreTargets) {
+          }
+          const std::size_t wIdx = bIdx >> 6u;
+          const std::uint64_t bit = 1ULL << (bIdx & 63u);
+          if ((testedPtr[wIdx] & bit) != 0ULL)
+            continue;
+          testedPtr[wIdx] |= bit;
+
+          const int cz = z >> 4;
+          if (cx != lastCx || cz != lastCz) {
+            lastCx = cx;
+            lastCz = cz;
+            lastChunk =
+                region.getChunkIfAllowed(cx, cz, ChunkStatusId::Empty);
+            lastProto = (lastChunk != nullptr && lastChunk->isProtoChunk())
+                            ? static_cast<ProtoChunk *>(lastChunk)
+                            : nullptr;
+            lastSecIdx = -1;
+            lastSec = nullptr;
+          }
+
+          BlockState::Id curId = 0u;
+          std::size_t cell = 0;
+          if (lastProto != nullptr) [[likely]] {
+            const int secIdx = lastProto->sectionIndex(y);
+            if (secIdx != lastSecIdx) {
+              lastSecIdx = secIdx;
+              lastSec = &lastProto->section(secIdx);
+            }
+            if (lastSec->hasOnlyAir()) {
+              if (!anyTargetMatchesAir)
+                continue;
+              curId = 0u;
+            } else {
+              cell = cellBaseXY | (static_cast<std::size_t>(z & 15) << 4);
+              const SectionStorage *st = lastSec->storage.get();
+              if (!st) {
+                curId = lastSec->single;
+              } else if (st->bits == 8 &&
+                         std::endian::native == std::endian::little) [[likely]] {
+                const auto *b8 =
+                    reinterpret_cast<const std::uint8_t *>(st->wordsPtr);
+                curId = st->palettePtr[b8[cell]];
+              } else {
+                curId = st->stateAt(cell);
+              }
+            }
+          } else {
+            curId = safeGetBlockState(region, x, y, z).id();
+          }
+
+          if (!anyTargetIsRandom) [[likely]] {
+            if (curId == cachedMissId)
+              continue;
+          } else if (curId == 0u && !anyTargetMatchesAir) {
+            continue;
+          }
+
+          std::size_t startTi = 0;
+          bool knownFirstHit = false;
+          if (!anyTargetIsRandom && curId == cachedHitId) [[likely]] {
+            startTi = cachedHitIdx;
+            knownFirstHit = true;
+          }
+          const BlockState cur = BlockState::fromId(curId);
+          bool matchedAny = knownFirstHit;
+          for (std::size_t ti = startTi; ti < targetCount; ++ti) {
+            const auto &t = feat.oreTargets[ti];
+            if (!(knownFirstHit && ti == startTi)) {
               if (!t.target.test(cur, rng))
                 continue;
-              bool skipAir = true;
-              if (feat.discardChanceOnAirExposure >= 1.0f) {
-                skipAir = false;
-              } else if (feat.discardChanceOnAirExposure > 0.0f) {
-                skipAir = rng.nextFloat() >= feat.discardChanceOnAirExposure;
+              if (!anyTargetIsRandom && !matchedAny) {
+                cachedHitId = curId;
+                cachedHitIdx = ti;
               }
-              if (!skipAir) {
-                bool adjAir = false;
+              matchedAny = true;
+            }
+            bool skipAir = true;
+            if (feat.discardChanceOnAirExposure >= 1.0f) {
+              skipAir = false;
+            } else if (feat.discardChanceOnAirExposure > 0.0f) {
+              skipAir = rng.nextFloat() >= feat.discardChanceOnAirExposure;
+            }
+            if (!skipAir) {
+              bool adjAir = false;
+              const int lz = z & 15;
+              if (lastProto != nullptr && lx > 0 && lx < 15 && lz > 0 &&
+                  lz < 15 && ly > 0 && ly < 15) [[likely]] {
+                if (lastSec->hasOnlyAir()) {
+                  adjAir = true;
+                } else {
+                  const SectionStorage *st = lastSec->storage.get();
+                  auto isAirId = [](BlockState::Id id) noexcept -> bool {
+                    return (blockStateFastFlags(id) &
+                            tuff::detail::kStateFlagNonAir) == 0u;
+                  };
+                  if (!st) {
+                    adjAir = isAirId(lastSec->single);
+                  } else if (st->bits == 8 &&
+                             std::endian::native == std::endian::little)
+                      [[likely]] {
+                    const auto *b8 =
+                        reinterpret_cast<const std::uint8_t *>(st->wordsPtr);
+                    const BlockState::Id *pal = st->palettePtr;
+                    adjAir = isAirId(pal[b8[cell - 256]]) ||
+                             isAirId(pal[b8[cell + 256]]) ||
+                             isAirId(pal[b8[cell - 16]]) ||
+                             isAirId(pal[b8[cell + 16]]) ||
+                             isAirId(pal[b8[cell - 1]]) ||
+                             isAirId(pal[b8[cell + 1]]);
+                  } else {
+                    adjAir = isAirId(st->stateAt(cell - 256)) ||
+                             isAirId(st->stateAt(cell + 256)) ||
+                             isAirId(st->stateAt(cell - 16)) ||
+                             isAirId(st->stateAt(cell + 16)) ||
+                             isAirId(st->stateAt(cell - 1)) ||
+                             isAirId(st->stateAt(cell + 1));
+                  }
+                }
+              } else if (lastProto != nullptr && lx > 0 && lx < 15 && lz > 0 &&
+                         lz < 15 && y > writeMinY && y < writeMaxY) {
+                adjAir = lastProto->getBlockState(x, y - 1, z).isAir() ||
+                         lastProto->getBlockState(x, y + 1, z).isAir() ||
+                         lastProto->getBlockState(x, y, z - 1).isAir() ||
+                         lastProto->getBlockState(x, y, z + 1).isAir() ||
+                         lastProto->getBlockState(x - 1, y, z).isAir() ||
+                         lastProto->getBlockState(x + 1, y, z).isAir();
+              } else {
                 for (Direction d :
                      {Direction::Down, Direction::Up, Direction::North,
                       Direction::South, Direction::West, Direction::East}) {
@@ -756,13 +1051,22 @@ bool placeOreCore(const ConfiguredFeature &feat, WorldGenRegion &region,
                     break;
                   }
                 }
-                if (adjAir)
-                  continue;
               }
-              safeSetBlockState(region, x, y, z, t.state, 2);
-              ++placed;
-              break;
+              if (adjAir)
+                continue;
             }
+            if (lastProto != nullptr) [[likely]] {
+              lastProto->setBlockState(x, y, z, t.state, 2);
+              if (blockStateHasFluid(t.state.id())) [[unlikely]]
+                lastProto->markPosForPostprocessing(x, y, z);
+            } else {
+              safeSetBlockState(region, x, y, z, t.state, 2);
+            }
+            ++placed;
+            break;
+          }
+          if (!anyTargetIsRandom && !matchedAny) {
+            cachedMissId = curId;
           }
         }
       }
@@ -792,6 +1096,13 @@ bool BlockPredicate::test(const FeatureBlockAccess &region, Pos pos) const {
     return children.empty() ? false : !children.front().test(region, pos);
   case Kind::MatchingBlocks: {
     const BlockState s = region.getBlockState(p.x, p.y, p.z);
+    if (resolved) [[likely]] {
+      const Block *blk = s.blockOrNull();
+      for (const Block *b : resolvedBlocks)
+        if (blk == b)
+          return true;
+      return false;
+    }
     for (const auto &id : ids)
       if (s.nameView() == id)
         return true;
@@ -799,10 +1110,20 @@ bool BlockPredicate::test(const FeatureBlockAccess &region, Pos pos) const {
   }
   case Kind::MatchingBlockTag: {
     const BlockState s = region.getBlockState(p.x, p.y, p.z);
+    if (resolved) [[likely]]
+      return resolvedTagId != kInvalidBlockTagId &&
+             blockHasTagId(s, resolvedTagId);
     return blockHasTag(s, tag).value_or(false);
   }
   case Kind::MatchingFluids: {
     const FluidState fs = region.getFluidState(p.x, p.y, p.z);
+    if (resolved) [[likely]] {
+      const Fluid &ft = fs.getType();
+      for (const Fluid *f : resolvedFluids)
+        if (&ft == f)
+          return true;
+      return false;
+    }
     const std::string_view fname = fs.getType().name();
     for (const auto &id : ids)
       if (fname == id)
@@ -1008,6 +1329,13 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
 
   case Kind::SpringFeature: {
     auto isValid = [&](const BlockState &s) {
+      if (!resolvedValidBlocks.empty()) [[likely]] {
+        const Block *blk = s.blockOrNull();
+        for (const Block *b : resolvedValidBlocks)
+          if (blk == b)
+            return true;
+        return false;
+      }
       for (const auto &id : validBlocks)
         if (s.nameView() == id)
           return true;
@@ -1230,10 +1558,15 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
                 safeGetBlockState(region, cur.x, cur.y, cur.z);
             const BlockState gs = groundState.getState(rng, cur);
             if (!gs.is(cs.block())) {
-              if (!replaceableTag.empty() &&
-                  !blockHasTag(cs, replaceableTag).value_or(false)) {
-                replaced = (i != 0);
-                break;
+              if (!replaceableTag.empty()) {
+                const bool ok =
+                    resolvedReplaceableTagId != kInvalidBlockTagId
+                        ? blockHasTagId(cs, resolvedReplaceableTagId)
+                        : blockHasTag(cs, replaceableTag).value_or(false);
+                if (!ok) {
+                  replaced = (i != 0);
+                  break;
+                }
               }
               safeSetBlockState(region, cur.x, cur.y, cur.z, gs, 2);
               cur = cur.relative(inwards);
@@ -1337,14 +1670,16 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
         }
       }
     }
+    static const std::uint16_t kCannotReplaceTag =
+        findBlockTagId("minecraft:features_cannot_replace");
     for (int xx = 0; xx < 16; ++xx)
       for (int zz = 0; zz < 16; ++zz)
         for (int yy = 0; yy < 8; ++yy)
           if (grid[(xx * 16 + zz) * 8 + yy]) {
             const Pos pp{base.x + xx, base.y + yy, base.z + zz};
             const BlockState cs = safeGetBlockState(region, pp.x, pp.y, pp.z);
-            if (!blockHasTag(cs, "minecraft:features_cannot_replace")
-                     .value_or(false)) {
+            if (!(kCannotReplaceTag != kInvalidBlockTagId &&
+                  blockHasTagId(cs, kCannotReplaceTag))) {
               safeSetBlockState(region, pp.x, pp.y, pp.z,
                                 yy >= 4 ? Blocks::CAVE_AIR.defaultState()
                                         : fluid,
@@ -1353,6 +1688,8 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
           }
     const BlockState barrier = lakeBarrier.getState(rng, base);
     if (!barrier.isAir()) {
+      static const std::uint16_t kLavaCannotReplaceTag =
+          findBlockTagId("minecraft:lava_pool_stone_cannot_replace");
       for (int xx = 0; xx < 16; ++xx)
         for (int zz = 0; zz < 16; ++zz)
           for (int yy = 0; yy < 8; ++yy) {
@@ -1368,8 +1705,8 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
               const Pos pp{base.x + xx, base.y + yy, base.z + zz};
               const BlockState bs = safeGetBlockState(region, pp.x, pp.y, pp.z);
               if (bs.block().metadata().conductor &&
-                  !blockHasTag(bs, "minecraft:lava_pool_stone_cannot_replace")
-                       .value_or(false)) {
+                  !(kLavaCannotReplaceTag != kInvalidBlockTagId &&
+                    blockHasTagId(bs, kLavaCannotReplaceTag))) {
                 safeSetBlockState(region, pp.x, pp.y, pp.z, barrier, 2);
               }
             }
@@ -1379,9 +1716,10 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
   }
 
   case Kind::NetherForestVegetation: {
+    static const std::uint16_t kNyliumTag = findBlockTagId("minecraft:nylium");
     const BlockState below =
         safeGetBlockState(region, origin.x, origin.y - 1, origin.z);
-    if (!blockHasTag(below, "minecraft:nylium").value_or(false))
+    if (!(kNyliumTag != kInvalidBlockTagId && blockHasTagId(below, kNyliumTag)))
       return false;
     if (origin.y < region.minY() + 1 || origin.y + 1 > region.maxY())
       return false;
@@ -1664,11 +2002,7 @@ bool PlacedFeature::place(WorldGenRegion &region,
                           std::int64_t worldSeed, RandomSource &rng,
                           Pos origin, bool checkBiome) const {
   const auto &regs = generator.registries();
-  PlacementContext ctx{region, generator, worldSeed, id,
-                       std::make_unique<BiomeManager>(
-                           BiomeManager::obfuscateSeed(worldSeed))};
-  const int seaLevel = generator.settings().seaLevel;
-  (void)seaLevel;
+  const BiomeManager biomeMgr(region.biomeZoomSeed());
 
   const ConfiguredFeature *cf =
       inlineFeature ? inlineFeature.get()
@@ -1691,21 +2025,12 @@ bool PlacedFeature::place(WorldGenRegion &region,
         self(self, nextIdx, p);
         break;
       }
-      const std::string_view biome = ctx.biomeManager->getBiome(
+      const std::string_view biome = biomeMgr.getBiome(
           p.x, p.y, p.z, [&](int qx, int qy, int qz) {
             return region.getNoiseBiome(qx, qy, qz);
           });
       const auto *bgi = regs.findBiomeGeneration(biome);
-      bool has = false;
-      if (bgi) {
-        for (const auto &stepVec : bgi->features) {
-          if (std::find(stepVec.begin(), stepVec.end(), id) != stepVec.end()) {
-            has = true;
-            break;
-          }
-        }
-      }
-      if (has)
+      if (bgi && bgi->allFeatureSet.contains(id))
         self(self, nextIdx, p);
       break;
     }
@@ -2122,6 +2447,10 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     if (auto it = cfg.find("hole_count"); it != cfg.end())
       cf->holeCount = asInt(it->second, id);
     cf->validBlocks = parseStringOrArrayIds(req(cfg, "valid_blocks", id), id);
+    for (const auto &vb : cf->validBlocks) {
+      if (const Block *b = findBlockByName(vb))
+        cf->resolvedValidBlocks.push_back(b);
+    }
   } else if (t == "minecraft:disk") {
     cf->kind = ConfiguredFeature::Kind::Disk;
     cf->diskHalfHeight = asInt(req(cfg, "half_height", id), id);
@@ -2184,6 +2513,7 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
       if (!r.empty() && r.front() == '#')
         r.erase(r.begin());
       cf->replaceableTag = normId(r);
+      cf->resolvedReplaceableTagId = findBlockTagId(cf->replaceableTag);
     }
     cf->groundState =
         parseBlockStateProviderJson(req(cfg, "ground_state", id), id);

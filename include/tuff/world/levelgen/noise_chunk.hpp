@@ -61,6 +61,8 @@ public:
 
   std::optional<BlockState> getInterpolatedState();
   double getInterpolatedDensity();
+  int evaluateColumnHeight(int blockX, int blockZ, HeightmapType type,
+                           const BlockState &defaultBlock);
 
   int preliminarySurfaceLevel(int sampleX, int sampleZ);
   int maxPreliminarySurfaceLevel(int minBlockX, int minBlockZ, int maxBlockX,
@@ -80,6 +82,8 @@ public:
     return finalCellCache_ != nullptr;
   }
   std::span<const double> directFinalCellValues() const noexcept;
+  bool isCellProvedAir(int cellYIndex, int cellZIndex,
+                       int basePosY) const noexcept;
   void advanceVoxelCounter() noexcept { ++interpolationCounter_; }
   // 仅在 fastCell（直接读 CacheAllInCell 数组）路径下调用：按需把矿脉插值器
   // 推进到当前体素。非 fastCell 路径仍由 updateForY/X/Z 逐体素更新。
@@ -92,6 +96,16 @@ public:
   void fillAllDirectly(double *output, std::size_t count,
                        const DensityNode &node) override;
   const void *noiseChunkToken() const noexcept override { return this; }
+  bool cellBounds(int &minX, int &minY, int &minZ, int &maxX, int &maxY,
+                  int &maxZ) const noexcept override {
+    minX = cellStartBlockX_;
+    minY = cellStartBlockY_;
+    minZ = cellStartBlockZ_;
+    maxX = cellStartBlockX_ + cellWidth_ - 1;
+    maxY = cellStartBlockY_ + cellHeight_ - 1;
+    maxZ = cellStartBlockZ_ + cellWidth_ - 1;
+    return true;
+  }
 
   DensityFunctionContext currentContext() const noexcept {
     return DensityFunctionContext{
@@ -117,6 +131,8 @@ private:
     DensityFunctionContext forIndex(int cellYIndex) override;
     void fillAllDirectly(double *output, std::size_t count,
                          const DensityNode &node) override;
+    bool sliceColumnParams(int &blockX, int &blockZ, int &baseY,
+                           int &stepY) const noexcept override;
 
   private:
     NoiseChunk &owner_;
@@ -145,6 +161,7 @@ private:
   void fillSlice(bool slice0, int cellX);
   DensityNodePtr wrapRec(const DensityNodePtr &node);
 
+  const RandomState *randomState_ = nullptr;
   int cellCountXZ_ = 0;
   int cellCountY_ = 0;
   int cellNoiseMinY_ = 0;
@@ -162,11 +179,16 @@ private:
 
   bool terrainInitialized_ = false;
   bool isColumn_ = false;
+  bool hasActiveBeardifier_ = false;
+  bool hasNonPositiveProof_ = false;
+  bool cellHasOreVein_ = true;
   bool hasPostDensityInterpolators_ = false;
   std::size_t postDensityInterpStart_ = 0; // eager 区间下界
   std::size_t eagerPostInterpEnd_ = 0;     // eager 区间上界 = 矿脉插值器起点
   std::size_t veinInterpStart_ = 0;        // 矿脉插值器 [veinInterpStart_, veinInterpEnd_)
   std::size_t veinInterpEnd_ = 0;
+  NoiseInterpolatorState *veinToggleInterp_ = nullptr;
+  std::vector<std::size_t> provingInterpIndices_;
 
   bool interpolating_ = false;
   bool fillingCell_ = false;

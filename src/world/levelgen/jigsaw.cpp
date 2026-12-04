@@ -109,20 +109,16 @@ void jigsawOrientation(const BlockState &state, Direction &front,
 
 bool jigsawCanAttach(const JigsawBlockInfo &source,
                      const JigsawBlockInfo &target) noexcept {
-  Direction sf = Direction::North, st = Direction::Up;
-  Direction tf = Direction::North, tt = Direction::Up;
-  jigsawOrientation(source.info.state, sf, st);
-  jigsawOrientation(target.info.state, tf, tt);
-  const bool rollable = (source.joint == "rollable");
-  return sf == opposite(tf) && (rollable || st == tt) &&
+  return source.front == opposite(target.front) &&
+         (source.rollable || source.top == target.top) &&
          source.target == target.name;
 }
 
-std::vector<Rotation> shuffledRotations(RandomSource &rng) {
-  std::vector<Rotation> rots = {Rotation::None, Rotation::Clockwise90,
-                                Rotation::Clockwise180,
-                                Rotation::Counterclockwise90};
-  for (int i = static_cast<int>(rots.size()) - 1; i > 0; --i) {
+std::array<Rotation, 4> shuffledRotations(RandomSource &rng) {
+  std::array<Rotation, 4> rots = {Rotation::None, Rotation::Clockwise90,
+                                  Rotation::Clockwise180,
+                                  Rotation::Counterclockwise90};
+  for (int i = 3; i > 0; --i) {
     const int j = rng.nextInt(i + 1);
     std::swap(rots[static_cast<std::size_t>(i)],
               rots[static_cast<std::size_t>(j)]);
@@ -166,6 +162,7 @@ RulePredicate parseRulePredicate(const picojson::value &v,
   } else {
     pred.kind = RulePredicate::Kind::AlwaysTrue;
   }
+  pred.prepare();
   return pred;
 }
 
@@ -384,17 +381,20 @@ void resolveAliasEntry(const StructureDefinition::PoolAliasEntry &entry,
   }
 }
 
-// 只保留池元素的指针：权重展开数量（即 RNG 消耗与洗牌顺序）不变，但不再为
-// 每个候选复制 StructurePoolElement 的字符串与 children 向量。
-std::vector<const StructurePoolElement *>
-shuffledPoolTemplates(const StructureTemplatePool &pool, RandomSource &rng) {
-  std::vector<const StructurePoolElement *> expanded;
+void appendShuffledPoolTemplates(
+    std::vector<const StructurePoolElement *> &out,
+    const StructureTemplatePool &pool, RandomSource &rng) {
+  const std::size_t start = out.size();
   for (const auto &we : pool.elements) {
     for (int i = 0; i < we.weight; ++i)
-      expanded.push_back(&we.element);
+      out.push_back(&we.element);
   }
-  javaShuffle(expanded, rng);
-  return expanded;
+  const std::size_t count = out.size() - start;
+  for (int i = static_cast<int>(count); i > 1; --i) {
+    const int j = rng.nextInt(i);
+    std::swap(out[start + static_cast<std::size_t>(i - 1)],
+              out[start + static_cast<std::size_t>(j)]);
+  }
 }
 
 std::optional<StructurePoolElement>
@@ -413,9 +413,26 @@ pickRandomPoolTemplate(const StructureTemplatePool &pool, RandomSource &rng) {
   return std::nullopt;
 }
 
+const StructureTemplate *
+resolveElementTemplate(const StructurePoolElement &el,
+                       const StructureTemplateCache &templates) {
+  if (el.kind == StructurePoolElement::Kind::Single ||
+      el.kind == StructurePoolElement::Kind::LegacySingle) {
+    return templates.getOrLoad(el.location);
+  }
+  if (el.kind == StructurePoolElement::Kind::List && !el.children.empty()) {
+    return resolveElementTemplate(el.children.front(), templates);
+  }
+  return nullptr;
+}
+
 BoundingBox elementBoundingBox(const StructurePoolElement &el,
                                const StructureTemplateCache &templates,
-                               Pos pos, Rotation rot) {
+                               Pos pos, Rotation rot,
+                               const StructureTemplate *cachedTmpl = nullptr) {
+  if (cachedTmpl != nullptr) {
+    return cachedTmpl->boundingBox(pos, rot, Pos{0, 0, 0}, Mirror::None);
+  }
   if (el.kind == StructurePoolElement::Kind::Single ||
       el.kind == StructurePoolElement::Kind::LegacySingle) {
     if (const auto *tmpl = templates.getOrLoad(el.location)) {
@@ -428,59 +445,86 @@ BoundingBox elementBoundingBox(const StructurePoolElement &el,
   return BoundingBox{pos.x, pos.y, pos.z, pos.x, pos.y, pos.z};
 }
 
-// 指向模板自有 jigsaw 数据的轻量引用：洗牌与排序只搬 32 字节，不再复制
-// JigsawBlockInfo 的 6 个字符串。offset 对应 getJigsaws(pos, rot) 的平移。
+// 指向模板自有 jigsaw 数据的轻量引用（纯 POD）：洗牌与排序无堆分配、无字符串复制。
 struct ShuffledJigsaw {
   const JigsawBlockInfo *borrowed = nullptr;
-  std::unique_ptr<JigsawBlockInfo> owned;
   Pos offset{};
-  const JigsawBlockInfo &get() const { return owned ? *owned : *borrowed; }
-  Pos position() const {
-    const Pos &p = get().info.pos;
+  const JigsawBlockInfo &get() const noexcept { return *borrowed; }
+  Pos position() const noexcept {
+    const Pos &p = borrowed->info.pos;
     return Pos{p.x + offset.x, p.y + offset.y, p.z + offset.z};
   }
 };
+
+const JigsawBlockInfo &featurePoolJigsawInfo() {
+  static const JigsawBlockInfo kInfo = []() {
+    JigsawBlockInfo jb;
+    jb.info.pos = Pos{0, 0, 0};
+    jb.info.state =
+        Blocks::JIGSAW.defaultState().with("orientation", "down_south");
+    jb.name = "minecraft:bottom";
+    jb.target = "minecraft:empty";
+    jb.pool = "minecraft:empty";
+    jb.finalState = "minecraft:air";
+    jb.joint = "rollable";
+    jb.front = Direction::Down;
+    jb.top = Direction::South;
+    jb.rollable = true;
+    return jb;
+  }();
+  return kInfo;
+}
+
+void elementShuffledJigsawsInto(
+    std::vector<ShuffledJigsaw> &jigsaws, const StructurePoolElement &el,
+    const StructureTemplateCache &templates, Pos pos, Rotation rot,
+    RandomSource &rng, const StructureTemplate *cachedTmpl = nullptr) {
+  jigsaws.clear();
+  bool distinctPriority = false;
+  if (el.kind == StructurePoolElement::Kind::Single ||
+      el.kind == StructurePoolElement::Kind::LegacySingle) {
+    const StructureTemplate *tmpl =
+        cachedTmpl ? cachedTmpl : templates.getOrLoad(el.location);
+    if (tmpl) {
+      const auto &src = tmpl->jigsawsFor(pos, rot, distinctPriority);
+      jigsaws.reserve(src.size());
+      for (const auto &j : src)
+        jigsaws.push_back(ShuffledJigsaw{&j, pos});
+    }
+  } else if (el.kind == StructurePoolElement::Kind::Feature) {
+    jigsaws.push_back(ShuffledJigsaw{&featurePoolJigsawInfo(), pos});
+  } else if (el.kind == StructurePoolElement::Kind::List &&
+             !el.children.empty()) {
+    elementShuffledJigsawsInto(jigsaws, el.children.front(), templates, pos,
+                               rot, rng, cachedTmpl);
+    return;
+  }
+  if (jigsaws.size() <= 1)
+    return;
+  javaShuffle(jigsaws, rng);
+  if (distinctPriority) {
+    std::stable_sort(jigsaws.begin(), jigsaws.end(),
+                     [](const ShuffledJigsaw &a, const ShuffledJigsaw &b) {
+                       return a.get().selectionPriority >
+                              b.get().selectionPriority;
+                     });
+  }
+}
 
 std::vector<ShuffledJigsaw>
 elementShuffledJigsaws(const StructurePoolElement &el,
                        const StructureTemplateCache &templates, Pos pos,
                        Rotation rot, RandomSource &rng) {
   std::vector<ShuffledJigsaw> jigsaws;
-  if (el.kind == StructurePoolElement::Kind::Single ||
-      el.kind == StructurePoolElement::Kind::LegacySingle) {
-    if (const auto *tmpl = templates.getOrLoad(el.location)) {
-      const auto &src = tmpl->jigsawsFor(pos, rot);
-      jigsaws.reserve(src.size());
-      for (const auto &j : src)
-        jigsaws.push_back(ShuffledJigsaw{&j, nullptr, pos});
-    }
-  } else if (el.kind == StructurePoolElement::Kind::Feature) {
-    auto jb = std::make_unique<JigsawBlockInfo>();
-    jb->info.pos = pos;
-    jb->info.state =
-        Blocks::JIGSAW.defaultState().with("orientation", "down_south");
-    jb->name = "minecraft:bottom";
-    jb->target = "minecraft:empty";
-    jb->pool = "minecraft:empty";
-    jb->finalState = "minecraft:air";
-    jb->joint = "rollable";
-    jigsaws.push_back(ShuffledJigsaw{nullptr, std::move(jb), Pos{0, 0, 0}});
-  } else if (el.kind == StructurePoolElement::Kind::List &&
-             !el.children.empty()) {
-    jigsaws =
-        elementShuffledJigsaws(el.children.front(), templates, pos, rot, rng);
-  }
-  javaShuffle(jigsaws, rng);
-  std::stable_sort(jigsaws.begin(), jigsaws.end(),
-                   [](const ShuffledJigsaw &a, const ShuffledJigsaw &b) {
-                     return a.get().selectionPriority >
-                            b.get().selectionPriority;
-                   });
+  elementShuffledJigsawsInto(jigsaws, el, templates, pos, rot, rng);
   return jigsaws;
 }
 
 int elementMaxYSpan(const StructureTemplatePool &pool,
-                    const StructureTemplateCache &templates) {
+                    const StructureTemplateCache &templates,
+                    FlatHashMap<const StructureTemplatePool *, int> &cache) {
+  if (auto it = cache.find(&pool); it != cache.end())
+    return it->second;
   int maxSpan = 0;
   for (const auto &we : pool.elements) {
     if (we.element.kind == StructurePoolElement::Kind::Empty)
@@ -489,6 +533,7 @@ int elementMaxYSpan(const StructureTemplatePool &pool,
         elementBoundingBox(we.element, templates, Pos{0, 0, 0}, Rotation::None);
     maxSpan = std::max(maxSpan, bb.ySpan());
   }
+  cache.emplace(&pool, maxSpan);
   return maxSpan;
 }
 
@@ -730,17 +775,27 @@ BoundingBox StructureTemplate::boundingBox(Pos anchor, Rotation rotation,
 }
 
 const std::vector<JigsawBlockInfo> &
-StructureTemplate::jigsawsFor(Pos pos, Rotation rotation) const {
+StructureTemplate::jigsawsFor(Pos pos, Rotation rotation,
+                              bool &outDistinctPriority) const {
   static const std::vector<JigsawBlockInfo> kEmpty;
-  if (palettes.empty())
+  if (palettes.empty()) {
+    outDistinctPriority = false;
     return kEmpty;
+  }
   std::size_t palIdx = 0;
   if (palettes.size() > 1) {
     LegacyRandomSource r(positionalSeedHash(pos.x, pos.y, pos.z));
     palIdx = static_cast<std::size_t>(
         r.nextInt(static_cast<std::int32_t>(palettes.size())));
   }
+  outDistinctPriority = palettes[palIdx].hasDistinctSelectionPriority;
   return palettes[palIdx].jigsawsByRotation[static_cast<std::size_t>(rotation)];
+}
+
+const std::vector<JigsawBlockInfo> &
+StructureTemplate::jigsawsFor(Pos pos, Rotation rotation) const {
+  bool ignored = false;
+  return jigsawsFor(pos, rotation, ignored);
 }
 
 std::vector<JigsawBlockInfo> StructureTemplate::getJigsaws(Pos pos,
@@ -826,6 +881,8 @@ StructureTemplate::loadFromGzipNbtFile(const std::filesystem::path &p) {
             jb.placementPriority = static_cast<int>(t->asNumber());
           if (const auto *t = nbtPtr->get("selection_priority"))
             jb.selectionPriority = static_cast<int>(t->asNumber());
+          jigsawOrientation(state, jb.front, jb.top);
+          jb.rollable = (jb.joint == "rollable");
           jigsaws.push_back(std::move(jb));
         }
 
@@ -864,6 +921,16 @@ StructureTemplate::loadFromGzipNbtFile(const std::filesystem::path &p) {
                      std::make_move_iterator(entityBlocks.begin()),
                      std::make_move_iterator(entityBlocks.end()));
     sp.jigsaws = std::move(jigsaws);
+    sp.hasDistinctSelectionPriority = false;
+    if (sp.jigsaws.size() > 1) {
+      const int p0 = sp.jigsaws[0].selectionPriority;
+      for (std::size_t i = 1; i < sp.jigsaws.size(); ++i) {
+        if (sp.jigsaws[i].selectionPriority != p0) {
+          sp.hasDistinctSelectionPriority = true;
+          break;
+        }
+      }
+    }
     constexpr std::array<Rotation, 4> kAllRotations{
         Rotation::None, Rotation::Clockwise90, Rotation::Clockwise180,
         Rotation::Counterclockwise90};
@@ -875,6 +942,7 @@ StructureTemplate::loadFromGzipNbtFile(const std::filesystem::path &p) {
         JigsawBlockInfo rj = j;
         rj.info.pos = transformPos(j.info.pos, Mirror::None, rot, Pos{0, 0, 0});
         rj.info.state = rotateSingleState(j.info.state, rot);
+        jigsawOrientation(rj.info.state, rj.front, rj.top);
         dst.push_back(std::move(rj));
       }
     }
@@ -911,18 +979,37 @@ StructureTemplateCache::getOrLoad(std::string_view templateId) const {
   return it->second.get();
 }
 
+void RulePredicate::prepare() noexcept {
+  resolved = true;
+  if (kind == Kind::BlockMatch || kind == Kind::RandomBlockMatch) {
+    resolvedBlock = findBlockByName(blockOrTag);
+  } else if (kind == Kind::TagMatch) {
+    resolvedTagId = findBlockTagId(blockOrTag);
+  }
+}
+
 bool RulePredicate::test(const BlockState &state, RandomSource &rng) const {
   switch (kind) {
   case Kind::AlwaysTrue:
     return true;
   case Kind::BlockMatch:
+    if (resolved) [[likely]]
+      return resolvedBlock != nullptr && state.blockOrNull() == resolvedBlock;
     return state.nameView() == blockOrTag;
   case Kind::BlockStateMatch:
     return state == matchState;
   case Kind::TagMatch:
+    if (resolved) [[likely]]
+      return resolvedTagId != kInvalidBlockTagId &&
+             blockHasTagId(state, resolvedTagId);
     return blockHasTag(state, blockOrTag).value_or(false);
-  case Kind::RandomBlockMatch:
-    return state.nameView() == blockOrTag && rng.nextFloat() < probability;
+  case Kind::RandomBlockMatch: {
+    const bool match =
+        resolved
+            ? (resolvedBlock != nullptr && state.blockOrNull() == resolvedBlock)
+            : (state.nameView() == blockOrTag);
+    return match && rng.nextFloat() < probability;
+  }
   case Kind::RandomBlockStateMatch:
     return state == matchState && rng.nextFloat() < probability;
   }
@@ -1125,6 +1212,10 @@ std::optional<StructureStart> generateJigsawStructureStart(
       int depth = 0;
     };
     std::map<int, std::deque<PieceState>, std::greater<int>> placing;
+    std::vector<ShuffledJigsaw> srcJigsaws;
+    std::vector<ShuffledJigsaw> targetJigsaws;
+    std::vector<const StructurePoolElement *> candidates;
+    FlatHashMap<const StructureTemplatePool *, int> maxYSpanCache;
 
     auto tryChildren = [&](const PieceState &srcState) {
       // 只拷贝后续用到的标量：result.pieces 会在本次调用中 push_back，引用会失效，
@@ -1137,18 +1228,18 @@ std::optional<StructureStart> generateJigsawStructureStart(
       const bool srcRigid = srcState.element->projectionRigid;
       std::shared_ptr<FreeRegion> insideFree;
 
-      for (const auto &srcJigsaw :
-           elementShuffledJigsaws(*srcState.element, *templates, srcPos, srcRot,
-                                  random)) {
-        Direction srcDir = Direction::North, srcTop = Direction::Up;
-        jigsawOrientation(srcJigsaw.get().info.state, srcDir, srcTop);
+      elementShuffledJigsawsInto(srcJigsaws, *srcState.element, *templates,
+                                 srcPos, srcRot, random);
+      for (const auto &srcJigsaw : srcJigsaws) {
+        const JigsawBlockInfo &srcInfo = srcJigsaw.get();
+        const Direction srcDir = srcInfo.front;
         const Pos srcJigPos = srcJigsaw.position();
         const Pos targetJigPos = srcJigPos.relative(srcDir);
         const int srcJigLocalY = srcJigPos.y - srcBoxY;
         int cachedBaseHeight = std::numeric_limits<int>::min();
 
         const std::string_view targetPoolId =
-            resolvePoolAlias(def, srcJigsaw.get().pool, aliases);
+            resolvePoolAlias(def, srcInfo.pool, aliases);
         const auto *targetPool = regs.findTemplatePool(targetPoolId);
         if (!targetPool)
           continue;
@@ -1171,18 +1262,12 @@ std::optional<StructureStart> generateJigsawStructureStart(
           childrenFree = srcState.free;
         }
 
-        std::vector<const StructurePoolElement *> candidates;
+        candidates.clear();
         if (srcState.depth != def.size) {
-          auto mainCands = shuffledPoolTemplates(*targetPool, random);
-          candidates.insert(candidates.end(),
-                            std::make_move_iterator(mainCands.begin()),
-                            std::make_move_iterator(mainCands.end()));
+          appendShuffledPoolTemplates(candidates, *targetPool, random);
         }
         if (fallbackPool) {
-          auto fbCands = shuffledPoolTemplates(*fallbackPool, random);
-          candidates.insert(candidates.end(),
-                            std::make_move_iterator(fbCands.begin()),
-                            std::make_move_iterator(fbCands.end()));
+          appendShuffledPoolTemplates(candidates, *fallbackPool, random);
         }
 
         bool placedThisJigsaw = false;
@@ -1191,42 +1276,47 @@ std::optional<StructureStart> generateJigsawStructureStart(
               targetEl->kind == StructurePoolElement::Kind::Empty) {
             break;
           }
+          const StructureTemplate *targetTmpl =
+              resolveElementTemplate(*targetEl, *templates);
           for (Rotation targetRot : shuffledRotations(random)) {
             if (placedThisJigsaw)
               break;
-            const auto targetJigsaws = elementShuffledJigsaws(
-                *targetEl, *templates, Pos{0, 0, 0}, targetRot, random);
+            elementShuffledJigsawsInto(targetJigsaws, *targetEl, *templates,
+                                       Pos{0, 0, 0}, targetRot, random,
+                                       targetTmpl);
             const BoundingBox hackBox = elementBoundingBox(
-                *targetEl, *templates, Pos{0, 0, 0}, targetRot);
+                *targetEl, *templates, Pos{0, 0, 0}, targetRot, targetTmpl);
             int expandTo = 0;
             if (def.useExpansionHack && hackBox.ySpan() <= 16) {
               for (const auto &tj : targetJigsaws) {
-                Direction td = Direction::North, tt = Direction::Up;
-                jigsawOrientation(tj.get().info.state, td, tt);
+                const Direction td = tj.get().front;
                 const Pos adj = tj.position().relative(td);
                 if (!hackBox.isInside(adj.x, adj.y, adj.z))
                   continue;
                 const std::string_view cPoolId =
                     resolvePoolAlias(def, tj.get().pool, aliases);
                 if (const auto *cp = regs.findTemplatePool(cPoolId)) {
-                  expandTo = std::max(expandTo, elementMaxYSpan(*cp, *templates));
+                  expandTo = std::max(
+                      expandTo,
+                      elementMaxYSpan(*cp, *templates, maxYSpanCache));
                   if (const auto *cfb = regs.findTemplatePool(cp->fallback)) {
-                    expandTo =
-                        std::max(expandTo, elementMaxYSpan(*cfb, *templates));
+                    expandTo = std::max(
+                        expandTo,
+                        elementMaxYSpan(*cfb, *templates, maxYSpanCache));
                   }
                 }
               }
             }
 
             for (const auto &targetJig : targetJigsaws) {
-              if (!jigsawCanAttach(srcJigsaw.get(), targetJig.get()))
+              if (!jigsawCanAttach(srcInfo, targetJig.get()))
                 continue;
               const Pos targetJigLocal = targetJig.position();
               const Pos rawBoxPos{targetJigPos.x - targetJigLocal.x,
                                   targetJigPos.y - targetJigLocal.y,
                                   targetJigPos.z - targetJigLocal.z};
               const BoundingBox rawBB = elementBoundingBox(
-                  *targetEl, *templates, rawBoxPos, targetRot);
+                  *targetEl, *templates, rawBoxPos, targetRot, targetTmpl);
               const bool targetRigid = targetEl->projectionRigid;
               const Pos step = Pos{0, 0, 0}.relative(srcDir);
               const int deltaY =

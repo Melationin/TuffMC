@@ -55,6 +55,7 @@ struct ConfiguredCarver {
   FloatProvider yScale = FloatProvider::constant(1.0f);
   VerticalAnchor lavaLevel = VerticalAnchor::aboveBottom(8);
   std::string replaceableTag = "minecraft:overworld_carver_replaceables";
+  std::uint16_t replaceableTagId = 0xFFFFu;
 
   // Cave / NetherCave
   FloatProvider horizontalRadiusMultiplier = FloatProvider::constant(1.0f);

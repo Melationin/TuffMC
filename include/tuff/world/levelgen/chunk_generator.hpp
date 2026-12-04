@@ -123,8 +123,11 @@ public:
                  std::shared_ptr<const LightOpticalTable> optical = {});
 
   ChunkTicketPos centerPos() const noexcept { return center_.pos(); }
+  ProtoChunk &centerChunk() const noexcept { return center_; }
   const ChunkStep &generatingStep() const noexcept { return step_; }
   std::int64_t seed() const noexcept { return worldSeed_; }
+  std::int64_t biomeZoomSeed() const noexcept { return biomeZoomSeed_; }
+  int writeRadius() const noexcept { return writeRadius_; }
   int minY() const noexcept { return center_.minY(); }
   int height() const noexcept { return center_.height(); }
   int maxY() const noexcept { return center_.maxY(); }
@@ -196,9 +199,15 @@ private:
   ProtoChunk &center_;
   std::vector<BaseChunk *> cache_;
   std::vector<std::shared_ptr<BaseChunk>> pinned_;
+  int centerX_ = 0;
+  int centerZ_ = 0;
   int radius_ = 0;
   int stride_ = 1;
+  int writeRadius_ = -1;
+  int maxDepDist_ = 0;
+  ChunkStatusId targetStatus_ = ChunkStatusId::Empty;
   std::int64_t worldSeed_ = 0;
+  std::int64_t biomeZoomSeed_ = 0;
   // worker 本地快照：由 `executeChunkGenerationStep` 在 `Spawn` 阶段从生成器拷入。
   SpawnContext spawnContext_{};
   bool skyLightEnabled_ = true;

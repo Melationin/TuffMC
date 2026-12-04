@@ -174,6 +174,8 @@ struct BiomeGenerationSettings {
   std::vector<std::string> carvers;
   std::array<std::vector<std::string>, 11> features;
   std::vector<const ConfiguredCarver *> resolvedCarvers;
+  phmap::flat_hash_set<std::string, AnkerlStringHash, std::equal_to<>>
+      allFeatureSet;
 };
 
 // 从官方导出的 `assets/worldgen26_1/` 目录加载全部只读 `biome`、`noise`、`density_function`、
@@ -381,12 +383,41 @@ public:
     return random_;
   }
   std::int64_t seed() const noexcept { return seed_; }
+  bool isPreliminarySurfacePure() const noexcept {
+    return preliminarySurfacePure_;
+  }
+  bool tryGetPreliminarySurface(int quartX, int quartZ,
+                                int &outLevel) const noexcept;
+  void putPreliminarySurface(int quartX, int quartZ, int level) const noexcept;
+
+  struct CornerColumnKey {
+    std::int32_t cellX = 0;
+    std::int32_t cellZ = 0;
+    std::int16_t cellNoiseMinY = 0;
+    std::uint16_t cellCountY = 0;
+    std::uint16_t cellWidth = 0;
+    std::uint16_t cellHeight = 0;
+    std::uint16_t interpCount = 0;
+
+    friend bool operator==(const CornerColumnKey &,
+                           const CornerColumnKey &) = default;
+  };
+
+  bool areInterpolatedSubtreesPure() const noexcept {
+    return interpolatedSubtreesPure_;
+  }
+  bool tryConsumeCornerColumn(const CornerColumnKey &key,
+                              std::span<double> outValues) const;
+  void produceCornerColumn(const CornerColumnKey &key, std::uint8_t users,
+                           std::span<const double> values) const;
 
 private:
   RandomState(const NoiseGeneratorSettings &settings,
               const WorldgenRegistries &registries, std::int64_t seed);
 
   std::int64_t seed_ = 0;
+  bool preliminarySurfacePure_ = false;
+  bool interpolatedSubtreesPure_ = false;
   const WorldgenRegistries *registries_ = nullptr;
   PositionalRandomFactory random_;
   PositionalRandomFactory aquiferRandom_;
