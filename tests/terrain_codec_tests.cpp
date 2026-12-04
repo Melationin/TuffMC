@@ -800,7 +800,7 @@ void testChunkCodecAndEdit(const std::filesystem::path &scratch) {
   nbt::RootTag unimplemented = original;
   auto *pending = unimplemented.value.get("sections")->asList()[0]
                       .get("block_states")->get("palette");
-  pending->asList()[0] = paletteEntry(Blocks::WHITE_BED.defaultState());
+  pending->asList()[0] = paletteEntry(Blocks::COPPER_GOLEM_STATUE.defaultState());
   require(decodeChunkNbt(nbt::writeRoot(unimplemented)).status ==
               DecodeStatus::Unsupported,
           "registered state with unsupported behavior is not accepted for writeback");

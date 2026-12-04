@@ -449,12 +449,12 @@ void testAllCoralFamily() {
   require(Blocks::DEAD_TUBE_CORAL_FAN.supported() &&
               Blocks::DEAD_TUBE_CORAL_WALL_FAN.supported(),
           "dead coral fans expected supported=true in registry");
-  require(!Blocks::TUBE_CORAL_BLOCK.supported() &&
-              !Blocks::TUBE_CORAL.supported() &&
-              !Blocks::TUBE_CORAL_FAN.supported() &&
-              !Blocks::TUBE_CORAL_WALL_FAN.supported() &&
-              !Blocks::DEAD_TUBE_CORAL.supported(),
-          "25 target coral blocks expected supported=false before registry flip");
+  require(Blocks::TUBE_CORAL_BLOCK.supported() &&
+              Blocks::TUBE_CORAL.supported() &&
+              Blocks::TUBE_CORAL_FAN.supported() &&
+              Blocks::TUBE_CORAL_WALL_FAN.supported() &&
+              Blocks::DEAD_TUBE_CORAL.supported(),
+          "25 target coral blocks expected supported=true after registry flip");
 
   World world;
   loadArena(world);

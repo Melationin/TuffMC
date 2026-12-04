@@ -110,7 +110,7 @@ void grassRandomTick() {
        &Blocks::AZURE_BLUET, &Blocks::RED_TULIP, &Blocks::ORANGE_TULIP,
        &Blocks::WHITE_TULIP, &Blocks::PINK_TULIP, &Blocks::OXEYE_DAISY,
        &Blocks::CORNFLOWER, &Blocks::WITHER_ROSE, &Blocks::LILY_OF_THE_VALLEY}) {
-    assert(!flower->supported() && flower->stateCount() == 1);
+    assert(flower->supported() && flower->stateCount() == 1);
     assert(collisionShape(flower->defaultState()).empty());
     assert(!isReplaceable(flower->defaultState()));
     assert(flower->defaultState().isRandomlyTicking() == false);
@@ -136,7 +136,7 @@ void grassRandomTick() {
     assert(collisionShape(plant->defaultState()).empty());
     assert(plant->defaultState().isRandomlyTicking() == false);
     assert(isReplaceable(plant->defaultState()));
-    assert(!plant->supported());
+    assert(plant->supported());
   }
   const auto dispenser = Blocks::DISPENSER.defaultState();
   assert(Blocks::DISPENSER.supported() && Blocks::DISPENSER.stateCount() == 12);
@@ -160,7 +160,7 @@ void grassRandomTick() {
            &Blocks::GREEN_BED,
            &Blocks::RED_BED,
            &Blocks::BLACK_BED}) {
-    assert(!bed->supported() && bed->stateCount() == 16);
+    assert(bed->supported() && bed->stateCount() == 16);
     const auto state = bed->defaultState();
     assert(state.getView("part") == "foot" && state.getView("facing") == "north");
     assert(state.getView("occupied") == "false");
@@ -1314,7 +1314,7 @@ int main() {
          gates.getBlock(gatePos).get("open") == "false");
 
   // All 1,168 vanilla blocks & 29,873 states basic invariants.
-  assert(blockRegistry().size() == 694);
+  assert(blockRegistry().size() == 1149);
   assert(registeredStateCount() >= 29873);
   assert(Blocks::AIR.index() == 0 && Blocks::AIR.firstState() == 0);
   assert(Blocks::FIREFLY_BUSH.index() == 1167);
@@ -1714,8 +1714,10 @@ int main() {
         }
       }
       assert(crystalGrew);
-      assert(pw.getBlock({12, 65, 3}).is(Blocks::KELP));
-      assert(pw.getBlock({14, 68, 3}).is(Blocks::CAVE_VINES));
+      assert(pw.getBlock({12, 65, 3}).is(Blocks::KELP) ||
+             pw.getBlock({12, 65, 3}).is(Blocks::KELP_PLANT));
+      assert(pw.getBlock({14, 68, 3}).is(Blocks::CAVE_VINES) ||
+             pw.getBlock({14, 68, 3}).is(Blocks::CAVE_VINES_PLANT));
       assert(pw.getBlock({9, 63, 12}).getView("moisture") == "7");
       assert(pw.getBlock({10, 64, 12}).is(Blocks::TORCHFLOWER));
       assert(pw.getBlock({11, 65, 12}).is(Blocks::PITCHER_CROP) &&
@@ -1754,19 +1756,27 @@ int main() {
                              &Blocks::SCULK_SENSOR, &Blocks::CALIBRATED_SCULK_SENSOR,
                              &Blocks::SCULK_SHRIEKER, &Blocks::SCULK_CATALYST,
                              &Blocks::DAYLIGHT_DETECTOR, &Blocks::CONDUIT,
-                             &Blocks::VAULT}) {
-        assert(b->supported());
-      }
-      for (const Block *b : {&Blocks::SNOW, &Blocks::ICE,
+                             &Blocks::VAULT, &Blocks::SNOW,
                              &Blocks::OAK_LEAVES, &Blocks::OAK_SAPLING,
                              &Blocks::KELP, &Blocks::KELP_PLANT, &Blocks::FARMLAND,
                              &Blocks::ENDER_CHEST, &Blocks::LECTERN,
-                             &Blocks::END_PORTAL_FRAME, &Blocks::RESPAWN_ANCHOR,
-                             &Blocks::MAGMA_BLOCK, &Blocks::POWDER_SNOW,
-                             &Blocks::COPPER_GOLEM_STATUE, &Blocks::OAK_SHELF,
-                             &Blocks::LIGHTNING_ROD, &Blocks::COMMAND_BLOCK,
-                             &Blocks::SPAWNER, &Blocks::TRIAL_SPAWNER,
-                             &Blocks::CREAKING_HEART, &Blocks::CHISELED_BOOKSHELF}) {
+                             &Blocks::END_PORTAL_FRAME, &Blocks::POWDER_SNOW,
+                             &Blocks::OAK_SHELF, &Blocks::LIGHTNING_ROD,
+                             &Blocks::COMMAND_BLOCK, &Blocks::SPAWNER,
+                             &Blocks::TRIAL_SPAWNER, &Blocks::CREAKING_HEART,
+                             &Blocks::CHISELED_BOOKSHELF}) {
+        assert(b->supported());
+      }
+      for (const Block *b : {&Blocks::ICE, &Blocks::RESPAWN_ANCHOR,
+                             &Blocks::MAGMA_BLOCK, &Blocks::COPPER_GOLEM_STATUE,
+                             &Blocks::DRAGON_EGG, &Blocks::REDSTONE_ORE,
+                             &Blocks::DEEPSLATE_REDSTONE_ORE, &Blocks::TRIPWIRE,
+                             &Blocks::LIGHT, &Blocks::CARVED_PUMPKIN,
+                             &Blocks::JACK_O_LANTERN, &Blocks::RED_MUSHROOM,
+                             &Blocks::BROWN_MUSHROOM, &Blocks::CRIMSON_FUNGUS,
+                             &Blocks::WARPED_FUNGUS, &Blocks::CRIMSON_NYLIUM,
+                             &Blocks::WARPED_NYLIUM, &Blocks::PUMPKIN_STEM,
+                             &Blocks::MELON_STEM}) {
         assert(!b->supported());
       }
     }

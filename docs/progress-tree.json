@@ -137,16 +137,19 @@
                 "nameZh": "全量方块行为审计标记",
                 "nameEn": "Block Behavior Audit Coverage",
                 "status": "incomplete",
-                "summaryZh": "blocks_registry.inc 中 694 个方块为 supported=true（较前期新增 +53 项行为闭环方块），仍有 474 个方块保持 supported=false（如部分作物、树叶/树苗、耕地、海带、气泡柱、铜家族变体等），在受管理存档读取与生存放置时被拒绝。",
-                "summaryEn": "694 of 1,168 blocks have supported=true in blocks_registry.inc (+53 audited & promoted), while 474 remain supported=false (certain crops, leaves/saplings, farmland, kelp, bubble_column, copper variants, etc.) and are rejected by managed Anvil loading and survival placement.",
-                "evidenceZh": "统计 scripts/generate_blocks_data.py::extract_currently_supported() 与 blocks_registry.inc 共 1,168 条定义，其中 supported=true 694 项、supported=false 474 项；engine_tests 与 block_inventory_tests 验证通过。",
-                "evidenceEn": "Direct count of blocks_registry.inc shows 694 supported=true and 474 supported=false blocks; verified by engine_tests and block_inventory_tests.",
+                "summaryZh": "blocks_registry.inc 中 1,149 / 1,168（98.4%）方块已为 supported=true（本轮 5 组并行补齐并晋升 +455 项），仅余 19 个方块因明确引擎钩子/特征/CopperGolem TODO 诚实保持 supported=false。",
+                "summaryEn": "1,149 of 1,168 (98.4%) blocks have supported=true in blocks_registry.inc (+455 implemented & promoted across 5 waves); only 19 blocks remain honestly supported=false with explicit engine-hook/feature/CopperGolem TODOs.",
+                "evidenceZh": "统计 blocks_registry.inc 共 1,168 条定义，其中 supported=true 1,149 项、supported=false 19 项；新增 5 组专项测试（blocks_clear_flora/doors_decor/signs_copper_coral/env_special/be_completion）及全量 144/144 CTest 验证通过。",
+                "evidenceEn": "Direct count of blocks_registry.inc shows 1,149 supported=true and 19 supported=false blocks; verified by 5 new blocks_clear_* suites and full 144/144 CTest.",
                 "codeRefs": [
                   "src/generated/blocks_registry.inc",
                   "scripts/generate_blocks_data.py",
                   "BLOCK_TODO.md",
-                  "src/world/chunk/terrain_codec.cpp",
-                  "tests/engine_tests.cpp"
+                  "tests/blocks_clear_flora_tests.cpp",
+                  "tests/blocks_clear_doors_decor_tests.cpp",
+                  "tests/blocks_clear_signs_copper_coral_tests.cpp",
+                  "tests/blocks_clear_env_special_tests.cpp",
+                  "tests/blocks_clear_be_completion_tests.cpp"
                 ],
                 "counts": {
                   "done": 0,

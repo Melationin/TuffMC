@@ -159,9 +159,12 @@ void testNewTickBindingsPresent() {
           "dead coral block must not tick");
   // Still blocked on unbuilt mechanisms: the slot must stay empty rather than
   // being filled with a hollow implementation.
+  require(Blocks::LECTERN.behaviours().tick != nullptr,
+          "lectern binds LecternBlock.tick for 2-tick pulse reset");
+  require(Blocks::CREAKING_HEART.behaviours().tick != nullptr,
+          "creaking_heart binds CreakingHeartBlock.tick");
   for (const Block *block :
-       {&Blocks::LECTERN, &Blocks::CREAKING_HEART,
-        &Blocks::CHEST, &Blocks::ENDER_CHEST, &Blocks::SCULK_VEIN,
+       {&Blocks::CHEST, &Blocks::ENDER_CHEST, &Blocks::SCULK_VEIN,
         &Blocks::TURTLE_EGG}) {
     require(block->behaviours().tick == nullptr,
             "blocked block keeps an empty tick slot");

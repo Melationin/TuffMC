@@ -6,7 +6,7 @@
   <p>
     <img src="https://img.shields.io/badge/Minecraft-26.1%20(Protocol%20775)-5a6360?style=flat-square" alt="Minecraft 26.1">
     <img src="https://img.shields.io/badge/C%2B%2B-20-d97742?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20">
-    <img src="https://img.shields.io/badge/CTest-139%20passing-2ea043?style=flat-square" alt="CTest 139 passing">
+    <img src="https://img.shields.io/badge/CTest-144%20passing-2ea043?style=flat-square" alt="CTest 144 passing">
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-LGPL--3.0-blue?style=flat-square" alt="LGPL-3.0 License"></a>
     <a href="https://melationin.github.io/TuffMC-Website/"><img src="https://img.shields.io/badge/Website-TuffMC-9d6bff?style=flat-square" alt="TuffMC Website"></a>
   </p>
@@ -21,7 +21,7 @@
 </div>
 
 > [!IMPORTANT]
-> **当前处于积极开发中的 Alpha 阶段**：TuffMC 严格区分 **26.1 Java 源码对照**、**C++ CTest 回归（139 项）** 与 **真实 26.1 JVM 服务端差分**。核心模拟与多数子系统尚未经过全量线上多人验收，**尚不可直接作为生产原版服务端替代品**；详细边界见 [兼容性说明](docs/compatibility.md)。
+> **当前处于积极开发中的 Alpha 阶段**：TuffMC 严格区分 **26.1 Java 源码对照**、**C++ CTest 回归（144 项）** 与 **真实 26.1 JVM 服务端差分**。核心模拟与多数子系统尚未经过全量线上多人验收，**尚不可直接作为生产原版服务端替代品**；详细边界见 [兼容性说明](docs/compatibility.md)。
 
 ---
 
@@ -53,7 +53,7 @@
 基于最新 C++ 源码逐项核查，各模块状态（**已完成** / **未测试** / **未完成**）与跨模块依赖树详见 **[交互式进度树](https://melationin.github.io/TuffMC-Website/#progress)**（数据源：[docs/progress-tree.json](docs/progress-tree.json)）：
 
 - **完成（进度树 109 / 110 节点已完成，0 未测试）**
-  - 严格分阶段的 `ServerLevel.tick` 更新流水线、全量 1,168 方块 / 29,873 状态静态形状与光学元数据（已审计闭环 694 / 1,168）、红石/移动活塞、傀儡摆阵、特色作物（含甜浆果采摘）与全量随机刻
+  - 严格分阶段的 `ServerLevel.tick` 更新流水线、全量 1,168 方块 / 29,873 状态静态形状与光学元数据（已审计闭环 1,149 / 1,168（98.4%））、红石/移动活塞、傀儡摆阵、特色作物（含甜浆果采摘）与全量随机刻
   - `FlowingFluid` 流体传播/反应与实体/玩家流体推流（含灭火与摔落清零）
   - 完整 26.1 `BlockEvent`、60 项 `GameEvent` + `VibrationSystem` + 幽匿系列方块与方块实体（感测体、校频感测体、尖啸体、催发体、`SculkSpreader`、`WardenSpawnTracker`），以及通用 `LevelEvent`（全量 82 常量）、音效、实体音效与 12 类粒子载荷广播管线（已过官方 26.1 编码回读）
   - 按维度独立的无锁 SPSC 双光层异步光照引擎（`LightService`）与协议 775 初包/增量光照包
@@ -65,7 +65,7 @@
   - 对齐 26.1 Brigadier 模式的命令系统：`StringReader` / `CommandContext` / 不可变 `Source` 执行栈、`redirect`/`fork` 链、41 类原版参数与完整实体选择器（`@p`/`@r`/`@a`/`@e`/`@s`/`@n`），完整覆盖世界管理与实体/脚本控制命令（含 `/execute score|store`、`/scoreboard`、`/team`、`/data`、`/function`、`/schedule`、`/worldborder`、`/locate`、`/place`、`/reload`、`/datapack`、`/trigger`、`/item`、全 41 格 `/clear`、`/title`、`/tellraw`、`/spreadplayers`、`/advancement` 等）及协议 775 指令树同步
   - 原生协议 775 服务端 `tuff_server`：离线/在线加密握手套件（零 OpenSSL 纯 C++20 RSA-1024 / AES-128-CFB8 / Mojang 有符号 SHA-1）、Zlib 帧压缩（`set_compression`）、CRC32C `HashedStack` 组件校验、背压隔离 `poll()` 写线程、区块/实体同步、全量容器与功能站菜单及操作员权限/防越界安全加固
 - **未完成（进度树 1 / 110 节点，尚不可直接用于生产）**
-  - `blocks.registry.behavior_coverage`：474 个长尾方块行为审计与细节待补（当前已审计支持 **694 / 1,168**，见 [BLOCK_TODO.md](BLOCK_TODO.md)、[ITEM_TODO.md](ITEM_TODO.md)）；此外结构/测试方块磁盘 `.nbt`/`.snbt` 导出、数据包 `TRIAL_SPAWNER_CONFIG`/`JigsawPlacement` 模板池加载与真实 26.1 JVM 服务端全量差分测试仍待推进
+  - `blocks.registry.behavior_coverage`：仅余 19 个长尾方块因骨粉特征/左键攻击钩子/`CopperGolem` 实体等明确 `// TODO` 保持 `false`（当前已审计支持 **1,149 / 1,168，98.4%**，见 [BLOCK_TODO.md](BLOCK_TODO.md)、[ITEM_TODO.md](ITEM_TODO.md)）；此外结构/测试方块磁盘 `.nbt`/`.snbt` 导出、数据包 `TRIAL_SPAWNER_CONFIG`/`JigsawPlacement` 模板池加载与真实 26.1 JVM 服务端全量差分测试仍待推进
 
 更多进度与依赖关系见 **[交互式进度树](https://melationin.github.io/TuffMC-Website/#progress)** 与 [兼容性边界](docs/compatibility.md)。
 

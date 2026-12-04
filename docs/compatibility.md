@@ -2,7 +2,7 @@
 
 本文档记录 **TuffMC** 当前已实现的 26.1 行为契约与验证边界。长期目标形态见 [AGENTS.md](../AGENTS.md) 第 1 节，分期路线见 [PLAN.md](../PLAN.md)，逐方块/逐物品缺口见 [BLOCK_TODO.md](../BLOCK_TODO.md) 与 [ITEM_TODO.md](../ITEM_TODO.md)。
 
-> **证据分级原则**：所有兼容性结论严格区分三类证据——**26.1 Java 源码对照**、**C++ CTest 回归（当前 139 项）**、**真实 26.1 JVM 服务端差分**。未运行真服逐刻差分的系统不声称原版等价。
+> **证据分级原则**：所有兼容性结论严格区分三类证据——**26.1 Java 源码对照**、**C++ CTest 回归（当前 144 项）**、**真实 26.1 JVM 服务端差分**。未运行真服逐刻差分的系统不声称原版等价。
 
 ---
 
@@ -30,7 +30,7 @@
 
 | 子系统 | 状态 | 当前已实现 | 明确未实现 / 待补 | 验证证据 |
 |---|---|---|---|---|
-| **方块、红石与活塞** | 完成 | 1,168 方块 / 29,873 状态注册（**694 已审计支持**）、全量静态碰撞/轮廓形状与光学元数据；活塞 12 格上限、准连接、粘液/蜂蜜分离与实体扫掠推动、短脉冲丢块、地毯复制、侦测器/比较器/中继器/音符盒/红石线/开关/门类/铁轨；铁/雪傀儡南瓜摆阵、可可果/甜浆果丛（含采摘）/下界疣特色作物、全量随机刻、海绵 BFS 吸水与湿海绵蒸发、海龟蛋/青蛙卵/嗅探兽蛋/干涸恶魂孵化、苍白苔藓毯侧壁与发光地衣多面蔓延、树叶衰减/眼球花及方块音效/破坏与交互粒子 | 实验性红石规则；剩余 474 个长尾方块细节（见 [BLOCK_TODO.md](../BLOCK_TODO.md)） | 源码对照 + CTest（含 `untested_gaps` / `block_inventory`）+ 核心红石真服 26.1 差分 |
+| **方块、红石与活塞** | 完成 | 1,168 方块 / 29,873 状态注册（**1,149 / 1,168（98.4%）已审计支持**）、全量静态碰撞/轮廓形状与光学元数据；活塞 12 格上限、准连接、粘液/蜂蜜分离与实体扫掠推动、短脉冲丢块、地毯复制、侦测器/比较器/中继器/音符盒/红石线/开关/门类/铁轨；铁/雪傀儡南瓜摆阵、可可果/甜浆果丛（含采摘）/下界疣特色作物、全量随机刻、海绵 BFS 吸水与湿海绵蒸发、海龟蛋/青蛙卵/嗅探兽蛋/干涸恶魂孵化、苍白苔藓毯侧壁与发光地衣多面蔓延、树叶衰减/眼球花及方块音效/破坏与交互粒子 | 实验性红石规则；剩余 19 个留有明确 `// TODO` 的长尾方块细节（见 [BLOCK_TODO.md](../BLOCK_TODO.md)） | 源码对照 + CTest（含 `untested_gaps` / `block_inventory`）+ 核心红石真服 26.1 差分 |
 | **方块事件、游戏事件与视听广播** | 完成 | 全量 26.1 `BlockEvent`（活塞、音符盒、箱子/陷阱箱、潜影盒、饰纹陶罐、钟、末影箱、刷怪笼、末地折跃门）；全量 60 项 `GameEvent`（含 `Step` / `Swim` / `Splash` / `Flap` / `ElytraGlide` / `InstrumentPlay` / `LightningStrike` 实体事件） / 5 标签、区段 `GameEventDispatcher`、`VibrationSystem`（6 射线 DDA 羊毛遮挡、潜行/减震、3×3 区块门控、振动粒子）、四个幽匿方块与方块实体、紫水晶共振、`SculkSpreader`、`WardenSpawnTracker` 与 `Warden` 实体本体生成（含 `spawn_wardens` 规则）；全量 26.1 `EntityEvent` 命名表与 3 类发包路由范围、全量 43 种 `EntityDataSerializer`；通用 `LevelEvent`（82 常量 + `global_sound_events` 规则）、位置/实体音效与 12 类粒子载荷协议 775 广播 | 进度触发器 | 源码对照 + `level_effects` / `game_event` / `entity_game_events` / `entity_event_and_synched_data_stage1` / `sculk_blocks` / `boss_and_warden` / `wire` / `protocol` CTest + 官方 26.1 Codec 22/22 回读校验 |
 | **光照** | 完成 | 按维度独立的双光层（方块光/天空光）后台线程 `LightService`、4-bit 压缩快照、零几何镜像直读、Anvil 光照层读写、未完成光照生成块安全落盘与协议 775 初包/增量包（见 [light-engine.md](light-engine.md)） | 整图规模真实 26.1 服务端逐格差分验收 | 源码对照 + `light` / `light_protocol` / `sky_light_differential` / `audit_fixes_world` CTest |
 | **流体** | 完成 | 水/岩浆状态、独立流体计划刻、`FlowingFluid` 传播与坡度、黑曜石/圆石/玄武岩反应、含水宿主、Anvil / Litematic 导入，以及实体/物品/经验球/玩家流体推流计算与灭火/摔落清零（见 [fluid-testing.md](fluid-testing.md)） | 复杂水力学边界与同负载性能对跑尚未完成全量 26.1 真服验证 | 源码对照 + `fluid_*` / `untested_gaps` CTest + 核心流体真服差分 |

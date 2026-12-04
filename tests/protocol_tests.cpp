@@ -2038,7 +2038,7 @@ int main(int argc, char **argv) {
   assert(world.getBlock({11, 65, 9}).get("delay") == "2");
   drain(session, true);
   // Unsupported creative blocks are explicitly rejected and corrected.
-  creative(session, data, 2, "white_bed");
+  creative(session, data, 2, "copper_golem_statue");
   assert(session.inventory()[2].empty());
   drain(session, true);
   // Piston event is delivered after its server callbacks, then entity/BE

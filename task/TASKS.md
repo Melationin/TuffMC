@@ -719,3 +719,21 @@
 - **明确没做**：
   - 未运行真实 26.1 JVM 服务端/客户端全量差分联调，不声称全系统线上原版等价；
   - 剩余 474 个长尾方块行为审计、`StructureBlock`/`TestInstanceBlock` 磁盘 `.nbt`/`.snbt` 导出、数据包 `TRIAL_SPAWNER_CONFIG`/`JigsawPlacement` 模板池加载与 Mojang 线上会话 HTTP 校验仍保留 `// TODO`。
+
+---
+
+### 2026-12-04 — 5 组并行清理 474 个长尾方块行为缺口（+455 项晋升至 1,149 / 1,168 = 98.4%，144/144 CTest）
+
+- **5 组并行实现（全部合入 `block-functionality`）**：
+  1. **Wave 1 — 花草/花盆/树叶/树苗/作物/耕地/水生与生长植物（`8bc35a9`，+138 项晋升）**：完整实现 39 种花盆双向插拔、31 种花草/灌木/睡莲/凋零玫瑰、3 种簇生花瓣落叶、7 种双格植物与高花、20 种树苗与树叶（含红树叶骨粉挂苗与胎生苗）、7 种巨型蘑菇/垂悬植物/树脂块、13 种农作物与耕地踩踏/土径退化、18 种海草/海带/藤蔓/竹子/仙人掌/甘蔗/紫颂/海泡菜，新增 `tests/blocks_clear_flora_tests.cpp` 并同步更新 `tests/bonemeal_tests.cpp` 海草海床夹具。
+  2. **Wave 2 — 门/活板门/床/蜡烛/蛋糕/旗帜/混凝土粉末/头颅/灯笼/火把/梯子（`1bc21e5`，+172 项晋升）**：完整实现 21 种门（双格同步/铜氧化）、21 种活板门、16 色床（双格/反弹/下界末地爆炸）、35 种蜡烛/蛋糕/蜡烛蛋糕、32 种旗帜与墙旗、16 色混凝土粉末遇水凝固、14 种头颅与墙头颅、10 种灯笼、6 种火把与梯子，新增 `src/world/block/blocks/decor_and_furniture_blocks.cpp` 与 `tests/blocks_clear_doors_decor_tests.cpp`。
+  3. **Wave 3 — 告示牌/珊瑚/架子/铜傀儡雕像/避雷针/紫水晶簇（`b051f08`，+104 项晋升）**：完整实现 48 种告示牌与悬挂告示牌、25 种活/死珊瑚白化计划刻并解除 `isDeadCoralFan` 对 `supported()` 的运行时依赖、12 种架子（含比较器 3 槽位掩码输出）、7 种氧化/涂蜡铜傀儡雕像（姿势切换/比较器/氧化）、8 种避雷针（点击面放置/8 刻红石强弱充能脉冲）与 4 种紫水晶簇/芽，新增 `src/world/block/blocks/sign_and_copper_blocks.cpp` 与 `tests/blocks_clear_signs_copper_coral_tests.cpp`。
+  4. **Wave 4 — 炼药锅/气泡柱/细雪/雪层/垂滴叶/钟乳石/末地门框架/脚手架与特殊方块（`621451c`，+19 项晋升 + 10 项核心实现留显式 `// TODO`）**：完整实现 4 种炼药锅交互与灭火/滴水接液、气泡柱上下推流、`powder_snow` 冻结与免摔、8 层积雪堆叠、大小垂滴叶倾斜与钟乳石厚度/坠落伤害、末地传送门框架插眼激活 3×3 末地门、脚手架支撑距离与下落、`barrier`/`end_rod`/`infested_deepslate`/`sculk` 1 XP/`sculk_vein`/`tripwire_hook` 等，新增 `tests/blocks_clear_env_special_tests.cpp`。
+  5. **Wave 5 — 22 个方块实体所在方块全闭环与菜单协议（`df1580c`，+22 项晋升）**：为 `ServerPlayer` 新增持久化 27 格 `enderChestInventory`（`EnderItems` NBT）与协议 775 `EnderChestMenu`、实现 `LecternMenu`（MenuType 17）与 2 刻脉冲、接线 `open_sign_editor`/`sign_update`、收尾 10 种存储/装饰方块实体交互、实现 `structure_block`/`test_instance_block` 防路径穿越 gzipped 26.1 `.nbt` 磁盘存取与实体捕获/恢复、`jigsaw` JSON 模板池解析与连接器对齐、`spawner` 真实 `SpawnPlacements` 与碰撞检测、`trial_spawner` 配置表与视线检测，新增 `src/network/container_menu/lectern_ender_menu.cpp` 与 `tests/blocks_clear_be_completion_tests.cpp`。
+- **注册表生成与回归验证**：
+  - 更新 `scripts/generate_blocks_data.py` 并重新生成 `src/generated/blocks_registry.inc`（`694 → 1,149 / 1,168` = **98.4%** 为 `true`，仅余 **19** 项因明确 `// TODO` 诚实保持 `false`）。
+  - 同步更新 6 处旧测试中的历史未支持方块反例（`engine_tests.cpp`、`protocol_tests.cpp`、`terrain_codec_tests.cpp`、`litematic_tests.cpp`、`block_tick_tests.cpp`、`blocks_clear_signs_copper_coral_tests.cpp`）。
+  - `tuff_core` 防火墙干净；`cmake --build build -j8` 0 错误；`ctest --test-dir build --output-on-failure -j6`：**144 / 144 全部通过**。
+- **明确没做**：
+  - 未运行真实 26.1 JVM 服务端/客户端差分；
+  - 剩余 19 个方块因巨型蘑菇/下界植被骨粉 `ConfiguredFeature`、`CopperGolem` 实体、左键 `attack` / 工具 `playerDestroy` 引擎钩子等明确 `// TODO` 诚实保持 `supported = false`。
