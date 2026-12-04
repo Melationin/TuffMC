@@ -943,6 +943,8 @@ SpawnPlacements::SpawnPlacements() {
             SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");
   addCached("minecraft:cod", water, ruleSurfaceWaterAnimal,
             uncachedRuleThunk<ruleSurfaceWaterAnimal>);
+  addCached("minecraft:copper_golem", ground, ruleMobFallback,
+            uncachedRuleThunk<ruleMobFallback>);
   addCached("minecraft:cow", ground, ruleAnimal, uncachedRuleThunk<ruleAnimal>,
             HeightmapType::MotionBlockingNoLeaves,
             SpawnRegionRule::TagAndBrightness, "minecraft:animals_spawnable_on");

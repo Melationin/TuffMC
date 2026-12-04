@@ -64,7 +64,7 @@ std::shared_ptr<ServerPlayer> makeSurvivalPlayer(World &world, Vec3 pos) {
 }
 
 void testAll88MobsSupportedAndBaseTraits() {
-  ED_CHECK(supportedMobTypeIds().size() == 88);
+  ED_CHECK(supportedMobTypeIds().size() == 89);
   ED_CHECK(isSupportedMobType("minecraft:ender_dragon"));
 
   World world;

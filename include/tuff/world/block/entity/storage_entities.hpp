@@ -26,6 +26,7 @@
 namespace tuff {
 
 class Block;
+class CopperGolem;
 class Creaking;
 class Entity;
 class LivingEntity;
@@ -481,8 +482,10 @@ struct CopperGolemStatueBlockEntity final : BlockEntity {
   static constexpr bool matchesType(BlockEntityType t) noexcept {
     return t == BlockEntityType::CopperGolemStatue;
   }
-  // TODO(Batch 5)：`createStatue(CopperGolem)` / `removeStatue(state)` 需要
-  // CopperGolem 实体（`net/minecraft/world/entity/animal/golem/CopperGolem.java`）。
+
+  void createStatue(const CopperGolem &copperGolem);
+  std::shared_ptr<CopperGolem> removeStatue(World &world, Pos pos,
+                                            const BlockState &state) const;
 };
 
 static_assert(!std::is_polymorphic_v<SignBlockEntity>);

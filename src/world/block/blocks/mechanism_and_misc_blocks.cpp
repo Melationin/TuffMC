@@ -167,10 +167,10 @@ void carvedPumpkinOnPlace(World &world, Pos p, const BlockState &state,
     return;
   const Pos below1 = p.relative(Direction::Down);
   const Pos below2 = below1.relative(Direction::Down);
-  if (!world.isLoaded(below1) || !world.isLoaded(below2))
+  if (!world.isLoaded(below1))
     return;
 
-  if (world.getBlock(below1).is(Blocks::SNOW_BLOCK) &&
+  if (world.isLoaded(below2) && world.getBlock(below1).is(Blocks::SNOW_BLOCK) &&
       world.getBlock(below2).is(Blocks::SNOW_BLOCK)) {
     if (auto golem = createEntityById(
             world, "minecraft:snow_golem",
@@ -187,7 +187,7 @@ void carvedPumpkinOnPlace(World &world, Pos p, const BlockState &state,
     }
   }
 
-  if (world.getBlock(below1).is(Blocks::IRON_BLOCK) &&
+  if (world.isLoaded(below2) && world.getBlock(below1).is(Blocks::IRON_BLOCK) &&
       world.getBlock(below2).is(Blocks::IRON_BLOCK)) {
     for (const auto &[d1, d2] :
          {std::pair{Direction::East, Direction::West},
@@ -230,7 +230,32 @@ void carvedPumpkinOnPlace(World &world, Pos p, const BlockState &state,
       }
     }
   }
-  // TODO: CopperGolem pattern once CopperGolem entity is implemented.
+
+  const BlockState copperState = world.getBlock(below1);
+  if (const auto weatherState =
+          copperWeatherStateFromCopperBlock(copperState.block())) {
+    if (auto golemEntity = createEntityById(
+            world, "minecraft:copper_golem",
+            {p.x + 0.5, static_cast<double>(p.y) + 0.05, p.z + 0.5})) {
+      const Direction facing =
+          directionFromString(state.getView("facing", "north"));
+      world.setBlock(p, airState(), 3);
+      world.setBlock(below1, airState(), 3);
+      const Block &chestBlock = copperChestBlockForWeatherState(*weatherState);
+      const BlockState chestState = chestPlacementState(
+          world, below1, chestBlock.defaultState(), opposite(facing),
+          Direction::Up, false);
+      world.setBlock(below1, chestState, 3);
+      if (auto *mob = dynamic_cast<Mob *>(golemEntity.get())) {
+        mob->setSpawnReason(EntitySpawnReason::Triggered);
+      }
+      if (auto *copper = dynamic_cast<CopperGolem *>(golemEntity.get())) {
+        copper->spawn(world, *weatherState);
+      }
+      world.addEntity(std::move(golemEntity));
+      return;
+    }
+  }
 }
 
 bool isWitherSkullState(const BlockState &state) noexcept {

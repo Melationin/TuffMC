@@ -68,6 +68,7 @@ constexpr auto kMobTypeSpecs = std::to_array<MobTypeSpec>({
     makeMobSpec("minecraft:cave_spider", kSup, {12.0, 0.3, 16.0, 2.0, 0.0, 0.6}),
     makeMobSpec("minecraft:chicken", kAge, {4.0, 0.25, 16.0, 2.0, 0.0, 0.6}, 4, 1.0f, {0.5f, 0.3f, 0.4f, 0.28f}),
     makeMobSpec("minecraft:cod", kSup | kWater, {3.0, 0.7, 16.0, 2.0, 0.0, 0.6}, 8),
+    makeMobSpec("minecraft:copper_golem", kSup | kNoDesp, {12.0, 0.2, 16.0, 2.0, 0.0, 1.0}),
     makeMobSpec("minecraft:cow", kAge, {10.0, 0.2, 16.0, 2.0, 0.0, 0.6}, 4, 1.0f, kCowBabyDims),
     makeMobSpec("minecraft:creaking", kSup, {1.0, 0.4, 32.0, 3.0, 0.0, 1.0625}),
     makeMobSpec("minecraft:creeper", kSup, {20.0, 0.25, 16.0, 2.0, 0.0, 0.6}),
@@ -186,6 +187,7 @@ mobClassFactoryIndex() {
     map.emplace("minecraft:rabbit", &makeMobOf<Rabbit>);
     map.emplace("minecraft:iron_golem", &makeMobOf<IronGolem>);
     map.emplace("minecraft:snow_golem", &makeMobOf<SnowGolem>);
+    map.emplace("minecraft:copper_golem", &makeMobOf<CopperGolem>);
     map.emplace("minecraft:chicken", &makeMobOf<Chicken>);
     map.emplace("minecraft:pig", &makeMobOf<Pig>);
     map.emplace("minecraft:cow", &makeMobOf<Cow>);

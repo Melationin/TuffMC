@@ -5,6 +5,8 @@
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
@@ -437,9 +439,24 @@ bool copperGolemStatueUseItemOn(World &world, Pos pos, const BlockState &state,
     return false;
   if (isAxeStack(held)) {
     if (state.is(Blocks::COPPER_GOLEM_STATUE)) {
-      // TODO: 26.1 `WeatheringCopperGolemStatueBlock.useItemOn` 在未氧化雕像上用斧头
-      // 会将雕像还原为 `CopperGolem` 实体并移除方块；当前引擎尚未建模 `CopperGolem` 实体，
-      // 暂返回 PASS（false）而不做伪造生成。
+      std::shared_ptr<CopperGolem> golem;
+      if (auto be = world.getBlockEntity<CopperGolemStatueBlockEntity>(pos)) {
+        golem = be->removeStatue(world, pos, state);
+      } else {
+        CopperGolemStatueBlockEntity fallback(pos, state);
+        golem = fallback.removeStatue(world, pos, state);
+      }
+      if (golem) {
+        if (!ctx.creative && ctx.getHotbarSlot && ctx.setHotbarSlot &&
+            ctx.selectedHotbarSlot >= 0 && ctx.selectedHotbarSlot <= 8) {
+          ItemStack axe = ctx.getHotbarSlot(ctx.selectedHotbarSlot);
+          if (isAxeStack(&axe)) {
+            axe.hurtAndBreak(1, false, &world.random);
+            ctx.setHotbarSlot(ctx.selectedHotbarSlot, std::move(axe));
+          }
+        }
+        return true;
+      }
     }
     return false;
   }

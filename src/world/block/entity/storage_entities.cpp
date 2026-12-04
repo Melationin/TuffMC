@@ -2883,6 +2883,87 @@ void enderChestUpdateOpenCount(World &world, Pos pos, const BlockState &,
   }
 }
 
+void CopperGolemStatueBlockEntity::createStatue(
+    const CopperGolem &copperGolem) {
+  const auto &name = copperGolem.customName();
+  if (name && !name->empty()) {
+    if (!extraNbt || !extraNbt->isCompound()) {
+      extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+    }
+    nbt::Tag comps = nbt::Tag::makeCompound();
+    if (const nbt::Tag *existingComps = extraNbt->get("components");
+        existingComps && existingComps->isCompound()) {
+      comps = *existingComps;
+    }
+    comps.put("minecraft:custom_name", nbt::Tag::makeString(*name));
+    extraNbt->put("components", std::move(comps));
+  } else if (extraNbt && extraNbt->isCompound()) {
+    if (const nbt::Tag *existingComps = extraNbt->get("components");
+        existingComps && existingComps->isCompound()) {
+      nbt::Tag comps = *existingComps;
+      comps.erase("minecraft:custom_name");
+      if (comps.asCompound().empty()) {
+        extraNbt->erase("components");
+      } else {
+        extraNbt->put("components", std::move(comps));
+      }
+    }
+    if (extraNbt->asCompound().empty()) {
+      extraNbt.reset();
+    }
+  }
+}
+
+std::shared_ptr<CopperGolem>
+CopperGolemStatueBlockEntity::removeStatue(World &world, Pos pos,
+                                           const BlockState &state) const {
+  std::optional<std::string> customName;
+  if (extraNbt && extraNbt->isCompound()) {
+    if (const nbt::Tag *comps = extraNbt->get("components");
+        comps && comps->isCompound()) {
+      if (const nbt::Tag *nameTag = comps->get("minecraft:custom_name");
+          nameTag && nameTag->isString() && !nameTag->asStringView().empty()) {
+        customName = std::string(nameTag->asStringView());
+      }
+    }
+  }
+
+  auto mob = createMob(world, "minecraft:copper_golem");
+  auto golem = std::dynamic_pointer_cast<CopperGolem>(mob);
+  if (!golem)
+    return nullptr;
+
+  golem->setSpawnReason(EntitySpawnReason::Triggered);
+  if (auto ws = weatherStateForCopperGolemStatueBlock(state.block())) {
+    golem->setWeatherState(*ws);
+  }
+  if (customName) {
+    golem->setCustomName(*customName);
+  }
+
+  const Direction facing =
+      directionFromString(state.getView("facing", "south"));
+  const float yaw = copperGolemDirectionToYRot(facing);
+  golem->setPos(
+      Vec3{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5});
+  golem->yaw = yaw;
+  golem->oldYaw = yaw;
+  golem->yHeadRot = yaw;
+  golem->yHeadRotO = yaw;
+  golem->yBodyRot = yaw;
+  golem->yBodyRotO = yaw;
+  golem->pitch = 0.0f;
+  golem->oldPitch = 0.0f;
+
+  golem->playSpawnSound(world);
+  world.addEntity(golem);
+  const BlockState afterState = waterloggedOf(state)
+                                    ? Blocks::WATER.defaultState()
+                                    : Blocks::AIR.defaultState();
+  world.setBlock(pos, afterState, 3);
+  return golem;
+}
+
 // ===========================================================================
 // create 工厂
 // ===========================================================================

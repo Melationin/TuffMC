@@ -4,6 +4,7 @@
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/block/redstone.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
@@ -868,14 +869,14 @@ void testAll8CopperGolemStatues() {
                   world.getBlock(p).getView("waterlogged") == "true",
               "axe scraping on copper golem statue failed");
     }
-    // Unaffected statue + axe: honest TODO (CopperGolem mob entity unmodeled)
-    require(!Blocks::COPPER_GOLEM_STATUE.useItemOn(world, p, world.getBlock(p), ctx),
-            "unaffected statue useItemOn must pass axe");
-    const auto unaffectedAxeRes =
-        useItemOnBlock(world, axe, makeUseOnParams(p, Direction::Up));
-    require(unaffectedAxeRes.outcome == InteractionOutcome::Pass &&
-                world.getBlock(p).is(Blocks::COPPER_GOLEM_STATUE),
-            "unaffected statue axe should remain Pass while CopperGolem mob is unmodeled");
+    // Unaffected statue + axe: restores live CopperGolem entity and removes statue block
+    const std::size_t beforeCount = world.entities.size();
+    require(Blocks::COPPER_GOLEM_STATUE.useItemOn(world, p, world.getBlock(p), ctx),
+            "unaffected statue useItemOn must convert to CopperGolem on axe");
+    require(world.getBlock(p).is(Blocks::WATER) &&
+                world.entities.size() == beforeCount + 1 &&
+                dynamic_cast<CopperGolem *>(world.entities.back().get()) != nullptr,
+            "unaffected statue axe should remove waterlogged statue to water and spawn CopperGolem");
   }
 
   // RandomTick weathering vs waxed & real Comparator output for waxed statue

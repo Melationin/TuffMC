@@ -408,12 +408,13 @@ void testGolemCornerObstructionsAndGuards() {
             "pumpkin FrontBack mirrors east to west");
   }
 
-  // 3e. Explicit Copper Golem entity gap verification.
-  require(!canCreateEntityById("minecraft:copper_golem"),
-          "CopperGolem mob is not implemented yet");
-  require(createEntityById(world, "minecraft:copper_golem", {0.5, 64.0, 0.5}) ==
-              nullptr,
-          "createEntityById(minecraft:copper_golem) returns nullptr");
+  // 3e. Copper Golem entity creation verification.
+  require(canCreateEntityById("minecraft:copper_golem"),
+          "CopperGolem mob must be supported and creatable");
+  auto copperGolem =
+      createEntityById(world, "minecraft:copper_golem", {0.5, 64.0, 0.5});
+  require(dynamic_cast<CopperGolem *>(copperGolem.get()) != nullptr,
+          "createEntityById(minecraft:copper_golem) returns CopperGolem");
 }
 
 void testGolemPatterns() {
