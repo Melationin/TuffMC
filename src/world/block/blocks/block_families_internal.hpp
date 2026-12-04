@@ -268,6 +268,15 @@ void bindAquaticInteractions(Block &block, BlockInteractionBehaviours &i);
 
 void bindBuildingBlockBehaviours(Block &block, BlockBehaviours &b);
 void bindBuildingInteractions(Block &block, BlockInteractionBehaviours &i);
+BlockState fallingBlockUpdateShape(World &world, Pos p, const BlockState &state,
+                                   Direction, Pos, const BlockState &);
+
+void bindDecorAndFurnitureBehaviours(Block &block, BlockBehaviours &b);
+void bindDecorAndFurnitureRandomTick(Block &block, BlockBehaviours &b);
+void bindDecorAndFurnitureInteractions(Block &block,
+                                       BlockInteractionBehaviours &i);
+void bindDecorAndFurnitureEntityBehaviours(Block &block,
+                                           BlockEntityBehaviours &e);
 
 void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b);
 void bindMechanismAndMiscRandomTick(Block &block, BlockBehaviours &b);

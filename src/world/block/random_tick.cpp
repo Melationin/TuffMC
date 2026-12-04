@@ -29,6 +29,7 @@ void bindRandomTickBehaviour(Block &block) {
   bindGrowingPlantRandomTick(block, block.behaviours_);
   bindAquaticRandomTick(block, block.behaviours_);
   bindMechanismAndMiscRandomTick(block, block.behaviours_);
+  bindDecorAndFurnitureRandomTick(block, block.behaviours_);
 
   // `EyeblossomBlock.java:57-69`：`randomTick` 与 `tick` 都走 `tryChangingState`。
   // `tick` 只由本方块自己的邻近重排刻触发（`tryChangingState` 内），因此两个槽位都要

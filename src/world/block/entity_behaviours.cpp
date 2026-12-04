@@ -508,6 +508,7 @@ void bindEntityBlockBehaviours(Block &block) {
   }
 
   bindSculkEntityBehaviours(block, e);
+  bindDecorAndFurnitureEntityBehaviours(block, e);
 }
 } // namespace detail
 

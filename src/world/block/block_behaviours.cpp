@@ -31,6 +31,7 @@ void bindBlockBehaviours(Block &block) {
   bindBuildingBlockBehaviours(block, b);
   bindMechanismAndMiscBehaviours(block, b);
   bindSculkBlockBehaviours(block, b);
+  bindDecorAndFurnitureBehaviours(block, b);
   bindStorageCommandBlockBehaviours(block);
   bindStorageStructureBlockBehaviours(block);
   bindTestBlockBehaviours(block);
